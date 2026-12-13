@@ -252,6 +252,11 @@ body {
   animation: ssPulse 1.1s infinite ease-in-out;
 }
 
+.status-dot.offline {
+  background: var(--ss-status-error);
+  box-shadow: 0 0 0 3px rgba(255, 107, 107, 0.2);
+}
+
 .ss-engine-badge {
   display: inline-flex;
   align-items: center;

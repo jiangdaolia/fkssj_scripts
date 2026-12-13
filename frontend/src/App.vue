@@ -1,8 +1,15 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import zhCN from 'ant-design-vue/es/locale/zh_CN'
+import RedeemCodeDrawer from './components/RedeemCodeDrawer.vue'
 import RoleFormModal from './components/RoleFormModal.vue'
-import { consoleStore, loadRoles } from './stores/consoleStore'
+import {
+  consoleStore,
+  loadRedeemCodes,
+  loadRoles,
+  startHomePollingLoop,
+  stopHomePollingLoop,
+} from './stores/consoleStore'
 import type { RoleProfile } from './types/console'
 import HomeView from './views/HomeView.vue'
 
@@ -45,6 +52,12 @@ function handleDeleteRole(role: RoleProfile) {
 
 onMounted(() => {
   void loadRoles()
+  void loadRedeemCodes()
+  startHomePollingLoop()
+})
+
+onBeforeUnmount(() => {
+  stopHomePollingLoop()
 })
 </script>
 
@@ -58,6 +71,13 @@ onMounted(() => {
           </div>
           <nav class="ss-nav-tabs" aria-label="主导航">
             <button type="button" class="ss-nav-tab active">首页角色总览</button>
+            <button
+              type="button"
+              class="ss-nav-tab"
+              @click="consoleStore.redeemDrawerOpen = true"
+            >
+              游戏兑换码 ({{ consoleStore.redeemCodes.length }})
+            </button>
           </nav>
         </div>
 
@@ -81,6 +101,7 @@ onMounted(() => {
         @create-role="handleCreateRole"
         @edit-role="handleEditRole"
         @delete-role="handleDeleteRole"
+        @open-redeem="consoleStore.redeemDrawerOpen = true"
       />
     </div>
 
@@ -90,5 +111,6 @@ onMounted(() => {
       :editing-role="editingRole"
       :deleting-role="deletingRole"
     />
+    <RedeemCodeDrawer v-model:open="consoleStore.redeemDrawerOpen" />
   </a-config-provider>
 </template>

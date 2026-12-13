@@ -5,13 +5,16 @@ from __future__ import annotations
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, AsyncIterator, Mapping
+from typing import Any, AsyncIterator, Callable, Mapping
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse, Response
 
+from backend.engine.lifecycle import LocalMockEngine, recover_accounts_on_startup
 from backend.engine.protocol import EngineSink, ExecutionEngine, PlaceholderExecutionEngine
 from backend.routes.game_accounts import router as game_accounts_router
+from backend.routes.redeem_codes import router as redeem_codes_router
+from backend.routes.runtime_state import router as runtime_state_router
 from backend.schema.assets import DEFAULT_ASSETS_DIR, load_static_asset_bundle
 from backend.store.database import StateStore
 
@@ -26,6 +29,7 @@ def create_app(
     assets_dir: Path | None = None,
     frontend_dist_dir: Path | None = None,
     engines: Mapping[str, ExecutionEngine] | None = None,
+    clock: Callable[[], int] | None = None,
 ) -> FastAPI:
     resolved_db_path = (
         Path(db_path)
@@ -41,7 +45,7 @@ def create_app(
     store = StateStore(resolved_db_path)
     sink = EngineSink(store)
     resolved_engines: dict[str, ExecutionEngine] = {
-        "mock": PlaceholderExecutionEngine("mock"),
+        "mock": LocalMockEngine(sink, clock=clock),
         "wechat_vision": PlaceholderExecutionEngine("unimplemented"),
     }
     if engines is not None:
@@ -49,6 +53,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        await recover_accounts_on_startup(store, sink, resolved_engines, clock=clock)
         yield
 
     application = FastAPI(
@@ -77,6 +82,8 @@ def create_app(
         }
 
     application.include_router(game_accounts_router)
+    application.include_router(runtime_state_router)
+    application.include_router(redeem_codes_router)
 
     @application.get("/{full_path:path}", include_in_schema=False)
     async def serve_spa_or_static(full_path: str) -> Response:
