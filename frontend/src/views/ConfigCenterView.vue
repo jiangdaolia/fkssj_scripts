@@ -6,6 +6,7 @@ import CapabilityBadge from '../components/config/CapabilityBadge.vue'
 import ConfigFieldControl from '../components/config/ConfigFieldControl.vue'
 import ConfigRevisionsModal from '../components/config/ConfigRevisionsModal.vue'
 import ConfigSearchModal from '../components/config/ConfigSearchModal.vue'
+import ConfigShareModal from '../components/config/ConfigShareModal.vue'
 import UnknownCatalogRefPills from '../components/config/UnknownCatalogRefPills.vue'
 import { registerAllDedicatedSubEditors } from '../components/config/editors/registerDedicatedSubEditors'
 import {
@@ -34,6 +35,7 @@ registerAllDedicatedSubEditors()
 
 const searchModalOpen = ref(false)
 const revisionsModalOpen = ref(false)
+const shareModalOpen = ref(false)
 const collapsedGroups = ref<Set<string>>(new Set())
 const expandedCollapseSubGroups = ref<Set<string>>(new Set())
 
@@ -276,6 +278,7 @@ onUnmounted(() => {
         <a-button @click="desiredConfigStore.catalogDrawerOpen = true">
           词典扩展管理
         </a-button>
+        <a-button @click="shareModalOpen = true">分享 / 批量同步</a-button>
         <a-button @click="revisionsModalOpen = true">
           历史修订 (#v{{ desiredConfigStore.configRevision }})
         </a-button>
@@ -492,6 +495,9 @@ onUnmounted(() => {
 
     <!-- 最近 20 版历史修订查看与一键回滚弹窗 -->
     <ConfigRevisionsModal v-model:open="revisionsModalOpen" />
+
+    <!-- fkssj1. 配置分享码 / JSON 导入导出 / 跨角色批量同步弹窗 -->
+    <ConfigShareModal v-model:open="shareModalOpen" mode="full" />
   </div>
 </template>
 

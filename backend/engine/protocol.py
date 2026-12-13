@@ -137,6 +137,13 @@ class EngineSink:
             },
         )
 
+    async def append_events_batch(
+        self,
+        account_id: int,
+        events: list[dict[str, Any]],
+    ) -> list[int]:
+        return self._store.insert_events_batch(account_id, events)
+
     async def register_redeem_code(self, code: str, *, note: str = "") -> dict[str, Any]:
         return self._store.upsert_redeem_code(code, note=note)
 

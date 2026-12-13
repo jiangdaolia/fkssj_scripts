@@ -1,0 +1,442 @@
+import { describe, expect, it } from 'vitest'
+import {
+  CursorExpiredError,
+  createRuntimeLogsApi,
+  fetchEvtHistoryWithGoneFallback,
+} from '../api/runtimeLogsApi'
+import {
+  DEFAULT_LOG_CARD_MODULES,
+  LOG_POLL_INTERVAL_MS,
+  WORLD_SECTION_DEFINITIONS,
+  applyEvtStateUpdate,
+  applyInitialOrResetHistoryPage,
+  applyNewerHistoryPage,
+  applyOlderHistoryPage,
+  createEmptyRuntimeProjectionState,
+  createInitialEventStreamState,
+  createVisibilityAwarePoller,
+  deriveOfflineBannerState,
+  flushBufferedEventsToTop,
+  formatBufferedEventsBannerText,
+  formatCapabilityBadgeText,
+  formatCountdownOrFrozen,
+  getCardPrefsStorageKey,
+  moveCardPreferenceStep,
+  normalizeModuleCategory,
+  projectModuleCards,
+  reorderCardPreferences,
+  sanitizeCardPreferences,
+  toggleCardVisibility,
+} from '../engine/logDrawerDomain'
+import type { EvtHistoryResponse, EvtStatePayload } from '../types/logDrawer'
+
+describe('日志监控抽屉纯领域引擎与 protocol:2 双路接口契约 (logDrawerDomain & runtimeLogsApi)', () => {
+  it('严格执行 25 类默认卡片全量零隐藏、9 个世界子面板定义，且真实引擎下 unimplemented 模块强制零假数据污染', () => {
+    expect(DEFAULT_LOG_CARD_MODULES).toHaveLength(25)
+    expect(WORLD_SECTION_DEFINITIONS.map((s) => s.key)).toEqual([
+      'fleet',
+      'reports',
+      'cargo',
+      'chipMine',
+      'boss',
+      'pirate',
+      'radar',
+      'resField',
+      'cityWar',
+    ])
+
+    expect(formatCapabilityBadgeText('mock')).toBe('尚未实现（当前为模拟数据）')
+    expect(formatCapabilityBadgeText('connected')).toBe('已实现')
+    expect(formatCapabilityBadgeText('unimplemented')).toBe('尚未实现')
+
+    // 模拟运行角色：25 类全部标注「尚未实现（当前为模拟数据）」，且准确派生海商王/联盟商船独立激活状态
+    const mockSnapshot = createEmptyRuntimeProjectionState()
+    const appliedMock = applyEvtStateUpdate(mockSnapshot, {
+      success: true,
+      protocol: 2,
+      revision: 3,
+      epoch: 'mock-1-g1',
+      online: true,
+      limited: false,
+      stale: false,
+      runStatus: 'running',
+      updatedAt: 1_797_000_000_000,
+      unchanged: false,
+      engineType: 'mock',
+      capabilities: Object.fromEntries(DEFAULT_LOG_CARD_MODULES.map((m) => [m, 'mock'])),
+      modules: {
+        运行状态: {
+          layout: {
+            projection: {
+              guildShipOpen: true,
+              activities: { seaKing: { status: 'open', open: true } },
+              world: { schemaVersion: 1, resources: { known: true, data: { seed: 9500 } } },
+            },
+          },
+        },
+        工厂: { layout: { headerStats: [{ label: '槽位', value: '18/24' }] } },
+        海商王: { layout: { headerStats: [{ label: '利润', value: '+3420' }] } },
+        联盟商船: { layout: { headerStats: [{ label: '品质', value: '红船' }] } },
+      },
+    })
+
+    const mockCards = projectModuleCards({
+      engineType: 'mock',
+      capabilities: appliedMock.capabilities,
+      projectionState: appliedMock,
+      cardPrefs: sanitizeCardPreferences(null),
+    })
+    expect(mockCards).toHaveLength(25)
+    expect(mockCards.every((c) => c.badgeText === '尚未实现（当前为模拟数据）')).toBe(true)
+    expect(mockCards.find((c) => c.module === '海商王')?.standaloneActive).toBe(true)
+    expect(mockCards.find((c) => c.module === '联盟商船')?.standaloneActive).toBe(true)
+
+    // 真实视觉引擎角色：25 类卡片全量保留零隐藏；connected 展示真实数据，unimplemented 静态展示「尚未实现」且剥离任何残余模拟载荷
+    const realState = applyEvtStateUpdate(createEmptyRuntimeProjectionState(), {
+      success: true,
+      protocol: 2,
+      revision: 1,
+      epoch: 'vision-2-ep',
+      online: true,
+      limited: false,
+      stale: false,
+      runStatus: 'running',
+      updatedAt: 1_797_000_005_000,
+      unchanged: false,
+      engineType: 'wechat_vision',
+      capabilities: {
+        工厂: 'connected',
+        资源: 'connected',
+        世界: 'unimplemented',
+        英雄: 'unimplemented',
+      },
+      modules: {
+        工厂: { layout: { headerStats: [{ label: '真实队列', value: '4/4' }] } },
+        // 即使异常传入了未实现模块的残余字段，投影层也必须强制剥离清零
+        英雄: { layout: { headerStats: [{ label: '伪造战力', value: '999万' }] } },
+      },
+    })
+
+    const realCards = projectModuleCards({
+      engineType: 'wechat_vision',
+      capabilities: realState.capabilities,
+      projectionState: realState,
+      cardPrefs: sanitizeCardPreferences(null),
+    })
+    expect(realCards).toHaveLength(25)
+
+    const factoryCard = realCards.find((c) => c.module === '工厂')!
+    expect(factoryCard.capability).toBe('connected')
+    expect(factoryCard.badgeText).toBe('已实现')
+    expect(factoryCard.isStaticUnimplemented).toBe(false)
+    expect(factoryCard.layout?.headerStats?.[0]?.value).toBe('4/4')
+
+    const heroCard = realCards.find((c) => c.module === '英雄')!
+    expect(heroCard.capability).toBe('unimplemented')
+    expect(heroCard.badgeText).toBe('尚未实现')
+    expect(heroCard.isStaticUnimplemented).toBe(true)
+    expect(heroCard.layout).toBeNull()
+    expect(heroCard.latest).toBeNull()
+  })
+
+  it('卡片偏好清洗剔除旧排除名、自动补齐完整 25 类卡片，并支持拖拽排序、步进调序与显隐切换', () => {
+    expect(getCardPrefsStorageKey(42)).toBe('fkssj:evt-cards:v1:42')
+
+    const sanitized = sanitizeCardPreferences({
+      version: 1,
+      order: ['工厂', '全部', '城战', '硅矿', '农田', '工厂', '   '],
+      hidden: ['钻石统计', '全部', '未知旧卡', '竞技场'],
+    })
+    expect(sanitized.order).toHaveLength(25)
+    expect(sanitized.order.slice(0, 2)).toEqual(['工厂', '农田'])
+    expect(sanitized.hidden).toEqual(['钻石统计', '竞技场'])
+
+    const dragged = reorderCardPreferences(sanitized, '世界', '工厂')
+    expect(dragged.order.slice(0, 3)).toEqual(['世界', '工厂', '农田'])
+
+    const moved = moveCardPreferenceStep(dragged, 0, 1)
+    expect(moved.order.slice(0, 3)).toEqual(['工厂', '世界', '农田'])
+
+    const toggled = toggleCardVisibility(moved, '钻石统计', true)
+    expect(toggled.hidden).toEqual(['竞技场'])
+  })
+
+  it('evt-state 归约器支持同 epoch 无变化保持、chatCursor 轻量增量 upsert 合并与跨 epoch 自动清空重建', () => {
+    const initPayload: EvtStatePayload = {
+      success: true,
+      protocol: 2,
+      revision: 10,
+      epoch: 'ep-100',
+      online: true,
+      limited: false,
+      stale: false,
+      runStatus: 'running',
+      updatedAt: 1_000_000,
+      unchanged: false,
+      modules: {
+        工厂: { layout: { headerStats: [{ label: '在产', value: 5 }] } },
+        聊天: {
+          layout: {
+            chat: {
+              cursor: 'chat:ep-100:2',
+              reset: true,
+              unchanged: false,
+              messages: [
+                {
+                  id: 'm1',
+                  channel: 'world',
+                  text: '第一条世界消息',
+                  timestamp: 999_000,
+                  sender: { nickname: '舰长A' },
+                },
+                {
+                  id: 'm2',
+                  channel: 'guild',
+                  text: '第一条联盟消息',
+                  timestamp: 1_000_000,
+                  sender: { nickname: '盟主B' },
+                },
+              ],
+              order: ['m1', 'm2'],
+              peers: [{ id: 'p1', nickname: '副盟主' }],
+            },
+          },
+        },
+      },
+    }
+
+    const s1 = applyEvtStateUpdate(createEmptyRuntimeProjectionState(), initPayload)
+    expect(s1.revision).toBe(10)
+    expect(s1.chat.cursor).toBe('chat:ep-100:2')
+    expect(s1.chat.messages.map((m) => m.id)).toEqual(['m1', 'm2'])
+
+    // 1. unchanged=true -> 完整保留工厂与聊天状态
+    const s2 = applyEvtStateUpdate(s1, {
+      ...initPayload,
+      unchanged: true,
+      modules: {},
+    })
+    expect(s2.modules['工厂']).toEqual(s1.modules['工厂'])
+    expect(s2.chat.messages).toHaveLength(2)
+
+    // 2. 仅聊天变化：轻量 chatCursor 增量 upsert -> 不影响工厂等其余模块，精确合并追加新消息
+    const s3 = applyEvtStateUpdate(s2, {
+      ...initPayload,
+      unchanged: false,
+      modules: {
+        聊天: {
+          layout: {
+            chat: {
+              cursor: 'chat:ep-100:3',
+              reset: false,
+              unchanged: false,
+              upsert: [
+                {
+                  id: 'm3',
+                  channel: 'private',
+                  peerId: 'p1',
+                  text: '新增私聊增量消息',
+                  timestamp: 1_005_000,
+                  sender: { nickname: '副盟主' },
+                },
+              ],
+              order: ['m1', 'm2', 'm3'],
+              peers: [{ id: 'p1', nickname: '副盟主' }],
+            },
+          },
+        },
+      },
+    })
+    expect(s3.modules['工厂']).toEqual(s1.modules['工厂'])
+    expect(s3.chat.cursor).toBe('chat:ep-100:3')
+    expect(s3.chat.messages.map((m) => m.id)).toEqual(['m1', 'm2', 'm3'])
+
+    // 3. 跨 epoch 切换 -> 清空旧 epoch 的工厂快照与旧聊天记录
+    const s4 = applyEvtStateUpdate(s3, {
+      ...initPayload,
+      epoch: 'ep-200',
+      revision: 1,
+      modules: {},
+    })
+    expect(s4.epoch).toBe('ep-200')
+    expect(s4.modules['工厂']).toBeUndefined()
+    expect(s4.chat.messages).toEqual([])
+    expect(s4.chat.cursor).toBeNull()
+  })
+
+  it('事件流支持游标回翻、离开顶端阅读时新事件进入顶部待读缓冲区，且收到 410 Gone 自动剥离游标重拉最新页', async () => {
+    expect(normalizeModuleCategory('兑换码领取')).toBe('福利')
+    expect(normalizeModuleCategory('英雄经验副本')).toBe('试炼副本')
+    expect(normalizeModuleCategory('主线闯关')).toBe('闯关')
+
+    const headResp: EvtHistoryResponse = {
+      success: true,
+      protocol: 2,
+      epoch: 'ep-1',
+      events: [
+        { id: 'e3', ts: 3000, module: '工厂', status: 'success', title: '事件3', desc: '' },
+        { id: 'e2', ts: 2000, module: '农田', status: 'success', title: '事件2', desc: '' },
+      ],
+      nextCursor: 'v2:ep-1:2000:2',
+      liveCursor: 'v2:ep-1:3000:3',
+      hasMore: true,
+      availableFrom: 1000,
+      modules: [
+        { module: '工厂', count: 1 },
+        { module: '农田', count: 1 },
+      ],
+    }
+
+    let stream = applyInitialOrResetHistoryPage(createInitialEventStreamState(), headResp, null)
+    expect(stream.events.map((e) => e.id)).toEqual(['e3', 'e2'])
+
+    // 向下滚动游标回翻 older
+    stream = applyOlderHistoryPage(stream, {
+      ...headResp,
+      events: [{ id: 'e1', ts: 1000, module: '福利', status: 'info', title: '事件1', desc: '' }],
+      nextCursor: 'v2:ep-1:1000:1',
+      hasMore: false,
+    })
+    expect(stream.events.map((e) => e.id)).toEqual(['e3', 'e2', 'e1'])
+    expect(stream.hasMore).toBe(false)
+
+    // 用户离开顶端查阅旧记录（isAtTop = false）时，新到达事件进入顶部缓冲区而不打断当前列表
+    stream = applyNewerHistoryPage(
+      stream,
+      {
+        ...headResp,
+        events: [
+          { id: 'e5', ts: 5000, module: '世界', status: 'info', title: '新事件5', desc: '' },
+          { id: 'e4', ts: 4000, module: '工厂', status: 'success', title: '新事件4', desc: '' },
+        ],
+        nextCursor: 'v2:ep-1:5000:5',
+        liveCursor: 'v2:ep-1:5000:5',
+      },
+      false
+    )
+    expect(stream.events.map((e) => e.id)).toEqual(['e3', 'e2', 'e1'])
+    expect(stream.bufferedEvents.map((e) => e.id)).toEqual(['e5', 'e4'])
+    expect(formatBufferedEventsBannerText(stream.bufferedEvents.length)).toBe(
+      '有 2 条新事件，点击查看'
+    )
+
+    // 点击顶部缓冲提示条：合并到顶端并清空缓冲区
+    stream = flushBufferedEventsToTop(stream)
+    expect(stream.bufferedEvents).toHaveLength(0)
+    expect(stream.events.map((e) => e.id)).toEqual(['e5', 'e4', 'e3', 'e2', 'e1'])
+
+    // 验证收到 HTTP 410 Gone 时自动剥离过期游标并重拉最新头页
+    const requestedUrls: string[] = []
+    const fakeFetch: typeof fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input)
+      requestedUrls.push(url)
+      if (url.includes('cursor=v2%3Astale-ep%3A1000%3A1')) {
+        return new Response(JSON.stringify({ detail: '事件游标所属 epoch 已失效' }), {
+          status: 410,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      return new Response(
+        JSON.stringify({
+          code: 200,
+          success: true,
+          data: headResp,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    }) as typeof fetch
+
+    const api = createRuntimeLogsApi(fakeFetch)
+    await expect(
+      api.getEvtHistory({ id: 9, direction: 'older', cursor: 'v2:stale-ep:1000:1' })
+    ).rejects.toBeInstanceOf(CursorExpiredError)
+
+    const fallbackResult = await fetchEvtHistoryWithGoneFallback(api, {
+      id: 9,
+      direction: 'older',
+      cursor: 'v2:stale-ep:1000:1',
+      module: '工厂',
+    })
+    expect(fallbackResult.resetByGone).toBe(true)
+    expect(fallbackResult.response.epoch).toBe('ep-1')
+    expect(requestedUrls.slice(-2)).toEqual([
+      '/api/game-accounts/evt-history?id=9&direction=older&limit=200&cursor=v2%3Astale-ep%3A1000%3A1&module=%E5%B7%A5%E5%8E%82',
+      '/api/game-accounts/evt-history?id=9&direction=older&limit=200&module=%E5%B7%A5%E5%8E%82',
+    ])
+  })
+
+  it('离线/停机状态展示保留横幅并严格冻结卡片倒计时，60秒可见性感知轮询在后台暂停、切回立即刷新', async () => {
+    expect(LOG_POLL_INTERVAL_MS).toBe(60_000)
+
+    const targetEndMs = 2_000_000
+    const snapAtMs = 1_900_000 // 快照同步时刻剩余 100s (01:40)
+    const browserNowMs = 1_960_000 // 浏览器墙钟已过 60s，若在线则剩余 40s (00:40)
+
+    const liveCd = formatCountdownOrFrozen({
+      targetMs: targetEndMs,
+      nowMs: browserNowMs,
+      snapshotUpdatedAtMs: snapAtMs,
+      online: true,
+      runStatus: 'running',
+    })
+    expect(liveCd.frozen).toBe(false)
+    expect(liveCd.remainingSeconds).toBe(40)
+    expect(liveCd.text).toBe('00:40')
+
+    // 停机离线后：倒计时严格冻结在快照时刻的 01:40，绝不随浏览器墙钟继续递减
+    const frozenOfflineCd = formatCountdownOrFrozen({
+      targetMs: targetEndMs,
+      nowMs: browserNowMs,
+      snapshotUpdatedAtMs: snapAtMs,
+      online: false,
+      runStatus: 'stopped',
+    })
+    expect(frozenOfflineCd.frozen).toBe(true)
+    expect(frozenOfflineCd.remainingSeconds).toBe(100)
+    expect(frozenOfflineCd.text).toContain('01:40')
+
+    const offlineBanner = deriveOfflineBannerState({
+      nickname: '深海一号',
+      isStarted: false,
+      online: false,
+      runStatus: 'stopped',
+      updatedAt: snapAtMs,
+    })
+    expect(offlineBanner.visible).toBe(true)
+    expect(offlineBanner.kind).toBe('offline')
+
+    // 60 秒可见性感知轮询器：后台暂停，切回前台立即触发一次双路刷新
+    let hidden = false
+    let tickCalls = 0
+    let scheduledCallback: (() => void) | null = null
+
+    const poller = createVisibilityAwarePoller({
+      intervalMs: LOG_POLL_INTERVAL_MS,
+      isHidden: () => hidden,
+      onPoll: async () => {
+        tickCalls += 1
+      },
+      setTimer: ((fn: () => void) => {
+        scheduledCallback = fn
+        return 1 as unknown as ReturnType<typeof setTimeout>
+      }) as typeof setTimeout,
+      clearTimer: (() => {
+        scheduledCallback = null
+      }) as typeof clearTimeout,
+    })
+
+    poller.start()
+    expect(scheduledCallback).not.toBeNull()
+
+    // 页签切入后台：定时器触发时跳过网络轮询
+    hidden = true
+    await poller.triggerScheduledTickForTest()
+    expect(tickCalls).toBe(0)
+
+    // 页签切回前台：立即触发一次刷新
+    hidden = false
+    await poller.handleVisibilityChange()
+    expect(tickCalls).toBe(1)
+    poller.stop()
+  })
+})

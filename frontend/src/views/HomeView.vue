@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { message } from 'ant-design-vue'
+import { ref } from 'vue'
 import BatchQueueBar from '../components/BatchQueueBar.vue'
+import ConfigShareModal from '../components/config/ConfigShareModal.vue'
 import { deriveRoleStatusPresentation } from '../engine/roleProfileDomain'
 import {
   consoleStore,
@@ -17,7 +18,10 @@ const emit = defineEmits<{
   (e: 'delete-role', role: RoleProfile): void
   (e: 'open-config', role: RoleProfile): void
   (e: 'open-redeem'): void
+  (e: 'open-logs', role: RoleProfile): void
 }>()
+
+const batchShareOpen = ref(false)
 
 function isBusy(id: number): boolean {
   return consoleStore.busyRoleIds.includes(id) || consoleStore.batchQueue.running
@@ -26,23 +30,14 @@ function isBusy(id: number): boolean {
 function isRoleSelected(id: number): boolean {
   return consoleStore.selectedRoleIds.includes(id)
 }
-
-function notifyUpcomingFeature(role: RoleProfile, target: 'config' | 'logs') {
-  if (target === 'config') {
-    message.info(
-      `角色「${role.nickname}」已初始化完整 672 项默认期望配置（修订 #v${role.configRevision}），九大玩法配置中心将在后续工单接入。`
-    )
-  } else {
-    message.info(
-      `角色「${role.nickname}」25 类模块化运行快照与分页事件抽屉将在后续工单接入。`
-    )
-  }
-}
 </script>
 
 <template>
   <main class="accounts-container">
-    <BatchQueueBar @open-redeem="emit('open-redeem')" />
+    <BatchQueueBar
+      @open-redeem="emit('open-redeem')"
+      @open-batch-share="batchShareOpen = true"
+    />
     <a-spin :spinning="consoleStore.loading">
       <div class="accounts-grid">
         <article
@@ -235,7 +230,7 @@ function notifyUpcomingFeature(role: RoleProfile, target: 'config' | 'logs') {
             <button
               type="button"
               class="ss-btn-action ss-btn-primary"
-              @click="notifyUpcomingFeature(role, 'logs')"
+              @click="emit('open-logs', role)"
             >
               查看日志
             </button>
@@ -259,5 +254,11 @@ function notifyUpcomingFeature(role: RoleProfile, target: 'config' | 'logs') {
         </div>
       </div>
     </a-spin>
+
+    <ConfigShareModal
+      v-model:open="batchShareOpen"
+      mode="batch-only"
+      :initial-target-ids="consoleStore.selectedRoleIds"
+    />
   </main>
 </template>

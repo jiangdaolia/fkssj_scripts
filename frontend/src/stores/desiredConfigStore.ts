@@ -18,6 +18,7 @@ import {
   SCHEMA_TABS,
   cloneDefaultDesiredConfig,
 } from '../engine/schemaEngine'
+import { applySharePreviewToDraft, type SharePreviewResponse } from '../engine/shareDomain'
 import type { RoleProfile } from '../types/console'
 import type {
   AccountCapabilitiesPayload,
@@ -86,6 +87,16 @@ export const liveUnknownCatalogRefs = computed<UnknownCatalogRef[]>(() => {
 
 export function notifyDraftMutated(): void {
   desiredConfigStore.dirtyTick += 1
+}
+
+export function applySharePreviewToCurrentDraft(preview: SharePreviewResponse): void {
+  const { nextDraft, unknownCatalogRefs } = applySharePreviewToDraft(
+    desiredConfigStore.configDraft,
+    preview
+  )
+  desiredConfigStore.configDraft = nextDraft
+  desiredConfigStore.unknownCatalogRefs = unknownCatalogRefs
+  notifyDraftMutated()
 }
 
 function syncRoleRevisionInConsoleStore(accountId: number, nextRevision: number): void {
