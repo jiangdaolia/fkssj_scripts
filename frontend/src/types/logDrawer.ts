@@ -1,0 +1,274 @@
+import type { CapabilityStatus, EngineType, RoleCardSummary } from './console'
+
+export interface CardPreferences {
+  version: number
+  order: string[]
+  hidden: string[]
+}
+
+export type ChatChannel = 'world' | 'system' | 'private' | 'guild'
+
+export interface ChatSender {
+  playerId?: string
+  nickname: string
+}
+
+export interface ChatPeer {
+  id: string
+  nickname: string
+}
+
+export interface ChatMessageItem {
+  id: string
+  channel: ChatChannel
+  peerId?: string
+  text: string
+  richText?: string
+  timestamp: number
+  sender: ChatSender
+  msgSeq?: number
+}
+
+export interface RawChatDeltaPayload {
+  cursor?: string | null
+  unchanged?: boolean
+  reset?: boolean
+  messages?: ChatMessageItem[]
+  upsert?: ChatMessageItem[]
+  order?: string[]
+  peers?: ChatPeer[]
+  loaded?: Partial<Record<ChatChannel, boolean>>
+}
+
+export interface ChatStateProjection {
+  cursor: string | null
+  messages: ChatMessageItem[]
+  peers: ChatPeer[]
+  loaded: Record<ChatChannel, boolean>
+}
+
+export interface HeaderStatChip {
+  label: string
+  value: string | number
+  color?: string
+}
+
+export interface KvItem {
+  label: string
+  value: string | number
+}
+
+export interface GainItem {
+  icon?: string
+  name: string
+  count: number | string
+}
+
+export interface ProgressPayload {
+  current: number
+  total: number
+  label?: string
+  color?: string
+  warn?: boolean
+  danger?: boolean
+}
+
+export interface GridItemPayload {
+  id?: string
+  label: string
+  icon?: string
+  value?: string | number
+  sub?: string
+  subtitle?: string
+  status?: string
+  color?: string
+  badge?: string
+  badgeColor?: string
+  countdown?: number | string
+  arrivalAt?: number | null
+  progress?: ProgressPayload
+  multiProgress?: ProgressPayload[]
+}
+
+export interface TableColumnDef {
+  key: string
+  label: string
+  colorKey?: string
+}
+
+export interface TablePayload {
+  id?: string
+  label?: string
+  kind?: string
+  defaultOpen?: boolean
+  columns?: TableColumnDef[]
+  rows?: Array<Record<string, any>>
+}
+
+export interface RankItemPayload {
+  id?: string | number
+  rank: number
+  name: string
+  value?: string | number
+  score?: string | number
+  badge?: string
+  badgeColor?: string
+  highlight?: boolean
+  details?: KvItem[]
+}
+
+export interface ModuleLatestEvent {
+  ts?: number
+  status?: string
+  title?: string
+  desc?: string
+  gains?: GainItem[]
+  meta?: Record<string, any>
+}
+
+export interface ModuleLayoutPayload {
+  schemaVersion?: number
+  subtitle?: string
+  timeline?: boolean
+  alert?: { type?: string; message?: string } | null
+  headerStats?: HeaderStatChip[]
+  tags?: Array<{ label: string; value?: string | number; color?: string }>
+  kvList?: KvItem[]
+  metrics?: KvItem[]
+  meta?: Record<string, any>
+  grid?: {
+    columns?: number
+    items?: GridItemPayload[]
+  }
+  statGridLabel?: string
+  statGrid?: KvItem[]
+  rankListLabel?: string
+  rankList?: RankItemPayload[]
+  table?: TablePayload
+  tables?: TablePayload[]
+  overview?: Record<string, any>
+  chat?: RawChatDeltaPayload
+  projection?: Record<string, any>
+}
+
+export interface RawModuleState {
+  updatedAt?: number
+  latest?: ModuleLatestEvent
+  layout?: ModuleLayoutPayload
+}
+
+export interface EvtStatePayload {
+  success: boolean
+  protocol: number
+  revision: number
+  epoch: string
+  online: boolean
+  limited: boolean
+  stale: boolean
+  runStatus?: string
+  updatedAt: number
+  unchanged: boolean
+  engineType?: EngineType
+  capabilities?: Record<string, CapabilityStatus>
+  cardPrefs?: CardPreferences
+  roleCard?: RoleCardSummary
+  roleEntities?: Record<string, any> | null
+  modules: Record<string, RawModuleState>
+}
+
+export type EvtHistoryDirection = 'older' | 'newer'
+
+export interface EvtHistoryItem {
+  id: string
+  seq?: number
+  epoch?: string
+  ts: number
+  module: string
+  status: string
+  title: string
+  desc: string
+  waitReason?: string
+  errorReason?: string
+  kv?: KvItem[]
+  gains?: GainItem[]
+  meta?: Record<string, any>
+}
+
+export interface ModuleEventCount {
+  module: string
+  count: number
+}
+
+export interface EvtHistoryResponse {
+  success: boolean
+  protocol: number
+  epoch: string
+  events: EvtHistoryItem[]
+  nextCursor: string | null
+  liveCursor: string | null
+  hasMore: boolean
+  availableFrom: number | null
+  retainedFrom?: number | null
+  retainedTo?: number | null
+  modules: ModuleEventCount[]
+}
+
+export type WorldSectionKey =
+  | 'fleet'
+  | 'reports'
+  | 'cargo'
+  | 'chipMine'
+  | 'boss'
+  | 'pirate'
+  | 'radar'
+  | 'resField'
+  | 'cityWar'
+
+export interface WorldSectionDefinition {
+  key: WorldSectionKey
+  name: string
+}
+
+export interface RuntimeProjectionState {
+  epoch: string | null
+  revision: number | null
+  online: boolean
+  limited: boolean
+  stale: boolean
+  runStatus: string
+  updatedAt: number
+  engineType: EngineType
+  capabilities: Record<string, CapabilityStatus>
+  roleCard: RoleCardSummary | null
+  roleEntities: Record<string, any> | null
+  modules: Record<string, RawModuleState>
+  chat: ChatStateProjection
+}
+
+export interface ProjectedModuleCard {
+  module: string
+  shortLabel: string
+  capability: CapabilityStatus
+  badgeText: string
+  isStaticUnimplemented: boolean
+  userHidden: boolean
+  standaloneActive: boolean
+  standaloneNote: string
+  updatedAt: number
+  latest: ModuleLatestEvent | null
+  layout: ModuleLayoutPayload | null
+  world: Record<string, any> | null
+  chat: ChatStateProjection | null
+}
+
+export interface EventStreamState {
+  activeModule: string | null
+  epoch: string | null
+  events: EvtHistoryItem[]
+  bufferedEvents: EvtHistoryItem[]
+  nextOlderCursor: string | null
+  liveCursor: string | null
+  hasMore: boolean
+  availableFrom: number | null
+  moduleCounts: Record<string, number>
+}

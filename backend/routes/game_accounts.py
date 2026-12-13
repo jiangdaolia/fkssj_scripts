@@ -1,0 +1,440 @@
+"""本地角色档案 CRUD、排序与状态查询路由（免商业鉴权）。"""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any, Literal
+
+from fastapi import APIRouter, HTTPException, Query, Request, status
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from backend.catalog.provider import CatalogProvider
+from backend.engine.lifecycle import AccountLifecycleScheduler
+from backend.engine.protocol import ExecutionEngine
+from backend.schema.assets import StaticAssetBundle
+from backend.schema.normalizer import collect_unknown_catalog_refs
+from backend.store.database import StateStore
+
+router = APIRouter(prefix="/api/game-accounts", tags=["game-accounts"])
+
+EngineType = Literal["mock", "wechat_vision"]
+
+
+class EngineBindingPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    engineType: EngineType = "mock"
+    windowTitle: str | None = None
+    windowId: str | int | None = None
+    note: str | None = None
+
+    def to_clean_dict(self) -> dict[str, Any]:
+        result: dict[str, Any] = {"engineType": self.engineType}
+        if self.windowTitle is not None and self.windowTitle.strip():
+            result["windowTitle"] = self.windowTitle.strip()
+        if self.windowId is not None and str(self.windowId).strip():
+            result["windowId"] = self.windowId
+        if self.note is not None and self.note.strip():
+            result["note"] = self.note.strip()
+        return result
+
+
+class CreateAccountPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    nickname: str = Field(..., min_length=1, max_length=64)
+    channel: str = Field(default="微信小游戏", min_length=1, max_length=48)
+    platform: str | None = Field(default=None, max_length=48)
+    serverName: str = Field(default="", max_length=48)
+    server_name: str | None = Field(default=None, max_length=48)
+    serverNo: str = Field(default="", max_length=48)
+    server_no: str | None = Field(default=None, max_length=48)
+    accountCode: str = Field(default="", max_length=64)
+    account_code: str | None = Field(default=None, max_length=64)
+    sortOrder: int | None = None
+    sort_order: int | None = None
+    engineBinding: EngineBindingPayload | None = None
+    engine_binding: EngineBindingPayload | None = None
+
+    @field_validator("nickname")
+    @classmethod
+    def validate_nickname_non_blank(cls, value: str) -> str:
+        trimmed = value.strip()
+        if not trimmed:
+            raise ValueError("角色展示名称不能为空")
+        return trimmed
+
+    @model_validator(mode="after")
+    def validate_channel_non_blank(self) -> "CreateAccountPayload":
+        resolved_channel = (self.platform if self.platform is not None else self.channel).strip()
+        if not resolved_channel:
+            raise ValueError("渠道标识不能为空")
+        self.channel = resolved_channel
+        return self
+
+
+class UpdateAccountPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    nickname: str | None = Field(default=None, max_length=64)
+    channel: str | None = Field(default=None, max_length=48)
+    platform: str | None = Field(default=None, max_length=48)
+    serverName: str | None = Field(default=None, max_length=48)
+    server_name: str | None = Field(default=None, max_length=48)
+    serverNo: str | None = Field(default=None, max_length=48)
+    server_no: str | None = Field(default=None, max_length=48)
+    accountCode: str | None = Field(default=None, max_length=64)
+    account_code: str | None = Field(default=None, max_length=64)
+    sortOrder: int | None = None
+    sort_order: int | None = None
+    engineBinding: EngineBindingPayload | None = None
+    engine_binding: EngineBindingPayload | None = None
+
+    @field_validator("nickname")
+    @classmethod
+    def validate_optional_nickname(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        trimmed = value.strip()
+        if not trimmed:
+            raise ValueError("角色展示名称不能为空")
+        return trimmed
+
+    @field_validator("channel", "platform")
+    @classmethod
+    def validate_optional_channel(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        trimmed = value.strip()
+        if not trimmed:
+            raise ValueError("渠道标识不能为空")
+        return trimmed
+
+
+class ReorderAccountsPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    orderedIds: list[int] = Field(..., min_length=0, max_length=500)
+
+    @field_validator("orderedIds")
+    @classmethod
+    def validate_positive_unique_ids(cls, ids: list[int]) -> list[int]:
+        if any(aid <= 0 for aid in ids):
+            raise ValueError("角色档案 ID 必须为正整数")
+        if len(set(ids)) != len(ids):
+            raise ValueError("orderedIds 包含重复的角色档案 ID")
+        return ids
+
+
+
+class CardPreferencesPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    version: int = 1
+    order: list[str] = Field(default_factory=list, max_length=200)
+    hidden: list[str] = Field(default_factory=list, max_length=200)
+
+
+def _get_store(request: Request) -> StateStore:
+    return request.app.state.store
+
+
+def _get_assets(request: Request) -> StaticAssetBundle:
+    return request.app.state.assets
+
+
+def _get_engine(request: Request, engine_type: str) -> ExecutionEngine:
+    engines: dict[str, ExecutionEngine] = request.app.state.engines
+    return engines.get(engine_type) or engines["mock"]
+
+
+def _get_lifecycle(request: Request) -> AccountLifecycleScheduler:
+    return request.app.state.lifecycle
+
+
+@router.get("/list")
+async def list_game_accounts(request: Request) -> dict[str, Any]:
+    store = _get_store(request)
+    return {
+        "code": 200,
+        "success": True,
+        "data": store.list_accounts(),
+    }
+
+
+@router.get("/player_records")
+async def get_player_records(
+    request: Request,
+    ids: str = Query(default="", description="逗号分隔的角色档案正整数 ID（最多 100 个）"),
+) -> dict[str, Any]:
+    store = _get_store(request)
+    parsed_ids: list[int] = []
+    seen: set[int] = set()
+    for token in ids.split(","):
+        part = token.strip()
+        if not part:
+            continue
+        if not part.isdigit():
+            raise HTTPException(status_code=422, detail=f"非法角色档案 ID: {part}")
+        val = int(part)
+        if val <= 0 or val > 9_007_199_254_740_991:
+            raise HTTPException(status_code=422, detail=f"角色档案 ID 越界: {part}")
+        if val not in seen:
+            seen.add(val)
+            parsed_ids.append(val)
+        if len(parsed_ids) >= 100:
+            break
+
+    return {
+        "code": 200,
+        "msg": "ok",
+        "success": True,
+        "data": {
+            "results": store.get_player_records(parsed_ids),
+        },
+    }
+
+
+@router.post("/reorder")
+async def reorder_game_accounts(
+    payload: ReorderAccountsPayload, request: Request
+) -> dict[str, Any]:
+    store = _get_store(request)
+    try:
+        updated = store.reorder_accounts(payload.orderedIds)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {
+        "code": 200,
+        "success": True,
+        "data": updated,
+    }
+
+
+@router.post("", status_code=status.HTTP_201_CREATED)
+async def create_game_account(payload: CreateAccountPayload, request: Request) -> dict[str, Any]:
+    store = _get_store(request)
+    assets = _get_assets(request)
+
+    binding_model = payload.engineBinding or payload.engine_binding or EngineBindingPayload()
+    server_name = (
+        payload.server_name if payload.server_name is not None else payload.serverName
+    ).strip()
+    server_no = (payload.server_no if payload.server_no is not None else payload.serverNo).strip()
+    account_code = (
+        payload.account_code if payload.account_code is not None else payload.accountCode
+    ).strip()
+    sort_order = payload.sort_order if payload.sort_order is not None else payload.sortOrder
+
+    created = store.create_account(
+        nickname=payload.nickname,
+        channel=payload.channel,
+        server_name=server_name,
+        server_no=server_no,
+        account_code=account_code,
+        sort_order=sort_order,
+        engine_binding=binding_model.to_clean_dict(),
+        default_desired_config=assets.clone_default_desired_config(),
+        default_card_prefs=assets.default_card_preferences(),
+    )
+    return {
+        "code": 200,
+        "success": True,
+        "data": created,
+    }
+
+
+@router.patch("/{account_id}")
+async def update_game_account(
+    account_id: int, payload: UpdateAccountPayload, request: Request
+) -> dict[str, Any]:
+    store = _get_store(request)
+    existing = store.get_account(account_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
+
+    channel = payload.platform if payload.platform is not None else payload.channel
+    server_name_raw = (
+        payload.server_name if payload.server_name is not None else payload.serverName
+    )
+    server_no_raw = payload.server_no if payload.server_no is not None else payload.serverNo
+    account_code_raw = (
+        payload.account_code if payload.account_code is not None else payload.accountCode
+    )
+    sort_order = payload.sort_order if payload.sort_order is not None else payload.sortOrder
+    binding_model = payload.engineBinding or payload.engine_binding
+    clean_binding = binding_model.to_clean_dict() if binding_model is not None else None
+
+    old_engine_type = str(existing["engineBinding"].get("engineType", "mock"))
+    new_engine_type = (
+        str(clean_binding.get("engineType", old_engine_type))
+        if clean_binding is not None
+        else old_engine_type
+    )
+    engine_type_changed = new_engine_type != old_engine_type
+    was_started = bool(existing["isStarted"])
+
+    if engine_type_changed:
+        await _get_lifecycle(request).stop_and_wait(
+            account_id,
+            _get_engine(request, old_engine_type),
+            was_started=was_started,
+        )
+
+    updated = store.update_account(
+        account_id,
+        nickname=payload.nickname,
+        channel=channel,
+        server_name=server_name_raw.strip() if server_name_raw is not None else None,
+        server_no=server_no_raw.strip() if server_no_raw is not None else None,
+        account_code=account_code_raw.strip() if account_code_raw is not None else None,
+        sort_order=sort_order,
+        engine_binding=clean_binding,
+    )
+    assert updated is not None
+
+    if engine_type_changed:
+        rebind_epoch = f"rebind-{new_engine_type}-{account_id}-{updated['updatedAt']}"
+        store.reset_runtime_snapshot_for_rebind(account_id, new_epoch=rebind_epoch)
+        updated = store.get_account(account_id)
+
+    return {
+        "code": 200,
+        "success": True,
+        "data": updated,
+    }
+
+
+@router.post("/{account_id}/start")
+async def start_game_account(account_id: int, request: Request) -> dict[str, Any]:
+    store = _get_store(request)
+    existing = store.get_account(account_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
+    if existing["isStarted"] and existing.get("runStatus") != "error":
+        return {"code": 200, "success": True, "data": existing}
+
+    cfg = store.get_account_config(account_id)
+    assert cfg is not None
+    accepted = store.begin_account_start(account_id)
+    engine = _get_engine(request, str(existing["engineBinding"].get("engineType", "mock")))
+    _get_lifecycle(request).schedule_start(
+        account_id,
+        engine,
+        cfg["desiredConfig"],
+        int(cfg["configRevision"]),
+    )
+    # 让出一次事件循环微步使后台任务启动至首个真实异步挂起点，但不等待慢速 I/O 完成
+    await asyncio.sleep(0)
+    return {"code": 200, "success": True, "data": accepted}
+
+
+@router.post("/{account_id}/stop")
+async def stop_game_account(account_id: int, request: Request) -> dict[str, Any]:
+    store = _get_store(request)
+    existing = store.get_account(account_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
+    if not existing["isStarted"] and not existing.get("syncing"):
+        updated = store.set_account_started(account_id, False)
+        return {"code": 200, "success": True, "data": updated}
+
+    accepted = store.begin_account_stop(account_id)
+    engine = _get_engine(request, str(existing["engineBinding"].get("engineType", "mock")))
+    _get_lifecycle(request).schedule_stop(account_id, engine)
+    await asyncio.sleep(0)
+    return {"code": 200, "success": True, "data": accepted}
+
+
+@router.delete("/{account_id}")
+async def delete_game_account(account_id: int, request: Request) -> dict[str, Any]:
+    store = _get_store(request)
+    existing = store.get_account(account_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
+
+    engine = _get_engine(request, str(existing["engineBinding"].get("engineType", "mock")))
+    await _get_lifecycle(request).stop_and_wait(
+        account_id,
+        engine,
+        was_started=bool(existing["isStarted"]),
+    )
+
+    deleted = store.delete_account(account_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
+
+    return {
+        "code": 200,
+        "success": True,
+        "data": {"deletedId": account_id},
+    }
+
+
+@router.get("/{account_id}/config")
+async def get_game_account_config(account_id: int, request: Request) -> dict[str, Any]:
+    store = _get_store(request)
+    cfg = store.get_account_config(account_id)
+    if cfg is None:
+        raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
+    assets = _get_assets(request)
+    catalog_provider: CatalogProvider = request.app.state.catalog
+    unknown_refs = collect_unknown_catalog_refs(
+        cfg["desiredConfig"], assets, catalog_provider.get_catalog()
+    )
+    return {
+        "code": 200,
+        "success": True,
+        "data": {
+            **cfg,
+            "unknownCatalogRefs": unknown_refs,
+        },
+    }
+
+
+@router.get("/{account_id}/config/revisions")
+async def list_game_account_config_revisions(account_id: int, request: Request) -> dict[str, Any]:
+    store = _get_store(request)
+    revs = store.list_config_revisions(account_id)
+    if revs is None:
+        raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
+    return {
+        "code": 200,
+        "success": True,
+        "data": revs,
+    }
+
+
+@router.get("/{account_id}/card-prefs")
+async def get_game_account_card_prefs(account_id: int, request: Request) -> dict[str, Any]:
+    store = _get_store(request)
+    prefs = store.get_account_card_prefs(account_id)
+    if prefs is None:
+        raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
+    return {
+        "code": 200,
+        "success": True,
+        "data": prefs,
+    }
+
+
+@router.put("/{account_id}/card-prefs")
+async def update_game_account_card_prefs(
+    account_id: int, payload: CardPreferencesPayload, request: Request
+) -> dict[str, Any]:
+    store = _get_store(request)
+    saved = store.save_account_card_prefs(
+        account_id,
+        {
+            "version": payload.version,
+            "order": payload.order,
+            "hidden": payload.hidden,
+        },
+    )
+    if saved is None:
+        raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
+    return {
+        "code": 200,
+        "success": True,
+        "data": saved,
+    }

@@ -1,0 +1,1543 @@
+{
+  "catalogVersion": 1,
+  "source": {
+    "retrievedAt": "2026-12-13T02:52:25+08:00",
+    "html": "https://fkssj.aigame360.com/",
+    "assets": [
+      {
+        "url": "https://fkssj.aigame360.com/assets/index-BZvY-Wkg.js",
+        "sha256": "8b0d652c7a640832b5436319c969a2debe115987c1d59b48d2a2a4c5f79539b9"
+      },
+      {
+        "url": "https://fkssj.aigame360.com/assets/index-CoLK0HHZ.css",
+        "sha256": "b0a91b5ab56fa0ad6aae0ef2da48c63a05a9e14963fe823362ecd78a21060bc1"
+      }
+    ],
+    "notes": "公开 bundle 的静态消费契约。paths 为相对各 shape 根对象的属性路径，[] 表示数组项，[键] 表示动态键。字段的出现条件由渲染规则决定。缺少固定字段的通用卡片使用服务端提供的列定义和任意行键。",
+    "anchorFormat": "原始 JS 文件从零开始的 UTF-8 字节范围，右端不含。有些范围只定位组件名或函数起始。",
+    "anchors": {
+      "BatchAccountActions": [
+        2026403,
+        2026431
+      ],
+      "Fve": [
+        2221547,
+        2229053
+      ],
+      "EvtTimeline": [
+        2256116,
+        2256136
+      ],
+      "Awe": [
+        2834601,
+        2836597
+      ],
+      "WorldDataValue": [
+        2867972,
+        2867994
+      ],
+      "WorldReports": [
+        2877830,
+        2877851
+      ],
+      "WorldFleetOverview": [
+        2892036,
+        2892063
+      ],
+      "WorldResourceOverview": [
+        2899585,
+        2899615
+      ],
+      "WorldCargoOverview": [
+        2921410,
+        2921436
+      ],
+      "WorldPirateOverview": [
+        2934012,
+        2934039
+      ],
+      "WorldMapCanvas": [
+        2958591,
+        2958614
+      ],
+      "WorldMapDetails": [
+        3003390,
+        3003414
+      ],
+      "WorldMapOverview": [
+        3027798,
+        3027823
+      ],
+      "WorldMineOverview": [
+        3054385,
+        3054411
+      ],
+      "WorldBossOverview": [
+        3066739,
+        3066765
+      ],
+      "WorldRadarOverview": [
+        3073717,
+        3073745
+      ],
+      "WorldCardView": [
+        3095629,
+        3095651
+      ],
+      "EventProductItems": [
+        3139674,
+        3139700
+      ],
+      "EventOverviewTrade": [
+        3153038,
+        3153065
+      ],
+      "EventModuleOverview": [
+        3181687,
+        3181715
+      ],
+      "HPe": [
+        3233158,
+        3234644
+      ],
+      "EventChat": [
+        3240343,
+        3240361
+      ],
+      "EventOverviewTable": [
+        3252413,
+        3252437
+      ],
+      "EventMaterialMatrix": [
+        3264715,
+        3264743
+      ],
+      "FactoryDisplayManager": [
+        3294390,
+        3294422
+      ],
+      "EventWelfareTotals": [
+        3306762,
+        3306789
+      ],
+      "HeroRaidActivitySummary": [
+        3311747,
+        3311778
+      ],
+      "EvtRankList": [
+        3320152,
+        3320172
+      ],
+      "EvtDecisionValue": [
+        3329689,
+        3329713
+      ],
+      "EventCardView": [
+        3343497,
+        3343525
+      ],
+      "EventCategoryNav": [
+        3412406,
+        3412430
+      ],
+      "EventCardManager": [
+        3428266,
+        3428291
+      ],
+      "PBe": [
+        3439048,
+        3454205
+      ],
+      "LogViewModal": [
+        3462058,
+        3462079
+      ],
+      "Dashboard": [
+        4978166,
+        4978184
+      ],
+      "WorldBossTime": [
+        5101099,
+        5101121
+      ],
+      "vTe": [
+        3081305,
+        3081315
+      ],
+      "Gwe": [
+        2856045,
+        2856055
+      ],
+      "jHe": [
+        3593723,
+        3593733
+      ],
+      "cWe": [
+        3636579,
+        3636589
+      ],
+      "Pe": [
+        3676030,
+        3676038
+      ],
+      "Ct": [
+        3699817,
+        3699825
+      ],
+      "Jze": [
+        3422420,
+        3422433
+      ],
+      "sMe": [
+        3127070,
+        3127083
+      ],
+      "kCe": [
+        3026267,
+        3026276
+      ]
+    }
+  },
+  "snapshot": {
+    "envelope": {
+      "code": 200,
+      "data.success": true,
+      "data.protocol": 2
+    },
+    "requestFields": [
+      "id",
+      "stateVersion",
+      "chatCursor"
+    ],
+    "payloadFields": {
+      "online": "只有布尔 true 视为在线",
+      "limited": "只有布尔 true 视为受限",
+      "stale": "只有布尔 true 视为过期",
+      "updatedAt": "Number(value) 或 0",
+      "revision": "保留非 null/undefined 值并用作 stateVersion",
+      "epoch": "两个非空值不同时清除当前投影",
+      "unchanged": "与聊天增量及空 modules 一起判定是否替换",
+      "modules": "原模块名到状态对象的映射"
+    },
+    "connectionInputs": [
+      "started",
+      "status",
+      "online",
+      "isOnline",
+      "stale"
+    ],
+    "hostingResting": {
+      "source": "player_records.data.results[]",
+      "when": "isStarted === true 且 runtime.status 或 status 等于 resting",
+      "rawPaths": [
+        "isStarted",
+        "runtime.status",
+        "status"
+      ],
+      "capture": "状态标签；本构建未给出此休息窗口的开始或结束时间"
+    },
+    "projectionRoot": "modules.运行状态.layout.projection",
+    "projectionPaths": [
+      "online",
+      "isOnline",
+      "started",
+      "status",
+      "stale",
+      "cardPolicy.order[]",
+      "cardPolicy.hiddenModules[]",
+      "cardPolicy.standaloneModules[]",
+      "cardPolicy.aliases[键]",
+      "cardPolicy.groups[].title",
+      "cardPolicy.groups[].modules[]",
+      "activities.seaKing.status",
+      "guildShipOpen",
+      "activityList[]",
+      "world"
+    ],
+    "moduleState": {
+      "paths": [
+        "layout",
+        "updatedAt",
+        "latest",
+        "latest.ts",
+        "latest.status",
+        "latest.title",
+        "latest.desc",
+        "latest.meta.cardHidden"
+      ],
+      "updatedAt": "字符串走 Date.parse，数值原样，缺省回退 latest.ts",
+      "evidence": "Fve"
+    }
+  },
+  "history": {
+    "requestFields": {
+      "id": "角色档案标识",
+      "direction": [
+        "older",
+        "newer"
+      ],
+      "limit": 200,
+      "cursor": "不透明游标，首读与首次按模块加载均可省略",
+      "module": "按模块回翻时设置"
+    },
+    "payloadFields": {
+      "protocol": 2,
+      "availableFrom": "Number(value) 非零才更新，按毫秒日期展示",
+      "modules[]": {
+        "module": "string",
+        "count": "Number(value) 或 0"
+      },
+      "liveCursor": "首次全局分页取值",
+      "nextCursor": "增量推进或按模块回翻",
+      "hasMore": "增量为真值判定，模块页需要 true",
+      "events[]": "Event",
+      "direction": "前端只用请求 direction 控制流程，未见消费响应 direction"
+    },
+    "event": {
+      "requiredByGuard": [
+        "id:string",
+        "module:非空 string",
+        "ts:有限数"
+      ],
+      "optionalConsumed": [
+        "title",
+        "desc",
+        "status",
+        "silent",
+        "waitReason",
+        "errorReason",
+        "kv[].label",
+        "kv[].value",
+        "gains[].icon",
+        "gains[].name",
+        "gains[].count",
+        "meta.logModule",
+        "meta.cardHidden",
+        "meta.waitReason",
+        "meta.errorReason",
+        "meta.layout.kvList",
+        "meta.layout.alert.type",
+        "meta.layout.alert.message",
+        "meta.layout.timeline"
+      ],
+      "normalizedStatus": [
+        "success",
+        "failed",
+        "warning",
+        "waiting",
+        "running",
+        "info"
+      ]
+    }
+  },
+  "cardPreferences": {
+    "key": "fkssj:evt-cards:v1:<accountId>",
+    "json": {
+      "version": 1,
+      "order": [],
+      "hidden": []
+    },
+    "sanitize": {
+      "maxItemsPerArray": 100,
+      "maxNameLength": 80,
+      "requiresNonBlankString": true,
+      "removeDuplicates": true,
+      "excludedNames": [
+        "全部",
+        "城战",
+        "硅矿",
+        "远古邪龟",
+        "走江踏浪"
+      ]
+    },
+    "evidence": [
+      "Jze",
+      "EventCardManager",
+      "LogViewModal"
+    ]
+  },
+  "shapes": {
+    "Layout": {
+      "evidence": "EventCardView",
+      "paths": [
+        "subtitle",
+        "headerStats[].label",
+        "headerStats[].value",
+        "tags[].label",
+        "tags[].value",
+        "tags[].color",
+        "kvList[].label",
+        "kvList[].value",
+        "alert.type",
+        "alert.message",
+        "grid.columns",
+        "grid.items[].id",
+        "grid.items[].label",
+        "grid.items[].icon",
+        "grid.items[].value",
+        "grid.items[].sub",
+        "grid.items[].status",
+        "grid.items[].color",
+        "grid.items[].badge",
+        "grid.items[].badgeColor",
+        "grid.items[].tags[]",
+        "grid.items[].progress",
+        "grid.items[].multiProgress[]",
+        "grid.items[].countdown",
+        "grid.items[].arrivalAt",
+        "grid.items[].arrivalEstimated",
+        "grid.items[].subtitle",
+        "grid.items[].tip",
+        "grid.items[].takenBy",
+        "grid.items[].upgradeBy",
+        "table",
+        "tables[]",
+        "tableGroups[].id",
+        "tableGroups[].buildingId",
+        "tableGroups[].tableIds[]",
+        "rankList[]",
+        "rankListLabel",
+        "rankTabs[].key",
+        "rankTabs[].label",
+        "rankTabs[].items[]",
+        "rankTabsMode",
+        "rankTabDefault",
+        "statGrid[].label",
+        "statGrid[].value",
+        "statGridLabel",
+        "eventModule",
+        "eventTitle",
+        "timeline",
+        "overview",
+        "chat",
+        "limitedBoss.decisions"
+      ],
+      "render": "标题、摘要、标签、键值、进度、小网格、表格和排行按字段存在有条件渲染。grid 列数取整并限制 1–6；有效进度要求有限 current/total 和 total>0。无有效更新时间时倒计时显示快照值。"
+    },
+    "Progress": {
+      "evidence": "EventCardView",
+      "paths": [
+        "current",
+        "total",
+        "label",
+        "color",
+        "warn",
+        "danger"
+      ],
+      "render": "百分比限制在 0–100；显式 color 优先，否则按 danger、warn 选择红、橙、蓝。"
+    },
+    "Table": {
+      "evidence": "EventOverviewTable",
+      "paths": [
+        "id",
+        "label",
+        "kind",
+        "defaultOpen",
+        "groupId",
+        "columns[].key",
+        "columns[].label",
+        "columns[].colorKey",
+        "rows[][列key]",
+        "rows[][列colorKey]"
+      ],
+      "render": "列以 key 读取动态行字段，以 colorKey 读取颜色；material-matrix 和具名材料表改用分物种矩阵。"
+    },
+    "MaterialMatrix": {
+      "evidence": "EventMaterialMatrix",
+      "paths": [
+        "rows[].species",
+        "rows[].unlocked",
+        "rows[].unlockText",
+        "rows[].materials[].type",
+        "rows[].materials[].name",
+        "rows[].materials[].quality",
+        "rows[].materials[].count",
+        "rows[].materials[].color",
+        "rows[].materials[].universal"
+      ],
+      "render": "按物种筛选并区分通用材料，未解锁状态单列。"
+    },
+    "Rank": {
+      "evidence": "EvtRankList",
+      "paths": [
+        "id",
+        "fid",
+        "rank",
+        "name",
+        "value",
+        "score",
+        "level",
+        "badge",
+        "badgeColor",
+        "demoted",
+        "dividerBefore",
+        "expandable",
+        "highlight",
+        "items[]",
+        "memberCount",
+        "memberLimit",
+        "gapToPrevious",
+        "gapToNext",
+        "details[].label",
+        "details[].value"
+      ],
+      "render": "排名列表支持复用的详情键值；没有 details 时可由等级、成员和名次差生成。"
+    },
+    "Factory": {
+      "evidence": "EventModuleOverview",
+      "paths": [
+        "schemaVersion",
+        "kind",
+        "summary.count",
+        "summary.productionSlots",
+        "summary.nativeAutoCount",
+        "summary.disabled[]",
+        "summary.demandProduce",
+        "summary.demandSpeedUp",
+        "summary.accelerators",
+        "summary.monthCards[].type",
+        "summary.monthCards[].name",
+        "summary.monthCards[].active",
+        "summary.monthCards[].permanent",
+        "summary.monthCards[].endAt",
+        "summary.monthCardsKnown",
+        "summary.autoEndsAt",
+        "summary.autoPermanent",
+        "factories[].id",
+        "factories[].buildingId",
+        "factories[].name",
+        "factories[].level",
+        "factories[].disabled",
+        "factories[].autoProduct.name",
+        "factories[].queueCapacity",
+        "factories[].slots[]",
+        "factories[].finished[]",
+        "factories[].products[].id",
+        "factories[].products[].name",
+        "factories[].products[].stock",
+        "factories[].products[].target",
+        "factories[].products[].materials[]",
+        "factories[].products[].unlocked",
+        "factories[].products[].unlockLevel"
+      ],
+      "render": "overview.kind=factory；按生产建筑显示摘要、最多 24 个队列槽位、空闲/生产中/待收取、库存/目标和配方材料。tableGroups 将建筑与表分组，未匹配的建筑与公共表单独渲染。"
+    },
+    "FactorySlot": {
+      "evidence": "EventModuleOverview",
+      "paths": [
+        "name",
+        "empty",
+        "state",
+        "endsAt"
+      ],
+      "render": "空槽显示空闲，已完成可收取，有结束时间时显示倒计时。"
+    },
+    "Resident": {
+      "evidence": "EventModuleOverview",
+      "paths": [
+        "schemaVersion",
+        "kind",
+        "serverTime",
+        "orders[].id",
+        "orders[].state",
+        "orders[].stateName",
+        "orders[].ready",
+        "orders[].reason",
+        "orders[].exp",
+        "orders[].gold",
+        "orders[].requirements[]",
+        "orders[].refreshAt"
+      ],
+      "render": "overview.kind=resident；就绪或可交付的居民订单高亮，显示等待原因、经验、金币、需求物资及刷新时间。"
+    },
+    "Harbor": {
+      "evidence": "EventModuleOverview",
+      "paths": [
+        "schemaVersion",
+        "kind",
+        "serverTime",
+        "ships[].id",
+        "ships[].state",
+        "ships[].stateName",
+        "ships[].arrivalAt",
+        "ships[].products[]"
+      ],
+      "render": "overview.kind=cargo；按贸易港口货轮显示装船货品、状态及到港时间。"
+    },
+    "Product": {
+      "evidence": "EventProductItems",
+      "paths": [
+        "name",
+        "id",
+        "count",
+        "icon",
+        "color",
+        "quality"
+      ],
+      "render": "按物资名和数量展示，调用方可指定模式以及空列表提示。"
+    },
+    "Hero": {
+      "evidence": "EventModuleOverview",
+      "paths": [
+        "schemaVersion",
+        "kind",
+        "heroes[].id",
+        "heroes[].name",
+        "heroes[].level",
+        "heroes[].star",
+        "heroes[].badges",
+        "heroes[].career",
+        "heroes[].careerName",
+        "heroes[].power",
+        "heroes[].powerText",
+        "heroes[].priority",
+        "heroes[].selected",
+        "heroes[].skillLevels[]",
+        "heroes[].exclusive.level",
+        "heroes[].exclusive.star",
+        "heroes[].equips[]",
+        "heroes[].fleets[]",
+        "heroes[].videoReward"
+      ],
+      "render": "overview.kind=hero；按英雄展开战力、星级、职业、技能、专武、装备、舰队与奖励明细。"
+    },
+    "Museum": {
+      "evidence": "EventModuleOverview",
+      "paths": [
+        "schemaVersion",
+        "kind",
+        "capacity",
+        "popularity",
+        "uncollectedRevenue",
+        "maps[].id",
+        "maps[].name",
+        "maps[].achievedStar",
+        "maps[].star",
+        "maps[].progressTotal",
+        "maps[].nextThreshold",
+        "maps[].maxed",
+        "maps[].unlocked",
+        "maps[].progress",
+        "maps[].condition",
+        "maps[].materials[]",
+        "teams[].id",
+        "teams[].index",
+        "teams[].state",
+        "teams[].endsAt",
+        "teams[].target",
+        "teams[].heroes[]",
+        "serverTime"
+      ],
+      "render": "overview.kind=museum；展示容量、人气、未收收益、地图、探索队与所需物资。"
+    },
+    "Guild": {
+      "evidence": "EventModuleOverview",
+      "paths": [
+        "schemaVersion",
+        "kind",
+        "sections[].id",
+        "sections[].kind",
+        "sections[].title",
+        "sections[].known",
+        "sections[].status",
+        "sections[].count",
+        "sections[].limit",
+        "sections[].classPoints",
+        "sections[].points",
+        "sections[].targetCity",
+        "sections[].nextRefreshAt",
+        "sections[].selected",
+        "sections[].recommended",
+        "sections[].requirements[]",
+        "sections[].askCount",
+        "sections[].askLimit",
+        "sections[].askStatus",
+        "sections[].helpCount",
+        "sections[].helpLimit",
+        "sections[].helpStatus",
+        "sections[].asks[]",
+        "sections[].requests[]",
+        "sections[].requestsKnown",
+        "sections[].pendingCount",
+        "sections[].claimStatus",
+        "sections[].unclaimedCount",
+        "sections[].oldUnclaimedCount",
+        "serverTime"
+      ],
+      "render": "overview.kind=guild；展示联盟子部分；联盟募兵、联盟科技、联盟礼包等可被降为分组摘要。"
+    },
+    "Welfare": {
+      "evidence": "EventWelfareTotals",
+      "paths": [
+        "schemaVersion",
+        "kind",
+        "todayTotals.day",
+        "todayTotals.updatedAt",
+        "todayTotals.count",
+        "todayTotals.observed",
+        "todayTotals.items[]"
+      ],
+      "render": "overview.kind=welfare；按 day、更新时间、数量选出当天汇总；兑换码成功表最多显示 15 行。"
+    },
+    "Stage": {
+      "evidence": "EventModuleOverview",
+      "paths": [
+        "schemaVersion",
+        "kind",
+        "currentStage",
+        "challengeStage"
+      ],
+      "render": "overview.kind=stage；并列显示当前关卡、挑战关卡。"
+    },
+    "Trade": {
+      "evidence": "EventOverviewTrade",
+      "paths": [
+        "schemaVersion",
+        "kind",
+        "intel",
+        "purchases[].id",
+        "purchases[].name",
+        "purchases[].count",
+        "purchases[].boughtAt",
+        "purchases[].buyPrice",
+        "purchases[].source",
+        "voyages[].id",
+        "voyages[].fromName",
+        "voyages[].toName",
+        "voyages[].departedAt",
+        "voyages[].arrivalAt",
+        "voyages[].departureUnknown",
+        "voyages[].sales[]",
+        "observedSince",
+        "truncated"
+      ],
+      "render": "overview.kind=trade；行情、已买入、航次、销售与盈亏分块；买入明细存在时隐藏同名旧表，持仓与预期利润默认展开。"
+    },
+    "Chat": {
+      "evidence": "HPe",
+      "paths": [
+        "cursor",
+        "unchanged",
+        "reset",
+        "upsert[]",
+        "order[]",
+        "messages[]",
+        "peers[].id",
+        "loaded.world",
+        "loaded.system",
+        "loaded.private",
+        "loaded.guild"
+      ],
+      "render": "无字符串 cursor 时使用完整 messages。增量以 id 合并 upsert，然后按去重后的 order 重组队列，缺项报错；unchanged 且不 reset 时只推进 cursor。"
+    },
+    "ChatMessage": {
+      "evidence": "EventChat",
+      "paths": [
+        "id",
+        "channel",
+        "peerId",
+        "text",
+        "richText",
+        "timestamp",
+        "sender.playerId",
+        "sender.nickname",
+        "content.type",
+        "content.systemMsgId",
+        "emoji.name"
+      ],
+      "render": "世界、系统、私聊、联盟四频道；私聊按 peerId 分组；渲染文本颜色标记及表情、语音和未解析系统播报的占位。"
+    },
+    "Activity": {
+      "evidence": "HeroRaidActivitySummary",
+      "paths": [
+        "activityKey",
+        "activityName",
+        "status",
+        "phase",
+        "open",
+        "startTime",
+        "endTime"
+      ],
+      "render": "活动状态和时间参与页签与摘要显示。活动模块也可直接使用 Layout、排行、决策和事件。"
+    },
+    "World": {
+      "evidence": "WorldCardView",
+      "paths": [
+        "schemaVersion",
+        "serverTime",
+        "season.known",
+        "season.displayName",
+        "season.number",
+        "season.endAt",
+        "season.remainingSeconds",
+        "resources.known",
+        "resources.data.techPoint",
+        "resources.data.seed",
+        "resources.data.gasoline",
+        "sections[].key",
+        "sections[].eventTitle",
+        "sections[].eventModule",
+        "map",
+        "fleet",
+        "reports",
+        "cargo",
+        "chipMine",
+        "boss",
+        "pirate",
+        "radar",
+        "resField",
+        "cityWar"
+      ],
+      "render": "schemaVersion=1 才替换。sections 可用字符串 key；只接收已知项并以固定顺序合并。数据缺失或格式异常时使用未知提示，保留最后有效投影。"
+    },
+    "WorldSection": {
+      "evidence": "WorldCardView",
+      "paths": [
+        "known",
+        "data",
+        "config"
+      ],
+      "render": "known===true 且 data 非空时才视为已知。按下列子面板结构消费 data；config 用于摘要展示。"
+    },
+    "WorldMap": {
+      "evidence": "WorldMapCanvas",
+      "paths": [
+        "visible",
+        "scenarioId",
+        "ownGuildIndex",
+        "serverTime",
+        "summary.reward",
+        "home.position.x",
+        "home.position.y",
+        "cities[]",
+        "fleets[]",
+        "layers[图层].known",
+        "layers[图层].items[]",
+        "layers.trade.routes[].from",
+        "layers.trade.routes[].to"
+      ],
+      "render": "SVG 等距绘图；滑轮缩放、拖拽平移、双指缩放和回到基地。舰队、行军及 chipMine/cargo/pirate/boss/radar/trade/resField 可筛选；上线时按时间更新航线位置。"
+    },
+    "MapGeometry": {
+      "evidence": "kCe",
+      "paths": [
+        "id",
+        "mapInfo.width",
+        "mapInfo.height",
+        "mapInfo.tileWidth",
+        "mapInfo.tileHeight",
+        "cities[]",
+        "territoryRuns[]"
+      ],
+      "render": "来源为单独的静态几何查询调用。territoryRuns 项是 [cityId, start, length]，逐行拆分并合并垂直相邻矩形。"
+    },
+    "MapCity": {
+      "evidence": "WorldMapDetails",
+      "paths": [
+        "id",
+        "cityId",
+        "cityName",
+        "name",
+        "position",
+        "ownerGuildIndex",
+        "ownerGuildName",
+        "attack",
+        "attackNormal",
+        "attackPriority",
+        "attackTotal",
+        "defend",
+        "defenceNormal",
+        "defencePriority",
+        "defenceTotal",
+        "battling",
+        "assembly",
+        "autoFight",
+        "battle.left.name",
+        "battle.right.name",
+        "battlePoints",
+        "defenders[]",
+        "defendersKnown",
+        "defendersUpdatedAt",
+        "task"
+      ],
+      "render": "地图点选城市后可看占领方、攻守队列、集结、对战、城战任务和防守者。"
+    },
+    "MapFleet": {
+      "evidence": "WorldMapCanvas",
+      "paths": [
+        "id",
+        "index",
+        "name",
+        "nickname",
+        "mine",
+        "guildIndex",
+        "guildName",
+        "power",
+        "durability",
+        "maxDura",
+        "position",
+        "route.startAt",
+        "route.endAt",
+        "route.from",
+        "route.to",
+        "route.progress",
+        "route.remainingSeconds",
+        "route.awaitingConfirmation",
+        "status",
+        "task"
+      ],
+      "render": "当前舰队与他方行军依图层、route、在线状态选择显示；舰队详情可看状态、路线和耐久。"
+    },
+    "WorldFleet": {
+      "evidence": "WorldFleetOverview",
+      "paths": [
+        "current[]",
+        "current[].id",
+        "current[].power",
+        "current[].powerText",
+        "current[].durability",
+        "current[].maxDurability",
+        "current[].state",
+        "current[].movement",
+        "previous[]"
+      ],
+      "render": "当前舰队从空数组区分未知；上一份舰队放在折叠明细。"
+    },
+    "WorldReports": {
+      "evidence": "WorldReports",
+      "paths": [
+        "total",
+        "items[].id",
+        "items[].createdAt",
+        "items[].claimed",
+        "unclaimedMeritText",
+        "unclaimedMerit",
+        "meritSync.complete",
+        "meritSync.refreshing",
+        "meritSync.value",
+        "meritSync.loaded",
+        "meritSync.total"
+      ],
+      "render": "按 createdAt 降序、最多展示 20 项战报奖励。功勋摘要优先用已给文本，再按同步完整度显示数值。"
+    },
+    "WorldCargo": {
+      "evidence": "WorldCargoOverview",
+      "paths": [
+        "todayClaimed",
+        "dailyLimit",
+        "nextRefreshAt",
+        "availableByQuality",
+        "items[].id",
+        "items[].name",
+        "items[].quality",
+        "items[].ownerGuildName",
+        "items[].rewards[]",
+        "items[].progressPercent",
+        "items[].estimatedProgressPercent",
+        "items[].myProgressPercent",
+        "items[].myEstimatedProgressPercent",
+        "items[].occupyingFleetCount",
+        "items[].occupantsKnown",
+        "items[].occupantsStale",
+        "items[].occupantsUpdatedAt",
+        "items[].occupants[]"
+      ],
+      "render": "区分已知进度和估算，显示货轮品质、奖励、所属联盟、占领名单与名单过期时间。"
+    },
+    "WorldMine": {
+      "evidence": "WorldMineOverview",
+      "paths": [
+        "claimed",
+        "limit",
+        "resetsAt",
+        "fleets[]",
+        "fleets[].id",
+        "fleets[].fightTimes",
+        "fleets[].maxFightTimes",
+        "fleets[].nextRewardAt",
+        "fleets[].position",
+        "fleets[].positionNum",
+        "fleets[].gridId",
+        "fleets[].quality",
+        "fleets[].claimedHere",
+        "fleets[].occupiedNum",
+        "fleets[].occupants[]",
+        "fleets[].queriedAt"
+      ],
+      "render": "显示本轮三日计数、舰队挖矿和争夺次数、矿位与占领者，到时未同步时保留记录。"
+    },
+    "WorldBoss": {
+      "evidence": "WorldBossOverview",
+      "paths": [
+        "id",
+        "name",
+        "personalRank",
+        "bestDamage",
+        "todayBattles",
+        "firstBattleDone",
+        "claimedTier",
+        "reachedTier",
+        "claimableTier",
+        "executionStatus"
+      ],
+      "render": "显示排名、最高伤害、今日次数、首战和奖励档；排名 0 表示当日未上榜。"
+    },
+    "WorldPirate": {
+      "evidence": "WorldPirateOverview",
+      "paths": [
+        "todaySweeps",
+        "dailyLimit",
+        "types[].type",
+        "types[].name",
+        "types[].passedLevel",
+        "types[].nextLevel",
+        "types[].nextUnlocked",
+        "types[].recommendedPower",
+        "types[].sweepLevel",
+        "types[].sweepRewardPreview",
+        "types[].latestSweep"
+      ],
+      "render": "按海盗类型显示推进、建议战力和扫荡预览，最新实际奖励单独显示。"
+    },
+    "WorldRadar": {
+      "evidence": "WorldRadarOverview",
+      "paths": [
+        "level",
+        "nextRefreshAt",
+        "items[].id",
+        "items[].title",
+        "items[].quality",
+        "items[].state",
+        "items[].stateName",
+        "items[].endsAt",
+        "items[].requiredPower",
+        "items[].requiredItems[]",
+        "items[].rewards[]"
+      ],
+      "render": "情报按状态、品质和剩余时间展示；所需物资可标库存及是否足够。"
+    },
+    "WorldResource": {
+      "evidence": "WorldResourceOverview",
+      "paths": [
+        "capacity",
+        "owned[]",
+        "owned[].gridId",
+        "owned[].cityId",
+        "owned[].cityName",
+        "owned[].type",
+        "owned[].level",
+        "distribution[]",
+        "totalOutputs"
+      ],
+      "render": "显示占用容量、资源地分布、总产出和明细，并区分实际与期望。"
+    },
+    "WorldCityWar": {
+      "evidence": "Gwe",
+      "paths": [
+        "phase",
+        "nextOpenAt",
+        "closesAt",
+        "declarations[]",
+        "tasks[]",
+        "fleets[]",
+        "onlineReward"
+      ],
+      "render": "非 active 时摘要只保留 nextOpenAt；活动时展示宣战、任务、舰队、在线奖励和地图点位。"
+    },
+    "MapPosition": {
+      "evidence": "WorldMapCanvas",
+      "paths": [
+        "x",
+        "y"
+      ],
+      "render": "以网格坐标投影为 SVG 点；非法点不渲染。"
+    },
+    "WorldOccupant": {
+      "evidence": "WorldCargoOverview",
+      "paths": [
+        "id",
+        "name",
+        "nameColor",
+        "guildName",
+        "power",
+        "powerText",
+        "progressPercent",
+        "estimatedProgressPercent"
+      ],
+      "render": "占领明细显示角色、所属联盟、战力及实际或估计进度。"
+    },
+    "RadarRequirement": {
+      "evidence": "WorldRadarOverview",
+      "paths": [
+        "id",
+        "name",
+        "count",
+        "inventory",
+        "sufficient"
+      ],
+      "render": "需求展示库存与是否足够。"
+    },
+    "WorldResourceDistribution": {
+      "evidence": "WorldResourceOverview",
+      "paths": [
+        "key",
+        "type",
+        "name",
+        "label",
+        "level",
+        "weight",
+        "expected",
+        "actual"
+      ],
+      "render": "展示资源地分布、选择权重和实际/期望数量。"
+    },
+    "ActivityListItem": {
+      "evidence": "HeroRaidActivitySummary",
+      "paths": [
+        "key",
+        "activityName",
+        "label",
+        "status",
+        "phase",
+        "open",
+        "hidden",
+        "startTime",
+        "endTime"
+      ],
+      "render": "activityList 参与活动分类与时段渲染，hidden 可隐藏当前活动模块。"
+    }
+  },
+  "modules": [
+    {
+      "name": "登录与连接",
+      "source": "modules.登录 / modules.登录与连接 / modules.连接 / modules.重连",
+      "shapes": [
+        "Layout"
+      ],
+      "render": "登录与重连类别可自动加载历史；直接消费最近事件与公共卡片布局。",
+      "evidence": "EventCardView"
+    },
+    {
+      "name": "资源",
+      "source": "modules.资源",
+      "shapes": [
+        "Layout"
+      ],
+      "render": "只保留角色、战力、金币、钻石、人口、加速器、招募卡的 headerStats。清除通用标签、网格、表格、排行和统计网格。",
+      "evidence": "EventCardView"
+    },
+    {
+      "name": "世界",
+      "source": "modules.运行状态.layout.projection.world",
+      "shapes": [
+        "World",
+        "WorldSection",
+        "WorldMap",
+        "MapGeometry",
+        "MapCity",
+        "MapFleet",
+        "WorldFleet",
+        "WorldReports",
+        "WorldCargo",
+        "WorldMine",
+        "WorldBoss",
+        "WorldPirate",
+        "WorldRadar",
+        "WorldResource",
+        "WorldCityWar"
+      ],
+      "render": "以世界子面板呈现；世界专用事件用 sections[].eventModule 关联。",
+      "evidence": "WorldCardView"
+    },
+    {
+      "name": "聊天",
+      "source": "modules.聊天.layout.chat",
+      "shapes": [
+        "Chat",
+        "ChatMessage"
+      ],
+      "render": "四频道切换与私聊选择。聊天增量经独立 chatCursor 合并。",
+      "evidence": "EventChat"
+    },
+    {
+      "name": "活动",
+      "source": "modules[活动或活动子模块]",
+      "shapes": [
+        "Layout",
+        "Table",
+        "Rank",
+        "Activity",
+        "ActivityListItem"
+      ],
+      "render": "按活动开闭、策略与事件模块编组，部分活动采用独立卡片；limitedBoss.decisions 可递归展示。",
+      "evidence": "EventCardView",
+      "projectionPaths": [
+        "modules.运行状态.layout.projection.activities",
+        "modules.运行状态.layout.projection.activityList[]"
+      ]
+    },
+    {
+      "name": "海商王",
+      "source": "modules.海商王",
+      "shapes": [
+        "Layout",
+        "Trade",
+        "Table",
+        "Rank"
+      ],
+      "render": "仅海商王投影处于 open 且世界状态在线、未过期时作为独立卡片；否则归入活动。",
+      "evidence": "EventOverviewTrade"
+    },
+    {
+      "name": "联盟商船",
+      "source": "modules.联盟商船 / modules.商船",
+      "shapes": [
+        "Layout",
+        "Table",
+        "Rank"
+      ],
+      "render": "guildShipOpen 为 true 时独立，否则归联盟。",
+      "evidence": "EventCardView"
+    },
+    {
+      "name": "工厂",
+      "source": "modules.工厂",
+      "shapes": [
+        "Layout",
+        "Factory",
+        "FactorySlot",
+        "Product",
+        "Table"
+      ],
+      "render": "管理生产建筑顺序、分组与显示，保留需求与最近记录公共表。",
+      "evidence": "FactoryDisplayManager"
+    },
+    {
+      "name": "农田",
+      "source": "modules.农田",
+      "shapes": [
+        "Layout",
+        "Progress",
+        "Table"
+      ],
+      "render": "经公共 grid、标签、进度和表格展示；未发现前端固定的田块字段白名单。",
+      "evidence": "EventCardView"
+    },
+    {
+      "name": "居民需求",
+      "source": "modules.居民需求",
+      "shapes": [
+        "Layout",
+        "Resident",
+        "Product",
+        "Table"
+      ],
+      "render": "居民订单与所需物资产用量；表标题匹配统计、订单、经验、金币时保留。",
+      "evidence": "EventModuleOverview"
+    },
+    {
+      "name": "联盟",
+      "source": "modules[联盟或联盟子模块]",
+      "shapes": [
+        "Layout",
+        "Guild",
+        "Table",
+        "Rank"
+      ],
+      "render": "合并联盟募兵、互助、科技、礼包、工事等；策略可改分组。",
+      "evidence": "EventCardView"
+    },
+    {
+      "name": "建筑",
+      "source": "modules.建筑",
+      "shapes": [
+        "Layout",
+        "Progress",
+        "Table"
+      ],
+      "render": "公共网格和动态表格展示建筑进度及事件。",
+      "evidence": "EventCardView"
+    },
+    {
+      "name": "贸易港口",
+      "source": "modules.贸易港口",
+      "shapes": [
+        "Layout",
+        "Harbor",
+        "Product",
+        "Table"
+      ],
+      "render": "贸易订单货轮列表与到港状态，额外表主要保留最近、委任、优先级。",
+      "evidence": "EventModuleOverview"
+    },
+    {
+      "name": "博物馆探宝",
+      "source": "modules.博物馆 / modules.博物馆探宝",
+      "shapes": [
+        "Layout",
+        "Museum",
+        "Product",
+        "Table"
+      ],
+      "render": "有效 museum 概览走专用展示；也接受公共布局。",
+      "evidence": "EventModuleOverview"
+    },
+    {
+      "name": "闯关",
+      "source": "modules.闯关 / modules.主线闯关",
+      "shapes": [
+        "Layout",
+        "Stage",
+        "Table"
+      ],
+      "render": "有效 stage 概览展示两个关卡指标。",
+      "evidence": "EventModuleOverview"
+    },
+    {
+      "name": "装备厂",
+      "source": "modules.装备厂",
+      "shapes": [
+        "Layout",
+        "Table",
+        "MaterialMatrix"
+      ],
+      "render": "根据表 kind 或标题选用材料矩阵，其余按动态列展示。",
+      "evidence": "EventMaterialMatrix"
+    },
+    {
+      "name": "海兽",
+      "source": "modules.海兽",
+      "shapes": [
+        "Layout",
+        "Table",
+        "MaterialMatrix"
+      ],
+      "render": "基因与培育材料使用物种矩阵，其余走公共布局。",
+      "evidence": "EventMaterialMatrix"
+    },
+    {
+      "name": "英雄",
+      "source": "modules.英雄",
+      "shapes": [
+        "Layout",
+        "Hero",
+        "Product",
+        "Table"
+      ],
+      "render": "有效 hero 概览按英雄展示，附委任或优先级表。",
+      "evidence": "EventModuleOverview"
+    },
+    {
+      "name": "藏品",
+      "source": "modules.藏品",
+      "shapes": [
+        "Layout",
+        "Progress",
+        "Table"
+      ],
+      "render": "公共布局产生统计、网格、表和时间线。",
+      "evidence": "EventCardView"
+    },
+    {
+      "name": "试炼副本",
+      "source": "modules.试炼副本",
+      "shapes": [
+        "Layout",
+        "Progress",
+        "Table"
+      ],
+      "render": "公用进度、动态列、状态和事件历史。",
+      "evidence": "EventCardView"
+    },
+    {
+      "name": "福利",
+      "source": "modules[福利或福利子模块]",
+      "shapes": [
+        "Layout",
+        "Welfare",
+        "Table"
+      ],
+      "render": "聚合兑换码、礼包、活跃奖励等；兑换码只展示成功记录。",
+      "evidence": "EventWelfareTotals"
+    },
+    {
+      "name": "钻石统计",
+      "source": "modules.钻石统计",
+      "shapes": [
+        "Layout",
+        "Table"
+      ],
+      "render": "读取公共统计网格、动态表和最新事件；未见独立钻石行 schema。",
+      "evidence": "EventCardView"
+    },
+    {
+      "name": "竞技场",
+      "source": "modules.竞技场",
+      "shapes": [
+        "Layout",
+        "Table",
+        "Rank"
+      ],
+      "render": "使用公共名次列表、表和事件。",
+      "evidence": "EventCardView"
+    },
+    {
+      "name": "积分赛",
+      "source": "modules.积分赛 / modules.跨服积分赛",
+      "shapes": [
+        "Layout",
+        "Table",
+        "Rank"
+      ],
+      "render": "使用公共排行列表或页签、统计和事件。",
+      "evidence": "EventCardView"
+    },
+    {
+      "name": "远征副本",
+      "source": "modules.远征副本 / modules.远征",
+      "shapes": [
+        "Layout",
+        "Progress",
+        "Table"
+      ],
+      "render": "使用公共进度、表格及事件。",
+      "evidence": "EventCardView"
+    }
+  ],
+  "worldMapLayers": [
+    {
+      "key": "territory",
+      "defaultEnabled": true
+    },
+    {
+      "key": "marches",
+      "defaultEnabled": true
+    },
+    {
+      "key": "mine",
+      "defaultEnabled": true
+    },
+    {
+      "key": "chipMine",
+      "defaultEnabled": true
+    },
+    {
+      "key": "cargo",
+      "defaultEnabled": true
+    },
+    {
+      "key": "pirate",
+      "defaultEnabled": false
+    },
+    {
+      "key": "boss",
+      "defaultEnabled": true
+    },
+    {
+      "key": "radar",
+      "defaultEnabled": false
+    },
+    {
+      "key": "trade",
+      "defaultEnabled": false
+    },
+    {
+      "key": "resField",
+      "defaultEnabled": true
+    },
+    {
+      "key": "names",
+      "defaultEnabled": false
+    }
+  ],
+  "composition": {
+    "Layout.grid.items[].progress": "Progress",
+    "Layout.grid.items[].multiProgress[]": "Progress",
+    "Layout.table": "Table",
+    "Layout.tables[]": "Table",
+    "Layout.rankList[]": "Rank",
+    "Layout.rankTabs[].items[]": "Rank",
+    "Factory.factories[].slots[]": "FactorySlot",
+    "Factory.factories[].products[].materials[]": "Product",
+    "Resident.orders[].requirements[]": "Product",
+    "Harbor.ships[].products[]": "Product",
+    "Chat.messages[]": "ChatMessage",
+    "Chat.upsert[]": "ChatMessage",
+    "World.map": "WorldMap",
+    "WorldMap.cities[]": "MapCity",
+    "WorldMap.fleets[]": "MapFleet",
+    "MapCity.position": "MapPosition",
+    "MapFleet.position": "MapPosition",
+    "MapFleet.route.from": "MapPosition",
+    "MapFleet.route.to": "MapPosition",
+    "WorldCargo.items[].occupants[]": "WorldOccupant",
+    "WorldMine.fleets[].occupants[]": "WorldOccupant",
+    "WorldRadar.items[].requiredItems[]": "RadarRequirement",
+    "WorldResource.distribution[]": "WorldResourceDistribution"
+  },
+  "worldSections": [
+    {
+      "key": "fleet",
+      "name": "舰队",
+      "source": "modules.运行状态.layout.projection.world.fleet.data",
+      "shape": "WorldFleet",
+      "wrapper": "WorldSection"
+    },
+    {
+      "key": "reports",
+      "name": "战报奖励",
+      "source": "modules.运行状态.layout.projection.world.reports.data",
+      "shape": "WorldReports",
+      "wrapper": "WorldSection"
+    },
+    {
+      "key": "cargo",
+      "name": "搁浅的货轮",
+      "source": "modules.运行状态.layout.projection.world.cargo.data",
+      "shape": "WorldCargo",
+      "wrapper": "WorldSection"
+    },
+    {
+      "key": "chipMine",
+      "name": "硅矿",
+      "source": "modules.运行状态.layout.projection.world.chipMine.data",
+      "shape": "WorldMine",
+      "wrapper": "WorldSection"
+    },
+    {
+      "key": "boss",
+      "name": "世界 BOSS",
+      "source": "modules.运行状态.layout.projection.world.boss.data",
+      "shape": "WorldBoss",
+      "wrapper": "WorldSection"
+    },
+    {
+      "key": "pirate",
+      "name": "海盗",
+      "source": "modules.运行状态.layout.projection.world.pirate.data",
+      "shape": "WorldPirate",
+      "wrapper": "WorldSection"
+    },
+    {
+      "key": "radar",
+      "name": "联盟情报",
+      "source": "modules.运行状态.layout.projection.world.radar.data",
+      "shape": "WorldRadar",
+      "wrapper": "WorldSection"
+    },
+    {
+      "key": "resField",
+      "name": "资源地",
+      "source": "modules.运行状态.layout.projection.world.resField.data",
+      "shape": "WorldResource",
+      "wrapper": "WorldSection"
+    },
+    {
+      "key": "cityWar",
+      "name": "城战",
+      "source": "modules.运行状态.layout.projection.world.cityWar.data",
+      "shape": "WorldCityWar",
+      "wrapper": "WorldSection"
+    }
+  ]
+}

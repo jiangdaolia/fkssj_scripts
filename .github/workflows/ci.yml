@@ -1,0 +1,122 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - "spec/**"
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Backend & Frontend Gates + Single-Port Smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm --prefix frontend ci
+
+      - name: Frontend strict TypeScript check (vue-tsc)
+        run: npm --prefix frontend run typecheck
+
+      - name: Frontend pure domain unit tests (vitest)
+        run: npm --prefix frontend test
+
+      - name: Build production static frontend
+        run: npm --prefix frontend run build
+
+      - name: Sync backend dependencies
+        run: uv sync --frozen
+
+      - name: Backend contract & integration tests (pytest)
+        run: uv run pytest -v
+
+      - name: Single-port FastAPI + Static SPA live smoke test
+        run: |
+          set -euo pipefail
+          SMOKE_DB="${RUNNER_TEMP:-/tmp}/fkssj-ci-smoke.db"
+          rm -f "$SMOKE_DB"*
+          SMOKE_PORT="$(uv run python -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
+          export SMOKE_PORT
+          FKSSJ_CONSOLE_DB_PATH="$SMOKE_DB" uv run uvicorn backend.app:app --host 127.0.0.1 --port "$SMOKE_PORT" &
+          SERVER_PID=$!
+          trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
+
+          for _ in $(seq 1 30); do
+            if curl -fsS "http://127.0.0.1:${SMOKE_PORT}/api/health" >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.3
+          done
+
+          uv run python - <<'PY'
+          import os
+          import urllib.request
+          import json
+
+          base_url = f"http://127.0.0.1:{os.environ['SMOKE_PORT']}"
+
+          def req(path, method="GET", payload=None):
+              data = json.dumps(payload).encode("utf-8") if payload is not None else None
+              headers = {"Content-Type": "application/json"} if payload is not None else {}
+              r = urllib.request.Request(f"{base_url}{path}", data=data, headers=headers, method=method)
+              with urllib.request.urlopen(r, timeout=5) as resp:
+                  return resp.status, resp.headers.get("Content-Type", ""), resp.read().decode("utf-8")
+
+          status, ctype, html = req("/")
+          assert status == 200 and "text/html" in ctype
+          assert 'data-skin="sea-salt"' in html
+
+          status, _, raw_health = req("/api/health")
+          health = json.loads(raw_health)["data"]
+          assert health["status"] == "ok"
+          assert health["frontendHosted"] is True
+          assert health["database"]["journalMode"] == "wal"
+          assert health["database"]["foreignKeys"] is True
+          assert health["assets"]["schema"]["fieldCount"] == 672
+
+          status, _, raw_created = req(
+              "/api/game-accounts",
+              method="POST",
+              payload={
+                  "nickname": "CI冒烟角色",
+                  "channel": "微信小游戏",
+                  "serverName": "110服",
+                  "engineBinding": {"engineType": "mock"},
+              },
+          )
+          assert status == 201
+          role_id = json.loads(raw_created)["data"]["id"]
+
+          status, _, raw_cfg = req(f"/api/game-accounts/{role_id}/config")
+          assert status == 200
+          cfg = json.loads(raw_cfg)["data"]
+          assert cfg["configRevision"] == 1
+          assert len(cfg["desiredConfig"]) == 12
+          assert "engineBinding" not in cfg["desiredConfig"]
+
+          status, _, _ = req(f"/api/game-accounts/{role_id}", method="DELETE")
+          assert status == 200
+          print("Single-port smoke verification passed.")
+          PY
