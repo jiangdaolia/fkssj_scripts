@@ -233,6 +233,10 @@ async def update_game_account(
     account_id: int, payload: UpdateAccountPayload, request: Request
 ) -> dict[str, Any]:
     store = _get_store(request)
+    existing = store.get_account(account_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
+
     channel = payload.platform if payload.platform is not None else payload.channel
     server_name_raw = (
         payload.server_name if payload.server_name is not None else payload.serverName
@@ -243,6 +247,18 @@ async def update_game_account(
     )
     sort_order = payload.sort_order if payload.sort_order is not None else payload.sortOrder
     binding_model = payload.engineBinding or payload.engine_binding
+    clean_binding = binding_model.to_clean_dict() if binding_model is not None else None
+
+    old_engine_type = str(existing["engineBinding"].get("engineType", "mock"))
+    new_engine_type = (
+        str(clean_binding.get("engineType", old_engine_type))
+        if clean_binding is not None
+        else old_engine_type
+    )
+    should_rebind_running_engine = bool(existing["isStarted"]) and new_engine_type != old_engine_type
+
+    if should_rebind_running_engine:
+        await _get_engine(request, old_engine_type).stop(account_id)
 
     updated = store.update_account(
         account_id,
@@ -252,10 +268,19 @@ async def update_game_account(
         server_no=server_no_raw.strip() if server_no_raw is not None else None,
         account_code=account_code_raw.strip() if account_code_raw is not None else None,
         sort_order=sort_order,
-        engine_binding=binding_model.to_clean_dict() if binding_model is not None else None,
+        engine_binding=clean_binding,
     )
-    if updated is None:
-        raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
+    assert updated is not None
+
+    if should_rebind_running_engine:
+        store.set_account_started(account_id, True)
+        cfg = store.get_account_config(account_id)
+        assert cfg is not None
+        await _get_engine(request, new_engine_type).start(
+            account_id, cfg["desiredConfig"], int(cfg["configRevision"])
+        )
+        updated = store.get_account(account_id)
+
     return {
         "code": 200,
         "success": True,
@@ -274,10 +299,10 @@ async def start_game_account(account_id: int, request: Request) -> dict[str, Any
 
     cfg = store.get_account_config(account_id)
     assert cfg is not None
-    updated = store.set_account_started(account_id, True)
+    store.set_account_started(account_id, True)
     engine = _get_engine(request, str(existing["engineBinding"].get("engineType", "mock")))
     await engine.start(account_id, cfg["desiredConfig"], int(cfg["configRevision"]))
-    return {"code": 200, "success": True, "data": updated}
+    return {"code": 200, "success": True, "data": store.get_account(account_id)}
 
 
 @router.post("/{account_id}/stop")

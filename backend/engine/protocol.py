@@ -57,6 +57,13 @@ class EngineSink:
     def __init__(self, store: StateStore) -> None:
         self._store = store
 
+    @property
+    def store(self) -> StateStore:
+        return self._store
+
+    async def freeze_snapshot(self, account_id: int) -> int | None:
+        return self._store.freeze_runtime_snapshot(account_id)
+
     async def push_snapshot(
         self,
         account_id: int,

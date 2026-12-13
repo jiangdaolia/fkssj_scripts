@@ -1,4 +1,4 @@
-import type { RoleMutationPayload, RoleProfile } from '../types/console'
+import type { PlayerRecordItem, RoleMutationPayload, RoleProfile } from '../types/console'
 
 interface ApiEnvelope<T> {
   code: number
@@ -32,6 +32,23 @@ export function createGameAccountsApi(fetcher: typeof fetch = globalThis.fetch) 
         headers: { Accept: 'application/json' },
       })
       return parseJsonOrThrow<RoleProfile[]>(resp)
+    },
+
+    async getPlayerRecords(ids: ReadonlyArray<number>): Promise<PlayerRecordItem[]> {
+      const uniqueIds = Array.from(new Set(ids.filter((n) => Number.isInteger(n) && n > 0))).slice(
+        0,
+        100
+      )
+      if (uniqueIds.length === 0) return []
+      const resp = await fetcher(
+        `/api/game-accounts/player_records?ids=${uniqueIds.join(',')}`,
+        {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+        }
+      )
+      const data = await parseJsonOrThrow<{ results: PlayerRecordItem[] }>(resp)
+      return data.results ?? []
     },
 
     async createAccount(payload: RoleMutationPayload): Promise<RoleProfile> {

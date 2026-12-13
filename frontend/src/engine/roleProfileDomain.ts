@@ -157,24 +157,28 @@ export function computeMovedRoleIds(
 }
 
 export function deriveRoleStatusPresentation(role: RoleProfile): {
-  dotClass: 'running' | 'resting' | 'stopped' | 'syncing'
+  dotClass: 'running' | 'resting' | 'stopped' | 'syncing' | 'offline'
   statusText: string
   statusColor: string
   engineBadgeText: string
   engineCapabilityNote: string
 } {
-  let dotClass: 'running' | 'resting' | 'stopped' | 'syncing' = 'stopped'
+  let dotClass: 'running' | 'resting' | 'stopped' | 'syncing' | 'offline' = 'stopped'
   let statusText = '已停止 · 离线快照保留'
   let statusColor = '#64748b'
 
   if (role.runStatus === 'starting') {
     dotClass = 'syncing'
-    statusText = '启动同步中...'
+    statusText = '待同步 · 启动同步中...'
     statusColor = '#0284c7'
   } else if (role.runStatus === 'stopping') {
     dotClass = 'syncing'
-    statusText = '停止收尾中...'
+    statusText = '待同步 · 停止收尾中...'
     statusColor = '#0284c7'
+  } else if (role.runStatus === 'offline') {
+    dotClass = 'offline'
+    statusText = '离线 · 等待引擎重连'
+    statusColor = '#dc2626'
   } else if (role.runStatus === 'resting') {
     dotClass = 'resting'
     statusText = '托管休息中'
