@@ -568,6 +568,8 @@ onBeforeUnmount(() => {
                     :snapshot-updated-at-ms="projectionState.updatedAt"
                     :online="effectiveOnline"
                     :run-status="effectiveRunStatus"
+                    :stale="projectionState.stale"
+                    :account-id="activeRole?.id ?? null"
                     :module-events="eventsByModule[card.module] || []"
                     :module-event-count="
                       eventStream.moduleCounts[card.module] ||
