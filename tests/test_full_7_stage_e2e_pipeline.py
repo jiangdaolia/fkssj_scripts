@@ -1,0 +1,419 @@
+"""公共接缝端到端回归测试（Ticket #38 Slice 5）：全 7 阶段（阶段 0–6）串联离线确定性闭环 + SafetyRuntime 退让重开 + 9 类付费硬黑名单零命中。"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import cv2
+import numpy as np
+import pytest
+
+from backend.engine.pipeline_types import FullCycleResult
+from backend.engine.protocol import EngineSink
+from backend.engine.safety_runtime import SafetyRuntime, SafetyRuntimeConfig
+from backend.engine.scheduling_projector import project_scheduling_config
+from backend.store.database import StateStore
+from backend.vision.calibration import REF_WIN_H, REF_WIN_W
+from backend.vision.ports import OcrLine
+from backend.vision.templates import VisionTemplateStore
+from backend.vision.testing import build_offline_platform_ports
+
+SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+
+
+def _shanghai_ms(year: int, month: int, day: int, hour: int, minute: int = 0) -> int:
+    return int(datetime(year, month, day, hour, minute, 0, tzinfo=SHANGHAI_TZ).timestamp() * 1000)
+
+
+def _paste_anchor(frame: np.ndarray, store: VisionTemplateStore, anchor_name: str) -> None:
+    anchor = store.get_ui_anchor(anchor_name)
+    th, tw = anchor.image_bgr.shape[:2]
+    cx, cy = anchor.roi.center
+    x1 = cx - tw // 2
+    y1 = cy - th // 2
+    frame[y1 : y1 + th, x1 : x1 + tw] = anchor.image_bgr
+
+
+def _make_clean_hud_with_floater(store: VisionTemplateStore) -> np.ndarray:
+    """合成同时具备干净 HUD 四锚点与外海安全带真实漂浮物的标准 894×1674 帧。"""
+    sea_hsv = np.full((REF_WIN_H, REF_WIN_W, 3), (106, 150, 198), dtype=np.uint8)
+    frame = cv2.cvtColor(sea_hsv, cv2.COLOR_HSV2BGR)
+    for name in store.clean_hud_anchor_names:
+        _paste_anchor(frame, store, name)
+    # 在 open_sea 安全多边形内 (470, 960) 绘制漂浮物（白波纹 + 黑描边 + 暖橙色本体）
+    cx, cy = 470, 960
+    cv2.ellipse(frame, (cx, cy + 8), (38, 22), 0, 0, 360, (245, 245, 245), 3)
+    cv2.rectangle(frame, (cx - 22, cy - 18), (cx + 22, cy + 14), (25, 25, 25), -1)
+    cv2.rectangle(frame, (cx - 17, cy - 13), (cx + 17, cy + 9), (40, 85, 235), -1)
+    return frame
+
+
+def _paint_green_rect(frame: np.ndarray, x1: int, y1: int, x2: int, y2: int) -> None:
+    frame[y1:y2, x1:x2] = (30, 220, 30)
+
+
+def _make_trade_port_frame_b1_missing_1(store: VisionTemplateStore) -> np.ndarray:
+    frame = np.full((REF_WIN_H, REF_WIN_W, 3), (65, 55, 45), dtype=np.uint8)
+    _paste_anchor(frame, store, "trade_close_x")
+    # 泊位 1：前 3 箱已装（绿色图标），第 4 箱缺货（无绿色）
+    for cx in (240, 378, 515):
+        _paint_green_rect(frame, cx - 28, 412 - 28, cx + 28, 412 + 28)
+    return frame
+
+
+def _create_account_and_sink(tmp_path: Path) -> tuple[StateStore, EngineSink, int]:
+    store = StateStore(tmp_path / "full7.db")
+    acc = store.create_account(
+        nickname="七阶段全流程号",
+        channel="wechat",
+        server_name="1区",
+        server_no="1",
+        account_code="real-full-7",
+        sort_order=1,
+        engine_binding={"engineType": "wechat_vision", "windowTitle": "疯狂水世界"},
+        default_desired_config={"welfare": {"redeemCode": True}},
+        default_card_prefs={},
+    )
+    return store, EngineSink(store), int(acc["id"])
+
+
+@pytest.mark.asyncio
+async def test_full_7_stage_offline_deterministic_cycle_and_zero_forbidden_clicks(
+    tmp_path: Path,
+) -> None:
+    """全 7 阶段（阶段 0 校准 -> 阶段 1 收货 -> 阶段 2 订单缺口 -> 阶段 3 补采 -> 阶段 4 农田+秒产 -> 阶段 5 单次回头发船 -> 阶段 6 低频收尾+兑码）端到端回归通过且零命中 9 类付费黑名单。"""
+    from backend.engine.stage3_6_pipeline import Full7StagePipeline
+
+    store, sink, account_id = _create_account_and_sink(tmp_path)
+    epoch = "ep-full7-e2e"
+    store.begin_account_start(account_id)
+    await sink.activate_epoch(account_id, epoch)
+    store.batch_register_redeem_codes(["VIP2026FULL"], note="端到端测试码")
+
+    tpl_store = VisionTemplateStore()
+    f_hud = _make_clean_hud_with_floater(tpl_store)
+    f_trade_port = _make_trade_port_frame_b1_missing_1(tpl_store)
+
+    # 动态状态驱动当前截帧：进入贸易港口时返回货轮帧，其余返回带锚点干净 HUD/通用帧
+    state = {
+        "in_trade": False,
+        "stage1_fac_step": 0,
+        "stage4_fac_step": 0,
+        "trade_crate_loaded_in_s5": False,
+    }
+
+    t_2015_ms = _shanghai_ms(2025, 12, 13, 20, 15)
+    bundle = build_offline_platform_ports(
+        frames=[("hud", f_hud)],
+        template_store=tpl_store,
+        jitter_scale=0.0,
+        start_wall_ms=t_2015_ms,
+        repeat_last=True,
+    )
+
+    orig_capture = bundle.window.capture_frame
+
+    def _dynamic_capture():
+        base = orig_capture()
+        if state["in_trade"]:
+            return type(base)(
+                frame_bgr=f_trade_port,
+                timestamp_s=base.timestamp_s,
+                frame_id="trade_port",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+        return base
+
+    bundle.window.capture_frame = _dynamic_capture  # type: ignore[method-assign]
+
+    orig_click = bundle.raw_input.click
+
+    def _track_click(x, y, *, safe_radius_px=None, label=""):
+        orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
+        if "trade:open_port" in label:
+            state["in_trade"] = True
+        elif "trade:close_port" in label:
+            state["in_trade"] = False
+        elif "stage1:factory_next_arrow" in label:
+            state["stage1_fac_step"] += 1
+        elif "stage4:factory_next_arrow" in label:
+            state["stage4_fac_step"] += 1
+        elif "stage5:trade:load_crate" in label:
+            state["trade_crate_loaded_in_s5"] = True
+
+    bundle.raw_input.click = _track_click  # type: ignore[method-assign]
+
+    trial_hero_calls = {"n": 0}
+
+    def _ocr_resolver(roi_bgr, frame_id, roi_name, roi_bbox):
+        if roi_name == "top_bar":
+            return [OcrLine("LV.24 战力: 185万 金币: 500万", 0.99)]
+        if roi_name == "command_center_appoint":
+            return [OcrLine("生产时间减少 10分钟", 0.99)]
+        if roi_name == "collection_bonus_info":
+            return [OcrLine("全局生产时间减少 10分钟", 0.99)]  # 合计 1200s -> 布匹(300s) 命中秒产！
+        if roi_name == "farm_header":
+            return [OcrLine("成熟: 1 空地: 1", 0.99)]
+        if roi_name == "farm_stock":
+            return [OcrLine("小麦: 5", 0.99)]
+        if roi_name == "farm_seed_stock":
+            return [OcrLine("小麦种子: 4", 0.99)]
+        if roi_name == "factory_title":
+            # 单座材料厂闭环：第 0 步 材料厂 -> 点 > 后第 1 步回到材料厂闭合
+            return [OcrLine("材料厂 3级", 0.99)]
+        if roi_name == "factory_detail":
+            return [OcrLine("布匹: 0", 0.99), OcrLine("长绳: 50", 0.99), OcrLine("粗纸: 50", 0.99)]
+        if roi_name == "factory_queue":
+            return []
+        if roi_name == "factory_claimable":
+            return [OcrLine("可领取", 0.99)]
+        if roi_name == "resource_collector_bubble":
+            return [OcrLine("可领取", 0.99)]
+        if roi_name == "trade_berth_1_btn":
+            return [OcrLine("全部交货", 0.99)]
+        if roi_name in ("trade_berth_2_btn", "trade_berth_3_btn"):
+            return [OcrLine("返回时间: 01:00:00", 0.99)]
+        if roi_name == "trade_crate_detail":
+            if state["stage4_fac_step"] > 0:
+                return [OcrLine("布匹", 0.99), OcrLine("需要: 2/2", 0.99)]
+            return [OcrLine("布匹", 0.99), OcrLine("需要: 0/2", 0.99)]
+        if roi_name == "basic_materials_bar":
+            return [
+                OcrLine("鱼: 500/500 已满仓", 0.99),
+                OcrLine("木材: 450/500", 0.99),
+                OcrLine("塑料: 450/500", 0.99),
+                OcrLine("碎布: 200/500", 0.99),  # 40% < 80% + 布匹需要碎布 -> 触发拾荒！
+                OcrLine("废金属: 500/500 已满仓", 0.99),
+                OcrLine("玻璃: 500/500 已满仓", 0.99),
+                OcrLine("海藻: 500/500 已满仓", 0.99),
+            ]
+        if roi_name == "gather_auto_btn":
+            return [OcrLine("自动", 0.99)]
+        if roi_name == "gather_salvage_status":
+            return [OcrLine("碎布 +250", 0.99)]
+        if roi_name == "idle_chest_modal":
+            return [OcrLine("挂机时间: 05:10:00", 0.99)]
+        if roi_name == "training_smelter_bubble":
+            return [OcrLine("可领取 英雄经验", 0.99)]
+        if roi_name == "trial_heroExp_sweep_btn":
+            trial_hero_calls["n"] += 1
+            if trial_hero_calls["n"] == 1:
+                return [OcrLine("免费扫荡", 0.99)]
+            return [OcrLine("扫荡 💎 50", 0.99)]
+        if roi_name in ("trial_forge_sweep_btn", "trial_petExp_sweep_btn"):
+            return [OcrLine("扫荡 💎 50", 0.99)]
+        if roi_name == "activity_chests":
+            return [OcrLine("日活跃 可领取", 0.99)]
+        if roi_name == "daily_task_list":
+            return [OcrLine("每日1 领取", 0.99)]
+        if roi_name == "growth_task_list":
+            return [OcrLine("主线1 领取", 0.99)]
+        if roi_name == "redeem_feedback":
+            return [OcrLine("兑换成功，奖励已发放至邮箱", 0.99)]
+        return []
+
+    bundle.ocr._resolver = _ocr_resolver
+
+    desired_config = {
+        "gather": {
+            "salvage": True,
+            "fishing": False,
+            "diving": False,
+            "floater": True,
+            "floaterCollectWhenFull": False,
+        },
+        "island": {
+            "cargo": True,
+            "cargoDailyLoadLimit": 10,
+            "building": {"enabled": True, "collect": True},
+            "factory": {
+                "enabled": True,
+                "gain": True,
+                "produce": True,
+                "demandProduce": True,
+                "demandPriority": ["trade"],
+                "keepStock": 5,
+                "disabledFactories": ["种子厂", "军工厂"],
+            },
+            "farm": {
+                "enabled": True,
+                "harvest": True,
+                "plantingEnabled": True,
+                "plantMode": "custom",
+                "seedFactory": True,
+                "cropSettings": [{"itemId": "小麦", "priority": 1, "stock": 15}],
+            },
+            "resident": {"enabled": False},
+        },
+        "guild": {"enabled": False, "order": False},
+        "battle": {
+            "stage": {"afk": {"enabled": True}},
+            "trial": {"enabled": True},
+        },
+        "welfare": {
+            "otherRewards": True,
+            "dailyTask": True,
+            "dailyActivity": True,
+            "weeklyActivity": True,
+            "mainTask": True,
+            "redeemCode": True,
+        },
+    }
+    projection = project_scheduling_config(desired_config)
+    safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch=epoch, sink=sink)
+    full_pipe = Full7StagePipeline(
+        ports=bundle.ports,
+        safety=safety,
+        sink=sink,
+        account_id=account_id,
+        projection=projection,
+    )
+
+    checkpoints_hit: list[str] = []
+
+    async def _on_s1(_s0, _s1):
+        checkpoints_hit.append("stage1_done")
+
+    async def _on_s5(_s02, _s3, _s4, _s5):
+        checkpoints_hit.append("stage5_done")
+
+    outcome = await full_pipe.run_full_cycle(
+        desired_config=desired_config,
+        ship_depart_settle_s=0.0,
+        floater_scan_frames=3,
+        on_stage1_completed=_on_s1,
+        on_stage5_completed=_on_s5,
+    )
+
+    assert outcome.status == "completed"
+    assert checkpoints_hit == ["stage1_done", "stage5_done"]
+    full_res: FullCycleResult = outcome.result
+    assert isinstance(full_res, FullCycleResult)
+
+    # 阶段 0：完成每日固定减时 1200s 校准，布匹入选预判秒产
+    assert full_res.stages_0_to_2.stage0.calibration.total_fixed_reduction_secs == 1200
+    assert "布匹" in full_res.stages_0_to_2.predicted_instant_items
+    # 阶段 1：农田收割 + 工厂闭环 + 资源收集器
+    assert full_res.stages_0_to_2.stage1.farm.harvested_plots == 1
+    assert full_res.stages_0_to_2.stage1.collector.claimed is True
+    # 阶段 2：贸易泊位 1 缺布匹 2 -> 计入秒产缺口
+    assert full_res.stages_0_to_2.stage2.instant_craft_gaps.get("布匹") == 2
+    # 阶段 3：碎布 < 80% 触发拾荒自动补采
+    assert full_res.stages_3_to_6.stage3.scenes_entered == ("拾荒",)
+    assert full_res.stages_3_to_6.stage3.gained_materials["碎布"] == 250
+    # 阶段 4：农田按 custom 补种小麦 2 块并落盘 + 工厂秒产原地搓齐布匹
+    assert full_res.stages_3_to_6.stage4.farm.planted_by_crop == {"小麦": 2}
+    assert full_res.stages_3_to_6.stage4.instant_crafted_totals["布匹"] >= 2
+    # 阶段 5：阶段 4 秒产凑齐泊位 1 整船，恰好触发 1 次轻量回头装船发船
+    assert full_res.stages_3_to_6.stage5.triggered is True
+    assert full_res.stages_3_to_6.stage5.backtrack_count == 1
+    assert full_res.stages_3_to_6.stage5.trade_berths_completed == (1,)
+    # 阶段 6：外海漂浮物 + 挂机宝箱 + 设施气泡 + 试炼纯免费 1 次 + 20:00 任务 + 兑换码核销成功
+    s6 = full_res.stages_3_to_6.stage6
+    assert s6.floaters.scanned is True and s6.floaters.floaters_clicked >= 1
+    assert s6.idle_chest.claimed is True
+    assert s6.facility_bubbles.claimed is True
+    assert s6.trials.total_sweeps_done == 1
+    assert s6.evening_tasks.claimed is True
+    assert s6.redeem_codes.attempted_count == 1
+    assert s6.redeem_codes.attempts[0].status == "redeemed"
+    assert full_res.has_active_work_for_busy_cooldown is True
+
+    # 全程 100% 零命中 9 类付费硬黑名单，且流/按键完全释放
+    assert bundle.window.is_streaming() is False
+    assert bundle.raw_input.is_mouse_pressed is False
+    bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
+
+
+@pytest.mark.asyncio
+async def test_full_7_stage_human_yield_interrupt_mid_stage6_stream_restarts_cleanly_without_leak(
+    tmp_path: Path,
+) -> None:
+    """阶段 6 外海 6 FPS SCStream 扫描期间触发人类键鼠人工退让，立即停流零额外点击退让，空闲后重过干净 HUD 门禁重开新轮并顺利完结。"""
+    from backend.engine.stage3_6_pipeline import Full7StagePipeline
+
+    store, sink, account_id = _create_account_and_sink(tmp_path)
+    epoch = "ep-full7-yield"
+    store.begin_account_start(account_id)
+    await sink.activate_epoch(account_id, epoch)
+
+    tpl_store = VisionTemplateStore()
+    f_hud = _make_clean_hud_with_floater(tpl_store)
+
+    t0_ms = _shanghai_ms(2025, 12, 13, 15, 0)
+    bundle = build_offline_platform_ports(
+        frames=[("hud", f_hud)],
+        template_store=tpl_store,
+        jitter_scale=0.0,
+        start_wall_ms=t0_ms,
+        repeat_last=True,
+    )
+    bundle.ocr.register("hud", "basic_materials_bar", [
+        OcrLine("鱼: 450/500", 0.99),
+        OcrLine("木材: 450/500", 0.99),
+        OcrLine("塑料: 450/500", 0.99),
+        OcrLine("碎布: 450/500", 0.99),
+        OcrLine("废金属: 450/500", 0.99),
+        OcrLine("玻璃: 450/500", 0.99),
+        OcrLine("海藻: 450/500", 0.99),
+    ])
+
+    # 在首次进入 Stage 6 6 FPS 漂浮物扫描流时注入一次人工键鼠退让中断
+    injected = {"done": False}
+    orig_next_stream = bundle.window.next_stream_frame
+
+    def _interrupting_stream_frame(timeout_s: float = 1.0):
+        frame = orig_next_stream(timeout_s=timeout_s)
+        if not injected["done"]:
+            injected["done"] = True
+            bundle.activity_monitor.trigger_human_input("user_moved_mouse_during_floater_scan")
+        return frame
+
+    bundle.window.next_stream_frame = _interrupting_stream_frame  # type: ignore[method-assign]
+
+    desired_config = {
+        "gather": {"salvage": False, "fishing": False, "diving": False, "floater": True},
+        "island": {
+            "cargo": False,
+            "building": {"enabled": False, "collect": False},
+            "factory": {"enabled": False, "produce": False},
+            "farm": {"enabled": False},
+            "resident": {"enabled": False},
+        },
+        "guild": {"enabled": False, "order": False},
+        "battle": {"stage": {"afk": {"enabled": False}}, "trial": {"enabled": False}},
+        "welfare": {"otherRewards": False, "dailyTask": False, "mainTask": False, "redeemCode": False},
+    }
+    projection = project_scheduling_config(desired_config)
+    safety = SafetyRuntime(
+        ports=bundle.ports,
+        account_id=account_id,
+        epoch=epoch,
+        sink=sink,
+        config=SafetyRuntimeConfig(foreground_idle_resume_s=1.0, wait_poll_step_s=0.25),
+    )
+    full_pipe = Full7StagePipeline(
+        ports=bundle.ports,
+        safety=safety,
+        sink=sink,
+        account_id=account_id,
+        projection=projection,
+    )
+
+    outcome = await full_pipe.run_full_cycle(
+        desired_config=desired_config,
+        floater_scan_frames=3,
+    )
+
+    assert outcome.status == "restarted_and_completed"
+    assert outcome.yield_count == 1
+    assert outcome.rounds_started == 2
+    assert outcome.hud_gate_runs >= 2
+    assert bundle.window.is_streaming() is False
+    assert bundle.raw_input.is_mouse_pressed is False
+    assert isinstance(outcome.result, FullCycleResult)
+    assert outcome.result.stages_3_to_6.stage6.floaters.scanned is True
+    bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)

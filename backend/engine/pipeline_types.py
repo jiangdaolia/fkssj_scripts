@@ -229,3 +229,251 @@ class Stage0To2Result:
     stage2: Stage2Result
     predicted_instant_items: frozenset[str]
     observed_instant_items: frozenset[str]
+
+
+# ---------------------------------------------------------------------------
+# 阶段 3–6 后半程巡检共享数据结构（供阶段 3–6 与下游 #39 快照/冷却消费）
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class BasicMaterialStatus:
+    """单类基础原料在基地主界面 7 行进度条的实时水位与满仓状态。"""
+
+    material: str
+    scene: str
+    owned: int | None = None
+    cap: int | None = None
+    ratio: float | None = None
+    is_full: bool = False
+    gap_demand: int = 0
+
+
+@dataclass(frozen=True)
+class GatherSceneRun:
+    """单个主动采集子场景（拾荒 / 钓鱼 / 潜水）的触发判定与补采执行摘要。"""
+
+    scene: Literal["拾荒", "钓鱼", "潜水"]
+    config_key: str
+    materials: tuple[str, ...]
+    triggered: bool = False
+    entered: bool = False
+    auto_enabled: bool = False
+    stop_reason: str = ""
+    skipped_reason: str = ""
+    polls_executed: int = 0
+    gained: dict[str, int] = field(default_factory=dict)
+    hud_gate_passed_on_return: bool = True
+
+
+@dataclass(frozen=True)
+class Stage3Result:
+    """阶段 3（基础原料 < 80% 或 gatherable 缺口主动自动补采）输出。"""
+
+    material_statuses: dict[str, BasicMaterialStatus]
+    scene_runs: tuple[GatherSceneRun, ...]
+    scenes_entered: tuple[str, ...]
+    gained_materials: dict[str, int]
+    updated_stock: dict[str, int]
+    all_full_skipped: bool = False
+
+
+@dataclass(frozen=True)
+class FarmPlantingRecord:
+    """单块空耕地贝塞尔拖拽补种记录。"""
+
+    plot_index: int
+    crop: str
+    seed_item: str
+    planted_at_ms: int
+
+
+@dataclass(frozen=True)
+class FarmReplantResult:
+    """阶段 4A 农田按 demand / custom / automatic 三模式补种与地块台账更新结果。"""
+
+    enabled: bool
+    plant_mode: str
+    available_empty_plots: int = 0
+    planted_records: tuple[FarmPlantingRecord, ...] = ()
+    planted_by_crop: dict[str, int] = field(default_factory=dict)
+    skipped_reason: str = ""
+    degraded: bool = False
+    persisted_farm_plots: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class FactoryPass2BuildingResult:
+    """单座常驻生产建筑在阶段 4B 二趟「先顺手收 -> 先秒产 -> 再排长耗时 6 槽」中的执行摘要。"""
+
+    official_name: str
+    short_name: str
+    claimed_freed_storage: bool = False
+    instant_mandatory_crafted: dict[str, int] = field(default_factory=dict)
+    instant_idle_crafted: dict[str, int] = field(default_factory=dict)
+    long_mandatory_queued: dict[str, int] = field(default_factory=dict)
+    long_idle_queued: dict[str, int] = field(default_factory=dict)
+    newly_observed_instant_items: tuple[str, ...] = ()
+    reserved_slot_for_blocked_gap: bool = False
+    free_slots_after: int = 0
+    skipped_reason: str = ""
+    shortage_modal_dismissed: int = 0
+
+
+@dataclass(frozen=True)
+class Stage4Result:
+    """阶段 4（农田补种 + 生产建筑二趟秒产/长耗时排产与满槽短路）输出。"""
+
+    farm: FarmReplantResult
+    pass2_short_circuited: bool
+    pass2_skip_reason: str = ""
+    visited_buildings: tuple[str, ...] = ()
+    loop_closed: bool = False
+    buildings: dict[str, FactoryPass2BuildingResult] = field(default_factory=dict)
+    instant_crafted_totals: dict[str, int] = field(default_factory=dict)
+    long_queued_totals: dict[str, int] = field(default_factory=dict)
+    newly_observed_instant_items: frozenset[str] = field(default_factory=frozenset)
+    updated_stock: dict[str, int] = field(default_factory=dict)
+    updated_in_progress: dict[str, int] = field(default_factory=dict)
+    pending_unmet_gaps: dict[str, int] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class Stage5BacktrackResult:
+    """阶段 5（仅当阶段 4 秒产凑齐整船货轮或整单联盟募兵时触发最多一次的轻量回头交单）输出。"""
+
+    triggered: bool
+    backtrack_count: int = 0
+    skip_reason: str = ""
+    trade_berths_completed: tuple[int, ...] = ()
+    trade_crates_loaded: int = 0
+    guild_submitted: bool = False
+    updated_stock: dict[str, int] = field(default_factory=dict)
+    shortage_modal_dismissed: int = 0
+
+
+@dataclass(frozen=True)
+class FloaterScanResult:
+    """阶段 6.1 外海动态漂浮物 6 FPS SCStream 安全带短扫与 15 分钟冷却结果。"""
+
+    enabled: bool
+    scanned: bool = False
+    skipped_reason: str = ""
+    frames_processed: int = 0
+    floaters_detected: int = 0
+    floaters_clicked: int = 0
+    next_due_at_ms: int | None = None
+
+
+@dataclass(frozen=True)
+class IdleChestResult:
+    """阶段 6.2a 主界面/闯关挂机宝箱 5h ± 20% 冷却收取结果。"""
+
+    enabled: bool
+    claimed: bool = False
+    skipped_reason: str = ""
+    next_due_at_ms: int | None = None
+
+
+@dataclass(frozen=True)
+class FacilityBubbleResult:
+    """阶段 6.2b 基地训练营/冶炼厂挂机经验气泡 5h ± 20% 冷却收取结果。"""
+
+    enabled: bool
+    claimed: bool = False
+    skipped_reason: str = ""
+    next_due_at_ms: int | None = None
+
+
+@dataclass(frozen=True)
+class TrialDungeonEntryResult:
+    """单个免费试炼副本（英雄经验 / 强化石 / 海兽经验）零钻石扫荡执行结果。"""
+
+    trial_key: Literal["heroExp", "forge", "petExp"]
+    label: str
+    sweeps_done: int = 0
+    exhausted: bool = False
+    skipped_reason: str = ""
+    diamond_trap_detected: bool = False
+
+
+@dataclass(frozen=True)
+class TrialDungeonsResult:
+    """阶段 6.3 每日三大免费试炼副本纯免费零钻石扫荡结果。"""
+
+    enabled: bool
+    entries: tuple[TrialDungeonEntryResult, ...] = ()
+    total_sweeps_done: int = 0
+    all_exhausted: bool = False
+    skipped_reason: str = ""
+
+
+@dataclass(frozen=True)
+class EveningTasksResult:
+    """阶段 6.4 每日 Asia/Shanghai 20:00 左右单次日常与成长任务集中领奖结果。"""
+
+    enabled: bool
+    claimed: bool = False
+    daily_tasks_claimed: int = 0
+    activity_chests_claimed: int = 0
+    growth_tasks_claimed: int = 0
+    skipped_reason: str = ""
+
+
+@dataclass(frozen=True)
+class RedeemCodeAttempt:
+    """单条全局游戏兑换码核销四态回执记录。"""
+
+    code_id: int
+    code: str
+    status: Literal["redeemed", "skipped_claimed", "skipped_expired", "failed"]
+    message: str = ""
+    is_global_expired: bool = False
+
+
+@dataclass(frozen=True)
+class RedeemCodesResult:
+    """阶段 6.5 全局游戏兑换码池核销汇总。"""
+
+    enabled: bool
+    attempted_count: int = 0
+    attempts: tuple[RedeemCodeAttempt, ...] = ()
+    skipped_reason: str = ""
+
+
+@dataclass(frozen=True)
+class Stage6Result:
+    """阶段 6（分层冷却低频收尾：外海漂浮物 + 三类经验收取 + 游戏兑换码）输出。"""
+
+    day_key: str
+    floaters: FloaterScanResult
+    idle_chest: IdleChestResult
+    facility_bubbles: FacilityBubbleResult
+    trials: TrialDungeonsResult
+    evening_tasks: EveningTasksResult
+    redeem_codes: RedeemCodesResult
+
+
+@dataclass(frozen=True)
+class Stage3To6Result:
+    """阶段 3–6 完整后半程巡检输出汇总（供下游 #39 组装 10 模块快照与双档自适应轮间冷却）。"""
+
+    day_key: str
+    stage3: Stage3Result
+    stage4: Stage4Result
+    stage5: Stage5BacktrackResult
+    stage6: Stage6Result
+    final_stock: dict[str, int]
+    final_in_progress: dict[str, int]
+    observed_instant_items: frozenset[str]
+    has_active_work_for_busy_cooldown: bool = False
+
+
+@dataclass(frozen=True)
+class FullCycleResult:
+    """单轮完整 7 阶段（阶段 0 -> 阶段 6）巡检统一输出结构。"""
+
+    day_key: str
+    stages_0_to_2: Stage0To2Result
+    stages_3_to_6: Stage3To6Result
+    has_active_work_for_busy_cooldown: bool = False

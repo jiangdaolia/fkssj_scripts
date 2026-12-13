@@ -193,6 +193,16 @@ class EngineSink:
     async def register_redeem_code(self, code: str, *, note: str = "") -> dict[str, Any]:
         return self._store.upsert_redeem_code(code, note=note)
 
+    async def list_pending_redeem_codes(
+        self,
+        account_id: int,
+        *,
+        include_failed: bool = False,
+    ) -> list[dict[str, Any]]:
+        return self._store.list_pending_active_redeem_codes_for_account(
+            account_id, include_failed=include_failed
+        )
+
     async def report_redeem_result(
         self,
         account_id: int,
