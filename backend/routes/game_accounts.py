@@ -7,8 +7,10 @@ from typing import Any, Literal
 from fastapi import APIRouter, HTTPException, Query, Request, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from backend.catalog.provider import CatalogProvider
 from backend.engine.protocol import ExecutionEngine
 from backend.schema.assets import StaticAssetBundle
+from backend.schema.normalizer import collect_unknown_catalog_refs
 from backend.store.database import StateStore
 
 router = APIRouter(prefix="/api/game-accounts", tags=["game-accounts"])
@@ -359,10 +361,18 @@ async def get_game_account_config(account_id: int, request: Request) -> dict[str
     cfg = store.get_account_config(account_id)
     if cfg is None:
         raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
+    assets = _get_assets(request)
+    catalog_provider: CatalogProvider = request.app.state.catalog
+    unknown_refs = collect_unknown_catalog_refs(
+        cfg["desiredConfig"], assets, catalog_provider.get_catalog()
+    )
     return {
         "code": 200,
         "success": True,
-        "data": cfg,
+        "data": {
+            **cfg,
+            "unknownCatalogRefs": unknown_refs,
+        },
     }
 
 
