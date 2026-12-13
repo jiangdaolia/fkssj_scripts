@@ -1,0 +1,90 @@
+schemaVersion: 1
+canvas:
+  ref_win_w: 894
+  ref_win_h: 1674
+  ref_title_h: 88
+  ref_canvas_w: 894
+  ref_canvas_h: 1586
+  ref_sidebar_w: 828
+
+panel_item_scales:
+  factory: 1.00
+  resident: 0.85
+  cargo: 0.80
+  guild: 0.85
+
+forbidden_click_zones:
+  - name: top_diamond_bar
+    x1: 300
+    y1: 145
+    x2: 520
+    y2: 235
+    reason: 顶部钻石与充值入口
+  - name: right_shop_and_packs_col
+    x1: 755
+    y1: 210
+    x2: 894
+    y2: 1465
+    reason: 右侧商城与限时礼包列
+  - name: shortage_modal_buy_diamond
+    x1: 315
+    y1: 1215
+    x2: 585
+    y2: 1350
+    reason: 所需产品不足弹窗购买钻石按钮
+  - name: factory_slot1_speedup
+    x1: 130
+    y1: 910
+    x2: 225
+    y2: 985
+    reason: 工厂槽位1钻石/沙漏加速按钮
+  - name: factory_auto_produce_vip
+    x1: 240
+    y1: 1515
+    x2: 480
+    y2: 1620
+    reason: 工厂VIP自动排产按钮
+  - name: farm_auto_plant_vip
+    x1: 740
+    y1: 1190
+    x2: 885
+    y2: 1285
+    reason: 农田VIP自动种植按钮
+  - name: resident_active_refresh
+    x1: 730
+    y1: 1515
+    x2: 845
+    y2: 1615
+    reason: 居民订单主动刷新按钮
+  - name: trial_sweep_diamond_btn
+    x1: 675
+    y1: 595
+    x2: 855
+    y2: 705
+    reason: 试炼副本钻石扫荡按钮
+  - name: material_selectable_pack_use
+    x1: 650
+    y1: 910
+    x2: 825
+    y2: 1005
+    reason: 原料自选包使用按钮
+
+hud_exclusion_rects:
+  - [0, 0, 894, 235]
+  - [0, 0, 340, 520]
+  - [0, 695, 135, 1325]
+  - [0, 1335, 475, 1470]
+  - [755, 210, 894, 1470]
+  - [0, 1460, 894, 1674]
+
+sea_masks:
+  open_sea:
+    mode: include_polygons
+    default_erode_px: 20
+    polygons:
+      - [[185, 1020], [755, 700], [755, 1265], [565, 1300], [385, 1175], [185, 1065]]
+  equip_reset:
+    mode: exclude_polygons
+    default_erode_px: 20
+    polygons:
+      - [[0, 825], [265, 760], [265, 235], [894, 235], [894, 1470], [0, 1470]]

@@ -1,0 +1,457 @@
+"""零 PyObjC 依赖的六端口平台抽象 Protocol 与 PlatformPorts 组合容器（ADR-0007）。
+
+六个显式端口边界：
+1. WindowSession        — 窗口定位、置顶、单帧截屏与 6 FPS 流式帧捕获
+2. InputDriver          — 基准坐标点击、按压/移动/抬起、拖拽与文本输入
+3. HumanActivityMonitor — 急停热键、非脚本键鼠活动、前台/锁屏/窗口存在感知
+4. OverlayBar           — 无焦点顶边悬浮状态条渲染与暂停/继续回调
+5. VisionPipeline       — OpenCV 锚点/跨面板中心核匹配、外海漂浮物检测与可插拔 OCR
+6. RuntimeClock & Notifier — 单调/墙钟时间源、可切片中断等待与系统通知
+
+核心编排层与离线 CI 回归测试仅依赖本文件声明的 Protocol 与值对象，绝不导入任何
+PyObjC / Quartz / ScreenCaptureKit / Vision / AppKit 框架。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Callable, Literal, Mapping, Protocol, Sequence, runtime_checkable
+
+import numpy as np
+
+from backend.vision.calibration import (
+    REF_CANVAS_H,
+    REF_CANVAS_W,
+    REF_TITLE_H,
+)
+
+
+class ForbiddenClickError(RuntimeError):
+    """目标点击坐标（原始目标或拟人化抖动落点）命中高危付费/特权硬黑名单时抛出的安全阻断异常。"""
+
+    def __init__(
+        self,
+        *,
+        zone_name: str,
+        x: float,
+        y: float,
+        original_x: float,
+        original_y: float,
+        stage: Literal["pre_jitter", "post_jitter"] = "post_jitter",
+        label: str = "",
+    ) -> None:
+        self.zone_name = zone_name
+        self.x = float(x)
+        self.y = float(y)
+        self.original_x = float(original_x)
+        self.original_y = float(original_y)
+        self.stage = stage
+        self.label = label
+        super().__init__(
+            f"Blocked click hitting forbidden zone {zone_name!r} at ({self.x:.1f}, {self.y:.1f}) "
+            f"[origin=({self.original_x:.1f}, {self.original_y:.1f}), stage={stage}, label={label!r}]"
+        )
+
+
+class OperationInterruptedError(RuntimeError):
+    """操作在原子边界、等待切片或拖拽过程中收到急停/手动暂停/人工退让等中断信号时抛出。"""
+
+    def __init__(self, reason: str, *, signal_kind: str = "interrupted") -> None:
+        self.reason = reason
+        self.signal_kind = signal_kind
+        super().__init__(f"Operation interrupted ({signal_kind}): {reason}")
+
+
+@dataclass
+class WindowGeometry:
+    """小游戏窗口逻辑几何（pt）与物理截图像素尺寸（px），负责零偏移 Retina 坐标换算。"""
+
+    window_id: int
+    pid: int
+    owner: str
+    title: str
+    x_pt: float
+    y_pt: float
+    w_pt: float
+    h_pt: float
+    w_px: int = 0
+    h_px: int = 0
+    sidebar_expanded: bool = False
+    z_occluded_by: list[str] = field(default_factory=list)
+
+    @property
+    def scale_x(self) -> float:
+        return (self.w_px / self.w_pt) if self.w_pt > 0 and self.w_px > 0 else 2.0
+
+    @property
+    def scale_y(self) -> float:
+        return (self.h_px / self.h_pt) if self.h_pt > 0 and self.h_px > 0 else 2.0
+
+    def canvas_roi_px(self) -> tuple[int, int, int, int]:
+        """返回原始整窗截图中的 9:16 游戏画布像素 ROI (x1, y1, x2, y2)。"""
+        title_px = int(round(44.0 * self.scale_y))
+        canvas_h = max(1, self.h_px - title_px)
+        expected_w = int(round(canvas_h * (REF_CANVAS_W / REF_CANVAS_H)))
+        if self.sidebar_expanded or self.w_px > expected_w * 1.35:
+            x1 = max(0, self.w_px - expected_w)
+            return (x1, title_px, self.w_px, self.h_px)
+        return (0, title_px, self.w_px, self.h_px)
+
+    def ref_px_to_screen_pt(self, x_ref: float, y_ref: float) -> tuple[float, float]:
+        """将标准 894×1674 基准像素坐标映射为全局逻辑点击坐标 (pt)。"""
+        if y_ref < REF_TITLE_H:
+            x_px = x_ref * (self.scale_x / 2.0)
+            y_px = y_ref * (self.scale_y / 2.0)
+            return (self.x_pt + x_px / self.scale_x, self.y_pt + y_px / self.scale_y)
+        cx1, cy1, cx2, cy2 = self.canvas_roi_px()
+        cw = cx2 - cx1
+        ch = cy2 - cy1
+        nx = x_ref / REF_CANVAS_W
+        ny = (y_ref - REF_TITLE_H) / REF_CANVAS_H
+        x_px = cx1 + nx * cw
+        y_px = cy1 + ny * ch
+        return (self.x_pt + x_px / self.scale_x, self.y_pt + y_px / self.scale_y)
+
+
+@dataclass(frozen=True)
+class CapturedFrame:
+    """标准化至 894×1674 基准坐标系的单帧画面与元数据。"""
+
+    frame_bgr: np.ndarray
+    timestamp_s: float
+    frame_id: str = ""
+    geometry: WindowGeometry | None = None
+    sidebar_expanded: bool = False
+
+
+@dataclass(frozen=True)
+class OcrLine:
+    """局部 ROI OCR 识别结果行，bbox 为相对传入 ROI 的 (x1, y1, x2, y2)。"""
+
+    text: str
+    confidence: float
+    bbox: tuple[int, int, int, int] = (0, 0, 0, 0)
+
+
+@dataclass(frozen=True)
+class TemplateMatchResult:
+    """静态 UI 锚点或气泡模板匹配结果。"""
+
+    name: str
+    matched: bool
+    score: float
+    threshold: float
+    center: tuple[int, int]
+    bbox: tuple[int, int, int, int]
+    scale: float = 1.0
+    elapsed_ms: float = 0.0
+
+
+@dataclass(frozen=True)
+class ItemMatchResult:
+    """跨面板内缩中心核掩码物品模板匹配结果。"""
+
+    item_name: str
+    matched: bool
+    similarity: float
+    sqdiff: float
+    scale: float
+    panel: str
+    center: tuple[int, int]
+    bbox: tuple[int, int, int, int]
+    elapsed_ms: float = 0.0
+
+
+@dataclass(frozen=True)
+class FloaterDetection:
+    """外海安全带动态漂浮物检测结果。"""
+
+    cx: int
+    cy: int
+    bbox: tuple[int, int, int, int]
+    area: int
+    score: float
+    ripple_ratio: float
+    sat_p90: float
+
+
+@dataclass(frozen=True)
+class HudAnchorCheckResult:
+    """干净 HUD 四锚点与红返回门禁判定结果。"""
+
+    is_clean_hud: bool
+    matched_anchors: tuple[str, ...]
+    missing_anchors: tuple[str, ...]
+    has_red_back_button: bool
+    anchor_scores: Mapping[str, float]
+
+
+ActivityKind = Literal[
+    "emergency_stop",
+    "manual_pause",
+    "human_input",
+    "foreground_lost",
+    "screen_locked",
+    "window_closed",
+]
+
+
+@dataclass(frozen=True)
+class ActivityEvent:
+    """人类活动、急停、切屏或系统锁屏事件。"""
+
+    kind: ActivityKind
+    timestamp_s: float
+    detail: str = ""
+
+
+@dataclass(frozen=True)
+class OverlayState:
+    """窗口顶边无焦点悬浮状态条渲染状态。"""
+
+    status: str
+    label: str
+    account_name: str = ""
+    paused: bool = False
+
+
+@dataclass(frozen=True)
+class NotificationPayload:
+    """本机桌面系统通知负载。"""
+
+    title: str
+    message: str
+    level: Literal["info", "warning", "error"] = "error"
+    account_id: int | None = None
+
+
+InterruptCheck = Callable[[], str | None]
+
+
+# ---------------------------------------------------------------------------
+# 六大平台端口 Protocol 定义（+ 可插拔 OcrBackend 子协议）
+# ---------------------------------------------------------------------------
+
+
+@runtime_checkable
+class WindowSession(Protocol):
+    """端口 1：游戏窗口定位、置顶、单帧捕获与 6 FPS 流式帧管理。"""
+
+    def locate_window(self, title_keyword: str = "疯狂水世界") -> WindowGeometry | None: ...
+
+    def raise_window(self, geometry: WindowGeometry | None = None) -> bool: ...
+
+    def capture_frame(self) -> CapturedFrame: ...
+
+    def start_stream(self, fps: float = 6.0) -> None: ...
+
+    def stop_stream(self) -> None: ...
+
+    def next_stream_frame(self, timeout_s: float = 1.0) -> CapturedFrame | None: ...
+
+    def is_streaming(self) -> bool: ...
+
+
+@runtime_checkable
+class InputDriver(Protocol):
+    """端口 2：基准 894×1674 坐标系下的点击、按压/移动/抬起、拖拽与按键输入。"""
+
+    def click(
+        self,
+        x: float,
+        y: float,
+        *,
+        safe_radius_px: float | None = None,
+        label: str = "",
+    ) -> None: ...
+
+    def mouse_down(self, x: float, y: float) -> None: ...
+
+    def mouse_move(self, x: float, y: float) -> None: ...
+
+    def mouse_up(self, x: float, y: float) -> None: ...
+
+    def drag(
+        self,
+        start_x: float,
+        start_y: float,
+        end_x: float,
+        end_y: float,
+        *,
+        duration_s: float | None = None,
+        steps: int | None = None,
+        label: str = "",
+    ) -> None: ...
+
+    def type_text(self, text: str) -> None: ...
+
+    def press_key(self, key: str) -> None: ...
+
+
+@runtime_checkable
+class HumanActivityMonitor(Protocol):
+    """端口 3：全局急停、非脚本键鼠输入、前台窗口与锁屏/窗口存在监听。"""
+
+    def start(self) -> None: ...
+
+    def stop(self) -> None: ...
+
+    def poll_interrupt(self) -> ActivityEvent | None: ...
+
+    def is_emergency_stopped(self) -> bool: ...
+
+    def is_foreground_active(self) -> bool: ...
+
+    def is_screen_locked(self) -> bool: ...
+
+    def is_window_present(self) -> bool: ...
+
+    def seconds_since_last_human_input(self, now_s: float | None = None) -> float: ...
+
+    def mark_script_input_window(self, duration_s: float = 0.05) -> None: ...
+
+
+@runtime_checkable
+class OverlayBar(Protocol):
+    """端口 4：窗口顶边外侧极简无焦点悬浮状态条与暂停/继续双向回调。"""
+
+    def show(self) -> None: ...
+
+    def hide(self) -> None: ...
+
+    def update(self, state: OverlayState) -> None: ...
+
+    def attach_to_window(self, geometry: WindowGeometry) -> None: ...
+
+    def set_pause_toggle_callback(
+        self, callback: Callable[[bool], None] | None
+    ) -> None: ...
+
+
+@runtime_checkable
+class OcrBackend(Protocol):
+    """端口 5 子协议：可插拔局部 ROI 中文/数字 OCR 后端。"""
+
+    def recognize(
+        self,
+        roi_bgr: np.ndarray,
+        *,
+        frame_id: str | None = None,
+        roi_name: str | None = None,
+        roi_bbox: tuple[int, int, int, int] | None = None,
+    ) -> list[OcrLine]: ...
+
+
+@runtime_checkable
+class VisionPipeline(Protocol):
+    """端口 5：OpenCV 混合视觉识别管线（UI 锚点、跨面板中心核匹配、OCR 与外海漂浮物检测）。"""
+
+    def match_ui_anchor(
+        self,
+        frame_ref: np.ndarray,
+        anchor_name: str,
+        *,
+        threshold: float | None = None,
+    ) -> TemplateMatchResult: ...
+
+    def check_clean_hud(self, frame_ref: np.ndarray) -> HudAnchorCheckResult: ...
+
+    def match_item_in_roi(
+        self,
+        frame_ref: np.ndarray,
+        item_name: str,
+        roi: tuple[int, int, int, int],
+        *,
+        panel: str = "factory",
+        threshold: float | None = None,
+    ) -> ItemMatchResult: ...
+
+    def identify_item_in_roi(
+        self,
+        frame_ref: np.ndarray,
+        roi: tuple[int, int, int, int],
+        *,
+        panel: str = "factory",
+        candidate_names: Sequence[str] | None = None,
+        threshold: float | None = None,
+    ) -> ItemMatchResult | None: ...
+
+    def match_bubble(
+        self,
+        frame_ref: np.ndarray,
+        bubble_name: str = "building_bubble",
+        *,
+        roi: tuple[int, int, int, int] | None = None,
+        scales: Sequence[float] | None = None,
+        threshold: float | None = None,
+    ) -> TemplateMatchResult: ...
+
+    def ocr_roi(
+        self,
+        frame_ref: np.ndarray,
+        roi: tuple[int, int, int, int],
+        *,
+        frame_id: str | None = None,
+        roi_name: str | None = None,
+    ) -> list[OcrLine]: ...
+
+    def detect_shortage_modal(
+        self,
+        frame_ref: np.ndarray,
+        *,
+        frame_id: str | None = None,
+    ) -> tuple[bool, str]: ...
+
+    def detect_floaters(
+        self,
+        frame_ref: np.ndarray,
+        *,
+        anchor: str = "open_sea",
+        apply_cooldown: bool = True,
+    ) -> list[FloaterDetection]: ...
+
+    def record_floater_clicked(
+        self,
+        cx: float,
+        cy: float,
+        *,
+        vx: float = 0.0,
+        vy: float = 0.0,
+    ) -> None: ...
+
+
+@runtime_checkable
+class RuntimeClock(Protocol):
+    """端口 6a：单调/墙钟时间源与可切片可中断等待。"""
+
+    def monotonic(self) -> float: ...
+
+    def now_ms(self) -> int: ...
+
+    def sleep_interruptible(
+        self,
+        duration_s: float,
+        *,
+        interrupt_check: InterruptCheck | None = None,
+        slice_s: float = 0.05,
+    ) -> float: ...
+
+
+@runtime_checkable
+class Notifier(Protocol):
+    """端口 6b：本机系统通知投递接口。"""
+
+    def notify(self, payload: NotificationPayload) -> None: ...
+
+
+@dataclass
+class PlatformPorts:
+    """真实视觉执行引擎统一依赖注入容器（汇总全部六大平台端口）。"""
+
+    window: WindowSession
+    input_driver: InputDriver
+    activity_monitor: HumanActivityMonitor
+    overlay_bar: OverlayBar
+    vision: VisionPipeline
+    clock: RuntimeClock
+    notifier: Notifier

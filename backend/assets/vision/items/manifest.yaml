@@ -1,0 +1,16 @@
+schemaVersion: 1
+core_mask_shrink_ratio: 0.72
+default_similarity_threshold: 0.72
+items:
+  衣服:
+    file: 衣服.png
+    reference_panel: factory
+  酒精:
+    file: 酒精.png
+    reference_panel: factory
+  海藻酒:
+    file: 海藻酒.png
+    reference_panel: factory
+  小麦种子:
+    file: 小麦种子.png
+    reference_panel: factory
