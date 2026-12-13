@@ -2451,7 +2451,7 @@ class StateStore:
             return cursor.rowcount > 0
 
     def list_pending_active_redeem_codes_for_account(
-        self, account_id: int
+        self, account_id: int, *, include_failed: bool = False
     ) -> list[dict[str, Any]]:
         """纯只读查询指定角色在当前绑定执行域（mock / real）下的待领取有效游戏兑换码（零写副作用）。"""
         with self.connection() as conn:
@@ -2463,6 +2463,7 @@ class StateStore:
                 return []
             acc_domain = self._account_redeem_domain(str(acc["engine_binding_json"]))
             status_col = "mock_status" if acc_domain == "mock" else "real_status"
+            status_filter = "l.status IN ('pending', 'failed')" if include_failed else "l.status = 'pending'"
             rows = conn.execute(
                 f"""
                 SELECT c.id AS code_id, c.code, c.note
@@ -2470,7 +2471,7 @@ class StateStore:
                 JOIN redeem_code_ledger l ON l.code_id = c.id
                 WHERE l.account_id = ?
                   AND l.domain = ?
-                  AND l.status = 'pending'
+                  AND {status_filter}
                   AND c.enabled = 1
                   AND c.{status_col} = 'active'
                 ORDER BY c.id ASC;

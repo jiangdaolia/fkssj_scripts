@@ -1,0 +1,442 @@
+"""公共接缝测试（Ticket #38 Slice 4）：阶段 6 分层冷却（漂浮物 15m/满仓、挂机/双设施 5h±20%、免费试炼零钻石日清、20:00任务）与四态兑换码真实域熔断隔离。"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import cv2
+import numpy as np
+import pytest
+
+from backend.engine.protocol import EngineSink
+from backend.engine.safety_runtime import SafetyRuntime
+from backend.engine.scheduling_projector import project_scheduling_config
+from backend.store.database import StateStore
+from backend.vision.calibration import REF_WIN_H, REF_WIN_W
+from backend.vision.ports import OcrLine
+from backend.vision.templates import VisionTemplateStore
+from backend.vision.testing import build_offline_platform_ports
+
+SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+
+
+def _shanghai_ms(year: int, month: int, day: int, hour: int, minute: int = 0) -> int:
+    return int(datetime(year, month, day, hour, minute, 0, tzinfo=SHANGHAI_TZ).timestamp() * 1000)
+
+
+def _paste_anchor(frame: np.ndarray, store: VisionTemplateStore, anchor_name: str) -> None:
+    anchor = store.get_ui_anchor(anchor_name)
+    th, tw = anchor.image_bgr.shape[:2]
+    cx, cy = anchor.roi.center
+    x1 = cx - tw // 2
+    y1 = cy - th // 2
+    frame[y1 : y1 + th, x1 : x1 + tw] = anchor.image_bgr
+
+
+def _make_sea_frame_with_floater(cx: int = 470, cy: int = 960) -> np.ndarray:
+    """合成标准 894×1674 蓝海背景并在 open_sea 安全多边形内绘制带黑描边、异色本体与白波纹环的真实漂浮物。"""
+    # HSV≈(106, 150, 198) 对应纯蓝海水 BGR
+    sea_hsv = np.full((REF_WIN_H, REF_WIN_W, 3), (106, 150, 198), dtype=np.uint8)
+    frame = cv2.cvtColor(sea_hsv, cv2.COLOR_HSV2BGR)
+    # 白色同心椭圆水波纹外环（高 V、低 S）
+    cv2.ellipse(frame, (cx, cy + 8), (38, 22), 0, 0, 360, (245, 245, 245), 3)
+    # 卡通黑描边 + 暖橙红色漂浮易拉罐本体（高饱和异色）
+    cv2.rectangle(frame, (cx - 22, cy - 18), (cx + 22, cy + 14), (25, 25, 25), -1)
+    cv2.rectangle(frame, (cx - 17, cy - 13), (cx + 17, cy + 9), (40, 85, 235), -1)
+    return frame
+
+
+def _create_accounts_and_sink(tmp_path: Path) -> tuple[StateStore, EngineSink, int, int, int]:
+    """创建 2 个真实引擎角色 + 1 个模拟引擎角色用于验证兑换码双域隔离与全局过期熔断。"""
+    store = StateStore(tmp_path / "stage6.db")
+    acc_real_1 = store.create_account(
+        nickname="真实一号",
+        channel="wechat",
+        server_name="1区",
+        server_no="1",
+        account_code="real-s6-1",
+        sort_order=1,
+        engine_binding={"engineType": "wechat_vision", "windowTitle": "疯狂水世界"},
+        default_desired_config={"welfare": {"redeemCode": True}},
+        default_card_prefs={},
+    )
+    acc_real_2 = store.create_account(
+        nickname="真实二号",
+        channel="wechat",
+        server_name="1区",
+        server_no="1",
+        account_code="real-s6-2",
+        sort_order=2,
+        engine_binding={"engineType": "wechat_vision", "windowTitle": "疯狂水世界"},
+        default_desired_config={"welfare": {"redeemCode": True}},
+        default_card_prefs={},
+    )
+    acc_mock = store.create_account(
+        nickname="模拟一号",
+        channel="wechat",
+        server_name="1区",
+        server_no="1",
+        account_code="mock-s6-1",
+        sort_order=3,
+        engine_binding={"engineType": "mock"},
+        default_desired_config={"welfare": {"redeemCode": True}},
+        default_card_prefs={},
+    )
+    return store, EngineSink(store), int(acc_real_1["id"]), int(acc_real_2["id"]), int(acc_mock["id"])
+
+
+@pytest.mark.asyncio
+async def test_stage6_floaters_6fps_stream_15min_cooldown_and_full_warehouse_skip(
+    tmp_path: Path,
+) -> None:
+    """外海漂浮物：未满仓开启 6 FPS SCStream + FloaterDetector 波纹复核打捞，15 分钟内冷却跳过，满仓跳过。"""
+    from backend.engine.stage3_6_pipeline import Stage3To6Pipeline
+
+    store, sink, acc_id, _, _ = _create_accounts_and_sink(tmp_path)
+    tpl_store = VisionTemplateStore()
+    f_sea = _make_sea_frame_with_floater(470, 960)
+    f_empty_sea = cv2.cvtColor(
+        np.full((REF_WIN_H, REF_WIN_W, 3), (106, 150, 198), dtype=np.uint8),
+        cv2.COLOR_HSV2BGR,
+    )
+
+    t0_ms = _shanghai_ms(2025, 12, 13, 14, 0)
+    bundle = build_offline_platform_ports(
+        frames=[("sea_1", f_sea), ("sea_2", f_empty_sea)],
+        template_store=tpl_store,
+        jitter_scale=0.0,
+        start_wall_ms=t0_ms,
+        repeat_last=True,
+    )
+
+    desired_config = {
+        "gather": {"floater": True, "floaterCollectWhenFull": False},
+        "island": {"building": {"enabled": False, "collect": False}},
+        "battle": {"stage": {"afk": {"enabled": False}}, "trial": {"enabled": False}},
+        "welfare": {"dailyTask": False, "mainTask": False, "otherRewards": False, "redeemCode": False},
+    }
+    projection = project_scheduling_config(desired_config)
+    safety = SafetyRuntime(ports=bundle.ports, account_id=acc_id, epoch="ep-s6-flt", sink=sink)
+    pipeline = Stage3To6Pipeline(
+        ports=bundle.ports,
+        safety=safety,
+        sink=sink,
+        account_id=acc_id,
+        projection=projection,
+    )
+
+    # 1. 满仓时（all_raw_full=True）且 floaterCollectWhenFull=False -> 直接跳过、不开流、零点击
+    res_full = await pipeline.run_stage6(
+        desired_config=desired_config,
+        all_raw_full=True,
+        floater_scan_frames=3,
+    )
+    assert res_full.floaters.scanned is False
+    assert res_full.floaters.skipped_reason == "warehouse_full"
+    assert bundle.window.stream_start_count == 0
+
+    # 2. 未满仓首次运行 -> 开启 6 FPS SCStream，检测到安全带漂浮物并点击，退出时关闭流并落盘 15 分钟冷却
+    res_scan = await pipeline.run_stage6(
+        desired_config=desired_config,
+        all_raw_full=False,
+        floater_scan_frames=3,
+    )
+    assert res_scan.floaters.scanned is True
+    assert res_scan.floaters.floaters_detected >= 1
+    assert res_scan.floaters.floaters_clicked >= 1
+    assert bundle.window.stream_start_count == 1
+    assert bundle.window.stream_stop_count == 1
+    assert bundle.window.is_streaming() is False
+    assert bundle.window.stream_fps == pytest.approx(6.0)
+
+    rt = store.get_real_engine_runtime_state(acc_id)
+    assert rt["floaterLastScannedAt"] is not None
+    assert rt["floaterNextDueAt"] - rt["floaterLastScannedAt"] == 15 * 60 * 1000
+
+    # 3. 仅推进 10 分钟 (< 15 分钟) -> 冷却命中跳过
+    bundle.clock.advance(10 * 60.0)
+    res_cd = await pipeline.run_stage6(
+        desired_config=desired_config,
+        all_raw_full=False,
+        floater_scan_frames=3,
+    )
+    assert res_cd.floaters.scanned is False
+    assert res_cd.floaters.skipped_reason == "cooldown_active"
+    assert bundle.window.stream_start_count == 1
+
+    # 4. 再推进 6 分钟（总计 16 分钟 >= 15 分钟）-> 冷却到期重新开流扫描
+    bundle.clock.advance(6 * 60.0)
+    res_again = await pipeline.run_stage6(
+        desired_config=desired_config,
+        all_raw_full=False,
+        floater_scan_frames=2,
+    )
+    assert res_again.floaters.scanned is True
+    assert bundle.window.stream_start_count == 2
+    assert bundle.window.stream_stop_count == 2
+    bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
+
+
+@pytest.mark.asyncio
+async def test_stage6_idle_chest_facility_bubbles_5h_cooldown_free_trials_zero_diamond_and_evening_20h_reset(
+    tmp_path: Path,
+) -> None:
+    """验证 5h±20% 挂机宝箱/双设施气泡冷却、三本试炼零钻石守卫与同日跳过、20:00 晚间任务门控与跨日 Asia/Shanghai 重置。"""
+    from backend.engine.stage3_6_pipeline import Stage3To6Pipeline
+
+    store, sink, acc_id, _, _ = _create_accounts_and_sink(tmp_path)
+    tpl_store = VisionTemplateStore()
+    f_base = np.full((REF_WIN_H, REF_WIN_W, 3), (90, 100, 110), dtype=np.uint8)
+    _paste_anchor(f_base, tpl_store, "hangup_close_x")
+    _paste_anchor(f_base, tpl_store, "red_back_btn")
+
+    # 初始时刻：2025-12-13 19:30 Asia/Shanghai（20:00 之前！）
+    t_1930_ms = _shanghai_ms(2025, 12, 13, 19, 30)
+    bundle = build_offline_platform_ports(
+        frames=[("base", f_base)],
+        template_store=tpl_store,
+        jitter_scale=0.0,
+        start_wall_ms=t_1930_ms,
+        repeat_last=True,
+    )
+
+    # 模拟三本试炼状态：heroExp 剩 1 次免费后变 💎 50 陷阱；forge 初始即 💎 50；petExp 初始即 📺 免费广告陷阱
+    trial_sweeps_seen = {"heroExp": 0}
+
+    def _ocr_resolver(roi_bgr, frame_id, roi_name, roi_bbox):
+        if roi_name == "idle_chest_modal":
+            return [OcrLine("挂机时间: 05:30:00", 0.99)]
+        if roi_name == "training_smelter_bubble":
+            return [OcrLine("可领取 英雄经验", 0.99)]
+        if roi_name == "trial_heroExp_sweep_btn":
+            if trial_sweeps_seen["heroExp"] == 0:
+                trial_sweeps_seen["heroExp"] += 1
+                return [OcrLine("免费扫荡 剩余免费: 1", 0.99)]
+            return [OcrLine("扫荡 💎 50 剩余次数: 2", 0.99)]
+        if roi_name == "trial_forge_sweep_btn":
+            return [OcrLine("扫荡 💎 50 剩余次数: 2", 0.99)]
+        if roi_name == "trial_petExp_sweep_btn":
+            return [OcrLine("📺 免费 广告扫荡", 0.99)]
+        if roi_name == "daily_task_list":
+            return [OcrLine("任务1 领取", 0.99), OcrLine("任务2 前往", 0.99)]
+        if roi_name == "activity_chests":
+            return [OcrLine("日活跃 可领取", 0.99)]
+        if roi_name == "growth_task_list":
+            return [OcrLine("主线1 领取", 0.99)]
+        return []
+
+    bundle.ocr._resolver = _ocr_resolver
+
+    desired_config = {
+        "gather": {"floater": False},
+        "island": {"building": {"enabled": True, "collect": True}},
+        "battle": {
+            "stage": {"afk": {"enabled": True}},
+            "trial": {
+                "enabled": True,
+                "heroExp": {"challenge": True, "rubySweep": False},
+                "forge": {"challenge": True, "rubySweep": False},
+                "petExp": {"challenge": True, "rubySweep": False},
+            },
+        },
+        "welfare": {
+            "otherRewards": True,
+            "dailyTask": True,
+            "dailyActivity": True,
+            "weeklyActivity": True,
+            "mainTask": True,
+            "redeemCode": False,
+        },
+    }
+    projection = project_scheduling_config(desired_config)
+    safety = SafetyRuntime(ports=bundle.ports, account_id=acc_id, epoch="ep-s6-xp", sink=sink)
+    pipeline = Stage3To6Pipeline(
+        ports=bundle.ports,
+        safety=safety,
+        sink=sink,
+        account_id=acc_id,
+        projection=projection,
+    )
+
+    # Round 1 @ 19:30：
+    # - 挂机宝箱与双设施气泡均首次收取并写入 5h ± 20% ([4h, 6h]) 冷却
+    # - 试炼：heroExp 纯免费扫 1 次后遇 💎 50 停手；forge/petExp 0 次立即停手；全部落盘 exhausted
+    # - 日常/成长任务：19:30 < 20:00 -> 绝不触发！
+    r1 = await pipeline.run_stage6(desired_config=desired_config)
+
+    assert r1.idle_chest.claimed is True
+    assert r1.facility_bubbles.claimed is True
+    rt = store.get_real_engine_runtime_state(acc_id)
+    idle_delta = rt["idleChestNextDueAt"] - rt["idleChestLastClaimedAt"]
+    train_delta = rt["trainingBubbleNextDueAt"] - rt["trainingBubbleLastClaimedAt"]
+    assert 4 * 3600 * 1000 <= idle_delta <= 6 * 3600 * 1000
+    assert 4 * 3600 * 1000 <= train_delta <= 6 * 3600 * 1000
+
+    assert r1.trials.total_sweeps_done == 1
+    assert r1.trials.all_exhausted is True
+    by_trial = {e.trial_key: e for e in r1.trials.entries}
+    assert by_trial["heroExp"].sweeps_done == 1 and by_trial["heroExp"].diamond_trap_detected is True
+    assert by_trial["forge"].sweeps_done == 0 and by_trial["forge"].diamond_trap_detected is True
+    assert by_trial["petExp"].sweeps_done == 0 and by_trial["petExp"].exhausted is True
+
+    assert r1.evening_tasks.claimed is False
+    assert r1.evening_tasks.skipped_reason == "before_evening_window"
+
+    # Round 2 @ 20:05（推进 35 分钟）：
+    # - 挂机宝箱 & 双设施气泡仍在 5h±20% 冷却期内 -> 跳过
+    # - 三本试炼同日已耗尽 -> 直接读台账跳过（零扫荡点击）
+    # - 晚间日常/成长任务到达 20:00 -> 触发单次集中领取并落盘
+    bundle.clock.advance(35 * 60.0)
+    r2 = await pipeline.run_stage6(desired_config=desired_config)
+
+    assert r2.idle_chest.claimed is False and r2.idle_chest.skipped_reason == "cooldown_active"
+    assert r2.facility_bubbles.claimed is False and r2.facility_bubbles.skipped_reason == "cooldown_active"
+    assert r2.trials.total_sweeps_done == 0 and r2.trials.skipped_reason == "all_trials_exhausted_today"
+    assert r2.evening_tasks.claimed is True
+    assert r2.evening_tasks.daily_tasks_claimed == 1
+    assert r2.evening_tasks.activity_chests_claimed == 1
+    assert r2.evening_tasks.growth_tasks_claimed == 1
+
+    # Round 3 @ 21:00 同日复跑 -> 晚间任务同日不重复触发
+    bundle.clock.advance(55 * 60.0)
+    r3 = await pipeline.run_stage6(desired_config=desired_config)
+    assert r3.evening_tasks.claimed is False
+    assert r3.evening_tasks.skipped_reason == "already_claimed_today"
+
+    # Round 4 跨日重置 @ 2025-12-14 02:30（推进 5.5 小时，跨过 Asia/Shanghai 00:00 且超过 6h 冷却上限）
+    bundle.clock.advance(6.5 * 3600.0)
+    trial_sweeps_seen["heroExp"] = 0
+    r4 = await pipeline.run_stage6(desired_config=desired_config)
+    assert r4.day_key == "2025-12-14"
+    assert r4.idle_chest.claimed is True
+    assert r4.facility_bubbles.claimed is True
+    assert r4.trials.total_sweeps_done == 1  # 新自然日试炼台账自动重置
+    assert r4.evening_tasks.claimed is False
+    assert r4.evening_tasks.skipped_reason == "before_evening_window"
+
+    bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
+
+
+@pytest.mark.asyncio
+async def test_stage6_redeem_codes_covers_all_four_states_global_expire_breaker_retry_and_mock_isolation(
+    tmp_path: Path,
+) -> None:
+    """兑换码核销覆盖 redeemed / skipped_claimed / skipped_expired(全局真实域熔断) / failed(下轮重试)，且零污染 mock 域。"""
+    from backend.engine.stage3_6_pipeline import Stage3To6Pipeline
+
+    store, sink, real1, real2, mock1 = _create_accounts_and_sink(tmp_path)
+    # 激活 real1 的当前 epoch 以通过 EngineSink.report_redeem_result 的 epoch 校验
+    epoch = "ep-s6-redeem"
+    store.begin_account_start(real1)
+    await sink.activate_epoch(real1, epoch)
+
+    # 注册 4 条全局游戏兑换码
+    batch = store.batch_register_redeem_codes(
+        ["CODE_OK", "CODE_CLAIMED", "CODE_EXPIRED", "CODE_FLAKY"],
+        note="测试礼包",
+    )
+    id_by_code = {item["code"]: int(item["id"]) for item in batch["created"]}
+
+    tpl_store = VisionTemplateStore()
+    f_modal = np.full((REF_WIN_H, REF_WIN_W, 3), (75, 80, 90), dtype=np.uint8)
+    _paste_anchor(f_modal, tpl_store, "red_back_btn")
+
+    t0_ms = _shanghai_ms(2025, 12, 13, 15, 0)
+    bundle = build_offline_platform_ports(
+        frames=[("modal", f_modal)],
+        template_store=tpl_store,
+        jitter_scale=0.0,
+        start_wall_ms=t0_ms,
+        repeat_last=True,
+    )
+
+    typed_history: list[str] = []
+    orig_type = bundle.raw_input.type_text
+
+    def _track_type(text: str) -> None:
+        orig_type(text)
+        typed_history.append(text)
+
+    bundle.raw_input.type_text = _track_type  # type: ignore[method-assign]
+
+    flaky_attempts = {"count": 0}
+
+    def _ocr_resolver(roi_bgr, frame_id, roi_name, roi_bbox):
+        if roi_name == "redeem_feedback":
+            cur = typed_history[-1] if typed_history else ""
+            if cur == "CODE_OK":
+                return [OcrLine("兑换成功，奖励已发放至邮箱", 0.99)]
+            if cur == "CODE_CLAIMED":
+                return [OcrLine("该兑换码您已领取过，请勿重复兑换", 0.99)]
+            if cur == "CODE_EXPIRED":
+                return [OcrLine("兑换码已过期或无效", 0.99)]
+            if cur == "CODE_FLAKY":
+                flaky_attempts["count"] += 1
+                if flaky_attempts["count"] == 1:
+                    return [OcrLine("网络繁忙，请稍后再试", 0.99)]
+                return [OcrLine("兑换成功", 0.99)]
+        return []
+
+    bundle.ocr._resolver = _ocr_resolver
+
+    desired_config = {
+        "gather": {"floater": False},
+        "island": {"building": {"enabled": False, "collect": False}},
+        "battle": {"stage": {"afk": {"enabled": False}}, "trial": {"enabled": False}},
+        "welfare": {
+            "otherRewards": False,
+            "dailyTask": False,
+            "mainTask": False,
+            "redeemCode": True,
+        },
+    }
+    projection = project_scheduling_config(desired_config)
+    safety = SafetyRuntime(ports=bundle.ports, account_id=real1, epoch=epoch, sink=sink)
+    pipeline = Stage3To6Pipeline(
+        ports=bundle.ports,
+        safety=safety,
+        sink=sink,
+        account_id=real1,
+        projection=projection,
+    )
+
+    # 第 1 轮核销：覆盖全部四态结果
+    r1 = await pipeline.run_stage6(desired_config=desired_config)
+    assert r1.redeem_codes.enabled is True
+    assert r1.redeem_codes.attempted_count == 4
+    by_code_r1 = {a.code: a for a in r1.redeem_codes.attempts}
+    assert by_code_r1["CODE_OK"].status == "redeemed"
+    assert by_code_r1["CODE_CLAIMED"].status == "skipped_claimed"
+    assert by_code_r1["CODE_EXPIRED"].status == "skipped_expired"
+    assert by_code_r1["CODE_EXPIRED"].is_global_expired is True
+    assert by_code_r1["CODE_FLAKY"].status == "failed"
+
+    # 验证 SQLite 台账：
+    # 1) real 域内 CODE_EXPIRED 已触发全局过期熔断，real2 同步被标为 skipped_expired
+    # 2) mock 域内全部 4 条码（含 CODE_EXPIRED）保持 active & mock1 仍为 pending，零污染！
+    pool_after_r1 = {item["code"]: item for item in store.list_redeem_codes_with_ledgers()["items"]}
+    exp_item = pool_after_r1["CODE_EXPIRED"]
+    assert exp_item["realStatus"] == "expired"
+    assert exp_item["mockStatus"] == "active"
+    exp_ledgers = {(row["accountId"], row["domain"]): row["status"] for row in exp_item["ledger"]}
+    assert exp_ledgers[(real1, "real")] == "skipped_expired"
+    assert exp_ledgers[(real2, "real")] == "skipped_expired"
+    assert exp_ledgers[(mock1, "mock")] == "pending"
+
+    # 第 2 轮：自动重试上次 failed 的 CODE_FLAKY 并成功转为 redeemed（其余 3 条均不再重复尝试）
+    r2 = await pipeline.run_stage6(desired_config=desired_config)
+    assert r2.redeem_codes.attempted_count == 1
+    assert r2.redeem_codes.attempts[0].code == "CODE_FLAKY"
+    assert r2.redeem_codes.attempts[0].status == "redeemed"
+
+    pool_after_r2 = {item["code"]: item for item in store.list_redeem_codes_with_ledgers()["items"]}
+    flaky_ledgers = {
+        (row["accountId"], row["domain"]): row["status"]
+        for row in pool_after_r2["CODE_FLAKY"]["ledger"]
+    }
+    assert flaky_ledgers[(real1, "real")] == "redeemed"
+    assert flaky_ledgers[(mock1, "mock")] == "pending"
+    assert id_by_code["CODE_FLAKY"] > 0
+    bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
