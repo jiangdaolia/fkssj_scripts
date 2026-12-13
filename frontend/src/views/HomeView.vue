@@ -16,6 +16,7 @@ const emit = defineEmits<{
   (e: 'edit-role', role: RoleProfile): void
   (e: 'delete-role', role: RoleProfile): void
   (e: 'open-redeem'): void
+  (e: 'open-logs', role: RoleProfile): void
 }>()
 
 function isBusy(id: number): boolean {
@@ -234,7 +235,7 @@ function notifyUpcomingFeature(role: RoleProfile, target: 'config' | 'logs') {
             <button
               type="button"
               class="ss-btn-action ss-btn-primary"
-              @click="notifyUpcomingFeature(role, 'logs')"
+              @click="emit('open-logs', role)"
             >
               查看日志
             </button>

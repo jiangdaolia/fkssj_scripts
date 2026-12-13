@@ -8,8 +8,10 @@ import time
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator, Mapping
 from zoneinfo import ZoneInfo
+
+from backend.engine.card_prefs import sanitize_card_preferences
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 VALID_REDEEM_LEDGER_STATUSES = frozenset(
@@ -109,9 +111,10 @@ CREATE INDEX IF NOT EXISTS idx_redeem_ledger_account
 class StateStore:
     """开启 WAL 与外键级联约束的本地 SQLite 单库状态仓。"""
 
-    def __init__(self, db_path: Path) -> None:
+    def __init__(self, db_path: Path, *, clock: Callable[[], int] | None = None) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._clock: Callable[[], int] = clock or self._default_now_ms
         self._init_schema()
 
     def _open_connection(self) -> sqlite3.Connection:
@@ -177,8 +180,11 @@ class StateStore:
         }
 
     @staticmethod
-    def _now_ms() -> int:
+    def _default_now_ms() -> int:
         return int(time.time() * 1000)
+
+    def _now_ms(self) -> int:
+        return int(self._clock())
 
     @staticmethod
     def _default_role_card(server_name: str = "") -> dict[str, Any]:
@@ -230,6 +236,10 @@ class StateStore:
         sort_order = int(row["sort_order"])
         is_started = bool(row["is_started"])
         engine_binding = json.loads(row["engine_binding_json"])
+        raw_card_prefs = (
+            json.loads(row["event_card_prefs_json"]) if row["event_card_prefs_json"] else {}
+        )
+        card_prefs = sanitize_card_preferences(raw_card_prefs)
         config_revision = int(row["config_revision"])
         created_at = int(row["created_at"])
         updated_at = int(row["updated_at"])
@@ -273,6 +283,7 @@ class StateStore:
             "epoch": snap_epoch,
             "engineBinding": engine_binding,
             "engine_binding": engine_binding,
+            "cardPrefs": card_prefs,
             "configRevision": config_revision,
             "config_revision": config_revision,
             "roleCard": role_card,
@@ -330,7 +341,7 @@ class StateStore:
         now_ms = self._now_ms()
         config_json = json.dumps(default_desired_config, ensure_ascii=False)
         binding_json = json.dumps(engine_binding, ensure_ascii=False)
-        card_prefs_json = json.dumps(default_card_prefs, ensure_ascii=False)
+        card_prefs_json = json.dumps(sanitize_card_preferences(default_card_prefs), ensure_ascii=False)
 
         with self.transaction() as conn:
             if sort_order is None:
@@ -782,6 +793,78 @@ class StateStore:
             "updatedAt": int(row["updated_at"]),
         }
 
+    def get_account_card_prefs(self, account_id: int) -> dict[str, Any] | None:
+        with self.connection() as conn:
+            row = conn.execute(
+                "SELECT event_card_prefs_json FROM game_accounts WHERE id = ?;",
+                (account_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        raw = json.loads(row["event_card_prefs_json"]) if row["event_card_prefs_json"] else {}
+        return sanitize_card_preferences(raw)
+
+    def save_account_card_prefs(
+        self, account_id: int, raw_prefs: Mapping[str, Any]
+    ) -> dict[str, Any] | None:
+        now_ms = self._now_ms()
+        cleaned = sanitize_card_preferences(raw_prefs)
+        prefs_json = json.dumps(cleaned, ensure_ascii=False)
+        with self.transaction() as conn:
+            existing = conn.execute(
+                "SELECT id FROM game_accounts WHERE id = ?;",
+                (account_id,),
+            ).fetchone()
+            if existing is None:
+                return None
+            conn.execute(
+                "UPDATE game_accounts SET event_card_prefs_json = ?, updated_at = ? WHERE id = ?;",
+                (prefs_json, now_ms, account_id),
+            )
+        return cleaned
+
+    def reset_runtime_snapshot_for_rebind(self, account_id: int, *, new_epoch: str) -> int | None:
+        """切换引擎类型时分配新 epoch 并彻底净空旧引擎残留快照（严禁 Mock 假数据泄漏到真实引擎）。"""
+        now_ms = self._now_ms()
+        with self.transaction() as conn:
+            acc = conn.execute(
+                "SELECT id, server_name, is_started FROM game_accounts WHERE id = ?;",
+                (account_id,),
+            ).fetchone()
+            if acc is None:
+                return None
+            cur = conn.execute(
+                "SELECT revision FROM runtime_snapshots WHERE account_id = ?;",
+                (account_id,),
+            ).fetchone()
+            next_rev = (int(cur["revision"]) + 1) if cur is not None else 1
+            run_st = "starting" if bool(acc["is_started"]) else "stopped"
+            role_card_json = json.dumps(
+                self._default_role_card(str(acc["server_name"])), ensure_ascii=False
+            )
+            conn.execute(
+                """
+                INSERT INTO runtime_snapshots (
+                    account_id, epoch, revision, online, limited, stale, run_status,
+                    role_card_json, role_entities_json, modules_json, chat_state_json, updated_at
+                ) VALUES (?, ?, ?, 0, 0, 0, ?, ?, NULL, '{}', '{}', ?)
+                ON CONFLICT(account_id) DO UPDATE SET
+                    epoch = excluded.epoch,
+                    revision = excluded.revision,
+                    online = 0,
+                    limited = 0,
+                    stale = 0,
+                    run_status = excluded.run_status,
+                    role_card_json = excluded.role_card_json,
+                    role_entities_json = NULL,
+                    modules_json = '{}',
+                    chat_state_json = '{}',
+                    updated_at = excluded.updated_at;
+                """,
+                (account_id, new_epoch, next_rev, run_st, role_card_json, now_ms),
+            )
+        return next_rev
+
     def freeze_runtime_snapshot(self, account_id: int) -> int | None:
         """冻结最后一份运行快照（online=0, run_status='stopped'），完整保留快照载荷与最后时间戳。"""
         with self.transaction() as conn:
@@ -802,6 +885,35 @@ class StateStore:
             )
             return next_rev
 
+    @staticmethod
+    def _prune_account_events_in_tx(
+        conn: sqlite3.Connection, account_id: int, cutoff_ts: int
+    ) -> None:
+        conn.execute(
+            "DELETE FROM evt_history WHERE account_id = ? AND ts < ?;",
+            (account_id, cutoff_ts),
+        )
+        boundary = conn.execute(
+            """
+            SELECT ts, seq FROM evt_history
+            WHERE account_id = ?
+            ORDER BY ts DESC, seq DESC
+            LIMIT 1 OFFSET 9999;
+            """,
+            (account_id,),
+        ).fetchone()
+        if boundary is not None:
+            b_ts = int(boundary["ts"])
+            b_seq = int(boundary["seq"])
+            conn.execute(
+                """
+                DELETE FROM evt_history
+                WHERE account_id = ?
+                  AND (ts < ? OR (ts = ? AND seq < ?));
+                """,
+                (account_id, b_ts, b_ts, b_seq),
+            )
+
     def query_evt_history(
         self,
         account_id: int,
@@ -811,13 +923,23 @@ class StateStore:
         cursor: str | None = None,
         module: str | None = None,
     ) -> dict[str, Any] | None:
-        with self.connection() as conn:
+        with self.transaction() as conn:
             acc = conn.execute(
                 "SELECT id FROM game_accounts WHERE id = ?;",
                 (account_id,),
             ).fetchone()
             if acc is None:
                 return None
+
+            max_ts_row = conn.execute(
+                "SELECT MAX(ts) AS max_ts FROM evt_history WHERE account_id = ?;",
+                (account_id,),
+            ).fetchone()
+            max_evt_ts = int(max_ts_row["max_ts"]) if max_ts_row and max_ts_row["max_ts"] is not None else 0
+            cutoff_ts = max(max_evt_ts, self._now_ms()) - (72 * 3600 * 1000)
+
+            # 读取前执行惰性 72h / 10,000 条 GC，确保已过期游标稳定返回 410 Gone
+            self._prune_account_events_in_tx(conn, account_id, cutoff_ts)
 
             snap_row = conn.execute(
                 "SELECT epoch FROM runtime_snapshots WHERE account_id = ?;",
@@ -942,12 +1064,17 @@ class StateStore:
         if page_rows:
             tail = page_rows[0] if direction == "newer" else page_rows[-1]
             next_cursor = f"v2:{active_epoch}:{int(tail['ts'])}:{int(tail['seq'])}"
+        elif direction == "newer" and cursor:
+            next_cursor = cursor
 
         live_cursor: str | None = None
         if latest_evt_row is not None:
             live_cursor = (
                 f"v2:{active_epoch}:{int(latest_evt_row['ts'])}:{int(latest_evt_row['seq'])}"
             )
+
+        oldest_ts = int(oldest_evt_row["ts"]) if oldest_evt_row is not None else None
+        latest_ts = int(latest_evt_row["ts"]) if latest_evt_row is not None else None
 
         return {
             "success": True,
@@ -957,7 +1084,9 @@ class StateStore:
             "nextCursor": next_cursor,
             "liveCursor": live_cursor,
             "hasMore": has_more,
-            "availableFrom": int(oldest_evt_row["ts"]) if oldest_evt_row is not None else None,
+            "availableFrom": oldest_ts,
+            "retainedFrom": oldest_ts,
+            "retainedTo": latest_ts,
             "modules": [
                 {"module": str(m["module"]), "count": int(m["cnt"])} for m in module_counts_rows
             ],
@@ -1009,7 +1138,6 @@ class StateStore:
         event_id: str | None,
         payload: dict[str, Any],
     ) -> int:
-        cutoff_ts = ts - (72 * 3600 * 1000)
         with self.transaction() as conn:
             cursor = conn.execute(
                 """
@@ -1035,25 +1163,63 @@ class StateStore:
                     "UPDATE evt_history SET event_id = ? WHERE seq = ?;",
                     (f"evt-{seq}", seq),
                 )
-            # 惰性 GC：72 小时与单角色 10,000 条上限
-            conn.execute(
-                "DELETE FROM evt_history WHERE account_id = ? AND ts < ?;",
-                (account_id, cutoff_ts),
-            )
-            conn.execute(
-                """
-                DELETE FROM evt_history
-                WHERE account_id = ?
-                  AND seq NOT IN (
-                      SELECT seq FROM evt_history
-                      WHERE account_id = ?
-                      ORDER BY ts DESC, seq DESC
-                      LIMIT 10000
-                  );
-                """,
-                (account_id, account_id),
-            )
+            max_ts_row = conn.execute(
+                "SELECT MAX(ts) AS max_ts FROM evt_history WHERE account_id = ?;",
+                (account_id,),
+            ).fetchone()
+            anchor_ts = int(max_ts_row["max_ts"]) if max_ts_row and max_ts_row["max_ts"] is not None else ts
+            self._prune_account_events_in_tx(conn, account_id, anchor_ts - (72 * 3600 * 1000))
         return seq
+
+    def insert_events_batch(
+        self,
+        account_id: int,
+        events: list[dict[str, Any]],
+    ) -> list[int]:
+        """单事务批量写入结构化事件并执行一次 72h / 10,000 条惰性 GC。"""
+        if not events:
+            return []
+        seqs: list[int] = []
+        with self.transaction() as conn:
+            for item in events:
+                raw_eid = item.get("event_id")
+                payload_json = json.dumps(item.get("payload", {}), ensure_ascii=False)
+                cursor = conn.execute(
+                    """
+                    INSERT INTO evt_history (
+                        event_id, account_id, epoch, ts, module, status, title, desc, payload_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    (
+                        raw_eid or "pending",
+                        account_id,
+                        str(item["epoch"]),
+                        int(item["ts"]),
+                        str(item["module"]),
+                        str(item.get("status", "info")),
+                        str(item["title"]),
+                        str(item.get("desc", "")),
+                        payload_json,
+                    ),
+                )
+                seq = int(cursor.lastrowid)
+                if not raw_eid:
+                    conn.execute(
+                        "UPDATE evt_history SET event_id = ? WHERE seq = ?;",
+                        (f"evt-{seq}", seq),
+                    )
+                seqs.append(seq)
+            max_ts_row = conn.execute(
+                "SELECT MAX(ts) AS max_ts FROM evt_history WHERE account_id = ?;",
+                (account_id,),
+            ).fetchone()
+            anchor_ts = (
+                int(max_ts_row["max_ts"])
+                if max_ts_row and max_ts_row["max_ts"] is not None
+                else max(int(item["ts"]) for item in events)
+            )
+            self._prune_account_events_in_tx(conn, account_id, anchor_ts - (72 * 3600 * 1000))
+        return seqs
 
     @staticmethod
     def _is_auto_redeem_enabled(desired_config_json: str) -> bool:
@@ -1485,41 +1651,52 @@ class StateStore:
             ).fetchone()[0]
         )
 
-        welfare_card_payload = {
-            "layout": {
-                "schemaVersion": 2,
-                "timeline": True,
-                "alert": None,
-                "headerStats": [
-                    {"label": "已兑总数", "value": total_redeemed_count, "color": "blue"}
-                ],
-                "kvList": [
-                    {"label": "当前状态", "value": "自动兑奖已就绪"},
-                    {
-                        "label": "最近更新",
-                        "value": datetime.fromtimestamp(
-                            now_ms / 1000.0, tz=SHANGHAI_TZ
-                        ).strftime("%Y/%m/%d %H:%M:%S"),
-                    },
-                ],
-                "tables": [
-                    {
-                        "label": "最近领取成功记录（最多15条）",
-                        "columns": [
-                            {"key": "time", "label": "领取时间"},
-                            {"key": "category", "label": "分类"},
-                            {"key": "code", "label": "兑换码"},
-                            {"key": "result", "label": "结果"},
-                            {"key": "reward", "label": "奖励"},
-                        ],
-                        "rows": table_rows,
-                    }
-                ],
-            },
+        modules = json.loads(snap_row["modules_json"])
+        prev_welfare = modules.get("福利") if isinstance(modules.get("福利"), dict) else {}
+        prev_layout = (
+            prev_welfare.get("layout") if isinstance(prev_welfare.get("layout"), dict) else {}
+        )
+        prev_overview = prev_layout.get("overview")
+        merged_layout: dict[str, Any] = {
+            "schemaVersion": 2,
+            "timeline": True,
+            "alert": None,
+            "headerStats": [
+                {"label": "已兑总数", "value": total_redeemed_count, "color": "blue"}
+            ],
+            "kvList": [
+                {"label": "当前状态", "value": "自动兑奖已就绪"},
+                {
+                    "label": "最近更新",
+                    "value": datetime.fromtimestamp(
+                        now_ms / 1000.0, tz=SHANGHAI_TZ
+                    ).strftime("%Y/%m/%d %H:%M:%S"),
+                },
+            ],
+            "tables": [
+                {
+                    "label": "最近领取成功记录（最多15条）",
+                    "columns": [
+                        {"key": "time", "label": "领取时间"},
+                        {"key": "category", "label": "分类"},
+                        {"key": "code", "label": "兑换码"},
+                        {"key": "result", "label": "结果"},
+                        {"key": "reward", "label": "奖励"},
+                    ],
+                    "rows": table_rows,
+                }
+            ],
+        }
+        if isinstance(prev_overview, dict):
+            merged_layout["overview"] = prev_overview
+
+        welfare_card_payload: dict[str, Any] = {
+            "layout": merged_layout,
             "updatedAt": now_ms,
         }
+        if isinstance(prev_welfare.get("latest"), dict):
+            welfare_card_payload["latest"] = prev_welfare["latest"]
 
-        modules = json.loads(snap_row["modules_json"])
         modules["兑换码领取"] = welfare_card_payload
         modules["福利"] = welfare_card_payload
         next_rev = int(snap_row["revision"]) + 1

@@ -7,6 +7,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, HTTPException, Query, Request, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from backend.engine.capabilities import resolve_account_card_capabilities
 from backend.engine.protocol import ExecutionEngine
 from backend.schema.assets import StaticAssetBundle
 from backend.store.database import StateStore
@@ -121,6 +122,14 @@ class ReorderAccountsPayload(BaseModel):
             raise ValueError("orderedIds 包含重复的角色档案 ID")
         return ids
 
+
+
+class CardPreferencesPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    version: int = 1
+    order: list[str] = Field(default_factory=list, max_length=200)
+    hidden: list[str] = Field(default_factory=list, max_length=200)
 
 
 def _get_store(request: Request) -> StateStore:
@@ -255,9 +264,10 @@ async def update_game_account(
         if clean_binding is not None
         else old_engine_type
     )
-    should_rebind_running_engine = bool(existing["isStarted"]) and new_engine_type != old_engine_type
+    engine_type_changed = new_engine_type != old_engine_type
+    was_started = bool(existing["isStarted"])
 
-    if should_rebind_running_engine:
+    if engine_type_changed and was_started:
         await _get_engine(request, old_engine_type).stop(account_id)
 
     updated = store.update_account(
@@ -272,13 +282,16 @@ async def update_game_account(
     )
     assert updated is not None
 
-    if should_rebind_running_engine:
-        store.set_account_started(account_id, True)
-        cfg = store.get_account_config(account_id)
-        assert cfg is not None
-        await _get_engine(request, new_engine_type).start(
-            account_id, cfg["desiredConfig"], int(cfg["configRevision"])
-        )
+    if engine_type_changed:
+        rebind_epoch = f"rebind-{new_engine_type}-{account_id}-{updated['updatedAt']}"
+        store.reset_runtime_snapshot_for_rebind(account_id, new_epoch=rebind_epoch)
+        if was_started:
+            store.set_account_started(account_id, True)
+            cfg = store.get_account_config(account_id)
+            assert cfg is not None
+            await _get_engine(request, new_engine_type).start(
+                account_id, cfg["desiredConfig"], int(cfg["configRevision"])
+            )
         updated = store.get_account(account_id)
 
     return {
@@ -364,4 +377,59 @@ async def list_game_account_config_revisions(account_id: int, request: Request) 
         "code": 200,
         "success": True,
         "data": revs,
+    }
+
+
+@router.get("/{account_id}/capabilities")
+async def get_game_account_capabilities(account_id: int, request: Request) -> dict[str, Any]:
+    store = _get_store(request)
+    acc = store.get_account(account_id)
+    if acc is None:
+        raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
+    engine_type = str(acc["engineBinding"].get("engineType", "mock"))
+    engine = _get_engine(request, engine_type)
+    resolved = resolve_account_card_capabilities(engine_type, engine.get_capabilities())
+    return {
+        "code": 200,
+        "success": True,
+        "data": {
+            "accountId": account_id,
+            "engineType": engine_type,
+            "capabilities": resolved,
+        },
+    }
+
+
+@router.get("/{account_id}/card-prefs")
+async def get_game_account_card_prefs(account_id: int, request: Request) -> dict[str, Any]:
+    store = _get_store(request)
+    prefs = store.get_account_card_prefs(account_id)
+    if prefs is None:
+        raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
+    return {
+        "code": 200,
+        "success": True,
+        "data": prefs,
+    }
+
+
+@router.put("/{account_id}/card-prefs")
+async def update_game_account_card_prefs(
+    account_id: int, payload: CardPreferencesPayload, request: Request
+) -> dict[str, Any]:
+    store = _get_store(request)
+    saved = store.save_account_card_prefs(
+        account_id,
+        {
+            "version": payload.version,
+            "order": payload.order,
+            "hidden": payload.hidden,
+        },
+    )
+    if saved is None:
+        raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
+    return {
+        "code": 200,
+        "success": True,
+        "data": saved,
     }

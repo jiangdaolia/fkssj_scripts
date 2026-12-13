@@ -10,7 +10,8 @@ from typing import Any, AsyncIterator, Callable, Mapping
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse, Response
 
-from backend.engine.lifecycle import LocalMockEngine, recover_accounts_on_startup
+from backend.engine.lifecycle import recover_accounts_on_startup
+from backend.engine.mock_engine import MockEngine
 from backend.engine.protocol import EngineSink, ExecutionEngine, PlaceholderExecutionEngine
 from backend.routes.game_accounts import router as game_accounts_router
 from backend.routes.redeem_codes import router as redeem_codes_router
@@ -30,6 +31,9 @@ def create_app(
     frontend_dist_dir: Path | None = None,
     engines: Mapping[str, ExecutionEngine] | None = None,
     clock: Callable[[], int] | None = None,
+    mock_seed: int = 20260420,
+    enable_mock_background_loop: bool | None = None,
+    mock_tick_interval_seconds: float = 5.0,
 ) -> FastAPI:
     resolved_db_path = (
         Path(db_path)
@@ -40,12 +44,25 @@ def create_app(
     resolved_dist_dir = (
         Path(frontend_dist_dir) if frontend_dist_dir is not None else DEFAULT_FRONTEND_DIST_DIR
     )
+    resolved_bg_loop = (
+        enable_mock_background_loop
+        if enable_mock_background_loop is not None
+        else (clock is None)
+    )
 
     assets = load_static_asset_bundle(resolved_assets_dir)
-    store = StateStore(resolved_db_path)
+    store = StateStore(resolved_db_path, clock=clock)
     sink = EngineSink(store)
+    default_mock_engine = MockEngine(
+        sink,
+        assets=assets,
+        seed=mock_seed,
+        clock=clock,
+        enable_background_loop=resolved_bg_loop,
+        tick_interval_seconds=mock_tick_interval_seconds,
+    )
     resolved_engines: dict[str, ExecutionEngine] = {
-        "mock": LocalMockEngine(sink, clock=clock),
+        "mock": default_mock_engine,
         "wechat_vision": PlaceholderExecutionEngine("unimplemented"),
     }
     if engines is not None:
@@ -54,7 +71,14 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         await recover_accounts_on_startup(store, sink, resolved_engines, clock=clock)
-        yield
+        active_mock = resolved_engines.get("mock")
+        if isinstance(active_mock, MockEngine):
+            await active_mock.start_background_loop()
+        try:
+            yield
+        finally:
+            if isinstance(active_mock, MockEngine):
+                await active_mock.stop_background_loop()
 
     application = FastAPI(
         title="疯狂水世界本地托管控制台",
