@@ -1,0 +1,603 @@
+{
+  "source": "index-BZvY-Wkg.js",
+  "wildcard": "* 表示数组项。",
+  "mappings": [
+    {
+      "source": "Fye / Rxt",
+      "from": [
+        "island.factory.keepBusy"
+      ],
+      "to": [
+        "island.factory.produce"
+      ],
+      "operation": "优先保留当前字段，缺失时迁移旧值"
+    },
+    {
+      "source": "Fye / Rxt",
+      "from": [
+        "island.factory.seedMinStock"
+      ],
+      "to": [
+        "island.factory.seedStockMin"
+      ],
+      "operation": "优先保留当前字段，缺失时迁移旧值"
+    },
+    {
+      "source": "Fye / Rxt",
+      "from": [
+        "island.factory.demandMaterialPriorityLimit"
+      ],
+      "to": [
+        "island.factory.demandMaterialSpeedUpLimit"
+      ],
+      "operation": "优先保留当前字段，缺失时迁移旧值"
+    },
+    {
+      "source": "xxe",
+      "from": [
+        "guild.claimAid"
+      ],
+      "to": [
+        "guild.autoClaimMaterials"
+      ],
+      "operation": "优先保留当前字段，缺失时迁移旧值"
+    },
+    {
+      "source": "xxe",
+      "from": [
+        "guild.receivedNicknameKeywords"
+      ],
+      "to": [
+        "guild.receiveNicknameKeywords"
+      ],
+      "operation": "优先保留当前字段，缺失时迁移旧值"
+    },
+    {
+      "source": "xxe",
+      "from": [
+        "guild.claimRank"
+      ],
+      "to": [
+        "guild.claimTitle"
+      ],
+      "operation": "优先保留当前字段，缺失时迁移旧值"
+    },
+    {
+      "source": "xxe",
+      "from": [
+        "world.reportCargoRewards"
+      ],
+      "to": [
+        "world.reportItems"
+      ],
+      "operation": "优先保留当前字段，缺失时迁移旧值"
+    },
+    {
+      "source": "xxe",
+      "from": [
+        "world.reportFleetMerit"
+      ],
+      "to": [
+        "world.reportMerit"
+      ],
+      "operation": "优先保留当前字段，缺失时迁移旧值"
+    },
+    {
+      "source": "zxe",
+      "from": [
+        "hero.supply.puzzle.autoMerge"
+      ],
+      "to": [
+        "hero.supply.puzzle.autoCompose"
+      ],
+      "operation": "优先保留当前字段，缺失时迁移旧值"
+    },
+    {
+      "source": "zxe",
+      "from": [
+        "hero.supply.puzzle.mergeTargetLevel"
+      ],
+      "to": [
+        "hero.supply.puzzle.targetLevel"
+      ],
+      "operation": "优先保留当前字段，缺失时迁移旧值"
+    },
+    {
+      "source": "zxe",
+      "from": [
+        "hero.supply.claimAdvanced"
+      ],
+      "to": [
+        "hero.supply.claimSenior"
+      ],
+      "operation": "优先保留当前字段，缺失时迁移旧值"
+    },
+    {
+      "source": "zxe",
+      "from": [
+        "hero.supply.production.keep"
+      ],
+      "to": [
+        "hero.supply.production.reserves"
+      ],
+      "operation": "优先保留当前字段，缺失时迁移旧值"
+    },
+    {
+      "source": "c_e",
+      "from": [
+        "world.treasureLoot.fleets.*.rewardMinMatches"
+      ],
+      "to": [
+        "world.treasureLoot.fleets.*.rewardMatchCount"
+      ],
+      "operation": "优先保留当前字段，缺失时迁移旧值"
+    },
+    {
+      "source": "kye",
+      "from": [
+        "world.treasureLoot.fleets.*.prepareMigration"
+      ],
+      "to": [
+        "world.treasureLoot.fleets.*.prepareMove"
+      ],
+      "operation": "优先保留当前字段，缺失时迁移旧值"
+    },
+    {
+      "source": "b_e",
+      "from": [
+        "guild.merchant.joinMode"
+      ],
+      "to": [
+        "guild.merchant.boardingMode"
+      ],
+      "operation": "优先保留当前字段，缺失时迁移旧值"
+    },
+    {
+      "source": "b_e",
+      "from": [
+        "guild.merchant.waterCoinFilterEnabled"
+      ],
+      "to": [
+        "guild.merchant.coinFilterEnabled"
+      ],
+      "operation": "优先保留当前字段，缺失时迁移旧值"
+    },
+    {
+      "source": "b_e",
+      "from": [
+        "guild.merchant.minWaterCoinRed"
+      ],
+      "to": [
+        "guild.merchant.minCoins.large"
+      ],
+      "operation": "优先保留当前字段，缺失时迁移旧值"
+    },
+    {
+      "source": "b_e",
+      "from": [
+        "guild.merchant.minWaterCoinOrange"
+      ],
+      "to": [
+        "guild.merchant.minCoins.medium"
+      ],
+      "operation": "优先保留当前字段，缺失时迁移旧值"
+    },
+    {
+      "source": "b_e",
+      "from": [
+        "guild.merchant.minWaterCoinPurple"
+      ],
+      "to": [
+        "guild.merchant.minCoins.small"
+      ],
+      "operation": "优先保留当前字段，缺失时迁移旧值"
+    },
+    {
+      "source": "b_e",
+      "from": [
+        "guild.merchant.fallbackJoin"
+      ],
+      "to": [
+        "guild.merchant.boardingMode"
+      ],
+      "operation": "当前值与 joinMode 都缺失时，true、1、\"true\" 转为 fallback，其余 red_first。"
+    },
+    {
+      "source": "xxe",
+      "from": [
+        "guild.aidMode"
+      ],
+      "to": [
+        "guild.aidMode"
+      ],
+      "operation": "triple 改为 three。"
+    },
+    {
+      "source": "xxe",
+      "from": [
+        "guild.continueHelp"
+      ],
+      "to": [
+        "guild.continueHelp",
+        "guild.continueHelpMode",
+        "guild.continueHelpItems",
+        "guild.continueHelpBlockedItems",
+        "guild.continueHelpSkipCrops",
+        "guild.continueHelpSkipMetal",
+        "guild.continueHelpTime",
+        "guild.continueHelpNicknameKeywords",
+        "guild.continueHelpMinStock"
+      ],
+      "operation": "旧对象铺平，仅填未定义目标。enabled 成为开关，method 的 levelDesc/requestOrder/stockDesc 分别改为 level/list/stock。"
+    },
+    {
+      "source": "xxe",
+      "from": [
+        "welfare.luckyFlip"
+      ],
+      "to": [
+        "welfare.uniqueLottery"
+      ],
+      "operation": "迁移 enabled、buyTickets、keepTickets；draw 改 prize，旧 prize 改 reward 并通过候选归一化。"
+    },
+    {
+      "source": "c_e",
+      "from": [
+        "island.pet.levelUpTargetLevel"
+      ],
+      "to": [
+        "island.pet.levelUpTargets"
+      ],
+      "operation": "当前数组缺失时复制旧值三次。"
+    },
+    {
+      "source": "Zye",
+      "from": [
+        "island.farm.autoPlant",
+        "island.farm.plant",
+        "island.farm.speedUp",
+        "island.farm.speedUpThreshold"
+      ],
+      "to": [
+        "island.farm.plantingEnabled",
+        "island.farm.plantMode"
+      ],
+      "operation": "兼容自动与自选种植，旧开关 true 时填对应模式，既有目标按合并场景保留；清除旧加速字段。"
+    },
+    {
+      "source": "Aye / Zye / Qye",
+      "from": [
+        "island.factory.demandPriority",
+        "island.farm.demandPriority",
+        "island.farm.demandSpeedUpSources"
+      ],
+      "to": [
+        "island.factory.demandPriority",
+        "island.farm.demandPriority",
+        "island.farm.demandSpeedUpSources"
+      ],
+      "operation": "生产与农田统一优先序，旧来源迁移归一，且加速来源须为优先序子集。"
+    },
+    {
+      "source": "Fye / Rxt",
+      "from": [
+        "island.factory.rawReserve",
+        "island.factory.demandRush",
+        "island.factory.demandSpeedUpMinStock",
+        "island.factory.stockReserve",
+        "island.farm.stockReserve",
+        "island.farm.demandPlant"
+      ],
+      "to": [],
+      "operation": "分享预合并比较前移除这组历史字段。"
+    },
+    {
+      "source": "hye",
+      "from": [
+        "world.fleet.chaseKeywords",
+        "world.fleet.chaseGuilds"
+      ],
+      "to": [
+        "battle.arena.chaseKeywords",
+        "battle.arena.chaseGuilds",
+        "world.chipMine.fleets.*.chaseKeywords",
+        "world.chipMine.fleets.*.chaseGuilds"
+      ],
+      "operation": "向缺少值的竞技场及硅矿舰队迁移，联盟名查映射并去重。"
+    },
+    {
+      "source": "T_e",
+      "from": [
+        "world.treasureLoot.hours"
+      ],
+      "to": [
+        "world.treasureLoot.fleets.*.hours"
+      ],
+      "operation": "填入没有独立时间的三支舰队，再删除顶层 hours。"
+    },
+    {
+      "source": "kye",
+      "from": [
+        "world.treasureLoot.fleets.*.helpAlly",
+        "world.treasureLoot.fleets.*.emptyOnly"
+      ],
+      "to": [],
+      "operation": "移除旧货轮选项。"
+    },
+    {
+      "source": "z_e",
+      "from": [
+        "activity.extremeTrial.enabled",
+        "activity.extremeTrial.autoChallenge",
+        "activity.extremeTrial.retryCount",
+        "activity.extremeTrial.autoClaim",
+        "activity.ultraTrial.autoClaim"
+      ],
+      "to": [
+        "activity.ultraTrial.enabled",
+        "activity.ultraTrial.autoChallenge",
+        "activity.ultraTrial.retryCount",
+        "activity.ultraTrial.autoReward"
+      ],
+      "operation": "已有新字段优先；领奖依次读取 ultraTrial.autoClaim、extremeTrial.autoClaim，最终删除旧键。"
+    },
+    {
+      "source": "Ybe / Jbe",
+      "from": [
+        "activity.ultraTrial.manual.difficulty",
+        "activity.ultraTrial.manual.affixIds"
+      ],
+      "to": [
+        "activity.ultraTrial.manual.difficulties"
+      ],
+      "operation": "旧难度记录在编辑器转换时填入对应难度，其他难度使用空方案。"
+    },
+    {
+      "source": "kge",
+      "from": [
+        "island.resident.blockedMaterials"
+      ],
+      "to": [
+        "island.resident.blockedMaterials"
+      ],
+      "operation": "养颜胶囊改为藻泥胶原面膜并去重。"
+    },
+    {
+      "source": "hye",
+      "from": [
+        "hero.appointPriority"
+      ],
+      "to": [
+        "hero.appointPriority"
+      ],
+      "operation": "完整旧六项顺序缺少 building 时将 building 插入第 4 位。"
+    },
+    {
+      "source": "Cxe",
+      "operation": "旧字面值映射",
+      "valueMap": {
+        "intimidation": 42,
+        "suppression": 43,
+        "attack": 5,
+        "skillPower": 6,
+        "hp": 4,
+        "attackSpeed": 10,
+        "armorPenetration": 16,
+        "resistancePenetration": 18,
+        "arenaDamageUp": 31,
+        "arenaDamageDown": 32,
+        "fixedDamageUp": 33,
+        "fixedDamageDown": 34,
+        "highDamageDefense": 35,
+        "lowDamageBoost": 36,
+        "attackBreak": 37,
+        "skillPowerBreak": 38,
+        "armorBoost": 40,
+        "resistanceBoost": 41
+      }
+    },
+    {
+      "source": "Oxe",
+      "operation": "旧字面值映射",
+      "valueMap": {
+        "BLUE_5": 1,
+        "PURPLE_4": 2,
+        "PURPLE_5": 3,
+        "ORANGE_3": 4,
+        "ORANGE_4": 5,
+        "ORANGE_5": 6,
+        "RED_1": 7,
+        "RED_2": 8,
+        "RED_3": 9,
+        "RED_4": 10
+      }
+    },
+    {
+      "source": "kxe",
+      "operation": "旧字面值映射",
+      "valueMap": {
+        "WHITE": "普通补给材料",
+        "GREEN": "优秀补给材料",
+        "BLUE": "稀有补给材料",
+        "PURPLE": "史诗补给材料",
+        "ORANGE": "传说补给材料"
+      }
+    },
+    {
+      "source": "pye",
+      "operation": "旧字面值映射",
+      "valueMap": {
+        "太阳岛": 1,
+        "雄水城": 1,
+        "铁锈湾": 2,
+        "峰水城": 2,
+        "水之都": 3,
+        "望水城": 3,
+        "风栖港": 4,
+        "沧水城": 4,
+        "阔水城": 5,
+        "浪水城": 6,
+        "凌水城": 7,
+        "天水城": 8
+      }
+    },
+    {
+      "source": "hwe",
+      "from": [
+        "reconnectInterval"
+      ],
+      "to": [
+        "basic.reconnectInterval"
+      ],
+      "operation": "优先保留当前字段，缺失时迁移旧值"
+    },
+    {
+      "source": "xxe",
+      "from": [
+        "activity.weekly.farming.orderDailyLimit"
+      ],
+      "to": [
+        "activity.weekly.farming.recruitLimit"
+      ],
+      "operation": "优先保留当前字段，缺失时迁移旧值"
+    },
+    {
+      "source": "hwe",
+      "from": [
+        "battle.stage"
+      ],
+      "to": [
+        "battle.stage.enabled"
+      ],
+      "operation": "旧值为布尔值时展开为对象。"
+    },
+    {
+      "source": "hwe",
+      "from": [
+        "battle.arena"
+      ],
+      "to": [
+        "battle.arena.enabled",
+        "battle.arena.challenge"
+      ],
+      "operation": "旧值为布尔值时展开为对象。"
+    },
+    {
+      "source": "hwe",
+      "from": [
+        "world.chipMine"
+      ],
+      "to": [
+        "world.chipMine.enabled"
+      ],
+      "operation": "旧值为布尔值时展开为对象。"
+    },
+    {
+      "source": "hwe",
+      "from": [
+        "world.radar"
+      ],
+      "to": [
+        "world.radar.enabled"
+      ],
+      "operation": "旧值为布尔值时展开为对象。"
+    },
+    {
+      "source": "hwe",
+      "from": [
+        "world.resField"
+      ],
+      "to": [
+        "world.resField.enabled"
+      ],
+      "operation": "旧值为布尔值时展开为对象。"
+    },
+    {
+      "source": "hwe",
+      "from": [
+        "world.worldBoss"
+      ],
+      "to": [
+        "world.worldBoss.enabled"
+      ],
+      "operation": "旧值为布尔值时展开为对象。"
+    },
+    {
+      "source": "hwe",
+      "from": [
+        "world.cityWar"
+      ],
+      "to": [
+        "world.cityWar.enabled"
+      ],
+      "operation": "旧值为布尔值时展开为对象。"
+    },
+    {
+      "source": "hwe",
+      "from": [
+        "world.pirate.attackTime"
+      ],
+      "to": [
+        "world.pirate.attackTime"
+      ],
+      "operation": "兼容二元数组和 startTime/endTime 旧对象，归一为 start/end。"
+    },
+    {
+      "source": "hwe",
+      "from": [
+        "world.pirate.sweepTime"
+      ],
+      "to": [
+        "world.pirate.sweepTime"
+      ],
+      "operation": "兼容二元数组和 startTime/endTime 旧对象，归一为 start/end。"
+    },
+    {
+      "source": "hwe",
+      "from": [
+        "battle.arena.challengeTime"
+      ],
+      "to": [
+        "battle.arena.challengeTime"
+      ],
+      "operation": "兼容二元数组和 startTime/endTime 旧对象，归一为 start/end。"
+    },
+    {
+      "source": "hwe",
+      "from": [
+        "island.factory.disabledFactories"
+      ],
+      "to": [
+        "island.factory.disabledFactories"
+      ],
+      "operation": "选种厂更名为种子厂，目录标签转为 value。"
+    },
+    {
+      "source": "hwe",
+      "from": [
+        "island.building.disabledBuildings"
+      ],
+      "to": [
+        "island.building.disabledBuildings"
+      ],
+      "operation": "buildingTypes[].buildTypes 别名和数字形态的字符串转换为 value。"
+    }
+  ],
+  "shapeNormalization": [
+    {
+      "source": "Sbe / Bbe / Wge / Qge / bge / zxe",
+      "rule": "只对各函数列举的对象或字段归一显式 null，例如家园和线路代理默认对象，折扣商店开关和候选，活动时间窗，英雄补给配置；具体持久默认值见 schema.json。"
+    },
+    {
+      "source": "uge / sge",
+      "paths": [
+        "world.cityWar.fleets.*.orders"
+      ],
+      "rule": "指令结构存在时才归一；城市数组 null 改空数组，跟随玩家 null 改空字符串。"
+    },
+    {
+      "source": "hwe",
+      "rule": "载入按 hbe 回填并转换特定类型。旧配置识别入口 pwe；额外结构、特殊数组与时间窗见 editors.json 及报告。"
+    }
+  ]
+}

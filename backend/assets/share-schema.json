@@ -1,0 +1,5432 @@
+{
+  "source": "index-BZvY-Wkg.js · gxt / Ixt / Lxt、dxt、xxt、Obe、tbt、nbt、obt、Rxt、gbt",
+  "format": 1,
+  "project": "fkssj",
+  "projectName": "疯狂水世界",
+  "schemaVersion": 1,
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "basic": {
+        "type": "object",
+        "properties": {
+          "hostingTime": {
+            "type": "string"
+          },
+          "reconnectInterval": {
+            "type": "number"
+          },
+          "keepAccelerators": {
+            "type": "number"
+          },
+          "diamondThreshold": {
+            "type": "number"
+          },
+          "diamondDailyLimit": {
+            "type": "number"
+          }
+        }
+      },
+      "island": {
+        "type": "object",
+        "properties": {
+          "homeland": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "workshop": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "autoCompose": {
+                    "type": "boolean"
+                  },
+                  "staminaReserve": {
+                    "type": "number"
+                  },
+                  "submitOrders": {
+                    "type": "boolean"
+                  },
+                  "useStaminaBottles": {
+                    "type": "boolean"
+                  },
+                  "bottleLevel": {
+                    "type": "number"
+                  },
+                  "useCoins": {
+                    "type": "boolean"
+                  },
+                  "coinLevel": {
+                    "type": "number"
+                  },
+                  "buyFree": {
+                    "type": "boolean"
+                  },
+                  "buyDiamonds": {
+                    "type": "boolean"
+                  },
+                  "products": {
+                    "type": "array",
+                    "item": {
+                      "type": "string"
+                    }
+                  },
+                  "purchases": {
+                    "type": "object",
+                    "properties": {
+                      "energyBox": {
+                        "type": "number"
+                      },
+                      "piggyBank": {
+                        "type": "number"
+                      },
+                      "stamina": {
+                        "type": "number"
+                      }
+                    }
+                  }
+                }
+              },
+              "upgrade": {
+                "type": "boolean"
+              },
+              "decorate": {
+                "type": "boolean"
+              },
+              "buyFurniture": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "order": {
+                    "type": "string"
+                  }
+                }
+              },
+              "tech": {
+                "type": "boolean"
+              },
+              "coinManagement": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "priority": {
+                    "type": "array",
+                    "item": {
+                      "type": "string"
+                    }
+                  },
+                  "reserve": {
+                    "type": "number"
+                  }
+                }
+              }
+            }
+          },
+          "dailyGold": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "times": {
+                "type": "number"
+              }
+            }
+          },
+          "discountShop": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "discounts": {
+                "type": "array",
+                "item": {
+                  "type": "number"
+                }
+              },
+              "products": {
+                "type": "array",
+                "item": {
+                  "type": "string"
+                }
+              },
+              "dailyTaskOnly": {
+                "type": "boolean"
+              }
+            }
+          },
+          "building": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "collect": {
+                "type": "boolean"
+              },
+              "finish": {
+                "type": "boolean"
+              },
+              "upgrade": {
+                "type": "boolean"
+              },
+              "build": {
+                "type": "boolean"
+              },
+              "speedUp": {
+                "type": "boolean"
+              },
+              "keepBlueprints": {
+                "type": "number"
+              },
+              "disabledBuildings": {
+                "type": "array",
+                "item": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "factory": {
+            "type": "object",
+            "properties": {
+              "freshWaterStock": {
+                "type": "number"
+              },
+              "freshWaterRush": {
+                "type": "boolean"
+              },
+              "freshWaterRushMinRemainSecs": {
+                "type": "number"
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "gain": {
+                "type": "boolean"
+              },
+              "produce": {
+                "type": "boolean"
+              },
+              "autoMaterialMode": {
+                "type": "string"
+              },
+              "disabledFactories": {
+                "type": "array",
+                "item": {
+                  "type": "string"
+                }
+              },
+              "arsenalStock": {
+                "type": "object",
+                "properties": {
+                  "耐火砖": {
+                    "type": "number"
+                  },
+                  "高温合金": {
+                    "type": "number"
+                  },
+                  "炮弹": {
+                    "type": "number"
+                  },
+                  "压电陶瓷": {
+                    "type": "number"
+                  },
+                  "碳纤维": {
+                    "type": "number"
+                  },
+                  "液态金属": {
+                    "type": "number"
+                  }
+                }
+              },
+              "seedStockMin": {
+                "type": "number"
+              },
+              "seedRestock": {
+                "type": "boolean"
+              },
+              "seedStock": {
+                "type": "object",
+                "properties": {
+                  "小麦种子": {
+                    "type": "number"
+                  },
+                  "玉米种子": {
+                    "type": "number"
+                  },
+                  "土豆种子": {
+                    "type": "number"
+                  },
+                  "番茄种子": {
+                    "type": "number"
+                  },
+                  "胡萝卜种子": {
+                    "type": "number"
+                  },
+                  "卷心菜种子": {
+                    "type": "number"
+                  },
+                  "大豆种子": {
+                    "type": "number"
+                  },
+                  "南瓜种子": {
+                    "type": "number"
+                  },
+                  "辣椒种子": {
+                    "type": "number"
+                  },
+                  "茄子种子": {
+                    "type": "number"
+                  },
+                  "花菜种子": {
+                    "type": "number"
+                  },
+                  "可可豆种子": {
+                    "type": "number"
+                  },
+                  "橡胶种子": {
+                    "type": "number"
+                  }
+                }
+              },
+              "demandMaterialSpeedUp": {
+                "type": "boolean"
+              },
+              "demandMaterialSpeedUpLimit": {
+                "type": "number"
+              },
+              "rushQueuedDemand": {
+                "type": "boolean"
+              },
+              "demandSpeedUp": {
+                "type": "boolean"
+              },
+              "demandProduce": {
+                "type": "boolean"
+              },
+              "demandPriority": {
+                "type": "array",
+                "item": {
+                  "type": "string"
+                }
+              },
+              "demandSpeedUpSources": {
+                "type": "array",
+                "item": {
+                  "type": "string"
+                }
+              },
+              "speedUp": {
+                "type": "boolean"
+              },
+              "speedUpItems": {
+                "type": "array",
+                "item": {
+                  "type": "string"
+                }
+              },
+              "keepStock": {
+                "type": "number"
+              }
+            }
+          },
+          "farm": {
+            "type": "object",
+            "properties": {
+              "weekly": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "targetScore": {
+                    "type": "number"
+                  }
+                }
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "harvest": {
+                "type": "boolean"
+              },
+              "plantingEnabled": {
+                "type": "boolean"
+              },
+              "plantMode": {
+                "type": "string"
+              },
+              "demandPriority": {
+                "type": "array",
+                "item": {
+                  "type": "string"
+                }
+              },
+              "demandSpeedUpSources": {
+                "type": "array",
+                "item": {
+                  "type": "string"
+                }
+              },
+              "demandSpeedUp": {
+                "type": "boolean"
+              },
+              "cropSettings": {
+                "type": "array",
+                "item": {
+                  "type": "object",
+                  "properties": {
+                    "itemId": {
+                      "type": "string"
+                    },
+                    "priority": {
+                      "type": "number"
+                    },
+                    "stock": {
+                      "type": "nullableNumber"
+                    }
+                  }
+                }
+              },
+              "seedFactory": {
+                "type": "boolean"
+              }
+            }
+          },
+          "resident": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "orderReward": {
+                "type": "boolean"
+              },
+              "blockedMaterials": {
+                "type": "array",
+                "item": {
+                  "type": "string"
+                }
+              },
+              "skipMetalOrders": {
+                "type": "boolean"
+              },
+              "stockThreshold": {
+                "type": "number"
+              },
+              "skipCropOrders": {
+                "type": "boolean"
+              },
+              "skipProductionRequiredOrders": {
+                "type": "boolean"
+              },
+              "minExp": {
+                "type": "number"
+              },
+              "minGold": {
+                "type": "number"
+              },
+              "dailyCap": {
+                "type": "number"
+              }
+            }
+          },
+          "cargo": {
+            "type": "boolean"
+          },
+          "cargoDailyLoadLimit": {
+            "type": "number"
+          },
+          "choiceEvent": {
+            "type": "boolean"
+          },
+          "pet": {
+            "type": "object",
+            "properties": {
+              "dailyBreed": {
+                "type": "boolean"
+              },
+              "levelWeekly": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "targetScore": {
+                    "type": "number"
+                  }
+                }
+              },
+              "breedWeekly": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "targetScore": {
+                    "type": "number"
+                  }
+                }
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "claim": {
+                "type": "boolean"
+              },
+              "breed": {
+                "type": "boolean"
+              },
+              "breedSpecies": {
+                "type": "array",
+                "item": {
+                  "type": "string"
+                }
+              },
+              "breedMinQuality": {
+                "type": "string"
+              },
+              "universal": {
+                "type": "boolean"
+              },
+              "feed": {
+                "type": "boolean"
+              },
+              "decompose": {
+                "type": "boolean"
+              },
+              "decomposeBelowQuality": {
+                "type": "string"
+              },
+              "levelUp": {
+                "type": "boolean"
+              },
+              "levelUpTargetLevel": {
+                "type": "number"
+              },
+              "levelUpTargets": {
+                "type": "array",
+                "item": {
+                  "type": "number"
+                }
+              },
+              "advance": {
+                "type": "boolean"
+              },
+              "advanceTargets": {
+                "type": "array",
+                "item": {
+                  "type": "number"
+                }
+              }
+            }
+          },
+          "equip": {
+            "type": "object",
+            "properties": {
+              "weekly": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "targetScore": {
+                    "type": "number"
+                  }
+                }
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "collect": {
+                "type": "boolean"
+              },
+              "make": {
+                "type": "boolean"
+              },
+              "makeTypes": {
+                "type": "array",
+                "item": {
+                  "type": "string"
+                }
+              },
+              "makeQualities": {
+                "type": "array",
+                "item": {
+                  "type": "string"
+                }
+              },
+              "universal": {
+                "type": "boolean"
+              },
+              "speedUp": {
+                "type": "boolean"
+              },
+              "speedUpMinRemainSecs": {
+                "type": "number"
+              },
+              "decompose": {
+                "type": "boolean"
+              },
+              "decomposeBelowQuality": {
+                "type": "string"
+              }
+            }
+          },
+          "museum": {
+            "type": "object",
+            "properties": {
+              "finishExhibition": {
+                "type": "boolean"
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "upgradeExhibition": {
+                "type": "boolean"
+              },
+              "collectRevenue": {
+                "type": "boolean"
+              },
+              "claimPopularity": {
+                "type": "boolean"
+              },
+              "autoExhibit": {
+                "type": "boolean"
+              },
+              "heroSelectionMode": {
+                "type": "string"
+              },
+              "factorMode": {
+                "type": "string"
+              },
+              "recommendedFullFactor": {
+                "type": "number"
+              },
+              "recommendedPartialFactor": {
+                "type": "number"
+              },
+              "recommendedFallback": {
+                "type": "boolean"
+              },
+              "recommendedNoneFactor": {
+                "type": "number"
+              },
+              "factor": {
+                "type": "number"
+              },
+              "materialFactorEnabled": {
+                "type": "boolean"
+              },
+              "factorMaterials": {
+                "type": "array",
+                "item": {
+                  "type": "string"
+                }
+              },
+              "factorStockThreshold": {
+                "type": "number"
+              },
+              "matchedFactor": {
+                "type": "number"
+              },
+              "maps": {
+                "type": "array",
+                "item": {
+                  "type": "number"
+                }
+              },
+              "speedUp": {
+                "type": "boolean"
+              },
+              "speedUpDailyLimit": {
+                "type": "number"
+              }
+            }
+          }
+        }
+      },
+      "gather": {
+        "type": "object",
+        "properties": {
+          "resourcePack": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "threshold": {
+                "type": "number"
+              }
+            }
+          },
+          "fishing": {
+            "type": "boolean"
+          },
+          "floater": {
+            "type": "boolean"
+          },
+          "floaterCollectWhenFull": {
+            "type": "boolean"
+          },
+          "diving": {
+            "type": "boolean"
+          },
+          "keyOpen": {
+            "type": "boolean"
+          },
+          "salvage": {
+            "type": "boolean"
+          },
+          "enhance": {
+            "type": "object",
+            "properties": {
+              "fishing": {
+                "type": "boolean"
+              },
+              "diving": {
+                "type": "boolean"
+              },
+              "salvage": {
+                "type": "boolean"
+              }
+            }
+          },
+          "enhanceTargetLevel": {
+            "type": "number"
+          }
+        }
+      },
+      "hero": {
+        "type": "object",
+        "properties": {
+          "supply": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "scanIntervalMinutes": {
+                "type": "number"
+              },
+              "production": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "bags": {
+                    "type": "array",
+                    "item": {
+                      "type": "string"
+                    }
+                  },
+                  "reserves": {
+                    "type": "object",
+                    "properties": {
+                      "普通补给材料": {
+                        "type": "number"
+                      },
+                      "优秀补给材料": {
+                        "type": "number"
+                      },
+                      "稀有补给材料": {
+                        "type": "number"
+                      },
+                      "史诗补给材料": {
+                        "type": "number"
+                      },
+                      "传说补给材料": {
+                        "type": "number"
+                      }
+                    }
+                  }
+                }
+              },
+              "claimSenior": {
+                "type": "boolean"
+              },
+              "puzzle": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "autoEdit": {
+                    "type": "boolean"
+                  },
+                  "heroes": {
+                    "type": "array",
+                    "item": {
+                      "type": "object",
+                      "properties": {
+                        "heroId": {
+                          "type": "string"
+                        },
+                        "attributes": {
+                          "type": "array",
+                          "item": {
+                            "type": "number"
+                          }
+                        },
+                        "thresholds": {
+                          "type": "record",
+                          "keyPattern": "^.{1,80}$",
+                          "value": {
+                            "type": "number"
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "excludedAttributes": {
+                    "type": "array",
+                    "item": {
+                      "type": "number"
+                    }
+                  },
+                  "minLevel": {
+                    "type": "number"
+                  },
+                  "minimumLevel": {
+                    "type": "number"
+                  },
+                  "autoCompose": {
+                    "type": "boolean"
+                  },
+                  "targetLevel": {
+                    "type": "number"
+                  },
+                  "retainMinLevel": {
+                    "type": "number"
+                  },
+                  "retainMaxLevel": {
+                    "type": "number"
+                  }
+                }
+              }
+            }
+          },
+          "levelUp": {
+            "type": "boolean"
+          },
+          "starUp": {
+            "type": "boolean"
+          },
+          "skillLevelUp": {
+            "type": "boolean"
+          },
+          "skillAdvance": {
+            "type": "boolean"
+          },
+          "exclusiveLevelUp": {
+            "type": "boolean"
+          },
+          "exclusiveStarUp": {
+            "type": "boolean"
+          },
+          "equipEnhance": {
+            "type": "boolean"
+          },
+          "badgeEnhance": {
+            "type": "boolean"
+          },
+          "heroes": {
+            "type": "array",
+            "item": {
+              "type": "string"
+            }
+          },
+          "appoint": {
+            "type": "boolean"
+          },
+          "appointPriority": {
+            "type": "array",
+            "item": {
+              "type": "string"
+            }
+          },
+          "show": {
+            "type": "boolean"
+          },
+          "fragRecruit": {
+            "type": "boolean"
+          },
+          "recruit": {
+            "type": "object",
+            "properties": {
+              "weekly": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "targetScore": {
+                    "type": "number"
+                  }
+                }
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "paid": {
+                "type": "boolean"
+              },
+              "task": {
+                "type": "boolean"
+              }
+            }
+          }
+        }
+      },
+      "antique": {
+        "type": "object",
+        "properties": {
+          "weekly": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "targetScore": {
+                "type": "number"
+              }
+            }
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "upgrade": {
+            "type": "boolean"
+          },
+          "activate": {
+            "type": "boolean"
+          },
+          "suit": {
+            "type": "object",
+            "properties": {
+              "priority": {
+                "type": "array",
+                "item": {
+                  "type": "number"
+                }
+              },
+              "targetLevel": {
+                "type": "number"
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "activate": {
+                "type": "boolean"
+              },
+              "levelUp": {
+                "type": "boolean"
+              }
+            }
+          },
+          "recruit": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "paid": {
+                "type": "boolean"
+              }
+            }
+          }
+        }
+      },
+      "battle": {
+        "type": "object",
+        "properties": {
+          "formationPlans": {
+            "type": "array",
+            "item": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "formation": {
+                  "type": "object",
+                  "properties": {
+                    "presetId": {
+                      "type": "number"
+                    },
+                    "petUid": {
+                      "type": "string"
+                    },
+                    "heroPositions": {
+                      "type": "array",
+                      "item": {
+                        "type": "object",
+                        "properties": {
+                          "heroId": {
+                            "type": "string"
+                          },
+                          "pos": {
+                            "type": "object",
+                            "properties": {
+                              "x": {
+                                "type": "number"
+                              },
+                              "y": {
+                                "type": "number"
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "stage": {
+            "type": "object",
+            "properties": {
+              "useFormationPlans": {
+                "type": "boolean"
+              },
+              "formationPlanIds": {
+                "type": "json"
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "samePowerRetryCount": {
+                "type": "number"
+              },
+              "afk": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "levelUp": {
+                    "type": "boolean"
+                  },
+                  "claimAfterHours": {
+                    "type": "number"
+                  }
+                }
+              }
+            }
+          },
+          "arena": {
+            "type": "object",
+            "properties": {
+              "targetFailureLimit": {
+                "type": "number"
+              },
+              "buyTickets": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "weekdays": {
+                    "type": "array",
+                    "item": {
+                      "type": "number"
+                    }
+                  },
+                  "quantity": {
+                    "type": "number"
+                  }
+                }
+              },
+              "challengeTime": {
+                "type": "object",
+                "properties": {
+                  "start": {
+                    "type": "string"
+                  },
+                  "end": {
+                    "type": "string"
+                  }
+                }
+              },
+              "chaseKeywords": {
+                "type": "string"
+              },
+              "chaseGuilds": {
+                "type": "array",
+                "item": {
+                  "type": "number"
+                }
+              },
+              "powerPercent": {
+                "type": "number"
+              },
+              "protectGuild": {
+                "type": "boolean"
+              },
+              "keepTickets": {
+                "type": "number"
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "challenge": {
+                "type": "boolean"
+              },
+              "sweep": {
+                "type": "boolean"
+              }
+            }
+          },
+          "trial": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "samePowerRetryCount": {
+                "type": "number"
+              },
+              "heroExp": {
+                "type": "object",
+                "properties": {
+                  "challenge": {
+                    "type": "boolean"
+                  },
+                  "rubySweep": {
+                    "type": "boolean"
+                  }
+                }
+              },
+              "forge": {
+                "type": "object",
+                "properties": {
+                  "challenge": {
+                    "type": "boolean"
+                  },
+                  "rubySweep": {
+                    "type": "boolean"
+                  }
+                }
+              },
+              "petExp": {
+                "type": "object",
+                "properties": {
+                  "challenge": {
+                    "type": "boolean"
+                  },
+                  "rubySweep": {
+                    "type": "boolean"
+                  }
+                }
+              }
+            }
+          },
+          "league": {
+            "type": "object",
+            "properties": {
+              "keepTickets": {
+                "type": "number"
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "challenge": {
+                "type": "boolean"
+              },
+              "hangupReward": {
+                "type": "boolean"
+              },
+              "danReward": {
+                "type": "boolean"
+              },
+              "passReward": {
+                "type": "boolean"
+              }
+            }
+          },
+          "expedition": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "sweep": {
+                "type": "boolean"
+              },
+              "finalReward": {
+                "type": "boolean"
+              },
+              "freePass": {
+                "type": "boolean"
+              },
+              "challenge": {
+                "type": "boolean"
+              },
+              "challengeStopOnHeroDeath": {
+                "type": "boolean"
+              },
+              "challengeMinTeamHpPct": {
+                "type": "number"
+              }
+            }
+          }
+        }
+      },
+      "world": {
+        "type": "object",
+        "properties": {
+          "report": {
+            "type": "boolean"
+          },
+          "reportItems": {
+            "type": "boolean"
+          },
+          "reportMerit": {
+            "type": "boolean"
+          },
+          "fleet": {
+            "type": "object",
+            "properties": {
+              "powerMarginPct": {
+                "type": "number"
+              },
+              "repair": {
+                "type": "boolean"
+              },
+              "repairThresholds": {
+                "type": "array",
+                "item": {
+                  "type": "number"
+                }
+              },
+              "repairSpeedUp": {
+                "type": "boolean"
+              },
+              "repairSpeedUpMinRemainSecs": {
+                "type": "number"
+              },
+              "repairSpeedFleets": {
+                "type": "array",
+                "item": {
+                  "type": "number"
+                }
+              }
+            }
+          },
+          "pirate": {
+            "type": "object",
+            "properties": {
+              "attack": {
+                "type": "boolean"
+              },
+              "attackTime": {
+                "type": "object",
+                "properties": {
+                  "start": {
+                    "type": "string"
+                  },
+                  "end": {
+                    "type": "string"
+                  }
+                }
+              },
+              "attackTypes": {
+                "type": "array",
+                "item": {
+                  "type": "string"
+                }
+              },
+              "sweep": {
+                "type": "boolean"
+              },
+              "sweepTime": {
+                "type": "object",
+                "properties": {
+                  "start": {
+                    "type": "string"
+                  },
+                  "end": {
+                    "type": "string"
+                  }
+                }
+              },
+              "sweepTypes": {
+                "type": "array",
+                "item": {
+                  "type": "object",
+                  "properties": {
+                    "type": {
+                      "type": "string"
+                    },
+                    "times": {
+                      "type": "number"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "resField": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "factory": {
+                "type": "number"
+              },
+              "oasis": {
+                "type": "number"
+              },
+              "tank": {
+                "type": "number"
+              }
+            }
+          },
+          "chipMine": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "dailyCap": {
+                "type": "number"
+              },
+              "hours": {
+                "type": "array",
+                "item": {
+                  "type": "number"
+                }
+              },
+              "fleets": {
+                "type": "array",
+                "item": {
+                  "type": "object",
+                  "properties": {
+                    "enabled": {
+                      "type": "boolean"
+                    },
+                    "prepareMove": {
+                      "type": "boolean"
+                    },
+                    "levels": {
+                      "type": "number"
+                    },
+                    "marchSpeedup": {
+                      "type": "boolean"
+                    },
+                    "marchSpeedupTargetSecs": {
+                      "type": "number"
+                    },
+                    "emptyOnly": {
+                      "type": "boolean"
+                    },
+                    "occupyOrder": {
+                      "type": "string"
+                    },
+                    "revengeFirst": {
+                      "type": "boolean"
+                    },
+                    "maxTargetFailures": {
+                      "type": "number"
+                    },
+                    "dailyOccupyLimit": {
+                      "type": "number"
+                    },
+                    "chaseEnabled": {
+                      "type": "boolean"
+                    },
+                    "chaseMode": {
+                      "type": "string"
+                    },
+                    "chaseScope": {
+                      "type": "string"
+                    },
+                    "chaseHours": {
+                      "type": "number"
+                    },
+                    "chaseKeywords": {
+                      "type": "string"
+                    },
+                    "chaseGuilds": {
+                      "type": "array",
+                      "item": {
+                        "type": "number"
+                      }
+                    },
+                    "safePlayers": {
+                      "type": "string"
+                    },
+                    "safeGuilds": {
+                      "type": "array",
+                      "item": {
+                        "type": "number"
+                      }
+                    },
+                    "repairSpeedUp": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "radar": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "pirate": {
+                "type": "boolean"
+              },
+              "collectRes": {
+                "type": "boolean"
+              },
+              "citySpy": {
+                "type": "boolean"
+              },
+              "other": {
+                "type": "boolean"
+              },
+              "fixed": {
+                "type": "boolean"
+              },
+              "refugee": {
+                "type": "boolean"
+              }
+            }
+          },
+          "worldBoss": {
+            "type": "object",
+            "properties": {
+              "removeWindChip": {
+                "type": "boolean"
+              },
+              "attackTime": {
+                "type": "object",
+                "properties": {
+                  "start": {
+                    "type": "string"
+                  },
+                  "end": {
+                    "type": "string"
+                  }
+                }
+              },
+              "recallChipMine": {
+                "type": "boolean"
+              },
+              "useFormationPlan": {
+                "type": "boolean"
+              },
+              "formationPlanId": {
+                "type": "string"
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "challengeMode": {
+                "type": "string"
+              },
+              "attackTimes": {
+                "type": "number"
+              }
+            }
+          },
+          "weekOrder": {
+            "type": "object",
+            "properties": {
+              "buyMissing": {
+                "type": "boolean"
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "speedUp": {
+                "type": "boolean"
+              }
+            }
+          },
+          "treasureLoot": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "fleets": {
+                "type": "array",
+                "item": {
+                  "type": "object",
+                  "properties": {
+                    "enabled": {
+                      "type": "boolean"
+                    },
+                    "levels": {
+                      "type": "number"
+                    },
+                    "hours": {
+                      "type": "array",
+                      "item": {
+                        "type": "number"
+                      }
+                    },
+                    "repairFullBeforeDepart": {
+                      "type": "boolean"
+                    },
+                    "marchSpeedup": {
+                      "type": "boolean"
+                    },
+                    "marchSpeedupTargetSecs": {
+                      "type": "number"
+                    },
+                    "recallChipMine": {
+                      "type": "boolean"
+                    },
+                    "participationMode": {
+                      "type": "string"
+                    },
+                    "departureProgressMax": {
+                      "type": "number"
+                    },
+                    "maxPersonalProgress": {
+                      "type": "number"
+                    },
+                    "followAlly": {
+                      "type": "boolean"
+                    },
+                    "followScope": {
+                      "type": "string"
+                    },
+                    "followKeywords": {
+                      "type": "string"
+                    },
+                    "avoidPlayers": {
+                      "type": "string"
+                    },
+                    "avoidGuild": {
+                      "type": "number"
+                    },
+                    "avoidDelaySeconds": {
+                      "type": "number"
+                    },
+                    "prepareMove": {
+                      "type": "boolean"
+                    },
+                    "repeatAttack": {
+                      "type": "boolean"
+                    },
+                    "filterReward": {
+                      "type": "boolean"
+                    },
+                    "rewardFilter": {
+                      "type": "array",
+                      "item": {
+                        "type": "string"
+                      }
+                    },
+                    "requiredReward": {
+                      "type": "nullableString"
+                    },
+                    "excludedRewards": {
+                      "type": "array",
+                      "item": {
+                        "type": "string"
+                      }
+                    },
+                    "rewardMatchMode": {
+                      "type": "string"
+                    },
+                    "rewardMatchCount": {
+                      "type": "number"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "cityWar": {
+            "type": "object",
+            "properties": {
+              "r4Reward": {
+                "type": "boolean"
+              },
+              "r4Slot": {
+                "type": "number"
+              },
+              "r4MinRank": {
+                "type": "number"
+              },
+              "mapScenarioId": {
+                "type": "number"
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "online": {
+                "type": "boolean"
+              },
+              "reattack": {
+                "type": "boolean"
+              },
+              "cityWarRecallLeadMin": {
+                "type": "number"
+              },
+              "fleets": {
+                "type": "array",
+                "item": {
+                  "type": "object",
+                  "properties": {
+                    "enabled": {
+                      "type": "boolean"
+                    },
+                    "orders": {
+                      "type": "array",
+                      "item": {
+                        "type": "object",
+                        "properties": {
+                          "role": {
+                            "type": "string"
+                          },
+                          "targetMode": {
+                            "type": "string"
+                          },
+                          "cityIds": {
+                            "type": "array",
+                            "item": {
+                              "type": "number"
+                            }
+                          },
+                          "excludeCityIds": {
+                            "type": "array",
+                            "item": {
+                              "type": "number"
+                            }
+                          },
+                          "leastQueue": {
+                            "type": "boolean"
+                          },
+                          "avoidStrongDefenders": {
+                            "type": "boolean"
+                          },
+                          "defenderPowerPct": {
+                            "type": "number"
+                          },
+                          "minDefendersEnabled": {
+                            "type": "boolean"
+                          },
+                          "minDefenders": {
+                            "type": "number"
+                          },
+                          "followPlayer": {
+                            "type": "string"
+                          },
+                          "followFleet": {
+                            "type": "number"
+                          },
+                          "reattack": {
+                            "type": "boolean"
+                          },
+                          "minOwnDefenders": {
+                            "type": "number"
+                          }
+                        }
+                      }
+                    },
+                    "petrolReserve": {
+                      "type": "number"
+                    },
+                    "roles": {
+                      "type": "array",
+                      "item": {
+                        "type": "string"
+                      }
+                    },
+                    "repairSpeedUp": {
+                      "type": "boolean"
+                    },
+                    "marchSpeedup": {
+                      "type": "boolean"
+                    },
+                    "marchSpeedupTargetSecs": {
+                      "type": "number"
+                    },
+                    "recallChipMine": {
+                      "type": "boolean"
+                    },
+                    "gotoCityId": {
+                      "type": "number"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "trade": {
+            "type": "object",
+            "properties": {
+              "claim": {
+                "type": "boolean"
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "upgrade": {
+                "type": "boolean"
+              },
+              "buySpeedItem": {
+                "type": "boolean"
+              },
+              "sailingMode": {
+                "type": "string"
+              },
+              "speedWindowMinutes": {
+                "type": "number"
+              },
+              "speedDailyLimit": {
+                "type": "number"
+              },
+              "profitLimitWan": {
+                "type": "number"
+              },
+              "firstDepartureMode": {
+                "type": "string"
+              },
+              "firstDepartureDelayMinutes": {
+                "type": "number"
+              }
+            }
+          }
+        }
+      },
+      "guild": {
+        "type": "object",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "order": {
+            "type": "boolean"
+          },
+          "orderDailyLimit": {
+            "type": "number"
+          },
+          "orderShortage": {
+            "type": "string"
+          },
+          "aidMode": {
+            "type": "string"
+          },
+          "meritNickname": {
+            "type": "string"
+          },
+          "ask": {
+            "type": "boolean"
+          },
+          "askTime": {
+            "type": "object",
+            "properties": {
+              "start": {
+                "type": "string"
+              },
+              "end": {
+                "type": "string"
+              }
+            }
+          },
+          "askItems": {
+            "type": "array",
+            "item": {
+              "type": "string"
+            }
+          },
+          "help": {
+            "type": "boolean"
+          },
+          "helpItems": {
+            "type": "array",
+            "item": {
+              "type": "string"
+            }
+          },
+          "helpBlockedItems": {
+            "type": "array",
+            "item": {
+              "type": "string"
+            }
+          },
+          "helpNicknameKeywords": {
+            "type": "array",
+            "item": {
+              "type": "string"
+            }
+          },
+          "helpMinStock": {
+            "type": "number"
+          },
+          "helpDailyLimit": {
+            "type": "number"
+          },
+          "autoClaimMaterials": {
+            "type": "boolean"
+          },
+          "receiveNicknameKeywords": {
+            "type": "array",
+            "item": {
+              "type": "string"
+            }
+          },
+          "claimTitle": {
+            "type": "boolean"
+          },
+          "continueHelp": {
+            "type": "boolean"
+          },
+          "continueHelpMode": {
+            "type": "string"
+          },
+          "continueHelpItems": {
+            "type": "array",
+            "item": {
+              "type": "string"
+            }
+          },
+          "continueHelpBlockedItems": {
+            "type": "array",
+            "item": {
+              "type": "string"
+            }
+          },
+          "continueHelpSkipCrops": {
+            "type": "boolean"
+          },
+          "continueHelpSkipMetal": {
+            "type": "boolean"
+          },
+          "continueHelpTime": {
+            "type": "object",
+            "properties": {
+              "start": {
+                "type": "string"
+              },
+              "end": {
+                "type": "string"
+              }
+            }
+          },
+          "continueHelpNicknameKeywords": {
+            "type": "array",
+            "item": {
+              "type": "string"
+            }
+          },
+          "continueHelpMinStock": {
+            "type": "number"
+          },
+          "claim": {
+            "type": "boolean"
+          },
+          "tech": {
+            "type": "boolean"
+          },
+          "techItems": {
+            "type": "array",
+            "item": {
+              "type": "string"
+            }
+          },
+          "fortification": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "dailyLimit": {
+                "type": "number"
+              },
+              "materials": {
+                "type": "array",
+                "item": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "merchant": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "autoJoin": {
+                "type": "boolean"
+              },
+              "autoApplyCaptain": {
+                "type": "boolean"
+              },
+              "rewardFilterEnabled": {
+                "type": "boolean"
+              },
+              "rewardFilterItems": {
+                "type": "array",
+                "item": {
+                  "type": "string"
+                }
+              },
+              "forbiddenMaterials": {
+                "type": "array",
+                "item": {
+                  "type": "string"
+                }
+              },
+              "boardingMode": {
+                "type": "string"
+              },
+              "largeShipCustomTimeEnabled": {
+                "type": "boolean"
+              },
+              "largeShip1StartTime": {
+                "type": "string"
+              },
+              "largeShip2StartTime": {
+                "type": "string"
+              },
+              "coinFilterEnabled": {
+                "type": "boolean"
+              },
+              "minCoins": {
+                "type": "object",
+                "properties": {
+                  "small": {
+                    "type": "number"
+                  },
+                  "medium": {
+                    "type": "number"
+                  },
+                  "large": {
+                    "type": "number"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "activity": {
+        "type": "object",
+        "properties": {
+          "ancientTurtle": {
+            "type": "object",
+            "properties": {
+              "claim": {
+                "type": "boolean"
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "prepareMinutes": {
+                "type": "number"
+              },
+              "attackHpPercent": {
+                "type": "number"
+              },
+              "prepareMove": {
+                "type": "boolean"
+              },
+              "fleets": {
+                "type": "array",
+                "item": {
+                  "type": "object",
+                  "properties": {
+                    "enabled": {
+                      "type": "boolean"
+                    },
+                    "recallChipMine": {
+                      "type": "boolean"
+                    },
+                    "speedupMode": {
+                      "type": "string"
+                    },
+                    "alwaysTargetSecs": {
+                      "type": "number"
+                    },
+                    "lastHitHpPercent": {
+                      "type": "number"
+                    },
+                    "lastHitTargetSecs": {
+                      "type": "number"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "riverWaves": {
+            "type": "object",
+            "properties": {
+              "stopBeforeFailure": {
+                "type": "boolean"
+              },
+              "claim": {
+                "type": "boolean"
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "multiplier": {
+                "type": "number"
+              },
+              "keepEnergyDrinks": {
+                "type": "number"
+              },
+              "buyEnergyDrinks": {
+                "type": "boolean"
+              },
+              "buyDailyLimit": {
+                "type": "number"
+              },
+              "useItems": {
+                "type": "boolean"
+              },
+              "allowedItems": {
+                "type": "array",
+                "item": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "fengdu": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "claim": {
+                "type": "boolean"
+              },
+              "edict": {
+                "type": "boolean"
+              },
+              "keepOfferings": {
+                "type": "number"
+              },
+              "expel": {
+                "type": "boolean"
+              }
+            }
+          },
+          "compass": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "claim": {
+                "type": "boolean"
+              },
+              "draw": {
+                "type": "boolean"
+              },
+              "targetTimes": {
+                "type": "number"
+              },
+              "drawTime": {
+                "type": "object",
+                "properties": {
+                  "start": {
+                    "type": "string"
+                  },
+                  "end": {
+                    "type": "string"
+                  }
+                }
+              },
+              "mode": {
+                "type": "string"
+              },
+              "rankEnabled": {
+                "type": "boolean"
+              },
+              "targetRank": {
+                "type": "number"
+              }
+            }
+          },
+          "weekly": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "farming": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "timeRange": {
+                    "type": "object",
+                    "properties": {
+                      "start": {
+                        "type": "string"
+                      },
+                      "end": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "stopCondition": {
+                    "type": "string"
+                  },
+                  "scoreTarget": {
+                    "type": "string"
+                  },
+                  "customScore": {
+                    "type": "nullableNumber"
+                  },
+                  "recruitLimit": {
+                    "type": "number"
+                  },
+                  "speedUp": {
+                    "type": "boolean"
+                  }
+                }
+              },
+              "pet": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "timeRange": {
+                    "type": "object",
+                    "properties": {
+                      "start": {
+                        "type": "string"
+                      },
+                      "end": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "stopCondition": {
+                    "type": "string"
+                  },
+                  "scoreTarget": {
+                    "type": "string"
+                  },
+                  "customScore": {
+                    "type": "nullableNumber"
+                  },
+                  "qualityOrder": {
+                    "type": "string"
+                  }
+                }
+              },
+              "antique": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "timeRange": {
+                    "type": "object",
+                    "properties": {
+                      "start": {
+                        "type": "string"
+                      },
+                      "end": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "stopCondition": {
+                    "type": "string"
+                  },
+                  "scoreTarget": {
+                    "type": "string"
+                  },
+                  "customScore": {
+                    "type": "nullableNumber"
+                  }
+                }
+              },
+              "orders": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "timeRange": {
+                    "type": "object",
+                    "properties": {
+                      "start": {
+                        "type": "string"
+                      },
+                      "end": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "stopCondition": {
+                    "type": "string"
+                  },
+                  "scoreTarget": {
+                    "type": "string"
+                  },
+                  "customScore": {
+                    "type": "nullableNumber"
+                  }
+                }
+              },
+              "equipment": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "timeRange": {
+                    "type": "object",
+                    "properties": {
+                      "start": {
+                        "type": "string"
+                      },
+                      "end": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "stopCondition": {
+                    "type": "string"
+                  },
+                  "scoreTarget": {
+                    "type": "string"
+                  },
+                  "customScore": {
+                    "type": "nullableNumber"
+                  },
+                  "qualityOrder": {
+                    "type": "string"
+                  }
+                }
+              },
+              "hero": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "timeRange": {
+                    "type": "object",
+                    "properties": {
+                      "start": {
+                        "type": "string"
+                      },
+                      "end": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "stopCondition": {
+                    "type": "string"
+                  },
+                  "scoreTarget": {
+                    "type": "string"
+                  },
+                  "customScore": {
+                    "type": "nullableNumber"
+                  }
+                }
+              }
+            }
+          },
+          "ultraTrial": {
+            "type": "object",
+            "properties": {
+              "mode": {
+                "type": "string"
+              },
+              "manual": {
+                "type": "object",
+                "properties": {
+                  "difficulty": {
+                    "type": "number"
+                  },
+                  "affixIds": {
+                    "type": "array",
+                    "item": {
+                      "type": "number"
+                    }
+                  },
+                  "maxAttempts": {
+                    "type": "number"
+                  },
+                  "difficulties": {
+                    "type": "object",
+                    "properties": {
+                      "0": {
+                        "type": "object",
+                        "properties": {
+                          "affixIds": {
+                            "type": "array",
+                            "item": {
+                              "type": "number"
+                            }
+                          },
+                          "incremental": {
+                            "type": "boolean"
+                          },
+                          "affixPriority": {
+                            "type": "array",
+                            "item": {
+                              "type": "number"
+                            }
+                          }
+                        }
+                      },
+                      "1": {
+                        "type": "object",
+                        "properties": {
+                          "affixIds": {
+                            "type": "array",
+                            "item": {
+                              "type": "number"
+                            }
+                          },
+                          "incremental": {
+                            "type": "boolean"
+                          },
+                          "affixPriority": {
+                            "type": "array",
+                            "item": {
+                              "type": "number"
+                            }
+                          }
+                        }
+                      },
+                      "2": {
+                        "type": "object",
+                        "properties": {
+                          "affixIds": {
+                            "type": "array",
+                            "item": {
+                              "type": "number"
+                            }
+                          },
+                          "incremental": {
+                            "type": "boolean"
+                          },
+                          "affixPriority": {
+                            "type": "array",
+                            "item": {
+                              "type": "number"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "autoChallenge": {
+                "type": "boolean"
+              },
+              "retryCount": {
+                "type": "number"
+              },
+              "autoReward": {
+                "type": "boolean"
+              }
+            }
+          },
+          "heroRaid": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "autoChallenge": {
+                "type": "boolean"
+              },
+              "retryCount": {
+                "type": "number"
+              },
+              "autoOrder": {
+                "type": "boolean"
+              },
+              "autoLottery": {
+                "type": "boolean"
+              },
+              "lotteryTimes": {
+                "type": "number"
+              }
+            }
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "claim": {
+            "type": "boolean"
+          },
+          "moonEnabled": {
+            "type": "boolean"
+          },
+          "catchMoon": {
+            "type": "boolean"
+          },
+          "sweepMoon": {
+            "type": "boolean"
+          },
+          "moonSweepStage": {
+            "type": "number"
+          },
+          "keepHooks": {
+            "type": "number"
+          },
+          "workshopEnabled": {
+            "type": "boolean"
+          },
+          "produceHook": {
+            "type": "boolean"
+          },
+          "hookStockTarget": {
+            "type": "number"
+          },
+          "keepMoonClaws": {
+            "type": "number"
+          },
+          "speedUpHook": {
+            "type": "boolean"
+          },
+          "hookSpeedUpDailyLimit": {
+            "type": "number"
+          },
+          "blindBox": {
+            "type": "boolean"
+          },
+          "keepBlindBoxCards": {
+            "type": "number"
+          },
+          "cardGame": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "autoPve": {
+                "type": "boolean"
+              },
+              "keepTickets": {
+                "type": "number"
+              },
+              "autoPvp": {
+                "type": "boolean"
+              },
+              "pvpDiamondDailyLimit": {
+                "type": "number"
+              }
+            }
+          },
+          "mechanicalSlug": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "recallChipMine": {
+                "type": "boolean"
+              },
+              "attackMode": {
+                "type": "string"
+              },
+              "fleets": {
+                "type": "array",
+                "item": {
+                  "type": "object",
+                  "properties": {
+                    "attackTimes": {
+                      "type": "number"
+                    },
+                    "marchSpeedupTargetSecs": {
+                      "type": "number"
+                    }
+                  }
+                }
+              },
+              "minGasoline": {
+                "type": "number"
+              },
+              "diamondLimit": {
+                "type": "number"
+              },
+              "marchSpeedup": {
+                "type": "boolean"
+              },
+              "marchSpeedupStartMinutes": {
+                "type": "number"
+              },
+              "guardDamageRank": {
+                "type": "boolean"
+              },
+              "targetRank": {
+                "type": "number"
+              },
+              "lastHitEnabled": {
+                "type": "boolean"
+              },
+              "lastHitHpPercent": {
+                "type": "number"
+              }
+            }
+          }
+        }
+      },
+      "welfare": {
+        "type": "object",
+        "properties": {
+          "otherRewards": {
+            "type": "boolean"
+          },
+          "mainTask": {
+            "type": "boolean"
+          },
+          "claim": {
+            "type": "boolean"
+          },
+          "monthCard": {
+            "type": "boolean"
+          },
+          "seasonCard": {
+            "type": "boolean"
+          },
+          "dailyTask": {
+            "type": "boolean"
+          },
+          "dailyActivity": {
+            "type": "boolean"
+          },
+          "weeklyActivity": {
+            "type": "boolean"
+          },
+          "email": {
+            "type": "boolean"
+          },
+          "weekLottery": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "prize": {
+                "type": "boolean"
+              },
+              "keepTickets": {
+                "type": "number"
+              }
+            }
+          },
+          "uniqueLottery": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "buyTickets": {
+                "type": "number"
+              },
+              "prize": {
+                "type": "boolean"
+              },
+              "reward": {
+                "type": "string"
+              },
+              "keepTickets": {
+                "type": "number"
+              }
+            }
+          },
+          "redeemCode": {
+            "type": "boolean"
+          }
+        }
+      },
+      "shop": {
+        "type": "object",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "arena": {
+            "type": "boolean"
+          },
+          "guild": {
+            "type": "boolean"
+          },
+          "vip": {
+            "type": "boolean"
+          },
+          "discount": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  },
+  "legacyImportConfigSchema": {
+    "type": "object",
+    "properties": {
+      "basic": {
+        "type": "object",
+        "properties": {
+          "hostingTime": {
+            "type": "string"
+          },
+          "reconnectInterval": {
+            "type": "number"
+          },
+          "keepAccelerators": {
+            "type": "number"
+          },
+          "diamondThreshold": {
+            "type": "number"
+          },
+          "diamondDailyLimit": {
+            "type": "number"
+          }
+        }
+      },
+      "island": {
+        "type": "object",
+        "properties": {
+          "homeland": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "workshop": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "autoCompose": {
+                    "type": "boolean"
+                  },
+                  "staminaReserve": {
+                    "type": "number"
+                  },
+                  "submitOrders": {
+                    "type": "boolean"
+                  },
+                  "useStaminaBottles": {
+                    "type": "boolean"
+                  },
+                  "bottleLevel": {
+                    "type": "number"
+                  },
+                  "useCoins": {
+                    "type": "boolean"
+                  },
+                  "coinLevel": {
+                    "type": "number"
+                  },
+                  "buyFree": {
+                    "type": "boolean"
+                  },
+                  "buyDiamonds": {
+                    "type": "boolean"
+                  },
+                  "products": {
+                    "type": "array",
+                    "item": {
+                      "type": "string"
+                    }
+                  },
+                  "purchases": {
+                    "type": "object",
+                    "properties": {
+                      "energyBox": {
+                        "type": "number"
+                      },
+                      "piggyBank": {
+                        "type": "number"
+                      },
+                      "stamina": {
+                        "type": "number"
+                      }
+                    }
+                  }
+                }
+              },
+              "upgrade": {
+                "type": "boolean"
+              },
+              "decorate": {
+                "type": "boolean"
+              },
+              "buyFurniture": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "order": {
+                    "type": "string"
+                  }
+                }
+              },
+              "tech": {
+                "type": "boolean"
+              },
+              "coinManagement": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "priority": {
+                    "type": "array",
+                    "item": {
+                      "type": "string"
+                    }
+                  },
+                  "reserve": {
+                    "type": "number"
+                  }
+                }
+              }
+            }
+          },
+          "dailyGold": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "times": {
+                "type": "number"
+              }
+            }
+          },
+          "discountShop": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "discounts": {
+                "type": "array",
+                "item": {
+                  "type": "number"
+                }
+              },
+              "products": {
+                "type": "array",
+                "item": {
+                  "type": "string"
+                }
+              },
+              "dailyTaskOnly": {
+                "type": "boolean"
+              }
+            }
+          },
+          "building": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "collect": {
+                "type": "boolean"
+              },
+              "finish": {
+                "type": "boolean"
+              },
+              "upgrade": {
+                "type": "boolean"
+              },
+              "build": {
+                "type": "boolean"
+              },
+              "speedUp": {
+                "type": "boolean"
+              },
+              "keepBlueprints": {
+                "type": "number"
+              },
+              "disabledBuildings": {
+                "type": "array",
+                "item": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "factory": {
+            "type": "object",
+            "properties": {
+              "freshWaterStock": {
+                "type": "number"
+              },
+              "freshWaterRush": {
+                "type": "boolean"
+              },
+              "freshWaterRushMinRemainSecs": {
+                "type": "number"
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "gain": {
+                "type": "boolean"
+              },
+              "produce": {
+                "type": "boolean"
+              },
+              "autoMaterialMode": {
+                "type": "string"
+              },
+              "disabledFactories": {
+                "type": "array",
+                "item": {
+                  "type": "string"
+                }
+              },
+              "arsenalStock": {
+                "type": "object",
+                "properties": {
+                  "耐火砖": {
+                    "type": "number"
+                  },
+                  "高温合金": {
+                    "type": "number"
+                  },
+                  "炮弹": {
+                    "type": "number"
+                  },
+                  "压电陶瓷": {
+                    "type": "number"
+                  },
+                  "碳纤维": {
+                    "type": "number"
+                  },
+                  "液态金属": {
+                    "type": "number"
+                  }
+                }
+              },
+              "seedStockMin": {
+                "type": "number"
+              },
+              "seedRestock": {
+                "type": "boolean"
+              },
+              "seedStock": {
+                "type": "object",
+                "properties": {
+                  "小麦种子": {
+                    "type": "number"
+                  },
+                  "玉米种子": {
+                    "type": "number"
+                  },
+                  "土豆种子": {
+                    "type": "number"
+                  },
+                  "番茄种子": {
+                    "type": "number"
+                  },
+                  "胡萝卜种子": {
+                    "type": "number"
+                  },
+                  "卷心菜种子": {
+                    "type": "number"
+                  },
+                  "大豆种子": {
+                    "type": "number"
+                  },
+                  "南瓜种子": {
+                    "type": "number"
+                  },
+                  "辣椒种子": {
+                    "type": "number"
+                  },
+                  "茄子种子": {
+                    "type": "number"
+                  },
+                  "花菜种子": {
+                    "type": "number"
+                  },
+                  "可可豆种子": {
+                    "type": "number"
+                  },
+                  "橡胶种子": {
+                    "type": "number"
+                  }
+                }
+              },
+              "demandMaterialSpeedUp": {
+                "type": "boolean"
+              },
+              "demandMaterialSpeedUpLimit": {
+                "type": "number"
+              },
+              "rushQueuedDemand": {
+                "type": "boolean"
+              },
+              "demandSpeedUp": {
+                "type": "boolean"
+              },
+              "demandProduce": {
+                "type": "boolean"
+              },
+              "demandPriority": {
+                "type": "array",
+                "item": {
+                  "type": "string"
+                }
+              },
+              "demandSpeedUpSources": {
+                "type": "array",
+                "item": {
+                  "type": "string"
+                }
+              },
+              "speedUp": {
+                "type": "boolean"
+              },
+              "speedUpItems": {
+                "type": "array",
+                "item": {
+                  "type": "string"
+                }
+              },
+              "keepStock": {
+                "type": "number"
+              },
+              "keepBusy": {
+                "type": "boolean"
+              },
+              "seedMinStock": {
+                "type": "number"
+              },
+              "demandMaterialPriorityLimit": {
+                "type": "number"
+              }
+            }
+          },
+          "farm": {
+            "type": "object",
+            "properties": {
+              "weekly": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "targetScore": {
+                    "type": "number"
+                  }
+                }
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "harvest": {
+                "type": "boolean"
+              },
+              "plantingEnabled": {
+                "type": "boolean"
+              },
+              "plantMode": {
+                "type": "string"
+              },
+              "demandPriority": {
+                "type": "array",
+                "item": {
+                  "type": "string"
+                }
+              },
+              "demandSpeedUpSources": {
+                "type": "array",
+                "item": {
+                  "type": "string"
+                }
+              },
+              "demandSpeedUp": {
+                "type": "boolean"
+              },
+              "cropSettings": {
+                "type": "array",
+                "item": {
+                  "type": "object",
+                  "properties": {
+                    "itemId": {
+                      "type": "string"
+                    },
+                    "priority": {
+                      "type": "number"
+                    },
+                    "stock": {
+                      "type": "nullableNumber"
+                    }
+                  }
+                }
+              },
+              "seedFactory": {
+                "type": "boolean"
+              },
+              "autoPlant": {
+                "type": "boolean"
+              },
+              "plant": {
+                "type": "boolean"
+              },
+              "speedUp": {
+                "type": "boolean"
+              },
+              "speedUpThreshold": {
+                "type": "number"
+              }
+            }
+          },
+          "resident": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "orderReward": {
+                "type": "boolean"
+              },
+              "blockedMaterials": {
+                "type": "array",
+                "item": {
+                  "type": "string"
+                }
+              },
+              "skipMetalOrders": {
+                "type": "boolean"
+              },
+              "stockThreshold": {
+                "type": "number"
+              },
+              "skipCropOrders": {
+                "type": "boolean"
+              },
+              "skipProductionRequiredOrders": {
+                "type": "boolean"
+              },
+              "minExp": {
+                "type": "number"
+              },
+              "minGold": {
+                "type": "number"
+              },
+              "dailyCap": {
+                "type": "number"
+              }
+            }
+          },
+          "cargo": {
+            "type": "boolean"
+          },
+          "cargoDailyLoadLimit": {
+            "type": "number"
+          },
+          "choiceEvent": {
+            "type": "boolean"
+          },
+          "pet": {
+            "type": "object",
+            "properties": {
+              "dailyBreed": {
+                "type": "boolean"
+              },
+              "levelWeekly": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "targetScore": {
+                    "type": "number"
+                  }
+                }
+              },
+              "breedWeekly": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "targetScore": {
+                    "type": "number"
+                  }
+                }
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "claim": {
+                "type": "boolean"
+              },
+              "breed": {
+                "type": "boolean"
+              },
+              "breedSpecies": {
+                "type": "array",
+                "item": {
+                  "type": "string"
+                }
+              },
+              "breedMinQuality": {
+                "type": "string"
+              },
+              "universal": {
+                "type": "boolean"
+              },
+              "feed": {
+                "type": "boolean"
+              },
+              "decompose": {
+                "type": "boolean"
+              },
+              "decomposeBelowQuality": {
+                "type": "string"
+              },
+              "levelUp": {
+                "type": "boolean"
+              },
+              "levelUpTargetLevel": {
+                "type": "number"
+              },
+              "levelUpTargets": {
+                "type": "array",
+                "item": {
+                  "type": "number"
+                }
+              },
+              "advance": {
+                "type": "boolean"
+              },
+              "advanceTargets": {
+                "type": "array",
+                "item": {
+                  "type": "number"
+                }
+              }
+            }
+          },
+          "equip": {
+            "type": "object",
+            "properties": {
+              "weekly": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "targetScore": {
+                    "type": "number"
+                  }
+                }
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "collect": {
+                "type": "boolean"
+              },
+              "make": {
+                "type": "boolean"
+              },
+              "makeTypes": {
+                "type": "array",
+                "item": {
+                  "type": "string"
+                }
+              },
+              "makeQualities": {
+                "type": "array",
+                "item": {
+                  "type": "string"
+                }
+              },
+              "universal": {
+                "type": "boolean"
+              },
+              "speedUp": {
+                "type": "boolean"
+              },
+              "speedUpMinRemainSecs": {
+                "type": "number"
+              },
+              "decompose": {
+                "type": "boolean"
+              },
+              "decomposeBelowQuality": {
+                "type": "string"
+              }
+            }
+          },
+          "museum": {
+            "type": "object",
+            "properties": {
+              "finishExhibition": {
+                "type": "boolean"
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "upgradeExhibition": {
+                "type": "boolean"
+              },
+              "collectRevenue": {
+                "type": "boolean"
+              },
+              "claimPopularity": {
+                "type": "boolean"
+              },
+              "autoExhibit": {
+                "type": "boolean"
+              },
+              "heroSelectionMode": {
+                "type": "string"
+              },
+              "factorMode": {
+                "type": "string"
+              },
+              "recommendedFullFactor": {
+                "type": "number"
+              },
+              "recommendedPartialFactor": {
+                "type": "number"
+              },
+              "recommendedFallback": {
+                "type": "boolean"
+              },
+              "recommendedNoneFactor": {
+                "type": "number"
+              },
+              "factor": {
+                "type": "number"
+              },
+              "materialFactorEnabled": {
+                "type": "boolean"
+              },
+              "factorMaterials": {
+                "type": "array",
+                "item": {
+                  "type": "string"
+                }
+              },
+              "factorStockThreshold": {
+                "type": "number"
+              },
+              "matchedFactor": {
+                "type": "number"
+              },
+              "maps": {
+                "type": "array",
+                "item": {
+                  "type": "number"
+                }
+              },
+              "speedUp": {
+                "type": "boolean"
+              },
+              "speedUpDailyLimit": {
+                "type": "number"
+              }
+            }
+          }
+        }
+      },
+      "gather": {
+        "type": "object",
+        "properties": {
+          "resourcePack": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "threshold": {
+                "type": "number"
+              }
+            }
+          },
+          "fishing": {
+            "type": "boolean"
+          },
+          "floater": {
+            "type": "boolean"
+          },
+          "floaterCollectWhenFull": {
+            "type": "boolean"
+          },
+          "diving": {
+            "type": "boolean"
+          },
+          "keyOpen": {
+            "type": "boolean"
+          },
+          "salvage": {
+            "type": "boolean"
+          },
+          "enhance": {
+            "type": "object",
+            "properties": {
+              "fishing": {
+                "type": "boolean"
+              },
+              "diving": {
+                "type": "boolean"
+              },
+              "salvage": {
+                "type": "boolean"
+              }
+            }
+          },
+          "enhanceTargetLevel": {
+            "type": "number"
+          }
+        }
+      },
+      "hero": {
+        "type": "object",
+        "properties": {
+          "supply": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "scanIntervalMinutes": {
+                "type": "number"
+              },
+              "production": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "bags": {
+                    "type": "array",
+                    "item": {
+                      "type": "string"
+                    }
+                  },
+                  "reserves": {
+                    "type": "object",
+                    "properties": {
+                      "普通补给材料": {
+                        "type": "number"
+                      },
+                      "优秀补给材料": {
+                        "type": "number"
+                      },
+                      "稀有补给材料": {
+                        "type": "number"
+                      },
+                      "史诗补给材料": {
+                        "type": "number"
+                      },
+                      "传说补给材料": {
+                        "type": "number"
+                      }
+                    }
+                  }
+                }
+              },
+              "claimSenior": {
+                "type": "boolean"
+              },
+              "puzzle": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "autoEdit": {
+                    "type": "boolean"
+                  },
+                  "heroes": {
+                    "type": "array",
+                    "item": {
+                      "type": "object",
+                      "properties": {
+                        "heroId": {
+                          "type": "string"
+                        },
+                        "attributes": {
+                          "type": "array",
+                          "item": {
+                            "type": "number"
+                          }
+                        },
+                        "thresholds": {
+                          "type": "record",
+                          "keyPattern": "^.{1,80}$",
+                          "value": {
+                            "type": "number"
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "excludedAttributes": {
+                    "type": "array",
+                    "item": {
+                      "type": "number"
+                    }
+                  },
+                  "minLevel": {
+                    "type": "number"
+                  },
+                  "minimumLevel": {
+                    "type": "number"
+                  },
+                  "autoCompose": {
+                    "type": "boolean"
+                  },
+                  "targetLevel": {
+                    "type": "number"
+                  },
+                  "retainMinLevel": {
+                    "type": "number"
+                  },
+                  "retainMaxLevel": {
+                    "type": "number"
+                  }
+                }
+              }
+            }
+          },
+          "levelUp": {
+            "type": "boolean"
+          },
+          "starUp": {
+            "type": "boolean"
+          },
+          "skillLevelUp": {
+            "type": "boolean"
+          },
+          "skillAdvance": {
+            "type": "boolean"
+          },
+          "exclusiveLevelUp": {
+            "type": "boolean"
+          },
+          "exclusiveStarUp": {
+            "type": "boolean"
+          },
+          "equipEnhance": {
+            "type": "boolean"
+          },
+          "badgeEnhance": {
+            "type": "boolean"
+          },
+          "heroes": {
+            "type": "array",
+            "item": {
+              "type": "string"
+            }
+          },
+          "appoint": {
+            "type": "boolean"
+          },
+          "appointPriority": {
+            "type": "array",
+            "item": {
+              "type": "string"
+            }
+          },
+          "show": {
+            "type": "boolean"
+          },
+          "fragRecruit": {
+            "type": "boolean"
+          },
+          "recruit": {
+            "type": "object",
+            "properties": {
+              "weekly": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "targetScore": {
+                    "type": "number"
+                  }
+                }
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "paid": {
+                "type": "boolean"
+              },
+              "task": {
+                "type": "boolean"
+              }
+            }
+          }
+        }
+      },
+      "antique": {
+        "type": "object",
+        "properties": {
+          "weekly": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "targetScore": {
+                "type": "number"
+              }
+            }
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "upgrade": {
+            "type": "boolean"
+          },
+          "activate": {
+            "type": "boolean"
+          },
+          "suit": {
+            "type": "object",
+            "properties": {
+              "priority": {
+                "type": "array",
+                "item": {
+                  "type": "number"
+                }
+              },
+              "targetLevel": {
+                "type": "number"
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "activate": {
+                "type": "boolean"
+              },
+              "levelUp": {
+                "type": "boolean"
+              }
+            }
+          },
+          "recruit": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "paid": {
+                "type": "boolean"
+              }
+            }
+          }
+        }
+      },
+      "battle": {
+        "type": "object",
+        "properties": {
+          "formationPlans": {
+            "type": "array",
+            "item": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "formation": {
+                  "type": "object",
+                  "properties": {
+                    "presetId": {
+                      "type": "number"
+                    },
+                    "petUid": {
+                      "type": "string"
+                    },
+                    "heroPositions": {
+                      "type": "array",
+                      "item": {
+                        "type": "object",
+                        "properties": {
+                          "heroId": {
+                            "type": "string"
+                          },
+                          "pos": {
+                            "type": "object",
+                            "properties": {
+                              "x": {
+                                "type": "number"
+                              },
+                              "y": {
+                                "type": "number"
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "stage": {
+            "type": "object",
+            "properties": {
+              "useFormationPlans": {
+                "type": "boolean"
+              },
+              "formationPlanIds": {
+                "type": "json"
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "samePowerRetryCount": {
+                "type": "number"
+              },
+              "afk": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "levelUp": {
+                    "type": "boolean"
+                  },
+                  "claimAfterHours": {
+                    "type": "number"
+                  }
+                }
+              }
+            }
+          },
+          "arena": {
+            "type": "object",
+            "properties": {
+              "targetFailureLimit": {
+                "type": "number"
+              },
+              "buyTickets": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "weekdays": {
+                    "type": "array",
+                    "item": {
+                      "type": "number"
+                    }
+                  },
+                  "quantity": {
+                    "type": "number"
+                  }
+                }
+              },
+              "challengeTime": {
+                "type": "object",
+                "properties": {
+                  "start": {
+                    "type": "string"
+                  },
+                  "end": {
+                    "type": "string"
+                  }
+                }
+              },
+              "chaseKeywords": {
+                "type": "string"
+              },
+              "chaseGuilds": {
+                "type": "array",
+                "item": {
+                  "type": "number"
+                }
+              },
+              "powerPercent": {
+                "type": "number"
+              },
+              "protectGuild": {
+                "type": "boolean"
+              },
+              "keepTickets": {
+                "type": "number"
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "challenge": {
+                "type": "boolean"
+              },
+              "sweep": {
+                "type": "boolean"
+              }
+            }
+          },
+          "trial": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "samePowerRetryCount": {
+                "type": "number"
+              },
+              "heroExp": {
+                "type": "object",
+                "properties": {
+                  "challenge": {
+                    "type": "boolean"
+                  },
+                  "rubySweep": {
+                    "type": "boolean"
+                  }
+                }
+              },
+              "forge": {
+                "type": "object",
+                "properties": {
+                  "challenge": {
+                    "type": "boolean"
+                  },
+                  "rubySweep": {
+                    "type": "boolean"
+                  }
+                }
+              },
+              "petExp": {
+                "type": "object",
+                "properties": {
+                  "challenge": {
+                    "type": "boolean"
+                  },
+                  "rubySweep": {
+                    "type": "boolean"
+                  }
+                }
+              }
+            }
+          },
+          "league": {
+            "type": "object",
+            "properties": {
+              "keepTickets": {
+                "type": "number"
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "challenge": {
+                "type": "boolean"
+              },
+              "hangupReward": {
+                "type": "boolean"
+              },
+              "danReward": {
+                "type": "boolean"
+              },
+              "passReward": {
+                "type": "boolean"
+              }
+            }
+          },
+          "expedition": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "sweep": {
+                "type": "boolean"
+              },
+              "finalReward": {
+                "type": "boolean"
+              },
+              "freePass": {
+                "type": "boolean"
+              },
+              "challenge": {
+                "type": "boolean"
+              },
+              "challengeStopOnHeroDeath": {
+                "type": "boolean"
+              },
+              "challengeMinTeamHpPct": {
+                "type": "number"
+              }
+            }
+          }
+        }
+      },
+      "world": {
+        "type": "object",
+        "properties": {
+          "report": {
+            "type": "boolean"
+          },
+          "reportItems": {
+            "type": "boolean"
+          },
+          "reportMerit": {
+            "type": "boolean"
+          },
+          "fleet": {
+            "type": "object",
+            "properties": {
+              "powerMarginPct": {
+                "type": "number"
+              },
+              "repair": {
+                "type": "boolean"
+              },
+              "repairThresholds": {
+                "type": "array",
+                "item": {
+                  "type": "number"
+                }
+              },
+              "repairSpeedUp": {
+                "type": "boolean"
+              },
+              "repairSpeedUpMinRemainSecs": {
+                "type": "number"
+              },
+              "repairSpeedFleets": {
+                "type": "array",
+                "item": {
+                  "type": "number"
+                }
+              },
+              "chaseKeywords": {
+                "type": "string"
+              },
+              "chaseGuilds": {
+                "type": "array",
+                "item": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "pirate": {
+            "type": "object",
+            "properties": {
+              "attack": {
+                "type": "boolean"
+              },
+              "attackTime": {
+                "type": "object",
+                "properties": {
+                  "start": {
+                    "type": "string"
+                  },
+                  "end": {
+                    "type": "string"
+                  }
+                }
+              },
+              "attackTypes": {
+                "type": "array",
+                "item": {
+                  "type": "string"
+                }
+              },
+              "sweep": {
+                "type": "boolean"
+              },
+              "sweepTime": {
+                "type": "object",
+                "properties": {
+                  "start": {
+                    "type": "string"
+                  },
+                  "end": {
+                    "type": "string"
+                  }
+                }
+              },
+              "sweepTypes": {
+                "type": "array",
+                "item": {
+                  "type": "object",
+                  "properties": {
+                    "type": {
+                      "type": "string"
+                    },
+                    "times": {
+                      "type": "number"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "resField": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "factory": {
+                "type": "number"
+              },
+              "oasis": {
+                "type": "number"
+              },
+              "tank": {
+                "type": "number"
+              }
+            }
+          },
+          "chipMine": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "dailyCap": {
+                "type": "number"
+              },
+              "hours": {
+                "type": "array",
+                "item": {
+                  "type": "number"
+                }
+              },
+              "fleets": {
+                "type": "array",
+                "item": {
+                  "type": "object",
+                  "properties": {
+                    "enabled": {
+                      "type": "boolean"
+                    },
+                    "prepareMove": {
+                      "type": "boolean"
+                    },
+                    "levels": {
+                      "type": "number"
+                    },
+                    "marchSpeedup": {
+                      "type": "boolean"
+                    },
+                    "marchSpeedupTargetSecs": {
+                      "type": "number"
+                    },
+                    "emptyOnly": {
+                      "type": "boolean"
+                    },
+                    "occupyOrder": {
+                      "type": "string"
+                    },
+                    "revengeFirst": {
+                      "type": "boolean"
+                    },
+                    "maxTargetFailures": {
+                      "type": "number"
+                    },
+                    "dailyOccupyLimit": {
+                      "type": "number"
+                    },
+                    "chaseEnabled": {
+                      "type": "boolean"
+                    },
+                    "chaseMode": {
+                      "type": "string"
+                    },
+                    "chaseScope": {
+                      "type": "string"
+                    },
+                    "chaseHours": {
+                      "type": "number"
+                    },
+                    "chaseKeywords": {
+                      "type": "string"
+                    },
+                    "chaseGuilds": {
+                      "type": "array",
+                      "item": {
+                        "type": "number"
+                      }
+                    },
+                    "safePlayers": {
+                      "type": "string"
+                    },
+                    "safeGuilds": {
+                      "type": "array",
+                      "item": {
+                        "type": "number"
+                      }
+                    },
+                    "repairSpeedUp": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "radar": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "pirate": {
+                "type": "boolean"
+              },
+              "collectRes": {
+                "type": "boolean"
+              },
+              "citySpy": {
+                "type": "boolean"
+              },
+              "other": {
+                "type": "boolean"
+              },
+              "fixed": {
+                "type": "boolean"
+              },
+              "refugee": {
+                "type": "boolean"
+              }
+            }
+          },
+          "worldBoss": {
+            "type": "object",
+            "properties": {
+              "removeWindChip": {
+                "type": "boolean"
+              },
+              "attackTime": {
+                "type": "object",
+                "properties": {
+                  "start": {
+                    "type": "string"
+                  },
+                  "end": {
+                    "type": "string"
+                  }
+                }
+              },
+              "recallChipMine": {
+                "type": "boolean"
+              },
+              "useFormationPlan": {
+                "type": "boolean"
+              },
+              "formationPlanId": {
+                "type": "string"
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "challengeMode": {
+                "type": "string"
+              },
+              "attackTimes": {
+                "type": "number"
+              }
+            }
+          },
+          "weekOrder": {
+            "type": "object",
+            "properties": {
+              "buyMissing": {
+                "type": "boolean"
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "speedUp": {
+                "type": "boolean"
+              }
+            }
+          },
+          "treasureLoot": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "fleets": {
+                "type": "array",
+                "item": {
+                  "type": "object",
+                  "properties": {
+                    "enabled": {
+                      "type": "boolean"
+                    },
+                    "levels": {
+                      "type": "number"
+                    },
+                    "hours": {
+                      "type": "array",
+                      "item": {
+                        "type": "number"
+                      }
+                    },
+                    "repairFullBeforeDepart": {
+                      "type": "boolean"
+                    },
+                    "marchSpeedup": {
+                      "type": "boolean"
+                    },
+                    "marchSpeedupTargetSecs": {
+                      "type": "number"
+                    },
+                    "recallChipMine": {
+                      "type": "boolean"
+                    },
+                    "participationMode": {
+                      "type": "string"
+                    },
+                    "departureProgressMax": {
+                      "type": "number"
+                    },
+                    "maxPersonalProgress": {
+                      "type": "number"
+                    },
+                    "followAlly": {
+                      "type": "boolean"
+                    },
+                    "followScope": {
+                      "type": "string"
+                    },
+                    "followKeywords": {
+                      "type": "string"
+                    },
+                    "avoidPlayers": {
+                      "type": "string"
+                    },
+                    "avoidGuild": {
+                      "type": "number"
+                    },
+                    "avoidDelaySeconds": {
+                      "type": "number"
+                    },
+                    "prepareMove": {
+                      "type": "boolean"
+                    },
+                    "repeatAttack": {
+                      "type": "boolean"
+                    },
+                    "filterReward": {
+                      "type": "boolean"
+                    },
+                    "rewardFilter": {
+                      "type": "array",
+                      "item": {
+                        "type": "string"
+                      }
+                    },
+                    "requiredReward": {
+                      "type": "nullableString"
+                    },
+                    "excludedRewards": {
+                      "type": "array",
+                      "item": {
+                        "type": "string"
+                      }
+                    },
+                    "rewardMatchMode": {
+                      "type": "string"
+                    },
+                    "rewardMatchCount": {
+                      "type": "number"
+                    },
+                    "rewardMinMatches": {
+                      "type": "number"
+                    },
+                    "helpAlly": {
+                      "type": "boolean"
+                    },
+                    "emptyOnly": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              },
+              "hours": {
+                "type": "array",
+                "item": {
+                  "type": "number"
+                }
+              }
+            }
+          },
+          "cityWar": {
+            "type": "object",
+            "properties": {
+              "r4Reward": {
+                "type": "boolean"
+              },
+              "r4Slot": {
+                "type": "number"
+              },
+              "r4MinRank": {
+                "type": "number"
+              },
+              "mapScenarioId": {
+                "type": "number"
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "online": {
+                "type": "boolean"
+              },
+              "reattack": {
+                "type": "boolean"
+              },
+              "cityWarRecallLeadMin": {
+                "type": "number"
+              },
+              "fleets": {
+                "type": "array",
+                "item": {
+                  "type": "object",
+                  "properties": {
+                    "enabled": {
+                      "type": "boolean"
+                    },
+                    "orders": {
+                      "type": "array",
+                      "item": {
+                        "type": "object",
+                        "properties": {
+                          "role": {
+                            "type": "string"
+                          },
+                          "targetMode": {
+                            "type": "string"
+                          },
+                          "cityIds": {
+                            "type": "array",
+                            "item": {
+                              "type": "number"
+                            }
+                          },
+                          "excludeCityIds": {
+                            "type": "array",
+                            "item": {
+                              "type": "number"
+                            }
+                          },
+                          "leastQueue": {
+                            "type": "boolean"
+                          },
+                          "avoidStrongDefenders": {
+                            "type": "boolean"
+                          },
+                          "defenderPowerPct": {
+                            "type": "number"
+                          },
+                          "minDefendersEnabled": {
+                            "type": "boolean"
+                          },
+                          "minDefenders": {
+                            "type": "number"
+                          },
+                          "followPlayer": {
+                            "type": "string"
+                          },
+                          "followFleet": {
+                            "type": "number"
+                          },
+                          "reattack": {
+                            "type": "boolean"
+                          },
+                          "minOwnDefenders": {
+                            "type": "number"
+                          }
+                        }
+                      }
+                    },
+                    "petrolReserve": {
+                      "type": "number"
+                    },
+                    "roles": {
+                      "type": "array",
+                      "item": {
+                        "type": "string"
+                      }
+                    },
+                    "repairSpeedUp": {
+                      "type": "boolean"
+                    },
+                    "marchSpeedup": {
+                      "type": "boolean"
+                    },
+                    "marchSpeedupTargetSecs": {
+                      "type": "number"
+                    },
+                    "recallChipMine": {
+                      "type": "boolean"
+                    },
+                    "gotoCityId": {
+                      "type": "number"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "trade": {
+            "type": "object",
+            "properties": {
+              "claim": {
+                "type": "boolean"
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "upgrade": {
+                "type": "boolean"
+              },
+              "buySpeedItem": {
+                "type": "boolean"
+              },
+              "sailingMode": {
+                "type": "string"
+              },
+              "speedWindowMinutes": {
+                "type": "number"
+              },
+              "speedDailyLimit": {
+                "type": "number"
+              },
+              "profitLimitWan": {
+                "type": "number"
+              },
+              "firstDepartureMode": {
+                "type": "string"
+              },
+              "firstDepartureDelayMinutes": {
+                "type": "number"
+              }
+            }
+          }
+        }
+      },
+      "guild": {
+        "type": "object",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "order": {
+            "type": "boolean"
+          },
+          "orderDailyLimit": {
+            "type": "number"
+          },
+          "orderShortage": {
+            "type": "string"
+          },
+          "aidMode": {
+            "type": "string"
+          },
+          "meritNickname": {
+            "type": "string"
+          },
+          "ask": {
+            "type": "boolean"
+          },
+          "askTime": {
+            "type": "object",
+            "properties": {
+              "start": {
+                "type": "string"
+              },
+              "end": {
+                "type": "string"
+              }
+            }
+          },
+          "askItems": {
+            "type": "array",
+            "item": {
+              "type": "string"
+            }
+          },
+          "help": {
+            "type": "boolean"
+          },
+          "helpItems": {
+            "type": "array",
+            "item": {
+              "type": "string"
+            }
+          },
+          "helpBlockedItems": {
+            "type": "array",
+            "item": {
+              "type": "string"
+            }
+          },
+          "helpNicknameKeywords": {
+            "type": "array",
+            "item": {
+              "type": "string"
+            }
+          },
+          "helpMinStock": {
+            "type": "number"
+          },
+          "helpDailyLimit": {
+            "type": "number"
+          },
+          "autoClaimMaterials": {
+            "type": "boolean"
+          },
+          "receiveNicknameKeywords": {
+            "type": "array",
+            "item": {
+              "type": "string"
+            }
+          },
+          "claimTitle": {
+            "type": "boolean"
+          },
+          "continueHelp": {
+            "type": "boolean"
+          },
+          "continueHelpMode": {
+            "type": "string"
+          },
+          "continueHelpItems": {
+            "type": "array",
+            "item": {
+              "type": "string"
+            }
+          },
+          "continueHelpBlockedItems": {
+            "type": "array",
+            "item": {
+              "type": "string"
+            }
+          },
+          "continueHelpSkipCrops": {
+            "type": "boolean"
+          },
+          "continueHelpSkipMetal": {
+            "type": "boolean"
+          },
+          "continueHelpTime": {
+            "type": "object",
+            "properties": {
+              "start": {
+                "type": "string"
+              },
+              "end": {
+                "type": "string"
+              }
+            }
+          },
+          "continueHelpNicknameKeywords": {
+            "type": "array",
+            "item": {
+              "type": "string"
+            }
+          },
+          "continueHelpMinStock": {
+            "type": "number"
+          },
+          "claim": {
+            "type": "boolean"
+          },
+          "tech": {
+            "type": "boolean"
+          },
+          "techItems": {
+            "type": "array",
+            "item": {
+              "type": "string"
+            }
+          },
+          "fortification": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "dailyLimit": {
+                "type": "number"
+              },
+              "materials": {
+                "type": "array",
+                "item": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "merchant": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "autoJoin": {
+                "type": "boolean"
+              },
+              "autoApplyCaptain": {
+                "type": "boolean"
+              },
+              "rewardFilterEnabled": {
+                "type": "boolean"
+              },
+              "rewardFilterItems": {
+                "type": "array",
+                "item": {
+                  "type": "string"
+                }
+              },
+              "forbiddenMaterials": {
+                "type": "array",
+                "item": {
+                  "type": "string"
+                }
+              },
+              "boardingMode": {
+                "type": "string"
+              },
+              "largeShipCustomTimeEnabled": {
+                "type": "boolean"
+              },
+              "largeShip1StartTime": {
+                "type": "string"
+              },
+              "largeShip2StartTime": {
+                "type": "string"
+              },
+              "coinFilterEnabled": {
+                "type": "boolean"
+              },
+              "minCoins": {
+                "type": "object",
+                "properties": {
+                  "small": {
+                    "type": "number"
+                  },
+                  "medium": {
+                    "type": "number"
+                  },
+                  "large": {
+                    "type": "number"
+                  }
+                }
+              },
+              "fallbackJoin": {
+                "type": "boolean"
+              },
+              "joinMode": {
+                "type": "string"
+              },
+              "waterCoinFilterEnabled": {
+                "type": "boolean"
+              },
+              "minWaterCoinRed": {
+                "type": "number"
+              },
+              "minWaterCoinOrange": {
+                "type": "number"
+              },
+              "minWaterCoinPurple": {
+                "type": "number"
+              }
+            }
+          }
+        }
+      },
+      "activity": {
+        "type": "object",
+        "properties": {
+          "ancientTurtle": {
+            "type": "object",
+            "properties": {
+              "claim": {
+                "type": "boolean"
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "prepareMinutes": {
+                "type": "number"
+              },
+              "attackHpPercent": {
+                "type": "number"
+              },
+              "prepareMove": {
+                "type": "boolean"
+              },
+              "fleets": {
+                "type": "array",
+                "item": {
+                  "type": "object",
+                  "properties": {
+                    "enabled": {
+                      "type": "boolean"
+                    },
+                    "recallChipMine": {
+                      "type": "boolean"
+                    },
+                    "speedupMode": {
+                      "type": "string"
+                    },
+                    "alwaysTargetSecs": {
+                      "type": "number"
+                    },
+                    "lastHitHpPercent": {
+                      "type": "number"
+                    },
+                    "lastHitTargetSecs": {
+                      "type": "number"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "riverWaves": {
+            "type": "object",
+            "properties": {
+              "stopBeforeFailure": {
+                "type": "boolean"
+              },
+              "claim": {
+                "type": "boolean"
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "multiplier": {
+                "type": "number"
+              },
+              "keepEnergyDrinks": {
+                "type": "number"
+              },
+              "buyEnergyDrinks": {
+                "type": "boolean"
+              },
+              "buyDailyLimit": {
+                "type": "number"
+              },
+              "useItems": {
+                "type": "boolean"
+              },
+              "allowedItems": {
+                "type": "array",
+                "item": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "fengdu": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "claim": {
+                "type": "boolean"
+              },
+              "edict": {
+                "type": "boolean"
+              },
+              "keepOfferings": {
+                "type": "number"
+              },
+              "expel": {
+                "type": "boolean"
+              }
+            }
+          },
+          "compass": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "claim": {
+                "type": "boolean"
+              },
+              "draw": {
+                "type": "boolean"
+              },
+              "targetTimes": {
+                "type": "number"
+              },
+              "drawTime": {
+                "type": "object",
+                "properties": {
+                  "start": {
+                    "type": "string"
+                  },
+                  "end": {
+                    "type": "string"
+                  }
+                }
+              },
+              "mode": {
+                "type": "string"
+              },
+              "rankEnabled": {
+                "type": "boolean"
+              },
+              "targetRank": {
+                "type": "number"
+              }
+            }
+          },
+          "weekly": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "farming": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "timeRange": {
+                    "type": "object",
+                    "properties": {
+                      "start": {
+                        "type": "string"
+                      },
+                      "end": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "stopCondition": {
+                    "type": "string"
+                  },
+                  "scoreTarget": {
+                    "type": "string"
+                  },
+                  "customScore": {
+                    "type": "nullableNumber"
+                  },
+                  "recruitLimit": {
+                    "type": "number"
+                  },
+                  "speedUp": {
+                    "type": "boolean"
+                  }
+                }
+              },
+              "pet": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "timeRange": {
+                    "type": "object",
+                    "properties": {
+                      "start": {
+                        "type": "string"
+                      },
+                      "end": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "stopCondition": {
+                    "type": "string"
+                  },
+                  "scoreTarget": {
+                    "type": "string"
+                  },
+                  "customScore": {
+                    "type": "nullableNumber"
+                  },
+                  "qualityOrder": {
+                    "type": "string"
+                  }
+                }
+              },
+              "antique": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "timeRange": {
+                    "type": "object",
+                    "properties": {
+                      "start": {
+                        "type": "string"
+                      },
+                      "end": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "stopCondition": {
+                    "type": "string"
+                  },
+                  "scoreTarget": {
+                    "type": "string"
+                  },
+                  "customScore": {
+                    "type": "nullableNumber"
+                  }
+                }
+              },
+              "orders": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "timeRange": {
+                    "type": "object",
+                    "properties": {
+                      "start": {
+                        "type": "string"
+                      },
+                      "end": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "stopCondition": {
+                    "type": "string"
+                  },
+                  "scoreTarget": {
+                    "type": "string"
+                  },
+                  "customScore": {
+                    "type": "nullableNumber"
+                  }
+                }
+              },
+              "equipment": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "timeRange": {
+                    "type": "object",
+                    "properties": {
+                      "start": {
+                        "type": "string"
+                      },
+                      "end": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "stopCondition": {
+                    "type": "string"
+                  },
+                  "scoreTarget": {
+                    "type": "string"
+                  },
+                  "customScore": {
+                    "type": "nullableNumber"
+                  },
+                  "qualityOrder": {
+                    "type": "string"
+                  }
+                }
+              },
+              "hero": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "timeRange": {
+                    "type": "object",
+                    "properties": {
+                      "start": {
+                        "type": "string"
+                      },
+                      "end": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "stopCondition": {
+                    "type": "string"
+                  },
+                  "scoreTarget": {
+                    "type": "string"
+                  },
+                  "customScore": {
+                    "type": "nullableNumber"
+                  }
+                }
+              }
+            }
+          },
+          "ultraTrial": {
+            "type": "object",
+            "properties": {
+              "mode": {
+                "type": "string"
+              },
+              "manual": {
+                "type": "object",
+                "properties": {
+                  "difficulty": {
+                    "type": "number"
+                  },
+                  "affixIds": {
+                    "type": "array",
+                    "item": {
+                      "type": "number"
+                    }
+                  },
+                  "maxAttempts": {
+                    "type": "number"
+                  },
+                  "difficulties": {
+                    "type": "object",
+                    "properties": {
+                      "0": {
+                        "type": "object",
+                        "properties": {
+                          "affixIds": {
+                            "type": "array",
+                            "item": {
+                              "type": "number"
+                            }
+                          },
+                          "incremental": {
+                            "type": "boolean"
+                          },
+                          "affixPriority": {
+                            "type": "array",
+                            "item": {
+                              "type": "number"
+                            }
+                          }
+                        }
+                      },
+                      "1": {
+                        "type": "object",
+                        "properties": {
+                          "affixIds": {
+                            "type": "array",
+                            "item": {
+                              "type": "number"
+                            }
+                          },
+                          "incremental": {
+                            "type": "boolean"
+                          },
+                          "affixPriority": {
+                            "type": "array",
+                            "item": {
+                              "type": "number"
+                            }
+                          }
+                        }
+                      },
+                      "2": {
+                        "type": "object",
+                        "properties": {
+                          "affixIds": {
+                            "type": "array",
+                            "item": {
+                              "type": "number"
+                            }
+                          },
+                          "incremental": {
+                            "type": "boolean"
+                          },
+                          "affixPriority": {
+                            "type": "array",
+                            "item": {
+                              "type": "number"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "autoChallenge": {
+                "type": "boolean"
+              },
+              "retryCount": {
+                "type": "number"
+              },
+              "autoReward": {
+                "type": "boolean"
+              },
+              "autoClaim": {
+                "type": "boolean"
+              }
+            }
+          },
+          "heroRaid": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "autoChallenge": {
+                "type": "boolean"
+              },
+              "retryCount": {
+                "type": "number"
+              },
+              "autoOrder": {
+                "type": "boolean"
+              },
+              "autoLottery": {
+                "type": "boolean"
+              },
+              "lotteryTimes": {
+                "type": "number"
+              }
+            }
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "claim": {
+            "type": "boolean"
+          },
+          "moonEnabled": {
+            "type": "boolean"
+          },
+          "catchMoon": {
+            "type": "boolean"
+          },
+          "sweepMoon": {
+            "type": "boolean"
+          },
+          "moonSweepStage": {
+            "type": "number"
+          },
+          "keepHooks": {
+            "type": "number"
+          },
+          "workshopEnabled": {
+            "type": "boolean"
+          },
+          "produceHook": {
+            "type": "boolean"
+          },
+          "hookStockTarget": {
+            "type": "number"
+          },
+          "keepMoonClaws": {
+            "type": "number"
+          },
+          "speedUpHook": {
+            "type": "boolean"
+          },
+          "hookSpeedUpDailyLimit": {
+            "type": "number"
+          },
+          "blindBox": {
+            "type": "boolean"
+          },
+          "keepBlindBoxCards": {
+            "type": "number"
+          },
+          "cardGame": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "autoPve": {
+                "type": "boolean"
+              },
+              "keepTickets": {
+                "type": "number"
+              },
+              "autoPvp": {
+                "type": "boolean"
+              },
+              "pvpDiamondDailyLimit": {
+                "type": "number"
+              }
+            }
+          },
+          "mechanicalSlug": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "recallChipMine": {
+                "type": "boolean"
+              },
+              "attackMode": {
+                "type": "string"
+              },
+              "fleets": {
+                "type": "array",
+                "item": {
+                  "type": "object",
+                  "properties": {
+                    "attackTimes": {
+                      "type": "number"
+                    },
+                    "marchSpeedupTargetSecs": {
+                      "type": "number"
+                    }
+                  }
+                }
+              },
+              "minGasoline": {
+                "type": "number"
+              },
+              "diamondLimit": {
+                "type": "number"
+              },
+              "marchSpeedup": {
+                "type": "boolean"
+              },
+              "marchSpeedupStartMinutes": {
+                "type": "number"
+              },
+              "guardDamageRank": {
+                "type": "boolean"
+              },
+              "targetRank": {
+                "type": "number"
+              },
+              "lastHitEnabled": {
+                "type": "boolean"
+              },
+              "lastHitHpPercent": {
+                "type": "number"
+              }
+            }
+          },
+          "extremeTrial": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "autoChallenge": {
+                "type": "boolean"
+              },
+              "retryCount": {
+                "type": "number"
+              },
+              "autoClaim": {
+                "type": "boolean"
+              }
+            }
+          }
+        }
+      },
+      "welfare": {
+        "type": "object",
+        "properties": {
+          "otherRewards": {
+            "type": "boolean"
+          },
+          "mainTask": {
+            "type": "boolean"
+          },
+          "claim": {
+            "type": "boolean"
+          },
+          "monthCard": {
+            "type": "boolean"
+          },
+          "seasonCard": {
+            "type": "boolean"
+          },
+          "dailyTask": {
+            "type": "boolean"
+          },
+          "dailyActivity": {
+            "type": "boolean"
+          },
+          "weeklyActivity": {
+            "type": "boolean"
+          },
+          "email": {
+            "type": "boolean"
+          },
+          "weekLottery": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "prize": {
+                "type": "boolean"
+              },
+              "keepTickets": {
+                "type": "number"
+              }
+            }
+          },
+          "uniqueLottery": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "buyTickets": {
+                "type": "number"
+              },
+              "prize": {
+                "type": "boolean"
+              },
+              "reward": {
+                "type": "string"
+              },
+              "keepTickets": {
+                "type": "number"
+              }
+            }
+          },
+          "redeemCode": {
+            "type": "boolean"
+          }
+        }
+      },
+      "shop": {
+        "type": "object",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "arena": {
+            "type": "boolean"
+          },
+          "guild": {
+            "type": "boolean"
+          },
+          "vip": {
+            "type": "boolean"
+          },
+          "discount": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  },
+  "sections": [
+    {
+      "key": "island",
+      "label": "基地",
+      "paths": [
+        "basic",
+        "island",
+        "gather"
+      ]
+    },
+    {
+      "key": "hero",
+      "label": "英雄",
+      "paths": [
+        "hero"
+      ]
+    },
+    {
+      "key": "antique",
+      "label": "藏品",
+      "paths": [
+        "antique"
+      ]
+    },
+    {
+      "key": "battle",
+      "label": "挑战",
+      "paths": [
+        "battle"
+      ]
+    },
+    {
+      "key": "world",
+      "label": "世界",
+      "paths": [
+        "world"
+      ]
+    },
+    {
+      "key": "guild",
+      "label": "联盟",
+      "paths": [
+        "guild"
+      ]
+    },
+    {
+      "key": "activity",
+      "label": "活动",
+      "paths": [
+        "activity",
+        "world.trade",
+        "world.weekOrder"
+      ]
+    },
+    {
+      "key": "welfare",
+      "label": "福利",
+      "paths": [
+        "welfare",
+        "shop"
+      ]
+    },
+    {
+      "key": "cityWar",
+      "label": "城战",
+      "paths": [
+        "world.cityWar"
+      ]
+    }
+  ],
+  "sectionAssignment": "按最长点路径前缀归属；数组作为一个叶子，省略选择即全部页签。",
+  "rolePrivatePrefixes": [
+    "proxy"
+  ],
+  "knownRolePrivatePaths": [
+    "proxy.fishManager.baseUrl",
+    "proxy.fishManager.fishApiBase"
+  ],
+  "shortCode": {
+    "pattern": "^[A-Za-z0-9_-]{16}$",
+    "ttlHoursShown": 24,
+    "maxFullTextLength": 512,
+    "fullTextTemplate": "杰尼龟~疯狂水世界~生成:{createdAt}~有效期:24小时~到期:{expiresAt}(UTC+8)~{code}"
+  },
+  "limits": {
+    "maxUtf8Bytes": 49152,
+    "maxNodes": 12000,
+    "maxDepth": 12,
+    "maxArrayLength": 1024,
+    "maxProperties": 512,
+    "maxKeyLength": 100,
+    "maxStringLength": 256,
+    "maxAbsoluteNumber": 1000000000000,
+    "forbiddenKeys": [
+      "__proto__",
+      "constructor",
+      "prototype"
+    ],
+    "filteredKeyRegex": "password|passwd|(?:access|refresh|auth|login|api)?token$|(?:client|app|api)?secret$|cookie|openid|authorization|session|deviceid|apikey",
+    "filteredKeyRegexFlags": "i"
+  },
+  "batchPatch": {
+    "mode": "patch",
+    "payloadKeys": [
+      "accountIds",
+      "mode",
+      "patch",
+      "replacePaths",
+      "deletePaths",
+      "expiresAt"
+    ],
+    "recursiveTypes": [
+      "object"
+    ],
+    "replaceTypes": [
+      "array",
+      "record",
+      "json"
+    ],
+    "replaceObjectExceptions": "hbt 标出对象形态的 record 与 json 路径，数组依类型整段替换；适配器可覆盖。",
+    "behavior": "按角色返回成功或失败，保留失败项重试；参考站客户端可退化到逐角色读取、预览/合并并保存。",
+    "poll": {
+      "defaultIntervalMs": 2000,
+      "minimumIntervalMs": 50,
+      "maxConsecutiveErrors": 3,
+      "stopsOnHttpStatus": [
+        401,
+        404
+      ],
+      "resultKeys": [
+        "id",
+        "success",
+        "message"
+      ]
+    }
+  },
+  "sourceLegacyAcceptedTypes": "这是 Lxt 的额外类型白名单；预迁移还可识别其他形态，见 migrations.json。",
+  "preview": {
+    "fleetMergeByIndex": [
+      "world.chipMine.fleets",
+      "world.treasureLoot.fleets",
+      "world.cityWar.fleets",
+      "activity.ancientTurtle.fleets"
+    ],
+    "expandedPatchPaths": [
+      {
+        "whenAnyPresent": [
+          "island.factory.seedRestock",
+          "island.factory.seedStock"
+        ],
+        "path": "island.factory.seedStockMin"
+      },
+      {
+        "whenAnyPresent": [
+          "island.farm.demandPriority"
+        ],
+        "path": "island.farm.demandSpeedUpSources"
+      }
+    ],
+    "outOfScopeChange": "任何其他超出载荷的联动变更都使预览失败。",
+    "resultKeys": [
+      "config",
+      "groups",
+      "count",
+      "ignored",
+      "batchPatch"
+    ]
+  }
+}

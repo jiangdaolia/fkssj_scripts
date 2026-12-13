@@ -1,0 +1,591 @@
+{
+  "source": "index-BZvY-Wkg.js",
+  "editors": [
+    {
+      "path": "basic.hostingTime",
+      "source": [
+        "Xme",
+        "Jme",
+        "Zme"
+      ],
+      "schema": {
+        "type": "string"
+      },
+      "optionsCatalog": [],
+      "rules": [
+        "每段必须为 HH:mm-HH:mm，以英文逗号连接，无额外空格。起点 00:00–23:59，终点可另取 24:00，起止不可相等。",
+        "北京时间；结束早于开始时跨午夜。使用 1440 位分钟掩码合并重叠与相邻时段，包含起点，排除终点。",
+        "全天序列化为空字符串。首尾与零点相接时拼成跨午夜一段。不能保存全空掩码。"
+      ],
+      "default": "",
+      "example": "08:00-12:00,20:00-02:00",
+      "minuteResolution": 1,
+      "endOfDay": "24:00",
+      "timezone": "Asia/Shanghai"
+    },
+    {
+      "path": "battle.formationPlans",
+      "source": [
+        "Xxe",
+        "Gxe",
+        "Yxe"
+      ],
+      "schema": {
+        "type": "array",
+        "item": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "formation": {
+              "type": "object",
+              "properties": {
+                "presetId": {
+                  "type": "number"
+                },
+                "petUid": {
+                  "type": "string"
+                },
+                "heroPositions": {
+                  "type": "array",
+                  "item": {
+                    "type": "object",
+                    "properties": {
+                      "heroId": {
+                        "type": "string"
+                      },
+                      "pos": {
+                        "type": "object",
+                        "properties": {
+                          "x": {
+                            "type": "number"
+                          },
+                          "y": {
+                            "type": "number"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "optionsCatalog": [],
+      "rules": [
+        "最多 10 套；id 必须为非空且唯一的字符串；name 去空白后非空、原长最多 80 个字符。",
+        "presetId 为正安全整数，petUid 为非空字符串，0 表示不上阵海兽。",
+        "每套至少一个英雄；heroId 非空、同套不可重复，位置 x/y 为有限数字且不可重叠。",
+        "角色上下文可用时必须匹配已解锁阵型、阵型槽位、已拥有英雄和战备室海兽，并且不超过 maxHeroes。",
+        "主线引用缺省为字符串 all，或使用有顺序的方案 ID 字符串数组；另有 useFormationPlans 开关。"
+      ],
+      "default": [],
+      "example": [
+        {
+          "id": "plan-1",
+          "name": "第一阵型",
+          "formation": {
+            "presetId": 1,
+            "petUid": "0",
+            "heroPositions": [
+              {
+                "heroId": "123",
+                "pos": {
+                  "x": 0,
+                  "y": 0
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "relatedPaths": [
+        "battle.stage.useFormationPlans",
+        "battle.stage.formationPlanIds"
+      ],
+      "roleCatalogKeys": [
+        "presets[].id",
+        "presets[].name",
+        "presets[].slots[].index",
+        "presets[].slots[].pos",
+        "maxHeroes",
+        "heroes[].heroId",
+        "pets[].uid"
+      ]
+    },
+    {
+      "path": "hero.supply.puzzle",
+      "source": [
+        "Lxe",
+        "Rxe",
+        "Bxe",
+        "Dxe",
+        "zxe",
+        "Uxe"
+      ],
+      "schema": {
+        "type": "object",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "autoEdit": {
+            "type": "boolean"
+          },
+          "heroes": {
+            "type": "array",
+            "item": {
+              "type": "object",
+              "properties": {
+                "heroId": {
+                  "type": "string"
+                },
+                "attributes": {
+                  "type": "array",
+                  "item": {
+                    "type": "number"
+                  }
+                },
+                "thresholds": {
+                  "type": "record",
+                  "keyPattern": "^.{1,80}$",
+                  "value": {
+                    "type": "number"
+                  }
+                }
+              }
+            }
+          },
+          "excludedAttributes": {
+            "type": "array",
+            "item": {
+              "type": "number"
+            }
+          },
+          "minLevel": {
+            "type": "number"
+          },
+          "minimumLevel": {
+            "type": "number"
+          },
+          "autoCompose": {
+            "type": "boolean"
+          },
+          "targetLevel": {
+            "type": "number"
+          },
+          "retainMinLevel": {
+            "type": "number"
+          },
+          "retainMaxLevel": {
+            "type": "number"
+          }
+        }
+      },
+      "optionsCatalog": [
+        "supplyAttributes",
+        "supplyMinLevels",
+        "supplyRetainLevels",
+        "supplyMergeLevels"
+      ],
+      "rules": [
+        "英雄顺序和每名英雄的属性顺序即优先级。空属性列表表示不指定属性偏好，仍受职业限制、排除属性和品质条件约束。",
+        "正安全整数英雄 ID 可迁移为字符串。英雄按 ID 去重，属性迁移为数字并剔除未列于静态属性表的值。",
+        "thresholds 只可含已选属性的数字字符串键；数值须有限且在 0–100000，0 表示不限。",
+        "minimumLevel 以品质候选校验；启用自动编辑时校验 minLevel，启用自动合成时校验 targetLevel 和保留等级区间。targetLevel 为 0 时不合成。",
+        "保留属性按英雄属性并集派生；任一英雄未限定属性时取全部。retainMinLevel 不得超过 retainMaxLevel。"
+      ],
+      "default": {
+        "enabled": false,
+        "autoEdit": false,
+        "heroes": [],
+        "minLevel": 0,
+        "minimumLevel": 0,
+        "autoCompose": false,
+        "targetLevel": 0,
+        "retainMinLevel": 1,
+        "retainMaxLevel": 8,
+        "excludedAttributes": []
+      },
+      "heroExample": {
+        "heroId": "123",
+        "attributes": [
+          5
+        ],
+        "thresholds": {
+          "5": 10
+        }
+      },
+      "roleCatalogKeys": [
+        "heroes[].heroId",
+        "heroes[].name"
+      ],
+      "relatedPaths": [
+        "hero.supply.scanIntervalMinutes"
+      ]
+    },
+    {
+      "path": "world.cityWar",
+      "source": [
+        "tge",
+        "rge",
+        "oge",
+        "lge",
+        "sge",
+        "cge"
+      ],
+      "schema": {
+        "type": "object",
+        "properties": {
+          "r4Reward": {
+            "type": "boolean"
+          },
+          "r4Slot": {
+            "type": "number"
+          },
+          "r4MinRank": {
+            "type": "number"
+          },
+          "mapScenarioId": {
+            "type": "number"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "online": {
+            "type": "boolean"
+          },
+          "reattack": {
+            "type": "boolean"
+          },
+          "cityWarRecallLeadMin": {
+            "type": "number"
+          },
+          "fleets": {
+            "type": "array",
+            "item": {
+              "type": "object",
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "orders": {
+                  "type": "array",
+                  "item": {
+                    "type": "object",
+                    "properties": {
+                      "role": {
+                        "type": "string"
+                      },
+                      "targetMode": {
+                        "type": "string"
+                      },
+                      "cityIds": {
+                        "type": "array",
+                        "item": {
+                          "type": "number"
+                        }
+                      },
+                      "excludeCityIds": {
+                        "type": "array",
+                        "item": {
+                          "type": "number"
+                        }
+                      },
+                      "leastQueue": {
+                        "type": "boolean"
+                      },
+                      "avoidStrongDefenders": {
+                        "type": "boolean"
+                      },
+                      "defenderPowerPct": {
+                        "type": "number"
+                      },
+                      "minDefendersEnabled": {
+                        "type": "boolean"
+                      },
+                      "minDefenders": {
+                        "type": "number"
+                      },
+                      "followPlayer": {
+                        "type": "string"
+                      },
+                      "followFleet": {
+                        "type": "number"
+                      },
+                      "reattack": {
+                        "type": "boolean"
+                      },
+                      "minOwnDefenders": {
+                        "type": "number"
+                      }
+                    }
+                  }
+                },
+                "petrolReserve": {
+                  "type": "number"
+                },
+                "roles": {
+                  "type": "array",
+                  "item": {
+                    "type": "string"
+                  }
+                },
+                "repairSpeedUp": {
+                  "type": "boolean"
+                },
+                "marchSpeedup": {
+                  "type": "boolean"
+                },
+                "marchSpeedupTargetSecs": {
+                  "type": "number"
+                },
+                "recallChipMine": {
+                  "type": "boolean"
+                },
+                "gotoCityId": {
+                  "type": "number"
+                }
+              }
+            }
+          }
+        }
+      },
+      "optionsCatalog": [
+        "cityWarMaps",
+        "cityWarR4Slots",
+        "cityWarR4Ranks",
+        "roles",
+        "cities"
+      ],
+      "rules": [
+        "固定三个舰队。每队独立启用新版：orders 缺失走旧 roles/gotoCityId，全局 reattack 仍属旧规则；orders 为空表示新版已启用且无城市动作。",
+        "orders 按顺序匹配，第一条满足条件的指令优先；进攻、防守、跟随集结由 role 区分，按城市、按条件、跟随玩家由 targetMode 区分。",
+        "城市 ID 列表去重且保留顺序，只接受正安全整数。目录暂缺时保留已有 ID。",
+        "defenderPowerPct 截断为 5–500，minDefenders 为 1–1000，followFleet 为 1–3，minOwnDefenders 为 0–最大安全整数；petrolReserve 为 0–100000000。",
+        "mapScenarioId 仅保留 2 或回退 1。布尔选项仅严格 true 开启，枚举无效则回退默认。"
+      ],
+      "default": {
+        "enabled": false,
+        "online": false,
+        "reattack": true,
+        "cityWarRecallLeadMin": 60,
+        "fleets": [
+          {
+            "enabled": false,
+            "roles": [
+              "attack"
+            ],
+            "marchSpeedup": false,
+            "marchSpeedupTargetSecs": 100,
+            "recallChipMine": false,
+            "gotoCityId": 0,
+            "repairSpeedUp": false,
+            "petrolReserve": 0
+          },
+          {
+            "enabled": false,
+            "roles": [
+              "attack"
+            ],
+            "marchSpeedup": false,
+            "marchSpeedupTargetSecs": 100,
+            "recallChipMine": false,
+            "gotoCityId": 0,
+            "repairSpeedUp": false,
+            "petrolReserve": 0
+          },
+          {
+            "enabled": false,
+            "roles": [
+              "attack"
+            ],
+            "marchSpeedup": false,
+            "marchSpeedupTargetSecs": 100,
+            "recallChipMine": false,
+            "gotoCityId": 0,
+            "repairSpeedUp": false,
+            "petrolReserve": 0
+          }
+        ],
+        "mapScenarioId": 1,
+        "r4Reward": false,
+        "r4Slot": 4,
+        "r4MinRank": 3
+      },
+      "fleetCount": 3,
+      "orderDefault": {
+        "role": "attack",
+        "targetMode": "conditions",
+        "cityIds": [],
+        "excludeCityIds": [],
+        "leastQueue": false,
+        "avoidStrongDefenders": false,
+        "defenderPowerPct": 100,
+        "minDefendersEnabled": false,
+        "minDefenders": 3,
+        "followPlayer": "",
+        "followFleet": 1,
+        "reattack": false,
+        "minOwnDefenders": 0
+      },
+      "orderRoles": [
+        "attack",
+        "defend",
+        "assemble"
+      ],
+      "orderTargetModes": [
+        "cities",
+        "conditions",
+        "follow"
+      ],
+      "catalogRoot": "cityWar",
+      "roleCatalogKeys": [
+        "maps[].id",
+        "maps[].cities[].id",
+        "maps[].cities[].name",
+        "orderDefaults",
+        "roles",
+        "targetModes"
+      ]
+    },
+    {
+      "path": "activity.ultraTrial.manual",
+      "source": [
+        "Ybe",
+        "Jbe",
+        "Kbe",
+        "ldt",
+        "idt",
+        "adt"
+      ],
+      "schema": {
+        "type": "object",
+        "properties": {
+          "difficulty": {
+            "type": "number"
+          },
+          "affixIds": {
+            "type": "array",
+            "item": {
+              "type": "number"
+            }
+          },
+          "maxAttempts": {
+            "type": "number"
+          },
+          "difficulties": {
+            "type": "object",
+            "properties": {
+              "0": {
+                "type": "object",
+                "properties": {
+                  "affixIds": {
+                    "type": "array",
+                    "item": {
+                      "type": "number"
+                    }
+                  },
+                  "incremental": {
+                    "type": "boolean"
+                  },
+                  "affixPriority": {
+                    "type": "array",
+                    "item": {
+                      "type": "number"
+                    }
+                  }
+                }
+              },
+              "1": {
+                "type": "object",
+                "properties": {
+                  "affixIds": {
+                    "type": "array",
+                    "item": {
+                      "type": "number"
+                    }
+                  },
+                  "incremental": {
+                    "type": "boolean"
+                  },
+                  "affixPriority": {
+                    "type": "array",
+                    "item": {
+                      "type": "number"
+                    }
+                  }
+                }
+              },
+              "2": {
+                "type": "object",
+                "properties": {
+                  "affixIds": {
+                    "type": "array",
+                    "item": {
+                      "type": "number"
+                    }
+                  },
+                  "incremental": {
+                    "type": "boolean"
+                  },
+                  "affixPriority": {
+                    "type": "array",
+                    "item": {
+                      "type": "number"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "optionsCatalog": [
+        "ultraTrialModes",
+        "ultraTrialDifficulties"
+      ],
+      "rules": [
+        "difficulties 只允许键 0、1、2（简单、普通、困难）。每难度独立保存，可局部导入。词条等级 ID 与优先级组 ID 为去重的正安全整数，incremental 仅严格 true 开启。",
+        "应根据 raidId 和 difficulty 选取其 groupIds，每组选一个星级；非法 ID 或一组多选产生无效预览。未同步时保留已选择项和已有组顺序。",
+        "有效评分等于 baseScore 加选中等级的 score；未匹配活动/难度、非法或冲突时为 null。优先级可调整，并补入当前目录新增的组。",
+        "旧 difficulty 和 affixIds 仅作回退，迁移时创建三套并将旧配置填入对应难度。maxAttempts 0–1000，仅手选；retryCount 0–5000，仅自动。"
+      ],
+      "default": {
+        "difficulty": 0,
+        "affixIds": [],
+        "maxAttempts": 20
+      },
+      "difficultyKeys": [
+        "0",
+        "1",
+        "2"
+      ],
+      "difficultyDefault": {
+        "affixIds": [],
+        "incremental": false,
+        "affixPriority": []
+      },
+      "catalogRoot": "ultraTrial",
+      "roleCatalogKeys": [
+        "baseScore",
+        "groups[].id",
+        "groups[].name",
+        "groups[].type",
+        "groups[].levels[].id",
+        "groups[].levels[].stars",
+        "groups[].levels[].score",
+        "groups[].levels[].effect",
+        "stages[].raidId",
+        "stages[].difficulties[].id",
+        "stages[].difficulties[].groupIds"
+      ]
+    }
+  ]
+}
