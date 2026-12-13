@@ -45,10 +45,19 @@ async def test_forced_tutorial_trips_atomic_circuit_breaker_preserves_snapshot_s
     db_path = tmp_path / "data" / "console.db"
     artifacts_dir = tmp_path / "data" / "runtime-artifacts"
     wall_ms = _ts_ms(2026, 12, 13, 15, 0, 0)
+    from backend.engine.real_engine import RealExecutionEngine
+
     app = create_app(
         db_path=db_path,
         runtime_artifacts_dir=artifacts_dir,
         clock=lambda: wall_ms,
+    )
+    app.state.engines["wechat_vision"] = RealExecutionEngine(
+        app.state.sink,
+        clock=lambda: wall_ms,
+        runtime_artifacts_dir=artifacts_dir,
+        platform_ports=build_offline_platform_ports(frames=[], start_wall_ms=wall_ms).ports,
+        enable_background_loop=False,
     )
 
     async with app.router.lifespan_context(app):
@@ -163,10 +172,19 @@ async def test_building_location_failure_degrades_only_within_current_epoch_and_
     db_path = tmp_path / "data" / "console.db"
     artifacts_dir = tmp_path / "data" / "runtime-artifacts"
     wall_ms = _ts_ms(2026, 12, 13, 16, 0, 0)
+    from backend.engine.real_engine import RealExecutionEngine
+
     app = create_app(
         db_path=db_path,
         runtime_artifacts_dir=artifacts_dir,
         clock=lambda: wall_ms,
+    )
+    app.state.engines["wechat_vision"] = RealExecutionEngine(
+        app.state.sink,
+        clock=lambda: wall_ms,
+        runtime_artifacts_dir=artifacts_dir,
+        platform_ports=build_offline_platform_ports(frames=[], start_wall_ms=wall_ms).ports,
+        enable_background_loop=False,
     )
 
     async with app.router.lifespan_context(app):

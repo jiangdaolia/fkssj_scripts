@@ -94,11 +94,11 @@ def test_hud_gate_resolves_full_p0_to_p3_chain_within_six_steps_and_zero_forbidd
     for cx, cy in p0_action.coords:
         assert not (315 <= cx <= 585 and 1215 <= cy <= 1350)
 
-    # P2 必须先勾选 今日不再弹出 再点击左侧暗区，绝不点击 前往活动 [443, 1504]
+    # P2 必须先勾选 今日不再弹出（且严格避开 factory_auto_produce_vip 240..480, 1515..1620）再点击左侧暗区，绝不点击 前往活动 [443, 1504]
     p2_action = res.actions[3]
     assert p2_action.action == "dismiss_cross_day_poster"
     assert len(p2_action.coords) == 2
-    assert p2_action.coords[0] == pytest.approx((339.0, 1610.0))
+    assert p2_action.coords[0] == pytest.approx((339.0, 1632.0))
     assert p2_action.coords[1][0] < 240.0  # 左侧暗区
     for cx, cy in p2_action.coords:
         assert not (380 <= cx <= 510 and 1460 <= cy <= 1545)  # 绝非 前往活动

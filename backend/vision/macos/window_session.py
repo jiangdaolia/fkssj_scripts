@@ -131,6 +131,53 @@ def select_game_window_from_cg_list(
     )
 
 
+_STREAM_OUTPUT_CLS_LOCK = threading.Lock()
+_STREAM_OUTPUT_CLS_BY_BASE: dict[int, type] = {}
+
+
+def _get_or_create_stream_output_class(ns_object_cls: type) -> type:
+    """模块级惰性缓存 SCStreamOutput 的 NSObject 子类，避免二次启流触发 PyObjC 同名类重复注册错误。"""
+    key = id(ns_object_cls)
+    with _STREAM_OUTPUT_CLS_LOCK:
+        cached = _STREAM_OUTPUT_CLS_BY_BASE.get(key)
+        if cached is not None:
+            return cached
+
+        class _FKSSJStreamOutput(ns_object_cls):  # type: ignore[misc,valid-type]
+            def stream_didOutputSampleBuffer_ofType_(
+                self, _stream: Any, sample_buffer: Any, output_type: int
+            ) -> None:
+                session_ref = getattr(self, "session_ref", None)
+                core_media = getattr(self, "_core_media", None)
+                quartz = getattr(self, "_quartz", None)
+                if session_ref is None or core_media is None or quartz is None:
+                    return
+                try:
+                    image_buf = core_media.CMSampleBufferGetImageBuffer(sample_buffer)
+                    if image_buf is None:
+                        return
+                    quartz.CVPixelBufferLockBaseAddress(image_buf, 1)
+                    try:
+                        w = int(quartz.CVPixelBufferGetWidth(image_buf))
+                        h = int(quartz.CVPixelBufferGetHeight(image_buf))
+                        bpr = int(quartz.CVPixelBufferGetBytesPerRow(image_buf))
+                        base = quartz.CVPixelBufferGetBaseAddress(image_buf)
+                        if base is None:
+                            return
+                        raw = bytes(base[: h * bpr])
+                        bgr = decode_bgra_buffer_with_stride(
+                            raw, width=w, height=h, bytes_per_row=bpr
+                        )
+                    finally:
+                        quartz.CVPixelBufferUnlockBaseAddress(image_buf, 1)
+                    session_ref.push_stream_frame_bgr(bgr)
+                except Exception:
+                    return
+
+        _STREAM_OUTPUT_CLS_BY_BASE[key] = _FKSSJStreamOutput
+        return _FKSSJStreamOutput
+
+
 class MacOSWindowSession:
     """实现 WindowSession Protocol 的 macOS ScreenCaptureKit + AXRaise 窗口会话。"""
 
@@ -387,44 +434,21 @@ class MacOSWindowSession:
             return captured
 
     def _create_stream_output_handler(self) -> Any:
-        """延迟构造 SCStreamOutput 回调对象；仅在真实 macOS PyObjC 环境创建 NSObject 子类。"""
-        if "objc" in self._injected or self._injected:
-            # 注入伪框架环境直接返回轻量 Python 处理对象
-            return self
-        objc = self._fw("objc")
+        """延迟构造 SCStreamOutput 回调对象；复用模块级惰性缓存的 NSObject 子类并通过实例属性注入 session_ref。"""
         cocoa = self._fw("Cocoa")
+        ns_object_cls = getattr(cocoa, "NSObject", None)
+        if ns_object_cls is None:
+            # 轻量注入伪框架环境（未提供 NSObject）直接返回轻量 Python 处理对象
+            return self
+        _ = self._fw("objc")
         core_media = self._fw("CoreMedia")
         quartz = self._fw("Quartz")
-        session_ref = self
-
-        class _FKSSJStreamOutput(cocoa.NSObject):  # type: ignore[misc,valid-type]
-            def stream_didOutputSampleBuffer_ofType_(
-                self, _stream: Any, sample_buffer: Any, output_type: int
-            ) -> None:
-                try:
-                    image_buf = core_media.CMSampleBufferGetImageBuffer(sample_buffer)
-                    if image_buf is None:
-                        return
-                    quartz.CVPixelBufferLockBaseAddress(image_buf, 1)
-                    try:
-                        w = int(quartz.CVPixelBufferGetWidth(image_buf))
-                        h = int(quartz.CVPixelBufferGetHeight(image_buf))
-                        bpr = int(quartz.CVPixelBufferGetBytesPerRow(image_buf))
-                        base = quartz.CVPixelBufferGetBaseAddress(image_buf)
-                        if base is None:
-                            return
-                        raw = bytes(base[: h * bpr])
-                        bgr = decode_bgra_buffer_with_stride(
-                            raw, width=w, height=h, bytes_per_row=bpr
-                        )
-                    finally:
-                        quartz.CVPixelBufferUnlockBaseAddress(image_buf, 1)
-                    session_ref.push_stream_frame_bgr(bgr)
-                except Exception:
-                    return
-
-        _ = objc
-        return _FKSSJStreamOutput.alloc().init()
+        output_cls = _get_or_create_stream_output_class(ns_object_cls)
+        handler = output_cls.alloc().init()
+        handler.session_ref = self
+        handler._core_media = core_media
+        handler._quartz = quartz
+        return handler
 
     def start_stream(self, fps: float = 6.0) -> None:
         if fps <= 0.0:

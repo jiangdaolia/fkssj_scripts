@@ -902,6 +902,7 @@ async def test_real_execution_engine_supports_explicit_di_lazy_factory_and_permi
         sink,
         platform_ports=bundle.ports,
         platform_ports_factory=_should_not_be_called,
+        enable_background_loop=False,
     )
     assert engine_di.platform_ports is bundle.ports
     assert engine_di.resolve_platform_ports() is bundle.ports

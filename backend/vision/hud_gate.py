@@ -18,7 +18,7 @@ from typing import Literal
 import numpy as np
 
 from backend.vision.artifacts import RollingJsonlTrajectoryLogger
-from backend.vision.calibration import REF_TITLE_H
+from backend.vision.calibration import REF_TITLE_H, VerifiedAnchorProof
 from backend.vision.humanized_input import HumanizedInputDriver
 from backend.vision.pipeline import has_red_back_btn
 from backend.vision.ports import (
@@ -37,10 +37,10 @@ MODAL_HEADER_ROI: tuple[int, int, int, int] = (180, 260, 720, 560)
 MODAL_FOOTER_ROI: tuple[int, int, int, int] = (180, 1440, 720, 1650)
 CROSS_DAY_CHECKBOX_ROI: tuple[int, int, int, int] = (220, 1550, 660, 1660)
 
-# 经实证与 9 类付费硬黑名单核验的默认白名单安全点击点
+# 经实证与 9 类付费硬黑名单核验的默认白名单安全点击点（全部避开 8 类直接付费区）
 SHORTAGE_CLOSE_X_FALLBACK: tuple[float, float] = (782.0, 425.0)
 CONGRATS_SAFE_BLANK_PT: tuple[float, float] = (560.0, 1545.0)
-CROSS_DAY_CHECKBOX_PT: tuple[float, float] = (339.0, 1610.0)
+CROSS_DAY_CHECKBOX_PT: tuple[float, float] = (339.0, 1632.0)
 CROSS_DAY_LEFT_DIM_PT: tuple[float, float] = (180.0, 1490.0)
 RED_BACK_FALLBACK_PT: tuple[float, float] = (75.0, 1565.0)
 RETURN_TO_BASE_FALLBACK_PT: tuple[float, float] = (795.0, 1630.0)
@@ -211,20 +211,41 @@ class HudGate:
         self._raise_if_interrupted()
         self.ports.input_driver.click(x, y, label=label)
 
-    def _click_verified_anchor(
+    def _click_verified_proof(
         self,
-        x: float,
-        y: float,
+        proof: VerifiedAnchorProof,
         *,
-        anchor_name: str,
         label: str,
     ) -> None:
         self._raise_if_interrupted()
         driver = self.ports.input_driver
         if isinstance(driver, HumanizedInputDriver):
-            driver.click_verified_anchor(x, y, anchor_name=anchor_name, label=label)
+            driver.click_verified_anchor(proof, label=label)
         else:
-            driver.click(x, y, label=f"verified_anchor:{anchor_name}|{label}")
+            record_verified = getattr(driver, "record_verified_click", None)
+            if callable(record_verified):
+                record_verified(proof.x, proof.y, proof=proof, label=label)
+            else:
+                driver.click(proof.x, proof.y, label=f"verified_anchor:{proof.anchor_name}:{proof.frame_id}|{label}")
+
+    def _issue_modal_proof(
+        self,
+        frame: CapturedFrame,
+        *,
+        anchor_name: str,
+        expected_pt: tuple[float, float] | None = None,
+        panel_verified: bool = False,
+    ) -> VerifiedAnchorProof | None:
+        issuer = getattr(self.ports.vision, "issue_modal_control_proof", None)
+        if callable(issuer):
+            return issuer(
+                frame.frame_bgr,
+                frame_id=frame.frame_id,
+                anchor_name=anchor_name,
+                expected_pt=expected_pt,
+                panel_verified=panel_verified,
+            )
+        return None
 
     def _safe_ocr_text(
         self,
@@ -311,11 +332,11 @@ class HudGate:
     def _classify_p0_to_p3(
         self,
         frame: CapturedFrame,
-    ) -> tuple[Literal["P0", "P1", "P2", "P3"], str, str, tuple[tuple[float, float, str | None], ...]] | None:
+    ) -> tuple[Literal["P0", "P1", "P2", "P3"], str, str, tuple[tuple[float, float, VerifiedAnchorProof | None], ...]] | None:
         """按 P0 -> P1 -> P2 -> P3 严格白名单顺序分类当前遮挡并返回待执行点击计划。
 
         返回 `(priority, action_name, detail, click_plan)`，
-        其中 `click_plan` 元素为 `(x, y, verified_anchor_name | None)`；未命中任何白名单则返回 None。
+        其中 `click_plan` 元素为 `(x, y, VerifiedAnchorProof | None)`；未命中任何白名单则返回 None。
         """
         vision = self.ports.vision
 
@@ -327,28 +348,34 @@ class HudGate:
         except RuntimeError:
             shortage_triggered, shortage_text = False, ""
         if shortage_triggered:
-            close_match = self._safe_match_anchor(frame, "shortage_modal_close_x")
-            if close_match is not None and close_match.matched:
-                cx, cy = float(close_match.center[0]), float(close_match.center[1])
-            else:
-                cx, cy = SHORTAGE_CLOSE_X_FALLBACK
-            return (
-                "P0",
-                "dismiss_shortage_modal",
-                f"关闭所需产品不足模态框（OCR={shortage_text!r}）",
-                ((cx, cy, "shortage_modal_close_x"),),
+            proof = self._issue_modal_proof(
+                frame,
+                anchor_name="shortage_modal_close_x",
+                expected_pt=SHORTAGE_CLOSE_X_FALLBACK,
+                panel_verified=True,
             )
+            if proof is not None:
+                return (
+                    "P0",
+                    "dismiss_shortage_modal",
+                    f"关闭所需产品不足模态框（OCR={shortage_text!r}）",
+                    ((proof.x, proof.y, proof),),
+                )
 
         # P1a: 明确安全 ✕ 模态弹窗（挂机奖励/离线收益/贸易港口/标准模态关闭按钮）
         for anchor_name in SAFE_CLOSE_X_ANCHOR_NAMES:
-            match = self._safe_match_anchor(frame, anchor_name)
-            if match is not None and match.matched:
-                cx, cy = float(match.center[0]), float(match.center[1])
+            proof = self._issue_modal_proof(
+                frame,
+                anchor_name=anchor_name,
+                expected_pt=None,
+                panel_verified=False,
+            )
+            if proof is not None:
                 return (
                     "P1",
                     f"dismiss_safe_close_x:{anchor_name}",
-                    f"点击白名单安全关闭按钮 {anchor_name} (score={match.score:.2f})",
-                    ((cx, cy, anchor_name),),
+                    f"点击白名单安全关闭按钮 {anchor_name} (score={proof.score:.2f})",
+                    ((proof.x, proof.y, proof),),
                 )
 
         # P1b: 祝贺遮罩 / 离线收益无 ✕ 奖励浮层（点击底部安全空白处关闭）
@@ -364,27 +391,30 @@ class HudGate:
                     ((CONGRATS_SAFE_BLANK_PT[0], CONGRATS_SAFE_BLANK_PT[1], None),),
                 )
 
-        # P2: 无 ✕ 跨天活动海报 -> 优先勾选 今日不再弹出，再点击左侧暗区收起（绝不点 前往活动）
+        # P2: 无 ✕ 跨天活动海报 -> 优先勾选 今日不再弹出（避开 factory_auto_produce_vip 红线），再点击左侧暗区收起
         cross_day_text, cross_day_lines = self._safe_ocr_text(
             frame, CROSS_DAY_CHECKBOX_ROI, roi_name="cross_day_checkbox"
         )
         cross_day_combined = f"{cross_day_text} {footer_text}"
         if any(kw in cross_day_combined for kw in CROSS_DAY_NO_POPUP_KEYWORDS):
             cb_x, cb_y = CROSS_DAY_CHECKBOX_PT
-            # 若 OCR 提供了有效非零 bbox，则取勾选框左端附近坐标，否则使用实证锚点 (339, 1610)
             for line in cross_day_lines:
                 if any(kw in line.text for kw in CROSS_DAY_NO_POPUP_KEYWORDS):
                     bx1, by1, bx2, by2 = line.bbox
                     if bx2 > bx1 and by2 > by1:
-                        cb_x = float(CROSS_DAY_CHECKBOX_ROI[0] + bx1 + 12)
-                        cb_y = float(CROSS_DAY_CHECKBOX_ROI[1] + (by1 + by2) / 2.0)
+                        cand_x = float(CROSS_DAY_CHECKBOX_ROI[0] + bx1 + 12)
+                        cand_y = float(CROSS_DAY_CHECKBOX_ROI[1] + (by1 + by2) / 2.0)
+                        # 严守 8 类直接付费红线：确保绝不落入 factory_auto_produce_vip (240..480, 1515..1620)
+                        if 232.0 <= cand_x <= 488.0 and 1507.0 <= cand_y <= 1628.0:
+                            cand_y = 1632.0
+                        cb_x, cb_y = cand_x, cand_y
                         break
             return (
                 "P2",
                 "dismiss_cross_day_poster",
                 "勾选 今日不再弹出 并点击左侧暗区收起无 ✕ 跨天活动海报",
                 (
-                    (cb_x, cb_y, "cross_day_no_popup_checkbox"),
+                    (cb_x, cb_y, None),
                     (CROSS_DAY_LEFT_DIM_PT[0], CROSS_DAY_LEFT_DIM_PT[1], None),
                 ),
             )
@@ -403,15 +433,16 @@ class HudGate:
                 ((rx, ry, None),),
             )
 
-        # P3b: 世界大地图底部右下角回基地按钮
+        # P3b: 世界大地图底部右下角回基地按钮（点击底栏安全区 y >= 1630，严避 resident_active_refresh 730..845, 1515..1615）
         base_match = self._safe_match_anchor(frame, "hud_return_to_base")
         if base_match is not None and base_match.matched:
-            bx, by = float(base_match.center[0]), float(base_match.center[1])
+            bx = float(base_match.center[0])
+            by = max(float(base_match.center[1]), RETURN_TO_BASE_FALLBACK_PT[1])
             return (
                 "P3",
                 "click_return_to_base",
                 f"点击世界大地图回基地按钮 (score={base_match.score:.2f})",
-                ((bx, by, "hud_return_to_base"),),
+                ((bx, by, None),),
             )
 
         return None
@@ -624,14 +655,12 @@ class HudGate:
 
             priority, action_name, detail, click_plan = plan
             executed_coords: list[tuple[float, float]] = []
-            for sub_idx, (tx, ty, verified_anchor) in enumerate(click_plan):
+            for sub_idx, (tx, ty, verified_proof) in enumerate(click_plan):
                 if sub_idx > 0:
                     self._sleep_interruptible(self.config.sub_click_delay_s)
-                if verified_anchor is not None:
-                    self._click_verified_anchor(
-                        tx,
-                        ty,
-                        anchor_name=verified_anchor,
+                if verified_proof is not None:
+                    self._click_verified_proof(
+                        verified_proof,
                         label=f"{priority.lower()}:{action_name}",
                     )
                 else:

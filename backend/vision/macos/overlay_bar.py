@@ -93,6 +93,54 @@ class _HeadlessOverlayPanelDriver:
         self.last_render = (text, button_title, color_hex)
 
 
+_OVERLAY_TARGET_CLS_LOCK = threading.Lock()
+_OVERLAY_TARGET_CLS_BY_BASE: dict[int, type] = {}
+
+
+def _parse_hex_color(color_hex: str) -> tuple[float, float, float]:
+    """将 #RRGGBB 颜色字符串解析为归一化 (r, g, b) 浮点三元组。"""
+    raw = str(color_hex or "").strip().lstrip("#")
+    if len(raw) == 3:
+        raw = "".join(ch * 2 for ch in raw)
+    if len(raw) != 6:
+        return (100.0 / 255.0, 116.0 / 255.0, 139.0 / 255.0)
+    try:
+        r = int(raw[0:2], 16) / 255.0
+        g = int(raw[2:4], 16) / 255.0
+        b = int(raw[4:6], 16) / 255.0
+        return (r, g, b)
+    except ValueError:
+        return (100.0 / 255.0, 116.0 / 255.0, 139.0 / 255.0)
+
+
+def _get_or_create_overlay_button_target_class(ns_object_cls: type) -> type:
+    """模块级惰性缓存悬浮条按钮事件代理 NSObject 子类，防止 PyObjC 同名类重复注册。"""
+    key = id(ns_object_cls)
+    with _OVERLAY_TARGET_CLS_LOCK:
+        cached = _OVERLAY_TARGET_CLS_BY_BASE.get(key)
+        if cached is not None:
+            return cached
+
+        class _FKSSJOverlayButtonTarget(ns_object_cls):  # type: ignore[misc,valid-type]
+            def onToggleClicked_(self, _sender: Any) -> None:
+                cb = getattr(self, "_on_button_click", None)
+                if callable(cb):
+                    cb()
+
+        _OVERLAY_TARGET_CLS_BY_BASE[key] = _FKSSJOverlayButtonTarget
+        return _FKSSJOverlayButtonTarget
+
+
+class _LightweightOverlayButtonTarget:
+    """无 Cocoa.NSObject 注入时的轻量按钮事件代理。"""
+
+    def __init__(self, on_button_click: Callable[[], None]) -> None:
+        self._on_button_click = on_button_click
+
+    def onToggleClicked_(self, _sender: Any) -> None:
+        self._on_button_click()
+
+
 class _AppKitOverlayPanelDriver:
     """延迟加载的 AppKit 非激活 NSPanel 驱动（绝不抢占游戏焦点）。"""
 
@@ -105,11 +153,52 @@ class _AppKitOverlayPanelDriver:
         self._on_button_click = on_button_click
         self._injected: dict[str, Any] = dict(frameworks) if frameworks is not None else {}
         self._panel: Any = None
+        self._dot_view: Any = None
         self._label_field: Any = None
         self._toggle_btn: Any = None
         self._target: Any = None
         self._appkit: Any = None
         self._unavailable: bool = False
+        self._panel_width: float = 447.0
+        self._panel_height: float = DEFAULT_OVERLAY_HEIGHT_PT
+
+    def _create_button_target(self) -> Any:
+        cocoa = self._injected.get("Cocoa")
+        if cocoa is None and not self._injected:
+            try:
+                cocoa = load_macos_framework("Cocoa")
+            except Exception:
+                cocoa = None
+        ns_object_cls = getattr(cocoa, "NSObject", None) if cocoa is not None else None
+        if ns_object_cls is not None:
+            target_cls = _get_or_create_overlay_button_target_class(ns_object_cls)
+            target = target_cls.alloc().init()
+            target._on_button_click = self._on_button_click
+            return target
+        return _LightweightOverlayButtonTarget(self._on_button_click)
+
+    def _layout_subviews(self, width: float, height: float) -> None:
+        if self._appkit is None:
+            return
+        w = max(160.0, float(width))
+        h = max(18.0, float(height))
+        dot_size = 10.0
+        dot_y = max(2.0, (h - dot_size) / 2.0)
+        btn_w = 56.0
+        btn_h = max(18.0, min(22.0, h - 4.0))
+        btn_y = max(2.0, (h - btn_h) / 2.0)
+        btn_x = max(28.0, w - btn_w - 8.0)
+        label_x = 26.0
+        label_w = max(60.0, btn_x - label_x - 8.0)
+        label_h = max(16.0, min(20.0, h - 4.0))
+        label_y = max(2.0, (h - label_h) / 2.0)
+
+        if self._dot_view is not None and hasattr(self._dot_view, "setFrame_"):
+            self._dot_view.setFrame_(self._appkit.NSMakeRect(10.0, dot_y, dot_size, dot_size))
+        if self._label_field is not None and hasattr(self._label_field, "setFrame_"):
+            self._label_field.setFrame_(self._appkit.NSMakeRect(label_x, label_y, label_w, label_h))
+        if self._toggle_btn is not None and hasattr(self._toggle_btn, "setFrame_"):
+            self._toggle_btn.setFrame_(self._appkit.NSMakeRect(btn_x, btn_y, btn_w, btn_h))
 
     def _ensure_panel(self) -> bool:
         if self._panel is not None:
@@ -126,7 +215,7 @@ class _AppKitOverlayPanelDriver:
             mask = int(getattr(appkit, "NSWindowStyleMaskBorderless", 0)) | int(
                 getattr(appkit, "NSWindowStyleMaskNonactivatingPanel", 1 << 7)
             )
-            rect = appkit.NSMakeRect(0.0, 0.0, 447.0, DEFAULT_OVERLAY_HEIGHT_PT)
+            rect = appkit.NSMakeRect(0.0, 0.0, self._panel_width, self._panel_height)
             panel = appkit.NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
                 rect,
                 mask,
@@ -142,7 +231,55 @@ class _AppKitOverlayPanelDriver:
                     getattr(appkit, "NSWindowCollectionBehaviorCanJoinAllSpaces", 1 << 0)
                 ) | int(getattr(appkit, "NSWindowCollectionBehaviorFullScreenAuxiliary", 1 << 8))
                 panel.setCollectionBehavior_(behavior)
+
+            content_view = panel.contentView() if hasattr(panel, "contentView") else None
+            if content_view is not None:
+                # 1. 状态色点视图
+                if hasattr(appkit, "NSView"):
+                    dot = appkit.NSView.alloc().initWithFrame_(
+                        appkit.NSMakeRect(10.0, 9.0, 10.0, 10.0)
+                    )
+                    if hasattr(dot, "setWantsLayer_"):
+                        dot.setWantsLayer_(True)
+                    layer = dot.layer() if hasattr(dot, "layer") else None
+                    if layer is not None and hasattr(layer, "setCornerRadius_"):
+                        layer.setCornerRadius_(5.0)
+                    content_view.addSubview_(dot)
+                    self._dot_view = dot
+
+                # 2. 状态文案标签（只读无边框）
+                if hasattr(appkit, "NSTextField"):
+                    label = appkit.NSTextField.alloc().initWithFrame_(
+                        appkit.NSMakeRect(26.0, 4.0, 340.0, 20.0)
+                    )
+                    if hasattr(label, "setEditable_"):
+                        label.setEditable_(False)
+                    if hasattr(label, "setBezeled_"):
+                        label.setBezeled_(False)
+                    if hasattr(label, "setDrawsBackground_"):
+                        label.setDrawsBackground_(False)
+                    if hasattr(label, "setSelectable_"):
+                        label.setSelectable_(False)
+                    content_view.addSubview_(label)
+                    self._label_field = label
+
+                # 3. 一键「暂停 / 继续」NSButton 并接线 target/action -> _on_button_click
+                if hasattr(appkit, "NSButton"):
+                    btn = appkit.NSButton.alloc().initWithFrame_(
+                        appkit.NSMakeRect(383.0, 3.0, 56.0, 22.0)
+                    )
+                    if hasattr(btn, "setBezelStyle_"):
+                        btn.setBezelStyle_(getattr(appkit, "NSBezelStyleRounded", 1))
+                    btn.setTitle_("暂停")
+                    target = self._create_button_target()
+                    btn.setTarget_(target)
+                    btn.setAction_("onToggleClicked:")
+                    content_view.addSubview_(btn)
+                    self._target = target
+                    self._toggle_btn = btn
+
             self._panel = panel
+            self._layout_subviews(self._panel_width, self._panel_height)
             return True
         except Exception:
             self._unavailable = True
@@ -167,17 +304,40 @@ class _AppKitOverlayPanelDriver:
         except Exception:
             pass
         ax, ay, aw, ah = quartz_rect_to_appkit_rect(quartz_rect, screen_height_pt=screen_h)
+        self._panel_width = aw
+        self._panel_height = ah
         ns_rect = self._appkit.NSMakeRect(ax, ay, aw, ah)
         self._panel.setFrame_display_(ns_rect, True)
+        self._layout_subviews(aw, ah)
 
     def render(self, *, text: str, button_title: str, color_hex: str) -> None:
-        _ = (button_title, color_hex)
         if not self._ensure_panel() or self._panel is None:
             return
         try:
             self._panel.setTitle_(text)
         except Exception:
             pass
+        if self._label_field is not None:
+            try:
+                self._label_field.setStringValue_(text)
+            except Exception:
+                pass
+        if self._toggle_btn is not None:
+            try:
+                self._toggle_btn.setTitle_(button_title)
+            except Exception:
+                pass
+        if self._dot_view is not None and self._appkit is not None:
+            try:
+                r, g, b = _parse_hex_color(color_hex)
+                ns_color_cls = getattr(self._appkit, "NSColor", None)
+                layer = self._dot_view.layer() if hasattr(self._dot_view, "layer") else None
+                if ns_color_cls is not None and layer is not None:
+                    color = ns_color_cls.colorWithCalibratedRed_green_blue_alpha_(r, g, b, 1.0)
+                    cg_color = color.CGColor() if hasattr(color, "CGColor") else color
+                    layer.setBackgroundColor_(cg_color)
+            except Exception:
+                pass
 
 
 class MacOSOverlayBar:

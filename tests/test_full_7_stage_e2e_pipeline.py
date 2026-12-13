@@ -95,10 +95,16 @@ async def test_full_7_stage_offline_deterministic_cycle_and_zero_forbidden_click
     tpl_store = VisionTemplateStore()
     f_hud = _make_clean_hud_with_floater(tpl_store)
     f_trade_port = _make_trade_port_frame_b1_missing_1(tpl_store)
+    f_factory = np.full((REF_WIN_H, REF_WIN_W, 3), (72, 66, 60), dtype=np.uint8)
+    _paste_anchor(f_factory, tpl_store, "red_back_btn")
+    f_hangup = np.full((REF_WIN_H, REF_WIN_W, 3), (52, 48, 56), dtype=np.uint8)
+    _paste_anchor(f_hangup, tpl_store, "hangup_close_x")
 
-    # 动态状态驱动当前截帧：进入贸易港口时返回货轮帧，其余返回带锚点干净 HUD/通用帧
+    # 动态状态驱动当前截帧：进入贸易港口/工厂面板/挂机弹窗时返回对应子面板帧，其余返回干净 HUD
     state = {
         "in_trade": False,
+        "in_factory": False,
+        "in_hangup": False,
         "stage1_fac_step": 0,
         "stage4_fac_step": 0,
         "trade_crate_loaded_in_s5": False,
@@ -125,6 +131,22 @@ async def test_full_7_stage_offline_deterministic_cycle_and_zero_forbidden_click
                 geometry=base.geometry,
                 sidebar_expanded=False,
             )
+        if state["in_factory"]:
+            return type(base)(
+                frame_bgr=f_factory,
+                timestamp_s=base.timestamp_s,
+                frame_id="factory_panel",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+        if state["in_hangup"]:
+            return type(base)(
+                frame_bgr=f_hangup,
+                timestamp_s=base.timestamp_s,
+                frame_id="hangup_modal",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
         return base
 
     bundle.window.capture_frame = _dynamic_capture  # type: ignore[method-assign]
@@ -137,6 +159,14 @@ async def test_full_7_stage_offline_deterministic_cycle_and_zero_forbidden_click
             state["in_trade"] = True
         elif "trade:close_port" in label:
             state["in_trade"] = False
+        elif "open_start_factory" in label:
+            state["in_factory"] = True
+        elif "close_factory_panel" in label:
+            state["in_factory"] = False
+        elif "idle_chest:open_modal" in label:
+            state["in_hangup"] = True
+        elif "idle_chest:close_modal" in label:
+            state["in_hangup"] = False
         elif "stage1:factory_next_arrow" in label:
             state["stage1_fac_step"] += 1
         elif "stage4:factory_next_arrow" in label:

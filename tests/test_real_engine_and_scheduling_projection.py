@@ -607,6 +607,14 @@ async def test_real_execution_engine_explicit_capabilities_cross_engine_rebind_z
         mock_seed=20261228,
         enable_mock_background_loop=False,
     )
+    from backend.vision.testing import build_offline_platform_ports
+
+    app.state.engines["wechat_vision"] = RealExecutionEngine(
+        app.state.sink,
+        clock=lambda: clock_now[0],
+        platform_ports=build_offline_platform_ports(frames=[]).ports,
+        enable_background_loop=False,
+    )
 
     async with app.router.lifespan_context(app):
         real_engine = app.state.engines["wechat_vision"]
@@ -944,6 +952,13 @@ async def test_dynamic_module_handlers_respect_explicit_unimplemented_and_http_p
     app_store_only = create_app(
         db_path=tmp_path / "store_only" / "console.db",
         enable_mock_background_loop=False,
+    )
+    from backend.vision.testing import build_offline_platform_ports
+
+    app_store_only.state.engines["wechat_vision"] = RealExecutionEngine(
+        app_store_only.state.sink,
+        platform_ports=build_offline_platform_ports(frames=[]).ports,
+        enable_background_loop=False,
     )
     async with app_store_only.router.lifespan_context(app_store_only):
         real_eng = app_store_only.state.engines["wechat_vision"]

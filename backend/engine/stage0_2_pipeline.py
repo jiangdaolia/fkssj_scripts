@@ -353,34 +353,51 @@ class Stage0To2Pipeline:
         self.ports.input_driver.click(x, y, safe_radius_px=safe_radius_px, label=label)
         self._sleep(self.post_click_settle_s if settle_s is None else settle_s)
 
-    def _click_verified_anchor(
+    def _click_verified_modal_control(
         self,
-        x: float,
-        y: float,
+        frame: CapturedFrame,
         *,
         anchor_name: str,
+        expected_pt: tuple[float, float] | None,
+        panel_verified: bool,
         label: str,
         safe_radius_px: float | None = None,
         settle_s: float | None = None,
-    ) -> None:
+    ) -> bool:
+        """基于当前实时帧签发不可伪造的 VerifiedAnchorProof 后再点击覆盖右侧商城列的合法模态/面板控件。"""
         self._raise_if_interrupted()
+        issuer = getattr(self.ports.vision, "issue_modal_control_proof", None)
+        if not callable(issuer):
+            return False
+        proof = issuer(
+            frame.frame_bgr,
+            frame_id=frame.frame_id,
+            anchor_name=anchor_name,
+            expected_pt=expected_pt,
+            panel_verified=panel_verified,
+        )
+        if proof is None:
+            return False
         driver = self.ports.input_driver
         if isinstance(driver, HumanizedInputDriver):
             driver.click_verified_anchor(
-                x,
-                y,
-                anchor_name=anchor_name,
+                proof,
                 safe_radius_px=safe_radius_px,
                 label=label,
             )
         else:
-            driver.click(
-                x,
-                y,
-                safe_radius_px=safe_radius_px,
-                label=f"verified_anchor:{anchor_name}|{label}",
-            )
+            record_verified = getattr(driver, "record_verified_click", None)
+            if callable(record_verified):
+                record_verified(proof.x, proof.y, proof=proof, label=label)
+            else:
+                driver.click(
+                    proof.x,
+                    proof.y,
+                    safe_radius_px=safe_radius_px,
+                    label=f"verified_anchor:{proof.anchor_name}:{proof.frame_id}|{label}",
+                )
         self._sleep(self.post_click_settle_s if settle_s is None else settle_s)
+        return True
 
     def _capture(self) -> CapturedFrame:
         self._raise_if_interrupted()
@@ -413,24 +430,14 @@ class Stage0To2Pipeline:
             triggered = False
         if not triggered:
             return False
-        try:
-            close_match = self.ports.vision.match_ui_anchor(
-                frame.frame_bgr, "shortage_modal_close_x"
-            )
-            if close_match.matched:
-                cx, cy = float(close_match.center[0]), float(close_match.center[1])
-            else:
-                cx, cy = (782.0, 425.0)
-        except KeyError:
-            cx, cy = (782.0, 425.0)
-        self._click_verified_anchor(
-            cx,
-            cy,
+        return self._click_verified_modal_control(
+            frame,
             anchor_name="shortage_modal_close_x",
+            expected_pt=(782.0, 425.0),
+            panel_verified=True,
             label="stage_shortage_modal_close",
             safe_radius_px=4.0,
         )
-        return True
 
     # ------------------------------------------------------------------
     # Stage 0: Entry Gate, Top-Bar Observation & Daily Fixed-Reduction Calibration
@@ -444,12 +451,16 @@ class Stage0To2Pipeline:
     ) -> Stage0Result:
         """执行阶段 0：窗口置顶 + 干净 HUD 门禁 + 顶栏读取 + 每日一次固定减时校准与台账复用。"""
         self._raise_if_interrupted()
-        geom = self.ports.window.locate_window()
-        window_raised = self.ports.window.raise_window(geom)
-
         if skip_hud_gate:
+            # run_guarded_cycle 已在干净 HUD 门禁之前完成窗口置顶
+            window_raised = bool(getattr(self.safety, "last_window_raised", False))
+            if not window_raised:
+                geom = self.ports.window.locate_window()
+                window_raised = self.ports.window.raise_window(geom)
             passed, breaker = True, None
         else:
+            geom = self.ports.window.locate_window()
+            window_raised = self.ports.window.raise_window(geom)
             passed, breaker = await self.safety.resolve_connectivity_and_hud(
                 desired_config=desired_config,
                 stage="stage0_hud_gate",
@@ -612,7 +623,13 @@ class Stage0To2Pipeline:
     # Stage 1: Camera Reset, Farm Harvest, Dynamic < / > Factory Loop & Collector
     # ------------------------------------------------------------------
 
-    def _step_factory_ring(self, direction: str = "next") -> None:
+    def _step_factory_ring(
+        self,
+        direction: str = "next",
+        *,
+        frame: CapturedFrame,
+        panel_verified: bool = True,
+    ) -> bool:
         if direction == "prev":
             self._click(
                 FACTORY_PREV_ARROW_PT[0],
@@ -620,11 +637,12 @@ class Stage0To2Pipeline:
                 label="stage1:factory_prev_arrow",
                 safe_radius_px=6.0,
             )
-            return
-        self._click_verified_anchor(
-            FACTORY_NEXT_ARROW_PT[0],
-            FACTORY_NEXT_ARROW_PT[1],
+            return True
+        return self._click_verified_modal_control(
+            frame,
             anchor_name="factory_next_arrow",
+            expected_pt=FACTORY_NEXT_ARROW_PT,
+            panel_verified=panel_verified,
             label="stage1:factory_next_arrow",
             safe_radius_px=6.0,
         )
@@ -756,7 +774,12 @@ class Stage0To2Pipeline:
                 degraded_names.append(bad_label)
                 if start_official is None and step_idx == 0:
                     break
-                self._step_factory_ring(loop_direction)
+                if not self._step_factory_ring(
+                    loop_direction,
+                    frame=frame,
+                    panel_verified=True,
+                ):
+                    break
                 continue
 
             if start_official is None:
@@ -774,7 +797,8 @@ class Stage0To2Pipeline:
 
             if self.safety.degradation.is_building_degraded(official_name):
                 degraded_names.append(official_name)
-                self._step_factory_ring(loop_direction)
+                if not self._step_factory_ring(loop_direction, frame=frame, panel_verified=True):
+                    break
                 continue
 
             policy = self.projection.factory.get_building(official_name)
@@ -787,14 +811,14 @@ class Stage0To2Pipeline:
             claim_lines = self._ocr(frame, FACTORY_CLAIMABLE_ROI, roi_name="factory_claimable")
             claim_text = "".join(line.text for line in claim_lines)
             if collect_allowed and ("可领取" in claim_text or "领取" in claim_text):
-                self._click_verified_anchor(
-                    FACTORY_CLAIMABLE_PT[0],
-                    FACTORY_CLAIMABLE_PT[1],
+                claimed_finished = self._click_verified_modal_control(
+                    frame,
                     anchor_name="factory_claimable",
+                    expected_pt=FACTORY_CLAIMABLE_PT,
+                    panel_verified=True,
                     label=f"stage1:claim_factory:{official_name}",
                     safe_radius_px=4.0,
                 )
-                claimed_finished = True
 
             # 2. 直读无付费弹窗详情卡库存 OCR 与 6 槽在产队列
             detail_lines = self._ocr(frame, FACTORY_DETAIL_ROI, roi_name="factory_detail")
@@ -837,7 +861,8 @@ class Stage0To2Pipeline:
                 observed_instant_items=tuple(bldg_observed_instant),
             )
 
-            self._step_factory_ring(loop_direction)
+            if not self._step_factory_ring(loop_direction, frame=frame, panel_verified=True):
+                break
 
         self._click(RED_BACK_PT[0], RED_BACK_PT[1], label="stage1:close_factory_panel")
 
@@ -1194,10 +1219,11 @@ class Stage0To2Pipeline:
                 ship_departed=(missing_initial > 0 and remaining_missing == 0),
             )
 
-        self._click_verified_anchor(
-            TRADE_CLOSE_X_PT[0],
-            TRADE_CLOSE_X_PT[1],
+        self._click_verified_modal_control(
+            port_frame,
             anchor_name="trade_close_x",
+            expected_pt=TRADE_CLOSE_X_PT,
+            panel_verified=True,
             label="stage2:trade:close_port",
             safe_radius_px=4.0,
         )
@@ -1273,10 +1299,11 @@ class Stage0To2Pipeline:
         has_recommended = (green_pixel_ratio(badge_roi) > 0.10) or ("推荐" in badge_ocr)
 
         if not has_recommended and gr.require_recommended_city:
-            self._click_verified_anchor(
-                ALLIANCE_CITIES_CLOSE_X_PT[0],
-                ALLIANCE_CITIES_CLOSE_X_PT[1],
+            self._click_verified_modal_control(
+                cities_frame,
                 anchor_name="modal_close_x",
+                expected_pt=ALLIANCE_CITIES_CLOSE_X_PT,
+                panel_verified=True,
                 label="stage2:guild:close_cities_no_rec",
                 safe_radius_px=4.0,
             )
@@ -1339,10 +1366,11 @@ class Stage0To2Pipeline:
         if any(
             s.need is not None and s.need > gr.slot_quantity_limit for s in slots
         ):
-            self._click_verified_anchor(
-                ALLIANCE_CITIES_CLOSE_X_PT[0],
-                ALLIANCE_CITIES_CLOSE_X_PT[1],
+            self._click_verified_modal_control(
+                recruit_frame,
                 anchor_name="modal_close_x",
+                expected_pt=ALLIANCE_CITIES_CLOSE_X_PT,
+                panel_verified=True,
                 label="stage2:guild:close_slot_breaker",
                 safe_radius_px=4.0,
             )
@@ -1416,10 +1444,11 @@ class Stage0To2Pipeline:
                     else:
                         shortage_blocked_by_aid = True
 
-        self._click_verified_anchor(
-            ALLIANCE_CITIES_CLOSE_X_PT[0],
-            ALLIANCE_CITIES_CLOSE_X_PT[1],
+        self._click_verified_modal_control(
+            recruit_frame,
             anchor_name="modal_close_x",
+            expected_pt=ALLIANCE_CITIES_CLOSE_X_PT,
+            panel_verified=True,
             label="stage2:guild:close_recruit",
             safe_radius_px=4.0,
         )

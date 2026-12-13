@@ -41,7 +41,11 @@ from backend.engine.pipeline_types import (
     TrialDungeonsResult,
 )
 from backend.engine.protocol import EngineSink
-from backend.engine.safety_runtime import GuardedCycleOutcome, SafetyRuntime
+from backend.engine.safety_runtime import (
+    CircuitBreakerTrippedError,
+    GuardedCycleOutcome,
+    SafetyRuntime,
+)
 from backend.engine.scheduling_projector import (
     CANONICAL_CROP_ORDER,
     DEFAULT_CROP_YIELD_PER_PLOT,
@@ -63,6 +67,7 @@ from backend.engine.stage0_2_pipeline import (
     DEFAULT_FACTORY_QUEUE_CAPACITY,
     FACTORY_CLAIMABLE_PT,
     FACTORY_CLAIMABLE_ROI,
+    FACTORY_DETAIL_ROI,
     FACTORY_NEXT_ARROW_PT,
     FACTORY_PREV_ARROW_PT,
     FACTORY_SLOT1_COUNTDOWN_ROI,
@@ -408,34 +413,51 @@ class Stage3To6Pipeline:
         self.ports.input_driver.click(x, y, safe_radius_px=safe_radius_px, label=label)
         self._sleep(self.post_click_settle_s if settle_s is None else settle_s)
 
-    def _click_verified_anchor(
+    def _click_verified_modal_control(
         self,
-        x: float,
-        y: float,
+        frame: CapturedFrame,
         *,
         anchor_name: str,
+        expected_pt: tuple[float, float] | None,
+        panel_verified: bool,
         label: str,
         safe_radius_px: float | None = None,
         settle_s: float | None = None,
-    ) -> None:
+    ) -> bool:
+        """基于当前实时帧签发不可伪造的 VerifiedAnchorProof 后再点击覆盖右侧商城列的合法模态/面板控件。"""
         self._raise_if_interrupted()
+        issuer = getattr(self.ports.vision, "issue_modal_control_proof", None)
+        if not callable(issuer):
+            return False
+        proof = issuer(
+            frame.frame_bgr,
+            frame_id=frame.frame_id,
+            anchor_name=anchor_name,
+            expected_pt=expected_pt,
+            panel_verified=panel_verified,
+        )
+        if proof is None:
+            return False
         driver = self.ports.input_driver
         if isinstance(driver, HumanizedInputDriver):
             driver.click_verified_anchor(
-                x,
-                y,
-                anchor_name=anchor_name,
+                proof,
                 safe_radius_px=safe_radius_px,
                 label=label,
             )
         else:
-            driver.click(
-                x,
-                y,
-                safe_radius_px=safe_radius_px,
-                label=f"verified_anchor:{anchor_name}|{label}",
-            )
+            record_verified = getattr(driver, "record_verified_click", None)
+            if callable(record_verified):
+                record_verified(proof.x, proof.y, proof=proof, label=label)
+            else:
+                driver.click(
+                    proof.x,
+                    proof.y,
+                    safe_radius_px=safe_radius_px,
+                    label=f"verified_anchor:{proof.anchor_name}:{proof.frame_id}|{label}",
+                )
         self._sleep(self.post_click_settle_s if settle_s is None else settle_s)
+        return True
 
     def _pause_instant_craft(self) -> None:
         driver = self.ports.input_driver
@@ -474,24 +496,14 @@ class Stage3To6Pipeline:
             triggered = False
         if not triggered:
             return False
-        try:
-            close_match = self.ports.vision.match_ui_anchor(
-                frame.frame_bgr, "shortage_modal_close_x"
-            )
-            if close_match.matched:
-                cx, cy = float(close_match.center[0]), float(close_match.center[1])
-            else:
-                cx, cy = (782.0, 425.0)
-        except KeyError:
-            cx, cy = (782.0, 425.0)
-        self._click_verified_anchor(
-            cx,
-            cy,
+        return self._click_verified_modal_control(
+            frame,
             anchor_name="shortage_modal_close_x",
+            expected_pt=(782.0, 425.0),
+            panel_verified=True,
             label="stage3_6_shortage_modal_close",
             safe_radius_px=4.0,
         )
-        return True
 
     # ------------------------------------------------------------------
     # Stage 3: Basic Raw Material Auto-Gather (拾荒 / 钓鱼 / 潜水)
@@ -714,10 +726,37 @@ class Stage3To6Pipeline:
                 settle_s=exit_settle_s,
             )
             hud_ok = True
+            breaker = None
             if verify_hud_on_return:
-                hud_ok, _breaker = await self.safety.resolve_connectivity_and_hud(
+                hud_ok, breaker = await self.safety.resolve_connectivity_and_hud(
                     desired_config=desired_config,
                     stage=f"stage3_return_{cfg_key}",
+                )
+            if not hud_ok:
+                scenes_entered.append(scene)
+                scene_runs.append(
+                    GatherSceneRun(
+                        scene=scene,
+                        config_key=cfg_key,
+                        materials=mats,
+                        triggered=True,
+                        entered=True,
+                        auto_enabled=auto_enabled,
+                        stop_reason=stop_reason,
+                        polls_executed=polls_executed,
+                        gained=scene_gained,
+                        hud_gate_passed_on_return=False,
+                    )
+                )
+                return Stage3Result(
+                    material_statuses=statuses,
+                    scene_runs=tuple(scene_runs),
+                    scenes_entered=tuple(scenes_entered),
+                    gained_materials=total_gained,
+                    updated_stock=updated_stock,
+                    all_full_skipped=False,
+                    hud_gate_passed=False,
+                    circuit_breaker=breaker,
                 )
 
             # 同步更新内存库存与水位快照
@@ -774,7 +813,14 @@ class Stage3To6Pipeline:
     # Stage 4: Farm Replant (demand / custom / automatic) & Factory Pass 2
     # ------------------------------------------------------------------
 
-    def _step_factory_ring(self, direction: str = "next", *, stage_prefix: str = "stage4") -> None:
+    def _step_factory_ring(
+        self,
+        direction: str = "next",
+        *,
+        frame: CapturedFrame,
+        panel_verified: bool = True,
+        stage_prefix: str = "stage4",
+    ) -> bool:
         if direction == "prev":
             self._click(
                 FACTORY_PREV_ARROW_PT[0],
@@ -782,11 +828,12 @@ class Stage3To6Pipeline:
                 label=f"{stage_prefix}:factory_prev_arrow",
                 safe_radius_px=6.0,
             )
-            return
-        self._click_verified_anchor(
-            FACTORY_NEXT_ARROW_PT[0],
-            FACTORY_NEXT_ARROW_PT[1],
+            return True
+        return self._click_verified_modal_control(
+            frame,
             anchor_name="factory_next_arrow",
+            expected_pt=FACTORY_NEXT_ARROW_PT,
+            panel_verified=panel_verified,
             label=f"{stage_prefix}:factory_next_arrow",
             safe_radius_px=6.0,
         )
@@ -1122,6 +1169,40 @@ class Stage3To6Pipeline:
 
         return candidates
 
+    def _check_recipe_detail_precondition(
+        self,
+        frame: CapturedFrame,
+    ) -> Literal["ok", "stock_cap", "shortage"]:
+        """排产前详情卡实时 OCR 双重准入校验（ADR-0001）：
+        1. 库存上限准入：`库存: X/Y` 且 X >= Y -> 立即返回 stock_cap，绝不盲点生产；
+        2. 原料充足准入：任一材料 `<拥有>/<需求>` 满足 拥有 < 需求 -> 立即返回 shortage，绝不盲点生产触发缺货钻石弹窗。
+        """
+        detail_lines = self._ocr(frame, FACTORY_DETAIL_ROI, roi_name="factory_recipe_detail")
+        if not detail_lines:
+            detail_lines = self._ocr(frame, FACTORY_DETAIL_ROI, roi_name="factory_detail")
+        if not detail_lines:
+            return "ok"
+
+        for line in detail_lines:
+            txt = line.text.strip()
+            if not txt:
+                continue
+            stock_m = re.search(r"库存\s*[:：]?\s*(\d+)\s*/\s*(\d+)", txt)
+            if stock_m:
+                cur_qty = int(stock_m.group(1))
+                cap_qty = int(stock_m.group(2))
+                if cap_qty > 0 and cur_qty >= cap_qty:
+                    return "stock_cap"
+                continue
+            if "已达上限" in txt:
+                return "stock_cap"
+            frac = parse_fraction(txt)
+            if frac is not None:
+                owned, need = frac
+                if need > 0 and owned < need:
+                    return "shortage"
+        return "ok"
+
     def _try_click_produce_once(
         self,
         *,
@@ -1130,7 +1211,7 @@ class Stage3To6Pipeline:
         slot_fallback_idx: int,
         is_instant_mode: bool,
     ) -> tuple[Literal["crafted_instant", "queued_long", "queue_full", "stock_cap", "shortage"], bool]:
-        """执行单次安全点击生产并检查缺货弹窗、Toast 与首槽 <= 5s 动态自校准信号。
+        """执行单次安全点击生产：先选配方并校验详情卡库存/原料双重 OCR 准入，再点击生产并检查动态秒产信号。
 
         返回 (outcome, observed_instant_signal)。
         """
@@ -1142,6 +1223,15 @@ class Stage3To6Pipeline:
             safe_radius_px=4.0,
             settle_s=0.05 if is_instant_mode else None,
         )
+        detail_frame = self._capture()
+        if self._dismiss_shortage_modal_if_present(detail_frame):
+            return "shortage", False
+        detail_gate = self._check_recipe_detail_precondition(detail_frame)
+        if detail_gate == "stock_cap":
+            return "stock_cap", False
+        if detail_gate == "shortage":
+            return "shortage", False
+
         self._click(
             FACTORY_PRODUCE_BTN_PT[0],
             FACTORY_PRODUCE_BTN_PT[1],
@@ -1180,10 +1270,11 @@ class Stage3To6Pipeline:
         if is_instant_mode or is_now_claimable or is_short_countdown:
             if is_short_countdown and not is_now_claimable:
                 self._sleep(float(rem_secs))
-            self._click_verified_anchor(
-                FACTORY_CLAIMABLE_PT[0],
-                FACTORY_CLAIMABLE_PT[1],
+            self._click_verified_modal_control(
+                post_frame,
                 anchor_name="factory_claimable",
+                expected_pt=FACTORY_CLAIMABLE_PT,
+                panel_verified=True,
                 label=f"stage4:instant_claim:{official_name}:{node.item}",
                 safe_radius_px=4.0,
                 settle_s=0.0,
@@ -1289,7 +1380,10 @@ class Stage3To6Pipeline:
             if official_name is None:
                 if start_official is None and step_idx == 0:
                     break
-                self._step_factory_ring(factory_loop_direction, stage_prefix="stage4")
+                if not self._step_factory_ring(
+                    factory_loop_direction, frame=frame, panel_verified=True, stage_prefix="stage4"
+                ):
+                    break
                 continue
 
             if start_official is None:
@@ -1310,7 +1404,10 @@ class Stage3To6Pipeline:
                     short_name=normalize_factory_to_short(official_name),
                     skipped_reason="building_degraded",
                 )
-                self._step_factory_ring(factory_loop_direction, stage_prefix="stage4")
+                if not self._step_factory_ring(
+                    factory_loop_direction, frame=frame, panel_verified=True, stage_prefix="stage4"
+                ):
+                    break
                 continue
 
             policy = fac_proj.get_building(official_name)
@@ -1326,15 +1423,16 @@ class Stage3To6Pipeline:
             claim_lines = self._ocr(frame, FACTORY_CLAIMABLE_ROI, roi_name="factory_claimable")
             claim_text = "".join(line.text for line in claim_lines)
             if collect_allowed and ("可领取" in claim_text or "领取" in claim_text):
-                self._click_verified_anchor(
-                    FACTORY_CLAIMABLE_PT[0],
-                    FACTORY_CLAIMABLE_PT[1],
+                claimed_freed = self._click_verified_modal_control(
+                    frame,
                     anchor_name="factory_claimable",
+                    expected_pt=FACTORY_CLAIMABLE_PT,
+                    panel_verified=True,
                     label=f"stage4:claim_freed:{official_name}",
                     safe_radius_px=4.0,
                 )
-                claimed_freed = True
-                free_slots = min(queue_cap, free_slots + 1)
+                if claimed_freed:
+                    free_slots = min(queue_cap, free_slots + 1)
 
             if not produce_allowed:
                 buildings_out[official_name] = FactoryPass2BuildingResult(
@@ -1345,7 +1443,10 @@ class Stage3To6Pipeline:
                     skipped_reason="produce_disabled",
                     shortage_modal_dismissed=shortage_dismissed,
                 )
-                self._step_factory_ring(factory_loop_direction, stage_prefix="stage4")
+                if not self._step_factory_ring(
+                    factory_loop_direction, frame=frame, panel_verified=True, stage_prefix="stage4"
+                ):
+                    break
                 continue
 
             inst_mandatory_done: dict[str, int] = {}
@@ -1604,7 +1705,10 @@ class Stage3To6Pipeline:
                 shortage_modal_dismissed=shortage_dismissed,
             )
 
-            self._step_factory_ring(factory_loop_direction, stage_prefix="stage4")
+            if not self._step_factory_ring(
+                factory_loop_direction, frame=frame, panel_verified=True, stage_prefix="stage4"
+            ):
+                break
 
         self._click(RED_BACK_PT[0], RED_BACK_PT[1], label="stage4:close_factory_panel")
 
@@ -1823,10 +1927,11 @@ class Stage3To6Pipeline:
                     if ship_depart_settle_s > 0.0:
                         self._sleep(ship_depart_settle_s)
 
-            self._click_verified_anchor(
-                TRADE_CLOSE_X_PT[0],
-                TRADE_CLOSE_X_PT[1],
+            self._click_verified_modal_control(
+                port_frame,
                 anchor_name="trade_close_x",
+                expected_pt=TRADE_CLOSE_X_PT,
+                panel_verified=True,
                 label="stage5:trade:close_port",
                 safe_radius_px=4.0,
             )
@@ -1852,6 +1957,7 @@ class Stage3To6Pipeline:
                 )
             )
             has_rec = (green_pixel_ratio(badge_roi) > 0.10) or ("推荐" in badge_ocr)
+            close_guild_frame = cities_frame
             if has_rec or not gr_cfg.require_recommended_city:
                 self._click(
                     ALLIANCE_REC_CITY_CARD_PT[0],
@@ -1859,6 +1965,7 @@ class Stage3To6Pipeline:
                     label="stage5:guild:open_recommended_city",
                 )
                 recruit_frame = self._capture()
+                close_guild_frame = recruit_frame
                 if not self._dismiss_shortage_modal_if_present(recruit_frame):
                     self._click(
                         GUILD_SUBMIT_BTN_PT[0],
@@ -1885,10 +1992,11 @@ class Stage3To6Pipeline:
                 else:
                     shortage_dismissed += 1
 
-            self._click_verified_anchor(
-                ALLIANCE_CITIES_CLOSE_X_PT[0],
-                ALLIANCE_CITIES_CLOSE_X_PT[1],
+            self._click_verified_modal_control(
+                close_guild_frame,
                 anchor_name="modal_close_x",
+                expected_pt=ALLIANCE_CITIES_CLOSE_X_PT,
+                panel_verified=True,
                 label="stage5:guild:close_recruit",
                 safe_radius_px=4.0,
             )
@@ -2063,10 +2171,11 @@ class Stage3To6Pipeline:
             label="stage6:idle_chest:dismiss_congrats",
             safe_radius_px=6.0,
         )
-        self._click_verified_anchor(
-            HANGUP_CLOSE_X_PT[0],
-            HANGUP_CLOSE_X_PT[1],
+        self._click_verified_modal_control(
+            modal_frame,
             anchor_name="hangup_close_x",
+            expected_pt=HANGUP_CLOSE_X_PT,
+            panel_verified=True,
             label="stage6:idle_chest:close_modal",
             safe_radius_px=4.0,
         )
@@ -2569,6 +2678,11 @@ class Stage3To6Pipeline:
             desired_config=desired_config,
             verify_hud_on_return=verify_hud_on_gather_return,
         )
+        if not stage3.hud_gate_passed:
+            raise CircuitBreakerTrippedError(
+                stage3.circuit_breaker,
+                "阶段 3 返基地干净 HUD 门禁触发安全熔断，立即中止阶段 4–6",
+            )
         stage4 = await self.run_stage4(
             stage0_to_2,
             stage3,

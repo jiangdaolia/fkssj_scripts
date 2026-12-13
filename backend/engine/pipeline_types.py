@@ -276,6 +276,8 @@ class Stage3Result:
     gained_materials: dict[str, int]
     updated_stock: dict[str, int]
     all_full_skipped: bool = False
+    hud_gate_passed: bool = True
+    circuit_breaker: Any = None
 
 
 @dataclass(frozen=True)

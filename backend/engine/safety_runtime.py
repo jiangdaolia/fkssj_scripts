@@ -142,6 +142,16 @@ class CircuitBreakerReport:
     notified: bool = True
 
 
+class CircuitBreakerTrippedError(RuntimeError):
+    """业务阶段中途（如阶段 3 返基地门禁）触发安全熔断时用于立即中止本轮并上抛至 run_guarded_cycle。"""
+
+    def __init__(self, breaker: CircuitBreakerReport | None, message: str = "") -> None:
+        self.breaker = breaker
+        super().__init__(
+            message or (breaker.reason if breaker is not None else "安全熔断已触发，立即中止本轮巡检")
+        )
+
+
 @dataclass(frozen=True)
 class GuardedCycleOutcome:
     """受安全护栏包裹的单轮巡检执行结果（含退让/暂停重开次数、门禁次数与熔断回执）。"""
@@ -190,6 +200,7 @@ class SafetyRuntime:
         self.degradation = EpochDegradationRegistry(self.epoch)
         self.run_status: str = "running"
         self._paused: bool = False
+        self._stopped: bool = False
         self._requires_clean_hud_restart: bool = False
         self._acknowledged_event_ts: float = -math.inf
         self._last_observed_foreground: bool = True
@@ -197,6 +208,7 @@ class SafetyRuntime:
         self.disconnect_attempts: int = 0
         self.kickoff_attempts: int = 0
         self.last_clean_hud_frame: CapturedFrame | None = None
+        self.last_window_raised: bool = False
 
         self.hud_gate = HudGate(
             ports,
@@ -215,6 +227,61 @@ class SafetyRuntime:
     @property
     def is_paused(self) -> bool:
         return self._paused
+
+    @property
+    def is_stopped(self) -> bool:
+        return self._stopped
+
+    def request_stop(self) -> None:
+        """请求立即停止当前会话的阻塞等待与值守巡检。"""
+        self._stopped = True
+
+    def _is_virtual_clock(self) -> bool:
+        return bool(getattr(self.ports.clock, "is_virtual", False))
+
+    async def _run_sync(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        """离线 VirtualClock 内联执行以保持确定性，真实运行时下沉工作线程避免阻塞 FastAPI 事件循环。"""
+        if self._is_virtual_clock():
+            return fn(*args, **kwargs)
+        return await asyncio.to_thread(fn, *args, **kwargs)
+
+    async def _sleep_nonblocking(
+        self,
+        duration_s: float,
+        *,
+        interrupt_check: InterruptCheck | None,
+        slice_s: float | None = None,
+    ) -> float:
+        """非阻塞可中断切片等待：VirtualClock 保持瞬时推进，真实时钟走异步切片或工作线程零阻塞。"""
+        step = self.config.poll_slice_s if slice_s is None else slice_s
+        clock = self.ports.clock
+        async_sleep = getattr(clock, "sleep_async_interruptible", None)
+        if callable(async_sleep):
+            return float(
+                await async_sleep(
+                    duration_s,
+                    interrupt_check=interrupt_check,
+                    slice_s=step,
+                )
+            )
+        if self._is_virtual_clock():
+            slept = float(
+                clock.sleep_interruptible(
+                    duration_s,
+                    interrupt_check=interrupt_check,
+                    slice_s=step,
+                )
+            )
+            await asyncio.sleep(0)
+            return slept
+        return float(
+            await asyncio.to_thread(
+                clock.sleep_interruptible,
+                duration_s,
+                interrupt_check=interrupt_check,
+                slice_s=step,
+            )
+        )
 
     @property
     def requires_clean_hud_restart(self) -> bool:
@@ -326,6 +393,8 @@ class SafetyRuntime:
 
     def check_interrupt(self) -> str | None:
         """统一零干扰中断信号检查（供原子步骤边界、50~100ms 等待切片与拖拽过程调用）。"""
+        if self._stopped:
+            return "stopped"
         monitor = self.ports.activity_monitor
         if monitor.is_emergency_stopped():
             return "emergency_stop"
@@ -433,24 +502,25 @@ class SafetyRuntime:
         )
 
         while self._paused:
+            if self._stopped:
+                return False
             if self.ports.activity_monitor.is_emergency_stopped():
                 return False
             ev = self.ports.activity_monitor.poll_interrupt()
             if ev is not None and ev.kind == "emergency_stop":
                 return False
             # 手动暂停期间即使收到人类键鼠活动也绝不改写为 yielding，严格维持 paused
-            self.ports.clock.sleep_interruptible(
+            await self._sleep_nonblocking(
                 self.config.wait_poll_step_s,
                 interrupt_check=None,
                 slice_s=self.config.poll_slice_s,
             )
-            await asyncio.sleep(0)
 
         self._requires_clean_hud_restart = True
         self._acknowledge_non_emergency_interrupt()
         return True
 
-    async def wait_while_yielding(self) -> Literal["resumed", "paused", "emergency_stop"]:
+    async def wait_while_yielding(self) -> Literal["resumed", "paused", "emergency_stop", "stopped"]:
         """进入无限静默人工退让（绝不反抢焦点）：后台空闲 60s 或游戏前台空闲 15s 后自动恢复。"""
         if self.ports.window.is_streaming():
             self.ports.window.stop_stream()
@@ -479,6 +549,8 @@ class SafetyRuntime:
         )
 
         while True:
+            if self._stopped:
+                return "stopped"
             if monitor.is_emergency_stopped():
                 return "emergency_stop"
             ev = monitor.poll_interrupt()
@@ -522,16 +594,15 @@ class SafetyRuntime:
                         )
                         return "resumed"
 
-            clock.sleep_interruptible(
+            await self._sleep_nonblocking(
                 self.config.wait_poll_step_s,
                 interrupt_check=None,
                 slice_s=self.config.poll_slice_s,
             )
-            await asyncio.sleep(0)
 
     async def wait_while_screen_locked_or_minimized(
         self,
-    ) -> Literal["resumed", "paused", "emergency_stop"]:
+    ) -> Literal["resumed", "paused", "emergency_stop", "stopped"]:
         """系统锁屏或窗口最小化期间静默挂起等待，不计入窗口消失超时、不报错、不熔断。"""
         if self.ports.window.is_streaming():
             self.ports.window.stop_stream()
@@ -543,9 +614,10 @@ class SafetyRuntime:
             detail="检测到系统锁屏或游戏窗口最小化，静默挂起等待恢复",
         )
         monitor = self.ports.activity_monitor
-        clock = self.ports.clock
 
         while True:
+            if self._stopped:
+                return "stopped"
             if monitor.is_emergency_stopped():
                 return "emergency_stop"
             ev = monitor.poll_interrupt()
@@ -565,25 +637,25 @@ class SafetyRuntime:
                 )
                 return "resumed"
 
-            clock.sleep_interruptible(
+            await self._sleep_nonblocking(
                 self.config.wait_poll_step_s,
                 interrupt_check=None,
                 slice_s=self.config.poll_slice_s,
             )
-            await asyncio.sleep(0)
 
     async def wait_for_window_recovery(
         self,
-    ) -> tuple[Literal["recovered", "paused", "emergency_stop", "circuit_breaker"], CircuitBreakerReport | None]:
+    ) -> tuple[Literal["recovered", "paused", "emergency_stop", "circuit_breaker", "stopped"], CircuitBreakerReport | None]:
         """窗口消失恢复守卫：30 秒内重现则恢复；超过 30 秒触发安全熔断与本地通知（锁屏期间暂停计时）。"""
         if self.ports.window.is_streaming():
             self.ports.window.stop_stream()
         self._requires_clean_hud_restart = True
         monitor = self.ports.activity_monitor
-        clock = self.ports.clock
         lost_elapsed_s = 0.0
 
         while True:
+            if self._stopped:
+                return "stopped", None
             if monitor.is_emergency_stopped():
                 return "emergency_stop", None
             ev = monitor.poll_interrupt()
@@ -626,13 +698,12 @@ class SafetyRuntime:
                 self.config.wait_poll_step_s,
                 max(0.05, self.config.window_lost_timeout_s - lost_elapsed_s),
             )
-            slept = clock.sleep_interruptible(
+            slept = await self._sleep_nonblocking(
                 step,
                 interrupt_check=None,
                 slice_s=self.config.poll_slice_s,
             )
             lost_elapsed_s += slept
-            await asyncio.sleep(0)
 
     # ------------------------------------------------------------------
     # Connectivity Classification & Reconnect Backoff
@@ -831,8 +902,8 @@ class SafetyRuntime:
             if pending is not None:
                 raise OperationInterruptedError(pending, signal_kind=pending)
 
-            frame = self.ports.window.capture_frame()
-            conn_issue = self.detect_connectivity_issue(frame)
+            frame = await self._run_sync(self.ports.window.capture_frame)
+            conn_issue = await self._run_sync(self.detect_connectivity_issue, frame)
 
             if conn_issue is not None:
                 issue_kind, ocr_text = conn_issue
@@ -853,7 +924,7 @@ class SafetyRuntime:
                         outcome="waiting",
                         detail=f"检测到加载画面（{ocr_text}），静默等待 {wait_s:.2f}s",
                     )
-                    slept = self.ports.clock.sleep_interruptible(
+                    slept = await self._sleep_nonblocking(
                         wait_s,
                         interrupt_check=self.check_interrupt,
                         slice_s=self.config.poll_slice_s,
@@ -887,17 +958,18 @@ class SafetyRuntime:
                         ),
                         meta={"attempt": self.kickoff_attempts, "cooldownSec": round(cooldown_s, 2)},
                     )
-                    self.ports.clock.sleep_interruptible(
+                    await self._sleep_nonblocking(
                         cooldown_s,
                         interrupt_check=self.check_interrupt,
                         slice_s=self.config.poll_slice_s,
                     )
-                    self.ports.input_driver.click(
+                    await self._run_sync(
+                        self.ports.input_driver.click,
                         RECONNECT_CONFIRM_SAFE_PT[0],
                         RECONNECT_CONFIRM_SAFE_PT[1],
                         label="connectivity:kickoff_reconnect",
                     )
-                    self.ports.clock.sleep_interruptible(
+                    await self._sleep_nonblocking(
                         self.config.post_reconnect_settle_s,
                         interrupt_check=self.check_interrupt,
                         slice_s=self.config.poll_slice_s,
@@ -934,17 +1006,18 @@ class SafetyRuntime:
                         ),
                         meta={"attempt": self.disconnect_attempts, "backoffSec": round(backoff_s, 2)},
                     )
-                    self.ports.clock.sleep_interruptible(
+                    await self._sleep_nonblocking(
                         backoff_s,
                         interrupt_check=self.check_interrupt,
                         slice_s=self.config.poll_slice_s,
                     )
-                    self.ports.input_driver.click(
+                    await self._run_sync(
+                        self.ports.input_driver.click,
                         RECONNECT_CONFIRM_SAFE_PT[0],
                         RECONNECT_CONFIRM_SAFE_PT[1],
                         label="connectivity:disconnect_reconnect",
                     )
-                    self.ports.clock.sleep_interruptible(
+                    await self._sleep_nonblocking(
                         self.config.post_reconnect_settle_s,
                         interrupt_check=self.check_interrupt,
                         slice_s=self.config.poll_slice_s,
@@ -952,7 +1025,8 @@ class SafetyRuntime:
                     continue
 
             # 非网络异常帧：将已捕获帧直接传入 HudGate 执行四锚点 + P0–P3 消解
-            gate_res = self.hud_gate.ensure_clean_hud(
+            gate_res = await self._run_sync(
+                self.hud_gate.ensure_clean_hud,
                 in_go_get_context=in_go_get_context,
                 account_id=self.account_id,
                 epoch=self.epoch,
@@ -986,8 +1060,11 @@ class SafetyRuntime:
         signal_kind: str,
         *,
         stage: str,
-    ) -> tuple[Literal["restart", "circuit_breaker"], CircuitBreakerReport | None, str]:
+    ) -> tuple[Literal["restart", "circuit_breaker", "stopped"], CircuitBreakerReport | None, str]:
         """处理运行期中断信号；返回动作、可选熔断回执及计数字段类别。"""
+        if signal_kind == "stopped" or self._stopped:
+            return "stopped", None, "stopped"
+
         if signal_kind == "emergency_stop":
             breaker = await self.trigger_circuit_breaker(
                 fault_code=FaultCode.EMERGENCY_STOP,
@@ -999,6 +1076,8 @@ class SafetyRuntime:
 
         if signal_kind == "manual_pause":
             resumed = await self.wait_while_paused()
+            if self._stopped:
+                return "stopped", None, "stopped"
             if not resumed:
                 breaker = await self.trigger_circuit_breaker(
                     fault_code=FaultCode.EMERGENCY_STOP,
@@ -1011,6 +1090,8 @@ class SafetyRuntime:
 
         if signal_kind == "screen_locked":
             outcome = await self.wait_while_screen_locked_or_minimized()
+            if outcome == "stopped":
+                return "stopped", None, "stopped"
             if outcome == "emergency_stop":
                 breaker = await self.trigger_circuit_breaker(
                     fault_code=FaultCode.EMERGENCY_STOP,
@@ -1025,6 +1106,8 @@ class SafetyRuntime:
 
         if signal_kind == "window_closed":
             win_outcome, breaker = await self.wait_for_window_recovery()
+            if win_outcome == "stopped":
+                return "stopped", None, "stopped"
             if win_outcome == "circuit_breaker":
                 return "circuit_breaker", breaker, "window_lost"
             if win_outcome == "emergency_stop":
@@ -1035,6 +1118,8 @@ class SafetyRuntime:
 
         if signal_kind in ("human_input", "foreground_lost"):
             outcome = await self.wait_while_yielding()
+            if outcome == "stopped":
+                return "stopped", None, "stopped"
             if outcome == "emergency_stop":
                 breaker = await self.trigger_circuit_breaker(
                     fault_code=FaultCode.EMERGENCY_STOP,
@@ -1074,6 +1159,15 @@ class SafetyRuntime:
                     yield_count += 1
                 elif counter_kind == "pause":
                     pause_count += 1
+                if action == "stopped":
+                    return GuardedCycleOutcome(
+                        status="stopped",
+                        rounds_started=rounds_started,
+                        hud_gate_runs=hud_gate_runs,
+                        yield_count=yield_count,
+                        pause_count=pause_count,
+                        reconnect_count=reconnect_count,
+                    )
                 if action == "circuit_breaker":
                     return GuardedCycleOutcome(
                         status="circuit_breaker",
@@ -1096,8 +1190,12 @@ class SafetyRuntime:
                     reconnect_count=reconnect_count,
                 )
 
-            # 2. 强制执行连通性与干净 HUD 门禁（未通过绝不放行 round_fn）
+            # 2. 进入新巡检周期时，先置顶游戏窗口，再执行连通性与干净 HUD 门禁（冷却/休息期不进入本循环，零抢焦）
             try:
+                geom = await self._run_sync(self.ports.window.locate_window)
+                self.last_window_raised = bool(
+                    await self._run_sync(self.ports.window.raise_window, geom)
+                )
                 hud_gate_runs += 1
                 passed, breaker = await self.resolve_connectivity_and_hud(
                     desired_config=desired_config, stage="hud_gate"
@@ -1110,6 +1208,15 @@ class SafetyRuntime:
                     yield_count += 1
                 elif counter_kind == "pause":
                     pause_count += 1
+                if action == "stopped":
+                    return GuardedCycleOutcome(
+                        status="stopped",
+                        rounds_started=rounds_started,
+                        hud_gate_runs=hud_gate_runs,
+                        yield_count=yield_count,
+                        pause_count=pause_count,
+                        reconnect_count=reconnect_count,
+                    )
                 if action == "circuit_breaker":
                     return GuardedCycleOutcome(
                         status="circuit_breaker",
@@ -1147,6 +1254,16 @@ class SafetyRuntime:
             try:
                 maybe_coro = round_fn(rounds_started)
                 result = await maybe_coro if inspect.isawaitable(maybe_coro) else maybe_coro
+            except CircuitBreakerTrippedError as exc:
+                return GuardedCycleOutcome(
+                    status="circuit_breaker",
+                    rounds_started=rounds_started,
+                    hud_gate_runs=hud_gate_runs,
+                    yield_count=yield_count,
+                    pause_count=pause_count,
+                    reconnect_count=reconnect_count,
+                    breaker=exc.breaker,
+                )
             except OperationInterruptedError as exc:
                 action, brk, counter_kind = await self._handle_interrupt_signal(
                     exc.signal_kind, stage="round_execution"
@@ -1155,6 +1272,15 @@ class SafetyRuntime:
                     yield_count += 1
                 elif counter_kind == "pause":
                     pause_count += 1
+                if action == "stopped":
+                    return GuardedCycleOutcome(
+                        status="stopped",
+                        rounds_started=rounds_started,
+                        hud_gate_runs=hud_gate_runs,
+                        yield_count=yield_count,
+                        pause_count=pause_count,
+                        reconnect_count=reconnect_count,
+                    )
                 if action == "circuit_breaker":
                     return GuardedCycleOutcome(
                         status="circuit_breaker",

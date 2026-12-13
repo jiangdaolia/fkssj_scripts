@@ -551,8 +551,10 @@ def build_card_island_factory(
     now_ms: int,
     observation: RealObservationState,
     degradation: EpochDegradationRegistry | None,
+    daily_ledger: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     s1 = observation.stage1
+    s2 = observation.stage2
     s4 = observation.stage4
     cal = observation.calibration
 
@@ -564,7 +566,22 @@ def build_card_island_factory(
     instant_total = sum(s4.instant_crafted_totals.values()) if s4 else 0
     long_total = sum(s4.long_queued_totals.values()) if s4 else 0
     visited_count = len(s1.factories) if s1 else 0
-    effective_instant_count = len(cal.effective_instant_items) if cal else 0
+
+    observed_instant_set: set[str] = set()
+    predicted_instant_set: set[str] = set()
+    if cal is not None:
+        observed_instant_set.update(cal.observed_instant_items)
+        predicted_instant_set.update(cal.predicted_instant_items)
+    if s1 is not None:
+        observed_instant_set.update(s1.observed_instant_items)
+    if s4 is not None:
+        observed_instant_set.update(s4.newly_observed_instant_items)
+    if daily_ledger and isinstance(daily_ledger.get("observedInstantItems"), Sequence):
+        for name in daily_ledger["observedInstantItems"]:
+            if isinstance(name, str) and name.strip():
+                observed_instant_set.add(name.strip())
+    effective_instant_set = observed_instant_set | predicted_instant_set
+    effective_instant_count = len(effective_instant_set)
 
     factories_payload: list[dict[str, Any]] = []
     if s1 is not None:
@@ -631,7 +648,102 @@ def build_card_island_factory(
         {"label": "收货开关", "value": "开启" if projection.factory.gain_enabled else "关闭"},
         {
             "label": "当日生效秒产品类",
-            "value": f"{effective_instant_count} 项" if cal else "待校准",
+            "value": f"{effective_instant_count} 项" if (cal or observed_instant_set) else "待校准",
+        },
+    ]
+
+    # 原生 tables 1：净需求缺口表
+    net_gap_rows: list[dict[str, Any]] = []
+    seen_gap_items: set[str] = set()
+    if s2 is not None:
+        for item_name, gap_qty in s2.instant_craft_gaps.items():
+            if gap_qty <= 0:
+                continue
+            seen_gap_items.add(item_name)
+            crafted = s4.instant_crafted_totals.get(item_name, 0) if s4 else 0
+            rem = max(0, int(gap_qty) - int(crafted))
+            status_text = f"本轮秒产 {crafted}" if rem == 0 else f"本轮秒产 {crafted} · 余缺 {rem}"
+            net_gap_rows.append(
+                {
+                    "item": item_name,
+                    "type": "秒产",
+                    "gap": int(gap_qty),
+                    "progress": status_text,
+                }
+            )
+        for item_name, gap_qty in s2.long_craft_gaps.items():
+            if gap_qty <= 0 or item_name in seen_gap_items:
+                continue
+            seen_gap_items.add(item_name)
+            queued = s4.long_queued_totals.get(item_name, 0) if s4 else 0
+            rem = s4.pending_unmet_gaps.get(item_name, max(0, int(gap_qty) - int(queued))) if s4 else int(gap_qty)
+            status_text = f"本轮入队 {queued}" if rem == 0 else f"本轮入队 {queued} · 余缺 {rem}"
+            net_gap_rows.append(
+                {
+                    "item": item_name,
+                    "type": "长耗时",
+                    "gap": int(gap_qty),
+                    "progress": status_text,
+                }
+            )
+    if s4 is not None:
+        for item_name, rem_qty in s4.pending_unmet_gaps.items():
+            if rem_qty <= 0 or item_name in seen_gap_items:
+                continue
+            seen_gap_items.add(item_name)
+            net_gap_rows.append(
+                {
+                    "item": item_name,
+                    "type": "秒产" if item_name in effective_instant_set else "长耗时",
+                    "gap": int(rem_qty),
+                    "progress": f"挂起待排 {rem_qty}",
+                }
+            )
+
+    # 原生 tables 2：当日实测秒产清单表
+    instant_rows: list[dict[str, Any]] = []
+    for item_name in sorted(observed_instant_set):
+        crafted_now = s4.instant_crafted_totals.get(item_name, 0) if s4 else 0
+        instant_rows.append(
+            {
+                "item": item_name,
+                "source": "当日实测(≤5s/瞬领)",
+                "craftedNow": f"{crafted_now} 件" if crafted_now > 0 else "已记录",
+            }
+        )
+    for item_name in sorted(predicted_instant_set - observed_instant_set):
+        crafted_now = s4.instant_crafted_totals.get(item_name, 0) if s4 else 0
+        instant_rows.append(
+            {
+                "item": item_name,
+                "source": "固定减时预判",
+                "craftedNow": f"{crafted_now} 件" if crafted_now > 0 else "待实测",
+            }
+        )
+
+    factory_tables: list[dict[str, Any]] = [
+        {
+            "id": "factory_net_gaps",
+            "label": "净需求缺口表",
+            "title": "净需求缺口表",
+            "columns": [
+                {"key": "item", "label": "商品"},
+                {"key": "type", "label": "排产类型"},
+                {"key": "gap", "label": "净缺口"},
+                {"key": "progress", "label": "本轮状态"},
+            ],
+            "rows": net_gap_rows,
+        },
+        {
+            "id": "factory_instant_items",
+            "label": "当日实测秒产清单表",
+            "title": "当日实测秒产清单表",
+            "columns": [
+                {"key": "item", "label": "商品"},
+                {"key": "source", "label": "判定来源"},
+                {"key": "craftedNow", "label": "本轮秒产"},
+            ],
+            "rows": instant_rows,
         },
     ]
 
@@ -659,6 +771,7 @@ def build_card_island_factory(
             "factories": factories_payload,
         },
         "kvList": kv_list,
+        "tables": factory_tables,
         "meta": {"schedulingProjection": projection_summary["factory"]},
     }
     _attach_alert(layout, _build_degradation_alert(degradation, "工厂"))
@@ -748,6 +861,66 @@ def build_card_island_farm(
         {"label": "本轮收割 / 补种", "value": f"收割 {harvested} 块 · 补种 {planted} 块"},
     ]
 
+    # 原生 tables：播种地块台账表（融合本轮新种记录与 SQLite 持久化地块台账）
+    merged_plots: dict[str, dict[str, Any]] = {}
+    if runtime_state and isinstance(runtime_state.get("farmPlots"), Mapping):
+        for pid, info in runtime_state["farmPlots"].items():
+            if isinstance(info, Mapping):
+                merged_plots[str(pid)] = {
+                    "crop": str(info.get("crop", "") or "未知作物"),
+                    "plantedAt": info.get("plantedAt") or info.get("planted_at_ms"),
+                    "status": "台账生长中",
+                }
+    if s4 is not None:
+        if s4.farm.persisted_farm_plots:
+            for pid, info in s4.farm.persisted_farm_plots.items():
+                if isinstance(info, Mapping) and str(pid) not in merged_plots:
+                    merged_plots[str(pid)] = {
+                        "crop": str(info.get("crop", "") or "未知作物"),
+                        "plantedAt": info.get("plantedAt") or info.get("planted_at_ms"),
+                        "status": "台账生长中",
+                    }
+        for rec in s4.farm.planted_records:
+            merged_plots[str(rec.plot_index)] = {
+                "crop": rec.crop,
+                "plantedAt": rec.planted_at_ms,
+                "status": "本轮新种",
+            }
+
+    def _plot_sort_key(item: tuple[str, dict[str, Any]]) -> tuple[int, str]:
+        try:
+            return (0, f"{int(item[0]):04d}")
+        except ValueError:
+            return (1, item[0])
+
+    farm_plot_rows: list[dict[str, Any]] = []
+    for pid, pinfo in sorted(merged_plots.items(), key=_plot_sort_key):
+        raw_ts = pinfo.get("plantedAt")
+        ts_text = format_shanghai_datetime(int(raw_ts)) if isinstance(raw_ts, (int, float)) and raw_ts > 0 else "--"
+        farm_plot_rows.append(
+            {
+                "plot": f"{pid}号耕地",
+                "crop": pinfo["crop"],
+                "plantedAt": ts_text,
+                "status": pinfo["status"],
+            }
+        )
+
+    farm_tables: list[dict[str, Any]] = [
+        {
+            "id": "farm_planted_plots",
+            "label": "播种地块台账表",
+            "title": "播种地块台账表",
+            "columns": [
+                {"key": "plot", "label": "地块"},
+                {"key": "crop", "label": "作物"},
+                {"key": "plantedAt", "label": "播种时间"},
+                {"key": "status", "label": "状态"},
+            ],
+            "rows": farm_plot_rows,
+        }
+    ]
+
     layout: dict[str, Any] = {
         "schemaVersion": 2,
         "headerStats": [
@@ -761,6 +934,7 @@ def build_card_island_farm(
             {"label": "空余耕地", "value": f"{empty_after} 块"},
         ],
         "kvList": kv_list,
+        "tables": farm_tables,
         "meta": {"schedulingProjection": projection_summary["farm"]},
     }
     if grid_items:
