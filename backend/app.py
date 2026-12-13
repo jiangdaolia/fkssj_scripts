@@ -76,9 +76,15 @@ def create_app(
         enable_background_loop=resolved_bg_loop,
         tick_interval_seconds=mock_tick_interval_seconds,
     )
+    resolved_artifacts_dir = (
+        Path(runtime_artifacts_dir)
+        if runtime_artifacts_dir is not None
+        else resolved_db_path.parent / "runtime-artifacts"
+    )
     default_real_engine = RealExecutionEngine(
         sink,
         clock=clock,
+        runtime_artifacts_dir=resolved_artifacts_dir,
     )
     resolved_engines: dict[str, ExecutionEngine] = {
         "mock": default_mock_engine,
@@ -106,6 +112,9 @@ def create_app(
             await lifecycle.shutdown()
             if isinstance(active_mock, MockEngine):
                 await active_mock.stop_background_loop()
+            active_real = resolved_engines.get("wechat_vision")
+            if isinstance(active_real, RealExecutionEngine):
+                await active_real.shutdown()
 
     application = FastAPI(
         title="疯狂水世界本地托管控制台",
@@ -120,11 +129,7 @@ def create_app(
     application.state.engines = resolved_engines
     application.state.frontend_dist_dir = resolved_dist_dir
     application.state.world_maps_dir = resolved_db_path.parent / "world-maps"
-    application.state.runtime_artifacts_dir = (
-        Path(runtime_artifacts_dir)
-        if runtime_artifacts_dir is not None
-        else resolved_db_path.parent / "runtime-artifacts"
-    )
+    application.state.runtime_artifacts_dir = resolved_artifacts_dir
 
     @application.get("/api/health")
     async def get_health() -> dict[str, Any]:

@@ -172,6 +172,8 @@ class SafetyRuntime:
         hud_gate_config: HudGateConfig | None = None,
         config: SafetyRuntimeConfig | None = None,
         rng: random.Random | None = None,
+        on_substate_change: Callable[[str], Awaitable[None] | None] | None = None,
+        stop_cycle_check: Callable[[], bool] | None = None,
     ) -> None:
         self.ports = ports
         self.account_id = int(account_id)
@@ -182,6 +184,8 @@ class SafetyRuntime:
         self.trajectory_logger = trajectory_logger
         self.config = SafetyRuntimeConfig() if config is None else config
         self.rng = random.Random(42) if rng is None else rng
+        self._on_substate_change = on_substate_change
+        self._stop_cycle_check = stop_cycle_check
 
         self.degradation = EpochDegradationRegistry(self.epoch)
         self.run_status: str = "running"
@@ -379,7 +383,15 @@ class SafetyRuntime:
 
     async def _publish_substate_if_connected(self, run_status: str) -> None:
         """若挂载了 EngineSink 且状态仓已有角色快照，保留模块数据同步刷新运行子态。"""
+        prev_status = self.run_status
         self.run_status = run_status
+        if self._on_substate_change is not None:
+            if prev_status == run_status:
+                return
+            maybe = self._on_substate_change(run_status)
+            if inspect.isawaitable(maybe):
+                await maybe
+            return
         if self.sink is None:
             return
         snap = self.sink.store.get_runtime_snapshot(self.account_id)
@@ -1073,6 +1085,16 @@ class SafetyRuntime:
                         breaker=breaker,
                     )
                 continue
+
+            if self._stop_cycle_check is not None and self._stop_cycle_check():
+                return GuardedCycleOutcome(
+                    status="stopped",
+                    rounds_started=rounds_started,
+                    hud_gate_runs=hud_gate_runs,
+                    yield_count=yield_count,
+                    pause_count=pause_count,
+                    reconnect_count=reconnect_count,
+                )
 
             # 2. 强制执行连通性与干净 HUD 门禁（未通过绝不放行 round_fn）
             try:
