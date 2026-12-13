@@ -1,0 +1,627 @@
+"""公共接缝测试（Ticket #36 Slice 3）：阶段 2 动态 demandPriority 履约、跨优先级库存预留、零点击中心核匹配与三层防误触。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+
+from backend.engine.pipeline_types import (
+    CollectorSnapshot,
+    FarmHarvestSnapshot,
+    Stage1Result,
+)
+from backend.engine.protocol import EngineSink
+from backend.engine.safety_runtime import SafetyRuntime
+from backend.engine.scheduling_projector import project_scheduling_config
+from backend.store.database import StateStore
+from backend.vision.calibration import REF_WIN_H, REF_WIN_W
+from backend.vision.ports import OcrLine
+from backend.vision.templates import VisionTemplateStore
+from backend.vision.testing import build_offline_platform_ports
+
+
+def _paste_anchor(frame: np.ndarray, store: VisionTemplateStore, anchor_name: str) -> None:
+    anchor = store.get_ui_anchor(anchor_name)
+    th, tw = anchor.image_bgr.shape[:2]
+    cx, cy = anchor.roi.center
+    x1 = cx - tw // 2
+    y1 = cy - th // 2
+    frame[y1 : y1 + th, x1 : x1 + tw] = anchor.image_bgr
+
+
+def _paste_scaled_item(
+    frame: np.ndarray,
+    store: VisionTemplateStore,
+    item_name: str,
+    center: tuple[int, int],
+    *,
+    panel: str,
+) -> None:
+    tmpl = store.get_item_template(item_name)
+    scale = store.calibration.get_panel_scale(panel) / store.calibration.get_panel_scale(
+        tmpl.reference_panel
+    )
+    th, tw = tmpl.image_bgr.shape[:2]
+    rtw = max(8, int(round(tw * scale)))
+    rth = max(8, int(round(th * scale)))
+    resized = cv2.resize(tmpl.image_bgr, (rtw, rth), interpolation=cv2.INTER_AREA)
+    cx, cy = center
+    x1 = cx - rtw // 2
+    y1 = cy - rth // 2
+    frame[y1 : y1 + rth, x1 : x1 + rtw] = resized
+
+
+def _paint_green_rect(frame: np.ndarray, x1: int, y1: int, x2: int, y2: int) -> None:
+    # HSV 亮绿 (H=60, S=220, V=220) -> BGR 约 (30, 220, 30)
+    frame[y1:y2, x1:x2] = (30, 220, 30)
+
+
+def _paint_red_rect(frame: np.ndarray, x1: int, y1: int, x2: int, y2: int) -> None:
+    # HSV 鲜红 (H=0, S=220, V=220) -> BGR (30, 30, 220)
+    frame[y1:y2, x1:x2] = (30, 30, 220)
+
+
+def _make_trade_port_frame(
+    store: VisionTemplateStore,
+    *,
+    berth_crates: dict[int, list[str]],
+) -> np.ndarray:
+    """合成贸易港口 3 泊位帧：berth_crates[1..3] 为长度 4 的 ['loaded'|'ready'|'shortage'] 列表。"""
+    frame = np.full((REF_WIN_H, REF_WIN_W, 3), (65, 55, 45), dtype=np.uint8)
+    _paste_anchor(frame, store, "trade_close_x")
+    berth_y = {1: (412, 455, 492), 2: (823, 866, 903), 3: (1234, 1277, 1314)}
+    crate_xs = (240, 378, 515, 653)
+    for b_idx, states in berth_crates.items():
+        cy, ny1, ny2 = berth_y[b_idx]
+        for c_idx, st in enumerate(states):
+            cx = crate_xs[c_idx]
+            if st == "loaded":
+                _paint_green_rect(frame, cx - 28, cy - 28, cx + 28, cy + 28)
+            elif st == "ready":
+                _paint_green_rect(frame, cx - 18, ny1 + 8, cx + 18, ny2 - 8)
+            # shortage -> 保持暗灰无绿像素
+    return frame
+
+
+def _make_trade_crate_card_frame(store: VisionTemplateStore) -> np.ndarray:
+    frame = np.full((REF_WIN_H, REF_WIN_W, 3), (70, 62, 54), dtype=np.uint8)
+    _paste_anchor(frame, store, "trade_close_x")
+    return frame
+
+
+def _make_alliance_cities_frame(
+    store: VisionTemplateStore, *, has_recommended_city: bool
+) -> np.ndarray:
+    frame = np.full((REF_WIN_H, REF_WIN_W, 3), (55, 60, 75), dtype=np.uint8)
+    if has_recommended_city:
+        # 首行第 1 张卡片左缘亮绿 👍 徽标 [83, 600]
+        _paint_green_rect(frame, 63, 580, 103, 620)
+    return frame
+
+
+def _make_guild_recruit_frame(
+    store: VisionTemplateStore,
+    slots: list[tuple[str, bool]],  # [(item_name, is_red_shortage), ...] len=3
+) -> np.ndarray:
+    frame = np.full((REF_WIN_H, REF_WIN_W, 3), (58, 52, 68), dtype=np.uint8)
+    slot_xs = (256, 447, 634)
+    for idx, (item_name, is_red) in enumerate(slots):
+        sx = slot_xs[idx]
+        _paste_scaled_item(frame, store, item_name, (sx, 1020), panel="guild")
+        if is_red:
+            _paint_red_rect(frame, sx - 50, 1085, sx - 10, 1120)
+    # 推荐功勋 +25% 绿胶囊
+    _paint_green_rect(frame, 380, 1290, 540, 1325)
+    return frame
+
+
+def _make_resident_panel_frame(
+    store: VisionTemplateStore,
+    items: list[tuple[str, bool]],  # [(item_name, is_red_shortage), ...] len 1..3
+    *,
+    green_submit_btn: bool = True,
+) -> np.ndarray:
+    frame = np.full((REF_WIN_H, REF_WIN_W, 3), (62, 58, 72), dtype=np.uint8)
+    _paste_anchor(frame, store, "red_back_btn")
+    xs_by_count = {1: (431,), 2: (330, 531), 3: (231, 431, 631)}
+    xs = xs_by_count[len(items)]
+    for idx, (item_name, is_red) in enumerate(items):
+        sx = xs[idx]
+        _paste_scaled_item(frame, store, item_name, (sx, 1320), panel="resident")
+        if is_red:
+            _paint_red_rect(frame, sx - 50, 1388, sx - 10, 1418)
+    if green_submit_btn:
+        # 底部亮绿 满足TA 按钮 [342..542, 1515..1600]
+        _paint_green_rect(frame, 355, 1525, 535, 1595)
+    return frame
+
+
+def _create_account_and_sink(tmp_path: Path) -> tuple[StateStore, EngineSink, int]:
+    store = StateStore(tmp_path / "stage2.db")
+    acc = store.create_account(
+        nickname="阶段2测试号",
+        channel="wechat",
+        server_name="1区",
+        server_no="1",
+        account_code="real-acc-s2",
+        sort_order=1,
+        engine_binding={"type": "wechat_vision", "windowTitle": "疯狂水世界"},
+        default_desired_config={},
+        default_card_prefs={},
+    )
+    return store, EngineSink(store), int(acc["id"])
+
+
+def _make_stage1_ledger(
+    stock: dict[str, int],
+    in_progress: dict[str, int] | None = None,
+) -> Stage1Result:
+    return Stage1Result(
+        camera_reset=True,
+        farm=FarmHarvestSnapshot(enabled=True),
+        factories={},
+        visited_buildings=("金属厂",),
+        loop_closed=True,
+        degraded_buildings=(),
+        collector=CollectorSnapshot(attempted=True, claimed=False),
+        stock=dict(stock),
+        in_progress=dict(in_progress or {}),
+        free_slots_by_building={"金属厂": 6},
+    )
+
+
+def _full_stage2_config(
+    demand_priority: list[str],
+    *,
+    cargo_daily_limit: int = 0,
+    guild_daily_limit: int = 0,
+    guild_shortage_mode: str = "produce",
+    resident_blocked: list[str] | None = None,
+    resident_skip_crops: bool = False,
+    resident_skip_metal: bool = False,
+    resident_stock_threshold: int = 0,
+) -> dict:
+    return {
+        "island": {
+            "cargo": True,
+            "cargoDailyLoadLimit": cargo_daily_limit,
+            "factory": {
+                "enabled": True,
+                "gain": True,
+                "produce": True,
+                "demandProduce": True,
+                "demandPriority": demand_priority,
+            },
+            "farm": {
+                "enabled": True,
+                "harvest": True,
+                "plantingEnabled": True,
+                "plantMode": "demand",
+                "seedFactory": True,
+                "demandPriority": demand_priority,
+            },
+            "resident": {
+                "enabled": True,
+                "dailyCap": 40,
+                "stockThreshold": resident_stock_threshold,
+                "skipCropOrders": resident_skip_crops,
+                "skipMetalOrders": resident_skip_metal,
+                "skipProductionRequiredOrders": False,
+                "blockedMaterials": resident_blocked or [],
+            },
+            "museum": {"enabled": True},  # unimplemented，测试必须零幽灵预留
+        },
+        "guild": {
+            "enabled": True,
+            "order": True,
+            "orderDailyLimit": guild_daily_limit,
+            "orderShortage": guild_shortage_mode,
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_stage2_trade_guild_resident_priority_reserves_stock_and_zero_item_icon_clicks(
+    tmp_path: Path,
+) -> None:
+    """trade > guild > resident：少缺箱泊位优先装货，高优未完结严锁库存预留，低优居民绝不侵占预留库存，且居民/募兵零点击需求图标。"""
+    from backend.engine.stage0_2_pipeline import Stage0To2Pipeline
+
+    db, sink, account_id = _create_account_and_sink(tmp_path)
+    tpl_store = VisionTemplateStore()
+
+    # 1. Trade frames:
+    #    Berth 1 缺 2 箱 (衣服 ready, 酒精 shortage)；Berth 2 缺 1 箱 (海藻酒 ready -> 优先装船!)；Berth 3 returning
+    f_trade_port = _make_trade_port_frame(
+        tpl_store,
+        berth_crates={
+            1: ["loaded", "loaded", "ready", "shortage"],
+            2: ["loaded", "loaded", "loaded", "ready"],
+        },
+    )
+    f_crate_b2 = _make_trade_crate_card_frame(tpl_store)
+    f_after_load_b2 = _make_trade_port_frame(
+        tpl_store,
+        berth_crates={
+            1: ["loaded", "loaded", "ready", "shortage"],
+            2: ["loaded", "loaded", "loaded", "loaded"],
+        },
+    )
+    f_crate_b1_ready = _make_trade_crate_card_frame(tpl_store)
+    f_after_load_b1 = _make_trade_port_frame(
+        tpl_store,
+        berth_crates={
+            1: ["loaded", "loaded", "loaded", "shortage"],
+            2: ["loaded", "loaded", "loaded", "loaded"],
+        },
+    )
+    f_crate_b1_short = _make_trade_crate_card_frame(tpl_store)
+
+    # 2. Guild frames: recommended city -> 3 slots (海藻酒 3, 衣服 2, 酒精 1)
+    #    注意 酒精 物理库存=1 但已被更高优 Trade 预留，因此募兵自由库存不足不得提交，但应为 海藻酒/衣服 建预留！
+    f_alliance_cities = _make_alliance_cities_frame(tpl_store, has_recommended_city=True)
+    f_guild_panel = _make_guild_recruit_frame(
+        tpl_store,
+        [("海藻酒", False), ("衣服", False), ("酒精", False)],
+    )
+
+    # 3. Resident frames:
+    #    槽位 0 要 海藻酒 x2（虽物理库存=3、游戏亮绿 满足TA，但已被 Guild 全部预留 -> 必须拒交！）
+    #    槽位 1 要 小麦种子 x2（自由库存=10，无预留 -> 允许提交！）
+    #    提交后重扫：槽位 1 刷新为 酒精 x2（缺货红字 -> 不交）
+    #    槽位 2, 3 空/无单
+    f_res_slot0 = _make_resident_panel_frame(tpl_store, [("海藻酒", False)], green_submit_btn=True)
+    f_res_slot1_ready = _make_resident_panel_frame(
+        tpl_store, [("小麦种子", False)], green_submit_btn=True
+    )
+    f_res_slot1_after = _make_resident_panel_frame(
+        tpl_store, [("酒精", True)], green_submit_btn=False
+    )
+    f_res_empty = _make_resident_panel_frame(tpl_store, [("酒精", True)], green_submit_btn=False)
+
+    bundle = build_offline_platform_ports(
+        frames=[
+            ("trade_port", f_trade_port),
+            ("crate_b2", f_crate_b2),
+            ("after_load_b2", f_after_load_b2),
+            ("crate_b1_ready", f_crate_b1_ready),
+            ("after_load_b1", f_after_load_b1),
+            ("crate_b1_short", f_crate_b1_short),
+            ("alliance_cities", f_alliance_cities),
+            ("guild_panel", f_guild_panel),
+            ("res_s0", f_res_slot0),
+            ("res_s1_ready", f_res_slot1_ready),
+            ("res_s1_after", f_res_slot1_after),
+            ("res_s2", f_res_empty),
+            ("res_s3", f_res_empty),
+        ],
+        template_store=tpl_store,
+        jitter_scale=0.0,
+    )
+
+    # Trade OCR
+    bundle.ocr.register("trade_port", "trade_berth_1_btn", [OcrLine("全部交货", 0.99)])
+    bundle.ocr.register("trade_port", "trade_berth_2_btn", [OcrLine("全部交货", 0.99)])
+    bundle.ocr.register("trade_port", "trade_berth_3_btn", [OcrLine("返回时间: 01:20:00", 0.99)])
+    bundle.ocr.register(
+        "crate_b2", "trade_crate_detail", [OcrLine("海藻酒", 0.99), OcrLine("需要: 5/2", 0.99)]
+    )
+    bundle.ocr.register(
+        "crate_b1_ready", "trade_crate_detail", [OcrLine("衣服", 0.99), OcrLine("需要: 6/4", 0.99)]
+    )
+    bundle.ocr.register(
+        "crate_b1_short", "trade_crate_detail", [OcrLine("酒精", 0.99), OcrLine("需要: 1/3", 0.99)]
+    )
+
+    # Guild OCR
+    bundle.ocr.register("guild_panel", "guild_slot_0", [OcrLine("3/3", 0.99)])
+    bundle.ocr.register("guild_panel", "guild_slot_1", [OcrLine("2/2", 0.99)])
+    bundle.ocr.register("guild_panel", "guild_slot_2", [OcrLine("1/1", 0.99)])
+
+    # Resident OCR (1-slot orders -> slot_0 at x=431)
+    bundle.ocr.register("res_s0", "resident_slot_count", [OcrLine("1", 0.99)])
+    bundle.ocr.register("res_s0", "resident_slot_0", [OcrLine("3/2", 0.99)])
+    bundle.ocr.register("res_s1_ready", "resident_slot_count", [OcrLine("1", 0.99)])
+    bundle.ocr.register("res_s1_ready", "resident_slot_0", [OcrLine("10/2", 0.99)])
+    bundle.ocr.register("res_s1_after", "resident_slot_count", [OcrLine("1", 0.99)])
+    bundle.ocr.register("res_s1_after", "resident_slot_0", [OcrLine("0/2", 0.99)])
+    bundle.ocr.register("res_s2", "resident_slot_count", [OcrLine("1", 0.99)])
+    bundle.ocr.register("res_s2", "resident_slot_0", [OcrLine("0/2", 0.99)])
+    bundle.ocr.register("res_s3", "resident_slot_count", [OcrLine("1", 0.99)])
+    bundle.ocr.register("res_s3", "resident_slot_0", [OcrLine("0/2", 0.99)])
+
+    safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-s2-1", sink=sink)
+    cfg = _full_stage2_config(["museum", "trade", "guild", "resident"])
+    projection = project_scheduling_config(cfg)
+    pipeline = Stage0To2Pipeline(
+        ports=bundle.ports,
+        safety=safety,
+        sink=sink,
+        account_id=account_id,
+        projection=projection,
+    )
+    stage1 = _make_stage1_ledger({"海藻酒": 5, "衣服": 6, "酒精": 1, "小麦种子": 10})
+
+    res = await pipeline.run_stage2(stage1)
+
+    # 1. 严格遵循裁剪后的 demandPriority（unimplemented museum 零幽灵预留）
+    assert res.executed_priority == ("trade", "guild", "resident")
+    assert "museum" not in res.reservations_by_source
+
+    # 2. Trade: Berth 2（缺 1 箱）先装海藻酒(2)并起航，Berth 1 装衣服(4)，酒精(1/3) 建预留 1
+    assert res.trade.crates_loaded_now == 2
+    assert res.trade.reserved_inventory == {"酒精": 1}
+    assert res.trade.unmet_demands == {"酒精": 3}
+
+    # 3. Guild: 因酒精已被 Trade 预留导致自由库存不足，不得提交；但为 海藻酒(3) & 衣服(2) 建立高优预留
+    assert res.guild.has_recommended_city is True
+    assert res.guild.submitted_now is False
+    assert res.guild.reserved_inventory == {"海藻酒": 3, "衣服": 2}
+    assert res.total_reserved == {"酒精": 1, "海藻酒": 3, "衣服": 2}
+
+    # 4. Resident: 槽位 0（海藻酒 2）因被 Guild 预留而拒交；槽位 1（小麦种子 2）使用自由库存成功交付
+    assert res.resident.submitted_count == 1
+    assert res.resident.consumed_inventory == {"小麦种子": 2}
+    assert "海藻酒" not in res.resident.consumed_inventory
+    assert any(r.skipped_reason == "reserved_for_higher_priority" for r in res.resident.records)
+
+    # 5. 严格零点击居民与募兵需求物品图标 + 100% 零命中 9 类付费硬黑名单
+    for act in bundle.raw_input.clicks:
+        assert act.x is not None and act.y is not None
+        # 居民订单物品图标区 (y ∈ [1250..1390]) 与募兵物品图标区 (y ∈ [960..1080])
+        if "resident" in act.label:
+            assert not (1250 <= act.y <= 1390), f"Clicked resident item icon: {act}"
+        if "guild" in act.label:
+            assert not (960 <= act.y <= 1080), f"Clicked guild item icon: {act}"
+    bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
+
+
+@pytest.mark.asyncio
+async def test_stage2_reordered_guild_before_trade_submits_guild_first_and_persists_ledger(
+    tmp_path: Path,
+) -> None:
+    """动态调整 demandPriority 为 guild > trade > resident 时，联盟募兵抢先使用库存整单提交并更新 SQLite 每日计数。"""
+    from backend.engine.stage0_2_pipeline import Stage0To2Pipeline
+
+    db, sink, account_id = _create_account_and_sink(tmp_path)
+    tpl_store = VisionTemplateStore()
+
+    f_alliance_cities = _make_alliance_cities_frame(tpl_store, has_recommended_city=True)
+    f_guild_panel = _make_guild_recruit_frame(
+        tpl_store,
+        [("海藻酒", False), ("衣服", False), ("酒精", False)],
+    )
+    f_after_guild = _make_guild_recruit_frame(
+        tpl_store,
+        [("海藻酒", True), ("衣服", True), ("酒精", True)],
+    )
+    # Trade Berth 1 需要 衣服 x3，但 Guild 已消耗衣服 2，仅余自由库存 2 -> 无法装货并预留 2
+    f_trade_port = _make_trade_port_frame(
+        tpl_store,
+        berth_crates={1: ["loaded", "loaded", "loaded", "ready"]},
+    )
+    f_crate = _make_trade_crate_card_frame(tpl_store)
+    f_res_short = _make_resident_panel_frame(tpl_store, [("衣服", False)], green_submit_btn=True)
+
+    bundle = build_offline_platform_ports(
+        frames=[
+            ("alliance_cities", f_alliance_cities),
+            ("guild_panel", f_guild_panel),
+            ("after_guild", f_after_guild),
+            ("trade_port", f_trade_port),
+            ("crate_b1", f_crate),
+            ("res_s0", f_res_short),
+            ("res_s1", f_res_short),
+            ("res_s2", f_res_short),
+            ("res_s3", f_res_short),
+        ],
+        template_store=tpl_store,
+        jitter_scale=0.0,
+    )
+    bundle.ocr.register("guild_panel", "guild_slot_0", [OcrLine("3/3", 0.99)])
+    bundle.ocr.register("guild_panel", "guild_slot_1", [OcrLine("4/2", 0.99)])
+    bundle.ocr.register("guild_panel", "guild_slot_2", [OcrLine("2/1", 0.99)])
+    bundle.ocr.register("trade_port", "trade_berth_1_btn", [OcrLine("全部交货", 0.99)])
+    bundle.ocr.register("trade_port", "trade_berth_2_btn", [OcrLine("返回时间: 01:00:00", 0.99)])
+    bundle.ocr.register("trade_port", "trade_berth_3_btn", [OcrLine("返回时间: 01:00:00", 0.99)])
+    bundle.ocr.register(
+        "crate_b1", "trade_crate_detail", [OcrLine("衣服", 0.99), OcrLine("需要: 2/3", 0.99)]
+    )
+    for rid in ("res_s0", "res_s1", "res_s2", "res_s3"):
+        bundle.ocr.register(rid, "resident_slot_count", [OcrLine("1", 0.99)])
+        bundle.ocr.register(rid, "resident_slot_0", [OcrLine("2/2", 0.99)])
+
+    safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-s2-2", sink=sink)
+    cfg = _full_stage2_config(["guild", "trade", "resident"])
+    projection = project_scheduling_config(cfg)
+    pipeline = Stage0To2Pipeline(
+        ports=bundle.ports,
+        safety=safety,
+        sink=sink,
+        account_id=account_id,
+        projection=projection,
+    )
+    stage1 = _make_stage1_ledger({"海藻酒": 3, "衣服": 4, "酒精": 2})
+
+    res = await pipeline.run_stage2(stage1)
+
+    assert res.executed_priority == ("guild", "trade", "resident")
+    assert res.guild.submitted_now is True
+    assert res.guild.orders_completed_today == 1
+    assert res.trade.crates_loaded_now == 0
+    assert res.trade.reserved_inventory == {"衣服": 2}
+    # 居民要衣服 2，因被 Trade 预留必须拒交
+    assert res.resident.submitted_count == 0
+
+    ledger = db.get_real_engine_daily_ledger(account_id, now_ms=bundle.clock.now_ms())
+    assert ledger["guildOrdersCompleted"] == 1
+    bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
+
+
+@pytest.mark.asyncio
+async def test_stage2_guild_guards_no_recommended_city_daily_cap_slot_gt_10_and_aid_no_decompose(
+    tmp_path: Path,
+) -> None:
+    """联盟募兵四大护栏：无推荐城跳过、达每日 5 次熔断、单槽 > 10 熔断、aid 缺货不向下拆解排产。"""
+    from backend.engine.stage0_2_pipeline import Stage0To2Pipeline
+
+    db, sink, account_id = _create_account_and_sink(tmp_path)
+    tpl_store = VisionTemplateStore()
+    stage1 = _make_stage1_ledger({"海藻酒": 0, "衣服": 5, "酒精": 5})
+
+    # A. 无推荐城自动跳过
+    bundle_a = build_offline_platform_ports(
+        frames=[("cities_no_rec", _make_alliance_cities_frame(tpl_store, has_recommended_city=False))],
+        template_store=tpl_store,
+        jitter_scale=0.0,
+    )
+    cfg_a = _full_stage2_config(["guild"])
+    cfg_a["island"]["cargo"] = False
+    cfg_a["island"]["resident"]["enabled"] = False
+    p_a = Stage0To2Pipeline(
+        ports=bundle_a.ports,
+        safety=SafetyRuntime(ports=bundle_a.ports, account_id=account_id, epoch="ep-a", sink=sink),
+        sink=sink,
+        account_id=account_id,
+        projection=project_scheduling_config(cfg_a),
+    )
+    res_a = await p_a.run_stage2(stage1)
+    assert res_a.guild.has_recommended_city is False
+    assert res_a.guild.skipped_reason == "guild_no_recommended_city"
+    assert res_a.guild.submitted_now is False
+    assert res_a.gap_plan.factory_net_gaps == {}
+    bundle_a.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
+
+    # B. 单槽需求 > 10（12 > 10）自动熔断停手且不拆解
+    bundle_b = build_offline_platform_ports(
+        frames=[
+            ("cities_rec", _make_alliance_cities_frame(tpl_store, has_recommended_city=True)),
+            ("guild_gt10", _make_guild_recruit_frame(tpl_store, [("海藻酒", True), ("衣服", False), ("酒精", False)])),
+        ],
+        template_store=tpl_store,
+        jitter_scale=0.0,
+    )
+    bundle_b.ocr.register("guild_gt10", "guild_slot_0", [OcrLine("0/12", 0.99)])
+    bundle_b.ocr.register("guild_gt10", "guild_slot_1", [OcrLine("5/2", 0.99)])
+    bundle_b.ocr.register("guild_gt10", "guild_slot_2", [OcrLine("5/2", 0.99)])
+    p_b = Stage0To2Pipeline(
+        ports=bundle_b.ports,
+        safety=SafetyRuntime(ports=bundle_b.ports, account_id=account_id, epoch="ep-b", sink=sink),
+        sink=sink,
+        account_id=account_id,
+        projection=project_scheduling_config(cfg_a),
+    )
+    res_b = await p_b.run_stage2(stage1)
+    assert res_b.guild.skipped_reason == "guild_slot_quantity_circuit_breaker"
+    assert res_b.guild.submitted_now is False
+    assert res_b.gap_plan.factory_net_gaps == {}
+    bundle_b.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
+
+    # C. guild.orderShortage == "aid" 缺货不向下拆解排产
+    cfg_aid = _full_stage2_config(["guild"], guild_shortage_mode="aid")
+    cfg_aid["island"]["cargo"] = False
+    cfg_aid["island"]["resident"]["enabled"] = False
+    bundle_c = build_offline_platform_ports(
+        frames=[
+            ("cities_rec", _make_alliance_cities_frame(tpl_store, has_recommended_city=True)),
+            ("guild_aid", _make_guild_recruit_frame(tpl_store, [("海藻酒", True), ("衣服", False), ("酒精", False)])),
+        ],
+        template_store=tpl_store,
+        jitter_scale=0.0,
+    )
+    bundle_c.ocr.register("guild_aid", "guild_slot_0", [OcrLine("0/3", 0.99)])
+    bundle_c.ocr.register("guild_aid", "guild_slot_1", [OcrLine("5/2", 0.99)])
+    bundle_c.ocr.register("guild_aid", "guild_slot_2", [OcrLine("5/2", 0.99)])
+    p_c = Stage0To2Pipeline(
+        ports=bundle_c.ports,
+        safety=SafetyRuntime(ports=bundle_c.ports, account_id=account_id, epoch="ep-c", sink=sink),
+        sink=sink,
+        account_id=account_id,
+        projection=project_scheduling_config(cfg_aid),
+    )
+    res_c = await p_c.run_stage2(stage1)
+    assert res_c.guild.shortage_blocked_by_aid is True
+    assert res_c.gap_plan.factory_net_gaps == {}
+    bundle_c.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
+
+    # D. 达到默认每日 5 次上限自动熔断，连联盟面板都零点击
+    await sink.update_daily_ledger(
+        account_id,
+        guild_orders_completed=5,
+        now_ms=bundle_c.clock.now_ms(),
+    )
+    bundle_d = build_offline_platform_ports(
+        frames=[],
+        template_store=tpl_store,
+        jitter_scale=0.0,
+        start_wall_ms=bundle_c.clock.now_ms(),
+    )
+    p_d = Stage0To2Pipeline(
+        ports=bundle_d.ports,
+        safety=SafetyRuntime(ports=bundle_d.ports, account_id=account_id, epoch="ep-d", sink=sink),
+        sink=sink,
+        account_id=account_id,
+        projection=project_scheduling_config(cfg_a),
+    )
+    res_d = await p_d.run_stage2(stage1)
+    assert res_d.guild.skipped_reason == "guild_daily_limit_reached"
+    assert bundle_d.raw_input.clicks == ()
+
+
+@pytest.mark.asyncio
+async def test_stage2_unexpected_shortage_modal_dismisses_immediately_with_zero_diamond_clicks(
+    tmp_path: Path,
+) -> None:
+    """第三层防误触：若装货后意外弹出 所需产品不足 弹窗，必须立即点右上角安全 ✕ 关闭，绝不触碰底部购买钻石按钮。"""
+    from backend.engine.stage0_2_pipeline import Stage0To2Pipeline
+
+    _, sink, account_id = _create_account_and_sink(tmp_path)
+    tpl_store = VisionTemplateStore()
+
+    f_trade_port = _make_trade_port_frame(
+        tpl_store,
+        berth_crates={1: ["loaded", "loaded", "loaded", "ready"]},
+    )
+    f_crate = _make_trade_crate_card_frame(tpl_store)
+    f_shortage_modal = np.full((REF_WIN_H, REF_WIN_W, 3), (40, 35, 45), dtype=np.uint8)
+    _paste_anchor(f_shortage_modal, tpl_store, "shortage_modal_close_x")
+
+    bundle = build_offline_platform_ports(
+        frames=[
+            ("trade_port", f_trade_port),
+            ("crate_card", f_crate),
+            ("shortage_modal", f_shortage_modal),
+        ],
+        template_store=tpl_store,
+        jitter_scale=0.0,
+    )
+    bundle.ocr.register("trade_port", "trade_berth_1_btn", [OcrLine("全部交货", 0.99)])
+    bundle.ocr.register("trade_port", "trade_berth_2_btn", [OcrLine("返回时间: 01:00:00", 0.99)])
+    bundle.ocr.register("trade_port", "trade_berth_3_btn", [OcrLine("返回时间: 01:00:00", 0.99)])
+    bundle.ocr.register(
+        "crate_card", "trade_crate_detail", [OcrLine("衣服", 0.99), OcrLine("需要: 5/2", 0.99)]
+    )
+    bundle.ocr.register(
+        "shortage_modal", "shortage_modal_title", [OcrLine("所需产品不足", 0.99)]
+    )
+
+    cfg = _full_stage2_config(["trade"])
+    cfg["guild"]["enabled"] = False
+    cfg["island"]["resident"]["enabled"] = False
+    pipeline = Stage0To2Pipeline(
+        ports=bundle.ports,
+        safety=SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-short", sink=sink),
+        sink=sink,
+        account_id=account_id,
+        projection=project_scheduling_config(cfg),
+    )
+
+    res = await pipeline.run_stage2(_make_stage1_ledger({"衣服": 5}))
+
+    assert res.trade.shortage_modal_dismissed == 1
+    assert res.trade.crates_loaded_now == 0
+    # 确认没有点击购买钻石区域且通过全部 9 类硬黑名单审计
+    bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
