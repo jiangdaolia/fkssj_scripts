@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { Modal } from 'ant-design-vue'
 import zhCN from 'ant-design-vue/es/locale/zh_CN'
+import CatalogOverridesDrawer from './components/CatalogOverridesDrawer.vue'
 import RedeemCodeDrawer from './components/RedeemCodeDrawer.vue'
 import RoleFormModal from './components/RoleFormModal.vue'
 import LogDrawer from './components/logs/LogDrawer.vue'
@@ -16,6 +17,7 @@ import {
   closeConfigCenterImmediate,
   desiredConfigStore,
   isConfigDraftDirty,
+  loadCatalogOverrides,
   openConfigCenterForAccount,
 } from './stores/desiredConfigStore'
 import type { RoleProfile } from './types/console'
@@ -89,6 +91,7 @@ function handleNavHome() {
 onMounted(() => {
   void loadRoles()
   void loadRedeemCodes()
+  void loadCatalogOverrides()
   startHomePollingLoop()
 })
 
@@ -128,6 +131,13 @@ onBeforeUnmount(() => {
             >
               游戏兑换码 ({{ consoleStore.redeemCodes.length }})
             </button>
+            <button
+              type="button"
+              class="ss-nav-tab"
+              @click="desiredConfigStore.catalogDrawerOpen = true"
+            >
+              词典扩展管理
+            </button>
           </nav>
         </div>
 
@@ -166,6 +176,7 @@ onBeforeUnmount(() => {
       :deleting-role="deletingRole"
     />
     <RedeemCodeDrawer v-model:open="consoleStore.redeemDrawerOpen" />
+    <CatalogOverridesDrawer v-model:open="desiredConfigStore.catalogDrawerOpen" />
     <LogDrawer
       v-model:open="logsDrawerOpen"
       v-model:role-id="activeLogsRoleId"

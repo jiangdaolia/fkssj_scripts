@@ -20,17 +20,23 @@ OPEN_ENTITY_OPTION_GROUPS: frozenset[str] = frozenset(
         "heroes",
         "petSpecies",
         "supplyAttributes",
+        "supplyBags",
         "materials",
         "orderMaterials",
+        "residentMaterials",
         "fortificationMaterials",
         "merchantMaterials",
         "merchantRewardItems",
+        "merchantRewards",
+        "rewards",
         "guildItems",
+        "seedStockItems",
         "buildingTypes",
         "antiqueSuits",
         "cargoRewards",
         "cities",
         "maps",
+        "moonSweepStages",
         "museumFactors",
         "equipTypes",
         "techs",
@@ -1071,8 +1077,103 @@ def validate_and_finalize_desired_config(
                             f"{path} 非法枚举值: {val!r}"
                         )
 
-    # 5. 五大子编辑器核心结构与跨字段不变量校验（为 #24 预留完整后端权威守卫）
+    # 5. 五大子编辑器核心结构、开放扩展字典键与跨字段不变量校验
+    # 5.0 作物种子库存字典扩展键、农作物序列与海盗扫荡开放实体检查
+    seed_stock = finalized.get("island", {}).get("factory", {}).get("seedStock", {})
+    if isinstance(seed_stock, dict):
+        known_seeds = {
+            str(o.get("value"))
+            for o in options_map.get("seedStockItems", [])
+            if isinstance(o, dict) and "value" in o
+        }
+        for seed_key, seed_val in seed_stock.items():
+            if not _is_finite_number(seed_val) or not (0 <= float(seed_val) <= 80):
+                raise ConfigValidationError(
+                    f"island.factory.seedStock.{seed_key} 必须在 0–80 之间"
+                )
+            if str(seed_key) not in known_seeds:
+                record_unknown(
+                    f"island.factory.seedStock.{seed_key}",
+                    "seedStockItems",
+                    str(seed_key),
+                )
+
+    crop_settings = finalized.get("island", {}).get("farm", {}).get("cropSettings", [])
+    if isinstance(crop_settings, list):
+        default_crops = {
+            str(c.get("itemId"))
+            for c in defaults_tree.get("island", {}).get("farm", {}).get("cropSettings", [])
+            if isinstance(c, dict) and "itemId" in c
+        }
+        known_crop_names = default_crops | {
+            str(o.get("value"))
+            for o in options_map.get("guildItems", [])
+            if isinstance(o, dict) and "value" in o
+        } | {
+            str(o.get("value"))
+            for o in options_map.get("materials", [])
+            if isinstance(o, dict) and "value" in o
+        }
+        for c_idx, c_row in enumerate(crop_settings):
+            if not isinstance(c_row, dict) or not str(c_row.get("itemId", "")).strip():
+                raise ConfigValidationError(f"island.farm.cropSettings[{c_idx}] 缺少有效 itemId")
+            c_stock = c_row.get("stock")
+            if c_stock is not None and (
+                not _is_finite_number(c_stock) or not (0 <= float(c_stock) <= 400)
+            ):
+                raise ConfigValidationError(
+                    f"island.farm.cropSettings[{c_idx}].stock 必须在 0–400 之间"
+                )
+            c_id = str(c_row["itemId"]).strip()
+            if c_id not in known_crop_names:
+                record_unknown(f"island.farm.cropSettings.{c_idx}.itemId", "materials", c_id)
+
+    sweep_types = finalized.get("world", {}).get("pirate", {}).get("sweepTypes", [])
+    if isinstance(sweep_types, list):
+        known_pirates = {
+            str(o.get("value"))
+            for o in options_map.get("pirates", [])
+            if isinstance(o, dict) and "value" in o
+        }
+        for s_idx, sw in enumerate(sweep_types):
+            if not isinstance(sw, dict) or not str(sw.get("type", "")).strip():
+                raise ConfigValidationError(f"world.pirate.sweepTypes[{s_idx}] 缺少有效 type")
+            sw_cnt = sw.get("count")
+            if sw_cnt is not None and (
+                not _is_finite_number(sw_cnt) or not (1 <= float(sw_cnt) <= 999)
+            ):
+                raise ConfigValidationError(
+                    f"world.pirate.sweepTypes[{s_idx}].count 必须在 1–999 之间或为空"
+                )
+            sw_type = str(sw["type"]).strip()
+            if sw_type not in known_pirates:
+                record_unknown(f"world.pirate.sweepTypes.{s_idx}.type", "pirates", sw_type)
+
     # 5.1 英雄补给拼图 (hero.supply.puzzle)
+    known_hero_ids = (
+        {
+            str(o.get("value"))
+            for o in options_map.get("heroes", [])
+            if isinstance(o, dict) and "value" in o
+        }
+        | {
+            str(o.get("id"))
+            for o in options_map.get("heroes", [])
+            if isinstance(o, dict) and "id" in o
+        }
+        | {
+            str(h.get("heroId"))
+            for h in catalog.get("dynamicSubCatalogs", {})
+            .get("formationAndEntities", {})
+            .get("heroes", [])
+            if isinstance(h, dict) and "heroId" in h
+        }
+    )
+    known_pet_species = {
+        str(o.get("value"))
+        for o in options_map.get("petSpecies", [])
+        if isinstance(o, dict) and "value" in o
+    }
     puzzle = supply.get("puzzle", {})
     if isinstance(puzzle, dict):
         r_min = puzzle.get("retainMinLevel", 1)
@@ -1081,11 +1182,6 @@ def validate_and_finalize_desired_config(
             raise ConfigValidationError(
                 "hero.supply.puzzle.retainMinLevel 不能大于 retainMaxLevel"
             )
-        known_hero_ids = {
-            str(o.get("value")) for o in options_map.get("heroes", []) if isinstance(o, dict)
-        } | {
-            str(o.get("id")) for o in options_map.get("heroes", []) if isinstance(o, dict) and "id" in o
-        }
         known_attr_ids = {
             int(o.get("value"))
             for o in options_map.get("supplyAttributes", [])
@@ -1144,12 +1240,33 @@ def validate_and_finalize_desired_config(
         fm = plan.get("formation")
         if not isinstance(fm, dict):
             raise ConfigValidationError(f"battle.formationPlans[{p_idx}].formation 必须为对象")
+        preset_id = fm.get("presetId")
+        if not isinstance(preset_id, int) or isinstance(preset_id, bool) or preset_id <= 0:
+            raise ConfigValidationError(f"阵型方案 {pname} 的 presetId 必须为正整数")
+        raw_pet_uid = fm.get("petUid")
+        if not isinstance(raw_pet_uid, str) or not raw_pet_uid.strip():
+            raise ConfigValidationError(f"阵型方案 {pname} 的 petUid 必须为非空字符串")
+        pet_uid = raw_pet_uid.strip()
+        if pet_uid.startswith("species:"):
+            species_name = pet_uid[len("species:") :].strip()
+            if not species_name:
+                raise ConfigValidationError(f"阵型方案 {pname} 的离线海兽品种名不能为空")
+            fm["petUid"] = f"species:{species_name}"
+            if species_name not in known_pet_species:
+                record_unknown(
+                    f"battle.formationPlans.{p_idx}.formation.petUid",
+                    "petSpecies",
+                    species_name,
+                )
+        else:
+            fm["petUid"] = pet_uid
+
         hps = fm.get("heroPositions", [])
         if not isinstance(hps, list) or len(hps) == 0 or len(hps) > 5:
             raise ConfigValidationError(f"battle.formationPlans[{p_idx}] 每套须包含 1–5 名英雄")
         seen_h: set[str] = set()
         seen_pos: set[tuple[int, int]] = set()
-        for hp in hps:
+        for h_idx, hp in enumerate(hps):
             if not isinstance(hp, dict):
                 raise ConfigValidationError("heroPositions 元素必须为对象")
             hid = str(hp.get("heroId", "")).strip()
@@ -1157,9 +1274,17 @@ def validate_and_finalize_desired_config(
             if not hid or hid in seen_h:
                 raise ConfigValidationError(f"阵型方案 {pname} 包含重复或空英雄 ID")
             seen_h.add(hid)
+            if hid not in known_hero_ids:
+                record_unknown(
+                    f"battle.formationPlans.{p_idx}.formation.heroPositions.{h_idx}.heroId",
+                    "heroes",
+                    hid,
+                )
             if not isinstance(pos, dict) or not _is_finite_number(pos.get("x")) or not _is_finite_number(pos.get("y")):
                 raise ConfigValidationError(f"阵型方案 {pname} 坐标无效")
             coord = (int(pos["x"]), int(pos["y"]))
+            if not (0 <= coord[0] <= 5 and 0 <= coord[1] <= 6):
+                raise ConfigValidationError(f"阵型方案 {pname} 棋盘坐标越界: {coord}")
             if coord in seen_pos:
                 raise ConfigValidationError(f"阵型方案 {pname} 存在重叠槽位坐标 {coord}")
             seen_pos.add(coord)
@@ -1179,7 +1304,22 @@ def validate_and_finalize_desired_config(
             if isinstance(c, dict) and "id" in c
         }
         for f_idx, fleet in enumerate(cw.get("fleets", [])):
-            if not isinstance(fleet, dict) or "orders" not in fleet:
+            if not isinstance(fleet, dict):
+                continue
+            if "orders" not in fleet:
+                goto_cid = fleet.get("gotoCityId", 0)
+                if (
+                    isinstance(goto_cid, int)
+                    and not isinstance(goto_cid, bool)
+                    and goto_cid > 0
+                    and known_cities_for_map
+                    and goto_cid not in known_cities_for_map
+                ):
+                    record_unknown(
+                        f"world.cityWar.fleets.{f_idx}.gotoCityId",
+                        "cities",
+                        goto_cid,
+                    )
                 continue
             orders = fleet["orders"]
             if not isinstance(orders, list):
@@ -1195,22 +1335,55 @@ def validate_and_finalize_desired_config(
                     raise ConfigValidationError(
                         f"城战舰队 {f_idx + 1} 指令 #{o_idx + 1} targetMode 非法: {order.get('targetMode')!r}"
                     )
+                if "defenderPowerPct" in order:
+                    d_pct = order["defenderPowerPct"]
+                    if not _is_finite_number(d_pct) or not (5 <= float(d_pct) <= 500):
+                        raise ConfigValidationError(
+                            f"城战舰队 {f_idx + 1} 指令 #{o_idx + 1} defenderPowerPct 须在 5–500 之间"
+                        )
+                if "minDefenders" in order:
+                    m_def = order["minDefenders"]
+                    if not _is_finite_number(m_def) or not (1 <= float(m_def) <= 1000):
+                        raise ConfigValidationError(
+                            f"城战舰队 {f_idx + 1} 指令 #{o_idx + 1} minDefenders 须在 1–1000 之间"
+                        )
+                if "followFleet" in order:
+                    f_flt = order["followFleet"]
+                    if not isinstance(f_flt, int) or isinstance(f_flt, bool) or f_flt not in (1, 2, 3):
+                        raise ConfigValidationError(
+                            f"城战舰队 {f_idx + 1} 指令 #{o_idx + 1} followFleet 仅允许 1–3"
+                        )
+                if "minOwnDefenders" in order:
+                    m_own = order["minOwnDefenders"]
+                    if not _is_finite_number(m_own) or float(m_own) < 0:
+                        raise ConfigValidationError(
+                            f"城战舰队 {f_idx + 1} 指令 #{o_idx + 1} minOwnDefenders 不能为负数"
+                        )
                 for c_field in ("cityIds", "excludeCityIds"):
                     c_list = order.get(c_field, [])
                     if not isinstance(c_list, list):
                         raise ConfigValidationError(f"城战指令 {c_field} 必须为数组")
+                    dedup_cids: list[int] = []
                     for cid in c_list:
                         if not isinstance(cid, int) or isinstance(cid, bool) or cid <= 0:
                             raise ConfigValidationError(f"城战城市 ID 必须为正整数: {cid!r}")
+                        if cid not in dedup_cids:
+                            dedup_cids.append(cid)
                         if known_cities_for_map and cid not in known_cities_for_map:
                             record_unknown(
                                 f"world.cityWar.fleets.{f_idx}.orders.{o_idx}.{c_field}",
                                 "cities",
                                 cid,
                             )
+                    order[c_field] = dedup_cids
 
     # 5.4 极限试炼分难度词条 (activity.ultraTrial.manual.difficulties)
     ut_manual = finalized.get("activity", {}).get("ultraTrial", {}).get("manual", {})
+    if isinstance(ut_manual, dict):
+        if "maxAttempts" in ut_manual:
+            max_att = ut_manual["maxAttempts"]
+            if not _is_finite_number(max_att) or not (0 <= float(max_att) <= 1000):
+                raise ConfigValidationError("activity.ultraTrial.manual.maxAttempts 须在 0–1000 之间")
     if isinstance(ut_manual, dict) and "difficulties" in ut_manual:
         diffs = ut_manual["difficulties"]
         if not isinstance(diffs, dict) or any(k not in ("0", "1", "2") for k in diffs.keys()):
@@ -1219,27 +1392,66 @@ def validate_and_finalize_desired_config(
             )
         ut_groups = catalog.get("dynamicSubCatalogs", {}).get("ultraTrial", {}).get("groups", [])
         known_level_ids: set[int] = set()
+        known_group_ids: set[int] = set()
+        level_to_group: dict[int, int] = {}
         for grp in ut_groups:
-            if not isinstance(grp, dict):
+            if not isinstance(grp, dict) or not isinstance(grp.get("id"), int):
                 continue
+            gid = int(grp["id"])
+            known_group_ids.add(gid)
             for lv in grp.get("levels", []):
                 if isinstance(lv, dict) and isinstance(lv.get("id"), int):
-                    known_level_ids.add(int(lv["id"]))
+                    lid = int(lv["id"])
+                    known_level_ids.add(lid)
+                    level_to_group[lid] = gid
         for dk, dplan in diffs.items():
             if not isinstance(dplan, dict):
                 raise ConfigValidationError(f"极限试炼难度 {dk} 配置必须为对象")
+            if "incremental" in dplan and not isinstance(dplan["incremental"], bool):
+                raise ConfigValidationError(f"极限试炼难度 {dk} incremental 必须为布尔值")
             aids = dplan.get("affixIds", [])
             if not isinstance(aids, list):
                 raise ConfigValidationError(f"极限试炼难度 {dk} affixIds 必须为数组")
+            chosen_groups: set[int] = set()
+            dedup_aids: list[int] = []
             for aid_val in aids:
                 if not isinstance(aid_val, int) or isinstance(aid_val, bool) or aid_val <= 0:
                     raise ConfigValidationError(f"极限试炼词条 ID 必须为正整数: {aid_val!r}")
-                if known_level_ids and aid_val not in known_level_ids:
+                if aid_val not in dedup_aids:
+                    dedup_aids.append(aid_val)
+                else:
+                    continue
+                if aid_val in level_to_group:
+                    grp_id = level_to_group[aid_val]
+                    if grp_id in chosen_groups:
+                        raise ConfigValidationError(
+                            f"极限试炼难度 {dk} 同一词条组 #{grp_id} 仅允许互斥单选一个星级"
+                        )
+                    chosen_groups.add(grp_id)
+                elif known_level_ids:
                     record_unknown(
                         f"activity.ultraTrial.manual.difficulties.{dk}.affixIds",
                         "ultraTrialAffixes",
                         aid_val,
                     )
+            dplan["affixIds"] = dedup_aids
+
+            aprio = dplan.get("affixPriority", [])
+            if not isinstance(aprio, list):
+                raise ConfigValidationError(f"极限试炼难度 {dk} affixPriority 必须为数组")
+            dedup_prio: list[int] = []
+            for gid_val in aprio:
+                if not isinstance(gid_val, int) or isinstance(gid_val, bool) or gid_val <= 0:
+                    raise ConfigValidationError(f"极限试炼词条组 ID 必须为正整数: {gid_val!r}")
+                if gid_val not in dedup_prio:
+                    dedup_prio.append(gid_val)
+                if known_group_ids and gid_val not in known_group_ids:
+                    record_unknown(
+                        f"activity.ultraTrial.manual.difficulties.{dk}.affixPriority",
+                        "ultraTrialGroups",
+                        gid_val,
+                    )
+            dplan["affixPriority"] = dedup_prio
 
     # 6. 搁浅货轮跨字段校验：固定奖励不可同时在排除列表，且按命中数筛选时有效候选 >= 2
     tl_fleets = finalized.get("world", {}).get("treasureLoot", {}).get("fleets", [])
@@ -1292,3 +1504,19 @@ def validate_and_finalize_desired_config(
                 )
 
     return finalized, unknown_refs
+
+
+def collect_unknown_catalog_refs(
+    config: dict[str, Any],
+    assets: StaticAssetBundle,
+    catalog: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """针对最新热合并词典只读扫描已持久化期望配置中的未收录开放实体引用。"""
+    try:
+        normalized = normalize_desired_config(config, assets, catalog)
+        _, unknown_refs = validate_and_finalize_desired_config(
+            normalized, assets, catalog
+        )
+        return unknown_refs
+    except ConfigValidationError:
+        return []
