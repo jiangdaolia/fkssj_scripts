@@ -32,6 +32,8 @@ async def test_health_endpoint_verifies_sqlite_wal_foreign_keys_and_all_static_a
     assert data["status"] == "ok"
     assert data["database"]["journalMode"] == "wal"
     assert data["database"]["foreignKeys"] is True
+    assert data["database"]["counts"]["realEngineDailyLedgers"] == 0
+    assert data["database"]["counts"]["realEngineRuntimeStates"] == 0
 
     assets = data["assets"]
     assert assets["schema"] == {
@@ -74,8 +76,8 @@ async def test_health_endpoint_verifies_sqlite_wal_foreign_keys_and_all_static_a
     }
     assert assets["recipes"] == {
         "schemaVersion": 1,
-        "itemCount": 70,
-        "craftedCount": 49,
+        "itemCount": 179,
+        "craftedCount": 158,
         "cropCount": 13,
         "gatherableCount": 7,
         "restrictedRawCount": 1,

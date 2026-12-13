@@ -335,6 +335,11 @@ async def test_delete_running_account_stops_engine_and_atomically_cascades_all_c
                     status="redeemed",
                     message="兑换成功",
                 )
+                await sink.increment_guild_orders_completed(aid, delta=1)
+                await sink.upsert_farm_plots(
+                    aid,
+                    {0: {"crop": "小麦", "plantedAt": 1_760_000_000_000}},
+                )
 
             before_counts = (await client.get("/api/health")).json()["data"]["database"]["counts"]
             assert before_counts == {
@@ -344,6 +349,8 @@ async def test_delete_running_account_stops_engine_and_atomically_cascades_all_c
                 "events": 2,
                 "redeemCodes": 1,
                 "redeemLedgerEntries": 2,
+                "realEngineDailyLedgers": 2,
+                "realEngineRuntimeStates": 2,
             }
 
             # 删除运行中的角色 1：必须先同步调用引擎 stop，再单事务级联清理所有子表记录
@@ -367,6 +374,8 @@ async def test_delete_running_account_stops_engine_and_atomically_cascades_all_c
                 "events": 1,
                 "redeemCodes": 1,
                 "redeemLedgerEntries": 1,
+                "realEngineDailyLedgers": 1,
+                "realEngineRuntimeStates": 1,
             }
 
 

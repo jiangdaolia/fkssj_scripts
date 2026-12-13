@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal, Mapping, Protocol
+from typing import Any, Iterable, Literal, Mapping, Protocol
 
-from backend.store.database import StateStore
+from backend.store.database import StateStore, _UNSET
 
 CapabilityStatus = Literal["mock", "connected", "partial", "unimplemented"]
 
@@ -214,4 +214,192 @@ class EngineSink:
             domain=domain,
             epoch=epoch,
             updated_at=updated_at,
+        )
+
+    # --- Real Engine Ledger & Runtime State ---
+
+    async def get_daily_ledger(
+        self,
+        account_id: int,
+        *,
+        day_key: str | None = None,
+        now_ms: int | None = None,
+    ) -> dict[str, Any]:
+        return self._store.get_real_engine_daily_ledger(
+            account_id, day_key=day_key, now_ms=now_ms
+        )
+
+    async def update_daily_ledger(
+        self,
+        account_id: int,
+        *,
+        day_key: str | None = None,
+        now_ms: int | None = None,
+        guild_orders_delta: int = 0,
+        guild_orders_completed: int | None = None,
+        cargo_loads_delta: int = 0,
+        cargo_loads_completed: int | None = None,
+        resident_orders_delta: int = 0,
+        resident_orders_completed: int | None = None,
+        trials_exhausted_patch: Mapping[str, bool] | None = None,
+        evening_tasks_claimed: bool | None = None,
+        fixed_reduction_calibrated: bool | None = None,
+        fixed_reduction_secs: int | None = None,
+        reduction_profile: Mapping[str, Any] | None = None,
+        add_observed_instant_items: Iterable[str] | None = None,
+        observed_instant_items: Iterable[str] | None = None,
+    ) -> dict[str, Any]:
+        return self._store.update_real_engine_daily_ledger(
+            account_id,
+            day_key=day_key,
+            now_ms=now_ms,
+            guild_orders_delta=guild_orders_delta,
+            guild_orders_completed=guild_orders_completed,
+            cargo_loads_delta=cargo_loads_delta,
+            cargo_loads_completed=cargo_loads_completed,
+            resident_orders_delta=resident_orders_delta,
+            resident_orders_completed=resident_orders_completed,
+            trials_exhausted_patch=trials_exhausted_patch,
+            evening_tasks_claimed=evening_tasks_claimed,
+            fixed_reduction_calibrated=fixed_reduction_calibrated,
+            fixed_reduction_secs=fixed_reduction_secs,
+            reduction_profile=reduction_profile,
+            add_observed_instant_items=add_observed_instant_items,
+            observed_instant_items=observed_instant_items,
+        )
+
+    async def increment_guild_orders_completed(
+        self,
+        account_id: int,
+        delta: int = 1,
+        *,
+        day_key: str | None = None,
+        now_ms: int | None = None,
+    ) -> dict[str, Any]:
+        return self._store.update_real_engine_daily_ledger(
+            account_id,
+            day_key=day_key,
+            now_ms=now_ms,
+            guild_orders_delta=delta,
+        )
+
+    async def mark_trial_exhausted(
+        self,
+        account_id: int,
+        trial_key: str,
+        *,
+        exhausted: bool = True,
+        day_key: str | None = None,
+        now_ms: int | None = None,
+    ) -> dict[str, Any]:
+        return self._store.update_real_engine_daily_ledger(
+            account_id,
+            day_key=day_key,
+            now_ms=now_ms,
+            trials_exhausted_patch={trial_key: exhausted},
+        )
+
+    async def mark_evening_tasks_claimed(
+        self,
+        account_id: int,
+        *,
+        claimed: bool = True,
+        day_key: str | None = None,
+        now_ms: int | None = None,
+    ) -> dict[str, Any]:
+        return self._store.update_real_engine_daily_ledger(
+            account_id,
+            day_key=day_key,
+            now_ms=now_ms,
+            evening_tasks_claimed=claimed,
+        )
+
+    async def save_fixed_reduction_calibration(
+        self,
+        account_id: int,
+        *,
+        fixed_reduction_secs: int,
+        reduction_profile: Mapping[str, Any] | None = None,
+        day_key: str | None = None,
+        now_ms: int | None = None,
+    ) -> dict[str, Any]:
+        return self._store.update_real_engine_daily_ledger(
+            account_id,
+            day_key=day_key,
+            now_ms=now_ms,
+            fixed_reduction_calibrated=True,
+            fixed_reduction_secs=fixed_reduction_secs,
+            reduction_profile=reduction_profile or {},
+        )
+
+    async def append_observed_instant_items(
+        self,
+        account_id: int,
+        items: Iterable[str],
+        *,
+        day_key: str | None = None,
+        now_ms: int | None = None,
+    ) -> dict[str, Any]:
+        return self._store.update_real_engine_daily_ledger(
+            account_id,
+            day_key=day_key,
+            now_ms=now_ms,
+            add_observed_instant_items=items,
+        )
+
+    async def get_runtime_state(self, account_id: int) -> dict[str, Any]:
+        return self._store.get_real_engine_runtime_state(account_id)
+
+    async def update_runtime_state(
+        self,
+        account_id: int,
+        *,
+        now_ms: int | None = None,
+        idle_chest_last_claimed_at: int | None = _UNSET,
+        idle_chest_next_due_at: int | None = _UNSET,
+        training_bubble_last_claimed_at: int | None = _UNSET,
+        training_bubble_next_due_at: int | None = _UNSET,
+        floater_last_scanned_at: int | None = _UNSET,
+        floater_next_due_at: int | None = _UNSET,
+        last_cooldown_tier: str | None = None,
+        next_wake_min_at: int | None = _UNSET,
+        next_wake_max_at: int | None = _UNSET,
+        next_wake_at: int | None = _UNSET,
+        farm_plots_replace: Mapping[int | str, Mapping[str, Any]] | None = None,
+        farm_plots_upsert: Mapping[int | str, Mapping[str, Any]] | None = None,
+        farm_plots_remove: Iterable[int | str] | None = None,
+        cooldowns_patch: Mapping[str, int | None] | None = None,
+    ) -> dict[str, Any]:
+        return self._store.update_real_engine_runtime_state(
+            account_id,
+            now_ms=now_ms,
+            idle_chest_last_claimed_at=idle_chest_last_claimed_at,
+            idle_chest_next_due_at=idle_chest_next_due_at,
+            training_bubble_last_claimed_at=training_bubble_last_claimed_at,
+            training_bubble_next_due_at=training_bubble_next_due_at,
+            floater_last_scanned_at=floater_last_scanned_at,
+            floater_next_due_at=floater_next_due_at,
+            last_cooldown_tier=last_cooldown_tier,
+            next_wake_min_at=next_wake_min_at,
+            next_wake_max_at=next_wake_max_at,
+            next_wake_at=next_wake_at,
+            farm_plots_replace=farm_plots_replace,
+            farm_plots_upsert=farm_plots_upsert,
+            farm_plots_remove=farm_plots_remove,
+            cooldowns_patch=cooldowns_patch,
+        )
+
+    async def upsert_farm_plots(
+        self,
+        account_id: int,
+        plots: Mapping[int | str, Mapping[str, Any]],
+        *,
+        remove_plots: Iterable[int | str] | None = None,
+        now_ms: int | None = None,
+    ) -> dict[str, Any]:
+        return self._store.update_real_engine_runtime_state(
+            account_id,
+            now_ms=now_ms,
+            farm_plots_upsert=plots,
+            farm_plots_remove=remove_plots,
         )
