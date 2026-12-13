@@ -37,6 +37,7 @@ class StaticAssetBundle:
     world_map_scenario_1: dict[str, Any]
     evt_state_sample: dict[str, Any]
     evt_history_sample: dict[str, Any]
+    recipes: dict[str, Any]
     health_summary: dict[str, Any]
 
     def clone_default_desired_config(self) -> dict[str, Any]:
@@ -135,6 +136,25 @@ def load_static_asset_bundle(assets_dir: Path | None = None) -> StaticAssetBundl
     if state_data.get("protocol") != 2 or history_data.get("protocol") != 2:
         raise RuntimeError("运行态脱敏样本协议版本必须为 protocol=2")
 
+    from backend.engine.scheduling_projector import load_and_validate_recipe_catalog
+
+    recipes_path = target_dir / "recipes.yaml"
+    try:
+        recipe_catalog = load_and_validate_recipe_catalog(recipes_path)
+    except Exception as exc:
+        raise RuntimeError(f"声明式配方资产 recipes.yaml 校验不通过: {exc}") from exc
+
+    recipe_summary = {
+        "schemaVersion": 1,
+        "itemCount": len(recipe_catalog),
+        "craftedCount": sum(1 for n in recipe_catalog.values() if n.category == "crafted"),
+        "cropCount": sum(1 for n in recipe_catalog.values() if n.category == "crop"),
+        "gatherableCount": sum(1 for n in recipe_catalog.values() if n.category == "gatherable"),
+        "restrictedRawCount": sum(
+            1 for n in recipe_catalog.values() if n.category == "restricted_raw"
+        ),
+    }
+
     max_bytes = (
         limits.get("maxJsonBytes")
         or limits.get("maxBytes")
@@ -190,6 +210,7 @@ def load_static_asset_bundle(assets_dir: Path | None = None) -> StaticAssetBundl
             "evtHistoryProtocol": history_data.get("protocol"),
             "evtHistoryEventCount": len(history_data.get("events", [])),
         },
+        "recipes": recipe_summary,
     }
 
     return StaticAssetBundle(
@@ -204,5 +225,6 @@ def load_static_asset_bundle(assets_dir: Path | None = None) -> StaticAssetBundl
         world_map_scenario_1=world_map_s1,
         evt_state_sample=evt_state_sample,
         evt_history_sample=evt_history_sample,
+        recipes=recipe_catalog,
         health_summary=health_summary,
     )

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from backend.catalog.provider import CatalogProvider
+from backend.engine.lifecycle import AccountLifecycleScheduler
 from backend.engine.protocol import ExecutionEngine
 from backend.schema.assets import StaticAssetBundle
 from backend.schema.normalizer import collect_unknown_catalog_refs
@@ -146,6 +148,10 @@ def _get_engine(request: Request, engine_type: str) -> ExecutionEngine:
     return engines.get(engine_type) or engines["mock"]
 
 
+def _get_lifecycle(request: Request) -> AccountLifecycleScheduler:
+    return request.app.state.lifecycle
+
+
 @router.get("/list")
 async def list_game_accounts(request: Request) -> dict[str, Any]:
     store = _get_store(request)
@@ -268,8 +274,12 @@ async def update_game_account(
     engine_type_changed = new_engine_type != old_engine_type
     was_started = bool(existing["isStarted"])
 
-    if engine_type_changed and was_started:
-        await _get_engine(request, old_engine_type).stop(account_id)
+    if engine_type_changed:
+        await _get_lifecycle(request).stop_and_wait(
+            account_id,
+            _get_engine(request, old_engine_type),
+            was_started=was_started,
+        )
 
     updated = store.update_account(
         account_id,
@@ -286,13 +296,6 @@ async def update_game_account(
     if engine_type_changed:
         rebind_epoch = f"rebind-{new_engine_type}-{account_id}-{updated['updatedAt']}"
         store.reset_runtime_snapshot_for_rebind(account_id, new_epoch=rebind_epoch)
-        if was_started:
-            store.set_account_started(account_id, True)
-            cfg = store.get_account_config(account_id)
-            assert cfg is not None
-            await _get_engine(request, new_engine_type).start(
-                account_id, cfg["desiredConfig"], int(cfg["configRevision"])
-            )
         updated = store.get_account(account_id)
 
     return {
@@ -308,15 +311,22 @@ async def start_game_account(account_id: int, request: Request) -> dict[str, Any
     existing = store.get_account(account_id)
     if existing is None:
         raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
-    if existing["isStarted"]:
+    if existing["isStarted"] and existing.get("runStatus") != "error":
         return {"code": 200, "success": True, "data": existing}
 
     cfg = store.get_account_config(account_id)
     assert cfg is not None
-    store.set_account_started(account_id, True)
+    accepted = store.begin_account_start(account_id)
     engine = _get_engine(request, str(existing["engineBinding"].get("engineType", "mock")))
-    await engine.start(account_id, cfg["desiredConfig"], int(cfg["configRevision"]))
-    return {"code": 200, "success": True, "data": store.get_account(account_id)}
+    _get_lifecycle(request).schedule_start(
+        account_id,
+        engine,
+        cfg["desiredConfig"],
+        int(cfg["configRevision"]),
+    )
+    # 让出一次事件循环微步使后台任务启动至首个真实异步挂起点，但不等待慢速 I/O 完成
+    await asyncio.sleep(0)
+    return {"code": 200, "success": True, "data": accepted}
 
 
 @router.post("/{account_id}/stop")
@@ -325,12 +335,15 @@ async def stop_game_account(account_id: int, request: Request) -> dict[str, Any]
     existing = store.get_account(account_id)
     if existing is None:
         raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
+    if not existing["isStarted"] and not existing.get("syncing"):
+        updated = store.set_account_started(account_id, False)
+        return {"code": 200, "success": True, "data": updated}
 
+    accepted = store.begin_account_stop(account_id)
     engine = _get_engine(request, str(existing["engineBinding"].get("engineType", "mock")))
-    if existing["isStarted"]:
-        await engine.stop(account_id)
-    updated = store.set_account_started(account_id, False)
-    return {"code": 200, "success": True, "data": updated}
+    _get_lifecycle(request).schedule_stop(account_id, engine)
+    await asyncio.sleep(0)
+    return {"code": 200, "success": True, "data": accepted}
 
 
 @router.delete("/{account_id}")
@@ -340,9 +353,12 @@ async def delete_game_account(account_id: int, request: Request) -> dict[str, An
     if existing is None:
         raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
 
-    if existing["isStarted"]:
-        engine = _get_engine(request, str(existing["engineBinding"].get("engineType", "mock")))
-        await engine.stop(account_id)
+    engine = _get_engine(request, str(existing["engineBinding"].get("engineType", "mock")))
+    await _get_lifecycle(request).stop_and_wait(
+        account_id,
+        engine,
+        was_started=bool(existing["isStarted"]),
+    )
 
     deleted = store.delete_account(account_id)
     if not deleted:

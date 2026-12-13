@@ -284,6 +284,57 @@ describe('世界地图纯函数领域模块 (worldMapDomain)', () => {
     expect(staleFrozen.frozen).toBe(true)
     expect(staleFrozen.freezeReason).toBe('stale')
     expect(staleFrozen.progress).toBeCloseTo(0.25, 4)
+
+    // 5. 状态切换零跳变回归：即便快照携带近似/截断的 route.progress，在线与进入休息/离线/停止/过期冻结瞬间也共用同一时间锚点公式，坐标与倒计时零跳变
+    const mismatchedProgressFleet: WorldMapSnapshotFleet = {
+      ...fleet,
+      route: {
+        startAt: 1_797_138_880,
+        endAt: 1_797_139_180, // 总航程 300s，serverSec=1_797_139_000 对应精确进度 120/300 = 0.40，剩 180s
+        from: { x: 1000, y: 1200 },
+        to: { x: 7000, y: 5200 },
+        progress: 0.1, // 模拟截断/失配的旧 progress 字段
+        remainingSeconds: 192,
+      },
+    }
+    const anchorSec = 1_797_139_000
+    const anchorMs = 1_797_139_000_000
+
+    const onlineAtAnchor = interpolateFleetMarch(mismatchedProgressFleet, {
+      nowMs: anchorMs,
+      snapshotUpdatedAtMs: anchorMs,
+      serverTimeSec: anchorSec,
+      online: true,
+      runStatus: 'running',
+      stale: false,
+      mapInfo: S1_RAW.mapInfo,
+    })
+    const restingAtAnchor = interpolateFleetMarch(mismatchedProgressFleet, {
+      nowMs: anchorMs + 300_000,
+      snapshotUpdatedAtMs: anchorMs,
+      serverTimeSec: anchorSec,
+      online: true,
+      runStatus: 'resting',
+      stale: false,
+      mapInfo: S1_RAW.mapInfo,
+    })
+    const stoppedAtAnchor = interpolateFleetMarch(mismatchedProgressFleet, {
+      nowMs: anchorMs + 300_000,
+      snapshotUpdatedAtMs: anchorMs,
+      serverTimeSec: anchorSec,
+      online: false,
+      runStatus: 'stopped',
+      stale: false,
+      mapInfo: S1_RAW.mapInfo,
+    })
+
+    expect(onlineAtAnchor.progress).toBeCloseTo(0.4, 6)
+    expect(restingAtAnchor.progress).toBeCloseTo(onlineAtAnchor.progress, 6)
+    expect(stoppedAtAnchor.progress).toBeCloseTo(onlineAtAnchor.progress, 6)
+    expect(restingAtAnchor.currentSvg).toEqual(onlineAtAnchor.currentSvg)
+    expect(stoppedAtAnchor.currentSvg).toEqual(onlineAtAnchor.currentSvg)
+    expect(restingAtAnchor.remainingSeconds).toBe(onlineAtAnchor.remainingSeconds)
+    expect(stoppedAtAnchor.remainingSeconds).toBe(onlineAtAnchor.remainingSeconds)
   })
 
   it('11 类地图图层开关默认值准确，且联盟/兵线筛选与 S2 281 城 geometryAvailable=false 降级视图完整可用', () => {

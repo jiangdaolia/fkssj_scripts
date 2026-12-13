@@ -28,14 +28,20 @@ export function applyOptimisticStopTransition(role: RoleProfile): RoleProfile {
 }
 
 function mapRecordToRunStatus(rec: PlayerRecordItem, currentStatus: RoleRunStatus): RoleRunStatus {
+  const rtStatus = rec.runtime?.status || rec.status
+  if (rtStatus === 'error' || rec.status === 'error') {
+    return 'error'
+  }
   if (!rec.isStarted) {
+    if (rtStatus === 'stopping' || rec.runtime?.syncing) {
+      return 'stopping'
+    }
     return 'stopped'
   }
-  const rtStatus = rec.runtime?.status || rec.status
   if (rec.isOnline) {
     return rtStatus === 'resting' ? 'resting' : 'running'
   }
-  if (rtStatus === 'starting' || currentStatus === 'starting') {
+  if (rtStatus === 'starting' || currentStatus === 'starting' || rec.runtime?.syncing) {
     return rtStatus === 'offline' ? 'offline' : 'starting'
   }
   return 'offline'

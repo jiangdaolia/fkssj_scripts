@@ -4,30 +4,7 @@ import type {
   ShareExportResponse,
   SharePreviewResponse,
 } from '../engine/shareDomain'
-
-interface ApiEnvelope<T> {
-  code: number
-  success?: boolean
-  msg?: string
-  detail?: string | Array<{ msg?: string }>
-  data: T
-}
-
-async function parseJsonOrThrow<T>(resp: Response): Promise<T> {
-  const body = (await resp.json().catch(() => ({}))) as Partial<ApiEnvelope<T>>
-  if (!resp.ok || body.success === false) {
-    let message = `HTTP ${resp.status}`
-    if (typeof body.detail === 'string') {
-      message = body.detail
-    } else if (Array.isArray(body.detail) && body.detail[0]?.msg) {
-      message = body.detail[0].msg
-    } else if (typeof body.msg === 'string') {
-      message = body.msg
-    }
-    throw new Error(message)
-  }
-  return body.data as T
-}
+import { parseJsonOrThrow } from './httpClient'
 
 export interface ExportShareRequest {
   accountId?: number
@@ -42,7 +19,6 @@ export interface PreviewShareRequest {
   jsonPayload?: Record<string, any>
   sourceAccountId?: number
   tabs?: string[]
-  mergeMode?: 'tabs_replace' | 'patch'
 }
 
 export interface BatchPatchRequest {
@@ -52,7 +28,6 @@ export interface BatchPatchRequest {
   sourceAccountId?: number
   sourceConfig?: Record<string, any>
   tabs?: string[]
-  mergeMode?: 'tabs_replace' | 'patch'
   source?: 'share_import' | 'copy_from'
   note?: string
 }

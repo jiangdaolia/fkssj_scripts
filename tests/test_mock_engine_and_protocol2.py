@@ -644,3 +644,167 @@ async def test_real_engine_zero_mock_pollution_on_rebind_capabilities_and_card_p
                 await client.get(f"/api/game-accounts/{aid}/card-prefs")
             ).json()["data"]
             assert get_prefs == put_prefs
+
+
+async def _run_segmented_advance_scenario(
+    db_path: Path, *, seed: int, t0: int, step_targets: list[int]
+) -> dict[str, Any]:
+    clock_now = [t0]
+    app = create_app(
+        db_path=db_path,
+        clock=lambda: clock_now[0],
+        mock_seed=seed,
+        enable_mock_background_loop=False,
+    )
+    async with app.router.lifespan_context(app):
+        mock_engine = app.state.engines["mock"]
+        assert isinstance(mock_engine, MockEngine)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            created = (
+                await client.post(
+                    "/api/game-accounts",
+                    json={
+                        "nickname": "分段步进幂等号",
+                        "channel": "微信小游戏",
+                        "serverName": "101服",
+                        "engineBinding": {"engineType": "mock"},
+                    },
+                )
+            ).json()["data"]
+            aid = created["id"]
+            await client.post(f"/api/game-accounts/{aid}/start", json={})
+            await app.state.lifecycle.drain()
+
+            for target in step_targets:
+                clock_now[0] = target
+                await mock_engine.advance_to(target)
+
+            state = (await client.get(f"/api/game-accounts/evt-state?id={aid}")).json()["data"]
+            history = (
+                await client.get(f"/api/game-accounts/evt-history?id={aid}&limit=200")
+            ).json()["data"]
+            return {"state": state, "history": history}
+
+
+@pytest.mark.asyncio
+async def test_mock_engine_advance_to_is_chunk_invariant_across_10m_vs_two_5m_and_uneven_substeps(
+    tmp_path: Path,
+) -> None:
+    """回归测试：同一会话一次推进 10 分钟与分两次各推进 5 分钟（及非对齐子步进）产出一模一样的快照、聊天游标与事件历史，且舰队行军 progress 与起止时间戳公式严格自洽。"""
+    t0 = _ts_ms(2026, 12, 13, 10, 0, 0)
+    t_end = t0 + 600_000  # +10 分钟
+
+    one_shot = await _run_segmented_advance_scenario(
+        tmp_path / "one_10m" / "console.db",
+        seed=20268899,
+        t0=t0,
+        step_targets=[t_end],
+    )
+    two_halves = await _run_segmented_advance_scenario(
+        tmp_path / "two_5m" / "console.db",
+        seed=20268899,
+        t0=t0,
+        step_targets=[t0 + 300_000, t_end],
+    )
+    uneven_substeps = await _run_segmented_advance_scenario(
+        tmp_path / "uneven" / "console.db",
+        seed=20268899,
+        t0=t0,
+        step_targets=[t0 + 7_300, t0 + 185_000, t0 + 412_900, t_end],
+    )
+
+    assert one_shot["state"] == two_halves["state"]
+    assert one_shot["state"] == uneven_substeps["state"]
+    assert one_shot["history"] == two_halves["history"]
+    assert one_shot["history"] == uneven_substeps["history"]
+
+    # 校验世界舰队 route.progress 与 (serverTime - startAt) / (endAt - startAt) 严格一致，零切换跳变
+    world_proj = one_shot["state"]["modules"]["运行状态"]["layout"]["projection"]["world"]
+    server_sec = world_proj["serverTime"]
+    marching_fleet = next(f for f in world_proj["map"]["fleets"] if f["route"] is not None)
+    route = marching_fleet["route"]
+    expected_progress = (server_sec - route["startAt"]) / (route["endAt"] - route["startAt"])
+    assert route["progress"] == pytest.approx(expected_progress, abs=1e-9)
+    assert route["remainingSeconds"] == route["endAt"] - server_sec
+
+
+@pytest.mark.asyncio
+async def test_evt_history_enforces_24h_display_window_while_retaining_72h_storage_gc(
+    tmp_path: Path,
+) -> None:
+    """回归测试：evt-history 抽屉查询（首屏、游标分页与模块计数）严格过滤近 24 小时展示窗口，同时保留状态仓 72h 存储与 GC 边界。"""
+    t_now = _ts_ms(2026, 12, 16, 12, 0, 0)
+    clock_now = [t_now]
+    app = create_app(
+        db_path=tmp_path / "window_24h" / "console.db",
+        clock=lambda: clock_now[0],
+        enable_mock_background_loop=False,
+    )
+    async with app.router.lifespan_context(app):
+        sink = app.state.sink
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            role = (
+                await client.post(
+                    "/api/game-accounts",
+                    json={"nickname": "24h窗口测试号", "channel": "微信小游戏"},
+                )
+            ).json()["data"]
+            aid = role["id"]
+            ep = "win24-ep-1"
+            await sink.activate_epoch(aid, ep)
+
+            # 分别写入 80h 前（应被 72h GC 物理删除）、48h 前（保留在库中但超出 24h 展示窗）、23h 前与 1h 前事件
+            ts_80h = t_now - 80 * 3600 * 1000
+            ts_48h = t_now - 48 * 3600 * 1000
+            ts_23h = t_now - 23 * 3600 * 1000
+            ts_1h = t_now - 1 * 3600 * 1000
+
+            seqs = await sink.append_events_batch(
+                aid,
+                [
+                    {"epoch": ep, "ts": ts_80h, "module": "工厂", "status": "info", "title": "80小时前超期事件"},
+                    {"epoch": ep, "ts": ts_48h, "module": "农田", "status": "info", "title": "48小时前存储保留事件"},
+                    {"epoch": ep, "ts": ts_23h, "module": "工厂", "status": "success", "title": "23小时前窗口内事件"},
+                    {"epoch": ep, "ts": ts_1h, "module": "贸易港口", "status": "success", "title": "1小时前最新事件"},
+                ],
+            )
+            assert len(seqs) == 4
+            seq_48h = seqs[1]
+
+            hist = (await client.get(f"/api/game-accounts/evt-history?id={aid}&limit=50")).json()["data"]
+            titles = [e["title"] for e in hist["events"]]
+            assert titles == ["1小时前最新事件", "23小时前窗口内事件"]
+            assert hist["availableFrom"] == ts_23h
+            assert hist["retainedFrom"] == ts_48h
+            mod_counts = {m["module"]: m["count"] for m in hist["modules"]}
+            assert mod_counts == {"工厂": 1, "贸易港口": 1}
+            assert "农田" not in mod_counts
+
+            # 游标回翻第一页（limit=1）到第二页后，hasMore 必须为 False（绝不翻出 48h 前的事件）
+            p1 = (await client.get(f"/api/game-accounts/evt-history?id={aid}&limit=1")).json()["data"]
+            assert [e["title"] for e in p1["events"]] == ["1小时前最新事件"]
+            assert p1["hasMore"] is True
+            p2 = (
+                await client.get(
+                    f"/api/game-accounts/evt-history?id={aid}&limit=1&cursor={p1['nextCursor']}"
+                )
+            ).json()["data"]
+            assert [e["title"] for e in p2["events"]] == ["23小时前窗口内事件"]
+            assert p2["hasMore"] is False
+
+            # 持超出 24h 窗口的 48h 游标请求返回 410 Gone
+            cursor_48h = f"v2:{ep}:{ts_48h}:{seq_48h}"
+            gone_48h = await client.get(
+                f"/api/game-accounts/evt-history?id={aid}&cursor={cursor_48h}"
+            )
+            assert gone_48h.status_code == 410
+
+            # 状态仓底层仍保留 72h 内的 3 条记录（48h、23h、1h），80h 记录已被 GC 清理
+            health = (await client.get("/api/health")).json()["data"]
+            assert health["database"]["counts"]["events"] == 3
+
+

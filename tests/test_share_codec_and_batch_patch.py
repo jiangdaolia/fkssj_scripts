@@ -419,39 +419,17 @@ async def test_share_preview_enforces_security_limits_legacy_migrations_and_unkn
             )
 
 
-class BatchHotUpdateRecordingEngine:
-    """实现公开 ExecutionEngine 协议的记录桩，用于验证批量 patch 仅通知校验通过且运行中的角色。"""
-
-    def __init__(self) -> None:
-        self.updates: list[tuple[int, int, dict[str, Any]]] = []
-
-    def get_capabilities(self) -> Mapping[str, str]:
-        return {"default": "mock"}
-
-    async def start(
-        self, account_id: int, desired_config: dict[str, Any], config_revision: int
-    ) -> None:
-        return None
-
-    async def stop(self, account_id: int) -> None:
-        return None
-
-    async def on_config_updated(
-        self, account_id: int, desired_config: dict[str, Any], config_revision: int
-    ) -> None:
-        self.updates.append((account_id, config_revision, copy.deepcopy(desired_config)))
-
-    async def on_redeem_codes_updated(self) -> None:
-        return None
-
-
 @pytest.mark.asyncio
 async def test_batch_patch_isolates_conflicting_accounts_notifies_running_engines_and_records_revisions(
     tmp_path: Path,
 ) -> None:
     db_path = tmp_path / "data" / "console.db"
-    recorder = BatchHotUpdateRecordingEngine()
-    app = create_app(db_path=db_path, engines={"mock": recorder})
+    clock_now = [1_797_138_000_000]
+    app = create_app(
+        db_path=db_path,
+        clock=lambda: clock_now[0],
+        enable_mock_background_loop=False,
+    )
 
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(
@@ -484,45 +462,66 @@ async def test_batch_patch_isolates_conflicting_accounts_notifies_running_engine
             id_conflict = role_conflict["id"]
             id_ok_stop = role_ok_stopped["id"]
 
-            # 设置 role_conflict 的 retainMaxLevel = 4（合法保存为 v2）
+            # 设置 role_ok_running 的 island.factory.produce = False（保存为 v2），用于一并验证所选页签先重置为默认树再叠加 delta
+            cfg_run = (await client.get(f"/api/game-accounts/{id_ok_run}/config")).json()["data"][
+                "desiredConfig"
+            ]
+            cfg_run["island"]["factory"]["produce"] = False
+            assert (
+                await client.put(
+                    f"/api/game-accounts/{id_ok_run}/config", json={"desiredConfig": cfg_run}
+                )
+            ).status_code == 200
+
+            # 在 role_conflict 未勾选的 hero 页签注入历史跨字段失配（retainMinLevel=7 > retainMaxLevel=4，保存为 v2）
             cfg_c = (await client.get(f"/api/game-accounts/{id_conflict}/config")).json()["data"][
                 "desiredConfig"
             ]
-            cfg_c["hero"]["supply"]["puzzle"]["retainMinLevel"] = 1
+            cfg_c["hero"]["supply"]["puzzle"]["retainMinLevel"] = 7
             cfg_c["hero"]["supply"]["puzzle"]["retainMaxLevel"] = 4
-            assert (
-                await client.put(
-                    f"/api/game-accounts/{id_conflict}/config", json={"desiredConfig": cfg_c}
-                )
-            ).status_code == 200
+            app.state.store.save_account_config(
+                id_conflict,
+                desired_config=cfg_c,
+                source="manual_save",
+                note="模拟存量跨字段冲突配置",
+            )
 
             # 启动 role_ok_running 与 role_conflict，停机保留 role_ok_stopped
             assert (await client.post(f"/api/game-accounts/{id_ok_run}/start", json={})).status_code == 200
             assert (await client.post(f"/api/game-accounts/{id_conflict}/start", json={})).status_code == 200
+            await app.state.lifecycle.drain()
 
-            # 1. 构造局部补丁：将 hero.supply.puzzle.retainMinLevel 改为 6（对 retainMaxLevel=4 的冲突号会触发跨字段校验失败）
+            # 0. 验证任何跳过页签默认树复位的额外 mergeMode='patch' 参数已被彻底移除（返回 422）
             patch_json = {
-                "hero": {
-                    "supply": {
-                        "puzzle": {
-                            "retainMinLevel": 6,
-                        }
+                "island": {
+                    "factory": {
+                        "keepStock": 45,
                     }
                 }
             }
+            rejected_patch_mode = await client.post(
+                "/api/console/batch-patch/preview",
+                json={
+                    "targetAccountIds": [id_ok_run],
+                    "jsonPayload": patch_json,
+                    "tabs": ["island"],
+                    "mergeMode": "patch",
+                },
+            )
+            assert rejected_patch_mode.status_code == 422
 
-            # 先执行批量预检：返回逐角色预检摘要（2 个 ready、1 个 conflict、1 个 not_found）
+            # 1. 先执行批量预检（严格执行先重置 island 为默认树再叠加 keepStock=45）：返回 2 个 ready、1 个 conflict、1 个 not_found
             preview_resp = await client.post(
                 "/api/console/batch-patch/preview",
                 json={
                     "targetAccountIds": [id_ok_run, id_conflict, id_ok_stop, 99999],
                     "jsonPayload": patch_json,
-                    "tabs": ["hero"],
-                    "mergeMode": "patch",
+                    "tabs": ["island"],
                 },
             )
             assert preview_resp.status_code == 200
             p_data = preview_resp.json()["data"]
+            assert "mergeMode" not in p_data
             assert p_data["summary"] == {
                 "total": 4,
                 "readyCount": 2,
@@ -531,21 +530,20 @@ async def test_batch_patch_isolates_conflicting_accounts_notifies_running_engine
             }
             by_id = {item["accountId"]: item for item in p_data["results"]}
             assert by_id[id_ok_run]["status"] == "ready"
-            assert by_id[id_ok_run]["changeCount"] == 1
+            assert by_id[id_ok_run]["changeCount"] == 2  # produce 复位为默认 True + keepStock 改为 45
             assert by_id[id_ok_stop]["status"] == "ready"
             assert by_id[id_conflict]["status"] == "conflict"
             assert "retainMinLevel" in by_id[id_conflict]["error"]
             assert by_id[99999]["status"] == "not_found"
 
-            # 2. 执行多角色批量 patch：隔离冲突角色，兼容角色原子递增 revision、写入 share_import 历史、仅热通知运行中角色
+            # 2. 执行多角色批量导入：隔离冲突角色，兼容角色原子递增 revision、写入 share_import 历史、仅热通知运行中角色
             exec_resp = await client.post(
                 "/api/console/batch-patch",
                 json={
                     "targetAccountIds": [id_ok_run, id_conflict, id_ok_stop, 99999],
                     "jsonPayload": patch_json,
-                    "tabs": ["hero"],
-                    "mergeMode": "patch",
-                    "note": "批量调高补给保留下限",
+                    "tabs": ["island"],
+                    "note": "批量同步基地备货水位",
                 },
             )
             assert exec_resp.status_code == 200
@@ -558,7 +556,7 @@ async def test_batch_patch_isolates_conflicting_accounts_notifies_running_engine
             }
             res_by_id = {item["accountId"]: item for item in e_data["results"]}
             assert res_by_id[id_ok_run]["success"] is True
-            assert res_by_id[id_ok_run]["configRevision"] == 2
+            assert res_by_id[id_ok_run]["configRevision"] == 3
             assert res_by_id[id_ok_run]["notifiedEngine"] is True
 
             assert res_by_id[id_ok_stop]["success"] is True
@@ -572,25 +570,37 @@ async def test_batch_patch_isolates_conflicting_accounts_notifies_running_engine
 
             assert res_by_id[99999]["success"] is False
 
-            # 验证仅运行中且校验通过的 id_ok_run 收到了 on_config_updated 热通知
-            assert len(recorder.updates) == 1
-            assert recorder.updates[0][0] == id_ok_run
-            assert recorder.updates[0][1] == 2
-            assert recorder.updates[0][2]["hero"]["supply"]["puzzle"]["retainMinLevel"] == 6
+            # 验证仅运行中且校验通过的 id_ok_run 收到了真实引擎热通知（evt-history 产生 #v3 热更新事件，停机号仍为离线），且 island 页签未包含在补丁内的 produce 已复位为默认 True
+            ok_run_cfg = (await client.get(f"/api/game-accounts/{id_ok_run}/config")).json()["data"][
+                "desiredConfig"
+            ]
+            assert ok_run_cfg["island"]["factory"]["keepStock"] == 45
+            assert ok_run_cfg["island"]["factory"]["produce"] is True
+
+            ok_run_hist = (
+                await client.get(f"/api/game-accounts/evt-history?id={id_ok_run}&limit=10")
+            ).json()["data"]
+            assert any("热更新应用期望配置 #v3" in e["title"] for e in ok_run_hist["events"])
+
+            ok_stop_state = (
+                await client.get(f"/api/game-accounts/evt-state?id={id_ok_stop}")
+            ).json()["data"]
+            assert ok_stop_state["online"] is False
+            assert ok_stop_state["revision"] == 0
 
             # 验证冲突角色数据库原配置丝毫未改
             conflict_after = (await client.get(f"/api/game-accounts/{id_conflict}/config")).json()[
                 "data"
             ]
             assert conflict_after["configRevision"] == 2
-            assert conflict_after["desiredConfig"]["hero"]["supply"]["puzzle"]["retainMinLevel"] == 1
+            assert conflict_after["desiredConfig"]["hero"]["supply"]["puzzle"]["retainMinLevel"] == 7
             assert conflict_after["desiredConfig"]["hero"]["supply"]["puzzle"]["retainMaxLevel"] == 4
 
             # 验证成功角色写入了 share_import 修订历史
             revs_ok = (
                 await client.get(f"/api/game-accounts/{id_ok_run}/config/revisions")
             ).json()["data"]["revisions"]
-            assert revs_ok[0]["revision"] == 2
+            assert revs_ok[0]["revision"] == 3
             assert revs_ok[0]["source"] == "share_import"
 
 
@@ -599,8 +609,12 @@ async def test_cross_role_copy_preserves_unselected_tabs_strips_proxy_and_record
     tmp_path: Path,
 ) -> None:
     db_path = tmp_path / "data" / "console.db"
-    recorder = BatchHotUpdateRecordingEngine()
-    app = create_app(db_path=db_path, engines={"mock": recorder})
+    clock_now = [1_797_139_000_000]
+    app = create_app(
+        db_path=db_path,
+        clock=lambda: clock_now[0],
+        enable_mock_background_loop=False,
+    )
 
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(
@@ -645,6 +659,7 @@ async def test_cross_role_copy_preserves_unselected_tabs_strips_proxy_and_record
 
             # 启动目标角色，验证 copy_from 落盘并热通知运行中引擎
             assert (await client.post(f"/api/game-accounts/{did}/start", json={})).status_code == 200
+            await app.state.lifecycle.drain()
 
             # 仅复制 welfare 页签
             copy_resp = await client.post(
@@ -672,16 +687,17 @@ async def test_cross_role_copy_preserves_unselected_tabs_strips_proxy_and_record
                 == "https://dst-only-proxy.example.com"
             )
 
-            # 修订历史 source 为 copy_from
+            # 修订历史 source 为 copy_from，且公开事件流可观测到 #v3 热更新通知
             revs_dst = (
                 await client.get(f"/api/game-accounts/{did}/config/revisions")
             ).json()["data"]["revisions"]
             assert revs_dst[0]["revision"] == 3
             assert revs_dst[0]["source"] == "copy_from"
             assert "模板大号" in revs_dst[0]["note"]
-            assert len(recorder.updates) == 1
-            assert recorder.updates[0][0] == did
-            assert recorder.updates[0][1] == 3
+            dst_hist = (
+                await client.get(f"/api/game-accounts/evt-history?id={did}&limit=10")
+            ).json()["data"]
+            assert any("热更新应用期望配置 #v3" in e["title"] for e in dst_hist["events"])
 
 
 @pytest.mark.asyncio
@@ -741,19 +757,24 @@ async def test_world_citywar_activity_prefix_boundaries_companion_paths_and_json
             assert wm["world"]["trade"]["enabled"] is True  # activity 页签零改动
             assert wm["world"]["cityWar"]["enabled"] is True  # cityWar 页签零改动
 
-            # 2. 伴随路径联动扩展：仅 patch farm.demandPriority + factory.seedRestock -> 同步 factory.demandPriority、裁剪双侧加速源并上报 expandedPaths
+            # 2. 伴随路径联动扩展：导入 island 页签（先重置默认树再叠加 farm.demandPriority + factory.seedRestock） -> 同步 factory.demandPriority、裁剪双侧加速源并上报 expandedPaths
             comp_prev = await client.post(
                 "/api/console/share/preview",
                 json={
                     "targetAccountId": aid,
                     "jsonPayload": {
                         "island": {
-                            "factory": {"seedRestock": True},
-                            "farm": {"demandPriority": ["trade"]},
+                            "factory": {
+                                "seedRestock": True,
+                                "demandSpeedUpSources": ["resident", "trade"],
+                            },
+                            "farm": {
+                                "demandPriority": ["trade"],
+                                "demandSpeedUpSources": ["resident", "guild"],
+                            },
                         }
                     },
                     "tabs": ["island"],
-                    "mergeMode": "patch",
                 },
             )
             assert comp_prev.status_code == 200
@@ -783,3 +804,87 @@ async def test_world_citywar_activity_prefix_boundaries_companion_paths_and_json
                 },
             )
             assert proto_dict_resp.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_batch_patch_isolates_engine_hot_notification_exception_without_aborting_remaining_accounts(
+    tmp_path: Path,
+) -> None:
+    """回归测试：批量 batch-patch 中单个运行角色的 engine.on_config_updated 抛出异常时，不得中断后续角色的落盘与热通知。"""
+
+    class FlakyHotNotifyEngine:
+        def __init__(self, fail_account_id: int) -> None:
+            self.fail_account_id = fail_account_id
+            self.notified_ids: list[int] = []
+
+        def get_capabilities(self) -> Mapping[str, str]:
+            return {"default": "mock"}
+
+        async def start(
+            self, account_id: int, desired_config: dict[str, Any], config_revision: int
+        ) -> None:
+            return None
+
+        async def stop(self, account_id: int) -> None:
+            return None
+
+        async def on_config_updated(
+            self, account_id: int, desired_config: dict[str, Any], config_revision: int
+        ) -> None:
+            if account_id == self.fail_account_id:
+                raise RuntimeError("模拟单角色热通知通道瞬断")
+            self.notified_ids.append(account_id)
+
+        async def on_redeem_codes_updated(self) -> None:
+            return None
+
+    flaky_engine = FlakyHotNotifyEngine(fail_account_id=1)
+    app = create_app(
+        db_path=tmp_path / "flaky_batch" / "console.db",
+        engines={"mock": flaky_engine},
+    )
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            r1 = (
+                await client.post(
+                    "/api/game-accounts",
+                    json={"nickname": "热通知异常号", "channel": "微信小游戏"},
+                )
+            ).json()["data"]
+            r2 = (
+                await client.post(
+                    "/api/game-accounts",
+                    json={"nickname": "后续正常号", "channel": "微信小游戏"},
+                )
+            ).json()["data"]
+            flaky_engine.fail_account_id = r1["id"]
+
+            await client.post(f"/api/game-accounts/{r1['id']}/start", json={})
+            await client.post(f"/api/game-accounts/{r2['id']}/start", json={})
+            await app.state.lifecycle.drain()
+
+            resp = await client.post(
+                "/api/console/batch-patch",
+                json={
+                    "targetAccountIds": [r1["id"], r2["id"]],
+                    "jsonPayload": {"welfare": {"redeemCode": False}},
+                    "tabs": ["welfare"],
+                    "note": "验证热通知异常逐角色隔离",
+                },
+            )
+            assert resp.status_code == 200
+            data = resp.json()["data"]
+            assert data["summary"]["successCount"] == 2
+            by_id = {item["accountId"]: item for item in data["results"]}
+
+            # r1 配置已成功落盘，但热通知失败被安全捕获并记录告警，notifiedEngine=False
+            assert by_id[r1["id"]]["success"] is True
+            assert by_id[r1["id"]]["notifiedEngine"] is False
+            assert "热通知" in by_id[r1["id"]].get("warning", "")
+
+            # r2 完全不受 r1 异常波及，配置落盘且成功完成热通知
+            assert by_id[r2["id"]]["success"] is True
+            assert by_id[r2["id"]]["notifiedEngine"] is True
+            assert flaky_engine.notified_ids == [r2["id"]]

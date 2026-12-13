@@ -4,6 +4,7 @@ import {
   createRuntimeLogsApi,
   fetchEvtHistoryWithGoneFallback,
 } from '../api/runtimeLogsApi'
+import { buildFallbackAccountCapabilities } from '../engine/capabilities'
 import {
   DEFAULT_LOG_CARD_MODULES,
   LOG_POLL_INTERVAL_MS,
@@ -47,7 +48,18 @@ describe('日志监控抽屉纯领域引擎与 protocol:2 双路接口契约 (lo
 
     expect(formatCapabilityBadgeText('mock')).toBe('尚未实现（当前为模拟数据）')
     expect(formatCapabilityBadgeText('connected')).toBe('已实现')
+    expect(formatCapabilityBadgeText('partial')).toBe('部分实现')
     expect(formatCapabilityBadgeText('unimplemented')).toBe('尚未实现')
+
+    // 前端未拉取到后端能力声明时：真实引擎默认保守降级为全部 unimplemented，绝不硬编码升格 MVP 模块
+    const realFallback = buildFallbackAccountCapabilities('wechat_vision')
+    expect(Object.values(realFallback.modules).every((v) => v === 'unimplemented')).toBe(true)
+    expect(Object.values(realFallback.sections).every((v) => v === 'unimplemented')).toBe(true)
+    expect(Object.values(realFallback.logCards).every((v) => v === 'unimplemented')).toBe(true)
+    expect(Object.values(realFallback.tabs).every((t) => t.status === 'unimplemented')).toBe(true)
+
+    const mockFallback = buildFallbackAccountCapabilities('mock')
+    expect(Object.values(mockFallback.modules).every((v) => v === 'mock')).toBe(true)
 
     // 模拟运行角色：25 类全部标注「尚未实现（当前为模拟数据）」，且准确派生海商王/联盟商船独立激活状态
     const mockSnapshot = createEmptyRuntimeProjectionState()
@@ -107,11 +119,13 @@ describe('日志监控抽屉纯领域引擎与 protocol:2 双路接口契约 (lo
       capabilities: {
         工厂: 'connected',
         资源: 'connected',
+        联盟: 'partial',
         世界: 'unimplemented',
         英雄: 'unimplemented',
       },
       modules: {
         工厂: { layout: { headerStats: [{ label: '真实队列', value: '4/4' }] } },
+        联盟: { layout: { metrics: [{ label: '每日募兵上限', value: '5' }] } },
         // 即使异常传入了未实现模块的残余字段，投影层也必须强制剥离清零
         英雄: { layout: { headerStats: [{ label: '伪造战力', value: '999万' }] } },
       },
@@ -130,6 +144,11 @@ describe('日志监控抽屉纯领域引擎与 protocol:2 双路接口契约 (lo
     expect(factoryCard.badgeText).toBe('已实现')
     expect(factoryCard.isStaticUnimplemented).toBe(false)
     expect(factoryCard.layout?.headerStats?.[0]?.value).toBe('4/4')
+
+    const guildCard = realCards.find((c) => c.module === '联盟')!
+    expect(guildCard.capability).toBe('partial')
+    expect(guildCard.badgeText).toBe('部分实现')
+    expect(guildCard.isStaticUnimplemented).toBe(false)
 
     const heroCard = realCards.find((c) => c.module === '英雄')!
     expect(heroCard.capability).toBe('unimplemented')

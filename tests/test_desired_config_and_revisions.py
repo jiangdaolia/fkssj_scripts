@@ -496,49 +496,32 @@ async def test_put_config_enforces_authoritative_cross_field_validation_while_pr
             assert "99001" in unknown_values
 
 
-class HotUpdateRecordingEngine:
-    """实现公开 ExecutionEngine 协议的边界桩，验证运行态热改配与回滚通知。"""
-
-    def __init__(self) -> None:
-        self.started_ids: list[int] = []
-        self.stopped_ids: list[int] = []
-        self.config_updates: list[tuple[int, int, int]] = []
-
-    def get_capabilities(self) -> Mapping[str, str]:
-        return {"default": "mock"}
-
-    async def start(
-        self, account_id: int, desired_config: dict[str, Any], config_revision: int
-    ) -> None:
-        self.started_ids.append(account_id)
-
-    async def stop(self, account_id: int) -> None:
-        self.stopped_ids.append(account_id)
-
-    async def on_config_updated(
-        self, account_id: int, desired_config: dict[str, Any], config_revision: int
-    ) -> None:
-        self.config_updates.append(
-            (
-                account_id,
-                config_revision,
-                int(desired_config["island"]["factory"]["seedStockMin"]),
-            )
-        )
-
-    async def on_redeem_codes_updated(self) -> None:
-        return None
-
-
 @pytest.mark.asyncio
 async def test_20_revision_ring_buffer_pruning_one_click_rollback_and_running_engine_hot_notification(
     tmp_path: Path,
 ) -> None:
+    """使用真实临时 SQLite 与内置真实 MockEngine + 显式虚拟时钟 advance_to(now)，零内部业务替身验证 20 版回滚环、热保存与一键回滚可观测状态变迁。"""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from backend.engine.mock_engine import MockEngine
+
+    sh_tz = ZoneInfo("Asia/Shanghai")
+    # 14:00:00 (Asia/Shanghai)
+    clock_now = [int(datetime(2026, 12, 13, 14, 0, 0, tzinfo=sh_tz).timestamp() * 1000)]
+
     db_path = tmp_path / "data" / "console.db"
-    recorder = HotUpdateRecordingEngine()
-    app = create_app(db_path=db_path, engines={"mock": recorder})
+    app = create_app(
+        db_path=db_path,
+        clock=lambda: clock_now[0],
+        mock_seed=20261224,
+        enable_mock_background_loop=False,
+    )
 
     async with app.router.lifespan_context(app):
+        mock_engine = app.state.engines["mock"]
+        assert isinstance(mock_engine, MockEngine)
+
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://testserver"
         ) as client:
@@ -559,7 +542,7 @@ async def test_20_revision_ring_buffer_pruning_one_click_rollback_and_running_en
                 await client.get(f"/api/game-accounts/{aid}/config")
             ).json()["data"]["desiredConfig"]
 
-            # 1. 未启动角色保存配置：递增至 v2，但不向引擎发送热更新
+            # 1. 未启动角色保存配置：递增至 v2，公开运行快照保持离线未启动（revision=0）
             cfg["island"]["factory"]["seedStockMin"] = 2
             r_v2 = await client.put(
                 f"/api/game-accounts/{aid}/config",
@@ -567,14 +550,37 @@ async def test_20_revision_ring_buffer_pruning_one_click_rollback_and_running_en
             )
             assert r_v2.status_code == 200
             assert r_v2.json()["data"]["configRevision"] == 2
-            assert recorder.config_updates == []
+            stopped_state = (
+                await client.get(f"/api/game-accounts/evt-state?id={aid}")
+            ).json()["data"]
+            assert stopped_state["online"] is False
+            assert stopped_state["runStatus"] == "stopped"
+            assert stopped_state["revision"] == 0
 
-            # 2. 启动角色后连续保存 23 次（v3..v25），验证每次热通知且回滚环自动裁剪保留最近 20 版（v25..v6）
+            # 2. 启动角色并显式推进虚拟时钟，连续保存 23 次（v3..v25）：
+            #    - 第 10 版（v10）配置全天托管 + 开启海商王（world.trade.enabled=True）
+            #    - 第 25 版（v25）配置夜间托管窗 22:00-02:00（当前 14:00 处于窗外切入托管休息）+ 关闭海商王
             await client.post(f"/api/game-accounts/{aid}/start", json={})
-            assert recorder.started_ids == [aid]
+            await app.state.lifecycle.drain()
+            clock_now[0] += 10_000
+            await mock_engine.advance_to(clock_now[0])
+
+            started_state = (
+                await client.get(f"/api/game-accounts/evt-state?id={aid}")
+            ).json()["data"]
+            active_epoch = started_state["epoch"]
+            assert started_state["online"] is True
+            assert started_state["runStatus"] == "running"
 
             for target_rev in range(3, 26):
                 cfg["island"]["factory"]["seedStockMin"] = target_rev
+                if target_rev == 10:
+                    cfg["basic"]["hostingTime"] = ""
+                    cfg["world"]["trade"]["enabled"] = True
+                elif target_rev == 25:
+                    cfg["basic"]["hostingTime"] = "22:00-02:00"
+                    cfg["world"]["trade"]["enabled"] = False
+                clock_now[0] += 1_000
                 resp = await client.put(
                     f"/api/game-accounts/{aid}/config",
                     json={"desiredConfig": cfg, "note": f"保存第 {target_rev} 版"},
@@ -582,9 +588,17 @@ async def test_20_revision_ring_buffer_pruning_one_click_rollback_and_running_en
                 assert resp.status_code == 200
                 assert resp.json()["data"]["configRevision"] == target_rev
 
-            assert recorder.stopped_ids == []
-            assert len(recorder.config_updates) == 23
-            assert recorder.config_updates[-1] == (aid, 25, 25)
+            # 通过 evt-state 公开接口断言：v25 热更新生效（不重启同 epoch，切入 resting 且海商王卡片关闭）
+            clock_now[0] += 10_000
+            await mock_engine.advance_to(clock_now[0])
+            state_v25 = (
+                await client.get(f"/api/game-accounts/evt-state?id={aid}")
+            ).json()["data"]
+            assert state_v25["epoch"] == active_epoch
+            assert state_v25["online"] is True
+            assert state_v25["runStatus"] == "resting"
+            proj_v25 = state_v25["modules"]["运行状态"]["layout"]["projection"]
+            assert proj_v25["activities"]["seaKing"]["status"] == "closed"
 
             revs_resp = await client.get(f"/api/game-accounts/{aid}/config/revisions")
             assert revs_resp.status_code == 200
@@ -613,7 +627,8 @@ async def test_20_revision_ring_buffer_pruning_one_click_rollback_and_running_en
             )
             assert expired_rb.status_code == 404
 
-            # 3. 一键回滚至 v10：生成新修订 v26 (source='rollback')、保持 20 版上限并立即热通知运行中引擎
+            # 3. 一键回滚至 v10：生成新修订 v26 (source='rollback')、保持 20 版上限并立即热恢复全天运行与海商王激活
+            clock_now[0] += 5_000
             rb_resp = await client.post(
                 f"/api/game-accounts/{aid}/config/rollback", json={"revision": 10}
             )
@@ -623,9 +638,17 @@ async def test_20_revision_ring_buffer_pruning_one_click_rollback_and_running_en
             assert rb_data["rolledBackFrom"] == 10
             assert rb_data["desiredConfig"]["island"]["factory"]["seedStockMin"] == 10
 
-            # 引擎无需重启即收到 v26 (seedStockMin=10) 热通知
-            assert recorder.stopped_ids == []
-            assert recorder.config_updates[-1] == (aid, 26, 10)
+            clock_now[0] += 10_000
+            await mock_engine.advance_to(clock_now[0])
+            state_v26 = (
+                await client.get(f"/api/game-accounts/evt-state?id={aid}")
+            ).json()["data"]
+            assert state_v26["epoch"] == active_epoch
+            assert state_v26["runStatus"] == "running"
+            assert state_v26["revision"] > state_v25["revision"]
+            proj_v26 = state_v26["modules"]["运行状态"]["layout"]["projection"]
+            assert proj_v26["activities"]["seaKing"]["status"] == "open"
+            assert "海商王" in proj_v26["cardPolicy"]["standaloneModules"]
 
             after_revs = (
                 await client.get(f"/api/game-accounts/{aid}/config/revisions")

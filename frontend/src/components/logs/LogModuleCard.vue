@@ -621,6 +621,12 @@ function countByChannel(ch: ChatChannel): number {
   color: #1f6f4a;
 }
 
+.ec-cap-badge.partial {
+  background: #e6f2fa;
+  border-color: #bcd9ee;
+  color: #1f6492;
+}
+
 .ec-standalone-tag {
   font-size: 11.5px;
   padding: 1px 8px;

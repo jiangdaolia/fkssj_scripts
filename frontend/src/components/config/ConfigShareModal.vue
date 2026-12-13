@@ -65,7 +65,6 @@ const batchSourceRoleId = ref<number | undefined>(undefined)
 const batchUseCurrentDraft = ref(false)
 const batchShareText = ref('')
 const batchTabs = ref<string[]>([...ALL_SHARE_TAB_KEYS])
-const batchMergeMode = ref<'tabs_replace' | 'patch'>('tabs_replace')
 const batchTargetIds = ref<number[]>([])
 const batchPreviewLoading = ref(false)
 const batchExecLoading = ref(false)
@@ -267,7 +266,6 @@ function buildBatchRequestPayload() {
   const base = {
     targetAccountIds: [...batchTargetIds.value],
     tabs: batchTabs.value.length > 0 ? [...batchTabs.value] : undefined,
-    mergeMode: batchMergeMode.value,
   }
   if (batchSourceType.value === 'copy_role') {
     if (
@@ -733,10 +731,9 @@ function toggleBatchAccountExpand(accountId: number) {
                   <a-tag v-else-if="batchInputKind === 'json'" color="blue">JSON 配置</a-tag>
                   <a-tag v-else color="default">待输入</a-tag>
                 </span>
-                <a-radio-group v-model:value="batchMergeMode" size="small">
-                  <a-radio value="tabs_replace">按页签完整重建（默认）</a-radio>
-                  <a-radio value="patch">仅覆写补丁字段 (patch)</a-radio>
-                </a-radio-group>
+                <span style="font-size: 12px; color: #64748b">
+                  合并语义：先将所选页签重置为标准默认树，再叠加差异（未选页签保持原样）
+                </span>
               </div>
             </template>
 

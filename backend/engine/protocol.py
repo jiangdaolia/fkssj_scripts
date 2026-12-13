@@ -6,7 +6,7 @@ from typing import Any, Literal, Mapping, Protocol
 
 from backend.store.database import StateStore
 
-CapabilityStatus = Literal["mock", "connected", "unimplemented"]
+CapabilityStatus = Literal["mock", "connected", "partial", "unimplemented"]
 
 
 class ExecutionEngine(Protocol):
@@ -25,32 +25,6 @@ class ExecutionEngine(Protocol):
     async def on_redeem_codes_updated(self) -> None: ...
 
 
-class PlaceholderExecutionEngine:
-    """默认占位执行引擎适配器，供后续工单挂载 MockEngine 与 WeChatVisionEngine。"""
-
-    def __init__(self, default_status: CapabilityStatus = "mock") -> None:
-        self._default_status: CapabilityStatus = default_status
-
-    def get_capabilities(self) -> Mapping[str, CapabilityStatus]:
-        return {"default": self._default_status}
-
-    async def start(
-        self, account_id: int, desired_config: dict[str, Any], config_revision: int
-    ) -> None:
-        return None
-
-    async def stop(self, account_id: int) -> None:
-        return None
-
-    async def on_config_updated(
-        self, account_id: int, desired_config: dict[str, Any], config_revision: int
-    ) -> None:
-        return None
-
-    async def on_redeem_codes_updated(self) -> None:
-        return None
-
-
 class EngineSink:
     """执行引擎向本地 SQLite 状态仓单向异步推送快照、事件与兑换结果的唯一写入端口。"""
 
@@ -60,6 +34,44 @@ class EngineSink:
     @property
     def store(self) -> StateStore:
         return self._store
+
+    async def activate_epoch(self, account_id: int, epoch: str) -> bool:
+        return self._store.activate_account_epoch(account_id, epoch)
+
+    async def publish_engine_capabilities(
+        self,
+        engine_type: str,
+        capabilities: Mapping[str, str],
+        *,
+        updated_at: int | None = None,
+    ) -> None:
+        self._store.upsert_engine_capabilities(
+            engine_type, capabilities, updated_at=updated_at
+        )
+
+    async def push_scheduling_projection(
+        self,
+        account_id: int,
+        *,
+        engine_type: str,
+        epoch: str,
+        config_revision: int,
+        projection_version: int,
+        projection: Mapping[str, Any],
+        updated_at: int | None = None,
+    ) -> bool:
+        return self._store.upsert_scheduling_projection(
+            account_id,
+            engine_type=engine_type,
+            epoch=epoch,
+            config_revision=config_revision,
+            projection_version=projection_version,
+            projection=projection,
+            updated_at=updated_at,
+        )
+
+    async def clear_scheduling_projection(self, account_id: int) -> None:
+        self._store.clear_scheduling_projection(account_id)
 
     async def freeze_snapshot(self, account_id: int) -> int | None:
         return self._store.freeze_runtime_snapshot(account_id)
@@ -78,6 +90,7 @@ class EngineSink:
         modules: dict[str, Any] | None = None,
         chat_state: dict[str, Any] | None = None,
         updated_at: int | None = None,
+        revision_delta: int = 1,
     ) -> int:
         return self._store.upsert_runtime_snapshot(
             account_id,
@@ -91,6 +104,7 @@ class EngineSink:
             modules=modules or {},
             chat_state=chat_state or {},
             updated_at=updated_at,
+            revision_delta=revision_delta,
         )
 
     async def push_chat_delta(
@@ -99,8 +113,11 @@ class EngineSink:
         *,
         epoch: str,
         chat_state: dict[str, Any],
+        updated_at: int | None = None,
     ) -> int:
-        return self._store.update_chat_state(account_id, epoch=epoch, chat_state=chat_state)
+        return self._store.update_chat_state(
+            account_id, epoch=epoch, chat_state=chat_state, updated_at=updated_at
+        )
 
     async def append_event(
         self,
@@ -155,6 +172,9 @@ class EngineSink:
         status: str,
         message: str = "",
         is_global_expired: bool = False,
+        domain: str | None = None,
+        epoch: str | None = None,
+        updated_at: int | None = None,
     ) -> None:
         self._store.upsert_redeem_ledger(
             account_id,
@@ -162,4 +182,7 @@ class EngineSink:
             status=status,
             message=message,
             is_global_expired=is_global_expired,
+            domain=domain,
+            epoch=epoch,
+            updated_at=updated_at,
         )
