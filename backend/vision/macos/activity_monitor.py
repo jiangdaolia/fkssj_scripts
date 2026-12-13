@@ -44,6 +44,7 @@ class MacOSHumanActivityMonitor:
         self._last_human_input_s: float = -math.inf
         self._script_window_until_s: float = -math.inf
         self._latest_event: ActivityEvent | None = None
+        self._last_foreground_active: bool = True
 
         self._thread: threading.Thread | None = None
         self._run_loop: Any = None
@@ -208,6 +209,12 @@ class MacOSHumanActivityMonitor:
                     )
         return event
 
+    def clear_interrupts(self) -> None:
+        """清除已确认的非急停中断事件，保留急停锁存状态。"""
+        with self._lock:
+            if self._latest_event is not None and self._latest_event.kind != "emergency_stop":
+                self._latest_event = None
+
     def poll_interrupt(self) -> ActivityEvent | None:
         with self._lock:
             if self._emergency_stopped and self._latest_event is not None:
@@ -219,7 +226,11 @@ class MacOSHumanActivityMonitor:
             return ActivityEvent(kind="screen_locked", timestamp_s=self._now(), detail="screen_locked")
         if not self.is_window_present():
             return ActivityEvent(kind="window_closed", timestamp_s=self._now(), detail="window_closed")
-        if not self.is_foreground_active():
+        fg_now = self.is_foreground_active()
+        with self._lock:
+            prev_fg = self._last_foreground_active
+            self._last_foreground_active = fg_now
+        if prev_fg and not fg_now:
             return ActivityEvent(
                 kind="foreground_lost", timestamp_s=self._now(), detail="focus_changed"
             )

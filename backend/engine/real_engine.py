@@ -128,6 +128,7 @@ class _RealAccountSession:
     started_at_ms: int
     account_name: str = ""
     paused: bool = False
+    stopped: bool = False
     requires_clean_hud_restart: bool = False
     pending_window_open_jitter_until_ms: int | None = None
     observation: RealObservationState = field(default_factory=RealObservationState)
@@ -209,6 +210,7 @@ def _handle_island_factory(ctx: RealModuleExecutionContext) -> dict[str, Any]:
         now_ms=ctx.now_ms,
         observation=ctx.session.observation,
         degradation=ctx.degradation,
+        daily_ledger=ctx.daily_ledger,
     )
 
 
@@ -318,7 +320,7 @@ class RealExecutionEngine:
         clock: Callable[[], int] | None = None,
         platform_ports: PlatformPorts | None = None,
         platform_ports_factory: Callable[[], PlatformPorts] | None = None,
-        auto_bind_platform_ports: bool = False,
+        auto_bind_platform_ports: bool = True,
         enable_background_loop: bool | None = None,
         scheduler_config: RealSchedulerConfig | None = None,
         runtime_artifacts_dir: Path | str | None = None,
@@ -340,7 +342,7 @@ class RealExecutionEngine:
         self._enable_background_loop = (
             bool(enable_background_loop)
             if enable_background_loop is not None
-            else bool(auto_bind_platform_ports)
+            else True
         )
         self._scheduler_config = (
             RealSchedulerConfig() if scheduler_config is None else scheduler_config
@@ -372,6 +374,7 @@ class RealExecutionEngine:
         self._sessions: dict[int, _RealAccountSession] = {}
         self._aux_tasks: set[asyncio.Task[None]] = set()
         self._window_lock = asyncio.Lock()
+        self._event_loop: asyncio.AbstractEventLoop | None = None
         self._epoch_seq: int = 0
         self._redeem_refresh_count: int = 0
 
@@ -699,7 +702,19 @@ class RealExecutionEngine:
             chat_state={},
             updated_at=now_ms,
         )
-        session.status_event.set()
+        self._signal_event_threadsafe(session.status_event)
+
+    def _signal_event_threadsafe(self, ev: asyncio.Event) -> None:
+        loop = self._event_loop
+        running: asyncio.AbstractEventLoop | None = None
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if loop is not None and not loop.is_closed() and running is not loop:
+            loop.call_soon_threadsafe(ev.set)
+        else:
+            ev.set()
 
     async def _emit_aggregated_event(
         self, session: _RealAccountSession, event: Mapping[str, Any] | None
@@ -800,7 +815,112 @@ class RealExecutionEngine:
         )
         return safety
 
+    def _prepare_resume_transition(
+        self,
+        session: _RealAccountSession,
+        *,
+        source: str,
+        now_ms: int,
+    ) -> tuple[str, tuple[int, int, int] | None]:
+        """公共恢复状态迁移辅助（供 Web /resume 与悬浮条继续按钮共用），窗外恢复时同步计算 resting 抖动唤醒区间。"""
+        hosting_time = self._extract_hosting_time(session.desired_config)
+        in_window = is_within_hosting_window(hosting_time, now_ms)
+        next_status = "running" if in_window else "resting"
+        session.paused = False
+        session.run_status = next_status
+        session.requires_clean_hud_restart = True
+        session.observation.next_wake_at = None
+
+        resting_window: tuple[int, int, int] | None = None
+        if not in_window:
+            wake_min, wake_max, wake_at = self._compute_resting_wake_window(
+                hosting_time, now_ms
+            )
+            resting_window = (wake_min, wake_max, wake_at)
+            session.pending_window_open_jitter_until_ms = wake_at
+            session.observation.set_wake_window(
+                cooldown_tier="resting",
+                next_wake_min_at=wake_min,
+                next_wake_max_at=wake_max,
+                next_wake_at=wake_at,
+            )
+        else:
+            session.pending_window_open_jitter_until_ms = None
+
+        if session.safety is not None:
+            session.safety.request_resume(source=source)
+            session.safety.run_status = next_status
+        self._sync_overlay_state(
+            status=next_status,
+            account_name=session.account_name,
+            show=True,
+        )
+        return next_status, resting_window
+
+    async def _persist_resume_effects(
+        self,
+        session: _RealAccountSession,
+        *,
+        source: str,
+        now_ms: int,
+        next_status: str,
+        resting_window: tuple[int, int, int] | None,
+    ) -> None:
+        if resting_window is not None:
+            wake_min, wake_max, wake_at = resting_window
+            await self._sink.update_runtime_state(
+                session.account_id,
+                now_ms=now_ms,
+                last_cooldown_tier="resting",
+                next_wake_min_at=wake_min,
+                next_wake_max_at=wake_max,
+                next_wake_at=wake_at,
+            )
+        await self._push_session_snapshot(session, now_ms=now_ms)
+        suffix = "（悬浮状态条）" if source == "overlay" else ""
+        await self._sink.append_event(
+            session.account_id,
+            epoch=session.epoch,
+            ts=now_ms,
+            module="登录与连接",
+            status="info" if next_status == "running" else "waiting",
+            title=(
+                f"真实执行引擎已恢复运行{suffix}"
+                if next_status == "running"
+                else "已解除手动暂停（当前位于托管休息时间窗）"
+            ),
+            desc=(
+                f"已{'通过桌面悬浮状态条' if source == 'overlay' else ''}解除手动暂停，下一轮巡检将强制重过基地干净 HUD 门禁重新起步。"
+                if next_status == "running"
+                else "已解除手动暂停，因当前处于托管时间窗之外自动进入托管休息待命。"
+            ),
+            wait_reason="" if next_status == "running" else "位于托管时间窗之外",
+            meta={"source": source},
+        )
+
     def _handle_overlay_pause_toggle(
+        self, account_id: int, epoch: str, paused: bool
+    ) -> None:
+        """承接桌面无焦点悬浮条「暂停 / 继续」回调：跨线程触发时通过 call_soon_threadsafe 安全投递至 asyncio 主循环。"""
+        loop = self._event_loop
+        running_loop: asyncio.AbstractEventLoop | None = None
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+
+        if loop is not None and not loop.is_closed() and running_loop is not loop:
+            loop.call_soon_threadsafe(
+                self._apply_overlay_pause_toggle_on_loop,
+                account_id,
+                epoch,
+                paused,
+            )
+            return
+
+        self._apply_overlay_pause_toggle_on_loop(account_id, epoch, paused)
+
+    def _apply_overlay_pause_toggle_on_loop(
         self, account_id: int, epoch: str, paused: bool
     ) -> None:
         session = self._sessions.get(account_id)
@@ -820,39 +940,48 @@ class RealExecutionEngine:
                 )
             session.wake_event.set()
             session.status_event.set()
-            self._schedule_overlay_sync(account_id, epoch, paused=True)
+            self._schedule_overlay_sync(
+                account_id,
+                epoch,
+                paused=True,
+                next_status="paused",
+                resting_window=None,
+            )
         else:
             if not session.paused and session.run_status != "paused":
                 return
             now_ms = self._now_ms()
-            hosting_time = self._extract_hosting_time(session.desired_config)
-            next_status = (
-                "running" if is_within_hosting_window(hosting_time, now_ms) else "resting"
-            )
-            session.paused = False
-            session.run_status = next_status
-            session.requires_clean_hud_restart = True
-            session.observation.next_wake_at = None
-            if session.safety is not None:
-                session.safety.request_resume(source="overlay")
-                session.safety.run_status = next_status
-            self._sync_overlay_state(
-                status=next_status, account_name=session.account_name, show=True
+            next_status, resting_window = self._prepare_resume_transition(
+                session,
+                source="overlay",
+                now_ms=now_ms,
             )
             session.wake_event.set()
             session.status_event.set()
-            self._schedule_overlay_sync(account_id, epoch, paused=False)
+            self._schedule_overlay_sync(
+                account_id,
+                epoch,
+                paused=False,
+                next_status=next_status,
+                resting_window=resting_window,
+            )
 
     def _schedule_overlay_sync(
-        self, account_id: int, epoch: str, *, paused: bool
+        self,
+        account_id: int,
+        epoch: str,
+        *,
+        paused: bool,
+        next_status: str,
+        resting_window: tuple[int, int, int] | None,
     ) -> None:
         async def _sync() -> None:
             session = self._sessions.get(account_id)
             if session is None or session.epoch != epoch:
                 return
             now_ms = self._now_ms()
-            await self._push_session_snapshot(session, now_ms=now_ms)
             if paused:
+                await self._push_session_snapshot(session, now_ms=now_ms)
                 await self._sink.append_event(
                     account_id,
                     epoch=epoch,
@@ -865,31 +994,20 @@ class RealExecutionEngine:
                     meta={"source": "overlay"},
                 )
             else:
-                next_status = session.run_status
-                await self._sink.append_event(
-                    account_id,
-                    epoch=epoch,
-                    ts=now_ms,
-                    module="登录与连接",
-                    status="info" if next_status == "running" else "waiting",
-                    title=(
-                        "真实执行引擎已恢复运行（悬浮状态条）"
-                        if next_status == "running"
-                        else "已解除手动暂停（当前位于托管休息时间窗）"
-                    ),
-                    desc=(
-                        "已通过桌面悬浮状态条解除暂停，下一轮巡检将强制重过干净 HUD 门禁。"
-                        if next_status == "running"
-                        else "已解除手动暂停，因当前处于托管时间窗之外进入托管休息待命。"
-                    ),
-                    wait_reason="" if next_status == "running" else "位于托管时间窗之外",
-                    meta={"source": "overlay"},
+                await self._persist_resume_effects(
+                    session,
+                    source="overlay",
+                    now_ms=now_ms,
+                    next_status=next_status,
+                    resting_window=resting_window,
                 )
 
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            return
+        loop = self._event_loop
+        if loop is None or loop.is_closed():
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
         task = loop.create_task(_sync(), name=f"real-overlay-sync-{account_id}")
         self._track_aux_task(task)
 
@@ -898,7 +1016,8 @@ class RealExecutionEngine:
         if session is not None:
             session.status_event.set()
             session.cycle_event.set()
-        self._release_platform_resources(hide_overlay=False)
+            if not self._sessions:
+                self._release_platform_resources(hide_overlay=False)
 
     # ------------------------------------------------------------------
     # ExecutionEngine Lifecycle Protocol
@@ -907,6 +1026,7 @@ class RealExecutionEngine:
     async def start(
         self, account_id: int, desired_config: dict[str, Any], config_revision: int
     ) -> None:
+        self._event_loop = asyncio.get_running_loop()
         async with self._window_lock:
             for other_id in list(self._sessions.keys()):
                 if other_id == account_id:
@@ -1001,6 +1121,7 @@ class RealExecutionEngine:
 
             if self._platform_ports is not None:
                 ports = self._platform_ports
+                ports.activity_monitor.reset_emergency_stop()
                 session.safety = self._build_safety_runtime(
                     ports=ports,
                     account_id=account_id,
@@ -1051,19 +1172,26 @@ class RealExecutionEngine:
         async with self._window_lock:
             session = self._sessions.pop(account_id, None)
             if session is not None:
+                session.stopped = True
+                if session.safety is not None:
+                    session.safety.request_stop()
                 session.wake_event.set()
                 session.status_event.set()
                 session.cycle_event.set()
                 if session.duty_task is not None and not session.duty_task.done():
-                    session.duty_task.cancel()
-                    await asyncio.gather(session.duty_task, return_exceptions=True)
+                    try:
+                        await asyncio.wait_for(asyncio.shield(session.duty_task), timeout=1.0)
+                    except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
+                        session.duty_task.cancel()
+                        await asyncio.gather(session.duty_task, return_exceptions=True)
 
             if self._aux_tasks:
                 pending_aux = list(self._aux_tasks)
                 await asyncio.gather(*pending_aux, return_exceptions=True)
 
             now_ms = self._now_ms()
-            self._release_platform_resources(hide_overlay=True)
+            if session is not None and not self._sessions:
+                self._release_platform_resources(hide_overlay=True)
             await self._sink.clear_scheduling_projection(account_id)
             await self._sink.freeze_snapshot(account_id)
             if session is not None:
@@ -1115,68 +1243,24 @@ class RealExecutionEngine:
             )
 
     async def resume(self, account_id: int) -> None:
+        self._event_loop = asyncio.get_running_loop()
         async with self._window_lock:
             session = self._sessions.get(account_id)
             if session is None or (not session.paused and session.run_status != "paused"):
                 return
             now_ms = self._now_ms()
-            hosting_time = self._extract_hosting_time(session.desired_config)
-            in_window = is_within_hosting_window(hosting_time, now_ms)
-            next_status = "running" if in_window else "resting"
-            session.paused = False
-            session.run_status = next_status
-            session.requires_clean_hud_restart = True
-            session.observation.next_wake_at = None
-            if not in_window:
-                wake_min, wake_max, wake_at = self._compute_resting_wake_window(
-                    hosting_time, now_ms
-                )
-                session.pending_window_open_jitter_until_ms = wake_at
-                session.observation.set_wake_window(
-                    cooldown_tier="resting",
-                    next_wake_min_at=wake_min,
-                    next_wake_max_at=wake_max,
-                    next_wake_at=wake_at,
-                )
-                await self._sink.update_runtime_state(
-                    account_id,
-                    now_ms=now_ms,
-                    last_cooldown_tier="resting",
-                    next_wake_min_at=wake_min,
-                    next_wake_max_at=wake_max,
-                    next_wake_at=wake_at,
-                )
-            else:
-                session.pending_window_open_jitter_until_ms = None
-
-            if session.safety is not None:
-                session.safety.request_resume(source="web")
-                session.safety.run_status = next_status
-            self._sync_overlay_state(
-                status=next_status,
-                account_name=session.account_name,
-                show=True,
+            next_status, resting_window = self._prepare_resume_transition(
+                session,
+                source="web",
+                now_ms=now_ms,
             )
             session.wake_event.set()
-            await self._push_session_snapshot(session, now_ms=now_ms)
-            await self._sink.append_event(
-                account_id,
-                epoch=session.epoch,
-                ts=now_ms,
-                module="登录与连接",
-                status="info" if next_status == "running" else "waiting",
-                title=(
-                    "真实执行引擎已恢复运行"
-                    if next_status == "running"
-                    else "已解除手动暂停（当前位于托管休息时间窗）"
-                ),
-                desc=(
-                    "已解除手动暂停，下一轮巡检将强制重过基地干净 HUD 门禁重新起步。"
-                    if next_status == "running"
-                    else "已解除手动暂停，因当前处于托管时间窗之外自动进入托管休息待命。"
-                ),
-                wait_reason="" if next_status == "running" else "位于托管时间窗之外",
-                meta={"source": "web"},
+            await self._persist_resume_effects(
+                session,
+                source="web",
+                now_ms=now_ms,
+                next_status=next_status,
+                resting_window=resting_window,
             )
 
     async def on_config_updated(
@@ -1336,7 +1420,7 @@ class RealExecutionEngine:
         - "no_ports"        — 未注入 PlatformPorts
         """
         session = self._sessions.get(account_id)
-        if session is None:
+        if session is None or session.stopped:
             return "stopped"
         ports = self._platform_ports
         if ports is None:
@@ -1471,7 +1555,7 @@ class RealExecutionEngine:
             await self._emit_aggregated_event(session, build_stage4_event(s4, now_ms=ts_s5))
             await self._emit_aggregated_event(session, build_stage5_event(s5, now_ms=ts_s5))
 
-        outcome = await pipeline.run_full_cycle(
+        run_kwargs = dict(
             desired_config=session.desired_config,
             ship_depart_settle_s=self._scheduler_config.ship_depart_settle_s,
             floater_scan_frames=self._scheduler_config.floater_scan_frames,
@@ -1480,6 +1564,13 @@ class RealExecutionEngine:
             on_stage1_completed=_on_stage1_completed,
             on_stage5_completed=_on_stage5_completed,
         )
+        if getattr(ports.clock, "is_virtual", False):
+            outcome = await pipeline.run_full_cycle(**run_kwargs)
+        else:
+            # 真实时钟/真实 I/O 巡检整体下沉至独立工作线程运行，确保 FastAPI 主事件循环零阻塞
+            outcome = await asyncio.to_thread(
+                lambda: asyncio.run(pipeline.run_full_cycle(**run_kwargs))
+            )
         session.hud_gate_runs_total += outcome.hud_gate_runs
 
         if outcome.status == "circuit_breaker":

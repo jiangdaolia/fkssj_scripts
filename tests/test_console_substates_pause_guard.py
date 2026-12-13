@@ -12,6 +12,20 @@ import httpx
 import pytest
 
 from backend.app import create_app
+from backend.engine.real_engine import RealExecutionEngine
+from backend.vision.testing import build_offline_platform_ports
+
+
+def _bind_offline_real_engine(app, *, clock=None) -> RealExecutionEngine:
+    bundle = build_offline_platform_ports(frames=[])
+    real_eng = RealExecutionEngine(
+        app.state.sink,
+        clock=clock,
+        platform_ports=bundle.ports,
+        enable_background_loop=False,
+    )
+    app.state.engines["wechat_vision"] = real_eng
+    return real_eng
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
@@ -29,6 +43,7 @@ async def test_five_active_substates_and_atomic_circuit_breaker_via_http_seams(
     db_path = tmp_path / "data" / "console.db"
     clock_now = [_ts_ms(2026, 12, 13, 14, 0, 0)]
     app = create_app(db_path=db_path, clock=lambda: clock_now[0])
+    _bind_offline_real_engine(app, clock=lambda: clock_now[0])
 
     async with app.router.lifespan_context(app):
         sink = app.state.sink
@@ -154,6 +169,7 @@ async def test_unified_pause_and_resume_for_mock_and_real_engines(tmp_path: Path
     db_path = tmp_path / "data" / "console.db"
     clock_now = [_ts_ms(2026, 12, 13, 14, 0, 0)]
     app = create_app(db_path=db_path, clock=lambda: clock_now[0])
+    _bind_offline_real_engine(app, clock=lambda: clock_now[0])
 
     async with app.router.lifespan_context(app):
         lifecycle = app.state.lifecycle
@@ -283,6 +299,7 @@ async def test_single_wechat_window_409_conflict_across_all_active_substates_and
     db_path = tmp_path / "data" / "console.db"
     clock_now = [_ts_ms(2026, 12, 13, 14, 0, 0)]
     app = create_app(db_path=db_path, clock=lambda: clock_now[0])
+    _bind_offline_real_engine(app, clock=lambda: clock_now[0])
 
     async with app.router.lifespan_context(app):
         sink = app.state.sink

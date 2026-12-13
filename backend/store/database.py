@@ -1113,24 +1113,12 @@ class StateStore:
         return self.get_account(account_id)
 
     def complete_account_start_sync(self, account_id: int) -> None:
-        """当引擎 start 协程返回且尚未报错时，若引擎已推送快照则结束过渡，否则保持待首帧同步态。"""
+        """当引擎 start 协程返回且尚未报错时，结束 starting 过渡态恢复 idle。"""
         with self.transaction() as conn:
-            snap = conn.execute(
-                "SELECT online, run_status FROM runtime_snapshots WHERE account_id = ?;",
+            conn.execute(
+                "UPDATE game_accounts SET sync_state = 'idle' WHERE id = ? AND sync_state = 'starting';",
                 (account_id,),
-            ).fetchone()
-            if snap is not None and (
-                bool(snap["online"]) or str(snap["run_status"]) in ACTIVE_RUN_STATUSES
-            ):
-                conn.execute(
-                    "UPDATE game_accounts SET sync_state = 'idle' WHERE id = ? AND sync_state = 'starting';",
-                    (account_id,),
-                )
-            else:
-                conn.execute(
-                    "UPDATE game_accounts SET sync_state = 'idle' WHERE id = ? AND sync_state = 'starting';",
-                    (account_id,),
-                )
+            )
 
     def begin_account_stop(self, account_id: int) -> dict[str, Any] | None:
         """两阶段停止第一阶段：原子持久化 is_started=0 与 stopping 过渡同步态。"""

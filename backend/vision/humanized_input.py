@@ -22,8 +22,10 @@ from backend.vision.calibration import (
     DEFAULT_CALIBRATION,
     REF_WIN_H,
     REF_WIN_W,
+    SHADOWABLE_BACKGROUND_ZONE,
+    VerifiedAnchorProof,
     VisionCalibration,
-    get_allowed_shadowed_zones,
+    is_valid_verified_anchor_proof,
 )
 from backend.vision.ports import (
     ForbiddenClickError,
@@ -253,26 +255,32 @@ class HumanizedInputDriver:
 
     def click_verified_anchor(
         self,
-        x: float,
-        y: float,
+        proof: VerifiedAnchorProof,
         *,
-        anchor_name: str,
         safe_radius_px: float | None = None,
         label: str = "",
     ) -> None:
-        """点击经模板/OCR 正向验证的白名单安全锚点（仅豁免其声明的背景遮挡禁区，绝不豁免直接付费按钮）。"""
-        exempt = get_allowed_shadowed_zones(anchor_name)
+        """点击由 OpenCVVisionPipeline / HudGate 基于当前实时帧签发的不可伪造模态/面板控件证明。
+
+        仅允许在已证实的非 clean_hud 模态/面板上下文中越过被遮挡的背景 `right_shop_and_packs_col`；
+        全部 8 类直接付费/钻石/VIP/扫荡按钮永远 100% 绝对零豁免。
+        """
+        if not is_valid_verified_anchor_proof(proof):
+            raise TypeError(
+                "click_verified_anchor 必须传入 OpenCVVisionPipeline / HudGate 签发的有效 VerifiedAnchorProof"
+            )
         encoded_label = (
-            f"verified_anchor:{anchor_name}|{label}"
+            f"verified_anchor:{proof.anchor_name}:{proof.frame_id}|{label}"
             if label
-            else f"verified_anchor:{anchor_name}"
+            else f"verified_anchor:{proof.anchor_name}:{proof.frame_id}"
         )
         self._click_with_exempt(
-            x,
-            y,
+            proof.x,
+            proof.y,
             safe_radius_px=safe_radius_px,
             label=encoded_label,
-            exempt_zones=exempt,
+            exempt_zones=frozenset({SHADOWABLE_BACKGROUND_ZONE}),
+            verified_proof=proof,
         )
 
     def _click_with_exempt(
@@ -283,6 +291,7 @@ class HumanizedInputDriver:
         safe_radius_px: float | None,
         label: str,
         exempt_zones: frozenset[str],
+        verified_proof: VerifiedAnchorProof | None = None,
     ) -> None:
         self._raise_if_interrupted()
         ox, oy = float(x), float(y)
@@ -324,7 +333,11 @@ class HumanizedInputDriver:
         )
 
         self._mark_script_input()
-        self.inner.click(tx, ty, safe_radius_px=0.0, label=label)
+        record_verified = getattr(self.inner, "record_verified_click", None)
+        if verified_proof is not None and callable(record_verified):
+            record_verified(tx, ty, proof=verified_proof, label=label)
+        else:
+            self.inner.click(tx, ty, safe_radius_px=0.0, label=label)
 
     def mouse_down(self, x: float, y: float) -> None:
         self._raise_if_interrupted()

@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import math
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable, Literal, Sequence
 
 import numpy as np
@@ -24,8 +24,10 @@ from backend.vision.calibration import (
     DEFAULT_CALIBRATION,
     REF_WIN_H,
     REF_WIN_W,
+    SHADOWABLE_BACKGROUND_ZONE,
+    VerifiedAnchorProof,
     VisionCalibration,
-    get_allowed_shadowed_zones,
+    is_valid_verified_anchor_proof,
     normalize_to_ref_frame,
 )
 from backend.vision.humanized_input import HumanizedInputConfig, HumanizedInputDriver
@@ -52,6 +54,8 @@ from backend.vision.templates import VisionTemplateStore
 
 class VirtualClock:
     """实现 RuntimeClock Protocol 的零真实等待确定性虚拟时钟。"""
+
+    is_virtual: bool = True
 
     def __init__(
         self,
@@ -337,6 +341,7 @@ class RecordedInputAction:
     text: str = ""
     key: str = ""
     label: str = ""
+    verified_proof: VerifiedAnchorProof | None = None
 
 
 class RecordingInputDriver:
@@ -369,6 +374,20 @@ class RecordingInputDriver:
         self.actions.append(
             RecordedInputAction(kind="click", timestamp_s=self._ts(), x=float(x), y=float(y), label=label)
         )
+
+    def record_verified_click(
+        self,
+        x: float,
+        y: float,
+        *,
+        proof: VerifiedAnchorProof,
+        label: str = "",
+    ) -> None:
+        """记录携带不可伪造 VerifiedAnchorProof 的模态/面板覆盖点击（保留 click 钩子兼容并绑定不可伪造证明）。"""
+        before_len = len(self.actions)
+        self.click(x, y, safe_radius_px=0.0, label=label)
+        if len(self.actions) > before_len and is_valid_verified_anchor_proof(proof):
+            self.actions[-1] = replace(self.actions[-1], verified_proof=proof)
 
     def mouse_down(self, x: float, y: float) -> None:
         self.is_mouse_pressed = True
@@ -427,9 +446,16 @@ class RecordingInputDriver:
         hits: list[tuple[RecordedInputAction, str]] = []
         for action in self.actions:
             exempt: frozenset[str] = frozenset()
-            if action.kind == "click" and action.label.startswith("verified_anchor:"):
-                anchor_name = action.label[len("verified_anchor:") :].split("|", 1)[0]
-                exempt = get_allowed_shadowed_zones(anchor_name)
+            if (
+                action.kind == "click"
+                and action.x is not None
+                and action.y is not None
+                and is_valid_verified_anchor_proof(action.verified_proof)
+                and action.verified_proof is not None
+                and action.verified_proof.matches_point(action.x, action.y)
+            ):
+                # 仅放行已被当前帧正向验证覆盖的背景商城列，其余 8 类直接付费区永远 100% 拦截
+                exempt = frozenset({SHADOWABLE_BACKGROUND_ZONE})
             if action.kind in ("click", "mouse_down", "drag") and action.x is not None and action.y is not None:
                 zone = cal.check_forbidden_click(action.x, action.y, exempt_zones=exempt)
                 if zone is not None:
@@ -526,6 +552,11 @@ class FakeHumanActivityMonitor:
     def clear_interrupts(self) -> None:
         self._pending_interrupt = None
         self._emergency_stopped = False
+
+    def reset_emergency_stop(self) -> None:
+        self._emergency_stopped = False
+        if self._pending_interrupt is not None and self._pending_interrupt.kind == "emergency_stop":
+            self._pending_interrupt = None
 
     def poll_interrupt(self) -> ActivityEvent | None:
         return self._pending_interrupt

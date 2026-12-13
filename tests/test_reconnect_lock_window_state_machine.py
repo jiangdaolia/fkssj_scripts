@@ -158,7 +158,15 @@ async def test_window_disappeared_recovers_within_30s_but_trips_breaker_after_30
     # 2. 窗口彻底消失超 30 秒 -> 触发 WINDOW_LOST_TIMEOUT 安全熔断 + 本地通知
     db_path = tmp_path / "data" / "console.db"
     wall_ms = _ts_ms(2026, 12, 13, 17, 0, 0)
+    from backend.engine.real_engine import RealExecutionEngine
+
     app = create_app(db_path=db_path, clock=lambda: wall_ms)
+    app.state.engines["wechat_vision"] = RealExecutionEngine(
+        app.state.sink,
+        clock=lambda: wall_ms,
+        platform_ports=build_offline_platform_ports(frames=[], start_wall_ms=wall_ms).ports,
+        enable_background_loop=False,
+    )
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://testserver"
@@ -226,10 +234,19 @@ async def test_phone_kickoff_consumes_reconnect_interval_resets_counter_on_succe
     db_path = tmp_path / "data" / "console.db"
     artifacts_dir = tmp_path / "data" / "runtime-artifacts"
     wall_ms = _ts_ms(2026, 12, 13, 18, 0, 0)
+    from backend.engine.real_engine import RealExecutionEngine
+
     app = create_app(
         db_path=db_path,
         runtime_artifacts_dir=artifacts_dir,
         clock=lambda: wall_ms,
+    )
+    app.state.engines["wechat_vision"] = RealExecutionEngine(
+        app.state.sink,
+        clock=lambda: wall_ms,
+        runtime_artifacts_dir=artifacts_dir,
+        platform_ports=build_offline_platform_ports(frames=[], start_wall_ms=wall_ms).ports,
+        enable_background_loop=False,
     )
 
     async with app.router.lifespan_context(app):

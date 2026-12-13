@@ -21,9 +21,13 @@ import cv2
 import numpy as np
 
 from backend.vision.calibration import (
+    DIRECT_PAID_FORBIDDEN_ZONES,
+    MODAL_RIGHT_COL_ANCHOR_NAMES,
     REF_WIN_H,
     REF_WIN_W,
+    VerifiedAnchorProof,
     VisionCalibration,
+    _issue_verified_anchor_proof,
     crop_ref,
 )
 from backend.vision.ports import (
@@ -511,6 +515,68 @@ class OpenCVVisionPipeline:
             has_red_back_button=red_back,
             anchor_scores=scores,
         )
+
+    def issue_modal_control_proof(
+        self,
+        frame_ref: np.ndarray,
+        *,
+        frame_id: str,
+        anchor_name: str,
+        expected_pt: tuple[float, float] | None = None,
+        panel_verified: bool = False,
+        evidence_score: float = 0.9,
+    ) -> VerifiedAnchorProof | None:
+        """基于当前实时帧正向识别签发不可伪造的模态/子面板控件证明（仅覆盖背景 right_shop_and_packs_col）。
+
+        安全守则：
+        1. 若当前帧属于基地 clean_hud（右侧商城列裸露可见），一律拒绝签发（返回 None）；
+        2. 优先对当前帧执行模板正向匹配，命中则以实时匹配中心坐标签发；
+        3. 若模板库无该面板内控件模板或仅凭 OCR 确认活跃模态，且调用方已对该帧正向验明面板上下文，
+           同时目标点绝不命中 8 类直接付费禁区，方允许按当前帧签发 ocr_verified_panel 证明。
+        """
+        if anchor_name not in MODAL_RIGHT_COL_ANCHOR_NAMES:
+            return None
+        if not str(frame_id or "").strip():
+            return None
+
+        # 绝不允许在基地干净 HUD（右侧商城/礼包列裸露）上下文中签发任何背景列穿透证明
+        if self.check_clean_hud(frame_ref).is_clean_hud:
+            return None
+
+        # 1. 优先尝试当前帧 UI 锚点模板正向匹配
+        if anchor_name in self.template_store.list_ui_anchor_names():
+            match = self.match_ui_anchor(frame_ref, anchor_name)
+            if match.matched:
+                cx, cy = float(match.center[0]), float(match.center[1])
+                if self.calibration.check_forbidden_click(cx, cy, exempt_zones=("right_shop_and_packs_col",)) is None:
+                    return _issue_verified_anchor_proof(
+                        anchor_name=anchor_name,
+                        frame_id=str(frame_id),
+                        x=cx,
+                        y=cy,
+                        evidence="template_match",
+                        score=float(match.score),
+                    )
+                return None
+
+        # 2. 非 clean_hud 且已基于当前帧正向校验活跃模态/子面板上下文 -> 仅放行非直接付费坐标
+        if panel_verified and expected_pt is not None:
+            ex, ey = float(expected_pt[0]), float(expected_pt[1])
+            hit_direct = self.calibration.check_forbidden_click(
+                ex, ey, exempt_zones=("right_shop_and_packs_col",)
+            )
+            if hit_direct is not None or hit_direct in DIRECT_PAID_FORBIDDEN_ZONES:
+                return None
+            return _issue_verified_anchor_proof(
+                anchor_name=anchor_name,
+                frame_id=str(frame_id),
+                x=ex,
+                y=ey,
+                evidence="ocr_verified_panel",
+                score=float(evidence_score),
+            )
+
+        return None
 
     def match_item_in_roi(
         self,

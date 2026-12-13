@@ -118,16 +118,28 @@ def _parse_rect(raw: Any, *, field_name: str) -> Rect:
     return Rect(int(raw[0]), int(raw[1]), int(raw[2]), int(raw[3]))
 
 
+def _resolve_safe_child(base_dir: Path, filename: str) -> Path:
+    """将模板相对路径安全解析到指定根目录内，严防 ../ 或绝对路径穿越。"""
+    base_resolved = base_dir.resolve()
+    raw_path = Path(filename)
+    if raw_path.is_absolute():
+        raise ValueError(f"Template filename {filename!r} escapes root {base_resolved} (absolute path)")
+    candidate = (base_resolved / raw_path).resolve()
+    if not candidate.is_relative_to(base_resolved):
+        raise ValueError(f"Template filename {filename!r} escapes root {base_resolved}")
+    return candidate
+
+
 def _resolve_dual_file(
     seed_subdir: Path,
     override_subdir: Path | None,
     filename: str,
 ) -> tuple[Path, TemplateSource]:
     if override_subdir is not None:
-        candidate = override_subdir / filename
+        candidate = _resolve_safe_child(override_subdir, filename)
         if candidate.is_file():
             return candidate, "override"
-    seed_candidate = seed_subdir / filename
+    seed_candidate = _resolve_safe_child(seed_subdir, filename)
     if seed_candidate.is_file():
         return seed_candidate, "seed"
     raise FileNotFoundError(

@@ -8,7 +8,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import math
 from typing import Literal, Mapping, Sequence
 
 import cv2
@@ -149,24 +150,99 @@ DEFAULT_PANEL_ITEM_SCALES: dict[str, float] = {
     "guild": 0.85,
 }
 
-# 仅当视觉管线通过模板/OCR 正向验证了活跃模态或大地图安全锚点时，才允许越过其下方被遮挡的背景禁区；
-# 任何直接付费/钻石/加速高危按钮（top_diamond_bar / shortage_modal_buy_diamond / factory_slot1_speedup /
-# trial_sweep_diamond_btn / farm_auto_plant_vip / material_selectable_pack_use）永远零豁免。
-VERIFIED_MODAL_SHADOW_ALLOWLIST: dict[str, frozenset[str]] = {
-    "shortage_modal_close_x": frozenset({"right_shop_and_packs_col"}),
-    "trade_close_x": frozenset({"right_shop_and_packs_col"}),
-    "hangup_close_x": frozenset({"right_shop_and_packs_col"}),
-    "modal_close_x": frozenset({"right_shop_and_packs_col"}),
-    "factory_claimable": frozenset({"right_shop_and_packs_col"}),
-    "factory_next_arrow": frozenset({"right_shop_and_packs_col"}),
-    "hud_return_to_base": frozenset({"resident_active_refresh"}),
-    "cross_day_no_popup_checkbox": frozenset({"factory_auto_produce_vip"}),
-}
+# 8 类直接付费 / 钻石 / VIP / 加速 / 主动刷新 / 扫荡高危入口永远 100% 绝对零豁免；
+# 仅背景右侧商城列 `right_shop_and_packs_col` 允许在非 clean_hud 的已验证模态/子面板上下文中，
+# 由 OpenCVVisionPipeline / HudGate 基于当前实时帧正向识别签发不可伪造的 VerifiedAnchorProof 覆盖点击。
+SHADOWABLE_BACKGROUND_ZONE: str = "right_shop_and_packs_col"
+DIRECT_PAID_FORBIDDEN_ZONES: frozenset[str] = frozenset(
+    name for name in REQUIRED_FORBIDDEN_ZONE_NAMES if name != SHADOWABLE_BACKGROUND_ZONE
+)
+MODAL_RIGHT_COL_ANCHOR_NAMES: frozenset[str] = frozenset(
+    {
+        "shortage_modal_close_x",
+        "trade_close_x",
+        "hangup_close_x",
+        "modal_close_x",
+        "factory_claimable",
+        "factory_next_arrow",
+    }
+)
+
+_PROOF_ISSUER_TOKEN = object()
 
 
-def get_allowed_shadowed_zones(anchor_name: str) -> frozenset[str]:
-    """返回已正向验证的白名单安全锚点允许越过的背景遮挡禁区名集合（未知锚点返回空集）。"""
-    return VERIFIED_MODAL_SHADOW_ALLOWLIST.get(anchor_name, frozenset())
+@dataclass(frozen=True)
+class VerifiedAnchorProof:
+    """由 OpenCVVisionPipeline / HudGate 基于当前实时帧正向识别签发的不可伪造锚点证明。
+
+    安全红线：
+    1. 必须由内部签发器基于非 clean_hud 帧正向识别签发，禁止业务代码或调用方手工构造；
+    2. 仅允许在模态/子面板视觉覆盖背景 `right_shop_and_packs_col` 时放行该区域；
+    3. 其余 8 类直接付费/钻石/VIP/扫荡禁区永远 100% 绝对零豁免。
+    """
+
+    anchor_name: str
+    frame_id: str
+    x: float
+    y: float
+    evidence: Literal["template_match", "ocr_verified_panel"]
+    score: float = 1.0
+    max_offset_px: float = 16.0
+    shadowed_zone: Literal["right_shop_and_packs_col"] = "right_shop_and_packs_col"
+    _issuer_token: object = field(default=None, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if self._issuer_token is not _PROOF_ISSUER_TOKEN:
+            raise PermissionError(
+                "VerifiedAnchorProof 必须由 OpenCVVisionPipeline / HudGate 基于当前实时帧正向识别签发，严禁手工伪造"
+            )
+        if self.anchor_name not in MODAL_RIGHT_COL_ANCHOR_NAMES:
+            raise ValueError(f"Unsupported modal control anchor for proof: {self.anchor_name!r}")
+        if not str(self.frame_id or "").strip():
+            raise ValueError("VerifiedAnchorProof.frame_id must be non-empty")
+        if self.shadowed_zone != SHADOWABLE_BACKGROUND_ZONE:
+            raise ValueError(f"Only {SHADOWABLE_BACKGROUND_ZONE!r} may be shadowed by a modal proof")
+        if self.max_offset_px < 0.0:
+            raise ValueError(f"max_offset_px must be >= 0, got {self.max_offset_px}")
+
+    def matches_point(self, x: float, y: float) -> bool:
+        return math.hypot(float(x) - float(self.x), float(y) - float(self.y)) <= float(
+            self.max_offset_px
+        )
+
+
+def _issue_verified_anchor_proof(
+    *,
+    anchor_name: str,
+    frame_id: str,
+    x: float,
+    y: float,
+    evidence: Literal["template_match", "ocr_verified_panel"],
+    score: float = 1.0,
+    max_offset_px: float = 16.0,
+) -> VerifiedAnchorProof:
+    """内部受信任工厂：仅限 OpenCVVisionPipeline / HudGate 在完成当前帧正向校验后调用。"""
+    return VerifiedAnchorProof(
+        anchor_name=anchor_name,
+        frame_id=frame_id,
+        x=float(x),
+        y=float(y),
+        evidence=evidence,
+        score=float(score),
+        max_offset_px=float(max_offset_px),
+        shadowed_zone="right_shop_and_packs_col",
+        _issuer_token=_PROOF_ISSUER_TOKEN,
+    )
+
+
+def is_valid_verified_anchor_proof(proof: object) -> bool:
+    """校验对象是否为受信任视觉管线签发的有效不可伪造证明。"""
+    return (
+        isinstance(proof, VerifiedAnchorProof)
+        and proof._issuer_token is _PROOF_ISSUER_TOKEN
+        and proof.anchor_name in MODAL_RIGHT_COL_ANCHOR_NAMES
+        and proof.shadowed_zone == SHADOWABLE_BACKGROUND_ZONE
+    )
 
 # 6 大 HUD 禁区（含 24 级起向上生长至 y=695 的左侧快捷锚点栏与右侧商城高危付费列）
 DEFAULT_HUD_EXCLUSION_RECTS: tuple[Rect, ...] = (
@@ -363,11 +439,15 @@ def check_forbidden_click(
     *,
     exempt_zones: Sequence[str] | frozenset[str] = (),
 ) -> str | None:
-    """校验 (x_ref, y_ref) 是否命中 9 类高危付费/特权坐标硬黑名单；命中返回区域名，否则 None。"""
+    """校验 (x_ref, y_ref) 是否命中 9 类高危付费/特权坐标硬黑名单；命中返回区域名，否则 None。
+
+    安全红线：全部 8 类直接付费/钻石/VIP/扫荡禁区永远 100% 绝对零豁免，即便传入 exempt_zones 也会强制拦截。
+    """
     active_zones = DEFAULT_FORBIDDEN_CLICK_ZONES if zones is None else zones
-    exempt = frozenset(exempt_zones) if exempt_zones else frozenset()
+    raw_exempt = frozenset(exempt_zones) if exempt_zones else frozenset()
+    effective_exempt = raw_exempt - DIRECT_PAID_FORBIDDEN_ZONES
     for zone in active_zones:
-        if zone.name in exempt:
+        if zone.name in effective_exempt:
             continue
         if zone.contains(x_ref, y_ref):
             return zone.name

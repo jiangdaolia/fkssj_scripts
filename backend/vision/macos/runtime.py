@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import sys
 import time
@@ -213,6 +214,42 @@ class SystemRuntimeClock:
         while remaining > 1e-9:
             dt = min(step, remaining)
             self._sleep_fn(dt)
+            remaining -= dt
+            if interrupt_check is not None:
+                reason = interrupt_check()
+                if reason is not None:
+                    raise OperationInterruptedError(reason, signal_kind=reason)
+
+        return max(0.0, self.monotonic() - start)
+
+    async def sleep_async_interruptible(
+        self,
+        duration_s: float,
+        *,
+        interrupt_check: InterruptCheck | None = None,
+        slice_s: float = 0.05,
+    ) -> float:
+        """非阻塞异步切片可中断等待：默认真实时钟使用 asyncio.sleep，自定义阻塞 sleep_fn 下沉至工作线程。"""
+        if self._sleep_fn is not time.sleep:
+            return await asyncio.to_thread(
+                self.sleep_interruptible,
+                duration_s,
+                interrupt_check=interrupt_check,
+                slice_s=slice_s,
+            )
+
+        remaining = max(0.0, float(duration_s))
+        step = max(0.005, float(slice_s))
+        start = self.monotonic()
+
+        if interrupt_check is not None:
+            reason = interrupt_check()
+            if reason is not None:
+                raise OperationInterruptedError(reason, signal_kind=reason)
+
+        while remaining > 1e-9:
+            dt = min(step, remaining)
+            await asyncio.sleep(dt)
             remaining -= dt
             if interrupt_check is not None:
                 reason = interrupt_check()

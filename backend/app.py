@@ -85,6 +85,8 @@ def create_app(
         sink,
         clock=clock,
         runtime_artifacts_dir=resolved_artifacts_dir,
+        auto_bind_platform_ports=True,
+        enable_background_loop=True,
     )
     resolved_engines: dict[str, ExecutionEngine] = {
         "mock": default_mock_engine,
