@@ -18,6 +18,10 @@ class ExecutionEngine(Protocol):
 
     async def stop(self, account_id: int) -> None: ...
 
+    async def pause(self, account_id: int) -> None: ...
+
+    async def resume(self, account_id: int) -> None: ...
+
     async def on_config_updated(
         self, account_id: int, desired_config: dict[str, Any], config_revision: int
     ) -> None: ...
@@ -75,6 +79,31 @@ class EngineSink:
 
     async def freeze_snapshot(self, account_id: int) -> int | None:
         return self._store.freeze_runtime_snapshot(account_id)
+
+    async def trip_circuit_breaker(
+        self,
+        account_id: int,
+        epoch: str,
+        reason: str,
+        snapshot_path: str | None = None,
+        fault_code: str = "",
+        stage: str = "",
+        *,
+        module: str = "登录与连接",
+        title: str = "触发安全熔断，已保护性停机",
+        ts: int | None = None,
+    ) -> dict[str, Any] | None:
+        return self._store.trip_circuit_breaker(
+            account_id,
+            epoch,
+            reason,
+            snapshot_path=snapshot_path,
+            fault_code=fault_code,
+            stage=stage,
+            module=module,
+            title=title,
+            ts=ts,
+        )
 
     async def push_snapshot(
         self,

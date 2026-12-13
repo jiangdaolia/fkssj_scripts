@@ -130,3 +130,47 @@ export async function fetchEvtHistoryWithGoneFallback(
 }
 
 export const runtimeLogsApi = createRuntimeLogsApi()
+
+const SAFE_SNAPSHOT_FILENAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.(png|webp|jpg|jpeg)$/i
+
+/**
+ * 将事件 `meta.snapshotPath` 规范化为受限只读脱敏截图预览 URL。
+ * 严格拦截路径穿越（`..`）、跨角色路径与非法扩展名，不合法时返回 null。
+ */
+export function buildRuntimeSnapshotArtifactUrl(
+  accountId: number | null | undefined,
+  snapshotPath: unknown
+): string | null {
+  if (typeof accountId !== 'number' || !Number.isInteger(accountId) || accountId <= 0) {
+    return null
+  }
+  if (typeof snapshotPath !== 'string') {
+    return null
+  }
+  const trimmed = snapshotPath.trim()
+  if (!trimmed || trimmed.includes('..') || trimmed.includes('\\') || trimmed.includes('\0')) {
+    return null
+  }
+
+  let filename = trimmed
+  const apiPrefixMatch = trimmed.match(/^\/api\/runtime-artifacts\/snapshots\/(\d+)\/([^/]+)$/)
+  if (apiPrefixMatch) {
+    if (Number(apiPrefixMatch[1]) !== accountId) return null
+    filename = apiPrefixMatch[2]
+  } else {
+    const relPrefixMatch = trimmed.match(/^(?:runtime-artifacts\/)?snapshots\/(\d+)\/([^/]+)$/)
+    if (relPrefixMatch) {
+      if (Number(relPrefixMatch[1]) !== accountId) return null
+      filename = relPrefixMatch[2]
+    } else if (trimmed.includes('/')) {
+      const acctRelMatch = trimmed.match(/^(\d+)\/([^/]+)$/)
+      if (!acctRelMatch || Number(acctRelMatch[1]) !== accountId) return null
+      filename = acctRelMatch[2]
+    }
+  }
+
+  if (!SAFE_SNAPSHOT_FILENAME_RE.test(filename)) {
+    return null
+  }
+  return `/api/runtime-artifacts/snapshots/${accountId}/${encodeURIComponent(filename)}`
+}

@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import time
 from dataclasses import dataclass
@@ -32,6 +33,7 @@ from backend.engine.scheduling_projector import (
     SchedulingProjection,
     project_scheduling_config,
 )
+from backend.store.database import EngineWindowConflictError
 
 
 def _default_clock_ms() -> int:
@@ -76,25 +78,44 @@ MODULE_ID_TO_PRIMARY_CARD: dict[str, str] = {
 }
 
 
+REAL_STATUS_LABELS: dict[str, str] = {
+    "running": "巡检运行中",
+    "cooling": "轮间冷却中",
+    "yielding": "人工退让中",
+    "paused": "手动暂停中",
+    "resting": "托管休息中",
+}
+
+
 def _handle_island_basic(ctx: RealModuleExecutionContext) -> dict[str, Any]:
     session = ctx.session
+    status_label = REAL_STATUS_LABELS.get(session.run_status, "运行中")
+    title_map = {
+        "running": "真实执行引擎已就绪",
+        "cooling": "轮间冷却休眠中（真实执行引擎）",
+        "yielding": "检测到人工活动，静默退让中",
+        "paused": "真实执行引擎已手动暂停",
+        "resting": "托管休息待命中（真实执行引擎）",
+    }
     return {
         "updatedAt": ctx.now_ms,
         "latest": {
             "ts": ctx.now_ms,
             "status": "running" if session.run_status == "running" else "waiting",
-            "title": (
-                "真实执行引擎已就绪"
-                if session.run_status == "running"
-                else "托管休息待命中（真实执行引擎）"
-            ),
+            "title": title_map.get(session.run_status, "真实执行引擎已就绪"),
             "desc": f"绑定窗口：{ctx.window_title or '未指定窗口'} · 配置修订 #v{session.config_revision}",
         },
         "layout": {
             "schemaVersion": 2,
+            "headerStats": [
+                {"label": "执行引擎", "value": "本机真实视觉引擎"},
+                {"label": "运行状态", "value": status_label},
+                {"label": "配置修订", "value": f"#v{session.config_revision}"},
+                {"label": "投影版本", "value": f"p{session.projection_version}"},
+            ],
             "metrics": [
                 {"label": "执行引擎", "value": "本机真实视觉引擎"},
-                {"label": "运行状态", "value": "运行中" if session.run_status == "running" else "托管休息"},
+                {"label": "运行状态", "value": status_label},
                 {"label": "配置修订", "value": f"#v{session.config_revision}"},
                 {"label": "投影版本", "value": f"p{session.projection_version}"},
             ],
@@ -351,6 +372,7 @@ class RealExecutionEngine:
         self._refresh_capabilities()
 
         self._sessions: dict[int, _RealAccountSession] = {}
+        self._window_lock = asyncio.Lock()
         self._epoch_seq: int = 0
         self._redeem_refresh_count: int = 0
 
@@ -399,6 +421,10 @@ class RealExecutionEngine:
     def get_projection_version(self, account_id: int) -> int:
         session = self._sessions.get(account_id)
         return session.projection_version if session is not None else 0
+
+    def get_run_status(self, account_id: int) -> str | None:
+        session = self._sessions.get(account_id)
+        return session.run_status if session is not None else None
 
     @property
     def redeem_refresh_count(self) -> int:
@@ -536,63 +562,134 @@ class RealExecutionEngine:
     async def start(
         self, account_id: int, desired_config: dict[str, Any], config_revision: int
     ) -> None:
-        now_ms = self._clock()
-        cfg_copy = copy.deepcopy(desired_config)
-        epoch = self._next_epoch(account_id, now_ms)
-        await self._sink.activate_epoch(account_id, epoch)
-        projection = self._project_for_config(cfg_copy)
-        run_status = (
-            "running"
-            if is_within_hosting_window(self._extract_hosting_time(cfg_copy), now_ms)
-            else "resting"
-        )
+        async with self._window_lock:
+            for other_id in list(self._sessions.keys()):
+                if other_id == account_id:
+                    continue
+                other_acc = self._sink.store.get_account(other_id)
+                if other_acc is None or not other_acc.get("isStarted"):
+                    self._sessions.pop(other_id, None)
+                    continue
+                other_name = str(other_acc.get("nickname") or f"角色#{other_id}")
+                other_status = str(other_acc.get("runStatus") or self._sessions[other_id].run_status)
+                raise EngineWindowConflictError(
+                    f"单机单微信窗口互斥：进程内真实视觉引擎当前已被角色「{other_name}」(#{other_id}，状态：{other_status})占用。",
+                    conflicting_account_id=other_id,
+                    conflicting_nickname=other_name,
+                    conflicting_status=other_status,
+                )
 
-        session = _RealAccountSession(
-            account_id=account_id,
-            epoch=epoch,
-            config_revision=int(config_revision),
-            desired_config=cfg_copy,
-            projection=projection,
-            projection_version=1,
-            run_status=run_status,
-            started_at_ms=now_ms,
-        )
-        self._sessions[account_id] = session
-        await self._push_session_snapshot(session, now_ms=now_ms)
+            now_ms = self._clock()
+            cfg_copy = copy.deepcopy(desired_config)
+            epoch = self._next_epoch(account_id, now_ms)
+            await self._sink.activate_epoch(account_id, epoch)
+            projection = self._project_for_config(cfg_copy)
+            run_status = (
+                "running"
+                if is_within_hosting_window(self._extract_hosting_time(cfg_copy), now_ms)
+                else "resting"
+            )
 
-        active_sources = list(projection.factory.active_demand_priority)
-        await self._sink.append_event(
-            account_id,
-            epoch=epoch,
-            ts=now_ms,
-            module="登录与连接",
-            status="success" if run_status == "running" else "waiting",
-            title="真实执行引擎已启动并生成排产投影",
-            desc=(
-                f"分配新代际 {epoch} · 配置修订 #v{config_revision} · "
-                f"生效需求源：{', '.join(active_sources) if active_sources else '无'}"
-            ),
-            meta={
-                "epoch": epoch,
-                "configRevision": int(config_revision),
-                "activeDemandPriority": active_sources,
-            },
-        )
+            session = _RealAccountSession(
+                account_id=account_id,
+                epoch=epoch,
+                config_revision=int(config_revision),
+                desired_config=cfg_copy,
+                projection=projection,
+                projection_version=1,
+                run_status=run_status,
+                started_at_ms=now_ms,
+            )
+            self._sessions[account_id] = session
+            await self._push_session_snapshot(session, now_ms=now_ms)
+
+            active_sources = list(projection.factory.active_demand_priority)
+            await self._sink.append_event(
+                account_id,
+                epoch=epoch,
+                ts=now_ms,
+                module="登录与连接",
+                status="success" if run_status == "running" else "waiting",
+                title="真实执行引擎已启动并生成排产投影",
+                desc=(
+                    f"分配新代际 {epoch} · 配置修订 #v{config_revision} · "
+                    f"生效需求源：{', '.join(active_sources) if active_sources else '无'}"
+                ),
+                meta={
+                    "epoch": epoch,
+                    "configRevision": int(config_revision),
+                    "activeDemandPriority": active_sources,
+                },
+            )
 
     async def stop(self, account_id: int) -> None:
-        session = self._sessions.pop(account_id, None)
-        now_ms = self._clock()
-        await self._sink.clear_scheduling_projection(account_id)
-        await self._sink.freeze_snapshot(account_id)
-        if session is not None:
+        async with self._window_lock:
+            session = self._sessions.pop(account_id, None)
+            now_ms = self._clock()
+            await self._sink.clear_scheduling_projection(account_id)
+            await self._sink.freeze_snapshot(account_id)
+            if session is not None:
+                await self._sink.append_event(
+                    account_id,
+                    epoch=session.epoch,
+                    ts=now_ms,
+                    module="登录与连接",
+                    status="info",
+                    title="真实执行引擎已停止托管",
+                    desc="已冻结最后一份已实现模块运行快照并清理活动排产会话。",
+                )
+
+    async def pause(self, account_id: int) -> None:
+        async with self._window_lock:
+            session = self._sessions.get(account_id)
+            if session is None or session.run_status == "paused":
+                return
+            now_ms = self._clock()
+            session.run_status = "paused"
+            await self._push_session_snapshot(session, now_ms=now_ms)
             await self._sink.append_event(
                 account_id,
                 epoch=session.epoch,
                 ts=now_ms,
                 module="登录与连接",
-                status="info",
-                title="真实执行引擎已停止托管",
-                desc="已冻结最后一份已实现模块运行快照并清理活动排产会话。",
+                status="waiting",
+                title="真实执行引擎已手动暂停",
+                desc="已立即停止游戏操作并释放窗口焦点，保留当前会话上下文，等待手动继续。",
+                wait_reason="玩家主动触发手动暂停",
+            )
+
+    async def resume(self, account_id: int) -> None:
+        async with self._window_lock:
+            session = self._sessions.get(account_id)
+            if session is None or session.run_status != "paused":
+                return
+            now_ms = self._clock()
+            next_status = (
+                "running"
+                if is_within_hosting_window(
+                    self._extract_hosting_time(session.desired_config), now_ms
+                )
+                else "resting"
+            )
+            session.run_status = next_status
+            await self._push_session_snapshot(session, now_ms=now_ms)
+            await self._sink.append_event(
+                account_id,
+                epoch=session.epoch,
+                ts=now_ms,
+                module="登录与连接",
+                status="info" if next_status == "running" else "waiting",
+                title=(
+                    "真实执行引擎已恢复运行"
+                    if next_status == "running"
+                    else "已解除手动暂停（当前位于托管休息时间窗）"
+                ),
+                desc=(
+                    "已解除手动暂停，下一轮巡检将从基地干净 HUD 门禁重新起步。"
+                    if next_status == "running"
+                    else "已解除手动暂停，因当前处于托管时间窗之外自动进入托管休息待命。"
+                ),
+                wait_reason="" if next_status == "running" else "位于托管时间窗之外",
             )
 
     async def on_config_updated(
@@ -608,14 +705,16 @@ class RealExecutionEngine:
         session.config_revision = int(config_revision)
         session.projection = self._project_for_config(cfg_copy)
         session.projection_version += 1
-        session.run_status = (
-            "running"
-            if is_within_hosting_window(self._extract_hosting_time(cfg_copy), now_ms)
-            else "resting"
-        )
+        if session.run_status != "paused":
+            session.run_status = (
+                "running"
+                if is_within_hosting_window(self._extract_hosting_time(cfg_copy), now_ms)
+                else "resting"
+            )
 
         await self._push_session_snapshot(session, now_ms=now_ms)
         active_sources = list(session.projection.factory.active_demand_priority)
+        status_label = REAL_STATUS_LABELS.get(session.run_status, "运行中")
         await self._sink.append_event(
             account_id,
             epoch=session.epoch,
@@ -625,7 +724,7 @@ class RealExecutionEngine:
             title=f"配置热更新已重算排产投影 (#v{config_revision})",
             desc=(
                 f"生效需求源：{', '.join(active_sources) if active_sources else '无'} · "
-                f"当前状态：{'运行中' if session.run_status == 'running' else '托管休息'}"
+                f"当前状态：{status_label}"
             ),
             meta={
                 "configRevision": int(config_revision),

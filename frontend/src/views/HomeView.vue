@@ -2,10 +2,16 @@
 import { ref } from 'vue'
 import BatchQueueBar from '../components/BatchQueueBar.vue'
 import ConfigShareModal from '../components/config/ConfigShareModal.vue'
-import { deriveRoleStatusPresentation } from '../engine/roleProfileDomain'
+import {
+  canPauseRole,
+  canResumeRole,
+  deriveRoleStatusPresentation,
+} from '../engine/roleProfileDomain'
 import {
   consoleStore,
   moveRoleOrder,
+  pauseSingleRole,
+  resumeSingleRole,
   startSingleRole,
   stopSingleRole,
   toggleRoleSelection,
@@ -204,7 +210,7 @@ function isRoleSelected(id: number): boolean {
             </div>
           </div>
 
-          <!-- 底部 4 按钮操作栏 -->
+          <!-- 底部操作栏（含活跃角色暂停/继续联动） -->
           <div class="role-actions-bar">
             <span
               class="status-dot"
@@ -218,6 +224,24 @@ function isRoleSelected(id: number): boolean {
               @click="startSingleRole(role.id)"
             >
               启 动
+            </button>
+            <button
+              v-if="canResumeRole(role)"
+              type="button"
+              class="ss-btn-action ss-btn-resume"
+              :disabled="isBusy(role.id)"
+              @click="resumeSingleRole(role.id)"
+            >
+              继 续
+            </button>
+            <button
+              v-else-if="canPauseRole(role)"
+              type="button"
+              class="ss-btn-action ss-btn-pause"
+              :disabled="isBusy(role.id)"
+              @click="pauseSingleRole(role.id)"
+            >
+              暂 停
             </button>
             <button
               type="button"

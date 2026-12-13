@@ -734,6 +734,8 @@ export function formatCountdownOrFrozen(input: CountdownFormatInput): FormattedC
     !input.online ||
     input.runStatus === 'stopped' ||
     input.runStatus === 'offline' ||
+    input.runStatus === 'error' ||
+    input.runStatus === 'paused' ||
     input.runStatus === 'resting'
 
   const referenceClockMs = isFrozen
@@ -754,9 +756,18 @@ export function formatCountdownOrFrozen(input: CountdownFormatInput): FormattedC
   }
 }
 
+export type OfflineBannerKind =
+  | 'none'
+  | 'offline'
+  | 'error'
+  | 'resting'
+  | 'paused'
+  | 'yielding'
+  | 'cooling'
+
 export interface OfflineBannerState {
   visible: boolean
-  kind: 'none' | 'offline' | 'resting'
+  kind: OfflineBannerKind
   title: string
   description: string
 }
@@ -773,12 +784,53 @@ export function deriveOfflineBannerState(params: {
       ? new Date(params.updatedAt).toLocaleString('zh-CN', { hour12: false })
       : '尚未生成快照'
 
-  if (!params.isStarted || !params.online || params.runStatus === 'stopped' || params.runStatus === 'offline') {
+  if (params.runStatus === 'error') {
+    return {
+      visible: true,
+      kind: 'error',
+      title: `安全熔断已停机 · 「${params.nickname}」检测到不可自动恢复异常`,
+      description: `已自动复位托管开关并完整保留停机前最后一份运行快照（快照时刻：${timeText}）。请查看右侧异常事件及脱敏现场截图，排查后再手动重新启动。`,
+    }
+  }
+
+  if (
+    !params.isStarted ||
+    !params.online ||
+    params.runStatus === 'stopped' ||
+    params.runStatus === 'offline'
+  ) {
     return {
       visible: true,
       kind: 'offline',
       title: `离线最后快照保留中 · 「${params.nickname}」当前已停止托管或未连接`,
       description: `以下状态卡片保留停机前最后一份已知运行快照（快照时刻：${timeText}），全部卡片倒计时与舰队行军推演已冻结。`,
+    }
+  }
+
+  if (params.runStatus === 'paused') {
+    return {
+      visible: true,
+      kind: 'paused',
+      title: `手动暂停中 · 「${params.nickname}」已暂停自动化操作并释放焦点`,
+      description: `当前会话上下文已保留（最近同步：${timeText}），不会随空闲自动续跑，请点击「继续」或通过桌面悬浮条恢复运行。`,
+    }
+  }
+
+  if (params.runStatus === 'yielding') {
+    return {
+      visible: true,
+      kind: 'yielding',
+      title: `人工退让中 · 「${params.nickname}」检测到本机键鼠活动或切离前台`,
+      description: `执行引擎已静默让出操作权且绝不反抢焦点（最近同步：${timeText}），本机空闲后将自动恢复巡检。`,
+    }
+  }
+
+  if (params.runStatus === 'cooling') {
+    return {
+      visible: true,
+      kind: 'cooling',
+      title: `轮间冷却中 · 「${params.nickname}」本轮巡检已完成，正在随机冷却休眠`,
+      description: `冷却期间已停止截帧并释放窗口焦点（最近同步：${timeText}），倒计时结束后自动开启下一轮巡检。`,
     }
   }
 
@@ -797,6 +849,55 @@ export function deriveOfflineBannerState(params: {
     title: '',
     description: '',
   }
+}
+
+export function deriveCardStatusTag(params: {
+  isStaticUnimplemented: boolean
+  online: boolean
+  runStatus: string
+}): { label: string; color: string } {
+  if (params.isStaticUnimplemented) {
+    return { label: '尚未实现', color: 'default' }
+  }
+  if (params.runStatus === 'error') {
+    return { label: '安全熔断', color: 'error' }
+  }
+  if (!params.online) {
+    return { label: '离线冻结', color: 'warning' }
+  }
+  switch (params.runStatus) {
+    case 'paused':
+      return { label: '手动暂停', color: 'orange' }
+    case 'yielding':
+      return { label: '人工退让', color: 'purple' }
+    case 'cooling':
+      return { label: '轮间冷却', color: 'cyan' }
+    case 'resting':
+      return { label: '托管休息', color: 'gold' }
+    default:
+      return { label: '在线同步', color: 'processing' }
+  }
+}
+
+export type NormalizedCardAlertType = 'warning' | 'error' | 'info' | 'success'
+
+export interface NormalizedCardAlert {
+  type: NormalizedCardAlertType
+  message: string
+}
+
+export function normalizeCardAlert(
+  rawAlert?: { type?: string; message?: string } | null
+): NormalizedCardAlert | null {
+  if (!rawAlert || typeof rawAlert !== 'object') return null
+  const msg = typeof rawAlert.message === 'string' ? rawAlert.message.trim() : ''
+  if (!msg) return null
+  const rawType = typeof rawAlert.type === 'string' ? rawAlert.type.trim().toLowerCase() : 'warning'
+  const allowed: NormalizedCardAlertType[] = ['warning', 'error', 'info', 'success']
+  const type: NormalizedCardAlertType = allowed.includes(rawType as NormalizedCardAlertType)
+    ? (rawType as NormalizedCardAlertType)
+    : 'warning'
+  return { type, message: msg }
 }
 
 export interface VisibilityAwarePollerOptions {

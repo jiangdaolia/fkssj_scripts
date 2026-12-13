@@ -257,6 +257,44 @@ export async function stopSingleRole(id: number): Promise<void> {
   }
 }
 
+export async function pauseSingleRole(id: number): Promise<boolean> {
+  setRoleBusy(id, true)
+  try {
+    const updated = await gameAccountsApi.pauseAccount(id)
+    const curIdx = consoleStore.roles.findIndex((r) => r.id === id)
+    if (curIdx >= 0) {
+      consoleStore.roles[curIdx] = updated
+    }
+    triggerFastPollingBurst()
+    message.info(`已手动暂停「${updated.nickname}」（当前会话已保留，需手动继续）`)
+    return true
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : '暂停角色失败')
+    return false
+  } finally {
+    setRoleBusy(id, false)
+  }
+}
+
+export async function resumeSingleRole(id: number): Promise<boolean> {
+  setRoleBusy(id, true)
+  try {
+    const updated = await gameAccountsApi.resumeAccount(id)
+    const curIdx = consoleStore.roles.findIndex((r) => r.id === id)
+    if (curIdx >= 0) {
+      consoleStore.roles[curIdx] = updated
+    }
+    triggerFastPollingBurst()
+    message.success(`已恢复「${updated.nickname}」托管运行`)
+    return true
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : '继续角色失败')
+    return false
+  } finally {
+    setRoleBusy(id, false)
+  }
+}
+
 export async function runBatchRoleAction(
   action: BatchActionType,
   useSelectionOnly: boolean

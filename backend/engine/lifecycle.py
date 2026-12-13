@@ -117,6 +117,24 @@ class AccountLifecycleScheduler:
                 await engine.stop(account_id)
                 self._store.complete_account_stop_sync(account_id)
 
+    async def pause_and_wait(
+        self,
+        account_id: int,
+        engine: ExecutionEngine,
+    ) -> None:
+        """在单角色锁内串行执行手动暂停，避免与在途启停过渡任务并发冲突。"""
+        async with self._lock_for(account_id):
+            await engine.pause(account_id)
+
+    async def resume_and_wait(
+        self,
+        account_id: int,
+        engine: ExecutionEngine,
+    ) -> None:
+        """在单角色锁内串行执行手动继续，避免与在途启停过渡任务并发冲突。"""
+        async with self._lock_for(account_id):
+            await engine.resume(account_id)
+
     async def drain(self) -> None:
         """等待当前登记的全部后台启停过渡任务完成排空。"""
         while True:
