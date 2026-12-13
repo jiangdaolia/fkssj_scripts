@@ -2,10 +2,20 @@
 
 from __future__ import annotations
 
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Literal, Mapping
 
-from backend.engine.protocol import CapabilityStatus, ExecutionEngine
+from backend.engine.card_prefs import (
+    DEFAULT_25_CARD_MODULES,
+    EXCLUDED_LEGACY_CARD_NAMES,
+    WORLD_9_SECTION_KEYS,
+    sanitize_card_preferences,
+)
 from backend.schema.assets import StaticAssetBundle
+
+if TYPE_CHECKING:
+    from backend.engine.protocol import ExecutionEngine
+
+CapabilityStatus = Literal["mock", "connected", "unimplemented"]
 
 # 67 个配置分组 ("<tab>:<section>") -> 规范 CapabilityModuleId
 SECTION_TO_CAPABILITY_MODULE: dict[str, str] = {
@@ -103,7 +113,7 @@ DEMAND_SOURCE_TO_CAPABILITY_MODULE: dict[str, str] = {
     "factory": "island.factory",
 }
 
-# 25 类日志抽屉卡片 -> 规范 CapabilityModuleId（预留供 #26 / #28 共用）
+# 25 类日志抽屉卡片 -> 主规范 CapabilityModuleId
 LOG_CARD_TO_CAPABILITY_MODULE: dict[str, str] = {
     "登录与连接": "island.basic",
     "资源": "island.basic",
@@ -130,6 +140,49 @@ LOG_CARD_TO_CAPABILITY_MODULE: dict[str, str] = {
     "竞技场": "battle.arena",
     "积分赛": "battle.league",
     "远征副本": "battle.expedition",
+}
+
+# 25 类日志卡片兼容别名 CapabilityModuleId（支持自定义引擎适配器按简写或同义域声明）
+CARD_CAPABILITY_ALIASES: dict[str, tuple[str, ...]] = {
+    "登录与连接": ("island.basic", "basic", "login"),
+    "资源": ("island.basic", "island.gather", "resources"),
+    "世界": ("world.fleet", "world"),
+    "聊天": ("world.chat", "chat"),
+    "活动": ("activity.general", "activity"),
+    "海商王": ("activity.seaKing", "world.trade"),
+    "联盟商船": ("guild.merchant", "guild.guildShip"),
+    "工厂": ("island.factory", "factory"),
+    "农田": ("island.farm", "farm"),
+    "居民需求": ("island.resident", "resident"),
+    "联盟": ("guild.order", "guild"),
+    "建筑": ("island.building", "building"),
+    "贸易港口": ("island.cargo", "island.harbor", "island.trade", "trade"),
+    "博物馆探宝": ("island.museum", "museum"),
+    "闯关": ("battle.stage", "stage"),
+    "装备厂": ("island.equip", "island.equipment", "equipment"),
+    "海兽": ("island.pet.breed", "island.pet.combat", "island.pet", "pet"),
+    "英雄": ("hero.growth", "hero"),
+    "藏品": ("antique.core", "antique"),
+    "试炼副本": ("battle.trial", "trial"),
+    "福利": ("welfare.daily", "welfare.free", "welfare.redeemCode", "welfare"),
+    "钻石统计": ("island.diamond", "diamond"),
+    "竞技场": ("battle.arena", "arena"),
+    "积分赛": ("battle.league", "league"),
+    "远征副本": ("battle.expedition", "expedition"),
+}
+
+CAPABILITY_ALIAS_TO_CANONICAL: dict[str, str] = {
+    "welfare.free": "welfare.daily",
+    "welfare.redeemCode": "welfare.daily",
+    "island.harbor": "island.cargo",
+    "island.trade": "island.cargo",
+    "island.equipment": "island.equip",
+    "island.pet": "island.pet.breed",
+    "world": "world.fleet",
+    "chat": "world.chat",
+    "activity": "activity.general",
+    "hero": "hero.growth",
+    "antique": "antique.core",
 }
 
 ALL_CAPABILITY_MODULE_IDS: tuple[str, ...] = tuple(
@@ -173,24 +226,77 @@ def format_capability_badge_label(status: CapabilityStatus) -> str:
     return "尚未实现"
 
 
+def _resolve_base_module_map(
+    engine_type: str,
+    raw_capabilities: Mapping[str, CapabilityStatus] | Mapping[str, str],
+) -> dict[str, CapabilityStatus]:
+    if engine_type == "mock":
+        return {mod: "mock" for mod in ALL_CAPABILITY_MODULE_IDS}
+
+    raw_caps = dict(raw_capabilities or {})
+    # 默认占位引擎 {"default": "unimplemented"} 采用真实引擎 MVP 10 模块默认能力表；
+    # 自定义引擎若显式返回了具体模块映射（不含 default），则严格以其显式声明集为准，其余置 unimplemented
+    if not raw_caps or (set(raw_caps.keys()) == {"default"}):
+        default_val = raw_caps.get("default")
+        if default_val == "connected":
+            return {mod: "connected" for mod in ALL_CAPABILITY_MODULE_IDS}
+        return build_default_capabilities(engine_type)
+
+    fallback: CapabilityStatus = (
+        "connected" if raw_caps.get("default") == "connected" else "unimplemented"
+    )
+    base_modules: dict[str, CapabilityStatus] = {
+        mod: fallback for mod in ALL_CAPABILITY_MODULE_IDS
+    }
+    for key, raw_val in raw_caps.items():
+        if key == "default":
+            continue
+        status_val: CapabilityStatus = (
+            "connected" if str(raw_val) == "connected" else "unimplemented"
+        )
+        canonical = CAPABILITY_ALIAS_TO_CANONICAL.get(key, key)
+        base_modules[canonical] = status_val
+        if key != canonical:
+            base_modules[key] = status_val
+    return base_modules
+
+
+def resolve_account_card_capabilities(
+    engine_type: str,
+    raw_capabilities: Mapping[str, CapabilityStatus] | Mapping[str, str],
+) -> dict[str, CapabilityStatus]:
+    """解析指定引擎类型下全部 25 类默认日志模块卡片的三态能力（mock / connected / unimplemented）。"""
+    if engine_type == "mock":
+        return {name: "mock" for name in DEFAULT_25_CARD_MODULES}
+
+    raw_caps = dict(raw_capabilities or {})
+    base_modules = _resolve_base_module_map(engine_type, raw_caps)
+    resolved: dict[str, CapabilityStatus] = {}
+
+    for card_name in DEFAULT_25_CARD_MODULES:
+        if card_name in raw_caps:
+            resolved[card_name] = (
+                "connected" if str(raw_caps[card_name]) == "connected" else "unimplemented"
+            )
+            continue
+        primary_id = LOG_CARD_TO_CAPABILITY_MODULE[card_name]
+        status = base_modules.get(primary_id, "unimplemented")
+        if status != "connected":
+            for alias_id in CARD_CAPABILITY_ALIASES.get(card_name, ()):
+                if raw_caps.get(alias_id) == "connected":
+                    status = "connected"
+                    break
+        resolved[card_name] = "connected" if status == "connected" else "unimplemented"
+    return resolved
+
+
 def resolve_account_capabilities(
     assets: StaticAssetBundle,
     engine: ExecutionEngine,
     engine_type: str,
 ) -> dict[str, Any]:
-    base_modules = build_default_capabilities(engine_type)
     raw_caps = dict(engine.get_capabilities() or {})
-    default_override = raw_caps.get("default")
-    if default_override in ("mock", "connected", "unimplemented") and len(raw_caps) == 1:
-        # PlaceholderExecutionEngine("mock") 使用全量 mock；
-        # PlaceholderExecutionEngine("unimplemented") 使用真实引擎 MVP 默认能力表，同时支持自定义引擎显式覆盖任意模块
-        if default_override == "mock":
-            base_modules = {mod: "mock" for mod in ALL_CAPABILITY_MODULE_IDS}
-    else:
-        for mod_id, val in raw_caps.items():
-            if mod_id != "default" and val in ("mock", "connected", "unimplemented"):
-                base_modules[mod_id] = val  # type: ignore[assignment]
-
+    base_modules = _resolve_base_module_map(engine_type, raw_caps)
     fallback_status: CapabilityStatus = "mock" if engine_type == "mock" else "unimplemented"
 
     sections: dict[str, CapabilityStatus] = {}
@@ -244,9 +350,7 @@ def resolve_account_capabilities(
     for src_key, mod_id in DEMAND_SOURCE_TO_CAPABILITY_MODULE.items():
         demand_sources[src_key] = base_modules.get(mod_id, fallback_status)
 
-    log_cards: dict[str, CapabilityStatus] = {}
-    for card_name, mod_id in LOG_CARD_TO_CAPABILITY_MODULE.items():
-        log_cards[card_name] = base_modules.get(mod_id, fallback_status)
+    log_cards = resolve_account_card_capabilities(engine_type, raw_caps)
 
     return {
         "engineType": engine_type,
@@ -254,5 +358,24 @@ def resolve_account_capabilities(
         "sections": sections,
         "demandSources": demand_sources,
         "logCards": log_cards,
+        "capabilities": log_cards,
         "tabs": tabs_summary,
     }
+
+
+__all__ = [
+    "ALL_CAPABILITY_MODULE_IDS",
+    "CapabilityStatus",
+    "DEFAULT_25_CARD_MODULES",
+    "DEMAND_SOURCE_TO_CAPABILITY_MODULE",
+    "EXCLUDED_LEGACY_CARD_NAMES",
+    "LOG_CARD_TO_CAPABILITY_MODULE",
+    "MVP_CONNECTED_REAL_MODULES",
+    "SECTION_TO_CAPABILITY_MODULE",
+    "WORLD_9_SECTION_KEYS",
+    "build_default_capabilities",
+    "format_capability_badge_label",
+    "resolve_account_capabilities",
+    "resolve_account_card_capabilities",
+    "sanitize_card_preferences",
+]

@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { ref } from 'vue'
-import { message } from 'ant-design-vue'
 import BatchQueueBar from '../components/BatchQueueBar.vue'
 import ConfigShareModal from '../components/config/ConfigShareModal.vue'
 import { deriveRoleStatusPresentation } from '../engine/roleProfileDomain'
@@ -19,6 +18,7 @@ const emit = defineEmits<{
   (e: 'delete-role', role: RoleProfile): void
   (e: 'open-config', role: RoleProfile): void
   (e: 'open-redeem'): void
+  (e: 'open-logs', role: RoleProfile): void
 }>()
 
 const batchShareOpen = ref(false)
@@ -29,18 +29,6 @@ function isBusy(id: number): boolean {
 
 function isRoleSelected(id: number): boolean {
   return consoleStore.selectedRoleIds.includes(id)
-}
-
-function notifyUpcomingFeature(role: RoleProfile, target: 'config' | 'logs') {
-  if (target === 'config') {
-    message.info(
-      `角色「${role.nickname}」已初始化完整 672 项默认期望配置（修订 #v${role.configRevision}），九大玩法配置中心将在后续工单接入。`
-    )
-  } else {
-    message.info(
-      `角色「${role.nickname}」25 类模块化运行快照与分页事件抽屉将在后续工单接入。`
-    )
-  }
 }
 </script>
 
@@ -242,7 +230,7 @@ function notifyUpcomingFeature(role: RoleProfile, target: 'config' | 'logs') {
             <button
               type="button"
               class="ss-btn-action ss-btn-primary"
-              @click="notifyUpcomingFeature(role, 'logs')"
+              @click="emit('open-logs', role)"
             >
               查看日志
             </button>

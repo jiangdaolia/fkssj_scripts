@@ -4,6 +4,7 @@ import { Modal } from 'ant-design-vue'
 import zhCN from 'ant-design-vue/es/locale/zh_CN'
 import RedeemCodeDrawer from './components/RedeemCodeDrawer.vue'
 import RoleFormModal from './components/RoleFormModal.vue'
+import LogDrawer from './components/logs/LogDrawer.vue'
 import {
   consoleStore,
   loadRedeemCodes,
@@ -25,6 +26,8 @@ const roleModalOpen = ref(false)
 const editingRole = ref<RoleProfile | null>(null)
 const deleteModalOpen = ref(false)
 const deletingRole = ref<RoleProfile | null>(null)
+const logsDrawerOpen = ref(false)
+const activeLogsRoleId = ref<number | null>(null)
 
 const antTheme = {
   token: {
@@ -56,6 +59,11 @@ function handleEditRole(role: RoleProfile) {
 function handleDeleteRole(role: RoleProfile) {
   deletingRole.value = role
   deleteModalOpen.value = true
+}
+
+function handleOpenLogs(role: RoleProfile) {
+  activeLogsRoleId.value = role.id
+  logsDrawerOpen.value = true
 }
 
 function handleOpenConfig(role: RoleProfile) {
@@ -147,6 +155,7 @@ onBeforeUnmount(() => {
         @delete-role="handleDeleteRole"
         @open-config="handleOpenConfig"
         @open-redeem="consoleStore.redeemDrawerOpen = true"
+        @open-logs="handleOpenLogs"
       />
     </div>
 
@@ -157,5 +166,10 @@ onBeforeUnmount(() => {
       :deleting-role="deletingRole"
     />
     <RedeemCodeDrawer v-model:open="consoleStore.redeemDrawerOpen" />
+    <LogDrawer
+      v-model:open="logsDrawerOpen"
+      v-model:role-id="activeLogsRoleId"
+      :roles="consoleStore.roles"
+    />
   </a-config-provider>
 </template>
