@@ -61,9 +61,10 @@ export interface GetEvtHistoryParams {
 }
 
 export interface AccountCapabilitiesPayload {
-  accountId: number
+  accountId?: number
   engineType: EngineType
   capabilities: Record<string, CapabilityStatus>
+  logCards?: Record<string, CapabilityStatus>
 }
 
 export function createRuntimeLogsApi(fetcher: typeof fetch = globalThis.fetch) {
@@ -109,7 +110,14 @@ export function createRuntimeLogsApi(fetcher: typeof fetch = globalThis.fetch) {
         method: 'GET',
         headers: { Accept: 'application/json' },
       })
-      return parseJsonOrThrow<AccountCapabilitiesPayload>(resp)
+      const raw = await parseJsonOrThrow<Record<string, any>>(resp)
+      const cards = (raw.logCards ?? raw.capabilities ?? {}) as Record<string, CapabilityStatus>
+      return {
+        accountId: raw.accountId ?? accountId,
+        engineType: (raw.engineType ?? 'mock') as EngineType,
+        capabilities: cards,
+        logCards: cards,
+      }
     },
 
     async getCardPrefs(accountId: number): Promise<CardPreferences> {

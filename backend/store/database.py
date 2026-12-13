@@ -490,6 +490,91 @@ class StateStore:
             ],
         }
 
+    def save_account_config(
+        self,
+        account_id: int,
+        *,
+        desired_config: dict[str, Any],
+        source: str = "manual_save",
+        note: str = "",
+    ) -> dict[str, Any] | None:
+        now_ms = self._now_ms()
+        config_json = json.dumps(desired_config, ensure_ascii=False)
+        with self.transaction() as conn:
+            acc = conn.execute(
+                """
+                SELECT id, config_revision, is_started, engine_binding_json
+                FROM game_accounts
+                WHERE id = ?;
+                """,
+                (account_id,),
+            ).fetchone()
+            if acc is None:
+                return None
+
+            next_rev = int(acc["config_revision"]) + 1
+            conn.execute(
+                """
+                UPDATE game_accounts
+                SET desired_config_json = ?, config_revision = ?, updated_at = ?
+                WHERE id = ?;
+                """,
+                (config_json, next_rev, now_ms, account_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO desired_config_revisions (
+                    account_id, revision, source, note, config_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?);
+                """,
+                (account_id, next_rev, source, note, config_json, now_ms),
+            )
+            conn.execute(
+                """
+                DELETE FROM desired_config_revisions
+                WHERE account_id = ?
+                  AND id NOT IN (
+                      SELECT id FROM desired_config_revisions
+                      WHERE account_id = ?
+                      ORDER BY revision DESC
+                      LIMIT 20
+                  );
+                """,
+                (account_id, account_id),
+            )
+
+        return {
+            "accountId": account_id,
+            "configRevision": next_rev,
+            "desiredConfig": json.loads(config_json),
+            "updatedAt": now_ms,
+            "isStarted": bool(acc["is_started"]),
+            "engineBinding": json.loads(acc["engine_binding_json"]),
+        }
+
+    def get_config_revision_detail(
+        self, account_id: int, revision: int
+    ) -> dict[str, Any] | None:
+        with self.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT account_id, revision, source, note, config_json, created_at
+                FROM desired_config_revisions
+                WHERE account_id = ? AND revision = ?;
+                """,
+                (account_id, revision),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "accountId": int(row["account_id"]),
+            "revision": int(row["revision"]),
+            "source": str(row["source"]),
+            "note": str(row["note"]),
+            "desiredConfig": json.loads(row["config_json"]),
+            "createdAt": int(row["created_at"]),
+        }
+
     def update_account(
         self,
         account_id: int,

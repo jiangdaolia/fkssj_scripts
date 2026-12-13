@@ -7,7 +7,6 @@ from typing import Any, Literal
 from fastapi import APIRouter, HTTPException, Query, Request, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from backend.engine.capabilities import resolve_account_card_capabilities
 from backend.engine.protocol import ExecutionEngine
 from backend.schema.assets import StaticAssetBundle
 from backend.store.database import StateStore
@@ -377,26 +376,6 @@ async def list_game_account_config_revisions(account_id: int, request: Request) 
         "code": 200,
         "success": True,
         "data": revs,
-    }
-
-
-@router.get("/{account_id}/capabilities")
-async def get_game_account_capabilities(account_id: int, request: Request) -> dict[str, Any]:
-    store = _get_store(request)
-    acc = store.get_account(account_id)
-    if acc is None:
-        raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
-    engine_type = str(acc["engineBinding"].get("engineType", "mock"))
-    engine = _get_engine(request, engine_type)
-    resolved = resolve_account_card_capabilities(engine_type, engine.get_capabilities())
-    return {
-        "code": 200,
-        "success": True,
-        "data": {
-            "accountId": account_id,
-            "engineType": engine_type,
-            "capabilities": resolved,
-        },
     }
 
 
