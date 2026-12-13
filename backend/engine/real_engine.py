@@ -34,6 +34,14 @@ from backend.engine.scheduling_projector import (
     project_scheduling_config,
 )
 from backend.store.database import EngineWindowConflictError
+from backend.vision.ports import OverlayState, PlatformPorts
+
+
+def default_platform_ports_factory() -> PlatformPorts:
+    """按当前运行平台延迟装配真实视觉执行端口（模块导入期零 PyObjC 依赖）。"""
+    from backend.vision.macos.factory import build_macos_platform_ports
+
+    return build_macos_platform_ports()
 
 
 def _default_clock_ms() -> int:
@@ -346,6 +354,9 @@ class RealExecutionEngine:
         connected_modules: Iterable[str] | None = None,
         engine_type: str = "wechat_vision",
         clock: Callable[[], int] | None = None,
+        platform_ports: PlatformPorts | None = None,
+        platform_ports_factory: Callable[[], PlatformPorts] | None = None,
+        auto_bind_platform_ports: bool = False,
         native_stock_cap: int = DEFAULT_NATIVE_STOCK_CAP,
         default_guild_daily_limit: int = DEFAULT_GUILD_ORDER_DAILY_LIMIT,
         default_guild_slot_quantity_limit: int = DEFAULT_GUILD_ORDER_SLOT_QUANTITY_LIMIT,
@@ -353,6 +364,13 @@ class RealExecutionEngine:
         self._sink = sink
         self._engine_type = str(engine_type or "wechat_vision")
         self._clock = clock or _default_clock_ms
+        self._platform_ports: PlatformPorts | None = platform_ports
+        self._platform_ports_factory: Callable[[], PlatformPorts] = (
+            default_platform_ports_factory
+            if platform_ports_factory is None
+            else platform_ports_factory
+        )
+        self._auto_bind_platform_ports = bool(auto_bind_platform_ports)
         self._native_stock_cap = max(1, int(native_stock_cap))
         self._default_guild_daily_limit = max(1, int(default_guild_daily_limit))
         self._default_guild_slot_quantity_limit = max(1, int(default_guild_slot_quantity_limit))
@@ -429,6 +447,41 @@ class RealExecutionEngine:
     @property
     def redeem_refresh_count(self) -> int:
         return self._redeem_refresh_count
+
+    @property
+    def platform_ports(self) -> PlatformPorts | None:
+        """返回已注入或已延迟装配的平台端口容器（未触发装配时返回 None，零 PyObjC 导入）。"""
+        return self._platform_ports
+
+    def resolve_platform_ports(self) -> PlatformPorts:
+        """延迟装配并缓存六端口 PlatformPorts；显式注入时直接返回注入实例。"""
+        if self._platform_ports is None:
+            self._platform_ports = self._platform_ports_factory()
+        return self._platform_ports
+
+    def _sync_overlay_state(
+        self,
+        *,
+        status: str,
+        account_name: str = "",
+        show: bool = True,
+    ) -> None:
+        ports = self._platform_ports
+        if ports is None:
+            return
+        if not show:
+            ports.overlay_bar.hide()
+            return
+        label = REAL_STATUS_LABELS.get(status, status)
+        ports.overlay_bar.show()
+        ports.overlay_bar.update(
+            OverlayState(
+                status=status,
+                label=label,
+                account_name=account_name,
+                paused=(status == "paused"),
+            )
+        )
 
     def _next_epoch(self, account_id: int, now_ms: int) -> str:
         self._epoch_seq += 1
@@ -583,6 +636,29 @@ class RealExecutionEngine:
             cfg_copy = copy.deepcopy(desired_config)
             epoch = self._next_epoch(account_id, now_ms)
             await self._sink.activate_epoch(account_id, epoch)
+
+            if self._platform_ports is None and self._auto_bind_platform_ports:
+                from backend.vision.macos.runtime import (
+                    MacOSPermissionError,
+                    MacOSPlatformError,
+                )
+
+                try:
+                    self.resolve_platform_ports()
+                except (MacOSPermissionError, MacOSPlatformError) as exc:
+                    is_perm = isinstance(exc, MacOSPermissionError)
+                    await self._sink.trip_circuit_breaker(
+                        account_id,
+                        epoch=epoch,
+                        reason=str(exc),
+                        fault_code="PERMISSION_DENIED" if is_perm else "PLATFORM_UNAVAILABLE",
+                        stage="preflight",
+                        module="登录与连接",
+                        title="缺少 macOS 权限，已安全停机" if is_perm else "macOS 视觉适配层不可用，已安全停机",
+                        ts=now_ms,
+                    )
+                    return
+
             projection = self._project_for_config(cfg_copy)
             run_status = (
                 "running"
@@ -601,6 +677,12 @@ class RealExecutionEngine:
                 started_at_ms=now_ms,
             )
             self._sessions[account_id] = session
+            acc_row = self._sink.store.get_account(account_id)
+            self._sync_overlay_state(
+                status=run_status,
+                account_name=str((acc_row or {}).get("nickname") or ""),
+                show=True,
+            )
             await self._push_session_snapshot(session, now_ms=now_ms)
 
             active_sources = list(projection.factory.active_demand_priority)
@@ -626,6 +708,7 @@ class RealExecutionEngine:
         async with self._window_lock:
             session = self._sessions.pop(account_id, None)
             now_ms = self._clock()
+            self._sync_overlay_state(status="stopped", show=False)
             await self._sink.clear_scheduling_projection(account_id)
             await self._sink.freeze_snapshot(account_id)
             if session is not None:
@@ -646,6 +729,12 @@ class RealExecutionEngine:
                 return
             now_ms = self._clock()
             session.run_status = "paused"
+            acc_row = self._sink.store.get_account(account_id)
+            self._sync_overlay_state(
+                status="paused",
+                account_name=str((acc_row or {}).get("nickname") or ""),
+                show=True,
+            )
             await self._push_session_snapshot(session, now_ms=now_ms)
             await self._sink.append_event(
                 account_id,
@@ -672,6 +761,12 @@ class RealExecutionEngine:
                 else "resting"
             )
             session.run_status = next_status
+            acc_row = self._sink.store.get_account(account_id)
+            self._sync_overlay_state(
+                status=next_status,
+                account_name=str((acc_row or {}).get("nickname") or ""),
+                show=True,
+            )
             await self._push_session_snapshot(session, now_ms=now_ms)
             await self._sink.append_event(
                 account_id,
@@ -748,4 +843,5 @@ __all__ = [
     "RealModuleHandler",
     "WeChatVisionEngine",
     "build_default_mvp_module_handlers",
+    "default_platform_ports_factory",
 ]

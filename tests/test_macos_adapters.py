@@ -1,0 +1,967 @@
+"""macOS 延迟导入适配层与权限/时钟/端口装配公开接缝测试（Ticket #37）。
+
+零 PyObjC、零真机 WeChat 依赖：通过依赖注入与协议替身验证 macOS 适配层的
+延迟导入、权限中文引导、坐标换算、侧栏双态裁剪、行对齐去填充、脚本事件去重、
+急停热键、无焦点悬浮状态条、Apple Vision OCR 坐标转换与 RealExecutionEngine 延迟装配。
+"""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+from backend.vision.macos.runtime import (
+    MacOSPermissionError,
+    MacOSPermissions,
+    MacOSPlatformError,
+    MissingMacOSDependencyError,
+    SystemRuntimeClock,
+    check_macos_permissions,
+    load_macos_framework,
+    require_macos_permissions,
+)
+from backend.vision.ports import (
+    HumanActivityMonitor,
+    InputDriver,
+    NotificationPayload,
+    Notifier,
+    OcrBackend,
+    OperationInterruptedError,
+    OverlayBar,
+    OverlayState,
+    RuntimeClock,
+    WindowGeometry,
+    WindowSession,
+)
+from backend.vision.calibration import REF_WIN_H, REF_WIN_W
+from backend.vision.macos.activity_monitor import MacOSHumanActivityMonitor
+from backend.vision.macos.input_driver import MacOSInputDriver
+from backend.vision.macos.notifier import MacOSNotifier, escape_applescript_string
+from backend.vision.macos.ocr import AppleVisionOcrBackend, LOCKED_RECOGNITION_LANGUAGES
+from backend.vision.macos.overlay_bar import (
+    MacOSOverlayBar,
+    compute_overlay_frame_quartz,
+    quartz_rect_to_appkit_rect,
+)
+from backend.vision.macos.runtime import SCRIPT_EVENT_USER_DATA_TAG
+from backend.vision.macos.window_session import (
+    MacOSWindowSession,
+    decode_bgra_buffer_with_stride,
+    select_game_window_from_cg_list,
+)
+from backend.vision.testing import VirtualClock, default_test_window_geometry
+import numpy as np
+
+
+def test_importing_vision_and_macos_package_never_loads_pyobjc_eagerly() -> None:
+    """导入 backend.vision 与 backend.vision.macos 在无 PyObjC 环境下零 ImportError 且零预加载。"""
+    code = (
+        "import sys\n"
+        "import backend.vision\n"
+        "import backend.vision.macos\n"
+        "forbidden = {'Quartz', 'ApplicationServices', 'ScreenCaptureKit', 'Vision', 'AppKit', 'Cocoa', 'CoreMedia', 'objc'}\n"
+        "loaded = sorted(forbidden.intersection(sys.modules))\n"
+        "assert not loaded, f'Eagerly imported macOS frameworks: {loaded}'\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_load_macos_framework_reports_clear_chinese_error_on_non_darwin_or_missing_dep() -> None:
+    """非 macOS 平台或缺少 PyObjC 依赖时抛出清晰中文引导错误。"""
+    with pytest.raises(MacOSPlatformError) as non_darwin_exc:
+        load_macos_framework("Quartz", platform_name="linux")
+    assert "macOS" in str(non_darwin_exc.value)
+    assert "linux" in str(non_darwin_exc.value)
+
+    def _always_missing(name: str) -> object:
+        raise ImportError(f"No module named {name!r}")
+
+    with pytest.raises(MissingMacOSDependencyError) as missing_exc:
+        load_macos_framework(
+            "ScreenCaptureKit",
+            platform_name="darwin",
+            importer=_always_missing,
+        )
+    msg = str(missing_exc.value)
+    assert "ScreenCaptureKit" in msg
+    assert "uv sync --extra macos" in msg
+
+
+def test_check_and_require_macos_permissions_produce_chinese_guidance() -> None:
+    """屏幕录制或辅助功能权限缺失时返回准确缺失项与可操作中文系统设置指引。"""
+    fake_quartz_ok = SimpleNamespace(CGPreflightScreenCaptureAccess=lambda: True)
+    fake_quartz_denied = SimpleNamespace(CGPreflightScreenCaptureAccess=lambda: False)
+    fake_as_ok = SimpleNamespace(AXIsProcessTrusted=lambda: True)
+    fake_as_denied = SimpleNamespace(AXIsProcessTrusted=lambda: False)
+
+    ok_perms = check_macos_permissions(quartz=fake_quartz_ok, app_services=fake_as_ok)
+    assert ok_perms == MacOSPermissions(
+        screen_recording=True,
+        accessibility=True,
+        missing=(),
+        guidance="",
+    )
+    assert ok_perms.all_granted is True
+    assert require_macos_permissions(quartz=fake_quartz_ok, app_services=fake_as_ok) == ok_perms
+
+    partial = check_macos_permissions(quartz=fake_quartz_denied, app_services=fake_as_denied)
+    assert partial.all_granted is False
+    assert partial.missing == ("screen_recording", "accessibility")
+    assert "屏幕录制" in partial.guidance
+    assert "辅助功能" in partial.guidance
+    assert "系统设置" in partial.guidance
+
+    with pytest.raises(MacOSPermissionError) as perm_exc:
+        require_macos_permissions(quartz=fake_quartz_ok, app_services=fake_as_denied)
+    assert perm_exc.value.permissions.missing == ("accessibility",)
+    assert "辅助功能" in str(perm_exc.value)
+
+
+def test_system_runtime_clock_implements_protocol_and_interruptible_sleep() -> None:
+    """SystemRuntimeClock 实现 RuntimeClock Protocol 并在切片检查命中中断时立即中止等待。"""
+    now = {"t": 100.0, "wall_ms": 1_765_598_400_000}
+
+    def _fake_sleep(dt: float) -> None:
+        now["t"] += dt
+        now["wall_ms"] += int(round(dt * 1000.0))
+
+    clock = SystemRuntimeClock(
+        monotonic_fn=lambda: now["t"],
+        wall_ms_fn=lambda: now["wall_ms"],
+        sleep_fn=_fake_sleep,
+    )
+    assert isinstance(clock, RuntimeClock)
+    slept = clock.sleep_interruptible(0.12, slice_s=0.05)
+    assert slept == pytest.approx(0.12, abs=1e-6)
+    assert clock.monotonic() == pytest.approx(100.12, abs=1e-6)
+
+    checks = {"count": 0}
+
+    def _interrupt_after_two() -> str | None:
+        checks["count"] += 1
+        return "manual_pause" if checks["count"] >= 2 else None
+
+    with pytest.raises(OperationInterruptedError) as exc_info:
+        clock.sleep_interruptible(1.0, interrupt_check=_interrupt_after_two, slice_s=0.05)
+    assert exc_info.value.signal_kind == "manual_pause"
+    assert clock.monotonic() < 100.5
+
+
+# ---------------------------------------------------------------------------
+# Slice 2: WindowSession (ScreenCaptureKit / AXRaise / Dual-mode Sidebar / Stride) & Apple Vision OCR
+# ---------------------------------------------------------------------------
+
+
+def test_select_game_window_filters_wechat_family_and_computes_z_occlusion() -> None:
+    """窗口定位支持 WeChat / WeChatAppEx、双生窗口忽略、Z序遮挡记录与侧栏展开态识别。"""
+    cg_windows = [
+        # 1. 上层遮挡窗口（Finder 压住小游戏左上角）
+        {
+            "kCGWindowLayer": 0,
+            "kCGWindowNumber": 101,
+            "kCGWindowOwnerPID": 999,
+            "kCGWindowOwnerName": "Finder",
+            "kCGWindowName": "桌面",
+            "kCGWindowBounds": {"X": 80, "Y": 40, "Width": 300, "Height": 200},
+        },
+        # 2. 同位置双生窗口（WeChat 主框架壳与 WeChatAppEx 同框，不应计为遮挡）
+        {
+            "kCGWindowLayer": 0,
+            "kCGWindowNumber": 201,
+            "kCGWindowOwnerPID": 5000,
+            "kCGWindowOwnerName": "WeChat",
+            "kCGWindowName": "疯狂水世界",
+            "kCGWindowBounds": {"X": 100, "Y": 60, "Width": 861, "Height": 837},
+        },
+        # 3. 紧随其后的 WeChatAppEx 同框小游戏窗口
+        {
+            "kCGWindowLayer": 0,
+            "kCGWindowNumber": 202,
+            "kCGWindowOwnerPID": 5001,
+            "kCGWindowOwnerName": "WeChatAppEx",
+            "kCGWindowName": "疯狂水世界",
+            "kCGWindowBounds": {"X": 101, "Y": 61, "Width": 861, "Height": 837},
+        },
+        # 4. 非 layer 0 或过小弹窗忽略
+        {
+            "kCGWindowLayer": 25,
+            "kCGWindowNumber": 300,
+            "kCGWindowOwnerPID": 5000,
+            "kCGWindowOwnerName": "WeChat",
+            "kCGWindowName": "疯狂水世界",
+            "kCGWindowBounds": {"X": 100, "Y": 60, "Width": 447, "Height": 837},
+        },
+    ]
+
+    geom = select_game_window_from_cg_list(cg_windows, title_keyword="疯狂水世界")
+    assert geom is not None
+    assert geom.window_id == 201
+    assert geom.pid == 5000
+    assert geom.sidebar_expanded is True  # 861 / 837 > 0.78
+    assert geom.z_occluded_by == ["Finder:桌面"]
+
+    # 验证 Retina 动态缩放与展开态侧栏右侧 9:16 坐标映射
+    geom.w_px = 1722
+    geom.h_px = 1674
+    assert geom.scale_x == pytest.approx(2.0)
+    assert geom.scale_y == pytest.approx(2.0)
+    cx1, cy1, cx2, cy2 = geom.canvas_roi_px()
+    assert (cx1, cy1, cx2, cy2) == (828, 88, 1722, 1674)
+    # 基准画布中心 (447, 881) 映射到逻辑点：x_pt=100 + (828+447)/2 = 737.5, y_pt=60 + 881/2 = 500.5
+    sx, sy = geom.ref_px_to_screen_pt(447.0, 881.0)
+    assert sx == pytest.approx(737.5, abs=0.5)
+    assert sy == pytest.approx(500.5, abs=0.5)
+
+
+def test_decode_bgra_buffer_trims_iosurface_row_stride_padding() -> None:
+    """IOSurface / CGImage 存在行对齐尾部填充字节时，严格截断为 iw*4 并转为 BGR。"""
+    w, h = 10, 6
+    stride = w * 4 + 24  # 64 bytes/row (模拟 64B 对齐填充)
+    padded = np.zeros((h, stride), dtype=np.uint8)
+    # 写入已知 BGRA 像素：(B=10, G=120, R=230, A=255)，填充区写入脏值 99
+    for y in range(h):
+        for x in range(w):
+            padded[y, x * 4 : x * 4 + 4] = [10, 120, 230, 255]
+        padded[y, w * 4 :] = 99
+
+    bgr = decode_bgra_buffer_with_stride(padded.tobytes(), width=w, height=h, bytes_per_row=stride)
+    assert bgr.shape == (h, w, 3)
+    assert tuple(int(v) for v in bgr[0, 0]) == (10, 120, 230)
+    assert tuple(int(v) for v in bgr[-1, -1]) == (10, 120, 230)
+
+
+def test_macos_window_session_axraise_single_capture_and_stream_lifecycle() -> None:
+    """WindowSession 仅置顶同 PID 小游戏窗口（不抬微信聊天窗）、支持单帧捕获与 6 FPS 帧流启停释放。"""
+    ax_actions: list[tuple[str, str]] = []
+    activated_pids: list[int] = []
+
+    class FakeAXWin:
+        def __init__(self, title: str) -> None:
+            self.title = title
+
+    chat_win = FakeAXWin("微信")
+    game_win = FakeAXWin("疯狂水世界")
+
+    fake_as = SimpleNamespace(
+        AXUIElementCreateApplication=lambda pid: ("ax_app", pid),
+        AXUIElementCopyAttributeValue=lambda elem, attr, _unused: (
+            (0, [chat_win, game_win])
+            if attr == "AXWindows"
+            else (0, elem.title) if attr == "AXTitle" else (-1, None)
+        ),
+        AXUIElementPerformAction=lambda elem, action: (
+            ax_actions.append((elem.title, action)) or 0
+        ),
+        AXUIElementSetAttributeValue=lambda elem, attr, val: (
+            ax_actions.append((elem.title, f"set:{attr}={val}")) or 0
+        ),
+    )
+
+    class FakeRunningApp:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+
+        def activateWithOptions_(self, opts: int) -> bool:
+            activated_pids.append(self.pid)
+            return True
+
+    fake_cocoa = SimpleNamespace(
+        NSRunningApplication=SimpleNamespace(
+            runningApplicationWithProcessIdentifier_=lambda pid: FakeRunningApp(pid)
+        ),
+        NSApplicationActivateIgnoringOtherApps=2,
+    )
+
+    # 构造带左侧福利边栏（展开态 1722x1674）且含行对齐填充的伪 BGRA 图像
+    raw_w, raw_h = 1722, 1674
+    raw_stride = raw_w * 4 + 16
+    raw_padded = np.zeros((raw_h, raw_stride), dtype=np.uint8)
+    # 左侧边栏涂蓝 (200,0,0,255)，右侧 894 像素游戏画布涂绿 (20,210,40,255)
+    raw_padded[:, : 828 * 4].reshape(raw_h, 828, 4)[:, :, :] = [200, 0, 0, 255]
+    raw_padded[:, 828 * 4 : raw_w * 4].reshape(raw_h, REF_WIN_W, 4)[:, :, :] = [20, 210, 40, 255]
+    raw_bytes = raw_padded.tobytes()
+
+    fake_cg_img = SimpleNamespace(w=raw_w, h=raw_h, bpr=raw_stride, data=raw_bytes)
+    fake_quartz = SimpleNamespace(
+        CGMainDisplayID=lambda: 1,
+        kCGWindowListOptionOnScreenOnly=1,
+        kCGWindowListExcludeDesktopElements=16,
+        kCGNullWindowID=0,
+        CGWindowListCopyWindowInfo=lambda _opt, _id: [
+            {
+                "kCGWindowLayer": 0,
+                "kCGWindowNumber": 777,
+                "kCGWindowOwnerPID": 4321,
+                "kCGWindowOwnerName": "WeChat",
+                "kCGWindowName": "疯狂水世界",
+                "kCGWindowBounds": {"X": 100, "Y": 50, "Width": 861, "Height": 837},
+            }
+        ],
+        CGImageGetWidth=lambda img: img.w,
+        CGImageGetHeight=lambda img: img.h,
+        CGImageGetBytesPerRow=lambda img: img.bpr,
+        CGImageGetDataProvider=lambda img: img.data,
+        CGDataProviderCopyData=lambda data: data,
+    )
+
+    stream_events: list[str] = []
+
+    class FakeSCStreamConfig:
+        def __init__(self) -> None:
+            self.props: dict[str, object] = {}
+
+        def setWidth_(self, v: int) -> None:
+            self.props["width"] = v
+
+        def setHeight_(self, v: int) -> None:
+            self.props["height"] = v
+
+        def setShowsCursor_(self, v: bool) -> None:
+            self.props["showsCursor"] = v
+
+        def setIgnoreShadowsSingleWindow_(self, v: bool) -> None:
+            self.props["ignoreShadowsSingleWindow"] = v
+
+        def setCaptureResolution_(self, v: int) -> None:
+            self.props["captureResolution"] = v
+
+        def setMinimumFrameInterval_(self, v: object) -> None:
+            self.props["minimumFrameInterval"] = v
+
+        def setQueueDepth_(self, v: int) -> None:
+            self.props["queueDepth"] = v
+
+        def setPixelFormat_(self, v: int) -> None:
+            self.props["pixelFormat"] = v
+
+    class FakeSCWindow:
+        def windowID(self) -> int:
+            return 777
+
+        def title(self) -> str:
+            return "疯狂水世界"
+
+    class FakeContent:
+        def windows(self) -> list[FakeSCWindow]:
+            return [FakeSCWindow()]
+
+    class FakeFilterInfo:
+        def pointPixelScale(self) -> float:
+            return 2.0
+
+        def contentRect(self) -> SimpleNamespace:
+            return SimpleNamespace(size=SimpleNamespace(width=861.0, height=837.0))
+
+    class FakeSCStream:
+        def __init__(self) -> None:
+            self.started = False
+            self.stopped = False
+
+        def addStreamOutput_type_sampleHandlerQueue_error_(self, _out, _typ, _q, _err):
+            stream_events.append("add_output")
+            return (True, None)
+
+        def startCaptureWithCompletionHandler_(self, cb) -> None:
+            self.started = True
+            stream_events.append("start")
+            cb(None)
+
+        def stopCaptureWithCompletionHandler_(self, cb) -> None:
+            self.stopped = True
+            stream_events.append("stop")
+            cb(None)
+
+    fake_sck = SimpleNamespace(
+        SCCaptureResolutionBest=2,
+        SCStreamOutputTypeScreen=0,
+        SCShareableContent=SimpleNamespace(
+            getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler_=lambda _e, _o, cb: cb(
+                FakeContent(), None
+            ),
+            infoForFilter_=lambda _f: FakeFilterInfo(),
+        ),
+        SCContentFilter=SimpleNamespace(
+            alloc=lambda: SimpleNamespace(initWithDesktopIndependentWindow_=lambda scw: ("filter", scw))
+        ),
+        SCStreamConfiguration=SimpleNamespace(alloc=lambda: SimpleNamespace(init=FakeSCStreamConfig)),
+        SCScreenshotManager=SimpleNamespace(
+            captureImageWithFilter_configuration_completionHandler_=lambda _f, _c, cb: cb(fake_cg_img, None)
+        ),
+        SCStream=SimpleNamespace(
+            alloc=lambda: SimpleNamespace(initWithFilter_configuration_delegate_=lambda _f, _c, _d: FakeSCStream())
+        ),
+    )
+    fake_core_media = SimpleNamespace(CMTimeMake=lambda val, scale: (val, scale))
+
+    session = MacOSWindowSession(
+        frameworks={
+            "Quartz": fake_quartz,
+            "ApplicationServices": fake_as,
+            "Cocoa": fake_cocoa,
+            "ScreenCaptureKit": fake_sck,
+            "CoreMedia": fake_core_media,
+        },
+        raise_settle_s=0.0,
+    )
+    assert isinstance(session, WindowSession)
+
+    geom = session.locate_window()
+    assert geom is not None and geom.window_id == 777
+
+    assert session.raise_window(geom) is True
+    assert activated_pids == [4321]
+    assert ax_actions == [("疯狂水世界", "AXRaise"), ("疯狂水世界", "set:AXMain=True")]
+
+    frame = session.capture_frame()
+    assert frame.frame_bgr.shape == (REF_WIN_H, REF_WIN_W, 3)
+    assert frame.sidebar_expanded is True
+    assert frame.geometry is not None
+    assert (frame.geometry.w_px, frame.geometry.h_px) == (1722, 1674)
+    # 裁掉左侧蓝边栏后，基准画布中心应为绿色 (20, 210, 40)
+    assert tuple(int(v) for v in frame.frame_bgr[800, 447]) == (20, 210, 40)
+
+    # 6 FPS SCStream 启停与帧投递/清空
+    session.start_stream(fps=6.0)
+    assert session.is_streaming() is True
+    sample_bgr = np.full((REF_WIN_H, REF_WIN_W, 3), 88, dtype=np.uint8)
+    session.push_stream_frame_bgr(sample_bgr, timestamp_s=12.5)
+    streamed = session.next_stream_frame(timeout_s=0.2)
+    assert streamed is not None
+    assert streamed.timestamp_s == 12.5
+    assert int(streamed.frame_bgr[10, 10, 0]) == 88
+
+    session.stop_stream()
+    assert session.is_streaming() is False
+    assert session.next_stream_frame(timeout_s=0.05) is None
+    assert "start" in stream_events and "stop" in stream_events
+
+
+def test_apple_vision_ocr_locks_languages_and_converts_bottom_left_bbox() -> None:
+    """Apple Vision OCR 锁定 zh-Hans/en-US Accurate 模式、NFKC 归一化并转换左下原点 bbox。"""
+    main_display_called = {"n": 0}
+    request_settings: dict[str, object] = {}
+
+    class FakeCandidate:
+        def __init__(self, text: str, conf: float) -> None:
+            self._text = text
+            self._conf = conf
+
+        def string(self) -> str:
+            return self._text
+
+        def confidence(self) -> float:
+            return self._conf
+
+    class FakeObservation:
+        def __init__(self, text: str, conf: float, x: float, y: float, w: float, h: float) -> None:
+            self._cand = FakeCandidate(text, conf)
+            self._box = SimpleNamespace(
+                origin=SimpleNamespace(x=x, y=y),
+                size=SimpleNamespace(width=w, height=h),
+            )
+
+        def topCandidates_(self, _n: int) -> list[FakeCandidate]:
+            return [self._cand]
+
+        def boundingBox(self) -> SimpleNamespace:
+            return self._box
+
+    class FakeRequest:
+        def __init__(self) -> None:
+            self._results = [
+                # 下方行（Vision y=0.10..0.30 -> 顶部 y=70..90）
+                FakeObservation("库存：４５／２", 0.96, 0.20, 0.10, 0.60, 0.20),
+                # 上方行（Vision y=0.70..0.90 -> 顶部 y=10..30）
+                FakeObservation("所需产品不足", 0.99, 0.10, 0.70, 0.80, 0.20),
+            ]
+
+        def setRecognitionLevel_(self, level: int) -> None:
+            request_settings["level"] = level
+
+        def setRecognitionLanguages_(self, langs: list[str]) -> None:
+            request_settings["languages"] = tuple(langs)
+
+        def setUsesLanguageCorrection_(self, flag: bool) -> None:
+            request_settings["language_correction"] = flag
+
+        def results(self) -> list[FakeObservation]:
+            return self._results
+
+    class FakeHandler:
+        def performRequests_error_(self, _reqs, _err):
+            return (True, None)
+
+    fake_quartz = SimpleNamespace(
+        CGMainDisplayID=lambda: main_display_called.__setitem__("n", main_display_called["n"] + 1) or 1,
+        CGDataProviderCreateWithCFData=lambda data: ("provider", len(data)),
+        CGColorSpaceCreateDeviceRGB=lambda: "rgb",
+        kCGImageAlphaPremultipliedLast=1,
+        kCGBitmapByteOrder32Big=16384,
+        kCGRenderingIntentDefault=0,
+        CGImageCreate=lambda *args: ("cg_img", args[0], args[1]),
+    )
+    fake_vision = SimpleNamespace(
+        VNRequestTextRecognitionLevelAccurate=0,
+        VNRecognizeTextRequest=SimpleNamespace(alloc=lambda: SimpleNamespace(init=FakeRequest)),
+        VNImageRequestHandler=SimpleNamespace(
+            alloc=lambda: SimpleNamespace(initWithCGImage_options_=lambda _img, _opt: FakeHandler())
+        ),
+    )
+
+    ocr = AppleVisionOcrBackend(frameworks={"Quartz": fake_quartz, "Vision": fake_vision})
+    assert isinstance(ocr, OcrBackend)
+    roi = np.zeros((100, 200, 3), dtype=np.uint8)
+    lines = ocr.recognize(roi, frame_id="f1", roi_name="shortage_modal_title")
+
+    assert main_display_called["n"] == 1
+    assert request_settings["level"] == 0
+    assert request_settings["languages"] == LOCKED_RECOGNITION_LANGUAGES == ("zh-Hans", "en-US")
+    assert request_settings["language_correction"] is False
+    # 结果应按左上角 y 升序排列，且全角字符已 NFKC 归一化
+    assert [line.text for line in lines] == ["所需产品不足", "库存:45/2"]
+    assert lines[0].bbox == (20, 10, 180, 30)
+    assert lines[1].bbox == (40, 70, 160, 90)
+
+
+# ---------------------------------------------------------------------------
+# Slice 3: InputDriver, HumanActivityMonitor, OverlayBar, Notifier
+# ---------------------------------------------------------------------------
+
+
+def _build_fake_quartz_for_input() -> tuple[SimpleNamespace, list[dict[str, object]]]:
+    posted: list[dict[str, object]] = []
+
+    class FakeCGEvent:
+        def __init__(self, kind: str, payload: dict[str, object]) -> None:
+            self.kind = kind
+            self.payload = dict(payload)
+            self.fields: dict[int, int] = {}
+            self.unicode_str: str = ""
+
+    fake_q = SimpleNamespace(
+        CGMainDisplayID=lambda: 1,
+        kCGHIDEventTap=0,
+        kCGMouseButtonLeft=0,
+        kCGEventMouseMoved=5,
+        kCGEventLeftMouseDown=1,
+        kCGEventLeftMouseUp=2,
+        kCGEventLeftMouseDragged=6,
+        kCGEventSourceUserData=42,
+        CGPointMake=lambda x, y: (float(x), float(y)),
+        CGEventCreateMouseEvent=lambda _src, ev_type, pt, _btn: FakeCGEvent(
+            "mouse", {"type": ev_type, "pt": pt}
+        ),
+        CGEventCreateKeyboardEvent=lambda _src, keycode, keydown: FakeCGEvent(
+            "key", {"keycode": int(keycode), "keydown": bool(keydown)}
+        ),
+        CGEventKeyboardSetUnicodeString=lambda ev, _length, text: setattr(ev, "unicode_str", text),
+        CGEventSetIntegerValueField=lambda ev, field_id, val: ev.fields.__setitem__(
+            int(field_id), int(val)
+        ),
+        CGEventPost=lambda tap, ev: posted.append(
+            {
+                "tap": tap,
+                "kind": ev.kind,
+                "payload": ev.payload,
+                "fields": dict(ev.fields),
+                "unicode": ev.unicode_str,
+            }
+        ),
+    )
+    return fake_q, posted
+
+
+def test_macos_input_driver_tags_events_maps_coords_and_recovers_mouseup_on_interrupt() -> None:
+    """MacOSInputDriver 换算基准坐标为逻辑点、为全部 CGEvent 写入脚本标记，且拖拽中断 100% 补发 mouseUp。"""
+    fake_q, posted = _build_fake_quartz_for_input()
+    clock = VirtualClock()
+    geom = default_test_window_geometry(sidebar_expanded=False)
+    driver = MacOSInputDriver(
+        geometry_provider=lambda: geom,
+        clock=clock,
+        frameworks={"Quartz": fake_q},
+    )
+    assert isinstance(driver, InputDriver)
+
+    # 点击基准画布中心 (447, 881) -> 逻辑坐标 (100 + 223.5, 60 + 440.5) = (323.5, 500.5)
+    driver.click(447.0, 881.0, label="center")
+    mouse_types = [p["payload"]["type"] for p in posted if p["kind"] == "mouse"]
+    assert mouse_types == [
+        fake_q.kCGEventMouseMoved,
+        fake_q.kCGEventLeftMouseDown,
+        fake_q.kCGEventLeftMouseUp,
+    ]
+    assert posted[-1]["payload"]["pt"] == pytest.approx((323.5, 500.5))
+    # 所有事件均必须携带 SCRIPT_EVENT_USER_DATA_TAG，供 ActivityMonitor 精准过滤
+    assert all(
+        p["fields"].get(fake_q.kCGEventSourceUserData) == SCRIPT_EVENT_USER_DATA_TAG
+        for p in posted
+    )
+
+    # 文本输入（兑换码）与按键
+    posted.clear()
+    driver.type_text("VIP88")
+    driver.press_key("enter")
+    assert [p["unicode"] for p in posted if p["unicode"]] == ["V", "V", "I", "I", "P", "P", "8", "8", "8", "8"]
+    assert any(p["kind"] == "key" and p["payload"]["keycode"] == 36 for p in posted)
+    assert all(
+        p["fields"].get(fake_q.kCGEventSourceUserData) == SCRIPT_EVENT_USER_DATA_TAG
+        for p in posted
+    )
+
+    # 拖拽中途被中断时，finally 必须补发 kCGEventLeftMouseUp 释放按压态
+    posted.clear()
+    step_count = {"n": 0}
+
+    def _interrupt_mid_drag(_clk: VirtualClock) -> None:
+        step_count["n"] += 1
+
+    clock.set_slice_hook(_interrupt_mid_drag)
+    driver.set_interrupt_check(lambda: "emergency_stop" if step_count["n"] >= 1 else None)
+    with pytest.raises(OperationInterruptedError):
+        driver.drag(200.0, 600.0, 500.0, 600.0, duration_s=0.2, steps=4)
+    drag_mouse_types = [p["payload"]["type"] for p in posted if p["kind"] == "mouse"]
+    assert drag_mouse_types[0] == fake_q.kCGEventMouseMoved
+    assert fake_q.kCGEventLeftMouseDown in drag_mouse_types
+    assert drag_mouse_types[-1] == fake_q.kCGEventLeftMouseUp
+
+
+def test_macos_human_activity_monitor_dedups_script_input_and_handles_estop_lock_focus() -> None:
+    """HumanActivityMonitor 区分脚本标记与真实人类输入、吞掉 Ctrl+Shift+Q 急停并感知切屏/锁屏/关窗。"""
+    clock = VirtualClock(start_monotonic_s=10.0)
+    state = {"front_pid": 4242, "screen_locked": False, "window_present": True}
+    geom = default_test_window_geometry()
+
+    fake_q = SimpleNamespace(
+        kCGEventKeyDown=10,
+        kCGEventLeftMouseDown=1,
+        kCGEventRightMouseDown=3,
+        kCGEventOtherMouseDown=25,
+        kCGEventMouseMoved=5,
+        kCGEventLeftMouseDragged=6,
+        kCGEventScrollWheel=22,
+        kCGEventTapDisabledByTimeout=0xFFFFFFFE,
+        kCGEventTapDisabledByUserInput=0xFFFFFFFF,
+        kCGEventSourceUserData=42,
+        kCGKeyboardEventKeycode=9,
+        kCGEventFlagMaskControl=1 << 18,
+        kCGEventFlagMaskShift=1 << 17,
+        CGEventGetIntegerValueField=lambda ev, field: ev.get(field, 0),
+        CGEventGetFlags=lambda ev: ev.get("flags", 0),
+        CGSessionCopyCurrentDictionary=lambda: {"CGSSessionScreenIsLocked": state["screen_locked"]},
+    )
+    fake_appkit = SimpleNamespace(
+        NSWorkspace=SimpleNamespace(
+            sharedWorkspace=lambda: SimpleNamespace(
+                frontmostApplication=lambda: SimpleNamespace(
+                    processIdentifier=lambda: state["front_pid"],
+                    localizedName=lambda: "WeChat" if state["front_pid"] == 4242 else "Safari",
+                )
+            )
+        )
+    )
+
+    monitor = MacOSHumanActivityMonitor(
+        window_locator=lambda: geom if state["window_present"] else None,
+        clock=clock,
+        frameworks={"Quartz": fake_q, "AppKit": fake_appkit},
+    )
+    assert isinstance(monitor, HumanActivityMonitor)
+
+    # 1. 带 SCRIPT_EVENT_USER_DATA_TAG 的事件严禁自触发人工退让
+    script_mouse = {fake_q.kCGEventSourceUserData: SCRIPT_EVENT_USER_DATA_TAG}
+    ret = monitor.process_cg_event(fake_q.kCGEventLeftMouseDown, script_mouse)
+    assert ret is script_mouse
+    assert monitor.poll_interrupt() is None
+    assert monitor.seconds_since_last_human_input() == float("inf")
+
+    # 2. 处于 mark_script_input_window 窗口期内的鼠标移动也不应误判为人类输入
+    monitor.mark_script_input_window(0.10)
+    untagged_move = {fake_q.kCGEventSourceUserData: 0}
+    monitor.process_cg_event(fake_q.kCGEventMouseMoved, untagged_move)
+    assert monitor.poll_interrupt() is None
+
+    # 3. 窗口期过后，无标签的人类鼠标点击必须触发 human_input 并更新空闲计时
+    clock.advance(0.20)
+    human_click = {fake_q.kCGEventSourceUserData: 0}
+    monitor.process_cg_event(fake_q.kCGEventLeftMouseDown, human_click)
+    ev = monitor.poll_interrupt()
+    assert ev is not None and ev.kind == "human_input"
+    assert monitor.seconds_since_last_human_input() == pytest.approx(0.0)
+
+    clock.advance(5.0)
+    assert monitor.seconds_since_last_human_input() == pytest.approx(5.0)
+
+    # 4. 切离前台、锁屏、窗口关闭检测
+    state["front_pid"] = 9999
+    assert monitor.is_foreground_active() is False
+    state["front_pid"] = 4242
+    assert monitor.is_foreground_active() is True
+
+    state["screen_locked"] = True
+    assert monitor.is_screen_locked() is True
+    state["screen_locked"] = False
+
+    state["window_present"] = False
+    assert monitor.is_window_present() is False
+    state["window_present"] = True
+
+    # 5. 即使正处于脚本输入窗口期，Ctrl+Shift+Q 全局急停也必须立即生效并吞掉按键（返回 None）
+    monitor.mark_script_input_window(0.50)
+    estop_event = {
+        fake_q.kCGEventSourceUserData: 0,
+        fake_q.kCGKeyboardEventKeycode: 12,  # kVK_ANSI_Q
+        "flags": fake_q.kCGEventFlagMaskControl | fake_q.kCGEventFlagMaskShift,
+    }
+    swallowed = monitor.process_cg_event(fake_q.kCGEventKeyDown, estop_event)
+    assert swallowed is None
+    assert monitor.is_emergency_stopped() is True
+    ev_estop = monitor.poll_interrupt()
+    assert ev_estop is not None and ev_estop.kind == "emergency_stop"
+
+
+def test_macos_overlay_bar_outside_window_placement_nonactivating_and_bidirectional_toggle() -> None:
+    """无焦点悬浮状态条严格位于游戏窗口顶边外侧（裁剪区外），不抢焦且支持双向暂停/继续回调。"""
+    geom = default_test_window_geometry()
+    frame_q = compute_overlay_frame_quartz(geom, bar_height_pt=28.0, gap_pt=4.0)
+    # 顶边外侧：bottom = frame_q.y + frame_q.h <= geom.y_pt（严格不侵入窗口内）
+    assert frame_q[1] + frame_q[3] <= geom.y_pt
+    assert frame_q[0] == pytest.approx(geom.x_pt)
+    assert frame_q[2] == pytest.approx(geom.w_pt)
+
+    # AppKit 左下角 Y 翻转验证
+    ak_x, ak_y, ak_w, ak_h = quartz_rect_to_appkit_rect(frame_q, screen_height_pt=1080.0)
+    assert (ak_x, ak_w, ak_h) == (frame_q[0], frame_q[2], frame_q[3])
+    assert ak_y == pytest.approx(1080.0 - (frame_q[1] + frame_q[3]))
+
+    # 使用注入的虚拟面板驱动验证渲染同步与点击暂停/继续双向回调
+    panel_log: list[tuple[str, object]] = []
+
+    class FakePanelDriver:
+        def show(self) -> None:
+            panel_log.append(("show", True))
+
+        def hide(self) -> None:
+            panel_log.append(("hide", True))
+
+        def set_frame(self, quartz_rect: tuple[float, float, float, float]) -> None:
+            panel_log.append(("frame", quartz_rect))
+
+        def render(self, *, text: str, button_title: str, color_hex: str) -> None:
+            panel_log.append(("render", (text, button_title, color_hex)))
+
+    bar = MacOSOverlayBar(panel_driver=FakePanelDriver())
+    assert isinstance(bar, OverlayBar)
+
+    toggles: list[bool] = []
+    bar.set_pause_toggle_callback(lambda paused: toggles.append(paused))
+    bar.attach_to_window(geom)
+    bar.show()
+    bar.update(OverlayState(status="running", label="巡检运行中", account_name="大号", paused=False))
+
+    # 用户点击悬浮条暂停按钮 -> 回调 paused=True；再次点击 -> 回调 paused=False
+    bar.trigger_pause_button()
+    bar.update(OverlayState(status="paused", label="手动暂停中", account_name="大号", paused=True))
+    bar.trigger_pause_button()
+    bar.hide()
+
+    assert toggles == [True, False]
+    assert any(kind == "frame" and rect[1] + rect[3] <= geom.y_pt for kind, rect in panel_log)
+    render_calls = [payload for kind, payload in panel_log if kind == "render"]
+    assert render_calls[0][1] == "暂停"
+    assert render_calls[1][1] == "继续"
+
+
+def test_macos_notifier_escapes_applescript_and_dispatches_notification() -> None:
+    """MacOSNotifier 安全转义引号/反斜杠并投递 macOS 本地系统通知。"""
+    assert escape_applescript_string('警告 "测试" \\ 换行\n第二行') == '警告 \\"测试\\" \\\\ 换行 第二行'
+
+    commands: list[list[str]] = []
+
+    def _fake_runner(cmd: list[str]) -> int:
+        commands.append(cmd)
+        return 0
+
+    notifier = MacOSNotifier(command_runner=_fake_runner, platform_name="darwin")
+    assert isinstance(notifier, Notifier)
+    notifier.notify(
+        NotificationPayload(
+            title='安全熔断 "主号"',
+            message="检测到未知遮挡，已保护性停机",
+            level="error",
+            account_id=7,
+        )
+    )
+    assert len(commands) == 1
+    assert commands[0][:2] == ["osascript", "-e"]
+    script = commands[0][2]
+    assert "display notification" in script
+    assert '安全熔断 \\"主号\\"' in script
+    assert "检测到未知遮挡，已保护性停机" in script
+
+
+# ---------------------------------------------------------------------------
+# Slice 4: build_macos_platform_ports 统一工厂与 RealExecutionEngine 延迟装配/权限安全停机
+# ---------------------------------------------------------------------------
+
+
+def test_build_macos_platform_ports_assembles_all_six_protocols_and_guards_permissions() -> None:
+    """build_macos_platform_ports 统一装配六端口 PlatformPorts，权限不足时直接拒绝并给出中文引导。"""
+    from backend.vision.macos import build_macos_platform_ports
+    from backend.vision.ports import PlatformPorts, VisionPipeline
+
+    fake_q, _ = _build_fake_quartz_for_input()
+    fake_q.CGPreflightScreenCaptureAccess = lambda: False
+    fake_as = SimpleNamespace(AXIsProcessTrusted=lambda: False)
+
+    with pytest.raises(MacOSPermissionError) as perm_exc:
+        build_macos_platform_ports(
+            frameworks={"Quartz": fake_q, "ApplicationServices": fake_as},
+            check_permissions=True,
+        )
+    assert "屏幕录制" in str(perm_exc.value)
+    assert "辅助功能" in str(perm_exc.value)
+
+    # 授予权限后可完整装配全部六端口 Protocol
+    fake_q.CGPreflightScreenCaptureAccess = lambda: True
+    fake_as.AXIsProcessTrusted = lambda: True
+    ports = build_macos_platform_ports(
+        frameworks={
+            "Quartz": fake_q,
+            "ApplicationServices": fake_as,
+            "Vision": SimpleNamespace(),
+            "AppKit": SimpleNamespace(),
+            "Cocoa": SimpleNamespace(),
+            "ScreenCaptureKit": SimpleNamespace(),
+            "CoreMedia": SimpleNamespace(),
+        },
+        use_native_overlay=False,
+        check_permissions=True,
+    )
+    assert isinstance(ports, PlatformPorts)
+    assert isinstance(ports.window, WindowSession)
+    assert isinstance(ports.input_driver, InputDriver)
+    assert isinstance(ports.activity_monitor, HumanActivityMonitor)
+    assert isinstance(ports.overlay_bar, OverlayBar)
+    assert isinstance(ports.vision, VisionPipeline)
+    assert isinstance(ports.clock, RuntimeClock)
+    assert isinstance(ports.notifier, Notifier)
+
+
+@pytest.mark.asyncio
+async def test_real_execution_engine_supports_explicit_di_lazy_factory_and_permission_safe_stop(
+    tmp_path,
+) -> None:
+    """RealExecutionEngine 支持显式 PlatformPorts DI、缺省延迟装配工厂及权限不足安全熔断停机。"""
+    from backend.engine.protocol import EngineSink
+    from backend.engine.real_engine import RealExecutionEngine
+    from backend.schema.assets import load_static_asset_bundle
+    from backend.store.database import StateStore
+    from backend.vision.testing import build_offline_platform_ports
+
+    assets = load_static_asset_bundle()
+    store = StateStore(tmp_path / "engine_lazy_ports.db")
+    sink = EngineSink(store)
+    cfg = assets.clone_default_desired_config()
+
+    from backend.engine.card_prefs import sanitize_card_preferences
+
+    acc = store.create_account(
+        nickname="实机测试号",
+        channel="wx",
+        server_name="S1",
+        server_no="1",
+        account_code="real-01",
+        sort_order=1,
+        engine_binding={"engineType": "wechat_vision", "windowTitle": "疯狂水世界"},
+        default_desired_config=cfg,
+        default_card_prefs=sanitize_card_preferences({}),
+    )
+    account_id = int(acc["id"])
+
+    # 1. 显式 DI 注入离线 PlatformPorts，绝不触发 macOS 工厂
+    bundle = build_offline_platform_ports(
+        frames=[np.zeros((REF_WIN_H, REF_WIN_W, 3), dtype=np.uint8)]
+    )
+    factory_called = {"n": 0}
+
+    def _should_not_be_called():
+        factory_called["n"] += 1
+        raise AssertionError("Explicit platform_ports must bypass lazy factory")
+
+    engine_di = RealExecutionEngine(
+        sink,
+        platform_ports=bundle.ports,
+        platform_ports_factory=_should_not_be_called,
+    )
+    assert engine_di.platform_ports is bundle.ports
+    assert engine_di.resolve_platform_ports() is bundle.ports
+    assert factory_called["n"] == 0
+
+    store.begin_account_start(account_id)
+    await engine_di.start(account_id, cfg, config_revision=1)
+    assert len(bundle.overlay.states) >= 1
+    assert bundle.overlay.states[-1].paused is False
+    await engine_di.pause(account_id)
+    assert bundle.overlay.states[-1].paused is True
+    await engine_di.resume(account_id)
+    assert bundle.overlay.states[-1].paused is False
+    await engine_di.stop(account_id)
+    assert bundle.overlay.visible is False
+
+    # 2. 缺省构造不立即装配（零导入），仅在 resolve_platform_ports() 或 auto_bind start 时延迟装配
+    lazy_calls = {"n": 0}
+
+    def _lazy_factory():
+        lazy_calls["n"] += 1
+        return bundle.ports
+
+    engine_lazy = RealExecutionEngine(sink, platform_ports_factory=_lazy_factory)
+    assert engine_lazy.platform_ports is None
+    assert lazy_calls["n"] == 0
+    resolved = engine_lazy.resolve_platform_ports()
+    assert resolved is bundle.ports
+    assert lazy_calls["n"] == 1
+    # 第二次调用复用缓存，不重复装配
+    assert engine_lazy.resolve_platform_ports() is bundle.ports
+    assert lazy_calls["n"] == 1
+
+    # 3. auto_bind_platform_ports=True 且缺少 macOS 权限时：原子安全熔断停机并记录中文权限引导
+    missing_perms = MacOSPermissions(
+        screen_recording=False,
+        accessibility=False,
+        missing=("screen_recording", "accessibility"),
+        guidance="缺少 macOS 必需系统权限：屏幕录制（Screen Recording）、辅助功能（Accessibility）。请打开「系统设置 -> 隐私与安全性」授权。",
+    )
+
+    def _failing_perm_factory():
+        raise MacOSPermissionError(missing_perms)
+
+    engine_perm_fail = RealExecutionEngine(
+        sink,
+        platform_ports_factory=_failing_perm_factory,
+        auto_bind_platform_ports=True,
+    )
+    store.begin_account_start(account_id)
+    await engine_perm_fail.start(account_id, cfg, config_revision=1)
+
+    after = store.get_account(account_id)
+    assert after is not None
+    assert after["isStarted"] is False
+    assert after["runStatus"] == "error"
+    assert engine_perm_fail.get_run_status(account_id) is None
+
+    events = store.query_evt_history(account_id, limit=5)["events"]
+    assert any(
+        ev["status"] == "error" and "屏幕录制" in ev.get("errorReason", "") and "辅助功能" in ev.get("errorReason", "")
+        for ev in events
+    )
