@@ -1,0 +1,5172 @@
+{
+  "code": 200,
+  "msg": "成功",
+  "data": {
+    "success": true,
+    "protocol": 2,
+    "events": [
+      {
+        "id": "stz4mqc4",
+        "ts": 1797137100942,
+        "module": "海商王",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "正在前往铁锈湾，预计 14:04:44 到港",
+        "meta": {
+          "activity": {
+            "key": "trade",
+            "title": "海商王",
+            "modules": [
+              "海商王"
+            ],
+            "known": true,
+            "open": true,
+            "phase": "active",
+            "startAt": 1797091200,
+            "endAt": 1797436800,
+            "hidden": false,
+            "order": 0,
+            "module": "海商王",
+            "status": "open",
+            "startTime": 1797091200,
+            "endTime": 1797436800
+          },
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "个人当前排名",
+                "value": "未同步"
+              },
+              {
+                "label": "本船预估利润",
+                "value": 2686
+              },
+              {
+                "label": "商船利润加成",
+                "value": "3%"
+              },
+              {
+                "label": "今日已用指针",
+                "value": 1
+              },
+              {
+                "label": "估值口径",
+                "value": "有效报价优先；缺价按紧缺货参考价或基准价估算，实际收益以到港售价为准"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "kqpyzvjs",
+        "ts": 1797137101069,
+        "module": "海商王",
+        "title": "已领取联盟任务奖励",
+        "status": "success",
+        "desc": "第 1 天：联盟成员累计贸易50次",
+        "meta": {
+          "activity": {
+            "key": "trade",
+            "title": "海商王",
+            "modules": [
+              "海商王"
+            ],
+            "known": true,
+            "open": true,
+            "phase": "active",
+            "startAt": 1797091200,
+            "endAt": 1797436800,
+            "hidden": false,
+            "order": 0,
+            "module": "海商王",
+            "status": "open",
+            "startTime": 1797091200,
+            "endTime": 1797436800
+          },
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "个人当前排名",
+                "value": "未同步"
+              },
+              {
+                "label": "本船预估利润",
+                "value": 2686
+              },
+              {
+                "label": "商船利润加成",
+                "value": "3%"
+              },
+              {
+                "label": "今日已用指针",
+                "value": 1
+              },
+              {
+                "label": "估值口径",
+                "value": "有效报价优先；缺价按紧缺货参考价或基准价估算，实际收益以到港售价为准"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "ti4un6xj",
+        "ts": 1797137101457,
+        "module": "工厂",
+        "title": "已领取生产完成的产品",
+        "status": "success",
+        "desc": "",
+        "gains": [
+          {
+            "name": "黏土",
+            "count": 1
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已领取生产完成的产品"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "692v5vwq",
+        "ts": 1797137102391,
+        "module": "工厂",
+        "title": "已安排预制板按自动选材规则代产",
+        "status": "success",
+        "desc": "资源变化：黏土 39→37（-2）",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已安排预制板按自动选材规则代产"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "ue1xu7ec",
+        "ts": 1797137103384,
+        "module": "工厂",
+        "title": "已安排黏土按自动选材规则代产",
+        "status": "success",
+        "desc": "资源变化：玻璃 3100→3040（-60），海藻 3100→3040（-60）",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已安排黏土按自动选材规则代产"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "gu8pccne",
+        "ts": 1797137108322,
+        "module": "工厂",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "已禁用原生自动生产：1种子厂；选种厂按种子库存、排队和待领取合计补足逐种水位；任务按所选来源顺序优先排产；普通生产队列（选种厂：小麦种子；海水提取厂：黏土；农作物厨房：酒精、面包；切鱼厂：鱼皮、生鱼片；家具作坊：躺椅；材料厂：预制板；药品厂：鱼油胶囊；玩具厂：漂流瓶；海产厨房：刺身拼盘、海藻酒；日用品厂：卷纸）；等待在产及排队订单完成；农田缺种子时允许临时使用选种厂",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已禁用原生自动生产：1种子厂；选种厂按种子库存、排队和待领取合计补足逐种水位；任务按所选来源顺序优先排产；普通生产队列（选种厂：小麦种子；海水提取厂：黏土；农作物厨房：酒精、面包；切鱼厂：鱼皮、生鱼片；家具作坊：躺椅；材料厂：预制板；药品厂：鱼油胶囊；玩具厂：漂流瓶；海产厨房：刺身拼盘、海藻酒；日用品厂：卷纸）；等待在产及排队订单完成；农田缺种子时允许临时使用选种厂"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "q6sjw6fp",
+        "ts": 1797137108919,
+        "module": "战报奖励",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "自动领取已关闭，未领取奖励仍同步显示",
+        "meta": {
+          "cardHidden": true,
+          "layout": {
+            "kvList": [
+              {
+                "label": "未领取功勋",
+                "value": "0"
+              },
+              {
+                "label": "当前进度",
+                "value": "自动领取已关闭，未领取奖励仍同步显示"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "ua85foop",
+        "ts": 1797137110321,
+        "module": "建筑",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "建造/升级材料不足：建筑蓝图、电线、有机土壤；等待在建建筑完工；当前建筑产出未达到领取条件",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "建造/升级材料不足：建筑蓝图、电线、有机土壤；等待在建建筑完工；当前建筑产出未达到领取条件"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "9lxieqq7",
+        "ts": 1797137111343,
+        "module": "采集",
+        "title": "持续采集获得资源中",
+        "status": "success",
+        "desc": "潜水已完成一趟采集",
+        "gains": [
+          {
+            "name": "玻璃",
+            "count": 360
+          },
+          {
+            "name": "海藻",
+            "count": 360
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "功能状态",
+                "value": "钓鱼7级，潜水3级，拾荒3级；按库存缺口持续采集，收获通常每5分钟汇总"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "bbe6ipno",
+        "ts": 1797137164249,
+        "module": "登录与连接",
+        "title": "其他设备登录",
+        "status": "failed",
+        "desc": "游戏会话已失效（1）：账号已在其他设备登录，当前游戏会话被顶替",
+        "meta": {}
+      },
+      {
+        "id": "br2z3ga4",
+        "ts": 1797137470933,
+        "module": "登录与连接",
+        "title": "助手自动重连",
+        "status": "info",
+        "desc": "正在重新登录游戏",
+        "meta": {}
+      },
+      {
+        "id": "1izudzbb",
+        "ts": 1797137475233,
+        "module": "登录与连接",
+        "title": "助手自动重连完成",
+        "status": "success",
+        "desc": "已重新登录，游戏初始化完成",
+        "meta": {}
+      },
+      {
+        "id": "eqsi61iu",
+        "ts": 1797137475839,
+        "module": "搁浅的货轮",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "舰队1：当前货轮不符合所选品质或进度条件，等待刷新",
+        "meta": {
+          "cardHidden": false,
+          "immediate": true,
+          "layout": {
+            "kvList": [
+              {
+                "label": "今日领取",
+                "value": "1/3"
+              },
+              {
+                "label": "当前进度",
+                "value": "舰队1：当前货轮不符合所选品质或进度条件，等待刷新"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "ernsn5ys",
+        "ts": 1797137476387,
+        "module": "世界",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "舰队1耐久1600，维修阈值1600：当前无需维修；舰队2耐久2000，维修阈值1600：当前无需维修",
+        "meta": {
+          "cardHidden": false,
+          "logModule": "舰队设置",
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "舰队1耐久1600，维修阈值1600：当前无需维修；舰队2耐久2000，维修阈值1600：当前无需维修"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "4iwkbr7b",
+        "ts": 1797137476506,
+        "module": "远古邪龟",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "远古邪龟当前未开放，等待服务器活动时间",
+        "meta": {
+          "cardHidden": true,
+          "activity": {
+            "key": "ancientTurtle",
+            "title": "远古邪龟",
+            "modules": [
+              "远古邪龟"
+            ],
+            "known": true,
+            "open": false,
+            "phase": "closed",
+            "startAt": null,
+            "endAt": null,
+            "module": "远古邪龟",
+            "status": "unknown",
+            "startTime": null,
+            "endTime": null,
+            "hidden": true,
+            "order": 15
+          },
+          "layout": {
+            "kvList": [
+              {
+                "label": "今日挑战",
+                "value": "未同步"
+              },
+              {
+                "label": "已领取挑战档",
+                "value": "未同步"
+              },
+              {
+                "label": "今日加速钻石",
+                "value": 0
+              },
+              {
+                "label": "舰队预留",
+                "value": "未预留"
+              },
+              {
+                "label": "自动攻打",
+                "value": "关闭"
+              },
+              {
+                "label": "出征血量",
+                "value": "不限"
+              },
+              {
+                "label": "当前进度",
+                "value": "远古邪龟当前未开放，等待服务器活动时间"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "xhzxz0ld",
+        "ts": 1797137476729,
+        "module": "世界BOSS",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "今日已出发1批，达到设置次数",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "世界BOSS",
+                "value": "鳌蟹实验室守卫"
+              },
+              {
+                "label": "挑战模式",
+                "value": "冲击排名"
+              },
+              {
+                "label": "攻打时段",
+                "value": "00:00—00:00（北京时间）"
+              },
+              {
+                "label": "攻打时硅矿召回",
+                "value": "开启"
+              },
+              {
+                "label": "今日批次",
+                "value": "1/1"
+              },
+              {
+                "label": "每批汽油",
+                "value": 600
+              },
+              {
+                "label": "最佳伤害",
+                "value": "593400"
+              },
+              {
+                "label": "当日个人排名",
+                "value": 40
+              },
+              {
+                "label": "当前状态",
+                "value": "今日已出发1批，达到设置次数"
+              },
+              {
+                "label": "当前进度",
+                "value": "今日已出发1批，达到设置次数"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "gjbgjg2r",
+        "ts": 1797137476739,
+        "module": "兑换码领取",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "当前列表已全部处理，等待新增兑换码",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前状态",
+                "value": "当前列表已全部处理，等待新增兑换码"
+              },
+              {
+                "label": "最近检查",
+                "value": "2026/12/13 12:51:16"
+              },
+              {
+                "label": "10月份新码规则",
+                "value": "限量20w份，换过的会提示无效。"
+              },
+              {
+                "label": "当前进度",
+                "value": "当前列表已全部处理，等待新增兑换码"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "yyuts79k",
+        "ts": 1797137476742,
+        "module": "周活动",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "跨服比拼尚未开放",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前状态",
+                "value": "等待当日活动与个人积分同步"
+              },
+              {
+                "label": "当前进度",
+                "value": "跨服比拼尚未开放"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "l5n3j8pu",
+        "ts": 1797137476805,
+        "module": "免费福利",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "当前视频奖励已领取或尚未解锁，等待每日刷新",
+        "meta": {
+          "cardHidden": true,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "当前视频奖励已领取或尚未解锁，等待每日刷新"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "a627pnl3",
+        "ts": 1797137476809,
+        "module": "极限试炼",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "极限试炼未开放或尚未达到20级",
+        "meta": {
+          "cardHidden": true,
+          "activity": {
+            "key": "ultraTrial",
+            "title": "极限试炼",
+            "modules": [
+              "极限试炼"
+            ],
+            "known": true,
+            "open": false,
+            "phase": "closed",
+            "startAt": null,
+            "endAt": null,
+            "module": "极限试炼",
+            "status": "unknown",
+            "startTime": null,
+            "endTime": null,
+            "hidden": true,
+            "order": 16
+          },
+          "layout": {
+            "kvList": [
+              {
+                "label": "剩余时间",
+                "value": "—"
+              },
+              {
+                "label": "配置生效",
+                "value": "当前方案已生效"
+              },
+              {
+                "label": "挑战规则",
+                "value": "挑战间隔5秒，每难度最多1次（含首次），每组最多1次，连续未提升最多1次后切换难度"
+              },
+              {
+                "label": "通关与排名",
+                "value": "简单、普通达到最高档奖励分数即停；困难继续提高历史最高分参与排名"
+              },
+              {
+                "label": "阵容状态",
+                "value": "原活动阵容"
+              },
+              {
+                "label": "困难模式本人排名",
+                "value": "未同步"
+              },
+              {
+                "label": "榜单更新时间",
+                "value": "未同步"
+              },
+              {
+                "label": "当前进度",
+                "value": "极限试炼未开放或尚未达到20级"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "m2d801uq",
+        "ts": 1797137476810,
+        "module": "走江踏浪",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "走江踏浪当前未开放",
+        "meta": {
+          "cardHidden": true,
+          "activity": {
+            "key": "snowball",
+            "title": "走江踏浪",
+            "modules": [
+              "走江踏浪"
+            ],
+            "known": true,
+            "open": false,
+            "phase": "closed",
+            "startAt": null,
+            "endAt": null,
+            "module": "走江踏浪",
+            "status": "unknown",
+            "startTime": null,
+            "endTime": null,
+            "hidden": true,
+            "order": 19
+          },
+          "layout": {
+            "kvList": [
+              {
+                "label": "能量饮料",
+                "value": 0
+              },
+              {
+                "label": "保留饮料",
+                "value": 0
+              },
+              {
+                "label": "本局倍率",
+                "value": "未同步"
+              },
+              {
+                "label": "今日购买",
+                "value": "未同步"
+              },
+              {
+                "label": "今日排名",
+                "value": "未同步"
+              },
+              {
+                "label": "冰冻符",
+                "value": 0
+              },
+              {
+                "label": "火焰符",
+                "value": 0
+              },
+              {
+                "label": "本局已确认饮料消耗",
+                "value": "未同步"
+              },
+              {
+                "label": "当前进度",
+                "value": "走江踏浪当前未开放"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "s6onm6ln",
+        "ts": 1797137476879,
+        "module": "建筑",
+        "title": "已领取8座建筑产出（训练营×5、冶炼厂×3）",
+        "status": "success",
+        "desc": "资源变化：英雄经验 2363604→2366329（+2725），强化石 4637→4672（+35）",
+        "gains": [
+          {
+            "name": "英雄经验",
+            "count": 2725
+          },
+          {
+            "name": "强化石",
+            "count": 35
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已领取8座建筑产出（训练营×5、冶炼厂×3）"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "zjru0fvd",
+        "ts": 1797137476886,
+        "module": "农田",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "所选订单没有作物缺口，等待需求变化；等待田间作物成熟",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "所选订单没有作物缺口，等待需求变化；等待田间作物成熟"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "q4rcn8w7",
+        "ts": 1797137477000,
+        "module": "工厂",
+        "title": "已领取生产完成的产品",
+        "status": "success",
+        "desc": "",
+        "gains": [
+          {
+            "name": "黏土",
+            "count": 1
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已领取生产完成的产品"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "guwdrfnr",
+        "ts": 1797137477067,
+        "module": "居民需求",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "当前居民订单已处理完，等待次日刷新",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "统计说明",
+                "value": "统计助手今日观察到的订单；首次同步前的历史未计入"
+              },
+              {
+                "label": "当前进度",
+                "value": "当前居民订单已处理完，等待次日刷新"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "me61gmbu",
+        "ts": 1797137477130,
+        "module": "贸易港口",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "装货材料不足：酒精",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "装货材料不足：酒精"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "310syiu3",
+        "ts": 1797137477132,
+        "module": "随机事件",
+        "title": "状态识别",
+        "status": "info",
+        "desc": "暂无待处理事件",
+        "meta": {
+          "cardHidden": true,
+          "layout": {
+            "kvList": [
+              {
+                "label": "功能状态",
+                "value": "暂无待处理事件"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "xg0pfhur",
+        "ts": 1797137477132,
+        "module": "随机事件",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "暂无待处理的居民随机事件，等待新事件",
+        "meta": {
+          "cardHidden": true,
+          "layout": {
+            "kvList": [
+              {
+                "label": "功能状态",
+                "value": "暂无待处理事件"
+              },
+              {
+                "label": "当前进度",
+                "value": "暂无待处理的居民随机事件，等待新事件"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "e7w1rmii",
+        "ts": 1797137477134,
+        "module": "海兽",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "自动培育已关闭，不会开始新的培育；没有成熟待领的海兽",
+        "meta": {
+          "cardHidden": false,
+          "logModule": "海兽培育室",
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "自动培育已关闭，不会开始新的培育；没有成熟待领的海兽"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "ez70bzjw",
+        "ts": 1797137477137,
+        "module": "装备厂",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "所选装备的打造材料或金币不足",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "所选装备的打造材料或金币不足"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "ytepc438",
+        "ts": 1797137477139,
+        "module": "博物馆探宝",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "博物馆尚未建造",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前状态",
+                "value": "等待探宝状态同步"
+              },
+              {
+                "label": "当前进度",
+                "value": "博物馆尚未建造"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "hjzgd72v",
+        "ts": 1797137477140,
+        "module": "采集",
+        "title": "状态识别",
+        "status": "info",
+        "desc": "钓鱼7级，潜水3级，拾荒3级；按库存缺口持续采集，收获通常每5分钟汇总",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "功能状态",
+                "value": "钓鱼7级，潜水3级，拾荒3级；按库存缺口持续采集，收获通常每5分钟汇总"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "nyjn2qnm",
+        "ts": 1797137477145,
+        "module": "采集",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "海面暂无漂浮物，等待刷新；钓鱼可采集物资已达库存上限；潜水可采集物资已达库存上限；拾荒可采集物资已达库存上限",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "功能状态",
+                "value": "钓鱼7级，潜水3级，拾荒3级；按库存缺口持续采集，收获通常每5分钟汇总"
+              },
+              {
+                "label": "当前进度",
+                "value": "海面暂无漂浮物，等待刷新；钓鱼可采集物资已达库存上限；潜水可采集物资已达库存上限；拾荒可采集物资已达库存上限"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "4pnyt9xg",
+        "ts": 1797137477205,
+        "module": "不差钱商人",
+        "title": "状态识别",
+        "status": "info",
+        "desc": "外圈22/32，中心大奖未领",
+        "meta": {
+          "cardHidden": false,
+          "activity": {
+            "key": "weekOrder",
+            "title": "不差钱商人",
+            "modules": [
+              "不差钱商人"
+            ],
+            "known": true,
+            "open": true,
+            "phase": "active",
+            "startAt": 1796745600,
+            "endAt": 1797350400,
+            "hidden": false,
+            "order": 1
+          },
+          "layout": {
+            "kvList": [
+              {
+                "label": "功能状态",
+                "value": "外圈22/32，中心大奖未领"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "6regj7zq",
+        "ts": 1797137477207,
+        "module": "不差钱商人",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "外圈 22/32，缺少面包、铜锭，等待工厂与农田按缺口补料，未开启缺料钻石购买",
+        "meta": {
+          "cardHidden": false,
+          "activity": {
+            "key": "weekOrder",
+            "title": "不差钱商人",
+            "modules": [
+              "不差钱商人"
+            ],
+            "known": true,
+            "open": true,
+            "phase": "active",
+            "startAt": 1796745600,
+            "endAt": 1797350400,
+            "hidden": false,
+            "order": 1
+          },
+          "layout": {
+            "kvList": [
+              {
+                "label": "功能状态",
+                "value": "外圈22/32，中心大奖未领"
+              },
+              {
+                "label": "当前进度",
+                "value": "外圈 22/32，缺少面包、铜锭，等待工厂与农田按缺口补料，未开启缺料钻石购买"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "ftkf52i9",
+        "ts": 1797137477488,
+        "module": "海商王",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "正在前往铁锈湾，预计 14:04:44 到港",
+        "meta": {
+          "activity": {
+            "key": "trade",
+            "title": "海商王",
+            "modules": [
+              "海商王"
+            ],
+            "known": true,
+            "open": true,
+            "phase": "active",
+            "startAt": 1797091200,
+            "endAt": 1797436800,
+            "hidden": false,
+            "order": 0,
+            "module": "海商王",
+            "status": "open",
+            "startTime": 1797091200,
+            "endTime": 1797436800
+          },
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "个人当前排名",
+                "value": "未同步"
+              },
+              {
+                "label": "本船预估利润",
+                "value": 2686
+              },
+              {
+                "label": "商船利润加成",
+                "value": "3%"
+              },
+              {
+                "label": "今日已用指针",
+                "value": 1
+              },
+              {
+                "label": "估值口径",
+                "value": "有效报价优先；缺价按紧缺货参考价或基准价估算，实际收益以到港售价为准"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "9ey4epg1",
+        "ts": 1797137480441,
+        "module": "工厂",
+        "title": "已安排黏土按自动选材规则代产",
+        "status": "success",
+        "desc": "资源变化：玻璃 3100→3040（-60），海藻 3100→3040（-60）",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已安排黏土按自动选材规则代产"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "rxtmq1q7",
+        "ts": 1797137481071,
+        "module": "工厂",
+        "title": "已安排躺椅按自动选材规则代产",
+        "status": "success",
+        "desc": "资源变化：木板 50→48（-2），布匹 50→48（-2）",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已安排躺椅按自动选材规则代产"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "36kddn83",
+        "ts": 1797137481427,
+        "module": "工厂",
+        "title": "已安排鱼油胶囊按自动选材规则代产",
+        "status": "success",
+        "desc": "资源变化：鱼油 48→46（-2）",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已安排鱼油胶囊按自动选材规则代产"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "3vbxf8zj",
+        "ts": 1797137482052,
+        "module": "工厂",
+        "title": "已安排木板按自动选材规则代产",
+        "status": "success",
+        "desc": "资源变化：木材 3100→3080（-20），塑料 3100→3080（-20），废金属 3100→3080（-20）",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已安排木板按自动选材规则代产"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "rwr1mrhn",
+        "ts": 1797137482425,
+        "module": "工厂",
+        "title": "已安排刺身拼盘按自动选材规则代产",
+        "status": "success",
+        "desc": "资源变化：玻璃 3040→3020（-20），生鱼片 38→32（-6）",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已安排刺身拼盘按自动选材规则代产"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "2bfgpmnp",
+        "ts": 1797137483426,
+        "module": "工厂",
+        "title": "已安排木板按自动选材规则代产",
+        "status": "success",
+        "desc": "资源变化：木材 3080→3060（-20），塑料 3080→3060（-20），废金属 3080→3060（-20）",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已安排木板按自动选材规则代产"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "iucd7wml",
+        "ts": 1797137484423,
+        "module": "工厂",
+        "title": "已领取生产完成的产品",
+        "status": "success",
+        "desc": "",
+        "gains": [
+          {
+            "name": "木板",
+            "count": 1
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已领取生产完成的产品"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "gb199kah",
+        "ts": 1797137485369,
+        "module": "工厂",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "已禁用原生自动生产：1种子厂；选种厂按种子库存、排队和待领取合计补足逐种水位；任务按所选来源顺序优先排产；普通生产队列（选种厂：小麦种子；海水提取厂：黏土；农作物厨房：酒精、面包；切鱼厂：鱼皮、生鱼片；家具作坊：躺椅；材料厂：预制板；药品厂：鱼油胶囊；玩具厂：漂流瓶；建材厂：木板；海产厨房：海藻酒、刺身拼盘；日用品厂：卷纸）；等待在产及排队订单完成；农田缺种子时允许临时使用选种厂",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已禁用原生自动生产：1种子厂；选种厂按种子库存、排队和待领取合计补足逐种水位；任务按所选来源顺序优先排产；普通生产队列（选种厂：小麦种子；海水提取厂：黏土；农作物厨房：酒精、面包；切鱼厂：鱼皮、生鱼片；家具作坊：躺椅；材料厂：预制板；药品厂：鱼油胶囊；玩具厂：漂流瓶；建材厂：木板；海产厨房：海藻酒、刺身拼盘；日用品厂：卷纸）；等待在产及排队订单完成；农田缺种子时允许临时使用选种厂"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "mrdjrvia",
+        "ts": 1797137485808,
+        "module": "战报奖励",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "自动领取已关闭，未领取奖励仍同步显示",
+        "meta": {
+          "cardHidden": true,
+          "layout": {
+            "kvList": [
+              {
+                "label": "未领取功勋",
+                "value": "0"
+              },
+              {
+                "label": "当前进度",
+                "value": "自动领取已关闭，未领取奖励仍同步显示"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "9b7p3qy3",
+        "ts": 1797137485992,
+        "module": "建筑",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "建造/升级材料不足：建筑蓝图、电线、有机土壤；等待在建建筑完工；当前建筑产出未达到领取条件",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "建造/升级材料不足：建筑蓝图、电线、有机土壤；等待在建建筑完工；当前建筑产出未达到领取条件"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "rj0x19ob",
+        "ts": 1797137486072,
+        "module": "工厂",
+        "title": "已领取生产完成的产品",
+        "status": "success",
+        "desc": "",
+        "gains": [
+          {
+            "name": "木板",
+            "count": 1
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已领取生产完成的产品"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "zgiof73j",
+        "ts": 1797137486368,
+        "module": "工厂",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "已禁用原生自动生产：1种子厂；选种厂按种子库存、排队和待领取合计补足逐种水位；任务按所选来源顺序优先排产；普通生产队列（选种厂：小麦种子；海水提取厂：黏土；农作物厨房：酒精、面包；切鱼厂：鱼皮、生鱼片；家具作坊：躺椅；材料厂：预制板；药品厂：鱼油胶囊；玩具厂：漂流瓶；海产厨房：海藻酒、刺身拼盘；日用品厂：卷纸）；等待在产及排队订单完成；农田缺种子时允许临时使用选种厂",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已禁用原生自动生产：1种子厂；选种厂按种子库存、排队和待领取合计补足逐种水位；任务按所选来源顺序优先排产；普通生产队列（选种厂：小麦种子；海水提取厂：黏土；农作物厨房：酒精、面包；切鱼厂：鱼皮、生鱼片；家具作坊：躺椅；材料厂：预制板；药品厂：鱼油胶囊；玩具厂：漂流瓶；海产厨房：海藻酒、刺身拼盘；日用品厂：卷纸）；等待在产及排队订单完成；农田缺种子时允许临时使用选种厂"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "vpu02d91",
+        "ts": 1797137489010,
+        "module": "采集",
+        "title": "持续采集获得资源中",
+        "status": "success",
+        "desc": "潜水已完成一趟采集、拾荒已完成一趟采集",
+        "gains": [
+          {
+            "name": "玻璃",
+            "count": 80
+          },
+          {
+            "name": "废金属",
+            "count": 40
+          },
+          {
+            "name": "海藻",
+            "count": 60
+          },
+          {
+            "name": "塑料",
+            "count": 40
+          },
+          {
+            "name": "木材",
+            "count": 40
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "功能状态",
+                "value": "钓鱼7级，潜水3级，拾荒3级；按库存缺口持续采集，收获通常每5分钟汇总"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "b5466cdj",
+        "ts": 1797137526084,
+        "module": "工厂",
+        "title": "已领取生产完成的产品",
+        "status": "success",
+        "desc": "",
+        "gains": [
+          {
+            "name": "鱼皮",
+            "count": 1
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已领取生产完成的产品"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "m6ygoed7",
+        "ts": 1797137526492,
+        "module": "工厂",
+        "title": "已安排生鱼片按自动选材规则代产",
+        "status": "success",
+        "desc": "资源变化：鱼 3100→3094（-6）",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已安排生鱼片按自动选材规则代产"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "x31yq4qd",
+        "ts": 1797137529433,
+        "module": "采集",
+        "title": "持续采集获得资源中",
+        "status": "success",
+        "desc": "已完成一次钓鱼",
+        "gains": [
+          {
+            "name": "鱼",
+            "count": 6
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "功能状态",
+                "value": "钓鱼7级，潜水3级，拾荒3级；按库存缺口持续采集，收获通常每5分钟汇总"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "2wmmwsfm",
+        "ts": 1797137542074,
+        "module": "工厂",
+        "title": "已领取生产完成的产品",
+        "status": "success",
+        "desc": "",
+        "gains": [
+          {
+            "name": "小麦种子",
+            "count": 1
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已领取生产完成的产品"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "fuawj4ob",
+        "ts": 1797137542504,
+        "module": "工厂",
+        "title": "已安排小麦种子补足种子库存下限",
+        "status": "success",
+        "desc": "资源变化：种子 148689→146989（-1700）",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已安排小麦种子补足种子库存下限"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "7xw1qx45",
+        "ts": 1797137701381,
+        "module": "登录与连接",
+        "title": "其他设备登录",
+        "status": "failed",
+        "desc": "游戏会话已失效（1）：账号已在其他设备登录，当前游戏会话被顶替",
+        "meta": {}
+      },
+      {
+        "id": "7xjvyige",
+        "ts": 1797138008217,
+        "module": "登录与连接",
+        "title": "助手自动重连",
+        "status": "info",
+        "desc": "正在重新登录游戏",
+        "meta": {}
+      },
+      {
+        "id": "ofgk6kk7",
+        "ts": 1797138017873,
+        "module": "登录与连接",
+        "title": "助手自动重连完成",
+        "status": "success",
+        "desc": "已重新登录，游戏初始化完成",
+        "meta": {}
+      },
+      {
+        "id": "houh4jpo",
+        "ts": 1797138020068,
+        "module": "搁浅的货轮",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "舰队1：正在核对货轮个人占领进度，确认后派遣；匹配货轮：本轮第1艘万吨货轮（游戏船号17）（传说装备材料自选×15、传说藏品经验×3000、传说技能书×6、强化石×690、钻石×120）",
+        "meta": {
+          "cardHidden": false,
+          "immediate": true,
+          "layout": {
+            "kvList": [
+              {
+                "label": "今日领取",
+                "value": "1/3"
+              },
+              {
+                "label": "当前进度",
+                "value": "舰队1：正在核对货轮个人占领进度，确认后派遣；匹配货轮：本轮第1艘万吨货轮（游戏船号17）（传说装备材料自选×15、传说藏品经验×3000、传说技能书×6、强化石×690、钻石×120）"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "1nntywmy",
+        "ts": 1797138020874,
+        "module": "搁浅的货轮",
+        "title": "1远征船已派遣，前往本轮第1艘万吨货轮（游戏船号17）",
+        "status": "info",
+        "desc": "",
+        "meta": {
+          "cardHidden": false,
+          "immediate": true,
+          "layout": {
+            "kvList": [
+              {
+                "label": "今日领取",
+                "value": "1/3"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "8d5h29pw",
+        "ts": 1797138021123,
+        "module": "远古邪龟",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "远古邪龟当前未开放，等待服务器活动时间",
+        "meta": {
+          "cardHidden": true,
+          "activity": {
+            "key": "ancientTurtle",
+            "title": "远古邪龟",
+            "modules": [
+              "远古邪龟"
+            ],
+            "known": true,
+            "open": false,
+            "phase": "closed",
+            "startAt": null,
+            "endAt": null,
+            "module": "远古邪龟",
+            "status": "unknown",
+            "startTime": null,
+            "endTime": null,
+            "hidden": true,
+            "order": 15
+          },
+          "layout": {
+            "kvList": [
+              {
+                "label": "今日挑战",
+                "value": "未同步"
+              },
+              {
+                "label": "已领取挑战档",
+                "value": "未同步"
+              },
+              {
+                "label": "今日加速钻石",
+                "value": 0
+              },
+              {
+                "label": "舰队预留",
+                "value": "未预留"
+              },
+              {
+                "label": "自动攻打",
+                "value": "关闭"
+              },
+              {
+                "label": "出征血量",
+                "value": "不限"
+              },
+              {
+                "label": "当前进度",
+                "value": "远古邪龟当前未开放，等待服务器活动时间"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "dfi9hgdl",
+        "ts": 1797138023934,
+        "module": "搁浅的货轮",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "舰队1：前往货轮途中，行军中；匹配货轮：本轮第1艘万吨货轮（游戏船号17）（传说装备材料自选×15、传说藏品经验×3000、传说技能书×6、强化石×690、钻石×120）",
+        "meta": {
+          "cardHidden": false,
+          "immediate": true,
+          "layout": {
+            "kvList": [
+              {
+                "label": "今日领取",
+                "value": "1/3"
+              },
+              {
+                "label": "当前进度",
+                "value": "舰队1：前往货轮途中，行军中；匹配货轮：本轮第1艘万吨货轮（游戏船号17）（传说装备材料自选×15、传说藏品经验×3000、传说技能书×6、强化石×690、钻石×120）"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "6sc0ma09",
+        "ts": 1797138023938,
+        "module": "世界",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "舰队1耐久1600，维修阈值1600：任务结束后再检查维修；舰队2耐久2000，维修阈值1600：当前无需维修",
+        "meta": {
+          "cardHidden": false,
+          "logModule": "舰队设置",
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "舰队1耐久1600，维修阈值1600：任务结束后再检查维修；舰队2耐久2000，维修阈值1600：当前无需维修"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "zkuzduz7",
+        "ts": 1797138024134,
+        "module": "世界BOSS",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "今日已出发1批，达到设置次数",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "世界BOSS",
+                "value": "鳌蟹实验室守卫"
+              },
+              {
+                "label": "挑战模式",
+                "value": "冲击排名"
+              },
+              {
+                "label": "攻打时段",
+                "value": "00:00—00:00（北京时间）"
+              },
+              {
+                "label": "攻打时硅矿召回",
+                "value": "开启"
+              },
+              {
+                "label": "今日批次",
+                "value": "1/1"
+              },
+              {
+                "label": "每批汽油",
+                "value": 600
+              },
+              {
+                "label": "最佳伤害",
+                "value": "593400"
+              },
+              {
+                "label": "当日个人排名",
+                "value": 40
+              },
+              {
+                "label": "当前状态",
+                "value": "今日已出发1批，达到设置次数"
+              },
+              {
+                "label": "当前进度",
+                "value": "今日已出发1批，达到设置次数"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "838tb8gk",
+        "ts": 1797138024212,
+        "module": "兑换码领取",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "当前列表已全部处理，等待新增兑换码",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前状态",
+                "value": "当前列表已全部处理，等待新增兑换码"
+              },
+              {
+                "label": "最近检查",
+                "value": "2026/12/13 13:00:23"
+              },
+              {
+                "label": "10月份新码规则",
+                "value": "限量20w份，换过的会提示无效。"
+              },
+              {
+                "label": "当前进度",
+                "value": "当前列表已全部处理，等待新增兑换码"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "9p9t8pmb",
+        "ts": 1797138024265,
+        "module": "周活动",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "跨服比拼尚未开放",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前状态",
+                "value": "等待当日活动与个人积分同步"
+              },
+              {
+                "label": "当前进度",
+                "value": "跨服比拼尚未开放"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "xurzmrmm",
+        "ts": 1797138024871,
+        "module": "免费福利",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "当前视频奖励已领取或尚未解锁，等待每日刷新",
+        "meta": {
+          "cardHidden": true,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "当前视频奖励已领取或尚未解锁，等待每日刷新"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "ab8q94ej",
+        "ts": 1797138024873,
+        "module": "极限试炼",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "极限试炼未开放或尚未达到20级",
+        "meta": {
+          "cardHidden": true,
+          "activity": {
+            "key": "ultraTrial",
+            "title": "极限试炼",
+            "modules": [
+              "极限试炼"
+            ],
+            "known": true,
+            "open": false,
+            "phase": "closed",
+            "startAt": null,
+            "endAt": null,
+            "module": "极限试炼",
+            "status": "unknown",
+            "startTime": null,
+            "endTime": null,
+            "hidden": true,
+            "order": 16
+          },
+          "layout": {
+            "kvList": [
+              {
+                "label": "剩余时间",
+                "value": "—"
+              },
+              {
+                "label": "配置生效",
+                "value": "当前方案已生效"
+              },
+              {
+                "label": "挑战规则",
+                "value": "挑战间隔5秒，每难度最多1次（含首次），每组最多1次，连续未提升最多1次后切换难度"
+              },
+              {
+                "label": "通关与排名",
+                "value": "简单、普通达到最高档奖励分数即停；困难继续提高历史最高分参与排名"
+              },
+              {
+                "label": "阵容状态",
+                "value": "原活动阵容"
+              },
+              {
+                "label": "困难模式本人排名",
+                "value": "未同步"
+              },
+              {
+                "label": "榜单更新时间",
+                "value": "未同步"
+              },
+              {
+                "label": "当前进度",
+                "value": "极限试炼未开放或尚未达到20级"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "2dx3bm6g",
+        "ts": 1797138024875,
+        "module": "走江踏浪",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "走江踏浪当前未开放",
+        "meta": {
+          "cardHidden": true,
+          "activity": {
+            "key": "snowball",
+            "title": "走江踏浪",
+            "modules": [
+              "走江踏浪"
+            ],
+            "known": true,
+            "open": false,
+            "phase": "closed",
+            "startAt": null,
+            "endAt": null,
+            "module": "走江踏浪",
+            "status": "unknown",
+            "startTime": null,
+            "endTime": null,
+            "hidden": true,
+            "order": 19
+          },
+          "layout": {
+            "kvList": [
+              {
+                "label": "能量饮料",
+                "value": 0
+              },
+              {
+                "label": "保留饮料",
+                "value": 0
+              },
+              {
+                "label": "本局倍率",
+                "value": "未同步"
+              },
+              {
+                "label": "今日购买",
+                "value": "未同步"
+              },
+              {
+                "label": "今日排名",
+                "value": "未同步"
+              },
+              {
+                "label": "冰冻符",
+                "value": 0
+              },
+              {
+                "label": "火焰符",
+                "value": 0
+              },
+              {
+                "label": "本局已确认饮料消耗",
+                "value": "未同步"
+              },
+              {
+                "label": "当前进度",
+                "value": "走江踏浪当前未开放"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "dwq4dcz5",
+        "ts": 1797138024878,
+        "module": "建筑",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "建造/升级材料不足：建筑蓝图、电线、有机土壤；等待在建建筑完工；当前建筑产出未达到领取条件",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "建造/升级材料不足：建筑蓝图、电线、有机土壤；等待在建建筑完工；当前建筑产出未达到领取条件"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "0lsrk1js",
+        "ts": 1797138024884,
+        "module": "农田",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "所选订单没有作物缺口，等待需求变化；等待田间作物成熟",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "所选订单没有作物缺口，等待需求变化；等待田间作物成熟"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "okhmn1fn",
+        "ts": 1797138025874,
+        "module": "工厂",
+        "title": "已领取生产完成的产品",
+        "status": "success",
+        "desc": "",
+        "gains": [
+          {
+            "name": "小麦种子",
+            "count": 1
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已领取生产完成的产品"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "1roflzuv",
+        "ts": 1797138027933,
+        "module": "随机事件",
+        "title": "状态识别",
+        "status": "info",
+        "desc": "暂无待处理事件",
+        "meta": {
+          "cardHidden": true,
+          "layout": {
+            "kvList": [
+              {
+                "label": "功能状态",
+                "value": "暂无待处理事件"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "m77la1ui",
+        "ts": 1797138027933,
+        "module": "随机事件",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "暂无待处理的居民随机事件，等待新事件",
+        "meta": {
+          "cardHidden": true,
+          "layout": {
+            "kvList": [
+              {
+                "label": "功能状态",
+                "value": "暂无待处理事件"
+              },
+              {
+                "label": "当前进度",
+                "value": "暂无待处理的居民随机事件，等待新事件"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "o7fng5sa",
+        "ts": 1797138027935,
+        "module": "海兽",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "自动培育已关闭，不会开始新的培育；没有成熟待领的海兽",
+        "meta": {
+          "cardHidden": false,
+          "logModule": "海兽培育室",
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "自动培育已关闭，不会开始新的培育；没有成熟待领的海兽"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "exj979fz",
+        "ts": 1797138027937,
+        "module": "装备厂",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "所选装备的打造材料或金币不足",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "所选装备的打造材料或金币不足"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "vkhc99ti",
+        "ts": 1797138027939,
+        "module": "博物馆探宝",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "博物馆尚未建造",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前状态",
+                "value": "等待探宝状态同步"
+              },
+              {
+                "label": "当前进度",
+                "value": "博物馆尚未建造"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "8qdb2asz",
+        "ts": 1797138027940,
+        "module": "采集",
+        "title": "状态识别",
+        "status": "info",
+        "desc": "钓鱼7级，潜水3级，拾荒3级；按库存缺口持续采集，收获通常每5分钟汇总",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "功能状态",
+                "value": "钓鱼7级，潜水3级，拾荒3级；按库存缺口持续采集，收获通常每5分钟汇总"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "p466imyn",
+        "ts": 1797138027945,
+        "module": "采集",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "海面暂无漂浮物，等待刷新；钓鱼可采集物资已达库存上限；潜水可采集物资已达库存上限；拾荒可采集物资已达库存上限",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "功能状态",
+                "value": "钓鱼7级，潜水3级，拾荒3级；按库存缺口持续采集，收获通常每5分钟汇总"
+              },
+              {
+                "label": "当前进度",
+                "value": "海面暂无漂浮物，等待刷新；钓鱼可采集物资已达库存上限；潜水可采集物资已达库存上限；拾荒可采集物资已达库存上限"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "ts37n3my",
+        "ts": 1797138028010,
+        "module": "不差钱商人",
+        "title": "状态识别",
+        "status": "info",
+        "desc": "外圈22/32，中心大奖未领",
+        "meta": {
+          "cardHidden": false,
+          "activity": {
+            "key": "weekOrder",
+            "title": "不差钱商人",
+            "modules": [
+              "不差钱商人"
+            ],
+            "known": true,
+            "open": true,
+            "phase": "active",
+            "startAt": 1796745600,
+            "endAt": 1797350400,
+            "hidden": false,
+            "order": 1
+          },
+          "layout": {
+            "kvList": [
+              {
+                "label": "功能状态",
+                "value": "外圈22/32，中心大奖未领"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "3b6cwa3t",
+        "ts": 1797138028012,
+        "module": "不差钱商人",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "外圈 22/32，缺少面包、铜锭，等待工厂与农田按缺口补料，未开启缺料钻石购买",
+        "meta": {
+          "cardHidden": false,
+          "activity": {
+            "key": "weekOrder",
+            "title": "不差钱商人",
+            "modules": [
+              "不差钱商人"
+            ],
+            "known": true,
+            "open": true,
+            "phase": "active",
+            "startAt": 1796745600,
+            "endAt": 1797350400,
+            "hidden": false,
+            "order": 1
+          },
+          "layout": {
+            "kvList": [
+              {
+                "label": "功能状态",
+                "value": "外圈22/32，中心大奖未领"
+              },
+              {
+                "label": "当前进度",
+                "value": "外圈 22/32，缺少面包、铜锭，等待工厂与农田按缺口补料，未开启缺料钻石购买"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "4weadh0c",
+        "ts": 1797138028220,
+        "module": "海商王",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "正在前往铁锈湾，预计 14:04:44 到港",
+        "meta": {
+          "activity": {
+            "key": "trade",
+            "title": "海商王",
+            "modules": [
+              "海商王"
+            ],
+            "known": true,
+            "open": true,
+            "phase": "active",
+            "startAt": 1797091200,
+            "endAt": 1797436800,
+            "hidden": false,
+            "order": 0,
+            "module": "海商王",
+            "status": "open",
+            "startTime": 1797091200,
+            "endTime": 1797436800
+          },
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "个人当前排名",
+                "value": "未同步"
+              },
+              {
+                "label": "本船预估利润",
+                "value": 2686
+              },
+              {
+                "label": "商船利润加成",
+                "value": "3%"
+              },
+              {
+                "label": "今日已用指针",
+                "value": 1
+              },
+              {
+                "label": "估值口径",
+                "value": "有效报价优先；缺价按紧缺货参考价或基准价估算，实际收益以到港售价为准"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "2p5p95o5",
+        "ts": 1797138029248,
+        "module": "工厂",
+        "title": "已安排黏土按自动选材规则代产",
+        "status": "success",
+        "desc": "资源变化：玻璃 3100→3040（-60），海藻 3100→3040（-60）",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已安排黏土按自动选材规则代产"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "10u9uw4e",
+        "ts": 1797138029252,
+        "module": "居民需求",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "当前居民订单已处理完，等待次日刷新",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "统计说明",
+                "value": "统计助手今日观察到的订单；首次同步前的历史未计入"
+              },
+              {
+                "label": "当前进度",
+                "value": "当前居民订单已处理完，等待次日刷新"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "cw6m684a",
+        "ts": 1797138029254,
+        "module": "贸易港口",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "装货材料不足：酒精",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "装货材料不足：酒精"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "eb2eqdla",
+        "ts": 1797138030144,
+        "module": "工厂",
+        "title": "已领取生产完成的产品",
+        "status": "success",
+        "desc": "",
+        "gains": [
+          {
+            "name": "预制板",
+            "count": 1
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已领取生产完成的产品"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "j7njlf92",
+        "ts": 1797138031221,
+        "module": "工厂",
+        "title": "已安排预制板按自动选材规则代产",
+        "status": "success",
+        "desc": "资源变化：黏土 39→37（-2）",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已安排预制板按自动选材规则代产"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "03fz537z",
+        "ts": 1797138032146,
+        "module": "工厂",
+        "title": "已安排漂流瓶按自动选材规则代产",
+        "status": "success",
+        "desc": "资源变化：粗纸 49→48（-1），玻璃 3040→3020（-20）",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已安排漂流瓶按自动选材规则代产"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "1bex0aeh",
+        "ts": 1797138032283,
+        "module": "工厂",
+        "title": "已领取生产完成的产品",
+        "status": "success",
+        "desc": "",
+        "gains": [
+          {
+            "name": "卷纸",
+            "count": 1
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已领取生产完成的产品"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "jvyv96pv",
+        "ts": 1797138032880,
+        "module": "工厂",
+        "title": "已安排卷纸按自动选材规则代产",
+        "status": "success",
+        "desc": "资源变化：粗纸 48→47（-1），塑料 3100→3050（-50）",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已安排卷纸按自动选材规则代产"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "xa6o3por",
+        "ts": 1797138033069,
+        "module": "工厂",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "已禁用原生自动生产：1种子厂；选种厂按种子库存、排队和待领取合计补足逐种水位；任务按所选来源顺序优先排产；普通生产队列（选种厂：小麦种子；海水提取厂：黏土；农作物厨房：酒精、面包；切鱼厂：鱼皮、生鱼片；家具作坊：躺椅；材料厂：预制板；药品厂：鱼油胶囊；玩具厂：漂流瓶；海产厨房：海藻酒、刺身拼盘；日用品厂：卷纸）；等待在产及排队订单完成；农田缺种子时允许临时使用选种厂",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已禁用原生自动生产：1种子厂；选种厂按种子库存、排队和待领取合计补足逐种水位；任务按所选来源顺序优先排产；普通生产队列（选种厂：小麦种子；海水提取厂：黏土；农作物厨房：酒精、面包；切鱼厂：鱼皮、生鱼片；家具作坊：躺椅；材料厂：预制板；药品厂：鱼油胶囊；玩具厂：漂流瓶；海产厨房：海藻酒、刺身拼盘；日用品厂：卷纸）；等待在产及排队订单完成；农田缺种子时允许临时使用选种厂"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "dqo39szi",
+        "ts": 1797138033765,
+        "module": "战报奖励",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "自动领取已关闭，未领取奖励仍同步显示",
+        "meta": {
+          "cardHidden": true,
+          "layout": {
+            "kvList": [
+              {
+                "label": "未领取功勋",
+                "value": "0"
+              },
+              {
+                "label": "当前进度",
+                "value": "自动领取已关闭，未领取奖励仍同步显示"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "nxybirfn",
+        "ts": 1797138037910,
+        "module": "采集",
+        "title": "持续采集获得资源中",
+        "status": "success",
+        "desc": "潜水已完成一趟采集、拾荒已完成一趟采集",
+        "gains": [
+          {
+            "name": "玻璃",
+            "count": 80
+          },
+          {
+            "name": "海藻",
+            "count": 60
+          },
+          {
+            "name": "塑料",
+            "count": 50
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "功能状态",
+                "value": "钓鱼7级，潜水3级，拾荒3级；按库存缺口持续采集，收获通常每5分钟汇总"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "xf1ylq5i",
+        "ts": 1797138039045,
+        "module": "工厂",
+        "title": "已领取生产完成的产品",
+        "status": "success",
+        "desc": "",
+        "gains": [
+          {
+            "name": "黏土",
+            "count": 1
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已领取生产完成的产品"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "byfo6zu4",
+        "ts": 1797138039160,
+        "module": "工厂",
+        "title": "已安排黏土按自动选材规则代产",
+        "status": "success",
+        "desc": "资源变化：玻璃 3100→3040（-60），海藻 3100→3040（-60）",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已安排黏土按自动选材规则代产"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "8in9acn5",
+        "ts": 1797138048087,
+        "module": "采集",
+        "title": "持续采集获得资源中",
+        "status": "success",
+        "desc": "潜水已完成一趟采集",
+        "gains": [
+          {
+            "name": "玻璃",
+            "count": 60
+          },
+          {
+            "name": "海藻",
+            "count": 60
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "功能状态",
+                "value": "钓鱼7级，潜水3级，拾荒3级；按库存缺口持续采集，收获通常每5分钟汇总"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "iy80vbfk",
+        "ts": 1797138077193,
+        "module": "建筑",
+        "title": "已领取3座建筑产出（冶炼厂×3）",
+        "status": "success",
+        "desc": "资源变化：强化石 4672→4702（+30）",
+        "gains": [
+          {
+            "name": "强化石",
+            "count": 30
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已领取3座建筑产出（冶炼厂×3）"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "6u0d1p7y",
+        "ts": 1797138128232,
+        "module": "建筑",
+        "title": "已领取5座建筑产出（训练营×5）",
+        "status": "success",
+        "desc": "资源变化：英雄经验 2368867→2371036（+2169）",
+        "gains": [
+          {
+            "name": "英雄经验",
+            "count": 2169
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已领取5座建筑产出（训练营×5）"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "3yz7ddcn",
+        "ts": 1797138156156,
+        "module": "搁浅的货轮",
+        "title": "已到达目标点",
+        "status": "info",
+        "desc": "1远征船已到达目标点本轮第1艘万吨货轮（游戏船号17）",
+        "meta": {
+          "cardHidden": false,
+          "immediate": true,
+          "layout": {
+            "kvList": [
+              {
+                "label": "今日领取",
+                "value": "1/3"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "n3a231en",
+        "ts": 1797138156962,
+        "module": "搁浅的货轮",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "舰队1：当前在货轮战斗中；匹配货轮：本轮第1艘万吨货轮（游戏船号17）（传说装备材料自选×15、传说藏品经验×3000、传说技能书×6、强化石×690、钻石×120）",
+        "meta": {
+          "cardHidden": false,
+          "immediate": true,
+          "layout": {
+            "kvList": [
+              {
+                "label": "今日领取",
+                "value": "1/3"
+              },
+              {
+                "label": "当前进度",
+                "value": "舰队1：当前在货轮战斗中；匹配货轮：本轮第1艘万吨货轮（游戏船号17）（传说装备材料自选×15、传说藏品经验×3000、传说技能书×6、强化石×690、钻石×120）"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "r3jlggm9",
+        "ts": 1797138159918,
+        "module": "世界",
+        "title": "舰队返航",
+        "status": "info",
+        "desc": "1远征船返航：万吨货轮17 → 哨塔I2；返航原因未确认",
+        "meta": {
+          "cardHidden": false,
+          "immediate": true,
+          "layout": {
+            "kvList": []
+          }
+        }
+      },
+      {
+        "id": "qdxt0m7g",
+        "ts": 1797138159976,
+        "module": "搁浅的货轮",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "舰队1：货轮返航中，等待返港；匹配货轮：本轮第1艘万吨货轮（游戏船号17）（传说装备材料自选×15、传说藏品经验×3000、传说技能书×6、强化石×690、钻石×120）",
+        "meta": {
+          "cardHidden": false,
+          "immediate": true,
+          "layout": {
+            "kvList": [
+              {
+                "label": "今日领取",
+                "value": "1/3"
+              },
+              {
+                "label": "当前进度",
+                "value": "舰队1：货轮返航中，等待返港；匹配货轮：本轮第1艘万吨货轮（游戏船号17）（传说装备材料自选×15、传说藏品经验×3000、传说技能书×6、强化石×690、钻石×120）"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "xhmqsxia",
+        "ts": 1797138163194,
+        "module": "世界",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "舰队1耐久1400，维修阈值1600：任务结束后再检查维修；舰队2耐久2000，维修阈值1600：当前无需维修",
+        "meta": {
+          "cardHidden": false,
+          "logModule": "舰队设置",
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "舰队1耐久1400，维修阈值1600：任务结束后再检查维修；舰队2耐久2000，维修阈值1600：当前无需维修"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "jz7uujv1",
+        "ts": 1797138261437,
+        "module": "登录与连接",
+        "title": "其他设备登录",
+        "status": "failed",
+        "desc": "游戏会话已失效（1）：账号已在其他设备登录，当前游戏会话被顶替",
+        "meta": {}
+      },
+      {
+        "id": "isy4ovyr",
+        "ts": 1797138569340,
+        "module": "登录与连接",
+        "title": "助手自动重连",
+        "status": "info",
+        "desc": "正在重新登录游戏",
+        "meta": {}
+      },
+      {
+        "id": "40z1neqv",
+        "ts": 1797138573917,
+        "module": "登录与连接",
+        "title": "助手自动重连完成",
+        "status": "success",
+        "desc": "已重新登录，游戏初始化完成",
+        "meta": {}
+      },
+      {
+        "id": "917ro3qp",
+        "ts": 1797138574479,
+        "module": "搁浅的货轮",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "舰队1：货轮返航中，等待返港；匹配货轮：本轮第1艘万吨货轮（游戏船号17）（传说装备材料自选×15、传说藏品经验×3000、传说技能书×6、强化石×690、钻石×120）",
+        "meta": {
+          "cardHidden": false,
+          "immediate": true,
+          "layout": {
+            "kvList": [
+              {
+                "label": "今日领取",
+                "value": "1/3"
+              },
+              {
+                "label": "当前进度",
+                "value": "舰队1：货轮返航中，等待返港；匹配货轮：本轮第1艘万吨货轮（游戏船号17）（传说装备材料自选×15、传说藏品经验×3000、传说技能书×6、强化石×690、钻石×120）"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "faznc3q3",
+        "ts": 1797138575073,
+        "module": "世界",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "舰队1耐久970，维修阈值1600：任务结束后再检查维修；舰队2耐久1785，维修阈值1600：当前无需维修",
+        "meta": {
+          "cardHidden": false,
+          "logModule": "舰队设置",
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "舰队1耐久970，维修阈值1600：任务结束后再检查维修；舰队2耐久1785，维修阈值1600：当前无需维修"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "5ls1bew7",
+        "ts": 1797138575206,
+        "module": "远古邪龟",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "远古邪龟当前未开放，等待服务器活动时间",
+        "meta": {
+          "cardHidden": true,
+          "activity": {
+            "key": "ancientTurtle",
+            "title": "远古邪龟",
+            "modules": [
+              "远古邪龟"
+            ],
+            "known": true,
+            "open": false,
+            "phase": "closed",
+            "startAt": null,
+            "endAt": null,
+            "module": "远古邪龟",
+            "status": "unknown",
+            "startTime": null,
+            "endTime": null,
+            "hidden": true,
+            "order": 15
+          },
+          "layout": {
+            "kvList": [
+              {
+                "label": "今日挑战",
+                "value": "未同步"
+              },
+              {
+                "label": "已领取挑战档",
+                "value": "未同步"
+              },
+              {
+                "label": "今日加速钻石",
+                "value": 0
+              },
+              {
+                "label": "舰队预留",
+                "value": "未预留"
+              },
+              {
+                "label": "自动攻打",
+                "value": "关闭"
+              },
+              {
+                "label": "出征血量",
+                "value": "不限"
+              },
+              {
+                "label": "当前进度",
+                "value": "远古邪龟当前未开放，等待服务器活动时间"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "ni8skamk",
+        "ts": 1797138575407,
+        "module": "世界BOSS",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "今日已出发1批，达到设置次数",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "世界BOSS",
+                "value": "鳌蟹实验室守卫"
+              },
+              {
+                "label": "挑战模式",
+                "value": "冲击排名"
+              },
+              {
+                "label": "攻打时段",
+                "value": "00:00—00:00（北京时间）"
+              },
+              {
+                "label": "攻打时硅矿召回",
+                "value": "开启"
+              },
+              {
+                "label": "今日批次",
+                "value": "1/1"
+              },
+              {
+                "label": "每批汽油",
+                "value": 600
+              },
+              {
+                "label": "最佳伤害",
+                "value": "593400"
+              },
+              {
+                "label": "当日个人排名",
+                "value": 40
+              },
+              {
+                "label": "当前状态",
+                "value": "今日已出发1批，达到设置次数"
+              },
+              {
+                "label": "当前进度",
+                "value": "今日已出发1批，达到设置次数"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "fiz8gm4l",
+        "ts": 1797138575417,
+        "module": "兑换码领取",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "当前列表已全部处理，等待新增兑换码",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前状态",
+                "value": "当前列表已全部处理，等待新增兑换码"
+              },
+              {
+                "label": "最近检查",
+                "value": "2026/12/13 13:09:35"
+              },
+              {
+                "label": "10月份新码规则",
+                "value": "限量20w份，换过的会提示无效。"
+              },
+              {
+                "label": "当前进度",
+                "value": "当前列表已全部处理，等待新增兑换码"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "sf1mteyi",
+        "ts": 1797138575421,
+        "module": "周活动",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "跨服比拼尚未开放",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前状态",
+                "value": "等待当日活动与个人积分同步"
+              },
+              {
+                "label": "当前进度",
+                "value": "跨服比拼尚未开放"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "35lzeni5",
+        "ts": 1797138575493,
+        "module": "免费福利",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "当前视频奖励已领取或尚未解锁，等待每日刷新",
+        "meta": {
+          "cardHidden": true,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "当前视频奖励已领取或尚未解锁，等待每日刷新"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "0cz4c9v2",
+        "ts": 1797138575495,
+        "module": "极限试炼",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "极限试炼未开放或尚未达到20级",
+        "meta": {
+          "cardHidden": true,
+          "activity": {
+            "key": "ultraTrial",
+            "title": "极限试炼",
+            "modules": [
+              "极限试炼"
+            ],
+            "known": true,
+            "open": false,
+            "phase": "closed",
+            "startAt": null,
+            "endAt": null,
+            "module": "极限试炼",
+            "status": "unknown",
+            "startTime": null,
+            "endTime": null,
+            "hidden": true,
+            "order": 16
+          },
+          "layout": {
+            "kvList": [
+              {
+                "label": "剩余时间",
+                "value": "—"
+              },
+              {
+                "label": "配置生效",
+                "value": "当前方案已生效"
+              },
+              {
+                "label": "挑战规则",
+                "value": "挑战间隔5秒，每难度最多1次（含首次），每组最多1次，连续未提升最多1次后切换难度"
+              },
+              {
+                "label": "通关与排名",
+                "value": "简单、普通达到最高档奖励分数即停；困难继续提高历史最高分参与排名"
+              },
+              {
+                "label": "阵容状态",
+                "value": "原活动阵容"
+              },
+              {
+                "label": "困难模式本人排名",
+                "value": "未同步"
+              },
+              {
+                "label": "榜单更新时间",
+                "value": "未同步"
+              },
+              {
+                "label": "当前进度",
+                "value": "极限试炼未开放或尚未达到20级"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "23aeh0ci",
+        "ts": 1797138575497,
+        "module": "走江踏浪",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "走江踏浪当前未开放",
+        "meta": {
+          "cardHidden": true,
+          "activity": {
+            "key": "snowball",
+            "title": "走江踏浪",
+            "modules": [
+              "走江踏浪"
+            ],
+            "known": true,
+            "open": false,
+            "phase": "closed",
+            "startAt": null,
+            "endAt": null,
+            "module": "走江踏浪",
+            "status": "unknown",
+            "startTime": null,
+            "endTime": null,
+            "hidden": true,
+            "order": 19
+          },
+          "layout": {
+            "kvList": [
+              {
+                "label": "能量饮料",
+                "value": 0
+              },
+              {
+                "label": "保留饮料",
+                "value": 0
+              },
+              {
+                "label": "本局倍率",
+                "value": "未同步"
+              },
+              {
+                "label": "今日购买",
+                "value": "未同步"
+              },
+              {
+                "label": "今日排名",
+                "value": "未同步"
+              },
+              {
+                "label": "冰冻符",
+                "value": 0
+              },
+              {
+                "label": "火焰符",
+                "value": 0
+              },
+              {
+                "label": "本局已确认饮料消耗",
+                "value": "未同步"
+              },
+              {
+                "label": "当前进度",
+                "value": "走江踏浪当前未开放"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "35k0ep3j",
+        "ts": 1797138575641,
+        "module": "建筑",
+        "title": "已领取5座建筑产出（训练营×5）、已开始升级玩具厂",
+        "status": "success",
+        "desc": "资源变化：英雄经验 2397936→2401167（+3231），建筑蓝图 9→0（-9），预制板 30→28（-2），金币 112158→108958（-3200）",
+        "gains": [
+          {
+            "name": "英雄经验",
+            "count": 3231
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已领取5座建筑产出（训练营×5）、已开始升级玩具厂"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "ky3vt6dx",
+        "ts": 1797138575717,
+        "module": "农田",
+        "title": "已收割 6 块农田",
+        "status": "success",
+        "desc": "资源变化：小麦 73→103（+30）",
+        "gains": [
+          {
+            "name": "小麦",
+            "count": 30
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已收割 6 块农田"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "8b5o15b1",
+        "ts": 1797138575814,
+        "module": "工厂",
+        "title": "已领取生产完成的产品",
+        "status": "success",
+        "desc": "",
+        "gains": [
+          {
+            "name": "小麦种子",
+            "count": 1
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已领取生产完成的产品"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "vsburcad",
+        "ts": 1797138575902,
+        "module": "居民需求",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "当前居民订单已处理完，等待次日刷新",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "统计说明",
+                "value": "统计助手今日观察到的订单；首次同步前的历史未计入"
+              },
+              {
+                "label": "当前进度",
+                "value": "当前居民订单已处理完，等待次日刷新"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "yhtu1u1j",
+        "ts": 1797138575971,
+        "module": "贸易港口",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "装货材料不足：酒精",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "装货材料不足：酒精"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "trtqvf6l",
+        "ts": 1797138575972,
+        "module": "随机事件",
+        "title": "状态识别",
+        "status": "info",
+        "desc": "暂无待处理事件",
+        "meta": {
+          "cardHidden": true,
+          "layout": {
+            "kvList": [
+              {
+                "label": "功能状态",
+                "value": "暂无待处理事件"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "e7eme1fc",
+        "ts": 1797138575973,
+        "module": "随机事件",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "暂无待处理的居民随机事件，等待新事件",
+        "meta": {
+          "cardHidden": true,
+          "layout": {
+            "kvList": [
+              {
+                "label": "功能状态",
+                "value": "暂无待处理事件"
+              },
+              {
+                "label": "当前进度",
+                "value": "暂无待处理的居民随机事件，等待新事件"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "3nky9v6t",
+        "ts": 1797138575975,
+        "module": "海兽",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "自动培育已关闭，不会开始新的培育；没有成熟待领的海兽",
+        "meta": {
+          "cardHidden": false,
+          "logModule": "海兽培育室",
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "自动培育已关闭，不会开始新的培育；没有成熟待领的海兽"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "eusfqfn3",
+        "ts": 1797138575977,
+        "module": "装备厂",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "所选装备的打造材料或金币不足",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "所选装备的打造材料或金币不足"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "zaqoscpo",
+        "ts": 1797138575979,
+        "module": "博物馆探宝",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "博物馆尚未建造",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前状态",
+                "value": "等待探宝状态同步"
+              },
+              {
+                "label": "当前进度",
+                "value": "博物馆尚未建造"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "i1fzbppq",
+        "ts": 1797138575979,
+        "module": "采集",
+        "title": "状态识别",
+        "status": "info",
+        "desc": "钓鱼7级，潜水3级，拾荒3级；按库存缺口持续采集，收获通常每5分钟汇总",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "功能状态",
+                "value": "钓鱼7级，潜水3级，拾荒3级；按库存缺口持续采集，收获通常每5分钟汇总"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "ctvoriz0",
+        "ts": 1797138576158,
+        "module": "不差钱商人",
+        "title": "状态识别",
+        "status": "info",
+        "desc": "外圈22/32，中心大奖未领",
+        "meta": {
+          "cardHidden": false,
+          "activity": {
+            "key": "weekOrder",
+            "title": "不差钱商人",
+            "modules": [
+              "不差钱商人"
+            ],
+            "known": true,
+            "open": true,
+            "phase": "active",
+            "startAt": 1796745600,
+            "endAt": 1797350400,
+            "hidden": false,
+            "order": 1
+          },
+          "layout": {
+            "kvList": [
+              {
+                "label": "功能状态",
+                "value": "外圈22/32，中心大奖未领"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "jegju1ni",
+        "ts": 1797138576160,
+        "module": "不差钱商人",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "外圈 22/32，缺少面包、铜锭，等待工厂与农田按缺口补料，未开启缺料钻石购买",
+        "meta": {
+          "cardHidden": false,
+          "activity": {
+            "key": "weekOrder",
+            "title": "不差钱商人",
+            "modules": [
+              "不差钱商人"
+            ],
+            "known": true,
+            "open": true,
+            "phase": "active",
+            "startAt": 1796745600,
+            "endAt": 1797350400,
+            "hidden": false,
+            "order": 1
+          },
+          "layout": {
+            "kvList": [
+              {
+                "label": "功能状态",
+                "value": "外圈22/32，中心大奖未领"
+              },
+              {
+                "label": "当前进度",
+                "value": "外圈 22/32，缺少面包、铜锭，等待工厂与农田按缺口补料，未开启缺料钻石购买"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "doym3jln",
+        "ts": 1797138576369,
+        "module": "海商王",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "正在前往铁锈湾，预计 14:04:44 到港",
+        "meta": {
+          "activity": {
+            "key": "trade",
+            "title": "海商王",
+            "modules": [
+              "海商王"
+            ],
+            "known": true,
+            "open": true,
+            "phase": "active",
+            "startAt": 1797091200,
+            "endAt": 1797436800,
+            "hidden": false,
+            "order": 0,
+            "module": "海商王",
+            "status": "open",
+            "startTime": 1797091200,
+            "endTime": 1797436800
+          },
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "个人当前排名",
+                "value": "未同步"
+              },
+              {
+                "label": "本船预估利润",
+                "value": 2686
+              },
+              {
+                "label": "商船利润加成",
+                "value": "3%"
+              },
+              {
+                "label": "今日已用指针",
+                "value": 1
+              },
+              {
+                "label": "估值口径",
+                "value": "有效报价优先；缺价按紧缺货参考价或基准价估算，实际收益以到港售价为准"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "uxmakmvk",
+        "ts": 1797138576799,
+        "module": "采集",
+        "title": "持续采集获得资源中",
+        "status": "success",
+        "desc": "已打捞海面漂浮物",
+        "gains": [
+          {
+            "name": "磁带碎片",
+            "count": 1
+          },
+          {
+            "name": "女王眼镜碎片",
+            "count": 1
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "功能状态",
+                "value": "钓鱼7级，潜水3级，拾荒3级；按库存缺口持续采集，收获通常每5分钟汇总"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "t074v40y",
+        "ts": 1797138576800,
+        "module": "采集",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "漂浮物对应原料已满仓，等待库存消耗；钓鱼可采集物资已达库存上限；潜水可采集物资已达库存上限；拾荒可采集物资已达库存上限",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "功能状态",
+                "value": "钓鱼7级，潜水3级，拾荒3级；按库存缺口持续采集，收获通常每5分钟汇总"
+              },
+              {
+                "label": "当前进度",
+                "value": "漂浮物对应原料已满仓，等待库存消耗；钓鱼可采集物资已达库存上限；潜水可采集物资已达库存上限；拾荒可采集物资已达库存上限"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "2tm2d42a",
+        "ts": 1797138578165,
+        "module": "工厂",
+        "title": "已安排黏土按自动选材规则代产",
+        "status": "success",
+        "desc": "资源变化：玻璃 3100→3040（-60），海藻 3100→3040（-60）",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已安排黏土按自动选材规则代产"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "k60ot7n9",
+        "ts": 1797138579164,
+        "module": "工厂",
+        "title": "已按当前需求与库存调整等待队列",
+        "status": "success",
+        "desc": "资源变化：小麦 103→108（+5）",
+        "gains": [
+          {
+            "name": "小麦",
+            "count": 5
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已按当前需求与库存调整等待队列"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "7x8h2b4u",
+        "ts": 1797138580164,
+        "module": "工厂",
+        "title": "已安排生鱼片按自动选材规则代产",
+        "status": "success",
+        "desc": "资源变化：鱼 3100→3094（-6）",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已安排生鱼片按自动选材规则代产"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "qszxkm7k",
+        "ts": 1797138582163,
+        "module": "工厂",
+        "title": "已按当前需求与库存调整等待队列",
+        "status": "success",
+        "desc": "资源变化：小麦 108→113（+5）",
+        "gains": [
+          {
+            "name": "小麦",
+            "count": 5
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已按当前需求与库存调整等待队列"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "y27hrraz",
+        "ts": 1797138583163,
+        "module": "搁浅的货轮",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "舰队1：本轮符合条件的货轮已派遣，未开启重复进攻，等待新目标；匹配货轮：本轮第1艘万吨货轮（游戏船号17）（传说装备材料自选×15、传说藏品经验×3000、传说技能书×6、强化石×690、钻石×120）",
+        "meta": {
+          "cardHidden": false,
+          "immediate": true,
+          "layout": {
+            "kvList": [
+              {
+                "label": "今日领取",
+                "value": "1/3"
+              },
+              {
+                "label": "当前进度",
+                "value": "舰队1：本轮符合条件的货轮已派遣，未开启重复进攻，等待新目标；匹配货轮：本轮第1艘万吨货轮（游戏船号17）（传说装备材料自选×15、传说藏品经验×3000、传说技能书×6、强化石×690、钻石×120）"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "8v086tjo",
+        "ts": 1797138583307,
+        "module": "工厂",
+        "title": "已领取生产完成的产品",
+        "status": "success",
+        "desc": "",
+        "gains": [
+          {
+            "name": "生鱼片",
+            "count": 1
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已领取生产完成的产品"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "6xpsexg1",
+        "ts": 1797138584163,
+        "module": "工厂",
+        "title": "已按当前需求与库存调整等待队列",
+        "status": "success",
+        "desc": "资源变化：小麦 113→118（+5）",
+        "gains": [
+          {
+            "name": "小麦",
+            "count": 5
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已按当前需求与库存调整等待队列"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "revi3pqj",
+        "ts": 1797138585166,
+        "module": "工厂",
+        "title": "已安排生鱼片按自动选材规则代产",
+        "status": "success",
+        "desc": "资源变化：鱼 3094→3088（-6）",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已安排生鱼片按自动选材规则代产"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "yp3euack",
+        "ts": 1797138586199,
+        "module": "世界",
+        "title": "舰队1耐久970低于维修阈值1600，已开始汽油维修",
+        "status": "success",
+        "desc": "资源变化：汽油 320487→314307（-6180）",
+        "meta": {
+          "cardHidden": false,
+          "logModule": "舰队设置",
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "舰队1耐久970低于维修阈值1600，已开始汽油维修"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "dhqlpald",
+        "ts": 1797138586201,
+        "module": "建筑",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "建造/升级材料不足：建筑蓝图、电线、有机土壤；等待在建建筑完工；当前建筑产出未达到领取条件",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "建造/升级材料不足：建筑蓝图、电线、有机土壤；等待在建建筑完工；当前建筑产出未达到领取条件"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "j2c32mlq",
+        "ts": 1797138586204,
+        "module": "农田",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "所选订单没有作物缺口，等待需求变化",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "所选订单没有作物缺口，等待需求变化"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "mnjzm59s",
+        "ts": 1797138586360,
+        "module": "工厂",
+        "title": "已按当前需求与库存调整等待队列",
+        "status": "success",
+        "desc": "资源变化：小麦 118→123（+5）",
+        "gains": [
+          {
+            "name": "小麦",
+            "count": 5
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已按当前需求与库存调整等待队列"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "ie21i2yf",
+        "ts": 1797138587200,
+        "module": "工厂",
+        "title": "已领取生产完成的产品",
+        "status": "success",
+        "desc": "",
+        "gains": [
+          {
+            "name": "生鱼片",
+            "count": 1
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已领取生产完成的产品"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "sc4j89vf",
+        "ts": 1797138587447,
+        "module": "工厂",
+        "title": "已安排酒精补足贸易港口/货船需求",
+        "status": "success",
+        "desc": "资源变化：木材 3100→3080（-20），玻璃 3100→3080（-20），小麦 123→120（-3）",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已安排酒精补足贸易港口/货船需求"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "9vo18js8",
+        "ts": 1797138588199,
+        "module": "工厂",
+        "title": "已安排生鱼片按自动选材规则代产",
+        "status": "success",
+        "desc": "资源变化：鱼 3100→3094（-6）",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已安排生鱼片按自动选材规则代产"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "vpkqgvi2",
+        "ts": 1797138589199,
+        "module": "工厂",
+        "title": "已安排面包补足不差钱商人需求",
+        "status": "success",
+        "desc": "资源变化：小麦 120→115（-5）",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已安排面包补足不差钱商人需求"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "0a7ocywu",
+        "ts": 1797138590198,
+        "module": "工厂",
+        "title": "已领取生产完成的产品",
+        "status": "success",
+        "desc": "",
+        "gains": [
+          {
+            "name": "生鱼片",
+            "count": 1
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已领取生产完成的产品"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "sxas1m58",
+        "ts": 1797138591270,
+        "module": "工厂",
+        "title": "已安排面包按自动选材规则代产",
+        "status": "success",
+        "desc": "资源变化：小麦 115→110（-5）",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已安排面包按自动选材规则代产"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "xbpdha3j",
+        "ts": 1797138591277,
+        "module": "采集",
+        "title": "持续采集获得资源中",
+        "status": "success",
+        "desc": "潜水已完成一趟采集×2、已完成一次钓鱼×2、拾荒已完成一趟采集、已收取上钩的大鱼",
+        "gains": [
+          {
+            "name": "玻璃",
+            "count": 80
+          },
+          {
+            "name": "海藻",
+            "count": 60
+          },
+          {
+            "name": "鱼",
+            "count": 58
+          },
+          {
+            "name": "木材",
+            "count": 20
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "功能状态",
+                "value": "钓鱼7级，潜水3级，拾荒3级；按库存缺口持续采集，收获通常每5分钟汇总"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "6sv9o9r3",
+        "ts": 1797138592199,
+        "module": "工厂",
+        "title": "已安排生鱼片按自动选材规则代产",
+        "status": "success",
+        "desc": "资源变化：鱼 3100→3094（-6）",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已安排生鱼片按自动选材规则代产"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "6ceq26r7",
+        "ts": 1797138592210,
+        "module": "战报奖励",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "自动领取已关闭，未领取奖励仍同步显示",
+        "meta": {
+          "cardHidden": true,
+          "layout": {
+            "kvList": [
+              {
+                "label": "未领取功勋",
+                "value": "328"
+              },
+              {
+                "label": "当前进度",
+                "value": "自动领取已关闭，未领取奖励仍同步显示"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "a6axaw9t",
+        "ts": 1797138592287,
+        "module": "工厂",
+        "title": "已安排面包按自动选材规则代产",
+        "status": "success",
+        "desc": "资源变化：小麦 110→105（-5）",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已安排面包按自动选材规则代产"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "jlmn82d5",
+        "ts": 1797138593199,
+        "module": "工厂",
+        "title": "已安排生鱼片按自动选材规则代产",
+        "status": "success",
+        "desc": "资源变化：鱼 3094→3088（-6）",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已安排生鱼片按自动选材规则代产"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "673qpcnd",
+        "ts": 1797138594200,
+        "module": "工厂",
+        "title": "已安排面包按自动选材规则代产",
+        "status": "success",
+        "desc": "资源变化：小麦 105→100（-5）",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已安排面包按自动选材规则代产"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "mr5hs7xh",
+        "ts": 1797138595202,
+        "module": "工厂",
+        "title": "已领取生产完成的产品",
+        "status": "success",
+        "desc": "",
+        "gains": [
+          {
+            "name": "生鱼片",
+            "count": 2
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已领取生产完成的产品"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "k3u6ggw3",
+        "ts": 1797138595285,
+        "module": "工厂",
+        "title": "已安排生鱼片按自动选材规则代产",
+        "status": "success",
+        "desc": "资源变化：鱼 3088→3082（-6）",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已安排生鱼片按自动选材规则代产"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "mxww7q3e",
+        "ts": 1797138596210,
+        "module": "世界",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "舰队1维修起始耐久970，维修阈值1600：维修中，等待完成；当前无符合所选舰队、剩余时长及钻石条件的加速；舰队2耐久1785，维修阈值1600：当前无需维修",
+        "meta": {
+          "cardHidden": false,
+          "logModule": "舰队设置",
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "舰队1维修起始耐久970，维修阈值1600：维修中，等待完成；当前无符合所选舰队、剩余时长及钻石条件的加速；舰队2耐久1785，维修阈值1600：当前无需维修"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "4icov2vx",
+        "ts": 1797138597204,
+        "module": "工厂",
+        "title": "已领取生产完成的产品",
+        "status": "success",
+        "desc": "",
+        "gains": [
+          {
+            "name": "生鱼片",
+            "count": 1
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已领取生产完成的产品"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "rjss446j",
+        "ts": 1797138597287,
+        "module": "工厂",
+        "title": "已安排生鱼片按自动选材规则代产",
+        "status": "success",
+        "desc": "资源变化：鱼 3070→3064（-6）",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已安排生鱼片按自动选材规则代产"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "1gpr823n",
+        "ts": 1797138600202,
+        "module": "工厂",
+        "title": "已领取生产完成的产品",
+        "status": "success",
+        "desc": "",
+        "gains": [
+          {
+            "name": "生鱼片",
+            "count": 1
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已领取生产完成的产品"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "1bp8gu55",
+        "ts": 1797138600298,
+        "module": "工厂",
+        "title": "已安排生鱼片按自动选材规则代产",
+        "status": "success",
+        "desc": "资源变化：鱼 3052→3046（-6）",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已安排生鱼片按自动选材规则代产"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "he98ftj6",
+        "ts": 1797138601201,
+        "module": "工厂",
+        "title": "已领取生产完成的产品",
+        "status": "success",
+        "desc": "",
+        "gains": [
+          {
+            "name": "生鱼片",
+            "count": 1
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已领取生产完成的产品"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "g9obs12e",
+        "ts": 1797138602202,
+        "module": "工厂",
+        "title": "已安排鱼油按自动选材规则代产",
+        "status": "success",
+        "desc": "资源变化：玻璃 3100→3070（-30），鱼 3040→2990（-50）",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已安排鱼油按自动选材规则代产"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "hz1striy",
+        "ts": 1797138602282,
+        "module": "工厂",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "已禁用原生自动生产：1种子厂；选种厂按种子库存、排队和待领取合计补足逐种水位；任务按所选来源顺序优先排产；普通生产队列（选种厂：小麦种子；海水提取厂：黏土；农作物厨房：酒精、面包；切鱼厂：生鱼片、鱼油；家具作坊：躺椅；材料厂：预制板；药品厂：鱼油胶囊；玩具厂：漂流瓶；海产厨房：海藻酒、刺身拼盘；日用品厂：卷纸）；等待在产及排队订单完成；农田缺种子时允许临时使用选种厂",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已禁用原生自动生产：1种子厂；选种厂按种子库存、排队和待领取合计补足逐种水位；任务按所选来源顺序优先排产；普通生产队列（选种厂：小麦种子；海水提取厂：黏土；农作物厨房：酒精、面包；切鱼厂：生鱼片、鱼油；家具作坊：躺椅；材料厂：预制板；药品厂：鱼油胶囊；玩具厂：漂流瓶；海产厨房：海藻酒、刺身拼盘；日用品厂：卷纸）；等待在产及排队订单完成；农田缺种子时允许临时使用选种厂"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "5wxeigsw",
+        "ts": 1797138603073,
+        "module": "采集",
+        "title": "持续采集获得资源中",
+        "status": "success",
+        "desc": "潜水已完成一趟采集、已完成一次钓鱼",
+        "gains": [
+          {
+            "name": "玻璃",
+            "count": 30
+          },
+          {
+            "name": "鱼",
+            "count": 110
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "功能状态",
+                "value": "钓鱼7级，潜水3级，拾荒3级；按库存缺口持续采集，收获通常每5分钟汇总"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "y7qvsy13",
+        "ts": 1797138604202,
+        "module": "工厂",
+        "title": "已领取生产完成的产品",
+        "status": "success",
+        "desc": "",
+        "gains": [
+          {
+            "name": "生鱼片",
+            "count": 1
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已领取生产完成的产品"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "25rjfsel",
+        "ts": 1797138604279,
+        "module": "工厂",
+        "title": "已安排鱼油按自动选材规则代产",
+        "status": "success",
+        "desc": "资源变化：玻璃 3100→3070（-30），鱼 3100→3050（-50）",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已安排鱼油按自动选材规则代产"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "2sxlxarq",
+        "ts": 1797138605202,
+        "module": "工厂",
+        "title": "已领取生产完成的产品",
+        "status": "success",
+        "desc": "",
+        "gains": [
+          {
+            "name": "生鱼片",
+            "count": 1
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已领取生产完成的产品"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "u22k91m1",
+        "ts": 1797138606202,
+        "module": "工厂",
+        "title": "已安排鱼油按自动选材规则代产",
+        "status": "success",
+        "desc": "资源变化：玻璃 3070→3040（-30），鱼 3050→3000（-50）",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已安排鱼油按自动选材规则代产"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "0gvptux8",
+        "ts": 1797138608271,
+        "module": "工厂",
+        "title": "已领取生产完成的产品",
+        "status": "success",
+        "desc": "",
+        "gains": [
+          {
+            "name": "生鱼片",
+            "count": 1
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已领取生产完成的产品"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "b37a1l4q",
+        "ts": 1797138608377,
+        "module": "工厂",
+        "title": "已安排鱼油按自动选材规则代产",
+        "status": "success",
+        "desc": "资源变化：玻璃 3040→3010（-30），鱼 3000→2950（-50）",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已安排鱼油按自动选材规则代产"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "w6zn9eh3",
+        "ts": 1797138609143,
+        "module": "工厂",
+        "title": "已领取生产完成的产品",
+        "status": "success",
+        "desc": "",
+        "gains": [
+          {
+            "name": "生鱼片",
+            "count": 1
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已领取生产完成的产品"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "omd1tpjp",
+        "ts": 1797138610147,
+        "module": "工厂",
+        "title": "已安排鱼皮按自动选材规则代产",
+        "status": "success",
+        "desc": "资源变化：碎布 3100→3020（-80），鱼 2950→2830（-120）",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已安排鱼皮按自动选材规则代产"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "2hmlok0n",
+        "ts": 1797138611145,
+        "module": "工厂",
+        "title": "已领取生产完成的产品",
+        "status": "success",
+        "desc": "",
+        "gains": [
+          {
+            "name": "生鱼片",
+            "count": 1
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已领取生产完成的产品"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "3h79qodg",
+        "ts": 1797138612150,
+        "module": "工厂",
+        "title": "已安排鱼皮按自动选材规则代产",
+        "status": "success",
+        "desc": "资源变化：碎布 3020→2940（-80），鱼 2830→2710（-120）",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已安排鱼皮按自动选材规则代产"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "tdzbkkr8",
+        "ts": 1797138612401,
+        "module": "工厂",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "已禁用原生自动生产：1种子厂；选种厂按种子库存、排队和待领取合计补足逐种水位；任务按所选来源顺序优先排产；普通生产队列（选种厂：小麦种子；海水提取厂：黏土；农作物厨房：酒精、面包；切鱼厂：鱼油、鱼皮；家具作坊：躺椅；材料厂：预制板；药品厂：鱼油胶囊；玩具厂：漂流瓶；海产厨房：海藻酒、刺身拼盘；日用品厂：卷纸）；等待在产及排队订单完成；农田缺种子时允许临时使用选种厂",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已禁用原生自动生产：1种子厂；选种厂按种子库存、排队和待领取合计补足逐种水位；任务按所选来源顺序优先排产；普通生产队列（选种厂：小麦种子；海水提取厂：黏土；农作物厨房：酒精、面包；切鱼厂：鱼油、鱼皮；家具作坊：躺椅；材料厂：预制板；药品厂：鱼油胶囊；玩具厂：漂流瓶；海产厨房：海藻酒、刺身拼盘；日用品厂：卷纸）；等待在产及排队订单完成；农田缺种子时允许临时使用选种厂"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "zmgcbhvl",
+        "ts": 1797138613076,
+        "module": "工厂",
+        "title": "已领取生产完成的产品",
+        "status": "success",
+        "desc": "",
+        "gains": [
+          {
+            "name": "鱼油",
+            "count": 1
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已领取生产完成的产品"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "dvdiwdpd",
+        "ts": 1797138613284,
+        "module": "工厂",
+        "title": "已安排鱼皮按自动选材规则代产",
+        "status": "success",
+        "desc": "资源变化：碎布 3100→3020（-80），鱼 2902→2782（-120）",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已安排鱼皮按自动选材规则代产"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "kor66uok",
+        "ts": 1797138615071,
+        "module": "工厂",
+        "title": "已领取生产完成的产品",
+        "status": "success",
+        "desc": "",
+        "gains": [
+          {
+            "name": "鱼油",
+            "count": 1
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已领取生产完成的产品"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "7pi59v92",
+        "ts": 1797138615215,
+        "module": "工厂",
+        "title": "已安排鱼皮按自动选材规则代产",
+        "status": "success",
+        "desc": "资源变化：碎布 3100→3020（-80），鱼 3090→2970（-120）",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已安排鱼皮按自动选材规则代产"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "b4sjs437",
+        "ts": 1797138617062,
+        "module": "工厂",
+        "title": "已领取生产完成的产品",
+        "status": "success",
+        "desc": "",
+        "gains": [
+          {
+            "name": "鱼油",
+            "count": 1
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已领取生产完成的产品"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "p6ylqfwp",
+        "ts": 1797138617206,
+        "module": "工厂",
+        "title": "已安排鱼皮按自动选材规则代产",
+        "status": "success",
+        "desc": "资源变化：碎布 3100→3020（-80），鱼 3100→2980（-120）",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已安排鱼皮按自动选材规则代产"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "vbsxthnw",
+        "ts": 1797138618088,
+        "module": "采集",
+        "title": "持续采集获得资源中",
+        "status": "success",
+        "desc": "已完成一次钓鱼×5、潜水已完成一趟采集、拾荒已完成一趟采集×4、已打捞海面漂浮物、已收取上钩的大鱼×2",
+        "gains": [
+          {
+            "name": "鱼",
+            "count": 750
+          },
+          {
+            "name": "玻璃",
+            "count": 90
+          },
+          {
+            "name": "碎布",
+            "count": 400
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "功能状态",
+                "value": "钓鱼7级，潜水3级，拾荒3级；按库存缺口持续采集，收获通常每5分钟汇总"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "vz6ll3ls",
+        "ts": 1797138618089,
+        "module": "采集",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "海面暂无漂浮物，等待刷新；钓鱼可采集物资已达库存上限；潜水可采集物资已达库存上限；拾荒可采集物资已达库存上限",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "功能状态",
+                "value": "钓鱼7级，潜水3级，拾荒3级；按库存缺口持续采集，收获通常每5分钟汇总"
+              },
+              {
+                "label": "当前进度",
+                "value": "海面暂无漂浮物，等待刷新；钓鱼可采集物资已达库存上限；潜水可采集物资已达库存上限；拾荒可采集物资已达库存上限"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "1h7h7uxv",
+        "ts": 1797138626083,
+        "module": "工厂",
+        "title": "已领取生产完成的产品",
+        "status": "success",
+        "desc": "",
+        "gains": [
+          {
+            "name": "鱼油",
+            "count": 1
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已领取生产完成的产品"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "canpsndx",
+        "ts": 1797138626173,
+        "module": "工厂",
+        "title": "已安排鱼皮按自动选材规则代产",
+        "status": "success",
+        "desc": "资源变化：碎布 3100→3020（-80），鱼 3100→2980（-120）",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已安排鱼皮按自动选材规则代产"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "qteljdhi",
+        "ts": 1797138627103,
+        "module": "工厂",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "已禁用原生自动生产：1种子厂；选种厂按种子库存、排队和待领取合计补足逐种水位；任务按所选来源顺序优先排产；普通生产队列（选种厂：小麦种子；海水提取厂：黏土；农作物厨房：酒精、面包；切鱼厂：鱼皮；家具作坊：躺椅；材料厂：预制板；药品厂：鱼油胶囊；玩具厂：漂流瓶；海产厨房：海藻酒、刺身拼盘；日用品厂：卷纸）；等待在产及排队订单完成；农田缺种子时允许临时使用选种厂",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已禁用原生自动生产：1种子厂；选种厂按种子库存、排队和待领取合计补足逐种水位；任务按所选来源顺序优先排产；普通生产队列（选种厂：小麦种子；海水提取厂：黏土；农作物厨房：酒精、面包；切鱼厂：鱼皮；家具作坊：躺椅；材料厂：预制板；药品厂：鱼油胶囊；玩具厂：漂流瓶；海产厨房：海藻酒、刺身拼盘；日用品厂：卷纸）；等待在产及排队订单完成；农田缺种子时允许临时使用选种厂"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "64f9ucfu",
+        "ts": 1797138630096,
+        "module": "采集",
+        "title": "持续采集获得资源中",
+        "status": "success",
+        "desc": "已完成一次钓鱼、拾荒已完成一趟采集",
+        "gains": [
+          {
+            "name": "鱼",
+            "count": 120
+          },
+          {
+            "name": "碎布",
+            "count": 80
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "功能状态",
+                "value": "钓鱼7级，潜水3级，拾荒3级；按库存缺口持续采集，收获通常每5分钟汇总"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "9877a9tf",
+        "ts": 1797138653079,
+        "module": "工厂",
+        "title": "已领取生产完成的产品",
+        "status": "success",
+        "desc": "",
+        "gains": [
+          {
+            "name": "黏土",
+            "count": 1
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已领取生产完成的产品"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "necidk0j",
+        "ts": 1797138653164,
+        "module": "工厂",
+        "title": "已安排黏土按自动选材规则代产",
+        "status": "success",
+        "desc": "资源变化：玻璃 3100→3040（-60），海藻 3100→3040（-60）",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已安排黏土按自动选材规则代产"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "2kmhcuyz",
+        "ts": 1797138663248,
+        "module": "采集",
+        "title": "持续采集获得资源中",
+        "status": "success",
+        "desc": "潜水已完成一趟采集",
+        "gains": [
+          {
+            "name": "玻璃",
+            "count": 60
+          },
+          {
+            "name": "海藻",
+            "count": 60
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "功能状态",
+                "value": "钓鱼7级，潜水3级，拾荒3级；按库存缺口持续采集，收获通常每5分钟汇总"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "v7j1r813",
+        "ts": 1797138683230,
+        "module": "建筑",
+        "title": "已领取3座建筑产出（冶炼厂×3）",
+        "status": "success",
+        "desc": "资源变化：强化石 5198→5228（+30）",
+        "gains": [
+          {
+            "name": "强化石",
+            "count": 30
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已领取3座建筑产出（冶炼厂×3）"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "ru84k73z",
+        "ts": 1797138740344,
+        "module": "世界",
+        "title": "维修状态更新",
+        "status": "info",
+        "desc": "舰队1维修完成，耐久970→2000/2000",
+        "meta": {
+          "cardHidden": false,
+          "logModule": "舰队设置",
+          "immediate": true,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "舰队1维修完成，耐久970→2000/2000"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "d9r7ezq9",
+        "ts": 1797138750230,
+        "module": "世界",
+        "title": "当前状态",
+        "status": "info",
+        "desc": "舰队1耐久2000，维修阈值1600：当前无需维修；舰队2耐久1785，维修阈值1600：当前无需维修",
+        "meta": {
+          "cardHidden": false,
+          "logModule": "舰队设置",
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "舰队1耐久2000，维修阈值1600：当前无需维修；舰队2耐久1785，维修阈值1600：当前无需维修"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "bal5uwlj",
+        "ts": 1797138760108,
+        "module": "工厂",
+        "title": "已领取生产完成的产品",
+        "status": "success",
+        "desc": "",
+        "gains": [
+          {
+            "name": "预制板",
+            "count": 1
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已领取生产完成的产品"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "b5uzf8bc",
+        "ts": 1797138760319,
+        "module": "工厂",
+        "title": "已安排预制板按自动选材规则代产",
+        "status": "success",
+        "desc": "资源变化：黏土 40→38（-2）",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已安排预制板按自动选材规则代产"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "j76890dm",
+        "ts": 1797138868087,
+        "module": "工厂",
+        "title": "已领取生产完成的产品",
+        "status": "success",
+        "desc": "",
+        "gains": [
+          {
+            "name": "小麦种子",
+            "count": 1
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已领取生产完成的产品"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "uemgeogy",
+        "ts": 1797138882077,
+        "module": "建筑",
+        "title": "已领取5座建筑产出（训练营×5）",
+        "status": "success",
+        "desc": "资源变化：英雄经验 2401167→2403386（+2219）",
+        "gains": [
+          {
+            "name": "英雄经验",
+            "count": 2219
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已领取5座建筑产出（训练营×5）"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "kigg27wz",
+        "ts": 1797138965566,
+        "module": "工厂",
+        "title": "已安排黏土按自动选材规则代产",
+        "status": "success",
+        "desc": "资源变化：玻璃 3100→3040（-60），海藻 3100→3040（-60）",
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "当前进度",
+                "value": "已安排黏土按自动选材规则代产"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "688s3zet",
+        "ts": 1797138973532,
+        "module": "采集",
+        "title": "持续采集获得资源中",
+        "status": "success",
+        "desc": "潜水已完成一趟采集",
+        "gains": [
+          {
+            "name": "玻璃",
+            "count": 60
+          },
+          {
+            "name": "海藻",
+            "count": 60
+          }
+        ],
+        "meta": {
+          "cardHidden": false,
+          "layout": {
+            "kvList": [
+              {
+                "label": "功能状态",
+                "value": "钓鱼7级，潜水3级，拾荒3级；按库存缺口持续采集，收获通常每5分钟汇总"
+              }
+            ]
+          }
+        }
+      }
+    ],
+    "nextCursor": "eyJ2IjoxLCJhIjoiNDBjZGYzNDEzNTQwOGIwZTNhNGRkM2M3ODFkYWM1ZTVmNTE0NjIzMWYwODgwMDZlZWMyMDU5NWI5NzE3NzllYSIsIm0iOiIiLCJkIjoib2xkZXIiLCJrIjoiMToyMDI2LTEyLTEzVDA0Lmpzb25sOmJqdCIsIm8iOjE3NTEzNiwiaSI6IjE3OTcxMzQ2NzY5MjMuNDc4ODoxODU3NzM0ODQ2MjkzMzgzMCIsInAiOjI1NiwiaCI6IjIwYzA2ZTQwNjUyZWFmZjM5NmVmYjZkMjE0ZmU1ZmYzNzUwMDFlNTg3M2YxODQxNDg0ZTM3NTliOWY1OGNlMDIiLCJnIjoiIn0",
+    "liveCursor": "eyJ2IjoxLCJhIjoiNDBjZGYzNDEzNTQwOGIwZTNhNGRkM2M3ODFkYWM1ZTVmNTE0NjIzMWYwODgwMDZlZWMyMDU5NWI5NzE3NzllYSIsIm0iOiIiLCJkIjoibmV3ZXIiLCJrIjoiMToyMDI2LTEyLTEzVDA1Lmpzb25sOmJqdCIsIm8iOjYxNTQ4LCJpIjoiMTc5NzEzODAwODI3NC4wNDk4OjE2ODg4NDk4NjAyOTYwMDQiLCJwIjoyNTYsImgiOiI0MGE3ODIzZDcwODUyNDUyOGNiOTI4Y2E0MDEzNDg3Yjk4NTE1NzllNjJiNmQ2ODJjYTA1OTFmZjMzZWI2NGY3IiwiZyI6IiJ9",
+    "hasMore": true,
+    "retainedFrom": 1797052637542,
+    "retainedTo": 1797139037542,
+    "availableFrom": 1797071316865,
+    "modules": [
+      {
+        "module": "登录与连接",
+        "count": 64
+      },
+      {
+        "module": "世界",
+        "count": 65
+      },
+      {
+        "module": "远古邪龟",
+        "count": 18
+      },
+      {
+        "module": "兑换码领取",
+        "count": 39
+      },
+      {
+        "module": "周活动",
+        "count": 18
+      },
+      {
+        "module": "免费福利",
+        "count": 18
+      },
+      {
+        "module": "极限试炼",
+        "count": 18
+      },
+      {
+        "module": "走江踏浪",
+        "count": 18
+      },
+      {
+        "module": "博物馆探宝",
+        "count": 18
+      },
+      {
+        "module": "战报奖励",
+        "count": 16
+      },
+      {
+        "module": "建筑",
+        "count": 323
+      },
+      {
+        "module": "农田",
+        "count": 24
+      },
+      {
+        "module": "工厂",
+        "count": 2717
+      },
+      {
+        "module": "居民需求",
+        "count": 19
+      },
+      {
+        "module": "贸易港口",
+        "count": 30
+      },
+      {
+        "module": "随机事件",
+        "count": 30
+      },
+      {
+        "module": "装备厂",
+        "count": 37
+      },
+      {
+        "module": "不差钱商人",
+        "count": 78
+      },
+      {
+        "module": "搁浅的货轮",
+        "count": 58
+      },
+      {
+        "module": "海商王",
+        "count": 26
+      },
+      {
+        "module": "世界BOSS",
+        "count": 14
+      },
+      {
+        "module": "海兽",
+        "count": 12
+      },
+      {
+        "module": "采集",
+        "count": 67
+      }
+    ],
+    "otherModuleLimit": null,
+    "importantModules": [
+      "订单系统",
+      "组合订单",
+      "土地系统",
+      "兑换码",
+      "花卉系统",
+      "珍珠系统"
+    ]
+  }
+}
