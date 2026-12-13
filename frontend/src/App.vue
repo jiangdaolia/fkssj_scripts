@@ -1,9 +1,17 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
+import { Modal } from 'ant-design-vue'
 import zhCN from 'ant-design-vue/es/locale/zh_CN'
 import RoleFormModal from './components/RoleFormModal.vue'
 import { consoleStore, loadRoles } from './stores/consoleStore'
+import {
+  closeConfigCenterImmediate,
+  desiredConfigStore,
+  isConfigDraftDirty,
+  openConfigCenterForAccount,
+} from './stores/desiredConfigStore'
 import type { RoleProfile } from './types/console'
+import ConfigCenterView from './views/ConfigCenterView.vue'
 import HomeView from './views/HomeView.vue'
 
 const roleModalOpen = ref(false)
@@ -43,6 +51,26 @@ function handleDeleteRole(role: RoleProfile) {
   deleteModalOpen.value = true
 }
 
+function handleOpenConfig(role: RoleProfile) {
+  void openConfigCenterForAccount(role.id)
+}
+
+function handleNavHome() {
+  if (desiredConfigStore.activeAccountId === null) return
+  if (!isConfigDraftDirty.value) {
+    closeConfigCenterImmediate()
+    return
+  }
+  Modal.confirm({
+    title: '存在尚未保存的期望配置草稿',
+    content: '当前角色配置有未保存修改，确认放弃草稿改动并返回首页吗？',
+    okText: '放弃改动并返回',
+    okType: 'danger',
+    cancelText: '留在当前页',
+    onOk: () => closeConfigCenterImmediate(),
+  })
+}
+
 onMounted(() => {
   void loadRoles()
 })
@@ -57,7 +85,21 @@ onMounted(() => {
             <span>疯狂水世界 · 托管控制台</span>
           </div>
           <nav class="ss-nav-tabs" aria-label="主导航">
-            <button type="button" class="ss-nav-tab active">首页角色总览</button>
+            <button
+              type="button"
+              class="ss-nav-tab"
+              :class="{ active: desiredConfigStore.activeAccountId === null }"
+              @click="handleNavHome"
+            >
+              首页角色总览
+            </button>
+            <button
+              v-if="desiredConfigStore.activeAccountId !== null"
+              type="button"
+              class="ss-nav-tab active"
+            >
+              九大玩法期望配置
+            </button>
           </nav>
         </div>
 
@@ -77,10 +119,13 @@ onMounted(() => {
         </div>
       </header>
 
+      <ConfigCenterView v-if="desiredConfigStore.activeAccountId !== null" />
       <HomeView
+        v-else
         @create-role="handleCreateRole"
         @edit-role="handleEditRole"
         @delete-role="handleDeleteRole"
+        @open-config="handleOpenConfig"
       />
     </div>
 

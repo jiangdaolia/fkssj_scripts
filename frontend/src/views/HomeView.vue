@@ -13,6 +13,7 @@ const emit = defineEmits<{
   (e: 'create-role'): void
   (e: 'edit-role', role: RoleProfile): void
   (e: 'delete-role', role: RoleProfile): void
+  (e: 'open-config', role: RoleProfile): void
 }>()
 
 function isBusy(id: number): boolean {
@@ -228,7 +229,7 @@ function notifyUpcomingFeature(role: RoleProfile, target: 'config' | 'logs') {
             <button
               type="button"
               class="ss-btn-action ss-btn-primary"
-              @click="notifyUpcomingFeature(role, 'config')"
+              @click="emit('open-config', role)"
             >
               修改配置
             </button>

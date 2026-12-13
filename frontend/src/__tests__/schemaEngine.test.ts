@@ -1,0 +1,248 @@
+import { describe, expect, it } from 'vitest'
+import {
+  ALL_SCHEMA_FIELDS,
+  FIELD_BY_PATH,
+  HIDDEN_SCHEMA_FIELDS,
+  SCHEMA_TABS,
+  VISIBLE_SCHEMA_FIELDS,
+  cloneDefaultDesiredConfig,
+  evaluateWhenClause,
+  getByPath,
+  getHourCellTriState,
+  getUnmetPrerequisites,
+  isFieldVisible,
+  migrateAndNormalizeDraftConfig,
+  parseHostingTimeMask,
+  satisfyPrerequisites,
+  searchSchemaFields,
+  serializeHostingTimeMask,
+  setByPath,
+  toggleHourInMask,
+} from '../engine/schemaEngine'
+import {
+  buildFallbackAccountCapabilities,
+  formatCapabilityBadgeText,
+  getDemandSourceCapability,
+  getSectionCapability,
+  getTabCapabilitySummary,
+} from '../engine/capabilities'
+
+describe('Schema 声明式引擎、双向同步、@派生、NFKC 搜索与最小前置解锁', () => {
+  it('完整加载 9 大页签、67 个分组与 672 项期望配置（624 可见 + 48 隐藏）及 12 命名空间默认树', () => {
+    expect(SCHEMA_TABS.map((t) => t.key)).toEqual([
+      'island',
+      'hero',
+      'antique',
+      'battle',
+      'world',
+      'guild',
+      'activity',
+      'welfare',
+      'cityWar',
+    ])
+    const totalGroups = SCHEMA_TABS.reduce((acc, tab) => acc + tab.groups.length, 0)
+    expect(totalGroups).toBe(67)
+    expect(ALL_SCHEMA_FIELDS).toHaveLength(672)
+    expect(VISIBLE_SCHEMA_FIELDS).toHaveLength(624)
+    expect(HIDDEN_SCHEMA_FIELDS).toHaveLength(48)
+
+    const defaults = cloneDefaultDesiredConfig()
+    expect(Object.keys(defaults).sort()).toEqual([
+      'activity',
+      'antique',
+      'basic',
+      'battle',
+      'gather',
+      'guild',
+      'hero',
+      'island',
+      'proxy',
+      'shop',
+      'welfare',
+      'world',
+    ])
+    expect(defaults.island.factory.demandPriority).toHaveLength(12)
+    expect(defaults.island.farm.demandPriority).toEqual(defaults.island.factory.demandPriority)
+  })
+
+  it('工厂与农田 12 类需求优先级双向同步、各自独立保留加速/催熟子集，且清空为 [] 后不弹回默认项', () => {
+    const draft = cloneDefaultDesiredConfig()
+    setByPath(draft, 'island.factory.demandSpeedUpSources', ['trade', 'resident'])
+    setByPath(draft, 'island.farm.demandSpeedUpSources', ['guild', 'trade'])
+
+    // 从工厂侧调整顺序并精简为 3 项 -> 农田侧顺序自动一致，被移除的 resident 从工厂加速子集中剔除
+    setByPath(draft, 'island.factory.demandPriority', ['guild', 'trade', 'factory'])
+    expect(getByPath(draft, 'island.farm.demandPriority')).toEqual(['guild', 'trade', 'factory'])
+    expect(getByPath(draft, 'island.factory.demandSpeedUpSources')).toEqual(['trade'])
+    expect(getByPath(draft, 'island.farm.demandSpeedUpSources')).toEqual(['guild', 'trade'])
+
+    // 从农田侧逆向重排 -> 工厂侧同步更新
+    setByPath(draft, 'island.farm.demandPriority', ['factory', 'guild'])
+    expect(getByPath(draft, 'island.factory.demandPriority')).toEqual(['factory', 'guild'])
+    expect(getByPath(draft, 'island.factory.demandSpeedUpSources')).toEqual([])
+    expect(getByPath(draft, 'island.farm.demandSpeedUpSources')).toEqual(['guild'])
+
+    // 清空列表并经归一化管线后仍保持 []，绝不被动补回默认 12 项
+    setByPath(draft, 'island.factory.demandPriority', [])
+    expect(getByPath(draft, 'island.farm.demandPriority')).toEqual([])
+    const normalized = migrateAndNormalizeDraftConfig(draft)
+    expect(normalized.island.factory.demandPriority).toEqual([])
+    expect(normalized.island.farm.demandPriority).toEqual([])
+  })
+
+  it('准确计算全部 7 项 @ 派生状态并支持 @recruit / @guildAid 派生开关双向写穿', () => {
+    const draft = cloneDefaultDesiredConfig()
+
+    // 1. @recruit
+    expect(getByPath(draft, '@recruit')).toBe(false)
+    setByPath(draft, '@recruit', true)
+    expect(draft.hero.fragRecruit).toBe(true)
+    expect(draft.hero.recruit.enabled).toBe(true)
+    expect(getByPath(draft, '@recruit')).toBe(true)
+
+    // 2. @guildAid & 3. @guildHelpActive
+    expect(getByPath(draft, '@guildAid')).toBe(false)
+    expect(getByPath(draft, '@guildHelpActive')).toBe(false)
+    setByPath(draft, 'guild.ask', true)
+    expect(getByPath(draft, '@guildAid')).toBe(true)
+    expect(getByPath(draft, '@guildHelpActive')).toBe(false)
+    setByPath(draft, 'guild.continueHelp', true)
+    expect(getByPath(draft, '@guildHelpActive')).toBe(true)
+    setByPath(draft, '@guildAid', false)
+    expect(draft.guild.help).toBe(false)
+    expect(draft.guild.ask).toBe(false)
+    expect(getByPath(draft, '@guildHelpActive')).toBe(false)
+
+    // 4. @supplyRetained（空英雄列表或任一英雄空属性时为 null，全部非空时为属性去重并集）
+    expect(getByPath(draft, '@supplyRetained')).toBeNull()
+    setByPath(draft, 'hero.supply.puzzle.heroes', [
+      { heroId: '101', attributes: [5, 4], thresholds: {} },
+      { heroId: '102', attributes: [4, 10], thresholds: {} },
+    ])
+    expect(getByPath(draft, '@supplyRetained')).toEqual([5, 4, 10])
+    setByPath(draft, 'hero.supply.puzzle.heroes', [
+      { heroId: '101', attributes: [5], thresholds: {} },
+      { heroId: '102', attributes: [], thresholds: {} },
+    ])
+    expect(getByPath(draft, '@supplyRetained')).toBeNull()
+
+    // 5~7. @cargoAvoid0..2
+    expect(getByPath(draft, '@cargoAvoid0')).toBe(false)
+    expect(getByPath(draft, '@cargoAvoid1')).toBe(false)
+    expect(getByPath(draft, '@cargoAvoid2')).toBe(false)
+    setByPath(draft, 'world.treasureLoot.fleets.0.avoidGuild', 2)
+    setByPath(draft, 'world.treasureLoot.fleets.1.avoidPlayers', '  榜一大哥 ')
+    expect(getByPath(draft, '@cargoAvoid0')).toBe(true)
+    expect(getByPath(draft, '@cargoAvoid1')).toBe(true)
+    expect(getByPath(draft, '@cargoAvoid2')).toBe(false)
+  })
+
+  it('NFKC 跨页签分词搜索排除 48 项隐藏字段、保留折叠项并支持全量 624 项可见字段一键最小前置解锁', () => {
+    const draft = cloneDefaultDesiredConfig()
+
+    // NFKC 全角字符 + 多词空格分词检索（标题命中优先，且隐藏字段机械蛞蝓不混入搜索结果）
+    const slugHits = searchSchemaFields('机械蛞蝓', draft)
+    expect(slugHits).toHaveLength(0)
+
+    const fullWidthHits = searchSchemaFields('搁浅　货轮 舰队１ 避战', draft)
+    expect(fullWidthHits.length).toBeGreaterThan(0)
+    const delayHit = fullWidthHits.find(
+      (h) => h.field.path === 'world.treasureLoot.fleets.0.avoidDelaySeconds'
+    )
+    expect(delayHit).toBeDefined()
+    expect(delayHit!.visibleNow).toBe(false)
+    expect(delayHit!.unmet.length).toBeGreaterThanOrEqual(3)
+
+    // 「帮助谁」别名能检索到联盟互刷指定昵称字段
+    const whoHits = searchSchemaFields('帮助谁', draft)
+    expect(whoHits.some((h) => h.field.path === 'guild.meritNickname')).toBe(true)
+
+    // 复杂 @guildHelpActive 前置列出并最小解锁
+    const helpLimitField = FIELD_BY_PATH.get('guild.helpDailyLimit')!
+    expect(isFieldVisible(helpLimitField, draft)).toBe(false)
+    const unmetHelp = getUnmetPrerequisites(helpLimitField, draft)
+    expect(unmetHelp.map((u) => u.path)).toContain('guild.enabled')
+    satisfyPrerequisites(helpLimitField, draft)
+    expect(isFieldVisible(helpLimitField, draft)).toBe(true)
+    expect(draft.guild.enabled).toBe(true)
+    expect(draft.guild.help).toBe(true)
+    // 最小前置解锁：无需多余开启求助 ask
+    expect(draft.guild.ask).toBe(false)
+
+    // 对全部 624 项可见交互字段逐一校验：satisfyPrerequisites 执行后目标字段必须 100% 变为可见
+    for (const field of VISIBLE_SCHEMA_FIELDS) {
+      const freshDraft = cloneDefaultDesiredConfig()
+      // 模拟把取反开关反向打开的极端情况（如 emptyOnly = true）
+      if (field.when?.some((w) => w.startsWith('!'))) {
+        for (const clause of field.when) {
+          if (clause.startsWith('!')) {
+            setByPath(freshDraft, clause.slice(1), true)
+          }
+        }
+      }
+      satisfyPrerequisites(field, freshDraft)
+      expect(
+        isFieldVisible(field, freshDraft),
+        `字段 ${field.path} (${field.when?.join(', ')}) 解锁后仍不可见`
+      ).toBe(true)
+    }
+  })
+
+  it('支持前端草稿 52 条旧键迁移及 1440 位分钟级托管时间窗三态点击不破坏邻格边界', () => {
+    const migrated = migrateAndNormalizeDraftConfig({
+      reconnectInterval: 120000,
+      island: {
+        factory: { keepBusy: true, disabledFactories: ['选种厂'] },
+        farm: { plant: true },
+      },
+      activity: {
+        extremeTrial: { enabled: true, autoClaim: true },
+      },
+    })
+    expect(migrated.basic.reconnectInterval).toBe(120000)
+    expect(migrated.island.factory.produce).toBe(true)
+    expect(migrated.island.factory.disabledFactories).toEqual(['种子厂'])
+    expect(migrated.island.farm.plantMode).toBe('custom')
+    expect(migrated.activity.ultraTrial.enabled).toBe(true)
+    expect(migrated.activity.ultraTrial.autoReward).toBe(true)
+    expect(evaluateWhenClause('island.farm.plantMode:demand|custom', migrated)).toBe(true)
+
+    // 08:30-10:00 -> 小时 8 为 partial，小时 9 为 full，小时 10 为 empty；切换小时 10 不抹平 08:30 的分钟级起点
+    const parsed = parseHostingTimeMask('08:30-10:00')
+    expect(parsed.valid).toBe(true)
+    expect(getHourCellTriState(parsed.mask, 8)).toBe('partial')
+    expect(getHourCellTriState(parsed.mask, 9)).toBe('full')
+    expect(getHourCellTriState(parsed.mask, 10)).toBe('empty')
+
+    const toggled = toggleHourInMask(parsed.mask, 10)
+    expect(serializeHostingTimeMask(toggled)).toBe('08:30-11:00')
+  })
+
+  it('严格派生「全量零隐藏 + 尚未实现」规范文案（覆盖 67 分组、12 需求源与 9 页签聚合状态）', () => {
+    const mockCaps = buildFallbackAccountCapabilities('mock')
+    const realCaps = buildFallbackAccountCapabilities('wechat_vision')
+
+    expect(formatCapabilityBadgeText(getSectionCapability(mockCaps, 'island', '博物馆'))).toBe(
+      '尚未实现（当前为模拟数据）'
+    )
+    expect(formatCapabilityBadgeText(getSectionCapability(realCaps, 'island', '工厂'))).toBe(
+      '已实现'
+    )
+    expect(formatCapabilityBadgeText(getSectionCapability(realCaps, 'island', '博物馆'))).toBe(
+      '尚未实现'
+    )
+    expect(formatCapabilityBadgeText(getDemandSourceCapability(realCaps, 'trade'))).toBe('已实现')
+    expect(formatCapabilityBadgeText(getDemandSourceCapability(realCaps, 'museum'))).toBe(
+      '尚未实现'
+    )
+
+    const islandTab = SCHEMA_TABS.find((t) => t.key === 'island')!
+    const welfareTab = SCHEMA_TABS.find((t) => t.key === 'welfare')!
+    const worldTab = SCHEMA_TABS.find((t) => t.key === 'world')!
+
+    expect(getTabCapabilitySummary(realCaps, islandTab).label).toBe('部分实现 7/17')
+    expect(getTabCapabilitySummary(realCaps, welfareTab).label).toBe('已实现')
+    expect(getTabCapabilitySummary(realCaps, worldTab).label).toBe('尚未实现')
+    expect(getTabCapabilitySummary(mockCaps, worldTab).label).toBe('尚未实现（当前为模拟数据）')
+  })
+})
