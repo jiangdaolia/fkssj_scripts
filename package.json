@@ -1,0 +1,10 @@
+{
+  "name": "fkssj-scripts-prototype-runner",
+  "private": true,
+  "description": "Throwaway UI prototype runner for Issue #18 (prototype/web-console-ui)",
+  "scripts": {
+    "prototype": "npm --prefix prototypes/web-console-ui run dev",
+    "dev": "npm --prefix prototypes/web-console-ui run dev",
+    "build": "npm --prefix prototypes/web-console-ui run build"
+  }
+}
