@@ -1,7 +1,11 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { getByPath, setByPath } from '../../engine/schemaEngine'
-import type { AccountCapabilitiesPayload, CatalogPayload } from '../../types/desiredConfig'
+import type {
+  AccountCapabilitiesPayload,
+  CatalogPayload,
+  UnknownCatalogRef,
+} from '../../types/desiredConfig'
 import { getDedicatedSubEditor } from './subEditorRegistry'
 
 const props = defineProps<{
@@ -9,6 +13,7 @@ const props = defineProps<{
   config: Record<string, any>
   catalog: CatalogPayload
   capabilities?: AccountCapabilitiesPayload | null
+  unknownCatalogRefs?: UnknownCatalogRef[]
 }>()
 
 const emit = defineEmits<{
@@ -126,6 +131,7 @@ function removeOrder(idx: number) {
     :fleet-index="props.fleetIndex"
     :config="props.config"
     :catalog="props.catalog"
+    :unknown-catalog-refs="props.unknownCatalogRefs"
     @change="emit('change')"
   />
 

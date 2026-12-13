@@ -15,6 +15,8 @@ const props = defineProps<{
   snapshotUpdatedAtMs: number
   online: boolean
   runStatus: string
+  stale?: boolean
+  accountId?: number | null
   moduleEvents: EvtHistoryItem[]
   moduleEventCount: number
 }>()
@@ -186,6 +188,8 @@ function countByChannel(ch: ChatChannel): number {
         :snapshot-updated-at-ms="props.snapshotUpdatedAtMs"
         :online="props.online"
         :run-status="props.runStatus"
+        :stale="props.stale"
+        :account-id="props.accountId"
       />
 
       <!-- 四频道聊天增量面板（世界 / 联盟 / 私聊 / 系统） -->
