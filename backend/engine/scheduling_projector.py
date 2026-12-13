@@ -18,7 +18,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, Mapping
+from typing import Any, Collection, Literal, Mapping
 
 import yaml
 
@@ -32,6 +32,7 @@ DEFAULT_NATIVE_STOCK_CAP = 50
 DEFAULT_CROP_YIELD_PER_PLOT = 5
 DEFAULT_GUILD_ORDER_DAILY_LIMIT = 5
 DEFAULT_GUILD_ORDER_SLOT_QUANTITY_LIMIT = 10
+DEFAULT_INSTANT_CRAFT_THRESHOLD_SECONDS = 5
 DEFAULT_RECIPES_YAML_PATH = Path(__file__).resolve().parents[1] / "assets" / "recipes.yaml"
 HIGH_PRIORITY_RESERVATION_SOURCES: frozenset[str] = frozenset({"trade", "guild"})
 
@@ -111,8 +112,9 @@ class RecipeNode:
     item: str
     category: RecipeCategory
     building_official: str = ""
-    slot: int = 0
-    duration_seconds: int = 0
+    slot: int | None = None
+    duration_seconds: int | None = None
+    unlock_level: int | None = None
     stock_cap: int = DEFAULT_NATIVE_STOCK_CAP
     yield_per_batch: int = 1
     ingredients: tuple[tuple[str, int], ...] = ()
@@ -123,6 +125,30 @@ class RecipeNode:
         if not self.building_official:
             return ""
         return normalize_factory_to_short(self.building_official)
+
+
+def _parse_optional_int(
+    raw: Any,
+    *,
+    field_name: str,
+    item_name: str,
+    min_value: int = 0,
+) -> int | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise ValueError(f"配方物品 {item_name!r} 的 {field_name} 不能为布尔值: {raw!r}")
+    try:
+        value = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"配方物品 {item_name!r} 的 {field_name} 必须为整数或 null，实际为 {raw!r}"
+        ) from exc
+    if value < min_value:
+        raise ValueError(
+            f"配方物品 {item_name!r} 的 {field_name} 不能小于 {min_value}，实际为 {value}"
+        )
+    return value
 
 
 VALID_RECIPE_CATEGORIES: frozenset[str] = frozenset(
@@ -175,8 +201,21 @@ def load_and_validate_recipe_catalog(
             ingredients_list.append((child_name, qty))
 
         building = str(spec.get("building", "") or "").strip()
-        slot = max(0, int(spec.get("slot", 0) or 0))
-        duration = max(0, int(spec.get("durationSeconds", 0) or 0))
+        slot = _parse_optional_int(
+            spec.get("slot"), field_name="slot", item_name=item_name, min_value=0
+        )
+        duration = _parse_optional_int(
+            spec.get("durationSeconds"),
+            field_name="durationSeconds",
+            item_name=item_name,
+            min_value=0,
+        )
+        unlock_level = _parse_optional_int(
+            spec.get("unlockLevel"),
+            field_name="unlockLevel",
+            item_name=item_name,
+            min_value=1,
+        )
         gather_method = str(spec.get("gatherMethod", "") or "").strip()
 
         if cat in ("gatherable", "restricted_raw"):
@@ -221,6 +260,7 @@ def load_and_validate_recipe_catalog(
             building_official=building,
             slot=slot,
             duration_seconds=duration,
+            unlock_level=unlock_level,
             stock_cap=stock_cap,
             yield_per_batch=yield_per_batch,
             ingredients=tuple(ingredients_list),
@@ -299,6 +339,93 @@ def normalize_factory_to_short(name: str) -> str:
 
 
 DEFAULT_RECIPE_CATALOG: dict[str, RecipeNode] = load_and_validate_recipe_catalog()
+
+
+def estimate_effective_craft_seconds(
+    node: RecipeNode,
+    *,
+    fixed_reduction_seconds: float = 0.0,
+    speed_bonus_ratio: float = 0.0,
+) -> float | None:
+    """按实机公式 原始耗时 / (1 + 百分比加速) - 固定减时 估算单件制造有效耗时（秒）。
+
+    对非 crafted 节点或未采样耗时（duration_seconds is None）的高级配方返回 None，
+    避免无依据估算误判秒产。
+    """
+    if node.category != "crafted" or node.duration_seconds is None:
+        return None
+    divisor = 1.0 + max(0.0, float(speed_bonus_ratio))
+    reduction = max(0.0, float(fixed_reduction_seconds))
+    return max(0.0, float(node.duration_seconds) / divisor - reduction)
+
+
+def is_predicted_instant_craft(
+    node_or_item: RecipeNode | str,
+    *,
+    fixed_reduction_seconds: float = 0.0,
+    speed_bonus_ratio: float = 0.0,
+    threshold_seconds: float = 0.0,
+    observed_instant_items: Collection[str] | None = None,
+    recipes: Mapping[str, RecipeNode] | None = None,
+) -> bool:
+    """判断配方是否命中秒产预判（或已收录于当日实测秒产清单）。
+
+    - 命中 observed_instant_items 时直接返回 True（动态自校准优先生效）；
+    - 对 duration_seconds is None 的未采样高级配方保守返回 False（等待实机首次排产 <= 5s 自校准）；
+    - 默认 threshold_seconds=0.0 严格对应下界规则「原始耗时 / (1 + 百分比加速) <= 全局固定减时」。
+    """
+    if isinstance(node_or_item, RecipeNode):
+        node: RecipeNode | None = node_or_item
+        item_name = node_or_item.item
+    else:
+        item_name = str(node_or_item or "").strip()
+        recipe_map = recipes if recipes is not None else DEFAULT_RECIPE_CATALOG
+        node = recipe_map.get(item_name)
+
+    if observed_instant_items and item_name in observed_instant_items:
+        return True
+    if node is None:
+        return False
+
+    effective = estimate_effective_craft_seconds(
+        node,
+        fixed_reduction_seconds=fixed_reduction_seconds,
+        speed_bonus_ratio=speed_bonus_ratio,
+    )
+    if effective is None:
+        return False
+    return effective <= max(0.0, float(threshold_seconds))
+
+
+def predict_instant_craft_items(
+    *,
+    fixed_reduction_seconds: float = 0.0,
+    speed_bonus_ratio: float = 0.0,
+    threshold_seconds: float = 0.0,
+    observed_instant_items: Collection[str] | None = None,
+    recipes: Mapping[str, RecipeNode] | None = None,
+) -> frozenset[str]:
+    """返回当前校准参数与实测清单下的全部秒产物品集合（未采样项默认保守不入选）。"""
+    recipe_map = recipes if recipes is not None else DEFAULT_RECIPE_CATALOG
+    result: set[str] = set()
+    for item_name, node in recipe_map.items():
+        if node.category != "crafted":
+            continue
+        if is_predicted_instant_craft(
+            node,
+            fixed_reduction_seconds=fixed_reduction_seconds,
+            speed_bonus_ratio=speed_bonus_ratio,
+            threshold_seconds=threshold_seconds,
+            observed_instant_items=observed_instant_items,
+            recipes=recipe_map,
+        ):
+            result.add(item_name)
+    if observed_instant_items:
+        for item_name in observed_instant_items:
+            cleaned = str(item_name or "").strip()
+            if cleaned:
+                result.add(cleaned)
+    return frozenset(result)
 
 
 @dataclass(frozen=True)
@@ -1459,6 +1586,7 @@ __all__ = [
     "DEFAULT_CROP_YIELD_PER_PLOT",
     "DEFAULT_GUILD_ORDER_DAILY_LIMIT",
     "DEFAULT_GUILD_ORDER_SLOT_QUANTITY_LIMIT",
+    "DEFAULT_INSTANT_CRAFT_THRESHOLD_SECONDS",
     "DEFAULT_NATIVE_STOCK_CAP",
     "DEFAULT_RECIPES_YAML_PATH",
     "DEFAULT_RECIPE_CATALOG",
@@ -1479,10 +1607,13 @@ __all__ = [
     "TopologicalGapPlan",
     "TradeOrderProjection",
     "compute_topological_net_gaps",
+    "estimate_effective_craft_seconds",
+    "is_predicted_instant_craft",
     "load_and_validate_recipe_catalog",
     "normalize_factory_to_official",
     "normalize_factory_to_short",
     "plan_arsenal_factory_restock",
     "plan_seed_factory_restock",
+    "predict_instant_craft_items",
     "project_scheduling_config",
 ]

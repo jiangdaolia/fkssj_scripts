@@ -4,6 +4,9 @@ export type CapabilityStatus = 'mock' | 'connected' | 'partial' | 'unimplemented
 
 export type RoleRunStatus =
   | 'running'
+  | 'cooling'
+  | 'yielding'
+  | 'paused'
   | 'resting'
   | 'stopped'
   | 'starting'

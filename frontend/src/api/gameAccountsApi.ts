@@ -73,6 +73,24 @@ export function createGameAccountsApi(fetcher: typeof fetch = globalThis.fetch) 
       return parseJsonOrThrow<RoleProfile>(resp)
     },
 
+    async pauseAccount(id: number): Promise<RoleProfile> {
+      const resp = await fetcher(`/api/game-accounts/${id}/pause`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({}),
+      })
+      return parseJsonOrThrow<RoleProfile>(resp)
+    },
+
+    async resumeAccount(id: number): Promise<RoleProfile> {
+      const resp = await fetcher(`/api/game-accounts/${id}/resume`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({}),
+      })
+      return parseJsonOrThrow<RoleProfile>(resp)
+    },
+
     async deleteAccount(id: number): Promise<{ deletedId: number }> {
       const resp = await fetcher(`/api/game-accounts/${id}`, {
         method: 'DELETE',

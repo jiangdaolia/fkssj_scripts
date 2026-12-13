@@ -518,7 +518,11 @@ class MockEngine:
             "guildAidTimes": 12 + (tick_gain % 8),
             "guildOrderTimes": 3 + (tick_gain % 4),
             "season": server_name or "S1",
-            "seasonRemainingText": "托管休息待命中" if run_status == "resting" else "模拟托管运行中",
+            "seasonRemainingText": (
+                "手动暂停中"
+                if run_status == "paused"
+                else ("托管休息待命中" if run_status == "resting" else "模拟托管运行中")
+            ),
             "chipMineText": "5级硅矿采集中（当前为模拟数据）",
             "updatedAtText": format_shanghai_datetime(wall_ts_ms),
         }
@@ -1126,19 +1130,37 @@ class MockEngine:
                 "updatedAt": wall_ts_ms,
                 "latest": {
                     "ts": wall_ts_ms,
-                    "status": "waiting" if run_status == "resting" else "success",
-                    "title": "托管休息在线待命中" if run_status == "resting" else "模拟会话心跳稳定",
+                    "status": "waiting" if run_status in ("resting", "paused") else "success",
+                    "title": (
+                        "已手动暂停模拟推进"
+                        if run_status == "paused"
+                        else ("托管休息在线待命中" if run_status == "resting" else "模拟会话心跳稳定")
+                    ),
                     "desc": (
-                        f"当前处于托管时间窗 ({hosting_time}) 之外，业务演进已暂停"
-                        if run_status == "resting"
-                        else f"活跃会话 {epoch} · 托管时间窗 {hosting_time or '全天 24h'}"
+                        "玩家已手动暂停模拟托管，虚拟时钟步进已冻结，等待手动恢复。"
+                        if run_status == "paused"
+                        else (
+                            f"当前处于托管时间窗 ({hosting_time}) 之外，业务演进已暂停"
+                            if run_status == "resting"
+                            else f"活跃会话 {epoch} · 托管时间窗 {hosting_time or '全天 24h'}"
+                        )
                     ),
                 },
                 "layout": {
                     "schemaVersion": 2,
                     "timeline": True,
                     "headerStats": [
-                        {"label": "运行态", "value": "托管休息" if run_status == "resting" else "在线运行", "color": "amber" if run_status == "resting" else "green"},
+                        {
+                            "label": "运行态",
+                            "value": (
+                                "手动暂停"
+                                if run_status == "paused"
+                                else ("托管休息" if run_status == "resting" else "在线运行")
+                            ),
+                            "color": (
+                                "amber" if run_status in ("resting", "paused") else "green"
+                            ),
+                        },
                         {"label": "虚拟步进", "value": f"#{slot % 10000}"},
                     ],
                     "kvList": [
@@ -2215,6 +2237,154 @@ class MockEngine:
                 desc="已停止自动化调度并冻结保留最后一份运行快照。",
             )
 
+    async def pause(self, account_id: int) -> None:
+        async with self._lock:
+            session = self._sessions.get(account_id)
+            if session is None or session.get("runStatus") == "paused":
+                return
+            now_ms = max(self._clock(), int(session["lastTickMs"]))
+            session["runStatus"] = "paused"
+            session["lastTickMs"] = now_ms
+
+            sim_ts_ms = int(session["effectiveSimTsMs"])
+            epoch = str(session["epoch"])
+            desired_config = session["desiredConfig"]
+            acc = self._sink.store.get_account(account_id)
+            snap = self._sink.store.get_runtime_snapshot(account_id)
+            nickname = str(acc["nickname"]) if acc else f"角色#{account_id}"
+            server_name = str(acc["serverName"]) if acc else "S1"
+
+            role_entities = self._build_role_entities(account_id, sim_ts_ms)
+            role_card = self._build_role_card(
+                account_id,
+                server_name=server_name,
+                run_status="paused",
+                sim_ts_ms=sim_ts_ms,
+                wall_ts_ms=now_ms,
+            )
+            prev_welfare = (
+                snap["modules"].get("福利")
+                if snap and isinstance(snap.get("modules"), Mapping)
+                else None
+            )
+            modules = self._build_all_25_modules(
+                account_id,
+                epoch=epoch,
+                nickname=nickname,
+                run_status="paused",
+                desired_config=desired_config,
+                role_card=role_card,
+                role_entities=role_entities,
+                chat_state=session["chatState"],
+                existing_welfare=prev_welfare,
+                sim_ts_ms=sim_ts_ms,
+                wall_ts_ms=now_ms,
+            )
+            await self._sink.push_snapshot(
+                account_id,
+                epoch=epoch,
+                online=True,
+                run_status="paused",
+                role_card=role_card,
+                role_entities=role_entities,
+                modules=modules,
+                chat_state=session["chatState"],
+                updated_at=now_ms,
+            )
+            await self._sink.append_event(
+                account_id,
+                epoch=epoch,
+                ts=now_ms,
+                module="登录与连接",
+                status="waiting",
+                title="模拟托管已手动暂停",
+                desc="已冻结模拟虚拟时钟推进与业务演进，等待玩家手动继续。",
+                wait_reason="玩家主动触发手动暂停",
+            )
+
+    async def resume(self, account_id: int) -> None:
+        async with self._lock:
+            session = self._sessions.get(account_id)
+            if session is None or session.get("runStatus") != "paused":
+                return
+            now_ms = max(self._clock(), int(session["lastTickMs"]))
+            desired_config = session["desiredConfig"]
+            hosting_time = str(desired_config.get("basic", {}).get("hostingTime", "") or "")
+            next_status = "running" if is_within_hosting_window(hosting_time, now_ms) else "resting"
+
+            session["runStatus"] = next_status
+            session["lastTickMs"] = now_ms
+            if next_status == "running":
+                session["effectiveSimTsMs"] = now_ms
+                session["runningEvenTicks"] = 0
+
+            sim_ts_ms = int(session["effectiveSimTsMs"])
+            epoch = str(session["epoch"])
+            acc = self._sink.store.get_account(account_id)
+            snap = self._sink.store.get_runtime_snapshot(account_id)
+            nickname = str(acc["nickname"]) if acc else f"角色#{account_id}"
+            server_name = str(acc["serverName"]) if acc else "S1"
+
+            role_entities = self._build_role_entities(account_id, sim_ts_ms)
+            role_card = self._build_role_card(
+                account_id,
+                server_name=server_name,
+                run_status=next_status,
+                sim_ts_ms=sim_ts_ms,
+                wall_ts_ms=now_ms,
+            )
+            prev_welfare = (
+                snap["modules"].get("福利")
+                if snap and isinstance(snap.get("modules"), Mapping)
+                else None
+            )
+            modules = self._build_all_25_modules(
+                account_id,
+                epoch=epoch,
+                nickname=nickname,
+                run_status=next_status,
+                desired_config=desired_config,
+                role_card=role_card,
+                role_entities=role_entities,
+                chat_state=session["chatState"],
+                existing_welfare=prev_welfare,
+                sim_ts_ms=sim_ts_ms,
+                wall_ts_ms=now_ms,
+            )
+            await self._sink.push_snapshot(
+                account_id,
+                epoch=epoch,
+                online=True,
+                run_status=next_status,
+                role_card=role_card,
+                role_entities=role_entities,
+                modules=modules,
+                chat_state=session["chatState"],
+                updated_at=now_ms,
+            )
+            await self._sink.append_event(
+                account_id,
+                epoch=epoch,
+                ts=now_ms,
+                module="登录与连接",
+                status="info" if next_status == "running" else "waiting",
+                title=(
+                    "模拟托管已恢复运行"
+                    if next_status == "running"
+                    else "已解除手动暂停（当前位于托管休息时间窗）"
+                ),
+                desc=(
+                    "已解除手动暂停并恢复模拟时钟推进。"
+                    if next_status == "running"
+                    else f"已解除手动暂停，因当前处于托管时间窗 ({hosting_time}) 之外进入托管休息待命。"
+                ),
+                wait_reason=f"托管时间窗外 ({hosting_time})" if next_status == "resting" else "",
+            )
+            if next_status == "running":
+                await self._consume_pending_redeem_codes_for_account(
+                    account_id, desired_config, now_ms=now_ms
+                )
+
     async def on_config_updated(
         self, account_id: int, desired_config: dict[str, Any], config_revision: int
     ) -> None:
@@ -2253,6 +2423,9 @@ class MockEngine:
         """
         last_ms = int(session["lastTickMs"])
         if target_ms <= last_ms:
+            return
+        if session.get("runStatus") == "paused":
+            session["lastTickMs"] = target_ms
             return
 
         start_slot = last_ms // TICK_STEP_MS
@@ -2513,8 +2686,12 @@ class MockEngine:
     ) -> None:
         epoch = str(session["epoch"])
         hosting_time = str(desired_config.get("basic", {}).get("hostingTime", "") or "")
-        next_status = "running" if is_within_hosting_window(hosting_time, now_ms) else "resting"
         prev_status = str(session["runStatus"])
+        next_status = (
+            "paused"
+            if prev_status == "paused"
+            else ("running" if is_within_hosting_window(hosting_time, now_ms) else "resting")
+        )
 
         session["desiredConfig"] = copy.deepcopy(desired_config)
         session["configRevision"] = config_revision
