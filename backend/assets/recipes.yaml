@@ -1,9 +1,12 @@
-# 《疯狂水世界》四层多级配方知识表（ADR-0002 声明式资产）
+# 《疯狂水世界》四层多级配方知识表（ADR-0002 / ADR-0006 / ADR-0007 声明式资产）
 # 以游戏内官方中文物品名为主键，严格划分为四层有向无环图（DAG）：
-#   1. crafted        - 常规生产建筑与选种厂、兵工厂制造的制作材料/作物种子/军工品
-#   2. crop           - 农田消耗对应作物种子播种产出的农作物（默认单块地产出 5 份）
+#   1. crafted        - 15 座常驻生产建筑共 158 项常驻制作材料/作物种子/军工品（剔除限时活动工坊）
+#   2. crop           - 农田消耗对应作物种子播种产出的 13 种农作物（默认单块地产出 5 份）
 #   3. gatherable     - 钓鱼/拾荒/潜水与收集器获取的 7 类底层基础原料
 #   4. restricted_raw - 世界地图绿洲产出的赛季受限原种（绿洲原种）
+# 说明：49 项已实测产品保留精确 durationSeconds 与 slot；其余 109 项高级产品保留
+#       unlockLevel 与精确前置 ingredients，durationSeconds / slot 置为 null，
+#       秒产预判保守视为非秒产并交由实机首次排产 <= 5s 动态自校准。
 schemaVersion: 1
 
 items:
@@ -39,6 +42,7 @@ items:
     category: crafted
     building: 选种厂
     slot: 0
+    unlockLevel: 1
     durationSeconds: 1800
     stockCap: 50
     ingredients:
@@ -47,6 +51,7 @@ items:
     category: crafted
     building: 选种厂
     slot: 1
+    unlockLevel: 2
     durationSeconds: 1800
     stockCap: 50
     ingredients:
@@ -55,90 +60,101 @@ items:
     category: crafted
     building: 选种厂
     slot: 2
+    unlockLevel: 3
     durationSeconds: 1800
     stockCap: 50
     ingredients:
-      绿洲原种: 1800
+      绿洲原种: 2500
   番茄种子:
     category: crafted
     building: 选种厂
     slot: 3
+    unlockLevel: 4
     durationSeconds: 1800
     stockCap: 50
     ingredients:
-      绿洲原种: 1800
+      绿洲原种: 2700
   胡萝卜种子:
     category: crafted
     building: 选种厂
     slot: 4
+    unlockLevel: 5
     durationSeconds: 1800
     stockCap: 50
     ingredients:
-      绿洲原种: 1800
+      绿洲原种: 4500
   卷心菜种子:
     category: crafted
     building: 选种厂
     slot: 5
+    unlockLevel: 6
     durationSeconds: 1800
     stockCap: 50
     ingredients:
-      绿洲原种: 1800
+      绿洲原种: 4500
   大豆种子:
     category: crafted
     building: 选种厂
     slot: 6
+    unlockLevel: 7
     durationSeconds: 1800
     stockCap: 50
     ingredients:
-      绿洲原种: 1800
+      绿洲原种: 6500
   南瓜种子:
     category: crafted
     building: 选种厂
     slot: 7
+    unlockLevel: 8
     durationSeconds: 1800
     stockCap: 50
     ingredients:
-      绿洲原种: 1800
+      绿洲原种: 7000
   辣椒种子:
     category: crafted
     building: 选种厂
     slot: 8
+    unlockLevel: 9
     durationSeconds: 1800
     stockCap: 50
     ingredients:
-      绿洲原种: 1800
+      绿洲原种: 9500
   茄子种子:
     category: crafted
     building: 选种厂
     slot: 9
+    unlockLevel: 10
     durationSeconds: 1800
     stockCap: 50
     ingredients:
-      绿洲原种: 1800
+      绿洲原种: 10500
   花菜种子:
     category: crafted
     building: 选种厂
     slot: 10
+    unlockLevel: 11
     durationSeconds: 1800
     stockCap: 50
     ingredients:
-      绿洲原种: 1800
+      绿洲原种: 14500
   可可豆种子:
     category: crafted
     building: 选种厂
     slot: 11
+    unlockLevel: 12
     durationSeconds: 1800
     stockCap: 50
     ingredients:
-      绿洲原种: 1800
+      绿洲原种: 16000
   橡胶种子:
     category: crafted
     building: 选种厂
     slot: 12
+    unlockLevel: 13
     durationSeconds: 1800
     stockCap: 50
     ingredients:
-      绿洲原种: 1800
+      绿洲原种: 18500
 
   # ==================== 农田：13 种农作物 ====================
   小麦:
@@ -233,23 +249,102 @@ items:
     ingredients:
       橡胶种子: 1
 
-  # ==================== 12 座常规生产建筑：30 项制作材料 ====================
-  # 金属厂
+  # ==================== 12 座常规生产建筑：130 项制作材料 ====================
+  # 金属厂 (8)
   粗铁:
     category: crafted
     building: 金属厂
     slot: 0
+    unlockLevel: 1
     durationSeconds: 1200
     stockCap: 50
     ingredients:
       废金属: 40
       淡水: 4
+  铜锭:
+    category: crafted
+    building: 金属厂
+    slot: null
+    unlockLevel: 2
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      废金属: 80
+      玻璃: 60
+      淡水: 7
+  银锭:
+    category: crafted
+    building: 金属厂
+    slot: null
+    unlockLevel: 3
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      废金属: 400
+      玻璃: 250
+      淡水: 15
+  金锭:
+    category: crafted
+    building: 金属厂
+    slot: null
+    unlockLevel: 4
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      废金属: 600
+      玻璃: 300
+      淡水: 10
+  电机:
+    category: crafted
+    building: 金属厂
+    slot: null
+    unlockLevel: 5
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      废金属: 500
+      木板: 10
+      电线: 1
+  轻质钢:
+    category: crafted
+    building: 金属厂
+    slot: null
+    unlockLevel: 6
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      轻金属: 1
+      废金属: 400
+      淡水: 10
+  铝型材:
+    category: crafted
+    building: 金属厂
+    slot: null
+    unlockLevel: 7
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      轻金属: 1
+      废金属: 400
+      淡水: 10
+  钛合金:
+    category: crafted
+    building: 金属厂
+    slot: null
+    unlockLevel: 8
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      轻金属: 2
+      废金属: 100
+      淡水: 10
 
-  # 海产厨房
+  # 海产厨房 (12)
   烤鱼:
     category: crafted
     building: 海产厨房
     slot: 0
+    unlockLevel: 1
     durationSeconds: 300
     stockCap: 50
     ingredients:
@@ -259,6 +354,7 @@ items:
     category: crafted
     building: 海产厨房
     slot: 1
+    unlockLevel: 2
     durationSeconds: 1200
     stockCap: 50
     ingredients:
@@ -268,6 +364,7 @@ items:
     category: crafted
     building: 海产厨房
     slot: 2
+    unlockLevel: 3
     durationSeconds: 2100
     stockCap: 50
     ingredients:
@@ -277,17 +374,106 @@ items:
     category: crafted
     building: 海产厨房
     slot: 3
+    unlockLevel: 4
     durationSeconds: 3600
     stockCap: 50
     ingredients:
       海藻: 6
       酒精: 1
+  香煎鱼排:
+    category: crafted
+    building: 海产厨房
+    slot: null
+    unlockLevel: 5
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      生鱼片: 5
+      食盐: 1
+      鱼油: 1
+  海鲜披萨:
+    category: crafted
+    building: 海产厨房
+    slot: null
+    unlockLevel: 6
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      小麦: 6
+      番茄: 6
+      生鱼片: 6
+  鱼子酱:
+    category: crafted
+    building: 海产厨房
+    slot: null
+    unlockLevel: 7
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      鱼籽: 1
+      食盐: 1
+  鱼饼汉堡:
+    category: crafted
+    building: 海产厨房
+    slot: null
+    unlockLevel: 8
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      生鱼片: 10
+      面包: 2
+      卷心菜: 4
+  薯条:
+    category: crafted
+    building: 海产厨房
+    slot: null
+    unlockLevel: 9
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      土豆: 4
+      番茄: 4
+      食盐: 2
+  南瓜派:
+    category: crafted
+    building: 海产厨房
+    slot: null
+    unlockLevel: 10
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      南瓜: 4
+      小麦: 4
+      鱼油: 5
+  关东煮:
+    category: crafted
+    building: 海产厨房
+    slot: null
+    unlockLevel: 11
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      鱼丸: 1
+      鱼胶: 4
+      淡水: 10
+  海鲜豆腐煲:
+    category: crafted
+    building: 海产厨房
+    slot: null
+    unlockLevel: 12
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      鱼丸: 2
+      大豆: 5
+      淡水: 10
 
-  # 服装作坊
+  # 服装作坊 (11)
   救生衣:
     category: crafted
     building: 服装作坊
     slot: 0
+    unlockLevel: 1
     durationSeconds: 300
     stockCap: 50
     ingredients:
@@ -297,6 +483,7 @@ items:
     category: crafted
     building: 服装作坊
     slot: 1
+    unlockLevel: 2
     durationSeconds: 1800
     stockCap: 50
     ingredients:
@@ -307,17 +494,107 @@ items:
     category: crafted
     building: 服装作坊
     slot: 2
+    unlockLevel: 3
     durationSeconds: 3000
     stockCap: 50
     ingredients:
       布匹: 3
       鱼肠线: 2
+  鱼皮鞋:
+    category: crafted
+    building: 服装作坊
+    slot: null
+    unlockLevel: 4
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      鱼皮: 1
+      鱼肠线: 2
+      塑料: 30
+  睡袋:
+    category: crafted
+    building: 服装作坊
+    slot: null
+    unlockLevel: 5
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      鱼皮: 1
+      布匹: 4
+      鱼肠线: 3
+  鱼皮风衣:
+    category: crafted
+    building: 服装作坊
+    slot: null
+    unlockLevel: 6
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      鱼皮: 2
+      布匹: 3
+      鱼肠线: 3
+  工装靴:
+    category: crafted
+    building: 服装作坊
+    slot: null
+    unlockLevel: 7
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      塑料: 200
+      废金属: 200
+      胶水: 1
+  深潜套装:
+    category: crafted
+    building: 服装作坊
+    slot: null
+    unlockLevel: 8
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      氧气瓶: 1
+      布匹: 2
+      防水漆: 1
+  消防服:
+    category: crafted
+    building: 服装作坊
+    slot: null
+    unlockLevel: 9
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      阻燃剂: 1
+      颜料: 1
+      鱼皮: 3
+  鱼皮西服:
+    category: crafted
+    building: 服装作坊
+    slot: null
+    unlockLevel: 10
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      鱼皮: 15
+      珍珠: 3
+      银锭: 1
+  防化服:
+    category: crafted
+    building: 服装作坊
+    slot: null
+    unlockLevel: 11
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      阻燃剂: 1
+      布匹: 50
+      鱼皮: 5
 
-  # 日用品厂
+  # 日用品厂 (12)
   日用品:
     category: crafted
     building: 日用品厂
     slot: 0
+    unlockLevel: 1
     durationSeconds: 1200
     stockCap: 50
     ingredients:
@@ -327,6 +604,7 @@ items:
     category: crafted
     building: 日用品厂
     slot: 1
+    unlockLevel: 2
     durationSeconds: 2400
     stockCap: 50
     ingredients:
@@ -336,17 +614,115 @@ items:
     category: crafted
     building: 日用品厂
     slot: 2
+    unlockLevel: 3
     durationSeconds: 3600
     stockCap: 50
     ingredients:
       粗纸: 1
       塑料: 50
+  马克杯:
+    category: crafted
+    building: 日用品厂
+    slot: null
+    unlockLevel: 4
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      黏土: 2
+  煎锅:
+    category: crafted
+    building: 日用品厂
+    slot: null
+    unlockLevel: 5
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      黏土: 2
+      废金属: 150
+      木材: 150
+  清洁刷:
+    category: crafted
+    building: 日用品厂
+    slot: null
+    unlockLevel: 6
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      废金属: 250
+      玻璃: 250
+      木材: 250
+  隔热手套:
+    category: crafted
+    building: 日用品厂
+    slot: null
+    unlockLevel: 7
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      隔热棉: 1
+      塑料: 250
+  消毒液:
+    category: crafted
+    building: 日用品厂
+    slot: null
+    unlockLevel: 8
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      氧气瓶: 1
+      淡水: 2
+      塑料: 50
+  电路板:
+    category: crafted
+    building: 日用品厂
+    slot: null
+    unlockLevel: 9
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      酸液: 1
+      铜锭: 1
+      塑料: 300
+  可可香氛:
+    category: crafted
+    building: 日用品厂
+    slot: null
+    unlockLevel: 10
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      可可豆: 4
+      酒精: 4
+      鱼油: 20
+  灭火器:
+    category: crafted
+    building: 日用品厂
+    slot: null
+    unlockLevel: 11
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      阻燃剂: 1
+      轻质钢: 1
+      排水管: 1
+  橡胶手套:
+    category: crafted
+    building: 日用品厂
+    slot: null
+    unlockLevel: 12
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      橡胶: 5
+      鱼皮: 5
+      阻燃剂: 1
 
-  # 海水提取厂
+  # 海水提取厂 (10)
   淡水:
     category: crafted
     building: 海水提取厂
     slot: 0
+    unlockLevel: 1
     durationSeconds: 90
     stockCap: 50
     ingredients:
@@ -356,6 +732,7 @@ items:
     category: crafted
     building: 海水提取厂
     slot: 1
+    unlockLevel: 2
     durationSeconds: 780
     stockCap: 50
     ingredients:
@@ -366,17 +743,95 @@ items:
     category: crafted
     building: 海水提取厂
     slot: 2
+    unlockLevel: 3
     durationSeconds: 1800
     stockCap: 50
     ingredients:
       海藻: 60
       玻璃: 60
+  食盐:
+    category: crafted
+    building: 海水提取厂
+    slot: null
+    unlockLevel: 4
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      木材: 100
+      碎布: 80
+      玻璃: 80
+  珍珠:
+    category: crafted
+    building: 海水提取厂
+    slot: null
+    unlockLevel: 5
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      鱼: 300
+      碎布: 300
+  氧气瓶:
+    category: crafted
+    building: 海水提取厂
+    slot: null
+    unlockLevel: 6
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      粗铁: 6
+      电线: 1
+      木材: 300
+  酸液:
+    category: crafted
+    building: 海水提取厂
+    slot: null
+    unlockLevel: 7
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      电线: 3
+      玻璃: 300
+      碎布: 400
+  轻金属:
+    category: crafted
+    building: 海水提取厂
+    slot: null
+    unlockLevel: 8
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      电线: 6
+      废金属: 400
+      木材: 500
+  海藻霉菌:
+    category: crafted
+    building: 海水提取厂
+    slot: null
+    unlockLevel: 9
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      海藻: 900
+      鱼油: 4
+      玻璃: 600
+  溴素:
+    category: crafted
+    building: 海水提取厂
+    slot: null
+    unlockLevel: 10
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      阻燃剂: 1
+      玻璃: 150
+      淡水: 15
 
-  # 农作物厨房
+  # 农作物厨房 (12)
   酒精:
     category: crafted
     building: 农作物厨房
     slot: 0
+    unlockLevel: 1
     durationSeconds: 3600
     stockCap: 50
     ingredients:
@@ -387,16 +842,127 @@ items:
     category: crafted
     building: 农作物厨房
     slot: 1
+    unlockLevel: 2
     durationSeconds: 5400
     stockCap: 50
     ingredients:
       小麦: 5
+  爆米花:
+    category: crafted
+    building: 农作物厨房
+    slot: null
+    unlockLevel: 3
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      玉米: 3
+      粗纸: 2
+  仰望星空:
+    category: crafted
+    building: 农作物厨房
+    slot: null
+    unlockLevel: 4
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      土豆: 5
+      烤鱼: 10
+      鱼油: 1
+  鱼胶汤:
+    category: crafted
+    building: 农作物厨房
+    slot: null
+    unlockLevel: 5
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      番茄: 2
+      鱼胶: 1
+      淡水: 2
+  蔬菜鸡尾酒:
+    category: crafted
+    building: 农作物厨房
+    slot: null
+    unlockLevel: 6
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      番茄: 3
+      胡萝卜: 3
+      酒精: 3
+  什锦菜:
+    category: crafted
+    building: 农作物厨房
+    slot: null
+    unlockLevel: 7
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      胡萝卜: 5
+      玉米: 5
+      卷心菜: 3
+  豆浆:
+    category: crafted
+    building: 农作物厨房
+    slot: null
+    unlockLevel: 8
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      大豆: 4
+      淡水: 5
+      日用品: 10
+  火鸡面:
+    category: crafted
+    building: 农作物厨房
+    slot: null
+    unlockLevel: 9
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      小麦: 5
+      辣椒: 3
+      鱼露: 1
+  鱼香茄子煲:
+    category: crafted
+    building: 农作物厨房
+    slot: null
+    unlockLevel: 10
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      茄子: 4
+      花菜: 4
+      鱼露: 2
+  能量棒:
+    category: crafted
+    building: 农作物厨房
+    slot: null
+    unlockLevel: 11
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      可可豆: 8
+      大豆: 8
+      小麦: 8
+  罗宋汤:
+    category: crafted
+    building: 农作物厨房
+    slot: null
+    unlockLevel: 12
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      胡萝卜: 10
+      花菜: 10
+      番茄: 10
 
-  # 切鱼厂
+  # 切鱼厂 (11)
   生鱼片:
     category: crafted
     building: 切鱼厂
     slot: 0
+    unlockLevel: 1
     durationSeconds: 90
     stockCap: 50
     ingredients:
@@ -405,6 +971,7 @@ items:
     category: crafted
     building: 切鱼厂
     slot: 1
+    unlockLevel: 2
     durationSeconds: 300
     stockCap: 50
     ingredients:
@@ -413,6 +980,7 @@ items:
     category: crafted
     building: 切鱼厂
     slot: 2
+    unlockLevel: 3
     durationSeconds: 1380
     stockCap: 50
     ingredients:
@@ -422,17 +990,94 @@ items:
     category: crafted
     building: 切鱼厂
     slot: 3
+    unlockLevel: 4
     durationSeconds: 2700
     stockCap: 50
     ingredients:
       鱼: 120
       碎布: 80
+  鱼骨:
+    category: crafted
+    building: 切鱼厂
+    slot: null
+    unlockLevel: 5
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      鱼: 250
+      废金属: 200
+  鱼胶:
+    category: crafted
+    building: 切鱼厂
+    slot: null
+    unlockLevel: 6
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      鱼: 300
+      木材: 180
+      碎布: 180
+  鱼籽:
+    category: crafted
+    building: 切鱼厂
+    slot: null
+    unlockLevel: 7
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      鱼: 400
+      碎布: 250
+      塑料: 250
+  鱼露:
+    category: crafted
+    building: 切鱼厂
+    slot: null
+    unlockLevel: 8
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      鱼: 500
+      玻璃: 500
+      海藻: 500
+  鱼蛋白:
+    category: crafted
+    building: 切鱼厂
+    slot: null
+    unlockLevel: 9
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      鱼: 1000
+      木材: 800
+      碎布: 800
+  鱼丸:
+    category: crafted
+    building: 切鱼厂
+    slot: null
+    unlockLevel: 10
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      鱼: 900
+      食盐: 5
+  鲱鱼罐头:
+    category: crafted
+    building: 切鱼厂
+    slot: null
+    unlockLevel: 11
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      鱼: 500
+      海藻霉菌: 1
+      废金属: 400
 
-  # 家具作坊
+  # 家具作坊 (12)
   吊床:
     category: crafted
     building: 家具作坊
     slot: 0
+    unlockLevel: 1
     durationSeconds: 2700
     stockCap: 50
     ingredients:
@@ -443,17 +1088,126 @@ items:
     category: crafted
     building: 家具作坊
     slot: 1
+    unlockLevel: 2
     durationSeconds: 3600
     stockCap: 50
     ingredients:
       木板: 2
       布匹: 2
+  桌子:
+    category: crafted
+    building: 家具作坊
+    slot: null
+    unlockLevel: 3
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      木板: 2
+      鱼油: 2
+  橱柜:
+    category: crafted
+    building: 家具作坊
+    slot: null
+    unlockLevel: 4
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      木板: 1
+      螺丝: 1
+      鱼油: 1
+  吊灯:
+    category: crafted
+    building: 家具作坊
+    slot: null
+    unlockLevel: 5
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      电线: 1
+      木板: 1
+      玻璃: 200
+  烤箱:
+    category: crafted
+    building: 家具作坊
+    slot: null
+    unlockLevel: 6
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      粗铁: 2
+      隔热棉: 1
+  沙发:
+    category: crafted
+    building: 家具作坊
+    slot: null
+    unlockLevel: 7
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      螺丝: 1
+      布匹: 1
+      隔热棉: 1
+  壁挂闹钟:
+    category: crafted
+    building: 家具作坊
+    slot: null
+    unlockLevel: 8
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      木板: 1
+      银锭: 1
+      胶水: 1
+  风扇:
+    category: crafted
+    building: 家具作坊
+    slot: null
+    unlockLevel: 9
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      电机: 1
+      电线: 1
+      塑料: 400
+  收音机:
+    category: crafted
+    building: 家具作坊
+    slot: null
+    unlockLevel: 10
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      电路板: 1
+      电线: 4
+      塑料: 500
+  制冰机:
+    category: crafted
+    building: 家具作坊
+    slot: null
+    unlockLevel: 11
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      橡胶: 3
+      电机: 1
+      电路板: 1
+  马桶:
+    category: crafted
+    building: 家具作坊
+    slot: null
+    unlockLevel: 12
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      黏土: 5
+      橡胶圈: 1
 
-  # 材料厂
+  # 材料厂 (11)
   布匹:
     category: crafted
     building: 材料厂
     slot: 0
+    unlockLevel: 1
     durationSeconds: 300
     stockCap: 50
     ingredients:
@@ -462,6 +1216,7 @@ items:
     category: crafted
     building: 材料厂
     slot: 1
+    unlockLevel: 2
     durationSeconds: 1080
     stockCap: 50
     ingredients:
@@ -471,6 +1226,7 @@ items:
     category: crafted
     building: 材料厂
     slot: 2
+    unlockLevel: 3
     durationSeconds: 1500
     stockCap: 50
     ingredients:
@@ -481,37 +1237,330 @@ items:
     category: crafted
     building: 材料厂
     slot: 3
+    unlockLevel: 4
     durationSeconds: 2700
     stockCap: 50
     ingredients:
       黏土: 2
+  螺丝:
+    category: crafted
+    building: 材料厂
+    slot: null
+    unlockLevel: 5
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      粗铁: 5
+  隔热棉:
+    category: crafted
+    building: 材料厂
+    slot: null
+    unlockLevel: 6
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      碎布: 200
+      塑料: 200
+      木材: 200
+  胶水:
+    category: crafted
+    building: 材料厂
+    slot: null
+    unlockLevel: 7
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      鱼胶: 1
+      塑料: 100
+      玻璃: 100
+  防水漆:
+    category: crafted
+    building: 材料厂
+    slot: null
+    unlockLevel: 8
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      鱼油: 4
+      塑料: 200
+      废金属: 200
+  颜料:
+    category: crafted
+    building: 材料厂
+    slot: null
+    unlockLevel: 9
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      废金属: 400
+      海藻: 400
+      碎布: 400
+  阻燃剂:
+    category: crafted
+    building: 材料厂
+    slot: null
+    unlockLevel: 10
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      电线: 6
+      木材: 500
+      海藻: 500
+  橡胶圈:
+    category: crafted
+    building: 材料厂
+    slot: null
+    unlockLevel: 11
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      橡胶: 6
+      酸液: 1
+      塑料: 600
 
-  # 药品厂
+  # 药品厂 (10)
   鱼油胶囊:
     category: crafted
     building: 药品厂
     slot: 0
+    unlockLevel: 1
     durationSeconds: 5400
     stockCap: 50
     ingredients:
       鱼油: 2
+  急救包:
+    category: crafted
+    building: 药品厂
+    slot: null
+    unlockLevel: 2
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      酒精: 1
+      布匹: 5
+      粗纸: 1
+  钙片:
+    category: crafted
+    building: 药品厂
+    slot: null
+    unlockLevel: 3
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      鱼骨: 1
+      海藻泥: 2
+  维生素补剂:
+    category: crafted
+    building: 药品厂
+    slot: null
+    unlockLevel: 4
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      番茄: 2
+      胡萝卜: 2
+      海藻泥: 6
+  藻泥胶原面膜:
+    category: crafted
+    building: 药品厂
+    slot: null
+    unlockLevel: 5
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      鱼胶: 1
+      粗纸: 1
+      海藻泥: 3
+  吸氧机:
+    category: crafted
+    building: 药品厂
+    slot: null
+    unlockLevel: 6
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      氧气瓶: 1
+      塑料: 200
+      玻璃: 200
+  防狼喷雾:
+    category: crafted
+    building: 药品厂
+    slot: null
+    unlockLevel: 7
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      辣椒: 3
+      酸液: 1
+      玻璃: 300
+  抗凝血剂:
+    category: crafted
+    building: 药品厂
+    slot: null
+    unlockLevel: 8
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      鱼蛋白: 1
+      海藻: 500
+      玻璃: 500
+  抗生素:
+    category: crafted
+    building: 药品厂
+    slot: null
+    unlockLevel: 9
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      海藻霉菌: 1
+      鱼蛋白: 1
+      玻璃: 400
+  消炎药:
+    category: crafted
+    building: 药品厂
+    slot: null
+    unlockLevel: 10
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      可可豆: 5
+      海藻霉菌: 1
+      海藻泥: 10
 
-  # 玩具厂
+  # 玩具厂 (12)
   漂流瓶:
     category: crafted
     building: 玩具厂
     slot: 0
+    unlockLevel: 1
     durationSeconds: 3600
     stockCap: 50
     ingredients:
       粗纸: 1
       玻璃: 20
+  鱼皮风筝:
+    category: crafted
+    building: 玩具厂
+    slot: null
+    unlockLevel: 2
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      鱼皮: 1
+      鱼肠线: 1
+      粗纸: 1
+  冲浪板:
+    category: crafted
+    building: 玩具厂
+    slot: null
+    unlockLevel: 3
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      塑料: 120
+      长绳: 3
+      布匹: 3
+  鱼骨象棋:
+    category: crafted
+    building: 玩具厂
+    slot: null
+    unlockLevel: 4
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      鱼骨: 1
+      木板: 1
+  彩陶黏土:
+    category: crafted
+    building: 玩具厂
+    slot: null
+    unlockLevel: 5
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      黏土: 3
+      海藻: 180
+  鱼皮筏:
+    category: crafted
+    building: 玩具厂
+    slot: null
+    unlockLevel: 6
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      鱼皮: 1
+      鱼肠线: 1
+      胶水: 1
+  海洋球:
+    category: crafted
+    building: 玩具厂
+    slot: null
+    unlockLevel: 7
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      塑料: 200
+      胶水: 1
+  牵线木偶:
+    category: crafted
+    building: 玩具厂
+    slot: null
+    unlockLevel: 8
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      黏土: 4
+      木材: 300
+      鱼肠线: 6
+  水族箱:
+    category: crafted
+    building: 玩具厂
+    slot: null
+    unlockLevel: 9
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      彩玻璃: 1
+      氧气瓶: 1
+      防水漆: 1
+  遥控船:
+    category: crafted
+    building: 玩具厂
+    slot: null
+    unlockLevel: 10
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      电机: 1
+      电路板: 1
+      防水漆: 1
+  鱼叉枪:
+    category: crafted
+    building: 玩具厂
+    slot: null
+    unlockLevel: 11
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      轻质钢: 1
+      电线: 3
+  水下信号弹:
+    category: crafted
+    building: 玩具厂
+    slot: null
+    unlockLevel: 12
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      轻金属: 1
+      黏土: 10
 
-  # 建材厂
+  # 建材厂 (9)
   木板:
     category: crafted
     building: 建材厂
     slot: 0
+    unlockLevel: 1
     durationSeconds: 780
     stockCap: 50
     ingredients:
@@ -522,46 +1571,225 @@ items:
     category: crafted
     building: 建材厂
     slot: 1
+    unlockLevel: 2
     durationSeconds: 1800
     stockCap: 50
     ingredients:
       粗纸: 1
       塑料: 30
+  电线:
+    category: crafted
+    building: 建材厂
+    slot: null
+    unlockLevel: 3
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      铜锭: 1
+      塑料: 80
+  防风门窗:
+    category: crafted
+    building: 建材厂
+    slot: null
+    unlockLevel: 4
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      粗铁: 4
+      玻璃: 150
+  彩玻璃:
+    category: crafted
+    building: 建材厂
+    slot: null
+    unlockLevel: 5
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      玻璃: 300
+      废金属: 200
+      塑料: 200
+  瓷砖:
+    category: crafted
+    building: 建材厂
+    slot: null
+    unlockLevel: 6
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      黏土: 4
+      海藻: 250
+      玻璃: 250
+  排水管:
+    category: crafted
+    building: 建材厂
+    slot: null
+    unlockLevel: 7
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      防水漆: 1
+      塑料: 400
+      碎布: 400
+  防水地板:
+    category: crafted
+    building: 建材厂
+    slot: null
+    unlockLevel: 8
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      橡胶: 3
+      木板: 20
+      防水漆: 3
+  琉璃瓦:
+    category: crafted
+    building: 建材厂
+    slot: null
+    unlockLevel: 9
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      颜料: 2
+      彩陶黏土: 3
+      玻璃: 100
+
+  # ==================== 饰品厂：9 种饰品 ====================
+  珍珠手环:
+    category: crafted
+    building: 饰品厂
+    slot: null
+    unlockLevel: 1
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      珍珠: 1
+      铜锭: 1
+      塑料: 100
+  鱼骨挂坠:
+    category: crafted
+    building: 饰品厂
+    slot: null
+    unlockLevel: 2
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      鱼骨: 1
+      胶水: 1
+  水晶戒指:
+    category: crafted
+    building: 饰品厂
+    slot: null
+    unlockLevel: 3
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      玻璃: 200
+      银锭: 1
+  珍珠项链:
+    category: crafted
+    building: 饰品厂
+    slot: null
+    unlockLevel: 4
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      珍珠: 1
+      银锭: 1
+  骨银怀表:
+    category: crafted
+    building: 饰品厂
+    slot: null
+    unlockLevel: 5
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      银锭: 1
+      金锭: 1
+      鱼骨: 1
+  金鱼耳环:
+    category: crafted
+    building: 饰品厂
+    slot: null
+    unlockLevel: 6
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      金锭: 1
+      珍珠: 1
+      胶水: 1
+  珍珠胸针:
+    category: crafted
+    building: 饰品厂
+    slot: null
+    unlockLevel: 7
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      珍珠: 4
+      金锭: 2
+      银锭: 2
+  金银挂坠:
+    category: crafted
+    building: 饰品厂
+    slot: null
+    unlockLevel: 8
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      金锭: 3
+      银锭: 3
+  珊瑚手串:
+    category: crafted
+    building: 饰品厂
+    slot: null
+    unlockLevel: 9
+    durationSeconds: null
+    stockCap: 50
+    ingredients:
+      鱼: 800
+      橡胶: 2
+      颜料: 2
 
   # ==================== 兵工厂：6 种军工品 ====================
   耐火砖:
     category: crafted
     building: 兵工厂
     slot: 0
+    unlockLevel: 1
     durationSeconds: 1800
     stockCap: 50
   高温合金:
     category: crafted
     building: 兵工厂
     slot: 1
+    unlockLevel: 1
     durationSeconds: 1800
     stockCap: 50
   炮弹:
     category: crafted
     building: 兵工厂
     slot: 2
+    unlockLevel: 1
     durationSeconds: 1800
     stockCap: 50
   压电陶瓷:
     category: crafted
     building: 兵工厂
     slot: 3
+    unlockLevel: 1
     durationSeconds: 1800
     stockCap: 50
   碳纤维:
     category: crafted
     building: 兵工厂
     slot: 4
+    unlockLevel: 1
     durationSeconds: 1800
     stockCap: 50
   液态金属:
     category: crafted
     building: 兵工厂
     slot: 5
+    unlockLevel: 1
     durationSeconds: 1800
     stockCap: 50
