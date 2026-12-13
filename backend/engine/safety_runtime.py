@@ -192,6 +192,7 @@ class SafetyRuntime:
 
         self.disconnect_attempts: int = 0
         self.kickoff_attempts: int = 0
+        self.last_clean_hud_frame: CapturedFrame | None = None
 
         self.hud_gate = HudGate(
             ports,
@@ -948,6 +949,7 @@ class SafetyRuntime:
             )
             if gate_res.passed:
                 self._requires_clean_hud_restart = False
+                self.last_clean_hud_frame = gate_res.last_frame
                 # 重连/门禁成功后立即清零断线与顶号连续重试计数
                 self.disconnect_attempts = 0
                 self.kickoff_attempts = 0

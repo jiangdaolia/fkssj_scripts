@@ -157,6 +157,8 @@ VERIFIED_MODAL_SHADOW_ALLOWLIST: dict[str, frozenset[str]] = {
     "trade_close_x": frozenset({"right_shop_and_packs_col"}),
     "hangup_close_x": frozenset({"right_shop_and_packs_col"}),
     "modal_close_x": frozenset({"right_shop_and_packs_col"}),
+    "factory_claimable": frozenset({"right_shop_and_packs_col"}),
+    "factory_next_arrow": frozenset({"right_shop_and_packs_col"}),
     "hud_return_to_base": frozenset({"resident_active_refresh"}),
     "cross_day_no_popup_checkbox": frozenset({"factory_auto_produce_vip"}),
 }
