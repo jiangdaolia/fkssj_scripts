@@ -10,8 +10,10 @@ from typing import Any, AsyncIterator, Callable, Mapping
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse, Response
 
+from backend.catalog.provider import CatalogProvider
 from backend.engine.lifecycle import LocalMockEngine, recover_accounts_on_startup
 from backend.engine.protocol import EngineSink, ExecutionEngine, PlaceholderExecutionEngine
+from backend.routes.desired_config import router as desired_config_router
 from backend.routes.game_accounts import router as game_accounts_router
 from backend.routes.redeem_codes import router as redeem_codes_router
 from backend.routes.runtime_state import router as runtime_state_router
@@ -44,6 +46,10 @@ def create_app(
     assets = load_static_asset_bundle(resolved_assets_dir)
     store = StateStore(resolved_db_path)
     sink = EngineSink(store)
+    catalog = CatalogProvider(
+        assets.seed_catalog,
+        overrides_path=resolved_db_path.parent / "options-overrides.json",
+    )
     resolved_engines: dict[str, ExecutionEngine] = {
         "mock": LocalMockEngine(sink, clock=clock),
         "wechat_vision": PlaceholderExecutionEngine("unimplemented"),
@@ -64,6 +70,7 @@ def create_app(
     application.state.assets = assets
     application.state.store = store
     application.state.sink = sink
+    application.state.catalog = catalog
     application.state.engines = resolved_engines
     application.state.frontend_dist_dir = resolved_dist_dir
 
@@ -82,6 +89,7 @@ def create_app(
         }
 
     application.include_router(game_accounts_router)
+    application.include_router(desired_config_router)
     application.include_router(runtime_state_router)
     application.include_router(redeem_codes_router)
 
