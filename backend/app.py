@@ -20,7 +20,10 @@ from backend.routes.config_share import router as config_share_router
 from backend.routes.desired_config import router as desired_config_router
 from backend.routes.game_accounts import router as game_accounts_router
 from backend.routes.redeem_codes import router as redeem_codes_router
-from backend.routes.runtime_state import router as runtime_state_router
+from backend.routes.runtime_state import (
+    artifacts_router as runtime_artifacts_router,
+    router as runtime_state_router,
+)
 from backend.routes.world_map import router as world_map_router
 from backend.schema.assets import DEFAULT_ASSETS_DIR, load_static_asset_bundle
 from backend.store.database import StateStore
@@ -35,6 +38,7 @@ def create_app(
     db_path: Path | None = None,
     assets_dir: Path | None = None,
     frontend_dist_dir: Path | None = None,
+    runtime_artifacts_dir: Path | None = None,
     engines: Mapping[str, ExecutionEngine] | None = None,
     clock: Callable[[], int] | None = None,
     mock_seed: int = 20260420,
@@ -116,6 +120,11 @@ def create_app(
     application.state.engines = resolved_engines
     application.state.frontend_dist_dir = resolved_dist_dir
     application.state.world_maps_dir = resolved_db_path.parent / "world-maps"
+    application.state.runtime_artifacts_dir = (
+        Path(runtime_artifacts_dir)
+        if runtime_artifacts_dir is not None
+        else resolved_db_path.parent / "runtime-artifacts"
+    )
 
     @application.get("/api/health")
     async def get_health() -> dict[str, Any]:
@@ -136,6 +145,7 @@ def create_app(
     application.include_router(catalog_overrides_router)
     application.include_router(config_share_router)
     application.include_router(runtime_state_router)
+    application.include_router(runtime_artifacts_router)
     application.include_router(redeem_codes_router)
     application.include_router(world_map_router)
 

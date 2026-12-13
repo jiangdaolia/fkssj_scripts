@@ -14,10 +14,37 @@ from zoneinfo import ZoneInfo
 from backend.engine.card_prefs import sanitize_card_preferences
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+ACTIVE_RUN_STATUSES = frozenset({"running", "cooling", "yielding", "paused", "resting"})
 VALID_REDEEM_LEDGER_STATUSES = frozenset(
     {"pending", "redeemed", "skipped_expired", "skipped_claimed", "failed"}
 )
 _UNSET: Any = object()
+
+_CONFLICT_STATUS_LABELS: dict[str, str] = {
+    "running": "巡检运行中",
+    "cooling": "轮间冷却中",
+    "yielding": "人工退让中",
+    "paused": "手动暂停中",
+    "resting": "托管休息中",
+    "starting": "启动同步中",
+}
+
+
+class EngineWindowConflictError(RuntimeError):
+    """单机单微信窗口并发互斥冲突异常（供启动路由映射为 HTTP 409 Conflict）。"""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        conflicting_account_id: int,
+        conflicting_nickname: str,
+        conflicting_status: str,
+    ) -> None:
+        super().__init__(message)
+        self.conflicting_account_id = conflicting_account_id
+        self.conflicting_nickname = conflicting_nickname
+        self.conflicting_status = conflicting_status
 
 SCHEMA_DDL = """
 CREATE TABLE IF NOT EXISTS game_accounts (
@@ -351,7 +378,7 @@ class StateStore:
             return False, "starting", "starting"
 
         if is_online:
-            runtime_status = "resting" if raw_status == "resting" else "running"
+            runtime_status = raw_status if raw_status in ACTIVE_RUN_STATUSES else "running"
             return True, runtime_status, runtime_status
 
         if raw_status is None or raw_status in ("stopped", "starting"):
@@ -1000,15 +1027,67 @@ class StateStore:
         return True
 
     def begin_account_start(self, account_id: int) -> dict[str, Any] | None:
-        """两阶段启动第一阶段：原子持久化 is_started=1 与 starting 过渡同步态并准备绑定新 epoch。"""
+        """两阶段启动第一阶段：原子校验单微信窗口互斥并持久化 is_started=1 与 starting 过渡同步态。"""
         now_ms = self._now_ms()
         with self.transaction() as conn:
             row = conn.execute(
-                "SELECT id, active_epoch, retired_epochs_json FROM game_accounts WHERE id = ?;",
+                """
+                SELECT id, active_epoch, retired_epochs_json, engine_binding_json
+                FROM game_accounts
+                WHERE id = ?;
+                """,
                 (account_id,),
             ).fetchone()
             if row is None:
                 return None
+
+            try:
+                target_binding = json.loads(row["engine_binding_json"] or "{}")
+            except Exception:
+                target_binding = {}
+            target_engine_type = str(target_binding.get("engineType", "mock"))
+
+            if target_engine_type == "wechat_vision":
+                active_others = conn.execute(
+                    """
+                    SELECT
+                        a.id,
+                        a.nickname,
+                        a.sync_state,
+                        a.engine_binding_json,
+                        s.online AS snap_online,
+                        s.run_status AS snap_run_status
+                    FROM game_accounts a
+                    LEFT JOIN runtime_snapshots s ON s.account_id = a.id
+                    WHERE a.id != ? AND a.is_started = 1;
+                    """,
+                    (account_id,),
+                ).fetchall()
+                for other in active_others:
+                    try:
+                        other_binding = json.loads(other["engine_binding_json"] or "{}")
+                    except Exception:
+                        other_binding = {}
+                    if str(other_binding.get("engineType", "mock")) != "wechat_vision":
+                        continue
+                    _, other_status, _ = self._derive_runtime_statuses(
+                        is_started=True,
+                        sync_state=str(other["sync_state"] or "idle"),
+                        snap_online=other["snap_online"],
+                        snap_status=other["snap_run_status"],
+                    )
+                    if other_status == "error":
+                        continue
+                    other_id = int(other["id"])
+                    other_name = str(other["nickname"])
+                    status_label = _CONFLICT_STATUS_LABELS.get(other_status, other_status)
+                    raise EngineWindowConflictError(
+                        f"单机单微信窗口互斥：真实视觉引擎当前已被角色「{other_name}」(#{other_id}，状态：{status_label})占用，请先停止该角色后再启动。",
+                        conflicting_account_id=other_id,
+                        conflicting_nickname=other_name,
+                        conflicting_status=other_status,
+                    )
+
             prev_ep = str(row["active_epoch"] or "ep-0")
             next_retired = self._append_retired_epoch(row["retired_epochs_json"], prev_ep)
             conn.execute(
@@ -1041,7 +1120,7 @@ class StateStore:
                 (account_id,),
             ).fetchone()
             if snap is not None and (
-                bool(snap["online"]) or str(snap["run_status"]) in ("running", "resting")
+                bool(snap["online"]) or str(snap["run_status"]) in ACTIVE_RUN_STATUSES
             ):
                 conn.execute(
                     "UPDATE game_accounts SET sync_state = 'idle' WHERE id = ? AND sync_state = 'starting';",
@@ -1260,7 +1339,7 @@ class StateStore:
                 conn, account_id, epoch, allow_bind=True
             ):
                 return 0
-            if online or run_status in ("running", "resting"):
+            if online or run_status in ACTIVE_RUN_STATUSES:
                 conn.execute(
                     "UPDATE game_accounts SET sync_state = 'idle' WHERE id = ? AND sync_state IN ('starting', 'error');",
                     (account_id,),
@@ -1469,6 +1548,140 @@ class StateStore:
                 (account_id,),
             )
             return next_rev
+
+    def trip_circuit_breaker(
+        self,
+        account_id: int,
+        epoch: str,
+        reason: str,
+        snapshot_path: str | None = None,
+        fault_code: str = "",
+        stage: str = "",
+        *,
+        module: str = "登录与连接",
+        title: str = "触发安全熔断，已保护性停机",
+        ts: int | None = None,
+    ) -> dict[str, Any] | None:
+        """原子安全熔断：单事务复位 is_started=0、置 run_status='error'、完整保留停机前最后快照与模块数据、
+        清理活动排产投影并追加携带 errorReason 与 meta.snapshotPath 的 error 级别聚合事件。"""
+        now_ms = int(ts) if ts is not None else self._now_ms()
+        clean_reason = str(reason or "触发安全熔断保护性停机").strip() or "触发安全熔断保护性停机"
+        clean_epoch = str(epoch or "").strip()
+
+        with self.transaction() as conn:
+            acc = conn.execute(
+                "SELECT id, server_name, active_epoch FROM game_accounts WHERE id = ?;",
+                (account_id,),
+            ).fetchone()
+            if acc is None:
+                return None
+
+            resolved_epoch = clean_epoch or str(acc["active_epoch"] or "ep-0")
+            if resolved_epoch == "ep-0":
+                resolved_epoch = f"err-{account_id}-{now_ms}"
+            elif clean_epoch and not self._verify_or_bind_epoch_in_tx(
+                conn, account_id, resolved_epoch, allow_bind=True
+            ):
+                return None
+
+            conn.execute(
+                """
+                UPDATE game_accounts
+                SET is_started = 0,
+                    sync_state = 'error',
+                    active_epoch = ?,
+                    epoch_awaiting_bind = 0,
+                    updated_at = ?
+                WHERE id = ?;
+                """,
+                (resolved_epoch, now_ms, account_id),
+            )
+
+            cur = conn.execute(
+                "SELECT revision FROM runtime_snapshots WHERE account_id = ?;",
+                (account_id,),
+            ).fetchone()
+            next_rev = (int(cur["revision"]) + 1) if cur is not None else 1
+            if cur is None:
+                role_card_json = json.dumps(
+                    self._default_role_card(str(acc["server_name"])), ensure_ascii=False
+                )
+                conn.execute(
+                    """
+                    INSERT INTO runtime_snapshots (
+                        account_id, epoch, revision, online, limited, stale, run_status,
+                        role_card_json, role_entities_json, modules_json, chat_state_json, updated_at
+                    ) VALUES (?, ?, ?, 0, 0, 0, 'error', ?, NULL, '{}', '{}', ?);
+                    """,
+                    (account_id, resolved_epoch, next_rev, role_card_json, now_ms),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE runtime_snapshots
+                    SET online = 0, run_status = 'error', revision = ?
+                    WHERE account_id = ?;
+                    """,
+                    (next_rev, account_id),
+                )
+
+            conn.execute(
+                "DELETE FROM scheduling_projections WHERE account_id = ?;",
+                (account_id,),
+            )
+
+            meta: dict[str, Any] = {}
+            if snapshot_path:
+                meta["snapshotPath"] = str(snapshot_path)
+            if stage:
+                meta["stage"] = str(stage)
+            if fault_code:
+                meta["faultCode"] = str(fault_code)
+
+            payload_json = json.dumps(
+                {
+                    "waitReason": "",
+                    "errorReason": clean_reason,
+                    "kv": [],
+                    "gains": [],
+                    "meta": meta,
+                },
+                ensure_ascii=False,
+            )
+            cur_evt = conn.execute(
+                """
+                INSERT INTO evt_history (
+                    event_id, account_id, epoch, ts, module, status, title, desc, payload_json
+                ) VALUES ('pending', ?, ?, ?, ?, 'error', ?, ?, ?);
+                """,
+                (
+                    account_id,
+                    resolved_epoch,
+                    now_ms,
+                    str(module or "登录与连接"),
+                    str(title or "触发安全熔断，已保护性停机"),
+                    clean_reason,
+                    payload_json,
+                ),
+            )
+            evt_seq = int(cur_evt.lastrowid)
+            conn.execute(
+                "UPDATE evt_history SET event_id = ? WHERE seq = ?;",
+                (f"evt-{evt_seq}", evt_seq),
+            )
+            max_ts_row = conn.execute(
+                "SELECT MAX(ts) AS max_ts FROM evt_history WHERE account_id = ?;",
+                (account_id,),
+            ).fetchone()
+            max_ts = int(max_ts_row["max_ts"]) if max_ts_row and max_ts_row["max_ts"] else now_ms
+            self._prune_account_events_in_tx(conn, account_id, max_ts - 72 * 3600 * 1000)
+
+        return {
+            "accountId": account_id,
+            "epoch": resolved_epoch,
+            "revision": next_rev,
+            "eventSeq": evt_seq,
+        }
 
     @staticmethod
     def _prune_account_events_in_tx(

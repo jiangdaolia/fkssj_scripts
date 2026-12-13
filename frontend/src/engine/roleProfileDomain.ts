@@ -65,9 +65,26 @@ export function isRoleActivelyRunning(role: Pick<RoleProfile, 'isStarted' | 'run
   return (
     role.isStarted ||
     role.runStatus === 'running' ||
+    role.runStatus === 'cooling' ||
+    role.runStatus === 'yielding' ||
+    role.runStatus === 'paused' ||
     role.runStatus === 'resting' ||
     role.runStatus === 'starting'
   )
+}
+
+export function canPauseRole(role: Pick<RoleProfile, 'isStarted' | 'runStatus'>): boolean {
+  return (
+    role.isStarted &&
+    (role.runStatus === 'running' ||
+      role.runStatus === 'cooling' ||
+      role.runStatus === 'yielding' ||
+      role.runStatus === 'resting')
+  )
+}
+
+export function canResumeRole(role: Pick<RoleProfile, 'isStarted' | 'runStatus'>): boolean {
+  return role.isStarted && role.runStatus === 'paused'
 }
 
 export function createDeleteGuardState(role: RoleProfile): DeleteGuardState {
@@ -156,14 +173,25 @@ export function computeMovedRoleIds(
   return ids
 }
 
+export type RoleStatusDotClass =
+  | 'running'
+  | 'cooling'
+  | 'yielding'
+  | 'paused'
+  | 'resting'
+  | 'stopped'
+  | 'syncing'
+  | 'offline'
+  | 'error'
+
 export function deriveRoleStatusPresentation(role: RoleProfile): {
-  dotClass: 'running' | 'resting' | 'stopped' | 'syncing' | 'offline'
+  dotClass: RoleStatusDotClass
   statusText: string
   statusColor: string
   engineBadgeText: string
   engineCapabilityNote: string
 } {
-  let dotClass: 'running' | 'resting' | 'stopped' | 'syncing' | 'offline' = 'stopped'
+  let dotClass: RoleStatusDotClass = 'stopped'
   let statusText = '已停止 · 离线快照保留'
   let statusColor = '#64748b'
 
@@ -176,13 +204,25 @@ export function deriveRoleStatusPresentation(role: RoleProfile): {
     statusText = '待同步 · 停止收尾中...'
     statusColor = '#0284c7'
   } else if (role.runStatus === 'error') {
-    dotClass = 'offline'
-    statusText = '异常 · 执行引擎启停失败'
+    dotClass = 'error'
+    statusText = '安全熔断 · 已保护性停机'
     statusColor = '#dc2626'
   } else if (role.runStatus === 'offline') {
     dotClass = 'offline'
     statusText = '离线 · 等待引擎重连'
     statusColor = '#dc2626'
+  } else if (role.runStatus === 'paused') {
+    dotClass = 'paused'
+    statusText = '手动暂停中'
+    statusColor = '#c2410c'
+  } else if (role.runStatus === 'yielding') {
+    dotClass = 'yielding'
+    statusText = '人工退让中'
+    statusColor = '#7c3aed'
+  } else if (role.runStatus === 'cooling') {
+    dotClass = 'cooling'
+    statusText = '轮间冷却中'
+    statusColor = '#0f766e'
   } else if (role.runStatus === 'resting') {
     dotClass = 'resting'
     statusText = '托管休息中'

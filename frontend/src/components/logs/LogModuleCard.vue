@@ -1,6 +1,10 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { formatCountdownOrFrozen } from '../../engine/logDrawerDomain'
+import {
+  deriveCardStatusTag,
+  formatCountdownOrFrozen,
+  normalizeCardAlert,
+} from '../../engine/logDrawerDomain'
 import type {
   ChatChannel,
   EvtHistoryItem,
@@ -59,6 +63,14 @@ function calcPct(current?: number, total?: number): number {
 }
 
 const overview = computed(() => props.card.layout?.overview ?? null)
+const cardStatusTag = computed(() =>
+  deriveCardStatusTag({
+    isStaticUnimplemented: props.card.isStaticUnimplemented,
+    online: props.online,
+    runStatus: props.runStatus,
+  })
+)
+const cardAlert = computed(() => normalizeCardAlert(props.card.layout?.alert ?? null))
 
 const allTables = computed<TablePayload[]>(() => {
   const out: TablePayload[] = []
@@ -147,10 +159,7 @@ function countByChannel(ch: ChatChannel): number {
           事件 {{ props.moduleEventCount }}
         </button>
 
-        <a-tag v-if="props.card.isStaticUnimplemented" color="default">尚未实现</a-tag>
-        <a-tag v-else-if="!props.online" color="warning">离线冻结</a-tag>
-        <a-tag v-else-if="props.runStatus === 'resting'" color="gold">托管休息</a-tag>
-        <a-tag v-else color="processing">在线同步</a-tag>
+        <a-tag :color="cardStatusTag.color">{{ cardStatusTag.label }}</a-tag>
       </div>
     </header>
 
@@ -164,6 +173,16 @@ function countByChannel(ch: ChatChannel): number {
     </div>
 
     <template v-else>
+      <!-- 局部降级 / 运行提示横幅 (layout.alert) -->
+      <a-alert
+        v-if="cardAlert"
+        :type="cardAlert.type"
+        :message="cardAlert.message"
+        show-icon
+        banner
+        style="margin-bottom: 8px; border-radius: 7px"
+      />
+
       <!-- 最新状态摘要行 -->
       <div v-if="props.card.latest" class="ec-latest-bar">
         <span class="ec-time">{{ formatTs(props.card.latest.ts || props.card.updatedAt) }}</span>

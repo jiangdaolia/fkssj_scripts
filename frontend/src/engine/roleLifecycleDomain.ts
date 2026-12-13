@@ -27,6 +27,14 @@ export function applyOptimisticStopTransition(role: RoleProfile): RoleProfile {
   }
 }
 
+const ACTIVE_ONLINE_SUBSTATES: ReadonlySet<RoleRunStatus> = new Set([
+  'running',
+  'cooling',
+  'yielding',
+  'paused',
+  'resting',
+])
+
 function mapRecordToRunStatus(rec: PlayerRecordItem, currentStatus: RoleRunStatus): RoleRunStatus {
   const rtStatus = rec.runtime?.status || rec.status
   if (rtStatus === 'error' || rec.status === 'error') {
@@ -39,7 +47,10 @@ function mapRecordToRunStatus(rec: PlayerRecordItem, currentStatus: RoleRunStatu
     return 'stopped'
   }
   if (rec.isOnline) {
-    return rtStatus === 'resting' ? 'resting' : 'running'
+    if (ACTIVE_ONLINE_SUBSTATES.has(rtStatus as RoleRunStatus)) {
+      return rtStatus as RoleRunStatus
+    }
+    return 'running'
   }
   if (rtStatus === 'starting' || currentStatus === 'starting' || rec.runtime?.syncing) {
     return rtStatus === 'offline' ? 'offline' : 'starting'
