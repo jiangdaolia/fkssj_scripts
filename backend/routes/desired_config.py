@@ -10,6 +10,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from backend.catalog.provider import CatalogProvider
 from backend.engine.capabilities import resolve_account_capabilities
 from backend.engine.protocol import ExecutionEngine
+from backend.engine.real_engine import RealExecutionEngine
+from backend.engine.scheduling_projector import project_scheduling_config
 from backend.schema.assets import StaticAssetBundle
 from backend.schema.normalizer import (
     ConfigValidationError,
@@ -94,6 +96,53 @@ async def get_game_account_capabilities(
         "code": 200,
         "success": True,
         "data": resolved,
+    }
+
+
+@router.get("/api/game-accounts/{account_id}/scheduling-projection")
+async def get_game_account_scheduling_projection(
+    account_id: int, request: Request
+) -> dict[str, Any]:
+    """返回单个角色当前的只读内部排产裁剪投影（绝不修改持久化期望配置）。"""
+    store = _get_store(request)
+    account = store.get_account(account_id)
+    cfg = store.get_account_config(account_id)
+    if account is None or cfg is None:
+        raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
+
+    engine_type = str(account["engineBinding"].get("engineType", "mock"))
+    engine = _get_engine(request, engine_type)
+
+    live_projection = (
+        engine.get_scheduling_projection(account_id)
+        if isinstance(engine, RealExecutionEngine)
+        else None
+    )
+    if live_projection is not None:
+        projection = live_projection
+        active_epoch = engine.get_active_epoch(account_id)
+        projection_version = engine.get_projection_version(account_id)
+    else:
+        projection = project_scheduling_config(
+            cfg["desiredConfig"],
+            capabilities=engine.get_capabilities(),
+        )
+        snap = store.get_runtime_snapshot(account_id)
+        active_epoch = str(snap["epoch"]) if snap is not None else None
+        projection_version = 0
+
+    return {
+        "code": 200,
+        "success": True,
+        "data": {
+            "accountId": account_id,
+            "engineType": engine_type,
+            "isStarted": bool(account["isStarted"]),
+            "configRevision": int(cfg["configRevision"]),
+            "epoch": active_epoch,
+            "projectionVersion": projection_version,
+            "projection": projection.to_summary_dict(),
+        },
     }
 
 

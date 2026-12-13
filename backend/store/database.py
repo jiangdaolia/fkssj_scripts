@@ -909,7 +909,7 @@ class StateStore:
         return cleaned
 
     def reset_runtime_snapshot_for_rebind(self, account_id: int, *, new_epoch: str) -> int | None:
-        """切换引擎类型时分配新 epoch 并彻底净空旧引擎残留快照（严禁 Mock 假数据泄漏到真实引擎）。"""
+        """切换引擎类型时分配新 epoch 并彻底净空旧引擎残留快照与事件流（严禁 Mock 假数据泄漏到真实引擎）。"""
         now_ms = self._now_ms()
         with self.transaction() as conn:
             acc = conn.execute(
@@ -918,6 +918,8 @@ class StateStore:
             ).fetchone()
             if acc is None:
                 return None
+            # 清理旧引擎残留事件，避免切换引擎后历史流混入 MockEngine 模拟事件
+            conn.execute("DELETE FROM evt_history WHERE account_id = ?;", (account_id,))
             cur = conn.execute(
                 "SELECT revision FROM runtime_snapshots WHERE account_id = ?;",
                 (account_id,),
