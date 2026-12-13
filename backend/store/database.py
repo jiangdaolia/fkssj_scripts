@@ -8,7 +8,7 @@ import time
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping
+from typing import Any, Callable, Iterable, Iterator, Mapping
 from zoneinfo import ZoneInfo
 
 from backend.engine.card_prefs import sanitize_card_preferences
@@ -17,6 +17,7 @@ SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 VALID_REDEEM_LEDGER_STATUSES = frozenset(
     {"pending", "redeemed", "skipped_expired", "skipped_claimed", "failed"}
 )
+_UNSET: Any = object()
 
 SCHEMA_DDL = """
 CREATE TABLE IF NOT EXISTS game_accounts (
@@ -126,6 +127,39 @@ CREATE TABLE IF NOT EXISTS scheduling_projections (
     config_revision INTEGER NOT NULL,
     projection_version INTEGER NOT NULL,
     projection_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS real_engine_daily_ledgers (
+    account_id INTEGER NOT NULL REFERENCES game_accounts(id) ON DELETE CASCADE,
+    day_key TEXT NOT NULL,
+    guild_orders_completed INTEGER NOT NULL DEFAULT 0,
+    cargo_loads_completed INTEGER NOT NULL DEFAULT 0,
+    resident_orders_completed INTEGER NOT NULL DEFAULT 0,
+    trials_exhausted_json TEXT NOT NULL DEFAULT '{}',
+    evening_tasks_claimed INTEGER NOT NULL DEFAULT 0,
+    fixed_reduction_calibrated INTEGER NOT NULL DEFAULT 0,
+    fixed_reduction_secs INTEGER NOT NULL DEFAULT 0,
+    reduction_profile_json TEXT NOT NULL DEFAULT '{}',
+    observed_instant_items_json TEXT NOT NULL DEFAULT '[]',
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (account_id, day_key)
+);
+
+CREATE TABLE IF NOT EXISTS real_engine_runtime_state (
+    account_id INTEGER PRIMARY KEY REFERENCES game_accounts(id) ON DELETE CASCADE,
+    idle_chest_last_claimed_at INTEGER,
+    idle_chest_next_due_at INTEGER,
+    training_bubble_last_claimed_at INTEGER,
+    training_bubble_next_due_at INTEGER,
+    floater_last_scanned_at INTEGER,
+    floater_next_due_at INTEGER,
+    last_cooldown_tier TEXT NOT NULL DEFAULT '',
+    next_wake_min_at INTEGER,
+    next_wake_max_at INTEGER,
+    next_wake_at INTEGER,
+    farm_plots_json TEXT NOT NULL DEFAULT '{}',
+    cooldowns_json TEXT NOT NULL DEFAULT '{}',
     updated_at INTEGER NOT NULL
 );
 """
@@ -250,6 +284,12 @@ class StateStore:
                 ),
                 "redeemLedgerEntries": int(
                     conn.execute("SELECT COUNT(*) FROM redeem_code_ledger;").fetchone()[0]
+                ),
+                "realEngineDailyLedgers": int(
+                    conn.execute("SELECT COUNT(*) FROM real_engine_daily_ledgers;").fetchone()[0]
+                ),
+                "realEngineRuntimeStates": int(
+                    conn.execute("SELECT COUNT(*) FROM real_engine_runtime_state;").fetchone()[0]
                 ),
             }
         return {
@@ -2574,6 +2614,515 @@ class StateStore:
             "projection": json.loads(row["projection_json"]),
             "updatedAt": int(row["updated_at"]),
         }
+
+    # --- Real Engine Ledger & Runtime State ---
+
+    def _resolve_shanghai_day_key(
+        self,
+        *,
+        day_key: str | None = None,
+        now_ms: int | None = None,
+    ) -> str:
+        if day_key is not None and str(day_key).strip():
+            return str(day_key).strip()
+        ts_ms = int(now_ms) if now_ms is not None else self._now_ms()
+        return datetime.fromtimestamp(ts_ms / 1000.0, tz=SHANGHAI_TZ).strftime("%Y-%m-%d")
+
+    @staticmethod
+    def _serialize_daily_ledger_row(
+        account_id: int,
+        day_key: str,
+        row: sqlite3.Row | None,
+    ) -> dict[str, Any]:
+        if row is None:
+            return {
+                "accountId": int(account_id),
+                "dayKey": day_key,
+                "exists": False,
+                "guildOrdersCompleted": 0,
+                "cargoLoadsCompleted": 0,
+                "residentOrdersCompleted": 0,
+                "trialsExhausted": {},
+                "eveningTasksClaimed": False,
+                "fixedReductionCalibrated": False,
+                "fixedReductionSecs": 0,
+                "reductionProfile": {},
+                "observedInstantItems": [],
+                "updatedAt": None,
+            }
+        try:
+            trials = json.loads(row["trials_exhausted_json"] or "{}")
+            if not isinstance(trials, dict):
+                trials = {}
+        except Exception:
+            trials = {}
+        try:
+            profile = json.loads(row["reduction_profile_json"] or "{}")
+            if not isinstance(profile, dict):
+                profile = {}
+        except Exception:
+            profile = {}
+        try:
+            instant_items = json.loads(row["observed_instant_items_json"] or "[]")
+            if not isinstance(instant_items, list):
+                instant_items = []
+        except Exception:
+            instant_items = []
+        return {
+            "accountId": int(row["account_id"]),
+            "dayKey": str(row["day_key"]),
+            "exists": True,
+            "guildOrdersCompleted": int(row["guild_orders_completed"]),
+            "cargoLoadsCompleted": int(row["cargo_loads_completed"]),
+            "residentOrdersCompleted": int(row["resident_orders_completed"]),
+            "trialsExhausted": {str(k): bool(v) for k, v in trials.items()},
+            "eveningTasksClaimed": bool(row["evening_tasks_claimed"]),
+            "fixedReductionCalibrated": bool(row["fixed_reduction_calibrated"]),
+            "fixedReductionSecs": int(row["fixed_reduction_secs"]),
+            "reductionProfile": profile,
+            "observedInstantItems": [str(item) for item in instant_items if str(item).strip()],
+            "updatedAt": int(row["updated_at"]),
+        }
+
+    def get_real_engine_daily_ledger(
+        self,
+        account_id: int,
+        *,
+        day_key: str | None = None,
+        now_ms: int | None = None,
+    ) -> dict[str, Any]:
+        resolved_day = self._resolve_shanghai_day_key(day_key=day_key, now_ms=now_ms)
+        with self.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT account_id, day_key, guild_orders_completed, cargo_loads_completed,
+                       resident_orders_completed, trials_exhausted_json, evening_tasks_claimed,
+                       fixed_reduction_calibrated, fixed_reduction_secs, reduction_profile_json,
+                       observed_instant_items_json, updated_at
+                FROM real_engine_daily_ledgers
+                WHERE account_id = ? AND day_key = ?;
+                """,
+                (int(account_id), resolved_day),
+            ).fetchone()
+        return self._serialize_daily_ledger_row(int(account_id), resolved_day, row)
+
+    def update_real_engine_daily_ledger(
+        self,
+        account_id: int,
+        *,
+        day_key: str | None = None,
+        now_ms: int | None = None,
+        guild_orders_delta: int = 0,
+        guild_orders_completed: int | None = None,
+        cargo_loads_delta: int = 0,
+        cargo_loads_completed: int | None = None,
+        resident_orders_delta: int = 0,
+        resident_orders_completed: int | None = None,
+        trials_exhausted_patch: Mapping[str, bool] | None = None,
+        evening_tasks_claimed: bool | None = None,
+        fixed_reduction_calibrated: bool | None = None,
+        fixed_reduction_secs: int | None = None,
+        reduction_profile: Mapping[str, Any] | None = None,
+        add_observed_instant_items: Iterable[str] | None = None,
+        observed_instant_items: Iterable[str] | None = None,
+    ) -> dict[str, Any]:
+        ts_ms = int(now_ms) if now_ms is not None else self._now_ms()
+        resolved_day = self._resolve_shanghai_day_key(day_key=day_key, now_ms=ts_ms)
+        aid = int(account_id)
+
+        with self.transaction() as conn:
+            existing_row = conn.execute(
+                """
+                SELECT account_id, day_key, guild_orders_completed, cargo_loads_completed,
+                       resident_orders_completed, trials_exhausted_json, evening_tasks_claimed,
+                       fixed_reduction_calibrated, fixed_reduction_secs, reduction_profile_json,
+                       observed_instant_items_json, updated_at
+                FROM real_engine_daily_ledgers
+                WHERE account_id = ? AND day_key = ?;
+                """,
+                (aid, resolved_day),
+            ).fetchone()
+            cur = self._serialize_daily_ledger_row(aid, resolved_day, existing_row)
+
+            next_guild = (
+                max(0, int(guild_orders_completed))
+                if guild_orders_completed is not None
+                else max(0, cur["guildOrdersCompleted"] + int(guild_orders_delta))
+            )
+            next_cargo = (
+                max(0, int(cargo_loads_completed))
+                if cargo_loads_completed is not None
+                else max(0, cur["cargoLoadsCompleted"] + int(cargo_loads_delta))
+            )
+            next_resident = (
+                max(0, int(resident_orders_completed))
+                if resident_orders_completed is not None
+                else max(0, cur["residentOrdersCompleted"] + int(resident_orders_delta))
+            )
+
+            next_trials = dict(cur["trialsExhausted"])
+            if trials_exhausted_patch is not None:
+                for trial_key, flag in trials_exhausted_patch.items():
+                    clean_key = str(trial_key or "").strip()
+                    if clean_key:
+                        next_trials[clean_key] = bool(flag)
+
+            next_evening = (
+                bool(evening_tasks_claimed)
+                if evening_tasks_claimed is not None
+                else bool(cur["eveningTasksClaimed"])
+            )
+            next_calibrated = (
+                bool(fixed_reduction_calibrated)
+                if fixed_reduction_calibrated is not None
+                else bool(cur["fixedReductionCalibrated"])
+            )
+            next_reduction_secs = (
+                max(0, int(fixed_reduction_secs))
+                if fixed_reduction_secs is not None
+                else int(cur["fixedReductionSecs"])
+            )
+            next_profile = (
+                dict(reduction_profile)
+                if reduction_profile is not None
+                else dict(cur["reductionProfile"])
+            )
+
+            if observed_instant_items is not None:
+                deduped: list[str] = []
+                seen: set[str] = set()
+                for item in observed_instant_items:
+                    cleaned = str(item or "").strip()
+                    if cleaned and cleaned not in seen:
+                        seen.add(cleaned)
+                        deduped.append(cleaned)
+                next_instant_items = deduped
+            else:
+                next_instant_items = list(cur["observedInstantItems"])
+                if add_observed_instant_items is not None:
+                    seen_cur = set(next_instant_items)
+                    for item in add_observed_instant_items:
+                        cleaned = str(item or "").strip()
+                        if cleaned and cleaned not in seen_cur:
+                            seen_cur.add(cleaned)
+                            next_instant_items.append(cleaned)
+
+            conn.execute(
+                """
+                INSERT INTO real_engine_daily_ledgers (
+                    account_id, day_key, guild_orders_completed, cargo_loads_completed,
+                    resident_orders_completed, trials_exhausted_json, evening_tasks_claimed,
+                    fixed_reduction_calibrated, fixed_reduction_secs, reduction_profile_json,
+                    observed_instant_items_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(account_id, day_key) DO UPDATE SET
+                    guild_orders_completed = excluded.guild_orders_completed,
+                    cargo_loads_completed = excluded.cargo_loads_completed,
+                    resident_orders_completed = excluded.resident_orders_completed,
+                    trials_exhausted_json = excluded.trials_exhausted_json,
+                    evening_tasks_claimed = excluded.evening_tasks_claimed,
+                    fixed_reduction_calibrated = excluded.fixed_reduction_calibrated,
+                    fixed_reduction_secs = excluded.fixed_reduction_secs,
+                    reduction_profile_json = excluded.reduction_profile_json,
+                    observed_instant_items_json = excluded.observed_instant_items_json,
+                    updated_at = excluded.updated_at;
+                """,
+                (
+                    aid,
+                    resolved_day,
+                    next_guild,
+                    next_cargo,
+                    next_resident,
+                    json.dumps(next_trials, ensure_ascii=False),
+                    1 if next_evening else 0,
+                    1 if next_calibrated else 0,
+                    next_reduction_secs,
+                    json.dumps(next_profile, ensure_ascii=False),
+                    json.dumps(next_instant_items, ensure_ascii=False),
+                    ts_ms,
+                ),
+            )
+            saved_row = conn.execute(
+                """
+                SELECT account_id, day_key, guild_orders_completed, cargo_loads_completed,
+                       resident_orders_completed, trials_exhausted_json, evening_tasks_claimed,
+                       fixed_reduction_calibrated, fixed_reduction_secs, reduction_profile_json,
+                       observed_instant_items_json, updated_at
+                FROM real_engine_daily_ledgers
+                WHERE account_id = ? AND day_key = ?;
+                """,
+                (aid, resolved_day),
+            ).fetchone()
+        return self._serialize_daily_ledger_row(aid, resolved_day, saved_row)
+
+    @staticmethod
+    def _normalize_farm_plots(raw: Mapping[Any, Any]) -> dict[str, dict[str, Any]]:
+        normalized: dict[str, dict[str, Any]] = {}
+        for raw_idx, entry in raw.items():
+            if not isinstance(entry, Mapping):
+                continue
+            key_str = str(raw_idx).strip()
+            if not key_str:
+                continue
+            try:
+                plot_index = int(entry.get("plotIndex", key_str))
+            except (TypeError, ValueError):
+                continue
+            crop_name = str(entry.get("crop", "") or "").strip()
+            if not crop_name:
+                continue
+            item: dict[str, Any] = {
+                "plotIndex": plot_index,
+                "crop": crop_name,
+            }
+            if entry.get("plantedAt") is not None:
+                item["plantedAt"] = int(entry["plantedAt"])
+            for extra_k, extra_v in entry.items():
+                if extra_k not in ("plotIndex", "crop", "plantedAt"):
+                    item[str(extra_k)] = extra_v
+            normalized[str(plot_index)] = item
+        return normalized
+
+    @classmethod
+    def _serialize_runtime_state_row(
+        cls,
+        account_id: int,
+        row: sqlite3.Row | None,
+    ) -> dict[str, Any]:
+        if row is None:
+            return {
+                "accountId": int(account_id),
+                "exists": False,
+                "idleChestLastClaimedAt": None,
+                "idleChestNextDueAt": None,
+                "trainingBubbleLastClaimedAt": None,
+                "trainingBubbleNextDueAt": None,
+                "floaterLastScannedAt": None,
+                "floaterNextDueAt": None,
+                "lastCooldownTier": "",
+                "nextWakeMinAt": None,
+                "nextWakeMaxAt": None,
+                "nextWakeAt": None,
+                "farmPlots": {},
+                "cooldowns": {},
+                "updatedAt": None,
+            }
+        try:
+            raw_plots = json.loads(row["farm_plots_json"] or "{}")
+            farm_plots = cls._normalize_farm_plots(raw_plots) if isinstance(raw_plots, dict) else {}
+        except Exception:
+            farm_plots = {}
+        try:
+            raw_cds = json.loads(row["cooldowns_json"] or "{}")
+            cooldowns = (
+                {str(k): int(v) for k, v in raw_cds.items() if v is not None}
+                if isinstance(raw_cds, dict)
+                else {}
+            )
+        except Exception:
+            cooldowns = {}
+        return {
+            "accountId": int(row["account_id"]),
+            "exists": True,
+            "idleChestLastClaimedAt": (
+                int(row["idle_chest_last_claimed_at"])
+                if row["idle_chest_last_claimed_at"] is not None
+                else None
+            ),
+            "idleChestNextDueAt": (
+                int(row["idle_chest_next_due_at"])
+                if row["idle_chest_next_due_at"] is not None
+                else None
+            ),
+            "trainingBubbleLastClaimedAt": (
+                int(row["training_bubble_last_claimed_at"])
+                if row["training_bubble_last_claimed_at"] is not None
+                else None
+            ),
+            "trainingBubbleNextDueAt": (
+                int(row["training_bubble_next_due_at"])
+                if row["training_bubble_next_due_at"] is not None
+                else None
+            ),
+            "floaterLastScannedAt": (
+                int(row["floater_last_scanned_at"])
+                if row["floater_last_scanned_at"] is not None
+                else None
+            ),
+            "floaterNextDueAt": (
+                int(row["floater_next_due_at"])
+                if row["floater_next_due_at"] is not None
+                else None
+            ),
+            "lastCooldownTier": str(row["last_cooldown_tier"] or ""),
+            "nextWakeMinAt": (
+                int(row["next_wake_min_at"]) if row["next_wake_min_at"] is not None else None
+            ),
+            "nextWakeMaxAt": (
+                int(row["next_wake_max_at"]) if row["next_wake_max_at"] is not None else None
+            ),
+            "nextWakeAt": (
+                int(row["next_wake_at"]) if row["next_wake_at"] is not None else None
+            ),
+            "farmPlots": farm_plots,
+            "cooldowns": cooldowns,
+            "updatedAt": int(row["updated_at"]),
+        }
+
+    def get_real_engine_runtime_state(self, account_id: int) -> dict[str, Any]:
+        aid = int(account_id)
+        with self.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT account_id, idle_chest_last_claimed_at, idle_chest_next_due_at,
+                       training_bubble_last_claimed_at, training_bubble_next_due_at,
+                       floater_last_scanned_at, floater_next_due_at, last_cooldown_tier,
+                       next_wake_min_at, next_wake_max_at, next_wake_at,
+                       farm_plots_json, cooldowns_json, updated_at
+                FROM real_engine_runtime_state
+                WHERE account_id = ?;
+                """,
+                (aid,),
+            ).fetchone()
+        return self._serialize_runtime_state_row(aid, row)
+
+    def update_real_engine_runtime_state(
+        self,
+        account_id: int,
+        *,
+        now_ms: int | None = None,
+        idle_chest_last_claimed_at: int | None = _UNSET,
+        idle_chest_next_due_at: int | None = _UNSET,
+        training_bubble_last_claimed_at: int | None = _UNSET,
+        training_bubble_next_due_at: int | None = _UNSET,
+        floater_last_scanned_at: int | None = _UNSET,
+        floater_next_due_at: int | None = _UNSET,
+        last_cooldown_tier: str | None = None,
+        next_wake_min_at: int | None = _UNSET,
+        next_wake_max_at: int | None = _UNSET,
+        next_wake_at: int | None = _UNSET,
+        farm_plots_replace: Mapping[int | str, Mapping[str, Any]] | None = None,
+        farm_plots_upsert: Mapping[int | str, Mapping[str, Any]] | None = None,
+        farm_plots_remove: Iterable[int | str] | None = None,
+        cooldowns_patch: Mapping[str, int | None] | None = None,
+    ) -> dict[str, Any]:
+        ts_ms = int(now_ms) if now_ms is not None else self._now_ms()
+        aid = int(account_id)
+
+        def _pick_ts(incoming: Any, current: int | None) -> int | None:
+            if incoming is _UNSET:
+                return current
+            return int(incoming) if incoming is not None else None
+
+        with self.transaction() as conn:
+            existing_row = conn.execute(
+                """
+                SELECT account_id, idle_chest_last_claimed_at, idle_chest_next_due_at,
+                       training_bubble_last_claimed_at, training_bubble_next_due_at,
+                       floater_last_scanned_at, floater_next_due_at, last_cooldown_tier,
+                       next_wake_min_at, next_wake_max_at, next_wake_at,
+                       farm_plots_json, cooldowns_json, updated_at
+                FROM real_engine_runtime_state
+                WHERE account_id = ?;
+                """,
+                (aid,),
+            ).fetchone()
+            cur = self._serialize_runtime_state_row(aid, existing_row)
+
+            next_idle_last = _pick_ts(idle_chest_last_claimed_at, cur["idleChestLastClaimedAt"])
+            next_idle_due = _pick_ts(idle_chest_next_due_at, cur["idleChestNextDueAt"])
+            next_train_last = _pick_ts(
+                training_bubble_last_claimed_at, cur["trainingBubbleLastClaimedAt"]
+            )
+            next_train_due = _pick_ts(
+                training_bubble_next_due_at, cur["trainingBubbleNextDueAt"]
+            )
+            next_floater_last = _pick_ts(floater_last_scanned_at, cur["floaterLastScannedAt"])
+            next_floater_due = _pick_ts(floater_next_due_at, cur["floaterNextDueAt"])
+            next_tier = (
+                str(last_cooldown_tier).strip()
+                if last_cooldown_tier is not None
+                else str(cur["lastCooldownTier"])
+            )
+            next_wake_min = _pick_ts(next_wake_min_at, cur["nextWakeMinAt"])
+            next_wake_max = _pick_ts(next_wake_max_at, cur["nextWakeMaxAt"])
+            next_wake = _pick_ts(next_wake_at, cur["nextWakeAt"])
+
+            if farm_plots_replace is not None:
+                next_plots = self._normalize_farm_plots(farm_plots_replace)
+            else:
+                next_plots = dict(cur["farmPlots"])
+                if farm_plots_remove is not None:
+                    for raw_idx in farm_plots_remove:
+                        next_plots.pop(str(raw_idx).strip(), None)
+                if farm_plots_upsert is not None:
+                    next_plots.update(self._normalize_farm_plots(farm_plots_upsert))
+
+            next_cooldowns = dict(cur["cooldowns"])
+            if cooldowns_patch is not None:
+                for cd_key, cd_val in cooldowns_patch.items():
+                    clean_cd = str(cd_key or "").strip()
+                    if not clean_cd:
+                        continue
+                    if cd_val is None:
+                        next_cooldowns.pop(clean_cd, None)
+                    else:
+                        next_cooldowns[clean_cd] = int(cd_val)
+
+            conn.execute(
+                """
+                INSERT INTO real_engine_runtime_state (
+                    account_id, idle_chest_last_claimed_at, idle_chest_next_due_at,
+                    training_bubble_last_claimed_at, training_bubble_next_due_at,
+                    floater_last_scanned_at, floater_next_due_at, last_cooldown_tier,
+                    next_wake_min_at, next_wake_max_at, next_wake_at,
+                    farm_plots_json, cooldowns_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(account_id) DO UPDATE SET
+                    idle_chest_last_claimed_at = excluded.idle_chest_last_claimed_at,
+                    idle_chest_next_due_at = excluded.idle_chest_next_due_at,
+                    training_bubble_last_claimed_at = excluded.training_bubble_last_claimed_at,
+                    training_bubble_next_due_at = excluded.training_bubble_next_due_at,
+                    floater_last_scanned_at = excluded.floater_last_scanned_at,
+                    floater_next_due_at = excluded.floater_next_due_at,
+                    last_cooldown_tier = excluded.last_cooldown_tier,
+                    next_wake_min_at = excluded.next_wake_min_at,
+                    next_wake_max_at = excluded.next_wake_max_at,
+                    next_wake_at = excluded.next_wake_at,
+                    farm_plots_json = excluded.farm_plots_json,
+                    cooldowns_json = excluded.cooldowns_json,
+                    updated_at = excluded.updated_at;
+                """,
+                (
+                    aid,
+                    next_idle_last,
+                    next_idle_due,
+                    next_train_last,
+                    next_train_due,
+                    next_floater_last,
+                    next_floater_due,
+                    next_tier,
+                    next_wake_min,
+                    next_wake_max,
+                    next_wake,
+                    json.dumps(next_plots, ensure_ascii=False),
+                    json.dumps(next_cooldowns, ensure_ascii=False),
+                    ts_ms,
+                ),
+            )
+            saved_row = conn.execute(
+                """
+                SELECT account_id, idle_chest_last_claimed_at, idle_chest_next_due_at,
+                       training_bubble_last_claimed_at, training_bubble_next_due_at,
+                       floater_last_scanned_at, floater_next_due_at, last_cooldown_tier,
+                       next_wake_min_at, next_wake_max_at, next_wake_at,
+                       farm_plots_json, cooldowns_json, updated_at
+                FROM real_engine_runtime_state
+                WHERE account_id = ?;
+                """,
+                (aid,),
+            ).fetchone()
+        return self._serialize_runtime_state_row(aid, saved_row)
 
 
 
