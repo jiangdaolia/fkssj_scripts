@@ -5,30 +5,7 @@ import type {
   ConfigRevisionDetailResponse,
   ConfigRevisionsListResponse,
 } from '../types/desiredConfig'
-
-interface ApiEnvelope<T> {
-  code: number
-  success?: boolean
-  msg?: string
-  detail?: string | Array<{ msg?: string }>
-  data: T
-}
-
-async function parseJsonOrThrow<T>(resp: Response): Promise<T> {
-  const body = (await resp.json().catch(() => ({}))) as Partial<ApiEnvelope<T>>
-  if (!resp.ok || body.success === false) {
-    let message = `HTTP ${resp.status}`
-    if (typeof body.detail === 'string') {
-      message = body.detail
-    } else if (Array.isArray(body.detail) && body.detail[0]?.msg) {
-      message = body.detail[0].msg
-    } else if (typeof body.msg === 'string') {
-      message = body.msg
-    }
-    throw new Error(message)
-  }
-  return body.data as T
-}
+import { parseJsonOrThrow } from './httpClient'
 
 const REVISION_SOURCE_LABELS: Record<string, string> = {
   init: '初始创建',

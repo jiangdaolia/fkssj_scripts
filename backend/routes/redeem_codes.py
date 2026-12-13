@@ -127,7 +127,11 @@ async def update_redeem_code(
     if updated is None:
         raise HTTPException(status_code=404, detail=f"游戏兑换码 #{code_id} 不存在")
 
-    if updated["enabled"] and updated["globalStatus"] == "active":
+    if updated["enabled"] and (
+        updated["globalStatus"] == "active"
+        or updated.get("realStatus") == "active"
+        or updated.get("mockStatus") == "active"
+    ):
         await _notify_engines_redeem_updated(request)
         refreshed = store.get_redeem_code_detail(code_id)
         if refreshed is not None:
@@ -152,7 +156,11 @@ async def retry_redeem_code_for_account(
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-    if updated["enabled"] and updated["globalStatus"] == "active":
+    if updated["enabled"] and (
+        updated["globalStatus"] == "active"
+        or updated.get("realStatus") == "active"
+        or updated.get("mockStatus") == "active"
+    ):
         await _notify_engines_redeem_updated(request)
         refreshed = store.get_redeem_code_detail(code_id)
         if refreshed is not None:

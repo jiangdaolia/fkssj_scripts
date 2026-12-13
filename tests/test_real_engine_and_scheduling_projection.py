@@ -170,12 +170,15 @@ def test_read_only_12_demand_priority_pruning_zero_ghost_reservations_and_topolo
         },
     )
 
-    # 零幽灵库存预留验证
+    # 零幽灵库存预留与 GLOSSARY 预留分账验证：
+    # 库存预留专属于高优未完结贸易订单/联盟募兵，居民订单自由库存扣减单独记入 resident_consumed_inventory
     assert "museum" not in gap_plan.reservations_by_source
     assert "guildShip" not in gap_plan.reservations_by_source
     assert "guild" not in gap_plan.reservations_by_source
+    assert "resident" not in gap_plan.reservations_by_source
     assert gap_plan.reservations_by_source["trade"] == {"海藻酒": 1}
-    assert gap_plan.reservations_by_source["resident"] == {"布匹": 5}
+    assert gap_plan.total_reserved == {"海藻酒": 1}
+    assert gap_plan.resident_consumed_inventory == {"布匹": 5}
     assert gap_plan.factory_net_gaps.get("布匹", 0) == 0
 
     # 3 级拓扑净缺口精确验证（消除在产重复拆解）
@@ -374,7 +377,9 @@ def test_guild_recruitment_daily_limit_circuit_breaker_and_aid_no_factory_decomp
     cfg_zero["guild"]["orderShortage"] = "produce"
     cfg_zero["island"]["factory"]["enabled"] = True
     cfg_zero["island"]["factory"]["produce"] = True
+    cfg_zero["island"]["factory"]["demandProduce"] = True
     cfg_zero["island"]["resident"]["enabled"] = True
+    cfg_zero["island"]["resident"]["skipProductionRequiredOrders"] = True
     proj_zero = project_scheduling_config(cfg_zero)
 
     gr_zero = proj_zero.guild_recruitment
@@ -385,7 +390,7 @@ def test_guild_recruitment_daily_limit_circuit_breaker_and_aid_no_factory_decomp
     assert gr_zero.slot_quantity_limit == 10
     assert gr_zero.decompose_shortage_to_factory is True
 
-    # 当日已完成 5 次触及熔断 -> 跳过募兵预留与拆解，库存留给低优 resident
+    # 当日已完成 5 次触及熔断 -> 跳过募兵预留与拆解，库存留给低优 resident 自由消耗（不混入预留账本）
     plan_hit_daily = compute_topological_net_gaps(
         proj_zero,
         demands_by_source={"guild": {"吊床": 3}, "resident": {"吊床": 2}},
@@ -393,8 +398,10 @@ def test_guild_recruitment_daily_limit_circuit_breaker_and_aid_no_factory_decomp
         guild_orders_completed_today=5,
     )
     assert "guild" not in plan_hit_daily.reservations_by_source
+    assert "resident" not in plan_hit_daily.reservations_by_source
+    assert plan_hit_daily.total_reserved == {}
     assert plan_hit_daily.skipped_sources["guild"] == "guild_daily_limit_reached"
-    assert plan_hit_daily.reservations_by_source["resident"] == {"吊床": 2}
+    assert plan_hit_daily.resident_consumed_inventory == {"吊床": 2}
     assert plan_hit_daily.factory_net_gaps == {}
 
     # 单槽需求量 15 > 默认单槽熔断上限 10 -> 熔断跳过募兵，不锁定库存也不拆解排产
@@ -405,9 +412,23 @@ def test_guild_recruitment_daily_limit_circuit_breaker_and_aid_no_factory_decomp
         guild_orders_completed_today=2,
     )
     assert "guild" not in plan_hit_slot.reservations_by_source
+    assert "resident" not in plan_hit_slot.reservations_by_source
     assert plan_hit_slot.skipped_sources["guild"] == "guild_slot_quantity_circuit_breaker"
-    assert plan_hit_slot.reservations_by_source["resident"] == {"吊床": 2}
+    assert plan_hit_slot.resident_consumed_inventory == {"吊床": 2}
     assert plan_hit_slot.factory_net_gaps == {}
+
+    # 无联盟推荐募兵城市且未开启非推荐城回退 -> 默认跳过募兵且不建立任何库存预留
+    plan_no_rec_city = compute_topological_net_gaps(
+        proj_zero,
+        demands_by_source={"guild": {"吊床": 3}, "resident": {"吊床": 2}},
+        inventory={"吊床": 2},
+        guild_orders_completed_today=0,
+        guild_has_recommended_city=False,
+    )
+    assert "guild" not in plan_no_rec_city.reservations_by_source
+    assert plan_no_rec_city.total_reserved == {}
+    assert plan_no_rec_city.skipped_sources["guild"] == "guild_no_recommended_city"
+    assert plan_no_rec_city.resident_consumed_inventory == {"吊床": 2}
 
     # 未触及熔断且 orderShortage == "produce" -> 正常建立预留并向下拆解工厂净缺口
     plan_produce = compute_topological_net_gaps(
@@ -421,24 +442,35 @@ def test_guild_recruitment_daily_limit_circuit_breaker_and_aid_no_factory_decomp
     assert plan_produce.factory_net_gaps["布匹"] == 2
     assert plan_produce.factory_net_gaps["长绳"] == 2
 
-    # 2. orderDailyLimit > 0 -> 按网页设定值封顶（如 8 次）
+    # 2. orderDailyLimit > 0 -> 按网页设定值封顶（如 8 次），同时单槽需求量安全上限（默认 10）依然独立生效！
     cfg_explicit = copy.deepcopy(cfg_zero)
     cfg_explicit["guild"]["orderDailyLimit"] = 8
     proj_explicit = project_scheduling_config(cfg_explicit)
     assert proj_explicit.guild_recruitment.effective_daily_limit == 8
     assert proj_explicit.guild_recruitment.using_default_circuit_breaker is False
     assert proj_explicit.guild_recruitment.daily_limit_source == "user_config"
-    assert proj_explicit.guild_recruitment.slot_quantity_limit is None
+    assert proj_explicit.guild_recruitment.slot_quantity_limit == 10
 
-    # 已完成 7 次仍可正常执行；第 8 次后封顶
+    # 已完成 7 次且单槽需求量 <= 10 时可正常执行
     plan_7 = compute_topological_net_gaps(
+        proj_explicit,
+        demands_by_source={"guild": {"布匹": 8}},
+        inventory={"布匹": 2},
+        guild_orders_completed_today=7,
+    )
+    assert plan_7.reservations_by_source["guild"] == {"布匹": 2}
+    assert plan_7.factory_net_gaps["布匹"] == 6
+
+    # 即便设置了 orderDailyLimit=8，单槽索要 12 > 10 仍被单槽安全上限独立熔断拦截
+    plan_7_over_slot = compute_topological_net_gaps(
         proj_explicit,
         demands_by_source={"guild": {"布匹": 12}},
         inventory={"布匹": 2},
         guild_orders_completed_today=7,
     )
-    assert plan_7.reservations_by_source["guild"] == {"布匹": 2}
-    assert plan_7.factory_net_gaps["布匹"] == 10
+    assert "guild" not in plan_7_over_slot.reservations_by_source
+    assert plan_7_over_slot.skipped_sources["guild"] == "guild_slot_quantity_circuit_breaker"
+    assert plan_7_over_slot.factory_net_gaps == {}
 
     plan_8 = compute_topological_net_gaps(
         proj_explicit,
@@ -468,6 +500,88 @@ def test_guild_recruitment_daily_limit_circuit_breaker_and_aid_no_factory_decomp
     assert plan_aid.factory_net_gaps == {}
     assert plan_aid.gatherable_net_gaps == {}
     assert plan_aid.skipped_sources["guild:shortage_decompose"] == "skip_unimplemented_aid"
+
+
+def test_demand_produce_and_farm_mode_gate_topological_gaps_while_preserving_high_priority_reservations() -> None:
+    """验证高优库存预留与下游生产排产解耦：关闭 factory.demandProduce 时不输出工厂净缺口，农田缺口严格受 farm.enabled 与 plantMode 门控。"""
+    cfg = _base_config()
+    cfg["island"]["cargo"] = True
+    cfg["guild"]["enabled"] = True
+    cfg["guild"]["order"] = True
+    cfg["island"]["resident"]["enabled"] = True
+    cfg["island"]["factory"]["enabled"] = True
+    cfg["island"]["factory"]["produce"] = True
+    # 关键：关闭工厂「按需优先生产」开关
+    cfg["island"]["factory"]["demandProduce"] = False
+    # 农田默认未开启
+    cfg["island"]["farm"]["enabled"] = False
+    cfg["island"]["farm"]["plantingEnabled"] = False
+
+    proj_no_demand_prod = project_scheduling_config(cfg)
+    assert proj_no_demand_prod.factory.demand_produce_enabled is False
+
+    plan_no_demand_prod = compute_topological_net_gaps(
+        proj_no_demand_prod,
+        demands_by_source={
+            "trade": {"海藻酒": 3, "小麦": 12},
+            "guild": {"吊床": 4},
+            "resident": {"吊床": 5, "布匹": 2},
+        },
+        inventory={"海藻酒": 1, "吊床": 2, "布匹": 2, "小麦": 2},
+    )
+    # 1. 高优贸易与联盟募兵库存预留照常锁定（吊床 2 件全锁给高优 guild，resident 拿不到吊床，只能用自由布匹 2）
+    assert plan_no_demand_prod.reservations_by_source == {
+        "trade": {"海藻酒": 1, "小麦": 2},
+        "guild": {"吊床": 2},
+    }
+    assert plan_no_demand_prod.total_reserved == {"海藻酒": 1, "小麦": 2, "吊床": 2}
+    assert plan_no_demand_prod.resident_consumed_inventory == {"布匹": 2}
+    # 2. 因 factory.demandProduce=False 且 farm.enabled=False，严禁输出工厂排产净缺口、前置原料拆解与农田净缺口
+    assert plan_no_demand_prod.factory_net_gaps == {}
+    assert plan_no_demand_prod.factory_gaps_by_building == {}
+    assert plan_no_demand_prod.farm_crop_gaps == {}
+    assert plan_no_demand_prod.gatherable_net_gaps == {}
+
+    # 3. 保持 factory.demandProduce=False，开启农田自动种植 (automatic) -> 仍由游戏原生自动种植托管，不输出拓扑农田缺口
+    cfg_farm_auto = copy.deepcopy(cfg)
+    cfg_farm_auto["island"]["farm"]["enabled"] = True
+    cfg_farm_auto["island"]["farm"]["plantingEnabled"] = True
+    cfg_farm_auto["island"]["farm"]["plantMode"] = "automatic"
+    plan_farm_auto = compute_topological_net_gaps(
+        project_scheduling_config(cfg_farm_auto),
+        demands_by_source={"trade": {"小麦": 12}},
+        inventory={"小麦": 2},
+    )
+    assert plan_farm_auto.farm_crop_gaps == {}
+
+    # 4. 开启农田按需种植 (demand) -> 直接订单农作物净缺口正常输出，但工厂按需关闭时仍不生成工厂缺口
+    cfg_farm_demand = copy.deepcopy(cfg_farm_auto)
+    cfg_farm_demand["island"]["farm"]["plantMode"] = "demand"
+    plan_farm_demand = compute_topological_net_gaps(
+        project_scheduling_config(cfg_farm_demand),
+        demands_by_source={"trade": {"海藻酒": 3, "小麦": 12}},
+        inventory={"小麦": 2},
+    )
+    assert plan_farm_demand.factory_net_gaps == {}
+    assert plan_farm_demand.farm_crop_gaps["小麦"].net_gap == 10
+    assert plan_farm_demand.farm_crop_gaps["小麦"].plots_needed == 2
+
+    # 5. 开启农田自定义水位种植 (custom) -> 按 cropSettings 目标水位计算农田净缺口
+    cfg_farm_custom = copy.deepcopy(cfg_farm_auto)
+    cfg_farm_custom["island"]["farm"]["plantMode"] = "custom"
+    cfg_farm_custom["island"]["farm"]["cropSettings"] = [
+        {"itemId": "玉米", "priority": 1, "stock": 25},
+        {"itemId": "大豆", "priority": 2, "stock": 0},
+    ]
+    plan_farm_custom = compute_topological_net_gaps(
+        project_scheduling_config(cfg_farm_custom),
+        demands_by_source={"trade": {"小麦": 12}},
+        inventory={"玉米": 10},
+        in_production={"玉米": 5},
+    )
+    assert "小麦" not in plan_farm_custom.farm_crop_gaps
+    assert plan_farm_custom.farm_crop_gaps["玉米"].net_gap == 10
+    assert plan_farm_custom.farm_crop_gaps["玉米"].plots_needed == 2
 
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
@@ -594,21 +708,25 @@ async def test_real_execution_engine_explicit_capabilities_cross_engine_rebind_z
             assert cap_data["tabs"]["welfare"]["status"] == "connected"
             assert cap_data["tabs"]["island"]["status"] == "partial"
             assert cap_data["tabs"]["battle"]["status"] == "partial"
+            assert cap_data["tabs"]["guild"]["status"] == "partial"
+            assert cap_data["sections"]["guild:联盟"] == "partial"
+            assert cap_data["logCards"]["联盟"] == "partial"
             assert cap_data["tabs"]["world"]["status"] == "unimplemented"
 
-            # 所有 unimplemented 日志卡片严格不含任何模块数据（零 Mock 模拟污染）
+            # 所有 unimplemented 日志卡片严格不含任何模块数据（零 Mock 模拟污染）；
+            # connected (9 张) 与 partial (联盟 1 张) 共 10 张卡片由真实引擎投射
             unimplemented_cards = {
                 card for card, st in cap_data["logCards"].items() if st == "unimplemented"
             }
-            connected_cards = {
-                card for card, st in cap_data["logCards"].items() if st == "connected"
+            active_real_cards = {
+                card for card, st in cap_data["logCards"].items() if st in ("connected", "partial")
             }
             assert len(unimplemented_cards) == 15
-            assert len(connected_cards) == 10
+            assert len(active_real_cards) == 10
             for u_card in unimplemented_cards:
                 assert u_card not in real_state["modules"], f"未实现卡片 {u_card} 不应混入快照数据"
-            for c_card in connected_cards:
-                assert c_card in real_state["modules"], f"已实现卡片 {c_card} 应由真实引擎投射"
+            for c_card in active_real_cards:
+                assert c_card in real_state["modules"], f"已接入卡片 {c_card} 应由真实引擎投射"
 
             # 4. 运行态保存期望配置 -> 即时触发 on_config_updated 热重算排产投影，且数据库保留 12 项原排序
             proj_ver_1 = real_engine.get_projection_version(aid)
@@ -722,17 +840,146 @@ async def test_real_execution_engine_explicit_capabilities_cross_engine_rebind_z
             assert live_proj_after_batch.guild_recruitment.effective_daily_limit == 9
             assert live_proj_after_batch.guild_recruitment.decompose_shortage_to_factory is True
 
-            # 7. 运行中切回 mock 模拟引擎 -> 生成全新 mock epoch，恢复 25 类模拟数据驱动
+            # 7. 运行中切回 mock 模拟引擎 -> 先停旧引擎、复位 isStarted=False 并清空旧快照，显式启动后生成全新 mock epoch
             clock_now[0] += 5_000
             switch_back = await client.patch(
                 f"/api/game-accounts/{aid}",
                 json={"engineBinding": {"engineType": "mock"}},
             )
             assert switch_back.status_code == 200
+            assert switch_back.json()["data"]["isStarted"] is False
             assert real_engine.get_scheduling_projection(aid) is None
+            rebound_stopped_state = (
+                await client.get(f"/api/game-accounts/evt-state?id={aid}")
+            ).json()["data"]
+            assert rebound_stopped_state["online"] is False
+            assert rebound_stopped_state["modules"] == {}
+
+            clock_now[0] += 5_000
+            await client.post(f"/api/game-accounts/{aid}/start", json={})
             back_mock_state = (await client.get(f"/api/game-accounts/evt-state?id={aid}")).json()["data"]
             assert back_mock_state["engineType"] == "mock"
             assert back_mock_state["epoch"] != real_epoch
             assert back_mock_state["epoch"] != mock_epoch
             assert len(back_mock_state["modules"]) >= 25
             assert all(v == "mock" for v in back_mock_state["capabilities"].values())
+
+
+@pytest.mark.asyncio
+async def test_dynamic_module_handlers_respect_explicit_unimplemented_and_http_polling_reads_pure_store_projections(
+    tmp_path: Path,
+) -> None:
+    """验证 RealExecutionEngine 动态处理器派生能力、严格尊重显式 unimplemented，且 HTTP 轮询零同步回调引擎实例。"""
+    from backend.engine.protocol import EngineSink
+    from backend.store.database import StateStore
+
+    store_unit = StateStore(tmp_path / "unit_caps.db")
+    sink_unit = EngineSink(store_unit)
+
+    # 1. 空 module_handlers 集合 -> 全部模块必须派生为 unimplemented，绝不被 MVP 列表反向升格
+    empty_real = RealExecutionEngine(sink_unit, module_handlers={})
+    empty_caps = dict(empty_real.get_capabilities())
+    assert all(v == "unimplemented" for v in empty_caps.values())
+
+    # 2. 自定义单个子模块处理器 + 动态注册新处理器
+    custom_real = RealExecutionEngine(
+        sink_unit,
+        module_handlers={
+            "island.factory": lambda *_args, **_kwargs: {
+                "updatedAt": 1,
+                "layout": {"schemaVersion": 2},
+            }
+        },
+    )
+    assert custom_real.get_capabilities()["island.factory"] == "connected"
+    assert custom_real.get_capabilities()["island.farm"] == "unimplemented"
+    assert custom_real.get_capabilities()["guild.order"] == "unimplemented"
+
+    # 3. 绑定返回 {"default": "unimplemented"} 的最小引擎适配器时，后端必须 100% 保持 unimplemented
+    class ExplicitUnimplementedEngine:
+        def get_capabilities(self) -> dict[str, str]:
+            return {"default": "unimplemented"}
+
+        async def start(self, account_id: int, desired_config: dict[str, Any], config_revision: int) -> None:
+            return None
+
+        async def stop(self, account_id: int) -> None:
+            return None
+
+        async def on_config_updated(self, account_id: int, desired_config: dict[str, Any], config_revision: int) -> None:
+            return None
+
+        async def on_redeem_codes_updated(self) -> None:
+            return None
+
+    app_unimp = create_app(
+        db_path=tmp_path / "unimp" / "console.db",
+        engines={"wechat_vision": ExplicitUnimplementedEngine()},
+        enable_mock_background_loop=False,
+    )
+    async with app_unimp.router.lifespan_context(app_unimp):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app_unimp), base_url="http://testserver"
+        ) as client:
+            r_u = (
+                await client.post(
+                    "/api/game-accounts",
+                    json={
+                        "nickname": "显式空实现引擎号",
+                        "channel": "微信小游戏",
+                        "engineBinding": {"engineType": "wechat_vision"},
+                    },
+                )
+            ).json()["data"]
+            u_caps = (
+                await client.get(f"/api/game-accounts/{r_u['id']}/capabilities")
+            ).json()["data"]
+            assert all(v == "unimplemented" for v in u_caps["modules"].values())
+            assert all(v == "unimplemented" for v in u_caps["sections"].values())
+            assert all(v == "unimplemented" for v in u_caps["demandSources"].values())
+            assert all(v == "unimplemented" for v in u_caps["logCards"].values())
+            assert all(t["status"] == "unimplemented" for t in u_caps["tabs"].values())
+
+    # 4. 验证 evt-state、capabilities 与 scheduling-projection 均直读状态仓投射，不在 HTTP 读取时同步回调引擎实例
+    app_store_only = create_app(
+        db_path=tmp_path / "store_only" / "console.db",
+        enable_mock_background_loop=False,
+    )
+    async with app_store_only.router.lifespan_context(app_store_only):
+        real_eng = app_store_only.state.engines["wechat_vision"]
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app_store_only), base_url="http://testserver"
+        ) as client:
+            r_s = (
+                await client.post(
+                    "/api/game-accounts",
+                    json={
+                        "nickname": "纯状态仓直读测试号",
+                        "channel": "微信小游戏",
+                        "engineBinding": {"engineType": "wechat_vision"},
+                    },
+                )
+            ).json()["data"]
+            sid = r_s["id"]
+            await client.post(f"/api/game-accounts/{sid}/start", json={})
+            await app_store_only.state.lifecycle.drain()
+
+            # 封禁引擎上的同步读方法以证明 HTTP 轮询与投影查询 100% 直读状态仓
+            def _forbidden_sync_call(*_a: Any, **_kw: Any) -> Any:
+                raise AssertionError("HTTP 读取路由严禁同步回调执行引擎实例")
+
+            real_eng.get_capabilities = _forbidden_sync_call  # type: ignore[method-assign]
+            real_eng.get_scheduling_projection = _forbidden_sync_call  # type: ignore[attr-defined]
+
+            st_resp = await client.get(f"/api/game-accounts/evt-state?id={sid}")
+            assert st_resp.status_code == 200
+            assert st_resp.json()["data"]["capabilities"]["联盟"] == "partial"
+
+            cap_resp = await client.get(f"/api/game-accounts/{sid}/capabilities")
+            assert cap_resp.status_code == 200
+            assert cap_resp.json()["data"]["sections"]["guild:联盟"] == "partial"
+
+            proj_resp = await client.get(f"/api/game-accounts/{sid}/scheduling-projection")
+            assert proj_resp.status_code == 200
+            assert proj_resp.json()["data"]["projectionVersion"] == 1
+

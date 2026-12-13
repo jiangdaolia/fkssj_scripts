@@ -28,6 +28,10 @@ CREATE TABLE IF NOT EXISTS game_accounts (
     server_no TEXT NOT NULL DEFAULT '',
     sort_order INTEGER NOT NULL DEFAULT 0,
     is_started INTEGER NOT NULL DEFAULT 0,
+    sync_state TEXT NOT NULL DEFAULT 'idle',
+    active_epoch TEXT NOT NULL DEFAULT 'ep-0',
+    epoch_awaiting_bind INTEGER NOT NULL DEFAULT 1,
+    retired_epochs_json TEXT NOT NULL DEFAULT '[]',
     engine_binding_json TEXT NOT NULL,
     event_card_prefs_json TEXT NOT NULL,
     desired_config_json TEXT NOT NULL,
@@ -90,6 +94,8 @@ CREATE TABLE IF NOT EXISTS redeem_codes (
     note TEXT NOT NULL DEFAULT '',
     enabled INTEGER NOT NULL DEFAULT 1,
     global_status TEXT NOT NULL DEFAULT 'active',
+    real_status TEXT NOT NULL DEFAULT 'active',
+    mock_status TEXT NOT NULL DEFAULT 'active',
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
@@ -97,14 +103,31 @@ CREATE TABLE IF NOT EXISTS redeem_codes (
 CREATE TABLE IF NOT EXISTS redeem_code_ledger (
     code_id INTEGER NOT NULL REFERENCES redeem_codes(id) ON DELETE CASCADE,
     account_id INTEGER NOT NULL REFERENCES game_accounts(id) ON DELETE CASCADE,
+    domain TEXT NOT NULL DEFAULT 'real',
     status TEXT NOT NULL,
     message TEXT NOT NULL DEFAULT '',
     updated_at INTEGER NOT NULL,
-    PRIMARY KEY (code_id, account_id)
+    PRIMARY KEY (code_id, account_id, domain)
 );
 
 CREATE INDEX IF NOT EXISTS idx_redeem_ledger_account
-    ON redeem_code_ledger(account_id);
+    ON redeem_code_ledger(account_id, domain);
+
+CREATE TABLE IF NOT EXISTS engine_capability_projections (
+    engine_type TEXT PRIMARY KEY,
+    capabilities_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS scheduling_projections (
+    account_id INTEGER PRIMARY KEY REFERENCES game_accounts(id) ON DELETE CASCADE,
+    engine_type TEXT NOT NULL,
+    epoch TEXT NOT NULL,
+    config_revision INTEGER NOT NULL,
+    projection_version INTEGER NOT NULL,
+    projection_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
 """
 
 
@@ -152,6 +175,62 @@ class StateStore:
             conn.executescript(SCHEMA_DDL)
             # executescript commits pending transactions; re-assert foreign_keys on this handle
             conn.execute("PRAGMA foreign_keys = ON;")
+            existing_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(game_accounts);").fetchall()
+            }
+            migrations = [
+                ("sync_state", "TEXT NOT NULL DEFAULT 'idle'"),
+                ("active_epoch", "TEXT NOT NULL DEFAULT 'ep-0'"),
+                ("epoch_awaiting_bind", "INTEGER NOT NULL DEFAULT 1"),
+                ("retired_epochs_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ]
+            for col_name, col_ddl in migrations:
+                if col_name not in existing_cols:
+                    conn.execute(
+                        f"ALTER TABLE game_accounts ADD COLUMN {col_name} {col_ddl};"
+                    )
+
+            rc_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(redeem_codes);").fetchall()
+            }
+            if "real_status" not in rc_cols:
+                conn.execute(
+                    "ALTER TABLE redeem_codes ADD COLUMN real_status TEXT NOT NULL DEFAULT 'active';"
+                )
+            if "mock_status" not in rc_cols:
+                conn.execute(
+                    "ALTER TABLE redeem_codes ADD COLUMN mock_status TEXT NOT NULL DEFAULT 'active';"
+                )
+
+            ledger_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(redeem_code_ledger);").fetchall()
+            }
+            if "domain" not in ledger_cols:
+                conn.executescript(
+                    """
+                    ALTER TABLE redeem_code_ledger RENAME TO redeem_code_ledger_legacy;
+                    CREATE TABLE redeem_code_ledger (
+                        code_id INTEGER NOT NULL REFERENCES redeem_codes(id) ON DELETE CASCADE,
+                        account_id INTEGER NOT NULL REFERENCES game_accounts(id) ON DELETE CASCADE,
+                        domain TEXT NOT NULL DEFAULT 'real',
+                        status TEXT NOT NULL,
+                        message TEXT NOT NULL DEFAULT '',
+                        updated_at INTEGER NOT NULL,
+                        PRIMARY KEY (code_id, account_id, domain)
+                    );
+                    INSERT INTO redeem_code_ledger (code_id, account_id, domain, status, message, updated_at)
+                    SELECT code_id, account_id, 'real', status, message, updated_at
+                    FROM redeem_code_ledger_legacy;
+                    DROP TABLE redeem_code_ledger_legacy;
+                    CREATE INDEX IF NOT EXISTS idx_redeem_ledger_account
+                        ON redeem_code_ledger(account_id, domain);
+                    """
+                )
+                conn.execute("PRAGMA foreign_keys = ON;")
+            conn.commit()
 
     def get_database_health(self) -> dict[str, Any]:
         with self.connection() as conn:
@@ -210,13 +289,26 @@ class StateStore:
 
     @staticmethod
     def _derive_runtime_statuses(
-        *, is_started: bool, snap_online: Any, snap_status: Any
+        *,
+        is_started: bool,
+        sync_state: str = "idle",
+        snap_online: Any,
+        snap_status: Any,
     ) -> tuple[bool, str, str]:
         is_online = bool(snap_online) if snap_online is not None else False
         raw_status = str(snap_status) if snap_status else None
+        norm_sync = str(sync_state or "idle")
+
+        if norm_sync == "error" or raw_status == "error":
+            return False, "error", "error"
 
         if not is_started:
+            if norm_sync == "stopping" or raw_status == "stopping":
+                return False, "stopping", "stopping"
             return False, "stopped", "offline"
+
+        if norm_sync == "starting":
+            return False, "starting", "starting"
 
         if is_online:
             runtime_status = "resting" if raw_status == "resting" else "running"
@@ -251,6 +343,12 @@ class StateStore:
             row["snap_role_card_json"] if "snap_role_card_json" in row_keys else None
         )
         snap_epoch = str(row["snap_epoch"]) if "snap_epoch" in row_keys and row["snap_epoch"] else None
+        sync_state = str(row["sync_state"]) if "sync_state" in row_keys and row["sync_state"] else "idle"
+        active_epoch = (
+            str(row["active_epoch"])
+            if "active_epoch" in row_keys and row["active_epoch"] and str(row["active_epoch"]) != "ep-0"
+            else snap_epoch
+        )
 
         if snap_role_card_raw:
             role_card = json.loads(snap_role_card_raw)
@@ -259,6 +357,7 @@ class StateStore:
 
         is_online, run_status, _ = self._derive_runtime_statuses(
             is_started=is_started,
+            sync_state=sync_state,
             snap_online=snap_online,
             snap_status=snap_status,
         )
@@ -279,8 +378,9 @@ class StateStore:
             "isStarted": is_started,
             "is_started": is_started,
             "runStatus": run_status,
+            "syncing": sync_state in ("starting", "stopping"),
             "isOnline": is_online,
-            "epoch": snap_epoch,
+            "epoch": active_epoch,
             "engineBinding": engine_binding,
             "engine_binding": engine_binding,
             "cardPrefs": card_prefs,
@@ -390,6 +490,7 @@ class StateStore:
                 """,
                 (account_id, config_json, now_ms),
             )
+            self._sync_eligible_redeem_ledgers_in_tx(conn, now_ms)
 
         created = self.get_account(account_id)
         assert created is not None
@@ -442,6 +543,7 @@ class StateStore:
                 """,
                 (account_id, account_id),
             )
+            self._sync_eligible_redeem_ledgers_in_tx(conn, now_ms)
         return self.get_account_config(account_id)
 
     def get_account_config(self, account_id: int) -> dict[str, Any] | None:
@@ -542,6 +644,7 @@ class StateStore:
                 """,
                 (account_id, account_id),
             )
+            self._sync_eligible_redeem_ledgers_in_tx(conn, now_ms)
 
         return {
             "accountId": account_id,
@@ -625,6 +728,8 @@ class StateStore:
                 f"UPDATE game_accounts SET {', '.join(assignments)} WHERE id = ?;",
                 params,
             )
+            if engine_binding is not None:
+                self._sync_eligible_redeem_ledgers_in_tx(conn, now_ms)
 
         return self.get_account(account_id)
 
@@ -671,6 +776,8 @@ class StateStore:
                 a.server_name,
                 a.server_no,
                 a.is_started,
+                a.sync_state,
+                a.active_epoch,
                 s.epoch AS snap_epoch,
                 s.revision AS snap_revision,
                 s.online AS snap_online,
@@ -692,8 +799,10 @@ class StateStore:
             if row is None:
                 continue
             is_started = bool(row["is_started"])
+            sync_state = str(row["sync_state"] or "idle")
             is_online, runtime_status, outer_status = self._derive_runtime_statuses(
                 is_started=is_started,
+                sync_state=sync_state,
                 snap_online=row["snap_online"],
                 snap_status=row["snap_run_status"],
             )
@@ -707,6 +816,15 @@ class StateStore:
                 if row["snap_role_entities_json"]
                 else None
             )
+            resolved_epoch = (
+                str(row["snap_epoch"])
+                if row["snap_epoch"]
+                else (
+                    str(row["active_epoch"])
+                    if row["active_epoch"] and str(row["active_epoch"]) != "ep-0"
+                    else None
+                )
+            )
 
             results.append(
                 {
@@ -716,7 +834,8 @@ class StateStore:
                     "status": outer_status,
                     "runtime": {
                         "status": runtime_status,
-                        "epoch": str(row["snap_epoch"]) if row["snap_epoch"] else None,
+                        "syncing": sync_state in ("starting", "stopping"),
+                        "epoch": resolved_epoch,
                         "revision": int(row["snap_revision"]) if row["snap_revision"] is not None else 0,
                         "updatedAt": int(row["snap_updated_at"]) if row["snap_updated_at"] is not None else None,
                     },
@@ -733,7 +852,169 @@ class StateStore:
             )
         return results
 
-    def set_account_started(self, account_id: int, is_started: bool) -> dict[str, Any] | None:
+    @staticmethod
+    def _append_retired_epoch(raw_json: str | None, old_epoch: str | None) -> str:
+        try:
+            items = list(json.loads(raw_json or "[]"))
+        except Exception:
+            items = []
+        cleaned = [str(x) for x in items if x and str(x) != "ep-0"]
+        if old_epoch and old_epoch != "ep-0" and old_epoch not in cleaned:
+            cleaned.append(old_epoch)
+        if len(cleaned) > 64:
+            cleaned = cleaned[-64:]
+        return json.dumps(cleaned, ensure_ascii=False)
+
+    def _verify_or_bind_epoch_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        account_id: int,
+        incoming_epoch: str,
+        *,
+        allow_bind: bool = False,
+    ) -> bool:
+        acc = conn.execute(
+            """
+            SELECT active_epoch, epoch_awaiting_bind, retired_epochs_json
+            FROM game_accounts
+            WHERE id = ?;
+            """,
+            (account_id,),
+        ).fetchone()
+        if acc is None:
+            return False
+
+        clean_incoming = str(incoming_epoch or "").strip()
+        if not clean_incoming:
+            return False
+
+        active_ep = str(acc["active_epoch"] or "ep-0")
+        awaiting_bind = bool(acc["epoch_awaiting_bind"])
+        try:
+            retired_set = set(json.loads(acc["retired_epochs_json"] or "[]"))
+        except Exception:
+            retired_set = set()
+
+        if clean_incoming in retired_set:
+            return False
+
+        if clean_incoming == active_ep and not awaiting_bind:
+            return True
+
+        if clean_incoming == active_ep and awaiting_bind and active_ep != "ep-0":
+            conn.execute(
+                "UPDATE game_accounts SET epoch_awaiting_bind = 0 WHERE id = ?;",
+                (account_id,),
+            )
+            return True
+
+        if allow_bind and awaiting_bind and clean_incoming != "ep-0":
+            next_retired = self._append_retired_epoch(
+                acc["retired_epochs_json"],
+                active_ep if active_ep != clean_incoming else None,
+            )
+            conn.execute(
+                """
+                UPDATE game_accounts
+                SET active_epoch = ?, epoch_awaiting_bind = 0, retired_epochs_json = ?
+                WHERE id = ?;
+                """,
+                (clean_incoming, next_retired, account_id),
+            )
+            return True
+
+        return False
+
+    def activate_account_epoch(self, account_id: int, epoch: str) -> bool:
+        """由执行引擎启动新会话时注册权威活跃代际 active_epoch，淘汰上一代际。"""
+        clean_ep = str(epoch or "").strip()
+        if not clean_ep or clean_ep == "ep-0":
+            return False
+        now_ms = self._now_ms()
+        with self.transaction() as conn:
+            acc = conn.execute(
+                "SELECT active_epoch, retired_epochs_json FROM game_accounts WHERE id = ?;",
+                (account_id,),
+            ).fetchone()
+            if acc is None:
+                return False
+            prev_ep = str(acc["active_epoch"] or "ep-0")
+            try:
+                retired_set = set(json.loads(acc["retired_epochs_json"] or "[]"))
+            except Exception:
+                retired_set = set()
+            if clean_ep in retired_set:
+                return False
+            next_retired = self._append_retired_epoch(
+                acc["retired_epochs_json"],
+                prev_ep if prev_ep != clean_ep else None,
+            )
+            conn.execute(
+                """
+                UPDATE game_accounts
+                SET active_epoch = ?, epoch_awaiting_bind = 0, retired_epochs_json = ?, updated_at = ?
+                WHERE id = ?;
+                """,
+                (clean_ep, next_retired, now_ms, account_id),
+            )
+        return True
+
+    def begin_account_start(self, account_id: int) -> dict[str, Any] | None:
+        """两阶段启动第一阶段：原子持久化 is_started=1 与 starting 过渡同步态并准备绑定新 epoch。"""
+        now_ms = self._now_ms()
+        with self.transaction() as conn:
+            row = conn.execute(
+                "SELECT id, active_epoch, retired_epochs_json FROM game_accounts WHERE id = ?;",
+                (account_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            prev_ep = str(row["active_epoch"] or "ep-0")
+            next_retired = self._append_retired_epoch(row["retired_epochs_json"], prev_ep)
+            conn.execute(
+                """
+                UPDATE game_accounts
+                SET is_started = 1,
+                    sync_state = 'starting',
+                    epoch_awaiting_bind = 1,
+                    retired_epochs_json = ?,
+                    updated_at = ?
+                WHERE id = ?;
+                """,
+                (next_retired, now_ms, account_id),
+            )
+            conn.execute(
+                """
+                UPDATE runtime_snapshots
+                SET online = 0, run_status = 'starting'
+                WHERE account_id = ?;
+                """,
+                (account_id,),
+            )
+        return self.get_account(account_id)
+
+    def complete_account_start_sync(self, account_id: int) -> None:
+        """当引擎 start 协程返回且尚未报错时，若引擎已推送快照则结束过渡，否则保持待首帧同步态。"""
+        with self.transaction() as conn:
+            snap = conn.execute(
+                "SELECT online, run_status FROM runtime_snapshots WHERE account_id = ?;",
+                (account_id,),
+            ).fetchone()
+            if snap is not None and (
+                bool(snap["online"]) or str(snap["run_status"]) in ("running", "resting")
+            ):
+                conn.execute(
+                    "UPDATE game_accounts SET sync_state = 'idle' WHERE id = ? AND sync_state = 'starting';",
+                    (account_id,),
+                )
+            else:
+                conn.execute(
+                    "UPDATE game_accounts SET sync_state = 'idle' WHERE id = ? AND sync_state = 'starting';",
+                    (account_id,),
+                )
+
+    def begin_account_stop(self, account_id: int) -> dict[str, Any] | None:
+        """两阶段停止第一阶段：原子持久化 is_started=0 与 stopping 过渡同步态。"""
         now_ms = self._now_ms()
         with self.transaction() as conn:
             row = conn.execute(
@@ -742,10 +1023,140 @@ class StateStore:
             if row is None:
                 return None
             conn.execute(
-                "UPDATE game_accounts SET is_started = ?, updated_at = ? WHERE id = ?;",
-                (1 if is_started else 0, now_ms, account_id),
+                """
+                UPDATE game_accounts
+                SET is_started = 0, sync_state = 'stopping', epoch_awaiting_bind = 0, updated_at = ?
+                WHERE id = ?;
+                """,
+                (now_ms, account_id),
             )
+            conn.execute(
+                """
+                UPDATE runtime_snapshots
+                SET online = 0, run_status = 'stopping'
+                WHERE account_id = ?;
+                """,
+                (account_id,),
+            )
+        return self.get_account(account_id)
+
+    def complete_account_stop_sync(self, account_id: int) -> dict[str, Any] | None:
+        """两阶段停止第二阶段收尾：将 stopping 过渡同步态收敛为 stopped。"""
+        now_ms = self._now_ms()
+        with self.transaction() as conn:
+            row = conn.execute(
+                "SELECT id FROM game_accounts WHERE id = ?;", (account_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            conn.execute(
+                """
+                UPDATE game_accounts
+                SET sync_state = 'idle', updated_at = ?
+                WHERE id = ? AND sync_state = 'stopping';
+                """,
+                (now_ms, account_id),
+            )
+            conn.execute(
+                """
+                UPDATE runtime_snapshots
+                SET online = 0, run_status = 'stopped'
+                WHERE account_id = ? AND run_status = 'stopping';
+                """,
+                (account_id,),
+            )
+        return self.get_account(account_id)
+
+    def mark_account_transition_error(self, account_id: int, error_message: str) -> None:
+        """后台启停任务异常时将状态收敛为 error 并写入错误事件。"""
+        now_ms = self._now_ms()
+        with self.transaction() as conn:
+            acc = conn.execute(
+                "SELECT id, server_name, active_epoch FROM game_accounts WHERE id = ?;",
+                (account_id,),
+            ).fetchone()
+            if acc is None:
+                return
+            ep = str(acc["active_epoch"] or "ep-0")
+            if ep == "ep-0":
+                ep = f"err-{account_id}-{now_ms}"
+            conn.execute(
+                """
+                UPDATE game_accounts
+                SET sync_state = 'error', active_epoch = ?, epoch_awaiting_bind = 0, updated_at = ?
+                WHERE id = ?;
+                """,
+                (ep, now_ms, account_id),
+            )
+            cur = conn.execute(
+                "SELECT revision FROM runtime_snapshots WHERE account_id = ?;",
+                (account_id,),
+            ).fetchone()
+            next_rev = (int(cur["revision"]) + 1) if cur is not None else 1
+            if cur is None:
+                role_card_json = json.dumps(
+                    self._default_role_card(str(acc["server_name"])), ensure_ascii=False
+                )
+                conn.execute(
+                    """
+                    INSERT INTO runtime_snapshots (
+                        account_id, epoch, revision, online, limited, stale, run_status,
+                        role_card_json, role_entities_json, modules_json, chat_state_json, updated_at
+                    ) VALUES (?, ?, ?, 0, 0, 0, 'error', ?, NULL, '{}', '{}', ?);
+                    """,
+                    (account_id, ep, next_rev, role_card_json, now_ms),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE runtime_snapshots
+                    SET online = 0, run_status = 'error', revision = ?, updated_at = ?
+                    WHERE account_id = ?;
+                    """,
+                    (next_rev, now_ms, account_id),
+                )
+            payload_json = json.dumps(
+                {"waitReason": "", "errorReason": error_message, "kv": [], "gains": [], "meta": {}},
+                ensure_ascii=False,
+            )
+            cur_evt = conn.execute(
+                """
+                INSERT INTO evt_history (
+                    event_id, account_id, epoch, ts, module, status, title, desc, payload_json
+                ) VALUES ('pending', ?, ?, ?, '登录与连接', 'error', '执行引擎启停过渡异常', ?, ?);
+                """,
+                (account_id, ep, now_ms, error_message, payload_json),
+            )
+            evt_seq = int(cur_evt.lastrowid)
+            conn.execute(
+                "UPDATE evt_history SET event_id = ? WHERE seq = ?;",
+                (f"evt-{evt_seq}", evt_seq),
+            )
+
+    def set_account_started(self, account_id: int, is_started: bool) -> dict[str, Any] | None:
+        now_ms = self._now_ms()
+        with self.transaction() as conn:
+            row = conn.execute(
+                "SELECT id, active_epoch, retired_epochs_json FROM game_accounts WHERE id = ?;",
+                (account_id,),
+            ).fetchone()
+            if row is None:
+                return None
             if is_started:
+                prev_ep = str(row["active_epoch"] or "ep-0")
+                next_retired = self._append_retired_epoch(row["retired_epochs_json"], prev_ep)
+                conn.execute(
+                    """
+                    UPDATE game_accounts
+                    SET is_started = 1,
+                        sync_state = 'starting',
+                        epoch_awaiting_bind = 1,
+                        retired_epochs_json = ?,
+                        updated_at = ?
+                    WHERE id = ?;
+                    """,
+                    (next_retired, now_ms, account_id),
+                )
                 conn.execute(
                     """
                     UPDATE runtime_snapshots
@@ -757,10 +1168,22 @@ class StateStore:
             else:
                 conn.execute(
                     """
+                    UPDATE game_accounts
+                    SET is_started = 0, sync_state = 'idle', epoch_awaiting_bind = 0, updated_at = ?
+                    WHERE id = ?;
+                    """,
+                    (now_ms, account_id),
+                )
+                conn.execute(
+                    """
                     UPDATE runtime_snapshots
                     SET online = 0, run_status = 'stopped'
                     WHERE account_id = ?;
                     """,
+                    (account_id,),
+                )
+                conn.execute(
+                    "DELETE FROM scheduling_projections WHERE account_id = ?;",
                     (account_id,),
                 )
         return self.get_account(account_id)
@@ -788,14 +1211,25 @@ class StateStore:
         modules: dict[str, Any],
         chat_state: dict[str, Any],
         updated_at: int | None = None,
+        revision_delta: int = 1,
     ) -> int:
         ts_ms = updated_at if updated_at is not None else self._now_ms()
+        step_delta = max(1, int(revision_delta))
         with self.transaction() as conn:
+            if not self._verify_or_bind_epoch_in_tx(
+                conn, account_id, epoch, allow_bind=True
+            ):
+                return 0
+            if online or run_status in ("running", "resting"):
+                conn.execute(
+                    "UPDATE game_accounts SET sync_state = 'idle' WHERE id = ? AND sync_state IN ('starting', 'error');",
+                    (account_id,),
+                )
             cur_row = conn.execute(
                 "SELECT revision FROM runtime_snapshots WHERE account_id = ?;",
                 (account_id,),
             ).fetchone()
-            next_rev = (int(cur_row["revision"]) + 1) if cur_row is not None else 1
+            next_rev = (int(cur_row["revision"]) + step_delta) if cur_row is not None else step_delta
             conn.execute(
                 """
                 INSERT INTO runtime_snapshots (
@@ -909,23 +1343,42 @@ class StateStore:
         return cleaned
 
     def reset_runtime_snapshot_for_rebind(self, account_id: int, *, new_epoch: str) -> int | None:
-        """切换引擎类型时分配新 epoch 并彻底净空旧引擎残留快照与事件流（严禁 Mock 假数据泄漏到真实引擎）。"""
+        """切换引擎类型时停止旧运行态、复位 is_started=0、分配新 epoch 并彻底净空旧引擎残留快照与事件流。"""
         now_ms = self._now_ms()
         with self.transaction() as conn:
             acc = conn.execute(
-                "SELECT id, server_name, is_started FROM game_accounts WHERE id = ?;",
+                "SELECT id, server_name, active_epoch, retired_epochs_json FROM game_accounts WHERE id = ?;",
                 (account_id,),
             ).fetchone()
             if acc is None:
                 return None
-            # 清理旧引擎残留事件，避免切换引擎后历史流混入 MockEngine 模拟事件
+            prev_ep = str(acc["active_epoch"] or "ep-0")
+            next_retired = self._append_retired_epoch(
+                acc["retired_epochs_json"],
+                prev_ep if prev_ep != new_epoch else None,
+            )
+            conn.execute(
+                """
+                UPDATE game_accounts
+                SET is_started = 0,
+                    sync_state = 'idle',
+                    active_epoch = ?,
+                    epoch_awaiting_bind = 0,
+                    retired_epochs_json = ?,
+                    updated_at = ?
+                WHERE id = ?;
+                """,
+                (new_epoch, next_retired, now_ms, account_id),
+            )
+            # 清理旧引擎残留事件与活动排产投影，避免切换引擎后混入旧会话残留数据
             conn.execute("DELETE FROM evt_history WHERE account_id = ?;", (account_id,))
+            conn.execute("DELETE FROM scheduling_projections WHERE account_id = ?;", (account_id,))
             cur = conn.execute(
                 "SELECT revision FROM runtime_snapshots WHERE account_id = ?;",
                 (account_id,),
             ).fetchone()
             next_rev = (int(cur["revision"]) + 1) if cur is not None else 1
-            run_st = "starting" if bool(acc["is_started"]) else "stopped"
+            run_st = "stopped"
             role_card_json = json.dumps(
                 self._default_role_card(str(acc["server_name"])), ensure_ascii=False
             )
@@ -950,6 +1403,7 @@ class StateStore:
                 """,
                 (account_id, new_epoch, next_rev, run_st, role_card_json, now_ms),
             )
+            self._sync_eligible_redeem_ledgers_in_tx(conn, now_ms)
         return next_rev
 
     def freeze_runtime_snapshot(self, account_id: int) -> int | None:
@@ -969,6 +1423,10 @@ class StateStore:
                 WHERE account_id = ?;
                 """,
                 (next_rev, account_id),
+            )
+            conn.execute(
+                "DELETE FROM scheduling_projections WHERE account_id = ?;",
+                (account_id,),
             )
             return next_rev
 
@@ -1012,7 +1470,7 @@ class StateStore:
     ) -> dict[str, Any] | None:
         with self.transaction() as conn:
             acc = conn.execute(
-                "SELECT id FROM game_accounts WHERE id = ?;",
+                "SELECT id, active_epoch FROM game_accounts WHERE id = ?;",
                 (account_id,),
             ).fetchone()
             if acc is None:
@@ -1022,17 +1480,23 @@ class StateStore:
                 "SELECT MAX(ts) AS max_ts FROM evt_history WHERE account_id = ?;",
                 (account_id,),
             ).fetchone()
-            max_evt_ts = int(max_ts_row["max_ts"]) if max_ts_row and max_ts_row["max_ts"] is not None else 0
-            cutoff_ts = max(max_evt_ts, self._now_ms()) - (72 * 3600 * 1000)
+            max_evt_ts = (
+                int(max_ts_row["max_ts"])
+                if max_ts_row and max_ts_row["max_ts"] is not None
+                else 0
+            )
+            anchor_now_ms = max(max_evt_ts, self._now_ms())
+            gc_cutoff_ts = anchor_now_ms - (72 * 3600 * 1000)
+            window_cutoff_ts = anchor_now_ms - (24 * 3600 * 1000)
 
-            # 读取前执行惰性 72h / 10,000 条 GC，确保已过期游标稳定返回 410 Gone
-            self._prune_account_events_in_tx(conn, account_id, cutoff_ts)
+            # 1. 状态仓存储层保持 72h / 10,000 条惰性 GC 裁剪不变
+            self._prune_account_events_in_tx(conn, account_id, gc_cutoff_ts)
 
             snap_row = conn.execute(
                 "SELECT epoch FROM runtime_snapshots WHERE account_id = ?;",
                 (account_id,),
             ).fetchone()
-            latest_evt_row = conn.execute(
+            retained_latest_row = conn.execute(
                 """
                 SELECT epoch, ts, seq FROM evt_history
                 WHERE account_id = ?
@@ -1041,7 +1505,7 @@ class StateStore:
                 """,
                 (account_id,),
             ).fetchone()
-            oldest_evt_row = conn.execute(
+            retained_oldest_row = conn.execute(
                 """
                 SELECT ts, seq FROM evt_history
                 WHERE account_id = ?
@@ -1051,10 +1515,39 @@ class StateStore:
                 (account_id,),
             ).fetchone()
 
+            # 2. 抽屉展示层（首屏、游标回翻与模块计数）统一限制在近 24 小时展示窗口内
+            window_latest_row = conn.execute(
+                """
+                SELECT epoch, ts, seq FROM evt_history
+                WHERE account_id = ? AND ts >= ?
+                ORDER BY ts DESC, seq DESC
+                LIMIT 1;
+                """,
+                (account_id, window_cutoff_ts),
+            ).fetchone()
+            window_oldest_row = conn.execute(
+                """
+                SELECT ts, seq FROM evt_history
+                WHERE account_id = ? AND ts >= ?
+                ORDER BY ts ASC, seq ASC
+                LIMIT 1;
+                """,
+                (account_id, window_cutoff_ts),
+            ).fetchone()
+
+            acc_active_ep = str(acc["active_epoch"] or "ep-0")
             active_epoch = (
                 str(snap_row["epoch"])
                 if snap_row is not None
-                else (str(latest_evt_row["epoch"]) if latest_evt_row is not None else "ep-0")
+                else (
+                    acc_active_ep
+                    if acc_active_ep != "ep-0"
+                    else (
+                        str(retained_latest_row["epoch"])
+                        if retained_latest_row is not None
+                        else "ep-0"
+                    )
+                )
             )
 
             cursor_ts: int | None = None
@@ -1072,10 +1565,12 @@ class StateStore:
 
                 if cur_epoch != active_epoch:
                     raise LookupError("事件游标所属 epoch 已失效")
+                if cur_ts < window_cutoff_ts:
+                    raise LookupError("事件游标已超出近 24 小时展示窗口")
 
                 anchor = conn.execute(
-                    "SELECT seq FROM evt_history WHERE account_id = ? AND seq = ? AND ts = ?;",
-                    (account_id, cur_seq, cur_ts),
+                    "SELECT seq FROM evt_history WHERE account_id = ? AND seq = ? AND ts = ? AND ts >= ?;",
+                    (account_id, cur_seq, cur_ts, window_cutoff_ts),
                 ).fetchone()
                 if anchor is None:
                     raise LookupError("事件游标指向的历史记录已被清理或不存在")
@@ -1083,8 +1578,8 @@ class StateStore:
                 cursor_ts = cur_ts
                 cursor_seq = cur_seq
 
-            where_clauses = ["account_id = ?"]
-            params: list[Any] = [account_id]
+            where_clauses = ["account_id = ?", "ts >= ?"]
+            params: list[Any] = [account_id, window_cutoff_ts]
             if module:
                 where_clauses.append("module = ?")
                 params.append(module)
@@ -1119,11 +1614,11 @@ class StateStore:
                 """
                 SELECT module, COUNT(*) AS cnt
                 FROM evt_history
-                WHERE account_id = ?
+                WHERE account_id = ? AND ts >= ?
                 GROUP BY module
                 ORDER BY cnt DESC, module ASC;
                 """,
-                (account_id,),
+                (account_id, window_cutoff_ts),
             ).fetchall()
 
         events: list[dict[str, Any]] = []
@@ -1155,13 +1650,16 @@ class StateStore:
             next_cursor = cursor
 
         live_cursor: str | None = None
-        if latest_evt_row is not None:
-            live_cursor = (
-                f"v2:{active_epoch}:{int(latest_evt_row['ts'])}:{int(latest_evt_row['seq'])}"
-            )
+        if window_latest_row is not None:
+            live_cursor = f"v2:{active_epoch}:{int(window_latest_row['ts'])}:{int(window_latest_row['seq'])}"
 
-        oldest_ts = int(oldest_evt_row["ts"]) if oldest_evt_row is not None else None
-        latest_ts = int(latest_evt_row["ts"]) if latest_evt_row is not None else None
+        available_from_ts = int(window_oldest_row["ts"]) if window_oldest_row is not None else None
+        retained_oldest_ts = (
+            int(retained_oldest_row["ts"]) if retained_oldest_row is not None else None
+        )
+        retained_latest_ts = (
+            int(retained_latest_row["ts"]) if retained_latest_row is not None else None
+        )
 
         return {
             "success": True,
@@ -1171,44 +1669,41 @@ class StateStore:
             "nextCursor": next_cursor,
             "liveCursor": live_cursor,
             "hasMore": has_more,
-            "availableFrom": oldest_ts,
-            "retainedFrom": oldest_ts,
-            "retainedTo": latest_ts,
+            "availableFrom": available_from_ts,
+            "retainedFrom": retained_oldest_ts,
+            "retainedTo": retained_latest_ts,
             "modules": [
                 {"module": str(m["module"]), "count": int(m["cnt"])} for m in module_counts_rows
             ],
         }
 
     def update_chat_state(
-        self, account_id: int, *, epoch: str, chat_state: dict[str, Any]
+        self,
+        account_id: int,
+        *,
+        epoch: str,
+        chat_state: dict[str, Any],
+        updated_at: int | None = None,
     ) -> int:
-        now_ms = self._now_ms()
+        ts_ms = updated_at if updated_at is not None else self._now_ms()
         with self.transaction() as conn:
+            if not self._verify_or_bind_epoch_in_tx(
+                conn, account_id, epoch, allow_bind=False
+            ):
+                return 0
             row = conn.execute(
                 "SELECT revision FROM runtime_snapshots WHERE account_id = ?;",
                 (account_id,),
             ).fetchone()
             if row is None:
-                return self.upsert_runtime_snapshot(
-                    account_id,
-                    epoch=epoch,
-                    online=True,
-                    limited=False,
-                    stale=False,
-                    run_status="running",
-                    role_card=self._default_role_card(),
-                    role_entities=None,
-                    modules={},
-                    chat_state=chat_state,
-                    updated_at=now_ms,
-                )
+                return 0
             conn.execute(
                 """
                 UPDATE runtime_snapshots
                 SET epoch = ?, chat_state_json = ?, updated_at = ?
                 WHERE account_id = ?;
                 """,
-                (epoch, json.dumps(chat_state, ensure_ascii=False), now_ms, account_id),
+                (epoch, json.dumps(chat_state, ensure_ascii=False), ts_ms, account_id),
             )
             return int(row["revision"])
 
@@ -1226,6 +1721,10 @@ class StateStore:
         payload: dict[str, Any],
     ) -> int:
         with self.transaction() as conn:
+            if not self._verify_or_bind_epoch_in_tx(
+                conn, account_id, epoch, allow_bind=False
+            ):
+                return 0
             cursor = conn.execute(
                 """
                 INSERT INTO evt_history (
@@ -1269,6 +1768,11 @@ class StateStore:
         seqs: list[int] = []
         with self.transaction() as conn:
             for item in events:
+                item_epoch = str(item["epoch"])
+                if not self._verify_or_bind_epoch_in_tx(
+                    conn, account_id, item_epoch, allow_bind=False
+                ):
+                    continue
                 raw_eid = item.get("event_id")
                 payload_json = json.dumps(item.get("payload", {}), ensure_ascii=False)
                 cursor = conn.execute(
@@ -1280,7 +1784,7 @@ class StateStore:
                     (
                         raw_eid or "pending",
                         account_id,
-                        str(item["epoch"]),
+                        item_epoch,
                         int(item["ts"]),
                         str(item["module"]),
                         str(item.get("status", "info")),
@@ -1296,6 +1800,8 @@ class StateStore:
                         (f"evt-{seq}", seq),
                     )
                 seqs.append(seq)
+            if not seqs:
+                return []
             max_ts_row = conn.execute(
                 "SELECT MAX(ts) AS max_ts FROM evt_history WHERE account_id = ?;",
                 (account_id,),
@@ -1316,22 +1822,39 @@ class StateStore:
             return True
         return bool(cfg.get("welfare", {}).get("redeemCode", True))
 
-    def _sync_eligible_redeem_ledgers_in_tx(
-        self, conn: sqlite3.Connection, now_ms: int
-    ) -> tuple[set[int], list[dict[str, Any]]]:
+    @staticmethod
+    def _account_redeem_domain(engine_binding_json: str) -> str:
+        try:
+            binding = json.loads(engine_binding_json)
+        except Exception:
+            return "mock"
+        engine_type = (
+            str(binding.get("engineType", "mock"))
+            if isinstance(binding, Mapping)
+            else "mock"
+        )
+        return "mock" if engine_type == "mock" else "real"
+
+    def _collect_eligible_redeem_accounts(
+        self, conn: sqlite3.Connection
+    ) -> tuple[dict[int, str], list[dict[str, Any]], dict[int, sqlite3.Row]]:
         acc_rows = conn.execute(
             """
-            SELECT id, nickname, server_name, desired_config_json
+            SELECT id, nickname, server_name, desired_config_json, engine_binding_json
             FROM game_accounts
             ORDER BY sort_order ASC, id ASC;
             """
         ).fetchall()
-        eligible_ids: list[int] = []
+        eligible_domains: dict[int, str] = {}
         ineligible_accounts: list[dict[str, Any]] = []
+        acc_by_id: dict[int, sqlite3.Row] = {}
         for acc in acc_rows:
             aid = int(acc["id"])
+            acc_by_id[aid] = acc
             if self._is_auto_redeem_enabled(str(acc["desired_config_json"])):
-                eligible_ids.append(aid)
+                eligible_domains[aid] = self._account_redeem_domain(
+                    str(acc["engine_binding_json"])
+                )
             else:
                 ineligible_accounts.append(
                     {
@@ -1340,6 +1863,14 @@ class StateStore:
                         "serverName": str(acc["server_name"]),
                     }
                 )
+        return eligible_domains, ineligible_accounts, acc_by_id
+
+    def _sync_eligible_redeem_ledgers_in_tx(
+        self, conn: sqlite3.Connection, now_ms: int
+    ) -> tuple[dict[int, str], list[dict[str, Any]], dict[int, sqlite3.Row]]:
+        eligible_domains, ineligible_accounts, acc_by_id = self._collect_eligible_redeem_accounts(
+            conn
+        )
 
         if ineligible_accounts:
             ineligible_ids = [a["accountId"] for a in ineligible_accounts]
@@ -1352,40 +1883,39 @@ class StateStore:
                 ineligible_ids,
             )
 
-        if eligible_ids:
+        if eligible_domains:
             code_rows = conn.execute(
-                "SELECT id, global_status FROM redeem_codes ORDER BY id ASC;"
+                "SELECT id, real_status, mock_status FROM redeem_codes ORDER BY id ASC;"
             ).fetchall()
             for c_row in code_rows:
                 cid = int(c_row["id"])
-                init_status = (
-                    "skipped_expired"
-                    if str(c_row["global_status"]) == "expired"
-                    else "pending"
-                )
-                for aid in eligible_ids:
+                real_expired = str(c_row["real_status"]) == "expired"
+                mock_expired = str(c_row["mock_status"]) == "expired"
+                for aid, dom in eligible_domains.items():
+                    is_exp = mock_expired if dom == "mock" else real_expired
+                    init_status = "skipped_expired" if is_exp else "pending"
                     conn.execute(
                         """
                         INSERT OR IGNORE INTO redeem_code_ledger (
-                            code_id, account_id, status, message, updated_at
-                        ) VALUES (?, ?, ?, '', ?);
+                            code_id, account_id, domain, status, message, updated_at
+                        ) VALUES (?, ?, ?, ?, '', ?);
                         """,
-                        (cid, aid, init_status, now_ms),
+                        (cid, aid, dom, init_status, now_ms),
                     )
 
-        return set(eligible_ids), ineligible_accounts
+        return eligible_domains, ineligible_accounts, acc_by_id
 
     def _serialize_redeem_code_with_ledger_in_tx(
         self,
         conn: sqlite3.Connection,
         code_row: sqlite3.Row,
         acc_by_id: dict[int, sqlite3.Row],
-        eligible_ids: set[int],
+        eligible_domains: dict[int, str],
     ) -> dict[str, Any]:
         cid = int(code_row["id"])
         ledger_rows = conn.execute(
             """
-            SELECT l.account_id, l.status, l.message, l.updated_at
+            SELECT l.account_id, l.domain, l.status, l.message, l.updated_at
             FROM redeem_code_ledger l
             JOIN game_accounts a ON a.id = l.account_id
             WHERE l.code_id = ?
@@ -1404,11 +1934,15 @@ class StateStore:
         ledger_items: list[dict[str, Any]] = []
         for lr in ledger_rows:
             aid = int(lr["account_id"])
-            st = str(lr["status"])
-            if aid not in eligible_ids and st == "pending":
-                continue
             acc = acc_by_id.get(aid)
             if acc is None:
+                continue
+            acc_domain = self._account_redeem_domain(str(acc["engine_binding_json"]))
+            if str(lr["domain"]) != acc_domain:
+                continue
+            st = str(lr["status"])
+            is_eligible = aid in eligible_domains
+            if not is_eligible and st == "pending":
                 continue
             if st in summary:
                 summary[st] += 1
@@ -1417,19 +1951,32 @@ class StateStore:
                     "accountId": aid,
                     "nickname": str(acc["nickname"]),
                     "serverName": str(acc["server_name"]),
-                    "autoRedeemEnabled": aid in eligible_ids,
+                    "domain": acc_domain,
+                    "autoRedeemEnabled": is_eligible,
                     "status": st,
                     "message": str(lr["message"]),
                     "updatedAt": int(lr["updated_at"]),
                 }
             )
 
+        real_st = str(code_row["real_status"])
+        mock_st = str(code_row["mock_status"])
+        has_real_account = any(
+            self._account_redeem_domain(str(acc["engine_binding_json"])) == "real"
+            for acc in acc_by_id.values()
+        )
+        effective_global_status = (
+            real_st if (has_real_account or not acc_by_id) else mock_st
+        )
+
         return {
             "id": cid,
             "code": str(code_row["code"]),
             "note": str(code_row["note"]),
             "enabled": bool(code_row["enabled"]),
-            "globalStatus": str(code_row["global_status"]),
+            "globalStatus": effective_global_status,
+            "realStatus": real_st,
+            "mockStatus": mock_st,
             "createdAt": int(code_row["created_at"]),
             "updatedAt": int(code_row["updated_at"]),
             "ledger": ledger_items,
@@ -1437,21 +1984,16 @@ class StateStore:
         }
 
     def list_redeem_codes_with_ledgers(self) -> dict[str, Any]:
-        now_ms = self._now_ms()
-        with self.transaction() as conn:
-            eligible_ids, ineligible_accounts = self._sync_eligible_redeem_ledgers_in_tx(
-                conn, now_ms
+        with self.connection() as conn:
+            eligible_domains, ineligible_accounts, acc_by_id = (
+                self._collect_eligible_redeem_accounts(conn)
             )
-            acc_rows = conn.execute(
-                "SELECT id, nickname, server_name FROM game_accounts ORDER BY sort_order ASC, id ASC;"
-            ).fetchall()
-            acc_by_id = {int(r["id"]): r for r in acc_rows}
             code_rows = conn.execute(
                 "SELECT * FROM redeem_codes ORDER BY id DESC;"
             ).fetchall()
             items = [
                 self._serialize_redeem_code_with_ledger_in_tx(
-                    conn, c_row, acc_by_id, eligible_ids
+                    conn, c_row, acc_by_id, eligible_domains
                 )
                 for c_row in code_rows
             ]
@@ -1461,20 +2003,15 @@ class StateStore:
         }
 
     def get_redeem_code_detail(self, code_id: int) -> dict[str, Any] | None:
-        now_ms = self._now_ms()
-        with self.transaction() as conn:
+        with self.connection() as conn:
             code_row = conn.execute(
                 "SELECT * FROM redeem_codes WHERE id = ?;", (code_id,)
             ).fetchone()
             if code_row is None:
                 return None
-            eligible_ids, _ = self._sync_eligible_redeem_ledgers_in_tx(conn, now_ms)
-            acc_rows = conn.execute(
-                "SELECT id, nickname, server_name FROM game_accounts ORDER BY sort_order ASC, id ASC;"
-            ).fetchall()
-            acc_by_id = {int(r["id"]): r for r in acc_rows}
+            eligible_domains, _, acc_by_id = self._collect_eligible_redeem_accounts(conn)
             return self._serialize_redeem_code_with_ledger_in_tx(
-                conn, code_row, acc_by_id, eligible_ids
+                conn, code_row, acc_by_id, eligible_domains
             )
 
     def batch_register_redeem_codes(
@@ -1512,18 +2049,16 @@ class StateStore:
                 cursor = conn.execute(
                     """
                     INSERT INTO redeem_codes (
-                        code, code_norm, note, enabled, global_status, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, 'active', ?, ?);
+                        code, code_norm, note, enabled, global_status, real_status, mock_status, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, 'active', 'active', 'active', ?, ?);
                     """,
                     (literal, norm, clean_note, 1 if enabled else 0, now_ms, now_ms),
                 )
                 created_ids.append(int(cursor.lastrowid))
 
-            eligible_ids, _ = self._sync_eligible_redeem_ledgers_in_tx(conn, now_ms)
-            acc_rows = conn.execute(
-                "SELECT id, nickname, server_name FROM game_accounts ORDER BY sort_order ASC, id ASC;"
-            ).fetchall()
-            acc_by_id = {int(r["id"]): r for r in acc_rows}
+            eligible_domains, _, acc_by_id = self._sync_eligible_redeem_ledgers_in_tx(
+                conn, now_ms
+            )
 
             created_items: list[dict[str, Any]] = []
             for cid in created_ids:
@@ -1533,7 +2068,7 @@ class StateStore:
                 assert c_row is not None
                 created_items.append(
                     self._serialize_redeem_code_with_ledger_in_tx(
-                        conn, c_row, acc_by_id, eligible_ids
+                        conn, c_row, acc_by_id, eligible_domains
                     )
                 )
 
@@ -1571,6 +2106,8 @@ class StateStore:
                 params.append(1 if enabled else 0)
             if reactivate:
                 assignments.append("global_status = 'active'")
+                assignments.append("real_status = 'active'")
+                assignments.append("mock_status = 'active'")
                 if enabled is None:
                     assignments.append("enabled = 1")
 
@@ -1580,7 +2117,9 @@ class StateStore:
                 params,
             )
 
-            eligible_ids, _ = self._sync_eligible_redeem_ledgers_in_tx(conn, now_ms)
+            eligible_domains, _, acc_by_id = self._sync_eligible_redeem_ledgers_in_tx(
+                conn, now_ms
+            )
             if reactivate:
                 conn.execute(
                     """
@@ -1595,12 +2134,8 @@ class StateStore:
                 "SELECT * FROM redeem_codes WHERE id = ?;", (code_id,)
             ).fetchone()
             assert c_row is not None
-            acc_rows = conn.execute(
-                "SELECT id, nickname, server_name FROM game_accounts ORDER BY sort_order ASC, id ASC;"
-            ).fetchall()
-            acc_by_id = {int(r["id"]): r for r in acc_rows}
             return self._serialize_redeem_code_with_ledger_in_tx(
-                conn, c_row, acc_by_id, eligible_ids
+                conn, c_row, acc_by_id, eligible_domains
             )
 
     def retry_account_redeem_code(self, code_id: int, account_id: int) -> dict[str, Any]:
@@ -1612,19 +2147,25 @@ class StateStore:
             if c_row is None:
                 raise KeyError(f"游戏兑换码 #{code_id} 不存在")
             acc_row = conn.execute(
-                "SELECT id, desired_config_json FROM game_accounts WHERE id = ?;",
+                "SELECT id, desired_config_json, engine_binding_json FROM game_accounts WHERE id = ?;",
                 (account_id,),
             ).fetchone()
             if acc_row is None:
                 raise KeyError(f"角色档案 #{account_id} 不存在")
-            if str(c_row["global_status"]) == "expired":
+            acc_domain = self._account_redeem_domain(str(acc_row["engine_binding_json"]))
+            domain_status = (
+                str(c_row["mock_status"])
+                if acc_domain == "mock"
+                else str(c_row["real_status"])
+            )
+            if domain_status == "expired":
                 raise RuntimeError("该游戏兑换码已全局过期熔断，请先手动重新激活")
             if not self._is_auto_redeem_enabled(str(acc_row["desired_config_json"])):
                 raise RuntimeError("该角色尚未开启自动领取游戏兑换码（welfare.redeemCode）")
 
             ledger_row = conn.execute(
-                "SELECT status FROM redeem_code_ledger WHERE code_id = ? AND account_id = ?;",
-                (code_id, account_id),
+                "SELECT status FROM redeem_code_ledger WHERE code_id = ? AND account_id = ? AND domain = ?;",
+                (code_id, account_id, acc_domain),
             ).fetchone()
             if ledger_row is not None and str(ledger_row["status"]) in (
                 "redeemed",
@@ -1634,23 +2175,21 @@ class StateStore:
 
             conn.execute(
                 """
-                INSERT INTO redeem_code_ledger (code_id, account_id, status, message, updated_at)
-                VALUES (?, ?, 'pending', '', ?)
-                ON CONFLICT(code_id, account_id) DO UPDATE SET
+                INSERT INTO redeem_code_ledger (code_id, account_id, domain, status, message, updated_at)
+                VALUES (?, ?, ?, 'pending', '', ?)
+                ON CONFLICT(code_id, account_id, domain) DO UPDATE SET
                     status = 'pending',
                     message = '',
                     updated_at = excluded.updated_at;
                 """,
-                (code_id, account_id, now_ms),
+                (code_id, account_id, acc_domain, now_ms),
             )
 
-            eligible_ids, _ = self._sync_eligible_redeem_ledgers_in_tx(conn, now_ms)
-            all_acc_rows = conn.execute(
-                "SELECT id, nickname, server_name FROM game_accounts ORDER BY sort_order ASC, id ASC;"
-            ).fetchall()
-            acc_by_id = {int(r["id"]): r for r in all_acc_rows}
+            eligible_domains, _, acc_by_id = self._sync_eligible_redeem_ledgers_in_tx(
+                conn, now_ms
+            )
             return self._serialize_redeem_code_with_ledger_in_tx(
-                conn, c_row, acc_by_id, eligible_ids
+                conn, c_row, acc_by_id, eligible_domains
             )
 
     def delete_redeem_code(self, code_id: int) -> bool:
@@ -1661,27 +2200,29 @@ class StateStore:
     def list_pending_active_redeem_codes_for_account(
         self, account_id: int
     ) -> list[dict[str, Any]]:
-        now_ms = self._now_ms()
-        with self.transaction() as conn:
+        """纯只读查询指定角色在当前绑定执行域（mock / real）下的待领取有效游戏兑换码（零写副作用）。"""
+        with self.connection() as conn:
             acc = conn.execute(
-                "SELECT desired_config_json FROM game_accounts WHERE id = ?;",
+                "SELECT desired_config_json, engine_binding_json FROM game_accounts WHERE id = ?;",
                 (account_id,),
             ).fetchone()
             if acc is None or not self._is_auto_redeem_enabled(str(acc["desired_config_json"])):
                 return []
-            self._sync_eligible_redeem_ledgers_in_tx(conn, now_ms)
+            acc_domain = self._account_redeem_domain(str(acc["engine_binding_json"]))
+            status_col = "mock_status" if acc_domain == "mock" else "real_status"
             rows = conn.execute(
-                """
+                f"""
                 SELECT c.id AS code_id, c.code, c.note
                 FROM redeem_codes c
                 JOIN redeem_code_ledger l ON l.code_id = c.id
                 WHERE l.account_id = ?
+                  AND l.domain = ?
                   AND l.status = 'pending'
                   AND c.enabled = 1
-                  AND c.global_status = 'active'
+                  AND c.{status_col} = 'active'
                 ORDER BY c.id ASC;
                 """,
-                (account_id,),
+                (account_id, acc_domain),
             ).fetchall()
         return [
             {
@@ -1693,7 +2234,12 @@ class StateStore:
         ]
 
     def _project_welfare_redeem_snapshot_in_tx(
-        self, conn: sqlite3.Connection, account_id: int, now_ms: int
+        self,
+        conn: sqlite3.Connection,
+        account_id: int,
+        now_ms: int,
+        *,
+        domain: str,
     ) -> None:
         snap_row = conn.execute(
             "SELECT revision, modules_json FROM runtime_snapshots WHERE account_id = ?;",
@@ -1707,11 +2253,11 @@ class StateStore:
             SELECT c.code, l.message, l.updated_at
             FROM redeem_code_ledger l
             JOIN redeem_codes c ON c.id = l.code_id
-            WHERE l.account_id = ? AND l.status = 'redeemed'
+            WHERE l.account_id = ? AND l.domain = ? AND l.status = 'redeemed'
             ORDER BY l.updated_at DESC, c.id DESC
             LIMIT 15;
             """,
-            (account_id,),
+            (account_id, domain),
         ).fetchall()
 
         table_rows: list[dict[str, Any]] = []
@@ -1733,8 +2279,8 @@ class StateStore:
 
         total_redeemed_count = int(
             conn.execute(
-                "SELECT COUNT(*) FROM redeem_code_ledger WHERE account_id = ? AND status = 'redeemed';",
-                (account_id,),
+                "SELECT COUNT(*) FROM redeem_code_ledger WHERE account_id = ? AND domain = ? AND status = 'redeemed';",
+                (account_id, domain),
             ).fetchone()[0]
         )
 
@@ -1810,8 +2356,8 @@ class StateStore:
                 cursor = conn.execute(
                     """
                     INSERT INTO redeem_codes (
-                        code, code_norm, note, enabled, global_status, created_at, updated_at
-                    ) VALUES (?, ?, ?, 1, 'active', ?, ?);
+                        code, code_norm, note, enabled, global_status, real_status, mock_status, created_at, updated_at
+                    ) VALUES (?, ?, ?, 1, 'active', 'active', 'active', ?, ?);
                     """,
                     (trimmed, norm, note.strip(), now_ms, now_ms),
                 )
@@ -1826,7 +2372,9 @@ class StateStore:
             "code": str(row["code"]),
             "note": str(row["note"]),
             "enabled": bool(row["enabled"]),
-            "globalStatus": str(row["global_status"]),
+            "globalStatus": str(row["real_status"]),
+            "realStatus": str(row["real_status"]),
+            "mockStatus": str(row["mock_status"]),
             "createdAt": int(row["created_at"]),
         }
 
@@ -1838,30 +2386,56 @@ class StateStore:
         status: str,
         message: str = "",
         is_global_expired: bool = False,
+        domain: str | None = None,
+        epoch: str | None = None,
+        updated_at: int | None = None,
     ) -> None:
         effective_status = "skipped_expired" if is_global_expired else status
         if effective_status not in VALID_REDEEM_LEDGER_STATUSES:
             raise ValueError(f"非法的兑换码台账状态: {effective_status}")
 
-        now_ms = self._now_ms()
+        now_ms = updated_at if updated_at is not None else self._now_ms()
         with self.transaction() as conn:
+            acc = conn.execute(
+                "SELECT engine_binding_json FROM game_accounts WHERE id = ?;",
+                (account_id,),
+            ).fetchone()
+            if acc is None:
+                return
+            if epoch is not None and not self._verify_or_bind_epoch_in_tx(
+                conn, account_id, epoch, allow_bind=False
+            ):
+                return
+
+            bound_domain = self._account_redeem_domain(str(acc["engine_binding_json"]))
+            if domain is not None and domain in ("mock", "real") and domain != bound_domain:
+                # 拒绝跨执行域迟到写入污染当前角色台账
+                return
+            target_domain = bound_domain
+
             self._sync_eligible_redeem_ledgers_in_tx(conn, now_ms)
             conn.execute(
                 """
-                INSERT INTO redeem_code_ledger (code_id, account_id, status, message, updated_at)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(code_id, account_id) DO UPDATE SET
+                INSERT INTO redeem_code_ledger (code_id, account_id, domain, status, message, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(code_id, account_id, domain) DO UPDATE SET
                     status = excluded.status,
                     message = excluded.message,
                     updated_at = excluded.updated_at;
                 """,
-                (code_id, account_id, effective_status, message, now_ms),
+                (code_id, account_id, target_domain, effective_status, message, now_ms),
             )
             if is_global_expired:
-                conn.execute(
-                    "UPDATE redeem_codes SET global_status = 'expired', updated_at = ? WHERE id = ?;",
-                    (now_ms, code_id),
-                )
+                if target_domain == "mock":
+                    conn.execute(
+                        "UPDATE redeem_codes SET mock_status = 'expired', updated_at = ? WHERE id = ?;",
+                        (now_ms, code_id),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE redeem_codes SET real_status = 'expired', global_status = 'expired', updated_at = ? WHERE id = ?;",
+                        (now_ms, code_id),
+                    )
                 conn.execute(
                     """
                     UPDATE redeem_code_ledger
@@ -1869,12 +2443,137 @@ class StateStore:
                         message = CASE WHEN message = '' THEN ? ELSE message END,
                         updated_at = ?
                     WHERE code_id = ?
+                      AND domain = ?
                       AND status NOT IN ('redeemed', 'skipped_claimed');
                     """,
-                    (message or "全局过期熔断自动跳过", now_ms, code_id),
+                    (
+                        message or "全局过期熔断自动跳过",
+                        now_ms,
+                        code_id,
+                        target_domain,
+                    ),
                 )
             if effective_status == "redeemed":
-                self._project_welfare_redeem_snapshot_in_tx(conn, account_id, now_ms)
+                self._project_welfare_redeem_snapshot_in_tx(
+                    conn, account_id, now_ms, domain=target_domain
+                )
+
+    def upsert_engine_capabilities(
+        self,
+        engine_type: str,
+        capabilities: Mapping[str, str],
+        *,
+        updated_at: int | None = None,
+    ) -> None:
+        clean_type = str(engine_type or "").strip()
+        if not clean_type:
+            return
+        ts_ms = updated_at if updated_at is not None else self._now_ms()
+        payload_json = json.dumps(
+            {str(k): str(v) for k, v in capabilities.items()},
+            ensure_ascii=False,
+        )
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO engine_capability_projections (engine_type, capabilities_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(engine_type) DO UPDATE SET
+                    capabilities_json = excluded.capabilities_json,
+                    updated_at = excluded.updated_at;
+                """,
+                (clean_type, payload_json, ts_ms),
+            )
+
+    def get_engine_capabilities(self, engine_type: str) -> dict[str, str]:
+        clean_type = str(engine_type or "mock").strip() or "mock"
+        with self.connection() as conn:
+            row = conn.execute(
+                "SELECT capabilities_json FROM engine_capability_projections WHERE engine_type = ?;",
+                (clean_type,),
+            ).fetchone()
+        if row is None:
+            return {"default": "mock" if clean_type == "mock" else "unimplemented"}
+        try:
+            loaded = json.loads(row["capabilities_json"])
+            if isinstance(loaded, dict):
+                return {str(k): str(v) for k, v in loaded.items()}
+        except Exception:
+            pass
+        return {"default": "mock" if clean_type == "mock" else "unimplemented"}
+
+    def upsert_scheduling_projection(
+        self,
+        account_id: int,
+        *,
+        engine_type: str,
+        epoch: str,
+        config_revision: int,
+        projection_version: int,
+        projection: Mapping[str, Any],
+        updated_at: int | None = None,
+    ) -> bool:
+        ts_ms = updated_at if updated_at is not None else self._now_ms()
+        with self.transaction() as conn:
+            if not self._verify_or_bind_epoch_in_tx(
+                conn, account_id, epoch, allow_bind=True
+            ):
+                return False
+            conn.execute(
+                """
+                INSERT INTO scheduling_projections (
+                    account_id, engine_type, epoch, config_revision,
+                    projection_version, projection_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(account_id) DO UPDATE SET
+                    engine_type = excluded.engine_type,
+                    epoch = excluded.epoch,
+                    config_revision = excluded.config_revision,
+                    projection_version = excluded.projection_version,
+                    projection_json = excluded.projection_json,
+                    updated_at = excluded.updated_at;
+                """,
+                (
+                    account_id,
+                    str(engine_type or "wechat_vision"),
+                    str(epoch),
+                    int(config_revision),
+                    int(projection_version),
+                    json.dumps(dict(projection), ensure_ascii=False),
+                    ts_ms,
+                ),
+            )
+        return True
+
+    def clear_scheduling_projection(self, account_id: int) -> None:
+        with self.transaction() as conn:
+            conn.execute(
+                "DELETE FROM scheduling_projections WHERE account_id = ?;",
+                (account_id,),
+            )
+
+    def get_scheduling_projection(self, account_id: int) -> dict[str, Any] | None:
+        with self.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT account_id, engine_type, epoch, config_revision,
+                       projection_version, projection_json, updated_at
+                FROM scheduling_projections
+                WHERE account_id = ?;
+                """,
+                (account_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "accountId": int(row["account_id"]),
+            "engineType": str(row["engine_type"]),
+            "epoch": str(row["epoch"]),
+            "configRevision": int(row["config_revision"]),
+            "projectionVersion": int(row["projection_version"]),
+            "projection": json.loads(row["projection_json"]),
+            "updatedAt": int(row["updated_at"]),
+        }
 
 
 

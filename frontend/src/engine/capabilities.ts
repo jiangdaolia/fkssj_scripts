@@ -119,58 +119,83 @@ const LOG_CARD_TO_MODULE: Record<string, string> = {
   远征副本: 'battle.expedition',
 }
 
-const MVP_CONNECTED_MODULES = new Set<string>([
-  'island.basic',
-  'island.building',
-  'island.factory',
-  'island.farm',
-  'island.gather',
-  'island.resident',
-  'island.cargo',
-  'guild.order',
-  'welfare.daily',
-  'battle.trial',
-])
+const COMPOSITE_SECTION_MODULES: Record<string, readonly string[]> = {
+  'guild:联盟': ['guild.order', 'guild.aidAndTech'],
+}
+
+const COMPOSITE_LOG_CARD_MODULES: Record<string, readonly string[]> = {
+  联盟: ['guild.order', 'guild.aidAndTech', 'guild.fortification'],
+  海兽: ['island.pet.breed', 'island.pet.combat'],
+}
+
+function aggregateCompositeStatus(statuses: readonly CapabilityStatus[]): CapabilityStatus {
+  if (statuses.length === 0) return 'unimplemented'
+  if (statuses.every((s) => s === 'mock')) return 'mock'
+  const allConnected = statuses.every((s) => s === 'connected')
+  if (allConnected) return 'connected'
+  const hasConnectedOrPartial = statuses.some((s) => s === 'connected' || s === 'partial')
+  if (hasConnectedOrPartial) return 'partial'
+  return 'unimplemented'
+}
 
 export function formatCapabilityBadgeText(status: CapabilityStatus): string {
   if (status === 'connected') return '已实现'
+  if (status === 'partial') return '部分实现'
   if (status === 'mock') return '尚未实现（当前为模拟数据）'
   return '尚未实现'
 }
 
-export function buildFallbackAccountCapabilities(
-  engineType: EngineType
+export function deriveAccountCapabilitiesFromModules(
+  engineType: EngineType,
+  declaredModules?: Record<string, CapabilityStatus> | null
 ): AccountCapabilitiesPayload {
   const allModuleIds = new Set<string>([
     ...Object.values(SECTION_TO_MODULE),
     ...Object.values(DEMAND_TO_MODULE),
     ...Object.values(LOG_CARD_TO_MODULE),
   ])
+  for (const list of Object.values(COMPOSITE_SECTION_MODULES)) {
+    for (const modId of list) allModuleIds.add(modId)
+  }
+  for (const list of Object.values(COMPOSITE_LOG_CARD_MODULES)) {
+    for (const modId of list) allModuleIds.add(modId)
+  }
+
+  const fallback: CapabilityStatus = engineType === 'mock' ? 'mock' : 'unimplemented'
   const modules: Record<string, CapabilityStatus> = {}
   for (const modId of allModuleIds) {
     if (engineType === 'mock') {
       modules[modId] = 'mock'
     } else {
-      modules[modId] = MVP_CONNECTED_MODULES.has(modId) ? 'connected' : 'unimplemented'
+      const st = declaredModules?.[modId]
+      modules[modId] = st === 'connected' || st === 'partial' ? st : 'unimplemented'
     }
   }
 
-  const fallback: CapabilityStatus = engineType === 'mock' ? 'mock' : 'unimplemented'
   const sections: Record<string, CapabilityStatus> = {}
   const tabs: Record<string, TabCapabilitySummary> = {}
 
   for (const tab of SCHEMA_TABS) {
     let connectedCount = 0
+    let partialCount = 0
     let allMock = true
     for (const grp of tab.groups) {
       const secKey = `${tab.key}:${grp.label}`
-      const modId = SECTION_TO_MODULE[secKey] || ''
-      const st = modules[modId] || fallback
+      const compositeMods = COMPOSITE_SECTION_MODULES[secKey]
+      let st: CapabilityStatus
+      if (engineType !== 'mock' && compositeMods) {
+        st = aggregateCompositeStatus(compositeMods.map((m) => modules[m] || fallback))
+      } else {
+        const modId = SECTION_TO_MODULE[secKey] || ''
+        st = modules[modId] || fallback
+      }
       sections[secKey] = st
       if (st === 'connected') connectedCount++
+      else if (st === 'partial') partialCount++
       if (st !== 'mock') allMock = false
     }
     const totalCount = tab.groups.length
+    const activeGroupCount = connectedCount + partialCount
     if (engineType === 'mock' && allMock) {
       tabs[tab.key] = {
         status: 'mock',
@@ -178,18 +203,18 @@ export function buildFallbackAccountCapabilities(
         connectedCount: 0,
         totalCount,
       }
-    } else if (totalCount > 0 && connectedCount === totalCount) {
+    } else if (totalCount > 0 && connectedCount === totalCount && partialCount === 0) {
       tabs[tab.key] = {
         status: 'connected',
         label: '已实现',
         connectedCount,
         totalCount,
       }
-    } else if (connectedCount > 0) {
+    } else if (activeGroupCount > 0) {
       tabs[tab.key] = {
         status: 'partial',
-        label: `部分实现 ${connectedCount}/${totalCount}`,
-        connectedCount,
+        label: `部分实现 ${activeGroupCount}/${totalCount}`,
+        connectedCount: activeGroupCount,
         totalCount,
       }
     } else {
@@ -209,7 +234,14 @@ export function buildFallbackAccountCapabilities(
 
   const logCards: Record<string, CapabilityStatus> = {}
   for (const [cardName, modId] of Object.entries(LOG_CARD_TO_MODULE)) {
-    logCards[cardName] = modules[modId] || fallback
+    const compositeMods = COMPOSITE_LOG_CARD_MODULES[cardName]
+    if (engineType !== 'mock' && compositeMods) {
+      logCards[cardName] = aggregateCompositeStatus(
+        compositeMods.map((m) => modules[m] || fallback)
+      )
+    } else {
+      logCards[cardName] = modules[modId] || fallback
+    }
   }
 
   return {
@@ -220,6 +252,12 @@ export function buildFallbackAccountCapabilities(
     logCards,
     tabs,
   }
+}
+
+export function buildFallbackAccountCapabilities(
+  engineType: EngineType
+): AccountCapabilitiesPayload {
+  return deriveAccountCapabilitiesFromModules(engineType, null)
 }
 
 export function getSectionCapability(

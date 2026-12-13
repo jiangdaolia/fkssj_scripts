@@ -11,7 +11,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse, Response
 
 from backend.catalog.provider import CatalogProvider
-from backend.engine.lifecycle import recover_accounts_on_startup
+from backend.engine.lifecycle import AccountLifecycleScheduler, recover_accounts_on_startup
 from backend.engine.mock_engine import MockEngine
 from backend.engine.protocol import EngineSink, ExecutionEngine
 from backend.engine.real_engine import RealExecutionEngine
@@ -59,6 +59,7 @@ def create_app(
     assets = load_static_asset_bundle(resolved_assets_dir)
     store = StateStore(resolved_db_path, clock=clock)
     sink = EngineSink(store)
+    lifecycle = AccountLifecycleScheduler(store, sink)
     catalog = CatalogProvider(
         assets.seed_catalog,
         overrides_path=resolved_db_path.parent / "options-overrides.json",
@@ -82,8 +83,15 @@ def create_app(
     if engines is not None:
         resolved_engines.update(engines)
 
+    def _sync_engine_capability_projections() -> None:
+        for eng_type, eng in resolved_engines.items():
+            store.upsert_engine_capabilities(eng_type, eng.get_capabilities())
+
+    _sync_engine_capability_projections()
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        _sync_engine_capability_projections()
         await recover_accounts_on_startup(store, sink, resolved_engines, clock=clock)
         active_mock = resolved_engines.get("mock")
         if isinstance(active_mock, MockEngine):
@@ -91,6 +99,7 @@ def create_app(
         try:
             yield
         finally:
+            await lifecycle.shutdown()
             if isinstance(active_mock, MockEngine):
                 await active_mock.stop_background_loop()
 
@@ -102,6 +111,7 @@ def create_app(
     application.state.assets = assets
     application.state.store = store
     application.state.sink = sink
+    application.state.lifecycle = lifecycle
     application.state.catalog = catalog
     application.state.engines = resolved_engines
     application.state.frontend_dist_dir = resolved_dist_dir

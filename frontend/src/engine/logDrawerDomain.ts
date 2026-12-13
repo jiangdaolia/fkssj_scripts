@@ -124,6 +124,7 @@ export function normalizeModuleCategory(rawModule: string): string {
 
 export function formatCapabilityBadgeText(status: CapabilityStatus): string {
   if (status === 'connected') return '已实现'
+  if (status === 'partial') return '部分实现'
   if (status === 'mock') return '尚未实现（当前为模拟数据）'
   return '尚未实现'
 }
@@ -502,7 +503,8 @@ export function projectModuleCards(input: ProjectModuleCardsInput): ProjectedMod
       capability = 'mock'
     } else {
       const declared = input.capabilities[moduleName]
-      capability = declared === 'connected' ? 'connected' : 'unimplemented'
+      capability =
+        declared === 'connected' || declared === 'partial' ? declared : 'unimplemented'
     }
 
     const isStaticUnimplemented =

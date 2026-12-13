@@ -126,6 +126,33 @@ describe('两阶段启停轮询对账与全局兑换码纯领域模块 (roleLife
     expect(reconciled[1].roleCard.level).toBe(36)
     expect(reconciled[1].roleCard.powerText).toBe('148.2万')
 
+    // 验证后端两阶段停止中 (stopping) 与后台启动异常 (error) 的过渡对账
+    const stoppingAndError = reconcileRolesWithPlayerRecords(
+      [r3, makeRole({ id: 5, isStarted: true, runStatus: 'starting' })],
+      [
+        {
+          id: 3,
+          isStarted: false,
+          isOnline: false,
+          status: 'stopping',
+          runtime: { status: 'stopping', syncing: true, epoch: 'mock-3-ep', revision: 5 },
+          record: { isOnline: false, roleCard: r3.roleCard, roleEntities: null },
+        },
+        {
+          id: 5,
+          isStarted: true,
+          isOnline: false,
+          status: 'error',
+          runtime: { status: 'error', syncing: false, epoch: 'err-ep', revision: 1 },
+          record: { isOnline: false, roleCard: r3.roleCard, roleEntities: null },
+        },
+      ]
+    )
+    expect(stoppingAndError.map((r) => [r.id, r.runStatus])).toEqual([
+      [3, 'stopping'],
+      [5, 'error'],
+    ])
+
     const offlinePres = deriveRoleStatusPresentation(reconciled[3])
     expect(offlinePres.dotClass).toBe('offline')
     expect(offlinePres.statusText).toContain('离线')

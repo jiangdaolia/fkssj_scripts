@@ -19,7 +19,7 @@ from typing import Any, Callable, Iterable, Mapping
 
 from backend.engine.capabilities import (
     ALL_CAPABILITY_MODULE_IDS,
-    MVP_CONNECTED_REAL_MODULES,
+    LOG_CARD_TO_CAPABILITY_MODULE,
     CapabilityStatus,
     resolve_account_card_capabilities,
 )
@@ -50,42 +50,336 @@ class _RealAccountSession:
     started_at_ms: int
 
 
+@dataclass(frozen=True)
+class RealModuleExecutionContext:
+    session: _RealAccountSession
+    now_ms: int
+    window_title: str
+    pending_redeem_codes: tuple[dict[str, Any], ...]
+    projection_summary: Mapping[str, Any]
+
+
+RealModuleHandler = Callable[[RealModuleExecutionContext], dict[str, Any] | None]
+
+MODULE_ID_TO_PRIMARY_CARD: dict[str, str] = {
+    **{mod_id: card_name for card_name, mod_id in LOG_CARD_TO_CAPABILITY_MODULE.items()},
+    "island.basic": "登录与连接",
+    "island.gather": "资源",
+    "island.building": "建筑",
+    "island.factory": "工厂",
+    "island.farm": "农田",
+    "island.resident": "居民需求",
+    "island.cargo": "贸易港口",
+    "guild.order": "联盟",
+    "battle.trial": "试炼副本",
+    "welfare.daily": "福利",
+}
+
+
+def _handle_island_basic(ctx: RealModuleExecutionContext) -> dict[str, Any]:
+    session = ctx.session
+    return {
+        "updatedAt": ctx.now_ms,
+        "latest": {
+            "ts": ctx.now_ms,
+            "status": "running" if session.run_status == "running" else "waiting",
+            "title": (
+                "真实执行引擎已就绪"
+                if session.run_status == "running"
+                else "托管休息待命中（真实执行引擎）"
+            ),
+            "desc": f"绑定窗口：{ctx.window_title or '未指定窗口'} · 配置修订 #v{session.config_revision}",
+        },
+        "layout": {
+            "schemaVersion": 2,
+            "metrics": [
+                {"label": "执行引擎", "value": "本机真实视觉引擎"},
+                {"label": "运行状态", "value": "运行中" if session.run_status == "running" else "托管休息"},
+                {"label": "配置修订", "value": f"#v{session.config_revision}"},
+                {"label": "投影版本", "value": f"p{session.projection_version}"},
+            ],
+        },
+    }
+
+
+def _handle_island_gather(ctx: RealModuleExecutionContext) -> dict[str, Any]:
+    proj = ctx.session.projection
+    return {
+        "updatedAt": ctx.now_ms,
+        "latest": {
+            "ts": ctx.now_ms,
+            "status": "info",
+            "title": "等待实机采集同步",
+            "desc": "已接入基础原料采集与收集器子模块，待实机窗口首帧 OCR 刷新库存。",
+        },
+        "layout": {
+            "schemaVersion": 2,
+            "metrics": [
+                {"label": "库存上限基准", "value": str(proj.native_stock_cap)},
+                {"label": "淡水优先补仓", "value": str(proj.factory.fresh_water.effective_stock)},
+            ],
+        },
+    }
+
+
+def _handle_island_factory(ctx: RealModuleExecutionContext) -> dict[str, Any]:
+    proj = ctx.session.projection
+    active_prio_text = (
+        " > ".join(proj.factory.active_demand_priority)
+        if proj.factory.active_demand_priority
+        else "无激活需求源"
+    )
+    return {
+        "updatedAt": ctx.now_ms,
+        "latest": {
+            "ts": ctx.now_ms,
+            "status": "running" if proj.factory.enabled else "waiting",
+            "title": "内部排产投影已加载" if proj.factory.enabled else "工厂排产未开启",
+            "desc": f"生效需求源：{active_prio_text} · 备货上限 {proj.factory.effective_keep_stock}",
+        },
+        "layout": {
+            "schemaVersion": 2,
+            "metrics": [
+                {"label": "生效备货水位", "value": str(proj.factory.effective_keep_stock)},
+                {"label": "选种厂模式", "value": proj.factory.seed_factory.mode},
+                {"label": "兵工厂模式", "value": proj.factory.arsenal_factory.mode},
+                {"label": "收货开关", "value": "开启" if proj.factory.gain_enabled else "关闭"},
+            ],
+            "meta": {"schedulingProjection": ctx.projection_summary["factory"]},
+        },
+    }
+
+
+def _handle_island_farm(ctx: RealModuleExecutionContext) -> dict[str, Any]:
+    proj = ctx.session.projection
+    return {
+        "updatedAt": ctx.now_ms,
+        "latest": {
+            "ts": ctx.now_ms,
+            "status": "running" if proj.farm.enabled else "waiting",
+            "title": f"农田种植模式：{proj.farm.plant_mode}",
+            "desc": (
+                "允许缺种借用选种厂"
+                if proj.farm.use_seed_factory_on_shortage
+                else "不借用选种厂"
+            ),
+        },
+        "layout": {
+            "schemaVersion": 2,
+            "metrics": [
+                {"label": "种植模式", "value": proj.farm.plant_mode},
+                {"label": "自动收割", "value": "开启" if proj.farm.harvest_enabled else "关闭"},
+                {"label": "缺种借选种厂", "value": "开启" if proj.farm.use_seed_factory_on_shortage else "关闭"},
+            ],
+            "meta": {"schedulingProjection": ctx.projection_summary["farm"]},
+        },
+    }
+
+
+def _handle_island_resident(ctx: RealModuleExecutionContext) -> dict[str, Any]:
+    proj = ctx.session.projection
+    return {
+        "updatedAt": ctx.now_ms,
+        "latest": {
+            "ts": ctx.now_ms,
+            "status": "running" if proj.resident.enabled else "waiting",
+            "title": "居民订单已接入" if proj.resident.enabled else "居民订单未开启",
+            "desc": (
+                "仅消耗扣除预留后的自由库存"
+                if proj.resident.skip_production_required_orders
+                else "允许按优先级排产补缺"
+            ),
+        },
+        "layout": {"schemaVersion": 2},
+    }
+
+
+def _handle_island_cargo(ctx: RealModuleExecutionContext) -> dict[str, Any]:
+    proj = ctx.session.projection
+    return {
+        "updatedAt": ctx.now_ms,
+        "latest": {
+            "ts": ctx.now_ms,
+            "status": "running" if proj.trade.enabled else "waiting",
+            "title": "贸易订单已接入" if proj.trade.enabled else "贸易订单未开启",
+            "desc": (
+                f"每日装货上限：{proj.trade.daily_load_limit} 次"
+                if proj.trade.daily_load_limit > 0
+                else "每日装货上限：不限"
+            ),
+        },
+        "layout": {"schemaVersion": 2},
+    }
+
+
+def _handle_guild_order(ctx: RealModuleExecutionContext) -> dict[str, Any]:
+    gr = ctx.session.projection.guild_recruitment
+    return {
+        "updatedAt": ctx.now_ms,
+        "latest": {
+            "ts": ctx.now_ms,
+            "status": "running" if gr.enabled else "waiting",
+            "title": "联盟募兵子模块已接入" if gr.enabled else "联盟募兵未开启",
+            "desc": (
+                f"每日封顶 {gr.effective_daily_limit} 次"
+                + (
+                    f"（默认安全熔断，单槽≤{gr.slot_quantity_limit}）"
+                    if gr.using_default_circuit_breaker
+                    else "（按网页设定）"
+                )
+            ),
+        },
+        "layout": {
+            "schemaVersion": 2,
+            "metrics": [
+                {"label": "每日募兵上限", "value": str(gr.effective_daily_limit)},
+                {"label": "上限来源", "value": "安全熔断兜底" if gr.using_default_circuit_breaker else "网页设定"},
+                {"label": "缺货策略", "value": gr.shortage_action},
+            ],
+            "meta": {"schedulingProjection": ctx.projection_summary["guildRecruitment"]},
+        },
+    }
+
+
+def _handle_island_building(ctx: RealModuleExecutionContext) -> dict[str, Any]:
+    return {
+        "updatedAt": ctx.now_ms,
+        "latest": {
+            "ts": ctx.now_ms,
+            "status": "info",
+            "title": "基地建筑收取与经验气泡已接入",
+            "desc": "建筑建造/升级需求源尚未实现，已自动从排产需求优先级中安全跳过。",
+        },
+        "layout": {"schemaVersion": 2},
+    }
+
+
+def _handle_battle_trial(ctx: RealModuleExecutionContext) -> dict[str, Any]:
+    return {
+        "updatedAt": ctx.now_ms,
+        "latest": {
+            "ts": ctx.now_ms,
+            "status": "info",
+            "title": "免费经验试炼扫荡子模块已接入",
+            "desc": "仅执行零钻石免费扫荡，严禁触碰付费或广告按钮。",
+        },
+        "layout": {"schemaVersion": 2},
+    }
+
+
+def _handle_welfare_daily(ctx: RealModuleExecutionContext) -> dict[str, Any]:
+    return {
+        "updatedAt": ctx.now_ms,
+        "latest": {
+            "ts": ctx.now_ms,
+            "status": "info",
+            "title": "免费奖励与游戏兑换码子模块已接入",
+            "desc": f"当前待实机兑换口令：{len(ctx.pending_redeem_codes)} 条",
+        },
+        "layout": {
+            "schemaVersion": 2,
+            "metrics": [
+                {"label": "待兑换口令", "value": str(len(ctx.pending_redeem_codes))},
+            ],
+        },
+    }
+
+
+def _handle_generic_custom_module(ctx: RealModuleExecutionContext) -> dict[str, Any]:
+    return {
+        "updatedAt": ctx.now_ms,
+        "latest": {
+            "ts": ctx.now_ms,
+            "status": "info",
+            "title": "自定义子模块处理器已挂载",
+            "desc": "等待实机上报模块详情。",
+        },
+        "layout": {"schemaVersion": 2},
+    }
+
+
+def build_default_mvp_module_handlers() -> dict[str, RealModuleHandler]:
+    """返回首批 MVP 10 类已实现子模块处理器注册表。"""
+    return {
+        "island.basic": _handle_island_basic,
+        "island.gather": _handle_island_gather,
+        "island.building": _handle_island_building,
+        "island.factory": _handle_island_factory,
+        "island.farm": _handle_island_farm,
+        "island.resident": _handle_island_resident,
+        "island.cargo": _handle_island_cargo,
+        "guild.order": _handle_guild_order,
+        "battle.trial": _handle_battle_trial,
+        "welfare.daily": _handle_welfare_daily,
+    }
+
+
 class RealExecutionEngine:
-    """本机真实视觉执行引擎适配器（显式能力声明 + 只读排产投影 + 零 Mock 污染快照）。"""
+    """本机真实视觉执行引擎适配器（从实际挂载的 module_handlers 动态派生能力 + 只读排产投影 + 零 Mock 污染快照）。"""
 
     def __init__(
         self,
         sink: EngineSink,
         *,
+        module_handlers: Mapping[str, RealModuleHandler] | None = None,
         connected_modules: Iterable[str] | None = None,
+        engine_type: str = "wechat_vision",
         clock: Callable[[], int] | None = None,
         native_stock_cap: int = DEFAULT_NATIVE_STOCK_CAP,
         default_guild_daily_limit: int = DEFAULT_GUILD_ORDER_DAILY_LIMIT,
         default_guild_slot_quantity_limit: int = DEFAULT_GUILD_ORDER_SLOT_QUANTITY_LIMIT,
     ) -> None:
         self._sink = sink
+        self._engine_type = str(engine_type or "wechat_vision")
         self._clock = clock or _default_clock_ms
         self._native_stock_cap = max(1, int(native_stock_cap))
         self._default_guild_daily_limit = max(1, int(default_guild_daily_limit))
         self._default_guild_slot_quantity_limit = max(1, int(default_guild_slot_quantity_limit))
 
-        connected_set = (
-            frozenset(connected_modules)
-            if connected_modules is not None
-            else MVP_CONNECTED_REAL_MODULES
-        )
-        self._capabilities: dict[str, CapabilityStatus] = {
-            mod_id: ("connected" if mod_id in connected_set else "unimplemented")
-            for mod_id in ALL_CAPABILITY_MODULE_IDS
-        }
-        # 允许扩展声明额外自定义模块 ID
-        for extra_mod in connected_set:
-            if extra_mod not in self._capabilities:
-                self._capabilities[extra_mod] = "connected"
+        default_handlers = build_default_mvp_module_handlers()
+        if module_handlers is not None:
+            self._module_handlers: dict[str, RealModuleHandler] = dict(module_handlers)
+        elif connected_modules is not None:
+            self._module_handlers = {
+                str(mod_id): default_handlers.get(str(mod_id), _handle_generic_custom_module)
+                for mod_id in connected_modules
+            }
+        else:
+            self._module_handlers = default_handlers
+
+        self._capabilities: dict[str, CapabilityStatus] = {}
+        self._refresh_capabilities()
 
         self._sessions: dict[int, _RealAccountSession] = {}
         self._epoch_seq: int = 0
         self._redeem_refresh_count: int = 0
+
+    def _refresh_capabilities(self) -> None:
+        mounted = set(self._module_handlers.keys())
+        caps: dict[str, CapabilityStatus] = {
+            mod_id: ("connected" if mod_id in mounted else "unimplemented")
+            for mod_id in ALL_CAPABILITY_MODULE_IDS
+        }
+        for extra_mod in mounted:
+            if extra_mod not in caps:
+                caps[extra_mod] = "connected"
+        self._capabilities = caps
+        self._sink.store.upsert_engine_capabilities(
+            self._engine_type, self._capabilities, updated_at=self._clock()
+        )
+
+    def register_module_handler(self, module_id: str, handler: RealModuleHandler) -> None:
+        clean_id = str(module_id or "").strip()
+        if not clean_id:
+            raise ValueError("module_id 不能为空")
+        self._module_handlers[clean_id] = handler
+        self._refresh_capabilities()
+
+    def unregister_module_handler(self, module_id: str) -> None:
+        clean_id = str(module_id or "").strip()
+        if clean_id in self._module_handlers:
+            self._module_handlers.pop(clean_id, None)
+            self._refresh_capabilities()
 
     def get_capabilities(self) -> Mapping[str, CapabilityStatus]:
         return dict(self._capabilities)
@@ -131,204 +425,33 @@ class RealExecutionEngine:
         window_title: str,
         pending_redeem_codes: list[dict[str, Any]],
     ) -> dict[str, Any]:
-        """仅构建能力为 connected 的日志卡片载荷，绝不写入任何 unimplemented 模块。"""
-        card_caps = resolve_account_card_capabilities("wechat_vision", self._capabilities)
-        proj = session.projection
-        proj_summary = proj.to_summary_dict()
+        """仅执行已挂载的 module_handlers 构建活跃（connected / partial）日志卡片载荷，绝不写入任何 unimplemented 模块。"""
+        card_caps = resolve_account_card_capabilities(self._engine_type, self._capabilities)
+        proj_summary = session.projection.to_summary_dict()
+        ctx = RealModuleExecutionContext(
+            session=session,
+            now_ms=now_ms,
+            window_title=window_title,
+            pending_redeem_codes=tuple(pending_redeem_codes),
+            projection_summary=proj_summary,
+        )
         modules: dict[str, Any] = {}
 
-        if card_caps.get("登录与连接") == "connected":
-            modules["登录与连接"] = {
-                "updatedAt": now_ms,
-                "latest": {
-                    "ts": now_ms,
-                    "status": "running" if session.run_status == "running" else "waiting",
-                    "title": (
-                        "真实执行引擎已就绪"
-                        if session.run_status == "running"
-                        else "托管休息待命中（真实执行引擎）"
-                    ),
-                    "desc": f"绑定窗口：{window_title or '未指定窗口'} · 配置修订 #v{session.config_revision}",
-                },
-                "layout": {
-                    "schemaVersion": 2,
-                    "metrics": [
-                        {"label": "执行引擎", "value": "本机真实视觉引擎"},
-                        {"label": "运行状态", "value": "运行中" if session.run_status == "running" else "托管休息"},
-                        {"label": "配置修订", "value": f"#v{session.config_revision}"},
-                        {"label": "投影版本", "value": f"p{session.projection_version}"},
-                    ],
-                },
-            }
-
-        if card_caps.get("资源") == "connected":
-            modules["资源"] = {
-                "updatedAt": now_ms,
-                "latest": {
-                    "ts": now_ms,
-                    "status": "info",
-                    "title": "等待实机采集同步",
-                    "desc": "已接入基础原料采集与收集器子模块，待实机窗口首帧 OCR 刷新库存。",
-                },
-                "layout": {
-                    "schemaVersion": 2,
-                    "metrics": [
-                        {"label": "库存上限基准", "value": str(proj.native_stock_cap)},
-                        {"label": "淡水优先补仓", "value": str(proj.factory.fresh_water.effective_stock)},
-                    ],
-                },
-            }
-
-        if card_caps.get("工厂") == "connected":
-            active_prio_text = (
-                " > ".join(proj.factory.active_demand_priority)
-                if proj.factory.active_demand_priority
-                else "无激活需求源"
-            )
-            modules["工厂"] = {
-                "updatedAt": now_ms,
-                "latest": {
-                    "ts": now_ms,
-                    "status": "running" if proj.factory.enabled else "waiting",
-                    "title": "内部排产投影已加载" if proj.factory.enabled else "工厂排产未开启",
-                    "desc": f"生效需求源：{active_prio_text} · 备货上限 {proj.factory.effective_keep_stock}",
-                },
-                "layout": {
-                    "schemaVersion": 2,
-                    "metrics": [
-                        {"label": "生效备货水位", "value": str(proj.factory.effective_keep_stock)},
-                        {"label": "选种厂模式", "value": proj.factory.seed_factory.mode},
-                        {"label": "兵工厂模式", "value": proj.factory.arsenal_factory.mode},
-                        {"label": "收货开关", "value": "开启" if proj.factory.gain_enabled else "关闭"},
-                    ],
-                    "meta": {"schedulingProjection": proj_summary["factory"]},
-                },
-            }
-
-        if card_caps.get("农田") == "connected":
-            modules["农田"] = {
-                "updatedAt": now_ms,
-                "latest": {
-                    "ts": now_ms,
-                    "status": "running" if proj.farm.enabled else "waiting",
-                    "title": f"农田种植模式：{proj.farm.plant_mode}",
-                    "desc": (
-                        "允许缺种借用选种厂"
-                        if proj.farm.use_seed_factory_on_shortage
-                        else "不借用选种厂"
-                    ),
-                },
-                "layout": {
-                    "schemaVersion": 2,
-                    "metrics": [
-                        {"label": "种植模式", "value": proj.farm.plant_mode},
-                        {"label": "自动收割", "value": "开启" if proj.farm.harvest_enabled else "关闭"},
-                        {"label": "缺种借选种厂", "value": "开启" if proj.farm.use_seed_factory_on_shortage else "关闭"},
-                    ],
-                    "meta": {"schedulingProjection": proj_summary["farm"]},
-                },
-            }
-
-        if card_caps.get("居民需求") == "connected":
-            modules["居民需求"] = {
-                "updatedAt": now_ms,
-                "latest": {
-                    "ts": now_ms,
-                    "status": "running" if proj.resident.enabled else "waiting",
-                    "title": "居民订单已接入" if proj.resident.enabled else "居民订单未开启",
-                    "desc": (
-                        "仅消耗扣除预留后的自由库存"
-                        if proj.resident.skip_production_required_orders
-                        else "允许按优先级排产补缺"
-                    ),
-                },
-                "layout": {"schemaVersion": 2},
-            }
-
-        if card_caps.get("贸易港口") == "connected":
-            modules["贸易港口"] = {
-                "updatedAt": now_ms,
-                "latest": {
-                    "ts": now_ms,
-                    "status": "running" if proj.trade.enabled else "waiting",
-                    "title": "贸易订单已接入" if proj.trade.enabled else "贸易订单未开启",
-                    "desc": (
-                        f"每日装货上限：{proj.trade.daily_load_limit} 次"
-                        if proj.trade.daily_load_limit > 0
-                        else "每日装货上限：不限"
-                    ),
-                },
-                "layout": {"schemaVersion": 2},
-            }
-
-        if card_caps.get("联盟") == "connected":
-            gr = proj.guild_recruitment
-            modules["联盟"] = {
-                "updatedAt": now_ms,
-                "latest": {
-                    "ts": now_ms,
-                    "status": "running" if gr.enabled else "waiting",
-                    "title": "联盟募兵子模块已接入" if gr.enabled else "联盟募兵未开启",
-                    "desc": (
-                        f"每日封顶 {gr.effective_daily_limit} 次"
-                        + (
-                            f"（默认安全熔断，单槽≤{gr.slot_quantity_limit}）"
-                            if gr.using_default_circuit_breaker
-                            else "（按网页设定）"
-                        )
-                    ),
-                },
-                "layout": {
-                    "schemaVersion": 2,
-                    "metrics": [
-                        {"label": "每日募兵上限", "value": str(gr.effective_daily_limit)},
-                        {"label": "上限来源", "value": "安全熔断兜底" if gr.using_default_circuit_breaker else "网页设定"},
-                        {"label": "缺货策略", "value": gr.shortage_action},
-                    ],
-                    "meta": {"schedulingProjection": proj_summary["guildRecruitment"]},
-                },
-            }
-
-        if card_caps.get("建筑") == "connected":
-            modules["建筑"] = {
-                "updatedAt": now_ms,
-                "latest": {
-                    "ts": now_ms,
-                    "status": "info",
-                    "title": "基地建筑收取与经验气泡已接入",
-                    "desc": "建筑建造/升级需求源尚未实现，已自动从排产需求优先级中安全跳过。",
-                },
-                "layout": {"schemaVersion": 2},
-            }
-
-        if card_caps.get("试炼副本") == "connected":
-            modules["试炼副本"] = {
-                "updatedAt": now_ms,
-                "latest": {
-                    "ts": now_ms,
-                    "status": "info",
-                    "title": "免费经验试炼扫荡子模块已接入",
-                    "desc": "仅执行零钻石免费扫荡，严禁触碰付费或广告按钮。",
-                },
-                "layout": {"schemaVersion": 2},
-            }
-
-        if card_caps.get("福利") == "connected":
-            modules["福利"] = {
-                "updatedAt": now_ms,
-                "latest": {
-                    "ts": now_ms,
-                    "status": "info",
-                    "title": "免费奖励与游戏兑换码子模块已接入",
-                    "desc": f"当前待实机兑换口令：{len(pending_redeem_codes)} 条",
-                },
-                "layout": {
-                    "schemaVersion": 2,
-                    "metrics": [
-                        {"label": "待兑换口令", "value": str(len(pending_redeem_codes))},
-                    ],
-                },
-            }
+        for mod_id, handler in self._module_handlers.items():
+            payload = handler(ctx)
+            if not isinstance(payload, dict):
+                continue
+            target_card = MODULE_ID_TO_PRIMARY_CARD.get(mod_id)
+            if target_card and ("updatedAt" in payload or "latest" in payload or "layout" in payload):
+                if card_caps.get(target_card) in ("connected", "partial"):
+                    modules[target_card] = payload
+            else:
+                for card_key, card_val in payload.items():
+                    if isinstance(card_val, dict) and card_caps.get(card_key) in (
+                        "connected",
+                        "partial",
+                    ):
+                        modules[card_key] = card_val
 
         return modules
 
@@ -380,6 +503,15 @@ class RealExecutionEngine:
             window_title=window_title,
             session=session,
         )
+        await self._sink.push_scheduling_projection(
+            session.account_id,
+            engine_type=self._engine_type,
+            epoch=session.epoch,
+            config_revision=session.config_revision,
+            projection_version=session.projection_version,
+            projection=session.projection.to_summary_dict(),
+            updated_at=now_ms,
+        )
         await self._sink.push_snapshot(
             session.account_id,
             epoch=session.epoch,
@@ -407,6 +539,7 @@ class RealExecutionEngine:
         now_ms = self._clock()
         cfg_copy = copy.deepcopy(desired_config)
         epoch = self._next_epoch(account_id, now_ms)
+        await self._sink.activate_epoch(account_id, epoch)
         projection = self._project_for_config(cfg_copy)
         run_status = (
             "running"
@@ -449,6 +582,7 @@ class RealExecutionEngine:
     async def stop(self, account_id: int) -> None:
         session = self._sessions.pop(account_id, None)
         now_ms = self._clock()
+        await self._sink.clear_scheduling_projection(account_id)
         await self._sink.freeze_snapshot(account_id)
         if session is not None:
             await self._sink.append_event(
@@ -511,5 +645,8 @@ WeChatVisionEngine = RealExecutionEngine
 
 __all__ = [
     "RealExecutionEngine",
+    "RealModuleExecutionContext",
+    "RealModuleHandler",
     "WeChatVisionEngine",
+    "build_default_mvp_module_handlers",
 ]

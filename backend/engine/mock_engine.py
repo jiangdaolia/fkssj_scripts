@@ -390,16 +390,36 @@ class MockEngine:
             "loaded": {"world": True, "system": True, "private": True, "guild": True},
         }
 
-    def _append_deterministic_chat_message(
+    @staticmethod
+    def _finalize_chat_state_copy(chat_state: Mapping[str, Any], *, epoch: str) -> dict[str, Any]:
+        msgs = list(chat_state.get("messages", []))
+        if len(msgs) > MAX_CHAT_MESSAGES:
+            msgs = msgs[-MAX_CHAT_MESSAGES:]
+        seq = int(chat_state.get("chatSeq", 0))
+        return {
+            "epoch": epoch,
+            "chatSeq": seq,
+            "cursor": f"chat:{epoch}:{seq}",
+            "messages": msgs,
+            "order": [str(m["id"]) for m in msgs],
+            "peers": list(chat_state.get("peers", [])),
+            "loaded": dict(
+                chat_state.get(
+                    "loaded",
+                    {"world": True, "system": True, "private": True, "guild": True},
+                )
+            ),
+        }
+
+    def _append_deterministic_chat_message_inplace(
         self,
         chat_state: dict[str, Any],
         *,
         account_id: int,
         epoch: str,
         step_ts_ms: int,
-    ) -> dict[str, Any]:
-        next_state = copy.deepcopy(chat_state)
-        next_seq = int(next_state.get("chatSeq", 0)) + 1
+    ) -> None:
+        next_seq = int(chat_state.get("chatSeq", 0)) + 1
         slot = step_ts_ms // TICK_STEP_MS
         channels = ("world", "guild", "private", "system")
         ch = channels[_det_int(self._seed, "chat-ch", account_id, slot, low=0, high=3)]
@@ -423,7 +443,9 @@ class MockEngine:
             ),
         }
         pool = templates[ch]
-        pid, sender_name, text = pool[_det_int(self._seed, "chat-tpl", account_id, slot, low=0, high=len(pool) - 1)]
+        pid, sender_name, text = pool[
+            _det_int(self._seed, "chat-tpl", account_id, slot, low=0, high=len(pool) - 1)
+        ]
         peer_id = ""
         if ch == "private":
             peer_id = "peer_captain" if pid == "p_201" else "peer_merchant"
@@ -438,17 +460,30 @@ class MockEngine:
             "sender": {"playerId": pid, "nickname": sender_name},
             "msgSeq": next_seq,
         }
-        messages = list(next_state.get("messages", []))
+        messages: list[dict[str, Any]] = chat_state["messages"]
         messages.append(new_msg)
-        if len(messages) > MAX_CHAT_MESSAGES:
-            messages = messages[-MAX_CHAT_MESSAGES:]
+        if len(messages) > MAX_CHAT_MESSAGES * 2:
+            del messages[:-MAX_CHAT_MESSAGES]
+        chat_state["epoch"] = epoch
+        chat_state["chatSeq"] = next_seq
+        chat_state["cursor"] = f"chat:{epoch}:{next_seq}"
 
-        next_state["epoch"] = epoch
-        next_state["chatSeq"] = next_seq
-        next_state["cursor"] = f"chat:{epoch}:{next_seq}"
-        next_state["messages"] = messages
-        next_state["order"] = [str(m["id"]) for m in messages]
-        return next_state
+    def _append_deterministic_chat_message(
+        self,
+        chat_state: dict[str, Any],
+        *,
+        account_id: int,
+        epoch: str,
+        step_ts_ms: int,
+    ) -> dict[str, Any]:
+        work = self._finalize_chat_state_copy(chat_state, epoch=epoch)
+        self._append_deterministic_chat_message_inplace(
+            work,
+            account_id=account_id,
+            epoch=epoch,
+            step_ts_ms=step_ts_ms,
+        )
+        return self._finalize_chat_state_copy(work, epoch=epoch)
 
     def _build_role_card(
         self,
@@ -530,10 +565,14 @@ class MockEngine:
         target_pos = (
             map_cities[0]["position"] if map_cities else {"x": 142, "y": 338}
         )
-        progress = round(((slot % 10) + 1) / 10.0, 2)
+        march_total_sec = 200
+        elapsed_sec = (((slot * 5) + account_id * 35) % 180) + 10
+        remain_sec = march_total_sec - elapsed_sec
+        start_at_sec = server_sec - elapsed_sec
+        end_at_sec = start_at_sec + march_total_sec
+        progress = elapsed_sec / march_total_sec
         cur_x = int(home_pos["x"] + (target_pos["x"] - home_pos["x"]) * progress)
         cur_y = int(home_pos["y"] + (target_pos["y"] - home_pos["y"]) * progress)
-        remain_sec = int((1.0 - progress) * 180) + 15
 
         map_fleets = [
             {
@@ -551,8 +590,8 @@ class MockEngine:
                 "status": "marching",
                 "task": f"前往 {map_cities[0]['name'] if map_cities else '珊瑚港'} 驻防",
                 "route": {
-                    "startAt": server_sec - 120,
-                    "endAt": server_sec + remain_sec,
+                    "startAt": start_at_sec,
+                    "endAt": end_at_sec,
                     "from": home_pos,
                     "to": target_pos,
                     "progress": progress,
@@ -2076,6 +2115,7 @@ class MockEngine:
         async with self._lock:
             now_ms = self._clock()
             epoch = self._next_deterministic_epoch(account_id, now_ms)
+            await self._sink.activate_epoch(account_id, epoch)
             hosting_time = str(desired_config.get("basic", {}).get("hostingTime", "") or "")
             run_status = "running" if is_within_hosting_window(hosting_time, now_ms) else "resting"
 
@@ -2119,6 +2159,7 @@ class MockEngine:
                 "runStatus": run_status,
                 "lastTickMs": now_ms,
                 "effectiveSimTsMs": now_ms,
+                "runningEvenTicks": 0,
                 "chatState": chat_state,
             }
 
@@ -2202,46 +2243,235 @@ class MockEngine:
                     account_id, session["desiredConfig"], now_ms=now_ms
                 )
 
-    def _plan_tick_timestamps(
-        self, start_ms: int, target_ms: int, hosting_time: str
-    ) -> list[int]:
-        """规划从 (start_ms, target_ms] 的确定性虚拟时钟步进序列。
+    async def _advance_single_account_grid_unlocked(
+        self, account_id: int, session: dict[str, Any], target_ms: int
+    ) -> None:
+        """严格按固定 5,000ms 离散逻辑网格从 (lastTickMs // 5000 + 1) 推进至 (target_ms // 5000)。
 
-        - 5 分钟以内（<= 60 个 5s 槽）：逐个 5,000ms 离散网格精确推进；
-        - 跨大时段手工拨钟（如跨数小时或数天）：精确捕获区间内所有分钟级托管时间窗进出切换点，
-          并在末端补齐最近 4 个 5s 槽与 target_ms，保证跨午夜边界切换 100% 精准且毫秒级完成。
+        无论外部以一次 advance_to(T) 还是任意分段子调用 advance_to(t1), advance_to(t2), ..., advance_to(T)
+        推进到同一终点 T，遍历的逻辑槽序列、生成的聊天消息与游标、快照 revision 与事件历史均 100% 幂等一致。
         """
-        if target_ms <= start_ms:
-            return []
+        last_ms = int(session["lastTickMs"])
+        if target_ms <= last_ms:
+            return
 
-        first_grid = ((start_ms // TICK_STEP_MS) + 1) * TICK_STEP_MS
-        if target_ms - start_ms <= 300_000:
-            points = list(range(first_grid, target_ms + 1, TICK_STEP_MS))
-            if not points or points[-1] != target_ms:
-                points.append(target_ms)
-            return points
+        start_slot = last_ms // TICK_STEP_MS
+        end_slot = target_ms // TICK_STEP_MS
+        if end_slot <= start_slot:
+            session["lastTickMs"] = target_ms
+            return
 
-        planned: set[int] = set()
-        # 按分钟扫描托管时间窗状态变化精确边界（最多扫描最近 48 小时，超长拨钟聚焦最后 48 小时与首尾）
-        scan_start = start_ms
-        if target_ms - start_ms > 48 * 3600 * 1000:
-            planned.add(start_ms + TICK_STEP_MS)
-            scan_start = target_ms - 48 * 3600 * 1000
+        desired_config = session["desiredConfig"]
+        hosting_time = str(desired_config.get("basic", {}).get("hostingTime", "") or "")
+        epoch = str(session["epoch"])
+        work_chat = self._finalize_chat_state_copy(session["chatState"], epoch=epoch)
 
-        prev_in_win = is_within_hosting_window(hosting_time, scan_start)
-        first_min_boundary = ((scan_start // 60_000) + 1) * 60_000
-        for minute_ts in range(first_min_boundary, target_ms + 1, 60_000):
-            cur_in_win = is_within_hosting_window(hosting_time, minute_ts)
-            if cur_in_win != prev_in_win:
-                planned.add(minute_ts)
-                prev_in_win = cur_in_win
+        redeem_enabled = bool(desired_config.get("welfare", {}).get("redeemCode", True))
+        get_pending = getattr(
+            self._sink.store, "list_pending_active_redeem_codes_for_account", None
+        )
+        has_unconsumed_redeem = bool(
+            redeem_enabled and get_pending is not None and get_pending(account_id)
+        )
 
-        tail_start = max(first_grid, ((target_ms // TICK_STEP_MS) - 3) * TICK_STEP_MS)
-        for grid_ts in range(tail_start, target_ms + 1, TICK_STEP_MS):
-            if grid_ts > start_ms:
-                planned.add(grid_ts)
-        planned.add(target_ms)
-        return sorted(ts for ts in planned if ts > start_ms)
+        revision_delta = 0
+        last_snap_record: dict[str, Any] | None = None
+        last_odd_chat_ts: int | None = None
+        queued_events: list[dict[str, Any]] = []
+
+        async def _flush_batch() -> None:
+            nonlocal revision_delta, last_snap_record, last_odd_chat_ts, queued_events
+            if revision_delta > 0 and last_snap_record is not None:
+                acc = self._sink.store.get_account(account_id)
+                snap = self._sink.store.get_runtime_snapshot(account_id)
+                nickname = str(acc["nickname"]) if acc else f"角色#{account_id}"
+                server_name = str(acc["serverName"]) if acc else "S1"
+                rec_status = str(last_snap_record["run_status"])
+                rec_sim_ts = int(last_snap_record["sim_ts_ms"])
+                rec_wall_ts = int(last_snap_record["wall_ts_ms"])
+                rec_chat = last_snap_record["chat_state"]
+                rec_evt = last_snap_record["evt_spec"]
+
+                role_entities = self._build_role_entities(account_id, rec_sim_ts)
+                role_card = self._build_role_card(
+                    account_id,
+                    server_name=server_name,
+                    run_status=rec_status,
+                    sim_ts_ms=rec_sim_ts,
+                    wall_ts_ms=rec_wall_ts,
+                )
+                prev_welfare = (
+                    snap["modules"].get("福利")
+                    if snap and isinstance(snap.get("modules"), Mapping)
+                    else None
+                )
+                modules = self._build_all_25_modules(
+                    account_id,
+                    epoch=epoch,
+                    nickname=nickname,
+                    run_status=rec_status,
+                    desired_config=desired_config,
+                    role_card=role_card,
+                    role_entities=role_entities,
+                    chat_state=rec_chat,
+                    existing_welfare=prev_welfare,
+                    sim_ts_ms=rec_sim_ts,
+                    wall_ts_ms=rec_wall_ts,
+                )
+                if rec_evt is not None:
+                    target_mod = rec_evt["module"]
+                    if target_mod in modules and isinstance(modules[target_mod], dict):
+                        modules[target_mod]["latest"] = {
+                            "ts": rec_wall_ts,
+                            "status": rec_evt["status"],
+                            "title": rec_evt["title"],
+                            "desc": rec_evt["desc"],
+                            "gains": rec_evt["gains"],
+                        }
+                        modules[target_mod]["updatedAt"] = rec_wall_ts
+
+                await self._sink.push_snapshot(
+                    account_id,
+                    epoch=epoch,
+                    online=True,
+                    run_status=rec_status,
+                    role_card=role_card,
+                    role_entities=role_entities,
+                    modules=modules,
+                    chat_state=rec_chat,
+                    updated_at=rec_wall_ts,
+                    revision_delta=revision_delta,
+                )
+
+            if last_odd_chat_ts is not None:
+                await self._sink.push_chat_delta(
+                    account_id,
+                    epoch=epoch,
+                    chat_state=self._finalize_chat_state_copy(work_chat, epoch=epoch),
+                    updated_at=last_odd_chat_ts,
+                )
+
+            if queued_events:
+                await self._sink.append_events_batch(account_id, queued_events)
+
+            revision_delta = 0
+            last_snap_record = None
+            last_odd_chat_ts = None
+            queued_events = []
+
+        cached_min_bucket: int | None = None
+        cached_in_win = True
+
+        for slot in range(start_slot + 1, end_slot + 1):
+            grid_ts = slot * TICK_STEP_MS
+            min_bucket = grid_ts // 60_000
+            if min_bucket != cached_min_bucket:
+                cached_min_bucket = min_bucket
+                cached_in_win = is_within_hosting_window(hosting_time, grid_ts)
+
+            next_status = "running" if cached_in_win else "resting"
+            prev_status = str(session["runStatus"])
+
+            if next_status != prev_status:
+                session["runStatus"] = next_status
+                if next_status == "running":
+                    session["effectiveSimTsMs"] = grid_ts
+                    session["runningEvenTicks"] = 0
+                revision_delta += 1
+                last_snap_record = {
+                    "run_status": next_status,
+                    "sim_ts_ms": int(session["effectiveSimTsMs"]),
+                    "wall_ts_ms": grid_ts,
+                    "chat_state": self._finalize_chat_state_copy(work_chat, epoch=epoch),
+                    "evt_spec": None,
+                }
+                last_odd_chat_ts = None
+                queued_events.append(
+                    {
+                        "epoch": epoch,
+                        "ts": grid_ts,
+                        "module": "登录与连接",
+                        "status": "waiting" if next_status == "resting" else "info",
+                        "title": "切入托管休息" if next_status == "resting" else "结束托管休息恢复运行",
+                        "desc": f"按托管时间窗 ({hosting_time or '全天'}) 自动切换状态。",
+                        "payload": {
+                            "waitReason": (
+                                f"位于托管时间窗 ({hosting_time}) 之外"
+                                if next_status == "resting"
+                                else ""
+                            ),
+                            "errorReason": "",
+                            "kv": [],
+                            "gains": [],
+                            "meta": {},
+                        },
+                    }
+                )
+                if next_status == "running" and has_unconsumed_redeem:
+                    session["chatState"] = self._finalize_chat_state_copy(work_chat, epoch=epoch)
+                    await _flush_batch()
+                    await self._consume_pending_redeem_codes_for_account(
+                        account_id, desired_config, now_ms=grid_ts
+                    )
+                    has_unconsumed_redeem = False
+                continue
+
+            if next_status == "resting":
+                continue
+
+            self._append_deterministic_chat_message_inplace(
+                work_chat,
+                account_id=account_id,
+                epoch=epoch,
+                step_ts_ms=grid_ts,
+            )
+
+            if slot % 2 == 1:
+                last_odd_chat_ts = grid_ts
+                continue
+
+            session["effectiveSimTsMs"] = grid_ts
+            running_even_ticks = int(session.get("runningEvenTicks", 0)) + 1
+            session["runningEvenTicks"] = running_even_ticks
+            evt_spec = self._build_deterministic_step_event(account_id, desired_config, grid_ts)
+            revision_delta += 1
+            last_snap_record = {
+                "run_status": "running",
+                "sim_ts_ms": grid_ts,
+                "wall_ts_ms": grid_ts,
+                "chat_state": self._finalize_chat_state_copy(work_chat, epoch=epoch),
+                "evt_spec": evt_spec,
+            }
+            last_odd_chat_ts = None
+            if running_even_ticks <= 20 or running_even_ticks % 60 == 0:
+                queued_events.append(
+                    {
+                        "epoch": epoch,
+                        "ts": grid_ts,
+                        "module": evt_spec["module"],
+                        "status": evt_spec["status"],
+                        "title": evt_spec["title"],
+                        "desc": evt_spec["desc"],
+                        "payload": {
+                            "waitReason": "",
+                            "errorReason": "",
+                            "kv": evt_spec["kv"],
+                            "gains": evt_spec["gains"],
+                            "meta": {},
+                        },
+                    }
+                )
+            if has_unconsumed_redeem:
+                session["chatState"] = self._finalize_chat_state_copy(work_chat, epoch=epoch)
+                await _flush_batch()
+                await self._consume_pending_redeem_codes_for_account(
+                    account_id, desired_config, now_ms=grid_ts
+                )
+                has_unconsumed_redeem = False
+
+        session["chatState"] = self._finalize_chat_state_copy(work_chat, epoch=epoch)
+        session["lastTickMs"] = target_ms
+        await _flush_batch()
 
     async def advance_to(
         self, target_ts_ms: int, *, account_id: int | None = None
@@ -2258,13 +2488,7 @@ class MockEngine:
                 session = self._sessions.get(aid)
                 if session is None:
                     continue
-                last_ms = int(session["lastTickMs"])
-                hosting_time = str(
-                    session["desiredConfig"].get("basic", {}).get("hostingTime", "") or ""
-                )
-                tick_points = self._plan_tick_timestamps(last_ms, int(target_ts_ms), hosting_time)
-                for step_ts in tick_points:
-                    await self._step_single_account_unlocked(aid, session, step_ts)
+                await self._advance_single_account_grid_unlocked(aid, session, int(target_ts_ms))
 
                 snap = self._sink.store.get_runtime_snapshot(aid)
                 summaries[aid] = {
@@ -2298,6 +2522,8 @@ class MockEngine:
         session["lastTickMs"] = now_ms
         if next_status == "running":
             session["effectiveSimTsMs"] = now_ms
+            if prev_status != "running":
+                session["runningEvenTicks"] = 0
 
         sim_ts_ms = int(session["effectiveSimTsMs"])
         acc = self._sink.store.get_account(account_id)
@@ -2376,123 +2602,6 @@ class MockEngine:
                 account_id, desired_config, now_ms=now_ms
             )
 
-    async def _step_single_account_unlocked(
-        self, account_id: int, session: dict[str, Any], step_ts_ms: int
-    ) -> None:
-        desired_config = session["desiredConfig"]
-        hosting_time = str(desired_config.get("basic", {}).get("hostingTime", "") or "")
-        in_window = is_within_hosting_window(hosting_time, step_ts_ms)
-        next_status = "running" if in_window else "resting"
-        prev_status = str(session["runStatus"])
-
-        # 1. 跨入或跨出托管时间窗：执行状态切换
-        if next_status != prev_status:
-            await self._apply_config_or_clock_transition_unlocked(
-                account_id,
-                session,
-                desired_config=desired_config,
-                config_revision=int(session["configRevision"]),
-                now_ms=step_ts_ms,
-                is_config_update=False,
-            )
-            return
-
-        session["lastTickMs"] = step_ts_ms
-
-        # 2. 处于托管休息期间：保持 online=True，彻底暂停业务演进、聊天增量与兑换码消费
-        if next_status == "resting":
-            return
-
-        # 3. 活跃运行态步进：奇数槽执行轻量纯聊天增量（不递增业务 revision），偶数槽推进 25 类模块快照与事件
-        epoch = str(session["epoch"])
-        slot = step_ts_ms // TICK_STEP_MS
-        next_chat = self._append_deterministic_chat_message(
-            session["chatState"],
-            account_id=account_id,
-            epoch=epoch,
-            step_ts_ms=step_ts_ms,
-        )
-        session["chatState"] = next_chat
-
-        if slot % 2 == 1:
-            await self._sink.push_chat_delta(
-                account_id,
-                epoch=epoch,
-                chat_state=next_chat,
-            )
-            return
-
-        session["effectiveSimTsMs"] = step_ts_ms
-        acc = self._sink.store.get_account(account_id)
-        snap = self._sink.store.get_runtime_snapshot(account_id)
-        nickname = str(acc["nickname"]) if acc else f"角色#{account_id}"
-        server_name = str(acc["serverName"]) if acc else "S1"
-
-        role_entities = self._build_role_entities(account_id, step_ts_ms)
-        role_card = self._build_role_card(
-            account_id,
-            server_name=server_name,
-            run_status="running",
-            sim_ts_ms=step_ts_ms,
-            wall_ts_ms=step_ts_ms,
-        )
-        prev_welfare = (
-            snap["modules"].get("福利")
-            if snap and isinstance(snap.get("modules"), Mapping)
-            else None
-        )
-        modules = self._build_all_25_modules(
-            account_id,
-            epoch=epoch,
-            nickname=nickname,
-            run_status="running",
-            desired_config=desired_config,
-            role_card=role_card,
-            role_entities=role_entities,
-            chat_state=next_chat,
-            existing_welfare=prev_welfare,
-            sim_ts_ms=step_ts_ms,
-            wall_ts_ms=step_ts_ms,
-        )
-
-        evt_spec = self._build_deterministic_step_event(account_id, desired_config, step_ts_ms)
-        target_mod = evt_spec["module"]
-        if target_mod in modules and isinstance(modules[target_mod], dict):
-            modules[target_mod]["latest"] = {
-                "ts": step_ts_ms,
-                "status": evt_spec["status"],
-                "title": evt_spec["title"],
-                "desc": evt_spec["desc"],
-                "gains": evt_spec["gains"],
-            }
-            modules[target_mod]["updatedAt"] = step_ts_ms
-
-        await self._sink.push_snapshot(
-            account_id,
-            epoch=epoch,
-            online=True,
-            run_status="running",
-            role_card=role_card,
-            role_entities=role_entities,
-            modules=modules,
-            chat_state=next_chat,
-            updated_at=step_ts_ms,
-        )
-        await self._sink.append_event(
-            account_id,
-            epoch=epoch,
-            ts=step_ts_ms,
-            module=evt_spec["module"],
-            status=evt_spec["status"],
-            title=evt_spec["title"],
-            desc=evt_spec["desc"],
-            kv=evt_spec["kv"],
-            gains=evt_spec["gains"],
-        )
-        await self._consume_pending_redeem_codes_for_account(
-            account_id, desired_config, now_ms=step_ts_ms
-        )
-
     async def _consume_pending_redeem_codes_for_account(
         self,
         account_id: int,
@@ -2522,6 +2631,9 @@ class MockEngine:
                     status="skipped_expired",
                     message=msg,
                     is_global_expired=True,
+                    domain="mock",
+                    epoch=epoch,
+                    updated_at=ts_val,
                 )
                 await self._sink.append_event(
                     account_id,
@@ -2529,8 +2641,8 @@ class MockEngine:
                     ts=ts_val,
                     module="福利",
                     status="warning",
-                    title="游戏兑换码全局过期熔断",
-                    desc=f"{msg}，已自动跳过其余未兑角色。",
+                    title="游戏兑换码模拟域过期熔断",
+                    desc=f"{msg}，已在模拟域自动跳过其余模拟角色（不污染真实引擎角色）。",
                 )
             else:
                 reward = "钻石×288、招募卡×2"
@@ -2540,6 +2652,9 @@ class MockEngine:
                     status="redeemed",
                     message=reward,
                     is_global_expired=False,
+                    domain="mock",
+                    epoch=epoch,
+                    updated_at=ts_val,
                 )
                 await self._sink.append_event(
                     account_id,

@@ -39,7 +39,6 @@ export interface SharePreviewResponse {
   format: 'fkssj1' | 'json' | 'copy_from'
   schemaVersion: number
   tabs: string[]
-  mergeMode: 'tabs_replace' | 'patch'
   changeCount: number
   groups: ShareDiffGroup[]
   strippedPaths: string[]
@@ -64,7 +63,6 @@ export interface BatchPatchPreviewResponse {
   format: 'fkssj1' | 'json' | 'copy_from'
   schemaVersion: number
   tabs: string[]
-  mergeMode: 'tabs_replace' | 'patch'
   sourceNickname?: string | null
   strippedPaths: string[]
   ignoredPaths: string[]
@@ -86,6 +84,7 @@ export interface BatchPatchExecuteItem {
   changeCount: number
   unknownCatalogRefs: UnknownCatalogRef[]
   notifiedEngine: boolean
+  warning?: string
   error: string
 }
 
@@ -94,7 +93,6 @@ export interface BatchPatchExecuteResponse {
   schemaVersion: number
   tabs: string[]
   source: 'share_import' | 'copy_from'
-  mergeMode: 'tabs_replace' | 'patch'
   strippedPaths: string[]
   ignoredPaths: string[]
   summary: {

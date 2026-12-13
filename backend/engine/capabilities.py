@@ -15,7 +15,7 @@ from backend.schema.assets import StaticAssetBundle
 if TYPE_CHECKING:
     from backend.engine.protocol import ExecutionEngine
 
-CapabilityStatus = Literal["mock", "connected", "unimplemented"]
+CapabilityStatus = Literal["mock", "connected", "partial", "unimplemented"]
 
 # 67 个配置分组 ("<tab>:<section>") -> 规范 CapabilityModuleId
 SECTION_TO_CAPABILITY_MODULE: dict[str, str] = {
@@ -209,6 +209,32 @@ MVP_CONNECTED_REAL_MODULES: frozenset[str] = frozenset(
 )
 
 
+# 复合配置分组 -> 包含的细粒度子模块集合（混合 connected 与 unimplemented 时聚合为 partial）
+COMPOSITE_SECTION_CAPABILITY_MODULES: dict[str, tuple[str, ...]] = {
+    "guild:联盟": ("guild.order", "guild.aidAndTech"),
+}
+
+# 复合日志抽屉卡片 -> 包含的细粒度子模块集合（混合 connected 与 unimplemented 时聚合为 partial）
+COMPOSITE_LOG_CARD_CAPABILITY_MODULES: dict[str, tuple[str, ...]] = {
+    "联盟": ("guild.order", "guild.aidAndTech", "guild.fortification"),
+    "海兽": ("island.pet.breed", "island.pet.combat"),
+}
+
+
+def _aggregate_composite_status(statuses: tuple[CapabilityStatus, ...]) -> CapabilityStatus:
+    if not statuses:
+        return "unimplemented"
+    if all(st == "mock" for st in statuses):
+        return "mock"
+    has_connected = any(st in ("connected", "partial") for st in statuses)
+    all_connected = all(st == "connected" for st in statuses)
+    if all_connected:
+        return "connected"
+    if has_connected:
+        return "partial"
+    return "unimplemented"
+
+
 def build_default_capabilities(engine_type: str) -> dict[str, CapabilityStatus]:
     if engine_type == "mock":
         return {mod: "mock" for mod in ALL_CAPABILITY_MODULE_IDS}
@@ -221,29 +247,36 @@ def build_default_capabilities(engine_type: str) -> dict[str, CapabilityStatus]:
 def format_capability_badge_label(status: CapabilityStatus) -> str:
     if status == "connected":
         return "已实现"
+    if status == "partial":
+        return "部分实现"
     if status == "mock":
         return "尚未实现（当前为模拟数据）"
     return "尚未实现"
 
 
+def _normalize_declared_status(raw_val: Any) -> CapabilityStatus:
+    val = str(raw_val or "").strip()
+    if val == "connected":
+        return "connected"
+    if val == "partial":
+        return "partial"
+    if val == "mock":
+        return "mock"
+    return "unimplemented"
+
+
 def _resolve_base_module_map(
     engine_type: str,
-    raw_capabilities: Mapping[str, CapabilityStatus] | Mapping[str, str],
+    raw_capabilities: Mapping[str, CapabilityStatus] | Mapping[str, str] | None,
 ) -> dict[str, CapabilityStatus]:
     if engine_type == "mock":
         return {mod: "mock" for mod in ALL_CAPABILITY_MODULE_IDS}
 
     raw_caps = dict(raw_capabilities or {})
-    # 默认占位引擎 {"default": "unimplemented"} 采用真实引擎 MVP 10 模块默认能力表；
-    # 自定义引擎若显式返回了具体模块映射（不含 default），则严格以其显式声明集为准，其余置 unimplemented
-    if not raw_caps or (set(raw_caps.keys()) == {"default"}):
-        default_val = raw_caps.get("default")
-        if default_val == "connected":
-            return {mod: "connected" for mod in ALL_CAPABILITY_MODULE_IDS}
-        return build_default_capabilities(engine_type)
-
+    # 严格尊重绑定引擎返回的显式声明：缺失声明或 {"default": "unimplemented"} 一律降级为 unimplemented，
+    # 绝不用硬编码 MVP 列表反向升格为 connected
     fallback: CapabilityStatus = (
-        "connected" if raw_caps.get("default") == "connected" else "unimplemented"
+        "connected" if str(raw_caps.get("default", "")) == "connected" else "unimplemented"
     )
     base_modules: dict[str, CapabilityStatus] = {
         mod: fallback for mod in ALL_CAPABILITY_MODULE_IDS
@@ -251,9 +284,9 @@ def _resolve_base_module_map(
     for key, raw_val in raw_caps.items():
         if key == "default":
             continue
-        status_val: CapabilityStatus = (
-            "connected" if str(raw_val) == "connected" else "unimplemented"
-        )
+        status_val = _normalize_declared_status(raw_val)
+        if status_val == "mock":
+            status_val = "unimplemented"
         canonical = CAPABILITY_ALIAS_TO_CANONICAL.get(key, key)
         base_modules[canonical] = status_val
         if key != canonical:
@@ -263,9 +296,9 @@ def _resolve_base_module_map(
 
 def resolve_account_card_capabilities(
     engine_type: str,
-    raw_capabilities: Mapping[str, CapabilityStatus] | Mapping[str, str],
+    raw_capabilities: Mapping[str, CapabilityStatus] | Mapping[str, str] | None,
 ) -> dict[str, CapabilityStatus]:
-    """解析指定引擎类型下全部 25 类默认日志模块卡片的三态能力（mock / connected / unimplemented）。"""
+    """解析指定引擎类型下全部 25 类默认日志模块卡片的能力状态（mock / connected / partial / unimplemented）。"""
     if engine_type == "mock":
         return {name: "mock" for name in DEFAULT_25_CARD_MODULES}
 
@@ -275,27 +308,52 @@ def resolve_account_card_capabilities(
 
     for card_name in DEFAULT_25_CARD_MODULES:
         if card_name in raw_caps:
+            direct_st = _normalize_declared_status(raw_caps[card_name])
             resolved[card_name] = (
-                "connected" if str(raw_caps[card_name]) == "connected" else "unimplemented"
+                direct_st if direct_st in ("connected", "partial") else "unimplemented"
             )
             continue
+
+        composite_mods = COMPOSITE_LOG_CARD_CAPABILITY_MODULES.get(card_name)
+        if composite_mods is not None:
+            # 若显式通过整组别名（如 "guild": "connected"）声明整卡已实现，则直接采用
+            explicit_group_connected = any(
+                alias_id not in composite_mods
+                and str(raw_caps.get(alias_id, "")) == "connected"
+                for alias_id in CARD_CAPABILITY_ALIASES.get(card_name, ())
+            )
+            if explicit_group_connected:
+                resolved[card_name] = "connected"
+            else:
+                sub_statuses = tuple(
+                    base_modules.get(sub_mod, "unimplemented") for sub_mod in composite_mods
+                )
+                resolved[card_name] = _aggregate_composite_status(sub_statuses)
+            continue
+
         primary_id = LOG_CARD_TO_CAPABILITY_MODULE[card_name]
         status = base_modules.get(primary_id, "unimplemented")
-        if status != "connected":
+        if status not in ("connected", "partial"):
             for alias_id in CARD_CAPABILITY_ALIASES.get(card_name, ()):
-                if raw_caps.get(alias_id) == "connected":
-                    status = "connected"
+                alias_val = str(raw_caps.get(alias_id, ""))
+                if alias_val in ("connected", "partial"):
+                    status = "connected" if alias_val == "connected" else "partial"
                     break
-        resolved[card_name] = "connected" if status == "connected" else "unimplemented"
+        resolved[card_name] = status if status in ("connected", "partial") else "unimplemented"
     return resolved
 
 
 def resolve_account_capabilities(
     assets: StaticAssetBundle,
-    engine: ExecutionEngine,
+    engine_or_capabilities: ExecutionEngine | Mapping[str, str] | None,
     engine_type: str,
 ) -> dict[str, Any]:
-    raw_caps = dict(engine.get_capabilities() or {})
+    if engine_or_capabilities is None:
+        raw_caps: dict[str, str] = {}
+    elif isinstance(engine_or_capabilities, Mapping):
+        raw_caps = {str(k): str(v) for k, v in engine_or_capabilities.items()}
+    else:
+        raw_caps = {str(k): str(v) for k, v in (engine_or_capabilities.get_capabilities() or {}).items()}
     base_modules = _resolve_base_module_map(engine_type, raw_caps)
     fallback_status: CapabilityStatus = "mock" if engine_type == "mock" else "unimplemented"
 
@@ -306,17 +364,27 @@ def resolve_account_capabilities(
         groups = tab.get("groups", [])
         total_count = len(groups)
         connected_count = 0
+        partial_count = 0
         all_mock = True
         for grp in groups:
             sec_key = f"{tab_key}:{grp['label']}"
-            mod_id = SECTION_TO_CAPABILITY_MODULE.get(sec_key, f"{tab_key}.unknown")
-            sec_status = base_modules.get(mod_id, fallback_status)
+            composite_sec_mods = COMPOSITE_SECTION_CAPABILITY_MODULES.get(sec_key)
+            if engine_type != "mock" and composite_sec_mods is not None:
+                sec_status = _aggregate_composite_status(
+                    tuple(base_modules.get(m, fallback_status) for m in composite_sec_mods)
+                )
+            else:
+                mod_id = SECTION_TO_CAPABILITY_MODULE.get(sec_key, f"{tab_key}.unknown")
+                sec_status = base_modules.get(mod_id, fallback_status)
             sections[sec_key] = sec_status
             if sec_status == "connected":
                 connected_count += 1
+            elif sec_status == "partial":
+                partial_count += 1
             if sec_status != "mock":
                 all_mock = False
 
+        active_group_count = connected_count + partial_count
         if engine_type == "mock" and all_mock:
             tabs_summary[tab_key] = {
                 "status": "mock",
@@ -324,18 +392,18 @@ def resolve_account_capabilities(
                 "connectedCount": 0,
                 "totalCount": total_count,
             }
-        elif total_count > 0 and connected_count == total_count:
+        elif total_count > 0 and connected_count == total_count and partial_count == 0:
             tabs_summary[tab_key] = {
                 "status": "connected",
                 "label": "已实现",
                 "connectedCount": connected_count,
                 "totalCount": total_count,
             }
-        elif connected_count > 0:
+        elif active_group_count > 0:
             tabs_summary[tab_key] = {
                 "status": "partial",
-                "label": f"部分实现 {connected_count}/{total_count}",
-                "connectedCount": connected_count,
+                "label": f"部分实现 {active_group_count}/{total_count}",
+                "connectedCount": active_group_count,
                 "totalCount": total_count,
             }
         else:

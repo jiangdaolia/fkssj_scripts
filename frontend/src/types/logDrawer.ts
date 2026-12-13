@@ -134,6 +134,8 @@ export interface ModuleLayoutPayload {
   headerStats?: HeaderStatChip[]
   tags?: Array<{ label: string; value?: string | number; color?: string }>
   kvList?: KvItem[]
+  metrics?: KvItem[]
+  meta?: Record<string, any>
   grid?: {
     columns?: number
     items?: GridItemPayload[]

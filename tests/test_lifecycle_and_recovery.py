@@ -446,7 +446,8 @@ async def test_startup_recovery_resumes_mock_with_new_epoch_pauses_real_engine_a
             ).json()["data"]
             assert [e["title"] for e in hist_page2["events"]] == ["收取材料厂完成"]
 
-            # 4. 运行中角色切换 engineBinding 类型时，自动先停止旧引擎再移交新引擎
+            # 4. 运行中角色切换 engineBinding 类型时：必须先停止旧引擎、安全复位 isStarted=False、
+            #    分配新 epoch 清空旧快照与事件，且绝不自动启动新引擎（等待用户显式点击启动）
             rebind_resp = await client.patch(
                 f"/api/game-accounts/{id_mock_on}",
                 json={
@@ -457,10 +458,247 @@ async def test_startup_recovery_resumes_mock_with_new_epoch_pauses_real_engine_a
                 },
             )
             assert rebind_resp.status_code == 200
-            assert vision_stub_2.started_calls == [(id_mock_on, 1)]
+            assert rebind_resp.json()["data"]["isStarted"] is False
+            assert vision_stub_2.started_calls == []
+
             rec_rebound = (
                 await client.get(f"/api/game-accounts/player_records?ids={id_mock_on}")
             ).json()["data"]["results"][0]
-            assert rec_rebound["isStarted"] is True
-            assert rec_rebound["status"] == "starting"
+            assert rec_rebound["isStarted"] is False
+            assert rec_rebound["runtime"]["status"] == "stopped"
+
+            # 用户显式调用 start 后才真正启动新绑定的真实引擎
+            explicit_start = await client.post(f"/api/game-accounts/{id_mock_on}/start", json={})
+            assert explicit_start.status_code == 200
+            assert vision_stub_2.started_calls == [(id_mock_on, 1)]
+            rec_started = (
+                await client.get(f"/api/game-accounts/player_records?ids={id_mock_on}")
+            ).json()["data"]["results"][0]
+            assert rec_started["isStarted"] is True
+            assert rec_started["status"] == "starting"
+
+
+@pytest.mark.asyncio
+async def test_active_epoch_write_gate_rejects_late_stale_pushes_and_async_start_stop_exposes_transitional_sync_states(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+
+    class GatedAsyncEngine:
+        """用于验证 POST /start 与 POST /stop 立即返回过渡态、后台任务收敛与异常容错。"""
+
+        def __init__(self, sink: Any) -> None:
+            self._sink = sink
+            self.start_entered = asyncio.Event()
+            self.start_release = asyncio.Event()
+            self.stop_entered = asyncio.Event()
+            self.stop_release = asyncio.Event()
+            self.fail_on_start = False
+
+        def get_capabilities(self) -> Mapping[str, str]:
+            return {"island.basic": "connected"}
+
+        async def start(
+            self, account_id: int, desired_config: dict[str, Any], config_revision: int
+        ) -> None:
+            self.start_entered.set()
+            await self.start_release.wait()
+            if self.fail_on_start:
+                raise RuntimeError("模拟窗口句柄捕获失败")
+            ep = f"gated-ep-{account_id}-{config_revision}"
+            await self._sink.activate_epoch(account_id, ep)
+            await self._sink.push_snapshot(
+                account_id,
+                epoch=ep,
+                online=True,
+                run_status="running",
+                role_card={"level": 50, "powerText": "200.0万"},
+            )
+
+        async def stop(self, account_id: int) -> None:
+            self.stop_entered.set()
+            await self.stop_release.wait()
+            await self._sink.freeze_snapshot(account_id)
+
+        async def on_config_updated(
+            self, account_id: int, desired_config: dict[str, Any], config_revision: int
+        ) -> None:
+            return None
+
+        async def on_redeem_codes_updated(self) -> None:
+            return None
+
+    db_path = tmp_path / "epoch_gate" / "console.db"
+    clock_now = [_ts_ms(2026, 12, 13, 16, 0, 0)]
+    app = create_app(
+        db_path=db_path,
+        clock=lambda: clock_now[0],
+        enable_mock_background_loop=False,
+    )
+    gated_engine = GatedAsyncEngine(app.state.sink)
+    app.state.engines["wechat_vision"] = gated_engine
+
+    async with app.router.lifespan_context(app):
+        sink = app.state.sink
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            # Part A: 跨引擎换绑后的迟到推送写门禁（push_chat_delta / push_snapshot / append_event / append_events_batch）
+            role = (
+                await client.post(
+                    "/api/game-accounts",
+                    json={
+                        "nickname": "代际门禁测试号",
+                        "channel": "微信小游戏",
+                        "serverName": "501服",
+                        "engineBinding": {"engineType": "mock"},
+                    },
+                )
+            ).json()["data"]
+            aid = role["id"]
+
+            await client.post(f"/api/game-accounts/{aid}/start", json={})
+            await app.state.lifecycle.drain()
+
+            mock_state = (await client.get(f"/api/game-accounts/evt-state?id={aid}")).json()["data"]
+            stale_mock_epoch = mock_state["epoch"]
+            assert stale_mock_epoch.startswith("mock-")
+
+            # 切换至真实引擎 -> isStarted 复位 False、分配新 rebind epoch、清空快照与事件
+            clock_now[0] += 5_000
+            patch_resp = await client.patch(
+                f"/api/game-accounts/{aid}",
+                json={"engineBinding": {"engineType": "wechat_vision"}},
+            )
+            assert patch_resp.status_code == 200
+            assert patch_resp.json()["data"]["isStarted"] is False
+
+            clean_state = (await client.get(f"/api/game-accounts/evt-state?id={aid}")).json()["data"]
+            rebind_epoch = clean_state["epoch"]
+            assert rebind_epoch != stale_mock_epoch
+            assert clean_state["modules"] == {}
+
+            # 模拟旧 MockEngine 后台异步任务的迟到推送（携带已淘汰的 stale_mock_epoch）
+            await sink.push_chat_delta(
+                aid,
+                epoch=stale_mock_epoch,
+                chat_state={
+                    "epoch": stale_mock_epoch,
+                    "chatSeq": 99,
+                    "cursor": f"chat:{stale_mock_epoch}:99",
+                    "messages": [{"id": "leak-1", "channel": "world", "text": "迟到模拟污染", "timestamp": clock_now[0]}],
+                },
+            )
+            await sink.push_snapshot(
+                aid,
+                epoch=stale_mock_epoch,
+                online=True,
+                run_status="running",
+                modules={"世界": {"polluted": True}},
+            )
+            await sink.append_event(
+                aid,
+                epoch=stale_mock_epoch,
+                ts=clock_now[0],
+                module="世界",
+                status="info",
+                title="迟到模拟事件",
+                desc="绝不应写入数据库",
+            )
+            await sink.append_events_batch(
+                aid,
+                [
+                    {
+                        "epoch": stale_mock_epoch,
+                        "ts": clock_now[0],
+                        "module": "工厂",
+                        "status": "info",
+                        "title": "迟到批量事件",
+                        "desc": "绝不应写入数据库",
+                        "payload": {},
+                    }
+                ],
+            )
+
+            # 断言所有旧代际迟到写入被 100% 静默拒绝，epoch、modules、聊天与事件历史零污染
+            after_late_state = (
+                await client.get(f"/api/game-accounts/evt-state?id={aid}")
+            ).json()["data"]
+            assert after_late_state["epoch"] == rebind_epoch
+            assert after_late_state["online"] is False
+            assert after_late_state["modules"] == {}
+            after_late_hist = (
+                await client.get(f"/api/game-accounts/evt-history?id={aid}")
+            ).json()["data"]
+            assert after_late_hist["events"] == []
+
+            # Part B: 两阶段异步启停过渡态（POST /start 与 POST /stop 不阻塞等待引擎完成，player_records 可观测过渡态收敛）
+            start_accept = await client.post(f"/api/game-accounts/{aid}/start", json={})
+            assert start_accept.status_code == 200
+            assert start_accept.json()["data"]["isStarted"] is True
+            assert start_accept.json()["data"]["runStatus"] == "starting"
+            assert gated_engine.start_entered.is_set()
+
+            rec_starting = (
+                await client.get(f"/api/game-accounts/player_records?ids={aid}")
+            ).json()["data"]["results"][0]
+            assert rec_starting["isStarted"] is True
+            assert rec_starting["status"] == "starting"
+            assert rec_starting["runtime"]["status"] == "starting"
+            assert rec_starting["runtime"]["syncing"] is True
+
+            # 放行后台 start 任务 -> 收敛为 running
+            gated_engine.start_release.set()
+            await app.state.lifecycle.drain()
+
+            rec_running = (
+                await client.get(f"/api/game-accounts/player_records?ids={aid}")
+            ).json()["data"]["results"][0]
+            assert rec_running["isStarted"] is True
+            assert rec_running["isOnline"] is True
+            assert rec_running["status"] == "running"
+            assert rec_running["runtime"]["status"] == "running"
+            assert rec_running["runtime"]["syncing"] is False
+
+            # POST /stop 同样立即持久化 isStarted=False 与 stopping 过渡态并返回，不阻塞于慢速 stop
+            stop_accept = await client.post(f"/api/game-accounts/{aid}/stop", json={})
+            assert stop_accept.status_code == 200
+            assert stop_accept.json()["data"]["isStarted"] is False
+            assert stop_accept.json()["data"]["runStatus"] == "stopping"
+            assert gated_engine.stop_entered.is_set()
+
+            rec_stopping = (
+                await client.get(f"/api/game-accounts/player_records?ids={aid}")
+            ).json()["data"]["results"][0]
+            assert rec_stopping["isStarted"] is False
+            assert rec_stopping["status"] == "stopping"
+            assert rec_stopping["runtime"]["status"] == "stopping"
+            assert rec_stopping["runtime"]["syncing"] is True
+
+            # 放行后台 stop 任务 -> 收敛为 stopped
+            gated_engine.stop_release.set()
+            await app.state.lifecycle.drain()
+
+            rec_stopped = (
+                await client.get(f"/api/game-accounts/player_records?ids={aid}")
+            ).json()["data"]["results"][0]
+            assert rec_stopped["isStarted"] is False
+            assert rec_stopped["runtime"]["status"] == "stopped"
+            assert rec_stopped["runtime"]["syncing"] is False
+
+            # 启动失败时后台任务收敛为 error 状态而不遗留未处理异常
+            gated_engine.start_entered = asyncio.Event()
+            gated_engine.start_release = asyncio.Event()
+            gated_engine.fail_on_start = True
+            await client.post(f"/api/game-accounts/{aid}/start", json={})
+            gated_engine.start_release.set()
+            await app.state.lifecycle.drain()
+
+            rec_err = (
+                await client.get(f"/api/game-accounts/player_records?ids={aid}")
+            ).json()["data"]["results"][0]
+            assert rec_err["status"] == "error"
+            assert rec_err["runtime"]["status"] == "error"
+            assert rec_err["runtime"]["syncing"] is False
+
 

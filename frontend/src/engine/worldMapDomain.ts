@@ -455,37 +455,31 @@ export function interpolateFleetMarch(
   let currentSvg: WorldPoint | null = fallbackPosSvg
 
   if (route) {
-    const serverAnchorMs = toMsTimestamp(ctx.serverTimeSec) ?? ctx.snapshotUpdatedAtMs
+    const serverAnchorMs =
+      toMsTimestamp(ctx.serverTimeSec) ??
+      (ctx.snapshotUpdatedAtMs > 0 ? ctx.snapshotUpdatedAtMs : null)
 
-    if (freezeState.frozen) {
-      // 严格冻结：完全忽略 ctx.nowMs，仅以快照自身记录值或快照锚点时刻计算
-      if (typeof route.progress === 'number' && Number.isFinite(route.progress)) {
-        progress = clamp01(route.progress)
-      } else if (hasValidRouteWindow && startMs !== null && endMs !== null) {
-        progress = clamp01((serverAnchorMs - startMs) / (endMs - startMs))
-      }
+    // 在线与离线/停止/过期/托管休息冻结共用同一时间锚点线性插值公式：
+    // 冻结时流逝增量为 0（锁定在快照锚点时刻），消除状态切换瞬间的坐标与倒计时跳变
+    const elapsedSinceSnapMs = freezeState.frozen
+      ? 0
+      : ctx.snapshotUpdatedAtMs > 0
+        ? Math.max(0, ctx.nowMs - ctx.snapshotUpdatedAtMs)
+        : 0
 
-      if (typeof route.remainingSeconds === 'number' && Number.isFinite(route.remainingSeconds)) {
-        remainingSeconds = Math.max(0, Math.round(route.remainingSeconds))
-      } else if (hasValidRouteWindow && endMs !== null) {
-        remainingSeconds = Math.max(0, Math.ceil((endMs - serverAnchorMs) / 1000))
-      }
-    } else {
-      // 在线正常推进：用快照之后流逝的本地时钟增量叠加到服务端时钟锚点，既平滑推进又避免客户端时钟偏移
-      const elapsedSinceSnapMs =
-        ctx.snapshotUpdatedAtMs > 0 ? Math.max(0, ctx.nowMs - ctx.snapshotUpdatedAtMs) : 0
-      const effectiveNowMs =
-        ctx.serverTimeSec != null && ctx.snapshotUpdatedAtMs > 0
-          ? serverAnchorMs + elapsedSinceSnapMs
+    const effectiveTimeMs =
+      serverAnchorMs !== null
+        ? serverAnchorMs + elapsedSinceSnapMs
+        : freezeState.frozen
+          ? null
           : ctx.nowMs
 
-      if (hasValidRouteWindow && startMs !== null && endMs !== null) {
-        progress = clamp01((effectiveNowMs - startMs) / (endMs - startMs))
-        remainingSeconds = Math.max(0, Math.ceil((endMs - effectiveNowMs) / 1000))
-      } else {
-        progress = clamp01(route.progress ?? 0)
-        remainingSeconds = Math.max(0, Math.round(route.remainingSeconds ?? 0))
-      }
+    if (hasValidRouteWindow && startMs !== null && endMs !== null && effectiveTimeMs !== null) {
+      progress = clamp01((effectiveTimeMs - startMs) / (endMs - startMs))
+      remainingSeconds = Math.max(0, Math.ceil((endMs - effectiveTimeMs) / 1000))
+    } else {
+      progress = clamp01(route.progress ?? 0)
+      remainingSeconds = Math.max(0, Math.round(route.remainingSeconds ?? 0))
     }
 
     if (fromSvg && toSvg) {

@@ -8,7 +8,6 @@ from typing import Any, Literal, Mapping
 from fastapi import APIRouter, HTTPException, Query, Request
 
 from backend.engine.capabilities import resolve_account_card_capabilities
-from backend.engine.protocol import ExecutionEngine
 from backend.store.database import StateStore
 
 router = APIRouter(prefix="/api/game-accounts", tags=["runtime-state"])
@@ -19,12 +18,10 @@ def _get_store(request: Request) -> StateStore:
 
 
 def _resolve_capabilities_for_account(
-    request: Request, acc: Mapping[str, Any]
+    store: StateStore, acc: Mapping[str, Any]
 ) -> dict[str, str]:
     engine_type = str(acc.get("engineBinding", {}).get("engineType", "mock"))
-    engines: dict[str, ExecutionEngine] = request.app.state.engines
-    engine = engines.get(engine_type)
-    raw_caps = engine.get_capabilities() if engine is not None else {"default": "unimplemented"}
+    raw_caps = store.get_engine_capabilities(engine_type)
     return dict(resolve_account_card_capabilities(engine_type, raw_caps))
 
 
@@ -136,7 +133,7 @@ async def get_account_evt_state(
         raise HTTPException(status_code=404, detail=f"角色档案 #{id} 不存在")
 
     active_epoch = str(snap["epoch"])
-    capabilities = _resolve_capabilities_for_account(request, acc)
+    capabilities = _resolve_capabilities_for_account(store, acc)
     chat_payload, chat_changed = _build_chat_projection(
         snap["chatState"],
         active_epoch=active_epoch,

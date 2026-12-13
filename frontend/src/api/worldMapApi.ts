@@ -1,12 +1,5 @@
 import type { WorldMapConfigData } from '../types/worldMap'
-
-interface ApiEnvelope<T> {
-  code: number
-  success?: boolean
-  msg?: string
-  detail?: string | Array<{ msg?: string }>
-  data: T
-}
+import { parseJsonOrThrow } from './httpClient'
 
 export interface GetWorldMapParams {
   scenarioId?: number | null
@@ -38,22 +31,9 @@ export function createWorldMapApi(fetcher: typeof fetch = globalThis.fetch) {
         method: 'GET',
         headers: { Accept: 'application/json' },
       })
-      const body = (await resp.json().catch(() => ({}))) as Partial<
-        ApiEnvelope<WorldMapConfigData>
-      >
-      if (!resp.ok || body.success === false || !body.data) {
-        let message = `HTTP ${resp.status}`
-        if (typeof body.detail === 'string') {
-          message = body.detail
-        } else if (Array.isArray(body.detail) && body.detail[0]?.msg) {
-          message = body.detail[0].msg
-        } else if (typeof body.msg === 'string') {
-          message = body.msg
-        }
-        throw new Error(message)
-      }
-      cache.set(cacheKey, body.data)
-      return body.data
+      const data = await parseJsonOrThrow<WorldMapConfigData>(resp, { requireData: true })
+      cache.set(cacheKey, data)
+      return data
     },
 
     clearCache(): void {

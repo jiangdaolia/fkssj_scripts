@@ -1,6 +1,6 @@
 export type EngineType = 'mock' | 'wechat_vision'
 
-export type CapabilityStatus = 'mock' | 'connected' | 'unimplemented'
+export type CapabilityStatus = 'mock' | 'connected' | 'partial' | 'unimplemented'
 
 export type RoleRunStatus =
   | 'running'
@@ -9,6 +9,7 @@ export type RoleRunStatus =
   | 'starting'
   | 'stopping'
   | 'offline'
+  | 'error'
 
 export interface EngineBinding {
   engineType: EngineType
@@ -93,6 +94,7 @@ export interface PlayerRecordItem {
   status: string
   runtime: {
     status: string
+    syncing?: boolean
     epoch?: string | null
     revision?: number
     updatedAt?: number | null
@@ -158,6 +160,7 @@ export interface RedeemLedgerRow {
   accountId: number
   nickname: string
   serverName: string
+  domain?: 'mock' | 'real'
   autoRedeemEnabled: boolean
   status: RedeemLedgerStatus
   message: string
@@ -178,6 +181,8 @@ export interface RedeemCodeEntry {
   note: string
   enabled: boolean
   globalStatus: 'active' | 'expired'
+  realStatus?: 'active' | 'expired'
+  mockStatus?: 'active' | 'expired'
   createdAt: number
   updatedAt: number
   ledger: RedeemLedgerRow[]

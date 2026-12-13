@@ -9,8 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from backend.catalog.provider import CatalogProvider
 from backend.engine.capabilities import resolve_account_capabilities
-from backend.engine.protocol import ExecutionEngine
-from backend.engine.real_engine import RealExecutionEngine
+from backend.engine.lifecycle import notify_account_config_updated_if_started
 from backend.engine.scheduling_projector import project_scheduling_config
 from backend.schema.assets import StaticAssetBundle
 from backend.schema.normalizer import (
@@ -50,11 +49,6 @@ def _get_catalog(request: Request) -> CatalogProvider:
     return request.app.state.catalog
 
 
-def _get_engine(request: Request, engine_type: str) -> ExecutionEngine:
-    engines: dict[str, ExecutionEngine] = request.app.state.engines
-    return engines.get(engine_type) or engines["mock"]
-
-
 @router.get("/api/game-config/schema")
 async def get_game_config_schema(request: Request) -> dict[str, Any]:
     assets = _get_assets(request)
@@ -90,8 +84,8 @@ async def get_game_account_capabilities(
         raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
 
     engine_type = str(account["engineBinding"].get("engineType", "mock"))
-    engine = _get_engine(request, engine_type)
-    resolved = resolve_account_capabilities(assets, engine, engine_type)
+    raw_caps = store.get_engine_capabilities(engine_type)
+    resolved = resolve_account_capabilities(assets, raw_caps, engine_type)
     return {
         "code": 200,
         "success": True,
@@ -103,7 +97,7 @@ async def get_game_account_capabilities(
 async def get_game_account_scheduling_projection(
     account_id: int, request: Request
 ) -> dict[str, Any]:
-    """返回单个角色当前的只读内部排产裁剪投影（绝不修改持久化期望配置）。"""
+    """返回单个角色当前的只读内部排产裁剪投影（纯直读状态仓投射或离线只读推算，绝不修改持久化期望配置）。"""
     store = _get_store(request)
     account = store.get_account(account_id)
     cfg = store.get_account_config(account_id)
@@ -111,22 +105,23 @@ async def get_game_account_scheduling_projection(
         raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
 
     engine_type = str(account["engineBinding"].get("engineType", "mock"))
-    engine = _get_engine(request, engine_type)
+    stored_proj = store.get_scheduling_projection(account_id)
 
-    live_projection = (
-        engine.get_scheduling_projection(account_id)
-        if isinstance(engine, RealExecutionEngine)
-        else None
-    )
-    if live_projection is not None:
-        projection = live_projection
-        active_epoch = engine.get_active_epoch(account_id)
-        projection_version = engine.get_projection_version(account_id)
+    if (
+        stored_proj is not None
+        and bool(account["isStarted"])
+        and stored_proj["engineType"] == engine_type
+    ):
+        projection_summary = stored_proj["projection"]
+        active_epoch = stored_proj["epoch"]
+        projection_version = int(stored_proj["projectionVersion"])
     else:
+        raw_caps = store.get_engine_capabilities(engine_type)
         projection = project_scheduling_config(
             cfg["desiredConfig"],
-            capabilities=engine.get_capabilities(),
+            capabilities=raw_caps,
         )
+        projection_summary = projection.to_summary_dict()
         snap = store.get_runtime_snapshot(account_id)
         active_epoch = str(snap["epoch"]) if snap is not None else None
         projection_version = 0
@@ -141,7 +136,7 @@ async def get_game_account_scheduling_projection(
             "configRevision": int(cfg["configRevision"]),
             "epoch": active_epoch,
             "projectionVersion": projection_version,
-            "projection": projection.to_summary_dict(),
+            "projection": projection_summary,
         },
     }
 
@@ -180,12 +175,7 @@ async def put_game_account_config(
     if saved is None:
         raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
 
-    if saved["isStarted"]:
-        engine_type = str(saved["engineBinding"].get("engineType", "mock"))
-        engine = _get_engine(request, engine_type)
-        await engine.on_config_updated(
-            account_id, saved["desiredConfig"], int(saved["configRevision"])
-        )
+    await notify_account_config_updated_if_started(request.app.state.engines, saved)
 
     return {
         "code": 200,
@@ -256,12 +246,7 @@ async def rollback_game_account_config(
     if saved is None:
         raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
 
-    if saved["isStarted"]:
-        engine_type = str(saved["engineBinding"].get("engineType", "mock"))
-        engine = _get_engine(request, engine_type)
-        await engine.on_config_updated(
-            account_id, saved["desiredConfig"], int(saved["configRevision"])
-        )
+    await notify_account_config_updated_if_started(request.app.state.engines, saved)
 
     return {
         "code": 200,

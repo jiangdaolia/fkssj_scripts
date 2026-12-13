@@ -175,6 +175,10 @@ export function deriveRoleStatusPresentation(role: RoleProfile): {
     dotClass = 'syncing'
     statusText = '待同步 · 停止收尾中...'
     statusColor = '#0284c7'
+  } else if (role.runStatus === 'error') {
+    dotClass = 'offline'
+    statusText = '异常 · 执行引擎启停失败'
+    statusColor = '#dc2626'
   } else if (role.runStatus === 'offline') {
     dotClass = 'offline'
     statusText = '离线 · 等待引擎重连'

@@ -8,7 +8,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from backend.catalog.provider import CatalogProvider
-from backend.engine.protocol import ExecutionEngine
+from backend.engine.lifecycle import notify_account_config_updated_if_started
 from backend.schema.assets import StaticAssetBundle
 from backend.schema.normalizer import ConfigValidationError
 from backend.schema.share_codec import (
@@ -42,7 +42,6 @@ class SharePreviewPayload(BaseModel):
     jsonPayload: dict[str, Any] | None = None
     sourceAccountId: int | None = Field(default=None, ge=1)
     tabs: list[str] | None = None
-    mergeMode: Literal["tabs_replace", "patch"] = "tabs_replace"
 
 
 class BatchPatchPreviewPayload(BaseModel):
@@ -54,7 +53,6 @@ class BatchPatchPreviewPayload(BaseModel):
     sourceAccountId: int | None = Field(default=None, ge=1)
     sourceConfig: dict[str, Any] | None = None
     tabs: list[str] | None = None
-    mergeMode: Literal["tabs_replace", "patch"] = "tabs_replace"
 
 
 class BatchPatchExecutePayload(BatchPatchPreviewPayload):
@@ -72,11 +70,6 @@ def _get_assets(request: Request) -> StaticAssetBundle:
 
 def _get_catalog(request: Request) -> CatalogProvider:
     return request.app.state.catalog
-
-
-def _get_engine(request: Request, engine_type: str) -> ExecutionEngine:
-    engines: dict[str, ExecutionEngine] = request.app.state.engines
-    return engines.get(engine_type) or engines["mock"]
 
 
 def _resolve_import_source(
@@ -199,7 +192,6 @@ async def post_console_share_preview(
             ignored,
             assets,
             catalog_data,
-            merge_mode=payload.mergeMode,
         )
     except (ShareValidationError, ConfigValidationError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -267,7 +259,6 @@ async def post_console_batch_patch_preview(
                 ignored,
                 assets,
                 catalog_data,
-                merge_mode=payload.mergeMode,
             )
             ready_count += 1
             if prev["changeCount"] == 0:
@@ -306,7 +297,6 @@ async def post_console_batch_patch_preview(
             "format": parsed.format,
             "schemaVersion": parsed.schema_version,
             "tabs": parsed.tabs,
-            "mergeMode": payload.mergeMode,
             "sourceNickname": source_label,
             "strippedPaths": stripped,
             "ignoredPaths": ignored,
@@ -389,7 +379,6 @@ async def post_console_batch_patch(
                 ignored,
                 assets,
                 catalog_data,
-                merge_mode=payload.mergeMode,
             )
         except (ShareValidationError, ConfigValidationError) as exc:
             failed_count += 1
@@ -431,29 +420,27 @@ async def post_console_batch_patch(
             )
             continue
 
-        notified_engine = False
-        if saved["isStarted"]:
-            engine_type = str(saved["engineBinding"].get("engineType", "mock"))
-            engine = _get_engine(request, engine_type)
-            await engine.on_config_updated(
-                aid, saved["desiredConfig"], int(saved["configRevision"])
-            )
-            notified_engine = True
+        notified_engine, notify_warning = await notify_account_config_updated_if_started(
+            request.app.state.engines,
+            saved,
+            suppress_errors=True,
+        )
 
         success_count += 1
-        results.append(
-            {
-                "accountId": aid,
-                "nickname": acc["nickname"],
-                "success": True,
-                "previousRevision": prev_rev,
-                "configRevision": int(saved["configRevision"]),
-                "changeCount": prev["changeCount"],
-                "unknownCatalogRefs": prev["unknownCatalogRefs"],
-                "notifiedEngine": notified_engine,
-                "error": "",
-            }
-        )
+        item_result: dict[str, Any] = {
+            "accountId": aid,
+            "nickname": acc["nickname"],
+            "success": True,
+            "previousRevision": prev_rev,
+            "configRevision": int(saved["configRevision"]),
+            "changeCount": prev["changeCount"],
+            "unknownCatalogRefs": prev["unknownCatalogRefs"],
+            "notifiedEngine": notified_engine,
+            "error": "",
+        }
+        if notify_warning:
+            item_result["warning"] = notify_warning
+        results.append(item_result)
 
     return {
         "code": 200,
@@ -463,7 +450,6 @@ async def post_console_batch_patch(
             "schemaVersion": parsed.schema_version,
             "tabs": parsed.tabs,
             "source": rev_source,
-            "mergeMode": payload.mergeMode,
             "strippedPaths": stripped,
             "ignoredPaths": ignored,
             "summary": {

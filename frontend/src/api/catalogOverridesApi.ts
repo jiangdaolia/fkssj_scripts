@@ -1,4 +1,5 @@
 import type { CatalogPayload } from '../types/desiredConfig'
+import { parseJsonOrThrow } from './httpClient'
 
 export interface CatalogOptionOverrideEntry {
   value: string | number
@@ -36,30 +37,6 @@ export interface RuntimeEvtStatePayload {
   modules?: Record<string, any>
 }
 
-interface ApiEnvelope<T> {
-  code: number
-  success?: boolean
-  msg?: string
-  detail?: string | Array<{ msg?: string }>
-  data: T
-}
-
-async function parseEnvelope<T>(resp: Response): Promise<T> {
-  const body = (await resp.json().catch(() => ({}))) as Partial<ApiEnvelope<T>>
-  if (!resp.ok || body.success === false) {
-    let errMsg = `HTTP ${resp.status}`
-    if (typeof body.detail === 'string') {
-      errMsg = body.detail
-    } else if (Array.isArray(body.detail) && body.detail[0]?.msg) {
-      errMsg = body.detail[0].msg
-    } else if (typeof body.msg === 'string') {
-      errMsg = body.msg
-    }
-    throw new Error(errMsg)
-  }
-  return body.data as T
-}
-
 export function createCatalogOverridesApi(fetcher: typeof fetch = globalThis.fetch) {
   return {
     async getOverrides(): Promise<CatalogOverridesResponse> {
@@ -67,7 +44,7 @@ export function createCatalogOverridesApi(fetcher: typeof fetch = globalThis.fet
         method: 'GET',
         headers: { Accept: 'application/json' },
       })
-      return parseEnvelope<CatalogOverridesResponse>(resp)
+      return parseJsonOrThrow<CatalogOverridesResponse>(resp)
     },
 
     async putOverrides(doc: Partial<CatalogOverridesDocument>): Promise<CatalogOverridesResponse> {
@@ -79,7 +56,7 @@ export function createCatalogOverridesApi(fetcher: typeof fetch = globalThis.fet
           dynamicSubCatalogs: doc.dynamicSubCatalogs || {},
         }),
       })
-      return parseEnvelope<CatalogOverridesResponse>(resp)
+      return parseJsonOrThrow<CatalogOverridesResponse>(resp)
     },
 
     async patchOverrides(
@@ -90,7 +67,7 @@ export function createCatalogOverridesApi(fetcher: typeof fetch = globalThis.fet
         headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
         body: JSON.stringify(patch),
       })
-      return parseEnvelope<CatalogOverridesResponse>(resp)
+      return parseJsonOrThrow<CatalogOverridesResponse>(resp)
     },
 
     async getAccountRuntimeSnapshot(accountId: number): Promise<RuntimeEvtStatePayload | null> {
@@ -99,7 +76,7 @@ export function createCatalogOverridesApi(fetcher: typeof fetch = globalThis.fet
         headers: { Accept: 'application/json' },
       })
       if (!resp.ok) return null
-      return parseEnvelope<RuntimeEvtStatePayload>(resp).catch(() => null)
+      return parseJsonOrThrow<RuntimeEvtStatePayload>(resp).catch(() => null)
     },
   }
 }

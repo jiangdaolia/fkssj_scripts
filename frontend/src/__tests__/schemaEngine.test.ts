@@ -21,6 +21,7 @@ import {
 } from '../engine/schemaEngine'
 import {
   buildFallbackAccountCapabilities,
+  deriveAccountCapabilitiesFromModules,
   formatCapabilityBadgeText,
   getDemandSourceCapability,
   getSectionCapability,
@@ -218,15 +219,36 @@ describe('Schema 声明式引擎、双向同步、@派生、NFKC 搜索与最小
     expect(serializeHostingTimeMask(toggled)).toBe('08:30-11:00')
   })
 
-  it('严格派生「全量零隐藏 + 尚未实现」规范文案（覆盖 67 分组、12 需求源与 9 页签聚合状态）', () => {
+  it('严格派生「全量零隐藏 + 尚未实现」规范文案（覆盖 67 分组、12 需求源、联盟复合部分实现与保守空态回退）', () => {
     const mockCaps = buildFallbackAccountCapabilities('mock')
-    const realCaps = buildFallbackAccountCapabilities('wechat_vision')
+    const conservativeRealFallback = buildFallbackAccountCapabilities('wechat_vision')
+
+    // 未拉取到后端声明时，真实引擎保守回退全量 unimplemented，绝不硬编码升格 MVP 列表
+    expect(Object.values(conservativeRealFallback.modules).every((s) => s === 'unimplemented')).toBe(true)
+    expect(Object.values(conservativeRealFallback.sections).every((s) => s === 'unimplemented')).toBe(true)
+    expect(Object.values(conservativeRealFallback.logCards).every((s) => s === 'unimplemented')).toBe(true)
+
+    const realCaps = deriveAccountCapabilitiesFromModules('wechat_vision', {
+      'island.basic': 'connected',
+      'island.building': 'connected',
+      'island.factory': 'connected',
+      'island.farm': 'connected',
+      'island.gather': 'connected',
+      'island.resident': 'connected',
+      'island.cargo': 'connected',
+      'guild.order': 'connected',
+      'welfare.daily': 'connected',
+      'battle.trial': 'connected',
+    })
 
     expect(formatCapabilityBadgeText(getSectionCapability(mockCaps, 'island', '博物馆'))).toBe(
       '尚未实现（当前为模拟数据）'
     )
     expect(formatCapabilityBadgeText(getSectionCapability(realCaps, 'island', '工厂'))).toBe(
       '已实现'
+    )
+    expect(formatCapabilityBadgeText(getSectionCapability(realCaps, 'guild', '联盟'))).toBe(
+      '部分实现'
     )
     expect(formatCapabilityBadgeText(getSectionCapability(realCaps, 'island', '博物馆'))).toBe(
       '尚未实现'
@@ -237,17 +259,20 @@ describe('Schema 声明式引擎、双向同步、@派生、NFKC 搜索与最小
     )
 
     const islandTab = SCHEMA_TABS.find((t) => t.key === 'island')!
+    const guildTab = SCHEMA_TABS.find((t) => t.key === 'guild')!
     const welfareTab = SCHEMA_TABS.find((t) => t.key === 'welfare')!
     const worldTab = SCHEMA_TABS.find((t) => t.key === 'world')!
 
     expect(getTabCapabilitySummary(realCaps, islandTab).label).toBe('部分实现 7/17')
+    expect(getTabCapabilitySummary(realCaps, guildTab).label).toBe('部分实现 1/3')
     expect(getTabCapabilitySummary(realCaps, welfareTab).label).toBe('已实现')
     expect(getTabCapabilitySummary(realCaps, worldTab).label).toBe('尚未实现')
     expect(getTabCapabilitySummary(mockCaps, worldTab).label).toBe('尚未实现（当前为模拟数据）')
 
-    // 全量 25 类日志卡片能力映射零遗漏（真实引擎 10 已实现 + 15 尚未实现；模拟引擎全量 mock）
+    // 全量 25 类日志卡片能力映射零遗漏（真实引擎 9 已实现 + 1 部分实现[联盟] + 15 尚未实现；模拟引擎全量 mock）
     expect(Object.keys(realCaps.logCards)).toHaveLength(25)
-    expect(Object.values(realCaps.logCards).filter((s) => s === 'connected')).toHaveLength(10)
+    expect(Object.values(realCaps.logCards).filter((s) => s === 'connected')).toHaveLength(9)
+    expect(realCaps.logCards['联盟']).toBe('partial')
     expect(Object.values(realCaps.logCards).filter((s) => s === 'unimplemented')).toHaveLength(15)
     expect(Object.values(mockCaps.logCards).every((s) => s === 'mock')).toBe(true)
   })

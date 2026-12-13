@@ -753,22 +753,11 @@ def _apply_companion_expansions_and_sync(
     reconstructed: dict[str, Any],
     sanitized_payload: dict[str, Any],
     effective_tabs: set[str],
-    merge_mode: str,
     assets: StaticAssetBundle,
     catalog: dict[str, Any],
 ) -> None:
     """处理工厂/农田 demandPriority 双向同步、demandSpeedUpSources 伴随裁剪、appointPriority 补全与城战指令归一。"""
-    island_affected = (
-        ("island" in effective_tabs)
-        if merge_mode == "tabs_replace"
-        else (
-            _has_dot_path(sanitized_payload, "island.factory.demandPriority")
-            or _has_dot_path(sanitized_payload, "island.farm.demandPriority")
-            or _has_dot_path(sanitized_payload, "island.factory.demandSpeedUpSources")
-            or _has_dot_path(sanitized_payload, "island.farm.demandSpeedUpSources")
-        )
-    )
-    if island_affected:
+    if "island" in effective_tabs:
         has_fac_dp = _has_dot_path(sanitized_payload, "island.factory.demandPriority")
         has_farm_dp = _has_dot_path(sanitized_payload, "island.farm.demandPriority")
 
@@ -804,7 +793,7 @@ def _apply_companion_expansions_and_sync(
                     dict.fromkeys(str(s) for s in cur_speed if str(s) in priority_set)
                 )
 
-    if "hero" in effective_tabs and merge_mode == "tabs_replace":
+    if "hero" in effective_tabs:
         default_ap = list(assets.schema["defaults"]["hero"]["appointPriority"])
         cur_ap = reconstructed.get("hero", {}).get("appointPriority")
         if isinstance(cur_ap, list):
@@ -1013,13 +1002,8 @@ def preview_apply_to_target(
     ignored_paths: list[str],
     assets: StaticAssetBundle,
     catalog: dict[str, Any],
-    *,
-    merge_mode: str = "tabs_replace",
 ) -> dict[str, Any]:
-    """将已清洗的分享载荷按精确局部重建（或稀疏 patch）语义合并到目标角色配置，执行双层权威校验并生成分组 Diff。"""
-    if merge_mode not in ("tabs_replace", "patch"):
-        raise ShareValidationError(f"不支持的合并模式: {merge_mode!r}")
-
+    """将已清洗的分享载荷严格按「先将所选 tabs 重置为标准默认树，再叠加 delta」重建语义合并到目标角色配置，执行双层权威校验并生成分组 Diff。"""
     share_schema = assets.share_schema
     prefix_rules = build_tab_prefix_rules(share_schema)
     selected_set = set(parsed.tabs)
@@ -1030,13 +1014,10 @@ def preview_apply_to_target(
     before_copy = copy.deepcopy(target_config)
     preserved_proxy = copy.deepcopy(before_copy.get("proxy"))
 
-    if merge_mode == "tabs_replace":
-        defaults = assets.clone_default_desired_config()
-        reconstructed = _reset_tabs_to_defaults(
-            before_copy, defaults, selected_set, prefix_rules, ""
-        )
-    else:
-        reconstructed = copy.deepcopy(before_copy)
+    defaults = assets.clone_default_desired_config()
+    reconstructed = _reset_tabs_to_defaults(
+        before_copy, defaults, selected_set, prefix_rules, ""
+    )
 
     reconstructed = _overlay_sanitized_tree(
         reconstructed,
@@ -1050,7 +1031,6 @@ def preview_apply_to_target(
         reconstructed,
         sanitized_scoped_payload,
         selected_set,
-        merge_mode,
         assets,
         catalog,
     )
@@ -1073,7 +1053,6 @@ def preview_apply_to_target(
         "format": parsed.format,
         "schemaVersion": parsed.schema_version,
         "tabs": list(parsed.tabs),
-        "mergeMode": merge_mode,
         "changeCount": change_count,
         "groups": groups,
         "strippedPaths": list(stripped_paths),
