@@ -91,6 +91,34 @@ const DEMAND_TO_MODULE: Record<string, string> = {
   factory: 'island.factory',
 }
 
+const LOG_CARD_TO_MODULE: Record<string, string> = {
+  登录与连接: 'island.basic',
+  资源: 'island.basic',
+  世界: 'world.fleet',
+  聊天: 'world.chat',
+  活动: 'activity.general',
+  海商王: 'activity.seaKing',
+  联盟商船: 'guild.merchant',
+  工厂: 'island.factory',
+  农田: 'island.farm',
+  居民需求: 'island.resident',
+  联盟: 'guild.order',
+  建筑: 'island.building',
+  贸易港口: 'island.cargo',
+  博物馆探宝: 'island.museum',
+  闯关: 'battle.stage',
+  装备厂: 'island.equip',
+  海兽: 'island.pet.breed',
+  英雄: 'hero.growth',
+  藏品: 'antique.core',
+  试炼副本: 'battle.trial',
+  福利: 'welfare.daily',
+  钻石统计: 'island.diamond',
+  竞技场: 'battle.arena',
+  积分赛: 'battle.league',
+  远征副本: 'battle.expedition',
+}
+
 const MVP_CONNECTED_MODULES = new Set<string>([
   'island.basic',
   'island.building',
@@ -116,6 +144,7 @@ export function buildFallbackAccountCapabilities(
   const allModuleIds = new Set<string>([
     ...Object.values(SECTION_TO_MODULE),
     ...Object.values(DEMAND_TO_MODULE),
+    ...Object.values(LOG_CARD_TO_MODULE),
   ])
   const modules: Record<string, CapabilityStatus> = {}
   for (const modId of allModuleIds) {
@@ -178,12 +207,17 @@ export function buildFallbackAccountCapabilities(
     demandSources[src] = modules[modId] || fallback
   }
 
+  const logCards: Record<string, CapabilityStatus> = {}
+  for (const [cardName, modId] of Object.entries(LOG_CARD_TO_MODULE)) {
+    logCards[cardName] = modules[modId] || fallback
+  }
+
   return {
     engineType,
     modules,
     sections,
     demandSources,
-    logCards: {},
+    logCards,
     tabs,
   }
 }

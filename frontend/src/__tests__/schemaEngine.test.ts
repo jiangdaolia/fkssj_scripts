@@ -244,5 +244,11 @@ describe('Schema 声明式引擎、双向同步、@派生、NFKC 搜索与最小
     expect(getTabCapabilitySummary(realCaps, welfareTab).label).toBe('已实现')
     expect(getTabCapabilitySummary(realCaps, worldTab).label).toBe('尚未实现')
     expect(getTabCapabilitySummary(mockCaps, worldTab).label).toBe('尚未实现（当前为模拟数据）')
+
+    // 全量 25 类日志卡片能力映射零遗漏（真实引擎 10 已实现 + 15 尚未实现；模拟引擎全量 mock）
+    expect(Object.keys(realCaps.logCards)).toHaveLength(25)
+    expect(Object.values(realCaps.logCards).filter((s) => s === 'connected')).toHaveLength(10)
+    expect(Object.values(realCaps.logCards).filter((s) => s === 'unimplemented')).toHaveLength(15)
+    expect(Object.values(mockCaps.logCards).every((s) => s === 'mock')).toBe(true)
   })
 })

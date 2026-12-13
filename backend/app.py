@@ -13,7 +13,8 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from backend.catalog.provider import CatalogProvider
 from backend.engine.lifecycle import recover_accounts_on_startup
 from backend.engine.mock_engine import MockEngine
-from backend.engine.protocol import EngineSink, ExecutionEngine, PlaceholderExecutionEngine
+from backend.engine.protocol import EngineSink, ExecutionEngine
+from backend.engine.real_engine import RealExecutionEngine
 from backend.routes.catalog_overrides import router as catalog_overrides_router
 from backend.routes.config_share import router as config_share_router
 from backend.routes.desired_config import router as desired_config_router
@@ -70,9 +71,13 @@ def create_app(
         enable_background_loop=resolved_bg_loop,
         tick_interval_seconds=mock_tick_interval_seconds,
     )
+    default_real_engine = RealExecutionEngine(
+        sink,
+        clock=clock,
+    )
     resolved_engines: dict[str, ExecutionEngine] = {
         "mock": default_mock_engine,
-        "wechat_vision": PlaceholderExecutionEngine("unimplemented"),
+        "wechat_vision": default_real_engine,
     }
     if engines is not None:
         resolved_engines.update(engines)
