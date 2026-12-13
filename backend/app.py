@@ -13,6 +13,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from backend.catalog.provider import CatalogProvider
 from backend.engine.lifecycle import LocalMockEngine, recover_accounts_on_startup
 from backend.engine.protocol import EngineSink, ExecutionEngine, PlaceholderExecutionEngine
+from backend.routes.config_share import router as config_share_router
 from backend.routes.desired_config import router as desired_config_router
 from backend.routes.game_accounts import router as game_accounts_router
 from backend.routes.redeem_codes import router as redeem_codes_router
@@ -90,6 +91,7 @@ def create_app(
 
     application.include_router(game_accounts_router)
     application.include_router(desired_config_router)
+    application.include_router(config_share_router)
     application.include_router(runtime_state_router)
     application.include_router(redeem_codes_router)
 

@@ -12,6 +12,7 @@ import type { BatchActionType } from '../types/console'
 
 const emit = defineEmits<{
   (e: 'open-redeem'): void
+  (e: 'open-batch-share'): void
 }>()
 
 const q = computed(() => consoleStore.batchQueue)
@@ -97,6 +98,9 @@ function scopeLabel(base: string): string {
           @click="handleBatchTrigger('restart')"
         >
           ↻ {{ scopeLabel('重启') }}
+        </a-button>
+        <a-button size="small" :disabled="q.running" @click="emit('open-batch-share')">
+          批量配置同步
         </a-button>
         <a-button size="small" @click="emit('open-redeem')">
           游戏兑换码 ({{ consoleStore.redeemCodes.length }})
