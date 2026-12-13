@@ -5,6 +5,7 @@ import {
   formatCapabilityBadgeText,
   getDemandSourceCapability,
 } from '../../engine/capabilities'
+import { getUnknownRefsForFieldPath } from '../../engine/catalogOverridesDomain'
 import {
   getByPath,
   getHourCellTriState,
@@ -13,6 +14,10 @@ import {
   setByPath,
   toggleHourInMask,
 } from '../../engine/schemaEngine'
+import {
+  applyCityWarMapScenarioSwitch,
+  detectCityWarMapSwitchConflict,
+} from '../../engine/subEditors/cityWarFleetsDomain'
 import type {
   AccountCapabilitiesPayload,
   CatalogOptionItem,
@@ -21,6 +26,7 @@ import type {
   UnknownCatalogRef,
 } from '../../types/desiredConfig'
 import CapabilityBadge from './CapabilityBadge.vue'
+import UnknownCatalogRefPills from './UnknownCatalogRefPills.vue'
 import { getDedicatedSubEditor } from './subEditorRegistry'
 
 const props = defineProps<{
@@ -114,6 +120,46 @@ const customSubEditor = computed(() => {
   if (props.field.kind === 'trialPlans') return getDedicatedSubEditor('trialPlans')
   return undefined
 })
+
+const currentFieldUnknownRefs = computed(() => {
+  if (customSubEditor.value) return []
+  return getUnknownRefsForFieldPath(props.unknownCatalogRefs || [], props.field.path)
+})
+
+const pendingMapScenarioTarget = ref<number | null>(null)
+const mapSwitchConflictModalOpen = ref(false)
+const mapSwitchConflictInfo = ref<{ affectedFleetNumbers: number[]; totalCityCount: number }>({
+  affectedFleetNumbers: [],
+  totalCityCount: 0,
+})
+
+function handleRadioChange(nextValue: any) {
+  if (props.field.path === 'world.cityWar.mapScenarioId') {
+    const conflict = detectCityWarMapSwitchConflict(
+      getByPath(props.config, 'world.cityWar'),
+      Number(nextValue)
+    )
+    if (conflict.hasConflict) {
+      pendingMapScenarioTarget.value = Number(nextValue)
+      mapSwitchConflictInfo.value = {
+        affectedFleetNumbers: conflict.affectedFleetNumbers,
+        totalCityCount: conflict.totalCityCount,
+      }
+      mapSwitchConflictModalOpen.value = true
+      return
+    }
+  }
+  val.value = nextValue
+}
+
+function confirmCityWarMapSwitch(resolution: 'clear_cities' | 'keep_cities') {
+  if (pendingMapScenarioTarget.value !== null) {
+    applyCityWarMapScenarioSwitch(props.config, pendingMapScenarioTarget.value, resolution)
+    emit('change')
+  }
+  mapSwitchConflictModalOpen.value = false
+  pendingMapScenarioTarget.value = null
+}
 
 /* --- 1. interval (ms <-> minutes) --- */
 const intervalMinutes = computed({
@@ -648,7 +694,7 @@ const currentTrialScore = computed(() => {
 
       <!-- 6. radio -->
       <div v-else-if="props.field.kind === 'radio'">
-        <a-radio-group :value="val" @change="(e: any) => (val = e.target.value)">
+        <a-radio-group :value="val" @change="(e: any) => handleRadioChange(e.target.value)">
           <a-radio
             v-for="opt in baseOptionsList"
             :key="String(opt.value)"
@@ -658,6 +704,29 @@ const currentTrialScore = computed(() => {
             <span>{{ opt.label }}</span>
           </a-radio>
         </a-radio-group>
+
+        <a-modal
+          v-if="props.field.path === 'world.cityWar.mapScenarioId'"
+          v-model:open="mapSwitchConflictModalOpen"
+          title="切换城战赛季地图（S1 97 城 ↔ S2 281 城）确认"
+          :footer="null"
+        >
+          <p style="font-size: 13.5px; color: #263d4b; margin-bottom: 12px">
+            检测到舰队
+            <b>{{ mapSwitchConflictInfo.affectedFleetNumbers.map((n) => `#${n}`).join('、') }}</b>
+            当前已配置了 <b>{{ mapSwitchConflictInfo.totalCityCount }}</b> 项旧地图城池 ID。切换至
+            <b>S{{ pendingMapScenarioTarget }}</b> 地图时，请选择如何处理已有城池列表：
+          </p>
+          <div style="display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap">
+            <a-button @click="mapSwitchConflictModalOpen = false">取消切换</a-button>
+            <a-button @click="confirmCityWarMapSwitch('keep_cities')">
+              原样保留已有城池 ID
+            </a-button>
+            <a-button type="primary" danger @click="confirmCityWarMapSwitch('clear_cities')">
+              一键清空旧图已选城池
+            </a-button>
+          </div>
+        </a-modal>
       </div>
 
       <!-- 7. checkbox -->
@@ -1226,6 +1295,12 @@ const currentTrialScore = computed(() => {
           @change="(e: any) => (val = e.target.value)"
         />
       </div>
+
+      <UnknownCatalogRefPills
+        v-if="currentFieldUnknownRefs.length > 0"
+        :refs="currentFieldUnknownRefs"
+        compact
+      />
 
       <div v-if="props.field.hint && props.field.kind !== 'hostingTime'" class="cf-hint">
         {{ props.field.hint }}

@@ -6,6 +6,8 @@ import CapabilityBadge from '../components/config/CapabilityBadge.vue'
 import ConfigFieldControl from '../components/config/ConfigFieldControl.vue'
 import ConfigRevisionsModal from '../components/config/ConfigRevisionsModal.vue'
 import ConfigSearchModal from '../components/config/ConfigSearchModal.vue'
+import UnknownCatalogRefPills from '../components/config/UnknownCatalogRefPills.vue'
+import { registerAllDedicatedSubEditors } from '../components/config/editors/registerDedicatedSubEditors'
 import {
   getSectionCapability,
   getTabCapabilitySummary,
@@ -21,11 +23,14 @@ import {
   currentConfigRole,
   desiredConfigStore,
   isConfigDraftDirty,
+  liveUnknownCatalogRefs,
   notifyDraftMutated,
   openConfigCenterForAccount,
   saveCurrentDesiredConfig,
 } from '../stores/desiredConfigStore'
 import type { SearchHit } from '../types/desiredConfig'
+
+registerAllDedicatedSubEditors()
 
 const searchModalOpen = ref(false)
 const revisionsModalOpen = ref(false)
@@ -268,6 +273,9 @@ onUnmounted(() => {
 
       <div class="ct-right">
         <span v-if="isConfigDraftDirty" class="dirty-pill">有未保存草稿</span>
+        <a-button @click="desiredConfigStore.catalogDrawerOpen = true">
+          词典扩展管理
+        </a-button>
         <a-button @click="revisionsModalOpen = true">
           历史修订 (#v{{ desiredConfigStore.configRevision }})
         </a-button>
@@ -308,16 +316,20 @@ onUnmounted(() => {
     <!-- 配置表单主体 -->
     <div class="config-body-wrap">
       <a-spin :spinning="desiredConfigStore.loading">
-        <!-- 未收录开放实体宽容保留提示（为 #24 一键登记词典提供无损可视化接缝） -->
+        <!-- 未收录开放实体宽容保留提示与一键登记本地词典胶囊 -->
         <a-alert
-          v-if="desiredConfigStore.unknownCatalogRefs.length > 0"
+          v-if="liveUnknownCatalogRefs.length > 0"
           type="warning"
           show-icon
           style="margin-bottom: 12px"
-          :message="`当前配置包含 ${desiredConfigStore.unknownCatalogRefs.length} 项本地候选词典尚未收录的游戏实体 ID（已原样无损保留）：${desiredConfigStore.unknownCatalogRefs
-            .map((r) => `未收录 (${r.value})`)
-            .join('、')}`"
-        />
+        >
+          <template #message>
+            <div>
+              当前配置草稿包含 <b>{{ liveUnknownCatalogRefs.length }}</b> 处本地候选词典尚未收录的游戏实体 ID（保存时将原样无损保留，也可点击胶囊一键登记到本地词典并即时热生效）：
+            </div>
+            <UnknownCatalogRefPills :refs="liveUnknownCatalogRefs" />
+          </template>
+        </a-alert>
 
         <!-- 模块快速跳转与展开/收起/搜索工具栏 -->
         <div class="config-toolbar">
@@ -404,7 +416,7 @@ onUnmounted(() => {
                   :config="desiredConfigStore.configDraft"
                   :catalog="desiredConfigStore.catalog"
                   :capabilities="desiredConfigStore.capabilities"
-                  :unknown-catalog-refs="desiredConfigStore.unknownCatalogRefs"
+                  :unknown-catalog-refs="liveUnknownCatalogRefs"
                   :highlighted="desiredConfigStore.highlightedFieldPath === field.path"
                   @change="notifyDraftMutated"
                 />
@@ -421,6 +433,7 @@ onUnmounted(() => {
                 :config="desiredConfigStore.configDraft"
                 :catalog="desiredConfigStore.catalog"
                 :capabilities="desiredConfigStore.capabilities"
+                :unknown-catalog-refs="liveUnknownCatalogRefs"
                 @change="notifyDraftMutated"
               />
               <CityWarFleetOrdersSlot
@@ -433,6 +446,7 @@ onUnmounted(() => {
                 :config="desiredConfigStore.configDraft"
                 :catalog="desiredConfigStore.catalog"
                 :capabilities="desiredConfigStore.capabilities"
+                :unknown-catalog-refs="liveUnknownCatalogRefs"
                 @change="notifyDraftMutated"
               />
               <CityWarFleetOrdersSlot
@@ -445,6 +459,7 @@ onUnmounted(() => {
                 :config="desiredConfigStore.configDraft"
                 :catalog="desiredConfigStore.catalog"
                 :capabilities="desiredConfigStore.capabilities"
+                :unknown-catalog-refs="liveUnknownCatalogRefs"
                 @change="notifyDraftMutated"
               />
             </div>

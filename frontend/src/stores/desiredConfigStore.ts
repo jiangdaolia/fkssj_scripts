@@ -1,7 +1,18 @@
 import { computed, reactive } from 'vue'
 import { message } from 'ant-design-vue'
+import {
+  catalogOverridesApi,
+  type CatalogOverridesDocument,
+  type CatalogOverridesStats,
+} from '../api/catalogOverridesApi'
 import { desiredConfigApi } from '../api/desiredConfigApi'
 import { buildFallbackAccountCapabilities } from '../engine/capabilities'
+import {
+  type SnapshotSubEditorContext,
+  buildQuickRegisterOverridePatch,
+  collectDraftUnknownCatalogRefs,
+  extractSnapshotSubEditorContext,
+} from '../engine/catalogOverridesDomain'
 import {
   DEFAULT_SEED_CATALOG,
   SCHEMA_TABS,
@@ -31,6 +42,24 @@ export const desiredConfigStore = reactive({
   unknownCatalogRefs: [] as UnknownCatalogRef[],
   highlightedFieldPath: '',
   dirtyTick: 0,
+  catalogDrawerOpen: false,
+  catalogOverridesLoading: false,
+  catalogOverridesSaving: false,
+  catalogOverrides: {
+    options: {},
+    dynamicSubCatalogs: {},
+  } as CatalogOverridesDocument,
+  catalogOverridesStats: {
+    optionGroupCount: 82,
+    subCatalogCount: 6,
+    overriddenOptionEntries: 0,
+    overriddenSubCatalogs: [],
+  } as CatalogOverridesStats,
+  runtimeSnapshotContext: {
+    online: false,
+    roleEntities: null,
+    onlineUltraTrialRaidId: null,
+  } as SnapshotSubEditorContext,
 })
 
 export const currentConfigRole = computed<RoleProfile | null>(() => {
@@ -45,6 +74,16 @@ export const isConfigDraftDirty = computed<boolean>(() => {
   return JSON.stringify(desiredConfigStore.configDraft) !== desiredConfigStore.savedSnapshotJson
 })
 
+/**
+ * 实时针对当前内存草稿与最新热合并词典推导未收录开放游戏实体引用：
+ * - 草稿编辑产生新未知 ID 时即时展示 `未收录 (<原始ID>)` 胶囊；
+ * - 一键登记入本地词典热合并后无需先保存单角色配置，警示胶囊当场自动消退。
+ */
+export const liveUnknownCatalogRefs = computed<UnknownCatalogRef[]>(() => {
+  void desiredConfigStore.dirtyTick
+  return collectDraftUnknownCatalogRefs(desiredConfigStore.configDraft, desiredConfigStore.catalog)
+})
+
 export function notifyDraftMutated(): void {
   desiredConfigStore.dirtyTick += 1
 }
@@ -54,6 +93,21 @@ function syncRoleRevisionInConsoleStore(accountId: number, nextRevision: number)
   if (role) {
     role.configRevision = nextRevision
   }
+}
+
+export async function refreshActiveAccountRuntimeSnapshot(
+  targetAccountId?: number
+): Promise<SnapshotSubEditorContext> {
+  const accountId = targetAccountId ?? desiredConfigStore.activeAccountId
+  if (accountId === null) {
+    return desiredConfigStore.runtimeSnapshotContext
+  }
+  const snap = await catalogOverridesApi.getAccountRuntimeSnapshot(accountId)
+  const ctx = extractSnapshotSubEditorContext(snap)
+  if (desiredConfigStore.activeAccountId === accountId) {
+    desiredConfigStore.runtimeSnapshotContext = ctx
+  }
+  return ctx
 }
 
 export async function openConfigCenterForAccount(accountId: number): Promise<void> {
@@ -66,12 +120,13 @@ export async function openConfigCenterForAccount(accountId: number): Promise<voi
   desiredConfigStore.capabilities = buildFallbackAccountCapabilities(fallbackEngine)
 
   try {
-    const [cfgResp, capResp, optResp] = await Promise.all([
+    const [cfgResp, capResp, optResp, snapResp] = await Promise.all([
       desiredConfigApi.getAccountConfig(accountId),
       desiredConfigApi
         .getAccountCapabilities(accountId)
         .catch(() => buildFallbackAccountCapabilities(fallbackEngine)),
       desiredConfigApi.getOptions(accountId).catch(() => DEFAULT_SEED_CATALOG),
+      catalogOverridesApi.getAccountRuntimeSnapshot(accountId).catch(() => null),
     ])
 
     desiredConfigStore.configRevision = cfgResp.configRevision
@@ -80,6 +135,7 @@ export async function openConfigCenterForAccount(accountId: number): Promise<voi
     desiredConfigStore.capabilities = capResp
     desiredConfigStore.catalog = optResp
     desiredConfigStore.unknownCatalogRefs = cfgResp.unknownCatalogRefs || []
+    desiredConfigStore.runtimeSnapshotContext = extractSnapshotSubEditorContext(snapResp)
     desiredConfigStore.dirtyTick = 0
     syncRoleRevisionInConsoleStore(accountId, cfgResp.configRevision)
   } catch (err) {
@@ -171,4 +227,70 @@ export async function rollbackAccountToRevision(targetRevision: number): Promise
   } finally {
     desiredConfigStore.saving = false
   }
+}
+
+export async function loadCatalogOverrides(): Promise<void> {
+  desiredConfigStore.catalogOverridesLoading = true
+  try {
+    const resp = await catalogOverridesApi.getOverrides()
+    desiredConfigStore.catalogOverrides = resp.overrides
+    desiredConfigStore.catalogOverridesStats = resp.stats
+    desiredConfigStore.catalog = resp.catalog
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : '读取本地候选词典覆写失败')
+  } finally {
+    desiredConfigStore.catalogOverridesLoading = false
+  }
+}
+
+export async function saveCatalogOverridesDocument(
+  doc: Partial<CatalogOverridesDocument>
+): Promise<boolean> {
+  desiredConfigStore.catalogOverridesSaving = true
+  try {
+    const resp = await catalogOverridesApi.putOverrides(doc)
+    desiredConfigStore.catalogOverrides = resp.overrides
+    desiredConfigStore.catalogOverridesStats = resp.stats
+    desiredConfigStore.catalog = resp.catalog
+    message.success('本地候选词典扩展已保存并免重启全局热生效（不占用单角色配置修订环）')
+    return true
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : '保存候选词典覆写失败')
+    return false
+  } finally {
+    desiredConfigStore.catalogOverridesSaving = false
+  }
+}
+
+export async function patchCatalogOverridesDocument(
+  patch: Partial<CatalogOverridesDocument>,
+  successText = '已登记到本地候选词典并全局即时热生效'
+): Promise<boolean> {
+  desiredConfigStore.catalogOverridesSaving = true
+  try {
+    const resp = await catalogOverridesApi.patchOverrides(patch)
+    desiredConfigStore.catalogOverrides = resp.overrides
+    desiredConfigStore.catalogOverridesStats = resp.stats
+    desiredConfigStore.catalog = resp.catalog
+    message.success(successText)
+    return true
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : '登记本地候选词典失败')
+    return false
+  } finally {
+    desiredConfigStore.catalogOverridesSaving = false
+  }
+}
+
+export async function quickRegisterUnknownCatalogRef(
+  ref: UnknownCatalogRef,
+  displayName?: string
+): Promise<boolean> {
+  const mapScenarioId = Number(desiredConfigStore.configDraft?.world?.cityWar?.mapScenarioId || 1)
+  const patch = buildQuickRegisterOverridePatch(ref, displayName, { mapScenarioId })
+  const finalLabel = (displayName ?? '').trim() || String(ref.value)
+  return patchCatalogOverridesDocument(
+    patch,
+    `已将「${finalLabel} (${ref.value})」登记到本地词典并即时热生效`
+  )
 }
