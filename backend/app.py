@@ -20,6 +20,7 @@ from backend.routes.desired_config import router as desired_config_router
 from backend.routes.game_accounts import router as game_accounts_router
 from backend.routes.redeem_codes import router as redeem_codes_router
 from backend.routes.runtime_state import router as runtime_state_router
+from backend.routes.world_map import router as world_map_router
 from backend.schema.assets import DEFAULT_ASSETS_DIR, load_static_asset_bundle
 from backend.store.database import StateStore
 
@@ -99,6 +100,7 @@ def create_app(
     application.state.catalog = catalog
     application.state.engines = resolved_engines
     application.state.frontend_dist_dir = resolved_dist_dir
+    application.state.world_maps_dir = resolved_db_path.parent / "world-maps"
 
     @application.get("/api/health")
     async def get_health() -> dict[str, Any]:
@@ -120,6 +122,7 @@ def create_app(
     application.include_router(config_share_router)
     application.include_router(runtime_state_router)
     application.include_router(redeem_codes_router)
+    application.include_router(world_map_router)
 
     @application.get("/{full_path:path}", include_in_schema=False)
     async def serve_spa_or_static(full_path: str) -> Response:

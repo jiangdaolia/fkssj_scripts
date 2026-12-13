@@ -5,6 +5,7 @@ import {
   formatCountdownOrFrozen,
 } from '../../engine/logDrawerDomain'
 import type { WorldSectionKey } from '../../types/logDrawer'
+import WorldMapCanvas from './WorldMapCanvas.vue'
 
 const props = defineProps<{
   world: Record<string, any> | null
@@ -12,6 +13,8 @@ const props = defineProps<{
   snapshotUpdatedAtMs: number
   online: boolean
   runStatus: string
+  stale?: boolean
+  accountId?: number | null
 }>()
 
 const activeSection = ref<'all' | WorldSectionKey>('all')
@@ -71,20 +74,17 @@ function getSectionObj(key: WorldSectionKey): { known: boolean; data: Record<str
         :world-map="worldMap"
         :online="props.online"
         :run-status="props.runStatus"
+        :stale="props.stale"
       >
-        <div class="wm-summary-strip">
-          <div
-            v-for="fl in (worldMap.fleets || []).slice(0, 4)"
-            :key="fl.id"
-            class="wm-fleet-pill"
-          >
-            <b>{{ fl.name }}</b>
-            <span>{{ fl.task || fl.status }}</span>
-            <span v-if="fl.route?.endAt" class="wm-route-cd">
-              到达: {{ formatCd(fl.route.endAt * 1000) }}
-            </span>
-          </div>
-        </div>
+        <WorldMapCanvas
+          :world-map="worldMap"
+          :now-ms="props.nowMs"
+          :snapshot-updated-at-ms="props.snapshotUpdatedAtMs"
+          :online="props.online"
+          :run-status="props.runStatus"
+          :stale="props.stale"
+          :account-id="props.accountId"
+        />
       </slot>
     </div>
 
@@ -346,29 +346,6 @@ function getSectionObj(key: WorldSectionKey): { known: boolean; data: Record<str
 .wm-coords {
   font-size: 12px;
   color: #567387;
-}
-
-.wm-summary-strip {
-  margin-top: 8px;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.wm-fleet-pill {
-  background: #fff;
-  border: 1px solid #d5e5f0;
-  border-radius: 8px;
-  padding: 5px 10px;
-  font-size: 12px;
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.wm-route-cd {
-  color: #287eae;
-  font-weight: 500;
 }
 
 .ws-tabs {
