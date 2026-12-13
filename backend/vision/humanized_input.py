@@ -23,6 +23,7 @@ from backend.vision.calibration import (
     REF_WIN_H,
     REF_WIN_W,
     VisionCalibration,
+    get_allowed_shadowed_zones,
 )
 from backend.vision.ports import (
     ForbiddenClickError,
@@ -106,6 +107,10 @@ class HumanizedInputDriver:
         """返回全部已被硬黑名单阻断的点击审计记录。"""
         return tuple(self._interceptions)
 
+    def set_interrupt_check(self, interrupt_check: InterruptCheck | None) -> None:
+        """绑定外部状态机中断检查回调（用于 Web/悬浮条手动暂停、人工退让与锁屏即时中断）。"""
+        self._explicit_interrupt_check = interrupt_check
+
     # ------------------------------------------------------------------
     # Safety & Interruption helpers
     # ------------------------------------------------------------------
@@ -137,8 +142,9 @@ class HumanizedInputDriver:
         original_y: float,
         stage: Literal["pre_jitter", "post_jitter"],
         label: str,
+        exempt_zones: frozenset[str] = frozenset(),
     ) -> None:
-        hit = self.calibration.check_forbidden_click(x, y)
+        hit = self.calibration.check_forbidden_click(x, y, exempt_zones=exempt_zones)
         if hit is not None:
             self._interceptions.append(
                 ForbiddenClickInterception(
@@ -237,12 +243,59 @@ class HumanizedInputDriver:
         safe_radius_px: float | None = None,
         label: str = "",
     ) -> None:
+        self._click_with_exempt(
+            x,
+            y,
+            safe_radius_px=safe_radius_px,
+            label=label,
+            exempt_zones=frozenset(),
+        )
+
+    def click_verified_anchor(
+        self,
+        x: float,
+        y: float,
+        *,
+        anchor_name: str,
+        safe_radius_px: float | None = None,
+        label: str = "",
+    ) -> None:
+        """点击经模板/OCR 正向验证的白名单安全锚点（仅豁免其声明的背景遮挡禁区，绝不豁免直接付费按钮）。"""
+        exempt = get_allowed_shadowed_zones(anchor_name)
+        encoded_label = (
+            f"verified_anchor:{anchor_name}|{label}"
+            if label
+            else f"verified_anchor:{anchor_name}"
+        )
+        self._click_with_exempt(
+            x,
+            y,
+            safe_radius_px=safe_radius_px,
+            label=encoded_label,
+            exempt_zones=exempt,
+        )
+
+    def _click_with_exempt(
+        self,
+        x: float,
+        y: float,
+        *,
+        safe_radius_px: float | None,
+        label: str,
+        exempt_zones: frozenset[str],
+    ) -> None:
         self._raise_if_interrupted()
         ox, oy = float(x), float(y)
 
         # 第一道硬防线：抖动前校验原始目标坐标
         self._guard_forbidden_point(
-            ox, oy, original_x=ox, original_y=oy, stage="pre_jitter", label=label
+            ox,
+            oy,
+            original_x=ox,
+            original_y=oy,
+            stage="pre_jitter",
+            label=label,
+            exempt_zones=exempt_zones,
         )
 
         # 截断二维高斯安全半径抖动（jitter_scale=0 时精确直通）
@@ -261,7 +314,13 @@ class HumanizedInputDriver:
 
         # 第二道最终防线：抖动偏移后二次复检 9 类硬黑名单
         self._guard_forbidden_point(
-            tx, ty, original_x=ox, original_y=oy, stage="post_jitter", label=label
+            tx,
+            ty,
+            original_x=ox,
+            original_y=oy,
+            stage="post_jitter",
+            label=label,
+            exempt_zones=exempt_zones,
         )
 
         self._mark_script_input()

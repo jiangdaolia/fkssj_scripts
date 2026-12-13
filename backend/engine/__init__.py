@@ -1,6 +1,14 @@
 """执行引擎与状态推送写入协议模块。"""
 
 from backend.engine.real_engine import RealExecutionEngine, WeChatVisionEngine
+from backend.engine.safety_runtime import (
+    CircuitBreakerReport,
+    DegradedBuildingRecord,
+    EpochDegradationRegistry,
+    GuardedCycleOutcome,
+    SafetyRuntime,
+    SafetyRuntimeConfig,
+)
 from backend.engine.scheduling_projector import (
     SchedulingProjection,
     TopologicalGapPlan,
@@ -13,7 +21,13 @@ from backend.engine.scheduling_projector import (
 )
 
 __all__ = [
+    "CircuitBreakerReport",
+    "DegradedBuildingRecord",
+    "EpochDegradationRegistry",
+    "GuardedCycleOutcome",
     "RealExecutionEngine",
+    "SafetyRuntime",
+    "SafetyRuntimeConfig",
     "SchedulingProjection",
     "TopologicalGapPlan",
     "WeChatVisionEngine",

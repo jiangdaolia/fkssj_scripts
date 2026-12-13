@@ -1,0 +1,1166 @@
+"""真实视觉执行引擎安全运行态编排器：门禁联动、局部降级、人工退让、手动暂停与重连/熔断状态机（ADR-0005 / ADR-0006 / ADR-0007）。
+
+零 PyObjC 依赖：全部底层窗口、输入、键鼠监听、悬浮条、视觉识别、时钟与通知均通过 PlatformPorts 注入。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import math
+import random
+from dataclasses import dataclass
+from typing import Any, Awaitable, Callable, Literal, Mapping
+
+import numpy as np
+
+from backend.engine.protocol import EngineSink
+from backend.vision.artifacts import RollingJsonlTrajectoryLogger, SanitizedSnapshotStore
+from backend.vision.humanized_input import HumanizedInputDriver
+from backend.vision.hud_gate import FaultCode, HudGate, HudGateConfig
+from backend.vision.ports import (
+    CapturedFrame,
+    NotificationPayload,
+    OperationInterruptedError,
+    OverlayState,
+    PlatformPorts,
+)
+
+# 网络加载 / 断线 / 手机顶号弹窗 OCR 识别 ROI 与安全重连按钮坐标（全部远离 9 类付费硬黑名单）
+NETWORK_STATUS_ROI: tuple[int, int, int, int] = (160, 560, 735, 1180)
+RECONNECT_CONFIRM_SAFE_PT: tuple[float, float] = (447.0, 1020.0)
+
+LOADING_KEYWORDS: tuple[str, ...] = (
+    "加载中",
+    "资源加载",
+    "正在连接",
+    "登录中",
+    "初始化中",
+    "连接服务器中",
+)
+
+KICKOFF_KEYWORDS: tuple[str, ...] = (
+    "其他设备登录",
+    "异地登录",
+    "顶号",
+    "已在别处登录",
+    "另一台设备",
+    "在其他地方登录",
+    "被挤下线",
+)
+
+DISCONNECT_KEYWORDS: tuple[str, ...] = (
+    "网络异常",
+    "连接已断开",
+    "断开连接",
+    "重新连接",
+    "网络不稳定",
+    "掉线",
+    "请求超时",
+)
+
+
+@dataclass(frozen=True)
+class DegradedBuildingRecord:
+    """当前 epoch 内因位移或定位失败被局部降级跳过的建筑记录。"""
+
+    building_name: str
+    module_card: str
+    reason: str
+    stage: str
+    recorded_at_ms: int
+    snapshot_path: str | None = None
+
+
+class EpochDegradationRegistry:
+    """严格绑定当前 epoch 内存的建筑位移局部降级注册表，新 epoch 自动清零。"""
+
+    def __init__(self, epoch: str) -> None:
+        self._epoch = str(epoch)
+        self._records: dict[str, DegradedBuildingRecord] = {}
+
+    @property
+    def epoch(self) -> str:
+        return self._epoch
+
+    def reset_for_epoch(self, new_epoch: str) -> None:
+        clean = str(new_epoch)
+        if clean != self._epoch:
+            self._epoch = clean
+            self._records.clear()
+
+    def mark_degraded(self, record: DegradedBuildingRecord) -> None:
+        self._records[record.building_name] = record
+
+    def is_building_degraded(self, building_name: str) -> bool:
+        return building_name in self._records
+
+    def list_degraded_buildings(self) -> tuple[DegradedBuildingRecord, ...]:
+        return tuple(self._records.values())
+
+    def build_module_alert(self, module_card: str) -> dict[str, str] | None:
+        """生成符合 LogModuleCard.vue layout.alert 契约的局部降级警告横幅载荷。"""
+        matched = [r for r in self._records.values() if r.module_card == module_card]
+        if not matched:
+            return None
+        names = "、".join(r.building_name for r in matched)
+        return {
+            "type": "warning",
+            "message": f"当前会话已局部降级跳过定位异常建筑：{names}（其余 HUD 直达玩法不受影响，新会话自动复检）",
+        }
+
+
+@dataclass(frozen=True)
+class SafetyRuntimeConfig:
+    """安全运行态与容错恢复参数配置。"""
+
+    background_idle_resume_s: float = 60.0
+    foreground_idle_resume_s: float = 15.0
+    window_lost_timeout_s: float = 30.0
+    loading_poll_s: float = 2.0
+    max_loading_wait_s: float = 45.0
+    disconnect_base_backoff_s: float = 5.0
+    disconnect_max_backoff_s: float = 120.0
+    max_disconnect_retries: int = 5
+    default_reconnect_interval_ms: int = 300_000
+    max_kickoff_retries: int = 3
+    reconnect_jitter_ratio: float = 0.08
+    post_reconnect_settle_s: float = 0.50
+    poll_slice_s: float = 0.05
+    wait_poll_step_s: float = 0.25
+
+
+@dataclass(frozen=True)
+class CircuitBreakerReport:
+    """安全熔断原子停机结果回执。"""
+
+    fault_code: FaultCode
+    reason: str
+    stage: str
+    snapshot_path: str | None
+    tripped_at_ms: int
+    notified: bool = True
+
+
+@dataclass(frozen=True)
+class GuardedCycleOutcome:
+    """受安全护栏包裹的单轮巡检执行结果（含退让/暂停重开次数、门禁次数与熔断回执）。"""
+
+    status: Literal["completed", "restarted_and_completed", "circuit_breaker", "stopped"]
+    rounds_started: int
+    hud_gate_runs: int
+    yield_count: int = 0
+    pause_count: int = 0
+    reconnect_count: int = 0
+    breaker: CircuitBreakerReport | None = None
+    result: Any = None
+
+
+class SafetyRuntime:
+    """围绕 PlatformPorts + EngineSink 的零盲点安全门禁、降级、人工退让与断线重连状态机。"""
+
+    def __init__(
+        self,
+        *,
+        ports: PlatformPorts,
+        account_id: int,
+        epoch: str,
+        account_name: str = "",
+        sink: EngineSink | None = None,
+        snapshot_store: SanitizedSnapshotStore | None = None,
+        trajectory_logger: RollingJsonlTrajectoryLogger | None = None,
+        hud_gate_config: HudGateConfig | None = None,
+        config: SafetyRuntimeConfig | None = None,
+        rng: random.Random | None = None,
+    ) -> None:
+        self.ports = ports
+        self.account_id = int(account_id)
+        self.epoch = str(epoch)
+        self.account_name = str(account_name)
+        self.sink = sink
+        self.snapshot_store = snapshot_store
+        self.trajectory_logger = trajectory_logger
+        self.config = SafetyRuntimeConfig() if config is None else config
+        self.rng = random.Random(42) if rng is None else rng
+
+        self.degradation = EpochDegradationRegistry(self.epoch)
+        self.run_status: str = "running"
+        self._paused: bool = False
+        self._requires_clean_hud_restart: bool = False
+        self._acknowledged_event_ts: float = -math.inf
+        self._last_observed_foreground: bool = True
+
+        self.disconnect_attempts: int = 0
+        self.kickoff_attempts: int = 0
+
+        self.hud_gate = HudGate(
+            ports,
+            config=hud_gate_config,
+            interrupt_check=self.check_interrupt,
+            trajectory_logger=trajectory_logger,
+        )
+
+        # 将统一中断检查绑定到拟人化输入驱动，使 Web/悬浮条暂停与人工退让在 50~100ms 切片内即时生效
+        if isinstance(self.ports.input_driver, HumanizedInputDriver):
+            self.ports.input_driver.set_interrupt_check(self.check_interrupt)
+
+        # 绑定桌面无焦点悬浮状态条双向暂停/继续回调（与 Web 控制台共享单一真值源）
+        self.ports.overlay_bar.set_pause_toggle_callback(self._on_overlay_pause_toggle)
+
+    @property
+    def is_paused(self) -> bool:
+        return self._paused
+
+    @property
+    def requires_clean_hud_restart(self) -> bool:
+        return self._requires_clean_hud_restart
+
+    def reset_for_epoch(self, new_epoch: str) -> None:
+        self.epoch = str(new_epoch)
+        self.degradation.reset_for_epoch(self.epoch)
+        self._requires_clean_hud_restart = True
+        self.disconnect_attempts = 0
+        self.kickoff_attempts = 0
+
+    def _apply_jitter(self, base_s: float) -> float:
+        ratio = max(0.0, float(self.config.reconnect_jitter_ratio))
+        if ratio == 0.0 or base_s <= 0.0:
+            return max(0.0, base_s)
+        factor = 1.0 + self.rng.uniform(-ratio, ratio)
+        return max(0.05, base_s * factor)
+
+    def _resolve_reconnect_interval_s(self, desired_config: Mapping[str, Any] | None) -> float:
+        raw_ms: Any = self.config.default_reconnect_interval_ms
+        if isinstance(desired_config, Mapping):
+            basic = desired_config.get("basic")
+            if isinstance(basic, Mapping) and basic.get("reconnectInterval") is not None:
+                raw_ms = basic.get("reconnectInterval")
+        try:
+            ms_val = float(raw_ms)
+        except (TypeError, ValueError):
+            ms_val = float(self.config.default_reconnect_interval_ms)
+        if ms_val <= 0.0:
+            ms_val = float(self.config.default_reconnect_interval_ms)
+        return ms_val / 1000.0
+
+    def _is_window_minimized(self) -> bool:
+        geom = self.ports.window.locate_window()
+        if geom is None:
+            return False
+        return geom.w_pt <= 0.0 or geom.h_pt <= 0.0
+
+    # ------------------------------------------------------------------
+    # Bidirectional Pause / Resume & Interrupt Detection
+    # ------------------------------------------------------------------
+
+    def _on_overlay_pause_toggle(self, paused: bool) -> None:
+        if paused:
+            self.request_pause(source="overlay")
+        else:
+            self.request_resume(source="overlay")
+
+    def request_pause(self, *, source: str = "web") -> None:
+        """从 Web 控制台或桌面悬浮条触发手动暂停；不会随空闲计时自动恢复，且不被人工退让覆盖。"""
+        if self._paused:
+            return
+        self._paused = True
+        self.run_status = "paused"
+        self._requires_clean_hud_restart = True
+        if self.ports.window.is_streaming():
+            self.ports.window.stop_stream()
+        self.ports.overlay_bar.update(
+            OverlayState(
+                status="paused",
+                label="手动暂停中",
+                account_name=self.account_name,
+                paused=True,
+            )
+        )
+        self._log_trajectory(
+            stage="lifecycle",
+            action="manual_pause_requested",
+            outcome="paused",
+            detail=f"手动暂停已激活（来源：{source}）",
+            meta={"source": source},
+        )
+
+    def request_resume(self, *, source: str = "web") -> None:
+        """解除手动暂停，标记恢复后必须重走干净 HUD 门禁重开新轮。"""
+        if not self._paused:
+            return
+        self._paused = False
+        self._requires_clean_hud_restart = True
+        self._acknowledge_non_emergency_interrupt()
+        self.ports.overlay_bar.update(
+            OverlayState(
+                status="running",
+                label="准备恢复（待过干净 HUD 门禁）",
+                account_name=self.account_name,
+                paused=False,
+            )
+        )
+        self._log_trajectory(
+            stage="lifecycle",
+            action="manual_resume_requested",
+            outcome="resumed",
+            detail=f"手动暂停已解除（来源：{source}），下轮强制重过干净 HUD 门禁",
+            meta={"source": source},
+        )
+
+    def _acknowledge_non_emergency_interrupt(self) -> None:
+        monitor = self.ports.activity_monitor
+        if monitor.is_emergency_stopped():
+            return
+        ev = monitor.poll_interrupt()
+        if ev is not None and ev.kind != "emergency_stop":
+            self._acknowledged_event_ts = max(self._acknowledged_event_ts, float(ev.timestamp_s))
+            clear_fn = getattr(monitor, "clear_interrupts", None)
+            if callable(clear_fn):
+                clear_fn()
+        self._last_observed_foreground = monitor.is_foreground_active()
+
+    def check_interrupt(self) -> str | None:
+        """统一零干扰中断信号检查（供原子步骤边界、50~100ms 等待切片与拖拽过程调用）。"""
+        monitor = self.ports.activity_monitor
+        if monitor.is_emergency_stopped():
+            return "emergency_stop"
+        ev = monitor.poll_interrupt()
+        if ev is not None and ev.kind == "emergency_stop":
+            return "emergency_stop"
+
+        if self._paused or (ev is not None and ev.kind == "manual_pause"):
+            return "manual_pause"
+
+        if monitor.is_screen_locked() or (
+            ev is not None and ev.kind == "screen_locked" and ev.timestamp_s > self._acknowledged_event_ts
+        ):
+            return "screen_locked"
+
+        if self._is_window_minimized():
+            return "screen_locked"
+
+        if (not monitor.is_window_present()) or (self.ports.window.locate_window() is None):
+            return "window_closed"
+
+        if ev is not None and ev.timestamp_s > self._acknowledged_event_ts:
+            if ev.kind in ("human_input", "foreground_lost"):
+                return ev.kind
+
+        fg_now = monitor.is_foreground_active()
+        if self._last_observed_foreground and not fg_now:
+            self._last_observed_foreground = False
+            return "foreground_lost"
+        if fg_now:
+            self._last_observed_foreground = True
+
+        return None
+
+    def _log_trajectory(
+        self,
+        *,
+        stage: str,
+        action: str,
+        outcome: str,
+        detail: str = "",
+        meta: dict[str, Any] | None = None,
+    ) -> None:
+        if self.trajectory_logger is None:
+            return
+        self.trajectory_logger.record_step(
+            account_id=self.account_id,
+            epoch=self.epoch,
+            stage=stage,
+            action=action,
+            outcome=outcome,
+            detail=detail,
+            meta=meta,
+        )
+
+    async def _publish_substate_if_connected(self, run_status: str) -> None:
+        """若挂载了 EngineSink 且状态仓已有角色快照，保留模块数据同步刷新运行子态。"""
+        self.run_status = run_status
+        if self.sink is None:
+            return
+        snap = self.sink.store.get_runtime_snapshot(self.account_id)
+        if snap is None:
+            return
+        await self.sink.push_snapshot(
+            self.account_id,
+            epoch=self.epoch,
+            online=True,
+            run_status=run_status,
+            role_card=snap.get("roleCard") or {},
+            role_entities=snap.get("roleEntities"),
+            modules=snap.get("modules") or {},
+            chat_state=snap.get("chatState") or {},
+            updated_at=self.ports.clock.now_ms(),
+        )
+
+    # ------------------------------------------------------------------
+    # Wait Loops: Pause / Human Yield / Screen Lock / Window Lost
+    # ------------------------------------------------------------------
+
+    async def wait_while_paused(self) -> bool:
+        """保持手动暂停等待直至收到 Web 或悬浮条显式 resume（完全免疫空闲计时与人类键鼠覆盖）。
+
+        返回 True 表示已恢复；返回 False 表示期间收到了全局急停热键。
+        """
+        self._paused = True
+        self._requires_clean_hud_restart = True
+        if self.ports.window.is_streaming():
+            self.ports.window.stop_stream()
+        await self._publish_substate_if_connected("paused")
+        self.ports.overlay_bar.update(
+            OverlayState(
+                status="paused",
+                label="手动暂停中",
+                account_name=self.account_name,
+                paused=True,
+            )
+        )
+
+        while self._paused:
+            if self.ports.activity_monitor.is_emergency_stopped():
+                return False
+            ev = self.ports.activity_monitor.poll_interrupt()
+            if ev is not None and ev.kind == "emergency_stop":
+                return False
+            # 手动暂停期间即使收到人类键鼠活动也绝不改写为 yielding，严格维持 paused
+            self.ports.clock.sleep_interruptible(
+                self.config.wait_poll_step_s,
+                interrupt_check=None,
+                slice_s=self.config.poll_slice_s,
+            )
+            await asyncio.sleep(0)
+
+        self._requires_clean_hud_restart = True
+        self._acknowledge_non_emergency_interrupt()
+        return True
+
+    async def wait_while_yielding(self) -> Literal["resumed", "paused", "emergency_stop"]:
+        """进入无限静默人工退让（绝不反抢焦点）：后台空闲 60s 或游戏前台空闲 15s 后自动恢复。"""
+        if self.ports.window.is_streaming():
+            self.ports.window.stop_stream()
+        self._requires_clean_hud_restart = True
+        await self._publish_substate_if_connected("yielding")
+        self.ports.overlay_bar.update(
+            OverlayState(
+                status="yielding",
+                label="人工退让中（静默等待空闲）",
+                account_name=self.account_name,
+                paused=False,
+            )
+        )
+        self._log_trajectory(
+            stage="human_yield",
+            action="enter_yielding",
+            outcome="yielding",
+            detail="检测到非脚本键鼠活动或前台失焦，原地零额外点击进入静默人工退让",
+        )
+
+        monitor = self.ports.activity_monitor
+        clock = self.ports.clock
+        yield_entered_s = clock.monotonic()
+        foreground_since_s: float | None = (
+            yield_entered_s if monitor.is_foreground_active() else None
+        )
+
+        while True:
+            if monitor.is_emergency_stopped():
+                return "emergency_stop"
+            ev = monitor.poll_interrupt()
+            if ev is not None and ev.kind == "emergency_stop":
+                return "emergency_stop"
+            if self._paused or (ev is not None and ev.kind == "manual_pause"):
+                self._paused = True
+                return "paused"
+
+            now_s = clock.monotonic()
+            fg_active = monitor.is_foreground_active()
+            if fg_active:
+                if foreground_since_s is None:
+                    foreground_since_s = now_s
+            else:
+                foreground_since_s = None
+
+            if not monitor.is_screen_locked() and monitor.is_window_present():
+                raw_idle_s = monitor.seconds_since_last_human_input(now_s)
+                if fg_active:
+                    anchor_s = max(yield_entered_s, foreground_since_s or yield_entered_s)
+                    effective_idle_s = min(raw_idle_s, max(0.0, now_s - anchor_s))
+                    if effective_idle_s >= self.config.foreground_idle_resume_s:
+                        self._acknowledge_non_emergency_interrupt()
+                        self._log_trajectory(
+                            stage="human_yield",
+                            action="resume_from_yielding",
+                            outcome="resumed",
+                            detail=f"用户切回游戏前台且静默空闲 {effective_idle_s:.1f}s，准备重走干净 HUD 门禁",
+                        )
+                        return "resumed"
+                else:
+                    effective_idle_s = min(raw_idle_s, max(0.0, now_s - yield_entered_s))
+                    if effective_idle_s >= self.config.background_idle_resume_s:
+                        self._acknowledge_non_emergency_interrupt()
+                        self._log_trajectory(
+                            stage="human_yield",
+                            action="resume_from_yielding",
+                            outcome="resumed",
+                            detail=f"本机静默空闲 {effective_idle_s:.1f}s，准备重走干净 HUD 门禁",
+                        )
+                        return "resumed"
+
+            clock.sleep_interruptible(
+                self.config.wait_poll_step_s,
+                interrupt_check=None,
+                slice_s=self.config.poll_slice_s,
+            )
+            await asyncio.sleep(0)
+
+    async def wait_while_screen_locked_or_minimized(
+        self,
+    ) -> Literal["resumed", "paused", "emergency_stop"]:
+        """系统锁屏或窗口最小化期间静默挂起等待，不计入窗口消失超时、不报错、不熔断。"""
+        if self.ports.window.is_streaming():
+            self.ports.window.stop_stream()
+        self._requires_clean_hud_restart = True
+        self._log_trajectory(
+            stage="window_guard",
+            action="suspend_locked_or_minimized",
+            outcome="waiting",
+            detail="检测到系统锁屏或游戏窗口最小化，静默挂起等待恢复",
+        )
+        monitor = self.ports.activity_monitor
+        clock = self.ports.clock
+
+        while True:
+            if monitor.is_emergency_stopped():
+                return "emergency_stop"
+            ev = monitor.poll_interrupt()
+            if ev is not None and ev.kind == "emergency_stop":
+                return "emergency_stop"
+            if self._paused or (ev is not None and ev.kind == "manual_pause"):
+                self._paused = True
+                return "paused"
+
+            if not monitor.is_screen_locked() and not self._is_window_minimized():
+                self._acknowledge_non_emergency_interrupt()
+                self._log_trajectory(
+                    stage="window_guard",
+                    action="resume_from_lock_or_minimized",
+                    outcome="resumed",
+                    detail="系统已解锁且窗口恢复可见，准备重走干净 HUD 门禁",
+                )
+                return "resumed"
+
+            clock.sleep_interruptible(
+                self.config.wait_poll_step_s,
+                interrupt_check=None,
+                slice_s=self.config.poll_slice_s,
+            )
+            await asyncio.sleep(0)
+
+    async def wait_for_window_recovery(
+        self,
+    ) -> tuple[Literal["recovered", "paused", "emergency_stop", "circuit_breaker"], CircuitBreakerReport | None]:
+        """窗口消失恢复守卫：30 秒内重现则恢复；超过 30 秒触发安全熔断与本地通知（锁屏期间暂停计时）。"""
+        if self.ports.window.is_streaming():
+            self.ports.window.stop_stream()
+        self._requires_clean_hud_restart = True
+        monitor = self.ports.activity_monitor
+        clock = self.ports.clock
+        lost_elapsed_s = 0.0
+
+        while True:
+            if monitor.is_emergency_stopped():
+                return "emergency_stop", None
+            ev = monitor.poll_interrupt()
+            if ev is not None and ev.kind == "emergency_stop":
+                return "emergency_stop", None
+            if self._paused or (ev is not None and ev.kind == "manual_pause"):
+                self._paused = True
+                return "paused", None
+
+            # 锁屏或窗口最小化属于正常挂起，不计入窗口消失超时
+            if monitor.is_screen_locked() or self._is_window_minimized():
+                lock_res = await self.wait_while_screen_locked_or_minimized()
+                if lock_res != "resumed":
+                    return lock_res, None
+                continue
+
+            if monitor.is_window_present() and self.ports.window.locate_window() is not None:
+                self._acknowledge_non_emergency_interrupt()
+                self._log_trajectory(
+                    stage="window_guard",
+                    action="window_recovered",
+                    outcome="recovered",
+                    detail=f"游戏窗口在 {lost_elapsed_s:.1f}s 后重新出现，恢复门禁检查",
+                )
+                return "recovered", None
+
+            if lost_elapsed_s >= self.config.window_lost_timeout_s:
+                breaker = await self.trigger_circuit_breaker(
+                    fault_code=FaultCode.WINDOW_LOST_TIMEOUT,
+                    reason=(
+                        f"游戏窗口彻底消失已超过 {self.config.window_lost_timeout_s:.0f} 秒，"
+                        "已触发安全熔断保护性停机"
+                    ),
+                    stage="window_guard",
+                    frame_bgr=None,
+                )
+                return "circuit_breaker", breaker
+
+            step = min(
+                self.config.wait_poll_step_s,
+                max(0.05, self.config.window_lost_timeout_s - lost_elapsed_s),
+            )
+            slept = clock.sleep_interruptible(
+                step,
+                interrupt_check=None,
+                slice_s=self.config.poll_slice_s,
+            )
+            lost_elapsed_s += slept
+            await asyncio.sleep(0)
+
+    # ------------------------------------------------------------------
+    # Connectivity Classification & Reconnect Backoff
+    # ------------------------------------------------------------------
+
+    def detect_connectivity_issue(
+        self, frame: CapturedFrame
+    ) -> tuple[Literal["loading", "kickoff", "disconnect"], str] | None:
+        """通过网络状态 ROI OCR 分类当前帧为加载等待、异地/手机顶号或断线弹窗。"""
+        try:
+            lines = self.ports.vision.ocr_roi(
+                frame.frame_bgr,
+                NETWORK_STATUS_ROI,
+                frame_id=frame.frame_id,
+                roi_name="network_status",
+            )
+        except RuntimeError:
+            return None
+        joined = "".join(line.text for line in lines)
+        if not joined:
+            return None
+        # 优先判异地/手机顶号（常同时含“重新连接”，必须先于普通断线匹配）
+        if any(kw in joined for kw in KICKOFF_KEYWORDS):
+            return "kickoff", joined
+        if any(kw in joined for kw in DISCONNECT_KEYWORDS):
+            return "disconnect", joined
+        if any(kw in joined for kw in LOADING_KEYWORDS):
+            return "loading", joined
+        return None
+
+    # ------------------------------------------------------------------
+    # Snapshots, Degradation & Circuit Breaker
+    # ------------------------------------------------------------------
+
+    def _save_sanitized_snapshot(
+        self,
+        *,
+        fault_code: str,
+        stage: str,
+        frame_bgr: np.ndarray | None = None,
+    ) -> str | None:
+        if self.snapshot_store is None:
+            return None
+        target_frame = frame_bgr
+        if target_frame is None and self.ports.activity_monitor.is_window_present():
+            try:
+                target_frame = self.ports.window.capture_frame().frame_bgr
+            except RuntimeError:
+                target_frame = None
+        if target_frame is None:
+            return None
+        saved = self.snapshot_store.save_snapshot(
+            self.account_id,
+            target_frame,
+            fault_code=fault_code,
+            stage=stage,
+        )
+        return saved.filename
+
+    async def report_building_degraded(
+        self,
+        building_name: str,
+        *,
+        module_card: str = "建筑",
+        reason: str,
+        stage: str = "building_locate",
+        frame_bgr: np.ndarray | None = None,
+    ) -> DegradedBuildingRecord:
+        """建筑定位失败局部降级：仅记录当前 epoch 降级集合、落盘脱敏截图并上报 warning 事件，绝不触发全局熔断。"""
+        now_ms = self.ports.clock.now_ms()
+        snapshot_path = self._save_sanitized_snapshot(
+            fault_code=FaultCode.BUILDING_LOCATION_DEGRADED.value,
+            stage=stage,
+            frame_bgr=frame_bgr,
+        )
+        record = DegradedBuildingRecord(
+            building_name=building_name,
+            module_card=module_card,
+            reason=reason,
+            stage=stage,
+            recorded_at_ms=now_ms,
+            snapshot_path=snapshot_path,
+        )
+        self.degradation.mark_degraded(record)
+
+        self._log_trajectory(
+            stage=stage,
+            action="building_degraded",
+            outcome="warning",
+            detail=f"{building_name}: {reason}",
+            meta={"building": building_name, "snapshotPath": snapshot_path},
+        )
+
+        if self.sink is not None:
+            meta: dict[str, Any] = {
+                "faultCode": FaultCode.BUILDING_LOCATION_DEGRADED.value,
+                "stage": stage,
+                "building": building_name,
+            }
+            if snapshot_path:
+                meta["snapshotPath"] = snapshot_path
+            await self.sink.append_event(
+                self.account_id,
+                epoch=self.epoch,
+                ts=now_ms,
+                module=module_card,
+                status="warning",
+                title=f"建筑「{building_name}」定位失败，已在当前会话局部降级跳过",
+                desc=reason,
+                error_reason=reason,
+                meta=meta,
+            )
+
+        return record
+
+    async def trigger_circuit_breaker(
+        self,
+        *,
+        fault_code: FaultCode,
+        reason: str,
+        stage: str,
+        frame_bgr: np.ndarray | None = None,
+        module: str = "登录与连接",
+        title: str = "触发安全熔断，已保护性停机",
+    ) -> CircuitBreakerReport:
+        """原子触发安全熔断：停止截帧流、保存脱敏现场截图、落库复位 is_started=0 + run_status='error' 并推送本地通知。"""
+        if self.ports.window.is_streaming():
+            self.ports.window.stop_stream()
+
+        now_ms = self.ports.clock.now_ms()
+        snapshot_path = self._save_sanitized_snapshot(
+            fault_code=fault_code.value,
+            stage=stage,
+            frame_bgr=frame_bgr,
+        )
+        self.run_status = "error"
+
+        self._log_trajectory(
+            stage=stage,
+            action="trip_circuit_breaker",
+            outcome="error",
+            detail=reason,
+            meta={"faultCode": fault_code.value, "snapshotPath": snapshot_path},
+        )
+
+        if self.sink is not None:
+            await self.sink.trip_circuit_breaker(
+                self.account_id,
+                self.epoch,
+                reason,
+                snapshot_path=snapshot_path,
+                fault_code=fault_code.value,
+                stage=stage,
+                module=module,
+                title=title,
+                ts=now_ms,
+            )
+
+        self.ports.overlay_bar.update(
+            OverlayState(
+                status="error",
+                label=f"安全熔断：{fault_code.value}",
+                account_name=self.account_name,
+                paused=False,
+            )
+        )
+        self.ports.notifier.notify(
+            NotificationPayload(
+                title=title,
+                message=reason,
+                level="error",
+                account_id=self.account_id,
+            )
+        )
+        return CircuitBreakerReport(
+            fault_code=fault_code,
+            reason=reason,
+            stage=stage,
+            snapshot_path=snapshot_path,
+            tripped_at_ms=now_ms,
+            notified=True,
+        )
+
+    async def resolve_connectivity_and_hud(
+        self,
+        *,
+        desired_config: Mapping[str, Any] | None = None,
+        in_go_get_context: bool = False,
+        stage: str = "hud_gate",
+    ) -> tuple[bool, CircuitBreakerReport | None]:
+        """校验窗口、处理加载等待/断线指数退避/顶号冷却重连，并收敛至干净基地 HUD 门禁。"""
+        loading_elapsed_s = 0.0
+
+        while True:
+            pending = self.check_interrupt()
+            if pending is not None:
+                raise OperationInterruptedError(pending, signal_kind=pending)
+
+            frame = self.ports.window.capture_frame()
+            conn_issue = self.detect_connectivity_issue(frame)
+
+            if conn_issue is not None:
+                issue_kind, ocr_text = conn_issue
+
+                if issue_kind == "loading":
+                    if loading_elapsed_s >= self.config.max_loading_wait_s:
+                        breaker = await self.trigger_circuit_breaker(
+                            fault_code=FaultCode.RECONNECT_EXHAUSTED,
+                            reason=f"游戏持续加载超过 {self.config.max_loading_wait_s:.0f} 秒未进入主界面",
+                            stage="loading_wait",
+                            frame_bgr=frame.frame_bgr,
+                        )
+                        return False, breaker
+                    wait_s = self._apply_jitter(self.config.loading_poll_s)
+                    self._log_trajectory(
+                        stage="connectivity",
+                        action="loading_wait",
+                        outcome="waiting",
+                        detail=f"检测到加载画面（{ocr_text}），静默等待 {wait_s:.2f}s",
+                    )
+                    slept = self.ports.clock.sleep_interruptible(
+                        wait_s,
+                        interrupt_check=self.check_interrupt,
+                        slice_s=self.config.poll_slice_s,
+                    )
+                    loading_elapsed_s += slept
+                    continue
+
+                if issue_kind == "kickoff":
+                    if self.kickoff_attempts >= self.config.max_kickoff_retries:
+                        breaker = await self.trigger_circuit_breaker(
+                            fault_code=FaultCode.RECONNECT_EXHAUSTED,
+                            reason=(
+                                f"异地/手机顶号连续重连 {self.kickoff_attempts} 次均未恢复，"
+                                "耗尽重试上限并触发安全熔断"
+                            ),
+                            stage="kickoff_reconnect",
+                            frame_bgr=frame.frame_bgr,
+                        )
+                        return False, breaker
+
+                    self.kickoff_attempts += 1
+                    base_interval_s = self._resolve_reconnect_interval_s(desired_config)
+                    cooldown_s = self._apply_jitter(base_interval_s)
+                    self._log_trajectory(
+                        stage="connectivity",
+                        action="kickoff_cooldown_reconnect",
+                        outcome="retrying",
+                        detail=(
+                            f"检测到异地/手机顶号（第 {self.kickoff_attempts}/{self.config.max_kickoff_retries} 次），"
+                            f"消费 basic.reconnectInterval 冷却 {cooldown_s:.1f}s 后重连"
+                        ),
+                        meta={"attempt": self.kickoff_attempts, "cooldownSec": round(cooldown_s, 2)},
+                    )
+                    self.ports.clock.sleep_interruptible(
+                        cooldown_s,
+                        interrupt_check=self.check_interrupt,
+                        slice_s=self.config.poll_slice_s,
+                    )
+                    self.ports.input_driver.click(
+                        RECONNECT_CONFIRM_SAFE_PT[0],
+                        RECONNECT_CONFIRM_SAFE_PT[1],
+                        label="connectivity:kickoff_reconnect",
+                    )
+                    self.ports.clock.sleep_interruptible(
+                        self.config.post_reconnect_settle_s,
+                        interrupt_check=self.check_interrupt,
+                        slice_s=self.config.poll_slice_s,
+                    )
+                    continue
+
+                if issue_kind == "disconnect":
+                    if self.disconnect_attempts >= self.config.max_disconnect_retries:
+                        breaker = await self.trigger_circuit_breaker(
+                            fault_code=FaultCode.RECONNECT_EXHAUSTED,
+                            reason=(
+                                f"网络断线指数退避重连 {self.disconnect_attempts} 次仍未恢复，"
+                                "耗尽重试上限并触发安全熔断"
+                            ),
+                            stage="disconnect_reconnect",
+                            frame_bgr=frame.frame_bgr,
+                        )
+                        return False, breaker
+
+                    attempt_idx = self.disconnect_attempts
+                    self.disconnect_attempts += 1
+                    raw_backoff_s = min(
+                        self.config.disconnect_max_backoff_s,
+                        self.config.disconnect_base_backoff_s * (2**attempt_idx),
+                    )
+                    backoff_s = self._apply_jitter(raw_backoff_s)
+                    self._log_trajectory(
+                        stage="connectivity",
+                        action="disconnect_backoff_reconnect",
+                        outcome="retrying",
+                        detail=(
+                            f"检测到断线弹窗（第 {self.disconnect_attempts}/{self.config.max_disconnect_retries} 次），"
+                            f"指数退避 {backoff_s:.1f}s 后点击重连"
+                        ),
+                        meta={"attempt": self.disconnect_attempts, "backoffSec": round(backoff_s, 2)},
+                    )
+                    self.ports.clock.sleep_interruptible(
+                        backoff_s,
+                        interrupt_check=self.check_interrupt,
+                        slice_s=self.config.poll_slice_s,
+                    )
+                    self.ports.input_driver.click(
+                        RECONNECT_CONFIRM_SAFE_PT[0],
+                        RECONNECT_CONFIRM_SAFE_PT[1],
+                        label="connectivity:disconnect_reconnect",
+                    )
+                    self.ports.clock.sleep_interruptible(
+                        self.config.post_reconnect_settle_s,
+                        interrupt_check=self.check_interrupt,
+                        slice_s=self.config.poll_slice_s,
+                    )
+                    continue
+
+            # 非网络异常帧：将已捕获帧直接传入 HudGate 执行四锚点 + P0–P3 消解
+            gate_res = self.hud_gate.ensure_clean_hud(
+                in_go_get_context=in_go_get_context,
+                account_id=self.account_id,
+                epoch=self.epoch,
+                stage=stage,
+                initial_frame=frame,
+            )
+            if gate_res.passed:
+                self._requires_clean_hud_restart = False
+                # 重连/门禁成功后立即清零断线与顶号连续重试计数
+                self.disconnect_attempts = 0
+                self.kickoff_attempts = 0
+                return True, None
+
+            breaker = await self.trigger_circuit_breaker(
+                fault_code=gate_res.fault_code or FaultCode.UNKNOWN_BLOCKING_MODAL,
+                reason=gate_res.reason or "干净 HUD 门禁校验失败，触发安全熔断",
+                stage=stage,
+                frame_bgr=(
+                    gate_res.last_frame.frame_bgr if gate_res.last_frame is not None else None
+                ),
+            )
+            return False, breaker
+
+    # ------------------------------------------------------------------
+    # Guarded Cycle Runner (Guaranteed Clean HUD Restart After Interrupt)
+    # ------------------------------------------------------------------
+
+    async def _handle_interrupt_signal(
+        self,
+        signal_kind: str,
+        *,
+        stage: str,
+    ) -> tuple[Literal["restart", "circuit_breaker"], CircuitBreakerReport | None, str]:
+        """处理运行期中断信号；返回动作、可选熔断回执及计数字段类别。"""
+        if signal_kind == "emergency_stop":
+            breaker = await self.trigger_circuit_breaker(
+                fault_code=FaultCode.EMERGENCY_STOP,
+                reason="检测到全局急停热键（Ctrl+Shift+Q），已原地零额外点击中断并保护性停机",
+                stage=stage,
+                title="已触发全局急停，保护性停机",
+            )
+            return "circuit_breaker", breaker, "emergency"
+
+        if signal_kind == "manual_pause":
+            resumed = await self.wait_while_paused()
+            if not resumed:
+                breaker = await self.trigger_circuit_breaker(
+                    fault_code=FaultCode.EMERGENCY_STOP,
+                    reason="手动暂停期间收到全局急停热键，已保护性停机",
+                    stage=stage,
+                    title="已触发全局急停，保护性停机",
+                )
+                return "circuit_breaker", breaker, "emergency"
+            return "restart", None, "pause"
+
+        if signal_kind == "screen_locked":
+            outcome = await self.wait_while_screen_locked_or_minimized()
+            if outcome == "emergency_stop":
+                breaker = await self.trigger_circuit_breaker(
+                    fault_code=FaultCode.EMERGENCY_STOP,
+                    reason="锁屏挂起期间收到全局急停热键，已保护性停机",
+                    stage=stage,
+                    title="已触发全局急停，保护性停机",
+                )
+                return "circuit_breaker", breaker, "emergency"
+            if outcome == "paused":
+                return await self._handle_interrupt_signal("manual_pause", stage=stage)
+            return "restart", None, "lock"
+
+        if signal_kind == "window_closed":
+            win_outcome, breaker = await self.wait_for_window_recovery()
+            if win_outcome == "circuit_breaker":
+                return "circuit_breaker", breaker, "window_lost"
+            if win_outcome == "emergency_stop":
+                return await self._handle_interrupt_signal("emergency_stop", stage=stage)
+            if win_outcome == "paused":
+                return await self._handle_interrupt_signal("manual_pause", stage=stage)
+            return "restart", None, "window"
+
+        if signal_kind in ("human_input", "foreground_lost"):
+            outcome = await self.wait_while_yielding()
+            if outcome == "emergency_stop":
+                breaker = await self.trigger_circuit_breaker(
+                    fault_code=FaultCode.EMERGENCY_STOP,
+                    reason="人工退让期间收到全局急停热键，已保护性停机",
+                    stage=stage,
+                    title="已触发全局急停，保护性停机",
+                )
+                return "circuit_breaker", breaker, "emergency"
+            if outcome == "paused":
+                return await self._handle_interrupt_signal("manual_pause", stage=stage)
+            return "restart", None, "yield"
+
+        return "restart", None, "other"
+
+    async def run_guarded_cycle(
+        self,
+        round_fn: Callable[[int], Awaitable[Any] | Any],
+        *,
+        desired_config: Mapping[str, Any] | None = None,
+        max_restarts: int = 8,
+    ) -> GuardedCycleOutcome:
+        """在严格安全护栏内执行单轮业务回调：任何退让/暂停/锁屏/重连恢复后一律丢弃半途上下文并强制重过干净 HUD 门禁重开新轮。"""
+        rounds_started = 0
+        hud_gate_runs = 0
+        yield_count = 0
+        pause_count = 0
+        reconnect_count = 0
+
+        for _ in range(max_restarts + 1):
+            # 1. 进入本轮前先检查是否已有待处理中断（急停 / 暂停 / 锁屏 / 窗口消失 / 人工退让）
+            pending = self.check_interrupt()
+            if pending is not None:
+                action, breaker, counter_kind = await self._handle_interrupt_signal(
+                    pending, stage="pre_cycle"
+                )
+                if counter_kind == "yield":
+                    yield_count += 1
+                elif counter_kind == "pause":
+                    pause_count += 1
+                if action == "circuit_breaker":
+                    return GuardedCycleOutcome(
+                        status="circuit_breaker",
+                        rounds_started=rounds_started,
+                        hud_gate_runs=hud_gate_runs,
+                        yield_count=yield_count,
+                        pause_count=pause_count,
+                        reconnect_count=reconnect_count,
+                        breaker=breaker,
+                    )
+                continue
+
+            # 2. 强制执行连通性与干净 HUD 门禁（未通过绝不放行 round_fn）
+            try:
+                hud_gate_runs += 1
+                passed, breaker = await self.resolve_connectivity_and_hud(
+                    desired_config=desired_config, stage="hud_gate"
+                )
+            except OperationInterruptedError as exc:
+                action, brk, counter_kind = await self._handle_interrupt_signal(
+                    exc.signal_kind, stage="hud_gate"
+                )
+                if counter_kind == "yield":
+                    yield_count += 1
+                elif counter_kind == "pause":
+                    pause_count += 1
+                if action == "circuit_breaker":
+                    return GuardedCycleOutcome(
+                        status="circuit_breaker",
+                        rounds_started=rounds_started,
+                        hud_gate_runs=hud_gate_runs,
+                        yield_count=yield_count,
+                        pause_count=pause_count,
+                        reconnect_count=reconnect_count,
+                        breaker=brk,
+                    )
+                continue
+
+            if not passed:
+                return GuardedCycleOutcome(
+                    status="circuit_breaker",
+                    rounds_started=rounds_started,
+                    hud_gate_runs=hud_gate_runs,
+                    yield_count=yield_count,
+                    pause_count=pause_count,
+                    reconnect_count=reconnect_count,
+                    breaker=breaker,
+                )
+
+            # 3. 门禁通过，进入活跃巡检执行本轮业务（中断即丢弃本轮上下文，重回步骤 1 过门禁）
+            await self._publish_substate_if_connected("running")
+            self.ports.overlay_bar.update(
+                OverlayState(
+                    status="running",
+                    label="巡检运行中",
+                    account_name=self.account_name,
+                    paused=False,
+                )
+            )
+            rounds_started += 1
+            try:
+                maybe_coro = round_fn(rounds_started)
+                result = await maybe_coro if inspect.isawaitable(maybe_coro) else maybe_coro
+            except OperationInterruptedError as exc:
+                action, brk, counter_kind = await self._handle_interrupt_signal(
+                    exc.signal_kind, stage="round_execution"
+                )
+                if counter_kind == "yield":
+                    yield_count += 1
+                elif counter_kind == "pause":
+                    pause_count += 1
+                if action == "circuit_breaker":
+                    return GuardedCycleOutcome(
+                        status="circuit_breaker",
+                        rounds_started=rounds_started,
+                        hud_gate_runs=hud_gate_runs,
+                        yield_count=yield_count,
+                        pause_count=pause_count,
+                        reconnect_count=reconnect_count,
+                        breaker=brk,
+                    )
+                continue
+
+            status: Literal["completed", "restarted_and_completed"] = (
+                "restarted_and_completed" if rounds_started > 1 else "completed"
+            )
+            return GuardedCycleOutcome(
+                status=status,
+                rounds_started=rounds_started,
+                hud_gate_runs=hud_gate_runs,
+                yield_count=yield_count,
+                pause_count=pause_count,
+                reconnect_count=reconnect_count,
+                result=result,
+            )
+
+        return GuardedCycleOutcome(
+            status="stopped",
+            rounds_started=rounds_started,
+            hud_gate_runs=hud_gate_runs,
+            yield_count=yield_count,
+            pause_count=pause_count,
+            reconnect_count=reconnect_count,
+        )

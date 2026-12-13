@@ -149,6 +149,23 @@ DEFAULT_PANEL_ITEM_SCALES: dict[str, float] = {
     "guild": 0.85,
 }
 
+# 仅当视觉管线通过模板/OCR 正向验证了活跃模态或大地图安全锚点时，才允许越过其下方被遮挡的背景禁区；
+# 任何直接付费/钻石/加速高危按钮（top_diamond_bar / shortage_modal_buy_diamond / factory_slot1_speedup /
+# trial_sweep_diamond_btn / farm_auto_plant_vip / material_selectable_pack_use）永远零豁免。
+VERIFIED_MODAL_SHADOW_ALLOWLIST: dict[str, frozenset[str]] = {
+    "shortage_modal_close_x": frozenset({"right_shop_and_packs_col"}),
+    "trade_close_x": frozenset({"right_shop_and_packs_col"}),
+    "hangup_close_x": frozenset({"right_shop_and_packs_col"}),
+    "modal_close_x": frozenset({"right_shop_and_packs_col"}),
+    "hud_return_to_base": frozenset({"resident_active_refresh"}),
+    "cross_day_no_popup_checkbox": frozenset({"factory_auto_produce_vip"}),
+}
+
+
+def get_allowed_shadowed_zones(anchor_name: str) -> frozenset[str]:
+    """返回已正向验证的白名单安全锚点允许越过的背景遮挡禁区名集合（未知锚点返回空集）。"""
+    return VERIFIED_MODAL_SHADOW_ALLOWLIST.get(anchor_name, frozenset())
+
 # 6 大 HUD 禁区（含 24 级起向上生长至 y=695 的左侧快捷锚点栏与右侧商城高危付费列）
 DEFAULT_HUD_EXCLUSION_RECTS: tuple[Rect, ...] = (
     Rect(0, 0, REF_WIN_W, 235),  # 顶栏与货币区
@@ -249,8 +266,19 @@ class VisionCalibration:
         if "open_sea" not in self.sea_masks:
             raise ValueError("Calibration must define 'open_sea' sea mask")
 
-    def check_forbidden_click(self, x_ref: float, y_ref: float) -> str | None:
-        return check_forbidden_click(x_ref, y_ref, zones=self.forbidden_zones)
+    def check_forbidden_click(
+        self,
+        x_ref: float,
+        y_ref: float,
+        *,
+        exempt_zones: Sequence[str] | frozenset[str] = (),
+    ) -> str | None:
+        return check_forbidden_click(
+            x_ref,
+            y_ref,
+            zones=self.forbidden_zones,
+            exempt_zones=exempt_zones,
+        )
 
     def get_panel_scale(self, panel: str) -> float:
         if panel not in self.panel_item_scales:
@@ -330,10 +358,15 @@ def check_forbidden_click(
     x_ref: float,
     y_ref: float,
     zones: Sequence[ForbiddenClickZone] | None = None,
+    *,
+    exempt_zones: Sequence[str] | frozenset[str] = (),
 ) -> str | None:
     """校验 (x_ref, y_ref) 是否命中 9 类高危付费/特权坐标硬黑名单；命中返回区域名，否则 None。"""
     active_zones = DEFAULT_FORBIDDEN_CLICK_ZONES if zones is None else zones
+    exempt = frozenset(exempt_zones) if exempt_zones else frozenset()
     for zone in active_zones:
+        if zone.name in exempt:
+            continue
         if zone.contains(x_ref, y_ref):
             return zone.name
     return None
