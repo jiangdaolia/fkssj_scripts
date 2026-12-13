@@ -25,6 +25,7 @@ from backend.vision.calibration import (
     REF_WIN_H,
     REF_WIN_W,
     VisionCalibration,
+    get_allowed_shadowed_zones,
     normalize_to_ref_frame,
 )
 from backend.vision.humanized_input import HumanizedInputConfig, HumanizedInputDriver
@@ -425,8 +426,12 @@ class RecordingInputDriver:
         cal = DEFAULT_CALIBRATION if calibration is None else calibration
         hits: list[tuple[RecordedInputAction, str]] = []
         for action in self.actions:
+            exempt: frozenset[str] = frozenset()
+            if action.kind == "click" and action.label.startswith("verified_anchor:"):
+                anchor_name = action.label[len("verified_anchor:") :].split("|", 1)[0]
+                exempt = get_allowed_shadowed_zones(anchor_name)
             if action.kind in ("click", "mouse_down", "drag") and action.x is not None and action.y is not None:
-                zone = cal.check_forbidden_click(action.x, action.y)
+                zone = cal.check_forbidden_click(action.x, action.y, exempt_zones=exempt)
                 if zone is not None:
                     hits.append((action, zone))
             if action.kind == "drag" and action.end_x is not None and action.end_y is not None:
