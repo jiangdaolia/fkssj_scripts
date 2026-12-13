@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import { message } from 'ant-design-vue'
+import BatchQueueBar from '../components/BatchQueueBar.vue'
 import { deriveRoleStatusPresentation } from '../engine/roleProfileDomain'
 import {
   consoleStore,
   moveRoleOrder,
   startSingleRole,
   stopSingleRole,
+  toggleRoleSelection,
 } from '../stores/consoleStore'
 import type { RoleProfile } from '../types/console'
 
@@ -14,10 +16,15 @@ const emit = defineEmits<{
   (e: 'edit-role', role: RoleProfile): void
   (e: 'delete-role', role: RoleProfile): void
   (e: 'open-config', role: RoleProfile): void
+  (e: 'open-redeem'): void
 }>()
 
 function isBusy(id: number): boolean {
-  return consoleStore.busyRoleIds.includes(id)
+  return consoleStore.busyRoleIds.includes(id) || consoleStore.batchQueue.running
+}
+
+function isRoleSelected(id: number): boolean {
+  return consoleStore.selectedRoleIds.includes(id)
 }
 
 function notifyUpcomingFeature(role: RoleProfile, target: 'config' | 'logs') {
@@ -35,6 +42,7 @@ function notifyUpcomingFeature(role: RoleProfile, target: 'config' | 'logs') {
 
 <template>
   <main class="accounts-container">
+    <BatchQueueBar @open-redeem="emit('open-redeem')" />
     <a-spin :spinning="consoleStore.loading">
       <div class="accounts-grid">
         <article
@@ -43,9 +51,14 @@ function notifyUpcomingFeature(role: RoleProfile, target: 'config' | 'logs') {
           class="role-card"
         >
           <div>
-            <!-- 标题行：展示名称 + 极简引擎绑定标识 + 所属区服 + 操作菜单 -->
+            <!-- 标题行：勾选框 + 展示名称 + 极简引擎绑定标识 + 所属区服 + 操作菜单 -->
             <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px">
               <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+                <a-checkbox
+                  :checked="isRoleSelected(role.id)"
+                  :disabled="consoleStore.batchQueue.running"
+                  @change="(e: any) => toggleRoleSelection(role.id, Boolean(e?.target?.checked))"
+                />
                 <strong style="font-size: 16.5px; color: #263d4b">{{ role.nickname }}</strong>
                 <span
                   class="ss-engine-badge"

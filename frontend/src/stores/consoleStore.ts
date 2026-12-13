@@ -1,14 +1,53 @@
 import { reactive } from 'vue'
 import { message } from 'ant-design-vue'
 import { gameAccountsApi } from '../api/gameAccountsApi'
+import {
+  redeemCodesApi,
+  type BatchRegisterRedeemPayload,
+  type UpdateRedeemCodePayload,
+} from '../api/redeemCodesApi'
+import {
+  createBatchCancellationToken,
+  createIdleBatchQueueState,
+  executeSerialBatchQueue,
+  type BatchCancellationToken,
+} from '../engine/batchQueueDomain'
+import {
+  FAST_POLL_WINDOW_MS,
+  applyOptimisticStartTransition,
+  applyOptimisticStopTransition,
+  reconcileRolesWithPlayerRecords,
+  resolveNextHomePollDelayMs,
+} from '../engine/roleLifecycleDomain'
 import { buildRoleMutationPayload, computeMovedRoleIds } from '../engine/roleProfileDomain'
-import type { RoleFormDraft, RoleProfile } from '../types/console'
+import type {
+  BatchActionType,
+  BatchQueueState,
+  BatchRegisterRedeemResult,
+  IneligibleRedeemAccount,
+  RedeemCodeEntry,
+  RoleFormDraft,
+  RoleProfile,
+} from '../types/console'
 
 export const consoleStore = reactive({
   roles: [] as RoleProfile[],
   loading: false,
   busyRoleIds: [] as number[],
+  selectedRoleIds: [] as number[],
+  batchQueue: createIdleBatchQueueState() as BatchQueueState,
+  fastPollUntilMs: 0,
+  redeemCodes: [] as RedeemCodeEntry[],
+  ineligibleRedeemAccounts: [] as IneligibleRedeemAccount[],
+  redeemLoading: false,
+  redeemDrawerOpen: false,
 })
+
+let activeBatchToken: BatchCancellationToken | null = null
+let pollTimerId: ReturnType<typeof setTimeout> | null = null
+let pollingActive = false
+let pollInFlight = false
+let visibilityListenerAttached = false
 
 function setRoleBusy(id: number, busy: boolean) {
   if (busy) {
@@ -20,16 +59,111 @@ function setRoleBusy(id: number, busy: boolean) {
   }
 }
 
+function clearPollTimer() {
+  if (pollTimerId !== null) {
+    clearTimeout(pollTimerId)
+    pollTimerId = null
+  }
+}
+
+function scheduleNextHomePoll() {
+  clearPollTimer()
+  if (!pollingActive) return
+  const delayMs = resolveNextHomePollDelayMs(
+    consoleStore.roles,
+    Date.now(),
+    consoleStore.fastPollUntilMs
+  )
+  pollTimerId = setTimeout(() => {
+    void runHomePollTick()
+  }, delayMs)
+}
+
+async function runHomePollTick(): Promise<void> {
+  if (!pollingActive) return
+  if (typeof document !== 'undefined' && document.hidden) {
+    scheduleNextHomePoll()
+    return
+  }
+  await pollPlayerRecordsOnce()
+  scheduleNextHomePoll()
+}
+
+export async function pollPlayerRecordsOnce(): Promise<void> {
+  if (pollInFlight || consoleStore.roles.length === 0) return
+  pollInFlight = true
+  try {
+    const ids = consoleStore.roles.map((r) => r.id)
+    const records = await gameAccountsApi.getPlayerRecords(ids)
+    consoleStore.roles = reconcileRolesWithPlayerRecords(consoleStore.roles, records)
+  } catch {
+    // 静默容忍瞬时网络抖动，下一轮轮询继续对账
+  } finally {
+    pollInFlight = false
+  }
+}
+
+export function triggerFastPollingBurst(): void {
+  consoleStore.fastPollUntilMs = Date.now() + FAST_POLL_WINDOW_MS
+  if (pollingActive) {
+    scheduleNextHomePoll()
+    void pollPlayerRecordsOnce()
+  }
+}
+
+function handleVisibilityChange() {
+  if (!pollingActive || typeof document === 'undefined') return
+  if (!document.hidden) {
+    void pollPlayerRecordsOnce()
+    scheduleNextHomePoll()
+  }
+}
+
+export function startHomePollingLoop(): void {
+  pollingActive = true
+  if (!visibilityListenerAttached && typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', handleVisibilityChange)
+    visibilityListenerAttached = true
+  }
+  scheduleNextHomePoll()
+}
+
+export function stopHomePollingLoop(): void {
+  pollingActive = false
+  clearPollTimer()
+  if (visibilityListenerAttached && typeof document !== 'undefined') {
+    document.removeEventListener('visibilitychange', handleVisibilityChange)
+    visibilityListenerAttached = false
+  }
+}
+
 export async function loadRoles(): Promise<void> {
   consoleStore.loading = true
   try {
     consoleStore.roles = await gameAccountsApi.listAccounts()
+    const validIdSet = new Set(consoleStore.roles.map((r) => r.id))
+    consoleStore.selectedRoleIds = consoleStore.selectedRoleIds.filter((id) => validIdSet.has(id))
+    await pollPlayerRecordsOnce()
   } catch (err) {
     const msg = err instanceof Error ? err.message : '读取角色档案失败'
     message.error(msg)
   } finally {
     consoleStore.loading = false
   }
+}
+
+export function toggleRoleSelection(roleId: number, checked: boolean): void {
+  if (checked) {
+    if (!consoleStore.selectedRoleIds.includes(roleId)) {
+      consoleStore.selectedRoleIds.push(roleId)
+    }
+  } else {
+    consoleStore.selectedRoleIds = consoleStore.selectedRoleIds.filter((id) => id !== roleId)
+  }
+}
+
+export function toggleSelectAllRoles(checked: boolean): void {
+  consoleStore.selectedRoleIds = checked ? consoleStore.roles.map((r) => r.id) : []
 }
 
 export async function saveRoleFromDraft(draft: RoleFormDraft): Promise<RoleProfile> {
@@ -53,31 +187,130 @@ export async function moveRoleOrder(id: number, delta: -1 | 1): Promise<void> {
   message.success('角色档案排序已保存')
 }
 
-export async function startSingleRole(id: number): Promise<void> {
+async function performStartRole(id: number): Promise<RoleProfile> {
+  const idx = consoleStore.roles.findIndex((r) => r.id === id)
+  const snapshotBefore = idx >= 0 ? { ...consoleStore.roles[idx] } : null
+  if (idx >= 0) {
+    consoleStore.roles[idx] = applyOptimisticStartTransition(consoleStore.roles[idx])
+  }
   setRoleBusy(id, true)
   try {
     const updated = await gameAccountsApi.startAccount(id)
-    const idx = consoleStore.roles.findIndex((r) => r.id === id)
-    if (idx >= 0) consoleStore.roles[idx] = updated
-    message.success(`已启动角色「${updated.nickname}」`)
+    const curIdx = consoleStore.roles.findIndex((r) => r.id === id)
+    if (curIdx >= 0) {
+      consoleStore.roles[curIdx] = updated
+    }
+    triggerFastPollingBurst()
+    return updated
   } catch (err) {
-    message.error(err instanceof Error ? err.message : '启动角色失败')
+    const curIdx = consoleStore.roles.findIndex((r) => r.id === id)
+    if (curIdx >= 0 && snapshotBefore) {
+      consoleStore.roles[curIdx] = snapshotBefore
+    }
+    throw err
   } finally {
     setRoleBusy(id, false)
   }
 }
 
-export async function stopSingleRole(id: number): Promise<void> {
+async function performStopRole(id: number): Promise<RoleProfile> {
+  const idx = consoleStore.roles.findIndex((r) => r.id === id)
+  const snapshotBefore = idx >= 0 ? { ...consoleStore.roles[idx] } : null
+  if (idx >= 0) {
+    consoleStore.roles[idx] = applyOptimisticStopTransition(consoleStore.roles[idx])
+  }
   setRoleBusy(id, true)
   try {
     const updated = await gameAccountsApi.stopAccount(id)
-    const idx = consoleStore.roles.findIndex((r) => r.id === id)
-    if (idx >= 0) consoleStore.roles[idx] = updated
-    message.info(`已停止角色「${updated.nickname}」`)
+    const curIdx = consoleStore.roles.findIndex((r) => r.id === id)
+    if (curIdx >= 0) {
+      consoleStore.roles[curIdx] = updated
+    }
+    triggerFastPollingBurst()
+    return updated
   } catch (err) {
-    message.error(err instanceof Error ? err.message : '停止角色失败')
+    const curIdx = consoleStore.roles.findIndex((r) => r.id === id)
+    if (curIdx >= 0 && snapshotBefore) {
+      consoleStore.roles[curIdx] = snapshotBefore
+    }
+    throw err
   } finally {
     setRoleBusy(id, false)
+  }
+}
+
+export async function startSingleRole(id: number): Promise<void> {
+  try {
+    const updated = await performStartRole(id)
+    message.success(`已受理启动「${updated.nickname}」，正在高频同步运行状态`)
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : '启动角色失败')
+  }
+}
+
+export async function stopSingleRole(id: number): Promise<void> {
+  try {
+    const updated = await performStopRole(id)
+    message.info(`已停止角色「${updated.nickname}」（最后运行快照已保留）`)
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : '停止角色失败')
+  }
+}
+
+export async function runBatchRoleAction(
+  action: BatchActionType,
+  useSelectionOnly: boolean
+): Promise<void> {
+  if (consoleStore.batchQueue.running) {
+    message.warning('当前已有批量操作队列正在串行执行中')
+    return
+  }
+  if (consoleStore.roles.length === 0) {
+    message.info('当前暂无角色档案可执行批量操作')
+    return
+  }
+  if (useSelectionOnly && consoleStore.selectedRoleIds.length === 0) {
+    message.warning('请先勾选至少一个角色档案，或直接对全部角色执行')
+    return
+  }
+
+  const token = createBatchCancellationToken()
+  activeBatchToken = token
+
+  try {
+    await executeSerialBatchQueue({
+      action,
+      roles: consoleStore.roles,
+      selectedIds: useSelectionOnly ? consoleStore.selectedRoleIds : undefined,
+      cancellationToken: token,
+      onStateChange: (snapshot) => {
+        consoleStore.batchQueue = snapshot
+      },
+      executor: {
+        getLatestRole: (id) => consoleStore.roles.find((r) => r.id === id),
+        startRole: async (id) => {
+          await performStartRole(id)
+        },
+        stopRole: async (id) => {
+          await performStopRole(id)
+        },
+      },
+    })
+    await pollPlayerRecordsOnce()
+  } finally {
+    if (activeBatchToken === token) {
+      activeBatchToken = null
+    }
+  }
+}
+
+export function cancelBatchQueueRemaining(): void {
+  activeBatchToken?.cancel()
+}
+
+export function dismissBatchQueueSummary(): void {
+  if (!consoleStore.batchQueue.running) {
+    consoleStore.batchQueue.visible = false
   }
 }
 
@@ -86,8 +319,56 @@ export async function removeRoleProfile(id: number): Promise<void> {
   try {
     await gameAccountsApi.deleteAccount(id)
     consoleStore.roles = consoleStore.roles.filter((r) => r.id !== id)
+    consoleStore.selectedRoleIds = consoleStore.selectedRoleIds.filter((x) => x !== id)
     message.success('角色档案及关联状态记录已级联清理')
   } finally {
     setRoleBusy(id, false)
   }
+}
+
+export async function loadRedeemCodes(): Promise<void> {
+  consoleStore.redeemLoading = true
+  try {
+    const pool = await redeemCodesApi.listRedeemCodes()
+    consoleStore.redeemCodes = pool.items
+    consoleStore.ineligibleRedeemAccounts = pool.ineligibleAccounts
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : '读取全局游戏兑换码池失败')
+  } finally {
+    consoleStore.redeemLoading = false
+  }
+}
+
+export async function registerBatchRedeemCodes(
+  payload: BatchRegisterRedeemPayload
+): Promise<BatchRegisterRedeemResult> {
+  const result = await redeemCodesApi.batchRegisterRedeemCodes(payload)
+  await loadRedeemCodes()
+  triggerFastPollingBurst()
+  return result
+}
+
+export async function patchRedeemCodeItem(
+  codeId: number,
+  payload: UpdateRedeemCodePayload
+): Promise<RedeemCodeEntry> {
+  const updated = await redeemCodesApi.updateRedeemCode(codeId, payload)
+  await loadRedeemCodes()
+  triggerFastPollingBurst()
+  return updated
+}
+
+export async function retrySingleRoleRedeem(
+  codeId: number,
+  accountId: number
+): Promise<RedeemCodeEntry> {
+  const updated = await redeemCodesApi.retryAccountRedeemCode(codeId, accountId)
+  await loadRedeemCodes()
+  triggerFastPollingBurst()
+  return updated
+}
+
+export async function removeRedeemCodeItem(codeId: number): Promise<void> {
+  await redeemCodesApi.deleteRedeemCode(codeId)
+  await loadRedeemCodes()
 }

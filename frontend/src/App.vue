@@ -1,9 +1,16 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { Modal } from 'ant-design-vue'
 import zhCN from 'ant-design-vue/es/locale/zh_CN'
+import RedeemCodeDrawer from './components/RedeemCodeDrawer.vue'
 import RoleFormModal from './components/RoleFormModal.vue'
-import { consoleStore, loadRoles } from './stores/consoleStore'
+import {
+  consoleStore,
+  loadRedeemCodes,
+  loadRoles,
+  startHomePollingLoop,
+  stopHomePollingLoop,
+} from './stores/consoleStore'
 import {
   closeConfigCenterImmediate,
   desiredConfigStore,
@@ -73,6 +80,12 @@ function handleNavHome() {
 
 onMounted(() => {
   void loadRoles()
+  void loadRedeemCodes()
+  startHomePollingLoop()
+})
+
+onBeforeUnmount(() => {
+  stopHomePollingLoop()
 })
 </script>
 
@@ -100,6 +113,13 @@ onMounted(() => {
             >
               九大玩法期望配置
             </button>
+            <button
+              type="button"
+              class="ss-nav-tab"
+              @click="consoleStore.redeemDrawerOpen = true"
+            >
+              游戏兑换码 ({{ consoleStore.redeemCodes.length }})
+            </button>
           </nav>
         </div>
 
@@ -126,6 +146,7 @@ onMounted(() => {
         @edit-role="handleEditRole"
         @delete-role="handleDeleteRole"
         @open-config="handleOpenConfig"
+        @open-redeem="consoleStore.redeemDrawerOpen = true"
       />
     </div>
 
@@ -135,5 +156,6 @@ onMounted(() => {
       :editing-role="editingRole"
       :deleting-role="deletingRole"
     />
+    <RedeemCodeDrawer v-model:open="consoleStore.redeemDrawerOpen" />
   </a-config-provider>
 </template>
