@@ -1,0 +1,495 @@
+"""双层数据驱动视觉模板与标定加载器（只读种子目录 + 本机热覆盖目录）。
+
+目录结构（种子层与覆盖层完全同构）：
+- 仓库只读种子目录：backend/assets/vision/
+- 本机热覆盖目录：  data/vision-overrides/（由 .gitignore 忽略，支持玩家零改代码热更新）
+  ├── calibration/
+  │   ├── calibration.yaml
+  │   └── bubbles/*.png
+  ├── ui_anchors/
+  │   ├── manifest.yaml
+  │   └── *.png
+  └── items/
+      ├── manifest.yaml
+      └── <官方中文物品名>.png
+
+加载规则：
+1. calibration.yaml：按顶层字段覆盖合并，强制校验基准画布 894×1674、全部 9 类高危付费硬黑名单、
+   跨面板物品缩放索引（factory/resident/cargo/guild）及外海安全多边形掩码。
+2. ui_anchors：先加载种子 manifest.yaml，再按锚点名合并覆盖层 manifest.yaml；同名 PNG 覆盖层优先、
+   否则自动回退至种子层 PNG。
+3. items & bubbles：先加载种子清单与全部种子 PNG，再扫描覆盖层清单与覆盖层目录下所有 *.png，
+   同名覆盖种子，新增物品免改 manifest 即插即用。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal, Mapping
+
+import cv2
+import numpy as np
+import yaml
+
+from backend.vision.calibration import (
+    DEFAULT_FORBIDDEN_CLICK_ZONES,
+    DEFAULT_HUD_EXCLUSION_RECTS,
+    DEFAULT_PANEL_ITEM_SCALES,
+    DEFAULT_SEA_MASKS,
+    REF_CANVAS_H,
+    REF_CANVAS_W,
+    REF_SIDEBAR_W,
+    REF_TITLE_H,
+    REF_WIN_H,
+    REF_WIN_W,
+    ForbiddenClickZone,
+    Rect,
+    SeaMaskConfig,
+    VisionCalibration,
+)
+
+TemplateSource = Literal["seed", "override"]
+
+DEFAULT_SEED_DIR = Path(__file__).resolve().parents[1] / "assets" / "vision"
+DEFAULT_OVERRIDE_DIR = Path(__file__).resolve().parents[2] / "data" / "vision-overrides"
+
+
+@dataclass(frozen=True)
+class UiAnchorTemplate:
+    """单个静态 UI 锚点模板与基准 ROI / 匹配阈值。"""
+
+    name: str
+    roi: Rect
+    threshold: float
+    image_bgr: np.ndarray
+    source: TemplateSource
+    file_path: Path
+    description: str = ""
+
+
+@dataclass(frozen=True)
+class ItemTemplate:
+    """单个官方中文物品中心核模板。"""
+
+    name: str
+    image_bgr: np.ndarray
+    source: TemplateSource
+    file_path: Path
+    reference_panel: str = "factory"
+
+
+@dataclass(frozen=True)
+class BubbleTemplate:
+    """建筑/资源收集器气泡模板。"""
+
+    name: str
+    image_bgr: np.ndarray
+    source: TemplateSource
+    file_path: Path
+
+
+def _read_yaml_mapping(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"Expected YAML mapping in {path}, got {type(raw).__name__}")
+    return raw
+
+
+def _read_bgr_image(path: Path) -> np.ndarray:
+    """跨平台兼容中文路径的 BGR 图像读取。"""
+    raw_bytes = path.read_bytes()
+    if not raw_bytes:
+        raise ValueError(f"Empty image file: {path}")
+    arr = np.frombuffer(raw_bytes, dtype=np.uint8)
+    img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if img is None or img.ndim != 3 or img.shape[0] == 0 or img.shape[1] == 0:
+        raise ValueError(f"Failed to decode 3-channel BGR image: {path}")
+    return img
+
+
+def _parse_rect(raw: Any, *, field_name: str) -> Rect:
+    if not isinstance(raw, (list, tuple)) or len(raw) != 4:
+        raise ValueError(f"Expected 4-int rect for {field_name}, got {raw!r}")
+    return Rect(int(raw[0]), int(raw[1]), int(raw[2]), int(raw[3]))
+
+
+def _resolve_dual_file(
+    seed_subdir: Path,
+    override_subdir: Path | None,
+    filename: str,
+) -> tuple[Path, TemplateSource]:
+    if override_subdir is not None:
+        candidate = override_subdir / filename
+        if candidate.is_file():
+            return candidate, "override"
+    seed_candidate = seed_subdir / filename
+    if seed_candidate.is_file():
+        return seed_candidate, "seed"
+    raise FileNotFoundError(
+        f"Template image {filename!r} not found in override ({override_subdir}) or seed ({seed_subdir})"
+    )
+
+
+class VisionTemplateStore:
+    """双层视觉模板与标定只读/热覆盖仓库。"""
+
+    def __init__(
+        self,
+        *,
+        seed_dir: Path | str | None = None,
+        override_dir: Path | str | None = None,
+    ) -> None:
+        self.seed_dir = Path(seed_dir) if seed_dir is not None else DEFAULT_SEED_DIR
+        self.override_dir = (
+            Path(override_dir) if override_dir is not None else DEFAULT_OVERRIDE_DIR
+        )
+        self._calibration: VisionCalibration
+        self._clean_hud_anchor_names: tuple[str, ...] = ()
+        self._ui_anchors: dict[str, UiAnchorTemplate] = {}
+        self._items: dict[str, ItemTemplate] = {}
+        self._bubbles: dict[str, BubbleTemplate] = {}
+        self._core_mask_shrink_ratio: float = 0.72
+        self._default_item_similarity_threshold: float = 0.72
+        self.reload()
+
+    def reload(self) -> None:
+        """重新从种子目录与覆盖目录加载全部标定与模板并执行合法性校验。"""
+        if not self.seed_dir.is_dir():
+            raise FileNotFoundError(f"Vision seed directory does not exist: {self.seed_dir}")
+
+        self._calibration = self._load_calibration()
+        self._clean_hud_anchor_names, self._ui_anchors = self._load_ui_anchors()
+        self._items = self._load_items()
+        self._bubbles = self._load_bubbles()
+
+    @property
+    def calibration(self) -> VisionCalibration:
+        return self._calibration
+
+    @property
+    def clean_hud_anchor_names(self) -> tuple[str, ...]:
+        return self._clean_hud_anchor_names
+
+    @property
+    def core_mask_shrink_ratio(self) -> float:
+        return self._core_mask_shrink_ratio
+
+    @property
+    def default_item_similarity_threshold(self) -> float:
+        return self._default_item_similarity_threshold
+
+    def list_ui_anchor_names(self) -> tuple[str, ...]:
+        return tuple(sorted(self._ui_anchors))
+
+    def list_item_names(self) -> tuple[str, ...]:
+        return tuple(sorted(self._items))
+
+    def list_bubble_names(self) -> tuple[str, ...]:
+        return tuple(sorted(self._bubbles))
+
+    def get_ui_anchor(self, name: str) -> UiAnchorTemplate:
+        if name not in self._ui_anchors:
+            raise KeyError(f"Unknown UI anchor template: {name!r}")
+        return self._ui_anchors[name]
+
+    def get_item_template(self, item_name: str) -> ItemTemplate:
+        if item_name not in self._items:
+            raise KeyError(f"Unknown item template: {item_name!r}")
+        return self._items[item_name]
+
+    def get_bubble_template(self, name: str = "building_bubble") -> BubbleTemplate:
+        if name not in self._bubbles:
+            raise KeyError(f"Unknown bubble template: {name!r}")
+        return self._bubbles[name]
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "seedDir": str(self.seed_dir),
+            "overrideDir": str(self.override_dir),
+            "forbiddenZoneCount": len(self._calibration.forbidden_zones),
+            "panelScaleKeys": sorted(self._calibration.panel_item_scales),
+            "cleanHudAnchors": list(self._clean_hud_anchor_names),
+            "uiAnchorCount": len(self._ui_anchors),
+            "itemTemplateCount": len(self._items),
+            "bubbleTemplateCount": len(self._bubbles),
+            "overriddenItems": sorted(
+                k for k, v in self._items.items() if v.source == "override"
+            ),
+            "overriddenUiAnchors": sorted(
+                k for k, v in self._ui_anchors.items() if v.source == "override"
+            ),
+        }
+
+    # ------------------------------------------------------------------
+    # Internal loaders
+    # ------------------------------------------------------------------
+
+    def _load_calibration(self) -> VisionCalibration:
+        seed_path = self.seed_dir / "calibration" / "calibration.yaml"
+        override_path = self.override_dir / "calibration" / "calibration.yaml"
+
+        seed_data = _read_yaml_mapping(seed_path)
+        override_data = _read_yaml_mapping(override_path)
+
+        merged: dict[str, Any] = dict(seed_data)
+        for key, value in override_data.items():
+            if key in ("canvas", "sea_masks") and isinstance(value, dict) and isinstance(
+                merged.get(key), dict
+            ):
+                nested = dict(merged[key])
+                nested.update(value)
+                merged[key] = nested
+            else:
+                merged[key] = value
+
+        canvas_raw = merged.get("canvas", {})
+        if not isinstance(canvas_raw, Mapping):
+            raise ValueError("calibration.canvas must be a mapping")
+
+        # 9 类高危付费硬黑名单
+        raw_zones = merged.get("forbidden_click_zones")
+        if raw_zones is None:
+            forbidden_zones = DEFAULT_FORBIDDEN_CLICK_ZONES
+        else:
+            if not isinstance(raw_zones, list):
+                raise ValueError("calibration.forbidden_click_zones must be a list")
+            parsed_zones: list[ForbiddenClickZone] = []
+            for entry in raw_zones:
+                if not isinstance(entry, Mapping):
+                    raise ValueError(f"Invalid forbidden zone entry: {entry!r}")
+                parsed_zones.append(
+                    ForbiddenClickZone(
+                        name=str(entry["name"]),
+                        x1=int(entry["x1"]),
+                        y1=int(entry["y1"]),
+                        x2=int(entry["x2"]),
+                        y2=int(entry["y2"]),
+                        reason=str(entry.get("reason", "")),
+                    )
+                )
+            forbidden_zones = tuple(parsed_zones)
+
+        # 跨面板缩放索引
+        raw_scales = merged.get("panel_item_scales")
+        if raw_scales is None:
+            panel_scales = dict(DEFAULT_PANEL_ITEM_SCALES)
+        else:
+            if not isinstance(raw_scales, Mapping):
+                raise ValueError("calibration.panel_item_scales must be a mapping")
+            panel_scales = {str(k): float(v) for k, v in raw_scales.items()}
+
+        # HUD 禁区矩形
+        raw_hud_rects = merged.get("hud_exclusion_rects")
+        if raw_hud_rects is None:
+            hud_rects = DEFAULT_HUD_EXCLUSION_RECTS
+        else:
+            if not isinstance(raw_hud_rects, list):
+                raise ValueError("calibration.hud_exclusion_rects must be a list")
+            hud_rects = tuple(
+                _parse_rect(item, field_name=f"hud_exclusion_rects[{idx}]")
+                for idx, item in enumerate(raw_hud_rects)
+            )
+
+        # 外海多边形掩码
+        raw_sea_masks = merged.get("sea_masks")
+        if raw_sea_masks is None:
+            sea_masks = dict(DEFAULT_SEA_MASKS)
+        else:
+            if not isinstance(raw_sea_masks, Mapping):
+                raise ValueError("calibration.sea_masks must be a mapping")
+            sea_masks = {}
+            for mask_name, spec in raw_sea_masks.items():
+                if not isinstance(spec, Mapping):
+                    raise ValueError(f"Invalid sea_masks[{mask_name!r}] entry")
+                raw_polys = spec.get("polygons", [])
+                if not isinstance(raw_polys, list) or not raw_polys:
+                    raise ValueError(f"sea_masks[{mask_name!r}].polygons must be a non-empty list")
+                polys = tuple(
+                    tuple((int(pt[0]), int(pt[1])) for pt in poly) for poly in raw_polys
+                )
+                sea_masks[str(mask_name)] = SeaMaskConfig(
+                    name=str(mask_name),
+                    mode=str(spec.get("mode", "include_polygons")),  # type: ignore[arg-type]
+                    polygons=polys,
+                    default_erode_px=int(spec.get("default_erode_px", 20)),
+                )
+
+        return VisionCalibration(
+            ref_win_w=int(canvas_raw.get("ref_win_w", REF_WIN_W)),
+            ref_win_h=int(canvas_raw.get("ref_win_h", REF_WIN_H)),
+            ref_title_h=int(canvas_raw.get("ref_title_h", REF_TITLE_H)),
+            ref_canvas_w=int(canvas_raw.get("ref_canvas_w", REF_CANVAS_W)),
+            ref_canvas_h=int(canvas_raw.get("ref_canvas_h", REF_CANVAS_H)),
+            ref_sidebar_w=int(canvas_raw.get("ref_sidebar_w", REF_SIDEBAR_W)),
+            forbidden_zones=forbidden_zones,
+            panel_item_scales=panel_scales,
+            hud_exclusion_rects=hud_rects,
+            sea_masks=sea_masks,
+        )
+
+    def _load_ui_anchors(self) -> tuple[tuple[str, ...], dict[str, UiAnchorTemplate]]:
+        seed_subdir = self.seed_dir / "ui_anchors"
+        override_subdir = self.override_dir / "ui_anchors"
+
+        seed_manifest = _read_yaml_mapping(seed_subdir / "manifest.yaml")
+        override_manifest = _read_yaml_mapping(override_subdir / "manifest.yaml")
+
+        clean_hud_raw = override_manifest.get(
+            "clean_hud_anchors", seed_manifest.get("clean_hud_anchors", [])
+        )
+        if not isinstance(clean_hud_raw, list) or len(clean_hud_raw) != 4:
+            raise ValueError(
+                f"ui_anchors/manifest.yaml must declare exactly 4 clean_hud_anchors, got {clean_hud_raw!r}"
+            )
+        clean_hud_names = tuple(str(name) for name in clean_hud_raw)
+
+        merged_specs: dict[str, dict[str, Any]] = {}
+        seed_anchors = seed_manifest.get("anchors", {})
+        if not isinstance(seed_anchors, Mapping):
+            raise ValueError("seed ui_anchors/manifest.yaml 'anchors' must be a mapping")
+        for name, spec in seed_anchors.items():
+            if not isinstance(spec, Mapping):
+                raise ValueError(f"Invalid seed UI anchor spec for {name!r}")
+            merged_specs[str(name)] = dict(spec)
+
+        override_anchors = override_manifest.get("anchors", {})
+        if override_anchors:
+            if not isinstance(override_anchors, Mapping):
+                raise ValueError("override ui_anchors/manifest.yaml 'anchors' must be a mapping")
+            for name, spec in override_anchors.items():
+                if not isinstance(spec, Mapping):
+                    raise ValueError(f"Invalid override UI anchor spec for {name!r}")
+                key = str(name)
+                base = dict(merged_specs.get(key, {}))
+                base.update(spec)
+                merged_specs[key] = base
+
+        loaded: dict[str, UiAnchorTemplate] = {}
+        for name, spec in merged_specs.items():
+            roi = _parse_rect(spec.get("roi"), field_name=f"ui_anchors.{name}.roi")
+            threshold = float(spec.get("threshold", 0.8))
+            if not (0.0 < threshold <= 1.0):
+                raise ValueError(
+                    f"UI anchor {name!r} threshold must be in (0, 1], got {threshold!r}"
+                )
+            filename = str(spec.get("file", f"{name}.png"))
+            file_path, source = _resolve_dual_file(seed_subdir, override_subdir, filename)
+            img = _read_bgr_image(file_path)
+            if img.shape[0] > roi.height or img.shape[1] > roi.width:
+                raise ValueError(
+                    f"UI anchor {name!r} image ({img.shape[1]}x{img.shape[0]}) exceeds ROI ({roi.width}x{roi.height})"
+                )
+            loaded[name] = UiAnchorTemplate(
+                name=name,
+                roi=roi,
+                threshold=threshold,
+                image_bgr=img,
+                source=source,
+                file_path=file_path,
+                description=str(spec.get("description", "")),
+            )
+
+        for hud_name in clean_hud_names:
+            if hud_name not in loaded:
+                raise ValueError(f"clean_hud_anchor {hud_name!r} missing from anchors manifest")
+
+        return clean_hud_names, loaded
+
+    def _load_items(self) -> dict[str, ItemTemplate]:
+        seed_subdir = self.seed_dir / "items"
+        override_subdir = self.override_dir / "items"
+
+        seed_manifest = _read_yaml_mapping(seed_subdir / "manifest.yaml")
+        override_manifest = _read_yaml_mapping(override_subdir / "manifest.yaml")
+
+        shrink_ratio = float(
+            override_manifest.get(
+                "core_mask_shrink_ratio",
+                seed_manifest.get("core_mask_shrink_ratio", 0.72),
+            )
+        )
+        if not (0.2 <= shrink_ratio <= 1.0):
+            raise ValueError(f"Invalid core_mask_shrink_ratio: {shrink_ratio!r}")
+        self._core_mask_shrink_ratio = shrink_ratio
+
+        default_thresh = float(
+            override_manifest.get(
+                "default_similarity_threshold",
+                seed_manifest.get("default_similarity_threshold", 0.72),
+            )
+        )
+        if not (0.0 < default_thresh <= 1.0):
+            raise ValueError(f"Invalid default_similarity_threshold: {default_thresh!r}")
+        self._default_item_similarity_threshold = default_thresh
+
+        merged_specs: dict[str, dict[str, Any]] = {}
+        for manifest in (seed_manifest, override_manifest):
+            entries = manifest.get("items", {})
+            if entries:
+                if not isinstance(entries, Mapping):
+                    raise ValueError("items/manifest.yaml 'items' must be a mapping")
+                for name, spec in entries.items():
+                    if not isinstance(spec, Mapping):
+                        raise ValueError(f"Invalid item manifest spec for {name!r}")
+                    key = str(name)
+                    base = dict(merged_specs.get(key, {}))
+                    base.update(spec)
+                    merged_specs[key] = base
+
+        # 自动发现种子目录与覆盖目录下的 *.png（支持零改代码放入新解锁物品图标）
+        for directory in (seed_subdir, override_subdir):
+            if directory.is_dir():
+                for png_path in sorted(directory.glob("*.png")):
+                    item_name = png_path.stem
+                    if item_name not in merged_specs:
+                        merged_specs[item_name] = {
+                            "file": png_path.name,
+                            "reference_panel": "factory",
+                        }
+
+        loaded: dict[str, ItemTemplate] = {}
+        for item_name, spec in merged_specs.items():
+            filename = str(spec.get("file", f"{item_name}.png"))
+            ref_panel = str(spec.get("reference_panel", "factory"))
+            if ref_panel not in self._calibration.panel_item_scales:
+                raise ValueError(
+                    f"Item {item_name!r} references unknown panel {ref_panel!r}"
+                )
+            file_path, source = _resolve_dual_file(seed_subdir, override_subdir, filename)
+            img = _read_bgr_image(file_path)
+            loaded[item_name] = ItemTemplate(
+                name=item_name,
+                image_bgr=img,
+                source=source,
+                file_path=file_path,
+                reference_panel=ref_panel,
+            )
+
+        return loaded
+
+    def _load_bubbles(self) -> dict[str, BubbleTemplate]:
+        seed_subdir = self.seed_dir / "calibration" / "bubbles"
+        override_subdir = self.override_dir / "calibration" / "bubbles"
+
+        names_to_files: dict[str, str] = {}
+        for directory in (seed_subdir, override_subdir):
+            if directory.is_dir():
+                for png_path in sorted(directory.glob("*.png")):
+                    names_to_files[png_path.stem] = png_path.name
+
+        loaded: dict[str, BubbleTemplate] = {}
+        for name, filename in names_to_files.items():
+            file_path, source = _resolve_dual_file(seed_subdir, override_subdir, filename)
+            img = _read_bgr_image(file_path)
+            loaded[name] = BubbleTemplate(
+                name=name,
+                image_bgr=img,
+                source=source,
+                file_path=file_path,
+            )
+        return loaded
