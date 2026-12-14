@@ -9,7 +9,8 @@ from __future__ import annotations
 import subprocess
 import threading
 import time
-from typing import Any, Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 import cv2
 import numpy as np
@@ -23,6 +24,7 @@ from backend.vision.macos.runtime import SCRIPT_EVENT_USER_DATA_TAG, load_macos_
 from backend.vision.ports import (
     CapturedFrame,
     ForegroundRaiseDiagnostics,
+    ForegroundRaiseHitLayer,
     InterruptCheck,
     OperationInterruptedError,
     RuntimeClock,
@@ -83,6 +85,67 @@ def decode_bgra_buffer_with_stride(
     return cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR)
 
 
+def _is_same_frame_wechat_twin(
+    *,
+    prev_pid: int,
+    prev_owner: str,
+    prev_bounds: tuple[float, float, float, float],
+    target_pid: int,
+    target_bounds: tuple[float, float, float, float],
+    target_owners: Sequence[str] = TARGET_WECHAT_OWNERS,
+) -> bool:
+    """判断上层窗口是否为与目标窗口共框（<4pt）且归属同 PID 或微信家族的双生壳窗口。"""
+    px, py, pw, ph = prev_bounds
+    x_pt, y_pt, w_pt, h_pt = target_bounds
+    same_frame = (
+        abs(px - x_pt) < 4.0
+        and abs(py - y_pt) < 4.0
+        and abs(pw - w_pt) < 4.0
+        and abs(ph - h_pt) < 4.0
+    )
+    if not same_frame:
+        return False
+    same_pid = target_pid > 0 and prev_pid == target_pid
+    in_wechat_family = any(tok in prev_owner for tok in target_owners)
+    return same_pid or in_wechat_family
+
+
+def _iter_upper_layer0_windows(
+    upper_windows: Sequence[Mapping[str, Any]],
+    *,
+    target_pid: int,
+    target_bounds: tuple[float, float, float, float],
+    target_owners: Sequence[str] = TARGET_WECHAT_OWNERS,
+    ignore_pids: set[int] | frozenset[int] = frozenset(),
+) -> Iterator[tuple[str, float, float, float, float]]:
+    """迭代目标窗口上方的层-0 候选遮挡窗口，跳过 ignore_pids、零尺寸及微信家族同框双生壳。"""
+    for prev in upper_windows:
+        if int(prev.get("kCGWindowLayer", -1)) != 0:
+            continue
+        prev_pid = int(prev.get("kCGWindowOwnerPID", -1) or -1)
+        if prev_pid in ignore_pids:
+            continue
+        pb = prev.get("kCGWindowBounds") or {}
+        px = float(pb.get("X", 0.0) or 0.0)
+        py = float(pb.get("Y", 0.0) or 0.0)
+        pw = float(pb.get("Width", 0.0) or 0.0)
+        ph = float(pb.get("Height", 0.0) or 0.0)
+        if pw <= 0.0 or ph <= 0.0:
+            continue
+        p_owner = str(prev.get("kCGWindowOwnerName", "") or "")
+        if _is_same_frame_wechat_twin(
+            prev_pid=prev_pid,
+            prev_owner=p_owner,
+            prev_bounds=(px, py, pw, ph),
+            target_pid=target_pid,
+            target_bounds=target_bounds,
+            target_owners=target_owners,
+        ):
+            continue
+        p_name = str(prev.get("kCGWindowName", "") or "")
+        yield (f"{p_owner}:{p_name}", px, py, pw, ph)
+
+
 def select_game_window_from_cg_list(
     cg_windows: Sequence[Mapping[str, Any]],
     *,
@@ -117,6 +180,7 @@ def select_game_window_from_cg_list(
         return None
 
     chosen_idx, chosen = chosen_list[0]
+    chosen_pid = int(chosen["kCGWindowOwnerPID"])
     b = chosen.get("kCGWindowBounds") or {}
     x_pt = float(b.get("X", 0.0) or 0.0)
     y_pt = float(b.get("Y", 0.0) or 0.0)
@@ -124,37 +188,21 @@ def select_game_window_from_cg_list(
     h_pt = float(b.get("Height", 0.0) or 0.0)
 
     occluders: list[str] = []
-    for prev in ordered_all[:chosen_idx]:
-        if int(prev.get("kCGWindowLayer", -1)) != 0:
-            continue
-        prev_pid = int(prev.get("kCGWindowOwnerPID", -1) or -1)
-        if prev_pid in ignore_pids:
-            continue
-        pb = prev.get("kCGWindowBounds") or {}
-        px = float(pb.get("X", 0.0) or 0.0)
-        py = float(pb.get("Y", 0.0) or 0.0)
-        pw = float(pb.get("Width", 0.0) or 0.0)
-        ph = float(pb.get("Height", 0.0) or 0.0)
-        if pw <= 0.0 or ph <= 0.0:
-            continue
-        # 忽略与本窗口同位置同尺寸的双生窗口（WeChat / WeChatAppEx 共用外框）
-        if (
-            abs(px - x_pt) < 4.0
-            and abs(py - y_pt) < 4.0
-            and abs(pw - w_pt) < 4.0
-            and abs(ph - h_pt) < 4.0
-        ):
-            continue
+    for label, px, py, pw, ph in _iter_upper_layer0_windows(
+        ordered_all[:chosen_idx],
+        target_pid=chosen_pid,
+        target_bounds=(x_pt, y_pt, w_pt, h_pt),
+        target_owners=target_owners,
+        ignore_pids=ignore_pids,
+    ):
         ix1, iy1 = max(x_pt, px), max(y_pt, py)
         ix2, iy2 = min(x_pt + w_pt, px + pw), min(y_pt + h_pt, py + ph)
         if ix2 > ix1 and iy2 > iy1:
-            p_owner = str(prev.get("kCGWindowOwnerName", "") or "")
-            p_name = str(prev.get("kCGWindowName", "") or "")
-            occluders.append(f"{p_owner}:{p_name}")
+            occluders.append(label)
 
     return WindowGeometry(
         window_id=int(chosen["kCGWindowNumber"]),
-        pid=int(chosen["kCGWindowOwnerPID"]),
+        pid=chosen_pid,
         owner=str(chosen.get("kCGWindowOwnerName", "") or ""),
         title=str(chosen.get("kCGWindowName", "") or ""),
         x_pt=x_pt,
@@ -221,30 +269,15 @@ def find_point_occluders_in_cg_list(
     h_pt = float(target_geom.h_pt)
 
     occluders: list[str] = []
-    for prev in ordered_all[:chosen_idx]:
-        if int(prev.get("kCGWindowLayer", -1)) != 0:
-            continue
-        prev_pid = int(prev.get("kCGWindowOwnerPID", -1) or -1)
-        if prev_pid in ignore_pids:
-            continue
-        pb = prev.get("kCGWindowBounds") or {}
-        px = float(pb.get("X", 0.0) or 0.0)
-        py = float(pb.get("Y", 0.0) or 0.0)
-        pw = float(pb.get("Width", 0.0) or 0.0)
-        ph = float(pb.get("Height", 0.0) or 0.0)
-        if pw <= 0.0 or ph <= 0.0:
-            continue
-        if (
-            abs(px - x_pt) < 4.0
-            and abs(py - y_pt) < 4.0
-            and abs(pw - w_pt) < 4.0
-            and abs(ph - h_pt) < 4.0
-        ):
-            continue
+    for label, px, py, pw, ph in _iter_upper_layer0_windows(
+        ordered_all[:chosen_idx],
+        target_pid=int(target_geom.pid),
+        target_bounds=(x_pt, y_pt, w_pt, h_pt),
+        target_owners=TARGET_WECHAT_OWNERS,
+        ignore_pids=ignore_pids,
+    ):
         if px <= px_target <= px + pw and py <= py_target <= py + ph:
-            p_owner = str(prev.get("kCGWindowOwnerName", "") or "")
-            p_name = str(prev.get("kCGWindowName", "") or "")
-            occluders.append(f"{p_owner}:{p_name}")
+            occluders.append(label)
     return occluders
 
 
@@ -295,6 +328,19 @@ def _get_or_create_stream_output_class(ns_object_cls: type) -> type:
         return _FKSSJStreamOutput
 
 
+@dataclass(frozen=True)
+class _ForegroundProbe:
+    """单次前台状态探测或短轮询确认的结构化不可变结果。"""
+
+    ready: bool
+    geometry: WindowGeometry | None
+    cg_windows: tuple[Mapping[str, Any], ...]
+    frontmost_app: str | None
+    frontmost_pid: int | None
+    elapsed_s: float = 0.0
+    aborted_by: str | None = None
+
+
 class MacOSWindowSession:
     """实现 WindowSession Protocol 的 macOS ScreenCaptureKit + 三级前置升级链窗口会话。"""
 
@@ -304,7 +350,7 @@ class MacOSWindowSession:
         title_keyword: str = DEFAULT_WINDOW_TITLE_KEYWORD,
         clock: RuntimeClock | None = None,
         frameworks: Mapping[str, Any] | None = None,
-        raise_settle_s: float = 0.20,
+        raise_settle_s: float = 0.20,  # 仅向后兼容保留（已由 raise_poll_timeout_s / raise_poll_interval_s 短轮询取代）
         raise_poll_timeout_s: float = 0.60,
         raise_poll_interval_s: float = 0.05,
         capture_timeout_s: float = 5.0,
@@ -317,6 +363,7 @@ class MacOSWindowSession:
         self._clock = clock
         self._injected: dict[str, Any] = dict(frameworks) if frameworks is not None else {}
         self._loaded: dict[str, Any] = {}
+        # 仅向后兼容保留：不再用于固定盲睡，前置确认已由短轮询取代
         self._raise_settle_s = max(0.0, float(raise_settle_s))
         self._raise_poll_timeout_s = max(0.0, float(raise_poll_timeout_s))
         self._raise_poll_interval_s = max(0.005, float(raise_poll_interval_s))
@@ -441,17 +488,29 @@ class MacOSWindowSession:
 
     def _probe_foreground(
         self, geometry: WindowGeometry | None = None
-    ) -> tuple[bool, WindowGeometry | None, list[Mapping[str, Any]], str | None, int | None]:
+    ) -> _ForegroundProbe:
         keyword = self.title_keyword
-        cg_windows = self._list_on_screen_cg_windows()
+        cg_windows = tuple(self._list_on_screen_cg_windows())
         fresh_geom = select_game_window_from_cg_list(cg_windows, title_keyword=keyword)
         if fresh_geom is not None:
             fresh_geom = self._merge_cached_pixel_size(fresh_geom)
         front_name, front_pid = self._get_frontmost_application_info()
         if fresh_geom is None:
-            return (False, None, cg_windows, front_name, front_pid)
+            return _ForegroundProbe(
+                ready=False,
+                geometry=None,
+                cg_windows=cg_windows,
+                frontmost_app=front_name,
+                frontmost_pid=front_pid,
+            )
         if fresh_geom.z_occluded_by:
-            return (False, fresh_geom, cg_windows, front_name, front_pid)
+            return _ForegroundProbe(
+                ready=False,
+                geometry=fresh_geom,
+                cg_windows=cg_windows,
+                frontmost_app=front_name,
+                frontmost_pid=front_pid,
+            )
         target_pid = fresh_geom.pid if geometry is None else geometry.pid
         is_target_front = (
             front_pid is not None
@@ -460,12 +519,17 @@ class MacOSWindowSession:
             front_name is not None
             and any(tok in front_name for tok in TARGET_WECHAT_OWNERS)
         )
-        return (bool(is_target_front), fresh_geom, cg_windows, front_name, front_pid)
+        return _ForegroundProbe(
+            ready=bool(is_target_front),
+            geometry=fresh_geom,
+            cg_windows=cg_windows,
+            frontmost_app=front_name,
+            frontmost_pid=front_pid,
+        )
 
     def is_game_window_frontmost(self, geometry: WindowGeometry | None = None) -> bool:
         """严格前台就绪探针：系统前台应用为微信家族或目标 PID 且最新窗口列表中无 Z 序遮挡。"""
-        ready, _, _, _, _ = self._probe_foreground(geometry)
-        return ready
+        return self._probe_foreground(geometry).ready
 
     def _check_interrupt(self) -> str | None:
         if self._interrupt_check is None:
@@ -478,17 +542,17 @@ class MacOSWindowSession:
         *,
         timeout_s: float | None = None,
         interval_s: float | None = None,
-    ) -> tuple[bool, WindowGeometry | None, list[Mapping[str, Any]], str | None, int | None, float, str | None]:
+    ) -> _ForegroundProbe:
         max_wait = self._raise_poll_timeout_s if timeout_s is None else max(0.0, float(timeout_s))
         step = self._raise_poll_interval_s if interval_s is None else max(0.005, float(interval_s))
         elapsed = 0.0
 
         aborted = self._check_interrupt()
-        ready, fresh_geom, cg_windows, front_name, front_pid = self._probe_foreground(geometry)
+        probe = self._probe_foreground(geometry)
         if aborted is not None:
-            return (False, fresh_geom, cg_windows, front_name, front_pid, elapsed, aborted)
-        if ready:
-            return (True, fresh_geom, cg_windows, front_name, front_pid, elapsed, None)
+            return replace(probe, ready=False, elapsed_s=elapsed, aborted_by=aborted)
+        if probe.ready:
+            return replace(probe, elapsed_s=elapsed, aborted_by=None)
 
         while elapsed + 1e-9 < max_wait:
             dt = min(step, max_wait - elapsed)
@@ -505,22 +569,22 @@ class MacOSWindowSession:
                 else:
                     aborted = self._check_interrupt()
                     if aborted is not None:
-                        return (False, fresh_geom, cg_windows, front_name, front_pid, elapsed, aborted)
+                        return replace(probe, ready=False, elapsed_s=elapsed, aborted_by=aborted)
                     time.sleep(dt)
                     elapsed += dt
                     aborted = self._check_interrupt()
                     if aborted is not None:
-                        return (False, fresh_geom, cg_windows, front_name, front_pid, elapsed, aborted)
+                        return replace(probe, ready=False, elapsed_s=elapsed, aborted_by=aborted)
             except OperationInterruptedError as exc:
                 reason = exc.signal_kind or exc.reason
-                _, fresh_geom, cg_windows, front_name, front_pid = self._probe_foreground(geometry)
-                return (False, fresh_geom, cg_windows, front_name, front_pid, elapsed, reason)
+                probe = self._probe_foreground(geometry)
+                return replace(probe, ready=False, elapsed_s=elapsed, aborted_by=reason)
 
-            ready, fresh_geom, cg_windows, front_name, front_pid = self._probe_foreground(geometry)
-            if ready:
-                return (True, fresh_geom, cg_windows, front_name, front_pid, elapsed, None)
+            probe = self._probe_foreground(geometry)
+            if probe.ready:
+                return replace(probe, elapsed_s=elapsed, aborted_by=None)
 
-        return (False, fresh_geom, cg_windows, front_name, front_pid, elapsed, None)
+        return replace(probe, ready=False, elapsed_s=elapsed, aborted_by=None)
 
     def _raise_ax_game_window(self, geom: WindowGeometry) -> tuple[bool, int | None, int | None]:
         app_services = self._fw("ApplicationServices")
@@ -656,53 +720,79 @@ class MacOSWindowSession:
         )
         return err == 0 and bool(minimized)
 
+    def _finish_raise(
+        self,
+        *,
+        succeeded: bool,
+        hit_layer: ForegroundRaiseHitLayer,
+        probe: _ForegroundProbe,
+        geom: WindowGeometry | None,
+        layers: Sequence[Mapping[str, Any]],
+        occluders: Sequence[str] | None = None,
+        titlebar_point_pt: tuple[float, float] | None = None,
+        titlebar_occluders: Sequence[str] = (),
+        aborted_by: str | None = None,
+    ) -> bool:
+        """统一构造并持久化最后一次窗口前置诊断快照，返回前置是否成功。"""
+        resolved_occluders = (
+            tuple(occluders)
+            if occluders is not None
+            else (tuple(geom.z_occluded_by) if geom is not None else ())
+        )
+        self._last_raise_diagnostics = ForegroundRaiseDiagnostics(
+            succeeded=succeeded,
+            hit_layer=hit_layer,
+            frontmost_app=probe.frontmost_app,
+            frontmost_pid=probe.frontmost_pid,
+            target_pid=geom.pid if geom is not None else None,
+            target_window_id=geom.window_id if geom is not None else None,
+            occluders=resolved_occluders,
+            titlebar_point_pt=titlebar_point_pt,
+            titlebar_occluders=tuple(titlebar_occluders),
+            layers=tuple(layers),
+            aborted_by=aborted_by,
+        )
+        return succeeded
+
     def raise_window(self, geometry: WindowGeometry | None = None) -> bool:
         """三级前置升级链：短路检查 → Layer 1 AX/AppKit+短轮询 → Layer 2 系统激活压回 → Layer 3 标题栏安全点击。"""
         layers: list[dict[str, Any]] = []
 
         # 0. 短路检查：已前台且无 Z 序遮挡，零系统激活调用直接返回
-        ready, fresh_geom, cg_windows, front_name, front_pid = self._probe_foreground(geometry)
-        geom = fresh_geom if fresh_geom is not None else geometry
+        probe = self._probe_foreground(geometry)
+        geom = probe.geometry if probe.geometry is not None else geometry
         if geom is None:
             layers.append({"layer": "locate_window", "status": "window_not_found"})
-            self._last_raise_diagnostics = ForegroundRaiseDiagnostics(
+            return self._finish_raise(
                 succeeded=False,
                 hit_layer="failed",
-                frontmost_app=front_name,
-                frontmost_pid=front_pid,
-                layers=tuple(layers),
+                probe=probe,
+                geom=None,
+                layers=layers,
             )
-            return False
 
-        if ready:
+        if probe.ready:
             layers.append({"layer": "already_frontmost", "status": "succeeded"})
-            self._last_raise_diagnostics = ForegroundRaiseDiagnostics(
+            return self._finish_raise(
                 succeeded=True,
                 hit_layer="already_frontmost",
-                frontmost_app=front_name,
-                frontmost_pid=front_pid,
-                target_pid=geom.pid,
-                target_window_id=geom.window_id,
+                probe=probe,
+                geom=geom,
+                layers=layers,
                 occluders=(),
-                layers=tuple(layers),
             )
-            return True
 
         aborted = self._check_interrupt()
         if aborted is not None:
             layers.append({"layer": "precheck", "status": "aborted", "abortedBy": aborted})
-            self._last_raise_diagnostics = ForegroundRaiseDiagnostics(
+            return self._finish_raise(
                 succeeded=False,
                 hit_layer="failed",
-                frontmost_app=front_name,
-                frontmost_pid=front_pid,
-                target_pid=geom.pid,
-                target_window_id=geom.window_id,
-                occluders=tuple(geom.z_occluded_by),
-                layers=tuple(layers),
+                probe=probe,
+                geom=geom,
+                layers=layers,
                 aborted_by=aborted,
             )
-            return False
 
         # Layer 1: 纯 AX/AppKit 组合激活 + 50ms 短轮询（上限 0.60s）
         app_services = self._fw("ApplicationServices")
@@ -711,12 +801,12 @@ class MacOSWindowSession:
         activate_ok = self._activate_running_app(geom.pid)
         ax_found, ax_raise_err, ax_main_err = self._raise_ax_game_window(geom)
 
-        ready, fresh_geom, cg_windows, front_name, front_pid, elapsed_s, aborted = (
-            self._poll_until_frontmost(geom)
+        probe = self._poll_until_frontmost(geom)
+        if probe.geometry is not None:
+            geom = probe.geometry
+        layer1_status = (
+            "succeeded" if probe.ready else ("aborted" if probe.aborted_by is not None else "timeout")
         )
-        if fresh_geom is not None:
-            geom = fresh_geom
-        layer1_status = "succeeded" if ready else ("aborted" if aborted is not None else "timeout")
         layers.append(
             {
                 "layer": "layer1_ax_appkit",
@@ -726,47 +816,61 @@ class MacOSWindowSession:
                 "axWindowFound": ax_found,
                 "axRaiseErr": ax_raise_err,
                 "axMainErr": ax_main_err,
-                "elapsedS": round(elapsed_s, 4),
-                "frontmostApp": front_name,
+                "elapsedS": round(probe.elapsed_s, 4),
+                "frontmostApp": probe.frontmost_app,
                 "occluders": list(geom.z_occluded_by),
             }
         )
-        if ready:
-            self._last_raise_diagnostics = ForegroundRaiseDiagnostics(
+        if probe.ready:
+            return self._finish_raise(
                 succeeded=True,
                 hit_layer="layer1_ax_appkit",
-                frontmost_app=front_name,
-                frontmost_pid=front_pid,
-                target_pid=geom.pid,
-                target_window_id=geom.window_id,
-                occluders=tuple(geom.z_occluded_by),
-                layers=tuple(layers),
+                probe=probe,
+                geom=geom,
+                layers=layers,
             )
-            return True
-
-        if aborted is not None:
-            self._last_raise_diagnostics = ForegroundRaiseDiagnostics(
+        if probe.aborted_by is not None:
+            return self._finish_raise(
                 succeeded=False,
                 hit_layer="failed",
-                frontmost_app=front_name,
-                frontmost_pid=front_pid,
-                target_pid=geom.pid,
-                target_window_id=geom.window_id,
-                occluders=tuple(geom.z_occluded_by),
-                layers=tuple(layers),
-                aborted_by=aborted,
+                probe=probe,
+                geom=geom,
+                layers=layers,
+                aborted_by=probe.aborted_by,
             )
-            return False
 
         # Layer 2: 系统级激活微信 + 立即对《疯狂水世界》执行 AXRaise/AXMain 压回主聊天窗
         sys_ok, sys_method = self._run_system_activate(geom)
+        post_sys_aborted = self._check_interrupt()
+        if post_sys_aborted is not None:
+            layers.append(
+                {
+                    "layer": "layer2_system_activate",
+                    "status": "aborted",
+                    "systemActivateOk": sys_ok,
+                    "method": sys_method,
+                    "axWindowFound": False,
+                    "axRaiseErr": None,
+                    "axMainErr": None,
+                    "abortedBy": post_sys_aborted,
+                }
+            )
+            return self._finish_raise(
+                succeeded=False,
+                hit_layer="failed",
+                probe=probe,
+                geom=geom,
+                layers=layers,
+                aborted_by=post_sys_aborted,
+            )
+
         ax2_found, ax2_raise_err, ax2_main_err = self._raise_ax_game_window(geom)
-        ready, fresh_geom, cg_windows, front_name, front_pid, elapsed2_s, aborted = (
-            self._poll_until_frontmost(geom)
+        probe = self._poll_until_frontmost(geom)
+        if probe.geometry is not None:
+            geom = probe.geometry
+        layer2_status = (
+            "succeeded" if probe.ready else ("aborted" if probe.aborted_by is not None else "timeout")
         )
-        if fresh_geom is not None:
-            geom = fresh_geom
-        layer2_status = "succeeded" if ready else ("aborted" if aborted is not None else "timeout")
         layers.append(
             {
                 "layer": "layer2_system_activate",
@@ -776,52 +880,40 @@ class MacOSWindowSession:
                 "axWindowFound": ax2_found,
                 "axRaiseErr": ax2_raise_err,
                 "axMainErr": ax2_main_err,
-                "elapsedS": round(elapsed2_s, 4),
-                "frontmostApp": front_name,
+                "elapsedS": round(probe.elapsed_s, 4),
+                "frontmostApp": probe.frontmost_app,
                 "occluders": list(geom.z_occluded_by),
             }
         )
-        if ready:
-            self._last_raise_diagnostics = ForegroundRaiseDiagnostics(
+        if probe.ready:
+            return self._finish_raise(
                 succeeded=True,
                 hit_layer="layer2_system_activate",
-                frontmost_app=front_name,
-                frontmost_pid=front_pid,
-                target_pid=geom.pid,
-                target_window_id=geom.window_id,
-                occluders=tuple(geom.z_occluded_by),
-                layers=tuple(layers),
+                probe=probe,
+                geom=geom,
+                layers=layers,
             )
-            return True
-
-        if aborted is not None:
-            self._last_raise_diagnostics = ForegroundRaiseDiagnostics(
+        if probe.aborted_by is not None:
+            return self._finish_raise(
                 succeeded=False,
                 hit_layer="failed",
-                frontmost_app=front_name,
-                frontmost_pid=front_pid,
-                target_pid=geom.pid,
-                target_window_id=geom.window_id,
-                occluders=tuple(geom.z_occluded_by),
-                layers=tuple(layers),
-                aborted_by=aborted,
+                probe=probe,
+                geom=geom,
+                layers=layers,
+                aborted_by=probe.aborted_by,
             )
-            return False
 
         # Layer 3: 点级无遮挡标题栏安全点击兜底（带脚本签名与脚本输入窗口期标记）
+        fresh_geom = probe.geometry
         if fresh_geom is None:
             layers.append({"layer": "layer3_titlebar_click", "status": "window_not_found"})
-            self._last_raise_diagnostics = ForegroundRaiseDiagnostics(
+            return self._finish_raise(
                 succeeded=False,
                 hit_layer="failed",
-                frontmost_app=front_name,
-                frontmost_pid=front_pid,
-                target_pid=geom.pid,
-                target_window_id=geom.window_id,
-                occluders=tuple(geom.z_occluded_by),
-                layers=tuple(layers),
+                probe=probe,
+                geom=geom,
+                layers=layers,
             )
-            return False
 
         click_pt = compute_safe_titlebar_click_point(fresh_geom)
         if click_pt is None:
@@ -832,20 +924,18 @@ class MacOSWindowSession:
                     "windowSizePt": [float(fresh_geom.w_pt), float(fresh_geom.h_pt)],
                 }
             )
-            self._last_raise_diagnostics = ForegroundRaiseDiagnostics(
+            return self._finish_raise(
                 succeeded=False,
                 hit_layer="failed",
-                frontmost_app=front_name,
-                frontmost_pid=front_pid,
-                target_pid=fresh_geom.pid,
-                target_window_id=fresh_geom.window_id,
-                occluders=tuple(fresh_geom.z_occluded_by),
+                probe=probe,
+                geom=fresh_geom,
+                layers=layers,
                 titlebar_point_pt=None,
-                layers=tuple(layers),
             )
-            return False
 
-        titlebar_occluders = find_point_occluders_in_cg_list(cg_windows, fresh_geom, click_pt)
+        titlebar_occluders = find_point_occluders_in_cg_list(
+            probe.cg_windows, fresh_geom, click_pt
+        )
         if titlebar_occluders:
             layers.append(
                 {
@@ -855,19 +945,15 @@ class MacOSWindowSession:
                     "titlebarOccluders": list(titlebar_occluders),
                 }
             )
-            self._last_raise_diagnostics = ForegroundRaiseDiagnostics(
+            return self._finish_raise(
                 succeeded=False,
                 hit_layer="failed",
-                frontmost_app=front_name,
-                frontmost_pid=front_pid,
-                target_pid=fresh_geom.pid,
-                target_window_id=fresh_geom.window_id,
-                occluders=tuple(fresh_geom.z_occluded_by),
+                probe=probe,
+                geom=fresh_geom,
+                layers=layers,
                 titlebar_point_pt=click_pt,
-                titlebar_occluders=tuple(titlebar_occluders),
-                layers=tuple(layers),
+                titlebar_occluders=titlebar_occluders,
             )
-            return False
 
         pre_click_aborted = self._check_interrupt()
         if pre_click_aborted is not None:
@@ -879,26 +965,21 @@ class MacOSWindowSession:
                     "abortedBy": pre_click_aborted,
                 }
             )
-            self._last_raise_diagnostics = ForegroundRaiseDiagnostics(
+            return self._finish_raise(
                 succeeded=False,
                 hit_layer="failed",
-                frontmost_app=front_name,
-                frontmost_pid=front_pid,
-                target_pid=fresh_geom.pid,
-                target_window_id=fresh_geom.window_id,
-                occluders=tuple(fresh_geom.z_occluded_by),
+                probe=probe,
+                geom=fresh_geom,
+                layers=layers,
                 titlebar_point_pt=click_pt,
-                titlebar_occluders=(),
-                layers=tuple(layers),
                 aborted_by=pre_click_aborted,
             )
-            return False
 
         click_aborted = self._post_signed_titlebar_click(click_pt[0], click_pt[1])
         if click_aborted is not None:
-            _, latest_geom, _, front_name, front_pid = self._probe_foreground(fresh_geom)
-            if latest_geom is not None:
-                geom = latest_geom
+            probe = self._probe_foreground(fresh_geom)
+            if probe.geometry is not None:
+                geom = probe.geometry
             layers.append(
                 {
                     "layer": "layer3_titlebar_click",
@@ -908,67 +989,51 @@ class MacOSWindowSession:
                     "abortedBy": click_aborted,
                 }
             )
-            self._last_raise_diagnostics = ForegroundRaiseDiagnostics(
+            return self._finish_raise(
                 succeeded=False,
                 hit_layer="failed",
-                frontmost_app=front_name,
-                frontmost_pid=front_pid,
-                target_pid=geom.pid,
-                target_window_id=geom.window_id,
-                occluders=tuple(geom.z_occluded_by),
+                probe=probe,
+                geom=geom,
+                layers=layers,
                 titlebar_point_pt=click_pt,
-                titlebar_occluders=(),
-                layers=tuple(layers),
                 aborted_by=click_aborted,
             )
-            return False
 
-        ready, fresh_geom, cg_windows, front_name, front_pid, elapsed3_s, aborted = (
-            self._poll_until_frontmost(fresh_geom)
+        probe = self._poll_until_frontmost(fresh_geom)
+        if probe.geometry is not None:
+            geom = probe.geometry
+        layer3_status = (
+            "succeeded" if probe.ready else ("aborted" if probe.aborted_by is not None else "timeout")
         )
-        if fresh_geom is not None:
-            geom = fresh_geom
-        layer3_status = "succeeded" if ready else ("aborted" if aborted is not None else "timeout")
         layers.append(
             {
                 "layer": "layer3_titlebar_click",
                 "status": layer3_status,
                 "titlebarPointPt": [float(click_pt[0]), float(click_pt[1])],
                 "titlebarOccluders": [],
-                "elapsedS": round(elapsed3_s, 4),
-                "frontmostApp": front_name,
+                "elapsedS": round(probe.elapsed_s, 4),
+                "frontmostApp": probe.frontmost_app,
                 "occluders": list(geom.z_occluded_by),
             }
         )
-        if ready:
-            self._last_raise_diagnostics = ForegroundRaiseDiagnostics(
+        if probe.ready:
+            return self._finish_raise(
                 succeeded=True,
                 hit_layer="layer3_titlebar_click",
-                frontmost_app=front_name,
-                frontmost_pid=front_pid,
-                target_pid=geom.pid,
-                target_window_id=geom.window_id,
-                occluders=tuple(geom.z_occluded_by),
+                probe=probe,
+                geom=geom,
+                layers=layers,
                 titlebar_point_pt=click_pt,
-                titlebar_occluders=(),
-                layers=tuple(layers),
             )
-            return True
-
-        self._last_raise_diagnostics = ForegroundRaiseDiagnostics(
+        return self._finish_raise(
             succeeded=False,
             hit_layer="failed",
-            frontmost_app=front_name,
-            frontmost_pid=front_pid,
-            target_pid=geom.pid,
-            target_window_id=geom.window_id,
-            occluders=tuple(geom.z_occluded_by),
+            probe=probe,
+            geom=geom,
+            layers=layers,
             titlebar_point_pt=click_pt,
-            titlebar_occluders=(),
-            layers=tuple(layers),
-            aborted_by=aborted,
+            aborted_by=probe.aborted_by,
         )
-        return False
 
     def _resolve_sc_window(self, geom: WindowGeometry) -> tuple[Any, Any, int, int]:
         sck = self._fw("ScreenCaptureKit")

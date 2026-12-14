@@ -14,7 +14,11 @@ from typing import Any, Awaitable, Callable, Literal, Mapping
 
 import numpy as np
 
-from backend.engine.protocol import EngineSink
+from backend.engine.protocol import (
+    EngineSink,
+    filter_circuit_breaker_extra_meta,
+    merge_circuit_breaker_meta,
+)
 from backend.vision.artifacts import RollingJsonlTrajectoryLogger, SanitizedSnapshotStore
 from backend.vision.humanized_input import HumanizedInputDriver
 from backend.vision.hud_gate import FaultCode, HudGate, HudGateConfig
@@ -177,6 +181,35 @@ class GuardedCycleOutcome:
     result: Any = None
 
 
+@dataclass(frozen=True)
+class _ForegroundFailureContext:
+    """前置升级链全部尝试失败后汇总的结构化诊断上下文（供熔断事件与轨迹元使用）。"""
+
+    attempts: tuple[Mapping[str, Any], ...]
+    max_attempts: int
+    hit_layer: str = "failed"
+    frontmost_app: str | None = None
+    occluders: tuple[str, ...] = ()
+    titlebar_point_pt: tuple[float, float] | None = None
+    titlebar_occluders: tuple[str, ...] = ()
+
+    def to_meta(self) -> dict[str, Any]:
+        return {
+            "attempts": [dict(item) for item in self.attempts],
+            "attemptCount": len(self.attempts),
+            "maxAttempts": self.max_attempts,
+            "hitLayer": self.hit_layer,
+            "frontmostApp": self.frontmost_app,
+            "occluders": list(self.occluders),
+            "titlebarPointPt": (
+                [float(self.titlebar_point_pt[0]), float(self.titlebar_point_pt[1])]
+                if self.titlebar_point_pt is not None
+                else None
+            ),
+            "titlebarOccluders": list(self.titlebar_occluders),
+        }
+
+
 class SafetyRuntime:
     """围绕 PlatformPorts + EngineSink 的零盲点安全门禁、降级、人工退让与断线重连状态机。"""
 
@@ -217,9 +250,8 @@ class SafetyRuntime:
         self._requires_clean_hud_restart: bool = False
         self._acknowledged_event_ts: float = -math.inf
         self._last_observed_foreground: bool = False
-        self._foreground_ever_confirmed: bool = False
         self._user_takeover_pending = False
-        self._last_foreground_failure: dict[str, Any] | None = None
+        self._last_foreground_failure: _ForegroundFailureContext | None = None
         self.yield_metadata: dict[str, Any] = {}
 
         self.disconnect_attempts: int = 0
@@ -467,17 +499,17 @@ class SafetyRuntime:
 
     async def _record_degraded_foreground_raise(
         self,
-        diag: Any,
+        diag: ForegroundRaiseDiagnostics | None,
         *,
         attempt_idx: int,
         max_attempts: int,
     ) -> None:
         if diag is None:
             return
-        hit_layer = getattr(diag, "hit_layer", None)
+        hit_layer = diag.hit_layer
         if hit_layer not in ("layer2_system_activate", "layer3_titlebar_click"):
             return
-        diag_dict = diag.to_dict() if hasattr(diag, "to_dict") else {}
+        diag_dict = diag.to_dict()
         meta: dict[str, Any] = {
             **diag_dict,
             "attempt": attempt_idx,
@@ -557,7 +589,6 @@ class SafetyRuntime:
             self._acknowledge_non_emergency_interrupt()
             self.last_window_raised = True
             self._last_observed_foreground = True
-            self._foreground_ever_confirmed = True
             return self.check_interrupt()
 
         idle_s = monitor.seconds_since_last_human_input(now_s)
@@ -592,13 +623,16 @@ class SafetyRuntime:
         attempt_records: list[dict[str, Any]] = []
         latest_frontmost_app: str | None = monitor.get_frontmost_app_name()
         latest_occluders: list[str] = list(geom.z_occluded_by)
-        latest_titlebar_point_pt: list[float] | None = None
+        latest_titlebar_point_pt: tuple[float, float] | None = None
         latest_titlebar_occluders: list[str] = []
         latest_hit_layer: str = "failed"
 
-        set_win_interrupt = getattr(self.ports.window, "set_interrupt_check", None)
-        if callable(set_win_interrupt):
-            set_win_interrupt(_takeover_interrupt_check)
+        bound_interrupt_check = False
+        try:
+            self.ports.window.set_interrupt_check(_takeover_interrupt_check)
+            bound_interrupt_check = True
+        except AttributeError:
+            bound_interrupt_check = False
         try:
             for attempt_idx in range(1, max_attempts + 1):
                 interrupted = _takeover_interrupt_check()
@@ -620,11 +654,14 @@ class SafetyRuntime:
                 except OperationInterruptedError as exc:
                     return exc.signal_kind
 
-                diag = getattr(self.ports.window, "last_raise_diagnostics", None)
+                try:
+                    diag = self.ports.window.last_raise_diagnostics
+                except AttributeError:
+                    diag = None
                 interrupted = _takeover_interrupt_check()
                 if interrupted is not None:
                     return interrupted
-                if diag is not None and getattr(diag, "aborted_by", None):
+                if diag is not None and diag.aborted_by:
                     return str(diag.aborted_by)
 
                 after_geom = await self._run_sync(self.ports.window.locate_window)
@@ -635,7 +672,6 @@ class SafetyRuntime:
                     self._acknowledge_non_emergency_interrupt()
                     self.last_window_raised = True
                     self._last_observed_foreground = True
-                    self._foreground_ever_confirmed = True
                     await self._record_degraded_foreground_raise(
                         diag,
                         attempt_idx=attempt_idx,
@@ -645,13 +681,13 @@ class SafetyRuntime:
 
                 front_app = monitor.get_frontmost_app_name()
                 if not front_app and diag is not None:
-                    front_app = getattr(diag, "frontmost_app", None)
+                    front_app = diag.frontmost_app
                 if front_app:
                     latest_frontmost_app = front_app
 
                 merged_occluders: list[str] = []
                 if diag is not None:
-                    for occ in getattr(diag, "occluders", ()) or ():
+                    for occ in diag.occluders:
                         occ_str = str(occ)
                         if occ_str not in merged_occluders:
                             merged_occluders.append(occ_str)
@@ -661,15 +697,12 @@ class SafetyRuntime:
                         merged_occluders.append(occ_str)
                 latest_occluders = merged_occluders
 
-                if isinstance(diag, ForegroundRaiseDiagnostics) or (
-                    diag is not None and hasattr(diag, "to_dict")
-                ):
+                if isinstance(diag, ForegroundRaiseDiagnostics):
                     diag_dict = dict(diag.to_dict())
-                    latest_hit_layer = str(diag_dict.get("hitLayer") or "failed")
-                    if diag_dict.get("titlebarPointPt") is not None:
-                        latest_titlebar_point_pt = list(diag_dict["titlebarPointPt"])
-                    if diag_dict.get("titlebarOccluders") is not None:
-                        latest_titlebar_occluders = list(diag_dict["titlebarOccluders"])
+                    latest_hit_layer = diag.hit_layer
+                    if diag.titlebar_point_pt is not None:
+                        latest_titlebar_point_pt = diag.titlebar_point_pt
+                    latest_titlebar_occluders = list(diag.titlebar_occluders)
                     entry: dict[str, Any] = {
                         **diag_dict,
                         "attempt": attempt_idx,
@@ -693,7 +726,9 @@ class SafetyRuntime:
                 attempt_records.append(entry)
 
                 if attempt_idx < max_attempts:
-                    backoff_s = max(0.0, float(self.config.foreground_retry_backoff_s))
+                    backoff_s = self._apply_jitter(
+                        max(0.0, float(self.config.foreground_retry_backoff_s))
+                    )
                     if backoff_s > 0.0:
                         try:
                             await self._sleep_nonblocking(
@@ -708,19 +743,18 @@ class SafetyRuntime:
             if interrupted is not None:
                 return interrupted
         finally:
-            if callable(set_win_interrupt):
-                set_win_interrupt(None)
+            if bound_interrupt_check:
+                self.ports.window.set_interrupt_check(None)
 
-        self._last_foreground_failure = {
-            "attempts": attempt_records,
-            "attemptCount": len(attempt_records),
-            "maxAttempts": max_attempts,
-            "hitLayer": latest_hit_layer,
-            "frontmostApp": latest_frontmost_app,
-            "occluders": latest_occluders,
-            "titlebarPointPt": latest_titlebar_point_pt,
-            "titlebarOccluders": latest_titlebar_occluders,
-        }
+        self._last_foreground_failure = _ForegroundFailureContext(
+            attempts=tuple(attempt_records),
+            max_attempts=max_attempts,
+            hit_layer=latest_hit_layer,
+            frontmost_app=latest_frontmost_app,
+            occluders=tuple(latest_occluders),
+            titlebar_point_pt=latest_titlebar_point_pt,
+            titlebar_occluders=tuple(latest_titlebar_occluders),
+        )
         return "window_foreground_failed"
 
     def _describe_yield(self, source: str, stage: str) -> dict[str, Any]:
@@ -1169,19 +1203,14 @@ class SafetyRuntime:
         self.run_status = "error"
         self.yield_metadata = {}
 
-        extra_meta: dict[str, Any] = {}
-        if isinstance(meta, Mapping):
-            for key, value in meta.items():
-                key_str = str(key)
-                if key_str not in ("faultCode", "snapshotPath", "stage"):
-                    extra_meta[key_str] = value
-
-        traj_meta: dict[str, Any] = {
-            **extra_meta,
-            "faultCode": fault_code.value,
-            "snapshotPath": snapshot_path,
-            "stage": stage,
-        }
+        extra_meta = filter_circuit_breaker_extra_meta(meta)
+        traj_meta = merge_circuit_breaker_meta(
+            extra_meta,
+            fault_code=fault_code.value,
+            snapshot_path=snapshot_path,
+            stage=stage,
+            omit_empty=False,
+        )
 
         self._log_trajectory(
             stage=stage,
@@ -1466,9 +1495,10 @@ class SafetyRuntime:
             return "restart", None, "window"
 
         if signal_kind == "window_foreground_failed":
-            failure_meta = dict(self._last_foreground_failure or {})
+            failure_ctx = self._last_foreground_failure
+            failure_meta = failure_ctx.to_meta() if failure_ctx is not None else {}
             front_app = (
-                failure_meta.get("frontmostApp")
+                (failure_ctx.frontmost_app if failure_ctx is not None else None)
                 or self.ports.activity_monitor.get_frontmost_app_name()
             )
             if front_app:

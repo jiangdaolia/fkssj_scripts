@@ -4,7 +4,13 @@ from __future__ import annotations
 
 from typing import Any, Iterable, Literal, Mapping, Protocol
 
-from backend.store.database import StateStore, _UNSET
+from backend.store.database import (
+    CIRCUIT_BREAKER_RESERVED_META_KEYS as CIRCUIT_BREAKER_RESERVED_META_KEYS,
+    StateStore,
+    _UNSET,
+    filter_circuit_breaker_extra_meta as filter_circuit_breaker_extra_meta,
+    merge_circuit_breaker_meta as merge_circuit_breaker_meta,
+)
 
 CapabilityStatus = Literal["mock", "connected", "partial", "unimplemented"]
 

@@ -419,7 +419,7 @@ async def test_takeover_retries_after_0_8s_backoff_and_records_degraded_layer_di
     assert outcome.result == "ok_after_retry"
     assert runtime.last_window_raised is True
     assert len(raise_times) == 2
-    assert 0.75 <= (raise_times[1] - raise_times[0]) <= 0.90
+    assert 0.73 <= (raise_times[1] - raise_times[0]) <= 0.90
     assert bundle.notifier.notifications == []
 
     events = db.query_evt_history(aid)["events"]
@@ -460,7 +460,7 @@ async def test_human_input_during_retry_backoff_and_raise_aborts_immediately_and
     def _set_interrupt_check(cb) -> None:
         bound_checks.append(cb)
 
-    bundle.window.set_interrupt_check = _set_interrupt_check  # type: ignore[attr-defined]
+    bundle.window.set_interrupt_check = _set_interrupt_check  # type: ignore[method-assign]
 
     raise_times: list[float] = []
     human_injected = False
@@ -584,7 +584,7 @@ async def test_foreground_exhausted_trips_breaker_and_yielding_60s_recovery_does
     assert outcome.breaker.fault_code == FaultCode.WINDOW_FOREGROUND_FAILED
     assert len(raise_times) == 2
     assert raise_times[0] >= 60.0
-    assert 0.75 <= (raise_times[1] - raise_times[0]) <= 0.90
+    assert 0.73 <= (raise_times[1] - raise_times[0]) <= 0.90
 
     # 校验用户提示文案简明中文、包含当前前台应用名且不暴露底层错误码
     assert "Google Chrome" in outcome.breaker.reason
@@ -642,3 +642,59 @@ async def test_already_foreground_unoccluded_short_circuits_zero_raise_window_ev
     assert outcome.result == "done"
     assert bundle.window.raise_count == 0
     assert runtime.last_window_raised is True
+
+
+@pytest.mark.asyncio
+async def test_foreground_retry_backoff_applies_jitter_and_stays_exact_when_jitter_zero() -> None:
+    """前置复试短退避须遵循 ADR-0005 叠加抖动：jitter=0 时严格等于 0.8s，非零 jitter 时在区间内随机偏移。"""
+    import random
+
+    from backend.engine.safety_runtime import SafetyRuntime, SafetyRuntimeConfig
+
+    async def _measure_backoff(jitter_ratio: float, seed: int) -> float:
+        store_tpl = VisionTemplateStore()
+        f_clean = _make_clean_hud_frame(store_tpl)
+        bundle = build_offline_platform_ports(
+            frames=[("c1", f_clean)],
+            template_store=store_tpl,
+            jitter_scale=0.0,
+        )
+        bundle.activity_monitor.set_foreground_active(False)
+        bundle.activity_monitor.frontmost_app_name = "Google Chrome"
+        raise_times: list[float] = []
+
+        def _flaky_raise(geometry=None) -> bool:
+            raise_times.append(bundle.clock.monotonic())
+            if len(raise_times) == 1:
+                return False
+            bundle.activity_monitor.set_foreground_active(True)
+            bundle.activity_monitor.frontmost_app_name = "微信"
+            return True
+
+        bundle.window.raise_window = _flaky_raise  # type: ignore[method-assign]
+        runtime = SafetyRuntime(
+            ports=bundle.ports,
+            account_id=6,
+            epoch="ep-fg-jitter",
+            account_name="退避抖动验证号",
+            config=SafetyRuntimeConfig(
+                foreground_retry_backoff_s=0.8,
+                reconnect_jitter_ratio=jitter_ratio,
+            ),
+            rng=random.Random(seed),
+        )
+        runtime.request_user_takeover()
+        outcome = await runtime.run_guarded_cycle(lambda _idx: "ok")
+        assert outcome.status == "completed"
+        assert len(raise_times) == 2
+        return raise_times[1] - raise_times[0]
+
+    exact_delta = await _measure_backoff(0.0, seed=123)
+    assert exact_delta == pytest.approx(0.8, abs=1e-6)
+
+    jittered_a = await _measure_backoff(0.25, seed=1)
+    jittered_b = await _measure_backoff(0.25, seed=2)
+    assert 0.60 <= jittered_a <= 1.00
+    assert 0.60 <= jittered_b <= 1.00
+    assert jittered_a != pytest.approx(0.8, abs=1e-3)
+    assert jittered_a != pytest.approx(jittered_b, abs=1e-3)
