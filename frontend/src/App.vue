@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { Modal } from 'ant-design-vue'
+import { Modal, message } from 'ant-design-vue'
 import zhCN from 'ant-design-vue/es/locale/zh_CN'
 import CatalogOverridesDrawer from './components/CatalogOverridesDrawer.vue'
 import RedeemCodeDrawer from './components/RedeemCodeDrawer.vue'
@@ -8,6 +8,8 @@ import RoleFormModal from './components/RoleFormModal.vue'
 import LogDrawer from './components/logs/LogDrawer.vue'
 import {
   consoleStore,
+  startBackendHealthChecks,
+  stopBackendHealthChecks,
   loadRedeemCodes,
   loadRoles,
   startHomePollingLoop,
@@ -30,6 +32,39 @@ const deleteModalOpen = ref(false)
 const deletingRole = ref<RoleProfile | null>(null)
 const logsDrawerOpen = ref(false)
 const activeLogsRoleId = ref<number | null>(null)
+const DEFAULT_RESTART_COMMAND = './scripts/restart_console.sh'
+
+const staleBackendHealth = computed(() => {
+  const health = consoleStore.backendRuntimeHealth
+  return health?.stale ? health : null
+})
+
+const restartCommand = computed(
+  () => consoleStore.backendRuntimeHealth?.restartCommand || DEFAULT_RESTART_COMMAND
+)
+
+const backendStartedAtText = computed(() => {
+  const startedAtMs = staleBackendHealth.value?.startedAtMs
+  if (typeof startedAtMs !== 'number' || !Number.isFinite(startedAtMs)) {
+    return '--'
+  }
+  return new Date(startedAtMs).toLocaleString('zh-CN', { hour12: false })
+})
+
+async function copyRestartCommand(): Promise<void> {
+  const command = restartCommand.value
+  const clipboard = typeof navigator !== 'undefined' ? navigator.clipboard : undefined
+  if (!clipboard?.writeText) {
+    message.info(`当前环境不支持自动复制，请手动执行：${command}`)
+    return
+  }
+  try {
+    await clipboard.writeText(command)
+    message.success(`已复制重启命令：${command}`)
+  } catch {
+    message.info(`复制失败，请手动复制执行：${command}`)
+  }
+}
 
 const antTheme = {
   token: {
@@ -89,6 +124,7 @@ function handleNavHome() {
 }
 
 onMounted(() => {
+  startBackendHealthChecks()
   void loadRoles()
   void loadRedeemCodes()
   void loadCatalogOverrides()
@@ -96,6 +132,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  stopBackendHealthChecks()
   stopHomePollingLoop()
 })
 </script>
@@ -157,6 +194,22 @@ onBeforeUnmount(() => {
         </div>
       </header>
 
+      <section v-if="staleBackendHealth" class="runtime-warning" role="alert">
+        <div class="runtime-warning-main">
+          <strong>后端进程版本过期，请重启服务</strong>
+          <span class="runtime-warning-meta">
+            PID {{ staleBackendHealth.pid }} · 启动时间 {{ backendStartedAtText }}
+          </span>
+          <span class="runtime-warning-summary">{{ staleBackendHealth.staleSummary }}</span>
+        </div>
+        <div class="runtime-warning-actions">
+          <code class="runtime-warning-command">{{ restartCommand }}</code>
+          <button type="button" class="runtime-warning-copy-btn" @click="copyRestartCommand">
+            复制重启命令
+          </button>
+        </div>
+      </section>
+
       <ConfigCenterView v-if="desiredConfigStore.activeAccountId !== null" />
       <HomeView
         v-else
@@ -184,3 +237,64 @@ onBeforeUnmount(() => {
     />
   </a-config-provider>
 </template>
+
+<style scoped>
+.runtime-warning {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 16px;
+  padding: 12px 20px;
+  color: #7f1d1d;
+  background: #fee2e2;
+  border-bottom: 1px solid #fca5a5;
+}
+
+.runtime-warning-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+}
+
+.runtime-warning-meta {
+  font-size: 13px;
+  color: #991b1b;
+}
+
+.runtime-warning-summary {
+  font-size: 13px;
+}
+
+.runtime-warning-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-left: auto;
+}
+
+.runtime-warning-command {
+  padding: 4px 10px;
+  border: 1px solid #fca5a5;
+  border-radius: 6px;
+  background: #fff5f5;
+  color: #7f1d1d;
+  font-size: 13px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.runtime-warning-copy-btn {
+  padding: 6px 12px;
+  border: 1px solid #b91c1c;
+  border-radius: 6px;
+  color: #7f1d1d;
+  background: #ffffff;
+  cursor: pointer;
+}
+
+.runtime-warning-copy-btn:hover {
+  background: #fef2f2;
+}
+</style>

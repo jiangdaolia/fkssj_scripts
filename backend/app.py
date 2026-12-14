@@ -25,6 +25,7 @@ from backend.routes.runtime_state import (
     router as runtime_state_router,
 )
 from backend.routes.world_map import router as world_map_router
+from backend.runtime_version import RuntimeVersionTracker
 from backend.schema.assets import DEFAULT_ASSETS_DIR, load_static_asset_bundle
 from backend.store.database import StateStore
 
@@ -58,6 +59,11 @@ def create_app(
         enable_mock_background_loop
         if enable_mock_background_loop is not None
         else (clock is None)
+    )
+    runtime_tracker = RuntimeVersionTracker(
+        REPO_ROOT / "backend",
+        resolved_dist_dir,
+        repo_root=REPO_ROOT,
     )
 
     assets = load_static_asset_bundle(resolved_assets_dir)
@@ -132,6 +138,7 @@ def create_app(
     application.state.frontend_dist_dir = resolved_dist_dir
     application.state.world_maps_dir = resolved_db_path.parent / "world-maps"
     application.state.runtime_artifacts_dir = resolved_artifacts_dir
+    application.state.runtime_version_tracker = runtime_tracker
 
     @application.get("/api/health")
     async def get_health() -> dict[str, Any]:
@@ -144,6 +151,7 @@ def create_app(
                 "frontendHosted": index_exists,
                 "database": store.get_database_health(),
                 "assets": assets.health_summary,
+                "runtime": runtime_tracker.evaluate(),
             },
         }
 
