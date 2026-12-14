@@ -92,6 +92,7 @@ class EngineSink:
         module: str = "登录与连接",
         title: str = "触发安全熔断，已保护性停机",
         ts: int | None = None,
+        meta: Mapping[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         return self._store.trip_circuit_breaker(
             account_id,
@@ -103,6 +104,7 @@ class EngineSink:
             module=module,
             title=title,
             ts=ts,
+            meta=meta,
         )
 
     async def push_snapshot(

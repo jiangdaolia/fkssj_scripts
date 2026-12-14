@@ -1577,6 +1577,7 @@ class StateStore:
         module: str = "登录与连接",
         title: str = "触发安全熔断，已保护性停机",
         ts: int | None = None,
+        meta: Mapping[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         """原子安全熔断：单事务复位 is_started=0、置 run_status='error'、完整保留停机前最后快照与模块数据、
         清理活动排产投影并追加携带 errorReason 与 meta.snapshotPath 的 error 级别聚合事件。"""
@@ -1646,13 +1647,18 @@ class StateStore:
                 (account_id,),
             )
 
-            meta: dict[str, Any] = {}
+            event_meta: dict[str, Any] = {}
+            if isinstance(meta, Mapping):
+                for key, value in meta.items():
+                    key_str = str(key)
+                    if key_str not in ("faultCode", "snapshotPath", "stage"):
+                        event_meta[key_str] = value
             if snapshot_path:
-                meta["snapshotPath"] = str(snapshot_path)
+                event_meta["snapshotPath"] = str(snapshot_path)
             if stage:
-                meta["stage"] = str(stage)
+                event_meta["stage"] = str(stage)
             if fault_code:
-                meta["faultCode"] = str(fault_code)
+                event_meta["faultCode"] = str(fault_code)
 
             payload_json = json.dumps(
                 {
@@ -1660,7 +1666,7 @@ class StateStore:
                     "errorReason": clean_reason,
                     "kv": [],
                     "gains": [],
-                    "meta": meta,
+                    "meta": event_meta,
                 },
                 ensure_ascii=False,
             )
