@@ -268,6 +268,7 @@ class EngineSink:
         reduction_profile: Mapping[str, Any] | None = None,
         add_observed_instant_items: Iterable[str] | None = None,
         observed_instant_items: Iterable[str] | None = None,
+        module_states_patch: Mapping[str, Mapping[str, Any] | None] | None = None,
     ) -> dict[str, Any]:
         return self._store.update_real_engine_daily_ledger(
             account_id,
@@ -286,6 +287,41 @@ class EngineSink:
             reduction_profile=reduction_profile,
             add_observed_instant_items=add_observed_instant_items,
             observed_instant_items=observed_instant_items,
+            module_states_patch=module_states_patch,
+        )
+
+    async def get_module_daily_state(
+        self,
+        account_id: int,
+        module_id: str,
+        *,
+        day_key: str | None = None,
+        now_ms: int | None = None,
+    ) -> dict[str, Any]:
+        return self._store.get_module_daily_state(
+            account_id,
+            module_id,
+            day_key=day_key,
+            now_ms=now_ms,
+        )
+
+    async def update_module_daily_state(
+        self,
+        account_id: int,
+        module_id: str,
+        patch: Mapping[str, Any],
+        *,
+        day_key: str | None = None,
+        now_ms: int | None = None,
+        replace: bool = False,
+    ) -> dict[str, Any]:
+        return self._store.update_module_daily_state(
+            account_id,
+            module_id,
+            patch,
+            day_key=day_key,
+            now_ms=now_ms,
+            replace=replace,
         )
 
     async def increment_guild_orders_completed(
@@ -422,4 +458,28 @@ class EngineSink:
             now_ms=now_ms,
             farm_plots_upsert=plots,
             farm_plots_remove=remove_plots,
+        )
+
+    async def get_module_cooldowns(
+        self,
+        account_id: int,
+        module_id: str,
+    ) -> dict[str, int]:
+        return self._store.get_module_cooldowns(account_id, module_id)
+
+    async def update_module_cooldowns(
+        self,
+        account_id: int,
+        module_id: str,
+        patch: Mapping[str, int | None],
+        *,
+        now_ms: int | None = None,
+        replace: bool = False,
+    ) -> dict[str, int]:
+        return self._store.update_module_cooldowns(
+            account_id,
+            module_id,
+            patch,
+            now_ms=now_ms,
+            replace=replace,
         )
