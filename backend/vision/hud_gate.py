@@ -34,6 +34,8 @@ from backend.vision.ports import (
 NPC_DIALOGUE_ROI: tuple[int, int, int, int] = (70, 1180, 825, 1490)
 TUTORIAL_GUIDE_ROI: tuple[int, int, int, int] = (120, 480, 775, 1180)
 MODAL_HEADER_ROI: tuple[int, int, int, int] = (180, 260, 720, 560)
+POSTER_BANNER_ROI: tuple[int, int, int, int] = (150, 260, 860, 580)
+POSTER_LOWER_NOTE_ROI: tuple[int, int, int, int] = (150, 1200, 760, 1420)
 MODAL_FOOTER_ROI: tuple[int, int, int, int] = (180, 1440, 720, 1650)
 CROSS_DAY_CHECKBOX_ROI: tuple[int, int, int, int] = (220, 1550, 660, 1660)
 
@@ -81,6 +83,18 @@ CROSS_DAY_NO_POPUP_KEYWORDS: tuple[str, ...] = (
     "今日不再弹出",
     "不再弹出",
     "今日不再提示",
+)
+
+PROMO_POSTER_KEYWORDS: tuple[str, ...] = (
+    "首充送",
+    "首充礼包",
+    "首充豪礼",
+    "限时礼包",
+    "超值礼包",
+    "特惠礼包",
+    "每日特惠",
+    "累充",
+    "活动海报",
 )
 
 SAFE_CLOSE_X_ANCHOR_NAMES: tuple[str, ...] = (
@@ -418,6 +432,23 @@ class HudGate:
                     (CROSS_DAY_LEFT_DIM_PT[0], CROSS_DAY_LEFT_DIM_PT[1], None),
                 ),
             )
+
+        # P2b: 无 ✕ 且无「今日不再弹出」的首充/限时礼包推广海报 -> 经 OCR 正向识别后仅点击安全边缘暗区关闭
+        poster_banner_text, _ = self._safe_ocr_text(
+            frame, POSTER_BANNER_ROI, roi_name="poster_banner"
+        )
+        poster_lower_text, _ = self._safe_ocr_text(
+            frame, POSTER_LOWER_NOTE_ROI, roi_name="poster_lower_note"
+        )
+        promo_combined = f"{header_text} {poster_banner_text} {poster_lower_text}"
+        for kw in PROMO_POSTER_KEYWORDS:
+            if kw in promo_combined:
+                return (
+                    "P2",
+                    "dismiss_promo_poster_dim_margin",
+                    f"点击安全边缘暗区收起推广/首充海报（命中：{kw}）",
+                    ((CROSS_DAY_LEFT_DIM_PT[0], CROSS_DAY_LEFT_DIM_PT[1], None),),
+                )
 
         # P3a: 左下角红色返回箭头按钮（退出子面板）
         red_match = self._safe_match_anchor(frame, "red_back_btn")

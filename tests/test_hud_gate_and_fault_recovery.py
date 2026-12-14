@@ -235,3 +235,40 @@ def test_hud_gate_trips_immediately_on_forced_tutorial_npc_or_finger_unless_in_g
     res_goget = HudGate(bundle_goget.ports).ensure_clean_hud(in_go_get_context=True)
     assert res_goget.passed is True
     assert res_goget.requires_circuit_breaker is False
+
+
+def test_hud_gate_dismisses_promo_recharge_poster_via_safe_dim_margin_only() -> None:
+    """无 ✕ 且无 今日不再弹出 的首充/限时推广海报须经 OCR 正向识别后仅点击安全边缘暗区关闭，零触碰付费区。"""
+    from backend.vision.hud_gate import CROSS_DAY_LEFT_DIM_PT, HudGate
+
+    store = VisionTemplateStore()
+    f_promo = _make_blank_frame((70, 80, 100))
+    f_clean = _make_clean_hud_frame(store)
+
+    bundle = build_offline_platform_ports(
+        frames=[("f_promo", f_promo), ("f_clean", f_clean)],
+        template_store=store,
+        jitter_scale=0.0,
+    )
+    bundle.ocr.register(
+        "f_promo",
+        "poster_banner",
+        [OcrLine("首充送传说英雄", 0.98)],
+    )
+    bundle.ocr.register(
+        "f_promo",
+        "poster_lower_note",
+        [OcrLine("首充礼包仅限当前页面购买", 0.97)],
+    )
+
+    res = HudGate(bundle.ports).ensure_clean_hud()
+    assert res.passed is True
+    assert res.requires_circuit_breaker is False
+    assert res.steps_taken == 1
+    assert res.actions[0].priority == "P2"
+    assert res.actions[0].action == "dismiss_promo_poster_dim_margin"
+    assert len(bundle.raw_input.clicks) == 1
+    click = bundle.raw_input.clicks[0]
+    assert (click.x, click.y) == CROSS_DAY_LEFT_DIM_PT
+    bundle.raw_input.assert_no_forbidden_clicks(store.calibration)
+
