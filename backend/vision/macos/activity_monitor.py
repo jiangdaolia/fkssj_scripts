@@ -44,7 +44,7 @@ class MacOSHumanActivityMonitor:
         self._last_human_input_s: float = -math.inf
         self._script_window_until_s: float = -math.inf
         self._latest_event: ActivityEvent | None = None
-        self._last_foreground_active: bool = True
+        self._last_foreground_active: bool = False
 
         self._thread: threading.Thread | None = None
         self._run_loop: Any = None
@@ -247,9 +247,17 @@ class MacOSHumanActivityMonitor:
             if self._latest_event is not None and self._latest_event.kind == "emergency_stop":
                 self._latest_event = None
 
+    def get_frontmost_app_name(self) -> str | None:
+        try:
+            workspace = self._fw("AppKit").NSWorkspace.sharedWorkspace()
+            app = workspace.frontmostApplication()
+            return (str(app.localizedName() or "") or None) if app is not None else None
+        except Exception:
+            return None
+
     def is_foreground_active(self) -> bool:
         geom = self._window_locator()
-        if geom is None:
+        if geom is None or geom.z_occluded_by:
             return False
         appkit = self._fw("AppKit")
         workspace = appkit.NSWorkspace.sharedWorkspace()
@@ -260,7 +268,7 @@ class MacOSHumanActivityMonitor:
         if front_pid == geom.pid:
             return True
         front_name = str(front_app.localizedName() or "")
-        return any(tok in front_name for tok in self._target_owners) and not geom.z_occluded_by
+        return any(tok in front_name for tok in self._target_owners)
 
     def is_screen_locked(self) -> bool:
         q = self._fw("Quartz")

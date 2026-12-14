@@ -154,6 +154,7 @@ class FrameSequenceWindowSession:
         geometry: WindowGeometry | None = None,
         repeat_last: bool = True,
         window_present: bool = True,
+        on_raise: Callable[[], None] | None = None,
     ) -> None:
         self._clock = clock
         self._geometry = geometry if geometry is not None else default_test_window_geometry()
@@ -163,6 +164,7 @@ class FrameSequenceWindowSession:
         self._cursor: int = 0
         self._streaming: bool = False
         self.stream_fps: float = 6.0
+        self._on_raise = on_raise
         self.raise_count: int = 0
         self.stream_start_count: int = 0
         self.stream_stop_count: int = 0
@@ -211,6 +213,8 @@ class FrameSequenceWindowSession:
         if not self.window_present:
             return False
         self.raise_count += 1
+        if self._on_raise is not None:
+            self._on_raise()
         return True
 
     def _pop_next_frame(self) -> CapturedFrame | None:
@@ -488,6 +492,7 @@ class FakeHumanActivityMonitor:
         self.started: bool = False
         self._emergency_stopped: bool = False
         self._foreground_active: bool = True
+        self.frontmost_app_name: str | None = None
         self._screen_locked: bool = False
         self._window_present: bool = True
         self._pending_interrupt: ActivityEvent | None = None
@@ -550,8 +555,8 @@ class FakeHumanActivityMonitor:
             )
 
     def clear_interrupts(self) -> None:
-        self._pending_interrupt = None
-        self._emergency_stopped = False
+        if self._pending_interrupt is not None and self._pending_interrupt.kind != "emergency_stop":
+            self._pending_interrupt = None
 
     def reset_emergency_stop(self) -> None:
         self._emergency_stopped = False
@@ -563,6 +568,9 @@ class FakeHumanActivityMonitor:
 
     def is_emergency_stopped(self) -> bool:
         return self._emergency_stopped
+
+    def get_frontmost_app_name(self) -> str | None:
+        return self.frontmost_app_name
 
     def is_foreground_active(self) -> bool:
         return self._foreground_active
@@ -664,8 +672,11 @@ def build_offline_platform_ports(
     """装配一套零 PyObjC、零真机、100% 确定性的离线 PlatformPorts 测试套件。"""
     store = template_store if template_store is not None else VisionTemplateStore()
     clock = VirtualClock(start_monotonic_s=start_monotonic_s, start_wall_ms=start_wall_ms)
-    window = FrameSequenceWindowSession(frames, clock=clock, repeat_last=repeat_last)
     activity_monitor = FakeHumanActivityMonitor(clock=clock)
+    window = FrameSequenceWindowSession(
+        frames, clock=clock, repeat_last=repeat_last,
+        on_raise=lambda: activity_monitor.set_foreground_active(True),
+    )
     raw_input = RecordingInputDriver(clock=clock)
     humanized_input = HumanizedInputDriver(
         inner=raw_input,

@@ -128,6 +128,13 @@ class SafetyRuntimeConfig:
     post_reconnect_settle_s: float = 0.50
     poll_slice_s: float = 0.05
     wait_poll_step_s: float = 0.25
+    yield_background_idle_s: float | None = None
+
+    @property
+    def background_idle_threshold_s(self) -> float:
+        if self.yield_background_idle_s is not None:
+            return self.yield_background_idle_s
+        return self.background_idle_resume_s
 
 
 @dataclass(frozen=True)
@@ -184,6 +191,7 @@ class SafetyRuntime:
         rng: random.Random | None = None,
         on_substate_change: Callable[[str], Awaitable[None] | None] | None = None,
         stop_cycle_check: Callable[[], bool] | None = None,
+        startup_buffer_pending: Callable[[], Awaitable[bool]] | None = None,
     ) -> None:
         self.ports = ports
         self.account_id = int(account_id)
@@ -196,6 +204,7 @@ class SafetyRuntime:
         self.rng = random.Random(42) if rng is None else rng
         self._on_substate_change = on_substate_change
         self._stop_cycle_check = stop_cycle_check
+        self._startup_buffer_pending = startup_buffer_pending
 
         self.degradation = EpochDegradationRegistry(self.epoch)
         self.run_status: str = "running"
@@ -203,7 +212,9 @@ class SafetyRuntime:
         self._stopped: bool = False
         self._requires_clean_hud_restart: bool = False
         self._acknowledged_event_ts: float = -math.inf
-        self._last_observed_foreground: bool = True
+        self._last_observed_foreground: bool = False
+        self._user_takeover_pending = False
+        self.yield_metadata: dict[str, Any] = {}
 
         self.disconnect_attempts: int = 0
         self.kickoff_attempts: int = 0
@@ -235,6 +246,7 @@ class SafetyRuntime:
     def request_stop(self) -> None:
         """请求立即停止当前会话的阻塞等待与值守巡检。"""
         self._stopped = True
+        self.yield_metadata = {}
 
     def _is_virtual_clock(self) -> bool:
         return bool(getattr(self.ports.clock, "is_virtual", False))
@@ -317,9 +329,10 @@ class SafetyRuntime:
 
     def _is_window_minimized(self) -> bool:
         geom = self.ports.window.locate_window()
-        if geom is None:
-            return False
-        return geom.w_pt <= 0.0 or geom.h_pt <= 0.0
+        if geom is not None:
+            return geom.w_pt <= 0.0 or geom.h_pt <= 0.0
+        is_minimized = getattr(self.ports.window, "is_window_minimized", None)
+        return bool(is_minimized and is_minimized())
 
     # ------------------------------------------------------------------
     # Bidirectional Pause / Resume & Interrupt Detection
@@ -336,6 +349,8 @@ class SafetyRuntime:
         if self._paused:
             return
         self._paused = True
+        self._user_takeover_pending = False
+        self.yield_metadata = {}
         self.run_status = "paused"
         self._requires_clean_hud_restart = True
         if self.ports.window.is_streaming():
@@ -360,9 +375,9 @@ class SafetyRuntime:
         """解除手动暂停，标记恢复后必须重走干净 HUD 门禁重开新轮。"""
         if not self._paused:
             return
+        self.request_user_takeover()
         self._paused = False
         self._requires_clean_hud_restart = True
-        self._acknowledge_non_emergency_interrupt()
         self.ports.overlay_bar.update(
             OverlayState(
                 status="running",
@@ -379,6 +394,12 @@ class SafetyRuntime:
             meta={"source": source},
         )
 
+    def request_user_takeover(self) -> None:
+        self._user_takeover_pending = True
+
+    def cancel_user_takeover(self) -> None:
+        self._user_takeover_pending = False
+
     def _acknowledge_non_emergency_interrupt(self) -> None:
         monitor = self.ports.activity_monitor
         if monitor.is_emergency_stopped():
@@ -391,8 +412,7 @@ class SafetyRuntime:
                 clear_fn()
         self._last_observed_foreground = monitor.is_foreground_active()
 
-    def check_interrupt(self) -> str | None:
-        """统一零干扰中断信号检查（供原子步骤边界、50~100ms 等待切片与拖拽过程调用）。"""
+    def _check_interrupt(self, *, executing: bool) -> str | None:
         if self._stopped:
             return "stopped"
         monitor = self.ports.activity_monitor
@@ -416,6 +436,12 @@ class SafetyRuntime:
         if (not monitor.is_window_present()) or (self.ports.window.locate_window() is None):
             return "window_closed"
 
+        if not executing:
+            return None
+
+        if self._user_takeover_pending:
+            return "takeover_pending"
+
         if ev is not None and ev.timestamp_s > self._acknowledged_event_ts:
             if ev.kind in ("human_input", "foreground_lost"):
                 return ev.kind
@@ -428,6 +454,78 @@ class SafetyRuntime:
             self._last_observed_foreground = True
 
         return None
+
+    def check_interrupt(self) -> str | None:
+        """检查巡检原子步骤与等待切片的中断。"""
+        return self._check_interrupt(executing=True)
+
+    async def _prepare_takeover(self) -> str | None:
+        """在 HUD 门禁前确认本轮接管授权。"""
+        monitor = self.ports.activity_monitor
+        clock = self.ports.clock
+        while True:
+            pending = self._check_interrupt(executing=False)
+            if pending is not None:
+                return pending
+            if self._stop_cycle_check is not None and self._stop_cycle_check():
+                return "stopped"
+            if self._startup_buffer_pending is None or not await self._startup_buffer_pending():
+                break
+            await self._sleep_nonblocking(self.config.poll_slice_s, interrupt_check=None)
+
+        user_initiated = self._user_takeover_pending
+        self._user_takeover_pending = False
+        fg_active = monitor.is_foreground_active()
+        self.last_window_raised = False
+        if not user_initiated and fg_active:
+            event = monitor.poll_interrupt()
+            if event is not None and event.kind == "human_input" and event.timestamp_s > self._acknowledged_event_ts:
+                return "human_input"
+            self._acknowledge_non_emergency_interrupt()
+        else:
+            geom = await self._run_sync(self.ports.window.locate_window)
+            pending = self._check_interrupt(executing=False)
+            if pending is not None:
+                return pending
+            if self._stop_cycle_check is not None and self._stop_cycle_check():
+                return "stopped"
+            if geom is None:
+                return "window_closed"
+            raise_started_s = clock.monotonic()
+            idle_s = monitor.seconds_since_last_human_input(raise_started_s)
+            if user_initiated and idle_s < 3.0:
+                return "startup_human_active"
+            if not user_initiated and idle_s < self.config.background_idle_threshold_s:
+                return "wake_background_not_idle"
+            self._acknowledge_non_emergency_interrupt()
+            self.last_window_raised = bool(
+                await self._run_sync(self.ports.window.raise_window, geom)
+            )
+            pending = self._check_interrupt(executing=False)
+            if pending is not None:
+                return pending
+            event = monitor.poll_interrupt()
+            if event is not None and event.kind == "human_input" and event.timestamp_s >= raise_started_s:
+                return "human_input"
+            if not monitor.is_foreground_active():
+                return "raise_window_failed"
+        self._last_observed_foreground = True
+        return self.check_interrupt()
+
+    def _describe_yield(self, source: str, stage: str) -> dict[str, Any]:
+        reason = {
+            "human_input": "检测到键鼠活动",
+            "foreground_lost": "窗口失焦",
+            "startup_human_active": "启动缓冲结束时本机键鼠活跃",
+            "wake_background_not_idle": f"唤醒时游戏在后台且未静默满 {self.config.background_idle_threshold_s:g}s",
+            "raise_window_failed": "自动前置游戏窗口失败",
+        }[source]
+        app = None
+        if source in ("foreground_lost", "raise_window_failed", "wake_background_not_idle"):
+            app = self.ports.activity_monitor.get_frontmost_app_name()
+        if app and source in ("foreground_lost", "raise_window_failed"):
+            reason = f"{reason}（{app}）"
+        return {"yieldSource": source, "yieldReason": reason, "yieldForegroundApp": app, "stage": stage}
 
     def _log_trajectory(
         self,
@@ -454,6 +552,8 @@ class SafetyRuntime:
         """若挂载了 EngineSink 且状态仓已有角色快照，保留模块数据同步刷新运行子态。"""
         prev_status = self.run_status
         self.run_status = run_status
+        if run_status != "yielding":
+            self.yield_metadata = {}
         if self._on_substate_change is not None:
             if prev_status == run_status:
                 return
@@ -471,6 +571,7 @@ class SafetyRuntime:
             epoch=self.epoch,
             online=True,
             run_status=run_status,
+            runtime_metadata=self.yield_metadata,
             role_card=snap.get("roleCard") or {},
             role_entities=snap.get("roleEntities"),
             modules=snap.get("modules") or {},
@@ -520,11 +621,15 @@ class SafetyRuntime:
         self._acknowledge_non_emergency_interrupt()
         return True
 
-    async def wait_while_yielding(self) -> Literal["resumed", "paused", "emergency_stop", "stopped"]:
+    async def wait_while_yielding(
+        self, *, source: str = "human_input", stage: str = "human_yield"
+    ) -> Literal["resumed", "paused", "emergency_stop", "stopped", "window_closed"]:
         """进入无限静默人工退让（绝不反抢焦点）：后台空闲 60s 或游戏前台空闲 15s 后自动恢复。"""
         if self.ports.window.is_streaming():
             self.ports.window.stop_stream()
         self._requires_clean_hud_restart = True
+        metadata = self._describe_yield(source, stage)
+        self.yield_metadata = metadata
         await self._publish_substate_if_connected("yielding")
         self.ports.overlay_bar.update(
             OverlayState(
@@ -535,10 +640,11 @@ class SafetyRuntime:
             )
         )
         self._log_trajectory(
-            stage="human_yield",
+            stage=stage,
             action="enter_yielding",
             outcome="yielding",
-            detail="检测到非脚本键鼠活动或前台失焦，原地零额外点击进入静默人工退让",
+            detail=metadata["yieldReason"],
+            meta=metadata,
         )
 
         monitor = self.ports.activity_monitor
@@ -560,15 +666,24 @@ class SafetyRuntime:
                 self._paused = True
                 return "paused"
 
+            if self._stop_cycle_check is not None and self._stop_cycle_check():
+                self.yield_metadata = {}
+                return "stopped"
+            if self._user_takeover_pending:
+                return "resumed"
+            blocked = monitor.is_screen_locked() or self._is_window_minimized()
+            if not blocked and not monitor.is_window_present():
+                return "window_closed"
+
             now_s = clock.monotonic()
             fg_active = monitor.is_foreground_active()
-            if fg_active:
+            if fg_active and not blocked:
                 if foreground_since_s is None:
                     foreground_since_s = now_s
             else:
                 foreground_since_s = None
 
-            if not monitor.is_screen_locked() and monitor.is_window_present():
+            if not blocked:
                 raw_idle_s = monitor.seconds_since_last_human_input(now_s)
                 if fg_active:
                     anchor_s = max(yield_entered_s, foreground_since_s or yield_entered_s)
@@ -582,9 +697,9 @@ class SafetyRuntime:
                             detail=f"用户切回游戏前台且静默空闲 {effective_idle_s:.1f}s，准备重走干净 HUD 门禁",
                         )
                         return "resumed"
-                else:
+                elif source != "raise_window_failed":
                     effective_idle_s = min(raw_idle_s, max(0.0, now_s - yield_entered_s))
-                    if effective_idle_s >= self.config.background_idle_resume_s:
+                    if effective_idle_s >= self.config.background_idle_threshold_s:
                         self._acknowledge_non_emergency_interrupt()
                         self._log_trajectory(
                             stage="human_yield",
@@ -840,6 +955,7 @@ class SafetyRuntime:
             frame_bgr=frame_bgr,
         )
         self.run_status = "error"
+        self.yield_metadata = {}
 
         self._log_trajectory(
             stage=stage,
@@ -1075,6 +1191,8 @@ class SafetyRuntime:
             return "circuit_breaker", breaker, "emergency"
 
         if signal_kind == "manual_pause":
+            if self._user_takeover_pending and not self._paused:
+                return "restart", None, "pause"
             resumed = await self.wait_while_paused()
             if self._stopped:
                 return "stopped", None, "stopped"
@@ -1116,8 +1234,11 @@ class SafetyRuntime:
                 return await self._handle_interrupt_signal("manual_pause", stage=stage)
             return "restart", None, "window"
 
-        if signal_kind in ("human_input", "foreground_lost"):
-            outcome = await self.wait_while_yielding()
+        if signal_kind in (
+            "human_input", "foreground_lost", "startup_human_active",
+            "wake_background_not_idle", "raise_window_failed",
+        ):
+            outcome = await self.wait_while_yielding(source=signal_kind, stage=stage)
             if outcome == "stopped":
                 return "stopped", None, "stopped"
             if outcome == "emergency_stop":
@@ -1130,6 +1251,9 @@ class SafetyRuntime:
                 return "circuit_breaker", breaker, "emergency"
             if outcome == "paused":
                 return await self._handle_interrupt_signal("manual_pause", stage=stage)
+            await self._publish_substate_if_connected("running")
+            if outcome == "window_closed":
+                return await self._handle_interrupt_signal("window_closed", stage=stage)
             return "restart", None, "yield"
 
         return "restart", None, "other"
@@ -1150,7 +1274,7 @@ class SafetyRuntime:
 
         for _ in range(max_restarts + 1):
             # 1. 进入本轮前先检查是否已有待处理中断（急停 / 暂停 / 锁屏 / 窗口消失 / 人工退让）
-            pending = self.check_interrupt()
+            pending = await self._prepare_takeover()
             if pending is not None:
                 action, breaker, counter_kind = await self._handle_interrupt_signal(
                     pending, stage="pre_cycle"
@@ -1190,12 +1314,8 @@ class SafetyRuntime:
                     reconnect_count=reconnect_count,
                 )
 
-            # 2. 进入新巡检周期时，先置顶游戏窗口，再执行连通性与干净 HUD 门禁（冷却/休息期不进入本循环，零抢焦）
+            # 2. 已获得接管授权，检查连通性并执行干净 HUD 门禁。
             try:
-                geom = await self._run_sync(self.ports.window.locate_window)
-                self.last_window_raised = bool(
-                    await self._run_sync(self.ports.window.raise_window, geom)
-                )
                 hud_gate_runs += 1
                 passed, breaker = await self.resolve_connectivity_and_hud(
                     desired_config=desired_config, stage="hud_gate"

@@ -120,6 +120,7 @@ class EngineSink:
         chat_state: dict[str, Any] | None = None,
         updated_at: int | None = None,
         revision_delta: int = 1,
+        runtime_metadata: dict[str, Any] | None = None,
     ) -> int:
         return self._store.upsert_runtime_snapshot(
             account_id,
@@ -134,6 +135,7 @@ class EngineSink:
             chat_state=chat_state or {},
             updated_at=updated_at,
             revision_delta=revision_delta,
+            runtime_metadata=runtime_metadata,
         )
 
     async def push_chat_delta(

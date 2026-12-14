@@ -1,4 +1,5 @@
 import type { CapabilityStatus, EngineType } from '../types/console'
+import { formatHumanYieldStatus } from './roleProfileDomain'
 import type {
   CardPreferences,
   ChatChannel,
@@ -389,10 +390,18 @@ export function applyEvtStateUpdate(
     payload.capabilities && Object.keys(payload.capabilities).length > 0
       ? { ...payload.capabilities }
       : baseState.capabilities
+  const runtimeFields = {
+    startupReadyAtMs: payload.startupReadyAtMs,
+    serverNowMs: payload.serverNowMs,
+    yieldReason: payload.yieldReason,
+    yieldSource: payload.yieldSource,
+    yieldForegroundApp: payload.yieldForegroundApp,
+  }
 
   if (payload.unchanged && !epochChanged) {
     return {
       ...baseState,
+      ...runtimeFields,
       epoch: payload.epoch || baseState.epoch,
       revision: typeof payload.revision === 'number' ? payload.revision : baseState.revision,
       online: payload.online === true,
@@ -424,6 +433,7 @@ export function applyEvtStateUpdate(
   const nextChat = chatRaw ? applyChatDelta(baseState.chat, chatRaw) : baseState.chat
 
   return {
+    ...runtimeFields,
     epoch: payload.epoch || baseState.epoch,
     revision: typeof payload.revision === 'number' ? payload.revision : baseState.revision,
     online: payload.online === true,
@@ -758,6 +768,7 @@ export function formatCountdownOrFrozen(input: CountdownFormatInput): FormattedC
 
 export type OfflineBannerKind =
   | 'none'
+  | 'starting'
   | 'offline'
   | 'error'
   | 'resting'
@@ -778,6 +789,8 @@ export function deriveOfflineBannerState(params: {
   online: boolean
   runStatus: string
   updatedAt: number
+  startupSeconds?: number | null
+  yieldReason?: string | null
 }): OfflineBannerState {
   const timeText =
     params.updatedAt > 0
@@ -790,6 +803,15 @@ export function deriveOfflineBannerState(params: {
       kind: 'error',
       title: `安全熔断已停机 · 「${params.nickname}」检测到不可自动恢复异常`,
       description: `已自动复位托管开关并完整保留停机前最后一份运行快照（快照时刻：${timeText}）。请查看右侧异常事件及脱敏现场截图，排查后再手动重新启动。`,
+    }
+  }
+
+  if (params.startupSeconds != null) {
+    return {
+      visible: true,
+      kind: 'starting',
+      title: `启动缓冲中 (${params.startupSeconds}s)`,
+      description: '可暂停或停止本次启动。',
     }
   }
 
@@ -820,7 +842,9 @@ export function deriveOfflineBannerState(params: {
     return {
       visible: true,
       kind: 'yielding',
-      title: `人工退让中 · 「${params.nickname}」检测到本机键鼠活动或切离前台`,
+      title: params.yieldReason?.trim()
+        ? formatHumanYieldStatus(params.yieldReason)
+        : `人工退让中 · 「${params.nickname}」检测到本机键鼠活动或切离前台`,
       description: `执行引擎已静默让出操作权且绝不反抢焦点（最近同步：${timeText}），本机空闲后将自动恢复巡检。`,
     }
   }
@@ -855,12 +879,17 @@ export function deriveCardStatusTag(params: {
   isStaticUnimplemented: boolean
   online: boolean
   runStatus: string
+  startupSeconds?: number | null
+  yieldReason?: string | null
 }): { label: string; color: string } {
   if (params.isStaticUnimplemented) {
     return { label: '尚未实现', color: 'default' }
   }
   if (params.runStatus === 'error') {
     return { label: '安全熔断', color: 'error' }
+  }
+  if (params.startupSeconds != null) {
+    return { label: `启动缓冲中 (${params.startupSeconds}s)`, color: 'processing' }
   }
   if (!params.online) {
     return { label: '离线冻结', color: 'warning' }
@@ -869,7 +898,10 @@ export function deriveCardStatusTag(params: {
     case 'paused':
       return { label: '手动暂停', color: 'orange' }
     case 'yielding':
-      return { label: '人工退让', color: 'purple' }
+      return {
+        label: params.yieldReason?.trim() ? formatHumanYieldStatus(params.yieldReason) : '人工退让',
+        color: 'purple',
+      }
     case 'cooling':
       return { label: '轮间冷却', color: 'cyan' }
     case 'resting':

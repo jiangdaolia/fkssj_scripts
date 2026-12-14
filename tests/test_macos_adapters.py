@@ -256,7 +256,7 @@ def test_macos_window_session_axraise_single_capture_and_stream_lifecycle() -> N
         AXUIElementCopyAttributeValue=lambda elem, attr, _unused: (
             (0, [chat_win, game_win])
             if attr == "AXWindows"
-            else (0, elem.title) if attr == "AXTitle" else (-1, None)
+            else (0, elem.title) if attr == "AXTitle" else (0, True) if attr == "AXMinimized" else (-1, None)
         ),
         AXUIElementPerformAction=lambda elem, action: (
             ax_actions.append((elem.title, action)) or 0
@@ -416,6 +416,14 @@ def test_macos_window_session_axraise_single_capture_and_stream_lifecycle() -> N
 
     geom = session.locate_window()
     assert geom is not None and geom.window_id == 777
+
+    window_list = fake_quartz.CGWindowListCopyWindowInfo
+    fake_quartz.CGWindowListCopyWindowInfo = lambda options, wid: (
+        [] if options & fake_quartz.kCGWindowListOptionOnScreenOnly else window_list(options, wid)
+    )
+    assert session.locate_window() is None
+    assert session.is_window_minimized()
+    fake_quartz.CGWindowListCopyWindowInfo = window_list
 
     assert session.raise_window(geom) is True
     assert activated_pids == [4321]
@@ -676,6 +684,13 @@ def test_macos_human_activity_monitor_dedups_script_input_and_handles_estop_lock
         frameworks={"Quartz": fake_q, "AppKit": fake_appkit},
     )
     assert isinstance(monitor, HumanActivityMonitor)
+    state["front_pid"] = 9999
+    assert monitor.get_frontmost_app_name() == "Safari"
+    assert monitor.poll_interrupt() is None
+    state["front_pid"] = 4242
+    geom.z_occluded_by = ["WeChat:微信"]
+    assert not monitor.is_foreground_active()
+    geom.z_occluded_by = []
 
     # 1. 带 SCRIPT_EVENT_USER_DATA_TAG 的事件严禁自触发人工退让
     script_mouse = {fake_q.kCGEventSourceUserData: SCRIPT_EVENT_USER_DATA_TAG}

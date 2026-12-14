@@ -93,6 +93,7 @@ CREATE TABLE IF NOT EXISTS runtime_snapshots (
     role_entities_json TEXT,
     modules_json TEXT NOT NULL,
     chat_state_json TEXT NOT NULL,
+    runtime_metadata_json TEXT,
     updated_at INTEGER NOT NULL
 );
 
@@ -252,6 +253,12 @@ class StateStore:
                         f"ALTER TABLE game_accounts ADD COLUMN {col_name} {col_ddl};"
                     )
 
+            snapshot_cols = {
+                str(row["name"]) for row in conn.execute("PRAGMA table_info(runtime_snapshots);")
+            }
+            if "runtime_metadata_json" not in snapshot_cols:
+                conn.execute("ALTER TABLE runtime_snapshots ADD COLUMN runtime_metadata_json TEXT;")
+
             rc_cols = {
                 str(r["name"])
                 for r in conn.execute("PRAGMA table_info(redeem_codes);").fetchall()
@@ -386,6 +393,16 @@ class StateStore:
 
         return False, "offline", "offline"
 
+    def _runtime_metadata(self, raw: str | None, status: str) -> dict[str, Any]:
+        metadata = json.loads(raw) if raw else {}
+        return {
+            "startupReadyAtMs": metadata.get("startupReadyAtMs") if status == "running" else None,
+            "serverNowMs": self._now_ms(),
+            "yieldReason": metadata.get("yieldReason") if status == "yielding" else None,
+            "yieldSource": metadata.get("yieldSource") if status == "yielding" else None,
+            "yieldForegroundApp": metadata.get("yieldForegroundApp") if status == "yielding" else None,
+        }
+
     def _serialize_account_row(self, row: sqlite3.Row) -> dict[str, Any]:
         account_id = int(row["id"])
         account_code = str(row["account_code"] or f"local_{account_id:02d}")
@@ -445,6 +462,7 @@ class StateStore:
             "isStarted": is_started,
             "is_started": is_started,
             "runStatus": run_status,
+            **self._runtime_metadata(row["snap_runtime_metadata_json"], run_status),
             "syncing": sync_state in ("starting", "stopping"),
             "isOnline": is_online,
             "epoch": active_epoch,
@@ -466,6 +484,7 @@ class StateStore:
                 a.*,
                 s.epoch AS snap_epoch,
                 s.run_status AS snap_run_status,
+                s.runtime_metadata_json AS snap_runtime_metadata_json,
                 s.online AS snap_online,
                 s.role_card_json AS snap_role_card_json
             FROM game_accounts a
@@ -482,6 +501,7 @@ class StateStore:
                 a.*,
                 s.epoch AS snap_epoch,
                 s.run_status AS snap_run_status,
+                s.runtime_metadata_json AS snap_runtime_metadata_json,
                 s.online AS snap_online,
                 s.role_card_json AS snap_role_card_json
             FROM game_accounts a
@@ -849,6 +869,7 @@ class StateStore:
                 s.revision AS snap_revision,
                 s.online AS snap_online,
                 s.run_status AS snap_run_status,
+                s.runtime_metadata_json AS snap_runtime_metadata_json,
                 s.role_card_json AS snap_role_card_json,
                 s.role_entities_json AS snap_role_entities_json,
                 s.updated_at AS snap_updated_at
@@ -901,6 +922,7 @@ class StateStore:
                     "status": outer_status,
                     "runtime": {
                         "status": runtime_status,
+                        **self._runtime_metadata(row["snap_runtime_metadata_json"], runtime_status),
                         "syncing": sync_state in ("starting", "stopping"),
                         "epoch": resolved_epoch,
                         "revision": int(row["snap_revision"]) if row["snap_revision"] is not None else 0,
@@ -1105,7 +1127,7 @@ class StateStore:
             conn.execute(
                 """
                 UPDATE runtime_snapshots
-                SET online = 0, run_status = 'starting'
+                SET online = 0, run_status = 'starting', runtime_metadata_json = NULL
                 WHERE account_id = ?;
                 """,
                 (account_id,),
@@ -1140,7 +1162,7 @@ class StateStore:
             conn.execute(
                 """
                 UPDATE runtime_snapshots
-                SET online = 0, run_status = 'stopping'
+                SET online = 0, run_status = 'stopping', runtime_metadata_json = NULL
                 WHERE account_id = ?;
                 """,
                 (account_id,),
@@ -1167,7 +1189,7 @@ class StateStore:
             conn.execute(
                 """
                 UPDATE runtime_snapshots
-                SET online = 0, run_status = 'stopped'
+                SET online = 0, run_status = 'stopped', runtime_metadata_json = NULL
                 WHERE account_id = ? AND run_status = 'stopping';
                 """,
                 (account_id,),
@@ -1217,7 +1239,7 @@ class StateStore:
                 conn.execute(
                     """
                     UPDATE runtime_snapshots
-                    SET online = 0, run_status = 'error', revision = ?, updated_at = ?
+                    SET online = 0, run_status = 'error', runtime_metadata_json = NULL, revision = ?, updated_at = ?
                     WHERE account_id = ?;
                     """,
                     (next_rev, now_ms, account_id),
@@ -1267,7 +1289,7 @@ class StateStore:
                 conn.execute(
                     """
                     UPDATE runtime_snapshots
-                    SET online = 0, run_status = 'starting'
+                    SET online = 0, run_status = 'starting', runtime_metadata_json = NULL
                     WHERE account_id = ?;
                     """,
                     (account_id,),
@@ -1284,7 +1306,7 @@ class StateStore:
                 conn.execute(
                     """
                     UPDATE runtime_snapshots
-                    SET online = 0, run_status = 'stopped'
+                    SET online = 0, run_status = 'stopped', runtime_metadata_json = NULL
                     WHERE account_id = ?;
                     """,
                     (account_id,),
@@ -1319,6 +1341,7 @@ class StateStore:
         chat_state: dict[str, Any],
         updated_at: int | None = None,
         revision_delta: int = 1,
+        runtime_metadata: dict[str, Any] | None = None,
     ) -> int:
         ts_ms = updated_at if updated_at is not None else self._now_ms()
         step_delta = max(1, int(revision_delta))
@@ -1341,8 +1364,8 @@ class StateStore:
                 """
                 INSERT INTO runtime_snapshots (
                     account_id, epoch, revision, online, limited, stale, run_status,
-                    role_card_json, role_entities_json, modules_json, chat_state_json, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    role_card_json, role_entities_json, modules_json, chat_state_json, runtime_metadata_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(account_id) DO UPDATE SET
                     epoch = excluded.epoch,
                     revision = excluded.revision,
@@ -1354,6 +1377,7 @@ class StateStore:
                     role_entities_json = excluded.role_entities_json,
                     modules_json = excluded.modules_json,
                     chat_state_json = excluded.chat_state_json,
+                    runtime_metadata_json = excluded.runtime_metadata_json,
                     updated_at = excluded.updated_at;
                 """,
                 (
@@ -1370,6 +1394,7 @@ class StateStore:
                     else None,
                     json.dumps(modules, ensure_ascii=False),
                     json.dumps(chat_state, ensure_ascii=False),
+                    json.dumps(runtime_metadata, ensure_ascii=False) if runtime_metadata else None,
                     ts_ms,
                 ),
             )
@@ -1396,6 +1421,7 @@ class StateStore:
                 "limited": False,
                 "stale": False,
                 "runStatus": "stopped",
+                **self._runtime_metadata(None, "stopped"),
                 "roleCard": self._default_role_card(str(acc["server_name"])),
                 "roleEntities": None,
                 "modules": {},
@@ -1410,6 +1436,7 @@ class StateStore:
             "limited": bool(row["limited"]),
             "stale": bool(row["stale"]),
             "runStatus": str(row["run_status"]),
+            **self._runtime_metadata(row["runtime_metadata_json"], str(row["run_status"])),
             "roleCard": json.loads(row["role_card_json"]),
             "roleEntities": (
                 json.loads(row["role_entities_json"]) if row["role_entities_json"] else None
@@ -1506,6 +1533,7 @@ class StateStore:
                     role_entities_json = NULL,
                     modules_json = '{}',
                     chat_state_json = '{}',
+                    runtime_metadata_json = NULL,
                     updated_at = excluded.updated_at;
                 """,
                 (account_id, new_epoch, next_rev, run_st, role_card_json, now_ms),
@@ -1526,7 +1554,7 @@ class StateStore:
             conn.execute(
                 """
                 UPDATE runtime_snapshots
-                SET online = 0, run_status = 'stopped', revision = ?
+                SET online = 0, run_status = 'stopped', runtime_metadata_json = NULL, revision = ?
                 WHERE account_id = ?;
                 """,
                 (next_rev, account_id),
@@ -1607,7 +1635,7 @@ class StateStore:
                 conn.execute(
                     """
                     UPDATE runtime_snapshots
-                    SET online = 0, run_status = 'error', revision = ?
+                    SET online = 0, run_status = 'error', runtime_metadata_json = NULL, revision = ?
                     WHERE account_id = ?;
                     """,
                     (next_rev, account_id),

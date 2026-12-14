@@ -943,14 +943,16 @@ async def test_slice2_real_engine_multi_round_adaptive_cooldown_hosting_window_j
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["human_input", "foreground_lost"])
 async def test_slice3_background_loop_bidirectional_overlay_web_pause_resume_hot_config_and_yielding_clean_hud_restart(
-    tmp_path: Path,
+    tmp_path: Path, source: str,
 ) -> None:
     """Slice 3: 后台协程真实运行下验证：
     1) 悬浮状态条 ↔ Web 控制台双向 pause / resume 单一真值源；
     2) 暂停期间热改配重算投影且绝不自动解除 paused，跨过冷却点零截屏；
     3) 活跃巡检盘中收到人工键鼠输入进入 yielding，空闲自动恢复后强制重走干净 HUD 门禁重开新轮。"""
     import asyncio
+    import json
     import httpx
     from backend.app import create_app
     from backend.engine.real_engine import RealExecutionEngine, RealSchedulerConfig
@@ -1062,13 +1064,29 @@ async def test_slice3_background_loop_bidirectional_overlay_web_pause_resume_hot
                 orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
                 if (not injected_yield["done"]) and ("stage1:" in label or "stage0:" in label):
                     injected_yield["done"] = True
-                    bundle.activity_monitor.trigger_human_input("user_mouse_move")
+                    if source == "human_input":
+                        bundle.activity_monitor.trigger_human_input("user_mouse_move")
+                    else:
+                        bundle.activity_monitor.frontmost_app_name = "Google Chrome"
+                        bundle.activity_monitor.set_foreground_active(False)
 
             bundle.raw_input.click = _inject_human_mid_cycle  # type: ignore[method-assign]
 
             # 从 Web 侧点击「继续」-> 解除暂停 -> 后台循环触发第 2 轮并在盘中触发 yielding + 重开门禁完成第 2 轮
             resume_resp = await client.post(f"/api/game-accounts/{aid}/resume")
             assert resume_resp.status_code == 200
+            assert await real_engine.wait_for_status(aid, "yielding") == "yielding"
+            fields = {
+                "yieldSource": source,
+                "yieldReason": "检测到键鼠活动" if source == "human_input" else "窗口失焦（Google Chrome）",
+                "yieldForegroundApp": None if source == "human_input" else "Google Chrome",
+            }
+            snapshot = app.state.store.get_runtime_snapshot(aid)
+            account = (await client.get(f"/api/game-accounts/{aid}")).json()["data"]
+            records = (await client.get(f"/api/game-accounts/player_records?ids={aid}")).json()["data"]
+            for payload in (snapshot, account, records["results"][0]["runtime"]):
+                assert {key: payload[key] for key in fields} == fields
+
             assert await real_engine.wait_for_cycles(aid, 2, timeout_s=5.0) >= 2
             assert await real_engine.wait_for_status(aid, "cooling", timeout_s=5.0) == "cooling"
             assert injected_yield["done"] is True
@@ -1079,7 +1097,20 @@ async def test_slice3_background_loop_bidirectional_overlay_web_pause_resume_hot
             hist = (
                 await client.get(f"/api/game-accounts/evt-history?id={aid}&limit=50")
             ).json()["data"]["events"]
-            assert any("人工退让" in ev["title"] for ev in hist)
+            yielded = next(ev for ev in hist if "人工退让" in ev["title"])
+            assert yielded["status"] == "waiting"
+            assert yielded["waitReason"] == fields["yieldReason"]
+            assert fields["yieldReason"] in yielded["title"] and fields["yieldReason"] in yielded["desc"]
+            assert {key: yielded["meta"][key] for key in fields} == fields
+            traces = [
+                json.loads(line)
+                for path in artifacts_dir.rglob("*.jsonl")
+                for line in path.read_text().splitlines()
+            ]
+            entry = next(event for event in traces if event["action"] == "enter_yielding")
+            assert entry["meta"] == {**fields, "stage": "round_execution"}
+            snapshot = app.state.store.get_runtime_snapshot(aid)
+            assert all(snapshot[key] is None for key in fields)
             for ev in hist:
                 assert ev["module"] in EXPECTED_10_CONNECTED_CARDS
 
@@ -1312,9 +1343,13 @@ async def test_slice4_degradation_alert_snapshot_preview_circuit_breaker_recover
 
 
 @pytest.mark.asyncio
-async def test_startup_delay_waits_10s_zero_capture_and_clears_stale_start_click_before_running(
-    tmp_path: Path,
-) -> None:
+@pytest.mark.parametrize("action", [
+    "expire", "recent_input", "raise_failed", "stop", "web_pause", "overlay_pause", "resting", "mock",
+    "cooling_recent", "cooling_idle", "resting_recent", "resting_idle",
+    "yield_pause", "yield_stop", "yield_breaker",
+])
+async def test_startup_buffer_lifecycle(tmp_path: Path, action: str) -> None:
+    import asyncio
     """点击启动后按 startup_delay_s=10s 缓冲等待：期间零截屏零抢焦且不误入人工退让，满 10s 自动清除残留启动点击并立即开跑。"""
     import httpx
     from backend.app import create_app
@@ -1338,6 +1373,7 @@ async def test_startup_delay_waits_10s_zero_capture_and_clears_stale_start_click
         runtime_artifacts_dir=artifacts_dir,
         scheduler_config=RealSchedulerConfig(
             startup_delay_s=10.0,
+            resume_delay_s=3.0,
             ship_depart_settle_s=0.0,
             floater_scan_frames=2,
             post_click_settle_s=0.01,
@@ -1358,14 +1394,118 @@ async def test_startup_delay_waits_10s_zero_capture_and_clears_stale_start_click
                         "nickname": "10秒缓冲测试号",
                         "channel": "微信小游戏",
                         "serverName": "301服",
-                        "engineBinding": {"engineType": "wechat_vision", "windowTitle": "疯狂水世界"},
+                        "engineBinding": {"engineType": "mock" if action == "mock" else "wechat_vision",
+                            "windowTitle": "疯狂水世界",},
                     },
                 )
             ).json()["data"]
             aid = acc["id"]
 
-            assert (await client.post(f"/api/game-accounts/{aid}/start")).status_code == 200
+            if action.startswith("resting"):
+                url = f"/api/game-accounts/{aid}/config"
+                desired = (await client.get(url)).json()["data"]["desiredConfig"]
+                desired["basic"]["hostingTime"] = "20:00-21:00" if action == "resting" else "08:00-21:00"
+                assert (await client.put(url, json={"desiredConfig": desired})).status_code == 200
+
+            async def account():
+                return (await client.get(f"/api/game-accounts/{aid}")).json()["data"]
+
+            if action in ("expire", "raise_failed", "recent_input") or action.startswith("yield_"):
+                bundle.activity_monitor.set_foreground_active(False)
+
+            started = (await client.post(f"/api/game-accounts/{aid}/start")).json()["data"]
+            if action in ("mock", "resting"):
+                assert started["startupReadyAtMs"] is None
+                await app.state.lifecycle.drain()
+                current = await account()
+                assert current["startupReadyAtMs"] is None
+                assert current["runStatus"] == ("resting" if action == "resting" else "running")
+                return
+
+            assert started["startupReadyAtMs"] == start_ms + 10_000
+            assert started["serverNowMs"] == start_ms
+            assert started["runStatus"] == "running" and not started["syncing"]
+            listed = (await client.get("/api/game-accounts")).json()["data"][0]
+            detail = (await client.get(f"/api/game-accounts/{aid}")).json()["data"]
+            records = (await client.get(f"/api/game-accounts/player_records?ids={aid}")).json()
+            snapshot = (await client.get(f"/api/game-accounts/evt-state?id={aid}")).json()["data"]
+            for runtime in (listed, detail, records["data"]["results"][0]["runtime"], snapshot):
+                assert runtime["startupReadyAtMs"] == start_ms + 10_000
+                assert runtime["serverNowMs"] == start_ms
+                assert all(runtime[key] is None for key in (
+                    "yieldReason", "yieldSource", "yieldForegroundApp",
+                ))
             await app.state.lifecycle.drain()
+
+            if action == "stop":
+                stopped = (await client.post(f"/api/game-accounts/{aid}/stop")).json()["data"]
+                assert stopped["startupReadyAtMs"] is None
+                await app.state.lifecycle.drain()
+                assert (await account())["runStatus"] == "stopped"
+                return
+
+            if action in ("web_pause", "overlay_pause"):
+                bundle.clock.advance(2)
+                if action == "overlay_pause":
+                    bundle.overlay.simulate_user_toggle_pause(True)
+                    await asyncio.sleep(0)
+                    paused = await account()
+                else:
+                    paused = (await client.post(f"/api/game-accounts/{aid}/pause")).json()["data"]
+                assert paused["runStatus"] == "paused"
+                assert paused["startupReadyAtMs"] is None
+                assert await real_engine.step_duty_cycle(aid) == "paused_wait"
+                if action == "overlay_pause":
+                    bundle.overlay.simulate_user_toggle_pause(False)
+                    await asyncio.sleep(0)
+                    assert (await account())["startupReadyAtMs"] is None
+                else:
+                    resumed = (await client.post(f"/api/game-accounts/{aid}/resume")).json()["data"]
+                    assert resumed["startupReadyAtMs"] == start_ms + 5_000
+                    bundle.clock.advance(2.999)
+                    assert await real_engine.step_duty_cycle(aid) == "startup_wait"
+                    assert bundle.window.raise_count == bundle.window.capture_count == 0
+                    bundle.clock.advance(0.001)
+                assert await real_engine.step_duty_cycle(aid) == "cycled"
+                assert (await account())["startupReadyAtMs"] is None
+                return
+
+            if action.startswith(("cooling_", "resting_")):
+                bundle.clock.advance(10)
+                assert await real_engine.step_duty_cycle(aid) == "cycled"
+                if action.startswith("resting_"):
+                    close_ms = _ts_ms(2026, 12, 13, 21, 1)
+                    bundle.clock.advance((close_ms - bundle.clock.now_ms()) / 1000)
+                    assert await real_engine.step_duty_cycle(aid) == "resting_wait"
+
+                wake_ms = app.state.store.get_real_engine_runtime_state(aid)["nextWakeAt"]
+                idle_s = 59 if action.endswith("_recent") else 60
+                bundle.clock.advance((wake_ms - bundle.clock.now_ms()) / 1000 - idle_s)
+                bundle.activity_monitor.trigger_human_input()
+                bundle.activity_monitor.frontmost_app_name = "Google Chrome"
+                bundle.activity_monitor.set_foreground_active(False)
+                bundle.clock.advance(idle_s + 0.001)
+                raises = bundle.window.raise_count
+                captures = bundle.window.capture_count
+                task = asyncio.create_task(real_engine.step_duty_cycle(aid))
+                try:
+                    if idle_s == 59:
+                        assert await real_engine.wait_for_status(aid, "yielding", timeout_s=0.5) == "yielding"
+                        yielded = await account()
+                        assert yielded["yieldSource"] == "wake_background_not_idle"
+                        assert yielded["yieldReason"] == "唤醒时游戏在后台且未静默满 60s"
+                        assert yielded["yieldForegroundApp"] == "Google Chrome"
+                        assert bundle.window.raise_count == raises
+                        assert bundle.window.capture_count == captures
+                    assert await asyncio.wait_for(task, timeout=1) == "cycled"
+                    assert bundle.window.raise_count == raises + 1
+                    assert bundle.window.capture_count > captures
+                    assert (await account())["yieldSource"] is None
+                finally:
+                    if not task.done():
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+                return
 
             # 模拟玩家刚点完网页「启动」按钮残留的人类鼠标事件
             bundle.activity_monitor.trigger_human_input("browser_start_click")
@@ -1382,12 +1522,73 @@ async def test_startup_delay_waits_10s_zero_capture_and_clears_stale_start_click
             assert bundle.window.raise_count == 0
             assert "5s" in bundle.overlay.states[-1].label
 
-            # 满 10s 后：自动清除残留点击事件，不误进 yielding，直接完成第一轮巡检
-            bundle.clock.advance(5.1)
-            assert await real_engine.step_duty_cycle(aid) == "cycled"
-            assert bundle.window.raise_count >= 1
+            # 浏览器一直处于前台。模拟 AXRaise 成功切回游戏，或保持浏览器前台。
+            raise_window = bundle.window.raise_window
+            raise_times = []
+
+            def try_raise(geometry=None):
+                raise_times.append(bundle.clock.now_ms())
+                return True if action == "raise_failed" else raise_window(geometry)
+
+            bundle.window.raise_window = try_raise
+            recent_input = action == "recent_input" or action.startswith("yield_")
+            if recent_input:
+                bundle.clock.advance(3)
+                bundle.activity_monitor.trigger_human_input()
+                bundle.clock.advance(2)
+            else:
+                bundle.clock.advance(5)
+
+            if recent_input or action == "raise_failed":
+                bundle.activity_monitor.frontmost_app_name = "Google Chrome"
+                task = asyncio.create_task(real_engine.step_duty_cycle(aid))
+                try:
+                    assert await real_engine.wait_for_status(aid, "yielding", timeout_s=0.5) == "yielding"
+                    yielded = await account()
+                    expected_source = "startup_human_active" if recent_input else "raise_window_failed"
+                    assert yielded["yieldSource"] == expected_source
+                    assert yielded["startupReadyAtMs"] is None
+                    assert len(raise_times) == (1 if action == "raise_failed" else 0)
+                    if action == "raise_failed":
+                        assert yielded["yieldForegroundApp"] == "Google Chrome"
+                        assert yielded["yieldReason"] == "自动前置游戏窗口失败（Google Chrome）"
+                        bundle.clock.advance(120)
+                        await asyncio.sleep(0)
+                        assert len(raise_times) == 1
+                    if action.startswith("yield_"):
+                        if action == "yield_breaker":
+                            bundle.activity_monitor.trigger_emergency_stop()
+                            assert await asyncio.wait_for(task, timeout=1) == "circuit_breaker"
+                            assert (await account())["runStatus"] == "error"
+                        else:
+                            command = action.removeprefix("yield_")
+                            exited = (await client.post(f"/api/game-accounts/{aid}/{command}")).json()["data"]
+                            assert all(exited[key] is None for key in (
+                                "yieldSource", "yieldForegroundApp", "yieldReason",
+                            ))
+                            await app.state.lifecycle.drain()
+                            assert (await account())["runStatus"] == ("paused" if command == "pause" else "stopped")
+                        snap = app.state.store.get_runtime_snapshot(aid)
+                        assert all(snap[key] is None for key in (
+                            "yieldSource", "yieldForegroundApp", "yieldReason", "startupReadyAtMs",
+                        ))
+                        return
+                    bundle.activity_monitor.set_foreground_active(True)
+                    assert await task == "cycled"
+                    assert (await account())["yieldSource"] is None
+                finally:
+                    if not task.done():
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+            else:
+                assert await real_engine.step_duty_cycle(aid) == "cycled"
+                assert raise_times == [start_ms + 10_000]
+                assert all(state.status != "yielding" for state in bundle.overlay.states)
             assert bundle.window.capture_count >= 1
             assert real_engine.get_run_status(aid) == "cooling"
+            snapshot = (await client.get(f"/api/game-accounts/evt-state?id={aid}")).json()["data"]
+            assert snapshot["startupReadyAtMs"] is None
+            assert snapshot["serverNowMs"] > start_ms + 10_000
 
             assert (await client.post(f"/api/game-accounts/{aid}/stop")).status_code == 200
             await app.state.lifecycle.drain()

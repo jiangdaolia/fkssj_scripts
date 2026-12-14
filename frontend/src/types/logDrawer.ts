@@ -1,4 +1,4 @@
-import type { CapabilityStatus, EngineType, RoleCardSummary } from './console'
+import type { CapabilityStatus, EngineType, RoleCardSummary, RoleRuntimeFields } from './console'
 
 export interface CardPreferences {
   version: number
@@ -157,7 +157,7 @@ export interface RawModuleState {
   layout?: ModuleLayoutPayload
 }
 
-export interface EvtStatePayload {
+export interface EvtStatePayload extends RoleRuntimeFields {
   success: boolean
   protocol: number
   revision: number
@@ -229,7 +229,7 @@ export interface WorldSectionDefinition {
   name: string
 }
 
-export interface RuntimeProjectionState {
+export interface RuntimeProjectionState extends RoleRuntimeFields {
   epoch: string | null
   revision: number | null
   online: boolean

@@ -152,6 +152,7 @@ def _get_lifecycle(request: Request) -> AccountLifecycleScheduler:
     return request.app.state.lifecycle
 
 
+@router.get("")
 @router.get("/list")
 async def list_game_accounts(request: Request) -> dict[str, Any]:
     store = _get_store(request)
@@ -209,6 +210,14 @@ async def reorder_game_accounts(
         "success": True,
         "data": updated,
     }
+
+
+@router.get("/{account_id:int}")
+async def get_game_account(account_id: int, request: Request) -> dict[str, Any]:
+    account = _get_store(request).get_account(account_id)
+    if account is None:
+        raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
+    return {"code": 200, "success": True, "data": account}
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
@@ -329,7 +338,7 @@ async def start_game_account(account_id: int, request: Request) -> dict[str, Any
     )
     # 让出一次事件循环微步使后台任务启动至首个真实异步挂起点，但不等待慢速 I/O 完成
     await asyncio.sleep(0)
-    return {"code": 200, "success": True, "data": accepted}
+    return {"code": 200, "success": True, "data": store.get_account(account_id) or accepted}
 
 
 @router.post("/{account_id}/stop")
