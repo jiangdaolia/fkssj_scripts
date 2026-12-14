@@ -1,0 +1,867 @@
+"""四层配方 DAG 知识表、耗时缩减秒产预判与自顶向下拓扑净缺口纯算账核心（ADR-0002 / ADR-0006 / ADR-0009）。
+
+职责边界：
+- 纯领域算账模块：零 capabilities 静态表依赖、零原始网页 desired_config 结构耦合。
+- 负责加载与无环校验 `backend/assets/recipes.yaml`（crafted / crop / gatherable / restricted_raw 四层 DAG）、
+  15 类生产建筑简称 <-> 官方中文名双向归一、实机固定减时秒产集合预判、
+  跨优先级库存预留 + 自由库存分账 + 自顶向下仅按父净缺口展开的拓扑净缺口拆解，
+  以及选种厂双轨保护与兵工厂军工品补仓算账。
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Collection, Literal, Mapping
+
+import yaml
+
+if TYPE_CHECKING:
+    from backend.engine.scheduling_projector import SchedulingProjection
+
+DEFAULT_NATIVE_STOCK_CAP = 50
+DEFAULT_CROP_YIELD_PER_PLOT = 5
+DEFAULT_INSTANT_CRAFT_THRESHOLD_SECONDS = 5
+DEFAULT_RECIPES_YAML_PATH = Path(__file__).resolve().parents[1] / "assets" / "recipes.yaml"
+
+# 历史向后兼容导出常量；动态消费模块接入后，默认除自由库存消费源（resident）与生产自身（factory）外
+# 的已注册消费需求源均自动建立高优库存预留（可通过 ModuleDescriptor.establishes_reservation 覆写）。
+HIGH_PRIORITY_RESERVATION_SOURCES: frozenset[str] = frozenset({"trade", "guild"})
+NON_RESERVATION_DEMAND_SOURCES: frozenset[str] = frozenset({"resident", "factory"})
+
+# 15 类网页 factoryTypes 简称 -> 游戏内官方中文生产建筑名
+FACTORY_SHORT_TO_OFFICIAL: dict[str, str] = {
+    "种子厂": "选种厂",
+    "食品厂B": "农作物厨房",
+    "金属厂": "金属厂",
+    "材料厂": "材料厂",
+    "建材厂": "建材厂",
+    "切鱼厂": "切鱼厂",
+    "海水厂": "海水提取厂",
+    "食品厂": "海产厨房",
+    "服装厂": "服装作坊",
+    "家具厂": "家具作坊",
+    "玩具厂": "玩具厂",
+    "日用品厂": "日用品厂",
+    "饰品厂": "饰品厂",
+    "药品厂": "药品厂",
+    "军工厂": "兵工厂",
+}
+
+FACTORY_OFFICIAL_TO_SHORT: dict[str, str] = {
+    official: short for short, official in FACTORY_SHORT_TO_OFFICIAL.items()
+}
+
+# 13 种农作物与对应 13 种作物种子（严格按 schema.json defaults.island.farm.cropSettings 顺序）
+CANONICAL_CROP_ORDER: tuple[str, ...] = (
+    "小麦",
+    "玉米",
+    "土豆",
+    "番茄",
+    "胡萝卜",
+    "卷心菜",
+    "大豆",
+    "南瓜",
+    "辣椒",
+    "茄子",
+    "花菜",
+    "可可豆",
+    "橡胶",
+)
+
+CANONICAL_SEED_ITEMS: tuple[str, ...] = tuple(f"{crop}种子" for crop in CANONICAL_CROP_ORDER)
+
+# 6 种兵工厂军工品（schema.json defaults.island.factory.arsenalStock）
+CANONICAL_ARSENAL_ITEMS: tuple[str, ...] = (
+    "耐火砖",
+    "高温合金",
+    "炮弹",
+    "压电陶瓷",
+    "碳纤维",
+    "液态金属",
+)
+
+# 7 类底层基础原料及其主动自动采集子场景
+GATHERABLE_RAW_MATERIALS: dict[str, str] = {
+    "鱼": "钓鱼",
+    "木材": "拾荒",
+    "塑料": "拾荒",
+    "碎布": "拾荒",
+    "废金属": "潜水",
+    "玻璃": "潜水",
+    "海藻": "潜水",
+}
+
+# 赛季受限原种（非金币，来自世界地图绿洲）
+RESTRICTED_RAW_MATERIALS: frozenset[str] = frozenset({"绿洲原种"})
+
+RecipeCategory = Literal["crafted", "crop", "gatherable", "restricted_raw"]
+
+VALID_RECIPE_CATEGORIES: frozenset[str] = frozenset(
+    {"crafted", "crop", "gatherable", "restricted_raw"}
+)
+VALID_GATHER_METHODS: frozenset[str] = frozenset({"钓鱼", "拾荒", "潜水"})
+
+
+def normalize_factory_to_official(name: str) -> str:
+    """将网页 factoryTypes 简称或展示标签归一为游戏内官方生产建筑名。"""
+    cleaned = str(name or "").strip()
+    if not cleaned:
+        return ""
+    if cleaned in FACTORY_SHORT_TO_OFFICIAL:
+        return FACTORY_SHORT_TO_OFFICIAL[cleaned]
+    if cleaned in FACTORY_OFFICIAL_TO_SHORT:
+        return cleaned
+    for official in FACTORY_OFFICIAL_TO_SHORT:
+        if cleaned.startswith(official):
+            return official
+    for short, official in FACTORY_SHORT_TO_OFFICIAL.items():
+        if cleaned.startswith(short):
+            return official
+    return cleaned
+
+
+def normalize_factory_to_short(name: str) -> str:
+    """将游戏内官方生产建筑名或展示标签归一为网页 factoryTypes 简称。"""
+    cleaned = str(name or "").strip()
+    if not cleaned:
+        return ""
+    if cleaned in FACTORY_SHORT_TO_OFFICIAL:
+        return cleaned
+    if cleaned in FACTORY_OFFICIAL_TO_SHORT:
+        return FACTORY_OFFICIAL_TO_SHORT[cleaned]
+    official = normalize_factory_to_official(cleaned)
+    return FACTORY_OFFICIAL_TO_SHORT.get(official, cleaned)
+
+
+@dataclass(frozen=True)
+class RecipeNode:
+    """四层多级配方 DAG 节点定义。"""
+
+    item: str
+    category: RecipeCategory
+    building_official: str = ""
+    slot: int | None = None
+    duration_seconds: int | None = None
+    unlock_level: int | None = None
+    stock_cap: int = DEFAULT_NATIVE_STOCK_CAP
+    yield_per_batch: int = 1
+    ingredients: tuple[tuple[str, int], ...] = ()
+    gather_method: str = ""
+
+    @property
+    def building_short(self) -> str:
+        if not self.building_official:
+            return ""
+        return normalize_factory_to_short(self.building_official)
+
+
+def _parse_optional_int(
+    raw: Any,
+    *,
+    field_name: str,
+    item_name: str,
+    min_value: int = 0,
+) -> int | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise ValueError(f"配方物品 {item_name!r} 的 {field_name} 不能为布尔值: {raw!r}")
+    try:
+        value = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"配方物品 {item_name!r} 的 {field_name} 必须为整数或 null，实际为 {raw!r}"
+        ) from exc
+    if value < min_value:
+        raise ValueError(
+            f"配方物品 {item_name!r} 的 {field_name} 不能小于 {min_value}，实际为 {value}"
+        )
+    return value
+
+
+def load_and_validate_recipe_catalog(
+    path: Path | None = None,
+) -> dict[str, RecipeNode]:
+    """从声明式 recipes.yaml 加载四层配方知识表并执行严格的层级、依赖引用与 DAG 无环校验。"""
+    yaml_path = Path(path) if path is not None else DEFAULT_RECIPES_YAML_PATH
+    if not yaml_path.is_file():
+        raise FileNotFoundError(f"缺少声明式四层配方资产文件: {yaml_path}")
+
+    raw_doc = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+    if not isinstance(raw_doc, Mapping):
+        raise ValueError(f"配方资产 {yaml_path.name} 顶层必须为 YAML 映射对象")
+
+    schema_ver = raw_doc.get("schemaVersion")
+    if schema_ver != 1:
+        raise ValueError(f"配方资产 {yaml_path.name} schemaVersion 必须为 1，实际为 {schema_ver!r}")
+
+    raw_items = raw_doc.get("items")
+    if not isinstance(raw_items, Mapping) or len(raw_items) == 0:
+        raise ValueError(f"配方资产 {yaml_path.name} 缺少有效的 items 字典")
+
+    nodes: dict[str, RecipeNode] = {}
+    for raw_name, spec in raw_items.items():
+        item_name = str(raw_name or "").strip()
+        if not item_name:
+            raise ValueError("配方物品名不能为空")
+        if not isinstance(spec, Mapping):
+            raise ValueError(f"配方物品 {item_name!r} 定义必须为映射对象")
+
+        cat = str(spec.get("category", "")).strip()
+        if cat not in VALID_RECIPE_CATEGORIES:
+            raise ValueError(f"配方物品 {item_name!r} 声明了非法层级 category={cat!r}")
+
+        raw_ing = spec.get("ingredients") or {}
+        if not isinstance(raw_ing, Mapping):
+            raise ValueError(f"配方物品 {item_name!r} 的 ingredients 必须为键值映射")
+        ingredients_list: list[tuple[str, int]] = []
+        for child_raw, qty_raw in raw_ing.items():
+            child_name = str(child_raw or "").strip()
+            qty = int(qty_raw)
+            if not child_name or qty <= 0:
+                raise ValueError(f"配方物品 {item_name!r} 包含非法子原料项 {child_raw!r}: {qty_raw!r}")
+            ingredients_list.append((child_name, qty))
+
+        building = str(spec.get("building", "") or "").strip()
+        slot = _parse_optional_int(
+            spec.get("slot"), field_name="slot", item_name=item_name, min_value=0
+        )
+        duration = _parse_optional_int(
+            spec.get("durationSeconds"),
+            field_name="durationSeconds",
+            item_name=item_name,
+            min_value=0,
+        )
+        unlock_level = _parse_optional_int(
+            spec.get("unlockLevel"),
+            field_name="unlockLevel",
+            item_name=item_name,
+            min_value=1,
+        )
+        gather_method = str(spec.get("gatherMethod", "") or "").strip()
+
+        if cat in ("gatherable", "restricted_raw"):
+            if ingredients_list:
+                raise ValueError(
+                    f"底层原料 {item_name!r} (category={cat}) 不允许声明前置子配方 ingredients"
+                )
+            if cat == "gatherable" and gather_method not in VALID_GATHER_METHODS:
+                raise ValueError(
+                    f"可采集基础原料 {item_name!r} 必须声明合法 gatherMethod ({sorted(VALID_GATHER_METHODS)})"
+                )
+            stock_cap = 0
+            yield_per_batch = 1
+        elif cat == "crop":
+            if building and building != "农田":
+                raise ValueError(f"农作物 {item_name!r} 的归属设施必须为 '农田'，实际为 {building!r}")
+            building = "农田"
+            if not ingredients_list:
+                raise ValueError(f"农作物 {item_name!r} 必须声明对应作物种子依赖")
+            yield_per_batch = int(
+                spec.get("yieldPerPlot", spec.get("yieldPerBatch", DEFAULT_CROP_YIELD_PER_PLOT))
+                or DEFAULT_CROP_YIELD_PER_PLOT
+            )
+            if yield_per_batch <= 0:
+                raise ValueError(f"农作物 {item_name!r} 单块地产出必须为正整数")
+            stock_cap = 0
+        else:  # crafted
+            official_bldg = normalize_factory_to_official(building)
+            if official_bldg not in FACTORY_OFFICIAL_TO_SHORT:
+                raise ValueError(
+                    f"制作材料/种子 {item_name!r} 归属了未知生产建筑 {building!r}"
+                )
+            building = official_bldg
+            stock_cap = max(0, int(spec.get("stockCap", DEFAULT_NATIVE_STOCK_CAP)))
+            yield_per_batch = int(spec.get("yieldPerBatch", 1) or 1)
+            if yield_per_batch <= 0:
+                raise ValueError(f"制作材料 {item_name!r} 单批产出必须为正整数")
+
+        nodes[item_name] = RecipeNode(
+            item=item_name,
+            category=cat,  # type: ignore[arg-type]
+            building_official=building,
+            slot=slot,
+            duration_seconds=duration,
+            unlock_level=unlock_level,
+            stock_cap=stock_cap,
+            yield_per_batch=yield_per_batch,
+            ingredients=tuple(ingredients_list),
+            gather_method=gather_method,
+        )
+
+    for item_name, node in nodes.items():
+        for child_name, _ in node.ingredients:
+            child_node = nodes.get(child_name)
+            if child_node is None:
+                raise ValueError(
+                    f"配方物品 {item_name!r} 引用了未定义的子原料 {child_name!r}"
+                )
+            if node.category == "crop" and (
+                child_node.category != "crafted" or child_node.building_official != "选种厂"
+            ):
+                raise ValueError(
+                    f"农作物 {item_name!r} 的前置依赖 {child_name!r} 必须为选种厂作物种子"
+                )
+
+    color: dict[str, int] = {}
+
+    def _dfs_check_acyclic(cur: str, trail: list[str]) -> None:
+        state = color.get(cur, 0)
+        if state == 1:
+            cycle_path = " -> ".join([*trail, cur])
+            raise ValueError(f"配方依赖图存在非法循环依赖: {cycle_path}")
+        if state == 2:
+            return
+        color[cur] = 1
+        trail.append(cur)
+        for child_name, _ in nodes[cur].ingredients:
+            _dfs_check_acyclic(child_name, trail)
+        trail.pop()
+        color[cur] = 2
+
+    for item_name in nodes:
+        if color.get(item_name, 0) == 0:
+            _dfs_check_acyclic(item_name, [])
+
+    return nodes
+
+
+DEFAULT_RECIPE_CATALOG: dict[str, RecipeNode] = load_and_validate_recipe_catalog()
+
+
+def estimate_effective_craft_seconds(
+    node: RecipeNode,
+    *,
+    fixed_reduction_seconds: float = 0.0,
+    speed_bonus_ratio: float = 0.0,
+) -> float | None:
+    """按实机公式 原始耗时 / (1 + 百分比加速) - 固定减时 估算单件制造有效耗时（秒）。"""
+    if node.category != "crafted" or node.duration_seconds is None:
+        return None
+    divisor = 1.0 + max(0.0, float(speed_bonus_ratio))
+    reduction = max(0.0, float(fixed_reduction_seconds))
+    return max(0.0, float(node.duration_seconds) / divisor - reduction)
+
+
+def is_predicted_instant_craft(
+    node_or_item: RecipeNode | str,
+    *,
+    fixed_reduction_seconds: float = 0.0,
+    speed_bonus_ratio: float = 0.0,
+    threshold_seconds: float = 0.0,
+    observed_instant_items: Collection[str] | None = None,
+    recipes: Mapping[str, RecipeNode] | None = None,
+) -> bool:
+    """判断配方是否命中秒产预判（或已收录于当日实测秒产清单）。"""
+    if isinstance(node_or_item, RecipeNode):
+        node: RecipeNode | None = node_or_item
+        item_name = node_or_item.item
+    else:
+        item_name = str(node_or_item or "").strip()
+        recipe_map = recipes if recipes is not None else DEFAULT_RECIPE_CATALOG
+        node = recipe_map.get(item_name)
+
+    if observed_instant_items and item_name in observed_instant_items:
+        return True
+    if node is None:
+        return False
+
+    effective = estimate_effective_craft_seconds(
+        node,
+        fixed_reduction_seconds=fixed_reduction_seconds,
+        speed_bonus_ratio=speed_bonus_ratio,
+    )
+    if effective is None:
+        return False
+    return effective <= max(0.0, float(threshold_seconds))
+
+
+def predict_instant_craft_items(
+    *,
+    fixed_reduction_seconds: float = 0.0,
+    speed_bonus_ratio: float = 0.0,
+    threshold_seconds: float = 0.0,
+    observed_instant_items: Collection[str] | None = None,
+    recipes: Mapping[str, RecipeNode] | None = None,
+) -> frozenset[str]:
+    """返回当前校准参数与实测清单下的全部秒产物品集合（未采样项默认保守不入选）。"""
+    recipe_map = recipes if recipes is not None else DEFAULT_RECIPE_CATALOG
+    result: set[str] = set()
+    for item_name, node in recipe_map.items():
+        if node.category != "crafted":
+            continue
+        if is_predicted_instant_craft(
+            node,
+            fixed_reduction_seconds=fixed_reduction_seconds,
+            speed_bonus_ratio=speed_bonus_ratio,
+            threshold_seconds=threshold_seconds,
+            observed_instant_items=observed_instant_items,
+            recipes=recipe_map,
+        ):
+            result.add(item_name)
+    if observed_instant_items:
+        for item_name in observed_instant_items:
+            cleaned = str(item_name or "").strip()
+            if cleaned:
+                result.add(cleaned)
+    return frozenset(result)
+
+
+@dataclass(frozen=True)
+class CropNetGap:
+    """单种农作物的净缺口与折算播种地块数。"""
+
+    crop: str
+    net_gap: int
+    plots_needed: int
+    seed_item: str
+
+
+@dataclass(frozen=True)
+class TopologicalGapPlan:
+    """跨优先级库存预留 + 居民自由库存分账 + 四层自顶向下拓扑净缺口计算结果。"""
+
+    evaluated_sources: tuple[str, ...]
+    skipped_sources: dict[str, str]
+    reservations_by_source: dict[str, dict[str, int]]
+    total_reserved: dict[str, int]
+    remaining_free_inventory: dict[str, int]
+    factory_net_gaps: dict[str, int]
+    factory_gaps_by_building: dict[str, dict[str, int]]
+    farm_crop_gaps: dict[str, CropNetGap]
+    gatherable_net_gaps: dict[str, int]
+    restricted_raw_needs: dict[str, int]
+    resident_consumed_inventory: dict[str, int] = field(default_factory=dict)
+
+
+def _compute_item_depth(
+    item: str,
+    recipes: Mapping[str, RecipeNode],
+    memo: dict[str, int],
+    visiting: set[str],
+) -> int:
+    if item in memo:
+        return memo[item]
+    if item in visiting:
+        return 0
+    node = recipes.get(item)
+    if node is None or not node.ingredients:
+        memo[item] = 0
+        return 0
+    visiting.add(item)
+    depth = 1 + max(
+        _compute_item_depth(child, recipes, memo, visiting)
+        for child, _ in node.ingredients
+    )
+    visiting.remove(item)
+    memo[item] = depth
+    return depth
+
+
+def compute_topological_net_gaps(
+    projection: SchedulingProjection,
+    *,
+    demands_by_source: Mapping[str, Mapping[str, int]],
+    inventory: Mapping[str, int] | None = None,
+    in_production: Mapping[str, int] | None = None,
+    guild_orders_completed_today: int = 0,
+    guild_has_recommended_city: bool = True,
+    guild_allow_non_recommended_fallback: bool | None = None,
+    recipes: Mapping[str, RecipeNode] | None = None,
+) -> TopologicalGapPlan:
+    """按裁剪后的有效需求优先级执行高优库存预留、自由库存分账，并在按需排产/种植开启时沿四层配方 DAG 计算净需求缺口。"""
+    recipe_map = recipes if recipes is not None else DEFAULT_RECIPE_CATALOG
+    remaining_inv: dict[str, int] = {
+        str(k): max(0, int(v)) for k, v in (inventory or {}).items()
+    }
+    remaining_in_prod: dict[str, int] = {
+        str(k): max(0, int(v)) for k, v in (in_production or {}).items()
+    }
+
+    active_sources = projection.factory.active_demand_priority
+    active_set = set(active_sources)
+    dropped_lookup = dict(projection.dropped_demand_sources)
+
+    explicit_res_sources = getattr(projection, "reservation_demand_sources", None)
+    if explicit_res_sources is not None:
+        reservation_sources: frozenset[str] = frozenset(explicit_res_sources)
+    else:
+        reservation_sources = frozenset(
+            src for src in active_sources if src not in NON_RESERVATION_DEMAND_SOURCES
+        )
+
+    skipped_sources: dict[str, str] = {}
+    for src in demands_by_source:
+        if src not in active_set:
+            skipped_sources[src] = dropped_lookup.get(src, "not_in_active_priority")
+
+    reservations_by_source: dict[str, dict[str, int]] = {}
+    total_reserved: dict[str, int] = {}
+    resident_consumed_inventory: dict[str, int] = {}
+    top_level_unmet: dict[str, int] = {}
+    evaluated_sources: list[str] = []
+
+    for src in active_sources:
+        raw_demands = demands_by_source.get(src)
+        if not raw_demands:
+            continue
+
+        if src == "guild":
+            gr = projection.guild_recruitment
+            if not gr.enabled:
+                skipped_sources[src] = "switch_disabled"
+                continue
+            allow_non_rec = (
+                (not gr.require_recommended_city)
+                if guild_allow_non_recommended_fallback is None
+                else bool(guild_allow_non_recommended_fallback)
+            )
+            if (not guild_has_recommended_city) and (not allow_non_rec):
+                skipped_sources[src] = "guild_no_recommended_city"
+                continue
+            if guild_orders_completed_today >= gr.effective_daily_limit:
+                skipped_sources[src] = "guild_daily_limit_reached"
+                continue
+            if gr.slot_quantity_limit is not None and any(
+                int(qty) > gr.slot_quantity_limit for qty in raw_demands.values()
+            ):
+                skipped_sources[src] = "guild_slot_quantity_circuit_breaker"
+                continue
+
+        evaluated_sources.append(src)
+        src_reservations: dict[str, int] = {}
+
+        for item_name, raw_qty in raw_demands.items():
+            qty = max(0, int(raw_qty))
+            if qty <= 0:
+                continue
+
+            if src == "resident":
+                res = projection.resident
+                node = recipe_map.get(item_name)
+                if item_name in res.blocked_materials:
+                    continue
+                if res.skip_crop_orders and node is not None and node.category == "crop":
+                    continue
+                if (
+                    res.skip_metal_orders
+                    and node is not None
+                    and node.building_official == "金属厂"
+                ):
+                    continue
+
+            avail = remaining_inv.get(item_name, 0)
+            if src == "resident" and projection.resident.stock_threshold > 0:
+                avail = max(0, avail - projection.resident.stock_threshold)
+
+            allocated = min(avail, qty)
+            if allocated > 0:
+                remaining_inv[item_name] = remaining_inv.get(item_name, 0) - allocated
+                if src in reservation_sources:
+                    src_reservations[item_name] = src_reservations.get(item_name, 0) + allocated
+                    total_reserved[item_name] = total_reserved.get(item_name, 0) + allocated
+                else:
+                    resident_consumed_inventory[item_name] = (
+                        resident_consumed_inventory.get(item_name, 0) + allocated
+                    )
+
+            shortage = qty - allocated
+            if shortage <= 0:
+                continue
+
+            allow_decompose = True
+            if src == "guild" and not projection.guild_recruitment.decompose_shortage_to_factory:
+                allow_decompose = False
+                skipped_sources["guild:shortage_decompose"] = (
+                    projection.guild_recruitment.shortage_action
+                )
+            elif src == "resident" and projection.resident.skip_production_required_orders:
+                allow_decompose = False
+
+            if allow_decompose:
+                top_level_unmet[item_name] = top_level_unmet.get(item_name, 0) + shortage
+
+        if src_reservations:
+            reservations_by_source[src] = src_reservations
+
+    factory_demand_active = projection.factory.demand_produce_enabled
+    farm_planting_active = projection.farm.enabled and projection.farm.planting_enabled
+    farm_mode = projection.farm.plant_mode
+
+    depth_memo: dict[str, int] = {}
+    all_known_items = set(recipe_map.keys()) | set(top_level_unmet.keys())
+    for item in all_known_items:
+        _compute_item_depth(item, recipe_map, depth_memo, set())
+
+    gross_child_demands: dict[str, int] = {}
+    factory_net_gaps: dict[str, int] = {}
+    factory_gaps_by_building: dict[str, dict[str, int]] = {}
+    farm_crop_gaps: dict[str, CropNetGap] = {}
+    gatherable_net_gaps: dict[str, int] = {}
+    restricted_raw_needs: dict[str, int] = {}
+
+    if farm_planting_active and farm_mode == "custom":
+        for target in projection.farm.active_crop_targets:
+            crop_name = target.item_id
+            crop_node = recipe_map.get(crop_name)
+            free_crop = remaining_inv.get(crop_name, 0)
+            used_free = min(free_crop, target.stock)
+            if used_free > 0:
+                remaining_inv[crop_name] = free_crop - used_free
+            rem_need = target.stock - used_free
+            in_field = remaining_in_prod.get(crop_name, 0)
+            used_in_field = min(in_field, rem_need)
+            if used_in_field > 0:
+                remaining_in_prod[crop_name] = in_field - used_in_field
+            net_crop_gap = rem_need - used_in_field
+            if net_crop_gap <= 0:
+                continue
+            yield_per_plot = max(
+                1,
+                (crop_node.yield_per_batch if crop_node else 0)
+                or projection.farm.yield_per_plot,
+            )
+            plots_needed = math.ceil(net_crop_gap / yield_per_plot)
+            seed_item = (
+                crop_node.ingredients[0][0]
+                if (crop_node and crop_node.ingredients)
+                else target.seed_item
+            )
+            farm_crop_gaps[crop_name] = CropNetGap(
+                crop=crop_name,
+                net_gap=net_crop_gap,
+                plots_needed=plots_needed,
+                seed_item=seed_item,
+            )
+            seed_policy = projection.factory.seed_factory
+            if factory_demand_active and (
+                seed_policy.farm_on_demand_seed_enabled or seed_policy.regular_cap_restock_enabled
+            ):
+                if crop_node and crop_node.ingredients:
+                    for child_item, per_plot_qty in crop_node.ingredients:
+                        gross_child_demands[child_item] = (
+                            gross_child_demands.get(child_item, 0) + plots_needed * per_plot_qty
+                        )
+                else:
+                    gross_child_demands[seed_item] = (
+                        gross_child_demands.get(seed_item, 0) + plots_needed
+                    )
+
+    processed: set[str] = set()
+    while True:
+        candidates = [
+            it
+            for it in (set(top_level_unmet.keys()) | set(gross_child_demands.keys()))
+            if it not in processed
+        ]
+        if not candidates:
+            break
+        candidates.sort(key=lambda it: (-depth_memo.get(it, 0), it))
+        item = candidates[0]
+        processed.add(item)
+
+        node = recipe_map.get(item)
+
+        if (node is None or node.category == "crafted") and not factory_demand_active:
+            continue
+
+        if node is not None and node.category == "crop":
+            if not (farm_planting_active and farm_mode == "demand"):
+                continue
+
+        top_shortage = top_level_unmet.get(item, 0)
+        child_gross = gross_child_demands.get(item, 0)
+
+        child_after_inv = child_gross
+        if child_after_inv > 0:
+            free_inv = remaining_inv.get(item, 0)
+            used_inv = min(free_inv, child_after_inv)
+            if used_inv > 0:
+                remaining_inv[item] = free_inv - used_inv
+                child_after_inv -= used_inv
+
+        unmet_before_in_prod = top_shortage + child_after_inv
+        if unmet_before_in_prod <= 0:
+            continue
+
+        if node is not None and node.category == "restricted_raw":
+            restricted_raw_needs[item] = restricted_raw_needs.get(item, 0) + unmet_before_in_prod
+            continue
+
+        if node is not None and node.category == "gatherable":
+            gatherable_net_gaps[item] = gatherable_net_gaps.get(item, 0) + unmet_before_in_prod
+            continue
+
+        in_prod_avail = remaining_in_prod.get(item, 0)
+        used_in_prod = min(in_prod_avail, unmet_before_in_prod)
+        if used_in_prod > 0:
+            remaining_in_prod[item] = in_prod_avail - used_in_prod
+        net_gap = unmet_before_in_prod - used_in_prod
+        if net_gap <= 0:
+            continue
+
+        if node is None:
+            factory_net_gaps[item] = factory_net_gaps.get(item, 0) + net_gap
+            continue
+
+        if node.category == "crop":
+            yield_per_plot = max(1, node.yield_per_batch or projection.farm.yield_per_plot)
+            plots_needed = math.ceil(net_gap / yield_per_plot)
+            seed_item = node.ingredients[0][0] if node.ingredients else f"{item}种子"
+            farm_crop_gaps[item] = CropNetGap(
+                crop=item,
+                net_gap=net_gap,
+                plots_needed=plots_needed,
+                seed_item=seed_item,
+            )
+            seed_policy = projection.factory.seed_factory
+            if factory_demand_active and (
+                seed_policy.farm_on_demand_seed_enabled or seed_policy.regular_cap_restock_enabled
+            ):
+                for child_item, per_plot_qty in node.ingredients:
+                    gross_child_demands[child_item] = (
+                        gross_child_demands.get(child_item, 0) + plots_needed * per_plot_qty
+                    )
+            continue
+
+        factory_net_gaps[item] = factory_net_gaps.get(item, 0) + net_gap
+        bldg = node.building_official or "未归类建筑"
+        bldg_map = factory_gaps_by_building.setdefault(bldg, {})
+        bldg_map[item] = bldg_map.get(item, 0) + net_gap
+
+        for child_item, per_unit_qty in node.ingredients:
+            gross_child_demands[child_item] = (
+                gross_child_demands.get(child_item, 0) + net_gap * per_unit_qty
+            )
+
+    return TopologicalGapPlan(
+        evaluated_sources=tuple(evaluated_sources),
+        skipped_sources=skipped_sources,
+        reservations_by_source=reservations_by_source,
+        total_reserved=total_reserved,
+        remaining_free_inventory=remaining_inv,
+        factory_net_gaps=factory_net_gaps,
+        factory_gaps_by_building=factory_gaps_by_building,
+        farm_crop_gaps=farm_crop_gaps,
+        gatherable_net_gaps=gatherable_net_gaps,
+        restricted_raw_needs=restricted_raw_needs,
+        resident_consumed_inventory=resident_consumed_inventory,
+    )
+
+
+def plan_seed_factory_restock(
+    projection: SchedulingProjection,
+    *,
+    seed_inventory: Mapping[str, int] | None = None,
+    seed_in_production: Mapping[str, int] | None = None,
+    farm_seed_demands: Mapping[str, int] | None = None,
+    unlocked_seeds: tuple[str, ...] = CANONICAL_SEED_ITEMS,
+) -> dict[str, int]:
+    """按选种厂投影策略计算各作物种子需制种数量（保护绿洲原种）。"""
+    sf = projection.factory.seed_factory
+    inv = {str(k): max(0, int(v)) for k, v in (seed_inventory or {}).items()}
+    in_prod = {str(k): max(0, int(v)) for k, v in (seed_in_production or {}).items()}
+    farm_needs = {str(k): max(0, int(v)) for k, v in (farm_seed_demands or {}).items()}
+
+    planned: dict[str, int] = {}
+
+    if sf.mode == "regular_restock":
+        if not sf.regular_cap_restock_enabled or sf.effective_regular_keep_stock <= 0:
+            return planned
+        for seed_name in unlocked_seeds:
+            current_total = inv.get(seed_name, 0) + in_prod.get(seed_name, 0)
+            need = max(0, sf.effective_regular_keep_stock - current_total)
+            if need > 0:
+                planned[seed_name] = need
+        return planned
+
+    if sf.farm_on_demand_seed_enabled:
+        for seed_name, demand_qty in farm_needs.items():
+            if demand_qty <= 0:
+                continue
+            current_total = inv.get(seed_name, 0) + in_prod.get(seed_name, 0)
+            target_total = min(projection.native_stock_cap, demand_qty + sf.seed_stock_min)
+            need = max(0, target_total - current_total)
+            if need > 0:
+                planned[seed_name] = max(planned.get(seed_name, 0), need)
+
+    if sf.per_seed_restock_enabled:
+        for seed_name, target_stock in sf.seed_stock_targets:
+            if target_stock <= 0:
+                continue
+            current_total = inv.get(seed_name, 0) + in_prod.get(seed_name, 0)
+            need = max(0, target_stock - current_total)
+            if need > 0:
+                planned[seed_name] = max(planned.get(seed_name, 0), need)
+
+    return planned
+
+
+def plan_arsenal_factory_restock(
+    projection: SchedulingProjection,
+    *,
+    inventory: Mapping[str, int] | None = None,
+    in_production: Mapping[str, int] | None = None,
+) -> dict[str, int]:
+    """按兵工厂（军工厂）投影策略计算 6 种军工品需排产数量。"""
+    af = projection.factory.arsenal_factory
+    inv = {str(k): max(0, int(v)) for k, v in (inventory or {}).items()}
+    in_prod = {str(k): max(0, int(v)) for k, v in (in_production or {}).items()}
+    planned: dict[str, int] = {}
+
+    if af.mode == "regular_restock":
+        if not af.regular_cap_restock_enabled or af.effective_regular_keep_stock <= 0:
+            return planned
+        for item_name in CANONICAL_ARSENAL_ITEMS:
+            current_total = inv.get(item_name, 0) + in_prod.get(item_name, 0)
+            need = max(0, af.effective_regular_keep_stock - current_total)
+            if need > 0:
+                planned[item_name] = need
+        return planned
+
+    if not af.arsenal_restock_enabled:
+        return planned
+
+    for item_name, target_stock in af.arsenal_stock_targets:
+        if target_stock <= 0:
+            continue
+        current_total = inv.get(item_name, 0) + in_prod.get(item_name, 0)
+        need = max(0, target_stock - current_total)
+        if need > 0:
+            planned[item_name] = need
+    return planned
+
+
+__all__ = [
+    "CANONICAL_ARSENAL_ITEMS",
+    "CANONICAL_CROP_ORDER",
+    "CANONICAL_SEED_ITEMS",
+    "CropNetGap",
+    "DEFAULT_CROP_YIELD_PER_PLOT",
+    "DEFAULT_INSTANT_CRAFT_THRESHOLD_SECONDS",
+    "DEFAULT_NATIVE_STOCK_CAP",
+    "DEFAULT_RECIPES_YAML_PATH",
+    "DEFAULT_RECIPE_CATALOG",
+    "FACTORY_OFFICIAL_TO_SHORT",
+    "FACTORY_SHORT_TO_OFFICIAL",
+    "GATHERABLE_RAW_MATERIALS",
+    "HIGH_PRIORITY_RESERVATION_SOURCES",
+    "NON_RESERVATION_DEMAND_SOURCES",
+    "RESTRICTED_RAW_MATERIALS",
+    "RecipeCategory",
+    "RecipeNode",
+    "TopologicalGapPlan",
+    "VALID_GATHER_METHODS",
+    "VALID_RECIPE_CATEGORIES",
+    "compute_topological_net_gaps",
+    "estimate_effective_craft_seconds",
+    "is_predicted_instant_craft",
+    "load_and_validate_recipe_catalog",
+    "normalize_factory_to_official",
+    "normalize_factory_to_short",
+    "plan_arsenal_factory_restock",
+    "plan_seed_factory_restock",
+    "predict_instant_craft_items",
+]

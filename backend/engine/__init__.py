@@ -1,9 +1,24 @@
 """执行引擎与状态推送写入协议模块。"""
 
+from backend.engine.core import (
+    BaseGameplayModule,
+    CardAssembler,
+    CardContribution,
+    CycleContext,
+    CycleOrchestrator,
+    GameplayModule,
+    ModuleDescriptor,
+    ModuleRegistry,
+    StageEventContribution,
+    StageModuleOutcome,
+    StageSlot,
+    build_default_module_registry,
+)
 from backend.engine.real_engine import RealExecutionEngine, WeChatVisionEngine
 from backend.engine.safety_runtime import (
     CircuitBreakerReport,
     DegradedBuildingRecord,
+    DegradedModuleRecord,
     EpochDegradationRegistry,
     GuardedCycleOutcome,
     SafetyRuntime,
@@ -21,16 +36,29 @@ from backend.engine.scheduling_projector import (
 )
 
 __all__ = [
+    "BaseGameplayModule",
+    "CardAssembler",
+    "CardContribution",
     "CircuitBreakerReport",
+    "CycleContext",
+    "CycleOrchestrator",
     "DegradedBuildingRecord",
+    "DegradedModuleRecord",
     "EpochDegradationRegistry",
+    "GameplayModule",
     "GuardedCycleOutcome",
+    "ModuleDescriptor",
+    "ModuleRegistry",
     "RealExecutionEngine",
     "SafetyRuntime",
     "SafetyRuntimeConfig",
     "SchedulingProjection",
+    "StageEventContribution",
+    "StageModuleOutcome",
+    "StageSlot",
     "TopologicalGapPlan",
     "WeChatVisionEngine",
+    "build_default_module_registry",
     "compute_topological_net_gaps",
     "normalize_factory_to_official",
     "normalize_factory_to_short",
