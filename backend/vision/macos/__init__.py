@@ -29,8 +29,11 @@ from backend.vision.macos.runtime import (
     build_permission_guidance,
     check_macos_permissions,
     load_macos_framework,
+    parse_lsappinfo_frontmost_output,
     probe_macos_framework_availability,
+    query_lsappinfo_frontmost_app,
     require_macos_permissions,
+    resolve_frontmost_app,
 )
 from backend.vision.macos.window_session import (
     DEFAULT_WINDOW_TITLE_KEYWORD,
@@ -77,8 +80,11 @@ __all__ = [
     "escape_applescript_string",
     "find_point_occluders_in_cg_list",
     "load_macos_framework",
+    "parse_lsappinfo_frontmost_output",
     "probe_macos_framework_availability",
     "quartz_rect_to_appkit_rect",
+    "query_lsappinfo_frontmost_app",
     "require_macos_permissions",
+    "resolve_frontmost_app",
     "select_game_window_from_cg_list",
 ]

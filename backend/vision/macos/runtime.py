@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import re
+import subprocess
 import sys
 import time
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from backend.vision.ports import InterruptCheck, OperationInterruptedError
 
@@ -171,6 +173,179 @@ def probe_macos_framework_availability(
         except MacOSPlatformError:
             result[name] = False
     return result
+
+
+_LSAPPINFO_QUOTED_NAME_RE = re.compile(r'^\s*"([^"]+)"\s+ASN:', re.MULTILINE)
+_LSAPPINFO_UNQUOTED_NAME_RE = re.compile(r"^\s*([^\s\"][^\r\n]*?)\s+ASN:", re.MULTILINE)
+_LSAPPINFO_DISPLAY_NAME_RE = re.compile(r'^\s*"?LSDisplayName"?\s*=\s*"([^"]+)"', re.MULTILINE)
+_LSAPPINFO_PID_RE = re.compile(r"\bpid\s*=\s*(\d+)\b")
+
+
+def parse_lsappinfo_frontmost_output(text: str) -> tuple[str | None, int | None]:
+    """解析 `lsappinfo info -only pid -only name <asn>` 的文本输出，返回 `(app_name, pid)`。"""
+    if not text or not isinstance(text, str):
+        return (None, None)
+
+    name: str | None = None
+    quoted_match = _LSAPPINFO_QUOTED_NAME_RE.search(text)
+    if quoted_match is not None:
+        candidate = quoted_match.group(1).strip()
+        if candidate and candidate != "[ NULL ]":
+            name = candidate
+    else:
+        unquoted_match = _LSAPPINFO_UNQUOTED_NAME_RE.search(text)
+        if unquoted_match is not None:
+            candidate = unquoted_match.group(1).strip()
+            if candidate and not candidate.startswith("ASN:") and candidate != "[ NULL ]":
+                name = candidate
+        if name is None:
+            display_match = _LSAPPINFO_DISPLAY_NAME_RE.search(text)
+            if display_match is not None:
+                candidate = display_match.group(1).strip()
+                if candidate and candidate != "[ NULL ]":
+                    name = candidate
+
+    pid: int | None = None
+    pid_match = _LSAPPINFO_PID_RE.search(text)
+    if pid_match is not None:
+        parsed_pid = int(pid_match.group(1))
+        if parsed_pid > 0:
+            pid = parsed_pid
+
+    return (name, pid)
+
+
+def _run_lsappinfo_command(
+    cmd: list[str],
+    *,
+    runner: Callable[[list[str], float], Any] | None,
+    timeout_s: float,
+) -> tuple[int, str] | None:
+    try:
+        if runner is None:
+            proc = subprocess.run(
+                cmd,
+                check=False,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+            )
+            return (int(proc.returncode), str(proc.stdout or ""))
+        result = runner(cmd, timeout_s)
+    except Exception:
+        return None
+
+    if isinstance(result, tuple) and len(result) == 2:
+        try:
+            return (int(result[0]), str(result[1] or ""))
+        except Exception:
+            return None
+    if hasattr(result, "returncode") and hasattr(result, "stdout"):
+        try:
+            return (int(result.returncode), str(result.stdout or ""))
+        except Exception:
+            return None
+    return None
+
+
+def query_lsappinfo_frontmost_app(
+    *,
+    runner: Callable[[list[str], float], Any] | None = None,
+    timeout_s: float = 1.0,
+) -> tuple[str | None, int | None]:
+    """通过 `lsappinfo` 无缓存、跨线程实时查询 macOS 当前系统前台应用的 `(name, pid)`。"""
+    timeout = max(0.05, float(timeout_s))
+    front_res = _run_lsappinfo_command(
+        ["lsappinfo", "front"],
+        runner=runner,
+        timeout_s=timeout,
+    )
+    if front_res is None:
+        return (None, None)
+    front_rc, front_stdout = front_res
+    if front_rc != 0:
+        return (None, None)
+
+    asn = ""
+    for raw_line in front_stdout.splitlines():
+        stripped = raw_line.strip()
+        if stripped:
+            asn = stripped
+            break
+    if not asn:
+        return (None, None)
+
+    info_res = _run_lsappinfo_command(
+        ["lsappinfo", "info", "-only", "pid", "-only", "name", asn],
+        runner=runner,
+        timeout_s=timeout,
+    )
+    if info_res is None:
+        return (None, None)
+    info_rc, info_stdout = info_res
+    if info_rc != 0:
+        return (None, None)
+    return parse_lsappinfo_frontmost_output(info_stdout)
+
+
+def _read_frontmost_from_workspace(ws_mod: Any) -> tuple[str | None, int | None]:
+    if ws_mod is None or not hasattr(ws_mod, "NSWorkspace"):
+        return (None, None)
+    try:
+        workspace = ws_mod.NSWorkspace.sharedWorkspace()
+        front_app = workspace.frontmostApplication() if workspace is not None else None
+        if front_app is None:
+            return (None, None)
+        front_name = str(front_app.localizedName() or "") or None
+        front_pid_raw = front_app.processIdentifier()
+        front_pid = int(front_pid_raw) if front_pid_raw is not None else None
+        return (front_name, front_pid)
+    except Exception:
+        return (None, None)
+
+
+def resolve_frontmost_app(
+    frameworks_injected: Mapping[str, Any],
+    *,
+    framework_loader: Callable[[str], Any],
+    frontmost_probe: Callable[[], tuple[str | None, int | None]] | None = None,
+) -> tuple[str | None, int | None]:
+    """统一解析系统前台应用 `(name, pid)`：
+    1. 显式注入 `frontmost_probe` 时优先调用；
+    2. 测试通过 `frameworks` 显式注入 `AppKit` 或 `Cocoa` 时直接读注入的 `NSWorkspace`（零子进程）；
+    3. 真实 macOS 运行态优先走 `query_lsappinfo_frontmost_app()` 规避 AppKit 主 RunLoop 缓存，
+       仅当返回 `(None, None)` 时回退 `NSWorkspace.sharedWorkspace().frontmostApplication()`。
+    """
+    if frontmost_probe is not None:
+        try:
+            raw_name, raw_pid = frontmost_probe()
+            name = (str(raw_name) or None) if raw_name is not None else None
+            pid = int(raw_pid) if raw_pid is not None else None
+            return (name, pid)
+        except Exception:
+            return (None, None)
+
+    if "AppKit" in frameworks_injected or "Cocoa" in frameworks_injected:
+        ws_mod: Any | None = None
+        if "AppKit" in frameworks_injected and hasattr(frameworks_injected["AppKit"], "NSWorkspace"):
+            ws_mod = frameworks_injected["AppKit"]
+        elif "Cocoa" in frameworks_injected and hasattr(frameworks_injected["Cocoa"], "NSWorkspace"):
+            ws_mod = frameworks_injected["Cocoa"]
+        return _read_frontmost_from_workspace(ws_mod)
+
+    live_name, live_pid = query_lsappinfo_frontmost_app()
+    if live_name is not None or live_pid is not None:
+        return (live_name, live_pid)
+
+    for fw_name in ("AppKit", "Cocoa"):
+        try:
+            ws_mod = framework_loader(fw_name)
+        except Exception:
+            continue
+        if hasattr(ws_mod, "NSWorkspace"):
+            return _read_frontmost_from_workspace(ws_mod)
+    return (None, None)
 
 
 class SystemRuntimeClock:
