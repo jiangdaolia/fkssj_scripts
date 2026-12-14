@@ -597,6 +597,12 @@ class IslandGatherModule(BaseGameplayModule):
             elif floater.skipped_reason:
                 floater_label = f"已跳过({floater.skipped_reason})"
 
+        floater_module_active = (
+            "island.floater" in ctx.module_outputs
+            or "island.floater" in ctx.executed_modules
+            or "island.floater" in ctx.skipped_modules
+        )
+
         header_stats: list[dict[str, Any]] = [
             {
                 "label": "战力",
@@ -613,8 +619,9 @@ class IslandGatherModule(BaseGameplayModule):
                 "color": "blue",
             },
             {"label": "收集器", "value": collector_label},
-            {"label": "漂浮物", "value": floater_label},
         ]
+        if not floater_module_active:
+            header_stats.append({"label": "漂浮物", "value": floater_label})
 
         grid_items: list[dict[str, Any]] = []
         for mat_name, st in ctx.material_statuses.items():
@@ -682,15 +689,18 @@ class IslandGatherModule(BaseGameplayModule):
                     else "未触发"
                 ),
             },
-            {
-                "label": "外海漂浮物冷却",
-                "value": (
-                    f"下次短扫 {format_shanghai_hhmmss(floater.next_due_at_ms)}"
-                    if (floater and floater.next_due_at_ms)
-                    else floater_label
-                ),
-            },
         ]
+        if not floater_module_active:
+            kv_list.append(
+                {
+                    "label": "外海漂浮物冷却",
+                    "value": (
+                        f"下次短扫 {format_shanghai_hhmmss(floater.next_due_at_ms)}"
+                        if (floater and floater.next_due_at_ms)
+                        else floater_label
+                    ),
+                }
+            )
 
         return CardContribution(
             card_name="资源",
