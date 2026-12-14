@@ -65,6 +65,74 @@ describe('日志监控抽屉纯领域引擎与 protocol:2 双路接口契约 (lo
       .toEqual({ label: '人工退让中 · 窗口失焦（Chrome）', color: 'purple' })
   })
 
+  it('启动缓冲横幅明确引导撤手，进入撤手顺延时透传 startupGraceWaiting 并展示等待撤手状态', () => {
+    const banner = { nickname: '测试角色', isStarted: true, online: true, updatedAt: 20_000 }
+    const card = { isStaticUnimplemented: false, online: true }
+
+    const countdownBanner = deriveOfflineBannerState({
+      ...banner,
+      runStatus: 'running',
+      startupSeconds: 5,
+    })
+    expect(countdownBanner).toMatchObject({
+      visible: true,
+      kind: 'starting',
+      title: '启动缓冲中 (5s)',
+    })
+    expect(countdownBanner.description).toContain('请松开键鼠，无需手动切窗或移入鼠标')
+
+    const graceEvt: EvtStatePayload = {
+      success: true,
+      protocol: 2,
+      revision: 4,
+      epoch: 'vision-1',
+      online: true,
+      limited: false,
+      stale: false,
+      runStatus: 'running',
+      updatedAt: 30_000,
+      unchanged: true,
+      modules: {},
+      startupReadyAtMs: null,
+      startupGraceWaiting: true,
+      serverNowMs: 30_000,
+      yieldReason: null,
+      yieldSource: null,
+      yieldForegroundApp: null,
+    }
+    const graceState = applyEvtStateUpdate(createEmptyRuntimeProjectionState(), graceEvt)
+    expect(graceState.startupGraceWaiting).toBe(true)
+
+    const graceBanner = deriveOfflineBannerState({
+      ...banner,
+      runStatus: graceState.runStatus,
+      startupSeconds: null,
+      startupGraceWaiting: graceState.startupGraceWaiting,
+    })
+    expect(graceBanner).toMatchObject({
+      visible: true,
+      kind: 'starting',
+      title: '启动缓冲 · 等待撤手（请松开键鼠）',
+    })
+    expect(graceBanner.description).toContain('请松开键鼠，无需手动切窗或移入鼠标')
+    expect(graceBanner.title).not.toContain('0s')
+
+    expect(
+      deriveCardStatusTag({
+        ...card,
+        runStatus: graceState.runStatus,
+        startupSeconds: null,
+        startupGraceWaiting: graceState.startupGraceWaiting,
+      })
+    ).toEqual({ label: '启动缓冲 · 等待撤手', color: 'processing' })
+
+    const clearedState = applyEvtStateUpdate(graceState, {
+      ...graceEvt,
+      startupGraceWaiting: false,
+    })
+    expect(clearedState.startupGraceWaiting).toBe(false)
+  })
+
   it('严格执行 25 类默认卡片全量零隐藏、9 个世界子面板定义，且真实引擎下 unimplemented 模块强制零假数据污染', () => {
     expect(DEFAULT_LOG_CARD_MODULES).toHaveLength(25)
     expect(WORLD_SECTION_DEFINITIONS.map((s) => s.key)).toEqual([

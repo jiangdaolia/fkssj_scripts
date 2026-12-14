@@ -437,6 +437,7 @@ class StateStore:
         metadata = json.loads(raw) if raw else {}
         return {
             "startupReadyAtMs": metadata.get("startupReadyAtMs") if status == "running" else None,
+            "startupGraceWaiting": bool(metadata.get("startupGraceWaiting")) if status == "running" else False,
             "serverNowMs": self._now_ms(),
             "yieldReason": metadata.get("yieldReason") if status == "yielding" else None,
             "yieldSource": metadata.get("yieldSource") if status == "yielding" else None,

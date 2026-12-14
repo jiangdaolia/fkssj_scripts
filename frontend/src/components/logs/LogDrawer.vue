@@ -7,7 +7,12 @@ import {
   runtimeLogsApi,
 } from '../../api/runtimeLogsApi'
 import { getServerClockOffsetMs } from '../../engine/roleLifecycleDomain'
-import { canPauseRole, canResumeRole, getStartupRemainingSeconds } from '../../engine/roleProfileDomain'
+import {
+  canPauseRole,
+  canResumeRole,
+  getStartupRemainingSeconds,
+  isStartupGraceWaiting,
+} from '../../engine/roleProfileDomain'
 import {
   consoleStore,
   pauseSingleRole,
@@ -144,8 +149,10 @@ const startupRole = computed(() => ({
   isStarted: Boolean(activeRole.value?.isStarted),
   runStatus: effectiveRunStatus.value as RoleProfile['runStatus'],
   startupReadyAtMs: currentRuntime.value?.startupReadyAtMs,
+  startupGraceWaiting: currentRuntime.value?.startupGraceWaiting,
 }))
 const startupSeconds = computed(() => getStartupRemainingSeconds(startupRole.value, effectiveNowMs.value))
+const startupGraceWaiting = computed(() => isStartupGraceWaiting(startupRole.value))
 
 const bannerAlertType = computed<'error' | 'warning' | 'info'>(() => {
   if (bannerState.value.kind === 'error') return 'error'
@@ -190,6 +197,7 @@ const bannerState = computed(() =>
     runStatus: effectiveRunStatus.value,
     updatedAt: projectionState.value.updatedAt,
     startupSeconds: startupSeconds.value,
+    startupGraceWaiting: startupGraceWaiting.value,
     yieldReason: currentRuntime.value?.yieldReason,
   })
 )

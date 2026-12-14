@@ -9,6 +9,7 @@ import {
   formatDeleteConfirmButtonText,
   getStaticSchemaOverview,
   getStartupRemainingSeconds,
+  isStartupGraceWaiting,
   tickDeleteGuardState,
 } from '../engine/roleProfileDomain'
 import type { RoleProfile } from '../types/console'
@@ -75,6 +76,38 @@ describe('启动缓冲与人工退让状态', () => {
       .toBe('人工退让中 · 窗口失焦（Chrome）')
     expect(deriveRoleStatusPresentation({ ...role, yieldReason: ' ' }).statusText)
       .toBe('人工退让中')
+  })
+
+  it('启动缓冲归零进入撤手顺延时展示等待撤手提示且绝不卡 0s，非运行态自动失效', () => {
+    const graceRole = makeRole({
+      isStarted: true,
+      runStatus: 'running',
+      startupReadyAtMs: null,
+      startupGraceWaiting: true,
+    })
+    expect(getStartupRemainingSeconds(graceRole, 20_000)).toBeNull()
+    expect(isStartupGraceWaiting(graceRole)).toBe(true)
+    expect(canPauseRole(graceRole, 20_000)).toBe(true)
+    const pres = deriveRoleStatusPresentation(graceRole, 20_000)
+    expect(pres.dotClass).toBe('syncing')
+    expect(pres.statusText).toBe('启动缓冲 · 等待撤手（请松开键鼠）')
+    expect(pres.statusText).not.toContain('0s')
+
+    // 若缓冲倒计时刚到期（startupReadyAtMs <= now）且处于顺延等待，同样不展示 0s
+    const expiredGraceRole = makeRole({
+      isStarted: true,
+      runStatus: 'running',
+      startupReadyAtMs: 20_000,
+      startupGraceWaiting: true,
+    })
+    expect(deriveRoleStatusPresentation(expiredGraceRole, 20_000).statusText).toBe(
+      '启动缓冲 · 等待撤手（请松开键鼠）'
+    )
+
+    expect(isStartupGraceWaiting({ ...graceRole, isStarted: false })).toBe(false)
+    for (const runStatus of ['paused', 'stopping', 'error', 'offline', 'resting', 'yielding', 'cooling'] as const) {
+      expect(isStartupGraceWaiting({ ...graceRole, runStatus })).toBe(false)
+    }
   })
 })
 

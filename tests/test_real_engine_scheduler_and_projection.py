@@ -1960,4 +1960,207 @@ async def test_foreground_retry_human_priority_wake_breaker_and_zero_redundant_r
             assert len(err_ev["meta"]["attempts"]) == 2
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "start_takeover",
+        "web_resume_takeover",
+        "grace_web_pause",
+        "grace_timeout_yielding",
+        "grace_focus_lost_yielding",
+    ],
+)
+async def test_startup_and_resume_foreground_grace_sync_and_cleanup(
+    tmp_path: Path, scenario: str
+) -> None:
+    """Issue #43 端到端契约：启动 10s / Web 恢复 3s 统一走前台撤手顺延，实时透出 startupGraceWaiting 与悬浮条文案，退出 100% 清理。"""
+    import asyncio
+    import httpx
+    from backend.app import create_app
+    from backend.engine.real_engine import RealExecutionEngine, RealSchedulerConfig
+    from backend.engine.safety_runtime import SafetyRuntimeConfig
+
+    start_ms = _ts_ms(2026, 12, 13, 14, 0, 0)
+    bundle, _state = _build_offline_full_cycle_harness(start_wall_ms=start_ms, busy_mode=False)
+    db_path = tmp_path / "data" / "console.db"
+    artifacts_dir = tmp_path / "data" / "runtime-artifacts"
+
+    app = create_app(
+        db_path=db_path,
+        runtime_artifacts_dir=artifacts_dir,
+        clock=bundle.clock.now_ms,
+        enable_mock_background_loop=False,
+    )
+    real_engine = RealExecutionEngine(
+        app.state.sink,
+        clock=bundle.clock.now_ms,
+        platform_ports=bundle.ports,
+        runtime_artifacts_dir=artifacts_dir,
+        scheduler_config=RealSchedulerConfig(
+            startup_delay_s=10.0,
+            resume_delay_s=3.0,
+            ship_depart_settle_s=0.0,
+            floater_scan_frames=2,
+            post_click_settle_s=0.01,
+            idle_poll_s=0.01,
+            safety_config=SafetyRuntimeConfig(
+                startup_hands_off_idle_s=3.0,
+                startup_foreground_grace_max_s=10.0,
+            ),
+        ),
+        enable_background_loop=False,
+    )
+    app.state.engines["wechat_vision"] = real_engine
+
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            acc = (
+                await client.post(
+                    "/api/game-accounts",
+                    json={
+                        "nickname": "前台顺延测试号",
+                        "channel": "微信小游戏",
+                        "serverName": "308服",
+                        "engineBinding": {
+                            "engineType": "wechat_vision",
+                            "windowTitle": "疯狂水世界",
+                        },
+                    },
+                )
+            ).json()["data"]
+            aid = acc["id"]
+
+            async def _fetch_all_runtime_views() -> tuple[dict, dict, dict, dict]:
+                listed = (await client.get("/api/game-accounts")).json()["data"][0]
+                detail = (await client.get(f"/api/game-accounts/{aid}")).json()["data"]
+                rec = (await client.get(f"/api/game-accounts/player_records?ids={aid}")).json()[
+                    "data"
+                ]["results"][0]["runtime"]
+                snap = (await client.get(f"/api/game-accounts/evt-state?id={aid}")).json()["data"]
+                return listed, detail, rec, snap
+
+            bundle.activity_monitor.set_foreground_active(True)
+            started = (await client.post(f"/api/game-accounts/{aid}/start")).json()["data"]
+            assert started["startupReadyAtMs"] == start_ms + 10_000
+            assert started["startupGraceWaiting"] is False
+            await app.state.lifecycle.drain()
+
+            if scenario == "web_resume_takeover":
+                bundle.clock.advance(2.0)
+                paused = (await client.post(f"/api/game-accounts/{aid}/pause")).json()["data"]
+                assert paused["runStatus"] == "paused"
+                assert paused["startupGraceWaiting"] is False
+                resumed = (await client.post(f"/api/game-accounts/{aid}/resume")).json()["data"]
+                assert resumed["startupReadyAtMs"] == start_ms + 5_000
+                assert resumed["startupGraceWaiting"] is False
+                # 3s 恢复缓冲走到第 2s 时用户动了一下鼠标，再过 1s 到期（idle_s = 1.0 < 3.0）
+                bundle.clock.advance(2.0)
+                bundle.activity_monitor.trigger_human_input("resume_recent_mouse")
+                bundle.clock.advance(1.0)
+            else:
+                # 10s 启动缓冲走到第 9s 时用户激活游戏窗口并动了鼠标，再过 1s 到期（idle_s = 1.0 < 3.0）
+                bundle.clock.advance(9.0)
+                bundle.activity_monitor.trigger_human_input("start_recent_mouse")
+                bundle.clock.advance(1.0)
+
+            grace_seen = asyncio.Event()
+            grace_overlay_labels: list[str] = []
+            orig_push = real_engine._push_session_snapshot
+            t_grace_enter = bundle.clock.monotonic()
+
+            async def _spy_push(session, *, now_ms: int) -> None:
+                await orig_push(session, now_ms=now_ms)
+                if session.startup_grace_waiting and not grace_seen.is_set():
+                    grace_overlay_labels.append(bundle.overlay.states[-1].label)
+                    grace_seen.set()
+
+            real_engine._push_session_snapshot = _spy_push  # type: ignore[method-assign]
+
+            if scenario == "grace_timeout_yielding":
+                def _keep_moving(clk) -> None:
+                    if clk.monotonic() - t_grace_enter < 10.5 and bundle.activity_monitor.seconds_since_last_human_input() >= 0.5:
+                        bundle.activity_monitor.trigger_human_input("keep_moving")
+
+                bundle.clock.set_slice_hook(_keep_moving)
+            elif scenario == "grace_focus_lost_yielding":
+                def _lose_focus(clk) -> None:
+                    if clk.monotonic() - t_grace_enter >= 0.3:
+                        bundle.activity_monitor.frontmost_app_name = "Google Chrome"
+                        bundle.activity_monitor.set_foreground_active(False)
+                        clk.set_slice_hook(None)
+
+                bundle.clock.set_slice_hook(_lose_focus)
+
+            # 拦截首次顺延进入时的检查，确保我们在顺延期间能验证 4 个接口都返回 startupGraceWaiting=True
+            gate_release = asyncio.Event()
+            orig_notify = real_engine.get_safety_runtime(aid)._notify_startup_grace_change  # type: ignore[union-attr]
+
+            async def _paused_notify(waiting: bool) -> None:
+                await orig_notify(waiting)
+                if waiting:
+                    await gate_release.wait()
+
+            real_engine.get_safety_runtime(aid)._notify_startup_grace_change = _paused_notify  # type: ignore[union-attr,method-assign]
+
+            task = asyncio.create_task(real_engine.step_duty_cycle(aid))
+            try:
+                await asyncio.wait_for(grace_seen.wait(), timeout=1.0)
+
+                assert grace_overlay_labels == ["启动缓冲 · 等待撤手（请松开键鼠）"]
+                for view in await _fetch_all_runtime_views():
+                    assert view["startupGraceWaiting"] is True
+                    assert view["startupReadyAtMs"] is None
+
+                if scenario == "grace_web_pause":
+                    paused = (await client.post(f"/api/game-accounts/{aid}/pause")).json()["data"]
+                    assert paused["runStatus"] == "paused"
+                    assert paused["startupGraceWaiting"] is False
+                    gate_release.set()
+                    # safety.wait_while_paused 会在后台等待；这里停止会话结束 task
+                    await asyncio.sleep(0.05)
+                    assert bundle.overlay.states[-1].status == "paused"
+                    assert bundle.overlay.states[-1].label == "手动暂停中"
+                    for view in await _fetch_all_runtime_views():
+                        assert view["startupGraceWaiting"] is False
+                    await client.post(f"/api/game-accounts/{aid}/stop")
+                    await app.state.lifecycle.drain()
+                    assert await asyncio.wait_for(task, timeout=1.0) == "stopped"
+                    return
+
+                gate_release.set()
+
+                if scenario in ("grace_timeout_yielding", "grace_focus_lost_yielding"):
+                    assert await real_engine.wait_for_status(aid, "yielding", timeout_s=1.0) == "yielding"
+                    expected_source = (
+                        "startup_human_active"
+                        if scenario == "grace_timeout_yielding"
+                        else "foreground_lost"
+                    )
+                    for view in await _fetch_all_runtime_views():
+                        assert view["startupGraceWaiting"] is False
+                        assert view["yieldSource"] == expected_source
+                    await client.post(f"/api/game-accounts/{aid}/stop")
+                    await app.state.lifecycle.drain()
+                    assert await asyncio.wait_for(task, timeout=1.0) == "stopped"
+                    return
+
+                assert await asyncio.wait_for(task, timeout=1.0) == "cycled"
+                assert bundle.window.raise_count == 0
+                assert all(st.status != "yielding" for st in bundle.overlay.states)
+                for view in await _fetch_all_runtime_views():
+                    assert view["startupGraceWaiting"] is False
+                    assert view["startupReadyAtMs"] is None
+                    assert view["yieldSource"] is None
+            finally:
+                bundle.clock.set_slice_hook(None)
+                gate_release.set()
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+
+
 

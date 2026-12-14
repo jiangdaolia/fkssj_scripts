@@ -137,6 +137,7 @@ class _RealAccountSession:
     requires_clean_hud_restart: bool = False
     startup_ready_at_ms: int | None = None
     last_startup_countdown_s: int | None = None
+    startup_grace_waiting: bool = False
     pending_window_open_jitter_until_ms: int | None = None
     observation: RealObservationState = field(default_factory=RealObservationState)
     safety: SafetyRuntime | None = None
@@ -706,6 +707,7 @@ class RealExecutionEngine:
             run_status=session.run_status,
             runtime_metadata={
                 "startupReadyAtMs": session.startup_ready_at_ms,
+                "startupGraceWaiting": bool(session.startup_grace_waiting) and session.run_status == "running",
                 **(session.safety.yield_metadata if session.safety and session.run_status == "yielding" else {}),
             },
             role_card=role_card,
@@ -774,6 +776,8 @@ class RealExecutionEngine:
                 return
             now_ms = self._now_ms()
             sess.run_status = new_status
+            if new_status != "running":
+                sess.startup_grace_waiting = False
             yield_metadata = safety.yield_metadata if new_status == "yielding" else {}
             if new_status == "paused":
                 sess.paused = True
@@ -813,6 +817,35 @@ class RealExecutionEngine:
             sess = self._sessions.get(account_id)
             return bool(sess is not None and sess.epoch == epoch and await self._startup_buffer_pending(sess))
 
+        async def _on_startup_grace_change(waiting: bool) -> None:
+            sess = self._sessions.get(account_id)
+            if sess is None or sess.epoch != epoch or sess.stopped:
+                return
+            flag = bool(waiting)
+            if sess.startup_grace_waiting == flag:
+                return
+            now_ms = self._now_ms()
+            sess.startup_grace_waiting = flag
+            if flag:
+                if sess.paused or safety.is_paused or sess.run_status != "running":
+                    sess.startup_grace_waiting = False
+                    return
+                self._sync_overlay_state(
+                    status="running",
+                    account_name=sess.account_name,
+                    show=True,
+                    label_override="启动缓冲 · 等待撤手（请松开键鼠）",
+                )
+                await self._push_session_snapshot(sess, now_ms=now_ms)
+                return
+            if not sess.paused and not safety.is_paused and sess.run_status == "running":
+                self._sync_overlay_state(
+                    status="running",
+                    account_name=sess.account_name,
+                    show=True,
+                )
+                await self._push_session_snapshot(sess, now_ms=now_ms)
+
         safety = SafetyRuntime(
             ports=ports,
             account_id=account_id,
@@ -825,6 +858,7 @@ class RealExecutionEngine:
             config=self._scheduler_config.safety_config,
             rng=self._rng,
             on_substate_change=_on_substate_change,
+            on_startup_grace_change=_on_startup_grace_change,
             stop_cycle_check=_stop_cycle_check,
             startup_buffer_pending=_pending_buffer,
         )
@@ -844,6 +878,7 @@ class RealExecutionEngine:
     def _set_startup_buffer(session: _RealAccountSession, *, now_ms: int, delay_s: float = 0.0) -> None:
         session.startup_ready_at_ms = now_ms + round(delay_s * 1000) if delay_s > 0 else None
         session.last_startup_countdown_s = math.ceil(delay_s) if delay_s > 0 else None
+        session.startup_grace_waiting = False
 
     async def _startup_buffer_pending(self, session: _RealAccountSession) -> bool:
         deadline = session.startup_ready_at_ms
@@ -1260,6 +1295,7 @@ class RealExecutionEngine:
             session = self._sessions.pop(account_id, None)
             if session is not None:
                 session.stopped = True
+                session.startup_grace_waiting = False
                 if session.safety is not None:
                     session.safety.request_stop()
                 session.wake_event.set()
@@ -1411,6 +1447,11 @@ class RealExecutionEngine:
                 status=session.run_status,
                 account_name=session.account_name,
                 show=True,
+                label_override=(
+                    "启动缓冲 · 等待撤手（请松开键鼠）"
+                    if session.run_status == "running" and session.startup_grace_waiting
+                    else None
+                ),
             )
 
         session.wake_event.set()

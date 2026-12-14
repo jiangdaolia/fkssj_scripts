@@ -137,6 +137,8 @@ class SafetyRuntimeConfig:
     foreground_retry_backoff_s: float = 0.8
     max_foreground_attempts: int = 2
     yield_background_idle_s: float | None = None
+    startup_hands_off_idle_s: float = 3.0
+    startup_foreground_grace_max_s: float = 10.0
 
     @property
     def background_idle_threshold_s(self) -> float:
@@ -227,6 +229,7 @@ class SafetyRuntime:
         config: SafetyRuntimeConfig | None = None,
         rng: random.Random | None = None,
         on_substate_change: Callable[[str], Awaitable[None] | None] | None = None,
+        on_startup_grace_change: Callable[[bool], Awaitable[None] | None] | None = None,
         stop_cycle_check: Callable[[], bool] | None = None,
         startup_buffer_pending: Callable[[], Awaitable[bool]] | None = None,
     ) -> None:
@@ -240,6 +243,7 @@ class SafetyRuntime:
         self.config = SafetyRuntimeConfig() if config is None else config
         self.rng = random.Random(42) if rng is None else rng
         self._on_substate_change = on_substate_change
+        self._on_startup_grace_change = on_startup_grace_change
         self._stop_cycle_check = stop_cycle_check
         self._startup_buffer_pending = startup_buffer_pending
 
@@ -253,6 +257,7 @@ class SafetyRuntime:
         self._user_takeover_pending = False
         self._last_foreground_failure: _ForegroundFailureContext | None = None
         self.yield_metadata: dict[str, Any] = {}
+        self.startup_grace_waiting: bool = False
 
         self.disconnect_attempts: int = 0
         self.kickoff_attempts: int = 0
@@ -542,8 +547,141 @@ class SafetyRuntime:
                 meta=meta,
             )
 
+    async def _notify_startup_grace_change(self, waiting: bool) -> None:
+        self.startup_grace_waiting = bool(waiting)
+        if self._on_startup_grace_change is not None:
+            maybe = self._on_startup_grace_change(self.startup_grace_waiting)
+            if inspect.isawaitable(maybe):
+                await maybe
+            return
+        if self.startup_grace_waiting:
+            self.ports.overlay_bar.update(
+                OverlayState(
+                    status="running",
+                    label="启动缓冲 · 等待撤手（请松开键鼠）",
+                    account_name=self.account_name,
+                    paused=False,
+                )
+            )
+        elif not self._paused and not self._stopped and self.run_status == "running":
+            self.ports.overlay_bar.update(
+                OverlayState(
+                    status="running",
+                    label="运行中",
+                    account_name=self.account_name,
+                    paused=False,
+                )
+            )
+
+    async def _wait_startup_foreground_grace(
+        self,
+        *,
+        now_s: float,
+        hands_off_idle_s: float,
+    ) -> str | None:
+        """启动缓冲到期且游戏已在前台无遮挡、但近 3s 内仍有键鼠活动时，原地短顺延等待用户撤手。"""
+        max_grace_s = max(0.0, float(self.config.startup_foreground_grace_max_s))
+        if max_grace_s <= 0.0:
+            return "startup_human_active"
+
+        monitor = self.ports.activity_monitor
+        clock = self.ports.clock
+        grace_started_s = now_s
+        initial_idle_s = monitor.seconds_since_last_human_input(now_s)
+        self._log_trajectory(
+            stage="takeover_foreground",
+            action="startup_grace_wait_start",
+            outcome="waiting",
+            detail=(
+                f"启动缓冲到期时游戏已在前台且近 {initial_idle_s:.1f}s 有键鼠活动，"
+                f"原地顺延等待撤手满 {hands_off_idle_s:g}s（上限 {max_grace_s:g}s）"
+            ),
+            meta={
+                "idleSec": round(initial_idle_s, 3),
+                "handsOffIdleSec": hands_off_idle_s,
+                "maxGraceSec": max_grace_s,
+            },
+        )
+
+        grace_cleared = False
+        await self._notify_startup_grace_change(True)
+        try:
+            while True:
+                pending = self._check_interrupt(executing=False)
+                if pending is not None:
+                    return pending
+                if self._stop_cycle_check is not None and self._stop_cycle_check():
+                    return "stopped"
+
+                cur_geom = await self._run_sync(self.ports.window.locate_window)
+                pending = self._check_interrupt(executing=False)
+                if pending is not None:
+                    return pending
+                if self._stop_cycle_check is not None and self._stop_cycle_check():
+                    return "stopped"
+                if cur_geom is None:
+                    return "window_closed"
+                if not (monitor.is_foreground_active() and not bool(cur_geom.z_occluded_by)):
+                    self._log_trajectory(
+                        stage="takeover_foreground",
+                        action="startup_grace_aborted_foreground_lost",
+                        outcome="yielding",
+                        detail="启动缓冲撤手顺延期间切离游戏前台或窗口被遮挡，立即转入常规人工退让",
+                        meta={"occluders": list(cur_geom.z_occluded_by)},
+                    )
+                    return "foreground_lost"
+
+                cur_now_s = clock.monotonic()
+                cur_idle_s = monitor.seconds_since_last_human_input(cur_now_s)
+                if cur_idle_s + 1e-9 >= hands_off_idle_s:
+                    grace_cleared = True
+                    await self._notify_startup_grace_change(False)
+                    self._acknowledge_non_emergency_interrupt()
+                    self.last_window_raised = True
+                    self._last_observed_foreground = True
+                    self._log_trajectory(
+                        stage="takeover_foreground",
+                        action="startup_grace_succeeded",
+                        outcome="succeeded",
+                        detail=(
+                            f"启动缓冲顺延 {cur_now_s - grace_started_s:.2f}s 后已连续撤手满 "
+                            f"{hands_off_idle_s:g}s，直接短路接管"
+                        ),
+                        meta={
+                            "graceElapsedSec": round(cur_now_s - grace_started_s, 3),
+                            "idleSec": round(cur_idle_s, 3),
+                        },
+                    )
+                    return self.check_interrupt()
+
+                elapsed_s = cur_now_s - grace_started_s
+                if elapsed_s + 1e-9 >= max_grace_s:
+                    self._log_trajectory(
+                        stage="takeover_foreground",
+                        action="startup_grace_timeout",
+                        outcome="yielding",
+                        detail=(
+                            f"启动缓冲顺延已达上限 {max_grace_s:g}s 仍未连续撤手满 "
+                            f"{hands_off_idle_s:g}s，转入常规人工退让"
+                        ),
+                        meta={
+                            "graceElapsedSec": round(elapsed_s, 3),
+                            "idleSec": round(cur_idle_s, 3),
+                        },
+                    )
+                    return "startup_human_active"
+
+                step = min(self.config.poll_slice_s, max(0.0, max_grace_s - elapsed_s))
+                if step <= 1e-9:
+                    return "startup_human_active"
+                await self._sleep_nonblocking(step, interrupt_check=None)
+        finally:
+            self.startup_grace_waiting = False
+            if not grace_cleared:
+                await self._notify_startup_grace_change(False)
+
     async def _prepare_takeover(self) -> str | None:
-        """在 HUD 门禁前确认本轮接管授权：支持已前台短路、0.8s 可中断短退避复试与人工输入优先。"""
+        """在 HUD 门禁前确认本轮接管授权：支持已前台短路、前台撤手短顺延、0.8s 可中断短退避复试与人工输入优先。"""
         monitor = self.ports.activity_monitor
         clock = self.ports.clock
         while True:
@@ -571,12 +709,16 @@ class SafetyRuntime:
             return "window_closed"
 
         now_s = clock.monotonic()
+        hands_off_idle_s = max(0.0, float(self.config.startup_hands_off_idle_s))
         fg_active = monitor.is_foreground_active() and not bool(geom.z_occluded_by)
         if fg_active:
             if user_initiated:
                 idle_s = monitor.seconds_since_last_human_input(now_s)
-                if idle_s < 3.0:
-                    return "startup_human_active"
+                if idle_s < hands_off_idle_s:
+                    return await self._wait_startup_foreground_grace(
+                        now_s=now_s,
+                        hands_off_idle_s=hands_off_idle_s,
+                    )
             else:
                 event = monitor.poll_interrupt()
                 if (
@@ -592,7 +734,7 @@ class SafetyRuntime:
             return self.check_interrupt()
 
         idle_s = monitor.seconds_since_last_human_input(now_s)
-        if user_initiated and idle_s < 3.0:
+        if user_initiated and idle_s < hands_off_idle_s:
             return "startup_human_active"
         if not user_initiated and idle_s < self.config.background_idle_threshold_s:
             return "wake_background_not_idle"

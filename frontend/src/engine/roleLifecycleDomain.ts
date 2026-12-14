@@ -4,7 +4,7 @@ import type {
   RoleProfile,
   RoleRunStatus,
 } from '../types/console'
-import { getStartupRemainingSeconds } from './roleProfileDomain'
+import { getStartupRemainingSeconds, isStartupGraceWaiting } from './roleProfileDomain'
 
 export const FAST_POLL_INTERVAL_MS = 1000
 export const FAST_POLL_WINDOW_MS = 8000
@@ -14,6 +14,7 @@ const BATCH_SPLIT_RE = /[\r\n,;，；]+/
 
 const CLEARED_RUNTIME_FIELDS = {
   startupReadyAtMs: null,
+  startupGraceWaiting: false,
   yieldReason: null,
   yieldSource: null,
   yieldForegroundApp: null,
@@ -101,6 +102,7 @@ export function reconcileRolesWithPlayerRecords(
       runStatus: nextRunStatus,
       epoch: rec.runtime?.epoch ?? role.epoch ?? null,
       startupReadyAtMs: rec.runtime?.startupReadyAtMs ?? null,
+      startupGraceWaiting: Boolean(rec.runtime?.startupGraceWaiting),
       serverNowMs: rec.runtime?.serverNowMs,
       yieldReason: rec.runtime?.yieldReason ?? null,
       yieldSource: rec.runtime?.yieldSource ?? null,
@@ -112,7 +114,8 @@ export function reconcileRolesWithPlayerRecords(
 
 export function resolveNextHomePollDelayMs(
   roles: ReadonlyArray<
-    Pick<RoleProfile, 'runStatus'> & Partial<Pick<RoleProfile, 'isStarted' | 'startupReadyAtMs'>>
+    Pick<RoleProfile, 'runStatus'> &
+      Partial<Pick<RoleProfile, 'isStarted' | 'startupReadyAtMs' | 'startupGraceWaiting'>>
   >,
   nowMs: number,
   fastPollUntilMs: number,
@@ -122,11 +125,12 @@ export function resolveNextHomePollDelayMs(
     return FAST_POLL_INTERVAL_MS
   }
   const needsFastPolling = roles.some(
-    ({ isStarted = false, runStatus, startupReadyAtMs }) =>
+    ({ isStarted = false, runStatus, startupReadyAtMs, startupGraceWaiting }) =>
       runStatus === 'starting' || runStatus === 'stopping' ||
       getStartupRemainingSeconds(
         { isStarted, runStatus, startupReadyAtMs }, nowMs + serverClockOffsetMs
-      ) !== null
+      ) !== null ||
+      isStartupGraceWaiting({ isStarted, runStatus, startupGraceWaiting })
   )
   return needsFastPolling ? FAST_POLL_INTERVAL_MS : REGULAR_POLL_INTERVAL_MS
 }

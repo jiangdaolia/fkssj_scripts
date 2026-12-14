@@ -73,7 +73,7 @@ export function isRoleActivelyRunning(role: Pick<RoleProfile, 'isStarted' | 'run
   )
 }
 
-type StartupRole = Pick<RoleProfile, 'isStarted' | 'runStatus' | 'startupReadyAtMs'>
+type StartupRole = Pick<RoleProfile, 'isStarted' | 'runStatus' | 'startupReadyAtMs' | 'startupGraceWaiting'>
 
 const NON_STARTUP_STATUSES = new Set<RoleProfile['runStatus']>([
   'paused', 'stopping', 'error', 'offline', 'resting', 'yielding',
@@ -87,6 +87,16 @@ export function getStartupRemainingSeconds(role: StartupRole, effectiveNowMs: nu
   return remainingSeconds > 0 ? remainingSeconds : null
 }
 
+export function isStartupGraceWaiting(
+  role: Pick<RoleProfile, 'isStarted' | 'runStatus' | 'startupGraceWaiting'>
+): boolean {
+  return (
+    role.isStarted &&
+    (role.runStatus === 'running' || role.runStatus === 'starting') &&
+    role.startupGraceWaiting === true
+  )
+}
+
 export function canPauseRole(role: StartupRole, effectiveNowMs = Date.now()): boolean {
   return (
     role.isStarted &&
@@ -94,7 +104,8 @@ export function canPauseRole(role: StartupRole, effectiveNowMs = Date.now()): bo
       role.runStatus === 'cooling' ||
       role.runStatus === 'yielding' ||
       role.runStatus === 'resting' ||
-      getStartupRemainingSeconds(role, effectiveNowMs) !== null)
+      getStartupRemainingSeconds(role, effectiveNowMs) !== null ||
+      isStartupGraceWaiting(role))
   )
 }
 
@@ -214,6 +225,10 @@ export function deriveRoleStatusPresentation(role: RoleProfile, effectiveNowMs =
   if (startupSeconds !== null) {
     dotClass = 'syncing'
     statusText = `启动缓冲中 (${startupSeconds}s)`
+    statusColor = '#0284c7'
+  } else if (isStartupGraceWaiting(role)) {
+    dotClass = 'syncing'
+    statusText = '启动缓冲 · 等待撤手（请松开键鼠）'
     statusColor = '#0284c7'
   } else if (role.runStatus === 'starting') {
     dotClass = 'syncing'

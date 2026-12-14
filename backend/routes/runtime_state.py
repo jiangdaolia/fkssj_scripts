@@ -200,6 +200,7 @@ async def get_account_evt_state(
             "stale": snap["stale"],
             "runStatus": snap["runStatus"],
             "startupReadyAtMs": snap["startupReadyAtMs"],
+            "startupGraceWaiting": snap["startupGraceWaiting"],
             "serverNowMs": snap["serverNowMs"],
             "yieldReason": snap["yieldReason"],
             "yieldSource": snap["yieldSource"],

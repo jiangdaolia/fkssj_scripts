@@ -7,6 +7,7 @@ import {
   canResumeRole,
   deriveRoleStatusPresentation,
   getStartupRemainingSeconds,
+  isStartupGraceWaiting,
 } from '../engine/roleProfileDomain'
 import {
   consoleStore,
@@ -36,6 +37,7 @@ const roleCards = computed(() => consoleStore.roles.map((role) => ({
   role,
   status: deriveRoleStatusPresentation(role, effectiveNowMs.value),
   startupSeconds: getStartupRemainingSeconds(role, effectiveNowMs.value),
+  startupGraceWaiting: isStartupGraceWaiting(role),
 })))
 
 let startupTimer: ReturnType<typeof setTimeout> | undefined
@@ -73,8 +75,8 @@ function updateStartupClock() {
 watch(
   [
     () => consoleStore.serverClockOffsetMs,
-    () => consoleStore.roles.map(({ id, isStarted, runStatus, startupReadyAtMs }) =>
-      [id, isStarted, runStatus, startupReadyAtMs]),
+    () => consoleStore.roles.map(({ id, isStarted, runStatus, startupReadyAtMs, startupGraceWaiting }) =>
+      [id, isStarted, runStatus, startupReadyAtMs, startupGraceWaiting]),
   ],
   updateStartupClock,
   { immediate: true }
@@ -99,7 +101,7 @@ function isRoleSelected(id: number): boolean {
     <a-spin :spinning="consoleStore.loading">
       <div class="accounts-grid">
         <article
-          v-for="({ role, status, startupSeconds }, idx) in roleCards"
+          v-for="({ role, status, startupSeconds, startupGraceWaiting }, idx) in roleCards"
           :key="role.id"
           class="role-card"
         >
@@ -194,6 +196,25 @@ function isRoleSelected(id: number): boolean {
               </span>
             </div>
 
+            <div
+              v-if="startupSeconds !== null || startupGraceWaiting"
+              style="
+                font-size: 12px;
+                color: #0369a1;
+                background: #f0f9ff;
+                border: 1px solid #bae6fd;
+                border-radius: 6px;
+                padding: 4px 8px;
+                margin-top: 6px;
+              "
+            >
+              {{
+                startupSeconds !== null
+                  ? '请松开键鼠，无需手动切窗或移入鼠标，缓冲结束后将自动接管。'
+                  : '检测到键鼠活动，请松开键鼠，无需手动切窗或移入鼠标，静默 3 秒后将自动接管。'
+              }}
+            </div>
+
             <!-- 3 列 15 项角色卡片摘要栅格（1:1 对应参考站首页卡片结构） -->
             <div class="role-stats-grid">
               <div class="role-stat-cell">
@@ -275,7 +296,13 @@ function isRoleSelected(id: number): boolean {
               :disabled="role.isStarted || isBusy(role.id)"
               @click="startSingleRole(role.id)"
             >
-              {{ startupSeconds === null ? '启 动' : `启动中 (${startupSeconds}s)` }}
+              {{
+                startupSeconds !== null
+                  ? `启动中 (${startupSeconds}s)`
+                  : startupGraceWaiting
+                    ? '等待撤手'
+                    : '启 动'
+              }}
             </button>
             <button
               v-if="canResumeRole(role)"
