@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import random
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1121,6 +1122,14 @@ class RealExecutionEngine:
 
             if self._platform_ports is not None:
                 ports = self._platform_ports
+                if (
+                    self._event_loop is not None
+                    and threading.current_thread() is threading.main_thread()
+                    and hasattr(ports.overlay_bar, "set_main_thread_dispatcher")
+                ):
+                    ports.overlay_bar.set_main_thread_dispatcher(
+                        self._event_loop.call_soon_threadsafe
+                    )
                 ports.activity_monitor.reset_emergency_stop()
                 session.safety = self._build_safety_runtime(
                     ports=ports,

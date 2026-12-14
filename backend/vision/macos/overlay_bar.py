@@ -149,9 +149,19 @@ class _AppKitOverlayPanelDriver:
         *,
         on_button_click: Callable[[], None],
         frameworks: Mapping[str, Any] | None = None,
+        main_thread_dispatcher: Callable[[Callable[[], None]], None] | None = None,
+        enforce_main_thread: bool | None = None,
     ) -> None:
         self._on_button_click = on_button_click
         self._injected: dict[str, Any] = dict(frameworks) if frameworks is not None else {}
+        self._main_thread_dispatcher = main_thread_dispatcher
+        # 真实 macOS AppKit 严禁在后台线程操作 NSWindow/NSPanel（否则触发 SIGTRAP）；
+        # 注入伪框架单测默认允许任意线程，也可显式传 enforce_main_thread=True 回归校验。
+        self._enforce_main_thread: bool = (
+            bool(enforce_main_thread)
+            if enforce_main_thread is not None
+            else (not bool(self._injected))
+        )
         self._panel: Any = None
         self._dot_view: Any = None
         self._label_field: Any = None
@@ -161,6 +171,23 @@ class _AppKitOverlayPanelDriver:
         self._unavailable: bool = False
         self._panel_width: float = 447.0
         self._panel_height: float = DEFAULT_OVERLAY_HEIGHT_PT
+
+    def set_main_thread_dispatcher(
+        self, dispatcher: Callable[[Callable[[], None]], None] | None
+    ) -> None:
+        self._main_thread_dispatcher = dispatcher
+
+    def _run_on_main_thread(self, fn: Callable[[], None]) -> None:
+        if not self._enforce_main_thread or threading.current_thread() is threading.main_thread():
+            fn()
+            return
+        dispatcher = self._main_thread_dispatcher
+        if dispatcher is None:
+            return
+        try:
+            dispatcher(fn)
+        except Exception:
+            return
 
     def _create_button_target(self) -> Any:
         cocoa = self._injected.get("Cocoa")
@@ -286,58 +313,72 @@ class _AppKitOverlayPanelDriver:
             return False
 
     def show(self) -> None:
-        if self._ensure_panel() and self._panel is not None:
-            self._panel.orderFrontRegardless()
+        def _do_show() -> None:
+            if self._ensure_panel() and self._panel is not None:
+                self._panel.orderFrontRegardless()
+
+        self._run_on_main_thread(_do_show)
 
     def hide(self) -> None:
-        if self._panel is not None:
-            self._panel.orderOut_(None)
+        def _do_hide() -> None:
+            if self._panel is not None:
+                self._panel.orderOut_(None)
+
+        self._run_on_main_thread(_do_hide)
 
     def set_frame(self, quartz_rect: tuple[float, float, float, float]) -> None:
-        if not self._ensure_panel() or self._panel is None or self._appkit is None:
-            return
-        screen_h = 1080.0
-        try:
-            main_screen = self._appkit.NSScreen.mainScreen()
-            if main_screen is not None:
-                screen_h = float(main_screen.frame().size.height)
-        except Exception:
-            pass
-        ax, ay, aw, ah = quartz_rect_to_appkit_rect(quartz_rect, screen_height_pt=screen_h)
-        self._panel_width = aw
-        self._panel_height = ah
-        ns_rect = self._appkit.NSMakeRect(ax, ay, aw, ah)
-        self._panel.setFrame_display_(ns_rect, True)
-        self._layout_subviews(aw, ah)
+        def _do_set_frame() -> None:
+            if not self._ensure_panel() or self._panel is None or self._appkit is None:
+                return
+            screen_h = 1080.0
+            try:
+                main_screen = self._appkit.NSScreen.mainScreen()
+                if main_screen is not None:
+                    screen_h = float(main_screen.frame().size.height)
+            except Exception:
+                pass
+            ax, ay, aw, ah = quartz_rect_to_appkit_rect(quartz_rect, screen_height_pt=screen_h)
+            self._panel_width = aw
+            self._panel_height = ah
+            ns_rect = self._appkit.NSMakeRect(ax, ay, aw, ah)
+            self._panel.setFrame_display_(ns_rect, True)
+            self._layout_subviews(aw, ah)
+
+        self._run_on_main_thread(_do_set_frame)
 
     def render(self, *, text: str, button_title: str, color_hex: str) -> None:
-        if not self._ensure_panel() or self._panel is None:
-            return
-        try:
-            self._panel.setTitle_(text)
-        except Exception:
-            pass
-        if self._label_field is not None:
+        def _do_render() -> None:
+            if not self._ensure_panel() or self._panel is None:
+                return
             try:
-                self._label_field.setStringValue_(text)
+                self._panel.setTitle_(text)
             except Exception:
                 pass
-        if self._toggle_btn is not None:
-            try:
-                self._toggle_btn.setTitle_(button_title)
-            except Exception:
-                pass
-        if self._dot_view is not None and self._appkit is not None:
-            try:
-                r, g, b = _parse_hex_color(color_hex)
-                ns_color_cls = getattr(self._appkit, "NSColor", None)
-                layer = self._dot_view.layer() if hasattr(self._dot_view, "layer") else None
-                if ns_color_cls is not None and layer is not None:
-                    color = ns_color_cls.colorWithCalibratedRed_green_blue_alpha_(r, g, b, 1.0)
-                    cg_color = color.CGColor() if hasattr(color, "CGColor") else color
-                    layer.setBackgroundColor_(cg_color)
-            except Exception:
-                pass
+            if self._label_field is not None:
+                try:
+                    self._label_field.setStringValue_(text)
+                except Exception:
+                    pass
+            if self._toggle_btn is not None:
+                try:
+                    self._toggle_btn.setTitle_(button_title)
+                except Exception:
+                    pass
+            if self._dot_view is not None and self._appkit is not None:
+                try:
+                    r, g, b = _parse_hex_color(color_hex)
+                    ns_color_cls = getattr(self._appkit, "NSColor", None)
+                    layer = self._dot_view.layer() if hasattr(self._dot_view, "layer") else None
+                    if ns_color_cls is not None and layer is not None:
+                        color = ns_color_cls.colorWithCalibratedRed_green_blue_alpha_(
+                            r, g, b, 1.0
+                        )
+                        cg_color = color.CGColor() if hasattr(color, "CGColor") else color
+                        layer.setBackgroundColor_(cg_color)
+                except Exception:
+                    pass
+
+        self._run_on_main_thread(_do_render)
 
 
 class MacOSOverlayBar:
@@ -370,6 +411,14 @@ class MacOSOverlayBar:
             )
         else:
             self._driver = _HeadlessOverlayPanelDriver()
+
+    def set_main_thread_dispatcher(
+        self, dispatcher: Callable[[Callable[[], None]], None] | None
+    ) -> None:
+        """注册主线程派发器（如主线程 asyncio event loop 的 call_soon_threadsafe），避免工作线程触发 AppKit SIGTRAP。"""
+        setter = getattr(self._driver, "set_main_thread_dispatcher", None)
+        if callable(setter):
+            setter(dispatcher)
 
     @property
     def visible(self) -> bool:

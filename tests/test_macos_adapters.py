@@ -966,3 +966,89 @@ async def test_real_execution_engine_supports_explicit_di_lazy_factory_and_permi
         ev["status"] == "error" and "屏幕录制" in ev.get("errorReason", "") and "辅助功能" in ev.get("errorReason", "")
         for ev in events
     )
+
+
+def test_appkit_overlay_driver_never_executes_appkit_on_worker_thread() -> None:
+    """工作线程调用 _AppKitOverlayPanelDriver 必须经主线程派发器转发或安全跳过，绝不可在后台线程触碰 AppKit 触发 SIGTRAP。"""
+    import threading
+    from backend.vision.macos.overlay_bar import _AppKitOverlayPanelDriver
+
+    called_threads: list[int] = []
+    main_tid = threading.main_thread().ident
+
+    class _FakePanel:
+        def setFloatingPanel_(self, _v: bool) -> None: ...
+        def setBecomesKeyOnlyIfNeeded_(self, _v: bool) -> None: ...
+        def setHidesOnDeactivate_(self, _v: bool) -> None: ...
+        def setLevel_(self, _v: int) -> None: ...
+        def setCollectionBehavior_(self, _v: int) -> None: ...
+        def contentView(self):
+            return None
+        def orderFrontRegardless(self) -> None:
+            called_threads.append(threading.get_ident())
+        def orderOut_(self, _sender) -> None:
+            called_threads.append(threading.get_ident())
+        def setFrame_display_(self, _rect, _display: bool) -> None:
+            called_threads.append(threading.get_ident())
+        def setTitle_(self, _title: str) -> None:
+            called_threads.append(threading.get_ident())
+
+    class _FakePanelCls:
+        @classmethod
+        def alloc(cls):
+            return cls()
+
+        def initWithContentRect_styleMask_backing_defer_(self, *_args):
+            return _FakePanel()
+
+    fake_appkit = SimpleNamespace(
+        NSApp=object(),
+        NSMakeRect=lambda x, y, w, h: (x, y, w, h),
+        NSPanel=_FakePanelCls,
+        NSScreen=SimpleNamespace(mainScreen=lambda: None),
+    )
+
+    # 1. 未注册主线程派发器时：后台线程调用绝不执行 AppKit 方法
+    driver_no_dispatch = _AppKitOverlayPanelDriver(
+        on_button_click=lambda: None,
+        frameworks={"AppKit": fake_appkit},
+        enforce_main_thread=True,
+    )
+    t1 = threading.Thread(
+        target=lambda: (
+            driver_no_dispatch.set_frame((0.0, 10.0, 300.0, 28.0)),
+            driver_no_dispatch.show(),
+            driver_no_dispatch.render(text="巡检中", button_title="暂停", color_hex="#10b981"),
+            driver_no_dispatch.hide(),
+        )
+    )
+    t1.start()
+    t1.join(timeout=5.0)
+    assert called_threads == []
+
+    # 2. 注册主线程派发器时：后台线程调用被收集入派发队列，仅在主线程执行
+    queued: list = []
+    driver_with_dispatch = _AppKitOverlayPanelDriver(
+        on_button_click=lambda: None,
+        frameworks={"AppKit": fake_appkit},
+        main_thread_dispatcher=queued.append,
+        enforce_main_thread=True,
+    )
+    t2 = threading.Thread(
+        target=lambda: (
+            driver_with_dispatch.show(),
+            driver_with_dispatch.render(text="退让中", button_title="暂停", color_hex="#f59e0b"),
+            driver_with_dispatch.hide(),
+        )
+    )
+    t2.start()
+    t2.join(timeout=5.0)
+    assert called_threads == []
+    assert len(queued) == 3
+
+    # 在主线程消费队列后，所有 AppKit 调用均严格落在主线程
+    for fn in queued:
+        fn()
+    assert len(called_threads) == 3
+    assert all(tid == main_tid for tid in called_threads)
+
