@@ -5,6 +5,8 @@ export interface BackendRuntimeHealth {
   startedAtMs: number
   bootGitHead: string | null
   currentGitHead: string | null
+  bootCodeMtimeMs?: number | null
+  bootFrontendDistMtimeMs?: number | null
   stale: boolean
   reasons: string[]
   staleSummary: string

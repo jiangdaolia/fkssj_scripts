@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import os
+import socket
 import subprocess
+import sys
+import time
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -46,6 +49,8 @@ def test_runtime_version_clean_when_all_inputs_match(tmp_path: Path) -> None:
         "startedAtMs": 1_000,
         "bootGitHead": "007ccb4abcdef1234567890abcdef12345678901",
         "currentGitHead": "007ccb4abcdef1234567890abcdef12345678901",
+        "bootCodeMtimeMs": tracker.boot_code_mtime_ms,
+        "bootFrontendDistMtimeMs": tracker.boot_frontend_dist_mtime_ms,
         "stale": False,
         "reasons": [],
         "staleSummary": "",
@@ -171,9 +176,8 @@ def test_runtime_version_degrades_gracefully_in_non_git_directory(tmp_path: Path
     backend_dir.mkdir()
     (backend_dir / "app.py").write_text("x = 1\n", encoding="utf-8")
 
-    full_sha, short_sha = _git_head(tmp_path)
+    full_sha = _git_head(tmp_path)
     assert full_sha is None
-    assert short_sha is None
 
     tracker = RuntimeVersionTracker(
         backend_dir,
@@ -230,9 +234,8 @@ def test_git_head_reads_explicit_repo_root_without_hanging(tmp_path: Path) -> No
         check=True,
     )
 
-    full_sha, short_sha = _git_head(repo)
+    full_sha = _git_head(repo)
     assert full_sha is not None and len(full_sha) == 40
-    assert short_sha == full_sha[:7]
 
 
 def test_api_health_endpoint_preserves_existing_fields_and_returns_fresh_runtime(
@@ -271,7 +274,91 @@ def test_api_health_endpoint_preserves_existing_fields_and_returns_fresh_runtime
     assert runtime["startedAtMs"] > 1_000_000_000_000
     assert runtime["bootGitHead"] is not None
     assert runtime["currentGitHead"] == runtime["bootGitHead"]
+    assert isinstance(runtime["bootCodeMtimeMs"], int)
+    assert runtime["bootCodeMtimeMs"] > 0
+    assert isinstance(runtime["bootFrontendDistMtimeMs"], int)
+    assert runtime["bootFrontendDistMtimeMs"] > 0
     assert runtime["stale"] is False
     assert runtime["reasons"] == []
     assert runtime["staleSummary"] == ""
     assert runtime["restartCommand"] == "./scripts/restart_console.sh"
+
+
+def test_restart_console_refuses_to_kill_same_repo_non_uvicorn_listener(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    script_path = repo_root / "scripts" / "restart_console.sh"
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    # 模拟同仓非 uvicorn 监听进程（命令行显式携带 repo_root，但不包含 uvicorn + backend.app:app）
+    dummy_proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "http.server",
+            str(port),
+            "--bind",
+            "127.0.0.1",
+            "--directory",
+            str(repo_root),
+        ],
+        cwd=repo_root,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    spawned_pid: int | None = None
+    try:
+        ready = False
+        for _ in range(50):
+            if dummy_proc.poll() is not None:
+                break
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.1):
+                    ready = True
+                    break
+            except OSError:
+                time.sleep(0.05)
+        assert ready, "测试用同仓非 uvicorn 监听进程未能在预期时间内就绪"
+
+        env = {
+            **os.environ,
+            "HOST": "127.0.0.1",
+            "PORT": str(port),
+            "LOG_FILE": str(tmp_path / "restart.log"),
+        }
+        completed = subprocess.run(
+            ["bash", str(script_path)],
+            cwd=repo_root,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        for line in completed.stdout.splitlines():
+            if line.startswith("PID: "):
+                try:
+                    spawned_pid = int(line.split("PID: ", 1)[1].strip())
+                except ValueError:
+                    spawned_pid = None
+
+        assert completed.returncode == 1
+        assert "非本控制台进程占用" in completed.stderr
+        assert dummy_proc.poll() is None, "同仓非 uvicorn 进程不应被重启脚本误杀"
+    finally:
+        if spawned_pid is not None:
+            try:
+                os.kill(spawned_pid, 15)
+            except OSError:
+                pass
+        if dummy_proc.poll() is None:
+            dummy_proc.terminate()
+            try:
+                dummy_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                dummy_proc.kill()
+                dummy_proc.wait(timeout=5)

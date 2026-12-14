@@ -69,6 +69,7 @@ from backend.engine.real_projection import (
     next_hosting_window_open_ms,
 )
 from backend.engine.safety_runtime import (
+    STARTUP_GRACE_OVERLAY_LABEL,
     EpochDegradationRegistry,
     SafetyRuntime,
     SafetyRuntimeConfig,
@@ -834,7 +835,7 @@ class RealExecutionEngine:
                     status="running",
                     account_name=sess.account_name,
                     show=True,
-                    label_override="启动缓冲 · 等待撤手（请松开键鼠）",
+                    label_override=STARTUP_GRACE_OVERLAY_LABEL,
                 )
                 await self._push_session_snapshot(sess, now_ms=now_ms)
                 return
@@ -1448,7 +1449,7 @@ class RealExecutionEngine:
                 account_name=session.account_name,
                 show=True,
                 label_override=(
-                    "启动缓冲 · 等待撤手（请松开键鼠）"
+                    STARTUP_GRACE_OVERLAY_LABEL
                     if session.run_status == "running" and session.startup_grace_waiting
                     else None
                 ),

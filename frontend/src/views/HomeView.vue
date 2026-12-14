@@ -11,6 +11,7 @@ import {
 } from '../engine/roleProfileDomain'
 import {
   consoleStore,
+  extendFastPollWindow,
   moveRoleOrder,
   pauseSingleRole,
   pollPlayerRecordsOnce,
@@ -69,7 +70,10 @@ function updateStartupClock() {
   }
   activeStartupDeadlines = nextDeadlines
   if (nextDeadlines.size > 0) startupTimer = setTimeout(updateStartupClock, nextTickMs)
-  if (needsReconcile) void pollPlayerRecordsOnce(true)
+  if (needsReconcile) {
+    extendFastPollWindow()
+    void pollPlayerRecordsOnce(true)
+  }
 }
 
 watch(

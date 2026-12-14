@@ -1,9 +1,13 @@
-import { describe, expect, it } from 'vitest'
+import { createRenderer, h, nextTick, type App } from 'vue'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   CursorExpiredError,
   createRuntimeLogsApi,
   fetchEvtHistoryWithGoneFallback,
+  runtimeLogsApi,
 } from '../api/runtimeLogsApi'
+import LogDrawer from '../components/logs/LogDrawer.vue'
+import LogModuleCard from '../components/logs/LogModuleCard.vue'
 import { buildFallbackAccountCapabilities } from '../engine/capabilities'
 import {
   DEFAULT_LOG_CARD_MODULES,
@@ -30,7 +34,12 @@ import {
   sanitizeCardPreferences,
   toggleCardVisibility,
 } from '../engine/logDrawerDomain'
-import type { EvtHistoryResponse, EvtStatePayload } from '../types/logDrawer'
+import type { RoleProfile } from '../types/console'
+import type { EvtHistoryResponse, EvtStatePayload, ProjectedModuleCard } from '../types/logDrawer'
+
+vi.mock('ant-design-vue', () => ({
+  message: { error: vi.fn(), info: vi.fn(), success: vi.fn() },
+}))
 
 describe('日志监控抽屉纯领域引擎与 protocol:2 双路接口契约 (logDrawerDomain & runtimeLogsApi)', () => {
   it('快照修订未变时仍更新运行态，横幅和模块徽章显示缓冲与退让原因', () => {
@@ -558,5 +567,250 @@ describe('日志监控抽屉纯领域引擎与 protocol:2 双路接口契约 (lo
     await poller.handleVisibilityChange()
     expect(tickCalls).toBe(1)
     poller.stop()
+  })
+})
+
+interface RenderNode {
+  tag: string
+  text: string
+  props: Record<string, unknown>
+  children: RenderNode[]
+  parent: RenderNode | null
+}
+
+function createMemoryNode(tag: string, text = ''): RenderNode {
+  return { tag, text, props: {}, children: [], parent: null }
+}
+
+function removeMemoryNode(node: RenderNode): void {
+  if (!node.parent) return
+  const idx = node.parent.children.indexOf(node)
+  if (idx >= 0) node.parent.children.splice(idx, 1)
+  node.parent = null
+}
+
+const memoryRenderer = createRenderer<RenderNode, RenderNode>({
+  createElement: (tag) => createMemoryNode(tag),
+  createText: (text) => createMemoryNode('#text', text),
+  createComment: () => createMemoryNode('#comment'),
+  setText: (node, text) => {
+    node.text = text
+  },
+  setElementText: (node, text) => {
+    node.text = text
+    node.children = []
+  },
+  patchProp: (node, key, _, value) => {
+    node.props[key] = value
+  },
+  insert: (node, parent, anchor) => {
+    removeMemoryNode(node)
+    const index = anchor ? parent.children.indexOf(anchor) : parent.children.length
+    parent.children.splice(index, 0, node)
+    node.parent = parent
+  },
+  remove: removeMemoryNode,
+  parentNode: (node) => node.parent,
+  nextSibling: (node) => node.parent?.children[node.parent.children.indexOf(node) + 1] ?? null,
+})
+
+function collectNodes(node: RenderNode): RenderNode[] {
+  return [node, ...node.children.flatMap(collectNodes)]
+}
+
+function collectText(node: RenderNode): string {
+  return collectNodes(node)
+    .map((item) => item.text)
+    .join('')
+    .trim()
+}
+
+function registerAntStubs(app: App<RenderNode>): void {
+  app.component('a-tag', (props: Record<string, unknown>, { slots }) =>
+    h('span', { class: 'a-tag-stub', color: props.color }, slots.default?.())
+  )
+  app.component('a-alert', (props: Record<string, unknown>) =>
+    h('div', {
+      class: 'a-alert-stub',
+      message: props.message,
+      description: props.description,
+    })
+  )
+  for (const name of ['drawer', 'spin', 'button', 'checkbox']) {
+    app.component(`a-${name}`, (_, { slots }) => h('div', slots.default?.()))
+  }
+  for (const name of ['select', 'modal', 'input', 'switch']) {
+    app.component(`a-${name}`, () => null)
+  }
+}
+
+function makeProjectedCard(overrides: Partial<ProjectedModuleCard> = {}): ProjectedModuleCard {
+  return {
+    module: '工厂',
+    shortLabel: '工厂',
+    capability: 'connected',
+    badgeText: '已实现',
+    isStaticUnimplemented: false,
+    userHidden: false,
+    standaloneActive: true,
+    standaloneNote: '',
+    updatedAt: 30_000,
+    latest: null,
+    layout: null,
+    world: null,
+    chat: null,
+    ...overrides,
+  }
+}
+
+function makeGraceRole(overrides: Partial<RoleProfile> = {}): RoleProfile {
+  return {
+    id: 1,
+    nickname: '深海开拓者',
+    accountCode: 'local_01',
+    channel: '微信小游戏',
+    serverName: '110服',
+    serverNo: '110',
+    sortOrder: 0,
+    isStarted: true,
+    runStatus: 'running',
+    isOnline: true,
+    startupReadyAtMs: null,
+    startupGraceWaiting: true,
+    serverNowMs: 30_000,
+    engineBinding: { engineType: 'wechat_vision' },
+    configRevision: 1,
+    roleCard: {
+      level: 1,
+      powerText: '--',
+      diamondText: '--',
+      goldText: '--',
+      guildName: '未同步',
+      arenaRank: '--',
+      leagueRankText: '--',
+      leagueScoreText: '--',
+      leagueDanText: '--',
+      cargoRemainingText: '--',
+      worldBossText: '--',
+      guildAidTimes: 0,
+      guildOrderTimes: 0,
+      season: '110服',
+      seasonRemainingText: '--',
+      chipMineText: '--',
+      updatedAtText: '--',
+    },
+    ...overrides,
+  }
+}
+
+describe('LogModuleCard 与 LogDrawer 撤手顺延态透传', () => {
+  let mounted: App<RenderNode> | undefined
+
+  afterEach(() => {
+    mounted?.unmount()
+    mounted = undefined
+    vi.restoreAllMocks()
+  })
+
+  it('LogModuleCard 默认 startupGraceWaiting=false 显示在线同步，传入 true 时渲染等待撤手标签', () => {
+    const baseProps = {
+      card: makeProjectedCard(),
+      nowMs: 30_000,
+      snapshotUpdatedAtMs: 30_000,
+      online: true,
+      runStatus: 'running',
+      startupSeconds: null,
+      yieldReason: null,
+      moduleEvents: [],
+      moduleEventCount: 0,
+    }
+
+    const defaultRoot = createMemoryNode('root')
+    const defaultApp = memoryRenderer.createApp({
+      render: () => h(LogModuleCard, baseProps),
+    })
+    registerAntStubs(defaultApp)
+    defaultApp.mount(defaultRoot)
+    mounted = defaultApp
+    const defaultTag = collectNodes(defaultRoot).find((n) => n.props.class === 'a-tag-stub')
+    expect(defaultTag).toBeDefined()
+    expect(collectText(defaultTag!)).toBe('在线同步')
+    defaultApp.unmount()
+
+    const graceRoot = createMemoryNode('root')
+    const graceApp = memoryRenderer.createApp({
+      render: () => h(LogModuleCard, { ...baseProps, startupGraceWaiting: true }),
+    })
+    registerAntStubs(graceApp)
+    graceApp.mount(graceRoot)
+    mounted = graceApp
+    const graceTag = collectNodes(graceRoot).find((n) => n.props.class === 'a-tag-stub')
+    expect(graceTag).toBeDefined()
+    expect(collectText(graceTag!)).toBe('启动缓冲 · 等待撤手')
+  })
+
+  it('LogDrawer 处于撤手顺延期时与横幅数据源一致，每张已实现模块卡片均显示等待撤手标签', async () => {
+    const evtState: EvtStatePayload = {
+      success: true,
+      protocol: 2,
+      revision: 4,
+      epoch: 'vision-1',
+      online: true,
+      limited: false,
+      stale: false,
+      runStatus: 'running',
+      updatedAt: 30_000,
+      unchanged: false,
+      engineType: 'wechat_vision',
+      capabilities: { 工厂: 'connected', 资源: 'connected' },
+      modules: {},
+      startupReadyAtMs: null,
+      startupGraceWaiting: true,
+      serverNowMs: 30_000,
+      yieldReason: null,
+      yieldSource: null,
+      yieldForegroundApp: null,
+    }
+    const emptyHistory: EvtHistoryResponse = {
+      success: true,
+      protocol: 2,
+      epoch: 'vision-1',
+      events: [],
+      nextCursor: null,
+      liveCursor: null,
+      hasMore: false,
+      availableFrom: 0,
+      modules: [],
+    }
+    vi.spyOn(runtimeLogsApi, 'getEvtState').mockResolvedValue(evtState)
+    vi.spyOn(runtimeLogsApi, 'getEvtHistory').mockResolvedValue(emptyHistory)
+    vi.spyOn(runtimeLogsApi, 'getCardPrefs').mockResolvedValue({
+      version: 1,
+      order: ['工厂', '资源'],
+      hidden: [],
+    })
+
+    const role = makeGraceRole()
+    const root = createMemoryNode('root')
+    const app = memoryRenderer.createApp({
+      render: () => h(LogDrawer, { open: true, roleId: role.id, roles: [role] }),
+    })
+    registerAntStubs(app)
+    app.mount(root)
+    mounted = app
+
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    await nextTick()
+
+    const bannerAlert = collectNodes(root).find(
+      (n) => n.props.class === 'a-alert-stub' && String(n.props.message).includes('等待撤手')
+    )
+    expect(bannerAlert).toBeDefined()
+
+    const tagLabels = collectNodes(root)
+      .filter((n) => n.props.class === 'a-tag-stub')
+      .map((n) => collectText(n))
+    expect(tagLabels.filter((label) => label === '启动缓冲 · 等待撤手')).toHaveLength(2)
+    expect(tagLabels).not.toContain('在线同步')
   })
 })

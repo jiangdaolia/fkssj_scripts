@@ -35,6 +35,7 @@ from backend.vision.ports import (
 # 网络加载 / 断线 / 手机顶号弹窗 OCR 识别 ROI 与安全重连按钮坐标（全部远离 9 类付费硬黑名单）
 NETWORK_STATUS_ROI: tuple[int, int, int, int] = (160, 560, 735, 1180)
 RECONNECT_CONFIRM_SAFE_PT: tuple[float, float] = (447.0, 1020.0)
+STARTUP_GRACE_OVERLAY_LABEL = "启动缓冲 · 等待撤手（请松开键鼠）"
 
 LOADING_KEYWORDS: tuple[str, ...] = (
     "加载中",
@@ -558,7 +559,7 @@ class SafetyRuntime:
             self.ports.overlay_bar.update(
                 OverlayState(
                     status="running",
-                    label="启动缓冲 · 等待撤手（请松开键鼠）",
+                    label=STARTUP_GRACE_OVERLAY_LABEL,
                     account_name=self.account_name,
                     paused=False,
                 )
