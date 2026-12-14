@@ -36,6 +36,7 @@ from backend.vision.ports import (
     ActivityEvent,
     ActivityKind,
     CapturedFrame,
+    ForegroundRaiseDiagnostics,
     InterruptCheck,
     NotificationPayload,
     OcrLine,
@@ -155,6 +156,7 @@ class FrameSequenceWindowSession:
         repeat_last: bool = True,
         window_present: bool = True,
         on_raise: Callable[[], None] | None = None,
+        raise_diagnostics: ForegroundRaiseDiagnostics | None = None,
     ) -> None:
         self._clock = clock
         self._geometry = geometry if geometry is not None else default_test_window_geometry()
@@ -165,10 +167,19 @@ class FrameSequenceWindowSession:
         self._streaming: bool = False
         self.stream_fps: float = 6.0
         self._on_raise = on_raise
+        self._last_raise_diagnostics: ForegroundRaiseDiagnostics | None = raise_diagnostics
         self.raise_count: int = 0
         self.stream_start_count: int = 0
         self.stream_stop_count: int = 0
         self.capture_count: int = 0
+
+    @property
+    def last_raise_diagnostics(self) -> ForegroundRaiseDiagnostics | None:
+        return self._last_raise_diagnostics
+
+    @last_raise_diagnostics.setter
+    def last_raise_diagnostics(self, value: ForegroundRaiseDiagnostics | None) -> None:
+        self._last_raise_diagnostics = value
 
     def _coerce(self, item: FrameSpec, idx: int) -> CapturedFrame:
         if isinstance(item, CapturedFrame):

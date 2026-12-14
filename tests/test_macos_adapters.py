@@ -251,6 +251,15 @@ def test_macos_window_session_axraise_single_capture_and_stream_lifecycle() -> N
     chat_win = FakeAXWin("微信")
     game_win = FakeAXWin("疯狂水世界")
 
+    def _elem_label(elem: object) -> str:
+        if hasattr(elem, "title"):
+            return str(getattr(elem, "title"))
+        if isinstance(elem, tuple) and len(elem) >= 2:
+            return f"{elem[0]}:{elem[1]}"
+        return str(elem)
+
+    front_state = {"pid": 9999, "name": "Google Chrome"}
+
     fake_as = SimpleNamespace(
         AXUIElementCreateApplication=lambda pid: ("ax_app", pid),
         AXUIElementCopyAttributeValue=lambda elem, attr, _unused: (
@@ -259,10 +268,10 @@ def test_macos_window_session_axraise_single_capture_and_stream_lifecycle() -> N
             else (0, elem.title) if attr == "AXTitle" else (0, True) if attr == "AXMinimized" else (-1, None)
         ),
         AXUIElementPerformAction=lambda elem, action: (
-            ax_actions.append((elem.title, action)) or 0
+            ax_actions.append((_elem_label(elem), action)) or 0
         ),
         AXUIElementSetAttributeValue=lambda elem, attr, val: (
-            ax_actions.append((elem.title, f"set:{attr}={val}")) or 0
+            ax_actions.append((_elem_label(elem), f"set:{attr}={val}")) or 0
         ),
     )
 
@@ -272,6 +281,8 @@ def test_macos_window_session_axraise_single_capture_and_stream_lifecycle() -> N
 
         def activateWithOptions_(self, opts: int) -> bool:
             activated_pids.append(self.pid)
+            front_state["pid"] = self.pid
+            front_state["name"] = "WeChat"
             return True
 
     fake_cocoa = SimpleNamespace(
@@ -279,6 +290,16 @@ def test_macos_window_session_axraise_single_capture_and_stream_lifecycle() -> N
             runningApplicationWithProcessIdentifier_=lambda pid: FakeRunningApp(pid)
         ),
         NSApplicationActivateIgnoringOtherApps=2,
+    )
+    fake_appkit = SimpleNamespace(
+        NSWorkspace=SimpleNamespace(
+            sharedWorkspace=lambda: SimpleNamespace(
+                frontmostApplication=lambda: SimpleNamespace(
+                    processIdentifier=lambda: front_state["pid"],
+                    localizedName=lambda: front_state["name"],
+                )
+            )
+        )
     )
 
     # 构造带左侧福利边栏（展开态 1722x1674）且含行对齐填充的伪 BGRA 图像
@@ -407,6 +428,7 @@ def test_macos_window_session_axraise_single_capture_and_stream_lifecycle() -> N
             "Quartz": fake_quartz,
             "ApplicationServices": fake_as,
             "Cocoa": fake_cocoa,
+            "AppKit": fake_appkit,
             "ScreenCaptureKit": fake_sck,
             "CoreMedia": fake_core_media,
         },
@@ -427,7 +449,13 @@ def test_macos_window_session_axraise_single_capture_and_stream_lifecycle() -> N
 
     assert session.raise_window(geom) is True
     assert activated_pids == [4321]
-    assert ax_actions == [("疯狂水世界", "AXRaise"), ("疯狂水世界", "set:AXMain=True")]
+    assert ax_actions == [
+        ("ax_app:4321", "set:AXFrontmost=True"),
+        ("疯狂水世界", "AXRaise"),
+        ("疯狂水世界", "set:AXMain=True"),
+    ]
+    assert session.last_raise_diagnostics is not None
+    assert session.last_raise_diagnostics.hit_layer == "layer1_ax_appkit"
 
     frame = session.capture_frame()
     assert frame.frame_bgr.shape == (REF_WIN_H, REF_WIN_W, 3)
@@ -871,6 +899,55 @@ def test_build_macos_platform_ports_assembles_all_six_protocols_and_guards_permi
     assert isinstance(ports.clock, RuntimeClock)
     assert isinstance(ports.notifier, Notifier)
 
+    # 验证 build_macos_platform_ports 已自动将 window 的脚本输入窗口期标记绑定到 activity_monitor
+    # 行为验证：构造仅允许 Layer 3 点击生效的窗口与框架，触发一次 raise_window 后，
+    # 紧随的无标签 MouseMoved 落在脚本窗口期内不会被 activity_monitor 误判为人类输入。
+    bind_clock = VirtualClock(start_monotonic_s=50.0)
+    bind_frameworks, bind_state, _ = _build_raise_escalation_harness(
+        front_pid=9999,
+        front_name="Google Chrome",
+        on_cg_post=lambda st, rec: (
+            st.__setitem__("front_pid", 4321),
+            st.__setitem__("front_name", "WeChat"),
+        )
+        if rec["type"] == 2  # kCGEventLeftMouseUp
+        else None,
+    )
+    bind_q = bind_frameworks["Quartz"]
+    bind_q.CGPreflightScreenCaptureAccess = lambda: True
+    bind_q.kCGEventKeyDown = 10
+    bind_q.kCGEventRightMouseDown = 3
+    bind_q.kCGEventOtherMouseDown = 25
+    bind_q.kCGEventLeftMouseDragged = 6
+    bind_q.kCGEventScrollWheel = 22
+    bind_q.kCGEventTapDisabledByTimeout = 0xFFFFFFFE
+    bind_q.kCGEventTapDisabledByUserInput = 0xFFFFFFFF
+    bind_q.kCGKeyboardEventKeycode = 9
+    bind_q.kCGEventFlagMaskControl = 1 << 18
+    bind_q.kCGEventFlagMaskShift = 1 << 17
+    bind_q.CGEventGetIntegerValueField = lambda ev, field: ev.get(field, 0)
+    bind_q.CGEventGetFlags = lambda ev: ev.get("flags", 0)
+    bind_q.CGSessionCopyCurrentDictionary = lambda: {"CGSSessionScreenIsLocked": False}
+    bind_frameworks["ApplicationServices"].AXIsProcessTrusted = lambda: True
+    bind_frameworks["Vision"] = SimpleNamespace()
+    bind_frameworks["ScreenCaptureKit"] = SimpleNamespace()
+    bind_frameworks["CoreMedia"] = SimpleNamespace()
+
+    bound_ports = build_macos_platform_ports(
+        clock=bind_clock,
+        frameworks=bind_frameworks,
+        use_native_overlay=False,
+        check_permissions=True,
+    )
+    assert bound_ports.window.raise_window() is True
+    assert len(bind_state["posted_events"]) == 3
+    # 模拟点击后 0.05s 内到达一条无标签鼠标移动，若未自动绑定脚本窗口期将误触发 human_input
+    bound_ports.activity_monitor.process_cg_event(
+        bind_q.kCGEventMouseMoved, {bind_q.kCGEventSourceUserData: 0}
+    )
+    assert bound_ports.activity_monitor.poll_interrupt() is None
+    assert bound_ports.activity_monitor.seconds_since_last_human_input() == float("inf")
+
 
 @pytest.mark.asyncio
 async def test_real_execution_engine_supports_explicit_di_lazy_factory_and_permission_safe_stop(
@@ -1066,4 +1143,781 @@ def test_appkit_overlay_driver_never_executes_appkit_on_worker_thread() -> None:
         fn()
     assert len(called_threads) == 3
     assert all(tid == main_tid for tid in called_threads)
+
+
+# ---------------------------------------------------------------------------
+# Issue #42 Slice 1: 前置诊断值对象、标题栏安全点/点级遮挡、三级前置升级链与自动绑定
+# ---------------------------------------------------------------------------
+
+
+def test_foreground_raise_diagnostics_is_immutable_json_safe_and_configurable_on_fake_session() -> None:
+    """ForegroundRaiseDiagnostics 不可变、可 JSON 序列化，且 FrameSequenceWindowSession 支持读写 last_raise_diagnostics。"""
+    import json
+    from dataclasses import FrozenInstanceError
+    from backend.vision import ForegroundRaiseDiagnostics, FrameSequenceWindowSession
+
+    diag = ForegroundRaiseDiagnostics(
+        succeeded=False,
+        hit_layer="failed",
+        frontmost_app="Google Chrome",
+        frontmost_pid=8888,
+        target_pid=4242,
+        target_window_id=9001,
+        occluders=("Google Chrome:托管控制台",),
+        titlebar_point_pt=(298.5, 82.0),
+        titlebar_occluders=("Finder:通知",),
+        layers=(
+            {"layer": "layer1_ax_appkit", "status": "timeout", "activateOk": True},
+            {"layer": "layer3_titlebar_click", "status": "blocked_by_occluder", "occluders": ("Finder:通知",)},
+        ),
+        aborted_by=None,
+    )
+
+    with pytest.raises(FrozenInstanceError):
+        diag.succeeded = True  # type: ignore[misc]
+
+    exported = diag.to_dict()
+    encoded = json.dumps(exported, ensure_ascii=False)
+    decoded = json.loads(encoded)
+    assert decoded["succeeded"] is False
+    assert decoded["hitLayer"] == "failed"
+    assert decoded["frontmostApp"] == "Google Chrome"
+    assert decoded["frontmostPid"] == 8888
+    assert decoded["targetPid"] == 4242
+    assert decoded["targetWindowId"] == 9001
+    assert decoded["occluders"] == ["Google Chrome:托管控制台"]
+    assert decoded["titlebarPointPt"] == [298.5, 82.0]
+    assert decoded["titlebarOccluders"] == ["Finder:通知"]
+    assert decoded["layers"][1]["occluders"] == ["Finder:通知"]
+    assert decoded["abortedBy"] is None
+
+    frame = np.zeros((REF_WIN_H, REF_WIN_W, 3), dtype=np.uint8)
+    session = FrameSequenceWindowSession(frames=[frame])
+    assert session.last_raise_diagnostics is None
+    session.last_raise_diagnostics = diag
+    assert session.last_raise_diagnostics == diag
+
+    session_with_init = FrameSequenceWindowSession(frames=[frame], raise_diagnostics=diag)
+    assert session_with_init.last_raise_diagnostics == diag
+
+
+def test_compute_safe_titlebar_click_point_handles_collapsed_expanded_and_narrow_windows() -> None:
+    """标题栏安全点击点严格落于顶部 44pt 中线，避开左右控件区，兼容侧栏展开并在过窄/过矮时拒点。"""
+    from backend.vision.macos.window_session import compute_safe_titlebar_click_point
+
+    # 1. 收起态（447x837，x=100, y=60）：避开左三键 (0..100) 与右胶囊 (w-150..w)
+    collapsed = default_test_window_geometry(sidebar_expanded=False)
+    pt_c = compute_safe_titlebar_click_point(collapsed)
+    assert pt_c is not None
+    cx, cy = pt_c
+    assert cy == pytest.approx(collapsed.y_pt + 22.0)
+    assert collapsed.x_pt + 100.0 < cx < collapsed.x_pt + collapsed.w_pt - 150.0
+    assert cx == pytest.approx(collapsed.x_pt + 198.5)
+
+    # 2. 侧栏展开态（861x837，x=100, y=60）：落在右侧 9:16 画布顶部标题栏安全中段
+    expanded = default_test_window_geometry(sidebar_expanded=True)
+    pt_e = compute_safe_titlebar_click_point(expanded)
+    assert pt_e is not None
+    ex, ey = pt_e
+    assert ey == pytest.approx(expanded.y_pt + 22.0)
+    # 展开态画布约在 [x+414, x+861]，安全中段应避开左侧福利边栏及右侧 150pt 胶囊区
+    assert expanded.x_pt + 414.0 + 80.0 < ex < expanded.x_pt + expanded.w_pt - 150.0
+    assert ex == pytest.approx(expanded.x_pt + 602.5, abs=1.0)
+
+    # 3. 窗口过窄（左安全区 >= 右安全区）或过矮（h_pt < 44）严格返回 None
+    too_narrow = WindowGeometry(
+        window_id=1, pid=10, owner="WeChat", title="疯狂水世界",
+        x_pt=0.0, y_pt=0.0, w_pt=240.0, h_pt=600.0, sidebar_expanded=False,
+    )
+    assert compute_safe_titlebar_click_point(too_narrow) is None
+
+    too_short = WindowGeometry(
+        window_id=2, pid=10, owner="WeChat", title="疯狂水世界",
+        x_pt=0.0, y_pt=0.0, w_pt=447.0, h_pt=30.0, sidebar_expanded=False,
+    )
+    assert compute_safe_titlebar_click_point(too_short) is None
+
+
+def test_find_point_occluders_checks_point_hit_ignores_lower_and_twin_windows() -> None:
+    """点击点级遮挡检测仅判定点击点上方层-0窗口，放行下半区遮挡/同框双生窗/ignore_pids/非层-0窗口。"""
+    from backend.vision.macos.window_session import (
+        compute_safe_titlebar_click_point,
+        find_point_occluders_in_cg_list,
+    )
+
+    game_geom = default_test_window_geometry(sidebar_expanded=False)  # x=100, y=60, w=447, h=837
+    click_pt = compute_safe_titlebar_click_point(game_geom)
+    assert click_pt is not None  # (298.5, 82.0)
+
+    cg_windows = [
+        # 上层非 layer-0 悬浮条（如本应用自身悬浮状态条），应忽略
+        {
+            "kCGWindowLayer": 3,
+            "kCGWindowNumber": 10,
+            "kCGWindowOwnerPID": 777,
+            "kCGWindowOwnerName": "Python",
+            "kCGWindowName": "Overlay",
+            "kCGWindowBounds": {"X": 100, "Y": 60, "Width": 447, "Height": 100},
+        },
+        # 上层在 ignore_pids 中的窗口，应忽略
+        {
+            "kCGWindowLayer": 0,
+            "kCGWindowNumber": 11,
+            "kCGWindowOwnerPID": 888,
+            "kCGWindowOwnerName": "Helper",
+            "kCGWindowName": "Ignored",
+            "kCGWindowBounds": {"X": 100, "Y": 60, "Width": 447, "Height": 100},
+        },
+        # 上层同框双生窗口（与目标窗口偏差 < 4pt），应忽略
+        {
+            "kCGWindowLayer": 0,
+            "kCGWindowNumber": 12,
+            "kCGWindowOwnerPID": 4243,
+            "kCGWindowOwnerName": "WeChatAppEx",
+            "kCGWindowName": "疯狂水世界",
+            "kCGWindowBounds": {"X": 101, "Y": 61, "Width": 447, "Height": 837},
+        },
+        # 上层仅遮挡游戏画布下半区（y=400..900），未覆盖标题栏点 (298.5, 82.0)
+        {
+            "kCGWindowLayer": 0,
+            "kCGWindowNumber": 13,
+            "kCGWindowOwnerPID": 900,
+            "kCGWindowOwnerName": "Google Chrome",
+            "kCGWindowName": "半遮挡画布",
+            "kCGWindowBounds": {"X": 100, "Y": 400, "Width": 500, "Height": 500},
+        },
+        # 目标游戏窗口
+        {
+            "kCGWindowLayer": 0,
+            "kCGWindowNumber": game_geom.window_id,
+            "kCGWindowOwnerPID": game_geom.pid,
+            "kCGWindowOwnerName": "WeChat",
+            "kCGWindowName": "疯狂水世界",
+            "kCGWindowBounds": {"X": 100, "Y": 60, "Width": 447, "Height": 837},
+        },
+        # 下层窗口（在目标窗口之后），即便覆盖坐标也不计为遮挡
+        {
+            "kCGWindowLayer": 0,
+            "kCGWindowNumber": 14,
+            "kCGWindowOwnerPID": 901,
+            "kCGWindowOwnerName": "Finder",
+            "kCGWindowName": "下层窗口",
+            "kCGWindowBounds": {"X": 0, "Y": 0, "Width": 1200, "Height": 900},
+        },
+    ]
+
+    # 画布下半区被遮挡，但标题栏安全点无遮挡 -> 返回空列表
+    assert (
+        find_point_occluders_in_cg_list(
+            cg_windows, game_geom, click_pt, ignore_pids={888}
+        )
+        == []
+    )
+
+    # 在目标窗口之前插入一个直接压住标题栏安全点 (298.5, 82.0) 的层-0窗口 -> 必须检出
+    occluding_top = {
+        "kCGWindowLayer": 0,
+        "kCGWindowNumber": 15,
+        "kCGWindowOwnerPID": 902,
+        "kCGWindowOwnerName": "Google Chrome",
+        "kCGWindowName": "托管控制台",
+        "kCGWindowBounds": {"X": 200, "Y": 50, "Width": 300, "Height": 120},
+    }
+    assert find_point_occluders_in_cg_list(
+        [occluding_top, *cg_windows], game_geom, click_pt, ignore_pids={888}
+    ) == ["Google Chrome:托管控制台"]
+
+
+def _build_raise_escalation_harness(
+    *,
+    front_pid: int = 9999,
+    front_name: str = "Google Chrome",
+    game_pid: int = 4321,
+    game_window_id: int = 777,
+    sidebar_expanded: bool = False,
+    cg_windows_provider=None,
+    on_activate=None,
+    on_ax_raise=None,
+    on_cg_post=None,
+    use_cocoa_workspace_only: bool = False,
+):
+    """构造可编程的 macOS 窗口前置三级升级链伪框架夹具（零 PyObjC、零真实 sleep）。"""
+    state: dict[str, object] = {
+        "front_pid": front_pid,
+        "front_name": front_name,
+        "ax_calls": [],
+        "activate_calls": [],
+        "posted_events": [],
+        "cg_queries": 0,
+    }
+    w_pt = 861.0 if sidebar_expanded else 447.0
+    default_game_win = {
+        "kCGWindowLayer": 0,
+        "kCGWindowNumber": game_window_id,
+        "kCGWindowOwnerPID": game_pid,
+        "kCGWindowOwnerName": "WeChat",
+        "kCGWindowName": "疯狂水世界",
+        "kCGWindowBounds": {"X": 100.0, "Y": 60.0, "Width": w_pt, "Height": 837.0},
+    }
+
+    class _FakeAXWin:
+        def __init__(self, title: str) -> None:
+            self.title = title
+
+    game_ax_win = _FakeAXWin("疯狂水世界")
+    chat_ax_win = _FakeAXWin("微信")
+
+    def _elem_label(elem: object) -> str:
+        if hasattr(elem, "title"):
+            return str(getattr(elem, "title"))
+        if isinstance(elem, tuple) and len(elem) >= 2:
+            return f"{elem[0]}:{elem[1]}"
+        return str(elem)
+
+    def _ax_perform(elem: object, action: str) -> int:
+        state["ax_calls"].append((_elem_label(elem), action))
+        if on_ax_raise is not None and action == "AXRaise":
+            on_ax_raise(state, elem)
+        return 0
+
+    def _ax_set(elem: object, attr: str, val: object) -> int:
+        state["ax_calls"].append((_elem_label(elem), f"set:{attr}={val}"))
+        return 0
+
+    fake_as = SimpleNamespace(
+        AXUIElementCreateApplication=lambda pid: ("ax_app", pid),
+        AXUIElementCopyAttributeValue=lambda elem, attr, _u: (
+            (0, [chat_ax_win, game_ax_win])
+            if attr == "AXWindows"
+            else (0, elem.title) if attr == "AXTitle" else (-1, None)
+        ),
+        AXUIElementPerformAction=_ax_perform,
+        AXUIElementSetAttributeValue=_ax_set,
+    )
+
+    class _FakeRunningApp:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+
+        def activateWithOptions_(self, opts: int) -> bool:
+            state["activate_calls"].append((self.pid, opts))
+            if on_activate is not None:
+                return bool(on_activate(state, self.pid, opts))
+            return True
+
+    fake_workspace = SimpleNamespace(
+        sharedWorkspace=lambda: SimpleNamespace(
+            frontmostApplication=lambda: SimpleNamespace(
+                processIdentifier=lambda: state["front_pid"],
+                localizedName=lambda: state["front_name"],
+            )
+        )
+    )
+    fake_cocoa = SimpleNamespace(
+        NSRunningApplication=SimpleNamespace(
+            runningApplicationWithProcessIdentifier_=lambda pid: _FakeRunningApp(pid)
+        ),
+        NSApplicationActivateIgnoringOtherApps=2,
+    )
+    if use_cocoa_workspace_only:
+        fake_cocoa.NSWorkspace = fake_workspace
+
+    fake_appkit = SimpleNamespace(NSWorkspace=fake_workspace)
+
+    class _FakeCGEvent:
+        def __init__(self, ev_type: int, pt: tuple[float, float]) -> None:
+            self.ev_type = ev_type
+            self.pt = pt
+            self.fields: dict[int, int] = {}
+
+    def _cg_window_list(_opt: int, _wid: int):
+        state["cg_queries"] = int(state["cg_queries"]) + 1
+        if cg_windows_provider is not None:
+            return cg_windows_provider(state, default_game_win)
+        return [default_game_win]
+
+    def _cg_post(tap: int, ev: _FakeCGEvent) -> None:
+        record = {
+            "tap": tap,
+            "type": ev.ev_type,
+            "pt": ev.pt,
+            "fields": dict(ev.fields),
+            "raw_event": ev,
+        }
+        state["posted_events"].append(record)
+        if on_cg_post is not None:
+            on_cg_post(state, record)
+
+    fake_quartz = SimpleNamespace(
+        CGMainDisplayID=lambda: 1,
+        kCGWindowListOptionOnScreenOnly=1,
+        kCGWindowListExcludeDesktopElements=16,
+        kCGNullWindowID=0,
+        kCGHIDEventTap=0,
+        kCGMouseButtonLeft=0,
+        kCGEventMouseMoved=5,
+        kCGEventLeftMouseDown=1,
+        kCGEventLeftMouseUp=2,
+        kCGEventSourceUserData=42,
+        CGWindowListCopyWindowInfo=_cg_window_list,
+        CGPointMake=lambda x, y: (float(x), float(y)),
+        CGEventCreateMouseEvent=lambda _src, ev_type, pt, _btn: _FakeCGEvent(ev_type, pt),
+        CGEventSetIntegerValueField=lambda ev, field_id, val: ev.fields.__setitem__(
+            int(field_id), int(val)
+        ),
+        CGEventPost=_cg_post,
+    )
+
+    frameworks: dict[str, object] = {
+        "Quartz": fake_quartz,
+        "ApplicationServices": fake_as,
+        "Cocoa": fake_cocoa,
+    }
+    if not use_cocoa_workspace_only:
+        frameworks["AppKit"] = fake_appkit
+
+    return frameworks, state, default_game_win
+
+
+def test_macos_window_session_short_circuits_when_already_frontmost_without_occlusion() -> None:
+    """游戏已在前台且无 Z 序遮挡时，raise_window 零 AX/AppKit/命令/CGEvent 调用并记录 already_frontmost。"""
+    frameworks, state, _ = _build_raise_escalation_harness(
+        front_pid=4321,
+        front_name="WeChat",
+        use_cocoa_workspace_only=True,  # 同时验证无 AppKit 时回退 Cocoa.NSWorkspace
+    )
+    clock = VirtualClock(start_monotonic_s=50.0)
+    cmd_calls: list[list[str]] = []
+    session = MacOSWindowSession(
+        clock=clock,
+        frameworks=frameworks,
+        command_runner=lambda cmd: cmd_calls.append(cmd) or 0,
+    )
+
+    assert session.is_game_window_frontmost() is True
+    assert session.raise_window() is True
+    assert state["ax_calls"] == []
+    assert state["activate_calls"] == []
+    assert state["posted_events"] == []
+    assert cmd_calls == []
+    assert clock.total_slept_s == 0.0
+
+    diag = session.last_raise_diagnostics
+    assert diag is not None
+    assert diag.succeeded is True
+    assert diag.hit_layer == "already_frontmost"
+    assert diag.frontmost_app == "WeChat"
+    assert diag.frontmost_pid == 4321
+    assert diag.target_pid == 4321
+    assert diag.target_window_id == 777
+    assert diag.occluders == ()
+
+
+def test_macos_window_session_layer1_combines_ax_appkit_and_returns_early_on_50ms_poll() -> None:
+    """Layer 1 依次执行 AXFrontmost + activateWithOptions_ + AXRaise + AXMain，并在 50ms 轮询就绪后立即提前返回。"""
+    clock = VirtualClock(start_monotonic_s=100.0)
+    frameworks, state, _ = _build_raise_escalation_harness(
+        front_pid=9999,
+        front_name="Google Chrome",
+    )
+
+    # 模拟系统在 100ms（2 次 50ms 轮询步进）后完成前台切换，而非立即生效
+    def _switch_after_100ms(clk: VirtualClock) -> None:
+        if clk.monotonic() >= 100.10 - 1e-9:
+            state["front_pid"] = 4321
+            state["front_name"] = "WeChat"
+
+    clock.set_slice_hook(_switch_after_100ms)
+    cmd_calls: list[list[str]] = []
+    session = MacOSWindowSession(
+        clock=clock,
+        frameworks=frameworks,
+        command_runner=lambda cmd: cmd_calls.append(cmd) or 0,
+    )
+
+    assert session.raise_window() is True
+    assert state["ax_calls"] == [
+        ("ax_app:4321", "set:AXFrontmost=True"),
+        ("疯狂水世界", "AXRaise"),
+        ("疯狂水世界", "set:AXMain=True"),
+    ]
+    assert len(state["activate_calls"]) == 1
+    assert cmd_calls == []
+    assert state["posted_events"] == []
+    # 在 0.10s 提前返回，绝不等待满 0.60s
+    assert clock.total_slept_s == pytest.approx(0.10, abs=1e-6)
+
+    diag = session.last_raise_diagnostics
+    assert diag is not None
+    assert diag.succeeded is True
+    assert diag.hit_layer == "layer1_ax_appkit"
+    assert diag.frontmost_app == "WeChat"
+    assert any(layer.get("layer") == "layer1_ax_appkit" and layer.get("activateOk") is True for layer in diag.layers)
+
+
+def test_macos_window_session_poll_aborts_immediately_on_interrupt_check() -> None:
+    """轮询等待期间命中 interrupt_check 时立即中止前置，绝不升级到 Layer 2/3，并记录 aborted_by。"""
+    clock = VirtualClock(start_monotonic_s=200.0)
+    frameworks, state, _ = _build_raise_escalation_harness(
+        front_pid=9999,
+        front_name="Google Chrome",
+    )
+    sys_activate_calls: list[int] = []
+    session = MacOSWindowSession(
+        clock=clock,
+        frameworks=frameworks,
+        system_activator=lambda geom: sys_activate_calls.append(geom.pid) or (True, "mock"),
+    )
+    # 在第 1 次 50ms 切片后模拟人类键鼠介入
+    session.set_interrupt_check(
+        lambda: "human_input" if clock.monotonic() >= 200.05 - 1e-9 else None
+    )
+
+    assert session.raise_window() is False
+    assert clock.total_slept_s == pytest.approx(0.05, abs=1e-6)
+    assert sys_activate_calls == []
+    assert state["posted_events"] == []
+
+    diag = session.last_raise_diagnostics
+    assert diag is not None
+    assert diag.succeeded is False
+    assert diag.hit_layer == "failed"
+    assert diag.aborted_by == "human_input"
+
+
+def test_macos_window_session_layer2_activates_wechat_and_re_raises_game_above_chat_window() -> None:
+    """Layer 1 超时后升级 Layer 2 执行 osascript 激活微信，并立即 AXRaise/AXMain 压回主聊天窗后通过复检。"""
+    clock = VirtualClock(start_monotonic_s=300.0)
+    chat_occluding = {"active": False}
+    events_order: list[str] = []
+
+    def _cg_provider(_state, game_win):
+        if chat_occluding["active"]:
+            chat_win = {
+                "kCGWindowLayer": 0,
+                "kCGWindowNumber": 778,
+                "kCGWindowOwnerPID": 4321,
+                "kCGWindowOwnerName": "WeChat",
+                "kCGWindowName": "微信",
+                "kCGWindowBounds": {"X": 80.0, "Y": 40.0, "Width": 700.0, "Height": 700.0},
+            }
+            return [chat_win, game_win]
+        return [game_win]
+
+    def _on_ax_raise(_state, elem) -> None:
+        events_order.append(f"ax_raise:{elem.title}")
+        # 只有系统激活把微信切前台后，紧跟的 AXRaise 才将聊天窗压回下层
+        if chat_occluding["active"] and elem.title == "疯狂水世界":
+            chat_occluding["active"] = False
+
+    frameworks, state, _ = _build_raise_escalation_harness(
+        front_pid=9999,
+        front_name="Google Chrome",
+        cg_windows_provider=_cg_provider,
+        on_ax_raise=_on_ax_raise,
+    )
+
+    cmds: list[list[str]] = []
+
+    def _fake_runner(cmd: list[str]) -> int:
+        cmds.append(cmd)
+        events_order.append("osascript_activate")
+        # 模拟系统激活微信后，微信进入前台但主聊天窗一同抬起盖住小游戏
+        state["front_pid"] = 4321
+        state["front_name"] = "WeChat"
+        chat_occluding["active"] = True
+        return 0
+
+    session = MacOSWindowSession(
+        clock=clock,
+        frameworks=frameworks,
+        command_runner=_fake_runner,
+    )
+
+    assert session.raise_window() is True
+    assert len(cmds) == 1
+    assert cmds[0][:2] == ["osascript", "-e"]
+    assert 'com.tencent.xinWeChat' in cmds[0][2]
+    assert events_order == ["ax_raise:疯狂水世界", "osascript_activate", "ax_raise:疯狂水世界"]
+    assert state["posted_events"] == []
+
+    diag = session.last_raise_diagnostics
+    assert diag is not None
+    assert diag.succeeded is True
+    assert diag.hit_layer == "layer2_system_activate"
+    assert diag.frontmost_app == "WeChat"
+    assert diag.occluders == ()
+    layer_names = [layer.get("layer") for layer in diag.layers]
+    assert layer_names == ["layer1_ax_appkit", "layer2_system_activate"]
+
+
+def test_macos_window_session_layer2_does_not_claim_success_when_chat_window_still_occludes_game() -> None:
+    """Layer 2 激活微信后若主聊天窗仍遮挡《疯狂水世界》，绝不误判前置成功，且在诊断中保留遮挡者。"""
+    clock = VirtualClock(start_monotonic_s=400.0)
+    chat_occluding = {"active": False}
+
+    def _cg_provider(_state, game_win):
+        if chat_occluding["active"]:
+            chat_win = {
+                "kCGWindowLayer": 0,
+                "kCGWindowNumber": 779,
+                "kCGWindowOwnerPID": 4321,
+                "kCGWindowOwnerName": "WeChat",
+                "kCGWindowName": "微信",
+                "kCGWindowBounds": {"X": 80.0, "Y": 40.0, "Width": 700.0, "Height": 700.0},
+            }
+            return [chat_win, game_win]
+        return [game_win]
+
+    frameworks, state, _ = _build_raise_escalation_harness(
+        front_pid=9999,
+        front_name="Google Chrome",
+        cg_windows_provider=_cg_provider,
+    )
+
+    def _activate_with_persistent_chat(_geom: WindowGeometry) -> tuple[bool, str]:
+        state["front_pid"] = 4321
+        state["front_name"] = "WeChat"
+        chat_occluding["active"] = True
+        return (True, "mock_system_activate")
+
+    session = MacOSWindowSession(
+        clock=clock,
+        frameworks=frameworks,
+        system_activator=_activate_with_persistent_chat,
+    )
+
+    assert session.raise_window() is False
+    diag = session.last_raise_diagnostics
+    assert diag is not None
+    assert diag.succeeded is False
+    assert diag.hit_layer == "failed"
+    assert diag.frontmost_app == "WeChat"
+    assert diag.occluders == ("WeChat:微信",)
+    layer2 = next(layer for layer in diag.layers if layer.get("layer") == "layer2_system_activate")
+    assert layer2["status"] == "timeout"
+    assert layer2["occluders"] == ["WeChat:微信"]
+
+
+def test_macos_window_session_layer3_clicks_unoccluded_titlebar_even_when_lower_canvas_is_occluded() -> None:
+    """Layer 1-2 失败后，即使游戏画布下半区被部分遮挡，只要标题栏安全点无遮挡即放行带签名点击并前置成功。"""
+    clock = VirtualClock(start_monotonic_s=500.0)
+    lower_occluded = {"active": True}
+    marked_windows: list[float] = []
+
+    def _cg_provider(_state, game_win):
+        if lower_occluded["active"]:
+            # 仅遮挡游戏画布下半区 y=400..900，未遮挡顶部 44pt 标题栏点 (298.5, 82.0)
+            bottom_win = {
+                "kCGWindowLayer": 0,
+                "kCGWindowNumber": 801,
+                "kCGWindowOwnerPID": 9999,
+                "kCGWindowOwnerName": "Google Chrome",
+                "kCGWindowName": "半遮挡画布",
+                "kCGWindowBounds": {"X": 100.0, "Y": 400.0, "Width": 500.0, "Height": 500.0},
+            }
+            return [bottom_win, game_win]
+        return [game_win]
+
+    def _on_cg_post(st, rec) -> None:
+        if rec["type"] == 2:  # kCGEventLeftMouseUp
+            st["front_pid"] = 4321
+            st["front_name"] = "WeChat"
+            lower_occluded["active"] = False
+
+    frameworks, state, _ = _build_raise_escalation_harness(
+        front_pid=9999,
+        front_name="Google Chrome",
+        cg_windows_provider=_cg_provider,
+        on_cg_post=_on_cg_post,
+    )
+    session = MacOSWindowSession(
+        clock=clock,
+        frameworks=frameworks,
+        system_activator=lambda _g: (False, "osascript_denied"),
+        script_input_window_marker=lambda dur: marked_windows.append(dur),
+    )
+
+    assert session.raise_window() is True
+    assert len(marked_windows) == 1
+    assert marked_windows[0] >= 0.25
+
+    posted = state["posted_events"]
+    assert [ev["type"] for ev in posted] == [5, 1, 2]  # MouseMoved -> LeftMouseDown -> LeftMouseUp
+    assert all(ev["pt"] == pytest.approx((298.5, 82.0)) for ev in posted)
+    assert all(ev["fields"].get(42) == SCRIPT_EVENT_USER_DATA_TAG for ev in posted)
+
+    diag = session.last_raise_diagnostics
+    assert diag is not None
+    assert diag.succeeded is True
+    assert diag.hit_layer == "layer3_titlebar_click"
+    assert diag.titlebar_point_pt == pytest.approx((298.5, 82.0))
+    assert diag.titlebar_occluders == ()
+    assert diag.frontmost_app == "WeChat"
+    assert diag.occluders == ()
+    assert [layer.get("layer") for layer in diag.layers] == [
+        "layer1_ax_appkit",
+        "layer2_system_activate",
+        "layer3_titlebar_click",
+    ]
+
+
+def test_macos_window_session_layer3_refuses_click_when_titlebar_point_is_occluded() -> None:
+    """标题栏安全点击点上方存在层-0遮挡窗口时，Layer 3 严禁发送任何 CGEvent 并记录 titlebar_occluders。"""
+    clock = VirtualClock(start_monotonic_s=600.0)
+    marked_windows: list[float] = []
+
+    def _cg_provider(_state, game_win):
+        top_chrome = {
+            "kCGWindowLayer": 0,
+            "kCGWindowNumber": 802,
+            "kCGWindowOwnerPID": 9999,
+            "kCGWindowOwnerName": "Google Chrome",
+            "kCGWindowName": "托管控制台",
+            "kCGWindowBounds": {"X": 150.0, "Y": 40.0, "Width": 400.0, "Height": 200.0},
+        }
+        return [top_chrome, game_win]
+
+    frameworks, state, _ = _build_raise_escalation_harness(
+        front_pid=9999,
+        front_name="Google Chrome",
+        cg_windows_provider=_cg_provider,
+    )
+    session = MacOSWindowSession(
+        clock=clock,
+        frameworks=frameworks,
+        system_activator=lambda _g: (False, "osascript_denied"),
+        script_input_window_marker=lambda dur: marked_windows.append(dur),
+    )
+
+    assert session.raise_window() is False
+    assert state["posted_events"] == []
+    assert marked_windows == []
+
+    diag = session.last_raise_diagnostics
+    assert diag is not None
+    assert diag.succeeded is False
+    assert diag.hit_layer == "failed"
+    assert diag.titlebar_point_pt == pytest.approx((298.5, 82.0))
+    assert diag.titlebar_occluders == ("Google Chrome:托管控制台",)
+    layer3 = next(layer for layer in diag.layers if layer.get("layer") == "layer3_titlebar_click")
+    assert layer3["status"] == "blocked_by_occluder"
+    assert layer3["titlebarOccluders"] == ["Google Chrome:托管控制台"]
+
+
+def test_macos_window_session_layer3_refuses_click_when_window_is_too_narrow() -> None:
+    """窗口过窄导致标题栏无安全点击中段时，Layer 3 严格拒点且零 CGEvent。"""
+    clock = VirtualClock(start_monotonic_s=650.0)
+
+    def _cg_provider(_state, game_win):
+        narrow_win = dict(game_win)
+        narrow_win["kCGWindowBounds"] = {"X": 100.0, "Y": 60.0, "Width": 245.0, "Height": 600.0}
+        return [narrow_win]
+
+    frameworks, state, _ = _build_raise_escalation_harness(
+        front_pid=9999,
+        front_name="Google Chrome",
+        cg_windows_provider=_cg_provider,
+    )
+    session = MacOSWindowSession(
+        clock=clock,
+        frameworks=frameworks,
+        system_activator=lambda _g: (False, "osascript_denied"),
+    )
+
+    assert session.raise_window() is False
+    assert state["posted_events"] == []
+    diag = session.last_raise_diagnostics
+    assert diag is not None
+    assert diag.succeeded is False
+    assert diag.titlebar_point_pt is None
+    layer3 = next(layer for layer in diag.layers if layer.get("layer") == "layer3_titlebar_click")
+    assert layer3["status"] == "invalid_titlebar_geometry"
+
+
+def test_macos_window_session_layer3_integrates_with_activity_monitor_and_recovers_mouseup_on_interrupt() -> None:
+    """Layer 3 合成点击携带脚本签名并联动 MacOSHumanActivityMonitor 绝不误触发人类输入，且按压期中断必补发 LeftMouseUp。"""
+    clock = VirtualClock(start_monotonic_s=700.0)
+    monitor_holder: dict[str, MacOSHumanActivityMonitor] = {}
+
+    def _on_cg_post(st, rec) -> None:
+        mon = monitor_holder["monitor"]
+        # 1. 将带脚本签名的合成事件实时送入 MacOSHumanActivityMonitor.process_cg_event
+        mon.process_cg_event(rec["type"], rec["fields"])
+        # 2. 同时模拟伴随的无标签 MouseMoved 跟随事件（由 script_input_window 保护）
+        mon.process_cg_event(5, {42: 0})
+        if rec["type"] == 2:
+            st["front_pid"] = 4321
+            st["front_name"] = "WeChat"
+
+    frameworks, state, _ = _build_raise_escalation_harness(
+        front_pid=9999,
+        front_name="Google Chrome",
+        on_cg_post=_on_cg_post,
+    )
+    q = frameworks["Quartz"]
+    q.kCGEventKeyDown = 10
+    q.kCGEventRightMouseDown = 3
+    q.kCGEventOtherMouseDown = 25
+    q.kCGEventLeftMouseDragged = 6
+    q.kCGEventScrollWheel = 22
+    q.kCGEventTapDisabledByTimeout = 0xFFFFFFFE
+    q.kCGEventTapDisabledByUserInput = 0xFFFFFFFF
+    q.kCGKeyboardEventKeycode = 9
+    q.kCGEventFlagMaskControl = 1 << 18
+    q.kCGEventFlagMaskShift = 1 << 17
+    q.CGEventGetIntegerValueField = lambda ev, field: ev.get(field, 0)
+    q.CGEventGetFlags = lambda ev: ev.get("flags", 0)
+    q.CGSessionCopyCurrentDictionary = lambda: {"CGSSessionScreenIsLocked": False}
+
+    session = MacOSWindowSession(
+        clock=clock,
+        frameworks=frameworks,
+        system_activator=lambda _g: (False, "osascript_denied"),
+    )
+    monitor = MacOSHumanActivityMonitor(
+        window_locator=session.locate_window,
+        clock=clock,
+        frameworks={"Quartz": q, "AppKit": frameworks["AppKit"]},
+    )
+    monitor_holder["monitor"] = monitor
+    session.set_script_input_window_marker(monitor.mark_script_input_window)
+
+    assert session.raise_window() is True
+    assert monitor.poll_interrupt() is None
+    assert monitor.seconds_since_last_human_input() == float("inf")
+
+    # 进一步验证：若在 LeftMouseDown 之后的 hold 期间触发中断，try/finally 仍保证补发带签名的 LeftMouseUp
+    state["front_pid"] = 9999
+    state["front_name"] = "Google Chrome"
+    state["posted_events"].clear()
+    interrupt_flag = {"hit": False}
+
+    def _on_cg_post_interrupt(st, rec) -> None:
+        if rec["type"] == 1:  # LeftMouseDown 刚发出即模拟中断
+            interrupt_flag["hit"] = True
+
+    frameworks2, state2, _ = _build_raise_escalation_harness(
+        front_pid=9999,
+        front_name="Google Chrome",
+        on_cg_post=_on_cg_post_interrupt,
+    )
+    clock2 = VirtualClock(start_monotonic_s=800.0)
+    session2 = MacOSWindowSession(
+        clock=clock2,
+        frameworks=frameworks2,
+        system_activator=lambda _g: (False, "osascript_denied"),
+        interrupt_check=lambda: "emergency_stop" if interrupt_flag["hit"] else None,
+    )
+    assert session2.raise_window() is False
+    types2 = [ev["type"] for ev in state2["posted_events"]]
+    assert types2 == [5, 1, 2]
+    assert all(ev["fields"].get(42) == SCRIPT_EVENT_USER_DATA_TAG for ev in state2["posted_events"])
+    assert session2.last_raise_diagnostics is not None
+    assert session2.last_raise_diagnostics.aborted_by == "emergency_stop"
+
+
+
+
+
 

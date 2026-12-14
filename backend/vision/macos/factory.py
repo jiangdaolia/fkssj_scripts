@@ -62,6 +62,7 @@ def build_macos_platform_ports(
         clock=resolved_clock,
         frameworks=injected,
     )
+    window.set_script_input_window_marker(activity_monitor.mark_script_input_window)
     raw_input = MacOSInputDriver(
         geometry_provider=lambda: window.last_geometry or window.locate_window(),
         clock=resolved_clock,

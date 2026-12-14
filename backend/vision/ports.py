@@ -15,7 +15,7 @@ PyObjC / Quartz / ScreenCaptureKit / Vision / AppKit 框架。
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Callable, Literal, Mapping, Protocol, Sequence, runtime_checkable
+from typing import Any, Callable, Literal, Mapping, Protocol, Sequence, runtime_checkable
 
 import numpy as np
 
@@ -213,6 +213,61 @@ class OverlayState:
     label: str
     account_name: str = ""
     paused: bool = False
+
+
+ForegroundRaiseHitLayer = Literal[
+    "already_frontmost",
+    "layer1_ax_appkit",
+    "layer2_system_activate",
+    "layer3_titlebar_click",
+    "failed",
+]
+
+
+def _json_safe_value(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, Mapping):
+        return {str(k): _json_safe_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe_value(item) for item in value]
+    return str(value)
+
+
+@dataclass(frozen=True)
+class ForegroundRaiseDiagnostics:
+    """窗口自动前置三级升级链的结构化分层诊断值对象（零 PyObjC 依赖）。"""
+
+    succeeded: bool
+    hit_layer: ForegroundRaiseHitLayer
+    frontmost_app: str | None = None
+    frontmost_pid: int | None = None
+    target_pid: int | None = None
+    target_window_id: int | None = None
+    occluders: tuple[str, ...] = ()
+    titlebar_point_pt: tuple[float, float] | None = None
+    titlebar_occluders: tuple[str, ...] = ()
+    layers: tuple[Mapping[str, Any], ...] = ()
+    aborted_by: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "succeeded": bool(self.succeeded),
+            "hitLayer": self.hit_layer,
+            "frontmostApp": self.frontmost_app,
+            "frontmostPid": self.frontmost_pid,
+            "targetPid": self.target_pid,
+            "targetWindowId": self.target_window_id,
+            "occluders": list(self.occluders),
+            "titlebarPointPt": (
+                [float(self.titlebar_point_pt[0]), float(self.titlebar_point_pt[1])]
+                if self.titlebar_point_pt is not None
+                else None
+            ),
+            "titlebarOccluders": list(self.titlebar_occluders),
+            "layers": [_json_safe_value(layer) for layer in self.layers],
+            "abortedBy": self.aborted_by,
+        }
 
 
 @dataclass(frozen=True)
