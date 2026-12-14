@@ -1,5 +1,5 @@
-import type { CapabilityStatus, EngineType } from '../types/console'
-import { formatHumanYieldStatus } from './roleProfileDomain'
+import type { CapabilityStatus, EngineType, RoleRunStatus } from '../types/console'
+import { formatHumanYieldStatus, isStartupGraceWaiting } from './roleProfileDomain'
 import type {
   CardPreferences,
   ChatChannel,
@@ -818,9 +818,11 @@ export function deriveOfflineBannerState(params: {
   }
 
   if (
-    params.startupGraceWaiting &&
-    params.isStarted &&
-    (params.runStatus === 'running' || params.runStatus === 'starting')
+    isStartupGraceWaiting({
+      isStarted: params.isStarted,
+      runStatus: params.runStatus as RoleRunStatus,
+      startupGraceWaiting: params.startupGraceWaiting,
+    })
   ) {
     return {
       visible: true,
@@ -908,8 +910,11 @@ export function deriveCardStatusTag(params: {
     return { label: `启动缓冲中 (${params.startupSeconds}s)`, color: 'processing' }
   }
   if (
-    params.startupGraceWaiting &&
-    (params.runStatus === 'running' || params.runStatus === 'starting')
+    isStartupGraceWaiting({
+      isStarted: true,
+      runStatus: params.runStatus as RoleRunStatus,
+      startupGraceWaiting: params.startupGraceWaiting,
+    })
   ) {
     return { label: '启动缓冲 · 等待撤手', color: 'processing' }
   }

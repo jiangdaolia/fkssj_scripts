@@ -67,7 +67,7 @@ if (( ${#listener_pids[@]} > 0 )); then
       foreign_pids+=("$pid")
       continue
     fi
-    if [[ "$cmd" == *"$ROOT"* || "$cmd" == *"uvicorn backend.app:app"* || "$cmd" == *"uvicorn"*"backend.app:app"* ]]; then
+    if [[ "$cmd" == *"uvicorn"* && "$cmd" == *"backend.app:app"* ]]; then
       target_pids+=("$pid")
     else
       foreign_pids+=("$pid")
@@ -138,7 +138,7 @@ payload = json.load(sys.stdin)
 runtime = payload.get("data", {}).get("runtime", {})
 sys.exit(0 if runtime.get("stale") is False else 1)
 ' 2>/dev/null; then
-      echo "后端控制台已就绪"
+      echo "托管控制台已就绪"
       echo "PID: $new_pid"
       echo "地址: http://$HOST:$PORT"
       echo "日志: $LOG_FILE"

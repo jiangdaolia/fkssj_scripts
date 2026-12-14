@@ -10,15 +10,15 @@ from typing import Any, Callable
 
 DEFAULT_RESTART_COMMAND = "./scripts/restart_console.sh"
 
-GitHeadProbe = Callable[[], str | tuple[str | None, str | None] | None]
+GitHeadProbe = Callable[[], str | None]
 
 
 def _now_ms() -> int:
     return int(time.time() * 1000)
 
 
-def _git_head(repo_root: Path) -> tuple[str | None, str | None]:
-    """在指定仓库根目录读取当前 HEAD 的完整 SHA 与 7 位短 SHA。"""
+def _git_head(repo_root: Path) -> str | None:
+    """在指定仓库根目录读取当前 HEAD 的完整 SHA。"""
     try:
         completed = subprocess.run(
             ["git", "rev-parse", "HEAD"],
@@ -30,12 +30,10 @@ def _git_head(repo_root: Path) -> tuple[str | None, str | None]:
             check=True,
         )
     except (OSError, subprocess.SubprocessError):
-        return None, None
+        return None
 
     full_sha = completed.stdout.strip()
-    if not full_sha:
-        return None, None
-    return full_sha, full_sha[:7]
+    return full_sha or None
 
 
 def _file_mtime_ms(path: Path) -> int | None:
@@ -45,26 +43,11 @@ def _file_mtime_ms(path: Path) -> int | None:
         return None
 
 
-def _normalize_git_head(
-    raw: str | tuple[str | None, str | None] | None,
-) -> tuple[str | None, str | None]:
+def _normalize_git_head(raw: str | None) -> str | None:
     if raw is None:
-        return None, None
-    if isinstance(raw, tuple):
-        full_raw, short_raw = raw
-        full_sha = full_raw.strip() if isinstance(full_raw, str) and full_raw.strip() else None
-        if full_sha is None:
-            return None, None
-        short_sha = (
-            short_raw.strip()
-            if isinstance(short_raw, str) and short_raw.strip()
-            else full_sha[:7]
-        )
-        return full_sha, short_sha
+        return None
     full_sha = raw.strip()
-    if not full_sha:
-        return None, None
-    return full_sha, full_sha[:7]
+    return full_sha or None
 
 
 class RuntimeVersionTracker:
@@ -91,11 +74,11 @@ class RuntimeVersionTracker:
         self.restart_command = restart_command
 
         self.started_at_ms = self._clock()
-        self.boot_git_head, self.boot_git_short_head = self._probe_git_head()
+        self.boot_git_head = self._probe_git_head()
         self.boot_code_mtime_ms = self._latest_backend_code_mtime_ms()
         self.boot_frontend_dist_mtime_ms = _file_mtime_ms(self.frontend_index_path)
 
-    def _probe_git_head(self) -> tuple[str | None, str | None]:
+    def _probe_git_head(self) -> str | None:
         if self._git_head_probe is None:
             return _git_head(self.repo_root)
         return _normalize_git_head(self._git_head_probe())
@@ -113,7 +96,7 @@ class RuntimeVersionTracker:
         return latest
 
     def evaluate(self) -> dict[str, Any]:
-        current_head, current_short_head = self._probe_git_head()
+        current_head = self._probe_git_head()
         current_code_mtime_ms = self._latest_backend_code_mtime_ms()
         current_dist_mtime_ms = _file_mtime_ms(self.frontend_index_path)
 
@@ -126,12 +109,9 @@ class RuntimeVersionTracker:
             and current_head != self.boot_git_head
         ):
             reasons.append("git_head_changed")
-            if self.boot_git_short_head and current_short_head:
-                summary_parts.append(
-                    f"仓库代码已切换到新提交（{self.boot_git_short_head} → {current_short_head}）"
-                )
-            else:
-                summary_parts.append("仓库代码已切换到新提交")
+            summary_parts.append(
+                f"仓库代码已切换到新提交（{self.boot_git_head[:7]} → {current_head[:7]}）"
+            )
 
         if current_code_mtime_ms is not None and (
             self.boot_code_mtime_ms is None
@@ -156,6 +136,8 @@ class RuntimeVersionTracker:
             "startedAtMs": self.started_at_ms,
             "bootGitHead": self.boot_git_head,
             "currentGitHead": current_head,
+            "bootCodeMtimeMs": self.boot_code_mtime_ms,
+            "bootFrontendDistMtimeMs": self.boot_frontend_dist_mtime_ms,
             "stale": bool(reasons),
             "reasons": reasons,
             "staleSummary": stale_summary,

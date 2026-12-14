@@ -13,19 +13,25 @@ import type {
 } from '../../types/logDrawer'
 import WorldOverviewSection from './WorldOverviewSection.vue'
 
-const props = defineProps<{
-  card: ProjectedModuleCard
-  nowMs: number
-  snapshotUpdatedAtMs: number
-  online: boolean
-  runStatus: string
-  startupSeconds?: number | null
-  yieldReason?: string | null
-  stale?: boolean
-  accountId?: number | null
-  moduleEvents: EvtHistoryItem[]
-  moduleEventCount: number
-}>()
+const props = withDefaults(
+  defineProps<{
+    card: ProjectedModuleCard
+    nowMs: number
+    snapshotUpdatedAtMs: number
+    online: boolean
+    runStatus: string
+    startupSeconds?: number | null
+    startupGraceWaiting?: boolean
+    yieldReason?: string | null
+    stale?: boolean
+    accountId?: number | null
+    moduleEvents: EvtHistoryItem[]
+    moduleEventCount: number
+  }>(),
+  {
+    startupGraceWaiting: false,
+  }
+)
 
 const emit = defineEmits<{
   (e: 'filter-module', moduleName: string): void
@@ -71,6 +77,7 @@ const cardStatusTag = computed(() =>
     online: props.online,
     runStatus: props.runStatus,
     startupSeconds: props.startupSeconds,
+    startupGraceWaiting: props.startupGraceWaiting,
     yieldReason: props.yieldReason,
   })
 )

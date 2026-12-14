@@ -51,6 +51,7 @@ export const consoleStore = reactive({
 
 const HEALTH_CHECK_THROTTLE_MS = 2000
 const HEALTH_POLL_INTERVAL_MS = 15_000
+const STARTUP_TRANSITION_FAST_POLL_MS = 3500
 
 let activeBatchToken: BatchCancellationToken | null = null
 let pollTimerId: ReturnType<typeof setTimeout> | null = null
@@ -186,7 +187,25 @@ async function reconcilePlayerRecords(): Promise<void> {
     const currentRecords = records.filter((record) => unchangedRoleIds.has(record.id))
     if (currentRecords.length > 0) {
       updateServerClock(currentRecords.map((record) => record.runtime))
-      consoleStore.roles = reconcileRolesWithPlayerRecords(consoleStore.roles, currentRecords)
+      const nextRoles = reconcileRolesWithPlayerRecords(consoleStore.roles, currentRecords)
+      const enteredStartupTransitionGap = nextRoles.some((nextRole) => {
+        const prevRole = requestedRoles.get(nextRole.id)
+        return Boolean(
+          prevRole &&
+            prevRole.startupReadyAtMs != null &&
+            nextRole.startupReadyAtMs == null &&
+            !nextRole.startupGraceWaiting &&
+            nextRole.isStarted &&
+            (nextRole.runStatus === 'running' || nextRole.runStatus === 'starting')
+        )
+      })
+      consoleStore.roles = nextRoles
+      if (enteredStartupTransitionGap) {
+        consoleStore.fastPollUntilMs = Math.max(
+          consoleStore.fastPollUntilMs,
+          Date.now() + STARTUP_TRANSITION_FAST_POLL_MS
+        )
+      }
     }
   } catch {
     // 静默容忍瞬时网络抖动，下一轮轮询继续对账
@@ -213,10 +232,19 @@ export function pollPlayerRecordsOnce(afterCurrent = false): Promise<void> {
   return pollInFlight
 }
 
-export function triggerFastPollingBurst(): void {
-  consoleStore.fastPollUntilMs = Date.now() + FAST_POLL_WINDOW_MS
+export function extendFastPollWindow(durationMs = STARTUP_TRANSITION_FAST_POLL_MS): void {
+  const nextUntilMs = Date.now() + Math.max(0, durationMs)
+  if (nextUntilMs > consoleStore.fastPollUntilMs) {
+    consoleStore.fastPollUntilMs = nextUntilMs
+  }
   if (pollingActive) {
     scheduleNextHomePoll()
+  }
+}
+
+export function triggerFastPollingBurst(): void {
+  extendFastPollWindow(FAST_POLL_WINDOW_MS)
+  if (pollingActive) {
     void pollPlayerRecordsOnce()
   }
 }

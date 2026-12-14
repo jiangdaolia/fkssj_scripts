@@ -678,6 +678,7 @@ onBeforeUnmount(() => {
                     :online="effectiveOnline"
                     :run-status="effectiveRunStatus"
                     :startup-seconds="startupSeconds"
+                    :startup-grace-waiting="Boolean(startupRole?.startupGraceWaiting)"
                     :yield-reason="currentRuntime?.yieldReason"
                     :stale="projectionState.stale"
                     :account-id="activeRole?.id ?? null"

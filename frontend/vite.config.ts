@@ -38,6 +38,7 @@ export default defineConfig({
       web: [
         path.resolve(__dirname, 'src/__tests__/consoleStartupRuntime.test.ts'),
         path.resolve(__dirname, 'src/__tests__/backendHealthGuard.test.ts'),
+        path.resolve(__dirname, 'src/__tests__/logDrawerDomain.test.ts'),
       ],
     },
   },

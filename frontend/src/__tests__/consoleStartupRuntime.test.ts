@@ -7,6 +7,7 @@ import {
   pauseSingleRole,
   pollPlayerRecordsOnce,
   resumeSingleRole,
+  startHomePollingLoop,
   startSingleRole,
   stopHomePollingLoop,
   stopSingleRole,
@@ -410,5 +411,71 @@ describe('HomeView 启动倒计时', () => {
 
     expect(allNodes(root).some((node) => node.text === '托管运行中')).toBe(true)
     expect(findAction(root, 'start')?.text).toBe('启 动')
+  })
+
+  it('缓冲到期首次对账命中过渡空窗时自动续期快轮询，1s 后拉取到撤手顺延态绝不跌回 10s 轮询', async () => {
+    const running = makeRole({
+      engineBinding: { engineType: 'wechat_vision' },
+      isStarted: true,
+      isOnline: true,
+      runStatus: 'running',
+      startupReadyAtMs: 101_500,
+      startupGraceWaiting: false,
+      serverNowMs: 100_000,
+    })
+    consoleStore.roles = [running]
+    // 模拟 10s 启动缓冲场景下，初始 8s 快轮询窗口在缓冲结束前已耗尽
+    consoleStore.fastPollUntilMs = 99_000
+
+    const records = vi
+      .spyOn(gameAccountsApi, 'getPlayerRecords')
+      // t=101_000 常规快轮询：仍在缓冲倒计时中
+      .mockResolvedValueOnce([
+        makeRecord(running, {
+          startupReadyAtMs: 101_500,
+          startupGraceWaiting: false,
+          serverNowMs: 101_000,
+        }),
+      ])
+      // t=101_500 缓冲到期首次主动对账：恰好命中后端过渡空窗（缓冲已清零，顺延态尚未置 true）
+      .mockResolvedValueOnce([
+        makeRecord(running, {
+          startupReadyAtMs: null,
+          startupGraceWaiting: false,
+          serverNowMs: 101_500,
+        }),
+      ])
+      // t=102_500 续期后的 1s 快轮询：拉取到撤手顺延态
+      .mockResolvedValueOnce([
+        makeRecord(running, {
+          startupReadyAtMs: null,
+          startupGraceWaiting: true,
+          serverNowMs: 102_500,
+        }),
+      ])
+
+    const root = mountHome()
+    startHomePollingLoop()
+    await nextTick()
+
+    // 推进 1000ms：仍处于缓冲倒计时，触发第 1 次轮询
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(records).toHaveBeenCalledTimes(1)
+
+    // 再推进 500ms（到达 101_500）：缓冲到期，触发第 2 次对账并拿到过渡态
+    await vi.advanceTimersByTimeAsync(500)
+    await nextTick()
+    expect(records).toHaveBeenCalledTimes(2)
+    expect(consoleStore.fastPollUntilMs).toBeGreaterThanOrEqual(101_500 + 3500)
+
+    // 再推进 1000ms（到达 102_500）：必须按 1000ms 快轮询拉取到撤手顺延态，绝不跌回 10s 轮询
+    await vi.advanceTimersByTimeAsync(1000)
+    await nextTick()
+    expect(records).toHaveBeenCalledTimes(3)
+    expect(allNodes(root).some((node) => node.text === '启动缓冲 · 等待撤手（请松开键鼠）')).toBe(true)
+    expect(findAction(root, 'start')).toMatchObject({
+      text: '等待撤手',
+      props: { disabled: true },
+    })
   })
 })
