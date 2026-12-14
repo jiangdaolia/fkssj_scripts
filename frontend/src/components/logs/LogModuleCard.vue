@@ -19,6 +19,8 @@ const props = defineProps<{
   snapshotUpdatedAtMs: number
   online: boolean
   runStatus: string
+  startupSeconds?: number | null
+  yieldReason?: string | null
   stale?: boolean
   accountId?: number | null
   moduleEvents: EvtHistoryItem[]
@@ -68,6 +70,8 @@ const cardStatusTag = computed(() =>
     isStaticUnimplemented: props.card.isStaticUnimplemented,
     online: props.online,
     runStatus: props.runStatus,
+    startupSeconds: props.startupSeconds,
+    yieldReason: props.yieldReason,
   })
 )
 const cardAlert = computed(() => normalizeCardAlert(props.card.layout?.alert ?? null))

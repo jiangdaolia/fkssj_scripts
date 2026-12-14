@@ -4,12 +4,26 @@ import type {
   RoleProfile,
   RoleRunStatus,
 } from '../types/console'
+import { getStartupRemainingSeconds } from './roleProfileDomain'
 
 export const FAST_POLL_INTERVAL_MS = 1000
 export const FAST_POLL_WINDOW_MS = 8000
 export const REGULAR_POLL_INTERVAL_MS = 10_000
 
 const BATCH_SPLIT_RE = /[\r\n,;，；]+/
+
+const CLEARED_RUNTIME_FIELDS = {
+  startupReadyAtMs: null,
+  yieldReason: null,
+  yieldSource: null,
+  yieldForegroundApp: null,
+}
+
+export function getServerClockOffsetMs(serverNowMs: number | undefined, clientNowMs: number): number {
+  return typeof serverNowMs === 'number' && Number.isFinite(serverNowMs)
+    ? serverNowMs - clientNowMs
+    : 0
+}
 
 export function applyOptimisticStartTransition(role: RoleProfile): RoleProfile {
   return {
@@ -22,9 +36,14 @@ export function applyOptimisticStartTransition(role: RoleProfile): RoleProfile {
 export function applyOptimisticStopTransition(role: RoleProfile): RoleProfile {
   return {
     ...role,
+    ...CLEARED_RUNTIME_FIELDS,
     isStarted: false,
     runStatus: 'stopping',
   }
+}
+
+export function applyOptimisticPauseTransition(role: RoleProfile): RoleProfile {
+  return { ...role, ...CLEARED_RUNTIME_FIELDS, runStatus: 'paused' }
 }
 
 const ACTIVE_ONLINE_SUBSTATES: ReadonlySet<RoleRunStatus> = new Set([
@@ -81,23 +100,35 @@ export function reconcileRolesWithPlayerRecords(
       isOnline: rec.isOnline,
       runStatus: nextRunStatus,
       epoch: rec.runtime?.epoch ?? role.epoch ?? null,
+      startupReadyAtMs: rec.runtime?.startupReadyAtMs ?? null,
+      serverNowMs: rec.runtime?.serverNowMs,
+      yieldReason: rec.runtime?.yieldReason ?? null,
+      yieldSource: rec.runtime?.yieldSource ?? null,
+      yieldForegroundApp: rec.runtime?.yieldForegroundApp ?? null,
       roleCard: rec.record?.roleCard ? { ...role.roleCard, ...rec.record.roleCard } : role.roleCard,
     }
   })
 }
 
 export function resolveNextHomePollDelayMs(
-  roles: ReadonlyArray<Pick<RoleProfile, 'runStatus'>>,
+  roles: ReadonlyArray<
+    Pick<RoleProfile, 'runStatus'> & Partial<Pick<RoleProfile, 'isStarted' | 'startupReadyAtMs'>>
+  >,
   nowMs: number,
-  fastPollUntilMs: number
+  fastPollUntilMs: number,
+  serverClockOffsetMs = 0
 ): number {
   if (nowMs < fastPollUntilMs) {
     return FAST_POLL_INTERVAL_MS
   }
-  const hasTransitionalRole = roles.some(
-    (role) => role.runStatus === 'starting' || role.runStatus === 'stopping'
+  const needsFastPolling = roles.some(
+    ({ isStarted = false, runStatus, startupReadyAtMs }) =>
+      runStatus === 'starting' || runStatus === 'stopping' ||
+      getStartupRemainingSeconds(
+        { isStarted, runStatus, startupReadyAtMs }, nowMs + serverClockOffsetMs
+      ) !== null
   )
-  return hasTransitionalRole ? FAST_POLL_INTERVAL_MS : REGULAR_POLL_INTERVAL_MS
+  return needsFastPolling ? FAST_POLL_INTERVAL_MS : REGULAR_POLL_INTERVAL_MS
 }
 
 export function previewBatchRedeemCodeInput(

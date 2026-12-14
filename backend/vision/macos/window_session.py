@@ -257,34 +257,53 @@ class MacOSWindowSession:
         self._last_geometry = geom
         return geom
 
+    def _find_ax_window(self, geom: WindowGeometry) -> Any | None:
+        app_services = self._fw("ApplicationServices")
+        ax_app = app_services.AXUIElementCreateApplication(geom.pid)
+        err, ax_windows = app_services.AXUIElementCopyAttributeValue(ax_app, "AXWindows", None)
+        if err == 0:
+            for ax_win in ax_windows or ():
+                title_err, title = app_services.AXUIElementCopyAttributeValue(ax_win, "AXTitle", None)
+                if title_err == 0 and title and geom.title in str(title):
+                    return ax_win
+        return None
+
+    def is_window_minimized(self) -> bool:
+        """当前屏幕上找不到窗口时，通过 AXMinimized 区分最小化与窗口退出。"""
+        quartz = self._fw("Quartz")
+        windows = quartz.CGWindowListCopyWindowInfo(
+            quartz.kCGWindowListExcludeDesktopElements, quartz.kCGNullWindowID
+        )
+        geom = select_game_window_from_cg_list(windows or (), title_keyword=self.title_keyword)
+        if geom is None:
+            return False
+        ax_window = self._find_ax_window(geom)
+        if ax_window is None:
+            return False
+        err, minimized = self._fw("ApplicationServices").AXUIElementCopyAttributeValue(
+            ax_window, "AXMinimized", None
+        )
+        return err == 0 and bool(minimized)
+
     def raise_window(self, geometry: WindowGeometry | None = None) -> bool:
-        """同 PID 下精准置顶小游戏 AXWindow，避免抬升微信主聊天窗口造成遮挡。"""
+        """同 PID 下精准置顶小游戏 AXWindow。"""
         geom = geometry if geometry is not None else self.locate_window()
         if geom is None:
             return False
 
+        ax_window = self._find_ax_window(geom)
+        if ax_window is None:
+            return False
         app_services = self._fw("ApplicationServices")
         cocoa = self._fw("Cocoa")
-
         running_app = cocoa.NSRunningApplication.runningApplicationWithProcessIdentifier_(geom.pid)
         if running_app is not None:
             running_app.activateWithOptions_(cocoa.NSApplicationActivateIgnoringOtherApps)
 
-        ax_app = app_services.AXUIElementCreateApplication(geom.pid)
-        err, ax_windows = app_services.AXUIElementCopyAttributeValue(ax_app, "AXWindows", None)
-        raised = False
-        if err == 0 and ax_windows:
-            for ax_win in ax_windows:
-                t_err, win_title = app_services.AXUIElementCopyAttributeValue(
-                    ax_win, "AXTitle", None
-                )
-                if t_err == 0 and win_title and geom.title in str(win_title):
-                    app_services.AXUIElementPerformAction(ax_win, "AXRaise")
-                    app_services.AXUIElementSetAttributeValue(ax_win, "AXMain", True)
-                    raised = True
-                    break
-
-        if raised and self._raise_settle_s > 0.0:
+        raised = app_services.AXUIElementPerformAction(ax_window, "AXRaise") == 0
+        if raised:
+            app_services.AXUIElementSetAttributeValue(ax_window, "AXMain", True)
+        if self._raise_settle_s > 0.0:
             if self._clock is not None:
                 self._clock.sleep_interruptible(self._raise_settle_s)
             else:

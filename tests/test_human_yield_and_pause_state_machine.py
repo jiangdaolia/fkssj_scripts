@@ -121,13 +121,13 @@ async def test_human_input_during_drag_yields_with_mouse_up_zero_extra_clicks_an
     assert drag_actions[0] == "mouse_down"
     assert drag_actions[-1] == "mouse_up"
 
-    # 退让期间绝不反抢焦点（进入退让至满 60 秒空闲期间零 raise_window），仅在巡检起步与满 60 秒恢复重开新轮时置顶
+    # 退让期间绝不反抢焦点（进入退让至满 60 秒空闲期间零 raise_window），仅在满 60 秒后前置已切到后台的游戏窗口
     assert yield_entered_time
     yield_t0 = yield_entered_time[0]
     assert bundle.clock.monotonic() - yield_t0 >= 60.0
     raises_during_yield = [t for t in raise_timestamps if yield_t0 <= t < yield_t0 + 60.0]
     assert raises_during_yield == []
-    assert bundle.window.raise_count == 2
+    assert bundle.window.raise_count == 1
 
     # 恢复后重走了干净 HUD 门禁（点击红返回消解了 post_yield_subpanel）
     assert any("red_back" in a.label for a in bundle.raw_input.clicks)

@@ -109,8 +109,9 @@ class RealSchedulerConfig:
     window_open_jitter_min_s: float = 60.0  # 1 分钟
     window_open_jitter_max_s: float = 300.0  # 5 分钟
     idle_poll_s: float = 0.25
-    # 启动缓冲倒计时（秒）：None 时真实时钟默认 10 秒（给玩家切出浏览器/松开鼠标的缓冲，到期自动清零启动点击残留并开跑），虚拟时钟离线单测默认 0 秒
+    # 启动缓冲（秒）：真实时钟默认启动 10 秒、Web 继续 3 秒。虚拟时钟默认 0 秒。
     startup_delay_s: float | None = None
+    resume_delay_s: float | None = None
     ship_depart_settle_s: float = 2.0
     floater_scan_frames: int = 12
     post_click_settle_s: float = 0.20
@@ -703,6 +704,10 @@ class RealExecutionEngine:
             limited=False,
             stale=False,
             run_status=session.run_status,
+            runtime_metadata={
+                "startupReadyAtMs": session.startup_ready_at_ms,
+                **(session.safety.yield_metadata if session.safety and session.run_status == "yielding" else {}),
+            },
             role_card=role_card,
             role_entities=None,
             modules=modules,
@@ -769,8 +774,10 @@ class RealExecutionEngine:
                 return
             now_ms = self._now_ms()
             sess.run_status = new_status
+            yield_metadata = safety.yield_metadata if new_status == "yielding" else {}
             if new_status == "paused":
                 sess.paused = True
+                self._set_startup_buffer(sess, now_ms=now_ms)
                 sess.requires_clean_hud_restart = True
             elif new_status == "yielding":
                 sess.requires_clean_hud_restart = True
@@ -787,10 +794,10 @@ class RealExecutionEngine:
                     ts=now_ms,
                     module="登录与连接",
                     status="waiting",
-                    title="检测到人工活动，进入静默人工退让",
-                    desc="已原地停止操作并绝不反抢焦点，待本机空闲后自动重过干净 HUD 门禁续跑。",
-                    wait_reason="检测到非脚本键鼠活动或窗口失焦",
-                    meta={"stage": "human_yield"},
+                    title=f"进入人工退让 · {yield_metadata['yieldReason']}",
+                    desc=f"{yield_metadata['yieldReason']}，已停止游戏操作并静默等待。",
+                    wait_reason=yield_metadata["yieldReason"],
+                    meta=yield_metadata,
                 )
 
         def _stop_cycle_check() -> bool:
@@ -801,6 +808,10 @@ class RealExecutionEngine:
                 return False
             hosting_time = self._extract_hosting_time(sess.desired_config)
             return not is_within_hosting_window(hosting_time, self._now_ms())
+
+        async def _pending_buffer() -> bool:
+            sess = self._sessions.get(account_id)
+            return bool(sess is not None and sess.epoch == epoch and await self._startup_buffer_pending(sess))
 
         safety = SafetyRuntime(
             ports=ports,
@@ -815,12 +826,44 @@ class RealExecutionEngine:
             rng=self._rng,
             on_substate_change=_on_substate_change,
             stop_cycle_check=_stop_cycle_check,
+            startup_buffer_pending=_pending_buffer,
         )
         # 悬浮条双向暂停回调由 RealExecutionEngine 统一承接，确保 Web 与悬浮条单一真值源
         ports.overlay_bar.set_pause_toggle_callback(
             lambda paused: self._handle_overlay_pause_toggle(account_id, epoch, paused)
         )
         return safety
+
+    def _buffer_delay(self, configured: float | None, default_s: float) -> float:
+        if configured is not None:
+            return max(0.0, configured)
+        ports = self._platform_ports
+        return default_s if ports is not None and not getattr(ports.clock, "is_virtual", False) else 0.0
+
+    @staticmethod
+    def _set_startup_buffer(session: _RealAccountSession, *, now_ms: int, delay_s: float = 0.0) -> None:
+        session.startup_ready_at_ms = now_ms + round(delay_s * 1000) if delay_s > 0 else None
+        session.last_startup_countdown_s = math.ceil(delay_s) if delay_s > 0 else None
+
+    async def _startup_buffer_pending(self, session: _RealAccountSession) -> bool:
+        deadline = session.startup_ready_at_ms
+        if deadline is None:
+            return False
+        now_ms = self._now_ms()
+        if now_ms < deadline:
+            remaining_s = math.ceil((deadline - now_ms) / 1000)
+            if remaining_s != session.last_startup_countdown_s:
+                session.last_startup_countdown_s = remaining_s
+                self._sync_overlay_state(
+                    status="running", account_name=session.account_name, show=True,
+                    label_override=f"启动缓冲 {remaining_s}s 后托管",
+                )
+            return True
+
+        self._set_startup_buffer(session, now_ms=now_ms)
+        self._sync_overlay_state(status="running", account_name=session.account_name, show=True)
+        await self._push_session_snapshot(session, now_ms=now_ms)
+        return False
 
     def _prepare_resume_transition(
         self,
@@ -854,13 +897,22 @@ class RealExecutionEngine:
         else:
             session.pending_window_open_jitter_until_ms = None
 
+        delay_s = self._buffer_delay(self._scheduler_config.resume_delay_s, 3.0) if (
+            in_window and source == "web"
+        ) else 0.0
+        self._set_startup_buffer(session, now_ms=now_ms, delay_s=delay_s)
         if session.safety is not None:
-            session.safety.request_resume(source=source)
+            session.safety.request_resume(source="overlay_bar" if source == "overlay" else source)
             session.safety.run_status = next_status
+            if not in_window:
+                session.safety.cancel_user_takeover()
         self._sync_overlay_state(
             status=next_status,
             account_name=session.account_name,
             show=True,
+            label_override=(
+                f"启动缓冲 {session.last_startup_countdown_s}s 后托管" if delay_s > 0 else None
+            ),
         )
         return next_status, resting_window
 
@@ -938,6 +990,7 @@ class RealExecutionEngine:
                 return
             session.paused = True
             session.run_status = "paused"
+            self._set_startup_buffer(session, now_ms=self._now_ms())
             session.requires_clean_hud_restart = True
             if session.safety is not None:
                 session.safety.request_pause(source="overlay")
@@ -1144,22 +1197,16 @@ class RealExecutionEngine:
                     account_name=account_name,
                 )
                 session.safety.run_status = run_status
+                if in_window:
+                    session.safety.request_user_takeover()
                 ports.activity_monitor.start()
                 geom = ports.window.locate_window()
                 if geom is not None:
                     ports.overlay_bar.attach_to_window(geom)
 
-            effective_startup_delay_s = 0.0
-            if self._scheduler_config.startup_delay_s is not None:
-                effective_startup_delay_s = max(0.0, float(self._scheduler_config.startup_delay_s))
-            elif self._platform_ports is not None and not getattr(
-                self._platform_ports.clock, "is_virtual", False
-            ):
-                effective_startup_delay_s = 10.0
-
-            if in_window and effective_startup_delay_s > 0.0:
-                session.startup_ready_at_ms = now_ms + int(round(effective_startup_delay_s * 1000))
-                session.last_startup_countdown_s = int(math.ceil(effective_startup_delay_s))
+            effective_startup_delay_s = self._buffer_delay(self._scheduler_config.startup_delay_s, 10.0)
+            if in_window:
+                self._set_startup_buffer(session, now_ms=self._now_ms(), delay_s=effective_startup_delay_s)
 
             self._sessions[account_id] = session
             startup_label = (
@@ -1258,6 +1305,7 @@ class RealExecutionEngine:
             now_ms = self._now_ms()
             session.paused = True
             session.run_status = "paused"
+            self._set_startup_buffer(session, now_ms=now_ms)
             session.requires_clean_hud_restart = True
             if session.safety is not None:
                 session.safety.request_pause(source="web")
@@ -1323,11 +1371,13 @@ class RealExecutionEngine:
         # 严格守则：配置热更新绝不自动解除手动暂停 paused
         if not session.paused and session.run_status != "paused":
             if not in_window:
+                self._set_startup_buffer(session, now_ms=now_ms)
                 if self._platform_ports is not None and self._platform_ports.window.is_streaming():
                     self._platform_ports.window.stop_stream()
                 session.run_status = "resting"
                 if session.safety is not None:
                     session.safety.run_status = "resting"
+                    session.safety.cancel_user_takeover()
                 wake_min, wake_max, wake_at = self._compute_resting_wake_window(
                     hosting_time, now_ms
                 )
@@ -1410,6 +1460,7 @@ class RealExecutionEngine:
         if not need_transition:
             return
 
+        self._set_startup_buffer(session, now_ms=now_ms)
         was_resting = session.run_status == "resting"
         wake_min, wake_max, wake_at = self._compute_resting_wake_window(hosting_time, now_ms)
         session.pending_window_open_jitter_until_ms = wake_at
@@ -1430,6 +1481,7 @@ class RealExecutionEngine:
         session.run_status = "resting"
         if session.safety is not None:
             session.safety.run_status = "resting"
+            session.safety.cancel_user_takeover()
         self._sync_overlay_state(
             status="resting", account_name=session.account_name, show=True
         )
@@ -1509,32 +1561,6 @@ class RealExecutionEngine:
                 await self._push_session_snapshot(session, now_ms=self._now_ms())
             return "paused_wait"
 
-        # 2.5 启动缓冲倒计时：点击启动后默认等待 10 秒再正式开始托管，缓冲期间零截屏、零抢焦、不误触人工退让；
-        # 倒计时结束时自动清除点击浏览器「启动」按钮残留的人类输入事件。
-        if session.startup_ready_at_ms is not None:
-            now_startup_ms = self._now_ms()
-            if now_startup_ms < session.startup_ready_at_ms:
-                remain_s = max(1, int(math.ceil((session.startup_ready_at_ms - now_startup_ms) / 1000.0)))
-                if session.last_startup_countdown_s != remain_s:
-                    session.last_startup_countdown_s = remain_s
-                    self._sync_overlay_state(
-                        status="running",
-                        account_name=session.account_name,
-                        show=True,
-                        label_override=f"启动缓冲 {remain_s}s 后托管",
-                    )
-                return "startup_wait"
-            session.startup_ready_at_ms = None
-            session.last_startup_countdown_s = None
-            clear_interrupts = getattr(ports.activity_monitor, "clear_interrupts", None)
-            if callable(clear_interrupts):
-                clear_interrupts()
-            self._sync_overlay_state(
-                status="running",
-                account_name=session.account_name,
-                show=True,
-            )
-
         # 3. 托管时间窗与窗首 1~5 分钟随机复工抖动门控（窗外与抖动期零截屏、零抢焦）
         now_ms = self._now_ms()
         hosting_time = self._extract_hosting_time(session.desired_config)
@@ -1544,6 +1570,9 @@ class RealExecutionEngine:
                 session, hosting_time=hosting_time, now_ms=now_ms
             )
             return "resting_wait"
+
+        if await self._startup_buffer_pending(session):
+            return "startup_wait"
 
         if session.run_status == "resting":
             jitter_until = session.pending_window_open_jitter_until_ms

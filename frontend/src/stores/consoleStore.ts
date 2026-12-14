@@ -14,8 +14,10 @@ import {
 } from '../engine/batchQueueDomain'
 import {
   FAST_POLL_WINDOW_MS,
+  applyOptimisticPauseTransition,
   applyOptimisticStartTransition,
   applyOptimisticStopTransition,
+  getServerClockOffsetMs,
   reconcileRolesWithPlayerRecords,
   resolveNextHomePollDelayMs,
 } from '../engine/roleLifecycleDomain'
@@ -28,6 +30,7 @@ import type {
   RedeemCodeEntry,
   RoleFormDraft,
   RoleProfile,
+  RoleRuntimeFields,
 } from '../types/console'
 
 export const consoleStore = reactive({
@@ -37,6 +40,7 @@ export const consoleStore = reactive({
   selectedRoleIds: [] as number[],
   batchQueue: createIdleBatchQueueState() as BatchQueueState,
   fastPollUntilMs: 0,
+  serverClockOffsetMs: 0,
   redeemCodes: [] as RedeemCodeEntry[],
   ineligibleRedeemAccounts: [] as IneligibleRedeemAccount[],
   redeemLoading: false,
@@ -46,7 +50,8 @@ export const consoleStore = reactive({
 let activeBatchToken: BatchCancellationToken | null = null
 let pollTimerId: ReturnType<typeof setTimeout> | null = null
 let pollingActive = false
-let pollInFlight = false
+let pollInFlight: Promise<void> | null = null
+let pollAfterCurrent: Promise<void> | null = null
 let visibilityListenerAttached = false
 
 function setRoleBusy(id: number, busy: boolean) {
@@ -66,13 +71,25 @@ function clearPollTimer() {
   }
 }
 
+function updateServerClock(samples: ReadonlyArray<RoleRuntimeFields | undefined>) {
+  const serverNowMs = samples.find((sample) => Number.isFinite(sample?.serverNowMs))?.serverNowMs
+  consoleStore.serverClockOffsetMs = getServerClockOffsetMs(serverNowMs, Date.now())
+}
+
+function applyRoleResponse(updated: RoleProfile) {
+  updateServerClock([updated])
+  const index = consoleStore.roles.findIndex((role) => role.id === updated.id)
+  if (index >= 0) consoleStore.roles[index] = updated
+}
+
 function scheduleNextHomePoll() {
   clearPollTimer()
   if (!pollingActive) return
   const delayMs = resolveNextHomePollDelayMs(
     consoleStore.roles,
     Date.now(),
-    consoleStore.fastPollUntilMs
+    consoleStore.fastPollUntilMs,
+    consoleStore.serverClockOffsetMs
   )
   pollTimerId = setTimeout(() => {
     void runHomePollTick()
@@ -86,21 +103,48 @@ async function runHomePollTick(): Promise<void> {
     return
   }
   await pollPlayerRecordsOnce()
-  scheduleNextHomePoll()
 }
 
-export async function pollPlayerRecordsOnce(): Promise<void> {
-  if (pollInFlight || consoleStore.roles.length === 0) return
-  pollInFlight = true
+async function reconcilePlayerRecords(): Promise<void> {
+  const requestedRoles = new Map(consoleStore.roles.map((role) => [role.id, role]))
   try {
-    const ids = consoleStore.roles.map((r) => r.id)
-    const records = await gameAccountsApi.getPlayerRecords(ids)
-    consoleStore.roles = reconcileRolesWithPlayerRecords(consoleStore.roles, records)
+    const records = await gameAccountsApi.getPlayerRecords([...requestedRoles.keys()])
+    // 操作期间或角色已被操作响应替换时，忽略此前的运行态快照。
+    const unchangedRoleIds = new Set(
+      consoleStore.roles
+        .filter((role) =>
+          requestedRoles.get(role.id) === role && !consoleStore.busyRoleIds.includes(role.id)
+        )
+        .map((role) => role.id)
+    )
+    const currentRecords = records.filter((record) => unchangedRoleIds.has(record.id))
+    if (currentRecords.length > 0) {
+      updateServerClock(currentRecords.map((record) => record.runtime))
+      consoleStore.roles = reconcileRolesWithPlayerRecords(consoleStore.roles, currentRecords)
+    }
   } catch {
     // 静默容忍瞬时网络抖动，下一轮轮询继续对账
   } finally {
-    pollInFlight = false
+    pollInFlight = null
+    scheduleNextHomePoll()
   }
+}
+
+export function pollPlayerRecordsOnce(afterCurrent = false): Promise<void> {
+  if (pollInFlight) {
+    if (!afterCurrent) return pollInFlight
+    pollAfterCurrent ??= pollInFlight.then(() => {
+      pollAfterCurrent = null
+      return pollPlayerRecordsOnce()
+    })
+    return pollAfterCurrent
+  }
+  if (consoleStore.roles.length === 0) {
+    scheduleNextHomePoll()
+    return Promise.resolve()
+  }
+  pollInFlight = reconcilePlayerRecords()
+  return pollInFlight
 }
 
 export function triggerFastPollingBurst(): void {
@@ -141,9 +185,10 @@ export async function loadRoles(): Promise<void> {
   consoleStore.loading = true
   try {
     consoleStore.roles = await gameAccountsApi.listAccounts()
+    updateServerClock(consoleStore.roles)
     const validIdSet = new Set(consoleStore.roles.map((r) => r.id))
     consoleStore.selectedRoleIds = consoleStore.selectedRoleIds.filter((id) => validIdSet.has(id))
-    await pollPlayerRecordsOnce()
+    await pollPlayerRecordsOnce(true)
   } catch (err) {
     const msg = err instanceof Error ? err.message : '读取角色档案失败'
     message.error(msg)
@@ -184,6 +229,7 @@ export async function moveRoleOrder(id: number, delta: -1 | 1): Promise<void> {
   const nextIds = computeMovedRoleIds(consoleStore.roles, id, delta)
   if (!nextIds) return
   consoleStore.roles = await gameAccountsApi.reorderAccounts(nextIds)
+  updateServerClock(consoleStore.roles)
   message.success('角色档案排序已保存')
 }
 
@@ -196,10 +242,7 @@ async function performStartRole(id: number): Promise<RoleProfile> {
   setRoleBusy(id, true)
   try {
     const updated = await gameAccountsApi.startAccount(id)
-    const curIdx = consoleStore.roles.findIndex((r) => r.id === id)
-    if (curIdx >= 0) {
-      consoleStore.roles[curIdx] = updated
-    }
+    applyRoleResponse(updated)
     triggerFastPollingBurst()
     return updated
   } catch (err) {
@@ -222,10 +265,7 @@ async function performStopRole(id: number): Promise<RoleProfile> {
   setRoleBusy(id, true)
   try {
     const updated = await gameAccountsApi.stopAccount(id)
-    const curIdx = consoleStore.roles.findIndex((r) => r.id === id)
-    if (curIdx >= 0) {
-      consoleStore.roles[curIdx] = updated
-    }
+    applyRoleResponse(updated)
     triggerFastPollingBurst()
     return updated
   } catch (err) {
@@ -258,17 +298,23 @@ export async function stopSingleRole(id: number): Promise<void> {
 }
 
 export async function pauseSingleRole(id: number): Promise<boolean> {
+  const index = consoleStore.roles.findIndex((role) => role.id === id)
+  const snapshotBefore = consoleStore.roles[index]
+  if (snapshotBefore) {
+    consoleStore.roles[index] = applyOptimisticPauseTransition(snapshotBefore)
+  }
   setRoleBusy(id, true)
   try {
     const updated = await gameAccountsApi.pauseAccount(id)
-    const curIdx = consoleStore.roles.findIndex((r) => r.id === id)
-    if (curIdx >= 0) {
-      consoleStore.roles[curIdx] = updated
-    }
+    applyRoleResponse(updated)
     triggerFastPollingBurst()
     message.info(`已手动暂停「${updated.nickname}」（当前会话已保留，需手动继续）`)
     return true
   } catch (err) {
+    const currentIndex = consoleStore.roles.findIndex((role) => role.id === id)
+    if (currentIndex >= 0 && snapshotBefore) {
+      consoleStore.roles[currentIndex] = snapshotBefore
+    }
     message.error(err instanceof Error ? err.message : '暂停角色失败')
     return false
   } finally {
@@ -280,10 +326,7 @@ export async function resumeSingleRole(id: number): Promise<boolean> {
   setRoleBusy(id, true)
   try {
     const updated = await gameAccountsApi.resumeAccount(id)
-    const curIdx = consoleStore.roles.findIndex((r) => r.id === id)
-    if (curIdx >= 0) {
-      consoleStore.roles[curIdx] = updated
-    }
+    applyRoleResponse(updated)
     triggerFastPollingBurst()
     message.success(`已恢复「${updated.nickname}」托管运行`)
     return true

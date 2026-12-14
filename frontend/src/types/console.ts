@@ -41,7 +41,15 @@ export interface RoleCardSummary {
   updatedAtText: string
 }
 
-export interface RoleProfile {
+export interface RoleRuntimeFields {
+  startupReadyAtMs?: number | null
+  serverNowMs?: number
+  yieldReason?: string | null
+  yieldSource?: string | null
+  yieldForegroundApp?: string | null
+}
+
+export interface RoleProfile extends RoleRuntimeFields {
   id: number
   nickname: string
   accountCode: string
@@ -95,7 +103,7 @@ export interface PlayerRecordItem {
   isStarted: boolean
   isOnline: boolean
   status: string
-  runtime: {
+  runtime: RoleRuntimeFields & {
     status: string
     syncing?: boolean
     epoch?: string | null

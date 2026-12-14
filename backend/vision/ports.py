@@ -304,6 +304,9 @@ class HumanActivityMonitor(Protocol):
 
     def is_foreground_active(self) -> bool: ...
 
+    def get_frontmost_app_name(self) -> str | None:
+        return None
+
     def is_screen_locked(self) -> bool: ...
 
     def is_window_present(self) -> bool: ...

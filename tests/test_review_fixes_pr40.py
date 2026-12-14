@@ -1357,8 +1357,8 @@ async def test_stage3_return_hud_gate_breaker_aborts_immediately_and_never_runs_
 
 
 @pytest.mark.asyncio
-async def test_run_guarded_cycle_raises_window_before_hud_gate_capture_and_clicks() -> None:
-    """进入新巡检周期时，run_guarded_cycle 必须先调用 window.raise_window() 置顶，再执行干净 HUD 门禁截帧与消解点击。"""
+async def test_run_guarded_cycle_raises_background_window_before_hud_gate_capture_and_clicks() -> None:
+    """获准接管后台窗口时，必须先前置窗口，再截帧和处理 HUD 门禁。"""
     from backend.engine.safety_runtime import SafetyRuntime
     from backend.vision.templates import VisionTemplateStore
     from backend.vision.testing import build_offline_platform_ports
@@ -1404,6 +1404,7 @@ async def test_run_guarded_cycle_raises_window_before_hud_gate_capture_and_click
     bundle.window.capture_frame = _spy_capture  # type: ignore[method-assign]
     bundle.raw_input.click = _spy_click  # type: ignore[method-assign]
 
+    bundle.activity_monitor.set_foreground_active(False)
     safety = SafetyRuntime(ports=bundle.ports, account_id=1, epoch="ep-order")
     outcome = await safety.run_guarded_cycle(lambda _idx: "done")
     assert outcome.status == "completed"

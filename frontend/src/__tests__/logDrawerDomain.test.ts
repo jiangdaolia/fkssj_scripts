@@ -16,6 +16,7 @@ import {
   createEmptyRuntimeProjectionState,
   createInitialEventStreamState,
   createVisibilityAwarePoller,
+  deriveCardStatusTag,
   deriveOfflineBannerState,
   flushBufferedEventsToTop,
   formatBufferedEventsBannerText,
@@ -32,6 +33,38 @@ import {
 import type { EvtHistoryResponse, EvtStatePayload } from '../types/logDrawer'
 
 describe('日志监控抽屉纯领域引擎与 protocol:2 双路接口契约 (logDrawerDomain & runtimeLogsApi)', () => {
+  it('快照修订未变时仍更新运行态，横幅和模块徽章显示缓冲与退让原因', () => {
+    const evtState: EvtStatePayload = {
+      success: true, protocol: 2, revision: 3, epoch: 'vision-1',
+      online: true, limited: false, stale: false, runStatus: 'running',
+      updatedAt: 20_000, unchanged: false, modules: {},
+      startupReadyAtMs: 30_000, serverNowMs: 20_000,
+      yieldReason: null, yieldSource: null, yieldForegroundApp: null,
+    }
+    const running = applyEvtStateUpdate(createEmptyRuntimeProjectionState(), evtState)
+    expect(running).toMatchObject({ startupReadyAtMs: 30_000, serverNowMs: 20_000 })
+    const banner = { nickname: '测试角色', isStarted: true, online: true, updatedAt: 20_000 }
+    const card = { isStaticUnimplemented: false, online: true }
+    expect(deriveOfflineBannerState({ ...banner, runStatus: running.runStatus, startupSeconds: 3 }))
+      .toMatchObject({ visible: true, title: '启动缓冲中 (3s)' })
+    expect(deriveCardStatusTag({ ...card, runStatus: running.runStatus, startupSeconds: 1 }))
+      .toEqual({ label: '启动缓冲中 (1s)', color: 'processing' })
+
+    const yielding = applyEvtStateUpdate(running, {
+      ...evtState, unchanged: true, runStatus: 'yielding',
+      startupReadyAtMs: null, serverNowMs: 30_000,
+      yieldReason: '窗口失焦（Chrome）', yieldSource: 'foreground_lost', yieldForegroundApp: 'Chrome',
+    })
+    expect(yielding).toMatchObject({
+      startupReadyAtMs: null, serverNowMs: 30_000,
+      yieldReason: '窗口失焦（Chrome）', yieldSource: 'foreground_lost', yieldForegroundApp: 'Chrome',
+    })
+    expect(deriveOfflineBannerState({ ...banner, ...yielding }).title)
+      .toBe('人工退让中 · 窗口失焦（Chrome）')
+    expect(deriveCardStatusTag({ ...card, ...yielding }))
+      .toEqual({ label: '人工退让中 · 窗口失焦（Chrome）', color: 'purple' })
+  })
+
   it('严格执行 25 类默认卡片全量零隐藏、9 个世界子面板定义，且真实引擎下 unimplemented 模块强制零假数据污染', () => {
     expect(DEFAULT_LOG_CARD_MODULES).toHaveLength(25)
     expect(WORLD_SECTION_DEFINITIONS.map((s) => s.key)).toEqual([
