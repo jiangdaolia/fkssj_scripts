@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import copy
 import inspect
+import logging
 import random
 from collections.abc import Mapping
 from typing import Any, Callable
@@ -35,6 +36,8 @@ from backend.engine.recipe_dag import DEFAULT_RECIPE_CATALOG, RecipeNode
 from backend.engine.safety_runtime import GuardedCycleOutcome, SafetyRuntime
 from backend.engine.scheduling_projector import SchedulingProjection
 from backend.vision.ports import OperationInterruptedError, PlatformPorts
+
+logger = logging.getLogger(__name__)
 
 CheckpointCallback = Callable[[CycleContext], Any]
 
@@ -180,6 +183,14 @@ class CycleOrchestrator:
         except FATAL_PASSTHROUGH_EXCEPTIONS:
             raise
         except Exception as exc:
+            logger.warning(
+                "Module execution degraded (module_id=%s stage=%s account_id=%s): %s",
+                mod_id,
+                stage.value,
+                self.account_id,
+                exc,
+                exc_info=True,
+            )
             await self.safety.report_module_degraded(
                 mod_id,
                 module_card=desc.target_card or "登录与连接",

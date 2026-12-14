@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import threading
 import time
@@ -10,6 +11,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 from zoneinfo import ZoneInfo
+
+logger = logging.getLogger(__name__)
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 ACTIVE_RUN_STATUSES = frozenset({"running", "cooling", "yielding", "paused", "resting"})
@@ -305,11 +308,54 @@ def build_runtime_metadata(raw: str | None, status: str, now_ms: int) -> dict[st
     }
 
 
+def parse_retired_epochs_strict(
+    raw_json: str | None,
+    *,
+    account_id: int,
+    incoming_epoch: str,
+) -> set[str] | None:
+    """严格解析 `retired_epochs_json`：损坏或非 list 时记录 ERROR 并返回 None（fail-closed）。"""
+    try:
+        parsed = json.loads(raw_json or "[]")
+    except Exception as exc:
+        logger.error(
+            "Corrupted retired_epochs_json for account_id=%s; rejecting epoch=%r (fail-closed): %s",
+            account_id,
+            incoming_epoch,
+            exc,
+        )
+        return None
+    if not isinstance(parsed, list):
+        logger.error(
+            "Unexpected non-list retired_epochs_json (%s) for account_id=%s; rejecting epoch=%r (fail-closed)",
+            type(parsed).__name__,
+            account_id,
+            incoming_epoch,
+        )
+        return None
+    return {str(item) for item in parsed if item is not None}
+
+
 def append_retired_epoch(raw_json: str | None, old_epoch: str | None) -> str:
     try:
-        items = list(json.loads(raw_json or "[]"))
-    except Exception:
-        items = []
+        parsed = json.loads(raw_json or "[]")
+    except Exception as exc:
+        logger.warning(
+            "Failed to parse retired_epochs_json; rebuilding retired epoch list: raw=%r error=%s",
+            raw_json,
+            exc,
+        )
+        items: list[Any] = []
+    else:
+        if not isinstance(parsed, list):
+            logger.warning(
+                "Unexpected non-list retired_epochs_json (%s); rebuilding retired epoch list: raw=%r",
+                type(parsed).__name__,
+                raw_json,
+            )
+            items = []
+        else:
+            items = parsed
     cleaned = [str(x) for x in items if x and str(x) != "ep-0"]
     if old_epoch and old_epoch != "ep-0" and old_epoch not in cleaned:
         cleaned.append(old_epoch)
@@ -342,10 +388,13 @@ def verify_or_bind_epoch_in_tx(
 
     active_ep = str(acc["active_epoch"] or "ep-0")
     awaiting_bind = bool(acc["epoch_awaiting_bind"])
-    try:
-        retired_set = set(json.loads(acc["retired_epochs_json"] or "[]"))
-    except Exception:
-        retired_set = set()
+    retired_set = parse_retired_epochs_strict(
+        acc["retired_epochs_json"],
+        account_id=account_id,
+        incoming_epoch=clean_incoming,
+    )
+    if retired_set is None:
+        return False
 
     if clean_incoming in retired_set:
         return False

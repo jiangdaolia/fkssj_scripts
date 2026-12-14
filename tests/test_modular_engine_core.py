@@ -1371,5 +1371,192 @@ async def test_modular_engine_stage_event_aggregation_and_global_fatal_circuit_b
             assert state_after["runStatus"] == "error"
 
 
+async def test_module_execution_and_card_projection_degradation_log_warning_with_traceback_without_circuit_breaker(
+    tmp_path,
+    caplog,
+) -> None:
+    """PR #53 审查修复：单模块执行异常与卡片投影异常触发局部降级时必须记录 WARNING 日志与堆栈，且不触发全局安全熔断。"""
+    import logging
 
+    import pytest
 
+    from backend.engine.core import (
+        BaseGameplayModule,
+        CardAssembler,
+        CardContribution,
+        CycleContext,
+        CycleOrchestrator,
+        ModuleDescriptor,
+        ModuleRegistry,
+        StageModuleOutcome,
+        StageSlot,
+    )
+    from backend.engine.protocol import EngineSink
+    from backend.engine.safety_runtime import SafetyRuntime
+    from backend.engine.scheduling_projector import project_scheduling_config
+    from backend.store.database import StateStore
+    from backend.vision.ports import ForbiddenClickError
+    from backend.vision.testing import build_offline_platform_ports
+
+    store = StateStore(tmp_path / "degrade_logs.db")
+    sink = EngineSink(store)
+    cfg = _clone_default_desired_config()
+    acc = store.create_account(
+        nickname="局部降级日志验证号",
+        channel="wechat",
+        server_name="S1",
+        server_no="1",
+        account_code="deg-log-1",
+        sort_order=1,
+        engine_binding={"engineType": "wechat_vision", "windowTitle": "疯狂水世界"},
+        default_desired_config=cfg,
+        default_card_prefs={},
+    )
+    account_id = int(acc["id"])
+    store.begin_account_start(account_id)
+    await sink.activate_epoch(account_id, "ep-deg-log-1")
+
+    bundle = build_offline_platform_ports(
+        frames=[],
+        jitter_scale=0.0,
+        start_wall_ms=1_770_000_000_000,
+    )
+    safety = SafetyRuntime(
+        ports=bundle.ports,
+        sink=sink,
+        account_id=account_id,
+        epoch="ep-deg-log-1",
+    )
+
+    executed: list[str] = []
+
+    class ExplodingExecModule(BaseGameplayModule):
+        descriptor = ModuleDescriptor(
+            module_id="activity.general",
+            target_card="活动",
+            stage_slots=(StageSlot.PERIPHERAL,),
+            priority=10,
+        )
+
+        async def run(self, ctx: CycleContext) -> StageModuleOutcome | None:
+            _ = ctx
+            raise RuntimeError("模拟单模块执行期 OCR 解析崩溃")
+
+        def build_card(self, ctx: CycleContext) -> CardContribution | None:
+            _ = ctx
+            return None
+
+    class ExplodingCardModule(BaseGameplayModule):
+        descriptor = ModuleDescriptor(
+            module_id="battle.trial",
+            target_card="试炼副本",
+            stage_slots=(StageSlot.PERIPHERAL,),
+            priority=20,
+        )
+
+        async def run(self, ctx: CycleContext) -> StageModuleOutcome | None:
+            _ = ctx
+            executed.append("battle.trial")
+            return None
+
+        def build_card(self, ctx: CycleContext) -> CardContribution | None:
+            _ = ctx
+            raise ValueError("模拟单模块卡片投影字段缺失")
+
+    class HealthySiblingModule(BaseGameplayModule):
+        descriptor = ModuleDescriptor(
+            module_id="welfare.daily",
+            target_card="福利",
+            stage_slots=(StageSlot.PERIPHERAL,),
+            priority=30,
+        )
+
+        async def run(self, ctx: CycleContext) -> StageModuleOutcome | None:
+            _ = ctx
+            executed.append("welfare.daily")
+            return None
+
+        def build_card(self, ctx: CycleContext) -> CardContribution:
+            return CardContribution(
+                card_name="福利",
+                latest={"ts": ctx.now_ms(), "status": "success", "title": "福利正常", "desc": ""},
+            )
+
+    registry = ModuleRegistry(
+        [ExplodingExecModule(), ExplodingCardModule(), HealthySiblingModule()]
+    )
+    projection = project_scheduling_config(cfg, module_registry=registry)
+    orch = CycleOrchestrator(
+        registry=registry,
+        ports=bundle.ports,
+        safety=safety,
+        sink=sink,
+        account_id=account_id,
+        projection=projection,
+    )
+    assembler = CardAssembler(registry)
+
+    with caplog.at_level(logging.WARNING):
+        caplog.clear()
+        ctx = await orch.run_cycle_on_clean_hud(desired_config=cfg)
+        cards = assembler.assemble_cards(ctx)
+
+    # 1. 同轮后续模块正常运行、未触发全局熔断
+    assert executed == ["battle.trial", "welfare.daily"]
+    assert safety.degradation.is_module_degraded("activity.general") is True
+    assert safety.degradation.is_module_degraded("battle.trial") is True
+    assert safety.degradation.is_module_degraded("welfare.daily") is False
+    assert store.get_account(account_id)["isStarted"] is True
+    assert "福利" in cards
+    assert cards["活动"]["layout"]["alert"]["type"] == "warning"
+    assert cards["试炼副本"]["layout"]["alert"]["type"] == "warning"
+
+    # 2. CycleOrchestrator 执行期局部降级记录 WARNING + module_id + stage + 完整堆栈
+    orch_warnings = [
+        r
+        for r in caplog.records
+        if r.name == "backend.engine.core.orchestrator" and r.levelno == logging.WARNING
+    ]
+    assert len(orch_warnings) == 1
+    assert "activity.general" in orch_warnings[0].getMessage()
+    assert StageSlot.PERIPHERAL.value in orch_warnings[0].getMessage()
+    assert orch_warnings[0].exc_info is not None
+    assert orch_warnings[0].exc_info[0] is RuntimeError
+    assert "模拟单模块执行期 OCR 解析崩溃" in str(orch_warnings[0].exc_info[1])
+
+    # 3. CardAssembler 卡片投影局部降级记录 WARNING + module_id + card_name + 完整堆栈
+    card_warnings = [
+        r
+        for r in caplog.records
+        if r.name == "backend.engine.core.card_assembler" and r.levelno == logging.WARNING
+    ]
+    assert len(card_warnings) == 1
+    assert "battle.trial" in card_warnings[0].getMessage()
+    assert "试炼副本" in card_warnings[0].getMessage()
+    assert card_warnings[0].exc_info is not None
+    assert card_warnings[0].exc_info[0] is ValueError
+    assert "模拟单模块卡片投影字段缺失" in str(card_warnings[0].exc_info[1])
+
+    # 4. 致命穿透异常依然原样穿透（不降级、不吞没）
+    class FatalCardModule(BaseGameplayModule):
+        descriptor = ModuleDescriptor(
+            module_id="island.basic",
+            target_card="登录与连接",
+            stage_slots=(StageSlot.PERIPHERAL,),
+            priority=5,
+        )
+
+        def build_card(self, ctx: CycleContext) -> CardContribution:
+            _ = ctx
+            raise ForbiddenClickError(
+                zone_name="store_right_strip",
+                x=850.0,
+                y=500.0,
+                original_x=850.0,
+                original_y=500.0,
+            )
+
+    fatal_registry = ModuleRegistry([FatalCardModule()])
+    fatal_assembler = CardAssembler(fatal_registry)
+    with pytest.raises(ForbiddenClickError):
+        fatal_assembler.assemble_cards(ctx)

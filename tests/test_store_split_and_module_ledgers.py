@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -400,4 +401,118 @@ def test_state_store_facade_wires_five_domain_repositories_sharing_wal_session_a
     assert store.get_account_config(aid_a)["configRevision"] == 5
 
 
+@pytest.mark.parametrize(
+    "corrupted_json",
+    [
+        "{not-valid-json",
+        '{"ep-old": true}',
+        "123",
+        '"ep-old"',
+    ],
+)
+def test_corrupted_or_non_list_retired_epochs_json_fails_closed_and_logs_error(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    corrupted_json: str,
+) -> None:
+    from backend.store.session import verify_or_bind_epoch_in_tx
 
+    store = StateStore(tmp_path / "epoch_corrupt.db")
+    aid = _create_real_account(store, "纪元校验角色", "ep_corrupt")
+    assert store.activate_account_epoch(aid, "ep-active-1") is True
+
+    with store.transaction() as conn:
+        conn.execute(
+            "UPDATE game_accounts SET retired_epochs_json = ? WHERE id = ?;",
+            (corrupted_json, aid),
+        )
+
+    with caplog.at_level(logging.ERROR, logger="backend.store.session"):
+        caplog.clear()
+        with store.transaction() as conn:
+            assert (
+                verify_or_bind_epoch_in_tx(conn, aid, "ep-active-1", allow_bind=False)
+                is False
+            )
+            assert (
+                verify_or_bind_epoch_in_tx(conn, aid, "ep-new-2", allow_bind=True)
+                is False
+            )
+
+        # 通过 StateStore 公共写事件接缝同样安全拒绝写入，绝不放行损坏态绕过旧 epoch 拦截
+        inserted = store.insert_event(
+            aid,
+            epoch="ep-active-1",
+            ts=1_700_000_000_001,
+            module="登录与连接",
+            status="info",
+            title="损坏态测试事件",
+            desc="应被安全拒绝",
+            event_id=None,
+            payload={},
+        )
+        assert inserted == 0
+        assert store.activate_account_epoch(aid, "ep-new-3") is False
+
+    error_records = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(error_records) >= 2
+    assert all(str(aid) in r.getMessage() for r in error_records)
+    assert store.get_database_health()["counts"]["events"] == 0
+
+
+def test_append_retired_epoch_logs_warning_and_rebuilds_on_corrupted_or_non_list_input_while_normal_flow_intact(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import json
+
+    from backend.store.session import append_retired_epoch
+
+    with caplog.at_level(logging.WARNING, logger="backend.store.session"):
+        caplog.clear()
+        rebuilt_from_bad_json = append_retired_epoch("{broken-json", "ep-1")
+        assert json.loads(rebuilt_from_bad_json) == ["ep-1"]
+
+        rebuilt_from_dict = append_retired_epoch('{"legacy": 1}', "ep-2")
+        assert json.loads(rebuilt_from_dict) == ["ep-2"]
+
+        rebuilt_from_int = append_retired_epoch("42", "ep-3")
+        assert json.loads(rebuilt_from_int) == ["ep-3"]
+
+    warning_records = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warning_records) == 3
+
+    # 正常 epoch 流转零回归：新 epoch 激活、旧 epoch 退役后被拦截、活跃 epoch 放行
+    store = StateStore(tmp_path / "epoch_normal.db")
+    aid = _create_real_account(store, "正常纪元角色", "ep_normal")
+    assert store.activate_account_epoch(aid, "ep-1") is True
+    assert store.activate_account_epoch(aid, "ep-2") is True
+    assert store.activate_account_epoch(aid, "ep-1") is False
+
+    assert (
+        store.insert_event(
+            aid,
+            epoch="ep-1",
+            ts=1_700_000_000_010,
+            module="登录与连接",
+            status="info",
+            title="退役纪元事件",
+            desc="应被拦截",
+            event_id=None,
+            payload={},
+        )
+        == 0
+    )
+    ok_evt = store.insert_event(
+        aid,
+        epoch="ep-2",
+        ts=1_700_000_000_020,
+        module="登录与连接",
+        status="info",
+        title="活跃纪元事件",
+        desc="应正常写入",
+        event_id=None,
+        payload={},
+    )
+    assert ok_evt > 0
+    assert store.get_database_health()["counts"]["events"] == 1

@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import copy
+import logging
 from typing import Any, Mapping
 
 from backend.engine.capabilities import (
@@ -34,6 +35,8 @@ from backend.engine.safety_runtime import (
 )
 from backend.vision.macos.runtime import MacOSPlatformError
 from backend.vision.ports import ForbiddenClickError, OperationInterruptedError
+
+logger = logging.getLogger(__name__)
 
 _COMPOSITE_DEFAULT_OVERVIEW_KINDS: dict[str, str] = {
     "联盟": "guild",
@@ -183,6 +186,14 @@ class CardAssembler:
         except FATAL_PASSTHROUGH_EXCEPTIONS:
             raise
         except Exception as exc:
+            logger.warning(
+                "Module card projection degraded (module_id=%s card_name=%s account_id=%s): %s",
+                mod_id,
+                card_name,
+                ctx.account_id,
+                exc,
+                exc_info=True,
+            )
             ctx.degradation.mark_module_degraded(
                 mod_id,
                 module_card=card_name,

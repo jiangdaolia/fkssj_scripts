@@ -1295,7 +1295,9 @@ async def test_all_five_upstream_supply_modules_4_checkpoints_blackboard_isolati
 
     from backend.engine.core import BaseGameplayModule, ModuleDescriptor, StageModuleOutcome
     from backend.engine.modules.island import (
+        _fulfillment_helpers,
         _supply_helpers,
+        _vision_helpers,
         basic,
         building,
         factory,
@@ -1311,8 +1313,16 @@ async def test_all_five_upstream_supply_modules_4_checkpoints_blackboard_isolati
     from backend.vision.calibration import check_forbidden_click
 
     # --- 1. 架构隔离与静态 9 类付费黑名单全量坐标审计 ---
+    assert _supply_helpers.safe_click is _vision_helpers.safe_click
+    assert _supply_helpers.click_verified_modal_control is _vision_helpers.click_verified_modal_control
+    assert _supply_helpers.dismiss_shortage_modal_if_present is _vision_helpers.dismiss_shortage_modal_if_present
+    assert _fulfillment_helpers.click_point is _vision_helpers.safe_click
+    assert _fulfillment_helpers.click_verified_modal_control is _vision_helpers.click_verified_modal_control
+    assert _fulfillment_helpers.dismiss_shortage_modal_if_present is _vision_helpers.dismiss_shortage_modal_if_present
     module_files = [
+        Path(_vision_helpers.__file__),
         Path(_supply_helpers.__file__),
+        Path(_fulfillment_helpers.__file__),
         Path(basic.__file__),
         Path(building.__file__),
         Path(farm.__file__),
@@ -1735,9 +1745,3 @@ async def test_island_farm_empty_panel_degradation_and_gather_disabled_switch_sk
     assert cards["农田"]["layout"]["alert"]["type"] == "warning"
     assert "农田" in cards["农田"]["layout"]["alert"]["message"]
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
-
-
-
-
-
-
