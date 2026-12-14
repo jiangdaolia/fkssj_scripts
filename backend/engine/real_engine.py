@@ -33,6 +33,14 @@ from backend.engine.capabilities import (
     CapabilityStatus,
     resolve_account_card_capabilities,
 )
+from backend.engine.core import (
+    CardAssembler,
+    CycleContext,
+    CycleOrchestrator,
+    GameplayModule,
+    ModuleRegistry,
+    StageSlot,
+)
 from backend.engine.mock_engine import is_within_hosting_window
 from backend.engine.pipeline_types import (
     FullCycleResult,
@@ -148,6 +156,7 @@ class _RealAccountSession:
     status_event: asyncio.Event = field(default_factory=asyncio.Event)
     hud_gate_runs_total: int = 0
     last_cycle_result: FullCycleResult | None = None
+    modular_ctx: CycleContext | None = None
 
 
 @dataclass(frozen=True)
@@ -323,6 +332,7 @@ class RealExecutionEngine:
         self,
         sink: EngineSink,
         *,
+        module_registry: ModuleRegistry | None = None,
         module_handlers: Mapping[str, RealModuleHandler] | None = None,
         connected_modules: Iterable[str] | None = None,
         engine_type: str = "wechat_vision",
@@ -366,6 +376,13 @@ class RealExecutionEngine:
         self._default_guild_daily_limit = max(1, int(default_guild_daily_limit))
         self._default_guild_slot_quantity_limit = max(1, int(default_guild_slot_quantity_limit))
 
+        self._module_registry: ModuleRegistry | None = module_registry
+        self._card_assembler: CardAssembler | None = (
+            CardAssembler(module_registry, engine_type=self._engine_type)
+            if module_registry is not None
+            else None
+        )
+
         default_handlers = build_default_mvp_module_handlers()
         if module_handlers is not None:
             self._module_handlers: dict[str, RealModuleHandler] = dict(module_handlers)
@@ -378,9 +395,9 @@ class RealExecutionEngine:
             self._module_handlers = default_handlers
 
         self._capabilities: dict[str, CapabilityStatus] = {}
+        self._sessions: dict[int, _RealAccountSession] = {}
         self._refresh_capabilities()
 
-        self._sessions: dict[int, _RealAccountSession] = {}
         self._aux_tasks: set[asyncio.Task[None]] = set()
         self._window_lock = asyncio.Lock()
         self._event_loop: asyncio.AbstractEventLoop | None = None
@@ -398,6 +415,13 @@ class RealExecutionEngine:
         return self._now_ms()
 
     def _refresh_capabilities(self) -> None:
+        if self._module_registry is not None:
+            self._capabilities = self._module_registry.derive_capabilities()
+            self._sink.store.upsert_engine_capabilities(
+                self._engine_type, self._capabilities, updated_at=self._now_ms()
+            )
+            return
+
         mounted = set(self._module_handlers.keys())
         caps: dict[str, CapabilityStatus] = {
             mod_id: ("connected" if mod_id in mounted else "unimplemented")
@@ -410,6 +434,35 @@ class RealExecutionEngine:
         self._sink.store.upsert_engine_capabilities(
             self._engine_type, self._capabilities, updated_at=self._now_ms()
         )
+
+    @property
+    def module_registry(self) -> ModuleRegistry | None:
+        return self._module_registry
+
+    def register_module(self, module: GameplayModule) -> None:
+        """动态向已注入的 ModuleRegistry 追加玩法模块并即时刷新能力表与活跃会话排产投影。"""
+        if self._module_registry is None:
+            self._module_registry = ModuleRegistry()
+            self._card_assembler = CardAssembler(
+                self._module_registry, engine_type=self._engine_type
+            )
+        self._module_registry.register(module)
+        self._refresh_capabilities()
+        for sess in self._sessions.values():
+            sess.projection = self._project_for_config(sess.desired_config)
+            sess.projection_version += 1
+
+    def unregister_module(self, module_id: str) -> GameplayModule | None:
+        """动态从 ModuleRegistry 移除玩法模块并刷新能力表与活跃会话排产投影。"""
+        if self._module_registry is None:
+            return None
+        removed = self._module_registry.unregister(module_id)
+        if removed is not None:
+            self._refresh_capabilities()
+            for sess in self._sessions.values():
+                sess.projection = self._project_for_config(sess.desired_config)
+                sess.projection_version += 1
+        return removed
 
     def register_module_handler(self, module_id: str, handler: RealModuleHandler) -> None:
         clean_id = str(module_id or "").strip()
@@ -572,6 +625,7 @@ class RealExecutionEngine:
         return project_scheduling_config(
             desired_config,
             capabilities=self._capabilities,
+            module_registry=self._module_registry,
             native_stock_cap=self._native_stock_cap,
             default_guild_daily_limit=self._default_guild_daily_limit,
             default_guild_slot_quantity_limit=self._default_guild_slot_quantity_limit,
@@ -672,24 +726,74 @@ class RealExecutionEngine:
         )
         runtime_state = self._sink.store.get_real_engine_runtime_state(session.account_id)
 
-        modules = self._build_connected_modules_snapshot(
-            session,
-            now_ms=now_ms,
-            window_title=window_title,
-            pending_redeem_codes=pending_codes,
-            daily_ledger=daily_ledger,
-            runtime_state=runtime_state,
-        )
-        role_card = build_real_role_card(
-            account_row=acc,
-            now_ms=now_ms,
-            window_title=window_title,
-            config_revision=session.config_revision,
-            run_status=session.run_status,
-            observation=session.observation,
-            daily_ledger=daily_ledger,
-            projection=session.projection,
-        )
+        if self._module_registry is not None and self._card_assembler is not None:
+            ctx = session.modular_ctx
+            if ctx is None:
+                ctx = CycleContext.for_snapshot(
+                    account_id=session.account_id,
+                    epoch=session.epoch,
+                    desired_config=session.desired_config,
+                    projection=session.projection,
+                    sink=self._sink,
+                    now_ms=now_ms,
+                    config_revision=session.config_revision,
+                    projection_version=session.projection_version,
+                    run_status=session.run_status,
+                    window_title=window_title,
+                    ports=self._platform_ports,
+                    safety=session.safety,
+                    daily_ledger=daily_ledger,
+                    runtime_state=runtime_state,
+                    pending_redeem_codes=pending_codes,
+                    completed_cycles=session.observation.completed_cycles,
+                    last_cooldown_tier=session.observation.last_cooldown_tier,
+                    next_wake_min_at=session.observation.next_wake_min_at,
+                    next_wake_max_at=session.observation.next_wake_max_at,
+                    next_wake_at=session.observation.next_wake_at,
+                )
+                session.modular_ctx = ctx
+            else:
+                ctx.epoch = session.epoch
+                ctx.ports = self._platform_ports
+                ctx.safety = session.safety
+                ctx.refresh_snapshot_view(
+                    now_ms=now_ms,
+                    run_status=session.run_status,
+                    config_revision=session.config_revision,
+                    projection_version=session.projection_version,
+                    desired_config=session.desired_config,
+                    projection=session.projection,
+                    window_title=window_title,
+                    daily_ledger=daily_ledger,
+                    runtime_state=runtime_state,
+                    pending_redeem_codes=pending_codes,
+                    completed_cycles=session.observation.completed_cycles,
+                    last_cooldown_tier=session.observation.last_cooldown_tier,
+                    next_wake_min_at=session.observation.next_wake_min_at,
+                    next_wake_max_at=session.observation.next_wake_max_at,
+                    next_wake_at=session.observation.next_wake_at,
+                )
+            modules = self._card_assembler.assemble_cards(ctx)
+            role_card = self._card_assembler.build_role_card(ctx, account_row=acc)
+        else:
+            modules = self._build_connected_modules_snapshot(
+                session,
+                now_ms=now_ms,
+                window_title=window_title,
+                pending_redeem_codes=pending_codes,
+                daily_ledger=daily_ledger,
+                runtime_state=runtime_state,
+            )
+            role_card = build_real_role_card(
+                account_row=acc,
+                now_ms=now_ms,
+                window_title=window_title,
+                config_revision=session.config_revision,
+                run_status=session.run_status,
+                observation=session.observation,
+                daily_ledger=daily_ledger,
+                projection=session.projection,
+            )
         await self._sink.push_scheduling_projection(
             session.account_id,
             engine_type=self._engine_type,
@@ -737,7 +841,15 @@ class RealExecutionEngine:
         if event is None:
             return
         module_name = str(event.get("module") or "登录与连接")
-        if module_name not in CONNECTED_10_CARD_MODULES:
+        if self._module_registry is not None and self._card_assembler is not None:
+            allowed_cards = set(self._card_assembler.active_card_capabilities().keys())
+            if module_name not in allowed_cards:
+                module_name = (
+                    "登录与连接"
+                    if "登录与连接" in allowed_cards
+                    else (next(iter(allowed_cards)) if allowed_cards else "登录与连接")
+                )
+        elif module_name not in CONNECTED_10_CARD_MODULES:
             module_name = "登录与连接"
         await self._sink.append_event(
             session.account_id,
@@ -1653,6 +1765,13 @@ class RealExecutionEngine:
             await self._push_session_snapshot(session, now_ms=now_ms)
 
         # 5. 执行完整 7 阶段单轮巡检（含检查点 2 与检查点 3）
+        if self._module_registry is not None and self._card_assembler is not None:
+            return await self._run_modular_duty_cycle_step(
+                session=session,
+                ports=ports,
+                account_id=account_id,
+            )
+
         pipeline = Full7StagePipeline(
             ports=ports,
             safety=session.safety,
@@ -1757,6 +1876,162 @@ class RealExecutionEngine:
 
         session.observation.apply_stage6_and_cooldown(
             full_res.stages_3_to_6.stage6,
+            cooldown_tier=tier,
+            next_wake_min_at=wake_min,
+            next_wake_max_at=wake_max,
+            next_wake_at=wake_at,
+        )
+        await self._sink.update_runtime_state(
+            account_id,
+            now_ms=end_ms,
+            last_cooldown_tier=tier,
+            next_wake_min_at=wake_min,
+            next_wake_max_at=wake_max,
+            next_wake_at=wake_at,
+        )
+        session.run_status = next_status
+        session.safety.run_status = next_status
+        self._sync_overlay_state(
+            status=next_status, account_name=session.account_name, show=True
+        )
+        # 检查点 4：阶段 6 低频收尾完成并进入冷却/托管休息
+        await self._push_session_snapshot(session, now_ms=end_ms)
+        session.cycle_event.set()
+        return "cycled"
+
+    async def _run_modular_duty_cycle_step(
+        self,
+        *,
+        session: _RealAccountSession,
+        ports: PlatformPorts,
+        account_id: int,
+    ) -> str:
+        """通过 `CycleOrchestrator` 与 `CardAssembler` 驱动完整 7 阶段模块化周期巡检与 4 检查点推送。"""
+        assert self._module_registry is not None
+        assert self._card_assembler is not None
+        assert session.safety is not None
+
+        acc = self._sink.store.get_account(account_id)
+        window_title = str((acc or {}).get("engineBinding", {}).get("windowTitle", "") or "")
+        assembler = self._card_assembler
+
+        orchestrator = CycleOrchestrator(
+            registry=self._module_registry,
+            ports=ports,
+            safety=session.safety,
+            sink=self._sink,
+            account_id=account_id,
+            projection=session.projection,
+            rng=self._rng,
+            config_revision=session.config_revision,
+            projection_version=session.projection_version,
+            window_title=window_title,
+            completed_cycles=session.observation.completed_cycles,
+            post_click_settle_s=self._scheduler_config.post_click_settle_s,
+            ship_depart_settle_s=self._scheduler_config.ship_depart_settle_s,
+            floater_scan_frames=self._scheduler_config.floater_scan_frames,
+            verify_hud_on_gather_return=self._scheduler_config.verify_hud_on_gather_return,
+        )
+
+        async def _on_modular_stage1_completed(ctx: CycleContext) -> None:
+            if account_id not in self._sessions or self._sessions[account_id].epoch != session.epoch:
+                return
+            session.modular_ctx = ctx
+            session.observation.top_bar = ctx.top_bar
+            session.observation.calibration = ctx.calibration
+            session.observation.last_checkpoint = "stage1"
+            ts_s1 = self._now_ms()
+            # 检查点 2：阶段 1 收货建账完成
+            await self._push_session_snapshot(session, now_ms=ts_s1)
+            await self._emit_aggregated_event(
+                session, assembler.build_stage_event(StageSlot.CALIBRATION, ctx, now_ms=ts_s1)
+            )
+            await self._emit_aggregated_event(
+                session, assembler.build_stage_event(StageSlot.OBSERVATION, ctx, now_ms=ts_s1)
+            )
+
+        async def _on_modular_stage5_completed(ctx: CycleContext) -> None:
+            if account_id not in self._sessions or self._sessions[account_id].epoch != session.epoch:
+                return
+            session.modular_ctx = ctx
+            session.observation.top_bar = ctx.top_bar
+            session.observation.calibration = ctx.calibration
+            session.observation.last_checkpoint = "stage5"
+            ts_s5 = self._now_ms()
+            # 检查点 3：阶段 5 交单排产完成
+            await self._push_session_snapshot(session, now_ms=ts_s5)
+            for slot in (
+                StageSlot.FULFILLMENT,
+                StageSlot.GATHER,
+                StageSlot.PRODUCTION,
+                StageSlot.BACKTRACK,
+            ):
+                await self._emit_aggregated_event(
+                    session, assembler.build_stage_event(slot, ctx, now_ms=ts_s5)
+                )
+
+        run_kwargs = dict(
+            desired_config=session.desired_config,
+            max_restarts=self._scheduler_config.max_restarts_per_cycle,
+            on_stage1_completed=_on_modular_stage1_completed,
+            on_stage5_completed=_on_modular_stage5_completed,
+        )
+        if getattr(ports.clock, "is_virtual", False):
+            outcome = await orchestrator.run_guarded_cycle(**run_kwargs)
+        else:
+            outcome = await asyncio.to_thread(
+                lambda: asyncio.run(orchestrator.run_guarded_cycle(**run_kwargs))
+            )
+        session.hud_gate_runs_total += outcome.hud_gate_runs
+
+        if outcome.status == "circuit_breaker":
+            await self._cleanup_after_circuit_breaker(account_id)
+            return "circuit_breaker"
+
+        if (
+            outcome.status == "stopped"
+            or account_id not in self._sessions
+            or self._sessions[account_id].epoch != session.epoch
+        ):
+            if account_id in self._sessions and self._sessions[account_id].epoch == session.epoch:
+                end_ms = self._now_ms()
+                ht = self._extract_hosting_time(session.desired_config)
+                if not is_within_hosting_window(ht, end_ms):
+                    await self._enter_resting_if_needed(
+                        session, hosting_time=ht, now_ms=end_ms
+                    )
+                    return "resting_wait"
+            return "stopped"
+
+        ctx_done: CycleContext = outcome.result
+        session.modular_ctx = ctx_done
+        session.observation.top_bar = ctx_done.top_bar
+        session.observation.calibration = ctx_done.calibration
+        if ports.window.is_streaming():
+            ports.window.stop_stream()
+
+        end_ms = self._now_ms()
+        await self._emit_aggregated_event(
+            session, assembler.build_stage_event(StageSlot.PERIPHERAL, ctx_done, now_ms=end_ms)
+        )
+
+        ht_after = self._extract_hosting_time(session.desired_config)
+        if not is_within_hosting_window(ht_after, end_ms):
+            tier = "resting"
+            wake_min, wake_max, wake_at = self._compute_resting_wake_window(ht_after, end_ms)
+            session.pending_window_open_jitter_until_ms = wake_at
+            next_status = "resting"
+        else:
+            tier, wake_min, wake_max, wake_at = self._compute_adaptive_cooldown_window(
+                is_busy=ctx_done.compute_has_active_work_for_busy_cooldown(),
+                now_ms=end_ms,
+            )
+            session.pending_window_open_jitter_until_ms = None
+            next_status = "cooling"
+
+        session.observation.completed_cycles += 1
+        session.observation.last_checkpoint = "stage6_cooldown"
+        session.observation.set_wake_window(
             cooldown_tier=tier,
             next_wake_min_at=wake_min,
             next_wake_max_at=wake_max,
