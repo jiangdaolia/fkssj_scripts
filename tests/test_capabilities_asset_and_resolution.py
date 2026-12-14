@@ -1,0 +1,148 @@
+"""单一静态能力资产 capabilities.json 驱动的能力解析、别名规范化与复合聚合测试。"""
+
+from __future__ import annotations
+
+import json
+import shutil
+from pathlib import Path
+
+from backend.engine.capabilities import (
+    ALL_CAPABILITY_MODULE_IDS,
+    CAPABILITY_ALIAS_TO_CANONICAL,
+    CARD_CAPABILITY_ALIASES,
+    COMPOSITE_LOG_CARD_CAPABILITY_MODULES,
+    COMPOSITE_SECTION_CAPABILITY_MODULES,
+    DEMAND_SOURCE_TO_CAPABILITY_MODULE,
+    LOG_CARD_TO_CAPABILITY_MODULE,
+    SECTION_TO_CAPABILITY_MODULE,
+    resolve_account_capabilities,
+    resolve_account_card_capabilities,
+)
+from backend.schema.assets import load_static_asset_bundle
+
+
+def test_default_capability_mappings_cover_all_sections_demands_cards_and_composites() -> None:
+    assert len(SECTION_TO_CAPABILITY_MODULE) == 67
+    assert len(DEMAND_SOURCE_TO_CAPABILITY_MODULE) == 12
+    assert len(LOG_CARD_TO_CAPABILITY_MODULE) == 25
+    assert len(CARD_CAPABILITY_ALIASES) == 25
+    assert len(CAPABILITY_ALIAS_TO_CANONICAL) == 11
+    assert len(ALL_CAPABILITY_MODULE_IDS) == 56
+
+    assert COMPOSITE_SECTION_CAPABILITY_MODULES == {
+        "guild:联盟": ("guild.order", "guild.aidAndTech"),
+    }
+    assert COMPOSITE_LOG_CARD_CAPABILITY_MODULES == {
+        "联盟": ("guild.order", "guild.aidAndTech", "guild.fortification"),
+        "海兽": ("island.pet.breed", "island.pet.combat"),
+    }
+
+
+def test_resolve_account_capabilities_reads_mappings_from_asset_bundle_dynamically(
+    tmp_path: Path,
+) -> None:
+    repo_assets = Path(__file__).resolve().parents[1] / "backend" / "assets"
+    custom_assets_dir = tmp_path / "custom_assets"
+    shutil.copytree(repo_assets, custom_assets_dir)
+
+    cap_path = custom_assets_dir / "capabilities.json"
+    cap_data = json.loads(cap_path.read_text(encoding="utf-8"))
+    # 在自定义静态资产中修改分组、需求源与复合卡片规则，验证解析器绝不回退到硬编码字典
+    cap_data["sections"]["island:博物馆"] = "custom.museum.v2"
+    cap_data["demandSources"]["museum"] = "custom.museum.v2"
+    cap_data["compositeLogCards"]["博物馆探宝"] = ["island.museum", "custom.museum.v2"]
+    cap_path.write_text(json.dumps(cap_data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    custom_bundle = load_static_asset_bundle(custom_assets_dir)
+    resolved = resolve_account_capabilities(
+        custom_bundle,
+        {"custom.museum.v2": "connected"},
+        "wechat_vision",
+    )
+
+    assert resolved["sections"]["island:博物馆"] == "connected"
+    assert resolved["demandSources"]["museum"] == "connected"
+    assert resolved["logCards"]["博物馆探宝"] == "partial"
+
+    resolved_all = resolve_account_capabilities(
+        custom_bundle,
+        {"island.museum": "connected", "custom.museum.v2": "connected"},
+        "wechat_vision",
+    )
+    assert resolved_all["logCards"]["博物馆探宝"] == "connected"
+
+    direct_cards = resolve_account_card_capabilities(
+        "wechat_vision",
+        {"custom.museum.v2": "connected"},
+        capabilities_asset=custom_bundle.capabilities,
+    )
+    assert direct_cards["博物馆探宝"] == "partial"
+
+
+def test_composite_sections_and_cards_aggregate_unimplemented_partial_connected_and_mock() -> None:
+    bundle = load_static_asset_bundle()
+
+    # 1. 全未实现 -> unimplemented
+    none_resolved = resolve_account_capabilities(bundle, {}, "wechat_vision")
+    assert none_resolved["sections"]["guild:联盟"] == "unimplemented"
+    assert none_resolved["logCards"]["联盟"] == "unimplemented"
+    assert none_resolved["logCards"]["海兽"] == "unimplemented"
+
+    # 2. 混合已实现/未实现 -> partial
+    mixed_resolved = resolve_account_capabilities(
+        bundle,
+        {"guild.order": "connected", "island.pet.breed": "connected"},
+        "wechat_vision",
+    )
+    assert mixed_resolved["sections"]["guild:联盟"] == "partial"
+    assert mixed_resolved["logCards"]["联盟"] == "partial"
+    assert mixed_resolved["logCards"]["海兽"] == "partial"
+    assert mixed_resolved["tabs"]["guild"]["label"] == "部分实现 1/3"
+
+    # 3. 全部子模块已实现 -> connected
+    full_resolved = resolve_account_capabilities(
+        bundle,
+        {
+            "guild.order": "connected",
+            "guild.aidAndTech": "connected",
+            "guild.fortification": "connected",
+            "island.pet.breed": "connected",
+            "island.pet.combat": "connected",
+        },
+        "wechat_vision",
+    )
+    assert full_resolved["sections"]["guild:联盟"] == "connected"
+    assert full_resolved["logCards"]["联盟"] == "connected"
+    assert full_resolved["logCards"]["海兽"] == "connected"
+
+    # 4. mock 引擎 -> 全量 mock
+    mock_resolved = resolve_account_capabilities(bundle, {}, "mock")
+    assert mock_resolved["sections"]["guild:联盟"] == "mock"
+    assert mock_resolved["logCards"]["联盟"] == "mock"
+    assert mock_resolved["logCards"]["海兽"] == "mock"
+
+
+def test_capability_aliases_normalize_to_canonical_modules_and_support_group_aliases() -> None:
+    bundle = load_static_asset_bundle()
+
+    resolved = resolve_account_capabilities(
+        bundle,
+        {
+            "welfare.free": "connected",
+            "island.harbor": "connected",
+            "guild": "connected",
+        },
+        "wechat_vision",
+    )
+
+    assert resolved["modules"]["welfare.daily"] == "connected"
+    assert resolved["sections"]["welfare:福利"] == "connected"
+    assert resolved["logCards"]["福利"] == "connected"
+
+    assert resolved["modules"]["island.cargo"] == "connected"
+    assert resolved["sections"]["island:贸易港口"] == "connected"
+    assert resolved["demandSources"]["trade"] == "connected"
+    assert resolved["logCards"]["贸易港口"] == "connected"
+
+    # 整组别名 "guild": "connected" 将复合卡片「联盟」识别为 connected
+    assert resolved["logCards"]["联盟"] == "connected"

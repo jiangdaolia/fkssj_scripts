@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import rawCapabilities from '@assets/capabilities.json'
 import {
   ALL_SCHEMA_FIELDS,
   FIELD_BY_PATH,
@@ -275,5 +276,59 @@ describe('Schema 声明式引擎、双向同步、@派生、NFKC 搜索与最小
     expect(realCaps.logCards['联盟']).toBe('partial')
     expect(Object.values(realCaps.logCards).filter((s) => s === 'unimplemented')).toHaveLength(15)
     expect(Object.values(mockCaps.logCards).every((s) => s === 'mock')).toBe(true)
+  })
+
+  it('同源消费共享 capabilities.json：覆盖复合分组/卡片三态聚合与别名规范化', () => {
+    const emptyCaps = deriveAccountCapabilitiesFromModules('wechat_vision', {})
+    expect(Object.keys(emptyCaps.sections).sort()).toEqual(
+      Object.keys(rawCapabilities.sections).sort()
+    )
+    expect(Object.keys(emptyCaps.demandSources).sort()).toEqual(
+      Object.keys(rawCapabilities.demandSources).sort()
+    )
+    expect(Object.keys(emptyCaps.logCards).sort()).toEqual(
+      Object.keys(rawCapabilities.logCards).sort()
+    )
+
+    // 复合分组与复合卡片：全未实现 -> unimplemented
+    expect(emptyCaps.sections['guild:联盟']).toBe('unimplemented')
+    expect(emptyCaps.logCards['联盟']).toBe('unimplemented')
+    expect(emptyCaps.logCards['海兽']).toBe('unimplemented')
+
+    // 混合已实现/未实现 -> partial
+    const mixedCaps = deriveAccountCapabilitiesFromModules('wechat_vision', {
+      'guild.order': 'connected',
+      'island.pet.breed': 'connected',
+    })
+    expect(mixedCaps.sections['guild:联盟']).toBe('partial')
+    expect(mixedCaps.logCards['联盟']).toBe('partial')
+    expect(mixedCaps.logCards['海兽']).toBe('partial')
+
+    // 全部子模块已实现 -> connected
+    const fullCaps = deriveAccountCapabilitiesFromModules('wechat_vision', {
+      'guild.order': 'connected',
+      'guild.aidAndTech': 'connected',
+      'guild.fortification': 'connected',
+      'island.pet.breed': 'connected',
+      'island.pet.combat': 'connected',
+    })
+    expect(fullCaps.sections['guild:联盟']).toBe('connected')
+    expect(fullCaps.logCards['联盟']).toBe('connected')
+    expect(fullCaps.logCards['海兽']).toBe('connected')
+
+    // 别名规范化（与后端 capabilities.json aliasToCanonical / cardAliases 同源）
+    const aliasedCaps = deriveAccountCapabilitiesFromModules('wechat_vision', {
+      'welfare.free': 'connected',
+      'island.harbor': 'connected',
+      guild: 'connected',
+    })
+    expect(aliasedCaps.modules['welfare.daily']).toBe('connected')
+    expect(aliasedCaps.sections['welfare:福利']).toBe('connected')
+    expect(aliasedCaps.logCards['福利']).toBe('connected')
+    expect(aliasedCaps.modules['island.cargo']).toBe('connected')
+    expect(aliasedCaps.sections['island:贸易港口']).toBe('connected')
+    expect(aliasedCaps.demandSources.trade).toBe('connected')
+    expect(aliasedCaps.logCards['贸易港口']).toBe('connected')
+    expect(aliasedCaps.logCards['联盟']).toBe('connected')
   })
 })
