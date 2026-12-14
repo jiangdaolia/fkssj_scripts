@@ -82,6 +82,15 @@ async def test_health_endpoint_verifies_sqlite_wal_foreign_keys_and_all_static_a
         "gatherableCount": 7,
         "restrictedRawCount": 1,
     }
+    assert assets["capabilities"] == {
+        "schemaVersion": 1,
+        "sectionCount": 67,
+        "demandSourceCount": 12,
+        "logCardCount": 25,
+        "compositeSectionCount": 1,
+        "compositeLogCardCount": 2,
+        "aliasCount": 11,
+    }
 
 
 def test_app_startup_rejects_missing_or_corrupted_static_assets(tmp_path: Path) -> None:
@@ -92,6 +101,43 @@ def test_app_startup_rejects_missing_or_corrupted_static_assets(tmp_path: Path) 
 
     with pytest.raises(RuntimeError, match="world-map-scenario-1.json"):
         create_app(db_path=tmp_path / "console.db", assets_dir=broken_assets)
+
+
+def test_app_startup_rejects_missing_or_incomplete_capabilities_asset(tmp_path: Path) -> None:
+    import json
+
+    repo_assets = Path(__file__).resolve().parents[1] / "backend" / "assets"
+
+    missing_dir = tmp_path / "missing_caps"
+    shutil.copytree(repo_assets, missing_dir)
+    cap_path = missing_dir / "capabilities.json"
+    if cap_path.exists():
+        cap_path.unlink()
+
+    with pytest.raises(RuntimeError, match="capabilities.json"):
+        create_app(db_path=tmp_path / "missing.db", assets_dir=missing_dir)
+
+    incomplete_dir = tmp_path / "incomplete_caps"
+    shutil.copytree(repo_assets, incomplete_dir)
+    (incomplete_dir / "capabilities.json").write_text(
+        json.dumps(
+            {
+                "schemaVersion": 1,
+                "sections": {"island:基础设置": "island.basic"},
+                "demandSources": {"trade": "island.cargo"},
+                "logCards": {"登录与连接": "island.basic"},
+                "cardAliases": {"登录与连接": ["island.basic"]},
+                "aliasToCanonical": {},
+                "compositeSections": {},
+                "compositeLogCards": {},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(RuntimeError, match="capabilities.json"):
+        create_app(db_path=tmp_path / "incomplete.db", assets_dir=incomplete_dir)
 
 
 def test_recipe_yaml_loader_rejects_cycles_unknown_ingredients_and_layer_violations(
