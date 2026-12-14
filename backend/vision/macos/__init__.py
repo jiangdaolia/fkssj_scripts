@@ -37,7 +37,9 @@ from backend.vision.macos.window_session import (
     SIDEBAR_EXPANDED_ASPECT_THRESHOLD,
     TARGET_WECHAT_OWNERS,
     MacOSWindowSession,
+    compute_safe_titlebar_click_point,
     decode_bgra_buffer_with_stride,
+    find_point_occluders_in_cg_list,
     select_game_window_from_cg_list,
 )
 
@@ -70,8 +72,10 @@ __all__ = [
     "build_permission_guidance",
     "check_macos_permissions",
     "compute_overlay_frame_quartz",
+    "compute_safe_titlebar_click_point",
     "decode_bgra_buffer_with_stride",
     "escape_applescript_string",
+    "find_point_occluders_in_cg_list",
     "load_macos_framework",
     "probe_macos_framework_availability",
     "quartz_rect_to_appkit_rect",

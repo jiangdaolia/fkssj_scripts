@@ -6,21 +6,56 @@
 
 from __future__ import annotations
 
+import subprocess
 import threading
 import time
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import cv2
 import numpy as np
 
-from backend.vision.calibration import normalize_to_ref_frame
-from backend.vision.macos.runtime import load_macos_framework
-from backend.vision.ports import CapturedFrame, RuntimeClock, WindowGeometry
+from backend.vision.calibration import (
+    REF_CANVAS_H,
+    REF_CANVAS_W,
+    normalize_to_ref_frame,
+)
+from backend.vision.macos.runtime import SCRIPT_EVENT_USER_DATA_TAG, load_macos_framework
+from backend.vision.ports import (
+    CapturedFrame,
+    ForegroundRaiseDiagnostics,
+    InterruptCheck,
+    OperationInterruptedError,
+    RuntimeClock,
+    WindowGeometry,
+)
 
 TARGET_WECHAT_OWNERS: tuple[str, ...] = ("微信", "WeChat", "WeChatAppEx", "小程序")
 DEFAULT_WINDOW_TITLE_KEYWORD: str = "疯狂水世界"
 SIDEBAR_EXPANDED_ASPECT_THRESHOLD: float = 0.78
 CV_PIXEL_FORMAT_32BGRA: int = 0x42475241  # FourCC 'BGRA'
+TITLEBAR_HEIGHT_PT: float = 44.0
+TITLEBAR_LEFT_SAFE_MARGIN_PT: float = 100.0
+TITLEBAR_EXPANDED_CANVAS_LEFT_MARGIN_PT: float = 80.0
+TITLEBAR_RIGHT_SAFE_MARGIN_PT: float = 150.0
+DEFAULT_TITLEBAR_CLICK_SCRIPT_WINDOW_S: float = 0.25
+TITLEBAR_CLICK_SETTLE_S: float = 0.015
+TITLEBAR_CLICK_HOLD_S: float = 0.035
+WECHAT_BUNDLE_ID: str = "com.tencent.xinWeChat"
+
+
+def _default_command_runner(cmd: list[str]) -> int:
+    try:
+        proc = subprocess.run(
+            cmd,
+            check=False,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3.0,
+        )
+        return int(proc.returncode)
+    except Exception:
+        return 1
 
 
 def decode_bgra_buffer_with_stride(
@@ -131,6 +166,88 @@ def select_game_window_from_cg_list(
     )
 
 
+def compute_safe_titlebar_click_point(geom: WindowGeometry) -> tuple[float, float] | None:
+    """计算顶部 44pt 白色标题栏安全中段点击坐标 (x_pt, y_pt)，避开左右系统/微信控件；过窄或过矮返回 None。"""
+    if geom.w_pt <= 0.0 or geom.h_pt < TITLEBAR_HEIGHT_PT:
+        return None
+    y_pt = float(geom.y_pt) + TITLEBAR_HEIGHT_PT * 0.5
+    right_safe = float(geom.x_pt) + float(geom.w_pt) - TITLEBAR_RIGHT_SAFE_MARGIN_PT
+    if geom.sidebar_expanded:
+        canvas_w_pt = max(0.0, float(geom.h_pt) - TITLEBAR_HEIGHT_PT) * (
+            REF_CANVAS_W / REF_CANVAS_H
+        )
+        canvas_left_pt = max(0.0, float(geom.w_pt) - canvas_w_pt)
+        left_safe = max(
+            float(geom.x_pt) + TITLEBAR_LEFT_SAFE_MARGIN_PT,
+            float(geom.x_pt) + canvas_left_pt + TITLEBAR_EXPANDED_CANVAS_LEFT_MARGIN_PT,
+        )
+    else:
+        left_safe = float(geom.x_pt) + TITLEBAR_LEFT_SAFE_MARGIN_PT
+    if right_safe <= left_safe:
+        return None
+    return ((left_safe + right_safe) * 0.5, y_pt)
+
+
+def find_point_occluders_in_cg_list(
+    cg_windows: Sequence[Mapping[str, Any]],
+    target_geom: WindowGeometry,
+    point_pt: tuple[float, float],
+    *,
+    ignore_pids: set[int] | frozenset[int] = frozenset(),
+) -> list[str]:
+    """在最新 CG 窗口列表中检测位于 target_geom 之上、且覆盖指定屏幕坐标 point_pt 的全部层-0窗口。"""
+    ordered_all = list(cg_windows or ())
+    chosen_idx: int | None = None
+    for idx, win in enumerate(ordered_all):
+        if int(win.get("kCGWindowNumber", -1) or -1) == int(target_geom.window_id):
+            chosen_idx = idx
+            break
+    if chosen_idx is None:
+        for idx, win in enumerate(ordered_all):
+            if int(win.get("kCGWindowLayer", -1)) != 0:
+                continue
+            if int(win.get("kCGWindowOwnerPID", -1) or -1) == int(target_geom.pid) and (
+                target_geom.title and target_geom.title in str(win.get("kCGWindowName", "") or "")
+            ):
+                chosen_idx = idx
+                break
+    if chosen_idx is None:
+        return ["<target_window_not_found>"]
+
+    px_target, py_target = float(point_pt[0]), float(point_pt[1])
+    x_pt = float(target_geom.x_pt)
+    y_pt = float(target_geom.y_pt)
+    w_pt = float(target_geom.w_pt)
+    h_pt = float(target_geom.h_pt)
+
+    occluders: list[str] = []
+    for prev in ordered_all[:chosen_idx]:
+        if int(prev.get("kCGWindowLayer", -1)) != 0:
+            continue
+        prev_pid = int(prev.get("kCGWindowOwnerPID", -1) or -1)
+        if prev_pid in ignore_pids:
+            continue
+        pb = prev.get("kCGWindowBounds") or {}
+        px = float(pb.get("X", 0.0) or 0.0)
+        py = float(pb.get("Y", 0.0) or 0.0)
+        pw = float(pb.get("Width", 0.0) or 0.0)
+        ph = float(pb.get("Height", 0.0) or 0.0)
+        if pw <= 0.0 or ph <= 0.0:
+            continue
+        if (
+            abs(px - x_pt) < 4.0
+            and abs(py - y_pt) < 4.0
+            and abs(pw - w_pt) < 4.0
+            and abs(ph - h_pt) < 4.0
+        ):
+            continue
+        if px <= px_target <= px + pw and py <= py_target <= py + ph:
+            p_owner = str(prev.get("kCGWindowOwnerName", "") or "")
+            p_name = str(prev.get("kCGWindowName", "") or "")
+            occluders.append(f"{p_owner}:{p_name}")
+    return occluders
+
+
 _STREAM_OUTPUT_CLS_LOCK = threading.Lock()
 _STREAM_OUTPUT_CLS_BY_BASE: dict[int, type] = {}
 
@@ -179,7 +296,7 @@ def _get_or_create_stream_output_class(ns_object_cls: type) -> type:
 
 
 class MacOSWindowSession:
-    """实现 WindowSession Protocol 的 macOS ScreenCaptureKit + AXRaise 窗口会话。"""
+    """实现 WindowSession Protocol 的 macOS ScreenCaptureKit + 三级前置升级链窗口会话。"""
 
     def __init__(
         self,
@@ -188,17 +305,30 @@ class MacOSWindowSession:
         clock: RuntimeClock | None = None,
         frameworks: Mapping[str, Any] | None = None,
         raise_settle_s: float = 0.20,
+        raise_poll_timeout_s: float = 0.60,
+        raise_poll_interval_s: float = 0.05,
         capture_timeout_s: float = 5.0,
+        system_activator: Callable[[WindowGeometry], tuple[bool, str]] | None = None,
+        command_runner: Callable[[list[str]], int] | None = None,
+        script_input_window_marker: Callable[[float], None] | None = None,
+        interrupt_check: InterruptCheck | None = None,
     ) -> None:
         self.title_keyword = str(title_keyword or DEFAULT_WINDOW_TITLE_KEYWORD)
         self._clock = clock
         self._injected: dict[str, Any] = dict(frameworks) if frameworks is not None else {}
         self._loaded: dict[str, Any] = {}
         self._raise_settle_s = max(0.0, float(raise_settle_s))
+        self._raise_poll_timeout_s = max(0.0, float(raise_poll_timeout_s))
+        self._raise_poll_interval_s = max(0.005, float(raise_poll_interval_s))
         self._capture_timeout_s = max(0.5, float(capture_timeout_s))
+        self._system_activator = system_activator
+        self._command_runner = command_runner
+        self._script_input_window_marker = script_input_window_marker
+        self._interrupt_check = interrupt_check
         self._quartz_initialized = False
 
         self._last_geometry: WindowGeometry | None = None
+        self._last_raise_diagnostics: ForegroundRaiseDiagnostics | None = None
         self._frame_seq: int = 0
 
         self._stream_lock = threading.Lock()
@@ -209,6 +339,20 @@ class MacOSWindowSession:
         self._active_delegate: Any = None
         self._latest_stream_frame: CapturedFrame | None = None
         self._stream_seq: int = 0
+
+    def set_script_input_window_marker(
+        self, marker: Callable[[float], None] | None
+    ) -> None:
+        """后绑定脚本输入窗口期标记回调（通常绑定 MacOSHumanActivityMonitor.mark_script_input_window）。"""
+        self._script_input_window_marker = marker
+
+    def set_interrupt_check(self, interrupt_check: InterruptCheck | None) -> None:
+        """设置或更新前置轮询期间的中断检查回调。"""
+        self._interrupt_check = interrupt_check
+
+    @property
+    def last_raise_diagnostics(self) -> ForegroundRaiseDiagnostics | None:
+        return self._last_raise_diagnostics
 
     def _fw(self, name: str) -> Any:
         if name in self._injected:
@@ -231,18 +375,56 @@ class MacOSWindowSession:
     def last_geometry(self) -> WindowGeometry | None:
         return self._last_geometry
 
-    def locate_window(self, title_keyword: str | None = None) -> WindowGeometry | None:
-        keyword = self.title_keyword if title_keyword is None else str(title_keyword)
+    def _list_on_screen_cg_windows(self) -> list[Mapping[str, Any]]:
         quartz = self._fw("Quartz")
         raw_windows = quartz.CGWindowListCopyWindowInfo(
             quartz.kCGWindowListOptionOnScreenOnly | quartz.kCGWindowListExcludeDesktopElements,
             quartz.kCGNullWindowID,
         )
-        geom = select_game_window_from_cg_list(raw_windows or (), title_keyword=keyword)
-        if geom is None:
-            return None
+        return list(raw_windows or ())
 
-        # 复用同窗口已测得的 Retina 物理像素尺寸，避免在下次截屏前退回默认 2.0 猜测值
+    def _get_workspace_framework(self) -> Any | None:
+        if "AppKit" in self._injected:
+            appkit = self._injected["AppKit"]
+            if hasattr(appkit, "NSWorkspace"):
+                return appkit
+        if "Cocoa" in self._injected:
+            cocoa = self._injected["Cocoa"]
+            if hasattr(cocoa, "NSWorkspace"):
+                return cocoa
+        if self._injected:
+            return None
+        try:
+            appkit = self._fw("AppKit")
+            if hasattr(appkit, "NSWorkspace"):
+                return appkit
+        except Exception:
+            pass
+        try:
+            cocoa = self._fw("Cocoa")
+            if hasattr(cocoa, "NSWorkspace"):
+                return cocoa
+        except Exception:
+            pass
+        return None
+
+    def _get_frontmost_application_info(self) -> tuple[str | None, int | None]:
+        ws_mod = self._get_workspace_framework()
+        if ws_mod is None or not hasattr(ws_mod, "NSWorkspace"):
+            return (None, None)
+        try:
+            workspace = ws_mod.NSWorkspace.sharedWorkspace()
+            front_app = workspace.frontmostApplication() if workspace is not None else None
+            if front_app is None:
+                return (None, None)
+            front_name = str(front_app.localizedName() or "") or None
+            front_pid_raw = front_app.processIdentifier()
+            front_pid = int(front_pid_raw) if front_pid_raw is not None else None
+            return (front_name, front_pid)
+        except Exception:
+            return (None, None)
+
+    def _merge_cached_pixel_size(self, geom: WindowGeometry) -> WindowGeometry:
         prev = self._last_geometry
         if (
             prev is not None
@@ -256,6 +438,195 @@ class MacOSWindowSession:
             geom.h_px = prev.h_px
         self._last_geometry = geom
         return geom
+
+    def _probe_foreground(
+        self, geometry: WindowGeometry | None = None
+    ) -> tuple[bool, WindowGeometry | None, list[Mapping[str, Any]], str | None, int | None]:
+        keyword = self.title_keyword
+        cg_windows = self._list_on_screen_cg_windows()
+        fresh_geom = select_game_window_from_cg_list(cg_windows, title_keyword=keyword)
+        if fresh_geom is not None:
+            fresh_geom = self._merge_cached_pixel_size(fresh_geom)
+        front_name, front_pid = self._get_frontmost_application_info()
+        if fresh_geom is None:
+            return (False, None, cg_windows, front_name, front_pid)
+        if fresh_geom.z_occluded_by:
+            return (False, fresh_geom, cg_windows, front_name, front_pid)
+        target_pid = fresh_geom.pid if geometry is None else geometry.pid
+        is_target_front = (
+            front_pid is not None
+            and (front_pid == fresh_geom.pid or front_pid == target_pid)
+        ) or (
+            front_name is not None
+            and any(tok in front_name for tok in TARGET_WECHAT_OWNERS)
+        )
+        return (bool(is_target_front), fresh_geom, cg_windows, front_name, front_pid)
+
+    def is_game_window_frontmost(self, geometry: WindowGeometry | None = None) -> bool:
+        """严格前台就绪探针：系统前台应用为微信家族或目标 PID 且最新窗口列表中无 Z 序遮挡。"""
+        ready, _, _, _, _ = self._probe_foreground(geometry)
+        return ready
+
+    def _check_interrupt(self) -> str | None:
+        if self._interrupt_check is None:
+            return None
+        return self._interrupt_check()
+
+    def _poll_until_frontmost(
+        self,
+        geometry: WindowGeometry | None = None,
+        *,
+        timeout_s: float | None = None,
+        interval_s: float | None = None,
+    ) -> tuple[bool, WindowGeometry | None, list[Mapping[str, Any]], str | None, int | None, float, str | None]:
+        max_wait = self._raise_poll_timeout_s if timeout_s is None else max(0.0, float(timeout_s))
+        step = self._raise_poll_interval_s if interval_s is None else max(0.005, float(interval_s))
+        elapsed = 0.0
+
+        aborted = self._check_interrupt()
+        ready, fresh_geom, cg_windows, front_name, front_pid = self._probe_foreground(geometry)
+        if aborted is not None:
+            return (False, fresh_geom, cg_windows, front_name, front_pid, elapsed, aborted)
+        if ready:
+            return (True, fresh_geom, cg_windows, front_name, front_pid, elapsed, None)
+
+        while elapsed + 1e-9 < max_wait:
+            dt = min(step, max_wait - elapsed)
+            try:
+                if self._clock is not None:
+                    slept = float(
+                        self._clock.sleep_interruptible(
+                            dt,
+                            interrupt_check=self._interrupt_check,
+                            slice_s=dt,
+                        )
+                    )
+                    elapsed += slept if slept > 0.0 else dt
+                else:
+                    aborted = self._check_interrupt()
+                    if aborted is not None:
+                        return (False, fresh_geom, cg_windows, front_name, front_pid, elapsed, aborted)
+                    time.sleep(dt)
+                    elapsed += dt
+                    aborted = self._check_interrupt()
+                    if aborted is not None:
+                        return (False, fresh_geom, cg_windows, front_name, front_pid, elapsed, aborted)
+            except OperationInterruptedError as exc:
+                reason = exc.signal_kind or exc.reason
+                _, fresh_geom, cg_windows, front_name, front_pid = self._probe_foreground(geometry)
+                return (False, fresh_geom, cg_windows, front_name, front_pid, elapsed, reason)
+
+            ready, fresh_geom, cg_windows, front_name, front_pid = self._probe_foreground(geometry)
+            if ready:
+                return (True, fresh_geom, cg_windows, front_name, front_pid, elapsed, None)
+
+        return (False, fresh_geom, cg_windows, front_name, front_pid, elapsed, None)
+
+    def _raise_ax_game_window(self, geom: WindowGeometry) -> tuple[bool, int | None, int | None]:
+        app_services = self._fw("ApplicationServices")
+        ax_window = self._find_ax_window(geom)
+        if ax_window is None:
+            return (False, None, None)
+        ax_raise_err = int(app_services.AXUIElementPerformAction(ax_window, "AXRaise"))
+        ax_main_err = int(app_services.AXUIElementSetAttributeValue(ax_window, "AXMain", True))
+        return (True, ax_raise_err, ax_main_err)
+
+    def _activate_running_app(self, pid: int) -> bool | None:
+        ns_mod: Any | None = None
+        if "Cocoa" in self._injected and hasattr(self._injected["Cocoa"], "NSRunningApplication"):
+            ns_mod = self._injected["Cocoa"]
+        elif "AppKit" in self._injected and hasattr(self._injected["AppKit"], "NSRunningApplication"):
+            ns_mod = self._injected["AppKit"]
+        elif not self._injected:
+            try:
+                ns_mod = self._fw("Cocoa")
+            except Exception:
+                try:
+                    ns_mod = self._fw("AppKit")
+                except Exception:
+                    ns_mod = None
+        if ns_mod is None or not hasattr(ns_mod, "NSRunningApplication"):
+            return None
+        running_app = ns_mod.NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
+        if running_app is None:
+            return False
+        opts = getattr(ns_mod, "NSApplicationActivateIgnoringOtherApps", 1 << 1)
+        return bool(running_app.activateWithOptions_(opts))
+
+    def _run_system_activate(self, geom: WindowGeometry) -> tuple[bool, str]:
+        if self._system_activator is not None:
+            try:
+                ok, detail = self._system_activator(geom)
+                return (bool(ok), str(detail))
+            except Exception as exc:
+                return (False, f"system_activator_error:{exc}")
+
+        if self._command_runner is None and self._injected:
+            return (False, "skipped_in_injected_frameworks")
+
+        runner = _default_command_runner if self._command_runner is None else self._command_runner
+        cmd = [
+            "osascript",
+            "-e",
+            f'tell application id "{WECHAT_BUNDLE_ID}" to activate',
+        ]
+        try:
+            rc = int(runner(cmd))
+        except Exception as exc:
+            return (False, f"osascript_error:{exc}")
+        return (rc == 0, "osascript_bundle_id" if rc == 0 else f"osascript_rc_{rc}")
+
+    def _sleep_click_phase(self, duration_s: float) -> str | None:
+        if duration_s <= 0.0:
+            return self._check_interrupt()
+        try:
+            if self._clock is not None:
+                self._clock.sleep_interruptible(
+                    duration_s,
+                    interrupt_check=self._interrupt_check,
+                    slice_s=min(0.05, max(0.005, duration_s)),
+                )
+                return None
+            aborted = self._check_interrupt()
+            if aborted is not None:
+                return aborted
+            time.sleep(duration_s)
+            return self._check_interrupt()
+        except OperationInterruptedError as exc:
+            return exc.signal_kind or exc.reason
+
+    def _post_signed_mouse_event(self, event_type: int, x_pt: float, y_pt: float) -> None:
+        q = self._fw("Quartz")
+        pt = q.CGPointMake(float(x_pt), float(y_pt))
+        ev = q.CGEventCreateMouseEvent(None, event_type, pt, q.kCGMouseButtonLeft)
+        if hasattr(q, "CGEventSetIntegerValueField") and hasattr(q, "kCGEventSourceUserData"):
+            q.CGEventSetIntegerValueField(
+                ev, q.kCGEventSourceUserData, SCRIPT_EVENT_USER_DATA_TAG
+            )
+        q.CGEventPost(q.kCGHIDEventTap, ev)
+
+    def _post_signed_titlebar_click(self, x_pt: float, y_pt: float) -> str | None:
+        """发送带脚本签名与脚本输入窗口期标记的标题栏点击，并在中断时由 finally 保证补发 LeftMouseUp。"""
+        q = self._fw("Quartz")
+        if self._script_input_window_marker is not None:
+            self._script_input_window_marker(DEFAULT_TITLEBAR_CLICK_SCRIPT_WINDOW_S)
+        self._post_signed_mouse_event(q.kCGEventMouseMoved, x_pt, y_pt)
+        aborted = self._sleep_click_phase(TITLEBAR_CLICK_SETTLE_S)
+        if aborted is not None:
+            return aborted
+        self._post_signed_mouse_event(q.kCGEventLeftMouseDown, x_pt, y_pt)
+        try:
+            return self._sleep_click_phase(TITLEBAR_CLICK_HOLD_S)
+        finally:
+            self._post_signed_mouse_event(q.kCGEventLeftMouseUp, x_pt, y_pt)
+
+    def locate_window(self, title_keyword: str | None = None) -> WindowGeometry | None:
+        keyword = self.title_keyword if title_keyword is None else str(title_keyword)
+        cg_windows = self._list_on_screen_cg_windows()
+        geom = select_game_window_from_cg_list(cg_windows, title_keyword=keyword)
+        if geom is None:
+            return None
+        return self._merge_cached_pixel_size(geom)
 
     def _find_ax_window(self, geom: WindowGeometry) -> Any | None:
         app_services = self._fw("ApplicationServices")
@@ -286,29 +657,318 @@ class MacOSWindowSession:
         return err == 0 and bool(minimized)
 
     def raise_window(self, geometry: WindowGeometry | None = None) -> bool:
-        """同 PID 下精准置顶小游戏 AXWindow。"""
-        geom = geometry if geometry is not None else self.locate_window()
+        """三级前置升级链：短路检查 → Layer 1 AX/AppKit+短轮询 → Layer 2 系统激活压回 → Layer 3 标题栏安全点击。"""
+        layers: list[dict[str, Any]] = []
+
+        # 0. 短路检查：已前台且无 Z 序遮挡，零系统激活调用直接返回
+        ready, fresh_geom, cg_windows, front_name, front_pid = self._probe_foreground(geometry)
+        geom = fresh_geom if fresh_geom is not None else geometry
         if geom is None:
+            layers.append({"layer": "locate_window", "status": "window_not_found"})
+            self._last_raise_diagnostics = ForegroundRaiseDiagnostics(
+                succeeded=False,
+                hit_layer="failed",
+                frontmost_app=front_name,
+                frontmost_pid=front_pid,
+                layers=tuple(layers),
+            )
             return False
 
-        ax_window = self._find_ax_window(geom)
-        if ax_window is None:
+        if ready:
+            layers.append({"layer": "already_frontmost", "status": "succeeded"})
+            self._last_raise_diagnostics = ForegroundRaiseDiagnostics(
+                succeeded=True,
+                hit_layer="already_frontmost",
+                frontmost_app=front_name,
+                frontmost_pid=front_pid,
+                target_pid=geom.pid,
+                target_window_id=geom.window_id,
+                occluders=(),
+                layers=tuple(layers),
+            )
+            return True
+
+        aborted = self._check_interrupt()
+        if aborted is not None:
+            layers.append({"layer": "precheck", "status": "aborted", "abortedBy": aborted})
+            self._last_raise_diagnostics = ForegroundRaiseDiagnostics(
+                succeeded=False,
+                hit_layer="failed",
+                frontmost_app=front_name,
+                frontmost_pid=front_pid,
+                target_pid=geom.pid,
+                target_window_id=geom.window_id,
+                occluders=tuple(geom.z_occluded_by),
+                layers=tuple(layers),
+                aborted_by=aborted,
+            )
             return False
+
+        # Layer 1: 纯 AX/AppKit 组合激活 + 50ms 短轮询（上限 0.60s）
         app_services = self._fw("ApplicationServices")
-        cocoa = self._fw("Cocoa")
-        running_app = cocoa.NSRunningApplication.runningApplicationWithProcessIdentifier_(geom.pid)
-        if running_app is not None:
-            running_app.activateWithOptions_(cocoa.NSApplicationActivateIgnoringOtherApps)
+        ax_app = app_services.AXUIElementCreateApplication(geom.pid)
+        ax_front_err = int(app_services.AXUIElementSetAttributeValue(ax_app, "AXFrontmost", True))
+        activate_ok = self._activate_running_app(geom.pid)
+        ax_found, ax_raise_err, ax_main_err = self._raise_ax_game_window(geom)
 
-        raised = app_services.AXUIElementPerformAction(ax_window, "AXRaise") == 0
-        if raised:
-            app_services.AXUIElementSetAttributeValue(ax_window, "AXMain", True)
-        if self._raise_settle_s > 0.0:
-            if self._clock is not None:
-                self._clock.sleep_interruptible(self._raise_settle_s)
-            else:
-                time.sleep(self._raise_settle_s)
-        return raised
+        ready, fresh_geom, cg_windows, front_name, front_pid, elapsed_s, aborted = (
+            self._poll_until_frontmost(geom)
+        )
+        if fresh_geom is not None:
+            geom = fresh_geom
+        layer1_status = "succeeded" if ready else ("aborted" if aborted is not None else "timeout")
+        layers.append(
+            {
+                "layer": "layer1_ax_appkit",
+                "status": layer1_status,
+                "axFrontmostErr": ax_front_err,
+                "activateOk": activate_ok,
+                "axWindowFound": ax_found,
+                "axRaiseErr": ax_raise_err,
+                "axMainErr": ax_main_err,
+                "elapsedS": round(elapsed_s, 4),
+                "frontmostApp": front_name,
+                "occluders": list(geom.z_occluded_by),
+            }
+        )
+        if ready:
+            self._last_raise_diagnostics = ForegroundRaiseDiagnostics(
+                succeeded=True,
+                hit_layer="layer1_ax_appkit",
+                frontmost_app=front_name,
+                frontmost_pid=front_pid,
+                target_pid=geom.pid,
+                target_window_id=geom.window_id,
+                occluders=tuple(geom.z_occluded_by),
+                layers=tuple(layers),
+            )
+            return True
+
+        if aborted is not None:
+            self._last_raise_diagnostics = ForegroundRaiseDiagnostics(
+                succeeded=False,
+                hit_layer="failed",
+                frontmost_app=front_name,
+                frontmost_pid=front_pid,
+                target_pid=geom.pid,
+                target_window_id=geom.window_id,
+                occluders=tuple(geom.z_occluded_by),
+                layers=tuple(layers),
+                aborted_by=aborted,
+            )
+            return False
+
+        # Layer 2: 系统级激活微信 + 立即对《疯狂水世界》执行 AXRaise/AXMain 压回主聊天窗
+        sys_ok, sys_method = self._run_system_activate(geom)
+        ax2_found, ax2_raise_err, ax2_main_err = self._raise_ax_game_window(geom)
+        ready, fresh_geom, cg_windows, front_name, front_pid, elapsed2_s, aborted = (
+            self._poll_until_frontmost(geom)
+        )
+        if fresh_geom is not None:
+            geom = fresh_geom
+        layer2_status = "succeeded" if ready else ("aborted" if aborted is not None else "timeout")
+        layers.append(
+            {
+                "layer": "layer2_system_activate",
+                "status": layer2_status,
+                "systemActivateOk": sys_ok,
+                "method": sys_method,
+                "axWindowFound": ax2_found,
+                "axRaiseErr": ax2_raise_err,
+                "axMainErr": ax2_main_err,
+                "elapsedS": round(elapsed2_s, 4),
+                "frontmostApp": front_name,
+                "occluders": list(geom.z_occluded_by),
+            }
+        )
+        if ready:
+            self._last_raise_diagnostics = ForegroundRaiseDiagnostics(
+                succeeded=True,
+                hit_layer="layer2_system_activate",
+                frontmost_app=front_name,
+                frontmost_pid=front_pid,
+                target_pid=geom.pid,
+                target_window_id=geom.window_id,
+                occluders=tuple(geom.z_occluded_by),
+                layers=tuple(layers),
+            )
+            return True
+
+        if aborted is not None:
+            self._last_raise_diagnostics = ForegroundRaiseDiagnostics(
+                succeeded=False,
+                hit_layer="failed",
+                frontmost_app=front_name,
+                frontmost_pid=front_pid,
+                target_pid=geom.pid,
+                target_window_id=geom.window_id,
+                occluders=tuple(geom.z_occluded_by),
+                layers=tuple(layers),
+                aborted_by=aborted,
+            )
+            return False
+
+        # Layer 3: 点级无遮挡标题栏安全点击兜底（带脚本签名与脚本输入窗口期标记）
+        if fresh_geom is None:
+            layers.append({"layer": "layer3_titlebar_click", "status": "window_not_found"})
+            self._last_raise_diagnostics = ForegroundRaiseDiagnostics(
+                succeeded=False,
+                hit_layer="failed",
+                frontmost_app=front_name,
+                frontmost_pid=front_pid,
+                target_pid=geom.pid,
+                target_window_id=geom.window_id,
+                occluders=tuple(geom.z_occluded_by),
+                layers=tuple(layers),
+            )
+            return False
+
+        click_pt = compute_safe_titlebar_click_point(fresh_geom)
+        if click_pt is None:
+            layers.append(
+                {
+                    "layer": "layer3_titlebar_click",
+                    "status": "invalid_titlebar_geometry",
+                    "windowSizePt": [float(fresh_geom.w_pt), float(fresh_geom.h_pt)],
+                }
+            )
+            self._last_raise_diagnostics = ForegroundRaiseDiagnostics(
+                succeeded=False,
+                hit_layer="failed",
+                frontmost_app=front_name,
+                frontmost_pid=front_pid,
+                target_pid=fresh_geom.pid,
+                target_window_id=fresh_geom.window_id,
+                occluders=tuple(fresh_geom.z_occluded_by),
+                titlebar_point_pt=None,
+                layers=tuple(layers),
+            )
+            return False
+
+        titlebar_occluders = find_point_occluders_in_cg_list(cg_windows, fresh_geom, click_pt)
+        if titlebar_occluders:
+            layers.append(
+                {
+                    "layer": "layer3_titlebar_click",
+                    "status": "blocked_by_occluder",
+                    "titlebarPointPt": [float(click_pt[0]), float(click_pt[1])],
+                    "titlebarOccluders": list(titlebar_occluders),
+                }
+            )
+            self._last_raise_diagnostics = ForegroundRaiseDiagnostics(
+                succeeded=False,
+                hit_layer="failed",
+                frontmost_app=front_name,
+                frontmost_pid=front_pid,
+                target_pid=fresh_geom.pid,
+                target_window_id=fresh_geom.window_id,
+                occluders=tuple(fresh_geom.z_occluded_by),
+                titlebar_point_pt=click_pt,
+                titlebar_occluders=tuple(titlebar_occluders),
+                layers=tuple(layers),
+            )
+            return False
+
+        pre_click_aborted = self._check_interrupt()
+        if pre_click_aborted is not None:
+            layers.append(
+                {
+                    "layer": "layer3_titlebar_click",
+                    "status": "aborted",
+                    "titlebarPointPt": [float(click_pt[0]), float(click_pt[1])],
+                    "abortedBy": pre_click_aborted,
+                }
+            )
+            self._last_raise_diagnostics = ForegroundRaiseDiagnostics(
+                succeeded=False,
+                hit_layer="failed",
+                frontmost_app=front_name,
+                frontmost_pid=front_pid,
+                target_pid=fresh_geom.pid,
+                target_window_id=fresh_geom.window_id,
+                occluders=tuple(fresh_geom.z_occluded_by),
+                titlebar_point_pt=click_pt,
+                titlebar_occluders=(),
+                layers=tuple(layers),
+                aborted_by=pre_click_aborted,
+            )
+            return False
+
+        click_aborted = self._post_signed_titlebar_click(click_pt[0], click_pt[1])
+        if click_aborted is not None:
+            _, latest_geom, _, front_name, front_pid = self._probe_foreground(fresh_geom)
+            if latest_geom is not None:
+                geom = latest_geom
+            layers.append(
+                {
+                    "layer": "layer3_titlebar_click",
+                    "status": "aborted",
+                    "titlebarPointPt": [float(click_pt[0]), float(click_pt[1])],
+                    "titlebarOccluders": [],
+                    "abortedBy": click_aborted,
+                }
+            )
+            self._last_raise_diagnostics = ForegroundRaiseDiagnostics(
+                succeeded=False,
+                hit_layer="failed",
+                frontmost_app=front_name,
+                frontmost_pid=front_pid,
+                target_pid=geom.pid,
+                target_window_id=geom.window_id,
+                occluders=tuple(geom.z_occluded_by),
+                titlebar_point_pt=click_pt,
+                titlebar_occluders=(),
+                layers=tuple(layers),
+                aborted_by=click_aborted,
+            )
+            return False
+
+        ready, fresh_geom, cg_windows, front_name, front_pid, elapsed3_s, aborted = (
+            self._poll_until_frontmost(fresh_geom)
+        )
+        if fresh_geom is not None:
+            geom = fresh_geom
+        layer3_status = "succeeded" if ready else ("aborted" if aborted is not None else "timeout")
+        layers.append(
+            {
+                "layer": "layer3_titlebar_click",
+                "status": layer3_status,
+                "titlebarPointPt": [float(click_pt[0]), float(click_pt[1])],
+                "titlebarOccluders": [],
+                "elapsedS": round(elapsed3_s, 4),
+                "frontmostApp": front_name,
+                "occluders": list(geom.z_occluded_by),
+            }
+        )
+        if ready:
+            self._last_raise_diagnostics = ForegroundRaiseDiagnostics(
+                succeeded=True,
+                hit_layer="layer3_titlebar_click",
+                frontmost_app=front_name,
+                frontmost_pid=front_pid,
+                target_pid=geom.pid,
+                target_window_id=geom.window_id,
+                occluders=tuple(geom.z_occluded_by),
+                titlebar_point_pt=click_pt,
+                titlebar_occluders=(),
+                layers=tuple(layers),
+            )
+            return True
+
+        self._last_raise_diagnostics = ForegroundRaiseDiagnostics(
+            succeeded=False,
+            hit_layer="failed",
+            frontmost_app=front_name,
+            frontmost_pid=front_pid,
+            target_pid=geom.pid,
+            target_window_id=geom.window_id,
+            occluders=tuple(geom.z_occluded_by),
+            titlebar_point_pt=click_pt,
+            titlebar_occluders=(),
+            layers=tuple(layers),
+            aborted_by=aborted,
+        )
+        return False
 
     def _resolve_sc_window(self, geom: WindowGeometry) -> tuple[Any, Any, int, int]:
         sck = self._fw("ScreenCaptureKit")
