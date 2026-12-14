@@ -173,10 +173,44 @@ class ModuleRegistry:
 
 
 def build_default_module_registry(
-    modules: Iterable[GameplayModule] = (),
+    modules: Iterable[GameplayModule] | None = None,
+    *,
+    extra_modules: Iterable[GameplayModule] = (),
 ) -> ModuleRegistry:
-    """构造显式集中玩法模块注册表（收尾工单 #52 将在此处统一挂载全部内置玩法模块）。"""
-    return ModuleRegistry(modules)
+    """构造显式集中玩法模块注册表：默认装配全部 10 类已实现玩法模块与外海漂浮物子模块。"""
+    if modules is not None:
+        reg = ModuleRegistry(modules)
+    else:
+        from backend.engine.modules.battle.trial import BattleTrialModule
+        from backend.engine.modules.guild.order import GuildOrderModule
+        from backend.engine.modules.island.basic import IslandBasicModule
+        from backend.engine.modules.island.building import IslandBuildingModule
+        from backend.engine.modules.island.cargo import IslandCargoModule
+        from backend.engine.modules.island.factory import IslandFactoryModule
+        from backend.engine.modules.island.farm import IslandFarmModule
+        from backend.engine.modules.island.floater import IslandFloaterModule
+        from backend.engine.modules.island.gather import IslandGatherModule
+        from backend.engine.modules.island.resident import IslandResidentModule
+        from backend.engine.modules.welfare.daily import WelfareDailyModule
+
+        reg = ModuleRegistry(
+            (
+                IslandBasicModule(),
+                IslandBuildingModule(),
+                IslandFarmModule(),
+                IslandFactoryModule(),
+                IslandGatherModule(),
+                IslandFloaterModule(),
+                IslandCargoModule(),
+                GuildOrderModule(),
+                IslandResidentModule(),
+                WelfareDailyModule(),
+                BattleTrialModule(),
+            )
+        )
+    for mod in extra_modules:
+        reg.register(mod)
+    return reg
 
 
 __all__ = [

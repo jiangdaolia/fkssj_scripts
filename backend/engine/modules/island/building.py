@@ -139,6 +139,7 @@ class IslandBuildingModule(BaseGameplayModule):
 
         if not _is_facility_bubble_enabled(ctx):
             res = FacilityBubbleResult(enabled=False, skipped_reason="switch_disabled")
+            ctx.facility_bubbles = res
             ctx.set_module_output(_FACILITY_BUBBLES_OUTPUT_KEY, res)
             return None
 
@@ -148,6 +149,7 @@ class IslandBuildingModule(BaseGameplayModule):
                 claimed=False,
                 skipped_reason="building_degraded",
             )
+            ctx.facility_bubbles = res
             ctx.set_module_output(_FACILITY_BUBBLES_OUTPUT_KEY, res)
             return None
 
@@ -162,6 +164,7 @@ class IslandBuildingModule(BaseGameplayModule):
                 skipped_reason="cooldown_active",
                 next_due_at_ms=int(next_due),
             )
+            ctx.facility_bubbles = res
             ctx.set_module_output(_FACILITY_BUBBLES_OUTPUT_KEY, res)
             return None
 
@@ -215,6 +218,7 @@ class IslandBuildingModule(BaseGameplayModule):
             skipped_reason="" if claimed else "no_bubble_detected",
             next_due_at_ms=new_next_due,
         )
+        ctx.facility_bubbles = res
         ctx.set_module_output(_FACILITY_BUBBLES_OUTPUT_KEY, res)
 
         if not claimed:
@@ -245,7 +249,9 @@ class IslandBuildingModule(BaseGameplayModule):
         collector = ctx.collector
         raw_bubble = ctx.get_module_output(_FACILITY_BUBBLES_OUTPUT_KEY)
         facility_bubbles = (
-            raw_bubble if isinstance(raw_bubble, FacilityBubbleResult) else None
+            ctx.facility_bubbles
+            if isinstance(ctx.facility_bubbles, FacilityBubbleResult)
+            else (raw_bubble if isinstance(raw_bubble, FacilityBubbleResult) else None)
         )
         degraded_records = ctx.degradation.list_degraded_buildings()
 

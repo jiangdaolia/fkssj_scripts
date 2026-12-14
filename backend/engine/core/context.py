@@ -6,7 +6,7 @@ import copy
 import random
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 from backend.engine.core.contracts import (
     StageEventContribution,
@@ -16,6 +16,7 @@ from backend.engine.mock_engine import format_shanghai_day
 from backend.engine.pipeline_types import (
     BasicMaterialStatus,
     CollectorSnapshot,
+    FacilityBubbleResult,
     FactoryBuildingSnapshot,
     FactoryPass2BuildingResult,
     FarmHarvestSnapshot,
@@ -177,6 +178,8 @@ class CycleContext:
     backtrack_triggered: bool = False
     backtrack_results: dict[str, Any] = field(default_factory=dict)
     floater_result: FloaterScanResult | None = None
+    facility_bubbles: FacilityBubbleResult | None = None
+    registered_module_ids: frozenset[str] = field(default_factory=frozenset)
 
     # 通用模块执行记录、跳过原因、阶段事件与会话级唤醒信息
     module_outputs: dict[str, Any] = field(default_factory=dict)
@@ -218,6 +221,8 @@ class CycleContext:
         next_wake_min_at: int | None = None,
         next_wake_max_at: int | None = None,
         next_wake_at: int | None = None,
+        registered_module_ids: Iterable[str] = (),
+        clock_fn: Callable[[], int] | None = None,
     ) -> CycleContext:
         ts = (
             int(now_ms)
@@ -248,11 +253,15 @@ class CycleContext:
             projection_version=int(projection_version),
             run_status=str(run_status),
             window_title=str(window_title),
-            now_ms_override=ts if ports is None else None,
+            clock_fn=clock_fn,
+            now_ms_override=ts if (ports is None and clock_fn is None) else None,
             daily_ledger=resolved_daily,
             runtime_state=resolved_runtime,
             pending_redeem_codes=tuple(dict(c) for c in pending_redeem_codes),
             standalone_degradation=degradation if safety is None else None,
+            registered_module_ids=frozenset(
+                str(m).strip() for m in registered_module_ids if str(m).strip()
+            ),
             completed_cycles=int(completed_cycles),
             last_cooldown_tier=str(last_cooldown_tier),
             next_wake_min_at=next_wake_min_at,
@@ -345,8 +354,11 @@ class CycleContext:
         next_wake_min_at: int | None,
         next_wake_max_at: int | None,
         next_wake_at: int | None,
+        registered_module_ids: Iterable[str] | None = None,
     ) -> None:
-        self.now_ms_override = int(now_ms)
+        self.now_ms_override = (
+            int(now_ms) if (self.ports is None and self.clock_fn is None) else None
+        )
         self.day_key = format_shanghai_day(int(now_ms))
         self.run_status = str(run_status)
         self.config_revision = int(config_revision)
@@ -357,6 +369,10 @@ class CycleContext:
         self.daily_ledger = dict(daily_ledger)
         self.runtime_state = dict(runtime_state)
         self.pending_redeem_codes = tuple(dict(c) for c in pending_redeem_codes)
+        if registered_module_ids is not None:
+            self.registered_module_ids = frozenset(
+                str(m).strip() for m in registered_module_ids if str(m).strip()
+            )
         self.completed_cycles = int(completed_cycles)
         self.last_cooldown_tier = str(last_cooldown_tier)
         self.next_wake_min_at = next_wake_min_at

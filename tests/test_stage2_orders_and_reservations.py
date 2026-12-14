@@ -8,6 +8,18 @@ import cv2
 import numpy as np
 import pytest
 
+from backend.engine.core import (
+    CycleContext,
+    CycleOrchestrator,
+    ModuleRegistry,
+    StageSlot,
+)
+from backend.engine.mock_engine import format_shanghai_day
+from backend.engine.modules.guild.order import GuildOrderModule
+from backend.engine.modules.island.cargo import IslandCargoModule
+from backend.engine.modules.island.factory import IslandFactoryModule
+from backend.engine.modules.island.farm import IslandFarmModule
+from backend.engine.modules.island.resident import IslandResidentModule
 from backend.engine.pipeline_types import (
     CollectorSnapshot,
     FarmHarvestSnapshot,
@@ -223,12 +235,57 @@ def _full_stage2_config(
     }
 
 
+async def _run_modular_stage2(
+    *,
+    bundle: Any,
+    safety: SafetyRuntime,
+    sink: EngineSink,
+    account_id: int,
+    cfg: dict,
+    stage1: Stage1Result,
+) -> CycleContext:
+    registry = ModuleRegistry(
+        [
+            IslandFarmModule(),
+            IslandFactoryModule(),
+            IslandCargoModule(),
+            GuildOrderModule(),
+            IslandResidentModule(),
+        ]
+    )
+    projection = project_scheduling_config(cfg, module_registry=registry)
+    orch = CycleOrchestrator(
+        registry=registry,
+        ports=bundle.ports,
+        safety=safety,
+        sink=sink,
+        account_id=account_id,
+        projection=projection,
+    )
+    ctx = CycleContext(
+        account_id=account_id,
+        epoch=safety.epoch,
+        day_key=format_shanghai_day(bundle.clock.now_ms()),
+        desired_config=cfg,
+        projection=projection,
+        sink=sink,
+        ports=bundle.ports,
+        safety=safety,
+        registered_module_ids=frozenset(registry.module_ids),
+    )
+    await ctx.hydrate_persisted_state()
+    ctx.stock = dict(stage1.stock)
+    ctx.in_progress = dict(stage1.in_progress)
+    ctx.free_slots_by_building = dict(stage1.free_slots_by_building)
+    await orch.run_stage_slot(StageSlot.FULFILLMENT, ctx)
+    return ctx
+
+
 @pytest.mark.asyncio
 async def test_stage2_trade_guild_resident_priority_reserves_stock_and_zero_item_icon_clicks(
     tmp_path: Path,
 ) -> None:
     """trade > guild > resident：少缺箱泊位优先装货，高优未完结严锁库存预留，低优居民绝不侵占预留库存，且居民/募兵零点击需求图标。"""
-    from backend.engine.stage0_2_pipeline import Stage0To2Pipeline
 
     db, sink, account_id = _create_account_and_sink(tmp_path)
     tpl_store = VisionTemplateStore()
@@ -335,38 +392,40 @@ async def test_stage2_trade_guild_resident_priority_reserves_stock_and_zero_item
 
     safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-s2-1", sink=sink)
     cfg = _full_stage2_config(["museum", "trade", "guild", "resident"])
-    projection = project_scheduling_config(cfg)
-    pipeline = Stage0To2Pipeline(
-        ports=bundle.ports,
+    stage1 = _make_stage1_ledger({"海藻酒": 5, "衣服": 6, "酒精": 1, "小麦种子": 10})
+
+    ctx = await _run_modular_stage2(
+        bundle=bundle,
         safety=safety,
         sink=sink,
         account_id=account_id,
-        projection=projection,
+        cfg=cfg,
+        stage1=stage1,
     )
-    stage1 = _make_stage1_ledger({"海藻酒": 5, "衣服": 6, "酒精": 1, "小麦种子": 10})
-
-    res = await pipeline.run_stage2(stage1)
+    trade_res = ctx.get_module_output("island.cargo")
+    guild_res = ctx.get_module_output("guild.order")
+    resident_res = ctx.get_module_output("island.resident")
 
     # 1. 严格遵循裁剪后的 demandPriority（unimplemented museum 零幽灵预留）
-    assert res.executed_priority == ("trade", "guild", "resident")
-    assert "museum" not in res.reservations_by_source
+    assert tuple(ctx.executed_modules) == ("island.cargo", "guild.order", "island.resident")
+    assert "museum" not in ctx.reservations_by_source
 
     # 2. Trade: Berth 2（缺 1 箱）先装海藻酒(2)并起航，Berth 1 装衣服(4)，酒精(1/3) 建预留 1
-    assert res.trade.crates_loaded_now == 2
-    assert res.trade.reserved_inventory == {"酒精": 1}
-    assert res.trade.unmet_demands == {"酒精": 3}
+    assert trade_res.crates_loaded_now == 2
+    assert trade_res.reserved_inventory == {"酒精": 1}
+    assert trade_res.unmet_demands == {"酒精": 3}
 
     # 3. Guild: 因酒精已被 Trade 预留导致自由库存不足，不得提交；但为 海藻酒(3) & 衣服(2) 建立高优预留
-    assert res.guild.has_recommended_city is True
-    assert res.guild.submitted_now is False
-    assert res.guild.reserved_inventory == {"海藻酒": 3, "衣服": 2}
-    assert res.total_reserved == {"酒精": 1, "海藻酒": 3, "衣服": 2}
+    assert guild_res.has_recommended_city is True
+    assert guild_res.submitted_now is False
+    assert guild_res.reserved_inventory == {"海藻酒": 3, "衣服": 2}
+    assert ctx.reserved_inventory == {"酒精": 1, "海藻酒": 3, "衣服": 2}
 
     # 4. Resident: 槽位 0（海藻酒 2）因被 Guild 预留而拒交；槽位 1（小麦种子 2）使用自由库存成功交付
-    assert res.resident.submitted_count == 1
-    assert res.resident.consumed_inventory == {"小麦种子": 2}
-    assert "海藻酒" not in res.resident.consumed_inventory
-    assert any(r.skipped_reason == "reserved_for_higher_priority" for r in res.resident.records)
+    assert resident_res.submitted_count == 1
+    assert resident_res.consumed_inventory == {"小麦种子": 2}
+    assert "海藻酒" not in resident_res.consumed_inventory
+    assert any(r.skipped_reason == "reserved_for_higher_priority" for r in resident_res.records)
 
     # 5. 严格零点击居民与募兵需求物品图标 + 100% 零命中 9 类付费硬黑名单
     for act in bundle.raw_input.clicks:
@@ -384,7 +443,6 @@ async def test_stage2_reordered_guild_before_trade_submits_guild_first_and_persi
     tmp_path: Path,
 ) -> None:
     """动态调整 demandPriority 为 guild > trade > resident 时，联盟募兵抢先使用库存整单提交并更新 SQLite 每日计数。"""
-    from backend.engine.stage0_2_pipeline import Stage0To2Pipeline
 
     db, sink, account_id = _create_account_and_sink(tmp_path)
     tpl_store = VisionTemplateStore()
@@ -436,25 +494,27 @@ async def test_stage2_reordered_guild_before_trade_submits_guild_first_and_persi
 
     safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-s2-2", sink=sink)
     cfg = _full_stage2_config(["guild", "trade", "resident"])
-    projection = project_scheduling_config(cfg)
-    pipeline = Stage0To2Pipeline(
-        ports=bundle.ports,
+    stage1 = _make_stage1_ledger({"海藻酒": 3, "衣服": 4, "酒精": 2})
+
+    ctx = await _run_modular_stage2(
+        bundle=bundle,
         safety=safety,
         sink=sink,
         account_id=account_id,
-        projection=projection,
+        cfg=cfg,
+        stage1=stage1,
     )
-    stage1 = _make_stage1_ledger({"海藻酒": 3, "衣服": 4, "酒精": 2})
+    trade_res = ctx.get_module_output("island.cargo")
+    guild_res = ctx.get_module_output("guild.order")
+    resident_res = ctx.get_module_output("island.resident")
 
-    res = await pipeline.run_stage2(stage1)
-
-    assert res.executed_priority == ("guild", "trade", "resident")
-    assert res.guild.submitted_now is True
-    assert res.guild.orders_completed_today == 1
-    assert res.trade.crates_loaded_now == 0
-    assert res.trade.reserved_inventory == {"衣服": 2}
+    assert tuple(ctx.executed_modules) == ("guild.order", "island.cargo", "island.resident")
+    assert guild_res.submitted_now is True
+    assert guild_res.orders_completed_today == 1
+    assert trade_res.crates_loaded_now == 0
+    assert trade_res.reserved_inventory == {"衣服": 2}
     # 居民要衣服 2，因被 Trade 预留必须拒交
-    assert res.resident.submitted_count == 0
+    assert resident_res.submitted_count == 0
 
     ledger = db.get_real_engine_daily_ledger(account_id, now_ms=bundle.clock.now_ms())
     assert ledger["guildOrdersCompleted"] == 1
@@ -466,7 +526,6 @@ async def test_stage2_guild_guards_no_recommended_city_daily_cap_slot_gt_10_and_
     tmp_path: Path,
 ) -> None:
     """联盟募兵四大护栏：无推荐城跳过、达每日 5 次熔断、单槽 > 10 熔断、aid 缺货不向下拆解排产。"""
-    from backend.engine.stage0_2_pipeline import Stage0To2Pipeline
 
     db, sink, account_id = _create_account_and_sink(tmp_path)
     tpl_store = VisionTemplateStore()
@@ -481,18 +540,19 @@ async def test_stage2_guild_guards_no_recommended_city_daily_cap_slot_gt_10_and_
     cfg_a = _full_stage2_config(["guild"])
     cfg_a["island"]["cargo"] = False
     cfg_a["island"]["resident"]["enabled"] = False
-    p_a = Stage0To2Pipeline(
-        ports=bundle_a.ports,
+    ctx_a = await _run_modular_stage2(
+        bundle=bundle_a,
         safety=SafetyRuntime(ports=bundle_a.ports, account_id=account_id, epoch="ep-a", sink=sink),
         sink=sink,
         account_id=account_id,
-        projection=project_scheduling_config(cfg_a),
+        cfg=cfg_a,
+        stage1=stage1,
     )
-    res_a = await p_a.run_stage2(stage1)
-    assert res_a.guild.has_recommended_city is False
-    assert res_a.guild.skipped_reason == "guild_no_recommended_city"
-    assert res_a.guild.submitted_now is False
-    assert res_a.gap_plan.factory_net_gaps == {}
+    guild_a = ctx_a.get_module_output("guild.order")
+    assert guild_a.has_recommended_city is False
+    assert guild_a.skipped_reason == "guild_no_recommended_city"
+    assert guild_a.submitted_now is False
+    assert ctx_a.gap_plan is not None and ctx_a.gap_plan.factory_net_gaps == {}
     bundle_a.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
     # B. 单槽需求 > 10（12 > 10）自动熔断停手且不拆解
@@ -507,17 +567,18 @@ async def test_stage2_guild_guards_no_recommended_city_daily_cap_slot_gt_10_and_
     bundle_b.ocr.register("guild_gt10", "guild_slot_0", [OcrLine("0/12", 0.99)])
     bundle_b.ocr.register("guild_gt10", "guild_slot_1", [OcrLine("5/2", 0.99)])
     bundle_b.ocr.register("guild_gt10", "guild_slot_2", [OcrLine("5/2", 0.99)])
-    p_b = Stage0To2Pipeline(
-        ports=bundle_b.ports,
+    ctx_b = await _run_modular_stage2(
+        bundle=bundle_b,
         safety=SafetyRuntime(ports=bundle_b.ports, account_id=account_id, epoch="ep-b", sink=sink),
         sink=sink,
         account_id=account_id,
-        projection=project_scheduling_config(cfg_a),
+        cfg=cfg_a,
+        stage1=stage1,
     )
-    res_b = await p_b.run_stage2(stage1)
-    assert res_b.guild.skipped_reason == "guild_slot_quantity_circuit_breaker"
-    assert res_b.guild.submitted_now is False
-    assert res_b.gap_plan.factory_net_gaps == {}
+    guild_b = ctx_b.get_module_output("guild.order")
+    assert guild_b.skipped_reason == "guild_slot_quantity_circuit_breaker"
+    assert guild_b.submitted_now is False
+    assert ctx_b.gap_plan is not None and ctx_b.gap_plan.factory_net_gaps == {}
     bundle_b.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
     # C. guild.orderShortage == "aid" 缺货不向下拆解排产
@@ -535,16 +596,17 @@ async def test_stage2_guild_guards_no_recommended_city_daily_cap_slot_gt_10_and_
     bundle_c.ocr.register("guild_aid", "guild_slot_0", [OcrLine("0/3", 0.99)])
     bundle_c.ocr.register("guild_aid", "guild_slot_1", [OcrLine("5/2", 0.99)])
     bundle_c.ocr.register("guild_aid", "guild_slot_2", [OcrLine("5/2", 0.99)])
-    p_c = Stage0To2Pipeline(
-        ports=bundle_c.ports,
+    ctx_c = await _run_modular_stage2(
+        bundle=bundle_c,
         safety=SafetyRuntime(ports=bundle_c.ports, account_id=account_id, epoch="ep-c", sink=sink),
         sink=sink,
         account_id=account_id,
-        projection=project_scheduling_config(cfg_aid),
+        cfg=cfg_aid,
+        stage1=stage1,
     )
-    res_c = await p_c.run_stage2(stage1)
-    assert res_c.guild.shortage_blocked_by_aid is True
-    assert res_c.gap_plan.factory_net_gaps == {}
+    guild_c = ctx_c.get_module_output("guild.order")
+    assert guild_c.shortage_blocked_by_aid is True
+    assert ctx_c.gap_plan is not None and ctx_c.gap_plan.factory_net_gaps == {}
     bundle_c.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
     # D. 达到默认每日 5 次上限自动熔断，连联盟面板都零点击
@@ -559,15 +621,16 @@ async def test_stage2_guild_guards_no_recommended_city_daily_cap_slot_gt_10_and_
         jitter_scale=0.0,
         start_wall_ms=bundle_c.clock.now_ms(),
     )
-    p_d = Stage0To2Pipeline(
-        ports=bundle_d.ports,
+    ctx_d = await _run_modular_stage2(
+        bundle=bundle_d,
         safety=SafetyRuntime(ports=bundle_d.ports, account_id=account_id, epoch="ep-d", sink=sink),
         sink=sink,
         account_id=account_id,
-        projection=project_scheduling_config(cfg_a),
+        cfg=cfg_a,
+        stage1=stage1,
     )
-    res_d = await p_d.run_stage2(stage1)
-    assert res_d.guild.skipped_reason == "guild_daily_limit_reached"
+    guild_d = ctx_d.get_module_output("guild.order")
+    assert guild_d.skipped_reason == "guild_daily_limit_reached"
     assert bundle_d.raw_input.clicks == ()
 
 
@@ -576,7 +639,6 @@ async def test_stage2_unexpected_shortage_modal_dismisses_immediately_with_zero_
     tmp_path: Path,
 ) -> None:
     """第三层防误触：若装货后意外弹出 所需产品不足 弹窗，必须立即点右上角安全 ✕ 关闭，绝不触碰底部购买钻石按钮。"""
-    from backend.engine.stage0_2_pipeline import Stage0To2Pipeline
 
     _, sink, account_id = _create_account_and_sink(tmp_path)
     tpl_store = VisionTemplateStore()
@@ -611,17 +673,17 @@ async def test_stage2_unexpected_shortage_modal_dismisses_immediately_with_zero_
     cfg = _full_stage2_config(["trade"])
     cfg["guild"]["enabled"] = False
     cfg["island"]["resident"]["enabled"] = False
-    pipeline = Stage0To2Pipeline(
-        ports=bundle.ports,
+    ctx = await _run_modular_stage2(
+        bundle=bundle,
         safety=SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-short", sink=sink),
         sink=sink,
         account_id=account_id,
-        projection=project_scheduling_config(cfg),
+        cfg=cfg,
+        stage1=_make_stage1_ledger({"衣服": 5}),
     )
+    trade_res = ctx.get_module_output("island.cargo")
 
-    res = await pipeline.run_stage2(_make_stage1_ledger({"衣服": 5}))
-
-    assert res.trade.shortage_modal_dismissed == 1
-    assert res.trade.crates_loaded_now == 0
+    assert trade_res.shortage_modal_dismissed == 1
+    assert trade_res.crates_loaded_now == 0
     # 确认没有点击购买钻石区域且通过全部 9 类硬黑名单审计
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)

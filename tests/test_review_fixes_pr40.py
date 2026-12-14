@@ -1010,21 +1010,12 @@ async def test_stage4_checks_recipe_detail_ocr_stock_cap_and_materials_before_cl
     tmp_path: Path,
 ) -> None:
     """选中配方后、点击生产按钮前，必须先读详情卡 OCR：库存满上限或任一原料不足时安全跳过，绝不盲点生产按钮。"""
+    from backend.engine.core import CycleContext, StageSlot
+    from backend.engine.modules.island.factory import IslandFactoryModule
+    from backend.engine.pipeline_types import FactoryBuildingSnapshot
     from backend.engine.protocol import EngineSink
     from backend.engine.safety_runtime import SafetyRuntime
     from backend.engine.scheduling_projector import project_scheduling_config
-    from backend.engine.stage0_2_pipeline import (
-        CollectorSnapshot,
-        FactoryBuildingSnapshot,
-        FarmHarvestSnapshot,
-        FixedReductionCalibration,
-        Stage0Result,
-        Stage0To2Result,
-        Stage1Result,
-        Stage2Result,
-        TopBarObservation,
-    )
-    from backend.engine.stage3_6_pipeline import Stage3Result, Stage3To6Pipeline
     from backend.store.database import StateStore
     from backend.vision.ports import OcrLine
     from backend.vision.templates import VisionTemplateStore
@@ -1104,39 +1095,49 @@ async def test_stage4_checks_recipe_detail_ocr_stock_cap_and_materials_before_cl
     }
     projection = project_scheduling_config(cfg)
     safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-s4-ocr", sink=sink)
-    pipeline = Stage3To6Pipeline(
+    fac_mod = IslandFactoryModule()
+    ctx = CycleContext(
+        account_id=account_id,
+        epoch="ep-s4-ocr",
+        day_key="2025-12-13",
+        desired_config=cfg,
+        projection=projection,
+        sink=sink,
         ports=bundle.ports,
         safety=safety,
-        sink=sink,
-        account_id=account_id,
-        projection=projection,
+        post_click_settle_s=0.0,
     )
+    ctx.factories = {
+        "材料厂": FactoryBuildingSnapshot(
+            official_name="材料厂",
+            short_name="材料厂",
+            free_slots=4,
+            stock={"布匹": 1, "长绳": 100, "粗纸": 2},
+        )
+    }
+    ctx.free_slots_by_building = {"材料厂": 4}
+    ctx.stock = {
+        "碎布": 500,
+        "海藻": 500,
+        "木材": 500,
+        "塑料": 500,
+        "布匹": 1,
+        "长绳": 100,
+        "粗纸": 2,
+    }
+    ctx.long_craft_gaps = {"布匹": 1, "长绳": 1, "粗纸": 1}
+    ctx.long_craft_gaps_by_building = {"材料厂": {"布匹": 1, "长绳": 1, "粗纸": 1}}
 
-    # 强制单步验证 _try_click_produce_once 对三种详情卡准入结果的行为
-    node_cloth = pipeline.recipes["布匹"]
-    node_rope = pipeline.recipes["长绳"]
-    node_paper = pipeline.recipes["粗纸"]
-
-    out_cloth, _ = pipeline._try_click_produce_once(
-        official_name="材料厂", node=node_cloth, slot_fallback_idx=0, is_instant_mode=False
-    )
-    assert out_cloth == "shortage"
-
-    out_rope, _ = pipeline._try_click_produce_once(
-        official_name="材料厂", node=node_rope, slot_fallback_idx=1, is_instant_mode=False
-    )
-    assert out_rope == "stock_cap"
-
-    out_paper, _ = pipeline._try_click_produce_once(
-        official_name="材料厂", node=node_paper, slot_fallback_idx=2, is_instant_mode=False
-    )
-    assert out_paper == "queued_long"
+    await fac_mod.execute_stage(StageSlot.PRODUCTION, ctx)
 
     produce_labels = [c.label for c in bundle.raw_input.clicks if "stage4:produce:" in c.label]
     # 布匹（原料不足）与长绳（库存满上限）绝不能发出任何点击生产按钮的动作，仅粗纸允许点击生产
     assert all("布匹" not in lb for lb in produce_labels)
     assert all("长绳" not in lb for lb in produce_labels)
     assert any("粗纸" in lb for lb in produce_labels)
+    assert ctx.long_queued_totals.get("粗纸", 0) >= 1
+    assert "布匹" not in ctx.long_queued_totals
+    assert "长绳" not in ctx.long_queued_totals
 
 
 # ---------------------------------------------------------------------------
@@ -1149,23 +1150,17 @@ async def test_stage3_return_hud_gate_breaker_aborts_immediately_and_never_runs_
     tmp_path: Path,
 ) -> None:
     """阶段 3 返基地后干净 HUD 门禁触发安全熔断时，必须立即中止并上抛熔断结果，绝不继续执行阶段 4-6。"""
+    from backend.engine.core import (
+        BaseGameplayModule,
+        CycleOrchestrator,
+        ModuleDescriptor,
+        ModuleRegistry,
+        StageSlot,
+    )
+    from backend.engine.modules.island.gather import IslandGatherModule
     from backend.engine.protocol import EngineSink
     from backend.engine.safety_runtime import SafetyRuntime
-    from backend.engine.scheduling_projector import TopologicalGapPlan, project_scheduling_config
-    from backend.engine.stage0_2_pipeline import (
-        CollectorSnapshot,
-        FarmHarvestSnapshot,
-        FixedReductionCalibration,
-        GuildFulfillmentResult,
-        ResidentFulfillmentResult,
-        Stage0Result,
-        Stage0To2Result,
-        Stage1Result,
-        Stage2Result,
-        TopBarObservation,
-        TradeFulfillmentResult,
-    )
-    from backend.engine.stage3_6_pipeline import Full7StagePipeline
+    from backend.engine.scheduling_projector import project_scheduling_config
     from backend.store.database import StateStore
     from backend.vision.ports import OcrLine
     from backend.vision.templates import VisionTemplateStore
@@ -1256,95 +1251,34 @@ async def test_stage3_return_hud_gate_breaker_aborts_immediately_and_never_runs_
         "battle": {"stage": {"afk": {"enabled": False}}, "trial": {"enabled": False}},
         "welfare": {"dailyTask": False, "redeemCode": False},
     }
-    projection = project_scheduling_config(desired_cfg)
+    stage4_called = {"n": 0}
+
+    class _Stage4ProbeModule(BaseGameplayModule):
+        descriptor = ModuleDescriptor(
+            module_id="island.factory",
+            target_card="工厂",
+            stage_slots=(StageSlot.PRODUCTION,),
+            priority=20,
+        )
+
+        async def execute_stage(self, stage: StageSlot, ctx: Any) -> None:
+            _ = stage, ctx
+            stage4_called["n"] += 1
+
+    registry = ModuleRegistry([IslandGatherModule(), _Stage4ProbeModule()])
+    projection = project_scheduling_config(desired_cfg, module_registry=registry)
     safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch=epoch, sink=sink)
-    full_pipe = Full7StagePipeline(
+    orch = CycleOrchestrator(
+        registry=registry,
         ports=bundle.ports,
         safety=safety,
         sink=sink,
         account_id=account_id,
         projection=projection,
+        verify_hud_on_gather_return=True,
     )
 
-    stage4_called = {"n": 0}
-    orig_stage4 = full_pipe.stage3_6.run_stage4
-
-    async def _spy_stage4(*args, **kwargs):
-        stage4_called["n"] += 1
-        return await orig_stage4(*args, **kwargs)
-
-    full_pipe.stage3_6.run_stage4 = _spy_stage4  # type: ignore[method-assign]
-
-    # 跳过 stage0_2 直接让 run_guarded_cycle 跑 run_stages_3_to_6，验证返基地熔断后绝不进入阶段 4-6
-    s02 = Stage0To2Result(
-        day_key="2025-12-13",
-        stage0=Stage0Result(
-            hud_gate_passed=True,
-            window_raised=True,
-            top_bar=TopBarObservation(),
-            calibration=FixedReductionCalibration(
-                day_key="2025-12-13",
-                calibrated=True,
-                from_cache=True,
-                command_center_secs=0,
-                collection_secs=0,
-                total_fixed_reduction_secs=0,
-            ),
-        ),
-        stage1=Stage1Result(
-            camera_reset=True,
-            farm=FarmHarvestSnapshot(enabled=False),
-            factories={},
-            visited_buildings=(),
-            loop_closed=True,
-            degraded_buildings=(),
-            collector=CollectorSnapshot(attempted=False, claimed=False),
-            stock={},
-            in_progress={},
-            free_slots_by_building={},
-        ),
-        stage2=Stage2Result(
-            executed_priority=(),
-            skipped_sources={},
-            trade=TradeFulfillmentResult(enabled=False),
-            guild=GuildFulfillmentResult(enabled=False),
-            resident=ResidentFulfillmentResult(enabled=False),
-            reservations_by_source={},
-            total_reserved={},
-            remaining_free_inventory={},
-            gap_plan=TopologicalGapPlan(
-                evaluated_sources=(),
-                skipped_sources={},
-                reservations_by_source={},
-                total_reserved={},
-                remaining_free_inventory={},
-                factory_net_gaps={},
-                factory_gaps_by_building={},
-                farm_crop_gaps={},
-                gatherable_net_gaps={},
-                restricted_raw_needs={},
-                resident_consumed_inventory={},
-            ),
-            instant_craft_gaps={},
-            instant_craft_gaps_by_building={},
-            long_craft_gaps={},
-            long_craft_gaps_by_building={},
-            farm_crop_gaps={},
-            gatherable_net_gaps={},
-            restricted_raw_needs={},
-        ),
-        predicted_instant_items=frozenset(),
-        observed_instant_items=frozenset(),
-    )
-
-    outcome = await safety.run_guarded_cycle(
-        lambda _idx: full_pipe.stage3_6.run_stages_3_to_6(
-            s02,
-            desired_config=desired_cfg,
-            verify_hud_on_gather_return=True,
-        ),
-        desired_config=desired_cfg,
-    )
+    outcome = await orch.run_guarded_cycle(desired_config=desired_cfg)
     assert outcome.status == "circuit_breaker"
     assert stage4_called["n"] == 0
     # 拾荒返基地已熔断 -> 绝不会继续进入钓鱼子场景
@@ -1419,7 +1353,9 @@ async def test_run_guarded_cycle_raises_background_window_before_hud_gate_captur
 # ---------------------------------------------------------------------------
 
 
-def test_factory_and_farm_cards_project_native_tables_matching_log_module_card_schema() -> None:
+def test_factory_and_farm_cards_project_native_tables_matching_log_module_card_schema(
+    tmp_path: Path,
+) -> None:
     """工厂卡片必须包含「净需求缺口表」与「当日实测秒产清单表」，农田卡片必须包含「播种地块台账表」。"""
     from backend.engine.pipeline_types import (
         CollectorSnapshot,
@@ -1440,15 +1376,15 @@ def test_factory_and_farm_cards_project_native_tables_matching_log_module_card_s
         TopBarObservation,
         TradeFulfillmentResult,
     )
-    from backend.engine.real_projection import (
-        RealObservationState,
-        build_card_island_factory,
-        build_card_island_farm,
-    )
+    from backend.engine.core import CardAssembler, CycleContext, ModuleRegistry
+    from backend.engine.modules.island.factory import IslandFactoryModule
+    from backend.engine.modules.island.farm import IslandFarmModule
+    from backend.engine.protocol import EngineSink
     from backend.engine.scheduling_projector import (
         TopologicalGapPlan,
         project_scheduling_config,
     )
+    from backend.store.database import StateStore
 
     cfg = {
         "island": {
@@ -1456,9 +1392,25 @@ def test_factory_and_farm_cards_project_native_tables_matching_log_module_card_s
             "farm": {"enabled": True, "harvest": True, "plantingEnabled": True, "plantMode": "custom"},
         }
     }
-    proj = project_scheduling_config(cfg)
-    summary = proj.to_summary_dict()
+    registry = ModuleRegistry([IslandFactoryModule(), IslandFarmModule()])
+    assembler = CardAssembler(registry)
+    proj = project_scheduling_config(cfg, module_registry=registry)
     now_ms = 1_765_598_400_000  # 2025-12-13 12:00:00 +08:00
+
+    store = StateStore(tmp_path / "card_tables.db")
+    sink = EngineSink(store)
+    acc = store.create_account(
+        nickname="卡片表结构号",
+        channel="wx",
+        server_name="1服",
+        server_no="1",
+        account_code="tbl-01",
+        sort_order=1,
+        engine_binding={"engineType": "wechat_vision"},
+        default_desired_config=cfg,
+        default_card_prefs={},
+    )
+    acc_id = int(acc["id"])
 
     cal = FixedReductionCalibration(
         day_key="2025-12-13",
@@ -1470,125 +1422,84 @@ def test_factory_and_farm_cards_project_native_tables_matching_log_module_card_s
         predicted_instant_items=frozenset({"布匹", "粗纸"}),
         observed_instant_items=frozenset({"布匹"}),
     )
-    s0 = Stage0Result(
-        hud_gate_passed=True,
-        window_raised=True,
-        top_bar=TopBarObservation(level=24),
-        calibration=cal,
-    )
-    s1 = Stage1Result(
-        camera_reset=True,
-        farm=FarmHarvestSnapshot(
-            enabled=True,
-            harvested_plots=2,
-            empty_plots=2,
-            crop_stock={"小麦": 5},
-            seed_stock={"小麦种子": 4},
-        ),
-        factories={
-            "材料厂": FactoryBuildingSnapshot(
-                official_name="材料厂", short_name="材料厂", free_slots=4, stock={"布匹": 0}
-            )
+    ctx = CycleContext.for_snapshot(
+        account_id=acc_id,
+        epoch="ep-tables",
+        desired_config=cfg,
+        projection=proj,
+        sink=sink,
+        now_ms=now_ms,
+        daily_ledger={"observedInstantItems": ["布匹", "木板"]},
+        runtime_state={
+            "farmPlots": {
+                "1": {"crop": "小麦", "plantedAt": now_ms - 10_000},
+                "2": {"crop": "玉米", "plantedAt": now_ms - 600_000},
+            }
         },
-        visited_buildings=("材料厂",),
-        loop_closed=True,
-        degraded_buildings=(),
-        collector=CollectorSnapshot(attempted=True, claimed=True),
-        stock={"布匹": 0, "铁钉": 1},
-        in_progress={},
-        free_slots_by_building={"材料厂": 4},
-        observed_instant_items=frozenset({"布匹"}),
+        registered_module_ids=registry.module_ids,
     )
-    s2 = Stage2Result(
-        executed_priority=("trade",),
+    ctx.top_bar = TopBarObservation(level=24)
+    ctx.calibration = cal
+    ctx.farm_harvest = FarmHarvestSnapshot(
+        enabled=True,
+        harvested_plots=2,
+        empty_plots=2,
+        crop_stock={"小麦": 5},
+        seed_stock={"小麦种子": 4},
+    )
+    ctx.factories = {
+        "材料厂": FactoryBuildingSnapshot(
+            official_name="材料厂", short_name="材料厂", free_slots=4, stock={"布匹": 0}
+        )
+    }
+    ctx.visited_buildings = ("材料厂",)
+    ctx.collector = CollectorSnapshot(attempted=True, claimed=True)
+    ctx.stock = {"布匹": 0, "铁钉": 1}
+    ctx.free_slots_by_building = {"材料厂": 4}
+    ctx.observed_instant_items = {"布匹"}
+    ctx.gap_plan = TopologicalGapPlan(
+        evaluated_sources=("trade",),
         skipped_sources={},
-        trade=TradeFulfillmentResult(enabled=True),
-        guild=GuildFulfillmentResult(enabled=False),
-        resident=ResidentFulfillmentResult(enabled=False),
         reservations_by_source={},
         total_reserved={},
         remaining_free_inventory={},
-        gap_plan=TopologicalGapPlan(
-            evaluated_sources=("trade",),
-            skipped_sources={},
-            reservations_by_source={},
-            total_reserved={},
-            remaining_free_inventory={},
-            factory_net_gaps={"布匹": 3, "铁钉": 2},
-            factory_gaps_by_building={"材料厂": {"布匹": 3}, "金属厂": {"铁钉": 2}},
-            farm_crop_gaps={},
-            gatherable_net_gaps={},
-            restricted_raw_needs={},
-            resident_consumed_inventory={},
-        ),
-        instant_craft_gaps={"布匹": 3},
-        instant_craft_gaps_by_building={"材料厂": {"布匹": 3}},
-        long_craft_gaps={"铁钉": 2},
-        long_craft_gaps_by_building={"金属厂": {"铁钉": 2}},
+        factory_net_gaps={"布匹": 3, "铁钉": 2},
+        factory_gaps_by_building={"材料厂": {"布匹": 3}, "金属厂": {"铁钉": 2}},
         farm_crop_gaps={},
         gatherable_net_gaps={},
         restricted_raw_needs={},
+        resident_consumed_inventory={},
     )
-    s02 = Stage0To2Result(
-        day_key="2025-12-13",
-        stage0=s0,
-        stage1=s1,
-        stage2=s2,
-        predicted_instant_items=frozenset({"布匹", "粗纸"}),
-        observed_instant_items=frozenset({"布匹"}),
-    )
-    s3 = Stage3Result(
-        material_statuses={},
-        scene_runs=(),
-        scenes_entered=(),
-        gained_materials={},
-        updated_stock={},
-    )
-    s4 = Stage4Result(
-        farm=FarmReplantResult(
-            enabled=True,
-            plant_mode="custom",
-            available_empty_plots=2,
-            planted_records=(
-                FarmPlantingRecord(
-                    plot_index=1,
-                    crop="小麦",
-                    seed_item="小麦种子",
-                    planted_at_ms=now_ms - 10_000,
-                ),
+    ctx.instant_craft_gaps = {"布匹": 3}
+    ctx.instant_craft_gaps_by_building = {"材料厂": {"布匹": 3}}
+    ctx.long_craft_gaps = {"铁钉": 2}
+    ctx.long_craft_gaps_by_building = {"金属厂": {"铁钉": 2}}
+    ctx.farm_replant = FarmReplantResult(
+        enabled=True,
+        plant_mode="custom",
+        available_empty_plots=2,
+        planted_records=(
+            FarmPlantingRecord(
+                plot_index=1,
+                crop="小麦",
+                seed_item="小麦种子",
+                planted_at_ms=now_ms - 10_000,
             ),
-            planted_by_crop={"小麦": 1},
-            persisted_farm_plots={
-                "1": {"crop": "小麦", "plantedAt": now_ms - 10_000},
-                "2": {"crop": "玉米", "plantedAt": now_ms - 600_000},
-            },
         ),
-        buildings={},
-        visited_buildings=("材料厂",),
-        loop_closed=True,
-        pass2_short_circuited=False,
-        instant_crafted_totals={"布匹": 3},
-        long_queued_totals={"铁钉": 1},
-        newly_observed_instant_items=frozenset({"布匹"}),
-        pending_unmet_gaps={"铁钉": 1},
-        updated_stock={},
-        updated_in_progress={},
+        planted_by_crop={"小麦": 1},
+        persisted_farm_plots={
+            "1": {"crop": "小麦", "plantedAt": now_ms - 10_000},
+            "2": {"crop": "玉米", "plantedAt": now_ms - 600_000},
+        },
     )
-    s5 = Stage5BacktrackResult(triggered=False)
+    ctx.instant_crafted_totals = {"布匹": 3}
+    ctx.long_queued_totals = {"铁钉": 1}
+    ctx.pending_unmet_gaps = {"铁钉": 1}
 
-    obs = RealObservationState()
-    obs.apply_stage0_and_stage1(s0, s1)
-    obs.apply_stage2_to_stage5(s02, s3, s4, s5)
+    cards = assembler.assemble_cards(ctx)
 
     # 1. 工厂卡片原生 tables：净需求缺口表 + 当日实测秒产清单表
-    fac_card = build_card_island_factory(
-        projection=proj,
-        projection_summary=summary,
-        now_ms=now_ms,
-        observation=obs,
-        degradation=None,
-        daily_ledger={"observedInstantItems": ["布匹", "木板"]},
-    )
+    fac_card = cards["工厂"]
     fac_tables = fac_card["layout"].get("tables")
     assert isinstance(fac_tables, list) and len(fac_tables) >= 2
     by_label = {t["label"]: t for t in fac_tables}
@@ -1608,19 +1519,7 @@ def test_factory_and_farm_cards_project_native_tables_matching_log_module_card_s
     assert "布匹" in inst_items and "木板" in inst_items
 
     # 2. 农田卡片原生 tables：播种地块台账表
-    farm_card = build_card_island_farm(
-        projection=proj,
-        projection_summary=summary,
-        now_ms=now_ms,
-        observation=obs,
-        degradation=None,
-        runtime_state={
-            "farmPlots": {
-                "1": {"crop": "小麦", "plantedAt": now_ms - 10_000},
-                "2": {"crop": "玉米", "plantedAt": now_ms - 600_000},
-            }
-        },
-    )
+    farm_card = cards["农田"]
     farm_tables = farm_card["layout"].get("tables")
     assert isinstance(farm_tables, list) and len(farm_tables) >= 1
     farm_by_label = {t["label"]: t for t in farm_tables}

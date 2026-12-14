@@ -7,6 +7,15 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from backend.engine.core import (
+    CycleContext,
+    CycleOrchestrator,
+    ModuleRegistry,
+    StageSlot,
+)
+from backend.engine.mock_engine import format_shanghai_day
+from backend.engine.modules.guild.order import GuildOrderModule
+from backend.engine.modules.island.cargo import IslandCargoModule
 from backend.engine.pipeline_types import (
     FarmReplantResult,
     GuildFulfillmentResult,
@@ -103,12 +112,58 @@ def _make_stage2(
     )
 
 
+async def _run_modular_stage5(
+    *,
+    bundle,
+    safety: SafetyRuntime,
+    sink: EngineSink,
+    account_id: int,
+    cfg: dict,
+    stage2: Stage2Result,
+    stage4: Stage4Result,
+    ship_depart_settle_s: float = 0.0,
+) -> CycleContext:
+    registry = ModuleRegistry([IslandCargoModule(), GuildOrderModule()])
+    projection = project_scheduling_config(cfg, module_registry=registry)
+    orch = CycleOrchestrator(
+        registry=registry,
+        ports=bundle.ports,
+        safety=safety,
+        sink=sink,
+        account_id=account_id,
+        projection=projection,
+        ship_depart_settle_s=ship_depart_settle_s,
+    )
+    ctx = CycleContext(
+        account_id=account_id,
+        epoch=safety.epoch,
+        day_key=format_shanghai_day(bundle.clock.now_ms()),
+        desired_config=cfg,
+        projection=projection,
+        sink=sink,
+        ports=bundle.ports,
+        safety=safety,
+        ship_depart_settle_s=ship_depart_settle_s,
+        registered_module_ids=frozenset(registry.module_ids),
+    )
+    await ctx.hydrate_persisted_state()
+    ctx.set_module_output("island.cargo", stage2.trade)
+    ctx.set_module_output("guild.order", stage2.guild)
+    ctx.reservations_by_source = {k: dict(v) for k, v in stage2.reservations_by_source.items()}
+    ctx.reserved_inventory = dict(stage2.total_reserved)
+    ctx.instant_crafted_totals = dict(stage4.instant_crafted_totals)
+    ctx.free_inventory = dict(stage4.updated_stock)
+    ctx.stock = dict(stage4.updated_stock)
+    ctx.in_progress = dict(stage4.updated_in_progress)
+    await orch.run_stage_slot(StageSlot.BACKTRACK, ctx)
+    return ctx
+
+
 @pytest.mark.asyncio
 async def test_stage5_triggers_once_when_instant_craft_completes_trade_ship_and_guild_order(
     tmp_path: Path,
 ) -> None:
     """阶段 4 秒产凑齐贸易泊位 1 整船最后 1 箱与联盟募兵整单时，阶段 5 恰好触发一次回头交单并更新每日台账。"""
-    from backend.engine.stage3_6_pipeline import Stage3To6Pipeline
 
     store, sink, account_id = _create_account_and_sink(tmp_path)
     tpl_store = VisionTemplateStore()
@@ -136,18 +191,14 @@ async def test_stage5_triggers_once_when_instant_craft_completes_trade_ship_and_
     bundle.ocr.register("guild_cities", "guild_recommended_badge", [OcrLine("推荐", 0.99)])
 
     cfg = {
-        "island": {"cargo": True, "cargoDailyLoadLimit": 10},
+        "island": {
+            "cargo": True,
+            "cargoDailyLoadLimit": 10,
+            "factory": {"enabled": True, "demandPriority": ["trade", "guild"]},
+        },
         "guild": {"enabled": True, "order": True, "orderDailyLimit": 5},
     }
-    projection = project_scheduling_config(cfg)
     safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-s5-ok", sink=sink)
-    pipeline = Stage3To6Pipeline(
-        ports=bundle.ports,
-        safety=safety,
-        sink=sink,
-        account_id=account_id,
-        projection=projection,
-    )
 
     berth1 = TradeBerthSnapshot(
         berth_index=1,
@@ -194,13 +245,23 @@ async def test_stage5_triggers_once_when_instant_craft_completes_trade_ship_and_
         updated_in_progress={},
     )
 
-    res = await pipeline.run_stage5(stage2, stage4, ship_depart_settle_s=0.0)
+    ctx = await _run_modular_stage5(
+        bundle=bundle,
+        safety=safety,
+        sink=sink,
+        account_id=account_id,
+        cfg=cfg,
+        stage2=stage2,
+        stage4=stage4,
+        ship_depart_settle_s=0.0,
+    )
 
-    assert res.triggered is True
-    assert res.backtrack_count == 1
-    assert res.trade_berths_completed == (1,)
-    assert res.trade_crates_loaded == 1
-    assert res.guild_submitted is True
+    trade_bt = ctx.backtrack_results.get("island.cargo") or {}
+    guild_bt = ctx.backtrack_results.get("guild.order") or {}
+    assert ctx.backtrack_triggered is True
+    assert tuple(trade_bt.get("berths_completed") or ()) == (1,)
+    assert int(trade_bt.get("crates_loaded") or 0) == 1
+    assert bool(guild_bt.get("guild_submitted")) is True
 
     # 验证 SQLite 每日台账同步累计
     ledger = store.get_real_engine_daily_ledger(account_id, now_ms=bundle.clock.now_ms())
@@ -214,25 +275,20 @@ async def test_stage5_skips_with_zero_clicks_when_instant_craft_does_not_complet
     tmp_path: Path,
 ) -> None:
     """阶段 4 秒产未凑齐整船（仍差其他箱）且未凑齐整单募兵时，阶段 5 严禁触发回头交单（零点击）。"""
-    from backend.engine.stage3_6_pipeline import Stage3To6Pipeline
 
     _, sink, account_id = _create_account_and_sink(tmp_path)
     tpl_store = VisionTemplateStore()
     bundle = build_offline_platform_ports(frames=[], template_store=tpl_store, jitter_scale=0.0)
 
     cfg = {
-        "island": {"cargo": True, "cargoDailyLoadLimit": 10},
+        "island": {
+            "cargo": True,
+            "cargoDailyLoadLimit": 10,
+            "factory": {"enabled": True, "demandPriority": ["trade", "guild"]},
+        },
         "guild": {"enabled": True, "order": True, "orderDailyLimit": 5},
     }
-    projection = project_scheduling_config(cfg)
     safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-s5-skip", sink=sink)
-    pipeline = Stage3To6Pipeline(
-        ports=bundle.ports,
-        safety=safety,
-        sink=sink,
-        account_id=account_id,
-        projection=projection,
-    )
 
     # 泊位 1 缺 2 箱：布匹凑齐了，但海藻酒仍缺 2（长耗时未完工）-> 凑不齐整船，绝不回头
     berth1 = TradeBerthSnapshot(
@@ -269,11 +325,18 @@ async def test_stage5_skips_with_zero_clicks_when_instant_craft_does_not_complet
         updated_in_progress={"海藻酒": 2},
     )
 
-    res = await pipeline.run_stage5(stage2, stage4)
+    ctx = await _run_modular_stage5(
+        bundle=bundle,
+        safety=safety,
+        sink=sink,
+        account_id=account_id,
+        cfg=cfg,
+        stage2=stage2,
+        stage4=stage4,
+    )
 
-    assert res.triggered is False
-    assert res.backtrack_count == 0
-    assert res.trade_berths_completed == ()
-    assert res.guild_submitted is False
+    assert ctx.backtrack_triggered is False
+    assert not ctx.backtrack_results.get("island.cargo")
+    assert not ctx.backtrack_results.get("guild.order")
     assert len(bundle.raw_input.clicks) == 0
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)

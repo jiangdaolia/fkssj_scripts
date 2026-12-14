@@ -7,6 +7,14 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from backend.engine.core import (
+    CycleContext,
+    CycleOrchestrator,
+    ModuleRegistry,
+    StageSlot,
+)
+from backend.engine.modules.island.factory import IslandFactoryModule
+from backend.engine.modules.island.farm import IslandFarmModule
 from backend.engine.pipeline_types import (
     CollectorSnapshot,
     FactoryBuildingSnapshot,
@@ -173,6 +181,61 @@ def _build_stage0_to_3(
     return s02, s3
 
 
+async def _run_modular_stage4(
+    *,
+    bundle,
+    safety: SafetyRuntime,
+    sink: EngineSink,
+    account_id: int,
+    cfg: dict,
+    s02: Stage0To2Result,
+    s3: Stage3Result,
+) -> CycleContext:
+    registry = ModuleRegistry([IslandFarmModule(), IslandFactoryModule()])
+    projection = project_scheduling_config(cfg, module_registry=registry)
+    orch = CycleOrchestrator(
+        registry=registry,
+        ports=bundle.ports,
+        safety=safety,
+        sink=sink,
+        account_id=account_id,
+        projection=projection,
+    )
+    ctx = CycleContext(
+        account_id=account_id,
+        epoch=safety.epoch,
+        day_key=s02.day_key,
+        desired_config=cfg,
+        projection=projection,
+        sink=sink,
+        ports=bundle.ports,
+        safety=safety,
+        registered_module_ids=frozenset(registry.module_ids),
+    )
+    await ctx.hydrate_persisted_state()
+    ctx.calibration = s02.stage0.calibration
+    ctx.predicted_instant_items = set(s02.predicted_instant_items)
+    ctx.observed_instant_items = set(s02.observed_instant_items)
+    ctx.farm_harvest = s02.stage1.farm
+    ctx.factories = dict(s02.stage1.factories)
+    ctx.visited_buildings = s02.stage1.visited_buildings
+    ctx.free_slots_by_building = dict(s02.stage1.free_slots_by_building)
+    ctx.stock = dict(s3.updated_stock)
+    ctx.in_progress = dict(s02.stage1.in_progress)
+    ctx.gap_plan = s02.stage2.gap_plan
+    ctx.instant_craft_gaps = dict(s02.stage2.instant_craft_gaps)
+    ctx.instant_craft_gaps_by_building = {
+        b: dict(m) for b, m in s02.stage2.instant_craft_gaps_by_building.items()
+    }
+    ctx.long_craft_gaps = dict(s02.stage2.long_craft_gaps)
+    ctx.long_craft_gaps_by_building = {
+        b: dict(m) for b, m in s02.stage2.long_craft_gaps_by_building.items()
+    }
+    ctx.farm_crop_gaps = dict(s02.stage2.farm_crop_gaps)
+    await orch.run_stage_slot(StageSlot.PRODUCTION, ctx)
+    return ctx
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("plant_mode", ["demand", "custom", "automatic"])
 async def test_stage4_farm_replant_supports_all_three_modes_bezier_drag_and_persists_plot_ledger(
@@ -180,7 +243,6 @@ async def test_stage4_farm_replant_supports_all_three_modes_bezier_drag_and_pers
     plant_mode: str,
 ) -> None:
     """阶段 4 农田严格支持 demand / custom / automatic 三模式贝塞尔拖拽补种，持久化地块台账且零触碰 farm_auto_plant_vip。"""
-    from backend.engine.stage3_6_pipeline import Stage3To6Pipeline
 
     store, sink, account_id = _create_account_and_sink(tmp_path)
     tpl_store = VisionTemplateStore()
@@ -219,15 +281,7 @@ async def test_stage4_farm_replant_supports_all_three_modes_bezier_drag_and_pers
             },
         }
     }
-    projection = project_scheduling_config(cfg)
     safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-s4-farm", sink=sink)
-    pipeline = Stage3To6Pipeline(
-        ports=bundle.ports,
-        safety=safety,
-        sink=sink,
-        account_id=account_id,
-        projection=projection,
-    )
 
     farm_gaps = (
         {"玉米": CropNetGap(crop="玉米", net_gap=10, plots_needed=2, seed_item="玉米种子")}
@@ -249,20 +303,29 @@ async def test_stage4_farm_replant_supports_all_three_modes_bezier_drag_and_pers
         farm_crop_gaps=farm_gaps,
     )
 
-    res = await pipeline.run_stage4(s02, s3)
-
-    assert res.farm.enabled is True
-    assert res.farm.plant_mode == plant_mode
-    assert res.farm.available_empty_plots == 3
+    ctx = await _run_modular_stage4(
+        bundle=bundle,
+        safety=safety,
+        sink=sink,
+        account_id=account_id,
+        cfg=cfg,
+        s02=s02,
+        s3=s3,
+    )
+    farm_res = ctx.farm_replant
+    assert farm_res is not None
+    assert farm_res.enabled is True
+    assert farm_res.plant_mode == plant_mode
+    assert farm_res.available_empty_plots == 3
     if plant_mode == "demand":
-        assert res.farm.planted_by_crop == {"玉米": 2}
+        assert farm_res.planted_by_crop == {"玉米": 2}
     elif plant_mode == "custom":
         # 小麦已达 stock=10；玉米 stock=15 缺 15 -> 需 3 块地，全种玉米
-        assert res.farm.planted_by_crop == {"玉米": 3}
+        assert farm_res.planted_by_crop == {"玉米": 3}
     else:
         # automatic 模式优先补库存最低的玉米，绝不点 VIP 自动种植
-        assert sum(res.farm.planted_by_crop.values()) == 3
-        assert res.farm.planted_by_crop.get("玉米", 0) >= 1
+        assert sum(farm_res.planted_by_crop.values()) == 3
+        assert farm_res.planted_by_crop.get("玉米", 0) >= 1
 
     # 验证通过 HumanizedInputDriver.drag 执行贝塞尔鼠标按下/移动/抬起，且 mouse 已完全释放
     assert any(a.kind == "mouse_down" for a in bundle.raw_input.actions)
@@ -272,7 +335,7 @@ async def test_stage4_farm_replant_supports_all_three_modes_bezier_drag_and_pers
 
     # 验证持久化落盘到 real_engine_runtime_state.farmPlots
     persisted = store.get_real_engine_runtime_state(account_id)["farmPlots"]
-    assert len(persisted) == 1 + len(res.farm.planted_records)  # 1 块仍在田土豆 + 本轮新种地块
+    assert len(persisted) == 1 + len(farm_res.planted_records)  # 1 块仍在田土豆 + 本轮新种地块
     assert "1" in persisted and persisted["1"]["crop"] == "土豆"
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
@@ -282,7 +345,6 @@ async def test_stage4_short_circuits_factory_pass2_when_all_factories_full_and_n
     tmp_path: Path,
 ) -> None:
     """全厂满 6/6 槽、阶段 1 未收货释槽且无待搓秒产缺口时，阶段 4 直接短路跳过二趟工厂遍历。"""
-    from backend.engine.stage3_6_pipeline import Stage3To6Pipeline
 
     _, sink, account_id = _create_account_and_sink(tmp_path)
     tpl_store = VisionTemplateStore()
@@ -294,15 +356,7 @@ async def test_stage4_short_circuits_factory_pass2_when_all_factories_full_and_n
             "farm": {"enabled": False},
         }
     }
-    projection = project_scheduling_config(cfg)
     safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-s4-sc", sink=sink)
-    pipeline = Stage3To6Pipeline(
-        ports=bundle.ports,
-        safety=safety,
-        sink=sink,
-        account_id=account_id,
-        projection=projection,
-    )
 
     factories = {
         "材料厂": FactoryBuildingSnapshot(
@@ -335,11 +389,18 @@ async def test_stage4_short_circuits_factory_pass2_when_all_factories_full_and_n
         long_gaps_by_building={"金属厂": {"粗铁": 2}},
     )
 
-    res = await pipeline.run_stage4(s02, s3)
+    ctx = await _run_modular_stage4(
+        bundle=bundle,
+        safety=safety,
+        sink=sink,
+        account_id=account_id,
+        cfg=cfg,
+        s02=s02,
+        s3=s3,
+    )
 
-    assert res.pass2_short_circuited is True
-    assert res.pass2_skip_reason == "all_factories_full_no_instant_gaps"
-    assert res.visited_buildings == ()
+    assert ctx.pass2_short_circuited is True
+    assert ctx.factory_pass2_buildings == {}
     assert len(bundle.raw_input.clicks) == 0
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
@@ -349,7 +410,6 @@ async def test_stage4_instant_craft_mandatory_gap_idle_cap_10_and_dynamic_5s_sel
     tmp_path: Path,
 ) -> None:
     """验证工厂二趟顺手收货、秒产刚性缺口原地连搓、空闲秒产单厂单轮 <= 10 件封顶，以及首槽 <= 5s 动态自校准落盘。"""
-    from backend.engine.stage3_6_pipeline import Stage3To6Pipeline
 
     store, sink, account_id = _create_account_and_sink(tmp_path)
     tpl_store = VisionTemplateStore()
@@ -404,15 +464,7 @@ async def test_stage4_instant_craft_mandatory_gap_idle_cap_10_and_dynamic_5s_sel
             "farm": {"enabled": False},
         }
     }
-    projection = project_scheduling_config(cfg)
     safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-s4-inst", sink=sink)
-    pipeline = Stage3To6Pipeline(
-        ports=bundle.ports,
-        safety=safety,
-        sink=sink,
-        account_id=account_id,
-        projection=projection,
-    )
 
     factories = {
         "材料厂": FactoryBuildingSnapshot(
@@ -457,23 +509,30 @@ async def test_stage4_instant_craft_mandatory_gap_idle_cap_10_and_dynamic_5s_sel
         predicted_instant_items=frozenset({"布匹"}),
     )
 
-    res = await pipeline.run_stage4(s02, s3)
+    ctx = await _run_modular_stage4(
+        bundle=bundle,
+        safety=safety,
+        sink=sink,
+        account_id=account_id,
+        cfg=cfg,
+        s02=s02,
+        s3=s3,
+    )
 
-    assert res.pass2_short_circuited is False
-    assert res.loop_closed is True
-    assert res.visited_buildings == ("材料厂", "金属厂")
+    assert ctx.pass2_short_circuited is False
+    assert tuple(ctx.factory_pass2_buildings.keys()) == ("材料厂", "金属厂")
 
     # 材料厂：先顺手收货 + 刚性缺口布匹 3 件 + 空闲秒产严格封顶 10 件（合计 13 件，不会一路冲到 40 件）
-    mat_res = res.buildings["材料厂"]
+    mat_res = ctx.factory_pass2_buildings["材料厂"]
     assert mat_res.claimed_freed_storage is True
     assert mat_res.instant_mandatory_crafted == {"布匹": 3}
     assert sum(mat_res.instant_idle_crafted.values()) == 10
     assert mat_res.instant_idle_crafted == {"布匹": 10}
-    assert res.updated_stock["布匹"] == 13
+    assert ctx.stock["布匹"] == 13
 
     # 金属厂：粗铁首槽实测 4s <= 5s -> 动态追加至当日实测秒产台账并原地搓齐刚性缺口 2 件（外加空闲秒产封顶 10 件）
-    metal_res = res.buildings["金属厂"]
-    assert "粗铁" in res.newly_observed_instant_items
+    metal_res = ctx.factory_pass2_buildings["金属厂"]
+    assert "粗铁" in ctx.observed_instant_items
     assert "粗铁" in metal_res.newly_observed_instant_items
     assert metal_res.instant_mandatory_crafted.get("粗铁", 0) == 2
     assert sum(metal_res.instant_idle_crafted.values()) <= 10
@@ -488,7 +547,6 @@ async def test_stage4_pending_blocked_gap_reserves_one_free_slot_and_protects_sh
     tmp_path: Path,
 ) -> None:
     """前置挂起缺口存在时，空闲长耗时排产至少预留 1 个空槽，且严禁抢占挂起缺口所需的共享紧缺基础原料。"""
-    from backend.engine.stage3_6_pipeline import Stage3To6Pipeline
 
     _, sink, account_id = _create_account_and_sink(tmp_path)
     tpl_store = VisionTemplateStore()
@@ -533,15 +591,7 @@ async def test_stage4_pending_blocked_gap_reserves_one_free_slot_and_protects_sh
             "farm": {"enabled": False},
         }
     }
-    projection = project_scheduling_config(cfg)
     safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-s4-rsv", sink=sink)
-    pipeline = Stage3To6Pipeline(
-        ports=bundle.ports,
-        safety=safety,
-        sink=sink,
-        account_id=account_id,
-        projection=projection,
-    )
 
     # 海产厨房：挂起刚性缺口 海藻酒 x2（需 酒精 x2 + 海藻 x12，当前酒精=0 被阻塞！）
     # 烤鱼（仅需鱼）可空闲排产，但海藻汤/海藻类空闲品需共享紧缺海藻（当前海藻恰好=12，全部应留给挂起的海藻酒）
@@ -577,17 +627,25 @@ async def test_stage4_pending_blocked_gap_reserves_one_free_slot_and_protects_sh
         long_gaps_by_building={"海产厨房": {"海藻酒": 2}},
     )
 
-    res = await pipeline.run_stage4(s02, s3)
+    ctx = await _run_modular_stage4(
+        bundle=bundle,
+        safety=safety,
+        sink=sink,
+        account_id=account_id,
+        cfg=cfg,
+        s02=s02,
+        s3=s3,
+    )
 
-    bldg_res = res.buildings["海产厨房"]
+    bldg_res = ctx.factory_pass2_buildings["海产厨房"]
     assert bldg_res.reserved_slot_for_blocked_gap is True
     # 4 空槽中必须至少预留 1 空槽 -> 空闲排产最多排 3 槽，剩余 >= 1 空槽
     assert sum(bldg_res.long_idle_queued.values()) == 3
     assert bldg_res.free_slots_after >= 1
     # 共享紧缺原料海藻严禁被海藻汁偷吃（保持完整 25）
     assert "海藻汁" not in bldg_res.long_idle_queued
-    assert res.updated_stock["海藻"] == 25
-    assert res.pending_unmet_gaps.get("海藻酒", 0) == 2
+    assert ctx.stock["海藻"] == 25
+    assert ctx.pending_unmet_gaps.get("海藻酒", 0) == 2
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
 
@@ -596,7 +654,6 @@ async def test_stage4_special_buildings_fresh_water_priority_seed_dual_track_and
     tmp_path: Path,
 ) -> None:
     """验证海水提取厂淡水优先、选种厂双轨护绿洲原种（不冲常规上限）、兵工厂按 6 项军工品水位排产。"""
-    from backend.engine.stage3_6_pipeline import Stage3To6Pipeline
 
     _, sink, account_id = _create_account_and_sink(tmp_path)
     tpl_store = VisionTemplateStore()
@@ -646,15 +703,7 @@ async def test_stage4_special_buildings_fresh_water_priority_seed_dual_track_and
             "farm": {"enabled": True, "plantingEnabled": False, "plantMode": "custom", "seedFactory": True},
         }
     }
-    projection = project_scheduling_config(cfg)
     safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-s4-spec", sink=sink)
-    pipeline = Stage3To6Pipeline(
-        ports=bundle.ports,
-        safety=safety,
-        sink=sink,
-        account_id=account_id,
-        projection=projection,
-    )
 
     factories = {
         "海水提取厂": FactoryBuildingSnapshot(
@@ -691,14 +740,22 @@ async def test_stage4_special_buildings_fresh_water_priority_seed_dual_track_and
         stock=stock,
     )
 
-    res = await pipeline.run_stage4(s02, s3)
+    ctx = await _run_modular_stage4(
+        bundle=bundle,
+        safety=safety,
+        sink=sink,
+        account_id=account_id,
+        cfg=cfg,
+        s02=s02,
+        s3=s3,
+    )
 
     # 1. 海水提取厂：淡水优先排满至 freshWaterStock=4
-    assert res.buildings["海水提取厂"].long_idle_queued.get("淡水", 0) == 4
+    assert ctx.factory_pass2_buildings["海水提取厂"].long_idle_queued.get("淡水", 0) == 4
     # 2. 选种厂：双轨护绿洲原种，仅补小麦种子到 3（缺 2），绝不冲常规 50 上限，也不乱造玉米种子
-    assert res.buildings["选种厂"].long_idle_queued == {"小麦种子": 2}
+    assert ctx.factory_pass2_buildings["选种厂"].long_idle_queued == {"小麦种子": 2}
     # 3. 兵工厂：仅按 arsenalStock 补耐火砖 2 个
-    assert res.buildings["兵工厂"].long_idle_queued.get("耐火砖", 0) <= 2
-    assert set(res.buildings["兵工厂"].long_idle_queued.keys()) <= {"耐火砖"}
+    assert ctx.factory_pass2_buildings["兵工厂"].long_idle_queued.get("耐火砖", 0) <= 2
+    assert set(ctx.factory_pass2_buildings["兵工厂"].long_idle_queued.keys()) <= {"耐火砖"}
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 

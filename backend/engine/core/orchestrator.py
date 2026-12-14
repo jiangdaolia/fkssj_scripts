@@ -66,6 +66,7 @@ class CycleOrchestrator:
         ship_depart_settle_s: float = 2.0,
         floater_scan_frames: int = 12,
         verify_hud_on_gather_return: bool = True,
+        clock_fn: Callable[[], int] | None = None,
     ) -> None:
         self.registry = registry
         self.ports = ports
@@ -83,6 +84,7 @@ class CycleOrchestrator:
         self.ship_depart_settle_s = float(ship_depart_settle_s)
         self.floater_scan_frames = int(floater_scan_frames)
         self.verify_hud_on_gather_return = bool(verify_hud_on_gather_return)
+        self.clock_fn = clock_fn
 
     def _raise_if_interrupted(self, label: str) -> None:
         sig = self.safety.check_interrupt()
@@ -201,7 +203,10 @@ class CycleOrchestrator:
                 stage, outcome, default_priority=desc.priority
             )
 
-    async def _run_stage_slot(self, stage: StageSlot, ctx: CycleContext) -> None:
+    async def run_stage_slot(self, stage: StageSlot, ctx: CycleContext) -> None:
+        """公开单阶段槽位编排入口：在给定 `CycleContext` 上按注册表与优先级执行指定槽位的全部模块。"""
+        if not ctx.registered_module_ids and len(self.registry) > 0:
+            ctx.registered_module_ids = frozenset(self.registry.module_ids)
         self._raise_if_interrupted(stage.value)
         if stage == StageSlot.FULFILLMENT:
             ctx.prepare_fulfillment_ledger()
@@ -217,6 +222,9 @@ class CycleOrchestrator:
         if stage == StageSlot.FULFILLMENT:
             ctx.finalize_fulfillment_and_compute_gaps()
 
+    async def _run_stage_slot(self, stage: StageSlot, ctx: CycleContext) -> None:
+        await self.run_stage_slot(stage, ctx)
+
     async def run_cycle_on_clean_hud(
         self,
         *,
@@ -226,7 +234,7 @@ class CycleOrchestrator:
         on_stage5_completed: CheckpointCallback | None = None,
     ) -> CycleContext:
         """在已通过干净 HUD 门禁的前提下顺序执行 7 阶段槽位并触发中间检查点回调。"""
-        now_ms = self.ports.clock.now_ms()
+        now_ms = int(self.clock_fn()) if self.clock_fn is not None else self.ports.clock.now_ms()
         day_key = format_shanghai_day(now_ms)
         ctx = CycleContext(
             account_id=self.account_id,
@@ -243,11 +251,13 @@ class CycleOrchestrator:
             window_title=self.window_title,
             recipes=self.recipes,
             rng=self.rng,
+            clock_fn=self.clock_fn,
             post_click_settle_s=self.post_click_settle_s,
             ship_depart_settle_s=self.ship_depart_settle_s,
             floater_scan_frames=self.floater_scan_frames,
             verify_hud_on_gather_return=self.verify_hud_on_gather_return,
             factory_loop_direction=factory_loop_direction,
+            registered_module_ids=frozenset(self.registry.module_ids),
             completed_cycles=self.completed_cycles,
         )
         await ctx.hydrate_persisted_state()

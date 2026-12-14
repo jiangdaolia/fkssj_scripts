@@ -357,8 +357,16 @@ class CardAssembler:
                     seen_section_ids.add(sec_id)
                 merged_sections.append(copy.deepcopy(sec))
 
-            merged_headers.extend(copy.deepcopy(c.header_stats))
-            merged_kv.extend(copy.deepcopy(c.kv_list))
+            for h in c.header_stats:
+                h_label = str(h.get("label") or "")
+                if h_label and any(str(ex.get("label") or "") == h_label for ex in merged_headers):
+                    continue
+                merged_headers.append(copy.deepcopy(h))
+            for kv in c.kv_list:
+                kv_label = str(kv.get("label") or "")
+                if kv_label and any(str(ex.get("label") or "") == kv_label for ex in merged_kv):
+                    continue
+                merged_kv.append(copy.deepcopy(kv))
             merged_tables.extend(copy.deepcopy(c.tables))
             if c.grid is not None:
                 if c.grid.get("columns"):
@@ -444,6 +452,8 @@ class CardAssembler:
     def assemble_cards(self, ctx: CycleContext) -> dict[str, dict[str, Any]]:
         """按已注册模块与能力真值表合成当前全部活跃（`connected` / `partial`）日志卡片载荷。"""
         now_ms = ctx.now_ms()
+        if not ctx.registered_module_ids and len(self._registry) > 0:
+            ctx.registered_module_ids = frozenset(self._registry.module_ids)
         active_cards = self.active_card_capabilities()
         modules_out: dict[str, dict[str, Any]] = {}
 
