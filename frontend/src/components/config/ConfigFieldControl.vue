@@ -779,9 +779,9 @@ const currentTrialScore = computed(() => {
         <div class="ordered-toolbar">
           <span style="font-size: 12px; color: #497b96">
             <template v-if="isDemandPriorityField">
-              工厂与农田共享同一份需求优先级顺序（各自独立保存加速/催熟勾选项；清空后保存不会被动弹回默认项）：
+              工厂与农田共享同一份需求优先级顺序（从上到下优先；各自独立保存加速/催熟勾选项；清空后保存不会被动弹回默认项）：
             </template>
-            <template v-else>按从前到后的优先级顺序执行：</template>
+            <template v-else>按从上到下的优先级顺序执行：</template>
           </span>
 
           <div v-if="!props.field.fixedItems" style="display: flex; gap: 6px; flex-wrap: wrap">
@@ -817,57 +817,61 @@ const currentTrialScore = computed(() => {
 
         <div v-else class="ordered-list">
           <div v-for="(itemKey, idx) in orderedItems" :key="String(itemKey)" class="ordered-chip">
-            <span class="ord-rank">#{{ idx + 1 }}</span>
-            <span class="ord-name">
-              {{ orderedLabelMap.get(String(itemKey)) || `未收录 (${itemKey})` }}
-            </span>
-
-            <CapabilityBadge
-              v-if="isDemandPriorityField"
-              :status="getDemandSourceCapability(props.capabilities, String(itemKey))"
-              compact
-            />
-
-            <a-checkbox
-              v-if="props.field.companionPath"
-              :checked="
-                Array.isArray(companionVal) &&
-                companionVal.some((x: any) => String(x) === String(itemKey))
-              "
-              @change="toggleCompanionSource(itemKey)"
-            >
-              <span style="font-size: 11.5px">
-                {{ props.field.companionLabel || '允许加速' }}
+            <div class="ord-main">
+              <span class="ord-rank">#{{ idx + 1 }}</span>
+              <span class="ord-name">
+                {{ orderedLabelMap.get(String(itemKey)) || `未收录 (${itemKey})` }}
               </span>
-            </a-checkbox>
 
-            <button
-              type="button"
-              class="mini-icon-btn"
-              :disabled="idx === 0"
-              title="前移优先级"
-              @click="moveOrdered(idx, -1)"
-            >
-              ↑
-            </button>
-            <button
-              type="button"
-              class="mini-icon-btn"
-              :disabled="idx === orderedItems.length - 1"
-              title="后移优先级"
-              @click="moveOrdered(idx, 1)"
-            >
-              ↓
-            </button>
-            <button
-              v-if="!props.field.fixedItems"
-              type="button"
-              class="mini-icon-btn danger"
-              title="移除此条目"
-              @click="removeOrderedItem(idx)"
-            >
-              ×
-            </button>
+              <CapabilityBadge
+                v-if="isDemandPriorityField"
+                :status="getDemandSourceCapability(props.capabilities, String(itemKey))"
+                compact
+              />
+            </div>
+
+            <div class="ord-actions">
+              <a-checkbox
+                v-if="props.field.companionPath"
+                :checked="
+                  Array.isArray(companionVal) &&
+                  companionVal.some((x: any) => String(x) === String(itemKey))
+                "
+                @change="toggleCompanionSource(itemKey)"
+              >
+                <span style="font-size: 11.5px">
+                  {{ props.field.companionLabel || '允许加速' }}
+                </span>
+              </a-checkbox>
+
+              <button
+                type="button"
+                class="mini-icon-btn"
+                :disabled="idx === 0"
+                title="上移优先级"
+                @click="moveOrdered(idx, -1)"
+              >
+                ↑
+              </button>
+              <button
+                type="button"
+                class="mini-icon-btn"
+                :disabled="idx === orderedItems.length - 1"
+                title="下移优先级"
+                @click="moveOrdered(idx, 1)"
+              >
+                ↓
+              </button>
+              <button
+                v-if="!props.field.fixedItems"
+                type="button"
+                class="mini-icon-btn danger"
+                title="移除此条目"
+                @click="removeOrderedItem(idx)"
+              >
+                ×
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -1448,24 +1452,44 @@ const currentTrialScore = computed(() => {
 
 .ordered-list {
   display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 620px;
 }
 
 .ordered-chip {
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: 6px;
+  justify-content: space-between;
+  gap: 12px;
   background: #fff;
   border: 1px solid #cde0ec;
   border-radius: 8px;
-  padding: 4px 8px;
+  padding: 6px 10px;
   font-size: 12.5px;
 }
 
+.ord-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.ord-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
 .ord-rank {
+  display: inline-block;
+  min-width: 24px;
   font-weight: 700;
   color: #287eae;
+  font-variant-numeric: tabular-nums;
 }
 
 .mini-icon-btn {
@@ -1487,9 +1511,10 @@ const currentTrialScore = computed(() => {
 }
 
 .crops-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(225px, 1fr));
-  gap: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 420px;
 }
 
 .crop-item {
