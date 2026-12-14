@@ -1,11 +1,21 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import BatchQueueBar from '../components/BatchQueueBar.vue'
 import ConfigShareModal from '../components/config/ConfigShareModal.vue'
-import { deriveRoleStatusPresentation } from '../engine/roleProfileDomain'
+import {
+  canPauseRole,
+  canResumeRole,
+  deriveRoleStatusPresentation,
+  getStartupRemainingSeconds,
+  isStartupGraceWaiting,
+} from '../engine/roleProfileDomain'
 import {
   consoleStore,
+  extendFastPollWindow,
   moveRoleOrder,
+  pauseSingleRole,
+  pollPlayerRecordsOnce,
+  resumeSingleRole,
   startSingleRole,
   stopSingleRole,
   toggleRoleSelection,
@@ -22,6 +32,60 @@ const emit = defineEmits<{
 }>()
 
 const batchShareOpen = ref(false)
+const startupClockMs = ref(Date.now())
+const effectiveNowMs = computed(() => startupClockMs.value + consoleStore.serverClockOffsetMs)
+const roleCards = computed(() => consoleStore.roles.map((role) => ({
+  role,
+  status: deriveRoleStatusPresentation(role, effectiveNowMs.value),
+  startupSeconds: getStartupRemainingSeconds(role, effectiveNowMs.value),
+  startupGraceWaiting: isStartupGraceWaiting(role),
+})))
+
+let startupTimer: ReturnType<typeof setTimeout> | undefined
+let activeStartupDeadlines = new Map<number, number>()
+const reconciledStartupDeadlines = new Set<string>()
+
+function updateStartupClock() {
+  clearTimeout(startupTimer)
+  startupTimer = undefined
+  startupClockMs.value = Date.now()
+  const nowMs = effectiveNowMs.value
+  const nextDeadlines = new Map<number, number>()
+  let nextTickMs = 250
+  let needsReconcile = false
+
+  for (const role of consoleStore.roles) {
+    const deadline = role.startupReadyAtMs
+    if (deadline == null) continue
+    if (getStartupRemainingSeconds(role, nowMs) !== null) {
+      nextDeadlines.set(role.id, deadline)
+      nextTickMs = Math.min(nextTickMs, deadline - nowMs)
+    } else if (nowMs >= deadline && activeStartupDeadlines.get(role.id) === deadline) {
+      const key = `${role.id}:${deadline}`
+      if (!reconciledStartupDeadlines.has(key)) {
+        reconciledStartupDeadlines.add(key)
+        needsReconcile = true
+      }
+    }
+  }
+  activeStartupDeadlines = nextDeadlines
+  if (nextDeadlines.size > 0) startupTimer = setTimeout(updateStartupClock, nextTickMs)
+  if (needsReconcile) {
+    extendFastPollWindow()
+    void pollPlayerRecordsOnce(true)
+  }
+}
+
+watch(
+  [
+    () => consoleStore.serverClockOffsetMs,
+    () => consoleStore.roles.map(({ id, isStarted, runStatus, startupReadyAtMs, startupGraceWaiting }) =>
+      [id, isStarted, runStatus, startupReadyAtMs, startupGraceWaiting]),
+  ],
+  updateStartupClock,
+  { immediate: true }
+)
+onBeforeUnmount(() => clearTimeout(startupTimer))
 
 function isBusy(id: number): boolean {
   return consoleStore.busyRoleIds.includes(id) || consoleStore.batchQueue.running
@@ -41,7 +105,7 @@ function isRoleSelected(id: number): boolean {
     <a-spin :spinning="consoleStore.loading">
       <div class="accounts-grid">
         <article
-          v-for="(role, idx) in consoleStore.roles"
+          v-for="({ role, status, startupSeconds, startupGraceWaiting }, idx) in roleCards"
           :key="role.id"
           class="role-card"
         >
@@ -58,9 +122,9 @@ function isRoleSelected(id: number): boolean {
                 <span
                   class="ss-engine-badge"
                   :class="{ real: role.engineBinding.engineType === 'wechat_vision' }"
-                  :title="deriveRoleStatusPresentation(role).engineCapabilityNote"
+                  :title="status.engineCapabilityNote"
                 >
-                  {{ deriveRoleStatusPresentation(role).engineBadgeText }}
+                  {{ status.engineBadgeText }}
                 </span>
               </div>
 
@@ -128,12 +192,31 @@ function isRoleSelected(id: number): boolean {
               </span>
               <span
                 :style="{
-                  color: deriveRoleStatusPresentation(role).statusColor,
+                  color: status.statusColor,
                   fontWeight: 500,
                 }"
               >
-                {{ deriveRoleStatusPresentation(role).statusText }}
+                {{ status.statusText }}
               </span>
+            </div>
+
+            <div
+              v-if="startupSeconds !== null || startupGraceWaiting"
+              style="
+                font-size: 12px;
+                color: #0369a1;
+                background: #f0f9ff;
+                border: 1px solid #bae6fd;
+                border-radius: 6px;
+                padding: 4px 8px;
+                margin-top: 6px;
+              "
+            >
+              {{
+                startupSeconds !== null
+                  ? '请松开键鼠，无需手动切窗或移入鼠标，缓冲结束后将自动接管。'
+                  : '检测到键鼠活动，请松开键鼠，无需手动切窗或移入鼠标，静默 3 秒后将自动接管。'
+              }}
             </div>
 
             <!-- 3 列 15 项角色卡片摘要栅格（1:1 对应参考站首页卡片结构） -->
@@ -204,12 +287,12 @@ function isRoleSelected(id: number): boolean {
             </div>
           </div>
 
-          <!-- 底部 4 按钮操作栏 -->
+          <!-- 底部操作栏（含活跃角色暂停/继续联动） -->
           <div class="role-actions-bar">
             <span
               class="status-dot"
-              :class="deriveRoleStatusPresentation(role).dotClass"
-              :title="deriveRoleStatusPresentation(role).statusText"
+              :class="status.dotClass"
+              :title="status.statusText"
             />
             <button
               type="button"
@@ -217,7 +300,31 @@ function isRoleSelected(id: number): boolean {
               :disabled="role.isStarted || isBusy(role.id)"
               @click="startSingleRole(role.id)"
             >
-              启 动
+              {{
+                startupSeconds !== null
+                  ? `启动中 (${startupSeconds}s)`
+                  : startupGraceWaiting
+                    ? '等待撤手'
+                    : '启 动'
+              }}
+            </button>
+            <button
+              v-if="canResumeRole(role)"
+              type="button"
+              class="ss-btn-action ss-btn-resume"
+              :disabled="isBusy(role.id)"
+              @click="resumeSingleRole(role.id)"
+            >
+              继 续
+            </button>
+            <button
+              v-else-if="canPauseRole(role, effectiveNowMs)"
+              type="button"
+              class="ss-btn-action ss-btn-pause"
+              :disabled="isBusy(role.id)"
+              @click="pauseSingleRole(role.id)"
+            >
+              暂 停
             </button>
             <button
               type="button"

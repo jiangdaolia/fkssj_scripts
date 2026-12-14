@@ -1,20 +1,30 @@
 """后端真实执行引擎适配器（RealExecutionEngine / WeChatVisionEngine）。
 
-职责边界：
+职责边界（ADR-0005 / ADR-0006 / ADR-0007）：
 1. 显式实现 ExecutionEngine 异步协议并声明全量 CapabilityModuleId 的实现状态
    （默认首批 MVP 10 类已实现子模块为 connected，其余全部显式标为 unimplemented）。
-2. 启动（start）时生成全新唯一 epoch、清空旧代际缓存，按只读排产投影器生成角色排产计划，
-   并严格只向 EngineSink 推送已实现（connected）模块的快照与事件——绝不写入任何 unimplemented
-   模块、绝不混入任何 MockEngine 模拟数据。
-3. 运行态收到期望配置更新（on_config_updated，来自手动保存、回滚或批量 patch）时，
-   即时在原 epoch 内重算排产投影、重评托管时间窗（running / resting）并刷新已实现模块快照。
+2. 将 Full7StagePipeline 与 SafetyRuntime 完整接入后台周期值守调度循环：
+   - 进程内单窗口互斥锁 + 路由层 HTTP 409 Conflict 双重互斥；
+   - 双档自适应轮间冷却（忙碌追赶 4~8 分钟 / 平稳值守 12~20 分钟），冷却与托管休息期零截屏、零抢焦，
+     持久化预计下轮唤醒区间至 real_engine_runtime_state；
+   - 托管时间窗外置 resting，窗首叠加 1~5 分钟随机复工抖动；
+   - 悬浮状态条 ↔ Web 控制台双向 pause / resume（单一真值源，配置热更新不解除 paused）、
+     人工退让自动恢复重开（强制重过干净 HUD 门禁）、以及原子安全熔断与资源释放。
+3. 严格控制单轮 4 个快照检查点（子状态切换 / 阶段 1 完成 / 阶段 5 完成 / 阶段 6 进入冷却），
+   仅向 EngineSink 推送 10 类已实现模块的原生 LogModuleCard 快照（零 layout.metrics、零 unimplemented 键、
+   零假数据、联盟仅含联盟募兵 1 个 section）与每阶段至多 1 条业务聚合事件。
 """
 
 from __future__ import annotations
 
+import asyncio
 import copy
+import math
+import random
+import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
 from backend.engine.capabilities import (
@@ -23,8 +33,47 @@ from backend.engine.capabilities import (
     CapabilityStatus,
     resolve_account_card_capabilities,
 )
-from backend.engine.mock_engine import format_shanghai_datetime, is_within_hosting_window
+from backend.engine.mock_engine import is_within_hosting_window
+from backend.engine.pipeline_types import (
+    FullCycleResult,
+    Stage0Result,
+    Stage0To2Result,
+    Stage1Result,
+    Stage3Result,
+    Stage4Result,
+    Stage5BacktrackResult,
+)
 from backend.engine.protocol import EngineSink
+from backend.engine.real_projection import (
+    CONNECTED_10_CARD_MODULES,
+    REAL_STATUS_LABELS,
+    RealObservationState,
+    build_card_battle_trial,
+    build_card_guild_order,
+    build_card_island_basic,
+    build_card_island_building,
+    build_card_island_cargo,
+    build_card_island_factory,
+    build_card_island_farm,
+    build_card_island_gather,
+    build_card_island_resident,
+    build_card_welfare_daily,
+    build_real_role_card,
+    build_stage0_event,
+    build_stage1_event,
+    build_stage2_event,
+    build_stage3_event,
+    build_stage4_event,
+    build_stage5_event,
+    build_stage6_event,
+    next_hosting_window_open_ms,
+)
+from backend.engine.safety_runtime import (
+    STARTUP_GRACE_OVERLAY_LABEL,
+    EpochDegradationRegistry,
+    SafetyRuntime,
+    SafetyRuntimeConfig,
+)
 from backend.engine.scheduling_projector import (
     DEFAULT_GUILD_ORDER_DAILY_LIMIT,
     DEFAULT_GUILD_ORDER_SLOT_QUANTITY_LIMIT,
@@ -32,10 +81,45 @@ from backend.engine.scheduling_projector import (
     SchedulingProjection,
     project_scheduling_config,
 )
+from backend.engine.stage3_6_pipeline import Full7StagePipeline
+from backend.store.database import EngineWindowConflictError
+from backend.vision.artifacts import RollingJsonlTrajectoryLogger, SanitizedSnapshotStore
+from backend.vision.hud_gate import FaultCode, HudGateConfig
+from backend.vision.ports import OverlayState, PlatformPorts
+
+
+def default_platform_ports_factory() -> PlatformPorts:
+    """按当前运行平台延迟装配真实视觉执行端口（模块导入期零 PyObjC 依赖）。"""
+    from backend.vision.macos.factory import build_macos_platform_ports
+
+    return build_macos_platform_ports()
 
 
 def _default_clock_ms() -> int:
     return int(time.time() * 1000)
+
+
+@dataclass(frozen=True)
+class RealSchedulerConfig:
+    """真实视觉执行引擎周期值守、双档自适应轮间冷却与托管窗首抖动参数配置（ADR-0006）。"""
+
+    busy_cooldown_min_s: float = 240.0  # 4 分钟
+    busy_cooldown_max_s: float = 480.0  # 8 分钟
+    calm_cooldown_min_s: float = 720.0  # 12 分钟
+    calm_cooldown_max_s: float = 1200.0  # 20 分钟
+    window_open_jitter_min_s: float = 60.0  # 1 分钟
+    window_open_jitter_max_s: float = 300.0  # 5 分钟
+    idle_poll_s: float = 0.25
+    # 启动缓冲（秒）：真实时钟默认启动 10 秒、Web 继续 3 秒。虚拟时钟默认 0 秒。
+    startup_delay_s: float | None = None
+    resume_delay_s: float | None = None
+    ship_depart_settle_s: float = 2.0
+    floater_scan_frames: int = 12
+    post_click_settle_s: float = 0.20
+    verify_hud_on_gather_return: bool = True
+    max_restarts_per_cycle: int = 8
+    safety_config: SafetyRuntimeConfig | None = None
+    hud_gate_config: HudGateConfig | None = None
 
 
 @dataclass
@@ -48,6 +132,22 @@ class _RealAccountSession:
     projection_version: int
     run_status: str
     started_at_ms: int
+    account_name: str = ""
+    paused: bool = False
+    stopped: bool = False
+    requires_clean_hud_restart: bool = False
+    startup_ready_at_ms: int | None = None
+    last_startup_countdown_s: int | None = None
+    startup_grace_waiting: bool = False
+    pending_window_open_jitter_until_ms: int | None = None
+    observation: RealObservationState = field(default_factory=RealObservationState)
+    safety: SafetyRuntime | None = None
+    duty_task: asyncio.Task[None] | None = None
+    wake_event: asyncio.Event = field(default_factory=asyncio.Event)
+    cycle_event: asyncio.Event = field(default_factory=asyncio.Event)
+    status_event: asyncio.Event = field(default_factory=asyncio.Event)
+    hud_gate_runs_total: int = 0
+    last_cycle_result: FullCycleResult | None = None
 
 
 @dataclass(frozen=True)
@@ -57,6 +157,9 @@ class RealModuleExecutionContext:
     window_title: str
     pending_redeem_codes: tuple[dict[str, Any], ...]
     projection_summary: Mapping[str, Any]
+    degradation: EpochDegradationRegistry | None = None
+    daily_ledger: Mapping[str, Any] | None = None
+    runtime_state: Mapping[str, Any] | None = None
 
 
 RealModuleHandler = Callable[[RealModuleExecutionContext], dict[str, Any] | None]
@@ -77,212 +180,108 @@ MODULE_ID_TO_PRIMARY_CARD: dict[str, str] = {
 
 
 def _handle_island_basic(ctx: RealModuleExecutionContext) -> dict[str, Any]:
-    session = ctx.session
-    return {
-        "updatedAt": ctx.now_ms,
-        "latest": {
-            "ts": ctx.now_ms,
-            "status": "running" if session.run_status == "running" else "waiting",
-            "title": (
-                "真实执行引擎已就绪"
-                if session.run_status == "running"
-                else "托管休息待命中（真实执行引擎）"
-            ),
-            "desc": f"绑定窗口：{ctx.window_title or '未指定窗口'} · 配置修订 #v{session.config_revision}",
-        },
-        "layout": {
-            "schemaVersion": 2,
-            "metrics": [
-                {"label": "执行引擎", "value": "本机真实视觉引擎"},
-                {"label": "运行状态", "value": "运行中" if session.run_status == "running" else "托管休息"},
-                {"label": "配置修订", "value": f"#v{session.config_revision}"},
-                {"label": "投影版本", "value": f"p{session.projection_version}"},
-            ],
-        },
-    }
+    s = ctx.session
+    return build_card_island_basic(
+        desired_config=s.desired_config,
+        epoch=s.epoch,
+        config_revision=s.config_revision,
+        projection_version=s.projection_version,
+        run_status=s.run_status,
+        now_ms=ctx.now_ms,
+        window_title=ctx.window_title,
+        observation=s.observation,
+        degradation=ctx.degradation,
+        runtime_state=ctx.runtime_state,
+    )
 
 
 def _handle_island_gather(ctx: RealModuleExecutionContext) -> dict[str, Any]:
-    proj = ctx.session.projection
-    return {
-        "updatedAt": ctx.now_ms,
-        "latest": {
-            "ts": ctx.now_ms,
-            "status": "info",
-            "title": "等待实机采集同步",
-            "desc": "已接入基础原料采集与收集器子模块，待实机窗口首帧 OCR 刷新库存。",
-        },
-        "layout": {
-            "schemaVersion": 2,
-            "metrics": [
-                {"label": "库存上限基准", "value": str(proj.native_stock_cap)},
-                {"label": "淡水优先补仓", "value": str(proj.factory.fresh_water.effective_stock)},
-            ],
-        },
-    }
-
-
-def _handle_island_factory(ctx: RealModuleExecutionContext) -> dict[str, Any]:
-    proj = ctx.session.projection
-    active_prio_text = (
-        " > ".join(proj.factory.active_demand_priority)
-        if proj.factory.active_demand_priority
-        else "无激活需求源"
+    return build_card_island_gather(
+        projection=ctx.session.projection,
+        now_ms=ctx.now_ms,
+        observation=ctx.session.observation,
+        degradation=ctx.degradation,
     )
-    return {
-        "updatedAt": ctx.now_ms,
-        "latest": {
-            "ts": ctx.now_ms,
-            "status": "running" if proj.factory.enabled else "waiting",
-            "title": "内部排产投影已加载" if proj.factory.enabled else "工厂排产未开启",
-            "desc": f"生效需求源：{active_prio_text} · 备货上限 {proj.factory.effective_keep_stock}",
-        },
-        "layout": {
-            "schemaVersion": 2,
-            "metrics": [
-                {"label": "生效备货水位", "value": str(proj.factory.effective_keep_stock)},
-                {"label": "选种厂模式", "value": proj.factory.seed_factory.mode},
-                {"label": "兵工厂模式", "value": proj.factory.arsenal_factory.mode},
-                {"label": "收货开关", "value": "开启" if proj.factory.gain_enabled else "关闭"},
-            ],
-            "meta": {"schedulingProjection": ctx.projection_summary["factory"]},
-        },
-    }
-
-
-def _handle_island_farm(ctx: RealModuleExecutionContext) -> dict[str, Any]:
-    proj = ctx.session.projection
-    return {
-        "updatedAt": ctx.now_ms,
-        "latest": {
-            "ts": ctx.now_ms,
-            "status": "running" if proj.farm.enabled else "waiting",
-            "title": f"农田种植模式：{proj.farm.plant_mode}",
-            "desc": (
-                "允许缺种借用选种厂"
-                if proj.farm.use_seed_factory_on_shortage
-                else "不借用选种厂"
-            ),
-        },
-        "layout": {
-            "schemaVersion": 2,
-            "metrics": [
-                {"label": "种植模式", "value": proj.farm.plant_mode},
-                {"label": "自动收割", "value": "开启" if proj.farm.harvest_enabled else "关闭"},
-                {"label": "缺种借选种厂", "value": "开启" if proj.farm.use_seed_factory_on_shortage else "关闭"},
-            ],
-            "meta": {"schedulingProjection": ctx.projection_summary["farm"]},
-        },
-    }
-
-
-def _handle_island_resident(ctx: RealModuleExecutionContext) -> dict[str, Any]:
-    proj = ctx.session.projection
-    return {
-        "updatedAt": ctx.now_ms,
-        "latest": {
-            "ts": ctx.now_ms,
-            "status": "running" if proj.resident.enabled else "waiting",
-            "title": "居民订单已接入" if proj.resident.enabled else "居民订单未开启",
-            "desc": (
-                "仅消耗扣除预留后的自由库存"
-                if proj.resident.skip_production_required_orders
-                else "允许按优先级排产补缺"
-            ),
-        },
-        "layout": {"schemaVersion": 2},
-    }
-
-
-def _handle_island_cargo(ctx: RealModuleExecutionContext) -> dict[str, Any]:
-    proj = ctx.session.projection
-    return {
-        "updatedAt": ctx.now_ms,
-        "latest": {
-            "ts": ctx.now_ms,
-            "status": "running" if proj.trade.enabled else "waiting",
-            "title": "贸易订单已接入" if proj.trade.enabled else "贸易订单未开启",
-            "desc": (
-                f"每日装货上限：{proj.trade.daily_load_limit} 次"
-                if proj.trade.daily_load_limit > 0
-                else "每日装货上限：不限"
-            ),
-        },
-        "layout": {"schemaVersion": 2},
-    }
-
-
-def _handle_guild_order(ctx: RealModuleExecutionContext) -> dict[str, Any]:
-    gr = ctx.session.projection.guild_recruitment
-    return {
-        "updatedAt": ctx.now_ms,
-        "latest": {
-            "ts": ctx.now_ms,
-            "status": "running" if gr.enabled else "waiting",
-            "title": "联盟募兵子模块已接入" if gr.enabled else "联盟募兵未开启",
-            "desc": (
-                f"每日封顶 {gr.effective_daily_limit} 次"
-                + (
-                    f"（默认安全熔断，单槽≤{gr.slot_quantity_limit}）"
-                    if gr.using_default_circuit_breaker
-                    else "（按网页设定）"
-                )
-            ),
-        },
-        "layout": {
-            "schemaVersion": 2,
-            "metrics": [
-                {"label": "每日募兵上限", "value": str(gr.effective_daily_limit)},
-                {"label": "上限来源", "value": "安全熔断兜底" if gr.using_default_circuit_breaker else "网页设定"},
-                {"label": "缺货策略", "value": gr.shortage_action},
-            ],
-            "meta": {"schedulingProjection": ctx.projection_summary["guildRecruitment"]},
-        },
-    }
 
 
 def _handle_island_building(ctx: RealModuleExecutionContext) -> dict[str, Any]:
-    return {
-        "updatedAt": ctx.now_ms,
-        "latest": {
-            "ts": ctx.now_ms,
-            "status": "info",
-            "title": "基地建筑收取与经验气泡已接入",
-            "desc": "建筑建造/升级需求源尚未实现，已自动从排产需求优先级中安全跳过。",
-        },
-        "layout": {"schemaVersion": 2},
-    }
+    return build_card_island_building(
+        now_ms=ctx.now_ms,
+        observation=ctx.session.observation,
+        degradation=ctx.degradation,
+    )
+
+
+def _handle_island_factory(ctx: RealModuleExecutionContext) -> dict[str, Any]:
+    return build_card_island_factory(
+        projection=ctx.session.projection,
+        projection_summary=ctx.projection_summary,
+        now_ms=ctx.now_ms,
+        observation=ctx.session.observation,
+        degradation=ctx.degradation,
+        daily_ledger=ctx.daily_ledger,
+    )
+
+
+def _handle_island_farm(ctx: RealModuleExecutionContext) -> dict[str, Any]:
+    return build_card_island_farm(
+        projection=ctx.session.projection,
+        projection_summary=ctx.projection_summary,
+        now_ms=ctx.now_ms,
+        observation=ctx.session.observation,
+        degradation=ctx.degradation,
+        runtime_state=ctx.runtime_state,
+    )
+
+
+def _handle_island_resident(ctx: RealModuleExecutionContext) -> dict[str, Any]:
+    return build_card_island_resident(
+        projection=ctx.session.projection,
+        now_ms=ctx.now_ms,
+        observation=ctx.session.observation,
+        degradation=ctx.degradation,
+        daily_ledger=ctx.daily_ledger,
+    )
+
+
+def _handle_island_cargo(ctx: RealModuleExecutionContext) -> dict[str, Any]:
+    return build_card_island_cargo(
+        projection=ctx.session.projection,
+        now_ms=ctx.now_ms,
+        observation=ctx.session.observation,
+        degradation=ctx.degradation,
+        daily_ledger=ctx.daily_ledger,
+    )
+
+
+def _handle_guild_order(ctx: RealModuleExecutionContext) -> dict[str, Any]:
+    return build_card_guild_order(
+        projection=ctx.session.projection,
+        projection_summary=ctx.projection_summary,
+        now_ms=ctx.now_ms,
+        observation=ctx.session.observation,
+        degradation=ctx.degradation,
+        daily_ledger=ctx.daily_ledger,
+    )
 
 
 def _handle_battle_trial(ctx: RealModuleExecutionContext) -> dict[str, Any]:
-    return {
-        "updatedAt": ctx.now_ms,
-        "latest": {
-            "ts": ctx.now_ms,
-            "status": "info",
-            "title": "免费经验试炼扫荡子模块已接入",
-            "desc": "仅执行零钻石免费扫荡，严禁触碰付费或广告按钮。",
-        },
-        "layout": {"schemaVersion": 2},
-    }
+    return build_card_battle_trial(
+        now_ms=ctx.now_ms,
+        observation=ctx.session.observation,
+        degradation=ctx.degradation,
+        daily_ledger=ctx.daily_ledger,
+    )
 
 
 def _handle_welfare_daily(ctx: RealModuleExecutionContext) -> dict[str, Any]:
-    return {
-        "updatedAt": ctx.now_ms,
-        "latest": {
-            "ts": ctx.now_ms,
-            "status": "info",
-            "title": "免费奖励与游戏兑换码子模块已接入",
-            "desc": f"当前待实机兑换口令：{len(ctx.pending_redeem_codes)} 条",
-        },
-        "layout": {
-            "schemaVersion": 2,
-            "metrics": [
-                {"label": "待兑换口令", "value": str(len(ctx.pending_redeem_codes))},
-            ],
-        },
-    }
+    return build_card_welfare_daily(
+        now_ms=ctx.now_ms,
+        pending_redeem_codes=ctx.pending_redeem_codes,
+        observation=ctx.session.observation,
+        degradation=ctx.degradation,
+        daily_ledger=ctx.daily_ledger,
+    )
 
 
 def _handle_generic_custom_module(ctx: RealModuleExecutionContext) -> dict[str, Any]:
@@ -294,12 +293,15 @@ def _handle_generic_custom_module(ctx: RealModuleExecutionContext) -> dict[str, 
             "title": "自定义子模块处理器已挂载",
             "desc": "等待实机上报模块详情。",
         },
-        "layout": {"schemaVersion": 2},
+        "layout": {
+            "schemaVersion": 2,
+            "headerStats": [{"label": "状态", "value": "已挂载"}],
+        },
     }
 
 
 def build_default_mvp_module_handlers() -> dict[str, RealModuleHandler]:
-    """返回首批 MVP 10 类已实现子模块处理器注册表。"""
+    """返回首批 MVP 10 类已实现子模块原生快照处理器注册表。"""
     return {
         "island.basic": _handle_island_basic,
         "island.gather": _handle_island_gather,
@@ -315,7 +317,7 @@ def build_default_mvp_module_handlers() -> dict[str, RealModuleHandler]:
 
 
 class RealExecutionEngine:
-    """本机真实视觉执行引擎适配器（从实际挂载的 module_handlers 动态派生能力 + 只读排产投影 + 零 Mock 污染快照）。"""
+    """本机真实视觉执行引擎（Full7StagePipeline + SafetyRuntime + 双档自适应冷却 + 10 模块原生投影）。"""
 
     def __init__(
         self,
@@ -325,13 +327,41 @@ class RealExecutionEngine:
         connected_modules: Iterable[str] | None = None,
         engine_type: str = "wechat_vision",
         clock: Callable[[], int] | None = None,
+        platform_ports: PlatformPorts | None = None,
+        platform_ports_factory: Callable[[], PlatformPorts] | None = None,
+        auto_bind_platform_ports: bool = True,
+        enable_background_loop: bool | None = None,
+        scheduler_config: RealSchedulerConfig | None = None,
+        runtime_artifacts_dir: Path | str | None = None,
+        rng: random.Random | None = None,
         native_stock_cap: int = DEFAULT_NATIVE_STOCK_CAP,
         default_guild_daily_limit: int = DEFAULT_GUILD_ORDER_DAILY_LIMIT,
         default_guild_slot_quantity_limit: int = DEFAULT_GUILD_ORDER_SLOT_QUANTITY_LIMIT,
     ) -> None:
         self._sink = sink
         self._engine_type = str(engine_type or "wechat_vision")
-        self._clock = clock or _default_clock_ms
+        self._explicit_clock = clock
+        self._platform_ports: PlatformPorts | None = platform_ports
+        self._platform_ports_factory: Callable[[], PlatformPorts] = (
+            default_platform_ports_factory
+            if platform_ports_factory is None
+            else platform_ports_factory
+        )
+        self._auto_bind_platform_ports = bool(auto_bind_platform_ports)
+        self._enable_background_loop = (
+            bool(enable_background_loop)
+            if enable_background_loop is not None
+            else True
+        )
+        self._scheduler_config = (
+            RealSchedulerConfig() if scheduler_config is None else scheduler_config
+        )
+        self._runtime_artifacts_dir = (
+            Path(runtime_artifacts_dir)
+            if runtime_artifacts_dir is not None
+            else (self._sink.store.db_path.parent / "runtime-artifacts")
+        )
+        self._rng = random.Random(20261214) if rng is None else rng
         self._native_stock_cap = max(1, int(native_stock_cap))
         self._default_guild_daily_limit = max(1, int(default_guild_daily_limit))
         self._default_guild_slot_quantity_limit = max(1, int(default_guild_slot_quantity_limit))
@@ -351,8 +381,21 @@ class RealExecutionEngine:
         self._refresh_capabilities()
 
         self._sessions: dict[int, _RealAccountSession] = {}
+        self._aux_tasks: set[asyncio.Task[None]] = set()
+        self._window_lock = asyncio.Lock()
+        self._event_loop: asyncio.AbstractEventLoop | None = None
         self._epoch_seq: int = 0
         self._redeem_refresh_count: int = 0
+
+    def _now_ms(self) -> int:
+        if self._explicit_clock is not None:
+            return int(self._explicit_clock())
+        if self._platform_ports is not None:
+            return int(self._platform_ports.clock.now_ms())
+        return _default_clock_ms()
+
+    def _clock(self) -> int:
+        return self._now_ms()
 
     def _refresh_capabilities(self) -> None:
         mounted = set(self._module_handlers.keys())
@@ -365,7 +408,7 @@ class RealExecutionEngine:
                 caps[extra_mod] = "connected"
         self._capabilities = caps
         self._sink.store.upsert_engine_capabilities(
-            self._engine_type, self._capabilities, updated_at=self._clock()
+            self._engine_type, self._capabilities, updated_at=self._now_ms()
         )
 
     def register_module_handler(self, module_id: str, handler: RealModuleHandler) -> None:
@@ -400,9 +443,126 @@ class RealExecutionEngine:
         session = self._sessions.get(account_id)
         return session.projection_version if session is not None else 0
 
+    def get_run_status(self, account_id: int) -> str | None:
+        session = self._sessions.get(account_id)
+        return session.run_status if session is not None else None
+
+    def get_completed_cycles(self, account_id: int) -> int:
+        session = self._sessions.get(account_id)
+        return session.observation.completed_cycles if session is not None else 0
+
+    def get_hud_gate_runs(self, account_id: int) -> int:
+        session = self._sessions.get(account_id)
+        return session.hud_gate_runs_total if session is not None else 0
+
+    def get_safety_runtime(self, account_id: int) -> SafetyRuntime | None:
+        session = self._sessions.get(account_id)
+        return session.safety if session is not None else None
+
     @property
     def redeem_refresh_count(self) -> int:
         return self._redeem_refresh_count
+
+    @property
+    def platform_ports(self) -> PlatformPorts | None:
+        """返回已注入或已延迟装配的平台端口容器（未触发装配时返回 None，零 PyObjC 导入）。"""
+        return self._platform_ports
+
+    def resolve_platform_ports(self) -> PlatformPorts:
+        """延迟装配并缓存六端口 PlatformPorts；显式注入时直接返回注入实例。"""
+        if self._platform_ports is None:
+            self._platform_ports = self._platform_ports_factory()
+        return self._platform_ports
+
+    def notify_clock_advanced(self, account_id: int | None = None) -> None:
+        """虚拟时钟推进后唤醒对应会话的值守等待循环。"""
+        targets = (
+            [self._sessions[account_id]]
+            if (account_id is not None and account_id in self._sessions)
+            else list(self._sessions.values())
+        )
+        for sess in targets:
+            sess.wake_event.set()
+
+    async def wait_for_cycles(
+        self, account_id: int, target_cycles: int, *, timeout_s: float = 5.0
+    ) -> int:
+        """等待指定角色完成至少 target_cycles 轮巡检（供离线端到端后台协程测试使用）。"""
+        deadline = time.monotonic() + max(0.05, float(timeout_s))
+        while time.monotonic() < deadline:
+            session = self._sessions.get(account_id)
+            if session is None:
+                return 0
+            if session.observation.completed_cycles >= target_cycles:
+                return session.observation.completed_cycles
+            session.cycle_event.clear()
+            remaining = max(0.01, deadline - time.monotonic())
+            try:
+                await asyncio.wait_for(session.cycle_event.wait(), timeout=min(0.1, remaining))
+            except asyncio.TimeoutError:
+                continue
+        session = self._sessions.get(account_id)
+        return session.observation.completed_cycles if session is not None else 0
+
+    async def wait_for_status(
+        self, account_id: int, expected_status: str, *, timeout_s: float = 5.0
+    ) -> str | None:
+        """等待指定角色进入目标运行子态（或会话结束）。"""
+        deadline = time.monotonic() + max(0.05, float(timeout_s))
+        while time.monotonic() < deadline:
+            session = self._sessions.get(account_id)
+            if session is None:
+                return None
+            if session.run_status == expected_status:
+                return session.run_status
+            session.status_event.clear()
+            remaining = max(0.01, deadline - time.monotonic())
+            try:
+                await asyncio.wait_for(session.status_event.wait(), timeout=min(0.05, remaining))
+            except asyncio.TimeoutError:
+                continue
+        session = self._sessions.get(account_id)
+        return session.run_status if session is not None else None
+
+    def _sync_overlay_state(
+        self,
+        *,
+        status: str,
+        account_name: str = "",
+        show: bool = True,
+        label_override: str | None = None,
+    ) -> None:
+        ports = self._platform_ports
+        if ports is None:
+            return
+        if not show:
+            ports.overlay_bar.hide()
+            return
+        label = label_override if label_override is not None else REAL_STATUS_LABELS.get(status, status)
+        ports.overlay_bar.show()
+        ports.overlay_bar.update(
+            OverlayState(
+                status=status,
+                label=label,
+                account_name=account_name,
+                paused=(status == "paused"),
+            )
+        )
+
+    def _release_platform_resources(self, *, hide_overlay: bool = True) -> None:
+        ports = self._platform_ports
+        if ports is None:
+            return
+        if ports.window.is_streaming():
+            ports.window.stop_stream()
+        ports.activity_monitor.stop()
+        ports.overlay_bar.set_pause_toggle_callback(None)
+        if hide_overlay:
+            ports.overlay_bar.hide()
+
+    def _track_aux_task(self, task: asyncio.Task[None]) -> None:
+        self._aux_tasks.add(task)
+        task.add_done_callback(self._aux_tasks.discard)
 
     def _next_epoch(self, account_id: int, now_ms: int) -> str:
         self._epoch_seq += 1
@@ -417,6 +577,46 @@ class RealExecutionEngine:
             default_guild_slot_quantity_limit=self._default_guild_slot_quantity_limit,
         )
 
+    @staticmethod
+    def _extract_hosting_time(desired_config: Mapping[str, Any]) -> str:
+        basic = desired_config.get("basic")
+        if isinstance(basic, Mapping):
+            return str(basic.get("hostingTime", "") or "")
+        return ""
+
+    def _compute_resting_wake_window(
+        self, hosting_time: str, now_ms: int
+    ) -> tuple[int | None, int | None, int | None]:
+        open_ms = next_hosting_window_open_ms(hosting_time, now_ms)
+        if open_ms is None:
+            return None, None, None
+        cfg = self._scheduler_config
+        min_s = max(0.0, float(cfg.window_open_jitter_min_s))
+        max_s = max(min_s, float(cfg.window_open_jitter_max_s))
+        jitter_s = self._rng.uniform(min_s, max_s)
+        wake_min = open_ms + int(round(min_s * 1000.0))
+        wake_max = open_ms + int(round(max_s * 1000.0))
+        wake_at = open_ms + int(round(jitter_s * 1000.0))
+        return wake_min, wake_max, wake_at
+
+    def _compute_adaptive_cooldown_window(
+        self, *, is_busy: bool, now_ms: int
+    ) -> tuple[str, int, int, int]:
+        cfg = self._scheduler_config
+        if is_busy:
+            tier = "busy"
+            min_s = max(1.0, float(cfg.busy_cooldown_min_s))
+            max_s = max(min_s, float(cfg.busy_cooldown_max_s))
+        else:
+            tier = "calm"
+            min_s = max(1.0, float(cfg.calm_cooldown_min_s))
+            max_s = max(min_s, float(cfg.calm_cooldown_max_s))
+        chosen_s = self._rng.uniform(min_s, max_s)
+        wake_min = now_ms + int(round(min_s * 1000.0))
+        wake_max = now_ms + int(round(max_s * 1000.0))
+        wake_at = now_ms + int(round(chosen_s * 1000.0))
+        return tier, wake_min, wake_max, wake_at
+
     def _build_connected_modules_snapshot(
         self,
         session: _RealAccountSession,
@@ -424,16 +624,22 @@ class RealExecutionEngine:
         now_ms: int,
         window_title: str,
         pending_redeem_codes: list[dict[str, Any]],
+        daily_ledger: Mapping[str, Any] | None,
+        runtime_state: Mapping[str, Any] | None,
     ) -> dict[str, Any]:
         """仅执行已挂载的 module_handlers 构建活跃（connected / partial）日志卡片载荷，绝不写入任何 unimplemented 模块。"""
         card_caps = resolve_account_card_capabilities(self._engine_type, self._capabilities)
         proj_summary = session.projection.to_summary_dict()
+        degradation = session.safety.degradation if session.safety is not None else None
         ctx = RealModuleExecutionContext(
             session=session,
             now_ms=now_ms,
             window_title=window_title,
             pending_redeem_codes=tuple(pending_redeem_codes),
             projection_summary=proj_summary,
+            degradation=degradation,
+            daily_ledger=daily_ledger,
+            runtime_state=runtime_state,
         )
         modules: dict[str, Any] = {}
 
@@ -455,53 +661,34 @@ class RealExecutionEngine:
 
         return modules
 
-    def _build_role_card(
-        self,
-        account_row: Mapping[str, Any] | None,
-        *,
-        now_ms: int,
-        window_title: str,
-        session: _RealAccountSession,
-    ) -> dict[str, Any]:
-        server_name = str((account_row or {}).get("serverName", "")) or "S1"
-        return {
-            "level": 1,
-            "powerText": "--",
-            "diamondText": "--",
-            "goldText": "--",
-            "guildName": "等待实机同步",
-            "arenaRank": "--",
-            "leagueRankText": "--",
-            "leagueScoreText": "--",
-            "leagueDanText": "--",
-            "cargoRemainingText": "--",
-            "worldBossText": "--",
-            "guildAidTimes": 0,
-            "guildOrderTimes": 0,
-            "season": server_name,
-            "seasonRemainingText": "真实执行引擎待同步",
-            "chipMineText": window_title or "本机真实执行引擎",
-            "updatedAtText": format_shanghai_datetime(now_ms),
-            "configRevision": session.config_revision,
-        }
-
     async def _push_session_snapshot(self, session: _RealAccountSession, *, now_ms: int) -> None:
         acc = self._sink.store.get_account(session.account_id)
         window_title = str((acc or {}).get("engineBinding", {}).get("windowTitle", "") or "")
         pending_codes = self._sink.store.list_pending_active_redeem_codes_for_account(
             session.account_id
         )
+        daily_ledger = self._sink.store.get_real_engine_daily_ledger(
+            session.account_id, now_ms=now_ms
+        )
+        runtime_state = self._sink.store.get_real_engine_runtime_state(session.account_id)
+
         modules = self._build_connected_modules_snapshot(
             session,
             now_ms=now_ms,
             window_title=window_title,
             pending_redeem_codes=pending_codes,
+            daily_ledger=daily_ledger,
+            runtime_state=runtime_state,
         )
-        role_card = self._build_role_card(
-            acc,
+        role_card = build_real_role_card(
+            account_row=acc,
             now_ms=now_ms,
             window_title=window_title,
-            session=session,
+            config_revision=session.config_revision,
+            run_status=session.run_status,
+            observation=session.observation,
+            daily_ledger=daily_ledger,
+            projection=session.projection,
         )
         await self._sink.push_scheduling_projection(
             session.account_id,
@@ -519,80 +706,686 @@ class RealExecutionEngine:
             limited=False,
             stale=False,
             run_status=session.run_status,
+            runtime_metadata={
+                "startupReadyAtMs": session.startup_ready_at_ms,
+                "startupGraceWaiting": bool(session.startup_grace_waiting) and session.run_status == "running",
+                **(session.safety.yield_metadata if session.safety and session.run_status == "yielding" else {}),
+            },
             role_card=role_card,
             role_entities=None,
             modules=modules,
             chat_state={},
             updated_at=now_ms,
         )
+        self._signal_event_threadsafe(session.status_event)
+
+    def _signal_event_threadsafe(self, ev: asyncio.Event) -> None:
+        loop = self._event_loop
+        running: asyncio.AbstractEventLoop | None = None
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if loop is not None and not loop.is_closed() and running is not loop:
+            loop.call_soon_threadsafe(ev.set)
+        else:
+            ev.set()
+
+    async def _emit_aggregated_event(
+        self, session: _RealAccountSession, event: Mapping[str, Any] | None
+    ) -> None:
+        if event is None:
+            return
+        module_name = str(event.get("module") or "登录与连接")
+        if module_name not in CONNECTED_10_CARD_MODULES:
+            module_name = "登录与连接"
+        await self._sink.append_event(
+            session.account_id,
+            epoch=session.epoch,
+            ts=int(event.get("ts") or self._now_ms()),
+            module=module_name,
+            status=str(event.get("status") or "info"),
+            title=str(event.get("title") or ""),
+            desc=str(event.get("desc") or ""),
+            error_reason=str(event.get("errorReason") or ""),
+            wait_reason=str(event.get("waitReason") or ""),
+            meta=dict(event.get("meta") or {}),
+        )
+
+    def _build_safety_runtime(
+        self,
+        *,
+        ports: PlatformPorts,
+        account_id: int,
+        epoch: str,
+        account_name: str,
+    ) -> SafetyRuntime:
+        snapshot_store = SanitizedSnapshotStore(
+            artifacts_root=self._runtime_artifacts_dir,
+            clock=ports.clock,
+        )
+        trajectory_logger = RollingJsonlTrajectoryLogger(
+            artifacts_root=self._runtime_artifacts_dir,
+            clock=ports.clock,
+        )
+
+        async def _on_substate_change(new_status: str) -> None:
+            sess = self._sessions.get(account_id)
+            if sess is None or sess.epoch != epoch:
+                return
+            if sess.run_status == new_status:
+                return
+            now_ms = self._now_ms()
+            sess.run_status = new_status
+            if new_status != "running":
+                sess.startup_grace_waiting = False
+            yield_metadata = safety.yield_metadata if new_status == "yielding" else {}
+            if new_status == "paused":
+                sess.paused = True
+                self._set_startup_buffer(sess, now_ms=now_ms)
+                sess.requires_clean_hud_restart = True
+            elif new_status == "yielding":
+                sess.requires_clean_hud_restart = True
+            self._sync_overlay_state(
+                status=new_status,
+                account_name=sess.account_name,
+                show=True,
+            )
+            await self._push_session_snapshot(sess, now_ms=now_ms)
+            if new_status == "yielding":
+                await self._sink.append_event(
+                    account_id,
+                    epoch=epoch,
+                    ts=now_ms,
+                    module="登录与连接",
+                    status="waiting",
+                    title=f"进入人工退让 · {yield_metadata['yieldReason']}",
+                    desc=f"{yield_metadata['yieldReason']}，已停止游戏操作并静默等待。",
+                    wait_reason=yield_metadata["yieldReason"],
+                    meta=yield_metadata,
+                )
+
+        def _stop_cycle_check() -> bool:
+            sess = self._sessions.get(account_id)
+            if sess is None or sess.epoch != epoch:
+                return True
+            if sess.paused:
+                return False
+            hosting_time = self._extract_hosting_time(sess.desired_config)
+            return not is_within_hosting_window(hosting_time, self._now_ms())
+
+        async def _pending_buffer() -> bool:
+            sess = self._sessions.get(account_id)
+            return bool(sess is not None and sess.epoch == epoch and await self._startup_buffer_pending(sess))
+
+        async def _on_startup_grace_change(waiting: bool) -> None:
+            sess = self._sessions.get(account_id)
+            if sess is None or sess.epoch != epoch or sess.stopped:
+                return
+            flag = bool(waiting)
+            if sess.startup_grace_waiting == flag:
+                return
+            now_ms = self._now_ms()
+            sess.startup_grace_waiting = flag
+            if flag:
+                if sess.paused or safety.is_paused or sess.run_status != "running":
+                    sess.startup_grace_waiting = False
+                    return
+                self._sync_overlay_state(
+                    status="running",
+                    account_name=sess.account_name,
+                    show=True,
+                    label_override=STARTUP_GRACE_OVERLAY_LABEL,
+                )
+                await self._push_session_snapshot(sess, now_ms=now_ms)
+                return
+            if not sess.paused and not safety.is_paused and sess.run_status == "running":
+                self._sync_overlay_state(
+                    status="running",
+                    account_name=sess.account_name,
+                    show=True,
+                )
+                await self._push_session_snapshot(sess, now_ms=now_ms)
+
+        safety = SafetyRuntime(
+            ports=ports,
+            account_id=account_id,
+            epoch=epoch,
+            account_name=account_name,
+            sink=self._sink,
+            snapshot_store=snapshot_store,
+            trajectory_logger=trajectory_logger,
+            hud_gate_config=self._scheduler_config.hud_gate_config,
+            config=self._scheduler_config.safety_config,
+            rng=self._rng,
+            on_substate_change=_on_substate_change,
+            on_startup_grace_change=_on_startup_grace_change,
+            stop_cycle_check=_stop_cycle_check,
+            startup_buffer_pending=_pending_buffer,
+        )
+        # 悬浮条双向暂停回调由 RealExecutionEngine 统一承接，确保 Web 与悬浮条单一真值源
+        ports.overlay_bar.set_pause_toggle_callback(
+            lambda paused: self._handle_overlay_pause_toggle(account_id, epoch, paused)
+        )
+        return safety
+
+    def _buffer_delay(self, configured: float | None, default_s: float) -> float:
+        if configured is not None:
+            return max(0.0, configured)
+        ports = self._platform_ports
+        return default_s if ports is not None and not getattr(ports.clock, "is_virtual", False) else 0.0
 
     @staticmethod
-    def _extract_hosting_time(desired_config: Mapping[str, Any]) -> str:
-        basic = desired_config.get("basic")
-        if isinstance(basic, Mapping):
-            return str(basic.get("hostingTime", "") or "")
-        return ""
+    def _set_startup_buffer(session: _RealAccountSession, *, now_ms: int, delay_s: float = 0.0) -> None:
+        session.startup_ready_at_ms = now_ms + round(delay_s * 1000) if delay_s > 0 else None
+        session.last_startup_countdown_s = math.ceil(delay_s) if delay_s > 0 else None
+        session.startup_grace_waiting = False
+
+    async def _startup_buffer_pending(self, session: _RealAccountSession) -> bool:
+        deadline = session.startup_ready_at_ms
+        if deadline is None:
+            return False
+        now_ms = self._now_ms()
+        if now_ms < deadline:
+            remaining_s = math.ceil((deadline - now_ms) / 1000)
+            if remaining_s != session.last_startup_countdown_s:
+                session.last_startup_countdown_s = remaining_s
+                self._sync_overlay_state(
+                    status="running", account_name=session.account_name, show=True,
+                    label_override=f"启动缓冲 {remaining_s}s 后托管",
+                )
+            return True
+
+        self._set_startup_buffer(session, now_ms=now_ms)
+        self._sync_overlay_state(status="running", account_name=session.account_name, show=True)
+        await self._push_session_snapshot(session, now_ms=now_ms)
+        return False
+
+    def _prepare_resume_transition(
+        self,
+        session: _RealAccountSession,
+        *,
+        source: str,
+        now_ms: int,
+    ) -> tuple[str, tuple[int, int, int] | None]:
+        """公共恢复状态迁移辅助（供 Web /resume 与悬浮条继续按钮共用），窗外恢复时同步计算 resting 抖动唤醒区间。"""
+        hosting_time = self._extract_hosting_time(session.desired_config)
+        in_window = is_within_hosting_window(hosting_time, now_ms)
+        next_status = "running" if in_window else "resting"
+        session.paused = False
+        session.run_status = next_status
+        session.requires_clean_hud_restart = True
+        session.observation.next_wake_at = None
+
+        resting_window: tuple[int, int, int] | None = None
+        if not in_window:
+            wake_min, wake_max, wake_at = self._compute_resting_wake_window(
+                hosting_time, now_ms
+            )
+            resting_window = (wake_min, wake_max, wake_at)
+            session.pending_window_open_jitter_until_ms = wake_at
+            session.observation.set_wake_window(
+                cooldown_tier="resting",
+                next_wake_min_at=wake_min,
+                next_wake_max_at=wake_max,
+                next_wake_at=wake_at,
+            )
+        else:
+            session.pending_window_open_jitter_until_ms = None
+
+        delay_s = self._buffer_delay(self._scheduler_config.resume_delay_s, 3.0) if (
+            in_window and source == "web"
+        ) else 0.0
+        self._set_startup_buffer(session, now_ms=now_ms, delay_s=delay_s)
+        if session.safety is not None:
+            session.safety.request_resume(source="overlay_bar" if source == "overlay" else source)
+            session.safety.run_status = next_status
+            if not in_window:
+                session.safety.cancel_user_takeover()
+        self._sync_overlay_state(
+            status=next_status,
+            account_name=session.account_name,
+            show=True,
+            label_override=(
+                f"启动缓冲 {session.last_startup_countdown_s}s 后托管" if delay_s > 0 else None
+            ),
+        )
+        return next_status, resting_window
+
+    async def _persist_resume_effects(
+        self,
+        session: _RealAccountSession,
+        *,
+        source: str,
+        now_ms: int,
+        next_status: str,
+        resting_window: tuple[int, int, int] | None,
+    ) -> None:
+        if resting_window is not None:
+            wake_min, wake_max, wake_at = resting_window
+            await self._sink.update_runtime_state(
+                session.account_id,
+                now_ms=now_ms,
+                last_cooldown_tier="resting",
+                next_wake_min_at=wake_min,
+                next_wake_max_at=wake_max,
+                next_wake_at=wake_at,
+            )
+        await self._push_session_snapshot(session, now_ms=now_ms)
+        suffix = "（悬浮状态条）" if source == "overlay" else ""
+        await self._sink.append_event(
+            session.account_id,
+            epoch=session.epoch,
+            ts=now_ms,
+            module="登录与连接",
+            status="info" if next_status == "running" else "waiting",
+            title=(
+                f"真实执行引擎已恢复运行{suffix}"
+                if next_status == "running"
+                else "已解除手动暂停（当前位于托管休息时间窗）"
+            ),
+            desc=(
+                f"已{'通过桌面悬浮状态条' if source == 'overlay' else ''}解除手动暂停，下一轮巡检将强制重过基地干净 HUD 门禁重新起步。"
+                if next_status == "running"
+                else "已解除手动暂停，因当前处于托管时间窗之外自动进入托管休息待命。"
+            ),
+            wait_reason="" if next_status == "running" else "位于托管时间窗之外",
+            meta={"source": source},
+        )
+
+    def _handle_overlay_pause_toggle(
+        self, account_id: int, epoch: str, paused: bool
+    ) -> None:
+        """承接桌面无焦点悬浮条「暂停 / 继续」回调：跨线程触发时通过 call_soon_threadsafe 安全投递至 asyncio 主循环。"""
+        loop = self._event_loop
+        running_loop: asyncio.AbstractEventLoop | None = None
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+
+        if loop is not None and not loop.is_closed() and running_loop is not loop:
+            loop.call_soon_threadsafe(
+                self._apply_overlay_pause_toggle_on_loop,
+                account_id,
+                epoch,
+                paused,
+            )
+            return
+
+        self._apply_overlay_pause_toggle_on_loop(account_id, epoch, paused)
+
+    def _apply_overlay_pause_toggle_on_loop(
+        self, account_id: int, epoch: str, paused: bool
+    ) -> None:
+        session = self._sessions.get(account_id)
+        if session is None or session.epoch != epoch:
+            return
+        if paused:
+            if session.paused and session.run_status == "paused":
+                return
+            session.paused = True
+            session.run_status = "paused"
+            self._set_startup_buffer(session, now_ms=self._now_ms())
+            session.requires_clean_hud_restart = True
+            if session.safety is not None:
+                session.safety.request_pause(source="overlay")
+            else:
+                self._sync_overlay_state(
+                    status="paused", account_name=session.account_name, show=True
+                )
+            session.wake_event.set()
+            session.status_event.set()
+            self._schedule_overlay_sync(
+                account_id,
+                epoch,
+                paused=True,
+                next_status="paused",
+                resting_window=None,
+            )
+        else:
+            if not session.paused and session.run_status != "paused":
+                return
+            now_ms = self._now_ms()
+            next_status, resting_window = self._prepare_resume_transition(
+                session,
+                source="overlay",
+                now_ms=now_ms,
+            )
+            session.wake_event.set()
+            session.status_event.set()
+            self._schedule_overlay_sync(
+                account_id,
+                epoch,
+                paused=False,
+                next_status=next_status,
+                resting_window=resting_window,
+            )
+
+    def _schedule_overlay_sync(
+        self,
+        account_id: int,
+        epoch: str,
+        *,
+        paused: bool,
+        next_status: str,
+        resting_window: tuple[int, int, int] | None,
+    ) -> None:
+        async def _sync() -> None:
+            session = self._sessions.get(account_id)
+            if session is None or session.epoch != epoch:
+                return
+            now_ms = self._now_ms()
+            if paused:
+                await self._push_session_snapshot(session, now_ms=now_ms)
+                await self._sink.append_event(
+                    account_id,
+                    epoch=epoch,
+                    ts=now_ms,
+                    module="登录与连接",
+                    status="waiting",
+                    title="真实执行引擎已手动暂停（悬浮状态条）",
+                    desc="已由桌面无焦点悬浮状态条触发手动暂停，停止游戏操作并释放焦点。",
+                    wait_reason="悬浮状态条主动触发手动暂停",
+                    meta={"source": "overlay"},
+                )
+            else:
+                await self._persist_resume_effects(
+                    session,
+                    source="overlay",
+                    now_ms=now_ms,
+                    next_status=next_status,
+                    resting_window=resting_window,
+                )
+
+        loop = self._event_loop
+        if loop is None or loop.is_closed():
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+        task = loop.create_task(_sync(), name=f"real-overlay-sync-{account_id}")
+        self._track_aux_task(task)
+
+    async def _cleanup_after_circuit_breaker(self, account_id: int) -> None:
+        session = self._sessions.pop(account_id, None)
+        if session is not None:
+            session.status_event.set()
+            session.cycle_event.set()
+            if not self._sessions:
+                self._release_platform_resources(hide_overlay=False)
+
+    # ------------------------------------------------------------------
+    # ExecutionEngine Lifecycle Protocol
+    # ------------------------------------------------------------------
 
     async def start(
         self, account_id: int, desired_config: dict[str, Any], config_revision: int
     ) -> None:
-        now_ms = self._clock()
-        cfg_copy = copy.deepcopy(desired_config)
-        epoch = self._next_epoch(account_id, now_ms)
-        await self._sink.activate_epoch(account_id, epoch)
-        projection = self._project_for_config(cfg_copy)
-        run_status = (
-            "running"
-            if is_within_hosting_window(self._extract_hosting_time(cfg_copy), now_ms)
-            else "resting"
-        )
+        self._event_loop = asyncio.get_running_loop()
+        async with self._window_lock:
+            for other_id in list(self._sessions.keys()):
+                if other_id == account_id:
+                    continue
+                other_acc = self._sink.store.get_account(other_id)
+                if other_acc is None or not other_acc.get("isStarted"):
+                    old_sess = self._sessions.pop(other_id, None)
+                    if old_sess is not None and old_sess.duty_task is not None:
+                        old_sess.duty_task.cancel()
+                    continue
+                other_name = str(other_acc.get("nickname") or f"角色#{other_id}")
+                other_status = str(other_acc.get("runStatus") or self._sessions[other_id].run_status)
+                raise EngineWindowConflictError(
+                    f"单机单微信窗口互斥：进程内真实视觉引擎当前已被角色「{other_name}」(#{other_id}，状态：{other_status})占用。",
+                    conflicting_account_id=other_id,
+                    conflicting_nickname=other_name,
+                    conflicting_status=other_status,
+                )
 
-        session = _RealAccountSession(
-            account_id=account_id,
-            epoch=epoch,
-            config_revision=int(config_revision),
-            desired_config=cfg_copy,
-            projection=projection,
-            projection_version=1,
-            run_status=run_status,
-            started_at_ms=now_ms,
-        )
-        self._sessions[account_id] = session
-        await self._push_session_snapshot(session, now_ms=now_ms)
+            # 若同账号重复启动，先清理旧后台任务
+            prev_same = self._sessions.pop(account_id, None)
+            if prev_same is not None and prev_same.duty_task is not None:
+                prev_same.duty_task.cancel()
+                await asyncio.gather(prev_same.duty_task, return_exceptions=True)
 
-        active_sources = list(projection.factory.active_demand_priority)
-        await self._sink.append_event(
-            account_id,
-            epoch=epoch,
-            ts=now_ms,
-            module="登录与连接",
-            status="success" if run_status == "running" else "waiting",
-            title="真实执行引擎已启动并生成排产投影",
-            desc=(
-                f"分配新代际 {epoch} · 配置修订 #v{config_revision} · "
-                f"生效需求源：{', '.join(active_sources) if active_sources else '无'}"
-            ),
-            meta={
-                "epoch": epoch,
-                "configRevision": int(config_revision),
-                "activeDemandPriority": active_sources,
-            },
-        )
+            now_ms = self._now_ms()
+            cfg_copy = copy.deepcopy(desired_config)
+            epoch = self._next_epoch(account_id, now_ms)
+            await self._sink.activate_epoch(account_id, epoch)
+
+            if self._platform_ports is None and self._auto_bind_platform_ports:
+                from backend.vision.macos.runtime import (
+                    MacOSPermissionError,
+                    MacOSPlatformError,
+                )
+
+                try:
+                    self.resolve_platform_ports()
+                except (MacOSPermissionError, MacOSPlatformError) as exc:
+                    is_perm = isinstance(exc, MacOSPermissionError)
+                    await self._sink.trip_circuit_breaker(
+                        account_id,
+                        epoch=epoch,
+                        reason=str(exc),
+                        fault_code="PERMISSION_DENIED" if is_perm else "PLATFORM_UNAVAILABLE",
+                        stage="preflight",
+                        module="登录与连接",
+                        title="缺少 macOS 权限，已安全停机" if is_perm else "macOS 视觉适配层不可用，已安全停机",
+                        ts=now_ms,
+                    )
+                    return
+
+            projection = self._project_for_config(cfg_copy)
+            hosting_time = self._extract_hosting_time(cfg_copy)
+            in_window = is_within_hosting_window(hosting_time, now_ms)
+            run_status = "running" if in_window else "resting"
+
+            acc_row = self._sink.store.get_account(account_id)
+            account_name = str((acc_row or {}).get("nickname") or "")
+
+            session = _RealAccountSession(
+                account_id=account_id,
+                epoch=epoch,
+                config_revision=int(config_revision),
+                desired_config=cfg_copy,
+                projection=projection,
+                projection_version=1,
+                run_status=run_status,
+                started_at_ms=now_ms,
+                account_name=account_name,
+            )
+
+            if not in_window:
+                wake_min, wake_max, wake_at = self._compute_resting_wake_window(
+                    hosting_time, now_ms
+                )
+                session.pending_window_open_jitter_until_ms = wake_at
+                session.observation.set_wake_window(
+                    cooldown_tier="resting",
+                    next_wake_min_at=wake_min,
+                    next_wake_max_at=wake_max,
+                    next_wake_at=wake_at,
+                )
+                await self._sink.update_runtime_state(
+                    account_id,
+                    now_ms=now_ms,
+                    last_cooldown_tier="resting",
+                    next_wake_min_at=wake_min,
+                    next_wake_max_at=wake_max,
+                    next_wake_at=wake_at,
+                )
+
+            if self._platform_ports is not None:
+                ports = self._platform_ports
+                if (
+                    self._event_loop is not None
+                    and threading.current_thread() is threading.main_thread()
+                    and hasattr(ports.overlay_bar, "set_main_thread_dispatcher")
+                ):
+                    ports.overlay_bar.set_main_thread_dispatcher(
+                        self._event_loop.call_soon_threadsafe
+                    )
+                ports.activity_monitor.reset_emergency_stop()
+                session.safety = self._build_safety_runtime(
+                    ports=ports,
+                    account_id=account_id,
+                    epoch=epoch,
+                    account_name=account_name,
+                )
+                session.safety.run_status = run_status
+                if in_window:
+                    session.safety.request_user_takeover()
+                ports.activity_monitor.start()
+                geom = ports.window.locate_window()
+                if geom is not None:
+                    ports.overlay_bar.attach_to_window(geom)
+
+            effective_startup_delay_s = self._buffer_delay(self._scheduler_config.startup_delay_s, 10.0)
+            if in_window:
+                self._set_startup_buffer(session, now_ms=self._now_ms(), delay_s=effective_startup_delay_s)
+
+            self._sessions[account_id] = session
+            startup_label = (
+                f"启动缓冲 {session.last_startup_countdown_s}s 后托管"
+                if session.startup_ready_at_ms is not None
+                else None
+            )
+            self._sync_overlay_state(
+                status=run_status,
+                account_name=account_name,
+                show=True,
+                label_override=startup_label,
+            )
+            # 检查点 1：初始子态快照推送
+            await self._push_session_snapshot(session, now_ms=now_ms)
+
+            active_sources = list(projection.factory.active_demand_priority)
+            delay_suffix = (
+                f" · 将在 {int(round(effective_startup_delay_s))} 秒缓冲后开始托管"
+                if session.startup_ready_at_ms is not None
+                else ""
+            )
+            await self._sink.append_event(
+                account_id,
+                epoch=epoch,
+                ts=now_ms,
+                module="登录与连接",
+                status="success" if run_status == "running" else "waiting",
+                title="真实执行引擎已启动并生成排产投影",
+                desc=(
+                    f"分配新代际 {epoch} · 配置修订 #v{config_revision} · "
+                    f"生效需求源：{', '.join(active_sources) if active_sources else '无'}"
+                    f"{delay_suffix}"
+                ),
+                meta={
+                    "epoch": epoch,
+                    "configRevision": int(config_revision),
+                    "activeDemandPriority": active_sources,
+                    "startupDelaySeconds": effective_startup_delay_s,
+                },
+            )
+
+            if self._enable_background_loop and self._platform_ports is not None:
+                session.duty_task = asyncio.create_task(
+                    self._duty_loop(account_id, epoch),
+                    name=f"real-engine-duty-{account_id}",
+                )
 
     async def stop(self, account_id: int) -> None:
-        session = self._sessions.pop(account_id, None)
-        now_ms = self._clock()
-        await self._sink.clear_scheduling_projection(account_id)
-        await self._sink.freeze_snapshot(account_id)
-        if session is not None:
+        async with self._window_lock:
+            session = self._sessions.pop(account_id, None)
+            if session is not None:
+                session.stopped = True
+                session.startup_grace_waiting = False
+                if session.safety is not None:
+                    session.safety.request_stop()
+                session.wake_event.set()
+                session.status_event.set()
+                session.cycle_event.set()
+                if session.duty_task is not None and not session.duty_task.done():
+                    try:
+                        await asyncio.wait_for(asyncio.shield(session.duty_task), timeout=1.0)
+                    except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
+                        session.duty_task.cancel()
+                        await asyncio.gather(session.duty_task, return_exceptions=True)
+
+            if self._aux_tasks:
+                pending_aux = list(self._aux_tasks)
+                await asyncio.gather(*pending_aux, return_exceptions=True)
+
+            now_ms = self._now_ms()
+            if session is not None and not self._sessions:
+                self._release_platform_resources(hide_overlay=True)
+            await self._sink.clear_scheduling_projection(account_id)
+            await self._sink.freeze_snapshot(account_id)
+            if session is not None:
+                await self._sink.append_event(
+                    account_id,
+                    epoch=session.epoch,
+                    ts=now_ms,
+                    module="登录与连接",
+                    status="info",
+                    title="真实执行引擎已停止托管",
+                    desc="已冻结最后一份已实现模块运行快照并释放截帧流、键鼠监听与悬浮状态条。",
+                )
+
+    async def shutdown(self) -> None:
+        """应用关闭时清理全部活跃真实引擎会话与后台值守协程。"""
+        for account_id in list(self._sessions.keys()):
+            await self.stop(account_id)
+
+    async def pause(self, account_id: int) -> None:
+        async with self._window_lock:
+            session = self._sessions.get(account_id)
+            if session is None or (session.paused and session.run_status == "paused"):
+                return
+            now_ms = self._now_ms()
+            session.paused = True
+            session.run_status = "paused"
+            self._set_startup_buffer(session, now_ms=now_ms)
+            session.requires_clean_hud_restart = True
+            if session.safety is not None:
+                session.safety.request_pause(source="web")
+            elif self._platform_ports is not None and self._platform_ports.window.is_streaming():
+                self._platform_ports.window.stop_stream()
+            self._sync_overlay_state(
+                status="paused",
+                account_name=session.account_name,
+                show=True,
+            )
+            session.wake_event.set()
+            await self._push_session_snapshot(session, now_ms=now_ms)
             await self._sink.append_event(
                 account_id,
                 epoch=session.epoch,
                 ts=now_ms,
                 module="登录与连接",
-                status="info",
-                title="真实执行引擎已停止托管",
-                desc="已冻结最后一份已实现模块运行快照并清理活动排产会话。",
+                status="waiting",
+                title="真实执行引擎已手动暂停",
+                desc="已立即停止游戏操作并释放窗口焦点，保留当前会话上下文，等待手动继续。",
+                wait_reason="玩家主动触发手动暂停",
+                meta={"source": "web"},
+            )
+
+    async def resume(self, account_id: int) -> None:
+        self._event_loop = asyncio.get_running_loop()
+        async with self._window_lock:
+            session = self._sessions.get(account_id)
+            if session is None or (not session.paused and session.run_status != "paused"):
+                return
+            now_ms = self._now_ms()
+            next_status, resting_window = self._prepare_resume_transition(
+                session,
+                source="web",
+                now_ms=now_ms,
+            )
+            session.wake_event.set()
+            await self._persist_resume_effects(
+                session,
+                source="web",
+                now_ms=now_ms,
+                next_status=next_status,
+                resting_window=resting_window,
             )
 
     async def on_config_updated(
@@ -602,20 +1395,70 @@ class RealExecutionEngine:
         if session is None:
             return None
 
-        now_ms = self._clock()
+        now_ms = self._now_ms()
         cfg_copy = copy.deepcopy(desired_config)
         session.desired_config = cfg_copy
         session.config_revision = int(config_revision)
         session.projection = self._project_for_config(cfg_copy)
         session.projection_version += 1
-        session.run_status = (
-            "running"
-            if is_within_hosting_window(self._extract_hosting_time(cfg_copy), now_ms)
-            else "resting"
-        )
 
+        hosting_time = self._extract_hosting_time(cfg_copy)
+        in_window = is_within_hosting_window(hosting_time, now_ms)
+
+        # 严格守则：配置热更新绝不自动解除手动暂停 paused
+        if not session.paused and session.run_status != "paused":
+            if not in_window:
+                self._set_startup_buffer(session, now_ms=now_ms)
+                if self._platform_ports is not None and self._platform_ports.window.is_streaming():
+                    self._platform_ports.window.stop_stream()
+                session.run_status = "resting"
+                if session.safety is not None:
+                    session.safety.run_status = "resting"
+                    session.safety.cancel_user_takeover()
+                wake_min, wake_max, wake_at = self._compute_resting_wake_window(
+                    hosting_time, now_ms
+                )
+                session.pending_window_open_jitter_until_ms = wake_at
+                session.observation.set_wake_window(
+                    cooldown_tier="resting",
+                    next_wake_min_at=wake_min,
+                    next_wake_max_at=wake_max,
+                    next_wake_at=wake_at,
+                )
+                await self._sink.update_runtime_state(
+                    account_id,
+                    now_ms=now_ms,
+                    last_cooldown_tier="resting",
+                    next_wake_min_at=wake_min,
+                    next_wake_max_at=wake_max,
+                    next_wake_at=wake_at,
+                )
+            elif session.run_status == "resting":
+                session.run_status = "running"
+                session.pending_window_open_jitter_until_ms = None
+                session.observation.set_wake_window(
+                    cooldown_tier="",
+                    next_wake_min_at=None,
+                    next_wake_max_at=None,
+                    next_wake_at=None,
+                )
+                if session.safety is not None:
+                    session.safety.run_status = "running"
+            self._sync_overlay_state(
+                status=session.run_status,
+                account_name=session.account_name,
+                show=True,
+                label_override=(
+                    STARTUP_GRACE_OVERLAY_LABEL
+                    if session.run_status == "running" and session.startup_grace_waiting
+                    else None
+                ),
+            )
+
+        session.wake_event.set()
         await self._push_session_snapshot(session, now_ms=now_ms)
         active_sources = list(session.projection.factory.active_demand_priority)
+        status_label = REAL_STATUS_LABELS.get(session.run_status, "运行中")
         await self._sink.append_event(
             account_id,
             epoch=session.epoch,
@@ -625,7 +1468,7 @@ class RealExecutionEngine:
             title=f"配置热更新已重算排产投影 (#v{config_revision})",
             desc=(
                 f"生效需求源：{', '.join(active_sources) if active_sources else '无'} · "
-                f"当前状态：{'运行中' if session.run_status == 'running' else '托管休息'}"
+                f"当前状态：{status_label}"
             ),
             meta={
                 "configRevision": int(config_revision),
@@ -636,9 +1479,331 @@ class RealExecutionEngine:
 
     async def on_redeem_codes_updated(self) -> None:
         self._redeem_refresh_count += 1
-        now_ms = self._clock()
+        now_ms = self._now_ms()
         for session in list(self._sessions.values()):
             await self._push_session_snapshot(session, now_ms=now_ms)
+
+    # ------------------------------------------------------------------
+    # Periodic Duty Scheduler (7-Stage Pipeline + Adaptive Cooldown + Resting)
+    # ------------------------------------------------------------------
+
+    async def _enter_resting_if_needed(
+        self, session: _RealAccountSession, *, hosting_time: str, now_ms: int
+    ) -> None:
+        ports = self._platform_ports
+        if ports is not None and ports.window.is_streaming():
+            ports.window.stop_stream()
+
+        need_transition = (
+            session.run_status != "resting"
+            or session.observation.last_cooldown_tier != "resting"
+            or session.observation.next_wake_at is None
+        )
+        if not need_transition:
+            return
+
+        self._set_startup_buffer(session, now_ms=now_ms)
+        was_resting = session.run_status == "resting"
+        wake_min, wake_max, wake_at = self._compute_resting_wake_window(hosting_time, now_ms)
+        session.pending_window_open_jitter_until_ms = wake_at
+        session.observation.set_wake_window(
+            cooldown_tier="resting",
+            next_wake_min_at=wake_min,
+            next_wake_max_at=wake_max,
+            next_wake_at=wake_at,
+        )
+        await self._sink.update_runtime_state(
+            session.account_id,
+            now_ms=now_ms,
+            last_cooldown_tier="resting",
+            next_wake_min_at=wake_min,
+            next_wake_max_at=wake_max,
+            next_wake_at=wake_at,
+        )
+        session.run_status = "resting"
+        if session.safety is not None:
+            session.safety.run_status = "resting"
+            session.safety.cancel_user_takeover()
+        self._sync_overlay_state(
+            status="resting", account_name=session.account_name, show=True
+        )
+        if not was_resting:
+            await self._push_session_snapshot(session, now_ms=now_ms)
+            await self._sink.append_event(
+                session.account_id,
+                epoch=session.epoch,
+                ts=now_ms,
+                module="登录与连接",
+                status="waiting",
+                title="进入托管休息时间窗（零截屏 · 零抢焦）",
+                desc="当前时刻位于托管时间窗外，已停止截帧流并静默等待下次窗首复工。",
+                wait_reason="位于托管时间窗之外",
+                meta={"stage": "resting", "nextWakeAt": wake_at},
+            )
+
+    async def step_duty_cycle(self, account_id: int) -> str:
+        """执行单步周期值守状态机推进（供后台协程与离线确定性回归测试共用）。
+
+        返回值：
+        - "cycled"          — 完成一轮完整 7 阶段巡检并切入轮间冷却/托管休息
+        - "cooling_wait"    — 仍在轮间冷却窗口内（零截屏、零抢焦）
+        - "resting_wait"    — 仍在托管休息或窗首 1~5 分钟随机抖动等待内（零截屏、零抢焦）
+        - "paused_wait"     — 处于手动暂停态（零截屏、零抢焦）
+        - "circuit_breaker" — 触发安全熔断保护性停机并释放窗口锁
+        - "stopped"         — 会话已停止或失效
+        - "no_ports"        — 未注入 PlatformPorts
+        """
+        session = self._sessions.get(account_id)
+        if session is None or session.stopped:
+            return "stopped"
+        ports = self._platform_ports
+        if ports is None:
+            return "no_ports"
+        if session.safety is None:
+            session.safety = self._build_safety_runtime(
+                ports=ports,
+                account_id=account_id,
+                epoch=session.epoch,
+                account_name=session.account_name,
+            )
+            session.safety.run_status = session.run_status
+
+        # 1. 全局急停最高优先级（即使在冷却或休息期立即响应）
+        if ports.activity_monitor.is_emergency_stopped():
+            await session.safety.trigger_circuit_breaker(
+                fault_code=FaultCode.EMERGENCY_STOP,
+                reason="检测到全局急停热键（Ctrl+Shift+Q），已保护性停机",
+                stage="scheduler",
+                title="已触发全局急停，保护性停机",
+            )
+            await self._cleanup_after_circuit_breaker(account_id)
+            return "circuit_breaker"
+        ev_poll = ports.activity_monitor.poll_interrupt()
+        if ev_poll is not None and ev_poll.kind == "emergency_stop":
+            await session.safety.trigger_circuit_breaker(
+                fault_code=FaultCode.EMERGENCY_STOP,
+                reason="检测到全局急停热键（Ctrl+Shift+Q），已保护性停机",
+                stage="scheduler",
+                title="已触发全局急停，保护性停机",
+            )
+            await self._cleanup_after_circuit_breaker(account_id)
+            return "circuit_breaker"
+
+        # 2. 手动暂停：零截屏、零抢焦，不随冷却或空闲自动恢复
+        if session.paused or session.safety.is_paused:
+            if ports.window.is_streaming():
+                ports.window.stop_stream()
+            if session.run_status != "paused":
+                session.paused = True
+                session.run_status = "paused"
+                session.safety.run_status = "paused"
+                self._sync_overlay_state(
+                    status="paused", account_name=session.account_name, show=True
+                )
+                await self._push_session_snapshot(session, now_ms=self._now_ms())
+            return "paused_wait"
+
+        # 3. 托管时间窗与窗首 1~5 分钟随机复工抖动门控（窗外与抖动期零截屏、零抢焦）
+        now_ms = self._now_ms()
+        hosting_time = self._extract_hosting_time(session.desired_config)
+        in_window = is_within_hosting_window(hosting_time, now_ms)
+        if not in_window:
+            await self._enter_resting_if_needed(
+                session, hosting_time=hosting_time, now_ms=now_ms
+            )
+            return "resting_wait"
+
+        if await self._startup_buffer_pending(session):
+            return "startup_wait"
+
+        if session.run_status == "resting":
+            jitter_until = session.pending_window_open_jitter_until_ms
+            if jitter_until is not None and now_ms < jitter_until:
+                if ports.window.is_streaming():
+                    ports.window.stop_stream()
+                return "resting_wait"
+            session.pending_window_open_jitter_until_ms = None
+            session.observation.set_wake_window(
+                cooldown_tier="",
+                next_wake_min_at=None,
+                next_wake_max_at=None,
+                next_wake_at=None,
+            )
+            # 检查点 1：窗首复工切入 running
+            session.run_status = "running"
+            session.safety.run_status = "running"
+            self._sync_overlay_state(
+                status="running", account_name=session.account_name, show=True
+            )
+            await self._push_session_snapshot(session, now_ms=now_ms)
+
+        # 4. 轮间冷却等待门控（冷却期零截屏、零抢焦）
+        if session.run_status == "cooling":
+            wake_at = session.observation.next_wake_at
+            if wake_at is not None and now_ms < wake_at:
+                if ports.window.is_streaming():
+                    ports.window.stop_stream()
+                return "cooling_wait"
+            # 冷却期满，检查点 1：切回 running 开启新一轮巡检
+            session.run_status = "running"
+            session.safety.run_status = "running"
+            self._sync_overlay_state(
+                status="running", account_name=session.account_name, show=True
+            )
+            await self._push_session_snapshot(session, now_ms=now_ms)
+
+        # 5. 执行完整 7 阶段单轮巡检（含检查点 2 与检查点 3）
+        pipeline = Full7StagePipeline(
+            ports=ports,
+            safety=session.safety,
+            sink=self._sink,
+            account_id=account_id,
+            projection=session.projection,
+            rng=self._rng,
+            post_click_settle_s=self._scheduler_config.post_click_settle_s,
+        )
+
+        async def _on_stage1_completed(stage0: Stage0Result, stage1: Stage1Result) -> None:
+            if account_id not in self._sessions or self._sessions[account_id].epoch != session.epoch:
+                return
+            session.observation.apply_stage0_and_stage1(stage0, stage1)
+            ts_s1 = self._now_ms()
+            # 检查点 2：阶段 1 收货建账完成
+            await self._push_session_snapshot(session, now_ms=ts_s1)
+            await self._emit_aggregated_event(session, build_stage0_event(stage0, now_ms=ts_s1))
+            await self._emit_aggregated_event(session, build_stage1_event(stage1, now_ms=ts_s1))
+
+        async def _on_stage5_completed(
+            s02: Stage0To2Result,
+            s3: Stage3Result,
+            s4: Stage4Result,
+            s5: Stage5BacktrackResult,
+        ) -> None:
+            if account_id not in self._sessions or self._sessions[account_id].epoch != session.epoch:
+                return
+            session.observation.apply_stage2_to_stage5(s02, s3, s4, s5)
+            ts_s5 = self._now_ms()
+            # 检查点 3：阶段 5 交单排产完成
+            await self._push_session_snapshot(session, now_ms=ts_s5)
+            await self._emit_aggregated_event(
+                session, build_stage2_event(s02.stage2, now_ms=ts_s5)
+            )
+            await self._emit_aggregated_event(session, build_stage3_event(s3, now_ms=ts_s5))
+            await self._emit_aggregated_event(session, build_stage4_event(s4, now_ms=ts_s5))
+            await self._emit_aggregated_event(session, build_stage5_event(s5, now_ms=ts_s5))
+
+        run_kwargs = dict(
+            desired_config=session.desired_config,
+            ship_depart_settle_s=self._scheduler_config.ship_depart_settle_s,
+            floater_scan_frames=self._scheduler_config.floater_scan_frames,
+            verify_hud_on_gather_return=self._scheduler_config.verify_hud_on_gather_return,
+            max_restarts=self._scheduler_config.max_restarts_per_cycle,
+            on_stage1_completed=_on_stage1_completed,
+            on_stage5_completed=_on_stage5_completed,
+        )
+        if getattr(ports.clock, "is_virtual", False):
+            outcome = await pipeline.run_full_cycle(**run_kwargs)
+        else:
+            # 真实时钟/真实 I/O 巡检整体下沉至独立工作线程运行，确保 FastAPI 主事件循环零阻塞
+            outcome = await asyncio.to_thread(
+                lambda: asyncio.run(pipeline.run_full_cycle(**run_kwargs))
+            )
+        session.hud_gate_runs_total += outcome.hud_gate_runs
+
+        if outcome.status == "circuit_breaker":
+            await self._cleanup_after_circuit_breaker(account_id)
+            return "circuit_breaker"
+
+        if (
+            outcome.status == "stopped"
+            or account_id not in self._sessions
+            or self._sessions[account_id].epoch != session.epoch
+        ):
+            if account_id in self._sessions and self._sessions[account_id].epoch == session.epoch:
+                # 周期内恢复时恰好越出托管窗口：立即切入托管休息
+                end_ms = self._now_ms()
+                ht = self._extract_hosting_time(session.desired_config)
+                if not is_within_hosting_window(ht, end_ms):
+                    await self._enter_resting_if_needed(
+                        session, hosting_time=ht, now_ms=end_ms
+                    )
+                    return "resting_wait"
+            return "stopped"
+
+        full_res: FullCycleResult = outcome.result
+        session.last_cycle_result = full_res
+        if ports.window.is_streaming():
+            ports.window.stop_stream()
+
+        end_ms = self._now_ms()
+        await self._emit_aggregated_event(
+            session, build_stage6_event(full_res.stages_3_to_6.stage6, now_ms=end_ms)
+        )
+
+        # 6. 阶段 6 收尾并切入双档自适应冷却或托管休息（检查点 4）
+        ht_after = self._extract_hosting_time(session.desired_config)
+        if not is_within_hosting_window(ht_after, end_ms):
+            tier = "resting"
+            wake_min, wake_max, wake_at = self._compute_resting_wake_window(ht_after, end_ms)
+            session.pending_window_open_jitter_until_ms = wake_at
+            next_status = "resting"
+        else:
+            tier, wake_min, wake_max, wake_at = self._compute_adaptive_cooldown_window(
+                is_busy=bool(full_res.has_active_work_for_busy_cooldown),
+                now_ms=end_ms,
+            )
+            session.pending_window_open_jitter_until_ms = None
+            next_status = "cooling"
+
+        session.observation.apply_stage6_and_cooldown(
+            full_res.stages_3_to_6.stage6,
+            cooldown_tier=tier,
+            next_wake_min_at=wake_min,
+            next_wake_max_at=wake_max,
+            next_wake_at=wake_at,
+        )
+        await self._sink.update_runtime_state(
+            account_id,
+            now_ms=end_ms,
+            last_cooldown_tier=tier,
+            next_wake_min_at=wake_min,
+            next_wake_max_at=wake_max,
+            next_wake_at=wake_at,
+        )
+        session.run_status = next_status
+        session.safety.run_status = next_status
+        self._sync_overlay_state(
+            status=next_status, account_name=session.account_name, show=True
+        )
+        # 检查点 4：阶段 6 低频收尾完成并进入冷却/托管休息
+        await self._push_session_snapshot(session, now_ms=end_ms)
+        session.cycle_event.set()
+        return "cycled"
+
+    async def _duty_loop(self, account_id: int, epoch: str) -> None:
+        """后台周期值守协程：在活跃窗持续巡检，冷却/休息/暂停期通过 asyncio.Event 零阻塞挂起。"""
+        poll_s = max(0.005, float(self._scheduler_config.idle_poll_s))
+        try:
+            while True:
+                session = self._sessions.get(account_id)
+                if session is None or session.epoch != epoch:
+                    return
+                step_result = await self.step_duty_cycle(account_id)
+                if step_result in ("circuit_breaker", "stopped", "no_ports"):
+                    return
+                if step_result in ("cooling_wait", "resting_wait", "paused_wait", "startup_wait"):
+                    session = self._sessions.get(account_id)
+                    if session is None or session.epoch != epoch:
+                        return
+                    session.wake_event.clear()
+                    try:
+                        await asyncio.wait_for(session.wake_event.wait(), timeout=poll_s)
+                    except asyncio.TimeoutError:
+                        pass
+                else:
+                    await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            raise
 
 
 WeChatVisionEngine = RealExecutionEngine
@@ -647,6 +1812,8 @@ __all__ = [
     "RealExecutionEngine",
     "RealModuleExecutionContext",
     "RealModuleHandler",
+    "RealSchedulerConfig",
     "WeChatVisionEngine",
     "build_default_mvp_module_handlers",
+    "default_platform_ports_factory",
 ]

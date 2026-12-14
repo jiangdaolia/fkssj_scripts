@@ -33,5 +33,13 @@ export default defineConfig({
   test: {
     environment: 'node',
     include: ['src/__tests__/**/*.test.ts'],
+    // 在内存渲染器中挂载 Vue 组件时使用客户端模板编译。
+    testTransformMode: {
+      web: [
+        path.resolve(__dirname, 'src/__tests__/consoleStartupRuntime.test.ts'),
+        path.resolve(__dirname, 'src/__tests__/backendHealthGuard.test.ts'),
+        path.resolve(__dirname, 'src/__tests__/logDrawerDomain.test.ts'),
+      ],
+    },
   },
 })

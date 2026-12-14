@@ -8,15 +8,83 @@ import time
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping
+from typing import Any, Callable, Iterable, Iterator, Mapping
 from zoneinfo import ZoneInfo
 
 from backend.engine.card_prefs import sanitize_card_preferences
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+ACTIVE_RUN_STATUSES = frozenset({"running", "cooling", "yielding", "paused", "resting"})
 VALID_REDEEM_LEDGER_STATUSES = frozenset(
     {"pending", "redeemed", "skipped_expired", "skipped_claimed", "failed"}
 )
+_UNSET: Any = object()
+CIRCUIT_BREAKER_RESERVED_META_KEYS: frozenset[str] = frozenset(
+    {"faultCode", "snapshotPath", "stage"}
+)
+
+
+def filter_circuit_breaker_extra_meta(
+    meta: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """过滤安全熔断扩展元数据，移除由标准参数保护的 faultCode / snapshotPath / stage 键。"""
+    if not isinstance(meta, Mapping):
+        return {}
+    return {
+        str(key): value
+        for key, value in meta.items()
+        if str(key) not in CIRCUIT_BREAKER_RESERVED_META_KEYS
+    }
+
+
+def merge_circuit_breaker_meta(
+    meta: Mapping[str, Any] | None,
+    *,
+    fault_code: str = "",
+    snapshot_path: str | None = None,
+    stage: str = "",
+    omit_empty: bool = True,
+) -> dict[str, Any]:
+    """合并安全熔断元数据，确保标准键始终由标准参数主导而不被扩展字段覆盖。"""
+    merged = filter_circuit_breaker_extra_meta(meta)
+    if not omit_empty:
+        merged["faultCode"] = str(fault_code)
+        merged["snapshotPath"] = str(snapshot_path) if snapshot_path else None
+        merged["stage"] = str(stage)
+        return merged
+    if snapshot_path:
+        merged["snapshotPath"] = str(snapshot_path)
+    if stage:
+        merged["stage"] = str(stage)
+    if fault_code:
+        merged["faultCode"] = str(fault_code)
+    return merged
+
+_CONFLICT_STATUS_LABELS: dict[str, str] = {
+    "running": "巡检运行中",
+    "cooling": "轮间冷却中",
+    "yielding": "人工退让中",
+    "paused": "手动暂停中",
+    "resting": "托管休息中",
+    "starting": "启动同步中",
+}
+
+
+class EngineWindowConflictError(RuntimeError):
+    """单机单微信窗口并发互斥冲突异常（供启动路由映射为 HTTP 409 Conflict）。"""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        conflicting_account_id: int,
+        conflicting_nickname: str,
+        conflicting_status: str,
+    ) -> None:
+        super().__init__(message)
+        self.conflicting_account_id = conflicting_account_id
+        self.conflicting_nickname = conflicting_nickname
+        self.conflicting_status = conflicting_status
 
 SCHEMA_DDL = """
 CREATE TABLE IF NOT EXISTS game_accounts (
@@ -65,6 +133,7 @@ CREATE TABLE IF NOT EXISTS runtime_snapshots (
     role_entities_json TEXT,
     modules_json TEXT NOT NULL,
     chat_state_json TEXT NOT NULL,
+    runtime_metadata_json TEXT,
     updated_at INTEGER NOT NULL
 );
 
@@ -126,6 +195,39 @@ CREATE TABLE IF NOT EXISTS scheduling_projections (
     config_revision INTEGER NOT NULL,
     projection_version INTEGER NOT NULL,
     projection_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS real_engine_daily_ledgers (
+    account_id INTEGER NOT NULL REFERENCES game_accounts(id) ON DELETE CASCADE,
+    day_key TEXT NOT NULL,
+    guild_orders_completed INTEGER NOT NULL DEFAULT 0,
+    cargo_loads_completed INTEGER NOT NULL DEFAULT 0,
+    resident_orders_completed INTEGER NOT NULL DEFAULT 0,
+    trials_exhausted_json TEXT NOT NULL DEFAULT '{}',
+    evening_tasks_claimed INTEGER NOT NULL DEFAULT 0,
+    fixed_reduction_calibrated INTEGER NOT NULL DEFAULT 0,
+    fixed_reduction_secs INTEGER NOT NULL DEFAULT 0,
+    reduction_profile_json TEXT NOT NULL DEFAULT '{}',
+    observed_instant_items_json TEXT NOT NULL DEFAULT '[]',
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (account_id, day_key)
+);
+
+CREATE TABLE IF NOT EXISTS real_engine_runtime_state (
+    account_id INTEGER PRIMARY KEY REFERENCES game_accounts(id) ON DELETE CASCADE,
+    idle_chest_last_claimed_at INTEGER,
+    idle_chest_next_due_at INTEGER,
+    training_bubble_last_claimed_at INTEGER,
+    training_bubble_next_due_at INTEGER,
+    floater_last_scanned_at INTEGER,
+    floater_next_due_at INTEGER,
+    last_cooldown_tier TEXT NOT NULL DEFAULT '',
+    next_wake_min_at INTEGER,
+    next_wake_max_at INTEGER,
+    next_wake_at INTEGER,
+    farm_plots_json TEXT NOT NULL DEFAULT '{}',
+    cooldowns_json TEXT NOT NULL DEFAULT '{}',
     updated_at INTEGER NOT NULL
 );
 """
@@ -191,6 +293,12 @@ class StateStore:
                         f"ALTER TABLE game_accounts ADD COLUMN {col_name} {col_ddl};"
                     )
 
+            snapshot_cols = {
+                str(row["name"]) for row in conn.execute("PRAGMA table_info(runtime_snapshots);")
+            }
+            if "runtime_metadata_json" not in snapshot_cols:
+                conn.execute("ALTER TABLE runtime_snapshots ADD COLUMN runtime_metadata_json TEXT;")
+
             rc_cols = {
                 str(r["name"])
                 for r in conn.execute("PRAGMA table_info(redeem_codes);").fetchall()
@@ -250,6 +358,12 @@ class StateStore:
                 ),
                 "redeemLedgerEntries": int(
                     conn.execute("SELECT COUNT(*) FROM redeem_code_ledger;").fetchone()[0]
+                ),
+                "realEngineDailyLedgers": int(
+                    conn.execute("SELECT COUNT(*) FROM real_engine_daily_ledgers;").fetchone()[0]
+                ),
+                "realEngineRuntimeStates": int(
+                    conn.execute("SELECT COUNT(*) FROM real_engine_runtime_state;").fetchone()[0]
                 ),
             }
         return {
@@ -311,13 +425,24 @@ class StateStore:
             return False, "starting", "starting"
 
         if is_online:
-            runtime_status = "resting" if raw_status == "resting" else "running"
+            runtime_status = raw_status if raw_status in ACTIVE_RUN_STATUSES else "running"
             return True, runtime_status, runtime_status
 
         if raw_status is None or raw_status in ("stopped", "starting"):
             return False, "starting", "starting"
 
         return False, "offline", "offline"
+
+    def _runtime_metadata(self, raw: str | None, status: str) -> dict[str, Any]:
+        metadata = json.loads(raw) if raw else {}
+        return {
+            "startupReadyAtMs": metadata.get("startupReadyAtMs") if status == "running" else None,
+            "startupGraceWaiting": bool(metadata.get("startupGraceWaiting")) if status == "running" else False,
+            "serverNowMs": self._now_ms(),
+            "yieldReason": metadata.get("yieldReason") if status == "yielding" else None,
+            "yieldSource": metadata.get("yieldSource") if status == "yielding" else None,
+            "yieldForegroundApp": metadata.get("yieldForegroundApp") if status == "yielding" else None,
+        }
 
     def _serialize_account_row(self, row: sqlite3.Row) -> dict[str, Any]:
         account_id = int(row["id"])
@@ -378,6 +503,7 @@ class StateStore:
             "isStarted": is_started,
             "is_started": is_started,
             "runStatus": run_status,
+            **self._runtime_metadata(row["snap_runtime_metadata_json"], run_status),
             "syncing": sync_state in ("starting", "stopping"),
             "isOnline": is_online,
             "epoch": active_epoch,
@@ -399,6 +525,7 @@ class StateStore:
                 a.*,
                 s.epoch AS snap_epoch,
                 s.run_status AS snap_run_status,
+                s.runtime_metadata_json AS snap_runtime_metadata_json,
                 s.online AS snap_online,
                 s.role_card_json AS snap_role_card_json
             FROM game_accounts a
@@ -415,6 +542,7 @@ class StateStore:
                 a.*,
                 s.epoch AS snap_epoch,
                 s.run_status AS snap_run_status,
+                s.runtime_metadata_json AS snap_runtime_metadata_json,
                 s.online AS snap_online,
                 s.role_card_json AS snap_role_card_json
             FROM game_accounts a
@@ -782,6 +910,7 @@ class StateStore:
                 s.revision AS snap_revision,
                 s.online AS snap_online,
                 s.run_status AS snap_run_status,
+                s.runtime_metadata_json AS snap_runtime_metadata_json,
                 s.role_card_json AS snap_role_card_json,
                 s.role_entities_json AS snap_role_entities_json,
                 s.updated_at AS snap_updated_at
@@ -834,6 +963,7 @@ class StateStore:
                     "status": outer_status,
                     "runtime": {
                         "status": runtime_status,
+                        **self._runtime_metadata(row["snap_runtime_metadata_json"], runtime_status),
                         "syncing": sync_state in ("starting", "stopping"),
                         "epoch": resolved_epoch,
                         "revision": int(row["snap_revision"]) if row["snap_revision"] is not None else 0,
@@ -960,15 +1090,67 @@ class StateStore:
         return True
 
     def begin_account_start(self, account_id: int) -> dict[str, Any] | None:
-        """两阶段启动第一阶段：原子持久化 is_started=1 与 starting 过渡同步态并准备绑定新 epoch。"""
+        """两阶段启动第一阶段：原子校验单微信窗口互斥并持久化 is_started=1 与 starting 过渡同步态。"""
         now_ms = self._now_ms()
         with self.transaction() as conn:
             row = conn.execute(
-                "SELECT id, active_epoch, retired_epochs_json FROM game_accounts WHERE id = ?;",
+                """
+                SELECT id, active_epoch, retired_epochs_json, engine_binding_json
+                FROM game_accounts
+                WHERE id = ?;
+                """,
                 (account_id,),
             ).fetchone()
             if row is None:
                 return None
+
+            try:
+                target_binding = json.loads(row["engine_binding_json"] or "{}")
+            except Exception:
+                target_binding = {}
+            target_engine_type = str(target_binding.get("engineType", "mock"))
+
+            if target_engine_type == "wechat_vision":
+                active_others = conn.execute(
+                    """
+                    SELECT
+                        a.id,
+                        a.nickname,
+                        a.sync_state,
+                        a.engine_binding_json,
+                        s.online AS snap_online,
+                        s.run_status AS snap_run_status
+                    FROM game_accounts a
+                    LEFT JOIN runtime_snapshots s ON s.account_id = a.id
+                    WHERE a.id != ? AND a.is_started = 1;
+                    """,
+                    (account_id,),
+                ).fetchall()
+                for other in active_others:
+                    try:
+                        other_binding = json.loads(other["engine_binding_json"] or "{}")
+                    except Exception:
+                        other_binding = {}
+                    if str(other_binding.get("engineType", "mock")) != "wechat_vision":
+                        continue
+                    _, other_status, _ = self._derive_runtime_statuses(
+                        is_started=True,
+                        sync_state=str(other["sync_state"] or "idle"),
+                        snap_online=other["snap_online"],
+                        snap_status=other["snap_run_status"],
+                    )
+                    if other_status == "error":
+                        continue
+                    other_id = int(other["id"])
+                    other_name = str(other["nickname"])
+                    status_label = _CONFLICT_STATUS_LABELS.get(other_status, other_status)
+                    raise EngineWindowConflictError(
+                        f"单机单微信窗口互斥：真实视觉引擎当前已被角色「{other_name}」(#{other_id}，状态：{status_label})占用，请先停止该角色后再启动。",
+                        conflicting_account_id=other_id,
+                        conflicting_nickname=other_name,
+                        conflicting_status=other_status,
+                    )
+
             prev_ep = str(row["active_epoch"] or "ep-0")
             next_retired = self._append_retired_epoch(row["retired_epochs_json"], prev_ep)
             conn.execute(
@@ -986,7 +1168,7 @@ class StateStore:
             conn.execute(
                 """
                 UPDATE runtime_snapshots
-                SET online = 0, run_status = 'starting'
+                SET online = 0, run_status = 'starting', runtime_metadata_json = NULL
                 WHERE account_id = ?;
                 """,
                 (account_id,),
@@ -994,24 +1176,12 @@ class StateStore:
         return self.get_account(account_id)
 
     def complete_account_start_sync(self, account_id: int) -> None:
-        """当引擎 start 协程返回且尚未报错时，若引擎已推送快照则结束过渡，否则保持待首帧同步态。"""
+        """当引擎 start 协程返回且尚未报错时，结束 starting 过渡态恢复 idle。"""
         with self.transaction() as conn:
-            snap = conn.execute(
-                "SELECT online, run_status FROM runtime_snapshots WHERE account_id = ?;",
+            conn.execute(
+                "UPDATE game_accounts SET sync_state = 'idle' WHERE id = ? AND sync_state = 'starting';",
                 (account_id,),
-            ).fetchone()
-            if snap is not None and (
-                bool(snap["online"]) or str(snap["run_status"]) in ("running", "resting")
-            ):
-                conn.execute(
-                    "UPDATE game_accounts SET sync_state = 'idle' WHERE id = ? AND sync_state = 'starting';",
-                    (account_id,),
-                )
-            else:
-                conn.execute(
-                    "UPDATE game_accounts SET sync_state = 'idle' WHERE id = ? AND sync_state = 'starting';",
-                    (account_id,),
-                )
+            )
 
     def begin_account_stop(self, account_id: int) -> dict[str, Any] | None:
         """两阶段停止第一阶段：原子持久化 is_started=0 与 stopping 过渡同步态。"""
@@ -1033,7 +1203,7 @@ class StateStore:
             conn.execute(
                 """
                 UPDATE runtime_snapshots
-                SET online = 0, run_status = 'stopping'
+                SET online = 0, run_status = 'stopping', runtime_metadata_json = NULL
                 WHERE account_id = ?;
                 """,
                 (account_id,),
@@ -1060,7 +1230,7 @@ class StateStore:
             conn.execute(
                 """
                 UPDATE runtime_snapshots
-                SET online = 0, run_status = 'stopped'
+                SET online = 0, run_status = 'stopped', runtime_metadata_json = NULL
                 WHERE account_id = ? AND run_status = 'stopping';
                 """,
                 (account_id,),
@@ -1110,7 +1280,7 @@ class StateStore:
                 conn.execute(
                     """
                     UPDATE runtime_snapshots
-                    SET online = 0, run_status = 'error', revision = ?, updated_at = ?
+                    SET online = 0, run_status = 'error', runtime_metadata_json = NULL, revision = ?, updated_at = ?
                     WHERE account_id = ?;
                     """,
                     (next_rev, now_ms, account_id),
@@ -1160,7 +1330,7 @@ class StateStore:
                 conn.execute(
                     """
                     UPDATE runtime_snapshots
-                    SET online = 0, run_status = 'starting'
+                    SET online = 0, run_status = 'starting', runtime_metadata_json = NULL
                     WHERE account_id = ?;
                     """,
                     (account_id,),
@@ -1177,7 +1347,7 @@ class StateStore:
                 conn.execute(
                     """
                     UPDATE runtime_snapshots
-                    SET online = 0, run_status = 'stopped'
+                    SET online = 0, run_status = 'stopped', runtime_metadata_json = NULL
                     WHERE account_id = ?;
                     """,
                     (account_id,),
@@ -1212,6 +1382,7 @@ class StateStore:
         chat_state: dict[str, Any],
         updated_at: int | None = None,
         revision_delta: int = 1,
+        runtime_metadata: dict[str, Any] | None = None,
     ) -> int:
         ts_ms = updated_at if updated_at is not None else self._now_ms()
         step_delta = max(1, int(revision_delta))
@@ -1220,7 +1391,7 @@ class StateStore:
                 conn, account_id, epoch, allow_bind=True
             ):
                 return 0
-            if online or run_status in ("running", "resting"):
+            if online or run_status in ACTIVE_RUN_STATUSES:
                 conn.execute(
                     "UPDATE game_accounts SET sync_state = 'idle' WHERE id = ? AND sync_state IN ('starting', 'error');",
                     (account_id,),
@@ -1234,8 +1405,8 @@ class StateStore:
                 """
                 INSERT INTO runtime_snapshots (
                     account_id, epoch, revision, online, limited, stale, run_status,
-                    role_card_json, role_entities_json, modules_json, chat_state_json, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    role_card_json, role_entities_json, modules_json, chat_state_json, runtime_metadata_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(account_id) DO UPDATE SET
                     epoch = excluded.epoch,
                     revision = excluded.revision,
@@ -1247,6 +1418,7 @@ class StateStore:
                     role_entities_json = excluded.role_entities_json,
                     modules_json = excluded.modules_json,
                     chat_state_json = excluded.chat_state_json,
+                    runtime_metadata_json = excluded.runtime_metadata_json,
                     updated_at = excluded.updated_at;
                 """,
                 (
@@ -1263,6 +1435,7 @@ class StateStore:
                     else None,
                     json.dumps(modules, ensure_ascii=False),
                     json.dumps(chat_state, ensure_ascii=False),
+                    json.dumps(runtime_metadata, ensure_ascii=False) if runtime_metadata else None,
                     ts_ms,
                 ),
             )
@@ -1289,6 +1462,7 @@ class StateStore:
                 "limited": False,
                 "stale": False,
                 "runStatus": "stopped",
+                **self._runtime_metadata(None, "stopped"),
                 "roleCard": self._default_role_card(str(acc["server_name"])),
                 "roleEntities": None,
                 "modules": {},
@@ -1303,6 +1477,7 @@ class StateStore:
             "limited": bool(row["limited"]),
             "stale": bool(row["stale"]),
             "runStatus": str(row["run_status"]),
+            **self._runtime_metadata(row["runtime_metadata_json"], str(row["run_status"])),
             "roleCard": json.loads(row["role_card_json"]),
             "roleEntities": (
                 json.loads(row["role_entities_json"]) if row["role_entities_json"] else None
@@ -1399,6 +1574,7 @@ class StateStore:
                     role_entities_json = NULL,
                     modules_json = '{}',
                     chat_state_json = '{}',
+                    runtime_metadata_json = NULL,
                     updated_at = excluded.updated_at;
                 """,
                 (account_id, new_epoch, next_rev, run_st, role_card_json, now_ms),
@@ -1419,7 +1595,7 @@ class StateStore:
             conn.execute(
                 """
                 UPDATE runtime_snapshots
-                SET online = 0, run_status = 'stopped', revision = ?
+                SET online = 0, run_status = 'stopped', runtime_metadata_json = NULL, revision = ?
                 WHERE account_id = ?;
                 """,
                 (next_rev, account_id),
@@ -1429,6 +1605,141 @@ class StateStore:
                 (account_id,),
             )
             return next_rev
+
+    def trip_circuit_breaker(
+        self,
+        account_id: int,
+        epoch: str,
+        reason: str,
+        snapshot_path: str | None = None,
+        fault_code: str = "",
+        stage: str = "",
+        *,
+        module: str = "登录与连接",
+        title: str = "触发安全熔断，已保护性停机",
+        ts: int | None = None,
+        meta: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """原子安全熔断：单事务复位 is_started=0、置 run_status='error'、完整保留停机前最后快照与模块数据、
+        清理活动排产投影并追加携带 errorReason 与 meta.snapshotPath 的 error 级别聚合事件。"""
+        now_ms = int(ts) if ts is not None else self._now_ms()
+        clean_reason = str(reason or "触发安全熔断保护性停机").strip() or "触发安全熔断保护性停机"
+        clean_epoch = str(epoch or "").strip()
+
+        with self.transaction() as conn:
+            acc = conn.execute(
+                "SELECT id, server_name, active_epoch FROM game_accounts WHERE id = ?;",
+                (account_id,),
+            ).fetchone()
+            if acc is None:
+                return None
+
+            resolved_epoch = clean_epoch or str(acc["active_epoch"] or "ep-0")
+            if resolved_epoch == "ep-0":
+                resolved_epoch = f"err-{account_id}-{now_ms}"
+            elif clean_epoch and not self._verify_or_bind_epoch_in_tx(
+                conn, account_id, resolved_epoch, allow_bind=True
+            ):
+                return None
+
+            conn.execute(
+                """
+                UPDATE game_accounts
+                SET is_started = 0,
+                    sync_state = 'error',
+                    active_epoch = ?,
+                    epoch_awaiting_bind = 0,
+                    updated_at = ?
+                WHERE id = ?;
+                """,
+                (resolved_epoch, now_ms, account_id),
+            )
+
+            cur = conn.execute(
+                "SELECT revision FROM runtime_snapshots WHERE account_id = ?;",
+                (account_id,),
+            ).fetchone()
+            next_rev = (int(cur["revision"]) + 1) if cur is not None else 1
+            if cur is None:
+                role_card_json = json.dumps(
+                    self._default_role_card(str(acc["server_name"])), ensure_ascii=False
+                )
+                conn.execute(
+                    """
+                    INSERT INTO runtime_snapshots (
+                        account_id, epoch, revision, online, limited, stale, run_status,
+                        role_card_json, role_entities_json, modules_json, chat_state_json, updated_at
+                    ) VALUES (?, ?, ?, 0, 0, 0, 'error', ?, NULL, '{}', '{}', ?);
+                    """,
+                    (account_id, resolved_epoch, next_rev, role_card_json, now_ms),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE runtime_snapshots
+                    SET online = 0, run_status = 'error', runtime_metadata_json = NULL, revision = ?
+                    WHERE account_id = ?;
+                    """,
+                    (next_rev, account_id),
+                )
+
+            conn.execute(
+                "DELETE FROM scheduling_projections WHERE account_id = ?;",
+                (account_id,),
+            )
+
+            event_meta = merge_circuit_breaker_meta(
+                meta,
+                fault_code=fault_code,
+                snapshot_path=snapshot_path,
+                stage=stage,
+                omit_empty=True,
+            )
+
+            payload_json = json.dumps(
+                {
+                    "waitReason": "",
+                    "errorReason": clean_reason,
+                    "kv": [],
+                    "gains": [],
+                    "meta": event_meta,
+                },
+                ensure_ascii=False,
+            )
+            cur_evt = conn.execute(
+                """
+                INSERT INTO evt_history (
+                    event_id, account_id, epoch, ts, module, status, title, desc, payload_json
+                ) VALUES ('pending', ?, ?, ?, ?, 'error', ?, ?, ?);
+                """,
+                (
+                    account_id,
+                    resolved_epoch,
+                    now_ms,
+                    str(module or "登录与连接"),
+                    str(title or "触发安全熔断，已保护性停机"),
+                    clean_reason,
+                    payload_json,
+                ),
+            )
+            evt_seq = int(cur_evt.lastrowid)
+            conn.execute(
+                "UPDATE evt_history SET event_id = ? WHERE seq = ?;",
+                (f"evt-{evt_seq}", evt_seq),
+            )
+            max_ts_row = conn.execute(
+                "SELECT MAX(ts) AS max_ts FROM evt_history WHERE account_id = ?;",
+                (account_id,),
+            ).fetchone()
+            max_ts = int(max_ts_row["max_ts"]) if max_ts_row and max_ts_row["max_ts"] else now_ms
+            self._prune_account_events_in_tx(conn, account_id, max_ts - 72 * 3600 * 1000)
+
+        return {
+            "accountId": account_id,
+            "epoch": resolved_epoch,
+            "revision": next_rev,
+            "eventSeq": evt_seq,
+        }
 
     @staticmethod
     def _prune_account_events_in_tx(
@@ -2198,7 +2509,7 @@ class StateStore:
             return cursor.rowcount > 0
 
     def list_pending_active_redeem_codes_for_account(
-        self, account_id: int
+        self, account_id: int, *, include_failed: bool = False
     ) -> list[dict[str, Any]]:
         """纯只读查询指定角色在当前绑定执行域（mock / real）下的待领取有效游戏兑换码（零写副作用）。"""
         with self.connection() as conn:
@@ -2210,6 +2521,7 @@ class StateStore:
                 return []
             acc_domain = self._account_redeem_domain(str(acc["engine_binding_json"]))
             status_col = "mock_status" if acc_domain == "mock" else "real_status"
+            status_filter = "l.status IN ('pending', 'failed')" if include_failed else "l.status = 'pending'"
             rows = conn.execute(
                 f"""
                 SELECT c.id AS code_id, c.code, c.note
@@ -2217,7 +2529,7 @@ class StateStore:
                 JOIN redeem_code_ledger l ON l.code_id = c.id
                 WHERE l.account_id = ?
                   AND l.domain = ?
-                  AND l.status = 'pending'
+                  AND {status_filter}
                   AND c.enabled = 1
                   AND c.{status_col} = 'active'
                 ORDER BY c.id ASC;
@@ -2574,6 +2886,515 @@ class StateStore:
             "projection": json.loads(row["projection_json"]),
             "updatedAt": int(row["updated_at"]),
         }
+
+    # --- Real Engine Ledger & Runtime State ---
+
+    def _resolve_shanghai_day_key(
+        self,
+        *,
+        day_key: str | None = None,
+        now_ms: int | None = None,
+    ) -> str:
+        if day_key is not None and str(day_key).strip():
+            return str(day_key).strip()
+        ts_ms = int(now_ms) if now_ms is not None else self._now_ms()
+        return datetime.fromtimestamp(ts_ms / 1000.0, tz=SHANGHAI_TZ).strftime("%Y-%m-%d")
+
+    @staticmethod
+    def _serialize_daily_ledger_row(
+        account_id: int,
+        day_key: str,
+        row: sqlite3.Row | None,
+    ) -> dict[str, Any]:
+        if row is None:
+            return {
+                "accountId": int(account_id),
+                "dayKey": day_key,
+                "exists": False,
+                "guildOrdersCompleted": 0,
+                "cargoLoadsCompleted": 0,
+                "residentOrdersCompleted": 0,
+                "trialsExhausted": {},
+                "eveningTasksClaimed": False,
+                "fixedReductionCalibrated": False,
+                "fixedReductionSecs": 0,
+                "reductionProfile": {},
+                "observedInstantItems": [],
+                "updatedAt": None,
+            }
+        try:
+            trials = json.loads(row["trials_exhausted_json"] or "{}")
+            if not isinstance(trials, dict):
+                trials = {}
+        except Exception:
+            trials = {}
+        try:
+            profile = json.loads(row["reduction_profile_json"] or "{}")
+            if not isinstance(profile, dict):
+                profile = {}
+        except Exception:
+            profile = {}
+        try:
+            instant_items = json.loads(row["observed_instant_items_json"] or "[]")
+            if not isinstance(instant_items, list):
+                instant_items = []
+        except Exception:
+            instant_items = []
+        return {
+            "accountId": int(row["account_id"]),
+            "dayKey": str(row["day_key"]),
+            "exists": True,
+            "guildOrdersCompleted": int(row["guild_orders_completed"]),
+            "cargoLoadsCompleted": int(row["cargo_loads_completed"]),
+            "residentOrdersCompleted": int(row["resident_orders_completed"]),
+            "trialsExhausted": {str(k): bool(v) for k, v in trials.items()},
+            "eveningTasksClaimed": bool(row["evening_tasks_claimed"]),
+            "fixedReductionCalibrated": bool(row["fixed_reduction_calibrated"]),
+            "fixedReductionSecs": int(row["fixed_reduction_secs"]),
+            "reductionProfile": profile,
+            "observedInstantItems": [str(item) for item in instant_items if str(item).strip()],
+            "updatedAt": int(row["updated_at"]),
+        }
+
+    def get_real_engine_daily_ledger(
+        self,
+        account_id: int,
+        *,
+        day_key: str | None = None,
+        now_ms: int | None = None,
+    ) -> dict[str, Any]:
+        resolved_day = self._resolve_shanghai_day_key(day_key=day_key, now_ms=now_ms)
+        with self.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT account_id, day_key, guild_orders_completed, cargo_loads_completed,
+                       resident_orders_completed, trials_exhausted_json, evening_tasks_claimed,
+                       fixed_reduction_calibrated, fixed_reduction_secs, reduction_profile_json,
+                       observed_instant_items_json, updated_at
+                FROM real_engine_daily_ledgers
+                WHERE account_id = ? AND day_key = ?;
+                """,
+                (int(account_id), resolved_day),
+            ).fetchone()
+        return self._serialize_daily_ledger_row(int(account_id), resolved_day, row)
+
+    def update_real_engine_daily_ledger(
+        self,
+        account_id: int,
+        *,
+        day_key: str | None = None,
+        now_ms: int | None = None,
+        guild_orders_delta: int = 0,
+        guild_orders_completed: int | None = None,
+        cargo_loads_delta: int = 0,
+        cargo_loads_completed: int | None = None,
+        resident_orders_delta: int = 0,
+        resident_orders_completed: int | None = None,
+        trials_exhausted_patch: Mapping[str, bool] | None = None,
+        evening_tasks_claimed: bool | None = None,
+        fixed_reduction_calibrated: bool | None = None,
+        fixed_reduction_secs: int | None = None,
+        reduction_profile: Mapping[str, Any] | None = None,
+        add_observed_instant_items: Iterable[str] | None = None,
+        observed_instant_items: Iterable[str] | None = None,
+    ) -> dict[str, Any]:
+        ts_ms = int(now_ms) if now_ms is not None else self._now_ms()
+        resolved_day = self._resolve_shanghai_day_key(day_key=day_key, now_ms=ts_ms)
+        aid = int(account_id)
+
+        with self.transaction() as conn:
+            existing_row = conn.execute(
+                """
+                SELECT account_id, day_key, guild_orders_completed, cargo_loads_completed,
+                       resident_orders_completed, trials_exhausted_json, evening_tasks_claimed,
+                       fixed_reduction_calibrated, fixed_reduction_secs, reduction_profile_json,
+                       observed_instant_items_json, updated_at
+                FROM real_engine_daily_ledgers
+                WHERE account_id = ? AND day_key = ?;
+                """,
+                (aid, resolved_day),
+            ).fetchone()
+            cur = self._serialize_daily_ledger_row(aid, resolved_day, existing_row)
+
+            next_guild = (
+                max(0, int(guild_orders_completed))
+                if guild_orders_completed is not None
+                else max(0, cur["guildOrdersCompleted"] + int(guild_orders_delta))
+            )
+            next_cargo = (
+                max(0, int(cargo_loads_completed))
+                if cargo_loads_completed is not None
+                else max(0, cur["cargoLoadsCompleted"] + int(cargo_loads_delta))
+            )
+            next_resident = (
+                max(0, int(resident_orders_completed))
+                if resident_orders_completed is not None
+                else max(0, cur["residentOrdersCompleted"] + int(resident_orders_delta))
+            )
+
+            next_trials = dict(cur["trialsExhausted"])
+            if trials_exhausted_patch is not None:
+                for trial_key, flag in trials_exhausted_patch.items():
+                    clean_key = str(trial_key or "").strip()
+                    if clean_key:
+                        next_trials[clean_key] = bool(flag)
+
+            next_evening = (
+                bool(evening_tasks_claimed)
+                if evening_tasks_claimed is not None
+                else bool(cur["eveningTasksClaimed"])
+            )
+            next_calibrated = (
+                bool(fixed_reduction_calibrated)
+                if fixed_reduction_calibrated is not None
+                else bool(cur["fixedReductionCalibrated"])
+            )
+            next_reduction_secs = (
+                max(0, int(fixed_reduction_secs))
+                if fixed_reduction_secs is not None
+                else int(cur["fixedReductionSecs"])
+            )
+            next_profile = (
+                dict(reduction_profile)
+                if reduction_profile is not None
+                else dict(cur["reductionProfile"])
+            )
+
+            if observed_instant_items is not None:
+                deduped: list[str] = []
+                seen: set[str] = set()
+                for item in observed_instant_items:
+                    cleaned = str(item or "").strip()
+                    if cleaned and cleaned not in seen:
+                        seen.add(cleaned)
+                        deduped.append(cleaned)
+                next_instant_items = deduped
+            else:
+                next_instant_items = list(cur["observedInstantItems"])
+                if add_observed_instant_items is not None:
+                    seen_cur = set(next_instant_items)
+                    for item in add_observed_instant_items:
+                        cleaned = str(item or "").strip()
+                        if cleaned and cleaned not in seen_cur:
+                            seen_cur.add(cleaned)
+                            next_instant_items.append(cleaned)
+
+            conn.execute(
+                """
+                INSERT INTO real_engine_daily_ledgers (
+                    account_id, day_key, guild_orders_completed, cargo_loads_completed,
+                    resident_orders_completed, trials_exhausted_json, evening_tasks_claimed,
+                    fixed_reduction_calibrated, fixed_reduction_secs, reduction_profile_json,
+                    observed_instant_items_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(account_id, day_key) DO UPDATE SET
+                    guild_orders_completed = excluded.guild_orders_completed,
+                    cargo_loads_completed = excluded.cargo_loads_completed,
+                    resident_orders_completed = excluded.resident_orders_completed,
+                    trials_exhausted_json = excluded.trials_exhausted_json,
+                    evening_tasks_claimed = excluded.evening_tasks_claimed,
+                    fixed_reduction_calibrated = excluded.fixed_reduction_calibrated,
+                    fixed_reduction_secs = excluded.fixed_reduction_secs,
+                    reduction_profile_json = excluded.reduction_profile_json,
+                    observed_instant_items_json = excluded.observed_instant_items_json,
+                    updated_at = excluded.updated_at;
+                """,
+                (
+                    aid,
+                    resolved_day,
+                    next_guild,
+                    next_cargo,
+                    next_resident,
+                    json.dumps(next_trials, ensure_ascii=False),
+                    1 if next_evening else 0,
+                    1 if next_calibrated else 0,
+                    next_reduction_secs,
+                    json.dumps(next_profile, ensure_ascii=False),
+                    json.dumps(next_instant_items, ensure_ascii=False),
+                    ts_ms,
+                ),
+            )
+            saved_row = conn.execute(
+                """
+                SELECT account_id, day_key, guild_orders_completed, cargo_loads_completed,
+                       resident_orders_completed, trials_exhausted_json, evening_tasks_claimed,
+                       fixed_reduction_calibrated, fixed_reduction_secs, reduction_profile_json,
+                       observed_instant_items_json, updated_at
+                FROM real_engine_daily_ledgers
+                WHERE account_id = ? AND day_key = ?;
+                """,
+                (aid, resolved_day),
+            ).fetchone()
+        return self._serialize_daily_ledger_row(aid, resolved_day, saved_row)
+
+    @staticmethod
+    def _normalize_farm_plots(raw: Mapping[Any, Any]) -> dict[str, dict[str, Any]]:
+        normalized: dict[str, dict[str, Any]] = {}
+        for raw_idx, entry in raw.items():
+            if not isinstance(entry, Mapping):
+                continue
+            key_str = str(raw_idx).strip()
+            if not key_str:
+                continue
+            try:
+                plot_index = int(entry.get("plotIndex", key_str))
+            except (TypeError, ValueError):
+                continue
+            crop_name = str(entry.get("crop", "") or "").strip()
+            if not crop_name:
+                continue
+            item: dict[str, Any] = {
+                "plotIndex": plot_index,
+                "crop": crop_name,
+            }
+            if entry.get("plantedAt") is not None:
+                item["plantedAt"] = int(entry["plantedAt"])
+            for extra_k, extra_v in entry.items():
+                if extra_k not in ("plotIndex", "crop", "plantedAt"):
+                    item[str(extra_k)] = extra_v
+            normalized[str(plot_index)] = item
+        return normalized
+
+    @classmethod
+    def _serialize_runtime_state_row(
+        cls,
+        account_id: int,
+        row: sqlite3.Row | None,
+    ) -> dict[str, Any]:
+        if row is None:
+            return {
+                "accountId": int(account_id),
+                "exists": False,
+                "idleChestLastClaimedAt": None,
+                "idleChestNextDueAt": None,
+                "trainingBubbleLastClaimedAt": None,
+                "trainingBubbleNextDueAt": None,
+                "floaterLastScannedAt": None,
+                "floaterNextDueAt": None,
+                "lastCooldownTier": "",
+                "nextWakeMinAt": None,
+                "nextWakeMaxAt": None,
+                "nextWakeAt": None,
+                "farmPlots": {},
+                "cooldowns": {},
+                "updatedAt": None,
+            }
+        try:
+            raw_plots = json.loads(row["farm_plots_json"] or "{}")
+            farm_plots = cls._normalize_farm_plots(raw_plots) if isinstance(raw_plots, dict) else {}
+        except Exception:
+            farm_plots = {}
+        try:
+            raw_cds = json.loads(row["cooldowns_json"] or "{}")
+            cooldowns = (
+                {str(k): int(v) for k, v in raw_cds.items() if v is not None}
+                if isinstance(raw_cds, dict)
+                else {}
+            )
+        except Exception:
+            cooldowns = {}
+        return {
+            "accountId": int(row["account_id"]),
+            "exists": True,
+            "idleChestLastClaimedAt": (
+                int(row["idle_chest_last_claimed_at"])
+                if row["idle_chest_last_claimed_at"] is not None
+                else None
+            ),
+            "idleChestNextDueAt": (
+                int(row["idle_chest_next_due_at"])
+                if row["idle_chest_next_due_at"] is not None
+                else None
+            ),
+            "trainingBubbleLastClaimedAt": (
+                int(row["training_bubble_last_claimed_at"])
+                if row["training_bubble_last_claimed_at"] is not None
+                else None
+            ),
+            "trainingBubbleNextDueAt": (
+                int(row["training_bubble_next_due_at"])
+                if row["training_bubble_next_due_at"] is not None
+                else None
+            ),
+            "floaterLastScannedAt": (
+                int(row["floater_last_scanned_at"])
+                if row["floater_last_scanned_at"] is not None
+                else None
+            ),
+            "floaterNextDueAt": (
+                int(row["floater_next_due_at"])
+                if row["floater_next_due_at"] is not None
+                else None
+            ),
+            "lastCooldownTier": str(row["last_cooldown_tier"] or ""),
+            "nextWakeMinAt": (
+                int(row["next_wake_min_at"]) if row["next_wake_min_at"] is not None else None
+            ),
+            "nextWakeMaxAt": (
+                int(row["next_wake_max_at"]) if row["next_wake_max_at"] is not None else None
+            ),
+            "nextWakeAt": (
+                int(row["next_wake_at"]) if row["next_wake_at"] is not None else None
+            ),
+            "farmPlots": farm_plots,
+            "cooldowns": cooldowns,
+            "updatedAt": int(row["updated_at"]),
+        }
+
+    def get_real_engine_runtime_state(self, account_id: int) -> dict[str, Any]:
+        aid = int(account_id)
+        with self.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT account_id, idle_chest_last_claimed_at, idle_chest_next_due_at,
+                       training_bubble_last_claimed_at, training_bubble_next_due_at,
+                       floater_last_scanned_at, floater_next_due_at, last_cooldown_tier,
+                       next_wake_min_at, next_wake_max_at, next_wake_at,
+                       farm_plots_json, cooldowns_json, updated_at
+                FROM real_engine_runtime_state
+                WHERE account_id = ?;
+                """,
+                (aid,),
+            ).fetchone()
+        return self._serialize_runtime_state_row(aid, row)
+
+    def update_real_engine_runtime_state(
+        self,
+        account_id: int,
+        *,
+        now_ms: int | None = None,
+        idle_chest_last_claimed_at: int | None = _UNSET,
+        idle_chest_next_due_at: int | None = _UNSET,
+        training_bubble_last_claimed_at: int | None = _UNSET,
+        training_bubble_next_due_at: int | None = _UNSET,
+        floater_last_scanned_at: int | None = _UNSET,
+        floater_next_due_at: int | None = _UNSET,
+        last_cooldown_tier: str | None = None,
+        next_wake_min_at: int | None = _UNSET,
+        next_wake_max_at: int | None = _UNSET,
+        next_wake_at: int | None = _UNSET,
+        farm_plots_replace: Mapping[int | str, Mapping[str, Any]] | None = None,
+        farm_plots_upsert: Mapping[int | str, Mapping[str, Any]] | None = None,
+        farm_plots_remove: Iterable[int | str] | None = None,
+        cooldowns_patch: Mapping[str, int | None] | None = None,
+    ) -> dict[str, Any]:
+        ts_ms = int(now_ms) if now_ms is not None else self._now_ms()
+        aid = int(account_id)
+
+        def _pick_ts(incoming: Any, current: int | None) -> int | None:
+            if incoming is _UNSET:
+                return current
+            return int(incoming) if incoming is not None else None
+
+        with self.transaction() as conn:
+            existing_row = conn.execute(
+                """
+                SELECT account_id, idle_chest_last_claimed_at, idle_chest_next_due_at,
+                       training_bubble_last_claimed_at, training_bubble_next_due_at,
+                       floater_last_scanned_at, floater_next_due_at, last_cooldown_tier,
+                       next_wake_min_at, next_wake_max_at, next_wake_at,
+                       farm_plots_json, cooldowns_json, updated_at
+                FROM real_engine_runtime_state
+                WHERE account_id = ?;
+                """,
+                (aid,),
+            ).fetchone()
+            cur = self._serialize_runtime_state_row(aid, existing_row)
+
+            next_idle_last = _pick_ts(idle_chest_last_claimed_at, cur["idleChestLastClaimedAt"])
+            next_idle_due = _pick_ts(idle_chest_next_due_at, cur["idleChestNextDueAt"])
+            next_train_last = _pick_ts(
+                training_bubble_last_claimed_at, cur["trainingBubbleLastClaimedAt"]
+            )
+            next_train_due = _pick_ts(
+                training_bubble_next_due_at, cur["trainingBubbleNextDueAt"]
+            )
+            next_floater_last = _pick_ts(floater_last_scanned_at, cur["floaterLastScannedAt"])
+            next_floater_due = _pick_ts(floater_next_due_at, cur["floaterNextDueAt"])
+            next_tier = (
+                str(last_cooldown_tier).strip()
+                if last_cooldown_tier is not None
+                else str(cur["lastCooldownTier"])
+            )
+            next_wake_min = _pick_ts(next_wake_min_at, cur["nextWakeMinAt"])
+            next_wake_max = _pick_ts(next_wake_max_at, cur["nextWakeMaxAt"])
+            next_wake = _pick_ts(next_wake_at, cur["nextWakeAt"])
+
+            if farm_plots_replace is not None:
+                next_plots = self._normalize_farm_plots(farm_plots_replace)
+            else:
+                next_plots = dict(cur["farmPlots"])
+                if farm_plots_remove is not None:
+                    for raw_idx in farm_plots_remove:
+                        next_plots.pop(str(raw_idx).strip(), None)
+                if farm_plots_upsert is not None:
+                    next_plots.update(self._normalize_farm_plots(farm_plots_upsert))
+
+            next_cooldowns = dict(cur["cooldowns"])
+            if cooldowns_patch is not None:
+                for cd_key, cd_val in cooldowns_patch.items():
+                    clean_cd = str(cd_key or "").strip()
+                    if not clean_cd:
+                        continue
+                    if cd_val is None:
+                        next_cooldowns.pop(clean_cd, None)
+                    else:
+                        next_cooldowns[clean_cd] = int(cd_val)
+
+            conn.execute(
+                """
+                INSERT INTO real_engine_runtime_state (
+                    account_id, idle_chest_last_claimed_at, idle_chest_next_due_at,
+                    training_bubble_last_claimed_at, training_bubble_next_due_at,
+                    floater_last_scanned_at, floater_next_due_at, last_cooldown_tier,
+                    next_wake_min_at, next_wake_max_at, next_wake_at,
+                    farm_plots_json, cooldowns_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(account_id) DO UPDATE SET
+                    idle_chest_last_claimed_at = excluded.idle_chest_last_claimed_at,
+                    idle_chest_next_due_at = excluded.idle_chest_next_due_at,
+                    training_bubble_last_claimed_at = excluded.training_bubble_last_claimed_at,
+                    training_bubble_next_due_at = excluded.training_bubble_next_due_at,
+                    floater_last_scanned_at = excluded.floater_last_scanned_at,
+                    floater_next_due_at = excluded.floater_next_due_at,
+                    last_cooldown_tier = excluded.last_cooldown_tier,
+                    next_wake_min_at = excluded.next_wake_min_at,
+                    next_wake_max_at = excluded.next_wake_max_at,
+                    next_wake_at = excluded.next_wake_at,
+                    farm_plots_json = excluded.farm_plots_json,
+                    cooldowns_json = excluded.cooldowns_json,
+                    updated_at = excluded.updated_at;
+                """,
+                (
+                    aid,
+                    next_idle_last,
+                    next_idle_due,
+                    next_train_last,
+                    next_train_due,
+                    next_floater_last,
+                    next_floater_due,
+                    next_tier,
+                    next_wake_min,
+                    next_wake_max,
+                    next_wake,
+                    json.dumps(next_plots, ensure_ascii=False),
+                    json.dumps(next_cooldowns, ensure_ascii=False),
+                    ts_ms,
+                ),
+            )
+            saved_row = conn.execute(
+                """
+                SELECT account_id, idle_chest_last_claimed_at, idle_chest_next_due_at,
+                       training_bubble_last_claimed_at, training_bubble_next_due_at,
+                       floater_last_scanned_at, floater_next_due_at, last_cooldown_tier,
+                       next_wake_min_at, next_wake_max_at, next_wake_at,
+                       farm_plots_json, cooldowns_json, updated_at
+                FROM real_engine_runtime_state
+                WHERE account_id = ?;
+                """,
+                (aid,),
+            ).fetchone()
+        return self._serialize_runtime_state_row(aid, saved_row)
 
 
 

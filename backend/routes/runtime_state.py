@@ -3,14 +3,29 @@
 from __future__ import annotations
 
 import copy
+import re
+from pathlib import Path
 from typing import Any, Literal, Mapping
 
 from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import FileResponse
 
 from backend.engine.capabilities import resolve_account_card_capabilities
 from backend.store.database import StateStore
 
 router = APIRouter(prefix="/api/game-accounts", tags=["runtime-state"])
+artifacts_router = APIRouter(prefix="/api/runtime-artifacts", tags=["runtime-artifacts"])
+
+_SAFE_SNAPSHOT_FILENAME_RE = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.(png|webp|jpg|jpeg)$",
+    re.IGNORECASE,
+)
+_SNAPSHOT_MEDIA_TYPES: dict[str, str] = {
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+}
 
 
 def _get_store(request: Request) -> StateStore:
@@ -184,6 +199,12 @@ async def get_account_evt_state(
             "limited": snap["limited"],
             "stale": snap["stale"],
             "runStatus": snap["runStatus"],
+            "startupReadyAtMs": snap["startupReadyAtMs"],
+            "startupGraceWaiting": snap["startupGraceWaiting"],
+            "serverNowMs": snap["serverNowMs"],
+            "yieldReason": snap["yieldReason"],
+            "yieldSource": snap["yieldSource"],
+            "yieldForegroundApp": snap["yieldForegroundApp"],
             "updatedAt": snap["updatedAt"],
             "unchanged": unchanged,
             "engineType": str(acc["engineBinding"].get("engineType", "mock")),
@@ -226,3 +247,47 @@ async def get_account_evt_history(
         "success": True,
         "data": result,
     }
+
+
+@artifacts_router.get("/snapshots/{account_id}/{filename:path}")
+async def get_runtime_snapshot_artifact(
+    account_id: int,
+    filename: str,
+    request: Request,
+) -> FileResponse:
+    """受限只读脱敏异常截图预览接口：严格校验角色 ID、安全文件名与目录边界，防止路径穿越与跨角色读取。"""
+    if account_id <= 0:
+        raise HTTPException(status_code=400, detail="非法角色档案 ID")
+
+    if (
+        not filename
+        or "/" in filename
+        or "\\" in filename
+        or ".." in filename
+        or "\x00" in filename
+        or not _SAFE_SNAPSHOT_FILENAME_RE.match(filename)
+    ):
+        raise HTTPException(status_code=400, detail="非法脱敏截图文件名")
+
+    artifacts_root = Path(request.app.state.runtime_artifacts_dir)
+    snapshots_root = (artifacts_root / "snapshots").resolve()
+    account_dir = (snapshots_root / str(account_id)).resolve()
+    if not account_dir.is_relative_to(snapshots_root):
+        raise HTTPException(status_code=400, detail="非法角色截图目录路径")
+
+    candidate = (account_dir / filename).resolve()
+    if not candidate.is_relative_to(account_dir):
+        raise HTTPException(status_code=400, detail="拒绝访问目录边界之外的文件")
+
+    if not candidate.is_file():
+        raise HTTPException(status_code=404, detail="脱敏现场截图不存在或已过期清理")
+
+    media_type = _SNAPSHOT_MEDIA_TYPES.get(candidate.suffix.lower(), "application/octet-stream")
+    return FileResponse(
+        candidate,
+        media_type=media_type,
+        headers={
+            "Cache-Control": "private, max-age=300",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )

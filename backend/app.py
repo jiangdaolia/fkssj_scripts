@@ -20,8 +20,12 @@ from backend.routes.config_share import router as config_share_router
 from backend.routes.desired_config import router as desired_config_router
 from backend.routes.game_accounts import router as game_accounts_router
 from backend.routes.redeem_codes import router as redeem_codes_router
-from backend.routes.runtime_state import router as runtime_state_router
+from backend.routes.runtime_state import (
+    artifacts_router as runtime_artifacts_router,
+    router as runtime_state_router,
+)
 from backend.routes.world_map import router as world_map_router
+from backend.runtime_version import RuntimeVersionTracker
 from backend.schema.assets import DEFAULT_ASSETS_DIR, load_static_asset_bundle
 from backend.store.database import StateStore
 
@@ -35,6 +39,7 @@ def create_app(
     db_path: Path | None = None,
     assets_dir: Path | None = None,
     frontend_dist_dir: Path | None = None,
+    runtime_artifacts_dir: Path | None = None,
     engines: Mapping[str, ExecutionEngine] | None = None,
     clock: Callable[[], int] | None = None,
     mock_seed: int = 20260420,
@@ -55,6 +60,11 @@ def create_app(
         if enable_mock_background_loop is not None
         else (clock is None)
     )
+    runtime_tracker = RuntimeVersionTracker(
+        REPO_ROOT / "backend",
+        resolved_dist_dir,
+        repo_root=REPO_ROOT,
+    )
 
     assets = load_static_asset_bundle(resolved_assets_dir)
     store = StateStore(resolved_db_path, clock=clock)
@@ -72,9 +82,17 @@ def create_app(
         enable_background_loop=resolved_bg_loop,
         tick_interval_seconds=mock_tick_interval_seconds,
     )
+    resolved_artifacts_dir = (
+        Path(runtime_artifacts_dir)
+        if runtime_artifacts_dir is not None
+        else resolved_db_path.parent / "runtime-artifacts"
+    )
     default_real_engine = RealExecutionEngine(
         sink,
         clock=clock,
+        runtime_artifacts_dir=resolved_artifacts_dir,
+        auto_bind_platform_ports=True,
+        enable_background_loop=True,
     )
     resolved_engines: dict[str, ExecutionEngine] = {
         "mock": default_mock_engine,
@@ -102,6 +120,9 @@ def create_app(
             await lifecycle.shutdown()
             if isinstance(active_mock, MockEngine):
                 await active_mock.stop_background_loop()
+            active_real = resolved_engines.get("wechat_vision")
+            if isinstance(active_real, RealExecutionEngine):
+                await active_real.shutdown()
 
     application = FastAPI(
         title="疯狂水世界本地托管控制台",
@@ -116,6 +137,8 @@ def create_app(
     application.state.engines = resolved_engines
     application.state.frontend_dist_dir = resolved_dist_dir
     application.state.world_maps_dir = resolved_db_path.parent / "world-maps"
+    application.state.runtime_artifacts_dir = resolved_artifacts_dir
+    application.state.runtime_version_tracker = runtime_tracker
 
     @application.get("/api/health")
     async def get_health() -> dict[str, Any]:
@@ -128,6 +151,7 @@ def create_app(
                 "frontendHosted": index_exists,
                 "database": store.get_database_health(),
                 "assets": assets.health_summary,
+                "runtime": runtime_tracker.evaluate(),
             },
         }
 
@@ -136,6 +160,7 @@ def create_app(
     application.include_router(catalog_overrides_router)
     application.include_router(config_share_router)
     application.include_router(runtime_state_router)
+    application.include_router(runtime_artifacts_router)
     application.include_router(redeem_codes_router)
     application.include_router(world_map_router)
 

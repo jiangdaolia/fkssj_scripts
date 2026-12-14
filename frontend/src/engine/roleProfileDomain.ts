@@ -65,9 +65,52 @@ export function isRoleActivelyRunning(role: Pick<RoleProfile, 'isStarted' | 'run
   return (
     role.isStarted ||
     role.runStatus === 'running' ||
+    role.runStatus === 'cooling' ||
+    role.runStatus === 'yielding' ||
+    role.runStatus === 'paused' ||
     role.runStatus === 'resting' ||
     role.runStatus === 'starting'
   )
+}
+
+type StartupRole = Pick<RoleProfile, 'isStarted' | 'runStatus' | 'startupReadyAtMs' | 'startupGraceWaiting'>
+
+const NON_STARTUP_STATUSES = new Set<RoleProfile['runStatus']>([
+  'paused', 'stopping', 'error', 'offline', 'resting', 'yielding',
+])
+
+export function getStartupRemainingSeconds(role: StartupRole, effectiveNowMs: number): number | null {
+  if (!role.isStarted || NON_STARTUP_STATUSES.has(role.runStatus) || role.startupReadyAtMs == null) {
+    return null
+  }
+  const remainingSeconds = Math.ceil((role.startupReadyAtMs - effectiveNowMs) / 1000)
+  return remainingSeconds > 0 ? remainingSeconds : null
+}
+
+export function isStartupGraceWaiting(
+  role: Pick<RoleProfile, 'isStarted' | 'runStatus' | 'startupGraceWaiting'>
+): boolean {
+  return (
+    role.isStarted &&
+    (role.runStatus === 'running' || role.runStatus === 'starting') &&
+    role.startupGraceWaiting === true
+  )
+}
+
+export function canPauseRole(role: StartupRole, effectiveNowMs = Date.now()): boolean {
+  return (
+    role.isStarted &&
+    (role.runStatus === 'running' ||
+      role.runStatus === 'cooling' ||
+      role.runStatus === 'yielding' ||
+      role.runStatus === 'resting' ||
+      getStartupRemainingSeconds(role, effectiveNowMs) !== null ||
+      isStartupGraceWaiting(role))
+  )
+}
+
+export function canResumeRole(role: Pick<RoleProfile, 'isStarted' | 'runStatus'>): boolean {
+  return role.isStarted && role.runStatus === 'paused'
 }
 
 export function createDeleteGuardState(role: RoleProfile): DeleteGuardState {
@@ -156,18 +199,38 @@ export function computeMovedRoleIds(
   return ids
 }
 
-export function deriveRoleStatusPresentation(role: RoleProfile): {
-  dotClass: 'running' | 'resting' | 'stopped' | 'syncing' | 'offline'
+export type RoleStatusDotClass =
+  | 'running'
+  | 'cooling'
+  | 'yielding'
+  | 'paused'
+  | 'resting'
+  | 'stopped'
+  | 'syncing'
+  | 'offline'
+  | 'error'
+
+export function deriveRoleStatusPresentation(role: RoleProfile, effectiveNowMs = Date.now()): {
+  dotClass: RoleStatusDotClass
   statusText: string
   statusColor: string
   engineBadgeText: string
   engineCapabilityNote: string
 } {
-  let dotClass: 'running' | 'resting' | 'stopped' | 'syncing' | 'offline' = 'stopped'
+  let dotClass: RoleStatusDotClass = 'stopped'
   let statusText = '已停止 · 离线快照保留'
   let statusColor = '#64748b'
 
-  if (role.runStatus === 'starting') {
+  const startupSeconds = getStartupRemainingSeconds(role, effectiveNowMs)
+  if (startupSeconds !== null) {
+    dotClass = 'syncing'
+    statusText = `启动缓冲中 (${startupSeconds}s)`
+    statusColor = '#0284c7'
+  } else if (isStartupGraceWaiting(role)) {
+    dotClass = 'syncing'
+    statusText = '启动缓冲 · 等待撤手（请松开键鼠）'
+    statusColor = '#0284c7'
+  } else if (role.runStatus === 'starting') {
     dotClass = 'syncing'
     statusText = '待同步 · 启动同步中...'
     statusColor = '#0284c7'
@@ -176,13 +239,25 @@ export function deriveRoleStatusPresentation(role: RoleProfile): {
     statusText = '待同步 · 停止收尾中...'
     statusColor = '#0284c7'
   } else if (role.runStatus === 'error') {
-    dotClass = 'offline'
-    statusText = '异常 · 执行引擎启停失败'
+    dotClass = 'error'
+    statusText = '安全熔断 · 已保护性停机'
     statusColor = '#dc2626'
   } else if (role.runStatus === 'offline') {
     dotClass = 'offline'
     statusText = '离线 · 等待引擎重连'
     statusColor = '#dc2626'
+  } else if (role.runStatus === 'paused') {
+    dotClass = 'paused'
+    statusText = '手动暂停中'
+    statusColor = '#c2410c'
+  } else if (role.runStatus === 'yielding') {
+    dotClass = 'yielding'
+    statusText = formatHumanYieldStatus(role.yieldReason)
+    statusColor = '#7c3aed'
+  } else if (role.runStatus === 'cooling') {
+    dotClass = 'cooling'
+    statusText = '轮间冷却中'
+    statusColor = '#0f766e'
   } else if (role.runStatus === 'resting') {
     dotClass = 'resting'
     statusText = '托管休息中'
@@ -203,4 +278,9 @@ export function deriveRoleStatusPresentation(role: RoleProfile): {
       ? '尚未实现模块展示静态空态'
       : '尚未实现（当前为模拟数据）',
   }
+}
+
+export function formatHumanYieldStatus(reason?: string | null): string {
+  const trimmed = reason?.trim()
+  return trimmed ? `人工退让中 · ${trimmed}` : '人工退让中'
 }

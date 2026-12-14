@@ -1,0 +1,448 @@
+"""拟人化输入装饰器与 9 类高危付费硬黑名单最终防线（ADR-0006 / ADR-0007）。
+
+核心安全与拟人化不变量：
+1. 双重付费硬黑名单防线：每次点击在抖动前（pre_jitter）与截断二维高斯抖动后（post_jitter）均强制
+   校验全部 9 类高危付费/特权坐标矩形；任一阶段命中均立即记录零误触拦截日志并抛出 ForbiddenClickError，
+   绝不向下游 InputDriver 发出任何点击事件。
+2. 截断二维高斯安全半径抖动：jitter_scale == 0 时 100% 确定性直通原坐标与零延迟；jitter_scale > 0 时
+   落点严格收敛在 safe_radius_px * jitter_scale 欧氏半径内。
+3. 对数正态停顿 + 低概率长尾微走神停顿 + 秒产连点节流停顿：全部走可切片（50~100ms）可中断等待。
+4. 贝塞尔变速拖拽（农田收割/播种、视口平移）：采用二次贝塞尔曲线与 ease-in-out 变速曲线，并在
+   try/finally 中确保收到任意中断信号时立即停止后续 mouse_move 并 100% 自动补发 mouse_up 释放按压态。
+"""
+
+from __future__ import annotations
+
+import math
+import random
+from dataclasses import dataclass
+from typing import Literal
+
+from backend.vision.calibration import (
+    DEFAULT_CALIBRATION,
+    REF_WIN_H,
+    REF_WIN_W,
+    SHADOWABLE_BACKGROUND_ZONE,
+    VerifiedAnchorProof,
+    VisionCalibration,
+    is_valid_verified_anchor_proof,
+)
+from backend.vision.ports import (
+    ForbiddenClickError,
+    HumanActivityMonitor,
+    InputDriver,
+    InterruptCheck,
+    OperationInterruptedError,
+    RuntimeClock,
+)
+
+
+@dataclass(frozen=True)
+class HumanizedInputConfig:
+    """拟人化输入参数配置（测试态设置 jitter_scale=0.0 即可 100% 确定性直通）。"""
+
+    jitter_scale: float = 1.0
+    default_safe_radius_px: float = 8.0
+    action_lognorm_mu: float = -1.2
+    action_lognorm_sigma: float = 0.45
+    action_pause_bounds_s: tuple[float, float] = (0.12, 1.15)
+    wander_probability: float = 0.06
+    wander_range_s: tuple[float, float] = (1.6, 3.8)
+    instant_craft_interval_s: tuple[float, float] = (0.16, 0.34)
+    drag_duration_range_s: tuple[float, float] = (0.32, 0.58)
+    drag_steps: int = 12
+    drag_end_dwell_s: float = 0.08
+    wait_slice_s: float = 0.05
+
+    def __post_init__(self) -> None:
+        if self.jitter_scale < 0.0:
+            raise ValueError(f"jitter_scale must be >= 0, got {self.jitter_scale}")
+        if self.default_safe_radius_px < 0.0:
+            raise ValueError(
+                f"default_safe_radius_px must be >= 0, got {self.default_safe_radius_px}"
+            )
+        if self.drag_steps < 1:
+            raise ValueError(f"drag_steps must be >= 1, got {self.drag_steps}")
+        if self.wait_slice_s <= 0.0:
+            raise ValueError(f"wait_slice_s must be > 0, got {self.wait_slice_s}")
+
+
+@dataclass(frozen=True)
+class ForbiddenClickInterception:
+    """被硬黑名单拦截的高危点击审计记录。"""
+
+    timestamp_s: float
+    zone_name: str
+    x: float
+    y: float
+    original_x: float
+    original_y: float
+    stage: Literal["pre_jitter", "post_jitter"]
+    label: str = ""
+
+
+class HumanizedInputDriver:
+    """实现 InputDriver Protocol 的拟人化安全装饰器。"""
+
+    def __init__(
+        self,
+        *,
+        inner: InputDriver,
+        clock: RuntimeClock,
+        calibration: VisionCalibration | None = None,
+        config: HumanizedInputConfig | None = None,
+        rng: random.Random | None = None,
+        activity_monitor: HumanActivityMonitor | None = None,
+        interrupt_check: InterruptCheck | None = None,
+    ) -> None:
+        self.inner = inner
+        self.clock = clock
+        self.calibration = DEFAULT_CALIBRATION if calibration is None else calibration
+        self.config = HumanizedInputConfig() if config is None else config
+        self.rng = random.Random() if rng is None else rng
+        self.activity_monitor = activity_monitor
+        self._explicit_interrupt_check = interrupt_check
+        self._interceptions: list[ForbiddenClickInterception] = []
+
+    @property
+    def interceptions(self) -> tuple[ForbiddenClickInterception, ...]:
+        """返回全部已被硬黑名单阻断的点击审计记录。"""
+        return tuple(self._interceptions)
+
+    def set_interrupt_check(self, interrupt_check: InterruptCheck | None) -> None:
+        """绑定外部状态机中断检查回调（用于 Web/悬浮条手动暂停、人工退让与锁屏即时中断）。"""
+        self._explicit_interrupt_check = interrupt_check
+
+    # ------------------------------------------------------------------
+    # Safety & Interruption helpers
+    # ------------------------------------------------------------------
+
+    def _check_interrupt(self) -> str | None:
+        if self._explicit_interrupt_check is not None:
+            reason = self._explicit_interrupt_check()
+            if reason is not None:
+                return reason
+        if self.activity_monitor is not None:
+            if self.activity_monitor.is_emergency_stopped():
+                return "emergency_stop"
+            ev = self.activity_monitor.poll_interrupt()
+            if ev is not None:
+                return ev.kind
+        return None
+
+    def _raise_if_interrupted(self) -> None:
+        reason = self._check_interrupt()
+        if reason is not None:
+            raise OperationInterruptedError(reason, signal_kind=reason)
+
+    def _guard_forbidden_point(
+        self,
+        x: float,
+        y: float,
+        *,
+        original_x: float,
+        original_y: float,
+        stage: Literal["pre_jitter", "post_jitter"],
+        label: str,
+        exempt_zones: frozenset[str] = frozenset(),
+    ) -> None:
+        hit = self.calibration.check_forbidden_click(x, y, exempt_zones=exempt_zones)
+        if hit is not None:
+            self._interceptions.append(
+                ForbiddenClickInterception(
+                    timestamp_s=self.clock.monotonic(),
+                    zone_name=hit,
+                    x=float(x),
+                    y=float(y),
+                    original_x=float(original_x),
+                    original_y=float(original_y),
+                    stage=stage,
+                    label=label,
+                )
+            )
+            raise ForbiddenClickError(
+                zone_name=hit,
+                x=x,
+                y=y,
+                original_x=original_x,
+                original_y=original_y,
+                stage=stage,
+                label=label,
+            )
+
+    def _sample_truncated_gaussian_offset(self, max_radius: float) -> tuple[float, float]:
+        """采样截断二维高斯偏移 (dx, dy)，严格满足 hypot(dx, dy) <= max_radius。"""
+        if max_radius <= 0.0:
+            return (0.0, 0.0)
+        sigma = max_radius / 2.5
+        for _ in range(16):
+            dx = self.rng.gauss(0.0, sigma)
+            dy = self.rng.gauss(0.0, sigma)
+            dist = math.hypot(dx, dy)
+            if dist <= max_radius:
+                return (dx, dy)
+        # 极端采样尾部时径向投影回安全圆边界，严格保界
+        dx = self.rng.gauss(0.0, sigma)
+        dy = self.rng.gauss(0.0, sigma)
+        dist = math.hypot(dx, dy)
+        if dist <= 1e-9:
+            return (0.0, 0.0)
+        scale = max_radius / dist
+        return (dx * scale, dy * scale)
+
+    def _mark_script_input(self, duration_s: float = 0.06) -> None:
+        if self.activity_monitor is not None:
+            self.activity_monitor.mark_script_input_window(duration_s)
+
+    # ------------------------------------------------------------------
+    # Pause / Pacing API
+    # ------------------------------------------------------------------
+
+    def sleep_interruptible(self, duration_s: float) -> float:
+        """可切片中断等待（50~100ms 切片）。"""
+        if duration_s <= 0.0:
+            self._raise_if_interrupted()
+            return 0.0
+        return self.clock.sleep_interruptible(
+            duration_s,
+            interrupt_check=self._check_interrupt,
+            slice_s=self.config.wait_slice_s,
+        )
+
+    def pause_action(self) -> float:
+        """动作间对数正态停顿 + 低概率长尾微走神停顿（jitter_scale=0 时返回 0）。"""
+        self._raise_if_interrupted()
+        if self.config.jitter_scale == 0.0:
+            return 0.0
+        raw = math.exp(self.rng.gauss(self.config.action_lognorm_mu, self.config.action_lognorm_sigma))
+        lo, hi = self.config.action_pause_bounds_s
+        base = max(lo, min(hi, raw))
+        extra = 0.0
+        if self.config.wander_probability > 0.0 and self.rng.random() < self.config.wander_probability:
+            w_lo, w_hi = self.config.wander_range_s
+            extra = self.rng.uniform(w_lo, w_hi)
+        duration = (base + extra) * self.config.jitter_scale
+        return self.sleep_interruptible(duration)
+
+    def pause_instant_craft(self) -> float:
+        """秒产连点节流停顿（jitter_scale=0 时返回 0）。"""
+        self._raise_if_interrupted()
+        if self.config.jitter_scale == 0.0:
+            return 0.0
+        lo, hi = self.config.instant_craft_interval_s
+        duration = self.rng.uniform(lo, hi) * self.config.jitter_scale
+        return self.sleep_interruptible(duration)
+
+    # ------------------------------------------------------------------
+    # InputDriver Protocol implementation
+    # ------------------------------------------------------------------
+
+    def click(
+        self,
+        x: float,
+        y: float,
+        *,
+        safe_radius_px: float | None = None,
+        label: str = "",
+    ) -> None:
+        self._click_with_exempt(
+            x,
+            y,
+            safe_radius_px=safe_radius_px,
+            label=label,
+            exempt_zones=frozenset(),
+        )
+
+    def click_verified_anchor(
+        self,
+        proof: VerifiedAnchorProof,
+        *,
+        safe_radius_px: float | None = None,
+        label: str = "",
+    ) -> None:
+        """点击由 OpenCVVisionPipeline / HudGate 基于当前实时帧签发的不可伪造模态/面板控件证明。
+
+        仅允许在已证实的非 clean_hud 模态/面板上下文中越过被遮挡的背景 `right_shop_and_packs_col`；
+        全部 8 类直接付费/钻石/VIP/扫荡按钮永远 100% 绝对零豁免。
+        """
+        if not is_valid_verified_anchor_proof(proof):
+            raise TypeError(
+                "click_verified_anchor 必须传入 OpenCVVisionPipeline / HudGate 签发的有效 VerifiedAnchorProof"
+            )
+        encoded_label = (
+            f"verified_anchor:{proof.anchor_name}:{proof.frame_id}|{label}"
+            if label
+            else f"verified_anchor:{proof.anchor_name}:{proof.frame_id}"
+        )
+        self._click_with_exempt(
+            proof.x,
+            proof.y,
+            safe_radius_px=safe_radius_px,
+            label=encoded_label,
+            exempt_zones=frozenset({SHADOWABLE_BACKGROUND_ZONE}),
+            verified_proof=proof,
+        )
+
+    def _click_with_exempt(
+        self,
+        x: float,
+        y: float,
+        *,
+        safe_radius_px: float | None,
+        label: str,
+        exempt_zones: frozenset[str],
+        verified_proof: VerifiedAnchorProof | None = None,
+    ) -> None:
+        self._raise_if_interrupted()
+        ox, oy = float(x), float(y)
+
+        # 第一道硬防线：抖动前校验原始目标坐标
+        self._guard_forbidden_point(
+            ox,
+            oy,
+            original_x=ox,
+            original_y=oy,
+            stage="pre_jitter",
+            label=label,
+            exempt_zones=exempt_zones,
+        )
+
+        # 截断二维高斯安全半径抖动（jitter_scale=0 时精确直通）
+        if self.config.jitter_scale == 0.0:
+            tx, ty = ox, oy
+        else:
+            base_radius = (
+                self.config.default_safe_radius_px
+                if safe_radius_px is None
+                else max(0.0, float(safe_radius_px))
+            )
+            eff_radius = base_radius * self.config.jitter_scale
+            dx, dy = self._sample_truncated_gaussian_offset(eff_radius)
+            tx = max(0.0, min(float(REF_WIN_W), ox + dx))
+            ty = max(0.0, min(float(REF_WIN_H), oy + dy))
+
+        # 第二道最终防线：抖动偏移后二次复检 9 类硬黑名单
+        self._guard_forbidden_point(
+            tx,
+            ty,
+            original_x=ox,
+            original_y=oy,
+            stage="post_jitter",
+            label=label,
+            exempt_zones=exempt_zones,
+        )
+
+        self._mark_script_input()
+        record_verified = getattr(self.inner, "record_verified_click", None)
+        if verified_proof is not None and callable(record_verified):
+            record_verified(tx, ty, proof=verified_proof, label=label)
+        else:
+            self.inner.click(tx, ty, safe_radius_px=0.0, label=label)
+
+    def mouse_down(self, x: float, y: float) -> None:
+        self._raise_if_interrupted()
+        ox, oy = float(x), float(y)
+        self._guard_forbidden_point(
+            ox, oy, original_x=ox, original_y=oy, stage="pre_jitter", label="mouse_down"
+        )
+        self._mark_script_input()
+        self.inner.mouse_down(ox, oy)
+
+    def mouse_move(self, x: float, y: float) -> None:
+        self._raise_if_interrupted()
+        self._mark_script_input()
+        self.inner.mouse_move(float(x), float(y))
+
+    def mouse_up(self, x: float, y: float) -> None:
+        # mouse_up 属于按压态安全回收动作，绝不被中断阻塞
+        self._mark_script_input()
+        self.inner.mouse_up(float(x), float(y))
+
+    def drag(
+        self,
+        start_x: float,
+        start_y: float,
+        end_x: float,
+        end_y: float,
+        *,
+        duration_s: float | None = None,
+        steps: int | None = None,
+        label: str = "",
+    ) -> None:
+        self._raise_if_interrupted()
+        sx, sy = float(start_x), float(start_y)
+        ex, ey = float(end_x), float(end_y)
+
+        # 起终点均须避开 9 类付费硬黑名单
+        self._guard_forbidden_point(
+            sx, sy, original_x=sx, original_y=sy, stage="pre_jitter", label=f"{label}:start"
+        )
+        self._guard_forbidden_point(
+            ex, ey, original_x=ex, original_y=ey, stage="pre_jitter", label=f"{label}:end"
+        )
+
+        n_steps = self.config.drag_steps if steps is None else max(1, int(steps))
+        if self.config.jitter_scale == 0.0:
+            eff_duration = 0.0
+            cx, cy = (sx + ex) / 2.0, (sy + ey) / 2.0
+        else:
+            if duration_s is None:
+                d_lo, d_hi = self.config.drag_duration_range_s
+                eff_duration = self.rng.uniform(d_lo, d_hi) * self.config.jitter_scale
+            else:
+                eff_duration = max(0.0, float(duration_s))
+            dx, dy = ex - sx, ey - sy
+            length = math.hypot(dx, dy)
+            if length > 1e-6:
+                nx, ny = -dy / length, dx / length
+                sign = -1.0 if self.rng.random() < 0.5 else 1.0
+                bend = self.rng.uniform(0.10, 0.22) * length * sign * self.config.jitter_scale
+                cx = max(0.0, min(float(REF_WIN_W), (sx + ex) / 2.0 + nx * bend))
+                cy = max(0.0, min(float(REF_WIN_H), (sy + ey) / 2.0 + ny * bend))
+            else:
+                cx, cy = sx, sy
+
+        # 构造二次贝塞尔曲线 + ease-in-out 变速点列
+        waypoints: list[tuple[float, float]] = []
+        for idx in range(1, n_steps + 1):
+            t = idx / n_steps
+            u = t * t * (3.0 - 2.0 * t)  # smoothstep 慢起 -> 中快 -> 慢停
+            inv = 1.0 - u
+            px = inv * inv * sx + 2.0 * inv * u * cx + u * u * ex
+            py = inv * inv * sy + 2.0 * inv * u * cy + u * u * ey
+            waypoints.append(
+                (
+                    max(0.0, min(float(REF_WIN_W), px)),
+                    max(0.0, min(float(REF_WIN_H), py)),
+                )
+            )
+
+        step_delay = (eff_duration / n_steps) if eff_duration > 0.0 else 0.0
+        last_x, last_y = sx, sy
+        self._mark_script_input()
+        self.inner.mouse_down(sx, sy)
+        try:
+            for px, py in waypoints:
+                self._raise_if_interrupted()
+                if step_delay > 0.0:
+                    self.sleep_interruptible(step_delay)
+                self._raise_if_interrupted()
+                self._mark_script_input()
+                self.inner.mouse_move(px, py)
+                last_x, last_y = px, py
+            if self.config.jitter_scale > 0.0 and self.config.drag_end_dwell_s > 0.0:
+                self.sleep_interruptible(self.config.drag_end_dwell_s * self.config.jitter_scale)
+        finally:
+            # 无论正常完成还是收到急停/暂停/人工退让中断，均 100% 自动补发 mouse_up 回收按压态
+            self._mark_script_input()
+            self.inner.mouse_up(last_x, last_y)
+
+    def type_text(self, text: str) -> None:
+        self._raise_if_interrupted()
+        self._mark_script_input()
+        self.inner.type_text(text)
+
+    def press_key(self, key: str) -> None:
+        self._raise_if_interrupted()
+        self._mark_script_input()
+        self.inner.press_key(key)

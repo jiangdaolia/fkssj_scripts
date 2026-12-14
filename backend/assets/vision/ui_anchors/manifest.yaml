@@ -1,0 +1,53 @@
+schemaVersion: 1
+clean_hud_anchors:
+  - hud_shortcut_equip
+  - hud_task_clipboard
+  - hud_bottom_alliance
+  - hud_bottom_world
+
+anchors:
+  hud_shortcut_equip:
+    file: hud_shortcut_equip.png
+    roi: [6, 839, 124, 954]
+    threshold: 0.78
+    description: 基地主界面左侧快捷栏第1格（装备厂复位锚点）
+  hud_task_clipboard:
+    file: hud_task_clipboard.png
+    roi: [4, 1329, 124, 1451]
+    threshold: 0.78
+    description: 基地主界面左下角任务剪贴板入口
+  hud_bottom_alliance:
+    file: hud_bottom_alliance.png
+    roi: [582, 1539, 706, 1671]
+    threshold: 0.80
+    description: 基地主界面底部导航栏联盟页签
+  hud_bottom_world:
+    file: hud_bottom_world.png
+    roi: [729, 1539, 861, 1671]
+    threshold: 0.80
+    description: 基地主界面底部导航栏世界页签（进入世界后切换为基地）
+  red_back_btn:
+    file: red_back_btn.png
+    roi: [16, 1509, 134, 1621]
+    threshold: 0.78
+    description: 子面板左下角红色返回箭头按钮
+  hud_return_to_base:
+    file: hud_return_to_base.png
+    roi: [729, 1539, 861, 1671]
+    threshold: 0.80
+    description: 世界大地图底部右下角回基地按钮
+  shortage_modal_close_x:
+    file: shortage_modal_close_x.png
+    roi: [735, 375, 840, 480]
+    threshold: 0.80
+    description: 所需产品不足模态框右上角关闭按钮
+  trade_close_x:
+    file: trade_close_x.png
+    roi: [770, 195, 890, 315]
+    threshold: 0.80
+    description: 贸易港口模态框右上角关闭按钮
+  hangup_close_x:
+    file: hangup_close_x.png
+    roi: [762, 295, 882, 415]
+    threshold: 0.80
+    description: 挂机奖励弹窗右上角关闭按钮

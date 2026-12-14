@@ -1,0 +1,316 @@
+"""公共接缝测试（Ticket #36 Slice 2）：阶段 1 视口复位、农田收割、动态 < / > 13/15 座生产建筑闭环建账、位移降级与资源收集器。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from backend.engine.protocol import EngineSink
+from backend.engine.safety_runtime import SafetyRuntime
+from backend.engine.scheduling_projector import project_scheduling_config
+from backend.store.database import StateStore
+from backend.vision.artifacts import SanitizedSnapshotStore
+from backend.vision.calibration import REF_WIN_H, REF_WIN_W
+from backend.vision.ports import OcrLine
+from backend.vision.templates import VisionTemplateStore
+from backend.vision.testing import build_offline_platform_ports
+
+
+def _paste_anchor(frame: np.ndarray, store: VisionTemplateStore, anchor_name: str) -> None:
+    anchor = store.get_ui_anchor(anchor_name)
+    th, tw = anchor.image_bgr.shape[:2]
+    cx, cy = anchor.roi.center
+    x1 = cx - tw // 2
+    y1 = cy - th // 2
+    frame[y1 : y1 + th, x1 : x1 + tw] = anchor.image_bgr
+
+
+def _make_clean_hud_frame(store: VisionTemplateStore) -> np.ndarray:
+    frame = np.full((REF_WIN_H, REF_WIN_W, 3), (180, 145, 90), dtype=np.uint8)
+    for name in store.clean_hud_anchor_names:
+        _paste_anchor(frame, store, name)
+    return frame
+
+
+def _make_panel_frame(store: VisionTemplateStore, color: tuple[int, int, int]) -> np.ndarray:
+    frame = np.full((REF_WIN_H, REF_WIN_W, 3), color, dtype=np.uint8)
+    _paste_anchor(frame, store, "red_back_btn")
+    return frame
+
+
+def _create_account_and_sink(tmp_path: Path) -> tuple[StateStore, EngineSink, int]:
+    store = StateStore(tmp_path / "stage1.db")
+    acc = store.create_account(
+        nickname="阶段1测试号",
+        channel="wechat",
+        server_name="1区",
+        server_no="1",
+        account_code="real-acc-s1",
+        sort_order=1,
+        engine_binding={"type": "wechat_vision", "windowTitle": "疯狂水世界"},
+        default_desired_config={},
+        default_card_prefs={},
+    )
+    return store, EngineSink(store), int(acc["id"])
+
+
+def _base_stage1_config() -> dict:
+    return {
+        "island": {
+            "farm": {"enabled": True, "harvest": True, "plantingEnabled": True, "plantMode": "demand"},
+            "factory": {"enabled": True, "gain": True, "produce": True, "demandProduce": True},
+        }
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "building_ring",
+    [
+        # 13 座常规已解锁生产建筑（对应 23 级实机闭环）
+        [
+            "金属厂 1级",
+            "海产厨房 4级",
+            "服装作坊 3级",
+            "日用品厂 3级",
+            "选种厂 2级",
+            "海水提取厂 3级",
+            "农作物厨房 2级",
+            "切鱼厂 4级",
+            "家具作坊 2级",
+            "材料厂 4级",
+            "药品厂 1级",
+            "玩具厂 1级",
+            "建材厂 2级",
+        ],
+        # 解锁新增第 14/15 座（含饰品厂与简称 军工厂 -> 兵工厂 归一）
+        [
+            "金属厂 2级",
+            "海产厨房 4级",
+            "服装作坊 3级",
+            "日用品厂 3级",
+            "选种厂 2级",
+            "海水提取厂 3级",
+            "农作物厨房 2级",
+            "切鱼厂 4级",
+            "家具作坊 2级",
+            "材料厂 4级",
+            "药品厂 1级",
+            "玩具厂 1级",
+            "建材厂 2级",
+            "饰品厂 1级",
+            "军工厂 1级",
+        ],
+    ],
+)
+async def test_stage1_dynamic_factory_loop_closes_on_start_building_for_13_and_15_buildings(
+    tmp_path: Path,
+    building_ring: list[str],
+) -> None:
+    """阶段 1 经装备厂复位视口，完成农田收割建账、按起点建筑名动态闭合 13/15 座工厂遍历并收取成品与资源收集器。"""
+    from backend.engine.stage0_2_pipeline import Stage0To2Pipeline
+
+    db, sink, account_id = _create_account_and_sink(tmp_path)
+    # 预先写入 2 块已知在种玉米地块（单块产额 5 => 在田预估 10）
+    await sink.upsert_farm_plots(
+        account_id,
+        {
+            "1": {"plotIndex": 1, "crop": "玉米", "plantedAt": 1_765_598_000_000},
+            "2": {"plotIndex": 2, "crop": "玉米", "plantedAt": 1_765_598_000_000},
+        },
+    )
+
+    tpl_store = VisionTemplateStore()
+    frames: list[tuple[str, np.ndarray]] = []
+    # 1. Farm panel frame
+    frames.append(("farm_panel", _make_panel_frame(tpl_store, (55, 95, 65))))
+    # 2. Factory ring frames + closing frame returning to starting building
+    ring_with_close = [*building_ring, building_ring[0]]
+    for idx, _title in enumerate(ring_with_close):
+        frames.append((f"fac_{idx}", _make_panel_frame(tpl_store, (60 + idx % 10, 70, 110))))
+    # 3. Base HUD frame for resource collector claim
+    frames.append(("collector_hud", _make_clean_hud_frame(tpl_store)))
+
+    bundle = build_offline_platform_ports(
+        frames=frames,
+        template_store=tpl_store,
+        jitter_scale=0.0,
+    )
+
+    # Farm OCR
+    bundle.ocr.register("farm_panel", "farm_header", [OcrLine("农田 空地:3 成熟:2", 0.99)])
+    bundle.ocr.register(
+        "farm_panel",
+        "farm_stock",
+        [OcrLine("小麦: 12", 0.99), OcrLine("玉米: 4", 0.98)],
+    )
+    bundle.ocr.register(
+        "farm_panel",
+        "farm_seed_stock",
+        [OcrLine("小麦种子: 8", 0.99), OcrLine("玉米种子: 6", 0.98)],
+    )
+
+    # Factory OCR for each building in the ring
+    for idx, title in enumerate(ring_with_close):
+        fid = f"fac_{idx}"
+        bundle.ocr.register(fid, "factory_title", [OcrLine(title, 0.99)])
+        if idx == 0:
+            # 起点 金属厂：有 可领取 成品，库存 粗铁 14/50，在产 2 槽，且首槽 3秒 触发动态秒产自校准
+            bundle.ocr.register(fid, "factory_claimable", [OcrLine("可领取", 0.99)])
+            bundle.ocr.register(
+                fid,
+                "factory_detail",
+                [OcrLine("粗铁", 0.99), OcrLine("库存: 14/50", 0.99)],
+            )
+            bundle.ocr.register(fid, "factory_queue", [OcrLine("粗铁 x2", 0.98)])
+            bundle.ocr.register(fid, "factory_slot1_countdown", [OcrLine("3秒", 0.99)])
+        elif "饰品厂" in title:
+            bundle.ocr.register(
+                fid,
+                "factory_detail",
+                [OcrLine("珍珠手环", 0.99), OcrLine("库存: 3/50", 0.99)],
+            )
+            bundle.ocr.register(fid, "factory_queue", [])
+        elif "军工厂" in title:
+            bundle.ocr.register(
+                fid,
+                "factory_detail",
+                [OcrLine("耐火砖", 0.99), OcrLine("库存: 6/50", 0.99)],
+            )
+            bundle.ocr.register(fid, "factory_queue", [OcrLine("耐火砖 x1", 0.98)])
+        elif "农作物厨房" in title:
+            bundle.ocr.register(
+                fid,
+                "factory_detail",
+                [OcrLine("酒精", 0.99), OcrLine("库存: 2/50", 0.99)],
+            )
+            bundle.ocr.register(fid, "factory_queue", [OcrLine("酒精 x3", 0.98)])
+        else:
+            bundle.ocr.register(
+                fid,
+                "factory_detail",
+                [OcrLine("淡水", 0.99), OcrLine("库存: 20/50", 0.99)],
+            )
+            bundle.ocr.register(fid, "factory_queue", [])
+
+    # Collector bubble OCR
+    bundle.ocr.register("collector_hud", "resource_collector_bubble", [OcrLine("可领取", 0.98)])
+
+    safety = SafetyRuntime(
+        ports=bundle.ports,
+        account_id=account_id,
+        epoch="ep-stage1-1",
+        sink=sink,
+    )
+    projection = project_scheduling_config(_base_stage1_config())
+    pipeline = Stage0To2Pipeline(
+        ports=bundle.ports,
+        safety=safety,
+        sink=sink,
+        account_id=account_id,
+        projection=projection,
+    )
+
+    res = await pipeline.run_stage1()
+
+    assert res.camera_reset is True
+    assert res.loop_closed is True
+    assert len(res.visited_buildings) == len(building_ring)
+    assert res.visited_buildings[0] == "金属厂"
+    if len(building_ring) == 15:
+        assert "饰品厂" in res.factories
+        assert "兵工厂" in res.factories
+        assert res.factories["兵工厂"].short_name == "军工厂"
+        assert res.stock["耐火砖"] == 6
+        assert res.in_progress["耐火砖"] == 1
+        assert res.free_slots_by_building["兵工厂"] == 5
+
+    # 金属厂：已点可领取、记录 Stock / InProgress / 空闲槽位、且 3秒 自校准落盘当日实测秒产
+    metal = res.factories["金属厂"]
+    assert metal.claimed_finished is True
+    assert metal.stock["粗铁"] == 14
+    assert metal.in_progress["粗铁"] == 2
+    assert metal.free_slots == 4
+    assert "粗铁" in res.observed_instant_items
+
+    ledger = db.get_real_engine_daily_ledger(account_id, now_ms=bundle.clock.now_ms())
+    assert "粗铁" in ledger["observedInstantItems"]
+
+    # 农田收割 + 台账在田玉米产额（2 块 * 5 = 10）合并进 in_progress
+    assert res.farm.harvested_plots == 2
+    assert res.farm.empty_plots == 3
+    assert res.stock["小麦"] == 12
+    assert res.stock["小麦种子"] == 8
+    assert res.in_progress["玉米"] == 10
+    assert res.in_progress["酒精"] == 3
+
+    # 资源收集器已收取，且全程零付费黑名单命中
+    assert res.collector.claimed is True
+    assert res.degraded_buildings == ()
+    bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
+
+
+@pytest.mark.asyncio
+async def test_stage1_degrades_displaced_building_locally_and_continues_remaining_factories_and_collector(
+    tmp_path: Path,
+) -> None:
+    """阶段 1 遇单建筑位移或标题识别失败时，仅当前 epoch 局部降级跳过并落盘脱敏截图，不中断其余工厂与资源收集器。"""
+    from backend.engine.stage0_2_pipeline import Stage0To2Pipeline
+
+    db, sink, account_id = _create_account_and_sink(tmp_path)
+    tpl_store = VisionTemplateStore()
+    snap_store = SanitizedSnapshotStore(artifacts_root=tmp_path / "snapshots")
+
+    frames = [
+        ("farm_panel", _make_panel_frame(tpl_store, (55, 95, 65))),
+        ("fac_0", _make_panel_frame(tpl_store, (60, 70, 110))),  # 金属厂
+        ("fac_bad", _make_panel_frame(tpl_store, (62, 72, 112))),  # 位移/未知标题建筑
+        ("fac_2", _make_panel_frame(tpl_store, (64, 74, 114))),  # 材料厂
+        ("fac_close", _make_panel_frame(tpl_store, (60, 70, 110))),  # 回到金属厂闭环
+        ("collector_hud", _make_clean_hud_frame(tpl_store)),
+    ]
+
+    bundle = build_offline_platform_ports(
+        frames=frames,
+        template_store=tpl_store,
+        jitter_scale=0.0,
+    )
+    bundle.ocr.register("farm_panel", "farm_header", [OcrLine("农田 空地:1 成熟:0", 0.99)])
+    bundle.ocr.register("fac_0", "factory_title", [OcrLine("金属厂 1级", 0.99)])
+    bundle.ocr.register("fac_0", "factory_detail", [OcrLine("粗铁", 0.99), OcrLine("库存: 10/50", 0.99)])
+    # fac_bad 无法识别合法常驻生产建筑标题
+    bundle.ocr.register("fac_bad", "factory_title", [OcrLine("??未知弹窗??", 0.40)])
+    bundle.ocr.register("fac_2", "factory_title", [OcrLine("材料厂 4级", 0.99)])
+    bundle.ocr.register("fac_2", "factory_detail", [OcrLine("布匹", 0.99), OcrLine("库存: 18/50", 0.99)])
+    bundle.ocr.register("fac_close", "factory_title", [OcrLine("金属厂 1级", 0.99)])
+    bundle.ocr.register("collector_hud", "resource_collector_bubble", [OcrLine("可领取", 0.99)])
+
+    safety = SafetyRuntime(
+        ports=bundle.ports,
+        account_id=account_id,
+        epoch="ep-stage1-degrade",
+        sink=sink,
+        snapshot_store=snap_store,
+    )
+    projection = project_scheduling_config(_base_stage1_config())
+    pipeline = Stage0To2Pipeline(
+        ports=bundle.ports,
+        safety=safety,
+        sink=sink,
+        account_id=account_id,
+        projection=projection,
+    )
+
+    res = await pipeline.run_stage1()
+
+    assert res.loop_closed is True
+    assert "金属厂" in res.factories
+    assert "材料厂" in res.factories
+    assert res.stock["布匹"] == 18
+    assert len(res.degraded_buildings) == 1
+    assert safety.run_status != "error"
+    assert safety.degradation.build_module_alert("工厂") is not None
+    assert res.collector.claimed is True
+    bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)

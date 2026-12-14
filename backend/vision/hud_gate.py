@@ -1,0 +1,733 @@
+"""干净 HUD 四锚点门禁、P0–P3 严格白名单消解与强制引导/未知遮挡零盲点熔断（ADR-0005 / ADR-0006）。
+
+绝不导入任何 PyObjC / macOS 框架；全部识别与输入通过 PlatformPorts 六端口注入。
+核心安全不变量：
+1. 未通过干净 HUD 四锚点 + 无红返回 + 无缺货模态门禁前，绝不放行任何业务阶段任务；
+2. 非 前往获取 上下文检出 NPC 对白或白色引导手指，零点击立即要求触发安全熔断；
+3. P0（所需产品不足）-> P1（祝贺遮罩 / 离线收益 / 明确安全 ✕）-> P2（无 ✕ 跨天海报 今日不再弹出 + 左侧暗区）
+   -> P3（红返回 / 回基地）严格按优先级消解；
+4. 单次门禁封顶 6 步、连续 2 步画面无变化或防抖复检后仍未命中白名单的未知遮挡，零盲点试探点击并触发安全熔断。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import Enum
+from typing import Literal
+
+import numpy as np
+
+from backend.vision.artifacts import RollingJsonlTrajectoryLogger
+from backend.vision.calibration import REF_TITLE_H, VerifiedAnchorProof
+from backend.vision.humanized_input import HumanizedInputDriver
+from backend.vision.pipeline import has_red_back_btn
+from backend.vision.ports import (
+    CapturedFrame,
+    HudAnchorCheckResult,
+    InterruptCheck,
+    OcrLine,
+    OperationInterruptedError,
+    PlatformPorts,
+)
+
+# 标准 894×1674 基准坐标系下的弹窗与引导识别 ROI
+NPC_DIALOGUE_ROI: tuple[int, int, int, int] = (70, 1180, 825, 1490)
+TUTORIAL_GUIDE_ROI: tuple[int, int, int, int] = (120, 480, 775, 1180)
+MODAL_HEADER_ROI: tuple[int, int, int, int] = (180, 260, 720, 560)
+POSTER_BANNER_ROI: tuple[int, int, int, int] = (150, 260, 860, 580)
+POSTER_LOWER_NOTE_ROI: tuple[int, int, int, int] = (150, 1200, 760, 1420)
+MODAL_FOOTER_ROI: tuple[int, int, int, int] = (180, 1440, 720, 1650)
+CROSS_DAY_CHECKBOX_ROI: tuple[int, int, int, int] = (220, 1550, 660, 1660)
+
+# 经实证与 9 类付费硬黑名单核验的默认白名单安全点击点（全部避开 8 类直接付费区）
+SHORTAGE_CLOSE_X_FALLBACK: tuple[float, float] = (782.0, 425.0)
+CONGRATS_SAFE_BLANK_PT: tuple[float, float] = (560.0, 1545.0)
+CROSS_DAY_CHECKBOX_PT: tuple[float, float] = (339.0, 1632.0)
+CROSS_DAY_LEFT_DIM_PT: tuple[float, float] = (180.0, 1490.0)
+RED_BACK_FALLBACK_PT: tuple[float, float] = (75.0, 1565.0)
+RETURN_TO_BASE_FALLBACK_PT: tuple[float, float] = (795.0, 1630.0)
+
+NPC_DIALOGUE_KEYWORDS: tuple[str, ...] = (
+    "指挥官",
+    "点击建造",
+    "解锁新建筑",
+    "升级引导",
+    "新手引导",
+    "剧情对话",
+    "NPC对白",
+    "继续对话",
+)
+
+TUTORIAL_FINGER_KEYWORDS: tuple[str, ...] = (
+    "白色引导手指",
+    "引导手指",
+    "白手指",
+    "新手引导",
+    "升级引导",
+    "点击这里",
+    "点击建造",
+)
+
+CONGRATS_OVERLAY_KEYWORDS: tuple[str, ...] = (
+    "恭喜获得",
+    "获得奖励",
+    "恭喜升级",
+    "点击空白处",
+    "点击任意位置",
+    "点击屏幕继续",
+    "离线收益",
+    "挂机收益",
+)
+
+CROSS_DAY_NO_POPUP_KEYWORDS: tuple[str, ...] = (
+    "今日不再弹出",
+    "不再弹出",
+    "今日不再提示",
+)
+
+PROMO_POSTER_KEYWORDS: tuple[str, ...] = (
+    "首充送",
+    "首充礼包",
+    "首充豪礼",
+    "限时礼包",
+    "超值礼包",
+    "特惠礼包",
+    "每日特惠",
+    "累充",
+    "活动海报",
+)
+
+SAFE_CLOSE_X_ANCHOR_NAMES: tuple[str, ...] = (
+    "hangup_close_x",
+    "trade_close_x",
+    "modal_close_x",
+)
+
+
+class FaultCode(str, Enum):
+    """安全熔断与局部降级标准错误码。"""
+
+    UNKNOWN_BLOCKING_MODAL = "UNKNOWN_BLOCKING_MODAL"
+    HUD_GATE_MAX_STEPS_EXCEEDED = "HUD_GATE_MAX_STEPS_EXCEEDED"
+    HUD_GATE_NO_FRAME_CHANGE = "HUD_GATE_NO_FRAME_CHANGE"
+    FORCED_TUTORIAL_GUIDE = "FORCED_TUTORIAL_GUIDE"
+    EMERGENCY_STOP = "EMERGENCY_STOP"
+    WINDOW_LOST_TIMEOUT = "WINDOW_LOST_TIMEOUT"
+    WINDOW_FOREGROUND_FAILED = "WINDOW_FOREGROUND_FAILED"
+    RECONNECT_EXHAUSTED = "RECONNECT_EXHAUSTED"
+    BUILDING_LOCATION_DEGRADED = "BUILDING_LOCATION_DEGRADED"
+
+
+@dataclass(frozen=True)
+class HudGateConfig:
+    """干净 HUD 门禁与分级消解参数（封顶 6 步、连续 2 步无变化熔断）。"""
+
+    max_steps: int = 6
+    max_unchanged_steps: int = 2
+    debounce_delay_s: float = 0.35
+    post_click_settle_s: float = 0.30
+    sub_click_delay_s: float = 0.12
+    frame_diff_threshold: float = 1.5
+    wait_slice_s: float = 0.05
+
+    def __post_init__(self) -> None:
+        if self.max_steps < 1:
+            raise ValueError(f"max_steps must be >= 1, got {self.max_steps}")
+        if self.max_unchanged_steps < 1:
+            raise ValueError(f"max_unchanged_steps must be >= 1, got {self.max_unchanged_steps}")
+
+
+@dataclass(frozen=True)
+class GateResolutionAction:
+    """单步 P0–P3 白名单消解审计记录。"""
+
+    step: int
+    priority: Literal["P0", "P1", "P2", "P3"]
+    action: str
+    coords: tuple[tuple[float, float], ...]
+    frame_id: str
+    detail: str = ""
+
+
+@dataclass(frozen=True)
+class HudGateResult:
+    """干净 HUD 门禁执行结果。"""
+
+    passed: bool
+    steps_taken: int
+    actions: tuple[GateResolutionAction, ...] = ()
+    requires_circuit_breaker: bool = False
+    fault_code: FaultCode | None = None
+    reason: str = ""
+    last_frame: CapturedFrame | None = None
+    hud_check: HudAnchorCheckResult | None = None
+
+
+def compute_canvas_frame_mad(prev_frame_ref: np.ndarray, curr_frame_ref: np.ndarray) -> float:
+    """计算两帧基准 9:16 游戏画布区（去除顶栏）的平均绝对像素差，用于判断点击后画面是否变化。"""
+    if prev_frame_ref.shape != curr_frame_ref.shape:
+        return 255.0
+    prev_canvas = prev_frame_ref[REF_TITLE_H:, :].astype(np.int16)
+    curr_canvas = curr_frame_ref[REF_TITLE_H:, :].astype(np.int16)
+    if prev_canvas.size == 0:
+        return 0.0
+    return float(np.mean(np.abs(prev_canvas - curr_canvas)))
+
+
+class HudGate:
+    """基地干净 HUD 四锚点门禁与 P0–P3 严格白名单消解器。"""
+
+    def __init__(
+        self,
+        ports: PlatformPorts,
+        *,
+        config: HudGateConfig | None = None,
+        interrupt_check: InterruptCheck | None = None,
+        trajectory_logger: RollingJsonlTrajectoryLogger | None = None,
+    ) -> None:
+        self.ports = ports
+        self.config = HudGateConfig() if config is None else config
+        self._explicit_interrupt_check = interrupt_check
+        self._trajectory = trajectory_logger
+
+    # ------------------------------------------------------------------
+    # Interrupt & Input helpers
+    # ------------------------------------------------------------------
+
+    def _check_interrupt(self) -> str | None:
+        if self._explicit_interrupt_check is not None:
+            reason = self._explicit_interrupt_check()
+            if reason is not None:
+                return reason
+        monitor = self.ports.activity_monitor
+        if monitor.is_emergency_stopped():
+            return "emergency_stop"
+        ev = monitor.poll_interrupt()
+        if ev is not None:
+            return ev.kind
+        return None
+
+    def _raise_if_interrupted(self) -> None:
+        reason = self._check_interrupt()
+        if reason is not None:
+            raise OperationInterruptedError(reason, signal_kind=reason)
+
+    def _sleep_interruptible(self, duration_s: float) -> None:
+        if duration_s <= 0.0:
+            self._raise_if_interrupted()
+            return
+        self.ports.clock.sleep_interruptible(
+            duration_s,
+            interrupt_check=self._check_interrupt,
+            slice_s=self.config.wait_slice_s,
+        )
+
+    def _click_safe(self, x: float, y: float, *, label: str) -> None:
+        self._raise_if_interrupted()
+        self.ports.input_driver.click(x, y, label=label)
+
+    def _click_verified_proof(
+        self,
+        proof: VerifiedAnchorProof,
+        *,
+        label: str,
+    ) -> None:
+        self._raise_if_interrupted()
+        driver = self.ports.input_driver
+        if isinstance(driver, HumanizedInputDriver):
+            driver.click_verified_anchor(proof, label=label)
+        else:
+            record_verified = getattr(driver, "record_verified_click", None)
+            if callable(record_verified):
+                record_verified(proof.x, proof.y, proof=proof, label=label)
+            else:
+                driver.click(proof.x, proof.y, label=f"verified_anchor:{proof.anchor_name}:{proof.frame_id}|{label}")
+
+    def _issue_modal_proof(
+        self,
+        frame: CapturedFrame,
+        *,
+        anchor_name: str,
+        expected_pt: tuple[float, float] | None = None,
+        panel_verified: bool = False,
+    ) -> VerifiedAnchorProof | None:
+        issuer = getattr(self.ports.vision, "issue_modal_control_proof", None)
+        if callable(issuer):
+            return issuer(
+                frame.frame_bgr,
+                frame_id=frame.frame_id,
+                anchor_name=anchor_name,
+                expected_pt=expected_pt,
+                panel_verified=panel_verified,
+            )
+        return None
+
+    def _safe_ocr_text(
+        self,
+        frame: CapturedFrame,
+        roi: tuple[int, int, int, int],
+        *,
+        roi_name: str,
+    ) -> tuple[str, list[OcrLine]]:
+        try:
+            lines = self.ports.vision.ocr_roi(
+                frame.frame_bgr,
+                roi,
+                frame_id=frame.frame_id,
+                roi_name=roi_name,
+            )
+        except RuntimeError:
+            return "", []
+        return "".join(line.text for line in lines), lines
+
+    def _safe_match_anchor(self, frame: CapturedFrame, anchor_name: str):
+        try:
+            return self.ports.vision.match_ui_anchor(frame.frame_bgr, anchor_name)
+        except KeyError:
+            return None
+
+    def _log_trajectory(
+        self,
+        *,
+        account_id: int | None,
+        epoch: str,
+        stage: str,
+        action: str,
+        outcome: str,
+        detail: str = "",
+        meta: dict | None = None,
+    ) -> None:
+        if self._trajectory is None or account_id is None:
+            return
+        self._trajectory.record_step(
+            account_id=account_id,
+            epoch=epoch,
+            stage=stage,
+            action=action,
+            outcome=outcome,
+            detail=detail,
+            meta=meta,
+        )
+
+    # ------------------------------------------------------------------
+    # Classifiers (Forced Tutorial & P0-P3 Whitelist)
+    # ------------------------------------------------------------------
+
+    def detect_forced_tutorial(
+        self,
+        frame: CapturedFrame,
+        *,
+        in_go_get_context: bool = False,
+    ) -> str | None:
+        """非 前往获取 上下文中检测升级强制引导（NPC 对白框或白色引导手指）；命中返回原因文案。"""
+        if in_go_get_context:
+            return None
+
+        # 1. 可选白手指模板匹配（如本机覆盖库或种子库提供了 white_guide_finger）
+        finger_match = self._safe_match_anchor(frame, "white_guide_finger")
+        if finger_match is not None and finger_match.matched:
+            return f"检测到白色引导手指模板（score={finger_match.score:.2f}）"
+
+        # 2. 底部 NPC 对白框 OCR 检测
+        npc_text, _ = self._safe_ocr_text(frame, NPC_DIALOGUE_ROI, roi_name="npc_dialogue")
+        if npc_text:
+            for kw in NPC_DIALOGUE_KEYWORDS:
+                if kw in npc_text:
+                    return f"检测到升级强制引导 NPC 对白（命中关键词：{kw}）"
+
+        # 3. 画面中部白色引导手指/新手引导 OCR 检测
+        guide_text, _ = self._safe_ocr_text(frame, TUTORIAL_GUIDE_ROI, roi_name="tutorial_guide")
+        if guide_text:
+            for kw in TUTORIAL_FINGER_KEYWORDS:
+                if kw in guide_text:
+                    return f"检测到升级强制引导提示/白手指（命中关键词：{kw}）"
+
+        return None
+
+    def _classify_p0_to_p3(
+        self,
+        frame: CapturedFrame,
+    ) -> tuple[Literal["P0", "P1", "P2", "P3"], str, str, tuple[tuple[float, float, VerifiedAnchorProof | None], ...]] | None:
+        """按 P0 -> P1 -> P2 -> P3 严格白名单顺序分类当前遮挡并返回待执行点击计划。
+
+        返回 `(priority, action_name, detail, click_plan)`，
+        其中 `click_plan` 元素为 `(x, y, VerifiedAnchorProof | None)`；未命中任何白名单则返回 None。
+        """
+        vision = self.ports.vision
+
+        # P0: 所需产品不足缺货钻石弹窗 -> 仅点击右上角安全 ✕，绝不触碰 购买 💎
+        try:
+            shortage_triggered, shortage_text = vision.detect_shortage_modal(
+                frame.frame_bgr, frame_id=frame.frame_id
+            )
+        except RuntimeError:
+            shortage_triggered, shortage_text = False, ""
+        if shortage_triggered:
+            proof = self._issue_modal_proof(
+                frame,
+                anchor_name="shortage_modal_close_x",
+                expected_pt=SHORTAGE_CLOSE_X_FALLBACK,
+                panel_verified=True,
+            )
+            if proof is not None:
+                return (
+                    "P0",
+                    "dismiss_shortage_modal",
+                    f"关闭所需产品不足模态框（OCR={shortage_text!r}）",
+                    ((proof.x, proof.y, proof),),
+                )
+
+        # P1a: 明确安全 ✕ 模态弹窗（挂机奖励/离线收益/贸易港口/标准模态关闭按钮）
+        for anchor_name in SAFE_CLOSE_X_ANCHOR_NAMES:
+            proof = self._issue_modal_proof(
+                frame,
+                anchor_name=anchor_name,
+                expected_pt=None,
+                panel_verified=False,
+            )
+            if proof is not None:
+                return (
+                    "P1",
+                    f"dismiss_safe_close_x:{anchor_name}",
+                    f"点击白名单安全关闭按钮 {anchor_name} (score={proof.score:.2f})",
+                    ((proof.x, proof.y, proof),),
+                )
+
+        # P1b: 祝贺遮罩 / 离线收益无 ✕ 奖励浮层（点击底部安全空白处关闭）
+        header_text, _ = self._safe_ocr_text(frame, MODAL_HEADER_ROI, roi_name="modal_header")
+        footer_text, _ = self._safe_ocr_text(frame, MODAL_FOOTER_ROI, roi_name="modal_footer")
+        combined_modal_text = f"{header_text} {footer_text}"
+        for kw in CONGRATS_OVERLAY_KEYWORDS:
+            if kw in combined_modal_text:
+                return (
+                    "P1",
+                    "dismiss_congrats_overlay",
+                    f"点击底部安全空白关闭祝贺/收益遮罩（命中：{kw}）",
+                    ((CONGRATS_SAFE_BLANK_PT[0], CONGRATS_SAFE_BLANK_PT[1], None),),
+                )
+
+        # P2: 无 ✕ 跨天活动海报 -> 优先勾选 今日不再弹出（避开 factory_auto_produce_vip 红线），再点击左侧暗区收起
+        cross_day_text, cross_day_lines = self._safe_ocr_text(
+            frame, CROSS_DAY_CHECKBOX_ROI, roi_name="cross_day_checkbox"
+        )
+        cross_day_combined = f"{cross_day_text} {footer_text}"
+        if any(kw in cross_day_combined for kw in CROSS_DAY_NO_POPUP_KEYWORDS):
+            cb_x, cb_y = CROSS_DAY_CHECKBOX_PT
+            for line in cross_day_lines:
+                if any(kw in line.text for kw in CROSS_DAY_NO_POPUP_KEYWORDS):
+                    bx1, by1, bx2, by2 = line.bbox
+                    if bx2 > bx1 and by2 > by1:
+                        cand_x = float(CROSS_DAY_CHECKBOX_ROI[0] + bx1 + 12)
+                        cand_y = float(CROSS_DAY_CHECKBOX_ROI[1] + (by1 + by2) / 2.0)
+                        # 严守 8 类直接付费红线：确保绝不落入 factory_auto_produce_vip (240..480, 1515..1620)
+                        if 232.0 <= cand_x <= 488.0 and 1507.0 <= cand_y <= 1628.0:
+                            cand_y = 1632.0
+                        cb_x, cb_y = cand_x, cand_y
+                        break
+            return (
+                "P2",
+                "dismiss_cross_day_poster",
+                "勾选 今日不再弹出 并点击左侧暗区收起无 ✕ 跨天活动海报",
+                (
+                    (cb_x, cb_y, None),
+                    (CROSS_DAY_LEFT_DIM_PT[0], CROSS_DAY_LEFT_DIM_PT[1], None),
+                ),
+            )
+
+        # P2b: 无 ✕ 且无「今日不再弹出」的首充/限时礼包推广海报 -> 经 OCR 正向识别后仅点击安全边缘暗区关闭
+        poster_banner_text, _ = self._safe_ocr_text(
+            frame, POSTER_BANNER_ROI, roi_name="poster_banner"
+        )
+        poster_lower_text, _ = self._safe_ocr_text(
+            frame, POSTER_LOWER_NOTE_ROI, roi_name="poster_lower_note"
+        )
+        promo_combined = f"{header_text} {poster_banner_text} {poster_lower_text}"
+        for kw in PROMO_POSTER_KEYWORDS:
+            if kw in promo_combined:
+                return (
+                    "P2",
+                    "dismiss_promo_poster_dim_margin",
+                    f"点击安全边缘暗区收起推广/首充海报（命中：{kw}）",
+                    ((CROSS_DAY_LEFT_DIM_PT[0], CROSS_DAY_LEFT_DIM_PT[1], None),),
+                )
+
+        # P3a: 左下角红色返回箭头按钮（退出子面板）
+        red_match = self._safe_match_anchor(frame, "red_back_btn")
+        if (red_match is not None and red_match.matched) or has_red_back_btn(frame.frame_bgr):
+            if red_match is not None and red_match.matched:
+                rx, ry = float(red_match.center[0]), float(red_match.center[1])
+            else:
+                rx, ry = RED_BACK_FALLBACK_PT
+            return (
+                "P3",
+                "click_red_back_btn",
+                "点击左下角红返回按钮退出当前子面板",
+                ((rx, ry, None),),
+            )
+
+        # P3b: 世界大地图底部右下角回基地按钮（点击底栏安全区 y >= 1630，严避 resident_active_refresh 730..845, 1515..1615）
+        base_match = self._safe_match_anchor(frame, "hud_return_to_base")
+        if base_match is not None and base_match.matched:
+            bx = float(base_match.center[0])
+            by = max(float(base_match.center[1]), RETURN_TO_BASE_FALLBACK_PT[1])
+            return (
+                "P3",
+                "click_return_to_base",
+                f"点击世界大地图回基地按钮 (score={base_match.score:.2f})",
+                ((bx, by, None),),
+            )
+
+        return None
+
+    # ------------------------------------------------------------------
+    # Public Gate Entrypoint
+    # ------------------------------------------------------------------
+
+    def ensure_clean_hud(
+        self,
+        *,
+        in_go_get_context: bool = False,
+        account_id: int | None = None,
+        epoch: str = "",
+        stage: str = "hud_gate",
+        initial_frame: CapturedFrame | None = None,
+    ) -> HudGateResult:
+        """校验并收敛至基地干净 HUD（四锚点命中且无红返回）；任一不可恢复场景零盲点返回安全熔断结论。"""
+        actions: list[GateResolutionAction] = []
+        consecutive_unchanged = 0
+        prev_frame: CapturedFrame | None = None
+
+        for step_idx in range(self.config.max_steps + 1):
+            self._raise_if_interrupted()
+            if step_idx == 0 and initial_frame is not None:
+                frame = initial_frame
+            else:
+                frame = self.ports.window.capture_frame()
+
+            # 1. 非 前往获取 上下文先查升级强制引导（NPC 对白 / 白手指）-> 零点击立即熔断
+            tutorial_reason = self.detect_forced_tutorial(
+                frame, in_go_get_context=in_go_get_context
+            )
+            if tutorial_reason is not None:
+                self._log_trajectory(
+                    account_id=account_id,
+                    epoch=epoch,
+                    stage=stage,
+                    action="forced_tutorial_detected",
+                    outcome="circuit_breaker",
+                    detail=tutorial_reason,
+                    meta={"frameId": frame.frame_id},
+                )
+                return HudGateResult(
+                    passed=False,
+                    steps_taken=len(actions),
+                    actions=tuple(actions),
+                    requires_circuit_breaker=True,
+                    fault_code=FaultCode.FORCED_TUTORIAL_GUIDE,
+                    reason=tutorial_reason,
+                    last_frame=frame,
+                )
+
+            # 2. 若已执行过上一步点击，校验画面是否发生变化（连续 2 步无变化立即熔断）
+            if prev_frame is not None:
+                mad = compute_canvas_frame_mad(prev_frame.frame_bgr, frame.frame_bgr)
+                if mad < self.config.frame_diff_threshold:
+                    consecutive_unchanged += 1
+                else:
+                    consecutive_unchanged = 0
+                if consecutive_unchanged >= self.config.max_unchanged_steps:
+                    reason = (
+                        f"干净 HUD 门禁连续 {consecutive_unchanged} 步点击后画面无变化"
+                        f"（MAD={mad:.2f}），疑似界面卡死或透明模态拦截"
+                    )
+                    self._log_trajectory(
+                        account_id=account_id,
+                        epoch=epoch,
+                        stage=stage,
+                        action="no_frame_change_abort",
+                        outcome="circuit_breaker",
+                        detail=reason,
+                        meta={"mad": round(mad, 3), "steps": len(actions)},
+                    )
+                    return HudGateResult(
+                        passed=False,
+                        steps_taken=len(actions),
+                        actions=tuple(actions),
+                        requires_circuit_breaker=True,
+                        fault_code=FaultCode.HUD_GATE_NO_FRAME_CHANGE,
+                        reason=reason,
+                        last_frame=frame,
+                    )
+
+            # 3. 校验干净 HUD 四锚点 + 无红返回 + 无 P0 缺货模态
+            hud_check = self.ports.vision.check_clean_hud(frame.frame_bgr)
+            try:
+                shortage_now, _ = self.ports.vision.detect_shortage_modal(
+                    frame.frame_bgr, frame_id=frame.frame_id
+                )
+            except RuntimeError:
+                shortage_now = False
+
+            if hud_check.is_clean_hud and not shortage_now:
+                self._log_trajectory(
+                    account_id=account_id,
+                    epoch=epoch,
+                    stage=stage,
+                    action="clean_hud_verified",
+                    outcome="passed",
+                    detail=f"四锚点命中且无红返回（共消解 {len(actions)} 步）",
+                    meta={"steps": len(actions), "frameId": frame.frame_id},
+                )
+                return HudGateResult(
+                    passed=True,
+                    steps_taken=len(actions),
+                    actions=tuple(actions),
+                    requires_circuit_breaker=False,
+                    fault_code=None,
+                    reason="",
+                    last_frame=frame,
+                    hud_check=hud_check,
+                )
+
+            # 4. 达到 6 步消解上限仍未回到干净 HUD -> 严禁第 7 次点击，立即触发安全熔断
+            if step_idx >= self.config.max_steps:
+                reason = (
+                    f"干净 HUD 门禁已达最大消解上限（{self.config.max_steps} 步）"
+                    f"仍未回到基地主界面（缺失锚点：{', '.join(hud_check.missing_anchors) or '红返回存在'}）"
+                )
+                self._log_trajectory(
+                    account_id=account_id,
+                    epoch=epoch,
+                    stage=stage,
+                    action="max_steps_exceeded",
+                    outcome="circuit_breaker",
+                    detail=reason,
+                    meta={"steps": len(actions), "missingAnchors": list(hud_check.missing_anchors)},
+                )
+                return HudGateResult(
+                    passed=False,
+                    steps_taken=len(actions),
+                    actions=tuple(actions),
+                    requires_circuit_breaker=True,
+                    fault_code=FaultCode.HUD_GATE_MAX_STEPS_EXCEEDED,
+                    reason=reason,
+                    last_frame=frame,
+                    hud_check=hud_check,
+                )
+
+            # 5. 按 P0–P3 严格白名单分类当前遮挡
+            plan = self._classify_p0_to_p3(frame)
+            if plan is None:
+                # 未知遮挡：先等待防抖再抓一帧复检，复检仍未知则零盲点试探直接触发安全熔断
+                self._sleep_interruptible(self.config.debounce_delay_s)
+                recheck_frame = self.ports.window.capture_frame()
+
+                tutorial_recheck = self.detect_forced_tutorial(
+                    recheck_frame, in_go_get_context=in_go_get_context
+                )
+                if tutorial_recheck is not None:
+                    return HudGateResult(
+                        passed=False,
+                        steps_taken=len(actions),
+                        actions=tuple(actions),
+                        requires_circuit_breaker=True,
+                        fault_code=FaultCode.FORCED_TUTORIAL_GUIDE,
+                        reason=tutorial_recheck,
+                        last_frame=recheck_frame,
+                    )
+
+                recheck_hud = self.ports.vision.check_clean_hud(recheck_frame.frame_bgr)
+                try:
+                    recheck_shortage, _ = self.ports.vision.detect_shortage_modal(
+                        recheck_frame.frame_bgr, frame_id=recheck_frame.frame_id
+                    )
+                except RuntimeError:
+                    recheck_shortage = False
+
+                if recheck_hud.is_clean_hud and not recheck_shortage:
+                    return HudGateResult(
+                        passed=True,
+                        steps_taken=len(actions),
+                        actions=tuple(actions),
+                        requires_circuit_breaker=False,
+                        last_frame=recheck_frame,
+                        hud_check=recheck_hud,
+                    )
+
+                frame = recheck_frame
+                hud_check = recheck_hud
+                plan = self._classify_p0_to_p3(frame)
+                if plan is None:
+                    reason = (
+                        "防抖复检后仍检测到未命中 P0–P3 白名单的未知遮挡，"
+                        "严格执行零盲点原则并触发安全熔断"
+                    )
+                    self._log_trajectory(
+                        account_id=account_id,
+                        epoch=epoch,
+                        stage=stage,
+                        action="unknown_blocking_modal",
+                        outcome="circuit_breaker",
+                        detail=reason,
+                        meta={
+                            "frameId": frame.frame_id,
+                            "missingAnchors": list(hud_check.missing_anchors),
+                        },
+                    )
+                    return HudGateResult(
+                        passed=False,
+                        steps_taken=len(actions),
+                        actions=tuple(actions),
+                        requires_circuit_breaker=True,
+                        fault_code=FaultCode.UNKNOWN_BLOCKING_MODAL,
+                        reason=reason,
+                        last_frame=frame,
+                        hud_check=hud_check,
+                    )
+
+            priority, action_name, detail, click_plan = plan
+            executed_coords: list[tuple[float, float]] = []
+            for sub_idx, (tx, ty, verified_proof) in enumerate(click_plan):
+                if sub_idx > 0:
+                    self._sleep_interruptible(self.config.sub_click_delay_s)
+                if verified_proof is not None:
+                    self._click_verified_proof(
+                        verified_proof,
+                        label=f"{priority.lower()}:{action_name}",
+                    )
+                else:
+                    self._click_safe(tx, ty, label=f"{priority.lower()}:{action_name}")
+                executed_coords.append((tx, ty))
+
+            record = GateResolutionAction(
+                step=len(actions) + 1,
+                priority=priority,
+                action=action_name,
+                coords=tuple(executed_coords),
+                frame_id=frame.frame_id,
+                detail=detail,
+            )
+            actions.append(record)
+            self._log_trajectory(
+                account_id=account_id,
+                epoch=epoch,
+                stage=stage,
+                action=f"{priority}:{action_name}",
+                outcome="clicked",
+                detail=detail,
+                meta={"step": record.step, "coords": executed_coords, "frameId": frame.frame_id},
+            )
+
+            prev_frame = frame
+            self._sleep_interruptible(self.config.post_click_settle_s)
+
+        # 防御性兜底（正常循环在 step_idx == max_steps 已返回）
+        return HudGateResult(
+            passed=False,
+            steps_taken=len(actions),
+            actions=tuple(actions),
+            requires_circuit_breaker=True,
+            fault_code=FaultCode.HUD_GATE_MAX_STEPS_EXCEEDED,
+            reason="干净 HUD 门禁超过最大步数上限",
+            last_frame=prev_frame,
+        )

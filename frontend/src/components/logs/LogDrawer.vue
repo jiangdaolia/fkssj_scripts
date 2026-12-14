@@ -2,9 +2,22 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { message } from 'ant-design-vue'
 import {
+  buildRuntimeSnapshotArtifactUrl,
   fetchEvtHistoryWithGoneFallback,
   runtimeLogsApi,
 } from '../../api/runtimeLogsApi'
+import { getServerClockOffsetMs } from '../../engine/roleLifecycleDomain'
+import {
+  canPauseRole,
+  canResumeRole,
+  getStartupRemainingSeconds,
+  isStartupGraceWaiting,
+} from '../../engine/roleProfileDomain'
+import {
+  consoleStore,
+  pauseSingleRole,
+  resumeSingleRole,
+} from '../../stores/consoleStore'
 import {
   LOG_POLL_INTERVAL_MS,
   applyEvtStateUpdate,
@@ -29,6 +42,7 @@ import type {
   CardPreferences,
   EventStreamState,
   EvtHistoryItem,
+  EvtStatePayload,
   RuntimeProjectionState,
 } from '../../types/logDrawer'
 import CardManagerModal from './CardManagerModal.vue'
@@ -52,6 +66,7 @@ const cardManagerOpen = ref(false)
 const loadingInitial = ref(false)
 const loadingOlder = ref(false)
 const draggingCardModule = ref<string | null>(null)
+const expandedSnapshotEventIds = ref<Record<string, boolean>>({})
 
 const cardPrefs = ref<CardPreferences>(sanitizeCardPreferences(null))
 const projectionState = ref<RuntimeProjectionState>(createEmptyRuntimeProjectionState())
@@ -60,6 +75,7 @@ const eventStream = ref<EventStreamState>(createInitialEventStreamState())
 const isTimelineAtTop = ref(true)
 const timelineContainerRef = ref<HTMLElement | null>(null)
 const nowTickMs = ref(Date.now())
+const snapshotClockOffsetMs = ref(0)
 
 let uiClockInterval: ReturnType<typeof setInterval> | null = null
 let activeLoadToken = 0
@@ -101,24 +117,96 @@ const renderedCards = computed(() => {
 
 const hiddenCardCount = computed(() => cardPrefs.value.hidden.length)
 
-const effectiveOnline = computed(
-  () => Boolean(activeRole.value?.isStarted && projectionState.value.online)
+const activeRoleBusy = computed(() =>
+  activeRole.value ? consoleStore.busyRoleIds.includes(activeRole.value.id) : false
 )
 
-const effectiveRunStatus = computed(() => {
-  if (!activeRole.value?.isStarted) return 'stopped'
-  return projectionState.value.runStatus || activeRole.value.runStatus
+const useRoleRuntime = computed(() => {
+  const role = activeRole.value
+  const snapshot = projectionState.value
+  return Boolean(role && (
+    activeRoleBusy.value || !snapshot.epoch ||
+    (role.serverNowMs !== undefined && role.serverNowMs >= (snapshot.serverNowMs ?? -Infinity))
+  ))
 })
+
+const currentRuntime = computed(() => useRoleRuntime.value ? activeRole.value : projectionState.value)
+
+const effectiveOnline = computed(() => Boolean(activeRole.value?.isStarted && (
+  useRoleRuntime.value ? activeRole.value.isOnline : projectionState.value.online
+)))
+
+const effectiveRunStatus = computed(() => {
+  const runStatus = currentRuntime.value?.runStatus
+  if (runStatus === 'error' || activeRole.value?.runStatus === 'error') return 'error'
+  return activeRole.value?.isStarted ? runStatus ?? activeRole.value.runStatus : 'stopped'
+})
+
+const effectiveNowMs = computed(() => nowTickMs.value + (
+  useRoleRuntime.value ? consoleStore.serverClockOffsetMs : snapshotClockOffsetMs.value
+))
+const startupRole = computed(() => ({
+  isStarted: Boolean(activeRole.value?.isStarted),
+  runStatus: effectiveRunStatus.value as RoleProfile['runStatus'],
+  startupReadyAtMs: currentRuntime.value?.startupReadyAtMs,
+  startupGraceWaiting: currentRuntime.value?.startupGraceWaiting,
+}))
+const startupSeconds = computed(() => getStartupRemainingSeconds(startupRole.value, effectiveNowMs.value))
+const startupGraceWaiting = computed(() => isStartupGraceWaiting(startupRole.value))
+
+const bannerAlertType = computed<'error' | 'warning' | 'info'>(() => {
+  if (bannerState.value.kind === 'error') return 'error'
+  if (bannerState.value.kind === 'offline' || bannerState.value.kind === 'paused') {
+    return 'warning'
+  }
+  return 'info'
+})
+
+const activeRolePauseState = computed(() => ({
+  canPause: canPauseRole(startupRole.value, effectiveNowMs.value),
+  canResume: canResumeRole(startupRole.value),
+}))
+
+async function handleDrawerPauseOrResume(action: 'pause' | 'resume'): Promise<void> {
+  if (!activeRole.value) return
+  const ok =
+    action === 'pause'
+      ? await pauseSingleRole(activeRole.value.id)
+      : await resumeSingleRole(activeRole.value.id)
+  if (ok) {
+    await pollDualChannelsIncremental()
+  }
+}
+
+function resolveEventSnapshotUrl(ev: EvtHistoryItem): string | null {
+  return buildRuntimeSnapshotArtifactUrl(activeRole.value?.id, ev.meta?.snapshotPath)
+}
+
+function toggleEventSnapshotPreview(eventId: string): void {
+  expandedSnapshotEventIds.value = {
+    ...expandedSnapshotEventIds.value,
+    [eventId]: !expandedSnapshotEventIds.value[eventId],
+  }
+}
 
 const bannerState = computed(() =>
   deriveOfflineBannerState({
     nickname: activeRole.value?.nickname ?? '当前角色',
     isStarted: Boolean(activeRole.value?.isStarted),
-    online: projectionState.value.online,
+    online: effectiveOnline.value,
     runStatus: effectiveRunStatus.value,
     updatedAt: projectionState.value.updatedAt,
+    startupSeconds: startupSeconds.value,
+    startupGraceWaiting: startupGraceWaiting.value,
+    yieldReason: currentRuntime.value?.yieldReason,
   })
 )
+
+function applySnapshot(payload: EvtStatePayload, receivedAtMs: number) {
+  nowTickMs.value = Date.now()
+  snapshotClockOffsetMs.value = getServerClockOffsetMs(payload.serverNowMs, receivedAtMs)
+  projectionState.value = applyEvtStateUpdate(projectionState.value, payload)
+}
 
 const bufferedBannerText = computed(() =>
   formatBufferedEventsBannerText(eventStream.value.bufferedEvents.length)
@@ -156,11 +244,14 @@ async function loadFullRoleSnapshotAndHeadHistory(accountId: number): Promise<vo
 
   projectionState.value = createEmptyRuntimeProjectionState(effectiveEngineType.value)
   eventStream.value = createInitialEventStreamState()
+  expandedSnapshotEventIds.value = {}
   isTimelineAtTop.value = true
 
   try {
-    const [statePayload, historyPayload, serverPrefs] = await Promise.all([
-      runtimeLogsApi.getEvtState({ id: accountId }),
+    const [{ statePayload, receivedAtMs }, historyPayload, serverPrefs] = await Promise.all([
+      runtimeLogsApi.getEvtState({ id: accountId }).then((statePayload) => ({
+        statePayload, receivedAtMs: Date.now(),
+      })),
       runtimeLogsApi.getEvtHistory({
         id: accountId,
         direction: 'older',
@@ -172,7 +263,7 @@ async function loadFullRoleSnapshotAndHeadHistory(accountId: number): Promise<vo
 
     if (token !== activeLoadToken) return
 
-    projectionState.value = applyEvtStateUpdate(projectionState.value, statePayload)
+    applySnapshot(statePayload, receivedAtMs)
     eventStream.value = applyInitialOrResetHistoryPage(
       eventStream.value,
       historyPayload,
@@ -211,7 +302,7 @@ async function pollDualChannelsIncremental(): Promise<void> {
     if (token !== activeLoadToken) return
 
     const epochReset = Boolean(prevEpoch && statePayload.epoch && prevEpoch !== statePayload.epoch)
-    projectionState.value = applyEvtStateUpdate(projectionState.value, statePayload)
+    applySnapshot(statePayload, Date.now())
 
     const modFilter = resolveHistoryModuleParam()
     if (epochReset || !eventStream.value.liveCursor) {
@@ -391,6 +482,7 @@ function onDocVisibilityChange() {
 }
 
 function startTimersAndListeners() {
+  nowTickMs.value = Date.now()
   poller.start()
   if (typeof document !== 'undefined') {
     document.addEventListener('visibilitychange', onDocVisibilityChange)
@@ -480,6 +572,23 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="lh-right">
+            <a-button
+              v-if="activeRole && activeRolePauseState.canResume"
+              size="small"
+              type="primary"
+              :loading="activeRoleBusy"
+              @click="handleDrawerPauseOrResume('resume')"
+            >
+              继续运行
+            </a-button>
+            <a-button
+              v-else-if="activeRole && activeRolePauseState.canPause"
+              size="small"
+              :loading="activeRoleBusy"
+              @click="handleDrawerPauseOrResume('pause')"
+            >
+              手动暂停
+            </a-button>
             <a-checkbox v-model:checked="autoRefreshEnabled">
               <span style="font-size: 12.5px">60秒自动刷新（后台暂停）</span>
             </a-checkbox>
@@ -533,7 +642,7 @@ onBeforeUnmount(() => {
       <main class="logs-body">
         <a-alert
           v-if="bannerState.visible"
-          :type="bannerState.kind === 'offline' ? 'warning' : 'info'"
+          :type="bannerAlertType"
           show-icon
           style="margin-bottom: 14px; border-radius: 10px"
           :message="bannerState.title"
@@ -568,6 +677,9 @@ onBeforeUnmount(() => {
                     :snapshot-updated-at-ms="projectionState.updatedAt"
                     :online="effectiveOnline"
                     :run-status="effectiveRunStatus"
+                    :startup-seconds="startupSeconds"
+                    :startup-grace-waiting="Boolean(startupRole?.startupGraceWaiting)"
+                    :yield-reason="currentRuntime?.yieldReason"
                     :stale="projectionState.stale"
                     :account-id="activeRole?.id ?? null"
                     :module-events="eventsByModule[card.module] || []"
@@ -651,6 +763,37 @@ onBeforeUnmount(() => {
                     <span v-for="(kv, kIdx) in ev.kv" :key="kIdx" class="tl-kv">
                       {{ kv.label }}: {{ kv.value }}
                     </span>
+                  </div>
+
+                  <div v-if="resolveEventSnapshotUrl(ev)" class="tl-snapshot-box">
+                    <div class="tl-snapshot-actions">
+                      <button
+                        type="button"
+                        class="tl-snapshot-toggle"
+                        @click="toggleEventSnapshotPreview(ev.id)"
+                      >
+                        {{
+                          expandedSnapshotEventIds[ev.id]
+                            ? '收起脱敏现场截图'
+                            : '查看脱敏现场截图'
+                        }}
+                      </button>
+                      <a
+                        :href="resolveEventSnapshotUrl(ev)!"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        class="tl-snapshot-link"
+                      >
+                        新窗口打开
+                      </a>
+                    </div>
+                    <img
+                      v-if="expandedSnapshotEventIds[ev.id]"
+                      :src="resolveEventSnapshotUrl(ev)!"
+                      :alt="`${ev.title} 脱敏现场截图`"
+                      class="tl-snapshot-img"
+                      loading="lazy"
+                    />
                   </div>
                 </div>
 
@@ -937,6 +1080,49 @@ onBeforeUnmount(() => {
   color: #466075;
   padding: 1px 6px;
   border-radius: 5px;
+}
+
+.tl-snapshot-box {
+  margin-top: 6px;
+  padding-top: 5px;
+  border-top: 1px dashed #d5e3ed;
+}
+
+.tl-snapshot-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.tl-snapshot-toggle {
+  border: 1px solid #c5dae8;
+  background: #f0f7fc;
+  color: #1f668c;
+  border-radius: 6px;
+  padding: 2px 8px;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.tl-snapshot-toggle:hover {
+  background: #e2f1fa;
+}
+
+.tl-snapshot-link {
+  font-size: 11.5px;
+  color: #497b96;
+  text-decoration: underline;
+}
+
+.tl-snapshot-img {
+  display: block;
+  margin-top: 6px;
+  max-width: 100%;
+  max-height: 320px;
+  border-radius: 6px;
+  border: 1px solid #d5e3ed;
+  background: #f8fbfd;
+  object-fit: contain;
 }
 
 .tl-empty {

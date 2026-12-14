@@ -1,12 +1,15 @@
 import { describe, expect, it } from 'vitest'
 import {
   buildRoleMutationPayload,
+  canPauseRole,
   cloneDefaultDesiredConfig,
   computeMovedRoleIds,
   createDeleteGuardState,
   deriveRoleStatusPresentation,
   formatDeleteConfirmButtonText,
   getStaticSchemaOverview,
+  getStartupRemainingSeconds,
+  isStartupGraceWaiting,
   tickDeleteGuardState,
 } from '../engine/roleProfileDomain'
 import type { RoleProfile } from '../types/console'
@@ -47,6 +50,66 @@ function makeRole(overrides: Partial<RoleProfile> = {}): RoleProfile {
     ...overrides,
   }
 }
+
+describe('启动缓冲与人工退让状态', () => {
+  it('使用服务端时间显示整秒，缓冲期间允许暂停，到期恢复运行态', () => {
+    const role = makeRole({ isStarted: true, runStatus: 'starting', startupReadyAtMs: 20_000 })
+    expect(getStartupRemainingSeconds(role, 10_000)).toBe(10)
+    expect(getStartupRemainingSeconds(role, 17_001)).toBe(3)
+    expect(getStartupRemainingSeconds(role, 19_999)).toBe(1)
+    expect(getStartupRemainingSeconds(role, 20_000)).toBeNull()
+    expect(canPauseRole(role, 10_000)).toBe(true)
+    expect(deriveRoleStatusPresentation(role, 19_999)).toMatchObject({
+      dotClass: 'syncing',
+      statusText: '启动缓冲中 (1s)',
+    })
+    expect(deriveRoleStatusPresentation(role, 20_000).statusText).toBe('待同步 · 启动同步中...')
+    expect(getStartupRemainingSeconds({ ...role, isStarted: false }, 10_000)).toBeNull()
+    for (const runStatus of ['paused', 'stopping', 'error', 'offline', 'resting', 'yielding'] as const) {
+      expect(getStartupRemainingSeconds({ ...role, runStatus }, 10_000)).toBeNull()
+    }
+  })
+
+  it('直接显示人工退让原因，空白原因回退为普通状态', () => {
+    const role = makeRole({ isStarted: true, runStatus: 'yielding' })
+    expect(deriveRoleStatusPresentation({ ...role, yieldReason: '窗口失焦（Chrome）' }).statusText)
+      .toBe('人工退让中 · 窗口失焦（Chrome）')
+    expect(deriveRoleStatusPresentation({ ...role, yieldReason: ' ' }).statusText)
+      .toBe('人工退让中')
+  })
+
+  it('启动缓冲归零进入撤手顺延时展示等待撤手提示且绝不卡 0s，非运行态自动失效', () => {
+    const graceRole = makeRole({
+      isStarted: true,
+      runStatus: 'running',
+      startupReadyAtMs: null,
+      startupGraceWaiting: true,
+    })
+    expect(getStartupRemainingSeconds(graceRole, 20_000)).toBeNull()
+    expect(isStartupGraceWaiting(graceRole)).toBe(true)
+    expect(canPauseRole(graceRole, 20_000)).toBe(true)
+    const pres = deriveRoleStatusPresentation(graceRole, 20_000)
+    expect(pres.dotClass).toBe('syncing')
+    expect(pres.statusText).toBe('启动缓冲 · 等待撤手（请松开键鼠）')
+    expect(pres.statusText).not.toContain('0s')
+
+    // 若缓冲倒计时刚到期（startupReadyAtMs <= now）且处于顺延等待，同样不展示 0s
+    const expiredGraceRole = makeRole({
+      isStarted: true,
+      runStatus: 'running',
+      startupReadyAtMs: 20_000,
+      startupGraceWaiting: true,
+    })
+    expect(deriveRoleStatusPresentation(expiredGraceRole, 20_000).statusText).toBe(
+      '启动缓冲 · 等待撤手（请松开键鼠）'
+    )
+
+    expect(isStartupGraceWaiting({ ...graceRole, isStarted: false })).toBe(false)
+    for (const runStatus of ['paused', 'stopping', 'error', 'offline', 'resting', 'yielding', 'cooling'] as const) {
+      expect(isStartupGraceWaiting({ ...graceRole, runStatus })).toBe(false)
+    }
+  })
+})
 
 describe('前端角色档案纯状态领域接缝 (roleProfileDomain)', () => {
   it('直接从只读静态 schema.json 加载 9 页签 67 分组 672 字段并克隆隔离的默认配置树', () => {

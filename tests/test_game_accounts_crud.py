@@ -335,6 +335,11 @@ async def test_delete_running_account_stops_engine_and_atomically_cascades_all_c
                     status="redeemed",
                     message="兑换成功",
                 )
+                await sink.increment_guild_orders_completed(aid, delta=1)
+                await sink.upsert_farm_plots(
+                    aid,
+                    {0: {"crop": "小麦", "plantedAt": 1_760_000_000_000}},
+                )
 
             before_counts = (await client.get("/api/health")).json()["data"]["database"]["counts"]
             assert before_counts == {
@@ -344,6 +349,8 @@ async def test_delete_running_account_stops_engine_and_atomically_cascades_all_c
                 "events": 2,
                 "redeemCodes": 1,
                 "redeemLedgerEntries": 2,
+                "realEngineDailyLedgers": 2,
+                "realEngineRuntimeStates": 2,
             }
 
             # 删除运行中的角色 1：必须先同步调用引擎 stop，再单事务级联清理所有子表记录
@@ -367,6 +374,42 @@ async def test_delete_running_account_stops_engine_and_atomically_cascades_all_c
                 "events": 1,
                 "redeemCodes": 1,
                 "redeemLedgerEntries": 1,
+                "realEngineDailyLedgers": 1,
+                "realEngineRuntimeStates": 1,
             }
 
 
+
+
+@pytest.mark.asyncio
+async def test_legacy_runtime_snapshot_migration_preserves_role_data(tmp_path: Path) -> None:
+    import sqlite3
+
+    db_path = tmp_path / "console.db"
+    app = create_app(db_path=db_path, enable_mock_background_loop=False)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            account = (await client.post("/api/game-accounts", json={"nickname": "存量角色"})).json()["data"]
+            aid = account["id"]
+            await client.post(f"/api/game-accounts/{aid}/start")
+            await app.state.lifecycle.drain()
+            snapshot = app.state.store.get_runtime_snapshot(aid)
+            assert snapshot["online"]
+
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("ALTER TABLE runtime_snapshots DROP COLUMN runtime_metadata_json")
+
+    from backend.store.database import StateStore
+
+    for now_ms in (1_800_000_000_000, 1_800_000_001_000):
+        store = StateStore(db_path, clock=lambda: now_ms)
+        migrated = store.get_runtime_snapshot(aid)
+        assert migrated["epoch"] == snapshot["epoch"]
+        assert migrated["roleCard"] == snapshot["roleCard"]
+        assert migrated["modules"] == snapshot["modules"]
+        assert migrated["serverNowMs"] == now_ms
+        assert all(migrated[key] is None for key in (
+            "startupReadyAtMs", "yieldReason", "yieldSource", "yieldForegroundApp",
+        ))

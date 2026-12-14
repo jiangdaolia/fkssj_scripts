@@ -13,7 +13,7 @@ from backend.engine.lifecycle import AccountLifecycleScheduler
 from backend.engine.protocol import ExecutionEngine
 from backend.schema.assets import StaticAssetBundle
 from backend.schema.normalizer import collect_unknown_catalog_refs
-from backend.store.database import StateStore
+from backend.store.database import EngineWindowConflictError, StateStore
 
 router = APIRouter(prefix="/api/game-accounts", tags=["game-accounts"])
 
@@ -152,6 +152,7 @@ def _get_lifecycle(request: Request) -> AccountLifecycleScheduler:
     return request.app.state.lifecycle
 
 
+@router.get("")
 @router.get("/list")
 async def list_game_accounts(request: Request) -> dict[str, Any]:
     store = _get_store(request)
@@ -209,6 +210,14 @@ async def reorder_game_accounts(
         "success": True,
         "data": updated,
     }
+
+
+@router.get("/{account_id:int}")
+async def get_game_account(account_id: int, request: Request) -> dict[str, Any]:
+    account = _get_store(request).get_account(account_id)
+    if account is None:
+        raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
+    return {"code": 200, "success": True, "data": account}
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
@@ -316,7 +325,10 @@ async def start_game_account(account_id: int, request: Request) -> dict[str, Any
 
     cfg = store.get_account_config(account_id)
     assert cfg is not None
-    accepted = store.begin_account_start(account_id)
+    try:
+        accepted = store.begin_account_start(account_id)
+    except EngineWindowConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     engine = _get_engine(request, str(existing["engineBinding"].get("engineType", "mock")))
     _get_lifecycle(request).schedule_start(
         account_id,
@@ -326,7 +338,7 @@ async def start_game_account(account_id: int, request: Request) -> dict[str, Any
     )
     # 让出一次事件循环微步使后台任务启动至首个真实异步挂起点，但不等待慢速 I/O 完成
     await asyncio.sleep(0)
-    return {"code": 200, "success": True, "data": accepted}
+    return {"code": 200, "success": True, "data": store.get_account(account_id) or accepted}
 
 
 @router.post("/{account_id}/stop")
@@ -344,6 +356,54 @@ async def stop_game_account(account_id: int, request: Request) -> dict[str, Any]
     _get_lifecycle(request).schedule_stop(account_id, engine)
     await asyncio.sleep(0)
     return {"code": 200, "success": True, "data": accepted}
+
+
+@router.post("/{account_id}/pause")
+async def pause_game_account(account_id: int, request: Request) -> dict[str, Any]:
+    store = _get_store(request)
+    existing = store.get_account(account_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
+    if not existing["isStarted"] or existing.get("runStatus") in ("stopped", "stopping", "error"):
+        raise HTTPException(
+            status_code=409,
+            detail=f"角色档案「{existing['nickname']}」当前未处于活跃托管状态，无法暂停",
+        )
+    if existing.get("syncing") or existing.get("runStatus") == "starting":
+        raise HTTPException(
+            status_code=409,
+            detail=f"角色档案「{existing['nickname']}」正在启动同步中，请稍后再暂停",
+        )
+
+    engine = _get_engine(request, str(existing["engineBinding"].get("engineType", "mock")))
+    await _get_lifecycle(request).pause_and_wait(account_id, engine)
+    updated = store.get_account(account_id)
+    assert updated is not None
+    return {"code": 200, "success": True, "data": updated}
+
+
+@router.post("/{account_id}/resume")
+async def resume_game_account(account_id: int, request: Request) -> dict[str, Any]:
+    store = _get_store(request)
+    existing = store.get_account(account_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
+    if not existing["isStarted"] or existing.get("runStatus") in ("stopped", "stopping", "error"):
+        raise HTTPException(
+            status_code=409,
+            detail=f"角色档案「{existing['nickname']}」当前未处于活跃托管状态，无法继续",
+        )
+    if existing.get("syncing") or existing.get("runStatus") == "starting":
+        raise HTTPException(
+            status_code=409,
+            detail=f"角色档案「{existing['nickname']}」正在启动同步中，请稍后再继续",
+        )
+
+    engine = _get_engine(request, str(existing["engineBinding"].get("engineType", "mock")))
+    await _get_lifecycle(request).resume_and_wait(account_id, engine)
+    updated = store.get_account(account_id)
+    assert updated is not None
+    return {"code": 200, "success": True, "data": updated}
 
 
 @router.delete("/{account_id}")
