@@ -20,7 +20,11 @@ from backend.vision.calibration import (
     REF_CANVAS_W,
     normalize_to_ref_frame,
 )
-from backend.vision.macos.runtime import SCRIPT_EVENT_USER_DATA_TAG, load_macos_framework
+from backend.vision.macos.runtime import (
+    SCRIPT_EVENT_USER_DATA_TAG,
+    load_macos_framework,
+    resolve_frontmost_app,
+)
 from backend.vision.ports import (
     CapturedFrame,
     ForegroundRaiseDiagnostics,
@@ -358,6 +362,7 @@ class MacOSWindowSession:
         command_runner: Callable[[list[str]], int] | None = None,
         script_input_window_marker: Callable[[float], None] | None = None,
         interrupt_check: InterruptCheck | None = None,
+        frontmost_probe: Callable[[], tuple[str | None, int | None]] | None = None,
     ) -> None:
         self.title_keyword = str(title_keyword or DEFAULT_WINDOW_TITLE_KEYWORD)
         self._clock = clock
@@ -372,6 +377,7 @@ class MacOSWindowSession:
         self._command_runner = command_runner
         self._script_input_window_marker = script_input_window_marker
         self._interrupt_check = interrupt_check
+        self._frontmost_probe = frontmost_probe
         self._quartz_initialized = False
 
         self._last_geometry: WindowGeometry | None = None
@@ -430,46 +436,12 @@ class MacOSWindowSession:
         )
         return list(raw_windows or ())
 
-    def _get_workspace_framework(self) -> Any | None:
-        if "AppKit" in self._injected:
-            appkit = self._injected["AppKit"]
-            if hasattr(appkit, "NSWorkspace"):
-                return appkit
-        if "Cocoa" in self._injected:
-            cocoa = self._injected["Cocoa"]
-            if hasattr(cocoa, "NSWorkspace"):
-                return cocoa
-        if self._injected:
-            return None
-        try:
-            appkit = self._fw("AppKit")
-            if hasattr(appkit, "NSWorkspace"):
-                return appkit
-        except Exception:
-            pass
-        try:
-            cocoa = self._fw("Cocoa")
-            if hasattr(cocoa, "NSWorkspace"):
-                return cocoa
-        except Exception:
-            pass
-        return None
-
-    def _get_frontmost_application_info(self) -> tuple[str | None, int | None]:
-        ws_mod = self._get_workspace_framework()
-        if ws_mod is None or not hasattr(ws_mod, "NSWorkspace"):
-            return (None, None)
-        try:
-            workspace = ws_mod.NSWorkspace.sharedWorkspace()
-            front_app = workspace.frontmostApplication() if workspace is not None else None
-            if front_app is None:
-                return (None, None)
-            front_name = str(front_app.localizedName() or "") or None
-            front_pid_raw = front_app.processIdentifier()
-            front_pid = int(front_pid_raw) if front_pid_raw is not None else None
-            return (front_name, front_pid)
-        except Exception:
-            return (None, None)
+    def _frontmost_app_info(self) -> tuple[str | None, int | None]:
+        return resolve_frontmost_app(
+            self._injected,
+            framework_loader=self._fw,
+            frontmost_probe=self._frontmost_probe,
+        )
 
     def _merge_cached_pixel_size(self, geom: WindowGeometry) -> WindowGeometry:
         prev = self._last_geometry
@@ -494,7 +466,7 @@ class MacOSWindowSession:
         fresh_geom = select_game_window_from_cg_list(cg_windows, title_keyword=keyword)
         if fresh_geom is not None:
             fresh_geom = self._merge_cached_pixel_size(fresh_geom)
-        front_name, front_pid = self._get_frontmost_application_info()
+        front_name, front_pid = self._frontmost_app_info()
         if fresh_geom is None:
             return _ForegroundProbe(
                 ready=False,
@@ -629,16 +601,28 @@ class MacOSWindowSession:
             return (False, "skipped_in_injected_frameworks")
 
         runner = _default_command_runner if self._command_runner is None else self._command_runner
-        cmd = [
+        open_cmd = ["open", "-b", WECHAT_BUNDLE_ID]
+        open_fail_detail = ""
+        try:
+            open_rc = int(runner(open_cmd))
+            if open_rc == 0:
+                return (True, "open_bundle_id")
+            open_fail_detail = f"open_rc_{open_rc}"
+        except Exception as exc:
+            open_fail_detail = f"open_error:{exc}"
+
+        osascript_cmd = [
             "osascript",
             "-e",
             f'tell application id "{WECHAT_BUNDLE_ID}" to activate',
         ]
         try:
-            rc = int(runner(cmd))
+            osa_rc = int(runner(osascript_cmd))
         except Exception as exc:
-            return (False, f"osascript_error:{exc}")
-        return (rc == 0, "osascript_bundle_id" if rc == 0 else f"osascript_rc_{rc}")
+            return (False, f"{open_fail_detail};osascript_error:{exc}")
+        if osa_rc == 0:
+            return (True, "osascript_bundle_id")
+        return (False, f"{open_fail_detail};osascript_rc_{osa_rc}")
 
     def _sleep_click_phase(self, duration_s: float) -> str | None:
         if duration_s <= 0.0:

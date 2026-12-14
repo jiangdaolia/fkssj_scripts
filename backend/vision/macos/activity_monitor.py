@@ -14,7 +14,11 @@ import threading
 import time
 from typing import Any, Callable, Mapping
 
-from backend.vision.macos.runtime import SCRIPT_EVENT_USER_DATA_TAG, load_macos_framework
+from backend.vision.macos.runtime import (
+    SCRIPT_EVENT_USER_DATA_TAG,
+    load_macos_framework,
+    resolve_frontmost_app,
+)
 from backend.vision.macos.window_session import TARGET_WECHAT_OWNERS
 from backend.vision.ports import ActivityEvent, RuntimeClock, WindowGeometry
 
@@ -32,12 +36,14 @@ class MacOSHumanActivityMonitor:
         clock: RuntimeClock | None = None,
         frameworks: Mapping[str, Any] | None = None,
         target_owners: tuple[str, ...] = TARGET_WECHAT_OWNERS,
+        frontmost_probe: Callable[[], tuple[str | None, int | None]] | None = None,
     ) -> None:
         self._window_locator = window_locator
         self._clock = clock
         self._injected: dict[str, Any] = dict(frameworks) if frameworks is not None else {}
         self._loaded: dict[str, Any] = {}
         self._target_owners = target_owners
+        self._frontmost_probe = frontmost_probe
 
         self._lock = threading.Lock()
         self._emergency_stopped: bool = False
@@ -247,28 +253,27 @@ class MacOSHumanActivityMonitor:
             if self._latest_event is not None and self._latest_event.kind == "emergency_stop":
                 self._latest_event = None
 
+    def _frontmost_app_info(self) -> tuple[str | None, int | None]:
+        return resolve_frontmost_app(
+            self._injected,
+            framework_loader=self._fw,
+            frontmost_probe=self._frontmost_probe,
+        )
+
     def get_frontmost_app_name(self) -> str | None:
-        try:
-            workspace = self._fw("AppKit").NSWorkspace.sharedWorkspace()
-            app = workspace.frontmostApplication()
-            return (str(app.localizedName() or "") or None) if app is not None else None
-        except Exception:
-            return None
+        front_name, _ = self._frontmost_app_info()
+        return front_name
 
     def is_foreground_active(self) -> bool:
         geom = self._window_locator()
         if geom is None or geom.z_occluded_by:
             return False
-        appkit = self._fw("AppKit")
-        workspace = appkit.NSWorkspace.sharedWorkspace()
-        front_app = workspace.frontmostApplication()
-        if front_app is None:
-            return False
-        front_pid = int(front_app.processIdentifier())
-        if front_pid == geom.pid:
+        front_name, front_pid = self._frontmost_app_info()
+        if front_pid is not None and front_pid == geom.pid:
             return True
-        front_name = str(front_app.localizedName() or "")
-        return any(tok in front_name for tok in self._target_owners)
+        if front_name is not None and any(tok in front_name for tok in self._target_owners):
+            return True
+        return False
 
     def is_screen_locked(self) -> bool:
         q = self._fw("Quartz")

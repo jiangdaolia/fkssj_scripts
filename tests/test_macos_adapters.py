@@ -1680,7 +1680,7 @@ def test_macos_window_session_poll_aborts_immediately_on_interrupt_check() -> No
 
 
 def test_macos_window_session_layer2_activates_wechat_and_re_raises_game_above_chat_window() -> None:
-    """Layer 1 超时后升级 Layer 2 执行 osascript 激活微信，并立即 AXRaise/AXMain 压回主聊天窗后通过复检。"""
+    """Layer 1 超时后升级 Layer 2 优先执行 open -b 激活微信，记录 method=open_bundle_id，并立即 AXRaise/AXMain 压回主聊天窗。"""
     clock = VirtualClock(start_monotonic_s=300.0)
     chat_occluding = {"active": False}
     events_order: list[str] = []
@@ -1715,7 +1715,7 @@ def test_macos_window_session_layer2_activates_wechat_and_re_raises_game_above_c
 
     def _fake_runner(cmd: list[str]) -> int:
         cmds.append(cmd)
-        events_order.append("osascript_activate")
+        events_order.append("open_activate")
         # 模拟系统激活微信后，微信进入前台但主聊天窗一同抬起盖住小游戏
         state["front_pid"] = 4321
         state["front_name"] = "WeChat"
@@ -1729,10 +1729,8 @@ def test_macos_window_session_layer2_activates_wechat_and_re_raises_game_above_c
     )
 
     assert session.raise_window() is True
-    assert len(cmds) == 1
-    assert cmds[0][:2] == ["osascript", "-e"]
-    assert 'com.tencent.xinWeChat' in cmds[0][2]
-    assert events_order == ["ax_raise:疯狂水世界", "osascript_activate", "ax_raise:疯狂水世界"]
+    assert cmds == [["open", "-b", "com.tencent.xinWeChat"]]
+    assert events_order == ["ax_raise:疯狂水世界", "open_activate", "ax_raise:疯狂水世界"]
     assert state["posted_events"] == []
 
     diag = session.last_raise_diagnostics
@@ -1743,6 +1741,9 @@ def test_macos_window_session_layer2_activates_wechat_and_re_raises_game_above_c
     assert diag.occluders == ()
     layer_names = [layer.get("layer") for layer in diag.layers]
     assert layer_names == ["layer1_ax_appkit", "layer2_system_activate"]
+    layer2 = next(layer for layer in diag.layers if layer.get("layer") == "layer2_system_activate")
+    assert layer2["systemActivateOk"] is True
+    assert layer2["method"] == "open_bundle_id"
 
 
 def test_macos_window_session_layer2_does_not_claim_success_when_chat_window_still_occludes_game() -> None:
@@ -2050,6 +2051,300 @@ def test_macos_window_session_layer3_integrates_with_activity_monitor_and_recove
     assert all(ev["fields"].get(42) == SCRIPT_EVENT_USER_DATA_TAG for ev in state2["posted_events"])
     assert session2.last_raise_diagnostics is not None
     assert session2.last_raise_diagnostics.aborted_by == "emergency_stop"
+
+
+# ---------------------------------------------------------------------------
+# Issue #42 真机修复：lsappinfo 实时前台应用探针与 Layer 2 open -b 优先激活
+# ---------------------------------------------------------------------------
+
+
+def test_parse_lsappinfo_frontmost_output_handles_chinese_spaces_unquoted_and_malformed() -> None:
+    """parse_lsappinfo_frontmost_output 精准解析中文名、含空格英文名、无引号及缺字段/异常输出。"""
+    from backend.vision.macos.runtime import parse_lsappinfo_frontmost_output
+
+    wechat_raw = (
+        '"微信" ASN:0x0-0x56056: (in front) \n'
+        "    bundleID=[ NULL ] \n"
+        "    bundle path=[ NULL ] \n"
+        "    executable path=[ NULL ] \n"
+        "    pid = 2779 !cgsConnection !signalled type=[ NULL ]\n"
+    )
+    assert parse_lsappinfo_frontmost_output(wechat_raw) == ("微信", 2779)
+
+    chrome_raw = (
+        '"Google Chrome" ASN:0x0-0x10010: (in front) \n'
+        "    bundleID=[ NULL ] \n"
+        "    pid = 499 !cgsConnection !signalled\n"
+    )
+    assert parse_lsappinfo_frontmost_output(chrome_raw) == ("Google Chrome", 499)
+
+    # 无引号应用名
+    unquoted_raw = "WeChat ASN:0x0-0x20020: (in front)\n    pid = 8801\n"
+    assert parse_lsappinfo_frontmost_output(unquoted_raw) == ("WeChat", 8801)
+
+    # 缺失 pid 或缺失名称
+    no_pid_raw = '"微信" ASN:0x0-0x56056: (in front)\n    bundleID=[ NULL ]\n'
+    assert parse_lsappinfo_frontmost_output(no_pid_raw) == ("微信", None)
+
+    no_name_raw = "ASN:0x0-0x56056: (in front)\n    pid = 2779\n"
+    assert parse_lsappinfo_frontmost_output(no_name_raw) == (None, 2779)
+
+    # 空串与异常输出
+    assert parse_lsappinfo_frontmost_output("") == (None, None)
+    assert parse_lsappinfo_frontmost_output("lsappinfo: cannot find application") == (None, None)
+    assert parse_lsappinfo_frontmost_output("pid = [ NULL ]\n") == (None, None)
+
+
+def test_query_lsappinfo_frontmost_app_runs_two_step_query_and_handles_errors() -> None:
+    """query_lsappinfo_frontmost_app 执行两步 lsappinfo 查询，空 ASN/非零退出/超时均安全返回 (None, None)。"""
+    from backend.vision.macos.runtime import query_lsappinfo_frontmost_app
+
+    calls: list[tuple[list[str], float]] = []
+
+    def _ok_runner(cmd: list[str], timeout_s: float) -> SimpleNamespace:
+        calls.append((list(cmd), timeout_s))
+        if cmd == ["lsappinfo", "front"]:
+            return SimpleNamespace(returncode=0, stdout="ASN:0x0-0x56056:\n")
+        if cmd == ["lsappinfo", "info", "-only", "pid", "-only", "name", "ASN:0x0-0x56056:"]:
+            return SimpleNamespace(
+                returncode=0,
+                stdout='"微信" ASN:0x0-0x56056: (in front)\n    pid = 2779 !cgsConnection\n',
+            )
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    assert query_lsappinfo_frontmost_app(runner=_ok_runner, timeout_s=0.75) == ("微信", 2779)
+    assert calls == [
+        (["lsappinfo", "front"], 0.75),
+        (["lsappinfo", "info", "-only", "pid", "-only", "name", "ASN:0x0-0x56056:"], 0.75),
+    ]
+
+    # 空 ASN
+    assert (
+        query_lsappinfo_frontmost_app(
+            runner=lambda _cmd, _t: SimpleNamespace(returncode=0, stdout="   \n")
+        )
+        == (None, None)
+    )
+
+    # 第一步非零退出
+    assert (
+        query_lsappinfo_frontmost_app(
+            runner=lambda _cmd, _t: SimpleNamespace(returncode=1, stdout="ASN:0x0-0x1:\n")
+        )
+        == (None, None)
+    )
+
+    # 第二步非零退出
+    def _second_fail_runner(cmd: list[str], _t: float) -> SimpleNamespace:
+        if cmd == ["lsappinfo", "front"]:
+            return SimpleNamespace(returncode=0, stdout="ASN:0x0-0x1:\n")
+        return SimpleNamespace(returncode=2, stdout='"微信" ASN:0x0-0x1:\n    pid = 1\n')
+
+    assert query_lsappinfo_frontmost_app(runner=_second_fail_runner) == (None, None)
+
+    # 超时异常
+    def _timeout_runner(cmd: list[str], timeout_s: float) -> SimpleNamespace:
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout_s)
+
+    assert query_lsappinfo_frontmost_app(runner=_timeout_runner, timeout_s=0.5) == (None, None)
+
+
+def test_resolve_frontmost_app_priority_and_zero_subprocess_with_injected_appkit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """resolve_frontmost_app 遵循 frontmost_probe > 注入 AppKit/Cocoa（零子进程）> lsappinfo > NSWorkspace 回退。"""
+    import backend.vision.macos.runtime as macos_runtime
+    from backend.vision.macos.runtime import resolve_frontmost_app
+
+    lsapp_calls: list[int] = []
+    loader_calls: list[str] = []
+
+    def _fake_lsappinfo() -> tuple[str | None, int | None]:
+        lsapp_calls.append(1)
+        return ("微信", 2779)
+
+    monkeypatch.setattr(macos_runtime, "query_lsappinfo_frontmost_app", _fake_lsappinfo)
+
+    fake_appkit = SimpleNamespace(
+        NSWorkspace=SimpleNamespace(
+            sharedWorkspace=lambda: SimpleNamespace(
+                frontmostApplication=lambda: SimpleNamespace(
+                    localizedName=lambda: "Google Chrome",
+                    processIdentifier=lambda: 499,
+                )
+            )
+        )
+    )
+
+    def _loader(name: str) -> object:
+        loader_calls.append(name)
+        if name == "AppKit":
+            return fake_appkit
+        raise AssertionError(f"Unexpected framework load: {name}")
+
+    # 1. 显式注入 frontmost_probe 时最高优先，且不触发 lsappinfo 或 framework_loader
+    assert (
+        resolve_frontmost_app(
+            {"AppKit": fake_appkit},
+            framework_loader=_loader,
+            frontmost_probe=lambda: ("微信", 4321),
+        )
+        == ("微信", 4321)
+    )
+    assert lsapp_calls == []
+    assert loader_calls == []
+
+    # 2. 注入 AppKit/Cocoa 时直接读取注入 NSWorkspace，零子进程
+    assert (
+        resolve_frontmost_app(
+            {"AppKit": fake_appkit},
+            framework_loader=_loader,
+        )
+        == ("Google Chrome", 499)
+    )
+    assert lsapp_calls == []
+    assert loader_calls == []
+
+    # 3. 真实运行态（未注入 AppKit/Cocoa 且无 frontmost_probe）：优先走 lsappinfo
+    assert resolve_frontmost_app({}, framework_loader=_loader) == ("微信", 2779)
+    assert len(lsapp_calls) == 1
+    assert loader_calls == []
+
+    # 4. 仅当 lsappinfo 返回 (None, None) 时才回退 NSWorkspace
+    monkeypatch.setattr(macos_runtime, "query_lsappinfo_frontmost_app", lambda: (None, None))
+    assert resolve_frontmost_app({}, framework_loader=_loader) == ("Google Chrome", 499)
+    assert loader_calls == ["AppKit"]
+
+
+def test_window_session_and_activity_monitor_use_live_frontmost_probe_and_keep_injected_appkit_zero_subprocess(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MacOSWindowSession 与 MacOSHumanActivityMonitor 均支持 frontmost_probe 实时读前台，注入 AppKit 时零子进程。"""
+    import backend.vision.macos.runtime as macos_runtime
+
+    def _forbid_lsappinfo(*_args, **_kwargs):
+        raise AssertionError("注入 frontmost_probe 或 AppKit 时严禁调用 lsappinfo 子进程")
+
+    monkeypatch.setattr(macos_runtime, "query_lsappinfo_frontmost_app", _forbid_lsappinfo)
+
+    # 模拟陈旧的 AppKit 缓存始终返回 Google Chrome，但实时 frontmost_probe 随切屏变化
+    live_front: dict[str, object] = {"name": "Google Chrome", "pid": 9999}
+    frameworks, state, _ = _build_raise_escalation_harness(
+        front_pid=9999,
+        front_name="Google Chrome",
+        game_pid=4321,
+    )
+    q = frameworks["Quartz"]
+    q.CGSessionCopyCurrentDictionary = lambda: {"CGSSessionScreenIsLocked": False}
+
+    session = MacOSWindowSession(
+        frameworks=frameworks,
+        frontmost_probe=lambda: (live_front["name"], live_front["pid"]),
+    )
+    monitor = MacOSHumanActivityMonitor(
+        window_locator=session.locate_window,
+        frameworks={"Quartz": q, "AppKit": frameworks["AppKit"]},
+        frontmost_probe=lambda: (live_front["name"], live_front["pid"]),
+    )
+
+    assert session.is_game_window_frontmost() is False
+    assert monitor.get_frontmost_app_name() == "Google Chrome"
+    assert monitor.is_foreground_active() is False
+
+    # 前台切至微信后，即便 AppKit 仍卡在陈旧 Chrome，frontmost_probe 必须实时反映为前台就绪
+    live_front["name"] = "微信"
+    live_front["pid"] = 4321
+    assert session.is_game_window_frontmost() is True
+    assert monitor.get_frontmost_app_name() == "微信"
+    assert monitor.is_foreground_active() is True
+
+    # 切回仅注入 AppKit（无 frontmost_probe）时，零子进程并直接读取注入的 NSWorkspace
+    session_appkit = MacOSWindowSession(frameworks=frameworks)
+    monitor_appkit = MacOSHumanActivityMonitor(
+        window_locator=session_appkit.locate_window,
+        frameworks={"Quartz": q, "AppKit": frameworks["AppKit"]},
+    )
+    assert session_appkit.is_game_window_frontmost() is False
+    assert monitor_appkit.get_frontmost_app_name() == "Google Chrome"
+    assert monitor_appkit.is_foreground_active() is False
+
+    state["front_pid"] = 4321
+    state["front_name"] = "WeChat"
+    assert session_appkit.is_game_window_frontmost() is True
+    assert monitor_appkit.get_frontmost_app_name() == "WeChat"
+    assert monitor_appkit.is_foreground_active() is True
+
+
+def test_macos_window_session_layer2_falls_back_to_osascript_when_open_fails_or_raises() -> None:
+    """Layer 2 在 open -b 返回非零或抛异常时自动回退 osascript，并在诊断层记录 method=osascript_bundle_id。"""
+    # 场景 1：open -b 返回非零 -> 回退 osascript 成功
+    clock1 = VirtualClock(start_monotonic_s=900.0)
+    frameworks1, state1, _ = _build_raise_escalation_harness(
+        front_pid=9999,
+        front_name="Google Chrome",
+    )
+    cmds1: list[list[str]] = []
+
+    def _runner_open_nonzero(cmd: list[str]) -> int:
+        cmds1.append(list(cmd))
+        if cmd[:2] == ["open", "-b"]:
+            return 1
+        state1["front_pid"] = 4321
+        state1["front_name"] = "WeChat"
+        return 0
+
+    session1 = MacOSWindowSession(
+        clock=clock1,
+        frameworks=frameworks1,
+        command_runner=_runner_open_nonzero,
+    )
+    assert session1.raise_window() is True
+    assert cmds1 == [
+        ["open", "-b", "com.tencent.xinWeChat"],
+        ["osascript", "-e", 'tell application id "com.tencent.xinWeChat" to activate'],
+    ]
+    diag1 = session1.last_raise_diagnostics
+    assert diag1 is not None
+    assert diag1.succeeded is True
+    assert diag1.hit_layer == "layer2_system_activate"
+    layer2_1 = next(layer for layer in diag1.layers if layer.get("layer") == "layer2_system_activate")
+    assert layer2_1["systemActivateOk"] is True
+    assert layer2_1["method"] == "osascript_bundle_id"
+
+    # 场景 2：open -b 抛出异常 -> 回退 osascript 成功
+    clock2 = VirtualClock(start_monotonic_s=950.0)
+    frameworks2, state2, _ = _build_raise_escalation_harness(
+        front_pid=9999,
+        front_name="Google Chrome",
+    )
+    cmds2: list[list[str]] = []
+
+    def _runner_open_raises(cmd: list[str]) -> int:
+        cmds2.append(list(cmd))
+        if cmd[:2] == ["open", "-b"]:
+            raise OSError("open unavailable")
+        state2["front_pid"] = 4321
+        state2["front_name"] = "WeChat"
+        return 0
+
+    session2 = MacOSWindowSession(
+        clock=clock2,
+        frameworks=frameworks2,
+        command_runner=_runner_open_raises,
+    )
+    assert session2.raise_window() is True
+    assert cmds2 == [
+        ["open", "-b", "com.tencent.xinWeChat"],
+        ["osascript", "-e", 'tell application id "com.tencent.xinWeChat" to activate'],
+    ]
+    diag2 = session2.last_raise_diagnostics
+    assert diag2 is not None
+    assert diag2.hit_layer == "layer2_system_activate"
+    layer2_2 = next(layer for layer in diag2.layers if layer.get("layer") == "layer2_system_activate")
+    assert layer2_2["systemActivateOk"] is True
+    assert layer2_2["method"] == "osascript_bundle_id"
+
+
 
 
 
