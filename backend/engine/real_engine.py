@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import math
 import random
 import threading
 import time
@@ -108,6 +109,8 @@ class RealSchedulerConfig:
     window_open_jitter_min_s: float = 60.0  # 1 分钟
     window_open_jitter_max_s: float = 300.0  # 5 分钟
     idle_poll_s: float = 0.25
+    # 启动缓冲倒计时（秒）：None 时真实时钟默认 10 秒（给玩家切出浏览器/松开鼠标的缓冲，到期自动清零启动点击残留并开跑），虚拟时钟离线单测默认 0 秒
+    startup_delay_s: float | None = None
     ship_depart_settle_s: float = 2.0
     floater_scan_frames: int = 12
     post_click_settle_s: float = 0.20
@@ -131,6 +134,8 @@ class _RealAccountSession:
     paused: bool = False
     stopped: bool = False
     requires_clean_hud_restart: bool = False
+    startup_ready_at_ms: int | None = None
+    last_startup_countdown_s: int | None = None
     pending_window_open_jitter_until_ms: int | None = None
     observation: RealObservationState = field(default_factory=RealObservationState)
     safety: SafetyRuntime | None = None
@@ -522,6 +527,7 @@ class RealExecutionEngine:
         status: str,
         account_name: str = "",
         show: bool = True,
+        label_override: str | None = None,
     ) -> None:
         ports = self._platform_ports
         if ports is None:
@@ -529,7 +535,7 @@ class RealExecutionEngine:
         if not show:
             ports.overlay_bar.hide()
             return
-        label = REAL_STATUS_LABELS.get(status, status)
+        label = label_override if label_override is not None else REAL_STATUS_LABELS.get(status, status)
         ports.overlay_bar.show()
         ports.overlay_bar.update(
             OverlayState(
@@ -1143,16 +1149,39 @@ class RealExecutionEngine:
                 if geom is not None:
                     ports.overlay_bar.attach_to_window(geom)
 
+            effective_startup_delay_s = 0.0
+            if self._scheduler_config.startup_delay_s is not None:
+                effective_startup_delay_s = max(0.0, float(self._scheduler_config.startup_delay_s))
+            elif self._platform_ports is not None and not getattr(
+                self._platform_ports.clock, "is_virtual", False
+            ):
+                effective_startup_delay_s = 10.0
+
+            if in_window and effective_startup_delay_s > 0.0:
+                session.startup_ready_at_ms = now_ms + int(round(effective_startup_delay_s * 1000))
+                session.last_startup_countdown_s = int(math.ceil(effective_startup_delay_s))
+
             self._sessions[account_id] = session
+            startup_label = (
+                f"启动缓冲 {session.last_startup_countdown_s}s 后托管"
+                if session.startup_ready_at_ms is not None
+                else None
+            )
             self._sync_overlay_state(
                 status=run_status,
                 account_name=account_name,
                 show=True,
+                label_override=startup_label,
             )
             # 检查点 1：初始子态快照推送
             await self._push_session_snapshot(session, now_ms=now_ms)
 
             active_sources = list(projection.factory.active_demand_priority)
+            delay_suffix = (
+                f" · 将在 {int(round(effective_startup_delay_s))} 秒缓冲后开始托管"
+                if session.startup_ready_at_ms is not None
+                else ""
+            )
             await self._sink.append_event(
                 account_id,
                 epoch=epoch,
@@ -1163,11 +1192,13 @@ class RealExecutionEngine:
                 desc=(
                     f"分配新代际 {epoch} · 配置修订 #v{config_revision} · "
                     f"生效需求源：{', '.join(active_sources) if active_sources else '无'}"
+                    f"{delay_suffix}"
                 ),
                 meta={
                     "epoch": epoch,
                     "configRevision": int(config_revision),
                     "activeDemandPriority": active_sources,
+                    "startupDelaySeconds": effective_startup_delay_s,
                 },
             )
 
@@ -1478,6 +1509,32 @@ class RealExecutionEngine:
                 await self._push_session_snapshot(session, now_ms=self._now_ms())
             return "paused_wait"
 
+        # 2.5 启动缓冲倒计时：点击启动后默认等待 10 秒再正式开始托管，缓冲期间零截屏、零抢焦、不误触人工退让；
+        # 倒计时结束时自动清除点击浏览器「启动」按钮残留的人类输入事件。
+        if session.startup_ready_at_ms is not None:
+            now_startup_ms = self._now_ms()
+            if now_startup_ms < session.startup_ready_at_ms:
+                remain_s = max(1, int(math.ceil((session.startup_ready_at_ms - now_startup_ms) / 1000.0)))
+                if session.last_startup_countdown_s != remain_s:
+                    session.last_startup_countdown_s = remain_s
+                    self._sync_overlay_state(
+                        status="running",
+                        account_name=session.account_name,
+                        show=True,
+                        label_override=f"启动缓冲 {remain_s}s 后托管",
+                    )
+                return "startup_wait"
+            session.startup_ready_at_ms = None
+            session.last_startup_countdown_s = None
+            clear_interrupts = getattr(ports.activity_monitor, "clear_interrupts", None)
+            if callable(clear_interrupts):
+                clear_interrupts()
+            self._sync_overlay_state(
+                status="running",
+                account_name=session.account_name,
+                show=True,
+            )
+
         # 3. 托管时间窗与窗首 1~5 分钟随机复工抖动门控（窗外与抖动期零截屏、零抢焦）
         now_ms = self._now_ms()
         hosting_time = self._extract_hosting_time(session.desired_config)
@@ -1663,7 +1720,7 @@ class RealExecutionEngine:
                 step_result = await self.step_duty_cycle(account_id)
                 if step_result in ("circuit_breaker", "stopped", "no_ports"):
                     return
-                if step_result in ("cooling_wait", "resting_wait", "paused_wait"):
+                if step_result in ("cooling_wait", "resting_wait", "paused_wait", "startup_wait"):
                     session = self._sessions.get(account_id)
                     if session is None or session.epoch != epoch:
                         return

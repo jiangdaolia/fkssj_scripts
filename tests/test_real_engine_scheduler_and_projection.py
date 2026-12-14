@@ -1311,3 +1311,86 @@ async def test_slice4_degradation_alert_snapshot_preview_circuit_breaker_recover
             bundle.raw_input.assert_no_forbidden_clicks()
 
 
+@pytest.mark.asyncio
+async def test_startup_delay_waits_10s_zero_capture_and_clears_stale_start_click_before_running(
+    tmp_path: Path,
+) -> None:
+    """点击启动后按 startup_delay_s=10s 缓冲等待：期间零截屏零抢焦且不误入人工退让，满 10s 自动清除残留启动点击并立即开跑。"""
+    import httpx
+    from backend.app import create_app
+    from backend.engine.real_engine import RealExecutionEngine, RealSchedulerConfig
+
+    start_ms = _ts_ms(2026, 12, 13, 14, 0, 0)
+    bundle, _state = _build_offline_full_cycle_harness(start_wall_ms=start_ms, busy_mode=False)
+    db_path = tmp_path / "data" / "console.db"
+    artifacts_dir = tmp_path / "data" / "runtime-artifacts"
+
+    app = create_app(
+        db_path=db_path,
+        runtime_artifacts_dir=artifacts_dir,
+        clock=bundle.clock.now_ms,
+        enable_mock_background_loop=False,
+    )
+    real_engine = RealExecutionEngine(
+        app.state.sink,
+        clock=bundle.clock.now_ms,
+        platform_ports=bundle.ports,
+        runtime_artifacts_dir=artifacts_dir,
+        scheduler_config=RealSchedulerConfig(
+            startup_delay_s=10.0,
+            ship_depart_settle_s=0.0,
+            floater_scan_frames=2,
+            post_click_settle_s=0.01,
+            idle_poll_s=0.01,
+        ),
+        enable_background_loop=False,
+    )
+    app.state.engines["wechat_vision"] = real_engine
+
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            acc = (
+                await client.post(
+                    "/api/game-accounts",
+                    json={
+                        "nickname": "10秒缓冲测试号",
+                        "channel": "微信小游戏",
+                        "serverName": "301服",
+                        "engineBinding": {"engineType": "wechat_vision", "windowTitle": "疯狂水世界"},
+                    },
+                )
+            ).json()["data"]
+            aid = acc["id"]
+
+            assert (await client.post(f"/api/game-accounts/{aid}/start")).status_code == 200
+            await app.state.lifecycle.drain()
+
+            # 模拟玩家刚点完网页「启动」按钮残留的人类鼠标事件
+            bundle.activity_monitor.trigger_human_input("browser_start_click")
+
+            # 第 0s 与第 5s：仍在 10 秒缓冲内，零截屏、零抢焦、不进入人工退让
+            assert await real_engine.step_duty_cycle(aid) == "startup_wait"
+            assert bundle.window.capture_count == 0
+            assert bundle.window.raise_count == 0
+            assert real_engine.get_run_status(aid) == "running"
+
+            bundle.clock.advance(5.0)
+            assert await real_engine.step_duty_cycle(aid) == "startup_wait"
+            assert bundle.window.capture_count == 0
+            assert bundle.window.raise_count == 0
+            assert "5s" in bundle.overlay.states[-1].label
+
+            # 满 10s 后：自动清除残留点击事件，不误进 yielding，直接完成第一轮巡检
+            bundle.clock.advance(5.1)
+            assert await real_engine.step_duty_cycle(aid) == "cycled"
+            assert bundle.window.raise_count >= 1
+            assert bundle.window.capture_count >= 1
+            assert real_engine.get_run_status(aid) == "cooling"
+
+            assert (await client.post(f"/api/game-accounts/{aid}/stop")).status_code == 200
+            await app.state.lifecycle.drain()
+
+
+
