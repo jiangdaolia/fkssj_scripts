@@ -1039,6 +1039,3 @@ async def test_island_floater_stream_interrupt_cleans_up_stream_and_restarts_wit
     assert ctx_final.floater_result is not None
     assert ctx_final.floater_result.scanned is True
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
-
-
-

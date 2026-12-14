@@ -1,156 +1,27 @@
-"""需求履约与轻量回溯模块共享视觉/输入安全操作辅助（Ticket #51 专属前缀，零 PyObjC 依赖）。"""
+"""需求履约与轻量回溯模块（Ticket #51）领域专属库存对齐与扣减辅助。
+
+共享视觉捕获、安全点击与模态关闭原语统一收敛于 `_vision_helpers.py`，本模块仅保留需求履约与
+阶段 5 回溯专属库存账本辅助，并原样重导出共享符号以保持调用方 100% 向后兼容。
+"""
 
 from __future__ import annotations
 
 from backend.engine.core.context import CycleContext
-from backend.vision.humanized_input import HumanizedInputDriver
-from backend.vision.ports import (
-    CapturedFrame,
-    OcrLine,
-    OperationInterruptedError,
-    PlatformPorts,
+from backend.engine.modules.island._vision_helpers import (
+    RED_BACK_PT,
+    SHORTAGE_MODAL_CLOSE_X_PT,
+    capture_frame,
+    click_verified_modal_control,
+    dismiss_shortage_modal_if_present,
+    ocr_roi,
+    raise_if_interrupted,
+    require_ports,
+    safe_click,
+    sleep_interruptible,
 )
 
-RED_BACK_PT: tuple[float, float] = (75.0, 1565.0)
-SHORTAGE_MODAL_CLOSE_EXPECTED_PT: tuple[float, float] = (782.0, 425.0)
-
-
-def require_ports(ctx: CycleContext) -> PlatformPorts:
-    if ctx.ports is None:
-        raise RuntimeError("CycleContext.ports 未注入，无法执行实机/离线视觉操作")
-    return ctx.ports
-
-
-def raise_if_interrupted(ctx: CycleContext) -> None:
-    if ctx.safety is None:
-        return
-    reason = ctx.safety.check_interrupt()
-    if reason is not None:
-        raise OperationInterruptedError(reason, signal_kind=reason)
-
-
-def sleep_interruptible(ctx: CycleContext, duration_s: float) -> None:
-    if duration_s <= 0.0:
-        raise_if_interrupted(ctx)
-        return
-    ports = require_ports(ctx)
-    check_fn = ctx.safety.check_interrupt if ctx.safety is not None else (lambda: None)
-    ports.clock.sleep_interruptible(
-        duration_s,
-        interrupt_check=check_fn,
-        slice_s=0.05,
-    )
-
-
-def click_point(
-    ctx: CycleContext,
-    x: float,
-    y: float,
-    *,
-    label: str,
-    safe_radius_px: float | None = None,
-    settle_s: float | None = None,
-) -> None:
-    raise_if_interrupted(ctx)
-    ports = require_ports(ctx)
-    ports.input_driver.click(x, y, safe_radius_px=safe_radius_px, label=label)
-    sleep_interruptible(ctx, ctx.post_click_settle_s if settle_s is None else settle_s)
-
-
-def click_verified_modal_control(
-    ctx: CycleContext,
-    frame: CapturedFrame,
-    *,
-    anchor_name: str,
-    expected_pt: tuple[float, float] | None,
-    panel_verified: bool,
-    label: str,
-    safe_radius_px: float | None = None,
-    settle_s: float | None = None,
-) -> bool:
-    """基于当前实时帧签发不可伪造的 VerifiedAnchorProof 后再点击覆盖右侧商城列的合法模态/面板控件。"""
-    raise_if_interrupted(ctx)
-    ports = require_ports(ctx)
-    issuer = getattr(ports.vision, "issue_modal_control_proof", None)
-    if not callable(issuer):
-        return False
-    proof = issuer(
-        frame.frame_bgr,
-        frame_id=frame.frame_id,
-        anchor_name=anchor_name,
-        expected_pt=expected_pt,
-        panel_verified=panel_verified,
-    )
-    if proof is None:
-        return False
-    driver = ports.input_driver
-    if isinstance(driver, HumanizedInputDriver):
-        driver.click_verified_anchor(
-            proof,
-            safe_radius_px=safe_radius_px,
-            label=label,
-        )
-    else:
-        record_verified = getattr(driver, "record_verified_click", None)
-        if callable(record_verified):
-            record_verified(proof.x, proof.y, proof=proof, label=label)
-        else:
-            driver.click(
-                proof.x,
-                proof.y,
-                safe_radius_px=safe_radius_px,
-                label=f"verified_anchor:{proof.anchor_name}:{proof.frame_id}|{label}",
-            )
-    sleep_interruptible(ctx, ctx.post_click_settle_s if settle_s is None else settle_s)
-    return True
-
-
-def capture_frame(ctx: CycleContext) -> CapturedFrame:
-    raise_if_interrupted(ctx)
-    ports = require_ports(ctx)
-    return ports.window.capture_frame()
-
-
-def ocr_roi(
-    ctx: CycleContext,
-    frame: CapturedFrame,
-    roi: tuple[int, int, int, int],
-    *,
-    roi_name: str,
-) -> list[OcrLine]:
-    ports = require_ports(ctx)
-    try:
-        return ports.vision.ocr_roi(
-            frame.frame_bgr,
-            roi,
-            frame_id=frame.frame_id,
-            roi_name=roi_name,
-        )
-    except RuntimeError:
-        return []
-
-
-def dismiss_shortage_modal_if_present(ctx: CycleContext, frame: CapturedFrame) -> bool:
-    """第三层防误触实时熔断：若检测到「所需产品不足」标题，立即点击右上角安全 ✕ 关闭。"""
-    ports = require_ports(ctx)
-    try:
-        triggered, _ = ports.vision.detect_shortage_modal(
-            frame.frame_bgr, frame_id=frame.frame_id
-        )
-    except RuntimeError:
-        triggered = False
-    if not triggered:
-        return False
-    return click_verified_modal_control(
-        ctx,
-        frame,
-        anchor_name="shortage_modal_close_x",
-        expected_pt=SHORTAGE_MODAL_CLOSE_EXPECTED_PT,
-        panel_verified=True,
-        label="stage_shortage_modal_close",
-        safe_radius_px=4.0,
-    )
-
+SHORTAGE_MODAL_CLOSE_EXPECTED_PT: tuple[float, float] = SHORTAGE_MODAL_CLOSE_X_PT
+click_point = safe_click
 
 _POST_S2_BASELINE_KEY = "_fulfillment_post_s2_baseline"
 _BACKTRACK_SYNCED_KEY = "_inventory_synced"
@@ -273,3 +144,21 @@ def consume_backtrack_inventory(
     consumed_map = ctx.consumed_inventory_by_source.setdefault(source, {})
     consumed_map[item] = consumed_map.get(item, 0) + need
 
+
+__all__ = [
+    "RED_BACK_PT",
+    "SHORTAGE_MODAL_CLOSE_EXPECTED_PT",
+    "SHORTAGE_MODAL_CLOSE_X_PT",
+    "capture_frame",
+    "click_point",
+    "click_verified_modal_control",
+    "consume_backtrack_inventory",
+    "dismiss_shortage_modal_if_present",
+    "ocr_roi",
+    "raise_if_interrupted",
+    "require_ports",
+    "safe_click",
+    "sleep_interruptible",
+    "snapshot_post_stage2_inventory",
+    "sync_backtrack_inventory_once",
+]

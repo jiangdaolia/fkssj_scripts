@@ -13,6 +13,7 @@ from backend.store.session import (
     DatabaseSession,
     EngineWindowConflictError,
     append_retired_epoch,
+    parse_retired_epochs_strict,
     build_runtime_metadata,
     default_role_card,
     derive_runtime_statuses,
@@ -419,10 +420,13 @@ class AccountRepository:
             if acc is None:
                 return False
             prev_ep = str(acc["active_epoch"] or "ep-0")
-            try:
-                retired_set = set(json.loads(acc["retired_epochs_json"] or "[]"))
-            except Exception:
-                retired_set = set()
+            retired_set = parse_retired_epochs_strict(
+                acc["retired_epochs_json"],
+                account_id=account_id,
+                incoming_epoch=clean_ep,
+            )
+            if retired_set is None:
+                return False
             if clean_ep in retired_set:
                 return False
             next_retired = append_retired_epoch(
