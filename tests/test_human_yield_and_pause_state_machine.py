@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import json
+from pathlib import Path
 
 import numpy as np
 import pytest
 
+from backend.engine.protocol import EngineSink
+from backend.store.database import StateStore
+from backend.vision.artifacts import RollingJsonlTrajectoryLogger, SanitizedSnapshotStore
 from backend.vision.calibration import REF_WIN_H, REF_WIN_W
 from backend.vision.humanized_input import HumanizedInputConfig, HumanizedInputDriver
 from backend.vision.hud_gate import FaultCode
+from backend.vision.ports import ForegroundRaiseDiagnostics
 from backend.vision.templates import VisionTemplateStore
 from backend.vision.testing import build_offline_platform_ports
 
@@ -234,3 +240,405 @@ async def test_manual_pause_ignores_idle_timer_and_human_input_until_explicit_re
     assert outcome.breaker.fault_code == FaultCode.EMERGENCY_STOP
     assert bundle.raw_input.actions == []
     assert len(bundle.notifier.notifications) == 1
+
+
+@pytest.mark.asyncio
+async def test_circuit_breaker_propagates_diagnostic_meta_protects_standard_keys_and_tolerates_snapshot_timeout(
+    tmp_path: Path,
+) -> None:
+    """WINDOW_FOREGROUND_FAILED 与熔断扩展 meta 透传至 evt_history 和 JSONL，保护标准键不被覆盖，且容忍截图超时。"""
+    from backend.engine.safety_runtime import SafetyRuntime
+
+    assert FaultCode.WINDOW_FOREGROUND_FAILED.value == "WINDOW_FOREGROUND_FAILED"
+
+    store_tpl = VisionTemplateStore()
+    f_clean = _make_clean_hud_frame(store_tpl)
+    bundle = build_offline_platform_ports(
+        frames=[("c1", f_clean)],
+        template_store=store_tpl,
+        jitter_scale=0.0,
+    )
+    # 模拟窗口可见但 capture_frame 超时（真实 macOS 后台或锁屏临界态可能抛 TimeoutError）
+    def _timeout_capture():
+        raise TimeoutError("capture timed out")
+
+    bundle.window.capture_frame = _timeout_capture  # type: ignore[method-assign]
+
+    db = StateStore(tmp_path / "console.db", clock=bundle.clock.now_ms)
+    acc = db.create_account(
+        nickname="熔断元数据测试号",
+        channel="微信小游戏",
+        server_name="42服",
+        server_no=42,
+        account_code="acc-meta-42",
+        sort_order=1,
+        default_desired_config={},
+        default_card_prefs={},
+        engine_binding={"engineType": "wechat_vision", "windowTitle": "疯狂水世界"},
+    )
+    aid = acc["id"]
+    sink = EngineSink(db)
+    await sink.activate_epoch(aid, "ep-meta-42")
+    artifacts_dir = tmp_path / "artifacts"
+    snapshot_store = SanitizedSnapshotStore(artifacts_root=artifacts_dir, clock=bundle.clock)
+    trajectory = RollingJsonlTrajectoryLogger(artifacts_root=artifacts_dir, clock=bundle.clock)
+
+    runtime = SafetyRuntime(
+        ports=bundle.ports,
+        account_id=aid,
+        epoch="ep-meta-42",
+        account_name="熔断元数据测试号",
+        sink=sink,
+        snapshot_store=snapshot_store,
+        trajectory_logger=trajectory,
+    )
+
+    breaker = await runtime.trigger_circuit_breaker(
+        fault_code=FaultCode.WINDOW_FOREGROUND_FAILED,
+        title="无法自动前置游戏窗口，已触发安全熔断",
+        reason="无法将《疯狂水世界》切至前台（当前前台：Google Chrome），已保护性停机。",
+        stage="takeover_foreground",
+        frame_bgr=None,
+        meta={
+            "frontmostApp": "Google Chrome",
+            "occluders": ["Google Chrome:控制台"],
+            "attempts": [{"attempt": 1, "hitLayer": "failed"}],
+            # 尝试伪造标准键，必须被保护不被覆盖
+            "faultCode": "SPOOFED_CODE",
+            "snapshotPath": "spoofed.png",
+            "stage": "spoofed_stage",
+        },
+        overlay_label="安全熔断：无法前置窗口",
+    )
+
+    assert breaker.fault_code == FaultCode.WINDOW_FOREGROUND_FAILED
+    assert breaker.snapshot_path is None
+    assert bundle.overlay.states[-1].status == "error"
+    assert bundle.overlay.states[-1].label == "安全熔断：无法前置窗口"
+    assert "WINDOW_FOREGROUND_FAILED" not in bundle.overlay.states[-1].label
+
+    events = db.query_evt_history(aid)["events"]
+    assert len(events) == 1
+    ev_meta = events[0]["meta"]
+    assert ev_meta["faultCode"] == "WINDOW_FOREGROUND_FAILED"
+    assert ev_meta["stage"] == "takeover_foreground"
+    assert "snapshotPath" not in ev_meta
+    assert ev_meta["frontmostApp"] == "Google Chrome"
+    assert ev_meta["occluders"] == ["Google Chrome:控制台"]
+    assert ev_meta["attempts"] == [{"attempt": 1, "hitLayer": "failed"}]
+
+    traj_files = list((artifacts_dir / "trajectories" / str(aid)).glob("*.jsonl"))
+    assert len(traj_files) == 1
+    records = [json.loads(line) for line in traj_files[0].read_text(encoding="utf-8").splitlines() if line.strip()]
+    breaker_rec = next(r for r in records if r["action"] == "trip_circuit_breaker")
+    assert breaker_rec["meta"]["faultCode"] == "WINDOW_FOREGROUND_FAILED"
+    assert breaker_rec["meta"]["snapshotPath"] is None
+    assert breaker_rec["meta"]["stage"] == "takeover_foreground"
+    assert breaker_rec["meta"]["frontmostApp"] == "Google Chrome"
+    assert breaker_rec["meta"]["attempts"] == [{"attempt": 1, "hitLayer": "failed"}]
+
+
+@pytest.mark.asyncio
+async def test_takeover_retries_after_0_8s_backoff_and_records_degraded_layer_diagnostics(
+    tmp_path: Path,
+) -> None:
+    """首试失败后经 0.8s 短退避复试命中 Layer 3 降级成功：正常开跑并分层记录 JSONL 轨迹与 info 聚合事件。"""
+    from backend.engine.safety_runtime import SafetyRuntime
+
+    store_tpl = VisionTemplateStore()
+    f_clean = _make_clean_hud_frame(store_tpl)
+    bundle = build_offline_platform_ports(
+        frames=[("c1", f_clean), ("c2", f_clean)],
+        template_store=store_tpl,
+        jitter_scale=0.0,
+    )
+    bundle.activity_monitor.set_foreground_active(False)
+    bundle.activity_monitor.frontmost_app_name = "Google Chrome"
+
+    raise_times: list[float] = []
+
+    def _flaky_raise(geometry=None) -> bool:
+        raise_times.append(bundle.clock.monotonic())
+        if len(raise_times) == 1:
+            bundle.window.last_raise_diagnostics = ForegroundRaiseDiagnostics(
+                succeeded=False,
+                hit_layer="failed",
+                frontmost_app="Google Chrome",
+                occluders=("Google Chrome:托管控制台",),
+                layers=({"layer": "layer1_ax_appkit", "status": "failed"},),
+            )
+            return False
+        bundle.activity_monitor.set_foreground_active(True)
+        bundle.activity_monitor.frontmost_app_name = "微信"
+        bundle.window.last_raise_diagnostics = ForegroundRaiseDiagnostics(
+            succeeded=True,
+            hit_layer="layer3_titlebar_click",
+            frontmost_app="微信",
+            titlebar_point_pt=(198.5, 22.0),
+            layers=(
+                {"layer": "layer1_ax_appkit", "status": "failed"},
+                {"layer": "layer2_system_activate", "status": "failed"},
+                {"layer": "layer3_titlebar_click", "status": "succeeded"},
+            ),
+        )
+        return True
+
+    bundle.window.raise_window = _flaky_raise  # type: ignore[method-assign]
+
+    db = StateStore(tmp_path / "console.db", clock=bundle.clock.now_ms)
+    acc = db.create_account(
+        nickname="复试成功测试号",
+        channel="微信小游戏",
+        server_name="42服",
+        server_no=42,
+        account_code="acc-retry-ok",
+        sort_order=1,
+        default_desired_config={},
+        default_card_prefs={},
+        engine_binding={"engineType": "wechat_vision", "windowTitle": "疯狂水世界"},
+    )
+    aid = acc["id"]
+    sink = EngineSink(db)
+    await sink.activate_epoch(aid, "ep-retry-ok")
+    artifacts_dir = tmp_path / "artifacts"
+    trajectory = RollingJsonlTrajectoryLogger(artifacts_root=artifacts_dir, clock=bundle.clock)
+
+    runtime = SafetyRuntime(
+        ports=bundle.ports,
+        account_id=aid,
+        epoch="ep-retry-ok",
+        account_name="复试成功测试号",
+        sink=sink,
+        trajectory_logger=trajectory,
+    )
+    runtime.request_user_takeover()
+
+    outcome = await runtime.run_guarded_cycle(lambda _idx: "ok_after_retry")
+
+    assert outcome.status == "completed"
+    assert outcome.result == "ok_after_retry"
+    assert runtime.last_window_raised is True
+    assert len(raise_times) == 2
+    assert 0.75 <= (raise_times[1] - raise_times[0]) <= 0.90
+    assert bundle.notifier.notifications == []
+
+    events = db.query_evt_history(aid)["events"]
+    info_ev = next(ev for ev in events if ev["module"] == "登录与连接" and ev["status"] == "info")
+    for forbidden in ("WINDOW_FOREGROUND_FAILED", "layer3_titlebar_click", "AXError", "osascript"):
+        assert forbidden not in info_ev["title"]
+        assert forbidden not in info_ev["desc"]
+    assert info_ev["meta"]["hitLayer"] == "layer3_titlebar_click"
+    assert info_ev["meta"]["titlebarPointPt"] == [198.5, 22.0]
+    assert info_ev["meta"]["attempt"] == 2
+
+    traj_files = list((artifacts_dir / "trajectories" / str(aid)).glob("*.jsonl"))
+    assert len(traj_files) == 1
+    records = [json.loads(line) for line in traj_files[0].read_text(encoding="utf-8").splitlines() if line.strip()]
+    deg_rec = next(r for r in records if r["action"] == "raise_window_degraded")
+    assert deg_rec["meta"]["hitLayer"] == "layer3_titlebar_click"
+    assert deg_rec["meta"]["attempt"] == 2
+
+
+@pytest.mark.asyncio
+async def test_human_input_during_retry_backoff_and_raise_aborts_immediately_and_yields_without_breaker() -> None:
+    """复试 0.8s 退避期间插入人工键鼠输入：立即中止不发起第 2 次前置、不触发熔断、转入人工退让，且正确绑定/解绑窗口中断检查。"""
+    from backend.engine.safety_runtime import SafetyRuntime
+
+    store_tpl = VisionTemplateStore()
+    f_clean = _make_clean_hud_frame(store_tpl)
+    bundle = build_offline_platform_ports(
+        frames=[("c1", f_clean), ("c2", f_clean)],
+        template_store=store_tpl,
+        jitter_scale=0.0,
+    )
+    bundle.activity_monitor.set_foreground_active(False)
+    bundle.activity_monitor.frontmost_app_name = "Google Chrome"
+
+    bound_checks: list[object] = []
+    check_during_raise_with_bg_only: list[str | None] = []
+
+    def _set_interrupt_check(cb) -> None:
+        bound_checks.append(cb)
+
+    bundle.window.set_interrupt_check = _set_interrupt_check  # type: ignore[attr-defined]
+
+    raise_times: list[float] = []
+    human_injected = False
+    switched_to_fg = False
+
+    def _failing_raise(geometry=None) -> bool:
+        raise_times.append(bundle.clock.monotonic())
+        # 在 raise_window 执行期间，虽然游戏仍在后台（foreground_lost），接管中断检查严禁把背景态判为中断
+        active_cb = bound_checks[-1]
+        assert callable(active_cb)
+        check_during_raise_with_bg_only.append(active_cb())
+        return False
+
+    bundle.window.raise_window = _failing_raise  # type: ignore[method-assign]
+
+    def _slice_hook(clk) -> None:
+        nonlocal human_injected, switched_to_fg
+        if raise_times and not human_injected and (clk.monotonic() - raise_times[0]) >= 0.25:
+            human_injected = True
+            bundle.activity_monitor.trigger_human_input("user_moved_mouse_mid_backoff")
+        elif human_injected and not switched_to_fg and (clk.monotonic() - raise_times[0]) >= 1.0:
+            switched_to_fg = True
+            bundle.activity_monitor.set_foreground_active(True)
+
+    bundle.clock.set_slice_hook(_slice_hook)
+
+    runtime = SafetyRuntime(
+        ports=bundle.ports,
+        account_id=4,
+        epoch="ep-backoff-human",
+        account_name="退避人工优先号",
+    )
+    runtime.request_user_takeover()
+
+    outcome = await runtime.run_guarded_cycle(lambda _idx: "resumed_ok")
+    bundle.clock.set_slice_hook(None)
+
+    assert outcome.status == "completed"
+    assert outcome.yield_count == 1
+    assert outcome.breaker is None
+    assert len(raise_times) == 1
+    assert check_during_raise_with_bg_only == [None]
+    assert bound_checks[-1] is None
+    assert bundle.notifier.notifications == []
+    assert any(st.status == "yielding" for st in bundle.overlay.states)
+
+
+@pytest.mark.asyncio
+async def test_foreground_exhausted_trips_breaker_and_yielding_60s_recovery_does_not_loop(
+    tmp_path: Path,
+) -> None:
+    """人工退让 60s 后台恢复后若两次前置仍全失败，直接触发 WINDOW_FOREGROUND_FAILED 安全熔断，绝不每 60s 循环重试。"""
+    from backend.engine.safety_runtime import SafetyRuntime
+
+    store_tpl = VisionTemplateStore()
+    f_clean = _make_clean_hud_frame(store_tpl)
+    bundle = build_offline_platform_ports(
+        frames=[("c1", f_clean)],
+        template_store=store_tpl,
+        jitter_scale=0.0,
+    )
+    # 模拟初始唤醒时处于后台且距上次键鼠操作不足 60s -> 先进入人工退让
+    bundle.activity_monitor.frontmost_app_name = "Google Chrome"
+    bundle.activity_monitor.set_foreground_active(False)
+    bundle.activity_monitor.trigger_human_input("user_browsing")
+
+    raise_times: list[float] = []
+
+    def _always_fail_raise(geometry=None) -> bool:
+        raise_times.append(bundle.clock.monotonic())
+        bundle.window.last_raise_diagnostics = ForegroundRaiseDiagnostics(
+            succeeded=False,
+            hit_layer="failed",
+            frontmost_app="Google Chrome",
+            occluders=("Google Chrome:全屏视频",),
+            titlebar_point_pt=(198.5, 22.0),
+            titlebar_occluders=("Google Chrome:全屏视频",),
+            layers=(
+                {"layer": "layer1_ax_appkit", "status": "failed"},
+                {"layer": "layer2_system_activate", "status": "failed"},
+                {"layer": "layer3_titlebar_click", "status": "blocked_by_occluder"},
+            ),
+        )
+        return False
+
+    bundle.window.raise_window = _always_fail_raise  # type: ignore[method-assign]
+
+    db = StateStore(tmp_path / "console.db", clock=bundle.clock.now_ms)
+    acc = db.create_account(
+        nickname="退让恢复熔断测试号",
+        channel="微信小游戏",
+        server_name="42服",
+        server_no=42,
+        account_code="acc-yield-fg-fail",
+        sort_order=1,
+        default_desired_config={},
+        default_card_prefs={},
+        engine_binding={"engineType": "wechat_vision", "windowTitle": "疯狂水世界"},
+    )
+    aid = acc["id"]
+    sink = EngineSink(db)
+    await sink.activate_epoch(aid, "ep-yield-fg-fail")
+    artifacts_dir = tmp_path / "artifacts"
+    trajectory = RollingJsonlTrajectoryLogger(artifacts_root=artifacts_dir, clock=bundle.clock)
+
+    runtime = SafetyRuntime(
+        ports=bundle.ports,
+        account_id=aid,
+        epoch="ep-yield-fg-fail",
+        account_name="退让恢复熔断测试号",
+        sink=sink,
+        trajectory_logger=trajectory,
+    )
+
+    outcome = await runtime.run_guarded_cycle(lambda _idx: "never_runs")
+
+    assert outcome.status == "circuit_breaker"
+    assert outcome.yield_count == 1
+    assert outcome.rounds_started == 0
+    assert outcome.breaker is not None
+    assert outcome.breaker.fault_code == FaultCode.WINDOW_FOREGROUND_FAILED
+    assert len(raise_times) == 2
+    assert raise_times[0] >= 60.0
+    assert 0.75 <= (raise_times[1] - raise_times[0]) <= 0.90
+
+    # 校验用户提示文案简明中文、包含当前前台应用名且不暴露底层错误码
+    assert "Google Chrome" in outcome.breaker.reason
+    for forbidden in ("WINDOW_FOREGROUND_FAILED", "AXError", "osascript"):
+        assert forbidden not in outcome.breaker.reason
+    assert bundle.overlay.states[-1].status == "error"
+    assert bundle.overlay.states[-1].label == "安全熔断：无法前置窗口"
+    assert len(bundle.notifier.notifications) == 1
+    assert "Google Chrome" in bundle.notifier.notifications[0].message
+
+    # 校验数据库原子停机、yield* 清空及事件/JSONL 分层诊断元数据
+    acct = db.get_account(aid)
+    assert acct is not None and acct["isStarted"] is False
+    snap = db.get_runtime_snapshot(aid)
+    assert snap is not None and snap["runStatus"] == "error"
+    assert snap["yieldReason"] is None
+    assert snap["yieldSource"] is None
+    assert snap["yieldForegroundApp"] is None
+
+    events = db.query_evt_history(aid)["events"]
+    err_ev = next(ev for ev in events if ev["status"] == "error")
+    assert err_ev["meta"]["faultCode"] == "WINDOW_FOREGROUND_FAILED"
+    assert err_ev["meta"]["frontmostApp"] == "Google Chrome"
+    assert err_ev["meta"]["occluders"] == ["Google Chrome:全屏视频"]
+    assert len(err_ev["meta"]["attempts"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_already_foreground_unoccluded_short_circuits_zero_raise_window_even_when_user_initiated() -> None:
+    """即使 user_initiated=True，只要游戏已在前台且无遮挡，短路跳过前置实现零 raise_window 调用。"""
+    from backend.engine.safety_runtime import SafetyRuntime
+
+    store_tpl = VisionTemplateStore()
+    f_clean = _make_clean_hud_frame(store_tpl)
+    bundle = build_offline_platform_ports(
+        frames=[("c1", f_clean)],
+        template_store=store_tpl,
+        jitter_scale=0.0,
+    )
+    bundle.activity_monitor.trigger_human_input("start_click")
+    bundle.clock.advance(5.0)
+    bundle.activity_monitor.set_foreground_active(True)
+
+    runtime = SafetyRuntime(
+        ports=bundle.ports,
+        account_id=5,
+        epoch="ep-fg-shortcircuit",
+        account_name="已前台短路号",
+    )
+    runtime.request_user_takeover()
+
+    outcome = await runtime.run_guarded_cycle(lambda _idx: "done")
+
+    assert outcome.status == "completed"
+    assert outcome.result == "done"
+    assert bundle.window.raise_count == 0
+    assert runtime.last_window_raised is True

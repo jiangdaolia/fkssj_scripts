@@ -1539,22 +1539,87 @@ async def test_startup_buffer_lifecycle(tmp_path: Path, action: str) -> None:
             else:
                 bundle.clock.advance(5)
 
-            if recent_input or action == "raise_failed":
+            if action == "raise_failed":
+                import json
+                from backend.vision.ports import ForegroundRaiseDiagnostics
+
+                bundle.activity_monitor.frontmost_app_name = "Google Chrome"
+
+                def try_raise_fail_with_diag(geometry=None):
+                    raise_times.append(bundle.clock.now_ms())
+                    bundle.window.last_raise_diagnostics = ForegroundRaiseDiagnostics(
+                        succeeded=False,
+                        hit_layer="failed",
+                        frontmost_app="Google Chrome",
+                        occluders=("Google Chrome:托管控制台",),
+                        titlebar_point_pt=(198.5, 22.0),
+                        titlebar_occluders=("Google Chrome:托管控制台",),
+                        layers=(
+                            {"layer": "layer1_ax_appkit", "status": "failed"},
+                            {"layer": "layer2_system_activate", "status": "failed"},
+                            {"layer": "layer3_titlebar_click", "status": "blocked_by_occluder"},
+                        ),
+                    )
+                    return False
+
+                bundle.window.raise_window = try_raise_fail_with_diag
+                assert await real_engine.step_duty_cycle(aid) == "circuit_breaker"
+                assert len(raise_times) == 2
+                assert 750 <= (raise_times[1] - raise_times[0]) <= 900
+
+                broken_acct = await account()
+                assert broken_acct["isStarted"] is False
+                assert broken_acct["runStatus"] == "error"
+                assert all(
+                    broken_acct[key] is None
+                    for key in ("yieldSource", "yieldForegroundApp", "yieldReason", "startupReadyAtMs")
+                )
+                snap = (await client.get(f"/api/game-accounts/evt-state?id={aid}")).json()["data"]
+                assert snap["runStatus"] == "error"
+                assert all(
+                    snap[key] is None
+                    for key in ("yieldSource", "yieldForegroundApp", "yieldReason", "startupReadyAtMs")
+                )
+
+                assert len(bundle.notifier.notifications) == 1
+                notif = bundle.notifier.notifications[0]
+                assert "Google Chrome" in notif.message
+                for forbidden in ("WINDOW_FOREGROUND_FAILED", "AXError", "osascript"):
+                    assert forbidden not in notif.title
+                    assert forbidden not in notif.message
+
+                hist = (await client.get(f"/api/game-accounts/evt-history?id={aid}&limit=20")).json()["data"]["events"]
+                err_ev = next(ev for ev in hist if ev["status"] == "error")
+                assert "Google Chrome" in err_ev["errorReason"]
+                for forbidden in ("WINDOW_FOREGROUND_FAILED", "AXError", "osascript"):
+                    assert forbidden not in err_ev["title"]
+                    assert forbidden not in err_ev["errorReason"]
+                assert err_ev["meta"]["faultCode"] == "WINDOW_FOREGROUND_FAILED"
+                assert err_ev["meta"]["frontmostApp"] == "Google Chrome"
+                assert err_ev["meta"]["occluders"] == ["Google Chrome:托管控制台"]
+                assert len(err_ev["meta"]["attempts"]) == 2
+
+                traj_files = list((artifacts_dir / "trajectories" / str(aid)).glob("*.jsonl"))
+                assert len(traj_files) == 1
+                traj_records = [
+                    json.loads(line)
+                    for line in traj_files[0].read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+                brk_rec = next(r for r in traj_records if r["action"] == "trip_circuit_breaker")
+                assert brk_rec["meta"]["faultCode"] == "WINDOW_FOREGROUND_FAILED"
+                assert len(brk_rec["meta"]["attempts"]) == 2
+                return
+
+            if recent_input:
                 bundle.activity_monitor.frontmost_app_name = "Google Chrome"
                 task = asyncio.create_task(real_engine.step_duty_cycle(aid))
                 try:
                     assert await real_engine.wait_for_status(aid, "yielding", timeout_s=0.5) == "yielding"
                     yielded = await account()
-                    expected_source = "startup_human_active" if recent_input else "raise_window_failed"
-                    assert yielded["yieldSource"] == expected_source
+                    assert yielded["yieldSource"] == "startup_human_active"
                     assert yielded["startupReadyAtMs"] is None
-                    assert len(raise_times) == (1 if action == "raise_failed" else 0)
-                    if action == "raise_failed":
-                        assert yielded["yieldForegroundApp"] == "Google Chrome"
-                        assert yielded["yieldReason"] == "自动前置游戏窗口失败（Google Chrome）"
-                        bundle.clock.advance(120)
-                        await asyncio.sleep(0)
-                        assert len(raise_times) == 1
+                    assert len(raise_times) == 0
                     if action.startswith("yield_"):
                         if action == "yield_breaker":
                             bundle.activity_monitor.trigger_emergency_stop()
@@ -1592,6 +1657,307 @@ async def test_startup_buffer_lifecycle(tmp_path: Path, action: str) -> None:
 
             assert (await client.post(f"/api/game-accounts/{aid}/stop")).status_code == 200
             await app.state.lifecycle.drain()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "retry_degraded_success",
+        "retry_backoff_human_input",
+        "cooling_idle_raise_failed",
+        "resting_idle_raise_failed",
+        "yielding_60s_raise_failed",
+        "already_foreground_zero_redundant_raise",
+    ],
+)
+async def test_foreground_retry_human_priority_wake_breaker_and_zero_redundant_raise(
+    tmp_path: Path, scenario: str
+) -> None:
+    """Issue #42 测试接缝 1：短退避复试降级成功、退避期人工优先退让、60s 后台唤醒二次失败安全熔断、已前台零冗余前置。"""
+    import asyncio
+    import json
+    import httpx
+    from backend.app import create_app
+    from backend.engine.real_engine import RealExecutionEngine, RealSchedulerConfig
+    from backend.engine.scheduling_projector import project_scheduling_config
+    from backend.engine.stage0_2_pipeline import Stage0To2Pipeline
+    from backend.vision.ports import ForegroundRaiseDiagnostics
+
+    start_ms = _ts_ms(2026, 12, 13, 14, 0, 0)
+    bundle, _state = _build_offline_full_cycle_harness(start_wall_ms=start_ms, busy_mode=False)
+    db_path = tmp_path / "data" / "console.db"
+    artifacts_dir = tmp_path / "data" / "runtime-artifacts"
+
+    app = create_app(
+        db_path=db_path,
+        runtime_artifacts_dir=artifacts_dir,
+        clock=bundle.clock.now_ms,
+        enable_mock_background_loop=False,
+    )
+    real_engine = RealExecutionEngine(
+        app.state.sink,
+        clock=bundle.clock.now_ms,
+        platform_ports=bundle.ports,
+        runtime_artifacts_dir=artifacts_dir,
+        scheduler_config=RealSchedulerConfig(
+            startup_delay_s=10.0,
+            resume_delay_s=3.0,
+            ship_depart_settle_s=0.0,
+            floater_scan_frames=2,
+            post_click_settle_s=0.01,
+            idle_poll_s=0.01,
+        ),
+        enable_background_loop=False,
+    )
+    app.state.engines["wechat_vision"] = real_engine
+
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            acc = (
+                await client.post(
+                    "/api/game-accounts",
+                    json={
+                        "nickname": f"前置接缝-{scenario}",
+                        "channel": "微信小游戏",
+                        "serverName": "302服",
+                        "engineBinding": {
+                            "engineType": "wechat_vision",
+                            "windowTitle": "疯狂水世界",
+                        },
+                    },
+                )
+            ).json()["data"]
+            aid = acc["id"]
+
+            if scenario == "resting_idle_raise_failed":
+                url = f"/api/game-accounts/{aid}/config"
+                desired = (await client.get(url)).json()["data"]["desiredConfig"]
+                desired["basic"]["hostingTime"] = "08:00-21:00"
+                assert (await client.put(url, json={"desiredConfig": desired})).status_code == 200
+
+            async def account():
+                return (await client.get(f"/api/game-accounts/{aid}")).json()["data"]
+
+            if scenario == "already_foreground_zero_redundant_raise":
+                # 游戏已在前台且无遮挡：启动缓冲结束 + 轮间冷却唤醒 + Stage 0 直调均零 raise_window
+                bundle.activity_monitor.set_foreground_active(True)
+                assert (await client.post(f"/api/game-accounts/{aid}/start")).status_code == 200
+                await app.state.lifecycle.drain()
+                bundle.activity_monitor.trigger_human_input("start_click")
+                bundle.clock.advance(10.0)
+                assert await real_engine.step_duty_cycle(aid) == "cycled"
+                assert bundle.window.raise_count == 0
+
+                # 轮间冷却唤醒且仍在游戏前台 -> 仍零 raise_window
+                wake_ms = app.state.store.get_real_engine_runtime_state(aid)["nextWakeAt"]
+                bundle.clock.advance((wake_ms - bundle.clock.now_ms()) / 1000.0 + 0.001)
+                assert await real_engine.step_duty_cycle(aid) == "cycled"
+                assert bundle.window.raise_count == 0
+
+                # 直接调用 Stage0To2Pipeline.run_stage0(skip_hud_gate=False) 时已前台同样零 raise_window
+                session = real_engine._sessions[aid]
+                stage0_pipe = Stage0To2Pipeline(
+                    ports=bundle.ports,
+                    safety=session.safety,
+                    sink=app.state.sink,
+                    account_id=aid,
+                    projection=project_scheduling_config(session.desired_config),
+                )
+                s0 = await stage0_pipe.run_stage0(
+                    desired_config=session.desired_config, skip_hud_gate=False
+                )
+                assert s0.hud_gate_passed is True
+                assert s0.window_raised is True
+                assert bundle.window.raise_count == 0
+
+                # skip_hud_gate=True 且即使 last_window_raised=False，只要已在前台仍零 raise_window
+                session.safety.last_window_raised = False
+                s0_skip = await stage0_pipe.run_stage0(
+                    desired_config=session.desired_config, skip_hud_gate=True
+                )
+                assert s0_skip.hud_gate_passed is True
+                assert s0_skip.window_raised is True
+                assert bundle.window.raise_count == 0
+                return
+
+            if scenario == "retry_degraded_success":
+                bundle.activity_monitor.set_foreground_active(False)
+                bundle.activity_monitor.frontmost_app_name = "Google Chrome"
+                assert (await client.post(f"/api/game-accounts/{aid}/start")).status_code == 200
+                await app.state.lifecycle.drain()
+                bundle.activity_monitor.trigger_human_input("start_click")
+                bundle.clock.advance(10.0)
+
+                raise_times: list[int] = []
+
+                def _retry_ok(geometry=None) -> bool:
+                    raise_times.append(bundle.clock.now_ms())
+                    if len(raise_times) == 1:
+                        bundle.window.last_raise_diagnostics = ForegroundRaiseDiagnostics(
+                            succeeded=False,
+                            hit_layer="failed",
+                            frontmost_app="Google Chrome",
+                            occluders=("Google Chrome:托管控制台",),
+                        )
+                        return False
+                    bundle.activity_monitor.set_foreground_active(True)
+                    bundle.activity_monitor.frontmost_app_name = "微信"
+                    bundle.window.last_raise_diagnostics = ForegroundRaiseDiagnostics(
+                        succeeded=True,
+                        hit_layer="layer2_system_activate",
+                        frontmost_app="微信",
+                        layers=(
+                            {"layer": "layer1_ax_appkit", "status": "failed"},
+                            {"layer": "layer2_system_activate", "status": "succeeded"},
+                        ),
+                    )
+                    return True
+
+                bundle.window.raise_window = _retry_ok
+                assert await real_engine.step_duty_cycle(aid) == "cycled"
+                assert len(raise_times) == 2
+                assert 750 <= (raise_times[1] - raise_times[0]) <= 900
+                assert bundle.notifier.notifications == []
+
+                hist = (
+                    await client.get(f"/api/game-accounts/evt-history?id={aid}&limit=30")
+                ).json()["data"]["events"]
+                info_ev = next(
+                    ev
+                    for ev in hist
+                    if ev["module"] == "登录与连接"
+                    and ev["status"] == "info"
+                    and (ev.get("meta") or {}).get("hitLayer") == "layer2_system_activate"
+                )
+                for forbidden in ("WINDOW_FOREGROUND_FAILED", "layer2_system_activate", "osascript"):
+                    assert forbidden not in info_ev["title"]
+                    assert forbidden not in info_ev["desc"]
+                assert info_ev["meta"]["attempt"] == 2
+
+                traj_files = list((artifacts_dir / "trajectories" / str(aid)).glob("*.jsonl"))
+                traj_records = [
+                    json.loads(line)
+                    for line in traj_files[0].read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+                assert any(
+                    r["action"] == "raise_window_degraded"
+                    and r["meta"].get("hitLayer") == "layer2_system_activate"
+                    for r in traj_records
+                )
+                return
+
+            if scenario == "retry_backoff_human_input":
+                bundle.activity_monitor.set_foreground_active(False)
+                bundle.activity_monitor.frontmost_app_name = "Google Chrome"
+                assert (await client.post(f"/api/game-accounts/{aid}/start")).status_code == 200
+                await app.state.lifecycle.drain()
+                bundle.activity_monitor.trigger_human_input("start_click")
+                bundle.clock.advance(10.0)
+
+                raise_times: list[float] = []
+                injected = False
+
+                def _fail_first(geometry=None) -> bool:
+                    raise_times.append(bundle.clock.monotonic())
+                    return False
+
+                def _on_slice(clk) -> None:
+                    nonlocal injected
+                    if raise_times and not injected and (clk.monotonic() - raise_times[0]) >= 0.25:
+                        injected = True
+                        bundle.activity_monitor.trigger_human_input("mid_backoff_mouse")
+
+                bundle.window.raise_window = _fail_first
+                bundle.clock.set_slice_hook(_on_slice)
+                task = asyncio.create_task(real_engine.step_duty_cycle(aid))
+                try:
+                    assert await real_engine.wait_for_status(aid, "yielding", timeout_s=0.5) == "yielding"
+                    bundle.clock.set_slice_hook(None)
+                    yielded = await account()
+                    assert yielded["runStatus"] == "yielding"
+                    assert yielded["yieldSource"] == "human_input"
+                    assert len(raise_times) == 1
+                    assert bundle.notifier.notifications == []
+                    # 用户主动切回游戏前台后 15s 自动恢复完成巡检
+                    bundle.activity_monitor.set_foreground_active(True)
+                    assert await asyncio.wait_for(task, timeout=1.0) == "cycled"
+                    assert (await account())["yieldSource"] is None
+                finally:
+                    bundle.clock.set_slice_hook(None)
+                    if not task.done():
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+                return
+
+            # 后台 60s 空闲唤醒路径：cooling_idle / resting_idle / yielding 60s 恢复
+            assert (await client.post(f"/api/game-accounts/{aid}/start")).status_code == 200
+            await app.state.lifecycle.drain()
+            bundle.clock.advance(10.0)
+
+            raise_times_fail: list[int] = []
+
+            def _always_fail(geometry=None) -> bool:
+                raise_times_fail.append(bundle.clock.now_ms())
+                bundle.window.last_raise_diagnostics = ForegroundRaiseDiagnostics(
+                    succeeded=False,
+                    hit_layer="failed",
+                    frontmost_app="IINA",
+                    occluders=("IINA:全屏播放",),
+                    layers=(
+                        {"layer": "layer1_ax_appkit", "status": "failed"},
+                        {"layer": "layer2_system_activate", "status": "failed"},
+                        {"layer": "layer3_titlebar_click", "status": "blocked_by_occluder"},
+                    ),
+                )
+                return False
+
+            if scenario == "yielding_60s_raise_failed":
+                # 启动缓冲结束时有近期输入 -> 进入人工退让 -> 60s 后台空闲后恢复尝试两次前置全失败 -> 直接安全熔断
+                bundle.activity_monitor.frontmost_app_name = "IINA"
+                bundle.activity_monitor.set_foreground_active(False)
+                bundle.activity_monitor.trigger_human_input("user_watching")
+                bundle.window.raise_window = _always_fail
+                assert await real_engine.step_duty_cycle(aid) == "circuit_breaker"
+            else:
+                # 先完成首轮巡检进入 cooling 或 resting
+                assert await real_engine.step_duty_cycle(aid) == "cycled"
+                if scenario == "resting_idle_raise_failed":
+                    close_ms = _ts_ms(2026, 12, 13, 21, 1)
+                    bundle.clock.advance((close_ms - bundle.clock.now_ms()) / 1000.0)
+                    assert await real_engine.step_duty_cycle(aid) == "resting_wait"
+
+                wake_ms = app.state.store.get_real_engine_runtime_state(aid)["nextWakeAt"]
+                bundle.clock.advance((wake_ms - bundle.clock.now_ms()) / 1000.0 - 60.0)
+                bundle.activity_monitor.trigger_human_input("idle_anchor")
+                bundle.activity_monitor.frontmost_app_name = "IINA"
+                bundle.activity_monitor.set_foreground_active(False)
+                bundle.clock.advance(60.001)
+                bundle.window.raise_window = _always_fail
+                assert await real_engine.step_duty_cycle(aid) == "circuit_breaker"
+
+            assert len(raise_times_fail) == 2
+            assert 750 <= (raise_times_fail[1] - raise_times_fail[0]) <= 900
+            broken = await account()
+            assert broken["isStarted"] is False
+            assert broken["runStatus"] == "error"
+            assert all(
+                broken[key] is None
+                for key in ("yieldSource", "yieldForegroundApp", "yieldReason", "startupReadyAtMs")
+            )
+            assert len(bundle.notifier.notifications) == 1
+            assert "IINA" in bundle.notifier.notifications[0].message
+            hist = (
+                await client.get(f"/api/game-accounts/evt-history?id={aid}&limit=20")
+            ).json()["data"]["events"]
+            err_ev = next(ev for ev in hist if ev["status"] == "error")
+            assert err_ev["meta"]["faultCode"] == "WINDOW_FOREGROUND_FAILED"
+            assert err_ev["meta"]["frontmostApp"] == "IINA"
+            assert err_ev["meta"]["occluders"] == ["IINA:全屏播放"]
+            assert len(err_ev["meta"]["attempts"]) == 2
 
 
 

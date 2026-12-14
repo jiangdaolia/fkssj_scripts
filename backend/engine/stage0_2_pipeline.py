@@ -452,15 +452,22 @@ class Stage0To2Pipeline:
         """执行阶段 0：窗口置顶 + 干净 HUD 门禁 + 顶栏读取 + 每日一次固定减时校准与台账复用。"""
         self._raise_if_interrupted()
         if skip_hud_gate:
-            # run_guarded_cycle 已在干净 HUD 门禁之前完成窗口置顶
-            window_raised = bool(getattr(self.safety, "last_window_raised", False))
-            if not window_raised:
+            # run_guarded_cycle 已在干净 HUD 门禁之前完成窗口置顶或已前台短路
+            if (
+                bool(getattr(self.safety, "last_window_raised", False))
+                or self.ports.activity_monitor.is_foreground_active()
+            ):
+                window_raised = True
+            else:
                 geom = self.ports.window.locate_window()
                 window_raised = self.ports.window.raise_window(geom)
             passed, breaker = True, None
         else:
-            geom = self.ports.window.locate_window()
-            window_raised = self.ports.window.raise_window(geom)
+            if self.ports.activity_monitor.is_foreground_active():
+                window_raised = True
+            else:
+                geom = self.ports.window.locate_window()
+                window_raised = self.ports.window.raise_window(geom)
             passed, breaker = await self.safety.resolve_connectivity_and_hud(
                 desired_config=desired_config,
                 stage="stage0_hud_gate",

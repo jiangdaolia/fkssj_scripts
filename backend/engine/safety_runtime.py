@@ -20,6 +20,8 @@ from backend.vision.humanized_input import HumanizedInputDriver
 from backend.vision.hud_gate import FaultCode, HudGate, HudGateConfig
 from backend.vision.ports import (
     CapturedFrame,
+    ForegroundRaiseDiagnostics,
+    InterruptCheck,
     NotificationPayload,
     OperationInterruptedError,
     OverlayState,
@@ -128,6 +130,8 @@ class SafetyRuntimeConfig:
     post_reconnect_settle_s: float = 0.50
     poll_slice_s: float = 0.05
     wait_poll_step_s: float = 0.25
+    foreground_retry_backoff_s: float = 0.8
+    max_foreground_attempts: int = 2
     yield_background_idle_s: float | None = None
 
     @property
@@ -213,7 +217,9 @@ class SafetyRuntime:
         self._requires_clean_hud_restart: bool = False
         self._acknowledged_event_ts: float = -math.inf
         self._last_observed_foreground: bool = False
+        self._foreground_ever_confirmed: bool = False
         self._user_takeover_pending = False
+        self._last_foreground_failure: dict[str, Any] | None = None
         self.yield_metadata: dict[str, Any] = {}
 
         self.disconnect_attempts: int = 0
@@ -459,8 +465,53 @@ class SafetyRuntime:
         """检查巡检原子步骤与等待切片的中断。"""
         return self._check_interrupt(executing=True)
 
+    async def _record_degraded_foreground_raise(
+        self,
+        diag: Any,
+        *,
+        attempt_idx: int,
+        max_attempts: int,
+    ) -> None:
+        if diag is None:
+            return
+        hit_layer = getattr(diag, "hit_layer", None)
+        if hit_layer not in ("layer2_system_activate", "layer3_titlebar_click"):
+            return
+        diag_dict = diag.to_dict() if hasattr(diag, "to_dict") else {}
+        meta: dict[str, Any] = {
+            **diag_dict,
+            "attempt": attempt_idx,
+            "maxAttempts": max_attempts,
+        }
+        prefix = "经短退避复试后，" if attempt_idx > 1 else ""
+        if hit_layer == "layer2_system_activate":
+            title = "已通过系统级激活前置游戏窗口"
+            desc = f"{prefix}已自动将《疯狂水世界》切至前台，继续执行本轮巡检。"
+        else:
+            title = "已通过标题栏安全激活前置游戏窗口"
+            desc = f"{prefix}已通过安全标题栏点击将《疯狂水世界》切至前台，继续执行本轮巡检。"
+
+        self._log_trajectory(
+            stage="takeover_foreground",
+            action="raise_window_degraded",
+            outcome="succeeded",
+            detail=desc,
+            meta=meta,
+        )
+        if self.sink is not None:
+            await self.sink.append_event(
+                self.account_id,
+                epoch=self.epoch,
+                ts=self.ports.clock.now_ms(),
+                module="登录与连接",
+                status="info",
+                title=title,
+                desc=desc,
+                meta=meta,
+            )
+
     async def _prepare_takeover(self) -> str | None:
-        """在 HUD 门禁前确认本轮接管授权。"""
+        """在 HUD 门禁前确认本轮接管授权：支持已前台短路、0.8s 可中断短退避复试与人工输入优先。"""
         monitor = self.ports.activity_monitor
         clock = self.ports.clock
         while True:
@@ -475,42 +526,202 @@ class SafetyRuntime:
 
         user_initiated = self._user_takeover_pending
         self._user_takeover_pending = False
-        fg_active = monitor.is_foreground_active()
         self.last_window_raised = False
-        if not user_initiated and fg_active:
-            event = monitor.poll_interrupt()
-            if event is not None and event.kind == "human_input" and event.timestamp_s > self._acknowledged_event_ts:
-                return "human_input"
+        self._last_foreground_failure = None
+
+        geom = await self._run_sync(self.ports.window.locate_window)
+        pending = self._check_interrupt(executing=False)
+        if pending is not None:
+            return pending
+        if self._stop_cycle_check is not None and self._stop_cycle_check():
+            return "stopped"
+        if geom is None:
+            return "window_closed"
+
+        now_s = clock.monotonic()
+        fg_active = monitor.is_foreground_active() and not bool(geom.z_occluded_by)
+        if fg_active:
+            if user_initiated:
+                idle_s = monitor.seconds_since_last_human_input(now_s)
+                if idle_s < 3.0:
+                    return "startup_human_active"
+            else:
+                event = monitor.poll_interrupt()
+                if (
+                    event is not None
+                    and event.kind == "human_input"
+                    and event.timestamp_s > self._acknowledged_event_ts
+                ):
+                    return "human_input"
+            # 已前台无遮挡：零 raise_window 调用短路成功
             self._acknowledge_non_emergency_interrupt()
-        else:
-            geom = await self._run_sync(self.ports.window.locate_window)
-            pending = self._check_interrupt(executing=False)
-            if pending is not None:
-                return pending
+            self.last_window_raised = True
+            self._last_observed_foreground = True
+            self._foreground_ever_confirmed = True
+            return self.check_interrupt()
+
+        idle_s = monitor.seconds_since_last_human_input(now_s)
+        if user_initiated and idle_s < 3.0:
+            return "startup_human_active"
+        if not user_initiated and idle_s < self.config.background_idle_threshold_s:
+            return "wake_background_not_idle"
+
+        self._acknowledge_non_emergency_interrupt()
+        takeover_started_s = clock.monotonic()
+
+        def _takeover_interrupt_check() -> str | None:
+            pending_inner = self._check_interrupt(executing=False)
+            if pending_inner is not None:
+                return pending_inner
             if self._stop_cycle_check is not None and self._stop_cycle_check():
                 return "stopped"
-            if geom is None:
-                return "window_closed"
-            raise_started_s = clock.monotonic()
-            idle_s = monitor.seconds_since_last_human_input(raise_started_s)
-            if user_initiated and idle_s < 3.0:
-                return "startup_human_active"
-            if not user_initiated and idle_s < self.config.background_idle_threshold_s:
-                return "wake_background_not_idle"
-            self._acknowledge_non_emergency_interrupt()
-            self.last_window_raised = bool(
-                await self._run_sync(self.ports.window.raise_window, geom)
-            )
-            pending = self._check_interrupt(executing=False)
-            if pending is not None:
-                return pending
-            event = monitor.poll_interrupt()
-            if event is not None and event.kind == "human_input" and event.timestamp_s >= raise_started_s:
+            ev = monitor.poll_interrupt()
+            if (
+                ev is not None
+                and ev.kind == "human_input"
+                and ev.timestamp_s >= takeover_started_s
+            ):
                 return "human_input"
-            if not monitor.is_foreground_active():
-                return "raise_window_failed"
-        self._last_observed_foreground = True
-        return self.check_interrupt()
+            now_cur = clock.monotonic()
+            idle_cur = monitor.seconds_since_last_human_input(now_cur)
+            if math.isfinite(idle_cur) and (now_cur - idle_cur) >= takeover_started_s - 1e-6:
+                return "human_input"
+            return None
+
+        max_attempts = max(1, int(self.config.max_foreground_attempts))
+        attempt_records: list[dict[str, Any]] = []
+        latest_frontmost_app: str | None = monitor.get_frontmost_app_name()
+        latest_occluders: list[str] = list(geom.z_occluded_by)
+        latest_titlebar_point_pt: list[float] | None = None
+        latest_titlebar_occluders: list[str] = []
+        latest_hit_layer: str = "failed"
+
+        set_win_interrupt = getattr(self.ports.window, "set_interrupt_check", None)
+        if callable(set_win_interrupt):
+            set_win_interrupt(_takeover_interrupt_check)
+        try:
+            for attempt_idx in range(1, max_attempts + 1):
+                interrupted = _takeover_interrupt_check()
+                if interrupted is not None:
+                    return interrupted
+
+                cur_geom = (
+                    geom
+                    if attempt_idx == 1
+                    else await self._run_sync(self.ports.window.locate_window)
+                )
+                if cur_geom is None:
+                    return "window_closed"
+
+                try:
+                    raise_ok = bool(
+                        await self._run_sync(self.ports.window.raise_window, cur_geom)
+                    )
+                except OperationInterruptedError as exc:
+                    return exc.signal_kind
+
+                diag = getattr(self.ports.window, "last_raise_diagnostics", None)
+                interrupted = _takeover_interrupt_check()
+                if interrupted is not None:
+                    return interrupted
+                if diag is not None and getattr(diag, "aborted_by", None):
+                    return str(diag.aborted_by)
+
+                after_geom = await self._run_sync(self.ports.window.locate_window)
+                if after_geom is None:
+                    return "window_closed"
+                fg_after = monitor.is_foreground_active() and not bool(after_geom.z_occluded_by)
+                if fg_after:
+                    self._acknowledge_non_emergency_interrupt()
+                    self.last_window_raised = True
+                    self._last_observed_foreground = True
+                    self._foreground_ever_confirmed = True
+                    await self._record_degraded_foreground_raise(
+                        diag,
+                        attempt_idx=attempt_idx,
+                        max_attempts=max_attempts,
+                    )
+                    return self.check_interrupt()
+
+                front_app = monitor.get_frontmost_app_name()
+                if not front_app and diag is not None:
+                    front_app = getattr(diag, "frontmost_app", None)
+                if front_app:
+                    latest_frontmost_app = front_app
+
+                merged_occluders: list[str] = []
+                if diag is not None:
+                    for occ in getattr(diag, "occluders", ()) or ():
+                        occ_str = str(occ)
+                        if occ_str not in merged_occluders:
+                            merged_occluders.append(occ_str)
+                for occ in after_geom.z_occluded_by:
+                    occ_str = str(occ)
+                    if occ_str not in merged_occluders:
+                        merged_occluders.append(occ_str)
+                latest_occluders = merged_occluders
+
+                if isinstance(diag, ForegroundRaiseDiagnostics) or (
+                    diag is not None and hasattr(diag, "to_dict")
+                ):
+                    diag_dict = dict(diag.to_dict())
+                    latest_hit_layer = str(diag_dict.get("hitLayer") or "failed")
+                    if diag_dict.get("titlebarPointPt") is not None:
+                        latest_titlebar_point_pt = list(diag_dict["titlebarPointPt"])
+                    if diag_dict.get("titlebarOccluders") is not None:
+                        latest_titlebar_occluders = list(diag_dict["titlebarOccluders"])
+                    entry: dict[str, Any] = {
+                        **diag_dict,
+                        "attempt": attempt_idx,
+                        "raiseReturned": raise_ok,
+                        "foregroundActiveAfter": fg_after,
+                    }
+                    if not entry.get("frontmostApp") and front_app:
+                        entry["frontmostApp"] = front_app
+                    if not entry.get("occluders") and merged_occluders:
+                        entry["occluders"] = list(merged_occluders)
+                else:
+                    entry = {
+                        "attempt": attempt_idx,
+                        "succeeded": False,
+                        "hitLayer": "failed",
+                        "raiseReturned": raise_ok,
+                        "foregroundActiveAfter": fg_after,
+                        "frontmostApp": front_app,
+                        "occluders": list(merged_occluders),
+                    }
+                attempt_records.append(entry)
+
+                if attempt_idx < max_attempts:
+                    backoff_s = max(0.0, float(self.config.foreground_retry_backoff_s))
+                    if backoff_s > 0.0:
+                        try:
+                            await self._sleep_nonblocking(
+                                backoff_s,
+                                interrupt_check=_takeover_interrupt_check,
+                                slice_s=self.config.poll_slice_s,
+                            )
+                        except OperationInterruptedError as exc:
+                            return exc.signal_kind
+
+            interrupted = _takeover_interrupt_check()
+            if interrupted is not None:
+                return interrupted
+        finally:
+            if callable(set_win_interrupt):
+                set_win_interrupt(None)
+
+        self._last_foreground_failure = {
+            "attempts": attempt_records,
+            "attemptCount": len(attempt_records),
+            "maxAttempts": max_attempts,
+            "hitLayer": latest_hit_layer,
+            "frontmostApp": latest_frontmost_app,
+            "occluders": latest_occluders,
+            "titlebarPointPt": latest_titlebar_point_pt,
+            "titlebarOccluders": latest_titlebar_occluders,
+        }
+        return "window_foreground_failed"
 
     def _describe_yield(self, source: str, stage: str) -> dict[str, Any]:
         reason = {
@@ -518,12 +729,11 @@ class SafetyRuntime:
             "foreground_lost": "窗口失焦",
             "startup_human_active": "启动缓冲结束时本机键鼠活跃",
             "wake_background_not_idle": f"唤醒时游戏在后台且未静默满 {self.config.background_idle_threshold_s:g}s",
-            "raise_window_failed": "自动前置游戏窗口失败",
         }[source]
         app = None
-        if source in ("foreground_lost", "raise_window_failed", "wake_background_not_idle"):
+        if source in ("foreground_lost", "wake_background_not_idle"):
             app = self.ports.activity_monitor.get_frontmost_app_name()
-        if app and source in ("foreground_lost", "raise_window_failed"):
+        if app and source == "foreground_lost":
             reason = f"{reason}（{app}）"
         return {"yieldSource": source, "yieldReason": reason, "yieldForegroundApp": app, "stage": stage}
 
@@ -697,7 +907,7 @@ class SafetyRuntime:
                             detail=f"用户切回游戏前台且静默空闲 {effective_idle_s:.1f}s，准备重走干净 HUD 门禁",
                         )
                         return "resumed"
-                elif source != "raise_window_failed":
+                else:
                     effective_idle_s = min(raw_idle_s, max(0.0, now_s - yield_entered_s))
                     if effective_idle_s >= self.config.background_idle_threshold_s:
                         self._acknowledge_non_emergency_interrupt()
@@ -866,7 +1076,7 @@ class SafetyRuntime:
         if target_frame is None and self.ports.activity_monitor.is_window_present():
             try:
                 target_frame = self.ports.window.capture_frame().frame_bgr
-            except RuntimeError:
+            except (RuntimeError, TimeoutError):
                 target_frame = None
         if target_frame is None:
             return None
@@ -943,6 +1153,8 @@ class SafetyRuntime:
         frame_bgr: np.ndarray | None = None,
         module: str = "登录与连接",
         title: str = "触发安全熔断，已保护性停机",
+        meta: Mapping[str, Any] | None = None,
+        overlay_label: str | None = None,
     ) -> CircuitBreakerReport:
         """原子触发安全熔断：停止截帧流、保存脱敏现场截图、落库复位 is_started=0 + run_status='error' 并推送本地通知。"""
         if self.ports.window.is_streaming():
@@ -957,12 +1169,26 @@ class SafetyRuntime:
         self.run_status = "error"
         self.yield_metadata = {}
 
+        extra_meta: dict[str, Any] = {}
+        if isinstance(meta, Mapping):
+            for key, value in meta.items():
+                key_str = str(key)
+                if key_str not in ("faultCode", "snapshotPath", "stage"):
+                    extra_meta[key_str] = value
+
+        traj_meta: dict[str, Any] = {
+            **extra_meta,
+            "faultCode": fault_code.value,
+            "snapshotPath": snapshot_path,
+            "stage": stage,
+        }
+
         self._log_trajectory(
             stage=stage,
             action="trip_circuit_breaker",
             outcome="error",
             detail=reason,
-            meta={"faultCode": fault_code.value, "snapshotPath": snapshot_path},
+            meta=traj_meta,
         )
 
         if self.sink is not None:
@@ -976,12 +1202,17 @@ class SafetyRuntime:
                 module=module,
                 title=title,
                 ts=now_ms,
+                meta=extra_meta or None,
             )
 
         self.ports.overlay_bar.update(
             OverlayState(
                 status="error",
-                label=f"安全熔断：{fault_code.value}",
+                label=(
+                    overlay_label
+                    if overlay_label is not None
+                    else f"安全熔断：{fault_code.value}"
+                ),
                 account_name=self.account_name,
                 paused=False,
             )
@@ -1234,9 +1465,38 @@ class SafetyRuntime:
                 return await self._handle_interrupt_signal("manual_pause", stage=stage)
             return "restart", None, "window"
 
+        if signal_kind == "window_foreground_failed":
+            failure_meta = dict(self._last_foreground_failure or {})
+            front_app = (
+                failure_meta.get("frontmostApp")
+                or self.ports.activity_monitor.get_frontmost_app_name()
+            )
+            if front_app:
+                reason = (
+                    f"无法将《疯狂水世界》切至前台（当前前台：{front_app}），已保护性停机。"
+                    "请检查是否处于全屏空间，切回《疯狂水世界》窗口后再重新启动。"
+                )
+            else:
+                reason = (
+                    "无法将《疯狂水世界》切至前台，已保护性停机。"
+                    "请检查是否处于全屏空间，切回《疯狂水世界》窗口后再重新启动。"
+                )
+            breaker = await self.trigger_circuit_breaker(
+                fault_code=FaultCode.WINDOW_FOREGROUND_FAILED,
+                title="无法自动前置游戏窗口，已触发安全熔断",
+                reason=reason,
+                stage="takeover_foreground",
+                frame_bgr=None,
+                meta=failure_meta or None,
+                overlay_label="安全熔断：无法前置窗口",
+            )
+            return "circuit_breaker", breaker, "window_foreground"
+
         if signal_kind in (
-            "human_input", "foreground_lost", "startup_human_active",
-            "wake_background_not_idle", "raise_window_failed",
+            "human_input",
+            "foreground_lost",
+            "startup_human_active",
+            "wake_background_not_idle",
         ):
             outcome = await self.wait_while_yielding(source=signal_kind, stage=stage)
             if outcome == "stopped":
