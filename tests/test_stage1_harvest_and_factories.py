@@ -110,7 +110,11 @@ async def test_stage1_dynamic_factory_loop_closes_on_start_building_for_13_and_1
     building_ring: list[str],
 ) -> None:
     """阶段 1 经装备厂复位视口，完成农田收割建账、按起点建筑名动态闭合 13/15 座工厂遍历并收取成品与资源收集器。"""
-    from backend.engine.stage0_2_pipeline import Stage0To2Pipeline
+    from backend.engine.core import CycleContext, CycleOrchestrator, ModuleRegistry, StageSlot
+    from backend.engine.mock_engine import format_shanghai_day
+    from backend.engine.modules.island.building import IslandBuildingModule
+    from backend.engine.modules.island.factory import IslandFactoryModule
+    from backend.engine.modules.island.farm import IslandFarmModule
 
     db, sink, account_id = _create_account_and_sink(tmp_path)
     # 预先写入 2 块已知在种玉米地块（单块产额 5 => 在田预估 10）
@@ -204,51 +208,65 @@ async def test_stage1_dynamic_factory_loop_closes_on_start_building_for_13_and_1
         epoch="ep-stage1-1",
         sink=sink,
     )
-    projection = project_scheduling_config(_base_stage1_config())
-    pipeline = Stage0To2Pipeline(
+    cfg = _base_stage1_config()
+    registry = ModuleRegistry([IslandFarmModule(), IslandFactoryModule(), IslandBuildingModule()])
+    projection = project_scheduling_config(cfg, module_registry=registry)
+    orch = CycleOrchestrator(
+        registry=registry,
         ports=bundle.ports,
         safety=safety,
         sink=sink,
         account_id=account_id,
         projection=projection,
     )
+    ctx = CycleContext(
+        account_id=account_id,
+        epoch=safety.epoch,
+        day_key=format_shanghai_day(bundle.clock.now_ms()),
+        desired_config=cfg,
+        projection=projection,
+        sink=sink,
+        ports=bundle.ports,
+        safety=safety,
+        registered_module_ids=frozenset(registry.module_ids),
+    )
+    await ctx.hydrate_persisted_state()
+    await orch.run_stage_slot(StageSlot.OBSERVATION, ctx)
 
-    res = await pipeline.run_stage1()
-
-    assert res.camera_reset is True
-    assert res.loop_closed is True
-    assert len(res.visited_buildings) == len(building_ring)
-    assert res.visited_buildings[0] == "金属厂"
+    assert any(c.label == "stage1:equip_camera_reset" for c in bundle.raw_input.clicks)
+    assert len(ctx.visited_buildings) == len(building_ring)
+    assert ctx.visited_buildings[0] == "金属厂"
     if len(building_ring) == 15:
-        assert "饰品厂" in res.factories
-        assert "兵工厂" in res.factories
-        assert res.factories["兵工厂"].short_name == "军工厂"
-        assert res.stock["耐火砖"] == 6
-        assert res.in_progress["耐火砖"] == 1
-        assert res.free_slots_by_building["兵工厂"] == 5
+        assert "饰品厂" in ctx.factories
+        assert "兵工厂" in ctx.factories
+        assert ctx.factories["兵工厂"].short_name == "军工厂"
+        assert ctx.stock["耐火砖"] == 6
+        assert ctx.in_progress["耐火砖"] == 1
+        assert ctx.free_slots_by_building["兵工厂"] == 5
 
     # 金属厂：已点可领取、记录 Stock / InProgress / 空闲槽位、且 3秒 自校准落盘当日实测秒产
-    metal = res.factories["金属厂"]
+    metal = ctx.factories["金属厂"]
     assert metal.claimed_finished is True
     assert metal.stock["粗铁"] == 14
     assert metal.in_progress["粗铁"] == 2
     assert metal.free_slots == 4
-    assert "粗铁" in res.observed_instant_items
+    assert "粗铁" in ctx.observed_instant_items
 
     ledger = db.get_real_engine_daily_ledger(account_id, now_ms=bundle.clock.now_ms())
     assert "粗铁" in ledger["observedInstantItems"]
 
     # 农田收割 + 台账在田玉米产额（2 块 * 5 = 10）合并进 in_progress
-    assert res.farm.harvested_plots == 2
-    assert res.farm.empty_plots == 3
-    assert res.stock["小麦"] == 12
-    assert res.stock["小麦种子"] == 8
-    assert res.in_progress["玉米"] == 10
-    assert res.in_progress["酒精"] == 3
+    assert ctx.farm_harvest is not None
+    assert ctx.farm_harvest.harvested_plots == 2
+    assert ctx.farm_harvest.empty_plots == 3
+    assert ctx.stock["小麦"] == 12
+    assert ctx.stock["小麦种子"] == 8
+    assert ctx.in_progress["玉米"] == 10
+    assert ctx.in_progress["酒精"] == 3
 
     # 资源收集器已收取，且全程零付费黑名单命中
-    assert res.collector.claimed is True
-    assert res.degraded_buildings == ()
+    assert ctx.collector is not None and ctx.collector.claimed is True
+    assert safety.degradation.list_degraded_buildings() == ()
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
 
@@ -257,7 +275,11 @@ async def test_stage1_degrades_displaced_building_locally_and_continues_remainin
     tmp_path: Path,
 ) -> None:
     """阶段 1 遇单建筑位移或标题识别失败时，仅当前 epoch 局部降级跳过并落盘脱敏截图，不中断其余工厂与资源收集器。"""
-    from backend.engine.stage0_2_pipeline import Stage0To2Pipeline
+    from backend.engine.core import CycleContext, CycleOrchestrator, ModuleRegistry, StageSlot
+    from backend.engine.mock_engine import format_shanghai_day
+    from backend.engine.modules.island.building import IslandBuildingModule
+    from backend.engine.modules.island.factory import IslandFactoryModule
+    from backend.engine.modules.island.farm import IslandFarmModule
 
     db, sink, account_id = _create_account_and_sink(tmp_path)
     tpl_store = VisionTemplateStore()
@@ -294,23 +316,36 @@ async def test_stage1_degrades_displaced_building_locally_and_continues_remainin
         sink=sink,
         snapshot_store=snap_store,
     )
-    projection = project_scheduling_config(_base_stage1_config())
-    pipeline = Stage0To2Pipeline(
+    cfg = _base_stage1_config()
+    registry = ModuleRegistry([IslandFarmModule(), IslandFactoryModule(), IslandBuildingModule()])
+    projection = project_scheduling_config(cfg, module_registry=registry)
+    orch = CycleOrchestrator(
+        registry=registry,
         ports=bundle.ports,
         safety=safety,
         sink=sink,
         account_id=account_id,
         projection=projection,
     )
+    ctx = CycleContext(
+        account_id=account_id,
+        epoch=safety.epoch,
+        day_key=format_shanghai_day(bundle.clock.now_ms()),
+        desired_config=cfg,
+        projection=projection,
+        sink=sink,
+        ports=bundle.ports,
+        safety=safety,
+        registered_module_ids=frozenset(registry.module_ids),
+    )
+    await ctx.hydrate_persisted_state()
+    await orch.run_stage_slot(StageSlot.OBSERVATION, ctx)
 
-    res = await pipeline.run_stage1()
-
-    assert res.loop_closed is True
-    assert "金属厂" in res.factories
-    assert "材料厂" in res.factories
-    assert res.stock["布匹"] == 18
-    assert len(res.degraded_buildings) == 1
+    assert "金属厂" in ctx.factories
+    assert "材料厂" in ctx.factories
+    assert ctx.stock["布匹"] == 18
+    assert len(safety.degradation.list_degraded_buildings()) == 1
     assert safety.run_status != "error"
     assert safety.degradation.build_module_alert("工厂") is not None
-    assert res.collector.claimed is True
+    assert ctx.collector is not None and ctx.collector.claimed is True
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)

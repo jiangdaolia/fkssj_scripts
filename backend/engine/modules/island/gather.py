@@ -598,7 +598,8 @@ class IslandGatherModule(BaseGameplayModule):
                 floater_label = f"已跳过({floater.skipped_reason})"
 
         floater_module_active = (
-            "island.floater" in ctx.module_outputs
+            "island.floater" in ctx.registered_module_ids
+            or "island.floater" in ctx.module_outputs
             or "island.floater" in ctx.executed_modules
             or "island.floater" in ctx.skipped_modules
         )

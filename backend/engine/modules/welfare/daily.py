@@ -289,6 +289,11 @@ class WelfareDailyModule(BaseGameplayModule):
         return afk_on or other_on
 
     @staticmethod
+    def _facility_bubbles_delegated(ctx: CycleContext) -> bool:
+        """当 `island.building` 已挂载在同一注册表时，双设施经验气泡由其独占执行，避免重复点击与抢占冷却。"""
+        return "island.building" in ctx.registered_module_ids
+
+    @staticmethod
     def _facility_bubbles_enabled(ctx: CycleContext) -> bool:
         bldg_cfg = ctx.get_config_slice("island", "building")
         if not isinstance(bldg_cfg, Mapping):
@@ -351,9 +356,16 @@ class WelfareDailyModule(BaseGameplayModule):
             else:
                 idle_gate = (True, None)
 
-        # 2. 训练营 / 冶炼厂挂机经验气泡
-        if not self._facility_bubbles_enabled(ctx):
+        # 2. 训练营 / 冶炼厂挂机经验气泡（若 island.building 已挂载，则由其独占执行）
+        if self._facility_bubbles_delegated(ctx):
             bubble_gate: tuple[bool, FacilityBubbleResult | None] = (
+                False,
+                FacilityBubbleResult(
+                    enabled=False, skipped_reason="delegated_to_island_building"
+                ),
+            )
+        elif not self._facility_bubbles_enabled(ctx):
+            bubble_gate = (
                 False,
                 FacilityBubbleResult(enabled=False, skipped_reason="switch_disabled"),
             )
@@ -560,6 +572,10 @@ class WelfareDailyModule(BaseGameplayModule):
         return IdleChestResult(enabled=True, claimed=True, next_due_at_ms=new_next_due)
 
     async def _run_facility_bubbles(self, ctx: CycleContext) -> FacilityBubbleResult:
+        if self._facility_bubbles_delegated(ctx):
+            return FacilityBubbleResult(
+                enabled=False, skipped_reason="delegated_to_island_building"
+            )
         if not self._facility_bubbles_enabled(ctx):
             return FacilityBubbleResult(enabled=False, skipped_reason="switch_disabled")
 
@@ -618,12 +634,14 @@ class WelfareDailyModule(BaseGameplayModule):
             training_bubble_last_claimed_at=ts_ms,
             training_bubble_next_due_at=new_next_due,
         )
-        return FacilityBubbleResult(
+        res = FacilityBubbleResult(
             enabled=True,
             claimed=claimed,
             skipped_reason="" if claimed else "no_bubble_detected",
             next_due_at_ms=new_next_due,
         )
+        ctx.facility_bubbles = res
+        return res
 
     async def _run_evening_tasks(self, ctx: CycleContext) -> EveningTasksResult:
         if not self._evening_tasks_enabled(ctx):
@@ -929,10 +947,11 @@ class WelfareDailyModule(BaseGameplayModule):
         else:
             bubble_label = "待巡检"
 
+        delegated_bubbles = self._facility_bubbles_delegated(ctx)
         claimed_items: list[dict[str, Any]] = []
         if idle_chest and idle_chest.claimed:
             claimed_items.append({"name": "挂机宝箱", "count": 1})
-        if facility_bubbles and facility_bubbles.claimed:
+        if (not delegated_bubbles) and facility_bubbles and facility_bubbles.claimed:
             claimed_items.append({"name": "训练营/冶炼厂气泡", "count": 1})
         if evening and evening.claimed:
             if evening.daily_tasks_claimed > 0:
@@ -995,13 +1014,40 @@ class WelfareDailyModule(BaseGameplayModule):
         observed = output is not None
         kv_list = [
             {"label": "挂机宝箱状态", "value": idle_label},
-            {"label": "双设施经验气泡", "value": bubble_label},
-            {
-                "label": "20:00 晚间任务领奖",
-                "value": "今日已领" if evening_claimed else "待 20:00 触发",
-            },
-            {"label": "待核销兑换码", "value": f"{len(pending_redeem_codes)} 条"},
         ]
+        if not delegated_bubbles:
+            kv_list.append({"label": "双设施经验气泡", "value": bubble_label})
+        kv_list.extend(
+            [
+                {
+                    "label": "20:00 晚间任务领奖",
+                    "value": "今日已领" if evening_claimed else "待 20:00 触发",
+                },
+                {"label": "待核销兑换码", "value": f"{len(pending_redeem_codes)} 条"},
+            ]
+        )
+
+        header_stats: list[dict[str, Any]] = [
+            {"label": "挂机宝箱", "value": idle_label},
+        ]
+        if not delegated_bubbles:
+            header_stats.append({"label": "经验气泡", "value": bubble_label})
+        header_stats.extend(
+            [
+                {
+                    "label": "晚间任务",
+                    "value": "今日已领" if evening_claimed else "待 20:00",
+                    "color": "green" if evening_claimed else "blue",
+                },
+                {"label": "待兑口令", "value": len(pending_redeem_codes), "color": "blue"},
+            ]
+        )
+
+        desc_parts = [f"挂机宝箱：{idle_label}"]
+        if not delegated_bubbles:
+            desc_parts.append(f"双设施气泡：{bubble_label}")
+        desc_parts.append(f"晚间任务：{'已领' if evening_claimed else '待 20:00'}")
+        desc_parts.append(f"待兑口令：{len(pending_redeem_codes)} 条")
 
         return CardContribution(
             card_name="福利",
@@ -1016,22 +1062,9 @@ class WelfareDailyModule(BaseGameplayModule):
                     if observed
                     else "免费奖励与游戏兑换码子模块已接入"
                 ),
-                "desc": (
-                    f"挂机宝箱：{idle_label} · 双设施气泡：{bubble_label} · "
-                    f"晚间任务：{'已领' if evening_claimed else '待 20:00'} · "
-                    f"待兑口令：{len(pending_redeem_codes)} 条"
-                ),
+                "desc": " · ".join(desc_parts),
             },
-            header_stats=[
-                {"label": "挂机宝箱", "value": idle_label},
-                {"label": "经验气泡", "value": bubble_label},
-                {
-                    "label": "晚间任务",
-                    "value": "今日已领" if evening_claimed else "待 20:00",
-                    "color": "green" if evening_claimed else "blue",
-                },
-                {"label": "待兑口令", "value": len(pending_redeem_codes), "color": "blue"},
-            ],
+            header_stats=header_stats,
             overview={
                 "schemaVersion": 1,
                 "kind": "welfare",

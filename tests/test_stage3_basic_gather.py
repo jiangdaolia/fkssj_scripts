@@ -7,15 +7,15 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from backend.engine.pipeline_types import (
-    CollectorSnapshot,
-    FarmHarvestSnapshot,
-    GuildFulfillmentResult,
-    ResidentFulfillmentResult,
-    Stage1Result,
-    Stage2Result,
-    TradeFulfillmentResult,
+from backend.engine.core import (
+    CycleContext,
+    CycleOrchestrator,
+    ModuleRegistry,
+    StageSlot,
 )
+from backend.engine.mock_engine import format_shanghai_day
+from backend.engine.modules.island.gather import IslandGatherModule
+from backend.engine.pipeline_types import Stage3Result
 from backend.engine.protocol import EngineSink
 from backend.engine.safety_runtime import SafetyRuntime
 from backend.engine.scheduling_projector import TopologicalGapPlan, project_scheduling_config
@@ -64,57 +64,44 @@ def _create_account_and_sink(tmp_path: Path) -> tuple[StateStore, EngineSink, in
     return store, EngineSink(store), int(acc["id"])
 
 
-def _make_stage1_and_stage2(
+async def _run_modular_stage3(
     *,
+    bundle,
+    safety: SafetyRuntime,
+    sink: EngineSink,
+    account_id: int,
+    desired_config: dict,
     stock: dict[str, int] | None = None,
     gatherable_net_gaps: dict[str, int] | None = None,
-) -> tuple[Stage1Result, Stage2Result]:
-    base_stock = dict(stock or {})
-    gaps = dict(gatherable_net_gaps or {})
-    stage1 = Stage1Result(
-        camera_reset=True,
-        farm=FarmHarvestSnapshot(enabled=False),
-        factories={},
-        visited_buildings=(),
-        loop_closed=True,
-        degraded_buildings=(),
-        collector=CollectorSnapshot(attempted=True, claimed=False),
-        stock=base_stock,
-        in_progress={},
-        free_slots_by_building={},
+) -> tuple[CycleContext, Stage3Result]:
+    registry = ModuleRegistry([IslandGatherModule()])
+    projection = project_scheduling_config(desired_config, module_registry=registry)
+    orch = CycleOrchestrator(
+        registry=registry,
+        ports=bundle.ports,
+        safety=safety,
+        sink=sink,
+        account_id=account_id,
+        projection=projection,
     )
-    gap_plan = TopologicalGapPlan(
-        evaluated_sources=(),
-        skipped_sources={},
-        reservations_by_source={},
-        total_reserved={},
-        remaining_free_inventory=dict(base_stock),
-        factory_net_gaps={},
-        factory_gaps_by_building={},
-        farm_crop_gaps={},
-        gatherable_net_gaps=gaps,
-        restricted_raw_needs={},
-        resident_consumed_inventory={},
+    ctx = CycleContext(
+        account_id=account_id,
+        epoch=safety.epoch,
+        day_key=format_shanghai_day(bundle.clock.now_ms()),
+        desired_config=desired_config,
+        projection=projection,
+        sink=sink,
+        ports=bundle.ports,
+        safety=safety,
+        registered_module_ids=frozenset(registry.module_ids),
     )
-    stage2 = Stage2Result(
-        executed_priority=(),
-        skipped_sources={},
-        trade=TradeFulfillmentResult(enabled=False),
-        guild=GuildFulfillmentResult(enabled=False),
-        resident=ResidentFulfillmentResult(enabled=False),
-        reservations_by_source={},
-        total_reserved={},
-        remaining_free_inventory=dict(base_stock),
-        gap_plan=gap_plan,
-        instant_craft_gaps={},
-        instant_craft_gaps_by_building={},
-        long_craft_gaps={},
-        long_craft_gaps_by_building={},
-        farm_crop_gaps={},
-        gatherable_net_gaps=gaps,
-        restricted_raw_needs={},
-    )
-    return stage1, stage2
+    await ctx.hydrate_persisted_state()
+    ctx.stock = dict(stock or {})
+    ctx.gatherable_net_gaps = dict(gatherable_net_gaps or {})
+    await orch.run_stage_slot(StageSlot.GATHER, ctx)
+    res = ctx.get_module_output("island.gather")
+    assert isinstance(res, Stage3Result)
+    return ctx, res
 
 
 @pytest.mark.asyncio
@@ -122,7 +109,6 @@ async def test_stage3_all_full_warehouse_skips_all_gather_scenes_with_zero_click
     tmp_path: Path,
 ) -> None:
     """全 7 类基础原料均显示已满仓时，即使存在需求缺口也不切入任何采集子场景，零无效点击。"""
-    from backend.engine.stage3_6_pipeline import Stage3To6Pipeline
 
     _, sink, account_id = _create_account_and_sink(tmp_path)
     tpl_store = VisionTemplateStore()
@@ -150,21 +136,16 @@ async def test_stage3_all_full_warehouse_skips_all_gather_scenes_with_zero_click
     desired_config = {
         "gather": {"salvage": True, "fishing": True, "diving": True, "floater": False}
     }
-    projection = project_scheduling_config(desired_config)
     safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-s3-full", sink=sink)
-    pipeline = Stage3To6Pipeline(
-        ports=bundle.ports,
+    _ctx, res = await _run_modular_stage3(
+        bundle=bundle,
         safety=safety,
         sink=sink,
         account_id=account_id,
-        projection=projection,
-    )
-    stage1, stage2 = _make_stage1_and_stage2(
+        desired_config=desired_config,
         stock={"木材": 500, "鱼": 500},
         gatherable_net_gaps={"木材": 20, "鱼": 30},
     )
-
-    res = await pipeline.run_stage3(stage1, stage2, desired_config=desired_config)
 
     assert res.all_full_skipped is True
     assert res.scenes_entered == ()
@@ -180,7 +161,6 @@ async def test_stage3_triggers_salvage_below_80pct_and_fishing_on_gap_and_skips_
     tmp_path: Path,
 ) -> None:
     """木材 < 80% 触发拾荒内置自动补采至达标、鱼存在 gatherable 缺口触发钓鱼至满仓、潜水原料 >= 80% 且无缺口不切场。"""
-    from backend.engine.stage3_6_pipeline import Stage3To6Pipeline
 
     _, sink, account_id = _create_account_and_sink(tmp_path)
     tpl_store = VisionTemplateStore()
@@ -234,21 +214,16 @@ async def test_stage3_triggers_salvage_below_80pct_and_fishing_on_gap_and_skips_
     desired_config = {
         "gather": {"salvage": True, "fishing": True, "diving": True, "floater": False}
     }
-    projection = project_scheduling_config(desired_config)
     safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-s3-run", sink=sink)
-    pipeline = Stage3To6Pipeline(
-        ports=bundle.ports,
+    _ctx, res = await _run_modular_stage3(
+        bundle=bundle,
         safety=safety,
         sink=sink,
         account_id=account_id,
-        projection=projection,
-    )
-    stage1, stage2 = _make_stage1_and_stage2(
+        desired_config=desired_config,
         stock={"鱼": 420, "木材": 300, "塑料": 450, "碎布": 460, "废金属": 450, "玻璃": 460, "海藻": 450},
         gatherable_net_gaps={"鱼": 40},
     )
-
-    res = await pipeline.run_stage3(stage1, stage2, desired_config=desired_config)
 
     assert res.all_full_skipped is False
     assert res.scenes_entered == ("拾荒", "钓鱼")
@@ -276,7 +251,6 @@ async def test_stage3_diving_stops_safely_on_oxygen_depleted_and_respects_config
     tmp_path: Path,
 ) -> None:
     """潜水子场景在氧气耗尽时立即安全撤回并保留已采集增量；关闭开关的子场景严格跳过。"""
-    from backend.engine.stage3_6_pipeline import Stage3To6Pipeline
 
     _, sink, account_id = _create_account_and_sink(tmp_path)
     tpl_store = VisionTemplateStore()
@@ -321,21 +295,16 @@ async def test_stage3_diving_stops_safely_on_oxygen_depleted_and_respects_config
     desired_config = {
         "gather": {"salvage": False, "fishing": False, "diving": True, "floater": False}
     }
-    projection = project_scheduling_config(desired_config)
     safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-s3-dive", sink=sink)
-    pipeline = Stage3To6Pipeline(
-        ports=bundle.ports,
+    _ctx, res = await _run_modular_stage3(
+        bundle=bundle,
         safety=safety,
         sink=sink,
         account_id=account_id,
-        projection=projection,
-    )
-    stage1, stage2 = _make_stage1_and_stage2(
+        desired_config=desired_config,
         stock={"废金属": 200, "海藻": 100, "木材": 100},
         gatherable_net_gaps={"海藻": 20},
     )
-
-    res = await pipeline.run_stage3(stage1, stage2, desired_config=desired_config)
 
     assert res.scenes_entered == ("潜水",)
     by_scene = {run.scene: run for run in res.scene_runs}

@@ -81,21 +81,6 @@ CARD_CAPABILITY_ALIASES: dict[str, tuple[str, ...]] = dict(_DEFAULT_MAPPINGS.car
 CAPABILITY_ALIAS_TO_CANONICAL: dict[str, str] = dict(_DEFAULT_MAPPINGS.alias_to_canonical)
 ALL_CAPABILITY_MODULE_IDS: tuple[str, ...] = _DEFAULT_MAPPINGS.all_module_ids
 
-MVP_CONNECTED_REAL_MODULES: frozenset[str] = frozenset(
-    {
-        "island.basic",
-        "island.building",
-        "island.factory",
-        "island.farm",
-        "island.gather",
-        "island.resident",
-        "island.cargo",
-        "guild.order",
-        "welfare.daily",
-        "battle.trial",
-    }
-)
-
 # 复合配置分组 / 复合日志抽屉卡片 -> 包含的细粒度子模块集合（混合 connected 与 unimplemented 时聚合为 partial）
 COMPOSITE_SECTION_CAPABILITY_MODULES: dict[str, tuple[str, ...]] = dict(
     _DEFAULT_MAPPINGS.composite_sections
@@ -128,10 +113,9 @@ def _aggregate_composite_status(statuses: tuple[CapabilityStatus, ...]) -> Capab
 def build_default_capabilities(engine_type: str) -> dict[str, CapabilityStatus]:
     if engine_type == "mock":
         return {mod: "mock" for mod in ALL_CAPABILITY_MODULE_IDS}
-    return {
-        mod: ("connected" if mod in MVP_CONNECTED_REAL_MODULES else "unimplemented")
-        for mod in ALL_CAPABILITY_MODULE_IDS
-    }
+    from backend.engine.core.registry import build_default_module_registry
+
+    return build_default_module_registry().derive_capabilities()
 
 
 def format_capability_badge_label(status: CapabilityStatus) -> str:
@@ -344,7 +328,6 @@ __all__ = [
     "DEMAND_SOURCE_TO_CAPABILITY_MODULE",
     "EXCLUDED_LEGACY_CARD_NAMES",
     "LOG_CARD_TO_CAPABILITY_MODULE",
-    "MVP_CONNECTED_REAL_MODULES",
     "SECTION_TO_CAPABILITY_MODULE",
     "WORLD_9_SECTION_KEYS",
     "build_default_capabilities",

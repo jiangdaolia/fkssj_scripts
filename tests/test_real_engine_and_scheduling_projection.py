@@ -15,9 +15,10 @@ from backend.app import create_app
 from backend.engine.capabilities import (
     ALL_CAPABILITY_MODULE_IDS,
     DEFAULT_25_CARD_MODULES,
-    MVP_CONNECTED_REAL_MODULES,
     build_default_capabilities,
 )
+from backend.engine.core import ModuleRegistry, build_default_module_registry
+from backend.engine.modules.island.factory import IslandFactoryModule
 from backend.engine.real_engine import RealExecutionEngine
 from backend.engine.scheduling_projector import (
     CANONICAL_ARSENAL_ITEMS,
@@ -115,7 +116,7 @@ def test_read_only_12_demand_priority_pruning_zero_ghost_reservations_and_topolo
 
     snapshot_before = copy.deepcopy(cfg)
     caps = build_default_capabilities("wechat_vision")
-    assert "island.cargo" in MVP_CONNECTED_REAL_MODULES
+    assert caps["island.cargo"] == "connected"
 
     projection = project_scheduling_config(cfg, capabilities=caps, native_stock_cap=50)
 
@@ -620,16 +621,19 @@ async def test_real_execution_engine_explicit_capabilities_cross_engine_rebind_z
         real_engine = app.state.engines["wechat_vision"]
         assert isinstance(real_engine, RealExecutionEngine)
 
-        # 1. 真实执行引擎显式声明全量能力槽位（不依赖占位符 default 回退）
+        # 1. 真实执行引擎显式声明全量能力槽位（完全由默认 ModuleRegistry 动态推导，不依赖硬编码 MVP 常量）
+        expected_connected = {
+            mod.descriptor.effective_capability_id
+            for mod in build_default_module_registry()
+            if mod.descriptor.effective_capability_id
+        }
         declared_caps = dict(real_engine.get_capabilities())
         assert set(declared_caps.keys()) == set(ALL_CAPABILITY_MODULE_IDS)
-        assert {k for k, v in declared_caps.items() if v == "connected"} == set(
-            MVP_CONNECTED_REAL_MODULES
-        )
+        assert {k for k, v in declared_caps.items() if v == "connected"} == expected_connected
         assert all(
             v == "unimplemented"
             for k, v in declared_caps.items()
-            if k not in MVP_CONNECTED_REAL_MODULES
+            if k not in expected_connected
         )
 
         async with httpx.AsyncClient(
@@ -884,20 +888,15 @@ async def test_dynamic_module_handlers_respect_explicit_unimplemented_and_http_p
     store_unit = StateStore(tmp_path / "unit_caps.db")
     sink_unit = EngineSink(store_unit)
 
-    # 1. 空 module_handlers 集合 -> 全部模块必须派生为 unimplemented，绝不被 MVP 列表反向升格
-    empty_real = RealExecutionEngine(sink_unit, module_handlers={})
+    # 1. 空 ModuleRegistry -> 全部模块必须派生为 unimplemented，绝不被硬编码列表反向升格
+    empty_real = RealExecutionEngine(sink_unit, module_registry=ModuleRegistry())
     empty_caps = dict(empty_real.get_capabilities())
     assert all(v == "unimplemented" for v in empty_caps.values())
 
-    # 2. 自定义单个子模块处理器 + 动态注册新处理器
+    # 2. 自定义单个子模块注册表 -> 仅该模块为 connected，其余均为 unimplemented
     custom_real = RealExecutionEngine(
         sink_unit,
-        module_handlers={
-            "island.factory": lambda *_args, **_kwargs: {
-                "updatedAt": 1,
-                "layout": {"schemaVersion": 2},
-            }
-        },
+        module_registry=ModuleRegistry([IslandFactoryModule()]),
     )
     assert custom_real.get_capabilities()["island.factory"] == "connected"
     assert custom_real.get_capabilities()["island.farm"] == "unimplemented"
