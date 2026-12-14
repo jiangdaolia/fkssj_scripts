@@ -1328,6 +1328,100 @@ def test_find_point_occluders_checks_point_hit_ignores_lower_and_twin_windows() 
     ) == ["Google Chrome:托管控制台"]
 
 
+def test_same_frame_foreign_window_is_detected_as_occluder_and_blocks_layer3_click() -> None:
+    """异应用恰好同框（<4pt）覆盖《疯狂水世界》时，Z序/点级检测必须识别为遮挡且 Layer 3 严格拒点；微信同框双生壳仍跳过。"""
+    from backend.vision.macos.window_session import (
+        compute_safe_titlebar_click_point,
+        find_point_occluders_in_cg_list,
+    )
+
+    game_geom = default_test_window_geometry(sidebar_expanded=False)  # x=100, y=60, w=447, h=837
+    click_pt = compute_safe_titlebar_click_point(game_geom)
+    assert click_pt is not None
+
+    game_win = {
+        "kCGWindowLayer": 0,
+        "kCGWindowNumber": game_geom.window_id,
+        "kCGWindowOwnerPID": game_geom.pid,
+        "kCGWindowOwnerName": "WeChat",
+        "kCGWindowName": "疯狂水世界",
+        "kCGWindowBounds": {"X": 100.0, "Y": 60.0, "Width": 447.0, "Height": 837.0},
+    }
+    wechat_twin_win = {
+        "kCGWindowLayer": 0,
+        "kCGWindowNumber": 9101,
+        "kCGWindowOwnerPID": game_geom.pid + 1,
+        "kCGWindowOwnerName": "WeChatAppEx",
+        "kCGWindowName": "疯狂水世界",
+        "kCGWindowBounds": {"X": 101.0, "Y": 61.0, "Width": 447.0, "Height": 837.0},
+    }
+    foreign_same_frame_win = {
+        "kCGWindowLayer": 0,
+        "kCGWindowNumber": 9102,
+        "kCGWindowOwnerPID": 9999,
+        "kCGWindowOwnerName": "Google Chrome",
+        "kCGWindowName": "同框覆盖弹窗",
+        "kCGWindowBounds": {"X": 100.5, "Y": 60.5, "Width": 447.0, "Height": 837.0},
+    }
+
+    # 1. 微信同框双生壳（WeChat + WeChatAppEx）仍正确跳过
+    twin_geom = select_game_window_from_cg_list([wechat_twin_win, game_win], title_keyword="疯狂水世界")
+    assert twin_geom is not None
+    assert twin_geom.z_occluded_by == []
+    assert find_point_occluders_in_cg_list([wechat_twin_win, game_win], game_geom, click_pt) == []
+
+    # 2. 异应用同框窗口必须被 select_game_window_from_cg_list 与 find_point_occluders_in_cg_list 识别为遮挡
+    occluded_geom = select_game_window_from_cg_list(
+        [foreign_same_frame_win, wechat_twin_win, game_win],
+        title_keyword="疯狂水世界",
+    )
+    assert occluded_geom is not None
+    assert occluded_geom.z_occluded_by == ["Google Chrome:同框覆盖弹窗"]
+    assert find_point_occluders_in_cg_list(
+        [foreign_same_frame_win, wechat_twin_win, game_win],
+        game_geom,
+        click_pt,
+    ) == ["Google Chrome:同框覆盖弹窗"]
+
+    # 3. 端到端 Layer 3 接缝：异应用同框覆盖时严禁发送任何 CGEvent
+    clock = VirtualClock(start_monotonic_s=620.0)
+    marked_windows: list[float] = []
+
+    def _cg_provider(_state, harness_game_win):
+        same_bounds = dict(harness_game_win["kCGWindowBounds"])
+        foreign_overlay = {
+            "kCGWindowLayer": 0,
+            "kCGWindowNumber": 9103,
+            "kCGWindowOwnerPID": 9999,
+            "kCGWindowOwnerName": "Google Chrome",
+            "kCGWindowName": "同框覆盖弹窗",
+            "kCGWindowBounds": same_bounds,
+        }
+        return [foreign_overlay, harness_game_win]
+
+    frameworks, state, _ = _build_raise_escalation_harness(
+        front_pid=9999,
+        front_name="Google Chrome",
+        cg_windows_provider=_cg_provider,
+    )
+    session = MacOSWindowSession(
+        clock=clock,
+        frameworks=frameworks,
+        system_activator=lambda _g: (False, "osascript_denied"),
+        script_input_window_marker=lambda dur: marked_windows.append(dur),
+    )
+
+    assert session.raise_window() is False
+    assert state["posted_events"] == []
+    assert marked_windows == []
+    diag = session.last_raise_diagnostics
+    assert diag is not None
+    assert diag.succeeded is False
+    assert diag.titlebar_occluders == ("Google Chrome:同框覆盖弹窗",)
+    layer3 = next(layer for layer in diag.layers if layer.get("layer") == "layer3_titlebar_click")
+    assert layer3["status"] == "blocked_by_occluder"
+
+
 def _build_raise_escalation_harness(
     *,
     front_pid: int = 9999,
@@ -1697,6 +1791,47 @@ def test_macos_window_session_layer2_does_not_claim_success_when_chat_window_sti
     layer2 = next(layer for layer in diag.layers if layer.get("layer") == "layer2_system_activate")
     assert layer2["status"] == "timeout"
     assert layer2["occluders"] == ["WeChat:微信"]
+
+
+def test_macos_window_session_layer2_aborts_before_ax_raise_if_interrupted_during_system_activate() -> None:
+    """Layer 2 系统激活耗时期间触发 interrupt_check 时，返回后必须立即中止，绝不调用 AXRaise/AXMain，并记录 aborted_by。"""
+    clock = VirtualClock(start_monotonic_s=450.0)
+    frameworks, state, _ = _build_raise_escalation_harness(
+        front_pid=9999,
+        front_name="Google Chrome",
+    )
+    interrupted = {"reason": None}
+    ax_calls_before_sys_activate: list[int] = []
+
+    def _blocking_system_activate(_geom: WindowGeometry) -> tuple[bool, str]:
+        ax_calls_before_sys_activate.append(len(state["ax_calls"]))
+        # 模拟 osascript 阻塞期间用户移动鼠标触发人工输入中断
+        interrupted["reason"] = "human_input"
+        return (True, "mock_slow_osascript")
+
+    session = MacOSWindowSession(
+        clock=clock,
+        frameworks=frameworks,
+        system_activator=_blocking_system_activate,
+        interrupt_check=lambda: interrupted["reason"],
+    )
+
+    assert session.raise_window() is False
+    assert len(ax_calls_before_sys_activate) == 1
+    # Layer 2 返回后绝不可再追加任何 AXRaise / AXMain 调用
+    assert len(state["ax_calls"]) == ax_calls_before_sys_activate[0]
+    assert state["posted_events"] == []
+
+    diag = session.last_raise_diagnostics
+    assert diag is not None
+    assert diag.succeeded is False
+    assert diag.hit_layer == "failed"
+    assert diag.aborted_by == "human_input"
+    layer2 = next(layer for layer in diag.layers if layer.get("layer") == "layer2_system_activate")
+    assert layer2["status"] == "aborted"
+    assert layer2["abortedBy"] == "human_input"
+    assert layer2["systemActivateOk"] is True
+    assert layer2["method"] == "mock_slow_osascript"
 
 
 def test_macos_window_session_layer3_clicks_unoccluded_titlebar_even_when_lower_canvas_is_occluded() -> None:

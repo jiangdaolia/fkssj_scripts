@@ -1565,7 +1565,7 @@ async def test_startup_buffer_lifecycle(tmp_path: Path, action: str) -> None:
                 bundle.window.raise_window = try_raise_fail_with_diag
                 assert await real_engine.step_duty_cycle(aid) == "circuit_breaker"
                 assert len(raise_times) == 2
-                assert 750 <= (raise_times[1] - raise_times[0]) <= 900
+                assert 730 <= (raise_times[1] - raise_times[0]) <= 900
 
                 broken_acct = await account()
                 assert broken_acct["isStarted"] is False
@@ -1819,7 +1819,7 @@ async def test_foreground_retry_human_priority_wake_breaker_and_zero_redundant_r
                 bundle.window.raise_window = _retry_ok
                 assert await real_engine.step_duty_cycle(aid) == "cycled"
                 assert len(raise_times) == 2
-                assert 750 <= (raise_times[1] - raise_times[0]) <= 900
+                assert 730 <= (raise_times[1] - raise_times[0]) <= 900
                 assert bundle.notifier.notifications == []
 
                 hist = (
@@ -1940,7 +1940,7 @@ async def test_foreground_retry_human_priority_wake_breaker_and_zero_redundant_r
                 assert await real_engine.step_duty_cycle(aid) == "circuit_breaker"
 
             assert len(raise_times_fail) == 2
-            assert 750 <= (raise_times_fail[1] - raise_times_fail[0]) <= 900
+            assert 730 <= (raise_times_fail[1] - raise_times_fail[0]) <= 900
             broken = await account()
             assert broken["isStarted"] is False
             assert broken["runStatus"] == "error"

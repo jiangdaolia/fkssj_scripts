@@ -51,6 +51,13 @@ def test_offline_harness_fakes_satisfy_all_six_platform_port_protocols() -> None
 
     assert isinstance(ports, PlatformPorts)
     assert isinstance(ports.window, WindowSession)
+    assert hasattr(WindowSession, "last_raise_diagnostics")
+    assert hasattr(WindowSession, "set_interrupt_check")
+    cb = lambda: None  # noqa: E731
+    ports.window.set_interrupt_check(cb)
+    assert bundle.window.interrupt_check is cb
+    ports.window.set_interrupt_check(None)
+    assert bundle.window.interrupt_check is None
     assert isinstance(ports.input_driver, InputDriver)
     assert isinstance(bundle.raw_input, InputDriver)
     assert isinstance(ports.activity_monitor, HumanActivityMonitor)

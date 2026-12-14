@@ -167,6 +167,7 @@ class FrameSequenceWindowSession:
         self._streaming: bool = False
         self.stream_fps: float = 6.0
         self._on_raise = on_raise
+        self._interrupt_check: InterruptCheck | None = None
         self._last_raise_diagnostics: ForegroundRaiseDiagnostics | None = raise_diagnostics
         self.raise_count: int = 0
         self.stream_start_count: int = 0
@@ -180,6 +181,13 @@ class FrameSequenceWindowSession:
     @last_raise_diagnostics.setter
     def last_raise_diagnostics(self, value: ForegroundRaiseDiagnostics | None) -> None:
         self._last_raise_diagnostics = value
+
+    @property
+    def interrupt_check(self) -> InterruptCheck | None:
+        return self._interrupt_check
+
+    def set_interrupt_check(self, interrupt_check: InterruptCheck | None) -> None:
+        self._interrupt_check = interrupt_check
 
     def _coerce(self, item: FrameSpec, idx: int) -> CapturedFrame:
         if isinstance(item, CapturedFrame):

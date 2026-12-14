@@ -19,6 +19,46 @@ VALID_REDEEM_LEDGER_STATUSES = frozenset(
     {"pending", "redeemed", "skipped_expired", "skipped_claimed", "failed"}
 )
 _UNSET: Any = object()
+CIRCUIT_BREAKER_RESERVED_META_KEYS: frozenset[str] = frozenset(
+    {"faultCode", "snapshotPath", "stage"}
+)
+
+
+def filter_circuit_breaker_extra_meta(
+    meta: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """过滤安全熔断扩展元数据，移除由标准参数保护的 faultCode / snapshotPath / stage 键。"""
+    if not isinstance(meta, Mapping):
+        return {}
+    return {
+        str(key): value
+        for key, value in meta.items()
+        if str(key) not in CIRCUIT_BREAKER_RESERVED_META_KEYS
+    }
+
+
+def merge_circuit_breaker_meta(
+    meta: Mapping[str, Any] | None,
+    *,
+    fault_code: str = "",
+    snapshot_path: str | None = None,
+    stage: str = "",
+    omit_empty: bool = True,
+) -> dict[str, Any]:
+    """合并安全熔断元数据，确保标准键始终由标准参数主导而不被扩展字段覆盖。"""
+    merged = filter_circuit_breaker_extra_meta(meta)
+    if not omit_empty:
+        merged["faultCode"] = str(fault_code)
+        merged["snapshotPath"] = str(snapshot_path) if snapshot_path else None
+        merged["stage"] = str(stage)
+        return merged
+    if snapshot_path:
+        merged["snapshotPath"] = str(snapshot_path)
+    if stage:
+        merged["stage"] = str(stage)
+    if fault_code:
+        merged["faultCode"] = str(fault_code)
+    return merged
 
 _CONFLICT_STATUS_LABELS: dict[str, str] = {
     "running": "巡检运行中",
@@ -1647,18 +1687,13 @@ class StateStore:
                 (account_id,),
             )
 
-            event_meta: dict[str, Any] = {}
-            if isinstance(meta, Mapping):
-                for key, value in meta.items():
-                    key_str = str(key)
-                    if key_str not in ("faultCode", "snapshotPath", "stage"):
-                        event_meta[key_str] = value
-            if snapshot_path:
-                event_meta["snapshotPath"] = str(snapshot_path)
-            if stage:
-                event_meta["stage"] = str(stage)
-            if fault_code:
-                event_meta["faultCode"] = str(fault_code)
+            event_meta = merge_circuit_breaker_meta(
+                meta,
+                fault_code=fault_code,
+                snapshot_path=snapshot_path,
+                stage=stage,
+                omit_empty=True,
+            )
 
             payload_json = json.dumps(
                 {
