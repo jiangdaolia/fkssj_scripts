@@ -242,10 +242,21 @@ describe('控制台启动缓冲运行态同步', () => {
     await operation
   })
 
-  it('操作快轮询窗口结束后，仍按对齐后的启动缓冲时间维持快速对账', () => {
+  it('操作快轮询窗口结束后，仍按对齐后的启动缓冲时间与撤手顺延态维持快速对账', () => {
     const role = makeRole({ isStarted: true, runStatus: 'running', startupReadyAtMs: 114_000 })
     expect(resolveNextHomePollDelayMs([role], 109_000, 108_000, 4000)).toBe(1000)
     expect(resolveNextHomePollDelayMs([role], 110_000, 108_000, 4000)).toBe(10_000)
+
+    const graceRole = makeRole({
+      isStarted: true,
+      runStatus: 'running',
+      startupReadyAtMs: null,
+      startupGraceWaiting: true,
+    })
+    expect(resolveNextHomePollDelayMs([graceRole], 110_000, 108_000, 4000)).toBe(1000)
+    expect(
+      resolveNextHomePollDelayMs([{ ...graceRole, startupGraceWaiting: false }], 110_000, 108_000, 4000)
+    ).toBe(10_000)
   })
 })
 
@@ -345,5 +356,59 @@ describe('HomeView 启动倒计时', () => {
     expect(records).toHaveBeenCalledTimes(2)
     expect(allNodes(root).some((node) => node.text === '人工退让中 · 检测到键鼠活动')).toBe(true)
     expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('启动缓冲期展示防误操作引导，到期进入撤手顺延态时不卡 0s 并正确切换回运行态', async () => {
+    const running = makeRole({
+      engineBinding: { engineType: 'wechat_vision' },
+      isStarted: true,
+      isOnline: true,
+      runStatus: 'running',
+      startupReadyAtMs: 101_000,
+      serverNowMs: 100_000,
+    })
+    consoleStore.roles = [running]
+    const records = vi
+      .spyOn(gameAccountsApi, 'getPlayerRecords')
+      .mockResolvedValueOnce([
+        makeRecord(running, {
+          startupReadyAtMs: null,
+          startupGraceWaiting: true,
+          serverNowMs: 101_000,
+        }),
+      ])
+      .mockResolvedValueOnce([
+        makeRecord(running, {
+          startupReadyAtMs: null,
+          startupGraceWaiting: false,
+          serverNowMs: 103_000,
+        }),
+      ])
+
+    const root = mountHome()
+    await nextTick()
+
+    expect(allNodes(root).some((node) => node.text === '启动缓冲中 (1s)')).toBe(true)
+    expect(
+      allNodes(root).some((node) => node.text.includes('请松开键鼠，无需手动切窗或移入鼠标'))
+    ).toBe(true)
+
+    await vi.advanceTimersByTimeAsync(1000)
+    await nextTick()
+
+    expect(records).toHaveBeenCalledTimes(1)
+    expect(allNodes(root).some((node) => node.text === '启动缓冲 · 等待撤手（请松开键鼠）')).toBe(true)
+    expect(findAction(root, 'start')).toMatchObject({
+      text: '等待撤手',
+      props: { disabled: true },
+    })
+    expect(allNodes(root).some((node) => node.text.includes('0s'))).toBe(false)
+    expect(findAction(root, 'pause')?.props.disabled).toBe(false)
+
+    await pollPlayerRecordsOnce()
+    await nextTick()
+
+    expect(allNodes(root).some((node) => node.text === '托管运行中')).toBe(true)
+    expect(findAction(root, 'start')?.text).toBe('启 动')
   })
 })

@@ -392,6 +392,7 @@ export function applyEvtStateUpdate(
       : baseState.capabilities
   const runtimeFields = {
     startupReadyAtMs: payload.startupReadyAtMs,
+    startupGraceWaiting: Boolean(payload.startupGraceWaiting),
     serverNowMs: payload.serverNowMs,
     yieldReason: payload.yieldReason,
     yieldSource: payload.yieldSource,
@@ -790,6 +791,7 @@ export function deriveOfflineBannerState(params: {
   runStatus: string
   updatedAt: number
   startupSeconds?: number | null
+  startupGraceWaiting?: boolean
   yieldReason?: string | null
 }): OfflineBannerState {
   const timeText =
@@ -811,7 +813,20 @@ export function deriveOfflineBannerState(params: {
       visible: true,
       kind: 'starting',
       title: `启动缓冲中 (${params.startupSeconds}s)`,
-      description: '可暂停或停止本次启动。',
+      description: '请松开键鼠，无需手动切窗或移入鼠标，缓冲结束后将自动接管；期间可暂停或停止。',
+    }
+  }
+
+  if (
+    params.startupGraceWaiting &&
+    params.isStarted &&
+    (params.runStatus === 'running' || params.runStatus === 'starting')
+  ) {
+    return {
+      visible: true,
+      kind: 'starting',
+      title: '启动缓冲 · 等待撤手（请松开键鼠）',
+      description: '检测到当前仍有键鼠活动，请松开键鼠，无需手动切窗或移入鼠标，静默 3 秒后将自动接管。',
     }
   }
 
@@ -880,6 +895,7 @@ export function deriveCardStatusTag(params: {
   online: boolean
   runStatus: string
   startupSeconds?: number | null
+  startupGraceWaiting?: boolean
   yieldReason?: string | null
 }): { label: string; color: string } {
   if (params.isStaticUnimplemented) {
@@ -890,6 +906,12 @@ export function deriveCardStatusTag(params: {
   }
   if (params.startupSeconds != null) {
     return { label: `启动缓冲中 (${params.startupSeconds}s)`, color: 'processing' }
+  }
+  if (
+    params.startupGraceWaiting &&
+    (params.runStatus === 'running' || params.runStatus === 'starting')
+  ) {
+    return { label: '启动缓冲 · 等待撤手', color: 'processing' }
   }
   if (!params.online) {
     return { label: '离线冻结', color: 'warning' }

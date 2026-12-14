@@ -698,3 +698,296 @@ async def test_foreground_retry_backoff_applies_jitter_and_stays_exact_when_jitt
     assert 0.60 <= jittered_b <= 1.00
     assert jittered_a != pytest.approx(0.8, abs=1e-3)
     assert jittered_a != pytest.approx(jittered_b, abs=1e-3)
+
+
+@pytest.mark.asyncio
+async def test_startup_foreground_grace_waits_for_hands_off_and_takes_over_without_yielding() -> None:
+    """Issue #43：启动缓冲到期时游戏已在前台且刚动鼠标（idle < 3s）-> 原地顺延撤手满 3s 后直接短路接管，不进入 yielding。"""
+    from backend.engine.safety_runtime import SafetyRuntime, SafetyRuntimeConfig
+
+    store_tpl = VisionTemplateStore()
+    f_clean = _make_clean_hud_frame(store_tpl)
+    bundle = build_offline_platform_ports(
+        frames=[("c1", f_clean)],
+        template_store=store_tpl,
+        jitter_scale=0.0,
+    )
+    bundle.activity_monitor.set_foreground_active(True)
+    bundle.activity_monitor.trigger_human_input("user_parked_mouse_in_game")
+    bundle.clock.advance(1.0)  # idle_s = 1.0 < 3.0
+
+    grace_transitions: list[bool] = []
+    t_start = bundle.clock.monotonic()
+
+    runtime = SafetyRuntime(
+        ports=bundle.ports,
+        account_id=4301,
+        epoch="ep-43-grace-ok",
+        account_name="顺延撤手成功号",
+        config=SafetyRuntimeConfig(
+            startup_hands_off_idle_s=3.0,
+            startup_foreground_grace_max_s=10.0,
+        ),
+        on_startup_grace_change=lambda waiting: grace_transitions.append(waiting),
+    )
+    runtime.request_user_takeover()
+
+    outcome = await runtime.run_guarded_cycle(lambda _idx: "taken_over")
+
+    elapsed = bundle.clock.monotonic() - t_start
+    assert outcome.status == "completed"
+    assert outcome.result == "taken_over"
+    assert outcome.yield_count == 0
+    assert bundle.window.raise_count == 0
+    assert runtime.last_window_raised is True
+    assert runtime.startup_grace_waiting is False
+    assert grace_transitions == [True, False]
+    assert 1.95 <= elapsed <= 2.15
+
+
+@pytest.mark.asyncio
+async def test_startup_foreground_grace_exceeds_max_falls_back_to_startup_human_active_yielding() -> None:
+    """Issue #43：顺延期间持续动鼠标超过 10s 上限 -> 退出顺延并转入 startup_human_active 常规人工退让。"""
+    from backend.engine.safety_runtime import SafetyRuntime, SafetyRuntimeConfig
+
+    store_tpl = VisionTemplateStore()
+    f_clean = _make_clean_hud_frame(store_tpl)
+    bundle = build_offline_platform_ports(
+        frames=[("c1", f_clean)],
+        template_store=store_tpl,
+        jitter_scale=0.0,
+    )
+    bundle.activity_monitor.set_foreground_active(True)
+    bundle.activity_monitor.trigger_human_input("initial_move")
+    bundle.clock.advance(0.5)
+    t_start = bundle.clock.monotonic()
+
+    grace_transitions: list[bool] = []
+    yield_sources: list[str] = []
+
+    def _keep_moving_during_grace(clk) -> None:
+        if clk.monotonic() - t_start < 10.5 and bundle.activity_monitor.seconds_since_last_human_input() >= 0.5:
+            bundle.activity_monitor.trigger_human_input("continuous_move")
+
+    bundle.clock.set_slice_hook(_keep_moving_during_grace)
+
+    runtime: SafetyRuntime
+
+    async def _on_substate(status: str) -> None:
+        if status == "yielding":
+            yield_sources.append(str(runtime.yield_metadata.get("yieldSource")))
+            # 进入退让后停止继续模拟动鼠标，允许 15s 后自然恢复完成周期
+            bundle.clock.set_slice_hook(None)
+
+    runtime = SafetyRuntime(
+        ports=bundle.ports,
+        account_id=4302,
+        epoch="ep-43-grace-timeout",
+        account_name="顺延超时号",
+        config=SafetyRuntimeConfig(
+            startup_hands_off_idle_s=3.0,
+            startup_foreground_grace_max_s=10.0,
+        ),
+        on_substate_change=_on_substate,
+        on_startup_grace_change=lambda waiting: grace_transitions.append(waiting),
+    )
+    runtime.request_user_takeover()
+
+    outcome = await runtime.run_guarded_cycle(lambda _idx: "after_yield")
+
+    assert outcome.status == "completed"
+    assert outcome.result == "after_yield"
+    assert outcome.yield_count == 1
+    assert yield_sources == ["startup_human_active"]
+    assert grace_transitions == [True, False]
+    assert runtime.startup_grace_waiting is False
+    # 至少经历了 10s 顺延上限 + 15s 前台退让
+    assert bundle.clock.monotonic() - t_start >= 25.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("loss_kind", ["focus_lost", "z_occluded"])
+async def test_startup_foreground_grace_aborts_immediately_to_foreground_lost(loss_kind: str) -> None:
+    """Issue #43：顺延期间切离游戏前台或被 Z 序遮挡 -> 立即中止顺延并转入 foreground_lost 常规人工退让。"""
+    from dataclasses import replace
+
+    from backend.engine.safety_runtime import SafetyRuntime, SafetyRuntimeConfig
+
+    store_tpl = VisionTemplateStore()
+    f_clean = _make_clean_hud_frame(store_tpl)
+    bundle = build_offline_platform_ports(
+        frames=[("c1", f_clean)],
+        template_store=store_tpl,
+        jitter_scale=0.0,
+    )
+    bundle.activity_monitor.set_foreground_active(True)
+    bundle.activity_monitor.trigger_human_input("recent_move")
+    bundle.clock.advance(0.5)
+    t_start = bundle.clock.monotonic()
+
+    grace_transitions: list[bool] = []
+    yield_entered_at: list[float] = []
+    yield_sources: list[str] = []
+    orig_geom = bundle.window.locate_window()
+    assert orig_geom is not None
+
+    def _lose_fg_after_half_sec(clk) -> None:
+        if clk.monotonic() - t_start >= 0.5:
+            if loss_kind == "focus_lost":
+                bundle.activity_monitor.frontmost_app_name = "Google Chrome"
+                bundle.activity_monitor.set_foreground_active(False)
+            else:
+                bundle.window._geometry = replace(orig_geom, z_occluded_by=("Finder:桌面",))
+            clk.set_slice_hook(None)
+
+    bundle.clock.set_slice_hook(_lose_fg_after_half_sec)
+
+    runtime: SafetyRuntime
+
+    async def _on_substate(status: str) -> None:
+        if status == "yielding":
+            yield_entered_at.append(bundle.clock.monotonic() - t_start)
+            yield_sources.append(str(runtime.yield_metadata.get("yieldSource")))
+            # 退让验证完毕后立即停止，避免跑完 60s
+            runtime.request_stop()
+
+    runtime = SafetyRuntime(
+        ports=bundle.ports,
+        account_id=4303,
+        epoch=f"ep-43-fg-loss-{loss_kind}",
+        account_name="顺延失焦号",
+        config=SafetyRuntimeConfig(
+            startup_hands_off_idle_s=3.0,
+            startup_foreground_grace_max_s=10.0,
+        ),
+        on_substate_change=_on_substate,
+        on_startup_grace_change=lambda waiting: grace_transitions.append(waiting),
+    )
+    runtime.request_user_takeover()
+
+    outcome = await runtime.run_guarded_cycle(lambda _idx: "never")
+
+    assert outcome.status == "stopped"
+    assert yield_sources == ["foreground_lost"]
+    assert yield_entered_at and yield_entered_at[0] < 1.0
+    assert grace_transitions == [True, False]
+    assert runtime.startup_grace_waiting is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interrupt_kind", ["manual_pause", "emergency_stop", "stopped"])
+async def test_startup_foreground_grace_interrupts_immediately(interrupt_kind: str) -> None:
+    """Issue #43：顺延期间收到手动暂停 / 急停 / 停止 -> 立即中止顺延、清理顺延态并按对应中断处理。"""
+    from backend.engine.safety_runtime import SafetyRuntime, SafetyRuntimeConfig
+
+    store_tpl = VisionTemplateStore()
+    f_clean = _make_clean_hud_frame(store_tpl)
+    bundle = build_offline_platform_ports(
+        frames=[("c1", f_clean)],
+        template_store=store_tpl,
+        jitter_scale=0.0,
+    )
+    bundle.activity_monitor.set_foreground_active(True)
+    bundle.activity_monitor.trigger_human_input("recent_move")
+    bundle.clock.advance(0.5)
+    t_start = bundle.clock.monotonic()
+
+    grace_transitions: list[bool] = []
+    interrupt_at: list[float] = []
+
+    runtime: SafetyRuntime
+
+    def _inject_interrupt(clk) -> None:
+        if clk.monotonic() - t_start >= 0.4:
+            interrupt_at.append(clk.monotonic() - t_start)
+            if interrupt_kind == "manual_pause":
+                runtime.request_pause(source="web")
+                # 进入 wait_while_paused 后的下一次切片停止，确认顺延在暂停后立即中止
+                clk.set_slice_hook(lambda _c: runtime.request_stop())
+                return
+            elif interrupt_kind == "emergency_stop":
+                bundle.activity_monitor.trigger_emergency_stop()
+            else:
+                runtime.request_stop()
+            clk.set_slice_hook(None)
+
+    bundle.clock.set_slice_hook(_inject_interrupt)
+
+    runtime = SafetyRuntime(
+        ports=bundle.ports,
+        account_id=4304,
+        epoch=f"ep-43-interrupt-{interrupt_kind}",
+        account_name="顺延中断号",
+        config=SafetyRuntimeConfig(
+            startup_hands_off_idle_s=3.0,
+            startup_foreground_grace_max_s=10.0,
+        ),
+        on_startup_grace_change=lambda waiting: grace_transitions.append(waiting),
+    )
+    runtime.request_user_takeover()
+
+    outcome = await runtime.run_guarded_cycle(lambda _idx: "never")
+
+    assert interrupt_at and interrupt_at[0] < 1.0
+    assert bundle.clock.monotonic() - t_start < 1.0
+    assert grace_transitions == [True, False]
+    assert runtime.startup_grace_waiting is False
+    if interrupt_kind == "emergency_stop":
+        assert outcome.status == "circuit_breaker"
+        assert outcome.breaker is not None
+        assert outcome.breaker.fault_code == FaultCode.EMERGENCY_STOP
+    elif interrupt_kind == "manual_pause":
+        assert outcome.status == "stopped"
+        assert runtime.is_paused is True
+    else:
+        assert outcome.status == "stopped"
+
+
+@pytest.mark.asyncio
+async def test_startup_not_foreground_with_recent_input_yields_immediately_without_grace() -> None:
+    """Issue #43：缓冲到期时游戏不在前台且近 3s 内有键鼠活动 -> 仍立即返回 startup_human_active（不进入顺延、绝不反抢焦点）。"""
+    from backend.engine.safety_runtime import SafetyRuntime, SafetyRuntimeConfig
+
+    store_tpl = VisionTemplateStore()
+    f_clean = _make_clean_hud_frame(store_tpl)
+    bundle = build_offline_platform_ports(
+        frames=[("c1", f_clean)],
+        template_store=store_tpl,
+        jitter_scale=0.0,
+    )
+    bundle.activity_monitor.set_foreground_active(False)
+    bundle.activity_monitor.frontmost_app_name = "Google Chrome"
+    bundle.activity_monitor.trigger_human_input("chrome_typing")
+    bundle.clock.advance(1.0)
+
+    grace_transitions: list[bool] = []
+    yield_sources: list[str] = []
+
+    runtime: SafetyRuntime
+
+    async def _on_substate(status: str) -> None:
+        if status == "yielding":
+            yield_sources.append(str(runtime.yield_metadata.get("yieldSource")))
+            runtime.request_stop()
+
+    runtime = SafetyRuntime(
+        ports=bundle.ports,
+        account_id=4305,
+        epoch="ep-43-bg-no-grace",
+        account_name="后台不顺延号",
+        config=SafetyRuntimeConfig(
+            startup_hands_off_idle_s=3.0,
+            startup_foreground_grace_max_s=10.0,
+        ),
+        on_substate_change=_on_substate,
+        on_startup_grace_change=lambda waiting: grace_transitions.append(waiting),
+    )
+    runtime.request_user_takeover()
+
+    outcome = await runtime.run_guarded_cycle(lambda _idx: "never")
+
+    assert outcome.status == "stopped"
+    assert yield_sources == ["startup_human_active"]
+    assert grace_transitions == []
+    assert bundle.window.raise_count == 0
+    assert runtime.startup_grace_waiting is False

@@ -43,6 +43,7 @@ export interface RoleCardSummary {
 
 export interface RoleRuntimeFields {
   startupReadyAtMs?: number | null
+  startupGraceWaiting?: boolean
   serverNowMs?: number
   yieldReason?: string | null
   yieldSource?: string | null
