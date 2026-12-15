@@ -30,7 +30,7 @@ import {
 } from '../engine/capabilities'
 
 describe('Schema 声明式引擎、双向同步、@派生、NFKC 搜索与最小前置解锁', () => {
-  it('完整加载 9 大页签、67 个分组与 672 项期望配置（624 可见 + 48 隐藏）及 12 命名空间默认树', () => {
+  it('完整加载 9 大页签、67 个分组与 673 项期望配置（625 可见 + 48 隐藏）及 12 命名空间默认树', () => {
     expect(SCHEMA_TABS.map((t) => t.key)).toEqual([
       'island',
       'hero',
@@ -44,8 +44,8 @@ describe('Schema 声明式引擎、双向同步、@派生、NFKC 搜索与最小
     ])
     const totalGroups = SCHEMA_TABS.reduce((acc, tab) => acc + tab.groups.length, 0)
     expect(totalGroups).toBe(67)
-    expect(ALL_SCHEMA_FIELDS).toHaveLength(672)
-    expect(VISIBLE_SCHEMA_FIELDS).toHaveLength(624)
+    expect(ALL_SCHEMA_FIELDS).toHaveLength(673)
+    expect(VISIBLE_SCHEMA_FIELDS).toHaveLength(625)
     expect(HIDDEN_SCHEMA_FIELDS).toHaveLength(48)
 
     const defaults = cloneDefaultDesiredConfig()
@@ -139,7 +139,7 @@ describe('Schema 声明式引擎、双向同步、@派生、NFKC 搜索与最小
     expect(getByPath(draft, '@cargoAvoid2')).toBe(false)
   })
 
-  it('NFKC 跨页签分词搜索排除 48 项隐藏字段、保留折叠项并支持全量 624 项可见字段一键最小前置解锁', () => {
+  it('NFKC 跨页签分词搜索排除 48 项隐藏字段、保留折叠项并支持全量 625 项可见字段一键最小前置解锁', () => {
     const draft = cloneDefaultDesiredConfig()
 
     // NFKC 全角字符 + 多词空格分词检索（标题命中优先，且隐藏字段机械蛞蝓不混入搜索结果）
@@ -171,7 +171,7 @@ describe('Schema 声明式引擎、双向同步、@派生、NFKC 搜索与最小
     // 最小前置解锁：无需多余开启求助 ask
     expect(draft.guild.ask).toBe(false)
 
-    // 对全部 624 项可见交互字段逐一校验：satisfyPrerequisites 执行后目标字段必须 100% 变为可见
+    // 对全部 625 项可见交互字段逐一校验：satisfyPrerequisites 执行后目标字段必须 100% 变为可见
     for (const field of VISIBLE_SCHEMA_FIELDS) {
       const freshDraft = cloneDefaultDesiredConfig()
       // 模拟把取反开关反向打开的极端情况（如 emptyOnly = true）

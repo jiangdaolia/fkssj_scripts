@@ -3,6 +3,7 @@ import type { CapabilityStatus, EngineType } from './console'
 export type SchemaControlKind =
   | 'interval'
   | 'hostingTime'
+  | 'taskPriorities'
   | 'switch'
   | 'select'
   | 'number'

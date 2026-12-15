@@ -14,7 +14,7 @@
       "sha256": "b0a91b5ab56fa0ad6aae0ef2da48c63a05a9e14963fe823362ecd78a21060bc1"
     }
   },
-  "fieldCount": 672,
+  "fieldCount": 673,
   "sourceSymbols": {
     "fields": "e_e / U_e",
     "defaults": "hbe / X_e",
@@ -30,7 +30,8 @@
       "keepAccelerators": 1000,
       "diamondThreshold": 0,
       "diamondDailyLimit": 2000,
-      "hostingTime": ""
+      "hostingTime": "",
+      "taskPriorities": {}
     },
     "island": {
       "building": {
@@ -1184,6 +1185,27 @@
                 "label": "托管时间",
                 "breadcrumb": "基地 › 基础设置",
                 "text": "托管时间 基地 › 基础设置 固定北京时间,多段及跨午夜;默认全天,未选中的小时不会补入。 basic.hostingtime"
+              }
+            },
+            {
+              "path": "basic.taskPriorities",
+              "label": "调度优先级",
+              "tab": "island",
+              "section": "基础设置",
+              "kind": "taskPriorities",
+              "when": [],
+              "tooltip": "全局 P0（最高）至 P3（最低）任务调度优先级；默认空对象 {} 表示按各模块默认档位与顺位调度，与工厂/农田需求优先级（demandPriority）自动双向同步。",
+              "hint": "P0 专留强时效定时事件；贸易订单 3 个泊位折叠为一项，4 项前置建账任务不入表；点击「一键恢复默认」可清空回 {}。",
+              "ordinal": 2,
+              "storage": "desiredConfig",
+              "visibility": {
+                "all": []
+              },
+              "default": {},
+              "search": {
+                "label": "调度优先级",
+                "breadcrumb": "基地 › 基础设置",
+                "text": "调度优先级 基地 › 基础设置 全局 p0 p1 p2 p3 任务调度优先级 抢占 排序 贸易订单 联盟募兵 居民订单 农田 工厂 补采 basic.taskpriorities"
               }
             }
           ]
@@ -6601,7 +6623,7 @@
           ]
         }
       ],
-      "fieldCount": 168,
+      "fieldCount": 169,
       "hiddenCount": 16
     },
     {

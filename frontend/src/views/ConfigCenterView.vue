@@ -15,6 +15,7 @@ import {
 } from '../engine/capabilities'
 import {
   SCHEMA_TABS,
+  VISIBLE_SCHEMA_FIELD_COUNT,
   getByPath,
   isFieldVisible,
 } from '../engine/schemaEngine'
@@ -39,6 +40,7 @@ const shareModalOpen = ref(false)
 const collapsedGroups = ref<Set<string>>(new Set())
 const expandedCollapseSubGroups = ref<Set<string>>(new Set())
 
+const totalGroupCount = SCHEMA_TABS.reduce((acc, tab) => acc + tab.groups.length, 0)
 const engineType = computed(() => currentConfigRole.value?.engineBinding.engineType || 'mock')
 
 const activeTab = computed(
@@ -339,7 +341,7 @@ onUnmounted(() => {
           <a-select
             show-search
             option-filter-prop="label"
-            placeholder="快速跳转全量 9 页签 67 个玩法分组（或按 ⌘K / Ctrl+K 搜索全部 624 项字段）"
+            :placeholder="`快速跳转全量 ${SCHEMA_TABS.length} 页签 ${totalGroupCount} 个玩法分组（或按 ⌘K / Ctrl+K 搜索全部 ${VISIBLE_SCHEMA_FIELD_COUNT} 项字段）`"
             :options="allQuickJumpGroups"
             style="width: 100%"
             @select="(v: any) => handleQuickModuleJump(String(v))"

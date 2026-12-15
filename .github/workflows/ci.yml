@@ -94,7 +94,7 @@ jobs:
           assert health["frontendHosted"] is True
           assert health["database"]["journalMode"] == "wal"
           assert health["database"]["foreignKeys"] is True
-          assert health["assets"]["schema"]["fieldCount"] == 672
+          assert health["assets"]["schema"]["fieldCount"] == 673
 
           status, _, raw_created = req(
               "/api/game-accounts",

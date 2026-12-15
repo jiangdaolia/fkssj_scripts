@@ -37,8 +37,10 @@ from backend.engine.core import (
     GameplayModule,
     ModuleRegistry,
     StageSlot,
+    TaskScheduler,
     build_default_module_registry,
 )
+from backend.engine.core.scheduler import detect_changed_task_targets
 from backend.engine.mock_engine import is_within_hosting_window
 from backend.engine.modules.island.basic import (
     REAL_STATUS_LABELS,
@@ -136,6 +138,8 @@ class _RealAccountSession:
     status_event: asyncio.Event = field(default_factory=asyncio.Event)
     hud_gate_runs_total: int = 0
     modular_ctx: CycleContext | None = None
+    scheduler: TaskScheduler | None = None
+    scheduler_ctx: CycleContext | None = None
 
     def set_wake_window(
         self,
@@ -1223,6 +1227,19 @@ class RealExecutionEngine:
                 resting_window=resting_window,
             )
 
+    def bind_active_scheduler(
+        self,
+        account_id: int,
+        scheduler: TaskScheduler | None,
+        ctx: CycleContext | None = None,
+    ) -> None:
+        """为活跃角色会话绑定当前扁平调度器与上下文，使活跃排空期热更新即时同步队列与账本。"""
+        session = self._sessions.get(account_id)
+        if session is None:
+            return
+        session.scheduler = scheduler
+        session.scheduler_ctx = ctx
+
     async def on_config_updated(
         self, account_id: int, desired_config: dict[str, Any], config_revision: int
     ) -> None:
@@ -1231,6 +1248,7 @@ class RealExecutionEngine:
             return None
 
         now_ms = self._now_ms()
+        prev_cfg = session.desired_config
         cfg_copy = copy.deepcopy(desired_config)
         session.desired_config = cfg_copy
         session.config_revision = int(config_revision)
@@ -1239,8 +1257,9 @@ class RealExecutionEngine:
 
         hosting_time = self._extract_hosting_time(cfg_copy)
         in_window = is_within_hosting_window(hosting_time, now_ms)
+        should_wake_loop = True
 
-        # 严格守则：配置热更新绝不自动解除手动暂停 paused
+        # 严格守则：配置热更新绝不自动解除手动暂停 paused；休眠期（cooling）热更新绝不提前打破 5~10 分钟休眠（切出托管窗除外）
         if not session.paused and session.run_status != "paused":
             if not in_window:
                 self._set_startup_buffer(session, now_ms=now_ms)
@@ -1268,6 +1287,9 @@ class RealExecutionEngine:
                     next_wake_max_at=wake_max,
                     next_wake_at=wake_at,
                 )
+            elif session.run_status == "cooling":
+                # 轮间冷却休眠期间仍在托管时间窗内：仅静默更新投影与配置，严禁打破 5~10 分钟休眠
+                should_wake_loop = False
             elif session.run_status == "resting":
                 session.run_status = "running"
                 session.pending_window_open_jitter_until_ms = None
@@ -1289,8 +1311,27 @@ class RealExecutionEngine:
                     else None
                 ),
             )
+        else:
+            should_wake_loop = False
 
-        session.wake_event.set()
+        # 活跃排空期热更新即时生效：关开关撤预留/检查点退出、开开关或扩上限水合 ready、改参数重激活与跨档重算抢占
+        if (
+            session.run_status == "running"
+            and in_window
+            and not session.paused
+            and session.scheduler is not None
+            and session.scheduler_ctx is not None
+        ):
+            changed_targets = detect_changed_task_targets(prev_cfg, cfg_copy)
+            await session.scheduler.apply_config_update(
+                session.scheduler_ctx,
+                desired_config=cfg_copy,
+                projection=session.projection,
+                changed_task_ids=changed_targets,
+            )
+
+        if should_wake_loop:
+            session.wake_event.set()
         await self._push_session_snapshot(session, now_ms=now_ms)
         active_sources = list(session.projection.factory.active_demand_priority)
         status_label = REAL_STATUS_LABELS.get(session.run_status, "运行中")

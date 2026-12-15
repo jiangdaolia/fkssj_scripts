@@ -24,6 +24,16 @@
           },
           "diamondDailyLimit": {
             "type": "number"
+          },
+          "taskPriorities": {
+            "type": "record",
+            "keyPattern": "^P[0-3]$",
+            "value": {
+              "type": "array",
+              "item": {
+                "type": "string"
+              }
+            }
           }
         }
       },
@@ -2611,6 +2621,16 @@
           },
           "diamondDailyLimit": {
             "type": "number"
+          },
+          "taskPriorities": {
+            "type": "record",
+            "keyPattern": "^P[0-3]$",
+            "value": {
+              "type": "array",
+              "item": {
+                "type": "string"
+              }
+            }
           }
         }
       },
