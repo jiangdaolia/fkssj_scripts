@@ -16,7 +16,6 @@ from backend.engine.capabilities import (
 from backend.engine.core.contracts import (
     DemandSwitchResolver,
     GameplayModule,
-    StageSlot,
     TaskDescriptor,
     TaskRole,
 )
@@ -172,20 +171,6 @@ class ModuleRegistry:
     @property
     def module_ids(self) -> tuple[str, ...]:
         return tuple(self._modules.keys())
-
-    def modules_for_stage(self, stage: StageSlot) -> tuple[GameplayModule, ...]:
-        """返回挂载到指定阶段槽位的模块列表，按 `(priority, 注册序, module_id)` 确定性排序。"""
-        matched = [
-            mod for mod in self._modules.values() if stage in mod.descriptor.stage_slots
-        ]
-        matched.sort(
-            key=lambda m: (
-                int(m.descriptor.priority),
-                self._order_index.get(m.descriptor.module_id, 0),
-                m.descriptor.module_id,
-            )
-        )
-        return tuple(matched)
 
     def all_tasks(self) -> tuple[TaskDescriptor, ...]:
         """按模块与子任务注册序返回全量已声明的 TaskDescriptor。"""

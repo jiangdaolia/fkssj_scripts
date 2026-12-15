@@ -1,4 +1,4 @@
-"""真实执行引擎模块化注册内核统一协议、阶段槽位枚举与卡片/事件贡献模型（ADR-0009）。"""
+"""真实执行引擎模块化注册内核统一协议、扁平任务描述符与卡片/事件贡献模型（ADR-0009 / ADR-0012）。"""
 
 from __future__ import annotations
 
@@ -334,7 +334,7 @@ class TaskExecutionOutcome:
     persistent_schedule: bool = True
     wait_summary: str = ""
     error_reason: str = ""
-    event: TaskEventContribution | StageEventContribution | Mapping[str, Any] | None = None
+    event: TaskEventContribution | Mapping[str, Any] | None = None
     resume_context: dict[str, Any] = field(default_factory=dict)
     peer_outcomes: dict[str, TaskExecutionOutcome] = field(default_factory=dict)
 
@@ -358,7 +358,7 @@ class TaskExecutionOutcome:
         *,
         finish_scope: FinishScope | None = None,
         made_progress: bool = False,
-        event: TaskEventContribution | StageEventContribution | Mapping[str, Any] | None = None,
+        event: TaskEventContribution | Mapping[str, Any] | None = None,
         peer_outcomes: Mapping[str, TaskExecutionOutcome] | None = None,
     ) -> TaskExecutionOutcome:
         return cls(
@@ -375,7 +375,7 @@ class TaskExecutionOutcome:
         *,
         wait_summary: str = "",
         made_progress: bool = False,
-        event: TaskEventContribution | StageEventContribution | Mapping[str, Any] | None = None,
+        event: TaskEventContribution | Mapping[str, Any] | None = None,
         peer_outcomes: Mapping[str, TaskExecutionOutcome] | None = None,
     ) -> TaskExecutionOutcome:
         return cls(
@@ -394,7 +394,7 @@ class TaskExecutionOutcome:
         persistent: bool = True,
         wait_summary: str = "",
         made_progress: bool = False,
-        event: TaskEventContribution | StageEventContribution | Mapping[str, Any] | None = None,
+        event: TaskEventContribution | Mapping[str, Any] | None = None,
         peer_outcomes: Mapping[str, TaskExecutionOutcome] | None = None,
     ) -> TaskExecutionOutcome:
         return cls(
@@ -413,7 +413,7 @@ class TaskExecutionOutcome:
         *,
         made_progress: bool = False,
         resume_context: Mapping[str, Any] | None = None,
-        event: TaskEventContribution | StageEventContribution | Mapping[str, Any] | None = None,
+        event: TaskEventContribution | Mapping[str, Any] | None = None,
         peer_outcomes: Mapping[str, TaskExecutionOutcome] | None = None,
     ) -> TaskExecutionOutcome:
         return cls(
@@ -430,7 +430,7 @@ class TaskExecutionOutcome:
         reason: str,
         *,
         made_progress: bool = False,
-        event: TaskEventContribution | StageEventContribution | Mapping[str, Any] | None = None,
+        event: TaskEventContribution | Mapping[str, Any] | None = None,
     ) -> TaskExecutionOutcome:
         return cls(
             status=TaskOutcomeStatus.DEGRADED,
@@ -438,29 +438,6 @@ class TaskExecutionOutcome:
             made_progress=bool(made_progress),
             event=event,
         )
-
-
-class StageSlot(str, Enum):
-    """真实执行引擎单轮 7 阶段混合编排槽位（固定基地经济闭环 0..5 + 独立低频外围收尾 6）。"""
-
-    CALIBRATION = "stage0"  # 阶段 0：顶栏观测与每日一次固定减时校准
-    OBSERVATION = "stage1"  # 阶段 1：一趟农田收割、生产建筑收货建账与资源收集器（完成后触发检查点 2）
-    FULFILLMENT = "stage2"  # 阶段 2：按裁剪后 effective_demand_priority 订单履约、库存预留与拓扑净缺口
-    GATHER = "stage3"       # 阶段 3：7 行基础原料水位采样、主动自动补采与返回门禁核验
-    PRODUCTION = "stage4"   # 阶段 4：农田三模式补种与生产建筑二趟秒产/6 槽排产
-    BACKTRACK = "stage5"    # 阶段 5：二趟秒产凑齐整船/整单时的单次轻量回溯交单（完成后触发检查点 3）
-    PERIPHERAL = "stage6"   # 阶段 6：独立低频与外围玩法按 priority + should_run 插拔执行（完成后触发检查点 4）
-
-
-STAGE_EXECUTION_ORDER: tuple[StageSlot, ...] = (
-    StageSlot.CALIBRATION,
-    StageSlot.OBSERVATION,
-    StageSlot.FULFILLMENT,
-    StageSlot.GATHER,
-    StageSlot.PRODUCTION,
-    StageSlot.BACKTRACK,
-    StageSlot.PERIPHERAL,
-)
 
 
 def _infer_primary_card_for_module(module_id: str, capability_id: str) -> str:
@@ -483,7 +460,6 @@ class ModuleDescriptor:
     module_id: str
     target_card: str = ""
     domain: str = ""
-    stage_slots: tuple[StageSlot, ...] = (StageSlot.PERIPHERAL,)
     priority: int = 100
     demand_source: str | None = None
     establishes_reservation: bool = True
@@ -495,18 +471,6 @@ class ModuleDescriptor:
         if not clean_id:
             raise ValueError("ModuleDescriptor.module_id 不能为空")
         object.__setattr__(self, "module_id", clean_id)
-
-        raw_slots = self.stage_slots
-        if isinstance(raw_slots, StageSlot):
-            norm_slots = (raw_slots,)
-        elif isinstance(raw_slots, Iterable) and not isinstance(raw_slots, (str, bytes)):
-            norm_slots = tuple(
-                s if isinstance(s, StageSlot) else StageSlot(str(s))
-                for s in raw_slots
-            )
-        else:
-            norm_slots = (StageSlot(str(raw_slots)),)
-        object.__setattr__(self, "stage_slots", norm_slots)
 
         inferred_domain = str(self.domain or "").strip() or clean_id.split(".", 1)[0]
         object.__setattr__(self, "domain", inferred_domain)
@@ -528,28 +492,6 @@ class ModuleDescriptor:
             raw = str(self.capability_id).strip()
             return CAPABILITY_ALIAS_TO_CANONICAL.get(raw, raw) if raw else ""
         return CAPABILITY_ALIAS_TO_CANONICAL.get(self.module_id, self.module_id)
-
-
-@dataclass(frozen=True)
-class StageEventContribution:
-    """单模块在某阶段产出的业务事件片段（由编排器按每阶段至多 1 条聚合收敛）。"""
-
-    module: str
-    title: str
-    desc: str = ""
-    status: str = "success"
-    wait_reason: str = ""
-    error_reason: str = ""
-    meta: dict[str, Any] = field(default_factory=dict)
-    priority: int = 100
-
-
-@dataclass(frozen=True)
-class StageModuleOutcome:
-    """模块在单个阶段槽位执行后的可选结构化回执。"""
-
-    event: StageEventContribution | Mapping[str, Any] | None = None
-    busy_work: bool = False
 
 
 @dataclass
@@ -673,22 +615,22 @@ class CardContribution:
 
 @runtime_checkable
 class GameplayModule(Protocol):
-    """真实执行引擎一等玩法模块统一协议。"""
+    """真实执行引擎一等玩法模块统一协议（单一扁平化任务调度入口）。"""
 
     @property
     def descriptor(self) -> ModuleDescriptor: ...
 
-    def should_run(self, ctx: CycleContext) -> tuple[bool, str]: ...
+    def task_descriptors(self) -> tuple[TaskDescriptor, ...]: ...
 
-    async def execute_stage(
-        self, stage: StageSlot, ctx: CycleContext
-    ) -> StageModuleOutcome | None: ...
+    def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility: ...
+
+    async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome: ...
 
     def build_card(self, ctx: CycleContext) -> CardContribution | None: ...
 
 
 class BaseGameplayModule:
-    """提供默认门控、单槽位 `run(ctx)` 自动桥接、任务描述符默认实现与空卡片回退的便利基类（可选继承）。"""
+    """提供扁平任务描述符默认实现与空卡片回退的便利基类（可选继承）。"""
 
     descriptor: ModuleDescriptor
     tasks: tuple[TaskDescriptor, ...] = ()
@@ -706,27 +648,6 @@ class BaseGameplayModule:
             f"模块 {self.descriptor.module_id!r} 尚未实现 execute_task({task_id!r})"
         )
 
-    def should_run(self, ctx: CycleContext) -> tuple[bool, str]:
-        _ = ctx
-        return True, ""
-
-    def should_run_in_stage(self, stage: StageSlot, ctx: CycleContext) -> tuple[bool, str]:
-        _ = stage
-        return self.should_run(ctx)
-
-    async def run(self, ctx: CycleContext) -> StageModuleOutcome | None:
-        _ = ctx
-        return None
-
-    async def execute_stage(
-        self, stage: StageSlot, ctx: CycleContext
-    ) -> StageModuleOutcome | None:
-        _ = stage
-        result = self.run(ctx)
-        if hasattr(result, "__await__"):
-            return await result  # type: ignore[misc]
-        return result  # type: ignore[return-value]
-
     def build_card(self, ctx: CycleContext) -> CardContribution | None:
         _ = ctx
         return None
@@ -740,10 +661,6 @@ __all__ = [
     "GameplayModule",
     "ModuleDescriptor",
     "PriorityTier",
-    "STAGE_EXECUTION_ORDER",
-    "StageEventContribution",
-    "StageModuleOutcome",
-    "StageSlot",
     "SuspendedReason",
     "TaskDescriptor",
     "TaskEligibility",

@@ -33,11 +33,9 @@ from backend.engine.capabilities import CapabilityStatus
 from backend.engine.core import (
     CardAssembler,
     CycleContext,
-    CycleOrchestrator,
     GameplayModule,
     ModuleRegistry,
     SharedResourceLedger,
-    StageSlot,
     TaskDescriptor,
     TaskScheduler,
     TaskStepRecord,
@@ -96,11 +94,6 @@ class RealSchedulerConfig:
 
     quiescent_cooldown_min_s: float = 300.0  # 统一 5 分钟轮间冷却下界
     quiescent_cooldown_max_s: float = 600.0  # 统一 10 分钟轮间冷却上界
-    # 兼容过渡期旧参数签名（未显式用于旧 StageSlot 假模块回退时，统一采用 quiescent_cooldown_*）
-    busy_cooldown_min_s: float | None = None
-    busy_cooldown_max_s: float | None = None
-    calm_cooldown_min_s: float | None = None
-    calm_cooldown_max_s: float | None = None
     window_open_jitter_min_s: float = 60.0  # 1 分钟
     window_open_jitter_max_s: float = 300.0  # 5 分钟
     idle_poll_s: float = 0.25
@@ -188,7 +181,7 @@ class _RealAccountSession:
 
 
 class RealExecutionEngine:
-    """本机真实视觉执行引擎（ModuleRegistry + CycleOrchestrator + CardAssembler + SafetyRuntime）。"""
+    """本机真实视觉执行引擎（ModuleRegistry + TaskScheduler + SharedResourceLedger + CardAssembler + SafetyRuntime）。"""
 
     def __init__(
         self,
@@ -631,31 +624,6 @@ class RealExecutionEngine:
             next_wake_at = t_regular
             wake_kind = "regular"
         return "quiescent", wake_min, wake_max, t_regular, next_wake_at, wake_kind
-
-    def _compute_adaptive_cooldown_window(
-        self, *, is_busy: bool, now_ms: int
-    ) -> tuple[str, int, int, int]:
-        cfg = self._scheduler_config
-        if is_busy:
-            tier = "busy"
-            raw_min = 240.0 if cfg.busy_cooldown_min_s is None else float(cfg.busy_cooldown_min_s)
-            raw_max = 480.0 if cfg.busy_cooldown_max_s is None else float(cfg.busy_cooldown_max_s)
-        else:
-            tier = "calm"
-            raw_min = 720.0 if cfg.calm_cooldown_min_s is None else float(cfg.calm_cooldown_min_s)
-            raw_max = 1200.0 if cfg.calm_cooldown_max_s is None else float(cfg.calm_cooldown_max_s)
-        min_s = max(1.0, raw_min)
-        max_s = max(min_s, raw_max)
-        chosen_s = self._rng.uniform(min_s, max_s)
-        wake_min = now_ms + int(round(min_s * 1000.0))
-        wake_max = now_ms + int(round(max_s * 1000.0))
-        wake_at = now_ms + int(round(chosen_s * 1000.0))
-        return tier, wake_min, wake_max, wake_at
-
-    def _uses_legacy_stage_only_modules(self) -> bool:
-        """仅当显式注入了尚未声明 TaskDescriptor 的旧式 StageSlot 假模块时启用过渡回退（待 #83 移除）。"""
-        mods = self._module_registry.modules
-        return bool(mods) and any(not mod.task_descriptors() for mod in mods)
 
     def _apply_execution_config_to_ctx(
         self, session: _RealAccountSession, ctx: CycleContext
@@ -2115,48 +2083,6 @@ class RealExecutionEngine:
         if await self._startup_buffer_pending(session):
             return "startup_wait"
 
-        if self._uses_legacy_stage_only_modules():
-            if session.run_status == "resting":
-                jitter_until = session.pending_window_open_jitter_until_ms
-                if jitter_until is not None and now_ms < jitter_until:
-                    if ports.window.is_streaming():
-                        ports.window.stop_stream()
-                    self.sync_overlay_for_scheduler(account_id, now_ms=now_ms)
-                    return "resting_wait"
-                session.pending_window_open_jitter_until_ms = None
-                session.set_wake_window(
-                    cooldown_tier="",
-                    next_wake_min_at=None,
-                    next_wake_max_at=None,
-                    next_wake_at=None,
-                )
-                session.run_status = "running"
-                session.safety.run_status = "running"
-                self._sync_overlay_state(
-                    status="running", account_name=session.account_name, show=True, session=session
-                )
-                await self._push_session_snapshot(session, now_ms=now_ms)
-
-            if session.run_status == "cooling":
-                wake_at = session.next_wake_at
-                if wake_at is not None and now_ms < wake_at:
-                    if ports.window.is_streaming():
-                        ports.window.stop_stream()
-                    self.sync_overlay_for_scheduler(account_id, now_ms=now_ms)
-                    return "cooling_wait"
-                session.run_status = "running"
-                session.safety.run_status = "running"
-                self._sync_overlay_state(
-                    status="running", account_name=session.account_name, show=True, session=session
-                )
-                await self._push_session_snapshot(session, now_ms=now_ms)
-
-            return await self._run_modular_duty_cycle_step(
-                session=session,
-                ports=ports,
-                account_id=account_id,
-            )
-
         # 确保扁平 TaskScheduler、共享资源账本与上下文已完整绑定
         ctx, _ = self._refresh_context_for_snapshot(session, now_ms=now_ms)
         if session.scheduler is None:
@@ -2541,170 +2467,6 @@ class RealExecutionEngine:
             now_ms=end_ms,
             increment_cycle=True,
         )
-        return "cycled"
-
-    async def _run_modular_duty_cycle_step(
-        self,
-        *,
-        session: _RealAccountSession,
-        ports: PlatformPorts,
-        account_id: int,
-    ) -> str:
-        """通过 `CycleOrchestrator` 与 `CardAssembler` 驱动完整 7 阶段模块化周期巡检与 4 检查点推送。"""
-        assert session.safety is not None
-
-        acc = self._sink.store.get_account(account_id)
-        window_title = str((acc or {}).get("engineBinding", {}).get("windowTitle", "") or "")
-        assembler = self._card_assembler
-
-        orchestrator = CycleOrchestrator(
-            registry=self._module_registry,
-            ports=ports,
-            safety=session.safety,
-            sink=self._sink,
-            account_id=account_id,
-            projection=session.projection,
-            rng=self._rng,
-            config_revision=session.config_revision,
-            projection_version=session.projection_version,
-            window_title=window_title,
-            completed_cycles=session.completed_cycles,
-            post_click_settle_s=self._scheduler_config.post_click_settle_s,
-            ship_depart_settle_s=self._scheduler_config.ship_depart_settle_s,
-            floater_scan_frames=self._scheduler_config.floater_scan_frames,
-            verify_hud_on_gather_return=self._scheduler_config.verify_hud_on_gather_return,
-            gather_poll_interval_s=self._scheduler_config.gather_poll_interval_s,
-            gather_max_dwell_s=self._scheduler_config.gather_max_dwell_s,
-            clock_fn=self._now_ms,
-        )
-
-        async def _on_modular_stage1_completed(ctx: CycleContext) -> None:
-            if account_id not in self._sessions or self._sessions[account_id].epoch != session.epoch:
-                return
-            session.modular_ctx = ctx
-            session.top_bar = ctx.top_bar
-            session.calibration = ctx.calibration
-            session.last_checkpoint = "stage1"
-            ts_s1 = self._now_ms()
-            # 检查点 2：阶段 1 收货建账完成
-            await self._push_session_snapshot(session, now_ms=ts_s1)
-            await self._emit_aggregated_event(
-                session, assembler.build_stage_event(StageSlot.CALIBRATION, ctx, now_ms=ts_s1)
-            )
-            await self._emit_aggregated_event(
-                session, assembler.build_stage_event(StageSlot.OBSERVATION, ctx, now_ms=ts_s1)
-            )
-
-        async def _on_modular_stage5_completed(ctx: CycleContext) -> None:
-            if account_id not in self._sessions or self._sessions[account_id].epoch != session.epoch:
-                return
-            session.modular_ctx = ctx
-            session.top_bar = ctx.top_bar
-            session.calibration = ctx.calibration
-            session.last_checkpoint = "stage5"
-            ts_s5 = self._now_ms()
-            # 检查点 3：阶段 5 交单排产完成
-            await self._push_session_snapshot(session, now_ms=ts_s5)
-            for slot in (
-                StageSlot.FULFILLMENT,
-                StageSlot.GATHER,
-                StageSlot.PRODUCTION,
-                StageSlot.BACKTRACK,
-            ):
-                await self._emit_aggregated_event(
-                    session, assembler.build_stage_event(slot, ctx, now_ms=ts_s5)
-                )
-
-        run_kwargs = dict(
-            desired_config=session.desired_config,
-            max_restarts=self._scheduler_config.max_restarts_per_cycle,
-            on_stage1_completed=_on_modular_stage1_completed,
-            on_stage5_completed=_on_modular_stage5_completed,
-        )
-        if getattr(ports.clock, "is_virtual", False):
-            outcome = await orchestrator.run_guarded_cycle(**run_kwargs)
-        else:
-            # 真实时钟/真实 I/O 巡检整体下沉至独立工作线程运行，确保 FastAPI 主事件循环零阻塞
-            outcome = await asyncio.to_thread(
-                lambda: asyncio.run(orchestrator.run_guarded_cycle(**run_kwargs))
-            )
-        session.hud_gate_runs_total += outcome.hud_gate_runs
-
-        if outcome.status == "circuit_breaker":
-            await self._cleanup_after_circuit_breaker(account_id)
-            return "circuit_breaker"
-
-        if (
-            outcome.status == "stopped"
-            or account_id not in self._sessions
-            or self._sessions[account_id].epoch != session.epoch
-        ):
-            if account_id in self._sessions and self._sessions[account_id].epoch == session.epoch:
-                end_ms = self._now_ms()
-                ht = self._extract_hosting_time(session.desired_config)
-                if not is_within_hosting_window(ht, end_ms):
-                    await self._enter_resting_if_needed(
-                        session, hosting_time=ht, now_ms=end_ms
-                    )
-                    return "resting_wait"
-            return "stopped"
-
-        ctx_done: CycleContext = outcome.result
-        session.modular_ctx = ctx_done
-        session.top_bar = ctx_done.top_bar
-        session.calibration = ctx_done.calibration
-        if ports.window.is_streaming():
-            ports.window.stop_stream()
-
-        end_ms = self._now_ms()
-        await self._emit_aggregated_event(
-            session, assembler.build_stage_event(StageSlot.PERIPHERAL, ctx_done, now_ms=end_ms)
-        )
-
-        ht_after = self._extract_hosting_time(session.desired_config)
-        if not is_within_hosting_window(ht_after, end_ms):
-            tier = "resting"
-            wake_min, wake_max, wake_at = self._compute_resting_wake_window(ht_after, end_ms)
-            session.pending_window_open_jitter_until_ms = wake_at
-            next_status = "resting"
-        else:
-            tier, wake_min, wake_max, wake_at = self._compute_adaptive_cooldown_window(
-                is_busy=ctx_done.compute_has_active_work_for_busy_cooldown(),
-                now_ms=end_ms,
-            )
-            session.pending_window_open_jitter_until_ms = None
-            next_status = "cooling"
-
-        session.completed_cycles += 1
-        session.last_checkpoint = "stage6_cooldown"
-        session.set_wake_window(
-            cooldown_tier=tier,
-            next_wake_min_at=wake_min,
-            next_wake_max_at=wake_max,
-            next_wake_at=wake_at,
-        )
-        await self._sink.update_runtime_state(
-            account_id,
-            now_ms=end_ms,
-            last_cooldown_tier=tier,
-            next_wake_min_at=wake_min,
-            next_wake_max_at=wake_max,
-            next_wake_at=wake_at,
-        )
-        session.run_status = next_status
-        session.safety.run_status = next_status
-        self._sync_overlay_state(
-            status=next_status,
-            account_name=session.account_name,
-            show=True,
-            next_wake_at_ms=wake_at,
-            next_wake_kind=session.next_wake_kind,
-            now_ms=end_ms,
-            session=session,
-        )
-        # 检查点 4：阶段 6 低频收尾完成并进入冷却/托管休息
-        await self._push_session_snapshot(session, now_ms=end_ms)
-        session.cycle_event.set()
         return "cycled"
 
     async def _duty_loop(self, account_id: int, epoch: str) -> None:

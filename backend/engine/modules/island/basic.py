@@ -1,7 +1,7 @@
 """基地基础设置与每日固定减时校准模块（`island.basic`）。
 
 独立职责（ADR-0006 / ADR-0007 / ADR-0009）：
-1. 阶段 0（`StageSlot.CALIBRATION`）：复用干净 HUD 帧只读 OCR 顶栏资源（零点击顶栏，严避 `top_diamond_bar`）；
+1. 前置建账（`island.basic:calibration`）：复用干净 HUD 帧只读 OCR 顶栏资源（零点击顶栏，严避 `top_diamond_bar`）；
    按 `Asia/Shanghai` 自然日每日一次只读采样指挥中心委任与藏品全局固定减时档案，落盘复用并生成预判秒产清单写入 `CycleContext`。
 2. 卡片投影（「登录与连接」）：覆盖五活跃子态（`running` / `cooling` / `yielding` / `paused` / `resting`）、
    唤醒窗口、当日固定减时档案及当前会话局部降级摘要。
@@ -19,9 +19,6 @@ from backend.engine.core.contracts import (
     CardContribution,
     FinishScope,
     ModuleDescriptor,
-    StageEventContribution,
-    StageModuleOutcome,
-    StageSlot,
     TaskDescriptor,
     TaskEligibility,
     TaskEventContribution,
@@ -313,7 +310,6 @@ class IslandBasicModule(BaseGameplayModule):
         module_id="island.basic",
         target_card="登录与连接",
         domain="island",
-        stage_slots=(StageSlot.CALIBRATION,),
         priority=10,
     )
 
@@ -346,30 +342,19 @@ class IslandBasicModule(BaseGameplayModule):
             )
 
         observe_clean_hud_baseline(ctx, force=True)
-        stage_out = await self._run_daily_calibration(ctx, observe_top_bar=False)
+        task_ev = await self._run_daily_calibration(ctx, observe_top_bar=False)
         if ctx.ledger is not None:
             ctx.ledger.set_inventory_snapshot(
                 effective_instant_items=ctx.effective_instant_items
             )
 
         from_cache = bool(ctx.calibration is not None and ctx.calibration.from_cache)
-        if from_cache or stage_out is None or stage_out.event is None:
+        if from_cache or task_ev is None:
             return TaskExecutionOutcome.completed(
                 finish_scope=FinishScope.DAILY,
                 made_progress=False,
             )
 
-        ev = stage_out.event
-        if isinstance(ev, StageEventContribution):
-            task_ev: TaskEventContribution | None = TaskEventContribution(
-                module=ev.module,
-                title=ev.title,
-                desc=ev.desc,
-                status=ev.status,
-                meta=dict(ev.meta),
-            )
-        else:
-            task_ev = None
         return TaskExecutionOutcome.completed(
             finish_scope=FinishScope.DAILY,
             made_progress=True,
@@ -389,7 +374,7 @@ class IslandBasicModule(BaseGameplayModule):
         ctx: CycleContext,
         *,
         observe_top_bar: bool = True,
-    ) -> StageModuleOutcome | None:
+    ) -> TaskEventContribution | None:
         raise_if_interrupted(ctx)
 
         if observe_top_bar:
@@ -456,7 +441,7 @@ class IslandBasicModule(BaseGameplayModule):
                     calibration=calibration,
                 ),
             )
-            return StageModuleOutcome(event=None, busy_work=False)
+            return None
 
         # 当日首次：只读访问 指挥中心 -> 委任 与 藏品 -> [i] 采样全局固定减时下界并落盘
         safe_click(
@@ -556,31 +541,20 @@ class IslandBasicModule(BaseGameplayModule):
                 calibration=calibration,
             ),
         )
-        return StageModuleOutcome(
-            event=StageEventContribution(
-                module="登录与连接",
-                status="info",
-                title=f"完成当日固定减时校准（-{calibration.total_fixed_reduction_secs}s）",
-                desc=(
-                    f"指挥中心 -{calibration.command_center_secs}s + 藏品 -{calibration.collection_secs}s，"
-                    f"预判秒产 {len(calibration.effective_instant_items)} 项。"
-                ),
-                meta={
-                    "dayKey": calibration.day_key,
-                    "totalFixedReductionSecs": calibration.total_fixed_reduction_secs,
-                    "predictedInstantCount": len(calibration.effective_instant_items),
-                },
-                priority=10,
+        return TaskEventContribution(
+            module="登录与连接",
+            status="info",
+            title=f"完成当日固定减时校准（-{calibration.total_fixed_reduction_secs}s）",
+            desc=(
+                f"指挥中心 -{calibration.command_center_secs}s + 藏品 -{calibration.collection_secs}s，"
+                f"预判秒产 {len(calibration.effective_instant_items)} 项。"
             ),
-            busy_work=False,
+            meta={
+                "dayKey": calibration.day_key,
+                "totalFixedReductionSecs": calibration.total_fixed_reduction_secs,
+                "predictedInstantCount": len(calibration.effective_instant_items),
+            },
         )
-
-    async def execute_stage(
-        self, stage: StageSlot, ctx: CycleContext
-    ) -> StageModuleOutcome | None:
-        if stage != StageSlot.CALIBRATION:
-            return None
-        return await self._run_daily_calibration(ctx, observe_top_bar=True)
 
     def build_card(self, ctx: CycleContext) -> CardContribution:
         now_ms = ctx.now_ms()

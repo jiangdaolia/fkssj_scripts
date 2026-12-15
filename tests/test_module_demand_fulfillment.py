@@ -1,7 +1,7 @@
-"""跨优先级需求履约与轻量回溯模块公共接缝测试（Ticket #51）。
+"""跨优先级需求履约与共享账本唤醒模块公共接缝测试（Ticket #51 / #83）。
 
 测试接缝：
-- `CycleOrchestrator` + `ModuleRegistry` + `CardAssembler` + `StateStore`/`EngineSink`
+- `TaskScheduler` + `SharedResourceLedger` + `ModuleRegistry` + `CardAssembler` + `StateStore`/`EngineSink`
 - `build_offline_platform_ports` 离线确定性帧回放与 9 类付费硬黑名单零命中审计
 """
 
@@ -19,11 +19,15 @@ from backend.engine.core import (
     BaseGameplayModule,
     CardAssembler,
     CycleContext,
-    CycleOrchestrator,
+    FinishScope,
     ModuleDescriptor,
     ModuleRegistry,
-    StageModuleOutcome,
-    StageSlot,
+    PriorityTier,
+    SharedResourceLedger,
+    TaskDescriptor,
+    TaskExecutionOutcome,
+    TaskRole,
+    TaskScheduler,
 )
 from backend.engine.protocol import EngineSink
 from backend.engine.safety_runtime import SafetyRuntime
@@ -131,14 +135,69 @@ def _create_account_and_sink(
     return store, EngineSink(store), int(acc["id"])
 
 
+async def _run_flat_guarded_cycle(
+    *,
+    registry: ModuleRegistry,
+    bundle: Any,
+    safety: SafetyRuntime,
+    sink: EngineSink,
+    account_id: int,
+    desired_config: dict[str, Any],
+    ship_depart_settle_s: float = 0.0,
+):
+    """通过 `SafetyRuntime.run_guarded_cycle` + `TaskScheduler.drain_until_quiescent` 驱动完整平铺调度波次。"""
+    projection = project_scheduling_config(desired_config, module_registry=registry)
+    ledger = SharedResourceLedger(
+        registry=registry,
+        projection=projection,
+        desired_config=desired_config,
+        degradation=safety.degradation,
+    )
+    scheduler = TaskScheduler(
+        registry=registry,
+        ledger=ledger,
+        clock_fn=lambda: int(bundle.clock.now_ms()),
+    )
+
+    async def _round_body(_attempt: int):
+        now_ms = int(bundle.clock.now_ms())
+        ctx = CycleContext.for_snapshot(
+            account_id=account_id,
+            epoch=safety.epoch,
+            desired_config=desired_config,
+            projection=projection,
+            sink=sink,
+            ports=bundle.ports,
+            safety=safety,
+            now_ms=now_ms,
+            registered_module_ids=registry.module_ids,
+        )
+        ctx.ship_depart_settle_s = ship_depart_settle_s
+        ctx.ledger = ledger
+        await scheduler.hydrate(ctx)
+        steps = await scheduler.drain_until_quiescent(ctx)
+        return ctx, steps
+
+    outcome = await safety.run_guarded_cycle(_round_body, desired_config=desired_config)
+    return outcome, scheduler, ledger
+
+
 class _StockSeedObservationModule(BaseGameplayModule):
-    """在 OBSERVATION 槽位注入阶段 1 盘点库存与在产基线的轻量测试夹具模块。"""
+    """在 BOOTSTRAP 阶段注入初始库存与在产基线的轻量测试夹具模块。"""
 
     descriptor = ModuleDescriptor(
         module_id="island.factory",
         target_card="工厂",
-        stage_slots=(StageSlot.OBSERVATION,),
         priority=10,
+    )
+    tasks = (
+        TaskDescriptor(
+            task_id="island.factory:collect",
+            display_name="工厂收获与库存基线",
+            role=TaskRole.BOOTSTRAP,
+            default_order=40,
+            finish_scope=FinishScope.CYCLE,
+        ),
     )
 
     def __init__(
@@ -152,14 +211,21 @@ class _StockSeedObservationModule(BaseGameplayModule):
         self._in_progress = dict(in_progress or {})
         self._instant_items = set(instant_items or ())
 
-    async def execute_stage(
-        self, stage: StageSlot, ctx: CycleContext
-    ) -> StageModuleOutcome | None:
-        _ = stage
+    async def execute_task(
+        self, task_id: str, ctx: CycleContext
+    ) -> TaskExecutionOutcome:
+        _ = task_id
         ctx.stock.update(self._stock)
         ctx.in_progress.update(self._in_progress)
         ctx.predicted_instant_items.update(self._instant_items)
-        return None
+        if ctx.ledger is not None:
+            ctx.ledger.set_inventory_snapshot(
+                stock=ctx.stock,
+                in_progress=ctx.in_progress,
+                effective_instant_items=ctx.predicted_instant_items,
+            )
+            ctx.ledger.mark_fresh()
+        return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
 
 
 @pytest.mark.asyncio
@@ -258,46 +324,46 @@ async def test_island_cargo_module_fulfillment_berth_order_reservation_shortage_
     safety = SafetyRuntime(
         ports=bundle.ports, account_id=account_id, epoch="ep-51-s1", sink=sink
     )
-    orchestrator = CycleOrchestrator(
+
+    t_before = bundle.clock.now_ms()
+    outcome, _, ledger_obj = await _run_flat_guarded_cycle(
         registry=registry,
-        ports=bundle.ports,
+        bundle=bundle,
         safety=safety,
         sink=sink,
         account_id=account_id,
-        projection=projection,
+        desired_config=cfg,
         ship_depart_settle_s=1.5,
     )
-
-    t_before = bundle.clock.now_ms()
-    outcome = await orchestrator.run_guarded_cycle(desired_config=cfg)
     assert outcome.status == "completed"
-    ctx_done: CycleContext = outcome.result
+    ctx_done, steps_done = outcome.result
 
     # 1. 少缺箱优先：先点泊位 2 的第 4 箱 (x=653, y=823)，再点泊位 1 的第 3 箱 (x=515, y=412) 与第 4 箱 (x=653, y=412)
     crate_open_labels = [
         c.label for c in bundle.raw_input.clicks if "open_crate_" in c.label
     ]
     assert crate_open_labels == [
-        "stage2:trade:open_crate_b2_c3",
-        "stage2:trade:open_crate_b1_c2",
-        "stage2:trade:open_crate_b1_c3",
+        "task:trade:open_crate_b2_c3",
+        "task:trade:open_crate_b1_c2",
+        "task:trade:open_crate_b1_c3",
     ]
     # 满箱发船必须等待 ship_depart_settle_s (1.5s = 1500ms)
     assert bundle.clock.now_ms() - t_before >= 1500
 
     # 2. 库存扣减、高优预留与拓扑净缺口（酒精需 3，预留现有 1，净缺口 2 拆入秒产缺口）
     assert ctx_done.consumed_inventory_by_source["trade"] == {"海藻酒": 2, "衣服": 4}
-    assert ctx_done.reservations_by_source["trade"] == {"酒精": 1}
-    assert ctx_done.reserved_inventory == {"酒精": 1}
-    assert ctx_done.free_inventory["酒精"] == 0
-    assert ctx_done.stock["酒精"] == 1
-    assert ctx_done.instant_craft_gaps["酒精"] == 2
-    assert "museum" not in ctx_done.reservations_by_source
+    assert ledger_obj.gap_plan is not None
+    assert ledger_obj.gap_plan.reservations_by_source.get("island.cargo:berth_1") == {"酒精": 1}
+    assert ledger_obj.gap_plan.total_reserved == {"酒精": 1}
+    assert ledger_obj.gap_plan.remaining_free_inventory["酒精"] == 0
+    assert ledger_obj.stock["酒精"] == 1
+    assert ledger_obj.gap_plan.factory_net_gaps["酒精"] == 2
+    assert "museum" not in ledger_obj.gap_plan.reservations_by_source
 
     ledger = store.get_real_engine_daily_ledger(account_id, now_ms=bundle.clock.now_ms())
     assert ledger["cargoLoadsCompleted"] == 2
 
-    # 3. 卡片投影与聚合事件核验（严禁伪造船期 arrivalAt）
+    # 3. 卡片投影与任务事件核验（严禁伪造船期 arrivalAt）
     assembler = CardAssembler(registry, engine_type="wechat_vision")
     cards = assembler.assemble_cards(ctx_done)
     assert "贸易港口" in cards
@@ -314,10 +380,13 @@ async def test_island_cargo_module_fulfillment_berth_order_reservation_shortage_
     assert cargo_card["layout"]["headerStats"][0]["value"] == "2/10"
     assert cargo_card["layout"]["headerStats"][1]["value"] == "2 箱"
 
-    s2_event = assembler.build_stage_event(StageSlot.FULFILLMENT, ctx_done)
-    assert s2_event is not None
-    assert s2_event["module"] == "贸易港口"
-    assert "贸易装船 2 箱" in s2_event["desc"]
+    trade_events = [
+        st.emitted_event
+        for st in steps_done
+        if st.emitted_event is not None and st.emitted_event.get("module") == "贸易港口"
+    ]
+    assert trade_events
+    assert any("贸易装船 2 箱" in str(ev.get("desc", "")) for ev in trade_events)
 
     # 4. 第三层防误触：装货后意外弹出「所需产品不足」弹窗时，立即通过 VerifiedAnchorProof 点安全 ✕ 关闭
     f_port_short = _make_trade_port_frame(
@@ -328,41 +397,54 @@ async def test_island_cargo_module_fulfillment_berth_order_reservation_shortage_
     f_shortage_modal = np.full((REF_WIN_H, REF_WIN_W, 3), (40, 35, 45), dtype=np.uint8)
     _paste_anchor(f_shortage_modal, tpl_store, "shortage_modal_close_x")
 
+    f_port_after_short = _make_trade_port_frame(
+        tpl_store,
+        berth_crates={1: ["loaded", "loaded", "loaded", "shortage"]},
+    )
+    f_crate_after_short = _make_trade_crate_card_frame(tpl_store)
+
     bundle2 = build_offline_platform_ports(
         frames=[
             ("hud", f_hud),
             ("port_s", f_port_short),
             ("crate_s", f_crate_modal),
             ("shortage_modal", f_shortage_modal),
+            ("port_after_short", f_port_after_short),
+            ("crate_after_short", f_crate_after_short),
         ],
         template_store=tpl_store,
         jitter_scale=0.0,
         start_wall_ms=bundle.clock.now_ms(),
     )
-    bundle2.ocr.register("port_s", "trade_berth_1_btn", [OcrLine("全部交货", 0.99)])
-    bundle2.ocr.register("port_s", "trade_berth_2_btn", [OcrLine("返回时间: 01:00:00", 0.99)])
-    bundle2.ocr.register("port_s", "trade_berth_3_btn", [OcrLine("返回时间: 01:00:00", 0.99)])
+    for pid in ("port_s", "port_after_short"):
+        bundle2.ocr.register(pid, "trade_berth_1_btn", [OcrLine("全部交货", 0.99)])
+        bundle2.ocr.register(pid, "trade_berth_2_btn", [OcrLine("返回时间: 01:00:00", 0.99)])
+        bundle2.ocr.register(pid, "trade_berth_3_btn", [OcrLine("返回时间: 01:00:00", 0.99)])
     bundle2.ocr.register(
         "crate_s", "trade_crate_detail", [OcrLine("衣服", 0.99), OcrLine("需要: 5/2", 0.99)]
     )
     bundle2.ocr.register(
         "shortage_modal", "shortage_modal_title", [OcrLine("所需产品不足", 0.99)]
     )
-    orch2 = CycleOrchestrator(
+    bundle2.ocr.register(
+        "crate_after_short", "trade_crate_detail", [OcrLine("衣服", 0.99), OcrLine("需要: 1/2", 0.99)]
+    )
+    outcome2, _, _ = await _run_flat_guarded_cycle(
         registry=ModuleRegistry([_StockSeedObservationModule({"衣服": 5}), IslandCargoModule()]),
-        ports=bundle2.ports,
+        bundle=bundle2,
         safety=SafetyRuntime(
             ports=bundle2.ports, account_id=account_id, epoch="ep-51-s1b", sink=sink
         ),
         sink=sink,
         account_id=account_id,
-        projection=projection,
+        desired_config=cfg,
     )
-    outcome2 = await orch2.run_guarded_cycle(desired_config=cfg)
     assert outcome2.status == "completed"
-    trade_out = outcome2.result.get_module_output("island.cargo")
-    assert trade_out.shortage_modal_dismissed == 1
+    ctx2, _ = outcome2.result
+    trade_out = ctx2.get_module_output("island.cargo")
+    assert any("shortage_modal_close" in c.label for c in bundle2.raw_input.clicks)
     assert trade_out.crates_loaded_now == 0
+    assert trade_out.unmet_demands == {"衣服": 1}
 
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
     bundle2.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
@@ -439,22 +521,21 @@ async def test_guild_order_module_guards_aid_block_priority_reorder_and_partial_
         [_StockSeedObservationModule({"海藻酒": 0, "衣服": 5, "酒精": 5}), GuildOrderModule()]
     )
     cfg_a = _base_guild_cfg()
-    proj_a = project_scheduling_config(cfg_a, module_registry=reg_a)
-    out_a = await CycleOrchestrator(
+    out_a, _, ledger_a = await _run_flat_guarded_cycle(
         registry=reg_a,
-        ports=bundle_a.ports,
+        bundle=bundle_a,
         safety=SafetyRuntime(ports=bundle_a.ports, account_id=account_id, epoch="ep-g-a", sink=sink),
         sink=sink,
         account_id=account_id,
-        projection=proj_a,
-    ).run_guarded_cycle(desired_config=cfg_a)
+        desired_config=cfg_a,
+    )
     assert out_a.status == "completed"
-    ctx_a: CycleContext = out_a.result
+    ctx_a, _ = out_a.result
     g_res_a = ctx_a.get_module_output("guild.order")
     assert g_res_a.has_recommended_city is False
     assert g_res_a.skipped_reason == "guild_no_recommended_city"
-    assert ctx_a.reserved_inventory == {}
-    assert ctx_a.gap_plan is not None and ctx_a.gap_plan.factory_net_gaps == {}
+    assert ledger_a.gap_plan is not None and ledger_a.gap_plan.total_reserved == {}
+    assert ledger_a.gap_plan.factory_net_gaps == {}
     bundle_a.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
     # B. 单槽需求量 > 10（12 > 10）自动熔断停手且不拆解
@@ -478,19 +559,19 @@ async def test_guild_order_module_guards_aid_block_priority_reorder_and_partial_
     reg_b = ModuleRegistry(
         [_StockSeedObservationModule({"海藻酒": 0, "衣服": 5, "酒精": 5}), GuildOrderModule()]
     )
-    out_b = await CycleOrchestrator(
+    out_b, _, ledger_b = await _run_flat_guarded_cycle(
         registry=reg_b,
-        ports=bundle_b.ports,
+        bundle=bundle_b,
         safety=SafetyRuntime(ports=bundle_b.ports, account_id=account_id, epoch="ep-g-b", sink=sink),
         sink=sink,
         account_id=account_id,
-        projection=project_scheduling_config(cfg_a, module_registry=reg_b),
-    ).run_guarded_cycle(desired_config=cfg_a)
-    ctx_b: CycleContext = out_b.result
+        desired_config=cfg_a,
+    )
+    ctx_b, _ = out_b.result
     g_res_b = ctx_b.get_module_output("guild.order")
     assert g_res_b.skipped_reason == "guild_slot_quantity_circuit_breaker"
-    assert ctx_b.reserved_inventory == {}
-    assert ctx_b.gap_plan is not None and ctx_b.gap_plan.factory_net_gaps == {}
+    assert ledger_b.gap_plan is not None and ledger_b.gap_plan.total_reserved == {}
+    assert ledger_b.gap_plan.factory_net_gaps == {}
     bundle_b.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
     # C. orderShortage == "aid" 且 guild.aidAndTech 未实现时：已齐备槽建立预留，但缺口阻断向下拆解
@@ -515,20 +596,21 @@ async def test_guild_order_module_guards_aid_block_priority_reorder_and_partial_
     reg_c = ModuleRegistry(
         [_StockSeedObservationModule({"海藻酒": 0, "衣服": 5, "酒精": 5}), GuildOrderModule()]
     )
-    out_c = await CycleOrchestrator(
+    out_c, _, ledger_c = await _run_flat_guarded_cycle(
         registry=reg_c,
-        ports=bundle_c.ports,
+        bundle=bundle_c,
         safety=SafetyRuntime(ports=bundle_c.ports, account_id=account_id, epoch="ep-g-c", sink=sink),
         sink=sink,
         account_id=account_id,
-        projection=project_scheduling_config(cfg_aid, module_registry=reg_c),
-    ).run_guarded_cycle(desired_config=cfg_aid)
-    ctx_c: CycleContext = out_c.result
+        desired_config=cfg_aid,
+    )
+    ctx_c, _ = out_c.result
     g_res_c = ctx_c.get_module_output("guild.order")
     assert g_res_c.shortage_blocked_by_aid is True
-    assert ctx_c.reservations_by_source["guild"] == {"衣服": 2, "酒精": 2}
+    assert ledger_c.gap_plan is not None
+    assert ledger_c.gap_plan.reservations_by_source.get("guild.order:recruit") == {"衣服": 2, "酒精": 2}
     assert ctx_c.skipped_demand_sources["guild:shortage_decompose"] == "skip_unimplemented_aid"
-    assert ctx_c.gap_plan is not None and ctx_c.gap_plan.factory_net_gaps == {}
+    assert ledger_c.gap_plan.factory_net_gaps == {}
     bundle_c.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
     # D. 动态调整优先级为 guild > trade 时，募兵抢先整单提交并落盘台账，剩余库存由 trade 预留；
@@ -578,23 +660,24 @@ async def test_guild_order_module_guards_aid_block_priority_reorder_and_partial_
     proj_d = project_scheduling_config(cfg_d, module_registry=reg_d)
     assert proj_d.factory.active_demand_priority == ("guild", "trade")
 
-    out_d = await CycleOrchestrator(
+    out_d, _, ledger_d_obj = await _run_flat_guarded_cycle(
         registry=reg_d,
-        ports=bundle_d.ports,
+        bundle=bundle_d,
         safety=SafetyRuntime(ports=bundle_d.ports, account_id=account_id, epoch="ep-g-d", sink=sink),
         sink=sink,
         account_id=account_id,
-        projection=proj_d,
-    ).run_guarded_cycle(desired_config=cfg_d)
-    ctx_d: CycleContext = out_d.result
-    assert [m for s, m in ctx_d.executed_stage_modules if s == StageSlot.FULFILLMENT] == [
-        "guild.order",
-        "island.cargo",
-    ]
+        desired_config=cfg_d,
+    )
+    ctx_d, _ = out_d.result
+    # guild.order:recruit 必须在 island.cargo:berth_1 之前执行
+    assert ctx_d.executed_tasks.index("guild.order:recruit") < ctx_d.executed_tasks.index(
+        "island.cargo:berth_1"
+    )
     g_res_d = ctx_d.get_module_output("guild.order")
     assert g_res_d.submitted_now is True
     assert g_res_d.orders_completed_today == 1
-    assert ctx_d.reservations_by_source["trade"] == {"衣服": 2}
+    assert ledger_d_obj.gap_plan is not None
+    assert ledger_d_obj.gap_plan.reservations_by_source.get("island.cargo:berth_1") == {"衣服": 2}
 
     ledger_d = store.get_real_engine_daily_ledger(account_id, now_ms=bundle_d.clock.now_ms())
     assert ledger_d["guildOrdersCompleted"] == 1
@@ -661,16 +744,17 @@ async def test_guild_order_module_guards_aid_block_priority_reorder_and_partial_
         start_wall_ms=bundle_d.clock.now_ms(),
     )
     reg_e = ModuleRegistry([_StockSeedObservationModule({"海藻酒": 5}), GuildOrderModule()])
-    out_e = await CycleOrchestrator(
+    out_e, sched_e, _ = await _run_flat_guarded_cycle(
         registry=reg_e,
-        ports=bundle_e.ports,
+        bundle=bundle_e,
         safety=SafetyRuntime(ports=bundle_e.ports, account_id=account_id, epoch="ep-g-e", sink=sink),
         sink=sink,
         account_id=account_id,
-        projection=project_scheduling_config(cfg_a, module_registry=reg_e),
-    ).run_guarded_cycle(desired_config=cfg_a)
-    g_res_e = out_e.result.get_module_output("guild.order")
-    assert g_res_e.skipped_reason == "guild_daily_limit_reached"
+        desired_config=cfg_a,
+    )
+    ctx_e, _ = out_e.result
+    assert "guild.order:recruit" not in ctx_e.executed_tasks
+    assert sched_e.get_task_view("guild.order:recruit", now_ms=bundle_e.clock.now_ms()).state.value == "finished"
     assert bundle_e.raw_input.clicks == ()
 
 
@@ -713,7 +797,7 @@ def _build_template_store_with_extra_items(
 async def test_cross_priority_trade_guild_resident_reservations_rescan_filters_and_dag_gaps(
     tmp_path: Path,
 ) -> None:
-    """Slice 3: island.resident 声明 demand_source='resident' & establishes_reservation=False；在 CycleOrchestrator 下与 trade/guild 联合验证跨优先级库存预留、零幽灵预留、原地零冷却连交重扫、作物/金属/屏蔽材料/保留线过滤及拓扑净缺口拆解。"""
+    """Slice 3: island.resident 声明 demand_source='resident' & establishes_reservation=False；在 TaskScheduler + SharedResourceLedger 下与 trade/guild 联合验证跨优先级库存预留、零幽灵预留、原地零冷却连交重扫、作物/金属/屏蔽材料/保留线过滤及拓扑净缺口拆解。"""
     from backend.engine.modules.guild.order import GuildOrderModule
     from backend.engine.modules.island.cargo import IslandCargoModule
     from backend.engine.modules.island.resident import IslandResidentModule
@@ -840,9 +924,23 @@ async def test_cross_priority_trade_guild_resident_reservations_rescan_filters_a
         descriptor = ModuleDescriptor(
             module_id="island.farm",
             target_card="农田",
-            stage_slots=(StageSlot.OBSERVATION,),
             priority=5,
         )
+        tasks = (
+            TaskDescriptor(
+                task_id="island.farm:harvest",
+                display_name="农田收获桩",
+                role=TaskRole.BOOTSTRAP,
+                default_order=30,
+                finish_scope=FinishScope.CYCLE,
+            ),
+        )
+
+        async def execute_task(
+            self, task_id: str, ctx: CycleContext
+        ) -> TaskExecutionOutcome:
+            _ = task_id, ctx
+            return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
 
     registry = ModuleRegistry(
         [
@@ -899,35 +997,44 @@ async def test_cross_priority_trade_guild_resident_reservations_rescan_filters_a
     projection = project_scheduling_config(cfg, module_registry=registry)
     assert projection.factory.active_demand_priority == ("trade", "guild", "resident", "factory")
 
-    outcome = await CycleOrchestrator(
+    outcome, _, ledger_s3 = await _run_flat_guarded_cycle(
         registry=registry,
-        ports=bundle.ports,
+        bundle=bundle,
         safety=SafetyRuntime(
             ports=bundle.ports, account_id=account_id, epoch="ep-51-s3", sink=sink
         ),
         sink=sink,
         account_id=account_id,
-        projection=projection,
+        desired_config=cfg,
         ship_depart_settle_s=0.0,
-    ).run_guarded_cycle(desired_config=cfg)
+    )
 
     assert outcome.status == "completed"
-    ctx_done: CycleContext = outcome.result
+    ctx_done, steps_done = outcome.result
 
     # 1. 执行顺序严格为 trade -> guild -> resident（零幽灵预留）
-    assert [m for s, m in ctx_done.executed_stage_modules if s == StageSlot.FULFILLMENT] == [
-        "island.cargo",
-        "guild.order",
-        "island.resident",
+    consumer_order = [
+        t
+        for t in ctx_done.executed_tasks
+        if t in ("island.cargo:berth_1", "guild.order:recruit", "island.resident:deliver")
     ]
-    assert "museum" not in ctx_done.reservations_by_source
-    assert "guildShip" not in ctx_done.reservations_by_source
-    assert "resident" not in ctx_done.reservations_by_source
+    assert consumer_order == [
+        "island.cargo:berth_1",
+        "guild.order:recruit",
+        "island.resident:deliver",
+    ]
+    assert ledger_s3.gap_plan is not None
+    assert "museum" not in ledger_s3.gap_plan.reservations_by_source
+    assert "guildShip" not in ledger_s3.gap_plan.reservations_by_source
+    assert "island.resident:deliver" not in ledger_s3.gap_plan.reservations_by_source
 
     # 2. 跨优先级库存预留与居民自由库存零冷却连交重扫结果
-    assert ctx_done.reservations_by_source["trade"] == {"酒精": 1}
-    assert ctx_done.reservations_by_source["guild"] == {"海藻酒": 3, "衣服": 2}
-    assert ctx_done.reserved_inventory == {"酒精": 1, "海藻酒": 3, "衣服": 2}
+    assert ledger_s3.gap_plan.reservations_by_source.get("island.cargo:berth_1") == {"酒精": 1}
+    assert ledger_s3.gap_plan.reservations_by_source.get("guild.order:recruit") == {
+        "海藻酒": 3,
+        "衣服": 2,
+    }
+    assert ledger_s3.gap_plan.total_reserved == {"酒精": 1, "海藻酒": 3, "衣服": 2}
 
     res_out = ctx_done.get_module_output("island.resident")
     assert res_out.submitted_count == 2
@@ -941,18 +1048,17 @@ async def test_cross_priority_trade_guild_resident_reservations_rescan_filters_a
 
     # 3. 四层配方 DAG 拓扑净缺口拆解：
     #    Trade 缺酒精 2 (3-1)，Guild 缺酒精 1 (1-0) -> 合计酒精净缺口 3 -> 需要小麦 9 - 自由库存 6 = 净缺口 3（1 块地），玻璃 60，木材 60
-    assert ctx_done.gap_plan is not None
-    assert ctx_done.gap_plan.factory_net_gaps["酒精"] == 3
-    assert ctx_done.farm_crop_gaps["小麦"].net_gap == 3
-    assert ctx_done.farm_crop_gaps["小麦"].plots_needed == 1
-    assert ctx_done.gatherable_net_gaps["玻璃"] == 60
-    assert ctx_done.gatherable_net_gaps["木材"] == 60
+    assert ledger_s3.gap_plan.factory_net_gaps["酒精"] == 3
+    assert ledger_s3.gap_plan.farm_crop_gaps["小麦"].net_gap == 3
+    assert ledger_s3.gap_plan.farm_crop_gaps["小麦"].plots_needed == 1
+    assert ledger_s3.gap_plan.gatherable_net_gaps["玻璃"] == 60
+    assert ledger_s3.gap_plan.gatherable_net_gaps["木材"] == 60
 
     ledger = store.get_real_engine_daily_ledger(account_id, now_ms=bundle.clock.now_ms())
     assert ledger["cargoLoadsCompleted"] == 2
     assert ledger["residentOrdersCompleted"] == 2
 
-    # 4. 「居民需求」卡片投影与单条阶段 2 聚合事件
+    # 4. 「居民需求」卡片投影与各履约任务事件
     assembler = CardAssembler(registry, engine_type="wechat_vision")
     cards = assembler.assemble_cards(ctx_done)
     res_card = cards["居民需求"]
@@ -962,11 +1068,11 @@ async def test_cross_priority_trade_guild_resident_reservations_rescan_filters_a
     assert res_card["layout"]["headerStats"][1]["value"] == "2 单"
     assert all(o["refreshAt"] is None for o in res_card["layout"]["overview"]["orders"])
 
-    s2_ev = assembler.build_stage_event(StageSlot.FULFILLMENT, ctx_done)
-    assert s2_ev is not None
-    assert s2_ev["module"] == "贸易港口"
-    assert "贸易装船 2 箱" in s2_ev["desc"]
-    assert "居民订单交付 2 单" in s2_ev["desc"]
+    ev_descs = " | ".join(
+        str(st.emitted_event.get("desc", "")) for st in steps_done if st.emitted_event is not None
+    )
+    assert "贸易装船 2 箱" in ev_descs
+    assert "居民订单交付 2 单" in ev_descs
 
     # 5. 屏蔽材料 (blockedMaterials) + 允许按需排产补缺 (skipProductionRequiredOrders=False) 验证
     f_res_blocked = _make_resident_panel_frame(
@@ -1012,22 +1118,22 @@ async def test_cross_priority_trade_guild_resident_reservations_rescan_filters_a
     reg_b = ModuleRegistry(
         [_StockSeedObservationModule({"布匹": 5, "长绳": 0}), IslandResidentModule()]
     )
-    out_b = await CycleOrchestrator(
+    out_b, _, ledger_b_s3 = await _run_flat_guarded_cycle(
         registry=reg_b,
-        ports=bundle_b.ports,
+        bundle=bundle_b,
         safety=SafetyRuntime(
             ports=bundle_b.ports, account_id=account_id, epoch="ep-51-s3b", sink=sink
         ),
         sink=sink,
         account_id=account_id,
-        projection=project_scheduling_config(cfg_b, module_registry=reg_b),
-    ).run_guarded_cycle(desired_config=cfg_b)
-    ctx_b: CycleContext = out_b.result
+        desired_config=cfg_b,
+    )
+    ctx_b, _ = out_b.result
     res_b = ctx_b.get_module_output("island.resident")
     assert res_b.records[0].skipped_reason == "blocked_material"
-    assert "resident" not in ctx_b.reservations_by_source
-    assert ctx_b.gap_plan is not None
-    assert ctx_b.gap_plan.factory_net_gaps["长绳"] == 3
+    assert ledger_b_s3.gap_plan is not None
+    assert "island.resident:deliver" not in ledger_b_s3.gap_plan.reservations_by_source
+    assert ledger_b_s3.gap_plan.factory_net_gaps["长绳"] == 3
 
     # 6. 零点击居民/募兵物品图标 + 100% 零命中 9 类付费硬黑名单
     for act in (*bundle.raw_input.clicks, *bundle_b.raw_input.clicks):
@@ -1041,78 +1147,98 @@ async def test_cross_priority_trade_guild_resident_reservations_rescan_filters_a
 
 
 class _InstantCraftProductionStubModule(BaseGameplayModule):
-    """在 PRODUCTION (stage4) 槽位模拟二趟秒产产出的测试夹具模块。"""
+    """在 BOOTSTRAP 注入库存并在 SUPPLY (`island.factory:produce`) 模拟秒产增量的测试夹具模块。"""
 
     descriptor = ModuleDescriptor(
         module_id="island.factory",
         target_card="工厂",
-        stage_slots=(StageSlot.OBSERVATION, StageSlot.PRODUCTION),
         priority=10,
+    )
+    tasks = (
+        TaskDescriptor(
+            task_id="island.factory:collect",
+            display_name="工厂收获与库存基线",
+            role=TaskRole.BOOTSTRAP,
+            default_order=40,
+            finish_scope=FinishScope.CYCLE,
+        ),
+        TaskDescriptor(
+            task_id="island.factory:produce",
+            display_name="工厂秒产补缺桩",
+            role=TaskRole.PRODUCER,
+            supplies_categories=("crafted",),
+            default_tier=PriorityTier.P2,
+            default_order=20,
+            finish_scope=FinishScope.CYCLE,
+            requires_fresh_ledger=True,
+        ),
     )
 
     def __init__(
         self,
         initial_stock: dict[str, int],
         *,
-        instant_crafted_in_stage4: dict[str, int],
+        instant_crafted_in_supply: dict[str, int],
         instant_items: set[str] | None = None,
-        stock_update_mode: str = "both",
     ) -> None:
         self._initial_stock = dict(initial_stock)
-        self._crafted = dict(instant_crafted_in_stage4)
-        self._instant_items = set(instant_items or set(instant_crafted_in_stage4.keys()))
-        self._mode = stock_update_mode
+        self._crafted = dict(instant_crafted_in_supply)
+        self._instant_items = set(instant_items or set(instant_crafted_in_supply.keys()))
+        self._produced_once = False
 
-    async def execute_stage(
-        self, stage: StageSlot, ctx: CycleContext
-    ) -> StageModuleOutcome | None:
-        if stage == StageSlot.OBSERVATION:
+    async def execute_task(
+        self, task_id: str, ctx: CycleContext
+    ) -> TaskExecutionOutcome:
+        if task_id == "island.factory:collect":
             ctx.stock.update(self._initial_stock)
             ctx.predicted_instant_items.update(self._instant_items)
-            return None
-        if stage == StageSlot.PRODUCTION:
+            if ctx.ledger is not None:
+                ctx.ledger.set_inventory_snapshot(
+                    stock=ctx.stock,
+                    effective_instant_items=ctx.predicted_instant_items,
+                )
+                ctx.ledger.mark_fresh()
+            return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
+        if task_id == "island.factory:produce":
+            if self._produced_once:
+                return TaskExecutionOutcome.completed(
+                    finish_scope=FinishScope.CYCLE, made_progress=False
+                )
+            self._produced_once = True
             for item_name, qty in self._crafted.items():
                 if qty <= 0:
                     continue
                 ctx.instant_crafted_totals[item_name] = (
                     ctx.instant_crafted_totals.get(item_name, 0) + qty
                 )
-                if self._mode == "stock_only":
-                    # 模拟阶段 4 仅在总库存 ctx.stock 上累加秒产产出
-                    ctx.stock[item_name] = ctx.stock.get(item_name, 0) + qty
-                elif self._mode == "legacy_free_as_stock":
-                    # 模拟照搬旧流水线将 working_stock=dict(ctx.free_inventory) 加上秒产后赋给 ctx.stock
-                    working = dict(ctx.free_inventory)
-                    working[item_name] = working.get(item_name, 0) + qty
-                    ctx.stock = working
-                else:
-                    ctx.stock[item_name] = ctx.stock.get(item_name, 0) + qty
-                    ctx.free_inventory[item_name] = ctx.free_inventory.get(item_name, 0) + qty
-            return None
-        return None
+                ctx.stock[item_name] = ctx.stock.get(item_name, 0) + qty
+            if ctx.ledger is not None:
+                ctx.ledger.record_stock_delta(self._crafted)
+            return TaskExecutionOutcome.completed(
+                finish_scope=FinishScope.CYCLE, made_progress=True
+            )
+        return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stock_update_mode", ["both", "stock_only", "legacy_free_as_stock"])
-async def test_stage5_backtrack_triggers_once_for_whole_ship_and_guild_and_updates_cards(
+async def test_flat_scheduler_wakeup_triggers_once_for_whole_ship_and_guild_and_updates_cards(
     tmp_path: Path,
-    stock_update_mode: str,
 ) -> None:
-    """Slice 4A: 阶段 4 秒产恰好凑齐贸易泊位 1 整船与联盟募兵整单时，在 BACKTRACK 槽位单次回头交单、落盘台账、更新卡片并生成单条 stage5 聚合事件。"""
+    """Slice 4A: 工厂秒产恰好凑齐贸易泊位 1 整船与联盟募兵整单时，共享账本精准唤醒两个阻塞任务完成发船与交单、落盘台账并更新卡片。"""
     from backend.engine.modules.guild.order import GuildOrderModule
     from backend.engine.modules.island.cargo import IslandCargoModule
 
     store, sink, account_id = _create_account_and_sink(
-        tmp_path, db_name=f"slice4_bt_{stock_update_mode}.db"
+        tmp_path, db_name="slice4_bt_wakeup.db"
     )
     tpl_store = _build_template_store_with_extra_items(
-        tmp_path / stock_update_mode, ("布匹", "鱼肠线", "淡水")
+        tmp_path / "wakeup", ("布匹", "鱼肠线", "淡水")
     )
     f_hud = _make_clean_hud_frame(tpl_store)
 
-    # 阶段 2 帧：
-    # - 贸易港口：泊位 1 前 3 箱已装，第 4 箱缺布匹 (1/3) -> 关闭单箱卡，预留布匹 1
-    # - 联盟募兵：推荐城市 -> 布匹 (0/1? 注意游戏物理库存有 1 个布匹，但已被 trade 预留！所以自由库存不足不提交，预留鱼肠线 2、淡水 2)
+    # Wave 1 帧：
+    # - 贸易港口：泊位 1 前 3 箱已装，第 4 箱缺布匹 (1/3) -> 预留布匹 1 并进入 waiting_resource
+    # - 联盟募兵：推荐城市 -> 布匹 1 已被贸易预留 -> 预留鱼肠线 2、淡水 2 并进入 waiting_resource
     f_port_s2 = _make_trade_port_frame(
         tpl_store,
         berth_crates={1: ["loaded", "loaded", "loaded", "shortage"]},
@@ -1123,9 +1249,9 @@ async def test_stage5_backtrack_triggers_once_for_whole_ship_and_guild_and_updat
         tpl_store, [("布匹", False), ("鱼肠线", False), ("淡水", False)]
     )
 
-    # 阶段 5 回溯帧：
+    # Wave 2 唤醒帧：
     # - 贸易港口：打开港口 -> 点开泊位 1 第 4 箱 (4/3 齐备) -> 点装货 -> 发船并关港口
-    # - 联盟募兵：打开联盟城市 (推荐) -> 进入推荐城 -> 点提交募兵 -> 关闭并退回 HUD
+    # - 联盟募兵：打开联盟城市 (推荐) -> 进入推荐城 -> 点提交募兵 -> 新单缺货停止
     f_port_s5 = _make_trade_port_frame(
         tpl_store,
         berth_crates={1: ["loaded", "loaded", "loaded", "ready"]},
@@ -1138,6 +1264,9 @@ async def test_stage5_backtrack_triggers_once_for_whole_ship_and_guild_and_updat
     f_cities_s5 = _make_alliance_cities_frame(tpl_store, has_recommended_city=True)
     f_guild_s5 = _make_guild_recruit_frame(
         tpl_store, [("布匹", False), ("鱼肠线", False), ("淡水", False)]
+    )
+    f_guild_after_short = _make_guild_recruit_frame(
+        tpl_store, [("布匹", True), ("鱼肠线", True), ("淡水", True)]
     )
 
     bundle = build_offline_platform_ports(
@@ -1152,15 +1281,16 @@ async def test_stage5_backtrack_triggers_once_for_whole_ship_and_guild_and_updat
             ("after_load_s5", f_after_load_s5),
             ("cities_s5", f_cities_s5),
             ("guild_s5", f_guild_s5),
-            ("after_guild_s5", f_guild_s5),
+            ("after_guild_s5", f_guild_after_short),
         ],
         template_store=tpl_store,
         jitter_scale=0.0,
     )
 
-    bundle.ocr.register("port_s2", "trade_berth_1_btn", [OcrLine("全部交货", 0.99)])
-    bundle.ocr.register("port_s2", "trade_berth_2_btn", [OcrLine("返回时间: 01:00:00", 0.99)])
-    bundle.ocr.register("port_s2", "trade_berth_3_btn", [OcrLine("返回时间: 01:00:00", 0.99)])
+    for pid in ("port_s2", "port_s5", "after_load_s5"):
+        bundle.ocr.register(pid, "trade_berth_1_btn", [OcrLine("全部交货", 0.99)])
+        bundle.ocr.register(pid, "trade_berth_2_btn", [OcrLine("返回时间: 01:00:00", 0.99)])
+        bundle.ocr.register(pid, "trade_berth_3_btn", [OcrLine("返回时间: 01:00:00", 0.99)])
     bundle.ocr.register(
         "crate_s2", "trade_crate_detail", [OcrLine("布匹", 0.99), OcrLine("需要: 1/3", 0.99)]
     )
@@ -1172,6 +1302,12 @@ async def test_stage5_backtrack_triggers_once_for_whole_ship_and_guild_and_updat
         "crate_s5", "trade_crate_detail", [OcrLine("布匹", 0.99), OcrLine("需要: 4/3", 0.99)]
     )
     bundle.ocr.register("cities_s5", "guild_recommended_badge", [OcrLine("推荐", 0.99)])
+    bundle.ocr.register("guild_s5", "guild_slot_0", [OcrLine("1/1", 0.99)])
+    bundle.ocr.register("guild_s5", "guild_slot_1", [OcrLine("2/2", 0.99)])
+    bundle.ocr.register("guild_s5", "guild_slot_2", [OcrLine("3/2", 0.99)])
+    bundle.ocr.register("after_guild_s5", "guild_slot_0", [OcrLine("0/1", 0.99)])
+    bundle.ocr.register("after_guild_s5", "guild_slot_1", [OcrLine("0/2", 0.99)])
+    bundle.ocr.register("after_guild_s5", "guild_slot_2", [OcrLine("0/2", 0.99)])
 
     cfg = _clone_default_desired_config()
     cfg["island"]["cargo"] = True
@@ -1189,43 +1325,40 @@ async def test_stage5_backtrack_triggers_once_for_whole_ship_and_guild_and_updat
         [
             _InstantCraftProductionStubModule(
                 {"布匹": 1, "鱼肠线": 2, "淡水": 3},
-                instant_crafted_in_stage4={"布匹": 3},
-                stock_update_mode=stock_update_mode,
+                instant_crafted_in_supply={"布匹": 3},
             ),
             IslandCargoModule(),
             GuildOrderModule(),
         ]
     )
-    projection = project_scheduling_config(cfg, module_registry=registry)
 
-    outcome = await CycleOrchestrator(
+    outcome, _, _ = await _run_flat_guarded_cycle(
         registry=registry,
-        ports=bundle.ports,
+        bundle=bundle,
         safety=SafetyRuntime(
             ports=bundle.ports,
             account_id=account_id,
-            epoch=f"ep-bt-{stock_update_mode}",
+            epoch="ep-bt-wakeup",
             sink=sink,
         ),
         sink=sink,
         account_id=account_id,
-        projection=projection,
+        desired_config=cfg,
         ship_depart_settle_s=0.0,
-    ).run_guarded_cycle(desired_config=cfg)
+    )
 
     assert outcome.status == "completed"
-    ctx_done: CycleContext = outcome.result
-    assert ctx_done.backtrack_triggered is True
-    assert ctx_done.backtrack_results["island.cargo"]["berths_completed"] == (1,)
-    assert ctx_done.backtrack_results["island.cargo"]["crates_loaded"] == 1
-    assert ctx_done.backtrack_results["guild.order"]["guild_submitted"] is True
+    ctx_done, steps_done = outcome.result
+    # 验证秒产唤醒后贸易泊位 1 与联盟募兵均二次执行并提交成功
+    assert ctx_done.executed_tasks.count("island.cargo:berth_1") == 2
+    assert ctx_done.executed_tasks.count("guild.order:recruit") == 2
 
-    # 验证每日台账同时记入回溯装船与募兵提交
+    # 验证每日台账同时记入装船与募兵提交
     ledger = store.get_real_engine_daily_ledger(account_id, now_ms=bundle.clock.now_ms())
     assert ledger["cargoLoadsCompleted"] == 1
     assert ledger["guildOrdersCompleted"] == 1
 
-    # 验证卡片与 stage5 单条聚合事件
+    # 验证卡片与任务事件
     assembler = CardAssembler(registry, engine_type="wechat_vision")
     cards = assembler.assemble_cards(ctx_done)
     cargo_card = cards["贸易港口"]
@@ -1240,21 +1373,20 @@ async def test_stage5_backtrack_triggers_once_for_whole_ship_and_guild_and_updat
     assert guild_card["layout"]["overview"]["sections"][0]["count"] == 1
     assert "本轮已向联盟推荐城市提交募兵" in guild_card["layout"]["overview"]["sections"][0]["status"]
 
-    s5_ev = assembler.build_stage_event(StageSlot.BACKTRACK, ctx_done)
-    assert s5_ev is not None
-    assert s5_ev["module"] == "贸易港口"
-    assert s5_ev["title"] == "阶段 5 轻量回头交单完成"
-    assert "回头发船装货 1 箱" in s5_ev["desc"]
-    assert "回头提交联盟募兵 1 次" in s5_ev["desc"]
+    ev_descs = " | ".join(
+        str(st.emitted_event.get("desc", "")) for st in steps_done if st.emitted_event is not None
+    )
+    assert "贸易装船 1 箱" in ev_descs
+    assert "联盟募兵" in ev_descs
 
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
 
 @pytest.mark.asyncio
-async def test_stage5_backtrack_skips_with_zero_clicks_when_whole_order_incomplete_without_polluting_card_latest(
+async def test_flat_scheduler_does_not_wake_when_whole_order_incomplete_without_polluting_card_latest(
     tmp_path: Path,
 ) -> None:
-    """Slice 4B: 阶段 4 秒产仅补齐部分缺箱/槽位（整船与整单仍缺长耗时海藻酒）时，阶段 5 严格零点击不回头，且绝不污染阶段 2 卡片 latest 为跳过状态。"""
+    """Slice 4B: 工厂秒产仅补齐部分缺箱/槽位（整船与整单仍缺长耗时海藻酒）时，两个任务保持 waiting_resource 严格零新增点击不回头，且绝不污染卡片 latest。"""
     from backend.engine.modules.guild.order import GuildOrderModule
     from backend.engine.modules.island.cargo import IslandCargoModule
 
@@ -1315,35 +1447,33 @@ async def test_stage5_backtrack_skips_with_zero_clicks_when_whole_order_incomple
         [
             _InstantCraftProductionStubModule(
                 {"布匹": 0, "海藻酒": 0, "淡水": 2},
-                instant_crafted_in_stage4={"布匹": 4},
+                instant_crafted_in_supply={"布匹": 4},
             ),
             IslandCargoModule(),
             GuildOrderModule(),
         ]
     )
-    projection = project_scheduling_config(cfg, module_registry=registry)
 
-    outcome = await CycleOrchestrator(
+    outcome, sched_skip, _ = await _run_flat_guarded_cycle(
         registry=registry,
-        ports=bundle.ports,
+        bundle=bundle,
         safety=SafetyRuntime(
             ports=bundle.ports, account_id=account_id, epoch="ep-bt-skip", sink=sink
         ),
         sink=sink,
         account_id=account_id,
-        projection=projection,
-    ).run_guarded_cycle(desired_config=cfg)
+        desired_config=cfg,
+    )
 
     assert outcome.status == "completed"
-    ctx_done: CycleContext = outcome.result
-    assert ctx_done.backtrack_triggered is False
-
-    # 阶段 5 严禁产生任何点击
-    stage5_clicks = [c for c in bundle.raw_input.clicks if "stage5:" in c.label]
-    assert stage5_clicks == []
+    ctx_done, _ = outcome.result
+    # 两个任务仅在 Wave 1 各执行一次，秒产后整船/整单仍缺海藻酒 -> 严格保持 waiting_resource 零二次唤醒
+    assert ctx_done.executed_tasks.count("island.cargo:berth_1") == 1
+    assert ctx_done.executed_tasks.count("guild.order:recruit") == 1
+    assert sched_skip.get_task_view("island.cargo:berth_1", now_ms=bundle.clock.now_ms()).reason == "waiting_resource"
+    assert sched_skip.get_task_view("guild.order:recruit", now_ms=bundle.clock.now_ms()).reason == "waiting_resource"
 
     assembler = CardAssembler(registry, engine_type="wechat_vision")
-    assert assembler.build_stage_event(StageSlot.BACKTRACK, ctx_done) is None
     cards = assembler.assemble_cards(ctx_done)
     assert "本轮已跳过" not in cards["贸易港口"]["latest"]["title"]
     assert "本轮已跳过" not in cards["联盟"]["latest"]["title"]
@@ -1440,6 +1570,12 @@ async def test_real_execution_engine_with_three_fulfillment_modules_e2e_snapshot
     f_guild_s5 = _make_guild_recruit_frame(
         tpl_store, [("布匹", False), ("鱼肠线", False), ("淡水", False)]
     )
+    f_guild_s5_after = _make_guild_recruit_frame(
+        tpl_store, [("布匹", True), ("鱼肠线", True), ("淡水", True)]
+    )
+    f_port_s5_loaded = _make_trade_port_frame(
+        tpl_store, berth_crates={1: ["loaded", "loaded", "loaded", "loaded"]}
+    )
 
     # 开启真实截断高斯抖动 jitter_scale=1.0，验证拟人化抖动下亦 100% 零命中 9 类付费硬黑名单
     bundle = build_offline_platform_ports(
@@ -1456,10 +1592,10 @@ async def test_real_execution_engine_with_three_fulfillment_modules_e2e_snapshot
             ("res_s3", f_res_empty),
             ("port_s5", f_port_s5),
             ("crate_s5", f_crate_s5),
-            ("after_port_s5", f_port_s5),
+            ("after_port_s5", f_port_s5_loaded),
             ("cities_s5", f_cities_s5),
             ("guild_s5", f_guild_s5),
-            ("after_guild_s5", f_guild_s5),
+            ("after_guild_s5", f_guild_s5_after),
             ("hud_tail", f_hud),
         ],
         template_store=tpl_store,
@@ -1467,9 +1603,10 @@ async def test_real_execution_engine_with_three_fulfillment_modules_e2e_snapshot
         start_wall_ms=1_766_000_000_000,
         repeat_last=True,
     )
-    bundle.ocr.register("port_s2", "trade_berth_1_btn", [OcrLine("全部交货", 0.99)])
-    bundle.ocr.register("port_s2", "trade_berth_2_btn", [OcrLine("返回时间: 01:00:00", 0.99)])
-    bundle.ocr.register("port_s2", "trade_berth_3_btn", [OcrLine("返回时间: 01:00:00", 0.99)])
+    for pid in ("port_s2", "port_s5", "after_port_s5"):
+        bundle.ocr.register(pid, "trade_berth_1_btn", [OcrLine("全部交货", 0.99)])
+        bundle.ocr.register(pid, "trade_berth_2_btn", [OcrLine("返回时间: 01:00:00", 0.99)])
+        bundle.ocr.register(pid, "trade_berth_3_btn", [OcrLine("返回时间: 01:00:00", 0.99)])
     bundle.ocr.register(
         "crate_s2", "trade_crate_detail", [OcrLine("布匹", 0.99), OcrLine("需要: 1/3", 0.99)]
     )
@@ -1489,12 +1626,18 @@ async def test_real_execution_engine_with_three_fulfillment_modules_e2e_snapshot
         "crate_s5", "trade_crate_detail", [OcrLine("布匹", 0.99), OcrLine("需要: 4/3", 0.99)]
     )
     bundle.ocr.register("cities_s5", "guild_recommended_badge", [OcrLine("推荐", 0.99)])
+    bundle.ocr.register("guild_s5", "guild_slot_0", [OcrLine("1/1", 0.99)])
+    bundle.ocr.register("guild_s5", "guild_slot_1", [OcrLine("2/2", 0.99)])
+    bundle.ocr.register("guild_s5", "guild_slot_2", [OcrLine("3/2", 0.99)])
+    bundle.ocr.register("after_guild_s5", "guild_slot_0", [OcrLine("0/1", 0.99)])
+    bundle.ocr.register("after_guild_s5", "guild_slot_1", [OcrLine("0/2", 0.99)])
+    bundle.ocr.register("after_guild_s5", "guild_slot_2", [OcrLine("0/2", 0.99)])
 
     registry = ModuleRegistry(
         [
             _InstantCraftProductionStubModule(
                 {"布匹": 1, "鱼肠线": 2, "淡水": 3, "小麦种子": 5, "酒精": 0},
-                instant_crafted_in_stage4={"布匹": 3},
+                instant_crafted_in_supply={"布匹": 3},
             ),
             IslandCargoModule(),
             GuildOrderModule(),
@@ -1579,12 +1722,9 @@ async def test_real_execution_engine_with_three_fulfillment_modules_e2e_snapshot
             hist = (await client.get(f"/api/game-accounts/evt-history?id={aid}&limit=50")).json()[
                 "data"
             ]["events"]
-            s2_evts = [e for e in hist if (e.get("meta") or {}).get("stage") == "stage2"]
-            s5_evts = [e for e in hist if (e.get("meta") or {}).get("stage") == "stage5"]
-            assert len(s2_evts) == 1
-            assert "居民订单交付 1 单" in s2_evts[0]["desc"]
-            assert len(s5_evts) == 1
-            assert "回头发船装货 1 箱" in s5_evts[0]["desc"]
-            assert "回头提交联盟募兵 1 次" in s5_evts[0]["desc"]
+            hist_descs = " | ".join(str(e.get("desc", "")) for e in hist)
+            assert "居民订单交付 1 单" in hist_descs
+            assert "贸易装船 1 箱" in hist_descs
+            assert "联盟募兵" in hist_descs
 
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)

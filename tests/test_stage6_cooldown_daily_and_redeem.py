@@ -12,9 +12,9 @@ import pytest
 
 from backend.engine.core import (
     CycleContext,
-    CycleOrchestrator,
     ModuleRegistry,
-    StageSlot,
+    SharedResourceLedger,
+    TaskScheduler,
 )
 from backend.engine.mock_engine import format_shanghai_day
 from backend.engine.modules.battle.trial import BattleTrialModule
@@ -117,14 +117,16 @@ async def _run_modular_stage6(
         ]
     )
     projection = project_scheduling_config(desired_config, module_registry=registry)
-    orch = CycleOrchestrator(
+    ledger = SharedResourceLedger(
         registry=registry,
-        ports=bundle.ports,
-        safety=safety,
-        sink=sink,
-        account_id=account_id,
         projection=projection,
-        floater_scan_frames=floater_scan_frames,
+        desired_config=desired_config,
+        degradation=safety.degradation,
+    )
+    scheduler = TaskScheduler(
+        registry=registry,
+        ledger=ledger,
+        clock_fn=bundle.ports.clock.now_ms,
     )
     ctx = CycleContext(
         account_id=account_id,
@@ -140,8 +142,10 @@ async def _run_modular_stage6(
         material_statuses_sampled=True,
         registered_module_ids=frozenset(registry.module_ids),
     )
+    ctx.ledger = ledger
     await ctx.hydrate_persisted_state()
-    await orch.run_stage_slot(StageSlot.PERIPHERAL, ctx)
+    await scheduler.hydrate(ctx)
+    await scheduler.drain_until_quiescent(ctx)
     return ctx
 
 
@@ -176,7 +180,7 @@ async def test_stage6_floaters_6fps_stream_15min_cooldown_and_full_warehouse_ski
     }
     safety = SafetyRuntime(ports=bundle.ports, account_id=acc_id, epoch="ep-s6-flt", sink=sink)
 
-    # 1. 满仓时（all_raw_full=True）且 floaterCollectWhenFull=False -> 直接跳过、不开流、零点击
+    # 1. 满仓时（all_raw_full=True）且 floaterCollectWhenFull=False -> 资格评估 finished_cycle，不开流、零点击
     ctx_full = await _run_modular_stage6(
         bundle=bundle,
         safety=safety,
@@ -186,9 +190,7 @@ async def test_stage6_floaters_6fps_stream_15min_cooldown_and_full_warehouse_ski
         all_raw_full=True,
         floater_scan_frames=3,
     )
-    assert ctx_full.floater_result is not None
-    assert ctx_full.floater_result.scanned is False
-    assert ctx_full.floater_result.skipped_reason == "warehouse_full"
+    assert "island.floater:scan" not in ctx_full.executed_tasks
     assert bundle.window.stream_start_count == 0
 
     # 2. 未满仓首次运行 -> 开启 6 FPS SCStream，检测到安全带漂浮物并点击，退出时关闭流并落盘 15 分钟冷却
@@ -225,9 +227,7 @@ async def test_stage6_floaters_6fps_stream_15min_cooldown_and_full_warehouse_ski
         all_raw_full=False,
         floater_scan_frames=3,
     )
-    assert ctx_cd.floater_result is not None
-    assert ctx_cd.floater_result.scanned is False
-    assert ctx_cd.floater_result.skipped_reason == "cooldown_active"
+    assert "island.floater:scan" not in ctx_cd.executed_tasks
     assert bundle.window.stream_start_count == 1
 
     # 4. 再推进 6 分钟（总计 16 分钟 >= 15 分钟）-> 冷却到期重新开流扫描
@@ -348,12 +348,12 @@ async def test_stage6_idle_chest_facility_bubbles_5h_cooldown_free_trials_zero_d
     assert by_trial["forge"].sweeps_done == 0 and by_trial["forge"].diamond_trap_detected is True
     assert by_trial["petExp"].sweeps_done == 0 and by_trial["petExp"].exhausted is True
 
+    assert "welfare.daily:evening_tasks" not in c1.executed_tasks
     assert w1.evening_tasks.claimed is False
-    assert w1.evening_tasks.skipped_reason == "before_evening_window"
 
     # Round 2 @ 21:05（推进 35 分钟）：
-    # - 挂机宝箱 & 双设施气泡仍在 5h±20% 冷却期内 -> 跳过
-    # - 三本试炼同日已耗尽 -> 直接读台账跳过（零扫荡点击）
+    # - 挂机宝箱 & 双设施气泡仍在 5h±20% 冷却期内 -> waiting_schedule 不执行
+    # - 三本试炼同日已耗尽 -> finished(daily) 不执行（零扫荡点击）
     # - 晚间日常/成长任务到达 21:00 -> 触发单次集中领取并落盘
     bundle.clock.advance(35 * 60.0)
     c2 = await _run_modular_stage6(
@@ -364,20 +364,16 @@ async def test_stage6_idle_chest_facility_bubbles_5h_cooldown_free_trials_zero_d
         desired_config=desired_config,
     )
     w2 = c2.get_module_output("welfare.daily")
-    t2 = c2.get_module_output("battle.trial")
-    assert w2.idle_chest.claimed is False and w2.idle_chest.skipped_reason == "cooldown_active"
-    assert (
-        c2.facility_bubbles is not None
-        and c2.facility_bubbles.claimed is False
-        and c2.facility_bubbles.skipped_reason == "cooldown_active"
-    )
-    assert t2.total_sweeps_done == 0 and t2.skipped_reason == "all_trials_exhausted_today"
+    assert "welfare.daily:idle_chest" not in c2.executed_tasks
+    assert "island.building:facility_bubbles" not in c2.executed_tasks
+    assert "battle.trial:sweep" not in c2.executed_tasks
+    assert "welfare.daily:evening_tasks" in c2.executed_tasks
     assert w2.evening_tasks.claimed is True
     assert w2.evening_tasks.daily_tasks_claimed == 1
     assert w2.evening_tasks.activity_chests_claimed == 1
     assert w2.evening_tasks.growth_tasks_claimed == 1
 
-    # Round 3 @ 21:00 同日复跑 -> 晚间任务同日不重复触发
+    # Round 3 @ 22:00 同日复跑 -> 晚间任务同日 finished(daily) 不重复触发
     bundle.clock.advance(55 * 60.0)
     c3 = await _run_modular_stage6(
         bundle=bundle,
@@ -386,11 +382,9 @@ async def test_stage6_idle_chest_facility_bubbles_5h_cooldown_free_trials_zero_d
         account_id=acc_id,
         desired_config=desired_config,
     )
-    w3 = c3.get_module_output("welfare.daily")
-    assert w3.evening_tasks.claimed is False
-    assert w3.evening_tasks.skipped_reason == "already_claimed_today"
+    assert "welfare.daily:evening_tasks" not in c3.executed_tasks
 
-    # Round 4 跨日重置 @ 2025-12-14 02:30（推进 6.5 小时，跨过 Asia/Shanghai 00:00 且超过 6h 冷却上限）
+    # Round 4 跨日重置 @ 2025-12-14 04:30（推进 6.5 小时，跨过 Asia/Shanghai 00:00 且超过 6h 冷却上限）
     bundle.clock.advance(6.5 * 3600.0)
     trial_sweeps_seen["heroExp"] = 0
     c4 = await _run_modular_stage6(
@@ -406,8 +400,8 @@ async def test_stage6_idle_chest_facility_bubbles_5h_cooldown_free_trials_zero_d
     assert w4.idle_chest.claimed is True
     assert c4.facility_bubbles is not None and c4.facility_bubbles.claimed is True
     assert t4.total_sweeps_done == 1  # 新自然日试炼台账自动重置
+    assert "welfare.daily:evening_tasks" not in c4.executed_tasks
     assert w4.evening_tasks.claimed is False
-    assert w4.evening_tasks.skipped_reason == "before_evening_window"
 
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 

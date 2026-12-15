@@ -163,13 +163,17 @@ def test_hud_gate_p1b_dismisses_settlement_overlay_when_art_font_misread(
 async def test_scheduler_config_gather_poll_and_dwell_defaults_and_passthrough(
     tmp_path,
 ) -> None:
-    """RealSchedulerConfig 默认 60s 轮询 / 300s 驻留，并经 RealExecutionEngine -> CycleOrchestrator 透传至 CycleContext。"""
+    """RealSchedulerConfig 默认 60s 轮询 / 300s 驻留，并经 RealExecutionEngine -> TaskScheduler 透传至 CycleContext。"""
     from backend.engine.core import (
         BaseGameplayModule,
         CycleContext,
+        FinishScope,
         ModuleDescriptor,
         ModuleRegistry,
-        StageSlot,
+        PriorityTier,
+        TaskDescriptor,
+        TaskExecutionOutcome,
+        TaskRole,
     )
     from backend.engine.protocol import EngineSink
     from backend.engine.real_engine import RealExecutionEngine, RealSchedulerConfig
@@ -187,13 +191,23 @@ async def test_scheduler_config_gather_poll_and_dwell_defaults_and_passthrough(
             capability_id="island.gather",
             domain="island",
             target_card="资源",
-            stage_slots=(StageSlot.GATHER,),
             priority=10,
         )
+        tasks = (
+            TaskDescriptor(
+                task_id="island.gather.salvage:collect",
+                display_name="拾荒主动补采",
+                role=TaskRole.STANDALONE,
+                default_tier=PriorityTier.P3,
+                default_order=10,
+                finish_scope=FinishScope.CYCLE,
+            ),
+        )
 
-        async def run(self, ctx: CycleContext):
+        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
+            _ = task_id
             observed.append((ctx.gather_poll_interval_s, ctx.gather_max_dwell_s))
-            return None
+            return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
 
     store_db = StateStore(tmp_path / "sched_cfg.db")
     acc = store_db.create_account(
@@ -898,10 +912,15 @@ async def test_subscene_fault_isolation_degradation_vs_full_shortcut_vs_circuit_
     from backend.engine.core import (
         BaseGameplayModule,
         CycleContext,
-        CycleOrchestrator,
+        FinishScope,
         ModuleDescriptor,
         ModuleRegistry,
-        StageSlot,
+        PriorityTier,
+        SharedResourceLedger,
+        TaskDescriptor,
+        TaskExecutionOutcome,
+        TaskRole,
+        TaskScheduler,
     )
     from backend.engine.modules.island.gather.subscene import (
         FISHING_NAV_SPEC,
@@ -934,7 +953,34 @@ async def test_subscene_fault_isolation_degradation_vs_full_shortcut_vs_circuit_
     f_blank = _make_blank_frame((52, 48, 72))
     f_static = _make_subscene_frame_with_gear(tpl_store, gear_value=50)
 
-    # --- 用例 1：导航中途丢失锚点但成功退回干净 HUD -> 单模块局部降级，同轮后续模块正常执行 ---
+    async def _run_guarded_scheduler(reg: ModuleRegistry, bundle_obj, safety_obj):
+        proj = project_scheduling_config({}, module_registry=reg)
+        ledger = SharedResourceLedger(
+            registry=reg, projection=proj, desired_config={}, degradation=safety_obj.degradation
+        )
+        sched = TaskScheduler(registry=reg, ledger=ledger)
+        ctx = CycleContext.for_snapshot(
+            account_id=account_id,
+            epoch=safety_obj.epoch,
+            desired_config={},
+            projection=proj,
+            sink=sink,
+            ports=bundle_obj.ports,
+            safety=safety_obj,
+            degradation=safety_obj.degradation,
+            registered_module_ids=reg.module_ids,
+        )
+        ctx.ledger = ledger
+        ctx.post_click_settle_s = 0.0
+
+        async def _round(_attempt: int) -> CycleContext:
+            await sched.hydrate(ctx)
+            await sched.drain_until_quiescent(ctx)
+            return ctx
+
+        return await safety_obj.run_guarded_cycle(_round, desired_config={})
+
+    # --- 用例 1：导航中途丢失锚点但成功退回干净 HUD -> 单任务局部降级，同轮后续模块正常执行 ---
     peer_ran = {"called": False}
 
     class _DegradingSalvageMod(BaseGameplayModule):
@@ -943,11 +989,21 @@ async def test_subscene_fault_isolation_degradation_vs_full_shortcut_vs_circuit_
             capability_id="island.gather",
             domain="island",
             target_card="资源",
-            stage_slots=(StageSlot.GATHER,),
             priority=10,
         )
+        tasks = (
+            TaskDescriptor(
+                task_id="island.gather.salvage:collect",
+                display_name="拾荒主动补采",
+                role=TaskRole.STANDALONE,
+                default_tier=PriorityTier.P3,
+                default_order=10,
+                finish_scope=FinishScope.CYCLE,
+            ),
+        )
 
-        async def run(self, ctx: CycleContext):
+        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
+            _ = task_id
             await run_gather_subscene(
                 ctx,
                 SALVAGE_NAV_SPEC,
@@ -955,7 +1011,7 @@ async def test_subscene_fault_isolation_degradation_vs_full_shortcut_vs_circuit_
                 poll_evaluator=lambda _c, _f, _n: GatherPollDecision(should_stop=True, stop_reason="full"),
                 exit_settle_s=0.0,
             )
-            return None
+            return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
 
     class _HealthyPeerMod(BaseGameplayModule):
         descriptor = ModuleDescriptor(
@@ -963,40 +1019,40 @@ async def test_subscene_fault_isolation_degradation_vs_full_shortcut_vs_circuit_
             capability_id="island.gather",
             domain="island",
             target_card="资源",
-            stage_slots=(StageSlot.GATHER,),
             priority=20,
         )
+        tasks = (
+            TaskDescriptor(
+                task_id="island.gather.fishing:collect",
+                display_name="钓鱼主动补采",
+                role=TaskRole.STANDALONE,
+                default_tier=PriorityTier.P3,
+                default_order=20,
+                finish_scope=FinishScope.CYCLE,
+            ),
+        )
 
-        async def run(self, ctx: CycleContext):
+        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
+            _ = (task_id, ctx)
             peer_ran["called"] = True
-            return None
+            return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
 
     bundle1 = build_offline_platform_ports(
         frames=[
             ("hud_gate_start", f_hud),
-            ("missing_storage_title", f_blank),  # Step 1 未见「资源储量」
-            ("recovered_clean_hud", f_hud),      # 回退门禁通过干净 HUD
+            ("missing_storage_title", f_blank),
+            ("recovered_clean_hud", f_hud),
         ],
         template_store=tpl_store,
         jitter_scale=0.0,
         repeat_last=True,
     )
     reg1 = ModuleRegistry([_DegradingSalvageMod(), _HealthyPeerMod()])
-    proj1 = project_scheduling_config({}, module_registry=reg1)
     safety1 = SafetyRuntime(ports=bundle1.ports, account_id=account_id, epoch="ep-deg-1", sink=sink)
-    orch1 = CycleOrchestrator(
-        registry=reg1,
-        ports=bundle1.ports,
-        safety=safety1,
-        sink=sink,
-        account_id=account_id,
-        projection=proj1,
-        post_click_settle_s=0.0,
-    )
-    out1 = await orch1.run_guarded_cycle(desired_config={})
+    out1 = await _run_guarded_scheduler(reg1, bundle1, safety1)
     assert out1.status == "completed"
-    assert safety1.degradation.is_module_degraded("island.gather.salvage") is True
-    assert safety1.degradation.is_module_degraded("island.gather.fishing") is False
+    assert safety1.degradation.is_task_degraded("island.gather.salvage:collect") is True
+    assert safety1.degradation.is_task_degraded("island.gather.fishing:collect") is False
     assert peer_ran["called"] is True
 
     # --- 用例 2：单次点击自动复测仍 MAD<3.0，但命中 post_retry_full_check（如钓鱼常驻甩杆）-> 正常满仓不降级 ---
@@ -1006,11 +1062,21 @@ async def test_subscene_fault_isolation_degradation_vs_full_shortcut_vs_circuit_
             capability_id="island.gather",
             domain="island",
             target_card="资源",
-            stage_slots=(StageSlot.GATHER,),
             priority=20,
         )
+        tasks = (
+            TaskDescriptor(
+                task_id="island.gather.fishing:collect",
+                display_name="钓鱼主动补采",
+                role=TaskRole.STANDALONE,
+                default_tier=PriorityTier.P3,
+                default_order=20,
+                finish_scope=FinishScope.CYCLE,
+            ),
+        )
 
-        async def run(self, ctx: CycleContext):
+        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
+            _ = task_id
             res = await run_gather_subscene(
                 ctx,
                 FISHING_NAV_SPEC,
@@ -1020,7 +1086,7 @@ async def test_subscene_fault_isolation_degradation_vs_full_shortcut_vs_circuit_
                 exit_settle_s=0.0,
             )
             ctx.set_module_output("fish_res", res)
-            return None
+            return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
 
     bundle2 = build_offline_platform_ports(
         frames=[
@@ -1042,36 +1108,36 @@ async def test_subscene_fault_isolation_degradation_vs_full_shortcut_vs_circuit_
     bundle2.ocr.register("storage", "resource_storage_title", [OcrLine("资源储量", 0.99)])
     bundle2.ocr.register("go_get", "go_get_modal_title", [OcrLine("获取途径", 0.99)])
     reg2 = ModuleRegistry([_FishingInstantFullMod()])
-    proj2 = project_scheduling_config({}, module_registry=reg2)
     safety2 = SafetyRuntime(ports=bundle2.ports, account_id=account_id, epoch="ep-fish-full", sink=sink)
-    orch2 = CycleOrchestrator(
-        registry=reg2,
-        ports=bundle2.ports,
-        safety=safety2,
-        sink=sink,
-        account_id=account_id,
-        projection=proj2,
-        post_click_settle_s=0.0,
-    )
-    out2 = await orch2.run_guarded_cycle(desired_config={})
+    out2 = await _run_guarded_scheduler(reg2, bundle2, safety2)
     assert out2.status == "completed"
-    assert safety2.degradation.is_module_degraded("island.gather.fishing") is False
+    assert safety2.degradation.is_task_degraded("island.gather.fishing:collect") is False
     fish_res = out2.result.get_module_output("fish_res")
     assert fish_res.run.stop_reason == "full"
     assert fish_res.run.polls_executed == 0
 
-    # --- 用例 3：无内置自动（复测 MAD<3.0 且无满仓信号），退回干净 HUD -> 仅单模块局部降级 ---
+    # --- 用例 3：无内置自动（复测 MAD<3.0 且无满仓信号），退回干净 HUD -> 仅单任务局部降级 ---
     class _NoAutoUnlockMod(BaseGameplayModule):
         descriptor = ModuleDescriptor(
             module_id="island.gather.salvage",
             capability_id="island.gather",
             domain="island",
             target_card="资源",
-            stage_slots=(StageSlot.GATHER,),
             priority=10,
         )
+        tasks = (
+            TaskDescriptor(
+                task_id="island.gather.salvage:collect",
+                display_name="拾荒主动补采",
+                role=TaskRole.STANDALONE,
+                default_tier=PriorityTier.P3,
+                default_order=10,
+                finish_scope=FinishScope.CYCLE,
+            ),
+        )
 
-        async def run(self, ctx: CycleContext):
+        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
+            _ = task_id
             await run_gather_subscene(
                 ctx,
                 SALVAGE_NAV_SPEC,
@@ -1079,7 +1145,7 @@ async def test_subscene_fault_isolation_degradation_vs_full_shortcut_vs_circuit_
                 poll_evaluator=lambda _c, _f, _n: GatherPollDecision(should_stop=False),
                 exit_settle_s=0.0,
             )
-            return None
+            return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
 
     bundle3 = build_offline_platform_ports(
         frames=[
@@ -1101,28 +1167,18 @@ async def test_subscene_fault_isolation_degradation_vs_full_shortcut_vs_circuit_
     bundle3.ocr.register("storage", "resource_storage_title", [OcrLine("资源储量", 0.99)])
     bundle3.ocr.register("go_get", "go_get_modal_title", [OcrLine("获取途径", 0.99)])
     reg3 = ModuleRegistry([_NoAutoUnlockMod()])
-    proj3 = project_scheduling_config({}, module_registry=reg3)
     safety3 = SafetyRuntime(ports=bundle3.ports, account_id=account_id, epoch="ep-no-auto", sink=sink)
-    orch3 = CycleOrchestrator(
-        registry=reg3,
-        ports=bundle3.ports,
-        safety=safety3,
-        sink=sink,
-        account_id=account_id,
-        projection=proj3,
-        post_click_settle_s=0.0,
-    )
-    out3 = await orch3.run_guarded_cycle(desired_config={})
+    out3 = await _run_guarded_scheduler(reg3, bundle3, safety3)
     assert out3.status == "completed"
-    assert safety3.degradation.is_module_degraded("island.gather.salvage") is True
+    assert safety3.degradation.is_task_degraded("island.gather.salvage:collect") is True
 
     # --- 用例 4：无法退回干净 HUD（遇到未知模态框）-> 原样穿透 CircuitBreakerTrippedError 全局安全熔断 ---
     bundle4 = build_offline_platform_ports(
         frames=[
             ("hud_start", f_hud),
-            ("missing_storage", f_blank),       # Step 1 导航丢失
-            ("unknown_blocking_1", f_blank),    # 门禁初检未知遮挡
-            ("unknown_blocking_2", f_blank),    # 门禁防抖复检仍未知遮挡 -> 全局安全熔断
+            ("missing_storage", f_blank),
+            ("unknown_blocking_1", f_blank),
+            ("unknown_blocking_2", f_blank),
         ],
         template_store=tpl_store,
         jitter_scale=0.0,
@@ -1131,19 +1187,10 @@ async def test_subscene_fault_isolation_degradation_vs_full_shortcut_vs_circuit_
     reg4 = ModuleRegistry([_DegradingSalvageMod()])
     proj4 = project_scheduling_config({}, module_registry=reg4)
     safety4 = SafetyRuntime(ports=bundle4.ports, account_id=account_id, epoch="ep-cb-1", sink=sink)
-    orch4 = CycleOrchestrator(
-        registry=reg4,
-        ports=bundle4.ports,
-        safety=safety4,
-        sink=sink,
-        account_id=account_id,
-        projection=proj4,
-        post_click_settle_s=0.0,
-    )
-    out4 = await orch4.run_guarded_cycle(desired_config={})
+    out4 = await _run_guarded_scheduler(reg4, bundle4, safety4)
     assert out4.status == "circuit_breaker"
     assert out4.breaker is not None
-    # 直接验证单步 run_stage_slot 原样穿透 CircuitBreakerTrippedError
+    # 直接验证单步 TaskScheduler.drain_until_quiescent 原样穿透 CircuitBreakerTrippedError
     bundle5 = build_offline_platform_ports(
         frames=[
             ("missing_storage", f_blank),
@@ -1155,15 +1202,10 @@ async def test_subscene_fault_isolation_degradation_vs_full_shortcut_vs_circuit_
         repeat_last=True,
     )
     safety5 = SafetyRuntime(ports=bundle5.ports, account_id=account_id, epoch="ep-cb-2", sink=sink)
-    orch5 = CycleOrchestrator(
-        registry=reg4,
-        ports=bundle5.ports,
-        safety=safety5,
-        sink=sink,
-        account_id=account_id,
-        projection=proj4,
-        post_click_settle_s=0.0,
+    ledger5 = SharedResourceLedger(
+        registry=reg4, projection=proj4, desired_config={}, degradation=safety5.degradation
     )
+    sched5 = TaskScheduler(registry=reg4, ledger=ledger5)
     ctx5 = CycleContext(
         account_id=account_id,
         epoch=safety5.epoch,
@@ -1175,8 +1217,10 @@ async def test_subscene_fault_isolation_degradation_vs_full_shortcut_vs_circuit_
         safety=safety5,
         post_click_settle_s=0.0,
     )
+    ctx5.ledger = ledger5
+    await sched5.hydrate(ctx5)
     with pytest.raises(CircuitBreakerTrippedError):
-        await orch5.run_stage_slot(StageSlot.GATHER, ctx5)
+        await sched5.drain_until_quiescent(ctx5)
 
     # --- 用例 5：第 0 秒满仓短路秒退（零齿轮采样、零自动点击、零 60s 轮询）与退出门禁失败穿透熔断 ---
     bundle6 = build_offline_platform_ports(
@@ -1250,11 +1294,13 @@ def test_active_gather_three_modules_share_unified_contract_and_defaults(tmp_pat
     sink = EngineSink(store_db)
     mods = [IslandSalvageModule(), IslandFishingModule(), IslandDivingModule()]
 
-    # 1. 三模块默认 exit_settle_s 一致，且共享统一 execute_stage 入口
+    # 1. 三模块默认 exit_settle_s 一致，且共享统一 execute_task 入口
     assert len({m.exit_settle_s for m in mods}) == 1
     assert mods[0].exit_settle_s == pytest.approx(0.5)
 
     # 2. 关闭开关时三模块均返回统一英文跳过码 switch_disabled，且 build_card 输出一致的 kvList 键集
+    from backend.engine.core import TaskEligibilityStatus
+
     reg = ModuleRegistry(mods)
     cfg = {"gather": {"salvage": False, "fishing": False, "diving": False}}
     ctx = CycleContext(
@@ -1266,10 +1312,11 @@ def test_active_gather_three_modules_share_unified_contract_and_defaults(tmp_pat
         sink=sink,
     )
     for mod, scene in zip(mods, ("拾荒", "钓鱼", "潜水")):
-        ok, reason = mod.should_run(ctx)
-        assert ok is False
-        assert reason == "switch_disabled"
-        ctx.skipped_modules[mod.descriptor.module_id] = reason
+        tid = mod.task_descriptors()[0].task_id
+        elig = mod.evaluate_task_eligibility(tid, ctx)
+        assert elig.status is TaskEligibilityStatus.DISABLED
+        assert elig.reason == "switch_disabled"
+        ctx.skipped_modules[mod.descriptor.module_id] = elig.reason
         card = mod.build_card(ctx)
         assert card is not None
         kv_labels = [k["label"] for k in card.kv_list]

@@ -8,10 +8,6 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Mapping
 
-from backend.engine.core.contracts import (
-    StageEventContribution,
-    StageSlot,
-)
 from backend.engine.mock_engine import format_shanghai_day
 from backend.engine.pipeline_types import (
     BasicMaterialStatus,
@@ -189,14 +185,11 @@ class CycleContext:
     facility_bubbles: FacilityBubbleResult | None = None
     registered_module_ids: frozenset[str] = field(default_factory=frozenset)
 
-    # 通用模块执行记录、跳过原因、阶段事件与会话级唤醒信息
+    # 通用模块执行记录、跳过原因与会话级唤醒信息
     module_outputs: dict[str, Any] = field(default_factory=dict)
     skipped_modules: dict[str, str] = field(default_factory=dict)
-    skipped_modules_by_stage: dict[tuple[StageSlot, str], str] = field(default_factory=dict)
     executed_modules: list[str] = field(default_factory=list)
-    executed_stage_modules: list[tuple[StageSlot, str]] = field(default_factory=list)
-    stage_events: dict[StageSlot, list[StageEventContribution]] = field(default_factory=dict)
-    explicit_busy_work: bool = False
+    executed_tasks: list[str] = field(default_factory=list)
     completed_cycles: int = 0
     last_cooldown_tier: str = ""
     next_wake_min_at: int | None = None
@@ -690,7 +683,7 @@ class CycleContext:
         return final_plan
 
     # ------------------------------------------------------------------
-    # Module Execution, Skip Reasons, Outputs & Stage Events
+    # Module Execution, Skip Reasons & Outputs
     # ------------------------------------------------------------------
 
     def set_module_output(self, module_id: str, output: Any) -> None:
@@ -703,44 +696,13 @@ class CycleContext:
         self,
         module_id: str,
         reason: str,
-        *,
-        stage: StageSlot | None = None,
     ) -> None:
         clean_id = str(module_id).strip()
         clean_reason = str(reason or "条件未满足，本轮跳过").strip()
         self.skipped_modules[clean_id] = clean_reason
-        if stage is not None:
-            self.skipped_modules_by_stage[(stage, clean_id)] = clean_reason
 
     def clear_module_skipped(self, module_id: str) -> None:
         self.skipped_modules.pop(str(module_id).strip(), None)
-
-    def record_stage_event(
-        self,
-        stage: StageSlot,
-        event: StageEventContribution | Mapping[str, Any],
-        *,
-        default_priority: int = 100,
-    ) -> None:
-        if isinstance(event, StageEventContribution):
-            contrib = event
-        else:
-            contrib = StageEventContribution(
-                module=str(event.get("module") or "登录与连接"),
-                title=str(event.get("title") or ""),
-                desc=str(event.get("desc") or ""),
-                status=str(event.get("status") or "success"),
-                wait_reason=str(event.get("waitReason") or event.get("wait_reason") or ""),
-                error_reason=str(event.get("errorReason") or event.get("error_reason") or ""),
-                meta=dict(event.get("meta") or {}),
-                priority=int(event.get("priority", default_priority)),
-            )
-        if not contrib.title and not contrib.desc:
-            return
-        self.stage_events.setdefault(stage, []).append(contrib)
-
-    def mark_busy_work(self) -> None:
-        self.explicit_busy_work = True
 
     # ------------------------------------------------------------------
     # Flat Task Scheduler Checkpoint & Live Ledger Truth Hooks
@@ -802,25 +764,6 @@ class CycleContext:
                 item=item,
                 task_id=task_id or self.current_task_id,
             )
-
-    def compute_has_active_work_for_busy_cooldown(self) -> bool:
-        if self.explicit_busy_work:
-            return True
-        if self.pending_unmet_gaps:
-            return True
-        if self.long_queued_totals or self.instant_crafted_totals:
-            return True
-        if self.farm_replant is not None and self.farm_replant.planted_records:
-            return True
-        if self.gather_scenes_entered:
-            return True
-        if self.backtrack_triggered:
-            return True
-        if self.shortages_for_dag:
-            return True
-        if any(qty > 0 for qty in self.in_progress.values()):
-            return True
-        return False
 
 
 __all__ = [

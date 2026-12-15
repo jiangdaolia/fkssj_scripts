@@ -1,7 +1,7 @@
 """每日福利、21:00 晚间任务与游戏兑换码可插拔玩法模块（`welfare.daily`，ADR-0009 / ADR-0012）。
 
 职责边界：
-- 归属九大玩法域 `welfare`，支持旧 7 阶段 `StageSlot.PERIPHERAL` 与新版扁平化 3 子任务 `TaskDescriptor`；
+- 归属九大玩法域 `welfare`，声明扁平化 3 子任务 `TaskDescriptor`；
 - 历史双设施经验气泡兜底逻辑已彻底清理，基地训练营/冶炼厂挂机经验气泡由 `island.building` 独占；
 - 封装 3 项低频福利子任务（按 `task_id` 独立隔离可恢复异常）：
   1. `welfare.daily:evening_tasks`（默认 `P3` / `daily`，校准至 `Asia/Shanghai 21:00`，0 项领完静默标为 `finished(daily)`）；
@@ -24,9 +24,6 @@ from backend.engine.core.contracts import (
     FinishScope,
     ModuleDescriptor,
     PriorityTier,
-    StageEventContribution,
-    StageModuleOutcome,
-    StageSlot,
     TaskDescriptor,
     TaskEligibility,
     TaskEventContribution,
@@ -150,7 +147,6 @@ class WelfareDailyModule(BaseGameplayModule):
         module_id="welfare.daily",
         domain="welfare",
         target_card="福利",
-        stage_slots=(StageSlot.PERIPHERAL,),
         priority=20,
     )
 
@@ -543,128 +539,6 @@ class WelfareDailyModule(BaseGameplayModule):
                 stage="task_recover_welfare_daily",
             )
 
-    def _evaluate_subtasks(
-        self, ctx: CycleContext
-    ) -> tuple[
-        tuple[bool, IdleChestResult | None],
-        tuple[bool, EveningTasksResult | None],
-        tuple[bool, RedeemCodesResult | None],
-    ]:
-        now_ms = ctx.now_ms()
-        rt = ctx.runtime_state
-        daily = ctx.daily_ledger
-
-        # 1. 主界面挂机宝箱
-        if not self._idle_chest_enabled(ctx):
-            idle_gate: tuple[bool, IdleChestResult | None] = (
-                False,
-                IdleChestResult(enabled=False, skipped_reason="switch_disabled"),
-            )
-        else:
-            next_due = rt.get("idleChestNextDueAt")
-            if next_due is not None and now_ms < int(next_due):
-                idle_gate = (
-                    False,
-                    IdleChestResult(
-                        enabled=True,
-                        claimed=False,
-                        skipped_reason="cooldown_active",
-                        next_due_at_ms=int(next_due),
-                    ),
-                )
-            else:
-                idle_gate = (True, None)
-
-        # 2. 每日 21:00 晚间任务
-        if not self._evening_tasks_enabled(ctx):
-            evening_gate: tuple[bool, EveningTasksResult | None] = (
-                False,
-                EveningTasksResult(enabled=False, skipped_reason="switch_disabled"),
-            )
-        elif daily.get("eveningTasksClaimed"):
-            evening_gate = (
-                False,
-                EveningTasksResult(
-                    enabled=True,
-                    claimed=False,
-                    skipped_reason="already_claimed_today",
-                ),
-            )
-        else:
-            shanghai_dt = datetime.fromtimestamp(now_ms / 1000.0, tz=SHANGHAI_TZ)
-            if shanghai_dt.hour < self.evening_hour:
-                evening_gate = (
-                    False,
-                    EveningTasksResult(
-                        enabled=True,
-                        claimed=False,
-                        skipped_reason="before_evening_window",
-                    ),
-                )
-            else:
-                evening_gate = (True, None)
-
-        # 3. 全局游戏兑换码
-        if not self._redeem_codes_enabled(ctx):
-            redeem_gate: tuple[bool, RedeemCodesResult | None] = (
-                False,
-                RedeemCodesResult(enabled=False, skipped_reason="switch_disabled"),
-            )
-        else:
-            pending = self._list_pending_redeem_codes_sync(ctx)
-            if not pending:
-                redeem_gate = (
-                    False,
-                    RedeemCodesResult(
-                        enabled=True,
-                        attempted_count=0,
-                        skipped_reason="no_pending_codes",
-                    ),
-                )
-            else:
-                redeem_gate = (True, None)
-
-        return idle_gate, evening_gate, redeem_gate
-
-    def should_run(self, ctx: CycleContext) -> tuple[bool, str]:
-        idle_gate, evening_gate, redeem_gate = self._evaluate_subtasks(ctx)
-        if idle_gate[0] or evening_gate[0] or redeem_gate[0]:
-            return True, ""
-
-        idle_res = idle_gate[1] or IdleChestResult(enabled=False, skipped_reason="switch_disabled")
-        evening_res = evening_gate[1] or EveningTasksResult(
-            enabled=False, skipped_reason="switch_disabled"
-        )
-        redeem_res = redeem_gate[1] or RedeemCodesResult(
-            enabled=False, skipped_reason="switch_disabled"
-        )
-
-        ctx.set_module_output(
-            self.descriptor.module_id,
-            WelfareDailyOutput(
-                day_key=ctx.day_key,
-                idle_chest=idle_res,
-                evening_tasks=evening_res,
-                redeem_codes=redeem_res,
-            ),
-        )
-
-        if not (idle_res.enabled or evening_res.enabled or redeem_res.enabled):
-            return False, "福利相关配置开关均未开启"
-
-        reasons: list[str] = []
-        if idle_res.enabled and idle_res.skipped_reason == "cooldown_active":
-            reasons.append("挂机宝箱冷却中")
-        if evening_res.enabled:
-            if evening_res.skipped_reason == "already_claimed_today":
-                reasons.append("晚间任务今日已领")
-            elif evening_res.skipped_reason == "before_evening_window":
-                reasons.append(f"晚间任务未到 {self.evening_hour:02d}:00")
-        if redeem_res.enabled and redeem_res.skipped_reason == "no_pending_codes":
-            reasons.append("无待核销兑换码")
-
-        return False, ("；".join(reasons) if reasons else "福利子项均在冷却或已完成")
-
     # ------------------------------------------------------------------
     # Subtask Execution Implementations
     # ------------------------------------------------------------------
@@ -943,48 +817,6 @@ class WelfareDailyModule(BaseGameplayModule):
             enabled=True,
             attempted_count=len(attempts),
             attempts=tuple(attempts),
-        )
-
-    async def run(self, ctx: CycleContext) -> StageModuleOutcome | None:
-        idle_chest = await self._run_idle_chest(ctx)
-        evening_tasks = await self._run_evening_tasks(ctx)
-        redeem_codes = await self._run_redeem_codes(ctx)
-
-        output = WelfareDailyOutput(
-            day_key=ctx.day_key,
-            idle_chest=idle_chest,
-            evening_tasks=evening_tasks,
-            redeem_codes=redeem_codes,
-        )
-        ctx.set_module_output(self.descriptor.module_id, output)
-
-        parts: list[str] = []
-        if idle_chest.claimed:
-            parts.append("收取挂机宝箱")
-        if evening_tasks.claimed:
-            parts.append(f"领取 {self.evening_hour:02d}:00 日常与成长任务")
-        if redeem_codes.attempted_count > 0:
-            redeemed = sum(1 for a in redeem_codes.attempts if a.status == "redeemed")
-            parts.append(
-                f"核销兑换码 {redeem_codes.attempted_count} 条（成功 {redeemed} 条）"
-            )
-
-        if not parts:
-            return None
-
-        return StageModuleOutcome(
-            event=StageEventContribution(
-                module="福利",
-                title="福利与低频日常收尾完成",
-                desc=" · ".join(parts),
-                status="success",
-                priority=10,
-                meta={
-                    "idleChestClaimed": idle_chest.claimed,
-                    "eveningTasksClaimed": evening_tasks.claimed,
-                    "redeemAttempted": redeem_codes.attempted_count,
-                },
-            )
         )
 
     # ------------------------------------------------------------------

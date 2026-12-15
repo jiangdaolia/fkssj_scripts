@@ -1,11 +1,10 @@
-"""真实执行引擎模块化内核导出门面（ADR-0009）。"""
+"""真实执行引擎模块化扁平任务调度内核导出门面（ADR-0009 / ADR-0012）。"""
 
 from __future__ import annotations
 
 from backend.engine.core.card_assembler import FATAL_PASSTHROUGH_EXCEPTIONS, CardAssembler
 from backend.engine.core.context import CycleContext, ModuleStateProxy
 from backend.engine.core.contracts import (
-    STAGE_EXECUTION_ORDER,
     BaseGameplayModule,
     CardContribution,
     DemandSwitchResolver,
@@ -13,9 +12,6 @@ from backend.engine.core.contracts import (
     GameplayModule,
     ModuleDescriptor,
     PriorityTier,
-    StageEventContribution,
-    StageModuleOutcome,
-    StageSlot,
     SuspendedReason,
     TaskDescriptor,
     TaskEligibility,
@@ -34,7 +30,6 @@ from backend.engine.core.ledger import (
     UNSATISFIABLE_REASON_LABELS,
     UnsatisfiableReason,
 )
-from backend.engine.core.orchestrator import CheckpointCallback, CycleOrchestrator
 from backend.engine.core.registry import ModuleRegistry, build_default_module_registry
 from backend.engine.core.scheduler import (
     ConfiguredTaskPriority,
@@ -62,10 +57,8 @@ __all__ = [
     "CANONICAL_TASK_REGISTRY",
     "CardAssembler",
     "CardContribution",
-    "CheckpointCallback",
     "ConfiguredTaskPriority",
     "CycleContext",
-    "CycleOrchestrator",
     "DemandSwitchResolver",
     "FATAL_PASSTHROUGH_EXCEPTIONS",
     "FinishScope",
@@ -76,11 +69,7 @@ __all__ = [
     "ModuleStateProxy",
     "PREEMPT_WITHDRAWAL_TIMEOUT_MS",
     "PriorityTier",
-    "STAGE_EXECUTION_ORDER",
     "SharedResourceLedger",
-    "StageEventContribution",
-    "StageModuleOutcome",
-    "StageSlot",
     "SupplyInheritanceInfo",
     "SuspendedReason",
     "TaskDescriptor",

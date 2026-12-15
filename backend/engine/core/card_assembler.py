@@ -1,13 +1,12 @@
-"""真实执行引擎复合卡片合成器、实机 `role_card` 投影与单阶段聚合事件收敛器（ADR-0007 / ADR-0009）。
+"""真实执行引擎复合卡片合成器与实机 `role_card` 投影（ADR-0007 / ADR-0009 / ADR-0012）。
 
 核心不变量：
 1. 单模块直通 & 多对一复合卡片合并：按 `ModuleRegistry.modules_for_card(card_name)` 的确定性顺序
    合并各已注册子模块贡献的 `sections`、`headerStats`、`kvList`、`tables` 与 `grid`，
    自动配合能力聚合在 `partial` 与 `connected` 间无缝切换。
 2. 严禁输出任何 `unimplemented` 日志卡片键，严禁保留废弃的 `layout.metrics`。
-3. 统一门控跳过原因与局部降级告警自动投射：被 `should_run` 跳过的模块自动在卡片 `latest` 呈现跳过原因；
-   记入 `EpochDegradationRegistry` 的单模块或建筑局部降级自动挂载 `layout.alert`。
-4. 每阶段最多生成 1 条业务聚合事件，且事件 `module` 严格限定于当前已实现/部分实现的日志卡片集合。
+3. 统一门控跳过原因与局部降级告警自动投射：记录到 `ctx.skipped_modules` 的模块自动在卡片 `latest`
+   呈现跳过原因；记入 `EpochDegradationRegistry` 的子任务、模块或建筑局部降级自动挂载 `layout.alert`。
 """
 
 from __future__ import annotations
@@ -24,8 +23,6 @@ from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import (
     CardContribution,
     GameplayModule,
-    StageEventContribution,
-    StageSlot,
 )
 from backend.engine.core.registry import ModuleRegistry
 from backend.engine.mock_engine import format_shanghai_datetime
@@ -41,16 +38,6 @@ logger = logging.getLogger(__name__)
 _COMPOSITE_DEFAULT_OVERVIEW_KINDS: dict[str, str] = {
     "联盟": "guild",
     "海兽": "pet",
-}
-
-_STAGE_DEFAULT_TITLES: dict[StageSlot, str] = {
-    StageSlot.CALIBRATION: "阶段 0 门禁与减时校准完成",
-    StageSlot.OBSERVATION: "阶段 1 收货建账完成",
-    StageSlot.FULFILLMENT: "阶段 2 订单履约与库存预留完成",
-    StageSlot.GATHER: "阶段 3 基础原料补采完成",
-    StageSlot.PRODUCTION: "阶段 4 农田补种与工厂排产完成",
-    StageSlot.BACKTRACK: "阶段 5 轻量回头交单完成",
-    StageSlot.PERIPHERAL: "阶段 6 低频日常收尾完成",
 }
 
 _REAL_STATUS_LABELS: dict[str, str] = {
@@ -580,67 +567,6 @@ class CardAssembler:
             "chipMineText": f"{ctx.window_title or '本机真实视觉引擎'} · {status_label}",
             "updatedAtText": format_shanghai_datetime(now_ms),
             "configRevision": int(ctx.config_revision),
-        }
-
-    def build_stage_event(
-        self,
-        stage: StageSlot,
-        ctx: CycleContext,
-        *,
-        now_ms: int | None = None,
-    ) -> dict[str, Any] | None:
-        """收敛单个阶段的全部模块事件贡献为至多 1 条聚合业务事件，并校验事件归属模块合法性。"""
-        items: list[StageEventContribution] = list(ctx.stage_events.get(stage) or ())
-        if not items:
-            return None
-
-        ts = ctx.now_ms() if now_ms is None else int(now_ms)
-        active_cards = set(self.active_card_capabilities().keys())
-        fallback_card = (
-            "登录与连接"
-            if "登录与连接" in active_cards
-            else (next(iter(active_cards)) if active_cards else "登录与连接")
-        )
-
-        items_sorted = sorted(items, key=lambda e: int(e.priority))
-        primary = items_sorted[0]
-        target_module = primary.module if primary.module in active_cards else fallback_card
-
-        if len(items_sorted) == 1:
-            meta = {"stage": stage.value, **dict(primary.meta)}
-            return {
-                "ts": ts,
-                "module": target_module,
-                "status": primary.status or "success",
-                "title": primary.title or _STAGE_DEFAULT_TITLES.get(stage, "阶段巡检完成"),
-                "desc": primary.desc,
-                "waitReason": primary.wait_reason,
-                "errorReason": primary.error_reason,
-                "meta": meta,
-            }
-
-        desc_parts = [
-            (e.desc or e.title).strip()
-            for e in items_sorted
-            if (e.desc or e.title).strip()
-        ]
-        merged_meta: dict[str, Any] = {"stage": stage.value}
-        for e in items_sorted:
-            merged_meta.update(e.meta)
-
-        best_status = max(
-            (e.status or "info" for e in items_sorted),
-            key=lambda s: _LATEST_STATUS_RANK.get(s, 10),
-        )
-        return {
-            "ts": ts,
-            "module": target_module,
-            "status": best_status,
-            "title": _STAGE_DEFAULT_TITLES.get(stage, primary.title or "阶段巡检完成"),
-            "desc": " · ".join(desc_parts),
-            "waitReason": primary.wait_reason,
-            "errorReason": primary.error_reason,
-            "meta": merged_meta,
         }
 
 
