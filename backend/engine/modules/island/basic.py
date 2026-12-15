@@ -102,18 +102,26 @@ def parse_reduction_bonus_lines(lines: list[OcrLine]) -> tuple[int, float]:
 
 
 def parse_top_bar_lines(lines: list[OcrLine]) -> TopBarObservation:
-    """从顶栏 OCR 文本行提取可观测等级、战力、钻石与金币。"""
+    """从顶栏 OCR 文本行提取可观测等级、战力、钻石、金币与居民（兼容关键词文本与实机无汉字坐标分区）。"""
     level: int | None = None
     power_text = ""
     diamond_text = ""
     gold_text = ""
-    raw_texts = tuple(line.text.strip() for line in lines if line.text.strip())
+    residents_text = ""
+    non_empty_lines = [line for line in lines if line.text.strip()]
+    raw_texts = tuple(line.text.strip() for line in non_empty_lines)
 
-    for txt in raw_texts:
+    # 1. 优先保持对中文关键词 / LV 前缀格式的 100% 兼容
+    for line in non_empty_lines:
+        txt = line.text.strip()
         if level is None:
             lv_m = re.search(r"(?:LV\.?\s*(\d+)|(\d+)\s*级)", txt, flags=re.IGNORECASE)
             if lv_m:
                 level = int(lv_m.group(1) or lv_m.group(2))
+        if not residents_text and "居民" in txt:
+            res_m = re.search(r"(\d+)\s*/\s*(\d+)", txt)
+            if res_m:
+                residents_text = f"{int(res_m.group(1))}/{int(res_m.group(2))}"
         if not power_text and "战力" in txt:
             val_m = re.search(r"战力\s*[:：]?\s*([0-9.,]+[万亿kKmMbB]?)", txt)
             if val_m:
@@ -127,12 +135,43 @@ def parse_top_bar_lines(lines: list[OcrLine]) -> TopBarObservation:
             if val_m:
                 gold_text = val_m.group(1)
 
+    # 2. 实机无汉字顶栏按相对 TOP_BAR_ROI=(0,88,894,235) 的局部 bbox 分区识别
+    for line in non_empty_lines:
+        if line.bbox == (0, 0, 0, 0):
+            continue
+        txt = line.text.strip()
+        if any(kw in txt for kw in ("战力", "钻石", "金币", "居民", "级")) or re.search(
+            r"LV\.?", txt, flags=re.IGNORECASE
+        ):
+            continue
+        bx1, by1, bx2, _by2 = line.bbox
+        cx = (bx1 + bx2) / 2.0 if bx2 > bx1 else float(bx1)
+        if by1 < 70:
+            if not residents_text:
+                frac_m = re.match(r"^(\d+)\s*/\s*(\d+)$", txt)
+                if frac_m:
+                    residents_text = f"{int(frac_m.group(1))}/{int(frac_m.group(2))}"
+                    continue
+            if level is None and bx1 < 240 and re.match(r"^\d{1,3}$", txt):
+                level = int(txt)
+                continue
+        else:
+            num_m = re.match(r"^([0-9.,]+\s*[万亿kKmMbB]?)$", txt)
+            if not num_m:
+                continue
+            cleaned_val = num_m.group(1).replace(" ", "")
+            if not diamond_text and bx1 >= 310 and cx >= 310 and re.match(r"^[0-9.,]+$", cleaned_val):
+                diamond_text = cleaned_val
+            elif not gold_text and bx1 < 320:
+                gold_text = cleaned_val
+
     return TopBarObservation(
         level=level,
         power_text=power_text,
         diamond_text=diamond_text,
         gold_text=gold_text,
         raw_lines=raw_texts,
+        residents_text=residents_text,
     )
 
 
@@ -432,6 +471,7 @@ class IslandBasicModule(BaseGameplayModule):
         ]
         degraded_text = "、".join(degraded_names) if degraded_names else "无"
 
+        tb = ctx.top_bar
         kv_list: list[dict[str, Any]] = [
             {"label": "绑定窗口", "value": ctx.window_title or "本机真实视觉引擎"},
             {"label": "当前会话 Epoch", "value": ctx.epoch},
@@ -443,6 +483,15 @@ class IslandBasicModule(BaseGameplayModule):
             {"label": "当日固定减时档案", "value": cal_detail},
             {"label": "本会话局部降级建筑", "value": degraded_text},
         ]
+        if tb is not None:
+            if tb.level is not None:
+                kv_list.append({"label": "角色等级", "value": f"Lv.{tb.level}"})
+            if tb.residents_text:
+                kv_list.append({"label": "居民", "value": tb.residents_text})
+            if tb.gold_text:
+                kv_list.append({"label": "金币", "value": tb.gold_text})
+            if tb.diamond_text:
+                kv_list.append({"label": "钻石", "value": tb.diamond_text})
 
         header_stats: list[dict[str, Any]] = [
             {
@@ -455,6 +504,15 @@ class IslandBasicModule(BaseGameplayModule):
             {"label": "固定减时", "value": cal_chip},
             {"label": "投影版本", "value": f"p{ctx.projection_version}"},
         ]
+        if tb is not None:
+            if tb.level is not None:
+                header_stats.append({"label": "等级", "value": f"Lv.{tb.level}"})
+            if tb.residents_text:
+                header_stats.append({"label": "居民", "value": tb.residents_text})
+            if tb.gold_text:
+                header_stats.append({"label": "金币", "value": tb.gold_text})
+            if tb.diamond_text:
+                header_stats.append({"label": "钻石", "value": tb.diamond_text})
 
         latest_status = (
             "running"
