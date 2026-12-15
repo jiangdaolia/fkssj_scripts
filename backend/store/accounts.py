@@ -13,6 +13,7 @@ from backend.store.session import (
     DatabaseSession,
     EngineWindowConflictError,
     append_retired_epoch,
+    build_scheduler_summary,
     parse_retired_epochs_strict,
     build_runtime_metadata,
     default_role_card,
@@ -107,6 +108,9 @@ class AccountRepository:
             "configRevision": config_revision,
             "config_revision": config_revision,
             "roleCard": role_card,
+            "schedulerSummary": build_scheduler_summary(
+                row["snap_scheduler_json"] if "snap_scheduler_json" in row_keys else None
+            ),
             "createdAt": created_at,
             "created_at": created_at,
             "updatedAt": updated_at,
@@ -120,6 +124,7 @@ class AccountRepository:
                 s.epoch AS snap_epoch,
                 s.run_status AS snap_run_status,
                 s.runtime_metadata_json AS snap_runtime_metadata_json,
+                s.scheduler_json AS snap_scheduler_json,
                 s.online AS snap_online,
                 s.role_card_json AS snap_role_card_json
             FROM game_accounts a
@@ -137,6 +142,7 @@ class AccountRepository:
                 s.epoch AS snap_epoch,
                 s.run_status AS snap_run_status,
                 s.runtime_metadata_json AS snap_runtime_metadata_json,
+                s.scheduler_json AS snap_scheduler_json,
                 s.online AS snap_online,
                 s.role_card_json AS snap_role_card_json
             FROM game_accounts a
@@ -325,6 +331,7 @@ class AccountRepository:
                 s.online AS snap_online,
                 s.run_status AS snap_run_status,
                 s.runtime_metadata_json AS snap_runtime_metadata_json,
+                s.scheduler_json AS snap_scheduler_json,
                 s.role_card_json AS snap_role_card_json,
                 s.role_entities_json AS snap_role_entities_json,
                 s.updated_at AS snap_updated_at
@@ -392,6 +399,7 @@ class AccountRepository:
                             if row["snap_updated_at"] is not None
                             else None
                         ),
+                        "schedulerSummary": build_scheduler_summary(row["snap_scheduler_json"]),
                     },
                     "record": {
                         "isOnline": is_online,

@@ -154,6 +154,7 @@ class TaskRuntimeView:
                 "displayName": self.display_name,
                 "state": self.state.value,
                 "reason": self.reason,
+                "waitSummary": self.wait_summary,
                 "canPause": False,
                 "canClearDegraded": self.can_clear_degraded,
             }

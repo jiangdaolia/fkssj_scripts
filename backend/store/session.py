@@ -136,6 +136,7 @@ CREATE TABLE IF NOT EXISTS runtime_snapshots (
     modules_json TEXT NOT NULL,
     chat_state_json TEXT NOT NULL,
     runtime_metadata_json TEXT,
+    scheduler_json TEXT,
     updated_at INTEGER NOT NULL
 );
 
@@ -231,6 +232,7 @@ CREATE TABLE IF NOT EXISTS real_engine_runtime_state (
     next_wake_at INTEGER,
     farm_plots_json TEXT NOT NULL DEFAULT '{}',
     cooldowns_json TEXT NOT NULL DEFAULT '{}',
+    paused_tasks_json TEXT NOT NULL DEFAULT '[]',
     updated_at INTEGER NOT NULL
 );
 """
@@ -305,6 +307,45 @@ def build_runtime_metadata(raw: str | None, status: str, now_ms: int) -> dict[st
         "yieldReason": metadata.get("yieldReason") if status == "yielding" else None,
         "yieldSource": metadata.get("yieldSource") if status == "yielding" else None,
         "yieldForegroundApp": metadata.get("yieldForegroundApp") if status == "yielding" else None,
+    }
+
+
+def build_scheduler_summary(raw_scheduler_json: str | None) -> dict[str, Any] | None:
+    """从 runtime_snapshots.scheduler_json 提炼首页角色卡片所需的极简调度摘要。"""
+    if not raw_scheduler_json:
+        return None
+    try:
+        data = json.loads(raw_scheduler_json)
+    except Exception:
+        return None
+    if not isinstance(data, Mapping):
+        return None
+    tasks = data.get("tasks")
+    bootstraps = data.get("bootstrapTasks")
+    task_list = tasks if isinstance(tasks, list) else []
+    boot_list = bootstraps if isinstance(bootstraps, list) else []
+    paused_count = sum(
+        1
+        for item in task_list
+        if isinstance(item, Mapping)
+        and item.get("state") == "suspended"
+        and item.get("reason") == "manual_paused"
+    )
+    degraded_count = sum(
+        1
+        for item in (*task_list, *boot_list)
+        if isinstance(item, Mapping)
+        and item.get("state") == "suspended"
+        and item.get("reason") == "degraded"
+    )
+    return {
+        "queueState": str(data.get("queueState") or "idle"),
+        "runningTaskId": data.get("runningTaskId"),
+        "runningDisplayName": data.get("runningDisplayName"),
+        "nextWakeAtMs": data.get("nextWakeAtMs"),
+        "nextWakeKind": data.get("nextWakeKind"),
+        "pausedCount": paused_count,
+        "degradedCount": degraded_count,
     }
 
 
@@ -515,6 +556,10 @@ class DatabaseSession:
                     conn.execute(
                         "ALTER TABLE runtime_snapshots ADD COLUMN runtime_metadata_json TEXT;"
                     )
+                if "scheduler_json" not in snapshot_cols:
+                    conn.execute(
+                        "ALTER TABLE runtime_snapshots ADD COLUMN scheduler_json TEXT;"
+                    )
 
                 rc_cols = {
                     str(r["name"])
@@ -565,6 +610,17 @@ class DatabaseSession:
                 if "module_states_json" not in daily_ledger_cols:
                     conn.execute(
                         "ALTER TABLE real_engine_daily_ledgers ADD COLUMN module_states_json TEXT NOT NULL DEFAULT '{}';"
+                    )
+
+                runtime_state_cols = {
+                    str(r["name"])
+                    for r in conn.execute(
+                        "PRAGMA table_info(real_engine_runtime_state);"
+                    ).fetchall()
+                }
+                if "paused_tasks_json" not in runtime_state_cols:
+                    conn.execute(
+                        "ALTER TABLE real_engine_runtime_state ADD COLUMN paused_tasks_json TEXT NOT NULL DEFAULT '[]';"
                     )
                 conn.commit()
 

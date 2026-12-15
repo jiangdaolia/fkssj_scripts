@@ -135,6 +135,39 @@ class CardPreferencesPayload(BaseModel):
     hidden: list[str] = Field(default_factory=list, max_length=200)
 
 
+class TaskPausePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    targetId: str | None = Field(default=None, min_length=1, max_length=128)
+    taskId: str | None = Field(default=None, min_length=1, max_length=128)
+    paused: bool
+
+    @model_validator(mode="after")
+    def validate_target_id(self) -> "TaskPausePayload":
+        raw = self.targetId if self.targetId is not None else self.taskId
+        clean = str(raw or "").strip()
+        if not clean:
+            raise ValueError("targetId 不能为空")
+        self.targetId = clean
+        return self
+
+
+class ClearTaskDegradationPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    taskId: str | None = Field(default=None, min_length=1, max_length=128)
+    targetId: str | None = Field(default=None, min_length=1, max_length=128)
+
+    @model_validator(mode="after")
+    def validate_task_id(self) -> "ClearTaskDegradationPayload":
+        raw = self.taskId if self.taskId is not None else self.targetId
+        clean = str(raw or "").strip()
+        if not clean:
+            raise ValueError("taskId 不能为空")
+        self.taskId = clean
+        return self
+
+
 def _get_store(request: Request) -> StateStore:
     return request.app.state.store
 
@@ -404,6 +437,51 @@ async def resume_game_account(account_id: int, request: Request) -> dict[str, An
     updated = store.get_account(account_id)
     assert updated is not None
     return {"code": 200, "success": True, "data": updated}
+
+
+@router.post("/{account_id}/tasks/pause")
+async def set_game_account_task_paused(
+    account_id: int, payload: TaskPausePayload, request: Request
+) -> dict[str, Any]:
+    """单任务/折叠分组轻量暂停与恢复（不修改期望配置、不递增配置修订号、停机/休眠/休息期均可预设）。"""
+    store = _get_store(request)
+    existing = store.get_account(account_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
+    engine = _get_engine(request, str(existing["engineBinding"].get("engineType", "mock")))
+    assert payload.targetId is not None
+    try:
+        result = await _get_lifecycle(request).set_task_paused_and_wait(
+            account_id,
+            engine,
+            payload.targetId,
+            payload.paused,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"code": 200, "success": True, "data": result}
+
+
+@router.post("/{account_id}/tasks/clear-degradation")
+async def clear_game_account_task_degradation(
+    account_id: int, payload: ClearTaskDegradationPayload, request: Request
+) -> dict[str, Any]:
+    """解除当前会话内指定子任务（含单个贸易泊位、整组或 bootstrap）的任务降级（不修改期望配置）。"""
+    store = _get_store(request)
+    existing = store.get_account(account_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
+    engine = _get_engine(request, str(existing["engineBinding"].get("engineType", "mock")))
+    assert payload.taskId is not None
+    try:
+        result = await _get_lifecycle(request).clear_task_degradation_and_wait(
+            account_id,
+            engine,
+            payload.taskId,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"code": 200, "success": True, "data": result}
 
 
 @router.delete("/{account_id}")

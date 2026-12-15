@@ -44,9 +44,21 @@ from backend.engine.core.scheduler import (
     TaskStepRecord,
     resolve_configured_task_priorities,
 )
+from backend.engine.core.task_control import (
+    CANONICAL_TASK_REGISTRY,
+    apply_paused_target_mutation,
+    build_canonical_task_registry,
+    build_static_scheduler_snapshot,
+    evaluate_canonical_task_eligibility,
+    is_canonical_task_enabled,
+    resolve_clear_degradation_target,
+    resolve_effective_task_registry,
+    resolve_pause_target,
+)
 
 __all__ = [
     "BaseGameplayModule",
+    "CANONICAL_TASK_REGISTRY",
     "CardAssembler",
     "CardContribution",
     "CheckpointCallback",
@@ -84,6 +96,14 @@ __all__ = [
     "UNSATISFIABLE_REASON_LABELS",
     "UnsatisfiableReason",
     "WaitingReason",
+    "apply_paused_target_mutation",
+    "build_canonical_task_registry",
     "build_default_module_registry",
+    "build_static_scheduler_snapshot",
+    "evaluate_canonical_task_eligibility",
+    "is_canonical_task_enabled",
+    "resolve_clear_degradation_target",
     "resolve_configured_task_priorities",
+    "resolve_effective_task_registry",
+    "resolve_pause_target",
 ]

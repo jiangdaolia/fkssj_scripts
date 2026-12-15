@@ -135,6 +135,27 @@ class AccountLifecycleScheduler:
         async with self._lock_for(account_id):
             await engine.resume(account_id)
 
+    async def set_task_paused_and_wait(
+        self,
+        account_id: int,
+        engine: ExecutionEngine,
+        target_id: str,
+        paused: bool,
+    ) -> dict[str, Any]:
+        """在单角色锁内串行分派单任务暂停/恢复控制（路由层零引擎类型分支）。"""
+        async with self._lock_for(account_id):
+            return await engine.set_task_paused(account_id, target_id, paused)
+
+    async def clear_task_degradation_and_wait(
+        self,
+        account_id: int,
+        engine: ExecutionEngine,
+        task_id: str,
+    ) -> dict[str, Any]:
+        """在单角色锁内串行分派单任务解除降级控制（路由层零引擎类型分支）。"""
+        async with self._lock_for(account_id):
+            return await engine.clear_task_degradation(account_id, task_id)
+
     async def drain(self) -> None:
         """等待当前登记的全部后台启停过渡任务完成排空。"""
         while True:
