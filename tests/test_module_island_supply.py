@@ -1017,16 +1017,27 @@ async def test_island_factory_pass2_instant_gap_idle_throttle_10_slot_reserve_sp
 async def test_island_gather_7_row_watermark_gap_triggers_oxygen_exit_return_hud_breaker_and_resource_card(
     tmp_path: Path,
 ) -> None:
-    """Slice 5: island.gather 独立承担全满仓零点击跳过、<80%/缺口触发拾荒/钓鱼/潜水、氧气耗尽退出、返基地门禁熔断穿透与「资源」卡片（聚合收集器+外海漂浮物）。"""
+    """Slice 5: 拾荒/钓鱼/潜水三模块 + 漂浮物协同承担全满仓零点击跳过、<80%/缺口触发、氧气耗尽退出、返基地门禁熔断穿透与「资源」复合卡片。"""
     from backend.engine.core import BaseGameplayModule, ModuleDescriptor, StageModuleOutcome
-    from backend.engine.modules.island.gather import IslandGatherModule
+    from backend.engine.modules.island.floater import IslandFloaterModule
+    from backend.engine.modules.island.gather import (
+        GATHER_AUTO_GEAR_ROI,
+        IslandDivingModule,
+        IslandFishingModule,
+        IslandSalvageModule,
+    )
     from backend.engine.pipeline_types import (
         CollectorSnapshot,
-        FloaterScanResult,
         TopBarObservation,
     )
 
-    # --- 场景 A：全 7 类满仓 -> 即使有缺口也零点击跳过，且设置 all_raw_full=True ---
+    def _make_gear_panel(color: tuple[int, int, int], gear_luma: int) -> np.ndarray:
+        frame = _make_panel_frame(tpl_store, color)
+        gx1, gy1, gx2, gy2 = GATHER_AUTO_GEAR_ROI
+        frame[gy1:gy2, gx1:gx2] = (gear_luma, gear_luma, gear_luma)
+        return frame
+
+    # --- 场景 A：全 7 类满仓 -> 即使有缺口也零点击跳过，且设置 all_raw_full=True 并短路阶段 6 漂浮物 ---
     _, sink_a, acc_a = _create_account_and_sink(tmp_path, db_name="slice5_gather_full.db")
     tpl_store = VisionTemplateStore()
     f_hud = _make_clean_hud_frame(tpl_store)
@@ -1035,6 +1046,7 @@ async def test_island_gather_7_row_watermark_gap_triggers_oxygen_exit_return_hud
         frames=[("hud_gate", f_hud), ("hud_bar", f_hud)],
         template_store=tpl_store,
         jitter_scale=0.0,
+        repeat_last=True,
     )
     for fid in ("hud_gate", "hud_bar"):
         bundle_a.ocr.register(
@@ -1051,11 +1063,11 @@ async def test_island_gather_7_row_watermark_gap_triggers_oxygen_exit_return_hud
             ],
         )
 
-    class _StubGapAndFloaterModule(BaseGameplayModule):
+    class _StubGapAndTopBarModule(BaseGameplayModule):
         descriptor = ModuleDescriptor(
             module_id="island.cargo",
             target_card="贸易港口",
-            stage_slots=(StageSlot.FULFILLMENT, StageSlot.PERIPHERAL),
+            stage_slots=(StageSlot.FULFILLMENT,),
             demand_source="trade",
             priority=10,
         )
@@ -1069,25 +1081,30 @@ async def test_island_gather_7_row_watermark_gap_triggers_oxygen_exit_return_hud
                 )
                 ctx.collector = CollectorSnapshot(attempted=True, claimed=True)
                 ctx.submit_gross_demands("trade", {"烤鱼": 10})  # 派生鱼与木材缺口
-            elif stage == StageSlot.PERIPHERAL:
-                ctx.floater_result = FloaterScanResult(
-                    enabled=True,
-                    scanned=True,
-                    frames_processed=3,
-                    floaters_detected=2,
-                    floaters_clicked=2,
-                    next_due_at_ms=ctx.now_ms() + 900_000,
-                )
             return None
 
     cfg_a: dict[str, Any] = {
-        "gather": {"salvage": True, "fishing": True, "diving": True},
+        "gather": {
+            "salvage": True,
+            "fishing": True,
+            "diving": True,
+            "floater": True,
+            "floaterCollectWhenFull": False,
+        },
         "island": {
             "cargo": True,
             "factory": {"enabled": True, "produce": True, "demandProduce": True, "demandPriority": ["trade"]},
         },
     }
-    reg_a = ModuleRegistry([IslandGatherModule(poll_interval_s=0.01, exit_settle_s=0.01), _StubGapAndFloaterModule()])
+    reg_a = ModuleRegistry(
+        [
+            IslandSalvageModule(exit_settle_s=0.0),
+            IslandFishingModule(exit_settle_s=0.0),
+            IslandDivingModule(exit_settle_s=0.0),
+            IslandFloaterModule(),
+            _StubGapAndTopBarModule(),
+        ]
+    )
     proj_a = project_scheduling_config(cfg_a, module_registry=reg_a)
     safety_a = SafetyRuntime(ports=bundle_a.ports, account_id=acc_a, epoch="ep-s5-a", sink=sink_a)
     orch_a = CycleOrchestrator(
@@ -1097,6 +1114,7 @@ async def test_island_gather_7_row_watermark_gap_triggers_oxygen_exit_return_hud
         sink=sink_a,
         account_id=acc_a,
         projection=proj_a,
+        post_click_settle_s=0.0,
     )
     out_a = await orch_a.run_guarded_cycle(desired_config=cfg_a)
     assert out_a.status == "completed"
@@ -1104,32 +1122,55 @@ async def test_island_gather_7_row_watermark_gap_triggers_oxygen_exit_return_hud
     assert ctx_a.all_raw_full is True
     assert ctx_a.gather_scenes_entered == ()
     assert len(bundle_a.raw_input.clicks) == 0
+    assert ctx_a.floater_result is not None and ctx_a.floater_result.skipped_reason == "warehouse_full"
 
     cards_a = CardAssembler(reg_a).assemble_cards(ctx_a)
     res_card_a = cards_a["资源"]
-    assert "已满仓，跳过主动补采" in res_card_a["latest"]["title"]
+    assert "已跳过" in res_card_a["latest"]["title"]
+    header_labels_a = [h["label"] for h in res_card_a["layout"]["headerStats"]]
+    assert header_labels_a == ["战力", "金币", "钻石", "收集器", "拾荒", "钓鱼", "潜水", "漂浮物"]
     header_map_a = {h["label"]: h["value"] for h in res_card_a["layout"]["headerStats"]}
     assert header_map_a["战力"] == "210万"
     assert header_map_a["收集器"] == "已收取"
-    assert header_map_a["漂浮物"] == "已打捞 2 个"
+    assert header_map_a["漂浮物"] == "已跳过(warehouse_full)"
     assert len(res_card_a["layout"]["grid"]["items"]) == 7
 
     # --- 场景 B：<80% 触发拾荒、缺口触发钓鱼、潜水氧气耗尽安全撤回 ---
     _, sink_b, acc_b = _create_account_and_sink(tmp_path, db_name="slice5_gather_run.db")
-    f_sub = _make_panel_frame(tpl_store, (65, 100, 125))
+    f_modal = np.full((REF_WIN_H, REF_WIN_W, 3), (48, 52, 60), dtype=np.uint8)
+    f_sub_a = _make_gear_panel((65, 100, 125), 55)
+    f_sub_b = _make_gear_panel((65, 100, 125), 210)
     bundle_b = build_offline_platform_ports(
         frames=[
             ("hud_gate", f_hud),
             ("hud_init", f_hud),
-            ("salvage_init", f_sub),
-            ("salvage_poll_1", f_sub),
-            ("hud_after_salvage", f_hud),
-            ("fish_init", f_sub),
-            ("fish_poll_1", f_sub),
-            ("hud_after_fish", f_hud),
-            ("dive_init", f_sub),
-            ("dive_o2_zero", f_sub),
-            ("hud_after_dive", f_hud),
+            # 拾荒：4 步导航 + 记忆态旋转齿轮 + 1 次轮询达标 + 退回干净 HUD 复采真实差额
+            ("salvage_storage", f_modal),
+            ("salvage_go_get", f_modal),
+            ("salvage_centered", f_hud),
+            ("salvage_entry", f_sub_a),
+            ("salvage_mad_spin", f_sub_b),
+            ("salvage_poll_1", f_sub_a),
+            ("hud_after_salvage_back", f_hud),
+            ("hud_after_salvage_gate", f_hud),
+            # 钓鱼：4 步导航 + 记忆态旋转齿轮 + 1 次轮询满仓 + 退回干净 HUD 复采真实差额
+            ("fish_storage", f_modal),
+            ("fish_go_get", f_modal),
+            ("fish_centered", f_hud),
+            ("fish_entry", f_sub_a),
+            ("fish_mad_spin", f_sub_b),
+            ("fish_poll_1", f_sub_a),
+            ("hud_after_fish_back", f_hud),
+            ("hud_after_fish_gate", f_hud),
+            # 潜水：4 步导航 + 记忆态旋转齿轮 + 氧气归零撤回 + 退回干净 HUD 复采真实差额
+            ("dive_storage", f_modal),
+            ("dive_go_get", f_modal),
+            ("dive_centered", f_hud),
+            ("dive_entry", f_sub_a),
+            ("dive_mad_spin", f_sub_b),
+            ("dive_o2_zero", f_sub_a),
+            ("hud_after_dive_back", f_hud),
+            ("hud_after_dive_gate", f_hud),
         ],
         template_store=tpl_store,
         jitter_scale=0.0,
@@ -1147,14 +1188,64 @@ async def test_island_gather_7_row_watermark_gap_triggers_oxygen_exit_return_hud
             OcrLine("海藻: 100/500", 0.99),
         ],
     )
-    for fid in ("salvage_init", "fish_init", "dive_init"):
-        bundle_b.ocr.register(fid, "gather_auto_btn", [OcrLine("自动", 0.99)])
-    bundle_b.ocr.register("salvage_poll_1", "gather_salvage_status", [OcrLine("木材 +150", 0.99)])
-    bundle_b.ocr.register("fish_poll_1", "gather_fishing_status", [OcrLine("鱼 +80 已满仓", 0.99)])
+    for fid in ("salvage_storage", "fish_storage", "dive_storage"):
+        bundle_b.ocr.register(fid, "resource_storage_title", [OcrLine("资源储量", 0.99)])
+    for fid in ("salvage_go_get", "fish_go_get", "dive_go_get"):
+        bundle_b.ocr.register(fid, "go_get_modal_title", [OcrLine("获取途径", 0.99)])
+    bundle_b.ocr.register("salvage_entry", "salvage_header", [OcrLine("拾荒收获", 0.99)])
     bundle_b.ocr.register(
-        "dive_o2_zero",
-        "gather_diving_status",
-        [OcrLine("氧气剩余 00:00:00", 0.99), OcrLine("废金属 +65", 0.99), OcrLine("海藻 +40", 0.99)],
+        "salvage_poll_1",
+        "salvage_capsules",
+        [OcrLine("150", 0.99, bbox=(270, 355, 340, 385))],
+    )
+    bundle_b.ocr.register(
+        "hud_after_salvage_gate",
+        "basic_materials_bar",
+        [
+            OcrLine("鱼: 420/500", 0.99),
+            OcrLine("木材: 450/500", 0.99),
+            OcrLine("塑料: 460/500", 0.99),
+            OcrLine("碎布: 460/500", 0.99),
+            OcrLine("废金属: 200/500", 0.99),
+            OcrLine("玻璃: 460/500", 0.99),
+            OcrLine("海藻: 100/500", 0.99),
+        ],
+    )
+    bundle_b.ocr.register(
+        "fish_entry", "fishing_bottom", [OcrLine("图鉴", 0.99), OcrLine("自动", 0.99)]
+    )
+    bundle_b.ocr.register("fish_poll_1", "fishing_fish_count", [OcrLine("80", 0.99)])
+    bundle_b.ocr.register(
+        "hud_after_fish_gate",
+        "basic_materials_bar",
+        [
+            OcrLine("鱼: 500/500 已满仓", 0.99),
+            OcrLine("木材: 450/500", 0.99),
+            OcrLine("塑料: 460/500", 0.99),
+            OcrLine("碎布: 460/500", 0.99),
+            OcrLine("废金属: 200/500", 0.99),
+            OcrLine("玻璃: 460/500", 0.99),
+            OcrLine("海藻: 100/500", 0.99),
+        ],
+    )
+    bundle_b.ocr.register(
+        "dive_entry", "diving_top_anchor", [OcrLine("氧气剩余", 0.99), OcrLine("00:08:00", 0.99)]
+    )
+    bundle_b.ocr.register(
+        "dive_o2_zero", "diving_top_anchor", [OcrLine("氧气剩余 00:00:00", 0.99)]
+    )
+    bundle_b.ocr.register(
+        "hud_after_dive_gate",
+        "basic_materials_bar",
+        [
+            OcrLine("鱼: 500/500 已满仓", 0.99),
+            OcrLine("木材: 450/500", 0.99),
+            OcrLine("塑料: 460/500", 0.99),
+            OcrLine("碎布: 460/500", 0.99),
+            OcrLine("废金属: 265/500", 0.99),
+            OcrLine("玻璃: 460/500", 0.99),
+            OcrLine("海藻: 140/500", 0.99),
+        ],
     )
 
     class _StubFishGapModule(BaseGameplayModule):
@@ -1173,8 +1264,19 @@ async def test_island_gather_7_row_watermark_gap_triggers_oxygen_exit_return_hud
             ctx.record_unmet_demands("trade", {"鱼": 40})
             return None
 
-    reg_b = ModuleRegistry([IslandGatherModule(poll_interval_s=0.01, exit_settle_s=0.01), _StubFishGapModule()])
-    proj_b = project_scheduling_config(cfg_a, module_registry=reg_b)
+    cfg_b = {
+        "gather": {"salvage": True, "fishing": True, "diving": True, "floater": False},
+        "island": cfg_a["island"],
+    }
+    reg_b = ModuleRegistry(
+        [
+            IslandSalvageModule(exit_settle_s=0.0),
+            IslandFishingModule(exit_settle_s=0.0),
+            IslandDivingModule(exit_settle_s=0.0),
+            _StubFishGapModule(),
+        ]
+    )
+    proj_b = project_scheduling_config(cfg_b, module_registry=reg_b)
     safety_b = SafetyRuntime(ports=bundle_b.ports, account_id=acc_b, epoch="ep-s5-b", sink=sink_b)
     orch_b = CycleOrchestrator(
         registry=reg_b,
@@ -1183,8 +1285,9 @@ async def test_island_gather_7_row_watermark_gap_triggers_oxygen_exit_return_hud
         sink=sink_b,
         account_id=acc_b,
         projection=proj_b,
+        post_click_settle_s=0.0,
     )
-    out_b = await orch_b.run_guarded_cycle(desired_config=cfg_a)
+    out_b = await orch_b.run_guarded_cycle(desired_config=cfg_b)
     assert out_b.status == "completed"
     ctx_b: CycleContext = out_b.result
     assert ctx_b.gather_scenes_entered == ("拾荒", "钓鱼", "潜水")
@@ -1199,7 +1302,7 @@ async def test_island_gather_7_row_watermark_gap_triggers_oxygen_exit_return_hud
 
     ev3 = CardAssembler(reg_b).build_stage_event(StageSlot.GATHER, ctx_b)
     assert ev3 is not None and ev3["module"] == "资源"
-    assert "拾荒" in ev3["title"] and "木材+150" in ev3["desc"]
+    assert "木材+150" in ev3["desc"]
     bundle_b.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
     # --- 场景 C：返基地遭遇未知强遮挡导致干净 HUD 门禁失败 -> 穿透触发安全熔断并立即阻断阶段 4-6 ---
@@ -1208,7 +1311,7 @@ async def test_island_gather_7_row_watermark_gap_triggers_oxygen_exit_return_hud
     await sink_c.activate_epoch(acc_c, "ep-s5-brk")
 
     f_unknown_modal = np.full((REF_WIN_H, REF_WIN_W, 3), (30, 30, 35), dtype=np.uint8)
-    exited_salvage = {"yes": False}
+    nav_state_c = {"phase": "hud", "tick": 0}
     stage4_spy = {"called": 0}
 
     bundle_c = build_offline_platform_ports(
@@ -1221,7 +1324,34 @@ async def test_island_gather_7_row_watermark_gap_triggers_oxygen_exit_return_hud
 
     def _cap_c():
         base = orig_cap_c()
-        if exited_salvage["yes"]:
+        phase = nav_state_c["phase"]
+        if phase == "storage":
+            return type(base)(
+                frame_bgr=f_modal,
+                timestamp_s=base.timestamp_s,
+                frame_id="storage_modal",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+        if phase == "go_get":
+            return type(base)(
+                frame_bgr=f_modal,
+                timestamp_s=base.timestamp_s,
+                frame_id="go_get_modal",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+        if phase == "salvage":
+            nav_state_c["tick"] += 1
+            img = f_sub_a if (nav_state_c["tick"] % 2 == 1) else f_sub_b
+            return type(base)(
+                frame_bgr=img,
+                timestamp_s=base.timestamp_s,
+                frame_id=f"salvage_{nav_state_c['tick']}",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+        if phase == "unknown_after_salvage":
             return type(base)(
                 frame_bgr=f_unknown_modal,
                 timestamp_s=base.timestamp_s,
@@ -1236,18 +1366,30 @@ async def test_island_gather_7_row_watermark_gap_triggers_oxygen_exit_return_hud
 
     def _click_c(x: float, y: float, *, safe_radius_px: float | None = None, label: str = "") -> None:
         orig_click_c(x, y, safe_radius_px=safe_radius_px, label=label)
-        if "stage3:exit_scene:salvage" in label:
-            exited_salvage["yes"] = True
+        if "open_resource_storage" in label:
+            nav_state_c["phase"] = "storage"
+        elif "click_storage_get" in label:
+            nav_state_c["phase"] = "go_get"
+        elif "click_go_get" in label:
+            nav_state_c["phase"] = "hud"
+        elif "enter_subscene_right_btn" in label:
+            nav_state_c["phase"] = "salvage"
+        elif "exit_red_back" in label:
+            nav_state_c["phase"] = "unknown_after_salvage"
 
     bundle_c.raw_input.click = _click_c  # type: ignore[method-assign]
 
     def _ocr_c(_roi_bgr: Any, _fid: str, roi_name: str, _bbox: Any) -> list[OcrLine]:
         if roi_name == "basic_materials_bar":
             return [OcrLine("碎布: 100/500", 0.99), OcrLine("鱼: 100/500", 0.99)]
-        if roi_name == "gather_auto_btn":
-            return [OcrLine("自动", 0.99)]
-        if roi_name == "gather_salvage_status":
-            return [OcrLine("碎布 已满仓", 0.99)]
+        if roi_name == "resource_storage_title":
+            return [OcrLine("资源储量", 0.99)]
+        if roi_name == "go_get_modal_title":
+            return [OcrLine("获取途径", 0.99)]
+        if roi_name == "salvage_header":
+            return [OcrLine("拾荒收获", 0.99)]
+        if roi_name == "salvage_center":
+            return [OcrLine("返航", 0.99)]
         return []
 
     bundle_c.ocr._resolver = _ocr_c
@@ -1267,9 +1409,13 @@ async def test_island_gather_7_row_watermark_gap_triggers_oxygen_exit_return_hud
             return None
 
     reg_c = ModuleRegistry(
-        [IslandGatherModule(poll_interval_s=0.01, exit_settle_s=0.01), _SpyProductionModule()]
+        [
+            IslandSalvageModule(exit_settle_s=0.0),
+            IslandFishingModule(exit_settle_s=0.0),
+            _SpyProductionModule(),
+        ]
     )
-    proj_c = project_scheduling_config(cfg_a, module_registry=reg_c)
+    proj_c = project_scheduling_config(cfg_b, module_registry=reg_c)
     safety_c = SafetyRuntime(ports=bundle_c.ports, account_id=acc_c, epoch="ep-s5-brk", sink=sink_c)
     orch_c = CycleOrchestrator(
         registry=reg_c,
@@ -1278,8 +1424,9 @@ async def test_island_gather_7_row_watermark_gap_triggers_oxygen_exit_return_hud
         sink=sink_c,
         account_id=acc_c,
         projection=proj_c,
+        post_click_settle_s=0.0,
     )
-    out_c = await orch_c.run_guarded_cycle(desired_config=cfg_a)
+    out_c = await orch_c.run_guarded_cycle(desired_config=cfg_b)
     assert out_c.status == "circuit_breaker"
     assert stage4_spy["called"] == 0
     assert not any("fishing" in c.label for c in bundle_c.raw_input.clicks)
@@ -1308,11 +1455,22 @@ async def test_all_five_upstream_supply_modules_4_checkpoints_blackboard_isolati
     from backend.engine.modules.island.building import IslandBuildingModule
     from backend.engine.modules.island.factory import IslandFactoryModule
     from backend.engine.modules.island.farm import IslandFarmModule
-    from backend.engine.modules.island.gather import IslandGatherModule
+    from backend.engine.modules.island.floater import IslandFloaterModule
+    from backend.engine.modules.island.gather import (
+        GATHER_AUTO_GEAR_ROI,
+        IslandDivingModule,
+        IslandFishingModule,
+        IslandSalvageModule,
+        diving as gather_diving,
+        fishing as gather_fishing,
+        materials as gather_materials,
+        salvage as gather_salvage,
+        subscene as gather_subscene,
+    )
     from backend.engine.real_engine import RealExecutionEngine, RealSchedulerConfig
     from backend.vision.calibration import check_forbidden_click
 
-    # --- 1. 架构隔离与静态 9 类付费黑名单全量坐标审计 ---
+    # --- 1. 架构隔离与静态付费硬黑名单全量坐标审计 ---
     assert _supply_helpers.safe_click is _vision_helpers.safe_click
     assert _supply_helpers.click_verified_modal_control is _vision_helpers.click_verified_modal_control
     assert _supply_helpers.dismiss_shortage_modal_if_present is _vision_helpers.dismiss_shortage_modal_if_present
@@ -1328,6 +1486,11 @@ async def test_all_five_upstream_supply_modules_4_checkpoints_blackboard_isolati
         Path(farm.__file__),
         Path(factory.__file__),
         Path(gather.__file__),
+        Path(gather_materials.__file__),
+        Path(gather_subscene.__file__),
+        Path(gather_salvage.__file__),
+        Path(gather_fishing.__file__),
+        Path(gather_diving.__file__),
     ]
     peer_module_names = {
         "backend.engine.modules.island.basic",
@@ -1343,7 +1506,11 @@ async def test_all_five_upstream_supply_modules_4_checkpoints_blackboard_isolati
     }
     for py_path in module_files:
         tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
-        own_mod = f"backend.engine.modules.island.{py_path.stem}"
+        own_mod = (
+            "backend.engine.modules.island.gather"
+            if py_path.parent.name == "gather"
+            else f"backend.engine.modules.island.{py_path.stem}"
+        )
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom) and node.module:
                 assert node.module not in forbidden_legacy_imports, (
@@ -1353,7 +1520,7 @@ async def test_all_five_upstream_supply_modules_4_checkpoints_blackboard_isolati
                     f"{py_path.name} 严禁直接导入兄弟玩法模块 {node.module}（须仅经 CycleContext 黑板交换状态）"
                 )
 
-    # 全部直接点击/拖拽静态坐标必须 100% 零命中 9 类付费硬黑名单
+    # 全部直接点击/拖拽静态坐标必须 100% 零命中 10 类付费硬黑名单
     direct_points: list[tuple[str, tuple[float, float]]] = [
         ("RED_BACK_PT", _supply_helpers.RED_BACK_PT),
         ("SAFE_MODAL_DISMISS_PT", _supply_helpers.SAFE_MODAL_DISMISS_PT),
@@ -1384,10 +1551,19 @@ async def test_all_five_upstream_supply_modules_4_checkpoints_blackboard_isolati
             for c, x in enumerate(factory.FACTORY_RECIPE_SLOT_XS)
         ],
         ("RESOURCE_STORAGE_OPEN_PT", gather.RESOURCE_STORAGE_OPEN_PT),
-        ("GATHER_AUTO_BTN_PT", gather.GATHER_AUTO_BTN_PT),
-        ("GATHER_SUBSCENE_BACK_PT", gather.GATHER_SUBSCENE_BACK_PT),
-        ("GATHER_ENTER_MODAL_BTN_PT", gather.GATHER_ENTER_MODAL_BTN_PT),
-        *[(f"GATHER_SCENE[{name}]", pt) for name, _k, _m, pt in gather.GATHER_SCENE_SPECS],
+        ("GO_GET_FIRST_ROW_PT", gather.GO_GET_FIRST_ROW_PT),
+        ("CENTERED_FACILITY_PT", gather.CENTERED_FACILITY_PT),
+        ("GATHER_AUTO_TOGGLE_PT", gather.GATHER_AUTO_TOGGLE_PT),
+        ("GATHER_SUBSCENE_RED_BACK_PT", gather.GATHER_SUBSCENE_RED_BACK_PT),
+        ("GATHER_SETTLEMENT_DISMISS_PT", gather.GATHER_SETTLEMENT_DISMISS_PT),
+        *[
+            (f"{spec.config_key}.storage_get_pt", spec.storage_get_pt)
+            for spec in (gather.SALVAGE_NAV_SPEC, gather.FISHING_NAV_SPEC, gather.DIVING_NAV_SPEC)
+        ],
+        *[
+            (f"{spec.config_key}.facility_action_pt", spec.facility_action_pt)
+            for spec in (gather.SALVAGE_NAV_SPEC, gather.FISHING_NAV_SPEC, gather.DIVING_NAV_SPEC)
+        ],
     ]
     for pt_name, (px, py) in direct_points:
         hit = check_forbidden_click(px, py)
@@ -1397,6 +1573,12 @@ async def test_all_five_upstream_supply_modules_4_checkpoints_blackboard_isolati
     tpl_store = VisionTemplateStore()
     f_hud = _make_clean_hud_frame(tpl_store)
     f_panel = _make_panel_frame(tpl_store, (64, 74, 96))
+    f_modal = np.full((REF_WIN_H, REF_WIN_W, 3), (48, 52, 60), dtype=np.uint8)
+    f_salvage_a = _make_panel_frame(tpl_store, (68, 92, 118))
+    f_salvage_b = f_salvage_a.copy()
+    gx1, gy1, gx2, gy2 = GATHER_AUTO_GEAR_ROI
+    f_salvage_a[gy1:gy2, gx1:gx2] = (50, 50, 50)
+    f_salvage_b[gy1:gy2, gx1:gx2] = (210, 210, 210)
 
     t0_ms = int(datetime(2025, 12, 13, 14, 0, 0, tzinfo=SHANGHAI_TZ).timestamp() * 1000)
     bundle = build_offline_platform_ports(
@@ -1421,16 +1603,35 @@ async def test_all_five_upstream_supply_modules_4_checkpoints_blackboard_isolati
     sink = EngineSink(store)
     account_id = int(acc_row["id"])
 
-    ui_state = {"panel": "hud"}
+    ui_state = {"panel": "hud", "salvage_tick": 0, "salvage_done": False}
     orig_capture = bundle.window.capture_frame
 
     def _dyn_capture():
         base = orig_capture()
-        if ui_state["panel"] != "hud":
+        panel = ui_state["panel"]
+        if panel in ("gather_storage", "gather_go_get"):
+            return type(base)(
+                frame_bgr=f_modal,
+                timestamp_s=base.timestamp_s,
+                frame_id=panel,
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+        if panel == "gather_salvage":
+            ui_state["salvage_tick"] += 1
+            img = f_salvage_a if (ui_state["salvage_tick"] % 2 == 1) else f_salvage_b
+            return type(base)(
+                frame_bgr=img,
+                timestamp_s=base.timestamp_s,
+                frame_id=f"salvage_{ui_state['salvage_tick']}",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+        if panel != "hud":
             return type(base)(
                 frame_bgr=f_panel,
                 timestamp_s=base.timestamp_s,
-                frame_id=f"panel_{ui_state['panel']}",
+                frame_id=f"panel_{panel}",
                 geometry=base.geometry,
                 sidebar_expanded=False,
             )
@@ -1441,7 +1642,18 @@ async def test_all_five_upstream_supply_modules_4_checkpoints_blackboard_isolati
 
     def _track_click(x: float, y: float, *, safe_radius_px: float | None = None, label: str = "") -> None:
         orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
-        if any(
+        if "open_resource_storage" in label:
+            ui_state["panel"] = "gather_storage"
+        elif "click_storage_get" in label:
+            ui_state["panel"] = "gather_go_get"
+        elif "click_go_get" in label:
+            ui_state["panel"] = "hud"
+        elif "enter_subscene_right_btn" in label:
+            ui_state["panel"] = "gather_salvage"
+        elif "exit_red_back" in label:
+            ui_state["panel"] = "hud"
+            ui_state["salvage_done"] = True
+        elif any(
             k in label
             for k in (
                 "open_command_center",
@@ -1449,7 +1661,6 @@ async def test_all_five_upstream_supply_modules_4_checkpoints_blackboard_isolati
                 "open_farm",
                 "farm:open",
                 "open_start_factory",
-                "enter_scene:",
             )
         ):
             ui_state["panel"] = label
@@ -1461,7 +1672,6 @@ async def test_all_five_upstream_supply_modules_4_checkpoints_blackboard_isolati
                 "close_farm",
                 "farm:close",
                 "close_factory_panel",
-                "exit_scene:",
             )
         ):
             ui_state["panel"] = "hud"
@@ -1502,19 +1712,26 @@ async def test_all_five_upstream_supply_modules_4_checkpoints_blackboard_isolati
         if roi_name == "resource_collector_bubble":
             return [OcrLine("可领取", 0.99)]
         if roi_name == "basic_materials_bar":
+            cloth_owned = 450 if ui_state["salvage_done"] else 200
             return [
                 OcrLine("鱼: 500/500 已满仓", 0.99),
                 OcrLine("木材: 450/500", 0.99),
                 OcrLine("塑料: 450/500", 0.99),
-                OcrLine("碎布: 200/500", 0.99),  # 40% < 80% 触发拾荒自动补采！
+                OcrLine(f"碎布: {cloth_owned}/500", 0.99),  # 初始 40% < 80% 触发拾荒；返基地复采 450 (+250)
                 OcrLine("废金属: 500/500 已满仓", 0.99),
                 OcrLine("玻璃: 500/500 已满仓", 0.99),
                 OcrLine("海藻: 500/500 已满仓", 0.99),
             ]
-        if roi_name == "gather_auto_btn":
-            return [OcrLine("自动", 0.99)]
-        if roi_name == "gather_salvage_status":
-            return [OcrLine("碎布 +250", 0.99)]
+        if roi_name == "resource_storage_title":
+            return [OcrLine("资源储量", 0.99)]
+        if roi_name == "go_get_modal_title":
+            return [OcrLine("获取途径", 0.99)]
+        if roi_name == "salvage_header":
+            return [OcrLine("拾荒收获", 0.99)]
+        if roi_name == "salvage_capsules":
+            if ui_state["salvage_tick"] >= 3:
+                return [OcrLine("250", 0.99, bbox=(610, 355, 680, 385))]
+            return []
         if roi_name == "training_smelter_bubble":
             return [OcrLine("可领取 英雄经验", 0.99)]
         return []
@@ -1522,7 +1739,7 @@ async def test_all_five_upstream_supply_modules_4_checkpoints_blackboard_isolati
     bundle.ocr._resolver = _ocr_resolver
 
     class _StubStage2TradeModule(BaseGameplayModule):
-        """轻量阶段 2 消费桩模块，验证与五大产供模块纯经 CycleContext 黑板解耦协作。"""
+        """轻量阶段 2 消费桩模块，验证与上游产供模块纯经 CycleContext 黑板解耦协作。"""
 
         descriptor = ModuleDescriptor(
             module_id="island.cargo",
@@ -1544,7 +1761,10 @@ async def test_all_five_upstream_supply_modules_4_checkpoints_blackboard_isolati
             IslandBuildingModule(),
             IslandFarmModule(),
             IslandFactoryModule(),
-            IslandGatherModule(poll_interval_s=0.01, exit_settle_s=0.01),
+            IslandSalvageModule(exit_settle_s=0.0),
+            IslandFishingModule(exit_settle_s=0.0),
+            IslandDivingModule(exit_settle_s=0.0),
+            IslandFloaterModule(),
             _StubStage2TradeModule(),
         ]
     )
@@ -1687,7 +1907,11 @@ async def test_island_farm_empty_panel_degradation_and_gather_disabled_switch_sk
 ) -> None:
     """补充验证：农田面板空识别仅当前会话局部降级并挂卡片 alert 而不熔断；采集子场景开关关闭时严格跳过不切场。"""
     from backend.engine.modules.island.farm import IslandFarmModule
-    from backend.engine.modules.island.gather import IslandGatherModule
+    from backend.engine.modules.island.gather import (
+        IslandDivingModule,
+        IslandFishingModule,
+        IslandSalvageModule,
+    )
 
     _, sink, account_id = _create_account_and_sink(tmp_path, db_name="slice_edge_deg.db")
     tpl_store = VisionTemplateStore()
@@ -1720,7 +1944,14 @@ async def test_island_farm_empty_panel_degradation_and_gather_disabled_switch_sk
             "farm": {"enabled": True, "harvest": True, "plantingEnabled": True, "plantMode": "custom"},
         },
     }
-    registry = ModuleRegistry([IslandFarmModule(), IslandGatherModule()])
+    registry = ModuleRegistry(
+        [
+            IslandFarmModule(),
+            IslandSalvageModule(exit_settle_s=0.0),
+            IslandFishingModule(exit_settle_s=0.0),
+            IslandDivingModule(exit_settle_s=0.0),
+        ]
+    )
     projection = project_scheduling_config(cfg, module_registry=registry)
     safety = SafetyRuntime(
         ports=bundle.ports,
@@ -1745,8 +1976,10 @@ async def test_island_farm_empty_panel_degradation_and_gather_disabled_switch_sk
     assert ctx.farm_replant is not None and ctx.farm_replant.skipped_reason == "farm_degraded"
     assert ctx.gather_scenes_entered == ()
     by_scene = {r.scene: r for r in ctx.gather_scene_runs}
-    assert by_scene["拾荒"].triggered is True and by_scene["拾荒"].entered is False
+    assert by_scene["拾荒"].entered is False
     assert by_scene["拾荒"].skipped_reason == "switch_disabled"
+    assert by_scene["钓鱼"].skipped_reason == "above_threshold_and_no_gap"
+    assert by_scene["潜水"].skipped_reason == "above_threshold_and_no_gap"
 
     cards = CardAssembler(registry).assemble_cards(ctx)
     assert cards["农田"]["layout"]["alert"]["type"] == "warning"

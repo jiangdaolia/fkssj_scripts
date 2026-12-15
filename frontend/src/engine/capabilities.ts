@@ -166,8 +166,16 @@ export function deriveAccountCapabilitiesFromModules(
     const compositeMods = COMPOSITE_LOG_CARD_MODULES[cardName]
     if (compositeMods) {
       const cardAliases = CARD_ALIASES[cardName] ?? []
+      const otherCardPrimaries = new Set(
+        Object.entries(LOG_CARD_TO_MODULE)
+          .filter(([otherCard]) => otherCard !== cardName)
+          .map(([, primaryMod]) => primaryMod)
+      )
       const explicitGroupConnected = cardAliases.some(
-        (aliasId) => !compositeMods.includes(aliasId) && rawDeclared[aliasId] === 'connected'
+        (aliasId) =>
+          !compositeMods.includes(aliasId) &&
+          !otherCardPrimaries.has(aliasId) &&
+          rawDeclared[aliasId] === 'connected'
       )
       logCards[cardName] = explicitGroupConnected
         ? 'connected'

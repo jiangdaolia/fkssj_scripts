@@ -177,7 +177,7 @@ def build_default_module_registry(
     *,
     extra_modules: Iterable[GameplayModule] = (),
 ) -> ModuleRegistry:
-    """构造显式集中玩法模块注册表：默认装配全部 10 类已实现玩法模块与外海漂浮物子模块。"""
+    """构造显式集中玩法模块注册表：默认装配全部 13 类已实现一等玩法模块（含拾荒 / 钓鱼 / 潜水 / 漂浮物）。"""
     if modules is not None:
         reg = ModuleRegistry(modules)
     else:
@@ -189,7 +189,11 @@ def build_default_module_registry(
         from backend.engine.modules.island.factory import IslandFactoryModule
         from backend.engine.modules.island.farm import IslandFarmModule
         from backend.engine.modules.island.floater import IslandFloaterModule
-        from backend.engine.modules.island.gather import IslandGatherModule
+        from backend.engine.modules.island.gather import (
+            IslandDivingModule,
+            IslandFishingModule,
+            IslandSalvageModule,
+        )
         from backend.engine.modules.island.resident import IslandResidentModule
         from backend.engine.modules.welfare.daily import WelfareDailyModule
 
@@ -199,7 +203,9 @@ def build_default_module_registry(
                 IslandBuildingModule(),
                 IslandFarmModule(),
                 IslandFactoryModule(),
-                IslandGatherModule(),
+                IslandSalvageModule(),
+                IslandFishingModule(),
+                IslandDivingModule(),
                 IslandFloaterModule(),
                 IslandCargoModule(),
                 GuildOrderModule(),

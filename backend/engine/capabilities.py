@@ -195,9 +195,16 @@ def resolve_account_card_capabilities(
 
         composite_mods = mappings.composite_log_cards.get(card_name)
         if composite_mods is not None:
-            # 若显式通过整组别名（如 "guild": "connected"）声明整卡已实现，则直接采用
+            # 仅允许非其他卡片主模块的整组别名（如 "guild"、"island.gather"、"resources"）触发整卡直通，
+            # 避免像 "island.basic"（同时是「登录与连接」主模块）把仅注册部分采集子模块的「资源」卡片误短路为 connected
+            other_card_primaries = {
+                mod_id
+                for other_card, mod_id in mappings.log_cards.items()
+                if other_card != card_name
+            }
             explicit_group_connected = any(
                 alias_id not in composite_mods
+                and alias_id not in other_card_primaries
                 and str(raw_caps.get(alias_id, "")) == "connected"
                 for alias_id in mappings.card_aliases.get(card_name, ())
             )

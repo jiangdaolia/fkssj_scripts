@@ -159,18 +159,11 @@ class CardAssembler:
     def active_card_capabilities(self) -> dict[str, CapabilityStatus]:
         raw_caps = self._registry.derive_capabilities()
         all_cards = resolve_account_card_capabilities(self._engine_type, raw_caps)
-        active: dict[str, CapabilityStatus] = {
+        return {
             card: st
             for card, st in all_cards.items()
             if st in ("connected", "partial")
         }
-        if "资源" not in active and any(
-            mod.descriptor.target_card == "资源"
-            and mod.descriptor.effective_capability_id.startswith("island.gather.")
-            for mod in self._registry.modules
-        ):
-            active["资源"] = "partial"
-        return active
 
     def _collect_module_contribution(
         self,

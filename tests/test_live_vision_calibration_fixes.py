@@ -233,7 +233,9 @@ async def test_basic_materials_7_row_order_red_bar_full_session_storage_modal_ca
     from backend.engine.core import CycleOrchestrator, ModuleRegistry
     from backend.engine.modules.island.gather import (
         RAW_MATERIAL_BAR_ROI,
-        IslandGatherModule,
+        IslandDivingModule,
+        IslandFishingModule,
+        IslandSalvageModule,
         parse_basic_material_bar,
     )
     from backend.engine.protocol import EngineSink
@@ -364,9 +366,15 @@ async def test_basic_materials_7_row_order_red_bar_full_session_storage_modal_ca
     )
     sink = EngineSink(db)
     account_id = int(acc["id"])
-    gather_mod = IslandGatherModule(poll_interval_s=0.01, exit_settle_s=0.01)
-    reg = ModuleRegistry([gather_mod])
-    cfg = {"gather": {"salvage": False, "fishing": False, "diving": False}}
+    reg = ModuleRegistry(
+        [
+            IslandSalvageModule(exit_settle_s=0.01),
+            IslandFishingModule(exit_settle_s=0.01),
+            IslandDivingModule(exit_settle_s=0.01),
+        ]
+    )
+    # 拾荒关闭（避免进场，验证 switch_disabled），钓鱼/潜水开启（3800 满仓或 >=80% 无缺口）以触发首轮共享水位探测与缓存
+    cfg = {"gather": {"salvage": False, "fishing": True, "diving": True}}
     proj = project_scheduling_config(cfg, module_registry=reg)
     safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-raw-1", sink=sink)
     orch = CycleOrchestrator(
@@ -385,10 +393,10 @@ async def test_basic_materials_7_row_order_red_bar_full_session_storage_modal_ca
     assert ctx1.material_statuses["塑料"].cap == 3800
     assert ctx1.material_statuses["塑料"].owned == 2778
     assert ctx1.material_statuses["塑料"].ratio == pytest.approx(2778 / 3800)
-    # 塑料 73.1% < 80% 触发了拾荒判定（因 switch_disabled 未进子场景）
     by_scene1 = {r.scene: r for r in ctx1.gather_scene_runs}
-    assert by_scene1["拾荒"].triggered is True and by_scene1["拾荒"].skipped_reason == "switch_disabled"
-    assert by_scene1["潜水"].triggered is False
+    assert by_scene1["拾荒"].entered is False and by_scene1["拾荒"].skipped_reason == "switch_disabled"
+    assert by_scene1["钓鱼"].entered is False and by_scene1["钓鱼"].skipped_reason == "warehouse_full"
+    assert by_scene1["潜水"].entered is False and by_scene1["潜水"].skipped_reason == "above_threshold_and_no_gap"
 
     r1_labels = [c.label for c in bundle.raw_input.clicks]
     assert any("open_resource_storage" in lbl for lbl in r1_labels)
