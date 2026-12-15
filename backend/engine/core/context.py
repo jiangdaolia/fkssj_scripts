@@ -35,7 +35,11 @@ from backend.engine.recipe_dag import (
     TopologicalGapPlan,
     compute_topological_net_gaps,
 )
-from backend.engine.safety_runtime import EpochDegradationRegistry, SafetyRuntime
+from backend.engine.safety_runtime import (
+    EpochDegradationRegistry,
+    EpochMaterialCapCache,
+    SafetyRuntime,
+)
 from backend.engine.scheduling_projector import SchedulingProjection
 from backend.vision.ports import PlatformPorts
 
@@ -122,6 +126,8 @@ class CycleContext:
     ship_depart_settle_s: float = 2.0
     floater_scan_frames: int = 12
     verify_hud_on_gather_return: bool = True
+    gather_poll_interval_s: float = 60.0
+    gather_max_dwell_s: float = 300.0
     factory_loop_direction: str = "prev"
 
     # 持久化快照缓存（周期启动与检查点前自动同步）
@@ -129,6 +135,7 @@ class CycleContext:
     runtime_state: dict[str, Any] = field(default_factory=dict)
     pending_redeem_codes: tuple[dict[str, Any], ...] = ()
     standalone_degradation: EpochDegradationRegistry | None = None
+    standalone_material_cap_cache: EpochMaterialCapCache | None = None
 
     # 阶段 0 & 1：校准与收货建账共享观测
     top_bar: TopBarObservation | None = None
@@ -165,6 +172,7 @@ class CycleContext:
 
     # 阶段 3、4、5、6：采集、补种/二趟排产、轻量回溯与外围低频结果槽
     material_statuses: dict[str, BasicMaterialStatus] = field(default_factory=dict)
+    material_statuses_sampled: bool = False
     gather_scene_runs: tuple[GatherSceneRun, ...] = ()
     gather_scenes_entered: tuple[str, ...] = ()
     gained_materials: dict[str, int] = field(default_factory=dict)
@@ -285,6 +293,16 @@ class CycleContext:
         if self.standalone_degradation is None:
             self.standalone_degradation = EpochDegradationRegistry(self.epoch)
         return self.standalone_degradation
+
+    @property
+    def material_cap_cache(self) -> EpochMaterialCapCache:
+        if self.safety is not None:
+            self.safety.material_cap_cache.ensure_epoch(self.epoch)
+            return self.safety.material_cap_cache
+        if self.standalone_material_cap_cache is None:
+            self.standalone_material_cap_cache = EpochMaterialCapCache(self.epoch)
+        self.standalone_material_cap_cache.ensure_epoch(self.epoch)
+        return self.standalone_material_cap_cache
 
     @property
     def projection_summary(self) -> dict[str, Any]:

@@ -54,13 +54,14 @@ TRADE_CRATE_CARD_DISMISS_PT: tuple[float, float] = (447.0, 350.0)
 TRADE_CRATE_DETAIL_ROI: tuple[int, int, int, int] = (290, 510, 740, 690)
 TRADE_CRATE_XS: tuple[int, int, int, int] = (240, 378, 515, 653)
 # (berth_idx, icon_cy, click_y, num_y1, num_y2, claim_pt, btn_roi)
-# 泊位 3 货箱点击 y=1200（箱体上半部），严格避开 shortage_modal_buy_diamond (y1=1215)
+# 泊位 3 货箱点击 y=1200（箱体上半部），严格避开 shortage_modal_buy_diamond (y1=1215)；
+# 泊位 3 收货按钮点击 x=640（按钮左半安全区），严格避开扩容后的 resource_storage_fill_all (x1=655)
 TRADE_BERTH_SPECS: tuple[
     tuple[int, int, float, int, int, tuple[float, float], tuple[int, int, int, int]], ...
 ] = (
     (1, 412, 412.0, 455, 492, (645.0, 634.0), (590, 598, 810, 670)),
     (2, 823, 823.0, 866, 903, (700.0, 1045.0), (590, 1009, 810, 1081)),
-    (3, 1234, 1200.0, 1277, 1314, (700.0, 1456.0), (590, 1420, 810, 1492)),
+    (3, 1234, 1200.0, 1277, 1314, (640.0, 1456.0), (590, 1420, 810, 1492)),
 )
 
 
