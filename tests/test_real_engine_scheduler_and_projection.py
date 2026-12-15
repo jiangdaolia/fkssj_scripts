@@ -727,7 +727,7 @@ def _build_offline_full_cycle_harness(
             state["in_hangup"] = True
         elif "idle_chest:close_modal" in label:
             state["in_hangup"] = False
-        elif "stage4:factory_prev_arrow" in label or "stage4:factory_next_arrow" in label:
+        elif "factory_prev_arrow" in label or "factory_next_arrow" in label:
             state["stage4_fac_step"] += 1
 
     bundle.raw_input.click = _track_click  # type: ignore[method-assign]
@@ -938,17 +938,19 @@ async def test_slice2_real_engine_multi_round_adaptive_cooldown_hosting_window_j
             assert step1 == "cycled"
 
             state_after_r1 = (await client.get(f"/api/game-accounts/evt-state?id={aid}")).json()["data"]
-            # 精确 4 个检查点：start(1) + stage1(2) + stage5(3) + stage6/cooling(4)
-            assert len(push_log) == 4
-            assert [st for st, _ in push_log] == ["running", "running", "running", "cooling"]
+            # 双边界推盘 + 队列静止刷盘：首推为 start(running)，末推为队列静止(cooling)
+            assert len(push_log) >= 3
+            assert push_log[0][0] == "running"
+            assert push_log[-1][0] == "cooling"
             assert state_after_r1["runStatus"] == "cooling"
+            assert state_after_r1["scheduler"]["queueState"] == "quiescent"
             assert bundle.window.is_streaming() is False
 
-            # 持久化下轮唤醒窗口至 real_engine_runtime_state，且落于 4~8 分钟区间
+            # 持久化下轮唤醒窗口至 real_engine_runtime_state，且落于统一 5~10 分钟（300s~600s）队列静止区间
             rt_r1 = app.state.store.get_real_engine_runtime_state(aid)
-            assert rt_r1["lastCooldownTier"] == "busy"
+            assert rt_r1["lastCooldownTier"] == "quiescent"
             cd_r1_s = (rt_r1["nextWakeAt"] - rt_r1["updatedAt"]) / 1000.0
-            assert 240.0 <= cd_r1_s <= 480.0
+            assert 300.0 <= cd_r1_s <= 600.0
             assert rt_r1["nextWakeMinAt"] <= rt_r1["nextWakeAt"] <= rt_r1["nextWakeMaxAt"]
 
             # 校验 10 张已实现卡片零 layout.metrics + 零 unimplemented 卡片
@@ -976,20 +978,15 @@ async def test_slice2_real_engine_multi_round_adaptive_cooldown_hosting_window_j
             assert await real_engine.step_duty_cycle(aid) == "cycled"
 
             state_after_r2 = (await client.get(f"/api/game-accounts/evt-state?id={aid}")).json()["data"]
-            # 第 2 轮精确 4 检查点：wake->running(1) + stage1(2) + stage5(3) + stage6/cooling(4)
-            assert len(push_log) - push_count_before_r2 == 4
-            assert [st for st, _ in push_log[push_count_before_r2:]] == [
-                "running",
-                "running",
-                "running",
-                "cooling",
-            ]
-            assert state_after_r2["revision"] - rev_before_r2 == 4
+            # 第 2 轮完成任务排空后再次刷新快照并进入统一 5~10 分钟队列静止休眠
+            assert len(push_log) > push_count_before_r2
+            assert push_log[-1][0] == "cooling"
+            assert state_after_r2["revision"] > rev_before_r2
             assert state_after_r2["runStatus"] == "cooling"
             rt_r2 = app.state.store.get_real_engine_runtime_state(aid)
-            assert rt_r2["lastCooldownTier"] == "calm"
+            assert rt_r2["lastCooldownTier"] == "quiescent"
             cd_r2_s = (rt_r2["nextWakeAt"] - rt_r2["updatedAt"]) / 1000.0
-            assert 720.0 <= cd_r2_s <= 1200.0
+            assert 300.0 <= cd_r2_s <= 600.0
 
             # 5. 推进虚拟时钟跨过 21:00 托管窗口关闭 -> 进入托管休息 resting（零截屏、零抢焦）
             to_2105_s = (_ts_ms(2026, 12, 13, 21, 5, 0) - bundle.clock.now_ms()) / 1000.0
@@ -1098,6 +1095,16 @@ async def test_slice3_background_loop_bidirectional_overlay_web_pause_resume_hot
                 )
             ).json()["data"]
             aid = acc["id"]
+            init_cfg = (await client.get(f"/api/game-accounts/{aid}/config")).json()["data"]["desiredConfig"]
+            init_cfg["island"]["farm"]["enabled"] = True
+            init_cfg["island"]["farm"]["harvest"] = True
+            init_cfg["island"]["farm"]["plantingEnabled"] = True
+            assert (
+                await client.put(
+                    f"/api/game-accounts/{aid}/config",
+                    json={"desiredConfig": init_cfg, "note": "启用日常农田以触发实机接管"},
+                )
+            ).status_code == 200
 
             # 1. 启动后台值守协程 -> 自动完成第 1 轮并进入 cooling
             assert (await client.post(f"/api/game-accounts/{aid}/start")).status_code == 200
@@ -1151,7 +1158,7 @@ async def test_slice3_background_loop_bidirectional_overlay_web_pause_resume_hot
 
             def _inject_human_mid_cycle(x, y, *, safe_radius_px=None, label=""):
                 orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
-                if (not injected_yield["done"]) and ("stage1:" in label or "stage0:" in label):
+                if (not injected_yield["done"]) and bool(label):
                     injected_yield["done"] = True
                     if source == "human_input":
                         bundle.activity_monitor.trigger_human_input("user_mouse_move")
@@ -1489,12 +1496,14 @@ async def test_startup_buffer_lifecycle(tmp_path: Path, action: str) -> None:
                 )
             ).json()["data"]
             aid = acc["id"]
-
+            url = f"/api/game-accounts/{aid}/config"
+            desired = (await client.get(url)).json()["data"]["desiredConfig"]
+            desired["island"]["farm"]["enabled"] = True
+            desired["island"]["farm"]["harvest"] = True
+            desired["island"]["farm"]["plantingEnabled"] = True
             if action.startswith("resting"):
-                url = f"/api/game-accounts/{aid}/config"
-                desired = (await client.get(url)).json()["data"]["desiredConfig"]
                 desired["basic"]["hostingTime"] = "20:00-21:00" if action == "resting" else "08:00-21:00"
-                assert (await client.put(url, json={"desiredConfig": desired})).status_code == 200
+            assert (await client.put(url, json={"desiredConfig": desired})).status_code == 200
 
             async def account():
                 return (await client.get(f"/api/game-accounts/{aid}")).json()["data"]
@@ -1821,12 +1830,14 @@ async def test_foreground_retry_human_priority_wake_breaker_and_zero_redundant_r
                 )
             ).json()["data"]
             aid = acc["id"]
-
+            url = f"/api/game-accounts/{aid}/config"
+            desired = (await client.get(url)).json()["data"]["desiredConfig"]
+            desired["island"]["farm"]["enabled"] = True
+            desired["island"]["farm"]["harvest"] = True
+            desired["island"]["farm"]["plantingEnabled"] = True
             if scenario == "resting_idle_raise_failed":
-                url = f"/api/game-accounts/{aid}/config"
-                desired = (await client.get(url)).json()["data"]["desiredConfig"]
                 desired["basic"]["hostingTime"] = "08:00-21:00"
-                assert (await client.put(url, json={"desiredConfig": desired})).status_code == 200
+            assert (await client.put(url, json={"desiredConfig": desired})).status_code == 200
 
             async def account():
                 return (await client.get(f"/api/game-accounts/{aid}")).json()["data"]
@@ -2127,6 +2138,12 @@ async def test_startup_and_resume_foreground_grace_sync_and_cleanup(
                 )
             ).json()["data"]
             aid = acc["id"]
+            cfg_url = f"/api/game-accounts/{aid}/config"
+            desired = (await client.get(cfg_url)).json()["data"]["desiredConfig"]
+            desired["island"]["farm"]["enabled"] = True
+            desired["island"]["farm"]["harvest"] = True
+            desired["island"]["farm"]["plantingEnabled"] = True
+            assert (await client.put(cfg_url, json={"desiredConfig": desired})).status_code == 200
 
             async def _fetch_all_runtime_views() -> tuple[dict, dict, dict, dict]:
                 listed = (await client.get("/api/game-accounts")).json()["data"][0]

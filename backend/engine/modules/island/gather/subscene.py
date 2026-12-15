@@ -22,7 +22,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 import numpy as np
@@ -778,7 +778,38 @@ class BaseActiveGatherModule(BaseGameplayModule):
         tds = self.task_descriptors()
         return tds[0].task_id if tds else f"{self.descriptor.module_id}:collect"
 
+    def _sync_managed_materials_from_ledger(self, ctx: CycleContext) -> None:
+        if ctx.ledger is None or not ctx.material_statuses:
+            return
+        ledger_stock = ctx.ledger.stock
+        any_not_full = False
+        for m, st in list(ctx.material_statuses.items()):
+            if m in ledger_stock:
+                cur_qty = int(ledger_stock[m])
+                cap_val = st.cap
+                if cap_val is not None and cap_val > 0:
+                    now_full = cur_qty >= cap_val
+                    now_ratio = min(1.0, max(0.0, cur_qty / float(cap_val)))
+                elif st.owned is not None and cur_qty < st.owned:
+                    now_full = False
+                    now_ratio = st.ratio
+                else:
+                    now_full = st.is_full and ctx.ledger.is_raw_item_full(m)
+                    now_ratio = st.ratio
+                if cur_qty != st.owned or now_full != st.is_full:
+                    ctx.material_statuses[m] = replace(
+                        st,
+                        owned=cur_qty,
+                        ratio=now_ratio,
+                        is_full=now_full,
+                    )
+            if not ctx.material_statuses[m].is_full:
+                any_not_full = True
+        if any_not_full:
+            ctx.all_raw_full = False
+
     def _are_managed_materials_full(self, ctx: CycleContext) -> bool:
+        self._sync_managed_materials_from_ledger(ctx)
         mat_statuses = [
             ctx.material_statuses[m]
             for m in self.nav_spec.materials

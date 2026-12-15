@@ -704,6 +704,9 @@ class SafetyRuntime:
         if not executing:
             return None
 
+        if self._stop_cycle_check is not None and self._stop_cycle_check():
+            return "hosting_window_closed"
+
         if self._user_takeover_pending:
             return "takeover_pending"
 
@@ -1970,7 +1973,15 @@ class SafetyRuntime:
     ) -> tuple[Literal["restart", "circuit_breaker", "stopped"], CircuitBreakerReport | None, str]:
         """处理运行期中断信号；返回动作、可选熔断回执及计数字段类别。"""
         if signal_kind == "stopped" or self._stopped:
+            if self.ports.window.is_streaming():
+                self.ports.window.stop_stream()
             return "stopped", None, "stopped"
+
+        if signal_kind == "hosting_window_closed":
+            self._requires_clean_hud_restart = True
+            if self.ports.window.is_streaming():
+                self.ports.window.stop_stream()
+            return "stopped", None, "hosting_window"
 
         if signal_kind == "emergency_stop":
             breaker = await self.trigger_circuit_breaker(
@@ -2085,6 +2096,7 @@ class SafetyRuntime:
         *,
         desired_config: Mapping[str, Any] | None = None,
         max_restarts: int = 8,
+        on_clean_hud_ready: Callable[[int, bool, bool], Awaitable[None] | None] | None = None,
     ) -> GuardedCycleOutcome:
         """在严格安全护栏内执行单轮业务回调：任何退让/暂停/锁屏/重连恢复后一律丢弃半途上下文并强制重过干净 HUD 门禁重开新轮。"""
         rounds_started = 0
@@ -2092,6 +2104,8 @@ class SafetyRuntime:
         yield_count = 0
         pause_count = 0
         reconnect_count = 0
+        pending_guard_recovered = False
+        pending_human_interrupted = False
 
         for _ in range(max_restarts + 1):
             # 1. 进入本轮前先检查是否已有待处理中断（急停 / 暂停 / 锁屏 / 窗口消失 / 人工退让）
@@ -2102,8 +2116,11 @@ class SafetyRuntime:
                 )
                 if counter_kind == "yield":
                     yield_count += 1
+                    pending_human_interrupted = True
                 elif counter_kind == "pause":
                     pause_count += 1
+                    pending_human_interrupted = True
+                pending_guard_recovered = True
                 if action == "stopped":
                     return GuardedCycleOutcome(
                         status="stopped",
@@ -2147,8 +2164,11 @@ class SafetyRuntime:
                 )
                 if counter_kind == "yield":
                     yield_count += 1
+                    pending_human_interrupted = True
                 elif counter_kind == "pause":
                     pause_count += 1
+                    pending_human_interrupted = True
+                pending_guard_recovered = True
                 if action == "stopped":
                     return GuardedCycleOutcome(
                         status="stopped",
@@ -2192,6 +2212,16 @@ class SafetyRuntime:
                 )
             )
             rounds_started += 1
+            if on_clean_hud_ready is not None:
+                maybe_hook = on_clean_hud_ready(
+                    rounds_started,
+                    pending_guard_recovered,
+                    pending_human_interrupted,
+                )
+                if inspect.isawaitable(maybe_hook):
+                    await maybe_hook
+            pending_guard_recovered = False
+            pending_human_interrupted = False
             try:
                 maybe_coro = round_fn(rounds_started)
                 result = await maybe_coro if inspect.isawaitable(maybe_coro) else maybe_coro
@@ -2211,8 +2241,11 @@ class SafetyRuntime:
                 )
                 if counter_kind == "yield":
                     yield_count += 1
+                    pending_human_interrupted = True
                 elif counter_kind == "pause":
                     pause_count += 1
+                    pending_human_interrupted = True
+                pending_guard_recovered = True
                 if action == "stopped":
                     return GuardedCycleOutcome(
                         status="stopped",
