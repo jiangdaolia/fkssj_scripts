@@ -159,11 +159,18 @@ class CardAssembler:
     def active_card_capabilities(self) -> dict[str, CapabilityStatus]:
         raw_caps = self._registry.derive_capabilities()
         all_cards = resolve_account_card_capabilities(self._engine_type, raw_caps)
-        return {
+        active: dict[str, CapabilityStatus] = {
             card: st
             for card, st in all_cards.items()
             if st in ("connected", "partial")
         }
+        if "资源" not in active and any(
+            mod.descriptor.target_card == "资源"
+            and mod.descriptor.effective_capability_id.startswith("island.gather.")
+            for mod in self._registry.modules
+        ):
+            active["资源"] = "partial"
+        return active
 
     def _collect_module_contribution(
         self,
@@ -334,6 +341,7 @@ class CardAssembler:
         merged_kv: list[dict[str, Any]] = []
         merged_tables: list[dict[str, Any]] = []
         merged_grid_items: list[dict[str, Any]] = []
+        seen_grid_ids: set[str] = set()
         grid_columns = 3
         grid_label = ""
         merged_meta: dict[str, Any] = {}
@@ -386,6 +394,11 @@ class CardAssembler:
                     grid_label = str(c.grid["label"])
                 for item in c.grid.get("items") or ():
                     if isinstance(item, Mapping):
+                        item_id = str(item.get("id") or "")
+                        if item_id and item_id in seen_grid_ids:
+                            continue
+                        if item_id:
+                            seen_grid_ids.add(item_id)
                         merged_grid_items.append(copy.deepcopy(dict(item)))
             if c.meta:
                 merged_meta.update(copy.deepcopy(c.meta))

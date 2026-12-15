@@ -43,7 +43,12 @@ STAGE_EXECUTION_ORDER: tuple[StageSlot, ...] = (
 
 
 def _infer_primary_card_for_module(module_id: str, capability_id: str) -> str:
-    if module_id == "island.gather" or capability_id == "island.gather":
+    if (
+        module_id == "island.gather"
+        or capability_id == "island.gather"
+        or module_id.startswith("island.gather.")
+        or capability_id.startswith("island.gather.")
+    ):
         return "资源"
     for card_name, sub_mods in COMPOSITE_LOG_CARD_CAPABILITY_MODULES.items():
         if module_id in sub_mods or capability_id in sub_mods:
