@@ -234,3 +234,22 @@ def test_gather_composite_section_resource_card_and_alias_short_circuit_guard() 
         "wechat_vision",
     )
     assert legacy_resources["logCards"]["资源"] == "connected"
+
+
+def test_module_descriptor_infers_target_card_from_capabilities_asset_without_prefix_hardcode() -> None:
+    """ModuleDescriptor.target_card 自动推导严格遵循 capabilities.json 单一静态资产，不依赖 island.gather. 前缀硬编码。"""
+    from backend.engine.core.contracts import ModuleDescriptor
+
+    for mod_id in (
+        "island.gather.salvage",
+        "island.gather.fishing",
+        "island.gather.diving",
+        "island.floater",
+        "island.gather",
+    ):
+        assert ModuleDescriptor(module_id=mod_id).target_card == "资源"
+
+    assert ModuleDescriptor(module_id="island.basic").target_card == "登录与连接"
+    # 未列入 compositeLogCards["资源"] 的任意 island.gather.* 键不得因前缀特判被误归属至「资源」
+    assert ModuleDescriptor(module_id="island.gather.enhance").target_card == ""
+    assert ModuleDescriptor(module_id="island.gather.unknown_probe").target_card == ""

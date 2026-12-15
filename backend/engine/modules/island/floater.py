@@ -27,6 +27,7 @@ from backend.engine.core.contracts import (
 from backend.engine.mock_engine import SHANGHAI_TZ
 from backend.engine.modules.island.gather.materials import (
     build_basic_material_grid,
+    build_resource_card_base_header_stats,
     ensure_basic_material_statuses,
 )
 from backend.engine.pipeline_types import FloaterScanResult
@@ -321,7 +322,10 @@ class IslandFloaterModule(BaseGameplayModule):
                 "title": latest_title,
                 "desc": latest_desc,
             },
-            header_stats=[{"label": "漂浮物", "value": floater_label}],
+            header_stats=[
+                *build_resource_card_base_header_stats(ctx, include_floater_fallback=False),
+                {"label": "漂浮物", "value": floater_label},
+            ],
             kv_list=[
                 {
                     "label": "外海漂浮物冷却",

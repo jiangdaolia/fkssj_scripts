@@ -11,6 +11,6 @@
 
 ## Consequences
 
-- `backend/engine/core/registry.py` 默认注册表切换为显式装配 `island.gather.salvage`、`island.gather.fishing`、`island.gather.diving` 与 `island.floater`，`backend/engine/modules/island/gather/legacy.py` 彻底删除；`backend/assets/capabilities.json`、`backend/engine/capabilities.py` 与 `frontend/src/engine/capabilities.ts` 同步升级为 62 项规范能力键与对称的跨卡别名防短路解析。
+- `backend/engine/core/registry.py` 默认注册表切换为显式装配 `island.gather.salvage`、`island.gather.fishing`、`island.gather.diving` 与 `island.floater`，旧单体 `backend/engine/modules/island/gather.py` 彻底退役并收敛至 `backend/engine/modules/island/gather/` 子包；`backend/assets/capabilities.json`、`backend/engine/capabilities.py` 与 `frontend/src/engine/capabilities.ts` 同步升级为 62 项规范能力键与对称的跨卡别名防短路解析。
 - 共享水位防误判规则（`cap > 0` 唯一判满、未知上限真红条阈值收紧至 `R>185, R-G>85, R-B>85`、纯数字噪点清洗）与会话 `epoch` 级上限缓存沉淀于 `gather/materials.py`，子场景 4 步导航与故障隔离骨架沉淀于 `gather/subscene.py`；全量 7 阶段与单子场景离线回放测试统一迁移至新三模块契约。
 - 本次决策未新增或修改业务领域词汇，`GLOSSARY.md` 保持纯净不变。

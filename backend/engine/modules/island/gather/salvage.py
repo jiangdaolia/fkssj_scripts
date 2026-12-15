@@ -14,17 +14,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-import re
-from typing import Any
-
 from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import (
-    BaseGameplayModule,
-    CardContribution,
     ModuleDescriptor,
-    StageEventContribution,
-    StageModuleOutcome,
     StageSlot,
 )
 from backend.engine.modules.island._supply_helpers import (
@@ -33,18 +25,15 @@ from backend.engine.modules.island._supply_helpers import (
     require_ports,
 )
 from backend.engine.modules.island.gather.materials import (
-    GATHER_WATERMARK_THRESHOLD,
-    build_basic_material_grid,
-    build_resource_card_base_header_stats,
-    ensure_basic_material_statuses,
-    evaluate_scene_trigger,
+    extract_clean_integer_token,
 )
 from backend.engine.modules.island.gather.subscene import (
     SALVAGE_NAV_SPEC,
+    BaseActiveGatherModule,
     GatherPollDecision,
-    run_gather_subscene,
+    GatherSubsceneCallbacks,
 )
-from backend.engine.pipeline_types import BasicMaterialStatus, GatherSceneRun
+from backend.engine.pipeline_types import BasicMaterialStatus
 from backend.vision.ports import CapturedFrame, OcrLine
 
 # 拾荒子场景专属视觉 ROI（894×1674 基准坐标系）
@@ -62,18 +51,6 @@ SALVAGE_CAPSULE_Y_MAX: int = 400
 SALVAGE_HEADER_KEYWORD: str = "拾荒收"
 SALVAGE_CENTER_FULL_KEYWORDS: tuple[str, ...] = ("返航", "全部满仓")
 
-_SKIP_REASON_LABELS: dict[str, str] = {
-    "switch_disabled": "开关未开启",
-    "warehouse_full": "木材/塑料/碎布已满仓",
-    "above_threshold_and_no_gap": "水位已达 80% 且无缺口",
-}
-
-_STOP_REASON_LABELS: dict[str, str] = {
-    "full": "满仓撤回",
-    "target_met": "达标撤回",
-    "max_dwell_reached": "达驻留上限撤回",
-}
-
 
 def _resolve_capsule_material_by_cx(cx: float) -> str:
     if cx < SALVAGE_CAPSULE_WOOD_MAX_CX:
@@ -81,21 +58,6 @@ def _resolve_capsule_material_by_cx(cx: float) -> str:
     if cx <= SALVAGE_CAPSULE_PLASTIC_MAX_CX:
         return "塑料"
     return "碎布"
-
-
-def _extract_capsule_count(text: str) -> int | None:
-    txt = str(text or "").strip()
-    if not txt or any(marker in txt for marker in ("小时", ":", "：")):
-        return None
-    cleaned = re.sub(r"^[^\d]+|[^\d]+$", "", txt)
-    if not cleaned:
-        return None
-    frac_m = re.match(r"^(\d+)\s*/\s*(\d+)$", cleaned)
-    if frac_m:
-        return int(frac_m.group(1))
-    if re.match(r"^\d+$", cleaned):
-        return int(cleaned)
-    return None
 
 
 def parse_salvage_capsules(
@@ -116,7 +78,7 @@ def parse_salvage_capsules(
             continue
 
         is_full_token = ("满仓" in txt) or ("已满" in txt)
-        count_val = None if is_full_token else _extract_capsule_count(txt)
+        count_val = None if is_full_token else extract_clean_integer_token(txt)
         if not is_full_token and count_val is None:
             continue
 
@@ -183,7 +145,7 @@ def _check_salvage_center_full(ctx: CycleContext, frame: CapturedFrame) -> bool:
     return any(kw in center_text for kw in SALVAGE_CENTER_FULL_KEYWORDS)
 
 
-class IslandSalvageModule(BaseGameplayModule):
+class IslandSalvageModule(BaseActiveGatherModule):
     """基地「拾荒」主动补采一等模块（`island.gather.salvage`，负责木材 / 塑料 / 碎布）。"""
 
     descriptor = ModuleDescriptor(
@@ -193,64 +155,9 @@ class IslandSalvageModule(BaseGameplayModule):
         stage_slots=(StageSlot.GATHER,),
         priority=10,
     )
+    nav_spec = SALVAGE_NAV_SPEC
 
-    def __init__(
-        self,
-        *,
-        watermark_threshold: float = GATHER_WATERMARK_THRESHOLD,
-        exit_settle_s: float = 0.6,
-    ) -> None:
-        self.watermark_threshold = float(watermark_threshold)
-        self.exit_settle_s = max(0.0, float(exit_settle_s))
-
-    @staticmethod
-    def _is_enabled(ctx: CycleContext) -> bool:
-        gather_cfg = ctx.get_config_slice("gather")
-        if not isinstance(gather_cfg, Mapping):
-            return False
-        return bool(gather_cfg.get(SALVAGE_NAV_SPEC.config_key, False))
-
-    def _record_skipped_run(self, ctx: CycleContext, reason: str) -> GatherSceneRun:
-        run = GatherSceneRun(
-            scene=SALVAGE_NAV_SPEC.scene,
-            config_key=SALVAGE_NAV_SPEC.config_key,
-            materials=SALVAGE_NAV_SPEC.materials,
-            triggered=False,
-            entered=False,
-            skipped_reason=reason,
-        )
-        ctx.set_module_output(self.descriptor.module_id, run)
-        ctx.gather_scene_runs = (
-            *(r for r in ctx.gather_scene_runs if r.config_key != SALVAGE_NAV_SPEC.config_key),
-            run,
-        )
-        return run
-
-    def should_run(self, ctx: CycleContext) -> tuple[bool, str]:
-        if not self._is_enabled(ctx):
-            self._record_skipped_run(ctx, "switch_disabled")
-            return False, "switch_disabled"
-
-        statuses = ensure_basic_material_statuses(ctx, label_prefix="salvage")
-        should_trigger, skip_reason = evaluate_scene_trigger(
-            statuses,
-            SALVAGE_NAV_SPEC.materials,
-            watermark_threshold=self.watermark_threshold,
-        )
-        if not should_trigger:
-            self._record_skipped_run(ctx, skip_reason)
-            return False, skip_reason
-        return True, ""
-
-    async def execute_stage(
-        self, stage: StageSlot, ctx: CycleContext
-    ) -> StageModuleOutcome | None:
-        if stage != StageSlot.GATHER:
-            return None
-
-        if not ctx.material_statuses_sampled:
-            ensure_basic_material_statuses(ctx, label_prefix="salvage")
-
+    def _build_subscene_callbacks(self, ctx: CycleContext) -> GatherSubsceneCallbacks:
         before_statuses: dict[str, BasicMaterialStatus] = {
             mat: ctx.material_statuses[mat]
             for mat in SALVAGE_NAV_SPEC.materials
@@ -346,125 +253,14 @@ class IslandSalvageModule(BaseGameplayModule):
         ) -> GatherPollDecision:
             return _evaluate_salvage_frame(c, poll_frame, check_target_met=True)
 
-        result = await run_gather_subscene(
-            ctx,
-            SALVAGE_NAV_SPEC,
+        return GatherSubsceneCallbacks(
             verify_entry=verify_salvage_entry,
             poll_evaluator=_poll_evaluator,
             initial_full_check=_initial_full_check,
-            exit_settle_s=self.exit_settle_s,
-        )
-        ctx.set_module_output(self.descriptor.module_id, result.run)
-
-        gained_desc = (
-            "、".join(f"{k}+{v}" for k, v in result.real_gained.items() if v > 0)
-            or "已完成拾荒补采"
-        )
-        stop_label = _STOP_REASON_LABELS.get(result.run.stop_reason, result.run.stop_reason)
-        return StageModuleOutcome(
-            event=StageEventContribution(
-                module="资源",
-                status="success",
-                title=f"拾荒主动补采完成（{stop_label}）",
-                desc=f"拾荒入库：{gained_desc}",
-                meta={
-                    "scenesEntered": list(ctx.gather_scenes_entered),
-                    "gained": dict(ctx.gained_materials),
-                    "salvageGained": dict(result.real_gained),
-                    "salvageStopReason": result.run.stop_reason,
-                    "salvagePolls": result.run.polls_executed,
-                },
-                priority=self.descriptor.priority,
-            ),
-            busy_work=True,
         )
 
-    def build_card(self, ctx: CycleContext) -> CardContribution:
-        now_ms = ctx.now_ms()
-        raw_out = ctx.get_module_output(self.descriptor.module_id)
-        run = raw_out if isinstance(raw_out, GatherSceneRun) else None
-        is_degraded = ctx.degradation.is_module_degraded(self.descriptor.module_id)
-        skip_reason = (
-            run.skipped_reason
-            if (run is not None and run.skipped_reason)
-            else ctx.skipped_modules.get(self.descriptor.module_id, "")
-        )
-
-        if is_degraded:
-            deg_rec = ctx.degradation.get_degraded_module(self.descriptor.module_id)
-            deg_reason = deg_rec.reason if deg_rec is not None else "拾荒模块局部降级"
-            status_badge = "局部降级"
-            detail_text = f"局部降级：{deg_reason}"
-            latest_status = "warning"
-            latest_title = "拾荒子模块已局部降级"
-            latest_desc = deg_reason
-        elif run is not None and run.entered:
-            stop_label = _STOP_REASON_LABELS.get(run.stop_reason, run.stop_reason or "已完成")
-            gained_text = (
-                "、".join(f"{k}+{v}" for k, v in run.gained.items() if v > 0)
-                or "无净增量"
-            )
-            status_badge = stop_label
-            detail_text = f"{gained_text}（{run.stop_reason}）"
-            latest_status = "success"
-            latest_title = f"拾荒主动补采完成（{stop_label}）"
-            latest_desc = f"拾荒入库：{gained_text}"
-        elif skip_reason:
-            skip_label = _SKIP_REASON_LABELS.get(skip_reason, skip_reason)
-            status_badge = f"已跳过({skip_reason})"
-            detail_text = f"{skip_label}（{skip_reason}）"
-            latest_status = "info"
-            latest_title = f"拾荒本轮已跳过（{skip_reason}）"
-            latest_desc = f"拾荒：{skip_label}（{skip_reason}）"
-        else:
-            status_badge = "待巡检"
-            detail_text = "待采样木材/塑料/碎布水位"
-            latest_status = "info"
-            latest_title = "拾荒补采子模块待命"
-            latest_desc = "负责木材、塑料、碎布主动补采"
-
-        header_stats: list[dict[str, Any]] = [
-            *build_resource_card_base_header_stats(ctx, include_floater_fallback=False),
-            {"label": "拾荒", "value": status_badge},
-        ]
-        kv_list: list[dict[str, Any]] = [
-            {"label": "库存上限基准", "value": str(ctx.projection.native_stock_cap)},
-            {
-                "label": "淡水优先补仓水位",
-                "value": str(ctx.projection.factory.fresh_water.effective_stock),
-            },
-            {
-                "label": "本轮主动补采场景",
-                "value": (
-                    "、".join(ctx.gather_scenes_entered)
-                    if ctx.gather_scenes_entered
-                    else "未触发"
-                ),
-            },
-            {"label": "拾荒补采", "value": detail_text},
-        ]
-
-        return CardContribution(
-            card_name="资源",
-            module_id=self.descriptor.module_id,
-            updated_at=now_ms,
-            header_stats=header_stats,
-            kv_list=kv_list,
-            grid=build_basic_material_grid(ctx.material_statuses),
-            latest={
-                "ts": now_ms,
-                "status": latest_status,
-                "title": latest_title,
-                "desc": latest_desc,
-            },
-        )
-
-
-# 兼容别名（对应收敛决议 #60 命名）
-IslandGatherSalvageModule = IslandSalvageModule
 
 __all__ = [
-    "IslandGatherSalvageModule",
     "IslandSalvageModule",
     "SALVAGE_BOTTOM_ROI",
     "SALVAGE_CAPSULES_ROI",

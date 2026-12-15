@@ -23,11 +23,18 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 
 from backend.engine.core.context import CycleContext
+from backend.engine.core.contracts import (
+    BaseGameplayModule,
+    CardContribution,
+    StageEventContribution,
+    StageModuleOutcome,
+    StageSlot,
+)
 from backend.engine.modules.island._supply_helpers import (
     capture_frame,
     click_verified_modal_control,
@@ -38,9 +45,14 @@ from backend.engine.modules.island._supply_helpers import (
     sleep_interruptible,
 )
 from backend.engine.modules.island.gather.materials import (
+    GATHER_WATERMARK_THRESHOLD,
     RESOURCE_STORAGE_CLOSE_X_PT,
     RESOURCE_STORAGE_OPEN_PT,
     RESOURCE_STORAGE_TITLE_ROI,
+    build_basic_material_grid,
+    build_resource_card_base_header_stats,
+    ensure_basic_material_statuses,
+    evaluate_scene_trigger,
     refresh_basic_material_statuses_after_return,
 )
 from backend.engine.pipeline_types import BasicMaterialStatus, GatherSceneRun
@@ -69,6 +81,14 @@ GATHER_GEAR_SPIN_MAD_THRESHOLD: float = 3.0
 
 GATHER_SUBSCENE_RED_BACK_PT: tuple[float, float] = (65.0, 1515.0)
 GATHER_SETTLEMENT_DISMISS_PT: tuple[float, float] = CONGRATS_SAFE_BLANK_PT  # (560.0, 1545.0)
+DEFAULT_GATHER_EXIT_SETTLE_S: float = 0.5
+
+DEFAULT_GATHER_STOP_REASON_LABELS: dict[str, str] = {
+    "full": "满仓撤回",
+    "target_met": "达标撤回",
+    "oxygen_depleted": "耗氧撤回",
+    "max_dwell_reached": "达驻留上限撤回",
+}
 
 GATHER_SETTLEMENT_KEYWORDS: tuple[str, ...] = (
     "恭喜",
@@ -160,12 +180,21 @@ class GatherSubsceneExecutionResult:
     real_gained: dict[str, int]
     auto_outcome: AutoToggleOutcome | None = None
     settlement_dismissed: bool = False
-    go_get_context_used: bool = True
 
 
 EntryVerifier = Callable[[CycleContext, CapturedFrame], bool]
 FullCheckCallback = Callable[[CycleContext, CapturedFrame], str | None]
 PollEvaluator = Callable[[CycleContext, CapturedFrame, int], GatherPollDecision]
+
+
+@dataclass(frozen=True)
+class GatherSubsceneCallbacks:
+    """单个主动补采子场景的进场验真、满仓短路与低频轮询回调集合。"""
+
+    verify_entry: EntryVerifier
+    poll_evaluator: PollEvaluator
+    initial_full_check: FullCheckCallback | None = None
+    post_retry_full_check: FullCheckCallback | None = None
 
 
 def compute_roi_mad(
@@ -320,10 +349,19 @@ async def navigate_to_gather_subscene(
     )
     centered_frame = capture_frame(ctx)
     if ctx.safety is not None:
-        # 显式经由 HudGate 强制引导检测并传入 in_go_get_context=True 豁免合法白色引导手
-        ctx.safety.hud_gate.detect_forced_tutorial(
+        # 显式经由 HudGate 强制引导检测并传入 in_go_get_context=True 豁免合法白色引导手；
+        # 若检测到未豁免的强制引导告警，按标准路径退回干净 HUD 局部降级或触发全局熔断。
+        tutorial_reason = ctx.safety.hud_gate.detect_forced_tutorial(
             centered_frame, in_go_get_context=True
         )
+        if tutorial_reason is not None:
+            await _recover_to_clean_hud_or_trip(
+                ctx,
+                spec=spec,
+                stage=f"stage3_nav_recover_{spec.config_key}_step3",
+                reason=f"前往居中后检测到未豁免强制引导：{tutorial_reason}",
+                in_go_get_context=True,
+            )
 
     # Step 4: 点居中设施 (447, 865) 弹双圆钮，再仅点右圆钮进入子场景（严禁触碰左圆钮「升级」）
     safe_click(
@@ -631,13 +669,236 @@ async def run_gather_subscene(
         real_gained=real_gained,
         auto_outcome=auto_outcome,
         settlement_dismissed=settlement_dismissed,
-        go_get_context_used=True,
     )
+
+
+class BaseActiveGatherModule(BaseGameplayModule):
+    """三主动补采子场景（拾荒 / 钓鱼 / 潜水）共享一等玩法模块基类。
+
+    统一收敛：
+    - 配置开关门控 `_is_enabled`、跳过记录 `_record_skipped_run` 与 `should_run`（统一英文跳过码）；
+    - `StageSlot.GATHER` 槽位执行 `execute_stage`、默认 `exit_settle_s=0.5` 与聚合阶段事件 `meta` 契约；
+    - 「资源」卡片四分支 `build_card`（局部降级 / 已补采 / 已跳过 / 待巡检）及共享顶栏与 `kvList` 结构。
+    """
+
+    nav_spec: GatherSubsceneNavSpec
+    stop_reason_labels: Mapping[str, str] = DEFAULT_GATHER_STOP_REASON_LABELS
+
+    def __init__(
+        self,
+        *,
+        watermark_threshold: float = GATHER_WATERMARK_THRESHOLD,
+        exit_settle_s: float = DEFAULT_GATHER_EXIT_SETTLE_S,
+    ) -> None:
+        self.watermark_threshold = float(watermark_threshold)
+        self.exit_settle_s = max(0.0, float(exit_settle_s))
+
+    @classmethod
+    def _is_enabled(cls, ctx: CycleContext) -> bool:
+        gather_cfg = ctx.get_config_slice("gather")
+        if not isinstance(gather_cfg, Mapping):
+            return False
+        return bool(gather_cfg.get(cls.nav_spec.config_key, False))
+
+    def _skip_reason_label(self, reason: str) -> str:
+        mat_names = "/".join(self.nav_spec.materials)
+        labels = {
+            "switch_disabled": "开关未开启",
+            "warehouse_full": f"{mat_names}已满仓",
+            "above_threshold_and_no_gap": "水位已达 80% 且无缺口",
+        }
+        return labels.get(reason, reason)
+
+    def _record_skipped_run(self, ctx: CycleContext, reason: str) -> GatherSceneRun:
+        run = GatherSceneRun(
+            scene=self.nav_spec.scene,
+            config_key=self.nav_spec.config_key,
+            materials=self.nav_spec.materials,
+            triggered=False,
+            entered=False,
+            skipped_reason=reason,
+        )
+        ctx.set_module_output(self.descriptor.module_id, run)
+        ctx.gather_scene_runs = (
+            *(
+                r
+                for r in ctx.gather_scene_runs
+                if r.config_key != self.nav_spec.config_key
+            ),
+            run,
+        )
+        return run
+
+    def should_run(self, ctx: CycleContext) -> tuple[bool, str]:
+        if not self._is_enabled(ctx):
+            self._record_skipped_run(ctx, "switch_disabled")
+            return False, "switch_disabled"
+
+        statuses = ensure_basic_material_statuses(
+            ctx, label_prefix=f"gather:{self.nav_spec.config_key}"
+        )
+        should_trigger, skip_reason = evaluate_scene_trigger(
+            statuses,
+            self.nav_spec.materials,
+            watermark_threshold=self.watermark_threshold,
+        )
+        if not should_trigger:
+            self._record_skipped_run(ctx, skip_reason)
+            return False, skip_reason
+        return True, ""
+
+    def _build_subscene_callbacks(self, ctx: CycleContext) -> GatherSubsceneCallbacks:
+        raise NotImplementedError
+
+    async def execute_stage(
+        self, stage: StageSlot, ctx: CycleContext
+    ) -> StageModuleOutcome | None:
+        if stage != StageSlot.GATHER:
+            return None
+
+        if not ctx.material_statuses_sampled:
+            ensure_basic_material_statuses(
+                ctx, label_prefix=f"gather:{self.nav_spec.config_key}"
+            )
+
+        callbacks = self._build_subscene_callbacks(ctx)
+        result = await run_gather_subscene(
+            ctx,
+            self.nav_spec,
+            verify_entry=callbacks.verify_entry,
+            poll_evaluator=callbacks.poll_evaluator,
+            initial_full_check=callbacks.initial_full_check,
+            post_retry_full_check=callbacks.post_retry_full_check,
+            exit_settle_s=self.exit_settle_s,
+        )
+        ctx.set_module_output(self.descriptor.module_id, result.run)
+
+        scene = self.nav_spec.scene
+        cfg_key = self.nav_spec.config_key
+        gained_desc = (
+            "、".join(f"{k}+{v}" for k, v in result.real_gained.items() if v > 0)
+            or f"已完成{scene}补采"
+        )
+        stop_label = self.stop_reason_labels.get(
+            result.run.stop_reason, result.run.stop_reason or "已完成"
+        )
+        return StageModuleOutcome(
+            event=StageEventContribution(
+                module="资源",
+                status="success",
+                title=f"{scene}主动补采完成（{stop_label}）",
+                desc=f"{scene}入库：{gained_desc}",
+                meta={
+                    "scenesEntered": list(ctx.gather_scenes_entered),
+                    "gained": dict(ctx.gained_materials),
+                    "scene": scene,
+                    "moduleId": self.descriptor.module_id,
+                    "stopReason": result.run.stop_reason,
+                    "pollsExecuted": result.run.polls_executed,
+                    f"{cfg_key}Gained": dict(result.real_gained),
+                    f"{cfg_key}StopReason": result.run.stop_reason,
+                    f"{cfg_key}Polls": result.run.polls_executed,
+                },
+                priority=self.descriptor.priority,
+            ),
+            busy_work=True,
+        )
+
+    def build_card(self, ctx: CycleContext) -> CardContribution:
+        now_ms = ctx.now_ms()
+        scene = self.nav_spec.scene
+        mat_names = "/".join(self.nav_spec.materials)
+        raw_out = ctx.get_module_output(self.descriptor.module_id)
+        run = raw_out if isinstance(raw_out, GatherSceneRun) else None
+        is_degraded = ctx.degradation.is_module_degraded(self.descriptor.module_id)
+        skip_reason = (
+            run.skipped_reason
+            if (run is not None and run.skipped_reason)
+            else ctx.skipped_modules.get(self.descriptor.module_id, "")
+        )
+
+        if is_degraded:
+            deg_rec = ctx.degradation.get_degraded_module(self.descriptor.module_id)
+            deg_reason = deg_rec.reason if deg_rec is not None else f"{scene}模块局部降级"
+            status_badge = "局部降级"
+            detail_text = f"局部降级：{deg_reason}"
+            latest_status = "warning"
+            latest_title = f"{scene}子模块已局部降级"
+            latest_desc = deg_reason
+        elif run is not None and run.entered:
+            stop_label = self.stop_reason_labels.get(
+                run.stop_reason, run.stop_reason or "已完成"
+            )
+            gained_text = (
+                "、".join(f"{k}+{v}" for k, v in run.gained.items() if v > 0)
+                or "无净增量"
+            )
+            status_badge = stop_label
+            detail_text = f"{gained_text}（{run.stop_reason}）"
+            latest_status = "success"
+            latest_title = f"{scene}主动补采完成（{stop_label}）"
+            latest_desc = f"{scene}入库：{gained_text}"
+        elif skip_reason:
+            skip_label = self._skip_reason_label(skip_reason)
+            status_badge = f"已跳过({skip_reason})"
+            detail_text = f"{skip_label}（{skip_reason}）"
+            latest_status = "info"
+            latest_title = f"{scene}本轮已跳过（{skip_reason}）"
+            latest_desc = f"{scene}：{skip_label}（{skip_reason}）"
+        else:
+            status_badge = "待巡检"
+            detail_text = f"待采样{mat_names}水位"
+            latest_status = "info"
+            latest_title = f"{scene}补采子模块待命"
+            latest_desc = f"负责{mat_names}主动补采"
+
+        header_stats: list[dict[str, Any]] = [
+            *build_resource_card_base_header_stats(ctx, include_floater_fallback=False),
+            {
+                "label": scene,
+                "value": status_badge,
+                **({"color": "amber"} if is_degraded else {}),
+            },
+        ]
+        kv_list: list[dict[str, Any]] = [
+            {"label": "库存上限基准", "value": str(ctx.projection.native_stock_cap)},
+            {
+                "label": "淡水优先补仓水位",
+                "value": str(ctx.projection.factory.fresh_water.effective_stock),
+            },
+            {
+                "label": "本轮主动补采场景",
+                "value": (
+                    "、".join(ctx.gather_scenes_entered)
+                    if ctx.gather_scenes_entered
+                    else "未触发"
+                ),
+            },
+            {"label": f"{scene}补采", "value": detail_text},
+        ]
+
+        return CardContribution(
+            card_name="资源",
+            module_id=self.descriptor.module_id,
+            updated_at=now_ms,
+            header_stats=header_stats,
+            kv_list=kv_list,
+            grid=build_basic_material_grid(ctx.material_statuses),
+            latest={
+                "ts": now_ms,
+                "status": latest_status,
+                "title": latest_title,
+                "desc": latest_desc,
+            },
+        )
 
 
 __all__ = [
     "AutoToggleOutcome",
+    "BaseActiveGatherModule",
     "CENTERED_FACILITY_PT",
+    "DEFAULT_GATHER_EXIT_SETTLE_S",
+    "DEFAULT_GATHER_STOP_REASON_LABELS",
     "DIVING_NAV_SPEC",
     "EntryVerifier",
     "FISHING_NAV_SPEC",
@@ -654,6 +915,7 @@ __all__ = [
     "GO_GET_TITLE_ROI",
     "GatherModuleDegradedError",
     "GatherPollDecision",
+    "GatherSubsceneCallbacks",
     "GatherSubsceneExecutionResult",
     "GatherSubsceneNavSpec",
     "PollEvaluator",

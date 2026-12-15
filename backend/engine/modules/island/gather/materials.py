@@ -61,19 +61,54 @@ FULL_RED_BAR_MIN_R_MINUS_B = 85
 FULL_RED_BAR_MIN_RATIO = 0.08
 
 
-def clean_numeric_material_token(raw_text: str) -> str | None:
-    """清洗主界面无中文名纯数字行的首尾非数字噪点，并过滤含 `+` / `小时` / `:` 的干扰行。"""
+DEFAULT_NUMERIC_REJECT_MARKERS: tuple[str, ...] = ("+", "小时", ":", "：")
+SUBSCENE_NUMERIC_REJECT_MARKERS: tuple[str, ...] = ("小时", ":", "：")
+
+
+def clean_numeric_material_token(
+    raw_text: str,
+    *,
+    reject_markers: Sequence[str] = DEFAULT_NUMERIC_REJECT_MARKERS,
+    reject_ascii_letters: bool = False,
+    allow_fraction: bool = True,
+) -> str | None:
+    """清洗纯数字或 `owned/cap` 行的首尾非数字噪点，并按需过滤 `+` / `小时` / `:` 等干扰标记。"""
     txt = str(raw_text or "").strip()
     if not txt:
         return None
-    if any(marker in txt for marker in ("+", "小时", ":", "：")):
+    if any(marker in txt for marker in reject_markers):
+        return None
+    if reject_ascii_letters and re.search(r"[A-Za-z]", txt):
         return None
     cleaned = re.sub(r"^[^\d]+|[^\d]+$", "", txt)
     if not cleaned:
         return None
-    if re.match(r"^\d+(?:\s*/\s*\d+)?$", cleaned):
+    pattern = r"^\d+(?:\s*/\s*\d+)?$" if allow_fraction else r"^\d+$"
+    if re.match(pattern, cleaned):
         return cleaned
     return None
+
+
+def extract_clean_integer_token(
+    raw_text: str,
+    *,
+    reject_markers: Sequence[str] = SUBSCENE_NUMERIC_REJECT_MARKERS,
+    reject_ascii_letters: bool = False,
+    allow_fraction: bool = True,
+) -> int | None:
+    """基于 `clean_numeric_material_token` 提取子场景胶囊/计数区的去噪整数（`owned/cap` 返回分子）。"""
+    cleaned = clean_numeric_material_token(
+        raw_text,
+        reject_markers=reject_markers,
+        reject_ascii_letters=reject_ascii_letters,
+        allow_fraction=allow_fraction,
+    )
+    if cleaned is None:
+        return None
+    frac_m = re.match(r"^(\d+)\s*/\s*(\d+)$", cleaned)
+    if frac_m:
+        return int(frac_m.group(1))
+    return int(cleaned)
 
 
 def _has_red_full_progress_bar(
@@ -188,10 +223,6 @@ def has_unbounded_pure_digit_material_lines(lines: list[OcrLine]) -> bool:
         if cleaned is not None and "/" not in cleaned:
             pure_digit_count += 1
     return (not named_any) and pure_digit_count > 0
-
-
-# 向后兼容别名
-_has_unbounded_pure_digit_material_lines = has_unbounded_pure_digit_material_lines
 
 
 def parse_basic_material_bar(
@@ -407,6 +438,19 @@ def probe_session_material_caps_if_needed(
     return cached_caps
 
 
+def _build_working_and_physical_fallback(
+    ctx: CycleContext,
+) -> tuple[dict[str, int], dict[str, int]]:
+    """构造当前自由工作库存与还原预留后的物理兜底库存（供初次采样与返基地复采共享）。"""
+    working_stock = extract_free_working_stock(ctx)
+    physical_fallback = dict(ctx.stock)
+    for k, v in working_stock.items():
+        physical_fallback.setdefault(
+            k, v + max(0, int(ctx.reserved_inventory.get(k, 0)))
+        )
+    return working_stock, physical_fallback
+
+
 def ensure_basic_material_statuses(
     ctx: CycleContext,
     *,
@@ -423,12 +467,7 @@ def ensure_basic_material_statuses(
         return ctx.material_statuses
 
     raise_if_interrupted(ctx)
-    working_stock = extract_free_working_stock(ctx)
-    physical_fallback = dict(ctx.stock)
-    for k, v in working_stock.items():
-        physical_fallback.setdefault(
-            k, v + max(0, int(ctx.reserved_inventory.get(k, 0)))
-        )
+    working_stock, physical_fallback = _build_working_and_physical_fallback(ctx)
 
     active_frame = hud_frame if hud_frame is not None else capture_frame(ctx)
     bar_lines = ocr_roi(
@@ -466,12 +505,7 @@ def refresh_basic_material_statuses_after_return(
     """退回基地干净 HUD 后零点击复用干净帧重采 7 行真实库存，按 `入库后 - 进场前` 回写上下文与自由库存。"""
     raise_if_interrupted(ctx)
     prev_statuses = dict(ctx.material_statuses)
-    working_stock = extract_free_working_stock(ctx)
-    physical_fallback = dict(ctx.stock)
-    for k, v in working_stock.items():
-        physical_fallback.setdefault(
-            k, v + max(0, int(ctx.reserved_inventory.get(k, 0)))
-        )
+    working_stock, physical_fallback = _build_working_and_physical_fallback(ctx)
 
     bar_lines = ocr_roi(
         ctx, hud_frame, RAW_MATERIAL_BAR_ROI, roi_name="basic_materials_bar"
@@ -676,13 +710,13 @@ __all__ = [
     "RESOURCE_STORAGE_OPEN_PT",
     "RESOURCE_STORAGE_TITLE_ROI",
     "_has_red_full_progress_bar",
-    "_has_unbounded_pure_digit_material_lines",
     "build_basic_material_grid",
     "build_basic_material_grid_items",
     "build_resource_card_base_header_stats",
     "clean_numeric_material_token",
     "ensure_basic_material_statuses",
     "evaluate_scene_trigger",
+    "extract_clean_integer_token",
     "has_unbounded_pure_digit_material_lines",
     "parse_basic_material_bar",
     "parse_resource_storage_modal",

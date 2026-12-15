@@ -1354,9 +1354,9 @@ async def test_diving_standalone_custom_registry_resource_card_and_stage_event(
     assert "潜水" in res_card["latest"]["title"]
     assert "玻璃+1800" in res_card["latest"]["desc"]
     header_map = {h["label"]: h["value"] for h in res_card["layout"]["headerStats"]}
-    assert "潜水" in header_map and "玻璃+1800" in header_map["潜水"]
+    assert header_map["潜水"] == "满仓撤回"
     kv_map = {k["label"]: k["value"] for k in res_card["layout"]["kvList"]}
-    assert "潜水状态" in kv_map
+    assert "潜水补采" in kv_map and "玻璃+1800" in kv_map["潜水补采"]
     assert len(res_card["layout"]["grid"]["items"]) == 7
 
     ev3 = assembler.build_stage_event(StageSlot.GATHER, ctx)
@@ -1364,7 +1364,9 @@ async def test_diving_standalone_custom_registry_resource_card_and_stage_event(
     assert ev3["module"] == "资源"
     assert "潜水" in ev3["title"]
     assert ev3["meta"]["stopReason"] == "full"
+    assert ev3["meta"]["divingStopReason"] == "full"
     assert ev3["meta"]["gained"] == {"废金属": 800, "玻璃": 1800, "海藻": 700}
+    assert ev3["meta"]["divingGained"] == {"废金属": 800, "玻璃": 1800, "海藻": 700}
 
     # 验证关闭开关跳过时的卡片跳过原因展示
     ctx_skip = _make_ctx(
@@ -1377,7 +1379,8 @@ async def test_diving_standalone_custom_registry_resource_card_and_stage_event(
         sink=sink,
     )
     await orch.run_stage_slot(StageSlot.GATHER, ctx_skip)
+    assert ctx_skip.skipped_modules["island.gather.diving"] == "switch_disabled"
     cards_skip = assembler.assemble_cards(ctx_skip)
     res_skip = cards_skip["资源"]
     assert "switch_disabled" in res_skip["latest"]["title"]
-    assert "网页配置未开启潜水主动补采" in res_skip["latest"]["desc"]
+    assert "开关未开启" in res_skip["latest"]["desc"]
