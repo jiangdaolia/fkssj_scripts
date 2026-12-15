@@ -26,6 +26,7 @@ from backend.engine.core.contracts import (
     TaskState,
     WaitingReason,
 )
+from backend.engine.core.ledger import LedgerFreshness
 from backend.engine.core.registry import ModuleRegistry
 from backend.engine.mock_engine import format_shanghai_day
 from backend.engine.scheduling_projector import SchedulingProjection
@@ -291,7 +292,7 @@ class TaskScheduler:
         self._configured_priorities: dict[str, ConfiguredTaskPriority] = {}
         self._ready_counter: int = 0
         self._current_day_key: str = ""
-        self._standalone_freshness: str = "stale"
+        self._standalone_freshness: LedgerFreshness = LedgerFreshness.STALE
         self._preemption_timeouts: list[dict[str, Any]] = []
         if ledger is not None:
             self.bind_ledger(ledger)
@@ -313,15 +314,15 @@ class TaskScheduler:
     def ledger_freshness(self) -> str:
         if self._ledger is not None:
             return str(self._ledger.freshness.value)
-        return self._standalone_freshness
+        return self._standalone_freshness.value
 
     def mark_ledger_stale(self, *, clear_demands: bool = False) -> None:
-        self._standalone_freshness = "stale"
+        self._standalone_freshness = LedgerFreshness.STALE
         if self._ledger is not None:
             self._ledger.mark_stale(clear_demands=clear_demands)
 
     def mark_ledger_fresh(self) -> None:
-        self._standalone_freshness = "fresh"
+        self._standalone_freshness = LedgerFreshness.FRESH
         if self._ledger is not None:
             self._ledger.mark_fresh()
 
@@ -1533,7 +1534,7 @@ class TaskScheduler:
         return normalized
 
     async def _finalize_bootstrap_if_ready(self, ctx: CycleContext, now_ms: int) -> bool:
-        if self.ledger_freshness != "stale":
+        if self.ledger_freshness != LedgerFreshness.STALE.value:
             return False
         if self._ready_bootstrap_slots(now_ms):
             return False
@@ -1570,7 +1571,7 @@ class TaskScheduler:
         baseline_observed = False
         top_sched = ready_sched[0]
         target_slot: _TaskSlot
-        if top_sched.descriptor.requires_fresh_ledger and self.ledger_freshness == "stale":
+        if top_sched.descriptor.requires_fresh_ledger and self.ledger_freshness == LedgerFreshness.STALE.value:
             ready_boot = self._ready_bootstrap_slots(now_ms)
             if ready_boot:
                 target_slot = ready_boot[0]

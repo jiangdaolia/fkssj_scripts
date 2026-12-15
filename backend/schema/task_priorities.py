@@ -513,14 +513,14 @@ def reconcile_task_priorities_and_demand_priority(
             # Case A: 单边修改 basic.taskPriorities（含一键恢复默认 {}）
             next_dp = sync_demand_priority_from_task_priorities(cur_dp, cur_tp, spec)
             basic["taskPriorities"] = cur_tp
-            _write_synced_demand_priority(merged, next_dp)
+            write_synced_demand_priority(merged, next_dp)
             return
 
         if dp_changed and not tp_changed:
             # Case B: 单边修改 demandPriority
             next_tp = sync_task_priorities_from_demand_priority(cur_tp, cur_dp, prev_dp, spec)
             basic["taskPriorities"] = next_tp
-            _write_synced_demand_priority(merged, cur_dp)
+            write_synced_demand_priority(merged, cur_dp)
             return
 
         if tp_changed and dp_changed:
@@ -528,18 +528,18 @@ def reconcile_task_priorities_and_demand_priority(
             if cur_tp:
                 next_dp = sync_demand_priority_from_task_priorities(cur_dp, cur_tp, spec)
                 basic["taskPriorities"] = cur_tp
-                _write_synced_demand_priority(merged, next_dp)
+                write_synced_demand_priority(merged, next_dp)
             else:
                 next_tp = sync_task_priorities_from_demand_priority({}, cur_dp, prev_dp, spec)
                 basic["taskPriorities"] = next_tp
-                _write_synced_demand_priority(merged, cur_dp)
+                write_synced_demand_priority(merged, cur_dp)
             return
 
         # Case D: 均未变化 -> 仍保底一致性（若已有非空上层且与 dp 存在漂移，静默对齐）
         basic["taskPriorities"] = cur_tp
         if cur_tp:
             aligned_dp = sync_demand_priority_from_task_priorities(cur_dp, cur_tp, spec)
-            _write_synced_demand_priority(merged, aligned_dp)
+            write_synced_demand_priority(merged, aligned_dp)
         return
 
     # 无 previous_config（外部 JSON / 配置分享码 / 回滚导入）：
@@ -551,19 +551,21 @@ def reconcile_task_priorities_and_demand_priority(
     if cur_tp:
         aligned_dp = sync_demand_priority_from_task_priorities(cur_dp, cur_tp, spec)
         basic["taskPriorities"] = cur_tp
-        _write_synced_demand_priority(merged, aligned_dp)
+        write_synced_demand_priority(merged, aligned_dp)
     elif has_dp_in_raw:
         synced_tp = sync_task_priorities_from_demand_priority({}, cur_dp, None, spec)
         basic["taskPriorities"] = synced_tp
-        _write_synced_demand_priority(merged, cur_dp)
+        write_synced_demand_priority(merged, cur_dp)
     else:
         basic["taskPriorities"] = {}
 
 
-def _write_synced_demand_priority(merged: dict[str, Any], next_dp: list[str]) -> None:
-    priority_set = set(next_dp)
-    merged["island"]["factory"]["demandPriority"] = list(next_dp)
-    merged["island"]["farm"]["demandPriority"] = list(next_dp)
+def write_synced_demand_priority(merged: dict[str, Any], next_dp: Sequence[str]) -> None:
+    """将同步后的 `demandPriority` 写回工厂与农田两分支，并按集合子集裁剪各自的 `demandSpeedUpSources`。"""
+    normalized_dp = [str(s) for s in next_dp]
+    priority_set = set(normalized_dp)
+    merged["island"]["factory"]["demandPriority"] = list(normalized_dp)
+    merged["island"]["farm"]["demandPriority"] = list(normalized_dp)
     for branch_key in ("factory", "farm"):
         cur_speed = merged["island"][branch_key].get("demandSpeedUpSources", [])
         if isinstance(cur_speed, list):
@@ -608,4 +610,5 @@ __all__ = [
     "sync_demand_priority_from_task_priorities",
     "sync_task_priorities_from_demand_priority",
     "validate_task_priorities_structure",
+    "write_synced_demand_priority",
 ]
