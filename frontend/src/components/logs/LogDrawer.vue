@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { message } from 'ant-design-vue'
+import { gameAccountsApi } from '../../api/gameAccountsApi'
 import {
   buildRuntimeSnapshotArtifactUrl,
   fetchEvtHistoryWithGoneFallback,
@@ -17,9 +18,9 @@ import {
   consoleStore,
   pauseSingleRole,
   resumeSingleRole,
+  syncRoleSchedulerSummary,
 } from '../../stores/consoleStore'
 import {
-  LOG_POLL_INTERVAL_MS,
   applyEvtStateUpdate,
   applyInitialOrResetHistoryPage,
   applyNewerHistoryPage,
@@ -37,6 +38,14 @@ import {
   sanitizeCardPreferences,
   writeCardPrefsToLocalCache,
 } from '../../engine/logDrawerDomain'
+import {
+  applySchedulerControlResult,
+  findDegradedTasksForModuleCard,
+  formatAdaptivePollCaption,
+  normalizeSchedulerSnapshot,
+  resolveAdaptiveLogPollIntervalMs,
+  shouldShowPreserveSleepHint,
+} from '../../engine/schedulerOverviewDomain'
 import type { RoleProfile } from '../../types/console'
 import type {
   CardPreferences,
@@ -47,6 +56,7 @@ import type {
 } from '../../types/logDrawer'
 import CardManagerModal from './CardManagerModal.vue'
 import LogModuleCard from './LogModuleCard.vue'
+import SchedulerOverviewPanel from './SchedulerOverviewPanel.vue'
 
 const props = defineProps<{
   open: boolean
@@ -67,6 +77,7 @@ const loadingInitial = ref(false)
 const loadingOlder = ref(false)
 const draggingCardModule = ref<string | null>(null)
 const expandedSnapshotEventIds = ref<Record<string, boolean>>({})
+const busyTaskTargetId = ref<string | null>(null)
 
 const cardPrefs = ref<CardPreferences>(sanitizeCardPreferences(null))
 const projectionState = ref<RuntimeProjectionState>(createEmptyRuntimeProjectionState())
@@ -167,6 +178,80 @@ const activeRolePauseState = computed(() => ({
   canResume: canResumeRole(startupRole.value),
 }))
 
+const normalizedScheduler = computed(() =>
+  normalizeSchedulerSnapshot(projectionState.value.scheduler)
+)
+
+const adaptivePollIntervalMs = computed(() =>
+  resolveAdaptiveLogPollIntervalMs({
+    drawerOpen: props.open,
+    isStarted: Boolean(activeRole.value?.isStarted),
+    online: effectiveOnline.value,
+    runStatus: effectiveRunStatus.value,
+    queueState: normalizedScheduler.value?.queueState ?? null,
+    startupActive: startupSeconds.value !== null || startupGraceWaiting.value,
+  })
+)
+
+const adaptivePollCaption = computed(() =>
+  formatAdaptivePollCaption(adaptivePollIntervalMs.value)
+)
+
+async function handleTaskPauseToggle(payload: {
+  targetId: string
+  paused: boolean
+  displayName: string
+}): Promise<void> {
+  const role = activeRole.value
+  if (!role || busyTaskTargetId.value) return
+  busyTaskTargetId.value = payload.targetId
+  try {
+    const result = await gameAccountsApi.setTaskPaused(role.id, payload.targetId, payload.paused)
+    projectionState.value = applySchedulerControlResult(projectionState.value, result)
+    syncRoleSchedulerSummary(role.id, projectionState.value.scheduler)
+    const preserveSleep = shouldShowPreserveSleepHint({
+      isStarted: Boolean(role.isStarted),
+      online: effectiveOnline.value,
+      runStatus: effectiveRunStatus.value,
+    })
+    const actionWord = payload.paused ? '暂停' : '恢复'
+    message.success(
+      preserveSleep
+        ? `已预设${actionWord}「${payload.displayName}」（不打破当前休眠，未修改期望配置）`
+        : `已${actionWord}「${payload.displayName}」（未修改期望配置）`
+    )
+    poller.reschedule()
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : '更新单任务暂停状态失败')
+  } finally {
+    busyTaskTargetId.value = null
+  }
+}
+
+async function handleClearTaskDegradation(payload: {
+  taskId: string
+  displayName: string
+}): Promise<void> {
+  const role = activeRole.value
+  if (!role || busyTaskTargetId.value) return
+  busyTaskTargetId.value = payload.taskId
+  try {
+    const result = await gameAccountsApi.clearTaskDegradation(role.id, payload.taskId)
+    projectionState.value = applySchedulerControlResult(projectionState.value, result)
+    syncRoleSchedulerSummary(role.id, projectionState.value.scheduler)
+    if (result.cleared) {
+      message.success(result.message || `已解除「${payload.displayName}」的任务降级`)
+    } else {
+      message.info(result.message || `「${payload.displayName}」当前无会话内降级状态可解除`)
+    }
+    poller.reschedule()
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : '解除任务降级失败')
+  } finally {
+    busyTaskTargetId.value = null
+  }
+}
+
 async function handleDrawerPauseOrResume(action: 'pause' | 'resume'): Promise<void> {
   if (!activeRole.value) return
   const ok =
@@ -206,6 +291,9 @@ function applySnapshot(payload: EvtStatePayload, receivedAtMs: number) {
   nowTickMs.value = Date.now()
   snapshotClockOffsetMs.value = getServerClockOffsetMs(payload.serverNowMs, receivedAtMs)
   projectionState.value = applyEvtStateUpdate(projectionState.value, payload)
+  if (activeRole.value && projectionState.value.scheduler) {
+    syncRoleSchedulerSummary(activeRole.value.id, projectionState.value.scheduler)
+  }
 }
 
 const bufferedBannerText = computed(() =>
@@ -245,6 +333,7 @@ async function loadFullRoleSnapshotAndHeadHistory(accountId: number): Promise<vo
   projectionState.value = createEmptyRuntimeProjectionState(effectiveEngineType.value)
   eventStream.value = createInitialEventStreamState()
   expandedSnapshotEventIds.value = {}
+  busyTaskTargetId.value = null
   isTimelineAtTop.value = true
 
   try {
@@ -470,11 +559,17 @@ async function handleManualRefresh() {
 }
 
 const poller = createVisibilityAwarePoller({
-  intervalMs: LOG_POLL_INTERVAL_MS,
+  getIntervalMs: () => adaptivePollIntervalMs.value,
   isEnabled: () => props.open && autoRefreshEnabled.value,
   onPoll: async () => {
     await pollDualChannelsIncremental()
   },
+})
+
+watch(adaptivePollIntervalMs, () => {
+  if (props.open && autoRefreshEnabled.value) {
+    poller.reschedule()
+  }
 })
 
 function onDocVisibilityChange() {
@@ -590,7 +685,7 @@ onBeforeUnmount(() => {
               手动暂停
             </a-button>
             <a-checkbox v-model:checked="autoRefreshEnabled">
-              <span style="font-size: 12.5px">60秒自动刷新（后台暂停）</span>
+              <span style="font-size: 12.5px">{{ adaptivePollCaption }}</span>
             </a-checkbox>
             <a-button size="small" @click="cardManagerOpen = true">
               卡片管理 ({{ 25 - hiddenCardCount }}/25)
@@ -649,6 +744,19 @@ onBeforeUnmount(() => {
           :description="bannerState.description"
         />
 
+        <!-- 顶部可折叠「任务调度」总览区：集中展示运行任务、队列状态、下次唤醒、前置建账与活跃队列单任务控制 -->
+        <SchedulerOverviewPanel
+          :scheduler="projectionState.scheduler"
+          :now-ms="effectiveNowMs"
+          :snapshot-updated-at-ms="projectionState.updatedAt"
+          :is-started="Boolean(activeRole?.isStarted)"
+          :online="effectiveOnline"
+          :run-status="effectiveRunStatus"
+          :busy-target-id="busyTaskTargetId"
+          @pause-task="handleTaskPauseToggle"
+          @clear-degraded="handleClearTaskDegradation"
+        />
+
         <a-spin :spinning="loadingInitial">
           <div class="logs-split-grid">
             <!-- 左列：25 类模块卡片列表（支持直接拖拽调整顺序） -->
@@ -687,7 +795,10 @@ onBeforeUnmount(() => {
                       eventStream.moduleCounts[card.module] ||
                       (eventsByModule[card.module]?.length ?? 0)
                     "
+                    :degraded-tasks="findDegradedTasksForModuleCard(normalizedScheduler, card.module)"
+                    :busy-task-target-id="busyTaskTargetId"
                     @filter-module="(mod) => handleSelectCategory(mod)"
+                    @clear-degraded="handleClearTaskDegradation"
                   />
                 </div>
               </div>

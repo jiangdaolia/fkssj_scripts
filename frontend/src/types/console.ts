@@ -41,6 +41,20 @@ export interface RoleCardSummary {
   updatedAtText: string
 }
 
+export type SchedulerQueueState = 'draining' | 'quiescent' | 'idle'
+
+export type SchedulerNextWakeKind = 'regular' | 'p0_schedule' | (string & {}) | null
+
+export interface SchedulerSummaryPayload {
+  queueState: SchedulerQueueState | string
+  runningTaskId: string | null
+  runningDisplayName: string | null
+  nextWakeAtMs: number | null
+  nextWakeKind: SchedulerNextWakeKind
+  pausedCount: number
+  degradedCount: number
+}
+
 export interface RoleRuntimeFields {
   startupReadyAtMs?: number | null
   startupGraceWaiting?: boolean
@@ -65,6 +79,7 @@ export interface RoleProfile extends RoleRuntimeFields {
   engineBinding: EngineBinding
   configRevision: number
   roleCard: RoleCardSummary
+  schedulerSummary?: SchedulerSummaryPayload | null
   createdAt?: number
   updatedAt?: number
 }
@@ -110,6 +125,7 @@ export interface PlayerRecordItem {
     epoch?: string | null
     revision?: number
     updatedAt?: number | null
+    schedulerSummary?: SchedulerSummaryPayload | null
   }
   record: {
     isOnline: boolean

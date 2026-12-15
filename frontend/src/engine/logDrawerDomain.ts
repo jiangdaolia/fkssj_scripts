@@ -295,6 +295,7 @@ export function createEmptyRuntimeProjectionState(
     capabilities: {},
     roleCard: null,
     roleEntities: null,
+    scheduler: null,
     modules: {},
     chat: createEmptyChatProjection(),
   }
@@ -399,6 +400,9 @@ export function applyEvtStateUpdate(
     yieldForegroundApp: payload.yieldForegroundApp,
   }
 
+  const nextScheduler =
+    payload.scheduler !== undefined ? payload.scheduler : baseState.scheduler
+
   if (payload.unchanged && !epochChanged) {
     return {
       ...baseState,
@@ -415,6 +419,7 @@ export function applyEvtStateUpdate(
       roleCard: payload.roleCard ?? baseState.roleCard,
       roleEntities:
         payload.roleEntities !== undefined ? payload.roleEntities : baseState.roleEntities,
+      scheduler: nextScheduler,
     }
   }
 
@@ -447,6 +452,7 @@ export function applyEvtStateUpdate(
     roleCard: payload.roleCard ?? baseState.roleCard,
     roleEntities:
       payload.roleEntities !== undefined ? payload.roleEntities : baseState.roleEntities,
+    scheduler: nextScheduler,
     modules: mergedModules,
     chat: nextChat,
   }
@@ -961,6 +967,7 @@ export function normalizeCardAlert(
 
 export interface VisibilityAwarePollerOptions {
   intervalMs?: number
+  getIntervalMs?: () => number
   isHidden?: () => boolean
   isEnabled?: () => boolean
   onPoll: () => Promise<void> | void
@@ -969,7 +976,11 @@ export interface VisibilityAwarePollerOptions {
 }
 
 export function createVisibilityAwarePoller(options: VisibilityAwarePollerOptions) {
-  const intervalMs = options.intervalMs ?? LOG_POLL_INTERVAL_MS
+  const defaultIntervalMs = options.intervalMs ?? LOG_POLL_INTERVAL_MS
+  const resolveIntervalMs = () => {
+    const raw = options.getIntervalMs ? options.getIntervalMs() : defaultIntervalMs
+    return Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : defaultIntervalMs
+  }
   const isHidden =
     options.isHidden ??
     (() => typeof document !== 'undefined' && Boolean(document.hidden))
@@ -1005,7 +1016,12 @@ export function createVisibilityAwarePoller(options: VisibilityAwarePollerOption
     if (!active) return
     timerId = setTimer(() => {
       void triggerScheduledTickForTest()
-    }, intervalMs)
+    }, resolveIntervalMs())
+  }
+
+  function reschedule(): void {
+    if (!active || inFlight) return
+    scheduleNext()
   }
 
   async function triggerScheduledTickForTest(): Promise<void> {
@@ -1037,6 +1053,7 @@ export function createVisibilityAwarePoller(options: VisibilityAwarePollerOption
   return {
     start,
     stop,
+    reschedule,
     handleVisibilityChange,
     triggerScheduledTickForTest,
   }
