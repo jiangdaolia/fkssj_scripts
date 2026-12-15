@@ -7,6 +7,7 @@ import {
   canResumeRole,
   deriveRoleStatusPresentation,
   getStartupRemainingSeconds,
+  getStaticSchemaOverview,
   isStartupGraceWaiting,
 } from '../engine/roleProfileDomain'
 import {
@@ -32,6 +33,7 @@ const emit = defineEmits<{
 }>()
 
 const batchShareOpen = ref(false)
+const schemaFieldCount = getStaticSchemaOverview().fieldCount
 const startupClockMs = ref(Date.now())
 const effectiveNowMs = computed(() => startupClockMs.value + consoleStore.serverClockOffsetMs)
 const roleCards = computed(() => consoleStore.roles.map((role) => ({
@@ -282,7 +284,7 @@ function isRoleSelected(id: number): boolean {
               </strong>
             </div>
             <div style="display: flex; justify-content: space-between; font-size: 12px; color: #7c909e">
-              <span>期望配置修订 #v{{ role.configRevision }}（672 项已就绪）</span>
+              <span>期望配置修订 #v{{ role.configRevision }}（{{ schemaFieldCount }} 项已就绪）</span>
               <span>快照同步：{{ role.roleCard.updatedAtText }}</span>
             </div>
           </div>
@@ -356,7 +358,7 @@ function isRoleSelected(id: number): boolean {
           <div style="font-size: 40px; line-height: 1; font-weight: 300">+</div>
           <div style="font-size: 16px; font-weight: 500">添加本地角色档案</div>
           <div style="font-size: 12px; opacity: 0.8">
-            免注册登录 · 自动初始化 672 项默认期望配置
+            免注册登录 · 自动初始化 {{ schemaFieldCount }} 项默认期望配置
           </div>
         </div>
       </div>

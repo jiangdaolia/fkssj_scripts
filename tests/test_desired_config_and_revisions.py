@@ -22,7 +22,7 @@ async def test_schema_options_and_account_capabilities_expose_zero_hiding_metada
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://testserver"
         ) as client:
-            # 1. 公开配置 Schema 资产接口：9 大页签、67 个分组、672 项字段（624 可见 + 48 隐藏）
+            # 1. 公开配置 Schema 资产接口：9 大页签、67 个分组、673 项字段（625 可见 + 48 隐藏）
             schema_resp = await client.get("/api/game-config/schema")
             assert schema_resp.status_code == 200
             schema_data = schema_resp.json()["data"]
@@ -40,8 +40,8 @@ async def test_schema_options_and_account_capabilities_expose_zero_hiding_metada
             ]
             assert sum(len(t["groups"]) for t in tabs) == 67
             all_fields = [f for t in tabs for g in t["groups"] for f in g["fields"]]
-            assert len(all_fields) == 672
-            assert sum(1 for f in all_fields if not f.get("hidden")) == 624
+            assert len(all_fields) == 673
+            assert sum(1 for f in all_fields if not f.get("hidden")) == 625
             assert sum(1 for f in all_fields if f.get("hidden")) == 48
 
             # 2. 离线候选词典接口：82 组零空置 options + 6 组子编辑器动态目录

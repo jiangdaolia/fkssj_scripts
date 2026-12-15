@@ -43,7 +43,7 @@ class StaticAssetBundle:
     health_summary: dict[str, Any]
 
     def clone_default_desired_config(self) -> dict[str, Any]:
-        """返回完整 672 项标准默认期望配置树的独立深拷贝。"""
+        """返回完整 673 项标准默认期望配置树的独立深拷贝。"""
         return copy.deepcopy(self.schema["defaults"])
 
     def default_card_preferences(self) -> dict[str, Any]:

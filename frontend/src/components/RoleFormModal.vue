@@ -4,6 +4,7 @@ import { message } from 'ant-design-vue'
 import {
   createDeleteGuardState,
   formatDeleteConfirmButtonText,
+  getStaticSchemaOverview,
   tickDeleteGuardState,
 } from '../engine/roleProfileDomain'
 import { removeRoleProfile, saveRoleFromDraft } from '../stores/consoleStore'
@@ -23,6 +24,7 @@ const emit = defineEmits<{
 
 const submitting = ref(false)
 const deleting = ref(false)
+const schemaFieldCount = getStaticSchemaOverview().fieldCount
 
 const form = reactive<RoleFormDraft>({
   id: undefined,
@@ -151,7 +153,7 @@ async function confirmDelete() {
     <a-alert
       type="info"
       show-icon
-      message="本地免登录角色档案：执行引擎绑定信息（engine_binding）物理存储在期望配置树之外，新建角色自动初始化全部 672 项标准默认期望配置（修订号 #v1）。"
+      :message="`本地免登录角色档案：执行引擎绑定信息（engine_binding）物理存储在期望配置树之外，新建角色自动初始化全部 ${schemaFieldCount} 项标准默认期望配置（修订号 #v1）。`"
       style="margin-bottom: 16px"
     />
 

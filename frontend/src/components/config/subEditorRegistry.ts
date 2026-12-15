@@ -2,6 +2,7 @@ import type { Component } from 'vue'
 
 export type DedicatedSubEditorKey =
   | 'hostingTime'
+  | 'taskPriorities'
   | 'formations'
   | 'supplyHeroes'
   | 'cityWarOrders'

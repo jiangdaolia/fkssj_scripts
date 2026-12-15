@@ -1,7 +1,11 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { getSectionCapability } from '../../engine/capabilities'
-import { satisfyPrerequisites, searchSchemaFields } from '../../engine/schemaEngine'
+import {
+  VISIBLE_SCHEMA_FIELD_COUNT,
+  satisfyPrerequisites,
+  searchSchemaFields,
+} from '../../engine/schemaEngine'
 import type {
   AccountCapabilitiesPayload,
   CatalogPayload,
@@ -49,7 +53,7 @@ function handleUnlockAndSelect(hit: SearchHit) {
 <template>
   <a-modal
     :open="props.open"
-    title="跨页签搜索期望配置（624 项可见交互字段 · NFKC 分词检索）"
+    :title="`跨页签搜索期望配置（${VISIBLE_SCHEMA_FIELD_COUNT} 项可见交互字段 · NFKC 分词检索）`"
     :width="650"
     :footer="null"
     @cancel="emit('update:open', false)"
