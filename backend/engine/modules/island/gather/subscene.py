@@ -31,9 +31,13 @@ from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import (
     BaseGameplayModule,
     CardContribution,
+    FinishScope,
     StageEventContribution,
     StageModuleOutcome,
     StageSlot,
+    TaskEligibility,
+    TaskEventContribution,
+    TaskExecutionOutcome,
 )
 from backend.engine.modules.island._supply_helpers import (
     capture_frame,
@@ -43,6 +47,7 @@ from backend.engine.modules.island._supply_helpers import (
     require_ports,
     safe_click,
     sleep_interruptible,
+    sleep_preemptible,
 )
 from backend.engine.modules.island.gather.materials import (
     GATHER_WATERMARK_THRESHOLD,
@@ -88,6 +93,7 @@ DEFAULT_GATHER_STOP_REASON_LABELS: dict[str, str] = {
     "target_met": "达标撤回",
     "oxygen_depleted": "耗氧撤回",
     "max_dwell_reached": "达驻留上限撤回",
+    "preempted": "让权撤回",
 }
 
 GATHER_SETTLEMENT_KEYWORDS: tuple[str, ...] = (
@@ -545,6 +551,7 @@ async def run_gather_subscene(
     initial_full_check: FullCheckCallback | None = None,
     post_retry_full_check: FullCheckCallback | None = None,
     exit_settle_s: float = 0.5,
+    enable_soft_preempt: bool = False,
 ) -> GatherSubsceneExecutionResult:
     """一站式执行主动补采子场景：4 步导航 -> 第 0 秒满仓/齿轮判别 -> 60s 低频轮询(300s 上限) -> 安全退出 + 零点击差额复采。"""
     raise_if_interrupted(ctx)
@@ -605,14 +612,21 @@ async def run_gather_subscene(
             )
         else:
             auto_enabled = True
+            # 完成 4 步进场并开启「自动」后打点 15s 最小驻留防抖窗起点（P0 强时效事件永远豁免）
+            if enable_soft_preempt:
+                ctx.mark_dwell_started()
 
-    # 4. 每 gather_poll_interval_s (默认 60s) 截 1 帧低频轮询（50 ms 可中断分片，上限 gather_max_dwell_s=300s）
+    # 4. 每 gather_poll_interval_s (默认 60s) 截 1 帧低频轮询（50 ms 可中断/可软抢占分片，上限 gather_max_dwell_s=300s）
     if not stop_reason:
         poll_interval_s = max(0.0, float(ctx.gather_poll_interval_s))
         max_dwell_s = max(0.0, float(ctx.gather_max_dwell_s))
         dwell_start_s = ports.clock.monotonic()
 
         while True:
+            if enable_soft_preempt and ctx.should_preempt():
+                stop_reason = "preempted"
+                break
+
             elapsed_s = ports.clock.monotonic() - dwell_start_s
             remaining_s = max_dwell_s - elapsed_s
             if remaining_s <= 1e-6:
@@ -620,7 +634,12 @@ async def run_gather_subscene(
                 break
 
             wait_s = min(poll_interval_s, remaining_s) if poll_interval_s > 0.0 else 0.0
-            sleep_interruptible(ctx, wait_s)
+            if enable_soft_preempt:
+                if sleep_preemptible(ctx, wait_s, slice_s=0.05):
+                    stop_reason = "preempted"
+                    break
+            else:
+                sleep_interruptible(ctx, wait_s)
             poll_frame = capture_frame(ctx)
             polls_executed += 1
 
@@ -747,8 +766,129 @@ class BaseActiveGatherModule(BaseGameplayModule):
             return False, skip_reason
         return True, ""
 
-    def _build_subscene_callbacks(self, ctx: CycleContext) -> GatherSubsceneCallbacks:
+    def _build_subscene_callbacks(
+        self,
+        ctx: CycleContext,
+        *,
+        full_only_mode: bool = False,
+    ) -> GatherSubsceneCallbacks:
         raise NotImplementedError
+
+    def _primary_task_id(self) -> str:
+        tds = self.task_descriptors()
+        return tds[0].task_id if tds else f"{self.descriptor.module_id}:collect"
+
+    def _are_managed_materials_full(self, ctx: CycleContext) -> bool:
+        mat_statuses = [
+            ctx.material_statuses[m]
+            for m in self.nav_spec.materials
+            if m in ctx.material_statuses
+        ]
+        return len(mat_statuses) == len(self.nav_spec.materials) and all(
+            st.is_full for st in mat_statuses
+        )
+
+    def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
+        if task_id != self._primary_task_id():
+            return TaskEligibility.disabled(f"未知任务: {task_id}")
+        if not self._is_enabled(ctx):
+            return TaskEligibility.disabled("switch_disabled")
+        # 正式废除旧 <80% 抢跑规则：只要未全部满仓即保持可调度，缺口时经账本继承至 P1，无缺口时在 P3 末尾兜底补满
+        if ctx.material_statuses_sampled and self._are_managed_materials_full(ctx):
+            return TaskEligibility.finished_cycle("warehouse_full")
+        return TaskEligibility.runnable()
+
+    async def execute_task(
+        self, task_id: str, ctx: CycleContext
+    ) -> TaskExecutionOutcome:
+        if task_id != self._primary_task_id():
+            return TaskExecutionOutcome.completed(
+                finish_scope=FinishScope.CYCLE, made_progress=False
+            )
+
+        if not ctx.material_statuses_sampled:
+            ensure_basic_material_statuses(
+                ctx, label_prefix=f"gather:{self.nav_spec.config_key}"
+            )
+
+        if self._are_managed_materials_full(ctx):
+            self._record_skipped_run(ctx, "warehouse_full")
+            if ctx.ledger is not None:
+                for m in self.nav_spec.materials:
+                    ctx.ledger.mark_stock_capped(m, is_raw_full=True)
+            return TaskExecutionOutcome.completed(
+                finish_scope=FinishScope.CYCLE,
+                made_progress=False,
+            )
+
+        callbacks = self._build_subscene_callbacks(ctx, full_only_mode=True)
+        result = await run_gather_subscene(
+            ctx,
+            self.nav_spec,
+            verify_entry=callbacks.verify_entry,
+            poll_evaluator=callbacks.poll_evaluator,
+            initial_full_check=callbacks.initial_full_check,
+            post_retry_full_check=callbacks.post_retry_full_check,
+            exit_settle_s=self.exit_settle_s,
+            enable_soft_preempt=True,
+        )
+        ctx.set_module_output(self.descriptor.module_id, result.run)
+
+        scene = self.nav_spec.scene
+        cfg_key = self.nav_spec.config_key
+        total_gained = sum(v for v in result.real_gained.values() if v > 0)
+        gained_desc = (
+            "、".join(f"{k}+{v}" for k, v in result.real_gained.items() if v > 0)
+            or f"已完成{scene}补采"
+        )
+        stop_label = self.stop_reason_labels.get(
+            result.run.stop_reason, result.run.stop_reason or "已完成"
+        )
+        ev = (
+            TaskEventContribution(
+                module="资源",
+                status="success",
+                title=f"{scene}主动补采完成（{stop_label}）",
+                desc=f"{scene}入库：{gained_desc}",
+                meta={
+                    "scenesEntered": list(ctx.gather_scenes_entered),
+                    "gained": dict(ctx.gained_materials),
+                    "scene": scene,
+                    "moduleId": self.descriptor.module_id,
+                    "stopReason": result.run.stop_reason,
+                    "pollsExecuted": result.run.polls_executed,
+                    f"{cfg_key}Gained": dict(result.real_gained),
+                    f"{cfg_key}StopReason": result.run.stop_reason,
+                    f"{cfg_key}Polls": result.run.polls_executed,
+                },
+            )
+            if total_gained > 0
+            else None
+        )
+
+        if result.run.stop_reason == "preempted":
+            return TaskExecutionOutcome.preempted(
+                made_progress=total_gained > 0,
+                resume_context={
+                    "stopReason": "preempted",
+                    "gained": dict(result.real_gained),
+                },
+                event=ev,
+            )
+
+        return TaskExecutionOutcome.completed(
+            finish_scope=FinishScope.CYCLE,
+            made_progress=total_gained > 0,
+            event=ev,
+        )
+
+    async def recover_to_clean_hud(self, task_id: str, ctx: CycleContext) -> None:
+        _ = task_id
+        if ctx.safety is not None:
+            await ctx.safety.resolve_connectivity_and_hud(
+                desired_config=ctx.desired_config,
+                stage=f"task_recover_{self.descriptor.module_id}",
+            )
 
     async def execute_stage(
         self, stage: StageSlot, ctx: CycleContext
@@ -810,7 +950,9 @@ class BaseActiveGatherModule(BaseGameplayModule):
         mat_names = "/".join(self.nav_spec.materials)
         raw_out = ctx.get_module_output(self.descriptor.module_id)
         run = raw_out if isinstance(raw_out, GatherSceneRun) else None
-        is_degraded = ctx.degradation.is_module_degraded(self.descriptor.module_id)
+        primary_tid = self._primary_task_id()
+        is_task_deg = ctx.degradation.is_task_degraded(primary_tid)
+        is_degraded = ctx.degradation.is_module_degraded(self.descriptor.module_id) or is_task_deg
         skip_reason = (
             run.skipped_reason
             if (run is not None and run.skipped_reason)
@@ -818,8 +960,13 @@ class BaseActiveGatherModule(BaseGameplayModule):
         )
 
         if is_degraded:
+            task_deg_rec = ctx.degradation.get_degraded_task(primary_tid)
             deg_rec = ctx.degradation.get_degraded_module(self.descriptor.module_id)
-            deg_reason = deg_rec.reason if deg_rec is not None else f"{scene}模块局部降级"
+            deg_reason = (
+                task_deg_rec.reason
+                if task_deg_rec is not None
+                else (deg_rec.reason if deg_rec is not None else f"{scene}模块局部降级")
+            )
             status_badge = "局部降级"
             detail_text = f"局部降级：{deg_reason}"
             latest_status = "warning"
