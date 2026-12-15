@@ -1221,3 +1221,61 @@ async def test_subscene_fault_isolation_degradation_vs_full_shortcut_vs_circuit_
         )
     # 满仓短路绝不进入 60s 轮询，仅发生门禁防抖短时推进
     assert (bundle6.clock.monotonic() - t_before) < 5.0
+
+
+def test_active_gather_three_modules_share_unified_contract_and_defaults(tmp_path) -> None:
+    """拾荒/钓鱼/潜水三主动补采模块共享统一基类契约：默认 exit_settle_s、英文跳过码与一致的卡片 kvList/headerStats 结构。"""
+    from backend.engine.core import CycleContext, ModuleRegistry
+    from backend.engine.modules.island.gather import (
+        IslandDivingModule,
+        IslandFishingModule,
+        IslandSalvageModule,
+    )
+    from backend.engine.protocol import EngineSink
+    from backend.engine.scheduling_projector import project_scheduling_config
+    from backend.store.database import StateStore
+
+    store_db = StateStore(tmp_path / "unified_gather_contract.db")
+    acc = store_db.create_account(
+        nickname="三采集统一契约号",
+        channel="wechat",
+        server_name="1区",
+        server_no="1",
+        account_code="gather-unified-contract",
+        sort_order=1,
+        engine_binding={"engineType": "wechat_vision", "windowTitle": "疯狂水世界"},
+        default_desired_config={},
+        default_card_prefs={},
+    )
+    sink = EngineSink(store_db)
+    mods = [IslandSalvageModule(), IslandFishingModule(), IslandDivingModule()]
+
+    # 1. 三模块默认 exit_settle_s 一致，且共享统一 execute_stage 入口
+    assert len({m.exit_settle_s for m in mods}) == 1
+    assert mods[0].exit_settle_s == pytest.approx(0.5)
+
+    # 2. 关闭开关时三模块均返回统一英文跳过码 switch_disabled，且 build_card 输出一致的 kvList 键集
+    reg = ModuleRegistry(mods)
+    cfg = {"gather": {"salvage": False, "fishing": False, "diving": False}}
+    ctx = CycleContext(
+        account_id=int(acc["id"]),
+        epoch="ep-unified-1",
+        day_key="2025-12-13",
+        desired_config=cfg,
+        projection=project_scheduling_config(cfg, module_registry=reg),
+        sink=sink,
+    )
+    for mod, scene in zip(mods, ("拾荒", "钓鱼", "潜水")):
+        ok, reason = mod.should_run(ctx)
+        assert ok is False
+        assert reason == "switch_disabled"
+        ctx.skipped_modules[mod.descriptor.module_id] = reason
+        card = mod.build_card(ctx)
+        assert card is not None
+        kv_labels = [k["label"] for k in card.kv_list]
+        assert kv_labels == ["库存上限基准", "淡水优先补仓水位", "本轮主动补采场景", f"{scene}补采"]
+        header_labels = [h["label"] for h in card.header_stats]
+        assert header_labels == ["战力", "金币", "钻石", "收集器", scene]
+        assert card.latest is not None
+        assert "switch_disabled" in card.latest["title"]
+        assert "开关未开启" in card.latest["desc"]

@@ -13,18 +13,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from dataclasses import dataclass
 import re
-from typing import Any
 
 from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import (
-    BaseGameplayModule,
-    CardContribution,
     ModuleDescriptor,
-    StageEventContribution,
-    StageModuleOutcome,
     StageSlot,
 )
 from backend.engine.modules.island._supply_helpers import (
@@ -34,18 +28,14 @@ from backend.engine.modules.island._supply_helpers import (
     sleep_interruptible,
 )
 from backend.engine.modules.island.gather.materials import (
-    GATHER_WATERMARK_THRESHOLD,
-    build_basic_material_grid,
-    build_resource_card_base_header_stats,
-    ensure_basic_material_statuses,
-    evaluate_scene_trigger,
+    extract_clean_integer_token,
 )
 from backend.engine.modules.island.gather.subscene import (
     DIVING_NAV_SPEC,
+    BaseActiveGatherModule,
     GatherPollDecision,
-    run_gather_subscene,
+    GatherSubsceneCallbacks,
 )
-from backend.engine.pipeline_types import GatherSceneRun
 from backend.vision.ports import CapturedFrame, OcrLine
 
 # ---------------------------------------------------------------------------
@@ -68,18 +58,6 @@ DIVING_CAPSULE_MID_MAX_X: float = 570.0
 DIVING_TRANSITION_RETRY_WAIT_S: float = 2.5
 
 _HHMMSS_RE = re.compile(r"(\d{2})\s*[:：]\s*(\d{2})\s*[:：]\s*(\d{2})")
-
-_STOP_REASON_LABELS: dict[str, str] = {
-    "full": "三项全满仓主动撤回",
-    "oxygen_depleted": "氧气耗尽安全撤回",
-    "max_dwell_reached": "达到驻留上限安全撤回",
-}
-
-_SKIP_REASON_LABELS: dict[str, str] = {
-    "switch_disabled": "网页配置未开启潜水主动补采",
-    "warehouse_full": "废金属、玻璃、海藻均已满仓，跳过潜水",
-    "above_threshold_and_no_gap": "废金属、玻璃、海藻水位均达到 80% 且无需求缺口，跳过潜水",
-}
 
 
 @dataclass(frozen=True)
@@ -166,9 +144,8 @@ def parse_diving_capsules(
             continue
 
         is_full = "满仓" in txt
-        cleaned_digits = re.sub(r"^[^\d]+|[^\d]+$", "", txt)
-        has_int = bool(cleaned_digits) and bool(re.fullmatch(r"\d+", cleaned_digits))
-        if not is_full and not has_int:
+        val = None if is_full else extract_clean_integer_token(txt, allow_fraction=False)
+        if not is_full and val is None:
             continue
 
         mat_name = _resolve_capsule_material(line, roi_x1=roi_x1, assigned=assigned)
@@ -178,8 +155,8 @@ def parse_diving_capsules(
 
         if is_full:
             full_materials.add(mat_name)
-        elif has_int:
-            values[mat_name] = int(cleaned_digits)
+        elif val is not None:
+            values[mat_name] = val
 
     return DivingCapsuleSnapshot(
         values=values,
@@ -270,7 +247,7 @@ def _evaluate_diving_poll(
     )
 
 
-class IslandDivingModule(BaseGameplayModule):
+class IslandDivingModule(BaseActiveGatherModule):
     """基地深海原料（废金属 / 玻璃 / 海藻）独立一等主动补采模块（`island.gather.diving`）。"""
 
     descriptor = ModuleDescriptor(
@@ -280,179 +257,15 @@ class IslandDivingModule(BaseGameplayModule):
         stage_slots=(StageSlot.GATHER,),
         priority=30,
     )
+    nav_spec = DIVING_NAV_SPEC
 
-    def __init__(
-        self,
-        *,
-        watermark_threshold: float = GATHER_WATERMARK_THRESHOLD,
-        exit_settle_s: float = 0.5,
-    ) -> None:
-        self.watermark_threshold = float(watermark_threshold)
-        self.exit_settle_s = max(0.0, float(exit_settle_s))
-
-    @staticmethod
-    def _is_enabled(ctx: CycleContext) -> bool:
-        gather_cfg = ctx.get_config_slice("gather")
-        if not isinstance(gather_cfg, Mapping):
-            return False
-        return bool(gather_cfg.get(DIVING_NAV_SPEC.config_key, False))
-
-    def _record_skipped_run(self, ctx: CycleContext, skip_code: str) -> None:
-        run_record = GatherSceneRun(
-            scene=DIVING_NAV_SPEC.scene,
-            config_key=DIVING_NAV_SPEC.config_key,
-            materials=DIVING_NAV_SPEC.materials,
-            triggered=False,
-            entered=False,
-            skipped_reason=skip_code,
-        )
-        ctx.set_module_output(self.descriptor.module_id, run_record)
-        existing = [
-            r for r in ctx.gather_scene_runs if r.config_key != DIVING_NAV_SPEC.config_key
-        ]
-        ctx.gather_scene_runs = (*existing, run_record)
-
-    def should_run(self, ctx: CycleContext) -> tuple[bool, str]:
-        if not self._is_enabled(ctx):
-            self._record_skipped_run(ctx, "switch_disabled")
-            return False, _SKIP_REASON_LABELS["switch_disabled"]
-
-        statuses = ensure_basic_material_statuses(ctx, label_prefix="gather:diving")
-        should_trigger, skip_code = evaluate_scene_trigger(
-            statuses,
-            DIVING_NAV_SPEC.materials,
-            watermark_threshold=self.watermark_threshold,
-        )
-        if not should_trigger:
-            self._record_skipped_run(ctx, skip_code)
-            return False, _SKIP_REASON_LABELS.get(skip_code, skip_code)
-
-        return True, ""
-
-    async def run(self, ctx: CycleContext) -> StageModuleOutcome | None:
-        ensure_basic_material_statuses(ctx, label_prefix="gather:diving")
-        result = await run_gather_subscene(
-            ctx,
-            DIVING_NAV_SPEC,
+    def _build_subscene_callbacks(self, ctx: CycleContext) -> GatherSubsceneCallbacks:
+        _ = ctx
+        return GatherSubsceneCallbacks(
             verify_entry=verify_diving_entry,
             poll_evaluator=_evaluate_diving_poll,
             initial_full_check=_inspect_diving_immediate_stop,
             post_retry_full_check=_inspect_diving_immediate_stop,
-            exit_settle_s=self.exit_settle_s,
-        )
-        ctx.set_module_output(self.descriptor.module_id, result.run)
-
-        stop_label = _STOP_REASON_LABELS.get(
-            result.run.stop_reason, result.run.stop_reason or "自动补采完成"
-        )
-        gained_desc = (
-            "、".join(f"{k}+{v}" for k, v in result.real_gained.items() if v > 0)
-            or "无新增入库"
-        )
-        return StageModuleOutcome(
-            event=StageEventContribution(
-                module="资源",
-                status="success",
-                title=f"潜水主动补采完成（{stop_label}）",
-                desc=f"补采成果：{gained_desc} · 轮询 {result.run.polls_executed} 次",
-                priority=self.descriptor.priority,
-                meta={
-                    "scene": DIVING_NAV_SPEC.scene,
-                    "moduleId": self.descriptor.module_id,
-                    "stopReason": result.run.stop_reason,
-                    "pollsExecuted": result.run.polls_executed,
-                    "autoEnabled": result.run.auto_enabled,
-                    "gained": dict(result.real_gained),
-                    "settlementDismissed": result.settlement_dismissed,
-                },
-            ),
-            busy_work=True,
-        )
-
-    def build_card(self, ctx: CycleContext) -> CardContribution:
-        now_ms = ctx.now_ms()
-        raw_out = ctx.get_module_output(self.descriptor.module_id)
-        run_rec = raw_out if isinstance(raw_out, GatherSceneRun) else None
-        skip_msg = ctx.skipped_modules.get(self.descriptor.module_id, "")
-        is_degraded = ctx.degradation.is_module_degraded(self.descriptor.module_id)
-
-        header_stats = build_resource_card_base_header_stats(
-            ctx, include_floater_fallback=False
-        )
-        grid = build_basic_material_grid(ctx.material_statuses)
-
-        if is_degraded:
-            deg_rec = ctx.degradation.get_degraded_module(self.descriptor.module_id)
-            deg_reason = (
-                deg_rec.reason if deg_rec is not None else "潜水子模块异常已局部降级"
-            )
-            diving_stat_val = "局部降级"
-            kv_val = f"局部降级：{deg_reason}"
-            latest_status = "warning"
-            latest_title = "潜水主动补采已局部降级"
-            latest_desc = deg_reason
-        elif run_rec is not None and run_rec.entered:
-            stop_label = _STOP_REASON_LABELS.get(
-                run_rec.stop_reason, run_rec.stop_reason or "已完成"
-            )
-            gained_text = (
-                "、".join(f"{k}+{v}" for k, v in run_rec.gained.items() if v > 0)
-                or "无新增入库"
-            )
-            diving_stat_val = (
-                f"已补采({gained_text})"
-                if any(v > 0 for v in run_rec.gained.values())
-                else f"已撤回({run_rec.stop_reason or 'done'})"
-            )
-            kv_val = f"{stop_label} · {gained_text} · 轮询 {run_rec.polls_executed} 次"
-            latest_status = "success"
-            latest_title = f"潜水主动补采完成（{stop_label}）"
-            latest_desc = f"采集入库：{gained_text} · 轮询 {run_rec.polls_executed} 次"
-        elif run_rec is not None and run_rec.skipped_reason:
-            code = run_rec.skipped_reason
-            human_desc = skip_msg or _SKIP_REASON_LABELS.get(code, code)
-            diving_stat_val = f"已跳过({code})"
-            kv_val = f"已跳过({code}) · {human_desc}"
-            latest_status = "info"
-            latest_title = f"潜水本轮已跳过（{code}）"
-            latest_desc = human_desc
-        elif skip_msg:
-            diving_stat_val = "已跳过"
-            kv_val = f"已跳过 · {skip_msg}"
-            latest_status = "info"
-            latest_title = f"潜水本轮已跳过：{skip_msg}"
-            latest_desc = skip_msg
-        else:
-            diving_stat_val = "待命"
-            kv_val = "待命（废金属 / 玻璃 / 海藻）"
-            latest_status = "info"
-            latest_title = "潜水主动补采子模块待命"
-            latest_desc = "负责废金属、玻璃、海藻自动潜水补采"
-
-        header_stats.append(
-            {
-                "label": "潜水",
-                "value": diving_stat_val,
-                **({"color": "amber"} if is_degraded else {}),
-            }
-        )
-        kv_list: list[dict[str, Any]] = [
-            {"label": "潜水状态", "value": kv_val},
-        ]
-
-        return CardContribution(
-            card_name="资源",
-            module_id=self.descriptor.module_id,
-            updated_at=now_ms,
-            header_stats=header_stats,
-            kv_list=kv_list,
-            grid=grid,
-            latest={
-                "ts": now_ms,
-                "status": latest_status,
-                "title": latest_title,
-                "desc": latest_desc,
-            },
         )
 
 

@@ -1182,3 +1182,104 @@ async def test_island_floater_lazy_samples_basic_materials_when_all_stage3_switc
     assert ctx_open.floater_result.floaters_clicked >= 1
     assert bundle_open.window.stream_start_count == 1
     bundle_open.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
+
+
+@pytest.mark.asyncio
+async def test_island_floater_solo_resource_card_includes_base_header_stats_and_dedups_in_full_registry(
+    tmp_path: Path,
+) -> None:
+    """仅注册 IslandFloaterModule 单模块时，「资源」卡片完整包含战力/金币/钻石/收集器/漂浮物与 7 类基础原料网格，且全量组合零重复。"""
+    from backend.engine.modules.island.floater import IslandFloaterModule
+    from backend.engine.modules.island.gather.diving import IslandDivingModule
+    from backend.engine.modules.island.gather.fishing import IslandFishingModule
+    from backend.engine.modules.island.gather.salvage import IslandSalvageModule
+    from backend.engine.pipeline_types import CollectorSnapshot, TopBarObservation
+
+    store, sink, acc_id, _, _ = _create_test_accounts(tmp_path)
+    store.begin_account_start(acc_id)
+    await sink.activate_epoch(acc_id, "ep-flt-solo-card")
+
+    tpl_store = VisionTemplateStore()
+    f_sea_hud = _make_sea_frame_with_floater(tpl_store, 470, 960)
+    t0_ms = _shanghai_ms(2025, 12, 13, 15, 0)
+    bundle = build_offline_platform_ports(
+        frames=[("sea_hud_solo", f_sea_hud)],
+        template_store=tpl_store,
+        jitter_scale=0.0,
+        start_wall_ms=t0_ms,
+        repeat_last=True,
+    )
+    bundle.ocr.register(
+        "sea_hud_solo",
+        "basic_materials_bar",
+        [
+            OcrLine("鱼: 200/500", 0.99),
+            OcrLine("塑料: 500/500 已满仓", 0.99),
+            OcrLine("木材: 500/500 已满仓", 0.99),
+            OcrLine("碎布: 500/500 已满仓", 0.99),
+            OcrLine("废金属: 500/500 已满仓", 0.99),
+            OcrLine("玻璃: 500/500 已满仓", 0.99),
+            OcrLine("海藻: 500/500 已满仓", 0.99),
+        ],
+    )
+
+    solo_registry = ModuleRegistry([IslandFloaterModule()])
+    cfg = {"gather": {"floater": True, "floaterCollectWhenFull": False}}
+    safety = SafetyRuntime(
+        ports=bundle.ports,
+        account_id=acc_id,
+        epoch="ep-flt-solo-card",
+        sink=sink,
+    )
+    orch = CycleOrchestrator(
+        registry=solo_registry,
+        ports=bundle.ports,
+        safety=safety,
+        sink=sink,
+        account_id=acc_id,
+        projection=project_scheduling_config(cfg, module_registry=solo_registry),
+        floater_scan_frames=3,
+    )
+
+    out = await orch.run_guarded_cycle(desired_config=cfg)
+    assert out.status == "completed"
+    ctx: CycleContext = out.result
+    ctx.top_bar = TopBarObservation(
+        level=42,
+        power_text="320万",
+        gold_text="8.8万",
+        diamond_text="1500",
+    )
+    ctx.collector = CollectorSnapshot(claimed=True)
+
+    solo_cards = CardAssembler(solo_registry, engine_type="wechat_vision").assemble_cards(ctx)
+    assert set(solo_cards.keys()) == {"资源"}
+    solo_layout = solo_cards["资源"]["layout"]
+    solo_header_labels = [h["label"] for h in solo_layout["headerStats"]]
+    assert solo_header_labels == ["战力", "金币", "钻石", "收集器", "漂浮物"]
+    solo_header_map = {h["label"]: h["value"] for h in solo_layout["headerStats"]}
+    assert solo_header_map["战力"] == "320万"
+    assert solo_header_map["金币"] == "8.8万"
+    assert solo_header_map["钻石"] == "1500"
+    assert solo_header_map["收集器"] == "已收取"
+    assert solo_header_map["漂浮物"].startswith("已打捞 ")
+    solo_grid_ids = [item["id"] for item in solo_layout["grid"]["items"]]
+    assert len(solo_grid_ids) == 7 and len(set(solo_grid_ids)) == 7
+
+    # 与三主动补采全量组合装配时，headerStats 与 grid["items"] 均保持零重复
+    full_registry = ModuleRegistry(
+        [
+            IslandSalvageModule(),
+            IslandFishingModule(),
+            IslandDivingModule(),
+            IslandFloaterModule(),
+        ]
+    )
+    full_cards = CardAssembler(full_registry, engine_type="wechat_vision").assemble_cards(ctx)
+    full_layout = full_cards["资源"]["layout"]
+    full_header_labels = [h["label"] for h in full_layout["headerStats"]]
+    assert full_header_labels == ["战力", "金币", "钻石", "收集器", "拾荒", "钓鱼", "潜水", "漂浮物"]
+    assert len(full_header_labels) == len(set(full_header_labels))
+    full_grid_ids = [item["id"] for item in full_layout["grid"]["items"]]
+    assert len(full_grid_ids) == 7 and len(set(full_grid_ids)) == 7
+    bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
