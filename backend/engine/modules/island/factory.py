@@ -18,6 +18,9 @@ from collections.abc import Mapping, Sequence
 import re
 from typing import Any, Literal
 
+import cv2
+import numpy as np
+
 from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import (
     BaseGameplayModule,
@@ -41,6 +44,7 @@ from backend.engine.modules.island._supply_helpers import (
     pause_instant_craft,
     raise_if_interrupted,
     safe_click,
+    safe_drag,
     sync_working_stock_to_context,
 )
 from backend.engine.pipeline_types import (
@@ -59,20 +63,33 @@ from backend.engine.recipe_dag import (
 from backend.vision.pipeline import parse_fraction
 from backend.vision.ports import CapturedFrame, OcrLine
 
-# 基准 894×1674 坐标系 ROI 与安全点击点（绝不触碰 factory_slot1_speedup 与 factory_auto_produce_vip）
+# 基准 894×1674 坐标系 ROI 与安全点击点（绝不触碰 factory_slot1_speedup 与 factory_auto_produce_vip 等 10 类硬黑名单）
 START_FACTORY_PT: tuple[float, float] = (680.0, 1220.0)
+FALLBACK_START_FACTORY_PT: tuple[float, float] = (495.0, 1362.0)
 FACTORY_PREV_ARROW_PT: tuple[float, float] = (42.0, 395.0)
 FACTORY_NEXT_ARROW_PT: tuple[float, float] = (852.0, 395.0)
-FACTORY_CLAIMABLE_PT: tuple[float, float] = (805.0, 580.0)
+FACTORY_CLAIMABLE_PT: tuple[float, float] = (720.0, 580.0)
 
 FACTORY_TITLE_ROI: tuple[int, int, int, int] = (200, 718, 700, 788)
-FACTORY_CLAIMABLE_ROI: tuple[int, int, int, int] = (740, 560, 880, 665)
-FACTORY_DETAIL_ROI: tuple[int, int, int, int] = (185, 1260, 480, 1435)
+FACTORY_CLAIMABLE_ROI: tuple[int, int, int, int] = (620, 560, 840, 690)
+FACTORY_DETAIL_ROI: tuple[int, int, int, int] = (220, 1260, 500, 1440)
 FACTORY_QUEUE_ROI: tuple[int, int, int, int] = (110, 795, 845, 920)
-FACTORY_SLOT1_COUNTDOWN_ROI: tuple[int, int, int, int] = (115, 910, 240, 965)
+FACTORY_SLOT1_COUNTDOWN_ROI: tuple[int, int, int, int] = (40, 895, 160, 945)
 
-FACTORY_RECIPE_SLOT_XS: tuple[float, ...] = (140.0, 260.0, 380.0, 500.0, 620.0)
-FACTORY_RECIPE_SLOT_YS: tuple[float, ...] = (1040.0, 1145.0)
+FACTORY_RECIPE_COL_X1S: tuple[int, ...] = (82, 234, 386, 538, 690)
+FACTORY_RECIPE_COL_X2S: tuple[int, ...] = (205, 355, 506, 657, 808)
+FACTORY_RECIPE_ROW_Y1S: tuple[int, ...] = (956, 1104)
+FACTORY_RECIPE_ROW_Y2S: tuple[int, ...] = (1086, 1234)
+FACTORY_RECIPE_SLOT_XS: tuple[float, ...] = (143.0, 294.0, 446.0, 597.0, 725.0)
+FACTORY_RECIPE_SLOT_YS: tuple[float, ...] = (1030.0, 1155.0)
+FACTORY_RECIPE_SCROLL_FROM_PT: tuple[float, float] = (447.0, 1180.0)
+FACTORY_RECIPE_SCROLL_TO_PT: tuple[float, float] = (447.0, 980.0)
+
+FACTORY_QUEUE_SLOT_XS: tuple[int, ...] = (46, 184, 322, 460, 598, 736)
+FACTORY_QUEUE_SLOT_Y1 = 798
+FACTORY_QUEUE_SLOT_Y2 = 902
+FACTORY_QUEUE_SLOT_W = 108
+
 FACTORY_PRODUCE_BTN_PT: tuple[float, float] = (670.0, 1568.0)
 FACTORY_TOAST_ROI: tuple[int, int, int, int] = (200, 600, 700, 700)
 
@@ -117,14 +134,192 @@ def parse_factory_detail_stock(lines: list[OcrLine]) -> dict[str, int]:
     return stock
 
 
+def ordered_recipes_for_building(
+    recipes: Mapping[str, RecipeNode],
+    official_name: str,
+) -> list[RecipeNode]:
+    """按游戏内真实解锁槽位顺序 `(unlock_level, slot, item)` 返回某生产建筑的全部常驻配方。"""
+    nodes = [
+        n
+        for n in recipes.values()
+        if n.category == "crafted" and n.building_official == official_name
+    ]
+    nodes.sort(
+        key=lambda n: (
+            999 if n.unlock_level is None else int(n.unlock_level),
+            999 if n.slot is None else int(n.slot),
+            n.item,
+        )
+    )
+    return nodes
+
+
+def resolve_recipe_slot_index(
+    node: RecipeNode | None,
+    *,
+    ordered_recipes: Sequence[RecipeNode] | None = None,
+    fallback_idx: int = 0,
+) -> int:
+    """解析配方在面板网格中的 0-based 槽位序号（支持 11~13 格第 3 行配方）。"""
+    if ordered_recipes and node is not None:
+        for idx, cand in enumerate(ordered_recipes):
+            if cand.item == node.item:
+                return idx
+    if node is not None and node.slot is not None and node.slot >= 0:
+        return int(node.slot)
+    if node is not None and node.unlock_level is not None and node.unlock_level >= 1:
+        return int(node.unlock_level) - 1
+    return max(0, int(fallback_idx))
+
+
+def detect_unlocked_green_recipe_cells(
+    frame_bgr: np.ndarray | None,
+    *,
+    row_indices: Sequence[int] = (0, 1),
+) -> list[tuple[int, int, float]]:
+    """检测 2×5 配方区中已解锁的亮绿色配方格（HSV H∈[35,85], S>70, V>100 占比 > 0.08）。"""
+    if (
+        frame_bgr is None
+        or frame_bgr.ndim != 3
+        or frame_bgr.shape[0] < max(FACTORY_RECIPE_ROW_Y2S)
+        or frame_bgr.shape[1] < max(FACTORY_RECIPE_COL_X2S)
+    ):
+        return []
+    unlocked: list[tuple[int, int, float]] = []
+    for r in row_indices:
+        if r < 0 or r >= len(FACTORY_RECIPE_ROW_Y1S):
+            continue
+        y1, y2 = FACTORY_RECIPE_ROW_Y1S[r], FACTORY_RECIPE_ROW_Y2S[r]
+        for c in range(len(FACTORY_RECIPE_COL_X1S)):
+            x1, x2 = FACTORY_RECIPE_COL_X1S[c], FACTORY_RECIPE_COL_X2S[c]
+            cell = frame_bgr[y1:y2, x1:x2]
+            if cell.size == 0:
+                continue
+            hsv = cv2.cvtColor(cell, cv2.COLOR_BGR2HSV)
+            green_mask = (
+                (hsv[:, :, 0] >= 35)
+                & (hsv[:, :, 0] <= 85)
+                & (hsv[:, :, 1] > 70)
+                & (hsv[:, :, 2] > 100)
+            )
+            ratio = float(np.mean(green_mask))
+            if ratio > 0.08:
+                unlocked.append((r, c, ratio))
+    return unlocked
+
+
+def extract_degreened_recipe_template(
+    cell_bgr: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """从单个已解锁绿色配方格内缩裁取图标并剥离绿色背景、外框与右下角数字角标。"""
+    if cell_bgr is None or cell_bgr.ndim != 3:
+        return None
+    fh, fw = cell_bgr.shape[:2]
+    if fh <= 36 or fw <= 36:
+        return None
+    inner = cell_bgr[14 : fh - 16, 14 : fw - 14]
+    if inner.size == 0:
+        return None
+    hsv = cv2.cvtColor(inner, cv2.COLOR_BGR2HSV)
+    green = (
+        (hsv[:, :, 0] >= 30)
+        & (hsv[:, :, 0] <= 90)
+        & (hsv[:, :, 1] > 45)
+        & (hsv[:, :, 2] > 80)
+    )
+    fg = (~green).astype(np.uint8) * 255
+    ih, iw = inner.shape[:2]
+    # 屏蔽右下角库存数字白字描边角标
+    fg[max(0, ih - 26) :, max(0, iw - 36) :] = 0
+    eroded = cv2.erode(fg, np.ones((2, 2), np.uint8), iterations=1)
+    if int(cv2.countNonZero(eroded)) >= 40:
+        fg = eroded
+    if int(cv2.countNonZero(fg)) < 30:
+        return None
+    return inner, fg
+
+
+def identify_queue_slots_self_referenced(
+    frame_bgr: np.ndarray,
+    templates: Sequence[tuple[str, np.ndarray, np.ndarray]],
+) -> list[str | None]:
+    """使用同面板已解锁绿格去绿底掩码模板，对上方 6 个队列槽执行零外部模板归一化自匹配。"""
+    if (
+        frame_bgr is None
+        or frame_bgr.ndim != 3
+        or frame_bgr.shape[0] < FACTORY_QUEUE_SLOT_Y2
+        or frame_bgr.shape[1] < max(FACTORY_QUEUE_SLOT_XS) + FACTORY_QUEUE_SLOT_W
+    ):
+        return [None] * len(FACTORY_QUEUE_SLOT_XS)
+
+    results: list[str | None] = []
+    scales = (0.78, 0.82, 0.86, 0.90, 0.94, 0.98, 1.02)
+    for sx in FACTORY_QUEUE_SLOT_XS:
+        q_slot = frame_bgr[
+            FACTORY_QUEUE_SLOT_Y1:FACTORY_QUEUE_SLOT_Y2,
+            sx : sx + FACTORY_QUEUE_SLOT_W,
+        ]
+        inner = q_slot[14:-14, 14:-14]
+        if inner.size == 0 or float(np.std(inner.astype(np.float32))) < 12.0:
+            results.append(None)
+            continue
+        if not templates:
+            results.append(None)
+            continue
+
+        best_item: str | None = None
+        best_score = -1e9
+        for item_name, tmpl_bgr, fg_mask in templates:
+            item_best = -1e9
+            for sc in scales:
+                th = max(16, int(round(tmpl_bgr.shape[0] * sc)))
+                tw = max(16, int(round(tmpl_bgr.shape[1] * sc)))
+                if th > q_slot.shape[0] or tw > q_slot.shape[1]:
+                    continue
+                rt = cv2.resize(tmpl_bgr, (tw, th), interpolation=cv2.INTER_AREA)
+                rm = cv2.resize(fg_mask, (tw, th), interpolation=cv2.INTER_NEAREST)
+                if int(cv2.countNonZero(rm)) < 30:
+                    continue
+                res_sq = cv2.matchTemplate(q_slot, rt, cv2.TM_SQDIFF_NORMED, mask=rm)
+                res_cc = cv2.matchTemplate(q_slot, rt, cv2.TM_CCOEFF_NORMED, mask=rm)
+                res_sq = np.nan_to_num(res_sq, nan=1.0, posinf=1.0, neginf=1.0)
+                res_cc = np.nan_to_num(res_cc, nan=-1.0, posinf=-1.0, neginf=-1.0)
+                score = float(np.max(res_cc)) - 0.35 * float(np.min(res_sq))
+                if score > item_best:
+                    item_best = score
+            if item_best > best_score:
+                best_score = item_best
+                best_item = item_name
+        results.append(best_item)
+    return results
+
+
+def parse_detail_stock_quantity(lines: list[OcrLine]) -> int | None:
+    """从左下角配方详情卡 OCR 中提取 `库存: X/Y` 的当前精确拥有数量 X。"""
+    for line in lines:
+        txt = line.text.strip()
+        if not txt:
+            continue
+        m = re.search(r"库存\s*[:：]?\s*(\d+)\s*/\s*(\d+)", txt)
+        if m:
+            return int(m.group(1))
+    for line in lines:
+        txt = line.text.strip()
+        if not txt or "万" in txt:
+            continue
+        frac = parse_fraction(txt)
+        if frac is not None:
+            return int(frac[0])
+    return None
+
+
 def recipe_slot_point(
     node: RecipeNode | None, fallback_idx: int = 0
 ) -> tuple[float, float]:
-    slot_idx = (
-        int(node.slot)
-        if (node is not None and node.slot is not None and node.slot >= 0)
-        else fallback_idx
-    )
+    slot_idx = resolve_recipe_slot_index(node, fallback_idx=fallback_idx)
+    if slot_idx >= 10:
+        col = (slot_idx - 10) % len(FACTORY_RECIPE_SLOT_XS)
+        return (FACTORY_RECIPE_SLOT_XS[col], FACTORY_RECIPE_SLOT_YS[1])
     col = slot_idx % len(FACTORY_RECIPE_SLOT_XS)
     row = (slot_idx // len(FACTORY_RECIPE_SLOT_XS)) % len(FACTORY_RECIPE_SLOT_YS)
     return (FACTORY_RECIPE_SLOT_XS[col], FACTORY_RECIPE_SLOT_YS[row])
@@ -180,13 +375,13 @@ class IslandFactoryModule(BaseGameplayModule):
     @staticmethod
     def _step_factory_ring(
         ctx: CycleContext,
-        direction: str = "next",
+        direction: str = "prev",
         *,
         frame: CapturedFrame,
         panel_verified: bool = True,
         stage_prefix: str = "stage1",
     ) -> bool:
-        if direction == "prev":
+        if direction != "next":
             safe_click(
                 ctx,
                 FACTORY_PREV_ARROW_PT[0],
@@ -204,6 +399,58 @@ class IslandFactoryModule(BaseGameplayModule):
             label=f"{stage_prefix}:factory_next_arrow",
             safe_radius_px=6.0,
         )
+
+    @staticmethod
+    def _open_start_factory_with_bubble_retry(
+        ctx: CycleContext,
+        *,
+        stage_prefix: str,
+    ) -> tuple[CapturedFrame, str | None, int | None, str]:
+        """点击起点金属厂入口进入面板：若首击命中待领成品气泡导致标题为空，自动补点第 2 下；仍未打开则尝试选种厂备选入口。"""
+        safe_click(
+            ctx,
+            START_FACTORY_PT[0],
+            START_FACTORY_PT[1],
+            label=f"{stage_prefix}:open_start_factory",
+        )
+        frame = capture_frame(ctx)
+        dismiss_shortage_modal_if_present(ctx, frame)
+        title_lines = ocr_roi(ctx, frame, FACTORY_TITLE_ROI, roi_name="factory_title")
+        official_name, level, raw_title = parse_factory_title(title_lines)
+
+        if official_name is None and not raw_title:
+            safe_click(
+                ctx,
+                START_FACTORY_PT[0],
+                START_FACTORY_PT[1],
+                label=f"{stage_prefix}:open_start_factory_retry",
+            )
+            frame = capture_frame(ctx)
+            dismiss_shortage_modal_if_present(ctx, frame)
+            title_lines = ocr_roi(
+                ctx, frame, FACTORY_TITLE_ROI, roi_name="factory_title"
+            )
+            official_name, level, raw_title = parse_factory_title(title_lines)
+
+        if official_name is None and not raw_title:
+            for attempt_idx in range(2):
+                suffix = "_retry" if attempt_idx > 0 else ""
+                safe_click(
+                    ctx,
+                    FALLBACK_START_FACTORY_PT[0],
+                    FALLBACK_START_FACTORY_PT[1],
+                    label=f"{stage_prefix}:open_fallback_factory{suffix}",
+                )
+                frame = capture_frame(ctx)
+                dismiss_shortage_modal_if_present(ctx, frame)
+                title_lines = ocr_roi(
+                    ctx, frame, FACTORY_TITLE_ROI, roi_name="factory_title"
+                )
+                official_name, level, raw_title = parse_factory_title(title_lines)
+                if official_name is not None or raw_title:
+                    break
+
+        return frame, official_name, level, raw_title
 
     @staticmethod
     def _has_ingredients(
@@ -336,14 +583,61 @@ class IslandFactoryModule(BaseGameplayModule):
         node: RecipeNode,
         slot_fallback_idx: int,
         is_instant_mode: bool,
+        ordered_recipes: Sequence[RecipeNode] | None = None,
+        scroll_state: dict[str, bool] | None = None,
     ) -> tuple[
         Literal[
             "crafted_instant", "queued_long", "queue_full", "stock_cap", "shortage"
         ],
         bool,
     ]:
-        """单次安全排产：选配方 -> 详情卡库存/原料双重 OCR 准入 -> 点击生产 -> 检测秒产信号并瞬领。"""
-        slot_pt = recipe_slot_point(node, fallback_idx=slot_fallback_idx)
+        """单次安全排产：按需滚动至第 3 行 -> 选配方 -> 详情卡库存/原料双重 OCR 准入 -> 点击生产 -> 检测秒产信号并瞬领。"""
+        bldg_recipes = (
+            list(ordered_recipes)
+            if ordered_recipes is not None
+            else ordered_recipes_for_building(ctx.recipes, official_name)
+        )
+        slot_idx = resolve_recipe_slot_index(
+            node,
+            ordered_recipes=bldg_recipes,
+            fallback_idx=slot_fallback_idx,
+        )
+        state_ref = scroll_state if scroll_state is not None else {"row3": False}
+        if slot_idx >= 10:
+            if not state_ref.get("row3", False):
+                safe_drag(
+                    ctx,
+                    FACTORY_RECIPE_SCROLL_FROM_PT[0],
+                    FACTORY_RECIPE_SCROLL_FROM_PT[1],
+                    FACTORY_RECIPE_SCROLL_TO_PT[0],
+                    FACTORY_RECIPE_SCROLL_TO_PT[1],
+                    label=f"stage4:scroll_recipe_row3:{official_name}",
+                )
+                state_ref["row3"] = True
+            col = (slot_idx - 10) % len(FACTORY_RECIPE_SLOT_XS)
+            slot_pt = (FACTORY_RECIPE_SLOT_XS[col], FACTORY_RECIPE_SLOT_YS[1])
+        else:
+            if state_ref.get("row3", False) and slot_idx < 5:
+                safe_drag(
+                    ctx,
+                    FACTORY_RECIPE_SCROLL_TO_PT[0],
+                    FACTORY_RECIPE_SCROLL_TO_PT[1],
+                    FACTORY_RECIPE_SCROLL_FROM_PT[0],
+                    FACTORY_RECIPE_SCROLL_FROM_PT[1],
+                    label=f"stage4:scroll_recipe_top:{official_name}",
+                )
+                state_ref["row3"] = False
+            if state_ref.get("row3", False) and 5 <= slot_idx < 10:
+                slot_pt = (
+                    FACTORY_RECIPE_SLOT_XS[slot_idx - 5],
+                    FACTORY_RECIPE_SLOT_YS[0],
+                )
+            else:
+                col = slot_idx % len(FACTORY_RECIPE_SLOT_XS)
+                row = (slot_idx // len(FACTORY_RECIPE_SLOT_XS)) % len(
+                    FACTORY_RECIPE_SLOT_YS
+                )
+                slot_pt = (FACTORY_RECIPE_SLOT_XS[col], FACTORY_RECIPE_SLOT_YS[row])
         safe_click(
             ctx,
             slot_pt[0],
@@ -451,25 +745,25 @@ class IslandFactoryModule(BaseGameplayModule):
         visited_order: list[str] = []
         visited_set: set[str] = set()
         observed_instant: set[str] = set()
-        loop_direction = ctx.factory_loop_direction or "next"
+        loop_direction = ctx.factory_loop_direction or "prev"
 
-        safe_click(
-            ctx,
-            START_FACTORY_PT[0],
-            START_FACTORY_PT[1],
-            label="stage1:open_start_factory",
+        initial_entry: tuple[CapturedFrame, str | None, int | None, str] | None = (
+            self._open_start_factory_with_bubble_retry(ctx, stage_prefix="stage1")
         )
         start_official: str | None = None
 
         for step_idx in range(MAX_FACTORY_LOOP_STEPS):
             raise_if_interrupted(ctx)
-            frame = capture_frame(ctx)
-            dismiss_shortage_modal_if_present(ctx, frame)
-
-            title_lines = ocr_roi(
-                ctx, frame, FACTORY_TITLE_ROI, roi_name="factory_title"
-            )
-            official_name, level, raw_title = parse_factory_title(title_lines)
+            if initial_entry is not None:
+                frame, official_name, level, raw_title = initial_entry
+                initial_entry = None
+            else:
+                frame = capture_frame(ctx)
+                dismiss_shortage_modal_if_present(ctx, frame)
+                title_lines = ocr_roi(
+                    ctx, frame, FACTORY_TITLE_ROI, roi_name="factory_title"
+                )
+                official_name, level, raw_title = parse_factory_title(title_lines)
 
             if official_name is None:
                 bad_label = raw_title or f"未知生产建筑#{step_idx + 1}"
@@ -541,19 +835,130 @@ class IslandFactoryModule(BaseGameplayModule):
                     safe_radius_px=4.0,
                 )
 
-            detail_lines = ocr_roi(
-                ctx, frame, FACTORY_DETAIL_ROI, roi_name="factory_detail"
+            green_cells = detect_unlocked_green_recipe_cells(frame.frame_bgr)
+            ordered_bldg_recipes = ordered_recipes_for_building(
+                ctx.recipes, official_name
             )
-            bldg_stock = parse_factory_detail_stock(detail_lines)
+            latest_panel_frame = frame
+            slot1_matched_item = ""
 
-            queue_lines = ocr_roi(
-                ctx, frame, FACTORY_QUEUE_ROI, roi_name="factory_queue"
-            )
-            bldg_in_progress = parse_named_counts(queue_lines)
-            queue_occupied = min(
-                DEFAULT_FACTORY_QUEUE_CAPACITY, sum(bldg_in_progress.values())
-            )
-            free_slots = max(0, DEFAULT_FACTORY_QUEUE_CAPACITY - queue_occupied)
+            if green_cells and ordered_bldg_recipes:
+                bldg_stock: dict[str, int] = {}
+                templates: list[tuple[str, np.ndarray, np.ndarray]] = []
+                tenth_unlocked = False
+
+                for r, c, _gr in green_cells:
+                    slot_idx = r * 5 + c
+                    if slot_idx == 9:
+                        tenth_unlocked = True
+                    if slot_idx >= len(ordered_bldg_recipes):
+                        continue
+                    rec_node = ordered_bldg_recipes[slot_idx]
+                    cell_img = frame.frame_bgr[
+                        FACTORY_RECIPE_ROW_Y1S[r] : FACTORY_RECIPE_ROW_Y2S[r],
+                        FACTORY_RECIPE_COL_X1S[c] : FACTORY_RECIPE_COL_X2S[c],
+                    ]
+                    extracted = extract_degreened_recipe_template(cell_img)
+                    if extracted is not None:
+                        templates.append((rec_node.item, extracted[0], extracted[1]))
+
+                    safe_click(
+                        ctx,
+                        FACTORY_RECIPE_SLOT_XS[c],
+                        FACTORY_RECIPE_SLOT_YS[r],
+                        label=f"stage1:inspect_recipe:{official_name}:{rec_node.item}",
+                        safe_radius_px=4.0,
+                    )
+                    latest_panel_frame = capture_frame(ctx)
+                    d_lines = ocr_roi(
+                        ctx,
+                        latest_panel_frame,
+                        FACTORY_DETAIL_ROI,
+                        roi_name="factory_detail",
+                    )
+                    qty = parse_detail_stock_quantity(d_lines)
+                    if qty is not None:
+                        bldg_stock[rec_node.item] = max(0, qty)
+
+                # 当 level > 10 或第 10 格已解锁变绿，且该厂总配方数 > 10 时，上滑一次扫描第 3 行 (slot 11~13)
+                if len(ordered_bldg_recipes) > 10 and (
+                    (level is not None and level > 10) or tenth_unlocked
+                ):
+                    safe_drag(
+                        ctx,
+                        FACTORY_RECIPE_SCROLL_FROM_PT[0],
+                        FACTORY_RECIPE_SCROLL_FROM_PT[1],
+                        FACTORY_RECIPE_SCROLL_TO_PT[0],
+                        FACTORY_RECIPE_SCROLL_TO_PT[1],
+                        label=f"stage1:scroll_recipe_row3:{official_name}",
+                    )
+                    scrolled_frame = capture_frame(ctx)
+                    latest_panel_frame = scrolled_frame
+                    row3_green = detect_unlocked_green_recipe_cells(
+                        scrolled_frame.frame_bgr, row_indices=(1,)
+                    )
+                    for _r, c, _gr in row3_green:
+                        slot_idx = 10 + c
+                        if slot_idx >= len(ordered_bldg_recipes):
+                            continue
+                        rec_node = ordered_bldg_recipes[slot_idx]
+                        cell_img = scrolled_frame.frame_bgr[
+                            FACTORY_RECIPE_ROW_Y1S[1] : FACTORY_RECIPE_ROW_Y2S[1],
+                            FACTORY_RECIPE_COL_X1S[c] : FACTORY_RECIPE_COL_X2S[c],
+                        ]
+                        extracted = extract_degreened_recipe_template(cell_img)
+                        if extracted is not None:
+                            templates.append(
+                                (rec_node.item, extracted[0], extracted[1])
+                            )
+                        safe_click(
+                            ctx,
+                            FACTORY_RECIPE_SLOT_XS[c],
+                            FACTORY_RECIPE_SLOT_YS[1],
+                            label=f"stage1:inspect_recipe:{official_name}:{rec_node.item}",
+                            safe_radius_px=4.0,
+                        )
+                        latest_panel_frame = capture_frame(ctx)
+                        d_lines = ocr_roi(
+                            ctx,
+                            latest_panel_frame,
+                            FACTORY_DETAIL_ROI,
+                            roi_name="factory_detail",
+                        )
+                        qty = parse_detail_stock_quantity(d_lines)
+                        if qty is not None:
+                            bldg_stock[rec_node.item] = max(0, qty)
+
+                slot_items = identify_queue_slots_self_referenced(
+                    frame.frame_bgr, templates
+                )
+                bldg_in_progress = {}
+                for s_item in slot_items:
+                    if s_item is not None:
+                        bldg_in_progress[s_item] = (
+                            bldg_in_progress.get(s_item, 0) + 1
+                        )
+                if slot_items and slot_items[0] is not None:
+                    slot1_matched_item = slot_items[0]
+                queue_occupied = min(
+                    DEFAULT_FACTORY_QUEUE_CAPACITY,
+                    sum(1 for s_item in slot_items if s_item is not None),
+                )
+                free_slots = max(0, DEFAULT_FACTORY_QUEUE_CAPACITY - queue_occupied)
+            else:
+                detail_lines = ocr_roi(
+                    ctx, frame, FACTORY_DETAIL_ROI, roi_name="factory_detail"
+                )
+                bldg_stock = parse_factory_detail_stock(detail_lines)
+
+                queue_lines = ocr_roi(
+                    ctx, frame, FACTORY_QUEUE_ROI, roi_name="factory_queue"
+                )
+                bldg_in_progress = parse_named_counts(queue_lines)
+                queue_occupied = min(
+                    DEFAULT_FACTORY_QUEUE_CAPACITY, sum(bldg_in_progress.values())
+                )
+                free_slots = max(0, DEFAULT_FACTORY_QUEUE_CAPACITY - queue_occupied)
 
             bldg_observed_instant: list[str] = []
             slot1_lines = ocr_roi(
@@ -568,8 +973,10 @@ class IslandFactoryModule(BaseGameplayModule):
                 if (0 < rem_secs <= DEFAULT_INSTANT_CRAFT_THRESHOLD_SECONDS) or (
                     "可领取" in slot1_text
                 ):
-                    slot1_item = next(iter(bldg_in_progress.keys()), "") or next(
-                        iter(bldg_stock.keys()), ""
+                    slot1_item = (
+                        slot1_matched_item
+                        or next(iter(bldg_in_progress.keys()), "")
+                        or next(iter(bldg_stock.keys()), "")
                     )
                     if slot1_item:
                         bldg_observed_instant.append(slot1_item)
@@ -591,7 +998,7 @@ class IslandFactoryModule(BaseGameplayModule):
             if not self._step_factory_ring(
                 ctx,
                 loop_direction,
-                frame=frame,
+                frame=latest_panel_frame,
                 panel_verified=True,
                 stage_prefix="stage1",
             ):
@@ -706,31 +1113,34 @@ class IslandFactoryModule(BaseGameplayModule):
         visited_set: set[str] = set()
         instant_crafted_totals: dict[str, int] = {}
         long_queued_totals: dict[str, int] = {}
-        loop_direction = ctx.factory_loop_direction or "next"
+        loop_direction = ctx.factory_loop_direction or "prev"
 
-        safe_click(
-            ctx,
-            START_FACTORY_PT[0],
-            START_FACTORY_PT[1],
-            label="stage4:open_start_factory",
+        initial_entry_s4: tuple[CapturedFrame, str | None, int | None, str] | None = (
+            self._open_start_factory_with_bubble_retry(ctx, stage_prefix="stage4")
         )
         start_official: str | None = None
 
         for step_idx in range(MAX_FACTORY_LOOP_STEPS):
             raise_if_interrupted(ctx)
-            frame = capture_frame(ctx)
-            shortage_dismissed = (
-                1
-                if dismiss_shortage_modal_if_present(
-                    ctx, frame, label="stage3_6_shortage_modal_close"
+            shortage_dismissed = 0
+            if initial_entry_s4 is not None:
+                frame, official_name, parsed_level, _raw_title = initial_entry_s4
+                initial_entry_s4 = None
+            else:
+                frame = capture_frame(ctx)
+                shortage_dismissed = (
+                    1
+                    if dismiss_shortage_modal_if_present(
+                        ctx, frame, label="stage3_6_shortage_modal_close"
+                    )
+                    else 0
                 )
-                else 0
-            )
-
-            title_lines = ocr_roi(
-                ctx, frame, FACTORY_TITLE_ROI, roi_name="factory_title"
-            )
-            official_name, parsed_level, _raw_title = parse_factory_title(title_lines)
+                title_lines = ocr_roi(
+                    ctx, frame, FACTORY_TITLE_ROI, roi_name="factory_title"
+                )
+                official_name, parsed_level, _raw_title = parse_factory_title(
+                    title_lines
+                )
             if official_name is None:
                 if start_official is None and step_idx == 0:
                     break
@@ -837,6 +1247,10 @@ class IslandFactoryModule(BaseGameplayModule):
             long_idle_done: dict[str, int] = {}
             bldg_new_instant: list[str] = []
             queue_full_hit = False
+            bldg_ordered_recipes = ordered_recipes_for_building(
+                ctx.recipes, official_name
+            )
+            bldg_scroll_state = {"row3": False}
 
             # (2) 原地连搓秒产刚性需求缺口
             bldg_inst_gaps = remaining_instant_gaps.get(official_name, {})
@@ -866,6 +1280,8 @@ class IslandFactoryModule(BaseGameplayModule):
                         node=node,
                         slot_fallback_idx=idx_item,
                         is_instant_mode=True,
+                        ordered_recipes=bldg_ordered_recipes,
+                        scroll_state=bldg_scroll_state,
                     )
                     if outcome == "shortage":
                         shortage_dismissed += 1
@@ -930,6 +1346,8 @@ class IslandFactoryModule(BaseGameplayModule):
                         node=node,
                         slot_fallback_idx=idx_item,
                         is_instant_mode=is_now_instant,
+                        ordered_recipes=bldg_ordered_recipes,
+                        scroll_state=bldg_scroll_state,
                     )
                     if outcome == "shortage":
                         shortage_dismissed += 1
@@ -1046,6 +1464,8 @@ class IslandFactoryModule(BaseGameplayModule):
                             node=node,
                             slot_fallback_idx=idx_item,
                             is_instant_mode=True,
+                            ordered_recipes=bldg_ordered_recipes,
+                            scroll_state=bldg_scroll_state,
                         )
                         if outcome == "shortage":
                             shortage_dismissed += 1
@@ -1106,6 +1526,8 @@ class IslandFactoryModule(BaseGameplayModule):
                         node=node,
                         slot_fallback_idx=idx_item,
                         is_instant_mode=False,
+                        ordered_recipes=bldg_ordered_recipes,
+                        scroll_state=bldg_scroll_state,
                     )
                     if outcome == "shortage":
                         shortage_dismissed += 1
@@ -1567,18 +1989,35 @@ __all__ = [
     "FACTORY_PREV_ARROW_PT",
     "FACTORY_PRODUCE_BTN_PT",
     "FACTORY_QUEUE_ROI",
+    "FACTORY_QUEUE_SLOT_W",
+    "FACTORY_QUEUE_SLOT_XS",
+    "FACTORY_QUEUE_SLOT_Y1",
+    "FACTORY_QUEUE_SLOT_Y2",
+    "FACTORY_RECIPE_COL_X1S",
+    "FACTORY_RECIPE_COL_X2S",
+    "FACTORY_RECIPE_ROW_Y1S",
+    "FACTORY_RECIPE_ROW_Y2S",
+    "FACTORY_RECIPE_SCROLL_FROM_PT",
+    "FACTORY_RECIPE_SCROLL_TO_PT",
     "FACTORY_RECIPE_SLOT_XS",
     "FACTORY_RECIPE_SLOT_YS",
     "FACTORY_SLOT1_COUNTDOWN_ROI",
     "FACTORY_TITLE_ROI",
     "FACTORY_TOAST_ROI",
+    "FALLBACK_START_FACTORY_PT",
     "IslandFactoryModule",
     "MAX_FACTORY_LOOP_STEPS",
     "MAX_IDLE_INSTANT_PER_BUILDING",
     "START_FACTORY_PT",
     "check_recipe_detail_precondition",
+    "detect_unlocked_green_recipe_cells",
+    "extract_degreened_recipe_template",
+    "identify_queue_slots_self_referenced",
+    "ordered_recipes_for_building",
+    "parse_detail_stock_quantity",
     "parse_factory_detail_stock",
     "parse_factory_title",
     "parse_named_counts",
     "recipe_slot_point",
+    "resolve_recipe_slot_index",
 ]

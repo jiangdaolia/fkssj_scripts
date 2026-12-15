@@ -933,11 +933,12 @@ def test_eight_direct_paid_zones_have_absolute_zero_exemption_and_proof_cannot_b
     from backend.vision.templates import VisionTemplateStore
     from backend.vision.testing import build_offline_platform_ports
 
-    # 1. 确认 8 类直接付费禁区集合完整
-    assert len(DIRECT_PAID_FORBIDDEN_ZONES) == 8
+    # 1. 确认直接付费禁区集合完整（含资源储量一键补满）
+    assert len(DIRECT_PAID_FORBIDDEN_ZONES) == 9
     assert "right_shop_and_packs_col" not in DIRECT_PAID_FORBIDDEN_ZONES
     assert "factory_auto_produce_vip" in DIRECT_PAID_FORBIDDEN_ZONES
     assert "resident_active_refresh" in DIRECT_PAID_FORBIDDEN_ZONES
+    assert "resource_storage_fill_all" in DIRECT_PAID_FORBIDDEN_ZONES
 
     # 2. 即使强行传入 exempt_zones（含 right_shop_and_packs_col + 该禁区自身），8 类直接付费禁区依然 100% 不可豁免
     for zone in DEFAULT_CALIBRATION.forbidden_zones:

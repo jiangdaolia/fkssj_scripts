@@ -84,7 +84,7 @@ def test_cli_verify_anchors_offline_frame_and_injected_ports(
     assert report["cleanHud"]["hasRedBackButton"] is False
     assert report["window"]["sidebarExpanded"] is True
     assert report["forbiddenZones"]["complete"] is True
-    assert report["forbiddenZones"]["count"] == len(REQUIRED_FORBIDDEN_ZONE_NAMES) == 9
+    assert report["forbiddenZones"]["count"] == len(REQUIRED_FORBIDDEN_ZONE_NAMES) == 10
     assert report["templates"]["uiAnchorCount"] >= 9
 
     # 2. 通过注入无微信窗口的 PlatformPorts -> 非零退出码 + 清晰中文诊断建议

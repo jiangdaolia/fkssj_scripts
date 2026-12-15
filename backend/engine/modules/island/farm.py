@@ -11,7 +11,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import math
 import re
 from typing import Any
@@ -27,7 +27,6 @@ from backend.engine.core.contracts import (
 )
 from backend.engine.mock_engine import format_shanghai_datetime
 from backend.engine.modules.island._supply_helpers import (
-    RED_BACK_PT,
     capture_frame,
     dismiss_shortage_modal_if_present,
     ensure_stage1_camera_reset,
@@ -36,8 +35,10 @@ from backend.engine.modules.island._supply_helpers import (
     ocr_roi,
     parse_named_counts,
     raise_if_interrupted,
+    require_ports,
     safe_click,
     safe_drag,
+    sleep_interruptible,
     sync_working_stock_to_context,
 )
 from backend.engine.pipeline_types import (
@@ -49,15 +50,44 @@ from backend.engine.recipe_dag import (
     CANONICAL_CROP_ORDER,
     DEFAULT_CROP_YIELD_PER_PLOT,
 )
+from backend.vision.ports import CapturedFrame, OcrLine
 
-# 基准 894×1674 坐标系 ROI 与安全交互点（零触碰 farm_auto_plant_vip 等 9 类付费硬黑名单）
+# 基准 894×1674 坐标系 ROI 与安全交互点（零触碰 farm_auto_plant_vip 等 10 类付费硬黑名单）
 FARM_ENTRY_PT: tuple[float, float] = (250.0, 1180.0)
-FARM_SICKLE_DRAG_START_PT: tuple[float, float] = (120.0, 1340.0)
+FARM_SAFE_DISMISS_PT: tuple[float, float] = (447.0, 320.0)
+FARM_SICKLE_DRAG_START_PT: tuple[float, float] = (447.0, 1440.0)
 FARM_SICKLE_DRAG_END_PT: tuple[float, float] = (380.0, 1120.0)
 
+FARM_SICKLE_Z_PATH_PRIMARY: tuple[tuple[float, float], ...] = (
+    (220.0, 1380.0),
+    (90.0, 1120.0),
+    (420.0, 1090.0),
+    (80.0, 1000.0),
+    (620.0, 960.0),
+    (110.0, 860.0),
+    (640.0, 850.0),
+    (240.0, 740.0),
+    (640.0, 760.0),
+    (420.0, 680.0),
+)
+FARM_SICKLE_Z_PATH_SECONDARY: tuple[tuple[float, float], ...] = (
+    (220.0, 1380.0),
+    (70.0, 1060.0),
+    (360.0, 880.0),
+    (630.0, 780.0),
+    (200.0, 720.0),
+    (630.0, 890.0),
+    (240.0, 1120.0),
+    (560.0, 1020.0),
+)
+
 FARM_HEADER_ROI: tuple[int, int, int, int] = (120, 720, 760, 810)
+FARM_PROMPT_ROI: tuple[int, int, int, int] = (180, 1200, 720, 1275)
+FARM_TOPLEFT_CROP_BAR_ROI: tuple[int, int, int, int] = (40, 225, 160, 520)
 FARM_STOCK_ROI: tuple[int, int, int, int] = (80, 1160, 720, 1290)
 FARM_SEED_STOCK_ROI: tuple[int, int, int, int] = (80, 1290, 720, 1430)
+
+LIVE_DEFAULT_FARM_PLOT_COUNT = 4
 
 FARM_SEED_BAG_PTS: dict[str, tuple[float, float]] = {
     "小麦": (96.0, 1365.0),
@@ -89,6 +119,84 @@ FARM_PLOT_TARGET_PTS: tuple[tuple[float, float], ...] = (
     (350.0, 1040.0),
     (430.0, 1040.0),
 )
+
+
+def parse_topleft_crop_bar(lines: list[OcrLine]) -> dict[str, int]:
+    """解析点开农田后左上角头像下方自动切换的农作物库存栏（按小麦/玉米/土豆/番茄…顺序）。"""
+    numeric_rows: list[tuple[int, int, int]] = []
+    for idx, line in enumerate(lines):
+        txt = line.text.strip().replace(",", "")
+        if not txt or not re.match(r"^\d+$", txt):
+            continue
+        y_order = line.bbox[1] if line.bbox != (0, 0, 0, 0) else idx * 40
+        numeric_rows.append((y_order, idx, int(txt)))
+    numeric_rows.sort(key=lambda item: (item[0], item[1]))
+    crops: dict[str, int] = {}
+    for crop_name, (_y, _i, qty) in zip(CANONICAL_CROP_ORDER, numeric_rows):
+        crops[crop_name] = max(0, qty)
+    return crops
+
+
+def _drag_sickle_z_sweep(
+    ctx: CycleContext,
+    waypoints: Sequence[tuple[float, float]],
+    *,
+    label: str,
+    steps_per_segment: int = 3,
+    step_delay_s: float = 0.015,
+) -> None:
+    """从真实镰刀中心 (447, 1440) 按压不松手执行多点连贯 Z 字全覆盖收割拖拽。"""
+    raise_if_interrupted(ctx)
+    ports = require_ports(ctx)
+    driver = ports.input_driver
+    sx, sy = FARM_SICKLE_DRAG_START_PT
+    last_x, last_y = sx, sy
+    n_seg_steps = max(1, int(steps_per_segment))
+    eff_delay = max(0.0, float(step_delay_s)) if ctx.post_click_settle_s > 0.0 else 0.0
+
+    driver.mouse_down(sx, sy)
+    try:
+        for wx, wy in waypoints:
+            tx, ty = float(wx), float(wy)
+            seg_sx, seg_sy = last_x, last_y
+            for s_idx in range(1, n_seg_steps + 1):
+                raise_if_interrupted(ctx)
+                if eff_delay > 0.0:
+                    sleep_interruptible(ctx, eff_delay)
+                t = s_idx / n_seg_steps
+                px = seg_sx + (tx - seg_sx) * t
+                py = seg_sy + (ty - seg_sy) * t
+                driver.mouse_move(px, py)
+                last_x, last_y = px, py
+    finally:
+        driver.mouse_up(last_x, last_y)
+
+    wait_s = max(0.0, float(ctx.post_click_settle_s))
+    sleep_interruptible(ctx, wait_s)
+
+
+def _close_farm_if_not_clean_hud(
+    ctx: CycleContext,
+    frame: CapturedFrame,
+    *,
+    label: str,
+) -> bool:
+    """退出农田安全守则：一律先检 check_clean_hud，已自动退回主界面则零点击；未退回才点击上方安全空白 (447, 320)，绝不盲点左下 RED_BACK_PT。"""
+    ports = require_ports(ctx)
+    try:
+        is_clean = ports.vision.check_clean_hud(frame.frame_bgr).is_clean_hud
+    except RuntimeError:
+        is_clean = False
+    if is_clean:
+        return False
+    safe_click(
+        ctx,
+        FARM_SAFE_DISMISS_PT[0],
+        FARM_SAFE_DISMISS_PT[1],
+        label=label,
+        safe_radius_px=8.0,
+    )
+    return True
 
 
 class IslandFarmModule(BaseGameplayModule):
@@ -150,12 +258,22 @@ class IslandFarmModule(BaseGameplayModule):
         dismiss_shortage_modal_if_present(ctx, farm_frame)
 
         header_lines = ocr_roi(ctx, farm_frame, FARM_HEADER_ROI, roi_name="farm_header")
+        prompt_lines = ocr_roi(ctx, farm_frame, FARM_PROMPT_ROI, roi_name="farm_prompt")
+        crop_bar_lines = ocr_roi(
+            ctx, farm_frame, FARM_TOPLEFT_CROP_BAR_ROI, roi_name="farm_crop_bar"
+        )
         crop_lines = ocr_roi(ctx, farm_frame, FARM_STOCK_ROI, roi_name="farm_stock")
         seed_lines = ocr_roi(
             ctx, farm_frame, FARM_SEED_STOCK_ROI, roi_name="farm_seed_stock"
         )
 
-        if not header_lines and not crop_lines and not seed_lines:
+        if (
+            not header_lines
+            and not prompt_lines
+            and not crop_bar_lines
+            and not crop_lines
+            and not seed_lines
+        ):
             if ctx.safety is not None:
                 await ctx.safety.report_building_degraded(
                     "农田",
@@ -172,29 +290,85 @@ class IslandFarmModule(BaseGameplayModule):
             return None
 
         header_text = " ".join(line.text.strip() for line in header_lines)
+        prompt_text = " ".join(line.text.strip() for line in prompt_lines)
+        combined_hint = f"{header_text} {prompt_text}".strip()
+
         empty_m = re.search(r"空地\s*[:：]?\s*(\d+)", header_text)
         mature_m = re.search(r"成熟\s*[:：]?\s*(\d+)", header_text)
         empty_plots = int(empty_m.group(1)) if empty_m else 0
         mature_plots = int(mature_m.group(1)) if mature_m else 0
 
-        harvested = 0
-        if ctx.projection.farm.harvest_enabled and mature_plots > 0:
-            safe_drag(
-                ctx,
-                FARM_SICKLE_DRAG_START_PT[0],
-                FARM_SICKLE_DRAG_START_PT[1],
-                FARM_SICKLE_DRAG_END_PT[0],
-                FARM_SICKLE_DRAG_END_PT[1],
-                label="stage1:farm_harvest_sickle",
-            )
-            harvested = mature_plots
+        is_live_harvest_prompt = (mature_m is None) and (
+            ("收割" in combined_hint) or ("镰刀" in combined_hint)
+        )
+        is_live_plant_prompt = (empty_m is None) and (
+            ("种植" in combined_hint) or ("拖动种子" in combined_hint)
+        )
 
-        crop_stock = parse_named_counts(crop_lines)
+        crop_stock = parse_topleft_crop_bar(crop_bar_lines)
+        crop_stock.update(parse_named_counts(crop_lines))
         seed_stock = parse_named_counts(seed_lines)
-        safe_click(ctx, RED_BACK_PT[0], RED_BACK_PT[1], label="stage1:close_farm")
+
+        known_ledger_plots = (
+            sum(1 for e in farm_plots.values() if isinstance(e, Mapping))
+            if isinstance(farm_plots, Mapping)
+            else 0
+        )
+
+        harvested = 0
+        exit_frame = farm_frame
+        if is_live_harvest_prompt:
+            if ctx.projection.farm.harvest_enabled:
+                _drag_sickle_z_sweep(
+                    ctx,
+                    FARM_SICKLE_Z_PATH_PRIMARY,
+                    label="stage1:farm_harvest_sickle_z1",
+                )
+                exit_frame = capture_frame(ctx)
+                if not require_ports(ctx).vision.check_clean_hud(exit_frame.frame_bgr).is_clean_hud:
+                    post_prompts = ocr_roi(
+                        ctx, exit_frame, FARM_PROMPT_ROI, roi_name="farm_prompt"
+                    )
+                    post_prompt_txt = " ".join(l.text.strip() for l in post_prompts)
+                    if ("收割" in post_prompt_txt) or ("镰刀" in post_prompt_txt):
+                        _drag_sickle_z_sweep(
+                            ctx,
+                            FARM_SICKLE_Z_PATH_SECONDARY,
+                            label="stage1:farm_harvest_sickle_z2",
+                        )
+                        exit_frame = capture_frame(ctx)
+                    if not require_ports(ctx).vision.check_clean_hud(exit_frame.frame_bgr).is_clean_hud:
+                        refreshed_crops = parse_topleft_crop_bar(
+                            ocr_roi(
+                                ctx,
+                                exit_frame,
+                                FARM_TOPLEFT_CROP_BAR_ROI,
+                                roi_name="farm_crop_bar",
+                            )
+                        )
+                        if refreshed_crops:
+                            crop_stock.update(refreshed_crops)
+                harvested = (
+                    known_ledger_plots
+                    if known_ledger_plots > 0
+                    else LIVE_DEFAULT_FARM_PLOT_COUNT
+                )
+        else:
+            if is_live_plant_prompt and empty_plots <= 0:
+                empty_plots = LIVE_DEFAULT_FARM_PLOT_COUNT
+            if ctx.projection.farm.harvest_enabled and mature_plots > 0:
+                _drag_sickle_z_sweep(
+                    ctx,
+                    FARM_SICKLE_Z_PATH_PRIMARY,
+                    label="stage1:farm_harvest_sickle",
+                )
+                harvested = mature_plots
+
+        _close_farm_if_not_clean_hud(ctx, exit_frame, label="stage1:close_farm")
 
         ctx.stock.update(crop_stock)
-        ctx.stock.update(seed_stock)
+        if seed_stock:
+            ctx.stock.update(seed_stock)
         ctx.farm_harvest = FarmHarvestSnapshot(
             enabled=True,
             harvested_plots=harvested,
@@ -281,11 +455,14 @@ class IslandFarmModule(BaseGameplayModule):
             1, int(farm_cfg.yield_per_plot or DEFAULT_CROP_YIELD_PER_PLOT)
         )
 
-        seed_stock: dict[str, int] = dict(stage1_farm.seed_stock)
+        # 优先消费阶段 1 选种厂详情卡写入 ctx.stock（经阶段 2 预留扣减后的 working_stock）的精确作物种子单一真值源
+        seed_stock: dict[str, int] = {}
         for crop_name in CANONICAL_CROP_ORDER:
             s_name = f"{crop_name}种子"
-            if s_name in working_stock:
-                seed_stock[s_name] = max(seed_stock.get(s_name, 0), working_stock[s_name])
+            if s_name in working_stock or s_name in ctx.stock:
+                seed_stock[s_name] = max(0, int(working_stock.get(s_name, 0)))
+            elif s_name in stage1_farm.seed_stock:
+                seed_stock[s_name] = max(0, int(stage1_farm.seed_stock[s_name]))
 
         crop_stock: dict[str, int] = dict(stage1_farm.crop_stock)
         for crop_name in CANONICAL_CROP_ORDER:
@@ -439,7 +616,8 @@ class IslandFarmModule(BaseGameplayModule):
                 "plantedAt": ts_ms,
             }
 
-        safe_click(ctx, RED_BACK_PT[0], RED_BACK_PT[1], label="stage4:farm:close")
+        exit_frame = capture_frame(ctx)
+        _close_farm_if_not_clean_hud(ctx, exit_frame, label="stage4:farm:close")
 
         saved_state = await ctx.sink.upsert_farm_plots(
             ctx.account_id,
@@ -496,7 +674,12 @@ class IslandFarmModule(BaseGameplayModule):
         grid_items: list[dict[str, Any]] = []
         if s1_farm is not None:
             for crop_name, qty in s1_farm.crop_stock.items():
-                seed_qty = s1_farm.seed_stock.get(f"{crop_name}种子")
+                seed_key = f"{crop_name}种子"
+                seed_qty = (
+                    ctx.stock[seed_key]
+                    if seed_key in ctx.stock
+                    else s1_farm.seed_stock.get(seed_key)
+                )
                 val_text = f"作物库存 {qty}" + (
                     f" · 种子 {seed_qty}" if seed_qty is not None else ""
                 )
@@ -649,10 +832,16 @@ __all__ = [
     "FARM_ENTRY_PT",
     "FARM_HEADER_ROI",
     "FARM_PLOT_TARGET_PTS",
+    "FARM_PROMPT_ROI",
+    "FARM_SAFE_DISMISS_PT",
     "FARM_SEED_BAG_PTS",
     "FARM_SEED_STOCK_ROI",
     "FARM_SICKLE_DRAG_END_PT",
     "FARM_SICKLE_DRAG_START_PT",
+    "FARM_SICKLE_Z_PATH_PRIMARY",
+    "FARM_SICKLE_Z_PATH_SECONDARY",
     "FARM_STOCK_ROI",
+    "FARM_TOPLEFT_CROP_BAR_ROI",
     "IslandFarmModule",
+    "parse_topleft_crop_bar",
 ]

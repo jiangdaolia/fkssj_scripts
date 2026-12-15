@@ -170,9 +170,9 @@ async def test_full_7_stage_offline_deterministic_cycle_and_zero_forbidden_click
             state["in_hangup"] = True
         elif "idle_chest:close_modal" in label:
             state["in_hangup"] = False
-        elif "stage1:factory_next_arrow" in label:
+        elif "stage1:factory_prev_arrow" in label or "stage1:factory_next_arrow" in label:
             state["stage1_fac_step"] += 1
-        elif "stage4:factory_next_arrow" in label:
+        elif "stage4:factory_prev_arrow" in label or "stage4:factory_next_arrow" in label:
             state["stage4_fac_step"] += 1
         elif "stage5:trade:load_crate" in label:
             state["trade_crate_loaded_in_s5"] = True

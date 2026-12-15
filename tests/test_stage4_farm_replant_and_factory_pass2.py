@@ -446,7 +446,7 @@ async def test_stage4_instant_craft_mandatory_gap_idle_cap_10_and_dynamic_5s_sel
 
     def _tracking_click(x, y, *, safe_radius_px=None, label=""):
         orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
-        if "factory_next_arrow" in label:
+        if "factory_prev_arrow" in label or "factory_next_arrow" in label:
             call_state["factory_idx"] += 1
 
     bundle.raw_input.click = _tracking_click  # type: ignore[method-assign]
@@ -573,7 +573,7 @@ async def test_stage4_pending_blocked_gap_reserves_one_free_slot_and_protects_sh
 
     def _tracking_click(x, y, *, safe_radius_px=None, label=""):
         orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
-        if "factory_next_arrow" in label:
+        if "factory_prev_arrow" in label or "factory_next_arrow" in label:
             call_state["factory_idx"] += 1
 
     bundle.raw_input.click = _tracking_click  # type: ignore[method-assign]
@@ -680,7 +680,7 @@ async def test_stage4_special_buildings_fresh_water_priority_seed_dual_track_and
 
     def _tracking_click(x, y, *, safe_radius_px=None, label=""):
         orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
-        if "factory_next_arrow" in label:
+        if "factory_prev_arrow" in label or "factory_next_arrow" in label:
             call_state["factory_idx"] += 1
 
     bundle.raw_input.click = _tracking_click  # type: ignore[method-assign]

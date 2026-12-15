@@ -89,13 +89,15 @@ class WindowGeometry:
 
     def canvas_roi_px(self) -> tuple[int, int, int, int]:
         """返回原始整窗截图中的 9:16 游戏画布像素 ROI (x1, y1, x2, y2)。"""
+        eff_w_px = self.w_px if self.w_px > 0 else int(round(self.w_pt * self.scale_x))
+        eff_h_px = self.h_px if self.h_px > 0 else int(round(self.h_pt * self.scale_y))
         title_px = int(round(44.0 * self.scale_y))
-        canvas_h = max(1, self.h_px - title_px)
+        canvas_h = max(1, eff_h_px - title_px)
         expected_w = int(round(canvas_h * (REF_CANVAS_W / REF_CANVAS_H)))
-        if self.sidebar_expanded or self.w_px > expected_w * 1.35:
-            x1 = max(0, self.w_px - expected_w)
-            return (x1, title_px, self.w_px, self.h_px)
-        return (0, title_px, self.w_px, self.h_px)
+        if self.sidebar_expanded or eff_w_px > expected_w * 1.35:
+            x1 = max(0, eff_w_px - expected_w)
+            return (x1, title_px, eff_w_px, eff_h_px)
+        return (0, title_px, eff_w_px, eff_h_px)
 
     def ref_px_to_screen_pt(self, x_ref: float, y_ref: float) -> tuple[float, float]:
         """将标准 894×1674 基准像素坐标映射为全局逻辑点击坐标 (pt)。"""

@@ -726,7 +726,7 @@ def _build_offline_full_cycle_harness(
             state["in_hangup"] = True
         elif "idle_chest:close_modal" in label:
             state["in_hangup"] = False
-        elif "stage4:factory_next_arrow" in label:
+        elif "stage4:factory_prev_arrow" in label or "stage4:factory_next_arrow" in label:
             state["stage4_fac_step"] += 1
 
     bundle.raw_input.click = _track_click  # type: ignore[method-assign]

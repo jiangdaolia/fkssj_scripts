@@ -240,7 +240,7 @@ class CycleOrchestrator:
         self,
         *,
         desired_config: Mapping[str, Any] | None = None,
-        factory_loop_direction: str = "next",
+        factory_loop_direction: str = "prev",
         on_stage1_completed: CheckpointCallback | None = None,
         on_stage5_completed: CheckpointCallback | None = None,
     ) -> CycleContext:
@@ -302,7 +302,7 @@ class CycleOrchestrator:
         self,
         *,
         desired_config: Mapping[str, Any] | None = None,
-        factory_loop_direction: str = "next",
+        factory_loop_direction: str = "prev",
         max_restarts: int = 8,
         on_stage1_completed: CheckpointCallback | None = None,
         on_stage5_completed: CheckpointCallback | None = None,
