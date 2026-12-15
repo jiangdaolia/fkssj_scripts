@@ -17,10 +17,16 @@ from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import (
     BaseGameplayModule,
     CardContribution,
+    FinishScope,
     ModuleDescriptor,
     StageEventContribution,
     StageModuleOutcome,
     StageSlot,
+    TaskDescriptor,
+    TaskEligibility,
+    TaskEventContribution,
+    TaskExecutionOutcome,
+    TaskRole,
 )
 from backend.engine.mock_engine import (
     SHANGHAI_TZ,
@@ -31,20 +37,27 @@ from backend.engine.modules.island._supply_helpers import (
     RED_BACK_PT,
     SAFE_MODAL_DISMISS_PT,
     capture_frame,
+    extract_free_working_stock,
     format_shanghai_hhmmss,
     live_now_ms,
     ocr_roi,
     parse_duration_seconds,
     raise_if_interrupted,
     safe_click,
+    sync_working_stock_to_context,
+)
+from backend.engine.modules.island.gather.materials import (
+    RAW_MATERIAL_BAR_ROI,
+    parse_basic_material_bar,
 )
 from backend.engine.pipeline_types import (
+    BasicMaterialStatus,
     FixedReductionCalibration,
     Stage0Result,
     TopBarObservation,
 )
 from backend.engine.recipe_dag import predict_instant_craft_items
-from backend.vision.ports import OcrLine
+from backend.vision.ports import CapturedFrame, OcrLine
 
 # 基准 894×1674 坐标系 ROI 与安全点击点（零触碰 top_diamond_bar 等 9 类付费硬黑名单）
 TOP_BAR_ROI: tuple[int, int, int, int] = (0, 88, 894, 235)
@@ -67,6 +80,9 @@ REAL_STATUS_LABELS: dict[str, str] = {
 }
 
 COOLDOWN_TIER_LABELS: dict[str, str] = {
+    "quiescent": "队列静止休眠 (5~10分钟)",
+    "regular": "常规轮间冷却 (5~10分钟)",
+    "p0_truncated": "强时效定时唤醒前休眠",
     "busy": "忙碌追赶 (4~8分钟)",
     "calm": "平稳值守 (12~20分钟)",
     "resting": "托管休息待命",
@@ -226,6 +242,70 @@ def _status_chip_color(run_status: str) -> str:
     return "blue"
 
 
+def observe_clean_hud_baseline(
+    ctx: CycleContext,
+    *,
+    hud_frame: CapturedFrame | None = None,
+    force: bool = False,
+) -> tuple[TopBarObservation | None, dict[str, BasicMaterialStatus]]:
+    """波次 `stale -> fresh` 干净主界面零点击前置观测：读取顶栏属性与 7 类基础原料水位并同步共享账本。"""
+    raise_if_interrupted(ctx)
+    if ctx.ports is None:
+        return ctx.top_bar, dict(ctx.material_statuses)
+
+    active_frame = (
+        hud_frame
+        if hud_frame is not None
+        else (
+            ctx.safety.last_clean_hud_frame
+            if (ctx.safety is not None and ctx.safety.last_clean_hud_frame is not None)
+            else capture_frame(ctx)
+        )
+    )
+
+    if force or ctx.top_bar is None:
+        top_lines = ocr_roi(ctx, active_frame, TOP_BAR_ROI, roi_name="top_bar")
+        ctx.top_bar = parse_top_bar_lines(top_lines)
+
+    if force or not ctx.material_statuses_sampled or len(ctx.material_statuses) < 7:
+        working_stock = extract_free_working_stock(ctx)
+        physical_fallback = dict(ctx.stock)
+        for k, v in working_stock.items():
+            physical_fallback.setdefault(
+                k, v + max(0, int(ctx.reserved_inventory.get(k, 0)))
+            )
+
+        bar_lines = ocr_roi(
+            ctx, active_frame, RAW_MATERIAL_BAR_ROI, roi_name="basic_materials_bar"
+        )
+        cached_caps = ctx.material_cap_cache.get_caps(epoch=ctx.epoch)
+        statuses = parse_basic_material_bar(
+            bar_lines,
+            fallback_stock=physical_fallback,
+            gatherable_gaps=ctx.gatherable_net_gaps,
+            frame_bgr=active_frame.frame_bgr,
+            cached_caps=cached_caps,
+        )
+        for mat_name, st in statuses.items():
+            if st.owned is not None:
+                rsv = max(0, int(ctx.reserved_inventory.get(mat_name, 0)))
+                working_stock[mat_name] = max(0, int(st.owned) - rsv)
+
+        sync_working_stock_to_context(ctx, working_stock)
+        ctx.material_statuses = statuses
+        ctx.all_raw_full = bool(statuses) and all(st.is_full for st in statuses.values())
+        ctx.material_statuses_sampled = True
+
+        if ctx.ledger is not None:
+            for mat_name, st in statuses.items():
+                if st.owned is not None:
+                    ctx.ledger.observe_live_stock(mat_name, st.owned)
+                if st.is_full:
+                    ctx.ledger.mark_stock_capped(mat_name, is_raw_full=True)
+
+    return ctx.top_bar, dict(ctx.material_statuses)
+
+
 class IslandBasicModule(BaseGameplayModule):
     """基地顶栏观测与每日一次全局固定减时校准模块（`island.basic` -> 「登录与连接」卡片）。"""
 
@@ -237,23 +317,93 @@ class IslandBasicModule(BaseGameplayModule):
         priority=10,
     )
 
-    async def execute_stage(
-        self, stage: StageSlot, ctx: CycleContext
-    ) -> StageModuleOutcome | None:
-        if stage != StageSlot.CALIBRATION:
-            return None
+    tasks: tuple[TaskDescriptor, ...] = (
+        TaskDescriptor(
+            task_id="island.basic:calibration",
+            display_name="每日固定减时校准",
+            role=TaskRole.BOOTSTRAP,
+            default_order=10,
+            finish_scope=FinishScope.DAILY,
+            requires_fresh_ledger=False,
+        ),
+    )
 
+    def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
+        if task_id != "island.basic:calibration":
+            return TaskEligibility.disabled(f"未知任务: {task_id}")
+        day_key = format_shanghai_day(live_now_ms(ctx))
+        ledger_day = str(ctx.daily_ledger.get("dayKey") or ctx.day_key or "")
+        if ledger_day == day_key and bool(ctx.daily_ledger.get("fixedReductionCalibrated")):
+            return TaskEligibility.finished_daily("当日已完成固定减时校准")
+        return TaskEligibility.runnable()
+
+    async def execute_task(
+        self, task_id: str, ctx: CycleContext
+    ) -> TaskExecutionOutcome:
+        if task_id != "island.basic:calibration":
+            return TaskExecutionOutcome.completed(
+                finish_scope=FinishScope.DAILY, made_progress=False
+            )
+
+        observe_clean_hud_baseline(ctx, force=True)
+        stage_out = await self._run_daily_calibration(ctx, observe_top_bar=False)
+        if ctx.ledger is not None:
+            ctx.ledger.set_inventory_snapshot(
+                effective_instant_items=ctx.effective_instant_items
+            )
+
+        from_cache = bool(ctx.calibration is not None and ctx.calibration.from_cache)
+        if from_cache or stage_out is None or stage_out.event is None:
+            return TaskExecutionOutcome.completed(
+                finish_scope=FinishScope.DAILY,
+                made_progress=False,
+            )
+
+        ev = stage_out.event
+        if isinstance(ev, StageEventContribution):
+            task_ev: TaskEventContribution | None = TaskEventContribution(
+                module=ev.module,
+                title=ev.title,
+                desc=ev.desc,
+                status=ev.status,
+                meta=dict(ev.meta),
+            )
+        else:
+            task_ev = None
+        return TaskExecutionOutcome.completed(
+            finish_scope=FinishScope.DAILY,
+            made_progress=True,
+            event=task_ev,
+        )
+
+    async def recover_to_clean_hud(self, task_id: str, ctx: CycleContext) -> None:
+        _ = task_id
+        if ctx.safety is not None:
+            await ctx.safety.resolve_connectivity_and_hud(
+                desired_config=ctx.desired_config,
+                stage="task_recover_island_basic_calibration",
+            )
+
+    async def _run_daily_calibration(
+        self,
+        ctx: CycleContext,
+        *,
+        observe_top_bar: bool = True,
+    ) -> StageModuleOutcome | None:
         raise_if_interrupted(ctx)
 
-        # 复用门禁刚验证通过的干净 HUD 帧读取顶栏基础属性（零额外截帧、零点击顶栏）
-        hud_frame = (
-            ctx.safety.last_clean_hud_frame
-            if (ctx.safety is not None and ctx.safety.last_clean_hud_frame is not None)
-            else capture_frame(ctx)
-        )
-        top_lines = ocr_roi(ctx, hud_frame, TOP_BAR_ROI, roi_name="top_bar")
-        top_bar = parse_top_bar_lines(top_lines)
-        ctx.top_bar = top_bar
+        if observe_top_bar:
+            # 复用门禁刚验证通过的干净 HUD 帧读取顶栏基础属性（零额外截帧、零点击顶栏）
+            hud_frame = (
+                ctx.safety.last_clean_hud_frame
+                if (ctx.safety is not None and ctx.safety.last_clean_hud_frame is not None)
+                else capture_frame(ctx)
+            )
+            top_lines = ocr_roi(ctx, hud_frame, TOP_BAR_ROI, roi_name="top_bar")
+            top_bar = parse_top_bar_lines(top_lines)
+            ctx.top_bar = top_bar
+        else:
+            top_bar = ctx.top_bar or TopBarObservation()
 
         now_ms = live_now_ms(ctx)
         day_key = format_shanghai_day(now_ms)
@@ -425,6 +575,13 @@ class IslandBasicModule(BaseGameplayModule):
             busy_work=False,
         )
 
+    async def execute_stage(
+        self, stage: StageSlot, ctx: CycleContext
+    ) -> StageModuleOutcome | None:
+        if stage != StageSlot.CALIBRATION:
+            return None
+        return await self._run_daily_calibration(ctx, observe_top_bar=True)
+
     def build_card(self, ctx: CycleContext) -> CardContribution:
         now_ms = ctx.now_ms()
         run_status = ctx.run_status
@@ -466,9 +623,12 @@ class IslandBasicModule(BaseGameplayModule):
 
         degraded_buildings = ctx.degradation.list_degraded_buildings()
         degraded_modules = ctx.degradation.list_degraded_modules()
-        degraded_names = [r.building_name for r in degraded_buildings] + [
-            r.module_id for r in degraded_modules
-        ]
+        degraded_tasks = ctx.degradation.list_degraded_tasks()
+        degraded_names = (
+            [r.building_name for r in degraded_buildings]
+            + [r.module_id for r in degraded_modules]
+            + [r.display_name or r.task_id for r in degraded_tasks]
+        )
         degraded_text = "、".join(degraded_names) if degraded_names else "无"
 
         tb = ctx.top_bar
@@ -551,6 +711,7 @@ __all__ = [
     "TOP_BAR_ROI",
     "format_shanghai_hhmmss",
     "next_hosting_window_open_ms",
+    "observe_clean_hud_baseline",
     "parse_duration_seconds",
     "parse_reduction_bonus_lines",
     "parse_top_bar_lines",

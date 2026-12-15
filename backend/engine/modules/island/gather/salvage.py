@@ -16,8 +16,12 @@ from __future__ import annotations
 
 from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import (
+    FinishScope,
     ModuleDescriptor,
+    PriorityTier,
     StageSlot,
+    TaskDescriptor,
+    TaskRole,
 )
 from backend.engine.modules.island._supply_helpers import (
     extract_free_working_stock,
@@ -155,9 +159,31 @@ class IslandSalvageModule(BaseActiveGatherModule):
         stage_slots=(StageSlot.GATHER,),
         priority=10,
     )
+    tasks: tuple[TaskDescriptor, ...] = (
+        TaskDescriptor(
+            task_id="island.gather.salvage:collect",
+            display_name="拾荒主动补采",
+            role=TaskRole.GATHERER,
+            default_tier=PriorityTier.P3,
+            default_order=100,
+            finish_scope=FinishScope.CYCLE,
+            requires_fresh_ledger=True,
+            supplies_categories=("gatherable",),
+            gather_method="拾荒",
+            supplies_items=("木材", "塑料", "碎布"),
+            preemptible=True,
+            min_dwell_s=15.0,
+            idle_fill_before_quiescence=True,
+        ),
+    )
     nav_spec = SALVAGE_NAV_SPEC
 
-    def _build_subscene_callbacks(self, ctx: CycleContext) -> GatherSubsceneCallbacks:
+    def _build_subscene_callbacks(
+        self,
+        ctx: CycleContext,
+        *,
+        full_only_mode: bool = False,
+    ) -> GatherSubsceneCallbacks:
         before_statuses: dict[str, BasicMaterialStatus] = {
             mat: ctx.material_statuses[mat]
             for mat in SALVAGE_NAV_SPEC.materials
@@ -251,7 +277,9 @@ class IslandSalvageModule(BaseActiveGatherModule):
         def _poll_evaluator(
             c: CycleContext, poll_frame: CapturedFrame, _poll_idx: int
         ) -> GatherPollDecision:
-            return _evaluate_salvage_frame(c, poll_frame, check_target_met=True)
+            return _evaluate_salvage_frame(
+                c, poll_frame, check_target_met=(not full_only_mode)
+            )
 
         return GatherSubsceneCallbacks(
             verify_entry=verify_salvage_entry,
