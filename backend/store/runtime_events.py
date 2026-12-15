@@ -150,8 +150,9 @@ class RuntimeSnapshotEventRepository:
         scheduler: Mapping[str, Any] | None,
         *,
         updated_at: int | None = None,
+        run_status: str | None = None,
     ) -> int | None:
-        """原地更新 runtime_snapshots.scheduler_json 并递增 revision（绝不改变 online/run_status/epoch/休眠态）。"""
+        """原地更新 runtime_snapshots.scheduler_json 并递增 revision（默认不改变 online/run_status/modules_json）。"""
         ts_ms = updated_at if updated_at is not None else self._session.now_ms()
         scheduler_json = (
             json.dumps(dict(scheduler), ensure_ascii=False) if scheduler is not None else None
@@ -173,26 +174,47 @@ class RuntimeSnapshotEventRepository:
                     default_role_card(str(acc["server_name"])), ensure_ascii=False
                 )
                 epoch = str(acc["active_epoch"] or "ep-0")
+                init_status = str(run_status or "stopped")
+                init_online = 1 if init_status == "running" else 0
                 conn.execute(
                     """
                     INSERT INTO runtime_snapshots (
                         account_id, epoch, revision, online, limited, stale, run_status,
                         role_card_json, role_entities_json, modules_json, chat_state_json,
                         runtime_metadata_json, scheduler_json, updated_at
-                    ) VALUES (?, ?, ?, 0, 0, 0, 'stopped', ?, NULL, '{}', '{}', NULL, ?, ?);
+                    ) VALUES (?, ?, ?, ?, 0, 0, ?, ?, NULL, '{}', '{}', NULL, ?, ?);
                     """,
-                    (account_id, epoch, next_rev, role_card_json, scheduler_json, ts_ms),
+                    (
+                        account_id,
+                        epoch,
+                        next_rev,
+                        init_online,
+                        init_status,
+                        role_card_json,
+                        scheduler_json,
+                        ts_ms,
+                    ),
                 )
                 return next_rev
             next_rev = int(cur_row["revision"]) + 1
-            conn.execute(
-                """
-                UPDATE runtime_snapshots
-                SET scheduler_json = ?, revision = ?, updated_at = ?
-                WHERE account_id = ?;
-                """,
-                (scheduler_json, next_rev, ts_ms, account_id),
-            )
+            if run_status is not None:
+                conn.execute(
+                    """
+                    UPDATE runtime_snapshots
+                    SET scheduler_json = ?, run_status = ?, revision = ?, updated_at = ?
+                    WHERE account_id = ?;
+                    """,
+                    (scheduler_json, str(run_status), next_rev, ts_ms, account_id),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE runtime_snapshots
+                    SET scheduler_json = ?, revision = ?, updated_at = ?
+                    WHERE account_id = ?;
+                    """,
+                    (scheduler_json, next_rev, ts_ms, account_id),
+                )
             return next_rev
 
     def get_runtime_snapshot(self, account_id: int) -> dict[str, Any] | None:

@@ -107,11 +107,13 @@ class EngineSink:
         scheduler: Mapping[str, Any] | None,
         *,
         updated_at: int | None = None,
+        run_status: str | None = None,
     ) -> int | None:
         return self._store.update_runtime_snapshot_scheduler(
             account_id,
             scheduler,
             updated_at=updated_at,
+            run_status=run_status,
         )
 
     async def trip_circuit_breaker(

@@ -246,11 +246,13 @@ class StateStore:
         scheduler: Mapping[str, Any] | None,
         *,
         updated_at: int | None = None,
+        run_status: str | None = None,
     ) -> int | None:
         return self.runtime_events.update_runtime_snapshot_scheduler(
             account_id,
             scheduler,
             updated_at=updated_at,
+            run_status=run_status,
         )
 
     def get_runtime_snapshot(self, account_id: int) -> dict[str, Any] | None:

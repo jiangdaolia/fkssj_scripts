@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import copy
 import logging
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 from backend.engine.capabilities import (
     CapabilityStatus,
@@ -484,17 +484,21 @@ class CardAssembler:
             "layout": layout,
         }
 
-    def assemble_cards(self, ctx: CycleContext) -> dict[str, dict[str, Any]]:
-        """按已注册模块与能力真值表合成当前全部活跃（`connected` / `partial`）日志卡片载荷。"""
+    def assemble_cards_for_targets(
+        self,
+        ctx: CycleContext,
+        target_cards: Iterable[str],
+    ) -> dict[str, dict[str, Any]]:
+        """仅针对指定的 `target_cards` 子集增量组装活跃日志卡片载荷（严格过滤 unimplemented）。"""
         now_ms = ctx.now_ms()
         if not ctx.registered_module_ids and len(self._registry) > 0:
             ctx.registered_module_ids = frozenset(self._registry.module_ids)
         active_cards = self.active_card_capabilities()
+        wanted = {str(c).strip() for c in target_cards if str(c).strip()}
         modules_out: dict[str, dict[str, Any]] = {}
 
         for card_name in self._registry.target_cards():
-            if card_name not in active_cards:
-                # 严格禁止输出任何 unimplemented 卡片键
+            if card_name not in wanted or card_name not in active_cards:
                 continue
             card_modules = self._registry.modules_for_card(card_name)
             raw_contribs: list[CardContribution] = []
@@ -525,6 +529,10 @@ class CardAssembler:
                 )
 
         return modules_out
+
+    def assemble_cards(self, ctx: CycleContext) -> dict[str, dict[str, Any]]:
+        """按已注册模块与能力真值表合成当前全部活跃（`connected` / `partial`）日志卡片载荷。"""
+        return self.assemble_cards_for_targets(ctx, self._registry.target_cards())
 
     def build_role_card(
         self,

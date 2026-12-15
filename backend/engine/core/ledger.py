@@ -199,6 +199,25 @@ class SharedResourceLedger:
             }
         return self.recompute()
 
+    def _discard_ancestors_no_progress(self, child_item: str) -> None:
+        """当子原料获得正库存增量时，沿配方边向上级联清除依赖该原料的父产物 no_progress 标记。"""
+        if not self._no_progress_items:
+            return
+        queue = [child_item]
+        visited = {child_item}
+        while queue:
+            cur = queue.pop()
+            for parent_name, node in self._recipes.items():
+                if parent_name in visited:
+                    continue
+                if any(ing == cur for ing, _qty in node.ingredients):
+                    visited.add(parent_name)
+                    self._no_progress_items.discard(parent_name)
+                    queue.append(parent_name)
+
+    def is_raw_item_full(self, item: str) -> bool:
+        return str(item or "").strip() in self._raw_full_items
+
     def observe_live_stock(self, item: str, owned_qty: int) -> bool:
         """实机界面 OCR 读到最新库存 owned 时立即覆写真值并触发全量重算。"""
         clean_item = str(item or "").strip()
@@ -212,8 +231,11 @@ class SharedResourceLedger:
         node = self._recipes.get(clean_item)
         if node is not None and node.stock_cap > 0 and new_val < node.stock_cap:
             self._stock_capped_items.discard(clean_item)
+        if prev_val is not None and new_val < prev_val:
+            self._raw_full_items.discard(clean_item)
         if prev_val is None or new_val > prev_val:
             self._no_progress_items.discard(clean_item)
+            self._discard_ancestors_no_progress(clean_item)
         self.recompute()
         return True
 
@@ -235,7 +257,12 @@ class SharedResourceLedger:
             self._stock[item] = new_qty
             if delta > 0:
                 self._no_progress_items.discard(item)
+                self._discard_ancestors_no_progress(item)
+            elif delta < 0:
                 self._raw_full_items.discard(item)
+                node = self._recipes.get(item)
+                if node is not None and node.stock_cap > 0 and new_qty < node.stock_cap:
+                    self._stock_capped_items.discard(item)
         if in_progress_deltas:
             for raw_item, raw_delta in in_progress_deltas.items():
                 item = str(raw_item or "").strip()
