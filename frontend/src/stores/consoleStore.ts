@@ -23,6 +23,8 @@ import {
   resolveNextHomePollDelayMs,
 } from '../engine/roleLifecycleDomain'
 import { buildRoleMutationPayload, computeMovedRoleIds } from '../engine/roleProfileDomain'
+import { deriveSchedulerSummaryFromSnapshot } from '../engine/schedulerOverviewDomain'
+import type { SchedulerSnapshotPayload } from '../types/logDrawer'
 import type {
   BatchActionType,
   BatchQueueState,
@@ -147,6 +149,21 @@ function applyRoleResponse(updated: RoleProfile) {
   updateServerClock([updated])
   const index = consoleStore.roles.findIndex((role) => role.id === updated.id)
   if (index >= 0) consoleStore.roles[index] = updated
+}
+
+export function syncRoleSchedulerSummary(
+  accountId: number,
+  scheduler: SchedulerSnapshotPayload | null | undefined
+): void {
+  const summary = deriveSchedulerSummaryFromSnapshot(scheduler)
+  if (!summary) return
+  const index = consoleStore.roles.findIndex((role) => role.id === accountId)
+  if (index >= 0) {
+    consoleStore.roles[index] = {
+      ...consoleStore.roles[index],
+      schedulerSummary: summary,
+    }
+  }
 }
 
 function scheduleNextHomePoll() {

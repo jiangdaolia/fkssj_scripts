@@ -104,6 +104,7 @@ const selectOptionsWithUnknowns = computed(() => {
 const isWideField = computed(() =>
   [
     'hostingTime',
+    'taskPriorities',
     'ordered',
     'crops',
     'supplyHeroes',
@@ -115,6 +116,7 @@ const isWideField = computed(() =>
 
 const customSubEditor = computed(() => {
   if (props.field.kind === 'hostingTime') return getDedicatedSubEditor('hostingTime')
+  if (props.field.kind === 'taskPriorities') return getDedicatedSubEditor('taskPriorities')
   if (props.field.kind === 'formations') return getDedicatedSubEditor('formations')
   if (props.field.kind === 'supplyHeroes') return getDedicatedSubEditor('supplyHeroes')
   if (props.field.kind === 'trialPlans') return getDedicatedSubEditor('trialPlans')

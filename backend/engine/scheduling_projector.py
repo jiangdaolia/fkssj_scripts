@@ -1,7 +1,7 @@
 """后端真实执行引擎基地经济配置裁剪投影器（纯只读领域模块，ADR-0002 / ADR-0009）。
 
 职责边界：
-- 将角色 672 项网页期望配置只读投影为基地经济闭环所需的排产与履约参数（`SchedulingProjection`），
+- 将角色 673 项网页期望配置只读投影为基地经济闭环所需的排产与履约参数（`SchedulingProjection`），
   绝不修改持久化的角色期望配置。
 - 动态需求源裁剪：支持直接读取已注册消费玩法模块声明的 `demand_source`（或传入的 `ModuleRegistry` /
   `registered_demand_sources`）动态裁剪有效 `demandPriority`，彻底消除硬编码 4 类需求源白名单，
@@ -459,7 +459,7 @@ def project_scheduling_config(
     default_guild_daily_limit: int = DEFAULT_GUILD_ORDER_DAILY_LIMIT,
     default_guild_slot_quantity_limit: int = DEFAULT_GUILD_ORDER_SLOT_QUANTITY_LIMIT,
 ) -> SchedulingProjection:
-    """将 672 项网页期望配置只读投影为真实执行引擎内部排产与履约计划。"""
+    """将 673 项网页期望配置只读投影为真实执行引擎内部排产与履约计划。"""
     explicit_demand_map = _normalize_demand_source_map(registered_demand_sources)
     registry_switch_resolvers: dict[str, DemandSwitchResolver] = {}
     registry_non_reservation: set[str] = set(NON_RESERVATION_DEMAND_SOURCES)

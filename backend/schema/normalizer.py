@@ -9,6 +9,12 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from backend.schema.assets import StaticAssetBundle
+from backend.schema.task_priorities import (
+    canonicalize_task_priorities,
+    load_task_priorities_spec,
+    reconcile_task_priorities_and_demand_priority,
+    validate_task_priorities_structure,
+)
 
 
 class ConfigValidationError(ValueError):
@@ -846,7 +852,7 @@ def normalize_desired_config(
     *,
     previous_config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """完整归一化管线：52 条旧键通配符迁移 -> 672 项默认树补齐 -> 路径规则与需求优先级双向同步。"""
+    """完整归一化管线：52 条旧键通配符迁移 -> 673 项默认树补齐 -> 路径规则、需求优先级与全局调度优先级双向同步。"""
     migrated = apply_legacy_migrations(raw_input, assets, catalog)
     defaults = assets.clone_default_desired_config()
     merged = _merge_with_default_tree(defaults, migrated)
@@ -880,6 +886,14 @@ def normalize_desired_config(
 
     # 工厂与农田 12 类需求优先级双向同步（清空为 [] 时保持空数组不补回默认）
     _sync_demand_priority(migrated, merged, catalog, previous_config=previous_config)
+
+    # 上层 basic.taskPriorities 与中层 demandPriority 双向槽位原地置换及冲突静默对齐
+    reconcile_task_priorities_and_demand_priority(
+        merged,
+        migrated,
+        assets.editors,
+        previous_config=previous_config,
+    )
 
     return merged
 
@@ -927,12 +941,20 @@ def validate_and_finalize_desired_config(
                 {"path": path, "catalogKey": catalog_key, "value": val}
             )
 
-    # 1. basic.hostingTime (1440 位分钟掩码归并与全空拦截) & basic.reconnectInterval
+    # 1. basic.hostingTime (1440 位分钟掩码归并与全空拦截)、basic.reconnectInterval 与 basic.taskPriorities
     basic = finalized.get("basic", {})
     basic["hostingTime"] = normalize_and_validate_hosting_time(basic.get("hostingTime", ""))
     reconnect_ms = basic.get("reconnectInterval")
     if not _is_finite_number(reconnect_ms) or not (60_000 <= float(reconnect_ms) <= 59_940_000):
         raise ConfigValidationError("basic.reconnectInterval 必须介于 1–999 分钟（60000–59940000 毫秒）")
+
+    raw_task_priorities = basic.get("taskPriorities", {})
+    try:
+        validate_task_priorities_structure(raw_task_priorities)
+    except ValueError as exc:
+        raise ConfigValidationError(str(exc)) from exc
+    tp_spec = load_task_priorities_spec(assets.editors)
+    basic["taskPriorities"] = canonicalize_task_priorities(raw_task_priorities, tp_spec)
 
     # 2. hero.supply.scanIntervalMinutes（空串恢复 10，否则须为正安全整数）
     supply = finalized.get("hero", {}).get("supply", {})

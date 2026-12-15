@@ -17,6 +17,10 @@ from backend.schema.normalizer import (
     apply_legacy_migrations,
     validate_and_finalize_desired_config,
 )
+from backend.schema.task_priorities import (
+    format_task_priorities_summary,
+    reconcile_task_priorities_and_demand_priority,
+)
 
 SHARE_TOKEN_PREFIX = "fkssj1."
 SHARE_TOKEN_EXTRACT_RE = re.compile(r"fkssj1\.([A-Za-z0-9_-]+)")
@@ -793,6 +797,14 @@ def _apply_companion_expansions_and_sync(
                     dict.fromkeys(str(s) for s in cur_speed if str(s) in priority_set)
                 )
 
+        # 上层 basic.taskPriorities 与中层 demandPriority 双向同步（双边冲突以上层为准静默对齐，绝不 422）
+        reconcile_task_priorities_and_demand_priority(
+            reconstructed,
+            sanitized_payload,
+            assets.editors,
+            previous_config=None,
+        )
+
     if "hero" in effective_tabs:
         default_ap = list(assets.schema["defaults"]["hero"]["appointPriority"])
         cur_ap = reconstructed.get("hero", {}).get("appointPriority")
@@ -818,7 +830,15 @@ def _apply_companion_expansions_and_sync(
                                 order["followPlayer"] = ""
 
 
-def _format_value_text(val: Any, field: dict[str, Any] | None, catalog: dict[str, Any]) -> str:
+def _format_value_text(
+    val: Any,
+    field: dict[str, Any] | None,
+    catalog: dict[str, Any],
+    *,
+    editors_asset: dict[str, Any] | None = None,
+) -> str:
+    if isinstance(field, dict) and field.get("kind") == "taskPriorities":
+        return format_task_priorities_summary(val, editors_asset)
     if isinstance(val, bool):
         return "开启" if val else "关闭"
     if val is None:
@@ -882,8 +902,12 @@ def build_grouped_diff(
                             "label": str(field.get("label") or path),
                             "oldValue": copy.deepcopy(old_val),
                             "newValue": copy.deepcopy(new_val),
-                            "oldText": _format_value_text(old_val, field, catalog),
-                            "newText": _format_value_text(new_val, field, catalog),
+                            "oldText": _format_value_text(
+                                old_val, field, catalog, editors_asset=assets.editors
+                            ),
+                            "newText": _format_value_text(
+                                new_val, field, catalog, editors_asset=assets.editors
+                            ),
                             "isResetToDefault": new_val == def_val,
                         }
                     )
@@ -986,11 +1010,27 @@ def _compute_expanded_companion_paths(
             continue
         if any(_has_dot_path(sanitized_payload, str(tp)) for tp in triggers):
             expanded.append(target_path)
-    # 工厂/农田 demandPriority 双向伴随联动
+    # 工厂/农田 demandPriority 与 basic.taskPriorities 双向伴随联动
+    if _has_dot_path(sanitized_payload, "basic.taskPriorities"):
+        expanded.extend(["island.factory.demandPriority", "island.farm.demandPriority"])
     if _has_dot_path(sanitized_payload, "island.factory.demandPriority"):
-        expanded.extend(["island.farm.demandPriority", "island.factory.demandSpeedUpSources", "island.farm.demandSpeedUpSources"])
+        expanded.extend(
+            [
+                "basic.taskPriorities",
+                "island.farm.demandPriority",
+                "island.factory.demandSpeedUpSources",
+                "island.farm.demandSpeedUpSources",
+            ]
+        )
     if _has_dot_path(sanitized_payload, "island.farm.demandPriority"):
-        expanded.extend(["island.factory.demandPriority", "island.factory.demandSpeedUpSources", "island.farm.demandSpeedUpSources"])
+        expanded.extend(
+            [
+                "basic.taskPriorities",
+                "island.factory.demandPriority",
+                "island.factory.demandSpeedUpSources",
+                "island.farm.demandSpeedUpSources",
+            ]
+        )
     return list(dict.fromkeys(expanded))
 
 

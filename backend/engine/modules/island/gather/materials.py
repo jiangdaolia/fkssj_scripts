@@ -492,6 +492,12 @@ def ensure_basic_material_statuses(
     ctx.material_statuses = statuses
     ctx.all_raw_full = bool(statuses) and all(st.is_full for st in statuses.values())
     ctx.material_statuses_sampled = True
+    if ctx.ledger is not None:
+        for mat_name, st in statuses.items():
+            if st.owned is not None:
+                ctx.ledger.observe_live_stock(mat_name, st.owned)
+            if st.is_full:
+                ctx.ledger.mark_stock_capped(mat_name, is_raw_full=True)
     return statuses
 
 
@@ -571,6 +577,12 @@ def refresh_basic_material_statuses_after_return(
     for mat_name, qty in real_gained.items():
         if qty > 0:
             ctx.gained_materials[mat_name] = ctx.gained_materials.get(mat_name, 0) + qty
+    if ctx.ledger is not None:
+        for mat_name, st in updated_statuses.items():
+            if st.owned is not None:
+                ctx.ledger.observe_live_stock(mat_name, st.owned)
+            if st.is_full:
+                ctx.ledger.mark_stock_capped(mat_name, is_raw_full=True)
     return updated_statuses, real_gained
 
 

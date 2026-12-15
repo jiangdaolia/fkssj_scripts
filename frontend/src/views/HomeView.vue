@@ -7,8 +7,10 @@ import {
   canResumeRole,
   deriveRoleStatusPresentation,
   getStartupRemainingSeconds,
+  getStaticSchemaOverview,
   isStartupGraceWaiting,
 } from '../engine/roleProfileDomain'
+import { formatHomeSchedulerBrief } from '../engine/schedulerOverviewDomain'
 import {
   consoleStore,
   extendFastPollWindow,
@@ -32,6 +34,7 @@ const emit = defineEmits<{
 }>()
 
 const batchShareOpen = ref(false)
+const schemaFieldCount = getStaticSchemaOverview().fieldCount
 const startupClockMs = ref(Date.now())
 const effectiveNowMs = computed(() => startupClockMs.value + consoleStore.serverClockOffsetMs)
 const roleCards = computed(() => consoleStore.roles.map((role) => ({
@@ -39,6 +42,7 @@ const roleCards = computed(() => consoleStore.roles.map((role) => ({
   status: deriveRoleStatusPresentation(role, effectiveNowMs.value),
   startupSeconds: getStartupRemainingSeconds(role, effectiveNowMs.value),
   startupGraceWaiting: isStartupGraceWaiting(role),
+  schedulerBrief: formatHomeSchedulerBrief(role, effectiveNowMs.value),
 })))
 
 let startupTimer: ReturnType<typeof setTimeout> | undefined
@@ -105,7 +109,7 @@ function isRoleSelected(id: number): boolean {
     <a-spin :spinning="consoleStore.loading">
       <div class="accounts-grid">
         <article
-          v-for="({ role, status, startupSeconds, startupGraceWaiting }, idx) in roleCards"
+          v-for="({ role, status, startupSeconds, startupGraceWaiting, schedulerBrief }, idx) in roleCards"
           :key="role.id"
           class="role-card"
         >
@@ -281,8 +285,15 @@ function isRoleSelected(id: number): boolean {
                 }}
               </strong>
             </div>
+            <div
+              v-if="schedulerBrief.visible"
+              class="role-scheduler-brief"
+              :class="[`tone-${schedulerBrief.tone}`, { 'is-last-known': schedulerBrief.isLastKnown }]"
+            >
+              调度摘要：<strong class="role-scheduler-brief-text">{{ schedulerBrief.text }}</strong>
+            </div>
             <div style="display: flex; justify-content: space-between; font-size: 12px; color: #7c909e">
-              <span>期望配置修订 #v{{ role.configRevision }}（672 项已就绪）</span>
+              <span>期望配置修订 #v{{ role.configRevision }}（{{ schemaFieldCount }} 项已就绪）</span>
               <span>快照同步：{{ role.roleCard.updatedAtText }}</span>
             </div>
           </div>
@@ -356,7 +367,7 @@ function isRoleSelected(id: number): boolean {
           <div style="font-size: 40px; line-height: 1; font-weight: 300">+</div>
           <div style="font-size: 16px; font-weight: 500">添加本地角色档案</div>
           <div style="font-size: 12px; opacity: 0.8">
-            免注册登录 · 自动初始化 672 项默认期望配置
+            免注册登录 · 自动初始化 {{ schemaFieldCount }} 项默认期望配置
           </div>
         </div>
       </div>
@@ -369,3 +380,62 @@ function isRoleSelected(id: number): boolean {
     />
   </main>
 </template>
+
+<style scoped>
+.role-scheduler-brief {
+  font-size: 12px;
+  color: #4f6677;
+  margin-bottom: 5px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: #f3f8fc;
+  border: 1px solid #d9e9f3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.role-scheduler-brief-text {
+  font-weight: 500;
+  color: #1f567c;
+}
+
+.role-scheduler-brief.tone-cooling {
+  background: #edfafe;
+  border-color: #c5eaf2;
+}
+
+.role-scheduler-brief.tone-cooling .role-scheduler-brief-text {
+  color: #0e6977;
+}
+
+.role-scheduler-brief.tone-paused {
+  background: #fff8ed;
+  border-color: #f5d8b3;
+}
+
+.role-scheduler-brief.tone-paused .role-scheduler-brief-text {
+  color: #b45309;
+}
+
+.role-scheduler-brief.tone-degraded {
+  background: #fff3f3;
+  border-color: #f5c2c2;
+}
+
+.role-scheduler-brief.tone-degraded .role-scheduler-brief-text {
+  color: #b91c1c;
+}
+
+.role-scheduler-brief.tone-muted,
+.role-scheduler-brief.is-last-known {
+  background: #f5f7f9;
+  border-color: #dfe6ec;
+  color: #6c8190;
+}
+
+.role-scheduler-brief.tone-muted .role-scheduler-brief-text,
+.role-scheduler-brief.is-last-known .role-scheduler-brief-text {
+  color: #536878;
+}
+</style>

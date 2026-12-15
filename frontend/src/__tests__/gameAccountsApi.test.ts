@@ -76,4 +76,83 @@ describe('同构角色档案 REST 客户端 (gameAccountsApi)', () => {
 
     await expect(api.deleteAccount(999)).rejects.toThrow('not found')
   })
+
+  it('单任务暂停/恢复与解除降级端点严格按 { targetId, paused } 与 { taskId } 契约请求并解析 scheduler/revision', async () => {
+    const calls: Array<{ url: string; method: string; body?: unknown }> = []
+
+    const fakeFetch: typeof fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const method = init?.method ?? 'GET'
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined
+      calls.push({ url, method, body })
+
+      if (url === '/api/game-accounts/5/tasks/pause' && method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            code: 200,
+            success: true,
+            data: {
+              accountId: 5,
+              targetId: 'island.cargo',
+              paused: true,
+              affectedTaskIds: ['island.cargo:berth_1', 'island.cargo:berth_2', 'island.cargo:berth_3'],
+              pausedTasks: ['island.cargo'],
+              scheduler: { queueState: 'quiescent', tasks: [], bootstrapTasks: [] },
+              revision: 12,
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      }
+
+      if (url === '/api/game-accounts/5/tasks/clear-degradation' && method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            code: 200,
+            success: true,
+            data: {
+              accountId: 5,
+              targetId: 'island.cargo:berth_2',
+              cleared: true,
+              clearedTaskIds: ['island.cargo:berth_2'],
+              message: '已解除任务降级',
+              scheduler: { queueState: 'draining', tasks: [], bootstrapTasks: [] },
+              revision: 13,
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      }
+
+      return new Response(JSON.stringify({ detail: 'unexpected route' }), {
+        status: 404,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }) as typeof fetch
+
+    const api = createGameAccountsApi(fakeFetch)
+    const pauseRes = await api.setTaskPaused(5, 'island.cargo', true)
+    expect(pauseRes.targetId).toBe('island.cargo')
+    expect(pauseRes.paused).toBe(true)
+    expect(pauseRes.revision).toBe(12)
+    expect(pauseRes.scheduler?.queueState).toBe('quiescent')
+
+    const clearRes = await api.clearTaskDegradation(5, 'island.cargo:berth_2')
+    expect(clearRes.cleared).toBe(true)
+    expect(clearRes.clearedTaskIds).toEqual(['island.cargo:berth_2'])
+    expect(clearRes.revision).toBe(13)
+
+    expect(calls).toEqual([
+      {
+        url: '/api/game-accounts/5/tasks/pause',
+        method: 'POST',
+        body: { targetId: 'island.cargo', paused: true },
+      },
+      {
+        url: '/api/game-accounts/5/tasks/clear-degradation',
+        method: 'POST',
+        body: { taskId: 'island.cargo:berth_2' },
+      },
+    ])
+  })
 })

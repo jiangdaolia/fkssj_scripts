@@ -125,12 +125,12 @@ async def test_full_7_stage_offline_deterministic_cycle_and_zero_forbidden_click
         "trade_crate_loaded_in_s5": False,
     }
 
-    t_2015_ms = _shanghai_ms(2025, 12, 13, 20, 15)
+    t_2115_ms = _shanghai_ms(2025, 12, 13, 21, 15)
     bundle = build_offline_platform_ports(
         frames=[("hud", f_hud)],
         template_store=tpl_store,
         jitter_scale=0.0,
-        start_wall_ms=t_2015_ms,
+        start_wall_ms=t_2115_ms,
         repeat_last=True,
     )
 

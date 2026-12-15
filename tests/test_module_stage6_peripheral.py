@@ -270,16 +270,15 @@ async def test_battle_trial_module_zero_diamond_sweep_daily_exhaust_skip_and_car
 
 
 @pytest.mark.asyncio
-async def test_welfare_daily_module_idle_chest_facility_bubbles_evening_20h_and_card_projection(
+async def test_welfare_daily_module_idle_chest_evening_21h_and_card_projection(
     tmp_path: Path,
 ) -> None:
-    """Slice 2A: welfare.daily 覆盖挂机宝箱、训练营/冶炼厂双设施气泡(5h±20%)、20:00 晚间任务、门控跳过与「福利」卡片投影。"""
+    """Slice 2A: welfare.daily 覆盖挂机宝箱(5h±20%)、21:00 晚间任务、门控跳过与「福利」卡片投影（双设施气泡归口 island.building 独占）。"""
     from backend.engine.modules.welfare.daily import (
         ACTIVITY_CHEST_CLICK_PTS,
         BASE_BOTTOM_TAB_PT,
         CONGRATS_DISMISS_PT,
         DAILY_TASK_TAB_PT,
-        FACILITY_BUBBLE_FALLBACK_PT,
         GROWTH_TASK_TAB_PT,
         IDLE_CHEST_CLAIM_PT,
         IDLE_CHEST_TV_PT,
@@ -304,7 +303,6 @@ async def test_welfare_daily_module_idle_chest_facility_bubbles_evening_20h_and_
         IDLE_CHEST_TV_PT,
         IDLE_CHEST_CLAIM_PT,
         CONGRATS_DISMISS_PT,
-        FACILITY_BUBBLE_FALLBACK_PT,
         TASK_CLIPBOARD_PT,
         DAILY_TASK_TAB_PT,
         GROWTH_TASK_TAB_PT,
@@ -328,12 +326,12 @@ async def test_welfare_daily_module_idle_chest_facility_bubbles_evening_20h_and_
     f_hud = _make_clean_hud_frame(tpl_store)
     f_hangup = _make_clean_hud_frame(tpl_store, extra_anchors=("hangup_close_x",))
 
-    t_1930_ms = _shanghai_ms(2025, 12, 13, 19, 30)
+    t_2030_ms = _shanghai_ms(2025, 12, 13, 20, 30)
     bundle = build_offline_platform_ports(
         frames=[("hud", f_hud)],
         template_store=tpl_store,
         jitter_scale=0.0,
-        start_wall_ms=t_1930_ms,
+        start_wall_ms=t_2030_ms,
         repeat_last=True,
     )
 
@@ -418,7 +416,7 @@ async def test_welfare_daily_module_idle_chest_facility_bubbles_evening_20h_and_
     cards_off = assembler.assemble_cards(ctx_off)
     assert ctx_off.skipped_modules["welfare.daily"] in cards_off["福利"]["latest"]["title"]
 
-    # Round 1 @ 19:30: 挂机宝箱 & 双设施气泡首次收取写入 5h±20% 冷却；晚间任务 <20:00 跳过
+    # Round 1 @ 20:30: 挂机宝箱首次收取写入 5h±20% 冷却；晚间任务 <21:00 跳过；不触碰双设施气泡
     cfg_on = {
         "island": {"building": {"enabled": True, "collect": True}},
         "battle": {"stage": {"afk": {"enabled": True}}},
@@ -445,38 +443,36 @@ async def test_welfare_daily_module_idle_chest_facility_bubbles_evening_20h_and_
     res_r1 = ctx_r1.get_module_output("welfare.daily")
     assert res_r1 is not None
     assert res_r1.idle_chest.claimed is True
-    assert res_r1.facility_bubbles.claimed is True
+    assert res_r1.facility_bubbles is None
     assert res_r1.evening_tasks.claimed is False
     assert res_r1.evening_tasks.skipped_reason == "before_evening_window"
 
     rt = store.get_real_engine_runtime_state(acc_id)
     idle_delta = rt["idleChestNextDueAt"] - rt["idleChestLastClaimedAt"]
-    train_delta = rt["trainingBubbleNextDueAt"] - rt["trainingBubbleLastClaimedAt"]
     assert 4 * 3600 * 1000 <= idle_delta <= 6 * 3600 * 1000
-    assert 4 * 3600 * 1000 <= train_delta <= 6 * 3600 * 1000
+    assert rt["trainingBubbleNextDueAt"] is None
 
     cards_r1 = assembler.assemble_cards(ctx_r1)
     assert cards_r1["福利"]["layout"]["overview"]["kind"] == "welfare"
-    assert cards_r1["福利"]["layout"]["overview"]["todayTotals"]["count"] >= 2
+    assert cards_r1["福利"]["layout"]["overview"]["todayTotals"]["count"] >= 1
     ev_r1 = assembler.build_stage_event(StageSlot.PERIPHERAL, ctx_r1)
     assert ev_r1 is not None and ev_r1["module"] == "福利"
 
-    # Round 2 @ 20:05: 挂机宝箱 & 双设施气泡冷却跳过；晚间任务到点领取（过滤「前往」）
+    # Round 2 @ 21:05: 挂机宝箱冷却跳过；晚间任务到 21:00 点领取（过滤「前往」）
     bundle.clock.advance(35 * 60.0)
     out_r2 = await orch_on.run_guarded_cycle(desired_config=cfg_on)
     assert out_r2.status == "completed"
     ctx_r2: CycleContext = out_r2.result
     res_r2 = ctx_r2.get_module_output("welfare.daily")
     assert res_r2.idle_chest.claimed is False and res_r2.idle_chest.skipped_reason == "cooldown_active"
-    assert res_r2.facility_bubbles.claimed is False and res_r2.facility_bubbles.skipped_reason == "cooldown_active"
     assert res_r2.evening_tasks.claimed is True
     assert res_r2.evening_tasks.daily_tasks_claimed == 1
     assert res_r2.evening_tasks.activity_chests_claimed == 1
     assert res_r2.evening_tasks.growth_tasks_claimed == 1
 
-    # Round 3 @ 21:00: 同日全冷却/已领 -> should_run 门控直接跳过、零新增点击
+    # Round 3 @ 21:30: 同日全冷却/已领 -> should_run 门控直接跳过、零新增点击
     clicks_after_r2 = len(bundle.raw_input.clicks)
-    bundle.clock.advance(55 * 60.0)
+    bundle.clock.advance(25 * 60.0)
     out_r3 = await orch_on.run_guarded_cycle(desired_config=cfg_on)
     assert out_r3.status == "completed"
     ctx_r3: CycleContext = out_r3.result
@@ -485,7 +481,7 @@ async def test_welfare_daily_module_idle_chest_facility_bubbles_evening_20h_and_
     cards_r3 = assembler.assemble_cards(ctx_r3)
     assert ctx_r3.skipped_modules["welfare.daily"] in cards_r3["福利"]["latest"]["title"]
 
-    # Round 4 跨日 @ 2025-12-14 03:30: 冷却到期且跨日重置
+    # Round 4 跨日 @ 2025-12-14 04:00: 冷却到期且跨日重置
     bundle.clock.advance(6.5 * 3600.0)
     out_r4 = await orch_on.run_guarded_cycle(desired_config=cfg_on)
     assert out_r4.status == "completed"
@@ -493,7 +489,6 @@ async def test_welfare_daily_module_idle_chest_facility_bubbles_evening_20h_and_
     res_r4 = ctx_r4.get_module_output("welfare.daily")
     assert ctx_r4.day_key == "2025-12-14"
     assert res_r4.idle_chest.claimed is True
-    assert res_r4.facility_bubbles.claimed is True
     assert res_r4.evening_tasks.claimed is False
     assert res_r4.evening_tasks.skipped_reason == "before_evening_window"
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)

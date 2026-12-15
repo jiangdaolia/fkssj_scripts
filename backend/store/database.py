@@ -7,11 +7,6 @@ from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
-from backend.store.accounts import AccountRepository
-from backend.store.configs import ConfigRepository
-from backend.store.real_engine import RealEngineRepository
-from backend.store.redeem_codes import RedeemCodeRepository
-from backend.store.runtime_events import RuntimeSnapshotEventRepository
 from backend.store.session import (
     ACTIVE_RUN_STATUSES as ACTIVE_RUN_STATUSES,
     CIRCUIT_BREAKER_RESERVED_META_KEYS as CIRCUIT_BREAKER_RESERVED_META_KEYS,
@@ -26,6 +21,11 @@ from backend.store.session import (
     filter_circuit_breaker_extra_meta as filter_circuit_breaker_extra_meta,
     merge_circuit_breaker_meta as merge_circuit_breaker_meta,
 )
+from backend.store.accounts import AccountRepository
+from backend.store.configs import ConfigRepository
+from backend.store.real_engine import RealEngineRepository
+from backend.store.redeem_codes import RedeemCodeRepository
+from backend.store.runtime_events import RuntimeSnapshotEventRepository
 
 
 class StateStore:
@@ -221,6 +221,7 @@ class StateStore:
         updated_at: int | None = None,
         revision_delta: int = 1,
         runtime_metadata: dict[str, Any] | None = None,
+        scheduler: Mapping[str, Any] | None = _UNSET,
     ) -> int:
         return self.runtime_events.upsert_runtime_snapshot(
             account_id,
@@ -236,6 +237,20 @@ class StateStore:
             updated_at=updated_at,
             revision_delta=revision_delta,
             runtime_metadata=runtime_metadata,
+            scheduler=scheduler,
+        )
+
+    def update_runtime_snapshot_scheduler(
+        self,
+        account_id: int,
+        scheduler: Mapping[str, Any] | None,
+        *,
+        updated_at: int | None = None,
+    ) -> int | None:
+        return self.runtime_events.update_runtime_snapshot_scheduler(
+            account_id,
+            scheduler,
+            updated_at=updated_at,
         )
 
     def get_runtime_snapshot(self, account_id: int) -> dict[str, Any] | None:
@@ -248,8 +263,13 @@ class StateStore:
             account_id, new_epoch=new_epoch
         )
 
-    def freeze_runtime_snapshot(self, account_id: int) -> int | None:
-        return self.runtime_events.freeze_runtime_snapshot(account_id)
+    def freeze_runtime_snapshot(
+        self,
+        account_id: int,
+        *,
+        scheduler: Mapping[str, Any] | None = _UNSET,
+    ) -> int | None:
+        return self.runtime_events.freeze_runtime_snapshot(account_id, scheduler=scheduler)
 
     def trip_circuit_breaker(
         self,
@@ -560,6 +580,7 @@ class StateStore:
         farm_plots_upsert: Mapping[int | str, Mapping[str, Any]] | None = None,
         farm_plots_remove: Iterable[int | str] | None = None,
         cooldowns_patch: Mapping[str, int | None] | None = None,
+        paused_tasks: Iterable[str] | None = None,
     ) -> dict[str, Any]:
         return self.real_engine.update_real_engine_runtime_state(
             account_id,
@@ -578,6 +599,23 @@ class StateStore:
             farm_plots_upsert=farm_plots_upsert,
             farm_plots_remove=farm_plots_remove,
             cooldowns_patch=cooldowns_patch,
+            paused_tasks=paused_tasks,
+        )
+
+    def get_paused_tasks(self, account_id: int) -> list[str]:
+        return self.real_engine.get_paused_tasks(account_id)
+
+    def set_paused_tasks(
+        self,
+        account_id: int,
+        paused_tasks: Iterable[str],
+        *,
+        now_ms: int | None = None,
+    ) -> list[str]:
+        return self.real_engine.set_paused_tasks(
+            account_id,
+            paused_tasks,
+            now_ms=now_ms,
         )
 
     def get_module_cooldowns(self, account_id: int, module_id: str) -> dict[str, int]:

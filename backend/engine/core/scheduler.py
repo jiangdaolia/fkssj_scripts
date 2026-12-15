@@ -38,6 +38,59 @@ PREEMPT_WITHDRAWAL_TIMEOUT_MS = 15_000
 
 _TIER_KEYS: tuple[str, ...] = ("P0", "P1", "P2", "P3")
 
+_CONFIG_BRANCH_TO_TASK_TARGETS: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("island", "cargo"), "island.cargo"),
+    (("island", "trade"), "island.cargo"),
+    (("island", "resident"), "island.resident"),
+    (("island", "farm"), "island.farm"),
+    (("island", "factory"), "island.factory"),
+    (("island", "building"), "island.building"),
+    (("island", "floater"), "island.floater"),
+    (("gather", "floater"), "island.floater"),
+    (("gather", "floaterCollectWhenFull"), "island.floater"),
+    (("battle", "trial"), "battle.trial"),
+    (("welfare",), "welfare.daily"),
+    (("gather", "salvage"), "island.gather.salvage"),
+    (("gather", "fishing"), "island.gather.fishing"),
+    (("gather", "diving"), "island.gather.diving"),
+)
+
+
+def _get_nested(cfg: Mapping[str, Any] | None, path: tuple[str, ...]) -> Any:
+    cur: Any = cfg
+    for part in path:
+        if isinstance(cur, Mapping) and part in cur:
+            cur = cur[part]
+        else:
+            return None
+    return cur
+
+
+def detect_changed_task_targets(
+    prev_config: Mapping[str, Any] | None,
+    next_config: Mapping[str, Any] | None,
+) -> set[str]:
+    """比较新旧期望配置，返回参数发生实质变动的模块/任务目标前缀集合（用于重激活 finished(cycle) 任务）。"""
+    if not isinstance(prev_config, Mapping) or not isinstance(next_config, Mapping):
+        return set()
+    changed: set[str] = set()
+    for path, target in _CONFIG_BRANCH_TO_TASK_TARGETS:
+        if _get_nested(prev_config, path) != _get_nested(next_config, path):
+            changed.add(target)
+
+    # 联盟募兵相关字段位于 guild.* 下，单独精准比对避免无关联盟设置误重激活
+    prev_guild = prev_config.get("guild") if isinstance(prev_config.get("guild"), Mapping) else {}
+    next_guild = next_config.get("guild") if isinstance(next_config.get("guild"), Mapping) else {}
+    guild_order_keys = {
+        k
+        for k in (set(prev_guild.keys()) | set(next_guild.keys()))
+        if k == "enabled" or str(k).startswith("order")
+    }
+    if any(prev_guild.get(k) != next_guild.get(k) for k in guild_order_keys):
+        changed.add("guild.order")
+
+    return changed
+
 
 @dataclass(frozen=True)
 class ConfiguredTaskPriority:
@@ -154,6 +207,7 @@ class TaskRuntimeView:
                 "displayName": self.display_name,
                 "state": self.state.value,
                 "reason": self.reason,
+                "waitSummary": self.wait_summary,
                 "canPause": False,
                 "canClearDegraded": self.can_clear_degraded,
             }
@@ -629,13 +683,16 @@ class TaskScheduler:
         changed_task_ids: Iterable[str] = (),
     ) -> None:
         """活跃排空期期望配置热更新：即时同步开关启停、当日配额扩容、finished(cycle) 参数变更重激活与优先级/预留重算。"""
+        prev_cfg = ctx.desired_config if isinstance(ctx.desired_config, Mapping) else None
+        auto_changed: set[str] = set()
         if desired_config is not None:
+            auto_changed = detect_changed_task_targets(prev_cfg, desired_config)
             ctx.desired_config = copy.deepcopy(dict(desired_config))
         if projection is not None:
             ctx.projection = projection
 
         expanded_ids: set[str] = set()
-        for raw_key in changed_task_ids:
+        for raw_key in (*changed_task_ids, *auto_changed):
             key = str(raw_key or "").strip()
             if not key:
                 continue
@@ -1517,5 +1574,6 @@ __all__ = [
     "TaskRuntimeView",
     "TaskScheduler",
     "TaskStepRecord",
+    "detect_changed_task_targets",
     "resolve_configured_task_priorities",
 ]

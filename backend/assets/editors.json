@@ -586,6 +586,185 @@
         "stages[].difficulties[].id",
         "stages[].difficulties[].groupIds"
       ]
+    },
+    {
+      "path": "basic.taskPriorities",
+      "source": [
+        "ADR-0012",
+        "TaskScheduler"
+      ],
+      "schema": {
+        "type": "record",
+        "keyPattern": "^P[0-3]$",
+        "value": {
+          "type": "array",
+          "item": {
+            "type": "string"
+          }
+        }
+      },
+      "optionsCatalog": [
+        "demandSources"
+      ],
+      "tiers": [
+        "P0",
+        "P1",
+        "P2",
+        "P3"
+      ],
+      "defaultGroups": [
+        {
+          "id": "island.cargo",
+          "label": "贸易订单",
+          "defaultTier": "P1",
+          "defaultOrder": 10,
+          "demandSource": "trade",
+          "collapsedTaskIds": [
+            "island.cargo:berth_1",
+            "island.cargo:berth_2",
+            "island.cargo:berth_3"
+          ],
+          "description": "折叠贸易港口 3 个泊位，同档内按少缺箱与返航紧迫度优先装船"
+        },
+        {
+          "id": "guild.order:recruit",
+          "label": "联盟募兵",
+          "defaultTier": "P1",
+          "defaultOrder": 20,
+          "demandSource": "guild",
+          "description": "向联盟推荐城市提交募兵物资，受每日次数与单格上限双阈值约束"
+        },
+        {
+          "id": "island.resident:deliver",
+          "label": "居民订单",
+          "defaultTier": "P1",
+          "defaultOrder": 30,
+          "demandSource": "resident",
+          "description": "基地订单板交付居民需求（非预留源，仅消耗扣除高优预留后的自由库存）"
+        },
+        {
+          "id": "island.farm:replant",
+          "label": "农田补种",
+          "defaultTier": "P2",
+          "defaultOrder": 10,
+          "description": "按需求/自定义/自动模式补种空地，承接高优订单缺口时经优先级继承抬升至 P1"
+        },
+        {
+          "id": "island.factory:produce",
+          "label": "生产建筑排产",
+          "defaultTier": "P2",
+          "defaultOrder": 20,
+          "description": "执行刚性秒产/长耗时排产与空闲囤货，承接高优缺口时经优先级继承抬升至 P1"
+        },
+        {
+          "id": "battle.trial:sweep",
+          "label": "试炼副本扫荡",
+          "defaultTier": "P3",
+          "defaultOrder": 10,
+          "description": "每日免费扫荡英雄经验、强化石与海兽经验试炼（严守零钻石/零广告红线）"
+        },
+        {
+          "id": "welfare.daily:evening_tasks",
+          "label": "晚间任务领奖",
+          "defaultTier": "P3",
+          "defaultOrder": 20,
+          "description": "每日北京时间 21:00 后领取日常与成长任务奖励（避开 20:00 城战高峰）"
+        },
+        {
+          "id": "welfare.daily:idle_chest",
+          "label": "挂机宝箱领取",
+          "defaultTier": "P3",
+          "defaultOrder": 30,
+          "description": "按 5h ± 20% 冷却周期领取主界面挂机宝箱"
+        },
+        {
+          "id": "island.building:facility_bubbles",
+          "label": "设施经验气泡",
+          "defaultTier": "P3",
+          "defaultOrder": 40,
+          "description": "按 5h ± 20% 冷却周期收取基地训练营与冶炼厂挂机经验气泡"
+        },
+        {
+          "id": "welfare.daily:redeem_codes",
+          "label": "兑换码自动领取",
+          "defaultTier": "P3",
+          "defaultOrder": 50,
+          "description": "自动领取控制台登记的未兑游戏兑换码"
+        },
+        {
+          "id": "island.floater:scan",
+          "label": "漂浮物打捞",
+          "defaultTier": "P3",
+          "defaultOrder": 60,
+          "description": "按 15 分钟冷却短扫海面散落基础原料漂浮物"
+        },
+        {
+          "id": "island.gather.salvage:collect",
+          "label": "拾荒主动补采",
+          "defaultTier": "P3",
+          "defaultOrder": 70,
+          "description": "有刚性原料缺口时经优先级继承抬升至 P1，无缺口时临近静止按 P3 末尾兜底补满"
+        },
+        {
+          "id": "island.gather.fishing:collect",
+          "label": "钓鱼主动补采",
+          "defaultTier": "P3",
+          "defaultOrder": 80,
+          "description": "有刚性鱼类缺口时经优先级继承抬升至 P1，无缺口时临近静止按 P3 末尾兜底补满"
+        },
+        {
+          "id": "island.gather.diving:collect",
+          "label": "潜水主动补采",
+          "defaultTier": "P3",
+          "defaultOrder": 90,
+          "description": "有深海原料缺口时经优先级继承抬升至 P1，无缺口时临近静止按 P3 末尾兜底补满"
+        }
+      ],
+      "bootstrapTaskIds": [
+        "island.basic:calibration",
+        "island.building:collector",
+        "island.farm:harvest",
+        "island.factory:collect"
+      ],
+      "collapsedTaskAliases": {
+        "island.cargo:berth_1": "island.cargo",
+        "island.cargo:berth_2": "island.cargo",
+        "island.cargo:berth_3": "island.cargo"
+      },
+      "rules": [
+        "默认值 {} 代表全量采用各模块声明的默认档位与顺位；点击「一键恢复默认」可清空回 {}。",
+        "仅允许键 P0、P1、P2、P3（P0 最高 -> P3 最低），值为去重字符串数组；贸易订单 3 个泊位折叠为 island.cargo，4 项 bootstrap 前置建账任务绝不入表。",
+        "未来新模块上线时，未出现在用户定制列表中的任务按其声明的默认档位与顺位自动补位，不覆盖既有定制。",
+        "与 island.factory.demandPriority / island.farm.demandPriority 对共有活跃消费源（trade / guild / resident）执行双向槽位原地置换；移出 demandPriority 的消费源落入 P2 末尾；同次导入双边冲突以上层 basic.taskPriorities 为准静默对齐。"
+      ],
+      "default": {},
+      "example": {
+        "P0": [],
+        "P1": [
+          "island.cargo",
+          "guild.order:recruit",
+          "island.resident:deliver"
+        ],
+        "P2": [
+          "island.farm:replant",
+          "island.factory:produce"
+        ],
+        "P3": [
+          "battle.trial:sweep",
+          "welfare.daily:evening_tasks",
+          "welfare.daily:idle_chest",
+          "island.building:facility_bubbles",
+          "welfare.daily:redeem_codes",
+          "island.floater:scan",
+          "island.gather.salvage:collect",
+          "island.gather.fishing:collect",
+          "island.gather.diving:collect"
+        ]
+      },
+      "relatedPaths": [
+        "island.factory.demandPriority",
+        "island.farm.demandPriority"
+      ]
     }
   ]
 }

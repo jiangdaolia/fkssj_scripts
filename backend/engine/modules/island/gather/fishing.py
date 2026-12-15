@@ -18,8 +18,12 @@ from __future__ import annotations
 
 from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import (
+    FinishScope,
     ModuleDescriptor,
+    PriorityTier,
     StageSlot,
+    TaskDescriptor,
+    TaskRole,
 )
 from backend.engine.modules.island._supply_helpers import (
     extract_free_working_stock,
@@ -100,9 +104,31 @@ class IslandFishingModule(BaseActiveGatherModule):
         stage_slots=(StageSlot.GATHER,),
         priority=20,
     )
+    tasks: tuple[TaskDescriptor, ...] = (
+        TaskDescriptor(
+            task_id="island.gather.fishing:collect",
+            display_name="钓鱼主动补采",
+            role=TaskRole.GATHERER,
+            default_tier=PriorityTier.P3,
+            default_order=110,
+            finish_scope=FinishScope.CYCLE,
+            requires_fresh_ledger=True,
+            supplies_categories=("gatherable",),
+            gather_method="钓鱼",
+            supplies_items=("鱼",),
+            preemptible=True,
+            min_dwell_s=15.0,
+            idle_fill_before_quiescence=True,
+        ),
+    )
     nav_spec = FISHING_NAV_SPEC
 
-    def _build_subscene_callbacks(self, ctx: CycleContext) -> GatherSubsceneCallbacks:
+    def _build_subscene_callbacks(
+        self,
+        ctx: CycleContext,
+        *,
+        full_only_mode: bool = False,
+    ) -> GatherSubsceneCallbacks:
         fish_status: BasicMaterialStatus | None = ctx.material_statuses.get("鱼")
         working_stock = extract_free_working_stock(ctx)
         rsv_fish = max(0, int(ctx.reserved_inventory.get("鱼", 0)))
@@ -209,7 +235,9 @@ class IslandFishingModule(BaseActiveGatherModule):
                             detail=f"gear_stopped_mad={mad:.2f}_persistent_cast",
                         )
 
-            # 3. 非满仓时检查是否已达标（>= 80% 且补齐需求缺口）
+            # 3. 非满仓时：新版扁平调度单趟统一补满（废除 <80% target_met）；旧 7 阶段过渡保留 target_met
+            if full_only_mode:
+                return GatherPollDecision(should_stop=False)
             return _evaluate_target_met()
 
         return GatherSubsceneCallbacks(
