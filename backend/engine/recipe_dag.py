@@ -13,7 +13,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Collection, Literal, Mapping
+from typing import TYPE_CHECKING, Any, Collection, Literal, Mapping, Sequence
 
 import yaml
 
@@ -421,7 +421,7 @@ class CropNetGap:
 
 @dataclass(frozen=True)
 class TopologicalGapPlan:
-    """跨优先级库存预留 + 居民自由库存分账 + 四层自顶向下拓扑净缺口计算结果。"""
+    """跨优先级库存预留 + 居民自由库存分账 + 四层自顶向下拓扑净缺口与来源顺位传播计算结果。"""
 
     evaluated_sources: tuple[str, ...]
     skipped_sources: dict[str, str]
@@ -434,6 +434,11 @@ class TopologicalGapPlan:
     gatherable_net_gaps: dict[str, int]
     restricted_raw_needs: dict[str, int]
     resident_consumed_inventory: dict[str, int] = field(default_factory=dict)
+    consumed_by_source: dict[str, dict[str, int]] = field(default_factory=dict)
+    unmet_by_source: dict[str, dict[str, int]] = field(default_factory=dict)
+    in_prod_covered_items: dict[str, int] = field(default_factory=dict)
+    item_best_source_rank: dict[str, int] = field(default_factory=dict)
+    item_sources: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
 
 def _compute_item_depth(
@@ -460,6 +465,74 @@ def _compute_item_depth(
     return depth
 
 
+def _deduct_attributed_in_rank_order(
+    by_src: dict[str, int],
+    amount: int,
+    rank_lookup: Mapping[str, int],
+) -> None:
+    if amount <= 0 or not by_src:
+        return
+    rem = amount
+    for src in sorted(by_src.keys(), key=lambda s: (rank_lookup.get(s, 999_999), s)):
+        if rem <= 0:
+            break
+        cur = by_src.get(src, 0)
+        if cur <= 0:
+            by_src.pop(src, None)
+            continue
+        take = min(cur, rem)
+        new_val = cur - take
+        if new_val > 0:
+            by_src[src] = new_val
+        else:
+            by_src.pop(src, None)
+        rem -= take
+
+
+def _distribute_child_demand_by_source(
+    target_by_item: dict[str, dict[str, int]],
+    child_item: str,
+    total_child_qty: int,
+    parent_by_src: Mapping[str, int],
+    rank_lookup: Mapping[str, int],
+) -> None:
+    if total_child_qty <= 0 or not parent_by_src:
+        return
+    ordered_srcs = [
+        s
+        for s in sorted(parent_by_src.keys(), key=lambda x: (rank_lookup.get(x, 999_999), x))
+        if parent_by_src.get(s, 0) > 0
+    ]
+    if not ordered_srcs:
+        return
+    parent_total = sum(parent_by_src[s] for s in ordered_srcs)
+    dest = target_by_item.setdefault(child_item, {})
+    if parent_total <= 0:
+        first = ordered_srcs[0]
+        dest[first] = dest.get(first, 0) + total_child_qty
+        return
+
+    allocated_sum = 0
+    shares: list[tuple[str, int, float]] = []
+    for s in ordered_srcs:
+        exact = (total_child_qty * parent_by_src[s]) / parent_total
+        base = int(math.floor(exact))
+        allocated_sum += base
+        shares.append((s, base, exact - base))
+
+    remainder = total_child_qty - allocated_sum
+    # 余数按小数部分降序 + 来源优先级升序确定性分配
+    remainder_order = sorted(
+        range(len(shares)),
+        key=lambda idx: (-shares[idx][2], rank_lookup.get(shares[idx][0], 999_999), shares[idx][0]),
+    )
+    bonus_indices = set(remainder_order[: max(0, remainder)])
+    for idx, (s, base, _) in enumerate(shares):
+        qty = base + (1 if idx in bonus_indices else 0)
+        if qty > 0:
+            dest[s] = dest.get(s, 0) + qty
+
+
 def compute_topological_net_gaps(
     projection: SchedulingProjection,
     *,
@@ -470,8 +543,12 @@ def compute_topological_net_gaps(
     guild_has_recommended_city: bool = True,
     guild_allow_non_recommended_fallback: bool | None = None,
     recipes: Mapping[str, RecipeNode] | None = None,
+    source_priority_order: Sequence[str] | None = None,
+    source_to_demand_source: Mapping[str, str] | None = None,
+    reservation_sources_override: Collection[str] | None = None,
+    opportunistic_free_only_sources: Collection[str] = (),
 ) -> TopologicalGapPlan:
-    """按裁剪后的有效需求优先级执行高优库存预留、自由库存分账，并在按需排产/种植开启时沿四层配方 DAG 计算净需求缺口。"""
+    """按裁剪后的有效需求优先级执行高优库存预留、自由库存分账，并在按需排产/种植开启时沿四层配方 DAG 计算净需求缺口并向子节点传播最高来源顺位。"""
     recipe_map = recipes if recipes is not None else DEFAULT_RECIPE_CATALOG
     remaining_inv: dict[str, int] = {
         str(k): max(0, int(v)) for k, v in (inventory or {}).items()
@@ -480,35 +557,65 @@ def compute_topological_net_gaps(
         str(k): max(0, int(v)) for k, v in (in_production or {}).items()
     }
 
-    active_sources = projection.factory.active_demand_priority
-    active_set = set(active_sources)
+    active_demand_sources = projection.factory.active_demand_priority
+    active_ds_set = set(active_demand_sources)
     dropped_lookup = dict(projection.dropped_demand_sources)
+    ds_lookup = dict(source_to_demand_source or {})
+    opportunistic_set = frozenset(str(s).strip() for s in opportunistic_free_only_sources if str(s).strip())
 
-    explicit_res_sources = getattr(projection, "reservation_demand_sources", None)
-    if explicit_res_sources is not None:
-        reservation_sources: frozenset[str] = frozenset(explicit_res_sources)
+    if source_priority_order is not None:
+        candidate_sources: tuple[str, ...] = tuple(
+            str(s).strip() for s in source_priority_order if str(s).strip()
+        )
     else:
-        reservation_sources = frozenset(
-            src for src in active_sources if src not in NON_RESERVATION_DEMAND_SOURCES
+        candidate_sources = active_demand_sources
+
+    explicit_res_ds = getattr(projection, "reservation_demand_sources", None)
+    if explicit_res_ds is not None:
+        reservation_ds_set: frozenset[str] = frozenset(explicit_res_ds)
+    else:
+        reservation_ds_set = frozenset(
+            ds for ds in active_demand_sources if ds not in NON_RESERVATION_DEMAND_SOURCES
         )
 
+    if reservation_sources_override is not None:
+        explicit_res_keys: frozenset[str] | None = frozenset(
+            str(s).strip() for s in reservation_sources_override if str(s).strip()
+        )
+    else:
+        explicit_res_keys = None
+
+    candidate_set = set(candidate_sources)
     skipped_sources: dict[str, str] = {}
     for src in demands_by_source:
-        if src not in active_set:
-            skipped_sources[src] = dropped_lookup.get(src, "not_in_active_priority")
+        logical_ds = ds_lookup.get(src, src)
+        if src not in candidate_set or (
+            logical_ds not in active_ds_set and src not in opportunistic_set
+        ):
+            skipped_sources[src] = dropped_lookup.get(logical_ds, "not_in_active_priority")
 
     reservations_by_source: dict[str, dict[str, int]] = {}
     total_reserved: dict[str, int] = {}
     resident_consumed_inventory: dict[str, int] = {}
+    consumed_by_source: dict[str, dict[str, int]] = {}
+    unmet_by_source: dict[str, dict[str, int]] = {}
     top_level_unmet: dict[str, int] = {}
+    top_level_unmet_by_item_src: dict[str, dict[str, int]] = {}
     evaluated_sources: list[str] = []
 
-    for src in active_sources:
+    for src in candidate_sources:
+        logical_ds = ds_lookup.get(src, src)
+        if logical_ds not in active_ds_set and src not in opportunistic_set:
+            if src in demands_by_source:
+                skipped_sources.setdefault(
+                    src, dropped_lookup.get(logical_ds, "not_in_active_priority")
+                )
+            continue
         raw_demands = demands_by_source.get(src)
         if not raw_demands:
             continue
 
-        if src == "guild":
+        if logical_ds == "guild":
             gr = projection.guild_recruitment
             if not gr.enabled:
                 skipped_sources[src] = "switch_disabled"
@@ -532,13 +639,21 @@ def compute_topological_net_gaps(
 
         evaluated_sources.append(src)
         src_reservations: dict[str, int] = {}
+        src_consumed: dict[str, int] = {}
+        src_unmet: dict[str, int] = {}
+
+        is_res_source = (
+            (src in explicit_res_keys)
+            if explicit_res_keys is not None
+            else (logical_ds in reservation_ds_set)
+        ) and (src not in opportunistic_set)
 
         for item_name, raw_qty in raw_demands.items():
             qty = max(0, int(raw_qty))
             if qty <= 0:
                 continue
 
-            if src == "resident":
+            if logical_ds == "resident":
                 res = projection.resident
                 node = recipe_map.get(item_name)
                 if item_name in res.blocked_materials:
@@ -553,38 +668,56 @@ def compute_topological_net_gaps(
                     continue
 
             avail = remaining_inv.get(item_name, 0)
-            if src == "resident" and projection.resident.stock_threshold > 0:
+            if logical_ds == "resident" and projection.resident.stock_threshold > 0:
                 avail = max(0, avail - projection.resident.stock_threshold)
 
             allocated = min(avail, qty)
             if allocated > 0:
                 remaining_inv[item_name] = remaining_inv.get(item_name, 0) - allocated
-                if src in reservation_sources:
+                if is_res_source:
                     src_reservations[item_name] = src_reservations.get(item_name, 0) + allocated
                     total_reserved[item_name] = total_reserved.get(item_name, 0) + allocated
                 else:
-                    resident_consumed_inventory[item_name] = (
-                        resident_consumed_inventory.get(item_name, 0) + allocated
-                    )
+                    src_consumed[item_name] = src_consumed.get(item_name, 0) + allocated
+                    if logical_ds == "resident":
+                        resident_consumed_inventory[item_name] = (
+                            resident_consumed_inventory.get(item_name, 0) + allocated
+                        )
 
             shortage = qty - allocated
             if shortage <= 0:
                 continue
 
-            allow_decompose = True
-            if src == "guild" and not projection.guild_recruitment.decompose_shortage_to_factory:
+            src_unmet[item_name] = src_unmet.get(item_name, 0) + shortage
+
+            allow_decompose = src not in opportunistic_set
+            if logical_ds == "guild" and not projection.guild_recruitment.decompose_shortage_to_factory:
                 allow_decompose = False
-                skipped_sources["guild:shortage_decompose"] = (
+                skipped_sources[f"{src}:shortage_decompose"] = (
                     projection.guild_recruitment.shortage_action
                 )
-            elif src == "resident" and projection.resident.skip_production_required_orders:
+                if src == "guild":
+                    skipped_sources["guild:shortage_decompose"] = (
+                        projection.guild_recruitment.shortage_action
+                    )
+            elif logical_ds == "resident" and projection.resident.skip_production_required_orders:
                 allow_decompose = False
 
             if allow_decompose:
                 top_level_unmet[item_name] = top_level_unmet.get(item_name, 0) + shortage
+                item_src_map = top_level_unmet_by_item_src.setdefault(item_name, {})
+                item_src_map[src] = item_src_map.get(src, 0) + shortage
 
         if src_reservations:
             reservations_by_source[src] = src_reservations
+        if src_consumed:
+            consumed_by_source[src] = src_consumed
+        if src_unmet:
+            unmet_by_source[src] = src_unmet
+
+    source_rank_lookup: dict[str, int] = {
+        src: idx for idx, src in enumerate(evaluated_sources)
+    }
 
     factory_demand_active = projection.factory.demand_produce_enabled
     farm_planting_active = projection.farm.enabled and projection.farm.planting_enabled
@@ -596,11 +729,29 @@ def compute_topological_net_gaps(
         _compute_item_depth(item, recipe_map, depth_memo, set())
 
     gross_child_demands: dict[str, int] = {}
+    gross_child_by_item_src: dict[str, dict[str, int]] = {}
     factory_net_gaps: dict[str, int] = {}
     factory_gaps_by_building: dict[str, dict[str, int]] = {}
     farm_crop_gaps: dict[str, CropNetGap] = {}
     gatherable_net_gaps: dict[str, int] = {}
     restricted_raw_needs: dict[str, int] = {}
+    in_prod_covered_items: dict[str, int] = {}
+    item_best_source_rank: dict[str, int] = {}
+    item_sources: dict[str, tuple[str, ...]] = {}
+
+    def _record_item_source_attribution(item_key: str, by_src_map: Mapping[str, int]) -> None:
+        active_srcs = [
+            s
+            for s in sorted(
+                by_src_map.keys(),
+                key=lambda x: (source_rank_lookup.get(x, 999_999), x),
+            )
+            if by_src_map.get(s, 0) > 0 and s in source_rank_lookup
+        ]
+        if not active_srcs:
+            return
+        item_sources[item_key] = tuple(active_srcs)
+        item_best_source_rank[item_key] = source_rank_lookup[active_srcs[0]]
 
     if farm_planting_active and farm_mode == "custom":
         for target in projection.farm.active_crop_targets:
@@ -615,6 +766,9 @@ def compute_topological_net_gaps(
             used_in_field = min(in_field, rem_need)
             if used_in_field > 0:
                 remaining_in_prod[crop_name] = in_field - used_in_field
+                in_prod_covered_items[crop_name] = (
+                    in_prod_covered_items.get(crop_name, 0) + used_in_field
+                )
             net_crop_gap = rem_need - used_in_field
             if net_crop_gap <= 0:
                 continue
@@ -674,6 +828,7 @@ def compute_topological_net_gaps(
         top_shortage = top_level_unmet.get(item, 0)
         child_gross = gross_child_demands.get(item, 0)
 
+        child_by_src = dict(gross_child_by_item_src.get(item, {}))
         child_after_inv = child_gross
         if child_after_inv > 0:
             free_inv = remaining_inv.get(item, 0)
@@ -681,26 +836,38 @@ def compute_topological_net_gaps(
             if used_inv > 0:
                 remaining_inv[item] = free_inv - used_inv
                 child_after_inv -= used_inv
+                _deduct_attributed_in_rank_order(child_by_src, used_inv, source_rank_lookup)
 
         unmet_before_in_prod = top_shortage + child_after_inv
         if unmet_before_in_prod <= 0:
             continue
 
+        merged_item_by_src: dict[str, int] = dict(top_level_unmet_by_item_src.get(item, {}))
+        for s_key, s_qty in child_by_src.items():
+            if s_qty > 0:
+                merged_item_by_src[s_key] = merged_item_by_src.get(s_key, 0) + s_qty
+
         if node is not None and node.category == "restricted_raw":
             restricted_raw_needs[item] = restricted_raw_needs.get(item, 0) + unmet_before_in_prod
+            _record_item_source_attribution(item, merged_item_by_src)
             continue
 
         if node is not None and node.category == "gatherable":
             gatherable_net_gaps[item] = gatherable_net_gaps.get(item, 0) + unmet_before_in_prod
+            _record_item_source_attribution(item, merged_item_by_src)
             continue
 
         in_prod_avail = remaining_in_prod.get(item, 0)
         used_in_prod = min(in_prod_avail, unmet_before_in_prod)
         if used_in_prod > 0:
             remaining_in_prod[item] = in_prod_avail - used_in_prod
+            in_prod_covered_items[item] = in_prod_covered_items.get(item, 0) + used_in_prod
+            _deduct_attributed_in_rank_order(merged_item_by_src, used_in_prod, source_rank_lookup)
         net_gap = unmet_before_in_prod - used_in_prod
         if net_gap <= 0:
             continue
+
+        _record_item_source_attribution(item, merged_item_by_src)
 
         if node is None:
             factory_net_gaps[item] = factory_net_gaps.get(item, 0) + net_gap
@@ -721,8 +888,16 @@ def compute_topological_net_gaps(
                 seed_policy.farm_on_demand_seed_enabled or seed_policy.regular_cap_restock_enabled
             ):
                 for child_item, per_plot_qty in node.ingredients:
+                    child_total = plots_needed * per_plot_qty
                     gross_child_demands[child_item] = (
-                        gross_child_demands.get(child_item, 0) + plots_needed * per_plot_qty
+                        gross_child_demands.get(child_item, 0) + child_total
+                    )
+                    _distribute_child_demand_by_source(
+                        gross_child_by_item_src,
+                        child_item,
+                        child_total,
+                        merged_item_by_src,
+                        source_rank_lookup,
                     )
             continue
 
@@ -732,8 +907,16 @@ def compute_topological_net_gaps(
         bldg_map[item] = bldg_map.get(item, 0) + net_gap
 
         for child_item, per_unit_qty in node.ingredients:
+            child_total = net_gap * per_unit_qty
             gross_child_demands[child_item] = (
-                gross_child_demands.get(child_item, 0) + net_gap * per_unit_qty
+                gross_child_demands.get(child_item, 0) + child_total
+            )
+            _distribute_child_demand_by_source(
+                gross_child_by_item_src,
+                child_item,
+                child_total,
+                merged_item_by_src,
+                source_rank_lookup,
             )
 
     return TopologicalGapPlan(
@@ -748,6 +931,11 @@ def compute_topological_net_gaps(
         gatherable_net_gaps=gatherable_net_gaps,
         restricted_raw_needs=restricted_raw_needs,
         resident_consumed_inventory=resident_consumed_inventory,
+        consumed_by_source=consumed_by_source,
+        unmet_by_source=unmet_by_source,
+        in_prod_covered_items=in_prod_covered_items,
+        item_best_source_rank=item_best_source_rank,
+        item_sources=item_sources,
     )
 
 

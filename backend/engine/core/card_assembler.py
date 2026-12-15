@@ -234,6 +234,23 @@ class CardAssembler:
                     },
                     header_stats=[{"label": "运行状态", "value": "局部降级", "color": "amber"}],
                 )
+            degraded_tasks = ctx.degradation.list_degraded_tasks(module_id=mod_id)
+            if degraded_tasks:
+                deg_summary = "；".join(
+                    f"{(r.display_name or r.task_id)}：{r.reason}" for r in degraded_tasks
+                )
+                return CardContribution(
+                    card_name=card_name,
+                    module_id=mod_id,
+                    updated_at=now_ms,
+                    latest={
+                        "ts": now_ms,
+                        "status": "warning",
+                        "title": f"{card_name}部分子任务已局部降级",
+                        "desc": deg_summary,
+                    },
+                    header_stats=[{"label": "运行状态", "value": "部分降级", "color": "amber"}],
+                )
             return None
 
         if not contrib.module_id:
@@ -299,7 +316,8 @@ class CardAssembler:
                 "sections": copy.deepcopy(contrib.sections),
             }
 
-        alert = contrib.alert or _resolve_degradation_alert(degradation, card_name)
+        deg_alert = _resolve_degradation_alert(degradation, card_name)
+        alert = deg_alert or contrib.alert
         if alert is not None:
             layout["alert"] = dict(alert)
 
