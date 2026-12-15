@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
-from typing import Any, Iterable, Literal, Mapping, Protocol
+from typing import TYPE_CHECKING, Any, Iterable, Literal, Mapping, Protocol
 
-from backend.store.database import (
+from backend.store.session import (
     CIRCUIT_BREAKER_RESERVED_META_KEYS as CIRCUIT_BREAKER_RESERVED_META_KEYS,
-    StateStore,
     _UNSET,
     filter_circuit_breaker_extra_meta as filter_circuit_breaker_extra_meta,
     merge_circuit_breaker_meta as merge_circuit_breaker_meta,
 )
+
+if TYPE_CHECKING:
+    from backend.store.database import StateStore
 
 CapabilityStatus = Literal["mock", "connected", "partial", "unimplemented"]
 
@@ -33,6 +35,14 @@ class ExecutionEngine(Protocol):
     ) -> None: ...
 
     async def on_redeem_codes_updated(self) -> None: ...
+
+    async def set_task_paused(
+        self, account_id: int, target_id: str, paused: bool
+    ) -> dict[str, Any]: ...
+
+    async def clear_task_degradation(
+        self, account_id: int, task_id: str
+    ) -> dict[str, Any]: ...
 
 
 class EngineSink:
@@ -83,8 +93,26 @@ class EngineSink:
     async def clear_scheduling_projection(self, account_id: int) -> None:
         self._store.clear_scheduling_projection(account_id)
 
-    async def freeze_snapshot(self, account_id: int) -> int | None:
-        return self._store.freeze_runtime_snapshot(account_id)
+    async def freeze_snapshot(
+        self,
+        account_id: int,
+        *,
+        scheduler: Mapping[str, Any] | None = _UNSET,
+    ) -> int | None:
+        return self._store.freeze_runtime_snapshot(account_id, scheduler=scheduler)
+
+    async def update_snapshot_scheduler(
+        self,
+        account_id: int,
+        scheduler: Mapping[str, Any] | None,
+        *,
+        updated_at: int | None = None,
+    ) -> int | None:
+        return self._store.update_runtime_snapshot_scheduler(
+            account_id,
+            scheduler,
+            updated_at=updated_at,
+        )
 
     async def trip_circuit_breaker(
         self,
@@ -129,6 +157,7 @@ class EngineSink:
         updated_at: int | None = None,
         revision_delta: int = 1,
         runtime_metadata: dict[str, Any] | None = None,
+        scheduler: Mapping[str, Any] | None = _UNSET,
     ) -> int:
         return self._store.upsert_runtime_snapshot(
             account_id,
@@ -144,6 +173,7 @@ class EngineSink:
             updated_at=updated_at,
             revision_delta=revision_delta,
             runtime_metadata=runtime_metadata,
+            scheduler=scheduler,
         )
 
     async def push_chat_delta(
@@ -425,6 +455,7 @@ class EngineSink:
         farm_plots_upsert: Mapping[int | str, Mapping[str, Any]] | None = None,
         farm_plots_remove: Iterable[int | str] | None = None,
         cooldowns_patch: Mapping[str, int | None] | None = None,
+        paused_tasks: Iterable[str] | None = None,
     ) -> dict[str, Any]:
         return self._store.update_real_engine_runtime_state(
             account_id,
@@ -443,6 +474,23 @@ class EngineSink:
             farm_plots_upsert=farm_plots_upsert,
             farm_plots_remove=farm_plots_remove,
             cooldowns_patch=cooldowns_patch,
+            paused_tasks=paused_tasks,
+        )
+
+    async def get_paused_tasks(self, account_id: int) -> list[str]:
+        return self._store.get_paused_tasks(account_id)
+
+    async def set_paused_tasks(
+        self,
+        account_id: int,
+        paused_tasks: Iterable[str],
+        *,
+        now_ms: int | None = None,
+    ) -> list[str]:
+        return self._store.set_paused_tasks(
+            account_id,
+            paused_tasks,
+            now_ms=now_ms,
         )
 
     async def upsert_farm_plots(

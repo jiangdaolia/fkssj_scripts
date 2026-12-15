@@ -2183,8 +2183,17 @@ class MockEngine:
                 "effectiveSimTsMs": now_ms,
                 "runningEvenTicks": 0,
                 "chatState": chat_state,
+                "degradedTasks": {},
             }
 
+            scheduler_snap = self._build_mock_scheduler_snapshot(
+                account_id,
+                desired_config=desired_config,
+                run_status=run_status,
+                now_ms=now_ms,
+                online=True,
+                degraded_tasks={},
+            )
             await self._sink.push_snapshot(
                 account_id,
                 epoch=epoch,
@@ -2195,6 +2204,7 @@ class MockEngine:
                 modules=modules,
                 chat_state=chat_state,
                 updated_at=now_ms,
+                scheduler=scheduler_snap,
             )
             await self._sink.append_event(
                 account_id,
@@ -2226,7 +2236,23 @@ class MockEngine:
                 if session is not None
                 else (str(snap["epoch"]) if snap else "ep-0")
             )
-            await self._sink.freeze_snapshot(account_id)
+            idle_scheduler = self._build_mock_scheduler_snapshot(
+                account_id,
+                desired_config=(
+                    session["desiredConfig"]
+                    if session is not None
+                    else (
+                        (self._sink.store.get_account_config(account_id) or {}).get(
+                            "desiredConfig", {}
+                        )
+                    )
+                ),
+                run_status="stopped",
+                now_ms=now_ms,
+                online=False,
+                degraded_tasks={},
+            )
+            await self._sink.freeze_snapshot(account_id, scheduler=idle_scheduler)
             await self._sink.append_event(
                 account_id,
                 epoch=epoch,
@@ -2280,6 +2306,14 @@ class MockEngine:
                 sim_ts_ms=sim_ts_ms,
                 wall_ts_ms=now_ms,
             )
+            scheduler_snap = self._build_mock_scheduler_snapshot(
+                account_id,
+                desired_config=desired_config,
+                run_status="paused",
+                now_ms=now_ms,
+                online=True,
+                degraded_tasks=session.get("degradedTasks", {}),
+            )
             await self._sink.push_snapshot(
                 account_id,
                 epoch=epoch,
@@ -2290,6 +2324,7 @@ class MockEngine:
                 modules=modules,
                 chat_state=session["chatState"],
                 updated_at=now_ms,
+                scheduler=scheduler_snap,
             )
             await self._sink.append_event(
                 account_id,
@@ -2351,6 +2386,14 @@ class MockEngine:
                 sim_ts_ms=sim_ts_ms,
                 wall_ts_ms=now_ms,
             )
+            scheduler_snap = self._build_mock_scheduler_snapshot(
+                account_id,
+                desired_config=desired_config,
+                run_status=next_status,
+                now_ms=now_ms,
+                online=True,
+                degraded_tasks=session.get("degradedTasks", {}),
+            )
             await self._sink.push_snapshot(
                 account_id,
                 epoch=epoch,
@@ -2361,6 +2404,7 @@ class MockEngine:
                 modules=modules,
                 chat_state=session["chatState"],
                 updated_at=now_ms,
+                scheduler=scheduler_snap,
             )
             await self._sink.append_event(
                 account_id,
@@ -2412,6 +2456,155 @@ class MockEngine:
                 await self._consume_pending_redeem_codes_for_account(
                     account_id, session["desiredConfig"], now_ms=now_ms
                 )
+
+    def _build_mock_scheduler_snapshot(
+        self,
+        account_id: int,
+        *,
+        desired_config: Mapping[str, Any] | None,
+        run_status: str,
+        now_ms: int,
+        online: bool = True,
+        degraded_tasks: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        from backend.engine.core.task_control import build_static_scheduler_snapshot
+
+        if not online or run_status in ("stopped", "error"):
+            q_state = "idle"
+        elif run_status in ("resting", "paused", "cooling", "yielding"):
+            q_state = "quiescent"
+        else:
+            q_state = "draining"
+        daily_ledger = self._sink.store.get_real_engine_daily_ledger(
+            account_id, now_ms=now_ms
+        )
+        runtime_state = self._sink.store.get_real_engine_runtime_state(account_id)
+        return build_static_scheduler_snapshot(
+            desired_config=desired_config,
+            daily_ledger=daily_ledger,
+            runtime_state=runtime_state,
+            now_ms=now_ms,
+            queue_state=q_state,
+            degraded_reasons=degraded_tasks,
+            ledger_freshness="fresh" if (online and run_status == "running") else "stale",
+        )
+
+    async def set_task_paused(
+        self, account_id: int, target_id: str, paused: bool
+    ) -> dict[str, Any]:
+        from backend.engine.core.task_control import apply_paused_target_mutation
+
+        async with self._lock:
+            now_ms = self._clock()
+            current_paused = await self._sink.get_paused_tasks(account_id)
+            canonical_key, affected_ids, next_paused = apply_paused_target_mutation(
+                current_paused,
+                None,
+                target_id,
+                bool(paused),
+            )
+            persisted = await self._sink.set_paused_tasks(
+                account_id,
+                next_paused,
+                now_ms=now_ms,
+            )
+            session = self._sessions.get(account_id)
+            if session is not None:
+                desired_cfg = session["desiredConfig"]
+                run_status = str(session.get("runStatus") or "running")
+                online = True
+                degraded_map = session.get("degradedTasks", {})
+            else:
+                cfg_rec = self._sink.store.get_account_config(account_id)
+                desired_cfg = cfg_rec["desiredConfig"] if cfg_rec is not None else {}
+                run_status = "stopped"
+                online = False
+                degraded_map = {}
+
+            scheduler_snap = self._build_mock_scheduler_snapshot(
+                account_id,
+                desired_config=desired_cfg,
+                run_status=run_status,
+                now_ms=now_ms,
+                online=online,
+                degraded_tasks=degraded_map,
+            )
+            new_rev = await self._sink.update_snapshot_scheduler(
+                account_id,
+                scheduler_snap,
+                updated_at=now_ms,
+            )
+            return {
+                "accountId": int(account_id),
+                "targetId": canonical_key,
+                "paused": bool(paused),
+                "affectedTaskIds": list(affected_ids),
+                "pausedTasks": list(persisted),
+                "scheduler": scheduler_snap,
+                "revision": int(new_rev or 0),
+            }
+
+    async def clear_task_degradation(
+        self, account_id: int, task_id: str
+    ) -> dict[str, Any]:
+        from backend.engine.core.task_control import resolve_clear_degradation_target
+
+        async with self._lock:
+            now_ms = self._clock()
+            clean_target, matched_descs = resolve_clear_degradation_target(None, task_id)
+            session = self._sessions.get(account_id)
+            if session is None:
+                snap = self._sink.store.get_runtime_snapshot(account_id)
+                return {
+                    "accountId": int(account_id),
+                    "targetId": clean_target,
+                    "cleared": False,
+                    "clearedTaskIds": [],
+                    "message": "当前角色未处于活跃会话，无会话内降级状态可解除",
+                    "scheduler": snap["scheduler"] if snap is not None else None,
+                    "revision": int(snap["revision"]) if snap is not None else 0,
+                }
+
+            degraded_map: dict[str, str] = session.setdefault("degradedTasks", {})
+            cleared_ids: list[str] = []
+            for tdesc in matched_descs:
+                if degraded_map.pop(tdesc.task_id, None) is not None:
+                    cleared_ids.append(tdesc.task_id)
+
+            scheduler_snap = self._build_mock_scheduler_snapshot(
+                account_id,
+                desired_config=session["desiredConfig"],
+                run_status=str(session.get("runStatus") or "running"),
+                now_ms=now_ms,
+                online=True,
+                degraded_tasks=degraded_map,
+            )
+            if not cleared_ids:
+                snap = self._sink.store.get_runtime_snapshot(account_id)
+                return {
+                    "accountId": int(account_id),
+                    "targetId": clean_target,
+                    "cleared": False,
+                    "clearedTaskIds": [],
+                    "message": "指定任务当前未处于降级状态",
+                    "scheduler": scheduler_snap,
+                    "revision": int(snap["revision"]) if snap is not None else 0,
+                }
+
+            new_rev = await self._sink.update_snapshot_scheduler(
+                account_id,
+                scheduler_snap,
+                updated_at=now_ms,
+            )
+            return {
+                "accountId": int(account_id),
+                "targetId": clean_target,
+                "cleared": True,
+                "clearedTaskIds": cleared_ids,
+                "message": f"已解除 {len(cleared_ids)} 项任务的当前会话降级状态",
+                "scheduler": scheduler_snap,
+                "revision": int(new_rev or 0),
+            }
 
     async def _advance_single_account_grid_unlocked(
         self, account_id: int, session: dict[str, Any], target_ms: int
@@ -2503,6 +2696,14 @@ class MockEngine:
                         }
                         modules[target_mod]["updatedAt"] = rec_wall_ts
 
+                scheduler_snap = self._build_mock_scheduler_snapshot(
+                    account_id,
+                    desired_config=desired_config,
+                    run_status=rec_status,
+                    now_ms=rec_wall_ts,
+                    online=True,
+                    degraded_tasks=session.get("degradedTasks", {}),
+                )
                 await self._sink.push_snapshot(
                     account_id,
                     epoch=epoch,
@@ -2514,6 +2715,7 @@ class MockEngine:
                     chat_state=rec_chat,
                     updated_at=rec_wall_ts,
                     revision_delta=revision_delta,
+                    scheduler=scheduler_snap,
                 )
 
             if last_odd_chat_ts is not None:
@@ -2735,6 +2937,14 @@ class MockEngine:
             wall_ts_ms=now_ms,
         )
 
+        scheduler_snap = self._build_mock_scheduler_snapshot(
+            account_id,
+            desired_config=desired_config,
+            run_status=next_status,
+            now_ms=now_ms,
+            online=True,
+            degraded_tasks=session.get("degradedTasks", {}),
+        )
         await self._sink.push_snapshot(
             account_id,
             epoch=epoch,
@@ -2745,6 +2955,7 @@ class MockEngine:
             modules=modules,
             chat_state=session["chatState"],
             updated_at=now_ms,
+            scheduler=scheduler_snap,
         )
 
         if next_status != prev_status:

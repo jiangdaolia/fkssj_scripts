@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 from typing import Any, Callable, Mapping, Protocol
 
@@ -25,8 +26,62 @@ STATUS_COLOR_HEX: dict[str, str] = {
     "error": "#ef4444",  # 熔断红
 }
 
+OVERLAY_STATUS_LABELS: dict[str, str] = {
+    "running": "巡检运行中",
+    "cooling": "轮间冷却中",
+    "yielding": "人工退让中",
+    "paused": "手动暂停中",
+    "resting": "托管休息中",
+    "error": "安全熔断停机",
+    "stopped": "已停止托管",
+}
+
 DEFAULT_OVERLAY_HEIGHT_PT: float = 28.0
 DEFAULT_OVERLAY_GAP_PT: float = 4.0
+
+
+def format_overlay_scheduler_label(
+    status: str,
+    *,
+    running_task_name: str | None = None,
+    next_wake_at_ms: int | None = None,
+    next_wake_kind: str | None = None,
+    now_ms: int | None = None,
+    label_override: str | None = None,
+) -> str:
+    """将角色子状态与调度摘要格式化为极简一行低频文案（分钟级倒计时防高频重绘）。"""
+    if label_override is not None:
+        return str(label_override)
+
+    clean_status = str(status or "").strip()
+    clean_task = str(running_task_name or "").strip()
+
+    if clean_status == "running" and clean_task:
+        return f"运行中 · {clean_task}"
+
+    if clean_status == "cooling" and next_wake_at_ms is not None and now_ms is not None:
+        rem_s = max(0.0, (int(next_wake_at_ms) - int(now_ms)) / 1000.0)
+        suffix = "P0 唤醒" if next_wake_kind == "p0_schedule" else "唤醒"
+        if rem_s >= 60.0:
+            mins = max(1, int(math.ceil(rem_s / 60.0)))
+            return f"轮间冷却 · 约 {mins} 分钟后{suffix}"
+        if rem_s > 0.0:
+            return f"轮间冷却 · 不足 1 分钟后{suffix}"
+        return f"轮间冷却 · 即将{suffix}"
+
+    if clean_status == "resting" and next_wake_at_ms is not None and now_ms is not None:
+        rem_s = max(0.0, (int(next_wake_at_ms) - int(now_ms)) / 1000.0)
+        if rem_s >= 3600.0:
+            hrs = max(1, int(round(rem_s / 3600.0)))
+            return f"托管休息 · 约 {hrs} 小时后复工"
+        if rem_s >= 60.0:
+            mins = max(1, int(math.ceil(rem_s / 60.0)))
+            return f"托管休息 · 约 {mins} 分钟后复工"
+        if rem_s > 0.0:
+            return "托管休息 · 不足 1 分钟后复工"
+        return "托管休息 · 即将复工"
+
+    return OVERLAY_STATUS_LABELS.get(clean_status, clean_status or "待命中")
 
 
 def compute_overlay_frame_quartz(
@@ -398,6 +453,7 @@ class MacOSOverlayBar:
         self._gap_pt = float(gap_pt)
         self._visible: bool = False
         self._state = OverlayState(status="running", label="待命中", paused=False)
+        self._last_rendered: tuple[str, str, str] | None = None
         self._geometry: WindowGeometry | None = None
         self._quartz_frame: tuple[float, float, float, float] | None = None
         self._pause_callback: Callable[[bool], None] | None = None
@@ -446,13 +502,48 @@ class MacOSOverlayBar:
         self._driver.hide()
 
     def update(self, state: OverlayState) -> None:
-        with self._lock:
-            self._state = state
         prefix = f"[{state.account_name}] " if state.account_name else ""
         text = f"{prefix}{state.label or state.status}"
         button_title = "继续" if state.paused else "暂停"
         color_hex = STATUS_COLOR_HEX.get(state.status, "#64748b")
+        render_sig = (text, button_title, color_hex)
+        with self._lock:
+            self._state = state
+            if self._last_rendered == render_sig:
+                return
+            self._last_rendered = render_sig
         self._driver.render(text=text, button_title=button_title, color_hex=color_hex)
+
+    def update_scheduler_summary(
+        self,
+        *,
+        status: str,
+        account_name: str = "",
+        running_task_name: str | None = None,
+        next_wake_at_ms: int | None = None,
+        next_wake_kind: str | None = None,
+        now_ms: int | None = None,
+        paused: bool | None = None,
+        label_override: str | None = None,
+    ) -> None:
+        """按角色子状态、当前运行任务与休眠倒计时分钟档低频刷新极简一行摘要。"""
+        label = format_overlay_scheduler_label(
+            status,
+            running_task_name=running_task_name,
+            next_wake_at_ms=next_wake_at_ms,
+            next_wake_kind=next_wake_kind,
+            now_ms=now_ms,
+            label_override=label_override,
+        )
+        is_paused = (status == "paused") if paused is None else bool(paused)
+        self.update(
+            OverlayState(
+                status=status,
+                label=label,
+                account_name=account_name,
+                paused=is_paused,
+            )
+        )
 
     def attach_to_window(self, geometry: WindowGeometry) -> None:
         frame = compute_overlay_frame_quartz(

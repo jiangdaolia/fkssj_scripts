@@ -46,6 +46,8 @@ _CONFIG_BRANCH_TO_TASK_TARGETS: tuple[tuple[tuple[str, ...], str], ...] = (
     (("island", "factory"), "island.factory"),
     (("island", "building"), "island.building"),
     (("island", "floater"), "island.floater"),
+    (("gather", "floater"), "island.floater"),
+    (("gather", "floaterCollectWhenFull"), "island.floater"),
     (("battle", "trial"), "battle.trial"),
     (("welfare",), "welfare.daily"),
     (("gather", "salvage"), "island.gather.salvage"),
@@ -205,6 +207,7 @@ class TaskRuntimeView:
                 "displayName": self.display_name,
                 "state": self.state.value,
                 "reason": self.reason,
+                "waitSummary": self.wait_summary,
                 "canPause": False,
                 "canClearDegraded": self.can_clear_degraded,
             }

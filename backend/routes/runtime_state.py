@@ -11,6 +11,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 
 from backend.engine.capabilities import resolve_account_card_capabilities
+from backend.engine.core.task_control import build_static_scheduler_snapshot
 from backend.store.database import StateStore
 
 router = APIRouter(prefix="/api/game-accounts", tags=["runtime-state"])
@@ -200,34 +201,59 @@ async def get_account_evt_state(
             chat_mod["layout"] = chat_layout
             response_modules["聊天"] = chat_mod
 
+    response_data: dict[str, Any] = {
+        "success": True,
+        "protocol": 2,
+        "revision": snap["revision"],
+        "epoch": active_epoch,
+        "online": snap["online"],
+        "limited": snap["limited"],
+        "stale": snap["stale"],
+        "runStatus": snap["runStatus"],
+        "startupReadyAtMs": snap["startupReadyAtMs"],
+        "startupGraceWaiting": snap["startupGraceWaiting"],
+        "serverNowMs": snap["serverNowMs"],
+        "yieldReason": snap["yieldReason"],
+        "yieldSource": snap["yieldSource"],
+        "yieldForegroundApp": snap["yieldForegroundApp"],
+        "updatedAt": snap["updatedAt"],
+        "unchanged": unchanged,
+        "engineType": str(acc["engineBinding"].get("engineType", "mock")),
+        "capabilities": capabilities,
+        "cardPrefs": acc["cardPrefs"],
+        "roleCard": snap["roleCard"],
+        "roleEntities": snap["roleEntities"],
+        "modules": response_modules,
+    }
+    if not same_state_revision:
+        scheduler_payload = snap.get("scheduler")
+        if scheduler_payload is not None:
+            response_data["scheduler"] = copy.deepcopy(scheduler_payload)
+        else:
+            cfg_rec = store.get_account_config(id)
+            desired_cfg = cfg_rec["desiredConfig"] if cfg_rec is not None else {}
+            now_ms = int(snap["serverNowMs"])
+            daily_ledger = store.get_real_engine_daily_ledger(id, now_ms=now_ms)
+            runtime_state = store.get_real_engine_runtime_state(id)
+            if not snap["online"] or snap["runStatus"] in ("stopped", "error"):
+                fallback_q = "idle"
+            elif snap["runStatus"] in ("cooling", "resting", "paused", "yielding"):
+                fallback_q = "quiescent"
+            else:
+                fallback_q = "draining"
+            response_data["scheduler"] = build_static_scheduler_snapshot(
+                desired_config=desired_cfg,
+                daily_ledger=daily_ledger,
+                runtime_state=runtime_state,
+                now_ms=now_ms,
+                queue_state=fallback_q,
+            )
+
     return {
         "code": 200,
         "msg": "ok",
         "success": True,
-        "data": {
-            "success": True,
-            "protocol": 2,
-            "revision": snap["revision"],
-            "epoch": active_epoch,
-            "online": snap["online"],
-            "limited": snap["limited"],
-            "stale": snap["stale"],
-            "runStatus": snap["runStatus"],
-            "startupReadyAtMs": snap["startupReadyAtMs"],
-            "startupGraceWaiting": snap["startupGraceWaiting"],
-            "serverNowMs": snap["serverNowMs"],
-            "yieldReason": snap["yieldReason"],
-            "yieldSource": snap["yieldSource"],
-            "yieldForegroundApp": snap["yieldForegroundApp"],
-            "updatedAt": snap["updatedAt"],
-            "unchanged": unchanged,
-            "engineType": str(acc["engineBinding"].get("engineType", "mock")),
-            "capabilities": capabilities,
-            "cardPrefs": acc["cardPrefs"],
-            "roleCard": snap["roleCard"],
-            "roleEntities": snap["roleEntities"],
-            "modules": response_modules,
-        },
+        "data": response_data,
     }
 
 
