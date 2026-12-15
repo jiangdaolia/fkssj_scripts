@@ -227,7 +227,7 @@ class TaskScheduler:
         base_observation_fn: Callable[[CycleContext], Any] | None = None,
     ) -> None:
         self._registry = registry
-        self._ledger = ledger
+        self._ledger: Any = None
         self._clock_fn = clock_fn
         self._preempt_timeout_ms = max(1, int(preempt_timeout_ms))
         self._base_observation_fn = base_observation_fn
@@ -239,6 +239,8 @@ class TaskScheduler:
         self._current_day_key: str = ""
         self._standalone_freshness: str = "stale"
         self._preemption_timeouts: list[dict[str, Any]] = []
+        if ledger is not None:
+            self.bind_ledger(ledger)
 
     @property
     def registry(self) -> ModuleRegistry:
@@ -333,6 +335,10 @@ class TaskScheduler:
         if self._ledger is None:
             return
         ts = self._now_ms() if now_ms is None else int(now_ms)
+        running_slot = self._running_slot()
+        running_is_consumer = (
+            running_slot is not None and running_slot.descriptor.role is TaskRole.CONSUMER
+        )
         for task_id, slot in list(self._slots.items()):
             tdesc = slot.descriptor
             if slot.manual_paused or slot.degraded:
@@ -355,7 +361,8 @@ class TaskScheduler:
                     slot.wait_summary = self._ledger.format_consumer_wait_summary(task_id)
             elif tdesc.role in (TaskRole.PRODUCER, TaskRole.GATHERER):
                 if (
-                    slot.finish_scope is FinishScope.CYCLE
+                    not running_is_consumer
+                    and slot.finish_scope is FinishScope.CYCLE
                     and not slot.is_running
                     and self._ledger.has_satisfiable_supply_work_for_task(tdesc)
                 ):
@@ -604,6 +611,8 @@ class TaskScheduler:
                     and elig.wake_at_ms is not None
                     and elig.wake_at_ms > now_ms
                 ):
+                    if tdesc.task_id in reactivate_set and existing.finish_scope is FinishScope.CYCLE:
+                        existing.finish_scope = None
                     existing.wake_at_ms = elig.wake_at_ms
                     existing.persistent_schedule = elig.persistent_schedule
 

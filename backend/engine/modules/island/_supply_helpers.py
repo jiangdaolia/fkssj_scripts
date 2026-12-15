@@ -31,6 +31,7 @@ from backend.vision.ports import OcrLine
 
 # 基地左侧快捷栏装备厂坐标（用于阶段 1 单次视口复位，零重叠 9 类付费硬黑名单）
 EQUIP_SHORTCUT_PT: tuple[float, float] = (65.0, 895.0)
+FARM_WAVE_STATE_KEY = "island.farm:_wave_state"
 
 _STAGE1_CAMERA_RESET_KEY = "_island_stage1_camera_reset_done"
 
@@ -95,6 +96,56 @@ def sync_working_stock_to_context(
         ctx.stock[clean_k] = free_qty + reserved_qty
 
 
+def sync_context_from_shared_ledger(ctx: CycleContext) -> None:
+    """将共享资源账本（SharedResourceLedger）的最新库存、预留、自由库存与四层 DAG 净缺口同步回 CycleContext 黑板。"""
+    ledger = ctx.ledger
+    if ledger is None:
+        return
+    ctx.stock = dict(ledger.stock)
+    ctx.in_progress = dict(ledger.in_progress)
+    if ledger.free_slots_by_building:
+        ctx.free_slots_by_building.update(ledger.free_slots_by_building)
+
+    plan = ledger.gap_plan
+    if plan is None:
+        return
+
+    ctx.gap_plan = plan
+    ctx.reservations_by_source = {
+        str(k): dict(v) for k, v in plan.reservations_by_source.items()
+    }
+    ctx.reserved_inventory = dict(plan.total_reserved)
+    ctx.free_inventory = {
+        str(k): max(0, int(ctx.stock.get(str(k), 0)) - int(plan.total_reserved.get(str(k), 0)))
+        for k in (set(ctx.stock.keys()) | set(plan.total_reserved.keys()))
+    }
+    ctx.fulfillment_ledger_initialized = True
+
+    instant_set = ctx.effective_instant_items
+    inst_gaps: dict[str, int] = {}
+    inst_by_bldg: dict[str, dict[str, int]] = {}
+    long_gaps: dict[str, int] = {}
+    long_by_bldg: dict[str, dict[str, int]] = {}
+    for bldg, bldg_gaps in plan.factory_gaps_by_building.items():
+        for item_name, qty in bldg_gaps.items():
+            if item_name in instant_set:
+                inst_gaps[item_name] = inst_gaps.get(item_name, 0) + qty
+                bmap = inst_by_bldg.setdefault(bldg, {})
+                bmap[item_name] = bmap.get(item_name, 0) + qty
+            else:
+                long_gaps[item_name] = long_gaps.get(item_name, 0) + qty
+                bmap = long_by_bldg.setdefault(bldg, {})
+                bmap[item_name] = bmap.get(item_name, 0) + qty
+
+    ctx.instant_craft_gaps = inst_gaps
+    ctx.instant_craft_gaps_by_building = inst_by_bldg
+    ctx.long_craft_gaps = long_gaps
+    ctx.long_craft_gaps_by_building = long_by_bldg
+    ctx.farm_crop_gaps = dict(plan.farm_crop_gaps)
+    ctx.gatherable_net_gaps = dict(plan.gatherable_net_gaps)
+    ctx.restricted_raw_needs = dict(plan.restricted_raw_needs)
+
+
 def parse_duration_seconds(text: str) -> int:
     """解析中文或冒号格式时长文本为秒数（如 `12分钟` -> 720, `1小时30分` -> 5400, `00:00:04` -> 4）。"""
     cleaned = str(text or "").strip()
@@ -153,6 +204,7 @@ def parse_named_counts(lines: list[OcrLine]) -> dict[str, int]:
 
 __all__ = [
     "EQUIP_SHORTCUT_PT",
+    "FARM_WAVE_STATE_KEY",
     "RED_BACK_PT",
     "SAFE_MODAL_DISMISS_PT",
     "SHORTAGE_MODAL_CLOSE_X_PT",
@@ -172,5 +224,6 @@ __all__ = [
     "safe_click",
     "safe_drag",
     "sleep_interruptible",
+    "sync_context_from_shared_ledger",
     "sync_working_stock_to_context",
 ]

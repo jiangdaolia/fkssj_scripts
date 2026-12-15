@@ -129,6 +129,7 @@ class TradeBerthSnapshot:
     loaded_count: int = 0
     claimed_reward: bool = False
     ship_departed: bool = False
+    arrival_at_ms: int | None = None
 
 
 @dataclass(frozen=True)
