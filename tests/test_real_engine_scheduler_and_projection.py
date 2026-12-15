@@ -349,17 +349,22 @@ def _sample_full_cycle(now_ms: int) -> FullCycleResult:
     )
 
 
-def test_slice1_native_10_module_projection_role_card_degradation_alert_and_events() -> None:
+def test_slice1_native_10_module_projection_role_card_degradation_alert_and_events(
+    tmp_path: Path,
+) -> None:
     """Slice 1: 10 类原生模块快照（零 layout.metrics、零伪造 endsAt、联盟单 section、局部降级 alert）、
     实机 role_card 字段边界、单阶段至多 1 条聚合事件及下一次托管时间窗开启时刻计算。"""
-    from backend.engine.real_projection import (
-        CONNECTED_10_CARD_MODULES,
-        RealObservationState,
-        build_native_10_modules_snapshot,
-        build_real_role_card,
-        build_stage_aggregated_events,
-        next_hosting_window_open_ms,
+    from backend.engine.core import (
+        CardAssembler,
+        CycleContext,
+        StageEventContribution,
+        StageSlot,
+        build_default_module_registry,
     )
+    from backend.engine.modules.island.basic import next_hosting_window_open_ms
+    from backend.engine.modules.welfare.daily import WelfareDailyOutput
+    from backend.engine.protocol import EngineSink
+    from backend.store.database import StateStore
 
     now_ms = _ts_ms(2026, 12, 13, 20, 15, 0)
     assets = load_static_asset_bundle()
@@ -371,24 +376,33 @@ def test_slice1_native_10_module_projection_role_card_degradation_alert_and_even
     cfg["island"]["resident"]["enabled"] = True
     cfg["guild"]["enabled"] = True
     cfg["guild"]["order"] = True
-    proj = project_scheduling_config(cfg)
+    registry = build_default_module_registry()
+    assembler = CardAssembler(registry)
+    proj = project_scheduling_config(cfg, module_registry=registry)
+
+    store = StateStore(tmp_path / "slice1_proj.db")
+    sink = EngineSink(store)
+    acc = store.create_account(
+        nickname="投影测试号",
+        channel="微信小游戏",
+        server_name="201服",
+        server_no="201",
+        account_code="SLICE1",
+        sort_order=0,
+        engine_binding={"engineType": "wechat_vision"},
+        default_desired_config=cfg,
+        default_card_prefs={},
+    )
+    acc_id = int(acc["id"])
 
     cycle = _sample_full_cycle(now_ms)
-    obs = RealObservationState()
-    obs.apply_stage0_and_stage1(cycle.stages_0_to_2.stage0, cycle.stages_0_to_2.stage1)
-    obs.apply_stage2_to_stage5(
-        cycle.stages_0_to_2,
-        cycle.stages_3_to_6.stage3,
-        cycle.stages_3_to_6.stage4,
-        cycle.stages_3_to_6.stage5,
-    )
-    obs.apply_stage6_and_cooldown(
-        cycle.stages_3_to_6.stage6,
-        cooldown_tier="busy",
-        next_wake_min_at=now_ms + 240_000,
-        next_wake_max_at=now_ms + 480_000,
-        next_wake_at=now_ms + 300_000,
-    )
+    s0 = cycle.stages_0_to_2.stage0
+    s1 = cycle.stages_0_to_2.stage1
+    s2 = cycle.stages_0_to_2.stage2
+    s3 = cycle.stages_3_to_6.stage3
+    s4 = cycle.stages_3_to_6.stage4
+    s5 = cycle.stages_3_to_6.stage5
+    s6 = cycle.stages_3_to_6.stage6
 
     degradation = EpochDegradationRegistry("ep-slice1")
     degradation.mark_degraded(
@@ -402,37 +416,88 @@ def test_slice1_native_10_module_projection_role_card_degradation_alert_and_even
         )
     )
 
-    modules = build_native_10_modules_snapshot(
-        projection=proj,
-        projection_summary=proj.to_summary_dict(),
-        desired_config=cfg,
+    daily_ledger = {
+        "guildOrdersCompleted": 2,
+        "cargoLoadsCompleted": 4,
+        "residentOrdersCompleted": 4,
+        "trialsExhausted": {"heroExp": True, "forge": True, "petExp": True},
+        "eveningTasksClaimed": True,
+    }
+    runtime_state = {
+        "farmPlots": {"1": {"crop": "小麦", "plantedAt": now_ms}},
+        "lastCooldownTier": "busy",
+        "nextWakeMinAt": now_ms + 240_000,
+        "nextWakeMaxAt": now_ms + 480_000,
+        "nextWakeAt": now_ms + 300_000,
+    }
+    ctx = CycleContext.for_snapshot(
+        account_id=acc_id,
         epoch="ep-slice1",
+        desired_config=cfg,
+        projection=proj,
+        sink=sink,
+        now_ms=now_ms,
         config_revision=3,
         projection_version=2,
         run_status="cooling",
-        now_ms=now_ms,
         window_title="WeChat.app · 疯狂水世界",
-        pending_redeem_codes=(),
-        observation=obs,
         degradation=degradation,
-        daily_ledger={
-            "guildOrdersCompleted": 2,
-            "cargoLoadsCompleted": 4,
-            "residentOrdersCompleted": 4,
-            "trialsExhausted": {"heroExp": True, "forge": True, "petExp": True},
-            "eveningTasksClaimed": True,
-        },
-        runtime_state={
-            "farmPlots": {"1": {"crop": "小麦", "plantedAt": now_ms}},
-            "lastCooldownTier": "busy",
-            "nextWakeMinAt": now_ms + 240_000,
-            "nextWakeMaxAt": now_ms + 480_000,
-            "nextWakeAt": now_ms + 300_000,
-        },
+        daily_ledger=daily_ledger,
+        runtime_state=runtime_state,
+        pending_redeem_codes=(),
+        completed_cycles=1,
+        last_cooldown_tier="busy",
+        next_wake_min_at=now_ms + 240_000,
+        next_wake_max_at=now_ms + 480_000,
+        next_wake_at=now_ms + 300_000,
+        registered_module_ids=registry.module_ids,
+    )
+    ctx.top_bar = s0.top_bar
+    ctx.calibration = s0.calibration
+    ctx.farm_harvest = s1.farm
+    ctx.factories = dict(s1.factories)
+    ctx.visited_buildings = s1.visited_buildings
+    ctx.collector = s1.collector
+    ctx.stock = dict(s1.stock)
+    ctx.in_progress = dict(s1.in_progress)
+    ctx.free_slots_by_building = dict(s1.free_slots_by_building)
+    ctx.observed_instant_items = set(s1.observed_instant_items)
+    ctx.material_statuses = dict(s3.material_statuses)
+    ctx.gather_scene_runs = s3.scene_runs
+    ctx.gather_scenes_entered = s3.scenes_entered
+    ctx.gained_materials = dict(s3.gained_materials)
+    ctx.farm_replant = s4.farm
+    ctx.factory_pass2_buildings = dict(s4.buildings)
+    ctx.instant_crafted_totals = dict(s4.instant_crafted_totals)
+    ctx.long_queued_totals = dict(s4.long_queued_totals)
+    ctx.pending_unmet_gaps = dict(s4.pending_unmet_gaps)
+    ctx.backtrack_triggered = s5.triggered
+    ctx.floater_result = s6.floaters
+    ctx.facility_bubbles = s6.facility_bubbles
+    ctx.set_module_output("island.basic", s0)
+    ctx.set_module_output("island.gather", s3)
+    ctx.set_module_output("island.building.facility_bubbles", s6.facility_bubbles)
+    ctx.set_module_output("island.cargo", s2.trade)
+    ctx.set_module_output("guild.order", s2.guild)
+    ctx.set_module_output("island.resident", s2.resident)
+    ctx.set_module_output("island.floater", s6.floaters)
+    ctx.set_module_output("battle.trial", s6.trials)
+    ctx.set_module_output(
+        "welfare.daily",
+        WelfareDailyOutput(
+            day_key=s6.day_key,
+            idle_chest=s6.idle_chest,
+            facility_bubbles=s6.facility_bubbles,
+            evening_tasks=s6.evening_tasks,
+            redeem_codes=s6.redeem_codes,
+        ),
     )
 
+    modules = assembler.assemble_cards(ctx)
+
     # 1. 严格仅含 10 张已实现卡片，绝不含任何其余 15 张 unimplemented 卡片
-    assert set(modules.keys()) == EXPECTED_10_CONNECTED_CARDS == CONNECTED_10_CARD_MODULES
+    active_cards = set(assembler.active_card_capabilities().keys())
+    assert set(modules.keys()) == EXPECTED_10_CONNECTED_CARDS == active_cards
     unimplemented_cards = set(DEFAULT_25_CARD_MODULES) - EXPECTED_10_CONNECTED_CARDS
     assert len(unimplemented_cards) == 15
     for u in unimplemented_cards:
@@ -475,16 +540,7 @@ def test_slice1_native_10_module_projection_role_card_degradation_alert_and_even
     assert modules["福利"]["layout"]["tables"][0]["rows"][0]["code"] == "VIP2026"
 
     # 6. role_card 仅反映实机观测字段，未实现域固定 "--" / 0 / "仅同步已实现模块"
-    role_card = build_real_role_card(
-        account_row={"serverName": "201服"},
-        now_ms=now_ms,
-        window_title="WeChat.app · 疯狂水世界",
-        config_revision=3,
-        run_status="cooling",
-        observation=obs,
-        daily_ledger={"guildOrdersCompleted": 2, "cargoLoadsCompleted": 4},
-        projection=proj,
-    )
+    role_card = assembler.build_role_card(ctx, account_row={"serverName": "201服"})
     assert role_card["level"] == 24
     assert role_card["powerText"] == "185万"
     assert role_card["diamondText"] == "3200"
@@ -497,14 +553,46 @@ def test_slice1_native_10_module_projection_role_card_degradation_alert_and_even
     assert role_card["guildAidTimes"] == 0
     assert role_card["seasonRemainingText"] == "仅同步已实现模块"
 
-    # 7. 每阶段至多 1 条聚合事件且 module 严限 10 类已实现中文名
-    events = build_stage_aggregated_events(cycle, now_ms=now_ms)
+    # 7. 每阶段至多 1 条聚合事件且 module 严限已注册活跃卡片集合
+    ctx.record_stage_event(
+        StageSlot.CALIBRATION,
+        StageEventContribution(module="登录与连接", title="完成当日固定减时校准", desc="指挥中心+藏品"),
+    )
+    ctx.record_stage_event(
+        StageSlot.OBSERVATION,
+        StageEventContribution(module="农田", title="阶段 1 收货", desc="农田收割 3 块", priority=10),
+    )
+    ctx.record_stage_event(
+        StageSlot.OBSERVATION,
+        StageEventContribution(module="工厂", title="阶段 1 收货", desc="工厂收货 1 座", priority=20),
+    )
+    ctx.record_stage_event(
+        StageSlot.FULFILLMENT,
+        StageEventContribution(module="贸易港口", title="阶段 2 订单履约", desc="装船 4 箱"),
+    )
+    ctx.record_stage_event(
+        StageSlot.GATHER,
+        StageEventContribution(module="资源", title="阶段 3 补采", desc="鱼+6"),
+    )
+    ctx.record_stage_event(
+        StageSlot.PRODUCTION,
+        StageEventContribution(module="工厂", title="阶段 4 排产", desc="秒产 3 件"),
+    )
+    ctx.record_stage_event(
+        StageSlot.PERIPHERAL,
+        StageEventContribution(module="福利", title="阶段 6 福利收尾", desc="核销兑换码 1 条"),
+    )
+    events = [
+        ev
+        for slot in StageSlot
+        if (ev := assembler.build_stage_event(slot, ctx, now_ms=now_ms)) is not None
+    ]
     stages_seen = [ev["meta"]["stage"] for ev in events]
     assert len(stages_seen) == len(set(stages_seen))
     assert len(events) <= 7
     assert len(events) >= 5
     for ev in events:
-        assert ev["module"] in CONNECTED_10_CARD_MODULES
+        assert ev["module"] in active_cards
 
     # 8. 托管时间窗下一次开启时刻计算（含跨午夜区间）
     assert next_hosting_window_open_ms("08:00-22:00", _ts_ms(2026, 12, 13, 23, 0)) == _ts_ms(
@@ -1679,9 +1767,10 @@ async def test_foreground_retry_human_priority_wake_breaker_and_zero_redundant_r
     import json
     import httpx
     from backend.app import create_app
+    from backend.engine.core import CycleOrchestrator, ModuleRegistry
+    from backend.engine.modules.island.basic import IslandBasicModule
     from backend.engine.real_engine import RealExecutionEngine, RealSchedulerConfig
     from backend.engine.scheduling_projector import project_scheduling_config
-    from backend.engine.stage0_2_pipeline import Stage0To2Pipeline
     from backend.vision.ports import ForegroundRaiseDiagnostics
 
     start_ms = _ts_ms(2026, 12, 13, 14, 0, 0)
@@ -1757,29 +1846,34 @@ async def test_foreground_retry_human_priority_wake_breaker_and_zero_redundant_r
                 assert await real_engine.step_duty_cycle(aid) == "cycled"
                 assert bundle.window.raise_count == 0
 
-                # 直接调用 Stage0To2Pipeline.run_stage0(skip_hud_gate=False) 时已前台同样零 raise_window
+                # 通过 CycleOrchestrator(IslandBasicModule) 执行含/不含门禁的阶段 0，已前台同样零 raise_window
                 session = real_engine._sessions[aid]
-                stage0_pipe = Stage0To2Pipeline(
+                reg_basic = ModuleRegistry([IslandBasicModule()])
+                orch_basic = CycleOrchestrator(
+                    registry=reg_basic,
                     ports=bundle.ports,
                     safety=session.safety,
                     sink=app.state.sink,
                     account_id=aid,
-                    projection=project_scheduling_config(session.desired_config),
+                    projection=project_scheduling_config(
+                        session.desired_config, module_registry=reg_basic
+                    ),
                 )
-                s0 = await stage0_pipe.run_stage0(
-                    desired_config=session.desired_config, skip_hud_gate=False
+                out_guarded = await orch_basic.run_guarded_cycle(
+                    desired_config=session.desired_config
                 )
-                assert s0.hud_gate_passed is True
-                assert s0.window_raised is True
+                assert out_guarded.status == "completed"
+                s0 = out_guarded.result.get_module_output("island.basic")
+                assert s0 is not None and s0.hud_gate_passed is True
                 assert bundle.window.raise_count == 0
 
-                # skip_hud_gate=True 且即使 last_window_raised=False，只要已在前台仍零 raise_window
+                # 即使 last_window_raised=False，只要已在前台直跑干净 HUD 周期仍零 raise_window
                 session.safety.last_window_raised = False
-                s0_skip = await stage0_pipe.run_stage0(
-                    desired_config=session.desired_config, skip_hud_gate=True
+                ctx_direct = await orch_basic.run_cycle_on_clean_hud(
+                    desired_config=session.desired_config
                 )
-                assert s0_skip.hud_gate_passed is True
-                assert s0_skip.window_raised is True
+                s0_skip = ctx_direct.get_module_output("island.basic")
+                assert s0_skip is not None and s0_skip.hud_gate_passed is True
                 assert bundle.window.raise_count == 0
                 return
 

@@ -33,11 +33,20 @@ def _get_store(request: Request) -> StateStore:
 
 
 def _resolve_capabilities_for_account(
-    store: StateStore, acc: Mapping[str, Any]
+    store: StateStore,
+    acc: Mapping[str, Any],
+    *,
+    capabilities_asset: Mapping[str, Any] | None = None,
 ) -> dict[str, str]:
     engine_type = str(acc.get("engineBinding", {}).get("engineType", "mock"))
     raw_caps = store.get_engine_capabilities(engine_type)
-    return dict(resolve_account_card_capabilities(engine_type, raw_caps))
+    return dict(
+        resolve_account_card_capabilities(
+            engine_type,
+            raw_caps,
+            capabilities_asset=capabilities_asset,
+        )
+    )
 
 
 def _parse_client_chat_cursor(cursor: str | None, active_epoch: str) -> int | None:
@@ -148,7 +157,12 @@ async def get_account_evt_state(
         raise HTTPException(status_code=404, detail=f"角色档案 #{id} 不存在")
 
     active_epoch = str(snap["epoch"])
-    capabilities = _resolve_capabilities_for_account(store, acc)
+    assets = getattr(request.app.state, "assets", None)
+    capabilities = _resolve_capabilities_for_account(
+        store,
+        acc,
+        capabilities_asset=getattr(assets, "capabilities", None),
+    )
     chat_payload, chat_changed = _build_chat_projection(
         snap["chatState"],
         active_epoch=active_epoch,

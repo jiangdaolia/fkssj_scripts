@@ -10,6 +10,17 @@ import cv2
 import numpy as np
 import pytest
 
+from backend.engine.core import (
+    CycleContext,
+    CycleOrchestrator,
+    ModuleRegistry,
+    StageSlot,
+)
+from backend.engine.mock_engine import format_shanghai_day
+from backend.engine.modules.battle.trial import BattleTrialModule
+from backend.engine.modules.island.building import IslandBuildingModule
+from backend.engine.modules.island.floater import IslandFloaterModule
+from backend.engine.modules.welfare.daily import WelfareDailyModule
 from backend.engine.protocol import EngineSink
 from backend.engine.safety_runtime import SafetyRuntime
 from backend.engine.scheduling_projector import project_scheduling_config
@@ -87,12 +98,57 @@ def _create_accounts_and_sink(tmp_path: Path) -> tuple[StateStore, EngineSink, i
     return store, EngineSink(store), int(acc_real_1["id"]), int(acc_real_2["id"]), int(acc_mock["id"])
 
 
+async def _run_modular_stage6(
+    *,
+    bundle,
+    safety: SafetyRuntime,
+    sink: EngineSink,
+    account_id: int,
+    desired_config: dict,
+    all_raw_full: bool = False,
+    floater_scan_frames: int = 12,
+) -> CycleContext:
+    registry = ModuleRegistry(
+        [
+            IslandFloaterModule(),
+            WelfareDailyModule(),
+            IslandBuildingModule(),
+            BattleTrialModule(),
+        ]
+    )
+    projection = project_scheduling_config(desired_config, module_registry=registry)
+    orch = CycleOrchestrator(
+        registry=registry,
+        ports=bundle.ports,
+        safety=safety,
+        sink=sink,
+        account_id=account_id,
+        projection=projection,
+        floater_scan_frames=floater_scan_frames,
+    )
+    ctx = CycleContext(
+        account_id=account_id,
+        epoch=safety.epoch,
+        day_key=format_shanghai_day(bundle.clock.now_ms()),
+        desired_config=desired_config,
+        projection=projection,
+        sink=sink,
+        ports=bundle.ports,
+        safety=safety,
+        floater_scan_frames=floater_scan_frames,
+        all_raw_full=all_raw_full,
+        registered_module_ids=frozenset(registry.module_ids),
+    )
+    await ctx.hydrate_persisted_state()
+    await orch.run_stage_slot(StageSlot.PERIPHERAL, ctx)
+    return ctx
+
+
 @pytest.mark.asyncio
 async def test_stage6_floaters_6fps_stream_15min_cooldown_and_full_warehouse_skip(
     tmp_path: Path,
 ) -> None:
     """外海漂浮物：未满仓开启 6 FPS SCStream + FloaterDetector 波纹复核打捞，15 分钟内冷却跳过，满仓跳过。"""
-    from backend.engine.stage3_6_pipeline import Stage3To6Pipeline
 
     store, sink, acc_id, _, _ = _create_accounts_and_sink(tmp_path)
     tpl_store = VisionTemplateStore()
@@ -117,35 +173,37 @@ async def test_stage6_floaters_6fps_stream_15min_cooldown_and_full_warehouse_ski
         "battle": {"stage": {"afk": {"enabled": False}}, "trial": {"enabled": False}},
         "welfare": {"dailyTask": False, "mainTask": False, "otherRewards": False, "redeemCode": False},
     }
-    projection = project_scheduling_config(desired_config)
     safety = SafetyRuntime(ports=bundle.ports, account_id=acc_id, epoch="ep-s6-flt", sink=sink)
-    pipeline = Stage3To6Pipeline(
-        ports=bundle.ports,
+
+    # 1. 满仓时（all_raw_full=True）且 floaterCollectWhenFull=False -> 直接跳过、不开流、零点击
+    ctx_full = await _run_modular_stage6(
+        bundle=bundle,
         safety=safety,
         sink=sink,
         account_id=acc_id,
-        projection=projection,
-    )
-
-    # 1. 满仓时（all_raw_full=True）且 floaterCollectWhenFull=False -> 直接跳过、不开流、零点击
-    res_full = await pipeline.run_stage6(
         desired_config=desired_config,
         all_raw_full=True,
         floater_scan_frames=3,
     )
-    assert res_full.floaters.scanned is False
-    assert res_full.floaters.skipped_reason == "warehouse_full"
+    assert ctx_full.floater_result is not None
+    assert ctx_full.floater_result.scanned is False
+    assert ctx_full.floater_result.skipped_reason == "warehouse_full"
     assert bundle.window.stream_start_count == 0
 
     # 2. 未满仓首次运行 -> 开启 6 FPS SCStream，检测到安全带漂浮物并点击，退出时关闭流并落盘 15 分钟冷却
-    res_scan = await pipeline.run_stage6(
+    ctx_scan = await _run_modular_stage6(
+        bundle=bundle,
+        safety=safety,
+        sink=sink,
+        account_id=acc_id,
         desired_config=desired_config,
         all_raw_full=False,
         floater_scan_frames=3,
     )
-    assert res_scan.floaters.scanned is True
-    assert res_scan.floaters.floaters_detected >= 1
-    assert res_scan.floaters.floaters_clicked >= 1
+    assert ctx_scan.floater_result is not None
+    assert ctx_scan.floater_result.scanned is True
+    assert ctx_scan.floater_result.floaters_detected >= 1
+    assert ctx_scan.floater_result.floaters_clicked >= 1
     assert bundle.window.stream_start_count == 1
     assert bundle.window.stream_stop_count == 1
     assert bundle.window.is_streaming() is False
@@ -157,23 +215,33 @@ async def test_stage6_floaters_6fps_stream_15min_cooldown_and_full_warehouse_ski
 
     # 3. 仅推进 10 分钟 (< 15 分钟) -> 冷却命中跳过
     bundle.clock.advance(10 * 60.0)
-    res_cd = await pipeline.run_stage6(
+    ctx_cd = await _run_modular_stage6(
+        bundle=bundle,
+        safety=safety,
+        sink=sink,
+        account_id=acc_id,
         desired_config=desired_config,
         all_raw_full=False,
         floater_scan_frames=3,
     )
-    assert res_cd.floaters.scanned is False
-    assert res_cd.floaters.skipped_reason == "cooldown_active"
+    assert ctx_cd.floater_result is not None
+    assert ctx_cd.floater_result.scanned is False
+    assert ctx_cd.floater_result.skipped_reason == "cooldown_active"
     assert bundle.window.stream_start_count == 1
 
     # 4. 再推进 6 分钟（总计 16 分钟 >= 15 分钟）-> 冷却到期重新开流扫描
     bundle.clock.advance(6 * 60.0)
-    res_again = await pipeline.run_stage6(
+    ctx_again = await _run_modular_stage6(
+        bundle=bundle,
+        safety=safety,
+        sink=sink,
+        account_id=acc_id,
         desired_config=desired_config,
         all_raw_full=False,
         floater_scan_frames=2,
     )
-    assert res_again.floaters.scanned is True
+    assert ctx_again.floater_result is not None
+    assert ctx_again.floater_result.scanned is True
     assert bundle.window.stream_start_count == 2
     assert bundle.window.stream_stop_count == 2
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
@@ -184,7 +252,6 @@ async def test_stage6_idle_chest_facility_bubbles_5h_cooldown_free_trials_zero_d
     tmp_path: Path,
 ) -> None:
     """验证 5h±20% 挂机宝箱/双设施气泡冷却、三本试炼零钻石守卫与同日跳过、20:00 晚间任务门控与跨日 Asia/Shanghai 重置。"""
-    from backend.engine.stage3_6_pipeline import Stage3To6Pipeline
 
     store, sink, acc_id, _, _ = _create_accounts_and_sink(tmp_path)
     tpl_store = VisionTemplateStore()
@@ -250,71 +317,96 @@ async def test_stage6_idle_chest_facility_bubbles_5h_cooldown_free_trials_zero_d
             "redeemCode": False,
         },
     }
-    projection = project_scheduling_config(desired_config)
     safety = SafetyRuntime(ports=bundle.ports, account_id=acc_id, epoch="ep-s6-xp", sink=sink)
-    pipeline = Stage3To6Pipeline(
-        ports=bundle.ports,
-        safety=safety,
-        sink=sink,
-        account_id=acc_id,
-        projection=projection,
-    )
 
     # Round 1 @ 19:30：
     # - 挂机宝箱与双设施气泡均首次收取并写入 5h ± 20% ([4h, 6h]) 冷却
     # - 试炼：heroExp 纯免费扫 1 次后遇 💎 50 停手；forge/petExp 0 次立即停手；全部落盘 exhausted
     # - 日常/成长任务：19:30 < 20:00 -> 绝不触发！
-    r1 = await pipeline.run_stage6(desired_config=desired_config)
-
-    assert r1.idle_chest.claimed is True
-    assert r1.facility_bubbles.claimed is True
+    c1 = await _run_modular_stage6(
+        bundle=bundle,
+        safety=safety,
+        sink=sink,
+        account_id=acc_id,
+        desired_config=desired_config,
+    )
+    w1 = c1.get_module_output("welfare.daily")
+    t1 = c1.get_module_output("battle.trial")
+    assert w1.idle_chest.claimed is True
+    assert c1.facility_bubbles is not None and c1.facility_bubbles.claimed is True
     rt = store.get_real_engine_runtime_state(acc_id)
     idle_delta = rt["idleChestNextDueAt"] - rt["idleChestLastClaimedAt"]
     train_delta = rt["trainingBubbleNextDueAt"] - rt["trainingBubbleLastClaimedAt"]
     assert 4 * 3600 * 1000 <= idle_delta <= 6 * 3600 * 1000
     assert 4 * 3600 * 1000 <= train_delta <= 6 * 3600 * 1000
 
-    assert r1.trials.total_sweeps_done == 1
-    assert r1.trials.all_exhausted is True
-    by_trial = {e.trial_key: e for e in r1.trials.entries}
+    assert t1.total_sweeps_done == 1
+    assert t1.all_exhausted is True
+    by_trial = {e.trial_key: e for e in t1.entries}
     assert by_trial["heroExp"].sweeps_done == 1 and by_trial["heroExp"].diamond_trap_detected is True
     assert by_trial["forge"].sweeps_done == 0 and by_trial["forge"].diamond_trap_detected is True
     assert by_trial["petExp"].sweeps_done == 0 and by_trial["petExp"].exhausted is True
 
-    assert r1.evening_tasks.claimed is False
-    assert r1.evening_tasks.skipped_reason == "before_evening_window"
+    assert w1.evening_tasks.claimed is False
+    assert w1.evening_tasks.skipped_reason == "before_evening_window"
 
     # Round 2 @ 20:05（推进 35 分钟）：
     # - 挂机宝箱 & 双设施气泡仍在 5h±20% 冷却期内 -> 跳过
     # - 三本试炼同日已耗尽 -> 直接读台账跳过（零扫荡点击）
     # - 晚间日常/成长任务到达 20:00 -> 触发单次集中领取并落盘
     bundle.clock.advance(35 * 60.0)
-    r2 = await pipeline.run_stage6(desired_config=desired_config)
-
-    assert r2.idle_chest.claimed is False and r2.idle_chest.skipped_reason == "cooldown_active"
-    assert r2.facility_bubbles.claimed is False and r2.facility_bubbles.skipped_reason == "cooldown_active"
-    assert r2.trials.total_sweeps_done == 0 and r2.trials.skipped_reason == "all_trials_exhausted_today"
-    assert r2.evening_tasks.claimed is True
-    assert r2.evening_tasks.daily_tasks_claimed == 1
-    assert r2.evening_tasks.activity_chests_claimed == 1
-    assert r2.evening_tasks.growth_tasks_claimed == 1
+    c2 = await _run_modular_stage6(
+        bundle=bundle,
+        safety=safety,
+        sink=sink,
+        account_id=acc_id,
+        desired_config=desired_config,
+    )
+    w2 = c2.get_module_output("welfare.daily")
+    t2 = c2.get_module_output("battle.trial")
+    assert w2.idle_chest.claimed is False and w2.idle_chest.skipped_reason == "cooldown_active"
+    assert (
+        c2.facility_bubbles is not None
+        and c2.facility_bubbles.claimed is False
+        and c2.facility_bubbles.skipped_reason == "cooldown_active"
+    )
+    assert t2.total_sweeps_done == 0 and t2.skipped_reason == "all_trials_exhausted_today"
+    assert w2.evening_tasks.claimed is True
+    assert w2.evening_tasks.daily_tasks_claimed == 1
+    assert w2.evening_tasks.activity_chests_claimed == 1
+    assert w2.evening_tasks.growth_tasks_claimed == 1
 
     # Round 3 @ 21:00 同日复跑 -> 晚间任务同日不重复触发
     bundle.clock.advance(55 * 60.0)
-    r3 = await pipeline.run_stage6(desired_config=desired_config)
-    assert r3.evening_tasks.claimed is False
-    assert r3.evening_tasks.skipped_reason == "already_claimed_today"
+    c3 = await _run_modular_stage6(
+        bundle=bundle,
+        safety=safety,
+        sink=sink,
+        account_id=acc_id,
+        desired_config=desired_config,
+    )
+    w3 = c3.get_module_output("welfare.daily")
+    assert w3.evening_tasks.claimed is False
+    assert w3.evening_tasks.skipped_reason == "already_claimed_today"
 
-    # Round 4 跨日重置 @ 2025-12-14 02:30（推进 5.5 小时，跨过 Asia/Shanghai 00:00 且超过 6h 冷却上限）
+    # Round 4 跨日重置 @ 2025-12-14 02:30（推进 6.5 小时，跨过 Asia/Shanghai 00:00 且超过 6h 冷却上限）
     bundle.clock.advance(6.5 * 3600.0)
     trial_sweeps_seen["heroExp"] = 0
-    r4 = await pipeline.run_stage6(desired_config=desired_config)
-    assert r4.day_key == "2025-12-14"
-    assert r4.idle_chest.claimed is True
-    assert r4.facility_bubbles.claimed is True
-    assert r4.trials.total_sweeps_done == 1  # 新自然日试炼台账自动重置
-    assert r4.evening_tasks.claimed is False
-    assert r4.evening_tasks.skipped_reason == "before_evening_window"
+    c4 = await _run_modular_stage6(
+        bundle=bundle,
+        safety=safety,
+        sink=sink,
+        account_id=acc_id,
+        desired_config=desired_config,
+    )
+    w4 = c4.get_module_output("welfare.daily")
+    t4 = c4.get_module_output("battle.trial")
+    assert c4.day_key == "2025-12-14"
+    assert w4.idle_chest.claimed is True
+    assert c4.facility_bubbles is not None and c4.facility_bubbles.claimed is True
+    assert t4.total_sweeps_done == 1  # 新自然日试炼台账自动重置
+    assert w4.evening_tasks.claimed is False
+    assert w4.evening_tasks.skipped_reason == "before_evening_window"
 
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
@@ -324,7 +416,6 @@ async def test_stage6_redeem_codes_covers_all_four_states_global_expire_breaker_
     tmp_path: Path,
 ) -> None:
     """兑换码核销覆盖 redeemed / skipped_claimed / skipped_expired(全局真实域熔断) / failed(下轮重试)，且零污染 mock 域。"""
-    from backend.engine.stage3_6_pipeline import Stage3To6Pipeline
 
     store, sink, real1, real2, mock1 = _create_accounts_and_sink(tmp_path)
     # 激活 real1 的当前 epoch 以通过 EngineSink.report_redeem_result 的 epoch 校验
@@ -392,18 +483,17 @@ async def test_stage6_redeem_codes_covers_all_four_states_global_expire_breaker_
             "redeemCode": True,
         },
     }
-    projection = project_scheduling_config(desired_config)
     safety = SafetyRuntime(ports=bundle.ports, account_id=real1, epoch=epoch, sink=sink)
-    pipeline = Stage3To6Pipeline(
-        ports=bundle.ports,
+
+    # 第 1 轮核销：覆盖全部四态结果
+    c1 = await _run_modular_stage6(
+        bundle=bundle,
         safety=safety,
         sink=sink,
         account_id=real1,
-        projection=projection,
+        desired_config=desired_config,
     )
-
-    # 第 1 轮核销：覆盖全部四态结果
-    r1 = await pipeline.run_stage6(desired_config=desired_config)
+    r1 = c1.get_module_output("welfare.daily")
     assert r1.redeem_codes.enabled is True
     assert r1.redeem_codes.attempted_count == 4
     by_code_r1 = {a.code: a for a in r1.redeem_codes.attempts}
@@ -426,7 +516,14 @@ async def test_stage6_redeem_codes_covers_all_four_states_global_expire_breaker_
     assert exp_ledgers[(mock1, "mock")] == "pending"
 
     # 第 2 轮：自动重试上次 failed 的 CODE_FLAKY 并成功转为 redeemed（其余 3 条均不再重复尝试）
-    r2 = await pipeline.run_stage6(desired_config=desired_config)
+    c2 = await _run_modular_stage6(
+        bundle=bundle,
+        safety=safety,
+        sink=sink,
+        account_id=real1,
+        desired_config=desired_config,
+    )
+    r2 = c2.get_module_output("welfare.daily")
     assert r2.redeem_codes.attempted_count == 1
     assert r2.redeem_codes.attempts[0].code == "CODE_FLAKY"
     assert r2.redeem_codes.attempts[0].status == "redeemed"

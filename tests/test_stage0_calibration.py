@@ -64,7 +64,8 @@ async def test_stage0_calibrates_fixed_reduction_once_per_shanghai_day_and_recal
     tmp_path: Path,
 ) -> None:
     """阶段 0 首轮采集指挥中心委任与藏品固定减时并落盘台账；同日二轮零重测复用；跨 Asia/Shanghai 00:00 后自动重新校准。"""
-    from backend.engine.stage0_2_pipeline import Stage0To2Pipeline
+    from backend.engine.core import CycleOrchestrator, ModuleRegistry
+    from backend.engine.modules.island.basic import IslandBasicModule
 
     db, sink, account_id = _create_account_and_sink(tmp_path)
     tpl_store = VisionTemplateStore()
@@ -169,8 +170,10 @@ async def test_stage0_calibrates_fixed_reduction_once_per_shanghai_day_and_recal
         epoch="ep-stage0-1",
         sink=sink,
     )
-    projection = project_scheduling_config({})
-    pipeline = Stage0To2Pipeline(
+    registry = ModuleRegistry([IslandBasicModule()])
+    projection = project_scheduling_config({}, module_registry=registry)
+    orch = CycleOrchestrator(
+        registry=registry,
         ports=bundle.ports,
         safety=safety,
         sink=sink,
@@ -179,7 +182,10 @@ async def test_stage0_calibrates_fixed_reduction_once_per_shanghai_day_and_recal
     )
 
     # --- Day 1 Round 1: must sample Command Center + Collection and persist ---
-    res1 = await pipeline.run_stage0()
+    out1 = await orch.run_guarded_cycle(desired_config={})
+    assert out1.status == "completed"
+    res1 = out1.result.get_module_output("island.basic")
+    assert res1 is not None
     assert res1.hud_gate_passed is True
     assert res1.window_raised is True
     assert res1.top_bar.level == 23
@@ -208,7 +214,10 @@ async def test_stage0_calibrates_fixed_reduction_once_per_shanghai_day_and_recal
 
     # --- Day 1 Round 2 (23:58, same Shanghai day): MUST reuse ledger with ZERO calibration clicks ---
     bundle.clock.advance(180.0)
-    res2 = await pipeline.run_stage0()
+    out2 = await orch.run_guarded_cycle(desired_config={})
+    assert out2.status == "completed"
+    res2 = out2.result.get_module_output("island.basic")
+    assert res2 is not None
     assert res2.hud_gate_passed is True
     assert res2.calibration.day_key == "2025-12-13"
     assert res2.calibration.from_cache is True
@@ -218,7 +227,10 @@ async def test_stage0_calibrates_fixed_reduction_once_per_shanghai_day_and_recal
 
     # --- Day 2 Round 3 (00:02 Asia/Shanghai): MUST recalibrate for new day_key ---
     bundle.clock.advance(240.0)
-    res3 = await pipeline.run_stage0()
+    out3 = await orch.run_guarded_cycle(desired_config={})
+    assert out3.status == "completed"
+    res3 = out3.result.get_module_output("island.basic")
+    assert res3 is not None
     assert res3.hud_gate_passed is True
     assert res3.top_bar.level == 24
     assert res3.calibration.day_key == "2025-12-14"

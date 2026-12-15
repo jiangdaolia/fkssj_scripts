@@ -1,0 +1,1747 @@
+"""基地经济闭环上游五大校准与产供模块（Ticket #50）公共接缝测试。
+
+按垂直切片验证：
+1. `island.basic`：顶栏只读观测、Asia/Shanghai 每日一次固定减时校准与「登录与连接」五子态卡片投影；
+2. `island.building`：海湾资源收集器气泡收取、训练营/冶炼厂 5h±20% 冷却经验气泡与「建筑」卡片投影；
+3. `island.farm`：一趟农田收割建账、二趟 demand/custom/automatic 三模式贝塞尔补种、冷启动未知云朵保守按 0 计与「农田」卡片投影；
+4. `island.factory`：一趟 < / > 动态闭环收货建账、二趟满槽短路、秒产刚性连搓 + 单轮 <=10 空闲秒产节流 + <=5s 自校准 + 挂起缺口留槽防抢料 + 海水/选种/兵工特化排产与「工厂」卡片（零伪造倒计时）；
+5. `island.gather`：7 行 <80%/缺口触发拾荒/钓鱼/潜水自动补采、氧气耗尽退出、返基地 HUD 门禁熔断穿透与「资源」卡片（聚合收集器及外海漂浮物）；
+6. 五大模块在 `CycleOrchestrator` + `RealExecutionEngine` 下 4 检查点联动回放与 9 类付费硬黑名单零命中审计。
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import numpy as np
+import pytest
+
+from backend.engine.core import (
+    CardAssembler,
+    CycleContext,
+    CycleOrchestrator,
+    ModuleRegistry,
+    StageSlot,
+)
+from backend.engine.protocol import EngineSink
+from backend.engine.safety_runtime import DegradedBuildingRecord, SafetyRuntime
+from backend.engine.scheduling_projector import project_scheduling_config
+from backend.store.database import StateStore
+from backend.vision.calibration import REF_WIN_H, REF_WIN_W
+from backend.vision.ports import OcrLine
+from backend.vision.templates import VisionTemplateStore
+from backend.vision.testing import build_offline_platform_ports
+
+SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+
+
+def _paste_anchor(frame: np.ndarray, store: VisionTemplateStore, anchor_name: str) -> None:
+    anchor = store.get_ui_anchor(anchor_name)
+    th, tw = anchor.image_bgr.shape[:2]
+    cx, cy = anchor.roi.center
+    x1 = cx - tw // 2
+    y1 = cy - th // 2
+    frame[y1 : y1 + th, x1 : x1 + tw] = anchor.image_bgr
+
+
+def _make_clean_hud_frame(store: VisionTemplateStore) -> np.ndarray:
+    frame = np.full((REF_WIN_H, REF_WIN_W, 3), (35, 22, 12), dtype=np.uint8)
+    for name in store.clean_hud_anchor_names:
+        _paste_anchor(frame, store, name)
+    return frame
+
+
+def _make_panel_frame(store: VisionTemplateStore, color: tuple[int, int, int]) -> np.ndarray:
+    frame = np.full((REF_WIN_H, REF_WIN_W, 3), color, dtype=np.uint8)
+    _paste_anchor(frame, store, "red_back_btn")
+    return frame
+
+
+def _create_account_and_sink(
+    tmp_path: Path, *, db_name: str = "island_supply.db"
+) -> tuple[StateStore, EngineSink, int]:
+    store = StateStore(tmp_path / db_name)
+    acc = store.create_account(
+        nickname="上游产供测试号",
+        channel="wechat",
+        server_name="1区",
+        server_no="1",
+        account_code="real-supply-50",
+        sort_order=1,
+        engine_binding={"engineType": "wechat_vision", "windowTitle": "疯狂水世界"},
+        default_desired_config={},
+        default_card_prefs={},
+    )
+    return store, EngineSink(store), int(acc["id"])
+
+
+@pytest.mark.asyncio
+async def test_island_basic_top_bar_daily_calibration_and_five_substate_card_projection(
+    tmp_path: Path,
+) -> None:
+    """Slice 1: island.basic 独立完成顶栏读取、Asia/Shanghai 每日一次固定减时校准与「登录与连接」五活跃子态卡片投影。"""
+    from backend.engine.modules.island.basic import (
+        IslandBasicModule,
+        next_hosting_window_open_ms,
+    )
+
+    db, sink, account_id = _create_account_and_sink(tmp_path, db_name="slice1_basic.db")
+    tpl_store = VisionTemplateStore()
+
+    clean_day1 = _make_clean_hud_frame(tpl_store)
+    cmd_appoint = _make_panel_frame(tpl_store, (60, 75, 110))
+    coll_info = _make_panel_frame(tpl_store, (75, 65, 115))
+    clean_day1_round2 = _make_clean_hud_frame(tpl_store)
+
+    clean_day2 = _make_clean_hud_frame(tpl_store)
+    cmd_appoint_day2 = _make_panel_frame(tpl_store, (62, 77, 112))
+    coll_info_day2 = _make_panel_frame(tpl_store, (77, 67, 117))
+
+    day1_ms = int(datetime(2025, 12, 13, 23, 55, 0, tzinfo=SHANGHAI_TZ).timestamp() * 1000)
+    bundle = build_offline_platform_ports(
+        frames=[
+            ("d1_hud", clean_day1),
+            ("d1_cmd", cmd_appoint),
+            ("d1_coll", coll_info),
+            ("d1_r2_hud", clean_day1_round2),
+            ("d2_hud", clean_day2),
+            ("d2_cmd", cmd_appoint_day2),
+            ("d2_coll", coll_info_day2),
+        ],
+        template_store=tpl_store,
+        jitter_scale=0.0,
+        start_wall_ms=day1_ms,
+    )
+
+    bundle.ocr.register(
+        "d1_hud",
+        "top_bar",
+        [
+            OcrLine("23级", 0.99),
+            OcrLine("战力 185.2万", 0.98),
+            OcrLine("钻石 16796", 0.99),
+            OcrLine("金币 420.5万", 0.99),
+        ],
+    )
+    bundle.ocr.register(
+        "d1_cmd",
+        "command_center_appoint",
+        [OcrLine("生产时间减少 12分钟", 0.98), OcrLine("生产速度 +20%", 0.97)],
+    )
+    bundle.ocr.register(
+        "d1_coll",
+        "collection_bonus_info",
+        [OcrLine("全工厂生产时间减少 10分钟", 0.99)],
+    )
+    bundle.ocr.register(
+        "d1_r2_hud",
+        "top_bar",
+        [
+            OcrLine("23级", 0.99),
+            OcrLine("战力 185.2万", 0.98),
+            OcrLine("钻石 16796", 0.99),
+            OcrLine("金币 421.0万", 0.99),
+        ],
+    )
+    bundle.ocr.register(
+        "d2_hud",
+        "top_bar",
+        [
+            OcrLine("24级", 0.99),
+            OcrLine("战力 192.0万", 0.98),
+            OcrLine("钻石 16896", 0.99),
+            OcrLine("金币 510.0万", 0.99),
+        ],
+    )
+    bundle.ocr.register(
+        "d2_cmd",
+        "command_center_appoint",
+        [OcrLine("生产时间减少 12分钟", 0.98)],
+    )
+    bundle.ocr.register(
+        "d2_coll",
+        "collection_bonus_info",
+        [OcrLine("全工厂生产时间减少 18分钟", 0.99)],
+    )
+
+    registry = ModuleRegistry([IslandBasicModule()])
+    cfg: dict[str, Any] = {"basic": {"hostingTime": "08:00-23:59"}}
+    projection = project_scheduling_config(cfg, module_registry=registry)
+    safety = SafetyRuntime(
+        ports=bundle.ports,
+        account_id=account_id,
+        epoch="ep-mod-basic-1",
+        sink=sink,
+    )
+    assembler = CardAssembler(registry)
+
+    def _make_orch(completed_cycles: int = 0) -> CycleOrchestrator:
+        return CycleOrchestrator(
+            registry=registry,
+            ports=bundle.ports,
+            safety=safety,
+            sink=sink,
+            account_id=account_id,
+            projection=projection,
+            config_revision=2,
+            projection_version=1,
+            window_title="WeChat.app · 疯狂水世界",
+            completed_cycles=completed_cycles,
+        )
+
+    # --- Day 1 Round 1: 采样指挥中心委任与藏品固定减时并落盘 ---
+    out1 = await _make_orch(completed_cycles=0).run_guarded_cycle(desired_config=cfg)
+    assert out1.status == "completed"
+    ctx1: CycleContext = out1.result
+    assert ctx1.top_bar is not None
+    assert ctx1.top_bar.level == 23
+    assert ctx1.top_bar.power_text == "185.2万"
+    assert ctx1.top_bar.diamond_text == "16796"
+    assert ctx1.top_bar.gold_text == "420.5万"
+    assert ctx1.calibration is not None
+    assert ctx1.calibration.day_key == "2025-12-13"
+    assert ctx1.calibration.from_cache is False
+    assert ctx1.calibration.command_center_secs == 720
+    assert ctx1.calibration.collection_secs == 600
+    assert ctx1.calibration.total_fixed_reduction_secs == 1320
+    assert {"淡水", "布匹", "粗铁"} <= ctx1.predicted_instant_items
+    assert "酒精" not in ctx1.predicted_instant_items
+
+    ev0_r1 = assembler.build_stage_event(StageSlot.CALIBRATION, ctx1)
+    assert ev0_r1 is not None
+    assert ev0_r1["module"] == "登录与连接"
+    assert "-1320s" in ev0_r1["title"]
+
+    ledger_d1 = db.get_real_engine_daily_ledger(account_id, day_key="2025-12-13")
+    assert ledger_d1["fixedReductionCalibrated"] is True
+    assert ledger_d1["fixedReductionSecs"] == 1320
+
+    clicks_after_r1 = len(bundle.raw_input.clicks)
+    assert clicks_after_r1 == 7
+
+    # --- Day 1 Round 2 (23:58 同日): 直接复用台账，零校准点击，不重复发射校准事件 ---
+    bundle.clock.advance(180.0)
+    out2 = await _make_orch(completed_cycles=1).run_guarded_cycle(desired_config=cfg)
+    assert out2.status == "completed"
+    ctx2: CycleContext = out2.result
+    assert ctx2.calibration is not None
+    assert ctx2.calibration.day_key == "2025-12-13"
+    assert ctx2.calibration.from_cache is True
+    assert ctx2.calibration.total_fixed_reduction_secs == 1320
+    assert len(bundle.raw_input.clicks) == clicks_after_r1
+    assert assembler.build_stage_event(StageSlot.CALIBRATION, ctx2) is None
+
+    # --- Day 2 Round 3 (00:02 Asia/Shanghai 跨日): 自动重测并刷新 1800s 档案 ---
+    bundle.clock.advance(240.0)
+    out3 = await _make_orch(completed_cycles=2).run_guarded_cycle(desired_config=cfg)
+    assert out3.status == "completed"
+    ctx3: CycleContext = out3.result
+    assert ctx3.top_bar is not None and ctx3.top_bar.level == 24
+    assert ctx3.calibration is not None
+    assert ctx3.calibration.day_key == "2025-12-14"
+    assert ctx3.calibration.from_cache is False
+    assert ctx3.calibration.total_fixed_reduction_secs == 1800
+    assert "黏土" in ctx3.predicted_instant_items
+    assert len(bundle.raw_input.clicks) > clicks_after_r1
+
+    # --- 验证「登录与连接」卡片覆盖五活跃子态、唤醒窗口、局部降级摘要与 role_card 投影 ---
+    safety.degradation.mark_degraded(
+        DegradedBuildingRecord(
+            building_name="金属厂",
+            module_card="工厂",
+            reason="位移降级",
+            stage="stage1",
+            recorded_at_ms=ctx3.now_ms(),
+        )
+    )
+    safety.degradation.mark_module_degraded(
+        "activity.seaKing",
+        module_card="海商王",
+        reason="面板 OCR 超时",
+        stage="stage6",
+        recorded_at_ms=ctx3.now_ms(),
+    )
+
+    expected_status_labels = {
+        "running": "巡检运行中",
+        "cooling": "轮间冷却中",
+        "yielding": "人工退让中",
+        "paused": "手动暂停中",
+        "resting": "托管休息中",
+    }
+    ctx3.last_cooldown_tier = "busy"
+    ctx3.next_wake_min_at = ctx3.now_ms() + 240_000
+    ctx3.next_wake_max_at = ctx3.now_ms() + 480_000
+
+    for substate, expected_label in expected_status_labels.items():
+        ctx3.run_status = substate
+        cards = assembler.assemble_cards(ctx3)
+        assert set(cards.keys()) == {"登录与连接"}
+        card = cards["登录与连接"]
+        layout = card["layout"]
+        assert "metrics" not in layout
+        assert layout["headerStats"][0]["value"] == expected_label
+        kv_by_label = {item["label"]: item["value"] for item in layout["kvList"]}
+        assert "金属厂" in kv_by_label["本会话局部降级建筑"]
+        assert "activity.seaKing" in kv_by_label["本会话局部降级建筑"]
+        assert "1800s" in kv_by_label["当日固定减时档案"]
+        if substate in ("cooling", "resting"):
+            assert "忙碌追赶" in kv_by_label["预计下轮唤醒窗口"]
+        elif substate == "paused":
+            assert "手动暂停" in kv_by_label["预计下轮唤醒窗口"]
+        elif substate == "yielding":
+            assert "空闲自动恢复" in kv_by_label["预计下轮唤醒窗口"]
+
+    role_card = assembler.build_role_card(ctx3, account_row={"serverName": "S10"})
+    assert role_card["level"] == 24
+    assert role_card["powerText"] == "192.0万"
+    assert role_card["diamondText"] == "16896"
+    assert role_card["goldText"] == "510.0万"
+    assert role_card["season"] == "S10"
+    assert role_card["seasonRemainingText"] == "仅同步已实现模块"
+
+    t_2300 = int(datetime(2026, 12, 13, 23, 0, 0, tzinfo=SHANGHAI_TZ).timestamp() * 1000)
+    t_next_0800 = int(datetime(2026, 12, 14, 8, 0, 0, tzinfo=SHANGHAI_TZ).timestamp() * 1000)
+    assert next_hosting_window_open_ms("08:00-22:00", t_2300) == t_next_0800
+
+    bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
+
+
+@pytest.mark.asyncio
+async def test_island_building_collector_and_facility_bubbles_5h_cooldown_and_degradation_card(
+    tmp_path: Path,
+) -> None:
+    """Slice 2: island.building 独立完成海湾资源收集器收取、训练营/冶炼厂 5h±20% 冷却气泡与「建筑」卡片及位移降级告警投影。"""
+    from backend.engine.modules.island.building import IslandBuildingModule
+
+    db, sink, account_id = _create_account_and_sink(tmp_path, db_name="slice2_building.db")
+    tpl_store = VisionTemplateStore()
+    hud_frame = _make_clean_hud_frame(tpl_store)
+
+    t0_ms = int(datetime(2025, 12, 13, 15, 0, 0, tzinfo=SHANGHAI_TZ).timestamp() * 1000)
+    bundle = build_offline_platform_ports(
+        frames=[("hud", hud_frame)],
+        template_store=tpl_store,
+        jitter_scale=0.0,
+        start_wall_ms=t0_ms,
+        repeat_last=True,
+    )
+
+    collector_available = {"yes": True}
+
+    def _ocr_resolver(_roi_bgr: Any, _frame_id: str, roi_name: str, _roi_bbox: Any) -> list[OcrLine]:
+        if roi_name == "resource_collector_bubble":
+            return [OcrLine("可领取", 0.99)] if collector_available["yes"] else []
+        if roi_name == "training_smelter_bubble":
+            return [OcrLine("可领取 英雄经验", 0.99)]
+        return []
+
+    bundle.ocr._resolver = _ocr_resolver
+
+    cfg: dict[str, Any] = {
+        "island": {"building": {"enabled": True, "collect": True}},
+    }
+    registry = ModuleRegistry([IslandBuildingModule()])
+    projection = project_scheduling_config(cfg, module_registry=registry)
+    safety = SafetyRuntime(
+        ports=bundle.ports,
+        account_id=account_id,
+        epoch="ep-mod-building-1",
+        sink=sink,
+    )
+    assembler = CardAssembler(registry)
+
+    def _make_orch() -> CycleOrchestrator:
+        return CycleOrchestrator(
+            registry=registry,
+            ports=bundle.ports,
+            safety=safety,
+            sink=sink,
+            account_id=account_id,
+            projection=projection,
+        )
+
+    # --- Round 1: 阶段 1 收取资源收集器 + 阶段 6 收取训练营/冶炼厂气泡并写入 5h±20% 冷却 ---
+    cp2_cards_r1: dict[str, dict[str, Any]] = {}
+
+    def _on_cp2(ctx_cp2: CycleContext) -> None:
+        cp2_cards_r1.update(assembler.assemble_cards(ctx_cp2))
+
+    out1 = await _make_orch().run_guarded_cycle(
+        desired_config=cfg,
+        on_stage1_completed=_on_cp2,
+    )
+    assert out1.status == "completed"
+    ctx1: CycleContext = out1.result
+    assert ctx1.collector is not None
+    assert ctx1.collector.attempted is True
+    assert ctx1.collector.claimed is True
+
+    # 检查点 2（阶段 1 刚完成）：收集器已收取，阶段 6 气泡尚处于「待巡检」
+    assert cp2_cards_r1["建筑"]["layout"]["headerStats"][0]["value"] == "已收取"
+    assert cp2_cards_r1["建筑"]["layout"]["headerStats"][1]["value"] == "待巡检"
+
+    rt1 = db.get_real_engine_runtime_state(account_id)
+    bubble_delta = rt1["trainingBubbleNextDueAt"] - rt1["trainingBubbleLastClaimedAt"]
+    assert 4 * 3600 * 1000 <= bubble_delta <= 6 * 3600 * 1000
+
+    ev1 = assembler.build_stage_event(StageSlot.OBSERVATION, ctx1)
+    assert ev1 is not None and ev1["module"] == "建筑"
+    assert "海湾资源收集器已收取" in ev1["desc"]
+
+    ev6 = assembler.build_stage_event(StageSlot.PERIPHERAL, ctx1)
+    assert ev6 is not None and ev6["module"] == "建筑"
+    assert "收取训练营/冶炼厂气泡" in ev6["desc"]
+
+    cards_r1 = assembler.assemble_cards(ctx1)
+    bldg_card_r1 = cards_r1["建筑"]
+    assert "metrics" not in bldg_card_r1["layout"]
+    assert bldg_card_r1["layout"]["headerStats"][0]["value"] == "已收取"
+    assert bldg_card_r1["layout"]["headerStats"][1]["value"] == "已收取"
+
+    # --- Round 2 (30 分钟后，仍在 5h 冷却内)：收集器无气泡、经验气泡因冷却跳过，且合并其他建筑降级告警 ---
+    collector_available["yes"] = False
+    bundle.clock.advance(1800.0)
+    safety.degradation.mark_degraded(
+        DegradedBuildingRecord(
+            building_name="玩具厂",
+            module_card="工厂",
+            reason="标题未识别",
+            stage="stage1",
+            recorded_at_ms=bundle.ports.clock.now_ms(),
+        )
+    )
+    clicks_before_r2 = len(bundle.raw_input.clicks)
+
+    out2 = await _make_orch().run_guarded_cycle(desired_config=cfg)
+    assert out2.status == "completed"
+    ctx2: CycleContext = out2.result
+    assert ctx2.collector is not None and ctx2.collector.claimed is False
+    assert assembler.build_stage_event(StageSlot.OBSERVATION, ctx2) is None
+    assert assembler.build_stage_event(StageSlot.PERIPHERAL, ctx2) is None
+
+    # 仅执行了阶段 1 视口复位 2 次点击，零收集器点击、零训练营气泡点击
+    r2_labels = [c.label for c in bundle.raw_input.clicks[clicks_before_r2:]]
+    assert "stage1:claim_resource_collector" not in r2_labels
+    assert "stage6:facility_bubbles:claim" not in r2_labels
+
+    cards_r2 = assembler.assemble_cards(ctx2)
+    bldg_card_r2 = cards_r2["建筑"]
+    assert bldg_card_r2["layout"]["headerStats"][0]["value"] == "无可收气泡"
+    assert "cooldown_active" in bldg_card_r2["layout"]["headerStats"][1]["value"]
+    assert bldg_card_r2["layout"]["headerStats"][2]["value"] == 1
+    assert bldg_card_r2["layout"]["alert"]["type"] == "warning"
+    assert "玩具厂" in bldg_card_r2["layout"]["alert"]["message"]
+
+    bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("plant_mode", ["demand", "custom", "automatic"])
+async def test_island_farm_harvest_three_replant_modes_cold_start_plot_ledger_and_card_tables(
+    tmp_path: Path,
+    plant_mode: str,
+) -> None:
+    """Slice 3: island.farm 独立完成一趟收割盘点（单块 5 份、冷启动未知云朵保守按 0 计）、二趟三模式补种落盘及「农田」卡片投影。"""
+    from backend.engine.core import BaseGameplayModule, ModuleDescriptor, StageModuleOutcome
+    from backend.engine.modules.island.farm import IslandFarmModule
+
+    store, sink, account_id = _create_account_and_sink(
+        tmp_path, db_name=f"slice3_farm_{plant_mode}.db"
+    )
+    tpl_store = VisionTemplateStore()
+    hud_frame = _make_clean_hud_frame(tpl_store)
+    farm_panel = _make_panel_frame(tpl_store, (55, 95, 65))
+
+    # 预置地块台账：0 号小麦（将被收割释放）、1 号土豆（单块 5 份）、2 号冷启动未知云朵（crop="" 保守按 0 计）
+    await sink.upsert_farm_plots(
+        account_id,
+        {
+            0: {"plotIndex": 0, "crop": "小麦", "plantedAt": 1_765_590_000_000},
+            1: {"plotIndex": 1, "crop": "土豆", "plantedAt": 1_765_598_000_000},
+            2: {"plotIndex": 2, "crop": "", "plantedAt": 1_765_599_000_000},
+        },
+        now_ms=1_765_599_000_000,
+    )
+
+    bundle = build_offline_platform_ports(
+        frames=[
+            ("hud", hud_frame),
+            ("farm_s1", farm_panel),
+            ("farm_s4", farm_panel),
+        ],
+        template_store=tpl_store,
+        jitter_scale=0.0,
+        start_wall_ms=1_765_600_000_000,
+        repeat_last=True,
+    )
+    bundle.ocr.register("farm_s1", "farm_header", [OcrLine("农田 空地:2 成熟:1", 0.99)])
+    bundle.ocr.register(
+        "farm_s1",
+        "farm_stock",
+        [OcrLine("小麦: 10", 0.99), OcrLine("玉米: 0", 0.99), OcrLine("土豆: 20", 0.99)],
+    )
+    bundle.ocr.register(
+        "farm_s1",
+        "farm_seed_stock",
+        [
+            OcrLine("小麦种子: 5", 0.99),
+            OcrLine("玉米种子: 4", 0.99),
+            OcrLine("土豆种子: 3", 0.99),
+        ],
+    )
+
+    class _StubTradeDemandModule(BaseGameplayModule):
+        """仅在 demand 模式下通过黑板提交玉米毛需求，驱动四层 DAG 产出 farm_crop_gaps。"""
+
+        descriptor = ModuleDescriptor(
+            module_id="island.cargo",
+            target_card="贸易港口",
+            stage_slots=(StageSlot.FULFILLMENT,),
+            demand_source="trade",
+            priority=10,
+        )
+
+        async def execute_stage(
+            self, stage: StageSlot, ctx: CycleContext
+        ) -> StageModuleOutcome | None:
+            if plant_mode == "demand":
+                ctx.submit_gross_demands("trade", {"玉米": 10})
+            return None
+
+    modules_list: list[Any] = [IslandFarmModule()]
+    if plant_mode == "demand":
+        modules_list.append(_StubTradeDemandModule())
+    registry = ModuleRegistry(modules_list)
+
+    cfg: dict[str, Any] = {
+        "island": {
+            "cargo": plant_mode == "demand",
+            "factory": {
+                "enabled": True,
+                "produce": True,
+                "demandProduce": True,
+                "demandPriority": ["trade"],
+            },
+            "farm": {
+                "enabled": True,
+                "harvest": True,
+                "plantingEnabled": True,
+                "plantMode": plant_mode,
+                "seedFactory": True,
+                "demandPriority": ["trade"],
+                "cropSettings": [
+                    {"itemId": "小麦", "priority": 1, "stock": 10},
+                    {"itemId": "玉米", "priority": 2, "stock": 15},
+                    {"itemId": "土豆", "priority": 3, "stock": 0},
+                ],
+            },
+        }
+    }
+    projection = project_scheduling_config(cfg, module_registry=registry)
+    safety = SafetyRuntime(
+        ports=bundle.ports,
+        account_id=account_id,
+        epoch=f"ep-mod-farm-{plant_mode}",
+        sink=sink,
+    )
+    assembler = CardAssembler(registry)
+    orch = CycleOrchestrator(
+        registry=registry,
+        ports=bundle.ports,
+        safety=safety,
+        sink=sink,
+        account_id=account_id,
+        projection=projection,
+    )
+
+    cp2_in_progress: dict[str, int] = {}
+
+    def _on_cp2(c: CycleContext) -> None:
+        cp2_in_progress.update(c.in_progress)
+
+    outcome = await orch.run_guarded_cycle(desired_config=cfg, on_stage1_completed=_on_cp2)
+    assert outcome.status == "completed"
+    ctx: CycleContext = outcome.result
+
+    # 验证单块 5 份且冷启动未知云朵（2 号空 crop）保守按 0 计：仅 0 号小麦(5) + 1 号土豆(5) 计入阶段 1 在田产额
+    assert cp2_in_progress == {"小麦": 5, "土豆": 5}
+    assert ctx.farm_harvest is not None
+    assert ctx.farm_harvest.harvested_plots == 1
+    assert ctx.farm_harvest.empty_plots == 2
+
+    # 验证三模式补种（空地 2 + 收割释放 1 = 3 块可种）
+    assert ctx.farm_replant is not None
+    assert ctx.farm_replant.available_empty_plots == 3
+    if plant_mode == "demand":
+        # 贸易缺 10 玉米 -> 10 / 5 = 2 块地
+        assert ctx.farm_replant.planted_by_crop == {"玉米": 2}
+    elif plant_mode == "custom":
+        # 小麦已有 10 == stock 10；玉米 stock 15 缺 15 -> 3 块全种玉米
+        assert ctx.farm_replant.planted_by_crop == {"玉米": 3}
+    else:
+        # automatic 按现货+在田最低优先补种，绝不点 VIP 自动种植按钮
+        assert sum(ctx.farm_replant.planted_by_crop.values()) == 3
+        assert ctx.farm_replant.planted_by_crop.get("玉米", 0) >= 1
+
+    assert any(a.kind == "mouse_down" for a in bundle.raw_input.actions)
+    assert any(a.kind == "mouse_move" for a in bundle.raw_input.actions)
+    assert any(a.kind == "mouse_up" for a in bundle.raw_input.actions)
+    assert bundle.raw_input.is_mouse_pressed is False
+
+    persisted_plots = store.get_real_engine_runtime_state(account_id)["farmPlots"]
+    assert "1" in persisted_plots and persisted_plots["1"]["crop"] == "土豆"
+    # 0 号最旧地块被收割后已释放并被新种玉米复用
+    assert "0" in persisted_plots and persisted_plots["0"]["crop"] == "玉米"
+
+    cards = assembler.assemble_cards(ctx)
+    farm_card = cards["农田"]
+    assert "metrics" not in farm_card["layout"]
+    tables = farm_card["layout"]["tables"]
+    assert len(tables) == 1 and tables[0]["id"] == "farm_planted_plots"
+    statuses_in_table = {row["status"] for row in tables[0]["rows"]}
+    assert "本轮新种" in statuses_in_table
+    assert "台账生长中" in statuses_in_table
+
+    ev1 = assembler.build_stage_event(StageSlot.OBSERVATION, ctx)
+    assert ev1 is not None and ev1["module"] == "农田" and "农田收割 1 块" in ev1["desc"]
+    ev4 = assembler.build_stage_event(StageSlot.PRODUCTION, ctx)
+    assert ev4 is not None and ev4["module"] == "农田" and "农田补种" in ev4["desc"]
+
+    bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
+
+
+@pytest.mark.asyncio
+async def test_island_factory_pass1_dynamic_ring_degradation_and_full_slot_short_circuit(
+    tmp_path: Path,
+) -> None:
+    """Slice 4a: island.factory 一趟 15 厂动态 < / > 闭环、单厂位移局部降级不中断，以及满 6/6 槽且无秒产缺口时二趟零点击短路。"""
+    from backend.engine.modules.island.factory import IslandFactoryModule
+
+    _, sink, account_id = _create_account_and_sink(tmp_path, db_name="slice4a_factory_sc.db")
+    tpl_store = VisionTemplateStore()
+    hud_frame = _make_clean_hud_frame(tpl_store)
+    fac_panel = _make_panel_frame(tpl_store, (64, 72, 92))
+
+    # 15 座已解锁生产建筑（含饰品厂与军工厂->兵工厂归一）+ 1 个位移异常步骤 + 回到起点金属厂闭合
+    ring_titles = [
+        "金属厂 2级",
+        "??未知位移弹窗??",
+        "海产厨房 4级",
+        "服装作坊 3级",
+        "日用品厂 3级",
+        "选种厂 2级",
+        "海水提取厂 3级",
+        "农作物厨房 2级",
+        "切鱼厂 4级",
+        "家具作坊 2级",
+        "材料厂 4级",
+        "药品厂 1级",
+        "玩具厂 1级",
+        "建材厂 2级",
+        "饰品厂 1级",
+        "军工厂 1级",
+        "金属厂 2级",
+    ]
+    state = {"in_factory": False, "step": 0}
+
+    bundle = build_offline_platform_ports(
+        frames=[("hud", hud_frame)],
+        template_store=tpl_store,
+        jitter_scale=0.0,
+        repeat_last=True,
+    )
+    orig_capture = bundle.window.capture_frame
+
+    def _dyn_capture():
+        base = orig_capture()
+        if state["in_factory"]:
+            return type(base)(
+                frame_bgr=fac_panel,
+                timestamp_s=base.timestamp_s,
+                frame_id=f"fac_{state['step']}",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+        return base
+
+    bundle.window.capture_frame = _dyn_capture  # type: ignore[method-assign]
+    orig_click = bundle.raw_input.click
+
+    def _track_click(x: float, y: float, *, safe_radius_px: float | None = None, label: str = "") -> None:
+        orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
+        if "open_start_factory" in label:
+            state["in_factory"] = True
+        elif "close_factory_panel" in label:
+            state["in_factory"] = False
+        elif "factory_next_arrow" in label:
+            state["step"] += 1
+
+    bundle.raw_input.click = _track_click  # type: ignore[method-assign]
+
+    def _ocr_resolver(_roi_bgr: Any, _frame_id: str, roi_name: str, _roi_bbox: Any) -> list[OcrLine]:
+        idx = min(state["step"], len(ring_titles) - 1)
+        title = ring_titles[idx]
+        if roi_name == "factory_title":
+            return [OcrLine(title, 0.99)]
+        if roi_name == "factory_detail":
+            if "军工厂" in title:
+                return [OcrLine("耐火砖", 0.99), OcrLine("库存: 6/50", 0.99)]
+            return [OcrLine("粗铁", 0.99), OcrLine("库存: 10/50", 0.99)]
+        if roi_name == "factory_queue":
+            # 全部满 6 槽且无可领取成品 -> 满足阶段 4 二趟满槽短路条件
+            return [OcrLine("粗铁 x6", 0.99)]
+        return []
+
+    bundle.ocr._resolver = _ocr_resolver
+
+    cfg: dict[str, Any] = {
+        "island": {
+            "factory": {
+                "enabled": True,
+                "gain": True,
+                "produce": True,
+                "demandProduce": True,
+                "keepStock": 40,
+            }
+        }
+    }
+    registry = ModuleRegistry([IslandFactoryModule()])
+    projection = project_scheduling_config(cfg, module_registry=registry)
+    safety = SafetyRuntime(
+        ports=bundle.ports,
+        account_id=account_id,
+        epoch="ep-mod-fac-sc",
+        sink=sink,
+    )
+    assembler = CardAssembler(registry)
+    orch = CycleOrchestrator(
+        registry=registry,
+        ports=bundle.ports,
+        safety=safety,
+        sink=sink,
+        account_id=account_id,
+        projection=projection,
+    )
+
+    clicks_after_s1 = {"count": 0}
+
+    def _on_cp2(_ctx: CycleContext) -> None:
+        clicks_after_s1["count"] = len(bundle.raw_input.clicks)
+
+    outcome = await orch.run_guarded_cycle(desired_config=cfg, on_stage1_completed=_on_cp2)
+    assert outcome.status == "completed"
+    ctx: CycleContext = outcome.result
+
+    # 15 座生产建筑全部闭合遍历（军工厂归一为兵工厂），未知步骤局部降级不中断
+    assert len(ctx.visited_buildings) == 15
+    assert "饰品厂" in ctx.factories
+    assert "兵工厂" in ctx.factories
+    assert ctx.factories["兵工厂"].short_name == "军工厂"
+    assert safety.degradation.build_module_alert("工厂") is not None
+
+    # 阶段 4 满槽且无秒产缺口 -> 二趟直接短路，阶段 1 之后零新增点击！
+    assert ctx.pass2_short_circuited is True
+    assert len(bundle.raw_input.clicks) == clicks_after_s1["count"]
+
+    cards = assembler.assemble_cards(ctx)
+    fac_card = cards["工厂"]
+    assert "短路跳过" in fac_card["latest"]["title"]
+    assert fac_card["layout"]["alert"]["type"] == "warning"
+    for fac_item in fac_card["layout"]["overview"]["factories"]:
+        for slot in fac_item["slots"]:
+            assert slot["endsAt"] is None
+
+    bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
+
+
+@pytest.mark.asyncio
+async def test_island_factory_pass2_instant_gap_idle_throttle_10_slot_reserve_special_buildings_and_card(
+    tmp_path: Path,
+) -> None:
+    """Slice 4b: island.factory 二趟优先收货、秒产刚性连搓、单轮<=10件空闲秒产节流、<=5s自校准、挂起缺口留1槽防抢料、选种/兵工/海水双轨排产、详情卡双重准入与「工厂」卡片。"""
+    from backend.engine.core import BaseGameplayModule, ModuleDescriptor, StageModuleOutcome
+    from backend.engine.modules.island.factory import IslandFactoryModule
+
+    store, sink, account_id = _create_account_and_sink(tmp_path, db_name="slice4b_factory_p2.db")
+    tpl_store = VisionTemplateStore()
+    hud_frame = _make_clean_hud_frame(tpl_store)
+    fac_panel = _make_panel_frame(tpl_store, (64, 72, 92))
+
+    # 6 座代表性生产建筑闭环：材料厂 -> 金属厂 -> 海产厨房 -> 海水提取厂 -> 选种厂 -> 兵工厂 -> 材料厂
+    ring = [
+        "材料厂 3级",
+        "金属厂 1级",
+        "海产厨房 3级",
+        "海水提取厂 3级",
+        "选种厂 2级",
+        "兵工厂 2级",
+    ]
+    state = {
+        "in_factory": False,
+        "phase": "stage1",
+        "step": 0,
+        "selected_item": "",
+    }
+
+    bundle = build_offline_platform_ports(
+        frames=[("hud", hud_frame)],
+        template_store=tpl_store,
+        jitter_scale=0.0,
+        start_wall_ms=1_765_600_000_000,
+        repeat_last=True,
+    )
+    orig_capture = bundle.window.capture_frame
+
+    def _dyn_capture():
+        base = orig_capture()
+        if state["in_factory"]:
+            return type(base)(
+                frame_bgr=fac_panel,
+                timestamp_s=base.timestamp_s,
+                frame_id=f"{state['phase']}_fac_{state['step']}",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+        return base
+
+    bundle.window.capture_frame = _dyn_capture  # type: ignore[method-assign]
+    orig_click = bundle.raw_input.click
+
+    def _track_click(x: float, y: float, *, safe_radius_px: float | None = None, label: str = "") -> None:
+        orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
+        if "stage1:open_start_factory" in label:
+            state["in_factory"] = True
+            state["phase"] = "stage1"
+            state["step"] = 0
+        elif "stage4:open_start_factory" in label:
+            state["in_factory"] = True
+            state["phase"] = "stage4"
+            state["step"] = 0
+        elif "close_factory_panel" in label:
+            state["in_factory"] = False
+        elif "factory_next_arrow" in label:
+            state["step"] += 1
+        elif "stage4:select_recipe:" in label:
+            state["selected_item"] = label.rsplit(":", 1)[-1]
+
+    bundle.raw_input.click = _track_click  # type: ignore[method-assign]
+
+    def _ocr_resolver(_roi_bgr: Any, _frame_id: str, roi_name: str, _roi_bbox: Any) -> list[OcrLine]:
+        title = ring[state["step"] % len(ring)]
+        if roi_name == "factory_title":
+            return [OcrLine(title, 0.99)]
+        if roi_name == "factory_claimable":
+            # 材料厂在一趟和二趟均有待领成品；二趟秒产后也可瞬领
+            if "材料厂" in title or (state["phase"] == "stage4" and "金属厂" in title):
+                return [OcrLine("可领取", 0.99)]
+            return []
+        if roi_name == "factory_detail" and state["phase"] == "stage1":
+            if "材料厂" in title:
+                return [
+                    OcrLine("布匹: 0", 0.99),
+                    OcrLine("长绳: 50", 0.99),
+                    OcrLine("粗纸: 0", 0.99),
+                    OcrLine("预制板: 50", 0.99),
+                ]
+            if "金属厂" in title:
+                return [OcrLine("粗铁: 0", 0.99)]
+            if "海产厨房" in title:
+                return [OcrLine("海藻酒: 0", 0.99), OcrLine("烤鱼: 0", 0.99), OcrLine("海藻汁: 0", 0.99)]
+            if "海水提取厂" in title:
+                return [OcrLine("淡水: 8", 0.99)]
+            if "选种厂" in title:
+                return [OcrLine("小麦种子: 1", 0.99), OcrLine("玉米种子: 0", 0.99)]
+            if "兵工厂" in title:
+                return [OcrLine("耐火砖: 0", 0.99)]
+        if roi_name == "factory_queue" and state["phase"] == "stage1":
+            if "海产厨房" in title:
+                # 2 槽占用 -> 剩 4 个空槽
+                return [OcrLine("烤鱼 x2", 0.99)]
+            return []
+        if roi_name == "factory_recipe_detail" and state["phase"] == "stage4":
+            # 详情卡双重准入：粗纸故意返回原料不足 (木材 0/2)，验证绝不盲点生产按钮！
+            if state["selected_item"] == "粗纸":
+                return [OcrLine("库存: 0/50", 0.99), OcrLine("木材 0/2", 0.99)]
+            return []
+        if roi_name == "factory_slot1_countdown":
+            if state["phase"] == "stage4":
+                if "金属厂" in title:
+                    return [OcrLine("00:00:04", 0.99)]  # <= 5s 动态秒产自校准！
+                if "材料厂" in title:
+                    return [OcrLine("可领取", 0.99)]
+                return [OcrLine("00:35:00", 0.99)]
+            return []
+        return []
+
+    bundle.ocr._resolver = _ocr_resolver
+
+    class _StubSeedAndDemandModule(BaseGameplayModule):
+        """在阶段 2 注入充足基础原料、预判布匹为秒产，并提交贸易刚性需求：布匹×3、粗铁×2、海藻酒×2（缺酒精阻塞）。"""
+
+        descriptor = ModuleDescriptor(
+            module_id="island.cargo",
+            target_card="贸易港口",
+            stage_slots=(StageSlot.FULFILLMENT,),
+            demand_source="trade",
+            priority=10,
+        )
+
+        async def execute_stage(
+            self, stage: StageSlot, ctx: CycleContext
+        ) -> StageModuleOutcome | None:
+            ctx.predicted_instant_items.add("布匹")
+            raw_seed = {
+                "碎布": 500,
+                "塑料": 500,
+                "木材": 500,
+                "废金属": 500,
+                "玻璃": 100,
+                "鱼": 500,
+                "海藻": 25,  # 海藻酒 x2 需锁定 12 海藻，剩余 13 < 海藻汁所需 20 -> 防抢料！
+                "酒精": 0,   # 酒精为 0 -> 海藻酒 x2 刚性缺口被挂起阻塞！
+                "绿洲原种": 100_000,
+                "铁钉": 50,
+                "红砖": 50,
+                "水泥": 50,
+            }
+            for k, v in raw_seed.items():
+                ctx.stock[k] = v
+                ctx.free_inventory[k] = v
+            ctx.submit_gross_demands("trade", {"布匹": 3, "粗铁": 2, "海藻酒": 2})
+            return None
+
+    cfg: dict[str, Any] = {
+        "island": {
+            "cargo": True,
+            "factory": {
+                "enabled": True,
+                "gain": True,
+                "produce": True,
+                "demandProduce": True,
+                "demandPriority": ["trade"],
+                "keepStock": 40,
+                "disabledFactories": ["种子厂", "军工厂"],
+                "freshWaterStock": 4,
+                "seedRestock": True,
+                "seedStockMin": 2,
+                "seedStock": {"小麦种子": 3, "玉米种子": 0},
+                "arsenalStock": {
+                    "耐火砖": 2,
+                    "高温合金": 0,
+                    "炮弹": 0,
+                    "压电陶瓷": 0,
+                    "碳纤维": 0,
+                    "液态金属": 0,
+                },
+            },
+            "farm": {"enabled": False},
+        }
+    }
+    registry = ModuleRegistry([IslandFactoryModule(), _StubSeedAndDemandModule()])
+    projection = project_scheduling_config(cfg, module_registry=registry)
+    safety = SafetyRuntime(
+        ports=bundle.ports,
+        account_id=account_id,
+        epoch="ep-mod-fac-p2",
+        sink=sink,
+    )
+    assembler = CardAssembler(registry)
+    orch = CycleOrchestrator(
+        registry=registry,
+        ports=bundle.ports,
+        safety=safety,
+        sink=sink,
+        account_id=account_id,
+        projection=projection,
+    )
+
+    outcome = await orch.run_guarded_cycle(desired_config=cfg)
+    assert outcome.status == "completed"
+    ctx: CycleContext = outcome.result
+
+    assert ctx.pass2_short_circuited is False
+    # 1) 材料厂：顺手收货 + 刚性布匹 3 件 + 空闲秒产严格封顶 10 件（共 13 件），且粗纸因详情卡 OCR 缺料零点击生产！
+    mat_res = ctx.factory_pass2_buildings["材料厂"]
+    assert mat_res.claimed_freed_storage is True
+    assert mat_res.instant_mandatory_crafted == {"布匹": 3}
+    assert sum(mat_res.instant_idle_crafted.values()) == 10
+    assert ctx.stock["布匹"] == 13
+    produce_labels = [c.label for c in bundle.raw_input.clicks if "stage4:produce:" in c.label]
+    assert all("粗纸" not in lb for lb in produce_labels)
+
+    # 2) 金属厂：粗铁首槽 4s <= 5s 动态自校准落盘并原地搓齐刚性缺口 2 件
+    metal_res = ctx.factory_pass2_buildings["金属厂"]
+    assert "粗铁" in metal_res.newly_observed_instant_items
+    assert metal_res.instant_mandatory_crafted.get("粗铁", 0) == 2
+    ledger = store.get_real_engine_daily_ledger(
+        account_id, now_ms=bundle.ports.clock.now_ms()
+    )
+    assert "粗铁" in ledger["observedInstantItems"]
+
+    # 3) 海产厨房：海藻酒 x2 因缺酒精挂起 -> 空闲排产至少留 1 空槽（4 空槽最多排 3 槽）且绝不抢共享海藻！
+    kitchen_res = ctx.factory_pass2_buildings["海产厨房"]
+    assert kitchen_res.reserved_slot_for_blocked_gap is True
+    assert kitchen_res.free_slots_after >= 1
+    assert sum(kitchen_res.long_idle_queued.values()) == 3
+    assert "海藻汁" not in kitchen_res.long_idle_queued
+    assert ctx.stock["海藻"] == 25
+
+    # 4) 海水提取厂淡水优先补至 4；选种厂双轨护绿洲原种仅补小麦种子 2；兵工厂按 6 项水位补耐火砖 <= 2
+    assert ctx.factory_pass2_buildings["海水提取厂"].long_idle_queued.get("淡水", 0) == 4
+    assert ctx.factory_pass2_buildings["选种厂"].long_idle_queued == {"小麦种子": 2}
+    assert set(ctx.factory_pass2_buildings["兵工厂"].long_idle_queued.keys()) <= {"耐火砖"}
+
+    # 5) 「工厂」卡片投影：严禁伪造 endsAt，包含净需求缺口表与当日实测秒产清单表
+    cards = assembler.assemble_cards(ctx)
+    fac_card = cards["工厂"]
+    assert "metrics" not in fac_card["layout"]
+    assert fac_card["layout"]["overview"]["kind"] == "factory"
+    for fac_obj in fac_card["layout"]["overview"]["factories"]:
+        for slot in fac_obj["slots"]:
+            assert slot["endsAt"] is None
+    table_ids = [t["id"] for t in fac_card["layout"]["tables"]]
+    assert table_ids == ["factory_net_gaps", "factory_instant_items"]
+
+    ev4 = assembler.build_stage_event(StageSlot.PRODUCTION, ctx)
+    assert ev4 is not None and ev4["module"] == "工厂"
+    assert "原地连搓秒产" in ev4["desc"] and "长耗时入队" in ev4["desc"]
+
+    bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
+
+
+@pytest.mark.asyncio
+async def test_island_gather_7_row_watermark_gap_triggers_oxygen_exit_return_hud_breaker_and_resource_card(
+    tmp_path: Path,
+) -> None:
+    """Slice 5: island.gather 独立承担全满仓零点击跳过、<80%/缺口触发拾荒/钓鱼/潜水、氧气耗尽退出、返基地门禁熔断穿透与「资源」卡片（聚合收集器+外海漂浮物）。"""
+    from backend.engine.core import BaseGameplayModule, ModuleDescriptor, StageModuleOutcome
+    from backend.engine.modules.island.gather import IslandGatherModule
+    from backend.engine.pipeline_types import (
+        CollectorSnapshot,
+        FloaterScanResult,
+        TopBarObservation,
+    )
+
+    # --- 场景 A：全 7 类满仓 -> 即使有缺口也零点击跳过，且设置 all_raw_full=True ---
+    _, sink_a, acc_a = _create_account_and_sink(tmp_path, db_name="slice5_gather_full.db")
+    tpl_store = VisionTemplateStore()
+    f_hud = _make_clean_hud_frame(tpl_store)
+
+    bundle_a = build_offline_platform_ports(
+        frames=[("hud_gate", f_hud), ("hud_bar", f_hud)],
+        template_store=tpl_store,
+        jitter_scale=0.0,
+    )
+    for fid in ("hud_gate", "hud_bar"):
+        bundle_a.ocr.register(
+            fid,
+            "basic_materials_bar",
+            [
+                OcrLine("鱼: 500/500 已满仓", 0.99),
+                OcrLine("木材: 500/500 已满仓", 0.99),
+                OcrLine("塑料: 500/500 已满仓", 0.99),
+                OcrLine("碎布: 500/500 已满仓", 0.99),
+                OcrLine("废金属: 500/500 已满仓", 0.99),
+                OcrLine("玻璃: 500/500 已满仓", 0.99),
+                OcrLine("海藻: 500/500 已满仓", 0.99),
+            ],
+        )
+
+    class _StubGapAndFloaterModule(BaseGameplayModule):
+        descriptor = ModuleDescriptor(
+            module_id="island.cargo",
+            target_card="贸易港口",
+            stage_slots=(StageSlot.FULFILLMENT, StageSlot.PERIPHERAL),
+            demand_source="trade",
+            priority=10,
+        )
+
+        async def execute_stage(
+            self, stage: StageSlot, ctx: CycleContext
+        ) -> StageModuleOutcome | None:
+            if stage == StageSlot.FULFILLMENT:
+                ctx.top_bar = TopBarObservation(
+                    level=25, power_text="210万", gold_text="600万", diamond_text="8800"
+                )
+                ctx.collector = CollectorSnapshot(attempted=True, claimed=True)
+                ctx.submit_gross_demands("trade", {"烤鱼": 10})  # 派生鱼与木材缺口
+            elif stage == StageSlot.PERIPHERAL:
+                ctx.floater_result = FloaterScanResult(
+                    enabled=True,
+                    scanned=True,
+                    frames_processed=3,
+                    floaters_detected=2,
+                    floaters_clicked=2,
+                    next_due_at_ms=ctx.now_ms() + 900_000,
+                )
+            return None
+
+    cfg_a: dict[str, Any] = {
+        "gather": {"salvage": True, "fishing": True, "diving": True},
+        "island": {
+            "cargo": True,
+            "factory": {"enabled": True, "produce": True, "demandProduce": True, "demandPriority": ["trade"]},
+        },
+    }
+    reg_a = ModuleRegistry([IslandGatherModule(poll_interval_s=0.01, exit_settle_s=0.01), _StubGapAndFloaterModule()])
+    proj_a = project_scheduling_config(cfg_a, module_registry=reg_a)
+    safety_a = SafetyRuntime(ports=bundle_a.ports, account_id=acc_a, epoch="ep-s5-a", sink=sink_a)
+    orch_a = CycleOrchestrator(
+        registry=reg_a,
+        ports=bundle_a.ports,
+        safety=safety_a,
+        sink=sink_a,
+        account_id=acc_a,
+        projection=proj_a,
+    )
+    out_a = await orch_a.run_guarded_cycle(desired_config=cfg_a)
+    assert out_a.status == "completed"
+    ctx_a: CycleContext = out_a.result
+    assert ctx_a.all_raw_full is True
+    assert ctx_a.gather_scenes_entered == ()
+    assert len(bundle_a.raw_input.clicks) == 0
+
+    cards_a = CardAssembler(reg_a).assemble_cards(ctx_a)
+    res_card_a = cards_a["资源"]
+    assert "已满仓，跳过主动补采" in res_card_a["latest"]["title"]
+    header_map_a = {h["label"]: h["value"] for h in res_card_a["layout"]["headerStats"]}
+    assert header_map_a["战力"] == "210万"
+    assert header_map_a["收集器"] == "已收取"
+    assert header_map_a["漂浮物"] == "已打捞 2 个"
+    assert len(res_card_a["layout"]["grid"]["items"]) == 7
+
+    # --- 场景 B：<80% 触发拾荒、缺口触发钓鱼、潜水氧气耗尽安全撤回 ---
+    _, sink_b, acc_b = _create_account_and_sink(tmp_path, db_name="slice5_gather_run.db")
+    f_sub = _make_panel_frame(tpl_store, (65, 100, 125))
+    bundle_b = build_offline_platform_ports(
+        frames=[
+            ("hud_gate", f_hud),
+            ("hud_init", f_hud),
+            ("salvage_init", f_sub),
+            ("salvage_poll_1", f_sub),
+            ("hud_after_salvage", f_hud),
+            ("fish_init", f_sub),
+            ("fish_poll_1", f_sub),
+            ("hud_after_fish", f_hud),
+            ("dive_init", f_sub),
+            ("dive_o2_zero", f_sub),
+            ("hud_after_dive", f_hud),
+        ],
+        template_store=tpl_store,
+        jitter_scale=0.0,
+    )
+    bundle_b.ocr.register(
+        "hud_init",
+        "basic_materials_bar",
+        [
+            OcrLine("鱼: 420/500", 0.99),      # >=80%，但有缺口 -> 触发钓鱼
+            OcrLine("木材: 300/500", 0.99),    # 60% < 80% -> 触发拾荒
+            OcrLine("塑料: 460/500", 0.99),
+            OcrLine("碎布: 460/500", 0.99),
+            OcrLine("废金属: 200/500", 0.99),  # 40% < 80% -> 触发潜水
+            OcrLine("玻璃: 460/500", 0.99),
+            OcrLine("海藻: 100/500", 0.99),
+        ],
+    )
+    for fid in ("salvage_init", "fish_init", "dive_init"):
+        bundle_b.ocr.register(fid, "gather_auto_btn", [OcrLine("自动", 0.99)])
+    bundle_b.ocr.register("salvage_poll_1", "gather_salvage_status", [OcrLine("木材 +150", 0.99)])
+    bundle_b.ocr.register("fish_poll_1", "gather_fishing_status", [OcrLine("鱼 +80 已满仓", 0.99)])
+    bundle_b.ocr.register(
+        "dive_o2_zero",
+        "gather_diving_status",
+        [OcrLine("氧气剩余 00:00:00", 0.99), OcrLine("废金属 +65", 0.99), OcrLine("海藻 +40", 0.99)],
+    )
+
+    class _StubFishGapModule(BaseGameplayModule):
+        descriptor = ModuleDescriptor(
+            module_id="island.cargo",
+            target_card="贸易港口",
+            stage_slots=(StageSlot.FULFILLMENT,),
+            demand_source="trade",
+            priority=10,
+        )
+
+        async def execute_stage(
+            self, stage: StageSlot, ctx: CycleContext
+        ) -> StageModuleOutcome | None:
+            ctx.gatherable_net_gaps["鱼"] = 40
+            ctx.record_unmet_demands("trade", {"鱼": 40})
+            return None
+
+    reg_b = ModuleRegistry([IslandGatherModule(poll_interval_s=0.01, exit_settle_s=0.01), _StubFishGapModule()])
+    proj_b = project_scheduling_config(cfg_a, module_registry=reg_b)
+    safety_b = SafetyRuntime(ports=bundle_b.ports, account_id=acc_b, epoch="ep-s5-b", sink=sink_b)
+    orch_b = CycleOrchestrator(
+        registry=reg_b,
+        ports=bundle_b.ports,
+        safety=safety_b,
+        sink=sink_b,
+        account_id=acc_b,
+        projection=proj_b,
+    )
+    out_b = await orch_b.run_guarded_cycle(desired_config=cfg_a)
+    assert out_b.status == "completed"
+    ctx_b: CycleContext = out_b.result
+    assert ctx_b.gather_scenes_entered == ("拾荒", "钓鱼", "潜水")
+    runs_by_scene = {r.scene: r for r in ctx_b.gather_scene_runs}
+    assert runs_by_scene["拾荒"].stop_reason == "target_met"
+    assert runs_by_scene["钓鱼"].stop_reason == "full"
+    assert runs_by_scene["潜水"].stop_reason == "oxygen_depleted"
+    assert ctx_b.stock["木材"] == 450
+    assert ctx_b.stock["鱼"] == 500
+    assert ctx_b.stock["废金属"] == 265
+    assert ctx_b.stock["海藻"] == 140
+
+    ev3 = CardAssembler(reg_b).build_stage_event(StageSlot.GATHER, ctx_b)
+    assert ev3 is not None and ev3["module"] == "资源"
+    assert "拾荒" in ev3["title"] and "木材+150" in ev3["desc"]
+    bundle_b.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
+
+    # --- 场景 C：返基地遭遇未知强遮挡导致干净 HUD 门禁失败 -> 穿透触发安全熔断并立即阻断阶段 4-6 ---
+    db_c, sink_c, acc_c = _create_account_and_sink(tmp_path, db_name="slice5_gather_brk.db")
+    db_c.begin_account_start(acc_c)
+    await sink_c.activate_epoch(acc_c, "ep-s5-brk")
+
+    f_unknown_modal = np.full((REF_WIN_H, REF_WIN_W, 3), (30, 30, 35), dtype=np.uint8)
+    exited_salvage = {"yes": False}
+    stage4_spy = {"called": 0}
+
+    bundle_c = build_offline_platform_ports(
+        frames=[("hud", f_hud)],
+        template_store=tpl_store,
+        jitter_scale=0.0,
+        repeat_last=True,
+    )
+    orig_cap_c = bundle_c.window.capture_frame
+
+    def _cap_c():
+        base = orig_cap_c()
+        if exited_salvage["yes"]:
+            return type(base)(
+                frame_bgr=f_unknown_modal,
+                timestamp_s=base.timestamp_s,
+                frame_id="unknown_after_salvage",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+        return base
+
+    bundle_c.window.capture_frame = _cap_c  # type: ignore[method-assign]
+    orig_click_c = bundle_c.raw_input.click
+
+    def _click_c(x: float, y: float, *, safe_radius_px: float | None = None, label: str = "") -> None:
+        orig_click_c(x, y, safe_radius_px=safe_radius_px, label=label)
+        if "stage3:exit_scene:salvage" in label:
+            exited_salvage["yes"] = True
+
+    bundle_c.raw_input.click = _click_c  # type: ignore[method-assign]
+
+    def _ocr_c(_roi_bgr: Any, _fid: str, roi_name: str, _bbox: Any) -> list[OcrLine]:
+        if roi_name == "basic_materials_bar":
+            return [OcrLine("碎布: 100/500", 0.99), OcrLine("鱼: 100/500", 0.99)]
+        if roi_name == "gather_auto_btn":
+            return [OcrLine("自动", 0.99)]
+        if roi_name == "gather_salvage_status":
+            return [OcrLine("碎布 已满仓", 0.99)]
+        return []
+
+    bundle_c.ocr._resolver = _ocr_c
+
+    class _SpyProductionModule(BaseGameplayModule):
+        descriptor = ModuleDescriptor(
+            module_id="island.factory",
+            target_card="工厂",
+            stage_slots=(StageSlot.PRODUCTION,),
+            priority=10,
+        )
+
+        async def execute_stage(
+            self, stage: StageSlot, ctx: CycleContext
+        ) -> StageModuleOutcome | None:
+            stage4_spy["called"] += 1
+            return None
+
+    reg_c = ModuleRegistry(
+        [IslandGatherModule(poll_interval_s=0.01, exit_settle_s=0.01), _SpyProductionModule()]
+    )
+    proj_c = project_scheduling_config(cfg_a, module_registry=reg_c)
+    safety_c = SafetyRuntime(ports=bundle_c.ports, account_id=acc_c, epoch="ep-s5-brk", sink=sink_c)
+    orch_c = CycleOrchestrator(
+        registry=reg_c,
+        ports=bundle_c.ports,
+        safety=safety_c,
+        sink=sink_c,
+        account_id=acc_c,
+        projection=proj_c,
+    )
+    out_c = await orch_c.run_guarded_cycle(desired_config=cfg_a)
+    assert out_c.status == "circuit_breaker"
+    assert stage4_spy["called"] == 0
+    assert not any("fishing" in c.label for c in bundle_c.raw_input.clicks)
+    bundle_c.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
+
+
+@pytest.mark.asyncio
+async def test_all_five_upstream_supply_modules_4_checkpoints_blackboard_isolation_and_9_forbidden_zones_audit(
+    tmp_path: Path,
+) -> None:
+    """Slice 6: 五大基地上游模块在 RealExecutionEngine + CycleOrchestrator 下完整 4 检查点回放、黑板零耦合校验与 9 类付费硬黑名单静态+动态双重审计。"""
+    import ast
+
+    from backend.engine.core import BaseGameplayModule, ModuleDescriptor, StageModuleOutcome
+    from backend.engine.modules.island import (
+        _fulfillment_helpers,
+        _supply_helpers,
+        _vision_helpers,
+        basic,
+        building,
+        factory,
+        farm,
+        gather,
+    )
+    from backend.engine.modules.island.basic import IslandBasicModule
+    from backend.engine.modules.island.building import IslandBuildingModule
+    from backend.engine.modules.island.factory import IslandFactoryModule
+    from backend.engine.modules.island.farm import IslandFarmModule
+    from backend.engine.modules.island.gather import IslandGatherModule
+    from backend.engine.real_engine import RealExecutionEngine, RealSchedulerConfig
+    from backend.vision.calibration import check_forbidden_click
+
+    # --- 1. 架构隔离与静态 9 类付费黑名单全量坐标审计 ---
+    assert _supply_helpers.safe_click is _vision_helpers.safe_click
+    assert _supply_helpers.click_verified_modal_control is _vision_helpers.click_verified_modal_control
+    assert _supply_helpers.dismiss_shortage_modal_if_present is _vision_helpers.dismiss_shortage_modal_if_present
+    assert _fulfillment_helpers.click_point is _vision_helpers.safe_click
+    assert _fulfillment_helpers.click_verified_modal_control is _vision_helpers.click_verified_modal_control
+    assert _fulfillment_helpers.dismiss_shortage_modal_if_present is _vision_helpers.dismiss_shortage_modal_if_present
+    module_files = [
+        Path(_vision_helpers.__file__),
+        Path(_supply_helpers.__file__),
+        Path(_fulfillment_helpers.__file__),
+        Path(basic.__file__),
+        Path(building.__file__),
+        Path(farm.__file__),
+        Path(factory.__file__),
+        Path(gather.__file__),
+    ]
+    peer_module_names = {
+        "backend.engine.modules.island.basic",
+        "backend.engine.modules.island.building",
+        "backend.engine.modules.island.farm",
+        "backend.engine.modules.island.factory",
+        "backend.engine.modules.island.gather",
+    }
+    forbidden_legacy_imports = {
+        "backend.engine.stage0_2_pipeline",
+        "backend.engine.stage3_6_pipeline",
+        "backend.engine.real_projection",
+    }
+    for py_path in module_files:
+        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+        own_mod = f"backend.engine.modules.island.{py_path.stem}"
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                assert node.module not in forbidden_legacy_imports, (
+                    f"{py_path.name} 严禁依赖待清理旧巨石模块 {node.module}"
+                )
+                assert node.module not in (peer_module_names - {own_mod}), (
+                    f"{py_path.name} 严禁直接导入兄弟玩法模块 {node.module}（须仅经 CycleContext 黑板交换状态）"
+                )
+
+    # 全部直接点击/拖拽静态坐标必须 100% 零命中 9 类付费硬黑名单
+    direct_points: list[tuple[str, tuple[float, float]]] = [
+        ("RED_BACK_PT", _supply_helpers.RED_BACK_PT),
+        ("SAFE_MODAL_DISMISS_PT", _supply_helpers.SAFE_MODAL_DISMISS_PT),
+        ("EQUIP_SHORTCUT_PT", _supply_helpers.EQUIP_SHORTCUT_PT),
+        ("COMMAND_CENTER_ENTRY_PT", basic.COMMAND_CENTER_ENTRY_PT),
+        ("COMMAND_CENTER_APPOINT_TAB_PT", basic.COMMAND_CENTER_APPOINT_TAB_PT),
+        ("COLLECTION_BOTTOM_TAB_PT", basic.COLLECTION_BOTTOM_TAB_PT),
+        ("COLLECTION_INFO_BTN_PT", basic.COLLECTION_INFO_BTN_PT),
+        ("RESOURCE_COLLECTOR_PT", building.RESOURCE_COLLECTOR_PT),
+        ("FACILITY_BUBBLE_FALLBACK_PT", building.FACILITY_BUBBLE_FALLBACK_PT),
+        ("FARM_ENTRY_PT", farm.FARM_ENTRY_PT),
+        ("FARM_SICKLE_DRAG_START_PT", farm.FARM_SICKLE_DRAG_START_PT),
+        ("FARM_SICKLE_DRAG_END_PT", farm.FARM_SICKLE_DRAG_END_PT),
+        *[(f"FARM_SEED_BAG_PTS[{k}]", pt) for k, pt in farm.FARM_SEED_BAG_PTS.items()],
+        *[(f"FARM_PLOT_TARGET_PTS[{i}]", pt) for i, pt in enumerate(farm.FARM_PLOT_TARGET_PTS)],
+        ("START_FACTORY_PT", factory.START_FACTORY_PT),
+        ("FACTORY_PREV_ARROW_PT", factory.FACTORY_PREV_ARROW_PT),
+        ("FACTORY_PRODUCE_BTN_PT", factory.FACTORY_PRODUCE_BTN_PT),
+        *[
+            (f"FACTORY_RECIPE_SLOT[{r},{c}]", (x, y))
+            for r, y in enumerate(factory.FACTORY_RECIPE_SLOT_YS)
+            for c, x in enumerate(factory.FACTORY_RECIPE_SLOT_XS)
+        ],
+        ("GATHER_AUTO_BTN_PT", gather.GATHER_AUTO_BTN_PT),
+        ("GATHER_SUBSCENE_BACK_PT", gather.GATHER_SUBSCENE_BACK_PT),
+        ("GATHER_ENTER_MODAL_BTN_PT", gather.GATHER_ENTER_MODAL_BTN_PT),
+        *[(f"GATHER_SCENE[{name}]", pt) for name, _k, _m, pt in gather.GATHER_SCENE_SPECS],
+    ]
+    for pt_name, (px, py) in direct_points:
+        hit = check_forbidden_click(px, py)
+        assert hit is None, f"直接交互坐标 {pt_name}=({px}, {py}) 非法命中黑名单 {hit}"
+
+    # --- 2. RealExecutionEngine + CycleOrchestrator 完整 4 检查点端到端回放 ---
+    tpl_store = VisionTemplateStore()
+    f_hud = _make_clean_hud_frame(tpl_store)
+    f_panel = _make_panel_frame(tpl_store, (64, 74, 96))
+
+    t0_ms = int(datetime(2025, 12, 13, 14, 0, 0, tzinfo=SHANGHAI_TZ).timestamp() * 1000)
+    bundle = build_offline_platform_ports(
+        frames=[("hud", f_hud)],
+        template_store=tpl_store,
+        jitter_scale=0.0,
+        start_wall_ms=t0_ms,
+        repeat_last=True,
+    )
+    store = StateStore(tmp_path / "slice6_e2e.db", clock=bundle.ports.clock.now_ms)
+    acc_row = store.create_account(
+        nickname="上游产供端到端号",
+        channel="wechat",
+        server_name="1区",
+        server_no="1",
+        account_code="real-supply-e2e",
+        sort_order=1,
+        engine_binding={"engineType": "wechat_vision", "windowTitle": "疯狂水世界"},
+        default_desired_config={},
+        default_card_prefs={},
+    )
+    sink = EngineSink(store)
+    account_id = int(acc_row["id"])
+
+    ui_state = {"panel": "hud"}
+    orig_capture = bundle.window.capture_frame
+
+    def _dyn_capture():
+        base = orig_capture()
+        if ui_state["panel"] != "hud":
+            return type(base)(
+                frame_bgr=f_panel,
+                timestamp_s=base.timestamp_s,
+                frame_id=f"panel_{ui_state['panel']}",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+        return base
+
+    bundle.window.capture_frame = _dyn_capture  # type: ignore[method-assign]
+    orig_click = bundle.raw_input.click
+
+    def _track_click(x: float, y: float, *, safe_radius_px: float | None = None, label: str = "") -> None:
+        orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
+        if any(
+            k in label
+            for k in (
+                "open_command_center",
+                "open_collection_tab",
+                "open_farm",
+                "farm:open",
+                "open_start_factory",
+                "enter_scene:",
+            )
+        ):
+            ui_state["panel"] = label
+        elif any(
+            k in label
+            for k in (
+                "close_command_center",
+                "close_collection_tab",
+                "close_farm",
+                "farm:close",
+                "close_factory_panel",
+                "exit_scene:",
+            )
+        ):
+            ui_state["panel"] = "hud"
+
+    bundle.raw_input.click = _track_click  # type: ignore[method-assign]
+
+    def _ocr_resolver(_roi_bgr: Any, _fid: str, roi_name: str, _bbox: Any) -> list[OcrLine]:
+        if roi_name == "top_bar":
+            return [
+                OcrLine("LV.24", 0.99),
+                OcrLine("战力: 185万", 0.99),
+                OcrLine("钻石: 3200", 0.99),
+                OcrLine("金币: 500万", 0.99),
+            ]
+        if roi_name == "command_center_appoint":
+            return [OcrLine("生产时间减少 10分钟", 0.99)]
+        if roi_name == "collection_bonus_info":
+            return [OcrLine("全工厂生产时间减少 10分钟", 0.99)]  # 合计 1200s -> 布匹(300s) 命中秒产
+        if roi_name == "farm_header":
+            return [OcrLine("成熟: 1 空地: 1", 0.99)]
+        if roi_name == "farm_stock":
+            return [OcrLine("小麦: 5", 0.99)]
+        if roi_name == "farm_seed_stock":
+            return [OcrLine("小麦种子: 4", 0.99)]
+        if roi_name == "factory_title":
+            return [OcrLine("材料厂 3级", 0.99)]
+        if roi_name == "factory_claimable":
+            return [OcrLine("可领取", 0.99)]
+        if roi_name == "factory_detail":
+            return [
+                OcrLine("布匹: 0", 0.99),
+                OcrLine("长绳: 50", 0.99),
+                OcrLine("粗纸: 50", 0.99),
+                OcrLine("预制板: 50", 0.99),
+            ]
+        if roi_name == "factory_slot1_countdown":
+            return [OcrLine("可领取", 0.99)]
+        if roi_name == "resource_collector_bubble":
+            return [OcrLine("可领取", 0.99)]
+        if roi_name == "basic_materials_bar":
+            return [
+                OcrLine("鱼: 500/500 已满仓", 0.99),
+                OcrLine("木材: 450/500", 0.99),
+                OcrLine("塑料: 450/500", 0.99),
+                OcrLine("碎布: 200/500", 0.99),  # 40% < 80% 触发拾荒自动补采！
+                OcrLine("废金属: 500/500 已满仓", 0.99),
+                OcrLine("玻璃: 500/500 已满仓", 0.99),
+                OcrLine("海藻: 500/500 已满仓", 0.99),
+            ]
+        if roi_name == "gather_auto_btn":
+            return [OcrLine("自动", 0.99)]
+        if roi_name == "gather_salvage_status":
+            return [OcrLine("碎布 +250", 0.99)]
+        if roi_name == "training_smelter_bubble":
+            return [OcrLine("可领取 英雄经验", 0.99)]
+        return []
+
+    bundle.ocr._resolver = _ocr_resolver
+
+    class _StubStage2TradeModule(BaseGameplayModule):
+        """轻量阶段 2 消费桩模块，验证与五大产供模块纯经 CycleContext 黑板解耦协作。"""
+
+        descriptor = ModuleDescriptor(
+            module_id="island.cargo",
+            target_card="贸易港口",
+            stage_slots=(StageSlot.FULFILLMENT,),
+            demand_source="trade",
+            priority=10,
+        )
+
+        async def execute_stage(
+            self, stage: StageSlot, ctx: CycleContext
+        ) -> StageModuleOutcome | None:
+            ctx.submit_gross_demands("trade", {"布匹": 2})
+            return None
+
+    registry = ModuleRegistry(
+        [
+            IslandBasicModule(),
+            IslandBuildingModule(),
+            IslandFarmModule(),
+            IslandFactoryModule(),
+            IslandGatherModule(poll_interval_s=0.01, exit_settle_s=0.01),
+            _StubStage2TradeModule(),
+        ]
+    )
+
+    desired_cfg: dict[str, Any] = {
+        "basic": {"hostingTime": "00:00-24:00"},
+        "gather": {
+            "salvage": True,
+            "fishing": False,
+            "diving": False,
+            "floater": False,
+        },
+        "island": {
+            "cargo": True,
+            "building": {"enabled": True, "collect": True},
+            "factory": {
+                "enabled": True,
+                "gain": True,
+                "produce": True,
+                "demandProduce": True,
+                "demandPriority": ["trade"],
+                "keepStock": 4,
+                "disabledFactories": ["种子厂", "军工厂"],
+            },
+            "farm": {
+                "enabled": True,
+                "harvest": True,
+                "plantingEnabled": True,
+                "plantMode": "custom",
+                "seedFactory": True,
+                "cropSettings": [{"itemId": "小麦", "priority": 1, "stock": 15}],
+            },
+        },
+    }
+    store.save_account_desired_config(account_id, desired_cfg)
+
+    pushed_snapshots: list[dict[str, Any]] = []
+    orig_push = sink.push_snapshot
+
+    async def _spy_push_snapshot(aid: int, **kwargs: Any) -> int:
+        pushed_snapshots.append(
+            {
+                "run_status": kwargs.get("run_status"),
+                "role_card": copy_dict(kwargs.get("role_card")),
+                "modules": copy_dict(kwargs.get("modules")),
+            }
+        )
+        return await orig_push(aid, **kwargs)
+
+    def copy_dict(obj: Any) -> Any:
+        import copy
+
+        return copy.deepcopy(obj)
+
+    sink.push_snapshot = _spy_push_snapshot  # type: ignore[method-assign]
+
+    engine = RealExecutionEngine(
+        sink,
+        module_registry=registry,
+        platform_ports=bundle.ports,
+        enable_background_loop=False,
+        scheduler_config=RealSchedulerConfig(
+            busy_cooldown_min_s=240.0,
+            busy_cooldown_max_s=480.0,
+            post_click_settle_s=0.0,
+            startup_delay_s=0.0,
+        ),
+    )
+
+    store.begin_account_start(account_id)
+    await engine.start(account_id, desired_cfg, 1)
+    store.complete_account_start_sync(account_id)
+
+    # 检查点 1：start() 初始快照（5 张产供卡片全部就绪，零 unimplemented 卡片，零 layout.metrics）
+    assert len(pushed_snapshots) == 1
+    cp1 = pushed_snapshots[0]
+    expected_5_supply_cards = {"登录与连接", "资源", "建筑", "工厂", "农田"}
+    assert expected_5_supply_cards <= set(cp1["modules"].keys())
+    assert "世界" not in cp1["modules"]
+    assert "联盟" not in cp1["modules"]
+    assert cp1["modules"]["工厂"]["latest"]["title"] == "内部排产投影已加载"
+    assert cp1["modules"]["建筑"]["layout"]["headerStats"][0]["value"] == "待巡检"
+
+    # 执行完整 7 阶段周期 -> 依次触发 检查点 2 (Stage 1) -> 检查点 3 (Stage 5) -> 检查点 4 (Stage 6 -> cooling)
+    step_res = await engine.step_duty_cycle(account_id)
+    assert step_res == "cycled"
+    assert len(pushed_snapshots) == 4
+
+    cp2, cp3, cp4 = pushed_snapshots[1], pushed_snapshots[2], pushed_snapshots[3]
+
+    # 检查点 2（阶段 0 + 阶段 1 完成）：顶栏已同步、固定减时 -1200s、农田收割 1 块、工厂建账 1 座、收集器已收取
+    assert cp2["role_card"]["level"] == 24
+    assert cp2["role_card"]["powerText"] == "185万"
+    assert cp2["role_card"]["diamondText"] == "3200"
+    assert cp2["role_card"]["goldText"] == "500万"
+    assert cp2["modules"]["登录与连接"]["layout"]["headerStats"][3]["value"] == "-1200s"
+    assert cp2["modules"]["农田"]["layout"]["headerStats"][1]["value"] == "1 块"
+    assert cp2["modules"]["农田"]["layout"]["headerStats"][2]["value"] == "0 块"
+    assert "阶段 1 工厂收货建账完成" in cp2["modules"]["工厂"]["latest"]["title"]
+    assert cp2["modules"]["建筑"]["layout"]["headerStats"][0]["value"] == "已收取"
+    assert cp2["modules"]["建筑"]["layout"]["headerStats"][1]["value"] == "待巡检"
+
+    # 检查点 3（阶段 2~5 完成）：拾荒补采入库、农田补种 2 块小麦、工厂秒产连搓布匹且零伪造倒计时
+    assert "拾荒" in cp3["modules"]["资源"]["latest"]["title"]
+    assert "碎布+250" in cp3["modules"]["资源"]["latest"]["desc"]
+    assert cp3["modules"]["农田"]["layout"]["headerStats"][2]["value"] == "2 块"
+    assert "工厂排产完成" in cp3["modules"]["工厂"]["latest"]["title"]
+    for fac_entry in cp3["modules"]["工厂"]["layout"]["overview"]["factories"]:
+        for slot in fac_entry["slots"]:
+            assert slot["endsAt"] is None
+
+    # 检查点 4（阶段 6 完成并切入 busy 轮间冷却）：训练营气泡已收取，已完成轮次=1，所有卡片零 layout.metrics
+    assert cp4["run_status"] == "cooling"
+    assert cp4["modules"]["登录与连接"]["layout"]["headerStats"][0]["value"] == "轮间冷却中"
+    assert cp4["modules"]["登录与连接"]["layout"]["headerStats"][2]["value"] == "1 轮"
+    assert cp4["modules"]["建筑"]["layout"]["headerStats"][1]["value"] == "已收取"
+    for snap in (cp1, cp2, cp3, cp4):
+        for cname, cpayload in snap["modules"].items():
+            assert "metrics" not in cpayload["layout"], f"{cname} 严禁残留废弃 layout.metrics"
+
+    # 验证阶段聚合事件：每个产生动作的阶段最多 1 条事件，且归属模块全部合法
+    evt_hist = store.query_evt_history(account_id, limit=50)
+    assert evt_hist is not None
+    events_by_stage: dict[str, list[dict[str, Any]]] = {}
+    for ev in evt_hist["events"]:
+        st_name = str((ev.get("payload", {}).get("meta") or ev.get("meta") or {}).get("stage") or "")
+        if st_name.startswith("stage"):
+            events_by_stage.setdefault(st_name, []).append(ev)
+    for st_name, st_events in events_by_stage.items():
+        assert len(st_events) == 1, f"{st_name} 阶段聚合事件超出 1 条：{st_events}"
+    assert {"stage0", "stage1", "stage3", "stage4", "stage6"} <= set(events_by_stage.keys())
+
+    await engine.stop(account_id)
+    bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
+
+
+@pytest.mark.asyncio
+async def test_island_farm_empty_panel_degradation_and_gather_disabled_switch_skip(
+    tmp_path: Path,
+) -> None:
+    """补充验证：农田面板空识别仅当前会话局部降级并挂卡片 alert 而不熔断；采集子场景开关关闭时严格跳过不切场。"""
+    from backend.engine.modules.island.farm import IslandFarmModule
+    from backend.engine.modules.island.gather import IslandGatherModule
+
+    _, sink, account_id = _create_account_and_sink(tmp_path, db_name="slice_edge_deg.db")
+    tpl_store = VisionTemplateStore()
+    f_hud = _make_clean_hud_frame(tpl_store)
+    f_empty_farm = _make_panel_frame(tpl_store, (45, 55, 45))
+
+    bundle = build_offline_platform_ports(
+        frames=[("hud_gate", f_hud), ("empty_farm", f_empty_farm), ("hud_bar", f_hud)],
+        template_store=tpl_store,
+        jitter_scale=0.0,
+        repeat_last=True,
+    )
+    bundle.ocr.register(
+        "hud_bar",
+        "basic_materials_bar",
+        [
+            OcrLine("木材: 100/500", 0.99),  # < 80%，但 salvage=False -> switch_disabled 跳过
+            OcrLine("塑料: 450/500", 0.99),
+            OcrLine("碎布: 450/500", 0.99),
+            OcrLine("鱼: 450/500", 0.99),
+            OcrLine("废金属: 450/500", 0.99),
+            OcrLine("玻璃: 450/500", 0.99),
+            OcrLine("海藻: 450/500", 0.99),
+        ],
+    )
+
+    cfg: dict[str, Any] = {
+        "gather": {"salvage": False, "fishing": True, "diving": True},
+        "island": {
+            "farm": {"enabled": True, "harvest": True, "plantingEnabled": True, "plantMode": "custom"},
+        },
+    }
+    registry = ModuleRegistry([IslandFarmModule(), IslandGatherModule()])
+    projection = project_scheduling_config(cfg, module_registry=registry)
+    safety = SafetyRuntime(
+        ports=bundle.ports,
+        account_id=account_id,
+        epoch="ep-mod-edge-1",
+        sink=sink,
+    )
+    orch = CycleOrchestrator(
+        registry=registry,
+        ports=bundle.ports,
+        safety=safety,
+        sink=sink,
+        account_id=account_id,
+        projection=projection,
+    )
+
+    outcome = await orch.run_guarded_cycle(desired_config=cfg)
+    assert outcome.status == "completed"
+    ctx: CycleContext = outcome.result
+    assert safety.run_status != "error"
+    assert ctx.farm_harvest is not None and ctx.farm_harvest.degraded is True
+    assert ctx.farm_replant is not None and ctx.farm_replant.skipped_reason == "farm_degraded"
+    assert ctx.gather_scenes_entered == ()
+    by_scene = {r.scene: r for r in ctx.gather_scene_runs}
+    assert by_scene["拾荒"].triggered is True and by_scene["拾荒"].entered is False
+    assert by_scene["拾荒"].skipped_reason == "switch_disabled"
+
+    cards = CardAssembler(registry).assemble_cards(ctx)
+    assert cards["农田"]["layout"]["alert"]["type"] == "warning"
+    assert "农田" in cards["农田"]["layout"]["alert"]["message"]
+    bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)

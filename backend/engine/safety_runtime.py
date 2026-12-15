@@ -79,12 +79,26 @@ class DegradedBuildingRecord:
     snapshot_path: str | None = None
 
 
+@dataclass(frozen=True)
+class DegradedModuleRecord:
+    """当前 epoch 内因可恢复异常被局部降级的玩法模块记录（按 module_id 命名空间隔离）。"""
+
+    module_id: str
+    module_card: str
+    reason: str
+    stage: str
+    recorded_at_ms: int
+    exception_type: str = ""
+    snapshot_path: str | None = None
+
+
 class EpochDegradationRegistry:
-    """严格绑定当前 epoch 内存的建筑位移局部降级注册表，新 epoch 自动清零。"""
+    """严格绑定当前 epoch 内存的建筑位移与单模块局部降级注册表，新 epoch 自动清零。"""
 
     def __init__(self, epoch: str) -> None:
         self._epoch = str(epoch)
         self._records: dict[str, DegradedBuildingRecord] = {}
+        self._module_records: dict[str, DegradedModuleRecord] = {}
 
     @property
     def epoch(self) -> str:
@@ -95,6 +109,7 @@ class EpochDegradationRegistry:
         if clean != self._epoch:
             self._epoch = clean
             self._records.clear()
+            self._module_records.clear()
 
     def mark_degraded(self, record: DegradedBuildingRecord) -> None:
         self._records[record.building_name] = record
@@ -105,15 +120,71 @@ class EpochDegradationRegistry:
     def list_degraded_buildings(self) -> tuple[DegradedBuildingRecord, ...]:
         return tuple(self._records.values())
 
+    def mark_module_degraded(
+        self,
+        record_or_module_id: DegradedModuleRecord | str,
+        *,
+        module_card: str = "",
+        reason: str = "",
+        stage: str = "module_execution",
+        recorded_at_ms: int = 0,
+        exception_type: str = "",
+        snapshot_path: str | None = None,
+    ) -> DegradedModuleRecord:
+        if isinstance(record_or_module_id, DegradedModuleRecord):
+            record = record_or_module_id
+        else:
+            clean_id = str(record_or_module_id or "").strip()
+            if not clean_id:
+                raise ValueError("module_id 不能为空")
+            record = DegradedModuleRecord(
+                module_id=clean_id,
+                module_card=str(module_card or ""),
+                reason=str(reason or "模块可恢复异常"),
+                stage=str(stage or "module_execution"),
+                recorded_at_ms=int(recorded_at_ms),
+                exception_type=str(exception_type or ""),
+                snapshot_path=snapshot_path,
+            )
+        self._module_records[record.module_id] = record
+        return record
+
+    def is_module_degraded(self, module_id: str) -> bool:
+        return str(module_id or "").strip() in self._module_records
+
+    def get_degraded_module(self, module_id: str) -> DegradedModuleRecord | None:
+        return self._module_records.get(str(module_id or "").strip())
+
+    def list_degraded_modules(self) -> tuple[DegradedModuleRecord, ...]:
+        return tuple(self._module_records.values())
+
     def build_module_alert(self, module_card: str) -> dict[str, str] | None:
-        """生成符合 LogModuleCard.vue layout.alert 契约的局部降级警告横幅载荷。"""
-        matched = [r for r in self._records.values() if r.module_card == module_card]
-        if not matched:
+        """生成符合 LogModuleCard.vue layout.alert 契约的局部降级警告横幅载荷（聚合建筑级与模块级降级）。"""
+        matched_buildings = [r for r in self._records.values() if r.module_card == module_card]
+        matched_modules = [
+            r for r in self._module_records.values() if r.module_card == module_card
+        ]
+        if not matched_buildings and not matched_modules:
             return None
-        names = "、".join(r.building_name for r in matched)
+        if matched_buildings and not matched_modules:
+            names = "、".join(r.building_name for r in matched_buildings)
+            return {
+                "type": "warning",
+                "message": f"当前会话已局部降级跳过定位异常建筑：{names}（其余 HUD 直达玩法不受影响，新会话自动复检）",
+            }
+        mod_summaries = "；".join(f"{r.module_id}（{r.reason}）" for r in matched_modules)
+        if matched_buildings:
+            names = "、".join(r.building_name for r in matched_buildings)
+            return {
+                "type": "warning",
+                "message": (
+                    f"当前会话已局部降级子模块：{mod_summaries}；"
+                    f"同时跳过定位异常建筑：{names}（其余玩法继续正常运行，新会话自动复检）"
+                ),
+            }
         return {
             "type": "warning",
-            "message": f"当前会话已局部降级跳过定位异常建筑：{names}（其余 HUD 直达玩法不受影响，新会话自动复检）",
+            "message": f"当前会话已局部降级异常子模块：{mod_summaries}（其余玩法继续正常运行，新会话自动复检）",
         }
 
 
@@ -1314,6 +1385,83 @@ class SafetyRuntime:
                 module=module_card,
                 status="warning",
                 title=f"建筑「{building_name}」定位失败，已在当前会话局部降级跳过",
+                desc=reason,
+                error_reason=reason,
+                meta=meta,
+            )
+
+        return record
+
+    async def report_module_degraded(
+        self,
+        module_id: str,
+        *,
+        module_card: str = "登录与连接",
+        reason: str,
+        stage: str = "module_execution",
+        exception_type: str = "",
+        frame_bgr: np.ndarray | None = None,
+    ) -> DegradedModuleRecord:
+        """单模块可恢复异常局部降级：按 module_id 记录当前 epoch 降级集合并上报 warning 事件，绝不触发全局熔断。"""
+        now_ms = self.ports.clock.now_ms()
+        fallback_frame = (
+            frame_bgr
+            if frame_bgr is not None
+            else (
+                self.last_clean_hud_frame.frame_bgr
+                if self.last_clean_hud_frame is not None
+                else None
+            )
+        )
+        snapshot_path = (
+            self._save_sanitized_snapshot(
+                fault_code="MODULE_RECOVERABLE_DEGRADED",
+                stage=stage,
+                frame_bgr=fallback_frame,
+            )
+            if fallback_frame is not None
+            else None
+        )
+        record = self.degradation.mark_module_degraded(
+            module_id,
+            module_card=module_card,
+            reason=reason,
+            stage=stage,
+            recorded_at_ms=now_ms,
+            exception_type=exception_type,
+            snapshot_path=snapshot_path,
+        )
+
+        self._log_trajectory(
+            stage=stage,
+            action="module_degraded",
+            outcome="warning",
+            detail=f"{module_id}: {reason}",
+            meta={
+                "moduleId": module_id,
+                "moduleCard": module_card,
+                "exceptionType": exception_type,
+                "snapshotPath": snapshot_path,
+            },
+        )
+
+        if self.sink is not None:
+            meta: dict[str, Any] = {
+                "faultCode": "MODULE_RECOVERABLE_DEGRADED",
+                "stage": stage,
+                "moduleId": module_id,
+            }
+            if exception_type:
+                meta["exceptionType"] = exception_type
+            if snapshot_path:
+                meta["snapshotPath"] = snapshot_path
+            await self.sink.append_event(
+                self.account_id,
+                epoch=self.epoch,
+                ts=now_ms,
+                module=module_card or "登录与连接",
+                status="warning",
+                title=f"子模块「{module_id}」出现可恢复异常，已在当前会话局部降级",
                 desc=reason,
                 error_reason=reason,
                 meta=meta,

@@ -10,7 +10,11 @@ import cv2
 import numpy as np
 import pytest
 
-from backend.engine.pipeline_types import FullCycleResult
+from backend.engine.core import (
+    CycleContext,
+    CycleOrchestrator,
+    build_default_module_registry,
+)
 from backend.engine.protocol import EngineSink
 from backend.engine.safety_runtime import SafetyRuntime, SafetyRuntimeConfig
 from backend.engine.scheduling_projector import project_scheduling_config
@@ -84,7 +88,6 @@ async def test_full_7_stage_offline_deterministic_cycle_and_zero_forbidden_click
     tmp_path: Path,
 ) -> None:
     """全 7 阶段（阶段 0 校准 -> 阶段 1 收货 -> 阶段 2 订单缺口 -> 阶段 3 补采 -> 阶段 4 农田+秒产 -> 阶段 5 单次回头发船 -> 阶段 6 低频收尾+兑码）端到端回归通过且零命中 9 类付费黑名单。"""
-    from backend.engine.stage3_6_pipeline import Full7StagePipeline
 
     store, sink, account_id = _create_account_and_sink(tmp_path)
     epoch = "ep-full7-e2e"
@@ -292,65 +295,70 @@ async def test_full_7_stage_offline_deterministic_cycle_and_zero_forbidden_click
             "redeemCode": True,
         },
     }
-    projection = project_scheduling_config(desired_config)
+    registry = build_default_module_registry()
+    projection = project_scheduling_config(desired_config, module_registry=registry)
     safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch=epoch, sink=sink)
-    full_pipe = Full7StagePipeline(
+    orch = CycleOrchestrator(
+        registry=registry,
         ports=bundle.ports,
         safety=safety,
         sink=sink,
         account_id=account_id,
         projection=projection,
+        ship_depart_settle_s=0.0,
+        floater_scan_frames=3,
     )
 
     checkpoints_hit: list[str] = []
 
-    async def _on_s1(_s0, _s1):
+    async def _on_s1(_ctx: CycleContext):
         checkpoints_hit.append("stage1_done")
 
-    async def _on_s5(_s02, _s3, _s4, _s5):
+    async def _on_s5(_ctx: CycleContext):
         checkpoints_hit.append("stage5_done")
 
-    outcome = await full_pipe.run_full_cycle(
+    outcome = await orch.run_guarded_cycle(
         desired_config=desired_config,
-        ship_depart_settle_s=0.0,
-        floater_scan_frames=3,
         on_stage1_completed=_on_s1,
         on_stage5_completed=_on_s5,
     )
 
     assert outcome.status == "completed"
     assert checkpoints_hit == ["stage1_done", "stage5_done"]
-    full_res: FullCycleResult = outcome.result
-    assert isinstance(full_res, FullCycleResult)
+    ctx: CycleContext = outcome.result
+    assert isinstance(ctx, CycleContext)
 
     # 阶段 0：完成每日固定减时 1200s 校准，布匹入选预判秒产
-    assert full_res.stages_0_to_2.stage0.calibration.total_fixed_reduction_secs == 1200
-    assert "布匹" in full_res.stages_0_to_2.predicted_instant_items
+    assert ctx.calibration is not None
+    assert ctx.calibration.total_fixed_reduction_secs == 1200
+    assert "布匹" in ctx.predicted_instant_items
     # 阶段 1：农田收割 + 工厂闭环 + 资源收集器
-    assert full_res.stages_0_to_2.stage1.farm.harvested_plots == 1
-    assert full_res.stages_0_to_2.stage1.collector.claimed is True
+    assert ctx.farm_harvest is not None and ctx.farm_harvest.harvested_plots == 1
+    assert ctx.collector is not None and ctx.collector.claimed is True
     # 阶段 2：贸易泊位 1 缺布匹 2 -> 计入秒产缺口
-    assert full_res.stages_0_to_2.stage2.instant_craft_gaps.get("布匹") == 2
+    assert ctx.instant_craft_gaps.get("布匹") == 2
     # 阶段 3：碎布 < 80% 触发拾荒自动补采
-    assert full_res.stages_3_to_6.stage3.scenes_entered == ("拾荒",)
-    assert full_res.stages_3_to_6.stage3.gained_materials["碎布"] == 250
+    assert ctx.gather_scenes_entered == ("拾荒",)
+    assert ctx.gained_materials["碎布"] == 250
     # 阶段 4：农田按 custom 补种小麦 2 块并落盘 + 工厂秒产原地搓齐布匹
-    assert full_res.stages_3_to_6.stage4.farm.planted_by_crop == {"小麦": 2}
-    assert full_res.stages_3_to_6.stage4.instant_crafted_totals["布匹"] >= 2
+    assert ctx.farm_replant is not None and ctx.farm_replant.planted_by_crop == {"小麦": 2}
+    assert ctx.instant_crafted_totals["布匹"] >= 2
     # 阶段 5：阶段 4 秒产凑齐泊位 1 整船，恰好触发 1 次轻量回头装船发船
-    assert full_res.stages_3_to_6.stage5.triggered is True
-    assert full_res.stages_3_to_6.stage5.backtrack_count == 1
-    assert full_res.stages_3_to_6.stage5.trade_berths_completed == (1,)
+    assert ctx.backtrack_triggered is True
+    trade_bt = ctx.backtrack_results.get("island.cargo") or {}
+    assert tuple(trade_bt.get("berths_completed") or ()) == (1,)
     # 阶段 6：外海漂浮物 + 挂机宝箱 + 设施气泡 + 试炼纯免费 1 次 + 20:00 任务 + 兑换码核销成功
-    s6 = full_res.stages_3_to_6.stage6
-    assert s6.floaters.scanned is True and s6.floaters.floaters_clicked >= 1
-    assert s6.idle_chest.claimed is True
-    assert s6.facility_bubbles.claimed is True
-    assert s6.trials.total_sweeps_done == 1
-    assert s6.evening_tasks.claimed is True
-    assert s6.redeem_codes.attempted_count == 1
-    assert s6.redeem_codes.attempts[0].status == "redeemed"
-    assert full_res.has_active_work_for_busy_cooldown is True
+    welfare_out = ctx.get_module_output("welfare.daily")
+    trials_out = ctx.get_module_output("battle.trial")
+    assert ctx.floater_result is not None
+    assert ctx.floater_result.scanned is True and ctx.floater_result.floaters_clicked >= 1
+    assert welfare_out.idle_chest.claimed is True
+    assert ctx.facility_bubbles is not None and ctx.facility_bubbles.claimed is True
+    assert trials_out.total_sweeps_done == 1
+    assert welfare_out.evening_tasks.claimed is True
+    assert welfare_out.redeem_codes.attempted_count == 1
+    assert welfare_out.redeem_codes.attempts[0].status == "redeemed"
+    assert ctx.compute_has_active_work_for_busy_cooldown() is True
 
     # 全程 100% 零命中 9 类付费硬黑名单，且流/按键完全释放
     assert bundle.window.is_streaming() is False
@@ -363,7 +371,6 @@ async def test_full_7_stage_human_yield_interrupt_mid_stage6_stream_restarts_cle
     tmp_path: Path,
 ) -> None:
     """阶段 6 外海 6 FPS SCStream 扫描期间触发人类键鼠人工退让，立即停流零额外点击退让，空闲后重过干净 HUD 门禁重开新轮并顺利完结。"""
-    from backend.engine.stage3_6_pipeline import Full7StagePipeline
 
     store, sink, account_id = _create_account_and_sink(tmp_path)
     epoch = "ep-full7-yield"
@@ -417,7 +424,8 @@ async def test_full_7_stage_human_yield_interrupt_mid_stage6_stream_restarts_cle
         "battle": {"stage": {"afk": {"enabled": False}}, "trial": {"enabled": False}},
         "welfare": {"otherRewards": False, "dailyTask": False, "mainTask": False, "redeemCode": False},
     }
-    projection = project_scheduling_config(desired_config)
+    registry = build_default_module_registry()
+    projection = project_scheduling_config(desired_config, module_registry=registry)
     safety = SafetyRuntime(
         ports=bundle.ports,
         account_id=account_id,
@@ -425,18 +433,17 @@ async def test_full_7_stage_human_yield_interrupt_mid_stage6_stream_restarts_cle
         sink=sink,
         config=SafetyRuntimeConfig(foreground_idle_resume_s=1.0, wait_poll_step_s=0.25),
     )
-    full_pipe = Full7StagePipeline(
+    orch = CycleOrchestrator(
+        registry=registry,
         ports=bundle.ports,
         safety=safety,
         sink=sink,
         account_id=account_id,
         projection=projection,
-    )
-
-    outcome = await full_pipe.run_full_cycle(
-        desired_config=desired_config,
         floater_scan_frames=3,
     )
+
+    outcome = await orch.run_guarded_cycle(desired_config=desired_config)
 
     assert outcome.status == "restarted_and_completed"
     assert outcome.yield_count == 1
@@ -444,6 +451,7 @@ async def test_full_7_stage_human_yield_interrupt_mid_stage6_stream_restarts_cle
     assert outcome.hud_gate_runs >= 2
     assert bundle.window.is_streaming() is False
     assert bundle.raw_input.is_mouse_pressed is False
-    assert isinstance(outcome.result, FullCycleResult)
-    assert outcome.result.stages_3_to_6.stage6.floaters.scanned is True
+    assert isinstance(outcome.result, CycleContext)
+    assert outcome.result.floater_result is not None
+    assert outcome.result.floater_result.scanned is True
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)

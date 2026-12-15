@@ -10,6 +10,20 @@ import cv2
 import numpy as np
 import pytest
 
+from backend.engine.core import (
+    CycleContext,
+    CycleOrchestrator,
+    ModuleRegistry,
+    StageSlot,
+)
+from backend.engine.mock_engine import format_shanghai_day
+from backend.engine.modules.guild.order import GuildOrderModule
+from backend.engine.modules.island.basic import IslandBasicModule
+from backend.engine.modules.island.building import IslandBuildingModule
+from backend.engine.modules.island.cargo import IslandCargoModule
+from backend.engine.modules.island.factory import IslandFactoryModule
+from backend.engine.modules.island.farm import IslandFarmModule
+from backend.engine.modules.island.resident import IslandResidentModule
 from backend.engine.pipeline_types import (
     CollectorSnapshot,
     FarmHarvestSnapshot,
@@ -140,7 +154,6 @@ async def test_stage2_topological_net_gap_deducts_in_progress_and_farm_ledger_an
     with_farm_ledger_wheat: bool,
 ) -> None:
     """拓扑净缺口正确扣减在产父配方与农田台账在种产额（冷启动未知云朵保守按 0），并精准拆出秒产/长耗时/农田/基础原料账本。"""
-    from backend.engine.stage0_2_pipeline import Stage0To2Pipeline
 
     _, sink, account_id = _create_account_and_sink(tmp_path)
     tpl_store = VisionTemplateStore()
@@ -191,9 +204,19 @@ async def test_stage2_topological_net_gap_deducts_in_progress_and_farm_ledger_an
         },
         "guild": {"enabled": False, "order": False},
     }
-    projection = project_scheduling_config(cfg)
+    registry = ModuleRegistry(
+        [
+            IslandFarmModule(),
+            IslandFactoryModule(),
+            IslandCargoModule(),
+            GuildOrderModule(),
+            IslandResidentModule(),
+        ]
+    )
+    projection = project_scheduling_config(cfg, module_registry=registry)
     safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-gap", sink=sink)
-    pipeline = Stage0To2Pipeline(
+    orch = CycleOrchestrator(
+        registry=registry,
         ports=bundle.ports,
         safety=safety,
         sink=sink,
@@ -205,22 +228,6 @@ async def test_stage2_topological_net_gap_deducts_in_progress_and_farm_ledger_an
     in_prog = {"海藻酒": 1, "酒精": 1}
     if with_farm_ledger_wheat:
         in_prog["小麦"] = 5
-
-    stage1 = Stage1Result(
-        camera_reset=True,
-        farm=FarmHarvestSnapshot(
-            enabled=True,
-            growing_crop_yield_from_ledger={"小麦": 5} if with_farm_ledger_wheat else {},
-        ),
-        factories={},
-        visited_buildings=("金属厂",),
-        loop_closed=True,
-        degraded_buildings=(),
-        collector=CollectorSnapshot(attempted=True, claimed=False),
-        stock={"海藻酒": 1, "衣服": 0},
-        in_progress=in_prog,
-        free_slots_by_building={"海产厨房": 5, "农作物厨房": 5},
-    )
 
     # 固定减时 1320s (22分钟)：布匹(300s) & 鱼肠线(300s) 入选秒产；海藻酒(3600s) & 酒精(3600s) & 衣服(1800s) 为长耗时
     predicted_instant = predict_instant_craft_items(fixed_reduction_seconds=1320)
@@ -234,22 +241,43 @@ async def test_stage2_topological_net_gap_deducts_in_progress_and_farm_ledger_an
         predicted_instant_items=predicted_instant,
     )
 
-    res = await pipeline.run_stage2(stage1, calibration=cal)
+    ctx = CycleContext(
+        account_id=account_id,
+        epoch=safety.epoch,
+        day_key="2025-12-13",
+        desired_config=cfg,
+        projection=projection,
+        sink=sink,
+        ports=bundle.ports,
+        safety=safety,
+        registered_module_ids=frozenset(registry.module_ids),
+    )
+    await ctx.hydrate_persisted_state()
+    ctx.calibration = cal
+    ctx.predicted_instant_items = set(predicted_instant)
+    ctx.farm_harvest = FarmHarvestSnapshot(
+        enabled=True,
+        growing_crop_yield_from_ledger={"小麦": 5} if with_farm_ledger_wheat else {},
+    )
+    ctx.stock = {"海藻酒": 1, "衣服": 0}
+    ctx.in_progress = in_prog
+    ctx.free_slots_by_building = {"海产厨房": 5, "农作物厨房": 5}
+    await orch.run_stage_slot(StageSlot.FULFILLMENT, ctx)
 
     # 海藻酒：未满足 3 - 在产 1 = 净缺口 2；酒精：2*1 - 在产 1 = 净缺口 1；衣服：未满足 2 = 净缺口 2
-    assert res.long_craft_gaps["海藻酒"] == 2
-    assert res.long_craft_gaps["酒精"] == 1
-    assert res.long_craft_gaps["衣服"] == 2
+    assert ctx.long_craft_gaps["海藻酒"] == 2
+    assert ctx.long_craft_gaps["酒精"] == 1
+    assert ctx.long_craft_gaps["衣服"] == 2
 
     # 衣服净缺口 2 -> 展开 布匹 x2 与 鱼肠线 x2 -> 均命中当日秒产清单，必须分流到 instant_craft_gaps！
-    assert res.instant_craft_gaps == {"布匹": 2, "鱼肠线": 2}
-    assert res.instant_craft_gaps_by_building == {
+    assert ctx.instant_craft_gaps == {"布匹": 2, "鱼肠线": 2}
+    assert ctx.instant_craft_gaps_by_building == {
         "材料厂": {"布匹": 2},
         "切鱼厂": {"鱼肠线": 2},
     }
 
     # 基础原料净缺口：海藻(2*6=12), 玻璃(1*20=20), 木材(1*20=20), 塑料(2*10=20), 碎布(2*20=40), 鱼(2*20=40)
-    assert res.gatherable_net_gaps == {
+    assert ctx.gatherable_net_gaps == {
         "海藻": 12,
         "玻璃": 20,
         "木材": 20,
@@ -260,15 +288,15 @@ async def test_stage2_topological_net_gap_deducts_in_progress_and_farm_ledger_an
 
     if with_farm_ledger_wheat:
         # 农田台账 1 块小麦产额 5 覆盖酒精所需 3 小麦 -> 农田净缺口为 0，不触发小麦种子/绿洲原种需求
-        assert res.farm_crop_gaps == {}
-        assert "小麦种子" not in res.long_craft_gaps
-        assert res.restricted_raw_needs == {}
+        assert ctx.farm_crop_gaps == {}
+        assert "小麦种子" not in ctx.long_craft_gaps
+        assert ctx.restricted_raw_needs == {}
     else:
         # 冷启动未知云朵保守按 0 -> 小麦净缺口 3 -> 需 1 块地 -> 触发 1 个小麦种子 -> 需 1700 绿洲原种
-        assert res.farm_crop_gaps["小麦"].net_gap == 3
-        assert res.farm_crop_gaps["小麦"].plots_needed == 1
-        assert res.long_craft_gaps["小麦种子"] == 1
-        assert res.restricted_raw_needs == {"绿洲原种": 1700}
+        assert ctx.farm_crop_gaps["小麦"].net_gap == 3
+        assert ctx.farm_crop_gaps["小麦"].plots_needed == 1
+        assert ctx.long_craft_gaps["小麦种子"] == 1
+        assert ctx.restricted_raw_needs == {"绿洲原种": 1700}
 
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
@@ -276,7 +304,6 @@ async def test_stage2_topological_net_gap_deducts_in_progress_and_farm_ledger_an
 @pytest.mark.asyncio
 async def test_stage2_resident_filters_and_trade_daily_load_limit(tmp_path: Path) -> None:
     """验证贸易每日装货上限截断并建立预留，以及居民订单 blockedMaterials / stockThreshold 过滤生效。"""
-    from backend.engine.stage0_2_pipeline import Stage0To2Pipeline
 
     _, sink, account_id = _create_account_and_sink(tmp_path)
     tpl_store = VisionTemplateStore()
@@ -342,33 +369,45 @@ async def test_stage2_resident_filters_and_trade_daily_load_limit(tmp_path: Path
         },
         "guild": {"enabled": False, "order": False},
     }
-    pipeline = Stage0To2Pipeline(
+    registry = ModuleRegistry(
+        [
+            IslandFactoryModule(),
+            IslandCargoModule(),
+            IslandResidentModule(),
+        ]
+    )
+    safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-flt", sink=sink)
+    projection = project_scheduling_config(cfg, module_registry=registry)
+    orch = CycleOrchestrator(
+        registry=registry,
         ports=bundle.ports,
-        safety=SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-flt", sink=sink),
+        safety=safety,
         sink=sink,
         account_id=account_id,
-        projection=project_scheduling_config(cfg),
+        projection=projection,
     )
-    stage1 = Stage1Result(
-        camera_reset=True,
-        farm=FarmHarvestSnapshot(enabled=False),
-        factories={},
-        visited_buildings=(),
-        loop_closed=True,
-        degraded_buildings=(),
-        collector=CollectorSnapshot(),
-        stock={"酒精": 5, "小麦种子": 6, "衣服": 5, "海藻酒": 5},
-        in_progress={},
-        free_slots_by_building={},
+    ctx = CycleContext(
+        account_id=account_id,
+        epoch=safety.epoch,
+        day_key=format_shanghai_day(bundle.clock.now_ms()),
+        desired_config=cfg,
+        projection=projection,
+        sink=sink,
+        ports=bundle.ports,
+        safety=safety,
+        registered_module_ids=frozenset(registry.module_ids),
     )
+    await ctx.hydrate_persisted_state()
+    ctx.stock = {"酒精": 5, "小麦种子": 6, "衣服": 5, "海藻酒": 5}
+    await orch.run_stage_slot(StageSlot.FULFILLMENT, ctx)
+    trade_res = ctx.get_module_output("island.cargo")
+    resident_res = ctx.get_module_output("island.resident")
 
-    res = await pipeline.run_stage2(stage1)
-
-    assert res.trade.crates_loaded_now == 1
-    assert res.trade.daily_loads_used == 1
-    assert res.trade.reserved_inventory == {"小麦种子": 2}
-    assert res.resident.submitted_count == 0
-    reasons = {r.skipped_reason for r in res.resident.records}
+    assert trade_res.crates_loaded_now == 1
+    assert trade_res.daily_loads_used == 1
+    assert trade_res.reserved_inventory == {"小麦种子": 2}
+    assert resident_res.submitted_count == 0
+    reasons = {r.skipped_reason for r in resident_res.records}
     assert "blocked_material" in reasons
     assert "below_stock_threshold" in reasons
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
@@ -379,7 +418,6 @@ async def test_stages_0_to_2_guarded_cycle_restarts_from_clean_hud_after_human_y
     tmp_path: Path,
 ) -> None:
     """全流程受 SafetyRuntime 约束：阶段 1 中途遇人工键鼠活动原地退让，空闲恢复后强制重过干净 HUD 门禁重开新轮并完整跑通阶段 0–2。"""
-    from backend.engine.stage0_2_pipeline import Stage0To2Pipeline
 
     _, sink, account_id = _create_account_and_sink(tmp_path)
     tpl_store = VisionTemplateStore()
@@ -461,15 +499,44 @@ async def test_stages_0_to_2_guarded_cycle_restarts_from_clean_hud_after_human_y
         sink=sink,
         config=SafetyRuntimeConfig(foreground_idle_resume_s=1.0, wait_poll_step_s=0.25),
     )
-    pipeline = Stage0To2Pipeline(
+    registry = ModuleRegistry(
+        [
+            IslandBasicModule(),
+            IslandFarmModule(),
+            IslandFactoryModule(),
+            IslandBuildingModule(),
+            IslandCargoModule(),
+        ]
+    )
+    projection = project_scheduling_config(cfg, module_registry=registry)
+    orch = CycleOrchestrator(
+        registry=registry,
         ports=bundle.ports,
         safety=safety,
         sink=sink,
         account_id=account_id,
-        projection=project_scheduling_config(cfg),
+        projection=projection,
     )
 
-    outcome = await pipeline.run_stages_0_to_2(desired_config=cfg)
+    async def _run_s0_to_s2(_round_idx: int) -> CycleContext:
+        ctx_r = CycleContext(
+            account_id=account_id,
+            epoch=safety.epoch,
+            day_key=format_shanghai_day(bundle.clock.now_ms()),
+            desired_config=cfg,
+            projection=projection,
+            sink=sink,
+            ports=bundle.ports,
+            safety=safety,
+            registered_module_ids=frozenset(registry.module_ids),
+        )
+        await ctx_r.hydrate_persisted_state()
+        await orch.run_stage_slot(StageSlot.CALIBRATION, ctx_r)
+        await orch.run_stage_slot(StageSlot.OBSERVATION, ctx_r)
+        await orch.run_stage_slot(StageSlot.FULFILLMENT, ctx_r)
+        return ctx_r
+
+    outcome = await safety.run_guarded_cycle(_run_s0_to_s2, desired_config=cfg)
 
     assert outcome.status == "restarted_and_completed"
     assert outcome.yield_count == 1
@@ -477,7 +544,8 @@ async def test_stages_0_to_2_guarded_cycle_restarts_from_clean_hud_after_human_y
     assert outcome.hud_gate_runs == 2
     assert outcome.result is not None
     # 第 2 轮阶段 0 直接命中第 1 轮已落盘的当日台账（900s），不再重复访问指挥中心与藏品
-    assert outcome.result.stage0.calibration.from_cache is True
-    assert outcome.result.stage0.calibration.total_fixed_reduction_secs == 900
-    assert outcome.result.stage1.stock["粗铁"] == 12
+    assert outcome.result.calibration is not None
+    assert outcome.result.calibration.from_cache is True
+    assert outcome.result.calibration.total_fixed_reduction_secs == 900
+    assert outcome.result.stock["粗铁"] == 12
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)

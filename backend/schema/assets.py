@@ -6,7 +6,7 @@ import copy
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 DEFAULT_ASSETS_DIR = Path(__file__).resolve().parents[1] / "assets"
 
@@ -21,6 +21,7 @@ REQUIRED_ASSET_FILES: tuple[str, ...] = (
     "world-map-scenario-1.json",
     "evt-state.sanitized.json",
     "evt-history.sanitized.json",
+    "capabilities.json",
 )
 
 
@@ -37,6 +38,7 @@ class StaticAssetBundle:
     world_map_scenario_1: dict[str, Any]
     evt_state_sample: dict[str, Any]
     evt_history_sample: dict[str, Any]
+    capabilities: dict[str, Any]
     recipes: dict[str, Any]
     health_summary: dict[str, Any]
 
@@ -65,6 +67,117 @@ def _read_json_file(assets_dir: Path, filename: str) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise RuntimeError(f"静态资产顶层结构必须为 JSON 对象: {filename}")
     return data
+
+
+def _validate_str_mapping(
+    raw: Any, field_name: str, *, allow_empty: bool = False
+) -> dict[str, str]:
+    if not isinstance(raw, Mapping) or (not allow_empty and len(raw) == 0):
+        raise RuntimeError(f"capabilities.json 缺少有效的 {field_name} 字符串映射")
+    result: dict[str, str] = {}
+    for k, v in raw.items():
+        if not isinstance(k, str) or not k.strip() or not isinstance(v, str) or not v.strip():
+            raise RuntimeError(f"capabilities.json 的 {field_name} 包含非法的空键或非字符串值: {k!r}")
+        result[k] = v
+    return result
+
+
+def _validate_str_list_mapping(
+    raw: Any, field_name: str, *, allow_empty_dict: bool = True
+) -> dict[str, list[str]]:
+    if not isinstance(raw, Mapping) or (not allow_empty_dict and len(raw) == 0):
+        raise RuntimeError(f"capabilities.json 缺少有效的 {field_name} 列表映射")
+    result: dict[str, list[str]] = {}
+    for k, v in raw.items():
+        if not isinstance(k, str) or not k.strip() or not isinstance(v, list) or len(v) == 0:
+            raise RuntimeError(f"capabilities.json 的 {field_name} 条目必须为非空字符串列表: {k!r}")
+        cleaned: list[str] = []
+        for item in v:
+            if not isinstance(item, str) or not item.strip():
+                raise RuntimeError(f"capabilities.json 的 {field_name}[{k!r}] 包含非法元素: {item!r}")
+            cleaned.append(item)
+        result[k] = cleaned
+    return result
+
+
+def validate_capabilities_asset(
+    data: Mapping[str, Any],
+    *,
+    schema: Mapping[str, Any] | None = None,
+    module_projections: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """校验 capabilities.json 静态能力真值资产的完整性与跨资产一致性。"""
+    if data.get("schemaVersion") != 1:
+        raise RuntimeError("capabilities.json 必须声明 schemaVersion=1")
+
+    sections = _validate_str_mapping(data.get("sections"), "sections")
+    demand_sources = _validate_str_mapping(data.get("demandSources"), "demandSources")
+    log_cards = _validate_str_mapping(data.get("logCards"), "logCards")
+    card_aliases = _validate_str_list_mapping(
+        data.get("cardAliases"), "cardAliases", allow_empty_dict=False
+    )
+    alias_to_canonical = _validate_str_mapping(
+        data.get("aliasToCanonical"), "aliasToCanonical", allow_empty=True
+    )
+    composite_sections = _validate_str_list_mapping(
+        data.get("compositeSections"), "compositeSections"
+    )
+    composite_log_cards = _validate_str_list_mapping(
+        data.get("compositeLogCards"), "compositeLogCards"
+    )
+
+    if schema is not None:
+        expected_sections = {
+            f"{tab['key']}:{grp['label']}"
+            for tab in schema.get("tabs", [])
+            for grp in tab.get("groups", [])
+        }
+        missing_sections = sorted(expected_sections - set(sections.keys()))
+        if missing_sections:
+            raise RuntimeError(
+                f"capabilities.json 缺少 schema.json 中的配置分组映射: {missing_sections[:5]}"
+            )
+
+    if module_projections is not None:
+        expected_cards = {
+            str(m["name"])
+            for m in module_projections.get("modules", [])
+            if isinstance(m, Mapping) and m.get("name")
+        }
+        missing_cards = sorted(expected_cards - set(log_cards.keys()))
+        if missing_cards:
+            raise RuntimeError(
+                f"capabilities.json 缺少 module-projections.json 中的日志卡片映射: {missing_cards[:5]}"
+            )
+
+    missing_composite_sections = sorted(set(composite_sections.keys()) - set(sections.keys()))
+    if missing_composite_sections:
+        raise RuntimeError(
+            f"capabilities.json 的 compositeSections 引用了未知配置分组: {missing_composite_sections}"
+        )
+
+    missing_composite_cards = sorted(set(composite_log_cards.keys()) - set(log_cards.keys()))
+    if missing_composite_cards:
+        raise RuntimeError(
+            f"capabilities.json 的 compositeLogCards 引用了未知日志卡片: {missing_composite_cards}"
+        )
+
+    return {
+        "schemaVersion": 1,
+        "sections": sections,
+        "demandSources": demand_sources,
+        "logCards": log_cards,
+        "cardAliases": card_aliases,
+        "aliasToCanonical": alias_to_canonical,
+        "compositeSections": composite_sections,
+        "compositeLogCards": composite_log_cards,
+    }
+
+
+def load_capabilities_asset(assets_dir: Path | None = None) -> dict[str, Any]:
+    """独立加载并校验 capabilities.json（供能力解析模块作为默认单一真值源使用）。"""
+    target_dir = Path(assets_dir) if assets_dir is not None else DEFAULT_ASSETS_DIR
+    return validate_capabilities_asset(_read_json_file(target_dir, "capabilities.json"))
 
 
 def load_static_asset_bundle(assets_dir: Path | None = None) -> StaticAssetBundle:
@@ -135,6 +248,12 @@ def load_static_asset_bundle(assets_dir: Path | None = None) -> StaticAssetBundl
     history_data = evt_history_sample.get("data", {})
     if state_data.get("protocol") != 2 or history_data.get("protocol") != 2:
         raise RuntimeError("运行态脱敏样本协议版本必须为 protocol=2")
+
+    capabilities = validate_capabilities_asset(
+        loaded["capabilities.json"],
+        schema=schema,
+        module_projections=module_projections,
+    )
 
     from backend.engine.scheduling_projector import load_and_validate_recipe_catalog
 
@@ -211,6 +330,15 @@ def load_static_asset_bundle(assets_dir: Path | None = None) -> StaticAssetBundl
             "evtHistoryEventCount": len(history_data.get("events", [])),
         },
         "recipes": recipe_summary,
+        "capabilities": {
+            "schemaVersion": capabilities["schemaVersion"],
+            "sectionCount": len(capabilities["sections"]),
+            "demandSourceCount": len(capabilities["demandSources"]),
+            "logCardCount": len(capabilities["logCards"]),
+            "compositeSectionCount": len(capabilities["compositeSections"]),
+            "compositeLogCardCount": len(capabilities["compositeLogCards"]),
+            "aliasCount": len(capabilities["aliasToCanonical"]),
+        },
     }
 
     return StaticAssetBundle(
@@ -225,6 +353,7 @@ def load_static_asset_bundle(assets_dir: Path | None = None) -> StaticAssetBundl
         world_map_scenario_1=world_map_s1,
         evt_state_sample=evt_state_sample,
         evt_history_sample=evt_history_sample,
+        capabilities=capabilities,
         recipes=recipe_catalog,
         health_summary=health_summary,
     )
