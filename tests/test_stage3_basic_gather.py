@@ -1,4 +1,4 @@
-"""公共接缝测试（Ticket #38 Slice 1）：阶段 3 基础原料 < 80% / gatherable 缺口主动自动补采、氧气耗尽与全满仓跳过。"""
+"""公共接缝测试（Ticket #38 Slice 1 -> #65 三模块新契约迁移）：阶段 3 拾荒/钓鱼/潜水主动自动补采、氧气耗尽与全满仓跳过。"""
 
 from __future__ import annotations
 
@@ -14,11 +14,15 @@ from backend.engine.core import (
     StageSlot,
 )
 from backend.engine.mock_engine import format_shanghai_day
-from backend.engine.modules.island.gather import IslandGatherModule
-from backend.engine.pipeline_types import Stage3Result
+from backend.engine.modules.island.gather import (
+    GATHER_AUTO_GEAR_ROI,
+    IslandDivingModule,
+    IslandFishingModule,
+    IslandSalvageModule,
+)
 from backend.engine.protocol import EngineSink
 from backend.engine.safety_runtime import SafetyRuntime
-from backend.engine.scheduling_projector import TopologicalGapPlan, project_scheduling_config
+from backend.engine.scheduling_projector import project_scheduling_config
 from backend.store.database import StateStore
 from backend.vision.calibration import REF_WIN_H, REF_WIN_W
 from backend.vision.ports import OcrLine
@@ -42,9 +46,16 @@ def _make_clean_hud_frame(store: VisionTemplateStore) -> np.ndarray:
     return frame
 
 
-def _make_subscene_frame(store: VisionTemplateStore, color: tuple[int, int, int]) -> np.ndarray:
+def _make_subscene_frame(
+    store: VisionTemplateStore,
+    color: tuple[int, int, int],
+    *,
+    gear_luma: int = 100,
+) -> np.ndarray:
     frame = np.full((REF_WIN_H, REF_WIN_W, 3), color, dtype=np.uint8)
     _paste_anchor(frame, store, "red_back_btn")
+    gx1, gy1, gx2, gy2 = GATHER_AUTO_GEAR_ROI
+    frame[gy1:gy2, gx1:gx2] = (gear_luma, gear_luma, gear_luma)
     return frame
 
 
@@ -73,8 +84,14 @@ async def _run_modular_stage3(
     desired_config: dict,
     stock: dict[str, int] | None = None,
     gatherable_net_gaps: dict[str, int] | None = None,
-) -> tuple[CycleContext, Stage3Result]:
-    registry = ModuleRegistry([IslandGatherModule()])
+) -> CycleContext:
+    registry = ModuleRegistry(
+        [
+            IslandSalvageModule(exit_settle_s=0.0),
+            IslandFishingModule(exit_settle_s=0.0),
+            IslandDivingModule(exit_settle_s=0.0),
+        ]
+    )
     projection = project_scheduling_config(desired_config, module_registry=registry)
     orch = CycleOrchestrator(
         registry=registry,
@@ -83,6 +100,7 @@ async def _run_modular_stage3(
         sink=sink,
         account_id=account_id,
         projection=projection,
+        post_click_settle_s=0.0,
     )
     ctx = CycleContext(
         account_id=account_id,
@@ -93,15 +111,14 @@ async def _run_modular_stage3(
         sink=sink,
         ports=bundle.ports,
         safety=safety,
+        post_click_settle_s=0.0,
         registered_module_ids=frozenset(registry.module_ids),
     )
     await ctx.hydrate_persisted_state()
     ctx.stock = dict(stock or {})
     ctx.gatherable_net_gaps = dict(gatherable_net_gaps or {})
     await orch.run_stage_slot(StageSlot.GATHER, ctx)
-    res = ctx.get_module_output("island.gather")
-    assert isinstance(res, Stage3Result)
-    return ctx, res
+    return ctx
 
 
 @pytest.mark.asyncio
@@ -137,7 +154,7 @@ async def test_stage3_all_full_warehouse_skips_all_gather_scenes_with_zero_click
         "gather": {"salvage": True, "fishing": True, "diving": True, "floater": False}
     }
     safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-s3-full", sink=sink)
-    _ctx, res = await _run_modular_stage3(
+    ctx = await _run_modular_stage3(
         bundle=bundle,
         safety=safety,
         sink=sink,
@@ -147,12 +164,12 @@ async def test_stage3_all_full_warehouse_skips_all_gather_scenes_with_zero_click
         gatherable_net_gaps={"木材": 20, "鱼": 30},
     )
 
-    assert res.all_full_skipped is True
-    assert res.scenes_entered == ()
-    assert res.gained_materials == {}
+    assert ctx.all_raw_full is True
+    assert ctx.gather_scenes_entered == ()
+    assert ctx.gained_materials == {}
     assert len(bundle.raw_input.clicks) == 0
-    assert res.updated_stock["木材"] == 500
-    assert res.updated_stock["鱼"] == 500
+    assert ctx.stock["木材"] == 500
+    assert ctx.stock["鱼"] == 500
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
 
@@ -165,22 +182,37 @@ async def test_stage3_triggers_salvage_below_80pct_and_fishing_on_gap_and_skips_
     _, sink, account_id = _create_account_and_sink(tmp_path)
     tpl_store = VisionTemplateStore()
     f_hud = _make_clean_hud_frame(tpl_store)
-    f_salvage_init = _make_subscene_frame(tpl_store, (70, 95, 120))
-    f_salvage_done = _make_subscene_frame(tpl_store, (72, 98, 122))
-    f_fish_init = _make_subscene_frame(tpl_store, (65, 110, 130))
-    f_fish_full = _make_subscene_frame(tpl_store, (68, 112, 132))
+    f_modal = np.full((REF_WIN_H, REF_WIN_W, 3), (45, 50, 58), dtype=np.uint8)
+    f_salvage_static = _make_subscene_frame(tpl_store, (70, 95, 120), gear_luma=60)
+    f_salvage_spin = _make_subscene_frame(tpl_store, (70, 95, 120), gear_luma=210)
+    f_fish_static = _make_subscene_frame(tpl_store, (65, 110, 130), gear_luma=60)
+    f_fish_spin = _make_subscene_frame(tpl_store, (65, 110, 130), gear_luma=210)
 
     bundle = build_offline_platform_ports(
         frames=[
             ("hud_init", f_hud),
-            # 拾荒：初始未开自动 -> 开启自动后轮询达标 -> 返回过干净 HUD 门禁
-            ("salvage_init", f_salvage_init),
-            ("salvage_poll_1", f_salvage_done),
-            ("hud_after_salvage", f_hud),
-            # 钓鱼：初始未开自动 -> 开启自动后轮询满仓 -> 返回过干净 HUD 门禁
-            ("fish_init", f_fish_init),
-            ("fish_poll_1", f_fish_full),
-            ("hud_after_fish", f_hud),
+            # 拾荒 4 步导航 -> 静态进场 -> 点击自动后旋转 -> 轮询达标 -> 退回干净 HUD 复采真实差额
+            ("salvage_storage", f_modal),
+            ("salvage_go_get", f_modal),
+            ("salvage_centered", f_hud),
+            ("salvage_entry", f_salvage_static),
+            ("salvage_mad1", f_salvage_static),
+            ("salvage_mad2_a", f_salvage_static),
+            ("salvage_mad2_b", f_salvage_spin),
+            ("salvage_poll_1", f_salvage_spin),
+            ("hud_after_salvage_back", f_hud),
+            ("hud_after_salvage_gate", f_hud),
+            # 钓鱼 4 步导航 -> 静态进场 -> 点击自动后旋转 -> 轮询满仓 -> 退回干净 HUD 复采真实差额
+            ("fish_storage", f_modal),
+            ("fish_go_get", f_modal),
+            ("fish_centered", f_hud),
+            ("fish_entry", f_fish_static),
+            ("fish_mad1", f_fish_static),
+            ("fish_mad2_a", f_fish_static),
+            ("fish_mad2_b", f_fish_spin),
+            ("fish_poll_1", f_fish_spin),
+            ("hud_after_fish_back", f_hud),
+            ("hud_after_fish_gate", f_hud),
         ],
         template_store=tpl_store,
         jitter_scale=0.0,
@@ -198,24 +230,57 @@ async def test_stage3_triggers_salvage_below_80pct_and_fishing_on_gap_and_skips_
             OcrLine("海藻: 450/500", 0.99),
         ],
     )
-    bundle.ocr.register("salvage_init", "gather_auto_btn", [OcrLine("自动", 0.99)])
+    for fid in ("salvage_storage", "fish_storage"):
+        bundle.ocr.register(fid, "resource_storage_title", [OcrLine("资源储量", 0.99)])
+    for fid in ("salvage_go_get", "fish_go_get"):
+        bundle.ocr.register(fid, "go_get_modal_title", [OcrLine("获取途径", 0.99)])
+    bundle.ocr.register("salvage_entry", "salvage_header", [OcrLine("拾荒收获", 0.99)])
     bundle.ocr.register(
         "salvage_poll_1",
-        "gather_salvage_status",
-        [OcrLine("木材 +150", 0.99), OcrLine("塑料 +30", 0.99)],
+        "salvage_capsules",
+        [
+            OcrLine("150", 0.99, bbox=(270, 355, 340, 385)),  # 木材 (cx=305 < 395)
+            OcrLine("30", 0.99, bbox=(455, 355, 515, 385)),   # 塑料 (cx=485)
+        ],
     )
-    bundle.ocr.register("fish_init", "gather_auto_btn", [OcrLine("自动", 0.99)])
     bundle.ocr.register(
-        "fish_poll_1",
-        "gather_fishing_status",
-        [OcrLine("鱼 +80 已满仓", 0.99)],
+        "hud_after_salvage_gate",
+        "basic_materials_bar",
+        [
+            OcrLine("鱼: 420/500", 0.99),
+            OcrLine("木材: 450/500", 0.99),
+            OcrLine("塑料: 480/500", 0.99),
+            OcrLine("碎布: 460/500", 0.99),
+            OcrLine("废金属: 450/500", 0.99),
+            OcrLine("玻璃: 460/500", 0.99),
+            OcrLine("海藻: 450/500", 0.99),
+        ],
+    )
+    bundle.ocr.register(
+        "fish_entry",
+        "fishing_bottom",
+        [OcrLine("图鉴", 0.99), OcrLine("自动", 0.99)],
+    )
+    bundle.ocr.register("fish_poll_1", "fishing_fish_count", [OcrLine("80", 0.99)])
+    bundle.ocr.register(
+        "hud_after_fish_gate",
+        "basic_materials_bar",
+        [
+            OcrLine("鱼: 500/500 已满仓", 0.99),
+            OcrLine("木材: 450/500", 0.99),
+            OcrLine("塑料: 480/500", 0.99),
+            OcrLine("碎布: 460/500", 0.99),
+            OcrLine("废金属: 450/500", 0.99),
+            OcrLine("玻璃: 460/500", 0.99),
+            OcrLine("海藻: 450/500", 0.99),
+        ],
     )
 
     desired_config = {
         "gather": {"salvage": True, "fishing": True, "diving": True, "floater": False}
     }
     safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-s3-run", sink=sink)
-    _ctx, res = await _run_modular_stage3(
+    ctx = await _run_modular_stage3(
         bundle=bundle,
         safety=safety,
         sink=sink,
@@ -225,9 +290,9 @@ async def test_stage3_triggers_salvage_below_80pct_and_fishing_on_gap_and_skips_
         gatherable_net_gaps={"鱼": 40},
     )
 
-    assert res.all_full_skipped is False
-    assert res.scenes_entered == ("拾荒", "钓鱼")
-    by_scene = {run.scene: run for run in res.scene_runs}
+    assert ctx.all_raw_full is False
+    assert ctx.gather_scenes_entered == ("拾荒", "钓鱼")
+    by_scene = {run.scene: run for run in ctx.gather_scene_runs}
     assert by_scene["拾荒"].entered is True
     assert by_scene["拾荒"].auto_enabled is True
     assert by_scene["拾荒"].stop_reason == "target_met"
@@ -239,10 +304,10 @@ async def test_stage3_triggers_salvage_below_80pct_and_fishing_on_gap_and_skips_
     assert by_scene["潜水"].entered is False
     assert by_scene["潜水"].skipped_reason == "above_threshold_and_no_gap"
 
-    # 内存库存同步更新（木材 300+150=450, 鱼 420+80=500）
-    assert res.updated_stock["木材"] == 450
-    assert res.updated_stock["塑料"] == 480
-    assert res.updated_stock["鱼"] == 500
+    # 返基地干净 HUD 零点击真实差额同步更新库存（木材 300+150=450, 塑料 450+30=480, 鱼 420+80=500）
+    assert ctx.stock["木材"] == 450
+    assert ctx.stock["塑料"] == 480
+    assert ctx.stock["鱼"] == 500
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
 
@@ -250,20 +315,26 @@ async def test_stage3_triggers_salvage_below_80pct_and_fishing_on_gap_and_skips_
 async def test_stage3_diving_stops_safely_on_oxygen_depleted_and_respects_config_switches(
     tmp_path: Path,
 ) -> None:
-    """潜水子场景在氧气耗尽时立即安全撤回并保留已采集增量；关闭开关的子场景严格跳过。"""
+    """潜水子场景在氧气耗尽时立即安全撤回并按返基地干净 HUD 真实差额保留增量；关闭开关的子场景严格跳过。"""
 
     _, sink, account_id = _create_account_and_sink(tmp_path)
     tpl_store = VisionTemplateStore()
     f_hud = _make_clean_hud_frame(tpl_store)
-    f_dive_init = _make_subscene_frame(tpl_store, (55, 85, 115))
-    f_dive_o2_zero = _make_subscene_frame(tpl_store, (55, 85, 115))
+    f_modal = np.full((REF_WIN_H, REF_WIN_W, 3), (45, 50, 58), dtype=np.uint8)
+    f_dive_a = _make_subscene_frame(tpl_store, (55, 85, 115), gear_luma=60)
+    f_dive_b = _make_subscene_frame(tpl_store, (55, 85, 115), gear_luma=210)
 
     bundle = build_offline_platform_ports(
         frames=[
             ("hud_init", f_hud),
-            ("dive_init", f_dive_init),
-            ("dive_o2_zero", f_dive_o2_zero),
-            ("hud_after_dive", f_hud),
+            ("dive_storage", f_modal),
+            ("dive_go_get", f_modal),
+            ("dive_centered", f_hud),
+            ("dive_entry", f_dive_a),
+            ("dive_mad_spin", f_dive_b),
+            ("dive_o2_zero", f_dive_a),
+            ("hud_after_dive_back", f_hud),
+            ("hud_after_dive_gate", f_hud),
         ],
         template_store=tpl_store,
         jitter_scale=0.0,
@@ -281,14 +352,29 @@ async def test_stage3_diving_stops_safely_on_oxygen_depleted_and_respects_config
             OcrLine("海藻: 100/500", 0.99),
         ],
     )
-    bundle.ocr.register("dive_init", "gather_auto_btn", [OcrLine("自动", 0.99)])
+    bundle.ocr.register("dive_storage", "resource_storage_title", [OcrLine("资源储量", 0.99)])
+    bundle.ocr.register("dive_go_get", "go_get_modal_title", [OcrLine("获取途径", 0.99)])
+    bundle.ocr.register(
+        "dive_entry",
+        "diving_top_anchor",
+        [OcrLine("氧气剩余", 0.99), OcrLine("00:08:00", 0.99)],
+    )
     bundle.ocr.register(
         "dive_o2_zero",
-        "gather_diving_status",
+        "diving_top_anchor",
+        [OcrLine("氧气剩余 00:00:00", 0.99)],
+    )
+    bundle.ocr.register(
+        "hud_after_dive_gate",
+        "basic_materials_bar",
         [
-            OcrLine("氧气剩余 00:00:00", 0.99),
-            OcrLine("废金属 +65", 0.99),
-            OcrLine("海藻 +40", 0.99),
+            OcrLine("鱼: 450/500", 0.99),
+            OcrLine("木材: 100/500", 0.99),
+            OcrLine("塑料: 450/500", 0.99),
+            OcrLine("碎布: 450/500", 0.99),
+            OcrLine("废金属: 265/500", 0.99),
+            OcrLine("玻璃: 450/500", 0.99),
+            OcrLine("海藻: 140/500", 0.99),
         ],
     )
 
@@ -296,7 +382,7 @@ async def test_stage3_diving_stops_safely_on_oxygen_depleted_and_respects_config
         "gather": {"salvage": False, "fishing": False, "diving": True, "floater": False}
     }
     safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-s3-dive", sink=sink)
-    _ctx, res = await _run_modular_stage3(
+    ctx = await _run_modular_stage3(
         bundle=bundle,
         safety=safety,
         sink=sink,
@@ -306,13 +392,13 @@ async def test_stage3_diving_stops_safely_on_oxygen_depleted_and_respects_config
         gatherable_net_gaps={"海藻": 20},
     )
 
-    assert res.scenes_entered == ("潜水",)
-    by_scene = {run.scene: run for run in res.scene_runs}
+    assert ctx.gather_scenes_entered == ("潜水",)
+    by_scene = {run.scene: run for run in ctx.gather_scene_runs}
     assert by_scene["拾荒"].entered is False
     assert by_scene["拾荒"].skipped_reason == "switch_disabled"
     assert by_scene["潜水"].entered is True
     assert by_scene["潜水"].stop_reason == "oxygen_depleted"
     assert by_scene["潜水"].hud_gate_passed_on_return is True
-    assert res.updated_stock["废金属"] == 265
-    assert res.updated_stock["海藻"] == 140
+    assert ctx.stock["废金属"] == 265
+    assert ctx.stock["海藻"] == 140
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)

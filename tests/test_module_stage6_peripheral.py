@@ -655,17 +655,20 @@ async def test_island_floater_module_shared_capability_full_warehouse_short_circ
 
     floater_mod = IslandFloaterModule()
     assert floater_mod.descriptor.module_id == "island.floater"
-    assert floater_mod.descriptor.capability_id == "island.gather"
-    assert floater_mod.descriptor.effective_capability_id == "island.gather"
+    assert floater_mod.descriptor.capability_id is None
+    assert floater_mod.descriptor.effective_capability_id == "island.floater"
     assert floater_mod.descriptor.target_card == "资源"
     assert floater_mod.descriptor.stage_slots == (StageSlot.PERIPHERAL,)
 
-    # 验证共享父能力键：点亮 island.gather 且不污染 56 项规范能力键集合
+    # 验证一等能力键：点亮 island.floater（隶属 62 项规范能力键集合），不借壳 island.gather，资源卡片为 partial
+    from backend.engine.capabilities import resolve_account_card_capabilities
+
     solo_registry = ModuleRegistry([floater_mod])
     caps = solo_registry.derive_capabilities()
     assert set(caps.keys()) == set(ALL_CAPABILITY_MODULE_IDS)
-    assert caps["island.gather"] == "connected"
-    assert "island.floater" not in caps
+    assert caps["island.floater"] == "connected"
+    assert caps["island.gather"] == "unimplemented"
+    assert resolve_account_card_capabilities("wechat_vision", caps)["资源"] == "partial"
 
     store, sink, acc_id, _, _ = _create_test_accounts(tmp_path)
     store.begin_account_start(acc_id)
@@ -1039,3 +1042,143 @@ async def test_island_floater_stream_interrupt_cleans_up_stream_and_restarts_wit
     assert ctx_final.floater_result is not None
     assert ctx_final.floater_result.scanned is True
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
+
+
+@pytest.mark.asyncio
+async def test_island_floater_lazy_samples_basic_materials_when_all_stage3_switches_off_and_short_circuits_when_full(
+    tmp_path: Path,
+) -> None:
+    """阶段 3 三个主动补采开关均关闭且未采样 material_statuses 时，阶段 6 漂浮物按需只读懒加载共享水位并在 7 类全满仓时准确短路。"""
+    from backend.engine.modules.island.floater import IslandFloaterModule
+    from backend.engine.modules.island.gather.diving import IslandDivingModule
+    from backend.engine.modules.island.gather.fishing import IslandFishingModule
+    from backend.engine.modules.island.gather.salvage import IslandSalvageModule
+
+    store, sink, acc_full, acc_not_full, _ = _create_test_accounts(tmp_path)
+    store.begin_account_start(acc_full)
+    await sink.activate_epoch(acc_full, "ep-flt-lazy-full")
+
+    tpl_store = VisionTemplateStore()
+    f_sea_hud = _make_sea_frame_with_floater(tpl_store, 470, 960)
+    t0_ms = _shanghai_ms(2025, 12, 13, 14, 0)
+
+    bundle_full = build_offline_platform_ports(
+        frames=[("sea_hud_full", f_sea_hud)],
+        template_store=tpl_store,
+        jitter_scale=0.0,
+        start_wall_ms=t0_ms,
+        repeat_last=True,
+    )
+    bundle_full.ocr.register(
+        "sea_hud_full",
+        "basic_materials_bar",
+        [
+            OcrLine("鱼: 500/500 已满仓", 0.99),
+            OcrLine("塑料: 500/500 已满仓", 0.99),
+            OcrLine("木材: 500/500 已满仓", 0.99),
+            OcrLine("碎布: 500/500 已满仓", 0.99),
+            OcrLine("废金属: 500/500 已满仓", 0.99),
+            OcrLine("玻璃: 500/500 已满仓", 0.99),
+            OcrLine("海藻: 500/500 已满仓", 0.99),
+        ],
+    )
+
+    registry = ModuleRegistry(
+        [
+            IslandSalvageModule(),
+            IslandFishingModule(),
+            IslandDivingModule(),
+            IslandFloaterModule(),
+        ]
+    )
+    cfg_only_floater = {
+        "gather": {
+            "salvage": False,
+            "fishing": False,
+            "diving": False,
+            "floater": True,
+            "floaterCollectWhenFull": False,
+        }
+    }
+    proj = project_scheduling_config(cfg_only_floater, module_registry=registry)
+    safety_full = SafetyRuntime(
+        ports=bundle_full.ports,
+        account_id=acc_full,
+        epoch="ep-flt-lazy-full",
+        sink=sink,
+    )
+    orch_full = CycleOrchestrator(
+        registry=registry,
+        ports=bundle_full.ports,
+        safety=safety_full,
+        sink=sink,
+        account_id=acc_full,
+        projection=proj,
+        floater_scan_frames=3,
+    )
+
+    out_full = await orch_full.run_guarded_cycle(desired_config=cfg_only_floater)
+    assert out_full.status == "completed"
+    ctx_full: CycleContext = out_full.result
+    # 阶段 3 全部因 switch_disabled 跳过，阶段 6 漂浮物按需懒加载 7 类水位后准确满仓短路
+    assert ctx_full.material_statuses_sampled is True
+    assert ctx_full.all_raw_full is True
+    assert ctx_full.gather_scenes_entered == ()
+    assert "island.floater" in ctx_full.skipped_modules
+    assert ctx_full.floater_result is not None
+    assert ctx_full.floater_result.scanned is False
+    assert ctx_full.floater_result.skipped_reason == "warehouse_full"
+    assert bundle_full.window.stream_start_count == 0
+    assert len(bundle_full.raw_input.clicks) == 0
+
+    # 未满仓场景：同样三主动开关全关，懒加载读到未满仓后正常开流打捞
+    store.begin_account_stop(acc_full)
+    store.complete_account_stop_sync(acc_full)
+    store.begin_account_start(acc_not_full)
+    await sink.activate_epoch(acc_not_full, "ep-flt-lazy-open")
+    bundle_open = build_offline_platform_ports(
+        frames=[("sea_hud_open", f_sea_hud)],
+        template_store=tpl_store,
+        jitter_scale=0.0,
+        start_wall_ms=t0_ms,
+        repeat_last=True,
+    )
+    bundle_open.ocr.register(
+        "sea_hud_open",
+        "basic_materials_bar",
+        [
+            OcrLine("鱼: 200/500", 0.99),
+            OcrLine("塑料: 500/500 已满仓", 0.99),
+            OcrLine("木材: 500/500 已满仓", 0.99),
+            OcrLine("碎布: 500/500 已满仓", 0.99),
+            OcrLine("废金属: 500/500 已满仓", 0.99),
+            OcrLine("玻璃: 500/500 已满仓", 0.99),
+            OcrLine("海藻: 500/500 已满仓", 0.99),
+        ],
+    )
+    safety_open = SafetyRuntime(
+        ports=bundle_open.ports,
+        account_id=acc_not_full,
+        epoch="ep-flt-lazy-open",
+        sink=sink,
+    )
+    orch_open = CycleOrchestrator(
+        registry=registry,
+        ports=bundle_open.ports,
+        safety=safety_open,
+        sink=sink,
+        account_id=acc_not_full,
+        projection=proj,
+        floater_scan_frames=3,
+    )
+    out_open = await orch_open.run_guarded_cycle(desired_config=cfg_only_floater)
+    assert out_open.status == "completed"
+    ctx_open: CycleContext = out_open.result
+    assert ctx_open.material_statuses_sampled is True
+    assert ctx_open.all_raw_full is False
+    assert "island.floater" in ctx_open.executed_modules
+    assert ctx_open.floater_result is not None
+    assert ctx_open.floater_result.scanned is True
+    assert ctx_open.floater_result.floaters_clicked >= 1
+    assert bundle_open.window.stream_start_count == 1
+    bundle_open.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)

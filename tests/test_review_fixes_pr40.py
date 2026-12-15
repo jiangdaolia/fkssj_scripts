@@ -1158,7 +1158,11 @@ async def test_stage3_return_hud_gate_breaker_aborts_immediately_and_never_runs_
         ModuleRegistry,
         StageSlot,
     )
-    from backend.engine.modules.island.gather import IslandGatherModule
+    from backend.engine.modules.island.gather import (
+        GATHER_AUTO_GEAR_ROI,
+        IslandFishingModule,
+        IslandSalvageModule,
+    )
     from backend.engine.protocol import EngineSink
     from backend.engine.safety_runtime import SafetyRuntime
     from backend.engine.scheduling_projector import project_scheduling_config
@@ -1192,9 +1196,15 @@ async def test_stage3_return_hud_gate_breaker_aborts_immediately_and_never_runs_
         th, tw = anc.image_bgr.shape[:2]
         cx, cy = anc.roi.center
         f_clean[cy - th // 2 : cy - th // 2 + th, cx - tw // 2 : cx - tw // 2 + tw] = anc.image_bgr
+    f_modal = np.full((REF_WIN_H, REF_WIN_W, 3), (45, 50, 58), dtype=np.uint8)
+    f_salvage_a = np.full((REF_WIN_H, REF_WIN_W, 3), (70, 95, 120), dtype=np.uint8)
+    f_salvage_b = f_salvage_a.copy()
+    gx1, gy1, gx2, gy2 = GATHER_AUTO_GEAR_ROI
+    f_salvage_a[gy1:gy2, gx1:gx2] = (50, 50, 50)
+    f_salvage_b[gy1:gy2, gx1:gx2] = (210, 210, 210)
     f_unknown_modal = np.full((REF_WIN_H, REF_WIN_W, 3), (30, 30, 35), dtype=np.uint8)
 
-    state = {"exited_salvage": False}
+    state = {"phase": "hud", "sub_tick": 0}
     bundle = build_offline_platform_ports(
         frames=[("clean", f_clean)],
         template_store=tpl_store,
@@ -1205,7 +1215,34 @@ async def test_stage3_return_hud_gate_breaker_aborts_immediately_and_never_runs_
 
     def _dyn_capture():
         base = orig_capture()
-        if state["exited_salvage"]:
+        phase = state["phase"]
+        if phase == "storage":
+            return type(base)(
+                frame_bgr=f_modal,
+                timestamp_s=base.timestamp_s,
+                frame_id="storage_modal",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+        if phase == "go_get":
+            return type(base)(
+                frame_bgr=f_modal,
+                timestamp_s=base.timestamp_s,
+                frame_id="go_get_modal",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+        if phase == "salvage":
+            state["sub_tick"] += 1
+            img = f_salvage_a if (state["sub_tick"] % 2 == 1) else f_salvage_b
+            return type(base)(
+                frame_bgr=img,
+                timestamp_s=base.timestamp_s,
+                frame_id=f"salvage_{state['sub_tick']}",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+        if phase == "unknown_after_salvage":
             return type(base)(
                 frame_bgr=f_unknown_modal,
                 timestamp_s=base.timestamp_s,
@@ -1220,8 +1257,16 @@ async def test_stage3_return_hud_gate_breaker_aborts_immediately_and_never_runs_
 
     def _track_click(x, y, *, safe_radius_px=None, label=""):
         orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
-        if "stage3:exit_scene:salvage" in label:
-            state["exited_salvage"] = True
+        if "open_resource_storage" in label:
+            state["phase"] = "storage"
+        elif "click_storage_get" in label:
+            state["phase"] = "go_get"
+        elif "click_go_get" in label:
+            state["phase"] = "hud"
+        elif "enter_subscene_right_btn" in label:
+            state["phase"] = "salvage"
+        elif "exit_red_back" in label:
+            state["phase"] = "unknown_after_salvage"
 
     bundle.raw_input.click = _track_click  # type: ignore[method-assign]
 
@@ -1231,10 +1276,14 @@ async def test_stage3_return_hud_gate_breaker_aborts_immediately_and_never_runs_
                 OcrLine("碎布: 100/500", 0.99),
                 OcrLine("鱼: 100/500", 0.99),
             ]
-        if roi_name == "gather_auto_btn":
-            return [OcrLine("自动", 0.99)]
-        if roi_name == "gather_salvage_status":
-            return [OcrLine("碎布 已满仓", 0.99)]
+        if roi_name == "resource_storage_title":
+            return [OcrLine("资源储量", 0.99)]
+        if roi_name == "go_get_modal_title":
+            return [OcrLine("获取途径", 0.99)]
+        if roi_name == "salvage_header":
+            return [OcrLine("拾荒收获", 0.99)]
+        if roi_name == "salvage_center":
+            return [OcrLine("返航", 0.99)]
         return []
 
     bundle.ocr._resolver = _ocr
@@ -1266,7 +1315,13 @@ async def test_stage3_return_hud_gate_breaker_aborts_immediately_and_never_runs_
             _ = stage, ctx
             stage4_called["n"] += 1
 
-    registry = ModuleRegistry([IslandGatherModule(), _Stage4ProbeModule()])
+    registry = ModuleRegistry(
+        [
+            IslandSalvageModule(exit_settle_s=0.0),
+            IslandFishingModule(exit_settle_s=0.0),
+            _Stage4ProbeModule(),
+        ]
+    )
     projection = project_scheduling_config(desired_cfg, module_registry=registry)
     safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch=epoch, sink=sink)
     orch = CycleOrchestrator(

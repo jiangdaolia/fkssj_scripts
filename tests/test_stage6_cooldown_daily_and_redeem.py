@@ -137,6 +137,7 @@ async def _run_modular_stage6(
         safety=safety,
         floater_scan_frames=floater_scan_frames,
         all_raw_full=all_raw_full,
+        material_statuses_sampled=True,
         registered_module_ids=frozenset(registry.module_ids),
     )
     await ctx.hydrate_persisted_state()

@@ -23,11 +23,15 @@ import numpy as np
 import pytest
 
 from backend.engine import capabilities as cap_mod
-from backend.engine.capabilities import ALL_CAPABILITY_MODULE_IDS
+from backend.engine.capabilities import (
+    ALL_CAPABILITY_MODULE_IDS,
+    resolve_account_capabilities,
+)
 from backend.engine.core import (
     CardAssembler,
     CycleContext,
     CycleOrchestrator,
+    ModuleRegistry,
     StageSlot,
     build_default_module_registry,
 )
@@ -63,7 +67,7 @@ def _make_clean_hud_frame(tpl_store: VisionTemplateStore) -> np.ndarray:
 
 
 def test_default_module_registry_and_dynamic_capabilities_without_mvp_constant() -> None:
-    """默认注册表显式装配 10 类已实现玩法 + island.floater，能力表 100% 动态推导且无硬编码常量。"""
+    """默认注册表显式装配 13 类一等玩法模块（含拾荒/钓鱼/潜水/漂浮物，旧单体 island.gather 已退役），能力表 100% 动态推导。"""
     assert not hasattr(cap_mod, "MVP_CONNECTED_REAL_MODULES")
 
     reg = build_default_module_registry()
@@ -72,7 +76,9 @@ def test_default_module_registry_and_dynamic_capabilities_without_mvp_constant()
         "island.building",
         "island.farm",
         "island.factory",
-        "island.gather",
+        "island.gather.salvage",
+        "island.gather.fishing",
+        "island.gather.diving",
         "island.floater",
         "island.cargo",
         "guild.order",
@@ -81,16 +87,23 @@ def test_default_module_registry_and_dynamic_capabilities_without_mvp_constant()
         "battle.trial",
     }
     assert set(reg.module_ids) == expected_module_ids
+    assert "island.gather" not in reg
 
     caps = reg.derive_capabilities()
     assert set(caps.keys()) == set(ALL_CAPABILITY_MODULE_IDS)
-    assert "island.floater" not in caps
+    assert caps["island.floater"] == "connected"
+    assert caps["island.gather"] == "unimplemented"
+    assert caps["island.gather.enhance"] == "unimplemented"
+    assert caps["island.gather.extra"] == "unimplemented"
     expected_connected = {
         "island.basic",
         "island.building",
         "island.farm",
         "island.factory",
-        "island.gather",
+        "island.gather.salvage",
+        "island.gather.fishing",
+        "island.gather.diving",
+        "island.floater",
         "island.cargo",
         "island.resident",
         "guild.order",
@@ -104,6 +117,23 @@ def test_default_module_registry_and_dynamic_capabilities_without_mvp_constant()
 
     # build_default_capabilities("wechat_vision") 也与注册表完全一致
     assert cap_mod.build_default_capabilities("wechat_vision") == caps
+
+    # 方案 6A 复合聚合校验：全量四采集注册时 island:采集=partial、资源=connected；子集注册时两者均为 partial
+    assets = load_static_asset_bundle()
+    resolved_full = resolve_account_capabilities(assets, caps, "wechat_vision")
+    assert resolved_full["sections"]["island:采集"] == "partial"
+    assert resolved_full["logCards"]["资源"] == "connected"
+
+    from backend.engine.modules.island.basic import IslandBasicModule
+    from backend.engine.modules.island.floater import IslandFloaterModule
+    from backend.engine.modules.island.gather import IslandSalvageModule
+
+    subset_reg = ModuleRegistry([IslandBasicModule(), IslandSalvageModule(), IslandFloaterModule()])
+    resolved_subset = resolve_account_capabilities(
+        assets, subset_reg.derive_capabilities(), "wechat_vision"
+    )
+    assert resolved_subset["sections"]["island:采集"] == "partial"
+    assert resolved_subset["logCards"]["资源"] == "partial"
 
 
 @pytest.mark.asyncio
@@ -307,31 +337,60 @@ async def test_gather_and_floater_resource_card_dedup_across_all_checkpoints_and
         ),
     )
 
-    # 默认构造即已装配全量 10+1 模块注册表
+    # 默认构造即已装配全量 13 类一等模块注册表（含拾荒/钓鱼/潜水/漂浮物，旧 island.gather 已退役）
     assert engine.module_registry is not None
     assert "island.floater" in engine.module_registry
-    assert engine.get_capabilities()["island.gather"] == "connected"
+    assert "island.gather.salvage" in engine.module_registry
+    assert "island.gather.fishing" in engine.module_registry
+    assert "island.gather.diving" in engine.module_registry
+    assert "island.gather" not in engine.module_registry
+    engine_caps = engine.get_capabilities()
+    assert engine_caps["island.gather.salvage"] == "connected"
+    assert engine_caps["island.gather.fishing"] == "connected"
+    assert engine_caps["island.gather.diving"] == "connected"
+    assert engine_caps["island.floater"] == "connected"
+    assert engine_caps["island.gather"] == "unimplemented"
+
+    import copy
+
+    pushed_snapshots: list[dict[str, Any]] = []
+    orig_push = sink.push_snapshot
+
+    async def _spy_push(aid: int, **kwargs: Any) -> int:
+        pushed_snapshots.append(copy.deepcopy(kwargs.get("modules") or {}))
+        return await orig_push(aid, **kwargs)
+
+    sink.push_snapshot = _spy_push  # type: ignore[method-assign]
 
     await engine.start(acc_id, cfg, config_revision=1)
-
-    # 检查点 1（阶段 6 尚未执行）：「资源」卡片不应有重复的「漂浮物」headerStats 或「外海漂浮物冷却」kvList
-    snap_cp1 = store.get_runtime_snapshot(acc_id)
-    assert snap_cp1 is not None
-    res_cp1 = snap_cp1["modules"]["资源"]["layout"]
-    assert [h["label"] for h in res_cp1["headerStats"]].count("漂浮物") == 1
-    assert [k["label"] for k in res_cp1["kvList"]].count("外海漂浮物冷却") == 1
 
     # 执行完整 7 阶段：满仓应触发 all_raw_full 短路，island.floater 不开启 SCStream
     step_res = await engine.step_duty_cycle(acc_id)
     assert step_res == "cycled"
     assert bundle.window.stream_start_count == 0
 
+    # 检查点 1/2/3/4 全量校验：「资源」复合卡片固定顺序、零重复 headerStats / kvList / grid.items
+    assert len(pushed_snapshots) == 4
+    expected_header_order = ["战力", "金币", "钻石", "收集器", "拾荒", "钓鱼", "潜水", "漂浮物"]
+    for cp_idx, mods in enumerate(pushed_snapshots, start=1):
+        res_layout = mods["资源"]["layout"]
+        h_labels = [h["label"] for h in res_layout["headerStats"]]
+        kv_labels = [k["label"] for k in res_layout["kvList"]]
+        assert h_labels == expected_header_order, f"检查点 {cp_idx} headerStats 顺序或去重异常: {h_labels}"
+        assert len(kv_labels) == len(set(kv_labels)), f"检查点 {cp_idx} kvList 存在重复: {kv_labels}"
+        assert kv_labels.count("外海漂浮物冷却") == 1
+        if "grid" in res_layout:
+            grid_ids = [item["id"] for item in res_layout["grid"]["items"]]
+            assert len(grid_ids) == 7 and len(grid_ids) == len(set(grid_ids)), (
+                f"检查点 {cp_idx} grid.items 存在重复或缺失: {grid_ids}"
+            )
+
     # 检查点 4（阶段 6 完成后）：同样无重复字段，且全部卡片无 unimplemented 键
     snap_cp4 = store.get_runtime_snapshot(acc_id)
     assert snap_cp4 is not None
     res_cp4 = snap_cp4["modules"]["资源"]["layout"]
-    assert [h["label"] for h in res_cp4["headerStats"]].count("漂浮物") == 1
-    assert [k["label"] for k in res_cp4["kvList"]].count("外海漂浮物冷却") == 1
+    assert [h["label"] for h in res_cp4["headerStats"]] == expected_header_order
+    assert len(res_cp4["grid"]["items"]) == 7
     assert set(snap_cp4["modules"].keys()) == {
         "登录与连接",
         "资源",
@@ -346,3 +405,131 @@ async def test_gather_and_floater_resource_card_dedup_across_all_checkpoints_and
     }
 
     await engine.stop(acc_id)
+
+
+@pytest.mark.asyncio
+async def test_resource_composite_card_single_module_degradation_alert_isolation(
+    tmp_path: Path,
+) -> None:
+    """四采集模块协同运行中，单模块（拾荒）导航异常退回干净 HUD 局部降级时，「资源」卡片挂告警且同轮钓鱼/潜水/漂浮物不受阻断。"""
+    from backend.engine.modules.island.floater import IslandFloaterModule
+    from backend.engine.modules.island.gather import (
+        IslandDivingModule,
+        IslandFishingModule,
+        IslandSalvageModule,
+    )
+
+    store = StateStore(tmp_path / "coord_deg.db")
+    sink = EngineSink(store)
+    assets = load_static_asset_bundle()
+    acc = store.create_account(
+        nickname="采集降级隔离号",
+        channel="微信小游戏",
+        server_name="1服",
+        server_no="1",
+        account_code="RES_DEG_ISO",
+        sort_order=0,
+        engine_binding={"engineType": "wechat_vision"},
+        default_desired_config=assets.clone_default_desired_config(),
+        default_card_prefs={},
+    )
+    acc_id = int(acc["id"])
+    epoch = "ep-res-deg-iso"
+    store.begin_account_start(acc_id)
+    await sink.activate_epoch(acc_id, epoch)
+
+    tpl_store = VisionTemplateStore()
+    f_hud = _make_clean_hud_frame(tpl_store)
+    # 给干净 HUD 加上可检测漂浮物，验证拾荒局部降级后阶段 6 漂浮物仍正常打捞
+    cx, cy = 470, 960
+    cv2.ellipse(f_hud, (cx, cy + 8), (38, 22), 0, 0, 360, (245, 245, 245), 3)
+    cv2.rectangle(f_hud, (cx - 22, cy - 18), (cx + 22, cy + 14), (25, 25, 25), -1)
+    cv2.rectangle(f_hud, (cx - 17, cy - 13), (cx + 17, cy + 9), (40, 85, 235), -1)
+
+    t0_ms = _shanghai_ms(2025, 12, 13, 10, 0)
+    bundle = build_offline_platform_ports(
+        frames=[("hud", f_hud)],
+        template_store=tpl_store,
+        jitter_scale=0.0,
+        start_wall_ms=t0_ms,
+        repeat_last=True,
+    )
+    # 木材 < 80% 触发拾荒；鱼/废金属/玻璃/海藻满仓或 >= 80% 使钓鱼/潜水跳过；拾荒点击原料栏后无「资源储量」标题 -> 退回干净 HUD 局部降级
+    bundle.ocr.register(
+        "hud",
+        "basic_materials_bar",
+        [
+            OcrLine("鱼: 500/500 已满仓", 0.99),
+            OcrLine("塑料: 450/500", 0.99),
+            OcrLine("木材: 100/500", 0.99),
+            OcrLine("碎布: 450/500", 0.99),
+            OcrLine("废金属: 450/500", 0.99),
+            OcrLine("玻璃: 450/500", 0.99),
+            OcrLine("海藻: 450/500", 0.99),
+        ],
+    )
+
+    registry = ModuleRegistry(
+        [
+            IslandSalvageModule(exit_settle_s=0.0),
+            IslandFishingModule(exit_settle_s=0.0),
+            IslandDivingModule(exit_settle_s=0.0),
+            IslandFloaterModule(),
+        ]
+    )
+    cfg: dict[str, Any] = {
+        "gather": {
+            "salvage": True,
+            "fishing": True,
+            "diving": True,
+            "floater": True,
+            "floaterCollectWhenFull": False,
+        }
+    }
+    safety = SafetyRuntime(
+        ports=bundle.ports,
+        account_id=acc_id,
+        epoch=epoch,
+        sink=sink,
+        hud_gate_config=HudGateConfig(),
+        config=SafetyRuntimeConfig(),
+    )
+    orch = CycleOrchestrator(
+        registry=registry,
+        ports=bundle.ports,
+        safety=safety,
+        sink=sink,
+        account_id=acc_id,
+        projection=project_scheduling_config(cfg, module_registry=registry),
+        post_click_settle_s=0.0,
+        floater_scan_frames=3,
+    )
+
+    out = await orch.run_guarded_cycle(desired_config=cfg)
+    assert out.status == "completed"
+    assert out.breaker is None
+    ctx: CycleContext = out.result
+
+    # 仅拾荒局部降级，同轮钓鱼/潜水完成门控评估，阶段 6 漂浮物不受阻断照常打捞
+    assert safety.degradation.is_module_degraded("island.gather.salvage") is True
+    assert safety.degradation.is_module_degraded("island.gather.fishing") is False
+    assert safety.degradation.is_module_degraded("island.gather.diving") is False
+    assert safety.degradation.is_module_degraded("island.floater") is False
+    assert "island.gather.fishing" in ctx.skipped_modules
+    assert "island.gather.diving" in ctx.skipped_modules
+    assert "island.floater" in ctx.executed_modules
+    assert ctx.floater_result is not None and ctx.floater_result.scanned is True
+
+    cards = CardAssembler(registry).assemble_cards(ctx)
+    res_card = cards["资源"]
+    assert res_card["layout"]["alert"]["type"] == "warning"
+    assert "资源储量" in res_card["layout"]["alert"]["message"]
+    header_labels = [h["label"] for h in res_card["layout"]["headerStats"]]
+    assert header_labels == ["战力", "金币", "钻石", "收集器", "拾荒", "钓鱼", "潜水", "漂浮物"]
+    header_map = {h["label"]: h["value"] for h in res_card["layout"]["headerStats"]}
+    assert header_map["拾荒"] == "局部降级"
+    kv_labels = [k["label"] for k in res_card["layout"]["kvList"]]
+    assert len(kv_labels) == len(set(kv_labels))
+    grid_ids = [item["id"] for item in res_card["layout"]["grid"]["items"]]
+    assert len(grid_ids) == 7 and len(grid_ids) == len(set(grid_ids))
+    bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)

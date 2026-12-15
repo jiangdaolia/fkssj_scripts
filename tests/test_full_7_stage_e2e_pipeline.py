@@ -95,6 +95,8 @@ async def test_full_7_stage_offline_deterministic_cycle_and_zero_forbidden_click
     await sink.activate_epoch(account_id, epoch)
     store.batch_register_redeem_codes(["VIP2026FULL"], note="端到端测试码")
 
+    from backend.engine.modules.island.gather import GATHER_AUTO_GEAR_ROI
+
     tpl_store = VisionTemplateStore()
     f_hud = _make_clean_hud_with_floater(tpl_store)
     f_trade_port = _make_trade_port_frame_b1_missing_1(tpl_store)
@@ -102,12 +104,22 @@ async def test_full_7_stage_offline_deterministic_cycle_and_zero_forbidden_click
     _paste_anchor(f_factory, tpl_store, "red_back_btn")
     f_hangup = np.full((REF_WIN_H, REF_WIN_W, 3), (52, 48, 56), dtype=np.uint8)
     _paste_anchor(f_hangup, tpl_store, "hangup_close_x")
+    f_modal = np.full((REF_WIN_H, REF_WIN_W, 3), (48, 52, 60), dtype=np.uint8)
+    f_salvage_a = np.full((REF_WIN_H, REF_WIN_W, 3), (70, 95, 120), dtype=np.uint8)
+    _paste_anchor(f_salvage_a, tpl_store, "red_back_btn")
+    f_salvage_b = f_salvage_a.copy()
+    gx1, gy1, gx2, gy2 = GATHER_AUTO_GEAR_ROI
+    f_salvage_a[gy1:gy2, gx1:gx2] = (50, 50, 50)
+    f_salvage_b[gy1:gy2, gx1:gx2] = (210, 210, 210)
 
-    # 动态状态驱动当前截帧：进入贸易港口/工厂面板/挂机弹窗时返回对应子面板帧，其余返回干净 HUD
+    # 动态状态驱动当前截帧：进入贸易港口/工厂面板/挂机弹窗/拾荒子场景时返回对应子面板帧，其余返回干净 HUD
     state = {
         "in_trade": False,
         "in_factory": False,
         "in_hangup": False,
+        "gather_phase": "hud",
+        "salvage_tick": 0,
+        "salvage_done": False,
         "stage1_fac_step": 0,
         "stage4_fac_step": 0,
         "trade_crate_loaded_in_s5": False,
@@ -150,6 +162,32 @@ async def test_full_7_stage_offline_deterministic_cycle_and_zero_forbidden_click
                 geometry=base.geometry,
                 sidebar_expanded=False,
             )
+        if state["gather_phase"] == "storage":
+            return type(base)(
+                frame_bgr=f_modal,
+                timestamp_s=base.timestamp_s,
+                frame_id="storage_modal",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+        if state["gather_phase"] == "go_get":
+            return type(base)(
+                frame_bgr=f_modal,
+                timestamp_s=base.timestamp_s,
+                frame_id="go_get_modal",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+        if state["gather_phase"] == "salvage":
+            state["salvage_tick"] += 1
+            img = f_salvage_a if (state["salvage_tick"] % 2 == 1) else f_salvage_b
+            return type(base)(
+                frame_bgr=img,
+                timestamp_s=base.timestamp_s,
+                frame_id=f"salvage_{state['salvage_tick']}",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
         return base
 
     bundle.window.capture_frame = _dynamic_capture  # type: ignore[method-assign]
@@ -170,6 +208,17 @@ async def test_full_7_stage_offline_deterministic_cycle_and_zero_forbidden_click
             state["in_hangup"] = True
         elif "idle_chest:close_modal" in label:
             state["in_hangup"] = False
+        elif "open_resource_storage" in label:
+            state["gather_phase"] = "storage"
+        elif "click_storage_get" in label:
+            state["gather_phase"] = "go_get"
+        elif "click_go_get" in label:
+            state["gather_phase"] = "hud"
+        elif "enter_subscene_right_btn" in label:
+            state["gather_phase"] = "salvage"
+        elif "exit_red_back" in label:
+            state["gather_phase"] = "hud"
+            state["salvage_done"] = True
         elif "stage1:factory_prev_arrow" in label or "stage1:factory_next_arrow" in label:
             state["stage1_fac_step"] += 1
         elif "stage4:factory_prev_arrow" in label or "stage4:factory_next_arrow" in label:
@@ -214,19 +263,26 @@ async def test_full_7_stage_offline_deterministic_cycle_and_zero_forbidden_click
                 return [OcrLine("布匹", 0.99), OcrLine("需要: 2/2", 0.99)]
             return [OcrLine("布匹", 0.99), OcrLine("需要: 0/2", 0.99)]
         if roi_name == "basic_materials_bar":
+            cloth_owned = 450 if state["salvage_done"] else 200
             return [
                 OcrLine("鱼: 500/500 已满仓", 0.99),
                 OcrLine("木材: 450/500", 0.99),
                 OcrLine("塑料: 450/500", 0.99),
-                OcrLine("碎布: 200/500", 0.99),  # 40% < 80% + 布匹需要碎布 -> 触发拾荒！
+                OcrLine(f"碎布: {cloth_owned}/500", 0.99),  # 初始 40% < 80% + 布匹需要碎布 -> 触发拾荒；返基地复采 450 (+250)
                 OcrLine("废金属: 500/500 已满仓", 0.99),
                 OcrLine("玻璃: 500/500 已满仓", 0.99),
                 OcrLine("海藻: 500/500 已满仓", 0.99),
             ]
-        if roi_name == "gather_auto_btn":
-            return [OcrLine("自动", 0.99)]
-        if roi_name == "gather_salvage_status":
-            return [OcrLine("碎布 +250", 0.99)]
+        if roi_name == "resource_storage_title":
+            return [OcrLine("资源储量", 0.99)]
+        if roi_name == "go_get_modal_title":
+            return [OcrLine("获取途径", 0.99)]
+        if roi_name == "salvage_header":
+            return [OcrLine("拾荒收获", 0.99)]
+        if roi_name == "salvage_capsules":
+            if state["salvage_tick"] >= 3:
+                return [OcrLine("250", 0.99, bbox=(610, 355, 680, 385))]  # 碎布 (cx=645 > 565)
+            return []
         if roi_name == "idle_chest_modal":
             return [OcrLine("挂机时间: 05:10:00", 0.99)]
         if roi_name == "training_smelter_bubble":

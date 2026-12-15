@@ -27,14 +27,28 @@ def test_default_capability_mappings_cover_all_sections_demands_cards_and_compos
     assert len(LOG_CARD_TO_CAPABILITY_MODULE) == 25
     assert len(CARD_CAPABILITY_ALIASES) == 25
     assert len(CAPABILITY_ALIAS_TO_CANONICAL) == 11
-    assert len(ALL_CAPABILITY_MODULE_IDS) == 56
+    assert len(ALL_CAPABILITY_MODULE_IDS) == 62
 
     assert COMPOSITE_SECTION_CAPABILITY_MODULES == {
         "guild:联盟": ("guild.order", "guild.aidAndTech"),
+        "island:采集": (
+            "island.gather.salvage",
+            "island.gather.fishing",
+            "island.gather.diving",
+            "island.floater",
+            "island.gather.enhance",
+            "island.gather.extra",
+        ),
     }
     assert COMPOSITE_LOG_CARD_CAPABILITY_MODULES == {
         "联盟": ("guild.order", "guild.aidAndTech", "guild.fortification"),
         "海兽": ("island.pet.breed", "island.pet.combat"),
+        "资源": (
+            "island.gather.salvage",
+            "island.gather.fishing",
+            "island.gather.diving",
+            "island.floater",
+        ),
     }
 
 
@@ -146,3 +160,77 @@ def test_capability_aliases_normalize_to_canonical_modules_and_support_group_ali
 
     # 整组别名 "guild": "connected" 将复合卡片「联盟」识别为 connected
     assert resolved["logCards"]["联盟"] == "connected"
+
+
+def test_gather_composite_section_resource_card_and_alias_short_circuit_guard() -> None:
+    """方案 6A：island:采集 四模块全注册诚实聚合为 partial；资源卡片子集 partial/全齐 connected，不被 island.basic 短路，且保留 island.gather/resources 兼容别名。"""
+    bundle = load_static_asset_bundle()
+
+    # 1. 仅注册 island.basic（登录与连接主模块）时，「资源」卡片不得被 cardAliases 中的 island.basic 误短路为 connected
+    basic_only = resolve_account_capabilities(
+        bundle,
+        {"island.basic": "connected"},
+        "wechat_vision",
+    )
+    assert basic_only["logCards"]["登录与连接"] == "connected"
+    assert basic_only["logCards"]["资源"] == "unimplemented"
+    assert basic_only["sections"]["island:采集"] == "unimplemented"
+
+    # 2. 注册 island.basic + 采集子集（如拾荒+漂浮物）-> island:采集 为 partial，「资源」卡片必须诚实为 partial（绝不因 island.basic 短路）
+    subset_resolved = resolve_account_capabilities(
+        bundle,
+        {
+            "island.basic": "connected",
+            "island.gather.salvage": "connected",
+            "island.floater": "connected",
+        },
+        "wechat_vision",
+    )
+    assert subset_resolved["sections"]["island:采集"] == "partial"
+    assert subset_resolved["logCards"]["资源"] == "partial"
+
+    # 3. 四大采集模块全齐 -> island:采集 仍诚实为 partial（enhance/extra 未实现），「资源」卡片自动升格为 connected
+    four_gather_resolved = resolve_account_capabilities(
+        bundle,
+        {
+            "island.basic": "connected",
+            "island.gather.salvage": "connected",
+            "island.gather.fishing": "connected",
+            "island.gather.diving": "connected",
+            "island.floater": "connected",
+        },
+        "wechat_vision",
+    )
+    assert four_gather_resolved["sections"]["island:采集"] == "partial"
+    assert four_gather_resolved["logCards"]["资源"] == "connected"
+
+    # 4. 全部 6 项采集细粒度模块实现时，island:采集 才升格为 connected
+    all_six_resolved = resolve_account_capabilities(
+        bundle,
+        {
+            "island.gather.salvage": "connected",
+            "island.gather.fishing": "connected",
+            "island.gather.diving": "connected",
+            "island.floater": "connected",
+            "island.gather.enhance": "connected",
+            "island.gather.extra": "connected",
+        },
+        "wechat_vision",
+    )
+    assert all_six_resolved["sections"]["island:采集"] == "connected"
+    assert all_six_resolved["logCards"]["资源"] == "connected"
+
+    # 5. 向后兼容历史快照与外部调用：显式声明 island.gather 或 resources 为 connected 时，「资源」卡片仍解析为 connected
+    legacy_gather = resolve_account_capabilities(
+        bundle,
+        {"island.gather": "connected"},
+        "wechat_vision",
+    )
+    assert legacy_gather["logCards"]["资源"] == "connected"
+
+    legacy_resources = resolve_account_capabilities(
+        bundle,
+        {"resources": "connected"},
+        "wechat_vision",
+    )
+    assert legacy_resources["logCards"]["资源"] == "connected"
