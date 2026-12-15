@@ -144,7 +144,7 @@ def test_default_calibration_enforces_all_nine_empirical_forbidden_click_zones()
         "resident_active_refresh": (730, 1515, 845, 1615),
         "trial_sweep_diamond_btn": (675, 595, 855, 705),
         "material_selectable_pack_use": (650, 910, 825, 1005),
-        "resource_storage_fill_all": (680, 1395, 818, 1448),
+        "resource_storage_fill_all": (655, 1390, 820, 1462),
     }
 
     actual_zones = {z.name: (z.x1, z.y1, z.x2, z.y2) for z in DEFAULT_FORBIDDEN_CLICK_ZONES}

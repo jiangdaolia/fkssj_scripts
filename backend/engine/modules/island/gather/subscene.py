@@ -1,0 +1,667 @@
+"""基地主动补采子场景通用骨架（4 步零冲突导航、250ms MAD 齿轮判别、60s 低频轮询与故障隔离）。
+
+职责边界（Ticket #62 / ADR-0009）：
+1. 4 步确定性入口导航：
+   ① 干净 HUD 点左侧原料栏 `(95, 340)` 开「资源储量」（校验标题 ROI `(300, 260, 600, 340)`）
+   ② 点指定零冲突安全行「获取」开「获取途径」
+   ③ 点第 1 行蓝色「前往」左中安全点 `(715, 768)` 居中目标设施（显式声明 `in_go_get_context=True` 豁免白色引导手）
+   ④ 点居中设施 `(447, 865)` 弹双圆钮并仅点右圆钮进入子场景 + 正交进场验真（要求干净 HUD 未命中）
+2. 第 0 秒即时自检与 250 ms MAD 双帧齿轮旋转判别：
+   - 进场先做满仓短路检查，命中直接秒退；
+   - 间隔 250 ms 抓两帧计算右下角齿轮区 `(730, 1455, 850, 1545)` 的 MAD：
+     - `MAD >= 3.0` 判定记忆态已开启，严禁盲点反关停；
+     - `MAD < 3.0` 仅安全点击一次 `(792, 1495)` 并复测双帧确认启动；
+3. 可中断 50 ms 分片、每 `gather_poll_interval_s`（默认 60s）低频轮询与 `gather_max_dwell_s`（默认 300s）驻留上限；
+4. 统一安全退出：任何终止原因统一点击左下角红返回 `(65, 1515)` + 按需点安全空白 `(560, 1545)` 关闭结算层，
+   过干净 HUD 门禁后零点击复用干净帧调用 `refresh_basic_material_statuses_after_return` 按真实差额回写上下文；
+5. 单模块局部降级 vs 全局安全熔断标准边界：
+   - 导航锚点缺失但退回干净 HUD 或账号未解锁内置自动 -> 抛出 `GatherModuleDegradedError`（单模块本会话局部降级）；
+   - 无法退回干净 HUD 或退出后干净 HUD 门禁失败 -> 原样穿透 `CircuitBreakerTrippedError`（全局安全熔断）。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import Literal
+
+import numpy as np
+
+from backend.engine.core.context import CycleContext
+from backend.engine.modules.island._supply_helpers import (
+    capture_frame,
+    click_verified_modal_control,
+    ocr_roi,
+    raise_if_interrupted,
+    require_ports,
+    safe_click,
+    sleep_interruptible,
+)
+from backend.engine.modules.island.gather.materials import (
+    RESOURCE_STORAGE_CLOSE_X_PT,
+    RESOURCE_STORAGE_OPEN_PT,
+    RESOURCE_STORAGE_TITLE_ROI,
+    refresh_basic_material_statuses_after_return,
+)
+from backend.engine.pipeline_types import BasicMaterialStatus, GatherSceneRun
+from backend.engine.safety_runtime import CircuitBreakerTrippedError
+from backend.vision.calibration import crop_ref
+from backend.vision.hud_gate import (
+    CONGRATS_SAFE_BLANK_PT,
+    MODAL_FOOTER_ROI,
+    MODAL_HEADER_ROI,
+)
+from backend.vision.ports import CapturedFrame
+
+# ---------------------------------------------------------------------------
+# 基准 894×1674 坐标系下的通用导航、齿轮检测与安全退出坐标/ROI（全量零命中 10 类硬黑名单）
+# ---------------------------------------------------------------------------
+
+GO_GET_TITLE_ROI: tuple[int, int, int, int] = (280, 560, 620, 670)
+GO_GET_BTN_ROI: tuple[int, int, int, int] = (640, 710, 820, 830)
+GO_GET_FIRST_ROW_PT: tuple[float, float] = (715.0, 768.0)
+CENTERED_FACILITY_PT: tuple[float, float] = (447.0, 865.0)
+
+GATHER_AUTO_GEAR_ROI: tuple[int, int, int, int] = (730, 1455, 850, 1545)
+GATHER_AUTO_TOGGLE_PT: tuple[float, float] = (792.0, 1495.0)
+GATHER_GEAR_SAMPLE_INTERVAL_S: float = 0.25
+GATHER_GEAR_SPIN_MAD_THRESHOLD: float = 3.0
+
+GATHER_SUBSCENE_RED_BACK_PT: tuple[float, float] = (65.0, 1515.0)
+GATHER_SETTLEMENT_DISMISS_PT: tuple[float, float] = CONGRATS_SAFE_BLANK_PT  # (560.0, 1545.0)
+
+GATHER_SETTLEMENT_KEYWORDS: tuple[str, ...] = (
+    "恭喜",
+    "获得",
+    "点击空白区域",
+    "点击任意区域",
+    "点击空白处",
+    "点击任意位置",
+)
+
+
+class GatherModuleDegradedError(RuntimeError):
+    """可恢复的单子场景采集异常（已确认退回基地干净 HUD，交由编排器记入本会话单模块局部降级）。"""
+
+
+@dataclass(frozen=True)
+class GatherSubsceneNavSpec:
+    """单个主动补采子场景的 4 步确定性入口规格。"""
+
+    scene: Literal["拾荒", "钓鱼", "潜水"]
+    config_key: str
+    module_id: str
+    materials: tuple[str, ...]
+    storage_get_pt: tuple[float, float]
+    facility_action_pt: tuple[float, float]
+    storage_row_label: str = ""
+
+
+# 三大主动补采子场景的实机零冲突标准入口规格（供 #63 拾荒/钓鱼 与 #64 潜水直接复用）
+SALVAGE_NAV_SPEC = GatherSubsceneNavSpec(
+    scene="拾荒",
+    config_key="salvage",
+    module_id="island.gather.salvage",
+    materials=("木材", "塑料", "碎布"),
+    storage_get_pt=(720.0, 724.0),       # 第 3 行木材「获取」左中安全点
+    facility_action_pt=(525.0, 1010.0),  # 居中拾荒船右圆钮「拾荒」
+    storage_row_label="row3_wood",
+)
+
+FISHING_NAV_SPEC = GatherSubsceneNavSpec(
+    scene="钓鱼",
+    config_key="fishing",
+    module_id="island.gather.fishing",
+    materials=("鱼",),
+    storage_get_pt=(720.0, 444.0),       # 第 1 行鱼「获取」左中安全点
+    facility_action_pt=(520.0, 1008.0),  # 居中钓鱼椅右圆钮「钓鱼」
+    storage_row_label="row1_fish",
+)
+
+DIVING_NAV_SPEC = GatherSubsceneNavSpec(
+    scene="潜水",
+    config_key="diving",
+    module_id="island.gather.diving",
+    materials=("废金属", "玻璃", "海藻"),
+    storage_get_pt=(718.0, 1144.0),      # 第 6 行玻璃「获取」左中安全点（避开第 5/7 行付费黑名单）
+    facility_action_pt=(523.0, 1005.0),  # 居中潜水船坞右圆钮「打捞」
+    storage_row_label="row6_glass",
+)
+
+
+@dataclass(frozen=True)
+class AutoToggleOutcome:
+    """第 0 秒 250 ms MAD 双帧齿轮旋转判别与单次开启结果。"""
+
+    enabled: bool
+    clicked: bool
+    initial_mad: float
+    recheck_mad: float | None = None
+    immediate_stop_reason: str | None = None
+    last_frame: CapturedFrame | None = None
+
+
+@dataclass(frozen=True)
+class GatherPollDecision:
+    """单次低频轮询帧解析结论。"""
+
+    should_stop: bool
+    stop_reason: str = ""
+    detail: str = ""
+
+
+@dataclass(frozen=True)
+class GatherSubsceneExecutionResult:
+    """通用子场景完整执行结果（含进场、双帧自动判别、低频轮询、安全退出与零点击真实差额回写）。"""
+
+    run: GatherSceneRun
+    clean_hud_frame: CapturedFrame
+    updated_statuses: dict[str, BasicMaterialStatus]
+    real_gained: dict[str, int]
+    auto_outcome: AutoToggleOutcome | None = None
+    settlement_dismissed: bool = False
+    go_get_context_used: bool = True
+
+
+EntryVerifier = Callable[[CycleContext, CapturedFrame], bool]
+FullCheckCallback = Callable[[CycleContext, CapturedFrame], str | None]
+PollEvaluator = Callable[[CycleContext, CapturedFrame, int], GatherPollDecision]
+
+
+def compute_roi_mad(
+    frame_a_bgr: np.ndarray,
+    frame_b_bgr: np.ndarray,
+    roi: tuple[int, int, int, int] = GATHER_AUTO_GEAR_ROI,
+) -> float:
+    """计算两帧基准 894×1674 画布指定 ROI 区域的平均绝对像素差（MAD）。"""
+    roi_a = crop_ref(frame_a_bgr, *roi)
+    roi_b = crop_ref(frame_b_bgr, *roi)
+    if roi_a.size == 0 or roi_b.size == 0:
+        return 0.0
+    if roi_a.shape != roi_b.shape:
+        return 255.0
+    return float(np.mean(np.abs(roi_a.astype(np.int16) - roi_b.astype(np.int16))))
+
+
+def measure_auto_gear_mad(
+    ctx: CycleContext,
+    *,
+    first_frame: CapturedFrame | None = None,
+    interval_s: float = GATHER_GEAR_SAMPLE_INTERVAL_S,
+    roi: tuple[int, int, int, int] = GATHER_AUTO_GEAR_ROI,
+) -> tuple[float, CapturedFrame, CapturedFrame]:
+    """间隔 `interval_s`（默认 250 ms，可中断 50 ms 分片）双帧采样右下角齿轮区并计算 MAD。"""
+    f1 = first_frame if first_frame is not None else capture_frame(ctx)
+    sleep_interruptible(ctx, max(0.0, float(interval_s)))
+    f2 = capture_frame(ctx)
+    mad = compute_roi_mad(f1.frame_bgr, f2.frame_bgr, roi)
+    return mad, f1, f2
+
+
+async def _recover_to_clean_hud_or_trip(
+    ctx: CycleContext,
+    *,
+    spec: GatherSubsceneNavSpec,
+    stage: str,
+    reason: str,
+    in_go_get_context: bool = True,
+) -> None:
+    """导航异常时尝试收敛回基地干净 HUD：成功则抛单模块局部降级，失败则原样穿透全局安全熔断。"""
+    if ctx.safety is not None:
+        hud_ok, breaker = await ctx.safety.resolve_connectivity_and_hud(
+            desired_config=ctx.desired_config,
+            in_go_get_context=in_go_get_context,
+            stage=stage,
+        )
+        if not hud_ok:
+            raise CircuitBreakerTrippedError(
+                breaker,
+                f"主动补采子场景（{spec.scene}）导航异常后无法退回干净 HUD，触发全局安全熔断：{reason}",
+            )
+    raise GatherModuleDegradedError(
+        f"{spec.scene} 导航异常已安全退回基地干净 HUD，本会话局部降级：{reason}"
+    )
+
+
+async def navigate_to_gather_subscene(
+    ctx: CycleContext,
+    spec: GatherSubsceneNavSpec,
+    *,
+    verify_entry: EntryVerifier,
+) -> CapturedFrame:
+    """执行 4 步零冲突确定性入口导航 + 正交进场锚点验真，返回进场首帧。
+
+    若任意步骤锚点缺失或未离开干净 HUD：先收敛回退至基地干净 HUD，
+    退回成功则抛出 `GatherModuleDegradedError`（单模块局部降级），无法退回则穿透 `CircuitBreakerTrippedError`。
+    """
+    raise_if_interrupted(ctx)
+    ports = require_ports(ctx)
+
+    # Step 1: 干净 HUD 点左侧原料栏 (95, 340) 打开「资源储量」并校验标题
+    safe_click(
+        ctx,
+        RESOURCE_STORAGE_OPEN_PT[0],
+        RESOURCE_STORAGE_OPEN_PT[1],
+        label=f"gather:{spec.config_key}:open_resource_storage",
+        safe_radius_px=4.0,
+    )
+    storage_frame = capture_frame(ctx)
+    storage_title_lines = ocr_roi(
+        ctx,
+        storage_frame,
+        RESOURCE_STORAGE_TITLE_ROI,
+        roi_name="resource_storage_title",
+    )
+    storage_title_text = "".join(line.text.strip() for line in storage_title_lines)
+    if "资源储量" not in storage_title_text:
+        await _recover_to_clean_hud_or_trip(
+            ctx,
+            spec=spec,
+            stage=f"stage3_nav_recover_{spec.config_key}_step1",
+            reason="点击原料栏后未识别到「资源储量」标题",
+            in_go_get_context=False,
+        )
+
+    # Step 2: 点击指定零冲突安全行「获取」打开「获取途径」弹窗
+    safe_click(
+        ctx,
+        spec.storage_get_pt[0],
+        spec.storage_get_pt[1],
+        label=f"gather:{spec.config_key}:click_storage_get:{spec.storage_row_label or spec.config_key}",
+        safe_radius_px=4.0,
+    )
+    go_get_frame = capture_frame(ctx)
+    go_get_title = "".join(
+        line.text.strip()
+        for line in ocr_roi(
+            ctx, go_get_frame, GO_GET_TITLE_ROI, roi_name="go_get_modal_title"
+        )
+    )
+    go_get_btn_text = "".join(
+        line.text.strip()
+        for line in ocr_roi(ctx, go_get_frame, GO_GET_BTN_ROI, roi_name="go_get_btn")
+    )
+    if ("获取途径" not in go_get_title) and ("前往" not in go_get_btn_text) and ("前往" not in go_get_title):
+        # 若仍停留在「资源储量」弹窗，先签发锚点证明安全关闭右上角 × 再复核干净 HUD
+        still_storage_title = "".join(
+            line.text.strip()
+            for line in ocr_roi(
+                ctx,
+                go_get_frame,
+                RESOURCE_STORAGE_TITLE_ROI,
+                roi_name="resource_storage_title",
+            )
+        )
+        if "资源储量" in still_storage_title:
+            click_verified_modal_control(
+                ctx,
+                go_get_frame,
+                anchor_name="resource_storage_close_x",
+                expected_pt=RESOURCE_STORAGE_CLOSE_X_PT,
+                panel_verified=True,
+                label=f"gather:{spec.config_key}:recover_close_resource_storage",
+                safe_radius_px=4.0,
+            )
+        await _recover_to_clean_hud_or_trip(
+            ctx,
+            spec=spec,
+            stage=f"stage3_nav_recover_{spec.config_key}_step2",
+            reason="点击安全行「获取」后未识别到「获取途径」或「前往」锚点",
+            in_go_get_context=False,
+        )
+
+    # Step 3: 点击第 1 行蓝色「前往」左中安全点 (715, 768) 居中目标设施（显式声明 in_go_get_context=True 豁免白手）
+    safe_click(
+        ctx,
+        GO_GET_FIRST_ROW_PT[0],
+        GO_GET_FIRST_ROW_PT[1],
+        label=f"gather:{spec.config_key}:click_go_get",
+        safe_radius_px=4.0,
+    )
+    centered_frame = capture_frame(ctx)
+    if ctx.safety is not None:
+        # 显式经由 HudGate 强制引导检测并传入 in_go_get_context=True 豁免合法白色引导手
+        ctx.safety.hud_gate.detect_forced_tutorial(
+            centered_frame, in_go_get_context=True
+        )
+
+    # Step 4: 点居中设施 (447, 865) 弹双圆钮，再仅点右圆钮进入子场景（严禁触碰左圆钮「升级」）
+    safe_click(
+        ctx,
+        CENTERED_FACILITY_PT[0],
+        CENTERED_FACILITY_PT[1],
+        label=f"gather:{spec.config_key}:click_centered_facility",
+        safe_radius_px=4.0,
+    )
+    safe_click(
+        ctx,
+        spec.facility_action_pt[0],
+        spec.facility_action_pt[1],
+        label=f"gather:{spec.config_key}:enter_subscene_right_btn",
+        safe_radius_px=4.0,
+    )
+
+    entry_frame = capture_frame(ctx)
+    hud_check = ports.vision.check_clean_hud(entry_frame.frame_bgr)
+    if hud_check.is_clean_hud or not verify_entry(ctx, entry_frame):
+        await _recover_to_clean_hud_or_trip(
+            ctx,
+            spec=spec,
+            stage=f"stage3_nav_recover_{spec.config_key}_step4",
+            reason="点击居中设施右圆钮后未命中子场景正交进场锚点",
+            in_go_get_context=True,
+        )
+
+    return entry_frame
+
+
+def ensure_subscene_auto_enabled(
+    ctx: CycleContext,
+    spec: GatherSubsceneNavSpec,
+    *,
+    entry_frame: CapturedFrame,
+    post_retry_full_check: FullCheckCallback | None = None,
+    mad_threshold: float = GATHER_GEAR_SPIN_MAD_THRESHOLD,
+    sample_interval_s: float = GATHER_GEAR_SAMPLE_INTERVAL_S,
+) -> AutoToggleOutcome:
+    """第 0 秒 250 ms MAD 双帧齿轮判别：MAD >= 3.0 禁止盲点；MAD < 3.0 仅安全点一次复测。"""
+    mad1, _f1, f2 = measure_auto_gear_mad(
+        ctx,
+        first_frame=entry_frame,
+        interval_s=sample_interval_s,
+    )
+    if mad1 >= mad_threshold:
+        return AutoToggleOutcome(
+            enabled=True,
+            clicked=False,
+            initial_mad=mad1,
+            recheck_mad=None,
+            last_frame=f2,
+        )
+
+    safe_click(
+        ctx,
+        GATHER_AUTO_TOGGLE_PT[0],
+        GATHER_AUTO_TOGGLE_PT[1],
+        label=f"gather:{spec.config_key}:enable_auto",
+        safe_radius_px=4.0,
+    )
+    mad2, _f3, f4 = measure_auto_gear_mad(
+        ctx,
+        first_frame=None,
+        interval_s=sample_interval_s,
+    )
+    if mad2 >= mad_threshold:
+        return AutoToggleOutcome(
+            enabled=True,
+            clicked=True,
+            initial_mad=mad1,
+            recheck_mad=mad2,
+            last_frame=f4,
+        )
+
+    if post_retry_full_check is not None:
+        stop_reason = post_retry_full_check(ctx, f4)
+        if stop_reason:
+            return AutoToggleOutcome(
+                enabled=False,
+                clicked=True,
+                initial_mad=mad1,
+                recheck_mad=mad2,
+                immediate_stop_reason=stop_reason,
+                last_frame=f4,
+            )
+
+    return AutoToggleOutcome(
+        enabled=False,
+        clicked=True,
+        initial_mad=mad1,
+        recheck_mad=mad2,
+        immediate_stop_reason=None,
+        last_frame=f4,
+    )
+
+
+async def exit_gather_subscene_to_clean_hud(
+    ctx: CycleContext,
+    spec: GatherSubsceneNavSpec,
+    *,
+    exit_settle_s: float = 0.5,
+    in_go_get_context: bool = False,
+) -> tuple[CapturedFrame, bool]:
+    """统一点击左下红返回 `(65, 1515)` + 按需点 `(560, 1545)` 关闭结算层 + 干净 HUD 门禁核验。
+
+    返回 `(clean_hud_frame, settlement_dismissed)`；若干净 HUD 门禁失败，原样穿透 `CircuitBreakerTrippedError`。
+    """
+    raise_if_interrupted(ctx)
+    ports = require_ports(ctx)
+
+    safe_click(
+        ctx,
+        GATHER_SUBSCENE_RED_BACK_PT[0],
+        GATHER_SUBSCENE_RED_BACK_PT[1],
+        label=f"gather:{spec.config_key}:exit_red_back",
+        safe_radius_px=4.0,
+        settle_s=exit_settle_s,
+    )
+
+    post_back_frame = capture_frame(ctx)
+    settlement_dismissed = False
+    hud_check = ports.vision.check_clean_hud(post_back_frame.frame_bgr)
+    if not hud_check.is_clean_hud:
+        header_txt = "".join(
+            line.text.strip()
+            for line in ocr_roi(
+                ctx, post_back_frame, MODAL_HEADER_ROI, roi_name="modal_header"
+            )
+        )
+        footer_txt = "".join(
+            line.text.strip()
+            for line in ocr_roi(
+                ctx, post_back_frame, MODAL_FOOTER_ROI, roi_name="modal_footer"
+            )
+        )
+        combined = f"{header_txt} {footer_txt}"
+        if any(kw in combined for kw in GATHER_SETTLEMENT_KEYWORDS):
+            safe_click(
+                ctx,
+                GATHER_SETTLEMENT_DISMISS_PT[0],
+                GATHER_SETTLEMENT_DISMISS_PT[1],
+                label=f"gather:{spec.config_key}:dismiss_settlement",
+                safe_radius_px=4.0,
+                settle_s=exit_settle_s,
+            )
+            settlement_dismissed = True
+
+    clean_hud_frame: CapturedFrame
+    if ctx.verify_hud_on_gather_return and ctx.safety is not None:
+        hud_ok, breaker = await ctx.safety.resolve_connectivity_and_hud(
+            desired_config=ctx.desired_config,
+            in_go_get_context=in_go_get_context,
+            stage=f"stage3_return_{spec.config_key}",
+        )
+        if not hud_ok:
+            raise CircuitBreakerTrippedError(
+                breaker,
+                f"主动补采子场景（{spec.scene}）退出后返基地干净 HUD 门禁失败，触发全局安全熔断",
+            )
+        clean_hud_frame = (
+            ctx.safety.last_clean_hud_frame
+            if ctx.safety.last_clean_hud_frame is not None
+            else post_back_frame
+        )
+    else:
+        clean_hud_frame = (
+            capture_frame(ctx) if settlement_dismissed else post_back_frame
+        )
+
+    return clean_hud_frame, settlement_dismissed
+
+
+async def run_gather_subscene(
+    ctx: CycleContext,
+    spec: GatherSubsceneNavSpec,
+    *,
+    verify_entry: EntryVerifier,
+    poll_evaluator: PollEvaluator,
+    initial_full_check: FullCheckCallback | None = None,
+    post_retry_full_check: FullCheckCallback | None = None,
+    exit_settle_s: float = 0.5,
+) -> GatherSubsceneExecutionResult:
+    """一站式执行主动补采子场景：4 步导航 -> 第 0 秒满仓/齿轮判别 -> 60s 低频轮询(300s 上限) -> 安全退出 + 零点击差额复采。"""
+    raise_if_interrupted(ctx)
+    ports = require_ports(ctx)
+
+    before_owned: dict[str, int | None] = {
+        mat_name: st.owned for mat_name, st in ctx.material_statuses.items()
+    }
+    for mat_name in spec.materials:
+        if mat_name not in before_owned and mat_name in ctx.stock:
+            before_owned[mat_name] = int(ctx.stock[mat_name])
+
+    # 1. 4 步确定性入口导航 + 正交进场验真
+    entry_frame = await navigate_to_gather_subscene(
+        ctx, spec, verify_entry=verify_entry
+    )
+
+    # 2. 第 0 秒即时满仓短路检查
+    auto_outcome: AutoToggleOutcome | None = None
+    auto_enabled = False
+    polls_executed = 0
+    stop_reason = ""
+
+    if initial_full_check is not None:
+        immediate_reason = initial_full_check(ctx, entry_frame)
+        if immediate_reason:
+            stop_reason = immediate_reason
+
+    # 3. 第 0 秒 250 ms MAD 双帧齿轮旋转判别
+    if not stop_reason:
+        auto_outcome = ensure_subscene_auto_enabled(
+            ctx,
+            spec,
+            entry_frame=entry_frame,
+            post_retry_full_check=post_retry_full_check,
+        )
+        if auto_outcome.immediate_stop_reason:
+            stop_reason = auto_outcome.immediate_stop_reason
+        elif not auto_outcome.enabled:
+            # 账号未解锁内置自动或开关未响应：按标准安全退出回到干净 HUD 后抛出单模块局部降级
+            clean_frame, _dismissed = await exit_gather_subscene_to_clean_hud(
+                ctx, spec, exit_settle_s=exit_settle_s
+            )
+            refresh_basic_material_statuses_after_return(
+                ctx,
+                clean_frame,
+                target_materials=spec.materials,
+                before_owned=before_owned,
+            )
+            recheck_val = (
+                auto_outcome.recheck_mad
+                if auto_outcome.recheck_mad is not None
+                else auto_outcome.initial_mad
+            )
+            raise GatherModuleDegradedError(
+                f"{spec.scene} 未检测到内置自动齿轮运转（复测 MAD={recheck_val:.2f} < "
+                f"{GATHER_GEAR_SPIN_MAD_THRESHOLD:.1f}），已安全退回干净 HUD 并本会话局部降级"
+            )
+        else:
+            auto_enabled = True
+
+    # 4. 每 gather_poll_interval_s (默认 60s) 截 1 帧低频轮询（50 ms 可中断分片，上限 gather_max_dwell_s=300s）
+    if not stop_reason:
+        poll_interval_s = max(0.0, float(ctx.gather_poll_interval_s))
+        max_dwell_s = max(0.0, float(ctx.gather_max_dwell_s))
+        dwell_start_s = ports.clock.monotonic()
+
+        while True:
+            elapsed_s = ports.clock.monotonic() - dwell_start_s
+            remaining_s = max_dwell_s - elapsed_s
+            if remaining_s <= 1e-6:
+                stop_reason = "max_dwell_reached"
+                break
+
+            wait_s = min(poll_interval_s, remaining_s) if poll_interval_s > 0.0 else 0.0
+            sleep_interruptible(ctx, wait_s)
+            poll_frame = capture_frame(ctx)
+            polls_executed += 1
+
+            decision = poll_evaluator(ctx, poll_frame, polls_executed)
+            if decision.should_stop:
+                stop_reason = decision.stop_reason or "full"
+                break
+
+            if (ports.clock.monotonic() - dwell_start_s) >= (max_dwell_s - 1e-6):
+                stop_reason = "max_dwell_reached"
+                break
+
+    # 5. 统一左下红返回 + 按需关闭结算层 + 干净 HUD 门禁核验（失败穿透全局安全熔断）
+    clean_hud_frame, settlement_dismissed = await exit_gather_subscene_to_clean_hud(
+        ctx, spec, exit_settle_s=exit_settle_s
+    )
+
+    # 6. 零点击复用干净 HUD 帧重采主界面 7 行真实库存并按 入库后 - 进场前 回写
+    updated_statuses, real_gained = refresh_basic_material_statuses_after_return(
+        ctx,
+        clean_hud_frame,
+        target_materials=spec.materials,
+        before_owned=before_owned,
+    )
+
+    run_record = GatherSceneRun(
+        scene=spec.scene,
+        config_key=spec.config_key,
+        materials=spec.materials,
+        triggered=True,
+        entered=True,
+        auto_enabled=auto_enabled,
+        stop_reason=stop_reason,
+        polls_executed=polls_executed,
+        gained=dict(real_gained),
+        hud_gate_passed_on_return=True,
+    )
+    ctx.gather_scene_runs = (*ctx.gather_scene_runs, run_record)
+    if spec.scene not in ctx.gather_scenes_entered:
+        ctx.gather_scenes_entered = (*ctx.gather_scenes_entered, spec.scene)
+
+    return GatherSubsceneExecutionResult(
+        run=run_record,
+        clean_hud_frame=clean_hud_frame,
+        updated_statuses=updated_statuses,
+        real_gained=real_gained,
+        auto_outcome=auto_outcome,
+        settlement_dismissed=settlement_dismissed,
+        go_get_context_used=True,
+    )
+
+
+__all__ = [
+    "AutoToggleOutcome",
+    "CENTERED_FACILITY_PT",
+    "DIVING_NAV_SPEC",
+    "EntryVerifier",
+    "FISHING_NAV_SPEC",
+    "FullCheckCallback",
+    "GATHER_AUTO_GEAR_ROI",
+    "GATHER_AUTO_TOGGLE_PT",
+    "GATHER_GEAR_SAMPLE_INTERVAL_S",
+    "GATHER_GEAR_SPIN_MAD_THRESHOLD",
+    "GATHER_SETTLEMENT_DISMISS_PT",
+    "GATHER_SETTLEMENT_KEYWORDS",
+    "GATHER_SUBSCENE_RED_BACK_PT",
+    "GO_GET_BTN_ROI",
+    "GO_GET_FIRST_ROW_PT",
+    "GO_GET_TITLE_ROI",
+    "GatherModuleDegradedError",
+    "GatherPollDecision",
+    "GatherSubsceneExecutionResult",
+    "GatherSubsceneNavSpec",
+    "PollEvaluator",
+    "SALVAGE_NAV_SPEC",
+    "compute_roi_mad",
+    "ensure_subscene_auto_enabled",
+    "exit_gather_subscene_to_clean_hud",
+    "measure_auto_gear_mad",
+    "navigate_to_gather_subscene",
+    "run_gather_subscene",
+]
