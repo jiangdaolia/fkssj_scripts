@@ -25,6 +25,7 @@ from backend.engine.modules.island._vision_helpers import (
     safe_click,
     safe_drag,
     sleep_interruptible,
+    sleep_preemptible,
 )
 from backend.vision.humanized_input import HumanizedInputDriver
 from backend.vision.ports import OcrLine
@@ -172,5 +173,6 @@ __all__ = [
     "safe_click",
     "safe_drag",
     "sleep_interruptible",
+    "sleep_preemptible",
     "sync_working_stock_to_context",
 ]

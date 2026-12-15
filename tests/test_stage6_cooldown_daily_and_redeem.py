@@ -260,13 +260,13 @@ async def test_stage6_idle_chest_facility_bubbles_5h_cooldown_free_trials_zero_d
     _paste_anchor(f_base, tpl_store, "hangup_close_x")
     _paste_anchor(f_base, tpl_store, "red_back_btn")
 
-    # 初始时刻：2025-12-13 19:30 Asia/Shanghai（20:00 之前！）
-    t_1930_ms = _shanghai_ms(2025, 12, 13, 19, 30)
+    # 初始时刻：2025-12-13 20:30 Asia/Shanghai（21:00 之前！）
+    t_2030_ms = _shanghai_ms(2025, 12, 13, 20, 30)
     bundle = build_offline_platform_ports(
         frames=[("base", f_base)],
         template_store=tpl_store,
         jitter_scale=0.0,
-        start_wall_ms=t_1930_ms,
+        start_wall_ms=t_2030_ms,
         repeat_last=True,
     )
 
@@ -351,10 +351,10 @@ async def test_stage6_idle_chest_facility_bubbles_5h_cooldown_free_trials_zero_d
     assert w1.evening_tasks.claimed is False
     assert w1.evening_tasks.skipped_reason == "before_evening_window"
 
-    # Round 2 @ 20:05（推进 35 分钟）：
+    # Round 2 @ 21:05（推进 35 分钟）：
     # - 挂机宝箱 & 双设施气泡仍在 5h±20% 冷却期内 -> 跳过
     # - 三本试炼同日已耗尽 -> 直接读台账跳过（零扫荡点击）
-    # - 晚间日常/成长任务到达 20:00 -> 触发单次集中领取并落盘
+    # - 晚间日常/成长任务到达 21:00 -> 触发单次集中领取并落盘
     bundle.clock.advance(35 * 60.0)
     c2 = await _run_modular_stage6(
         bundle=bundle,

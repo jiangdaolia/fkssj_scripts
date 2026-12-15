@@ -18,8 +18,12 @@ import re
 
 from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import (
+    FinishScope,
     ModuleDescriptor,
+    PriorityTier,
     StageSlot,
+    TaskDescriptor,
+    TaskRole,
 )
 from backend.engine.modules.island._supply_helpers import (
     capture_frame,
@@ -257,10 +261,32 @@ class IslandDivingModule(BaseActiveGatherModule):
         stage_slots=(StageSlot.GATHER,),
         priority=30,
     )
+    tasks: tuple[TaskDescriptor, ...] = (
+        TaskDescriptor(
+            task_id="island.gather.diving:collect",
+            display_name="潜水主动补采",
+            role=TaskRole.GATHERER,
+            default_tier=PriorityTier.P3,
+            default_order=120,
+            finish_scope=FinishScope.CYCLE,
+            requires_fresh_ledger=True,
+            supplies_categories=("gatherable",),
+            gather_method="潜水",
+            supplies_items=("废金属", "玻璃", "海藻"),
+            preemptible=True,
+            min_dwell_s=15.0,
+            idle_fill_before_quiescence=True,
+        ),
+    )
     nav_spec = DIVING_NAV_SPEC
 
-    def _build_subscene_callbacks(self, ctx: CycleContext) -> GatherSubsceneCallbacks:
-        _ = ctx
+    def _build_subscene_callbacks(
+        self,
+        ctx: CycleContext,
+        *,
+        full_only_mode: bool = False,
+    ) -> GatherSubsceneCallbacks:
+        _ = (ctx, full_only_mode)
         return GatherSubsceneCallbacks(
             verify_entry=verify_diving_entry,
             poll_evaluator=_evaluate_diving_poll,

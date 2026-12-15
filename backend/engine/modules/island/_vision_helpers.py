@@ -35,6 +35,9 @@ def raise_if_interrupted(ctx: CycleContext) -> None:
         raise OperationInterruptedError(reason, signal_kind=reason)
 
 
+_SOFT_PREEMPT_SIGNAL = "__soft_preempt__"
+
+
 def sleep_interruptible(ctx: CycleContext, duration_s: float) -> None:
     if duration_s <= 0.0:
         raise_if_interrupted(ctx)
@@ -46,6 +49,42 @@ def sleep_interruptible(ctx: CycleContext, duration_s: float) -> None:
         interrupt_check=interrupt_fn,
         slice_s=0.05,
     )
+
+
+def sleep_preemptible(
+    ctx: CycleContext,
+    duration_s: float,
+    *,
+    slice_s: float = 0.05,
+) -> bool:
+    """50ms 切片双通道感知睡眠：外层硬中断原样穿透 OperationInterruptedError，内层软抢占安全返回 True。"""
+    raise_if_interrupted(ctx)
+    if ctx.should_preempt():
+        return True
+    if duration_s <= 0.0:
+        return False
+    ports = require_ports(ctx)
+
+    def _dual_check() -> str | None:
+        if ctx.safety is not None:
+            hard = ctx.safety.check_interrupt()
+            if hard is not None:
+                return hard
+        if ctx.should_preempt():
+            return _SOFT_PREEMPT_SIGNAL
+        return None
+
+    try:
+        ports.clock.sleep_interruptible(
+            duration_s,
+            interrupt_check=_dual_check,
+            slice_s=slice_s,
+        )
+    except OperationInterruptedError as exc:
+        if exc.signal_kind == _SOFT_PREEMPT_SIGNAL:
+            return True
+        raise
+    return False
 
 
 def safe_click(
@@ -194,4 +233,5 @@ __all__ = [
     "safe_click",
     "safe_drag",
     "sleep_interruptible",
+    "sleep_preemptible",
 ]

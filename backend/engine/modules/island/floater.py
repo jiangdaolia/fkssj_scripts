@@ -19,10 +19,17 @@ from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import (
     BaseGameplayModule,
     CardContribution,
+    FinishScope,
     ModuleDescriptor,
+    PriorityTier,
     StageEventContribution,
     StageModuleOutcome,
     StageSlot,
+    TaskDescriptor,
+    TaskEligibility,
+    TaskEventContribution,
+    TaskExecutionOutcome,
+    TaskRole,
 )
 from backend.engine.mock_engine import SHANGHAI_TZ
 from backend.engine.modules.island.gather.materials import (
@@ -63,6 +70,125 @@ class IslandFloaterModule(BaseGameplayModule):
         stage_slots=(StageSlot.PERIPHERAL,),
         priority=10,
     )
+
+    tasks: tuple[TaskDescriptor, ...] = (
+        TaskDescriptor(
+            task_id="island.floater:scan",
+            display_name="外海漂浮物短扫",
+            role=TaskRole.STANDALONE,
+            default_tier=PriorityTier.P3,
+            default_order=60,
+            finish_scope=FinishScope.CYCLE,
+            requires_fresh_ledger=False,
+            preemptible=False,
+        ),
+    )
+
+    def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
+        if task_id != "island.floater:scan":
+            return TaskEligibility.disabled(f"未知任务: {task_id}")
+        if not self._is_enabled(ctx):
+            return TaskEligibility.disabled("网页配置未开启外海漂浮物打捞")
+        next_due = self._resolve_next_due_ms(ctx)
+        now_ms = ctx.now_ms()
+        if next_due is not None and now_ms < next_due:
+            return TaskEligibility.waiting_schedule(
+                next_due,
+                reason="cooldown_active",
+                persistent=True,
+            )
+        if not self._collect_when_full(ctx) and self._is_warehouse_full(ctx):
+            return TaskEligibility.finished_cycle("warehouse_full")
+        return TaskEligibility.runnable()
+
+    async def execute_task(
+        self, task_id: str, ctx: CycleContext
+    ) -> TaskExecutionOutcome:
+        if task_id != "island.floater:scan":
+            return TaskExecutionOutcome.completed(
+                finish_scope=FinishScope.CYCLE, made_progress=False
+            )
+
+        next_due = self._resolve_next_due_ms(ctx)
+        now_ms = ctx.now_ms()
+        if next_due is not None and now_ms < next_due:
+            self._record_result(
+                ctx,
+                FloaterScanResult(
+                    enabled=True,
+                    scanned=False,
+                    skipped_reason="cooldown_active",
+                    next_due_at_ms=next_due,
+                ),
+            )
+            return TaskExecutionOutcome.waiting_schedule(
+                next_due,
+                persistent=True,
+                wait_summary=f"下次 {_format_shanghai_hhmmss(next_due)}",
+                made_progress=False,
+            )
+
+        if not self._collect_when_full(ctx):
+            if (
+                not self._is_warehouse_full(ctx)
+                and not ctx.material_statuses_sampled
+                and len(ctx.material_statuses) < BASIC_RAW_MATERIAL_COUNT
+                and ctx.ports is not None
+            ):
+                ensure_basic_material_statuses(ctx, label_prefix="floater")
+            if self._is_warehouse_full(ctx):
+                self._record_result(
+                    ctx,
+                    FloaterScanResult(
+                        enabled=True,
+                        scanned=False,
+                        skipped_reason="warehouse_full",
+                        next_due_at_ms=next_due,
+                    ),
+                )
+                return TaskExecutionOutcome.completed(
+                    finish_scope=FinishScope.CYCLE,
+                    made_progress=False,
+                )
+
+        await self.run(ctx)
+        res = ctx.floater_result
+        if res is not None and res.next_due_at_ms is not None:
+            return TaskExecutionOutcome.waiting_schedule(
+                int(res.next_due_at_ms),
+                persistent=True,
+                wait_summary=f"下次 {_format_shanghai_hhmmss(res.next_due_at_ms)}",
+                made_progress=res.floaters_clicked > 0,
+                event=(
+                    TaskEventContribution(
+                        module="资源",
+                        title="外海漂浮物打捞完成",
+                        desc=f"打捞外海漂浮物 {res.floaters_clicked} 个",
+                        status="success",
+                        meta={
+                            "floatersClicked": res.floaters_clicked,
+                            "floatersDetected": res.floaters_detected,
+                            "framesProcessed": res.frames_processed,
+                        },
+                    )
+                    if res.floaters_clicked > 0
+                    else None
+                ),
+            )
+        return TaskExecutionOutcome.completed(
+            finish_scope=FinishScope.CYCLE,
+            made_progress=False,
+        )
+
+    async def recover_to_clean_hud(self, task_id: str, ctx: CycleContext) -> None:
+        _ = task_id
+        if ctx.ports is not None:
+            ctx.ports.window.stop_stream()
+        if ctx.safety is not None:
+            await ctx.safety.resolve_connectivity_and_hud(
+                desired_config=ctx.desired_config,
+                stage="task_recover_island_floater",
+            )
 
     # ------------------------------------------------------------------
     # Safe Visual & State Helpers

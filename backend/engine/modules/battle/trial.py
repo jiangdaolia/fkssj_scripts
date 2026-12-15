@@ -16,10 +16,17 @@ from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import (
     BaseGameplayModule,
     CardContribution,
+    FinishScope,
     ModuleDescriptor,
+    PriorityTier,
     StageEventContribution,
     StageModuleOutcome,
     StageSlot,
+    TaskDescriptor,
+    TaskEligibility,
+    TaskEventContribution,
+    TaskExecutionOutcome,
+    TaskRole,
 )
 from backend.engine.mock_engine import format_shanghai_day
 from backend.engine.pipeline_types import (
@@ -98,6 +105,78 @@ class BattleTrialModule(BaseGameplayModule):
         stage_slots=(StageSlot.PERIPHERAL,),
         priority=30,
     )
+
+    tasks: tuple[TaskDescriptor, ...] = (
+        TaskDescriptor(
+            task_id="battle.trial:sweep",
+            display_name="试炼副本免费扫荡",
+            role=TaskRole.STANDALONE,
+            default_tier=PriorityTier.P3,
+            default_order=10,
+            finish_scope=FinishScope.DAILY,
+            requires_fresh_ledger=False,
+            preemptible=True,
+        ),
+    )
+
+    def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
+        if task_id != "battle.trial:sweep":
+            return TaskEligibility.disabled(f"未知任务: {task_id}")
+        if not self._is_enabled(ctx):
+            return TaskEligibility.disabled("网页配置未开启试炼副本")
+        trials_exhausted = self._read_exhausted_map(ctx)
+        if all(bool(trials_exhausted.get(tk, False)) for tk, _, _ in TRIAL_TAB_SPECS):
+            return TaskEligibility.finished_daily("今日三本试炼免费次数均已耗尽")
+        return TaskEligibility.runnable()
+
+    async def execute_task(
+        self, task_id: str, ctx: CycleContext
+    ) -> TaskExecutionOutcome:
+        if task_id != "battle.trial:sweep":
+            return TaskExecutionOutcome.completed(
+                finish_scope=FinishScope.DAILY, made_progress=False
+            )
+        result, was_preempted = await self._execute_trial_sweeps(
+            ctx, check_preempt=True
+        )
+        ev = (
+            TaskEventContribution(
+                module="试炼副本",
+                title=(
+                    "三本试炼免费扫荡让权撤回"
+                    if was_preempted
+                    else "三本试炼免费扫荡完成"
+                ),
+                desc=f"免费试炼扫荡 {result.total_sweeps_done} 次",
+                status="success",
+                meta={
+                    "trialSweeps": result.total_sweeps_done,
+                    "allTrialsExhausted": result.all_exhausted,
+                    "preempted": was_preempted,
+                },
+            )
+            if result.total_sweeps_done > 0
+            else None
+        )
+        if was_preempted:
+            return TaskExecutionOutcome.preempted(
+                made_progress=result.total_sweeps_done > 0,
+                resume_context={"totalSweepsDone": result.total_sweeps_done},
+                event=ev,
+            )
+        return TaskExecutionOutcome.completed(
+            finish_scope=FinishScope.DAILY,
+            made_progress=result.total_sweeps_done > 0,
+            event=ev,
+        )
+
+    async def recover_to_clean_hud(self, task_id: str, ctx: CycleContext) -> None:
+        _ = task_id
+        if ctx.safety is not None:
+            await ctx.safety.resolve_connectivity_and_hud(
+                desired_config=ctx.desired_config,
+                stage="task_recover_battle_trial",
+            )
 
     # ------------------------------------------------------------------
     # Safe Visual Helpers
@@ -228,7 +307,12 @@ class BattleTrialModule(BaseGameplayModule):
 
         return True, ""
 
-    async def run(self, ctx: CycleContext) -> StageModuleOutcome | None:
+    async def _execute_trial_sweeps(
+        self,
+        ctx: CycleContext,
+        *,
+        check_preempt: bool = False,
+    ) -> tuple[TrialDungeonsResult, bool]:
         trials_exhausted = self._read_exhausted_map(ctx)
         day_key = ctx.day_key
 
@@ -247,6 +331,7 @@ class BattleTrialModule(BaseGameplayModule):
 
         entries_out: list[TrialDungeonEntryResult] = []
         total_sweeps = 0
+        was_preempted = False
 
         for trial_key, label, tab_pt in TRIAL_TAB_SPECS:
             self._raise_if_interrupted(ctx)
@@ -324,6 +409,11 @@ class BattleTrialModule(BaseGameplayModule):
                 sweeps_done += 1
                 total_sweeps += 1
 
+                # 单次扫荡关闭恭喜获得后为中耗时安全检查点，响应跨档软抢占退回干净主界面
+                if check_preempt and ctx.should_preempt():
+                    was_preempted = True
+                    break
+
             entries_out.append(
                 TrialDungeonEntryResult(
                     trial_key=trial_key,
@@ -333,10 +423,14 @@ class BattleTrialModule(BaseGameplayModule):
                     diamond_trap_detected=diamond_trap,
                 )
             )
+            if was_preempted:
+                break
 
         self._click(ctx, RED_BACK_PT[0], RED_BACK_PT[1], label="stage6:trials:exit")
 
-        all_ex = all(e.exhausted for e in entries_out)
+        all_ex = (len(entries_out) == len(TRIAL_TAB_SPECS)) and all(
+            e.exhausted for e in entries_out
+        )
         result = TrialDungeonsResult(
             enabled=True,
             entries=tuple(entries_out),
@@ -344,6 +438,12 @@ class BattleTrialModule(BaseGameplayModule):
             all_exhausted=all_ex,
         )
         ctx.set_module_output(self.descriptor.module_id, result)
+        return result, was_preempted
+
+    async def run(self, ctx: CycleContext) -> StageModuleOutcome | None:
+        result, _ = await self._execute_trial_sweeps(ctx, check_preempt=False)
+        total_sweeps = result.total_sweeps_done
+        all_ex = result.all_exhausted
 
         if total_sweeps > 0:
             return StageModuleOutcome(
