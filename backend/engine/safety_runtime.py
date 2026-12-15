@@ -92,6 +92,22 @@ class DegradedModuleRecord:
     snapshot_path: str | None = None
 
 
+@dataclass(frozen=True)
+class DegradedTaskRecord:
+    """当前 epoch 内因可恢复异常被局部降级的子任务记录（按 task_id 独立隔离，不连坐同模块兄弟任务）。"""
+
+    task_id: str
+    module_id: str
+    module_card: str
+    reason: str
+    stage: str
+    recorded_at_ms: int
+    day_key: str = ""
+    display_name: str = ""
+    exception_type: str = ""
+    snapshot_path: str | None = None
+
+
 class EpochMaterialCapCache:
     """绑定会话 epoch 生命周期的「资源储量」基础原料精确库存上限缓存，新 epoch 自动失效。"""
 
@@ -139,12 +155,13 @@ class EpochMaterialCapCache:
 
 
 class EpochDegradationRegistry:
-    """严格绑定当前 epoch 内存的建筑位移与单模块局部降级注册表，新 epoch 自动清零。"""
+    """严格绑定当前 epoch 内存的建筑位移与子任务/单模块局部降级注册表，新 epoch 自动清零。"""
 
     def __init__(self, epoch: str) -> None:
         self._epoch = str(epoch)
         self._records: dict[str, DegradedBuildingRecord] = {}
         self._module_records: dict[str, DegradedModuleRecord] = {}
+        self._task_records: dict[str, DegradedTaskRecord] = {}
 
     @property
     def epoch(self) -> str:
@@ -156,6 +173,19 @@ class EpochDegradationRegistry:
             self._epoch = clean
             self._records.clear()
             self._module_records.clear()
+            self._task_records.clear()
+
+    def reset_for_day(self, new_day_key: str) -> tuple[str, ...]:
+        """跨 Asia/Shanghai 00:00 自然日时自动清除前一日已记录的子任务降级状态以便新日复检。"""
+        clean_day = str(new_day_key or "").strip()
+        if not clean_day:
+            return ()
+        cleared: list[str] = []
+        for tid, rec in list(self._task_records.items()):
+            if rec.day_key and rec.day_key != clean_day:
+                self._task_records.pop(tid, None)
+                cleared.append(tid)
+        return tuple(cleared)
 
     def mark_degraded(self, record: DegradedBuildingRecord) -> None:
         self._records[record.building_name] = record
@@ -165,6 +195,66 @@ class EpochDegradationRegistry:
 
     def list_degraded_buildings(self) -> tuple[DegradedBuildingRecord, ...]:
         return tuple(self._records.values())
+
+    def mark_task_degraded(
+        self,
+        record_or_task_id: DegradedTaskRecord | str,
+        *,
+        module_id: str = "",
+        module_card: str = "",
+        display_name: str = "",
+        reason: str = "",
+        stage: str = "task_execution",
+        recorded_at_ms: int = 0,
+        day_key: str = "",
+        exception_type: str = "",
+        snapshot_path: str | None = None,
+    ) -> DegradedTaskRecord:
+        if isinstance(record_or_task_id, DegradedTaskRecord):
+            record = record_or_task_id
+        else:
+            clean_tid = str(record_or_task_id or "").strip()
+            if not clean_tid:
+                raise ValueError("task_id 不能为空")
+            inferred_mod = str(module_id or "").strip() or clean_tid.split(":", 1)[0]
+            record = DegradedTaskRecord(
+                task_id=clean_tid,
+                module_id=inferred_mod,
+                module_card=str(module_card or ""),
+                display_name=str(display_name or ""),
+                reason=str(reason or "子任务可恢复异常"),
+                stage=str(stage or "task_execution"),
+                recorded_at_ms=int(recorded_at_ms),
+                day_key=str(day_key or ""),
+                exception_type=str(exception_type or ""),
+                snapshot_path=snapshot_path,
+            )
+        self._task_records[record.task_id] = record
+        return record
+
+    def is_task_degraded(self, task_id: str) -> bool:
+        return str(task_id or "").strip() in self._task_records
+
+    def get_degraded_task(self, task_id: str) -> DegradedTaskRecord | None:
+        return self._task_records.get(str(task_id or "").strip())
+
+    def clear_task_degraded(self, task_id: str) -> DegradedTaskRecord | None:
+        return self._task_records.pop(str(task_id or "").strip(), None)
+
+    def list_degraded_tasks(
+        self,
+        *,
+        module_id: str | None = None,
+        module_card: str | None = None,
+    ) -> tuple[DegradedTaskRecord, ...]:
+        items = list(self._task_records.values())
+        if module_id is not None:
+            clean_mod = str(module_id).strip()
+            items = [r for r in items if r.module_id == clean_mod]
+        if module_card is not None:
+            clean_card = str(module_card).strip()
+            items = [r for r in items if r.module_card == clean_card]
+        return tuple(items)
 
     def mark_module_degraded(
         self,
@@ -205,32 +295,44 @@ class EpochDegradationRegistry:
         return tuple(self._module_records.values())
 
     def build_module_alert(self, module_card: str) -> dict[str, str] | None:
-        """生成符合 LogModuleCard.vue layout.alert 契约的局部降级警告横幅载荷（聚合建筑级与模块级降级）。"""
+        """生成符合 LogModuleCard.vue layout.alert 契约的局部降级警告横幅载荷（聚合子任务粒、模块粒与建筑粒降级）。"""
         matched_buildings = [r for r in self._records.values() if r.module_card == module_card]
         matched_modules = [
             r for r in self._module_records.values() if r.module_card == module_card
         ]
-        if not matched_buildings and not matched_modules:
+        matched_tasks = [
+            r for r in self._task_records.values() if r.module_card == module_card
+        ]
+        if not matched_buildings and not matched_modules and not matched_tasks:
             return None
-        if matched_buildings and not matched_modules:
+
+        unit_entries: list[str] = []
+        for tr in matched_tasks:
+            label = f"{tr.display_name}[{tr.task_id}]" if tr.display_name else tr.task_id
+            unit_entries.append(f"{label}（{tr.reason}）")
+        for mr in matched_modules:
+            unit_entries.append(f"{mr.module_id}（{mr.reason}）")
+
+        if matched_buildings and not unit_entries:
             names = "、".join(r.building_name for r in matched_buildings)
             return {
                 "type": "warning",
                 "message": f"当前会话已局部降级跳过定位异常建筑：{names}（其余 HUD 直达玩法不受影响，新会话自动复检）",
             }
-        mod_summaries = "；".join(f"{r.module_id}（{r.reason}）" for r in matched_modules)
+        unit_summaries = "；".join(unit_entries)
         if matched_buildings:
             names = "、".join(r.building_name for r in matched_buildings)
             return {
                 "type": "warning",
                 "message": (
-                    f"当前会话已局部降级子模块：{mod_summaries}；"
+                    f"当前会话已局部降级子任务：{unit_summaries}；"
                     f"同时跳过定位异常建筑：{names}（其余玩法继续正常运行，新会话自动复检）"
                 ),
             }
+        noun = "异常子任务" if matched_tasks else "异常子模块"
         return {
             "type": "warning",
-            "message": f"当前会话已局部降级异常子模块：{mod_summaries}（其余玩法继续正常运行，新会话自动复检）",
+            "message": f"当前会话已局部降级{noun}：{unit_summaries}（其余玩法继续正常运行，新会话自动复检）",
         }
 
 
@@ -1510,6 +1612,96 @@ class SafetyRuntime:
                 module=module_card or "登录与连接",
                 status="warning",
                 title=f"子模块「{module_id}」出现可恢复异常，已在当前会话局部降级",
+                desc=reason,
+                error_reason=reason,
+                meta=meta,
+            )
+
+        return record
+
+    async def report_task_degraded(
+        self,
+        task_id: str,
+        *,
+        module_id: str = "",
+        module_card: str = "登录与连接",
+        display_name: str = "",
+        reason: str,
+        stage: str = "task_execution",
+        exception_type: str = "",
+        frame_bgr: np.ndarray | None = None,
+    ) -> DegradedTaskRecord:
+        """单子任务可恢复异常局部降级：按 task_id 独立隔离记录并上报 warning 事件，不连坐同模块兄弟任务，绝不触发全局熔断。"""
+        from backend.engine.mock_engine import format_shanghai_day
+
+        now_ms = self.ports.clock.now_ms()
+        day_key = format_shanghai_day(now_ms)
+        clean_tid = str(task_id or "").strip()
+        resolved_mod = str(module_id or "").strip() or clean_tid.split(":", 1)[0]
+        fallback_frame = (
+            frame_bgr
+            if frame_bgr is not None
+            else (
+                self.last_clean_hud_frame.frame_bgr
+                if self.last_clean_hud_frame is not None
+                else None
+            )
+        )
+        snapshot_path = (
+            self._save_sanitized_snapshot(
+                fault_code="TASK_RECOVERABLE_DEGRADED",
+                stage=stage,
+                frame_bgr=fallback_frame,
+            )
+            if fallback_frame is not None
+            else None
+        )
+        record = self.degradation.mark_task_degraded(
+            clean_tid,
+            module_id=resolved_mod,
+            module_card=module_card,
+            display_name=display_name,
+            reason=reason,
+            stage=stage,
+            recorded_at_ms=now_ms,
+            day_key=day_key,
+            exception_type=exception_type,
+            snapshot_path=snapshot_path,
+        )
+
+        self._log_trajectory(
+            stage=stage,
+            action="task_degraded",
+            outcome="warning",
+            detail=f"{clean_tid}: {reason}",
+            meta={
+                "taskId": clean_tid,
+                "moduleId": resolved_mod,
+                "moduleCard": module_card,
+                "exceptionType": exception_type,
+                "snapshotPath": snapshot_path,
+            },
+        )
+
+        if self.sink is not None:
+            meta: dict[str, Any] = {
+                "faultCode": "TASK_RECOVERABLE_DEGRADED",
+                "stage": stage,
+                "taskId": clean_tid,
+                "moduleId": resolved_mod,
+            }
+            if exception_type:
+                meta["exceptionType"] = exception_type
+            if snapshot_path:
+                meta["snapshotPath"] = snapshot_path
+            label = display_name or clean_tid
+            await self.sink.append_event(
+                self.account_id,
+                epoch=self.epoch,
+                ts=now_ms,
+                module=module_card or "登录与连接",
+                status="warning",
+                title=f"任务「{label}」发生可恢复异常，已在当前会话局部降级",
                 desc=reason,
                 error_reason=reason,
                 meta=meta,

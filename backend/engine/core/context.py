@@ -204,6 +204,15 @@ class CycleContext:
     next_wake_at: int | None = None
     last_checkpoint: str = "init"
 
+    # 扁平化单核调度运行时钩子（与 SafetyRuntime 外层硬中断双通道隔离）
+    current_task_id: str | None = None
+    ledger: Any = None
+    _preempt_check_fn: Callable[[], bool] | None = field(default=None, repr=False)
+    _dwell_start_fn: Callable[[int | None], None] | None = field(default=None, repr=False)
+    _resume_ctx_fn: Callable[[str | None], dict[str, Any]] | None = field(
+        default=None, repr=False
+    )
+
     @classmethod
     def for_snapshot(
         cls,
@@ -732,6 +741,67 @@ class CycleContext:
 
     def mark_busy_work(self) -> None:
         self.explicit_busy_work = True
+
+    # ------------------------------------------------------------------
+    # Flat Task Scheduler Checkpoint & Live Ledger Truth Hooks
+    # ------------------------------------------------------------------
+
+    def bind_task_execution_hooks(
+        self,
+        *,
+        task_id: str | None,
+        preempt_check_fn: Callable[[], bool] | None = None,
+        dwell_start_fn: Callable[[int | None], None] | None = None,
+        resume_ctx_fn: Callable[[str | None], dict[str, Any]] | None = None,
+    ) -> None:
+        self.current_task_id = task_id
+        self._preempt_check_fn = preempt_check_fn
+        self._dwell_start_fn = dwell_start_fn
+        self._resume_ctx_fn = resume_ctx_fn
+
+    def should_preempt(self) -> bool:
+        """内层协作软抢占查询（仅在模块安全检查点调用，与外层 SafetyRuntime.check_interrupt 严格分离）。"""
+        if self._preempt_check_fn is None:
+            return False
+        return bool(self._preempt_check_fn())
+
+    def mark_dwell_started(self, *, now_ms: int | None = None) -> None:
+        """长耗时子场景完成进场开启「自动」后打点最小驻留防抖窗起点。"""
+        if self._dwell_start_fn is not None:
+            self._dwell_start_fn(now_ms)
+
+    def get_task_resume_context(self, task_id: str | None = None) -> dict[str, Any]:
+        """读取被抢占任务返回 ready(preempted=True) 时暂存的业务续跑上下文拷贝。"""
+        if self._resume_ctx_fn is None:
+            return {}
+        return self._resume_ctx_fn(task_id or self.current_task_id)
+
+    def observe_live_stock(self, item: str, owned_qty: int) -> bool:
+        """实机界面 OCR 读到最新库存 owned 时覆写真值并触发共享账本重算。"""
+        clean_item = str(item or "").strip()
+        if not clean_item:
+            return False
+        new_qty = max(0, int(owned_qty))
+        if self.ledger is not None:
+            changed = bool(self.ledger.observe_live_stock(clean_item, new_qty))
+            self.stock[clean_item] = new_qty
+            return changed
+        old_qty = self.stock.get(clean_item)
+        self.stock[clean_item] = new_qty
+        return old_qty != new_qty
+
+    def report_shortage_modal(
+        self,
+        item: str | None = None,
+        *,
+        task_id: str | None = None,
+    ) -> None:
+        """提交或排产意外弹出缺料提示框时打标 no_progress，防止盲目死循环重试。"""
+        if self.ledger is not None:
+            self.ledger.mark_no_progress(
+                item=item,
+                task_id=task_id or self.current_task_id,
+            )
 
     def compute_has_active_work_for_busy_cooldown(self) -> bool:
         if self.explicit_busy_work:
