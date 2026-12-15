@@ -1,7 +1,7 @@
 """三大免费试炼副本可插拔玩法模块（`battle.trial`，ADR-0009）。
 
 职责边界：
-- 归属九大玩法域 `battle`，挂载于 `StageSlot.PERIPHERAL`（阶段 6 独立低频槽位）；
+- 归属九大玩法域 `battle`，声明扁平调度独立任务 `battle.trial:sweep`（`P3`）；
 - 自包含试炼抽屉、三本页签、纯免费扫荡按钮与恭喜获得关闭坐标（全部零命中 9 类付费硬黑名单）；
 - 严守零钻石/零广告红线：只要 OCR 检出任何钻石/购买/广告字样或次数耗尽提示，立即停手并持久化至当日台账；
 - 自包含「试炼副本」卡片 `CardContribution`（含门控跳过原因与三本状态网格）与 `stage6` 事件贡献。
@@ -19,9 +19,6 @@ from backend.engine.core.contracts import (
     FinishScope,
     ModuleDescriptor,
     PriorityTier,
-    StageEventContribution,
-    StageModuleOutcome,
-    StageSlot,
     TaskDescriptor,
     TaskEligibility,
     TaskEventContribution,
@@ -102,7 +99,6 @@ class BattleTrialModule(BaseGameplayModule):
         module_id="battle.trial",
         domain="battle",
         target_card="试炼副本",
-        stage_slots=(StageSlot.PERIPHERAL,),
         priority=30,
     )
 
@@ -270,42 +266,8 @@ class BattleTrialModule(BaseGameplayModule):
         return result
 
     # ------------------------------------------------------------------
-    # Gate & Execution
+    # Execution
     # ------------------------------------------------------------------
-
-    def should_run(self, ctx: CycleContext) -> tuple[bool, str]:
-        if not self._is_enabled(ctx):
-            ctx.set_module_output(
-                self.descriptor.module_id,
-                TrialDungeonsResult(enabled=False, skipped_reason="switch_disabled"),
-            )
-            return False, "网页配置未开启试炼副本"
-
-        trials_exhausted = self._read_exhausted_map(ctx)
-        if all(bool(trials_exhausted.get(tk, False)) for tk, _, _ in TRIAL_TAB_SPECS):
-            entries = tuple(
-                TrialDungeonEntryResult(
-                    trial_key=tk,
-                    label=label,
-                    sweeps_done=0,
-                    exhausted=True,
-                    skipped_reason="exhausted_today",
-                )
-                for tk, label, _ in TRIAL_TAB_SPECS
-            )
-            ctx.set_module_output(
-                self.descriptor.module_id,
-                TrialDungeonsResult(
-                    enabled=True,
-                    entries=entries,
-                    total_sweeps_done=0,
-                    all_exhausted=True,
-                    skipped_reason="all_trials_exhausted_today",
-                ),
-            )
-            return False, "今日三本试炼免费次数均已耗尽"
-
-        return True, ""
 
     async def _execute_trial_sweeps(
         self,
@@ -439,27 +401,6 @@ class BattleTrialModule(BaseGameplayModule):
         )
         ctx.set_module_output(self.descriptor.module_id, result)
         return result, was_preempted
-
-    async def run(self, ctx: CycleContext) -> StageModuleOutcome | None:
-        result, _ = await self._execute_trial_sweeps(ctx, check_preempt=False)
-        total_sweeps = result.total_sweeps_done
-        all_ex = result.all_exhausted
-
-        if total_sweeps > 0:
-            return StageModuleOutcome(
-                event=StageEventContribution(
-                    module="试炼副本",
-                    title="三本试炼免费扫荡完成",
-                    desc=f"免费试炼扫荡 {total_sweeps} 次",
-                    status="success",
-                    priority=20,
-                    meta={
-                        "trialSweeps": total_sweeps,
-                        "allTrialsExhausted": all_ex,
-                    },
-                )
-            )
-        return None
 
     # ------------------------------------------------------------------
     # Self-Contained Card Projection（「试炼副本」）

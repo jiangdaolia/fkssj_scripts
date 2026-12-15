@@ -1,10 +1,10 @@
-"""阶段 6 独立低频玩法模块化迁移与编排器离线回放测试（Ticket #49）。
+"""独立低频玩法模块化与扁平化调度器离线回放测试（Ticket #49 / #83）。
 
-覆盖三个独立低频模块在 `CycleOrchestrator` + `ModuleRegistry` + `CardAssembler` 公共接缝下的：
+覆盖三个独立低频模块在 `TaskScheduler` + `ModuleRegistry` + `CardAssembler` 公共接缝下的：
 1. `battle.trial`：三大免费试炼零钻石扫荡、日清落盘跳过、跨日重置、自包含坐标零黑名单与「试炼副本」卡片投影；
-2. `welfare.daily`：主界面挂机宝箱、训练营/冶炼厂双设施经验气泡（5h±20% 冷却）、每日 20:00 晚间任务与四态兑换码核销及「福利」卡片投影；
-3. `island.floater`：`capability_id="island.gather"` 共享父能力键、7 行满仓短路协同、15 分钟冷却 6 FPS 短扫与「资源」卡片投影；
-4. 三模块联合编排、单模块可恢复视觉异常局部降级隔离（不触发全局安全熔断）与中断流清理穿透。
+2. `welfare.daily`：主界面挂机宝箱（5h±20% 冷却）、每日 21:00 晚间任务与四态兑换码核销及「福利」卡片投影；
+3. `island.floater`：独立一等能力键、7 行满仓短路协同、15 分钟冷却 6 FPS 短扫与「资源」卡片投影；
+4. 三模块联合编排、单任务可恢复视觉异常局部降级隔离（不触发全局安全熔断）与中断流清理穿透。
 """
 
 from __future__ import annotations
@@ -21,10 +21,18 @@ import pytest
 from backend.engine.core import (
     CardAssembler,
     CycleContext,
-    CycleOrchestrator,
+    FinishScope,
     ModuleRegistry,
-    StageSlot,
+    PriorityTier,
+    SharedResourceLedger,
+    TaskDescriptor,
+    TaskEligibility,
+    TaskExecutionOutcome,
+    TaskRole,
+    TaskScheduler,
+    TaskState,
 )
+from backend.engine.mock_engine import format_shanghai_day
 from backend.engine.protocol import EngineSink
 from backend.engine.safety_runtime import SafetyRuntime
 from backend.engine.scheduling_projector import project_scheduling_config
@@ -113,6 +121,61 @@ def _create_test_accounts(
     )
 
 
+async def _run_flat_guarded_round(
+    *,
+    registry: ModuleRegistry,
+    bundle: Any,
+    safety: SafetyRuntime,
+    sink: EngineSink,
+    account_id: int,
+    desired_config: dict[str, Any],
+    floater_scan_frames: int = 3,
+    scheduler: TaskScheduler | None = None,
+):
+    """通过 `SafetyRuntime.run_guarded_cycle` + `TaskScheduler.drain_until_quiescent` 驱动一轮完整平铺调度。"""
+    projection = project_scheduling_config(desired_config, module_registry=registry)
+    ledger = (
+        scheduler.ledger
+        if scheduler is not None
+        else SharedResourceLedger(
+            registry=registry,
+            projection=projection,
+            desired_config=desired_config,
+            degradation=safety.degradation,
+        )
+    )
+    sched = scheduler or TaskScheduler(
+        registry=registry,
+        ledger=ledger,
+        clock_fn=lambda: int(bundle.clock.now_ms()),
+    )
+
+    async def _round_body(_attempt: int):
+        now_ms = int(bundle.clock.now_ms())
+        ctx = CycleContext.for_snapshot(
+            account_id=account_id,
+            epoch=safety.epoch,
+            desired_config=desired_config,
+            projection=projection,
+            sink=sink,
+            ports=bundle.ports,
+            safety=safety,
+            now_ms=now_ms,
+            pending_redeem_codes=sink.store.list_pending_active_redeem_codes_for_account(
+                account_id
+            ),
+            registered_module_ids=registry.module_ids,
+        )
+        ctx.floater_scan_frames = floater_scan_frames
+        ctx.ledger = ledger
+        await sched.hydrate(ctx)
+        steps = await sched.drain_until_quiescent(ctx)
+        return ctx, steps
+
+    outcome = await safety.run_guarded_cycle(_round_body, desired_config=desired_config)
+    return outcome, sched
+
+
 @pytest.mark.asyncio
 async def test_battle_trial_module_zero_diamond_sweep_daily_exhaust_skip_and_card_projection(
     tmp_path: Path,
@@ -175,31 +238,33 @@ async def test_battle_trial_module_zero_diamond_sweep_daily_exhaust_skip_and_car
     trial_mod = BattleTrialModule()
     assert trial_mod.descriptor.module_id == "battle.trial"
     assert trial_mod.descriptor.target_card == "试炼副本"
-    assert trial_mod.descriptor.stage_slots == (StageSlot.PERIPHERAL,)
+    assert [t.task_id for t in trial_mod.task_descriptors()] == ["battle.trial:sweep"]
 
     registry = ModuleRegistry([trial_mod])
     assembler = CardAssembler(registry, engine_type="wechat_vision")
     safety = SafetyRuntime(ports=bundle.ports, account_id=acc_id, epoch="ep-trial-1", sink=sink)
 
-    # Round 0: 配置关闭时通过 should_run 跳过、零点击、卡片呈现跳过原因
+    # Round 0: 配置关闭时通过 eligibility 门控跳过、零点击
     cfg_off = {"battle": {"trial": {"enabled": False}}}
-    orch_off = CycleOrchestrator(
+    out_off, sched_off = await _run_flat_guarded_round(
         registry=registry,
-        ports=bundle.ports,
+        bundle=bundle,
         safety=safety,
         sink=sink,
         account_id=acc_id,
-        projection=project_scheduling_config(cfg_off, module_registry=registry),
+        desired_config=cfg_off,
     )
-    out_off = await orch_off.run_guarded_cycle(desired_config=cfg_off)
     assert out_off.status == "completed"
-    ctx_off: CycleContext = out_off.result
-    assert "battle.trial" in ctx_off.skipped_modules
+    ctx_off, steps_off = out_off.result
+    assert "battle.trial:sweep" not in ctx_off.executed_tasks
+    assert not any(
+        t["taskId"] == "battle.trial:sweep"
+        for t in sched_off.build_scheduler_snapshot(now_ms=bundle.clock.now_ms())["tasks"]
+    )
     assert len(bundle.raw_input.clicks) == 0
     cards_off = assembler.assemble_cards(ctx_off)
     assert set(cards_off.keys()) == {"试炼副本"}
-    assert ctx_off.skipped_modules["battle.trial"] in cards_off["试炼副本"]["latest"]["title"]
-    assert assembler.build_stage_event(StageSlot.PERIPHERAL, ctx_off) is None
+    assert not any(st.emitted_event for st in steps_off)
 
     # Round 1: 配置开启 -> heroExp 纯免费扫 1 次后遇钻石陷阱停手；forge/petExp 立即停手落盘
     cfg_on = {
@@ -212,18 +277,18 @@ async def test_battle_trial_module_zero_diamond_sweep_daily_exhaust_skip_and_car
             }
         }
     }
-    orch_on = CycleOrchestrator(
+    out_r1, sched_on = await _run_flat_guarded_round(
         registry=registry,
-        ports=bundle.ports,
+        bundle=bundle,
         safety=safety,
         sink=sink,
         account_id=acc_id,
-        projection=project_scheduling_config(cfg_on, module_registry=registry),
+        desired_config=cfg_on,
     )
-    out_r1 = await orch_on.run_guarded_cycle(desired_config=cfg_on)
     assert out_r1.status == "completed"
-    ctx_r1: CycleContext = out_r1.result
+    ctx_r1, steps_r1 = out_r1.result
     assert "battle.trial" in ctx_r1.executed_modules
+    assert "battle.trial:sweep" in ctx_r1.executed_tasks
     trial_res_r1 = ctx_r1.get_module_output("battle.trial")
     assert trial_res_r1 is not None
     assert trial_res_r1.total_sweeps_done == 1
@@ -233,36 +298,51 @@ async def test_battle_trial_module_zero_diamond_sweep_daily_exhaust_skip_and_car
     assert by_key["forge"].sweeps_done == 0 and by_key["forge"].diamond_trap_detected is True
     assert by_key["petExp"].sweeps_done == 0 and by_key["petExp"].exhausted is True
 
-    # 验证「试炼副本」卡片与 stage6 聚合事件
+    # 验证「试炼副本」卡片与任务级事件
     cards_r1 = assembler.assemble_cards(ctx_r1)
     trial_card = cards_r1["试炼副本"]
     assert "metrics" not in trial_card["layout"]
     assert trial_card["layout"]["headerStats"][0]["value"] == "1 次"
     assert trial_card["layout"]["headerStats"][1]["value"] == "今日已清"
     assert len(trial_card["layout"]["grid"]["items"]) == 3
-    ev_r1 = assembler.build_stage_event(StageSlot.PERIPHERAL, ctx_r1)
-    assert ev_r1 is not None
-    assert ev_r1["module"] == "试炼副本"
-    assert "免费试炼扫荡 1 次" in ev_r1["desc"]
+    events_r1 = [st.emitted_event for st in steps_r1 if st.emitted_event is not None]
+    assert len(events_r1) == 1
+    assert events_r1[0]["module"] == "试炼副本"
+    assert "免费试炼扫荡 1 次" in events_r1[0]["desc"]
 
-    # Round 2: 同日再跑 -> 台账已全部耗尽，should_run 门控直接跳过（零新增点击），卡片投影跳过原因
+    # Round 2: 同日再跑 -> 台账已全部耗尽，eligibility 门控直接跳过（零新增点击）
     clicks_after_r1 = len(bundle.raw_input.clicks)
     bundle.clock.advance(30 * 60.0)
-    out_r2 = await orch_on.run_guarded_cycle(desired_config=cfg_on)
+    out_r2, _ = await _run_flat_guarded_round(
+        registry=registry,
+        bundle=bundle,
+        safety=safety,
+        sink=sink,
+        account_id=acc_id,
+        desired_config=cfg_on,
+        scheduler=sched_on,
+    )
     assert out_r2.status == "completed"
-    ctx_r2: CycleContext = out_r2.result
-    assert "battle.trial" in ctx_r2.skipped_modules
+    ctx_r2, steps_r2 = out_r2.result
+    assert "battle.trial:sweep" not in ctx_r2.executed_tasks
+    assert sched_on.get_task_view("battle.trial:sweep", now_ms=bundle.clock.now_ms()).state == TaskState.FINISHED
     assert len(bundle.raw_input.clicks) == clicks_after_r1
-    cards_r2 = assembler.assemble_cards(ctx_r2)
-    assert ctx_r2.skipped_modules["battle.trial"] in cards_r2["试炼副本"]["latest"]["title"]
-    assert assembler.build_stage_event(StageSlot.PERIPHERAL, ctx_r2) is None
+    assert not any(st.emitted_event for st in steps_r2)
 
     # Round 3: 跨 Asia/Shanghai 自然日重置 -> 重新执行并扫荡 1 次
     bundle.clock.advance(6 * 3600.0)  # 2025-12-14 02:00
     hero_sweeps_seen["n"] = 0
-    out_r3 = await orch_on.run_guarded_cycle(desired_config=cfg_on)
+    out_r3, _ = await _run_flat_guarded_round(
+        registry=registry,
+        bundle=bundle,
+        safety=safety,
+        sink=sink,
+        account_id=acc_id,
+        desired_config=cfg_on,
+        scheduler=sched_on,
+    )
     assert out_r3.status == "completed"
-    ctx_r3: CycleContext = out_r3.result
+    ctx_r3, _ = out_r3.result
     assert ctx_r3.day_key == "2025-12-14"
     assert "battle.trial" in ctx_r3.executed_modules
     assert ctx_r3.get_module_output("battle.trial").total_sweeps_done == 1
@@ -381,13 +461,17 @@ async def test_welfare_daily_module_idle_chest_evening_21h_and_card_projection(
     welfare_mod = WelfareDailyModule()
     assert welfare_mod.descriptor.module_id == "welfare.daily"
     assert welfare_mod.descriptor.target_card == "福利"
-    assert welfare_mod.descriptor.stage_slots == (StageSlot.PERIPHERAL,)
+    assert [t.task_id for t in welfare_mod.task_descriptors()] == [
+        "welfare.daily:evening_tasks",
+        "welfare.daily:idle_chest",
+        "welfare.daily:redeem_codes",
+    ]
 
     registry = ModuleRegistry([welfare_mod])
     assembler = CardAssembler(registry, engine_type="wechat_vision")
     safety = SafetyRuntime(ports=bundle.ports, account_id=acc_id, epoch="ep-welfare-1", sink=sink)
 
-    # Round 0: 开关全关 -> should_run 跳过、零点击、卡片呈现跳过原因
+    # Round 0: 开关全关 -> eligibility 门控跳过、零点击
     cfg_off = {
         "island": {"building": {"enabled": False, "collect": False}},
         "battle": {"stage": {"afk": {"enabled": False}}},
@@ -400,23 +484,26 @@ async def test_welfare_daily_module_idle_chest_evening_21h_and_card_projection(
             "redeemCode": False,
         },
     }
-    orch_off = CycleOrchestrator(
+    out_off, sched_off = await _run_flat_guarded_round(
         registry=registry,
-        ports=bundle.ports,
+        bundle=bundle,
         safety=safety,
         sink=sink,
         account_id=acc_id,
-        projection=project_scheduling_config(cfg_off, module_registry=registry),
+        desired_config=cfg_off,
     )
-    out_off = await orch_off.run_guarded_cycle(desired_config=cfg_off)
     assert out_off.status == "completed"
-    ctx_off: CycleContext = out_off.result
-    assert "welfare.daily" in ctx_off.skipped_modules
+    ctx_off, _ = out_off.result
+    assert ctx_off.executed_tasks == []
+    active_ids_off = {
+        t["taskId"]
+        for t in sched_off.build_scheduler_snapshot(now_ms=bundle.clock.now_ms())["tasks"]
+    }
+    assert "welfare.daily:idle_chest" not in active_ids_off
+    assert "welfare.daily:evening_tasks" not in active_ids_off
     assert len(bundle.raw_input.clicks) == 0
-    cards_off = assembler.assemble_cards(ctx_off)
-    assert ctx_off.skipped_modules["welfare.daily"] in cards_off["福利"]["latest"]["title"]
 
-    # Round 1 @ 20:30: 挂机宝箱首次收取写入 5h±20% 冷却；晚间任务 <21:00 跳过；不触碰双设施气泡
+    # Round 1 @ 20:30: 挂机宝箱首次收取写入 5h±20% 冷却；晚间任务 <21:00 处于 waiting_schedule；不触碰双设施气泡
     cfg_on = {
         "island": {"building": {"enabled": True, "collect": True}},
         "battle": {"stage": {"afk": {"enabled": True}}},
@@ -429,23 +516,23 @@ async def test_welfare_daily_module_idle_chest_evening_21h_and_card_projection(
             "redeemCode": False,
         },
     }
-    orch_on = CycleOrchestrator(
+    out_r1, sched_on = await _run_flat_guarded_round(
         registry=registry,
-        ports=bundle.ports,
+        bundle=bundle,
         safety=safety,
         sink=sink,
         account_id=acc_id,
-        projection=project_scheduling_config(cfg_on, module_registry=registry),
+        desired_config=cfg_on,
     )
-    out_r1 = await orch_on.run_guarded_cycle(desired_config=cfg_on)
     assert out_r1.status == "completed"
-    ctx_r1: CycleContext = out_r1.result
+    ctx_r1, steps_r1 = out_r1.result
     res_r1 = ctx_r1.get_module_output("welfare.daily")
     assert res_r1 is not None
-    assert res_r1.idle_chest.claimed is True
+    assert res_r1.idle_chest is not None and res_r1.idle_chest.claimed is True
     assert res_r1.facility_bubbles is None
     assert res_r1.evening_tasks.claimed is False
-    assert res_r1.evening_tasks.skipped_reason == "before_evening_window"
+    ev_view = sched_on.get_task_view("welfare.daily:evening_tasks", now_ms=bundle.clock.now_ms())
+    assert ev_view.state == TaskState.WAITING and ev_view.reason == "waiting_schedule"
 
     rt = store.get_real_engine_runtime_state(acc_id)
     idle_delta = rt["idleChestNextDueAt"] - rt["idleChestLastClaimedAt"]
@@ -455,42 +542,67 @@ async def test_welfare_daily_module_idle_chest_evening_21h_and_card_projection(
     cards_r1 = assembler.assemble_cards(ctx_r1)
     assert cards_r1["福利"]["layout"]["overview"]["kind"] == "welfare"
     assert cards_r1["福利"]["layout"]["overview"]["todayTotals"]["count"] >= 1
-    ev_r1 = assembler.build_stage_event(StageSlot.PERIPHERAL, ctx_r1)
-    assert ev_r1 is not None and ev_r1["module"] == "福利"
+    events_r1 = [st.emitted_event for st in steps_r1 if st.emitted_event is not None]
+    assert len(events_r1) == 1 and events_r1[0]["module"] == "福利"
 
     # Round 2 @ 21:05: 挂机宝箱冷却跳过；晚间任务到 21:00 点领取（过滤「前往」）
     bundle.clock.advance(35 * 60.0)
-    out_r2 = await orch_on.run_guarded_cycle(desired_config=cfg_on)
+    out_r2, _ = await _run_flat_guarded_round(
+        registry=registry,
+        bundle=bundle,
+        safety=safety,
+        sink=sink,
+        account_id=acc_id,
+        desired_config=cfg_on,
+        scheduler=sched_on,
+    )
     assert out_r2.status == "completed"
-    ctx_r2: CycleContext = out_r2.result
+    ctx_r2, _ = out_r2.result
     res_r2 = ctx_r2.get_module_output("welfare.daily")
-    assert res_r2.idle_chest.claimed is False and res_r2.idle_chest.skipped_reason == "cooldown_active"
-    assert res_r2.evening_tasks.claimed is True
+    assert "welfare.daily:idle_chest" not in ctx_r2.executed_tasks
+    idle_view = sched_on.get_task_view("welfare.daily:idle_chest", now_ms=bundle.clock.now_ms())
+    assert idle_view.state == TaskState.WAITING and idle_view.reason == "waiting_schedule"
+    assert res_r2.evening_tasks is not None and res_r2.evening_tasks.claimed is True
     assert res_r2.evening_tasks.daily_tasks_claimed == 1
     assert res_r2.evening_tasks.activity_chests_claimed == 1
     assert res_r2.evening_tasks.growth_tasks_claimed == 1
 
-    # Round 3 @ 21:30: 同日全冷却/已领 -> should_run 门控直接跳过、零新增点击
+    # Round 3 @ 21:30: 同日全冷却/已领 -> eligibility 门控直接跳过、零新增点击
     clicks_after_r2 = len(bundle.raw_input.clicks)
     bundle.clock.advance(25 * 60.0)
-    out_r3 = await orch_on.run_guarded_cycle(desired_config=cfg_on)
+    out_r3, _ = await _run_flat_guarded_round(
+        registry=registry,
+        bundle=bundle,
+        safety=safety,
+        sink=sink,
+        account_id=acc_id,
+        desired_config=cfg_on,
+        scheduler=sched_on,
+    )
     assert out_r3.status == "completed"
-    ctx_r3: CycleContext = out_r3.result
-    assert "welfare.daily" in ctx_r3.skipped_modules
+    ctx_r3, _ = out_r3.result
+    assert ctx_r3.executed_tasks == []
     assert len(bundle.raw_input.clicks) == clicks_after_r2
-    cards_r3 = assembler.assemble_cards(ctx_r3)
-    assert ctx_r3.skipped_modules["welfare.daily"] in cards_r3["福利"]["latest"]["title"]
 
     # Round 4 跨日 @ 2025-12-14 04:00: 冷却到期且跨日重置
     bundle.clock.advance(6.5 * 3600.0)
-    out_r4 = await orch_on.run_guarded_cycle(desired_config=cfg_on)
+    out_r4, _ = await _run_flat_guarded_round(
+        registry=registry,
+        bundle=bundle,
+        safety=safety,
+        sink=sink,
+        account_id=acc_id,
+        desired_config=cfg_on,
+        scheduler=sched_on,
+    )
     assert out_r4.status == "completed"
-    ctx_r4: CycleContext = out_r4.result
+    ctx_r4, _ = out_r4.result
     res_r4 = ctx_r4.get_module_output("welfare.daily")
     assert ctx_r4.day_key == "2025-12-14"
-    assert res_r4.idle_chest.claimed is True
+    assert res_r4.idle_chest is not None and res_r4.idle_chest.claimed is True
     assert res_r4.evening_tasks.claimed is False
-    assert res_r4.evening_tasks.skipped_reason == "before_evening_window"
+    ev_view_r4 = sched_on.get_task_view("welfare.daily:evening_tasks", now_ms=bundle.clock.now_ms())
+    assert ev_view_r4.state == TaskState.WAITING and ev_view_r4.reason == "waiting_schedule"
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
 
@@ -566,19 +678,18 @@ async def test_welfare_daily_module_redeem_codes_four_states_global_expire_retry
     registry = ModuleRegistry([WelfareDailyModule()])
     assembler = CardAssembler(registry, engine_type="wechat_vision")
     safety = SafetyRuntime(ports=bundle.ports, account_id=real1, epoch=epoch, sink=sink)
-    orch = CycleOrchestrator(
+
+    # Round 1: 四态全覆盖 + 全局过期真实域熔断（零污染 mock 域）
+    out_r1, sched_redeem = await _run_flat_guarded_round(
         registry=registry,
-        ports=bundle.ports,
+        bundle=bundle,
         safety=safety,
         sink=sink,
         account_id=real1,
-        projection=project_scheduling_config(cfg, module_registry=registry),
+        desired_config=cfg,
     )
-
-    # Round 1: 四态全覆盖 + 全局过期真实域熔断（零污染 mock 域）
-    out_r1 = await orch.run_guarded_cycle(desired_config=cfg)
     assert out_r1.status == "completed"
-    ctx_r1: CycleContext = out_r1.result
+    ctx_r1, _ = out_r1.result
     res_r1 = ctx_r1.get_module_output("welfare.daily")
     assert res_r1.redeem_codes.attempted_count == 4
     by_code = {a.code: a for a in res_r1.redeem_codes.attempts}
@@ -605,20 +716,36 @@ async def test_welfare_daily_module_redeem_codes_four_states_global_expire_retry
     assert len(cards_r1["福利"]["layout"]["tables"][0]["rows"]) == 4
 
     # Round 2: 自动重试上次 failed 的 CODE_FLAKY 并成功转 redeemed
-    out_r2 = await orch.run_guarded_cycle(desired_config=cfg)
+    out_r2, _ = await _run_flat_guarded_round(
+        registry=registry,
+        bundle=bundle,
+        safety=safety,
+        sink=sink,
+        account_id=real1,
+        desired_config=cfg,
+        scheduler=sched_redeem,
+    )
     assert out_r2.status == "completed"
-    ctx_r2: CycleContext = out_r2.result
+    ctx_r2, _ = out_r2.result
     res_r2 = ctx_r2.get_module_output("welfare.daily")
     assert res_r2.redeem_codes.attempted_count == 1
     assert res_r2.redeem_codes.attempts[0].code == "CODE_FLAKY"
     assert res_r2.redeem_codes.attempts[0].status == "redeemed"
 
-    # Round 3: 全部码核销完毕 -> should_run 门控直接跳过（零新增点击）
+    # Round 3: 全部码核销完毕 -> eligibility 门控直接跳过（零新增点击）
     clicks_after_r2 = len(bundle.raw_input.clicks)
-    out_r3 = await orch.run_guarded_cycle(desired_config=cfg)
+    out_r3, _ = await _run_flat_guarded_round(
+        registry=registry,
+        bundle=bundle,
+        safety=safety,
+        sink=sink,
+        account_id=real1,
+        desired_config=cfg,
+        scheduler=sched_redeem,
+    )
     assert out_r3.status == "completed"
-    ctx_r3: CycleContext = out_r3.result
-    assert "welfare.daily" in ctx_r3.skipped_modules
+    ctx_r3, _ = out_r3.result
+    assert ctx_r3.executed_tasks == []
     assert len(bundle.raw_input.clicks) == clicks_after_r2
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
@@ -653,7 +780,7 @@ async def test_island_floater_module_shared_capability_full_warehouse_short_circ
     assert floater_mod.descriptor.capability_id is None
     assert floater_mod.descriptor.effective_capability_id == "island.floater"
     assert floater_mod.descriptor.target_card == "资源"
-    assert floater_mod.descriptor.stage_slots == (StageSlot.PERIPHERAL,)
+    assert [t.task_id for t in floater_mod.task_descriptors()] == ["island.floater:scan"]
 
     # 验证一等能力键：点亮 island.floater（隶属 62 项规范能力键集合），不借壳 island.gather，资源卡片为 partial
     from backend.engine.capabilities import resolve_account_card_capabilities
@@ -682,20 +809,31 @@ async def test_island_floater_module_shared_capability_full_warehouse_short_circ
         repeat_last=True,
     )
 
-    # 协同测试桩：模拟阶段 3 写入 7 行基础原料满仓状态，验证与 StageSlot.PERIPHERAL 的短路联动
+    # 协同测试桩：模拟先序任务写入 7 行基础原料满仓状态，验证与 island.floater:scan 的短路联动
     full_state = {"is_full": True}
 
-    class _FakeStage3WarehouseStub(BaseGameplayModule):
+    class _FakeWarehouseStub(BaseGameplayModule):
         descriptor = ModuleDescriptor(
             module_id="test.warehouse_stub",
             capability_id="",
             domain="island",
             target_card="",
-            stage_slots=(StageSlot.GATHER,),
             priority=10,
         )
+        tasks = (
+            TaskDescriptor(
+                task_id="test.warehouse_stub:sync",
+                display_name="原料满仓测试桩",
+                role=TaskRole.STANDALONE,
+                default_tier=PriorityTier.P0,
+                default_order=1,
+                finish_scope=FinishScope.CYCLE,
+                requires_fresh_ledger=False,
+            ),
+        )
 
-        async def run(self, ctx: CycleContext) -> None:
+        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
+            _ = task_id
             raw_names = ("鱼", "木材", "塑料", "碎布", "废金属", "玻璃", "海藻")
             ctx.material_statuses = {
                 name: BasicMaterialStatus(
@@ -709,41 +847,50 @@ async def test_island_floater_module_shared_capability_full_warehouse_short_circ
                 for name in raw_names
             }
             ctx.all_raw_full = full_state["is_full"]
+            ctx.material_statuses_sampled = True
+            return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
 
-    registry = ModuleRegistry([_FakeStage3WarehouseStub(), floater_mod])
+    registry = ModuleRegistry([_FakeWarehouseStub(), floater_mod])
     assembler = CardAssembler(registry, engine_type="wechat_vision")
     safety = SafetyRuntime(ports=bundle.ports, account_id=acc_id, epoch="ep-floater-1", sink=sink)
 
     cfg = {"gather": {"floater": True, "floaterCollectWhenFull": False}}
-    orch = CycleOrchestrator(
+
+    # Round 1: 7 行满仓且 floaterCollectWhenFull=False -> 执行前门控短路、不开流、零点击
+    out_full, sched_flt = await _run_flat_guarded_round(
         registry=registry,
-        ports=bundle.ports,
+        bundle=bundle,
         safety=safety,
         sink=sink,
         account_id=acc_id,
-        projection=project_scheduling_config(cfg, module_registry=registry),
+        desired_config=cfg,
         floater_scan_frames=3,
     )
-
-    # Round 1: 7 行满仓且 floaterCollectWhenFull=False -> should_run 短路、不开流、零点击
-    out_full = await orch.run_guarded_cycle(desired_config=cfg)
     assert out_full.status == "completed"
-    ctx_full: CycleContext = out_full.result
-    assert "island.floater" in ctx_full.skipped_modules
+    ctx_full, _ = out_full.result
     assert ctx_full.floater_result is not None
     assert ctx_full.floater_result.scanned is False
     assert ctx_full.floater_result.skipped_reason == "warehouse_full"
+    assert sched_flt.get_task_view("island.floater:scan", now_ms=bundle.clock.now_ms()).state == TaskState.FINISHED
     assert bundle.window.stream_start_count == 0
     cards_full = assembler.assemble_cards(ctx_full)
     assert set(cards_full.keys()) == {"资源"}
-    assert ctx_full.skipped_modules["island.floater"] in cards_full["资源"]["latest"]["title"]
 
     # Round 2: 未满仓首次运行 -> 开启 6 FPS SCStream 打捞漂浮物，退出必关流并落盘 15 分钟冷却
     full_state["is_full"] = False
     bundle.window._cursor = 0
-    out_scan = await orch.run_guarded_cycle(desired_config=cfg)
+    out_scan, _ = await _run_flat_guarded_round(
+        registry=registry,
+        bundle=bundle,
+        safety=safety,
+        sink=sink,
+        account_id=acc_id,
+        desired_config=cfg,
+        floater_scan_frames=3,
+        scheduler=sched_flt,
+    )
     assert out_scan.status == "completed"
-    ctx_scan: CycleContext = out_scan.result
+    ctx_scan, steps_scan = out_scan.result
     assert "island.floater" in ctx_scan.executed_modules
     assert ctx_scan.floater_result is not None
     assert ctx_scan.floater_result.scanned is True
@@ -760,26 +907,44 @@ async def test_island_floater_module_shared_capability_full_warehouse_short_circ
 
     cards_scan = assembler.assemble_cards(ctx_scan)
     assert "metrics" not in cards_scan["资源"]["layout"]
-    ev_scan = assembler.build_stage_event(StageSlot.PERIPHERAL, ctx_scan)
-    assert ev_scan is not None
-    assert ev_scan["module"] == "资源"
-    assert "打捞外海漂浮物" in ev_scan["desc"]
+    flt_events = [st.emitted_event for st in steps_scan if st.emitted_event is not None]
+    assert len(flt_events) == 1
+    assert flt_events[0]["module"] == "资源"
+    assert "打捞外海漂浮物" in flt_events[0]["desc"]
 
     # Round 3: 仅推进 10 分钟 (< 15 分钟) -> 冷却跳过、不开流
     bundle.clock.advance(10 * 60.0)
-    out_cd = await orch.run_guarded_cycle(desired_config=cfg)
+    out_cd, _ = await _run_flat_guarded_round(
+        registry=registry,
+        bundle=bundle,
+        safety=safety,
+        sink=sink,
+        account_id=acc_id,
+        desired_config=cfg,
+        floater_scan_frames=3,
+        scheduler=sched_flt,
+    )
     assert out_cd.status == "completed"
-    ctx_cd: CycleContext = out_cd.result
-    assert "island.floater" in ctx_cd.skipped_modules
-    assert ctx_cd.floater_result is not None
-    assert ctx_cd.floater_result.skipped_reason == "cooldown_active"
+    ctx_cd, _ = out_cd.result
+    assert "island.floater:scan" not in ctx_cd.executed_tasks
+    cd_view = sched_flt.get_task_view("island.floater:scan", now_ms=bundle.clock.now_ms())
+    assert cd_view.state == TaskState.WAITING and cd_view.reason == "waiting_schedule"
     assert bundle.window.stream_start_count == 1
 
     # Round 4: 再推进 6 分钟 (共 16 分钟 >= 15 分钟) -> 冷却到期重扫
     bundle.clock.advance(6 * 60.0)
-    out_again = await orch.run_guarded_cycle(desired_config=cfg)
+    out_again, _ = await _run_flat_guarded_round(
+        registry=registry,
+        bundle=bundle,
+        safety=safety,
+        sink=sink,
+        account_id=acc_id,
+        desired_config=cfg,
+        floater_scan_frames=3,
+        scheduler=sched_flt,
+    )
     assert out_again.status == "completed"
-    ctx_again: CycleContext = out_again.result
+    ctx_again, _ = out_again.result
     assert ctx_again.floater_result is not None
     assert ctx_again.floater_result.scanned is True
     assert bundle.window.stream_start_count == 2
@@ -892,21 +1057,25 @@ async def test_stage6_three_modules_orchestration_priority_card_aggregation_and_
     }
     projection = project_scheduling_config(desired_config, module_registry=registry)
 
-    # 场景 1：三模块联合正常运行
+    # 场景 1：三模块联合正常运行（按 P3 default_order 确定性执行）
     safety_ok = SafetyRuntime(ports=bundle.ports, account_id=acc_ok, epoch="ep-s6-combo-ok", sink=sink)
-    orch_ok = CycleOrchestrator(
+    out_ok, _ = await _run_flat_guarded_round(
         registry=registry,
-        ports=bundle.ports,
+        bundle=bundle,
         safety=safety_ok,
         sink=sink,
         account_id=acc_ok,
-        projection=projection,
+        desired_config=desired_config,
         floater_scan_frames=2,
     )
-    out_ok = await orch_ok.run_guarded_cycle(desired_config=desired_config)
     assert out_ok.status == "completed"
-    ctx_ok: CycleContext = out_ok.result
-    assert ctx_ok.executed_modules == ["island.floater", "welfare.daily", "battle.trial"]
+    ctx_ok, steps_ok = out_ok.result
+    assert ctx_ok.executed_tasks == [
+        "battle.trial:sweep",
+        "welfare.daily:idle_chest",
+        "welfare.daily:redeem_codes",
+        "island.floater:scan",
+    ]
 
     cards_ok = assembler.assemble_cards(ctx_ok)
     assert set(cards_ok.keys()) == {"资源", "试炼副本", "福利"}
@@ -914,15 +1083,15 @@ async def test_stage6_three_modules_orchestration_priority_card_aggregation_and_
         assert "metrics" not in card["layout"]
         assert "alert" not in card["layout"]
 
-    ev_ok = assembler.build_stage_event(StageSlot.PERIPHERAL, ctx_ok)
-    assert ev_ok is not None
-    assert ev_ok["module"] == "福利"
-    assert "打捞外海漂浮物" in ev_ok["desc"]
-    assert "收取挂机宝箱" in ev_ok["desc"]
-    assert "免费试炼扫荡 1 次" in ev_ok["desc"]
+    ev_descs = " | ".join(
+        str(st.emitted_event.get("desc", "")) for st in steps_ok if st.emitted_event is not None
+    )
+    assert "打捞外海漂浮物" in ev_descs
+    assert "挂机宝箱" in ev_descs
+    assert "免费试炼扫荡 1 次" in ev_descs
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
-    # 场景 2：battle.trial 抛出可恢复视觉异常 -> 仅降级自身并在「试炼副本」挂 alert，不触发全局安全熔断！
+    # 场景 2：battle.trial:sweep 抛出可恢复视觉异常 -> 仅子任务局部降级并在「试炼副本」挂 alert，不触发全局安全熔断！
     store.begin_account_stop(acc_ok)
     store.complete_account_stop_sync(acc_ok)
     store.begin_account_start(acc_deg)
@@ -933,27 +1102,26 @@ async def test_stage6_three_modules_orchestration_priority_card_aggregation_and_
     safety_deg = SafetyRuntime(
         ports=bundle.ports, account_id=acc_deg, epoch="ep-s6-combo-deg", sink=sink
     )
-    orch_deg = CycleOrchestrator(
+    out_deg, sched_deg = await _run_flat_guarded_round(
         registry=registry,
-        ports=bundle.ports,
+        bundle=bundle,
         safety=safety_deg,
         sink=sink,
         account_id=acc_deg,
-        projection=projection,
+        desired_config=desired_config,
         floater_scan_frames=2,
     )
-    out_deg = await orch_deg.run_guarded_cycle(desired_config=desired_config)
     assert out_deg.status == "completed"
     assert out_deg.breaker is None
-    ctx_deg: CycleContext = out_deg.result
+    ctx_deg, _ = out_deg.result
 
-    # 其余两模块照常完成，仅 battle.trial 被局部降级
+    # 其余两模块照常完成，仅 battle.trial:sweep 被局部降级
     assert "island.floater" in ctx_deg.executed_modules
     assert "welfare.daily" in ctx_deg.executed_modules
-    assert "battle.trial" not in ctx_deg.executed_modules
-    assert safety_deg.degradation.is_module_degraded("battle.trial") is True
-    assert safety_deg.degradation.is_module_degraded("welfare.daily") is False
-    assert safety_deg.degradation.is_module_degraded("island.floater") is False
+    assert "battle.trial:sweep" not in ctx_deg.executed_tasks
+    assert safety_deg.degradation.is_task_degraded("battle.trial:sweep") is True
+    assert safety_deg.degradation.is_task_degraded("welfare.daily:idle_chest") is False
+    assert safety_deg.degradation.is_task_degraded("island.floater:scan") is False
 
     cards_deg = assembler.assemble_cards(ctx_deg)
     assert "alert" in cards_deg["试炼副本"]["layout"]
@@ -962,11 +1130,23 @@ async def test_stage6_three_modules_orchestration_priority_card_aggregation_and_
     assert "alert" not in cards_deg["福利"]["layout"]
     assert "alert" not in cards_deg["资源"]["layout"]
 
-    # 同 epoch 下一轮：battle.trial 自动被局部降级门控直接跳过（不重新触发 OCR 异常）
-    out_deg_r2 = await orch_deg.run_guarded_cycle(desired_config=desired_config)
+    # 同 epoch 下一轮：battle.trial:sweep 自动被局部降级门控直接跳过（不重新触发 OCR 异常）
+    out_deg_r2, _ = await _run_flat_guarded_round(
+        registry=registry,
+        bundle=bundle,
+        safety=safety_deg,
+        sink=sink,
+        account_id=acc_deg,
+        desired_config=desired_config,
+        floater_scan_frames=2,
+        scheduler=sched_deg,
+    )
     assert out_deg_r2.status == "completed"
-    ctx_deg_r2: CycleContext = out_deg_r2.result
-    assert ctx_deg_r2.skipped_modules.get("battle.trial") == "当前会话已局部降级跳过"
+    ctx_deg_r2, _ = out_deg_r2.result
+    assert "battle.trial:sweep" not in ctx_deg_r2.executed_tasks
+    trial_view = sched_deg.get_task_view("battle.trial:sweep", now_ms=bundle.clock.now_ms())
+    assert trial_view.state == TaskState.SUSPENDED
+    assert trial_view.reason == "degraded"
 
 
 @pytest.mark.asyncio
@@ -1017,23 +1197,21 @@ async def test_island_floater_stream_interrupt_cleans_up_stream_and_restarts_wit
             wait_poll_step_s=0.25,
         ),
     )
-    orch = CycleOrchestrator(
+    outcome, _ = await _run_flat_guarded_round(
         registry=registry,
-        ports=bundle.ports,
+        bundle=bundle,
         safety=safety,
         sink=sink,
         account_id=acc_id,
-        projection=project_scheduling_config(cfg, module_registry=registry),
+        desired_config=cfg,
         floater_scan_frames=3,
     )
-
-    outcome = await orch.run_guarded_cycle(desired_config=cfg)
     assert outcome.status == "restarted_and_completed"
     assert outcome.rounds_started >= 2
     assert bundle.window.is_streaming() is False
     assert bundle.window.stream_start_count == bundle.window.stream_stop_count
-    assert safety.degradation.is_module_degraded("island.floater") is False
-    ctx_final: CycleContext = outcome.result
+    assert safety.degradation.is_task_degraded("island.floater:scan") is False
+    ctx_final, _ = outcome.result
     assert ctx_final.floater_result is not None
     assert ctx_final.floater_result.scanned is True
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
@@ -1102,24 +1280,21 @@ async def test_island_floater_lazy_samples_basic_materials_when_all_stage3_switc
         epoch="ep-flt-lazy-full",
         sink=sink,
     )
-    orch_full = CycleOrchestrator(
+    out_full, _ = await _run_flat_guarded_round(
         registry=registry,
-        ports=bundle_full.ports,
+        bundle=bundle_full,
         safety=safety_full,
         sink=sink,
         account_id=acc_full,
-        projection=proj,
+        desired_config=cfg_only_floater,
         floater_scan_frames=3,
     )
-
-    out_full = await orch_full.run_guarded_cycle(desired_config=cfg_only_floater)
     assert out_full.status == "completed"
-    ctx_full: CycleContext = out_full.result
-    # 阶段 3 全部因 switch_disabled 跳过，阶段 6 漂浮物按需懒加载 7 类水位后准确满仓短路
+    ctx_full, _ = out_full.result
+    # 三个主动补采任务全关，漂浮物按需懒加载 7 类水位后准确满仓短路
     assert ctx_full.material_statuses_sampled is True
     assert ctx_full.all_raw_full is True
     assert ctx_full.gather_scenes_entered == ()
-    assert "island.floater" in ctx_full.skipped_modules
     assert ctx_full.floater_result is not None
     assert ctx_full.floater_result.scanned is False
     assert ctx_full.floater_result.skipped_reason == "warehouse_full"
@@ -1157,18 +1332,17 @@ async def test_island_floater_lazy_samples_basic_materials_when_all_stage3_switc
         epoch="ep-flt-lazy-open",
         sink=sink,
     )
-    orch_open = CycleOrchestrator(
+    out_open, _ = await _run_flat_guarded_round(
         registry=registry,
-        ports=bundle_open.ports,
+        bundle=bundle_open,
         safety=safety_open,
         sink=sink,
         account_id=acc_not_full,
-        projection=proj,
+        desired_config=cfg_only_floater,
         floater_scan_frames=3,
     )
-    out_open = await orch_open.run_guarded_cycle(desired_config=cfg_only_floater)
     assert out_open.status == "completed"
-    ctx_open: CycleContext = out_open.result
+    ctx_open, _ = out_open.result
     assert ctx_open.material_statuses_sampled is True
     assert ctx_open.all_raw_full is False
     assert "island.floater" in ctx_open.executed_modules
@@ -1226,19 +1400,17 @@ async def test_island_floater_solo_resource_card_includes_base_header_stats_and_
         epoch="ep-flt-solo-card",
         sink=sink,
     )
-    orch = CycleOrchestrator(
+    out, _ = await _run_flat_guarded_round(
         registry=solo_registry,
-        ports=bundle.ports,
+        bundle=bundle,
         safety=safety,
         sink=sink,
         account_id=acc_id,
-        projection=project_scheduling_config(cfg, module_registry=solo_registry),
+        desired_config=cfg,
         floater_scan_frames=3,
     )
-
-    out = await orch.run_guarded_cycle(desired_config=cfg)
     assert out.status == "completed"
-    ctx: CycleContext = out.result
+    ctx, _ = out.result
     ctx.top_bar = TopBarObservation(
         level=42,
         power_text="320万",

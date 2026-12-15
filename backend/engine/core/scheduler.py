@@ -15,7 +15,6 @@ from backend.engine.core.contracts import (
     FinishScope,
     GameplayModule,
     PriorityTier,
-    StageEventContribution,
     SuspendedReason,
     TaskDescriptor,
     TaskEligibility,
@@ -1488,14 +1487,14 @@ class TaskScheduler:
             # 纯空扫/无实质动作不发噪音事件（异常告警除外）
             st_val = (
                 raw_ev.status
-                if isinstance(raw_ev, (TaskEventContribution, StageEventContribution))
+                if isinstance(raw_ev, TaskEventContribution)
                 else str(raw_ev.get("status") or "info")
             )
             if st_val not in ("warning", "error"):
                 return None
 
         normalized: dict[str, Any] | None = None
-        if isinstance(raw_ev, (TaskEventContribution, StageEventContribution)):
+        if isinstance(raw_ev, TaskEventContribution):
             normalized = {
                 "ts": now_ms,
                 "module": raw_ev.module or card_name,
@@ -1630,6 +1629,8 @@ class TaskScheduler:
         try:
             raw_res = module.execute_task(tdesc.task_id, ctx)
             res = await raw_res if inspect.isawaitable(raw_res) else raw_res
+            ctx.executed_tasks.append(tdesc.task_id)
+            ctx.executed_modules.append(module.descriptor.module_id)
             outcome = (
                 res
                 if isinstance(res, TaskExecutionOutcome)

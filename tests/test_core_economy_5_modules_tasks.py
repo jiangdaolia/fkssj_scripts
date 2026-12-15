@@ -1443,7 +1443,6 @@ class _P0UrgentSentinelModule(BaseGameplayModule):
         module_id="p0.sentinel",
         target_card="活动",
         domain="event",
-        stage_slots=(),
         priority=1,
     )
     tasks = (
@@ -1476,14 +1475,6 @@ class _P0UrgentSentinelModule(BaseGameplayModule):
             finish_scope=FinishScope.CYCLE,
             made_progress=True,
         )
-
-    def should_run(self, ctx: CycleContext) -> tuple[bool, str]:
-        _ = ctx
-        return False, "task_only"
-
-    async def execute_stage(self, stage: Any, ctx: CycleContext) -> None:
-        _ = (stage, ctx)
-        return None
 
     def build_card(self, ctx: CycleContext) -> Any:
         _ = ctx

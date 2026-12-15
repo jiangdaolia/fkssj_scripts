@@ -12,9 +12,9 @@ import pytest
 
 from backend.engine.core import (
     CycleContext,
-    CycleOrchestrator,
     ModuleRegistry,
-    StageSlot,
+    SharedResourceLedger,
+    TaskScheduler,
 )
 from backend.engine.mock_engine import format_shanghai_day
 from backend.engine.modules.guild.order import GuildOrderModule
@@ -213,15 +213,15 @@ async def test_stage2_topological_net_gap_deducts_in_progress_and_farm_ledger_an
             IslandResidentModule(),
         ]
     )
+    from backend.engine.modules.island._supply_helpers import sync_context_from_shared_ledger
+
     projection = project_scheduling_config(cfg, module_registry=registry)
     safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-gap", sink=sink)
-    orch = CycleOrchestrator(
+    ledger = SharedResourceLedger(
         registry=registry,
-        ports=bundle.ports,
-        safety=safety,
-        sink=sink,
-        account_id=account_id,
         projection=projection,
+        desired_config=cfg,
+        degradation=safety.degradation,
     )
 
     # 在产队列：海藻酒 x1, 酒精 x1；农田台账：有 1 块小麦 (yield=5) vs 冷启动 0
@@ -252,6 +252,7 @@ async def test_stage2_topological_net_gap_deducts_in_progress_and_farm_ledger_an
         safety=safety,
         registered_module_ids=frozenset(registry.module_ids),
     )
+    ctx.ledger = ledger
     await ctx.hydrate_persisted_state()
     ctx.calibration = cal
     ctx.predicted_instant_items = set(predicted_instant)
@@ -262,7 +263,20 @@ async def test_stage2_topological_net_gap_deducts_in_progress_and_farm_ledger_an
     ctx.stock = {"海藻酒": 1, "衣服": 0}
     ctx.in_progress = in_prog
     ctx.free_slots_by_building = {"海产厨房": 5, "农作物厨房": 5}
-    await orch.run_stage_slot(StageSlot.FULFILLMENT, ctx)
+    ledger.set_inventory_snapshot(
+        stock=ctx.stock,
+        in_progress=in_prog,
+        free_slots_by_building=ctx.free_slots_by_building,
+        effective_instant_items=predicted_instant,
+    )
+    ledger.mark_fresh()
+    ledger.recompute()
+    sync_context_from_shared_ledger(ctx)
+    cargo_mod = registry.get("island.cargo")
+    assert cargo_mod is not None
+    await cargo_mod.execute_task("island.cargo:berth_1", ctx)
+    ledger.recompute()
+    sync_context_from_shared_ledger(ctx)
 
     # 海藻酒：未满足 3 - 在产 1 = 净缺口 2；酒精：2*1 - 在产 1 = 净缺口 1；衣服：未满足 2 = 净缺口 2
     assert ctx.long_craft_gaps["海藻酒"] == 2
@@ -376,15 +390,15 @@ async def test_stage2_resident_filters_and_trade_daily_load_limit(tmp_path: Path
             IslandResidentModule(),
         ]
     )
+    from backend.engine.modules.island._supply_helpers import sync_context_from_shared_ledger
+
     safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-flt", sink=sink)
     projection = project_scheduling_config(cfg, module_registry=registry)
-    orch = CycleOrchestrator(
+    ledger = SharedResourceLedger(
         registry=registry,
-        ports=bundle.ports,
-        safety=safety,
-        sink=sink,
-        account_id=account_id,
         projection=projection,
+        desired_config=cfg,
+        degradation=safety.degradation,
     )
     ctx = CycleContext(
         account_id=account_id,
@@ -397,15 +411,25 @@ async def test_stage2_resident_filters_and_trade_daily_load_limit(tmp_path: Path
         safety=safety,
         registered_module_ids=frozenset(registry.module_ids),
     )
+    ctx.ledger = ledger
     await ctx.hydrate_persisted_state()
     ctx.stock = {"酒精": 5, "小麦种子": 6, "衣服": 5, "海藻酒": 5}
-    await orch.run_stage_slot(StageSlot.FULFILLMENT, ctx)
+    ledger.set_inventory_snapshot(stock=ctx.stock)
+    ledger.mark_fresh()
+    ledger.recompute()
+    sync_context_from_shared_ledger(ctx)
+    cargo_mod = registry.get("island.cargo")
+    res_mod = registry.get("island.resident")
+    assert cargo_mod is not None and res_mod is not None
+    await cargo_mod.execute_task("island.cargo:berth_1", ctx)
+    await res_mod.execute_task("island.resident:deliver", ctx)
+    ledger.recompute()
+    sync_context_from_shared_ledger(ctx)
     trade_res = ctx.get_module_output("island.cargo")
     resident_res = ctx.get_module_output("island.resident")
 
     assert trade_res.crates_loaded_now == 1
     assert trade_res.daily_loads_used == 1
-    assert trade_res.reserved_inventory == {"小麦种子": 2}
     assert resident_res.submitted_count == 0
     reasons = {r.skipped_reason for r in resident_res.records}
     assert "blocked_material" in reasons
@@ -434,16 +458,17 @@ async def test_stages_0_to_2_guarded_cycle_restarts_from_clean_hud_after_human_y
     day_ms = int(datetime(2025, 12, 13, 14, 0, 0, tzinfo=SHANGHAI_TZ).timestamp() * 1000)
     bundle = build_offline_platform_ports(
         frames=[
-            # Round 1: Stage 0 HUD + calibration (2 panels) -> Stage 1 starts then human_input interrupts!
+            # Round 1: 顶栏 + 减时校准 (2 面板) -> 资源收集器 -> 起始工厂被人工键鼠打断！
             ("r1_hud", clean_hud),
             ("r1_cmd", cmd_panel),
             ("r1_coll", coll_panel),
+            ("r1_collector", clean_hud),
             ("r1_fac_interrupted", fac_panel),
-            # Round 2 (after yielding idle resume): Stage 0 HUD (cached calibration!) -> Stage 1 (1 factory + collector) -> Stage 2 (trade)
+            # Round 2 (退让空闲恢复): HUD (命中校准台账缓存!) -> 资源收集器 -> 1 座工厂建账 -> 贸易港口
             ("r2_hud", clean_hud),
+            ("r2_collector", clean_hud),
             ("r2_fac_0", fac_panel),
             ("r2_fac_close", fac_panel),
-            ("r2_collector", clean_hud),
             ("r2_trade", trade_port),
         ],
         template_store=tpl_store,
@@ -483,7 +508,7 @@ async def test_stages_0_to_2_guarded_cycle_restarts_from_clean_hud_after_human_y
             "factory": {
                 "enabled": True,
                 "gain": True,
-                "produce": True,
+                "produce": False,
                 "demandProduce": True,
                 "demandPriority": ["trade"],
             },
@@ -508,17 +533,23 @@ async def test_stages_0_to_2_guarded_cycle_restarts_from_clean_hud_after_human_y
             IslandCargoModule(),
         ]
     )
+    from backend.engine.modules.island.basic import observe_clean_hud_baseline
+
     projection = project_scheduling_config(cfg, module_registry=registry)
-    orch = CycleOrchestrator(
-        registry=registry,
-        ports=bundle.ports,
-        safety=safety,
-        sink=sink,
-        account_id=account_id,
-        projection=projection,
-    )
 
     async def _run_s0_to_s2(_round_idx: int) -> CycleContext:
+        ledger_r = SharedResourceLedger(
+            registry=registry,
+            projection=projection,
+            desired_config=cfg,
+            degradation=safety.degradation,
+        )
+        sched_r = TaskScheduler(
+            registry=registry,
+            ledger=ledger_r,
+            clock_fn=bundle.ports.clock.now_ms,
+            base_observation_fn=observe_clean_hud_baseline,
+        )
         ctx_r = CycleContext(
             account_id=account_id,
             epoch=safety.epoch,
@@ -530,10 +561,10 @@ async def test_stages_0_to_2_guarded_cycle_restarts_from_clean_hud_after_human_y
             safety=safety,
             registered_module_ids=frozenset(registry.module_ids),
         )
+        ctx_r.ledger = ledger_r
         await ctx_r.hydrate_persisted_state()
-        await orch.run_stage_slot(StageSlot.CALIBRATION, ctx_r)
-        await orch.run_stage_slot(StageSlot.OBSERVATION, ctx_r)
-        await orch.run_stage_slot(StageSlot.FULFILLMENT, ctx_r)
+        await sched_r.hydrate(ctx_r)
+        await sched_r.drain_until_quiescent(ctx_r)
         return ctx_r
 
     outcome = await safety.run_guarded_cycle(_run_s0_to_s2, desired_config=cfg)
@@ -543,9 +574,9 @@ async def test_stages_0_to_2_guarded_cycle_restarts_from_clean_hud_after_human_y
     assert outcome.rounds_started == 2
     assert outcome.hud_gate_runs == 2
     assert outcome.result is not None
-    # 第 2 轮阶段 0 直接命中第 1 轮已落盘的当日台账（900s），不再重复访问指挥中心与藏品
-    assert outcome.result.calibration is not None
-    assert outcome.result.calibration.from_cache is True
-    assert outcome.result.calibration.total_fixed_reduction_secs == 900
+    # 第 2 轮已命中第 1 轮落盘的当日台账（900s），不再重复访问指挥中心与藏品
+    assert "island.basic:calibration" not in outcome.result.executed_tasks
+    assert outcome.result.daily_ledger["fixedReductionCalibrated"] is True
+    assert outcome.result.daily_ledger["fixedReductionSecs"] == 900
     assert outcome.result.stock["粗铁"] == 12
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)

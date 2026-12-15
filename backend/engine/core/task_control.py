@@ -10,7 +10,6 @@ from backend.engine.core.contracts import (
     FinishScope,
     ModuleDescriptor,
     PriorityTier,
-    StageSlot,
     TaskDescriptor,
     TaskEligibility,
     TaskRole,
@@ -190,7 +189,6 @@ class _CanonicalCatalogModule(BaseGameplayModule):
         self.descriptor = ModuleDescriptor(
             module_id=module_id,
             target_card=target_card,
-            stage_slots=(StageSlot.PERIPHERAL,),
             demand_source=demand_source,
             establishes_reservation=establishes_reservation,
         )

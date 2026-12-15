@@ -64,8 +64,23 @@ async def test_stage0_calibrates_fixed_reduction_once_per_shanghai_day_and_recal
     tmp_path: Path,
 ) -> None:
     """阶段 0 首轮采集指挥中心委任与藏品固定减时并落盘台账；同日二轮零重测复用；跨 Asia/Shanghai 00:00 后自动重新校准。"""
-    from backend.engine.core import CycleOrchestrator, ModuleRegistry
-    from backend.engine.modules.island.basic import IslandBasicModule
+    from backend.engine.core import (
+        BaseGameplayModule,
+        CycleContext,
+        FinishScope,
+        ModuleDescriptor,
+        ModuleRegistry,
+        PriorityTier,
+        SharedResourceLedger,
+        TaskDescriptor,
+        TaskExecutionOutcome,
+        TaskRole,
+        TaskScheduler,
+    )
+    from backend.engine.modules.island.basic import (
+        IslandBasicModule,
+        observe_clean_hud_baseline,
+    )
 
     db, sink, account_id = _create_account_and_sink(tmp_path)
     tpl_store = VisionTemplateStore()
@@ -170,19 +185,68 @@ async def test_stage0_calibrates_fixed_reduction_once_per_shanghai_day_and_recal
         epoch="ep-stage0-1",
         sink=sink,
     )
-    registry = ModuleRegistry([IslandBasicModule()])
+    class _LedgerTriggerProbe(BaseGameplayModule):
+        descriptor = ModuleDescriptor(
+            module_id="test.ledger_probe",
+            target_card="",
+            capability_id="",
+        )
+        tasks = (
+            TaskDescriptor(
+                task_id="test.ledger_probe:check",
+                display_name="账本探针",
+                role=TaskRole.STANDALONE,
+                default_tier=PriorityTier.P2,
+                default_order=10,
+                finish_scope=FinishScope.CYCLE,
+                requires_fresh_ledger=True,
+            ),
+        )
+
+        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
+            _ = (task_id, ctx)
+            return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
+
+    registry = ModuleRegistry([IslandBasicModule(), _LedgerTriggerProbe()])
     projection = project_scheduling_config({}, module_registry=registry)
-    orch = CycleOrchestrator(
-        registry=registry,
-        ports=bundle.ports,
-        safety=safety,
-        sink=sink,
-        account_id=account_id,
-        projection=projection,
-    )
+
+    async def _run_basic_round() -> Any:
+        ledger = SharedResourceLedger(
+            registry=registry,
+            projection=projection,
+            desired_config={},
+            degradation=safety.degradation,
+        )
+        sched = TaskScheduler(
+            registry=registry,
+            ledger=ledger,
+            clock_fn=bundle.ports.clock.now_ms,
+            base_observation_fn=observe_clean_hud_baseline,
+        )
+        ctx = CycleContext.for_snapshot(
+            account_id=account_id,
+            epoch=safety.epoch,
+            desired_config={},
+            projection=projection,
+            sink=sink,
+            ports=bundle.ports,
+            safety=safety,
+            degradation=safety.degradation,
+            registered_module_ids=registry.module_ids,
+            clock_fn=bundle.ports.clock.now_ms,
+        )
+        ctx.ledger = ledger
+
+        async def _body(_attempt: int) -> CycleContext:
+            await ctx.hydrate_persisted_state()
+            await sched.hydrate(ctx)
+            await sched.drain_until_quiescent(ctx)
+            return ctx
+
+        return await safety.run_guarded_cycle(_body, desired_config={})
 
     # --- Day 1 Round 1: must sample Command Center + Collection and persist ---
-    out1 = await orch.run_guarded_cycle(desired_config={})
+    out1 = await _run_basic_round()
     assert out1.status == "completed"
     res1 = out1.result.get_module_output("island.basic")
     assert res1 is not None
@@ -196,8 +260,6 @@ async def test_stage0_calibrates_fixed_reduction_once_per_shanghai_day_and_recal
     assert res1.calibration.command_center_secs == 720
     assert res1.calibration.collection_secs == 600
     assert res1.calibration.total_fixed_reduction_secs == 1320
-    # 原始耗时 <= 1320s（22分钟）的已实测配方（如 淡水 90s / 布匹 300s / 木板 780s / 长绳 1080s / 粗铁 1200s）
-    # 必须入选预判秒产；耗时更长（如 酒精 3600s）不应入选
     assert "淡水" in res1.calibration.predicted_instant_items
     assert "布匹" in res1.calibration.predicted_instant_items
     assert "粗铁" in res1.calibration.predicted_instant_items
@@ -214,20 +276,16 @@ async def test_stage0_calibrates_fixed_reduction_once_per_shanghai_day_and_recal
 
     # --- Day 1 Round 2 (23:58, same Shanghai day): MUST reuse ledger with ZERO calibration clicks ---
     bundle.clock.advance(180.0)
-    out2 = await orch.run_guarded_cycle(desired_config={})
+    out2 = await _run_basic_round()
     assert out2.status == "completed"
-    res2 = out2.result.get_module_output("island.basic")
-    assert res2 is not None
-    assert res2.hud_gate_passed is True
-    assert res2.calibration.day_key == "2025-12-13"
-    assert res2.calibration.from_cache is True
-    assert res2.calibration.total_fixed_reduction_secs == 1320
-    assert "粗铁" in res2.calibration.predicted_instant_items
+    assert "island.basic:calibration" not in out2.result.executed_tasks
     assert len(bundle.raw_input.clicks) == clicks_after_r1
+    assert out2.result.daily_ledger["fixedReductionCalibrated"] is True
+    assert out2.result.daily_ledger["fixedReductionSecs"] == 1320
 
     # --- Day 2 Round 3 (00:02 Asia/Shanghai): MUST recalibrate for new day_key ---
     bundle.clock.advance(240.0)
-    out3 = await orch.run_guarded_cycle(desired_config={})
+    out3 = await _run_basic_round()
     assert out3.status == "completed"
     res3 = out3.result.get_module_output("island.basic")
     assert res3 is not None
@@ -236,7 +294,6 @@ async def test_stage0_calibrates_fixed_reduction_once_per_shanghai_day_and_recal
     assert res3.calibration.day_key == "2025-12-14"
     assert res3.calibration.from_cache is False
     assert res3.calibration.total_fixed_reduction_secs == 1800
-    # 1800s (30分钟) 覆盖 墙纸(1800s) 与 黏土(1800s)
     assert "黏土" in res3.calibration.predicted_instant_items
     assert len(bundle.raw_input.clicks) > clicks_after_r1
 

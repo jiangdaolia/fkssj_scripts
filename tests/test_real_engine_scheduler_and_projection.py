@@ -357,8 +357,6 @@ def test_slice1_native_10_module_projection_role_card_degradation_alert_and_even
     from backend.engine.core import (
         CardAssembler,
         CycleContext,
-        StageEventContribution,
-        StageSlot,
         build_default_module_registry,
     )
     from backend.engine.modules.island.basic import next_hosting_window_open_ms
@@ -554,46 +552,8 @@ def test_slice1_native_10_module_projection_role_card_degradation_alert_and_even
     assert role_card["guildAidTimes"] == 0
     assert role_card["seasonRemainingText"] == "仅同步已实现模块"
 
-    # 7. 每阶段至多 1 条聚合事件且 module 严限已注册活跃卡片集合
-    ctx.record_stage_event(
-        StageSlot.CALIBRATION,
-        StageEventContribution(module="登录与连接", title="完成当日固定减时校准", desc="指挥中心+藏品"),
-    )
-    ctx.record_stage_event(
-        StageSlot.OBSERVATION,
-        StageEventContribution(module="农田", title="阶段 1 收货", desc="农田收割 3 块", priority=10),
-    )
-    ctx.record_stage_event(
-        StageSlot.OBSERVATION,
-        StageEventContribution(module="工厂", title="阶段 1 收货", desc="工厂收货 1 座", priority=20),
-    )
-    ctx.record_stage_event(
-        StageSlot.FULFILLMENT,
-        StageEventContribution(module="贸易港口", title="阶段 2 订单履约", desc="装船 4 箱"),
-    )
-    ctx.record_stage_event(
-        StageSlot.GATHER,
-        StageEventContribution(module="资源", title="阶段 3 补采", desc="鱼+6"),
-    )
-    ctx.record_stage_event(
-        StageSlot.PRODUCTION,
-        StageEventContribution(module="工厂", title="阶段 4 排产", desc="秒产 3 件"),
-    )
-    ctx.record_stage_event(
-        StageSlot.PERIPHERAL,
-        StageEventContribution(module="福利", title="阶段 6 福利收尾", desc="核销兑换码 1 条"),
-    )
-    events = [
-        ev
-        for slot in StageSlot
-        if (ev := assembler.build_stage_event(slot, ctx, now_ms=now_ms)) is not None
-    ]
-    stages_seen = [ev["meta"]["stage"] for ev in events]
-    assert len(stages_seen) == len(set(stages_seen))
-    assert len(events) <= 7
-    assert len(events) >= 5
-    for ev in events:
-        assert ev["module"] in active_cards
+    # 7. 卡片合成仅覆盖已注册活跃卡片集合且严格不含 unimplemented
+    assert set(modules.keys()) == set(active_cards)
 
     # 8. 托管时间窗下一次开启时刻计算（含跨午夜区间）
     assert next_hosting_window_open_ms("08:00-22:00", _ts_ms(2026, 12, 13, 23, 0)) == _ts_ms(
@@ -1777,7 +1737,12 @@ async def test_foreground_retry_human_priority_wake_breaker_and_zero_redundant_r
     import json
     import httpx
     from backend.app import create_app
-    from backend.engine.core import CycleOrchestrator, ModuleRegistry
+    from backend.engine.core import (
+        CycleContext,
+        ModuleRegistry,
+        SharedResourceLedger,
+        TaskScheduler,
+    )
     from backend.engine.modules.island.basic import IslandBasicModule
     from backend.engine.real_engine import RealExecutionEngine, RealSchedulerConfig
     from backend.engine.scheduling_projector import project_scheduling_config
@@ -1858,34 +1823,48 @@ async def test_foreground_retry_human_priority_wake_breaker_and_zero_redundant_r
                 assert await real_engine.step_duty_cycle(aid) == "cycled"
                 assert bundle.window.raise_count == 0
 
-                # 通过 CycleOrchestrator(IslandBasicModule) 执行含/不含门禁的阶段 0，已前台同样零 raise_window
+                # 通过 TaskScheduler(IslandBasicModule) 执行含/不含门禁的建账校准，已前台同样零 raise_window
                 session = real_engine._sessions[aid]
                 reg_basic = ModuleRegistry([IslandBasicModule()])
-                orch_basic = CycleOrchestrator(
-                    registry=reg_basic,
-                    ports=bundle.ports,
-                    safety=session.safety,
-                    sink=app.state.sink,
-                    account_id=aid,
-                    projection=project_scheduling_config(
-                        session.desired_config, module_registry=reg_basic
-                    ),
+                proj_basic = project_scheduling_config(
+                    session.desired_config, module_registry=reg_basic
                 )
-                out_guarded = await orch_basic.run_guarded_cycle(
-                    desired_config=session.desired_config
+                ledger_basic = SharedResourceLedger(
+                    registry=reg_basic,
+                    projection=proj_basic,
+                    desired_config=session.desired_config,
+                    degradation=session.safety.degradation,
+                )
+                sched_basic = TaskScheduler(registry=reg_basic, ledger=ledger_basic)
+
+                async def _run_basic_guarded(_attempt: int) -> CycleContext:
+                    c = CycleContext.for_snapshot(
+                        account_id=aid,
+                        epoch=session.epoch,
+                        desired_config=session.desired_config,
+                        projection=proj_basic,
+                        sink=app.state.sink,
+                        ports=bundle.ports,
+                        safety=session.safety,
+                        degradation=session.safety.degradation,
+                        registered_module_ids=reg_basic.module_ids,
+                    )
+                    c.ledger = ledger_basic
+                    await sched_basic.hydrate(c)
+                    await sched_basic.drain_until_quiescent(c)
+                    return c
+
+                out_guarded = await session.safety.run_guarded_cycle(
+                    _run_basic_guarded,
+                    desired_config=session.desired_config,
                 )
                 assert out_guarded.status == "completed"
-                s0 = out_guarded.result.get_module_output("island.basic")
-                assert s0 is not None and s0.hud_gate_passed is True
                 assert bundle.window.raise_count == 0
 
-                # 即使 last_window_raised=False，只要已在前台直跑干净 HUD 周期仍零 raise_window
+                # 即使 last_window_raised=False，只要已在前台直跑校准任务仍零 raise_window
                 session.safety.last_window_raised = False
-                ctx_direct = await orch_basic.run_cycle_on_clean_hud(
-                    desired_config=session.desired_config
-                )
-                s0_skip = ctx_direct.get_module_output("island.basic")
-                assert s0_skip is not None and s0_skip.hud_gate_passed is True
+                ctx_direct = await _run_basic_guarded(1)
+                assert ctx_direct.account_id == aid
                 assert bundle.window.raise_count == 0
                 return
 

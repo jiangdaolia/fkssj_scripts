@@ -1,8 +1,8 @@
 """基地建筑状态、海湾资源收集器与训练营/冶炼厂挂机气泡模块（`island.building`）。
 
 独立职责（ADR-0006 / ADR-0007 / ADR-0009）：
-1. 阶段 1（`StageSlot.OBSERVATION`）：顺手检测并收取海湾固定资源收集器被动基础原料气泡，写入 `CycleContext.collector`。
-2. 阶段 6（`StageSlot.PERIPHERAL`）：按 `5h ± 20%` 分层随机抖动冷却检测并收取训练营 / 冶炼厂挂机经验气泡，
+1. 前置建账（`island.building:collector`）：顺手检测并收取海湾固定资源收集器被动基础原料气泡，写入 `CycleContext.collector`。
+2. 独立低频（`island.building:facility_bubbles`）：按 `5h ± 20%` 分层随机抖动冷却检测并收取训练营 / 冶炼厂挂机经验气泡，
    动态中心点执行前强制走 `check_forbidden_click` 校验。
 3. 卡片投影（「建筑」）：呈现资源收集器、训练营/冶炼厂气泡与当前会话位移降级建筑汇总。
 """
@@ -19,9 +19,6 @@ from backend.engine.core.contracts import (
     FinishScope,
     ModuleDescriptor,
     PriorityTier,
-    StageEventContribution,
-    StageModuleOutcome,
-    StageSlot,
     TaskDescriptor,
     TaskEligibility,
     TaskEventContribution,
@@ -78,7 +75,6 @@ class IslandBuildingModule(BaseGameplayModule):
         module_id="island.building",
         target_card="建筑",
         domain="island",
-        stage_slots=(StageSlot.OBSERVATION, StageSlot.PERIPHERAL),
         priority=30,
     )
 
@@ -129,7 +125,7 @@ class IslandBuildingModule(BaseGameplayModule):
         self, task_id: str, ctx: CycleContext
     ) -> TaskExecutionOutcome:
         if task_id == "island.building:collector":
-            await self._run_stage1_resource_collector(ctx)
+            await self._run_resource_collector(ctx)
             claimed = bool(ctx.collector is not None and ctx.collector.claimed)
             return TaskExecutionOutcome.completed(
                 finish_scope=FinishScope.CYCLE,
@@ -148,7 +144,7 @@ class IslandBuildingModule(BaseGameplayModule):
             )
 
         if task_id == "island.building:facility_bubbles":
-            await self._run_stage6_facility_bubbles(ctx)
+            await self._run_facility_bubbles(ctx)
             res = ctx.facility_bubbles
             if res is not None and res.next_due_at_ms is not None:
                 return TaskExecutionOutcome.waiting_schedule(
@@ -188,9 +184,9 @@ class IslandBuildingModule(BaseGameplayModule):
                 stage="task_recover_island_building",
             )
 
-    async def _run_stage1_resource_collector(
+    async def _run_resource_collector(
         self, ctx: CycleContext
-    ) -> StageModuleOutcome | None:
+    ) -> None:
         raise_if_interrupted(ctx)
         ensure_stage1_camera_reset(ctx)
 
@@ -233,21 +229,10 @@ class IslandBuildingModule(BaseGameplayModule):
             safe_radius_px=6.0,
         )
         ctx.collector = CollectorSnapshot(attempted=True, claimed=True, degraded=False)
-        return StageModuleOutcome(
-            event=StageEventContribution(
-                module="建筑",
-                status="success",
-                title="阶段 1 收货建账完成",
-                desc="海湾资源收集器已收取",
-                meta={"collectorClaimed": True},
-                priority=30,
-            ),
-            busy_work=False,
-        )
 
-    async def _run_stage6_facility_bubbles(
+    async def _run_facility_bubbles(
         self, ctx: CycleContext
-    ) -> StageModuleOutcome | None:
+    ) -> None:
         raise_if_interrupted(ctx)
 
         if not _is_facility_bubble_enabled(ctx):
@@ -333,29 +318,6 @@ class IslandBuildingModule(BaseGameplayModule):
         )
         ctx.facility_bubbles = res
         ctx.set_module_output(_FACILITY_BUBBLES_OUTPUT_KEY, res)
-
-        if not claimed:
-            return None
-        return StageModuleOutcome(
-            event=StageEventContribution(
-                module="建筑",
-                status="success",
-                title="阶段 6 低频日常收尾完成",
-                desc="收取训练营/冶炼厂气泡",
-                meta={"facilityBubblesClaimed": True},
-                priority=30,
-            ),
-            busy_work=False,
-        )
-
-    async def execute_stage(
-        self, stage: StageSlot, ctx: CycleContext
-    ) -> StageModuleOutcome | None:
-        if stage == StageSlot.OBSERVATION:
-            return await self._run_stage1_resource_collector(ctx)
-        if stage == StageSlot.PERIPHERAL:
-            return await self._run_stage6_facility_bubbles(ctx)
-        return None
 
     def build_card(self, ctx: CycleContext) -> CardContribution:
         now_ms = ctx.now_ms()

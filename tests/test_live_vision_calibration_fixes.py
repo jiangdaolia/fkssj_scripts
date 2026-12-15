@@ -230,7 +230,12 @@ async def test_basic_materials_7_row_order_red_bar_full_session_storage_modal_ca
     """island.gather 按实机 7 行固定顺序映射纯数字 + 红条判满 + 首轮安全打开「资源储量」缓存上限并关闭 ×，且底部「一键补满」受付费硬黑名单零豁免拦截。"""
     import numpy as np
 
-    from backend.engine.core import CycleOrchestrator, ModuleRegistry
+    from backend.engine.core import (
+        CycleContext,
+        ModuleRegistry,
+        SharedResourceLedger,
+        TaskScheduler,
+    )
     from backend.engine.modules.island.gather import (
         RAW_MATERIAL_BAR_ROI,
         IslandDivingModule,
@@ -373,30 +378,47 @@ async def test_basic_materials_7_row_order_red_bar_full_session_storage_modal_ca
             IslandDivingModule(exit_settle_s=0.01),
         ]
     )
-    # 拾荒关闭（避免进场，验证 switch_disabled），钓鱼/潜水开启（3800 满仓或 >=80% 无缺口）以触发首轮共享水位探测与缓存
-    cfg = {"gather": {"salvage": False, "fishing": True, "diving": True}}
+    # 拾荒/潜水关闭（避免进场），钓鱼开启且满仓（3800/3800）以触发首轮共享水位探测与上限缓存
+    cfg = {"gather": {"salvage": False, "fishing": True, "diving": False}}
     proj = project_scheduling_config(cfg, module_registry=reg)
     safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-raw-1", sink=sink)
-    orch = CycleOrchestrator(
-        registry=reg,
-        ports=bundle.ports,
-        safety=safety,
-        sink=sink,
-        account_id=account_id,
-        projection=proj,
-    )
+
+    async def _run_raw_round() -> Any:
+        ledger = SharedResourceLedger(
+            registry=reg, projection=proj, desired_config=cfg, degradation=safety.degradation
+        )
+        sched = TaskScheduler(registry=reg, ledger=ledger)
+        ctx = CycleContext.for_snapshot(
+            account_id=account_id,
+            epoch=safety.epoch,
+            desired_config=cfg,
+            projection=proj,
+            sink=sink,
+            ports=bundle.ports,
+            safety=safety,
+            degradation=safety.degradation,
+            registered_module_ids=reg.module_ids,
+        )
+        ctx.ledger = ledger
+
+        async def _body(_attempt: int) -> CycleContext:
+            await sched.hydrate(ctx)
+            await sched.drain_until_quiescent(ctx)
+            return ctx
+
+        return await safety.run_guarded_cycle(_body, desired_config=cfg)
 
     # 第 1 轮：未缓存 -> 打开「资源储量」读取 cap=3800 -> VerifiedAnchorProof 关闭右上角 × (805, 298)
-    out1 = await orch.run_guarded_cycle(desired_config=cfg)
+    out1 = await _run_raw_round()
     assert out1.status == "completed"
     ctx1 = out1.result
     assert ctx1.material_statuses["塑料"].cap == 3800
     assert ctx1.material_statuses["塑料"].owned == 2778
     assert ctx1.material_statuses["塑料"].ratio == pytest.approx(2778 / 3800)
     by_scene1 = {r.scene: r for r in ctx1.gather_scene_runs}
-    assert by_scene1["拾荒"].entered is False and by_scene1["拾荒"].skipped_reason == "switch_disabled"
+    assert "拾荒" not in by_scene1
+    assert "潜水" not in by_scene1
     assert by_scene1["钓鱼"].entered is False and by_scene1["钓鱼"].skipped_reason == "warehouse_full"
-    assert by_scene1["潜水"].entered is False and by_scene1["潜水"].skipped_reason == "above_threshold_and_no_gap"
 
     r1_labels = [c.label for c in bundle.raw_input.clicks]
     assert any("open_resource_storage" in lbl for lbl in r1_labels)
@@ -405,7 +427,7 @@ async def test_basic_materials_7_row_order_red_bar_full_session_storage_modal_ca
 
     # 第 2 轮（同会话 epoch="ep-raw-1"）：命中上限缓存 -> 零点击完成精确水位计算！
     clicks_before_r2 = len(bundle.raw_input.clicks)
-    out2 = await orch.run_guarded_cycle(desired_config=cfg)
+    out2 = await _run_raw_round()
     assert out2.status == "completed"
     ctx2 = out2.result
     assert len(bundle.raw_input.clicks) == clicks_before_r2
@@ -426,7 +448,7 @@ async def test_farm_live_prompts_sickle_z_sweep_topleft_crops_seed_ssot_and_safe
     """island.farm 识别实机收割/种植提示语，从 (447,1440) 执行双轮 Z 字收割、读左上角作物栏、以 ctx.stock 为种子唯一真值源，且退出先验 clean_hud 并改点 (447,320)。"""
     import numpy as np
 
-    from backend.engine.core import CycleContext, CycleOrchestrator, ModuleRegistry, StageSlot
+    from backend.engine.core import CycleContext, ModuleRegistry
     from backend.engine.mock_engine import format_shanghai_day
     from backend.engine.modules.island._vision_helpers import RED_BACK_PT
     from backend.engine.modules.island.farm import (
@@ -505,9 +527,9 @@ async def test_farm_live_prompts_sickle_z_sweep_topleft_crops_seed_ssot_and_safe
 
     def _track_click(x: float, y: float, *, safe_radius_px: float | None = None, label: str = "") -> None:
         orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
-        if label in ("stage1:open_farm", "stage4:farm:open"):
+        if label in ("task:open_farm", "task:farm:open"):
             state["panel"] = "farm"
-        elif label in ("stage1:close_farm", "stage4:farm:close"):
+        elif label in ("task:close_farm", "task:farm:close"):
             state["panel"] = "hud"
 
     def _track_mouse_up(x: float, y: float) -> None:
@@ -552,17 +574,10 @@ async def test_farm_live_prompts_sickle_z_sweep_topleft_crops_seed_ssot_and_safe
             "factory": {"enabled": False},
         }
     }
-    reg = ModuleRegistry([IslandFarmModule()])
+    farm_mod = IslandFarmModule()
+    reg = ModuleRegistry([farm_mod])
     proj = project_scheduling_config(cfg, module_registry=reg)
     safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-farm-live", sink=sink)
-    orch = CycleOrchestrator(
-        registry=reg,
-        ports=bundle.ports,
-        safety=safety,
-        sink=sink,
-        account_id=account_id,
-        projection=proj,
-    )
     ctx = CycleContext(
         account_id=account_id,
         epoch=safety.epoch,
@@ -576,8 +591,8 @@ async def test_farm_live_prompts_sickle_z_sweep_topleft_crops_seed_ssot_and_safe
     )
     await ctx.hydrate_persisted_state()
 
-    # --- 阶段 1：双轮镰刀 Z 字全覆盖收割 + 左上角作物库存 + 已自动回主界面零额外点击退出 ---
-    await orch.run_stage_slot(StageSlot.OBSERVATION, ctx)
+    # --- 农田收割：双轮镰刀 Z 字全覆盖收割 + 左上角作物库存 + 已自动回主界面零额外点击退出 ---
+    await farm_mod.execute_task("island.farm:harvest", ctx)
     assert state["sickle_sweeps"] == 2
     assert ctx.farm_harvest is not None and ctx.farm_harvest.degraded is False
     assert ctx.farm_harvest.harvested_plots == 3
@@ -592,9 +607,9 @@ async def test_farm_live_prompts_sickle_z_sweep_topleft_crops_seed_ssot_and_safe
     assert min(m.x for m in moves_s1) <= 120.0
     assert max(m.x for m in moves_s1) >= 600.0
     assert min(m.y for m in moves_s1) <= 760.0
-    # 已自动退回 clean_hud -> 阶段 1 绝未点击 stage1:close_farm，更绝未盲点左下 RED_BACK_PT
+    # 已自动退回 clean_hud -> 绝未点击关闭农田，更绝未盲点左下 RED_BACK_PT
     s1_click_labels = [c.label for c in bundle.raw_input.clicks]
-    assert "stage1:close_farm" not in s1_click_labels
+    assert "task:close_farm" not in s1_click_labels
     for c in bundle.raw_input.clicks:
         if c.label != "stage1:equip_reset_back":
             assert (c.x, c.y) != pytest.approx(RED_BACK_PT)
@@ -611,14 +626,14 @@ async def test_farm_live_prompts_sickle_z_sweep_topleft_crops_seed_ssot_and_safe
     )
     ctx.stock["小麦种子"] = 2
 
-    await orch.run_stage_slot(StageSlot.PRODUCTION, ctx)
+    await farm_mod.execute_task("island.farm:replant", ctx)
     assert ctx.farm_replant is not None
     # 3 块空地但选种厂真值只有 2 袋小麦种子 -> 严格只种 2 块！
     assert ctx.farm_replant.planted_by_crop == {"小麦": 2}
     assert ctx.stock["小麦种子"] == 0
 
     # 未种满最后 1 块空地，面板仍未自动退回 clean_hud -> 点击上方安全空白 (447, 320) 关闭，绝不点 RED_BACK_PT
-    close_clicks = [c for c in bundle.raw_input.clicks if c.label == "stage4:farm:close"]
+    close_clicks = [c for c in bundle.raw_input.clicks if c.label == "task:farm:close"]
     assert len(close_clicks) == 1
     assert (close_clicks[0].x, close_clicks[0].y) == pytest.approx(FARM_SAFE_DISMISS_PT)
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
@@ -688,7 +703,7 @@ async def test_factory_prev_arrow_default_bubble_retry_green_grid_ledger_row3_sc
     import cv2
     import numpy as np
 
-    from backend.engine.core import CycleContext, CycleOrchestrator, ModuleRegistry, StageSlot
+    from backend.engine.core import CycleContext, ModuleRegistry
     from backend.engine.mock_engine import format_shanghai_day
     from backend.engine.modules.island.factory import (
         FACTORY_CLAIMABLE_ROI,
@@ -818,19 +833,19 @@ async def test_factory_prev_arrow_default_bubble_retry_green_grid_ledger_row3_sc
 
     def _track_click(x: float, y: float, *, safe_radius_px: float | None = None, label: str = "") -> None:
         orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
-        if "stage1:open_start_factory" in label:
+        if "task_collect:open_start_factory" in label:
             ui["phase"] = "s1"
             ui["start_clicks_s1"] += 1
             # 模拟金属厂两次点击均未打开，直到触发备选入口才进入面板
-        elif "fallback" in label and "stage1" in label:
+        elif "fallback" in label and "task_collect" in label:
             ui["in_panel"] = True
             ui["scrolled"] = False
             ui["active_slot"] = 0
-        elif "stage4:open_start_factory" in label:
+        elif "task_produce:open_start_factory" in label:
             ui["phase"] = "s4"
             ui["start_clicks_s4"] += 1
             if ui["start_clicks_s4"] >= 2:
-                # 阶段 4 首击收掉气泡，补点第 2 下成功进入面板！
+                # 排产首击收掉气泡，补点第 2 下成功进入面板！
                 ui["in_panel"] = True
                 ui["scrolled"] = False
                 ui["active_slot"] = 0
@@ -890,17 +905,10 @@ async def test_factory_prev_arrow_default_bubble_retry_green_grid_ledger_row3_sc
             "farm": {"enabled": True, "seedFactory": True},
         }
     }
-    reg = ModuleRegistry([IslandFactoryModule()])
+    fac_mod = IslandFactoryModule()
+    reg = ModuleRegistry([fac_mod])
     proj = project_scheduling_config(cfg, module_registry=reg)
     safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-fac-live", sink=sink)
-    orch = CycleOrchestrator(
-        registry=reg,
-        ports=bundle.ports,
-        safety=safety,
-        sink=sink,
-        account_id=account_id,
-        projection=proj,
-    )
     ctx = CycleContext(
         account_id=account_id,
         epoch=safety.epoch,
@@ -915,8 +923,8 @@ async def test_factory_prev_arrow_default_bubble_retry_green_grid_ledger_row3_sc
     assert ctx.factory_loop_direction == "prev"
     await ctx.hydrate_persisted_state()
 
-    # --- 阶段 1：首击补点+备选入口、左箭头闭环、11 个绿格(含上滑第3行)逐格建账、6 槽去绿底自匹配 ---
-    await orch.run_stage_slot(StageSlot.OBSERVATION, ctx)
+    # --- 工厂收货：首击补点+备选入口、左箭头闭环、11 个绿格(含上滑第3行)逐格建账、6 槽去绿底自匹配 ---
+    await fac_mod.execute_task("island.factory:collect", ctx)
 
     assert "选种厂" in ctx.factories
     seed_snap = ctx.factories["选种厂"]
@@ -944,7 +952,7 @@ async def test_factory_prev_arrow_default_bubble_retry_green_grid_ledger_row3_sc
     ctx.long_craft_gaps_by_building = {"选种厂": {"花菜种子": 1}}
     ctx.farm_crop_gaps = {"花菜": CropNetGap(crop="花菜", net_gap=5, plots_needed=1, seed_item="花菜种子")}
 
-    await orch.run_stage_slot(StageSlot.PRODUCTION, ctx)
+    await fac_mod.execute_task("island.factory:produce", ctx)
     assert ui["start_clicks_s4"] == 2
     assert ctx.factory_pass2_buildings["选种厂"].long_mandatory_queued == {"花菜种子": 1}
     # 验证排产花菜种子 (slot index=10, 即第 11 格) 时已先执行上滑 (scrolled=True) 再精准点击第 3 行第 1 列

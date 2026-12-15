@@ -1,7 +1,7 @@
 """基地深海基础原料「潜水」独立一等主动补采模块（`island.gather.diving`，Ticket #64）。
 
 职责边界：
-- 归属 `island` 域、挂载于 `StageSlot.GATHER`（`priority=30`）、定向贡献「资源」卡片，负责废金属、玻璃、海藻三类深海基础原料；
+- 归属 `island` 域、声明扁平调度主动补采任务 `island.gather.diving:collect`、定向贡献「资源」卡片，负责废金属、玻璃、海藻三类深海基础原料；
 - 先判 `gather.diving` 开关（关闭零截屏跳过 `switch_disabled`），再懒加载共享水位并按全满仓或 `>= 80%` 且无需求缺口判定触发；
 - 无论缺口来自废金属、玻璃还是海藻，一律固定点击「资源储量」第 6 行玻璃 `(718, 1144)`（`DIVING_NAV_SPEC`）走 4 步确定性导航并点击居中潜水船坞右圆钮 `打捞` `(523, 1005)`（严禁触碰左圆钮 `升级` 与全部付费硬黑名单）；
 - 正交进场锚点：顶部 ROI `(310, 215, 580, 355)` 命中 `氧`/`剩余` 或 `HH:MM:SS` 倒计时且干净 HUD 四锚点未命中；
@@ -21,7 +21,6 @@ from backend.engine.core.contracts import (
     FinishScope,
     ModuleDescriptor,
     PriorityTier,
-    StageSlot,
     TaskDescriptor,
     TaskRole,
 )
@@ -258,7 +257,6 @@ class IslandDivingModule(BaseActiveGatherModule):
         module_id="island.gather.diving",
         domain="island",
         target_card="资源",
-        stage_slots=(StageSlot.GATHER,),
         priority=30,
     )
     tasks: tuple[TaskDescriptor, ...] = (
@@ -283,10 +281,8 @@ class IslandDivingModule(BaseActiveGatherModule):
     def _build_subscene_callbacks(
         self,
         ctx: CycleContext,
-        *,
-        full_only_mode: bool = False,
     ) -> GatherSubsceneCallbacks:
-        _ = (ctx, full_only_mode)
+        _ = ctx
         return GatherSubsceneCallbacks(
             verify_entry=verify_diving_entry,
             poll_evaluator=_evaluate_diving_poll,

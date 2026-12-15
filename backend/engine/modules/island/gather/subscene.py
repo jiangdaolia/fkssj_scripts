@@ -32,9 +32,6 @@ from backend.engine.core.contracts import (
     BaseGameplayModule,
     CardContribution,
     FinishScope,
-    StageEventContribution,
-    StageModuleOutcome,
-    StageSlot,
     TaskEligibility,
     TaskEventContribution,
     TaskExecutionOutcome,
@@ -50,14 +47,12 @@ from backend.engine.modules.island._supply_helpers import (
     sleep_preemptible,
 )
 from backend.engine.modules.island.gather.materials import (
-    GATHER_WATERMARK_THRESHOLD,
     RESOURCE_STORAGE_CLOSE_X_PT,
     RESOURCE_STORAGE_OPEN_PT,
     RESOURCE_STORAGE_TITLE_ROI,
     build_basic_material_grid,
     build_resource_card_base_header_stats,
     ensure_basic_material_statuses,
-    evaluate_scene_trigger,
     refresh_basic_material_statuses_after_return,
 )
 from backend.engine.pipeline_types import BasicMaterialStatus, GatherSceneRun
@@ -695,8 +690,8 @@ class BaseActiveGatherModule(BaseGameplayModule):
     """三主动补采子场景（拾荒 / 钓鱼 / 潜水）共享一等玩法模块基类。
 
     统一收敛：
-    - 配置开关门控 `_is_enabled`、跳过记录 `_record_skipped_run` 与 `should_run`（统一英文跳过码）；
-    - `StageSlot.GATHER` 槽位执行 `execute_stage`、默认 `exit_settle_s=0.5` 与聚合阶段事件 `meta` 契约；
+    - 配置开关门控 `_is_enabled`、跳过记录 `_record_skipped_run` 与双档触发 `evaluate_task_eligibility`；
+    - `execute_task` 扁平调度入口（单趟补满 + `50ms` 切片软抢占）、默认 `exit_settle_s=0.5` 与实效事件契约；
     - 「资源」卡片四分支 `build_card`（局部降级 / 已补采 / 已跳过 / 待巡检）及共享顶栏与 `kvList` 结构。
     """
 
@@ -706,10 +701,8 @@ class BaseActiveGatherModule(BaseGameplayModule):
     def __init__(
         self,
         *,
-        watermark_threshold: float = GATHER_WATERMARK_THRESHOLD,
         exit_settle_s: float = DEFAULT_GATHER_EXIT_SETTLE_S,
     ) -> None:
-        self.watermark_threshold = float(watermark_threshold)
         self.exit_settle_s = max(0.0, float(exit_settle_s))
 
     @classmethod
@@ -724,7 +717,6 @@ class BaseActiveGatherModule(BaseGameplayModule):
         labels = {
             "switch_disabled": "开关未开启",
             "warehouse_full": f"{mat_names}已满仓",
-            "above_threshold_and_no_gap": "水位已达 80% 且无缺口",
         }
         return labels.get(reason, reason)
 
@@ -748,29 +740,9 @@ class BaseActiveGatherModule(BaseGameplayModule):
         )
         return run
 
-    def should_run(self, ctx: CycleContext) -> tuple[bool, str]:
-        if not self._is_enabled(ctx):
-            self._record_skipped_run(ctx, "switch_disabled")
-            return False, "switch_disabled"
-
-        statuses = ensure_basic_material_statuses(
-            ctx, label_prefix=f"gather:{self.nav_spec.config_key}"
-        )
-        should_trigger, skip_reason = evaluate_scene_trigger(
-            statuses,
-            self.nav_spec.materials,
-            watermark_threshold=self.watermark_threshold,
-        )
-        if not should_trigger:
-            self._record_skipped_run(ctx, skip_reason)
-            return False, skip_reason
-        return True, ""
-
     def _build_subscene_callbacks(
         self,
         ctx: CycleContext,
-        *,
-        full_only_mode: bool = False,
     ) -> GatherSubsceneCallbacks:
         raise NotImplementedError
 
@@ -852,7 +824,7 @@ class BaseActiveGatherModule(BaseGameplayModule):
                 made_progress=False,
             )
 
-        callbacks = self._build_subscene_callbacks(ctx, full_only_mode=True)
+        callbacks = self._build_subscene_callbacks(ctx)
         result = await run_gather_subscene(
             ctx,
             self.nav_spec,
@@ -921,60 +893,6 @@ class BaseActiveGatherModule(BaseGameplayModule):
                 stage=f"task_recover_{self.descriptor.module_id}",
             )
 
-    async def execute_stage(
-        self, stage: StageSlot, ctx: CycleContext
-    ) -> StageModuleOutcome | None:
-        if stage != StageSlot.GATHER:
-            return None
-
-        if not ctx.material_statuses_sampled:
-            ensure_basic_material_statuses(
-                ctx, label_prefix=f"gather:{self.nav_spec.config_key}"
-            )
-
-        callbacks = self._build_subscene_callbacks(ctx)
-        result = await run_gather_subscene(
-            ctx,
-            self.nav_spec,
-            verify_entry=callbacks.verify_entry,
-            poll_evaluator=callbacks.poll_evaluator,
-            initial_full_check=callbacks.initial_full_check,
-            post_retry_full_check=callbacks.post_retry_full_check,
-            exit_settle_s=self.exit_settle_s,
-        )
-        ctx.set_module_output(self.descriptor.module_id, result.run)
-
-        scene = self.nav_spec.scene
-        cfg_key = self.nav_spec.config_key
-        gained_desc = (
-            "、".join(f"{k}+{v}" for k, v in result.real_gained.items() if v > 0)
-            or f"已完成{scene}补采"
-        )
-        stop_label = self.stop_reason_labels.get(
-            result.run.stop_reason, result.run.stop_reason or "已完成"
-        )
-        return StageModuleOutcome(
-            event=StageEventContribution(
-                module="资源",
-                status="success",
-                title=f"{scene}主动补采完成（{stop_label}）",
-                desc=f"{scene}入库：{gained_desc}",
-                meta={
-                    "scenesEntered": list(ctx.gather_scenes_entered),
-                    "gained": dict(ctx.gained_materials),
-                    "scene": scene,
-                    "moduleId": self.descriptor.module_id,
-                    "stopReason": result.run.stop_reason,
-                    "pollsExecuted": result.run.polls_executed,
-                    f"{cfg_key}Gained": dict(result.real_gained),
-                    f"{cfg_key}StopReason": result.run.stop_reason,
-                    f"{cfg_key}Polls": result.run.polls_executed,
-                },
-                priority=self.descriptor.priority,
-            ),
-            busy_work=True,
-        )
-
     def build_card(self, ctx: CycleContext) -> CardContribution:
         now_ms = ctx.now_ms()
         scene = self.nav_spec.scene
@@ -989,6 +907,8 @@ class BaseActiveGatherModule(BaseGameplayModule):
             if (run is not None and run.skipped_reason)
             else ctx.skipped_modules.get(self.descriptor.module_id, "")
         )
+        if not skip_reason and not self._is_enabled(ctx):
+            skip_reason = "switch_disabled"
 
         if is_degraded:
             task_deg_rec = ctx.degradation.get_degraded_task(primary_tid)

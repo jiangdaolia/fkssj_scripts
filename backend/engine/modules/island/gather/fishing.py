@@ -1,9 +1,8 @@
 """钓鱼主动补采一等玩法模块（`island.gather.fishing`，Ticket #63 / ADR-0009）。
 
 职责边界：
-- 挂载于 `StageSlot.GATHER`（`priority=20`），负责鱼类基础原料；
-- `should_run(ctx)` 优先检查 `gather.fishing` 开关（关闭零截屏跳过 `switch_disabled`），
-  再幂等懒加载共享 7 行基础原料水位（`ensure_basic_material_statuses`）并按满仓或 `>= 80%` 且无缺口决定是否触发；
+- 声明扁平调度主动补采任务 `island.gather.fishing:collect`，负责鱼类基础原料；
+- 遵循“按需缺料跟随生产优先级 + 临近队列静止 P3 末尾空闲补满”双档触发，单趟统一补满；
 - 经 4 步零冲突导航固定走「资源储量」第 1 行鱼左中安全点 `(720, 444)` 与居中钓鱼椅右圆钮 `(520, 1008)` 进入子场景；
 - 以底部 ROI `(420, 1450, 860, 1600)` 同时命中 `图鉴` 与 `自动` 且干净 HUD 四锚点未命中作为 `entered=True` 硬门槛（顶部无标题）；
 - 第 0 秒满仓短路 + `250 ms MAD` 齿轮旋转判别：若单次点击 `自动` 后复测仍 `MAD < 3.0` 且中央常驻 `甩杆`
@@ -21,7 +20,6 @@ from backend.engine.core.contracts import (
     FinishScope,
     ModuleDescriptor,
     PriorityTier,
-    StageSlot,
     TaskDescriptor,
     TaskRole,
 )
@@ -101,7 +99,6 @@ class IslandFishingModule(BaseActiveGatherModule):
         module_id="island.gather.fishing",
         target_card="资源",
         domain="island",
-        stage_slots=(StageSlot.GATHER,),
         priority=20,
     )
     tasks: tuple[TaskDescriptor, ...] = (
@@ -126,8 +123,6 @@ class IslandFishingModule(BaseActiveGatherModule):
     def _build_subscene_callbacks(
         self,
         ctx: CycleContext,
-        *,
-        full_only_mode: bool = False,
     ) -> GatherSubsceneCallbacks:
         fish_status: BasicMaterialStatus | None = ctx.material_statuses.get("鱼")
         working_stock = extract_free_working_stock(ctx)
@@ -140,7 +135,6 @@ class IslandFishingModule(BaseActiveGatherModule):
             base_owned = None
 
         fish_cap: int | None = fish_status.cap if fish_status is not None else None
-        fish_gap: int = fish_status.gap_demand if fish_status is not None else 0
         monotonic_state = {"max_gained": 0}
 
         def _check_count_and_full_projection(
@@ -173,20 +167,6 @@ class IslandFishingModule(BaseActiveGatherModule):
                     )
             return GatherPollDecision(should_stop=False)
 
-        def _evaluate_target_met() -> GatherPollDecision:
-            gained_now = monotonic_state["max_gained"]
-            if base_owned is not None and fish_cap is not None and fish_cap > 0:
-                projected = base_owned + gained_now
-                watermark_ok = (projected / fish_cap) >= self.watermark_threshold
-                gap_ok = gained_now >= fish_gap if fish_gap > 0 else True
-                if watermark_ok and gap_ok:
-                    return GatherPollDecision(
-                        should_stop=True,
-                        stop_reason="target_met",
-                        detail=f"target_met={projected}/{fish_cap}",
-                    )
-            return GatherPollDecision(should_stop=False)
-
         def _initial_full_check(c: CycleContext, entry_frame: CapturedFrame) -> str | None:
             decision = _check_count_and_full_projection(c, entry_frame)
             if decision.should_stop:
@@ -216,7 +196,7 @@ class IslandFishingModule(BaseActiveGatherModule):
             if full_count_decision.should_stop:
                 return full_count_decision
 
-            # 2. 检查中央满仓 / 齿轮停转 (MAD < 1.5) + 常驻「甩杆」（优先于 target_met，避免被动产出满仓被误归为达标）
+            # 2. 检查中央满仓 / 齿轮停转 (MAD < 1.5) + 常驻「甩杆」
             has_cast, has_full = _read_fishing_cast_signals(c, poll_frame)
             if has_full:
                 return GatherPollDecision(
@@ -235,10 +215,8 @@ class IslandFishingModule(BaseActiveGatherModule):
                             detail=f"gear_stopped_mad={mad:.2f}_persistent_cast",
                         )
 
-            # 3. 非满仓时：新版扁平调度单趟统一补满（废除 <80% target_met）；旧 7 阶段过渡保留 target_met
-            if full_only_mode:
-                return GatherPollDecision(should_stop=False)
-            return _evaluate_target_met()
+            # 3. 扁平调度单趟统一补满，未满仓则继续下个 60s 轮询周期
+            return GatherPollDecision(should_stop=False)
 
         return GatherSubsceneCallbacks(
             verify_entry=verify_fishing_entry,

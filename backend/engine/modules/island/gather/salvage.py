@@ -1,9 +1,8 @@
 """拾荒主动补采一等玩法模块（`island.gather.salvage`，Ticket #63 / ADR-0009）。
 
 职责边界：
-- 挂载于 `StageSlot.GATHER`（`priority=10`），负责木材、塑料、碎布三类基础原料；
-- `should_run(ctx)` 优先检查 `gather.salvage` 开关（关闭零截屏跳过 `switch_disabled`），
-  再幂等懒加载共享 7 行基础原料水位（`ensure_basic_material_statuses`）并按满仓或 `>= 80%` 且无缺口决定是否触发；
+- 声明扁平调度主动补采任务 `island.gather.salvage:collect`，负责木材、塑料、碎布三类基础原料；
+- 遵循“按需缺料跟随生产优先级 + 临近队列静止 P3 末尾空闲补满”双档触发，单趟统一补满；
 - 经 4 步零冲突导航固定走「资源储量」第 3 行木材左中安全点 `(720, 724)` 与居中拾荒船右圆钮 `(525, 1010)` 进入子场景；
 - 以正交锚点（顶部 ROI `(310, 190, 570, 275)` 命中 `拾荒收` 或底部同框 `升级` + `自动` 且无 `图鉴`，且干净 HUD 四锚点未命中）作为硬门槛；
 - 第 0 秒满仓短路 + `250 ms MAD` 记忆态双帧判别防反关停；每 60 秒截帧按横坐标分区解析顶部 `y ∈ [340, 400]`
@@ -19,7 +18,6 @@ from backend.engine.core.contracts import (
     FinishScope,
     ModuleDescriptor,
     PriorityTier,
-    StageSlot,
     TaskDescriptor,
     TaskRole,
 )
@@ -156,7 +154,6 @@ class IslandSalvageModule(BaseActiveGatherModule):
         module_id="island.gather.salvage",
         target_card="资源",
         domain="island",
-        stage_slots=(StageSlot.GATHER,),
         priority=10,
     )
     tasks: tuple[TaskDescriptor, ...] = (
@@ -181,8 +178,6 @@ class IslandSalvageModule(BaseActiveGatherModule):
     def _build_subscene_callbacks(
         self,
         ctx: CycleContext,
-        *,
-        full_only_mode: bool = False,
     ) -> GatherSubsceneCallbacks:
         before_statuses: dict[str, BasicMaterialStatus] = {
             mat: ctx.material_statuses[mat]
@@ -194,8 +189,6 @@ class IslandSalvageModule(BaseActiveGatherModule):
         def _evaluate_salvage_frame(
             c: CycleContext,
             frame: CapturedFrame,
-            *,
-            check_target_met: bool,
         ) -> GatherPollDecision:
             if _check_salvage_center_full(c, frame):
                 return GatherPollDecision(
@@ -215,7 +208,6 @@ class IslandSalvageModule(BaseActiveGatherModule):
                 )
 
             all_full = True
-            all_targets_met = True
             for mat in SALVAGE_NAV_SPEC.materials:
                 st = before_statuses.get(mat)
                 gained_m = visible_gained.get(mat, 0)
@@ -243,43 +235,22 @@ class IslandSalvageModule(BaseActiveGatherModule):
                 if not is_m_full:
                     all_full = False
 
-                if check_target_met:
-                    gap_m = st.gap_demand if st is not None else 0
-                    if is_m_full:
-                        mat_target_ok = True
-                    elif projected is not None and cap_m is not None and cap_m > 0:
-                        watermark_ok = (projected / cap_m) >= self.watermark_threshold
-                        gap_ok = gained_m >= gap_m if gap_m > 0 else True
-                        mat_target_ok = watermark_ok and gap_ok
-                    else:
-                        mat_target_ok = False
-                    if not mat_target_ok:
-                        all_targets_met = False
-
             if all_full:
                 return GatherPollDecision(
                     should_stop=True,
                     stop_reason="full",
                     detail="projected_all_full",
                 )
-            if check_target_met and all_targets_met:
-                return GatherPollDecision(
-                    should_stop=True,
-                    stop_reason="target_met",
-                    detail="salvage_target_met",
-                )
             return GatherPollDecision(should_stop=False)
 
         def _initial_full_check(c: CycleContext, entry_frame: CapturedFrame) -> str | None:
-            decision = _evaluate_salvage_frame(c, entry_frame, check_target_met=False)
+            decision = _evaluate_salvage_frame(c, entry_frame)
             return decision.stop_reason if decision.should_stop else None
 
         def _poll_evaluator(
             c: CycleContext, poll_frame: CapturedFrame, _poll_idx: int
         ) -> GatherPollDecision:
-            return _evaluate_salvage_frame(
-                c, poll_frame, check_target_met=(not full_only_mode)
-            )
+            return _evaluate_salvage_frame(c, poll_frame)
 
         return GatherSubsceneCallbacks(
             verify_entry=verify_salvage_entry,

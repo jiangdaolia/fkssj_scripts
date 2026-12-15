@@ -1,7 +1,7 @@
 """Ticket #63 TDD 离线回放与契约测试：拾荒（island.gather.salvage）与钓鱼（island.gather.fishing）一等模块。
 
 测试接缝：
-- 接缝 1：CycleOrchestrator + PlatformPorts 离线六端口回放 + SafetyRuntime + StateStore / EngineSink；
+- 接缝 1：TaskScheduler + SharedResourceLedger + PlatformPorts 离线六端口回放 + SafetyRuntime + StateStore / EngineSink；
 - 接缝 2：自定义 ModuleRegistry（单模块 / 双模块 / 联合漂浮物）+ CardAssembler「资源」复合卡片与阶段事件聚合；
 - 接缝 3：RecordingInputDriver 全链路零付费硬黑名单与零 Out-of-scope（升级 / 图鉴 / 前往升级）触碰校验。
 """
@@ -19,10 +19,15 @@ from backend.engine.core import (
     CardAssembler,
     CardContribution,
     CycleContext,
-    CycleOrchestrator,
+    FinishScope,
     ModuleDescriptor,
     ModuleRegistry,
-    StageSlot,
+    PriorityTier,
+    SharedResourceLedger,
+    TaskDescriptor,
+    TaskExecutionOutcome,
+    TaskRole,
+    TaskScheduler,
 )
 from backend.engine.mock_engine import format_shanghai_day
 from backend.engine.modules.island.gather.materials import (
@@ -102,7 +107,6 @@ def test_card_assembler_deduplicates_composite_grid_items_and_resolves_gather_su
         descriptor = ModuleDescriptor(
             module_id="island.gather.salvage",
             domain="island",
-            stage_slots=(StageSlot.GATHER,),
             priority=10,
         )
 
@@ -126,7 +130,6 @@ def test_card_assembler_deduplicates_composite_grid_items_and_resolves_gather_su
         descriptor = ModuleDescriptor(
             module_id="island.gather.fishing",
             domain="island",
-            stage_slots=(StageSlot.GATHER,),
             priority=20,
         )
 
@@ -245,17 +248,13 @@ async def _run_stage3_with_modules(
 ) -> tuple[CycleContext, ModuleRegistry]:
     registry = ModuleRegistry(modules)
     projection = project_scheduling_config(desired_config, module_registry=registry)
-    orch = CycleOrchestrator(
+    ledger = SharedResourceLedger(
         registry=registry,
-        ports=bundle.ports,
-        safety=safety,
-        sink=sink,
-        account_id=account_id,
         projection=projection,
-        post_click_settle_s=0.0,
-        gather_poll_interval_s=gather_poll_interval_s,
-        gather_max_dwell_s=gather_max_dwell_s,
+        desired_config=desired_config,
+        degradation=safety.degradation,
     )
+    scheduler = TaskScheduler(registry=registry, ledger=ledger)
     ctx = CycleContext(
         account_id=account_id,
         epoch=safety.epoch,
@@ -270,12 +269,15 @@ async def _run_stage3_with_modules(
         gather_max_dwell_s=gather_max_dwell_s,
         registered_module_ids=frozenset(registry.module_ids),
     )
+    ctx.ledger = ledger
     await ctx.hydrate_persisted_state()
     if stock:
         ctx.stock = dict(stock)
     if gatherable_net_gaps:
         ctx.gatherable_net_gaps = dict(gatherable_net_gaps)
-    await orch.run_stage_slot(StageSlot.GATHER, ctx)
+    await scheduler.hydrate(ctx)
+    steps = await scheduler.drain_until_quiescent(ctx)
+    ctx.set_module_output("_test_scheduler_steps", steps)
     return ctx, registry
 
 
@@ -313,11 +315,7 @@ async def test_salvage_switch_disabled_zero_capture_and_full_or_healthy_skip(
     )
     assert bundle_off.window.capture_count == 0
     assert len(bundle_off.raw_input.clicks) == 0
-    assert ctx_off.skipped_modules["island.gather.salvage"] == "switch_disabled"
-    run_off = ctx_off.get_module_output("island.gather.salvage")
-    assert isinstance(run_off, GatherSceneRun)
-    assert run_off.skipped_reason == "switch_disabled"
-    assert run_off.entered is False
+    assert "island.gather.salvage:collect" not in ctx_off.executed_tasks
 
     # 2. 开关开启但木材/塑料/碎布全部满仓 -> 仅采样 1 帧水位、零点击跳过 warehouse_full
     bundle_full = build_offline_platform_ports(
@@ -350,39 +348,9 @@ async def test_salvage_switch_disabled_zero_capture_and_full_or_healthy_skip(
     )
     assert bundle_full.window.capture_count == 1
     assert len(bundle_full.raw_input.clicks) == 0
-    assert ctx_full.skipped_modules["island.gather.salvage"] == "warehouse_full"
-
-    # 3. 三项均 >= 80% 且无需求缺口 -> 跳过 above_threshold_and_no_gap
-    bundle_ok = build_offline_platform_ports(
-        frames=[("hud_ok", f_hud)],
-        template_store=tpl_store,
-        jitter_scale=0.0,
-    )
-    bundle_ok.ocr.register(
-        "hud_ok",
-        "basic_materials_bar",
-        [
-            OcrLine("鱼: 100/500", 0.99),
-            OcrLine("塑料: 420/500", 0.99),
-            OcrLine("木材: 410/500", 0.99),
-            OcrLine("碎布: 430/500", 0.99),
-            OcrLine("废金属: 200/500", 0.99),
-            OcrLine("玻璃: 200/500", 0.99),
-            OcrLine("海藻: 200/500", 0.99),
-        ],
-    )
-    safety_ok = SafetyRuntime(ports=bundle_ok.ports, account_id=account_id, epoch="ep-s-ok", sink=sink)
-    ctx_ok, _ = await _run_stage3_with_modules(
-        modules=[IslandSalvageModule()],
-        bundle=bundle_ok,
-        safety=safety_ok,
-        sink=sink,
-        account_id=account_id,
-        desired_config={"gather": {"salvage": True}},
-    )
-    assert bundle_ok.window.capture_count == 1
-    assert len(bundle_ok.raw_input.clicks) == 0
-    assert ctx_ok.skipped_modules["island.gather.salvage"] == "above_threshold_and_no_gap"
+    run_full = ctx_full.get_module_output("island.gather.salvage")
+    assert isinstance(run_full, GatherSceneRun)
+    assert run_full.skipped_reason == "warehouse_full"
 
 
 @pytest.mark.asyncio
@@ -594,7 +562,7 @@ async def test_salvage_stops_on_center_return_prompt_target_met_and_300s_max_dwe
     assert run_ret.polls_executed == 1
     _assert_no_forbidden_or_out_of_scope_clicks(b_ret, tpl_store)
 
-    # --- B: 可见增量叠加进场前库存明确达标 (>=80% 且补齐缺口) -> target_met ---
+    # --- B: 可见增量叠加进场前库存预计全满 -> projected_all_full ---
     b_tgt = build_offline_platform_ports(
         frames=[
             ("hud_init", f_hud),
@@ -618,20 +586,20 @@ async def test_salvage_stops_on_center_return_prompt_target_met_and_300s_max_dwe
     b_tgt.ocr.register("storage", "resource_storage_title", [OcrLine("资源储量", 0.99)])
     b_tgt.ocr.register("go_get", "go_get_modal_title", [OcrLine("获取途径", 0.99)])
     b_tgt.ocr.register("entry_1", "salvage_header", [OcrLine("拾荒收获", 0.99)])
-    # 木材 350 + 70 = 420/500 (84% >= 80%) 且满足 gap_demand=60
+    # 单趟统一补满：木材 350+150=500, 塑料 450+50=500, 碎布 450+50=500 -> full
     b_tgt.ocr.register(
         "poll_1",
         "salvage_capsules",
         [
-            OcrLine("70", 0.99, bbox=(300, 355, 340, 385)),
-            OcrLine("10", 0.99, bbox=(470, 355, 510, 385)),
-            OcrLine("5", 0.99, bbox=(640, 355, 670, 385)),
+            OcrLine("150", 0.99, bbox=(300, 355, 340, 385)),
+            OcrLine("50", 0.99, bbox=(470, 355, 510, 385)),
+            OcrLine("50", 0.99, bbox=(640, 355, 670, 385)),
         ],
     )
     b_tgt.ocr.register(
         "hud_back",
         "basic_materials_bar",
-        [OcrLine("木材: 425/500", 0.99), OcrLine("塑料: 460/500", 0.99), OcrLine("碎布: 455/500", 0.99)],
+        [OcrLine("木材: 500/500 已满仓", 0.99), OcrLine("塑料: 500/500 已满仓", 0.99), OcrLine("碎布: 500/500 已满仓", 0.99)],
     )
     s_tgt = SafetyRuntime(ports=b_tgt.ports, account_id=account_id, epoch="ep-s-tgt", sink=sink)
     ctx_tgt, _ = await _run_stage3_with_modules(
@@ -645,8 +613,8 @@ async def test_salvage_stops_on_center_return_prompt_target_met_and_300s_max_dwe
     )
     run_tgt = ctx_tgt.get_module_output("island.gather.salvage")
     assert isinstance(run_tgt, GatherSceneRun)
-    assert run_tgt.stop_reason == "target_met"
-    assert run_tgt.gained == {"木材": 75, "塑料": 10, "碎布": 5}
+    assert run_tgt.stop_reason == "full"
+    assert run_tgt.gained == {"木材": 150, "塑料": 50, "碎布": 50}
     _assert_no_forbidden_or_out_of_scope_clicks(b_tgt, tpl_store)
 
     # --- C: 达到 300s 驻留上限正常撤回不降级 ---
@@ -697,7 +665,7 @@ async def test_salvage_stops_on_center_return_prompt_target_met_and_300s_max_dwe
     assert isinstance(run_max, GatherSceneRun)
     assert run_max.stop_reason == "max_dwell_reached"
     assert run_max.polls_executed == 5
-    assert s_max.degradation.is_module_degraded("island.gather.salvage") is False
+    assert s_max.degradation.is_task_degraded("island.gather.salvage:collect") is False
     assert run_max.gained == {"木材": 160, "塑料": 140, "碎布": 110}
     _assert_no_forbidden_or_out_of_scope_clicks(b_max, tpl_store)
 
@@ -784,13 +752,23 @@ async def test_salvage_t0_full_short_circuit_and_fault_isolation_boundaries(
             module_id="island.gather.peer_probe",
             target_card="资源",
             domain="island",
-            stage_slots=(StageSlot.GATHER,),
             priority=25,
         )
+        tasks = (
+            TaskDescriptor(
+                task_id="island.gather.peer_probe:collect",
+                display_name="同组探针",
+                role=TaskRole.STANDALONE,
+                default_tier=PriorityTier.P3,
+                default_order=250,
+                finish_scope=FinishScope.CYCLE,
+            ),
+        )
 
-        async def run(self, ctx: CycleContext):
+        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
+            _ = (task_id, ctx)
             peer_ran["ok"] = True
-            return None
+            return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
 
     b_wrong = build_offline_platform_ports(
         frames=[
@@ -823,7 +801,7 @@ async def test_salvage_t0_full_short_circuit_and_fault_isolation_boundaries(
         account_id=account_id,
         desired_config={"gather": {"salvage": True}},
     )
-    assert s_wrong.degradation.is_module_degraded("island.gather.salvage") is True
+    assert s_wrong.degradation.is_task_degraded("island.gather.salvage:collect") is True
     assert peer_ran["ok"] is True
 
     # --- 3. 账号未解锁内置自动（单次点击后复测仍 MAD < 3.0）-> 安全退回干净 HUD 后仅拾荒局部降级 ---
@@ -857,7 +835,7 @@ async def test_salvage_t0_full_short_circuit_and_fault_isolation_boundaries(
         account_id=account_id,
         desired_config={"gather": {"salvage": True}},
     )
-    assert s_noauto.degradation.is_module_degraded("island.gather.salvage") is True
+    assert s_noauto.degradation.is_task_degraded("island.gather.salvage:collect") is True
     auto_clicks = [
         c for c in b_noauto.raw_input.clicks if (round(c.x, 1), round(c.y, 1)) == GATHER_AUTO_TOGGLE_PT
     ]
@@ -930,10 +908,7 @@ async def test_fishing_switch_disabled_zero_capture_and_full_or_healthy_skip(
     )
     assert b_off.window.capture_count == 0
     assert len(b_off.raw_input.clicks) == 0
-    assert ctx_off.skipped_modules["island.gather.fishing"] == "switch_disabled"
-    run_off = ctx_off.get_module_output("island.gather.fishing")
-    assert isinstance(run_off, GatherSceneRun)
-    assert run_off.skipped_reason == "switch_disabled"
+    assert "island.gather.fishing:collect" not in ctx_off.executed_tasks
 
     # 2. 鱼已满仓 -> 仅采 1 帧水位、零点击跳过 warehouse_full
     b_full = build_offline_platform_ports(
@@ -954,7 +929,9 @@ async def test_fishing_switch_disabled_zero_capture_and_full_or_healthy_skip(
     )
     assert b_full.window.capture_count == 1
     assert len(b_full.raw_input.clicks) == 0
-    assert ctx_full.skipped_modules["island.gather.fishing"] == "warehouse_full"
+    run_full = ctx_full.get_module_output("island.gather.fishing")
+    assert isinstance(run_full, GatherSceneRun)
+    assert run_full.skipped_reason == "warehouse_full"
 
 
 @pytest.mark.asyncio
@@ -1057,7 +1034,7 @@ async def test_fishing_row1_nav_codex_auto_verify_pure_digit_roi_gear_stop_cast_
     assert ctx.material_statuses["鱼"].owned == 3800
     assert ctx.material_statuses["鱼"].is_full is True
     assert ctx.free_inventory["鱼"] == 3800
-    assert safety.degradation.is_module_degraded("island.gather.fishing") is False
+    assert safety.degradation.is_task_degraded("island.gather.fishing:collect") is False
 
     # 校验左上角纯数字 ROI (88, 132, 205, 182) 与中央甩杆 ROI (340, 1200, 540, 1315) 被严格使用
     count_rois = [roi for (_fid, rname, roi) in bundle.ocr.calls if rname == "fishing_fish_count"]
@@ -1098,7 +1075,7 @@ async def test_fishing_stops_on_projected_full_target_met_and_300s_max_dwell(
     f_spin_2 = _make_subscene_frame_with_gear(tpl_store, gear_value=120)
     f_poll = _make_subscene_frame_with_gear(tpl_store, gear_value=80)
 
-    # --- A: 达标撤回（before=350/500, gap=60；Poll 1 累计 70 -> 420/500=84% 且 70>=60）---
+    # --- A: 扁平调度单趟统一补满（before=350/500；Poll 1 累计 150 -> 500/500 full）---
     b_tgt = build_offline_platform_ports(
         frames=[
             ("hud_init", f_hud),
@@ -1118,8 +1095,8 @@ async def test_fishing_stops_on_projected_full_target_met_and_300s_max_dwell(
     b_tgt.ocr.register("storage", "resource_storage_title", [OcrLine("资源储量", 0.99)])
     b_tgt.ocr.register("go_get", "go_get_modal_title", [OcrLine("获取途径", 0.99)])
     b_tgt.ocr.register("entry_1", "fishing_bottom", [OcrLine("图鉴", 0.99), OcrLine("自动", 0.99)])
-    b_tgt.ocr.register("poll_1", "fishing_fish_count", [OcrLine("70", 0.99)])
-    b_tgt.ocr.register("hud_back", "basic_materials_bar", [OcrLine("鱼: 424/500", 0.99)])
+    b_tgt.ocr.register("poll_1", "fishing_fish_count", [OcrLine("150", 0.99)])
+    b_tgt.ocr.register("hud_back", "basic_materials_bar", [OcrLine("鱼: 500/500 已满仓", 0.99)])
     s_tgt = SafetyRuntime(ports=b_tgt.ports, account_id=account_id, epoch="ep-f-tgt", sink=sink)
     ctx_tgt, _ = await _run_stage3_with_modules(
         modules=[IslandFishingModule(exit_settle_s=0.0)],
@@ -1132,8 +1109,8 @@ async def test_fishing_stops_on_projected_full_target_met_and_300s_max_dwell(
     )
     run_tgt = ctx_tgt.get_module_output("island.gather.fishing")
     assert isinstance(run_tgt, GatherSceneRun)
-    assert run_tgt.stop_reason == "target_met"
-    assert run_tgt.gained == {"鱼": 74}
+    assert run_tgt.stop_reason == "full"
+    assert run_tgt.gained == {"鱼": 150}
 
     # --- B: 预计满仓（before=400/500；Poll 1 累计 100 -> 500/500）---
     b_pfull = build_offline_platform_ports(
@@ -1212,7 +1189,7 @@ async def test_fishing_stops_on_projected_full_target_met_and_300s_max_dwell(
     assert isinstance(run_max, GatherSceneRun)
     assert run_max.stop_reason == "max_dwell_reached"
     assert run_max.polls_executed == 5
-    assert s_max.degradation.is_module_degraded("island.gather.fishing") is False
+    assert s_max.degradation.is_task_degraded("island.gather.fishing:collect") is False
     assert run_max.gained == {"鱼": 800}
 
 
@@ -1283,7 +1260,7 @@ async def test_fishing_instant_full_no_degradation_noise_filtering_and_fault_bou
     assert run_inst.stop_reason == "full"
     assert run_inst.polls_executed == 0
     assert run_inst.gained == {"鱼": 4}
-    assert s_inst.degradation.is_module_degraded("island.gather.fishing") is False
+    assert s_inst.degradation.is_task_degraded("island.gather.fishing:collect") is False
     auto_clicks = [
         c for c in b_inst.raw_input.clicks if (round(c.x, 1), round(c.y, 1)) == GATHER_AUTO_TOGGLE_PT
     ]
@@ -1321,7 +1298,7 @@ async def test_fishing_instant_full_no_degradation_noise_filtering_and_fault_bou
         account_id=account_id,
         desired_config={"gather": {"fishing": True}},
     )
-    assert s_noauto.degradation.is_module_degraded("island.gather.fishing") is True
+    assert s_noauto.degradation.is_task_degraded("island.gather.fishing:collect") is True
 
     # --- 3. 误入无「图鉴」界面（如拾荒）-> 正交拒绝，退回干净 HUD 局部降级 ---
     b_wrong = build_offline_platform_ports(
@@ -1350,7 +1327,7 @@ async def test_fishing_instant_full_no_degradation_noise_filtering_and_fault_bou
         account_id=account_id,
         desired_config={"gather": {"fishing": True}},
     )
-    assert s_wrong.degradation.is_module_degraded("island.gather.fishing") is True
+    assert s_wrong.degradation.is_task_degraded("island.gather.fishing:collect") is True
 
     # --- 4. 退出后无法回到干净 HUD -> 原样穿透 CircuitBreakerTrippedError ---
     b_cb = build_offline_platform_ports(
@@ -1525,14 +1502,16 @@ async def test_salvage_and_fishing_combined_priority_card_dedup_stage_event_and_
     assert len(grid_ids) == 7
     assert len(set(grid_ids)) == 7
 
-    stage3_evt = assembler.build_stage_event(StageSlot.GATHER, ctx)
-    assert stage3_evt is not None
-    assert stage3_evt["module"] == "资源"
-    assert stage3_evt["status"] == "success"
-    assert stage3_evt["meta"]["scenesEntered"] == ["拾荒", "钓鱼"]
-    assert stage3_evt["meta"]["gained"] == {"木材": 300, "塑料": 50, "碎布": 50, "鱼": 300}
-    assert stage3_evt["meta"]["salvageGained"] == {"木材": 300, "塑料": 50, "碎布": 50}
-    assert stage3_evt["meta"]["fishingGained"] == {"鱼": 300}
+    steps = ctx.get_module_output("_test_scheduler_steps") or []
+    task_events = [st.emitted_event for st in steps if st.emitted_event is not None]
+    assert len(task_events) == 2
+    by_scene_ev = {ev["meta"]["scene"]: ev for ev in task_events}
+    assert by_scene_ev["拾荒"]["module"] == "资源"
+    assert by_scene_ev["拾荒"]["meta"]["salvageGained"] == {"木材": 300, "塑料": 50, "碎布": 50}
+    assert by_scene_ev["钓鱼"]["module"] == "资源"
+    assert by_scene_ev["钓鱼"]["meta"]["fishingGained"] == {"鱼": 300}
+    assert by_scene_ev["钓鱼"]["meta"]["scenesEntered"] == ["拾荒", "钓鱼"]
+    assert by_scene_ev["钓鱼"]["meta"]["gained"] == {"木材": 300, "塑料": 50, "碎布": 50, "鱼": 300}
     _assert_no_forbidden_or_out_of_scope_clicks(bundle, tpl_store)
 
     # --- B. 单模块单独装配 + 局部降级告警与跳过原因展示 ---

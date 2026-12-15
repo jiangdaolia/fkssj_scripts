@@ -14,7 +14,6 @@ def test_task_descriptor_and_module_registry_index_and_fast_fail_validation() ->
         ModuleDescriptor,
         ModuleRegistry,
         PriorityTier,
-        StageSlot,
         TaskDescriptor,
         TaskRole,
     )
@@ -23,7 +22,6 @@ def test_task_descriptor_and_module_registry_index_and_fast_fail_validation() ->
         descriptor = ModuleDescriptor(
             module_id="island.cargo",
             target_card="贸易港口",
-            stage_slots=(StageSlot.FULFILLMENT, StageSlot.BACKTRACK),
             demand_source="trade",
             establishes_reservation=True,
         )
@@ -51,7 +49,6 @@ def test_task_descriptor_and_module_registry_index_and_fast_fail_validation() ->
         descriptor = ModuleDescriptor(
             module_id="island.farm",
             target_card="农田",
-            stage_slots=(StageSlot.OBSERVATION, StageSlot.PRODUCTION),
         )
 
         def task_descriptors(self) -> tuple[TaskDescriptor, ...]:
@@ -107,12 +104,12 @@ def test_task_descriptor_and_module_registry_index_and_fast_fail_validation() ->
     assert berth_2 is not None and berth_2.group_display_name == "贸易订单"
     assert reg.module_for_task("island.farm:replant") is reg.get("island.farm")
 
-    # 2. CapabilityModuleId 动态推导与旧 7 阶段查询零破坏共存
+    # 2. CapabilityModuleId 动态推导与扁平任务索引一致性
     caps = reg.derive_capabilities()
     assert set(caps.keys()) == set(ALL_CAPABILITY_MODULE_IDS)
     assert caps["island.cargo"] == "connected"
     assert caps["island.farm"] == "connected"
-    assert len(reg.modules_for_stage(StageSlot.FULFILLMENT)) == 1
+    assert len(reg.tasks_for_demand_source("trade")) == 3
     assert reg.demand_source_to_module_id()["trade"] == "island.cargo"
 
     # 3. 非法 TaskDescriptor 元数据快速失败

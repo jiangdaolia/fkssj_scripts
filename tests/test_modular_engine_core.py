@@ -1,4 +1,4 @@
-"""真实执行引擎模块化内核、动态经济投影、阶段编排器与复合卡片合成器端到端测试（Ticket #48）。"""
+"""真实执行引擎模块化内核、动态经济投影、扁平任务调度器与复合卡片合成器端到端测试（ADR-0009 / ADR-0012）。"""
 
 from __future__ import annotations
 
@@ -45,7 +45,6 @@ def test_recipe_dag_pure_core_and_dynamic_demand_source_projection_zero_ghost_re
     cfg["island"]["farm"]["plantMode"] = "demand"
     cfg["island"]["farm"]["demandPriority"] = list(cfg["island"]["factory"]["demandPriority"])
 
-    # 用户把 trade、museum、guild、guildShip、resident 的网页开关全部打开
     cfg["island"]["cargo"] = True
     cfg["island"]["museum"]["enabled"] = True
     cfg["guild"]["enabled"] = True
@@ -71,10 +70,7 @@ def test_recipe_dag_pure_core_and_dynamic_demand_source_projection_zero_ghost_re
         native_stock_cap=50,
     )
 
-    # 只读不变量：原始配置完全不被篡改
     assert cfg == before_snapshot
-
-    # 动态裁剪：即使网页开启了 trade / guild / guildShip，因未在当前注册表中注册消费模块，一律按 unimplemented 剔除
     assert projection.factory.active_demand_priority == ("museum", "resident", "factory")
     assert projection.farm.active_demand_priority == ("museum", "resident", "factory")
     dropped = dict(projection.dropped_demand_sources)
@@ -82,11 +78,6 @@ def test_recipe_dag_pure_core_and_dynamic_demand_source_projection_zero_ghost_re
     assert dropped["guild"] == "unimplemented"
     assert dropped["guildShip"] == "unimplemented"
 
-    # 3. 动态高优预留与零幽灵预留：
-    #    - 未注册的 trade / guild 即使传入高额需求，绝不产生任何幽灵库存预留；
-    #    - 新注册的消费模块 museum 自动建立高优库存预留（锁定 3 匹布匹中的 2 匹 + 1 瓶海藻酒），
-    #      低优 resident 仅能消费剩余 1 匹自由库存布匹；
-    #    - museum 缺口的 1 瓶海藻酒（需 2 - 预留 1，无在产）沿四层 DAG 准确向下拆解。
     gap_plan = compute_topological_net_gaps(
         projection,
         demands_by_source={
@@ -130,13 +121,11 @@ def test_module_registry_capabilities_and_card_assembler_composite_cards(tmp_pat
         CycleContext,
         ModuleDescriptor,
         ModuleRegistry,
-        StageSlot,
     )
     from backend.engine.protocol import EngineSink
     from backend.engine.scheduling_projector import project_scheduling_config
     from backend.store.database import StateStore
 
-    # 1. 九大玩法域目录包均可无冲突独立导入，供下游 #49/#50/#51 并行落位模块文件
     for pkg_name in (
         "island",
         "hero",
@@ -156,7 +145,6 @@ def test_module_registry_capabilities_and_card_assembler_composite_cards(tmp_pat
             module_id="guild.order",
             domain="guild",
             target_card="联盟",
-            stage_slots=(StageSlot.FULFILLMENT, StageSlot.BACKTRACK),
             demand_source="guild",
             priority=10,
         )
@@ -180,7 +168,6 @@ def test_module_registry_capabilities_and_card_assembler_composite_cards(tmp_pat
             module_id="island.pet.combat",
             domain="island",
             target_card="海兽",
-            stage_slots=(StageSlot.PERIPHERAL,),
             demand_source="petAdvance",
             priority=50,
         )
@@ -211,7 +198,6 @@ def test_module_registry_capabilities_and_card_assembler_composite_cards(tmp_pat
             module_id="island.pet.breed",
             domain="island",
             target_card="海兽",
-            stage_slots=(StageSlot.PERIPHERAL,),
             demand_source="petFeed",
             priority=20,
         )
@@ -238,14 +224,11 @@ def test_module_registry_capabilities_and_card_assembler_composite_cards(tmp_pat
             )
 
     class FakeFloaterSubModule(BaseGameplayModule):
-        """共享父能力 ID island.gather 的独立收尾子任务：不污染 56 项规范能力键集合。"""
-
         descriptor = ModuleDescriptor(
             module_id="island.floater",
             capability_id="island.gather",
             domain="island",
             target_card="资源",
-            stage_slots=(StageSlot.PERIPHERAL,),
             priority=10,
         )
 
@@ -262,13 +245,12 @@ def test_module_registry_capabilities_and_card_assembler_composite_cards(tmp_pat
                     },
                     "layout": {
                         "schemaVersion": 2,
-                        "metrics": [{"legacy": True}],  # 废弃字段，必须被合成器剔除
+                        "metrics": [{"legacy": True}],
                         "headerStats": [{"label": "漂浮物", "value": "已打捞 2 个"}],
                     },
                 },
             )
 
-    # 故意先注册 pet.combat、暂不注册 pet.breed，验证海兽卡片为 partial，且重复注册同 module_id 报错
     registry = ModuleRegistry([FakeGuildOrderModule(), FakePetCombatModule(), FakeFloaterSubModule()])
     with pytest.raises(ValueError, match="guild.order"):
         registry.register(FakeGuildOrderModule())
@@ -308,7 +290,7 @@ def test_module_registry_capabilities_and_card_assembler_composite_cards(tmp_pat
     proj = project_scheduling_config(cfg, module_registry=registry)
     assert "guild" in proj.factory.active_demand_priority
     assert "petAdvance" in proj.factory.active_demand_priority
-    assert "petFeed" not in proj.factory.active_demand_priority  # pet.breed 尚未注册
+    assert "petFeed" not in proj.factory.active_demand_priority
 
     ctx = CycleContext.for_snapshot(
         account_id=int(acc["id"]),
@@ -325,7 +307,6 @@ def test_module_registry_capabilities_and_card_assembler_composite_cards(tmp_pat
     assembler = CardAssembler(registry, engine_type="wechat_vision")
     cards_partial = assembler.assemble_cards(ctx)
 
-    # 严格仅输出 connected / partial 卡片，严禁任何 unimplemented 卡片键，且自动剥离废弃 layout.metrics
     assert set(cards_partial.keys()) == {"联盟", "海兽", "资源"}
     assert "世界" not in cards_partial
     assert "工厂" not in cards_partial
@@ -333,9 +314,6 @@ def test_module_registry_capabilities_and_card_assembler_composite_cards(tmp_pat
     assert [s["id"] for s in cards_partial["联盟"]["layout"]["overview"]["sections"]] == ["guild_order"]
     assert [s["id"] for s in cards_partial["海兽"]["layout"]["overview"]["sections"]] == ["pet_combat"]
 
-    # 动态追加注册 FakePetBreedModule（注意注册顺序在 pet.combat 之后！）
-    # 验证：1) 海兽卡片能力自动从 partial 升格为 connected；
-    #       2) CardAssembler 按规范复合顺序确定性拼接 sections：pet_breed 在前，pet_combat 在后！
     registry.register(FakePetBreedModule())
     caps_full_pet = registry.derive_capabilities()
     card_caps_full_pet = resolve_account_card_capabilities("wechat_vision", caps_full_pet)
@@ -352,10 +330,10 @@ def test_module_registry_capabilities_and_card_assembler_composite_cards(tmp_pat
     assert [t["id"] for t in pet_card["layout"]["tables"]] == ["pet_breed_table", "pet_combat_table"]
 
 
-async def test_cycle_orchestrator_priority_skip_reason_recoverable_degradation_and_fatal_passthrough(
+async def test_task_scheduler_priority_eligibility_recoverable_degradation_and_fatal_passthrough(
     tmp_path,
 ) -> None:
-    """Slice 3: CycleOrchestrator 驱动经济槽位与外围 priority + should_run 门控、单模块可恢复异常局部降级挂 alert、全局中断与致命异常穿透。"""
+    """Slice 3: TaskScheduler 驱动 bootstrap/消费优先级/资格门控、子任务粒可恢复异常降级挂 alert、全局中断与致命异常穿透。"""
     import cv2
     import numpy as np
     import pytest
@@ -365,11 +343,17 @@ async def test_cycle_orchestrator_priority_skip_reason_recoverable_degradation_a
         CardAssembler,
         CardContribution,
         CycleContext,
-        CycleOrchestrator,
+        FinishScope,
         ModuleDescriptor,
         ModuleRegistry,
-        StageModuleOutcome,
-        StageSlot,
+        PriorityTier,
+        SharedResourceLedger,
+        TaskDescriptor,
+        TaskEligibility,
+        TaskEventContribution,
+        TaskExecutionOutcome,
+        TaskRole,
+        TaskScheduler,
     )
     from backend.engine.protocol import EngineSink
     from backend.engine.safety_runtime import (
@@ -402,17 +386,16 @@ async def test_cycle_orchestrator_priority_skip_reason_recoverable_degradation_a
     cfg["island"]["factory"]["enabled"] = True
     cfg["island"]["factory"]["produce"] = True
     cfg["island"]["factory"]["demandProduce"] = True
-    # 用户将 museum 排在 resident 前面
     cfg["island"]["factory"]["demandPriority"] = ["museum", "resident", "factory"]
     cfg["island"]["museum"]["enabled"] = True
     cfg["island"]["resident"]["enabled"] = True
 
     acc = store.create_account(
-        nickname="编排器测试号",
+        nickname="扁平调度测试号",
         channel="wechat",
         server_name="1区",
         server_no="1",
-        account_code="orch-1",
+        account_code="sched-1",
         sort_order=1,
         engine_binding={"engineType": "wechat_vision", "windowTitle": "疯狂水世界"},
         default_desired_config=cfg,
@@ -420,78 +403,134 @@ async def test_cycle_orchestrator_priority_skip_reason_recoverable_degradation_a
     )
     account_id = int(acc["id"])
     store.begin_account_start(account_id)
-    await sink.activate_epoch(account_id, "ep-orch-1")
+    await sink.activate_epoch(account_id, "ep-sched-1")
 
     execution_trace: list[str] = []
-    checkpoint_trace: list[str] = []
 
     class FakeStockSeedModule(BaseGameplayModule):
         descriptor = ModuleDescriptor(
             module_id="island.factory",
             target_card="工厂",
-            stage_slots=(StageSlot.OBSERVATION,),
             priority=10,
         )
+        tasks = (
+            TaskDescriptor(
+                task_id="island.factory:collect",
+                display_name="工厂收货",
+                role=TaskRole.BOOTSTRAP,
+                default_order=10,
+                finish_scope=FinishScope.CYCLE,
+            ),
+        )
 
-        async def execute_stage(
-            self, stage: StageSlot, ctx: CycleContext
-        ) -> StageModuleOutcome | None:
-            execution_trace.append(f"{stage.value}:island.factory")
+        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
+            execution_trace.append(task_id)
             ctx.stock["布匹"] = 3
-            return StageModuleOutcome(
-                event={"module": "工厂", "title": "一趟收货完成", "desc": "盘点布匹×3"}
+            if ctx.ledger is not None:
+                ctx.ledger.set_inventory_snapshot(stock={"布匹": 3})
+            return TaskExecutionOutcome.completed(
+                finish_scope=FinishScope.CYCLE,
+                made_progress=True,
+                event=TaskEventContribution(
+                    module="工厂", title="一趟收货完成", desc="盘点布匹×3"
+                ),
             )
 
     class FakeResidentModule(BaseGameplayModule):
         descriptor = ModuleDescriptor(
             module_id="island.resident",
             target_card="居民需求",
-            stage_slots=(StageSlot.FULFILLMENT,),
             demand_source="resident",
             establishes_reservation=False,
-            priority=1,  # 即使静态 priority 更小，FULFILLMENT 槽位也严格按用户 effective_demand_priority 排在 museum 后！
+            priority=1,
+        )
+        tasks = (
+            TaskDescriptor(
+                task_id="island.resident:deliver",
+                display_name="居民订单",
+                role=TaskRole.CONSUMER,
+                default_tier=PriorityTier.P1,
+                default_order=20,
+                finish_scope=FinishScope.CYCLE,
+                requires_fresh_ledger=True,
+                demand_source="resident",
+                establishes_reservation=False,
+            ),
         )
 
-        async def execute_stage(
-            self, stage: StageSlot, ctx: CycleContext
-        ) -> StageModuleOutcome | None:
-            execution_trace.append(f"{stage.value}:island.resident")
-            ctx.submit_gross_demands("resident", {"布匹": 3})
-            return None
+        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
+            from backend.engine.modules.island._fulfillment_helpers import (
+                available_stock_for_task,
+                consume_task_stock,
+            )
+
+            execution_trace.append(task_id)
+            assert ctx.ledger is not None
+            avail = available_stock_for_task(ctx, task_id, "resident", "布匹")
+            used = min(3, avail)
+            if used > 0:
+                consume_task_stock(ctx, task_id, "resident", "布匹", used)
+            if used < 3:
+                ctx.ledger.set_task_demands(task_id, {"布匹": 3 - used})
+                ctx.ledger.recompute()
+                return TaskExecutionOutcome.waiting_resource(wait_summary=f"缺布匹×{3 - used}")
+            return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
 
     class FakeMuseumModule(BaseGameplayModule):
         descriptor = ModuleDescriptor(
             module_id="island.museum",
             target_card="博物馆探宝",
-            stage_slots=(StageSlot.FULFILLMENT,),
             demand_source="museum",
             establishes_reservation=True,
             priority=99,
         )
+        tasks = (
+            TaskDescriptor(
+                task_id="island.museum:exhibit",
+                display_name="博物馆展品",
+                role=TaskRole.CONSUMER,
+                default_tier=PriorityTier.P1,
+                default_order=10,
+                finish_scope=FinishScope.CYCLE,
+                requires_fresh_ledger=True,
+                demand_source="museum",
+                establishes_reservation=True,
+            ),
+        )
 
-        async def execute_stage(
-            self, stage: StageSlot, ctx: CycleContext
-        ) -> StageModuleOutcome | None:
-            execution_trace.append(f"{stage.value}:island.museum")
-            ctx.submit_gross_demands("museum", {"布匹": 2, "海藻酒": 1})
-            return None
+        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
+            execution_trace.append(task_id)
+            assert ctx.ledger is not None
+            ctx.ledger.set_task_demands(task_id, {"布匹": 2, "海藻酒": 1})
+            ctx.ledger.recompute()
+            return TaskExecutionOutcome.waiting_resource(wait_summary="缺海藻酒×1")
 
-    class FakeSkippedPeripheralModule(BaseGameplayModule):
+    class FakeSkippedStandaloneModule(BaseGameplayModule):
         descriptor = ModuleDescriptor(
             module_id="battle.arena",
             target_card="竞技场",
-            stage_slots=(StageSlot.PERIPHERAL,),
             priority=10,
         )
+        tasks = (
+            TaskDescriptor(
+                task_id="battle.arena:challenge",
+                display_name="竞技场挑战",
+                role=TaskRole.STANDALONE,
+                default_tier=PriorityTier.P3,
+                default_order=10,
+                finish_scope=FinishScope.DAILY,
+            ),
+        )
 
-        def should_run(self, ctx: CycleContext) -> tuple[bool, str]:
-            _ = ctx
-            return False, "今日免费挑战次数已耗尽"
+        def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
+            _ = task_id
+            ctx.record_module_skipped("battle.arena", "今日免费挑战次数已耗尽")
+            return TaskEligibility.finished_daily("今日免费挑战次数已耗尽")
 
-        async def run(self, ctx: CycleContext) -> StageModuleOutcome | None:
+        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
             _ = ctx
-            execution_trace.append("stage6:battle.arena:SHOULD_NOT_RUN")
-            return None
+            execution_trace.append(f"{task_id}:SHOULD_NOT_RUN")
+            return TaskExecutionOutcome.completed(finish_scope=FinishScope.DAILY)
 
         def build_card(self, ctx: CycleContext) -> CardContribution:
             return CardContribution(
@@ -505,17 +544,26 @@ async def test_cycle_orchestrator_priority_skip_reason_recoverable_degradation_a
                 },
             )
 
-    class FakeFlakyPeripheralModule(BaseGameplayModule):
+    class FakeFlakyStandaloneModule(BaseGameplayModule):
         descriptor = ModuleDescriptor(
             module_id="activity.seaKing",
             target_card="海商王",
-            stage_slots=(StageSlot.PERIPHERAL,),
             priority=20,
         )
+        tasks = (
+            TaskDescriptor(
+                task_id="activity.seaKing:trade",
+                display_name="海商王贸易",
+                role=TaskRole.STANDALONE,
+                default_tier=PriorityTier.P3,
+                default_order=20,
+                finish_scope=FinishScope.CYCLE,
+            ),
+        )
 
-        async def run(self, ctx: CycleContext) -> StageModuleOutcome | None:
+        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
             _ = ctx
-            execution_trace.append("stage6:activity.seaKing:attempt")
+            execution_trace.append(f"{task_id}:attempt")
             raise RuntimeError("行情面板局部 OCR 识别为空")
 
         def build_card(self, ctx: CycleContext) -> CardContribution:
@@ -524,19 +572,32 @@ async def test_cycle_orchestrator_priority_skip_reason_recoverable_degradation_a
                 header_stats=[{"label": "航次", "value": "--"}],
             )
 
-    class FakeHealthyLatePeripheralModule(BaseGameplayModule):
+    class FakeHealthyLateStandaloneModule(BaseGameplayModule):
         descriptor = ModuleDescriptor(
             module_id="welfare.daily",
             target_card="福利",
-            stage_slots=(StageSlot.PERIPHERAL,),
             priority=30,
         )
+        tasks = (
+            TaskDescriptor(
+                task_id="welfare.daily:idle_chest",
+                display_name="挂机宝箱",
+                role=TaskRole.STANDALONE,
+                default_tier=PriorityTier.P3,
+                default_order=30,
+                finish_scope=FinishScope.CYCLE,
+            ),
+        )
 
-        async def run(self, ctx: CycleContext) -> StageModuleOutcome | None:
+        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
             _ = ctx
-            execution_trace.append("stage6:welfare.daily:done")
-            return StageModuleOutcome(
-                event={"module": "福利", "title": "挂机宝箱已领", "desc": "入账 1 项"}
+            execution_trace.append(f"{task_id}:done")
+            return TaskExecutionOutcome.completed(
+                finish_scope=FinishScope.CYCLE,
+                made_progress=True,
+                event=TaskEventContribution(
+                    module="福利", title="挂机宝箱已领", desc="入账 1 项"
+                ),
             )
 
         def build_card(self, ctx: CycleContext) -> CardContribution:
@@ -553,11 +614,11 @@ async def test_cycle_orchestrator_priority_skip_reason_recoverable_degradation_a
 
     registry = ModuleRegistry(
         [
-            FakeHealthyLatePeripheralModule(),
+            FakeHealthyLateStandaloneModule(),
             FakeResidentModule(),
-            FakeFlakyPeripheralModule(),
+            FakeFlakyStandaloneModule(),
             FakeMuseumModule(),
-            FakeSkippedPeripheralModule(),
+            FakeSkippedStandaloneModule(),
             FakeStockSeedModule(),
         ]
     )
@@ -573,72 +634,82 @@ async def test_cycle_orchestrator_priority_skip_reason_recoverable_degradation_a
     safety = SafetyRuntime(
         ports=bundle.ports,
         account_id=account_id,
-        epoch="ep-orch-1",
+        epoch="ep-sched-1",
         sink=sink,
     )
-    orchestrator = CycleOrchestrator(
+    ledger = SharedResourceLedger(
         registry=registry,
+        projection=projection,
+        desired_config=cfg,
+        degradation=safety.degradation,
+    )
+    scheduler = TaskScheduler(registry=registry, ledger=ledger)
+    ctx_run = CycleContext.for_snapshot(
+        account_id=account_id,
+        epoch="ep-sched-1",
+        desired_config=cfg,
+        projection=projection,
+        sink=sink,
         ports=bundle.ports,
         safety=safety,
-        sink=sink,
-        account_id=account_id,
-        projection=projection,
+        degradation=safety.degradation,
+        registered_module_ids=registry.module_ids,
     )
+    ctx_run.ledger = ledger
 
-    outcome = await orchestrator.run_guarded_cycle(
-        desired_config=cfg,
-        on_stage1_completed=lambda _ctx: checkpoint_trace.append("cp2_stage1"),
-        on_stage5_completed=lambda _ctx: checkpoint_trace.append("cp3_stage5"),
-    )
+    async def _round_fn(_attempt: int) -> CycleContext:
+        await scheduler.hydrate(ctx_run)
+        await scheduler.drain_until_quiescent(ctx_run)
+        return ctx_run
 
+    outcome = await safety.run_guarded_cycle(_round_fn, desired_config=cfg)
     assert outcome.status == "completed"
     ctx_done: CycleContext = outcome.result
-    assert checkpoint_trace == ["cp2_stage1", "cp3_stage5"]
 
-    # 验证执行顺序：
-    # 1) stage1 先跑 island.factory；
-    # 2) stage2 严格按用户 effective_demand_priority 先 museum 后 resident；
-    # 3) stage6 跳过 battle.arena，activity.seaKing 抛可恢复异常后不中断，继续执行 priority=30 的 welfare.daily！
     assert execution_trace == [
-        "stage1:island.factory",
-        "stage2:island.museum",
-        "stage2:island.resident",
-        "stage6:activity.seaKing:attempt",
-        "stage6:welfare.daily:done",
+        "island.factory:collect",
+        "island.museum:exhibit",
+        "island.resident:deliver",
+        "activity.seaKing:trade:attempt",
+        "welfare.daily:idle_chest:done",
     ]
-    assert ctx_done.reservations_by_source["museum"] == {"布匹": 2}
+    assert ledger.gap_plan is not None
+    assert ledger.gap_plan.reservations_by_source["island.museum:exhibit"] == {"布匹": 2}
     assert ctx_done.consumed_inventory_by_source["resident"] == {"布匹": 1}
-    assert ctx_done.gap_plan is not None
-    assert ctx_done.gap_plan.factory_net_gaps["海藻酒"] == 1
+    assert ledger.gap_plan.factory_net_gaps["海藻酒"] == 1
 
-    # 验证单模块局部降级按 module_id 隔离，未触发全局安全熔断
-    assert safety.degradation.is_module_degraded("activity.seaKing") is True
-    assert safety.degradation.is_module_degraded("welfare.daily") is False
+    assert safety.degradation.is_task_degraded("activity.seaKing:trade") is True
+    assert safety.degradation.is_task_degraded("welfare.daily:idle_chest") is False
 
     assembler = CardAssembler(registry, engine_type="wechat_vision")
     cards = assembler.assemble_cards(ctx_done)
-
-    # 跳过原因自动投影到卡片 latest
     assert "今日免费挑战次数已耗尽" in cards["竞技场"]["latest"]["title"] or (
         "今日免费挑战次数已耗尽" in cards["竞技场"]["latest"]["desc"]
     )
-    # 降级模块自动挂载 layout.alert，健康模块无 alert
     assert cards["海商王"]["layout"]["alert"]["type"] == "warning"
-    assert "activity.seaKing" in cards["海商王"]["layout"]["alert"]["message"]
     assert "行情面板局部 OCR 识别为空" in cards["海商王"]["layout"]["alert"]["message"]
     assert "alert" not in cards["福利"]["layout"]
 
-    # 验证致命异常与黑名单异常严禁被编排器吞没（必须穿透）
+    # 致命异常与黑名单异常严禁被调度器吞没（必须穿透）
     class FakeForbiddenClickModule(BaseGameplayModule):
         descriptor = ModuleDescriptor(
             module_id="battle.trial",
             target_card="试炼副本",
-            stage_slots=(StageSlot.PERIPHERAL,),
             priority=5,
         )
+        tasks = (
+            TaskDescriptor(
+                task_id="battle.trial:sweep",
+                display_name="试炼副本",
+                role=TaskRole.STANDALONE,
+                default_tier=PriorityTier.P3,
+                default_order=10,
+                finish_scope=FinishScope.DAILY,
+            ),
+        )
 
-        async def run(self, ctx: CycleContext) -> StageModuleOutcome | None:
-            _ = ctx
+        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
+            _ = (task_id, ctx)
             raise ForbiddenClickError(
                 zone_name="trial_sweep_diamond_btn",
                 x=700.0,
@@ -647,48 +718,83 @@ async def test_cycle_orchestrator_priority_skip_reason_recoverable_degradation_a
                 original_y=650.0,
             )
 
-    fatal_orch = CycleOrchestrator(
-        registry=ModuleRegistry([FakeForbiddenClickModule()]),
+    fatal_reg = ModuleRegistry([FakeForbiddenClickModule()])
+    fatal_ledger = SharedResourceLedger(
+        registry=fatal_reg, projection=projection, desired_config=cfg, degradation=safety.degradation
+    )
+    fatal_sched = TaskScheduler(registry=fatal_reg, ledger=fatal_ledger)
+    fatal_ctx = CycleContext.for_snapshot(
+        account_id=account_id,
+        epoch="ep-sched-1",
+        desired_config=cfg,
+        projection=projection,
+        sink=sink,
         ports=bundle.ports,
         safety=safety,
-        sink=sink,
-        account_id=account_id,
-        projection=projection,
+        degradation=safety.degradation,
     )
+    fatal_ctx.ledger = fatal_ledger
+
+    async def _fatal_round(_attempt: int) -> CycleContext:
+        await fatal_sched.hydrate(fatal_ctx)
+        await fatal_sched.drain_until_quiescent(fatal_ctx)
+        return fatal_ctx
+
     with pytest.raises(ForbiddenClickError):
-        await fatal_orch.run_guarded_cycle(desired_config=cfg)
+        await safety.run_guarded_cycle(_fatal_round, desired_config=cfg)
 
     class FakeCircuitBreakerModule(BaseGameplayModule):
         descriptor = ModuleDescriptor(
-            module_id="island.gather",
+            module_id="island.gather.salvage",
             target_card="资源",
-            stage_slots=(StageSlot.GATHER,),
             priority=10,
         )
+        tasks = (
+            TaskDescriptor(
+                task_id="island.gather.salvage:collect",
+                display_name="拾荒主动补采",
+                role=TaskRole.STANDALONE,
+                default_tier=PriorityTier.P3,
+                default_order=10,
+                finish_scope=FinishScope.CYCLE,
+            ),
+        )
 
-        async def execute_stage(
-            self, stage: StageSlot, ctx: CycleContext
-        ) -> StageModuleOutcome | None:
-            _ = (stage, ctx)
+        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
+            _ = (task_id, ctx)
             raise CircuitBreakerTrippedError(
                 CircuitBreakerReport(
                     fault_code=FaultCode.UNKNOWN_BLOCKING_MODAL,
-                    reason="阶段 3 返基地遭遇未知强遮挡弹窗",
-                    stage="stage3",
+                    reason="返基地遭遇未知强遮挡弹窗",
+                    stage="gather_return",
                     snapshot_path=None,
                     tripped_at_ms=bundle.ports.clock.now_ms(),
                 )
             )
 
-    cb_orch = CycleOrchestrator(
-        registry=ModuleRegistry([FakeCircuitBreakerModule()]),
+    cb_reg = ModuleRegistry([FakeCircuitBreakerModule()])
+    cb_ledger = SharedResourceLedger(
+        registry=cb_reg, projection=projection, desired_config=cfg, degradation=safety.degradation
+    )
+    cb_sched = TaskScheduler(registry=cb_reg, ledger=cb_ledger)
+    cb_ctx = CycleContext.for_snapshot(
+        account_id=account_id,
+        epoch="ep-sched-1",
+        desired_config=cfg,
+        projection=projection,
+        sink=sink,
         ports=bundle.ports,
         safety=safety,
-        sink=sink,
-        account_id=account_id,
-        projection=projection,
+        degradation=safety.degradation,
     )
-    cb_outcome = await cb_orch.run_guarded_cycle(desired_config=cfg)
+    cb_ctx.ledger = cb_ledger
+
+    async def _cb_round(_attempt: int) -> CycleContext:
+        await cb_sched.hydrate(cb_ctx)
+        await cb_sched.drain_until_quiescent(cb_ctx)
+        return cb_ctx
+
+    cb_outcome = await safety.run_guarded_cycle(_cb_round, desired_config=cfg)
     assert cb_outcome.status == "circuit_breaker"
     assert cb_outcome.breaker is not None
     assert "未知强遮挡" in cb_outcome.breaker.reason
@@ -697,7 +803,7 @@ async def test_cycle_orchestrator_priority_skip_reason_recoverable_degradation_a
 async def test_real_execution_engine_e2e_custom_module_registry_http_lifecycle_and_cascade_cleanup(
     tmp_path,
 ) -> None:
-    """Slice 4: RealExecutionEngine + FastAPI + StateStore 最高接缝端到端验证自定义消费模块、复合卡片切换、跳过原因 latest 投影、单模块降级隔离与跨轮台账/冷却级联清理。"""
+    """Slice 4: RealExecutionEngine + FastAPI + StateStore 端到端验证自定义消费模块、复合卡片切换、子任务冷却/降级隔离与跨轮台账/冷却级联清理。"""
     from datetime import datetime
     from zoneinfo import ZoneInfo
 
@@ -710,10 +816,15 @@ async def test_real_execution_engine_e2e_custom_module_registry_http_lifecycle_a
         BaseGameplayModule,
         CardContribution,
         CycleContext,
+        FinishScope,
         ModuleDescriptor,
         ModuleRegistry,
-        StageModuleOutcome,
-        StageSlot,
+        PriorityTier,
+        TaskDescriptor,
+        TaskEligibility,
+        TaskEventContribution,
+        TaskExecutionOutcome,
+        TaskRole,
     )
     from backend.engine.pipeline_types import TopBarObservation
     from backend.engine.protocol import EngineSink
@@ -750,27 +861,35 @@ async def test_real_execution_engine_e2e_custom_module_registry_http_lifecycle_a
         descriptor = ModuleDescriptor(
             module_id="island.basic",
             target_card="登录与连接",
-            stage_slots=(StageSlot.CALIBRATION,),
             priority=10,
         )
+        tasks = (
+            TaskDescriptor(
+                task_id="island.basic:calibration",
+                display_name="顶栏与减时校准",
+                role=TaskRole.BOOTSTRAP,
+                default_order=10,
+                finish_scope=FinishScope.CYCLE,
+            ),
+        )
 
-        async def execute_stage(
-            self, stage: StageSlot, ctx: CycleContext
-        ) -> StageModuleOutcome | None:
-            round_events_log.append(f"{stage.value}:island.basic")
+        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
+            round_events_log.append(task_id)
             ctx.top_bar = TopBarObservation(
                 level=35,
                 power_text="320万",
                 gold_text="800万",
                 diamond_text="1200",
             )
-            return StageModuleOutcome(
-                event={
-                    "module": "登录与连接",
-                    "status": "info",
-                    "title": "顶栏属性观测完成",
-                    "desc": "Lv.35 · 战力 320万",
-                }
+            return TaskExecutionOutcome.completed(
+                finish_scope=FinishScope.CYCLE,
+                made_progress=True,
+                event=TaskEventContribution(
+                    module="登录与连接",
+                    status="info",
+                    title="顶栏属性观测完成",
+                    desc="Lv.35 · 战力 320万",
+                ),
             )
 
         def build_card(self, ctx: CycleContext) -> CardContribution:
@@ -792,27 +911,37 @@ async def test_real_execution_engine_e2e_custom_module_registry_http_lifecycle_a
         descriptor = ModuleDescriptor(
             module_id="island.factory",
             target_card="工厂",
-            stage_slots=(StageSlot.OBSERVATION,),
             priority=10,
         )
+        tasks = (
+            TaskDescriptor(
+                task_id="island.factory:collect",
+                display_name="工厂收货",
+                role=TaskRole.BOOTSTRAP,
+                default_order=20,
+                finish_scope=FinishScope.CYCLE,
+            ),
+        )
 
-        async def execute_stage(
-            self, stage: StageSlot, ctx: CycleContext
-        ) -> StageModuleOutcome | None:
-            round_events_log.append(f"{stage.value}:island.factory")
+        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
+            round_events_log.append(task_id)
             ctx.stock["布匹"] = 4
             ctx.stock["海藻酒"] = 1
-            return StageModuleOutcome(
-                busy_work=True,
-                event={
-                    "module": "工厂",
-                    "status": "success",
-                    "title": "一趟库存建账完成",
-                    "desc": "布匹×4 · 海藻酒×1",
-                },
+            if ctx.ledger is not None:
+                ctx.ledger.set_inventory_snapshot(stock={"布匹": 4, "海藻酒": 1})
+            return TaskExecutionOutcome.completed(
+                finish_scope=FinishScope.CYCLE,
+                made_progress=True,
+                event=TaskEventContribution(
+                    module="工厂",
+                    status="success",
+                    title="一趟库存建账完成",
+                    desc="布匹×4 · 海藻酒×1",
+                ),
             )
 
         def build_card(self, ctx: CycleContext) -> CardContribution:
+            gap_plan = ctx.ledger.gap_plan if ctx.ledger is not None else ctx.gap_plan
             return CardContribution(
                 card_name="工厂",
                 header_stats=[
@@ -825,7 +954,7 @@ async def test_real_execution_engine_e2e_custom_module_registry_http_lifecycle_a
                     "ts": ctx.now_ms(),
                     "status": "info",
                     "title": "工厂库存已同步",
-                    "desc": f"海藻酒净缺口={ctx.gap_plan.factory_net_gaps.get('海藻酒', 0) if ctx.gap_plan else 0}",
+                    "desc": f"海藻酒净缺口={gap_plan.factory_net_gaps.get('海藻酒', 0) if gap_plan else 0}",
                 },
             )
 
@@ -833,29 +962,47 @@ async def test_real_execution_engine_e2e_custom_module_registry_http_lifecycle_a
         descriptor = ModuleDescriptor(
             module_id="island.museum",
             target_card="博物馆探宝",
-            stage_slots=(StageSlot.FULFILLMENT,),
             demand_source="museum",
             establishes_reservation=True,
             priority=20,
         )
+        tasks = (
+            TaskDescriptor(
+                task_id="island.museum:exhibit",
+                display_name="博物馆展品",
+                role=TaskRole.CONSUMER,
+                default_tier=PriorityTier.P1,
+                default_order=10,
+                finish_scope=FinishScope.CYCLE,
+                requires_fresh_ledger=True,
+                demand_source="museum",
+                establishes_reservation=True,
+            ),
+        )
 
-        async def execute_stage(
-            self, stage: StageSlot, ctx: CycleContext
-        ) -> StageModuleOutcome | None:
-            round_events_log.append(f"{stage.value}:island.museum")
+        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
+            round_events_log.append(task_id)
             assert ctx.get_config_slice("island", "museum", "enabled") is True
-            ctx.submit_gross_demands("museum", {"布匹": 3, "海藻酒": 2})
-            return StageModuleOutcome(
-                event={
-                    "module": "博物馆探宝",
-                    "status": "success",
-                    "title": "博物馆展品需求预留完成",
-                    "desc": "锁定布匹×3、海藻酒×1",
-                }
+            assert ctx.ledger is not None
+            ctx.ledger.set_task_demands(task_id, {"布匹": 3, "海藻酒": 2})
+            ctx.ledger.recompute()
+            return TaskExecutionOutcome.waiting_resource(
+                wait_summary="锁定布匹×3、海藻酒×1",
+                made_progress=True,
+                event=TaskEventContribution(
+                    module="博物馆探宝",
+                    status="success",
+                    title="博物馆展品需求预留完成",
+                    desc="锁定布匹×3、海藻酒×1",
+                ),
             )
 
         def build_card(self, ctx: CycleContext) -> CardContribution:
-            reserved = ctx.reservations_by_source.get("museum", {})
+            reserved = (
+                ctx.ledger.gap_plan.reservations_by_source.get("island.museum:exhibit", {})
+                if (ctx.ledger is not None and ctx.ledger.gap_plan is not None)
+                else {}
+            )
             return CardContribution(
                 card_name="博物馆探宝",
                 header_stats=[{"label": "预留布匹", "value": str(reserved.get("布匹", 0))}],
@@ -871,18 +1018,41 @@ async def test_real_execution_engine_e2e_custom_module_registry_http_lifecycle_a
         descriptor = ModuleDescriptor(
             module_id="island.resident",
             target_card="居民需求",
-            stage_slots=(StageSlot.FULFILLMENT,),
             demand_source="resident",
             establishes_reservation=False,
             priority=10,
         )
+        tasks = (
+            TaskDescriptor(
+                task_id="island.resident:deliver",
+                display_name="居民订单",
+                role=TaskRole.CONSUMER,
+                default_tier=PriorityTier.P1,
+                default_order=20,
+                finish_scope=FinishScope.CYCLE,
+                requires_fresh_ledger=True,
+                demand_source="resident",
+                establishes_reservation=False,
+            ),
+        )
 
-        async def execute_stage(
-            self, stage: StageSlot, ctx: CycleContext
-        ) -> StageModuleOutcome | None:
-            round_events_log.append(f"{stage.value}:island.resident")
-            ctx.submit_gross_demands("resident", {"布匹": 3})
-            return None
+        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
+            from backend.engine.modules.island._fulfillment_helpers import (
+                available_stock_for_task,
+                consume_task_stock,
+            )
+
+            round_events_log.append(task_id)
+            assert ctx.ledger is not None
+            avail = available_stock_for_task(ctx, task_id, "resident", "布匹")
+            used = min(3, avail)
+            if used > 0:
+                consume_task_stock(ctx, task_id, "resident", "布匹", used)
+            if used < 3:
+                ctx.ledger.set_task_demands(task_id, {"布匹": 3 - used})
+                ctx.ledger.recompute()
+                return TaskExecutionOutcome.waiting_resource(wait_summary=f"缺布匹×{3 - used}")
+            return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
 
         def build_card(self, ctx: CycleContext) -> CardContribution:
             consumed = ctx.consumed_inventory_by_source.get("resident", {})
@@ -901,31 +1071,48 @@ async def test_real_execution_engine_e2e_custom_module_registry_http_lifecycle_a
         descriptor = ModuleDescriptor(
             module_id="battle.trial",
             target_card="试炼副本",
-            stage_slots=(StageSlot.PERIPHERAL,),
             priority=10,
         )
+        tasks = (
+            TaskDescriptor(
+                task_id="battle.trial:sweep",
+                display_name="试炼副本",
+                role=TaskRole.STANDALONE,
+                default_tier=PriorityTier.P3,
+                default_order=10,
+                finish_scope=FinishScope.CYCLE,
+            ),
+        )
 
-        def should_run(self, ctx: CycleContext) -> tuple[bool, str]:
+        def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
+            _ = task_id
             proxy = ctx.for_module("battle.trial")
             ready, due_at = proxy.is_cooldown_ready("nextDueAt")
             if not ready and due_at is not None:
                 sweeps = int(proxy.get_daily_state().get("sweepsToday", 0))
-                return False, f"5h 冷却未到期（今日已扫 {sweeps} 次）"
-            return True, ""
+                reason = f"5h 冷却未到期（今日已扫 {sweeps} 次）"
+                ctx.record_module_skipped("battle.trial", reason)
+                return TaskEligibility.waiting_schedule(int(due_at), reason=reason, persistent=True)
+            return TaskEligibility.runnable()
 
-        async def run(self, ctx: CycleContext) -> StageModuleOutcome | None:
-            round_events_log.append("stage6:battle.trial")
+        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
+            round_events_log.append(task_id)
             proxy = ctx.for_module("battle.trial")
             prev = int(proxy.get_daily_state().get("sweepsToday", 0))
             await proxy.update_daily_state({"sweepsToday": prev + 3})
-            await proxy.update_cooldowns({"nextDueAt": ctx.now_ms() + 5 * 3600 * 1000})
-            return StageModuleOutcome(
-                event={
-                    "module": "试炼副本",
-                    "status": "success",
-                    "title": "免费试炼扫荡完成",
-                    "desc": "免费扫荡 3 次",
-                }
+            next_due = ctx.now_ms() + 5 * 3600 * 1000
+            await proxy.update_cooldowns({"nextDueAt": next_due})
+            return TaskExecutionOutcome.waiting_schedule(
+                next_due,
+                persistent=True,
+                wait_summary="5h 冷却",
+                made_progress=True,
+                event=TaskEventContribution(
+                    module="试炼副本",
+                    status="success",
+                    title="免费试炼扫荡完成",
+                    desc="免费扫荡 3 次",
+                ),
             )
 
         def build_card(self, ctx: CycleContext) -> CardContribution:
@@ -945,14 +1132,23 @@ async def test_real_execution_engine_e2e_custom_module_registry_http_lifecycle_a
         descriptor = ModuleDescriptor(
             module_id="island.pet.breed",
             target_card="海兽",
-            stage_slots=(StageSlot.PERIPHERAL,),
             priority=15,
         )
+        tasks = (
+            TaskDescriptor(
+                task_id="island.pet.breed:hatch",
+                display_name="海兽培育",
+                role=TaskRole.STANDALONE,
+                default_tier=PriorityTier.P3,
+                default_order=15,
+                finish_scope=FinishScope.CYCLE,
+            ),
+        )
 
-        async def run(self, ctx: CycleContext) -> StageModuleOutcome | None:
+        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
             _ = ctx
-            round_events_log.append("stage6:island.pet.breed")
-            return None
+            round_events_log.append(task_id)
+            return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
 
         def build_card(self, ctx: CycleContext) -> CardContribution:
             return CardContribution(
@@ -966,13 +1162,22 @@ async def test_real_execution_engine_e2e_custom_module_registry_http_lifecycle_a
         descriptor = ModuleDescriptor(
             module_id="activity.general",
             target_card="活动",
-            stage_slots=(StageSlot.PERIPHERAL,),
             priority=25,
         )
+        tasks = (
+            TaskDescriptor(
+                task_id="activity.general:banner",
+                display_name="活动横幅",
+                role=TaskRole.STANDALONE,
+                default_tier=PriorityTier.P3,
+                default_order=25,
+                finish_scope=FinishScope.CYCLE,
+            ),
+        )
 
-        async def run(self, ctx: CycleContext) -> StageModuleOutcome | None:
+        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
             _ = ctx
-            round_events_log.append("stage6:activity.general")
+            round_events_log.append(task_id)
             raise ValueError("活动横幅局部 OCR 模糊")
 
         def build_card(self, ctx: CycleContext) -> CardContribution:
@@ -985,14 +1190,23 @@ async def test_real_execution_engine_e2e_custom_module_registry_http_lifecycle_a
         descriptor = ModuleDescriptor(
             module_id="island.pet.combat",
             target_card="海兽",
-            stage_slots=(StageSlot.PERIPHERAL,),
             priority=30,
         )
+        tasks = (
+            TaskDescriptor(
+                task_id="island.pet.combat:ready",
+                display_name="海兽战备",
+                role=TaskRole.STANDALONE,
+                default_tier=PriorityTier.P3,
+                default_order=30,
+                finish_scope=FinishScope.CYCLE,
+            ),
+        )
 
-        async def run(self, ctx: CycleContext) -> StageModuleOutcome | None:
+        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
             _ = ctx
-            round_events_log.append("stage6:island.pet.combat")
-            return None
+            round_events_log.append(task_id)
+            return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
 
         def build_card(self, ctx: CycleContext) -> CardContribution:
             return CardContribution(
@@ -1006,14 +1220,23 @@ async def test_real_execution_engine_e2e_custom_module_registry_http_lifecycle_a
         descriptor = ModuleDescriptor(
             module_id="welfare.daily",
             target_card="福利",
-            stage_slots=(StageSlot.PERIPHERAL,),
             priority=40,
         )
+        tasks = (
+            TaskDescriptor(
+                task_id="welfare.daily:idle_chest",
+                display_name="福利领奖",
+                role=TaskRole.STANDALONE,
+                default_tier=PriorityTier.P3,
+                default_order=40,
+                finish_scope=FinishScope.CYCLE,
+            ),
+        )
 
-        async def run(self, ctx: CycleContext) -> StageModuleOutcome | None:
-            round_events_log.append("stage6:welfare.daily")
+        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
+            round_events_log.append(task_id)
             await ctx.update_module_daily_state("welfare.daily", {"chestClaimed": 1})
-            return None
+            return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
 
         def build_card(self, ctx: CycleContext) -> CardContribution:
             cnt = int(ctx.get_module_daily_state("welfare.daily").get("chestClaimed", 0))
@@ -1032,7 +1255,6 @@ async def test_real_execution_engine_e2e_custom_module_registry_http_lifecycle_a
     store: StateStore = app.state.store
     sink: EngineSink = app.state.sink
 
-    # 初始仅注册海兽的 1 个子模块（pet.breed），验证 /capabilities 自动推导为 partial
     custom_registry = ModuleRegistry(
         [
             FakeBasicCalibrationModule(),
@@ -1051,8 +1273,8 @@ async def test_real_execution_engine_e2e_custom_module_registry_http_lifecycle_a
         platform_ports=bundle.ports,
         enable_background_loop=False,
         scheduler_config=RealSchedulerConfig(
-            busy_cooldown_min_s=240.0,
-            busy_cooldown_max_s=300.0,
+            quiescent_cooldown_min_s=240.0,
+            quiescent_cooldown_max_s=300.0,
             startup_delay_s=0.0,
         ),
     )
@@ -1079,7 +1301,6 @@ async def test_real_execution_engine_e2e_custom_module_registry_http_lifecycle_a
             ).json()["data"]
             aid = int(acc["id"])
 
-            # 1. 验证 HTTP /capabilities 自动由 ModuleRegistry 动态推导（海兽仅 1 子模块 -> partial；未注册 trade/guild -> unimplemented）
             caps_resp_1 = (await client.get(f"/api/game-accounts/{aid}/capabilities")).json()["data"]
             assert caps_resp_1["modules"]["island.museum"] == "connected"
             assert caps_resp_1["modules"]["island.cargo"] == "unimplemented"
@@ -1089,12 +1310,10 @@ async def test_real_execution_engine_e2e_custom_module_registry_http_lifecycle_a
             assert caps_resp_1["logCards"]["博物馆探宝"] == "connected"
             assert caps_resp_1["logCards"]["贸易港口"] == "unimplemented"
 
-            # 动态追加注册海兽第 2 个子模块（pet.combat），验证 /capabilities 自动切换为 connected
             real_engine.register_module(FakePetCombatModule())
             caps_resp_2 = (await client.get(f"/api/game-accounts/{aid}/capabilities")).json()["data"]
             assert caps_resp_2["logCards"]["海兽"] == "connected"
 
-            # 2. 更新角色期望配置：故意将未注册的 trade / guild 与已注册的 museum / resident 同时开启并排入优先级
             cfg = (await client.get(f"/api/game-accounts/{aid}/config")).json()["data"]["desiredConfig"]
             cfg["basic"]["hostingTime"] = "00:00-24:00"
             cfg["island"]["cargo"] = True
@@ -1118,7 +1337,6 @@ async def test_real_execution_engine_e2e_custom_module_registry_http_lifecycle_a
             )
             assert save_res.status_code == 200
 
-            # 3. 启动引擎（检查点 1）：验证排产投影仅保留 museum > resident > factory，且初始快照零 unimplemented 键
             start_res = await client.post(f"/api/game-accounts/{aid}/start", json={})
             assert start_res.status_code == 200
 
@@ -1135,49 +1353,43 @@ async def test_real_execution_engine_e2e_custom_module_registry_http_lifecycle_a
             assert "联盟" not in cp1_state["modules"]
             assert "世界" not in cp1_state["modules"]
 
-            # 4. 第 1 轮完整周期巡检（覆盖检查点 2、3、4）
             step1 = await real_engine.step_duty_cycle(aid)
             assert step1 == "cycled"
             assert round_events_log == [
-                "stage0:island.basic",
-                "stage1:island.factory",
-                "stage2:island.museum",
-                "stage2:island.resident",
-                "stage6:battle.trial",
-                "stage6:island.pet.breed",
-                "stage6:activity.general",
-                "stage6:island.pet.combat",
-                "stage6:welfare.daily",
+                "island.basic:calibration",
+                "island.factory:collect",
+                "island.museum:exhibit",
+                "island.resident:deliver",
+                "battle.trial:sweep",
+                "island.pet.breed:hatch",
+                "activity.general:banner",
+                "island.pet.combat:ready",
+                "welfare.daily:idle_chest",
             ]
 
             r1_state = (await client.get(f"/api/game-accounts/evt-state?id={aid}")).json()["data"]
             assert r1_state["runStatus"] == "cooling"
             assert r1_state["roleCard"]["level"] == 35
             assert r1_state["roleCard"]["powerText"] == "320万"
-            # museum 锁定 3 匹布匹，resident 仅消费剩余 1 匹自由布匹（未注册 trade/guild 零幽灵预留）
             assert r1_state["modules"]["博物馆探宝"]["layout"]["headerStats"][0]["value"] == "3"
             assert r1_state["modules"]["居民需求"]["layout"]["headerStats"][0]["value"] == "1"
-            # activity.general 抛可恢复异常仅局部降级并挂 alert，同轮后续 pet.combat 与 welfare.daily 正常完成且未熔断
             assert r1_state["modules"]["活动"]["layout"]["alert"]["type"] == "warning"
-            assert "activity.general" in r1_state["modules"]["活动"]["layout"]["alert"]["message"]
+            assert "活动横幅局部 OCR 模糊" in r1_state["modules"]["活动"]["layout"]["alert"]["message"]
             assert r1_state["modules"]["福利"]["layout"]["headerStats"][0]["value"] == "1 项"
 
-            # 验证 module_states_json 与 cooldowns_json 已持久化落库
             assert store.get_module_daily_state(aid, "battle.trial", now_ms=bundle.ports.clock.now_ms()) == {
                 "sweepsToday": 3
             }
             persisted_cd = store.get_module_cooldowns(aid, "battle.trial")
             assert persisted_cd["nextDueAt"] == bundle.ports.clock.now_ms() + 5 * 3600 * 1000
 
-            # 5. 推进虚拟时钟 10 分钟（跨过 4~5 分钟引擎轮间冷却，但仍在 battle.trial 5h 模块冷却内）执行第 2 轮巡检
             round_events_log.clear()
             bundle.clock.advance(600.0)
             step2 = await real_engine.step_duty_cycle(aid)
             assert step2 == "cycled"
-            # battle.trial 被 should_run 冷却门控跳过，activity.general 因当前会话已局部降级亦被跳过
-            assert "stage6:battle.trial" not in round_events_log
-            assert "stage6:activity.general" not in round_events_log
-            assert "stage6:welfare.daily" in round_events_log
+            assert "battle.trial:sweep" not in round_events_log
+            assert "activity.general:banner" not in round_events_log
+            assert "welfare.daily:idle_chest" in round_events_log
 
             r2_state = (await client.get(f"/api/game-accounts/evt-state?id={aid}")).json()["data"]
             trial_latest = r2_state["modules"]["试炼副本"]["latest"]
@@ -1186,7 +1398,6 @@ async def test_real_execution_engine_e2e_custom_module_registry_http_lifecycle_a
             )
             assert r2_state["modules"]["活动"]["layout"]["alert"]["type"] == "warning"
 
-            # 6. 停止并删除角色：验证 module_states_json 与 cooldowns_json 随角色外键级联清理零残留
             stop_res = await client.post(f"/api/game-accounts/{aid}/stop", json={})
             assert stop_res.status_code == 200
             del_res = await client.delete(f"/api/game-accounts/{aid}")
@@ -1205,10 +1416,10 @@ async def test_real_execution_engine_e2e_custom_module_registry_http_lifecycle_a
             assert rt_cnt == 0
 
 
-async def test_modular_engine_stage_event_aggregation_and_global_fatal_circuit_breaker_e2e(
+async def test_modular_engine_task_events_and_global_fatal_circuit_breaker_e2e(
     tmp_path,
 ) -> None:
-    """Slice 5: 验证同阶段多模块事件严格收敛为至多 1 条业务聚合事件，且全局致命故障穿透编排器触发原子安全熔断停机。"""
+    """Slice 5: 验证扁平调度单次实效任务独立发射至多 1 条任务事件，且全局致命故障穿透 TaskScheduler 触发原子安全熔断停机。"""
     import cv2
     import httpx
     import numpy as np
@@ -1218,10 +1429,14 @@ async def test_modular_engine_stage_event_aggregation_and_global_fatal_circuit_b
         BaseGameplayModule,
         CardContribution,
         CycleContext,
+        FinishScope,
         ModuleDescriptor,
         ModuleRegistry,
-        StageModuleOutcome,
-        StageSlot,
+        PriorityTier,
+        TaskDescriptor,
+        TaskEventContribution,
+        TaskExecutionOutcome,
+        TaskRole,
     )
     from backend.engine.real_engine import RealExecutionEngine, RealSchedulerConfig
     from backend.engine.safety_runtime import CircuitBreakerTrippedError
@@ -1251,29 +1466,41 @@ async def test_modular_engine_stage_event_aggregation_and_global_fatal_circuit_b
 
     trip_fatal = {"active": False}
 
-    class FakePeripheralA(BaseGameplayModule):
+    class FakeStandaloneA(BaseGameplayModule):
         descriptor = ModuleDescriptor(
             module_id="battle.trial",
             target_card="试炼副本",
-            stage_slots=(StageSlot.PERIPHERAL,),
             priority=10,
         )
+        tasks = (
+            TaskDescriptor(
+                task_id="battle.trial:sweep",
+                display_name="试炼副本",
+                role=TaskRole.STANDALONE,
+                default_tier=PriorityTier.P3,
+                default_order=10,
+                finish_scope=FinishScope.CYCLE,
+            ),
+        )
 
-        async def run(self, ctx: CycleContext) -> StageModuleOutcome | None:
+        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
+            _ = task_id
             if trip_fatal["active"] and ctx.safety is not None:
                 breaker = await ctx.safety.trigger_circuit_breaker(
                     fault_code=FaultCode.UNKNOWN_BLOCKING_MODAL,
                     reason="检测到强制版本升级阻断弹窗",
-                    stage="stage6",
+                    stage="task_exec",
                 )
                 raise CircuitBreakerTrippedError(breaker)
-            return StageModuleOutcome(
-                event={
-                    "module": "试炼副本",
-                    "status": "success",
-                    "title": "试炼扫荡完成",
-                    "desc": "免费扫荡 5 次",
-                }
+            return TaskExecutionOutcome.completed(
+                finish_scope=FinishScope.CYCLE,
+                made_progress=True,
+                event=TaskEventContribution(
+                    module="试炼副本",
+                    status="success",
+                    title="试炼扫荡完成",
+                    desc="免费扫荡 5 次",
+                ),
             )
 
         def build_card(self, ctx: CycleContext) -> CardContribution:
@@ -1282,23 +1509,34 @@ async def test_modular_engine_stage_event_aggregation_and_global_fatal_circuit_b
                 latest={"ts": ctx.now_ms(), "status": "success", "title": "试炼已同步", "desc": ""},
             )
 
-    class FakePeripheralB(BaseGameplayModule):
+    class FakeStandaloneB(BaseGameplayModule):
         descriptor = ModuleDescriptor(
             module_id="welfare.daily",
             target_card="福利",
-            stage_slots=(StageSlot.PERIPHERAL,),
             priority=20,
         )
+        tasks = (
+            TaskDescriptor(
+                task_id="welfare.daily:idle_chest",
+                display_name="挂机宝箱",
+                role=TaskRole.STANDALONE,
+                default_tier=PriorityTier.P3,
+                default_order=20,
+                finish_scope=FinishScope.CYCLE,
+            ),
+        )
 
-        async def run(self, ctx: CycleContext) -> StageModuleOutcome | None:
-            _ = ctx
-            return StageModuleOutcome(
-                event={
-                    "module": "福利",
-                    "status": "success",
-                    "title": "福利领取完成",
-                    "desc": "收取挂机宝箱",
-                }
+        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
+            _ = (task_id, ctx)
+            return TaskExecutionOutcome.completed(
+                finish_scope=FinishScope.CYCLE,
+                made_progress=True,
+                event=TaskEventContribution(
+                    module="福利",
+                    status="success",
+                    title="福利领取完成",
+                    desc="收取挂机宝箱",
+                ),
             )
 
         def build_card(self, ctx: CycleContext) -> CardContribution:
@@ -1315,12 +1553,12 @@ async def test_modular_engine_stage_event_aggregation_and_global_fatal_circuit_b
     )
     real_engine = RealExecutionEngine(
         app.state.sink,
-        module_registry=ModuleRegistry([FakePeripheralA(), FakePeripheralB()]),
+        module_registry=ModuleRegistry([FakeStandaloneA(), FakeStandaloneB()]),
         platform_ports=bundle.ports,
         enable_background_loop=False,
         scheduler_config=RealSchedulerConfig(
-            calm_cooldown_min_s=60.0,
-            calm_cooldown_max_s=60.0,
+            quiescent_cooldown_min_s=60.0,
+            quiescent_cooldown_max_s=60.0,
             startup_delay_s=0.0,
         ),
     )
@@ -1335,7 +1573,7 @@ async def test_modular_engine_stage_event_aggregation_and_global_fatal_circuit_b
                 await client.post(
                     "/api/game-accounts",
                     json={
-                        "nickname": "聚合与熔断验证号",
+                        "nickname": "事件与熔断验证号",
                         "channel": "微信小游戏",
                         "engineBinding": {"engineType": "wechat_vision"},
                     },
@@ -1346,21 +1584,14 @@ async def test_modular_engine_stage_event_aggregation_and_global_fatal_circuit_b
             await client.post(f"/api/game-accounts/{aid}/start", json={})
             assert await real_engine.step_duty_cycle(aid) == "cycled"
 
-            # 同处 stage6 的两个模块均上报了事件，必须严格聚合为单条 stage6 业务事件
             hist = (
                 await client.get(f"/api/game-accounts/evt-history?id={aid}&limit=50")
             ).json()["data"]["events"]
-            stage6_events = [
-                ev
-                for ev in hist
-                if (ev.get("meta") or {}).get("stage") == "stage6"
-            ]
-            assert len(stage6_events) == 1
-            assert "免费扫荡 5 次" in stage6_events[0]["desc"]
-            assert "收取挂机宝箱" in stage6_events[0]["desc"]
-            assert stage6_events[0]["module"] in {"试炼副本", "福利"}
+            trial_evs = [ev for ev in hist if ev.get("module") == "试炼副本" and "免费扫荡 5 次" in ev.get("desc", "")]
+            welfare_evs = [ev for ev in hist if ev.get("module") == "福利" and "收取挂机宝箱" in ev.get("desc", "")]
+            assert len(trial_evs) == 1
+            assert len(welfare_evs) == 1
 
-            # 第 2 轮触发全局致命阻断故障：必须穿透 CycleOrchestrator 触发安全熔断（isStarted=False, runStatus="error"）
             trip_fatal["active"] = True
             bundle.clock.advance(120.0)
             assert await real_engine.step_duty_cycle(aid) == "circuit_breaker"
@@ -1375,7 +1606,7 @@ async def test_module_execution_and_card_projection_degradation_log_warning_with
     tmp_path,
     caplog,
 ) -> None:
-    """PR #53 审查修复：单模块执行异常与卡片投影异常触发局部降级时必须记录 WARNING 日志与堆栈，且不触发全局安全熔断。"""
+    """单任务执行异常与卡片投影异常触发局部降级时必须记录 WARNING 日志与堆栈，且不触发全局安全熔断。"""
     import logging
 
     import pytest
@@ -1385,11 +1616,15 @@ async def test_module_execution_and_card_projection_degradation_log_warning_with
         CardAssembler,
         CardContribution,
         CycleContext,
-        CycleOrchestrator,
+        FinishScope,
         ModuleDescriptor,
         ModuleRegistry,
-        StageModuleOutcome,
-        StageSlot,
+        PriorityTier,
+        SharedResourceLedger,
+        TaskDescriptor,
+        TaskExecutionOutcome,
+        TaskRole,
+        TaskScheduler,
     )
     from backend.engine.protocol import EngineSink
     from backend.engine.safety_runtime import SafetyRuntime
@@ -1434,12 +1669,21 @@ async def test_module_execution_and_card_projection_degradation_log_warning_with
         descriptor = ModuleDescriptor(
             module_id="activity.general",
             target_card="活动",
-            stage_slots=(StageSlot.PERIPHERAL,),
             priority=10,
         )
+        tasks = (
+            TaskDescriptor(
+                task_id="activity.general:banner",
+                display_name="活动横幅",
+                role=TaskRole.STANDALONE,
+                default_tier=PriorityTier.P3,
+                default_order=10,
+                finish_scope=FinishScope.CYCLE,
+            ),
+        )
 
-        async def run(self, ctx: CycleContext) -> StageModuleOutcome | None:
-            _ = ctx
+        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
+            _ = (task_id, ctx)
             raise RuntimeError("模拟单模块执行期 OCR 解析崩溃")
 
         def build_card(self, ctx: CycleContext) -> CardContribution | None:
@@ -1450,14 +1694,23 @@ async def test_module_execution_and_card_projection_degradation_log_warning_with
         descriptor = ModuleDescriptor(
             module_id="battle.trial",
             target_card="试炼副本",
-            stage_slots=(StageSlot.PERIPHERAL,),
             priority=20,
         )
+        tasks = (
+            TaskDescriptor(
+                task_id="battle.trial:sweep",
+                display_name="试炼副本",
+                role=TaskRole.STANDALONE,
+                default_tier=PriorityTier.P3,
+                default_order=20,
+                finish_scope=FinishScope.CYCLE,
+            ),
+        )
 
-        async def run(self, ctx: CycleContext) -> StageModuleOutcome | None:
-            _ = ctx
+        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
+            _ = (task_id, ctx)
             executed.append("battle.trial")
-            return None
+            return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
 
         def build_card(self, ctx: CycleContext) -> CardContribution | None:
             _ = ctx
@@ -1467,14 +1720,23 @@ async def test_module_execution_and_card_projection_degradation_log_warning_with
         descriptor = ModuleDescriptor(
             module_id="welfare.daily",
             target_card="福利",
-            stage_slots=(StageSlot.PERIPHERAL,),
             priority=30,
         )
+        tasks = (
+            TaskDescriptor(
+                task_id="welfare.daily:idle_chest",
+                display_name="挂机宝箱",
+                role=TaskRole.STANDALONE,
+                default_tier=PriorityTier.P3,
+                default_order=30,
+                finish_scope=FinishScope.CYCLE,
+            ),
+        )
 
-        async def run(self, ctx: CycleContext) -> StageModuleOutcome | None:
-            _ = ctx
+        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
+            _ = (task_id, ctx)
             executed.append("welfare.daily")
-            return None
+            return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
 
         def build_card(self, ctx: CycleContext) -> CardContribution:
             return CardContribution(
@@ -1486,45 +1748,53 @@ async def test_module_execution_and_card_projection_degradation_log_warning_with
         [ExplodingExecModule(), ExplodingCardModule(), HealthySiblingModule()]
     )
     projection = project_scheduling_config(cfg, module_registry=registry)
-    orch = CycleOrchestrator(
+    ledger = SharedResourceLedger(
         registry=registry,
+        projection=projection,
+        desired_config=cfg,
+        degradation=safety.degradation,
+    )
+    scheduler = TaskScheduler(registry=registry, ledger=ledger)
+    assembler = CardAssembler(registry)
+    ctx = CycleContext.for_snapshot(
+        account_id=account_id,
+        epoch="ep-deg-log-1",
+        desired_config=cfg,
+        projection=projection,
+        sink=sink,
         ports=bundle.ports,
         safety=safety,
-        sink=sink,
-        account_id=account_id,
-        projection=projection,
+        degradation=safety.degradation,
+        registered_module_ids=registry.module_ids,
     )
-    assembler = CardAssembler(registry)
+    ctx.ledger = ledger
 
     with caplog.at_level(logging.WARNING):
         caplog.clear()
-        ctx = await orch.run_cycle_on_clean_hud(desired_config=cfg)
+        await scheduler.hydrate(ctx)
+        await scheduler.drain_until_quiescent(ctx)
         cards = assembler.assemble_cards(ctx)
 
-    # 1. 同轮后续模块正常运行、未触发全局熔断
     assert executed == ["battle.trial", "welfare.daily"]
-    assert safety.degradation.is_module_degraded("activity.general") is True
+    assert safety.degradation.is_task_degraded("activity.general:banner") is True
     assert safety.degradation.is_module_degraded("battle.trial") is True
-    assert safety.degradation.is_module_degraded("welfare.daily") is False
+    assert safety.degradation.is_task_degraded("welfare.daily:idle_chest") is False
     assert store.get_account(account_id)["isStarted"] is True
     assert "福利" in cards
     assert cards["活动"]["layout"]["alert"]["type"] == "warning"
     assert cards["试炼副本"]["layout"]["alert"]["type"] == "warning"
 
-    # 2. CycleOrchestrator 执行期局部降级记录 WARNING + module_id + stage + 完整堆栈
-    orch_warnings = [
+    sched_warnings = [
         r
         for r in caplog.records
-        if r.name == "backend.engine.core.orchestrator" and r.levelno == logging.WARNING
+        if r.name == "backend.engine.core.scheduler" and r.levelno == logging.WARNING
     ]
-    assert len(orch_warnings) == 1
-    assert "activity.general" in orch_warnings[0].getMessage()
-    assert StageSlot.PERIPHERAL.value in orch_warnings[0].getMessage()
-    assert orch_warnings[0].exc_info is not None
-    assert orch_warnings[0].exc_info[0] is RuntimeError
-    assert "模拟单模块执行期 OCR 解析崩溃" in str(orch_warnings[0].exc_info[1])
+    assert len(sched_warnings) == 1
+    assert "activity.general:banner" in sched_warnings[0].getMessage()
+    assert sched_warnings[0].exc_info is not None
+    assert sched_warnings[0].exc_info[0] is RuntimeError
+    assert "模拟单模块执行期 OCR 解析崩溃" in str(sched_warnings[0].exc_info[1])
 
-    # 3. CardAssembler 卡片投影局部降级记录 WARNING + module_id + card_name + 完整堆栈
     card_warnings = [
         r
         for r in caplog.records
@@ -1537,12 +1807,10 @@ async def test_module_execution_and_card_projection_degradation_log_warning_with
     assert card_warnings[0].exc_info[0] is ValueError
     assert "模拟单模块卡片投影字段缺失" in str(card_warnings[0].exc_info[1])
 
-    # 4. 致命穿透异常依然原样穿透（不降级、不吞没）
     class FatalCardModule(BaseGameplayModule):
         descriptor = ModuleDescriptor(
             module_id="island.basic",
             target_card="登录与连接",
-            stage_slots=(StageSlot.PERIPHERAL,),
             priority=5,
         )
 

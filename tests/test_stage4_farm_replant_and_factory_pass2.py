@@ -9,9 +9,7 @@ import pytest
 
 from backend.engine.core import (
     CycleContext,
-    CycleOrchestrator,
     ModuleRegistry,
-    StageSlot,
 )
 from backend.engine.modules.island.factory import IslandFactoryModule
 from backend.engine.modules.island.farm import IslandFarmModule
@@ -191,16 +189,10 @@ async def _run_modular_stage4(
     s02: Stage0To2Result,
     s3: Stage3Result,
 ) -> CycleContext:
-    registry = ModuleRegistry([IslandFarmModule(), IslandFactoryModule()])
+    farm_mod = IslandFarmModule()
+    factory_mod = IslandFactoryModule()
+    registry = ModuleRegistry([farm_mod, factory_mod])
     projection = project_scheduling_config(cfg, module_registry=registry)
-    orch = CycleOrchestrator(
-        registry=registry,
-        ports=bundle.ports,
-        safety=safety,
-        sink=sink,
-        account_id=account_id,
-        projection=projection,
-    )
     ctx = CycleContext(
         account_id=account_id,
         epoch=safety.epoch,
@@ -232,7 +224,10 @@ async def _run_modular_stage4(
         b: dict(m) for b, m in s02.stage2.long_craft_gaps_by_building.items()
     }
     ctx.farm_crop_gaps = dict(s02.stage2.farm_crop_gaps)
-    await orch.run_stage_slot(StageSlot.PRODUCTION, ctx)
+    if projection.farm.enabled and projection.farm.planting_enabled:
+        await farm_mod.execute_task("island.farm:replant", ctx)
+    if projection.factory.enabled and projection.factory.produce_enabled:
+        await factory_mod.execute_task("island.factory:produce", ctx)
     return ctx
 
 
