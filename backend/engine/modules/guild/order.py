@@ -17,24 +17,35 @@ from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import (
     BaseGameplayModule,
     CardContribution,
+    FinishScope,
     ModuleDescriptor,
+    PriorityTier,
     StageEventContribution,
     StageModuleOutcome,
     StageSlot,
+    TaskDescriptor,
+    TaskEligibility,
+    TaskEventContribution,
+    TaskExecutionOutcome,
+    TaskRole,
 )
 from backend.engine.modules.island._fulfillment_helpers import (
     RED_BACK_PT,
+    available_stock_for_task,
     capture_frame,
     click_point,
     click_verified_modal_control,
     consume_backtrack_inventory,
+    consume_task_stock,
     dismiss_shortage_modal_if_present,
     ocr_roi,
     raise_if_interrupted,
     require_ports,
     snapshot_post_stage2_inventory,
     sync_backtrack_inventory_once,
+    sync_context_from_shared_ledger,
 )
+from backend.engine.modules.island._supply_helpers import live_now_ms
 from backend.engine.pipeline_types import (
     GuildFulfillmentResult,
     GuildSlotSnapshot,
@@ -72,6 +83,381 @@ class GuildOrderModule(BaseGameplayModule):
         demand_source="guild",
         establishes_reservation=True,
     )
+    tasks = (
+        TaskDescriptor(
+            task_id="guild.order:recruit",
+            display_name="联盟募兵",
+            role=TaskRole.CONSUMER,
+            default_tier=PriorityTier.P1,
+            default_order=20,
+            finish_scope=FinishScope.DAILY,
+            requires_fresh_ledger=True,
+            demand_source="guild",
+            establishes_reservation=True,
+            preemptible=False,
+        ),
+    )
+
+    def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
+        _ = task_id
+        gr = ctx.projection.guild_recruitment
+        if not gr.enabled:
+            return TaskEligibility.disabled("网页配置开关未开启")
+        completed_today = int(ctx.daily_ledger.get("guildOrdersCompleted", 0) or 0)
+        if completed_today >= gr.effective_daily_limit:
+            return TaskEligibility.finished_daily("今日联盟募兵已达上限")
+        return TaskEligibility.runnable()
+
+    async def recover_to_clean_hud(self, task_id: str, ctx: CycleContext) -> bool:
+        _ = task_id
+        if ctx.ports is None:
+            return False
+        ports = require_ports(ctx)
+        frame = capture_frame(ctx)
+        try:
+            if ports.vision.check_clean_hud(frame.frame_bgr).is_clean_hud:
+                return True
+        except RuntimeError:
+            pass
+        dismiss_shortage_modal_if_present(ctx, frame, label="task:guild:recover_shortage")
+        click_verified_modal_control(
+            ctx,
+            frame,
+            anchor_name="modal_close_x",
+            expected_pt=ALLIANCE_CITIES_CLOSE_X_PT,
+            panel_verified=True,
+            label="task:guild:recover_close_modal",
+            safe_radius_px=4.0,
+        )
+        click_point(
+            ctx,
+            RED_BACK_PT[0],
+            RED_BACK_PT[1],
+            label="task:guild:recover_exit_alliance",
+        )
+        return True
+
+    async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
+        raise_if_interrupted(ctx)
+        gr = ctx.projection.guild_recruitment
+        if not gr.enabled:
+            res_disabled = GuildFulfillmentResult(
+                enabled=False,
+                skipped_reason="switch_disabled",
+                effective_daily_limit=gr.effective_daily_limit,
+            )
+            ctx.skipped_demand_sources["guild"] = "switch_disabled"
+            ctx.set_module_output(self.descriptor.module_id, res_disabled)
+            if ctx.ledger is not None:
+                ctx.ledger.revoke_task_demands(task_id)
+            return TaskExecutionOutcome.completed(
+                finish_scope=FinishScope.CYCLE, made_progress=False
+            )
+
+        sync_context_from_shared_ledger(ctx)
+        ctx.prepare_fulfillment_ledger()
+        ports = require_ports(ctx)
+        now_ms = live_now_ms(ctx)
+        persisted_ledger = await ctx.sink.get_daily_ledger(ctx.account_id, now_ms=now_ms)
+        ctx.daily_ledger = dict(persisted_ledger)
+        completed_today = int(persisted_ledger.get("guildOrdersCompleted", 0) or 0)
+        ctx.guild_orders_completed_today_hint = completed_today
+        if ctx.ledger is not None:
+            ctx.ledger.update_guild_context(orders_completed_today=completed_today)
+
+        if completed_today >= gr.effective_daily_limit:
+            res_limit = GuildFulfillmentResult(
+                enabled=True,
+                skipped_reason="guild_daily_limit_reached",
+                orders_completed_today=completed_today,
+                effective_daily_limit=gr.effective_daily_limit,
+            )
+            ctx.skipped_demand_sources["guild"] = "guild_daily_limit_reached"
+            ctx.set_module_output(self.descriptor.module_id, res_limit)
+            if ctx.ledger is not None:
+                ctx.ledger.revoke_task_demands(task_id)
+            return TaskExecutionOutcome.completed(
+                finish_scope=FinishScope.DAILY, made_progress=False
+            )
+
+        click_point(
+            ctx,
+            ALLIANCE_BOTTOM_TAB_PT[0],
+            ALLIANCE_BOTTOM_TAB_PT[1],
+            label="task:guild:open_alliance",
+        )
+        click_point(
+            ctx,
+            ALLIANCE_CITIES_ENTRY_PT[0],
+            ALLIANCE_CITIES_ENTRY_PT[1],
+            label="task:guild:open_cities",
+        )
+        cities_frame = capture_frame(ctx)
+        badge_roi = crop_ref(cities_frame.frame_bgr, *ALLIANCE_REC_BADGE_ROI)
+        badge_ocr = "".join(
+            line.text
+            for line in ocr_roi(
+                ctx, cities_frame, ALLIANCE_REC_BADGE_ROI, roi_name="guild_recommended_badge"
+            )
+        )
+        has_recommended = (green_pixel_ratio(badge_roi) > 0.10) or ("推荐" in badge_ocr)
+        ctx.guild_has_recommended_city_hint = has_recommended
+        if ctx.ledger is not None:
+            ctx.ledger.update_guild_context(has_recommended_city=has_recommended)
+
+        if not has_recommended and gr.require_recommended_city:
+            click_verified_modal_control(
+                ctx,
+                cities_frame,
+                anchor_name="modal_close_x",
+                expected_pt=ALLIANCE_CITIES_CLOSE_X_PT,
+                panel_verified=True,
+                label="task:guild:close_cities_no_rec",
+                safe_radius_px=4.0,
+            )
+            click_point(
+                ctx,
+                RED_BACK_PT[0],
+                RED_BACK_PT[1],
+                label="task:guild:exit_alliance_no_rec",
+            )
+            res_no_rec = GuildFulfillmentResult(
+                enabled=True,
+                has_recommended_city=False,
+                skipped_reason="guild_no_recommended_city",
+                orders_completed_today=completed_today,
+                effective_daily_limit=gr.effective_daily_limit,
+            )
+            ctx.skipped_demand_sources["guild"] = "guild_no_recommended_city"
+            ctx.set_module_output(self.descriptor.module_id, res_no_rec)
+            if ctx.ledger is not None:
+                ctx.ledger.revoke_task_demands(task_id)
+            return TaskExecutionOutcome.completed(
+                finish_scope=FinishScope.CYCLE, made_progress=False
+            )
+
+        click_point(
+            ctx,
+            ALLIANCE_REC_CITY_CARD_PT[0],
+            ALLIANCE_REC_CITY_CARD_PT[1],
+            label="task:guild:open_recommended_city",
+        )
+        current_frame = capture_frame(ctx)
+        shortage_dismissed = 1 if dismiss_shortage_modal_if_present(ctx, current_frame) else 0
+
+        submitted_in_visit = 0
+        latest_slots: list[GuildSlotSnapshot] = []
+        pending_needed_totals: dict[str, int] = {}
+        hit_slot_breaker = False
+        hit_daily_limit = False
+        hit_shortage_modal = False
+        unidentified_stop = False
+
+        max_in_panel_rounds = max(1, gr.effective_daily_limit - completed_today + 1)
+        for _round_idx in range(max_in_panel_rounds):
+            slots: list[GuildSlotSnapshot] = []
+            for idx, sx in enumerate(GUILD_SLOT_XS):
+                icon_roi = (sx - 64, GUILD_ICON_CY - 64, sx + 64, GUILD_ICON_CY + 64)
+                match = ports.vision.identify_item_in_roi(
+                    current_frame.frame_bgr,
+                    icon_roi,
+                    panel="guild",
+                )
+                frac_roi_box = (sx - 65, 1075, sx + 65, 1135)
+                frac_lines = ocr_roi(ctx, current_frame, frac_roi_box, roi_name=f"guild_slot_{idx}")
+                frac = parse_fraction("".join(line.text for line in frac_lines))
+                red = has_red_numerator(crop_ref(current_frame.frame_bgr, *frac_roi_box))
+                owned = frac[0] if frac is not None else None
+                need = frac[1] if frac is not None else None
+                item_name = match.item_name if match is not None else None
+                if item_name and owned is not None:
+                    ctx.observe_live_stock(item_name, owned)
+                    sync_context_from_shared_ledger(ctx)
+                sufficient = bool(
+                    item_name is not None
+                    and owned is not None
+                    and need is not None
+                    and need > 0
+                    and owned >= need
+                    and not red
+                )
+                slots.append(
+                    GuildSlotSnapshot(
+                        slot_index=idx,
+                        item_name=item_name,
+                        owned=owned,
+                        need=need,
+                        sufficient=sufficient,
+                        red_numerator=red,
+                    )
+                )
+            latest_slots = slots
+
+            if any(s.need is not None and s.need > gr.slot_quantity_limit for s in slots):
+                hit_slot_breaker = True
+                pending_needed_totals = {}
+                break
+
+            needed_totals: dict[str, int] = {}
+            all_identified = True
+            for s in slots:
+                if not s.item_name or s.need is None or s.need <= 0:
+                    all_identified = False
+                    break
+                needed_totals[s.item_name] = needed_totals.get(s.item_name, 0) + s.need
+
+            if not all_identified:
+                unidentified_stop = True
+                pending_needed_totals = {}
+                break
+
+            all_physically_ok = all(s.sufficient for s in slots)
+            free_inv_ok = all(
+                available_stock_for_task(ctx, task_id, "guild", it) >= qty
+                for it, qty in needed_totals.items()
+            )
+
+            if all_physically_ok and free_inv_ok and completed_today < gr.effective_daily_limit:
+                click_point(
+                    ctx,
+                    GUILD_SUBMIT_BTN_PT[0],
+                    GUILD_SUBMIT_BTN_PT[1],
+                    label="task:guild:submit_recruit",
+                    safe_radius_px=6.0,
+                )
+                post_frame = capture_frame(ctx)
+                current_frame = post_frame
+                if dismiss_shortage_modal_if_present(ctx, post_frame):
+                    shortage_dismissed += 1
+                    hit_shortage_modal = True
+                    pending_needed_totals = dict(needed_totals)
+                    break
+
+                for it, qty in needed_totals.items():
+                    consume_task_stock(ctx, task_id, "guild", it, qty)
+                completed_today += 1
+                submitted_in_visit += 1
+                ctx.guild_orders_completed_today_hint = completed_today
+                await ctx.sink.increment_guild_orders_completed(
+                    ctx.account_id,
+                    1,
+                    now_ms=live_now_ms(ctx),
+                )
+                ctx.daily_ledger["guildOrdersCompleted"] = completed_today
+                if ctx.ledger is not None:
+                    ctx.ledger.update_guild_context(orders_completed_today=completed_today)
+                if completed_today >= gr.effective_daily_limit:
+                    hit_daily_limit = True
+                    pending_needed_totals = {}
+                    break
+                # 原地继续读取提交后自动刷新的下一单 3 槽位（零额外导航）
+                continue
+
+            pending_needed_totals = dict(needed_totals)
+            break
+
+        click_verified_modal_control(
+            ctx,
+            current_frame,
+            anchor_name="modal_close_x",
+            expected_pt=ALLIANCE_CITIES_CLOSE_X_PT,
+            panel_verified=True,
+            label="task:guild:close_recruit",
+            safe_radius_px=4.0,
+        )
+        click_point(
+            ctx,
+            RED_BACK_PT[0],
+            RED_BACK_PT[1],
+            label="task:guild:exit_alliance",
+        )
+
+        shortage_blocked_by_aid = False
+        unmet_demands: dict[str, int] = {}
+        reserved_inventory: dict[str, int] = {}
+
+        if hit_daily_limit or hit_slot_breaker or unidentified_stop or not pending_needed_totals:
+            if ctx.ledger is not None:
+                ctx.ledger.revoke_task_demands(task_id)
+        else:
+            if not gr.decompose_shortage_to_factory:
+                shortage_blocked_by_aid = True
+                ctx.skipped_demand_sources["guild:shortage_decompose"] = gr.shortage_action
+            if ctx.ledger is not None:
+                plan = ctx.ledger.set_task_demands(
+                    task_id,
+                    pending_needed_totals,
+                    establishes_reservation=True,
+                    require_full_completion=True,
+                )
+                reserved_inventory = dict(plan.reservations_by_source.get(task_id, {}))
+                unmet_demands = dict(plan.unmet_by_source.get(task_id, {}))
+                if hit_shortage_modal:
+                    for it in pending_needed_totals:
+                        ctx.report_shortage_modal(it, task_id=task_id)
+
+        sync_context_from_shared_ledger(ctx)
+        skipped_reason = ""
+        if hit_slot_breaker:
+            skipped_reason = "guild_slot_quantity_circuit_breaker"
+            ctx.skipped_demand_sources["guild"] = skipped_reason
+        elif hit_daily_limit:
+            skipped_reason = "guild_daily_limit_reached"
+            ctx.skipped_demand_sources["guild"] = skipped_reason
+
+        prev_res: GuildFulfillmentResult | None = ctx.get_module_output(self.descriptor.module_id)
+        ever_submitted = bool(
+            submitted_in_visit > 0 or (prev_res is not None and prev_res.submitted_now)
+        )
+        ctx.set_module_output(
+            self.descriptor.module_id,
+            GuildFulfillmentResult(
+                enabled=True,
+                has_recommended_city=has_recommended,
+                skipped_reason=skipped_reason,
+                submitted_now=ever_submitted,
+                orders_completed_today=completed_today,
+                effective_daily_limit=gr.effective_daily_limit,
+                slots=tuple(latest_slots),
+                unmet_demands=unmet_demands,
+                reserved_inventory=reserved_inventory,
+                shortage_blocked_by_aid=shortage_blocked_by_aid,
+                shortage_modal_dismissed=shortage_dismissed,
+            ),
+        )
+
+        made_progress = submitted_in_visit > 0
+        task_event = (
+            TaskEventContribution(
+                module="联盟",
+                title="联盟募兵提交完成",
+                desc=f"联盟募兵提交 {submitted_in_visit} 次（今日累计 {completed_today}/{gr.effective_daily_limit}）",
+                status="success",
+                meta={
+                    "guildSubmittedCount": submitted_in_visit,
+                    "guildOrdersCompletedToday": completed_today,
+                },
+            )
+            if made_progress
+            else None
+        )
+
+        if hit_daily_limit or hit_slot_breaker:
+            return TaskExecutionOutcome.completed(
+                finish_scope=FinishScope.DAILY,
+                made_progress=made_progress,
+                event=task_event,
+            )
+        if pending_needed_totals and ctx.ledger is not None:
+            return TaskExecutionOutcome.waiting_resource(
+                made_progress=made_progress,
+                event=task_event,
+            )
+        return TaskExecutionOutcome.completed(
+            finish_scope=FinishScope.CYCLE,
+            made_progress=made_progress,
+            event=task_event,
+        )
 
     def should_run(self, ctx: CycleContext) -> tuple[bool, str]:
         if not ctx.projection.guild_recruitment.enabled:

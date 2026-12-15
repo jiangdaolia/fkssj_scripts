@@ -7,6 +7,9 @@
 from __future__ import annotations
 
 from backend.engine.core.context import CycleContext
+from backend.engine.modules.island._supply_helpers import (
+    sync_context_from_shared_ledger,
+)
 from backend.engine.modules.island._vision_helpers import (
     RED_BACK_PT,
     SHORTAGE_MODAL_CLOSE_X_PT,
@@ -145,14 +148,88 @@ def consume_backtrack_inventory(
     consumed_map[item] = consumed_map.get(item, 0) + need
 
 
+def available_stock_for_task(
+    ctx: CycleContext,
+    task_id: str,
+    demand_source: str,
+    item: str,
+    *,
+    stock_threshold: int = 0,
+) -> int:
+    """计算指定消费任务可支配的实机库存（仅扣除更高优先需求源及同源兄弟任务已锁定的预留，绝不将自身预留当作他源占用）。"""
+    clean_item = str(item or "").strip()
+    if not clean_item:
+        return 0
+    ledger = ctx.ledger
+    if ledger is None:
+        return ctx.available_free_stock(clean_item, stock_threshold=stock_threshold)
+
+    total_stock = max(0, int(ledger.stock.get(clean_item, 0)))
+    plan = ledger.gap_plan
+    locked_by_others = 0
+    if plan is not None:
+        active_dp = ctx.projection.factory.active_demand_priority
+        my_ds_rank = active_dp.index(demand_source) if demand_source in active_dp else 10_000
+        reg = getattr(ledger, "_registry", None)
+        for other_tid, rmap in plan.reservations_by_source.items():
+            if other_tid == task_id:
+                continue
+            res_qty = max(0, int(rmap.get(clean_item, 0)))
+            if res_qty <= 0:
+                continue
+            other_ds = ""
+            if reg is not None:
+                tdesc = reg.get_task(other_tid)
+                if tdesc is not None and tdesc.demand_source:
+                    other_ds = tdesc.demand_source
+            other_rank = active_dp.index(other_ds) if other_ds in active_dp else 10_000
+            if other_rank <= my_ds_rank:
+                locked_by_others += res_qty
+
+    return max(0, total_stock - locked_by_others - max(0, int(stock_threshold)))
+
+
+def consume_task_stock(
+    ctx: CycleContext,
+    task_id: str,
+    demand_source: str,
+    item: str,
+    qty: int,
+    *,
+    stock_threshold: int = 0,
+) -> int:
+    """消费任务实际交付扣减库存（共享账本模式下同步回写 SharedResourceLedger 并刷新黑板）。"""
+    clean_item = str(item or "").strip()
+    need = max(0, int(qty))
+    if not clean_item or need <= 0:
+        return 0
+    if ctx.ledger is None:
+        return ctx.consume_free_inventory(
+            demand_source, clean_item, need, stock_threshold=stock_threshold
+        )
+
+    avail = available_stock_for_task(
+        ctx, task_id, demand_source, clean_item, stock_threshold=stock_threshold
+    )
+    consumed = min(avail, need)
+    if consumed > 0:
+        ctx.ledger.record_stock_delta({clean_item: -consumed})
+        src_map = ctx.consumed_inventory_by_source.setdefault(demand_source, {})
+        src_map[clean_item] = src_map.get(clean_item, 0) + consumed
+        sync_context_from_shared_ledger(ctx)
+    return consumed
+
+
 __all__ = [
     "RED_BACK_PT",
     "SHORTAGE_MODAL_CLOSE_EXPECTED_PT",
     "SHORTAGE_MODAL_CLOSE_X_PT",
+    "available_stock_for_task",
     "capture_frame",
     "click_point",
     "click_verified_modal_control",
     "consume_backtrack_inventory",
+    "consume_task_stock",
     "dismiss_shortage_modal_if_present",
     "ocr_roi",
     "raise_if_interrupted",
@@ -161,4 +238,5 @@ __all__ = [
     "sleep_interruptible",
     "snapshot_post_stage2_inventory",
     "sync_backtrack_inventory_once",
+    "sync_context_from_shared_ledger",
 ]

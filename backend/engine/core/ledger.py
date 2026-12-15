@@ -283,6 +283,27 @@ class SharedResourceLedger:
                         self._no_progress_items.add(it)
         self.recompute()
 
+    def clear_no_progress(
+        self,
+        *,
+        item: str | None = None,
+        task_id: str | None = None,
+    ) -> None:
+        """在有界级联补出上游紧缺物资（如选种厂秒产补出农田急缺种子）时清除目标项的 no_progress 阻塞标记并重算。"""
+        changed = False
+        if item is not None and str(item).strip():
+            clean_item = str(item).strip()
+            if clean_item in self._no_progress_items:
+                self._no_progress_items.discard(clean_item)
+                changed = True
+        if task_id is not None and str(task_id).strip():
+            clean_tid = str(task_id).strip()
+            if clean_tid in self._no_progress_tasks:
+                self._no_progress_tasks.discard(clean_tid)
+                changed = True
+        if changed:
+            self.recompute()
+
     def mark_supply_task_no_progress(self, tdesc: TaskDescriptor) -> None:
         """上游产供任务针对当前缺口进场尝试但 delta_stock <= 0 时，将对应缺口标记为 no_progress 防死循环。"""
         if self._gap_plan is None:
@@ -656,6 +677,12 @@ class SharedResourceLedger:
                 out[item] = self._item_block_reasons[item].value
             else:
                 out[item] = "awaiting_supply"
+        if clean_tid in self._no_progress_tasks:
+            decl = self._declarations.get(clean_tid)
+            if decl is not None:
+                for item in decl.demands:
+                    if item in self._no_progress_items:
+                        out.setdefault(item, UnsatisfiableReason.NO_PROGRESS.value)
         return out
 
     def is_consumer_deadlocked_for_wave(self, task_id: str) -> bool:
