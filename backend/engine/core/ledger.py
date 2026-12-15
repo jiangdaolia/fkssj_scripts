@@ -786,33 +786,48 @@ class SharedResourceLedger:
 
         plan = self._gap_plan
         rank_map = {src: idx for idx, src in enumerate(plan.evaluated_sources)}
-        best_tuple: tuple[int, int, str] | None = None
+        active_source_ids: list[str] = []
+        seen_sources: set[str] = set()
         for item in items:
             for src_tid in plan.item_sources.get(item, ()):
-                if src_tid not in self._declarations:
-                    continue
+                if src_tid in self._declarations and src_tid not in seen_sources:
+                    seen_sources.add(src_tid)
+                    active_source_ids.append(src_tid)
+
+        if not active_source_ids:
+            return None
+
+        src_descs: dict[str, TaskDescriptor | None] = {}
+
+        def _resolve_source_desc(task_id: str) -> TaskDescriptor | None:
+            if task_id not in src_descs:
+                src_descs[task_id] = self._registry.get_task(task_id)
+            return src_descs[task_id]
+
+        best_tuple: tuple[int, int, str] | None = None
+        for src_tid in active_source_ids:
+            if consumer_tier_lookup is not None:
+                src_tier = consumer_tier_lookup(src_tid) or PriorityTier.P1
+            else:
+                src_desc = _resolve_source_desc(src_tid)
                 src_tier = (
-                    consumer_tier_lookup(src_tid)
-                    if consumer_tier_lookup is not None
-                    else (
-                        self._registry.get_task(src_tid).default_tier  # type: ignore[union-attr]
-                        if self._registry.get_task(src_tid) is not None
-                        else PriorityTier.P1
-                    )
-                ) or PriorityTier.P1
-                order_rank = rank_map.get(src_tid, 999_999)
-                cand = (src_tier.rank, order_rank, src_tid)
-                if best_tuple is None or cand < best_tuple:
-                    best_tuple = cand
+                    src_desc.default_tier
+                    if src_desc is not None and src_desc.default_tier is not None
+                    else PriorityTier.P1
+                )
+            order_rank = rank_map.get(src_tid, 999_999)
+            cand = (src_tier.rank, order_rank, src_tid)
+            if best_tuple is None or cand < best_tuple:
+                best_tuple = cand
 
         if best_tuple is None:
             return None
 
         best_tier_rank, best_order_rank, best_src_tid = best_tuple
-        src_desc = self._registry.get_task(best_src_tid)
+        best_src_desc = _resolve_source_desc(best_src_tid)
         src_label = (
-            (src_desc.group_display_name or src_desc.display_name)
-            if src_desc is not None
+            (best_src_desc.group_display_name or best_src_desc.display_name)
+            if best_src_desc is not None
             else best_src_tid
         )
         return SupplyInheritanceInfo(

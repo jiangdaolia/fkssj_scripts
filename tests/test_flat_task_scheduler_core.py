@@ -1883,6 +1883,190 @@ async def test_hot_reload_config_update_p2_opportunistic_fallback_fifo_tiebreak_
     assert scheduler.earliest_p0_schedule_wake_ms(now_ms=clock_ms) == clock_ms + 180_000
 
 
+def test_standalone_scheduler_freshness_uses_ledger_freshness_contract() -> None:
+    """无绑定账本模式下，TaskScheduler.ledger_freshness 与快照序列化保持与 LedgerFreshness 枚举值一致。"""
+    import json
+
+    from backend.engine.core import (
+        LedgerFreshness,
+        ModuleRegistry,
+        TaskScheduler,
+    )
+
+    scheduler = TaskScheduler(registry=ModuleRegistry(), clock_fn=lambda: 1_700_000_000_000)
+
+    assert scheduler.ledger_freshness == LedgerFreshness.STALE.value
+    assert type(scheduler.ledger_freshness) is str
+    snap_stale = scheduler.build_scheduler_snapshot(now_ms=1_700_000_000_000)
+    assert snap_stale["ledgerFreshness"] == "stale"
+    assert json.loads(json.dumps(snap_stale))["ledgerFreshness"] == "stale"
+
+    scheduler.mark_ledger_fresh()
+    assert scheduler.ledger_freshness == LedgerFreshness.FRESH.value
+    assert type(scheduler.ledger_freshness) is str
+    snap_fresh = scheduler.build_scheduler_snapshot(now_ms=1_700_000_000_000)
+    assert snap_fresh["ledgerFreshness"] == "fresh"
+    assert json.loads(json.dumps(snap_fresh))["ledgerFreshness"] == "fresh"
+
+    scheduler.mark_ledger_stale()
+    assert scheduler.ledger_freshness == LedgerFreshness.STALE.value
+    assert type(scheduler.ledger_freshness) is str
+
+
+def test_derive_supply_inheritance_resolves_source_descriptors_once_without_lookup() -> None:
+    """derive_supply_inheritance 在多缺口共享来源时应单次解析 TaskDescriptor，并正确回退默认档位与展示名。"""
+    from backend.engine.core import (
+        BaseGameplayModule,
+        FinishScope,
+        ModuleDescriptor,
+        ModuleRegistry,
+        PriorityTier,
+        SharedResourceLedger,
+        TaskDescriptor,
+        TaskRole,
+    )
+    from backend.engine.scheduling_projector import project_scheduling_config
+    from backend.schema.assets import load_static_asset_bundle
+
+    class CargoMod(BaseGameplayModule):
+        descriptor = ModuleDescriptor(
+            module_id="island.cargo",
+            target_card="贸易港口",
+            demand_source="trade",
+            establishes_reservation=True,
+        )
+        tasks = (
+            TaskDescriptor(
+                task_id="island.cargo:berth_1",
+                display_name="贸易订单·1号泊位",
+                group_display_name="贸易订单",
+                role=TaskRole.CONSUMER,
+                default_tier=PriorityTier.P1,
+                default_order=11,
+                priority_group="island.cargo",
+                finish_scope=FinishScope.CYCLE,
+                requires_fresh_ledger=True,
+                demand_source="trade",
+                establishes_reservation=True,
+            ),
+        )
+
+    class GuildMod(BaseGameplayModule):
+        descriptor = ModuleDescriptor(
+            module_id="guild.order",
+            target_card="联盟",
+            demand_source="guild",
+            establishes_reservation=True,
+        )
+        tasks = (
+            TaskDescriptor(
+                task_id="guild.order:recruit",
+                display_name="联盟募兵",
+                role=TaskRole.CONSUMER,
+                default_tier=PriorityTier.P1,
+                default_order=20,
+                finish_scope=FinishScope.DAILY,
+                requires_fresh_ledger=True,
+                demand_source="guild",
+                establishes_reservation=True,
+            ),
+        )
+
+    class FactoryMod(BaseGameplayModule):
+        descriptor = ModuleDescriptor(
+            module_id="island.factory",
+            target_card="生产建筑",
+        )
+        tasks = (
+            TaskDescriptor(
+                task_id="island.factory:produce",
+                display_name="生产建筑排产",
+                role=TaskRole.PRODUCER,
+                default_tier=PriorityTier.P2,
+                default_order=20,
+                finish_scope=FinishScope.CYCLE,
+                requires_fresh_ledger=True,
+                supplies_categories=("crafted",),
+            ),
+        )
+
+    class CountingRegistry(ModuleRegistry):
+        def __init__(self, modules: list[BaseGameplayModule]) -> None:
+            super().__init__(modules)
+            self.get_task_calls: list[str] = []
+
+        def get_task(self, task_id: str) -> TaskDescriptor | None:
+            self.get_task_calls.append(task_id)
+            return super().get_task(task_id)
+
+    assets = load_static_asset_bundle()
+    cfg = assets.clone_default_desired_config()
+    cfg["island"]["cargo"] = True
+    cfg["guild"]["enabled"] = True
+    cfg["guild"]["order"] = True
+    cfg["guild"]["orderShortageMode"] = "produce"
+    cfg["island"]["factory"]["enabled"] = True
+    cfg["island"]["factory"]["produce"] = True
+    cfg["island"]["factory"]["demandProduce"] = True
+    cfg["island"]["factory"]["demandPriority"] = ["trade", "guild", "factory"]
+    cfg["island"]["farm"]["demandPriority"] = ["trade", "guild", "factory"]
+
+    registry = CountingRegistry([CargoMod(), GuildMod(), FactoryMod()])
+    projection = project_scheduling_config(cfg, module_registry=registry)
+    ledger = SharedResourceLedger(registry=registry, projection=projection, desired_config=cfg)
+    ledger.set_inventory_snapshot(
+        stock={"木材": 50, "塑料": 50, "碎布": 50, "鱼": 50, "海藻": 50, "玻璃": 50},
+        in_progress={},
+    )
+    ledger.mark_fresh()
+    # berth_1 同时需求 2 项由工厂生产的制品，guild 需求 1 项制品
+    ledger.set_task_demands(
+        "island.cargo:berth_1",
+        {"海藻酒": 2, "烤鱼": 2},
+        require_full_completion=True,
+    )
+    ledger.set_task_demands(
+        "guild.order:recruit",
+        {"布匹": 2},
+        require_full_completion=False,
+    )
+
+    factory_desc = registry.get_task("island.factory:produce")
+    assert factory_desc is not None
+
+    # 1. 不传 consumer_tier_lookup 时，每个唯一活跃来源仅查询一次 registry.get_task
+    registry.get_task_calls.clear()
+    inh_default = ledger.derive_supply_inheritance(factory_desc)
+    assert inh_default is not None
+    assert inh_default.best_source_task_id == "island.cargo:berth_1"
+    assert inh_default.source_display_name == "贸易订单"
+    assert inh_default.best_source_tier is PriorityTier.P1
+    assert inh_default.best_source_order_rank == 0
+    assert set(inh_default.demanded_items) == {"海藻酒", "酒精", "烤鱼", "布匹"}
+    assert len(registry.get_task_calls) == 2
+    assert set(registry.get_task_calls) == {"island.cargo:berth_1", "guild.order:recruit"}
+
+    # 2. 传入 consumer_tier_lookup 将 guild 抬至 P0 时，仅在最终取标签时查询 1 次获胜来源
+    registry.get_task_calls.clear()
+    lookup_calls: list[str] = []
+
+    def _custom_lookup(tid: str) -> PriorityTier:
+        lookup_calls.append(tid)
+        return PriorityTier.P0 if tid == "guild.order:recruit" else PriorityTier.P1
+
+    inh_override = ledger.derive_supply_inheritance(
+        factory_desc,
+        consumer_tier_lookup=_custom_lookup,
+    )
+    assert inh_override is not None
+    assert inh_override.best_source_task_id == "guild.order:recruit"
+    assert inh_override.source_display_name == "联盟募兵"
+    assert inh_override.best_source_tier is PriorityTier.P0
+    assert len(lookup_calls) == 2
+    assert registry.get_task_calls == ["guild.order:recruit"]
+
+
+
 
 
 

@@ -428,6 +428,32 @@ async def test_task_priorities_bidirectional_slot_swap_demotion_and_conflict_res
                 assert bad_resp.status_code == 422
 
 
+def test_demand_priority_write_and_speedup_clipping_consistency() -> None:
+    """工厂/农田 demandPriority 写回与 demandSpeedUpSources 伴随裁剪在归一化与优先级联动间保持单一行为。"""
+    from backend.schema.assets import load_static_asset_bundle
+    from backend.schema.normalizer import normalize_desired_config
+
+    assets = load_static_asset_bundle()
+    catalog = assets.seed_catalog
+    prev_cfg = assets.clone_default_desired_config()
+    prev_cfg["island"]["factory"]["demandPriority"] = ["trade", "guild", "resident", "factory"]
+    prev_cfg["island"]["farm"]["demandPriority"] = ["trade", "guild", "resident", "factory"]
+    prev_cfg["island"]["factory"]["demandSpeedUpSources"] = ["trade", "resident", "trade"]
+    prev_cfg["island"]["farm"]["demandSpeedUpSources"] = ["guild", "resident"]
+
+    next_raw = copy.deepcopy(prev_cfg)
+    # 仅改 factory 分支移除 resident，验证 farm 同步且两分支 demandSpeedUpSources 均去重并剔除 resident
+    next_raw["island"]["factory"]["demandPriority"] = ["guild", "trade", "factory"]
+    next_raw["island"]["farm"]["demandPriority"] = ["trade", "guild", "resident", "factory"]
+
+    normalized = normalize_desired_config(next_raw, assets, catalog, previous_config=prev_cfg)
+    assert normalized["island"]["factory"]["demandPriority"] == ["guild", "trade", "factory"]
+    assert normalized["island"]["farm"]["demandPriority"] == ["guild", "trade", "factory"]
+    assert normalized["island"]["factory"]["demandSpeedUpSources"] == ["trade"]
+    assert normalized["island"]["farm"]["demandSpeedUpSources"] == ["guild"]
+    assert normalized["basic"]["taskPriorities"]["P2"][-1] == "island.resident:deliver"
+
+
 @pytest.mark.asyncio
 async def test_active_drain_hot_reload_via_real_engine_and_scheduler(tmp_path: Path) -> None:
     """Seam 3a: 活跃排空期通过 RealExecutionEngine.on_config_updated 实时同步 TaskScheduler（关开关撤预留/检查点退出、开开关与扩当日上限水合 ready、改 finished(cycle) 参数重激活、跨档调优重算预留并触发软抢占）。"""

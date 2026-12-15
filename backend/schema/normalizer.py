@@ -14,6 +14,7 @@ from backend.schema.task_priorities import (
     load_task_priorities_spec,
     reconcile_task_priorities_and_demand_priority,
     validate_task_priorities_structure,
+    write_synced_demand_priority,
 )
 
 
@@ -829,20 +830,7 @@ def _sync_demand_priority(
     normalized_priority = _dedup_preserve_order(
         [str(s) for s in chosen if str(s) in known_sources]
     )
-    priority_set = set(normalized_priority)
-
-    merged["island"]["factory"]["demandPriority"] = list(normalized_priority)
-    merged["island"]["farm"]["demandPriority"] = list(normalized_priority)
-
-    # 各自独立保留加速/催熟伴随数组，但须为当前优先序的子集
-    for branch_key in ("factory", "farm"):
-        cur_speed = merged["island"][branch_key].get("demandSpeedUpSources", [])
-        if isinstance(cur_speed, list):
-            merged["island"][branch_key]["demandSpeedUpSources"] = _dedup_preserve_order(
-                [str(s) for s in cur_speed if str(s) in priority_set]
-            )
-        else:
-            merged["island"][branch_key]["demandSpeedUpSources"] = []
+    write_synced_demand_priority(merged, normalized_priority)
 
 
 def normalize_desired_config(
