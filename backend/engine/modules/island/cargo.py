@@ -14,7 +14,6 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-import numpy as np
 
 from backend.engine.core.card_assembler import FATAL_PASSTHROUGH_EXCEPTIONS
 from backend.engine.core.context import CycleContext, TaskExecutionContext
@@ -34,8 +33,6 @@ from backend.engine.core.contracts import (
     TaskEligibility,
     TaskEventContribution,
     TaskExecutionDraft,
-    TaskExecutionOutcome,
-    TaskOutcomeStatus,
     TaskRole,
     WithdrawReason,
 )
@@ -57,7 +54,6 @@ from backend.engine.modules.island._vision_helpers import (
     ocr_roi,
     post_click_settle_s as _settle_s,
     raise_if_interrupted,
-    require_ports,
     safe_click,
     sleep_interruptible,
     sync_daily_ledger_to_ctx as _sync_daily_ledger,
@@ -353,7 +349,6 @@ class IslandCargoBerthTask(BaseAutonomousTask):
         berth_results: dict[int, TradeBerthSnapshot] = dict(prev_berths)
         berth_drafts: dict[str, TaskExecutionDraft] = {}
         crates_loaded_this_visit = 0
-        claimed_any = False
         departed_berths_now: list[int] = []
         preempted_now = False
 
@@ -428,7 +423,6 @@ class IslandCargoBerthTask(BaseAutonomousTask):
                     if ctx.ledger is not None:
                         ctx.ledger.revoke_task_demands(berth_tid)
                     if claim_verified:
-                        claimed_any = True
                         berth_drafts[berth_tid] = TaskExecutionDraft.completed(
                             finish_scope=FinishScope.CYCLE,
                             claimed_made_progress=True,

@@ -326,7 +326,7 @@ async def test_stage1_degrades_displaced_building_locally_and_continues_remainin
     from backend.engine.mock_engine import format_shanghai_day
     from backend.engine.modules.island.building import IslandBuildingModule
     from backend.engine.modules.island.factory import FACT_FACTORY_SNAPSHOT, IslandFactoryModule
-    from backend.engine.modules.island.farm import FACT_FARM_PLOTS, IslandFarmModule
+    from backend.engine.modules.island.farm import IslandFarmModule
 
     db, sink, account_id = _create_account_and_sink(tmp_path)
     tpl_store = VisionTemplateStore()

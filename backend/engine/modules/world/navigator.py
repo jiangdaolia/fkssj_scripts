@@ -39,6 +39,7 @@ RadarOrigin = Literal["base", "world", "radar"]
 _BADGE_GREEN_HSV = ((35, 100, 120), (85, 255, 255))
 _BADGE_GREEN_MIN_PX = 250
 _ENTRY_POLLS = 3
+_ENTRY_MAX_ATTEMPTS = 2
 _MAX_RETREAT_STEPS = 8
 _MAX_ATTEMPTS_PER_ACTION = 2
 
@@ -163,23 +164,34 @@ class WorldNavigator:
                 ),
                 frame=first,
             )
-        _io.click(ctx, RADAR_SHORTCUT_PT, label="world_nav:open_radar_shortcut")
         last: CapturedFrame = first
         last_verification: RadarMapVerification | None = None
-        for poll in range(_ENTRY_POLLS):
-            if poll:
+        attempts = 0
+        for attempt in range(_ENTRY_MAX_ATTEMPTS):
+            if attempt > 0:
+                # 仅当仍停留在基地干净 HUD（或原世界大地图入口）时才允许第 2 次重试，绝不盲点未识别界面
+                still_at_origin = (origin == "base" and _io.is_clean_hud(ctx, last)) or (
+                    origin == "world" and self.is_world_map(ctx, last)
+                )
+                if not still_at_origin:
+                    break
                 _io.sleep_hard_interruptible(ctx, _io.settle_s(ctx))
-            last = _io.capture(ctx)
-            last_verification = self._verify_radar(ctx, last)
-            if last_verification is not None and last_verification.verified:
-                return self._entry_ok(ctx, last, last_verification, origin)
+            attempts += 1
+            _io.click(ctx, RADAR_SHORTCUT_PT, label="world_nav:open_radar_shortcut")
+            for poll in range(_ENTRY_POLLS):
+                if poll:
+                    _io.sleep_hard_interruptible(ctx, _io.settle_s(ctx))
+                last = _io.capture(ctx)
+                last_verification = self._verify_radar(ctx, last)
+                if last_verification is not None and last_verification.verified:
+                    return self._entry_ok(ctx, last, last_verification, origin)
         reasons = ",".join(last_verification.reasons) if last_verification is not None else "verifier_unavailable"
         return RadarEntry(
             result=EntryVerificationResult.failed(
                 f"点击联盟情报入口后未验明全屏海图（{reasons}）",
                 target_name=RADAR_TARGET_NAME,
                 frame_id=last.frame_id,
-                meta={"origin": origin},
+                meta={"origin": origin, "attempts": attempts},
             ),
             origin=origin,
             frame=last,

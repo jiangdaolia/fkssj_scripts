@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Any, Sequence
+from typing import Any
 
 import cv2
 import numpy as np
@@ -33,7 +33,6 @@ from backend.engine.modules.world.fleet_ocr import (
 )
 from backend.engine.modules.world.fleet_solver import (
     DEFAULT_POWER_MARGIN_PCT,
-    DispatchKind,
     DispatchMission,
     DispatchPlan,
     FleetState,

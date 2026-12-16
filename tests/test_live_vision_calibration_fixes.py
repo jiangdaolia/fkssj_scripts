@@ -11,7 +11,9 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import Any
 
+import numpy as np
 import pytest
 
 from backend.vision.calibration import REF_SIDEBAR_W, REF_TITLE_H, REF_WIN_H, REF_WIN_W
@@ -126,8 +128,6 @@ def _paste_ui_anchor(frame, store, anchor_name: str) -> None:
 
 
 def _make_clean_hud_synthetic_frame(store) -> "np.ndarray":
-    import numpy as np
-
     frame = np.full((REF_WIN_H, REF_WIN_W, 3), (175, 140, 88), dtype=np.uint8)
     for name in store.clean_hud_anchor_names:
         _paste_ui_anchor(frame, store, name)
@@ -135,8 +135,6 @@ def _make_clean_hud_synthetic_frame(store) -> "np.ndarray":
 
 
 def _make_modal_synthetic_frame() -> "np.ndarray":
-    import numpy as np
-
     return np.full((REF_WIN_H, REF_WIN_W, 3), (52, 48, 72), dtype=np.uint8)
 
 
@@ -239,7 +237,6 @@ async def test_basic_materials_7_row_order_red_bar_full_session_storage_modal_ca
     tmp_path,
 ) -> None:
     """island.gather 按实机 7 行固定顺序映射纯数字 + 红条判满 + 首轮安全打开「资源储量」缓存上限并关闭 ×，且底部「一键补满」受付费硬黑名单零豁免拦截。"""
-    import numpy as np
 
     from backend.engine.core import (
         CycleContext,
@@ -757,7 +754,7 @@ async def test_factory_prev_arrow_default_bubble_retry_green_grid_ledger_row3_sc
     )
     from backend.engine.protocol import EngineSink
     from backend.engine.safety_runtime import SafetyRuntime
-    from backend.engine.scheduling_projector import CropNetGap, project_scheduling_config
+    from backend.engine.scheduling_projector import project_scheduling_config
     from backend.store.database import StateStore
     from backend.vision.ports import OcrLine
     from backend.vision.templates import VisionTemplateStore

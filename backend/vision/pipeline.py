@@ -43,10 +43,7 @@ from backend.vision.ports import (
 from backend.vision.templates import VisionTemplateStore
 from backend.vision.world_safety import (
     WORLD_CONTEXT_OCR_ROIS,
-    RadarMapVerification,
-    WorldOverlayClassification,
     WorldSafetyContextMixin,
-    WorldTargetCtaVerification,
 )
 
 SHORTAGE_MODAL_TITLE_ROI: tuple[int, int, int, int] = (290, 390, 605, 470)

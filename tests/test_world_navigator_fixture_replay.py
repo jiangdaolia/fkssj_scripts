@@ -119,7 +119,8 @@ def test_enter_fails_verification_when_shortcut_does_not_open_radar_map() -> Non
     entry = WorldNavigator().enter_radar_map(rig.ctx)
     assert not entry.result.verified
     assert "海图" in entry.result.reason
-    assert rig.clicks == [RADAR_SHORTCUT_PT]
+    assert rig.clicks == [RADAR_SHORTCUT_PT, RADAR_SHORTCUT_PT]
+    assert entry.result.meta.get("attempts") == 2
 
 
 # ---------------------------------------------------------------------------

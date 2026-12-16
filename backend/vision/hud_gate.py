@@ -7,8 +7,8 @@
 3. P0（所需产品不足）-> P1（祝贺遮罩 / 离线收益 / 明确安全 ✕）-> P2（无 ✕ 跨天海报 今日不再弹出 + 左侧暗区）
    -> P3（红返回 / 回基地）严格按优先级消解；
 4. 单次门禁封顶 6 步、连续 2 步画面无变化或防抖复检后仍未命中白名单的未知遮挡，零盲点试探点击并触发安全熔断；
-5. （ADR-0013）P0 之后优先消解 5 类已实证零付费世界/海图浮层（海图底卡 / [i] 规则卡 / 大地图目标弹窗 /
-   选择舰队左上安全外区 / 远征舰队详情下方暗区）；检出 `购买` + `💎` 高危付费子卡则零点击安全熔断。
+5. （ADR-0013）在 P1a/P1b/P2/P2b 安全清场之后、P3 之前消解 5 类已实证零付费世界/海图浮层（海图底卡 / [i] 规则卡 / 大地图目标弹窗 /
+   选择舰队左上安全外区 / 远征舰队详情下方暗区）；检出真实世界卡片内的 `购买` + 钻石/直购双特征高危付费子卡则零点击安全熔断。
 """
 
 from __future__ import annotations
@@ -427,20 +427,6 @@ class HudGate:
                     ((proof.x, proof.y, proof),),
                 )
 
-        # P1w: 已实证零付费世界/海图浮层（海图底卡 / [i] 规则卡 / 大地图目标弹窗 / 选择舰队 / 远征舰队详情）；
-        # 高危 `购买 💎` 子卡严禁走普通退路 -> 零点击安全熔断
-        world_overlay = self._classify_world_overlay(frame)
-        if world_overlay is not None:
-            if world_overlay.kind == "paid_hazard_subcard" or world_overlay.dismiss_pt is None:
-                raise _PaidHazardDetected(world_overlay.detail or world_overlay.kind)
-            wx, wy = world_overlay.dismiss_pt
-            return (
-                "P1",
-                f"dismiss_world_overlay:{world_overlay.kind}",
-                world_overlay.detail,
-                ((float(wx), float(wy), None),),
-            )
-
         # P1a: 明确安全 ✕ 模态弹窗（挂机奖励/离线收益/贸易港口/标准模态关闭按钮）
         for anchor_name in SAFE_CLOSE_X_ANCHOR_NAMES:
             proof = self._issue_modal_proof(
@@ -514,6 +500,20 @@ class HudGate:
                     f"点击安全边缘暗区收起推广/首充海报（命中：{kw}）",
                     ((CROSS_DAY_LEFT_DIM_PT[0], CROSS_DAY_LEFT_DIM_PT[1], None),),
                 )
+
+        # P1w: 已实证零付费世界/海图浮层（海图底卡 / [i] 规则卡 / 大地图目标弹窗 / 选择舰队 / 远征舰队详情）；
+        # 置于 P1a/P1b/P2/P2b 之后、P3a 之前，绝不劫持既有安全清场；高危 `购买 💎` 子卡零点击安全熔断
+        world_overlay = self._classify_world_overlay(frame)
+        if world_overlay is not None:
+            if world_overlay.kind == "paid_hazard_subcard" or world_overlay.dismiss_pt is None:
+                raise _PaidHazardDetected(world_overlay.detail or world_overlay.kind)
+            wx, wy = world_overlay.dismiss_pt
+            return (
+                "P1",
+                f"dismiss_world_overlay:{world_overlay.kind}",
+                world_overlay.detail,
+                ((float(wx), float(wy), None),),
+            )
 
         # P3a: 左下角红色返回箭头按钮（退出子面板）
         red_match = self._safe_match_anchor(frame, "red_back_btn")

@@ -433,7 +433,6 @@ async def test_gather_and_floater_resource_card_dedup_across_all_checkpoints_and
         "试炼副本",
         "福利",
         "世界",
-        "运行状态",
     }
 
     await engine.stop(acc_id)

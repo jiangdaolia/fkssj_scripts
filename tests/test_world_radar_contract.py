@@ -7,7 +7,7 @@
    进场验真失败与点击无变化假阳性拦截 / `--no-deps` 独立运行 / 软抢占幂等撤退保增量 /
    外层硬中断零额外点击）；
 3. 默认注册表聚合 `"世界"` 卡片为 `partial`、零无效切屏诚实投影至
-   `modules["世界"]` 与 `modules["运行状态"].layout.projection.world`；
+   `modules["世界"].layout.projection.world`（不注入冗余 `"运行状态"` 键）；
 4. `python -m backend.vision.cli run-task world.radar --dry-run --json` 离线冒烟与强上下文审计绑定校验。
 """
 
@@ -57,7 +57,6 @@ from backend.engine.modules.world.radar_vision import (
     RadarQuality,
 )
 from backend.engine.protocol import EngineSink
-from backend.engine.real_engine import RealExecutionEngine
 from backend.engine.scheduling_projector import project_scheduling_config
 from backend.schema.assets import load_static_asset_bundle
 from backend.store.database import StateStore
@@ -75,7 +74,6 @@ from tests.helpers.task_contract_matrix import (
     run_contract_matrix_case,
 )
 from tests.helpers.world_safety_frames import (
-    RADAR_MAP_BGR,
     hsv_to_bgr,
     make_clean_hud_frame,
     make_radar_map_frame,
@@ -459,7 +457,7 @@ def test_default_registry_lights_world_card_partial_and_mirrors_root_projection(
     assert radar_row["displayName"] == "联盟情报"
     assert radar_row["effectiveTier"] == "P2"
 
-    # 卡片组装 + 根投影镜像：同时满足 modules["世界"] 与 modules["运行状态"].layout.projection.world
+    # 卡片组装：世界投影直接挂载在 modules["世界"].layout.projection.world，不注入冗余「运行状态」键
     store = StateStore(tmp_path / "proj.db")
     sink = EngineSink(store)
     ctx = CycleContext.for_snapshot(
@@ -510,8 +508,8 @@ def test_default_registry_lights_world_card_partial_and_mirrors_root_projection(
     )
     cards = CardAssembler(reg).assemble_cards(ctx)
     assert "世界" in cards
-    mirrored = RealExecutionEngine._mirror_world_projection_to_root(cards, now_ms=1_765_872_000_000)
-    world_proj = mirrored["运行状态"]["layout"]["projection"]["world"]
+    assert "运行状态" not in cards
+    world_proj = cards["世界"]["layout"]["projection"]["world"]
     assert world_proj["schemaVersion"] == 1
     assert world_proj["radar"]["known"] is True
     assert world_proj["radar"]["data"]["level"] == 7

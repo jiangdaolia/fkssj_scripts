@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
@@ -293,7 +294,7 @@ async def test_real_engine_start_resets_emergency_stop_for_next_session(tmp_path
     from backend.engine.real_engine import RealExecutionEngine
     from backend.schema.assets import load_static_asset_bundle
     from backend.store.database import StateStore
-    from backend.vision.testing import VirtualClock, build_offline_platform_ports
+    from backend.vision.testing import build_offline_platform_ports
 
     assets = load_static_asset_bundle()
     bundle = build_offline_platform_ports(
@@ -354,7 +355,7 @@ async def test_stop_inactive_account_does_not_release_active_sessions_platform_r
     from backend.engine.real_engine import RealExecutionEngine
     from backend.schema.assets import load_static_asset_bundle
     from backend.store.database import StateStore
-    from backend.vision.testing import VirtualClock, build_offline_platform_ports
+    from backend.vision.testing import build_offline_platform_ports
 
     assets = load_static_asset_bundle()
     bundle = build_offline_platform_ports(
@@ -435,7 +436,7 @@ async def test_overlay_pause_resume_from_worker_thread_syncs_loop_and_persists_r
     from backend.engine.real_engine import RealExecutionEngine
     from backend.schema.assets import load_static_asset_bundle
     from backend.store.database import StateStore
-    from backend.vision.testing import VirtualClock, build_offline_platform_ports
+    from backend.vision.testing import build_offline_platform_ports
 
     assets = load_static_asset_bundle()
     # 上海时间 2026-06-01 03:00:00（位于 08:00-23:00 托管窗口之外）
@@ -929,7 +930,6 @@ def test_eight_direct_paid_zones_have_absolute_zero_exemption_and_proof_cannot_b
         DIRECT_PAID_FORBIDDEN_ZONES,
         VerifiedAnchorProof,
     )
-    from backend.vision.ports import ForbiddenClickError
     from backend.vision.templates import VisionTemplateStore
     from backend.vision.testing import build_offline_platform_ports
 
@@ -1490,17 +1490,7 @@ def test_factory_and_farm_cards_project_native_tables_matching_log_module_card_s
         FarmPlantingRecord,
         FarmReplantResult,
         FixedReductionCalibration,
-        GuildFulfillmentResult,
-        ResidentFulfillmentResult,
-        Stage0Result,
-        Stage0To2Result,
-        Stage1Result,
-        Stage2Result,
-        Stage3Result,
-        Stage4Result,
-        Stage5BacktrackResult,
         TopBarObservation,
-        TradeFulfillmentResult,
     )
     from backend.engine.core import (
         CardAssembler,

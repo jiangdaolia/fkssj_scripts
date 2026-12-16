@@ -400,7 +400,6 @@ def test_slice1_native_10_module_projection_role_card_degradation_alert_and_even
     s2 = cycle.stages_0_to_2.stage2
     s3 = cycle.stages_3_to_6.stage3
     s4 = cycle.stages_3_to_6.stage4
-    s5 = cycle.stages_3_to_6.stage5
     s6 = cycle.stages_3_to_6.stage6
 
     degradation = EpochDegradationRegistry("ep-slice1")
@@ -1013,8 +1012,8 @@ async def test_slice2_real_engine_multi_round_adaptive_cooldown_hosting_window_j
             assert 300.0 <= cd_r1_s <= 600.0
             assert rt_r1["nextWakeMinAt"] <= rt_r1["nextWakeAt"] <= rt_r1["nextWakeMaxAt"]
 
-            # 校验 11 张已实现/部分实现卡片零 layout.metrics + 零 unimplemented 卡片（含「运行状态」世界根投影）
-            assert set(state_after_r1["modules"].keys()) - {"运行状态"} == EXPECTED_10_CONNECTED_CARDS
+            # 校验已实现/部分实现卡片零 layout.metrics + 零 unimplemented 卡片 + 精确键集合
+            assert set(state_after_r1["modules"].keys()) == EXPECTED_10_CONNECTED_CARDS
             for cname, cpayload in state_after_r1["modules"].items():
                 assert "metrics" not in cpayload["layout"], f"{cname} 含废弃 metrics"
             assert state_after_r1["roleCard"]["level"] == 24
@@ -1391,7 +1390,7 @@ async def test_slice4_degradation_alert_snapshot_preview_circuit_breaker_recover
                 await client.get(f"/api/game-accounts/evt-state?id={aid1}")
             ).json()["data"]
             epoch1 = evt_state["epoch"]
-            assert set(evt_state["modules"].keys()) - {"运行状态"} == EXPECTED_10_CONNECTED_CARDS
+            assert set(evt_state["modules"].keys()) == EXPECTED_10_CONNECTED_CARDS
             for u_card in set(DEFAULT_25_CARD_MODULES) - EXPECTED_10_CONNECTED_CARDS:
                 assert u_card not in evt_state["modules"]
             for cname, cpayload in evt_state["modules"].items():
@@ -1464,7 +1463,7 @@ async def test_slice4_degradation_alert_snapshot_preview_circuit_breaker_recover
             ).json()["data"]
             assert state_after_breaker["online"] is False
             assert state_after_breaker["runStatus"] == "error"
-            assert set(state_after_breaker["modules"].keys()) - {"运行状态"} == EXPECTED_10_CONNECTED_CARDS
+            assert set(state_after_breaker["modules"].keys()) == EXPECTED_10_CONNECTED_CARDS
 
             hist_breaker = (
                 await client.get(f"/api/game-accounts/evt-history?id={aid1}&limit=10")

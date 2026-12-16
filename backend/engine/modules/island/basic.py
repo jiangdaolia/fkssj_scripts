@@ -32,7 +32,6 @@ from backend.engine.core.contracts import (
     TaskEligibility,
     TaskEventContribution,
     TaskExecutionDraft,
-    TaskExecutionOutcome,
     TaskRole,
     WithdrawReason,
 )
@@ -46,7 +45,6 @@ from backend.engine.modules.island._supply_helpers import (
     RED_BACK_PT,
     SAFE_MODAL_DISMISS_PT,
     capture_frame,
-    extract_free_working_stock,
     format_shanghai_hhmmss,
     live_now_ms,
     ocr_roi,
@@ -54,20 +52,14 @@ from backend.engine.modules.island._supply_helpers import (
     raise_if_interrupted,
     require_ports,
     safe_click,
-    sync_working_stock_to_context,
-)
-from backend.engine.modules.island.gather.materials import (
-    RAW_MATERIAL_BAR_ROI,
-    parse_basic_material_bar,
 )
 from backend.engine.pipeline_types import (
-    BasicMaterialStatus,
     FixedReductionCalibration,
     Stage0Result,
     TopBarObservation,
 )
 from backend.engine.recipe_dag import predict_instant_craft_items
-from backend.vision.ports import CapturedFrame, OcrLine
+from backend.vision.ports import OcrLine
 
 # 跨批次共享自然日级固定减时校准前置事实键（ADR-0014，供 #112 island.factory:produce 软依赖）
 FACT_BASIC_FIXED_REDUCTION: str = "island.basic:fixed_reduction"

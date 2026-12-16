@@ -268,6 +268,89 @@ describe('日志监控抽屉纯领域引擎与 protocol:2 双路接口契约 (lo
     expect(heroCard.latest).toBeNull()
   })
 
+  it('真机引擎不含冗余「运行状态」根键时，「世界」卡片自动回退读取 modules["世界"].layout.projection.world', () => {
+    const worldProjPayload = {
+      schemaVersion: 1,
+      radar: {
+        known: true,
+        updatedAt: 1_765_872_000_000,
+        data: {
+          level: 7,
+          levelProgress: { current: 29, max: 50 },
+          nextRefreshAt: 1_765_874_400_000,
+          claimableCount: 1,
+          items: [
+            {
+              id: 'pin-540-1080',
+              title: '打捞宝箱',
+              quality: 'blue',
+              state: 3,
+              stateName: '待领奖',
+            },
+          ],
+        },
+      },
+      fleet: {
+        known: true,
+        updatedAt: 1_765_872_000_000,
+        data: {
+          current: [
+            {
+              id: 'fleet-1',
+              name: '舰队一',
+              power: 1_501_600,
+              powerText: '150.16万',
+              durability: null,
+              maxDurability: null,
+              state: '空闲中',
+            },
+          ],
+        },
+      },
+      pirate: { known: false, updatedAt: 0, data: null },
+    }
+    const state = applyEvtStateUpdate(createEmptyRuntimeProjectionState(), {
+      success: true,
+      protocol: 2,
+      revision: 3,
+      epoch: 'real-world-1',
+      online: true,
+      limited: false,
+      stale: false,
+      runStatus: 'running',
+      updatedAt: 1_765_872_000_000,
+      unchanged: false,
+      engineType: 'wechat_vision',
+      capabilities: { 世界: 'partial' },
+      modules: {
+        世界: {
+          updatedAt: 1_765_872_000_000,
+          layout: {
+            schemaVersion: 2,
+            projection: {
+              world: worldProjPayload,
+            },
+          },
+        },
+      },
+    })
+    expect(state.modules['运行状态']).toBeUndefined()
+
+    const cards = projectModuleCards({
+      engineType: 'wechat_vision',
+      capabilities: { 世界: 'partial' },
+      projectionState: state,
+      cardPrefs: sanitizeCardPreferences(null),
+    })
+    const worldCard = cards.find((c) => c.module === '世界')!
+    expect(worldCard.capability).toBe('partial')
+    expect(worldCard.isStaticUnimplemented).toBe(false)
+    expect(worldCard.world).toEqual(worldProjPayload)
+    expect(worldCard.world?.radar?.data?.level).toBe(7)
+    expect(worldCard.world?.radar?.data?.levelProgress).toEqual({ current: 29, max: 50 })
+    expect(worldCard.world?.fleet?.data?.current?.[0]?.durability).toBeNull()
+  })
+
   it('卡片偏好清洗剔除旧排除名、自动补齐完整 25 类卡片，并支持拖拽排序、步进调序与显隐切换', () => {
     expect(getCardPrefsStorageKey(42)).toBe('fkssj:evt-cards:v1:42')
 

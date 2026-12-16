@@ -35,14 +35,11 @@ from backend.engine.core.contracts import (
     TaskEligibility,
     TaskEventContribution,
     TaskExecutionDraft,
-    TaskExecutionOutcome,
     TaskRole,
     WithdrawReason,
 )
 from backend.engine.core.executor import (
     DEFAULT_MAX_CONSECUTIVE_NO_CHANGE,
-    TaskPipelineConfig,
-    TaskPipelineExecutor,
 )
 from backend.engine.mock_engine import format_shanghai_datetime
 from backend.engine.modules.island._supply_helpers import (
@@ -52,7 +49,6 @@ from backend.engine.modules.island._supply_helpers import (
     SHORTAGE_MODAL_CLOSE_X_PT,
     capture_frame,
     click_verified_modal_control,
-    dismiss_shortage_modal_if_present,
     extract_free_working_stock,
     live_now_ms,
     ocr_roi,
@@ -62,7 +58,6 @@ from backend.engine.modules.island._supply_helpers import (
     safe_click,
     safe_drag,
     sleep_interruptible,
-    sync_working_stock_to_context,
 )
 from backend.engine.pipeline_types import (
     FarmHarvestSnapshot,
@@ -572,7 +567,6 @@ class FarmHarvestTask(BaseAutonomousTask):
         _ = session
         raise_if_interrupted(ctx)  # type: ignore[arg-type]
         farm_cfg = _resolve_farm_cfg(ctx)
-        legacy = _legacy_ctx(ctx)
 
         runtime_state = await _load_farm_runtime_state(ctx)
         farm_plots = runtime_state.get("farmPlots") or {}
@@ -678,7 +672,6 @@ class FarmHarvestTask(BaseAutonomousTask):
         _ = session
         raise_if_interrupted(ctx)  # type: ignore[arg-type]
         farm_cfg = _resolve_farm_cfg(ctx)
-        legacy = _legacy_ctx(ctx)
 
         ps = entry.panel_session if isinstance(entry.panel_session, Mapping) else {}
         farm_frame: CapturedFrame = ps["farm_frame"]
@@ -1005,7 +998,6 @@ class FarmReplantTask(BaseAutonomousTask):
         ctx: TaskExecutionContext,
     ) -> dict[str, Any]:
         farm_cfg = _resolve_farm_cfg(ctx)
-        legacy = _legacy_ctx(ctx)
         stage1_farm = _resolve_farm_plots_fact(ctx, farm_cfg)
 
         wave_state = ctx.get_module_output(FARM_WAVE_STATE_KEY)
@@ -1200,7 +1192,6 @@ class FarmReplantTask(BaseAutonomousTask):
         _ = session
         raise_if_interrupted(ctx)  # type: ignore[arg-type]
         farm_cfg = _resolve_farm_cfg(ctx)
-        legacy = _legacy_ctx(ctx)
 
         if not farm_cfg.enabled or not farm_cfg.planting_enabled:
             res = FarmReplantResult(
@@ -1267,7 +1258,6 @@ class FarmReplantTask(BaseAutonomousTask):
     ) -> TaskExecutionDraft:
         _ = session
         raise_if_interrupted(ctx)  # type: ignore[arg-type]
-        legacy = _legacy_ctx(ctx)
         ps = entry.panel_session if isinstance(entry.panel_session, Mapping) else {}
         farm_cfg = ps.get("farm_cfg") or _resolve_farm_cfg(ctx)
         wave_state: dict[str, Any] = ps.get("wave_state") or {}
@@ -1279,7 +1269,6 @@ class FarmReplantTask(BaseAutonomousTask):
             ps.get("released_in_progress_deltas") or {}
         )
         existing_plots_raw: dict[str, Any] = dict(ps.get("existing_plots_raw") or {})
-        working_stock: dict[str, int] = dict(ps.get("working_stock") or {})
         yield_per_plot = int(
             ps.get("yield_per_plot")
             or max(1, int(farm_cfg.yield_per_plot or DEFAULT_CROP_YIELD_PER_PLOT))
@@ -1386,7 +1375,6 @@ class FarmReplantTask(BaseAutonomousTask):
             )
 
         # 主体补种路径：逐块贝塞尔拖拽 + 种子扣减/空地减少正交增量核算 + 连续无变化上限中止 + 软抢占
-        cur_frame: CapturedFrame = ps["farm_frame"]
         cur_parsed: Mapping[str, Any] = ps["parsed"]
 
         occupied_indices = {
@@ -1508,7 +1496,6 @@ class FarmReplantTask(BaseAutonomousTask):
 
             consecutive_no_change = 0
             action_evidences.append(ev)
-            cur_frame = post_frame
             cur_parsed = post_parsed
             occupied_indices.add(plot_idx)
 

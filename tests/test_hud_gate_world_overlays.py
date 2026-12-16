@@ -176,3 +176,170 @@ def test_fleet_select_is_still_recognised_when_title_ocr_is_missed() -> None:
     assert res.actions[0].action == "dismiss_world_overlay:fleet_select"
     assert res.actions[0].coords == ((200.0, 260.0),)
     bundle.raw_input.assert_no_forbidden_clicks()
+
+
+def test_promo_poster_with_buy_and_diamond_is_dismissed_safely_not_tripped_as_paid_hazard() -> None:
+    """首充/限时推广海报在扫描区含「购买」「钻石」时由 P2b 安全边缘暗区清场，绝不被 P1w 劫持误熔断。"""
+    import numpy as np
+
+    from backend.vision.calibration import REF_WIN_H, REF_WIN_W
+
+    def setup(bundle):
+        bundle.ocr.register("promo", "poster_banner", [OcrLine("首充送传说英雄", 0.98)])
+        bundle.ocr.register("promo", "poster_lower_note", [OcrLine("首充礼包仅限当前页面购买", 0.97)])
+        _register_scan(
+            bundle,
+            "promo",
+            [
+                ("首充送传说英雄", (200, 320, 620, 380)),
+                ("648钻石", (320, 720, 480, 770)),
+                ("立即购买", (340, 1080, 540, 1130)),
+            ],
+        )
+
+    bundle, res = _run_gate(
+        [
+            ("promo", lambda s: np.full((REF_WIN_H, REF_WIN_W, 3), (70, 80, 100), dtype=np.uint8)),
+            ("clean", make_clean_hud_frame),
+        ],
+        setup,
+    )
+
+    assert res.passed is True
+    assert res.requires_circuit_breaker is False
+    assert [a.action for a in res.actions] == ["dismiss_promo_poster_dim_margin"]
+    bundle.raw_input.assert_no_forbidden_clicks()
+
+
+def test_cross_day_poster_with_buy_and_diamond_is_dismissed_safely() -> None:
+    """跨天活动海报含「购买」「钻石」时仍由 P2 勾选今日不再弹出+暗区收起，不误熔断。"""
+
+    def setup(bundle):
+        bundle.ocr.register("cross_day", "cross_day_checkbox", [OcrLine("今日不再弹出", 0.98)])
+        _register_scan(
+            bundle,
+            "cross_day",
+            [("限时特惠", (260, 340, 560, 390)), ("购买", (360, 880, 460, 920)), ("钻石", (360, 930, 460, 960))],
+        )
+
+    bundle, res = _run_gate(
+        [
+            ("cross_day", lambda s: make_world_popup_frame(card=(125, 240, 770, 1100), button=None, buy_button=(260, 870, 560, 970))),
+            ("clean", make_clean_hud_frame),
+        ],
+        setup,
+    )
+
+    assert res.passed is True
+    assert res.requires_circuit_breaker is False
+    assert [a.action for a in res.actions] == ["dismiss_cross_day_poster"]
+    bundle.raw_input.assert_no_forbidden_clicks()
+
+
+def test_congrats_overlay_with_diamond_reward_is_dismissed_safely_not_tripped() -> None:
+    """`恭喜获得` 遮罩包含「钻石」奖励时由 P1b 底部安全空白关闭，绝不被 P1w 误判为付费子卡熔断。"""
+
+    def setup(bundle):
+        bundle.ocr.register("congrats", "modal_header", [OcrLine("恭喜获得", 0.99)])
+        bundle.ocr.register("congrats", "modal_footer", [OcrLine("点击空白区域关闭", 0.98)])
+        _register_scan(
+            bundle,
+            "congrats",
+            [("恭喜获得", (300, 360, 580, 420)), ("钻石 x50", (360, 760, 520, 810))],
+        )
+
+    bundle, res = _run_gate(
+        [
+            ("congrats", lambda s: make_world_popup_frame(card=(140, 320, 750, 980), button=None)),
+            ("clean", make_clean_hud_frame),
+        ],
+        setup,
+    )
+
+    assert res.passed is True
+    assert res.requires_circuit_breaker is False
+    assert [a.action for a in res.actions] == ["dismiss_congrats_overlay"]
+    bundle.raw_input.assert_no_forbidden_clicks()
+
+
+def test_safe_close_x_modal_containing_buy_text_is_dismissed_by_p1a_not_tripped() -> None:
+    """明确带安全 `✕` 的弹窗即使内容出现「购买」与「钻石」字样，也由 P1a 点击安全 `✕` 关闭，不误熔断。"""
+    from tests.helpers.world_safety_frames import paste_anchor
+
+    def build_modal_with_close_x(store: VisionTemplateStore):
+        img = make_world_popup_frame(card=(125, 240, 770, 1020), button=None, buy_button=(240, 860, 460, 950))
+        paste_anchor(img, store, "hangup_close_x")
+        return img
+
+    def setup(bundle):
+        _register_scan(
+            bundle,
+            "modal_x",
+            [("贸易商店", (300, 280, 520, 330)), ("购买", (300, 875, 390, 915)), ("钻石", (300, 920, 390, 948))],
+        )
+
+    bundle, res = _run_gate(
+        [
+            ("modal_x", build_modal_with_close_x),
+            ("clean", make_clean_hud_frame),
+        ],
+        setup,
+    )
+
+    assert res.passed is True
+    assert res.requires_circuit_breaker is False
+    assert [a.action for a in res.actions] == ["dismiss_safe_close_x:hangup_close_x"]
+    bundle.raw_input.assert_no_forbidden_clicks()
+
+
+def test_red_back_subpanel_containing_buy_and_diamond_is_dismissed_by_p3a_not_tripped() -> None:
+    """左下角可见红返回的常规子面板即使含「购买」与「钻石」，仍由 P3a 红返回安全退出，不误熔断。"""
+    from tests.helpers.world_safety_frames import paste_anchor
+
+    def build_red_back_panel(store: VisionTemplateStore):
+        img = make_world_popup_frame(card=(125, 240, 770, 1020), button=None, buy_button=(240, 860, 460, 950))
+        paste_anchor(img, store, "red_back_btn")
+        return img
+
+    def setup(bundle):
+        _register_scan(
+            bundle,
+            "subpanel",
+            [("购买", (300, 875, 390, 915)), ("钻石", (300, 920, 390, 948))],
+        )
+
+    bundle, res = _run_gate(
+        [
+            ("subpanel", build_red_back_panel),
+            ("clean", make_clean_hud_frame),
+        ],
+        setup,
+    )
+
+    assert res.passed is True
+    assert res.requires_circuit_breaker is False
+    assert [a.action for a in res.actions] == ["click_red_back_btn"]
+    bundle.raw_input.assert_no_forbidden_clicks()
+
+
+def test_classify_world_overlay_requires_world_card_and_buy_plus_diamond_dual_features() -> None:
+    """无世界卡片或仅出现单个「钻石」/「购买」而不具备双特征时，绝不误判 `paid_hazard_subcard`。"""
+    import numpy as np
+
+    from backend.vision.calibration import REF_WIN_H, REF_WIN_W
+
+    store = VisionTemplateStore()
+    blank = np.full((REF_WIN_H, REF_WIN_W, 3), (70, 80, 100), dtype=np.uint8)
+    card_only = make_world_popup_frame(card=(125, 240, 770, 1020), button=None)
+    bundle = build_offline_platform_ports(
+        frames=[("blank_buy", blank), ("card_diamond_only", card_only), ("card_buy_only", card_only)],
+        template_store=store,
+        jitter_scale=0.0,
+    )
+    _register_scan(bundle, "blank_buy", [("购买", (300, 875, 390, 915)), ("钻石", (300, 920, 390, 948))])
+    _register_scan(bundle, "card_diamond_only", [("钻石奖励", (300, 500, 460, 540))])
+    _register_scan(bundle, "card_buy_only", [("购买说明", (300, 500, 460, 540))])
+
+    assert bundle.vision.classify_world_overlay(blank, frame_id="blank_buy") is None
+    assert bundle.vision.classify_world_overlay(card_only, frame_id="card_diamond_only") is None
+    assert bundle.vision.classify_world_overlay(card_only, frame_id="card_buy_only") is None

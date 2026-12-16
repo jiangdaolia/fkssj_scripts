@@ -18,7 +18,7 @@ PETROL_PER_FLEET: int = 500
 DEFAULT_MAX_FLEETS: int = 3
 
 _FULLWIDTH = str.maketrans("０１２３４５６７８９，．／：", "0123456789,./:")
-_POWER_UNIT_RE = re.compile(r"(\d{1,3})(?:[.,](\d{1,2}))?\s*(万|亿)")
+_POWER_UNIT_RE = re.compile(r"(?<!\d)(\d+)(?:[.,](\d{1,2}))?\s*(万|亿)")
 _PLAIN_INT_RE = re.compile(r"(?<![\d:.,])(\d{1,3}(?:,\d{3})+|\d{4,})(?![\d:])")
 _COARSE_WAN_RE = re.compile(r"(\d+)(?:[.,](\d+))?\s*万")
 _UNIT_SCALE: dict[str, int] = {"万": 10_000, "亿": 100_000_000}
@@ -43,7 +43,12 @@ def parse_fleet_power(text: str) -> int | None:
         return None
     match = _POWER_UNIT_RE.search(norm)
     if match is not None:
-        return _scaled(match.group(1), match.group(2), _UNIT_SCALE[match.group(3)])
+        int_part, frac_part, unit = match.group(1), match.group(2), match.group(3)
+        if unit == "万" and len(int_part) in (4, 5) and int_part.startswith("12"):
+            int_part = int_part[2:]
+        elif len(int_part) > 3:
+            int_part = int_part[-3:]
+        return _scaled(int_part, frac_part, _UNIT_SCALE[unit])
     plain = _PLAIN_INT_RE.search(norm)
     if plain is not None:
         return int(plain.group(1).replace(",", ""))
