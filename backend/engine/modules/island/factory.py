@@ -388,12 +388,18 @@ def parse_recipe_ingredient_stocks(
     parsed_fracs: list[tuple[int, int, int, int, str]] = []
     for idx, line in enumerate(lines):
         txt = line.text.strip()
-        if not txt or "库存" in txt or "万" in txt:
+        if not txt or "库存" in txt:
             continue
-        frac = parse_fraction(txt)
-        if frac is None:
-            continue
-        owned, need = int(frac[0]), int(frac[1])
+        if "万" in txt:
+            m_wan = re.search(r"(\d+(?:\.\d+)?)\s*万\s*/\s*(\d+)", txt)
+            if not m_wan:
+                continue
+            owned, need = int(round(float(m_wan.group(1)) * 10000)), int(m_wan.group(2))
+        else:
+            frac = parse_fraction(txt)
+            if frac is None:
+                continue
+            owned, need = int(frac[0]), int(frac[1])
         if owned < 0 or need <= 0:
             continue
         x1 = int(line.bbox[0]) if line.bbox is not None else idx * 100
@@ -885,6 +891,11 @@ _FACTORY_PRODUCE_DESCRIPTOR = TaskDescriptor(
             hard=False,
             description="每日固定减时校准事实（软依赖：缺失或降级时按默认配方耗时安全继续）",
         ),
+        FactRequirement(
+            fact_key="island.farm:plots",
+            hard=False,
+            description="农田收割建账快照（软依赖：农田开启时先收熟田建账，使选种厂三层分配精准感知农作物实时库存与红条满仓）",
+        ),
     ),
     leaves_clean_hud=True,
 )
@@ -1281,6 +1292,7 @@ class FactoryCollectTask(BaseAutonomousTask):
             latest_panel_frame = frame
             slot1_matched_item = ""
             bldg_stock_cap: int | None = None
+            oasis_seed_observed: int | None = None
 
             if green_cells and ordered_bldg_recipes:
                 bldg_stock: dict[str, int] = {}
@@ -1326,6 +1338,16 @@ class FactoryCollectTask(BaseAutonomousTask):
                         bldg_stock_cap is None or live_cap > bldg_stock_cap
                     ):
                         bldg_stock_cap = live_cap
+                    if official_name == "选种厂" and oasis_seed_observed is None:
+                        ing_lines = ocr_roi(
+                            ctx,
+                            latest_panel_frame,
+                            FACTORY_INGREDIENTS_ROI,
+                            roi_name="factory_recipe_ingredients",  # type: ignore[arg-type]
+                        )
+                        obs_ing = parse_recipe_ingredient_stocks(ing_lines, rec_node)
+                        if "绿洲原种" in obs_ing:
+                            oasis_seed_observed = max(0, int(obs_ing["绿洲原种"]))
 
                 if len(ordered_bldg_recipes) > 10 and (
                     (level is not None and level > 10) or tenth_unlocked
@@ -1401,6 +1423,32 @@ class FactoryCollectTask(BaseAutonomousTask):
                 live_cap = parse_detail_stock_cap(detail_lines)
                 if live_cap is not None:
                     bldg_stock_cap = live_cap
+                if official_name == "选种厂" and ordered_bldg_recipes:
+                    ing_lines = ocr_roi(
+                        ctx,
+                        frame,
+                        FACTORY_INGREDIENTS_ROI,
+                        roi_name="factory_recipe_ingredients",  # type: ignore[arg-type]
+                    )
+                    obs_ing = parse_recipe_ingredient_stocks(
+                        ing_lines, ordered_bldg_recipes[0]
+                    )
+                    if "绿洲原种" in obs_ing:
+                        oasis_seed_observed = max(0, int(obs_ing["绿洲原种"]))
+                    inferred_unlocked = {
+                        item
+                        for item in bldg_stock
+                        if item in ctx.recipes
+                        and ctx.recipes[item].building_official == "选种厂"
+                    }
+                    if not inferred_unlocked and level is not None:
+                        inferred_unlocked = {
+                            node.item
+                            for node in ordered_bldg_recipes
+                            if node.unlock_level is None or node.unlock_level <= level
+                        }
+                    if inferred_unlocked:
+                        unlocked_accum[official_name] = frozenset(inferred_unlocked)
 
                 queue_lines = ocr_roi(
                     ctx, frame, FACTORY_QUEUE_ROI, roi_name="factory_queue"  # type: ignore[arg-type]
@@ -1437,6 +1485,8 @@ class FactoryCollectTask(BaseAutonomousTask):
             if prev_fac is not None:
                 for old_it, old_q in prev_fac.in_progress.items():
                     in_prog_accum[old_it] = max(0, in_prog_accum.get(old_it, 0) - old_q)
+            for rec_node in ordered_bldg_recipes:
+                in_prog_accum.pop(rec_node.item, None)
 
             factories[official_name] = FactoryBuildingSnapshot(
                 official_name=official_name,
@@ -1454,6 +1504,8 @@ class FactoryCollectTask(BaseAutonomousTask):
             if bldg_stock_cap is not None:
                 stock_cap_accum[official_name] = bldg_stock_cap
             stock_accum.update(bldg_stock)
+            if oasis_seed_observed is not None:
+                stock_accum["绿洲原种"] = oasis_seed_observed
             for item_name, qty in bldg_in_progress.items():
                 in_prog_accum[item_name] = in_prog_accum.get(item_name, 0) + qty
             free_slots_accum[official_name] = free_slots
@@ -1678,6 +1730,51 @@ def _resolve_unlocked_items_by_building_fac(
     return result
 
 
+def _resolve_seed_stock_cap_fac(
+    ctx: TaskExecutionContext | CycleContext,
+) -> int | None:
+    """读取一趟收货建账实测采得的选种厂动态库存上限（未观测时返回 None）。"""
+    sources: list[Mapping[str, object]] = []
+    if getattr(ctx, "fact_store", None) is not None and hasattr(ctx.fact_store, "get_value"):
+        raw = ctx.fact_store.get_value(FACT_FACTORY_SNAPSHOT)
+        if isinstance(raw, Mapping):
+            sources.append(raw)
+    out = ctx.get_module_output("island.factory:collect")
+    if isinstance(out, Mapping):
+        sources.append(out)
+    for src in sources:
+        direct = src.get("seed_stock_cap")
+        if isinstance(direct, int) and direct > 0:
+            return direct
+        caps_map = src.get("stock_cap_by_building")
+        if isinstance(caps_map, Mapping):
+            val = caps_map.get("选种厂")
+            if isinstance(val, int) and val > 0:
+                return val
+        facs = src.get("factories")
+        if isinstance(facs, Mapping):
+            sf_snap = facs.get("选种厂")
+            cap = getattr(sf_snap, "stock_cap", None)
+            if isinstance(cap, int) and cap > 0:
+                return cap
+    return None
+
+
+def _resolve_farm_red_full_crops_fac(
+    ctx: TaskExecutionContext | CycleContext,
+) -> frozenset[str]:
+    """读取同波次 `island.farm:plots` 前置事实中命中左上角红条满仓的农作物品种。"""
+    farm_snap: object = None
+    if getattr(ctx, "fact_store", None) is not None and hasattr(ctx.fact_store, "get_value"):
+        farm_snap = ctx.fact_store.get_value("island.farm:plots")
+    if farm_snap is None:
+        farm_snap = ctx.get_module_output("island.farm:harvest")
+    flags = getattr(farm_snap, "crop_full_flags", None)
+    if isinstance(flags, Mapping):
+        return frozenset(str(k).strip() for k, v in flags.items() if v and str(k).strip())
+    return frozenset()
+
+
 def _plan_seed_factory_three_tier_fac(
     ctx: TaskExecutionContext | CycleContext,
     *,
@@ -1691,15 +1788,21 @@ def _plan_seed_factory_three_tier_fac(
     proj = _resolve_projection_fac(ctx)
     item_rank: dict[str, int] = {}
     idle_gaps: dict[str, Any] = {}
+    red_full_crops = _resolve_farm_red_full_crops_fac(ctx)
     if ctx.ledger is not None and ctx.ledger.gap_plan is not None:
         item_rank = dict(ctx.ledger.gap_plan.item_best_source_rank)
-        idle_gaps = dict(ctx.ledger.gap_plan.idle_farm_crop_gaps)
+        idle_gaps = {
+            crop_name: gap
+            for crop_name, gap in ctx.ledger.gap_plan.idle_farm_crop_gaps.items()
+            if crop_name not in red_full_crops
+        }
     crop_total: dict[str, int] = {}
     if ctx.ledger is not None:
         for crop in CANONICAL_CROP_ORDER:
             crop_total[crop] = (
                 ctx.ledger.stock.get(crop, 0) + ctx.ledger.in_progress.get(crop, 0)
             )
+    live_seed_cap = _resolve_seed_stock_cap_fac(ctx)
     return plan_seed_factory_three_tier(
         proj,
         seed_inventory=working_stock,
@@ -1709,7 +1812,7 @@ def _plan_seed_factory_three_tier_fac(
         idle_farm_crop_gaps=idle_gaps,
         crop_stock_total=crop_total,
         unlocked_seeds=unlocked_seeds,
-        stock_cap=proj.native_stock_cap,
+        stock_cap=live_seed_cap if live_seed_cap is not None else proj.native_stock_cap,
         item_best_source_rank=item_rank,
         max_queue_slots=DEFAULT_SEED_FACTORY_QUEUE_CAPACITY,
     )
@@ -2326,6 +2429,18 @@ class FactoryProduceTask(BaseAutonomousTask):
 
             # 选种厂三层产能分配（ADR-0016 / #127）：刚性请求 -> 农田喂田 -> 全品类满仓，单源共用规划器
             if official_name == "选种厂" and not preempted_now and not no_change_limit_hit:
+                if "绿洲原种" not in working_stock and bldg_ordered_recipes:
+                    ing_lines = ocr_roi(
+                        ctx,
+                        frame,
+                        FACTORY_INGREDIENTS_ROI,
+                        roi_name="factory_recipe_ingredients",  # type: ignore[arg-type]
+                    )
+                    obs_ing = parse_recipe_ingredient_stocks(
+                        ing_lines, bldg_ordered_recipes[0]
+                    )
+                    if "绿洲原种" in obs_ing:
+                        working_stock["绿洲原种"] = max(0, int(obs_ing["绿洲原种"]))
                 unlocked_map = _resolve_unlocked_items_by_building_fac(ctx)
                 unlocked_seeds: Collection[str] | None = unlocked_map.get("选种厂")
                 seed_plan = _plan_seed_factory_three_tier_fac(
@@ -3101,6 +3216,11 @@ class FactoryProduceTask(BaseAutonomousTask):
             updated_free_slots[b_name] = b_res.free_slots_after
             if b_name in updated_factories:
                 old_snap = updated_factories[b_name]
+                merged_b_in_prog = dict(old_snap.in_progress)
+                for q_item, q_cnt in b_res.long_mandatory_queued.items():
+                    merged_b_in_prog[q_item] = merged_b_in_prog.get(q_item, 0) + int(q_cnt)
+                for q_item, q_cnt in b_res.long_idle_queued.items():
+                    merged_b_in_prog[q_item] = merged_b_in_prog.get(q_item, 0) + int(q_cnt)
                 updated_factories[b_name] = FactoryBuildingSnapshot(
                     official_name=old_snap.official_name,
                     short_name=old_snap.short_name,
@@ -3110,7 +3230,7 @@ class FactoryProduceTask(BaseAutonomousTask):
                     stock={
                         k: updated_stock.get(k, v) for k, v in old_snap.stock.items()
                     },
-                    in_progress=old_snap.in_progress,
+                    in_progress=merged_b_in_prog,
                     queue_occupied=max(
                         0, old_snap.queue_capacity - b_res.free_slots_after
                     ),
