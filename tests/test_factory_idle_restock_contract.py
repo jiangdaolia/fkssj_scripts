@@ -1893,3 +1893,163 @@ def test_idle_restock_live_entry_resets_camera_observes_hud_under_no_deps_and_sk
     # 3) 自盘点经过选种厂时绝不逐格点击种子详情卡
     assert not any("inspect_recipe:选种厂:" in lb for lb in click_labels)
 
+
+def test_parse_recipe_ingredient_stocks_supports_name_unique_need_and_positional_match() -> None:
+    """校验「生产所需」分数解析：支持显式原料名、唯一分母匹配（酒精/爆米花）与左到右同分母对齐（日用品），并忽略库存行与歧义分母。"""
+    from backend.engine.modules.island.factory import parse_recipe_ingredient_stocks
+    from backend.engine.recipe_dag import DEFAULT_RECIPE_CATALOG
+
+    # 1) 酒精（小麦:3, 玻璃:20, 木材:20）：仅凭无中文标签的实机分数行即可唯一命中 小麦=120，并按左到右匹配 玻璃/木材
+    alcohol_node = DEFAULT_RECIPE_CATALOG["酒精"]
+    parsed_alcohol = parse_recipe_ingredient_stocks(
+        [
+            OcrLine("生产所需", 1.0, bbox=(584, 1274, 708, 1306)),
+            OcrLine("120/3", 1.0, bbox=(490, 1392, 560, 1416)),
+            OcrLine("2631/20", 1.0, bbox=(610, 1392, 700, 1416)),
+            OcrLine("2587/20", 1.0, bbox=(735, 1392, 825, 1416)),
+        ],
+        alcohol_node,
+    )
+    assert parsed_alcohol == {"小麦": 120, "玻璃": 2631, "木材": 2587}
+
+    # 2) 日用品（玻璃:20, 废金属:20）：真机实测截图布局 2451/20（左）+ 1868/20（右）
+    daily_node = DEFAULT_RECIPE_CATALOG["日用品"]
+    parsed_daily = parse_recipe_ingredient_stocks(
+        [
+            OcrLine("库存: 48/50", 1.0, bbox=(250, 1390, 410, 1416)),
+            OcrLine("1868/20", 1.0, bbox=(678, 1393, 764, 1417)),
+            OcrLine("2451/20", 1.0, bbox=(532, 1392, 620, 1416)),
+        ],
+        daily_node,
+    )
+    assert parsed_daily == {"玻璃": 2451, "废金属": 1868}
+
+    # 3) 爆米花（玉米:3, 粗纸:2）：即便只识别到玉米分数，唯一分母也能安全命中 玉米=80
+    popcorn_node = DEFAULT_RECIPE_CATALOG["爆米花"]
+    assert parse_recipe_ingredient_stocks(
+        [OcrLine("80/3", 0.99, bbox=(530, 1392, 600, 1416))],
+        popcorn_node,
+    ) == {"玉米": 80}
+
+    # 4) 显式名称匹配优先
+    assert parse_recipe_ingredient_stocks(
+        [OcrLine("小麦: 45/5", 0.99)],
+        DEFAULT_RECIPE_CATALOG["面包"],
+    ) == {"小麦": 45}
+
+
+def test_idle_restock_self_scan_reads_crop_ingredients_and_queues_crop_kitchen_under_no_deps() -> None:
+    """--no-deps 独立单跑农作物厨房：零 --inject-stock，自盘点从详情卡右下角「生产所需」读出小麦/玉米后成功给农作物厨房排产。"""
+    from backend.engine.modules.island.factory import (
+        FACTORY_RECIPE_COL_X1S,
+        FACTORY_RECIPE_COL_X2S,
+        FACTORY_RECIPE_ROW_Y1S,
+        FACTORY_RECIPE_ROW_Y2S,
+    )
+
+    tpl_store = VisionTemplateStore()
+    hud_frame = synthesize_clean_hud_frame(tpl_store)
+    fac_green = _make_factory_panel_frame(tpl_store).copy()
+    # 涂亮前 2 格（农作物厨房 slot 0 = 酒精, slot 1 = 面包）
+    for col_idx in (0, 1):
+        fac_green[
+            FACTORY_RECIPE_ROW_Y1S[0] : FACTORY_RECIPE_ROW_Y2S[0],
+            FACTORY_RECIPE_COL_X1S[col_idx] : FACTORY_RECIPE_COL_X2S[col_idx],
+        ] = (40, 220, 40)
+
+    cfg = _default_cfg()
+    cfg["island"]["factory"]["enabled"] = True
+    cfg["island"]["factory"]["produce"] = True
+    cfg["island"]["factory"]["keepStock"] = 50
+
+    mod = IslandFactoryModule()
+    reg = ModuleRegistry([mod])
+    unit = reg.get_task_unit("island.factory:idle_restock")
+    assert unit is not None
+
+    ui: dict[str, Any] = {
+        "screen": "hud",
+        "selected_recipe": "酒精",
+        "queued": {"酒精": 0, "面包": 0},
+    }
+    harness = build_contract_offline_context(
+        frames=[("hud", hud_frame)],
+        registry=reg,
+        template_store=tpl_store,
+        desired_config=cfg,
+    )
+    orig_cap = harness.bundle.window.capture_frame
+    orig_click = harness.bundle.raw_input.click
+
+    def _cap():
+        base = orig_cap()
+        return type(base)(
+            frame_bgr=fac_green if ui["screen"] == "factory" else hud_frame,
+            timestamp_s=base.timestamp_s,
+            frame_id=f"{ui['screen']}_{ui['selected_recipe']}",
+            geometry=base.geometry,
+            sidebar_expanded=False,
+        )
+
+    def _click(x: float, y: float, *, safe_radius_px=None, label: str = "") -> None:
+        orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
+        if "open_start_factory" in label:
+            ui["screen"] = "factory"
+        elif "inspect_recipe:农作物厨房:酒精" in label or "select_recipe:农作物厨房:酒精" in label:
+            ui["selected_recipe"] = "酒精"
+        elif "inspect_recipe:农作物厨房:面包" in label or "select_recipe:农作物厨房:面包" in label:
+            ui["selected_recipe"] = "面包"
+        elif "stage4:produce:农作物厨房:酒精" in label:
+            ui["queued"]["酒精"] += 1
+        elif "stage4:produce:农作物厨房:面包" in label:
+            ui["queued"]["面包"] += 1
+        elif "close_factory_panel" in label:
+            ui["screen"] = "hud"
+
+    def _ocr(_roi: Any, _fid: str | None, roi_name: str | None, _bbox: Any) -> list[OcrLine]:
+        if ui["screen"] == "hud":
+            if roi_name == "basic_materials_bar":
+                return [
+                    OcrLine("鱼: 3000/3800", 0.99),
+                    OcrLine("塑料: 3000/3800", 0.99),
+                    OcrLine("木材: 3000/3800", 0.99),
+                    OcrLine("碎布: 3000/3800", 0.99),
+                    OcrLine("废金属: 3000/3800", 0.99),
+                    OcrLine("玻璃: 3000/3800", 0.99),
+                    OcrLine("海藻: 3000/3800", 0.99),
+                ]
+            return []
+        if roi_name == "factory_title":
+            return [OcrLine("农作物厨房 2级", 0.99)]
+        if roi_name == "factory_detail":
+            if ui["selected_recipe"] == "酒精":
+                return [OcrLine("酒精", 0.99), OcrLine("库存: 49/50", 0.99)]
+            return [OcrLine("面包", 0.99), OcrLine("库存: 48/50", 0.99)]
+        if roi_name == "factory_recipe_ingredients":
+            if ui["selected_recipe"] == "酒精":
+                return [
+                    OcrLine("120/3", 0.99, bbox=(490, 1392, 560, 1416)),
+                    OcrLine("3000/20", 0.99, bbox=(610, 1392, 700, 1416)),
+                    OcrLine("3000/20", 0.99, bbox=(735, 1392, 825, 1416)),
+                ]
+            return [OcrLine("120/5", 0.99, bbox=(532, 1392, 620, 1416))]
+        if roi_name == "factory_slot1_countdown" and sum(ui["queued"].values()) > 0:
+            return [OcrLine("15分00秒", 0.99)]
+        return []
+
+    harness.bundle.window.capture_frame = _cap  # type: ignore[method-assign]
+    harness.bundle.raw_input.click = _click  # type: ignore[method-assign]
+    harness.bundle.ocr._resolver = _ocr
+
+    runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    rep = asyncio.run(runner.run_task_unit(unit, harness.ctx, no_deps=True))
+
+    assert rep.ok is True
+    assert rep.pipeline_report is not None
+    assert rep.pipeline_report.outcome.made_progress is True
+    # 读出小麦=120 后，农作物厨房成功排入酒精(缺1)与面包(缺2)
+    assert ui["queued"]["酒精"] == 1
+    assert ui["queued"]["面包"] == 2
+    assert harness.ledger.stock["小麦"] == 120 - 3 - 10
+
+

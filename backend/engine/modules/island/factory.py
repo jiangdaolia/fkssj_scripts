@@ -105,6 +105,7 @@ FACTORY_CLAIMABLE_PT: tuple[float, float] = (720.0, 580.0)
 FACTORY_TITLE_ROI: tuple[int, int, int, int] = (200, 718, 700, 788)
 FACTORY_CLAIMABLE_ROI: tuple[int, int, int, int] = (620, 560, 840, 690)
 FACTORY_DETAIL_ROI: tuple[int, int, int, int] = (220, 1260, 500, 1440)
+FACTORY_INGREDIENTS_ROI: tuple[int, int, int, int] = (460, 1260, 860, 1445)
 FACTORY_QUEUE_ROI: tuple[int, int, int, int] = (110, 795, 845, 920)
 FACTORY_SLOT1_COUNTDOWN_ROI: tuple[int, int, int, int] = (40, 895, 160, 945)
 
@@ -343,6 +344,91 @@ def parse_detail_stock_quantity(lines: list[OcrLine]) -> int | None:
         if frac is not None:
             return int(frac[0])
     return None
+
+
+def parse_recipe_ingredient_stocks(
+    lines: Sequence[OcrLine],
+    node: RecipeNode | None,
+) -> dict[str, int]:
+    """从配方详情卡右下角「生产所需」ROI（`owned/need` 分数行）解析各原料当前拥有数量。
+
+    匹配顺序（确定性且防错配）：
+    1. 文本含显式原料名（如 `小麦: 120/3`）直接匹配；
+    2. 分母 `need` 在未匹配原料中唯一对应某个 `(ing_name, req_qty)` 时直接匹配；
+    3. 剩余未匹配分数按 `bbox.x1` 从左到右与剩余未匹配原料数量一致且逐项 `need == req_qty` 时按序匹配。
+    """
+    if node is None or not node.ingredients or not lines:
+        return {}
+
+    parsed_fracs: list[tuple[int, int, int, int, str]] = []
+    for idx, line in enumerate(lines):
+        txt = line.text.strip()
+        if not txt or "库存" in txt or "万" in txt:
+            continue
+        frac = parse_fraction(txt)
+        if frac is None:
+            continue
+        owned, need = int(frac[0]), int(frac[1])
+        if owned < 0 or need <= 0:
+            continue
+        x1 = int(line.bbox[0]) if line.bbox is not None else idx * 100
+        parsed_fracs.append((x1, idx, owned, need, txt))
+
+    if not parsed_fracs:
+        return {}
+
+    parsed_fracs.sort(key=lambda item: (item[0], item[1]))
+    matched: dict[str, int] = {}
+    remaining_ings: list[tuple[str, int]] = [
+        (ing, int(req)) for ing, req in node.ingredients if int(req) > 0
+    ]
+    remaining_fracs: list[tuple[int, int, int, int, str]] = []
+
+    # Pass 1: 显式名称匹配
+    for frac_entry in parsed_fracs:
+        _x1, _idx, owned, _need, txt = frac_entry
+        hit_idx: int | None = None
+        for i, (ing_name, _req_qty) in enumerate(remaining_ings):
+            if ing_name in txt:
+                hit_idx = i
+                break
+        if hit_idx is not None:
+            ing_name, _ = remaining_ings.pop(hit_idx)
+            matched[ing_name] = max(0, owned)
+        else:
+            remaining_fracs.append(frac_entry)
+
+    # Pass 2: 分母 need 唯一匹配（循环收敛直到无新唯一命中）
+    progressed = True
+    while progressed and remaining_fracs and remaining_ings:
+        progressed = False
+        next_fracs: list[tuple[int, int, int, int, str]] = []
+        for frac_entry in remaining_fracs:
+            _x1, _idx, owned, need, _txt = frac_entry
+            cand_indices = [
+                i for i, (_ing, req_qty) in enumerate(remaining_ings) if req_qty == need
+            ]
+            if len(cand_indices) == 1:
+                ing_name, _ = remaining_ings.pop(cand_indices[0])
+                matched[ing_name] = max(0, owned)
+                progressed = True
+            else:
+                next_fracs.append(frac_entry)
+        remaining_fracs = next_fracs
+
+    # Pass 3: 从左到右位置精确对齐（要求个数一致且每项分母严格相等）
+    if (
+        remaining_fracs
+        and len(remaining_fracs) == len(remaining_ings)
+        and all(
+            frac_entry[3] == req_qty
+            for frac_entry, (_ing, req_qty) in zip(remaining_fracs, remaining_ings)
+        )
+    ):
+        for frac_entry, (ing_name, _req_qty) in zip(remaining_fracs, remaining_ings):
+            matched[ing_name] = max(0, frac_entry[2])
+
+    return matched
 
 
 def recipe_slot_point(
@@ -3137,6 +3223,42 @@ def _merge_hud_basic_materials_into_inventory_fac(
             working_inventory[mat_name] = max(0, int(qty))
 
 
+def _observe_recipe_detail_ingredients_fac(
+    ctx: TaskExecutionContext,
+    frame: CapturedFrame,
+    rec_node: RecipeNode,
+    working_inventory: dict[str, int],
+) -> None:
+    """自盘点点击配方格后，按需从详情卡右下角「生产所需」顺手观测农作物或缺失原料的现存数量。"""
+    needs_ing_ocr = False
+    for ing_name, req_qty in rec_node.ingredients:
+        if req_qty <= 0:
+            continue
+        ing_node = ctx.recipes.get(ing_name)
+        if ing_node is None:
+            continue
+        if ing_node.category == "crop" or ing_name not in working_inventory:
+            needs_ing_ocr = True
+            break
+    if not needs_ing_ocr:
+        return
+    ing_lines = ocr_roi(
+        ctx,
+        frame,
+        FACTORY_INGREDIENTS_ROI,
+        roi_name="factory_recipe_ingredients",  # type: ignore[arg-type]
+    )
+    observed = parse_recipe_ingredient_stocks(ing_lines, rec_node)
+    for ing_name, qty in observed.items():
+        ing_node = ctx.recipes.get(ing_name)
+        if ing_node is None:
+            continue
+        if ing_node.category == "crop" or ing_name not in working_inventory:
+            working_inventory[ing_name] = max(0, int(qty))
+            if ctx.ledger is not None:
+                ctx.observe_live_stock(ing_name, int(qty))
+
+
 def _has_producible_crafted_upstream_fac(
     node: RecipeNode,
     recipes: Mapping[str, RecipeNode],
@@ -3708,6 +3830,12 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                             qty = parse_detail_stock_quantity(d_lines)
                             if qty is not None:
                                 bldg_stock[rec_node.item] = max(0, qty)
+                            _observe_recipe_detail_ingredients_fac(
+                                ctx,
+                                latest_panel_frame,
+                                rec_node,
+                                working_inventory,
+                            )
 
                         if len(ordered_bldg_recipes) > 10 and (
                             (level is not None and level > 10) or tenth_unlocked
@@ -3757,6 +3885,12 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                                 qty = parse_detail_stock_quantity(d_lines)
                                 if qty is not None:
                                     bldg_stock[rec_node.item] = max(0, qty)
+                                _observe_recipe_detail_ingredients_fac(
+                                    ctx,
+                                    latest_panel_frame,
+                                    rec_node,
+                                    working_inventory,
+                                )
 
                         slot_items = identify_queue_slots_self_referenced(
                             frame.frame_bgr, templates
