@@ -9,6 +9,11 @@
 
       uv run --with pyobjc-framework-Vision --with pyobjc-framework-Quartz \
           python -m tests.helpers.world_radar_fixtures --record-ocr
+
+  仅增量补录新增 ROI（其余 ROI 转录原样保留，避免无关 diff）：
+
+      uv run --with pyobjc-framework-Vision --with pyobjc-framework-Quartz \
+          python -m tests.helpers.world_radar_fixtures --record-ocr-rois world_gasoline,world_fleet_bar
 """
 
 from __future__ import annotations
@@ -114,6 +119,7 @@ def register_recorded_ocr(ocr: FixtureOcrBackend) -> None:
 
 
 def _recording_rois() -> dict[str, tuple[int, int, int, int]]:
+    from backend.engine.modules.world import layout as world_layout
     from backend.vision import hud_gate
     from backend.vision.pipeline import WORLD_SAFETY_OCR_ROIS
 
@@ -127,25 +133,39 @@ def _recording_rois() -> dict[str, tuple[int, int, int, int]]:
             "cross_day_checkbox": hud_gate.CROSS_DAY_CHECKBOX_ROI,
             "poster_banner": hud_gate.POSTER_BANNER_ROI,
             "poster_lower_note": hud_gate.POSTER_LOWER_NOTE_ROI,
+            # Issue #104：世界大地图零弹窗读数（顶栏粗汽油 / 左下「我的舰队」条）
+            "world_gasoline": world_layout.WORLD_GASOLINE_ROI,
+            "world_fleet_bar": world_layout.WORLD_FLEET_BAR_ROI,
         }
     )
     return rois
 
 
-def record_ocr_transcripts() -> Path:  # pragma: no cover - 仅本机 macOS + pyobjc Vision 手动录制
+def record_ocr_transcripts(only_rois: tuple[str, ...] = ()) -> Path:  # pragma: no cover - 仅本机 macOS + pyobjc Vision 手动录制
+    """录制逐帧逐 ROI 转录；`only_rois` 非空时仅增量录制指定 ROI 并合并进既有转录（其余 ROI 原样保留）。"""
     from backend.vision.calibration import crop_ref
     from backend.vision.macos.ocr import AppleVisionOcrBackend
 
     backend = AppleVisionOcrBackend()
     rois = _recording_rois()
+    existing: dict[str, Any] | None = None
+    if only_rois:
+        unknown = [name for name in only_rois if name not in rois]
+        if unknown:
+            raise KeyError(f"unknown recording ROI(s): {unknown}")
+        existing = load_ocr_transcripts()
     frames_out: dict[str, dict[str, list[list[Any]]]] = {}
     for frame_id, img in load_world_radar_frames().items():
         per_roi: dict[str, list[list[Any]]] = {}
+        if existing is not None:
+            per_roi = {k: v for k, v in existing["frames"].get(frame_id, {}).items() if k not in only_rois}
         for roi_name, roi in rois.items():
+            if only_rois and roi_name not in only_rois:
+                continue
             lines = backend.recognize(crop_ref(img, *roi), frame_id=frame_id, roi_name=roi_name, roi_bbox=roi)
             if lines:
                 per_roi[roi_name] = [[ln.text, round(float(ln.confidence), 3), list(ln.bbox)] for ln in lines]
-        frames_out[frame_id] = per_roi
+        frames_out[frame_id] = {name: per_roi[name] for name in rois if name in per_roi}
     payload = {
         "schemaVersion": 1,
         "source": "Apple Vision VNRecognizeTextRequest (zh-Hans, en-US; accurate; usesLanguageCorrection=False)",
@@ -188,6 +208,9 @@ def _dump_transcripts(payload: dict[str, Any]) -> str:
 if __name__ == "__main__":  # pragma: no cover
     if "--record-ocr" in sys.argv[1:]:
         print(record_ocr_transcripts())
+    elif "--record-ocr-rois" in sys.argv[1:]:
+        names = sys.argv[sys.argv.index("--record-ocr-rois") + 1]
+        print(record_ocr_transcripts(tuple(n.strip() for n in names.split(",") if n.strip())))
     elif "--reformat-ocr" in sys.argv[1:]:
         OCR_TRANSCRIPT_PATH.write_text(_dump_transcripts(load_ocr_transcripts()), encoding="utf-8")
         print(OCR_TRANSCRIPT_PATH)
