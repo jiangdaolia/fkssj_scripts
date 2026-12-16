@@ -79,6 +79,7 @@ from backend.engine.pipeline_types import (
     FixedReductionCalibration,
 )
 from backend.engine.recipe_dag import (
+    CANONICAL_CROP_ORDER,
     DEFAULT_INSTANT_CRAFT_THRESHOLD_SECONDS,
     FACTORY_OFFICIAL_TO_SHORT,
     RecipeNode,
@@ -86,6 +87,11 @@ from backend.engine.recipe_dag import (
     normalize_factory_to_short,
     plan_arsenal_factory_restock,
     plan_seed_factory_restock,
+)
+from backend.engine.seed_factory_planner import (
+    DEFAULT_SEED_FACTORY_QUEUE_CAPACITY,
+    SeedFactoryPlan,
+    plan_seed_factory_three_tier,
 )
 from backend.engine.scheduling_projector import project_scheduling_config
 from backend.vision.pipeline import parse_fraction
@@ -343,6 +349,25 @@ def parse_detail_stock_quantity(lines: list[OcrLine]) -> int | None:
         frac = parse_fraction(txt)
         if frac is not None:
             return int(frac[0])
+    return None
+
+
+def parse_detail_stock_cap(lines: Sequence[OcrLine]) -> int | None:
+    """从左下角配方详情卡 OCR 中提取 `库存: X/Y` 的动态库存上限 Y（实机随建筑升级动态变化）。"""
+    for line in lines:
+        txt = line.text.strip()
+        if not txt:
+            continue
+        m = re.search(r"库存\s*[:：]?\s*(\d+)\s*/\s*(\d+)", txt)
+        if m and int(m.group(2)) > 0:
+            return int(m.group(2))
+    for line in lines:
+        txt = line.text.strip()
+        if not txt or "万" in txt:
+            continue
+        frac = parse_fraction(txt)
+        if frac is not None and frac[1] > 0:
+            return int(frac[1])
     return None
 
 
@@ -1611,6 +1636,70 @@ def _resolve_factory_snapshots_fac(
     return {}
 
 
+def _resolve_unlocked_items_by_building_fac(
+    ctx: TaskExecutionContext | CycleContext,
+) -> dict[str, frozenset[str]]:
+    """读取一趟收货建账采得的已解锁绿格单品集（供选种厂三层规划过滤灰格）。"""
+    raw_map: Mapping[str, object] | None = None
+    if getattr(ctx, "fact_store", None) is not None and hasattr(ctx.fact_store, "get_value"):
+        raw = ctx.fact_store.get_value(FACT_FACTORY_SNAPSHOT)
+        if isinstance(raw, Mapping) and isinstance(
+            raw.get("unlocked_items_by_building"), Mapping
+        ):
+            raw_map = raw["unlocked_items_by_building"]
+    if raw_map is None:
+        out = ctx.get_module_output("island.factory:collect")
+        if isinstance(out, Mapping) and isinstance(
+            out.get("unlocked_items_by_building"), Mapping
+        ):
+            raw_map = out["unlocked_items_by_building"]
+    result: dict[str, frozenset[str]] = {}
+    if raw_map:
+        for bldg, items in raw_map.items():
+            official = normalize_factory_to_official(str(bldg))
+            if not official:
+                continue
+            result[official] = frozenset(str(x).strip() for x in items if str(x).strip())
+    return result
+
+
+def _plan_seed_factory_three_tier_fac(
+    ctx: TaskExecutionContext | CycleContext,
+    *,
+    working_stock: Mapping[str, int],
+    working_in_progress: Mapping[str, int],
+    farm_seed_demands: Mapping[str, int],
+    factory_seed_gaps: Mapping[str, int],
+    unlocked_seeds: Collection[str] | None,
+) -> SeedFactoryPlan:
+    """为选种厂排产分支构造三层规划器输入并复用同一纯领域规划器。"""
+    proj = _resolve_projection_fac(ctx)
+    item_rank: dict[str, int] = {}
+    idle_gaps: dict[str, Any] = {}
+    if ctx.ledger is not None and ctx.ledger.gap_plan is not None:
+        item_rank = dict(ctx.ledger.gap_plan.item_best_source_rank)
+        idle_gaps = dict(ctx.ledger.gap_plan.idle_farm_crop_gaps)
+    crop_total: dict[str, int] = {}
+    if ctx.ledger is not None:
+        for crop in CANONICAL_CROP_ORDER:
+            crop_total[crop] = (
+                ctx.ledger.stock.get(crop, 0) + ctx.ledger.in_progress.get(crop, 0)
+            )
+    return plan_seed_factory_three_tier(
+        proj,
+        seed_inventory=working_stock,
+        seed_in_production=working_in_progress,
+        rigid_farm_seed_demands=farm_seed_demands,
+        rigid_factory_seed_gaps=factory_seed_gaps,
+        idle_farm_crop_gaps=idle_gaps,
+        crop_stock_total=crop_total,
+        unlocked_seeds=unlocked_seeds,
+        stock_cap=proj.native_stock_cap,
+        item_best_source_rank=item_rank,
+        max_queue_slots=DEFAULT_SEED_FACTORY_QUEUE_CAPACITY,
+    )
+
+
 def _extract_detail_fingerprint_fac(
     ctx: TaskExecutionContext | CycleContext,
     frame: CapturedFrame,
@@ -2058,6 +2147,8 @@ class FactoryProduceTask(BaseAutonomousTask):
         consecutive_no_change = 0
         no_change_attempts = 0
         no_change_limit_hit = False
+        seed_factory_plan_out: dict[str, Any] | None = None
+        seed_factory_queued_out: dict[str, int] = {}
         loop_direction = _factory_loop_direction(ctx)
 
         def _record_no_change() -> bool:
@@ -2078,6 +2169,7 @@ class FactoryProduceTask(BaseAutonomousTask):
             allow_idle: bool = True,
         ) -> None:
             nonlocal any_claimed_freed, preempted_now, consecutive_no_change
+            nonlocal seed_factory_plan_out, seed_factory_queued_out
 
             if ctx.degradation.is_building_degraded(official_name):
                 buildings_out[official_name] = FactoryPass2BuildingResult(
@@ -2216,6 +2308,148 @@ class FactoryProduceTask(BaseAutonomousTask):
             )
             bldg_scroll_state = {"row3": False}
             res_inv_now = _reserved_inventory_fac(ctx)
+
+            # 选种厂三层产能分配（ADR-0016 / #127）：刚性请求 -> 农田喂田 -> 全品类满仓，单源共用规划器
+            if official_name == "选种厂" and not preempted_now and not no_change_limit_hit:
+                unlocked_map = _resolve_unlocked_items_by_building_fac(ctx)
+                unlocked_seeds: Collection[str] | None = unlocked_map.get("选种厂")
+                seed_plan = _plan_seed_factory_three_tier_fac(
+                    ctx,
+                    working_stock=working_stock,
+                    working_in_progress=working_in_progress,
+                    farm_seed_demands=farm_seed_demands,
+                    factory_seed_gaps=remaining_long_gaps.get(official_name, {}),
+                    unlocked_seeds=unlocked_seeds,
+                )
+                seed_factory_plan_out = seed_plan.to_dict()
+                for entry in seed_plan.entries:
+                    if preempted_now or no_change_limit_hit or queue_full_hit:
+                        break
+                    if (not allow_idle) and entry.tier != "rigid":
+                        continue
+                    node = ctx.recipes.get(entry.seed)
+                    if node is None:
+                        continue
+                    req_oasis = next(
+                        (qty for ing, qty in node.ingredients if ing == "绿洲原种"),
+                        0,
+                    )
+                    if (
+                        req_oasis > 0
+                        and working_stock.get("绿洲原种", 0) < req_oasis
+                    ):
+                        # 绿洲原种不足：静默收敛，绝不误触发任务降级/安全熔断
+                        break
+                    is_now_instant = entry.seed in effective_instant_items
+                    to_queue = entry.quantity
+                    for _ in range(to_queue):
+                        if (not is_now_instant) and free_slots <= 0:
+                            break
+                        if queue_full_hit or no_change_limit_hit:
+                            break
+                        if not _has_ingredients_fac(node, working_stock):
+                            # 绿洲原种等原料不足：静默收敛，绝不误触发任务降级/安全熔断
+                            break
+                        outcome, obs_flag, ev = _try_click_produce_once_fac(
+                            ctx,
+                            official_name=official_name,
+                            node=node,
+                            slot_fallback_idx=0,
+                            is_instant_mode=is_now_instant,
+                            ordered_recipes=bldg_ordered_recipes,
+                            scroll_state=bldg_scroll_state,
+                            live_calibrated_items=live_calibrated_items,
+                            working_stock=working_stock,
+                        )
+                        if outcome == "shortage":
+                            shortage_dismissed += 1
+                            break
+                        if outcome == "queue_full":
+                            free_slots = 0
+                            queue_full_hit = True
+                            break
+                        if outcome == "stock_cap":
+                            stock_capped_hit.add(entry.seed)
+                            break
+                        if outcome == "no_change":
+                            if _record_no_change():
+                                break
+                            continue
+
+                        consecutive_no_change = 0
+                        if ev is not None:
+                            action_evidences.append(ev)
+                        _deduct_ingredients_fac(node, working_stock)
+                        produced = max(1, node.yield_per_batch)
+                        if outcome == "crafted_instant":
+                            working_stock[entry.seed] = (
+                                working_stock.get(entry.seed, 0) + produced
+                            )
+                            if entry.tier == "rigid":
+                                inst_mandatory_done[entry.seed] = (
+                                    inst_mandatory_done.get(entry.seed, 0) + produced
+                                )
+                            else:
+                                inst_idle_done[entry.seed] = (
+                                    inst_idle_done.get(entry.seed, 0) + produced
+                                )
+                            instant_crafted_this_run[entry.seed] = (
+                                instant_crafted_this_run.get(entry.seed, 0) + produced
+                            )
+                            if obs_flag or (entry.seed not in effective_instant_items):
+                                effective_instant_items.add(entry.seed)
+                                if entry.seed not in prior_observed:
+                                    newly_observed_instant.add(entry.seed)
+                                    if entry.seed not in bldg_new_instant:
+                                        bldg_new_instant.append(entry.seed)
+                        else:
+                            working_in_progress[entry.seed] = (
+                                working_in_progress.get(entry.seed, 0) + produced
+                            )
+                            free_slots = max(0, free_slots - 1)
+                            if entry.tier == "rigid":
+                                long_mandatory_done[entry.seed] = (
+                                    long_mandatory_done.get(entry.seed, 0) + produced
+                                )
+                            else:
+                                long_idle_done[entry.seed] = (
+                                    long_idle_done.get(entry.seed, 0) + produced
+                                )
+                            long_queued_this_run[entry.seed] = (
+                                long_queued_this_run.get(entry.seed, 0) + produced
+                            )
+                            long_queued_items_hit.add(entry.seed)
+                            seed_factory_queued_out[entry.seed] = (
+                                seed_factory_queued_out.get(entry.seed, 0) + produced
+                            )
+                        if ctx.should_preempt():
+                            preempted_now = True
+                            break
+
+                buildings_out[official_name] = FactoryPass2BuildingResult(
+                    official_name=official_name,
+                    short_name=normalize_factory_to_short(official_name),
+                    claimed_freed_storage=claimed_freed
+                    or (
+                        prev_b_out.claimed_freed_storage
+                        if prev_b_out is not None
+                        else False
+                    ),
+                    instant_mandatory_crafted=inst_mandatory_done,
+                    instant_idle_crafted=inst_idle_done,
+                    long_mandatory_queued=long_mandatory_done,
+                    long_idle_queued=long_idle_done,
+                    newly_observed_instant_items=tuple(bldg_new_instant),
+                    reserved_slot_for_blocked_gap=False,
+                    free_slots_after=free_slots,
+                    shortage_modal_dismissed=shortage_dismissed
+                    + (
+                        prev_b_out.shortage_modal_dismissed
+                        if (prev_b_out is not None and not allow_idle)
+                        else 0
+                    ),
+                )
+                return
 
             # (2) 原地连搓秒产刚性需求缺口
             bldg_inst_gaps = remaining_instant_gaps.get(official_name, {})
@@ -2913,6 +3147,8 @@ class FactoryProduceTask(BaseAutonomousTask):
                 "long_queued_last_run": dict(long_queued_this_run),
                 "pending_unmet_gaps": dict(final_pending_gaps),
                 "buildings": buildings_out,
+                "seed_factory_plan": seed_factory_plan_out,
+                "seed_factory_queued": dict(seed_factory_queued_out),
             },
         )
 
@@ -4435,6 +4671,17 @@ class IslandFactoryModule(BaseGameplayModule):
             or 0
         )
         idle_rounds = int(idle_out.get("rounds_executed", 0) or 0)
+        seed_factory_plan = (
+            dict(produce_out.get("seed_factory_plan"))
+            if isinstance(produce_out.get("seed_factory_plan"), Mapping)
+            else None
+        )
+        seed_factory_queued = dict(produce_out.get("seed_factory_queued") or {})
+        seed_factory_plan_entries = (
+            list(seed_factory_plan.get("entries") or ())
+            if seed_factory_plan is not None
+            else []
+        )
         idle_ran = (
             ("island.factory:idle_restock" in ctx.executed_tasks)
             or bool(idle_out)
@@ -4550,6 +4797,23 @@ class IslandFactoryModule(BaseGameplayModule):
                 ),
             },
         ]
+        if seed_factory_plan is not None:
+            plan_parts = [
+                f"{entry.get('tierLabel', entry.get('tier', ''))}:{entry.get('seed', '')}×{entry.get('quantity', 0)}"
+                for entry in seed_factory_plan_entries
+                if int(entry.get("quantity", 0) or 0) > 0
+            ]
+            queued_total = sum(int(v) for v in seed_factory_queued.values())
+            kv_list.append(
+                {
+                    "label": "选种厂排产",
+                    "value": (
+                        f"入队 {queued_total} 槽 · " + " · ".join(plan_parts[:4])
+                        if plan_parts
+                        else f"入队 {queued_total} 槽 · 无新增排产"
+                    ),
+                }
+            )
 
         s4_ran = (
             ("island.factory:produce" in ctx.executed_tasks)
@@ -4678,6 +4942,37 @@ class IslandFactoryModule(BaseGameplayModule):
                 "rows": instant_rows,
             },
         ]
+        if seed_factory_plan is not None:
+            seed_plan_rows: list[dict[str, Any]] = []
+            for entry in seed_factory_plan_entries:
+                qty = int(entry.get("quantity", 0) or 0)
+                if qty <= 0:
+                    continue
+                seed = str(entry.get("seed", ""))
+                seed_plan_rows.append(
+                    {
+                        "tier": str(entry.get("tierLabel", entry.get("tier", ""))),
+                        "seed": seed,
+                        "quantity": qty,
+                        "queued": int(seed_factory_queued.get(seed, 0)),
+                        "reason": str(entry.get("reason", "")),
+                    }
+                )
+            factory_tables.append(
+                {
+                    "id": "seed_factory_plan",
+                    "label": "选种厂三层排产表",
+                    "title": "选种厂三层排产表",
+                    "columns": [
+                        {"key": "tier", "label": "层级"},
+                        {"key": "seed", "label": "作物种子"},
+                        {"key": "quantity", "label": "规划数量"},
+                        {"key": "queued", "label": "本轮入队"},
+                        {"key": "reason", "label": "原因"},
+                    ],
+                    "rows": seed_plan_rows,
+                }
+            )
 
         header_stats: list[dict[str, Any]] = [
             {
@@ -4823,6 +5118,7 @@ __all__ = [
     "extract_degreened_recipe_template",
     "identify_queue_slots_self_referenced",
     "ordered_recipes_for_building",
+    "parse_detail_stock_cap",
     "parse_detail_stock_quantity",
     "parse_factory_detail_stock",
     "parse_factory_title",

@@ -49,6 +49,12 @@ from backend.engine.recipe_dag import (
     plan_seed_factory_restock,
     predict_instant_craft_items,
 )
+from backend.engine.seed_factory_planner import (
+    DEFAULT_SEED_FACTORY_QUEUE_CAPACITY,
+    SeedFactoryPlan,
+    SeedFactoryPlanEntry,
+    plan_seed_factory_three_tier,
+)
 
 DEFAULT_GUILD_ORDER_DAILY_LIMIT = 5
 DEFAULT_GUILD_ORDER_SLOT_QUANTITY_LIMIT = 10
@@ -888,6 +894,7 @@ __all__ = [
     "DEFAULT_NATIVE_STOCK_CAP",
     "DEFAULT_RECIPES_YAML_PATH",
     "DEFAULT_RECIPE_CATALOG",
+    "DEFAULT_SEED_FACTORY_QUEUE_CAPACITY",
     "DemandSwitchResolver",
     "FACTORY_OFFICIAL_TO_SHORT",
     "FACTORY_SHORT_TO_OFFICIAL",
@@ -903,6 +910,8 @@ __all__ = [
     "RecipeNode",
     "ResidentOrderProjection",
     "SchedulingProjection",
+    "SeedFactoryPlan",
+    "SeedFactoryPlanEntry",
     "SeedFactoryProjection",
     "TopologicalGapPlan",
     "TradeOrderProjection",
@@ -915,6 +924,7 @@ __all__ = [
     "normalize_factory_to_short",
     "plan_arsenal_factory_restock",
     "plan_seed_factory_restock",
+    "plan_seed_factory_three_tier",
     "predict_instant_craft_items",
     "project_scheduling_config",
 ]
