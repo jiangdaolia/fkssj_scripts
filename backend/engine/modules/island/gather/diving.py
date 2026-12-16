@@ -16,14 +16,16 @@ from __future__ import annotations
 from dataclasses import dataclass
 import re
 
-from backend.engine.core.context import CycleContext
+from backend.engine.core.context import CycleContext, TaskExecutionContext
 from backend.engine.core.contracts import (
+    FactRequirement,
     FinishScope,
     ModuleDescriptor,
     PriorityTier,
     TaskDescriptor,
     TaskRole,
 )
+from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS
 from backend.engine.modules.island._supply_helpers import (
     capture_frame,
     ocr_roi,
@@ -167,7 +169,7 @@ def parse_diving_capsules(
     )
 
 
-def verify_diving_entry(ctx: CycleContext, frame: CapturedFrame) -> bool:
+def verify_diving_entry(ctx: TaskExecutionContext | CycleContext, frame: CapturedFrame) -> bool:
     """潜水正交进场锚点验真：干净 HUD 四锚点未命中，且顶部 ROI 命中 `氧`/`剩余` 或 `HH:MM:SS`。"""
     ports = require_ports(ctx)
     if ports.vision.check_clean_hud(frame.frame_bgr).is_clean_hud:
@@ -177,7 +179,9 @@ def verify_diving_entry(ctx: CycleContext, frame: CapturedFrame) -> bool:
     return anchor_present
 
 
-def _is_center_return_oxygen_depleted(ctx: CycleContext, frame: CapturedFrame) -> bool:
+def _is_center_return_oxygen_depleted(
+    ctx: TaskExecutionContext | CycleContext, frame: CapturedFrame
+) -> bool:
     """判定氧气归零次级视觉锚点：中央出现 `返回` 且右下 `自动` 按钮隐去（只读 OCR，严禁点击中央区域）。"""
     center_lines = ocr_roi(
         ctx, frame, DIVING_CENTER_RETURN_ROI, roi_name="diving_center_return"
@@ -190,7 +194,9 @@ def _is_center_return_oxygen_depleted(ctx: CycleContext, frame: CapturedFrame) -
     return "自动" not in auto_text
 
 
-def _inspect_diving_immediate_stop(ctx: CycleContext, frame: CapturedFrame) -> str | None:
+def _inspect_diving_immediate_stop(
+    ctx: TaskExecutionContext | CycleContext, frame: CapturedFrame
+) -> str | None:
     """第 0 秒满仓/耗氧即时短路检查（命中三胶囊全满返回 `full`，氧气归零返回 `oxygen_depleted`）。"""
     capsule_lines = ocr_roi(ctx, frame, DIVING_CAPSULE_ROI, roi_name="diving_capsules")
     capsules = parse_diving_capsules(capsule_lines, roi_x1=DIVING_CAPSULE_ROI[0])
@@ -205,7 +211,7 @@ def _inspect_diving_immediate_stop(ctx: CycleContext, frame: CapturedFrame) -> s
 
 
 def _evaluate_diving_poll(
-    ctx: CycleContext,
+    ctx: TaskExecutionContext | CycleContext,
     frame: CapturedFrame,
     poll_index: int,
 ) -> GatherPollDecision:
@@ -267,20 +273,28 @@ class IslandDivingModule(BaseActiveGatherModule):
             default_tier=PriorityTier.P3,
             default_order=120,
             finish_scope=FinishScope.CYCLE,
-            requires_fresh_ledger=True,
             supplies_categories=("gatherable",),
             gather_method="潜水",
             supplies_items=("废金属", "玻璃", "海藻"),
             preemptible=True,
             min_dwell_s=15.0,
             idle_fill_before_quiescence=True,
+            watched_config_paths=(("gather", "diving"),),
+            requires_facts=(
+                FactRequirement(
+                    fact_key=FACT_HUD_BASIC_MATERIALS,
+                    hard=True,
+                    description="主界面 7 行基础原料水位（零点击内置事实）",
+                ),
+            ),
+            leaves_clean_hud=True,
         ),
     )
     nav_spec = DIVING_NAV_SPEC
 
     def _build_subscene_callbacks(
         self,
-        ctx: CycleContext,
+        ctx: TaskExecutionContext | CycleContext,
     ) -> GatherSubsceneCallbacks:
         _ = ctx
         return GatherSubsceneCallbacks(

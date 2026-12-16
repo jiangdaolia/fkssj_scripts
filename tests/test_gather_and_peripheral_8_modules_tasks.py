@@ -21,6 +21,9 @@ from backend.engine.core import (
     BaseGameplayModule,
     CardAssembler,
     CycleContext,
+    FACT_HUD_BASIC_MATERIALS,
+    FACT_HUD_TOP_BAR,
+    FactRequirement,
     FinishScope,
     ModuleDescriptor,
     ModuleRegistry,
@@ -39,7 +42,6 @@ from backend.engine.modules.battle.trial import BattleTrialModule
 from backend.engine.modules.island.basic import (
     COOLDOWN_TIER_LABELS,
     IslandBasicModule,
-    observe_clean_hud_baseline,
 )
 from backend.engine.modules.island.building import IslandBuildingModule
 from backend.engine.modules.island.floater import IslandFloaterModule
@@ -49,6 +51,7 @@ from backend.engine.modules.island.gather import (
     IslandFishingModule,
     IslandSalvageModule,
 )
+from backend.engine.modules.island.gather.materials import get_basic_material_statuses
 from backend.engine.modules.welfare.daily import (
     EVENING_TASKS_HOUR_SHANGHAI,
     WelfareDailyModule,
@@ -61,6 +64,7 @@ from backend.vision.calibration import REF_WIN_H, REF_WIN_W
 from backend.vision.ports import OcrLine
 from backend.vision.templates import VisionTemplateStore
 from backend.vision.testing import build_offline_platform_ports
+from tests.helpers.autonomous_stubs import FunctionTaskUnit
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
@@ -132,26 +136,32 @@ class _DummyLedgerConsumerModule(BaseGameplayModule):
     def __init__(self, *, demands: dict[str, int] | None = None) -> None:
         self._demands = dict(demands or {})
         self.runs = 0
-
-    def task_descriptors(self) -> tuple[TaskDescriptor, ...]:
-        return (
-            TaskDescriptor(
-                task_id="test.consumer:order",
-                display_name="测试贸易订单",
-                role=TaskRole.CONSUMER,
-                default_tier=PriorityTier.P1,
-                default_order=10,
-                finish_scope=FinishScope.CYCLE,
-                requires_fresh_ledger=True,
-                demand_source="trade",
-                establishes_reservation=True,
+        self.units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="test.consumer:order",
+                    display_name="测试贸易订单",
+                    role=TaskRole.CONSUMER,
+                    default_tier=PriorityTier.P1,
+                    default_order=10,
+                    finish_scope=FinishScope.CYCLE,
+                    demand_source="trade",
+                    establishes_reservation=True,
+                    requires_facts=(
+                        FactRequirement("island.basic:fixed_reduction", hard=False),
+                        FactRequirement("island.building:collector", hard=False),
+                        FactRequirement(FACT_HUD_BASIC_MATERIALS, hard=False),
+                    ),
+                    leaves_clean_hud=False,
+                ),
+                execute_fn=self._exec_order,
             ),
         )
 
-    async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
+    async def _exec_order(self, ctx: CycleContext) -> TaskExecutionOutcome:
         self.runs += 1
         if self._demands and ctx.ledger is not None:
-            ctx.ledger.set_task_demands(task_id, self._demands)
+            ctx.ledger.set_task_demands("test.consumer:order", self._demands)
             return TaskExecutionOutcome.waiting_resource(wait_summary="等待缺料补齐")
         return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE, made_progress=True)
 
@@ -172,7 +182,11 @@ async def test_slice1_basic_calibration_zero_click_baseline_and_building_subtask
     await sink.activate_epoch(acc_id, epoch)
 
     tpl_store = VisionTemplateStore()
-    f_hud = _make_clean_hud_frame(tpl_store)
+    f_hud = np.full((REF_WIN_H, REF_WIN_W, 3), (35, 22, 12), dtype=np.uint8)
+    for anchor_name in tpl_store.clean_hud_anchor_names:
+        _paste_anchor(f_hud, tpl_store, anchor_name)
+    f_panel = np.full((REF_WIN_H, REF_WIN_W, 3), (60, 75, 110), dtype=np.uint8)
+    _paste_anchor(f_panel, tpl_store, "red_back_btn")
     t0_ms = _shanghai_ms(2025, 12, 13, 10, 0)
     bundle = build_offline_platform_ports(
         frames=[("hud", f_hud)],
@@ -181,50 +195,67 @@ async def test_slice1_basic_calibration_zero_click_baseline_and_building_subtask
         start_wall_ms=t0_ms,
         repeat_last=True,
     )
-    bundle.ocr.register(
-        None,
-        "top_bar",
-        [
-            OcrLine("LV.28", 0.99),
-            OcrLine("战力: 12.5万", 0.99),
-            OcrLine("金币: 88万", 0.99),
-            OcrLine("钻石: 3200", 0.99),
-            OcrLine("居民 45/50", 0.99),
-        ],
-    )
-    bundle.ocr.register(
-        None,
-        "basic_materials_bar",
-        [
-            OcrLine("鱼 400/500", 0.99),
-            OcrLine("塑料 500/500", 0.99),
-            OcrLine("木材 300/500", 0.99),
-            OcrLine("碎布 200/500", 0.99),
-            OcrLine("废金属 500/500", 0.99),
-            OcrLine("玻璃 450/500", 0.99),
-            OcrLine("海藻 500/500", 0.99),
-        ],
-    )
-    bundle.ocr.register(
-        None,
-        "command_center_appoint",
-        [OcrLine("生产时间减少 10分钟", 0.99)],
-    )
-    bundle.ocr.register(
-        None,
-        "collection_bonus_info",
-        [OcrLine("全建筑缩减 2分钟", 0.99)],
-    )
-    bundle.ocr.register(
-        None,
-        "resource_collector_bubble",
-        [OcrLine("可领取", 0.99)],
-    )
-    bundle.ocr.register(
-        None,
-        "training_smelter_bubble",
-        [OcrLine("可领取 经验", 0.99)],
-    )
+    ui_state_s1 = {"panel": "hud"}
+    orig_cap_s1 = bundle.window.capture_frame
+
+    def _cap_s1():
+        base = orig_cap_s1()
+        if ui_state_s1["panel"] != "hud":
+            return type(base)(
+                frame_bgr=f_panel.copy(),
+                timestamp_s=base.timestamp_s,
+                frame_id=f"panel_{ui_state_s1['panel']}",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+        return base
+
+    bundle.window.capture_frame = _cap_s1  # type: ignore[method-assign]
+    orig_clk_s1 = bundle.raw_input.click
+
+    def _clk_s1(x: float, y: float, *, safe_radius_px=None, label: str = "") -> None:
+        orig_clk_s1(x, y, safe_radius_px=safe_radius_px, label=label)
+        if any(k in label for k in ("open_command_center", "open_collection_tab")):
+            ui_state_s1["panel"] = label
+        elif any(k in label for k in ("close_command_center", "close_collection_tab", "withdraw_red_back")):
+            ui_state_s1["panel"] = "hud"
+
+    bundle.raw_input.click = _clk_s1  # type: ignore[method-assign]
+
+    def _ocr_s1(roi_bgr, frame_id, roi_name, roi_bbox):
+        if roi_name == "top_bar":
+            return [
+                OcrLine("LV.28", 0.99),
+                OcrLine("战力: 12.5万", 0.99),
+                OcrLine("金币: 88万", 0.99),
+                OcrLine("钻石: 3200", 0.99),
+                OcrLine("居民 45/50", 0.99),
+            ]
+        if roi_name == "basic_materials_bar":
+            return [
+                OcrLine("鱼 400/500", 0.99),
+                OcrLine("塑料 500/500", 0.99),
+                OcrLine("木材 300/500", 0.99),
+                OcrLine("碎布 200/500", 0.99),
+                OcrLine("废金属 500/500", 0.99),
+                OcrLine("玻璃 450/500", 0.99),
+                OcrLine("海藻 500/500", 0.99),
+            ]
+        if roi_name == "command_center_appoint":
+            return [OcrLine("生产时间减少 10分钟", 0.99)]
+        if roi_name == "collection_bonus_info":
+            return [OcrLine("全建筑缩减 2分钟", 0.99)]
+        if roi_name == "resource_collector_bubble":
+            if any(c.label == "stage1:claim_resource_collector" for c in bundle.raw_input.clicks):
+                return []
+            return [OcrLine("可领取", 0.99)]
+        if roi_name == "training_smelter_bubble":
+            if any(c.label == "stage6:facility_bubbles:claim" for c in bundle.raw_input.clicks):
+                return []
+            return [OcrLine("可领取 经验", 0.99)]
+        return []
+
+    bundle.ocr._resolver = _ocr_s1
 
     basic_mod = IslandBasicModule()
     bldg_mod = IslandBuildingModule()
@@ -235,7 +266,6 @@ async def test_slice1_basic_calibration_zero_click_baseline_and_building_subtask
     cal_td = basic_mod.task_descriptors()[0]
     assert cal_td.role is TaskRole.BOOTSTRAP
     assert cal_td.finish_scope is FinishScope.DAILY
-    assert cal_td.requires_fresh_ledger is False
     assert "quiescent" in COOLDOWN_TIER_LABELS
 
     assert [t.task_id for t in bldg_mod.task_descriptors()] == [
@@ -281,7 +311,6 @@ async def test_slice1_basic_calibration_zero_click_baseline_and_building_subtask
         registry=registry,
         ledger=ledger,
         clock_fn=bundle.clock.now_ms,
-        base_observation_fn=observe_clean_hud_baseline,
     )
     await scheduler.hydrate(ctx)
 
@@ -298,10 +327,13 @@ async def test_slice1_basic_calibration_zero_click_baseline_and_building_subtask
     assert scheduler.earliest_p0_schedule_wake_ms() is None
 
     # 校验零点击前置观测已写入顶栏 + 7 类基础原料水位 + 共享账本
-    assert ctx.top_bar is not None and ctx.top_bar.level == 28
-    assert ctx.calibration is not None and ctx.calibration.total_fixed_reduction_secs == 720
-    assert ctx.material_statuses["碎布"].owned == 200
-    assert ctx.material_statuses["塑料"].is_full is True
+    top_bar_fact = scheduler.fact_store.get_fact(FACT_HUD_TOP_BAR)
+    cal_fact = scheduler.fact_store.get_fact("island.basic:fixed_reduction")
+    mat_statuses = get_basic_material_statuses(ctx)
+    assert top_bar_fact is not None and top_bar_fact.value.level == 28
+    assert cal_fact is not None and cal_fact.value.total_fixed_reduction_secs == 720
+    assert mat_statuses["碎布"].owned == 200
+    assert mat_statuses["塑料"].is_full is True
     assert ledger.stock["碎布"] == 200
     assert ledger.stock["鱼"] == 400
     assert scheduler.get_task_view("island.basic:calibration").state is TaskState.FINISHED
@@ -331,9 +363,7 @@ async def test_slice1_basic_calibration_zero_click_baseline_and_building_subtask
     def _fail_collector_ocr(roi_bgr, frame_id, roi_name, roi_bbox):
         if roi_name == "resource_collector_bubble":
             raise ValueError("collector_ocr_transient_error")
-        return bundle.ocr._fixtures.get((frame_id, roi_name)) or bundle.ocr._fixtures.get(
-            (None, roi_name), []
-        )
+        return orig_ocr_resolver(roi_bgr, frame_id, roi_name, roi_bbox) if orig_ocr_resolver else []
 
     bundle.ocr._resolver = _fail_collector_ocr
     steps_w2 = await scheduler.drain_until_quiescent(ctx)
@@ -382,26 +412,28 @@ class _DummyP0ScheduledEventModule(BaseGameplayModule):
     def __init__(self, *, wake_at_ms: int | None = None) -> None:
         self.wake_at_ms = wake_at_ms
         self.runs = 0
-
-    def task_descriptors(self) -> tuple[TaskDescriptor, ...]:
-        return (
-            TaskDescriptor(
-                task_id="test.p0event:urgent",
-                display_name="测试强时效 P0 事件",
-                role=TaskRole.STANDALONE,
-                default_tier=PriorityTier.P0,
-                default_order=1,
-                finish_scope=FinishScope.CYCLE,
-                requires_fresh_ledger=False,
+        self.units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="test.p0event:urgent",
+                    display_name="测试强时效 P0 事件",
+                    role=TaskRole.STANDALONE,
+                    default_tier=PriorityTier.P0,
+                    default_order=1,
+                    finish_scope=FinishScope.CYCLE,
+                    leaves_clean_hud=False,
+                ),
+                eligibility_fn=self._eval_elig,
+                execute_fn=self._exec_urgent,
             ),
         )
 
-    def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
-        if self.wake_at_ms is not None and ctx.now_ms() < self.wake_at_ms:
+    def _eval_elig(self, view: Any) -> TaskEligibility:
+        if self.wake_at_ms is not None and view.now_ms < self.wake_at_ms:
             return TaskEligibility.waiting_schedule(self.wake_at_ms, reason="waiting_p0")
         return TaskEligibility.runnable()
 
-    async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
+    async def _exec_urgent(self, _ctx: CycleContext) -> TaskExecutionOutcome:
         self.runs += 1
         return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE, made_progress=True)
 
@@ -448,7 +480,14 @@ async def test_slice2_welfare_21h_zero_claim_silent_no_facility_fallback_and_sub
     await sink.activate_epoch(acc_id, epoch)
 
     tpl_store = VisionTemplateStore()
-    f_hud = _make_clean_hud_frame(tpl_store, extra_anchors=("hangup_close_x",))
+    f_hud = _make_clean_hud_frame(tpl_store)
+    f_idle_modal = np.full((REF_WIN_H, REF_WIN_W, 3), (62, 58, 76), dtype=np.uint8)
+    _paste_anchor(f_idle_modal, tpl_store, "hangup_close_x")
+    f_idle_congrats = np.full((REF_WIN_H, REF_WIN_W, 3), (95, 80, 50), dtype=np.uint8)
+    f_evening_panel = np.full((REF_WIN_H, REF_WIN_W, 3), (52, 66, 82), dtype=np.uint8)
+    _paste_anchor(f_evening_panel, tpl_store, "red_back_btn")
+    f_redeem_modal = np.full((REF_WIN_H, REF_WIN_W, 3), (68, 54, 72), dtype=np.uint8)
+    _paste_anchor(f_redeem_modal, tpl_store, "red_back_btn")
 
     # 20:30（位于旧 20:00 之后、新 21:00 之前）-> evening_tasks 必须处于 waiting_schedule(21:00)
     t_2030_ms = _shanghai_ms(2025, 12, 13, 20, 30)
@@ -460,12 +499,60 @@ async def test_slice2_welfare_21h_zero_claim_silent_no_facility_fallback_and_sub
         start_wall_ms=t_2030_ms,
         repeat_last=True,
     )
+    ui_w: dict[str, Any] = {"screen": "hud", "idle_claimed": False}
+    orig_cap_w = bundle.window.capture_frame
+    orig_clk_w = bundle.raw_input.click
+
+    def _cap_w():
+        base = orig_cap_w()
+        sc = ui_w["screen"]
+        img_map = {
+            "hud": f_hud,
+            "idle_modal": f_idle_modal,
+            "idle_congrats": f_idle_congrats,
+            "evening_panel": f_evening_panel,
+            "redeem_modal": f_redeem_modal,
+        }
+        return type(base)(
+            frame_bgr=img_map[sc],
+            timestamp_s=base.timestamp_s,
+            frame_id=sc,
+            geometry=base.geometry,
+            sidebar_expanded=False,
+        )
+
+    def _clk_w(x: float, y: float, *, safe_radius_px=None, label: str = "") -> None:
+        orig_clk_w(x, y, safe_radius_px=safe_radius_px, label=label)
+        if label == "stage6:idle_chest:open_modal":
+            ui_w["screen"] = "idle_modal"
+        elif label == "stage6:idle_chest:claim_reward":
+            ui_w["idle_claimed"] = True
+            ui_w["screen"] = "idle_congrats"
+        elif label == "stage6:idle_chest:dismiss_congrats":
+            ui_w["screen"] = "idle_modal"
+        elif "stage6:idle_chest:close_modal" in label or "stage6:idle_chest:exit" in label:
+            ui_w["screen"] = "hud"
+        elif label in ("stage6:tasks:open_clipboard", "stage6:tasks:daily_tab"):
+            ui_w["screen"] = "evening_panel"
+        elif "stage6:tasks:exit" in label:
+            ui_w["screen"] = "hud"
+        elif label == "stage6:redeem:open_modal":
+            ui_w["screen"] = "redeem_modal"
+        elif "stage6:redeem:exit" in label:
+            ui_w["screen"] = "hud"
+
+    bundle.window.capture_frame = _cap_w  # type: ignore[method-assign]
+    bundle.raw_input.click = _clk_w  # type: ignore[method-assign]
 
     fail_redeem = {"enabled": False}
 
     def _ocr_resolver(roi_bgr, frame_id, roi_name, roi_bbox):
         if roi_name == "idle_chest_modal":
-            return [OcrLine("挂机时间: 05:10:00", 0.99)]
+            if ui_w["idle_claimed"]:
+                return [OcrLine("挂机时间: 00:00:00", 0.99)]
+            return [OcrLine("挂机时间: 05:10:00 领取奖励", 0.99)]
+        if roi_name == "idle_chest_congrats" and ui_w["screen"] == "idle_congrats":
+            return [OcrLine("恭喜获得", 0.99)]
         # 模拟玩家已手动领完所有晚间任务（0 项可领）
         if roi_name in ("activity_chests", "daily_task_list", "growth_task_list"):
             return [OcrLine("已领取", 0.99)]
@@ -536,6 +623,7 @@ async def test_slice2_welfare_21h_zero_claim_silent_no_facility_fallback_and_sub
 
     # 控制台新增兑换码 -> 重激活 welfare.daily:redeem_codes；若此时 redeem_codes 异常仅降级自身
     store.batch_register_redeem_codes(["VIP2100TEST"], note="测试新码")
+    await ctx.hydrate_persisted_state()
     fail_redeem["enabled"] = True
     await scheduler.refresh_eligibility(
         ctx, reactivate_cycle_ids=["welfare.daily:redeem_codes"]
@@ -579,6 +667,12 @@ async def test_slice2_battle_trial_midpoint_preemption_and_floater_non_preemptib
 
     tpl_store = VisionTemplateStore()
     f_sea = _make_sea_frame_with_floater(470, 960)
+    for anchor_name in tpl_store.clean_hud_anchor_names:
+        _paste_anchor(f_sea, tpl_store, anchor_name)
+    f_empty_sea = _make_clean_hud_frame(tpl_store)
+    f_trial_panel = np.full((REF_WIN_H, REF_WIN_W, 3), (52, 56, 78), dtype=np.uint8)
+    _paste_anchor(f_trial_panel, tpl_store, "red_back_btn")
+    f_trial_congrats = np.full((REF_WIN_H, REF_WIN_W, 3), (96, 82, 52), dtype=np.uint8)
     t0_ms = _shanghai_ms(2025, 12, 13, 14, 0)
     # P0 事件定在 t0 + 0.1s，在 trial 第一次扫荡关闭恭喜后触发软抢占
     p0_wake_ms = t0_ms + 100
@@ -589,14 +683,72 @@ async def test_slice2_battle_trial_midpoint_preemption_and_floater_non_preemptib
         start_wall_ms=t0_ms,
         repeat_last=True,
     )
+    floater_collected = {"done": False}
+    trial_ui: dict[str, Any] = {"screen": "sea", "hero_sweeps": 0}
+    orig_cap_s2 = bundle.window.capture_frame
+    orig_stream_s2 = bundle.window.next_stream_frame
+    orig_clk_s2 = bundle.raw_input.click
 
-    sweeps_seen = {"heroExp": 0}
+    def _cap_s2():
+        base = orig_cap_s2()
+        sc = trial_ui["screen"]
+        if sc == "trial_panel":
+            return type(base)(
+                frame_bgr=f_trial_panel,
+                timestamp_s=base.timestamp_s,
+                frame_id=f"trial_panel_{trial_ui['hero_sweeps']}",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+        if sc == "trial_congrats":
+            return type(base)(
+                frame_bgr=f_trial_congrats,
+                timestamp_s=base.timestamp_s,
+                frame_id=f"trial_congrats_{trial_ui['hero_sweeps']}",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+        return base
+
+    def _stream_s2(timeout_s: float = 1.0):
+        base = orig_stream_s2(timeout_s=timeout_s)
+        if base is not None and floater_collected["done"]:
+            return type(base)(
+                frame_bgr=f_empty_sea.copy(),
+                timestamp_s=base.timestamp_s,
+                frame_id="sea_after",
+                geometry=base.geometry,
+                sidebar_expanded=base.sidebar_expanded,
+            )
+        return base
+
+    def _clk_s2(x: float, y: float, *, safe_radius_px=None, label: str = "") -> None:
+        orig_clk_s2(x, y, safe_radius_px=safe_radius_px, label=label)
+        if label == "stage6:floater_collect":
+            floater_collected["done"] = True
+        elif label == "stage6:trials:open_trial_drawer":
+            trial_ui["screen"] = "trial_panel"
+        elif "stage6:trials:free_sweep_" in label:
+            trial_ui["hero_sweeps"] += 1
+            trial_ui["screen"] = "trial_congrats"
+        elif "stage6:trials:dismiss_congrats_" in label:
+            trial_ui["screen"] = "trial_panel"
+        elif "stage6:trials:exit" in label:
+            trial_ui["screen"] = "sea"
+
+    bundle.window.capture_frame = _cap_s2  # type: ignore[method-assign]
+    bundle.window.next_stream_frame = _stream_s2  # type: ignore[method-assign]
+    bundle.raw_input.click = _clk_s2  # type: ignore[method-assign]
 
     def _ocr_resolver(roi_bgr, frame_id, roi_name, roi_bbox):
+        if roi_name == "trial_panel_title":
+            return [OcrLine("试炼副本", 0.99)]
+        if roi_name == "trial_congrats_overlay" and trial_ui["screen"] == "trial_congrats":
+            return [OcrLine("恭喜获得", 0.99)]
         if roi_name == "trial_heroExp_sweep_btn":
-            if sweeps_seen["heroExp"] < 2:
-                sweeps_seen["heroExp"] += 1
-                return [OcrLine("免费扫荡 剩余免费: 2", 0.99)]
+            rem = 2 - trial_ui["hero_sweeps"]
+            if rem > 0:
+                return [OcrLine(f"免费扫荡 剩余免费: {rem}", 0.99)]
             return [OcrLine("扫荡 💎 50", 0.99)]
         if roi_name == "trial_forge_sweep_btn":
             return [OcrLine("扫荡 💎 50", 0.99)]
@@ -615,7 +767,7 @@ async def test_slice2_battle_trial_midpoint_preemption_and_floater_non_preemptib
     assert trial_mod.task_descriptors()[0].finish_scope is FinishScope.DAILY
 
     assert [t.task_id for t in floater_mod.task_descriptors()] == ["island.floater:scan"]
-    assert floater_mod.task_descriptors()[0].preemptible is False
+    assert floater_mod.task_descriptors()[0].preemptible is True
 
     desired_config = {
         "battle": {"trial": {"enabled": True}},
@@ -635,8 +787,6 @@ async def test_slice2_battle_trial_midpoint_preemption_and_floater_non_preemptib
         safety=safety,
         post_click_settle_s=0.05,  # 每次点击推进 50ms，第 1 次扫荡关恭喜后已越过 t0 + 100ms
         floater_scan_frames=3,
-        material_statuses_sampled=True,
-        all_raw_full=False,
         registered_module_ids=frozenset(registry.module_ids),
     )
     await ctx.hydrate_persisted_state()
@@ -687,24 +837,25 @@ class _DummyFactoryProducerModule(BaseGameplayModule):
     def __init__(self) -> None:
         self.runs = 0
         self.stock_seen_at_run: list[dict[str, int]] = []
-
-    def task_descriptors(self) -> tuple[TaskDescriptor, ...]:
-        return (
-            TaskDescriptor(
-                task_id="test.factory:produce",
-                display_name="测试工厂排产",
-                role=TaskRole.PRODUCER,
-                default_tier=PriorityTier.P2,
-                default_order=20,
-                finish_scope=FinishScope.CYCLE,
-                requires_fresh_ledger=True,
-                supplies_categories=("crafted",),
+        self.units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="test.factory:produce",
+                    display_name="测试工厂排产",
+                    role=TaskRole.PRODUCER,
+                    default_tier=PriorityTier.P2,
+                    default_order=20,
+                    finish_scope=FinishScope.CYCLE,
+                    supplies_categories=("crafted",),
+                    leaves_clean_hud=False,
+                ),
+                execute_fn=self._exec_produce,
             ),
         )
 
-    async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
+    async def _exec_produce(self, ctx: CycleContext) -> TaskExecutionOutcome:
         self.runs += 1
-        self.stock_seen_at_run.append(dict(ctx.ledger.stock if ctx.ledger else ctx.stock))
+        self.stock_seen_at_run.append(dict(ctx.ledger.stock if ctx.ledger else {}))
         if ctx.ledger is not None:
             ctx.ledger.record_stock_delta({"布匹": 2})
         return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE, made_progress=True)
@@ -722,26 +873,28 @@ class _DummyP2ScheduledModule(BaseGameplayModule):
     def __init__(self, *, wake_at_ms: int) -> None:
         self.wake_at_ms = wake_at_ms
         self.runs = 0
-
-    def task_descriptors(self) -> tuple[TaskDescriptor, ...]:
-        return (
-            TaskDescriptor(
-                task_id="test.p2sched:work",
-                display_name="测试 P2 定时任务",
-                role=TaskRole.STANDALONE,
-                default_tier=PriorityTier.P2,
-                default_order=10,
-                finish_scope=FinishScope.CYCLE,
-                requires_fresh_ledger=False,
+        self.units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="test.p2sched:work",
+                    display_name="测试 P2 定时任务",
+                    role=TaskRole.STANDALONE,
+                    default_tier=PriorityTier.P2,
+                    default_order=10,
+                    finish_scope=FinishScope.CYCLE,
+                    leaves_clean_hud=False,
+                ),
+                eligibility_fn=self._eval_elig,
+                execute_fn=self._exec_work,
             ),
         )
 
-    def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
-        if ctx.now_ms() < self.wake_at_ms:
+    def _eval_elig(self, view: Any) -> TaskEligibility:
+        if view.now_ms < self.wake_at_ms:
             return TaskEligibility.waiting_schedule(self.wake_at_ms, reason="wait_p2")
         return TaskEligibility.runnable()
 
-    async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
+    async def _exec_work(self, _ctx: CycleContext) -> TaskExecutionOutcome:
         self.runs += 1
         return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE, made_progress=True)
 
@@ -858,9 +1011,9 @@ async def test_slice3_gather_dual_tier_inheritance_no_80pct_jump_and_p3_tail_ful
                 OcrLine("海藻 500/500", 0.99),
             ]
         if roi_name == "resource_storage_title":
-            return [OcrLine("资源储量", 0.99)]
+            return [OcrLine("资源储量", 0.99)] if frame_id == "storage" else []
         if roi_name == "go_get_modal_title":
-            return [OcrLine("获取途径", 0.99)]
+            return [OcrLine("获取途径", 0.99)] if frame_id == "go_get" else []
         if roi_name == "go_get_btn":
             return [OcrLine("前往", 0.99)]
         if roi_name == "salvage_header":
@@ -967,7 +1120,6 @@ async def test_slice3_gather_dual_tier_inheritance_no_80pct_jump_and_p3_tail_ful
         registry=registry,
         ledger=ledger,
         clock_fn=bundle.clock.now_ms,
-        base_observation_fn=observe_clean_hud_baseline,
     )
     await scheduler.hydrate(ctx)
 
@@ -984,12 +1136,13 @@ async def test_slice3_gather_dual_tier_inheritance_no_80pct_jump_and_p3_tail_ful
     assert step_ids.index("test.consumer:order") < step_ids.index("island.gather.salvage:collect")
     assert step_ids.index("island.gather.salvage:collect") < step_ids.index("test.factory:produce")
     assert step_ids.index("battle.trial:sweep") < step_ids.index("island.gather.fishing:collect")
-    assert "island.gather.diving:collect" not in ctx.gather_scenes_entered
+    scenes_entered = tuple(ctx.get_output("island.gather:_scenes_entered") or ())
+    assert "island.gather.diving:collect" not in scenes_entered
     assert factory_mod.stock_seen_at_run[0]["碎布"] == 500
     assert ledger.stock["鱼"] == 500
     assert ctx.get_module_output("island.gather.salvage").stop_reason == "full"
     assert ctx.get_module_output("island.gather.fishing").stop_reason == "full"
-    assert "潜水" not in ctx.gather_scenes_entered
+    assert "潜水" not in scenes_entered
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
 
@@ -1083,9 +1236,9 @@ async def test_slice3_gather_50ms_slice_soft_preempt_p0_bypasses_15s_dwell_and_n
                 OcrLine("海藻 500/500", 0.99),
             ]
         if roi_name == "resource_storage_title":
-            return [OcrLine("资源储量", 0.99)]
+            return [OcrLine("资源储量", 0.99)] if frame_id == "storage" else []
         if roi_name == "go_get_modal_title":
-            return [OcrLine("获取途径", 0.99)]
+            return [OcrLine("获取途径", 0.99)] if frame_id == "go_get" else []
         if roi_name == "go_get_btn":
             return [OcrLine("前往", 0.99)]
         if roi_name == "salvage_header":
@@ -1132,7 +1285,6 @@ async def test_slice3_gather_50ms_slice_soft_preempt_p0_bypasses_15s_dwell_and_n
         registry=reg_p0,
         ledger=ledger_p0,
         clock_fn=bundle_p0.clock.now_ms,
-        base_observation_fn=observe_clean_hud_baseline,
     )
     await sched_p0.hydrate(ctx_p0)
 
@@ -1146,7 +1298,7 @@ async def test_slice3_gather_50ms_slice_soft_preempt_p0_bypasses_15s_dwell_and_n
     # 规范退出红返回并零点击按真实差额回写账本（300 -> 360，增量 +60）
     assert any("exit_red_back" in c.label for c in bundle_p0.raw_input.clicks)
     assert ledger_p0.stock["木材"] == 360
-    assert ctx_p0.gained_materials["木材"] == 60
+    assert (ctx_p0.get_output("island.gather:_gained_materials") or {}).get("木材") == 60
     # 下一步立即派发 P0 事件
     rec_p0_exec = await sched_p0.step_once(ctx_p0)
     assert rec_p0_exec is not None and rec_p0_exec.task_id == "test.p0event:urgent"
@@ -1249,7 +1401,6 @@ async def test_slice3_gather_50ms_slice_soft_preempt_p0_bypasses_15s_dwell_and_n
         registry=reg_p2,
         ledger=ledger_p2,
         clock_fn=bundle_p2.clock.now_ms,
-        base_observation_fn=observe_clean_hud_baseline,
     )
     await sched_p2.hydrate(ctx_p2)
 
@@ -1383,9 +1534,9 @@ async def test_slice3_diving_atomic_2_5s_curtain_shielded_from_soft_preempt_and_
                 OcrLine("海藻 500/500", 0.99),
             ]
         if roi_name == "resource_storage_title":
-            return [OcrLine("资源储量", 0.99)]
+            return [OcrLine("资源储量", 0.99)] if frame_id == "storage" else []
         if roi_name == "go_get_modal_title":
-            return [OcrLine("获取途径", 0.99)]
+            return [OcrLine("获取途径", 0.99)] if frame_id == "go_get" else []
         if roi_name == "go_get_btn":
             return [OcrLine("前往", 0.99)]
         if roi_name == "diving_top_anchor":
@@ -1438,7 +1589,6 @@ async def test_slice3_diving_atomic_2_5s_curtain_shielded_from_soft_preempt_and_
         registry=reg,
         ledger=ledger,
         clock_fn=bundle.clock.now_ms,
-        base_observation_fn=observe_clean_hud_baseline,
     )
     await sched.hydrate(ctx)
 

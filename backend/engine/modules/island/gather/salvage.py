@@ -13,21 +13,25 @@
 
 from __future__ import annotations
 
-from backend.engine.core.context import CycleContext
+from backend.engine.core.context import CycleContext, TaskExecutionContext
 from backend.engine.core.contracts import (
+    FactRequirement,
     FinishScope,
     ModuleDescriptor,
     PriorityTier,
     TaskDescriptor,
     TaskRole,
 )
+from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS
 from backend.engine.modules.island._supply_helpers import (
-    extract_free_working_stock,
     ocr_roi,
     require_ports,
 )
 from backend.engine.modules.island.gather.materials import (
+    _build_working_and_physical_fallback,
     extract_clean_integer_token,
+    get_basic_material_statuses,
+    get_reserved_inventory_map,
 )
 from backend.engine.modules.island.gather.subscene import (
     SALVAGE_NAV_SPEC,
@@ -125,7 +129,7 @@ def parse_salvage_capsules(
     return visible_gained, full_materials
 
 
-def verify_salvage_entry(ctx: CycleContext, frame: CapturedFrame) -> bool:
+def verify_salvage_entry(ctx: TaskExecutionContext | CycleContext, frame: CapturedFrame) -> bool:
     """拾荒正交进场验真：干净 HUD 四锚点未命中，且顶部命中 `拾荒收` 或底部同框 `升级` + `自动`（且无 `图鉴`）。"""
     ports = require_ports(ctx)
     if ports.vision.check_clean_hud(frame.frame_bgr).is_clean_hud:
@@ -141,7 +145,7 @@ def verify_salvage_entry(ctx: CycleContext, frame: CapturedFrame) -> bool:
     return ("升级" in bottom_text) and ("自动" in bottom_text) and ("图鉴" not in bottom_text)
 
 
-def _check_salvage_center_full(ctx: CycleContext, frame: CapturedFrame) -> bool:
+def _check_salvage_center_full(ctx: TaskExecutionContext | CycleContext, frame: CapturedFrame) -> bool:
     center_lines = ocr_roi(ctx, frame, SALVAGE_CENTER_ROI, roi_name="salvage_center")
     center_text = "".join(line.text.strip() for line in center_lines)
     return any(kw in center_text for kw in SALVAGE_CENTER_FULL_KEYWORDS)
@@ -164,30 +168,39 @@ class IslandSalvageModule(BaseActiveGatherModule):
             default_tier=PriorityTier.P3,
             default_order=100,
             finish_scope=FinishScope.CYCLE,
-            requires_fresh_ledger=True,
             supplies_categories=("gatherable",),
             gather_method="拾荒",
             supplies_items=("木材", "塑料", "碎布"),
             preemptible=True,
             min_dwell_s=15.0,
             idle_fill_before_quiescence=True,
+            watched_config_paths=(("gather", "salvage"),),
+            requires_facts=(
+                FactRequirement(
+                    fact_key=FACT_HUD_BASIC_MATERIALS,
+                    hard=True,
+                    description="主界面 7 行基础原料水位（零点击内置事实）",
+                ),
+            ),
+            leaves_clean_hud=True,
         ),
     )
     nav_spec = SALVAGE_NAV_SPEC
 
     def _build_subscene_callbacks(
         self,
-        ctx: CycleContext,
+        ctx: TaskExecutionContext | CycleContext,
     ) -> GatherSubsceneCallbacks:
+        all_statuses = get_basic_material_statuses(ctx)
         before_statuses: dict[str, BasicMaterialStatus] = {
-            mat: ctx.material_statuses[mat]
+            mat: all_statuses[mat]
             for mat in SALVAGE_NAV_SPEC.materials
-            if mat in ctx.material_statuses
+            if mat in all_statuses
         }
-        working_stock = extract_free_working_stock(ctx)
+        working_stock, _physical = _build_working_and_physical_fallback(ctx)
 
         def _evaluate_salvage_frame(
-            c: CycleContext,
+            c: TaskExecutionContext | CycleContext,
             frame: CapturedFrame,
         ) -> GatherPollDecision:
             if _check_salvage_center_full(c, frame):
@@ -197,7 +210,7 @@ class IslandSalvageModule(BaseActiveGatherModule):
                     detail="center_return_full",
                 )
 
-            cap_lines = ocr_roi(c, frame, SALVAGE_CAPSULES_ROI, roi_name="salvage_capsules")
+            cap_lines = ocr_roi(c, frame, SALVAGE_CAPSULES_ROI, roi_name="salvage_capsules")  # type: ignore[arg-type]
             visible_gained, full_mats = parse_salvage_capsules(cap_lines)
 
             if all(mat in full_mats for mat in SALVAGE_NAV_SPEC.materials):
@@ -207,11 +220,12 @@ class IslandSalvageModule(BaseActiveGatherModule):
                     detail="all_three_capsules_full",
                 )
 
+            reserved_map = get_reserved_inventory_map(c)
             all_full = True
             for mat in SALVAGE_NAV_SPEC.materials:
                 st = before_statuses.get(mat)
                 gained_m = visible_gained.get(mat, 0)
-                rsv_m = max(0, int(c.reserved_inventory.get(mat, 0)))
+                rsv_m = max(0, int(reserved_map.get(mat, 0)))
                 if st is not None and st.owned is not None:
                     base_owned: int | None = st.owned
                 elif mat in working_stock:
@@ -243,12 +257,14 @@ class IslandSalvageModule(BaseActiveGatherModule):
                 )
             return GatherPollDecision(should_stop=False)
 
-        def _initial_full_check(c: CycleContext, entry_frame: CapturedFrame) -> str | None:
+        def _initial_full_check(
+            c: TaskExecutionContext | CycleContext, entry_frame: CapturedFrame
+        ) -> str | None:
             decision = _evaluate_salvage_frame(c, entry_frame)
             return decision.stop_reason if decision.should_stop else None
 
         def _poll_evaluator(
-            c: CycleContext, poll_frame: CapturedFrame, _poll_idx: int
+            c: TaskExecutionContext | CycleContext, poll_frame: CapturedFrame, _poll_idx: int
         ) -> GatherPollDecision:
             return _evaluate_salvage_frame(c, poll_frame)
 

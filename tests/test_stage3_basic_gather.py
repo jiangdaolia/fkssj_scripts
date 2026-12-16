@@ -10,6 +10,7 @@ import pytest
 from backend.engine.core import (
     CycleContext,
     ModuleRegistry,
+    PriorityTier,
     SharedResourceLedger,
     TaskScheduler,
 )
@@ -20,6 +21,7 @@ from backend.engine.modules.island.gather import (
     IslandFishingModule,
     IslandSalvageModule,
 )
+from backend.engine.modules.island.gather.materials import get_basic_material_statuses
 from backend.engine.protocol import EngineSink
 from backend.engine.safety_runtime import SafetyRuntime
 from backend.engine.scheduling_projector import project_scheduling_config
@@ -28,6 +30,7 @@ from backend.vision.calibration import REF_WIN_H, REF_WIN_W
 from backend.vision.ports import OcrLine
 from backend.vision.templates import VisionTemplateStore
 from backend.vision.testing import build_offline_platform_ports
+from tests.helpers.autonomous_stubs import DemandSeedModule
 
 
 def _paste_anchor(frame: np.ndarray, store: VisionTemplateStore, anchor_name: str) -> None:
@@ -85,11 +88,13 @@ async def _run_modular_stage3(
     stock: dict[str, int] | None = None,
     gatherable_net_gaps: dict[str, int] | None = None,
 ) -> CycleContext:
+    seed_mod = DemandSeedModule(default_tier=PriorityTier.P3)
     registry = ModuleRegistry(
         [
             IslandSalvageModule(exit_settle_s=0.0),
             IslandFishingModule(exit_settle_s=0.0),
             IslandDivingModule(exit_settle_s=0.0),
+            seed_mod,
         ]
     )
     projection = project_scheduling_config(desired_config, module_registry=registry)
@@ -114,8 +119,19 @@ async def _run_modular_stage3(
     )
     ctx.ledger = ledger
     await ctx.hydrate_persisted_state()
-    ctx.stock = dict(stock or {})
-    ctx.gatherable_net_gaps = dict(gatherable_net_gaps or {})
+    stock_map = dict(stock or {})
+    if stock_map:
+        ledger.set_inventory_snapshot(stock=stock_map)
+        ledger.mark_fresh()
+    if gatherable_net_gaps:
+        seed_demands = {
+            mat: int(stock_map.get(mat, 0)) + int(gap)
+            for mat, gap in gatherable_net_gaps.items()
+            if int(gap) > 0
+        }
+        if seed_demands:
+            seed_mod.seed(ledger, seed_demands)
+            ledger.recompute()
     await scheduler.hydrate(ctx)
     await scheduler.drain_until_quiescent(ctx)
     return ctx
@@ -164,12 +180,14 @@ async def test_stage3_all_full_warehouse_skips_all_gather_scenes_with_zero_click
         gatherable_net_gaps={"木材": 20, "鱼": 30},
     )
 
-    assert ctx.all_raw_full is True
-    assert ctx.gather_scenes_entered == ()
-    assert ctx.gained_materials == {}
+    statuses = get_basic_material_statuses(ctx)
+    assert bool(statuses) and all(st.is_full for st in statuses.values())
+    assert tuple(ctx.get_output("island.gather:_scenes_entered") or ()) == ()
+    assert dict(ctx.get_output("island.gather:_gained_materials") or {}) == {}
     assert len(bundle.raw_input.clicks) == 0
-    assert ctx.stock["木材"] == 500
-    assert ctx.stock["鱼"] == 500
+    assert ctx.ledger is not None
+    assert ctx.ledger.stock["木材"] == 500
+    assert ctx.ledger.stock["鱼"] == 500
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
 
@@ -191,7 +209,7 @@ async def test_stage3_triggers_salvage_below_80pct_and_fishing_on_gap_and_skips_
     bundle = build_offline_platform_ports(
         frames=[
             ("hud_init", f_hud),
-            # 拾荒 4 步导航 -> 静态进场 -> 点击自动后旋转 -> 轮询达标 -> 退回干净 HUD 复采真实差额
+            # 拾荒 4 步导航 -> 静态进场 -> 点击自动后旋转 -> 轮询达标 -> 规范撤退 + exit_gate 复采真实差额
             ("salvage_storage", f_modal),
             ("salvage_go_get", f_modal),
             ("salvage_centered", f_hud),
@@ -200,9 +218,12 @@ async def test_stage3_triggers_salvage_below_80pct_and_fishing_on_gap_and_skips_
             ("salvage_mad2_a", f_salvage_static),
             ("salvage_mad2_b", f_salvage_spin),
             ("salvage_poll_1", f_salvage_spin),
+            ("salvage_before_wd", f_salvage_spin),
+            ("salvage_wd_cur", f_salvage_spin),
             ("hud_after_salvage_back", f_hud),
             ("hud_after_salvage_gate", f_hud),
-            # 钓鱼 4 步导航 -> 静态进场 -> 点击自动后旋转 -> 轮询满仓 -> 退回干净 HUD 复采真实差额
+            # 钓鱼 entry_gate -> 4 步导航 -> 静态进场 -> 点击自动后旋转 -> 轮询满仓 -> 规范撤退 + exit_gate 复采真实差额
+            ("hud_fish_entry", f_hud),
             ("fish_storage", f_modal),
             ("fish_go_get", f_modal),
             ("fish_centered", f_hud),
@@ -211,6 +232,8 @@ async def test_stage3_triggers_salvage_below_80pct_and_fishing_on_gap_and_skips_
             ("fish_mad2_a", f_fish_static),
             ("fish_mad2_b", f_fish_spin),
             ("fish_poll_1", f_fish_spin),
+            ("fish_before_wd", f_fish_spin),
+            ("fish_wd_cur", f_fish_spin),
             ("hud_after_fish_back", f_hud),
             ("hud_after_fish_gate", f_hud),
         ],
@@ -291,9 +314,11 @@ async def test_stage3_triggers_salvage_below_80pct_and_fishing_on_gap_and_skips_
         gatherable_net_gaps={"鱼": 40},
     )
 
-    assert ctx.all_raw_full is True
-    assert ctx.gather_scenes_entered == ("拾荒", "钓鱼")
-    by_scene = {run.scene: run for run in ctx.gather_scene_runs}
+    statuses = get_basic_material_statuses(ctx)
+    assert bool(statuses) and all(st.is_full for st in statuses.values())
+    assert tuple(ctx.get_output("island.gather:_scenes_entered") or ()) == ("拾荒", "钓鱼")
+    scene_runs = tuple(ctx.get_output("island.gather:_scene_runs") or ())
+    by_scene = {run.scene: run for run in scene_runs}
     assert by_scene["拾荒"].entered is True
     assert by_scene["拾荒"].auto_enabled is True
     assert by_scene["拾荒"].stop_reason == "full"
@@ -305,9 +330,10 @@ async def test_stage3_triggers_salvage_below_80pct_and_fishing_on_gap_and_skips_
     assert "潜水" not in by_scene or by_scene["潜水"].entered is False
 
     # 返基地干净 HUD 零点击真实差额同步更新库存（木材 300+200=500, 塑料 450+50=500, 鱼 420+80=500）
-    assert ctx.stock["木材"] == 500
-    assert ctx.stock["塑料"] == 500
-    assert ctx.stock["鱼"] == 500
+    assert ctx.ledger is not None
+    assert ctx.ledger.stock["木材"] == 500
+    assert ctx.ledger.stock["塑料"] == 500
+    assert ctx.ledger.stock["鱼"] == 500
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
 
@@ -392,13 +418,15 @@ async def test_stage3_diving_stops_safely_on_oxygen_depleted_and_respects_config
         gatherable_net_gaps={"海藻": 20},
     )
 
-    assert ctx.gather_scenes_entered == ("潜水",)
-    by_scene = {run.scene: run for run in ctx.gather_scene_runs}
+    assert tuple(ctx.get_output("island.gather:_scenes_entered") or ()) == ("潜水",)
+    scene_runs = tuple(ctx.get_output("island.gather:_scene_runs") or ())
+    by_scene = {run.scene: run for run in scene_runs}
     assert "拾荒" not in by_scene
     assert "钓鱼" not in by_scene
     assert by_scene["潜水"].entered is True
     assert by_scene["潜水"].stop_reason == "oxygen_depleted"
     assert by_scene["潜水"].hud_gate_passed_on_return is True
-    assert ctx.stock["废金属"] == 265
-    assert ctx.stock["海藻"] == 140
+    assert ctx.ledger is not None
+    assert ctx.ledger.stock["废金属"] == 265
+    assert ctx.ledger.stock["海藻"] == 140
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)

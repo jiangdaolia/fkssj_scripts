@@ -10,6 +10,7 @@ import pytest
 
 from backend.engine.core import (
     CycleContext,
+    FactScope,
     ModuleRegistry,
     SharedResourceLedger,
     TaskScheduler,
@@ -93,11 +94,18 @@ def _make_trade_crate_card_frame(store: VisionTemplateStore) -> np.ndarray:
     return frame
 
 
+def _make_clean_hud_frame(store: VisionTemplateStore) -> np.ndarray:
+    frame = np.full((REF_WIN_H, REF_WIN_W, 3), (180, 145, 90), dtype=np.uint8)
+    for name in store.clean_hud_anchor_names:
+        _paste_anchor(frame, store, name)
+    return frame
+
+
 def _make_alliance_cities_frame(
     store: VisionTemplateStore, *, has_recommended_city: bool
 ) -> np.ndarray:
-    _ = store
     frame = np.full((REF_WIN_H, REF_WIN_W, 3), (55, 60, 75), dtype=np.uint8)
+    _paste_anchor(frame, store, "red_back_btn")
     if has_recommended_city:
         _paint_green_rect(frame, 63, 580, 103, 620)
     return frame
@@ -108,6 +116,7 @@ def _make_guild_recruit_frame(
     slots: list[tuple[str, bool]],
 ) -> np.ndarray:
     frame = np.full((REF_WIN_H, REF_WIN_W, 3), (58, 52, 68), dtype=np.uint8)
+    _paste_anchor(frame, store, "red_back_btn")
     slot_xs = (256, 447, 634)
     for idx, (item_name, is_red) in enumerate(slots):
         sx = slot_xs[idx]
@@ -161,20 +170,37 @@ async def test_instant_craft_completion_wakes_whole_trade_ship_and_guild_order_o
         tpl_store, [("衣服", False), ("酒精", False), ("海藻酒", False)]
     )
 
+    f_hud = _make_clean_hud_frame(tpl_store)
     bundle = build_offline_platform_ports(
         frames=[
             # Wave 1: 贸易进港扫描缺料 -> 联盟扫描缺料
+            ("w1_trade_hud_in", f_hud),
             ("w1_port", f_port_short),
             ("w1_card", f_card),
+            ("w1_port_wd0", f_port_short),
+            ("w1_trade_hud_wd", f_hud),
+            ("w1_trade_hud_exit", f_hud),
+            ("w1_guild_hud_in", f_hud),
             ("w1_cities", f_alliance_cities),
             ("w1_guild", f_guild_panel),
+            ("w1_guild_wd0", f_guild_panel),
+            ("w1_guild_hud_wd", f_hud),
+            ("w1_guild_hud_exit", f_hud),
             # Wave 2 (秒产补齐后二次唤醒): 贸易装满发船 -> 联盟提交 1 单后刷新为缺货
+            ("w2_trade_hud_in", f_hud),
             ("w2_port", f_port_ready),
             ("w2_card", f_card),
             ("w2_port_after", f_port_loaded),
+            ("w2_port_wd0", f_port_loaded),
+            ("w2_trade_hud_wd", f_hud),
+            ("w2_trade_hud_exit", f_hud),
+            ("w2_guild_hud_in", f_hud),
             ("w2_cities", f_alliance_cities),
             ("w2_guild", f_guild_panel),
             ("w2_guild_after", f_guild_panel),
+            ("w2_guild_wd0", f_guild_panel),
+            ("w2_guild_hud_wd", f_hud),
+            ("w2_guild_hud_exit", f_hud),
         ],
         template_store=tpl_store,
         jitter_scale=0.0,
@@ -236,6 +262,13 @@ async def test_instant_craft_completion_wakes_whole_trade_ship_and_guild_order_o
     ledger.mark_fresh()
     ledger.recompute()
     await scheduler.hydrate(ctx)
+    scheduler.fact_store.set_fact(
+        "island.factory:snapshot",
+        {"stock": {"衣服": 1, "酒精": 2, "海藻酒": 3}},
+        scope=FactScope.WAVE,
+        producer_task_id="island.factory:collect",
+        observed_at_ms=bundle.clock.now_ms(),
+    )
     await scheduler.drain_until_quiescent(ctx)
 
     v_b1 = scheduler.get_task_view("island.cargo:berth_1", now_ms=bundle.clock.now_ms())
@@ -280,13 +313,22 @@ async def test_partial_instant_craft_never_wakes_incomplete_trade_ship_or_guild_
         tpl_store, [("衣服", True), ("海藻酒", True), ("酒精", False)]
     )
 
+    f_hud = _make_clean_hud_frame(tpl_store)
     bundle = build_offline_platform_ports(
         frames=[
+            ("w1_trade_hud_in", f_hud),
             ("w1_port", f_port_short),
             ("w1_card_0", f_card),
             ("w1_card_1", f_card),
+            ("w1_port_wd0", f_port_short),
+            ("w1_trade_hud_wd", f_hud),
+            ("w1_trade_hud_exit", f_hud),
+            ("w1_guild_hud_in", f_hud),
             ("w1_cities", f_alliance_cities),
             ("w1_guild", f_guild_panel),
+            ("w1_guild_wd0", f_guild_panel),
+            ("w1_guild_hud_wd", f_hud),
+            ("w1_guild_hud_exit", f_hud),
         ],
         template_store=tpl_store,
         jitter_scale=0.0,
@@ -337,6 +379,13 @@ async def test_partial_instant_craft_never_wakes_incomplete_trade_ship_or_guild_
     ledger.mark_fresh()
     ledger.recompute()
     await scheduler.hydrate(ctx)
+    scheduler.fact_store.set_fact(
+        "island.factory:snapshot",
+        {"stock": {"衣服": 0, "海藻酒": 0, "酒精": 2}},
+        scope=FactScope.WAVE,
+        producer_task_id="island.factory:collect",
+        observed_at_ms=bundle.clock.now_ms(),
+    )
     await scheduler.drain_until_quiescent(ctx)
 
     clicks_after_w1 = len(bundle.raw_input.clicks)

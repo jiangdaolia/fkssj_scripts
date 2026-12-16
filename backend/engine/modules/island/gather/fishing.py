@@ -15,21 +15,25 @@
 
 from __future__ import annotations
 
-from backend.engine.core.context import CycleContext
+from backend.engine.core.context import CycleContext, TaskExecutionContext
 from backend.engine.core.contracts import (
+    FactRequirement,
     FinishScope,
     ModuleDescriptor,
     PriorityTier,
     TaskDescriptor,
     TaskRole,
 )
+from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS
 from backend.engine.modules.island._supply_helpers import (
-    extract_free_working_stock,
     ocr_roi,
     require_ports,
 )
 from backend.engine.modules.island.gather.materials import (
+    _build_working_and_physical_fallback,
     extract_clean_integer_token,
+    get_basic_material_statuses,
+    get_reserved_inventory_map,
 )
 from backend.engine.modules.island.gather.subscene import (
     FISHING_NAV_SPEC,
@@ -72,7 +76,7 @@ def parse_fishing_fish_count(lines: list[OcrLine]) -> tuple[int | None, bool]:
     return best_count, is_full_text
 
 
-def verify_fishing_entry(ctx: CycleContext, frame: CapturedFrame) -> bool:
+def verify_fishing_entry(ctx: TaskExecutionContext | CycleContext, frame: CapturedFrame) -> bool:
     """钓鱼正交进场验真：干净 HUD 四锚点未命中，且底部 ROI `(420, 1450, 860, 1600)` 同时命中 `图鉴` 与 `自动`。"""
     ports = require_ports(ctx)
     if ports.vision.check_clean_hud(frame.frame_bgr).is_clean_hud:
@@ -83,7 +87,9 @@ def verify_fishing_entry(ctx: CycleContext, frame: CapturedFrame) -> bool:
     return ("图鉴" in bottom_text) and ("自动" in bottom_text)
 
 
-def _read_fishing_cast_signals(ctx: CycleContext, frame: CapturedFrame) -> tuple[bool, bool]:
+def _read_fishing_cast_signals(
+    ctx: TaskExecutionContext | CycleContext, frame: CapturedFrame
+) -> tuple[bool, bool]:
     """读取中央 ROI `(340, 1200, 540, 1315)`，返回 `(has_cast_prompt, has_explicit_full)`。"""
     cast_lines = ocr_roi(ctx, frame, FISHING_CAST_BTN_ROI, roi_name="fishing_cast_btn")
     cast_text = "".join(line.text.strip() for line in cast_lines)
@@ -109,24 +115,32 @@ class IslandFishingModule(BaseActiveGatherModule):
             default_tier=PriorityTier.P3,
             default_order=110,
             finish_scope=FinishScope.CYCLE,
-            requires_fresh_ledger=True,
             supplies_categories=("gatherable",),
             gather_method="钓鱼",
             supplies_items=("鱼",),
             preemptible=True,
             min_dwell_s=15.0,
             idle_fill_before_quiescence=True,
+            watched_config_paths=(("gather", "fishing"),),
+            requires_facts=(
+                FactRequirement(
+                    fact_key=FACT_HUD_BASIC_MATERIALS,
+                    hard=True,
+                    description="主界面 7 行基础原料水位（零点击内置事实）",
+                ),
+            ),
+            leaves_clean_hud=True,
         ),
     )
     nav_spec = FISHING_NAV_SPEC
 
     def _build_subscene_callbacks(
         self,
-        ctx: CycleContext,
+        ctx: TaskExecutionContext | CycleContext,
     ) -> GatherSubsceneCallbacks:
-        fish_status: BasicMaterialStatus | None = ctx.material_statuses.get("鱼")
-        working_stock = extract_free_working_stock(ctx)
-        rsv_fish = max(0, int(ctx.reserved_inventory.get("鱼", 0)))
+        fish_status: BasicMaterialStatus | None = get_basic_material_statuses(ctx).get("鱼")
+        working_stock, _physical = _build_working_and_physical_fallback(ctx)
+        rsv_fish = max(0, int(get_reserved_inventory_map(ctx).get("鱼", 0)))
         if fish_status is not None and fish_status.owned is not None:
             base_owned: int | None = fish_status.owned
         elif "鱼" in working_stock:
@@ -138,11 +152,11 @@ class IslandFishingModule(BaseActiveGatherModule):
         monotonic_state = {"max_gained": 0}
 
         def _check_count_and_full_projection(
-            c: CycleContext,
+            c: TaskExecutionContext | CycleContext,
             frame: CapturedFrame,
         ) -> GatherPollDecision:
             count_lines = ocr_roi(
-                c, frame, FISHING_FISH_COUNT_ROI, roi_name="fishing_fish_count"
+                c, frame, FISHING_FISH_COUNT_ROI, roi_name="fishing_fish_count"  # type: ignore[arg-type]
             )
             parsed_count, is_full_text = parse_fishing_fish_count(count_lines)
             if parsed_count is not None:
@@ -167,7 +181,9 @@ class IslandFishingModule(BaseActiveGatherModule):
                     )
             return GatherPollDecision(should_stop=False)
 
-        def _initial_full_check(c: CycleContext, entry_frame: CapturedFrame) -> str | None:
+        def _initial_full_check(
+            c: TaskExecutionContext | CycleContext, entry_frame: CapturedFrame
+        ) -> str | None:
             decision = _check_count_and_full_projection(c, entry_frame)
             if decision.should_stop:
                 return decision.stop_reason
@@ -177,7 +193,7 @@ class IslandFishingModule(BaseActiveGatherModule):
             return None
 
         def _post_retry_full_check(
-            c: CycleContext, recheck_frame: CapturedFrame
+            c: TaskExecutionContext | CycleContext, recheck_frame: CapturedFrame
         ) -> str | None:
             """单次点击自动后复测仍 MAD < 3.0：若中央常驻「甩杆」或满仓信号，则按正常满仓退出而不降级。"""
             decision = _check_count_and_full_projection(c, recheck_frame)
@@ -189,7 +205,7 @@ class IslandFishingModule(BaseActiveGatherModule):
             return None
 
         def _poll_evaluator(
-            c: CycleContext, poll_frame: CapturedFrame, _poll_idx: int
+            c: TaskExecutionContext | CycleContext, poll_frame: CapturedFrame, _poll_idx: int
         ) -> GatherPollDecision:
             # 1. 先检查计数区的明确满仓与预计满仓（并更新单调累计鱼获）
             full_count_decision = _check_count_and_full_projection(c, poll_frame)

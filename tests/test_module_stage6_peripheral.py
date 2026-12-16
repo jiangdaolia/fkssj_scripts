@@ -21,6 +21,7 @@ import pytest
 from backend.engine.core import (
     CardAssembler,
     CycleContext,
+    FactScope,
     FinishScope,
     ModuleRegistry,
     PriorityTier,
@@ -32,6 +33,9 @@ from backend.engine.core import (
     TaskScheduler,
     TaskState,
 )
+from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS, FACT_HUD_TOP_BAR
+from backend.engine.modules.island.gather.materials import get_basic_material_statuses
+from tests.helpers.autonomous_stubs import FunctionTaskUnit
 from backend.engine.mock_engine import format_shanghai_day
 from backend.engine.protocol import EngineSink
 from backend.engine.safety_runtime import SafetyRuntime
@@ -162,7 +166,8 @@ async def _run_flat_guarded_round(
             safety=safety,
             now_ms=now_ms,
             pending_redeem_codes=sink.store.list_pending_active_redeem_codes_for_account(
-                account_id
+                account_id,
+                include_failed=True,
             ),
             registered_module_ids=registry.module_ids,
         )
@@ -209,6 +214,9 @@ async def test_battle_trial_module_zero_diamond_sweep_daily_exhaust_skip_and_car
 
     tpl_store = VisionTemplateStore()
     hud_frame = _make_clean_hud_frame(tpl_store)
+    f_trial_panel = np.full((REF_WIN_H, REF_WIN_W, 3), (52, 56, 78), dtype=np.uint8)
+    _paste_anchor(f_trial_panel, tpl_store, "red_back_btn")
+    f_trial_congrats = np.full((REF_WIN_H, REF_WIN_W, 3), (96, 82, 52), dtype=np.uint8)
     t0_ms = _shanghai_ms(2025, 12, 13, 19, 30)
 
     bundle = build_offline_platform_ports(
@@ -219,12 +227,53 @@ async def test_battle_trial_module_zero_diamond_sweep_daily_exhaust_skip_and_car
         repeat_last=True,
     )
 
-    hero_sweeps_seen = {"n": 0}
+    trial_ui: dict[str, Any] = {"screen": "hud", "hero_sweeps": 0}
+    orig_cap_t = bundle.window.capture_frame
+    orig_clk_t = bundle.raw_input.click
+
+    def _cap_t():
+        base = orig_cap_t()
+        sc = trial_ui["screen"]
+        if sc == "trial_panel":
+            return type(base)(
+                frame_bgr=f_trial_panel,
+                timestamp_s=base.timestamp_s,
+                frame_id=f"trial_panel_{trial_ui['hero_sweeps']}",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+        if sc == "trial_congrats":
+            return type(base)(
+                frame_bgr=f_trial_congrats,
+                timestamp_s=base.timestamp_s,
+                frame_id=f"trial_congrats_{trial_ui['hero_sweeps']}",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+        return base
+
+    def _clk_t(x: float, y: float, *, safe_radius_px=None, label: str = "") -> None:
+        orig_clk_t(x, y, safe_radius_px=safe_radius_px, label=label)
+        if label == "stage6:trials:open_trial_drawer":
+            trial_ui["screen"] = "trial_panel"
+        elif "stage6:trials:free_sweep_" in label:
+            trial_ui["hero_sweeps"] += 1
+            trial_ui["screen"] = "trial_congrats"
+        elif "stage6:trials:dismiss_congrats_" in label:
+            trial_ui["screen"] = "trial_panel"
+        elif "stage6:trials:exit" in label:
+            trial_ui["screen"] = "hud"
+
+    bundle.window.capture_frame = _cap_t  # type: ignore[method-assign]
+    bundle.raw_input.click = _clk_t  # type: ignore[method-assign]
 
     def _ocr_resolver(roi_bgr, frame_id, roi_name, roi_bbox):
+        if roi_name == "trial_panel_title":
+            return [OcrLine("试炼副本", 0.99)]
+        if roi_name == "trial_congrats_overlay" and trial_ui["screen"] == "trial_congrats":
+            return [OcrLine("恭喜获得", 0.99)]
         if roi_name == "trial_heroExp_sweep_btn":
-            if hero_sweeps_seen["n"] == 0:
-                hero_sweeps_seen["n"] += 1
+            if trial_ui["hero_sweeps"] == 0:
                 return [OcrLine("免费扫荡 剩余免费: 1", 0.99)]
             return [OcrLine("扫荡 💎 50 剩余次数: 2", 0.99)]
         if roi_name == "trial_forge_sweep_btn":
@@ -331,7 +380,7 @@ async def test_battle_trial_module_zero_diamond_sweep_daily_exhaust_skip_and_car
 
     # Round 3: 跨 Asia/Shanghai 自然日重置 -> 重新执行并扫荡 1 次
     bundle.clock.advance(6 * 3600.0)  # 2025-12-14 02:00
-    hero_sweeps_seen["n"] = 0
+    trial_ui["hero_sweeps"] = 0
     out_r3, _ = await _run_flat_guarded_round(
         registry=registry,
         bundle=bundle,
@@ -404,7 +453,11 @@ async def test_welfare_daily_module_idle_chest_evening_21h_and_card_projection(
 
     tpl_store = VisionTemplateStore()
     f_hud = _make_clean_hud_frame(tpl_store)
-    f_hangup = _make_clean_hud_frame(tpl_store, extra_anchors=("hangup_close_x",))
+    f_hangup = np.full((REF_WIN_H, REF_WIN_W, 3), (62, 58, 76), dtype=np.uint8)
+    _paste_anchor(f_hangup, tpl_store, "hangup_close_x")
+    f_congrats = np.full((REF_WIN_H, REF_WIN_W, 3), (95, 80, 50), dtype=np.uint8)
+    f_evening_panel = np.full((REF_WIN_H, REF_WIN_W, 3), (52, 66, 82), dtype=np.uint8)
+    _paste_anchor(f_evening_panel, tpl_store, "red_back_btn")
 
     t_2030_ms = _shanghai_ms(2025, 12, 13, 20, 30)
     bundle = build_offline_platform_ports(
@@ -415,18 +468,41 @@ async def test_welfare_daily_module_idle_chest_evening_21h_and_card_projection(
         repeat_last=True,
     )
 
-    in_hangup = {"open": False}
+    ui_w: dict[str, Any] = {
+        "screen": "hud",
+        "idle_claimed": False,
+        "act_claimed": False,
+        "daily_claimed": False,
+        "growth_claimed": False,
+    }
     orig_capture = bundle.window.capture_frame
 
     def _dynamic_capture():
         base = orig_capture()
-        if in_hangup["open"]:
+        sc = ui_w["screen"]
+        if sc == "hangup":
             return type(base)(
                 frame_bgr=f_hangup.copy(),
                 timestamp_s=base.timestamp_s,
                 frame_id=f"{base.frame_id}_hangup",
                 geometry=base.geometry,
-                sidebar_expanded=base.sidebar_expanded,
+                sidebar_expanded=False,
+            )
+        if sc == "congrats":
+            return type(base)(
+                frame_bgr=f_congrats.copy(),
+                timestamp_s=base.timestamp_s,
+                frame_id=f"{base.frame_id}_congrats",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+        if sc == "evening":
+            return type(base)(
+                frame_bgr=f_evening_panel.copy(),
+                timestamp_s=base.timestamp_s,
+                frame_id=f"{base.frame_id}_evening",
+                geometry=base.geometry,
+                sidebar_expanded=False,
             )
         return base
 
@@ -437,23 +513,47 @@ async def test_welfare_daily_module_idle_chest_evening_21h_and_card_projection(
     def _track_click(x: float, y: float, *, safe_radius_px=None, label: str = "") -> None:
         orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
         if "idle_chest:open_modal" in label:
-            in_hangup["open"] = True
-        elif "idle_chest:close_modal" in label or "idle_chest:return_base" in label:
-            in_hangup["open"] = False
+            ui_w["idle_claimed"] = False
+            ui_w["screen"] = "hangup"
+        elif label == "stage6:idle_chest:claim_reward":
+            ui_w["idle_claimed"] = True
+            ui_w["screen"] = "congrats"
+        elif label == "stage6:idle_chest:dismiss_congrats":
+            ui_w["screen"] = "hangup"
+        elif "idle_chest:close_modal" in label or "idle_chest:return_base" in label or "idle_chest:exit" in label:
+            ui_w["screen"] = "hud"
+        elif label in ("stage6:tasks:open_clipboard", "stage6:tasks:daily_tab", "stage6:tasks:growth_tab"):
+            ui_w["screen"] = "evening"
+        elif "stage6:tasks:claim_chest_" in label:
+            ui_w["act_claimed"] = True
+            ui_w["screen"] = "congrats"
+        elif "stage6:tasks:chest_congrats_" in label:
+            ui_w["screen"] = "evening"
+        elif "stage6:tasks:claim_daily_" in label:
+            ui_w["daily_claimed"] = True
+        elif "stage6:tasks:claim_growth_" in label:
+            ui_w["growth_claimed"] = True
+        elif "stage6:tasks:exit" in label:
+            ui_w["screen"] = "hud"
 
     bundle.raw_input.click = _track_click  # type: ignore[method-assign]
 
     def _ocr_resolver(roi_bgr, frame_id, roi_name, roi_bbox):
         if roi_name == "idle_chest_modal":
-            return [OcrLine("挂机时间: 05:30:00", 0.99)]
+            if ui_w["idle_claimed"]:
+                return [OcrLine("挂机时间: 00:00:00", 0.99)]
+            return [OcrLine("挂机时间: 05:30:00 领取奖励", 0.99)]
+        if roi_name == "idle_chest_congrats" and ui_w["screen"] == "congrats":
+            return [OcrLine("恭喜获得", 0.99)]
         if roi_name == "training_smelter_bubble":
             return [OcrLine("可领取 英雄经验", 0.99)]
         if roi_name == "activity_chests":
-            return [OcrLine("日活跃 可领取", 0.99)]
+            return [OcrLine("日活跃 已领取" if ui_w["act_claimed"] else "日活跃 可领取", 0.99)]
         if roi_name == "daily_task_list":
-            return [OcrLine("任务1 领取", 0.99), OcrLine("任务2 前往", 0.99)]
+            t1 = "任务1 已领取" if ui_w["daily_claimed"] else "任务1 领取"
+            return [OcrLine(t1, 0.99), OcrLine("任务2 前往", 0.99)]
         if roi_name == "growth_task_list":
-            return [OcrLine("主线1 领取", 0.99)]
+            return [OcrLine("主线1 已领取" if ui_w["growth_claimed"] else "主线1 领取", 0.99)]
         return []
 
     bundle.ocr._resolver = _ocr_resolver
@@ -625,6 +725,8 @@ async def test_welfare_daily_module_redeem_codes_four_states_global_expire_retry
 
     tpl_store = VisionTemplateStore()
     f_hud = _make_clean_hud_frame(tpl_store)
+    f_redeem_modal = np.full((REF_WIN_H, REF_WIN_W, 3), (68, 54, 72), dtype=np.uint8)
+    _paste_anchor(f_redeem_modal, tpl_store, "red_back_btn")
     t0_ms = _shanghai_ms(2025, 12, 13, 15, 0)
     bundle = build_offline_platform_ports(
         frames=[("hud", f_hud)],
@@ -633,6 +735,32 @@ async def test_welfare_daily_module_redeem_codes_four_states_global_expire_retry
         start_wall_ms=t0_ms,
         repeat_last=True,
     )
+
+    redeem_open = {"open": False}
+    orig_cap_rd = bundle.window.capture_frame
+    orig_clk_rd = bundle.raw_input.click
+
+    def _cap_rd():
+        base = orig_cap_rd()
+        if redeem_open["open"]:
+            return type(base)(
+                frame_bgr=f_redeem_modal.copy(),
+                timestamp_s=base.timestamp_s,
+                frame_id="redeem_modal",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+        return base
+
+    def _clk_rd(x: float, y: float, *, safe_radius_px=None, label: str = "") -> None:
+        orig_clk_rd(x, y, safe_radius_px=safe_radius_px, label=label)
+        if label == "stage6:redeem:open_modal":
+            redeem_open["open"] = True
+        elif "stage6:redeem:exit" in label:
+            redeem_open["open"] = False
+
+    bundle.window.capture_frame = _cap_rd  # type: ignore[method-assign]
+    bundle.raw_input.click = _clk_rd  # type: ignore[method-assign]
 
     typed_history: list[str] = []
     orig_type = bundle.raw_input.type_text
@@ -715,7 +843,9 @@ async def test_welfare_daily_module_redeem_codes_four_states_global_expire_retry
     assert cards_r1["福利"]["layout"]["tables"][0]["id"] == "real_redeem_attempts"
     assert len(cards_r1["福利"]["layout"]["tables"][0]["rows"]) == 4
 
-    # Round 2: 自动重试上次 failed 的 CODE_FLAKY 并成功转 redeemed
+    # Round 2: 下一常规唤醒复位 cycle 后自动重试上次 failed 的 CODE_FLAKY 并成功转 redeemed
+    bundle.clock.advance(60.0)
+    sched_redeem.on_wake_tick(now_ms=bundle.clock.now_ms(), is_regular_wake=True)
     out_r2, _ = await _run_flat_guarded_round(
         registry=registry,
         bundle=bundle,
@@ -802,7 +932,14 @@ async def test_island_floater_module_shared_capability_full_warehouse_short_circ
 
     t0_ms = _shanghai_ms(2025, 12, 13, 14, 0)
     bundle = build_offline_platform_ports(
-        frames=[("sea_1", f_sea)],
+        frames=[
+            ("hud_stub_in", f_empty_sea),
+            ("hud_stub_out", f_empty_sea),
+            ("hud_entry", f_empty_sea),
+            ("sea_1", f_sea),
+            ("sea_2", f_sea),
+            ("sea_3", f_empty_sea),
+        ],
         template_store=tpl_store,
         jitter_scale=0.0,
         start_wall_ms=t0_ms,
@@ -812,6 +949,30 @@ async def test_island_floater_module_shared_capability_full_warehouse_short_circ
     # 协同测试桩：模拟先序任务写入 7 行基础原料满仓状态，验证与 island.floater:scan 的短路联动
     full_state = {"is_full": True}
 
+    async def _fake_warehouse_exec(ctx: Any) -> TaskExecutionOutcome:
+        raw_names = ("鱼", "木材", "塑料", "碎布", "废金属", "玻璃", "海藻")
+        statuses = {
+            name: BasicMaterialStatus(
+                material=name,
+                scene="拾荒",
+                owned=500 if full_state["is_full"] else 200,
+                cap=500,
+                ratio=1.0 if full_state["is_full"] else 0.4,
+                is_full=full_state["is_full"],
+            )
+            for name in raw_names
+        }
+        if ctx.fact_store is not None:
+            ctx.fact_store.set_fact(
+                FACT_HUD_BASIC_MATERIALS,
+                statuses,
+                scope=FactScope.WAVE,
+                producer_task_id="test.warehouse_stub:sync",
+                observed_at_ms=ctx.now_ms(),
+                day_key=ctx.day_key,
+            )
+        return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
+
     class _FakeWarehouseStub(BaseGameplayModule):
         descriptor = ModuleDescriptor(
             module_id="test.warehouse_stub",
@@ -820,35 +981,20 @@ async def test_island_floater_module_shared_capability_full_warehouse_short_circ
             target_card="",
             priority=10,
         )
-        tasks = (
-            TaskDescriptor(
-                task_id="test.warehouse_stub:sync",
-                display_name="原料满仓测试桩",
-                role=TaskRole.STANDALONE,
-                default_tier=PriorityTier.P0,
-                default_order=1,
-                finish_scope=FinishScope.CYCLE,
-                requires_fresh_ledger=False,
+        units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="test.warehouse_stub:sync",
+                    display_name="原料满仓测试桩",
+                    role=TaskRole.STANDALONE,
+                    default_tier=PriorityTier.P0,
+                    default_order=1,
+                    finish_scope=FinishScope.CYCLE,
+                    leaves_clean_hud=False,
+                ),
+                execute_fn=_fake_warehouse_exec,
             ),
         )
-
-        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-            _ = task_id
-            raw_names = ("鱼", "木材", "塑料", "碎布", "废金属", "玻璃", "海藻")
-            ctx.material_statuses = {
-                name: BasicMaterialStatus(
-                    material=name,
-                    scene="拾荒",
-                    owned=500 if full_state["is_full"] else 200,
-                    cap=500,
-                    ratio=1.0 if full_state["is_full"] else 0.4,
-                    is_full=full_state["is_full"],
-                )
-                for name in raw_names
-            }
-            ctx.all_raw_full = full_state["is_full"]
-            ctx.material_statuses_sampled = True
-            return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
 
     registry = ModuleRegistry([_FakeWarehouseStub(), floater_mod])
     assembler = CardAssembler(registry, engine_type="wechat_vision")
@@ -868,17 +1014,19 @@ async def test_island_floater_module_shared_capability_full_warehouse_short_circ
     )
     assert out_full.status == "completed"
     ctx_full, _ = out_full.result
-    assert ctx_full.floater_result is not None
-    assert ctx_full.floater_result.scanned is False
-    assert ctx_full.floater_result.skipped_reason == "warehouse_full"
+    flt_full = ctx_full.get_module_output("island.floater")
+    assert flt_full is not None
+    assert flt_full.scanned is False
+    assert flt_full.skipped_reason == "warehouse_full"
     assert sched_flt.get_task_view("island.floater:scan", now_ms=bundle.clock.now_ms()).state == TaskState.FINISHED
     assert bundle.window.stream_start_count == 0
     cards_full = assembler.assemble_cards(ctx_full)
     assert set(cards_full.keys()) == {"资源"}
 
-    # Round 2: 未满仓首次运行 -> 开启 6 FPS SCStream 打捞漂浮物，退出必关流并落盘 15 分钟冷却
+    # Round 2: 未满仓首次运行（常规波次唤醒复位 WAVE 事实与 CYCLE 完成态）-> 开启 6 FPS SCStream 打捞漂浮物，退出必关流并落盘 15 分钟冷却
     full_state["is_full"] = False
     bundle.window._cursor = 0
+    sched_flt.on_wake_tick(now_ms=bundle.clock.now_ms(), is_regular_wake=True)
     out_scan, _ = await _run_flat_guarded_round(
         registry=registry,
         bundle=bundle,
@@ -892,10 +1040,11 @@ async def test_island_floater_module_shared_capability_full_warehouse_short_circ
     assert out_scan.status == "completed"
     ctx_scan, steps_scan = out_scan.result
     assert "island.floater" in ctx_scan.executed_modules
-    assert ctx_scan.floater_result is not None
-    assert ctx_scan.floater_result.scanned is True
-    assert ctx_scan.floater_result.floaters_detected >= 1
-    assert ctx_scan.floater_result.floaters_clicked >= 1
+    flt_scan = ctx_scan.get_module_output("island.floater")
+    assert flt_scan is not None
+    assert flt_scan.scanned is True
+    assert flt_scan.floaters_detected >= 1
+    assert flt_scan.floaters_clicked >= 1
     assert bundle.window.stream_start_count == 1
     assert bundle.window.stream_stop_count == 1
     assert bundle.window.is_streaming() is False
@@ -945,8 +1094,9 @@ async def test_island_floater_module_shared_capability_full_warehouse_short_circ
     )
     assert out_again.status == "completed"
     ctx_again, _ = out_again.result
-    assert ctx_again.floater_result is not None
-    assert ctx_again.floater_result.scanned is True
+    flt_again = ctx_again.get_module_output("island.floater")
+    assert flt_again is not None
+    assert flt_again.scanned is True
     assert bundle.window.stream_start_count == 2
     assert bundle.window.stream_stop_count == 2
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
@@ -968,7 +1118,14 @@ async def test_stage6_three_modules_orchestration_priority_card_aggregation_and_
 
     tpl_store = VisionTemplateStore()
     f_sea_hud = _make_sea_frame_with_floater(tpl_store, 470, 960)
-    f_hangup = _make_clean_hud_frame(tpl_store, extra_anchors=("hangup_close_x",))
+    f_empty_sea_hud = _make_clean_hud_frame(tpl_store)
+    f_hangup = np.full((REF_WIN_H, REF_WIN_W, 3), (62, 58, 76), dtype=np.uint8)
+    _paste_anchor(f_hangup, tpl_store, "hangup_close_x")
+    f_congrats = np.full((REF_WIN_H, REF_WIN_W, 3), (95, 80, 50), dtype=np.uint8)
+    f_trial_panel = np.full((REF_WIN_H, REF_WIN_W, 3), (52, 56, 78), dtype=np.uint8)
+    _paste_anchor(f_trial_panel, tpl_store, "red_back_btn")
+    f_redeem_modal = np.full((REF_WIN_H, REF_WIN_W, 3), (68, 54, 72), dtype=np.uint8)
+    _paste_anchor(f_redeem_modal, tpl_store, "red_back_btn")
 
     t_2015_ms = _shanghai_ms(2025, 12, 13, 20, 15)
     bundle = build_offline_platform_ports(
@@ -979,39 +1136,115 @@ async def test_stage6_three_modules_orchestration_priority_card_aggregation_and_
         repeat_last=True,
     )
 
-    in_hangup = {"open": False}
+    ui_combo: dict[str, Any] = {
+        "screen": "hud",
+        "idle_claimed": False,
+        "hero_sweeps": 0,
+    }
+    floater_collected = {"done": False}
     orig_capture = bundle.window.capture_frame
+    orig_stream_frame = bundle.window.next_stream_frame
 
     def _dynamic_capture():
         base = orig_capture()
-        if in_hangup["open"]:
+        sc = ui_combo["screen"]
+        if sc == "hangup":
             return type(base)(
                 frame_bgr=f_hangup.copy(),
                 timestamp_s=base.timestamp_s,
                 frame_id=f"{base.frame_id}_hangup",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+        if sc == "congrats":
+            return type(base)(
+                frame_bgr=f_congrats.copy(),
+                timestamp_s=base.timestamp_s,
+                frame_id=f"{base.frame_id}_congrats",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+        if sc == "trial_panel":
+            return type(base)(
+                frame_bgr=f_trial_panel.copy(),
+                timestamp_s=base.timestamp_s,
+                frame_id=f"{base.frame_id}_trial",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+        if sc == "redeem_modal":
+            return type(base)(
+                frame_bgr=f_redeem_modal.copy(),
+                timestamp_s=base.timestamp_s,
+                frame_id=f"{base.frame_id}_redeem",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+        if floater_collected["done"]:
+            return type(base)(
+                frame_bgr=f_empty_sea_hud.copy(),
+                timestamp_s=base.timestamp_s,
+                frame_id=f"{base.frame_id}_after_floater",
+                geometry=base.geometry,
+                sidebar_expanded=base.sidebar_expanded,
+            )
+        return base
+
+    def _dynamic_stream_frame(timeout_s: float = 1.0):
+        base = orig_stream_frame(timeout_s=timeout_s)
+        if base is not None and floater_collected["done"]:
+            return type(base)(
+                frame_bgr=f_empty_sea_hud.copy(),
+                timestamp_s=base.timestamp_s,
+                frame_id=f"{base.frame_id}_after_floater",
                 geometry=base.geometry,
                 sidebar_expanded=base.sidebar_expanded,
             )
         return base
 
     bundle.window.capture_frame = _dynamic_capture  # type: ignore[method-assign]
+    bundle.window.next_stream_frame = _dynamic_stream_frame  # type: ignore[method-assign]
     orig_click = bundle.raw_input.click
 
     def _track_click(x: float, y: float, *, safe_radius_px=None, label: str = "") -> None:
         orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
         if "idle_chest:open_modal" in label:
-            in_hangup["open"] = True
-        elif "idle_chest:close_modal" in label or "idle_chest:return_base" in label:
-            in_hangup["open"] = False
+            ui_combo["idle_claimed"] = False
+            ui_combo["screen"] = "hangup"
+        elif label == "stage6:idle_chest:claim_reward":
+            ui_combo["idle_claimed"] = True
+            ui_combo["screen"] = "congrats"
+        elif label == "stage6:idle_chest:dismiss_congrats":
+            ui_combo["screen"] = "hangup"
+        elif "idle_chest:close_modal" in label or "idle_chest:return_base" in label or "idle_chest:exit" in label:
+            ui_combo["screen"] = "hud"
+        elif label == "stage6:trials:open_trial_drawer":
+            ui_combo["screen"] = "trial_panel"
+        elif "stage6:trials:free_sweep_" in label:
+            ui_combo["hero_sweeps"] += 1
+            ui_combo["screen"] = "congrats"
+        elif "stage6:trials:dismiss_congrats_" in label:
+            ui_combo["screen"] = "trial_panel"
+        elif "stage6:trials:exit" in label:
+            ui_combo["screen"] = "hud"
+        elif label == "stage6:redeem:open_modal":
+            ui_combo["screen"] = "redeem_modal"
+        elif "stage6:redeem:exit" in label:
+            ui_combo["screen"] = "hud"
+        elif label == "stage6:floater_collect":
+            floater_collected["done"] = True
 
     bundle.raw_input.click = _track_click  # type: ignore[method-assign]
 
-    hero_calls = {"n": 0}
     inject_trial_fault = {"active": False}
 
     def _ocr_resolver(roi_bgr, frame_id, roi_name, roi_bbox):
         if roi_name == "idle_chest_modal":
-            return [OcrLine("挂机时间: 05:10:00", 0.99)]
+            if ui_combo["idle_claimed"]:
+                return [OcrLine("挂机时间: 00:00:00", 0.99)]
+            return [OcrLine("挂机时间: 05:10:00 领取奖励", 0.99)]
+        if roi_name in ("idle_chest_congrats", "trial_congrats_overlay") and ui_combo["screen"] == "congrats":
+            return [OcrLine("恭喜获得", 0.99)]
         if roi_name == "training_smelter_bubble":
             return [OcrLine("可领取 英雄经验", 0.99)]
         if roi_name == "activity_chests":
@@ -1022,11 +1255,12 @@ async def test_stage6_three_modules_orchestration_priority_card_aggregation_and_
             return [OcrLine("主线1 领取", 0.99)]
         if roi_name == "redeem_feedback":
             return [OcrLine("兑换成功，奖励已发放至邮箱", 0.99)]
-        if roi_name.startswith("trial_") and inject_trial_fault["active"]:
-            raise RuntimeError("试炼扫荡按钮 OCR 视觉服务瞬时异常")
+        if roi_name == "trial_panel_title":
+            return [OcrLine("试炼副本", 0.99)]
+        if roi_name.endswith("_sweep_btn") and inject_trial_fault["active"]:
+            raise ValueError("试炼扫荡按钮 OCR 视觉服务瞬时异常")
         if roi_name == "trial_heroExp_sweep_btn":
-            hero_calls["n"] += 1
-            if hero_calls["n"] == 1:
+            if ui_combo["hero_sweeps"] == 0:
                 return [OcrLine("免费扫荡", 0.99)]
             return [OcrLine("扫荡 💎 50", 0.99)]
         if roi_name in ("trial_forge_sweep_btn", "trial_petExp_sweep_btn"):
@@ -1115,10 +1349,11 @@ async def test_stage6_three_modules_orchestration_priority_card_aggregation_and_
     assert out_deg.breaker is None
     ctx_deg, _ = out_deg.result
 
-    # 其余两模块照常完成，仅 battle.trial:sweep 被局部降级
+    # 其余两模块照常完成，仅 battle.trial:sweep 被执行器捕获并局部降级为 SUSPENDED(degraded)
     assert "island.floater" in ctx_deg.executed_modules
     assert "welfare.daily" in ctx_deg.executed_modules
-    assert "battle.trial:sweep" not in ctx_deg.executed_tasks
+    assert sched_deg.get_task_view("battle.trial:sweep", now_ms=bundle.clock.now_ms()).state == TaskState.SUSPENDED
+    assert sched_deg.get_task_view("battle.trial:sweep", now_ms=bundle.clock.now_ms()).reason == "degraded"
     assert safety_deg.degradation.is_task_degraded("battle.trial:sweep") is True
     assert safety_deg.degradation.is_task_degraded("welfare.daily:idle_chest") is False
     assert safety_deg.degradation.is_task_degraded("island.floater:scan") is False
@@ -1212,8 +1447,9 @@ async def test_island_floater_stream_interrupt_cleans_up_stream_and_restarts_wit
     assert bundle.window.stream_start_count == bundle.window.stream_stop_count
     assert safety.degradation.is_task_degraded("island.floater:scan") is False
     ctx_final, _ = outcome.result
-    assert ctx_final.floater_result is not None
-    assert ctx_final.floater_result.scanned is True
+    flt_final = ctx_final.get_module_output("island.floater")
+    assert flt_final is not None
+    assert flt_final.scanned is True
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
 
@@ -1292,12 +1528,14 @@ async def test_island_floater_lazy_samples_basic_materials_when_all_stage3_switc
     assert out_full.status == "completed"
     ctx_full, _ = out_full.result
     # 三个主动补采任务全关，漂浮物按需懒加载 7 类水位后准确满仓短路
-    assert ctx_full.material_statuses_sampled is True
-    assert ctx_full.all_raw_full is True
-    assert ctx_full.gather_scenes_entered == ()
-    assert ctx_full.floater_result is not None
-    assert ctx_full.floater_result.scanned is False
-    assert ctx_full.floater_result.skipped_reason == "warehouse_full"
+    full_statuses = get_basic_material_statuses(ctx_full)
+    assert len(full_statuses) == 7
+    assert all(st.is_full for st in full_statuses.values())
+    assert tuple(ctx_full.get_output("island.gather:_scenes_entered") or ()) == ()
+    flt_full_lazy = ctx_full.get_module_output("island.floater")
+    assert flt_full_lazy is not None
+    assert flt_full_lazy.scanned is False
+    assert flt_full_lazy.skipped_reason == "warehouse_full"
     assert bundle_full.window.stream_start_count == 0
     assert len(bundle_full.raw_input.clicks) == 0
 
@@ -1306,15 +1544,21 @@ async def test_island_floater_lazy_samples_basic_materials_when_all_stage3_switc
     store.complete_account_stop_sync(acc_full)
     store.begin_account_start(acc_not_full)
     await sink.activate_epoch(acc_not_full, "ep-flt-lazy-open")
+    f_empty_sea_open = _make_clean_hud_frame(tpl_store)
     bundle_open = build_offline_platform_ports(
-        frames=[("sea_hud_open", f_sea_hud)],
+        frames=[
+            ("sea_hud_open", f_empty_sea_open),
+            ("sea_hud_entry", f_empty_sea_open),
+            ("sea_hud_floater", f_sea_hud),
+            ("sea_hud_after", f_empty_sea_open),
+        ],
         template_store=tpl_store,
         jitter_scale=0.0,
         start_wall_ms=t0_ms,
         repeat_last=True,
     )
     bundle_open.ocr.register(
-        "sea_hud_open",
+        None,
         "basic_materials_bar",
         [
             OcrLine("鱼: 200/500", 0.99),
@@ -1343,12 +1587,14 @@ async def test_island_floater_lazy_samples_basic_materials_when_all_stage3_switc
     )
     assert out_open.status == "completed"
     ctx_open, _ = out_open.result
-    assert ctx_open.material_statuses_sampled is True
-    assert ctx_open.all_raw_full is False
+    open_statuses = get_basic_material_statuses(ctx_open)
+    assert len(open_statuses) == 7
+    assert not all(st.is_full for st in open_statuses.values())
     assert "island.floater" in ctx_open.executed_modules
-    assert ctx_open.floater_result is not None
-    assert ctx_open.floater_result.scanned is True
-    assert ctx_open.floater_result.floaters_clicked >= 1
+    flt_open_lazy = ctx_open.get_module_output("island.floater")
+    assert flt_open_lazy is not None
+    assert flt_open_lazy.scanned is True
+    assert flt_open_lazy.floaters_clicked >= 1
     assert bundle_open.window.stream_start_count == 1
     bundle_open.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
@@ -1411,13 +1657,20 @@ async def test_island_floater_solo_resource_card_includes_base_header_stats_and_
     )
     assert out.status == "completed"
     ctx, _ = out.result
-    ctx.top_bar = TopBarObservation(
-        level=42,
-        power_text="320万",
-        gold_text="8.8万",
-        diamond_text="1500",
+    ctx.fact_store.set_fact(
+        FACT_HUD_TOP_BAR,
+        TopBarObservation(
+            level=42,
+            power_text="320万",
+            gold_text="8.8万",
+            diamond_text="1500",
+        ),
+        scope=FactScope.WAVE,
+        producer_task_id="test.seed",
+        observed_at_ms=ctx.now_ms(),
+        day_key=ctx.day_key,
     )
-    ctx.collector = CollectorSnapshot(claimed=True)
+    ctx.set_module_output("island.building:collector", CollectorSnapshot(claimed=True))
 
     solo_cards = CardAssembler(solo_registry, engine_type="wechat_vision").assemble_cards(ctx)
     assert set(solo_cards.keys()) == {"资源"}

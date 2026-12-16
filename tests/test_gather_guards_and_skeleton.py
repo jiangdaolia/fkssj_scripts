@@ -175,6 +175,7 @@ async def test_scheduler_config_gather_poll_and_dwell_defaults_and_passthrough(
         TaskExecutionOutcome,
         TaskRole,
     )
+    from tests.helpers.autonomous_stubs import FunctionTaskUnit
     from backend.engine.protocol import EngineSink
     from backend.engine.real_engine import RealExecutionEngine, RealSchedulerConfig
     from backend.store.database import StateStore
@@ -185,6 +186,10 @@ async def test_scheduler_config_gather_poll_and_dwell_defaults_and_passthrough(
 
     observed: list[tuple[float, float]] = []
 
+    async def _probe_exec(ctx: Any) -> TaskExecutionOutcome:
+        observed.append((ctx.tuning.gather_poll_interval_s, ctx.tuning.gather_max_dwell_s))
+        return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
+
     class _ProbeGatherModule(BaseGameplayModule):
         descriptor = ModuleDescriptor(
             module_id="island.gather.salvage",
@@ -193,21 +198,20 @@ async def test_scheduler_config_gather_poll_and_dwell_defaults_and_passthrough(
             target_card="资源",
             priority=10,
         )
-        tasks = (
-            TaskDescriptor(
-                task_id="island.gather.salvage:collect",
-                display_name="拾荒主动补采",
-                role=TaskRole.STANDALONE,
-                default_tier=PriorityTier.P3,
-                default_order=10,
-                finish_scope=FinishScope.CYCLE,
+        units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="island.gather.salvage:collect",
+                    display_name="拾荒主动补采",
+                    role=TaskRole.STANDALONE,
+                    default_tier=PriorityTier.P3,
+                    default_order=10,
+                    finish_scope=FinishScope.CYCLE,
+                    leaves_clean_hud=False,
+                ),
+                execute_fn=_probe_exec,
             ),
         )
-
-        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-            _ = task_id
-            observed.append((ctx.gather_poll_interval_s, ctx.gather_max_dwell_s))
-            return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
 
     store_db = StateStore(tmp_path / "sched_cfg.db")
     acc = store_db.create_account(
@@ -334,12 +338,13 @@ async def test_shared_material_lazy_load_epoch_cap_cache_and_zero_click_return_r
     tmp_path,
 ) -> None:
     """共享基础原料水位须同轮幂等仅采 1 次、同 epoch 跨轮复用上限、新 epoch 失效重测，且返基地零点击复采真实差额回写。"""
-    from backend.engine.core import CycleContext, ModuleRegistry
+    from backend.engine.core import CycleContext, ModuleRegistry, SharedResourceLedger
     from backend.engine.mock_engine import format_shanghai_day
     from backend.engine.modules.island.gather.materials import (
         LIVE_BASIC_MATERIAL_ORDER,
         build_basic_material_grid,
         ensure_basic_material_statuses,
+        get_basic_material_statuses,
         refresh_basic_material_statuses_after_return,
     )
     from backend.engine.protocol import EngineSink
@@ -428,7 +433,11 @@ async def test_shared_material_lazy_load_epoch_cap_cache_and_zero_click_return_r
     projection = project_scheduling_config({}, module_registry=ModuleRegistry())
     safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-1", sink=sink)
 
+    from tests.helpers.autonomous_stubs import DemandSeedModule
+
     def _make_ctx() -> CycleContext:
+        seed_mod = DemandSeedModule()
+        seed_reg = ModuleRegistry([seed_mod])
         ctx = CycleContext(
             account_id=account_id,
             epoch=safety.epoch,
@@ -439,28 +448,46 @@ async def test_shared_material_lazy_load_epoch_cap_cache_and_zero_click_return_r
             ports=bundle.ports,
             safety=safety,
         )
-        ctx.reserved_inventory = {"木材": 200}
-        ctx.gatherable_net_gaps = {"木材": 150}
+        ledger = SharedResourceLedger(
+            registry=seed_reg,
+            projection=projection,
+            desired_config={},
+            degradation=safety.degradation,
+        )
+        ledger.set_inventory_snapshot(stock={"木材": 1000})
+        seed_mod.seed(ledger, {"木材": 200}, hold_reservation=True)
+        ctx.ledger = ledger
         return ctx
 
     # 第 1 轮：首次调用探测资源储量上限 cap=3800；同轮第二次调用幂等零截屏零 OCR！
     ctx1 = _make_ctx()
     st1 = ensure_basic_material_statuses(ctx1)
     assert st1["木材"].owned == 1000 and st1["木材"].cap == 3800
-    assert ctx1.free_inventory["木材"] == 800  # 1000 - 200 reserved
-    assert ctx1.stock["木材"] == 1000
+    assert ctx1.ledger is not None
+    assert ctx1.ledger.stock["木材"] == 1000
+    assert ctx1.ledger.stock["木材"] - ctx1.ledger.gap_plan.total_reserved.get("木材", 0) == 800  # 1000 - 200 reserved
     captures_after_first = bundle.window.capture_count
     ocr_calls_after_first = len(bundle.ocr.calls)
     clicks_after_first = len(bundle.raw_input.clicks)
 
     st1_again = ensure_basic_material_statuses(ctx1)
-    assert st1_again is st1
+    assert st1_again == st1
     assert bundle.window.capture_count == captures_after_first
     assert len(bundle.ocr.calls) == ocr_calls_after_first
     assert len(bundle.raw_input.clicks) == clicks_after_first
 
-    # 「资源」卡片基础水位 3 列网格构建 helper
-    grid = build_basic_material_grid(st1)
+    # 「资源」卡片基础水位 3 列网格构建 helper（带缺口 150 展示）
+    st1_with_gap = dict(st1)
+    st1_with_gap["木材"] = type(st1["木材"])(
+        material=st1["木材"].material,
+        scene=st1["木材"].scene,
+        owned=st1["木材"].owned,
+        cap=st1["木材"].cap,
+        ratio=st1["木材"].ratio,
+        is_full=st1["木材"].is_full,
+        gap_demand=150,
+    )
+    grid = build_basic_material_grid(st1_with_gap)
     assert grid is not None
     assert grid["columns"] == 3
     assert len(grid["items"]) == 7
@@ -484,9 +511,9 @@ async def test_shared_material_lazy_load_epoch_cap_cache_and_zero_click_return_r
     assert gained == {"木材": 450}
     assert updated_st["木材"].owned == 1450
     assert updated_st["木材"].gap_demand == 0
-    assert ctx1.stock["木材"] == 1450
-    assert ctx1.free_inventory["木材"] == 1250  # 1450 - 200 reserved
-    assert ctx1.gained_materials["木材"] == 450
+    assert ctx1.ledger.stock["木材"] == 1450
+    assert ctx1.ledger.stock["木材"] - ctx1.ledger.gap_plan.total_reserved.get("木材", 0) == 1250  # 1450 - 200 reserved
+    assert ctx1.get_output("island.gather:_gained_materials")["木材"] == 450
 
     # 第 2 轮（同 epoch="ep-1"，新 CycleContext）：命中会话级上限缓存，零点击打开资源储量！
     ctx2 = _make_ctx()
@@ -561,12 +588,13 @@ async def test_subscene_4step_nav_white_hand_exempt_memory_mad_and_real_delta_re
     tmp_path,
 ) -> None:
     """4 步确定性导航（含白手豁免）、MAD>=3.0 记忆态不反关停、60s 轮询满仓、左下红返回+结算层关闭+干净 HUD 零点击差额回写。"""
-    from backend.engine.core import CycleContext, ModuleRegistry
+    from backend.engine.core import CycleContext, ModuleRegistry, SharedResourceLedger
     from backend.engine.mock_engine import format_shanghai_day
     from backend.engine.modules.island.gather.materials import (
         LIVE_BASIC_MATERIAL_ORDER,
         RESOURCE_STORAGE_OPEN_PT,
         ensure_basic_material_statuses,
+        get_basic_material_statuses,
     )
     from backend.engine.modules.island.gather.subscene import (
         CENTERED_FACILITY_PT,
@@ -676,9 +704,19 @@ async def test_subscene_4step_nav_white_hand_exempt_memory_mad_and_real_delta_re
         gather_poll_interval_s=60.0,
         gather_max_dwell_s=300.0,
     )
-    ctx.reserved_inventory = {"木材": 300}
+    from tests.helpers.autonomous_stubs import DemandSeedModule
+
+    seed_mod = DemandSeedModule()
+    ledger = SharedResourceLedger(
+        registry=ModuleRegistry([seed_mod]),
+        projection=projection,
+        desired_config={},
+        degradation=safety.degradation,
+    )
+    seed_mod.seed(ledger, {"木材": 300}, hold_reservation=True)
+    ctx.ledger = ledger
     ensure_basic_material_statuses(ctx)
-    assert ctx.material_statuses["木材"].owned == 1000
+    assert get_basic_material_statuses(ctx)["木材"].owned == 1000
 
     t0 = bundle.clock.monotonic()
     exec_res = await run_gather_subscene(
@@ -701,11 +739,12 @@ async def test_subscene_4step_nav_white_hand_exempt_memory_mad_and_real_delta_re
     assert exec_res.run.polls_executed == 1
     assert exec_res.settlement_dismissed is True
     assert exec_res.real_gained == {"木材": 2800, "塑料": 1200}
-    assert ctx.material_statuses["木材"].owned == 3800
-    assert ctx.material_statuses["木材"].is_full is True
-    assert ctx.stock["木材"] == 3800
-    assert ctx.free_inventory["木材"] == 3500  # 3800 - 300 reserved
-    assert ctx.gained_materials["木材"] == 2800
+    cur_statuses = get_basic_material_statuses(ctx)
+    assert cur_statuses["木材"].owned == 3800
+    assert cur_statuses["木材"].is_full is True
+    assert ctx.ledger.stock["木材"] == 3800
+    assert ctx.ledger.stock["木材"] - ctx.ledger.gap_plan.total_reserved.get("木材", 0) == 3500  # 3800 - 300 reserved
+    assert ctx.get_output("island.gather:_gained_materials")["木材"] == 2800
 
     # 虚拟时钟推进约 0.25s (双帧齿轮) + 60.0s (一次低频轮询)，零真实等待
     assert (bundle.clock.monotonic() - t0) == pytest.approx(60.25, abs=0.2)
@@ -723,7 +762,7 @@ async def test_subscene_4step_nav_white_hand_exempt_memory_mad_and_real_delta_re
     ]
     assert GATHER_AUTO_TOGGLE_PT not in coords
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
-    assert tuple(ctx.material_statuses.keys()) == LIVE_BASIC_MATERIAL_ORDER
+    assert tuple(cur_statuses.keys()) == LIVE_BASIC_MATERIAL_ORDER
 
 
 @pytest.mark.asyncio
@@ -980,8 +1019,20 @@ async def test_subscene_fault_isolation_degradation_vs_full_shortcut_vs_circuit_
 
         return await safety_obj.run_guarded_cycle(_round, desired_config={})
 
+    from tests.helpers.autonomous_stubs import FunctionTaskUnit
+
     # --- 用例 1：导航中途丢失锚点但成功退回干净 HUD -> 单任务局部降级，同轮后续模块正常执行 ---
     peer_ran = {"called": False}
+
+    async def _degrading_salvage_exec(ctx: Any) -> TaskExecutionOutcome:
+        await run_gather_subscene(
+            ctx,
+            SALVAGE_NAV_SPEC,
+            verify_entry=lambda _c, _f: True,
+            poll_evaluator=lambda _c, _f, _n: GatherPollDecision(should_stop=True, stop_reason="full"),
+            exit_settle_s=0.0,
+        )
+        return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
 
     class _DegradingSalvageMod(BaseGameplayModule):
         descriptor = ModuleDescriptor(
@@ -991,27 +1042,24 @@ async def test_subscene_fault_isolation_degradation_vs_full_shortcut_vs_circuit_
             target_card="资源",
             priority=10,
         )
-        tasks = (
-            TaskDescriptor(
-                task_id="island.gather.salvage:collect",
-                display_name="拾荒主动补采",
-                role=TaskRole.STANDALONE,
-                default_tier=PriorityTier.P3,
-                default_order=10,
-                finish_scope=FinishScope.CYCLE,
+        units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="island.gather.salvage:collect",
+                    display_name="拾荒主动补采",
+                    role=TaskRole.STANDALONE,
+                    default_tier=PriorityTier.P3,
+                    default_order=10,
+                    finish_scope=FinishScope.CYCLE,
+                    leaves_clean_hud=False,
+                ),
+                execute_fn=_degrading_salvage_exec,
             ),
         )
 
-        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-            _ = task_id
-            await run_gather_subscene(
-                ctx,
-                SALVAGE_NAV_SPEC,
-                verify_entry=lambda _c, _f: True,
-                poll_evaluator=lambda _c, _f, _n: GatherPollDecision(should_stop=True, stop_reason="full"),
-                exit_settle_s=0.0,
-            )
-            return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
+    async def _healthy_peer_exec(_ctx: Any) -> TaskExecutionOutcome:
+        peer_ran["called"] = True
+        return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
 
     class _HealthyPeerMod(BaseGameplayModule):
         descriptor = ModuleDescriptor(
@@ -1021,25 +1069,25 @@ async def test_subscene_fault_isolation_degradation_vs_full_shortcut_vs_circuit_
             target_card="资源",
             priority=20,
         )
-        tasks = (
-            TaskDescriptor(
-                task_id="island.gather.fishing:collect",
-                display_name="钓鱼主动补采",
-                role=TaskRole.STANDALONE,
-                default_tier=PriorityTier.P3,
-                default_order=20,
-                finish_scope=FinishScope.CYCLE,
+        units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="island.gather.fishing:collect",
+                    display_name="钓鱼主动补采",
+                    role=TaskRole.STANDALONE,
+                    default_tier=PriorityTier.P3,
+                    default_order=20,
+                    finish_scope=FinishScope.CYCLE,
+                    leaves_clean_hud=False,
+                ),
+                execute_fn=_healthy_peer_exec,
             ),
         )
-
-        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-            _ = (task_id, ctx)
-            peer_ran["called"] = True
-            return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
 
     bundle1 = build_offline_platform_ports(
         frames=[
             ("hud_gate_start", f_hud),
+            ("hud_entry_salvage", f_hud),
             ("missing_storage_title", f_blank),
             ("recovered_clean_hud", f_hud),
         ],
@@ -1056,6 +1104,18 @@ async def test_subscene_fault_isolation_degradation_vs_full_shortcut_vs_circuit_
     assert peer_ran["called"] is True
 
     # --- 用例 2：单次点击自动复测仍 MAD<3.0，但命中 post_retry_full_check（如钓鱼常驻甩杆）-> 正常满仓不降级 ---
+    async def _fishing_instant_full_exec(ctx: Any) -> TaskExecutionOutcome:
+        res = await run_gather_subscene(
+            ctx,
+            FISHING_NAV_SPEC,
+            verify_entry=lambda _c, f: f.frame_id == "fish_entry_1",
+            poll_evaluator=lambda _c, _f, _n: GatherPollDecision(should_stop=False),
+            post_retry_full_check=lambda _c, _f: "full",
+            exit_settle_s=0.0,
+        )
+        ctx.set_module_output("fish_res", res)
+        return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
+
     class _FishingInstantFullMod(BaseGameplayModule):
         descriptor = ModuleDescriptor(
             module_id="island.gather.fishing",
@@ -1064,33 +1124,25 @@ async def test_subscene_fault_isolation_degradation_vs_full_shortcut_vs_circuit_
             target_card="资源",
             priority=20,
         )
-        tasks = (
-            TaskDescriptor(
-                task_id="island.gather.fishing:collect",
-                display_name="钓鱼主动补采",
-                role=TaskRole.STANDALONE,
-                default_tier=PriorityTier.P3,
-                default_order=20,
-                finish_scope=FinishScope.CYCLE,
+        units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="island.gather.fishing:collect",
+                    display_name="钓鱼主动补采",
+                    role=TaskRole.STANDALONE,
+                    default_tier=PriorityTier.P3,
+                    default_order=20,
+                    finish_scope=FinishScope.CYCLE,
+                    leaves_clean_hud=False,
+                ),
+                execute_fn=_fishing_instant_full_exec,
             ),
         )
-
-        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-            _ = task_id
-            res = await run_gather_subscene(
-                ctx,
-                FISHING_NAV_SPEC,
-                verify_entry=lambda _c, f: f.frame_id == "fish_entry_1",
-                poll_evaluator=lambda _c, _f, _n: GatherPollDecision(should_stop=False),
-                post_retry_full_check=lambda _c, _f: "full",
-                exit_settle_s=0.0,
-            )
-            ctx.set_module_output("fish_res", res)
-            return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
 
     bundle2 = build_offline_platform_ports(
         frames=[
             ("hud_start", f_hud),
+            ("hud_entry_fish", f_hud),
             ("storage", f_blank),
             ("go_get", f_blank),
             ("centered", f_hud),
@@ -1117,6 +1169,16 @@ async def test_subscene_fault_isolation_degradation_vs_full_shortcut_vs_circuit_
     assert fish_res.run.polls_executed == 0
 
     # --- 用例 3：无内置自动（复测 MAD<3.0 且无满仓信号），退回干净 HUD -> 仅单任务局部降级 ---
+    async def _no_auto_exec(ctx: Any) -> TaskExecutionOutcome:
+        await run_gather_subscene(
+            ctx,
+            SALVAGE_NAV_SPEC,
+            verify_entry=lambda _c, f: f.frame_id == "entry_1",
+            poll_evaluator=lambda _c, _f, _n: GatherPollDecision(should_stop=False),
+            exit_settle_s=0.0,
+        )
+        return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
+
     class _NoAutoUnlockMod(BaseGameplayModule):
         descriptor = ModuleDescriptor(
             module_id="island.gather.salvage",
@@ -1125,31 +1187,25 @@ async def test_subscene_fault_isolation_degradation_vs_full_shortcut_vs_circuit_
             target_card="资源",
             priority=10,
         )
-        tasks = (
-            TaskDescriptor(
-                task_id="island.gather.salvage:collect",
-                display_name="拾荒主动补采",
-                role=TaskRole.STANDALONE,
-                default_tier=PriorityTier.P3,
-                default_order=10,
-                finish_scope=FinishScope.CYCLE,
+        units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="island.gather.salvage:collect",
+                    display_name="拾荒主动补采",
+                    role=TaskRole.STANDALONE,
+                    default_tier=PriorityTier.P3,
+                    default_order=10,
+                    finish_scope=FinishScope.CYCLE,
+                    leaves_clean_hud=False,
+                ),
+                execute_fn=_no_auto_exec,
             ),
         )
-
-        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-            _ = task_id
-            await run_gather_subscene(
-                ctx,
-                SALVAGE_NAV_SPEC,
-                verify_entry=lambda _c, f: f.frame_id == "entry_1",
-                poll_evaluator=lambda _c, _f, _n: GatherPollDecision(should_stop=False),
-                exit_settle_s=0.0,
-            )
-            return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
 
     bundle3 = build_offline_platform_ports(
         frames=[
             ("hud_start", f_hud),
+            ("hud_entry_noauto", f_hud),
             ("storage", f_blank),
             ("go_get", f_blank),
             ("centered", f_hud),
@@ -1299,7 +1355,7 @@ def test_active_gather_three_modules_share_unified_contract_and_defaults(tmp_pat
     assert mods[0].exit_settle_s == pytest.approx(0.5)
 
     # 2. 关闭开关时三模块均返回统一英文跳过码 switch_disabled，且 build_card 输出一致的 kvList 键集
-    from backend.engine.core import TaskEligibilityStatus
+    from backend.engine.core import EligibilityView, TaskEligibilityStatus
 
     reg = ModuleRegistry(mods)
     cfg = {"gather": {"salvage": False, "fishing": False, "diving": False}}
@@ -1311,9 +1367,10 @@ def test_active_gather_three_modules_share_unified_contract_and_defaults(tmp_pat
         projection=project_scheduling_config(cfg, module_registry=reg),
         sink=sink,
     )
+    elig_view = EligibilityView.from_context(ctx)
     for mod, scene in zip(mods, ("拾荒", "钓鱼", "潜水")):
-        tid = mod.task_descriptors()[0].task_id
-        elig = mod.evaluate_task_eligibility(tid, ctx)
+        unit = mod.task_units()[0]
+        elig = unit.evaluate_eligibility(elig_view)
         assert elig.status is TaskEligibilityStatus.DISABLED
         assert elig.reason == "switch_disabled"
         ctx.skipped_modules[mod.descriptor.module_id] = elig.reason

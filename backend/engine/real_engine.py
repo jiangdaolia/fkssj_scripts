@@ -33,29 +33,28 @@ from backend.engine.capabilities import CapabilityStatus
 from backend.engine.core import (
     CardAssembler,
     CycleContext,
+    FactStore,
     GameplayModule,
     ModuleRegistry,
     SharedResourceLedger,
     TaskDescriptor,
     TaskScheduler,
     TaskStepRecord,
+    FileWindowLockProbe,
+    WindowLockHandle,
+    WindowLockProbe,
     apply_paused_target_mutation,
     build_default_module_registry,
     build_static_scheduler_snapshot,
+    default_window_lock_path,
     detect_changed_task_targets,
     resolve_clear_degradation_target,
     resolve_effective_task_registry,
 )
-from backend.engine.mock_engine import is_within_hosting_window
+from backend.engine.mock_engine import format_shanghai_day, is_within_hosting_window
 from backend.engine.modules.island.basic import (
     REAL_STATUS_LABELS,
     next_hosting_window_open_ms,
-    observe_clean_hud_baseline,
-)
-from backend.engine.pipeline_types import (
-    FixedReductionCalibration,
-    TopBarObservation,
-    TradeFulfillmentResult,
 )
 from backend.engine.protocol import EngineSink
 from backend.engine.safety_runtime import (
@@ -129,8 +128,6 @@ class _RealAccountSession:
     last_startup_countdown_s: int | None = None
     startup_grace_waiting: bool = False
     pending_window_open_jitter_until_ms: int | None = None
-    top_bar: TopBarObservation | None = None
-    calibration: FixedReductionCalibration | None = None
     completed_cycles: int = 0
     last_cooldown_tier: str = ""
     next_wake_min_at: int | None = None
@@ -150,6 +147,7 @@ class _RealAccountSession:
     modular_ctx: CycleContext | None = None
     scheduler: TaskScheduler | None = None
     ledger: SharedResourceLedger | None = None
+    fact_store: FactStore | None = None
     last_overlay_signature: tuple[Any, ...] | None = None
 
     def set_wake_window(
@@ -200,6 +198,7 @@ class RealExecutionEngine:
         native_stock_cap: int = DEFAULT_NATIVE_STOCK_CAP,
         default_guild_daily_limit: int = DEFAULT_GUILD_ORDER_DAILY_LIMIT,
         default_guild_slot_quantity_limit: int = DEFAULT_GUILD_ORDER_SLOT_QUANTITY_LIMIT,
+        window_lock_probe: WindowLockProbe | None = None,
     ) -> None:
         self._sink = sink
         self._engine_type = str(engine_type or "wechat_vision")
@@ -242,6 +241,15 @@ class RealExecutionEngine:
 
         self._aux_tasks: set[asyncio.Task[None]] = set()
         self._window_lock = asyncio.Lock()
+        self._window_lock_probe: WindowLockProbe = (
+            window_lock_probe
+            if window_lock_probe is not None
+            else FileWindowLockProbe(
+                lock_path=default_window_lock_path(self._sink.store.db_path),
+                check_sqlite=False,
+            )
+        )
+        self._active_window_lock_handle: WindowLockHandle | None = None
         self._event_loop: asyncio.AbstractEventLoop | None = None
         self._epoch_seq: int = 0
         self._redeem_refresh_count: int = 0
@@ -377,6 +385,9 @@ class RealExecutionEngine:
             session.account_id, now_ms=now_ms
         )
         runtime_state = self._sink.store.get_real_engine_runtime_state(session.account_id)
+        pending_codes = self._sink.store.list_pending_active_redeem_codes_for_account(
+            session.account_id, include_failed=True
+        )
         return build_static_scheduler_snapshot(
             desired_config=session.desired_config,
             daily_ledger=daily_ledger,
@@ -385,6 +396,7 @@ class RealExecutionEngine:
             queue_state=resolved_q or "draining",
             registry=self._module_registry,
             projection=session.projection,
+            pending_redeem_codes=pending_codes,
             next_wake_at_ms=wake_at,
             next_wake_kind=wake_kind,
         )
@@ -536,7 +548,34 @@ class RealExecutionEngine:
             session=session,
         )
 
+    def _release_window_mutex(self) -> None:
+        handle = self._active_window_lock_handle
+        self._active_window_lock_handle = None
+        if handle is not None:
+            handle.release()
+
+    def _acquire_window_mutex(self, account_id: int, *, account_name: str = "") -> None:
+        owner = f"real_engine:account:{account_id}"
+        if (
+            self._active_window_lock_handle is not None
+            and not self._active_window_lock_handle.released
+            and self._active_window_lock_handle.owner == owner
+        ):
+            return
+        self._release_window_mutex()
+        self._active_window_lock_handle = self._window_lock_probe.acquire(
+            owner=owner,
+            metadata={
+                "accountId": int(account_id),
+                "accountNickname": str(account_name or ""),
+                "engineType": self._engine_type,
+                "runStatus": "running",
+            },
+            ignore_account_id=int(account_id),
+        )
+
     def _release_platform_resources(self, *, hide_overlay: bool = True) -> None:
+        self._release_window_mutex()
         ports = self._platform_ports
         if ports is None:
             return
@@ -650,7 +689,8 @@ class RealExecutionEngine:
         acc = self._sink.store.get_account(session.account_id)
         window_title = str((acc or {}).get("engineBinding", {}).get("windowTitle", "") or "")
         pending_codes = self._sink.store.list_pending_active_redeem_codes_for_account(
-            session.account_id
+            session.account_id,
+            include_failed=True,
         )
         daily_ledger = self._sink.store.get_real_engine_daily_ledger(
             session.account_id, now_ms=now_ms
@@ -682,18 +722,16 @@ class RealExecutionEngine:
                 next_wake_at=session.next_wake_at,
                 registered_module_ids=self._module_registry.module_ids,
                 clock_fn=self._now_ms,
+                ledger=session.ledger,
+                fact_store=session.fact_store,
             )
-            if session.top_bar is not None:
-                ctx.top_bar = session.top_bar
-            if session.calibration is not None:
-                ctx.calibration = session.calibration
             session.modular_ctx = ctx
         else:
             ctx.epoch = session.epoch
-            if ctx.top_bar is None and session.top_bar is not None:
-                ctx.top_bar = session.top_bar
-            if ctx.calibration is None and session.calibration is not None:
-                ctx.calibration = session.calibration
+            if ctx.fact_store is None and session.fact_store is not None:
+                ctx.fact_store = session.fact_store
+            if ctx.ledger is None and session.ledger is not None:
+                ctx.ledger = session.ledger
             ctx.refresh_snapshot_view(
                 now_ms=now_ms,
                 run_status=session.run_status,
@@ -842,8 +880,13 @@ class RealExecutionEngine:
             updated_at=now_ms,
             scheduler=scheduler_snap,
         )
-        if record.emitted_event is not None:
-            await self._emit_aggregated_event(session, record.emitted_event)
+        events_to_emit = (
+            record.emitted_events
+            if record.emitted_events
+            else ((record.emitted_event,) if record.emitted_event is not None else ())
+        )
+        for ev_item in events_to_emit:
+            await self._emit_aggregated_event(session, ev_item)
         self._signal_event_threadsafe(session.status_event)
 
     def _signal_event_threadsafe(self, ev: asyncio.Event) -> None:
@@ -1298,6 +1341,10 @@ class RealExecutionEngine:
                 prev_same.duty_task.cancel()
                 await asyncio.gather(prev_same.duty_task, return_exceptions=True)
 
+            acc_row_pre = self._sink.store.get_account(account_id)
+            account_name_pre = str((acc_row_pre or {}).get("nickname") or "")
+            self._acquire_window_mutex(account_id, account_name=account_name_pre)
+
             now_ms = self._now_ms()
             cfg_copy = copy.deepcopy(desired_config)
             epoch = self._next_epoch(account_id, now_ms)
@@ -1312,6 +1359,7 @@ class RealExecutionEngine:
                 try:
                     self.resolve_platform_ports()
                 except (MacOSPermissionError, MacOSPlatformError) as exc:
+                    self._release_window_mutex()
                     is_perm = isinstance(exc, MacOSPermissionError)
                     await self._sink.trip_circuit_breaker(
                         account_id,
@@ -1411,7 +1459,8 @@ class RealExecutionEngine:
             runtime_state = self._sink.store.get_real_engine_runtime_state(account_id)
             window_title = str((acc_row or {}).get("engineBinding", {}).get("windowTitle", "") or "")
             pending_codes = self._sink.store.list_pending_active_redeem_codes_for_account(
-                account_id
+                account_id,
+                include_failed=True,
             )
             session.ledger = SharedResourceLedger(
                 registry=eff_task_reg,
@@ -1421,11 +1470,17 @@ class RealExecutionEngine:
                     session.safety.degradation if session.safety is not None else None
                 ),
             )
+            session.fact_store = FactStore.with_builtin_providers(
+                day_key=format_shanghai_day(now_ms),
+                epoch=epoch,
+                clock_fn=self._now_ms,
+            )
             session.scheduler = TaskScheduler(
                 registry=eff_task_reg,
                 ledger=session.ledger,
+                fact_store=session.fact_store,
                 clock_fn=self._now_ms,
-                base_observation_fn=observe_clean_hud_baseline,
+                observe_hud_on_ledger_fresh=True,
             )
             session.modular_ctx = CycleContext.for_snapshot(
                 account_id=account_id,
@@ -1450,6 +1505,8 @@ class RealExecutionEngine:
                 next_wake_at=session.next_wake_at,
                 registered_module_ids=self._module_registry.module_ids,
                 clock_fn=self._now_ms,
+                ledger=session.ledger,
+                fact_store=session.fact_store,
             )
             self._apply_execution_config_to_ctx(session, session.modular_ctx)
             await session.scheduler.hydrate(
@@ -1563,6 +1620,8 @@ class RealExecutionEngine:
                 await asyncio.gather(*pending_aux, return_exceptions=True)
 
             now_ms = self._now_ms()
+            if not self._sessions:
+                self._release_window_mutex()
             if session is not None and not self._sessions:
                 self._release_platform_resources(hide_overlay=True)
             await self._sink.clear_scheduling_projection(account_id)
@@ -1732,7 +1791,9 @@ class RealExecutionEngine:
         # - 活跃排空期（running）即时应用开关启停、配额扩容、finished(cycle) 参数变更重激活与跨档重算抢占；
         # - 冷却/休息/暂停期静默更新开关与 P0~P3 档位视图（同步刷新 evt-state.scheduler），绝不打破休眠或暂停。
         if session.scheduler is not None and session.modular_ctx is not None:
-            changed_targets = detect_changed_task_targets(prev_cfg, cfg_copy)
+            changed_targets = detect_changed_task_targets(
+                prev_cfg, cfg_copy, registry=session.scheduler.registry
+            )
             await session.scheduler.apply_config_update(
                 session.modular_ctx,
                 desired_config=cfg_copy,
@@ -1826,6 +1887,9 @@ class RealExecutionEngine:
                 account_id, now_ms=now_ms
             )
             runtime_state = self._sink.store.get_real_engine_runtime_state(account_id)
+            pending_codes = self._sink.store.list_pending_active_redeem_codes_for_account(
+                account_id, include_failed=True
+            )
             proj = self._project_for_config(desired_cfg) if desired_cfg else None
             scheduler_snap = build_static_scheduler_snapshot(
                 desired_config=desired_cfg,
@@ -1835,6 +1899,7 @@ class RealExecutionEngine:
                 queue_state="idle",
                 registry=self._module_registry,
                 projection=proj,
+                pending_redeem_codes=pending_codes,
             )
             new_rev = await self._sink.update_snapshot_scheduler(
                 account_id,
@@ -2093,12 +2158,19 @@ class RealExecutionEngine:
                 desired_config=session.desired_config,
                 degradation=session.safety.degradation,
             )
+            session.fact_store = FactStore.with_builtin_providers(
+                day_key=format_shanghai_day(now_ms),
+                epoch=session.epoch,
+                clock_fn=self._now_ms,
+            )
             session.scheduler = TaskScheduler(
                 registry=eff_task_reg,
                 ledger=session.ledger,
+                fact_store=session.fact_store,
                 clock_fn=self._now_ms,
-                base_observation_fn=observe_clean_hud_baseline,
+                observe_hud_on_ledger_fresh=True,
             )
+            ctx.fact_store = session.fact_store
             self._apply_execution_config_to_ctx(session, ctx)
             await session.scheduler.hydrate(
                 ctx,
@@ -2134,9 +2206,6 @@ class RealExecutionEngine:
                 session.regular_wake_at_ms is None
                 or now_ms >= session.regular_wake_at_ms
             )
-            if is_regular_wake:
-                ctx.material_statuses_sampled = False
-                ctx.all_raw_full = False
             session.scheduler.on_wake_tick(
                 now_ms=now_ms,
                 is_regular_wake=is_regular_wake,
@@ -2217,21 +2286,6 @@ class RealExecutionEngine:
             original_t_regular=original_t_regular,
         )
 
-    @staticmethod
-    def _clear_ephemeral_cargo_return_timers(ctx: CycleContext) -> None:
-        """人工中断（人工退让 / 手动暂停）恢复时同步清除贸易港口卡片上下文中的单船内存返航倒计时。"""
-        prev_trade = ctx.get_module_output("island.cargo")
-        if not isinstance(prev_trade, TradeFulfillmentResult) or not prev_trade.berths:
-            return
-        cleaned_berths = tuple(
-            replace(b, arrival_at_ms=None) if b.arrival_at_ms is not None else b
-            for b in prev_trade.berths
-        )
-        ctx.set_module_output(
-            "island.cargo",
-            replace(prev_trade, berths=cleaned_berths),
-        )
-
     async def _apply_guard_recovery_cleanup(
         self,
         session: _RealAccountSession,
@@ -2242,10 +2296,6 @@ class RealExecutionEngine:
         """外层角色护栏重过干净主界面门禁后的统一清场重算（保留 manual_paused / 未跨日 degraded / 未跨日 daily / 持久化定时）。"""
         assert session.scheduler is not None
         ctx, _ = self._refresh_context_for_snapshot(session, now_ms=now_ms)
-        ctx.material_statuses_sampled = False
-        ctx.all_raw_full = False
-        if human_interrupted:
-            self._clear_ephemeral_cargo_return_timers(ctx)
         session.scheduler.on_guard_recovered(
             now_ms=now_ms,
             clear_ephemeral_schedules=human_interrupted,
@@ -2365,8 +2415,6 @@ class RealExecutionEngine:
                 ):
                     state_box["drain_mode"] = "full"
                     state_box["t_regular"] = None
-                    ctx.material_statuses_sampled = False
-                    ctx.all_raw_full = False
                     scheduler.upgrade_lightweight_wake_to_regular(
                         now_ms=cur_ms,
                         executed_task_ids=state_box["executed_lightweight"],
@@ -2384,8 +2432,6 @@ class RealExecutionEngine:
                         state_box["executed_lightweight"].add(rec.task_id)
                         for peer_tid in rec.outcome.peer_outcomes:
                             state_box["executed_lightweight"].add(str(peer_tid).strip())
-                    session.top_bar = ctx.top_bar
-                    session.calibration = ctx.calibration
                     session.last_checkpoint = f"task:{rec.task_id}"
                     await self._push_task_exit_incremental_snapshot(
                         session,

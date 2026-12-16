@@ -34,7 +34,10 @@ from backend.engine.modules.island.gather.materials import (
     LIVE_BASIC_MATERIAL_ORDER,
     build_basic_material_grid,
     build_resource_card_base_header_stats,
+    get_basic_material_statuses,
+    set_basic_material_statuses,
 )
+from tests.helpers.autonomous_stubs import DemandSeedModule, FunctionTaskUnit
 from backend.engine.pipeline_types import BasicMaterialStatus
 from backend.engine.protocol import EngineSink
 from backend.engine.safety_runtime import CircuitBreakerTrippedError, SafetyRuntime
@@ -122,7 +125,7 @@ def test_card_assembler_deduplicates_composite_grid_items_and_resolves_gather_su
                     {"label": "本轮主动补采场景", "value": "拾荒"},
                     {"label": "拾荒补采", "value": "木材+40"},
                 ],
-                grid=build_basic_material_grid(ctx.material_statuses),
+                grid=build_basic_material_grid(get_basic_material_statuses(ctx)),
                 latest={"ts": ctx.now_ms(), "status": "success", "title": "拾荒完成", "desc": "木材+40"},
             )
 
@@ -145,7 +148,7 @@ def test_card_assembler_deduplicates_composite_grid_items_and_resolves_gather_su
                     {"label": "本轮主动补采场景", "value": "拾荒、钓鱼"},
                     {"label": "钓鱼补采", "value": "鱼+80"},
                 ],
-                grid=build_basic_material_grid(ctx.material_statuses),
+                grid=build_basic_material_grid(get_basic_material_statuses(ctx)),
                 latest={"ts": ctx.now_ms(), "status": "success", "title": "钓鱼完成", "desc": "鱼+80"},
             )
 
@@ -169,17 +172,20 @@ def test_card_assembler_deduplicates_composite_grid_items_and_resolves_gather_su
         sink=sink,
         registered_module_ids=frozenset(reg.module_ids),
     )
-    ctx.material_statuses = {
-        mat: BasicMaterialStatus(
-            material=mat,
-            scene="钓鱼" if mat == "鱼" else ("拾荒" if mat in ("木材", "塑料", "碎布") else "潜水"),
-            owned=100,
-            cap=500,
-            ratio=0.2,
-            is_full=False,
-        )
-        for mat in LIVE_BASIC_MATERIAL_ORDER
-    }
+    set_basic_material_statuses(
+        ctx,
+        {
+            mat: BasicMaterialStatus(
+                material=mat,
+                scene="钓鱼" if mat == "鱼" else ("拾荒" if mat in ("木材", "塑料", "碎布") else "潜水"),
+                owned=100,
+                cap=500,
+                ratio=0.2,
+                is_full=False,
+            )
+            for mat in LIVE_BASIC_MATERIAL_ORDER
+        },
+    )
 
     assembler = CardAssembler(reg, engine_type="wechat_vision")
     cards = assembler.assemble_cards(ctx)
@@ -246,7 +252,10 @@ async def _run_stage3_with_modules(
     gather_poll_interval_s: float = 60.0,
     gather_max_dwell_s: float = 300.0,
 ) -> tuple[CycleContext, ModuleRegistry]:
-    registry = ModuleRegistry(modules)
+    effective_modules = list(modules)
+    if gatherable_net_gaps:
+        effective_modules.append(DemandSeedModule())
+    registry = ModuleRegistry(effective_modules)
     projection = project_scheduling_config(desired_config, module_registry=registry)
     ledger = SharedResourceLedger(
         registry=registry,
@@ -272,9 +281,13 @@ async def _run_stage3_with_modules(
     ctx.ledger = ledger
     await ctx.hydrate_persisted_state()
     if stock:
-        ctx.stock = dict(stock)
+        ledger.set_inventory_snapshot(stock=dict(stock))
     if gatherable_net_gaps:
-        ctx.gatherable_net_gaps = dict(gatherable_net_gaps)
+        ledger.submit_resource_request(
+            "test.demand_seed:consumer",
+            dict(gatherable_net_gaps),
+            establishes_reservation=True,
+        )
     await scheduler.hydrate(ctx)
     steps = await scheduler.drain_until_quiescent(ctx)
     ctx.set_module_output("_test_scheduler_steps", steps)
@@ -346,7 +359,8 @@ async def test_salvage_switch_disabled_zero_capture_and_full_or_healthy_skip(
         desired_config={"gather": {"salvage": True}},
         gatherable_net_gaps={"木材": 50},
     )
-    assert bundle_full.window.capture_count == 1
+    # 六阶段门禁：entry_gate(1) + withdraw 首帧检查(1) + exit_gate(1) = 3 次零点击门禁截帧
+    assert bundle_full.window.capture_count == 3
     assert len(bundle_full.raw_input.clicks) == 0
     run_full = ctx_full.get_module_output("island.gather.salvage")
     assert isinstance(run_full, GatherSceneRun)
@@ -392,6 +406,8 @@ async def test_salvage_full_lifecycle_row3_nav_memory_auto_60s_capsules_settleme
             ("salvage_entry_2", f_spin_2),
             ("salvage_poll_1", f_poll_1),
             ("salvage_poll_2", f_poll_2),
+            ("salvage_before_wd", f_poll_2),
+            ("salvage_wd_cur", f_poll_2),
             ("salvage_settlement", f_settlement),
             ("hud_after_return", f_hud),
         ],
@@ -476,11 +492,13 @@ async def test_salvage_full_lifecycle_row3_nav_memory_auto_60s_capsules_settleme
     assert run.polls_executed == 2
     # 真实差额回写（而非单趟胶囊数 40/30/20）
     assert run.gained == {"木材": 300, "塑料": 200, "碎布": 150}
-    assert ctx.gained_materials == {"木材": 300, "塑料": 200, "碎布": 150}
-    assert ctx.material_statuses["木材"].owned == 500
-    assert ctx.material_statuses["木材"].is_full is True
-    assert ctx.free_inventory["木材"] == 500
-    assert ctx.gather_scenes_entered == ("拾荒",)
+    assert ctx.get_output("island.gather:_gained_materials") == {"木材": 300, "塑料": 200, "碎布": 150}
+    statuses = get_basic_material_statuses(ctx)
+    assert statuses["木材"].owned == 500
+    assert statuses["木材"].is_full is True
+    assert ctx.ledger is not None
+    assert ctx.ledger.stock["木材"] == 500
+    assert ctx.get_output("island.gather:_scenes_entered") == ("拾荒",)
 
     # 校验虚拟时钟推进（0.25s MAD + 2 * 60s = 120.25s）
     assert (bundle.clock.monotonic() - t0) == pytest.approx(120.25, abs=0.2)
@@ -747,6 +765,10 @@ async def test_salvage_t0_full_short_circuit_and_fault_isolation_boundaries(
     # --- 2. 正交排斥含「图鉴」界面（非拾荒）-> 退回干净 HUD 仅拾荒局部降级，不影响同轮后续模块 ---
     peer_ran = {"ok": False}
 
+    async def _peer_exec(_ctx: Any) -> TaskExecutionOutcome:
+        peer_ran["ok"] = True
+        return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
+
     class _PeerMod(BaseGameplayModule):
         descriptor = ModuleDescriptor(
             module_id="island.gather.peer_probe",
@@ -754,24 +776,25 @@ async def test_salvage_t0_full_short_circuit_and_fault_isolation_boundaries(
             domain="island",
             priority=25,
         )
-        tasks = (
-            TaskDescriptor(
-                task_id="island.gather.peer_probe:collect",
-                display_name="同组探针",
-                role=TaskRole.STANDALONE,
-                default_tier=PriorityTier.P3,
-                default_order=250,
-                finish_scope=FinishScope.CYCLE,
+        units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="island.gather.peer_probe:collect",
+                    display_name="同组探针",
+                    role=TaskRole.STANDALONE,
+                    default_tier=PriorityTier.P3,
+                    default_order=250,
+                    finish_scope=FinishScope.CYCLE,
+                    leaves_clean_hud=False,
+                ),
+                execute_fn=_peer_exec,
             ),
         )
 
-        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-            _ = (task_id, ctx)
-            peer_ran["ok"] = True
-            return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
-
     b_wrong = build_offline_platform_ports(
         frames=[
+            ("hud_peer_in", f_hud),
+            ("hud_peer_out", f_hud),
             ("hud_init", f_hud),
             ("storage", f_blank),
             ("go_get", f_blank),
@@ -927,7 +950,8 @@ async def test_fishing_switch_disabled_zero_capture_and_full_or_healthy_skip(
         desired_config={"gather": {"fishing": True}},
         gatherable_net_gaps={"鱼": 30},
     )
-    assert b_full.window.capture_count == 1
+    # 六阶段门禁：entry_gate(1) + withdraw 首帧检查(1) + exit_gate(1) = 3 次零点击门禁截帧
+    assert b_full.window.capture_count == 3
     assert len(b_full.raw_input.clicks) == 0
     run_full = ctx_full.get_module_output("island.gather.fishing")
     assert isinstance(run_full, GatherSceneRun)
@@ -982,6 +1006,8 @@ async def test_fishing_row1_nav_codex_auto_verify_pure_digit_roi_gear_stop_cast_
             ("fish_poll_1_mad", f_poll1_b),
             ("fish_poll_2", f_poll2_a),
             ("fish_poll_2_mad", f_poll2_b),
+            ("fish_before_wd", f_poll2_b),
+            ("fish_wd_cur", f_poll2_b),
             ("hud_direct_return", f_hud),
         ],
         template_store=tpl_store,
@@ -1031,9 +1057,11 @@ async def test_fishing_row1_nav_codex_auto_verify_pure_digit_roi_gear_stop_cast_
     assert run.polls_executed == 2
     # 真实差额回写（3800 - 1000 = 2800，涵盖被动产出 + 钓获）
     assert run.gained == {"鱼": 2800}
-    assert ctx.material_statuses["鱼"].owned == 3800
-    assert ctx.material_statuses["鱼"].is_full is True
-    assert ctx.free_inventory["鱼"] == 3800
+    statuses = get_basic_material_statuses(ctx)
+    assert statuses["鱼"].owned == 3800
+    assert statuses["鱼"].is_full is True
+    assert ctx.ledger is not None
+    assert ctx.ledger.stock["鱼"] == 3800
     assert safety.degradation.is_task_degraded("island.gather.fishing:collect") is False
 
     # 校验左上角纯数字 ROI (88, 132, 205, 182) 与中央甩杆 ROI (340, 1200, 540, 1315) 被严格使用
@@ -1399,15 +1427,20 @@ async def test_salvage_and_fishing_combined_priority_card_dedup_stage_event_and_
             ("s_entry_1", f_spin_1),
             ("s_entry_2", f_spin_2),
             ("s_poll_1", f_poll),
+            ("s_before_wd", f_poll),
+            ("s_wd_cur", f_poll),
             ("hud_after_salvage_back", f_hud),
             ("hud_after_salvage", f_hud),
-            # 钓鱼流程（复用共享水位，零额外进场前采样）
+            # 钓鱼流程（entry_gate 校验干净 HUD，复用 FactStore 共享水位）
+            ("hud_before_fishing", f_hud),
             ("f_storage", f_blank),
             ("f_go_get", f_blank),
             ("f_centered", f_hud),
             ("f_entry_1", f_spin_1),
             ("f_entry_2", f_spin_2),
             ("f_poll_1", f_poll),
+            ("f_before_wd", f_poll),
+            ("f_wd_cur", f_poll),
             ("hud_after_fishing_back", f_hud),
             ("hud_after_fishing", f_hud),
         ],
@@ -1479,8 +1512,8 @@ async def test_salvage_and_fishing_combined_priority_card_dedup_stage_event_and_
     )
 
     assert ctx.executed_modules == ["island.gather.salvage", "island.gather.fishing"]
-    assert ctx.gather_scenes_entered == ("拾荒", "钓鱼")
-    assert ctx.gained_materials == {"木材": 300, "塑料": 50, "碎布": 50, "鱼": 300}
+    assert ctx.get_output("island.gather:_scenes_entered") == ("拾荒", "钓鱼")
+    assert ctx.get_output("island.gather:_gained_materials") == {"木材": 300, "塑料": 50, "碎布": 50, "鱼": 300}
 
     assembler = CardAssembler(reg, engine_type="wechat_vision")
     cards = assembler.assemble_cards(ctx)
