@@ -39,6 +39,7 @@ from backend.engine.core.contracts import (
     TaskEventContribution,
     TaskExecutionDraft,
     TaskExecutionOutcome,
+    TaskOutcomeStatus,
     TaskRole,
     WithdrawReason,
 )
@@ -1221,7 +1222,10 @@ class WelfareRedeemCodesTask(BaseAutonomousTask):
                 break
 
         if ctx.sink is not None:
-            refreshed_pending = await ctx.sink.list_pending_redeem_codes(ctx.account_id)
+            refreshed_pending = await ctx.sink.list_pending_redeem_codes(
+                ctx.account_id,
+                include_failed=True,
+            )
             _sync_pending_codes(ctx, tuple(dict(c) for c in refreshed_pending))
         else:
             processed_done = {

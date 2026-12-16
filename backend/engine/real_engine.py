@@ -692,7 +692,8 @@ class RealExecutionEngine:
         acc = self._sink.store.get_account(session.account_id)
         window_title = str((acc or {}).get("engineBinding", {}).get("windowTitle", "") or "")
         pending_codes = self._sink.store.list_pending_active_redeem_codes_for_account(
-            session.account_id
+            session.account_id,
+            include_failed=True,
         )
         daily_ledger = self._sink.store.get_real_engine_daily_ledger(
             session.account_id, now_ms=now_ms
@@ -1464,7 +1465,8 @@ class RealExecutionEngine:
             runtime_state = self._sink.store.get_real_engine_runtime_state(account_id)
             window_title = str((acc_row or {}).get("engineBinding", {}).get("windowTitle", "") or "")
             pending_codes = self._sink.store.list_pending_active_redeem_codes_for_account(
-                account_id
+                account_id,
+                include_failed=True,
             )
             session.ledger = SharedResourceLedger(
                 registry=eff_task_reg,

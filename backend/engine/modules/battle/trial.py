@@ -36,6 +36,7 @@ from backend.engine.core.contracts import (
     TaskEventContribution,
     TaskExecutionDraft,
     TaskExecutionOutcome,
+    TaskOutcomeStatus,
     TaskRole,
     WithdrawReason,
 )

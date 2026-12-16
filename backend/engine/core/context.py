@@ -372,7 +372,10 @@ class CycleContext:
             self.account_id, day_key=self.day_key, now_ms=ts
         )
         self.runtime_state = await self.sink.get_runtime_state(self.account_id)
-        pending = await self.sink.list_pending_redeem_codes(self.account_id)
+        pending = await self.sink.list_pending_redeem_codes(
+            self.account_id,
+            include_failed=True,
+        )
         self.pending_redeem_codes = tuple(dict(c) for c in pending)
 
     def refresh_snapshot_view(
