@@ -18,7 +18,7 @@ def test_builtin_seed_template_store_loads_all_three_subdomains_and_validates_ca
 
     # 1. Calibration: 9 类付费硬黑名单 + 跨面板缩放索引 + 外海多边形与 HUD 禁区 (y>=695)
     cal = store.calibration
-    assert len(cal.forbidden_zones) == 9
+    assert len(cal.forbidden_zones) == 10
     assert cal.get_panel_scale("factory") == pytest.approx(1.00)
     assert cal.get_panel_scale("resident") == pytest.approx(0.85)
     assert cal.get_panel_scale("cargo") == pytest.approx(0.80)

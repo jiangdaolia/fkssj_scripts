@@ -155,7 +155,7 @@ def test_humanized_input_jitter_stays_within_safe_radius_and_blocks_all_nine_for
             driver.click(zx, zy, label=f"try_{zone.name}")
         assert exc_info.value.stage == "pre_jitter"
     assert spy.events == []
-    assert len(driver.interceptions) == 9
+    assert len(driver.interceptions) == len(DEFAULT_FORBIDDEN_CLICK_ZONES) == 10
 
     # 3. 抖动后二次复检防线：原始点紧邻 right_shop_and_packs_col 左侧外缘 (754.0, 500.0)，
     #    使用定向偏移进入 x>=755 的禁区 -> 必须触发 post_jitter 阻断且绝不向 spy 下发任何点击

@@ -15,6 +15,8 @@ from collections.abc import Mapping
 import re
 from typing import Any, Literal
 
+import numpy as np
+
 from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import (
     BaseGameplayModule,
@@ -26,6 +28,7 @@ from backend.engine.core.contracts import (
 )
 from backend.engine.modules.island._supply_helpers import (
     capture_frame,
+    click_verified_modal_control,
     extract_free_working_stock,
     format_shanghai_hhmmss,
     ocr_roi,
@@ -49,8 +52,22 @@ from backend.vision.ports import OcrLine
 # 基准 894×1674 坐标系 ROI 与安全交互点
 # GATHER_AUTO_BTN_PT y=1500 严格夹在 right_shop_and_packs_col (y2=1465) 与 resident_active_refresh (y1=1515) 之间
 RAW_MATERIAL_BAR_ROI: tuple[int, int, int, int] = (40, 235, 340, 520)
+RESOURCE_STORAGE_OPEN_PT: tuple[float, float] = (95.0, 340.0)
+RESOURCE_STORAGE_CLOSE_X_PT: tuple[float, float] = (805.0, 298.0)
+RESOURCE_STORAGE_TITLE_ROI: tuple[int, int, int, int] = (300, 260, 600, 340)
+RESOURCE_STORAGE_LIST_ROI: tuple[int, int, int, int] = (60, 355, 690, 1330)
 GATHER_AUTO_BTN_ROI: tuple[int, int, int, int] = (740, 1475, 855, 1550)
 GATHER_STATUS_ROI: tuple[int, int, int, int] = (120, 160, 740, 360)
+
+LIVE_BASIC_MATERIAL_ORDER: tuple[str, ...] = (
+    "鱼",
+    "塑料",
+    "木材",
+    "碎布",
+    "废金属",
+    "玻璃",
+    "海藻",
+)
 
 GATHER_AUTO_BTN_PT: tuple[float, float] = (795.0, 1500.0)
 GATHER_SUBSCENE_BACK_PT: tuple[float, float] = (75.0, 1525.0)
@@ -68,25 +85,144 @@ GATHER_SCENE_SPECS: tuple[
 GATHER_WATERMARK_THRESHOLD = 0.80
 
 
+def _has_red_full_progress_bar(
+    frame_bgr: np.ndarray | None,
+    bar_roi: tuple[int, int, int, int],
+    line_bbox: tuple[int, int, int, int],
+    row_idx: int,
+) -> bool:
+    """检测某行基础原料数字下方的进度横条是否呈现满仓红色（R>170, R-G>50, R-B>50）。"""
+    if frame_bgr is None or frame_bgr.ndim != 3 or frame_bgr.size == 0:
+        return False
+    rx1, ry1, rx2, ry2 = bar_roi
+    fh, fw = frame_bgr.shape[:2]
+    if fh >= ry2 and fw >= rx2 and (fh != (ry2 - ry1) or fw != (rx2 - rx1)):
+        roi_img = frame_bgr[max(0, ry1) : min(fh, ry2), max(0, rx1) : min(fw, rx2)]
+    else:
+        roi_img = frame_bgr
+    if roi_img.size == 0:
+        return False
+
+    rh, rw = roi_img.shape[:2]
+    bx1, by1, bx2, by2 = line_bbox
+    if (bx1, by1, bx2, by2) != (0, 0, 0, 0) and by2 > by1:
+        sy1 = max(0, int(by2) - 1)
+        sy2 = min(rh, int(by2) + 10)
+        sx2 = min(rw, max(int(bx2) + 24, 86))
+    else:
+        est_by2 = 26 + int(row_idx) * 40
+        sy1 = max(0, est_by2 - 1)
+        sy2 = min(rh, est_by2 + 10)
+        sx2 = min(rw, 86)
+
+    strip = roi_img[sy1:sy2, 0:sx2]
+    if strip.size == 0:
+        return False
+    b_ch = strip[:, :, 0].astype(np.int16)
+    g_ch = strip[:, :, 1].astype(np.int16)
+    r_ch = strip[:, :, 2].astype(np.int16)
+    red_mask = (r_ch > 170) & ((r_ch - g_ch) > 50) & ((r_ch - b_ch) > 50)
+    return float(np.mean(red_mask)) >= 0.08
+
+
+def parse_resource_storage_modal(lines: list[OcrLine]) -> dict[str, tuple[int, int]]:
+    """解析「资源储量」弹窗 7 行基础原料 `<拥有>/<上限>`（忽略 `+400/小时` 等速率行）。"""
+    out: dict[str, tuple[int, int]] = {}
+    name_anchors: list[tuple[str, float]] = []
+    frac_rows: list[tuple[int, int, float, int]] = []
+
+    for idx, line in enumerate(lines):
+        txt = line.text.strip()
+        if not txt or "小时" in txt or "+" in txt:
+            continue
+        cy = (
+            (line.bbox[1] + line.bbox[3]) / 2.0
+            if line.bbox != (0, 0, 0, 0)
+            else float(idx * 40)
+        )
+        matched_mat = ""
+        for mat_name in LIVE_BASIC_MATERIAL_ORDER:
+            if mat_name in txt:
+                matched_mat = mat_name
+                break
+        frac_m = re.search(r"(\d+)\s*/\s*(\d+)", txt)
+        if matched_mat and frac_m:
+            out[matched_mat] = (int(frac_m.group(1)), int(frac_m.group(2)))
+        elif matched_mat:
+            name_anchors.append((matched_mat, cy))
+        elif frac_m and re.match(r"^\s*\d+\s*/\s*\d+\s*$", txt):
+            frac_rows.append((int(frac_m.group(1)), int(frac_m.group(2)), cy, idx))
+
+    unmatched_fracs: list[tuple[int, int, float, int]] = []
+    for owned, cap, f_cy, f_idx in frac_rows:
+        best_mat = ""
+        best_dy = 29.0
+        for mat_name, n_cy in name_anchors:
+            if mat_name in out:
+                continue
+            dy = abs(f_cy - n_cy)
+            if dy < best_dy:
+                best_dy = dy
+                best_mat = mat_name
+        if best_mat:
+            out[best_mat] = (owned, cap)
+        else:
+            unmatched_fracs.append((owned, cap, f_cy, f_idx))
+
+    if unmatched_fracs:
+        unmatched_fracs.sort(key=lambda item: (item[2], item[3]))
+        remaining_mats = [m for m in LIVE_BASIC_MATERIAL_ORDER if m not in out]
+        for mat_name, (owned, cap, _cy, _idx) in zip(remaining_mats, unmatched_fracs):
+            out[mat_name] = (owned, cap)
+
+    return out
+
+
+def _has_unbounded_pure_digit_material_lines(lines: list[OcrLine]) -> bool:
+    """判断主界面原料栏 OCR 是否为实机无中文名且无 `/上限` 的纯数字形态。"""
+    named_any = False
+    pure_digit_count = 0
+    for line in lines:
+        txt = line.text.strip()
+        if not txt:
+            continue
+        if any(mat_name in txt for mat_name in LIVE_BASIC_MATERIAL_ORDER):
+            named_any = True
+            break
+        if re.match(r"^\d+$", txt):
+            pure_digit_count += 1
+    return (not named_any) and pure_digit_count > 0
+
+
 def parse_basic_material_bar(
     lines: list[OcrLine],
     *,
     fallback_stock: Mapping[str, int] | None = None,
     gatherable_gaps: Mapping[str, int] | None = None,
+    frame_bgr: np.ndarray | None = None,
+    cached_caps: Mapping[str, int] | None = None,
+    bar_roi: tuple[int, int, int, int] = RAW_MATERIAL_BAR_ROI,
 ) -> dict[str, BasicMaterialStatus]:
-    """解析主界面 7 行基础原料水位 OCR（支持 `木材: 300/500`、`鱼 75%`、`木材 已满仓` 等格式）。"""
+    """解析主界面 7 行基础原料水位 OCR（兼容带中文名文本与实机 7 行固定顺序纯数字 + 红条判满 + 缓存上限）。"""
     stock_fb = fallback_stock or {}
     gaps = gatherable_gaps or {}
+    caps_cache = cached_caps or {}
     parsed: dict[str, BasicMaterialStatus] = {}
+    unnamed_numeric_lines: list[tuple[int, OcrLine]] = []
 
-    for line in lines:
+    for idx, line in enumerate(lines):
         txt = line.text.strip()
         if not txt:
             continue
+        matched_named = False
         for mat_name, scene in GATHERABLE_RAW_MATERIALS.items():
             if mat_name not in txt:
                 continue
-            is_full = ("已满仓" in txt) or ("满仓" in txt)
+            matched_named = True
+            row_pos = LIVE_BASIC_MATERIAL_ORDER.index(mat_name)
+            is_full = ("已满仓" in txt) or ("满仓" in txt) or _has_red_full_progress_bar(
+                frame_bgr, bar_roi, line.bbox, row_pos
+            )
             owned: int | None = None
             cap: int | None = None
             ratio: float | None = None
@@ -106,6 +242,13 @@ def parse_basic_material_bar(
                     if ratio >= 1.0:
                         is_full = True
 
+            if cap is None and mat_name in caps_cache and int(caps_cache[mat_name]) > 0:
+                cap = int(caps_cache[mat_name])
+                if owned is not None:
+                    ratio = min(1.0, owned / cap)
+                    if owned >= cap:
+                        is_full = True
+
             if is_full and ratio is None:
                 ratio = 1.0
             if owned is None and mat_name in stock_fb:
@@ -120,23 +263,89 @@ def parse_basic_material_bar(
                 is_full=is_full,
                 gap_demand=max(0, int(gaps.get(mat_name, 0))),
             )
+            break
 
-    for mat_name, scene in GATHERABLE_RAW_MATERIALS.items():
-        if mat_name not in parsed:
-            owned_fb = (
-                max(0, int(stock_fb[mat_name])) if mat_name in stock_fb else None
+        if not matched_named and re.match(r"^\d+(?:\s*/\s*\d+)?$", txt):
+            unnamed_numeric_lines.append((idx, line))
+
+    if not parsed and unnamed_numeric_lines:
+        unnamed_numeric_lines.sort(
+            key=lambda item: (
+                item[1].bbox[1] if item[1].bbox != (0, 0, 0, 0) else item[0] * 40,
+                item[0],
             )
+        )
+        for row_idx, (_orig_idx, line) in enumerate(
+            unnamed_numeric_lines[: len(LIVE_BASIC_MATERIAL_ORDER)]
+        ):
+            mat_name = LIVE_BASIC_MATERIAL_ORDER[row_idx]
+            scene = GATHERABLE_RAW_MATERIALS[mat_name]
+            txt = line.text.strip()
+            frac_m = re.match(r"^(\d+)\s*/\s*(\d+)$", txt)
+            if frac_m:
+                owned = int(frac_m.group(1))
+                cap: int | None = int(frac_m.group(2))
+            else:
+                owned = int(txt)
+                cap = (
+                    int(caps_cache[mat_name])
+                    if (mat_name in caps_cache and int(caps_cache[mat_name]) > 0)
+                    else None
+                )
+
+            is_full = _has_red_full_progress_bar(
+                frame_bgr, bar_roi, line.bbox, row_idx
+            )
+            ratio: float | None = None
+            if cap is not None and cap > 0:
+                ratio = min(1.0, owned / cap)
+                if owned >= cap:
+                    is_full = True
+            if is_full and ratio is None:
+                ratio = 1.0
+
             parsed[mat_name] = BasicMaterialStatus(
                 material=mat_name,
                 scene=scene,
-                owned=owned_fb,
-                cap=None,
-                ratio=None,
-                is_full=False,
+                owned=owned,
+                cap=cap,
+                ratio=ratio,
+                is_full=is_full,
                 gap_demand=max(0, int(gaps.get(mat_name, 0))),
             )
 
-    return parsed
+    ordered_out: dict[str, BasicMaterialStatus] = {}
+    for mat_name in LIVE_BASIC_MATERIAL_ORDER:
+        scene = GATHERABLE_RAW_MATERIALS[mat_name]
+        if mat_name in parsed:
+            ordered_out[mat_name] = parsed[mat_name]
+        else:
+            owned_fb = (
+                max(0, int(stock_fb[mat_name])) if mat_name in stock_fb else None
+            )
+            cap_fb = (
+                int(caps_cache[mat_name])
+                if (mat_name in caps_cache and int(caps_cache[mat_name]) > 0)
+                else None
+            )
+            ratio_fb = (
+                min(1.0, owned_fb / cap_fb)
+                if (owned_fb is not None and cap_fb is not None and cap_fb > 0)
+                else None
+            )
+            ordered_out[mat_name] = BasicMaterialStatus(
+                material=mat_name,
+                scene=scene,
+                owned=owned_fb,
+                cap=cap_fb,
+                ratio=ratio_fb,
+                is_full=bool(
+                    owned_fb is not None and cap_fb is not None and owned_fb >= cap_fb
+                ),
+                gap_demand=max(0, int(gaps.get(mat_name, 0))),
+            )
+
+    return ordered_out
 
 
 def parse_gather_subscene_status(
@@ -195,6 +404,8 @@ class IslandGatherModule(BaseGameplayModule):
         self.max_polls_per_scene = max(1, int(max_polls_per_scene))
         self.poll_interval_s = max(0.0, float(poll_interval_s))
         self.exit_settle_s = max(0.0, float(exit_settle_s))
+        self._session_material_caps: dict[tuple[int, str], dict[str, int]] = {}
+        self._session_storage_probed: set[tuple[int, str]] = set()
 
     async def execute_stage(
         self, stage: StageSlot, ctx: CycleContext
@@ -217,10 +428,61 @@ class IslandGatherModule(BaseGameplayModule):
         bar_lines = ocr_roi(
             ctx, hud_frame, RAW_MATERIAL_BAR_ROI, roi_name="basic_materials_bar"
         )
+        session_key = (int(ctx.account_id), str(ctx.epoch))
+        cached_caps = dict(self._session_material_caps.get(session_key, {}))
+
+        # 每会话首次巡检：仅当主界面读到无上限的实机纯数字行且尚未缓存上限时，安全打开「资源储量」读取并缓存精确上限
+        if (
+            not cached_caps
+            and session_key not in self._session_storage_probed
+            and _has_unbounded_pure_digit_material_lines(bar_lines)
+        ):
+            self._session_storage_probed.add(session_key)
+            safe_click(
+                ctx,
+                RESOURCE_STORAGE_OPEN_PT[0],
+                RESOURCE_STORAGE_OPEN_PT[1],
+                label="stage3:open_resource_storage",
+                safe_radius_px=4.0,
+            )
+            modal_frame = capture_frame(ctx)
+            title_lines = ocr_roi(
+                ctx,
+                modal_frame,
+                RESOURCE_STORAGE_TITLE_ROI,
+                roi_name="resource_storage_title",
+            )
+            title_text = "".join(line.text.strip() for line in title_lines)
+            if "资源储量" in title_text:
+                list_lines = ocr_roi(
+                    ctx,
+                    modal_frame,
+                    RESOURCE_STORAGE_LIST_ROI,
+                    roi_name="resource_storage_list",
+                )
+                modal_rows = parse_resource_storage_modal(list_lines)
+                probed_caps = {
+                    mat: cap for mat, (_own, cap) in modal_rows.items() if cap > 0
+                }
+                if probed_caps:
+                    self._session_material_caps[session_key] = dict(probed_caps)
+                    cached_caps = dict(probed_caps)
+                click_verified_modal_control(
+                    ctx,
+                    modal_frame,
+                    anchor_name="resource_storage_close_x",
+                    expected_pt=RESOURCE_STORAGE_CLOSE_X_PT,
+                    panel_verified=True,
+                    label="stage3:close_resource_storage",
+                    safe_radius_px=4.0,
+                )
+
         statuses = parse_basic_material_bar(
             bar_lines,
             fallback_stock=physical_fallback,
             gatherable_gaps=ctx.gatherable_net_gaps,
+            frame_bgr=hud_frame.frame_bgr,
+            cached_caps=cached_caps,
         )
         for mat_name, st in statuses.items():
             if st.owned is not None:
@@ -728,7 +990,13 @@ __all__ = [
     "GATHER_SUBSCENE_BACK_PT",
     "GATHER_WATERMARK_THRESHOLD",
     "IslandGatherModule",
+    "LIVE_BASIC_MATERIAL_ORDER",
     "RAW_MATERIAL_BAR_ROI",
+    "RESOURCE_STORAGE_CLOSE_X_PT",
+    "RESOURCE_STORAGE_LIST_ROI",
+    "RESOURCE_STORAGE_OPEN_PT",
+    "RESOURCE_STORAGE_TITLE_ROI",
     "parse_basic_material_bar",
     "parse_gather_subscene_status",
+    "parse_resource_storage_modal",
 ]

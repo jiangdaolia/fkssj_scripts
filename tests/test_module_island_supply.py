@@ -677,7 +677,7 @@ async def test_island_factory_pass1_dynamic_ring_degradation_and_full_slot_short
             state["in_factory"] = True
         elif "close_factory_panel" in label:
             state["in_factory"] = False
-        elif "factory_next_arrow" in label:
+        elif "factory_prev_arrow" in label or "factory_next_arrow" in label:
             state["step"] += 1
 
     bundle.raw_input.click = _track_click  # type: ignore[method-assign]
@@ -823,7 +823,7 @@ async def test_island_factory_pass2_instant_gap_idle_throttle_10_slot_reserve_sp
             state["step"] = 0
         elif "close_factory_panel" in label:
             state["in_factory"] = False
-        elif "factory_next_arrow" in label:
+        elif "factory_prev_arrow" in label or "factory_next_arrow" in label:
             state["step"] += 1
         elif "stage4:select_recipe:" in label:
             state["selected_item"] = label.rsplit(":", 1)[-1]
@@ -1365,18 +1365,25 @@ async def test_all_five_upstream_supply_modules_4_checkpoints_blackboard_isolati
         ("RESOURCE_COLLECTOR_PT", building.RESOURCE_COLLECTOR_PT),
         ("FACILITY_BUBBLE_FALLBACK_PT", building.FACILITY_BUBBLE_FALLBACK_PT),
         ("FARM_ENTRY_PT", farm.FARM_ENTRY_PT),
+        ("FARM_SAFE_DISMISS_PT", farm.FARM_SAFE_DISMISS_PT),
         ("FARM_SICKLE_DRAG_START_PT", farm.FARM_SICKLE_DRAG_START_PT),
         ("FARM_SICKLE_DRAG_END_PT", farm.FARM_SICKLE_DRAG_END_PT),
+        *[(f"FARM_SICKLE_Z1[{i}]", pt) for i, pt in enumerate(farm.FARM_SICKLE_Z_PATH_PRIMARY)],
+        *[(f"FARM_SICKLE_Z2[{i}]", pt) for i, pt in enumerate(farm.FARM_SICKLE_Z_PATH_SECONDARY)],
         *[(f"FARM_SEED_BAG_PTS[{k}]", pt) for k, pt in farm.FARM_SEED_BAG_PTS.items()],
         *[(f"FARM_PLOT_TARGET_PTS[{i}]", pt) for i, pt in enumerate(farm.FARM_PLOT_TARGET_PTS)],
         ("START_FACTORY_PT", factory.START_FACTORY_PT),
+        ("FALLBACK_START_FACTORY_PT", factory.FALLBACK_START_FACTORY_PT),
         ("FACTORY_PREV_ARROW_PT", factory.FACTORY_PREV_ARROW_PT),
         ("FACTORY_PRODUCE_BTN_PT", factory.FACTORY_PRODUCE_BTN_PT),
+        ("FACTORY_RECIPE_SCROLL_FROM_PT", factory.FACTORY_RECIPE_SCROLL_FROM_PT),
+        ("FACTORY_RECIPE_SCROLL_TO_PT", factory.FACTORY_RECIPE_SCROLL_TO_PT),
         *[
             (f"FACTORY_RECIPE_SLOT[{r},{c}]", (x, y))
             for r, y in enumerate(factory.FACTORY_RECIPE_SLOT_YS)
             for c, x in enumerate(factory.FACTORY_RECIPE_SLOT_XS)
         ],
+        ("RESOURCE_STORAGE_OPEN_PT", gather.RESOURCE_STORAGE_OPEN_PT),
         ("GATHER_AUTO_BTN_PT", gather.GATHER_AUTO_BTN_PT),
         ("GATHER_SUBSCENE_BACK_PT", gather.GATHER_SUBSCENE_BACK_PT),
         ("GATHER_ENTER_MODAL_BTN_PT", gather.GATHER_ENTER_MODAL_BTN_PT),

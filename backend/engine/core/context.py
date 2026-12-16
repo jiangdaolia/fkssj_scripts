@@ -122,7 +122,7 @@ class CycleContext:
     ship_depart_settle_s: float = 2.0
     floater_scan_frames: int = 12
     verify_hud_on_gather_return: bool = True
-    factory_loop_direction: str = "next"
+    factory_loop_direction: str = "prev"
 
     # 持久化快照缓存（周期启动与检查点前自动同步）
     daily_ledger: dict[str, Any] = field(default_factory=dict)

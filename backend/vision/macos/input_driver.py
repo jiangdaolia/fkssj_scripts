@@ -194,6 +194,15 @@ class MacOSInputDriver:
         q = self._quartz()
         sx, sy = self._to_screen_pt(x, y)
         self._post_mouse_screen(q.kCGEventMouseMoved, sx, sy)
+        if self._click_settle_s > 0.0:
+            if self._clock is not None:
+                self._clock.sleep_interruptible(
+                    self._click_settle_s,
+                    interrupt_check=None,
+                    slice_s=min(0.05, max(0.005, self._click_settle_s)),
+                )
+            else:
+                time.sleep(self._click_settle_s)
         self._post_mouse_screen(q.kCGEventLeftMouseDown, sx, sy)
         self._mouse_pressed = True
 

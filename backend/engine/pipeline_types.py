@@ -17,6 +17,7 @@ class TopBarObservation:
     diamond_text: str = ""
     gold_text: str = ""
     raw_lines: tuple[str, ...] = ()
+    residents_text: str = ""
 
 
 @dataclass(frozen=True)
