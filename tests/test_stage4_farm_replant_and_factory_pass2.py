@@ -247,7 +247,37 @@ async def test_stage4_farm_replant_supports_all_three_modes_bezier_drag_and_pers
         frames=[("farm", f_farm)],
         template_store=tpl_store,
         jitter_scale=0.0,
+        repeat_last=True,
     )
+    farm_ui = {
+        "empty": 3,
+        "seeds": {"小麦种子": 5, "玉米种子": 4, "土豆种子": 3},
+    }
+    orig_drag = bundle.ports.input_driver.drag
+
+    def _track_plant_drag(sx: float, sy: float, ex: float, ey: float, **kwargs) -> None:
+        orig_drag(sx, sy, ex, ey, **kwargs)
+        lbl = str(kwargs.get("label") or "")
+        if "farm_plant:" in lbl and farm_ui["empty"] > 0:
+            crop_name = lbl.split("farm_plant:", 1)[-1].split(":", 1)[0]
+            seed_key = f"{crop_name}种子"
+            if farm_ui["seeds"].get(seed_key, 0) > 0:
+                farm_ui["seeds"][seed_key] -= 1
+                farm_ui["empty"] -= 1
+
+    def _farm_ocr(_roi, _fid, roi_name, _bbox) -> list[OcrLine]:
+        if roi_name == "farm_header":
+            return [OcrLine(f"农田 空地:{farm_ui['empty']} 成熟:0", 0.99)]
+        if roi_name == "farm_stock":
+            return [OcrLine("小麦: 10", 0.99), OcrLine("玉米: 0", 0.99), OcrLine("土豆: 20", 0.99)]
+        if roi_name == "farm_seed_stock":
+            return [
+                OcrLine(f"{k}: {v}", 0.99) for k, v in farm_ui["seeds"].items()
+            ]
+        return []
+
+    bundle.ports.input_driver.drag = _track_plant_drag  # type: ignore[method-assign]
+    bundle.ocr._resolver = _farm_ocr
 
     # 预先写入 1 块已收割旧地块与 1 块仍在田地块
     await sink.upsert_farm_plots(
@@ -413,7 +443,11 @@ async def test_stage4_instant_craft_mandatory_gap_idle_cap_10_and_dynamic_5s_sel
     # 帧序列回调：根据动态状态返回对应面板 OCR
     # 材料厂：首次进入有 可领取；布匹在 predicted_instant_items（刚性缺口 3 件 + 空闲秒产封顶 10 件）
     # 金属厂：粗铁未在 predicted_instant_items，首次排产后 slot1_countdown 返回 00:00:04 -> 动态自校准并原地连搓
-    call_state = {"factory_idx": 0}
+    call_state = {
+        "factory_idx": 0,
+        "freed_claimed": False,
+        "produced_ready": False,
+    }
     factory_sequence = ["材料厂 3级", "金属厂 1级", "材料厂 3级"]
 
     def _ocr_resolver(roi_bgr, frame_id, roi_name, roi_bbox):
@@ -421,11 +455,13 @@ async def test_stage4_instant_craft_mandatory_gap_idle_cap_10_and_dynamic_5s_sel
             idx = min(call_state["factory_idx"], len(factory_sequence) - 1)
             return [OcrLine(factory_sequence[idx], 0.99)]
         if roi_name == "factory_claimable":
-            return [OcrLine("可领取", 0.99)]
+            if (call_state["factory_idx"] == 0 and not call_state["freed_claimed"]) or call_state["produced_ready"]:
+                return [OcrLine("可领取", 0.99)]
+            return []
         if roi_name == "factory_slot1_countdown":
             if call_state["factory_idx"] == 1:
                 return [OcrLine("00:00:04", 0.99)]
-            return [OcrLine("可领取", 0.99)]
+            return [OcrLine("可领取", 0.99)] if call_state["produced_ready"] else []
         return []
 
     bundle = build_offline_platform_ports(
@@ -436,13 +472,20 @@ async def test_stage4_instant_craft_mandatory_gap_idle_cap_10_and_dynamic_5s_sel
     )
     bundle.ocr._resolver = _ocr_resolver
 
-    # 每次点击 factory_next_arrow 切到下一座厂
+    # 每次点击切厂/收货/排产推进真实界面状态跃迁
     orig_click = bundle.raw_input.click
 
     def _tracking_click(x, y, *, safe_radius_px=None, label=""):
         orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
         if "factory_prev_arrow" in label or "factory_next_arrow" in label:
             call_state["factory_idx"] += 1
+            call_state["produced_ready"] = False
+        elif "claim_freed:" in label:
+            call_state["freed_claimed"] = True
+        elif "stage4:produce:" in label:
+            call_state["produced_ready"] = True
+        elif "stage4:instant_claim:" in label:
+            call_state["produced_ready"] = False
 
     bundle.raw_input.click = _tracking_click  # type: ignore[method-assign]
 

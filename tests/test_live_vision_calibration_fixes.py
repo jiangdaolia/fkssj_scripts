@@ -500,7 +500,7 @@ async def test_farm_live_prompts_sickle_z_sweep_topleft_crops_seed_ssot_and_safe
 
     # 模拟：打开农田 -> 首轮 Z 字收割后边角仍有残留熟地 -> 第 2 轮 Z 字补扫后游戏自动退回主界面 clean_hud！
     # 阶段 4 再次打开农田补种 -> 只种 2 块（还有 1 块空地未满，仍停在农田面板） -> 点上方安全空白 (447, 320) 关闭！
-    state = {"panel": "hud", "sickle_sweeps": 0}
+    state = {"panel": "hud", "sickle_sweeps": 0, "replant_seeds": 2}
     bundle = build_offline_platform_ports(
         frames=[("hud", clean_hud)],
         template_store=tpl_store,
@@ -524,6 +524,7 @@ async def test_farm_live_prompts_sickle_z_sweep_topleft_crops_seed_ssot_and_safe
     bundle.window.capture_frame = _dyn_capture  # type: ignore[method-assign]
     orig_click = bundle.raw_input.click
     orig_up = bundle.raw_input.mouse_up
+    orig_drag = bundle.ports.input_driver.drag
 
     def _track_click(x: float, y: float, *, safe_radius_px: float | None = None, label: str = "") -> None:
         orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
@@ -540,14 +541,22 @@ async def test_farm_live_prompts_sickle_z_sweep_topleft_crops_seed_ssot_and_safe
                 # 第 2 轮镰刀收割扫完最后一块边角熟地，游戏自动收起面板退回干净主界面！
                 state["panel"] = "hud"
 
+    def _track_drag(sx: float, sy: float, ex: float, ey: float, **kwargs) -> None:
+        orig_drag(sx, sy, ex, ey, **kwargs)
+        if "farm_plant:" in str(kwargs.get("label") or "") and state["replant_seeds"] > 0:
+            state["replant_seeds"] -= 1
+
     bundle.raw_input.click = _track_click  # type: ignore[method-assign]
     bundle.raw_input.mouse_up = _track_mouse_up  # type: ignore[method-assign]
+    bundle.ports.input_driver.drag = _track_drag  # type: ignore[method-assign]
 
     def _ocr_resolver(_roi_bgr, _fid, roi_name, _bbox):
         if roi_name == "farm_prompt":
             if state["sickle_sweeps"] < 2:
                 return [OcrLine("收割:拖动镰刀到选中的农田", 0.99)]
             return [OcrLine("种植:拖动种子到选中的农田", 0.99)]
+        if roi_name == "farm_seed_stock" and state["sickle_sweeps"] >= 2:
+            return [OcrLine(f"小麦种子: {state['replant_seeds']}", 0.99)]
         if roi_name == "farm_crop_bar":
             return [
                 OcrLine("103", 0.99, bbox=(19, 17, 56, 35)),
