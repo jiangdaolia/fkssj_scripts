@@ -72,93 +72,68 @@ from backend.engine.safety_runtime import DegradedBuildingRecord
 from backend.engine.scheduling_projector import project_scheduling_config
 from backend.vision.ports import CapturedFrame, OcrLine
 
+# 农田视觉几何与满仓感知底座（ADR-0016 / 工单 #125）单一真值源，供本模块与 #128 混种同源复用。
+from backend.engine.modules.island._farm_vision import (
+    FARM_CAMERA_PAN_END_PT,
+    FARM_CAMERA_PAN_START_PT,
+    FARM_ENTRY_PT,
+    FARM_GROWING_SPEEDUP_KEYWORDS,
+    FARM_HARVEST_PROMPT_KEYWORDS,
+    FARM_HEADER_ROI,
+    FARM_LABEL_OCR_ROI,
+    FARM_LOCKED_PLOT_KEYWORDS,
+    FARM_PLANT_PROMPT_KEYWORDS,
+    FARM_PLANT_SELECTED_PLOT_DROP_PTS,
+    FARM_PLOT_ISOMETRIC_STEP_SE,
+    FARM_PLOT_ISOMETRIC_STEP_SW,
+    FARM_PLOT_LABEL_TO_BODY_OFFSET,
+    FARM_PLOT_PROBE_PTS,
+    FARM_PROMPT_ROI,
+    FARM_SAFE_DISMISS_PT,
+    FARM_SEED_STOCK_ROI,
+    FARM_SEED_TRAY_LAYOUT,
+    FARM_SELECTED_PLOT_CENTER_PT,
+    FARM_SICKLE_DRAG_END_PT,
+    FARM_SICKLE_DRAG_START_PT,
+    FARM_SICKLE_Z_PATH_PRIMARY,
+    FARM_SICKLE_Z_PATH_SECONDARY,
+    FARM_STOCK_ROI,
+    FARM_TOPLEFT_CROP_BAR_ROI,
+    LIVE_DEFAULT_FARM_PLOT_COUNT,
+    FarmPlotLabelScan,
+    FarmSeedTrayLayout,
+    compute_dynamic_crop_caps,
+    detect_farm_plot_labels,
+    detect_topleft_crop_bar_full_crops,
+    farm_plot_body_point,
+    has_locked_plot_cost_capsules,
+    is_empty_plot_plant_panel,
+    is_locked_farm_plot_body,
+    is_locked_farm_plot_text,
+    judge_crop_full,
+    parse_topleft_crop_bar_with_full_flags,
+    seed_tray_page_count,
+    seed_tray_slot_position,
+    seed_tray_swipe_plan,
+)
+
 FACT_FARM_PLOTS: str = "island.farm:plots"
 _STAGE1_CAMERA_RESET_KEY = "_island_stage1_camera_reset_done"
 _FARM_LAST_FRAME_KEY = "island.farm:_last_frame"
 
 # 基准 894×1674 坐标系 ROI 与安全交互点（零触碰 farm_auto_plant_vip 等 10 类付费硬黑名单）
-FARM_ENTRY_PT: tuple[float, float] = (250.0, 1180.0)
-FARM_SAFE_DISMISS_PT: tuple[float, float] = (447.0, 320.0)
-FARM_SICKLE_DRAG_START_PT: tuple[float, float] = (447.0, 1440.0)
-FARM_SICKLE_DRAG_END_PT: tuple[float, float] = (380.0, 1120.0)
-
-FARM_SICKLE_Z_PATH_PRIMARY: tuple[tuple[float, float], ...] = (
-    (220.0, 1380.0),
-    (90.0, 1120.0),
-    (420.0, 1090.0),
-    (80.0, 1000.0),
-    (620.0, 960.0),
-    (110.0, 860.0),
-    (640.0, 850.0),
-    (240.0, 740.0),
-    (640.0, 760.0),
-    (420.0, 680.0),
-)
-FARM_SICKLE_Z_PATH_SECONDARY: tuple[tuple[float, float], ...] = (
-    (220.0, 1380.0),
-    (70.0, 1060.0),
-    (360.0, 880.0),
-    (630.0, 780.0),
-    (200.0, 720.0),
-    (630.0, 890.0),
-    (240.0, 1120.0),
-    (560.0, 1020.0),
-)
-
-FARM_HEADER_ROI: tuple[int, int, int, int] = (120, 720, 760, 810)
-FARM_PROMPT_ROI: tuple[int, int, int, int] = (180, 1200, 720, 1275)
-FARM_TOPLEFT_CROP_BAR_ROI: tuple[int, int, int, int] = (40, 225, 160, 520)
-FARM_STOCK_ROI: tuple[int, int, int, int] = (80, 1160, 720, 1290)
-FARM_SEED_STOCK_ROI: tuple[int, int, int, int] = (80, 1290, 720, 1430)
-
-LIVE_DEFAULT_FARM_PLOT_COUNT = 4
-
+# 统一重导出自 `_farm_vision`（实机居中平移 / 多点探查 / 7 道蛇形全覆盖路径 / 3×6 托盘）；
+# `FARM_SEED_BAG_PTS` 与 `FARM_PLOT_TARGET_PTS` 与 `_farm_vision` 保持单一真值源同源派生。
 FARM_SEED_BAG_PTS: dict[str, tuple[float, float]] = {
-    "小麦": (96.0, 1365.0),
-    "玉米": (200.0, 1365.0),
-    "土豆": (304.0, 1365.0),
-    "番茄": (408.0, 1365.0),
-    "胡萝卜": (512.0, 1365.0),
-    "卷心菜": (616.0, 1365.0),
-    "大豆": (96.0, 1455.0),
-    "南瓜": (200.0, 1455.0),
-    "辣椒": (304.0, 1455.0),
-    "茄子": (408.0, 1455.0),
-    "花菜": (512.0, 1455.0),
-    "可可豆": (616.0, 1455.0),
-    "橡胶": (96.0, 1545.0),
+    crop: seed_tray_slot_position(crop)[:2] for crop in CANONICAL_CROP_ORDER
 }
-
-FARM_PLOT_TARGET_PTS: tuple[tuple[float, float], ...] = (
-    (150.0, 1080.0),
-    (230.0, 1080.0),
-    (310.0, 1080.0),
-    (390.0, 1080.0),
-    (150.0, 1140.0),
-    (230.0, 1140.0),
-    (310.0, 1140.0),
-    (390.0, 1140.0),
-    (190.0, 1040.0),
-    (270.0, 1040.0),
-    (350.0, 1040.0),
-    (430.0, 1040.0),
-)
+FARM_PLOT_TARGET_PTS: tuple[tuple[float, float], ...] = FARM_PLANT_SELECTED_PLOT_DROP_PTS
 
 
 def parse_topleft_crop_bar(lines: list[OcrLine]) -> dict[str, int]:
-    """解析点开农田后左上角头像下方自动切换的农作物库存栏（按小麦/玉米/土豆/番茄…顺序）。"""
-    numeric_rows: list[tuple[int, int, int]] = []
-    for idx, line in enumerate(lines):
-        txt = line.text.strip().replace(",", "")
-        if not txt or not re.match(r"^\d+$", txt):
-            continue
-        y_order = line.bbox[1] if line.bbox != (0, 0, 0, 0) else idx * 40
-        numeric_rows.append((y_order, idx, int(txt)))
-    numeric_rows.sort(key=lambda item: (item[0], item[1]))
-    crops: dict[str, int] = {}
-    for crop_name, (_y, _i, qty) in zip(CANONICAL_CROP_ORDER, numeric_rows):
-        crops[crop_name] = max(0, qty)
-    return crops
+    """解析点开农田后左上角头像下方自动切换的农作物库存栏（按行槽位映射到 canonical 顺序）。"""
+    counts, _full_flags = parse_topleft_crop_bar_with_full_flags(None, lines)
+    return counts
 
 
 def _legacy_ctx(ctx: TaskExecutionContext | CycleContext) -> CycleContext | None:
@@ -375,7 +350,7 @@ def _drag_sickle_z_sweep(
     steps_per_segment: int = 3,
     step_delay_s: float = 0.015,
 ) -> None:
-    """从真实镰刀中心 (447, 1440) 按压不松手执行多点连贯 Z 字全覆盖收割拖拽。"""
+    """从真实镰刀中心 (480, 1440) 按压不松手执行多点连贯 Z 字全覆盖收割拖拽。"""
     raise_if_interrupted(ctx)  # type: ignore[arg-type]
     ports = require_ports(ctx)  # type: ignore[arg-type]
     driver = ports.input_driver
@@ -467,7 +442,9 @@ def _read_farm_panel_ocr(
         ("种植" in combined_hint) or ("拖动种子" in combined_hint)
     )
 
-    crop_bar_stock = parse_topleft_crop_bar(crop_bar_lines)
+    crop_bar_stock, crop_full_flags = parse_topleft_crop_bar_with_full_flags(
+        frame.frame_bgr, crop_bar_lines
+    )
     named_crop_stock = parse_named_counts(crop_lines)
     crop_stock = dict(crop_bar_stock)
     crop_stock.update(named_crop_stock)
@@ -493,6 +470,7 @@ def _read_farm_panel_ocr(
         "is_live_harvest_prompt": is_live_harvest_prompt,
         "is_live_plant_prompt": is_live_plant_prompt,
         "crop_stock": crop_stock,
+        "crop_full_flags": crop_full_flags,
         "seed_stock": seed_stock,
         "verified": bool(has_farm_header or has_farm_prompt or has_farm_stock),
     }
@@ -1871,13 +1849,27 @@ class IslandFarmModule(BaseGameplayModule):
 
 __all__ = [
     "FACT_FARM_PLOTS",
+    "FARM_CAMERA_PAN_END_PT",
+    "FARM_CAMERA_PAN_START_PT",
     "FARM_ENTRY_PT",
+    "FARM_GROWING_SPEEDUP_KEYWORDS",
+    "FARM_HARVEST_PROMPT_KEYWORDS",
     "FARM_HEADER_ROI",
+    "FARM_LABEL_OCR_ROI",
+    "FARM_LOCKED_PLOT_KEYWORDS",
+    "FARM_PLANT_PROMPT_KEYWORDS",
+    "FARM_PLANT_SELECTED_PLOT_DROP_PTS",
+    "FARM_PLOT_ISOMETRIC_STEP_SE",
+    "FARM_PLOT_ISOMETRIC_STEP_SW",
+    "FARM_PLOT_LABEL_TO_BODY_OFFSET",
+    "FARM_PLOT_PROBE_PTS",
     "FARM_PLOT_TARGET_PTS",
     "FARM_PROMPT_ROI",
     "FARM_SAFE_DISMISS_PT",
     "FARM_SEED_BAG_PTS",
     "FARM_SEED_STOCK_ROI",
+    "FARM_SEED_TRAY_LAYOUT",
+    "FARM_SELECTED_PLOT_CENTER_PT",
     "FARM_SICKLE_DRAG_END_PT",
     "FARM_SICKLE_DRAG_START_PT",
     "FARM_SICKLE_Z_PATH_PRIMARY",
@@ -1885,7 +1877,23 @@ __all__ = [
     "FARM_STOCK_ROI",
     "FARM_TOPLEFT_CROP_BAR_ROI",
     "FarmHarvestTask",
+    "FarmPlotLabelScan",
     "FarmReplantTask",
+    "FarmSeedTrayLayout",
     "IslandFarmModule",
+    "LIVE_DEFAULT_FARM_PLOT_COUNT",
+    "compute_dynamic_crop_caps",
+    "detect_farm_plot_labels",
+    "detect_topleft_crop_bar_full_crops",
+    "farm_plot_body_point",
+    "has_locked_plot_cost_capsules",
+    "is_empty_plot_plant_panel",
+    "is_locked_farm_plot_body",
+    "is_locked_farm_plot_text",
+    "judge_crop_full",
     "parse_topleft_crop_bar",
+    "parse_topleft_crop_bar_with_full_flags",
+    "seed_tray_page_count",
+    "seed_tray_slot_position",
+    "seed_tray_swipe_plan",
 ]
