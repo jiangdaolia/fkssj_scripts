@@ -27,10 +27,16 @@ def _paste_anchor(frame: np.ndarray, store: VisionTemplateStore, anchor_name: st
     frame[y1 : y1 + th, x1 : x1 + tw] = anchor.image_bgr
 
 
-def _make_clean_hud_frame(store: VisionTemplateStore) -> np.ndarray:
+def _make_clean_hud_frame(
+    store: VisionTemplateStore,
+    *,
+    with_collector_bubble: bool = False,
+) -> np.ndarray:
     frame = np.full((REF_WIN_H, REF_WIN_W, 3), (180, 145, 90), dtype=np.uint8)
     for name in store.clean_hud_anchor_names:
         _paste_anchor(frame, store, name)
+    if with_collector_bubble:
+        frame[820:940, 430:560] = (60, 220, 250)
     return frame
 
 
@@ -128,14 +134,21 @@ async def test_stage1_dynamic_factory_loop_closes_on_start_building_for_13_and_1
 
     tpl_store = VisionTemplateStore()
     frames: list[tuple[str, np.ndarray]] = []
-    # 1. Farm panel frame
+    # 1. Farm panel frame + post-harvest orthogonal transition (withdraw reuses _FARM_LAST_FRAME_KEY)
     frames.append(("farm_panel", _make_panel_frame(tpl_store, (55, 95, 65))))
-    # 2. Factory ring frames + closing frame returning to starting building
+    frames.append(("farm_panel_post", _make_panel_frame(tpl_store, (55, 95, 65))))
+    # 2. Factory ring frames + post-claim verification frame for fac_0 + closing + withdraw frame
     ring_with_close = [*building_ring, building_ring[0]]
     for idx, _title in enumerate(ring_with_close):
         frames.append((f"fac_{idx}", _make_panel_frame(tpl_store, (60 + idx % 10, 70, 110))))
-    # 3. Base HUD frame for resource collector claim
-    frames.append(("collector_hud", _make_clean_hud_frame(tpl_store)))
+        if idx == 0:
+            frames.append(("fac_0_claimed", _make_panel_frame(tpl_store, (60, 70, 110))))
+    frames.append(("fac_wd", _make_panel_frame(tpl_store, (60, 70, 110))))
+    # 3. Base HUD frame for resource collector (entry_gate + before_claim + post_claim_cleared + exit_gate)
+    frames.append(("collector_hud_entry", _make_clean_hud_frame(tpl_store, with_collector_bubble=True)))
+    frames.append(("collector_hud", _make_clean_hud_frame(tpl_store, with_collector_bubble=True)))
+    frames.append(("collector_hud_post", _make_clean_hud_frame(tpl_store, with_collector_bubble=False)))
+    frames.append(("collector_hud_exit", _make_clean_hud_frame(tpl_store, with_collector_bubble=False)))
 
     bundle = build_offline_platform_ports(
         frames=frames,
@@ -143,10 +156,16 @@ async def test_stage1_dynamic_factory_loop_closes_on_start_building_for_13_and_1
         jitter_scale=0.0,
     )
 
-    # Farm OCR
+    # Farm OCR（拖拽收割后成熟 2->0、空地 3->5 正交跃迁）
     bundle.ocr.register("farm_panel", "farm_header", [OcrLine("农田 空地:3 成熟:2", 0.99)])
+    bundle.ocr.register("farm_panel_post", "farm_header", [OcrLine("农田 空地:5 成熟:0", 0.99)])
     bundle.ocr.register(
         "farm_panel",
+        "farm_stock",
+        [OcrLine("小麦: 12", 0.99), OcrLine("玉米: 4", 0.98)],
+    )
+    bundle.ocr.register(
+        "farm_panel_post",
         "farm_stock",
         [OcrLine("小麦: 12", 0.99), OcrLine("玉米: 4", 0.98)],
     )
@@ -161,15 +180,22 @@ async def test_stage1_dynamic_factory_loop_closes_on_start_building_for_13_and_1
         fid = f"fac_{idx}"
         bundle.ocr.register(fid, "factory_title", [OcrLine(title, 0.99)])
         if idx == 0:
-            # 起点 金属厂：有 可领取 成品，库存 粗铁 14/50，在产 2 槽，且首槽 3秒 触发动态秒产自校准
+            # 起点 金属厂：有 可领取 成品，点击后 fac_0_claimed 气泡消退，库存 粗铁 14/50，在产 2 槽，且首槽 3秒 触发动态秒产自校准
             bundle.ocr.register(fid, "factory_claimable", [OcrLine("可领取", 0.99)])
             bundle.ocr.register(
                 fid,
                 "factory_detail",
+                [OcrLine("粗铁", 0.99), OcrLine("库存: 13/50", 0.99)],
+            )
+            bundle.ocr.register("fac_0_claimed", "factory_title", [OcrLine(title, 0.99)])
+            bundle.ocr.register("fac_0_claimed", "factory_claimable", [])
+            bundle.ocr.register(
+                "fac_0_claimed",
+                "factory_detail",
                 [OcrLine("粗铁", 0.99), OcrLine("库存: 14/50", 0.99)],
             )
-            bundle.ocr.register(fid, "factory_queue", [OcrLine("粗铁 x2", 0.98)])
-            bundle.ocr.register(fid, "factory_slot1_countdown", [OcrLine("3秒", 0.99)])
+            bundle.ocr.register("fac_0_claimed", "factory_queue", [OcrLine("粗铁 x2", 0.98)])
+            bundle.ocr.register("fac_0_claimed", "factory_slot1_countdown", [OcrLine("3秒", 0.99)])
         elif "饰品厂" in title:
             bundle.ocr.register(
                 fid,
@@ -199,8 +225,9 @@ async def test_stage1_dynamic_factory_loop_closes_on_start_building_for_13_and_1
             )
             bundle.ocr.register(fid, "factory_queue", [])
 
-    # Collector bubble OCR
+    # Collector bubble OCR（点击收取后 collector_hud_post 气泡消退）
     bundle.ocr.register("collector_hud", "resource_collector_bubble", [OcrLine("可领取", 0.98)])
+    bundle.ocr.register("collector_hud_post", "resource_collector_bubble", [])
 
     safety = SafetyRuntime(
         ports=bundle.ports,
@@ -295,7 +322,11 @@ async def test_stage1_degrades_displaced_building_locally_and_continues_remainin
         ("fac_bad", _make_panel_frame(tpl_store, (62, 72, 112))),  # 位移/未知标题建筑
         ("fac_2", _make_panel_frame(tpl_store, (64, 74, 114))),  # 材料厂
         ("fac_close", _make_panel_frame(tpl_store, (60, 70, 110))),  # 回到金属厂闭环
-        ("collector_hud", _make_clean_hud_frame(tpl_store)),
+        ("fac_wd", _make_panel_frame(tpl_store, (60, 70, 110))),
+        ("collector_hud_entry", _make_clean_hud_frame(tpl_store, with_collector_bubble=True)),
+        ("collector_hud", _make_clean_hud_frame(tpl_store, with_collector_bubble=True)),
+        ("collector_hud_post", _make_clean_hud_frame(tpl_store, with_collector_bubble=False)),
+        ("collector_hud_exit", _make_clean_hud_frame(tpl_store, with_collector_bubble=False)),
     ]
 
     bundle = build_offline_platform_ports(
@@ -312,6 +343,7 @@ async def test_stage1_degrades_displaced_building_locally_and_continues_remainin
     bundle.ocr.register("fac_2", "factory_detail", [OcrLine("布匹", 0.99), OcrLine("库存: 18/50", 0.99)])
     bundle.ocr.register("fac_close", "factory_title", [OcrLine("金属厂 1级", 0.99)])
     bundle.ocr.register("collector_hud", "resource_collector_bubble", [OcrLine("可领取", 0.99)])
+    bundle.ocr.register("collector_hud_post", "resource_collector_bubble", [])
 
     safety = SafetyRuntime(
         ports=bundle.ports,

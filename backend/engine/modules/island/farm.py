@@ -862,13 +862,10 @@ class FarmHarvestTask(BaseAutonomousTask):
                         )
                     )
                 else:
-                    post_header_lines = ocr_roi(
-                        ctx, post_frame, FARM_HEADER_ROI, roi_name="farm_header"  # type: ignore[arg-type]
-                    )
-                    post_empty, post_mature = parse_farm_header(post_header_lines)
-                    post_crop_stock = parse_named_counts(
-                        ocr_roi(ctx, post_frame, FARM_STOCK_ROI, roi_name="farm_stock")  # type: ignore[arg-type]
-                    )
+                    post_ocr = _read_farm_panel_ocr(ctx, post_frame)
+                    post_empty = int(post_ocr["empty_plots"])
+                    post_mature = int(post_ocr["mature_plots"])
+                    post_crop_stock = dict(post_ocr["crop_stock"])
                     post_crop_total = sum(post_crop_stock.values())
                     crop_delta = max(0, post_crop_total - pre_crop_total)
                     if post_crop_stock:
@@ -877,7 +874,7 @@ class FarmHarvestTask(BaseAutonomousTask):
                     empty_gain = max(0, post_empty - empty_plots)
                     if crop_delta > 0:
                         harvested = max(
-                            1, crop_delta // max(1, FARM_YIELD_PER_PLOT)
+                            1, crop_delta // max(1, DEFAULT_CROP_YIELD_PER_PLOT)
                         )
                         action_evidences.append(
                             ActionEvidence(
