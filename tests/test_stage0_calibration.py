@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -74,7 +75,6 @@ async def test_stage0_calibrates_fixed_reduction_once_per_shanghai_day_and_recal
         PriorityTier,
         SharedResourceLedger,
         TaskDescriptor,
-        TaskExecutionOutcome,
         TaskRole,
         TaskScheduler,
     )
@@ -90,14 +90,12 @@ async def test_stage0_calibrates_fixed_reduction_once_per_shanghai_day_and_recal
     clean_day1 = _make_clean_hud_frame(tpl_store)
     cmd_appoint = _make_panel_frame(tpl_store, (60, 75, 110))
     coll_info = _make_panel_frame(tpl_store, (75, 65, 115))
-    clean_day1_after_cmd = _make_clean_hud_frame(tpl_store)
     clean_day1_after_coll = _make_clean_hud_frame(tpl_store)
     clean_day1_round2 = _make_clean_hud_frame(tpl_store)
 
     clean_day2 = _make_clean_hud_frame(tpl_store)
     cmd_appoint_day2 = _make_panel_frame(tpl_store, (62, 77, 112))
     coll_info_day2 = _make_panel_frame(tpl_store, (77, 67, 117))
-    clean_day2_after_cmd = _make_clean_hud_frame(tpl_store)
     clean_day2_after_coll = _make_clean_hud_frame(tpl_store)
 
     # 2025-12-13 23:55:00+08:00

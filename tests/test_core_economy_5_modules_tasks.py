@@ -284,13 +284,6 @@ async def test_cargo_three_berths_merged_port_visit_whole_ship_wake_and_single_b
     # 泊位 1：在港缺 2 箱（酒精×2 + 海藻酒×2，按钮 "全部交货 30:00"）
     # 泊位 2：在港缺 1 箱（酒精×2，按钮 "全部交货 08:00" -> 少缺箱且更紧迫，优先拿到现有 1 个酒精预留！）
     # 泊位 3：返航中且 OCR 给出明确时长 "返回时间: 00:15:00" -> 入 waiting_schedule(start_ms + 900_000) 且卡片 arrivalAt 有真值
-    f_port_v1 = _make_trade_port_frame(
-        tpl_store,
-        berth_crates={
-            1: ["loaded", "loaded", "shortage", "shortage"],
-            2: ["loaded", "loaded", "loaded", "shortage"],
-        },
-    )
     f_card = _make_trade_crate_card_frame(tpl_store)
     # 第二次进港（仅泊位 1 被整船凑齐唤醒，泊位 2 已被我们模拟补齐或此处让泊位 1 单独缺 2 箱测试整船唤醒）：
     # 让泊位 2 先装满发船，泊位 1 缺 2 箱测试“半船不醒、整船才醒”，再单独验证同缺箱紧迫度预留排序！

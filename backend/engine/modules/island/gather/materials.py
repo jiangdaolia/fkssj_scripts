@@ -26,7 +26,6 @@ from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS, FACT_HUD_TO
 from backend.engine.modules.island._supply_helpers import (
     capture_frame,
     click_verified_modal_control,
-    extract_free_working_stock,
     ocr_roi,
     raise_if_interrupted,
     safe_click,

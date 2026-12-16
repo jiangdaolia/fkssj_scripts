@@ -26,13 +26,10 @@ from backend.engine.modules.island.gather.materials import get_basic_material_st
 from tests.helpers.autonomous_stubs import DemandSeedModule, FunctionTaskUnit
 from backend.engine.scheduling_projector import project_scheduling_config
 from backend.engine.modules.island.gather.diving import (
-    DIVING_CAPSULE_ROI,
     DIVING_CENTER_RETURN_ROI,
-    DIVING_TOP_ANCHOR_ROI,
     DIVING_TRANSITION_RETRY_WAIT_S,
     IslandDivingModule,
     parse_diving_capsules,
-    parse_diving_top_anchor,
 )
 from backend.engine.modules.island.gather.subscene import (
     CENTERED_FACILITY_PT,

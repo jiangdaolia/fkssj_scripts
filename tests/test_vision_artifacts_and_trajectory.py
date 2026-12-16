@@ -130,8 +130,6 @@ def test_sanitized_snapshot_store_enforces_count_size_and_age_lru_eviction(tmp_p
     assert remaining_after_age == [fresh.filename]
 
     # 3. 总大小上限（LRU）：构造带噪点较大 PNG，设置严格总字节上限，确认最旧文件被按序淘汰
-    rng = np.random.default_rng(7)
-    noisy_frame = rng.integers(0, 255, size=(REF_WIN_H, REF_WIN_W, 3), dtype=np.uint8)
     store_size = SanitizedSnapshotStore(
         artifacts_root=tmp_path / "size_test",
         clock=clock,

@@ -1528,7 +1528,6 @@ async def test_slice5_guard_recovery_state_preservation_cargo_timer_clear_and_ci
     basic_mod = IslandBasicModule()
     trade_mod = _ContractTradeBerthsModule(berth2_return_delay_ms=1_200_000)  # 20m 内存返航倒计时
     farm_mod = _ContractSimpleRoutineModule()
-    cycle_mod = _ContractSimpleRoutineModule()
     # 给第 2 个 cycle 模块独立 module_id / task_id，方便同时验证 manual_paused 与 finished(cycle)
     paused_mod = _ContractSimpleRoutineModule()
     paused_mod.descriptor = ModuleDescriptor(

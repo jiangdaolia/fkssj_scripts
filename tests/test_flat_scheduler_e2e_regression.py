@@ -27,7 +27,6 @@ from backend.app import create_app
 from backend.engine import core as engine_core
 from backend.engine.core import (
     BaseGameplayModule,
-    CardAssembler,
     CycleContext,
     FinishScope,
     ModuleDescriptor,
@@ -36,17 +35,14 @@ from backend.engine.core import (
     SharedResourceLedger,
     TaskDescriptor,
     TaskEligibility,
-    TaskEventContribution,
     TaskExecutionOutcome,
     TaskRole,
     TaskScheduler,
-    TaskState,
     build_default_module_registry,
 )
 from backend.engine.core import card_assembler as card_assembler_mod
 from backend.engine.core import contracts as contracts_mod
 from backend.engine.core import registry as registry_mod
-from backend.engine.modules.island.farm import IslandFarmModule
 from backend.engine.modules.island.gather import GATHER_AUTO_GEAR_ROI, IslandSalvageModule
 from backend.engine.protocol import EngineSink
 from backend.engine.real_engine import RealExecutionEngine, RealSchedulerConfig
@@ -511,7 +507,6 @@ async def test_e2e_scenario1_bootstrap_trade_3berth_merge_wakeup_cards_and_zero_
             state["salvage_done"] = True
 
     bundle.raw_input.click = _track_click  # type: ignore[method-assign]
-    trial_hero_calls = {"n": 0}
 
     def _ocr_resolver(_roi_bgr, _frame_id, roi_name, _roi_bbox):
         if roi_name == "top_bar":
