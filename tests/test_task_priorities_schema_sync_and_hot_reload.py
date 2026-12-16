@@ -513,6 +513,57 @@ async def test_active_drain_hot_reload_via_real_engine_and_scheduler(tmp_path: P
     gather_started = asyncio.Event()
     gather_saw_preempt = False
 
+    from tests.helpers.autonomous_stubs import FunctionTaskUnit
+
+    def _eval_cargo(view) -> TaskEligibility:
+        if not view.desired_config.get("island", {}).get("cargo"):
+            return TaskEligibility.disabled()
+        return TaskEligibility.runnable()
+
+    def _eval_guild(view) -> TaskEligibility:
+        g = view.desired_config.get("guild", {})
+        if not (g.get("enabled") and g.get("order")):
+            return TaskEligibility.disabled()
+        limit = int(g.get("orderDailyLimit") or 5)
+        if guild_completed_today >= limit:
+            return TaskEligibility.finished_daily("已达今日募兵上限")
+        return TaskEligibility.runnable()
+
+    async def _exec_guild(ctx: CycleContext) -> TaskExecutionOutcome:
+        nonlocal guild_completed_today
+        guild_completed_today = int(ctx.desired_config.get("guild", {}).get("orderDailyLimit") or 5)
+        return TaskExecutionOutcome.completed(finish_scope=FinishScope.DAILY)
+
+    def _eval_factory(view) -> TaskEligibility:
+        if not view.desired_config.get("island", {}).get("factory", {}).get("enabled"):
+            return TaskEligibility.disabled()
+        return TaskEligibility.runnable()
+
+    def _eval_farm(view) -> TaskEligibility:
+        if not view.desired_config.get("island", {}).get("farm", {}).get("enabled"):
+            return TaskEligibility.disabled()
+        return TaskEligibility.runnable()
+
+    def _eval_trial(view) -> TaskEligibility:
+        if not view.desired_config.get("battle", {}).get("trial", {}).get("enabled"):
+            return TaskEligibility.disabled()
+        return TaskEligibility.runnable()
+
+    def _eval_salvage(view) -> TaskEligibility:
+        if not view.desired_config.get("gather", {}).get("salvage"):
+            return TaskEligibility.disabled()
+        return TaskEligibility.runnable()
+
+    async def _exec_salvage(ctx: CycleContext) -> TaskExecutionOutcome:
+        nonlocal gather_saw_preempt
+        ctx.mark_dwell_started()
+        gather_started.set()
+        await preempt_gate.wait()
+        if ctx.should_preempt():
+            gather_saw_preempt = True
+            return TaskExecutionOutcome.preempted()
+        return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
+
     class _CargoMod(BaseGameplayModule):
         descriptor = ModuleDescriptor(
             module_id="island.cargo",
@@ -520,9 +571,8 @@ async def test_active_drain_hot_reload_via_real_engine_and_scheduler(tmp_path: P
             demand_source="trade",
             establishes_reservation=True,
         )
-
-        def task_descriptors(self) -> tuple[TaskDescriptor, ...]:
-            return (
+        units = (
+            FunctionTaskUnit(
                 TaskDescriptor(
                     task_id="island.cargo:berth_1",
                     display_name="贸易订单·1号泊位",
@@ -533,16 +583,13 @@ async def test_active_drain_hot_reload_via_real_engine_and_scheduler(tmp_path: P
                     group_display_name="贸易订单",
                     demand_source="trade",
                     establishes_reservation=True,
+                    leaves_clean_hud=False,
+                    watched_config_paths=(("island", "cargo"), ("island", "trade")),
                 ),
-            )
-
-        def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
-            if not ctx.desired_config.get("island", {}).get("cargo"):
-                return TaskEligibility.disabled()
-            return TaskEligibility.runnable()
-
-        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-            return TaskExecutionOutcome.completed()
+                eligibility_fn=_eval_cargo,
+                execute_fn=lambda _ctx: TaskExecutionOutcome.completed(),
+            ),
+        )
 
     class _GuildMod(BaseGameplayModule):
         descriptor = ModuleDescriptor(
@@ -551,9 +598,8 @@ async def test_active_drain_hot_reload_via_real_engine_and_scheduler(tmp_path: P
             demand_source="guild",
             establishes_reservation=True,
         )
-
-        def task_descriptors(self) -> tuple[TaskDescriptor, ...]:
-            return (
+        units = (
+            FunctionTaskUnit(
                 TaskDescriptor(
                     task_id="guild.order:recruit",
                     display_name="联盟募兵",
@@ -563,28 +609,22 @@ async def test_active_drain_hot_reload_via_real_engine_and_scheduler(tmp_path: P
                     finish_scope=FinishScope.DAILY,
                     demand_source="guild",
                     establishes_reservation=True,
+                    leaves_clean_hud=False,
+                    watched_config_paths=(
+                        ("guild", "enabled"),
+                        ("guild", "order"),
+                        ("guild", "orderDailyLimit"),
+                    ),
                 ),
-            )
-
-        def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
-            g = ctx.desired_config.get("guild", {})
-            if not (g.get("enabled") and g.get("order")):
-                return TaskEligibility.disabled()
-            limit = int(g.get("orderDailyLimit") or 5)
-            if guild_completed_today >= limit:
-                return TaskEligibility.finished_daily("已达今日募兵上限")
-            return TaskEligibility.runnable()
-
-        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-            nonlocal guild_completed_today
-            guild_completed_today = int(ctx.desired_config.get("guild", {}).get("orderDailyLimit") or 5)
-            return TaskExecutionOutcome.completed(finish_scope=FinishScope.DAILY)
+                eligibility_fn=_eval_guild,
+                execute_fn=_exec_guild,
+            ),
+        )
 
     class _FactoryMod(BaseGameplayModule):
         descriptor = ModuleDescriptor(module_id="island.factory", target_card="工厂")
-
-        def task_descriptors(self) -> tuple[TaskDescriptor, ...]:
-            return (
+        units = (
+            FunctionTaskUnit(
                 TaskDescriptor(
                     task_id="island.factory:produce",
                     display_name="生产建筑排产",
@@ -592,22 +632,18 @@ async def test_active_drain_hot_reload_via_real_engine_and_scheduler(tmp_path: P
                     default_tier=PriorityTier.P2,
                     default_order=20,
                     supplies_categories=("crafted",),
+                    leaves_clean_hud=False,
+                    watched_config_paths=(("island", "factory"),),
                 ),
-            )
-
-        def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
-            if not ctx.desired_config.get("island", {}).get("factory", {}).get("enabled"):
-                return TaskEligibility.disabled()
-            return TaskEligibility.runnable()
-
-        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-            return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
+                eligibility_fn=_eval_factory,
+                execute_fn=lambda _ctx: TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE),
+            ),
+        )
 
     class _FarmMod(BaseGameplayModule):
         descriptor = ModuleDescriptor(module_id="island.farm", target_card="农田")
-
-        def task_descriptors(self) -> tuple[TaskDescriptor, ...]:
-            return (
+        units = (
+            FunctionTaskUnit(
                 TaskDescriptor(
                     task_id="island.farm:replant",
                     display_name="农田补种",
@@ -615,22 +651,18 @@ async def test_active_drain_hot_reload_via_real_engine_and_scheduler(tmp_path: P
                     default_tier=PriorityTier.P2,
                     default_order=10,
                     supplies_categories=("crop",),
+                    leaves_clean_hud=False,
+                    watched_config_paths=(("island", "farm"),),
                 ),
-            )
-
-        def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
-            if not ctx.desired_config.get("island", {}).get("farm", {}).get("enabled"):
-                return TaskEligibility.disabled()
-            return TaskEligibility.runnable()
-
-        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-            return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
+                eligibility_fn=_eval_farm,
+                execute_fn=lambda _ctx: TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE),
+            ),
+        )
 
     class _TrialMod(BaseGameplayModule):
         descriptor = ModuleDescriptor(module_id="battle.trial", target_card="试炼副本")
-
-        def task_descriptors(self) -> tuple[TaskDescriptor, ...]:
-            return (
+        units = (
+            FunctionTaskUnit(
                 TaskDescriptor(
                     task_id="battle.trial:sweep",
                     display_name="试炼副本扫荡",
@@ -638,22 +670,18 @@ async def test_active_drain_hot_reload_via_real_engine_and_scheduler(tmp_path: P
                     default_tier=PriorityTier.P3,
                     default_order=10,
                     finish_scope=FinishScope.DAILY,
+                    leaves_clean_hud=False,
+                    watched_config_paths=(("battle", "trial"),),
                 ),
-            )
-
-        def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
-            if not ctx.desired_config.get("battle", {}).get("trial", {}).get("enabled"):
-                return TaskEligibility.disabled()
-            return TaskEligibility.runnable()
-
-        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-            return TaskExecutionOutcome.completed(finish_scope=FinishScope.DAILY)
+                eligibility_fn=_eval_trial,
+                execute_fn=lambda _ctx: TaskExecutionOutcome.completed(finish_scope=FinishScope.DAILY),
+            ),
+        )
 
     class _SalvageMod(BaseGameplayModule):
         descriptor = ModuleDescriptor(module_id="island.gather.salvage", target_card="资源")
-
-        def task_descriptors(self) -> tuple[TaskDescriptor, ...]:
-            return (
+        units = (
+            FunctionTaskUnit(
                 TaskDescriptor(
                     task_id="island.gather.salvage:collect",
                     display_name="拾荒主动补采",
@@ -664,23 +692,13 @@ async def test_active_drain_hot_reload_via_real_engine_and_scheduler(tmp_path: P
                     gather_method="拾荒",
                     preemptible=True,
                     min_dwell_s=15.0,
+                    leaves_clean_hud=False,
+                    watched_config_paths=(("gather", "salvage"),),
                 ),
-            )
-
-        def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
-            if not ctx.desired_config.get("gather", {}).get("salvage"):
-                return TaskEligibility.disabled()
-            return TaskEligibility.runnable()
-
-        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-            nonlocal gather_saw_preempt
-            ctx.mark_dwell_started()
-            gather_started.set()
-            await preempt_gate.wait()
-            if ctx.should_preempt():
-                gather_saw_preempt = True
-                return TaskExecutionOutcome.preempted()
-            return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
+                eligibility_fn=_eval_salvage,
+                execute_fn=_exec_salvage,
+            ),
+        )
 
     reg = ModuleRegistry([_CargoMod(), _GuildMod(), _FactoryMod(), _FarmMod(), _TrialMod(), _SalvageMod()])
     now_ms = [1_760_000_000_000]

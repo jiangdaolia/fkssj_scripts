@@ -1,541 +1,57 @@
-"""扁平调度任务标准目录、单任务暂停/解除降级目标解析与冷启动/静态调度快照构建（ADR-0012）。"""
+"""单任务暂停/解除降级目标解析与纯只读静态调度快照构建（ADR-0012 / ADR-0014）。
+
+彻底清零按具体玩法模块名/任务名硬编码的开关表、资格表与静态目录副本：
+所有停机态静态调度快照、模拟引擎与接口兜底均直接复用 `ModuleRegistry` 中各自治任务单元的
+纯只读 `evaluate_eligibility(EligibilityView)` 方法，与运行期调度器共享唯一真值源。
+"""
 
 from __future__ import annotations
 
 from typing import Any, Iterable, Mapping
 
-from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import (
-    BaseGameplayModule,
     EligibilityView,
     FinishScope,
-    ModuleDescriptor,
     PriorityTier,
+    SuspendedReason,
     TaskDescriptor,
-    TaskEligibility,
     TaskRole,
     TaskState,
     WaitingReason,
-    SuspendedReason,
 )
-from backend.engine.core.registry import ModuleRegistry
+from backend.engine.core.registry import ModuleRegistry, build_default_module_registry
 from backend.engine.core.scheduler import resolve_configured_task_priorities
 from backend.engine.mock_engine import format_shanghai_day
 from backend.engine.scheduling_projector import (
-    DEFAULT_GUILD_ORDER_DAILY_LIMIT,
     SchedulingProjection,
-    is_demand_source_switch_enabled,
+    project_scheduling_config,
 )
 
-DEFAULT_RESIDENT_DAILY_LIMIT = 40
-_TRIAL_KEYS: tuple[str, ...] = ("heroExp", "forge", "petExp")
+_DEFAULT_TASK_REGISTRY: ModuleRegistry | None = None
 
 
 def _safe_dict(val: Any) -> Mapping[str, Any]:
     return val if isinstance(val, Mapping) else {}
 
 
-def is_canonical_task_enabled(task_id: str, desired_config: Mapping[str, Any] | None) -> bool:
-    """按期望配置判断标准 13 模块拆解出的单个调度任务是否开启（已关闭玩法绝不进入活跃队列）。"""
-    cfg = _safe_dict(desired_config)
-    island = _safe_dict(cfg.get("island"))
-    gather = _safe_dict(cfg.get("gather"))
-    welfare = _safe_dict(cfg.get("welfare"))
-    battle = _safe_dict(cfg.get("battle"))
-
-    if task_id == "island.basic:calibration":
-        return True
-    if task_id == "island.building:collector":
-        return True
-    if task_id == "island.farm:harvest":
-        farm = _safe_dict(island.get("farm"))
-        return bool(farm.get("enabled", False)) and bool(farm.get("harvest", True))
-    if task_id == "island.factory:collect":
-        factory = _safe_dict(island.get("factory"))
-        return bool(factory.get("enabled", False)) and bool(factory.get("gain", True))
-
-    if task_id.startswith("island.cargo:"):
-        return is_demand_source_switch_enabled("trade", cfg)
-    if task_id == "guild.order:recruit":
-        return is_demand_source_switch_enabled("guild", cfg)
-    if task_id == "island.resident:deliver":
-        return is_demand_source_switch_enabled("resident", cfg)
-    if task_id == "island.farm:replant":
-        farm = _safe_dict(island.get("farm"))
-        return bool(farm.get("enabled", False)) and bool(farm.get("plantingEnabled", False))
-    if task_id == "island.factory:produce":
-        factory = _safe_dict(island.get("factory"))
-        return bool(factory.get("enabled", False)) and bool(factory.get("produce", True))
-    if task_id == "battle.trial:sweep":
-        trial = _safe_dict(battle.get("trial"))
-        return bool(trial.get("enabled", False))
-    if task_id == "welfare.daily:evening_tasks":
-        return any(
-            bool(welfare.get(k, False))
-            for k in ("dailyTask", "dailyActivity", "weeklyActivity", "mainTask")
-        )
-    if task_id == "welfare.daily:idle_chest":
-        stage = _safe_dict(battle.get("stage"))
-        afk = _safe_dict(stage.get("afk"))
-        return bool(afk.get("enabled", False)) or bool(welfare.get("otherRewards", False))
-    if task_id == "island.building:facility_bubbles":
-        building = _safe_dict(island.get("building"))
-        return bool(building.get("enabled", False)) and bool(building.get("collect", True))
-    if task_id == "welfare.daily:redeem_codes":
-        return bool(welfare.get("redeemCode", True))
-    if task_id == "island.floater:scan":
-        return bool(gather.get("floater", False))
-    if task_id == "island.gather.salvage:collect":
-        return bool(gather.get("salvage", False))
-    if task_id == "island.gather.fishing:collect":
-        return bool(gather.get("fishing", False))
-    if task_id == "island.gather.diving:collect":
-        return bool(gather.get("diving", False))
-    return True
-
-
-def evaluate_canonical_task_eligibility(
-    task_id: str,
-    *,
-    desired_config: Mapping[str, Any] | None,
-    projection: SchedulingProjection | None,
-    daily_ledger: Mapping[str, Any] | None,
-    runtime_state: Mapping[str, Any] | None,
-    now_ms: int,
-) -> TaskEligibility:
-    """结合期望配置开关、SQLite 每日台账（未跨日 finished(daily)）与持久化长冷却（waiting_schedule）评估资格。"""
-    if not is_canonical_task_enabled(task_id, desired_config):
-        return TaskEligibility.disabled("期望配置开关未开启")
-
-    daily = _safe_dict(daily_ledger)
-    rt = _safe_dict(runtime_state)
-    today_key = format_shanghai_day(int(now_ms))
-    ledger_day = str(daily.get("dayKey") or "")
-    same_day = (not ledger_day) or (ledger_day == today_key)
-
-    if same_day:
-        if task_id == "island.basic:calibration" and bool(
-            daily.get("fixedReductionCalibrated", False)
-        ):
-            return TaskEligibility.finished_daily("今日已完成减时校准")
-        if task_id == "welfare.daily:evening_tasks" and bool(
-            daily.get("eveningTasksClaimed", False)
-        ):
-            return TaskEligibility.finished_daily("今日晚间任务已领取")
-        if task_id == "battle.trial:sweep":
-            trials = _safe_dict(daily.get("trialsExhausted"))
-            if all(bool(trials.get(k, False)) for k in _TRIAL_KEYS):
-                return TaskEligibility.finished_daily("今日试炼免费扫荡已耗尽")
-        if task_id == "guild.order:recruit":
-            completed = int(daily.get("guildOrdersCompleted", 0) or 0)
-            limit = (
-                int(projection.guild_recruitment.effective_daily_limit)
-                if projection is not None
-                else DEFAULT_GUILD_ORDER_DAILY_LIMIT
-            )
-            if limit > 0 and completed >= limit:
-                return TaskEligibility.finished_daily("今日联盟募兵已达上限")
-        if task_id == "island.resident:deliver":
-            completed = int(daily.get("residentOrdersCompleted", 0) or 0)
-            if completed >= DEFAULT_RESIDENT_DAILY_LIMIT:
-                return TaskEligibility.finished_daily("今日居民订单已满 40 单")
-
-    cooldown_ts: int | None = None
-    cooldown_reason = ""
-    if task_id == "welfare.daily:idle_chest":
-        raw_due = rt.get("idleChestNextDueAt")
-        if raw_due is not None:
-            cooldown_ts = int(raw_due)
-            cooldown_reason = "挂机宝箱冷却中"
-    elif task_id == "island.building:facility_bubbles":
-        raw_due = rt.get("trainingBubbleNextDueAt")
-        if raw_due is not None:
-            cooldown_ts = int(raw_due)
-            cooldown_reason = "基地经验气泡冷却中"
-    elif task_id == "island.floater:scan":
-        raw_due = rt.get("floaterNextDueAt")
-        if raw_due is not None:
-            cooldown_ts = int(raw_due)
-            cooldown_reason = "外海漂浮物冷却中"
-
-    if cooldown_ts is None:
-        raw_cds = _safe_dict(rt.get("cooldowns"))
-        direct_cd = raw_cds.get(task_id)
-        if direct_cd is not None:
-            cooldown_ts = int(direct_cd)
-            cooldown_reason = "定时冷却等待中"
-
-    if cooldown_ts is not None and cooldown_ts > int(now_ms):
-        return TaskEligibility.waiting_schedule(
-            cooldown_ts,
-            reason=cooldown_reason,
-            persistent=True,
-        )
-
-    return TaskEligibility.runnable()
-
-
-class _CanonicalCatalogModule(BaseGameplayModule):
-    """标准 13 模块任务目录占位模块（供尚未迁移 task_descriptors 的过渡期与 MockEngine 复用）。"""
-
-    def __init__(
-        self,
-        *,
-        module_id: str,
-        target_card: str,
-        tasks: tuple[TaskDescriptor, ...],
-        demand_source: str | None = None,
-        establishes_reservation: bool = True,
-    ) -> None:
-        self.descriptor = ModuleDescriptor(
-            module_id=module_id,
-            target_card=target_card,
-            demand_source=demand_source,
-            establishes_reservation=establishes_reservation,
-        )
-        self.tasks = tasks
-
-    def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
-        return evaluate_canonical_task_eligibility(
-            task_id,
-            desired_config=ctx.desired_config,
-            projection=ctx.projection,
-            daily_ledger=ctx.daily_ledger,
-            runtime_state=ctx.runtime_state,
-            now_ms=ctx.now_ms(),
-        )
-
-
-def build_canonical_task_registry() -> ModuleRegistry:
-    """构建 Spec #75 规定的标准 4 项 bootstrap + 16 项常态可排档任务目录注册表。"""
-    modules: tuple[BaseGameplayModule, ...] = (
-        _CanonicalCatalogModule(
-            module_id="island.basic",
-            target_card="登录与连接",
-            tasks=(
-                TaskDescriptor(
-                    task_id="island.basic:calibration",
-                    display_name="每日减时校准",
-                    role=TaskRole.BOOTSTRAP,
-                    default_order=10,
-                    finish_scope=FinishScope.DAILY,
-                ),
-            ),
-        ),
-        _CanonicalCatalogModule(
-            module_id="island.building",
-            target_card="建筑",
-            tasks=(
-                TaskDescriptor(
-                    task_id="island.building:collector",
-                    display_name="资源收集器",
-                    role=TaskRole.BOOTSTRAP,
-                    default_order=20,
-                    finish_scope=FinishScope.CYCLE,
-                ),
-                TaskDescriptor(
-                    task_id="island.building:facility_bubbles",
-                    display_name="基地经验气泡",
-                    role=TaskRole.STANDALONE,
-                    default_tier=PriorityTier.P3,
-                    default_order=90,
-                    finish_scope=FinishScope.CYCLE,
-                ),
-            ),
-        ),
-        _CanonicalCatalogModule(
-            module_id="island.farm",
-            target_card="农田",
-            tasks=(
-                TaskDescriptor(
-                    task_id="island.farm:harvest",
-                    display_name="农田收割",
-                    role=TaskRole.BOOTSTRAP,
-                    default_order=30,
-                    finish_scope=FinishScope.CYCLE,
-                ),
-                TaskDescriptor(
-                    task_id="island.farm:replant",
-                    display_name="农田补种",
-                    role=TaskRole.PRODUCER,
-                    default_tier=PriorityTier.P2,
-                    default_order=40,
-                    requires_fresh_ledger=True,
-                    supplies_categories=("crop",),
-                    finish_scope=FinishScope.CYCLE,
-                ),
-            ),
-        ),
-        _CanonicalCatalogModule(
-            module_id="island.factory",
-            target_card="工厂",
-            tasks=(
-                TaskDescriptor(
-                    task_id="island.factory:collect",
-                    display_name="工厂收货",
-                    role=TaskRole.BOOTSTRAP,
-                    default_order=40,
-                    finish_scope=FinishScope.CYCLE,
-                ),
-                TaskDescriptor(
-                    task_id="island.factory:produce",
-                    display_name="工厂排产",
-                    role=TaskRole.PRODUCER,
-                    default_tier=PriorityTier.P2,
-                    default_order=50,
-                    requires_fresh_ledger=True,
-                    supplies_categories=("crafted",),
-                    finish_scope=FinishScope.CYCLE,
-                ),
-            ),
-        ),
-        _CanonicalCatalogModule(
-            module_id="island.cargo",
-            target_card="贸易港口",
-            demand_source="trade",
-            establishes_reservation=True,
-            tasks=(
-                TaskDescriptor(
-                    task_id="island.cargo:berth_1",
-                    display_name="贸易订单 · 1号泊位",
-                    role=TaskRole.CONSUMER,
-                    default_tier=PriorityTier.P1,
-                    default_order=10,
-                    priority_group="island.cargo",
-                    group_display_name="贸易订单",
-                    finish_scope=FinishScope.CYCLE,
-                    requires_fresh_ledger=True,
-                    demand_source="trade",
-                    establishes_reservation=True,
-                ),
-                TaskDescriptor(
-                    task_id="island.cargo:berth_2",
-                    display_name="贸易订单 · 2号泊位",
-                    role=TaskRole.CONSUMER,
-                    default_tier=PriorityTier.P1,
-                    default_order=11,
-                    priority_group="island.cargo",
-                    group_display_name="贸易订单",
-                    finish_scope=FinishScope.CYCLE,
-                    requires_fresh_ledger=True,
-                    demand_source="trade",
-                    establishes_reservation=True,
-                ),
-                TaskDescriptor(
-                    task_id="island.cargo:berth_3",
-                    display_name="贸易订单 · 3号泊位",
-                    role=TaskRole.CONSUMER,
-                    default_tier=PriorityTier.P1,
-                    default_order=12,
-                    priority_group="island.cargo",
-                    group_display_name="贸易订单",
-                    finish_scope=FinishScope.CYCLE,
-                    requires_fresh_ledger=True,
-                    demand_source="trade",
-                    establishes_reservation=True,
-                ),
-            ),
-        ),
-        _CanonicalCatalogModule(
-            module_id="guild.order",
-            target_card="联盟",
-            demand_source="guild",
-            establishes_reservation=True,
-            tasks=(
-                TaskDescriptor(
-                    task_id="guild.order:recruit",
-                    display_name="联盟募兵",
-                    role=TaskRole.CONSUMER,
-                    default_tier=PriorityTier.P1,
-                    default_order=20,
-                    finish_scope=FinishScope.DAILY,
-                    requires_fresh_ledger=True,
-                    demand_source="guild",
-                    establishes_reservation=True,
-                ),
-            ),
-        ),
-        _CanonicalCatalogModule(
-            module_id="island.resident",
-            target_card="居民需求",
-            demand_source="resident",
-            establishes_reservation=False,
-            tasks=(
-                TaskDescriptor(
-                    task_id="island.resident:deliver",
-                    display_name="居民订单",
-                    role=TaskRole.CONSUMER,
-                    default_tier=PriorityTier.P1,
-                    default_order=30,
-                    finish_scope=FinishScope.DAILY,
-                    requires_fresh_ledger=True,
-                    demand_source="resident",
-                    establishes_reservation=False,
-                ),
-            ),
-        ),
-        _CanonicalCatalogModule(
-            module_id="battle.trial",
-            target_card="试炼副本",
-            tasks=(
-                TaskDescriptor(
-                    task_id="battle.trial:sweep",
-                    display_name="试炼副本",
-                    role=TaskRole.STANDALONE,
-                    default_tier=PriorityTier.P3,
-                    default_order=60,
-                    finish_scope=FinishScope.DAILY,
-                ),
-            ),
-        ),
-        _CanonicalCatalogModule(
-            module_id="welfare.daily",
-            target_card="福利",
-            tasks=(
-                TaskDescriptor(
-                    task_id="welfare.daily:evening_tasks",
-                    display_name="晚间任务领奖",
-                    role=TaskRole.STANDALONE,
-                    default_tier=PriorityTier.P3,
-                    default_order=70,
-                    finish_scope=FinishScope.DAILY,
-                ),
-                TaskDescriptor(
-                    task_id="welfare.daily:idle_chest",
-                    display_name="挂机宝箱",
-                    role=TaskRole.STANDALONE,
-                    default_tier=PriorityTier.P3,
-                    default_order=80,
-                    finish_scope=FinishScope.CYCLE,
-                ),
-                TaskDescriptor(
-                    task_id="welfare.daily:redeem_codes",
-                    display_name="兑换码领奖",
-                    role=TaskRole.STANDALONE,
-                    default_tier=PriorityTier.P3,
-                    default_order=100,
-                    finish_scope=FinishScope.CYCLE,
-                ),
-            ),
-        ),
-        _CanonicalCatalogModule(
-            module_id="island.floater",
-            target_card="资源",
-            tasks=(
-                TaskDescriptor(
-                    task_id="island.floater:scan",
-                    display_name="外海漂浮物",
-                    role=TaskRole.STANDALONE,
-                    default_tier=PriorityTier.P3,
-                    default_order=110,
-                    finish_scope=FinishScope.CYCLE,
-                ),
-            ),
-        ),
-        _CanonicalCatalogModule(
-            module_id="island.gather.salvage",
-            target_card="资源",
-            tasks=(
-                TaskDescriptor(
-                    task_id="island.gather.salvage:collect",
-                    display_name="海上拾荒",
-                    role=TaskRole.GATHERER,
-                    default_tier=PriorityTier.P3,
-                    default_order=120,
-                    requires_fresh_ledger=True,
-                    supplies_categories=("gatherable",),
-                    gather_method="拾荒",
-                    preemptible=True,
-                    min_dwell_s=15.0,
-                    idle_fill_before_quiescence=True,
-                    finish_scope=FinishScope.CYCLE,
-                ),
-            ),
-        ),
-        _CanonicalCatalogModule(
-            module_id="island.gather.fishing",
-            target_card="资源",
-            tasks=(
-                TaskDescriptor(
-                    task_id="island.gather.fishing:collect",
-                    display_name="海上钓鱼",
-                    role=TaskRole.GATHERER,
-                    default_tier=PriorityTier.P3,
-                    default_order=130,
-                    requires_fresh_ledger=True,
-                    supplies_categories=("gatherable",),
-                    gather_method="钓鱼",
-                    preemptible=True,
-                    min_dwell_s=15.0,
-                    idle_fill_before_quiescence=True,
-                    finish_scope=FinishScope.CYCLE,
-                ),
-            ),
-        ),
-        _CanonicalCatalogModule(
-            module_id="island.gather.diving",
-            target_card="资源",
-            tasks=(
-                TaskDescriptor(
-                    task_id="island.gather.diving:collect",
-                    display_name="深海潜水",
-                    role=TaskRole.GATHERER,
-                    default_tier=PriorityTier.P3,
-                    default_order=140,
-                    requires_fresh_ledger=True,
-                    supplies_categories=("gatherable",),
-                    gather_method="潜水",
-                    preemptible=True,
-                    min_dwell_s=15.0,
-                    idle_fill_before_quiescence=True,
-                    finish_scope=FinishScope.CYCLE,
-                ),
-            ),
-        ),
-    )
-    return ModuleRegistry(modules)
-
-
-CANONICAL_TASK_REGISTRY: ModuleRegistry = build_canonical_task_registry()
+def _get_default_task_registry() -> ModuleRegistry:
+    global _DEFAULT_TASK_REGISTRY
+    if _DEFAULT_TASK_REGISTRY is None:
+        _DEFAULT_TASK_REGISTRY = build_default_module_registry()
+    return _DEFAULT_TASK_REGISTRY
 
 
 def resolve_effective_task_registry(registry: ModuleRegistry | None) -> ModuleRegistry:
-    """当主注册表所有已注册内置模块均已声明 TaskDescriptor 时直接使用主注册表；
-    过渡期对尚未迁移 task_descriptors 的内置模块自动以标准任务目录补齐，避免漏项。"""
-    if registry is None:
-        return CANONICAL_TASK_REGISTRY
-
-    all_tasks = registry.all_tasks()
-    if not all_tasks:
-        return CANONICAL_TASK_REGISTRY
-
-    # 检查是否存在已注册但尚未迁移 task_descriptors 的内置标准模块（如 #77 与 #78 分批合入的过渡态）
-    missing_canonical_mods = [
-        mod.descriptor.module_id
-        for mod in registry.modules
-        if not registry.tasks_for_module(mod.descriptor.module_id)
-        and CANONICAL_TASK_REGISTRY.get(mod.descriptor.module_id) is not None
-    ]
-    if not missing_canonical_mods:
+    """返回调用方显式注册表；未传入时直接复用默认已注册自治模块注册表（零静态副本）。"""
+    if registry is not None:
         return registry
-
-    merged_modules = []
-    missing_set = set(missing_canonical_mods)
-    for mod in registry.modules:
-        mod_id = mod.descriptor.module_id
-        if mod_id in missing_set:
-            fallback_mod = CANONICAL_TASK_REGISTRY.get(mod_id)
-            if fallback_mod is not None:
-                merged_modules.append(fallback_mod)
-                continue
-        merged_modules.append(mod)
-    return ModuleRegistry(merged_modules)
+    return _get_default_task_registry()
 
 
 def resolve_pause_target(
     registry: ModuleRegistry | None, target_id: str
 ) -> tuple[str, tuple[TaskDescriptor, ...]]:
-    """解析单任务暂停/恢复目标（贸易按 island.cargo 折叠分组联动；严禁暂停 bootstrap 任务）。"""
+    """解析单任务暂停/恢复目标（同优先级折叠分组联动；严禁暂停 bootstrap 任务）。"""
     clean_target = str(target_id or "").strip()
     if not clean_target:
         raise ValueError("target_id 不能为空")
@@ -571,7 +87,7 @@ def resolve_pause_target(
 def resolve_clear_degradation_target(
     registry: ModuleRegistry | None, task_id: str
 ) -> tuple[str, tuple[TaskDescriptor, ...]]:
-    """解析解除任务降级目标（支持精确子任务、单个贸易泊位、整组一键解除及 bootstrap 任务）。"""
+    """解析解除任务降级目标（支持精确子任务、分组一键解除及 bootstrap 任务）。"""
     clean_target = str(task_id or "").strip()
     if not clean_target:
         raise ValueError("task_id 不能为空")
@@ -601,7 +117,6 @@ def apply_paused_target_mutation(
 
     next_set = {str(x).strip() for x in current_paused if str(x).strip()}
     if paused:
-        # 折叠分组统一以 canonical_key 落盘，移除成员散键保持简洁幂等
         for tid in affected_set:
             if tid != canonical_key:
                 next_set.discard(tid)
@@ -623,20 +138,66 @@ def build_static_scheduler_snapshot(
     queue_state: str = "idle",
     registry: ModuleRegistry | None = None,
     projection: SchedulingProjection | None = None,
+    pending_redeem_codes: Iterable[Mapping[str, Any]] = (),
     next_wake_at_ms: int | None = None,
     next_wake_kind: str | None = None,
     running_task_id: str | None = None,
     degraded_reasons: Mapping[str, str] | None = None,
     ledger_freshness: str = "stale",
 ) -> dict[str, Any]:
-    """纯只读同步构造 `evt-state.scheduler` 载荷（供停机态预设、MockEngine 与历史无快照兜底使用）。"""
+    """纯只读同步构造 `evt-state.scheduler` 载荷（直接复用已注册自治任务的 `evaluate_eligibility`）。"""
     eff_reg = resolve_effective_task_registry(registry)
+    cfg_dict = dict(_safe_dict(desired_config))
+    resolved_projection = (
+        projection
+        if projection is not None
+        else project_scheduling_config(cfg_dict, module_registry=eff_reg)
+    )
     cfg_priorities = resolve_configured_task_priorities(
         eff_reg,
-        desired_config,
-        projection,
+        cfg_dict,
+        resolved_projection,
     )
-    rt = _safe_dict(runtime_state)
+    daily = dict(_safe_dict(daily_ledger))
+    rt = dict(_safe_dict(runtime_state))
+    ts = int(now_ms)
+    day_key = format_shanghai_day(ts)
+
+    mod_states_raw = daily.get("moduleStates")
+    mod_states = (
+        {
+            str(k): dict(v)
+            for k, v in mod_states_raw.items()
+            if isinstance(v, Mapping)
+        }
+        if isinstance(mod_states_raw, Mapping)
+        else {}
+    )
+    mod_cds_raw = rt.get("moduleCooldowns")
+    mod_cds = (
+        {
+            str(k): {str(ck): int(cv) for ck, cv in v.items() if cv is not None}
+            for k, v in mod_cds_raw.items()
+            if isinstance(v, Mapping)
+        }
+        if isinstance(mod_cds_raw, Mapping)
+        else {}
+    )
+    elig_view = EligibilityView(
+        account_id=0,
+        day_key=day_key,
+        now_ms=ts,
+        desired_config=cfg_dict,
+        projection=resolved_projection,
+        daily_ledger=daily,
+        runtime_state=rt,
+        pending_redeem_codes=tuple(
+            dict(c) for c in (pending_redeem_codes or ()) if isinstance(c, Mapping)
+        ),
+        module_daily_states=mod_states,
+        module_cooldowns=mod_cds,
+    )
+
     paused_set = {
         str(x).strip()
         for x in (rt.get("pausedTasks") or [])
@@ -648,29 +209,9 @@ def build_static_scheduler_snapshot(
     bootstrap_entries: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
     running_display_name: str | None = None
 
-    elig_view = EligibilityView(
-        account_id=0,
-        day_key=format_shanghai_day(int(now_ms)),
-        now_ms=int(now_ms),
-        desired_config=desired_config or {},
-        projection=projection,
-        daily_ledger=daily_ledger or {},
-        runtime_state=runtime_state or {},
-    )
-
-    for reg_idx, tdesc in enumerate(eff_reg.all_tasks()):
-        unit = eff_reg.get_task_unit(tdesc.task_id)
-        if unit is not None and not getattr(unit, "is_legacy_adapter", False):
-            elig = unit.evaluate_eligibility(elig_view)
-        else:
-            elig = evaluate_canonical_task_eligibility(
-                tdesc.task_id,
-                desired_config=desired_config,
-                projection=projection,
-                daily_ledger=daily_ledger,
-                runtime_state=runtime_state,
-                now_ms=now_ms,
-            )
+    for reg_idx, unit in enumerate(eff_reg.all_task_units()):
+        tdesc = unit.descriptor
+        elig = unit.evaluate_eligibility(elig_view)
         if elig.status.value == "disabled":
             continue
 
@@ -684,7 +225,7 @@ def build_static_scheduler_snapshot(
 
         wake_at_ms = (
             elig.wake_at_ms
-            if (elig.wake_at_ms is not None and elig.wake_at_ms > now_ms)
+            if (elig.wake_at_ms is not None and elig.wake_at_ms > ts)
             else None
         )
         wait_summary = ""
@@ -710,6 +251,7 @@ def build_static_scheduler_snapshot(
         elif elig.status.value == "finished_cycle":
             state = TaskState.FINISHED.value
             reason = FinishScope.CYCLE.value
+            wait_summary = elig.reason
         else:
             state = TaskState.READY.value
             reason = ""
@@ -765,13 +307,8 @@ def build_static_scheduler_snapshot(
 
 
 __all__ = [
-    "CANONICAL_TASK_REGISTRY",
-    "DEFAULT_RESIDENT_DAILY_LIMIT",
     "apply_paused_target_mutation",
-    "build_canonical_task_registry",
     "build_static_scheduler_snapshot",
-    "evaluate_canonical_task_eligibility",
-    "is_canonical_task_enabled",
     "resolve_clear_degradation_target",
     "resolve_effective_task_registry",
     "resolve_pause_target",

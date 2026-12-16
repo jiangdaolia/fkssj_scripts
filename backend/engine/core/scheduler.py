@@ -30,7 +30,7 @@ from backend.engine.core.contracts import (
     TaskState,
     WaitingReason,
 )
-from backend.engine.core.executor import TaskPipelineExecutor
+from backend.engine.core.executor import TaskPipelineConfig, TaskPipelineExecutor
 from backend.engine.core.fact_store import (
     FACT_HUD_BASIC_MATERIALS,
     FACT_HUD_TOP_BAR,
@@ -48,35 +48,7 @@ PREEMPT_WITHDRAWAL_TIMEOUT_MS = 15_000
 
 _TIER_KEYS: tuple[str, ...] = ("P0", "P1", "P2", "P3")
 
-_CONFIG_BRANCH_TO_TASK_TARGETS: tuple[tuple[tuple[str, ...], str], ...] = (
-    (("island", "cargo"), "island.cargo"),
-    (("island", "trade"), "island.cargo"),
-    (("island", "resident"), "island.resident"),
-    (("island", "farm"), "island.farm"),
-    (("island", "factory"), "island.factory"),
-    (("island", "building"), "island.building"),
-    (("island", "floater"), "island.floater"),
-    (("gather", "floater"), "island.floater"),
-    (("gather", "floaterCollectWhenFull"), "island.floater"),
-    (("battle", "trial"), "battle.trial"),
-    (("welfare",), "welfare.daily"),
-    (("gather", "salvage"), "island.gather.salvage"),
-    (("gather", "fishing"), "island.gather.fishing"),
-    (("gather", "diving"), "island.gather.diving"),
-)
-
-
 _MISSING = object()
-
-
-def _get_nested(cfg: Mapping[str, Any] | None, path: tuple[str, ...]) -> Any:
-    cur: Any = cfg
-    for part in path:
-        if isinstance(cur, Mapping) and part in cur:
-            cur = cur[part]
-        else:
-            return None
-    return cur
 
 
 def _get_nested_strict(cfg: Mapping[str, Any] | None, path: tuple[str, ...]) -> Any:
@@ -95,35 +67,23 @@ def detect_changed_task_targets(
     *,
     registry: ModuleRegistry | None = None,
 ) -> set[str]:
-    """比较新旧期望配置，返回参数发生实质变动的模块/任务目标集合（优先按任务自声明 `watched_config_paths` diff，过渡期与旧表取并集）。"""
+    """比较新旧期望配置，严格按已注册任务自声明的 `watched_config_paths` 自动 diff 返回受影响的 task_id 集合。"""
     if not isinstance(prev_config, Mapping) or not isinstance(next_config, Mapping):
         return set()
+    if registry is None:
+        from backend.engine.core.registry import build_default_module_registry
+
+        eff_reg = build_default_module_registry()
+    else:
+        eff_reg = registry
     changed: set[str] = set()
-
-    if registry is not None:
-        for tdesc in registry.all_tasks():
-            if not tdesc.watched_config_paths:
-                continue
-            for path in tdesc.watched_config_paths:
-                if _get_nested_strict(prev_config, path) != _get_nested_strict(next_config, path):
-                    changed.add(tdesc.task_id)
-                    break
-
-    for path, target in _CONFIG_BRANCH_TO_TASK_TARGETS:
-        if _get_nested(prev_config, path) != _get_nested(next_config, path):
-            changed.add(target)
-
-    # 联盟募兵相关字段位于 guild.* 下，单独精准比对避免无关联盟设置误重激活
-    prev_guild = prev_config.get("guild") if isinstance(prev_config.get("guild"), Mapping) else {}
-    next_guild = next_config.get("guild") if isinstance(next_config.get("guild"), Mapping) else {}
-    guild_order_keys = {
-        k
-        for k in (set(prev_guild.keys()) | set(next_guild.keys()))
-        if k == "enabled" or str(k).startswith("order")
-    }
-    if any(prev_guild.get(k) != next_guild.get(k) for k in guild_order_keys):
-        changed.add("guild.order")
-
+    for tdesc in eff_reg.all_tasks():
+        if not tdesc.watched_config_paths:
+            continue
+        for path in tdesc.watched_config_paths:
+            if _get_nested_strict(prev_config, path) != _get_nested_strict(next_config, path):
+                changed.add(tdesc.task_id)
+                break
     return changed
 
 
@@ -328,7 +288,6 @@ class TaskScheduler:
         executor: TaskPipelineExecutor | None = None,
         clock_fn: Callable[[], int] | None = None,
         preempt_timeout_ms: int = PREEMPT_WITHDRAWAL_TIMEOUT_MS,
-        base_observation_fn: Callable[[CycleContext], Any] | None = None,
         observe_hud_on_ledger_fresh: bool = False,
     ) -> None:
         self._registry = registry
@@ -339,11 +298,14 @@ class TaskScheduler:
             else FactStore.with_builtin_providers(clock_fn=clock_fn)
         )
         self._executor: TaskPipelineExecutor = (
-            executor if executor is not None else TaskPipelineExecutor()
+            executor
+            if executor is not None
+            else TaskPipelineExecutor(
+                config=TaskPipelineConfig(record_degradation_on_safety=False)
+            )
         )
         self._clock_fn = clock_fn
         self._preempt_timeout_ms = max(1, int(preempt_timeout_ms))
-        self._base_observation_fn = base_observation_fn
         self._observe_hud_on_ledger_fresh = bool(observe_hud_on_ledger_fresh)
 
         self._slots: dict[str, _TaskSlot] = {}
@@ -767,18 +729,14 @@ class TaskScheduler:
         tdesc: TaskDescriptor,
         ctx: CycleContext,
     ) -> TaskEligibility:
+        _ = module
         unit = self._registry.get_task_unit(tdesc.task_id)
-        if unit is not None and not getattr(unit, "is_legacy_adapter", False):
-            raw_u = unit.evaluate_eligibility(EligibilityView.from_context(ctx))
-            res_u = await raw_u if inspect.isawaitable(raw_u) else raw_u
-            if isinstance(res_u, TaskEligibility):
-                return res_u
-        eval_fn = getattr(module, "evaluate_task_eligibility", None)
-        if callable(eval_fn):
-            raw = eval_fn(tdesc.task_id, ctx)
-            res = await raw if inspect.isawaitable(raw) else raw
-            if isinstance(res, TaskEligibility):
-                return res
+        if unit is None:
+            return TaskEligibility.disabled("unregistered_task_unit")
+        raw_u = unit.evaluate_eligibility(EligibilityView.from_context(ctx))
+        res_u = await raw_u if inspect.isawaitable(raw_u) else raw_u
+        if isinstance(res_u, TaskEligibility):
+            return res_u
         return TaskEligibility.runnable()
 
     async def hydrate(
@@ -1055,6 +1013,11 @@ class TaskScheduler:
 
         self._activate_due_schedules(ts)
         self._sync_fact_dependencies(ts)
+        if ctx is not None:
+            for mod in self._registry.modules:
+                hook = getattr(mod, "on_guard_recovered", None)
+                if callable(hook):
+                    hook(ctx, clear_ephemeral_schedules=False)
 
     def on_guard_recovered(
         self,
@@ -1100,6 +1063,11 @@ class TaskScheduler:
 
         self._activate_due_schedules(ts)
         self._sync_fact_dependencies(ts)
+        if ctx is not None:
+            for mod in self._registry.modules:
+                hook = getattr(mod, "on_guard_recovered", None)
+                if callable(hook):
+                    hook(ctx, clear_ephemeral_schedules=clear_ephemeral_schedules)
 
     def reactivate_cycle_task(self, task_id: str, *, now_ms: int | None = None) -> bool:
         ts = self._now_ms() if now_ms is None else int(now_ms)
@@ -1438,11 +1406,7 @@ class TaskScheduler:
         if ctx.fact_store is None:
             ctx.fact_store = self._fact_store
 
-        if not ctx.material_statuses_sampled and self._base_observation_fn is not None:
-            maybe_obs = self._base_observation_fn(ctx)
-            if inspect.isawaitable(maybe_obs):
-                await maybe_obs
-        elif not self._fact_store.is_fresh(FACT_HUD_BASIC_MATERIALS, now_ms=ts, day_key=ctx.day_key):
+        if not self._fact_store.is_fresh(FACT_HUD_BASIC_MATERIALS, now_ms=ts, day_key=ctx.day_key):
             needs_hud_materials = self._observe_hud_on_ledger_fresh or any(
                 any(r.fact_key == FACT_HUD_BASIC_MATERIALS for r in s.descriptor.requires_facts)
                 for s in candidates
@@ -1451,42 +1415,14 @@ class TaskScheduler:
                 await self._fact_store.ensure_fact(FACT_HUD_BASIC_MATERIALS, ctx)
 
         reactivated: list[str] = []
-        terminal_stop_reasons = {"oxygen_depleted", "max_dwell_reached", "no_progress"}
         for slot in candidates:
             tdesc = slot.descriptor
             unit = self._registry.get_task_unit(tdesc.task_id)
-            is_migrated_unit = (
-                unit is not None and not getattr(unit, "is_legacy_adapter", False)
-            )
-            if is_migrated_unit:
-                assert unit is not None
-                task_ctx = ctx.to_task_context(module_id=tdesc.task_id.split(":", 1)[0])
-                if not bool(unit.has_idle_work(task_ctx)):
-                    continue
-                if self.reactivate_cycle_task(tdesc.task_id, now_ms=ts):
-                    rechecked_task_ids.add(tdesc.task_id)
-                    reactivated.append(tdesc.task_id)
+            if unit is None:
                 continue
-
-            mod = self._registry.module_for_task(tdesc.task_id)
-            if mod is None:
+            task_ctx = ctx.to_task_context(module_id=tdesc.task_id.split(":", 1)[0])
+            if not bool(unit.has_idle_work(task_ctx)):
                 continue
-            raw_out = ctx.get_module_output(mod.descriptor.module_id)
-            stop_reason = str(getattr(raw_out, "stop_reason", "") or "")
-            if stop_reason in terminal_stop_reasons:
-                continue
-            entered = bool(getattr(raw_out, "entered", False))
-            gained_map = getattr(raw_out, "gained", None)
-            if entered and isinstance(gained_map, Mapping) and not any(
-                int(v) > 0 for v in gained_map.values()
-            ):
-                # 本波已进场尝试但 0 入库（no_progress），停止重复兜底避免空转
-                continue
-
-            are_full_fn = getattr(mod, "_are_managed_materials_full", None)
-            if callable(are_full_fn) and bool(are_full_fn(ctx)):
-                continue
-
             if self.reactivate_cycle_task(tdesc.task_id, now_ms=ts):
                 rechecked_task_ids.add(tdesc.task_id)
                 reactivated.append(tdesc.task_id)
@@ -1535,7 +1471,7 @@ class TaskScheduler:
         assert best_tier is not None
 
         if tdesc.role is TaskRole.BOOTSTRAP:
-            if best_tier is PriorityTier.P0 and not best.descriptor.requires_fresh_ledger:
+            if best_tier is PriorityTier.P0 and self._resolve_fact_prerequisite_slot(best, ts) is None:
                 if running.preempt_requested_at_ms is None:
                     running.preempt_requested_at_ms = ts
                 return True
@@ -1832,34 +1768,7 @@ class TaskScheduler:
             return False
         if self._ready_bootstrap_slots(now_ms):
             return False
-        if self._base_observation_fn is not None:
-            maybe_obs = self._base_observation_fn(ctx)
-            if inspect.isawaitable(maybe_obs):
-                await maybe_obs
-            # 过渡期将旧基线回调的观测结果镜像同步到 FactStore（保持双通道真值一致）
-            if ctx.top_bar is not None and not self._fact_store.is_fresh(FACT_HUD_TOP_BAR, now_ms=now_ms):
-                self._fact_store.set_fact(
-                    FACT_HUD_TOP_BAR,
-                    ctx.top_bar,
-                    scope=FactScope.WAVE,
-                    producer_task_id="legacy.base_observation_fn",
-                    observed_at_ms=now_ms,
-                    day_key=ctx.day_key,
-                    epoch=ctx.epoch,
-                )
-            if ctx.material_statuses_sampled and not self._fact_store.is_fresh(
-                FACT_HUD_BASIC_MATERIALS, now_ms=now_ms
-            ):
-                self._fact_store.set_fact(
-                    FACT_HUD_BASIC_MATERIALS,
-                    dict(ctx.material_statuses),
-                    scope=FactScope.WAVE,
-                    producer_task_id="legacy.base_observation_fn",
-                    observed_at_ms=now_ms,
-                    day_key=ctx.day_key,
-                    epoch=ctx.epoch,
-                )
-        elif self._observe_hud_on_ledger_fresh:
+        if self._observe_hud_on_ledger_fresh:
             await self._fact_store.ensure_facts(
                 (FACT_HUD_TOP_BAR, FACT_HUD_BASIC_MATERIALS),
                 ctx,
@@ -1888,7 +1797,7 @@ class TaskScheduler:
             if td.requires_facts and self._resolve_fact_prerequisite_slot(slot, now_ms) is not None:
                 continue
             unit = self._registry.get_task_unit(td.task_id)
-            if unit is None or getattr(unit, "is_legacy_adapter", False):
+            if unit is None:
                 continue
             peer_slots.append(slot)
         peer_slots.sort(key=self._dispatch_sort_key)
@@ -1930,14 +1839,13 @@ class TaskScheduler:
         fact_prereq = self._resolve_fact_prerequisite_slot(top_sched, now_ms)
         if fact_prereq is not None:
             target_slot = fact_prereq
-        elif top_sched.descriptor.requires_fresh_ledger and self.ledger_freshness == LedgerFreshness.STALE.value:
-            ready_boot = self._ready_bootstrap_slots(now_ms)
-            if ready_boot:
-                target_slot = ready_boot[0]
-            else:
-                baseline_observed = await self._finalize_bootstrap_if_ready(ctx, now_ms)
-                target_slot = top_sched
         else:
+            if (
+                top_sched.descriptor.requires_facts
+                and self.ledger_freshness == LedgerFreshness.STALE.value
+                and not self._ready_bootstrap_slots(now_ms)
+            ):
+                baseline_observed = await self._finalize_bootstrap_if_ready(ctx, now_ms)
             target_slot = top_sched
 
         tdesc = target_slot.descriptor
@@ -1946,12 +1854,11 @@ class TaskScheduler:
             return None
 
         unit = self._registry.get_task_unit(tdesc.task_id)
-        is_migrated_unit = (
-            unit is not None and not getattr(unit, "is_legacy_adapter", False)
-        )
+        if unit is None:
+            return None
 
-        # 对于无端口或未迁移旧任务声明的内置前置事实，提前通过 FactStore 内置提供者零点击补齐
-        if tdesc.requires_facts and (not is_migrated_unit or ctx.ports is None):
+        # 无视觉端口时对声明了内置前置事实的任务提前通过 FactStore 内置提供者补齐
+        if tdesc.requires_facts and ctx.ports is None:
             for req in tdesc.requires_facts:
                 if (
                     not self._fact_store.is_fresh(req.fact_key, now_ms=now_ms, day_key=ctx.day_key)
@@ -1959,10 +1866,8 @@ class TaskScheduler:
                 ):
                     await self._fact_store.ensure_fact(req.fact_key, ctx)
 
-        peer_units: tuple[AutonomousTaskUnit, ...] = (
-            self._collect_ready_panel_group_peers(target_slot, now_ms)
-            if is_migrated_unit
-            else ()
+        peer_units: tuple[AutonomousTaskUnit, ...] = self._collect_ready_panel_group_peers(
+            target_slot, now_ms
         )
         peer_prior_decls: dict[str, tuple[bool, int | None]] = {}
         if self._ledger is not None:
@@ -2016,32 +1921,20 @@ class TaskScheduler:
         outcome: TaskExecutionOutcome
         pipeline_report: TaskPipelineReport | None = None
         try:
-            if is_migrated_unit:
-                assert unit is not None
-                card_name = module.descriptor.target_card or "登录与连接"
-                pipeline_report = await self._executor.run_task_unit(
-                    unit,
-                    ctx,
-                    allow_panel_batch=True,
-                    peer_units=peer_units,
-                    skip_preflight=True,
-                    module_card=card_name,
-                )
-                outcome = pipeline_report.outcome
-                ctx.executed_tasks.append(tdesc.task_id)
-                for peer_tid in outcome.peer_outcomes:
-                    ctx.executed_tasks.append(str(peer_tid).strip())
-                ctx.executed_modules.append(module.descriptor.module_id)
-            else:
-                raw_res = module.execute_task(tdesc.task_id, ctx)
-                res = await raw_res if inspect.isawaitable(raw_res) else raw_res
-                ctx.executed_tasks.append(tdesc.task_id)
-                ctx.executed_modules.append(module.descriptor.module_id)
-                outcome = (
-                    res
-                    if isinstance(res, TaskExecutionOutcome)
-                    else TaskExecutionOutcome.completed(made_progress=bool(res))
-                )
+            card_name = module.descriptor.target_card or "登录与连接"
+            pipeline_report = await self._executor.run_task_unit(
+                unit,
+                ctx,
+                allow_panel_batch=True,
+                peer_units=peer_units,
+                skip_preflight=True,
+                module_card=card_name,
+            )
+            outcome = pipeline_report.outcome
+            ctx.executed_tasks.append(tdesc.task_id)
+            for peer_tid in outcome.peer_outcomes:
+                ctx.executed_tasks.append(str(peer_tid).strip())
+            ctx.executed_modules.append(module.descriptor.module_id)
         except FATAL_PASSTHROUGH_EXCEPTIONS:
             target_slot.is_running = False
             target_slot.running_started_at_ms = None
@@ -2057,22 +1950,6 @@ class TaskScheduler:
                 exc,
                 exc_info=True,
             )
-            recover_fn = getattr(module, "recover_to_clean_hud", None)
-            if callable(recover_fn):
-                try:
-                    maybe_rec = recover_fn(tdesc.task_id, ctx)
-                    if inspect.isawaitable(maybe_rec):
-                        await maybe_rec
-                except FATAL_PASSTHROUGH_EXCEPTIONS:
-                    target_slot.is_running = False
-                    ctx.bind_task_execution_hooks(task_id=None)
-                    raise
-                except Exception:
-                    logger.warning(
-                        "recover_to_clean_hud failed after task error (task_id=%s)",
-                        tdesc.task_id,
-                        exc_info=True,
-                    )
             end_ms = self._now_ms(ctx)
             target_slot.is_running = False
             if ctx.safety is not None and hasattr(ctx.safety, "report_task_degraded"):

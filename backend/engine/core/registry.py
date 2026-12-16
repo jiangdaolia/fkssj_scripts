@@ -15,10 +15,10 @@ from backend.engine.capabilities import (
 )
 from backend.engine.core.contracts import (
     AutonomousTaskUnit,
+    BaseAutonomousTask,
     BaseGameplayModule,
     DemandSwitchResolver,
     GameplayModule,
-    LegacyModuleTaskAdapter,
     ModuleDescriptor,
     TaskDescriptor,
     TaskRole,
@@ -92,38 +92,71 @@ class ModuleRegistry:
                 )
 
         task_units_fn = getattr(module, "task_units", None)
-        raw_units = tuple(task_units_fn() if callable(task_units_fn) else ())
+        if not callable(task_units_fn):
+            raise TypeError(
+                f"模块 {mod_id!r} 必须实现 task_units() 并返回原生 AutonomousTaskUnit 自治任务单元"
+            )
+        raw_units = tuple(task_units_fn())
         task_fn = getattr(module, "task_descriptors", None)
         raw_tasks = tuple(task_fn() if callable(task_fn) else ())
 
-        if raw_units:
+        if not raw_units:
+            if raw_tasks:
+                raise TypeError(
+                    f"模块 {mod_id!r} 声明了 {len(raw_tasks)} 个 TaskDescriptor，但 task_units() 为空；"
+                    "所有已注册任务必须 100% 实现原生 AutonomousTaskUnit 自治契约"
+                )
+            if callable(getattr(module, "execute_task", None)):
+                raise TypeError(
+                    f"模块 {mod_id!r} 仅定义了旧形态 execute_task() 而未声明原生 task_units()，拒绝注册"
+                )
+            resolved_units: tuple[AutonomousTaskUnit, ...] = ()
+        else:
+            seen_unit_ids: set[str] = set()
             for unit in raw_units:
                 if not isinstance(unit, AutonomousTaskUnit):
                     raise TypeError(
                         f"模块 {mod_id!r}.task_units() 必须返回 AutonomousTaskUnit 实例，实际为 {unit!r}"
                     )
+                if getattr(unit, "is_legacy_adapter", False):
+                    raise TypeError(
+                        f"模块 {mod_id!r}.task_units() 禁止注册过渡兼容适配器: {unit!r}"
+                    )
                 if not isinstance(unit.descriptor, TaskDescriptor):
                     raise TypeError(
                         f"模块 {mod_id!r}.task_units() 中的任务单元 descriptor 必须为 TaskDescriptor 实例"
                     )
+                if isinstance(unit, BaseAutonomousTask):
+                    if type(unit).execute is BaseAutonomousTask.execute:
+                        raise TypeError(
+                            f"自治任务 {unit.descriptor.task_id!r} 未实现 execute() 契约方法"
+                        )
+                    if (
+                        unit.descriptor.leaves_clean_hud
+                        and type(unit).enter is BaseAutonomousTask.enter
+                    ):
+                        raise TypeError(
+                            f"离场自治任务 {unit.descriptor.task_id!r} 未实现 enter() 契约方法"
+                        )
+                uid = unit.descriptor.task_id
+                if uid in seen_unit_ids:
+                    raise ValueError(
+                        f"模块 {mod_id!r}.task_units() 存在重复的 task_id: {uid!r}"
+                    )
+                seen_unit_ids.add(uid)
+
             unit_descs = tuple(u.descriptor for u in raw_units)
             if raw_tasks:
                 desc_ids = [t.task_id for t in raw_tasks if isinstance(t, TaskDescriptor)]
                 unit_ids = [t.task_id for t in unit_descs]
-                if len(desc_ids) == len(raw_tasks) and set(desc_ids) != set(unit_ids):
+                if len(desc_ids) != len(raw_tasks) or len(desc_ids) != len(unit_ids) or set(desc_ids) != set(unit_ids):
                     raise ValueError(
-                        f"模块 {mod_id!r} 的 task_descriptors() 与 task_units() 任务集合不一致: "
+                        f"模块 {mod_id!r} 的 task_descriptors() 与 task_units() 任务集合必须 100% 一致: "
                         f"{desc_ids!r} vs {unit_ids!r}"
                     )
             else:
                 raw_tasks = unit_descs
             resolved_units = raw_units
-        else:
-            resolved_units = tuple(
-                LegacyModuleTaskAdapter(module, item)
-                for item in raw_tasks
-                if isinstance(item, TaskDescriptor)
-            )
 
         seen_local_task_ids: set[str] = set()
         seen_local_ds_reservation: dict[str, bool] = {}
@@ -211,9 +244,7 @@ class ModuleRegistry:
         for item in raw_tasks:
             self._task_seq += 1
             self._tasks[item.task_id] = item
-            self._task_units[item.task_id] = units_by_id.get(
-                item.task_id, LegacyModuleTaskAdapter(module, item)
-            )
+            self._task_units[item.task_id] = units_by_id[item.task_id]
             self._task_to_module_id[item.task_id] = mod_id
             self._task_order_index[item.task_id] = self._task_seq
         for pg in seen_local_panel_groups:
@@ -300,7 +331,7 @@ class ModuleRegistry:
         return self._tasks.get(str(task_id or "").strip())
 
     def all_task_units(self) -> tuple[AutonomousTaskUnit, ...]:
-        """按注册序返回全量一等自治任务单元（未迁移模块自动经 LegacyModuleTaskAdapter 包装）。"""
+        """按注册序返回全量一等自治任务单元（100% 原生实现，零兼容适配器）。"""
         return tuple(self._task_units.values())
 
     def get_task_unit(self, task_id: str) -> AutonomousTaskUnit | None:

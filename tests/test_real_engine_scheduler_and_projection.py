@@ -450,36 +450,66 @@ def test_slice1_native_10_module_projection_role_card_degradation_alert_and_even
         next_wake_at=now_ms + 300_000,
         registered_module_ids=registry.module_ids,
     )
-    ctx.top_bar = s0.top_bar
-    ctx.calibration = s0.calibration
-    ctx.farm_harvest = s1.farm
-    ctx.factories = dict(s1.factories)
-    ctx.visited_buildings = s1.visited_buildings
-    ctx.collector = s1.collector
-    ctx.stock = dict(s1.stock)
-    ctx.in_progress = dict(s1.in_progress)
-    ctx.free_slots_by_building = dict(s1.free_slots_by_building)
-    ctx.observed_instant_items = set(s1.observed_instant_items)
-    ctx.material_statuses = dict(s3.material_statuses)
-    ctx.gather_scene_runs = s3.scene_runs
-    ctx.gather_scenes_entered = s3.scenes_entered
-    ctx.gained_materials = dict(s3.gained_materials)
-    ctx.farm_replant = s4.farm
-    ctx.factory_pass2_buildings = dict(s4.buildings)
-    ctx.instant_crafted_totals = dict(s4.instant_crafted_totals)
-    ctx.long_queued_totals = dict(s4.long_queued_totals)
-    ctx.pending_unmet_gaps = dict(s4.pending_unmet_gaps)
-    ctx.backtrack_triggered = s5.triggered
-    ctx.floater_result = s6.floaters
-    ctx.facility_bubbles = s6.facility_bubbles
+    from backend.engine.core.contracts import FactScope
+    from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS, FACT_HUD_TOP_BAR, FactStore
+    from backend.engine.core.ledger import SharedResourceLedger
+
+    fact_store = FactStore()
+    fact_store.set_fact(FACT_HUD_TOP_BAR, s0.top_bar, scope=FactScope.WAVE, observed_at_ms=now_ms)
+    fact_store.set_fact("island.basic:fixed_reduction", s0.calibration, scope=FactScope.DAILY, observed_at_ms=now_ms)
+    fact_store.set_fact("island.farm:plots", s1.farm, scope=FactScope.WAVE, observed_at_ms=now_ms)
+    fact_store.set_fact(
+        "island.factory:snapshot",
+        {
+            "factories": dict(s1.factories),
+            "visited_buildings": s1.visited_buildings,
+            "observed_instant_items": frozenset(s1.observed_instant_items),
+            "free_slots_by_building": dict(s1.free_slots_by_building),
+        },
+        scope=FactScope.WAVE,
+        observed_at_ms=now_ms,
+    )
+    fact_store.set_fact(FACT_HUD_BASIC_MATERIALS, dict(s3.material_statuses), scope=FactScope.WAVE, observed_at_ms=now_ms)
+    ledger = SharedResourceLedger(registry=registry, projection=proj, desired_config=cfg)
+    ledger.set_inventory_snapshot(
+        stock=dict(s1.stock),
+        in_progress=dict(s1.in_progress),
+        free_slots_by_building=dict(s1.free_slots_by_building),
+        effective_instant_items=s1.observed_instant_items,
+    )
+    ctx.fact_store = fact_store
+    ctx.ledger = ledger
     ctx.set_module_output("island.basic", s0)
+    ctx.set_module_output("island.basic:calibration", s0.calibration)
+    ctx.set_module_output("island.building:collector", s1.collector)
+    ctx.set_module_output("island.farm:harvest", s1.farm)
+    ctx.set_module_output("island.farm:replant", s4.farm)
+    ctx.set_module_output(
+        "island.factory:collect",
+        {"factories": dict(s1.factories), "visited_buildings": s1.visited_buildings},
+    )
+    ctx.set_module_output(
+        "island.factory:produce",
+        {
+            "pass2_short_circuited": False,
+            "instant_crafted": dict(s4.instant_crafted_totals),
+            "long_queued": dict(s4.long_queued_totals),
+            "pending_unmet_gaps": dict(s4.pending_unmet_gaps),
+            "buildings": dict(s4.buildings),
+        },
+    )
+    ctx.set_module_output("island.gather:_scene_runs", s3.scene_runs)
+    ctx.set_module_output("island.gather:_scenes_entered", s3.scenes_entered)
+    ctx.set_module_output("island.gather:_gained_materials", dict(s3.gained_materials))
     for run_item in s3.scene_runs:
         ctx.set_module_output(f"island.gather.{run_item.config_key}", run_item)
     ctx.set_module_output("island.building.facility_bubbles", s6.facility_bubbles)
+    ctx.set_module_output("island.building:facility_bubbles", s6.facility_bubbles)
     ctx.set_module_output("island.cargo", s2.trade)
     ctx.set_module_output("guild.order", s2.guild)
     ctx.set_module_output("island.resident", s2.resident)
     ctx.set_module_output("island.floater", s6.floaters)
+    ctx.set_module_output("island.floater:scan", s6.floaters)
     ctx.set_module_output("battle.trial", s6.trials)
     ctx.set_module_output(
         "welfare.daily",

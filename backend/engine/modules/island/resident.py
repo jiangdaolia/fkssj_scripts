@@ -179,9 +179,6 @@ def _reserved_qty_for_item(ctx: TaskExecutionContext | CycleContext, item_name: 
     ledger = getattr(ctx, "ledger", None)
     if ledger is not None and getattr(ledger, "gap_plan", None) is not None:
         return max(0, int(ledger.gap_plan.total_reserved.get(item_name, 0) or 0))
-    leg = _legacy_ctx(ctx)
-    if leg is not None:
-        return max(0, int(leg.reserved_inventory.get(item_name, 0) or 0))
     return 0
 
 
@@ -199,11 +196,6 @@ def _consume_resident_stock(
         return 0
     ledger = getattr(ctx, "ledger", None)
     if ledger is None:
-        leg = _legacy_ctx(ctx)
-        if leg is not None:
-            return leg.consume_free_inventory(
-                "resident", clean_item, need, stock_threshold=stock_threshold
-            )
         return 0
     avail = available_stock_for_task(
         ctx, task_id, "resident", clean_item, stock_threshold=stock_threshold
@@ -211,11 +203,12 @@ def _consume_resident_stock(
     consumed = min(avail, need)
     if consumed > 0:
         ledger.record_stock_delta({clean_item: -consumed})
-        leg = _legacy_ctx(ctx)
-        if leg is not None:
-            src_map = leg.consumed_inventory_by_source.setdefault("resident", {})
-            src_map[clean_item] = src_map.get(clean_item, 0) + consumed
-            sync_context_from_shared_ledger(leg)
+        consumed_by_src = ctx.get_output("_consumed_inventory_by_source")
+        if not isinstance(consumed_by_src, dict):
+            consumed_by_src = {}
+            ctx.set_output("_consumed_inventory_by_source", consumed_by_src)
+        src_map = consumed_by_src.setdefault("resident", {})
+        src_map[clean_item] = src_map.get(clean_item, 0) + consumed
     return consumed
 
 
@@ -328,7 +321,6 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
         default_tier=PriorityTier.P1,
         default_order=30,
         finish_scope=FinishScope.DAILY,
-        requires_fresh_ledger=True,
         demand_source="resident",
         establishes_reservation=False,
         preemptible=True,
@@ -339,6 +331,21 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
                 fact_key=FACT_FACTORY_SNAPSHOT,
                 hard=True,
                 description="需要工厂库存快照以准确核算自由库存并保护高优预留",
+            ),
+            FactRequirement(
+                fact_key="island.farm:plots",
+                hard=False,
+                description="软依赖农田收割（若开启则先收割作物入库，关闭/降级不阻塞）",
+            ),
+            FactRequirement(
+                fact_key="island.basic:fixed_reduction",
+                hard=False,
+                description="软依赖当日固定减时校准（用于秒产与长耗时缺口分账，已校准/未注册不阻塞）",
+            ),
+            FactRequirement(
+                fact_key="island.building:collector",
+                hard=False,
+                description="软依赖资源收集器（若开启则先收取被动原料，关闭/降级不阻塞）",
             ),
         ),
     )
@@ -433,9 +440,6 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
         res_cfg = _resolve_resident_settings(ctx)
 
         _sync_ledger_if_legacy(ctx)
-        leg = _legacy_ctx(ctx)
-        if leg is not None:
-            leg.prepare_fulfillment_ledger()
 
         now_ms = live_now_ms(ctx)
         if ctx.sink is not None:
@@ -912,26 +916,6 @@ class IslandResidentModule(BaseGameplayModule):
 
     def task_units(self) -> tuple[AutonomousTaskUnit, ...]:
         return (self._deliver_unit,)
-
-    def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
-        if task_id != self._deliver_unit.descriptor.task_id:
-            return TaskEligibility.disabled(f"未知任务: {task_id}")
-        return self._deliver_unit.evaluate_eligibility(EligibilityView.from_context(ctx))
-
-    async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-        if task_id != self._deliver_unit.descriptor.task_id:
-            return TaskExecutionOutcome.completed(
-                finish_scope=FinishScope.CYCLE, made_progress=False
-            )
-        from backend.engine.core.executor import TaskPipelineExecutor
-
-        report = await TaskPipelineExecutor().run_task_unit(
-            self._deliver_unit,
-            ctx,
-            skip_preflight=True,
-            module_card=self.descriptor.target_card,
-        )
-        return report.outcome
 
     def build_card(self, ctx: CycleContext) -> CardContribution:
         now_ms = ctx.now_ms()

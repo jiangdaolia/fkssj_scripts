@@ -180,9 +180,6 @@ async def _run_modular_stage6(
         ports=bundle.ports,
         safety=safety,
         floater_scan_frames=floater_scan_frames,
-        all_raw_full=all_raw_full,
-        material_statuses=_full_material_statuses() if all_raw_full else {},
-        material_statuses_sampled=True,
         registered_module_ids=frozenset(registry.module_ids),
     )
     ctx.ledger = ledger
@@ -247,10 +244,11 @@ async def test_stage6_floaters_6fps_stream_15min_cooldown_and_full_warehouse_ski
         all_raw_full=False,
         floater_scan_frames=3,
     )
-    assert ctx_scan.floater_result is not None
-    assert ctx_scan.floater_result.scanned is True
-    assert ctx_scan.floater_result.floaters_detected >= 1
-    assert ctx_scan.floater_result.floaters_clicked >= 1
+    floater_res = ctx_scan.get_module_output("island.floater")
+    assert floater_res is not None
+    assert floater_res.scanned is True
+    assert floater_res.floaters_detected >= 1
+    assert floater_res.floaters_clicked >= 1
     assert bundle.window.stream_start_count == 1
     assert bundle.window.stream_stop_count == 1
     assert bundle.window.is_streaming() is False
@@ -285,8 +283,9 @@ async def test_stage6_floaters_6fps_stream_15min_cooldown_and_full_warehouse_ski
         all_raw_full=False,
         floater_scan_frames=2,
     )
-    assert ctx_again.floater_result is not None
-    assert ctx_again.floater_result.scanned is True
+    floater_again = ctx_again.get_module_output("island.floater")
+    assert floater_again is not None
+    assert floater_again.scanned is True
     assert bundle.window.stream_start_count == 2
     assert bundle.window.stream_stop_count == 2
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
@@ -462,8 +461,9 @@ async def test_stage6_idle_chest_facility_bubbles_5h_cooldown_free_trials_zero_d
     )
     w1 = c1.get_module_output("welfare.daily")
     t1 = c1.get_module_output("battle.trial")
+    fb1 = c1.get_module_output("island.building:facility_bubbles")
     assert w1.idle_chest.claimed is True
-    assert c1.facility_bubbles is not None and c1.facility_bubbles.claimed is True
+    assert fb1 is not None and fb1.claimed is True
     rt = store.get_real_engine_runtime_state(acc_id)
     idle_delta = rt["idleChestNextDueAt"] - rt["idleChestLastClaimedAt"]
     train_delta = rt["trainingBubbleNextDueAt"] - rt["trainingBubbleLastClaimedAt"]
@@ -528,9 +528,10 @@ async def test_stage6_idle_chest_facility_bubbles_5h_cooldown_free_trials_zero_d
     )
     w4 = c4.get_module_output("welfare.daily")
     t4 = c4.get_module_output("battle.trial")
+    fb4 = c4.get_module_output("island.building:facility_bubbles")
     assert c4.day_key == "2025-12-14"
     assert w4.idle_chest.claimed is True
-    assert c4.facility_bubbles is not None and c4.facility_bubbles.claimed is True
+    assert fb4 is not None and fb4.claimed is True
     assert t4.total_sweeps_done == 1  # 新自然日试炼台账自动重置
     assert "welfare.daily:evening_tasks" not in c4.executed_tasks
     assert w4.evening_tasks.claimed is False

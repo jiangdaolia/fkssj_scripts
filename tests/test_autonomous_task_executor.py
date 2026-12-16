@@ -1179,14 +1179,13 @@ async def test_executor_dry_run_and_panel_group_batch_vs_isolation() -> None:
 
 
 @pytest.mark.asyncio
-async def test_registry_supports_native_task_units_standalone_unit_and_legacy_adapters() -> None:
-    """ModuleRegistry 支持原生薄宿主 task_units()、单任务直接注册、panel_group 索引与 13 模块 LegacyModuleTaskAdapter 兼容。"""
+async def test_registry_enforces_native_task_units_and_rejects_legacy_modules() -> None:
+    """ModuleRegistry 支持原生薄宿主 task_units()、单任务直接注册、panel_group 索引，并启动期硬拒绝旧形态未实现契约模块。"""
     import backend.engine.core as core_pkg
     from backend.engine.core import (
         AutonomousTaskUnit,
         BaseAutonomousTask,
         BaseGameplayModule,
-        LegacyModuleTaskAdapter,
         ModuleDescriptor,
         ModuleRegistry,
         TaskOutcomeStatus,
@@ -1198,6 +1197,10 @@ async def test_registry_supports_native_task_units_standalone_unit_and_legacy_ad
     assert hasattr(core_pkg, "ExecutionTuningConfig")
     assert hasattr(core_pkg, "TaskPipelineExecutor")
     assert hasattr(core_pkg, "FactScope")
+    assert not hasattr(core_pkg, "LegacyModuleTaskAdapter")
+    assert not hasattr(core_pkg, "CANONICAL_TASK_REGISTRY")
+    assert not hasattr(core_pkg, "is_canonical_task_enabled")
+    assert not hasattr(core_pkg, "evaluate_canonical_task_eligibility")
 
     # 1. 薄宿主模块仅声明 descriptor + units + build_card
     class _NativeUnit(BaseAutonomousTask):
@@ -1236,7 +1239,6 @@ async def test_registry_supports_native_task_units_standalone_unit_and_legacy_ad
     reg = ModuleRegistry([_ThinHostModule()])
     unit_a = reg.get_task_unit("demo.thin:a")
     assert isinstance(unit_a, AutonomousTaskUnit)
-    assert not isinstance(unit_a, LegacyModuleTaskAdapter)
     assert len(reg.task_units_for_module("demo.thin")) == 2
     assert [u.descriptor.task_id for u in reg.task_units_for_panel_group("demo.panel")] == [
         "demo.thin:a",
@@ -1291,13 +1293,11 @@ async def test_registry_supports_native_task_units_standalone_unit_and_legacy_ad
         "welfare.daily:idle_chest",
         "welfare.daily:redeem_codes",
     }
-    native_ids = {u.descriptor.task_id for u in all_units if not isinstance(u, LegacyModuleTaskAdapter)}
-    legacy_ids = {u.descriptor.task_id for u in all_units if isinstance(u, LegacyModuleTaskAdapter)}
+    native_ids = {u.descriptor.task_id for u in all_units}
     assert native_ids == expected_all_native
     assert len(native_ids) == 21
-    assert len(legacy_ids) == 0
 
-    # 4. LegacyModuleTaskAdapter 可经 TaskPipelineExecutor 在旧模块上无缝运行与异常恢复
+    # 4. 启动期硬校验：旧形态仅声明 tasks + execute_task 但未实现原生 task_units() 的模块必须立即拒注册
     class _LegacyMod(BaseGameplayModule):
         descriptor = ModuleDescriptor(module_id="demo.legacy", target_card="建筑", capability_id="")
         tasks = (
@@ -1309,35 +1309,11 @@ async def test_registry_supports_native_task_units_standalone_unit_and_legacy_ad
             ),
         )
 
-        def __init__(self) -> None:
-            self.recovered = False
-
         async def execute_task(self, task_id: str, ctx) -> core_pkg.TaskExecutionOutcome:
-            if ctx.get_config_slice("fail"):
-                raise RuntimeError("旧模块偶发异常")
             return core_pkg.TaskExecutionOutcome.completed(made_progress=True)
 
-        async def recover_to_clean_hud(self, task_id: str, ctx) -> None:
-            self.recovered = True
-
-    legacy_mod = _LegacyMod()
-    legacy_reg = ModuleRegistry([legacy_mod])
-    legacy_unit = legacy_reg.get_task_unit("demo.legacy:work")
-    assert isinstance(legacy_unit, LegacyModuleTaskAdapter)
-
-    ok_rep = await TaskPipelineExecutor().run_task_unit(
-        legacy_unit,
-        TaskExecutionContext.standalone(account_id=1, desired_config={"fail": False}),
-    )
-    assert ok_rep.outcome.status is TaskOutcomeStatus.COMPLETED
-    assert ok_rep.outcome.made_progress is True
-
-    err_rep = await TaskPipelineExecutor().run_task_unit(
-        legacy_unit,
-        TaskExecutionContext.standalone(account_id=1, desired_config={"fail": True}),
-    )
-    assert err_rep.outcome.status is TaskOutcomeStatus.DEGRADED
-    assert legacy_mod.recovered is True
+    with pytest.raises(TypeError, match="AutonomousTaskUnit"):
+        ModuleRegistry([_LegacyMod()])
 
 
 @pytest.mark.asyncio

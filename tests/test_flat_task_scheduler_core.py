@@ -17,6 +17,7 @@ def test_task_descriptor_and_module_registry_index_and_fast_fail_validation() ->
         TaskDescriptor,
         TaskRole,
     )
+    from tests.helpers.autonomous_stubs import FunctionTaskUnit
 
     class CargoMultiBerthModule(BaseGameplayModule):
         descriptor = ModuleDescriptor(
@@ -26,21 +27,23 @@ def test_task_descriptor_and_module_registry_index_and_fast_fail_validation() ->
             establishes_reservation=True,
         )
 
-        def task_descriptors(self) -> tuple[TaskDescriptor, ...]:
-            return tuple(
-                TaskDescriptor(
-                    task_id=f"island.cargo:berth_{idx}",
-                    display_name=f"贸易订单·{idx}号泊位",
-                    group_display_name="贸易订单",
-                    role=TaskRole.CONSUMER,
-                    default_tier=PriorityTier.P1,
-                    default_order=10 + idx,
-                    priority_group="island.cargo",
-                    finish_scope=FinishScope.CYCLE,
-                    requires_fresh_ledger=True,
-                    demand_source="trade",
-                    establishes_reservation=True,
-                    preemptible=True,
+        def __init__(self) -> None:
+            self.units = tuple(
+                FunctionTaskUnit(
+                    TaskDescriptor(
+                        task_id=f"island.cargo:berth_{idx}",
+                        display_name=f"贸易订单·{idx}号泊位",
+                        group_display_name="贸易订单",
+                        role=TaskRole.CONSUMER,
+                        default_tier=PriorityTier.P1,
+                        default_order=10 + idx,
+                        priority_group="island.cargo",
+                        finish_scope=FinishScope.CYCLE,
+                        demand_source="trade",
+                        establishes_reservation=True,
+                        preemptible=True,
+                        leaves_clean_hud=False,
+                    )
                 )
                 for idx in (1, 2, 3)
             )
@@ -50,17 +53,18 @@ def test_task_descriptor_and_module_registry_index_and_fast_fail_validation() ->
             module_id="island.farm",
             target_card="农田",
         )
-
-        def task_descriptors(self) -> tuple[TaskDescriptor, ...]:
-            return (
+        units = (
+            FunctionTaskUnit(
                 TaskDescriptor(
                     task_id="island.farm:harvest",
                     display_name="农田成熟收割",
                     role=TaskRole.BOOTSTRAP,
                     default_order=30,
                     finish_scope=FinishScope.CYCLE,
-                    requires_fresh_ledger=False,
-                ),
+                    leaves_clean_hud=False,
+                )
+            ),
+            FunctionTaskUnit(
                 TaskDescriptor(
                     task_id="island.farm:replant",
                     display_name="农田播种补种",
@@ -68,11 +72,12 @@ def test_task_descriptor_and_module_registry_index_and_fast_fail_validation() ->
                     default_tier=PriorityTier.P2,
                     default_order=10,
                     finish_scope=FinishScope.CYCLE,
-                    requires_fresh_ledger=True,
                     supplies_categories=("crop",),
                     preemptible=True,
-                ),
-            )
+                    leaves_clean_hud=False,
+                )
+            ),
+        )
 
     reg = ModuleRegistry([CargoMultiBerthModule(), FarmSplitModule()])
 
@@ -121,14 +126,6 @@ def test_task_descriptor_and_module_registry_index_and_fast_fail_validation() ->
             default_tier=PriorityTier.P1,
         )
 
-    with pytest.raises(ValueError, match="requires_fresh_ledger"):
-        TaskDescriptor(
-            task_id="island.basic:calibration",
-            display_name="每日减时校准",
-            role=TaskRole.BOOTSTRAP,
-            requires_fresh_ledger=True,
-        )
-
     with pytest.raises(ValueError, match="demand_source"):
         TaskDescriptor(
             task_id="guild.order:recruit",
@@ -148,40 +145,45 @@ def test_task_descriptor_and_module_registry_index_and_fast_fail_validation() ->
     # 4. 注册期全局重复 task_id、跨模块归属不一致或 priority_group 档位冲突快速失败
     class DuplicateTaskIdModule(BaseGameplayModule):
         descriptor = ModuleDescriptor(module_id="welfare.daily", target_card="福利")
-
-        def task_descriptors(self) -> tuple[TaskDescriptor, ...]:
-            return (
+        units = (
+            FunctionTaskUnit(
                 TaskDescriptor(
                     task_id="island.farm:replant",
                     display_name="冲突任务",
                     role=TaskRole.STANDALONE,
                     default_tier=PriorityTier.P3,
-                ),
-            )
+                    leaves_clean_hud=False,
+                )
+            ),
+        )
 
     with pytest.raises(ValueError, match="island.farm:replant"):
         reg.register(DuplicateTaskIdModule())
 
     class InconsistentGroupModule(BaseGameplayModule):
         descriptor = ModuleDescriptor(module_id="welfare.daily", target_card="福利")
-
-        def task_descriptors(self) -> tuple[TaskDescriptor, ...]:
-            return (
+        units = (
+            FunctionTaskUnit(
                 TaskDescriptor(
                     task_id="welfare.daily:a",
                     display_name="子任务A",
                     role=TaskRole.STANDALONE,
                     default_tier=PriorityTier.P2,
                     priority_group="welfare.group",
-                ),
+                    leaves_clean_hud=False,
+                )
+            ),
+            FunctionTaskUnit(
                 TaskDescriptor(
                     task_id="welfare.daily:b",
                     display_name="子任务B",
                     role=TaskRole.STANDALONE,
                     default_tier=PriorityTier.P3,
                     priority_group="welfare.group",
-                ),
-            )
+                    leaves_clean_hud=False,
+                )
+            ),
+        )
 
     with pytest.raises(ValueError, match="priority_group"):
         reg.register(InconsistentGroupModule())
@@ -194,6 +196,9 @@ async def test_five_state_orthogonal_precedence_bootstrap_bypass_and_preemption_
     from backend.engine.core import (
         BaseGameplayModule,
         CycleContext,
+        FactProvision,
+        FactRequirement,
+        FactScope,
         FinishScope,
         ModuleDescriptor,
         ModuleRegistry,
@@ -205,6 +210,7 @@ async def test_five_state_orthogonal_precedence_bootstrap_bypass_and_preemption_
         TaskScheduler,
         TaskState,
     )
+    from tests.helpers.autonomous_stubs import FunctionTaskUnit
     from backend.engine.protocol import EngineSink
     from backend.engine.scheduling_projector import project_scheduling_config
     from backend.schema.assets import load_static_asset_bundle
@@ -238,52 +244,80 @@ async def test_five_state_orthogonal_precedence_bootstrap_bypass_and_preemption_
         "welfare.daily:redeem_codes": True,
     }
 
+    def _elig_for(tid: str, default: bool = True):
+        return lambda _view: (
+            TaskEligibility.runnable() if enabled_flags.get(tid, default) else TaskEligibility.disabled()
+        )
+
+    def _exec_basic(ctx: CycleContext) -> TaskExecutionOutcome:
+        execution_trace.append("island.basic:calibration")
+        if ctx.fact_store is not None:
+            ctx.fact_store.set_fact(
+                "test.fact:cal",
+                True,
+                scope=FactScope.DAILY,
+                producer_task_id="island.basic:calibration",
+                observed_at_ms=ctx.now_ms(),
+                day_key=ctx.day_key,
+            )
+        return TaskExecutionOutcome.completed(made_progress=True)
+
     class BootstrapAndStandaloneProbeModule(BaseGameplayModule):
         descriptor = ModuleDescriptor(module_id="island.basic", target_card="登录与连接")
-
-        def task_descriptors(self) -> tuple[TaskDescriptor, ...]:
-            return (
+        units = (
+            FunctionTaskUnit(
                 TaskDescriptor(
                     task_id="island.basic:calibration",
                     display_name="每日减时校准",
                     role=TaskRole.BOOTSTRAP,
                     default_order=10,
                     finish_scope=FinishScope.DAILY,
+                    provides_facts=(FactProvision("test.fact:cal", FactScope.DAILY),),
+                    leaves_clean_hud=False,
                 ),
+                eligibility_fn=_elig_for("island.basic:calibration", True),
+                execute_fn=_exec_basic,
+            ),
+        )
+
+    def _exec_farm(ctx: CycleContext) -> TaskExecutionOutcome:
+        execution_trace.append("island.farm:harvest")
+        if ctx.fact_store is not None:
+            ctx.fact_store.set_fact(
+                "test.fact:farm",
+                True,
+                scope=FactScope.WAVE,
+                producer_task_id="island.farm:harvest",
+                observed_at_ms=ctx.now_ms(),
+                day_key=ctx.day_key,
             )
-
-        def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
-            if not enabled_flags.get(task_id, True):
-                return TaskEligibility.disabled()
-            return TaskEligibility.runnable()
-
-        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-            execution_trace.append(task_id)
-            return TaskExecutionOutcome.completed(made_progress=True)
+        return TaskExecutionOutcome.completed(made_progress=True)
 
     class FarmBootstrapModule(BaseGameplayModule):
         descriptor = ModuleDescriptor(module_id="island.farm", target_card="农田")
-
-        def task_descriptors(self) -> tuple[TaskDescriptor, ...]:
-            return (
+        units = (
+            FunctionTaskUnit(
                 TaskDescriptor(
                     task_id="island.farm:harvest",
                     display_name="农田收割建账",
                     role=TaskRole.BOOTSTRAP,
                     default_order=20,
                     finish_scope=FinishScope.CYCLE,
+                    provides_facts=(FactProvision("test.fact:farm", FactScope.WAVE),),
+                    leaves_clean_hud=False,
                 ),
-            )
+                execute_fn=_exec_farm,
+            ),
+        )
 
-        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-            execution_trace.append(task_id)
-            return TaskExecutionOutcome.completed(made_progress=True)
+    def _exec_city_war(_ctx: CycleContext) -> TaskExecutionOutcome:
+        execution_trace.append("cityWar.core:battle")
+        return TaskExecutionOutcome.completed(made_progress=True)
 
     class CityWarUrgentModule(BaseGameplayModule):
         descriptor = ModuleDescriptor(module_id="cityWar.core", target_card="城战")
-
-        def task_descriptors(self) -> tuple[TaskDescriptor, ...]:
-            return (
+        units = (
+            FunctionTaskUnit(
                 TaskDescriptor(
                     task_id="cityWar.core:battle",
                     display_name="20:00 联盟城战",
@@ -291,24 +325,21 @@ async def test_five_state_orthogonal_precedence_bootstrap_bypass_and_preemption_
                     default_tier=PriorityTier.P0,
                     default_order=10,
                     finish_scope=FinishScope.DAILY,
-                    requires_fresh_ledger=False,
+                    leaves_clean_hud=False,
                 ),
-            )
+                eligibility_fn=_elig_for("cityWar.core:battle", False),
+                execute_fn=_exec_city_war,
+            ),
+        )
 
-        def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
-            if not enabled_flags.get(task_id, False):
-                return TaskEligibility.disabled()
-            return TaskEligibility.runnable()
-
-        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-            execution_trace.append(task_id)
-            return TaskExecutionOutcome.completed(made_progress=True)
+    def _exec_trial(_ctx: CycleContext) -> TaskExecutionOutcome:
+        execution_trace.append("battle.trial:sweep")
+        return TaskExecutionOutcome.completed(made_progress=True)
 
     class TrialModule(BaseGameplayModule):
         descriptor = ModuleDescriptor(module_id="battle.trial", target_card="试炼副本")
-
-        def task_descriptors(self) -> tuple[TaskDescriptor, ...]:
-            return (
+        units = (
+            FunctionTaskUnit(
                 TaskDescriptor(
                     task_id="battle.trial:sweep",
                     display_name="试炼副本扫荡",
@@ -316,19 +347,24 @@ async def test_five_state_orthogonal_precedence_bootstrap_bypass_and_preemption_
                     default_tier=PriorityTier.P2,
                     default_order=10,
                     finish_scope=FinishScope.DAILY,
-                    requires_fresh_ledger=False,
+                    leaves_clean_hud=False,
                 ),
-            )
+                execute_fn=_exec_trial,
+            ),
+        )
 
-        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-            execution_trace.append(task_id)
-            return TaskExecutionOutcome.completed(made_progress=True)
+    def _exec_floater(ctx: CycleContext) -> TaskExecutionOutcome:
+        execution_trace.append("island.floater:scan")
+        return TaskExecutionOutcome.waiting_schedule(
+            wake_at_ms=ctx.now_ms() + 900_000,
+            persistent=True,
+            made_progress=True,
+        )
 
     class FloaterModule(BaseGameplayModule):
         descriptor = ModuleDescriptor(module_id="island.floater", target_card="资源")
-
-        def task_descriptors(self) -> tuple[TaskDescriptor, ...]:
-            return (
+        units = (
+            FunctionTaskUnit(
                 TaskDescriptor(
                     task_id="island.floater:scan",
                     display_name="外海漂浮物",
@@ -336,23 +372,23 @@ async def test_five_state_orthogonal_precedence_bootstrap_bypass_and_preemption_
                     default_tier=PriorityTier.P3,
                     default_order=10,
                     finish_scope=FinishScope.CYCLE,
-                    requires_fresh_ledger=False,
+                    leaves_clean_hud=False,
                 ),
-            )
+                execute_fn=_exec_floater,
+            ),
+        )
 
-        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-            execution_trace.append(task_id)
-            return TaskExecutionOutcome.waiting_schedule(
-                wake_at_ms=ctx.now_ms() + 900_000,
-                persistent=True,
-                made_progress=True,
-            )
+    def _exec_welfare_factory(tid: str):
+        def _fn(_ctx: CycleContext) -> TaskExecutionOutcome:
+            execution_trace.append(tid)
+            return TaskExecutionOutcome.completed(made_progress=False)
+
+        return _fn
 
     class WelfareMultiTaskModule(BaseGameplayModule):
         descriptor = ModuleDescriptor(module_id="welfare.daily", target_card="福利")
-
-        def task_descriptors(self) -> tuple[TaskDescriptor, ...]:
-            return (
+        units = (
+            FunctionTaskUnit(
                 TaskDescriptor(
                     task_id="welfare.daily:redeem_codes",
                     display_name="游戏兑换码",
@@ -360,8 +396,12 @@ async def test_five_state_orthogonal_precedence_bootstrap_bypass_and_preemption_
                     default_tier=PriorityTier.P3,
                     default_order=20,
                     finish_scope=FinishScope.CYCLE,
-                    requires_fresh_ledger=False,
+                    leaves_clean_hud=False,
                 ),
+                eligibility_fn=_elig_for("welfare.daily:redeem_codes", True),
+                execute_fn=_exec_welfare_factory("welfare.daily:redeem_codes"),
+            ),
+            FunctionTaskUnit(
                 TaskDescriptor(
                     task_id="welfare.daily:DisabledSub",
                     display_name="已关闭子任务",
@@ -369,25 +409,26 @@ async def test_five_state_orthogonal_precedence_bootstrap_bypass_and_preemption_
                     default_tier=PriorityTier.P3,
                     default_order=30,
                     finish_scope=FinishScope.CYCLE,
+                    leaves_clean_hud=False,
                 ),
-            )
-
-        def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
-            if not enabled_flags.get(task_id, True):
-                return TaskEligibility.disabled()
-            return TaskEligibility.runnable()
-
-        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-            execution_trace.append(task_id)
-            return TaskExecutionOutcome.completed(made_progress=False)
+                eligibility_fn=_elig_for("welfare.daily:DisabledSub", False),
+                execute_fn=_exec_welfare_factory("welfare.daily:DisabledSub"),
+            ),
+        )
 
     preemption_Scenario: dict[str, object] = {}
 
+    def _exec_salvage(ctx: CycleContext) -> TaskExecutionOutcome:
+        execution_trace.append("island.gather.salvage:collect")
+        hook = preemption_Scenario.get("during_salvage")
+        if callable(hook):
+            return hook(ctx)
+        return TaskExecutionOutcome.completed(made_progress=True)
+
     class SalvageDwellProbeModule(BaseGameplayModule):
         descriptor = ModuleDescriptor(module_id="island.gather.salvage", target_card="资源")
-
-        def task_descriptors(self) -> tuple[TaskDescriptor, ...]:
-            return (
+        units = (
+            FunctionTaskUnit(
                 TaskDescriptor(
                     task_id="island.gather.salvage:collect",
                     display_name="拾荒补采",
@@ -395,21 +436,20 @@ async def test_five_state_orthogonal_precedence_bootstrap_bypass_and_preemption_
                     default_tier=PriorityTier.P3,
                     default_order=90,
                     finish_scope=FinishScope.CYCLE,
-                    requires_fresh_ledger=True,
+                    requires_facts=(
+                        FactRequirement("test.fact:cal"),
+                        FactRequirement("test.fact:farm"),
+                    ),
                     supplies_categories=("gatherable",),
                     gather_method="拾荒",
                     preemptible=True,
                     min_dwell_s=15.0,
+                    leaves_clean_hud=False,
                 ),
-            )
-
-        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-            nonlocal clock_ms
-            execution_trace.append(task_id)
-            hook = preemption_Scenario.get("during_salvage")
-            if callable(hook):
-                return hook(ctx)
-            return TaskExecutionOutcome.completed(made_progress=True)
+                execute_fn=_exec_salvage,
+                has_idle_work_fn=lambda _c: True,
+            ),
+        )
 
     registry = ModuleRegistry(
         [
@@ -598,6 +638,8 @@ def test_shared_resource_ledger_four_layer_source_rank_propagation_and_dynamic_r
     from backend.engine.scheduling_projector import project_scheduling_config
     from backend.schema.assets import load_static_asset_bundle
 
+    from tests.helpers.autonomous_stubs import FunctionTaskUnit
+
     class EconomyContractModuleSet:
         @staticmethod
         def build_registry() -> ModuleRegistry:
@@ -608,19 +650,21 @@ def test_shared_resource_ledger_four_layer_source_rank_propagation_and_dynamic_r
                     demand_source="trade",
                     establishes_reservation=True,
                 )
-                tasks = tuple(
-                    TaskDescriptor(
-                        task_id=f"island.cargo:berth_{i}",
-                        display_name=f"贸易订单·{i}号泊位",
-                        group_display_name="贸易订单",
-                        role=TaskRole.CONSUMER,
-                        default_tier=PriorityTier.P1,
-                        default_order=10 + i,
-                        priority_group="island.cargo",
-                        finish_scope=FinishScope.CYCLE,
-                        requires_fresh_ledger=True,
-                        demand_source="trade",
-                        establishes_reservation=True,
+                units = tuple(
+                    FunctionTaskUnit(
+                        TaskDescriptor(
+                            task_id=f"island.cargo:berth_{i}",
+                            display_name=f"贸易订单·{i}号泊位",
+                            group_display_name="贸易订单",
+                            role=TaskRole.CONSUMER,
+                            default_tier=PriorityTier.P1,
+                            default_order=10 + i,
+                            priority_group="island.cargo",
+                            finish_scope=FinishScope.CYCLE,
+                            demand_source="trade",
+                            establishes_reservation=True,
+                            leaves_clean_hud=False,
+                        )
                     )
                     for i in (1, 2, 3)
                 )
@@ -632,17 +676,19 @@ def test_shared_resource_ledger_four_layer_source_rank_propagation_and_dynamic_r
                     demand_source="guild",
                     establishes_reservation=True,
                 )
-                tasks = (
-                    TaskDescriptor(
-                        task_id="guild.order:recruit",
-                        display_name="联盟募兵",
-                        role=TaskRole.CONSUMER,
-                        default_tier=PriorityTier.P1,
-                        default_order=20,
-                        finish_scope=FinishScope.DAILY,
-                        requires_fresh_ledger=True,
-                        demand_source="guild",
-                        establishes_reservation=True,
+                units = (
+                    FunctionTaskUnit(
+                        TaskDescriptor(
+                            task_id="guild.order:recruit",
+                            display_name="联盟募兵",
+                            role=TaskRole.CONSUMER,
+                            default_tier=PriorityTier.P1,
+                            default_order=20,
+                            finish_scope=FinishScope.DAILY,
+                            demand_source="guild",
+                            establishes_reservation=True,
+                            leaves_clean_hud=False,
+                        )
                     ),
                 )
 
@@ -653,45 +699,51 @@ def test_shared_resource_ledger_four_layer_source_rank_propagation_and_dynamic_r
                     demand_source="resident",
                     establishes_reservation=False,
                 )
-                tasks = (
-                    TaskDescriptor(
-                        task_id="island.resident:deliver",
-                        display_name="居民订单",
-                        role=TaskRole.CONSUMER,
-                        default_tier=PriorityTier.P1,
-                        default_order=30,
-                        finish_scope=FinishScope.DAILY,
-                        requires_fresh_ledger=True,
-                        demand_source="resident",
-                        establishes_reservation=False,
+                units = (
+                    FunctionTaskUnit(
+                        TaskDescriptor(
+                            task_id="island.resident:deliver",
+                            display_name="居民订单",
+                            role=TaskRole.CONSUMER,
+                            default_tier=PriorityTier.P1,
+                            default_order=30,
+                            finish_scope=FinishScope.DAILY,
+                            demand_source="resident",
+                            establishes_reservation=False,
+                            leaves_clean_hud=False,
+                        )
                     ),
                 )
 
             class FarmMod(BaseGameplayModule):
                 descriptor = ModuleDescriptor(module_id="island.farm", target_card="农田")
-                tasks = (
-                    TaskDescriptor(
-                        task_id="island.farm:replant",
-                        display_name="农田补种",
-                        role=TaskRole.PRODUCER,
-                        default_tier=PriorityTier.P2,
-                        default_order=10,
-                        requires_fresh_ledger=True,
-                        supplies_categories=("crop",),
+                units = (
+                    FunctionTaskUnit(
+                        TaskDescriptor(
+                            task_id="island.farm:replant",
+                            display_name="农田补种",
+                            role=TaskRole.PRODUCER,
+                            default_tier=PriorityTier.P2,
+                            default_order=10,
+                            supplies_categories=("crop",),
+                            leaves_clean_hud=False,
+                        )
                     ),
                 )
 
             class FactoryMod(BaseGameplayModule):
                 descriptor = ModuleDescriptor(module_id="island.factory", target_card="工厂")
-                tasks = (
-                    TaskDescriptor(
-                        task_id="island.factory:produce",
-                        display_name="工厂排产",
-                        role=TaskRole.PRODUCER,
-                        default_tier=PriorityTier.P2,
-                        default_order=20,
-                        requires_fresh_ledger=True,
-                        supplies_categories=("crafted",),
+                units = (
+                    FunctionTaskUnit(
+                        TaskDescriptor(
+                            task_id="island.factory:produce",
+                            display_name="工厂排产",
+                            role=TaskRole.PRODUCER,
+                            default_tier=PriorityTier.P2,
+                            default_order=20,
+                            supplies_categories=("crafted",),
+                            leaves_clean_hud=False,
+                        )
                     ),
                 )
 
@@ -881,7 +933,35 @@ async def test_priority_inheritance_p1_cap_instant_revocation_and_six_deadlock_r
     }
     handlers: dict[str, object] = {}
 
+    from tests.helpers.autonomous_stubs import FunctionTaskUnit
+
     def _make_module(mod_id: str, card: str, tasks: tuple[TaskDescriptor, ...], ds: str | None = None, res: bool = True):
+        built_units = []
+        for tdesc in tasks:
+            tid = tdesc.task_id
+
+            def _make_exec(bound_tid: str):
+                def _exec(ctx: CycleContext) -> TaskExecutionOutcome:
+                    fn = handlers.get(bound_tid)
+                    if callable(fn):
+                        return fn(ctx)
+                    return TaskExecutionOutcome.completed(made_progress=False)
+
+                return _exec
+
+            def _make_elig(bound_tid: str):
+                return lambda _v: (
+                    TaskEligibility.runnable() if switches.get(bound_tid, True) else TaskEligibility.disabled()
+                )
+
+            built_units.append(
+                FunctionTaskUnit(
+                    tdesc,
+                    eligibility_fn=_make_elig(tid),
+                    execute_fn=_make_exec(tid),
+                )
+            )
+
         class _DynamicMod(BaseGameplayModule):
             descriptor = ModuleDescriptor(
                 module_id=mod_id,
@@ -889,20 +969,7 @@ async def test_priority_inheritance_p1_cap_instant_revocation_and_six_deadlock_r
                 demand_source=ds,
                 establishes_reservation=res,
             )
-
-            def task_descriptors(self) -> tuple[TaskDescriptor, ...]:
-                return tasks
-
-            def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
-                if not switches.get(task_id, True):
-                    return TaskEligibility.disabled()
-                return TaskEligibility.runnable()
-
-            async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-                fn = handlers.get(task_id)
-                if callable(fn):
-                    return fn(ctx)
-                return TaskExecutionOutcome.completed(made_progress=False)
+            units = tuple(built_units)
 
         return _DynamicMod()
 
@@ -921,9 +988,9 @@ async def test_priority_inheritance_p1_cap_instant_revocation_and_six_deadlock_r
                         default_order=10,
                         priority_group="island.cargo",
                         finish_scope=FinishScope.CYCLE,
-                        requires_fresh_ledger=True,
                         demand_source="trade",
                         establishes_reservation=True,
+                        leaves_clean_hud=False,
                     ),
                 ),
                 ds="trade",
@@ -940,9 +1007,9 @@ async def test_priority_inheritance_p1_cap_instant_revocation_and_six_deadlock_r
                         default_tier=PriorityTier.P1,
                         default_order=20,
                         finish_scope=FinishScope.DAILY,
-                        requires_fresh_ledger=True,
                         demand_source="guild",
                         establishes_reservation=True,
+                        leaves_clean_hud=False,
                     ),
                 ),
                 ds="guild",
@@ -959,9 +1026,9 @@ async def test_priority_inheritance_p1_cap_instant_revocation_and_six_deadlock_r
                         default_tier=PriorityTier.P1,
                         default_order=30,
                         finish_scope=FinishScope.DAILY,
-                        requires_fresh_ledger=True,
                         demand_source="resident",
                         establishes_reservation=False,
+                        leaves_clean_hud=False,
                     ),
                 ),
                 ds="resident",
@@ -977,8 +1044,8 @@ async def test_priority_inheritance_p1_cap_instant_revocation_and_six_deadlock_r
                         role=TaskRole.PRODUCER,
                         default_tier=PriorityTier.P2,
                         default_order=10,
-                        requires_fresh_ledger=True,
                         supplies_categories=("crop",),
+                        leaves_clean_hud=False,
                     ),
                 ),
             ),
@@ -992,8 +1059,8 @@ async def test_priority_inheritance_p1_cap_instant_revocation_and_six_deadlock_r
                         role=TaskRole.PRODUCER,
                         default_tier=PriorityTier.P2,
                         default_order=20,
-                        requires_fresh_ledger=True,
                         supplies_categories=("crafted",),
+                        leaves_clean_hud=False,
                     ),
                 ),
             ),
@@ -1007,9 +1074,9 @@ async def test_priority_inheritance_p1_cap_instant_revocation_and_six_deadlock_r
                         role=TaskRole.GATHERER,
                         default_tier=PriorityTier.P3,
                         default_order=80,
-                        requires_fresh_ledger=True,
                         supplies_categories=("gatherable",),
                         gather_method="拾荒",
+                        leaves_clean_hud=False,
                     ),
                 ),
             ),
@@ -1023,9 +1090,9 @@ async def test_priority_inheritance_p1_cap_instant_revocation_and_six_deadlock_r
                         role=TaskRole.GATHERER,
                         default_tier=PriorityTier.P3,
                         default_order=85,
-                        requires_fresh_ledger=True,
                         supplies_categories=("gatherable",),
                         gather_method="钓鱼",
+                        leaves_clean_hud=False,
                     ),
                 ),
             ),
@@ -1039,9 +1106,9 @@ async def test_priority_inheritance_p1_cap_instant_revocation_and_six_deadlock_r
                         role=TaskRole.GATHERER,
                         default_tier=PriorityTier.P3,
                         default_order=90,
-                        requires_fresh_ledger=True,
                         supplies_categories=("gatherable",),
                         gather_method="潜水",
+                        leaves_clean_hud=False,
                     ),
                 ),
             ),
@@ -1316,53 +1383,78 @@ async def test_subtask_degradation_isolation_card_alert_aggregation_and_cross_da
     executed: list[str] = []
     recovered_hooks: list[str] = []
 
-    class WelfareSubtasksModule(BaseGameplayModule):
-        descriptor = ModuleDescriptor(module_id="welfare.daily", target_card="福利")
-        tasks = (
-            TaskDescriptor(
-                task_id="welfare.daily:redeem_codes",
-                display_name="游戏兑换码",
-                role=TaskRole.STANDALONE,
-                default_tier=PriorityTier.P3,
-                default_order=10,
-                finish_scope=FinishScope.CYCLE,
-            ),
-            TaskDescriptor(
-                task_id="welfare.daily:idle_chest",
-                display_name="挂机宝箱",
-                role=TaskRole.STANDALONE,
-                default_tier=PriorityTier.P3,
-                default_order=20,
-                finish_scope=FinishScope.CYCLE,
-            ),
-            TaskDescriptor(
-                task_id="welfare.daily:evening_tasks",
-                display_name="21:00 晚间任务",
-                role=TaskRole.STANDALONE,
-                default_tier=PriorityTier.P3,
-                default_order=30,
-                finish_scope=FinishScope.DAILY,
-            ),
+    from backend.engine.core import WithdrawReason
+    from tests.helpers.autonomous_stubs import FunctionTaskUnit
+
+    def _exec_redeem(_ctx: CycleContext) -> TaskExecutionOutcome:
+        executed.append("welfare.daily:redeem_codes")
+        raise RuntimeError("兑换码输入框识别超时")
+
+    def _exec_idle(ctx: CycleContext) -> TaskExecutionOutcome:
+        executed.append("welfare.daily:idle_chest")
+        return TaskExecutionOutcome.waiting_schedule(
+            wake_at_ms=ctx.now_ms() + 18_000_000,  # 5 小时持久化长冷却
+            persistent=True,
+            made_progress=True,
         )
 
-        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-            executed.append(task_id)
-            if task_id == "welfare.daily:redeem_codes":
-                raise RuntimeError("兑换码输入框识别超时")
-            if task_id == "welfare.daily:idle_chest":
-                return TaskExecutionOutcome.waiting_schedule(
-                    wake_at_ms=ctx.now_ms() + 18_000_000,  # 5 小时持久化长冷却
-                    persistent=True,
-                    made_progress=True,
-                )
-            return TaskExecutionOutcome.completed(
-                finish_scope=FinishScope.DAILY,
-                made_progress=False,
-            )
+    def _exec_evening(_ctx: CycleContext) -> TaskExecutionOutcome:
+        executed.append("welfare.daily:evening_tasks")
+        return TaskExecutionOutcome.completed(
+            finish_scope=FinishScope.DAILY,
+            made_progress=False,
+        )
 
-        async def recover_to_clean_hud(self, task_id: str, ctx: CycleContext) -> bool:
-            recovered_hooks.append(task_id)
-            return True
+    def _withdraw_welfare_factory(tid: str):
+        def _wd(_ctx: CycleContext, reason: WithdrawReason, _session: object) -> None:
+            if reason is WithdrawReason.RECOVERABLE_ERROR:
+                recovered_hooks.append(tid)
+
+        return _wd
+
+    class WelfareSubtasksModule(BaseGameplayModule):
+        descriptor = ModuleDescriptor(module_id="welfare.daily", target_card="福利")
+        units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="welfare.daily:redeem_codes",
+                    display_name="游戏兑换码",
+                    role=TaskRole.STANDALONE,
+                    default_tier=PriorityTier.P3,
+                    default_order=10,
+                    finish_scope=FinishScope.CYCLE,
+                    leaves_clean_hud=True,
+                ),
+                execute_fn=_exec_redeem,
+                withdraw_fn=_withdraw_welfare_factory("welfare.daily:redeem_codes"),
+            ),
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="welfare.daily:idle_chest",
+                    display_name="挂机宝箱",
+                    role=TaskRole.STANDALONE,
+                    default_tier=PriorityTier.P3,
+                    default_order=20,
+                    finish_scope=FinishScope.CYCLE,
+                    leaves_clean_hud=False,
+                ),
+                execute_fn=_exec_idle,
+                withdraw_fn=_withdraw_welfare_factory("welfare.daily:idle_chest"),
+            ),
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="welfare.daily:evening_tasks",
+                    display_name="21:00 晚间任务",
+                    role=TaskRole.STANDALONE,
+                    default_tier=PriorityTier.P3,
+                    default_order=30,
+                    finish_scope=FinishScope.DAILY,
+                    leaves_clean_hud=False,
+                ),
+                execute_fn=_exec_evening,
+                withdraw_fn=_withdraw_welfare_factory("welfare.daily:evening_tasks"),
+            ),
+        )
 
         def build_card(self, ctx: CycleContext) -> CardContribution:
             return CardContribution(
@@ -1376,73 +1468,86 @@ async def test_subtask_degradation_isolation_card_alert_aggregation_and_cross_da
                 },
             )
 
+    def _exec_berth_1(_ctx: CycleContext) -> TaskExecutionOutcome:
+        executed.append("island.cargo:berth_1")
+        raise RuntimeError("1号泊位货箱模板匹配异常")
+
+    def _exec_berth_2(ctx: CycleContext) -> TaskExecutionOutcome:
+        executed.append("island.cargo:berth_2")
+        return TaskExecutionOutcome.waiting_schedule(
+            wake_at_ms=ctx.now_ms() + 1_800_000,
+            persistent=False,
+            made_progress=True,
+        )
+
     class CargoEphemeralScheduleModule(BaseGameplayModule):
         descriptor = ModuleDescriptor(
             module_id="island.cargo",
             target_card="贸易港口",
             demand_source="trade",
         )
-        tasks = (
-            TaskDescriptor(
-                task_id="island.cargo:berth_1",
-                display_name="贸易订单·1号泊位",
-                group_display_name="贸易订单",
-                role=TaskRole.CONSUMER,
-                default_tier=PriorityTier.P1,
-                default_order=10,
-                priority_group="island.cargo",
-                finish_scope=FinishScope.CYCLE,
-                demand_source="trade",
+        units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="island.cargo:berth_1",
+                    display_name="贸易订单·1号泊位",
+                    group_display_name="贸易订单",
+                    role=TaskRole.CONSUMER,
+                    default_tier=PriorityTier.P1,
+                    default_order=10,
+                    priority_group="island.cargo",
+                    finish_scope=FinishScope.CYCLE,
+                    demand_source="trade",
+                    leaves_clean_hud=False,
+                ),
+                execute_fn=_exec_berth_1,
             ),
-            TaskDescriptor(
-                task_id="island.cargo:berth_2",
-                display_name="贸易订单·2号泊位",
-                group_display_name="贸易订单",
-                role=TaskRole.CONSUMER,
-                default_tier=PriorityTier.P1,
-                default_order=11,
-                priority_group="island.cargo",
-                finish_scope=FinishScope.CYCLE,
-                demand_source="trade",
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="island.cargo:berth_2",
+                    display_name="贸易订单·2号泊位",
+                    group_display_name="贸易订单",
+                    role=TaskRole.CONSUMER,
+                    default_tier=PriorityTier.P1,
+                    default_order=11,
+                    priority_group="island.cargo",
+                    finish_scope=FinishScope.CYCLE,
+                    demand_source="trade",
+                    leaves_clean_hud=False,
+                ),
+                execute_fn=_exec_berth_2,
             ),
         )
 
-        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-            executed.append(task_id)
-            if task_id == "island.cargo:berth_1":
-                raise RuntimeError("1号泊位货箱模板匹配异常")
-            # 2号泊位正常发船，进入非持久化内存返航倒计时（30 分钟）
-            return TaskExecutionOutcome.waiting_schedule(
-                wake_at_ms=ctx.now_ms() + 1_800_000,
-                persistent=False,
-                made_progress=True,
+    def _exec_fac_degrade(ctx: CycleContext) -> TaskExecutionOutcome:
+        executed.append("island.factory:produce")
+        ctx.degradation.mark_degraded(
+            DegradedBuildingRecord(
+                building_name="材料厂",
+                module_card="工厂",
+                reason="建筑气泡被遮挡",
+                stage="factory_loop",
+                recorded_at_ms=ctx.now_ms(),
             )
+        )
+        raise RuntimeError("建材厂面板切换超时")
 
     class FactoryWithBuildingAndTaskDegradeModule(BaseGameplayModule):
         descriptor = ModuleDescriptor(module_id="island.factory", target_card="工厂")
-        tasks = (
-            TaskDescriptor(
-                task_id="island.factory:produce",
-                display_name="工厂排产",
-                role=TaskRole.PRODUCER,
-                default_tier=PriorityTier.P2,
-                default_order=10,
-                supplies_categories=("crafted",),
+        units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="island.factory:produce",
+                    display_name="工厂排产",
+                    role=TaskRole.PRODUCER,
+                    default_tier=PriorityTier.P2,
+                    default_order=10,
+                    supplies_categories=("crafted",),
+                    leaves_clean_hud=False,
+                ),
+                execute_fn=_exec_fac_degrade,
             ),
         )
-
-        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-            executed.append(task_id)
-            ctx.degradation.mark_degraded(
-                DegradedBuildingRecord(
-                    building_name="材料厂",
-                    module_card="工厂",
-                    reason="建筑气泡被遮挡",
-                    stage="factory_loop",
-                    recorded_at_ms=ctx.now_ms(),
-                )
-            )
-            raise RuntimeError("建材厂面板切换超时")
 
         def build_card(self, ctx: CycleContext) -> CardContribution:
             return CardContribution(
@@ -1585,64 +1690,79 @@ async def test_hot_reload_config_update_p2_opportunistic_fallback_fifo_tiebreak_
     clock_ms = 1_765_800_000_000
     extra_enabled = {"cityWar.core:battle": False}
 
+    from tests.helpers.autonomous_stubs import FunctionTaskUnit
+
+    def _exec_cargo_merge(ctx: CycleContext) -> TaskExecutionOutcome:
+        ctx.ledger.set_task_demands("island.cargo:berth_1", {"烤鱼": 1}, require_full_completion=True)
+        return TaskExecutionOutcome.waiting_resource(
+            peer_outcomes={
+                "island.cargo:berth_2": TaskExecutionOutcome.waiting_schedule(
+                    wake_at_ms=ctx.now_ms() + 600_000,
+                    persistent=False,
+                    made_progress=True,
+                )
+            }
+        )
+
     class CargoTwoBerthsMod(BaseGameplayModule):
         descriptor = ModuleDescriptor(
             module_id="island.cargo",
             target_card="贸易港口",
             demand_source="trade",
         )
-        tasks = (
-            TaskDescriptor(
-                task_id="island.cargo:berth_1",
-                display_name="贸易订单·1号泊位",
-                group_display_name="贸易订单",
-                role=TaskRole.CONSUMER,
-                default_tier=PriorityTier.P1,
-                default_order=10,
-                priority_group="island.cargo",
-                demand_source="trade",
+        units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="island.cargo:berth_1",
+                    display_name="贸易订单·1号泊位",
+                    group_display_name="贸易订单",
+                    role=TaskRole.CONSUMER,
+                    default_tier=PriorityTier.P1,
+                    default_order=10,
+                    priority_group="island.cargo",
+                    panel_group="island.cargo:port",
+                    demand_source="trade",
+                    leaves_clean_hud=False,
+                ),
+                execute_fn=_exec_cargo_merge,
             ),
-            TaskDescriptor(
-                task_id="island.cargo:berth_2",
-                display_name="贸易订单·2号泊位",
-                group_display_name="贸易订单",
-                role=TaskRole.CONSUMER,
-                default_tier=PriorityTier.P1,
-                default_order=11,
-                priority_group="island.cargo",
-                demand_source="trade",
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="island.cargo:berth_2",
+                    display_name="贸易订单·2号泊位",
+                    group_display_name="贸易订单",
+                    role=TaskRole.CONSUMER,
+                    default_tier=PriorityTier.P1,
+                    default_order=11,
+                    priority_group="island.cargo",
+                    panel_group="island.cargo:port",
+                    demand_source="trade",
+                    leaves_clean_hud=False,
+                ),
+                execute_fn=_exec_cargo_merge,
             ),
         )
 
-        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-            # 1号泊位进港顺手合并处理2号泊位（berth_2 发船进入返航定时等待）
-            ctx.ledger.set_task_demands("island.cargo:berth_1", {"烤鱼": 1}, require_full_completion=True)
-            return TaskExecutionOutcome.waiting_resource(
-                peer_outcomes={
-                    "island.cargo:berth_2": TaskExecutionOutcome.waiting_schedule(
-                        wake_at_ms=ctx.now_ms() + 600_000,
-                        persistent=False,
-                        made_progress=True,
-                    )
-                }
-            )
+    def _exec_guild(ctx: CycleContext) -> TaskExecutionOutcome:
+        ctx.ledger.set_task_demands("guild.order:recruit", {"布匹": 1}, require_full_completion=True)
+        return TaskExecutionOutcome.waiting_resource()
 
     class GuildMod(BaseGameplayModule):
         descriptor = ModuleDescriptor(module_id="guild.order", target_card="联盟", demand_source="guild")
-        tasks = (
-            TaskDescriptor(
-                task_id="guild.order:recruit",
-                display_name="联盟募兵",
-                role=TaskRole.CONSUMER,
-                default_tier=PriorityTier.P1,
-                default_order=20,
-                demand_source="guild",
+        units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="guild.order:recruit",
+                    display_name="联盟募兵",
+                    role=TaskRole.CONSUMER,
+                    default_tier=PriorityTier.P1,
+                    default_order=20,
+                    demand_source="guild",
+                    leaves_clean_hud=False,
+                ),
+                execute_fn=_exec_guild,
             ),
         )
-
-        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-            ctx.ledger.set_task_demands("guild.order:recruit", {"布匹": 1}, require_full_completion=True)
-            return TaskExecutionOutcome.waiting_resource()
 
     class ResidentOpportunisticMod(BaseGameplayModule):
         descriptor = ModuleDescriptor(
@@ -1651,132 +1771,143 @@ async def test_hot_reload_config_update_p2_opportunistic_fallback_fifo_tiebreak_
             demand_source="resident",
             establishes_reservation=False,
         )
-        tasks = (
-            TaskDescriptor(
-                task_id="island.resident:deliver",
-                display_name="居民订单",
-                role=TaskRole.CONSUMER,
-                default_tier=PriorityTier.P1,
-                default_order=30,
-                demand_source="resident",
-                establishes_reservation=False,
+        units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="island.resident:deliver",
+                    display_name="居民订单",
+                    role=TaskRole.CONSUMER,
+                    default_tier=PriorityTier.P1,
+                    default_order=30,
+                    demand_source="resident",
+                    establishes_reservation=False,
+                    leaves_clean_hud=False,
+                ),
+                execute_fn=lambda _c: TaskExecutionOutcome.completed(made_progress=False),
             ),
         )
-
-        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-            return TaskExecutionOutcome.completed(made_progress=False)
 
     class SalvageMod(BaseGameplayModule):
         descriptor = ModuleDescriptor(module_id="island.gather.salvage", target_card="资源")
-        tasks = (
-            TaskDescriptor(
-                task_id="island.gather.salvage:collect",
-                display_name="拾荒补采",
-                role=TaskRole.GATHERER,
-                default_tier=PriorityTier.P3,
-                default_order=80,  # default_order 比钓鱼(85)更靠前
-                supplies_categories=("gatherable",),
-                gather_method="拾荒",
-                preemptible=True,
+        units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="island.gather.salvage:collect",
+                    display_name="拾荒补采",
+                    role=TaskRole.GATHERER,
+                    default_tier=PriorityTier.P3,
+                    default_order=80,  # default_order 比钓鱼(85)更靠前
+                    supplies_categories=("gatherable",),
+                    gather_method="拾荒",
+                    preemptible=True,
+                    leaves_clean_hud=False,
+                ),
+                execute_fn=lambda _c: TaskExecutionOutcome.completed(made_progress=False),
             ),
         )
-
-        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-            return TaskExecutionOutcome.completed(made_progress=False)
 
     class FishingMod(BaseGameplayModule):
         descriptor = ModuleDescriptor(module_id="island.gather.fishing", target_card="资源")
-        tasks = (
-            TaskDescriptor(
-                task_id="island.gather.fishing:collect",
-                display_name="钓鱼补采",
-                role=TaskRole.GATHERER,
-                default_tier=PriorityTier.P3,
-                default_order=85,
-                supplies_categories=("gatherable",),
-                gather_method="钓鱼",
-                preemptible=True,
+        units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="island.gather.fishing:collect",
+                    display_name="钓鱼补采",
+                    role=TaskRole.GATHERER,
+                    default_tier=PriorityTier.P3,
+                    default_order=85,
+                    supplies_categories=("gatherable",),
+                    gather_method="钓鱼",
+                    preemptible=True,
+                    leaves_clean_hud=False,
+                ),
+                execute_fn=lambda _c: TaskExecutionOutcome.completed(made_progress=False),
             ),
         )
 
-        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-            return TaskExecutionOutcome.completed(made_progress=False)
+    async def _exec_a_task(ctx: CycleContext) -> TaskExecutionOutcome:
+        # 运行期间热更新开启 P0 城战任务 -> 立即触发跨档软抢占！
+        extra_enabled["cityWar.core:battle"] = True
+        new_cfg = copy.deepcopy(ctx.desired_config)
+        new_proj = project_scheduling_config(new_cfg, module_registry=reg)
+        await scheduler.apply_config_update(
+            ctx,
+            desired_config=new_cfg,
+            projection=new_proj,
+            changed_task_ids=("welfare.daily:z_task",),
+        )
+        assert ctx.should_preempt() is True
+        return TaskExecutionOutcome.preempted()
 
     class TieBreakStandaloneMod(BaseGameplayModule):
         descriptor = ModuleDescriptor(module_id="welfare.daily", target_card="福利")
-        tasks = (
-            TaskDescriptor(
-                task_id="welfare.daily:z_task",
-                display_name="同序Z",
-                role=TaskRole.STANDALONE,
-                default_tier=PriorityTier.P3,
-                default_order=50,
-                preemptible=True,
+        units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="welfare.daily:z_task",
+                    display_name="同序Z",
+                    role=TaskRole.STANDALONE,
+                    default_tier=PriorityTier.P3,
+                    default_order=50,
+                    preemptible=True,
+                    leaves_clean_hud=False,
+                ),
+                execute_fn=lambda _c: TaskExecutionOutcome.completed(made_progress=True),
             ),
-            TaskDescriptor(
-                task_id="welfare.daily:a_task",
-                display_name="同序A",
-                role=TaskRole.STANDALONE,
-                default_tier=PriorityTier.P3,
-                default_order=50,
-                preemptible=True,
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="welfare.daily:a_task",
+                    display_name="同序A",
+                    role=TaskRole.STANDALONE,
+                    default_tier=PriorityTier.P3,
+                    default_order=50,
+                    preemptible=True,
+                    leaves_clean_hud=False,
+                ),
+                execute_fn=_exec_a_task,
             ),
         )
-
-        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-            if task_id == "welfare.daily:a_task":
-                # 运行期间热更新开启 P0 城战任务 -> 立即触发跨档软抢占！
-                extra_enabled["cityWar.core:battle"] = True
-                new_cfg = copy.deepcopy(ctx.desired_config)
-                new_proj = project_scheduling_config(new_cfg, module_registry=reg)
-                await scheduler.apply_config_update(
-                    ctx,
-                    desired_config=new_cfg,
-                    projection=new_proj,
-                    changed_task_ids=("welfare.daily:z_task",),
-                )
-                assert ctx.should_preempt() is True
-                return TaskExecutionOutcome.preempted()
-            return TaskExecutionOutcome.completed(made_progress=True)
 
     class CityWarP0ScheduleMod(BaseGameplayModule):
         descriptor = ModuleDescriptor(module_id="cityWar.core", target_card="城战")
-        tasks = (
-            TaskDescriptor(
-                task_id="cityWar.core:battle",
-                display_name="城战定时",
-                role=TaskRole.STANDALONE,
-                default_tier=PriorityTier.P0,
-                default_order=10,
+        units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="cityWar.core:battle",
+                    display_name="城战定时",
+                    role=TaskRole.STANDALONE,
+                    default_tier=PriorityTier.P0,
+                    default_order=10,
+                    leaves_clean_hud=False,
+                ),
+                eligibility_fn=lambda _v: (
+                    TaskEligibility.runnable()
+                    if extra_enabled["cityWar.core:battle"]
+                    else TaskEligibility.disabled()
+                ),
+                execute_fn=lambda c: TaskExecutionOutcome.waiting_schedule(
+                    wake_at_ms=c.now_ms() + 180_000,
+                    persistent=True,
+                ),
             ),
         )
-
-        def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
-            if not extra_enabled["cityWar.core:battle"]:
-                return TaskEligibility.disabled()
-            return TaskEligibility.runnable()
-
-        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-            return TaskExecutionOutcome.waiting_schedule(
-                wake_at_ms=ctx.now_ms() + 180_000,
-                persistent=True,
-            )
 
     class FactorySupplyMod(BaseGameplayModule):
         descriptor = ModuleDescriptor(module_id="island.factory", target_card="工厂")
-        tasks = (
-            TaskDescriptor(
-                task_id="island.factory:produce",
-                display_name="工厂排产",
-                role=TaskRole.PRODUCER,
-                default_tier=PriorityTier.P2,
-                default_order=20,
-                supplies_categories=("crafted",),
+        units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="island.factory:produce",
+                    display_name="工厂排产",
+                    role=TaskRole.PRODUCER,
+                    default_tier=PriorityTier.P2,
+                    default_order=20,
+                    supplies_categories=("crafted",),
+                    leaves_clean_hud=False,
+                ),
+                execute_fn=lambda _c: TaskExecutionOutcome.completed(made_progress=False),
             ),
         )
-
-        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-            return TaskExecutionOutcome.completed(made_progress=False)
 
     reg = ModuleRegistry(
         [
@@ -1928,6 +2059,8 @@ def test_derive_supply_inheritance_resolves_source_descriptors_once_without_look
     from backend.engine.scheduling_projector import project_scheduling_config
     from backend.schema.assets import load_static_asset_bundle
 
+    from tests.helpers.autonomous_stubs import FunctionTaskUnit
+
     class CargoMod(BaseGameplayModule):
         descriptor = ModuleDescriptor(
             module_id="island.cargo",
@@ -1935,19 +2068,21 @@ def test_derive_supply_inheritance_resolves_source_descriptors_once_without_look
             demand_source="trade",
             establishes_reservation=True,
         )
-        tasks = (
-            TaskDescriptor(
-                task_id="island.cargo:berth_1",
-                display_name="贸易订单·1号泊位",
-                group_display_name="贸易订单",
-                role=TaskRole.CONSUMER,
-                default_tier=PriorityTier.P1,
-                default_order=11,
-                priority_group="island.cargo",
-                finish_scope=FinishScope.CYCLE,
-                requires_fresh_ledger=True,
-                demand_source="trade",
-                establishes_reservation=True,
+        units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="island.cargo:berth_1",
+                    display_name="贸易订单·1号泊位",
+                    group_display_name="贸易订单",
+                    role=TaskRole.CONSUMER,
+                    default_tier=PriorityTier.P1,
+                    default_order=11,
+                    priority_group="island.cargo",
+                    finish_scope=FinishScope.CYCLE,
+                    demand_source="trade",
+                    establishes_reservation=True,
+                    leaves_clean_hud=False,
+                )
             ),
         )
 
@@ -1958,17 +2093,19 @@ def test_derive_supply_inheritance_resolves_source_descriptors_once_without_look
             demand_source="guild",
             establishes_reservation=True,
         )
-        tasks = (
-            TaskDescriptor(
-                task_id="guild.order:recruit",
-                display_name="联盟募兵",
-                role=TaskRole.CONSUMER,
-                default_tier=PriorityTier.P1,
-                default_order=20,
-                finish_scope=FinishScope.DAILY,
-                requires_fresh_ledger=True,
-                demand_source="guild",
-                establishes_reservation=True,
+        units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="guild.order:recruit",
+                    display_name="联盟募兵",
+                    role=TaskRole.CONSUMER,
+                    default_tier=PriorityTier.P1,
+                    default_order=20,
+                    finish_scope=FinishScope.DAILY,
+                    demand_source="guild",
+                    establishes_reservation=True,
+                    leaves_clean_hud=False,
+                )
             ),
         )
 
@@ -1977,16 +2114,18 @@ def test_derive_supply_inheritance_resolves_source_descriptors_once_without_look
             module_id="island.factory",
             target_card="生产建筑",
         )
-        tasks = (
-            TaskDescriptor(
-                task_id="island.factory:produce",
-                display_name="生产建筑排产",
-                role=TaskRole.PRODUCER,
-                default_tier=PriorityTier.P2,
-                default_order=20,
-                finish_scope=FinishScope.CYCLE,
-                requires_fresh_ledger=True,
-                supplies_categories=("crafted",),
+        units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="island.factory:produce",
+                    display_name="生产建筑排产",
+                    role=TaskRole.PRODUCER,
+                    default_tier=PriorityTier.P2,
+                    default_order=20,
+                    finish_scope=FinishScope.CYCLE,
+                    supplies_categories=("crafted",),
+                    leaves_clean_hud=False,
+                )
             ),
         )
 

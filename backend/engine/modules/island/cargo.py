@@ -222,19 +222,17 @@ def _consume_trade_stock(
         return 0
     ledger = getattr(ctx, "ledger", None)
     if ledger is None:
-        leg = _legacy_ctx(ctx)
-        if leg is not None:
-            return leg.consume_free_inventory("trade", clean_item, qty)
         return 0
     avail = available_stock_for_task(ctx, task_id, "trade", clean_item)
     consumed = min(avail, qty)
     if consumed > 0:
         ledger.record_stock_delta({clean_item: -consumed})
-        leg = _legacy_ctx(ctx)
-        if leg is not None:
-            src_map = leg.consumed_inventory_by_source.setdefault("trade", {})
-            src_map[clean_item] = src_map.get(clean_item, 0) + consumed
-            sync_context_from_shared_ledger(leg)
+        consumed_by_src = ctx.get_output("_consumed_inventory_by_source")
+        if not isinstance(consumed_by_src, dict):
+            consumed_by_src = {}
+            ctx.set_output("_consumed_inventory_by_source", consumed_by_src)
+        src_map = consumed_by_src.setdefault("trade", {})
+        src_map[clean_item] = src_map.get(clean_item, 0) + consumed
     return consumed
 
 
@@ -278,7 +276,6 @@ def _make_cargo_berth_descriptor(berth_idx: int) -> TaskDescriptor:
         priority_group="island.cargo",
         panel_group="island.cargo",
         finish_scope=FinishScope.CYCLE,
-        requires_fresh_ledger=True,
         demand_source="trade",
         establishes_reservation=True,
         preemptible=True,
@@ -293,6 +290,21 @@ def _make_cargo_berth_descriptor(berth_idx: int) -> TaskDescriptor:
                 fact_key=FACT_FACTORY_SNAPSHOT,
                 hard=True,
                 description="需要工厂收货与库存快照建立履约账本",
+            ),
+            FactRequirement(
+                fact_key="island.farm:plots",
+                hard=False,
+                description="软依赖农田收割（若开启则先收割作物入库，关闭/降级不阻塞）",
+            ),
+            FactRequirement(
+                fact_key="island.basic:fixed_reduction",
+                hard=False,
+                description="软依赖当日固定减时校准（用于秒产与长耗时缺口分账，已校准/未注册不阻塞）",
+            ),
+            FactRequirement(
+                fact_key="island.building:collector",
+                hard=False,
+                description="软依赖资源收集器（若开启则先收取被动原料，关闭/降级不阻塞）",
             ),
         ),
     )
@@ -406,9 +418,6 @@ class IslandCargoBerthTask(BaseAutonomousTask):
         wait_s = _settle_s(ctx)
         depart_s = _ship_depart_settle_s(ctx)
         _sync_ledger_if_legacy(ctx)
-        leg = _legacy_ctx(ctx)
-        if leg is not None:
-            leg.prepare_fulfillment_ledger()
 
         daily_limit = _resolve_daily_load_limit(ctx)
         now_ms = live_now_ms(ctx)
@@ -1071,25 +1080,28 @@ class IslandCargoModule(BaseGameplayModule):
     def task_units(self) -> tuple[AutonomousTaskUnit, ...]:
         return self._units
 
-    def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
-        unit = self._units_by_id.get(task_id)
-        if unit is None:
-            return TaskEligibility.disabled(f"未知贸易泊位任务: {task_id}")
-        return unit.evaluate_eligibility(EligibilityView.from_context(ctx))
+    def on_guard_recovered(
+        self,
+        ctx: CycleContext,
+        *,
+        clear_ephemeral_schedules: bool = False,
+    ) -> None:
+        """人工中断恢复时清除贸易港口卡片上下文中的单船内存返航倒计时。"""
+        if not clear_ephemeral_schedules:
+            return
+        prev_trade = ctx.get_module_output(self.descriptor.module_id)
+        if not isinstance(prev_trade, TradeFulfillmentResult) or not prev_trade.berths:
+            return
+        from dataclasses import replace
 
-    async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-        unit = self._units_by_id.get(task_id)
-        if unit is None:
-            raise ValueError(f"非法贸易泊位 task_id: {task_id!r}")
-        from backend.engine.core.executor import TaskPipelineExecutor
-
-        report = await TaskPipelineExecutor().run_task_unit(
-            unit,
-            ctx,
-            skip_preflight=True,
-            module_card=self.descriptor.target_card,
+        cleaned_berths = tuple(
+            replace(b, arrival_at_ms=None) if b.arrival_at_ms is not None else b
+            for b in prev_trade.berths
         )
-        return report.outcome
+        ctx.set_module_output(
+            self.descriptor.module_id,
+            replace(prev_trade, berths=cleaned_berths),
+        )
 
     def build_card(self, ctx: CycleContext) -> CardContribution:
         now_ms = ctx.now_ms()

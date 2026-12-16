@@ -46,7 +46,6 @@ from backend.engine.core import (
 from backend.engine.core import card_assembler as card_assembler_mod
 from backend.engine.core import contracts as contracts_mod
 from backend.engine.core import registry as registry_mod
-from backend.engine.modules.island.basic import observe_clean_hud_baseline
 from backend.engine.modules.island.farm import IslandFarmModule
 from backend.engine.modules.island.gather import GATHER_AUTO_GEAR_ROI, IslandSalvageModule
 from backend.engine.protocol import EngineSink
@@ -59,6 +58,7 @@ from backend.vision.calibration import REF_WIN_H, REF_WIN_W
 from backend.vision.ports import OcrLine
 from backend.vision.templates import VisionTemplateStore
 from backend.vision.testing import build_offline_platform_ports
+from tests.helpers.autonomous_stubs import FunctionTaskUnit
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
@@ -780,22 +780,28 @@ async def test_e2e_scenario2_progress_driven_loop_bounded_cascades_and_6_deadloc
             demand_source="resident",
             establishes_reservation=False,
         )
-        tasks = (
-            TaskDescriptor(
-                task_id="island.resident:deliver",
-                display_name="居民订单交付",
-                role=TaskRole.CONSUMER,
-                demand_source="resident",
-                establishes_reservation=False,
-                default_tier=PriorityTier.P1,
-                default_order=30,
-                finish_scope=FinishScope.CYCLE,
-                requires_fresh_ledger=True,
-            ),
-        )
 
-        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
+        def __init__(self) -> None:
+            self.units = (
+                FunctionTaskUnit(
+                    TaskDescriptor(
+                        task_id="island.resident:deliver",
+                        display_name="居民订单交付",
+                        role=TaskRole.CONSUMER,
+                        demand_source="resident",
+                        establishes_reservation=False,
+                        default_tier=PriorityTier.P1,
+                        default_order=30,
+                        finish_scope=FinishScope.CYCLE,
+                        leaves_clean_hud=False,
+                    ),
+                    execute_fn=self._exec_deliver,
+                ),
+            )
+
+        async def _exec_deliver(self, ctx: CycleContext) -> TaskExecutionOutcome:
             assert ctx.ledger is not None
+            task_id = "island.resident:deliver"
             resident_waves["count"] += 1
             if ctx.ledger.stock.get("布匹", 0) >= 2:
                 ctx.ledger.record_stock_delta({"布匹": -2})
@@ -816,21 +822,25 @@ async def test_e2e_scenario2_progress_driven_loop_bounded_cascades_and_6_deadloc
 
     class _LoopFactoryMod(BaseGameplayModule):
         descriptor = ModuleDescriptor(module_id="island.factory", target_card="工厂")
-        tasks = (
-            TaskDescriptor(
-                task_id="island.factory:produce",
-                display_name="工厂生产",
-                role=TaskRole.PRODUCER,
-                supplies_categories=("crafted",),
-                default_tier=PriorityTier.P2,
-                default_order=20,
-                finish_scope=FinishScope.CYCLE,
-                requires_fresh_ledger=True,
-            ),
-        )
 
-        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-            _ = task_id
+        def __init__(self) -> None:
+            self.units = (
+                FunctionTaskUnit(
+                    TaskDescriptor(
+                        task_id="island.factory:produce",
+                        display_name="工厂生产",
+                        role=TaskRole.PRODUCER,
+                        supplies_categories=("crafted",),
+                        default_tier=PriorityTier.P2,
+                        default_order=20,
+                        finish_scope=FinishScope.CYCLE,
+                        leaves_clean_hud=False,
+                    ),
+                    execute_fn=self._exec_produce,
+                ),
+            )
+
+        async def _exec_produce(self, ctx: CycleContext) -> TaskExecutionOutcome:
             assert ctx.ledger is not None
             factory_waves["count"] += 1
             # 生产 2 件布匹并顺带产出小麦种子（尝试触发选种->农田回唤）
@@ -841,21 +851,26 @@ async def test_e2e_scenario2_progress_driven_loop_bounded_cascades_and_6_deadloc
 
     class _BoundedFarmMod(BaseGameplayModule):
         descriptor = ModuleDescriptor(module_id="island.farm", target_card="农田")
-        tasks = (
-            TaskDescriptor(
-                task_id="island.farm:replant",
-                display_name="农田补种",
-                role=TaskRole.PRODUCER,
-                supplies_categories=("crop",),
-                default_tier=PriorityTier.P2,
-                default_order=10,
-                finish_scope=FinishScope.CYCLE,
-                requires_fresh_ledger=True,
-            ),
-        )
 
-        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-            _ = task_id, ctx
+        def __init__(self) -> None:
+            self.units = (
+                FunctionTaskUnit(
+                    TaskDescriptor(
+                        task_id="island.farm:replant",
+                        display_name="农田补种",
+                        role=TaskRole.PRODUCER,
+                        supplies_categories=("crop",),
+                        default_tier=PriorityTier.P2,
+                        default_order=10,
+                        finish_scope=FinishScope.CYCLE,
+                        leaves_clean_hud=False,
+                    ),
+                    execute_fn=self._exec_replant,
+                ),
+            )
+
+        async def _exec_replant(self, ctx: CycleContext) -> TaskExecutionOutcome:
+            _ = ctx
             farm_waves["count"] += 1
             return TaskExecutionOutcome.completed(
                 finish_scope=FinishScope.CYCLE, made_progress=False
@@ -911,16 +926,19 @@ async def test_e2e_scenario2_progress_driven_loop_bounded_cascades_and_6_deadloc
             demand_source="trade",
             establishes_reservation=True,
         )
-        tasks = (
-            TaskDescriptor(
-                task_id="island.cargo:berth_1",
-                display_name="贸易泊位1",
-                role=TaskRole.CONSUMER,
-                demand_source="trade",
-                establishes_reservation=True,
-                default_tier=PriorityTier.P1,
-                default_order=10,
-                finish_scope=FinishScope.CYCLE,
+        units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="island.cargo:berth_1",
+                    display_name="贸易泊位1",
+                    role=TaskRole.CONSUMER,
+                    demand_source="trade",
+                    establishes_reservation=True,
+                    default_tier=PriorityTier.P1,
+                    default_order=10,
+                    finish_scope=FinishScope.CYCLE,
+                    leaves_clean_hud=False,
+                ),
             ),
         )
 
@@ -1062,40 +1080,52 @@ async def test_e2e_scenario3_gather_soft_preempt_50ms_slice_clean_hud_delta_and_
 
     class _ScheduledProbeModule(BaseGameplayModule):
         descriptor = ModuleDescriptor(module_id="activity.probe", target_card="", priority=1)
-        tasks = (
-            TaskDescriptor(
-                task_id="activity.probe:p1_non_urgent",
-                display_name="P1 非紧急定时任务",
-                role=TaskRole.STANDALONE,
-                default_tier=PriorityTier.P1,
-                default_order=10,
-                finish_scope=FinishScope.CYCLE,
-            ),
-            TaskDescriptor(
-                task_id="activity.probe:p0_urgent",
-                display_name="P0 强时效活动",
-                role=TaskRole.STANDALONE,
-                default_tier=PriorityTier.P0,
-                default_order=1,
-                finish_scope=FinishScope.CYCLE,
-            ),
-        )
 
-        def _are_managed_materials_full(self, ctx: CycleContext) -> bool:
-            _ = ctx
-            return warehouse_full["done"]
+        def __init__(self) -> None:
+            self.units = (
+                FunctionTaskUnit(
+                    TaskDescriptor(
+                        task_id="activity.probe:p1_non_urgent",
+                        display_name="P1 非紧急定时任务",
+                        role=TaskRole.STANDALONE,
+                        default_tier=PriorityTier.P1,
+                        default_order=10,
+                        finish_scope=FinishScope.CYCLE,
+                        leaves_clean_hud=False,
+                    ),
+                    eligibility_fn=lambda v: (
+                        TaskEligibility.waiting_schedule(p1_wake_at, reason="wait_p1")
+                        if v.now_ms < p1_wake_at
+                        else TaskEligibility.runnable()
+                    ),
+                    execute_fn=self._exec_factory("activity.probe:p1_non_urgent"),
+                ),
+                FunctionTaskUnit(
+                    TaskDescriptor(
+                        task_id="activity.probe:p0_urgent",
+                        display_name="P0 强时效活动",
+                        role=TaskRole.STANDALONE,
+                        default_tier=PriorityTier.P0,
+                        default_order=1,
+                        finish_scope=FinishScope.CYCLE,
+                        leaves_clean_hud=False,
+                    ),
+                    eligibility_fn=lambda v: (
+                        TaskEligibility.waiting_schedule(p0_wake_at, reason="wait_p0")
+                        if v.now_ms < p0_wake_at
+                        else TaskEligibility.runnable()
+                    ),
+                    execute_fn=self._exec_factory("activity.probe:p0_urgent"),
+                ),
+            )
 
-        def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
-            now = ctx.now_ms()
-            if task_id == "activity.probe:p1_non_urgent" and now < p1_wake_at:
-                return TaskEligibility.waiting_schedule(p1_wake_at, reason="wait_p1")
-            if task_id == "activity.probe:p0_urgent" and now < p0_wake_at:
-                return TaskEligibility.waiting_schedule(p0_wake_at, reason="wait_p0")
-            return TaskEligibility.runnable()
+        @staticmethod
+        def _exec_factory(tid: str):
+            async def _exec(ctx: CycleContext) -> TaskExecutionOutcome:
+                exec_order.append((tid, ctx.now_ms() - t0_ms))
+                return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
 
-        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-            exec_order.append((task_id, ctx.now_ms() - t0_ms))
-            return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
+            return _exec
 
     salvage = IslandSalvageModule(exit_settle_s=0.0)
     reg = ModuleRegistry([salvage, _ScheduledProbeModule()])
@@ -1107,7 +1137,6 @@ async def test_e2e_scenario3_gather_soft_preempt_50ms_slice_clean_hud_delta_and_
         registry=reg,
         ledger=ledger,
         clock_fn=bundle.clock.now_ms,
-        base_observation_fn=observe_clean_hud_baseline,
     )
     ctx = CycleContext.for_snapshot(
         account_id=account_id,
@@ -1138,7 +1167,7 @@ async def test_e2e_scenario3_gather_soft_preempt_50ms_slice_clean_hud_delta_and_
     assert 3_000 <= elapsed_ms <= 6_000, f"P0 软抢占应在 3s~6s 内退出，实际 {elapsed_ms}ms"
     # 退回干净 HUD 后零点击复采真实增量木材+120 并同步至共享账本
     assert ledger.stock["木材"] == 320
-    assert ctx.gained_materials.get("木材") == 120
+    assert (ctx.get_output("island.gather:_gained_materials") or {}).get("木材") == 120
 
     # 紧接着下一步必先执行 P0 强时效任务，而非 P1
     step2 = await sched.step_once(ctx)
@@ -1178,61 +1207,79 @@ async def test_e2e_scenario4_quiescent_5_10m_cooldown_p0_lightweight_and_t_regul
 
     class _CooldownTestMod(BaseGameplayModule):
         descriptor = ModuleDescriptor(module_id="test.cd_suite", target_card="", priority=10)
-        tasks = (
-            TaskDescriptor(
-                task_id="test.cd_suite:p0_event",
-                display_name="P0 定时抢占任务",
-                role=TaskRole.STANDALONE,
-                default_tier=PriorityTier.P0,
-                default_order=1,
-                finish_scope=FinishScope.CYCLE,
-            ),
-            TaskDescriptor(
-                task_id="test.cd_suite:regular_work",
-                display_name="常规巡检任务",
-                role=TaskRole.STANDALONE,
-                default_tier=PriorityTier.P2,
-                default_order=10,
-                finish_scope=FinishScope.CYCLE,
-            ),
-            TaskDescriptor(
-                task_id="test.cd_suite:idle_fill",
-                display_name="队列静止前空闲补满",
-                role=TaskRole.GATHERER,
-                supplies_categories=("gatherable",),
-                default_tier=PriorityTier.P3,
-                default_order=50,
-                finish_scope=FinishScope.CYCLE,
-                idle_fill_before_quiescence=True,
-            ),
-        )
 
-        def _are_managed_materials_full(self, ctx: CycleContext) -> bool:
-            _ = ctx
-            return warehouse_full["done"]
+        def __init__(self) -> None:
+            self.units = (
+                FunctionTaskUnit(
+                    TaskDescriptor(
+                        task_id="test.cd_suite:p0_event",
+                        display_name="P0 定时抢占任务",
+                        role=TaskRole.STANDALONE,
+                        default_tier=PriorityTier.P0,
+                        default_order=1,
+                        finish_scope=FinishScope.CYCLE,
+                        leaves_clean_hud=False,
+                    ),
+                    eligibility_fn=lambda v: (
+                        TaskEligibility.waiting_schedule(p0_next_due["ms"], reason="wait_p0")
+                        if v.now_ms < p0_next_due["ms"]
+                        else TaskEligibility.runnable()
+                    ),
+                    execute_fn=self._exec_p0,
+                ),
+                FunctionTaskUnit(
+                    TaskDescriptor(
+                        task_id="test.cd_suite:regular_work",
+                        display_name="常规巡检任务",
+                        role=TaskRole.STANDALONE,
+                        default_tier=PriorityTier.P2,
+                        default_order=10,
+                        finish_scope=FinishScope.CYCLE,
+                        leaves_clean_hud=False,
+                    ),
+                    execute_fn=self._exec_regular,
+                ),
+                FunctionTaskUnit(
+                    TaskDescriptor(
+                        task_id="test.cd_suite:idle_fill",
+                        display_name="队列静止前空闲补满",
+                        role=TaskRole.GATHERER,
+                        supplies_categories=("gatherable",),
+                        default_tier=PriorityTier.P3,
+                        default_order=50,
+                        finish_scope=FinishScope.CYCLE,
+                        idle_fill_before_quiescence=True,
+                        leaves_clean_hud=False,
+                    ),
+                    eligibility_fn=lambda _v: (
+                        TaskEligibility.finished_cycle("warehouse_full")
+                        if warehouse_full["done"]
+                        else TaskEligibility.runnable()
+                    ),
+                    has_idle_work_fn=lambda _ctx: not warehouse_full["done"],
+                    execute_fn=self._exec_idle,
+                ),
+            )
 
-        def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
-            if task_id == "test.cd_suite:p0_event" and ctx.now_ms() < p0_next_due["ms"]:
-                return TaskEligibility.waiting_schedule(p0_next_due["ms"], reason="wait_p0")
-            if task_id == "test.cd_suite:idle_fill" and warehouse_full["done"]:
-                return TaskEligibility.finished_cycle("warehouse_full")
-            return TaskEligibility.runnable()
+        async def _exec_p0(self, ctx: CycleContext) -> TaskExecutionOutcome:
+            run_log.append("test.cd_suite:p0_event")
+            if p0_sleep_s["s"] > 0:
+                bundle.clock.advance(p0_sleep_s["s"])
+                warehouse_full["done"] = False
+            next_ms = ctx.now_ms() + 180_000  # 3 分钟后再来一次
+            p0_next_due["ms"] = next_ms
+            return TaskExecutionOutcome.waiting_schedule(next_ms, wait_summary="下次 P0")
 
-        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-            run_log.append(task_id)
-            if task_id == "test.cd_suite:p0_event":
-                if p0_sleep_s["s"] > 0:
-                    bundle.clock.advance(p0_sleep_s["s"])
-                    warehouse_full["done"] = False
-                next_ms = ctx.now_ms() + 180_000  # 3 分钟后再来一次
-                p0_next_due["ms"] = next_ms
-                return TaskExecutionOutcome.waiting_schedule(next_ms, wait_summary="下次 P0")
-            if task_id == "test.cd_suite:idle_fill":
-                warehouse_full["done"] = True
-                return TaskExecutionOutcome.completed(
-                    finish_scope=FinishScope.CYCLE, made_progress=False
-                )
+        async def _exec_regular(self, _ctx: CycleContext) -> TaskExecutionOutcome:
+            run_log.append("test.cd_suite:regular_work")
             return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
+
+        async def _exec_idle(self, _ctx: CycleContext) -> TaskExecutionOutcome:
+            run_log.append("test.cd_suite:idle_fill")
+            warehouse_full["done"] = True
+            return TaskExecutionOutcome.completed(
+                finish_scope=FinishScope.CYCLE, made_progress=False
+            )
 
     reg = ModuleRegistry([_CooldownTestMod()])
     cfg = {"basic": {"hostingTime": "00:00-24:00"}}
@@ -1318,40 +1365,46 @@ async def test_e2e_scenario5_hosting_rest_50ms_interrupt_p0_window_open_human_yi
 
     class _LongSliceAndP0Mod(BaseGameplayModule):
         descriptor = ModuleDescriptor(module_id="test.rest_suite", target_card="", priority=10)
-        tasks = (
-            TaskDescriptor(
-                task_id="test.rest_suite:long_wait",
-                display_name="跨窗长等待任务",
-                role=TaskRole.STANDALONE,
-                default_tier=PriorityTier.P2,
-                default_order=10,
-                finish_scope=FinishScope.CYCLE,
-            ),
-            TaskDescriptor(
-                task_id="test.rest_suite:p0_open",
-                display_name="开窗 P0 任务",
-                role=TaskRole.STANDALONE,
-                default_tier=PriorityTier.P0,
-                default_order=1,
-                finish_scope=FinishScope.CYCLE,
-            ),
-        )
 
-        def _are_managed_materials_full(self, ctx: CycleContext) -> bool:
-            _ = ctx
-            return warehouse_full["done"]
+        def __init__(self) -> None:
+            open_0800 = _shanghai_ms(2025, 12, 14, 8, 0)
+            self.units = (
+                FunctionTaskUnit(
+                    TaskDescriptor(
+                        task_id="test.rest_suite:long_wait",
+                        display_name="跨窗长等待任务",
+                        role=TaskRole.STANDALONE,
+                        default_tier=PriorityTier.P2,
+                        default_order=10,
+                        finish_scope=FinishScope.CYCLE,
+                        leaves_clean_hud=False,
+                    ),
+                    execute_fn=self._exec_long_wait,
+                ),
+                FunctionTaskUnit(
+                    TaskDescriptor(
+                        task_id="test.rest_suite:p0_open",
+                        display_name="开窗 P0 任务",
+                        role=TaskRole.STANDALONE,
+                        default_tier=PriorityTier.P0,
+                        default_order=1,
+                        finish_scope=FinishScope.CYCLE,
+                        leaves_clean_hud=False,
+                    ),
+                    eligibility_fn=lambda v: (
+                        TaskEligibility.waiting_schedule(open_0800, reason="wait_open")
+                        if v.now_ms < open_0800
+                        else TaskEligibility.runnable()
+                    ),
+                    execute_fn=self._exec_p0_open,
+                ),
+            )
 
-        def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
-            if task_id == "test.rest_suite:p0_open":
-                open_0800 = _shanghai_ms(2025, 12, 14, 8, 0)
-                if ctx.now_ms() < open_0800:
-                    return TaskEligibility.waiting_schedule(open_0800, reason="wait_open")
-            return TaskEligibility.runnable()
+        async def _exec_p0_open(self, _ctx: CycleContext) -> TaskExecutionOutcome:
+            p0_ran["count"] += 1
+            return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
 
-        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-            if task_id == "test.rest_suite:p0_open":
-                p0_ran["count"] += 1
-                return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
+        async def _exec_long_wait(self, ctx: CycleContext) -> TaskExecutionOutcome:
             # 模拟 60s 长耗时轮询走 50ms 切片 sleep_interruptible：跨过 22:00 须在 ~1.05s 内硬中断
             assert ctx.ports is not None and ctx.safety is not None
             ctx.ports.clock.sleep_interruptible(

@@ -37,9 +37,10 @@ from backend.engine.core import (
 )
 from backend.engine.modules.guild.order import GuildOrderModule
 from backend.engine.modules.island.cargo import IslandCargoModule
-from backend.engine.modules.island.factory import IslandFactoryModule
+from backend.engine.modules.island.factory import FACT_FACTORY_SNAPSHOT, IslandFactoryModule
 from backend.engine.modules.island.farm import IslandFarmModule
 from backend.engine.modules.island.resident import IslandResidentModule
+from backend.engine.pipeline_types import FixedReductionCalibration
 from backend.engine.protocol import EngineSink
 from backend.engine.scheduling_projector import project_scheduling_config
 from backend.schema.assets import load_static_asset_bundle
@@ -48,6 +49,7 @@ from backend.vision.calibration import REF_WIN_H, REF_WIN_W
 from backend.vision.ports import OcrLine
 from backend.vision.templates import VisionTemplateStore
 from backend.vision.testing import build_offline_platform_ports
+from tests.helpers.autonomous_stubs import FunctionTaskUnit
 
 
 def _clone_default_desired_config() -> dict[str, Any]:
@@ -119,7 +121,7 @@ async def test_core_economy_5_modules_register_8_task_descriptors_and_evaluate_e
         assert berth.priority_group == "island.cargo"
         assert berth.demand_source == "trade"
         assert berth.establishes_reservation is True
-        assert berth.requires_fresh_ledger is True
+        assert any(r.fact_key == FACT_FACTORY_SNAPSHOT for r in berth.requires_facts)
         assert berth.preemptible is True
 
     guild_t = reg.get_task("guild.order:recruit")
@@ -129,7 +131,7 @@ async def test_core_economy_5_modules_register_8_task_descriptors_and_evaluate_e
     assert guild_t.finish_scope is FinishScope.DAILY
     assert guild_t.demand_source == "guild"
     assert guild_t.establishes_reservation is True
-    assert guild_t.requires_fresh_ledger is True
+    assert any(r.fact_key == FACT_FACTORY_SNAPSHOT for r in guild_t.requires_facts)
     assert guild_t.preemptible is True
 
     res_t = reg.get_task("island.resident:deliver")
@@ -139,7 +141,7 @@ async def test_core_economy_5_modules_register_8_task_descriptors_and_evaluate_e
     assert res_t.finish_scope is FinishScope.DAILY
     assert res_t.demand_source == "resident"
     assert res_t.establishes_reservation is False
-    assert res_t.requires_fresh_ledger is True
+    assert any(r.fact_key == FACT_FACTORY_SNAPSHOT for r in res_t.requires_facts)
     assert res_t.preemptible is True
 
     replant_t = reg.get_task("island.farm:replant")
@@ -148,7 +150,7 @@ async def test_core_economy_5_modules_register_8_task_descriptors_and_evaluate_e
     assert replant_t.default_tier is PriorityTier.P2
     assert replant_t.finish_scope is FinishScope.CYCLE
     assert replant_t.supplies_categories == ("crop",)
-    assert replant_t.requires_fresh_ledger is True
+    assert any(r.fact_key == "island.farm:plots" for r in replant_t.requires_facts)
     assert replant_t.preemptible is True
 
     prod_t = reg.get_task("island.factory:produce")
@@ -157,7 +159,7 @@ async def test_core_economy_5_modules_register_8_task_descriptors_and_evaluate_e
     assert prod_t.default_tier is PriorityTier.P2
     assert prod_t.finish_scope is FinishScope.CYCLE
     assert prod_t.supplies_categories == ("crafted",)
-    assert prod_t.requires_fresh_ledger is True
+    assert any(r.fact_key == FACT_FACTORY_SNAPSHOT for r in prod_t.requires_facts)
     assert prod_t.preemptible is True
 
     # 2. 资格评估：关闭贸易开关、农田补种开关，且今日联盟募兵(5/5)与居民订单(40/40)已达上限
@@ -596,25 +598,27 @@ async def test_guild_and_resident_progress_driven_multi_round_instant_loop_caps_
         """仅在共享账本拆解出可满足制作材料净缺口时按量补足的轻量产供桩（真实工厂在 Slice 4 全量回放）。"""
 
         descriptor = ModuleDescriptor(module_id="island.factory", target_card="工厂")
-        tasks = (
-            TaskDescriptor(
-                task_id="island.factory:produce",
-                display_name="工厂排产",
-                role=TaskRole.PRODUCER,
-                default_tier=PriorityTier.P2,
-                default_order=20,
-                finish_scope=FinishScope.CYCLE,
-                requires_fresh_ledger=True,
-                supplies_categories=("crafted",),
-            ),
-        )
 
         def __init__(self, *, extra_per_item: int = 0) -> None:
             self._extra = extra_per_item
             self.rounds_executed = 0
+            self.units = (
+                FunctionTaskUnit(
+                    TaskDescriptor(
+                        task_id="island.factory:produce",
+                        display_name="工厂排产",
+                        role=TaskRole.PRODUCER,
+                        default_tier=PriorityTier.P2,
+                        default_order=20,
+                        finish_scope=FinishScope.CYCLE,
+                        supplies_categories=("crafted",),
+                        leaves_clean_hud=False,
+                    ),
+                    execute_fn=self._exec_produce,
+                ),
+            )
 
-        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-            _ = task_id
+        async def _exec_produce(self, ctx: CycleContext) -> TaskExecutionOutcome:
             plan = ctx.ledger.gap_plan if ctx.ledger is not None else None
             if plan is None or not plan.factory_net_gaps:
                 return TaskExecutionOutcome.completed(made_progress=False)
@@ -659,6 +663,8 @@ async def test_guild_and_resident_progress_driven_multi_round_instant_loop_caps_
             ("w1_wd0", f_cities_no_rec),
             ("w1_hud_wd", f_hud_s3),
             ("w1_hud_exit", f_hud_s3),
+            ("w1_f_hud_in", f_hud_s3),
+            ("w1_f_hud_exit", f_hud_s3),
             # Wave 2 Visit 1: 读第 1 单缺货 -> 登记预留与缺口 -> waiting_resource
             ("w2_v1_hud_in", f_hud_s3),
             ("w2_v1_cities", f_cities_rec),
@@ -666,6 +672,9 @@ async def test_guild_and_resident_progress_driven_multi_round_instant_loop_caps_
             ("w2_v1_wd0", f_g_ord1_short),
             ("w2_v1_hud_wd", f_hud_s3),
             ("w2_v1_hud_exit", f_hud_s3),
+            # Factory stub round 1 entry_gate + exit_gate
+            ("w2_f1_hud_in", f_hud_s3),
+            ("w2_f1_hud_exit", f_hud_s3),
             # Wave 2 Visit 2 (第 1 轮秒产后): 交第 1 单 -> post_frame 刷新出第 2 单缺货 -> 登记新缺口 -> waiting_resource
             ("w2_v2_hud_in", f_hud_s3),
             ("w2_v2_cities", f_cities_rec),
@@ -674,6 +683,9 @@ async def test_guild_and_resident_progress_driven_multi_round_instant_loop_caps_
             ("w2_v2_wd0", f_g_ord2_short),
             ("w2_v2_hud_wd", f_hud_s3),
             ("w2_v2_hud_exit", f_hud_s3),
+            # Factory stub round 2 entry_gate + exit_gate
+            ("w2_f2_hud_in", f_hud_s3),
+            ("w2_f2_hud_exit", f_hud_s3),
             # Wave 2 Visit 3 (第 2 轮秒产后): 交第 2 单 -> post_frame 刷新出第 3 单单槽 0/12 (>10) -> 单槽保护转 finished(cycle)！
             ("w2_v3_hud_in", f_hud_s3),
             ("w2_v3_cities", f_cities_rec),
@@ -818,6 +830,8 @@ async def test_guild_and_resident_progress_driven_multi_round_instant_loop_caps_
             ("r_v1_wd0", f_res_blocked_skip),
             ("r_v1_hud_wd", f_hud_s3),
             ("r_v1_hud_exit", f_hud_s3),
+            ("r_f1_hud_in", f_hud_s3),
+            ("r_f1_hud_exit", f_hud_s3),
             # Resident Visit 2 (第 1 轮秒产补出海藻酒后): Tab0 -> Tab1 -> Tab2(交海藻酒 -> 原地刷出衣服缺货) -> Tab3
             ("r_v2_hud_in", f_hud_s3),
             ("r_v2_t0", f_res_seed_reserved),
@@ -828,6 +842,8 @@ async def test_guild_and_resident_progress_driven_multi_round_instant_loop_caps_
             ("r_v2_wd0", f_res_blocked_skip),
             ("r_v2_hud_wd", f_hud_s3),
             ("r_v2_hud_exit", f_hud_s3),
+            ("r_f2_hud_in", f_hud_s3),
+            ("r_f2_hud_exit", f_hud_s3),
             # Resident Visit 3 (第 2 轮秒产补出衣服后): Tab0 -> Tab1 -> Tab2(交衣服 -> 原地刷出海藻酒×3缺货) -> Tab3
             ("r_v3_hud_in", f_hud_s3),
             ("r_v3_t0", f_res_seed_reserved),
@@ -838,6 +854,8 @@ async def test_guild_and_resident_progress_driven_multi_round_instant_loop_caps_
             ("r_v3_wd0", f_res_blocked_skip),
             ("r_v3_hud_wd", f_hud_s3),
             ("r_v3_hud_exit", f_hud_s3),
+            ("r_f3_hud_in", f_hud_s3),
+            ("r_f3_hud_exit", f_hud_s3),
             # Resident Visit 4 (第 3 轮秒产补出海藻酒后): Tab0 -> Tab1 -> Tab2(点提交意外弹缺料框 -> 安全点 ✕ 并标 no_progress) -> Tab3
             ("r_v4_hud_in", f_hud_s3),
             ("r_v4_t0", f_res_seed_reserved),
@@ -1170,34 +1188,40 @@ async def test_farm_and_factory_bootstrap_bounded_cascades_ocr_override_and_five
         ports=bundle.ports,
     )
     ctx.post_click_settle_s = 0.0
-    ctx.predicted_instant_items.update({"布匹", "衣服"})
 
     ledger = SharedResourceLedger(
         registry=reg, projection=proj, desired_config=cfg, degradation=ctx.degradation
     )
-
-    def _seed_base_raw_materials(run_ctx: CycleContext) -> None:
-        # 绿洲原种 3600 恰好够选种厂秒产 2 颗玉米种子（第 3 颗受限于 restricted_raw=0）
-        raw_base = {
+    # 绿洲原种 3600 恰好够选种厂秒产 2 颗玉米种子（第 3 颗受限于 restricted_raw=0）
+    ledger.set_inventory_snapshot(
+        stock={
             "碎布": 500,
             "塑料": 500,
             "鱼肠线": 50,
             "绿洲原种": 3600,
-        }
-        run_ctx.stock.update(raw_base)
-        if run_ctx.ledger is not None:
-            run_ctx.ledger.set_inventory_snapshot(
-                stock=run_ctx.stock,
-                in_progress=run_ctx.in_progress,
-                free_slots_by_building=run_ctx.free_slots_by_building,
-                effective_instant_items=run_ctx.effective_instant_items,
-            )
-
+        },
+        effective_instant_items={"布匹", "衣服"},
+    )
     scheduler = TaskScheduler(
         registry=reg,
         ledger=ledger,
         clock_fn=bundle.clock.now_ms,
-        base_observation_fn=_seed_base_raw_materials,
+    )
+    scheduler.fact_store.set_fact(
+        "island.basic:fixed_reduction",
+        FixedReductionCalibration(
+            day_key=ctx.day_key,
+            calibrated=True,
+            from_cache=True,
+            command_center_secs=0,
+            collection_secs=0,
+            total_fixed_reduction_secs=0,
+            predicted_instant_items=frozenset({"布匹", "衣服"}),
+        ),
+        scope=FactScope.DAILY,
+        producer_task_id="island.basic:calibration",
+        observed_at_ms=bundle.clock.now_ms(),
+        day_key=ctx.day_key,
     )
     await scheduler.hydrate(ctx)
     assert scheduler.ledger_freshness == "stale"
@@ -1208,7 +1232,10 @@ async def test_farm_and_factory_bootstrap_bounded_cascades_ocr_override_and_five
     # 1. 按需 bootstrap 建账在前且刷至 fresh（工厂快照作为强前置事实优先或与农田收割共同完成建账）
     assert set(executed_ids[:2]) == {"island.farm:harvest", "island.factory:collect"}
     assert scheduler.ledger_freshness == "fresh"
-    assert "玉米种子" in ctx.observed_instant_items
+    fac_fact = scheduler.fact_store.get_fact(FACT_FACTORY_SNAPSHOT)
+    assert fac_fact is not None and "玉米种子" in set(
+        (fac_fact.value or {}).get("observed_instant_items") or ()
+    )
 
     # 2. 有界级联验证：
     #    - island.factory:produce 仅派发 1 次，但在该次内部由材料厂秒产布匹(+2)触发 <=1 趟定向补排服装作坊秒产出衣服×2！
@@ -1501,37 +1528,43 @@ async def test_bounded_three_tier_factory_cascade_and_live_ocr_stock_override_co
         ports=bundle.ports,
     )
     ctx.post_click_settle_s = 0.0
-    ctx.predicted_instant_items.update({"防风门窗", "木板", "粗铁", "淡水", "布匹", "玉米种子"})
+    pred_instant_s4b = frozenset({"防风门窗", "木板", "粗铁", "淡水", "布匹", "玉米种子"})
 
     ledger = SharedResourceLedger(
         registry=reg, projection=proj, desired_config=cfg, degradation=ctx.degradation
     )
-
-    def _seed_raw(run_ctx: CycleContext) -> None:
-        run_ctx.stock.update(
-            {
-                "木材": 200,
-                "塑料": 200,
-                "废金属": 500,
-                "玻璃": 500,
-                "碎布": 100,  # 账本高估（实机 OCR 仅 5）
-                "绿洲原种": 1800,
-                "木板": 0,  # 账本低估（实机 OCR 已有 2）
-            }
-        )
-        if run_ctx.ledger is not None:
-            run_ctx.ledger.set_inventory_snapshot(
-                stock=run_ctx.stock,
-                in_progress=run_ctx.in_progress,
-                free_slots_by_building=run_ctx.free_slots_by_building,
-                effective_instant_items=run_ctx.effective_instant_items,
-            )
-
+    ledger.set_inventory_snapshot(
+        stock={
+            "木材": 200,
+            "塑料": 200,
+            "废金属": 500,
+            "玻璃": 500,
+            "碎布": 100,  # 账本高估（实机 OCR 仅 5）
+            "绿洲原种": 1800,
+            "木板": 0,  # 账本低估（实机 OCR 已有 2）
+        },
+        effective_instant_items=pred_instant_s4b,
+    )
     scheduler = TaskScheduler(
         registry=reg,
         ledger=ledger,
         clock_fn=bundle.clock.now_ms,
-        base_observation_fn=_seed_raw,
+    )
+    scheduler.fact_store.set_fact(
+        "island.basic:fixed_reduction",
+        FixedReductionCalibration(
+            day_key=ctx.day_key,
+            calibrated=True,
+            from_cache=True,
+            command_center_secs=0,
+            collection_secs=0,
+            total_fixed_reduction_secs=0,
+            predicted_instant_items=pred_instant_s4b,
+        ),
+        scope=FactScope.DAILY,
+        producer_task_id="island.basic:calibration",
+        observed_at_ms=bundle.clock.now_ms(),
+        day_key=ctx.day_key,
     )
     await scheduler.hydrate(ctx)
     steps = await scheduler.drain_until_quiescent(ctx, max_steps=25)
@@ -1539,12 +1572,15 @@ async def test_bounded_three_tier_factory_cascade_and_live_ocr_stock_override_co
 
     # 1. 工厂排产整波仅执行 1 次；三级跨厂链仅推进海水提取厂(淡水×16) + 1趟定向补排金属厂(粗铁×4)，绝不第2趟补排建材厂(防风门窗=0)
     assert executed_ids.count("island.factory:produce") == 1
-    assert ctx.instant_crafted_totals.get("淡水") == 16
-    assert ctx.instant_crafted_totals.get("粗铁") == 4
-    assert ctx.instant_crafted_totals.get("防风门窗", 0) == 0
+    instant_crafted = (ctx.get_module_output("island.factory:produce") or {}).get(
+        "instant_crafted", {}
+    )
+    assert instant_crafted.get("淡水") == 16
+    assert instant_crafted.get("粗铁") == 4
+    assert instant_crafted.get("防风门窗", 0) == 0
 
     # 2. 无空耕地（empty_plots=0）时，即便选种厂秒产出玉米种子(+1)，绝不回唤 island.farm:replant
-    assert ctx.instant_crafted_totals.get("玉米种子") == 1
+    assert instant_crafted.get("玉米种子") == 1
     assert executed_ids.count("island.farm:replant") == 1
 
     # 3. 详情卡实时 OCR 真值覆写：
@@ -1561,7 +1597,7 @@ async def test_bounded_three_tier_factory_cascade_and_live_ocr_stock_override_co
 
 
 class _P0UrgentSentinelModule(BaseGameplayModule):
-    """用于验证中耗时任务内层协作软抢占的 P0 强时效哨兵模块（requires_fresh_ledger=False）。"""
+    """用于验证中耗时任务内层协作软抢占的 P0 强时效哨兵模块。"""
 
     descriptor = ModuleDescriptor(
         module_id="p0.sentinel",
@@ -1569,31 +1605,33 @@ class _P0UrgentSentinelModule(BaseGameplayModule):
         domain="event",
         priority=1,
     )
-    tasks = (
-        TaskDescriptor(
-            task_id="p0.sentinel:urgent",
-            display_name="P0强时效哨兵",
-            role=TaskRole.STANDALONE,
-            default_tier=PriorityTier.P0,
-            default_order=1,
-            finish_scope=FinishScope.CYCLE,
-            requires_fresh_ledger=False,
-            preemptible=False,
-        ),
-    )
 
     def __init__(self) -> None:
         self.wake_at_ms: int | None = None
         self.runs: int = 0
+        self.units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="p0.sentinel:urgent",
+                    display_name="P0强时效哨兵",
+                    role=TaskRole.STANDALONE,
+                    default_tier=PriorityTier.P0,
+                    default_order=1,
+                    finish_scope=FinishScope.CYCLE,
+                    preemptible=False,
+                    leaves_clean_hud=False,
+                ),
+                eligibility_fn=self._eval_elig,
+                execute_fn=self._exec_urgent,
+            ),
+        )
 
-    def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
-        _ = (task_id, ctx)
+    def _eval_elig(self, _view: Any) -> TaskEligibility:
         if self.wake_at_ms is not None:
             return TaskEligibility.waiting_schedule(self.wake_at_ms, persistent=False)
         return TaskEligibility.runnable()
 
-    async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-        _ = (task_id, ctx)
+    async def _exec_urgent(self, _ctx: CycleContext) -> TaskExecutionOutcome:
         self.runs += 1
         return TaskExecutionOutcome.completed(
             finish_scope=FinishScope.CYCLE,
@@ -1952,27 +1990,34 @@ async def test_medium_duration_tasks_soft_preemption_checkpoints_safe_exit_and_a
     )
     ctx_rest.post_click_settle_s = 0.0
     ctx_rest.ship_depart_settle_s = 0.0
-    ctx_rest.predicted_instant_items.add("布匹")
 
     ledger_rest = SharedResourceLedger(
         registry=reg_rest, projection=proj_rest, desired_config=cfg_rest, degradation=ctx_rest.degradation
     )
-
-    def _seed_rest(r_ctx: CycleContext) -> None:
-        r_ctx.stock.update({"酒精": 20, "海藻酒": 10, "小麦种子": 10, "碎布": 100, "布匹": 0})
-        if r_ctx.ledger is not None:
-            r_ctx.ledger.set_inventory_snapshot(
-                stock=r_ctx.stock,
-                in_progress=r_ctx.in_progress,
-                free_slots_by_building=r_ctx.free_slots_by_building,
-                effective_instant_items=r_ctx.effective_instant_items,
-            )
-
+    ledger_rest.set_inventory_snapshot(
+        stock={"酒精": 20, "海藻酒": 10, "小麦种子": 10, "碎布": 100, "布匹": 0},
+        effective_instant_items={"布匹"},
+    )
     sched_rest = TaskScheduler(
         registry=reg_rest,
         ledger=ledger_rest,
         clock_fn=bundle_rest.clock.now_ms,
-        base_observation_fn=_seed_rest,
+    )
+    sched_rest.fact_store.set_fact(
+        "island.basic:fixed_reduction",
+        FixedReductionCalibration(
+            day_key=ctx_rest.day_key,
+            calibrated=True,
+            from_cache=True,
+            command_center_secs=0,
+            collection_secs=0,
+            total_fixed_reduction_secs=0,
+            predicted_instant_items=frozenset({"布匹"}),
+        ),
+        scope=FactScope.DAILY,
+        producer_task_id="island.basic:calibration",
+        observed_at_ms=bundle_rest.clock.now_ms(),
+        day_key=ctx_rest.day_key,
     )
     await sched_rest.hydrate(ctx_rest)
 

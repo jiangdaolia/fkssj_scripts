@@ -25,6 +25,8 @@ from backend.engine.core.contracts import (
     CardContribution,
     EligibilityView,
     EntryVerificationResult,
+    FactProvision,
+    FactScope,
     FinishScope,
     ModuleDescriptor,
     PriorityTier,
@@ -69,6 +71,7 @@ _BUBBLE_CHANGE_MAD_THRESHOLD = 3.0
 _MAX_FACILITY_BUBBLE_STEPS = 2
 _STAGE1_CAMERA_RESET_KEY = "_island_stage1_camera_reset_done"
 _COLLECTOR_OUTPUT_KEY = "island.building:collector"
+FACT_BUILDING_COLLECTOR = "island.building:collector"
 _FACILITY_BUBBLES_OUTPUT_KEY = "island.building.facility_bubbles"
 _FACILITY_BUBBLES_TASK_OUTPUT_KEY = "island.building:facility_bubbles"
 
@@ -196,17 +199,21 @@ def _sample_raw_owned_map(
 
 def _record_collector_snapshot(ctx: TaskExecutionContext, snap: CollectorSnapshot) -> None:
     ctx.set_output(_COLLECTOR_OUTPUT_KEY, snap)
-    legacy = ctx.as_legacy_cycle_context()
-    if legacy is not None:
-        legacy.collector = snap
+    if ctx.fact_store is not None and hasattr(ctx.fact_store, "set_fact"):
+        ctx.fact_store.set_fact(
+            FACT_BUILDING_COLLECTOR,
+            snap,
+            scope=FactScope.WAVE,
+            producer_task_id="island.building:collector",
+            observed_at_ms=ctx.now_ms(),
+            day_key=ctx.day_key,
+            epoch=ctx.epoch,
+        )
 
 
 def _record_facility_result(ctx: TaskExecutionContext, res: FacilityBubbleResult) -> None:
     ctx.set_output(_FACILITY_BUBBLES_OUTPUT_KEY, res)
     ctx.set_output(_FACILITY_BUBBLES_TASK_OUTPUT_KEY, res)
-    legacy = ctx.as_legacy_cycle_context()
-    if legacy is not None:
-        legacy.facility_bubbles = res
 
 
 class IslandBuildingCollectorTask(BaseAutonomousTask):
@@ -218,11 +225,16 @@ class IslandBuildingCollectorTask(BaseAutonomousTask):
         role=TaskRole.BOOTSTRAP,
         default_order=20,
         finish_scope=FinishScope.CYCLE,
-        requires_fresh_ledger=False,
         preemptible=False,
         watched_config_paths=(("island", "building"),),
         requires_facts=(),
-        provides_facts=(),
+        provides_facts=(
+            FactProvision(
+                fact_key=FACT_BUILDING_COLLECTOR,
+                scope=FactScope.WAVE,
+                description="海湾资源收集器本波收取快照",
+            ),
+        ),
         leaves_clean_hud=False,
     )
 
@@ -360,7 +372,6 @@ class IslandBuildingFacilityBubblesTask(BaseAutonomousTask):
         default_tier=PriorityTier.P3,
         default_order=40,
         finish_scope=FinishScope.CYCLE,
-        requires_fresh_ledger=False,
         preemptible=True,
         watched_config_paths=(("island", "building"),),
         requires_facts=(),
@@ -599,62 +610,15 @@ class IslandBuildingModule(BaseGameplayModule):
     def task_descriptors(self) -> tuple[TaskDescriptor, ...]:
         return self.tasks
 
-    def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
-        if task_id == "island.building:collector":
-            if ctx.degradation.is_building_degraded("资源收集器"):
-                return TaskEligibility.finished_cycle("building_degraded")
-            return self._collector_unit.evaluate_eligibility(EligibilityView.from_context(ctx))
-
-        if task_id == "island.building:facility_bubbles":
-            if not _is_facility_bubble_enabled(ctx):
-                return TaskEligibility.disabled("switch_disabled")
-            if ctx.degradation.is_building_degraded("训练营"):
-                return TaskEligibility.finished_cycle("building_degraded")
-            return self._facility_unit.evaluate_eligibility(EligibilityView.from_context(ctx))
-
-        return TaskEligibility.disabled(f"未知任务: {task_id}")
-
-    async def execute_task(
-        self, task_id: str, ctx: CycleContext
-    ) -> TaskExecutionOutcome:
-        from backend.engine.core.executor import TaskPipelineExecutor
-
-        unit = next((u for u in self.units if u.descriptor.task_id == task_id), None)
-        if unit is None:
-            return TaskExecutionOutcome.completed(
-                finish_scope=FinishScope.CYCLE, made_progress=False
-            )
-        report = await TaskPipelineExecutor().run_task_unit(
-            unit,
-            ctx,
-            skip_preflight=True,
-            module_card=self.descriptor.target_card,
-        )
-        return report.outcome
-
-    async def recover_to_clean_hud(self, task_id: str, ctx: CycleContext) -> None:
-        _ = task_id
-        if ctx.safety is not None:
-            await ctx.safety.resolve_connectivity_and_hud(
-                desired_config=ctx.desired_config,
-                stage="task_recover_island_building",
-            )
-
     def build_card(self, ctx: CycleContext) -> CardContribution:
         now_ms = ctx.now_ms()
         raw_col = ctx.get_module_output(_COLLECTOR_OUTPUT_KEY)
-        collector = (
-            raw_col
-            if isinstance(raw_col, CollectorSnapshot)
-            else getattr(ctx, "collector", None)
-        )
+        collector = raw_col if isinstance(raw_col, CollectorSnapshot) else None
         raw_bubble = ctx.get_module_output(_FACILITY_BUBBLES_TASK_OUTPUT_KEY)
         if not isinstance(raw_bubble, FacilityBubbleResult):
             raw_bubble = ctx.get_module_output(_FACILITY_BUBBLES_OUTPUT_KEY)
         facility_bubbles = (
-            raw_bubble
-            if isinstance(raw_bubble, FacilityBubbleResult)
-            else getattr(ctx, "facility_bubbles", None)
+            raw_bubble if isinstance(raw_bubble, FacilityBubbleResult) else None
         )
         degraded_records = ctx.degradation.list_degraded_buildings()
         degraded_tasks = ctx.degradation.list_degraded_tasks(module_id=self.descriptor.module_id)

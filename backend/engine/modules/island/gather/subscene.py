@@ -653,12 +653,14 @@ async def run_gather_subscene(
     raise_if_interrupted(ctx)
     ports = require_ports(ctx)
 
+    cur_statuses = get_basic_material_statuses(ctx)
     before_owned: dict[str, int | None] = {
-        mat_name: st.owned for mat_name, st in ctx.material_statuses.items()
+        mat_name: st.owned for mat_name, st in cur_statuses.items()
     }
+    ledger_stock = getattr(ctx.ledger, "stock", {}) if getattr(ctx, "ledger", None) is not None else {}
     for mat_name in spec.materials:
-        if mat_name not in before_owned and mat_name in ctx.stock:
-            before_owned[mat_name] = int(ctx.stock[mat_name])
+        if mat_name not in before_owned and mat_name in ledger_stock:
+            before_owned[mat_name] = int(ledger_stock[mat_name])
 
     # 1. 4 步确定性入口导航 + 正交进场验真
     entry_frame = await navigate_to_gather_subscene(
@@ -773,9 +775,14 @@ async def run_gather_subscene(
         gained=dict(real_gained),
         hud_gate_passed_on_return=True,
     )
-    ctx.gather_scene_runs = (*ctx.gather_scene_runs, run_record)
-    if spec.scene not in ctx.gather_scenes_entered:
-        ctx.gather_scenes_entered = (*ctx.gather_scenes_entered, spec.scene)
+    prev_runs = ctx.get_output("island.gather:_scene_runs") if hasattr(ctx, "get_output") else None
+    runs_tuple = tuple(prev_runs) if isinstance(prev_runs, (list, tuple)) else ()
+    ctx.set_output("island.gather:_scene_runs", (*runs_tuple, run_record))
+    prev_scenes = ctx.get_output("island.gather:_scenes_entered") if hasattr(ctx, "get_output") else None
+    scenes_list = list(prev_scenes) if isinstance(prev_scenes, (list, tuple)) else []
+    if spec.scene not in scenes_list:
+        scenes_list.append(spec.scene)
+    ctx.set_output("island.gather:_scenes_entered", tuple(scenes_list))
 
     return GatherSubsceneExecutionResult(
         run=run_record,
@@ -923,17 +930,15 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
         )
         ctx.set_output(self.nav_spec.module_id, run)
         ctx.set_output(self.descriptor.task_id, run)
-        legacy = ctx.as_legacy_cycle_context()
-        if legacy is not None:
-            legacy.set_module_output(self.nav_spec.module_id, run)
-            legacy.gather_scene_runs = (
-                *(
-                    r
-                    for r in legacy.gather_scene_runs
-                    if r.config_key != self.nav_spec.config_key
-                ),
+        prev_runs = ctx.get_output("island.gather:_scene_runs")
+        runs_tuple = tuple(prev_runs) if isinstance(prev_runs, (list, tuple)) else ()
+        ctx.set_output(
+            "island.gather:_scene_runs",
+            (
+                *(r for r in runs_tuple if r.config_key != self.nav_spec.config_key),
                 run,
-            )
+            ),
+        )
         return run
 
     def evaluate_eligibility(self, view: EligibilityView) -> TaskEligibility:
@@ -953,6 +958,8 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
         if not isinstance(raw_out, GatherSceneRun):
             raw_out = ctx.get_output(self.nav_spec.module_id)
         if isinstance(raw_out, GatherSceneRun):
+            if raw_out.skipped_reason == "warehouse_full":
+                return False
             if raw_out.stop_reason in ("oxygen_depleted", "max_dwell_reached", "no_progress"):
                 return False
             if raw_out.entered and not any(int(v) > 0 for v in raw_out.gained.values()):
@@ -960,7 +967,7 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
 
         statuses = _sync_statuses_with_ledger(ctx, get_basic_material_statuses(ctx))
         if not statuses:
-            return False
+            return True
         return not _are_spec_materials_full(self.nav_spec, statuses)
 
     async def enter(
@@ -1313,35 +1320,30 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
         ctx.set_output(self.nav_spec.module_id, run_record)
         ctx.set_output(self.descriptor.task_id, run_record)
 
-        legacy = ctx.as_legacy_cycle_context()
-        if legacy is not None:
-            legacy.set_module_output(self.nav_spec.module_id, run_record)
-            legacy.gather_scene_runs = (
-                *(
-                    r
-                    for r in legacy.gather_scene_runs
-                    if r.config_key != self.nav_spec.config_key
-                ),
+        prev_runs = ctx.get_output("island.gather:_scene_runs")
+        runs_tuple = tuple(prev_runs) if isinstance(prev_runs, (list, tuple)) else ()
+        ctx.set_output(
+            "island.gather:_scene_runs",
+            (
+                *(r for r in runs_tuple if r.config_key != self.nav_spec.config_key),
                 run_record,
-            )
-            if self.nav_spec.scene not in legacy.gather_scenes_entered:
-                legacy.gather_scenes_entered = (
-                    *legacy.gather_scenes_entered,
-                    self.nav_spec.scene,
-                )
+            ),
+        )
+        prev_scenes = ctx.get_output("island.gather:_scenes_entered")
+        scenes_list = list(prev_scenes) if isinstance(prev_scenes, (list, tuple)) else []
+        if self.nav_spec.scene not in scenes_list:
+            scenes_list.append(self.nav_spec.scene)
+        ctx.set_output("island.gather:_scenes_entered", tuple(scenes_list))
 
+        gained_acc = ctx.get_output("island.gather:_gained_materials")
         ev_meta = self._run_state.get("event_meta")
         if isinstance(ev_meta, dict):
             cfg_key = self.nav_spec.config_key
             ev_meta[f"{cfg_key}Gained"] = dict(real_gained)
             ev_meta["gained"] = (
-                dict(legacy.gained_materials) if legacy is not None else dict(real_gained)
+                dict(gained_acc) if isinstance(gained_acc, Mapping) else dict(real_gained)
             )
-            ev_meta["scenesEntered"] = (
-                list(legacy.gather_scenes_entered)
-                if legacy is not None
-                else [self.nav_spec.scene]
-            )
+            ev_meta["scenesEntered"] = list(scenes_list)
 
 
 class BaseActiveGatherModule(BaseGameplayModule):
@@ -1408,48 +1410,6 @@ class BaseActiveGatherModule(BaseGameplayModule):
             else ctx.to_task_context(module_id=self.descriptor.module_id)
         )
         return self._gather_unit.has_idle_work(task_ctx)
-
-    def _are_managed_materials_full(self, ctx: TaskExecutionContext | CycleContext) -> bool:
-        statuses = _sync_statuses_with_ledger(ctx, get_basic_material_statuses(ctx))
-        return _are_spec_materials_full(self.nav_spec, statuses)
-
-    def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
-        if task_id != self._primary_task_id():
-            return TaskEligibility.disabled(f"未知任务: {task_id}")
-        if not self._is_enabled(ctx):
-            return TaskEligibility.disabled("switch_disabled")
-        if ctx.material_statuses_sampled and self._are_managed_materials_full(ctx):
-            return TaskEligibility.finished_cycle("warehouse_full")
-        return self._gather_unit.evaluate_eligibility(EligibilityView.from_context(ctx))
-
-    async def execute_task(
-        self, task_id: str, ctx: CycleContext
-    ) -> TaskExecutionOutcome:
-        if task_id != self._primary_task_id():
-            return TaskExecutionOutcome.completed(
-                finish_scope=FinishScope.CYCLE, made_progress=False
-            )
-        from backend.engine.core.executor import TaskPipelineExecutor
-
-        report = await TaskPipelineExecutor().run_task_unit(
-            self._gather_unit,
-            ctx,
-            skip_preflight=True,
-            module_card=self.descriptor.target_card,
-        )
-        return report.outcome
-
-    async def recover_to_clean_hud(self, task_id: str, ctx: CycleContext) -> None:
-        _ = task_id
-        task_ctx = ctx.to_task_context(module_id=self.descriptor.module_id)
-        await self._gather_unit.withdraw(
-            task_ctx, reason=WithdrawReason.RECOVERABLE_ERROR
-        )
-        if ctx.safety is not None:
-            await ctx.safety.resolve_connectivity_and_hud(
-                desired_config=ctx.desired_config,
-                stage=f"task_recover_{self.descriptor.module_id}",
-            )
 
     def build_card(self, ctx: CycleContext) -> CardContribution:
         now_ms = ctx.now_ms()
@@ -1518,6 +1478,7 @@ class BaseActiveGatherModule(BaseGameplayModule):
                 **({"color": "amber"} if is_degraded else {}),
             },
         ]
+        scenes_entered = ctx.get_output("island.gather:_scenes_entered") or ()
         kv_list: list[dict[str, Any]] = [
             {"label": "库存上限基准", "value": str(ctx.projection.native_stock_cap)},
             {
@@ -1527,8 +1488,8 @@ class BaseActiveGatherModule(BaseGameplayModule):
             {
                 "label": "本轮主动补采场景",
                 "value": (
-                    "、".join(ctx.gather_scenes_entered)
-                    if ctx.gather_scenes_entered
+                    "、".join(scenes_entered)
+                    if scenes_entered
                     else "未触发"
                 ),
             },
