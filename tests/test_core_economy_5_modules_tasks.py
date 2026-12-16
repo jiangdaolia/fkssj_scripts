@@ -878,6 +878,9 @@ async def test_farm_and_factory_bootstrap_bounded_cascades_ocr_override_and_five
         "fac_step": 0,
         "selected_recipe": "",
         "crate_idx": 0,
+        "farm_mature": 1,
+        "farm_empty": 2,
+        "corn_seeds": 0,
     }
 
     bundle = build_offline_platform_ports(
@@ -939,6 +942,8 @@ async def test_farm_and_factory_bootstrap_bounded_cascades_ocr_override_and_five
             ui_state["fac_step"] += 1
         elif "select_recipe:" in label:
             ui_state["selected_recipe"] = label.rsplit(":", 1)[-1]
+        elif "stage4:instant_claim:" in label and label.endswith(":玉米种子"):
+            ui_state["corn_seeds"] += 1
         elif "open_port" in label:
             ui_state["screen"] = "trade_port"
         elif "open_crate_b1_c" in label:
@@ -958,14 +963,40 @@ async def test_farm_and_factory_bootstrap_bounded_cascades_ocr_override_and_five
             ui_state["screen"] = "hud"
 
     bundle.raw_input.click = _track_click  # type: ignore[method-assign]
+    orig_md_s4 = bundle.ports.input_driver.mouse_down
+    orig_mu_s4 = bundle.ports.input_driver.mouse_up
+    orig_drag_s4 = bundle.ports.input_driver.drag
+
+    def _md_s4(x: float, y: float) -> None:
+        orig_md_s4(x, y)
+        if abs(x - 447.0) < 15.0 and abs(y - 1440.0) < 15.0:
+            ui_state["in_sickle"] = True
+
+    def _mu_s4(x: float, y: float) -> None:
+        orig_mu_s4(x, y)
+        if ui_state.pop("in_sickle", False) and ui_state["farm_mature"] > 0:
+            ui_state["farm_empty"] += ui_state["farm_mature"]
+            ui_state["farm_mature"] = 0
+
+    def _drag_s4(sx: float, sy: float, ex: float, ey: float, **kwargs: Any) -> None:
+        label = str(kwargs.get("label") or "")
+        orig_drag_s4(sx, sy, ex, ey, **kwargs)
+        if "farm_plant:" in label:
+            ui_state["farm_empty"] = max(0, ui_state["farm_empty"] - 1)
+            if "玉米" in label:
+                ui_state["corn_seeds"] = max(0, ui_state["corn_seeds"] - 1)
+
+    bundle.ports.input_driver.mouse_down = _md_s4  # type: ignore[method-assign]
+    bundle.ports.input_driver.mouse_up = _mu_s4  # type: ignore[method-assign]
+    bundle.ports.input_driver.drag = _drag_s4  # type: ignore[method-assign]
 
     def _ocr_resolver(_roi_bgr: Any, frame_id: str | None, roi_name: str | None, _bbox: Any) -> list[OcrLine]:
         if roi_name == "farm_header":
-            return [OcrLine("农田 空地:2 成熟:1", 0.99)]
+            return [OcrLine(f"农田 空地:{ui_state['farm_empty']} 成熟:{ui_state['farm_mature']}", 0.99)]
         if roi_name == "farm_stock":
             return [OcrLine("小麦: 20", 0.99), OcrLine("玉米: 0", 0.99)]
         if roi_name == "farm_seed_stock":
-            return [OcrLine("小麦种子: 0", 0.99), OcrLine("玉米种子: 0", 0.99)]
+            return [OcrLine("小麦种子: 0", 0.99), OcrLine(f"玉米种子: {ui_state['corn_seeds']}", 0.99)]
 
         if ui_state["screen"] == "factory":
             title = ring[ui_state["fac_step"] % len(ring)]
@@ -1513,7 +1544,14 @@ async def test_medium_duration_tasks_soft_preemption_checkpoints_safe_exit_and_a
     p0_mod = _P0UrgentSentinelModule()
     p0_mod.wake_at_ms = start_ms + 50_000  # 初始在 waiting_schedule
 
-    ui_farm: dict[str, Any] = {"screen": "hud", "z_sweeps": 0, "single_sweep_mode": True}
+    ui_farm: dict[str, Any] = {
+        "screen": "hud",
+        "z_sweeps": 0,
+        "single_sweep_mode": True,
+        "farm_mature": 1,
+        "farm_empty": 1,
+        "corn_seeds": 2,
+    }
     bundle_farm = build_offline_platform_ports(
         frames=[("hud", hud_frame)],
         template_store=tpl_store,
@@ -1556,13 +1594,19 @@ async def test_medium_duration_tasks_soft_preemption_checkpoints_safe_exit_and_a
         orig_mu_f(x, y)
         if ui_farm.pop("in_sickle", False):
             ui_farm["z_sweeps"] += 1
+            if ui_farm["single_sweep_mode"] and ui_farm["farm_mature"] > 0:
+                ui_farm["farm_empty"] += ui_farm["farm_mature"]
+                ui_farm["farm_mature"] = 0
             bundle_farm.clock.advance(60.0)
 
     def _drag_farm(sx: float, sy: float, ex: float, ey: float, **kwargs: Any) -> None:
         label = str(kwargs.get("label") or "")
         orig_drv_drag_f(sx, sy, ex, ey, **kwargs)
-        if "farm_plant:" in label and "plot_0" in label:
-            bundle_farm.clock.advance(60.0)
+        if "farm_plant:" in label:
+            ui_farm["farm_empty"] = max(0, ui_farm["farm_empty"] - 1)
+            ui_farm["corn_seeds"] = max(0, ui_farm["corn_seeds"] - 1)
+            if "plot_0" in label:
+                bundle_farm.clock.advance(60.0)
 
     bundle_farm.raw_input.click = _click_farm  # type: ignore[method-assign]
     bundle_farm.ports.input_driver.mouse_down = _md_farm  # type: ignore[method-assign]
@@ -1572,9 +1616,9 @@ async def test_medium_duration_tasks_soft_preemption_checkpoints_safe_exit_and_a
     def _ocr_farm(_roi: Any, _fid: str | None, roi_name: str | None, _bb: Any) -> list[OcrLine]:
         if ui_farm["single_sweep_mode"]:
             if roi_name == "farm_header":
-                return [OcrLine("农田 空地:1 成熟:1", 0.99)]
+                return [OcrLine(f"农田 空地:{ui_farm['farm_empty']} 成熟:{ui_farm['farm_mature']}", 0.99)]
             if roi_name == "farm_seed_stock":
-                return [OcrLine("玉米种子: 2", 0.99)]
+                return [OcrLine(f"玉米种子: {ui_farm['corn_seeds']}", 0.99)]
             return []
         if roi_name == "farm_prompt":
             # 第 1 趟 Z 扫后仍有镰刀提示，第 2 趟后清空

@@ -624,31 +624,91 @@ async def test_island_farm_harvest_three_replant_modes_cold_start_plot_ledger_an
     )
 
     bundle = build_offline_platform_ports(
-        frames=[
-            ("hud", hud_frame),
-            ("farm_s1", farm_panel),
-            ("farm_s4", farm_panel),
-        ],
+        frames=[("hud", hud_frame)],
         template_store=tpl_store,
         jitter_scale=0.0,
         start_wall_ms=1_765_600_000_000,
         repeat_last=True,
     )
-    bundle.ocr.register("farm_s1", "farm_header", [OcrLine("农田 空地:2 成熟:1", 0.99)])
-    bundle.ocr.register(
-        "farm_s1",
-        "farm_stock",
-        [OcrLine("小麦: 10", 0.99), OcrLine("玉米: 0", 0.99), OcrLine("土豆: 20", 0.99)],
-    )
-    bundle.ocr.register(
-        "farm_s1",
-        "farm_seed_stock",
-        [
-            OcrLine("小麦种子: 5", 0.99),
-            OcrLine("玉米种子: 4", 0.99),
-            OcrLine("土豆种子: 3", 0.99),
-        ],
-    )
+    ui_farm: dict[str, Any] = {
+        "screen": "hud",
+        "mature": 1,
+        "empty": 2,
+        "seeds": {"小麦": 5, "玉米": 4, "土豆": 3},
+    }
+    orig_cap_farm = bundle.window.capture_frame
+
+    def _dyn_cap_farm():
+        base = orig_cap_farm()
+        if ui_farm["screen"] == "farm":
+            return type(base)(
+                frame_bgr=farm_panel,
+                timestamp_s=base.timestamp_s,
+                frame_id="farm_panel",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+        return base
+
+    bundle.window.capture_frame = _dyn_cap_farm  # type: ignore[method-assign]
+    orig_click_farm = bundle.raw_input.click
+    orig_md_farm = bundle.ports.input_driver.mouse_down
+    orig_mu_farm = bundle.ports.input_driver.mouse_up
+    orig_drag_farm = bundle.ports.input_driver.drag
+
+    def _track_click_farm(
+        x: float, y: float, *, safe_radius_px: float | None = None, label: str = ""
+    ) -> None:
+        orig_click_farm(x, y, safe_radius_px=safe_radius_px, label=label)
+        if "open_farm" in label or "farm:open" in label:
+            ui_farm["screen"] = "farm"
+        elif "close_farm" in label or "farm:close" in label:
+            ui_farm["screen"] = "hud"
+
+    def _track_md_farm(x: float, y: float) -> None:
+        orig_md_farm(x, y)
+        if abs(x - 447.0) < 15.0 and abs(y - 1440.0) < 15.0:
+            ui_farm["in_sickle"] = True
+
+    def _track_mu_farm(x: float, y: float) -> None:
+        orig_mu_farm(x, y)
+        if ui_farm.pop("in_sickle", False) and ui_farm["mature"] > 0:
+            ui_farm["empty"] += ui_farm["mature"]
+            ui_farm["mature"] = 0
+
+    def _track_drag_farm(sx: float, sy: float, ex: float, ey: float, **kwargs: Any) -> None:
+        label = str(kwargs.get("label") or "")
+        orig_drag_farm(sx, sy, ex, ey, **kwargs)
+        if "farm_plant:" in label:
+            ui_farm["empty"] = max(0, ui_farm["empty"] - 1)
+            crop = label.split("farm_plant:", 1)[1].split(":", 1)[0]
+            if crop in ui_farm["seeds"]:
+                ui_farm["seeds"][crop] = max(0, ui_farm["seeds"][crop] - 1)
+
+    bundle.raw_input.click = _track_click_farm  # type: ignore[method-assign]
+    bundle.ports.input_driver.mouse_down = _track_md_farm  # type: ignore[method-assign]
+    bundle.ports.input_driver.mouse_up = _track_mu_farm  # type: ignore[method-assign]
+    bundle.ports.input_driver.drag = _track_drag_farm  # type: ignore[method-assign]
+
+    def _farm_ocr_resolver(
+        _roi_bgr: Any, _frame_id: str | None, roi_name: str | None, _bbox: Any
+    ) -> list[OcrLine]:
+        if roi_name == "farm_header":
+            return [OcrLine(f"农田 空地:{ui_farm['empty']} 成熟:{ui_farm['mature']}", 0.99)]
+        if roi_name == "farm_stock":
+            return [
+                OcrLine("小麦: 10", 0.99),
+                OcrLine("玉米: 0", 0.99),
+                OcrLine("土豆: 20", 0.99),
+            ]
+        if roi_name == "farm_seed_stock":
+            return [
+                OcrLine(f"{crop}种子: {qty}", 0.99)
+                for crop, qty in ui_farm["seeds"].items()
+            ]
+        return []
+
+    bundle.ocr._resolver = _farm_ocr_resolver
 
     cp2_in_progress: dict[str, int] = {}
 
@@ -946,11 +1006,13 @@ async def test_island_factory_pass2_instant_gap_idle_throttle_10_slot_reserve_sp
         "选种厂 2级",
         "兵工厂 2级",
     ]
-    state = {
+    state: dict[str, Any] = {
         "in_factory": False,
         "phase": "stage1",
         "step": 0,
         "selected_item": "",
+        "claimed_freed_bldgs": set(),
+        "instant_ready": False,
     }
 
     bundle = build_offline_platform_ports(
@@ -989,10 +1051,21 @@ async def test_island_factory_pass2_instant_gap_idle_throttle_10_slot_reserve_sp
             state["step"] = 0
         elif "close_factory_panel" in label:
             state["in_factory"] = False
+            state["instant_ready"] = False
         elif "factory_prev_arrow" in label or "factory_next_arrow" in label:
             state["step"] += 1
+            state["instant_ready"] = False
         elif "select_recipe:" in label:
             state["selected_item"] = label.rsplit(":", 1)[-1]
+        elif "claim_finished:" in label or "claim_freed:" in label:
+            cur_title = ring[state["step"] % len(ring)]
+            state["claimed_freed_bldgs"].add((state["phase"], cur_title))
+        elif "stage4:produce:" in label:
+            cur_title = ring[state["step"] % len(ring)]
+            if "材料厂" in cur_title or "金属厂" in cur_title:
+                state["instant_ready"] = True
+        elif "stage4:instant_claim:" in label:
+            state["instant_ready"] = False
 
     bundle.raw_input.click = _track_click  # type: ignore[method-assign]
 
@@ -1001,8 +1074,10 @@ async def test_island_factory_pass2_instant_gap_idle_throttle_10_slot_reserve_sp
         if roi_name == "factory_title":
             return [OcrLine(title, 0.99)]
         if roi_name == "factory_claimable":
-            # 材料厂在一趟和二趟均有待领成品；二趟秒产后也可瞬领
-            if "材料厂" in title or (state["phase"] == "stage4" and "金属厂" in title):
+            # 材料厂在一趟和二趟初访均有待领成品（点击领取后气泡消退）；二趟秒产触发后可瞬领
+            if state["instant_ready"]:
+                return [OcrLine("可领取", 0.99)]
+            if "材料厂" in title and (state["phase"], title) not in state["claimed_freed_bldgs"]:
                 return [OcrLine("可领取", 0.99)]
             return []
         if roi_name == "factory_detail" and state["phase"] == "stage1":
@@ -1859,7 +1934,15 @@ async def test_all_five_upstream_supply_modules_4_checkpoints_blackboard_isolati
     sink = EngineSink(store)
     account_id = int(acc_row["id"])
 
-    ui_state = {"panel": "hud", "salvage_tick": 0, "salvage_done": False}
+    ui_state: dict[str, Any] = {
+        "panel": "hud",
+        "salvage_tick": 0,
+        "salvage_done": False,
+        "farm_mature": 1,
+        "farm_empty": 1,
+        "wheat_seeds": 4,
+        "fac_claimed": False,
+    }
     orig_capture = bundle.window.capture_frame
 
     def _dyn_capture():
@@ -1931,8 +2014,37 @@ async def test_all_five_upstream_supply_modules_4_checkpoints_blackboard_isolati
             )
         ):
             ui_state["panel"] = "hud"
+        elif "claim_finished:" in label or "claim_freed:" in label or "instant_claim:" in label:
+            ui_state["fac_claimed"] = True
+        elif "stage4:produce:" in label:
+            ui_state["fac_claimed"] = False
 
     bundle.raw_input.click = _track_click  # type: ignore[method-assign]
+    orig_md_s6 = bundle.ports.input_driver.mouse_down
+    orig_mu_s6 = bundle.ports.input_driver.mouse_up
+    orig_drag_s6 = bundle.ports.input_driver.drag
+
+    def _track_md_s6(x: float, y: float) -> None:
+        orig_md_s6(x, y)
+        if abs(x - 447.0) < 15.0 and abs(y - 1440.0) < 15.0:
+            ui_state["in_sickle"] = True
+
+    def _track_mu_s6(x: float, y: float) -> None:
+        orig_mu_s6(x, y)
+        if ui_state.pop("in_sickle", False) and ui_state["farm_mature"] > 0:
+            ui_state["farm_empty"] += ui_state["farm_mature"]
+            ui_state["farm_mature"] = 0
+
+    def _track_drag_s6(sx: float, sy: float, ex: float, ey: float, **kwargs: Any) -> None:
+        label = str(kwargs.get("label") or "")
+        orig_drag_s6(sx, sy, ex, ey, **kwargs)
+        if "farm_plant:" in label:
+            ui_state["farm_empty"] = max(0, ui_state["farm_empty"] - 1)
+            ui_state["wheat_seeds"] = max(0, ui_state["wheat_seeds"] - 1)
+
+    bundle.ports.input_driver.mouse_down = _track_md_s6  # type: ignore[method-assign]
+    bundle.ports.input_driver.mouse_up = _track_mu_s6  # type: ignore[method-assign]
+    bundle.ports.input_driver.drag = _track_drag_s6  # type: ignore[method-assign]
 
     def _ocr_resolver(_roi_bgr: Any, _fid: str, roi_name: str, _bbox: Any) -> list[OcrLine]:
         if roi_name == "top_bar":
@@ -1947,15 +2059,15 @@ async def test_all_five_upstream_supply_modules_4_checkpoints_blackboard_isolati
         if roi_name == "collection_bonus_info":
             return [OcrLine("全工厂生产时间减少 10分钟", 0.99)]  # 合计 1200s -> 布匹(300s) 命中秒产
         if roi_name == "farm_header":
-            return [OcrLine("成熟: 1 空地: 1", 0.99)]
+            return [OcrLine(f"成熟: {ui_state['farm_mature']} 空地: {ui_state['farm_empty']}", 0.99)]
         if roi_name == "farm_stock":
             return [OcrLine("小麦: 5", 0.99)]
         if roi_name == "farm_seed_stock":
-            return [OcrLine("小麦种子: 4", 0.99)]
+            return [OcrLine(f"小麦种子: {ui_state['wheat_seeds']}", 0.99)]
         if roi_name == "factory_title":
             return [OcrLine("材料厂 3级", 0.99)]
         if roi_name == "factory_claimable":
-            return [OcrLine("可领取", 0.99)]
+            return [] if ui_state["fac_claimed"] else [OcrLine("可领取", 0.99)]
         if roi_name == "factory_detail":
             return [
                 OcrLine("布匹: 0", 0.99),
@@ -2235,7 +2347,12 @@ async def test_island_farm_empty_panel_degradation_and_gather_disabled_switch_sk
     ctx, _ = outcome.result
     assert safety.run_status != "error"
     assert ctx.farm_harvest is not None and ctx.farm_harvest.degraded is True
-    assert ctx.farm_replant is not None and ctx.farm_replant.skipped_reason == "farm_degraded"
+    # ADR-0014 硬前置契约：农田空面板降级后未产出 island.farm:plots 事实，farm:replant 被调度器硬前置阻塞而不盲目进场
+    assert ctx.farm_replant is None
+    replant_view = sched_edge.get_task_view("island.farm:replant", now_ms=bundle.clock.now_ms())
+    assert replant_view.state is TaskState.WAITING
+    assert replant_view.reason == "waiting_resource"
+    assert replant_view.unmet_reasons.get("island.farm:plots") == "fact_provider_degraded"
     assert ctx.gather_scenes_entered == ()
     assert not any(
         t["taskId"] == "island.gather.salvage:collect"

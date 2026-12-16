@@ -1262,13 +1262,13 @@ async def test_registry_supports_native_task_units_standalone_unit_and_legacy_ad
     assert rep_solo.outcome.status is TaskOutcomeStatus.COMPLETED
     assert rep_solo.outcome.made_progress is True
 
-    # 3. 批次 A 6 模块 7 任务已升级为原生 AutonomousTaskUnit，其余 7 个未迁移模块（13 任务）仍通过 LegacyModuleTaskAdapter 暴露且零破坏
+    # 3. 批次 A+B 8 模块 11 任务已升级为原生 AutonomousTaskUnit，其余 5 个未迁移模块（批次 C，9 任务）仍通过 LegacyModuleTaskAdapter 暴露且零破坏
     default_reg = build_default_module_registry()
     assert len(default_reg) == 13
     all_units = default_reg.all_task_units()
     assert len(all_units) == 20
     assert all(isinstance(u, AutonomousTaskUnit) for u in all_units)
-    expected_native_batch_a = {
+    expected_native_batch_ab = {
         "island.basic:calibration",
         "island.building:collector",
         "island.building:facility_bubbles",
@@ -1276,12 +1276,16 @@ async def test_registry_supports_native_task_units_standalone_unit_and_legacy_ad
         "island.gather.salvage:collect",
         "island.gather.fishing:collect",
         "island.gather.diving:collect",
+        "island.farm:harvest",
+        "island.farm:replant",
+        "island.factory:collect",
+        "island.factory:produce",
     }
     native_ids = {u.descriptor.task_id for u in all_units if not isinstance(u, LegacyModuleTaskAdapter)}
     legacy_ids = {u.descriptor.task_id for u in all_units if isinstance(u, LegacyModuleTaskAdapter)}
-    assert expected_native_batch_a.issubset(native_ids)
-    assert len(native_ids) == 7
-    assert len(legacy_ids) == 13
+    assert native_ids == expected_native_batch_ab
+    assert len(native_ids) == 11
+    assert len(legacy_ids) == 9
 
     # 4. LegacyModuleTaskAdapter 可经 TaskPipelineExecutor 在旧模块上无缝运行与异常恢复
     class _LegacyMod(BaseGameplayModule):

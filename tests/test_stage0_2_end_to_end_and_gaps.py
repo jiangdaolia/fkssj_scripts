@@ -459,7 +459,7 @@ async def test_stages_0_to_2_guarded_cycle_restarts_from_clean_hud_after_human_y
     bundle = build_offline_platform_ports(
         frames=[
             # Round 1: safety HUD -> basic:calibration (entry -> cmd -> coll -> withdraw -> exit)
-            # -> building:collector (entry -> capture -> exit) -> factory interrupted by human!
+            # -> building:collector (entry -> capture -> exit) -> factory:collect (entry -> interrupted by human!)
             ("r1_hud", clean_hud),
             ("r1_basic_entry", clean_hud),
             ("r1_cmd", cmd_panel),
@@ -469,15 +469,20 @@ async def test_stages_0_to_2_guarded_cycle_restarts_from_clean_hud_after_human_y
             ("r1_collector_entry", clean_hud),
             ("r1_collector", clean_hud),
             ("r1_collector_exit", clean_hud),
+            ("r1_fac_entry", clean_hud),
             ("r1_fac_interrupted", fac_panel),
             # Round 2 (退让空闲恢复): safety HUD (命中校准台账缓存!) -> collector (entry -> capture -> exit)
-            # -> 1 座工厂建账 -> 贸易港口
+            # -> 1 座工厂建账 (entry -> fac_0 -> fac_close -> pre-withdraw -> withdraw -> exit) -> 贸易港口
             ("r2_hud", clean_hud),
             ("r2_collector_entry", clean_hud),
             ("r2_collector", clean_hud),
             ("r2_collector_exit", clean_hud),
+            ("r2_fac_entry", clean_hud),
             ("r2_fac_0", fac_panel),
             ("r2_fac_close", fac_panel),
+            ("r2_fac_after", fac_panel),
+            ("r2_fac_withdraw", fac_panel),
+            ("r2_fac_exit", clean_hud),
             ("r2_trade", trade_port),
         ],
         template_store=tpl_store,
