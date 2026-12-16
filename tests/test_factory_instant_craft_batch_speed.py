@@ -1471,9 +1471,16 @@ def test_non_empty_slot1_3s_probe_marks_non_instant_and_skips_when_queue_decreme
 
 
 def test_empty_queue_boundary_probe_shortest_first_propagates_and_stops_on_first_non_instant() -> None:
-    """场景 4：空槽主动探边界——同厂 [布匹(300s), 长绳(1080s), 粗纸(1500s)] 未判且可造：
-    先测最短布匹（3s 完成 -> 永久秒产 + 继续测次短），再测长绳（3s 仍在队 -> 当日非秒产 + 传播到粗纸与下游吊床/晾衣架并立即停止探测）。
+    """场景 4：空槽主动探边界 + 判秒产后就地补满再测下一项——
+    同厂 [布匹(300s, 46/50), 长绳(1080s, 40/50), 粗纸(1500s, 30/50)] 空队列进入：
+    先测最短布匹（1 下 3s 判秒产 -> already_selected=True 0 额外选格立刻稳点补满到 50/50 + 仅 1 下收气泡），
+    补满布匹后再测次短长绳（3s 仍在队 -> 当日非秒产 + 传播到粗纸与下游吊床/晾衣架并立即停止探测），全程原料零双扣。
     """
+    from backend.engine.factory_progress_bridge import (
+        build_factory_progress_consumer,
+        resolve_factory_progress_state,
+    )
+
     tpl_store = VisionTemplateStore()
     hud_frame = synthesize_clean_hud_frame(tpl_store)
     fac_frame = _make_factory_panel_frame(tpl_store)
@@ -1490,9 +1497,9 @@ def test_empty_queue_boundary_probe_shortest_first_propagates_and_stops_on_first
         "海藻": 500,
         "木材": 500,
         "塑料": 500,
-        "布匹": 49,  # 只需 1 件即满 cap=50，探完后不再进入 Step 2 干扰观测
-        "长绳": 0,
-        "粗纸": 0,
+        "布匹": 46,  # 探测 1 件 + 立刻就地稳点补满 3 件 -> 50/50
+        "长绳": 40,
+        "粗纸": 30,
     }
     harness = build_contract_offline_context(
         frames=[("hud", hud_frame)],
@@ -1501,6 +1508,11 @@ def test_empty_queue_boundary_probe_shortest_first_propagates_and_stops_on_first
         desired_config=cfg,
     )
     harness.ctx.instant_probe_enabled = True
+    # 绑定与真机一致的 SharedResourceLedger -> factory_progress_state 消耗回调，验证绝不双扣！
+    fp = resolve_factory_progress_state(harness.ctx)
+    harness.ledger.bind_factory_progress_consumer(
+        build_factory_progress_consumer(harness.ctx)
+    )
 
     ui: dict[str, Any] = {
         "screen": "hud",
@@ -1508,6 +1520,7 @@ def test_empty_queue_boundary_probe_shortest_first_propagates_and_stops_on_first
         "stock": dict(init_stock),
         "queue": [],  # list[tuple[item, finish_at_s]]
         "probe_order": [],
+        "has_claimable_bubble": False,
     }
     orig_cap = harness.bundle.window.capture_frame
     orig_click = harness.bundle.raw_input.click
@@ -1518,6 +1531,7 @@ def test_empty_queue_boundary_probe_shortest_first_propagates_and_stops_on_first
         for it, fin in ui["queue"]:
             if now >= fin:
                 ui["stock"][it] = ui["stock"].get(it, 0) + 1
+                ui["has_claimable_bubble"] = True
             else:
                 still.append((it, fin))
         ui["queue"] = still
@@ -1543,6 +1557,8 @@ def test_empty_queue_boundary_probe_shortest_first_propagates_and_stops_on_first
             ui["screen"] = "hud"
         elif "select_recipe:" in label:
             ui["selected"] = label.split(":")[-1]
+        elif "claim" in label:
+            ui["has_claimable_bubble"] = False
         elif ":produce:" in label:
             item = label.split(":")[-1]
             node = harness.ctx.recipes[item]
@@ -1574,6 +1590,18 @@ def test_empty_queue_boundary_probe_shortest_first_propagates_and_stops_on_first
             if sel:
                 return [OcrLine(sel, 0.99), OcrLine(f"库存: {ui['stock'].get(sel, 0)}/50", 0.99)]
             return []
+        if roi_name == "factory_recipe_ingredients":
+            sel = ui["selected"]
+            if sel == "布匹":
+                return [OcrLine(f"碎布 {ui['stock']['碎布']}/20", 0.99)]
+            if sel == "长绳":
+                return [
+                    OcrLine(f"海藻 {ui['stock']['海藻']}/25", 0.99),
+                    OcrLine(f"碎布 {ui['stock']['碎布']}/25", 0.99),
+                ]
+            return []
+        if roi_name == "factory_claimable":
+            return [OcrLine("可领取", 0.99)] if ui["has_claimable_bubble"] else []
         if roi_name == "factory_queue":
             counts: dict[str, int] = {}
             for it in q_items:
@@ -1600,9 +1628,17 @@ def test_empty_queue_boundary_probe_shortest_first_propagates_and_stops_on_first
         )
     )
     assert rep.ok is True
-    fp = harness.ctx.factory_progress_state
-    # 探测顺序：先最短布匹 -> 再测次短长绳 -> 命中首个非秒产立刻停止探测（Step 1 边界探测仅前 2 步依次为 布匹、长绳）
-    assert ui["probe_order"][:2] == ["布匹", "长绳"]
+    # 探测 + 就地补满顺序：布匹 1 下 3s 判秒产后，立刻就地补满剩余 3 件（共 4 下全为布匹），绝不先切去测长绳！
+    assert ui["probe_order"][:4] == ["布匹", "布匹", "布匹", "布匹"]
+    assert ui["probe_order"][4] == "长绳"
+
+    labels = [c.label for c in harness.bundle.raw_input.clicks]
+    cloth_selects = [lb for lb in labels if "select_recipe:材料厂:布匹" in lb]
+    cloth_batch_claims = [lb for lb in labels if "batch_instant_claim:材料厂:布匹" in lb]
+    # 布匹全程 0 额外选格（探测选 1 次 + 补满 already_selected=True），补满仅 1 下收气泡！
+    assert len(cloth_selects) == 1
+    assert len(cloth_batch_claims) == 1
+
     assert "布匹" in fp.permanent.permanent_instant_items
     assert "长绳" in fp.daily.daily_non_instant_items
     # 同厂更长（粗纸）与下游（吊床/晾衣架/墙纸）一次性传播归类
@@ -1610,9 +1646,196 @@ def test_empty_queue_boundary_probe_shortest_first_propagates_and_stops_on_first
     assert "吊床" in fp.daily.daily_non_instant_items
     assert "晾衣架" in fp.daily.daily_non_instant_items
     assert "墙纸" in fp.daily.daily_non_instant_items
-    # 单次扣减契约：布匹耗 20 碎布，长绳每次耗 25 碎布（Step 1 探 1 次 + Step 2 填满剩余 5 槽共 6 次）
+
+    # 最终布匹满 50 且长绳入队；碎布三方严格一致、绝不双扣！
+    assert ui["stock"]["布匹"] == 50
     assert harness.ledger.stock["布匹"] == 50
     assert fp.dynamic.stock["布匹"] == 50
+    rope_crafts = ui["probe_order"].count("长绳")
+    paper_crafts = ui["probe_order"].count("粗纸")
+    assert rope_crafts >= 1
+    expected_rag = 500 - 4 * 20 - rope_crafts * 25 - paper_crafts * 30
+    assert ui["stock"]["碎布"] == expected_rag
+    assert harness.ledger.stock["碎布"] == expected_rag
+    assert fp.dynamic.stock["碎布"] == expected_rag
+
+
+def test_empty_queue_boundary_probe_fills_known_instant_before_probing_longer_unknown() -> None:
+    """场景 4b：空队列进入含「已知永久秒产布匹(45/50) + 未知更长品长绳(40/50) + 粗纸(30/50)」：
+    先就地稳点把已知永久秒产布匹补满到 50/50，再去探测未知更长品长绳（防长绳先占槽卡死布匹补满），原料零双扣。
+    """
+    from backend.engine.factory_progress_bridge import (
+        build_factory_progress_consumer,
+        resolve_factory_progress_state,
+    )
+
+    tpl_store = VisionTemplateStore()
+    hud_frame = synthesize_clean_hud_frame(tpl_store)
+    fac_frame = _make_factory_panel_frame(tpl_store)
+    reg = ModuleRegistry([IslandFactoryModule()])
+    cfg = _default_cfg()
+    cfg["island"]["factory"]["enabled"] = True
+    cfg["island"]["factory"]["gain"] = True
+    cfg["island"]["factory"]["produce"] = True
+    cfg["island"]["factory"]["keepStock"] = 50
+    cfg["island"]["factory"]["disabledFactories"] = ["种子厂", "军工厂"]
+
+    init_stock = {
+        "碎布": 500,
+        "海藻": 500,
+        "木材": 500,
+        "塑料": 500,
+        "布匹": 45,  # 已知永久秒产未满，应先补满 5 件 -> 50/50
+        "长绳": 40,
+        "粗纸": 30,
+    }
+    harness = build_contract_offline_context(
+        frames=[("hud", hud_frame)],
+        registry=reg,
+        template_store=tpl_store,
+        desired_config=cfg,
+    )
+    harness.ctx.instant_probe_enabled = True
+    fp = resolve_factory_progress_state(harness.ctx)
+    fp.permanent.permanent_instant_items.add("布匹")
+    harness.ledger.bind_factory_progress_consumer(
+        build_factory_progress_consumer(harness.ctx)
+    )
+
+    ui: dict[str, Any] = {
+        "screen": "hud",
+        "selected": "",
+        "stock": dict(init_stock),
+        "queue": [],
+        "probe_order": [],
+        "has_claimable_bubble": False,
+    }
+    orig_cap = harness.bundle.window.capture_frame
+    orig_click = harness.bundle.raw_input.click
+
+    def _active_queue() -> list[str]:
+        now = harness.bundle.clock.monotonic()
+        still: list[tuple[str, float]] = []
+        for it, fin in ui["queue"]:
+            if now >= fin:
+                ui["stock"][it] = ui["stock"].get(it, 0) + 1
+                ui["has_claimable_bubble"] = True
+            else:
+                still.append((it, fin))
+        ui["queue"] = still
+        return [it for it, _ in still]
+
+    def _cap():
+        base = orig_cap()
+        _active_queue()
+        img = fac_frame if ui["screen"] == "factory" else hud_frame
+        return type(base)(
+            frame_bgr=img,
+            timestamp_s=base.timestamp_s,
+            frame_id=f"eb2_{len(ui['probe_order'])}_{len(ui['queue'])}_{ui['selected']}",
+            geometry=base.geometry,
+            sidebar_expanded=False,
+        )
+
+    def _click(x: float, y: float, *, safe_radius_px=None, label: str = "") -> None:
+        orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
+        if "open_start_factory" in label:
+            ui["screen"] = "factory"
+        elif "close_factory_panel" in label:
+            ui["screen"] = "hud"
+        elif "select_recipe:" in label:
+            ui["selected"] = label.split(":")[-1]
+        elif "claim" in label:
+            ui["has_claimable_bubble"] = False
+        elif ":produce:" in label:
+            item = label.split(":")[-1]
+            node = harness.ctx.recipes[item]
+            for ing, qty in node.ingredients:
+                ui["stock"][ing] = max(0, ui["stock"].get(ing, 0) - qty)
+            now = harness.bundle.clock.monotonic()
+            ui["probe_order"].append(item)
+            if item == "布匹":
+                ui["queue"].append((item, now + 1.5))
+            else:
+                ui["queue"].append((item, now + 300.0))
+
+    def _ocr(_roi: Any, _fid: str | None, roi_name: str | None, _bbox: Any) -> list[OcrLine]:
+        if ui["screen"] != "factory":
+            return []
+        q_items = _active_queue()
+        if roi_name == "factory_title":
+            return [OcrLine("材料厂 3级", 0.99)]
+        if roi_name == "factory_detail":
+            return [
+                OcrLine(f"布匹: {ui['stock']['布匹']}", 0.99),
+                OcrLine(f"长绳: {ui['stock']['长绳']}", 0.99),
+                OcrLine(f"粗纸: {ui['stock']['粗纸']}", 0.99),
+            ]
+        if roi_name == "factory_recipe_detail":
+            sel = ui["selected"]
+            if sel:
+                return [OcrLine(sel, 0.99), OcrLine(f"库存: {ui['stock'].get(sel, 0)}/50", 0.99)]
+            return []
+        if roi_name == "factory_recipe_ingredients":
+            sel = ui["selected"]
+            if sel == "布匹":
+                return [OcrLine(f"碎布 {ui['stock']['碎布']}/20", 0.99)]
+            if sel == "长绳":
+                return [
+                    OcrLine(f"海藻 {ui['stock']['海藻']}/25", 0.99),
+                    OcrLine(f"碎布 {ui['stock']['碎布']}/25", 0.99),
+                ]
+            return []
+        if roi_name == "factory_claimable":
+            return [OcrLine("可领取", 0.99)] if ui["has_claimable_bubble"] else []
+        if roi_name == "factory_queue":
+            counts: dict[str, int] = {}
+            for it in q_items:
+                counts[it] = counts.get(it, 0) + 1
+            return [OcrLine(f"{it} x{cnt}", 0.99) for it, cnt in counts.items()]
+        if roi_name == "factory_slot1_countdown":
+            if q_items:
+                return [OcrLine("00:05:00", 0.99)]
+            return []
+        return []
+
+    harness.bundle.window.capture_frame = _cap  # type: ignore[method-assign]
+    harness.bundle.raw_input.click = _click  # type: ignore[method-assign]
+    harness.bundle.ocr._resolver = _ocr
+
+    runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    rep = asyncio.run(
+        runner.run_task_unit(
+            reg.get_task_unit("island.factory:idle_restock"),
+            harness.ctx,
+            no_deps=True,
+            inject_stock=init_stock,
+        )
+    )
+    assert rep.ok is True
+    # 先把已知永久秒产布匹就地补满 5 件到 50/50，再去测未知更长品长绳！
+    assert ui["probe_order"][:5] == ["布匹"] * 5
+    assert ui["probe_order"][5] == "长绳"
+
+    labels = [c.label for c in harness.bundle.raw_input.clicks]
+    cloth_selects = [lb for lb in labels if "select_recipe:材料厂:布匹" in lb]
+    cloth_batch_claims = [lb for lb in labels if "batch_instant_claim:材料厂:布匹" in lb]
+    assert len(cloth_selects) == 1
+    assert len(cloth_batch_claims) == 1
+
+    assert ui["stock"]["布匹"] == 50
+    assert harness.ledger.stock["布匹"] == 50
+    assert fp.dynamic.stock["布匹"] == 50
+    assert "长绳" in fp.daily.daily_non_instant_items
+    assert "粗纸" in fp.daily.daily_non_instant_items
+
+    rope_crafts = ui["probe_order"].count("长绳")
+    paper_crafts = ui["probe_order"].count("粗纸")
+    assert rope_crafts >= 1
+    expected_rag = 500 - 5 * 20 - rope_crafts * 25 - paper_crafts * 30
+    assert ui["stock"]["碎布"] == expected_rag
+    assert harness.ledger.stock["碎布"] == expected_rag
+    assert fp.dynamic.stock["碎布"] == expected_rag
 
 
 def test_batch_instant_craft_self_healing_demotes_mislabeled_long_item_after_six_clicks() -> None:

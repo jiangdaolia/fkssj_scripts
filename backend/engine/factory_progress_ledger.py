@@ -322,7 +322,7 @@ def _same_building_monotonic_instant(
     permanent_instant_items: set[str],
     recipes: Mapping[str, RecipeNode] | None,
 ) -> bool | None:
-    """同厂原始耗时单调推导：更短永久秒产 ⇒ 秒产；更长当日非秒产 ⇒ 非秒产。"""
+    """同厂原始耗时单调推导：更长永久秒产 ⇒ 更短必秒产；更短当日非秒产 ⇒ 更长必非秒产。"""
     base_item = _base_duration_of(item, daily, recipes)
     if base_item is None:
         return None
@@ -330,9 +330,9 @@ def _same_building_monotonic_instant(
         base_other = _base_duration_of(other, daily, recipes)
         if base_other is None:
             continue
-        if other in permanent_instant_items and base_other <= base_item:
+        if other in permanent_instant_items and base_other >= base_item:
             return True
-        if other in daily.daily_non_instant_items and base_other >= base_item:
+        if other in daily.daily_non_instant_items and base_other <= base_item:
             return False
     return None
 

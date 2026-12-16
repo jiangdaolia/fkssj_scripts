@@ -339,13 +339,14 @@ def test_demote_permanent_instant_item_is_single_point_only():
 def test_is_item_instant_under_daily_supports_state_permanent_and_monotonic():
     recipes = _monotonic_recipes()
     state = _monotonic_state()
-    state.permanent.permanent_instant_items.add("淡水")
+    state.permanent.permanent_instant_items.add("海藻泥")
 
     # 永久秒产表直判 True
-    assert is_item_instant_under_daily("淡水", state, recipes=recipes) is True
-    # 同厂原始耗时单调推导：海藻泥(780) 长于永久秒产淡水(90) -> 秒产
     assert is_item_instant_under_daily("海藻泥", state, recipes=recipes) is True
-    # 当日非秒产表直判 False
+    # 同厂原始耗时单调推导：淡水(90) 短于永久秒产海藻泥(780) -> 必秒产；食盐(1800) 长于海藻泥 -> 绝不误推秒产
+    assert is_item_instant_under_daily("淡水", state, recipes=recipes) is True
+    assert is_item_instant_under_daily("食盐", state, recipes=recipes) is False
+    # 当日非秒产表直判 False，且更长项同厂单调推导 False
     state.daily.daily_non_instant_items.add("粗铁")
     assert is_item_instant_under_daily("粗铁", state, recipes=recipes) is False
     # 兼容传入 daily + permanent_instant_items 关键字的旧签名
@@ -353,7 +354,7 @@ def test_is_item_instant_under_daily_supports_state_permanent_and_monotonic():
         is_item_instant_under_daily(
             "淡水",
             state.daily,
-            permanent_instant_items={"淡水"},
+            permanent_instant_items={"海藻泥"},
             recipes=recipes,
         )
         is True

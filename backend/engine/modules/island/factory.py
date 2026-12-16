@@ -4637,6 +4637,391 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
             persist_factory_progress_state(ctx, state)
             return produced, frame, False
 
+        def _batch_instant_craft_in_place(
+            official_name: str,
+            node: RecipeNode,
+            cap: int,
+            *,
+            target_need: int,
+            act_idx: int,
+            already_selected: bool,
+            ordered_recipes: Sequence[RecipeNode],
+            scroll_state: dict[str, bool],
+            total_locked: Mapping[str, int],
+        ) -> tuple[int, str]:
+            """共享定拍稳点秒产补满：1 次选格 + 算准总次数 + 1.0s~1.5s 稳点 + 每 6 下 0 点击复核
+            （占槽 ≥5 自动喘息 2.5s；0 增长且第 1 槽长倒计时自动自愈降级）+ 全造完等队尾出队后统一收 1 次气泡。
+
+            供「常规执行期（Step 2）」与「空队列边界探测期（Step 1）」共用，返回 `(实际入库件数, outcome)`：
+            - 人工退让硬中断由 `raise_if_interrupted` / `sleep_preemptible` 0 点击直接抛出，绝不点可领取；
+            - 高优软抢占在已发点时顺手收 1 次可领取气泡并同步真值后返回 `(delta, "preempted")`；
+            - 正常完工以印刷体 `stock_after` / `observed_ings` 覆写同步工作库存、动态账本与共享账本（`notify_factory_progress=False` 杜绝双扣）。
+            """
+            nonlocal preempted_now, current_frame
+            _select_recipe_slot_fac(
+                ctx,
+                official_name=official_name,
+                node=node,
+                slot_fallback_idx=act_idx,
+                is_instant_mode=True,
+                ordered_recipes=ordered_recipes,
+                scroll_state=scroll_state,
+                already_selected=already_selected,
+            )
+            detail_frame = capture_frame(ctx)  # type: ignore[arg-type]
+            if _dismiss_shortage_modal_fac(
+                ctx, detail_frame, label="stage3_6_shortage_modal_close"
+            ):
+                return 0, "shortage"
+            gate = check_recipe_detail_precondition(
+                ctx,
+                detail_frame,
+                node=node,
+                live_calibrated_items=live_calibrated_items,
+                working_stock=working_inventory,
+                mandatory_gap_ref=None,
+                working_stock_is_raw=True,
+            )
+            if gate == "already_satisfied":
+                return 0, "already_satisfied"
+            if gate == "stock_cap":
+                return 0, "stock_cap"
+            if gate == "shortage":
+                return 0, "shortage"
+
+            # (1) 读 1 次详情卡 `库存: X/50` 与「生产所需」拿精确 stock_before 与实时原料
+            detail_lines = ocr_roi(
+                ctx,
+                detail_frame,
+                FACTORY_DETAIL_ROI,
+                roi_name="factory_recipe_detail",  # type: ignore[arg-type]
+            )
+            if not detail_lines:
+                detail_lines = ocr_roi(
+                    ctx,
+                    detail_frame,
+                    FACTORY_DETAIL_ROI,
+                    roi_name="factory_detail",  # type: ignore[arg-type]
+                )
+            stock_before = parse_detail_stock_quantity(detail_lines)
+            observed_ings = parse_recipe_ingredient_stocks(
+                ocr_roi(
+                    ctx,
+                    detail_frame,
+                    FACTORY_INGREDIENTS_ROI,
+                    roi_name="factory_recipe_ingredients",  # type: ignore[arg-type]
+                ),
+                node,
+            )
+            if observed_ings:
+                for ing_name, qty in observed_ings.items():
+                    clean_qty = max(0, int(qty))
+                    working_inventory[ing_name] = clean_qty
+                    if state is not None:
+                        state.dynamic.stock[ing_name] = clean_qty
+                    if ctx.ledger is not None:
+                        ctx.observe_live_stock(ing_name, clean_qty)
+            if stock_before is not None:
+                clean_before = max(0, stock_before)
+                working_inventory[node.item] = clean_before
+                if state is not None:
+                    state.dynamic.stock[node.item] = clean_before
+                if ctx.ledger is not None:
+                    ctx.observe_live_stock(node.item, clean_before)
+
+            # (2) 算准本次应点总次数，确保补满 50 且绝不超 max_affordable
+            eff_stock_before = (
+                max(0, stock_before)
+                if stock_before is not None
+                else working_inventory.get(node.item, 0)
+            )
+            cap_need = max(0, cap - eff_stock_before)
+            need = min(max(0, target_need), cap_need)
+            if need <= 0:
+                return 0, (
+                    "stock_cap" if eff_stock_before >= cap else "already_satisfied"
+                )
+            max_affordable = _compute_max_affordable_fac(
+                node, working_inventory, total_locked
+            )
+            yield_per = max(1, node.yield_per_batch)
+            clicks_for_need = (
+                need if yield_per == 1 else math.ceil(need / yield_per)
+            )
+            total_clicks = min(clicks_for_need, max_affordable)
+            if total_clicks <= 0:
+                return 0, "shortage"
+
+            # (3) 隔 1.0s~1.5s 稳点（中间不点可领取、不做每下 OCR），每 6 下顺眼 0 点击复核（占槽 ≥5 自动喘息）
+            sent_clicks = 0
+            soft_preempted = False
+            stopped_by_shortage = False
+            stopped_by_stall = False
+            demoted_long = False
+            demoted_delta = 0
+            last_checked_stock = eff_stock_before
+
+            for _ in range(total_clicks):
+                raise_if_interrupted(ctx)  # type: ignore[arg-type]
+                if ctx.should_preempt():
+                    soft_preempted = True
+                    break
+                _safe_click_fac(
+                    ctx,
+                    FACTORY_PRODUCE_BTN_PT[0],
+                    FACTORY_PRODUCE_BTN_PT[1],
+                    label=f"stage4:produce:{official_name}:{node.item}",
+                    safe_radius_px=6.0,
+                    settle_s=0.0,
+                )
+                sent_clicks += 1
+
+                interval_s = _sample_instant_paced_interval_s_fac(ctx)
+                if sleep_preemptible(ctx, interval_s):
+                    soft_preempted = True
+                    break
+
+                if (
+                    sent_clicks % DEFAULT_INSTANT_PACED_CHECK_EVERY == 0
+                    and sent_clicks < total_clicks
+                ):
+                    mid_frame = capture_frame(ctx)  # type: ignore[arg-type]
+                    if _dismiss_shortage_modal_fac(
+                        ctx, mid_frame, label="stage3_6_shortage_modal_close"
+                    ):
+                        stopped_by_shortage = True
+                        break
+                    mid_lines = ocr_roi(
+                        ctx,
+                        mid_frame,
+                        FACTORY_DETAIL_ROI,
+                        roi_name="factory_recipe_detail",  # type: ignore[arg-type]
+                    )
+                    if not mid_lines:
+                        mid_lines = ocr_roi(
+                            ctx,
+                            mid_frame,
+                            FACTORY_DETAIL_ROI,
+                            roi_name="factory_detail",  # type: ignore[arg-type]
+                        )
+                    mid_stock = parse_detail_stock_quantity(mid_lines)
+                    if mid_stock is not None:
+                        if mid_stock >= cap:
+                            last_checked_stock = mid_stock
+                            break
+                        if mid_stock <= last_checked_stock:
+                            # 6 下复核库存 0 增长：检查第 1 槽倒计时；若出现 >5s 长倒计时则自愈降级出永久秒产表
+                            mid_slot1_text = " ".join(
+                                line.text.strip()
+                                for line in ocr_roi(
+                                    ctx,
+                                    mid_frame,
+                                    FACTORY_SLOT1_COUNTDOWN_ROI,
+                                    roi_name="factory_slot1_countdown",  # type: ignore[arg-type]
+                                )
+                            )
+                            mid_rem_secs = (
+                                parse_duration_seconds(mid_slot1_text)
+                                if mid_slot1_text
+                                else 0
+                            )
+                            if mid_rem_secs > DEFAULT_INSTANT_CRAFT_THRESHOLD_SECONDS:
+                                _confirm_long_non_instant_fac(
+                                    ctx, state, node.item, float(mid_rem_secs)
+                                )
+                                effective_instant_items.discard(node.item)
+                                demoted_long = True
+                                demoted_delta = max(0, mid_stock - eff_stock_before)
+                                obs_occ = _observed_queue_occupied_fac(ctx, mid_frame)
+                                est_occ = max(
+                                    obs_occ,
+                                    min(DEFAULT_FACTORY_QUEUE_CAPACITY, sent_clicks),
+                                )
+                                free_slots_by_building[official_name] = max(
+                                    0, DEFAULT_FACTORY_QUEUE_CAPACITY - est_occ
+                                )
+                                current_frame = mid_frame
+                                break
+                            stopped_by_stall = True
+                            break
+                        last_checked_stock = mid_stock
+                    if (
+                        _observed_queue_occupied_fac(ctx, mid_frame)
+                        >= DEFAULT_INSTANT_PACED_QUEUE_BREATHER_SLOTS
+                    ):
+                        if sleep_preemptible(
+                            ctx, DEFAULT_INSTANT_PACED_QUEUE_BREATHER_S
+                        ):
+                            soft_preempted = True
+                            break
+
+            if demoted_long:
+                if demoted_delta > 0:
+                    _apply_batch_instant_stock_delta_fac(
+                        ctx,
+                        state,
+                        node,
+                        official_name,
+                        demoted_delta,
+                        working_inventory=working_inventory,
+                        free_slots_by_building=free_slots_by_building,
+                        instant_restocked=instant_restocked,
+                    )
+                return demoted_delta, "demoted_long"
+
+            # (4) 统一收尾：全造完或软抢占已发点时仅点 1 下可领取并覆写同步印刷体真值
+            if soft_preempted:
+                preempted_now = True
+                if sent_clicks <= 0:
+                    return 0, "preempted"
+
+            base_settle = _post_click_settle_s_fac(ctx)
+            claim_settle_s = (
+                max(0.35, base_settle) if _is_live_rhythm_fac(ctx) else 0.0
+            )
+            claim_check_frame = capture_frame(ctx)  # type: ignore[arg-type]
+            _dismiss_shortage_modal_fac(ctx, claim_check_frame)
+            for _drain_wait in range(3):
+                if soft_preempted:
+                    break
+                if _observed_queue_occupied_fac(ctx, claim_check_frame) <= 0:
+                    break
+                if sleep_preemptible(ctx, 2.0):
+                    soft_preempted = True
+                    preempted_now = True
+                    break
+                claim_check_frame = capture_frame(ctx)  # type: ignore[arg-type]
+                _dismiss_shortage_modal_fac(ctx, claim_check_frame)
+            claim_text = "".join(
+                line.text
+                for line in ocr_roi(
+                    ctx,
+                    claim_check_frame,
+                    FACTORY_CLAIMABLE_ROI,
+                    roi_name="factory_claimable",  # type: ignore[arg-type]
+                )
+            )
+            has_claimable = ("可领取" in claim_text) or ("领取" in claim_text)
+
+            if has_claimable:
+                _click_verified_fac(
+                    ctx,
+                    claim_check_frame,
+                    anchor_name="factory_claimable",
+                    expected_pt=FACTORY_CLAIMABLE_PT,
+                    panel_verified=True,
+                    label=f"task_idle_restock:batch_instant_claim:{official_name}:{node.item}",
+                    safe_radius_px=4.0,
+                    settle_s=claim_settle_s,
+                )
+                after_frame = capture_frame(ctx)  # type: ignore[arg-type]
+            else:
+                after_frame = claim_check_frame
+            current_frame = after_frame
+
+            after_lines = ocr_roi(
+                ctx,
+                after_frame,
+                FACTORY_DETAIL_ROI,
+                roi_name="factory_recipe_detail",  # type: ignore[arg-type]
+            )
+            if not after_lines:
+                after_lines = ocr_roi(
+                    ctx,
+                    after_frame,
+                    FACTORY_DETAIL_ROI,
+                    roi_name="factory_detail",  # type: ignore[arg-type]
+                )
+            stock_after = parse_detail_stock_quantity(after_lines)
+            observed_ings_after = parse_recipe_ingredient_stocks(
+                ocr_roi(
+                    ctx,
+                    after_frame,
+                    FACTORY_INGREDIENTS_ROI,
+                    roi_name="factory_recipe_ingredients",  # type: ignore[arg-type]
+                ),
+                node,
+            )
+            delta = 0
+            if stock_before is not None and stock_after is not None:
+                delta = max(0, min(sent_clicks * yield_per, stock_after - stock_before))
+
+            if delta > 0:
+                _apply_batch_instant_stock_delta_fac(
+                    ctx,
+                    state,
+                    node,
+                    official_name,
+                    delta,
+                    working_inventory=working_inventory,
+                    free_slots_by_building=free_slots_by_building,
+                    instant_restocked=instant_restocked,
+                )
+                # 直接以印刷体 stock_after 与 observed_ings 覆写同步工作库存、动态账本与共享账本
+                if stock_after is not None:
+                    clean_after = max(0, stock_after)
+                    working_inventory[node.item] = clean_after
+                    if state is not None:
+                        state.dynamic.stock[node.item] = clean_after
+                    if ctx.ledger is not None:
+                        ctx.observe_live_stock(node.item, clean_after)
+                if observed_ings_after:
+                    for ing_name, qty in observed_ings_after.items():
+                        clean_qty = max(0, int(qty))
+                        working_inventory[ing_name] = clean_qty
+                        if state is not None:
+                            state.dynamic.stock[ing_name] = clean_qty
+                        if ctx.ledger is not None:
+                            ctx.observe_live_stock(ing_name, clean_qty)
+                if state is not None:
+                    persist_factory_progress_state(ctx, state)
+
+                action_evidences.append(
+                    ActionEvidence(
+                        kind="factory_instant_crafted",
+                        summary=f"{official_name} 批量秒产瞬领 {node.item}×{delta}",
+                        before=stock_before if stock_before is not None else "idle",
+                        after=stock_after if stock_after is not None else "claimed",
+                        delta=delta,
+                        frame_id=after_frame.frame_id,
+                    )
+                )
+                if (
+                    node.item not in effective_instant_items
+                    or node.item not in prior_observed
+                ):
+                    effective_instant_items.add(node.item)
+                    newly_observed_instant.add(node.item)
+                promoted = _confirm_instant_permanent_fac(ctx, state, node.item)
+                if promoted:
+                    effective_instant_items.update(promoted)
+            else:
+                if stock_after is not None:
+                    clean_after = max(0, stock_after)
+                    working_inventory[node.item] = clean_after
+                    if state is not None:
+                        state.dynamic.stock[node.item] = clean_after
+                    if ctx.ledger is not None:
+                        ctx.observe_live_stock(node.item, clean_after)
+                if observed_ings_after:
+                    for ing_name, qty in observed_ings_after.items():
+                        clean_qty = max(0, int(qty))
+                        working_inventory[ing_name] = clean_qty
+                        if state is not None:
+                            state.dynamic.stock[ing_name] = clean_qty
+                        if ctx.ledger is not None:
+                            ctx.observe_live_stock(ing_name, clean_qty)
+
+            if soft_preempted:
+                return delta, "preempted"
+            if stopped_by_shortage:
+                return delta, "shortage"
+            if stopped_by_stall:
+                return delta, ("stalled" if delta > 0 else "no_change")
+            if delta <= 0:
+                return 0, "no_change"
+            return delta, "crafted_instant"
+
         def _service_building_actions_in_place(
             official_name: str,
             actions: Sequence[Any],
@@ -4656,388 +5041,6 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
             produced_qty = 0
             inventory_recalibrated = False
             round_blocked_items: set[str] = set()
-
-            def _batch_instant_craft_round(
-                node: RecipeNode,
-                cap: int,
-                *,
-                target_need: int,
-                act_idx: int,
-                already_selected: bool,
-            ) -> tuple[int, str]:
-                """定拍稳点秒产：1 次选格 + 算准总次数 + 1.0s~1.5s 稳点 + 每 6 下 0 点击复核（占槽 ≥5 自动喘息 2.5s）+ 全造完统一收 1 次气泡。
-
-                返回 `(实际入库件数, outcome)`：
-                - 人工退让硬中断由 `raise_if_interrupted` / `sleep_preemptible` 0 点击直接抛出，绝不点可领取；
-                - 高优软抢占在已发点时顺手收 1 次可领取气泡并同步真值后返回 `(delta, "preempted")`；
-                - 正常完工以印刷体 `stock_after` / `observed_ings` 覆写同步工作库存、动态账本与共享账本（`notify_factory_progress=False` 杜绝双扣）。
-                """
-                nonlocal preempted_now, current_frame, produced_qty
-                _select_recipe_slot_fac(
-                    ctx,
-                    official_name=official_name,
-                    node=node,
-                    slot_fallback_idx=act_idx,
-                    is_instant_mode=True,
-                    ordered_recipes=bldg_ordered_recipes,
-                    scroll_state=bldg_scroll_state,
-                    already_selected=already_selected,
-                )
-                detail_frame = capture_frame(ctx)  # type: ignore[arg-type]
-                if _dismiss_shortage_modal_fac(
-                    ctx, detail_frame, label="stage3_6_shortage_modal_close"
-                ):
-                    return 0, "shortage"
-                gate = check_recipe_detail_precondition(
-                    ctx,
-                    detail_frame,
-                    node=node,
-                    live_calibrated_items=live_calibrated_items,
-                    working_stock=working_inventory,
-                    mandatory_gap_ref=None,
-                    working_stock_is_raw=True,
-                )
-                if gate == "already_satisfied":
-                    return 0, "already_satisfied"
-                if gate == "stock_cap":
-                    return 0, "stock_cap"
-                if gate == "shortage":
-                    return 0, "shortage"
-
-                # (1) 读 1 次详情卡 `库存: X/50` 与「生产所需」拿精确 stock_before 与实时原料
-                detail_lines = ocr_roi(
-                    ctx,
-                    detail_frame,
-                    FACTORY_DETAIL_ROI,
-                    roi_name="factory_recipe_detail",  # type: ignore[arg-type]
-                )
-                if not detail_lines:
-                    detail_lines = ocr_roi(
-                        ctx,
-                        detail_frame,
-                        FACTORY_DETAIL_ROI,
-                        roi_name="factory_detail",  # type: ignore[arg-type]
-                    )
-                stock_before = parse_detail_stock_quantity(detail_lines)
-                observed_ings = parse_recipe_ingredient_stocks(
-                    ocr_roi(
-                        ctx,
-                        detail_frame,
-                        FACTORY_INGREDIENTS_ROI,
-                        roi_name="factory_recipe_ingredients",  # type: ignore[arg-type]
-                    ),
-                    node,
-                )
-                if observed_ings:
-                    for ing_name, qty in observed_ings.items():
-                        clean_qty = max(0, int(qty))
-                        working_inventory[ing_name] = clean_qty
-                        if state is not None:
-                            state.dynamic.stock[ing_name] = clean_qty
-                        if ctx.ledger is not None:
-                            ctx.observe_live_stock(ing_name, clean_qty)
-                if stock_before is not None:
-                    clean_before = max(0, stock_before)
-                    working_inventory[node.item] = clean_before
-                    if state is not None:
-                        state.dynamic.stock[node.item] = clean_before
-                    if ctx.ledger is not None:
-                        ctx.observe_live_stock(node.item, clean_before)
-
-                # (2) 算准本次应点总次数，确保补满 50 且绝不超 max_affordable
-                eff_stock_before = (
-                    max(0, stock_before)
-                    if stock_before is not None
-                    else working_inventory.get(node.item, 0)
-                )
-                cap_need = max(0, cap - eff_stock_before)
-                need = min(max(0, target_need), cap_need)
-                if need <= 0:
-                    return 0, (
-                        "stock_cap" if eff_stock_before >= cap else "already_satisfied"
-                    )
-                max_affordable = _compute_max_affordable_fac(
-                    node, working_inventory, total_locked
-                )
-                yield_per = max(1, node.yield_per_batch)
-                clicks_for_need = (
-                    need if yield_per == 1 else math.ceil(need / yield_per)
-                )
-                total_clicks = min(clicks_for_need, max_affordable)
-                if total_clicks <= 0:
-                    return 0, "shortage"
-
-                # (3) 隔 1.0s~1.5s 稳点（中间不点可领取、不做每下 OCR），每 6 下顺眼 0 点击复核（占槽 ≥5 自动喘息）
-                sent_clicks = 0
-                soft_preempted = False
-                stopped_by_shortage = False
-                stopped_by_stall = False
-                demoted_long = False
-                demoted_delta = 0
-                last_checked_stock = eff_stock_before
-
-                for _ in range(total_clicks):
-                    raise_if_interrupted(ctx)  # type: ignore[arg-type]
-                    if ctx.should_preempt():
-                        soft_preempted = True
-                        break
-                    _safe_click_fac(
-                        ctx,
-                        FACTORY_PRODUCE_BTN_PT[0],
-                        FACTORY_PRODUCE_BTN_PT[1],
-                        label=f"stage4:produce:{official_name}:{node.item}",
-                        safe_radius_px=6.0,
-                        settle_s=0.0,
-                    )
-                    sent_clicks += 1
-
-                    interval_s = _sample_instant_paced_interval_s_fac(ctx)
-                    if sleep_preemptible(ctx, interval_s):
-                        soft_preempted = True
-                        break
-
-                    if (
-                        sent_clicks % DEFAULT_INSTANT_PACED_CHECK_EVERY == 0
-                        and sent_clicks < total_clicks
-                    ):
-                        mid_frame = capture_frame(ctx)  # type: ignore[arg-type]
-                        if _dismiss_shortage_modal_fac(
-                            ctx, mid_frame, label="stage3_6_shortage_modal_close"
-                        ):
-                            stopped_by_shortage = True
-                            break
-                        mid_lines = ocr_roi(
-                            ctx,
-                            mid_frame,
-                            FACTORY_DETAIL_ROI,
-                            roi_name="factory_recipe_detail",  # type: ignore[arg-type]
-                        )
-                        if not mid_lines:
-                            mid_lines = ocr_roi(
-                                ctx,
-                                mid_frame,
-                                FACTORY_DETAIL_ROI,
-                                roi_name="factory_detail",  # type: ignore[arg-type]
-                            )
-                        mid_stock = parse_detail_stock_quantity(mid_lines)
-                        if mid_stock is not None:
-                            if mid_stock >= cap:
-                                last_checked_stock = mid_stock
-                                break
-                            if mid_stock <= last_checked_stock:
-                                # 6 下复核库存 0 增长：检查第 1 槽倒计时；若出现 >5s 长倒计时则自愈降级出永久秒产表
-                                mid_slot1_text = " ".join(
-                                    line.text.strip()
-                                    for line in ocr_roi(
-                                        ctx,
-                                        mid_frame,
-                                        FACTORY_SLOT1_COUNTDOWN_ROI,
-                                        roi_name="factory_slot1_countdown",  # type: ignore[arg-type]
-                                    )
-                                )
-                                mid_rem_secs = (
-                                    parse_duration_seconds(mid_slot1_text)
-                                    if mid_slot1_text
-                                    else 0
-                                )
-                                if mid_rem_secs > DEFAULT_INSTANT_CRAFT_THRESHOLD_SECONDS:
-                                    _confirm_long_non_instant_fac(
-                                        ctx, state, node.item, float(mid_rem_secs)
-                                    )
-                                    effective_instant_items.discard(node.item)
-                                    demoted_long = True
-                                    demoted_delta = max(0, mid_stock - eff_stock_before)
-                                    obs_occ = _observed_queue_occupied_fac(ctx, mid_frame)
-                                    est_occ = max(
-                                        obs_occ,
-                                        min(DEFAULT_FACTORY_QUEUE_CAPACITY, sent_clicks),
-                                    )
-                                    free_slots_by_building[official_name] = max(
-                                        0, DEFAULT_FACTORY_QUEUE_CAPACITY - est_occ
-                                    )
-                                    current_frame = mid_frame
-                                    break
-                                stopped_by_stall = True
-                                break
-                            last_checked_stock = mid_stock
-                        if (
-                            _observed_queue_occupied_fac(ctx, mid_frame)
-                            >= DEFAULT_INSTANT_PACED_QUEUE_BREATHER_SLOTS
-                        ):
-                            if sleep_preemptible(
-                                ctx, DEFAULT_INSTANT_PACED_QUEUE_BREATHER_S
-                            ):
-                                soft_preempted = True
-                                break
-
-                if demoted_long:
-                    if demoted_delta > 0:
-                        _apply_batch_instant_stock_delta_fac(
-                            ctx,
-                            state,
-                            node,
-                            official_name,
-                            demoted_delta,
-                            working_inventory=working_inventory,
-                            free_slots_by_building=free_slots_by_building,
-                            instant_restocked=instant_restocked,
-                        )
-                        produced_qty += demoted_delta
-                    return demoted_delta, "demoted_long"
-
-                # (4) 统一收尾：全造完或软抢占已发点时仅点 1 下可领取并覆写同步印刷体真值
-                if soft_preempted:
-                    preempted_now = True
-                    if sent_clicks <= 0:
-                        return 0, "preempted"
-
-                base_settle = _post_click_settle_s_fac(ctx)
-                claim_settle_s = (
-                    max(0.35, base_settle) if _is_live_rhythm_fac(ctx) else 0.0
-                )
-                claim_check_frame = capture_frame(ctx)  # type: ignore[arg-type]
-                _dismiss_shortage_modal_fac(ctx, claim_check_frame)
-                for _drain_wait in range(3):
-                    if soft_preempted:
-                        break
-                    if _observed_queue_occupied_fac(ctx, claim_check_frame) <= 0:
-                        break
-                    if sleep_preemptible(ctx, 2.0):
-                        soft_preempted = True
-                        preempted_now = True
-                        break
-                    claim_check_frame = capture_frame(ctx)  # type: ignore[arg-type]
-                    _dismiss_shortage_modal_fac(ctx, claim_check_frame)
-                claim_text = "".join(
-                    line.text
-                    for line in ocr_roi(
-                        ctx,
-                        claim_check_frame,
-                        FACTORY_CLAIMABLE_ROI,
-                        roi_name="factory_claimable",  # type: ignore[arg-type]
-                    )
-                )
-                has_claimable = ("可领取" in claim_text) or ("领取" in claim_text)
-
-                if has_claimable:
-                    _click_verified_fac(
-                        ctx,
-                        claim_check_frame,
-                        anchor_name="factory_claimable",
-                        expected_pt=FACTORY_CLAIMABLE_PT,
-                        panel_verified=True,
-                        label=f"task_idle_restock:batch_instant_claim:{official_name}:{node.item}",
-                        safe_radius_px=4.0,
-                        settle_s=claim_settle_s,
-                    )
-                    after_frame = capture_frame(ctx)  # type: ignore[arg-type]
-                else:
-                    after_frame = claim_check_frame
-                current_frame = after_frame
-
-                after_lines = ocr_roi(
-                    ctx,
-                    after_frame,
-                    FACTORY_DETAIL_ROI,
-                    roi_name="factory_recipe_detail",  # type: ignore[arg-type]
-                )
-                if not after_lines:
-                    after_lines = ocr_roi(
-                        ctx,
-                        after_frame,
-                        FACTORY_DETAIL_ROI,
-                        roi_name="factory_detail",  # type: ignore[arg-type]
-                    )
-                stock_after = parse_detail_stock_quantity(after_lines)
-                observed_ings_after = parse_recipe_ingredient_stocks(
-                    ocr_roi(
-                        ctx,
-                        after_frame,
-                        FACTORY_INGREDIENTS_ROI,
-                        roi_name="factory_recipe_ingredients",  # type: ignore[arg-type]
-                    ),
-                    node,
-                )
-                delta = 0
-                if stock_before is not None and stock_after is not None:
-                    delta = max(0, min(sent_clicks * yield_per, stock_after - stock_before))
-
-                if delta > 0:
-                    _apply_batch_instant_stock_delta_fac(
-                        ctx,
-                        state,
-                        node,
-                        official_name,
-                        delta,
-                        working_inventory=working_inventory,
-                        free_slots_by_building=free_slots_by_building,
-                        instant_restocked=instant_restocked,
-                    )
-                    # 直接以印刷体 stock_after 与 observed_ings 覆写同步工作库存、动态账本与共享账本
-                    if stock_after is not None:
-                        clean_after = max(0, stock_after)
-                        working_inventory[node.item] = clean_after
-                        if state is not None:
-                            state.dynamic.stock[node.item] = clean_after
-                        if ctx.ledger is not None:
-                            ctx.observe_live_stock(node.item, clean_after)
-                    if observed_ings_after:
-                        for ing_name, qty in observed_ings_after.items():
-                            clean_qty = max(0, int(qty))
-                            working_inventory[ing_name] = clean_qty
-                            if state is not None:
-                                state.dynamic.stock[ing_name] = clean_qty
-                            if ctx.ledger is not None:
-                                ctx.observe_live_stock(ing_name, clean_qty)
-                    if state is not None:
-                        persist_factory_progress_state(ctx, state)
-
-                    produced_qty += delta
-                    action_evidences.append(
-                        ActionEvidence(
-                            kind="factory_instant_crafted",
-                            summary=f"{official_name} 批量秒产瞬领 {node.item}×{delta}",
-                            before=stock_before if stock_before is not None else "idle",
-                            after=stock_after if stock_after is not None else "claimed",
-                            delta=delta,
-                            frame_id=after_frame.frame_id,
-                        )
-                    )
-                    if (
-                        node.item not in effective_instant_items
-                        or node.item not in prior_observed
-                    ):
-                        effective_instant_items.add(node.item)
-                        newly_observed_instant.add(node.item)
-                    promoted = _confirm_instant_permanent_fac(ctx, state, node.item)
-                    if promoted:
-                        effective_instant_items.update(promoted)
-                else:
-                    if stock_after is not None:
-                        clean_after = max(0, stock_after)
-                        working_inventory[node.item] = clean_after
-                        if state is not None:
-                            state.dynamic.stock[node.item] = clean_after
-                        if ctx.ledger is not None:
-                            ctx.observe_live_stock(node.item, clean_after)
-                    if observed_ings_after:
-                        for ing_name, qty in observed_ings_after.items():
-                            clean_qty = max(0, int(qty))
-                            working_inventory[ing_name] = clean_qty
-                            if state is not None:
-                                state.dynamic.stock[ing_name] = clean_qty
-                            if ctx.ledger is not None:
-                                ctx.observe_live_stock(ing_name, clean_qty)
-
-                if soft_preempted:
-                    return delta, "preempted"
-                if stopped_by_shortage:
-                    return delta, "shortage"
-                if stopped_by_stall:
-                    return delta, ("stalled" if delta > 0 else "no_change")
-                if delta <= 0:
-                    return 0, "no_change"
-                return delta, "crafted_instant"
 
             for act_idx, action in enumerate(actions):
                 raise_if_interrupted(ctx)  # type: ignore[arg-type]
@@ -5115,14 +5118,20 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                             node, working_inventory, total_locked
                         )
                         if min(target_need, max(0, cap - cur_total), max_affordable) >= 1:
-                            _delta, batch_outcome = _batch_instant_craft_round(
+                            _delta, batch_outcome = _batch_instant_craft_in_place(
+                                official_name,
                                 node,
                                 cap,
                                 target_need=target_need,
                                 act_idx=act_idx,
                                 already_selected=already_selected,
+                                ordered_recipes=bldg_ordered_recipes,
+                                scroll_state=bldg_scroll_state,
+                                total_locked=total_locked,
                             )
                             already_selected = True
+                            if _delta > 0:
+                                produced_qty += _delta
                             if batch_outcome == "crafted_instant":
                                 consecutive_no_change = 0
                                 step += max(1, _delta)
@@ -6040,6 +6049,7 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                     )
                     probe_scroll_state: dict[str, bool] = {"row3": False}
                     probe_did_action = False
+                    probed_done_items: set[str] = set()
 
                     while not preempted_now and not no_change_limit_hit:
                         raise_if_interrupted(ctx)  # type: ignore[arg-type]
@@ -6047,11 +6057,20 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                             preempted_now = True
                             break
 
-                        best_cand: tuple[float, int, str, RecipeNode, int] | None = None
+                        best_cand: tuple[float, int, str, RecipeNode, int, bool] | None = None
                         for cand_item in bldg_probe_targets:
-                            if cand_item in blocked_items:
+                            if cand_item in blocked_items or cand_item in probed_done_items:
                                 continue
-                            if not needs_instant_probe(state, cand_item):
+                            # 已知当日非秒产品留给 Step 2 长耗时阶段统一调度（保护上游瓶颈 deferred_buildings）
+                            if cand_item in state.daily.daily_non_instant_items:
+                                continue
+                            is_known_instant = (
+                                cand_item in effective_instant_items
+                                or cand_item in state.permanent.permanent_instant_items
+                            )
+                            if not is_known_instant and not needs_instant_probe(
+                                state, cand_item
+                            ):
                                 continue
                             cand_node = ctx.recipes.get(cand_item)
                             if cand_node is None or cand_node.category != "crafted":
@@ -6090,6 +6109,7 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                                 cand_item,
                                 cand_node,
                                 cand_cap,
+                                is_known_instant,
                             )
                             if best_cand is None or cand_tuple[:3] < best_cand[:3]:
                                 best_cand = cand_tuple
@@ -6097,7 +6117,75 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                         if best_cand is None:
                             break
 
-                        _dur_k, cand_slot_idx, cand_item, cand_node, cand_cap = best_cand
+                        (
+                            _dur_k,
+                            cand_slot_idx,
+                            cand_item,
+                            cand_node,
+                            cand_cap,
+                            cand_is_known_instant,
+                        ) = best_cand
+
+                        # 分支 A：已是已知永久秒产品 -> 趁当前队列为空就地稳点补满，避免后续探未知长耗时品卡住第 1 槽
+                        if cand_is_known_instant:
+                            need_now = max(
+                                0, cand_cap - working_inventory.get(cand_item, 0)
+                            )
+                            if need_now <= 0:
+                                probed_done_items.add(cand_item)
+                                continue
+                            b_delta, b_outcome = _batch_instant_craft_in_place(
+                                official_name,
+                                cand_node,
+                                cand_cap,
+                                target_need=need_now,
+                                act_idx=cand_slot_idx,
+                                already_selected=False,
+                                ordered_recipes=ordered_bldg_recipes,
+                                scroll_state=probe_scroll_state,
+                                total_locked=probe_total_locked,
+                            )
+                            if b_delta > 0:
+                                probe_did_action = True
+                                bldg_stock[cand_item] = working_inventory.get(
+                                    cand_item, 0
+                                )
+                                effective_instant_items.update(
+                                    state.permanent.permanent_instant_items
+                                )
+                            probed_done_items.add(cand_item)
+                            if b_outcome == "preempted":
+                                preempted_now = True
+                                break
+                            if b_outcome == "demoted_long":
+                                probe_did_action = True
+                                free_slots = free_slots_by_building.get(official_name, 0)
+                                queue_occupied = max(
+                                    0, DEFAULT_FACTORY_QUEUE_CAPACITY - free_slots
+                                )
+                                break
+                            if b_outcome == "stock_cap":
+                                working_inventory[cand_item] = max(
+                                    working_inventory.get(cand_item, 0), cand_cap
+                                )
+                                bldg_stock[cand_item] = working_inventory[cand_item]
+                                continue
+                            if b_outcome == "no_change":
+                                no_change_attempts += 1
+                            if (
+                                free_slots_by_building.get(
+                                    official_name, DEFAULT_FACTORY_QUEUE_CAPACITY
+                                )
+                                < DEFAULT_FACTORY_QUEUE_CAPACITY
+                            ):
+                                free_slots = free_slots_by_building[official_name]
+                                queue_occupied = max(
+                                    0, DEFAULT_FACTORY_QUEUE_CAPACITY - free_slots
+                                )
+                                break
+                            continue
+
+                        # 分支 B：尚未判定 -> 先点 1 下 + 3.0s 实测；命中秒产后保持 already_selected=True 立刻就地补满再测下一项
                         probe_outcome, _probe_obs, probe_ev = _try_click_produce_once_fac(
                             ctx,
                             official_name=official_name,
@@ -6159,7 +6247,60 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                                 effective_instant_items.update(promoted)
                             if cand_item not in prior_observed:
                                 newly_observed_instant.add(cand_item)
-                            # 队列重回空槽：继续挑选下一个最短未判可造项
+
+                            # 刚判出秒产：保持 already_selected=True（0 额外选格）立刻就地稳点补满到 cand_cap
+                            rem_need = max(
+                                0, cand_cap - working_inventory.get(cand_item, 0)
+                            )
+                            if (
+                                not preempted_now
+                                and rem_need > 0
+                                and _compute_max_affordable_fac(
+                                    cand_node, working_inventory, probe_total_locked
+                                )
+                                >= 1
+                            ):
+                                fill_delta, fill_outcome = _batch_instant_craft_in_place(
+                                    official_name,
+                                    cand_node,
+                                    cand_cap,
+                                    target_need=rem_need,
+                                    act_idx=cand_slot_idx,
+                                    already_selected=True,
+                                    ordered_recipes=ordered_bldg_recipes,
+                                    scroll_state=probe_scroll_state,
+                                    total_locked=probe_total_locked,
+                                )
+                                if fill_delta > 0:
+                                    bldg_stock[cand_item] = working_inventory.get(
+                                        cand_item, 0
+                                    )
+                                    effective_instant_items.update(
+                                        state.permanent.permanent_instant_items
+                                    )
+                                probed_done_items.add(cand_item)
+                                if fill_outcome == "preempted":
+                                    preempted_now = True
+                                    break
+                                if fill_outcome == "demoted_long":
+                                    free_slots = free_slots_by_building.get(
+                                        official_name, 0
+                                    )
+                                    queue_occupied = max(
+                                        0, DEFAULT_FACTORY_QUEUE_CAPACITY - free_slots
+                                    )
+                                    break
+                                if fill_outcome == "stock_cap":
+                                    working_inventory[cand_item] = max(
+                                        working_inventory.get(cand_item, 0), cand_cap
+                                    )
+                                    bldg_stock[cand_item] = working_inventory[cand_item]
+                                elif fill_outcome == "no_change":
+                                    no_change_attempts += 1
+                            else:
+                                probed_done_items.add(cand_item)
+
+                            # 队列重回空槽：继续挑选下一个最短候选
                             continue
                         if probe_outcome == "queued_long":
                             probe_did_action = True
@@ -6214,12 +6355,15 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                                 working_inventory.get(cand_item, 0), cand_cap
                             )
                             bldg_stock[cand_item] = working_inventory[cand_item]
-                            break
+                            probed_done_items.add(cand_item)
+                            continue
                         if probe_outcome == "no_change":
                             no_change_attempts += 1
+                            probed_done_items.add(cand_item)
                             break
                         # shortage / already_satisfied
-                        break
+                        probed_done_items.add(cand_item)
+                        continue
 
                     if probe_did_action:
                         factories[official_name] = FactoryBuildingSnapshot(
