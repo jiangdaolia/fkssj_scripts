@@ -31,7 +31,6 @@ from backend.engine.modules.world.radar_vision import (
     parse_refresh_countdown_s,
     scan_radar_map,
 )
-from backend.vision.ports import OcrLine
 from backend.vision.templates import VisionTemplateStore
 from backend.vision.world_safety import WORLD_POPUP_SCAN_ROI
 from tests.helpers.world_radar_fixtures import (
@@ -40,9 +39,6 @@ from tests.helpers.world_radar_fixtures import (
 )
 from tests.helpers.world_safety_frames import (
     BLUE_BUTTON_BGR,
-    RADAR_MAP_BGR,
-    WORLD_CARD_BGR,
-    WORLD_SEA_BGR,
     hsv_to_bgr,
     make_radar_map_frame,
     make_world_popup_frame,

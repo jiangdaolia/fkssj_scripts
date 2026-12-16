@@ -757,45 +757,9 @@ class RealExecutionEngine:
         self._apply_execution_config_to_ctx(session, ctx)
         return ctx, acc
 
-    @staticmethod
-    def _mirror_world_projection_to_root(
-        modules: dict[str, dict[str, Any]],
-        *,
-        now_ms: int,
-    ) -> dict[str, dict[str, Any]]:
-        """将活跃「世界」卡片的 `layout.projection.world` 同步挂载至 `modules['运行状态'].layout.projection.world`。"""
-        world_card = modules.get("世界")
-        if not isinstance(world_card, Mapping):
-            return modules
-        layout = world_card.get("layout")
-        proj = layout.get("projection") if isinstance(layout, Mapping) else None
-        world_proj = proj.get("world") if isinstance(proj, Mapping) else None
-        if not isinstance(world_proj, Mapping):
-            return modules
-        out = dict(modules)
-        status_mod = copy.deepcopy(out.get("运行状态")) if isinstance(out.get("运行状态"), Mapping) else {}
-        status_layout = (
-            dict(status_mod.get("layout")) if isinstance(status_mod.get("layout"), Mapping) else {"schemaVersion": 2}
-        )
-        status_proj = (
-            dict(status_layout.get("projection"))
-            if isinstance(status_layout.get("projection"), Mapping)
-            else {}
-        )
-        status_proj["world"] = copy.deepcopy(dict(world_proj))
-        status_layout["schemaVersion"] = status_layout.get("schemaVersion", 2)
-        status_layout["projection"] = status_proj
-        status_mod["updatedAt"] = int(world_card.get("updatedAt") or now_ms)
-        status_mod["layout"] = status_layout
-        out["运行状态"] = status_mod
-        return out
-
     async def _push_session_snapshot(self, session: _RealAccountSession, *, now_ms: int) -> None:
         ctx, acc = self._refresh_context_for_snapshot(session, now_ms=now_ms)
-        modules = self._mirror_world_projection_to_root(
-            self._card_assembler.assemble_cards(ctx),
-            now_ms=now_ms,
-        )
+        modules = self._card_assembler.assemble_cards(ctx)
         session.cached_module_cards = copy.deepcopy(modules)
         role_card = self._card_assembler.build_role_card(ctx, account_row=acc)
         scheduler_snap = self._build_session_scheduler_snapshot(session, now_ms=now_ms)
@@ -894,10 +858,6 @@ class RealExecutionEngine:
                 ctx, affected_cards
             )
             session.cached_module_cards.update(delta_cards)
-        session.cached_module_cards = self._mirror_world_projection_to_root(
-            session.cached_module_cards,
-            now_ms=now_ms,
-        )
 
         role_card = self._card_assembler.build_role_card(ctx, account_row=acc)
         scheduler_snap = self._build_session_scheduler_snapshot(

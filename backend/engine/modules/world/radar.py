@@ -335,7 +335,7 @@ class WorldRadarTask(BaseAutonomousTask):
         reason = f"联盟情报命中高危付费子卡（{detail}），绝不盲点退出，触发安全熔断"
         if ctx.safety is not None:
             breaker = await ctx.safety.trigger_circuit_breaker(
-                fault_code=FaultCode.UNKNOWN_BLOCKING_MODAL,
+                fault_code=FaultCode.PAID_HAZARD_SUBCARD,
                 reason=reason,
                 stage="world.radar:paid_hazard",
                 frame_bgr=frame.frame_bgr,
@@ -343,7 +343,7 @@ class WorldRadarTask(BaseAutonomousTask):
             raise CircuitBreakerTrippedError(breaker, reason)
         raise CircuitBreakerTrippedError(
             CircuitBreakerReport(
-                fault_code=FaultCode.UNKNOWN_BLOCKING_MODAL,
+                fault_code=FaultCode.PAID_HAZARD_SUBCARD,
                 reason=reason,
                 stage="world.radar:paid_hazard",
                 snapshot_path=None,
@@ -698,6 +698,48 @@ class WorldRadarTask(BaseAutonomousTask):
         # Step 3: 派发符合子开关的空闲图钉（纯领奖模式直接跳过 0 派兵）
         # --------------------------------------------------------------
         if not pure_claim_mode and not scan.empty_map:
+            def _handle_unopened_pin_selection(
+                selected_pin: RadarPin,
+                sel_frame: CapturedFrame,
+                label_title: str,
+            ) -> tuple[CapturedFrame, RadarMapScan]:
+                """点击图钉后底卡未展开：若弹出 `恭喜获得` 按领奖收罩，否则仅刷新海图并安全跳过（严禁假留证/拉黑/盲点收底卡）。"""
+                nonlocal claimed_total
+                if is_reward_overlay(ctx, sel_frame):
+                    before_progress = scan.level_progress.current if scan.level_progress is not None else None
+                    before_count = len(scan.pins)
+                    _io.click(ctx, RADAR_REWARD_DISMISS_PT, label="world_radar:dismiss_reward_overlay")
+                    refreshed = _io.capture(ctx)
+                    next_scan = scan_radar_map(ctx, refreshed)
+                    claimed_total += 1
+                    self._session_state.clear_badge_stuck()
+                    after_val = (
+                        next_scan.level_progress.current
+                        if next_scan.level_progress is not None
+                        else len(next_scan.pins)
+                    )
+                    evidences.append(
+                        ActionEvidence(
+                            kind="world_radar_claim",
+                            summary=f"领取联盟情报奖励（{label_title}）",
+                            before=before_progress if before_progress is not None else before_count,
+                            after=after_val,
+                            delta=1,
+                            verified=True,
+                            frame_id=refreshed.frame_id,
+                            meta={
+                                "slot": selected_pin.slot_key,
+                                "sawRewardOverlay": True,
+                                "triggeredDuringSelect": True,
+                            },
+                        )
+                    )
+                    return refreshed, next_scan
+                radar_check = self._verify_radar(ctx, sel_frame)
+                if radar_check is not None and radar_check.verified:
+                    return sel_frame, scan_radar_map(ctx, sel_frame)
+                return map_frame, scan
+
             # 3a. 先对未知图标图钉在零付费海图内单击展开底卡 OCR 分类（以便未知图标为路易斯时获最高优先级）
             unknown_idle = [
                 p
@@ -710,6 +752,9 @@ class WorldRadarTask(BaseAutonomousTask):
                 _io.raise_if_interrupted(ctx)
                 sel = self._navigator.select_pin(ctx, (pin.x, pin.y), frame=map_frame)
                 if not sel.selected or sel.frame is None:
+                    continue
+                if not sel.bottom_card_open:
+                    map_frame, scan = _handle_unopened_pin_selection(pin, sel.frame, pin.title or pin.slot_key)
                     continue
                 card = parse_bottom_card(ctx, sel.frame)
                 if card.in_progress:
@@ -788,6 +833,9 @@ class WorldRadarTask(BaseAutonomousTask):
                 sel = self._navigator.select_pin(ctx, (live_pin.x, live_pin.y), frame=map_frame)
                 if not sel.selected or sel.frame is None:
                     warnings.append(f"选中图钉 {eff_title}（{cand.slot_key}）失败，跳过")
+                    continue
+                if not sel.bottom_card_open:
+                    map_frame, scan = _handle_unopened_pin_selection(live_pin, sel.frame, eff_title)
                     continue
 
                 card = parse_bottom_card(ctx, sel.frame)
@@ -1041,9 +1089,25 @@ class WorldRadarTask(BaseAutonomousTask):
                 event=summary_event,
             )
 
-        # 分流 1：汽油 < 500 中止剩余可派 -> min(now + 30min, nextRefreshAt), persistent=False
+        has_in_progress = (
+            dispatched_total > 0
+            or any(
+                state_overrides.get(p.slot_key, p.state) is RadarPinState.IN_PROGRESS
+                for p in scan.pins
+            )
+            or (
+                latest_world_status is not None
+                and any(s.state is FleetState.MARCHING for s in latest_world_status.slots)
+            )
+        )
+
+        # 分流 1：汽油 < 500 中止剩余可派；若同时有在途/新派行军，保留更早的 0 耗油领奖唤醒时机
         if gasoline_exhausted:
             wake_at = now_ms + GASOLINE_SHORTAGE_WAKE_MS
+            if earliest_march_done_ms is not None and earliest_march_done_ms > now_ms:
+                wake_at = min(wake_at, earliest_march_done_ms)
+            elif has_in_progress:
+                wake_at = min(wake_at, now_ms + (DEFAULT_IN_PROGRESS_ESTIMATE_S + MARCH_WAKE_BUFFER_S) * 1000)
             if next_refresh is not None and next_refresh > now_ms:
                 wake_at = min(wake_at, next_refresh)
             return TaskExecutionDraft.waiting_schedule(
@@ -1056,17 +1120,6 @@ class WorldRadarTask(BaseAutonomousTask):
             )
 
         # 分流 2：仍有在途行军/进行中图钉（含本轮新派）-> min(最早完成 + 15s, nextRefreshAt), persistent=False
-        has_in_progress = (
-            dispatched_total > 0
-            or any(
-                state_overrides.get(p.slot_key, p.state) is RadarPinState.IN_PROGRESS
-                for p in scan.pins
-            )
-            or (
-                latest_world_status is not None
-                and any(s.state is FleetState.MARCHING for s in latest_world_status.slots)
-            )
-        )
         if has_in_progress:
             wake_at = (
                 earliest_march_done_ms

@@ -33,14 +33,12 @@ from backend.engine.core import (
     TaskState,
     WaitingReason,
 )
-from backend.engine.modules.world.fleet_state import CheckboxState
 from backend.engine.modules.world.layout import (
     FLEET_SELECT_SAFE_CLOSE_PT,
     RADAR_CLAIM_BADGE_ROI,
     RADAR_RED_BACK_PT,
     RADAR_REWARD_DISMISS_PT,
     RADAR_SHORTCUT_PT,
-    WORLD_RETURN_TO_BASE_PT,
     fleet_select_checkbox_pt,
     fleet_select_row_top,
 )
@@ -49,7 +47,6 @@ from backend.engine.modules.world.radar import (
     MARCH_WAKE_BUFFER_S,
     MAX_CLAIMS_PER_RUN,
     MAX_CLAIM_ROUNDS,
-    REFUGEE_COOLDOWN_MS,
     WORLD_RADAR_MODULE_ID,
     WORLD_RADAR_TASK_ID,
     WorldRadarModule,
@@ -57,7 +54,6 @@ from backend.engine.modules.world.radar import (
 )
 from backend.engine.modules.world.radar_vision import (
     ICON_BITMAPS,
-    LevelProgress,
     RadarPinState,
     RadarQuality,
 )
@@ -82,8 +78,6 @@ from tests.helpers.world_radar_fixtures import (
 )
 from tests.helpers.world_safety_frames import (
     BLUE_BUTTON_BGR,
-    WORLD_CARD_BGR,
-    YELLOW_BUTTON_BGR,
     hsv_to_bgr,
     make_clean_hud_frame,
     make_radar_map_frame,
@@ -108,6 +102,8 @@ class SimPin:
     recommended_power_text: str = ""
     refugee_slot_colors: tuple[tuple[int, int, int], ...] = ()
     claim_stuck: bool = False
+    fail_open_card: bool = False
+    turn_reward_on_select: bool = False
     refill_on_claim: list["SimPin"] = field(default_factory=list)
 
 
@@ -388,12 +384,19 @@ class _RadarWorldSimulator:
                         return
                     if p.icon_key == "unknown":
                         self.unknown_clicks.append(p.bottom_title)
+                    if p.turn_reward_on_select:
+                        self.pins.remove(p)
+                        self.progress += 1
+                        self.claim_order.append(p.bottom_title)
+                        self.screen = "reward"
+                        return
+                    if p.fail_open_card:
+                        return
                     self.selected_pin = p
                     return
             return
         if self.screen == "popup":
             assert self.active_popup_pin is not None
-            pin = self.active_popup_pin
             if "world_radar:cta:" in label:
                 # 打开选队弹窗：默认勾选第一支空闲舰队
                 for fl in self.fleets:
@@ -895,8 +898,123 @@ async def test_e2e_paid_diamond_subcard_trips_circuit_breaker_with_zero_blind_cl
         fleets=[SimFleet("舰队一", "150.00万", "空闲中")],
     )
     _, runner, ctx, bundle, _ = _mount_sim(tmp_path, sim, radar_cfg={"refugee": True})
-    with pytest.raises(CircuitBreakerTrippedError, match="高危付费子卡"):
+    with pytest.raises(CircuitBreakerTrippedError, match="高危付费子卡") as exc_info:
         await runner.run_task(WORLD_RADAR_TASK_ID, ctx)
+    from backend.vision.hud_gate import FaultCode
+
+    assert exc_info.value.breaker is not None
+    assert exc_info.value.breaker.fault_code is FaultCode.PAID_HAZARD_SUBCARD
+    bundle.raw_input.assert_no_forbidden_clicks(STORE.calibration)
+
+
+@pytest.mark.asyncio
+async def test_e2e_select_pin_without_bottom_card_open_skips_without_unknown_blacklist_or_blind_collapse(
+    tmp_path: Path,
+) -> None:
+    """点击未知/已知图钉未展开底卡时安全跳过，严禁误记陌生标题留证、拉黑槽位或盲点 (150, 350) 收底卡。"""
+    sim = _RadarWorldSimulator(
+        pins=[
+            SimPin(
+                280,
+                520,
+                RadarQuality.BLUE,
+                "unknown",
+                RadarPinState.IDLE,
+                "路易斯的行踪",
+                cta_word="攻击",
+                recommended_power_text="100万",
+                fail_open_card=True,
+            ),
+            SimPin(520, 620, RadarQuality.BLUE, "box", RadarPinState.IDLE, "打捞物资", fail_open_card=True),
+        ],
+        fleets=[SimFleet("舰队一", "150.00万", "空闲中")],
+    )
+    module, runner, ctx, bundle, _ = _mount_sim(tmp_path, sim, radar_cfg={"louis": True, "salvage": True})
+    res = await runner.run_task(WORLD_RADAR_TASK_ID, ctx)
+    assert res.ok is True and res.pipeline_report is not None
+    assert res.pipeline_report.outcome.status in (TaskOutcomeStatus.WAITING_SCHEDULE, TaskOutcomeStatus.COMPLETED)
+    # 严禁落盘假陌生标题留证、严禁在底卡未展开时盲点 (150, 350) 收底卡
+    assert not list(tmp_path.rglob("*radar_unknown_title*"))
+    assert all((c.x, c.y) != RADAR_BOTTOM_CARD_COLLAPSE_PT for c in bundle.raw_input.clicks)
+    # 行为验证未被整周期拉黑：恢复底卡展开后再跑一轮，原未知槽位可正常展开并派发
+    for pin in sim.pins:
+        pin.fail_open_card = False
+    res2 = await runner.run_task(WORLD_RADAR_TASK_ID, ctx)
+    assert res2.ok is True and sim.dispatch_order == ["路易斯的行踪(blue,k=1)"]
+    bundle.raw_input.assert_no_forbidden_clicks(STORE.calibration)
+
+
+@pytest.mark.asyncio
+async def test_e2e_select_pin_popping_congrats_overlay_dismisses_and_records_claim_without_unknown_skip(
+    tmp_path: Path,
+) -> None:
+    """点击未知/已知空闲图钉恰好弹出 `恭喜获得` 遮罩时，按领奖收罩处理，绝不误记陌生标题或盲点收底卡，且后续图钉继续派发。"""
+    sim = _RadarWorldSimulator(
+        pins=[
+            SimPin(
+                280,
+                520,
+                RadarQuality.BLUE,
+                "unknown",
+                RadarPinState.IDLE,
+                "路易斯的行踪",
+                turn_reward_on_select=True,
+            ),
+            SimPin(
+                380,
+                560,
+                RadarQuality.BLUE,
+                "box",
+                RadarPinState.IDLE,
+                "紧急打捞",
+                turn_reward_on_select=True,
+            ),
+            SimPin(520, 620, RadarQuality.BLUE, "box", RadarPinState.IDLE, "打捞物资", cta_word="打捞"),
+        ],
+        fleets=[SimFleet("舰队一", "150.00万", "空闲中")],
+    )
+    _, runner, ctx, bundle, _ = _mount_sim(tmp_path, sim, radar_cfg={"louis": True, "salvage": True})
+    res = await runner.run_task(WORLD_RADAR_TASK_ID, ctx)
+    assert res.ok is True and res.pipeline_report is not None
+    assert res.pipeline_report.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert sim.claim_order == ["路易斯的行踪", "紧急打捞"]
+    assert sim.dispatch_order == ["打捞物资(blue,k=1)"]
+    assert not list(tmp_path.rglob("*radar_unknown_title*"))
+    # 仅关闭领奖遮罩点安全空白，未因未展开底卡盲点 (150, 350)
+    assert any((c.x, c.y) == RADAR_REWARD_DISMISS_PT for c in bundle.raw_input.clicks)
+    assert all((c.x, c.y) != RADAR_BOTTOM_CARD_COLLAPSE_PT for c in bundle.raw_input.clicks)
+    bundle.raw_input.assert_no_forbidden_clicks(STORE.calibration)
+
+
+@pytest.mark.asyncio
+async def test_e2e_new_march_followed_by_gasoline_exhausted_keeps_earlier_march_wake_time(
+    tmp_path: Path,
+) -> None:
+    """先成功派兵进入在途行军、后续图钉因汽油 < 500 触发缺油中止时，须保留更早的行军完成+15s 领奖唤醒时机。"""
+    start_ms = 1_765_872_000_000
+    sim = _RadarWorldSimulator(
+        pins=[
+            SimPin(320, 540, RadarQuality.ORANGE, "box", RadarPinState.IDLE, "打捞物资一", cta_word="打捞"),
+            SimPin(545, 760, RadarQuality.BLUE, "box", RadarPinState.IDLE, "打捞物资二", cta_word="打捞"),
+        ],
+        fleets=[
+            SimFleet("舰队一", "150.00万", "空闲中"),
+            SimFleet("舰队二", "150.00万", "空闲中"),
+        ],
+        gasoline=600,  # 第 1 枚耗 500 剩 100，第 2 枚触发 gasoline_exhausted
+        refresh_text="下次刷新时间 02:00:00",
+    )
+    _, runner, ctx, bundle, _ = _mount_sim(tmp_path, sim, start_wall_ms=start_ms)
+    rep = await runner.run_task(WORLD_RADAR_TASK_ID, ctx)
+    assert rep.ok is True and rep.pipeline_report is not None
+    out = rep.pipeline_report.outcome
+    assert len(sim.dispatch_order) == 1
+    assert out.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert out.persistent_schedule is False
+    assert out.wake_at_ms is not None
+    # 应取更早的行军完成 + 15s（约 start_ms + 31s），绝不退回 now + 30min
+    assert out.wake_at_ms < start_ms + 60_000
+    assert abs(out.wake_at_ms - (start_ms + (16 + 15) * 1000)) <= 10_000
     bundle.raw_input.assert_no_forbidden_clicks(STORE.calibration)
 
 

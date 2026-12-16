@@ -133,3 +133,41 @@ def test_claim_badge_probe_detects_green_check_blob_only() -> None:
     assert nav.has_radar_claim_badge(lit) is True
     assert nav.has_radar_claim_badge(FRAMES["base"]) is False
     assert nav.has_radar_claim_badge(FRAMES["world"]) is False
+
+
+def test_enter_retries_once_when_still_on_clean_hud_and_succeeds_on_second_click() -> None:
+    """第 1 次点击未切离基地干净 HUD 时自动执行第 2 次点击并验真进入全屏海图。"""
+    from backend.vision.ports import OcrLine
+    from tests.helpers.world_safety_frames import make_radar_map_frame
+
+    frames = {
+        **FRAMES,
+        "base_retry": synthesize_clean_hud_frame(STORE),
+        "radar": make_radar_map_frame(STORE),
+    }
+    rig = build_world_rig(
+        frames=frames,
+        start="base",
+        transitions=[
+            Transition("base", around(*RADAR_SHORTCUT_PT), "base_retry"),
+            Transition("base_retry", around(*RADAR_SHORTCUT_PT), "radar"),
+        ],
+        ocr_entries={
+            ("radar", "radar_title"): [OcrLine("联盟情报7级", 0.99)],
+            ("radar", "radar_refresh_top"): [OcrLine("下次刷新时间 00:40:30", 0.99)],
+        },
+    )
+    entry = WorldNavigator().enter_radar_map(rig.ctx)
+    assert entry.result.verified is True
+    assert entry.origin == "base"
+    assert rig.clicks == [RADAR_SHORTCUT_PT, RADAR_SHORTCUT_PT]
+
+
+def test_enter_fails_only_after_two_consecutive_unverified_attempts_on_base() -> None:
+    """连续 2 次点击入口仍停留在基地干净 HUD 未命中海图强锚点时，才返回失败触发降级。"""
+    rig = build_world_rig(frames=FRAMES, start="base")
+    entry = WorldNavigator().enter_radar_map(rig.ctx)
+    assert entry.result.verified is False
+    assert entry.origin == "base"
+    assert rig.clicks == [RADAR_SHORTCUT_PT, RADAR_SHORTCUT_PT]
+    assert entry.result.meta.get("attempts") == 2

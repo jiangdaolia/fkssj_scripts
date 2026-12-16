@@ -97,6 +97,24 @@ _COUNTDOWN_RE = re.compile(r"[0-9Oo]{1,2}\s*[:：]\s*[0-9Oo]{2}\s*[:：]\s*[0-9O
 _RULES_CARD_KEYWORDS: tuple[str, ...] = ("【联盟情报】", "自动执行", "联盟情报会在")
 _PAID_FEATURE_KEYWORDS: tuple[str, ...] = ("购买", "💎", "钻石", "所需产品不足", "产品不足")
 _DIAMOND_BUY_KEYWORDS: tuple[str, ...] = ("购买", "💎", "钻石")
+_DIAMOND_FEATURE_KEYWORDS: tuple[str, ...] = ("💎", "钻石")
+_REFUGEE_SOURCE_CONTEXT_KEYWORDS: tuple[str, ...] = ("前往获取", "解救难民", "解救需求", "生产获得", "拥有")
+_PAID_SUBCARD_EXCLUSION_KEYWORDS: tuple[str, ...] = (
+    "恭喜获得",
+    "获得奖励",
+    "今日不再弹出",
+    "不再弹出",
+    "首充送",
+    "首充礼包",
+    "首充豪礼",
+    "限时礼包",
+    "超值礼包",
+    "特惠礼包",
+    "每日特惠",
+    "累充",
+    "活动海报",
+)
+_PRICE_DIGITS_RE = re.compile(r"^\d{1,5}$")
 _SCOUT_RING_SIBLINGS: tuple[str, ...] = ("宣战", "守军")
 # HudGate 世界目标弹窗清场识别动作词（含野生海盗红色 `进攻`，仅用于关闭弹窗，绝不签发 CTA 证明）
 WORLD_POPUP_DISMISS_ACTION_WORDS: tuple[str, ...] = (*WORLD_CTA_ACTION_WORDS, "进攻")
@@ -752,6 +770,81 @@ class WorldSafetyContextMixin:
             return None
         return (x, y)
 
+    @staticmethod
+    def _match_paid_hazard_subcard(
+        frame_ref: np.ndarray,
+        lines: Sequence[_AbsOcrLine],
+        card_bbox: tuple[int, int, int, int],
+    ) -> str | None:
+        """在已验明的世界卡片内校验真实难民/物品来源 `购买 💎` 付费子卡（须具备购买 + 钻石/直购双特征）。"""
+        if any(
+            kw in ln.text or kw in ln.norm
+            for ln in lines
+            for kw in _PAID_SUBCARD_EXCLUSION_KEYWORDS
+        ):
+            return None
+
+        cx1, cy1, cx2, cy2 = card_bbox
+        card_lines = [
+            ln
+            for ln in lines
+            if (cx1 - 20) <= ln.center[0] <= (cx2 + 20) and (cy1 - 20) <= ln.center[1] <= (cy2 + 20)
+        ]
+        buy_lines = [ln for ln in card_lines if "购买" in ln.text or "购买" in ln.norm]
+        if not buy_lines:
+            return None
+
+        has_diamond_text = any(
+            kw in ln.text or kw in ln.norm
+            for ln in card_lines
+            for kw in _DIAMOND_FEATURE_KEYWORDS
+        )
+        has_yellow_buy_btn = False
+        has_price_with_source_ctx = False
+        has_source_context = any(
+            kw in ln.text or kw in ln.norm
+            for ln in card_lines
+            for kw in _REFUGEE_SOURCE_CONTEXT_KEYWORDS
+        )
+        for buy_ln in buy_lines:
+            x1, y1, x2, y2 = buy_ln.bbox
+            bcx, bcy = buy_ln.center
+            comp = _best_component(
+                frame_ref,
+                (x1 - 150, y1 - 60, x2 + 150, y2 + 90),
+                _YELLOW_BUTTON_HSV_LO,
+                _YELLOW_BUTTON_HSV_HI,
+                near=(bcx, bcy),
+            )
+            if comp is not None and comp[1] >= 1500:
+                has_yellow_buy_btn = True
+                break
+            if has_source_context:
+                for other in card_lines:
+                    if other is buy_ln:
+                        continue
+                    if _PRICE_DIGITS_RE.fullmatch(other.norm):
+                        ocx, ocy = other.center
+                        if abs(ocx - bcx) <= 120.0 and -20.0 <= (ocy - bcy) <= 100.0:
+                            has_price_with_source_ctx = True
+                            break
+            if has_price_with_source_ctx:
+                break
+
+        if not (has_diamond_text or has_yellow_buy_btn or has_price_with_source_ctx):
+            return None
+
+        tokens = [ln.text for ln in buy_lines]
+        if has_diamond_text:
+            tokens.extend(
+                ln.text
+                for ln in card_lines
+                if ln not in buy_lines and any(kw in ln.text or kw in ln.norm for kw in _DIAMOND_FEATURE_KEYWORDS)
+            )
+        elif has_yellow_buy_btn:
+            tokens.append("黄色钻石直购按钮")
+        return f"检出高危付费子卡：{' / '.join(tokens)}"
+
     def classify_world_overlay(
         self,
         frame_ref: np.ndarray,
@@ -783,22 +876,28 @@ class WorldSafetyContextMixin:
                 )
             return None
 
+        # 存在左下角红返回按钮的常规子面板不属世界目标/难民来源子卡，交由 HudGate P3a 处理
+        if self._red_back_score(frame_ref) > 0.0:
+            return None
+
+        card = self._world_card_bbox(frame_ref)
+        if card is None:
+            return None
+
         try:
             lines, fleet_open, hazards = self._scan_world_popup(frame_ref, frame_id=fid)
         except RuntimeError:
             return None
-        paid = [ln.text for ln in lines if any(kw in ln.text or kw in ln.norm for kw in _DIAMOND_BUY_KEYWORDS)]
-        if paid:
+
+        paid_detail = self._match_paid_hazard_subcard(frame_ref, lines, card[0])
+        if paid_detail is not None:
             return WorldOverlayClassification(
                 kind="paid_hazard_subcard",
                 frame_id=fid,
                 dismiss_pt=None,
-                detail=f"检出高危付费特征：{' / '.join(paid)}",
+                detail=paid_detail,
                 hazards=hazards,
             )
-        card = self._world_card_bbox(frame_ref)
-        if card is None:
-            return None
         if fleet_open:
             return WorldOverlayClassification(
                 kind="fleet_select",
