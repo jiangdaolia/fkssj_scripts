@@ -772,7 +772,7 @@ def test_produce_visual_slot_occupancy_triggers_2_5s_probe_before_countdown_fade
 
 
 def test_paced_instant_craft_fourteen_items_single_claim_no_double_deduction_and_midcheck() -> None:
-    """稳点秒产 14 件（>6 槽）：1 次选格 + 14 下 ~1.25s 稳点 + 仅 1 下可领取 + 每 6 下复核 + 绑定消费回调绝不双扣。"""
+    """稳点秒产 14 件（>6 槽）：1 次选格 + 14 下 ~0.4s 稳点 + 仅 1 下可领取 + 每 6 下复核 + 绑定消费回调绝不双扣。"""
     import pytest
 
     from backend.engine.factory_progress_bridge import (
@@ -786,7 +786,7 @@ def test_paced_instant_craft_fourteen_items_single_claim_no_double_deduction_and
         DEFAULT_INSTANT_PACED_QUEUE_BREATHER_SLOTS,
     )
 
-    assert DEFAULT_INSTANT_PACED_INTERVAL_S == (1.0, 1.5)
+    assert DEFAULT_INSTANT_PACED_INTERVAL_S == (0.3, 0.5)
     assert DEFAULT_INSTANT_PACED_CHECK_EVERY == 6
     assert DEFAULT_INSTANT_PACED_QUEUE_BREATHER_SLOTS == 5
     assert DEFAULT_INSTANT_PACED_QUEUE_BREATHER_S == 2.5
@@ -878,11 +878,11 @@ def test_paced_instant_craft_fourteen_items_single_claim_no_double_deduction_and
     assert len(produce_clicks) == 14
     assert len(claim_clicks) == 1
 
-    # 离线虚拟时钟下每次点击间隔确定性为 1.25s（落于 [1.0, 1.5]）
+    # 离线虚拟时钟下每次点击间隔确定性为 0.4s（落于 [0.3, 0.5]）
     assert len(produce_times) == 14
     for prev_t, next_t in zip(produce_times, produce_times[1:]):
-        assert 1.0 <= (next_t - prev_t) <= 1.5
-        assert (next_t - prev_t) == pytest.approx(1.25, abs=0.05)
+        assert 0.3 <= (next_t - prev_t) <= 0.5
+        assert (next_t - prev_t) == pytest.approx(0.4, abs=0.05)
 
     # 14 件粗铁耗 56 淡水：60 - 56 = 4，绝不双扣成 0！
     assert state["stock"]["粗铁"] == 50
@@ -1148,11 +1148,11 @@ def test_paced_instant_craft_midcheck_breathes_when_queue_near_full() -> None:
     )
     assert rep.ok is True
     assert len(produce_times) == 10
-    # 第 6 下到第 7 下之间包含 1.25s 常规间隔 + 2.5s 队列喘息 ≈ 3.75s
-    assert (produce_times[6] - produce_times[5]) == pytest.approx(3.75, abs=0.05)
-    # 其余相邻点击维持 1.25s 节奏
-    assert (produce_times[1] - produce_times[0]) == pytest.approx(1.25, abs=0.05)
-    assert (produce_times[8] - produce_times[7]) == pytest.approx(1.25, abs=0.05)
+    # 第 6 下到第 7 下之间包含 0.4s 常规间隔 + 2.5s 队列喘息 ≈ 2.90s
+    assert (produce_times[6] - produce_times[5]) == pytest.approx(2.90, abs=0.05)
+    # 其余相邻点击维持 0.4s 节奏
+    assert (produce_times[1] - produce_times[0]) == pytest.approx(0.4, abs=0.05)
+    assert (produce_times[8] - produce_times[7]) == pytest.approx(0.4, abs=0.05)
 
 
 # ===========================================================================

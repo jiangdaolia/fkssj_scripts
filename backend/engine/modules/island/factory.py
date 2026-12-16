@@ -150,7 +150,7 @@ FACTORY_QUEUE_SLOT_W = 108
 FACTORY_PRODUCE_DURATION_ROI: tuple[int, int, int, int] = (560, 1455, 860, 1530)
 DEFAULT_INSTANT_STAY_INTERVAL_S = 10.0
 DEFAULT_INSTANT_ANIMATION_PROBE_S: float = 3.0
-DEFAULT_INSTANT_PACED_INTERVAL_S: tuple[float, float] = (1.0, 1.5)
+DEFAULT_INSTANT_PACED_INTERVAL_S: tuple[float, float] = (0.3, 0.5)
 DEFAULT_INSTANT_PACED_CHECK_EVERY: int = 6
 DEFAULT_INSTANT_PACED_QUEUE_BREATHER_SLOTS: int = 5
 DEFAULT_INSTANT_PACED_QUEUE_BREATHER_S: float = 2.5
@@ -1120,7 +1120,7 @@ def _is_live_instant_batch_enabled_fac(ctx: TaskExecutionContext | CycleContext)
 def _sample_instant_paced_interval_s_fac(
     ctx: TaskExecutionContext | CycleContext,
 ) -> float:
-    """定拍稳点秒产单次点击间隔：真机在 `DEFAULT_INSTANT_PACED_INTERVAL_S` 随机；离线/`jitter_scale==0` 固定中值 1.25s。"""
+    """定拍稳点秒产单次点击间隔：真机在 `DEFAULT_INSTANT_PACED_INTERVAL_S` 随机；离线/`jitter_scale==0` 固定中值 0.4s。"""
     low, high = DEFAULT_INSTANT_PACED_INTERVAL_S
     mid = (low + high) / 2.0
     ports = getattr(ctx, "ports", None)
@@ -4747,7 +4747,7 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
             scroll_state: dict[str, bool],
             total_locked: Mapping[str, int],
         ) -> tuple[int, str]:
-            """共享定拍稳点秒产补满：1 次选格 + 算准总次数 + 1.0s~1.5s 稳点 + 每 6 下 0 点击复核
+            """共享定拍稳点秒产补满：1 次选格 + 算准总次数 + 0.3s~0.5s 稳点 + 每 6 下 0 点击复核
             （占槽 ≥5 自动喘息 2.5s；0 增长且第 1 槽长倒计时自动自愈降级）+ 全造完等队尾出队后统一收 1 次气泡。
 
             供「常规执行期（Step 2）」与「空队列边界探测期（Step 1）」共用，返回 `(实际入库件数, outcome)`：
@@ -4850,7 +4850,7 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
             if total_clicks <= 0:
                 return 0, "shortage"
 
-            # (3) 隔 1.0s~1.5s 稳点（中间不点可领取、不做每下 OCR），每 6 下顺眼 0 点击复核（占槽 ≥5 自动喘息）
+            # (3) 隔 0.3s~0.5s 稳点（中间不点可领取、不做每下 OCR），每 6 下顺眼 0 点击复核（占槽 ≥5 自动喘息 2.5s）
             sent_clicks = 0
             soft_preempted = False
             stopped_by_shortage = False
@@ -4979,7 +4979,7 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
             )
             claim_check_frame = capture_frame(ctx)  # type: ignore[arg-type]
             _dismiss_shortage_modal_fac(ctx, claim_check_frame)
-            for _drain_wait in range(3):
+            for _drain_wait in range(7):
                 if soft_preempted:
                     break
                 if _observed_queue_occupied_fac(ctx, claim_check_frame) <= 0:
