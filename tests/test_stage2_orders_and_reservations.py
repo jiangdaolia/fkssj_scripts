@@ -301,9 +301,6 @@ async def _run_modular_stage2(
     )
     ctx.fact_store = fact_store
     await ctx.hydrate_persisted_state()
-    ctx.stock = dict(stage1.stock)
-    ctx.in_progress = dict(stage1.in_progress)
-    ctx.free_slots_by_building = dict(stage1.free_slots_by_building)
     ledger.set_inventory_snapshot(
         stock=stage1.stock,
         in_progress=stage1.in_progress,
@@ -510,7 +507,8 @@ async def test_stage2_trade_guild_resident_priority_reserves_stock_and_zero_item
 
     # 1. 严格遵循裁剪后的 demandPriority（unimplemented museum 零幽灵预留）
     assert tuple(ctx.executed_modules) == ("island.cargo", "guild.order", "island.resident")
-    assert "museum" not in ctx.reservations_by_source
+    assert ctx.ledger is not None and ctx.ledger.gap_plan is not None
+    assert "museum" not in ctx.ledger.gap_plan.reservations_by_source
 
     # 2. Trade: Berth 2（缺 1 箱）先装海藻酒(2)并起航，Berth 1 装衣服(4)，酒精(1/3) 建预留 1、净缺口 2
     assert trade_res.crates_loaded_now == 2
@@ -521,7 +519,7 @@ async def test_stage2_trade_guild_resident_priority_reserves_stock_and_zero_item
     assert guild_res.has_recommended_city is True
     assert guild_res.submitted_now is False
     assert guild_res.reserved_inventory == {"海藻酒": 3, "衣服": 2}
-    assert ctx.reserved_inventory == {"酒精": 1, "海藻酒": 3, "衣服": 2}
+    assert ctx.ledger.gap_plan.total_reserved == {"酒精": 1, "海藻酒": 3, "衣服": 2}
 
     # 4. Resident: 槽位 0（海藻酒 2）因被 Guild 预留而拒交；槽位 1（小麦种子 2）使用自由库存成功交付
     assert resident_res.submitted_count == 1
@@ -684,7 +682,7 @@ async def test_stage2_guild_guards_no_recommended_city_daily_cap_slot_gt_10_and_
     assert guild_a.has_recommended_city is False
     assert guild_a.skipped_reason == "guild_no_recommended_city"
     assert guild_a.submitted_now is False
-    assert ctx_a.gap_plan is not None and ctx_a.gap_plan.factory_net_gaps == {}
+    assert ctx_a.ledger is not None and ctx_a.ledger.gap_plan is not None and ctx_a.ledger.gap_plan.factory_net_gaps == {}
     bundle_a.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
     # B. 单槽需求 > 10（12 > 10）自动熔断停手且不拆解
@@ -718,7 +716,7 @@ async def test_stage2_guild_guards_no_recommended_city_daily_cap_slot_gt_10_and_
     guild_b = ctx_b.get_module_output("guild.order")
     assert guild_b.skipped_reason == "guild_slot_quantity_circuit_breaker"
     assert guild_b.submitted_now is False
-    assert ctx_b.gap_plan is not None and ctx_b.gap_plan.factory_net_gaps == {}
+    assert ctx_b.ledger is not None and ctx_b.ledger.gap_plan is not None and ctx_b.ledger.gap_plan.factory_net_gaps == {}
     bundle_b.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
     # C. guild.orderShortage == "aid" 缺货不向下拆解排产
@@ -754,7 +752,7 @@ async def test_stage2_guild_guards_no_recommended_city_daily_cap_slot_gt_10_and_
     )
     guild_c = ctx_c.get_module_output("guild.order")
     assert guild_c.shortage_blocked_by_aid is True
-    assert ctx_c.gap_plan is not None and ctx_c.gap_plan.factory_net_gaps == {}
+    assert ctx_c.ledger is not None and ctx_c.ledger.gap_plan is not None and ctx_c.ledger.gap_plan.factory_net_gaps == {}
     bundle_c.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
     # D. 达到默认每日 5 次上限自动熔断，连联盟面板都零点击

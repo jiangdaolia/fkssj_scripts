@@ -1071,11 +1071,11 @@ async def test_stage4_checks_recipe_detail_ocr_stock_cap_and_materials_before_cl
         if roi_name == "factory_recipe_detail":
             item = selected_item["name"]
             if item == "布匹":
-                return [OcrLine("库存: 1/100", 0.99), OcrLine("碎布 1/5", 0.99)]
+                return [OcrLine("库存: 100/100", 0.99), OcrLine("碎布 50/20", 0.99)]
             if item == "长绳":
-                return [OcrLine("库存: 100/100", 0.99), OcrLine("碎布 50/2", 0.99)]
+                return [OcrLine("库存: 1/100", 0.99), OcrLine("海藻 1/25", 0.99)]
             if item == "粗纸":
-                return [OcrLine("库存: 2/100", 0.99), OcrLine("木材 50/2", 0.99)]
+                return [OcrLine("库存: 2/100", 0.99), OcrLine("木材 50/30", 0.99)]
         if roi_name == "factory_slot1_countdown":
             return [OcrLine("00:30:00", 0.99)]
         return []
@@ -1094,9 +1094,51 @@ async def test_stage4_checks_recipe_detail_ocr_stock_cap_and_materials_before_cl
             "farm": {"enabled": False},
         }
     }
-    projection = project_scheduling_config(cfg)
-    safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-s4-ocr", sink=sink)
+    from backend.engine.core import FactScope, FactStore, ModuleRegistry, SharedResourceLedger
+    from backend.engine.modules.island.factory import FACT_FACTORY_SNAPSHOT
+    from tests.helpers.autonomous_stubs import DemandSeedModule, run_module_task_unit
+
+    seed_mod = DemandSeedModule()
     fac_mod = IslandFactoryModule()
+    reg = ModuleRegistry([fac_mod, seed_mod])
+    projection = project_scheduling_config(cfg, module_registry=reg)
+    safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-s4-ocr", sink=sink)
+    ledger = SharedResourceLedger(
+        registry=reg, projection=projection, desired_config=cfg, degradation=safety.degradation
+    )
+    ledger.set_inventory_snapshot(
+        stock={
+            "碎布": 500,
+            "海藻": 500,
+            "木材": 500,
+            "塑料": 500,
+            "淡水": 500,
+            "布匹": 1,
+            "长绳": 1,
+            "粗纸": 2,
+        },
+        free_slots_by_building={"材料厂": 4},
+    )
+    seed_mod.seed(ledger, {"布匹": 2, "长绳": 2, "粗纸": 3})
+    fstore = FactStore()
+    fstore.set_fact(
+        FACT_FACTORY_SNAPSHOT,
+        {
+            "factories": {
+                "材料厂": FactoryBuildingSnapshot(
+                    official_name="材料厂",
+                    short_name="材料厂",
+                    free_slots=4,
+                    stock={"布匹": 1, "长绳": 100, "粗纸": 2},
+                )
+            },
+            "visited_buildings": ("材料厂",),
+        },
+        scope=FactScope.WAVE,
+        producer_task_id="island.factory:collect",
+        observed_at_ms=bundle.clock.now_ms(),
+        day_key="2025-12-13",
+    )
     ctx = CycleContext(
         account_id=account_id,
         epoch="ep-s4-ocr",
@@ -1107,38 +1149,22 @@ async def test_stage4_checks_recipe_detail_ocr_stock_cap_and_materials_before_cl
         ports=bundle.ports,
         safety=safety,
         post_click_settle_s=0.0,
+        ledger=ledger,
+        fact_store=fstore,
     )
-    ctx.factories = {
-        "材料厂": FactoryBuildingSnapshot(
-            official_name="材料厂",
-            short_name="材料厂",
-            free_slots=4,
-            stock={"布匹": 1, "长绳": 100, "粗纸": 2},
-        )
-    }
-    ctx.free_slots_by_building = {"材料厂": 4}
-    ctx.stock = {
-        "碎布": 500,
-        "海藻": 500,
-        "木材": 500,
-        "塑料": 500,
-        "布匹": 1,
-        "长绳": 100,
-        "粗纸": 2,
-    }
-    ctx.long_craft_gaps = {"布匹": 1, "长绳": 1, "粗纸": 1}
-    ctx.long_craft_gaps_by_building = {"材料厂": {"布匹": 1, "长绳": 1, "粗纸": 1}}
 
-    await fac_mod.execute_task("island.factory:produce", ctx)
+    await run_module_task_unit(fac_mod, "island.factory:produce", ctx)
 
     produce_labels = [c.label for c in bundle.raw_input.clicks if "stage4:produce:" in c.label]
     # 布匹（原料不足）与长绳（库存满上限）绝不能发出任何点击生产按钮的动作，仅粗纸允许点击生产
     assert all("布匹" not in lb for lb in produce_labels)
     assert all("长绳" not in lb for lb in produce_labels)
     assert any("粗纸" in lb for lb in produce_labels)
-    assert ctx.long_queued_totals.get("粗纸", 0) >= 1
-    assert "布匹" not in ctx.long_queued_totals
-    assert "长绳" not in ctx.long_queued_totals
+    produce_out = ctx.get_output("island.factory:produce") or {}
+    long_queued = produce_out.get("long_queued") or {}
+    assert long_queued.get("粗纸", 0) >= 1
+    assert "布匹" not in long_queued
+    assert "长绳" not in long_queued
 
 
 # ---------------------------------------------------------------------------
@@ -1314,27 +1340,32 @@ async def test_stage3_return_hud_gate_breaker_aborts_immediately_and_never_runs_
     }
     stage4_called = {"n": 0}
 
+    from tests.helpers.autonomous_stubs import FunctionTaskUnit
+
+    async def _stage4_probe_exec(_ctx: Any) -> TaskExecutionOutcome:
+        stage4_called["n"] += 1
+        return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
+
     class _DownstreamProbeModule(BaseGameplayModule):
         descriptor = ModuleDescriptor(
             module_id="island.factory",
             target_card="工厂",
             priority=20,
         )
-        tasks = (
-            TaskDescriptor(
-                task_id="island.factory:produce",
-                display_name="工厂排产",
-                role=TaskRole.STANDALONE,
-                default_tier=PriorityTier.P3,
-                default_order=200,
-                finish_scope=FinishScope.CYCLE,
+        units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="island.factory:produce",
+                    display_name="工厂排产",
+                    role=TaskRole.STANDALONE,
+                    default_tier=PriorityTier.P3,
+                    default_order=200,
+                    finish_scope=FinishScope.CYCLE,
+                    leaves_clean_hud=False,
+                ),
+                execute_fn=_stage4_probe_exec,
             ),
         )
-
-        async def execute_task(self, task_id: str, ctx: Any) -> TaskExecutionOutcome:
-            _ = (task_id, ctx)
-            stage4_called["n"] += 1
-            return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
 
     registry = ModuleRegistry(
         [
@@ -1471,15 +1502,23 @@ def test_factory_and_farm_cards_project_native_tables_matching_log_module_card_s
         TopBarObservation,
         TradeFulfillmentResult,
     )
-    from backend.engine.core import CardAssembler, CycleContext, ModuleRegistry
-    from backend.engine.modules.island.factory import IslandFactoryModule
-    from backend.engine.modules.island.farm import IslandFarmModule
-    from backend.engine.protocol import EngineSink
-    from backend.engine.scheduling_projector import (
-        TopologicalGapPlan,
-        project_scheduling_config,
+    from backend.engine.core import (
+        CardAssembler,
+        CycleContext,
+        FactScope,
+        FactStore,
+        ModuleRegistry,
+        SharedResourceLedger,
     )
+    from backend.engine.core.fact_store import FACT_HUD_TOP_BAR
+    from backend.engine.modules.island.factory import FACT_FACTORY_SNAPSHOT, IslandFactoryModule
+    from backend.engine.modules.island.farm import FACT_FARM_PLOTS, IslandFarmModule
+    from backend.engine.protocol import EngineSink
+    from backend.engine.scheduling_projector import project_scheduling_config
     from backend.store.database import StateStore
+    from tests.helpers.autonomous_stubs import DemandSeedModule
+
+    FACT_FIXED_REDUCTION = "island.basic:fixed_reduction"
 
     cfg = {
         "island": {
@@ -1487,7 +1526,8 @@ def test_factory_and_farm_cards_project_native_tables_matching_log_module_card_s
             "farm": {"enabled": True, "harvest": True, "plantingEnabled": True, "plantMode": "custom"},
         }
     }
-    registry = ModuleRegistry([IslandFactoryModule(), IslandFarmModule()])
+    seed_mod = DemandSeedModule()
+    registry = ModuleRegistry([IslandFactoryModule(), IslandFarmModule(), seed_mod])
     assembler = CardAssembler(registry)
     proj = project_scheduling_config(cfg, module_registry=registry)
     now_ms = 1_765_598_400_000  # 2025-12-13 12:00:00 +08:00
@@ -1517,6 +1557,61 @@ def test_factory_and_farm_cards_project_native_tables_matching_log_module_card_s
         predicted_instant_items=frozenset({"布匹", "粗纸"}),
         observed_instant_items=frozenset({"布匹"}),
     )
+    ledger = SharedResourceLedger(
+        registry=registry, projection=proj, desired_config=cfg
+    )
+    ledger.set_inventory_snapshot(
+        stock={"布匹": 0, "粗铁": 1},
+        free_slots_by_building={"材料厂": 4},
+        effective_instant_items={"布匹"},
+    )
+    seed_mod.seed(ledger, {"布匹": 3, "粗铁": 3})
+    fstore = FactStore()
+    fstore.set_fact(
+        FACT_HUD_TOP_BAR,
+        TopBarObservation(level=24),
+        scope=FactScope.WAVE,
+        producer_task_id="test.seed",
+        observed_at_ms=now_ms,
+        day_key="2025-12-13",
+    )
+    fstore.set_fact(
+        FACT_FIXED_REDUCTION,
+        cal,
+        scope=FactScope.DAILY,
+        producer_task_id="island.basic:calibration",
+        observed_at_ms=now_ms,
+        day_key="2025-12-13",
+    )
+    fstore.set_fact(
+        FACT_FARM_PLOTS,
+        FarmHarvestSnapshot(
+            enabled=True,
+            harvested_plots=2,
+            empty_plots=2,
+            crop_stock={"小麦": 5},
+            seed_stock={"小麦种子": 4},
+        ),
+        scope=FactScope.WAVE,
+        producer_task_id="island.farm:harvest",
+        observed_at_ms=now_ms,
+        day_key="2025-12-13",
+    )
+    fstore.set_fact(
+        FACT_FACTORY_SNAPSHOT,
+        {
+            "factories": {
+                "材料厂": FactoryBuildingSnapshot(
+                    official_name="材料厂", short_name="材料厂", free_slots=4, stock={"布匹": 0}
+                )
+            },
+            "visited_buildings": ("材料厂",),
+        },
+        scope=FactScope.WAVE,
+        producer_task_id="island.factory:collect",
+        observed_at_ms=now_ms,
+        day_key="2025-12-13",
+    )
     ctx = CycleContext.for_snapshot(
         account_id=acc_id,
         epoch="ep-tables",
@@ -1532,64 +1627,40 @@ def test_factory_and_farm_cards_project_native_tables_matching_log_module_card_s
             }
         },
         registered_module_ids=registry.module_ids,
+        ledger=ledger,
+        fact_store=fstore,
     )
-    ctx.top_bar = TopBarObservation(level=24)
-    ctx.calibration = cal
-    ctx.farm_harvest = FarmHarvestSnapshot(
-        enabled=True,
-        harvested_plots=2,
-        empty_plots=2,
-        crop_stock={"小麦": 5},
-        seed_stock={"小麦种子": 4},
-    )
-    ctx.factories = {
-        "材料厂": FactoryBuildingSnapshot(
-            official_name="材料厂", short_name="材料厂", free_slots=4, stock={"布匹": 0}
-        )
-    }
-    ctx.visited_buildings = ("材料厂",)
-    ctx.collector = CollectorSnapshot(attempted=True, claimed=True)
-    ctx.stock = {"布匹": 0, "铁钉": 1}
-    ctx.free_slots_by_building = {"材料厂": 4}
-    ctx.observed_instant_items = {"布匹"}
-    ctx.gap_plan = TopologicalGapPlan(
-        evaluated_sources=("trade",),
-        skipped_sources={},
-        reservations_by_source={},
-        total_reserved={},
-        remaining_free_inventory={},
-        factory_net_gaps={"布匹": 3, "铁钉": 2},
-        factory_gaps_by_building={"材料厂": {"布匹": 3}, "金属厂": {"铁钉": 2}},
-        farm_crop_gaps={},
-        gatherable_net_gaps={},
-        restricted_raw_needs={},
-        resident_consumed_inventory={},
-    )
-    ctx.instant_craft_gaps = {"布匹": 3}
-    ctx.instant_craft_gaps_by_building = {"材料厂": {"布匹": 3}}
-    ctx.long_craft_gaps = {"铁钉": 2}
-    ctx.long_craft_gaps_by_building = {"金属厂": {"铁钉": 2}}
-    ctx.farm_replant = FarmReplantResult(
-        enabled=True,
-        plant_mode="custom",
-        available_empty_plots=2,
-        planted_records=(
-            FarmPlantingRecord(
-                plot_index=1,
-                crop="小麦",
-                seed_item="小麦种子",
-                planted_at_ms=now_ms - 10_000,
+    ctx.set_output("island.building:collector", CollectorSnapshot(attempted=True, claimed=True))
+    ctx.set_output(
+        "island.farm:replant",
+        FarmReplantResult(
+            enabled=True,
+            plant_mode="custom",
+            available_empty_plots=2,
+            planted_records=(
+                FarmPlantingRecord(
+                    plot_index=1,
+                    crop="小麦",
+                    seed_item="小麦种子",
+                    planted_at_ms=now_ms - 10_000,
+                ),
             ),
+            planted_by_crop={"小麦": 1},
+            persisted_farm_plots={
+                "1": {"crop": "小麦", "plantedAt": now_ms - 10_000},
+                "2": {"crop": "玉米", "plantedAt": now_ms - 600_000},
+            },
         ),
-        planted_by_crop={"小麦": 1},
-        persisted_farm_plots={
-            "1": {"crop": "小麦", "plantedAt": now_ms - 10_000},
-            "2": {"crop": "玉米", "plantedAt": now_ms - 600_000},
+    )
+    ctx.set_output(
+        "island.factory:produce",
+        {
+            "instant_crafted": {"布匹": 3},
+            "long_queued": {"粗铁": 1},
+            "buildings": {},
+            "short_circuited": False,
         },
     )
-    ctx.instant_crafted_totals = {"布匹": 3}
-    ctx.long_queued_totals = {"铁钉": 1}
-    ctx.pending_unmet_gaps = {"铁钉": 1}
 
     cards = assembler.assemble_cards(ctx)
 
@@ -1605,7 +1676,7 @@ def test_factory_and_farm_cards_project_native_tables_matching_log_module_card_s
     assert gap_tbl["title"] == "净需求缺口表"
     assert len(gap_tbl["columns"]) >= 3
     gap_items = {r["item"]: r for r in gap_tbl["rows"]}
-    assert "布匹" in gap_items and "铁钉" in gap_items
+    assert "布匹" in gap_items and "粗铁" in gap_items
 
     inst_tbl = by_label["当日实测秒产清单表"]
     assert inst_tbl["title"] == "当日实测秒产清单表"

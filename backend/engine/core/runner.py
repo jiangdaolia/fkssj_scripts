@@ -318,8 +318,6 @@ class StandaloneTaskRunner:
                 merged = dict(ledger.stock)
                 merged.update(cleaned_stock)
                 ledger.set_inventory_snapshot(stock=merged)
-                if legacy is not None:
-                    legacy.stock.update(cleaned_stock)
 
         if inject_demands and ledger is not None:
             # 支持两种格式：

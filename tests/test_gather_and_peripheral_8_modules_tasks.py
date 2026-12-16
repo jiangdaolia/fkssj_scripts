@@ -21,6 +21,9 @@ from backend.engine.core import (
     BaseGameplayModule,
     CardAssembler,
     CycleContext,
+    FACT_HUD_BASIC_MATERIALS,
+    FACT_HUD_TOP_BAR,
+    FactRequirement,
     FinishScope,
     ModuleDescriptor,
     ModuleRegistry,
@@ -39,7 +42,6 @@ from backend.engine.modules.battle.trial import BattleTrialModule
 from backend.engine.modules.island.basic import (
     COOLDOWN_TIER_LABELS,
     IslandBasicModule,
-    observe_clean_hud_baseline,
 )
 from backend.engine.modules.island.building import IslandBuildingModule
 from backend.engine.modules.island.floater import IslandFloaterModule
@@ -49,6 +51,7 @@ from backend.engine.modules.island.gather import (
     IslandFishingModule,
     IslandSalvageModule,
 )
+from backend.engine.modules.island.gather.materials import get_basic_material_statuses
 from backend.engine.modules.welfare.daily import (
     EVENING_TASKS_HOUR_SHANGHAI,
     WelfareDailyModule,
@@ -61,6 +64,7 @@ from backend.vision.calibration import REF_WIN_H, REF_WIN_W
 from backend.vision.ports import OcrLine
 from backend.vision.templates import VisionTemplateStore
 from backend.vision.testing import build_offline_platform_ports
+from tests.helpers.autonomous_stubs import FunctionTaskUnit
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
@@ -132,26 +136,32 @@ class _DummyLedgerConsumerModule(BaseGameplayModule):
     def __init__(self, *, demands: dict[str, int] | None = None) -> None:
         self._demands = dict(demands or {})
         self.runs = 0
-
-    def task_descriptors(self) -> tuple[TaskDescriptor, ...]:
-        return (
-            TaskDescriptor(
-                task_id="test.consumer:order",
-                display_name="测试贸易订单",
-                role=TaskRole.CONSUMER,
-                default_tier=PriorityTier.P1,
-                default_order=10,
-                finish_scope=FinishScope.CYCLE,
-                requires_fresh_ledger=True,
-                demand_source="trade",
-                establishes_reservation=True,
+        self.units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="test.consumer:order",
+                    display_name="测试贸易订单",
+                    role=TaskRole.CONSUMER,
+                    default_tier=PriorityTier.P1,
+                    default_order=10,
+                    finish_scope=FinishScope.CYCLE,
+                    demand_source="trade",
+                    establishes_reservation=True,
+                    requires_facts=(
+                        FactRequirement("island.basic:fixed_reduction", hard=False),
+                        FactRequirement("island.building:collector", hard=False),
+                        FactRequirement(FACT_HUD_BASIC_MATERIALS, hard=False),
+                    ),
+                    leaves_clean_hud=False,
+                ),
+                execute_fn=self._exec_order,
             ),
         )
 
-    async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
+    async def _exec_order(self, ctx: CycleContext) -> TaskExecutionOutcome:
         self.runs += 1
         if self._demands and ctx.ledger is not None:
-            ctx.ledger.set_task_demands(task_id, self._demands)
+            ctx.ledger.set_task_demands("test.consumer:order", self._demands)
             return TaskExecutionOutcome.waiting_resource(wait_summary="等待缺料补齐")
         return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE, made_progress=True)
 
@@ -256,7 +266,6 @@ async def test_slice1_basic_calibration_zero_click_baseline_and_building_subtask
     cal_td = basic_mod.task_descriptors()[0]
     assert cal_td.role is TaskRole.BOOTSTRAP
     assert cal_td.finish_scope is FinishScope.DAILY
-    assert cal_td.requires_fresh_ledger is False
     assert "quiescent" in COOLDOWN_TIER_LABELS
 
     assert [t.task_id for t in bldg_mod.task_descriptors()] == [
@@ -302,7 +311,6 @@ async def test_slice1_basic_calibration_zero_click_baseline_and_building_subtask
         registry=registry,
         ledger=ledger,
         clock_fn=bundle.clock.now_ms,
-        base_observation_fn=observe_clean_hud_baseline,
     )
     await scheduler.hydrate(ctx)
 
@@ -319,10 +327,13 @@ async def test_slice1_basic_calibration_zero_click_baseline_and_building_subtask
     assert scheduler.earliest_p0_schedule_wake_ms() is None
 
     # 校验零点击前置观测已写入顶栏 + 7 类基础原料水位 + 共享账本
-    assert ctx.top_bar is not None and ctx.top_bar.level == 28
-    assert ctx.calibration is not None and ctx.calibration.total_fixed_reduction_secs == 720
-    assert ctx.material_statuses["碎布"].owned == 200
-    assert ctx.material_statuses["塑料"].is_full is True
+    top_bar_fact = scheduler.fact_store.get_fact(FACT_HUD_TOP_BAR)
+    cal_fact = scheduler.fact_store.get_fact("island.basic:fixed_reduction")
+    mat_statuses = get_basic_material_statuses(ctx)
+    assert top_bar_fact is not None and top_bar_fact.value.level == 28
+    assert cal_fact is not None and cal_fact.value.total_fixed_reduction_secs == 720
+    assert mat_statuses["碎布"].owned == 200
+    assert mat_statuses["塑料"].is_full is True
     assert ledger.stock["碎布"] == 200
     assert ledger.stock["鱼"] == 400
     assert scheduler.get_task_view("island.basic:calibration").state is TaskState.FINISHED
@@ -401,26 +412,28 @@ class _DummyP0ScheduledEventModule(BaseGameplayModule):
     def __init__(self, *, wake_at_ms: int | None = None) -> None:
         self.wake_at_ms = wake_at_ms
         self.runs = 0
-
-    def task_descriptors(self) -> tuple[TaskDescriptor, ...]:
-        return (
-            TaskDescriptor(
-                task_id="test.p0event:urgent",
-                display_name="测试强时效 P0 事件",
-                role=TaskRole.STANDALONE,
-                default_tier=PriorityTier.P0,
-                default_order=1,
-                finish_scope=FinishScope.CYCLE,
-                requires_fresh_ledger=False,
+        self.units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="test.p0event:urgent",
+                    display_name="测试强时效 P0 事件",
+                    role=TaskRole.STANDALONE,
+                    default_tier=PriorityTier.P0,
+                    default_order=1,
+                    finish_scope=FinishScope.CYCLE,
+                    leaves_clean_hud=False,
+                ),
+                eligibility_fn=self._eval_elig,
+                execute_fn=self._exec_urgent,
             ),
         )
 
-    def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
-        if self.wake_at_ms is not None and ctx.now_ms() < self.wake_at_ms:
+    def _eval_elig(self, view: Any) -> TaskEligibility:
+        if self.wake_at_ms is not None and view.now_ms < self.wake_at_ms:
             return TaskEligibility.waiting_schedule(self.wake_at_ms, reason="waiting_p0")
         return TaskEligibility.runnable()
 
-    async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
+    async def _exec_urgent(self, _ctx: CycleContext) -> TaskExecutionOutcome:
         self.runs += 1
         return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE, made_progress=True)
 
@@ -774,8 +787,6 @@ async def test_slice2_battle_trial_midpoint_preemption_and_floater_non_preemptib
         safety=safety,
         post_click_settle_s=0.05,  # 每次点击推进 50ms，第 1 次扫荡关恭喜后已越过 t0 + 100ms
         floater_scan_frames=3,
-        material_statuses_sampled=True,
-        all_raw_full=False,
         registered_module_ids=frozenset(registry.module_ids),
     )
     await ctx.hydrate_persisted_state()
@@ -826,24 +837,25 @@ class _DummyFactoryProducerModule(BaseGameplayModule):
     def __init__(self) -> None:
         self.runs = 0
         self.stock_seen_at_run: list[dict[str, int]] = []
-
-    def task_descriptors(self) -> tuple[TaskDescriptor, ...]:
-        return (
-            TaskDescriptor(
-                task_id="test.factory:produce",
-                display_name="测试工厂排产",
-                role=TaskRole.PRODUCER,
-                default_tier=PriorityTier.P2,
-                default_order=20,
-                finish_scope=FinishScope.CYCLE,
-                requires_fresh_ledger=True,
-                supplies_categories=("crafted",),
+        self.units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="test.factory:produce",
+                    display_name="测试工厂排产",
+                    role=TaskRole.PRODUCER,
+                    default_tier=PriorityTier.P2,
+                    default_order=20,
+                    finish_scope=FinishScope.CYCLE,
+                    supplies_categories=("crafted",),
+                    leaves_clean_hud=False,
+                ),
+                execute_fn=self._exec_produce,
             ),
         )
 
-    async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
+    async def _exec_produce(self, ctx: CycleContext) -> TaskExecutionOutcome:
         self.runs += 1
-        self.stock_seen_at_run.append(dict(ctx.ledger.stock if ctx.ledger else ctx.stock))
+        self.stock_seen_at_run.append(dict(ctx.ledger.stock if ctx.ledger else {}))
         if ctx.ledger is not None:
             ctx.ledger.record_stock_delta({"布匹": 2})
         return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE, made_progress=True)
@@ -861,26 +873,28 @@ class _DummyP2ScheduledModule(BaseGameplayModule):
     def __init__(self, *, wake_at_ms: int) -> None:
         self.wake_at_ms = wake_at_ms
         self.runs = 0
-
-    def task_descriptors(self) -> tuple[TaskDescriptor, ...]:
-        return (
-            TaskDescriptor(
-                task_id="test.p2sched:work",
-                display_name="测试 P2 定时任务",
-                role=TaskRole.STANDALONE,
-                default_tier=PriorityTier.P2,
-                default_order=10,
-                finish_scope=FinishScope.CYCLE,
-                requires_fresh_ledger=False,
+        self.units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="test.p2sched:work",
+                    display_name="测试 P2 定时任务",
+                    role=TaskRole.STANDALONE,
+                    default_tier=PriorityTier.P2,
+                    default_order=10,
+                    finish_scope=FinishScope.CYCLE,
+                    leaves_clean_hud=False,
+                ),
+                eligibility_fn=self._eval_elig,
+                execute_fn=self._exec_work,
             ),
         )
 
-    def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
-        if ctx.now_ms() < self.wake_at_ms:
+    def _eval_elig(self, view: Any) -> TaskEligibility:
+        if view.now_ms < self.wake_at_ms:
             return TaskEligibility.waiting_schedule(self.wake_at_ms, reason="wait_p2")
         return TaskEligibility.runnable()
 
-    async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
+    async def _exec_work(self, _ctx: CycleContext) -> TaskExecutionOutcome:
         self.runs += 1
         return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE, made_progress=True)
 
@@ -1106,7 +1120,6 @@ async def test_slice3_gather_dual_tier_inheritance_no_80pct_jump_and_p3_tail_ful
         registry=registry,
         ledger=ledger,
         clock_fn=bundle.clock.now_ms,
-        base_observation_fn=observe_clean_hud_baseline,
     )
     await scheduler.hydrate(ctx)
 
@@ -1123,12 +1136,13 @@ async def test_slice3_gather_dual_tier_inheritance_no_80pct_jump_and_p3_tail_ful
     assert step_ids.index("test.consumer:order") < step_ids.index("island.gather.salvage:collect")
     assert step_ids.index("island.gather.salvage:collect") < step_ids.index("test.factory:produce")
     assert step_ids.index("battle.trial:sweep") < step_ids.index("island.gather.fishing:collect")
-    assert "island.gather.diving:collect" not in ctx.gather_scenes_entered
+    scenes_entered = tuple(ctx.get_output("island.gather:_scenes_entered") or ())
+    assert "island.gather.diving:collect" not in scenes_entered
     assert factory_mod.stock_seen_at_run[0]["碎布"] == 500
     assert ledger.stock["鱼"] == 500
     assert ctx.get_module_output("island.gather.salvage").stop_reason == "full"
     assert ctx.get_module_output("island.gather.fishing").stop_reason == "full"
-    assert "潜水" not in ctx.gather_scenes_entered
+    assert "潜水" not in scenes_entered
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
 
@@ -1271,7 +1285,6 @@ async def test_slice3_gather_50ms_slice_soft_preempt_p0_bypasses_15s_dwell_and_n
         registry=reg_p0,
         ledger=ledger_p0,
         clock_fn=bundle_p0.clock.now_ms,
-        base_observation_fn=observe_clean_hud_baseline,
     )
     await sched_p0.hydrate(ctx_p0)
 
@@ -1285,7 +1298,7 @@ async def test_slice3_gather_50ms_slice_soft_preempt_p0_bypasses_15s_dwell_and_n
     # 规范退出红返回并零点击按真实差额回写账本（300 -> 360，增量 +60）
     assert any("exit_red_back" in c.label for c in bundle_p0.raw_input.clicks)
     assert ledger_p0.stock["木材"] == 360
-    assert ctx_p0.gained_materials["木材"] == 60
+    assert (ctx_p0.get_output("island.gather:_gained_materials") or {}).get("木材") == 60
     # 下一步立即派发 P0 事件
     rec_p0_exec = await sched_p0.step_once(ctx_p0)
     assert rec_p0_exec is not None and rec_p0_exec.task_id == "test.p0event:urgent"
@@ -1388,7 +1401,6 @@ async def test_slice3_gather_50ms_slice_soft_preempt_p0_bypasses_15s_dwell_and_n
         registry=reg_p2,
         ledger=ledger_p2,
         clock_fn=bundle_p2.clock.now_ms,
-        base_observation_fn=observe_clean_hud_baseline,
     )
     await sched_p2.hydrate(ctx_p2)
 
@@ -1577,7 +1589,6 @@ async def test_slice3_diving_atomic_2_5s_curtain_shielded_from_soft_preempt_and_
         registry=reg,
         ledger=ledger,
         clock_fn=bundle.clock.now_ms,
-        base_observation_fn=observe_clean_hud_baseline,
     )
     await sched.hydrate(ctx)
 

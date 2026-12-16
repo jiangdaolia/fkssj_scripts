@@ -273,7 +273,6 @@ class IslandDivingModule(BaseActiveGatherModule):
             default_tier=PriorityTier.P3,
             default_order=120,
             finish_scope=FinishScope.CYCLE,
-            requires_fresh_ledger=False,
             supplies_categories=("gatherable",),
             gather_method="潜水",
             supplies_items=("废金属", "玻璃", "海藻"),

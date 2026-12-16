@@ -518,9 +518,6 @@ def _sync_legacy_from_ledger_fac(ctx: TaskExecutionContext | CycleContext) -> No
 def _reserved_inventory_fac(ctx: TaskExecutionContext | CycleContext) -> dict[str, int]:
     if ctx.ledger is not None and ctx.ledger.gap_plan is not None:
         return dict(ctx.ledger.gap_plan.total_reserved)
-    legacy = _legacy_ctx_fac(ctx)
-    if legacy is not None:
-        return dict(legacy.reserved_inventory)
     return {}
 
 
@@ -534,9 +531,6 @@ def _extract_free_working_stock_fac(
             str(k): max(0, int(stock_map.get(k, 0)) - int(reserved_map.get(k, 0)))
             for k in (set(stock_map.keys()) | set(reserved_map.keys()))
         }
-    legacy = _legacy_ctx_fac(ctx)
-    if legacy is not None:
-        return extract_free_working_stock(legacy)
     return {}
 
 
@@ -588,20 +582,15 @@ def _resolve_effective_instant_items(
         if isinstance(it, str) and it.strip():
             observed.add(it.strip())
 
-    # 3. 兼容旧 CycleContext 黑板字段与共享账本已注册秒产集
+    # 3. 合并共享账本已注册秒产集
     ledger_eff: set[str] = set()
     if ctx.ledger is not None:
-        for it in getattr(ctx.ledger, "effective_instant_items", ()) or ():
+        raw_leff = getattr(ctx.ledger, "effective_instant_items", None)
+        if raw_leff is None:
+            raw_leff = getattr(ctx.ledger, "_effective_instant_items", ())
+        for it in raw_leff or ():
             if isinstance(it, str) and it.strip():
                 ledger_eff.add(it.strip())
-
-    legacy = _legacy_ctx_fac(ctx)
-    if legacy is not None:
-        predicted.update(legacy.predicted_instant_items)
-        observed.update(legacy.observed_instant_items)
-        if legacy.calibration is not None:
-            predicted.update(legacy.calibration.predicted_instant_items)
-            observed.update(legacy.calibration.observed_instant_items)
 
     return predicted, observed, (predicted | observed | ledger_eff)
 
@@ -614,8 +603,6 @@ async def _append_observed_instant_items(
     if not clean_items:
         return
     legacy = _legacy_ctx_fac(ctx)
-    if legacy is not None:
-        legacy.observed_instant_items.update(clean_items)
     if ctx.sink is not None:
         saved_ledger = dict(
             await ctx.sink.append_observed_instant_items(
@@ -630,12 +617,12 @@ async def _append_observed_instant_items(
             legacy.daily_ledger = saved_ledger
     else:
         dl = dict(ctx.daily_ledger or {})
-        existing = list(dl.get("observedInstantItems") or [])
-        for it in clean_items:
-            if it not in existing:
-                existing.append(it)
-        dl["observedInstantItems"] = existing
+        existing = list(dl.get("observedInstantItems") or ())
+        merged = sorted(set(existing) | set(clean_items))
+        dl["observedInstantItems"] = merged
         ctx.daily_ledger = dl
+        if legacy is not None and legacy is not ctx:
+            legacy.daily_ledger = dl
 
 
 def check_recipe_detail_precondition(
@@ -727,7 +714,6 @@ _FACTORY_COLLECT_DESCRIPTOR = TaskDescriptor(
     role=TaskRole.BOOTSTRAP,
     default_order=40,
     finish_scope=FinishScope.CYCLE,
-    requires_fresh_ledger=False,
     preemptible=True,
     watched_config_paths=(
         ("island", "factory", "enabled"),
@@ -751,7 +737,6 @@ _FACTORY_PRODUCE_DESCRIPTOR = TaskDescriptor(
     default_tier=PriorityTier.P2,
     default_order=20,
     finish_scope=FinishScope.CYCLE,
-    requires_fresh_ledger=True,
     supplies_categories=("crafted",),
     preemptible=True,
     watched_config_paths=(
@@ -935,9 +920,7 @@ class FactoryCollectTask(BaseAutonomousTask):
             "initial_entry"
         )
 
-        prev_factories: dict[str, FactoryBuildingSnapshot] = (
-            dict(legacy.factories) if legacy is not None else {}
-        )
+        prev_factories: dict[str, FactoryBuildingSnapshot] = _resolve_factory_snapshots_fac(ctx)
         factories: dict[str, FactoryBuildingSnapshot] = dict(prev_factories)
         visited_order: list[str] = []
         visited_set: set[str] = set()
@@ -950,19 +933,13 @@ class FactoryCollectTask(BaseAutonomousTask):
         start_official: str | None = None
 
         stock_accum: dict[str, int] = (
-            dict(ctx.ledger.stock)
-            if ctx.ledger is not None
-            else (dict(legacy.stock) if legacy is not None else {})
+            dict(ctx.ledger.stock) if ctx.ledger is not None else {}
         )
         in_prog_accum: dict[str, int] = (
-            dict(ctx.ledger.in_progress)
-            if ctx.ledger is not None
-            else (dict(legacy.in_progress) if legacy is not None else {})
+            dict(ctx.ledger.in_progress) if ctx.ledger is not None else {}
         )
         free_slots_accum: dict[str, int] = (
-            dict(ctx.ledger.free_slots_by_building)
-            if ctx.ledger is not None
-            else (dict(legacy.free_slots_by_building) if legacy is not None else {})
+            dict(ctx.ledger.free_slots_by_building) if ctx.ledger is not None else {}
         )
 
         for step_idx in range(MAX_FACTORY_LOOP_STEPS):
@@ -1315,13 +1292,6 @@ class FactoryCollectTask(BaseAutonomousTask):
             )
         ctx.set_module_output("island.factory:collect", snapshot_fact)
 
-        if legacy is not None:
-            legacy.stock.update(stock_accum)
-            legacy.in_progress = dict(in_prog_accum)
-            legacy.free_slots_by_building.update(free_slots_accum)
-            legacy.factories = factories
-            legacy.visited_buildings = tuple(visited_order)
-
         if ctx.ledger is not None:
             _, _, eff_instant = _resolve_effective_instant_items(ctx)
             ctx.ledger.set_inventory_snapshot(
@@ -1330,7 +1300,6 @@ class FactoryCollectTask(BaseAutonomousTask):
                 free_slots_by_building=free_slots_accum,
                 effective_instant_items=eff_instant,
             )
-            _sync_legacy_from_ledger_fac(ctx)
 
         claimed_factories = [
             name for name, snap in factories.items() if snap.claimed_finished
@@ -1532,9 +1501,6 @@ def _resolve_factory_snapshots_fac(
     out = ctx.get_module_output("island.factory:collect")
     if isinstance(out, Mapping) and isinstance(out.get("factories"), Mapping):
         return dict(out["factories"])
-    legacy = _legacy_ctx_fac(ctx)
-    if legacy is not None:
-        return dict(legacy.factories)
     return {}
 
 
@@ -1590,18 +1556,6 @@ def _extract_gap_maps_fac(
             if gap.plots_needed > 0 and gap.seed_item
         }
         return inst_by_bldg, long_by_bldg, seed_demands, all_long_gaps
-    legacy = _legacy_ctx_fac(ctx)
-    if legacy is not None:
-        return (
-            {b: dict(m) for b, m in legacy.instant_craft_gaps_by_building.items()},
-            {b: dict(m) for b, m in legacy.long_craft_gaps_by_building.items()},
-            {
-                gap.seed_item: gap.plots_needed
-                for gap in legacy.farm_crop_gaps.values()
-                if gap.plots_needed > 0 and gap.seed_item
-            },
-            dict(legacy.long_craft_gaps),
-        )
     return {}, {}, {}, {}
 
 
@@ -1935,9 +1889,6 @@ class FactoryProduceTask(BaseAutonomousTask):
             schedulable_snaps = list(ps.get("schedulable_snaps") or ())
             _, _, _, all_long_gaps = _extract_gap_maps_fac(ctx)
             _, _, eff_instant = _resolve_effective_instant_items(ctx)
-            if legacy is not None:
-                legacy.pass2_short_circuited = True
-                legacy.pending_unmet_gaps = dict(all_long_gaps)
             if ctx.ledger is not None:
                 ctx.ledger.set_inventory_snapshot(
                     free_slots_by_building={
@@ -1947,7 +1898,6 @@ class FactoryProduceTask(BaseAutonomousTask):
                 )
                 if ctx.ledger.has_active_declaration(self.descriptor.task_id):
                     ctx.ledger.revoke_resource_request(self.descriptor.task_id)
-                _sync_legacy_from_ledger_fac(ctx)
             ctx.set_module_output(
                 "island.factory:produce",
                 {
@@ -1968,17 +1918,9 @@ class FactoryProduceTask(BaseAutonomousTask):
         _, prior_observed, effective_instant_items = _resolve_effective_instant_items(ctx)
         newly_observed_instant: set[str] = set()
 
-        stock_before_pass = (
-            dict(ctx.ledger.stock)
-            if ctx.ledger is not None
-            else (dict(legacy.stock) if legacy is not None else {})
-        )
+        stock_before_pass = dict(ctx.ledger.stock) if ctx.ledger is not None else {}
         working_stock = _extract_free_working_stock_fac(ctx)
-        working_in_progress = (
-            dict(ctx.ledger.in_progress)
-            if ctx.ledger is not None
-            else (dict(legacy.in_progress) if legacy is not None else {})
-        )
+        working_in_progress = dict(ctx.ledger.in_progress) if ctx.ledger is not None else {}
         live_calibrated_items: set[str] = set()
 
         (
@@ -1988,9 +1930,14 @@ class FactoryProduceTask(BaseAutonomousTask):
             _,
         ) = _extract_gap_maps_fac(ctx)
 
-        buildings_out: dict[str, FactoryPass2BuildingResult] = (
-            dict(legacy.factory_pass2_buildings) if legacy is not None else {}
+        prev_produce_out = ctx.get_module_output("island.factory:produce")
+        prev_buildings_map = (
+            prev_produce_out.get("buildings")
+            if isinstance(prev_produce_out, Mapping)
+            and isinstance(prev_produce_out.get("buildings"), Mapping)
+            else {}
         )
+        buildings_out: dict[str, FactoryPass2BuildingResult] = dict(prev_buildings_map)
         visited_order: list[str] = []
         visited_set: set[str] = set()
         instant_crafted_this_run: dict[str, int] = {}
@@ -2792,9 +2739,7 @@ class FactoryProduceTask(BaseAutonomousTask):
             )
 
         updated_free_slots: dict[str, int] = (
-            dict(ctx.ledger.free_slots_by_building)
-            if ctx.ledger is not None
-            else (dict(legacy.free_slots_by_building) if legacy is not None else {})
+            dict(ctx.ledger.free_slots_by_building) if ctx.ledger is not None else {}
         )
         updated_factories: dict[str, FactoryBuildingSnapshot] = dict(stage1_factories)
         for b_name, b_res in buildings_out.items():
@@ -2819,22 +2764,20 @@ class FactoryProduceTask(BaseAutonomousTask):
                     observed_instant_items=old_snap.observed_instant_items,
                 )
 
-        if legacy is not None:
-            sync_working_stock_to_context(legacy, working_stock)
-            legacy.in_progress = dict(working_in_progress)
-            legacy.pass2_short_circuited = False
-            legacy.factory_pass2_buildings = buildings_out
-            legacy.free_slots_by_building.update(updated_free_slots)
-            legacy.factories = updated_factories
-            merged_instant = dict(legacy.instant_crafted_totals)
-            for k, v in instant_crafted_this_run.items():
-                merged_instant[k] = merged_instant.get(k, 0) + v
-            merged_long = dict(legacy.long_queued_totals)
-            for k, v in long_queued_this_run.items():
-                merged_long[k] = merged_long.get(k, 0) + v
-            legacy.instant_crafted_totals = merged_instant
-            legacy.long_queued_totals = merged_long
-            legacy.pending_unmet_gaps = final_pending_gaps
+        merged_instant: dict[str, int] = (
+            dict(prev_produce_out.get("instant_crafted") or {})
+            if isinstance(prev_produce_out, Mapping)
+            else {}
+        )
+        for k, v in instant_crafted_this_run.items():
+            merged_instant[k] = merged_instant.get(k, 0) + v
+        merged_long: dict[str, int] = (
+            dict(prev_produce_out.get("long_queued") or {})
+            if isinstance(prev_produce_out, Mapping)
+            else {}
+        )
+        for k, v in long_queued_this_run.items():
+            merged_long[k] = merged_long.get(k, 0) + v
 
         if ctx.fact_store is not None and updated_factories:
             ctx.fact_store.set_fact(
@@ -2858,8 +2801,10 @@ class FactoryProduceTask(BaseAutonomousTask):
             "island.factory:produce",
             {
                 "pass2_short_circuited": False,
-                "instant_crafted": dict(instant_crafted_this_run),
-                "long_queued": dict(long_queued_this_run),
+                "instant_crafted": merged_instant,
+                "long_queued": merged_long,
+                "instant_crafted_last_run": dict(instant_crafted_this_run),
+                "long_queued_last_run": dict(long_queued_this_run),
                 "pending_unmet_gaps": dict(final_pending_gaps),
                 "buildings": buildings_out,
             },
@@ -3166,42 +3111,23 @@ class IslandFactoryModule(BaseGameplayModule):
         )
         return outcome, obs_flag
 
-    async def recover_to_clean_hud(self, task_id: str, ctx: CycleContext) -> bool:
-        if ctx.ports is None:
-            return False
-        unit: AutonomousTaskUnit = (
-            self._produce_unit
-            if task_id == "island.factory:produce"
-            else self._collect_unit
-        )
-        await unit.withdraw(ctx, reason=WithdrawReason.RECOVERY)  # type: ignore[arg-type]
-        return True
-
-    async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-        if task_id == "island.factory:collect":
-            unit: AutonomousTaskUnit = self._collect_unit
-        elif task_id == "island.factory:produce":
-            unit = self._produce_unit
-        else:
-            raise ValueError(f"未知的生产建筑调度任务 task_id: {task_id!r}")
-        executor = TaskPipelineExecutor(
-            config=TaskPipelineConfig(enforce_hud_gates=False)
-        )
-        report = await executor.run_task_unit(
-            unit,
-            ctx,
-            skip_preflight=True,
-            module_card=self.descriptor.target_card,
-        )
-        return report.outcome
-
     def build_card(self, ctx: CycleContext) -> CardContribution:
         now_ms = ctx.now_ms()
         projection = ctx.projection
-        cal = ctx.calibration
+        cal = (
+            ctx.fact_store.get_value(FACT_BASIC_FIXED_REDUCTION)
+            if getattr(ctx, "fact_store", None) is not None
+            else None
+        ) or ctx.get_module_output("island.basic:calibration")
         daily_ledger = ctx.daily_ledger
 
-        factories_map = ctx.factories or _resolve_factory_snapshots_fac(ctx)
+        factories_map = _resolve_factory_snapshots_fac(ctx)
+        collect_out = ctx.get_module_output("island.factory:collect")
+        visited_buildings = (
+            tuple(collect_out.get("visited_buildings") or ())
+            if isinstance(collect_out, Mapping)
+            else ()
+        )
         produce_out = ctx.get_module_output("island.factory:produce")
         if not isinstance(produce_out, Mapping):
             produce_out = {}
@@ -3211,21 +3137,11 @@ class IslandFactoryModule(BaseGameplayModule):
             if projection.factory.active_demand_priority
             else "无激活需求源"
         )
-        instant_totals = ctx.instant_crafted_totals or dict(
-            produce_out.get("instant_crafted") or {}
-        )
-        long_totals = ctx.long_queued_totals or dict(
-            produce_out.get("long_queued") or {}
-        )
-        pending_gaps = ctx.pending_unmet_gaps or dict(
-            produce_out.get("pending_unmet_gaps") or {}
-        )
-        pass2_buildings = ctx.factory_pass2_buildings or dict(
-            produce_out.get("buildings") or {}
-        )
-        pass2_short_circuited = bool(
-            ctx.pass2_short_circuited or produce_out.get("pass2_short_circuited", False)
-        )
+        instant_totals = dict(produce_out.get("instant_crafted") or {})
+        long_totals = dict(produce_out.get("long_queued") or {})
+        pending_gaps = dict(produce_out.get("pending_unmet_gaps") or {})
+        pass2_buildings = dict(produce_out.get("buildings") or {})
+        pass2_short_circuited = bool(produce_out.get("pass2_short_circuited", False))
 
         instant_total = sum(instant_totals.values())
         long_total = sum(long_totals.values())
@@ -3336,13 +3252,23 @@ class IslandFactoryModule(BaseGameplayModule):
         s1_ran = (
             ("island.factory:collect" in ctx.executed_tasks)
             or bool(factories_map)
-            or bool(ctx.visited_buildings)
+            or bool(visited_buildings)
         )
 
         # 原生表 1：净需求缺口表
+        inst_by_bldg, long_by_bldg, _, _ = _extract_gap_maps_fac(ctx)
+        instant_craft_gaps: dict[str, int] = {}
+        for bldg_map in inst_by_bldg.values():
+            for item_name, qty in bldg_map.items():
+                instant_craft_gaps[item_name] = instant_craft_gaps.get(item_name, 0) + qty
+        long_craft_gaps: dict[str, int] = {}
+        for bldg_map in long_by_bldg.values():
+            for item_name, qty in bldg_map.items():
+                long_craft_gaps[item_name] = long_craft_gaps.get(item_name, 0) + qty
+
         net_gap_rows: list[dict[str, Any]] = []
         seen_gap_items: set[str] = set()
-        for item_name, gap_qty in ctx.instant_craft_gaps.items():
+        for item_name, gap_qty in instant_craft_gaps.items():
             if gap_qty <= 0:
                 continue
             seen_gap_items.add(item_name)
@@ -3361,7 +3287,7 @@ class IslandFactoryModule(BaseGameplayModule):
                     "progress": status_text,
                 }
             )
-        for item_name, gap_qty in ctx.long_craft_gaps.items():
+        for item_name, gap_qty in long_craft_gaps.items():
             if gap_qty <= 0 or item_name in seen_gap_items:
                 continue
             seen_gap_items.add(item_name)

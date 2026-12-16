@@ -9,10 +9,13 @@ import pytest
 
 from backend.engine.core import (
     CycleContext,
+    FactScope,
+    FactStore,
     ModuleRegistry,
+    SharedResourceLedger,
 )
-from backend.engine.modules.island.factory import IslandFactoryModule
-from backend.engine.modules.island.farm import IslandFarmModule
+from backend.engine.modules.island.factory import FACT_FACTORY_SNAPSHOT, IslandFactoryModule
+from backend.engine.modules.island.farm import FACT_FARM_PLOTS, IslandFarmModule
 from backend.engine.pipeline_types import (
     CollectorSnapshot,
     FactoryBuildingSnapshot,
@@ -40,6 +43,7 @@ from backend.vision.calibration import REF_WIN_H, REF_WIN_W
 from backend.vision.ports import OcrLine
 from backend.vision.templates import VisionTemplateStore
 from backend.vision.testing import build_offline_platform_ports
+from tests.helpers.autonomous_stubs import DemandSeedModule, run_module_task_unit
 
 
 def _paste_anchor(frame: np.ndarray, store: VisionTemplateStore, anchor_name: str) -> None:
@@ -191,8 +195,15 @@ async def _run_modular_stage4(
 ) -> CycleContext:
     farm_mod = IslandFarmModule()
     factory_mod = IslandFactoryModule()
-    registry = ModuleRegistry([farm_mod, factory_mod])
+    seed_mod = DemandSeedModule()
+    registry = ModuleRegistry([farm_mod, factory_mod, seed_mod])
     projection = project_scheduling_config(cfg, module_registry=registry)
+    ledger = SharedResourceLedger(
+        registry=registry,
+        projection=projection,
+        desired_config=cfg,
+        degradation=safety.degradation,
+    )
     ctx = CycleContext(
         account_id=account_id,
         epoch=safety.epoch,
@@ -204,30 +215,83 @@ async def _run_modular_stage4(
         safety=safety,
         registered_module_ids=frozenset(registry.module_ids),
     )
+    ctx.ledger = ledger
+    fact_store = FactStore.with_builtin_providers(
+        day_key=s02.day_key,
+        epoch=safety.epoch,
+        clock_fn=bundle.clock.now_ms,
+    )
+    fact_store.set_fact(
+        "island.basic:fixed_reduction",
+        s02.stage0.calibration,
+        scope=FactScope.DAILY,
+        producer_task_id="island.basic:calibration",
+        observed_at_ms=bundle.clock.now_ms(),
+        day_key=s02.day_key,
+    )
+    fact_store.set_fact(
+        FACT_FARM_PLOTS,
+        s02.stage1.farm,
+        scope=FactScope.WAVE,
+        producer_task_id="island.farm:harvest",
+        observed_at_ms=bundle.clock.now_ms(),
+        day_key=s02.day_key,
+    )
+    fact_store.set_fact(
+        FACT_FACTORY_SNAPSHOT,
+        {
+            "factories": dict(s02.stage1.factories),
+            "visited_buildings": s02.stage1.visited_buildings,
+            "observed_instant_items": frozenset(s02.observed_instant_items),
+            "free_slots_by_building": dict(s02.stage1.free_slots_by_building),
+        },
+        scope=FactScope.WAVE,
+        producer_task_id="island.factory:collect",
+        observed_at_ms=bundle.clock.now_ms(),
+        day_key=s02.day_key,
+    )
+    ctx.fact_store = fact_store
     await ctx.hydrate_persisted_state()
-    ctx.calibration = s02.stage0.calibration
-    ctx.predicted_instant_items = set(s02.predicted_instant_items)
-    ctx.observed_instant_items = set(s02.observed_instant_items)
-    ctx.farm_harvest = s02.stage1.farm
-    ctx.factories = dict(s02.stage1.factories)
-    ctx.visited_buildings = s02.stage1.visited_buildings
-    ctx.free_slots_by_building = dict(s02.stage1.free_slots_by_building)
-    ctx.stock = dict(s3.updated_stock)
-    ctx.in_progress = dict(s02.stage1.in_progress)
-    ctx.gap_plan = s02.stage2.gap_plan
-    ctx.instant_craft_gaps = dict(s02.stage2.instant_craft_gaps)
-    ctx.instant_craft_gaps_by_building = {
-        b: dict(m) for b, m in s02.stage2.instant_craft_gaps_by_building.items()
-    }
-    ctx.long_craft_gaps = dict(s02.stage2.long_craft_gaps)
-    ctx.long_craft_gaps_by_building = {
-        b: dict(m) for b, m in s02.stage2.long_craft_gaps_by_building.items()
-    }
-    ctx.farm_crop_gaps = dict(s02.stage2.farm_crop_gaps)
+    if s02.observed_instant_items:
+        existing_obs = set(ctx.daily_ledger.get("observedInstantItems") or ())
+        ctx.daily_ledger["observedInstantItems"] = sorted(
+            existing_obs | set(s02.observed_instant_items)
+        )
+    stock_map = dict(s3.updated_stock)
+    in_prog_map = dict(s02.stage1.in_progress)
+    eff_instant = set(s02.predicted_instant_items) | set(s02.observed_instant_items)
+    ledger.set_inventory_snapshot(
+        stock=stock_map,
+        in_progress=in_prog_map,
+        free_slots_by_building=dict(s02.stage1.free_slots_by_building),
+        effective_instant_items=eff_instant,
+    )
+    ledger.mark_fresh()
+    seed_demands: dict[str, int] = {}
+    for item, gap in s02.stage2.instant_craft_gaps.items():
+        if gap > 0:
+            seed_demands[item] = (
+                int(stock_map.get(item, 0)) + int(in_prog_map.get(item, 0)) + int(gap)
+            )
+    for item, gap in s02.stage2.long_craft_gaps.items():
+        if gap > 0:
+            seed_demands[item] = (
+                int(stock_map.get(item, 0)) + int(in_prog_map.get(item, 0)) + int(gap)
+            )
+    for crop, crop_gap in s02.stage2.farm_crop_gaps.items():
+        if crop_gap.net_gap > 0:
+            seed_demands[crop] = (
+                int(stock_map.get(crop, 0))
+                + int(in_prog_map.get(crop, 0))
+                + int(crop_gap.net_gap)
+            )
+    if seed_demands:
+        seed_mod.seed(ledger, seed_demands)
+    ledger.recompute()
     if projection.farm.enabled and projection.farm.planting_enabled:
-        await farm_mod.execute_task("island.farm:replant", ctx)
+        await run_module_task_unit(farm_mod, "island.farm:replant", ctx)
     if projection.factory.enabled and projection.factory.produce_enabled:
-        await factory_mod.execute_task("island.factory:produce", ctx)
+        await run_module_task_unit(factory_mod, "island.factory:produce", ctx)
     return ctx
 
 
@@ -337,7 +401,7 @@ async def test_stage4_farm_replant_supports_all_three_modes_bezier_drag_and_pers
         s02=s02,
         s3=s3,
     )
-    farm_res = ctx.farm_replant
+    farm_res = ctx.get_module_output("island.farm:replant")
     assert farm_res is not None
     assert farm_res.enabled is True
     assert farm_res.plant_mode == plant_mode
@@ -424,8 +488,9 @@ async def test_stage4_short_circuits_factory_pass2_when_all_factories_full_and_n
         s3=s3,
     )
 
-    assert ctx.pass2_short_circuited is True
-    assert ctx.factory_pass2_buildings == {}
+    produce_out = ctx.get_module_output("island.factory:produce") or {}
+    assert produce_out.get("pass2_short_circuited") is True
+    assert dict(produce_out.get("buildings") or {}) == {}
     assert len(bundle.raw_input.clicks) == 0
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
@@ -557,20 +622,24 @@ async def test_stage4_instant_craft_mandatory_gap_idle_cap_10_and_dynamic_5s_sel
         s3=s3,
     )
 
-    assert ctx.pass2_short_circuited is False
-    assert tuple(ctx.factory_pass2_buildings.keys()) == ("材料厂", "金属厂")
+    produce_out = ctx.get_module_output("island.factory:produce") or {}
+    factory_pass2_buildings = produce_out.get("buildings") or {}
+    assert produce_out.get("pass2_short_circuited") is False
+    assert tuple(factory_pass2_buildings.keys()) == ("材料厂", "金属厂")
 
     # 材料厂：先顺手收货 + 刚性缺口布匹 3 件 + 空闲秒产严格封顶 10 件（合计 13 件，不会一路冲到 40 件）
-    mat_res = ctx.factory_pass2_buildings["材料厂"]
+    mat_res = factory_pass2_buildings["材料厂"]
     assert mat_res.claimed_freed_storage is True
     assert mat_res.instant_mandatory_crafted == {"布匹": 3}
     assert sum(mat_res.instant_idle_crafted.values()) == 10
     assert mat_res.instant_idle_crafted == {"布匹": 10}
-    assert ctx.stock["布匹"] == 13
+    assert ctx.ledger is not None and ctx.ledger.stock["布匹"] == 13
 
     # 金属厂：粗铁首槽实测 4s <= 5s -> 动态追加至当日实测秒产台账并原地搓齐刚性缺口 2 件（外加空闲秒产封顶 10 件）
-    metal_res = ctx.factory_pass2_buildings["金属厂"]
-    assert "粗铁" in ctx.observed_instant_items
+    metal_res = factory_pass2_buildings["金属厂"]
+    fac_fact = ctx.fact_store.get_fact(FACT_FACTORY_SNAPSHOT) if ctx.fact_store is not None else None
+    obs_instant = set((fac_fact.value or {}).get("observed_instant_items") or ()) if fac_fact is not None else set()
+    assert "粗铁" in obs_instant
     assert "粗铁" in metal_res.newly_observed_instant_items
     assert metal_res.instant_mandatory_crafted.get("粗铁", 0) == 2
     assert sum(metal_res.instant_idle_crafted.values()) <= 10
@@ -675,15 +744,16 @@ async def test_stage4_pending_blocked_gap_reserves_one_free_slot_and_protects_sh
         s3=s3,
     )
 
-    bldg_res = ctx.factory_pass2_buildings["海产厨房"]
+    produce_out = ctx.get_module_output("island.factory:produce") or {}
+    bldg_res = produce_out["buildings"]["海产厨房"]
     assert bldg_res.reserved_slot_for_blocked_gap is True
     # 4 空槽中必须至少预留 1 空槽 -> 空闲排产最多排 3 槽，剩余 >= 1 空槽
     assert sum(bldg_res.long_idle_queued.values()) == 3
     assert bldg_res.free_slots_after >= 1
     # 共享紧缺原料海藻严禁被海藻汁偷吃（保持完整 25）
     assert "海藻汁" not in bldg_res.long_idle_queued
-    assert ctx.stock["海藻"] == 25
-    assert ctx.pending_unmet_gaps.get("海藻酒", 0) == 2
+    assert ctx.ledger is not None and ctx.ledger.stock["海藻"] == 25
+    assert (produce_out.get("pending_unmet_gaps") or {}).get("海藻酒", 0) == 2
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
 
@@ -788,12 +858,14 @@ async def test_stage4_special_buildings_fresh_water_priority_seed_dual_track_and
         s3=s3,
     )
 
+    produce_out = ctx.get_module_output("island.factory:produce") or {}
+    pass2_buildings = produce_out["buildings"]
     # 1. 海水提取厂：淡水优先排满至 freshWaterStock=4
-    assert ctx.factory_pass2_buildings["海水提取厂"].long_idle_queued.get("淡水", 0) == 4
+    assert pass2_buildings["海水提取厂"].long_idle_queued.get("淡水", 0) == 4
     # 2. 选种厂：双轨护绿洲原种，仅补小麦种子到 3（缺 2），绝不冲常规 50 上限，也不乱造玉米种子
-    assert ctx.factory_pass2_buildings["选种厂"].long_idle_queued == {"小麦种子": 2}
+    assert pass2_buildings["选种厂"].long_idle_queued == {"小麦种子": 2}
     # 3. 兵工厂：仅按 arsenalStock 补耐火砖 2 个
-    assert ctx.factory_pass2_buildings["兵工厂"].long_idle_queued.get("耐火砖", 0) <= 2
-    assert set(ctx.factory_pass2_buildings["兵工厂"].long_idle_queued.keys()) <= {"耐火砖"}
+    assert pass2_buildings["兵工厂"].long_idle_queued.get("耐火砖", 0) <= 2
+    assert set(pass2_buildings["兵工厂"].long_idle_queued.keys()) <= {"耐火砖"}
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 

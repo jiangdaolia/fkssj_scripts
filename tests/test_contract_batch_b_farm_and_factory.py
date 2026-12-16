@@ -1941,10 +1941,14 @@ async def test_bidirectional_farm_seed_shortage_triggers_seed_factory_and_auto_w
     """额外回归 ①: 农田缺种子 -> 统一资源请求(waiting_resource) -> 选种厂秒产回写增量 -> 账本自动唤醒农田补种（零 _scheduler 私有属性访问）。"""
     from backend.engine.core.context import CycleContext
     from backend.engine.core.contracts import (
+        BaseAutonomousTask,
         BaseGameplayModule,
+        EntryVerificationResult,
+        FactRequirement,
         ModuleDescriptor,
         PriorityTier,
         TaskDescriptor,
+        TaskExecutionDraft,
         TaskExecutionOutcome,
         TaskRole,
         TaskState,
@@ -1963,6 +1967,30 @@ async def test_bidirectional_farm_seed_shortage_triggers_seed_factory_and_auto_w
     farm_frame = _make_farm_panel_frame(tpl_store)
     fac_frame = _make_factory_panel_frame(tpl_store)
 
+    class _StubCornTask(BaseAutonomousTask):
+        descriptor = TaskDescriptor(
+            task_id="island.cargo:berth_1",
+            display_name="贸易泊位1桩",
+            role=TaskRole.CONSUMER,
+            default_tier=PriorityTier.P1,
+            default_order=10,
+            demand_source="trade",
+            establishes_reservation=True,
+            leaves_clean_hud=False,
+            requires_facts=(
+                FactRequirement(fact_key="island.factory:snapshot", hard=True),
+                FactRequirement(fact_key="island.farm:plots", hard=False),
+            ),
+        )
+
+        async def execute(
+            self, ctx, *, entry: EntryVerificationResult, session=None
+        ) -> TaskExecutionDraft:
+            _ = (entry, session)
+            assert ctx.ledger is not None
+            ctx.ledger.set_task_demands(self.descriptor.task_id, {"玉米": 10})
+            return TaskExecutionDraft.waiting_resource(wait_summary="等待玉米")
+
     class _StubCornConsumer(BaseGameplayModule):
         descriptor = ModuleDescriptor(
             module_id="island.cargo",
@@ -1970,23 +1998,7 @@ async def test_bidirectional_farm_seed_shortage_triggers_seed_factory_and_auto_w
             demand_source="trade",
             establishes_reservation=True,
         )
-        tasks = (
-            TaskDescriptor(
-                task_id="island.cargo:berth_1",
-                display_name="贸易泊位1桩",
-                role=TaskRole.CONSUMER,
-                default_tier=PriorityTier.P1,
-                default_order=10,
-                demand_source="trade",
-                establishes_reservation=True,
-                requires_fresh_ledger=True,
-            ),
-        )
-
-        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-            assert ctx.ledger is not None
-            ctx.ledger.set_task_demands(task_id, {"玉米": 10})
-            return TaskExecutionOutcome.waiting_resource(wait_summary="等待玉米")
+        units = (_StubCornTask(),)
 
     ui = {
         "screen": "hud",
@@ -2090,22 +2102,15 @@ async def test_bidirectional_farm_seed_shortage_triggers_seed_factory_and_auto_w
     fact_store = FactStore.with_builtin_providers(clock_fn=bundle.clock.now_ms)
     ledger = SharedResourceLedger(registry=reg, projection=proj, desired_config=cfg)
 
-    def _seed_raw(run_ctx: CycleContext) -> None:
-        run_ctx.stock.update({"绿洲原种": 3600})
-        if run_ctx.ledger is not None:
-            run_ctx.ledger.set_inventory_snapshot(
-                stock=run_ctx.stock,
-                in_progress=run_ctx.in_progress,
-                free_slots_by_building=run_ctx.free_slots_by_building,
-                effective_instant_items={"玉米种子"},
-            )
-
+    ledger.set_inventory_snapshot(
+        stock={"绿洲原种": 3600},
+        effective_instant_items={"玉米种子"},
+    )
     sched = TaskScheduler(
         registry=reg,
         ledger=ledger,
         fact_store=fact_store,
         clock_fn=bundle.clock.now_ms,
-        base_observation_fn=_seed_raw,
     )
     store = StateStore(tmp_path / "bidir_seed.db")
     account = store.create_account(
@@ -2260,10 +2265,13 @@ def test_factory_produce_runs_safely_with_default_duration_when_calibration_degr
 def test_factory_produce_shortage_submits_non_reserving_request_without_blocking_high_priority_order() -> None:
     """额外回归 ③: 工厂缺基础原料时发出非锁仓统一资源请求，不锁死高优订单预留库存，原料补齐后自动唤醒。"""
     from backend.engine.core.contracts import (
+        BaseAutonomousTask,
         BaseGameplayModule,
+        EntryVerificationResult,
         ModuleDescriptor,
         PriorityTier,
         TaskDescriptor,
+        TaskExecutionDraft,
         TaskRole,
     )
     from backend.engine.modules.island.factory import (
@@ -2272,6 +2280,24 @@ def test_factory_produce_shortage_submits_non_reserving_request_without_blocking
     )
     from backend.engine.pipeline_types import FactoryBuildingSnapshot
 
+    class _StubHighPrioCargoTask(BaseAutonomousTask):
+        descriptor = TaskDescriptor(
+            task_id="island.cargo:berth_1",
+            display_name="贸易泊位1",
+            role=TaskRole.CONSUMER,
+            default_tier=PriorityTier.P1,
+            default_order=10,
+            demand_source="trade",
+            establishes_reservation=True,
+            leaves_clean_hud=False,
+        )
+
+        async def execute(
+            self, ctx, *, entry: EntryVerificationResult, session=None
+        ) -> TaskExecutionDraft:
+            _ = (ctx, entry, session)
+            return TaskExecutionDraft.completed(verified_noop=True, verified_noop_reason="stub")
+
     class _StubHighPrioCargo(BaseGameplayModule):
         descriptor = ModuleDescriptor(
             module_id="island.cargo",
@@ -2279,17 +2305,7 @@ def test_factory_produce_shortage_submits_non_reserving_request_without_blocking
             demand_source="trade",
             establishes_reservation=True,
         )
-        tasks = (
-            TaskDescriptor(
-                task_id="island.cargo:berth_1",
-                display_name="贸易泊位1",
-                role=TaskRole.CONSUMER,
-                default_tier=PriorityTier.P1,
-                default_order=10,
-                demand_source="trade",
-                establishes_reservation=True,
-            ),
-        )
+        units = (_StubHighPrioCargoTask(),)
 
     tpl_store = VisionTemplateStore()
     hud_frame = synthesize_clean_hud_frame(tpl_store)

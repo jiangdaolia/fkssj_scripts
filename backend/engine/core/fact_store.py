@@ -119,19 +119,9 @@ class HudBaselineFactProvider:
         fact_store: FactStore | None = None,
         force: bool = False,
     ) -> Mapping[str, Any] | None:
-        _ = fact_store
+        _ = (fact_store, force)
         if ctx is None:
             return None
-
-        legacy_ctx = (
-            ctx.as_legacy_cycle_context()
-            if hasattr(ctx, "as_legacy_cycle_context")
-            and callable(getattr(ctx, "as_legacy_cycle_context"))
-            else None
-        )
-        effective_legacy = legacy_ctx if legacy_ctx is not None else (
-            ctx if hasattr(ctx, "material_statuses_sampled") else None
-        )
 
         resolved_frame = hud_frame
         if resolved_frame is None:
@@ -141,30 +131,6 @@ class HudBaselineFactProvider:
             if safety is not None:
                 resolved_frame = getattr(safety, "last_clean_hud_frame", None)
 
-        if effective_legacy is not None:
-            from backend.engine.modules.island.basic import observe_clean_hud_baseline
-
-            if getattr(effective_legacy, "ports", None) is None:
-                out: dict[str, Any] = {}
-                if getattr(effective_legacy, "top_bar", None) is not None:
-                    out[FACT_HUD_TOP_BAR] = effective_legacy.top_bar
-                if getattr(effective_legacy, "material_statuses_sampled", False):
-                    out[FACT_HUD_BASIC_MATERIALS] = dict(
-                        getattr(effective_legacy, "material_statuses", {}) or {}
-                    )
-                return out or None
-
-            top_bar, statuses = observe_clean_hud_baseline(
-                effective_legacy,
-                hud_frame=resolved_frame,
-                force=bool(force),
-            )
-            return {
-                FACT_HUD_TOP_BAR: top_bar,
-                FACT_HUD_BASIC_MATERIALS: dict(statuses),
-            }
-
-        # 独立 TaskExecutionContext 零点击路径（无旧 CycleContext 黑板）
         ports = getattr(ctx, "ports", None)
         if ports is None:
             return None
@@ -546,6 +512,14 @@ class FactStore:
                 ctx_epoch = str(getattr(ctx, "epoch", "") or self._epoch)
                 for p_key, p_val in produced.items():
                     decl = prov_by_key.get(p_key)
+                    if (
+                        not force
+                        and p_key != clean_key
+                        and self.is_fresh(
+                            p_key, now_ms=ctx_now_ms, day_key=ctx_day_key
+                        )
+                    ):
+                        continue
                     scope = decl.scope if decl is not None else FactScope.WAVE
                     self.set_fact(
                         p_key,

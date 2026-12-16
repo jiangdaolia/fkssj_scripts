@@ -21,6 +21,7 @@ import pytest
 from backend.engine.core import (
     CardAssembler,
     CycleContext,
+    FactScope,
     FinishScope,
     ModuleRegistry,
     PriorityTier,
@@ -32,6 +33,9 @@ from backend.engine.core import (
     TaskScheduler,
     TaskState,
 )
+from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS, FACT_HUD_TOP_BAR
+from backend.engine.modules.island.gather.materials import get_basic_material_statuses
+from tests.helpers.autonomous_stubs import FunctionTaskUnit
 from backend.engine.mock_engine import format_shanghai_day
 from backend.engine.protocol import EngineSink
 from backend.engine.safety_runtime import SafetyRuntime
@@ -928,7 +932,14 @@ async def test_island_floater_module_shared_capability_full_warehouse_short_circ
 
     t0_ms = _shanghai_ms(2025, 12, 13, 14, 0)
     bundle = build_offline_platform_ports(
-        frames=[("hud_0", f_empty_sea), ("hud_entry", f_empty_sea), ("sea_1", f_sea), ("sea_2", f_empty_sea)],
+        frames=[
+            ("hud_stub_in", f_empty_sea),
+            ("hud_stub_out", f_empty_sea),
+            ("hud_entry", f_empty_sea),
+            ("sea_1", f_sea),
+            ("sea_2", f_sea),
+            ("sea_3", f_empty_sea),
+        ],
         template_store=tpl_store,
         jitter_scale=0.0,
         start_wall_ms=t0_ms,
@@ -938,6 +949,30 @@ async def test_island_floater_module_shared_capability_full_warehouse_short_circ
     # 协同测试桩：模拟先序任务写入 7 行基础原料满仓状态，验证与 island.floater:scan 的短路联动
     full_state = {"is_full": True}
 
+    async def _fake_warehouse_exec(ctx: Any) -> TaskExecutionOutcome:
+        raw_names = ("鱼", "木材", "塑料", "碎布", "废金属", "玻璃", "海藻")
+        statuses = {
+            name: BasicMaterialStatus(
+                material=name,
+                scene="拾荒",
+                owned=500 if full_state["is_full"] else 200,
+                cap=500,
+                ratio=1.0 if full_state["is_full"] else 0.4,
+                is_full=full_state["is_full"],
+            )
+            for name in raw_names
+        }
+        if ctx.fact_store is not None:
+            ctx.fact_store.set_fact(
+                FACT_HUD_BASIC_MATERIALS,
+                statuses,
+                scope=FactScope.WAVE,
+                producer_task_id="test.warehouse_stub:sync",
+                observed_at_ms=ctx.now_ms(),
+                day_key=ctx.day_key,
+            )
+        return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
+
     class _FakeWarehouseStub(BaseGameplayModule):
         descriptor = ModuleDescriptor(
             module_id="test.warehouse_stub",
@@ -946,47 +981,20 @@ async def test_island_floater_module_shared_capability_full_warehouse_short_circ
             target_card="",
             priority=10,
         )
-        tasks = (
-            TaskDescriptor(
-                task_id="test.warehouse_stub:sync",
-                display_name="原料满仓测试桩",
-                role=TaskRole.STANDALONE,
-                default_tier=PriorityTier.P0,
-                default_order=1,
-                finish_scope=FinishScope.CYCLE,
-                requires_fresh_ledger=False,
+        units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="test.warehouse_stub:sync",
+                    display_name="原料满仓测试桩",
+                    role=TaskRole.STANDALONE,
+                    default_tier=PriorityTier.P0,
+                    default_order=1,
+                    finish_scope=FinishScope.CYCLE,
+                    leaves_clean_hud=False,
+                ),
+                execute_fn=_fake_warehouse_exec,
             ),
         )
-
-        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-            _ = task_id
-            raw_names = ("鱼", "木材", "塑料", "碎布", "废金属", "玻璃", "海藻")
-            ctx.material_statuses = {
-                name: BasicMaterialStatus(
-                    material=name,
-                    scene="拾荒",
-                    owned=500 if full_state["is_full"] else 200,
-                    cap=500,
-                    ratio=1.0 if full_state["is_full"] else 0.4,
-                    is_full=full_state["is_full"],
-                )
-                for name in raw_names
-            }
-            ctx.all_raw_full = full_state["is_full"]
-            ctx.material_statuses_sampled = True
-            if ctx.fact_store is not None:
-                from backend.engine.core.contracts import FactScope
-                from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS
-
-                ctx.fact_store.set_fact(
-                    FACT_HUD_BASIC_MATERIALS,
-                    dict(ctx.material_statuses),
-                    scope=FactScope.WAVE,
-                    producer_task_id=task_id,
-                    observed_at_ms=ctx.now_ms(),
-                    day_key=ctx.day_key,
-                )
-            return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
 
     registry = ModuleRegistry([_FakeWarehouseStub(), floater_mod])
     assembler = CardAssembler(registry, engine_type="wechat_vision")
@@ -1006,9 +1014,10 @@ async def test_island_floater_module_shared_capability_full_warehouse_short_circ
     )
     assert out_full.status == "completed"
     ctx_full, _ = out_full.result
-    assert ctx_full.floater_result is not None
-    assert ctx_full.floater_result.scanned is False
-    assert ctx_full.floater_result.skipped_reason == "warehouse_full"
+    flt_full = ctx_full.get_module_output("island.floater")
+    assert flt_full is not None
+    assert flt_full.scanned is False
+    assert flt_full.skipped_reason == "warehouse_full"
     assert sched_flt.get_task_view("island.floater:scan", now_ms=bundle.clock.now_ms()).state == TaskState.FINISHED
     assert bundle.window.stream_start_count == 0
     cards_full = assembler.assemble_cards(ctx_full)
@@ -1031,10 +1040,11 @@ async def test_island_floater_module_shared_capability_full_warehouse_short_circ
     assert out_scan.status == "completed"
     ctx_scan, steps_scan = out_scan.result
     assert "island.floater" in ctx_scan.executed_modules
-    assert ctx_scan.floater_result is not None
-    assert ctx_scan.floater_result.scanned is True
-    assert ctx_scan.floater_result.floaters_detected >= 1
-    assert ctx_scan.floater_result.floaters_clicked >= 1
+    flt_scan = ctx_scan.get_module_output("island.floater")
+    assert flt_scan is not None
+    assert flt_scan.scanned is True
+    assert flt_scan.floaters_detected >= 1
+    assert flt_scan.floaters_clicked >= 1
     assert bundle.window.stream_start_count == 1
     assert bundle.window.stream_stop_count == 1
     assert bundle.window.is_streaming() is False
@@ -1084,8 +1094,9 @@ async def test_island_floater_module_shared_capability_full_warehouse_short_circ
     )
     assert out_again.status == "completed"
     ctx_again, _ = out_again.result
-    assert ctx_again.floater_result is not None
-    assert ctx_again.floater_result.scanned is True
+    flt_again = ctx_again.get_module_output("island.floater")
+    assert flt_again is not None
+    assert flt_again.scanned is True
     assert bundle.window.stream_start_count == 2
     assert bundle.window.stream_stop_count == 2
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
@@ -1436,8 +1447,9 @@ async def test_island_floater_stream_interrupt_cleans_up_stream_and_restarts_wit
     assert bundle.window.stream_start_count == bundle.window.stream_stop_count
     assert safety.degradation.is_task_degraded("island.floater:scan") is False
     ctx_final, _ = outcome.result
-    assert ctx_final.floater_result is not None
-    assert ctx_final.floater_result.scanned is True
+    flt_final = ctx_final.get_module_output("island.floater")
+    assert flt_final is not None
+    assert flt_final.scanned is True
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
 
@@ -1516,12 +1528,14 @@ async def test_island_floater_lazy_samples_basic_materials_when_all_stage3_switc
     assert out_full.status == "completed"
     ctx_full, _ = out_full.result
     # 三个主动补采任务全关，漂浮物按需懒加载 7 类水位后准确满仓短路
-    assert ctx_full.material_statuses_sampled is True
-    assert ctx_full.all_raw_full is True
-    assert ctx_full.gather_scenes_entered == ()
-    assert ctx_full.floater_result is not None
-    assert ctx_full.floater_result.scanned is False
-    assert ctx_full.floater_result.skipped_reason == "warehouse_full"
+    full_statuses = get_basic_material_statuses(ctx_full)
+    assert len(full_statuses) == 7
+    assert all(st.is_full for st in full_statuses.values())
+    assert tuple(ctx_full.get_output("island.gather:_scenes_entered") or ()) == ()
+    flt_full_lazy = ctx_full.get_module_output("island.floater")
+    assert flt_full_lazy is not None
+    assert flt_full_lazy.scanned is False
+    assert flt_full_lazy.skipped_reason == "warehouse_full"
     assert bundle_full.window.stream_start_count == 0
     assert len(bundle_full.raw_input.clicks) == 0
 
@@ -1573,12 +1587,14 @@ async def test_island_floater_lazy_samples_basic_materials_when_all_stage3_switc
     )
     assert out_open.status == "completed"
     ctx_open, _ = out_open.result
-    assert ctx_open.material_statuses_sampled is True
-    assert ctx_open.all_raw_full is False
+    open_statuses = get_basic_material_statuses(ctx_open)
+    assert len(open_statuses) == 7
+    assert not all(st.is_full for st in open_statuses.values())
     assert "island.floater" in ctx_open.executed_modules
-    assert ctx_open.floater_result is not None
-    assert ctx_open.floater_result.scanned is True
-    assert ctx_open.floater_result.floaters_clicked >= 1
+    flt_open_lazy = ctx_open.get_module_output("island.floater")
+    assert flt_open_lazy is not None
+    assert flt_open_lazy.scanned is True
+    assert flt_open_lazy.floaters_clicked >= 1
     assert bundle_open.window.stream_start_count == 1
     bundle_open.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
@@ -1641,13 +1657,20 @@ async def test_island_floater_solo_resource_card_includes_base_header_stats_and_
     )
     assert out.status == "completed"
     ctx, _ = out.result
-    ctx.top_bar = TopBarObservation(
-        level=42,
-        power_text="320万",
-        gold_text="8.8万",
-        diamond_text="1500",
+    ctx.fact_store.set_fact(
+        FACT_HUD_TOP_BAR,
+        TopBarObservation(
+            level=42,
+            power_text="320万",
+            gold_text="8.8万",
+            diamond_text="1500",
+        ),
+        scope=FactScope.WAVE,
+        producer_task_id="test.seed",
+        observed_at_ms=ctx.now_ms(),
+        day_key=ctx.day_key,
     )
-    ctx.collector = CollectorSnapshot(claimed=True)
+    ctx.set_module_output("island.building:collector", CollectorSnapshot(claimed=True))
 
     solo_cards = CardAssembler(solo_registry, engine_type="wechat_vision").assemble_cards(ctx)
     assert set(solo_cards.keys()) == {"资源"}

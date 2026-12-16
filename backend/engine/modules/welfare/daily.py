@@ -318,7 +318,6 @@ class WelfareEveningTasksTask(BaseAutonomousTask):
         default_tier=PriorityTier.P3,
         default_order=20,
         finish_scope=FinishScope.DAILY,
-        requires_fresh_ledger=False,
         preemptible=True,
         leaves_clean_hud=True,
         watched_config_paths=(
@@ -750,7 +749,6 @@ class WelfareIdleChestTask(BaseAutonomousTask):
         default_tier=PriorityTier.P3,
         default_order=30,
         finish_scope=FinishScope.CYCLE,
-        requires_fresh_ledger=False,
         preemptible=False,
         leaves_clean_hud=True,
         watched_config_paths=(
@@ -1024,7 +1022,6 @@ class WelfareRedeemCodesTask(BaseAutonomousTask):
         default_tier=PriorityTier.P3,
         default_order=50,
         finish_scope=FinishScope.CYCLE,
-        requires_fresh_ledger=False,
         preemptible=True,
         leaves_clean_hud=True,
         watched_config_paths=(("welfare", "redeemCode"),),
@@ -1338,30 +1335,6 @@ class WelfareDailyModule(BaseGameplayModule):
 
     def task_units(self) -> tuple[AutonomousTaskUnit, ...]:
         return (self._evening_unit, self._idle_chest_unit, self._redeem_unit)
-
-    def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
-        unit = self._units_by_id.get(task_id)
-        if unit is None:
-            return TaskEligibility.disabled(f"未知任务: {task_id}")
-        return unit.evaluate_eligibility(EligibilityView.from_context(ctx))
-
-    async def execute_task(
-        self, task_id: str, ctx: CycleContext
-    ) -> TaskExecutionOutcome:
-        unit = self._units_by_id.get(task_id)
-        if unit is None:
-            return TaskExecutionOutcome.completed(
-                finish_scope=FinishScope.CYCLE, made_progress=False
-            )
-        from backend.engine.core.executor import TaskPipelineExecutor
-
-        report = await TaskPipelineExecutor().run_task_unit(
-            unit,
-            ctx,
-            skip_preflight=True,
-            module_card=self.descriptor.target_card,
-        )
-        return report.outcome
 
     # ------------------------------------------------------------------
     # Self-Contained Card Projection（「福利」）
