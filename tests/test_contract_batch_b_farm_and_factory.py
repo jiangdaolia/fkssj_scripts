@@ -959,7 +959,7 @@ def test_farm_replant_contract_matrix(case_id: str) -> None:
 
 
 def test_farm_replant_missing_seed_submits_unified_resource_request_and_auto_wakes() -> None:
-    """Slice 2c: 农田补种缺作物种子时提交非锁仓统一资源请求进入 waiting_resource，库存增量回写后经账本自动唤醒。"""
+    """Slice 2c: 农田补种刚性外部请求缺作物种子时提交非锁仓统一资源请求进入 waiting_resource，库存增量回写后经账本自动唤醒。"""
     from backend.engine.pipeline_types import FarmHarvestSnapshot
 
     tpl_store = VisionTemplateStore()
@@ -996,6 +996,7 @@ def test_farm_replant_missing_seed_submits_unified_resource_request_and_auto_wak
             unit,
             harness.ctx,
             inject_stock={"玉米": 0, "玉米种子": 0, "绿洲原种": 5000},
+            inject_demands={"玉米": 10},
             inject_facts={FACT_FARM_PLOTS: fact_snap},
         )
     )

@@ -35,19 +35,13 @@ from backend.engine.recipe_dag import (
     CropNetGap,
     DEFAULT_CROP_YIELD_PER_PLOT,
     DEFAULT_NATIVE_STOCK_CAP,
+    strip_seed_suffix,
 )
 
 if TYPE_CHECKING:
     from backend.engine.scheduling_projector import SchedulingProjection
 
 ReplantStrategy = Literal["none", "mixed_per_plot", "single_crop_z_sweep"]
-
-
-def _strip_seed_suffix(name: str) -> str:
-    cleaned = str(name or "").strip()
-    if cleaned.endswith("种子") and len(cleaned) > 2:
-        return cleaned[: -len("种子")]
-    return cleaned
 
 
 @dataclass(frozen=True)
@@ -60,6 +54,8 @@ class FarmReplantPlan:
     strategy: ReplantStrategy = "none"
     plant_sequence: tuple[tuple[str, str], ...] = ()
     missing_seeds: dict[str, int] = field(default_factory=dict)
+    rigid_missing_seeds: dict[str, int] = field(default_factory=dict)
+    idle_missing_seeds: dict[str, int] = field(default_factory=dict)
     full_crops: tuple[str, ...] = ()
     all_targets_full: bool = False
 
@@ -202,18 +198,34 @@ def plan_farm_replant(
 
     plant_sequence: list[tuple[str, str]] = []
     missing_seeds: dict[str, int] = {}
+    rigid_missing_seeds: dict[str, int] = {}
+    idle_missing_seeds: dict[str, int] = {}
     remaining_empty = avail_empty
 
-    def _allocate_crop_plots(crop_name: str, seed_item: str, desired_plots: int) -> int:
+    def _record_missing_seed(seed_item: str, qty: int, *, is_rigid: bool) -> None:
+        if qty <= 0:
+            return
+        missing_seeds[seed_item] = missing_seeds.get(seed_item, 0) + qty
+        bucket = rigid_missing_seeds if is_rigid else idle_missing_seeds
+        bucket[seed_item] = bucket.get(seed_item, 0) + qty
+
+    def _allocate_crop_plots(
+        crop_name: str,
+        seed_item: str,
+        desired_plots: int,
+        *,
+        is_rigid: bool,
+    ) -> int:
         nonlocal remaining_empty
-        if desired_plots <= 0:
+        if desired_plots <= 0 or remaining_empty <= 0:
             return 0
         max_before_full = _plots_until_full(crop_name)
-        bounded_desired = min(desired_plots, max_before_full, avail_empty)
+        bounded_desired = min(desired_plots, max_before_full, remaining_empty)
         if bounded_desired <= 0:
             return 0
         have_seeds = max(0, temp_seeds.get(seed_item, 0))
-        can_plant = min(remaining_empty, bounded_desired, have_seeds)
+        can_plant = min(bounded_desired, have_seeds)
+        planted_now = 0
         for _ in range(can_plant):
             if _is_full(crop_name):
                 break
@@ -221,11 +233,12 @@ def plan_farm_replant(
             temp_seeds[seed_item] = max(0, temp_seeds.get(seed_item, 0) - 1)
             planned_yield[crop_name] = planned_yield.get(crop_name, 0) + yield_per_plot
             remaining_empty -= 1
+            planted_now += 1
             _is_full(crop_name)
-        planted_now = can_plant
-        short_plots = max(0, bounded_desired - planted_now)
+        # 仅统计因手头种子不足导致的真缺种（空地已被前序作物占满绝不误报）
+        short_plots = max(0, bounded_desired - have_seeds)
         if short_plots > 0 and not _is_full(crop_name):
-            missing_seeds[seed_item] = missing_seeds.get(seed_item, 0) + short_plots
+            _record_missing_seed(seed_item, short_plots, is_rigid=is_rigid)
         return planted_now
 
     # ------------------------------------------------------------------
@@ -243,7 +256,12 @@ def plan_farm_replant(
         for crop_name in ordered_rigid:
             gap = rigid_gaps[crop_name]
             seed_item = gap.seed_item or f"{crop_name}种子"
-            _allocate_crop_plots(crop_name, seed_item, max(0, int(gap.plots_needed)))
+            _allocate_crop_plots(
+                crop_name,
+                seed_item,
+                max(0, int(gap.plots_needed)),
+                is_rigid=True,
+            )
 
     # ------------------------------------------------------------------
     # Phase 2（剩余空地）：按三模式规则补种
@@ -265,20 +283,20 @@ def plan_farm_replant(
             if _is_full(crop_name):
                 continue
             cap = caps_map.get(crop_name, dynamic_cap)
-            target_stock = cap if (target.stock_to_cap or target.stock >= cap) else target.stock
+            target_stock = target.resolve_target_stock(cap)
             cur_total = _effective_total(crop_name)
             gap_qty = max(0, target_stock - cur_total)
             if gap_qty <= 0:
                 continue
             any_target_unfull = True
             plots_needed = math.ceil(gap_qty / yield_per_plot)
-            _allocate_crop_plots(crop_name, seed_item, plots_needed)
+            _allocate_crop_plots(crop_name, seed_item, plots_needed, is_rigid=False)
         all_targets_full = has_any_target and not any_target_unfull and not plant_sequence
 
     else:  # automatic
         if unlocked_seeds:
             unlocked_crops_set = {
-                _strip_seed_suffix(s) for s in unlocked_seeds if str(s).strip()
+                strip_seed_suffix(s) for s in unlocked_seeds if str(s).strip()
             } | {
                 c for c in priority_order if temp_seeds.get(f"{c}种子", 0) > 0
             }
@@ -287,7 +305,7 @@ def plan_farm_replant(
             known_crops = (
                 set(free_crops.keys())
                 | set(physical_crops.keys())
-                | {_strip_seed_suffix(s) for s, q in temp_seeds.items() if q > 0}
+                | {strip_seed_suffix(s) for s, q in temp_seeds.items() if q > 0}
                 | set(growing_yield.keys())
             )
             candidate_crops = (
@@ -316,7 +334,7 @@ def plan_farm_replant(
             remaining_empty -= 1
             _is_full(chosen)
 
-        # 统计仍未满仓但缺种的已解锁作物，供选种厂按三层顺位回填
+        # 统计仍未满仓但缺种的已解锁作物，供选种厂按第二层农田喂田顺位回填（绝不升格为刚性需求）
         unfull_after = [c for c in candidate_crops if not _is_full(c)]
         if remaining_empty > 0 and unfull_after:
             unfull_after.sort(
@@ -346,7 +364,7 @@ def plan_farm_replant(
                     seed_item = f"{crop_name}种子"
                     if temp_seeds.get(seed_item, 0) > 0:
                         continue
-                    missing_seeds[seed_item] = missing_seeds.get(seed_item, 0) + 1
+                    _record_missing_seed(seed_item, 1, is_rigid=False)
                     sim_yield[crop_name] = sim_yield.get(crop_name, 0) + yield_per_plot
                     sim_rem -= 1
                     progressed = True
@@ -374,6 +392,8 @@ def plan_farm_replant(
         strategy=strategy,
         plant_sequence=tuple(plant_sequence),
         missing_seeds=missing_seeds,
+        rigid_missing_seeds=rigid_missing_seeds,
+        idle_missing_seeds=idle_missing_seeds,
         full_crops=tuple(full_crops_seen),
         all_targets_full=all_targets_full,
     )

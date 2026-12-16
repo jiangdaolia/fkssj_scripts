@@ -72,6 +72,14 @@ CANONICAL_CROP_ORDER: tuple[str, ...] = (
 
 CANONICAL_SEED_ITEMS: tuple[str, ...] = tuple(f"{crop}种子" for crop in CANONICAL_CROP_ORDER)
 
+
+def strip_seed_suffix(name: str) -> str:
+    """将 `X种子` 归一为农作物名 `X`（13 种规范作物均不以「种子」结尾）。"""
+    cleaned = str(name or "").strip()
+    if cleaned.endswith("种子") and len(cleaned) > 2:
+        return cleaned[: -len("种子")]
+    return cleaned
+
 # 6 种兵工厂军工品（schema.json defaults.island.factory.arsenalStock）
 CANONICAL_ARSENAL_ITEMS: tuple[str, ...] = (
     "耐火砖",
@@ -534,22 +542,31 @@ def _distribute_child_demand_by_source(
             dest[s] = dest.get(s, 0) + qty
 
 
-def _compute_idle_farm_crop_gaps(
+def compute_idle_farm_crop_gaps(
     projection: SchedulingProjection,
     recipes: Mapping[str, RecipeNode],
     remaining_inv: Mapping[str, int],
     remaining_in_prod: Mapping[str, int],
+    *,
+    seed_stock_cap: int | None = None,
 ) -> dict[str, CropNetGap]:
     """在全部外部消费请求拓扑拆解完毕后，基于剩余自由库存与剩余在田生长抵扣计算空闲水位/满仓缺口。
 
     与刚性外部请求缺口层严格隔离：不建立库存预留、不传播来源顺位、不触发优先级继承，
     供 #127（选种厂三层规划器）与 #128（农田补种）消费。
+    当实测动态 `seed_stock_cap` 可用时，动态满仓上限按 `seed_stock_cap × yield_per_plot` 跟随。
     """
     farm = projection.farm
     if not (farm.enabled and farm.planting_enabled):
         return {}
 
     yield_per_plot = max(1, int(farm.yield_per_plot or DEFAULT_CROP_YIELD_PER_PLOT))
+    effective_seed_cap = (
+        max(1, int(seed_stock_cap))
+        if (seed_stock_cap is not None and int(seed_stock_cap) > 0)
+        else max(1, int(projection.native_stock_cap or DEFAULT_NATIVE_STOCK_CAP))
+    )
+    dynamic_crop_cap = effective_seed_cap * yield_per_plot
     idle_gaps: dict[str, CropNetGap] = {}
 
     def _add_idle_gap(crop_name: str, target_stock: int, seed_item: str) -> None:
@@ -574,13 +591,16 @@ def _compute_idle_farm_crop_gaps(
 
     if farm.plant_mode == "custom":
         for target in farm.active_crop_targets:
-            _add_idle_gap(target.item_id, target.stock, target.seed_item)
+            resolved_target = target.resolve_target_stock(dynamic_crop_cap)
+            _add_idle_gap(target.item_id, resolved_target, target.seed_item)
     elif farm.plant_mode == "automatic":
-        crop_cap = max(1, int(projection.native_stock_cap)) * yield_per_plot
         for crop_name in CANONICAL_CROP_ORDER:
-            _add_idle_gap(crop_name, crop_cap, f"{crop_name}种子")
+            _add_idle_gap(crop_name, dynamic_crop_cap, f"{crop_name}种子")
 
     return idle_gaps
+
+
+_compute_idle_farm_crop_gaps = compute_idle_farm_crop_gaps
 
 
 def compute_topological_net_gaps(
@@ -598,6 +618,7 @@ def compute_topological_net_gaps(
     reservation_sources_override: Collection[str] | None = None,
     opportunistic_free_only_sources: Collection[str] = (),
     universal_request_sources: Collection[str] = (),
+    seed_stock_cap: int | None = None,
 ) -> TopologicalGapPlan:
     """按裁剪后的有效需求优先级执行高优库存预留、自由库存分账，并在按需排产/种植开启时沿四层配方 DAG 计算净需求缺口并向子节点传播最高来源顺位。"""
     recipe_map = recipes if recipes is not None else DEFAULT_RECIPE_CATALOG
@@ -926,11 +947,12 @@ def compute_topological_net_gaps(
                 source_rank_lookup,
             )
 
-    idle_farm_crop_gaps = _compute_idle_farm_crop_gaps(
+    idle_farm_crop_gaps = compute_idle_farm_crop_gaps(
         projection,
         recipe_map,
         remaining_inv,
         remaining_in_prod,
+        seed_stock_cap=seed_stock_cap,
     )
 
     return TopologicalGapPlan(
@@ -1058,6 +1080,7 @@ __all__ = [
     "TopologicalGapPlan",
     "VALID_GATHER_METHODS",
     "VALID_RECIPE_CATEGORIES",
+    "compute_idle_farm_crop_gaps",
     "compute_topological_net_gaps",
     "estimate_effective_craft_seconds",
     "is_predicted_instant_craft",
@@ -1067,4 +1090,5 @@ __all__ = [
     "plan_arsenal_factory_restock",
     "plan_seed_factory_restock",
     "predict_instant_craft_items",
+    "strip_seed_suffix",
 ]
