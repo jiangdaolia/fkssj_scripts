@@ -22,8 +22,26 @@ from backend.engine.modules.world.fleet_state import (
     WorldFleetStatus,
 )
 from backend.engine.modules.world.navigator import PinSelection, RadarEntry, WithdrawReport, WorldNavigator
+from backend.engine.modules.world.radar import (
+    WORLD_RADAR_MODULE_ID,
+    WORLD_RADAR_TASK_ID,
+    WorldRadarModule,
+    WorldRadarOutput,
+    WorldRadarTask,
+)
+from backend.engine.modules.world.radar_vision import (
+    BottomCardInfo,
+    LevelProgress,
+    RadarEventType,
+    RadarMapScan,
+    RadarPin,
+    RadarPinState,
+    RadarQuality,
+    RefugeeDemandAssessment,
+)
 
 __all__ = [
+    "BottomCardInfo",
     "CheckboxState",
     "DispatchKind",
     "DispatchMission",
@@ -33,12 +51,24 @@ __all__ = [
     "FleetSelectSnapshot",
     "FleetSlot",
     "FleetState",
+    "LevelProgress",
     "PinSelection",
     "PrecheckVerdict",
     "RadarEntry",
+    "RadarEventType",
+    "RadarMapScan",
+    "RadarPin",
+    "RadarPinState",
+    "RadarQuality",
     "RecallAssessment",
+    "RefugeeDemandAssessment",
+    "WORLD_RADAR_MODULE_ID",
+    "WORLD_RADAR_TASK_ID",
     "WithdrawReport",
     "WorldFleetService",
     "WorldFleetStatus",
     "WorldNavigator",
+    "WorldRadarModule",
+    "WorldRadarOutput",
+    "WorldRadarTask",
 ]

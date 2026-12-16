@@ -136,6 +136,9 @@ def _recording_rois() -> dict[str, tuple[int, int, int, int]]:
             # Issue #104：世界大地图零弹窗读数（顶栏粗汽油 / 左下「我的舰队」条）
             "world_gasoline": world_layout.WORLD_GASOLINE_ROI,
             "world_fleet_bar": world_layout.WORLD_FLEET_BAR_ROI,
+            # Issue #105：全屏海图情报等级进度条与展开底卡 OCR
+            "radar_level_progress": world_layout.RADAR_LEVEL_PROGRESS_ROI,
+            "radar_bottom_card": world_layout.RADAR_BOTTOM_CARD_OCR_ROI,
         }
     )
     return rois

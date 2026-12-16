@@ -129,7 +129,8 @@ async def test_schema_options_and_account_capabilities_expose_zero_hiding_metada
             # 页签顶栏聚合实现进度涵盖三种规范文案：已实现 / 部分实现 X/Y / 尚未实现
             assert real_cap["tabs"]["welfare"]["label"] == "已实现"
             assert real_cap["tabs"]["island"]["label"] == "部分实现 7/17"
-            assert real_cap["tabs"]["world"]["label"] == "尚未实现"
+            assert real_cap["tabs"]["world"]["label"] == "部分实现 1/14"
+            assert real_cap["tabs"]["activity"]["label"] == "尚未实现"
 
 
 @pytest.mark.asyncio
