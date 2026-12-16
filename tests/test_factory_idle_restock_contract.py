@@ -1784,3 +1784,112 @@ def test_factory_collect_snapshot_includes_unlocked_items_and_produce_unwatches_
     assert isinstance(snap, dict)
     assert "unlocked_items_by_building" in snap
     assert snap["unlocked_items_by_building"] == {"材料厂": frozenset({"布匹"})}
+
+
+def test_idle_restock_live_entry_resets_camera_observes_hud_under_no_deps_and_skips_excluded_recipes() -> None:
+    """真机试跑回归：enter 必须先复位镜头、--no-deps 零点击观测 7 行底料，且自盘点跳过排除厂（选种厂）详情卡点击。"""
+    from backend.engine.modules.island.factory import (
+        FACTORY_RECIPE_COL_X1S,
+        FACTORY_RECIPE_COL_X2S,
+        FACTORY_RECIPE_ROW_Y1S,
+        FACTORY_RECIPE_ROW_Y2S,
+    )
+
+    tpl_store = VisionTemplateStore()
+    hud_frame = synthesize_clean_hud_frame(tpl_store)
+    fac_green = _make_factory_panel_frame(tpl_store).copy()
+    fac_green[
+        FACTORY_RECIPE_ROW_Y1S[0] : FACTORY_RECIPE_ROW_Y2S[0],
+        FACTORY_RECIPE_COL_X1S[0] : FACTORY_RECIPE_COL_X2S[0],
+    ] = (40, 220, 40)
+
+    cfg = _default_cfg()
+    cfg["island"]["factory"]["enabled"] = True
+    cfg["island"]["factory"]["produce"] = True
+    cfg["island"]["factory"]["keepStock"] = 50
+
+    mod = IslandFactoryModule()
+    reg = ModuleRegistry([mod])
+    unit = reg.get_task_unit("island.factory:idle_restock")
+    assert unit is not None
+
+    ring = [("材料厂", 1), ("选种厂", 5)]
+    ui = {"screen": "hud", "ring_idx": 0, "camera_reset_done": False, "cloth_queued": 0}
+    harness = build_contract_offline_context(
+        frames=[("hud", hud_frame)],
+        registry=reg,
+        template_store=tpl_store,
+        desired_config=cfg,
+    )
+    orig_cap = harness.bundle.window.capture_frame
+    orig_click = harness.bundle.raw_input.click
+
+    def _cap():
+        base = orig_cap()
+        return type(base)(
+            frame_bgr=fac_green if ui["screen"] == "factory" else hud_frame,
+            timestamp_s=base.timestamp_s,
+            frame_id=f"{ui['screen']}_{ui['ring_idx']}",
+            geometry=base.geometry,
+            sidebar_expanded=False,
+        )
+
+    def _click(x: float, y: float, *, safe_radius_px=None, label: str = "") -> None:
+        orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
+        if "equip_reset_back" in label:
+            ui["camera_reset_done"] = True
+        elif "open_start_factory" in label:
+            # 只有复位镜头后点击起点工厂才进入面板，模拟真实镜头不在工厂区的场景
+            if ui["camera_reset_done"]:
+                ui["screen"] = "factory"
+                ui["ring_idx"] = 0
+        elif "factory_prev_arrow" in label:
+            ui["ring_idx"] = (ui["ring_idx"] + 1) % len(ring)
+        elif "stage4:produce:材料厂:布匹" in label:
+            ui["cloth_queued"] += 1
+        elif "close_factory_panel" in label:
+            ui["screen"] = "hud"
+
+    def _ocr(_roi: Any, _fid: str | None, roi_name: str | None, _bbox: Any) -> list[OcrLine]:
+        if ui["screen"] == "hud":
+            if roi_name == "basic_materials_bar":
+                return [
+                    OcrLine("鱼: 3220/3800", 0.99),
+                    OcrLine("塑料: 2178/3800", 0.99),
+                    OcrLine("木材: 2587/3800", 0.99),
+                    OcrLine("碎布: 3800/3800", 0.99),
+                    OcrLine("废金属: 1628/3800", 0.99),
+                    OcrLine("玻璃: 2631/3800", 0.99),
+                    OcrLine("海藻: 3308/3800", 0.99),
+                ]
+            return []
+        bldg, lv = ring[ui["ring_idx"]]
+        if roi_name == "factory_title":
+            return [OcrLine(f"{bldg} {lv}级", 0.99)]
+        if roi_name == "factory_detail":
+            return [OcrLine("布匹", 0.99), OcrLine("库存: 49/50", 0.99)]
+        if roi_name == "factory_slot1_countdown" and ui["cloth_queued"] > 0:
+            return [OcrLine("09分30秒", 0.99)]
+        return []
+
+    harness.bundle.window.capture_frame = _cap  # type: ignore[method-assign]
+    harness.bundle.raw_input.click = _click  # type: ignore[method-assign]
+    harness.bundle.ocr._resolver = _ocr
+
+    runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    rep = asyncio.run(runner.run_task_unit(unit, harness.ctx, no_deps=True))
+
+    assert rep.ok is True
+    assert rep.pipeline_report is not None
+    assert rep.pipeline_report.outcome.made_progress is True
+    click_labels = [c.label for c in harness.bundle.raw_input.clicks]
+    # 1) 必须先复位镜头再点起点工厂
+    assert "stage1:equip_camera_reset" in click_labels
+    assert click_labels.index("stage1:equip_reset_back") < click_labels.index(
+        "task_idle_restock:open_start_factory"
+    )
+    # 2) --no-deps 零注入库存也能自动观测 7 行底料并成功给材料厂排产布匹
+    assert ui["cloth_queued"] == 1
+    # 3) 自盘点经过选种厂时绝不逐格点击种子详情卡
+    assert not any("inspect_recipe:选种厂:" in lb for lb in click_labels)
+
