@@ -18,6 +18,13 @@ from backend.engine.recipe_dag import (
 
 
 @dataclass
+class FactoryPermanentCalibration:
+    """永久秒产表（层 1）：按 `account_id` 永久落盘，跨日 `00:00` 与人工退让均不清零。"""
+
+    permanent_instant_items: set[str] = field(default_factory=set)
+
+
+@dataclass
 class FactoryDailyCalibration:
     day_key: str
     fixed_reduction_secs: float = 0.0
@@ -26,6 +33,8 @@ class FactoryDailyCalibration:
     base_durations_s: dict[str, float] = field(default_factory=dict)
     observed_effective_durations_s: dict[str, float] = field(default_factory=dict)
     unlocked_items_by_building: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    # 当日非秒产表（DAILY 作用域）：仅跨日 00:00 清空，人工退让完整保留
+    daily_non_instant_items: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -53,6 +62,7 @@ class AccountFactoryProgressState:
     daily: FactoryDailyCalibration
     dynamic: FactoryDynamicProgress
     schema_version: int = 1
+    permanent: FactoryPermanentCalibration = field(default_factory=FactoryPermanentCalibration)
 
 
 @dataclass(frozen=True)
@@ -119,14 +129,171 @@ def compute_effective_item_duration_s(
     )
 
 
-def is_item_instant_under_daily(
+def _base_duration_of(
     item: str,
     daily: FactoryDailyCalibration,
+    recipes: Mapping[str, RecipeNode] | None,
+) -> float | None:
+    """解析单品的原始耗时（优先配方 `duration_seconds`，否则当日实测基线）。"""
+    catalog = recipes if recipes is not None else DEFAULT_RECIPE_CATALOG
+    node = catalog.get(item)
+    if node is not None and node.duration_seconds is not None:
+        return float(node.duration_seconds)
+    value = daily.base_durations_s.get(item)
+    return float(value) if value is not None else None
+
+
+def _same_building_crafted_items(
+    item: str,
+    recipes: Mapping[str, RecipeNode] | None,
+) -> tuple[str, ...]:
+    """返回与 `item` 同属一座生产建筑的其余 crafted 物品（稳定排序）。"""
+    catalog = recipes if recipes is not None else DEFAULT_RECIPE_CATALOG
+    node = catalog.get(item)
+    if node is None or node.category != "crafted" or not node.building_official:
+        return ()
+    building = node.building_official
+    return tuple(
+        sorted(
+            other
+            for other, other_node in catalog.items()
+            if other != item
+            and other_node.category == "crafted"
+            and other_node.building_official == building
+        )
+    )
+
+
+def mark_item_permanent_instant(
+    state: AccountFactoryProgressState,
+    item: str,
     *,
+    recipes: Mapping[str, RecipeNode] | None = None,
+) -> tuple[str, ...]:
+    """将 `item` 收录为永久秒产，并按同厂原始耗时单调传播自动收录更短耗时品。
+
+    写入 `observed_effective_durations_s[item] = 0.0` 并从当日非秒产表移除；
+    同厂内所有「原始耗时 ≤ base(item)」且双方原始耗时均已知的物品一并晋升。
+    """
+    before = set(state.permanent.permanent_instant_items)
+    state.permanent.permanent_instant_items.add(item)
+    state.daily.daily_non_instant_items.discard(item)
+    state.daily.observed_effective_durations_s[item] = 0.0
+
+    base_item = _base_duration_of(item, state.daily, recipes)
+    if base_item is not None:
+        for other in _same_building_crafted_items(item, recipes):
+            base_other = _base_duration_of(other, state.daily, recipes)
+            if base_other is None or base_other > base_item:
+                continue
+            state.permanent.permanent_instant_items.add(other)
+            state.daily.daily_non_instant_items.discard(other)
+            state.daily.observed_effective_durations_s[other] = 0.0
+
+    return tuple(sorted(state.permanent.permanent_instant_items - before))
+
+
+def demote_permanent_instant_item(
+    state: AccountFactoryProgressState,
+    item: str,
+    *,
+    observed_duration_s: float | None = None,
+    recipes: Mapping[str, RecipeNode] | None = None,
+) -> None:
+    """防呆降级：仅单点把误判秒产从永久秒产表移回当日非秒产表，绝不误伤其他品。"""
+    _ = recipes  # 单点降级不做同厂传播，保留签名以对齐调用方
+    state.permanent.permanent_instant_items.discard(item)
+    state.daily.daily_non_instant_items.add(item)
+    if observed_duration_s is not None and observed_duration_s > 0:
+        state.daily.observed_effective_durations_s[item] = float(observed_duration_s)
+    else:
+        state.daily.observed_effective_durations_s.pop(item, None)
+
+
+def mark_item_daily_non_instant(
+    state: AccountFactoryProgressState,
+    item: str,
+    *,
+    observed_duration_s: float | None = None,
+    recipes: Mapping[str, RecipeNode] | None = None,
+) -> tuple[str, ...]:
+    """将 `item` 标记为当日非秒产，并按同厂原始耗时单调传播自动收录更长耗时品。
+
+    同厂内所有「原始耗时 ≥ base(item)」且不在永久秒产表中的物品一并标记，
+    从根上避免对已知长耗时品重复做 2.5s 探测。
+    """
+    before = set(state.daily.daily_non_instant_items)
+    state.daily.daily_non_instant_items.add(item)
+    if observed_duration_s is not None and observed_duration_s > 0:
+        state.daily.observed_effective_durations_s[item] = float(observed_duration_s)
+
+    base_item = _base_duration_of(item, state.daily, recipes)
+    if base_item is not None:
+        for other in _same_building_crafted_items(item, recipes):
+            if other in state.permanent.permanent_instant_items:
+                continue
+            base_other = _base_duration_of(other, state.daily, recipes)
+            if base_other is None or base_other < base_item:
+                continue
+            state.daily.daily_non_instant_items.add(other)
+
+    return tuple(sorted(state.daily.daily_non_instant_items - before))
+
+
+def needs_instant_probe(state: AccountFactoryProgressState, item: str) -> bool:
+    """当且仅当该品既非已知永久秒产、也非当日已知非秒产时才需要 2.5s 探测。"""
+    return (
+        item not in state.permanent.permanent_instant_items
+        and item not in state.daily.daily_non_instant_items
+    )
+
+
+def _same_building_monotonic_instant(
+    item: str,
+    daily: FactoryDailyCalibration,
+    permanent_instant_items: set[str],
+    recipes: Mapping[str, RecipeNode] | None,
+) -> bool | None:
+    """同厂原始耗时单调推导：更短永久秒产 ⇒ 秒产；更长当日非秒产 ⇒ 非秒产。"""
+    base_item = _base_duration_of(item, daily, recipes)
+    if base_item is None:
+        return None
+    for other in _same_building_crafted_items(item, recipes):
+        base_other = _base_duration_of(other, daily, recipes)
+        if base_other is None:
+            continue
+        if other in permanent_instant_items and base_other <= base_item:
+            return True
+        if other in daily.daily_non_instant_items and base_other >= base_item:
+            return False
+    return None
+
+
+def is_item_instant_under_daily(
+    item: str,
+    daily_or_state: FactoryDailyCalibration | AccountFactoryProgressState,
+    *,
+    permanent_instant_items=None,
     observed_instant_items=None,
     recipes=None,
     threshold_s: float = DEFAULT_INSTANT_CRAFT_THRESHOLD_SECONDS,
 ) -> bool:
+    if isinstance(daily_or_state, AccountFactoryProgressState):
+        state = daily_or_state
+        daily = state.daily
+        permanent = set(state.permanent.permanent_instant_items)
+    else:
+        daily = daily_or_state
+        permanent = set(permanent_instant_items or ())
+    if item in permanent:
+        return True
+    if item in daily.daily_non_instant_items:
+        return False
+    monotonic = _same_building_monotonic_instant(item, daily, permanent, recipes)
+    if monotonic is True:
+        return True
+    if monotonic is False:
+        return False
     if observed_instant_items and item in observed_instant_items:
         return True
     duration = compute_effective_item_duration_s(item, daily, recipes=recipes)
@@ -140,6 +307,7 @@ def project_building_progress(
     now_ms: int,
     recipes=None,
     observed_instant_items=None,
+    permanent_instant_items=None,
 ) -> BuildingProgressProjection:
     slots = bldg_state.queue_slots
     elapsed = max(0.0, (now_ms - bldg_state.recorded_at_ms) / 1000)
@@ -176,6 +344,7 @@ def project_building_progress(
             and is_item_instant_under_daily(
                 slots[0],
                 daily,
+                permanent_instant_items=permanent_instant_items,
                 observed_instant_items=observed_instant_items,
                 recipes=recipes,
             )
@@ -193,6 +362,7 @@ def project_all_factories(
     observed_instant_items=None,
 ) -> dict[str, BuildingProgressProjection]:
     """为全部已记录建筑推导进度投影（对标 Issue #134 契约 `project_all_factories`）。"""
+    permanent = set(getattr(getattr(state, "permanent", None), "permanent_instant_items", ()))
     return {
         building: project_building_progress(
             bldg,
@@ -200,6 +370,7 @@ def project_all_factories(
             now_ms=now_ms,
             recipes=recipes,
             observed_instant_items=observed_instant_items,
+            permanent_instant_items=permanent,
         )
         for building, bldg in state.dynamic.buildings.items()
     }
@@ -223,6 +394,7 @@ def should_skip_factory_visit(
     inventory = dict(state.dynamic.stock)
     inventory.update(available_inventory or {})
     reserved = set(reserved_free_slot_buildings or ())
+    permanent = set(state.permanent.permanent_instant_items)
     projections = {}
     needed = []
     wakeups = []
@@ -237,6 +409,7 @@ def should_skip_factory_visit(
             now_ms=now_ms,
             recipes=recipes,
             observed_instant_items=observed_instant_items,
+            permanent_instant_items=permanent,
         )
         projections[building] = p
         if p.next_completion_ms is not None:
@@ -410,10 +583,12 @@ def update_daily_calibration(
 
 
 def invalidate_on_human_yield(state, *, reason="human_yield"):
+    """人工退让：完整保留 `state.permanent` 与 `state.daily`，仅清空 `state.dynamic`。"""
     state.dynamic = FactoryDynamicProgress(dirty_reason=reason)
 
 
 def rollover_if_new_day(state, current_day_key):
+    """跨日：完整保留 `state.permanent`（永久秒产表），清空 `state.daily` 与 `state.dynamic`。"""
     if state.daily.day_key != current_day_key:
         state.daily = FactoryDailyCalibration(current_day_key)
         state.dynamic = FactoryDynamicProgress()
@@ -433,10 +608,21 @@ class FactoryProgressStore:
                 account_id
             ):
                 raise ValueError("incompatible state")
-            d = FactoryDailyCalibration(**raw["daily"])
+            raw_daily = dict(raw["daily"])
+            daily_non_instant = raw_daily.pop("daily_non_instant_items", None) or []
+            d = FactoryDailyCalibration(**raw_daily)
+            d.daily_non_instant_items = {
+                str(x).strip() for x in daily_non_instant if str(x).strip()
+            }
             d.unlocked_items_by_building = {
                 k: tuple(v) for k, v in d.unlocked_items_by_building.items()
             }
+            # 向后兼容：旧 JSON 缺少 `permanent` 字段时按空永久秒产表恢复
+            raw_permanent = raw.get("permanent") or {}
+            permanent_instant = raw_permanent.get("permanent_instant_items") or []
+            permanent = FactoryPermanentCalibration(
+                {str(x).strip() for x in permanent_instant if str(x).strip()}
+            )
             dyn = raw["dynamic"]
             dyn["buildings"] = {
                 k: BuildingQueueState(
@@ -450,7 +636,11 @@ class FactoryProgressStore:
                 for k, v in dyn["buildings"].items()
             }
             state = AccountFactoryProgressState(
-                int(account_id), d, FactoryDynamicProgress(**dyn)
+                int(account_id),
+                d,
+                FactoryDynamicProgress(**dyn),
+                schema_version=int(raw["schema_version"]),
+                permanent=permanent,
             )
         except Exception:
             return AccountFactoryProgressState(
@@ -464,7 +654,15 @@ class FactoryProgressStore:
     def save(self, state):
         self.state_dir.mkdir(parents=True, exist_ok=True)
         path = self._path(state.account_id)
-        payload = json.dumps(asdict(state), ensure_ascii=False, indent=2)
+        payload = asdict(state)
+        # set[str] 落盘排序为 list[str]，避免 JSON 不可序列化且保证确定性
+        payload["daily"]["daily_non_instant_items"] = sorted(
+            payload["daily"].get("daily_non_instant_items") or ()
+        )
+        payload["permanent"]["permanent_instant_items"] = sorted(
+            payload["permanent"].get("permanent_instant_items") or ()
+        )
+        payload = json.dumps(payload, ensure_ascii=False, indent=2)
         fd, tmp = tempfile.mkstemp(dir=self.state_dir, prefix=path.name, suffix=".tmp")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:

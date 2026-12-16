@@ -16,10 +16,18 @@ from typing import Any
 
 from backend.engine.core.registry import ModuleRegistry
 from backend.engine.core.runner import StandaloneTaskRunner
+from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS
+from backend.engine.factory_progress_ledger import (
+    AccountFactoryProgressState,
+    FactoryDailyCalibration,
+    FactoryDynamicProgress,
+)
 from backend.engine.modules.island.factory import (
     FACT_BASIC_FIXED_REDUCTION,
     FACT_FACTORY_SNAPSHOT,
     IslandFactoryModule,
+    _classify_slot1_probe_result,
+    _record_first_pass_building_scan_fac,
     _try_click_produce_once_fac,
     ordered_recipes_for_building,
 )
@@ -151,6 +159,8 @@ def test_instant_animation_probe_recognizes_flash_countdown_as_instant_and_recor
     assert obs_flag is True
     assert ev is not None and ev.kind == "factory_instant_crafted"
     assert ctx.factory_progress_state.daily.observed_effective_durations_s["淡水"] == 0.0
+    # 命中秒产即永久收录（三层生命周期层 1）
+    assert "淡水" in ctx.factory_progress_state.permanent.permanent_instant_items
 
 
 def test_instant_animation_probe_still_long_records_effective_duration() -> None:
@@ -177,6 +187,106 @@ def test_instant_animation_probe_still_long_records_effective_duration() -> None
     assert outcome == "queued_long"
     assert obs_flag is False
     assert ctx.factory_progress_state.daily.observed_effective_durations_s["淡水"] == 88.0
+    # 长倒计时收录为当日非秒产（三层生命周期层 2），避免重复 2.5s 探测
+    assert "淡水" in ctx.factory_progress_state.daily.daily_non_instant_items
+    assert "淡水" not in ctx.factory_progress_state.permanent.permanent_instant_items
+
+
+def test_instant_animation_probe_skips_when_pre_queue_not_empty() -> None:
+    """点生产前队列已占第 1 槽（pre_queue_count > 0）时严禁 2.5s 动画复核，直接按 queued_long 返回防串槽。"""
+    harness, _state, _frames = _build_probe_harness(probe_short=True)
+    ctx = harness.ctx
+    node = _node("淡水")
+    working_stock = {"木材": 1000, "塑料": 1000, "淡水": 0}
+    orig_ocr = harness.bundle.ocr._resolver
+
+    def _ocr_with_pre_queue(roi: Any, fid: str | None, roi_name: str | None, _bbox: Any):
+        if roi_name == "factory_queue":
+            return [OcrLine("海藻泥 x1", 0.99)]  # 队列原已有其他物品占第 1 槽
+        return orig_ocr(roi, fid, roi_name, _bbox)
+
+    harness.bundle.ocr._resolver = _ocr_with_pre_queue
+
+    outcome, obs_flag, ev = _try_click_produce_once_fac(
+        ctx,
+        official_name="海水提取厂",
+        node=node,
+        slot_fallback_idx=0,
+        is_instant_mode=False,
+        ordered_recipes=ordered_recipes_for_building(ctx.recipes, "海水提取厂"),
+        scroll_state={"row3": False},
+        live_calibrated_items=set(),
+        working_stock=working_stock,
+        mandatory_gap_ref=None,
+        working_stock_is_raw=True,
+    )
+
+    assert outcome == "queued_long"
+    assert obs_flag is False
+    # 绝不把第 1 槽长倒计时归因给新点淡水：不写入秒产、不永久收录
+    assert ctx.factory_progress_state.daily.observed_effective_durations_s.get("淡水") != 0.0
+    assert "淡水" not in ctx.factory_progress_state.permanent.permanent_instant_items
+
+
+def test_classify_slot1_probe_result_boundaries() -> None:
+    """队列非空第 1 槽 2.5s 探测纯判类：cd0 <= 10s 跳过，否则按消失/可领取/倒计时判秒产或长耗时。"""
+    # cd0 <= 10s 一律跳过不误判
+    assert _classify_slot1_probe_result(cd0=10.0, slot1_gone=True, claimable=True, cd1=2.0) == "skip"
+    assert _classify_slot1_probe_result(cd0=8.0, slot1_gone=False, claimable=False, cd1=30.0) == "skip"
+    # cd0 > 10s：第 1 槽消失且可领取 -> 秒产
+    assert _classify_slot1_probe_result(cd0=90.0, slot1_gone=True, claimable=True, cd1=None) == "instant"
+    # cd0 > 10s：第 1 槽消失且 cd1 <= 5s -> 秒产
+    assert _classify_slot1_probe_result(cd0=90.0, slot1_gone=True, claimable=False, cd1=4.0) == "instant"
+    # cd0 > 10s：仍在第 1 槽且 cd1 > 5s -> 长耗时
+    assert _classify_slot1_probe_result(cd0=90.0, slot1_gone=False, claimable=False, cd1=88.0) == "non_instant"
+    # 模糊态（未消失但无倒计时）-> 跳过保守不判
+    assert _classify_slot1_probe_result(cd0=90.0, slot1_gone=False, claimable=False, cd1=None) == "skip"
+
+
+def test_record_first_pass_scan_syncs_hud_seven_basic_materials_to_stock() -> None:
+    """首遍建账把 HUD 7 行基础原料（含第 7 行「海藻」）一并同步落盘到 state.dynamic.stock。"""
+    hud_materials = {
+        "鱼": 12,
+        "木材": 30,
+        "塑料": 7,
+        "碎布": 9,
+        "废金属": 11,
+        "玻璃": 4,
+        "海藻": 13,
+    }
+
+    class _FactStore:
+        def get_value(self, key: str) -> Any:
+            return hud_materials if key == FACT_HUD_BASIC_MATERIALS else None
+
+    class _Ctx:
+        recipes = DEFAULT_RECIPE_CATALOG
+        fact_store = _FactStore()
+
+        def now_ms(self) -> int:
+            return 1000
+
+    state = AccountFactoryProgressState(
+        1,
+        FactoryDailyCalibration("day"),
+        FactoryDynamicProgress(),
+    )
+    _record_first_pass_building_scan_fac(
+        _Ctx(),  # type: ignore[arg-type]
+        state,
+        official_name="海水提取厂",
+        level=1,
+        bldg_stock={"淡水": 5},
+        bldg_in_progress={},
+        slot_items=(),
+        slot1_remaining_s=None,
+        bldg_unlocked={"淡水"},
+        working_inventory={},
+    )
+    for mat_name, qty in hud_materials.items():
+        assert state.dynamic.stock[mat_name] == qty
+    assert state.dynamic.stock["淡水"] == 5
+    assert state.daily.unlocked_items_by_building["海水提取厂"] == ("淡水",)
 
 
 def _build_idle_restock_instant_harness(

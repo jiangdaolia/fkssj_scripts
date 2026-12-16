@@ -229,14 +229,84 @@ def compute_crafted_depths(
     return memo
 
 
+def _transitive_depends_on(
+    item: str,
+    target: str,
+    recipes: Mapping[str, RecipeNode],
+    memo: dict[tuple[str, str], bool],
+) -> bool:
+    """判断 crafted 制作材料 `item` 是否直接或间接依赖 `target`。"""
+    key = (item, target)
+    if key in memo:
+        return memo[key]
+    node = recipes.get(item)
+    if node is None:
+        memo[key] = False
+        return False
+    result = False
+    for ing_name, _ in node.ingredients:
+        if ing_name == target or _transitive_depends_on(ing_name, target, recipes, memo):
+            result = True
+            break
+    memo[key] = result
+    return result
+
+
+def find_active_instant_downstream_consumers(
+    instant_item: str,
+    *,
+    demands: Mapping[str, ItemCascadeDemand],
+    recipes: Mapping[str, RecipeNode],
+    free_queue_slots_by_building: Mapping[str, int],
+    pending_gap_buildings: Collection[str] = (),
+    free_inventory: Mapping[str, int] | None = None,
+) -> tuple[str, ...]:
+    """返回此刻仍可立即消耗 `instant_item` 的下游目标品（直接或间接依赖、未满目标、有空槽、未被其他原料阻塞）。"""
+    pending_set = _normalize_building_set(pending_gap_buildings)
+    memo: dict[tuple[str, str], bool] = {}
+    consumers: list[str] = []
+    for item, demand in demands.items():
+        if item == instant_item or demand.total_need <= 0:
+            continue
+        node = recipes.get(item)
+        if node is None or node.category != "crafted":
+            continue
+        if not _transitive_depends_on(item, instant_item, recipes, memo):
+            continue
+        building = normalize_factory_to_official(node.building_official)
+        raw_free = max(
+            0, int(free_queue_slots_by_building.get(building, DEFAULT_QUEUE_SLOTS_PER_BUILDING))
+        )
+        effective_free = max(0, raw_free - (1 if building in pending_set else 0))
+        if effective_free <= 0:
+            continue
+        if free_inventory is not None:
+            blocked = False
+            for ing_name, per_unit in node.ingredients:
+                if per_unit <= 0 or ing_name == instant_item:
+                    continue
+                if int(free_inventory.get(ing_name, 0)) < int(per_unit):
+                    blocked = True
+                    break
+            if blocked:
+                continue
+        consumers.append(item)
+    return tuple(sorted(consumers, key=lambda it: (demands[it].depth, it)))
+
+
 def resolve_idle_restock_targets(
     projection: SchedulingProjection,
     recipes: Mapping[str, RecipeNode] = DEFAULT_RECIPE_CATALOG,
     *,
     building_levels: Mapping[str, int] | None = None,
     unlocked_items_by_building: Mapping[str, Collection[str]] | None = None,
+    strict_buildings_only: bool = False,
 ) -> dict[str, int]:
-    """解析当前投影下参与闲时补库的常规制作材料及其目标库存水位。"""
+    """解析当前投影下参与闲时补库的常规制作材料及其目标库存水位。
+
+    `strict_buildings_only=True` 时，仅纳入在 `unlocked_items_by_building` 中出现过的建筑，
+    未在岛上巡检到的建筑（如未建造的「饰品厂」）绝不纳入目标；默认 `False` 保持旧行为。
+    """
     factory = projection.factory
     if not factory.enabled or not factory.produce_enabled:
         return {}
@@ -252,6 +322,8 @@ def resolve_idle_restock_targets(
             continue
         building = normalize_factory_to_official(node.building_official)
         if not building or building in EXCLUDED_IDLE_RESTOCK_BUILDINGS:
+            continue
+        if strict_buildings_only and building not in norm_unlocked:
             continue
 
         policy = factory.get_building(building)
@@ -619,6 +691,23 @@ def plan_idle_restock_round(
         and projection.factory.fresh_water.effective_stock > 0
     )
 
+    # 秒产瓶颈料活跃下游保护：若 X 仍存在可立即消耗它的下游消费者，则暂缓在 X 所在建筑排非秒产，
+    # 保持该厂可随时回补 X；待下游全部满槽生产中/满目标后自动放行该厂排本厂其他长耗时缺口。
+    deferred_buildings: dict[str, str] = {}
+    for item_name, demand in demands.items():
+        if item_name not in instant_set or demand.downstream_need <= 0:
+            continue
+        consumers = find_active_instant_downstream_consumers(
+            item_name,
+            demands=demands,
+            recipes=recipes,
+            free_queue_slots_by_building=norm_slots,
+            pending_gap_buildings=pending_gap_bldg_set,
+            free_inventory=free_inv,
+        )
+        if consumers:
+            deferred_buildings[demand.building] = item_name
+
     def _action_sort_key(
         item_name: str,
     ) -> tuple[int, int, int, int, int, int, int, int, str]:
@@ -657,6 +746,16 @@ def plan_idle_restock_round(
         node = recipes[item_name]
         building = demand.building
         is_instant = item_name in instant_set
+
+        # 秒产瓶颈料活跃下游保护：非秒产长耗时项在同厂存在活跃待消耗秒产下游时暂缓，
+        # 避免长耗时项占满该厂 6 槽导致秒产回补被饿死。
+        if not is_instant:
+            defer_reason = deferred_buildings.get(building)
+            if defer_reason is not None:
+                skipped_reasons[item_name] = (
+                    f"deferred_for_active_instant_downstream:{defer_reason}"
+                )
+                continue
 
         # 动态读取当前物理库存与在产（支持同圈内低层秒产后库存实时变化）
         current_owned = phys_inv.get(item_name, 0)
@@ -897,6 +996,7 @@ __all__ = [
     "SimulationStopReason",
     "compute_cascade_demands",
     "compute_crafted_depths",
+    "find_active_instant_downstream_consumers",
     "plan_idle_restock_round",
     "resolve_idle_restock_targets",
     "simulate_idle_restock_plan",
