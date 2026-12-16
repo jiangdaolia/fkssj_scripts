@@ -40,9 +40,13 @@ from backend.engine.core import (
     TaskDescriptor,
     TaskScheduler,
     TaskStepRecord,
+    FileWindowLockProbe,
+    WindowLockHandle,
+    WindowLockProbe,
     apply_paused_target_mutation,
     build_default_module_registry,
     build_static_scheduler_snapshot,
+    default_window_lock_path,
     detect_changed_task_targets,
     resolve_clear_degradation_target,
     resolve_effective_task_registry,
@@ -201,6 +205,7 @@ class RealExecutionEngine:
         native_stock_cap: int = DEFAULT_NATIVE_STOCK_CAP,
         default_guild_daily_limit: int = DEFAULT_GUILD_ORDER_DAILY_LIMIT,
         default_guild_slot_quantity_limit: int = DEFAULT_GUILD_ORDER_SLOT_QUANTITY_LIMIT,
+        window_lock_probe: WindowLockProbe | None = None,
     ) -> None:
         self._sink = sink
         self._engine_type = str(engine_type or "wechat_vision")
@@ -243,6 +248,15 @@ class RealExecutionEngine:
 
         self._aux_tasks: set[asyncio.Task[None]] = set()
         self._window_lock = asyncio.Lock()
+        self._window_lock_probe: WindowLockProbe = (
+            window_lock_probe
+            if window_lock_probe is not None
+            else FileWindowLockProbe(
+                lock_path=default_window_lock_path(self._sink.store.db_path),
+                check_sqlite=False,
+            )
+        )
+        self._active_window_lock_handle: WindowLockHandle | None = None
         self._event_loop: asyncio.AbstractEventLoop | None = None
         self._epoch_seq: int = 0
         self._redeem_refresh_count: int = 0
@@ -537,7 +551,34 @@ class RealExecutionEngine:
             session=session,
         )
 
+    def _release_window_mutex(self) -> None:
+        handle = self._active_window_lock_handle
+        self._active_window_lock_handle = None
+        if handle is not None:
+            handle.release()
+
+    def _acquire_window_mutex(self, account_id: int, *, account_name: str = "") -> None:
+        owner = f"real_engine:account:{account_id}"
+        if (
+            self._active_window_lock_handle is not None
+            and not self._active_window_lock_handle.released
+            and self._active_window_lock_handle.owner == owner
+        ):
+            return
+        self._release_window_mutex()
+        self._active_window_lock_handle = self._window_lock_probe.acquire(
+            owner=owner,
+            metadata={
+                "accountId": int(account_id),
+                "accountNickname": str(account_name or ""),
+                "engineType": self._engine_type,
+                "runStatus": "running",
+            },
+            ignore_account_id=int(account_id),
+        )
+
     def _release_platform_resources(self, *, hide_overlay: bool = True) -> None:
+        self._release_window_mutex()
         ports = self._platform_ports
         if ports is None:
             return
@@ -1305,6 +1346,10 @@ class RealExecutionEngine:
                 prev_same.duty_task.cancel()
                 await asyncio.gather(prev_same.duty_task, return_exceptions=True)
 
+            acc_row_pre = self._sink.store.get_account(account_id)
+            account_name_pre = str((acc_row_pre or {}).get("nickname") or "")
+            self._acquire_window_mutex(account_id, account_name=account_name_pre)
+
             now_ms = self._now_ms()
             cfg_copy = copy.deepcopy(desired_config)
             epoch = self._next_epoch(account_id, now_ms)
@@ -1319,6 +1364,7 @@ class RealExecutionEngine:
                 try:
                     self.resolve_platform_ports()
                 except (MacOSPermissionError, MacOSPlatformError) as exc:
+                    self._release_window_mutex()
                     is_perm = isinstance(exc, MacOSPermissionError)
                     await self._sink.trip_circuit_breaker(
                         account_id,
@@ -1578,6 +1624,8 @@ class RealExecutionEngine:
                 await asyncio.gather(*pending_aux, return_exceptions=True)
 
             now_ms = self._now_ms()
+            if not self._sessions:
+                self._release_window_mutex()
             if session is not None and not self._sessions:
                 self._release_platform_resources(hide_overlay=True)
             await self._sink.clear_scheduling_projection(account_id)
