@@ -547,6 +547,7 @@ def compute_topological_net_gaps(
     source_to_demand_source: Mapping[str, str] | None = None,
     reservation_sources_override: Collection[str] | None = None,
     opportunistic_free_only_sources: Collection[str] = (),
+    universal_request_sources: Collection[str] = (),
 ) -> TopologicalGapPlan:
     """按裁剪后的有效需求优先级执行高优库存预留、自由库存分账，并在按需排产/种植开启时沿四层配方 DAG 计算净需求缺口并向子节点传播最高来源顺位。"""
     recipe_map = recipes if recipes is not None else DEFAULT_RECIPE_CATALOG
@@ -562,6 +563,7 @@ def compute_topological_net_gaps(
     dropped_lookup = dict(projection.dropped_demand_sources)
     ds_lookup = dict(source_to_demand_source or {})
     opportunistic_set = frozenset(str(s).strip() for s in opportunistic_free_only_sources if str(s).strip())
+    universal_set = frozenset(str(s).strip() for s in universal_request_sources if str(s).strip())
 
     if source_priority_order is not None:
         candidate_sources: tuple[str, ...] = tuple(
@@ -590,7 +592,9 @@ def compute_topological_net_gaps(
     for src in demands_by_source:
         logical_ds = ds_lookup.get(src, src)
         if src not in candidate_set or (
-            logical_ds not in active_ds_set and src not in opportunistic_set
+            logical_ds not in active_ds_set
+            and src not in opportunistic_set
+            and src not in universal_set
         ):
             skipped_sources[src] = dropped_lookup.get(logical_ds, "not_in_active_priority")
 
@@ -605,7 +609,11 @@ def compute_topological_net_gaps(
 
     for src in candidate_sources:
         logical_ds = ds_lookup.get(src, src)
-        if logical_ds not in active_ds_set and src not in opportunistic_set:
+        if (
+            logical_ds not in active_ds_set
+            and src not in opportunistic_set
+            and src not in universal_set
+        ):
             if src in demands_by_source:
                 skipped_sources.setdefault(
                     src, dropped_lookup.get(logical_ds, "not_in_active_priority")

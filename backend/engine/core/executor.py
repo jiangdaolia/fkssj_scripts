@@ -317,8 +317,10 @@ class TaskPipelineExecutor:
             has_shortage = False
 
         is_clean = bool(hud_check.is_clean_hud and not has_shortage)
-        if is_clean and ctx.safety is not None:
-            ctx.safety.last_clean_hud_frame = frame
+        if is_clean:
+            ctx.last_clean_hud_frame = frame
+            if ctx.safety is not None:
+                ctx.safety.last_clean_hud_frame = frame
         return is_clean, frame
 
     async def _ensure_clean_hud_with_gate(
@@ -338,8 +340,10 @@ class TaskPipelineExecutor:
             stage=stage,
             initial_frame=initial_frame,
         )
-        if result.passed and result.last_frame is not None and ctx.safety is not None:
-            ctx.safety.last_clean_hud_frame = result.last_frame
+        if result.passed and result.last_frame is not None:
+            ctx.last_clean_hud_frame = result.last_frame
+            if ctx.safety is not None:
+                ctx.safety.last_clean_hud_frame = result.last_frame
         return result
 
     async def _trip_circuit_breaker(
@@ -577,6 +581,7 @@ class TaskPipelineExecutor:
             # ----------------------------------------------------------
             t0 = task_ctx.now_ms()
             self._raise_if_hard_interrupted(task_ctx)
+            entry_clean_frame: CapturedFrame | None = None
             if self.config.enforce_hud_gates and task_ctx.ports is not None:
                 is_clean, frame = await self._capture_and_check_clean_hud(task_ctx)
                 if not is_clean:
@@ -601,6 +606,9 @@ class TaskPipelineExecutor:
                             stage=f"entry_gate:{task_id}",
                             frame=gate_res.last_frame or frame,
                         )
+                    entry_clean_frame = gate_res.last_frame or frame
+                else:
+                    entry_clean_frame = frame
             self._record_timing(
                 timings,
                 stage="entry_gate",
@@ -609,6 +617,23 @@ class TaskPipelineExecutor:
                 status="ok" if (self.config.enforce_hud_gates and task_ctx.ports is not None) else "skipped",
                 detail="clean_hud_verified" if (self.config.enforce_hud_gates and task_ctx.ports is not None) else "no_ports",
             )
+
+            # 复用 entry_gate 干净主界面帧按需自动补齐内置前置事实（零点击、零多余截帧）
+            if task_ctx.fact_store is not None and desc.requires_facts and not is_legacy:
+                ensure_fn = getattr(task_ctx.fact_store, "ensure_fact", None)
+                get_prov_fn = getattr(task_ctx.fact_store, "get_provider_for_fact", None)
+                is_fresh_fn = getattr(task_ctx.fact_store, "is_fresh", None)
+                if callable(ensure_fn) and callable(get_prov_fn) and callable(is_fresh_fn):
+                    for req in desc.requires_facts:
+                        if (
+                            not is_fresh_fn(req.fact_key, now_ms=task_ctx.now_ms(), day_key=task_ctx.day_key)
+                            and get_prov_fn(req.fact_key) is not None
+                        ):
+                            await ensure_fn(
+                                req.fact_key,
+                                task_ctx,
+                                hud_frame=entry_clean_frame,
+                            )
 
             # ----------------------------------------------------------
             # 兼容桥分支：未迁移旧模块（LegacyModuleTaskAdapter）
