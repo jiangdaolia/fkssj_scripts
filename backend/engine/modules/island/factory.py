@@ -580,15 +580,30 @@ def _ensure_stage1_camera_reset_fac(ctx: TaskExecutionContext | CycleContext) ->
         EQUIP_SHORTCUT_PT[0],
         EQUIP_SHORTCUT_PT[1],
         label="stage1:equip_camera_reset",
-        settle_s=max(0.85, base_settle) if is_live_settle else base_settle,
+        settle_s=max(1.2, base_settle) if is_live_settle else base_settle,
     )
     _safe_click_fac(
         ctx,
         RED_BACK_PT[0],
         RED_BACK_PT[1],
         label="stage1:equip_reset_back",
-        settle_s=max(0.40, base_settle) if is_live_settle else base_settle,
+        settle_s=max(0.5, base_settle) if is_live_settle else base_settle,
     )
+    ports = getattr(ctx, "ports", None)
+    if (
+        is_live_settle
+        and ports is not None
+        and not hasattr(ports.window, "_frames")
+    ):
+        check_frame = capture_frame(ctx)  # type: ignore[arg-type]
+        if not _is_frame_clean_hud_fac(ctx, check_frame):
+            _safe_click_fac(
+                ctx,
+                RED_BACK_PT[0],
+                RED_BACK_PT[1],
+                label="stage1:equip_reset_back_retry",
+                settle_s=max(0.5, base_settle),
+            )
     ctx.set_module_output(_STAGE1_CAMERA_RESET_KEY, True)
 
 

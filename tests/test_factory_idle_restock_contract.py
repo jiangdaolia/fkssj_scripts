@@ -2053,3 +2053,123 @@ def test_idle_restock_self_scan_reads_crop_ingredients_and_queues_crop_kitchen_u
     assert harness.ledger.stock["小麦"] == 120 - 3 - 10
 
 
+def test_stage1_camera_reset_live_window_retries_back_when_equip_panel_lingers() -> None:
+    """真机窗口（非 scripted _frames）镜头归位：等足 1.2s，若首次点返回后未回到干净 HUD 则补点一次返回；已干净则零补点。"""
+    from dataclasses import replace
+
+    from backend.engine.modules.island.factory import _ensure_stage1_camera_reset_fac
+
+    tpl_store = VisionTemplateStore()
+    hud_frame = synthesize_clean_hud_frame(tpl_store)
+    lingering_equip_frame = _make_factory_panel_frame(tpl_store)
+
+    class _LiveLikeWindow:
+        """不带 _frames 属性的模拟真机窗口会话。"""
+
+        def __init__(self, inner: Any, frames_to_return: list[Any]) -> None:
+            self._inner = inner
+            self._queue = list(frames_to_return)
+            self.capture_count = 0
+
+        def capture_frame(self) -> Any:
+            self.capture_count += 1
+            base = self._inner.capture_frame()
+            bgr = self._queue.pop(0) if self._queue else hud_frame
+            return type(base)(
+                frame_bgr=bgr,
+                timestamp_s=base.timestamp_s,
+                frame_id=f"live_{self.capture_count}",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+
+        def __getattr__(self, name: str) -> Any:
+            if name == "_frames":
+                raise AttributeError(name)
+            return getattr(self._inner, name)
+
+    # 场景 A：首次点 RED_BACK_PT 后装备厂界面仍在动画中（非干净 HUD）-> 触发一次 stage1:equip_reset_back_retry
+    reg = ModuleRegistry([IslandFactoryModule()])
+    harness = build_contract_offline_context(
+        frames=[("hud", hud_frame)],
+        registry=reg,
+        template_store=tpl_store,
+        desired_config=_default_cfg(),
+    )
+    t_before = harness.bundle.clock.monotonic()
+    live_win = _LiveLikeWindow(harness.bundle.window, [lingering_equip_frame])
+    harness.ctx.ports = replace(harness.ctx.ports, window=live_win)
+    harness.ctx.post_click_settle_s = 0.20
+
+    _ensure_stage1_camera_reset_fac(harness.ctx)
+
+    labels = [c.label for c in harness.bundle.raw_input.clicks]
+    assert labels == [
+        "stage1:equip_camera_reset",
+        "stage1:equip_reset_back",
+        "stage1:equip_reset_back_retry",
+    ]
+    assert live_win.capture_count == 1
+    assert harness.bundle.clock.monotonic() - t_before == pytest.approx(2.2)
+
+    # 场景 B：首次点 RED_BACK_PT 后已回到干净 HUD -> 不触发二次返回
+    harness_clean = build_contract_offline_context(
+        frames=[("hud", hud_frame)],
+        registry=reg,
+        template_store=tpl_store,
+        desired_config=_default_cfg(),
+    )
+    t_clean_before = harness_clean.bundle.clock.monotonic()
+    live_win_clean = _LiveLikeWindow(harness_clean.bundle.window, [hud_frame])
+    harness_clean.ctx.ports = replace(harness_clean.ctx.ports, window=live_win_clean)
+    harness_clean.ctx.post_click_settle_s = 0.20
+
+    _ensure_stage1_camera_reset_fac(harness_clean.ctx)
+
+    clean_labels = [c.label for c in harness_clean.bundle.raw_input.clicks]
+    assert clean_labels == [
+        "stage1:equip_camera_reset",
+        "stage1:equip_reset_back",
+    ]
+    assert live_win_clean.capture_count == 1
+    assert harness_clean.bundle.clock.monotonic() - t_clean_before == pytest.approx(1.7)
+
+
+def test_stage1_camera_reset_scripted_frame_sequence_consumes_zero_extra_frames() -> None:
+    """脚本化 FrameSequenceWindowSession（含 _frames）即使 post_click_settle_s > 0 也不额外 capture_frame，防止离线帧序列错位。"""
+    from backend.engine.modules.island.factory import _ensure_stage1_camera_reset_fac
+
+    tpl_store = VisionTemplateStore()
+    hud_frame = synthesize_clean_hud_frame(tpl_store)
+    reg = ModuleRegistry([IslandFactoryModule()])
+    harness = build_contract_offline_context(
+        frames=[("hud_0", hud_frame), ("hud_1", hud_frame)],
+        registry=reg,
+        template_store=tpl_store,
+        desired_config=_default_cfg(),
+    )
+    harness.ctx.post_click_settle_s = 0.20
+
+    assert hasattr(harness.bundle.window, "_frames")
+    orig_cap = harness.bundle.window.capture_frame
+    capture_calls = 0
+
+    def _counting_cap() -> Any:
+        nonlocal capture_calls
+        capture_calls += 1
+        return orig_cap()
+
+    harness.bundle.window.capture_frame = _counting_cap  # type: ignore[method-assign]
+
+    _ensure_stage1_camera_reset_fac(harness.ctx)
+
+    assert capture_calls == 0
+    assert orig_cap().frame_id == "hud_0"
+    labels = [c.label for c in harness.bundle.raw_input.clicks]
+    assert labels == [
+        "stage1:equip_camera_reset",
+        "stage1:equip_reset_back",
+    ]
+
+
+
