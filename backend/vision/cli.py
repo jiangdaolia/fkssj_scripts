@@ -1408,6 +1408,27 @@ def run_task_command(
             window_title=window_title,
         )
 
+        # ADR-0016：按持久化隔离边界初始化工厂进度账本并绑定同引擎消耗同步回调
+        from backend.engine.factory_progress_bridge import (
+            build_factory_progress_consumer,
+            init_factory_progress_store,
+        )
+
+        factory_progress_store = init_factory_progress_store(
+            progress_state_dir=getattr(args, "progress_state_dir", None),
+            ports=active_ports,
+            db_path=source_db_path,
+            is_live_run=(
+                ports is None
+                and not getattr(args, "frame", None)
+                and not getattr(args, "dry_run", False)
+            ),
+        )
+        task_ctx.factory_progress_store = factory_progress_store
+        ledger.bind_factory_progress_consumer(
+            build_factory_progress_consumer(task_ctx)
+        )
+
         runner = StandaloneTaskRunner(registry=active_registry)
 
         try:
@@ -1638,6 +1659,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--override-dir", type=str, default=None, help="本机视觉热覆盖目录")
     p_run.add_argument("--lock-path", type=str, default=None, help="跨进程单窗口互斥锁文件路径")
     p_run.add_argument("--artifacts-dir", type=str, default=None, help="异常脱敏截图输出目录")
+    p_run.add_argument(
+        "--progress-state-dir",
+        type=str,
+        default=None,
+        help="工厂进度账本落盘目录（默认：真机且存在 db-path 时落 db 同目录 runtime_cache，离线测试仅内存）",
+    )
     p_run.add_argument("--skip-preflight", action="store_true", help="跳过纯内存资格预检强制进入门禁与目标界面")
     p_run.add_argument("--json", action="store_true", help="以 JSON 格式输出完整阶段耗时、证据裁决与动作审计诊断报告")
 

@@ -13,6 +13,6 @@
 ## Consequences
 
 - **对既有 ADR 的局部演进**：[ADR-0002](./0002-priority-inventory-reservation-and-topological-net-gap-scheduling.md)、[ADR-0012](./0012-flat-task-scheduler-resource-ledger-and-quiescent-cooldown.md) 与 [ADR-0014](./0014-autonomous-gameplay-task-contract-and-evidence-gates.md) 保留核心主体，本次显式将 `island.farm:replant` 默认档位调为 `P3`、拆分刚性外部请求缺口与空闲水位/满仓缺口，并升级选种厂为三层排产队列；[ADR-0015](./0015-autonomous-idle-factory-restock.md) 继续专注常规厂**制作材料**的独立**闲时补库**，选种厂在移出 `disabledFactories` 时改由本决策三层分配协议接管补满 `50/50`；[ADR-0010](./0010-live-calibrated-vision-perception-and-self-referenced-slot-matching.md) 扩展农田左上角红条满仓检测与实机校准后的空地精准混种/同种全扫协议。
-- **编号说明**：因 `origin/main` 已落盘 `ADR-0013`（世界安全与舰队）、`ADR-0014`（任务单元一等自治契约）与 `ADR-0015`（独立自治闲时补库），本决策顺延编号为 `ADR-0016`。
+- **编号说明**：因 `origin/main` 已落盘 `ADR-0013`（世界安全与舰队）、`ADR-0014`（任务单元一等自治契约）、`ADR-0015`（独立自治闲时补库）与 [ADR-0016](./0016-low-click-factory-progress-ledger-and-in-place-instant-loop.md)（低点击工厂进度账本与当页秒产循环），本决策顺延编号为 `ADR-0017`。
 - **资产与前端文案已同步**：已同步校准配方表中的实测种子耗时（番茄种子 `2400s` / 40 分钟），并更新配置 Schema 与编辑器定义中 `island.farm:replant` 默认档位（`P2 → P3`，`order=100`）及 `plantMode` / `seedRestock` 涉及「自动模式压制选种厂」的旧提示文案。
 - **领域词汇已同步**：[GLOSSARY.md](../../GLOSSARY.md) 已微调 **库存上限** 定义以显式涵盖 **农作物** 满仓上限，未新增实现级词汇。

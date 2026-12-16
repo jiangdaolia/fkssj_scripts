@@ -13,3 +13,8 @@
   - 对 PR 执行 `code-review` 双轴并行审查（`Standards` + `Spec`，Standards 轴同步核查 `CODING_STANDARDS.md`），将审查报告与具体文件/行级意见直接提交至 GitHub PR Review / Comments。
   - 审查发现的问题在独立修复 worktree 中通过 TDD 闭环后合入并推送到 PR 分支（随即删除修复 worktree 与分支）。
   - 待本地门禁（`scripts/verify_gates.sh`）与 GitHub Actions 零费用 CI（`.github/workflows/ci.yml`）全绿后执行 `gh pr ready`（在 Paseo 中通过 `subscribe_change_request` 监听 PR 检查与评审动态），通过后方可合入 `main`。
+- **只读探索笔记路径**：
+  - 探索 subagent 将笔记写入自身会话 scratch 目录（或 `/tmp/` 共享路径）并回传绝对路径，规避跨会话写入父目录沙盒受阻。
+- **实机脱敏夹具跨 worktree 定位**：
+  - 实机夹具常驻主仓 `.gitignore` 的 `data/runtime-artifacts/fixtures/`；独立 worktree 统一复用 `tests/helpers/world_radar_fixtures.py`（基于 `git rev-parse --git-common-dir`）只读访问，保持工作树零拷贝。
+  - CI 下合成帧与契约矩阵保持 0 skipped，本地门禁核实实机回放 0 skipped。

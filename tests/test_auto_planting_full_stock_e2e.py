@@ -1,4 +1,4 @@
-"""自动种植与全品类种子满仓全链路端到端离线回放回归套件（Ticket #129 / Spec #124 / ADR-0016）。
+"""自动种植与全品类种子满仓全链路端到端离线回放回归套件（Ticket #129 / Spec #124 / ADR-0017）。
 
 在最高层执行引擎（`RealExecutionEngine`）、扁平任务调度器（`TaskScheduler`）、
 单任务独立运行器（`StandaloneTaskRunner` + `backend.vision.cli run-task`）与

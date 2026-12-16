@@ -394,9 +394,9 @@ def _build_factory_idle_restock_scenario() -> TaskContractScenario:
     tpl_store = VisionTemplateStore()
 
     def _normal_flow() -> ContractCaseSetup:
-        # 多轮次级反复补产消耗：海水提取厂 1级(淡水, depth=0) -> 金属厂 1级(粗铁 <- 4淡水 + 40废金属, depth=1)
-        # keepStock=20 -> 粗铁总需 20*4=80 淡水 + 自身20 = 100 淡水，受 50 库存上限约束自动分 3 轮交错补满！
-        # 同时在单厂内连搓 50 件淡水 + 12 件粗铁，验证彻底废除旧 MAX_IDLE_INSTANT_PER_BUILDING=10 节流！
+        # 两阶段排产：海水提取厂 1级(淡水, depth=0) -> 金属厂 1级(粗铁 <- 4淡水 + 40废金属, depth=1)
+        # keepStock=20 -> 粗铁总需 20*4=80 淡水 + 自身20 = 100 淡水，Phase 1 秒产乒乓受 4 轮上限约束：
+        # 淡水补满 -> 粗铁消耗 -> 再补满 -> 再消耗，最终双方收敛至 20，验证彻底废除旧 MAX_IDLE_INSTANT_PER_BUILDING=10 节流！
         ring = [("海水提取厂", 1), ("金属厂", 1)]
         init_stock = {
             "木材": 10_000,
@@ -414,10 +414,11 @@ def _build_factory_idle_restock_scenario() -> TaskContractScenario:
         )
 
         def _post_check(h, _rep) -> bool:
-            # 淡水和粗铁全部通过多轮交错补满至 20，且零 ResourceRequest
+            # 两阶段排产：Phase 1 秒产乒乓受 4 轮上限约束，淡水补满 -> 粗铁消耗 -> 再补满 -> 再消耗，
+            # 最终淡水与粗铁均回到 keepStock=20 目标水位；全程零 ResourceRequest
             out = h.ctx.get_module_output("island.factory:idle_restock")
             assert isinstance(out, dict)
-            assert out["rounds_executed"] >= 2
+            assert out["rounds_executed"] == 4
             assert out["instant_restocked"]["淡水"] == 100
             assert out["instant_restocked"]["粗铁"] == 20
             assert h.ledger.stock["淡水"] == 20
@@ -1316,8 +1317,8 @@ def test_cli_run_task_idle_restock_dry_run_and_no_deps(
 
 
 def test_idle_restock_secondary_stock_cap_does_not_block_next_round_replenish() -> None:
-    """修复 1A：次级秒产料「淡水」第 1 圈触达实机 stock_cap 50 后，同圈下游「粗铁」消耗使其跌破 50，
-    下一圈「淡水」绝不被跨圈 blocked_items 永久剪枝，继续回补至目标水位。
+    """两阶段秒产乒乓：次级秒产料「淡水」实机已满 50（stock_cap）后首圈不再重复补产，
+    下游「粗铁」消耗 48 淡水后，Phase 1 回补淡水并续搓粗铁，最终双方均收敛至 keepStock=20。
     """
     tpl_store = VisionTemplateStore()
     ring = [("海水提取厂", 1), ("金属厂", 1)]
@@ -1395,18 +1396,18 @@ def test_idle_restock_secondary_stock_cap_does_not_block_next_round_replenish() 
     out = harness.ctx.get_module_output("island.factory:idle_restock")
     assert isinstance(out, dict)
     assert "淡水" not in out["blocked_items"]
+    # 两阶段乒乓：首圈粗铁消耗 48 淡水 -> 后续圈回补淡水并续搓粗铁，最终双方均回到 keepStock=20
     assert state["stock"]["粗铁"] == 20
     assert state["stock"]["淡水"] == 20
     assert harness.ledger.stock["粗铁"] == 20
     assert harness.ledger.stock["淡水"] == 20
     assert out["instant_restocked"]["粗铁"] == 20
-    # 实机初始 50 淡水，20 件粗铁消耗 80 淡水且自身目标 20 -> 净补淡水 50 件
     assert out["instant_restocked"]["淡水"] == 50
 
 
 def test_idle_restock_crafted_upstream_shortage_retries_next_round_while_raw_shortage_prunes() -> None:
-    """修复 1B：依赖可产 crafted 次级材料的单品命中 shortage 仅跳过当圈（下圈次级料补齐后继续复产）；
-    仅依赖不可产基础原料的单品命中 shortage 才进入跨圈永久 blocked_items 剪枝。
+    """两阶段秒产乒乓：依赖可产 crafted 次级材料的单品命中 shortage 仅跳过当圈（不进入永久剪枝），
+    Phase 1 乒乓会回补次级料并续搓该品；仅依赖不可产基础原料的单品才进入永久 blocked_items 剪枝。
     """
     tpl_store = VisionTemplateStore()
     ring = [("金属厂", 1), ("海水提取厂", 1), ("材料厂", 1)]
@@ -1511,7 +1512,7 @@ def test_idle_restock_crafted_upstream_shortage_retries_next_round_while_raw_sho
     assert rep.ok is True
     out = harness.ctx.get_module_output("island.factory:idle_restock")
     assert isinstance(out, dict)
-    # 粗铁依赖可产次级料「淡水」，第 1 圈命中 shortage 后不进入永久剪枝，后续圈次淡水补齐后复产满 5！
+    # 粗铁依赖可产次级料「淡水」，命中 shortage 后不进入永久剪枝；Phase 1 乒乓会回补淡水并续搓粗铁至 keepStock=5
     assert "粗铁" not in out["blocked_items"]
     assert state["stock"]["粗铁"] == 5
     assert state["stock"]["淡水"] == 5
@@ -1521,8 +1522,8 @@ def test_idle_restock_crafted_upstream_shortage_retries_next_round_while_raw_sho
 
 
 def test_idle_restock_syncs_live_detail_ocr_stock_to_working_inventory() -> None:
-    """修复 2：实机详情卡 OCR 返回的真实库存低于初始快照假设时，即时同步回 working_inventory，
-    后续圈次规划按实测真值精确补齐至目标水位。
+    """实机详情卡 OCR 返回的真实库存低于初始快照假设时即时同步回 working_inventory；
+    Phase 1 秒产乒乓按真实库存继续补至 keepStock 目标（受 4 轮上限 + 零净增量即停约束）。
     """
     tpl_store = VisionTemplateStore()
     ring = [("材料厂", 1)]
@@ -1573,11 +1574,11 @@ def test_idle_restock_syncs_live_detail_ocr_stock_to_working_inventory() -> None
     assert rep.ok is True
     out = harness.ctx.get_module_output("island.factory:idle_restock")
     assert isinstance(out, dict)
-    # 实测 10 -> 目标 20，必须精准补齐全部 10 件，而非按旧假设 15 只补 5 件！
+    # 快照假设 15 -> 详情卡实测 10 即时同步；Phase 1 乒乓两轮补齐至 keepStock=20
     assert out["instant_restocked"]["布匹"] == 10
     assert state["stock"]["布匹"] == 20
     assert harness.ledger.stock["布匹"] == 20
-    assert out["rounds_executed"] >= 2
+    assert out["rounds_executed"] == 2
 
 
 def test_cli_run_task_idle_restock_auto_observes_hud_basic_materials_without_inject_stock(
@@ -2051,5 +2052,125 @@ def test_idle_restock_self_scan_reads_crop_ingredients_and_queues_crop_kitchen_u
     assert ui["queued"]["酒精"] == 1
     assert ui["queued"]["面包"] == 2
     assert harness.ledger.stock["小麦"] == 120 - 3 - 10
+
+
+def test_stage1_camera_reset_live_window_retries_back_when_equip_panel_lingers() -> None:
+    """真机窗口（非 scripted _frames）镜头归位：等足 1.2s，若首次点返回后未回到干净 HUD 则补点一次返回；已干净则零补点。"""
+    from dataclasses import replace
+
+    from backend.engine.modules.island.factory import _ensure_stage1_camera_reset_fac
+
+    tpl_store = VisionTemplateStore()
+    hud_frame = synthesize_clean_hud_frame(tpl_store)
+    lingering_equip_frame = _make_factory_panel_frame(tpl_store)
+
+    class _LiveLikeWindow:
+        """不带 _frames 属性的模拟真机窗口会话。"""
+
+        def __init__(self, inner: Any, frames_to_return: list[Any]) -> None:
+            self._inner = inner
+            self._queue = list(frames_to_return)
+            self.capture_count = 0
+
+        def capture_frame(self) -> Any:
+            self.capture_count += 1
+            base = self._inner.capture_frame()
+            bgr = self._queue.pop(0) if self._queue else hud_frame
+            return type(base)(
+                frame_bgr=bgr,
+                timestamp_s=base.timestamp_s,
+                frame_id=f"live_{self.capture_count}",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+
+        def __getattr__(self, name: str) -> Any:
+            if name == "_frames":
+                raise AttributeError(name)
+            return getattr(self._inner, name)
+
+    # 场景 A：首次点 RED_BACK_PT 后装备厂界面仍在动画中（非干净 HUD）-> 触发一次 stage1:equip_reset_back_retry
+    reg = ModuleRegistry([IslandFactoryModule()])
+    harness = build_contract_offline_context(
+        frames=[("hud", hud_frame)],
+        registry=reg,
+        template_store=tpl_store,
+        desired_config=_default_cfg(),
+    )
+    t_before = harness.bundle.clock.monotonic()
+    live_win = _LiveLikeWindow(harness.bundle.window, [lingering_equip_frame])
+    harness.ctx.ports = replace(harness.ctx.ports, window=live_win)
+    harness.ctx.post_click_settle_s = 0.20
+
+    _ensure_stage1_camera_reset_fac(harness.ctx)
+
+    labels = [c.label for c in harness.bundle.raw_input.clicks]
+    assert labels == [
+        "stage1:equip_camera_reset",
+        "stage1:equip_reset_back",
+        "stage1:equip_reset_back_retry",
+    ]
+    assert live_win.capture_count == 1
+    assert harness.bundle.clock.monotonic() - t_before == pytest.approx(2.2)
+
+    # 场景 B：首次点 RED_BACK_PT 后已回到干净 HUD -> 不触发二次返回
+    harness_clean = build_contract_offline_context(
+        frames=[("hud", hud_frame)],
+        registry=reg,
+        template_store=tpl_store,
+        desired_config=_default_cfg(),
+    )
+    t_clean_before = harness_clean.bundle.clock.monotonic()
+    live_win_clean = _LiveLikeWindow(harness_clean.bundle.window, [hud_frame])
+    harness_clean.ctx.ports = replace(harness_clean.ctx.ports, window=live_win_clean)
+    harness_clean.ctx.post_click_settle_s = 0.20
+
+    _ensure_stage1_camera_reset_fac(harness_clean.ctx)
+
+    clean_labels = [c.label for c in harness_clean.bundle.raw_input.clicks]
+    assert clean_labels == [
+        "stage1:equip_camera_reset",
+        "stage1:equip_reset_back",
+    ]
+    assert live_win_clean.capture_count == 1
+    assert harness_clean.bundle.clock.monotonic() - t_clean_before == pytest.approx(1.7)
+
+
+def test_stage1_camera_reset_scripted_frame_sequence_consumes_zero_extra_frames() -> None:
+    """脚本化 FrameSequenceWindowSession（含 _frames）即使 post_click_settle_s > 0 也不额外 capture_frame，防止离线帧序列错位。"""
+    from backend.engine.modules.island.factory import _ensure_stage1_camera_reset_fac
+
+    tpl_store = VisionTemplateStore()
+    hud_frame = synthesize_clean_hud_frame(tpl_store)
+    reg = ModuleRegistry([IslandFactoryModule()])
+    harness = build_contract_offline_context(
+        frames=[("hud_0", hud_frame), ("hud_1", hud_frame)],
+        registry=reg,
+        template_store=tpl_store,
+        desired_config=_default_cfg(),
+    )
+    harness.ctx.post_click_settle_s = 0.20
+
+    assert hasattr(harness.bundle.window, "_frames")
+    orig_cap = harness.bundle.window.capture_frame
+    capture_calls = 0
+
+    def _counting_cap() -> Any:
+        nonlocal capture_calls
+        capture_calls += 1
+        return orig_cap()
+
+    harness.bundle.window.capture_frame = _counting_cap  # type: ignore[method-assign]
+
+    _ensure_stage1_camera_reset_fac(harness.ctx)
+
+    assert capture_calls == 0
+    assert orig_cap().frame_id == "hud_0"
+    labels = [c.label for c in harness.bundle.raw_input.clicks]
+    assert labels == [
+        "stage1:equip_camera_reset",
+        "stage1:equip_reset_back",
+    ]
+
 
 

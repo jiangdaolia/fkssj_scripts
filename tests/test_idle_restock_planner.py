@@ -10,6 +10,7 @@ from backend.engine.idle_restock_planner import (
     IdleRestockAction,
     compute_cascade_demands,
     compute_crafted_depths,
+    find_active_instant_downstream_consumers,
     plan_idle_restock_round,
     resolve_idle_restock_targets,
     simulate_idle_restock_plan,
@@ -20,6 +21,7 @@ from backend.engine.recipe_dag import (
     CANONICAL_SEED_ITEMS,
     DEFAULT_RECIPE_CATALOG,
     GATHERABLE_RAW_MATERIALS,
+    normalize_factory_to_official,
 )
 from backend.engine.scheduling_projector import SchedulingProjection, project_scheduling_config
 from backend.schema.assets import load_static_asset_bundle
@@ -762,3 +764,120 @@ def test_factory_disabled_returns_empty_plan_and_full_catalog_batches_preserve_d
             if ing_name in seen_instant_pos:
                 assert seen_instant_pos[ing_name] < idx
         assert full_plan.projected_inventory.get(act.item, 0) <= 50
+
+
+def test_strict_buildings_only_excludes_unbuilt_ghost_buildings() -> None:
+    projection = _make_projection(
+        disabledFactories=["种子厂", "军工厂"], keepStock=50
+    )
+    unlocked = {"海水提取厂": {"淡水", "食盐"}, "金属厂": {"粗铁"}}
+
+    strict = resolve_idle_restock_targets(
+        projection,
+        DEFAULT_RECIPE_CATALOG,
+        unlocked_items_by_building=unlocked,
+        strict_buildings_only=True,
+    )
+    for item_name in strict:
+        building = normalize_factory_to_official(
+            DEFAULT_RECIPE_CATALOG[item_name].building_official
+        )
+        assert building in unlocked
+    # 未在岛上巡检到的「饰品厂」绝不纳入目标
+    assert "珍珠手环" not in strict
+
+    # 默认 False 不破坏只传部分建筑的旧单测行为
+    default = resolve_idle_restock_targets(projection, DEFAULT_RECIPE_CATALOG)
+    assert "珍珠手环" in default
+
+
+def test_active_instant_downstream_defers_long_item_then_releases_when_downstream_full() -> None:
+    projection = _make_projection(
+        disabledFactories=[
+            "种子厂",
+            "军工厂",
+            "海产厨房",
+            "服装作坊",
+            "日用品厂",
+            "食品厂B",
+            "切鱼厂",
+            "家具作坊",
+            "材料厂",
+            "药品厂",
+            "玩具厂",
+            "建材厂",
+            "饰品厂",
+        ],
+        keepStock=50,
+    )
+    unlocked = {"海水提取厂": {"淡水", "食盐"}, "金属厂": {"粗铁", "铜锭"}}
+    inv = _abundant_external_inventory()
+    inv.update({"淡水": 0, "粗铁": 0, "铜锭": 0, "食盐": 0})
+
+    # 金属厂仍有 6 空槽 -> 淡水存在活跃待消耗下游 -> 海水厂非秒产食盐暂缓
+    plan = plan_idle_restock_round(
+        projection,
+        DEFAULT_RECIPE_CATALOG,
+        inventory=inv,
+        in_progress={},
+        free_queue_slots_by_building={"海水提取厂": 6, "金属厂": 6},
+        instant_items={"淡水"},
+        unlocked_items_by_building=unlocked,
+    )
+    planned = {a.item for a in plan.actions}
+    assert "淡水" in planned
+    assert "食盐" not in planned
+    assert plan.skipped_reasons["食盐"] == "deferred_for_active_instant_downstream:淡水"
+
+    # 下游全部满槽生产中（金属厂 0 空槽）-> 淡水无活跃下游 -> 放行海水厂补满淡水后正常排食盐
+    release = plan_idle_restock_round(
+        projection,
+        DEFAULT_RECIPE_CATALOG,
+        inventory=inv,
+        in_progress={},
+        free_queue_slots_by_building={"海水提取厂": 6, "金属厂": 0},
+        instant_items={"淡水"},
+        unlocked_items_by_building=unlocked,
+    )
+    release_items = {a.item: a for a in release.actions}
+    assert release_items["淡水"].quantity == 50
+    assert "食盐" in release_items
+    assert "deferred_for_active_instant_downstream" not in " ".join(
+        release.skipped_reasons.values()
+    )
+
+
+def test_find_active_instant_downstream_consumers_requires_free_slot_and_ingredients() -> None:
+    demands = compute_cascade_demands(
+        DEFAULT_RECIPE_CATALOG,
+        targets={"淡水": 50, "粗铁": 50},
+        inventory={"淡水": 0, "粗铁": 0},
+        in_progress={},
+    )
+    recipes = DEFAULT_RECIPE_CATALOG
+    # 有空槽 + 原料充足 -> 粗铁为活跃下游
+    assert "粗铁" in find_active_instant_downstream_consumers(
+        "淡水",
+        demands=demands,
+        recipes=recipes,
+        free_queue_slots_by_building={"金属厂": 6},
+        free_inventory=_abundant_external_inventory(),
+    )
+    # 0 空槽 -> 无活跃下游
+    assert find_active_instant_downstream_consumers(
+        "淡水",
+        demands=demands,
+        recipes=recipes,
+        free_queue_slots_by_building={"金属厂": 0},
+        free_inventory=_abundant_external_inventory(),
+    ) == ()
+    # 缺废金属 -> 因其他原料阻塞不视为活跃下游
+    starved = _abundant_external_inventory()
+    starved["废金属"] = 0
+    assert find_active_instant_downstream_consumers(
+        "淡水",
+        demands=demands,
+        recipes=recipes,
+        free_queue_slots_by_building={"金属厂": 6},
+        free_inventory=starved,
+    ) == ()

@@ -111,6 +111,7 @@ class SharedResourceLedger:
         )
         self._degradation = degradation
         self._scheduler: TaskScheduler | None = None
+        self._factory_progress_consumer: Callable[[Mapping[str, int]], None] | None = None
 
         self._freshness: LedgerFreshness = LedgerFreshness.STALE
         self._stock: dict[str, int] = {}
@@ -187,6 +188,28 @@ class SharedResourceLedger:
     def bind_scheduler(self, scheduler: TaskScheduler | None) -> None:
         self._scheduler = scheduler
 
+    def bind_factory_progress_consumer(
+        self,
+        consumer: Callable[[Mapping[str, int]], None] | None,
+    ) -> None:
+        """绑定工厂进度账本库存扣减同步回调（ADR-0016 跨模块消耗同步）。"""
+        self._factory_progress_consumer = consumer
+
+    def _sync_factory_progress_consumption(
+        self,
+        consumed_items: Mapping[str, int],
+    ) -> None:
+        if self._factory_progress_consumer is None:
+            return
+        cleaned = {
+            str(k).strip(): int(v)
+            for k, v in consumed_items.items()
+            if str(k).strip() and int(v) > 0
+        }
+        if not cleaned:
+            return
+        self._factory_progress_consumer(cleaned)
+
     def bind_degradation(self, degradation: EpochDegradationRegistry | None) -> None:
         self._degradation = degradation
         self.recompute()
@@ -216,7 +239,16 @@ class SharedResourceLedger:
         seed_stock_cap: int | None = None,
     ) -> TopologicalGapPlan:
         if stock is not None:
-            self._stock = {str(k).strip(): max(0, int(v)) for k, v in stock.items() if str(k).strip()}
+            cleaned_stock = {
+                str(k).strip(): max(0, int(v)) for k, v in stock.items() if str(k).strip()
+            }
+            consumed: dict[str, int] = {}
+            for item, new_val in cleaned_stock.items():
+                old_val = self._stock.get(item)
+                if old_val is not None and new_val < old_val:
+                    consumed[item] = old_val - new_val
+            self._stock = cleaned_stock
+            self._sync_factory_progress_consumption(consumed)
         if in_progress is not None:
             self._in_progress = {
                 str(k).strip(): max(0, int(v)) for k, v in in_progress.items() if str(k).strip()
@@ -290,6 +322,7 @@ class SharedResourceLedger:
         long_queued_items: Iterable[str] = (),
     ) -> TopologicalGapPlan:
         """波次内任务完成生产/种植/补采/交付后增量回写库存与在产，并立即重算账本。"""
+        consumed_items: dict[str, int] = {}
         for raw_item, raw_delta in deltas.items():
             item = str(raw_item or "").strip()
             if not item:
@@ -301,10 +334,12 @@ class SharedResourceLedger:
                 self._no_progress_items.discard(item)
                 self._discard_ancestors_no_progress(item)
             elif delta < 0:
+                consumed_items[item] = consumed_items.get(item, 0) + (-delta)
                 self._raw_full_items.discard(item)
                 node = self._recipes.get(item)
                 if node is not None and node.stock_cap > 0 and new_qty < node.stock_cap:
                     self._stock_capped_items.discard(item)
+        self._sync_factory_progress_consumption(consumed_items)
         if in_progress_deltas:
             for raw_item, raw_delta in in_progress_deltas.items():
                 item = str(raw_item or "").strip()
