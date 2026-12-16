@@ -1,0 +1,1347 @@
+"""联盟情报（`world.radar`）薄宿主模块与一等自治任务单元（Issue #105 / ADR-0012 / ADR-0013 / ADR-0014）。
+
+架构要点：
+- `WorldRadarModule(BaseGameplayModule)` 仅负责注册 `ModuleDescriptor(module_id="world.radar")`、
+  暴露 `units = (WorldRadarTask(...),)`、`build_card(ctx)` 与 `on_guard_recovered(...)` 会话清理；
+- `WorldRadarTask(BaseAutonomousTask)` 原生实现 `AutonomousTaskUnit` 六阶段自治契约：
+  - `evaluate_eligibility(view)`：纯只读无副作用，支持 `enabled=false -> DISABLED` 与
+    30 级 + 月卡 6 子开关全关的纯自动领奖模式（`RUNNABLE`）；
+  - `should_wake_from_clean_hud(ctx, hud_frame)`：覆写内核通用只读探针，调用
+    `WorldNavigator.has_radar_claim_badge(hud_frame)` 实现零内核硬编码绿勾提前唤醒；
+  - `enter(ctx)`：委托 `WorldNavigator.enter_radar_map(ctx)` 完成一步进海图正交验真；
+  - `execute(ctx, entry=...)`：先有界收割全奖（3 轮 / 20 枚 / 同坐标连续 2 次未消告警跳过）→
+    后按固定类序与品质序非阻塞派兵（未知图标底卡 OCR 兜底与陌生标题留证跳过、救援难民正向亮绿
+    白名单直判 + 30 分钟防重入冷却、战斗类复用 `WorldFleetService` 预检/求解/出征与路易斯未标定降级）→
+    每钉安全检查点软抢占 / 50ms 外层硬中断零点击穿透 → 三类不破休眠 `WAITING_SCHEDULE` 分流；
+  - `withdraw(ctx, reason=...)`：委托 `WorldNavigator.withdraw(ctx)` 幂等规范撤退，交内核 `exit_gate` 强验真。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Mapping, Sequence
+
+from backend.engine.core.context import CycleContext, TaskExecutionContext
+from backend.engine.core.contracts import (
+    ActionEvidence,
+    AutonomousTaskUnit,
+    BaseAutonomousTask,
+    BaseGameplayModule,
+    CardContribution,
+    EligibilityView,
+    EntryVerificationResult,
+    FinishScope,
+    ModuleDescriptor,
+    PriorityTier,
+    TaskDescriptor,
+    TaskEligibility,
+    TaskEventContribution,
+    TaskExecutionDraft,
+    TaskRole,
+    WithdrawReason,
+)
+from backend.engine.modules.world import _io
+from backend.engine.modules.world.fleet_service import WorldFleetService
+from backend.engine.modules.world.fleet_solver import (
+    DispatchKind,
+    DispatchMission,
+    FleetState,
+)
+from backend.engine.modules.world.fleet_state import WorldFleetStatus
+from backend.engine.modules.world.layout import (
+    RADAR_REWARD_DISMISS_PT,
+    RADAR_SHORTCUT_PT,
+)
+from backend.engine.modules.world.navigator import RadarEntry, WorldNavigator
+from backend.engine.modules.world.radar_vision import (
+    LevelProgress,
+    RadarEventType,
+    RadarMapScan,
+    RadarPin,
+    RadarPinState,
+    assess_refugee_popup_sufficiency,
+    is_reward_overlay,
+    parse_bottom_card,
+    parse_recommended_power,
+    scan_radar_map,
+)
+from backend.engine.safety_runtime import CircuitBreakerReport, CircuitBreakerTrippedError, FaultCode
+from backend.vision.ports import CapturedFrame
+from backend.vision.world_safety import (
+    RADAR_BOTTOM_CARD_COLLAPSE_PT,
+    WORLD_POPUP_SCAN_ROI,
+)
+
+WORLD_RADAR_MODULE_ID = "world.radar"
+WORLD_RADAR_TASK_ID = "world.radar"
+WORLD_RADAR_TARGET_CARD = "世界"
+
+MAX_CLAIM_ROUNDS: int = 3
+MAX_CLAIMS_PER_RUN: int = 20
+MAX_SAME_PIN_CLAIM_NO_CHANGE: int = 2
+REFILL_SETTLE_S: float = 0.8
+REFUGEE_COOLDOWN_MS: int = 30 * 60 * 1000
+GASOLINE_SHORTAGE_WAKE_MS: int = 30 * 60 * 1000
+MARCH_WAKE_BUFFER_S: int = 15
+DEFAULT_IN_PROGRESS_ESTIMATE_S: int = 60
+
+_RADAR_SUBSWITCH_KEYS: tuple[tuple[RadarEventType, str, bool], ...] = (
+    (RadarEventType.PIRATE, "pirate", True),
+    (RadarEventType.COLLECT_RES, "collectRes", True),
+    (RadarEventType.CITY_SPY, "citySpy", True),
+    (RadarEventType.OTHER, "other", True),
+    (RadarEventType.FIXED, "fixed", True),
+    (RadarEventType.REFUGEE, "refugee", False),
+)
+
+
+@dataclass
+class WorldRadarOutput:
+    """联盟情报单次巡检/执行的诚实观测输出（供 `WorldRadarModule.build_card` 与世界投影消费）。"""
+
+    observed_at_ms: int
+    level: int | None = None
+    level_progress: LevelProgress | None = None
+    next_refresh_at_ms: int | None = None
+    claimable_count: int = 0
+    radar_items: list[dict[str, Any]] = field(default_factory=list)
+    fleet_items: list[dict[str, Any]] = field(default_factory=list)
+    gasoline: int | None = None
+    claimed_count: int = 0
+    dispatched_count: int = 0
+    skipped_notes: list[str] = field(default_factory=list)
+    pure_claim_mode: bool = False
+    empty_map: bool = False
+
+
+class _RadarSessionState:
+    """会话内临时冷却表（按 epoch 隔离；`on_guard_recovered` 或跨刷新周期时自动清理）。"""
+
+    def __init__(self) -> None:
+        self._epoch: str | None = None
+        # (refresh_cycle_key, slot_key, title) -> cooldown_until_ms
+        self._refugee_cooldowns: dict[tuple[str, str, str], int] = {}
+        # (refresh_cycle_key, slot_key) -> 已留证并跳过的完全陌生标题
+        self._unknown_skipped: dict[tuple[str, str], str] = {}
+        # 记录已知在当前刷新周期连续领奖未消的周期键，防绿勾探针在坏状态下空转死循环
+        self._stuck_badge_cycle_key: str | None = None
+        # 最近一次已见子开关指纹（子开关重载时自动清空难民冷却）
+        self._last_subswitch_sig: tuple[tuple[str, bool], ...] | None = None
+
+    def bind(self, epoch: str, *, subswitch_sig: tuple[tuple[str, bool], ...] | None = None) -> None:
+        if self._epoch != str(epoch):
+            self.clear()
+            self._epoch = str(epoch)
+        if subswitch_sig is not None:
+            if self._last_subswitch_sig is not None and self._last_subswitch_sig != subswitch_sig:
+                self._refugee_cooldowns.clear()
+                self._stuck_badge_cycle_key = None
+            self._last_subswitch_sig = subswitch_sig
+
+    def clear(self) -> None:
+        self._refugee_cooldowns.clear()
+        self._unknown_skipped.clear()
+        self._stuck_badge_cycle_key = None
+        self._last_subswitch_sig = None
+
+    def is_refugee_cooling(self, cycle_key: str, slot_key: str, title: str, *, now_ms: int) -> bool:
+        key = (cycle_key, slot_key, title)
+        until = self._refugee_cooldowns.get(key)
+        if until is None:
+            return False
+        if now_ms >= until:
+            self._refugee_cooldowns.pop(key, None)
+            return False
+        return True
+
+    def set_refugee_cooldown(self, cycle_key: str, slot_key: str, title: str, *, now_ms: int) -> int:
+        until = int(now_ms) + REFUGEE_COOLDOWN_MS
+        self._refugee_cooldowns[(cycle_key, slot_key, title)] = until
+        return until
+
+    def is_unknown_skipped(self, cycle_key: str, slot_key: str) -> bool:
+        return (cycle_key, slot_key) in self._unknown_skipped
+
+    def mark_unknown_skipped(self, cycle_key: str, slot_key: str, title: str) -> None:
+        self._unknown_skipped[(cycle_key, slot_key)] = title
+
+    def mark_badge_stuck(self, cycle_key: str) -> None:
+        self._stuck_badge_cycle_key = cycle_key
+
+    def clear_badge_stuck(self) -> None:
+        self._stuck_badge_cycle_key = None
+
+    def is_badge_stuck(self) -> bool:
+        return self._stuck_badge_cycle_key is not None
+
+
+def _refresh_cycle_key(scan: RadarMapScan, now_ms: int) -> str:
+    """以 5 分钟分桶稳定标识当前刷新周期（容忍 OCR 倒计时 ±秒级抖动）。"""
+    if scan.next_refresh_at_ms is not None and scan.next_refresh_at_ms > 0:
+        bucket = int(round(scan.next_refresh_at_ms / 300_000.0))
+        return f"refresh:{bucket}"
+    return f"day:{int(now_ms // (8 * 3600 * 1000))}"
+
+
+def _read_radar_config(source: Any) -> dict[str, Any]:
+    raw = source.get_config_slice("world", "radar") if hasattr(source, "get_config_slice") else None
+    return dict(raw) if isinstance(raw, Mapping) else {}
+
+
+def _resolve_subswitches(cfg: Mapping[str, Any]) -> dict[RadarEventType, bool]:
+    return {ev_type: bool(cfg.get(key, default)) for ev_type, key, default in _RADAR_SUBSWITCH_KEYS}
+
+
+def _subswitch_signature(subs: Mapping[RadarEventType, bool]) -> tuple[tuple[str, bool], ...]:
+    return tuple((ev.value, bool(subs.get(ev, False))) for ev, _, _ in _RADAR_SUBSWITCH_KEYS)
+
+
+class WorldRadarTask(BaseAutonomousTask):
+    """联盟情报一等自治任务单元（`task_id="world.radar"`，ADR-0012 / ADR-0014）。"""
+
+    descriptor = TaskDescriptor(
+        task_id=WORLD_RADAR_TASK_ID,
+        display_name="联盟情报",
+        role=TaskRole.STANDALONE,
+        default_tier=PriorityTier.P2,
+        default_order=30,
+        finish_scope=FinishScope.CYCLE,
+        preemptible=True,
+        min_dwell_s=0.0,
+        leaves_clean_hud=True,
+        establishes_reservation=False,
+        requires_facts=(),
+        watched_config_paths=(
+            ("world", "radar", "enabled"),
+            ("world", "radar", "pirate"),
+            ("world", "radar", "collectRes"),
+            ("world", "radar", "citySpy"),
+            ("world", "radar", "other"),
+            ("world", "radar", "fixed"),
+            ("world", "radar", "refugee"),
+            ("world", "fleet", "powerMarginPct"),
+        ),
+    )
+
+    def __init__(
+        self,
+        *,
+        navigator: WorldNavigator | None = None,
+        fleet_service: WorldFleetService | None = None,
+        session_state: _RadarSessionState | None = None,
+    ) -> None:
+        self._navigator = navigator if navigator is not None else WorldNavigator()
+        self._fleet = fleet_service if fleet_service is not None else WorldFleetService()
+        self._session_state = session_state if session_state is not None else _RadarSessionState()
+        self._last_entry: RadarEntry | None = None
+
+    @property
+    def navigator(self) -> WorldNavigator:
+        return self._navigator
+
+    @property
+    def fleet_service(self) -> WorldFleetService:
+        return self._fleet
+
+    # ------------------------------------------------------------------
+    # 纯只读资格评估与干净 HUD 绿勾唤醒探针
+    # ------------------------------------------------------------------
+
+    def evaluate_eligibility(self, view: EligibilityView) -> TaskEligibility:
+        cfg = _read_radar_config(view)
+        if not bool(cfg.get("enabled", False)):
+            return TaskEligibility.disabled("网页配置未开启联盟情报")
+        # 兼容 30 级 + 月卡六子开关全关的纯自动领奖模式：仍返回 RUNNABLE，进图仅领全奖 0 派兵
+        return TaskEligibility.runnable()
+
+    def should_wake_from_clean_hud(self, ctx: TaskExecutionContext, hud_frame: Any) -> bool:
+        """零硬编码提前唤醒：仅当联盟情报已启用、未处于领奖卡死保护且左下入口亮绿勾时返回 True。"""
+        cfg = _read_radar_config(ctx)
+        if not bool(cfg.get("enabled", False)):
+            return False
+        self._session_state.bind(ctx.epoch, subswitch_sig=_subswitch_signature(_resolve_subswitches(cfg)))
+        if self._session_state.is_badge_stuck():
+            return False
+        if hud_frame is None:
+            return False
+        return self._navigator.has_radar_claim_badge(hud_frame)
+
+    # ------------------------------------------------------------------
+    # Stage 3: enter（一步进海图 + 正交锚点验真）
+    # ------------------------------------------------------------------
+
+    async def enter(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        session: Any = None,
+    ) -> EntryVerificationResult:
+        _ = session
+        entry = self._navigator.enter_radar_map(ctx)
+        self._last_entry = entry if entry.result.verified else None
+        return entry.result
+
+    # ------------------------------------------------------------------
+    # 内部视觉与安全交互辅助
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _click_radar_with_proof(
+        ctx: TaskExecutionContext,
+        frame: CapturedFrame,
+        pt: tuple[float, float],
+        *,
+        label: str,
+    ) -> bool:
+        ports = _io.require_ports(ctx)
+        issuer = getattr(ports.vision, "issue_radar_fullscreen_map_proof", None)
+        clicker = getattr(ports.input_driver, "click_with_context_proof", None)
+        if not callable(issuer) or not callable(clicker):
+            return False
+        proof = issuer(frame.frame_bgr, frame_id=frame.frame_id, target=(float(pt[0]), float(pt[1])))
+        if proof is None:
+            return False
+        _io.raise_if_interrupted(ctx)
+        clicker(proof, label=label)
+        _io.sleep_hard_interruptible(ctx, _io.settle_s(ctx))
+        return True
+
+    @staticmethod
+    def _classify_overlay(ctx: TaskExecutionContext, frame: CapturedFrame) -> Any:
+        fn = getattr(_io.require_ports(ctx).vision, "classify_world_overlay", None)
+        return fn(frame.frame_bgr, frame_id=frame.frame_id) if callable(fn) else None
+
+    @staticmethod
+    def _detect_hazards(ctx: TaskExecutionContext, frame: CapturedFrame) -> tuple[Any, ...]:
+        fn = getattr(_io.require_ports(ctx).vision, "detect_layer_a_hazards", None)
+        if not callable(fn):
+            return ()
+        try:
+            return tuple(fn(frame.frame_bgr, frame_id=frame.frame_id))
+        except RuntimeError:
+            return ()
+
+    @staticmethod
+    def _verify_radar(ctx: TaskExecutionContext, frame: CapturedFrame) -> Any:
+        fn = getattr(_io.require_ports(ctx).vision, "verify_radar_fullscreen_map", None)
+        return fn(frame.frame_bgr, frame_id=frame.frame_id) if callable(fn) else None
+
+    @staticmethod
+    async def _trip_paid_hazard_breaker(
+        ctx: TaskExecutionContext,
+        frame: CapturedFrame,
+        detail: str,
+    ) -> None:
+        reason = f"联盟情报命中高危付费子卡（{detail}），绝不盲点退出，触发安全熔断"
+        if ctx.safety is not None:
+            breaker = await ctx.safety.trigger_circuit_breaker(
+                fault_code=FaultCode.PAID_HAZARD_SUBCARD,
+                reason=reason,
+                stage="world.radar:paid_hazard",
+                frame_bgr=frame.frame_bgr,
+            )
+            raise CircuitBreakerTrippedError(breaker, reason)
+        raise CircuitBreakerTrippedError(
+            CircuitBreakerReport(
+                fault_code=FaultCode.PAID_HAZARD_SUBCARD,
+                reason=reason,
+                stage="world.radar:paid_hazard",
+                snapshot_path=None,
+                tripped_at_ms=ctx.now_ms(),
+                notified=False,
+            ),
+            reason,
+        )
+
+    @staticmethod
+    def _save_unknown_title_evidence(ctx: TaskExecutionContext, frame: CapturedFrame, title: str) -> str | None:
+        _ = title
+        if ctx.safety is None or getattr(ctx.safety, "snapshot_store", None) is None:
+            return None
+        try:
+            saved = ctx.safety.snapshot_store.save_snapshot(
+                ctx.account_id,
+                frame.frame_bgr,
+                fault_code="radar_unknown_title",
+                stage="world_radar",
+                now_ms=ctx.now_ms(),
+            )
+            return str(saved.file_path) if saved is not None else None
+        except Exception:
+            return None
+
+    def _collapse_bottom_card(self, ctx: TaskExecutionContext) -> CapturedFrame:
+        _io.click(ctx, RADAR_BOTTOM_CARD_COLLAPSE_PT, label="world_radar:collapse_bottom_card")
+        return _io.capture(ctx)
+
+    def _return_to_radar_map(self, ctx: TaskExecutionContext) -> CapturedFrame | None:
+        """从大地图目标弹窗 / 世界大地图安全返回全屏海图；若遇高危付费子卡立即返回 None 交外层熔断。"""
+        for _ in range(4):
+            frame = _io.capture(ctx)
+            radar = self._verify_radar(ctx, frame)
+            if radar is not None and radar.verified:
+                if radar.bottom_card_open:
+                    _io.click(ctx, RADAR_BOTTOM_CARD_COLLAPSE_PT, label="world_radar:collapse_bottom_card")
+                    continue
+                return frame
+            overlay = self._classify_overlay(ctx, frame)
+            if overlay is not None:
+                if overlay.kind == "paid_hazard_subcard" or overlay.dismiss_pt is None:
+                    return None
+                _io.click(ctx, overlay.dismiss_pt, label=f"world_radar:dismiss_{overlay.kind}")
+                continue
+            if self._navigator.is_world_map(ctx, frame) or _io.is_clean_hud(ctx, frame):
+                _io.click(ctx, RADAR_SHORTCUT_PT, label="world_radar:reopen_radar_shortcut")
+                continue
+            # 既非海图也非已识别浮层/世界大地图，保守尝试一次快捷入口或放弃
+            break
+        final = _io.capture(ctx)
+        radar = self._verify_radar(ctx, final)
+        return final if (radar is not None and radar.verified) else None
+
+    @staticmethod
+    def _build_radar_snapshot_items(
+        scan: RadarMapScan,
+        *,
+        title_overrides: Mapping[str, str],
+        state_overrides: Mapping[str, RadarPinState],
+        power_observations: Mapping[str, int | None],
+        refugee_observations: Mapping[str, list[dict[str, Any]]],
+    ) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        for pin in scan.pins:
+            eff_state = state_overrides.get(pin.slot_key, pin.state)
+            eff_title = title_overrides.get(pin.slot_key, pin.title)
+            items.append(
+                {
+                    "id": pin.id,
+                    "title": eff_title,
+                    "quality": pin.quality.value,
+                    "state": eff_state.snapshot_code,
+                    "stateName": eff_state.display_name,
+                    "endsAt": None,
+                    "requiredPower": power_observations.get(pin.slot_key),
+                    "requiredItems": list(refugee_observations.get(pin.slot_key, ())),
+                    "rewards": [],
+                }
+            )
+        return items
+
+    @staticmethod
+    def _build_summary_event(
+        *,
+        claimed: int,
+        dispatched: int,
+        warnings: Sequence[str],
+        pure_claim_mode: bool,
+        preempted: bool = False,
+    ) -> TaskEventContribution | None:
+        if claimed == 0 and dispatched == 0 and not warnings:
+            return None
+        parts: list[str] = []
+        if claimed > 0:
+            parts.append(f"领奖 {claimed} 枚")
+        if dispatched > 0:
+            parts.append(f"出征 {dispatched} 枚")
+        if pure_claim_mode and dispatched == 0:
+            parts.append("纯自动领奖模式")
+        if preempted:
+            parts.append("高优任务软抢占暂停")
+        if warnings:
+            parts.append(f"跳过/告警 {len(warnings)} 项")
+        status = "warning" if (warnings and claimed == 0 and dispatched == 0) else "success"
+        title = "联盟情报巡检完成：" + "、".join(parts)
+        desc = "；".join(warnings[:3]) if warnings else "、".join(parts)
+        return TaskEventContribution(
+            module=WORLD_RADAR_TARGET_CARD,
+            status=status,
+            title=title,
+            desc=desc,
+            meta={
+                "claimedCount": claimed,
+                "dispatchedCount": dispatched,
+                "warningCount": len(warnings),
+                "pureClaimMode": pure_claim_mode,
+                "preempted": preempted,
+            },
+        )
+
+    # ------------------------------------------------------------------
+    # Stage 4: execute（先领全奖 → 后派可派 → 安全检查点 → 三类定时分流）
+    # ------------------------------------------------------------------
+
+    async def execute(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        entry: EntryVerificationResult,
+        session: Any = None,
+    ) -> TaskExecutionDraft:
+        _ = session
+        _io.raise_if_interrupted(ctx)
+        cfg = _read_radar_config(ctx)
+        sub_enabled = _resolve_subswitches(cfg)
+        pure_claim_mode = not any(sub_enabled.values())
+        self._session_state.bind(ctx.epoch, subswitch_sig=_subswitch_signature(sub_enabled))
+
+        # 复用进场验真帧（若 frame_id 一致），避免多余截帧
+        if self._last_entry is not None and self._last_entry.frame is not None and self._last_entry.frame.frame_id == entry.frame_id:
+            map_frame = self._last_entry.frame
+        else:
+            map_frame = _io.capture(ctx)
+        self._last_entry = None
+
+        scan = scan_radar_map(ctx, map_frame)
+        cycle_key = _refresh_cycle_key(scan, ctx.now_ms())
+
+        evidences: list[ActionEvidence] = []
+        warnings: list[str] = []
+        title_overrides: dict[str, str] = {}
+        type_overrides: dict[str, RadarEventType] = {}
+        state_overrides: dict[str, RadarPinState] = {}
+        power_observations: dict[str, int | None] = {}
+        refugee_observations: dict[str, list[dict[str, Any]]] = {}
+
+        claimed_total = 0
+        dispatched_total = 0
+        no_change_attempts = 0
+        claim_cap_hit = False
+        skipped_claim_slots: set[str] = set()
+        latest_world_status: WorldFleetStatus | None = None
+        latest_gasoline: int | None = self._fleet.cached_gasoline(ctx)
+        earliest_march_done_ms: int | None = None
+        gasoline_exhausted = False
+        no_idle_fleets = False
+
+        def _publish_output(cur_scan: RadarMapScan) -> None:
+            fleet_items = self._fleet.build_snapshot_items(ctx, latest_world_status)
+            out = WorldRadarOutput(
+                observed_at_ms=ctx.now_ms(),
+                level=cur_scan.level,
+                level_progress=cur_scan.level_progress,
+                next_refresh_at_ms=cur_scan.next_refresh_at_ms,
+                claimable_count=cur_scan.claimable_count,
+                radar_items=self._build_radar_snapshot_items(
+                    cur_scan,
+                    title_overrides=title_overrides,
+                    state_overrides=state_overrides,
+                    power_observations=power_observations,
+                    refugee_observations=refugee_observations,
+                ),
+                fleet_items=fleet_items,
+                gasoline=latest_gasoline,
+                claimed_count=claimed_total,
+                dispatched_count=dispatched_total,
+                skipped_notes=list(warnings),
+                pure_claim_mode=pure_claim_mode,
+                empty_map=cur_scan.empty_map,
+            )
+            ctx.set_output(WORLD_RADAR_MODULE_ID, out)
+
+        # --------------------------------------------------------------
+        # Step 2: 有界循环收割全奖（最多 3 轮、单次最多 20 枚、同坐标连续 2 次未消告警跳过）
+        # --------------------------------------------------------------
+        claim_rounds = 0
+        for round_idx in range(MAX_CLAIM_ROUNDS):
+            claimables = [
+                p
+                for p in scan.pins
+                if p.state is RadarPinState.CLAIMABLE and p.slot_key not in skipped_claim_slots
+            ]
+            if not claimables:
+                break
+            claim_rounds += 1
+            claimed_this_round = 0
+
+            for pin in claimables:
+                if claimed_total >= MAX_CLAIMS_PER_RUN:
+                    claim_cap_hit = True
+                    break
+                _io.raise_if_interrupted(ctx)
+
+                claimed_ok = False
+                for attempt in range(MAX_SAME_PIN_CLAIM_NO_CHANGE):
+                    before_progress = scan.level_progress.current if scan.level_progress is not None else None
+                    before_count = len(scan.pins)
+                    clicked = self._click_radar_with_proof(
+                        ctx,
+                        map_frame,
+                        (pin.x, pin.y),
+                        label=f"world_radar:claim:{pin.slot_key}",
+                    )
+                    if not clicked:
+                        no_change_attempts += 1
+                        if attempt + 1 >= MAX_SAME_PIN_CLAIM_NO_CHANGE:
+                            skipped_claim_slots.add(pin.slot_key)
+                            warnings.append(f"坐标 {pin.slot_key} 未能签发海图领奖证明，跳过该图钉")
+                        continue
+
+                    after_click = _io.capture(ctx)
+                    saw_reward = is_reward_overlay(ctx, after_click)
+                    if saw_reward:
+                        _io.click(ctx, RADAR_REWARD_DISMISS_PT, label="world_radar:dismiss_reward_overlay")
+                        after_dismiss = _io.capture(ctx)
+                        if is_reward_overlay(ctx, after_dismiss):
+                            _io.click(ctx, RADAR_REWARD_DISMISS_PT, label="world_radar:dismiss_reward_overlay")
+                            after_dismiss = _io.capture(ctx)
+                        map_frame = after_dismiss
+                    else:
+                        # 若误展开底卡先收起恢复干净海图态
+                        v_after = self._verify_radar(ctx, after_click)
+                        if v_after is not None and v_after.verified and v_after.bottom_card_open:
+                            map_frame = self._collapse_bottom_card(ctx)
+                        else:
+                            map_frame = after_click
+
+                    next_scan = scan_radar_map(ctx, map_frame)
+                    still_claimable = any(
+                        p.slot_key == pin.slot_key and p.state is RadarPinState.CLAIMABLE
+                        for p in next_scan.pins
+                    )
+                    progress_up = (
+                        before_progress is not None
+                        and next_scan.level_progress is not None
+                        and next_scan.level_progress.current > before_progress
+                    )
+                    pin_removed = len(next_scan.pins) < before_count
+                    claim_verified = (saw_reward and progress_up) or (
+                        (not still_claimable) and (saw_reward or progress_up or pin_removed)
+                    )
+                    if claim_verified:
+                        claimed_ok = True
+                        claimed_total += 1
+                        claimed_this_round += 1
+                        self._session_state.clear_badge_stuck()
+                        after_val = (
+                            next_scan.level_progress.current
+                            if next_scan.level_progress is not None
+                            else len(next_scan.pins)
+                        )
+                        evidences.append(
+                            ActionEvidence(
+                                kind="world_radar_claim",
+                                summary=f"领取联盟情报奖励（{pin.title}）",
+                                before=before_progress if before_progress is not None else before_count,
+                                after=after_val,
+                                delta=1,
+                                verified=True,
+                                frame_id=map_frame.frame_id,
+                                meta={
+                                    "slot": pin.slot_key,
+                                    "sawRewardOverlay": saw_reward,
+                                    "progressUp": progress_up,
+                                },
+                            )
+                        )
+                        scan = next_scan
+                        break
+
+                    # 同坐标点击后绿勾未消
+                    no_change_attempts += 1
+                    scan = next_scan
+                    if attempt + 1 >= MAX_SAME_PIN_CLAIM_NO_CHANGE:
+                        skipped_claim_slots.add(pin.slot_key)
+                        warnings.append(
+                            f"坐标 {pin.slot_key} 连续 {MAX_SAME_PIN_CLAIM_NO_CHANGE} 次点击领奖绿勾未消，停止重试并跳过"
+                        )
+
+                # 安全检查点：每枚图钉回到海图后立即检查外硬内软中断
+                _io.raise_if_interrupted(ctx)
+                if ctx.should_preempt():
+                    _publish_output(scan)
+                    return TaskExecutionDraft.preempted(
+                        claimed_made_progress=bool(evidences),
+                        action_evidences=evidences,
+                        event=self._build_summary_event(
+                            claimed=claimed_total,
+                            dispatched=dispatched_total,
+                            warnings=warnings,
+                            pure_claim_mode=pure_claim_mode,
+                            preempted=True,
+                        ),
+                    )
+                if not claimed_ok and claimed_total >= MAX_CLAIMS_PER_RUN:
+                    claim_cap_hit = True
+                    break
+
+            if claim_cap_hit:
+                break
+            if claimed_this_round > 0 and round_idx + 1 < MAX_CLAIM_ROUNDS:
+                _io.sleep_hard_interruptible(ctx, REFILL_SETTLE_S)
+                map_frame = _io.capture(ctx)
+                scan = scan_radar_map(ctx, map_frame)
+
+        # 若本轮存在所有待领奖图钉均连续未消，设防呆避免 HUD 绿勾探针死循环重唤醒
+        remaining_claimables = [
+            p for p in scan.pins if p.state is RadarPinState.CLAIMABLE and p.slot_key not in skipped_claim_slots
+        ]
+        if skipped_claim_slots and not remaining_claimables and claimed_total == 0:
+            self._session_state.mark_badge_stuck(cycle_key)
+
+        # 领奖达硬上限（3 轮或 20 枚）且仍有未领绿勾：交内核规范撤退并返回 completed(made_progress=True) 让权
+        if (claim_cap_hit or claim_rounds >= MAX_CLAIM_ROUNDS) and remaining_claimables and evidences:
+            _publish_output(scan)
+            return TaskExecutionDraft.completed(
+                finish_scope=FinishScope.CYCLE,
+                claimed_made_progress=True,
+                action_evidences=evidences,
+                no_change_attempts=no_change_attempts,
+                event=self._build_summary_event(
+                    claimed=claimed_total,
+                    dispatched=dispatched_total,
+                    warnings=warnings,
+                    pure_claim_mode=pure_claim_mode,
+                ),
+            )
+
+        # --------------------------------------------------------------
+        # Step 3: 派发符合子开关的空闲图钉（纯领奖模式直接跳过 0 派兵）
+        # --------------------------------------------------------------
+        if not pure_claim_mode and not scan.empty_map:
+            def _handle_unopened_pin_selection(
+                selected_pin: RadarPin,
+                sel_frame: CapturedFrame,
+                label_title: str,
+            ) -> tuple[CapturedFrame, RadarMapScan]:
+                """点击图钉后底卡未展开：若弹出 `恭喜获得` 按领奖收罩，否则仅刷新海图并安全跳过（严禁假留证/拉黑/盲点收底卡）。"""
+                nonlocal claimed_total
+                if is_reward_overlay(ctx, sel_frame):
+                    before_progress = scan.level_progress.current if scan.level_progress is not None else None
+                    before_count = len(scan.pins)
+                    _io.click(ctx, RADAR_REWARD_DISMISS_PT, label="world_radar:dismiss_reward_overlay")
+                    refreshed = _io.capture(ctx)
+                    next_scan = scan_radar_map(ctx, refreshed)
+                    claimed_total += 1
+                    self._session_state.clear_badge_stuck()
+                    after_val = (
+                        next_scan.level_progress.current
+                        if next_scan.level_progress is not None
+                        else len(next_scan.pins)
+                    )
+                    evidences.append(
+                        ActionEvidence(
+                            kind="world_radar_claim",
+                            summary=f"领取联盟情报奖励（{label_title}）",
+                            before=before_progress if before_progress is not None else before_count,
+                            after=after_val,
+                            delta=1,
+                            verified=True,
+                            frame_id=refreshed.frame_id,
+                            meta={
+                                "slot": selected_pin.slot_key,
+                                "sawRewardOverlay": True,
+                                "triggeredDuringSelect": True,
+                            },
+                        )
+                    )
+                    return refreshed, next_scan
+                radar_check = self._verify_radar(ctx, sel_frame)
+                if radar_check is not None and radar_check.verified:
+                    return sel_frame, scan_radar_map(ctx, sel_frame)
+                return map_frame, scan
+
+            # 3a. 先对未知图标图钉在零付费海图内单击展开底卡 OCR 分类（以便未知图标为路易斯时获最高优先级）
+            unknown_idle = [
+                p
+                for p in scan.pins
+                if p.state is RadarPinState.IDLE and p.event_type is RadarEventType.UNKNOWN
+            ]
+            for pin in unknown_idle:
+                if self._session_state.is_unknown_skipped(cycle_key, pin.slot_key):
+                    continue
+                _io.raise_if_interrupted(ctx)
+                sel = self._navigator.select_pin(ctx, (pin.x, pin.y), frame=map_frame)
+                if not sel.selected or sel.frame is None:
+                    continue
+                if not sel.bottom_card_open:
+                    map_frame, scan = _handle_unopened_pin_selection(pin, sel.frame, pin.title or pin.slot_key)
+                    continue
+                card = parse_bottom_card(ctx, sel.frame)
+                if card.in_progress:
+                    state_overrides[pin.slot_key] = RadarPinState.IN_PROGRESS
+                    if card.canonical_title:
+                        title_overrides[pin.slot_key] = card.canonical_title
+                elif card.event_type is RadarEventType.UNKNOWN:
+                    raw_label = card.raw_title or pin.slot_key
+                    self._save_unknown_title_evidence(ctx, sel.frame, raw_label)
+                    self._session_state.mark_unknown_skipped(cycle_key, pin.slot_key, raw_label)
+                    title_overrides[pin.slot_key] = raw_label
+                    warnings.append(f"未知情报标题「{raw_label}」保守跳过并留证")
+                else:
+                    type_overrides[pin.slot_key] = card.event_type
+                    title_overrides[pin.slot_key] = card.canonical_title or card.event_type.default_title
+
+                map_frame = self._collapse_bottom_card(ctx)
+                scan = scan_radar_map(ctx, map_frame)
+                _io.raise_if_interrupted(ctx)
+                if ctx.should_preempt():
+                    _publish_output(scan)
+                    return TaskExecutionDraft.preempted(
+                        claimed_made_progress=bool(evidences),
+                        action_evidences=evidences,
+                        event=self._build_summary_event(
+                            claimed=claimed_total,
+                            dispatched=dispatched_total,
+                            warnings=warnings,
+                            pure_claim_mode=pure_claim_mode,
+                            preempted=True,
+                        ),
+                    )
+
+            # 3b. 按固定类序 + 同类品质序（橙 → 紫 → 蓝）排序全部可派候选图钉
+            def _pin_eff_type(p: RadarPin) -> RadarEventType:
+                return type_overrides.get(p.slot_key, p.event_type)
+
+            candidates = [
+                p
+                for p in scan.pins
+                if p.state is RadarPinState.IDLE
+                and state_overrides.get(p.slot_key, p.state) is RadarPinState.IDLE
+                and _pin_eff_type(p) is not RadarEventType.UNKNOWN
+                and sub_enabled.get(_pin_eff_type(p), False)
+            ]
+            candidates.sort(
+                key=lambda p: (
+                    _pin_eff_type(p).priority_rank,
+                    p.quality.priority_rank,
+                    p.y,
+                    p.x,
+                )
+            )
+
+            for cand in candidates:
+                if gasoline_exhausted or no_idle_fleets:
+                    break
+                eff_type = _pin_eff_type(cand)
+                eff_title = title_overrides.get(cand.slot_key, cand.title or eff_type.default_title)
+
+                # 救援难民 30 分钟会话内防重入冷却
+                if eff_type is RadarEventType.REFUGEE and self._session_state.is_refugee_cooling(
+                    cycle_key, cand.slot_key, eff_title, now_ms=ctx.now_ms()
+                ):
+                    continue
+
+                # 确认该图钉在当前海图帧仍为空闲态
+                live_pin = next(
+                    (p for p in scan.pins if p.slot_key == cand.slot_key and p.state is RadarPinState.IDLE),
+                    None,
+                )
+                if live_pin is None:
+                    continue
+
+                _io.raise_if_interrupted(ctx)
+                sel = self._navigator.select_pin(ctx, (live_pin.x, live_pin.y), frame=map_frame)
+                if not sel.selected or sel.frame is None:
+                    warnings.append(f"选中图钉 {eff_title}（{cand.slot_key}）失败，跳过")
+                    continue
+                if not sel.bottom_card_open:
+                    map_frame, scan = _handle_unopened_pin_selection(live_pin, sel.frame, eff_title)
+                    continue
+
+                card = parse_bottom_card(ctx, sel.frame)
+                if card.canonical_title:
+                    eff_title = card.canonical_title
+                    title_overrides[cand.slot_key] = eff_title
+                if card.event_type is not RadarEventType.UNKNOWN:
+                    eff_type = card.event_type
+                    type_overrides[cand.slot_key] = eff_type
+
+                if card.in_progress:
+                    state_overrides[cand.slot_key] = RadarPinState.IN_PROGRESS
+                    map_frame = self._collapse_bottom_card(ctx)
+                    scan = scan_radar_map(ctx, map_frame)
+                    continue
+
+                if not sub_enabled.get(eff_type, False):
+                    map_frame = self._collapse_bottom_card(ctx)
+                    scan = scan_radar_map(ctx, map_frame)
+                    continue
+
+                if eff_type is RadarEventType.REFUGEE and self._session_state.is_refugee_cooling(
+                    cycle_key, cand.slot_key, eff_title, now_ms=ctx.now_ms()
+                ):
+                    map_frame = self._collapse_bottom_card(ctx)
+                    scan = scan_radar_map(ctx, map_frame)
+                    continue
+
+                if card.go_pt is None:
+                    warnings.append(f"图钉 {eff_title} 未定位到「前往」圆钮，跳过")
+                    map_frame = self._collapse_bottom_card(ctx)
+                    scan = scan_radar_map(ctx, map_frame)
+                    continue
+
+                # 点击原地圆形「前往」跳转世界大地图目标弹窗
+                if not self._click_radar_with_proof(
+                    ctx, sel.frame, card.go_pt, label=f"world_radar:go:{cand.slot_key}"
+                ):
+                    warnings.append(f"图钉 {eff_title} 点击「前往」未能签发强上下文证明，跳过")
+                    map_frame = self._collapse_bottom_card(ctx)
+                    scan = scan_radar_map(ctx, map_frame)
+                    continue
+
+                popup_frame = _io.capture(ctx)
+                # 三级故障隔离：检出高危 `购买 💎` 付费子卡直接穿透安全熔断（绝不盲点退出）
+                overlay = self._classify_overlay(ctx, popup_frame)
+                if overlay is not None and overlay.kind == "paid_hazard_subcard":
+                    await self._trip_paid_hazard_breaker(ctx, popup_frame, overlay.detail or "购买💎")
+
+                # 大地图零弹窗读取当前舰队三态与粗汽油
+                world_status = self._fleet.read_world_status(ctx, popup_frame)
+                if world_status is not None:
+                    latest_world_status = world_status
+                    if world_status.coarse_gasoline is not None:
+                        latest_gasoline = world_status.coarse_gasoline
+                    for slot in world_status.slots:
+                        if slot.state is FleetState.MARCHING and slot.march_remaining_s is not None:
+                            done_ms = ctx.now_ms() + (slot.march_remaining_s + MARCH_WAKE_BUFFER_S) * 1000
+                            if earliest_march_done_ms is None or done_ms < earliest_march_done_ms:
+                                earliest_march_done_ms = done_ms
+
+                popup_lines = _io.ocr_lines(ctx, popup_frame, WORLD_POPUP_SCAN_ROI, roi_name="world_popup_scan")
+
+                skip_reason: str | None = None
+                mission: DispatchMission | None = None
+
+                # 粗汽油 < 500 立即中止剩余派兵
+                if (
+                    world_status is not None
+                    and world_status.coarse_gasoline is not None
+                    and world_status.coarse_gasoline < self._fleet.petrol_per_fleet
+                ):
+                    gasoline_exhausted = True
+                    skip_reason = f"汽油不足（当前约 {world_status.coarse_gasoline} < {self._fleet.petrol_per_fleet}）"
+
+                # 救援难民：仅大地图弹窗正向亮绿白名单直判，严禁点击物品图标
+                if skip_reason is None and eff_type is RadarEventType.REFUGEE:
+                    ref_assess = assess_refugee_popup_sufficiency(popup_frame.frame_bgr, popup_lines)
+                    refugee_observations[cand.slot_key] = [
+                        {
+                            "id": f"slot-{idx + 1}",
+                            "name": f"需求槽{idx + 1}",
+                            "count": None,
+                            "inventory": None,
+                            "sufficient": ok,
+                        }
+                        for idx, ok, _ in ref_assess.slot_verdicts
+                    ]
+                    if not ref_assess.sufficient:
+                        self._session_state.set_refugee_cooldown(
+                            cycle_key, cand.slot_key, eff_title, now_ms=ctx.now_ms()
+                        )
+                        skip_reason = f"{ref_assess.reason}（已施加 30 分钟防重入冷却）"
+
+                # 构造派兵任务并执行开窗前零弹窗预检
+                if skip_reason is None:
+                    margin_pct = self._fleet.power_margin_pct(ctx)
+                    if eff_type is RadarEventType.PIRATE:
+                        rec_power = parse_recommended_power(popup_lines)
+                        power_observations[cand.slot_key] = rec_power
+                        mission = DispatchMission(
+                            kind=DispatchKind.REPEL_PIRATES,
+                            recommended_power=rec_power,
+                            power_margin_pct=margin_pct,
+                        )
+                    elif eff_type is RadarEventType.FIXED:
+                        rec_power = parse_recommended_power(popup_lines)
+                        power_observations[cand.slot_key] = rec_power
+                        mission = DispatchMission(
+                            kind=DispatchKind.LOUIS_TRACE,
+                            recommended_power=rec_power,
+                            power_margin_pct=margin_pct,
+                        )
+                    else:
+                        mission = DispatchMission(kind=DispatchKind.NON_COMBAT, power_margin_pct=margin_pct)
+
+                    if world_status is not None:
+                        verdict = self._fleet.precheck(ctx, mission, world_status)
+                        if not verdict.proceed:
+                            if eff_type is RadarEventType.FIXED and world_status.idle_count == 0:
+                                recall = self._fleet.recall_mining_fleets(
+                                    ctx, required_power=mission.power_threshold()
+                                )
+                                skip_reason = f"{verdict.reason}；{recall.reason}"
+                            else:
+                                skip_reason = verdict.reason
+                            if (
+                                (latest_gasoline is not None and latest_gasoline < self._fleet.petrol_per_fleet)
+                                or (
+                                    "战力门槛" not in verdict.reason
+                                    and ("不足单队耗油" in verdict.reason or "汽油不足" in verdict.reason or "汽油余额" in verdict.reason)
+                                )
+                            ):
+                                gasoline_exhausted = True
+                            elif "无空闲" in verdict.reason and eff_type is not RadarEventType.FIXED:
+                                no_idle_fleets = True
+
+                # 通过预检：签发 `world_target_cta` 强证明点击白名单动作钮并走 `WorldFleetService.dispatch`
+                if skip_reason is None and mission is not None:
+                    ports = _io.require_ports(ctx)
+                    cta_issuer = getattr(ports.vision, "issue_world_target_cta_proof", None)
+                    ctx_clicker = getattr(ports.input_driver, "click_with_context_proof", None)
+                    cta_proof = (
+                        cta_issuer(
+                            popup_frame.frame_bgr,
+                            frame_id=popup_frame.frame_id,
+                            action_words=eff_type.expected_cta_words,
+                        )
+                        if callable(cta_issuer)
+                        else None
+                    )
+                    if cta_proof is None or not callable(ctx_clicker):
+                        skip_reason = f"未验明目标弹窗白名单动作钮（期望 {'/'.join(eff_type.expected_cta_words)}）"
+                    else:
+                        _io.raise_if_interrupted(ctx)
+                        ctx_clicker(cta_proof, label=f"world_radar:cta:{cta_proof.action_word}")
+                        _io.sleep_hard_interruptible(ctx, _io.settle_s(ctx))
+                        outcome = self._fleet.dispatch(ctx, mission)
+                        if outcome.snapshot is not None and outcome.snapshot.gasoline_balance is not None:
+                            latest_gasoline = outcome.snapshot.gasoline_balance
+                        if outcome.dispatched and outcome.evidence is not None:
+                            dispatched_total += 1
+                            state_overrides[cand.slot_key] = RadarPinState.IN_PROGRESS
+                            evidences.append(outcome.evidence)
+                            # 读一次出征后世界大地图舰队条获取行军倒计时（用于精确 WAITING_SCHEDULE）
+                            post_frame = _io.capture(ctx)
+                            post_ws = self._fleet.read_world_status(ctx, post_frame)
+                            if post_ws is not None:
+                                latest_world_status = post_ws
+                                if post_ws.coarse_gasoline is not None and latest_gasoline is None:
+                                    latest_gasoline = post_ws.coarse_gasoline
+                                for slot in post_ws.slots:
+                                    if slot.state is FleetState.MARCHING and slot.march_remaining_s is not None:
+                                        done_ms = ctx.now_ms() + (slot.march_remaining_s + MARCH_WAKE_BUFFER_S) * 1000
+                                        if earliest_march_done_ms is None or done_ms < earliest_march_done_ms:
+                                            earliest_march_done_ms = done_ms
+                        else:
+                            skip_reason = outcome.reason or "选队出征未通过双保险校验"
+                            if (
+                                (latest_gasoline is not None and latest_gasoline < self._fleet.petrol_per_fleet)
+                                or (
+                                    "战力门槛" not in skip_reason
+                                    and ("不足单队耗油" in skip_reason or "汽油不足" in skip_reason or "汽油余额" in skip_reason)
+                                )
+                            ):
+                                gasoline_exhausted = True
+                            elif "无空闲" in skip_reason and eff_type is not RadarEventType.FIXED:
+                                no_idle_fleets = True
+
+                if skip_reason is not None:
+                    warnings.append(f"跳过{eff_title}：{skip_reason}")
+
+                # 非阻塞：每枚处理完毕立即回到海图继续下一枚，并在安全检查点检测软抢占
+                returned = self._return_to_radar_map(ctx)
+                if returned is None:
+                    cur_f = _io.capture(ctx)
+                    ov = self._classify_overlay(ctx, cur_f)
+                    if ov is not None and ov.kind == "paid_hazard_subcard":
+                        await self._trip_paid_hazard_breaker(ctx, cur_f, ov.detail or "购买💎")
+                    _publish_output(scan)
+                    return TaskExecutionDraft.degraded(
+                        "处理单枚图钉后未能返回联盟情报海图，转局部任务降级交由 exit_gate 规范撤退",
+                        claimed_made_progress=bool(evidences),
+                        action_evidences=evidences,
+                        event=self._build_summary_event(
+                            claimed=claimed_total,
+                            dispatched=dispatched_total,
+                            warnings=warnings,
+                            pure_claim_mode=pure_claim_mode,
+                        ),
+                    )
+                map_frame = returned
+                scan = scan_radar_map(ctx, map_frame)
+
+                _io.raise_if_interrupted(ctx)
+                if ctx.should_preempt():
+                    _publish_output(scan)
+                    return TaskExecutionDraft.preempted(
+                        claimed_made_progress=bool(evidences),
+                        action_evidences=evidences,
+                        event=self._build_summary_event(
+                            claimed=claimed_total,
+                            dispatched=dispatched_total,
+                            warnings=warnings,
+                            pure_claim_mode=pure_claim_mode,
+                            preempted=True,
+                        ),
+                    )
+
+        # --------------------------------------------------------------
+        # Step 4: 诚实运行快照、单条汇总事件与三类不破休眠 WAITING_SCHEDULE 分流
+        # --------------------------------------------------------------
+        _publish_output(scan)
+        summary_event = self._build_summary_event(
+            claimed=claimed_total,
+            dispatched=dispatched_total,
+            warnings=warnings,
+            pure_claim_mode=pure_claim_mode,
+        )
+        now_ms = ctx.now_ms()
+        next_refresh = scan.next_refresh_at_ms
+
+        # 若本轮有待领奖点击连续未消且零净产出，诚实回报 unmet_goal_without_progress（防假阳性）
+        if no_change_attempts > 0 and not evidences:
+            return TaskExecutionDraft.completed(
+                finish_scope=FinishScope.CYCLE,
+                claimed_made_progress=False,
+                unmet_goal_without_progress=True,
+                no_change_attempts=no_change_attempts,
+                no_change_limit_hit=(no_change_attempts >= MAX_SAME_PIN_CLAIM_NO_CHANGE),
+                event=summary_event,
+            )
+
+        has_in_progress = (
+            dispatched_total > 0
+            or any(
+                state_overrides.get(p.slot_key, p.state) is RadarPinState.IN_PROGRESS
+                for p in scan.pins
+            )
+            or (
+                latest_world_status is not None
+                and any(s.state is FleetState.MARCHING for s in latest_world_status.slots)
+            )
+        )
+
+        # 分流 1：汽油 < 500 中止剩余可派；若同时有在途/新派行军，保留更早的 0 耗油领奖唤醒时机
+        if gasoline_exhausted:
+            wake_at = now_ms + GASOLINE_SHORTAGE_WAKE_MS
+            if earliest_march_done_ms is not None and earliest_march_done_ms > now_ms:
+                wake_at = min(wake_at, earliest_march_done_ms)
+            elif has_in_progress:
+                wake_at = min(wake_at, now_ms + (DEFAULT_IN_PROGRESS_ESTIMATE_S + MARCH_WAKE_BUFFER_S) * 1000)
+            if next_refresh is not None and next_refresh > now_ms:
+                wake_at = min(wake_at, next_refresh)
+            return TaskExecutionDraft.waiting_schedule(
+                wake_at_ms=wake_at,
+                persistent=False,
+                wait_summary="世界汽油不足 500，等待恢复后重试",
+                claimed_made_progress=bool(evidences),
+                action_evidences=evidences,
+                event=summary_event,
+            )
+
+        # 分流 2：仍有在途行军/进行中图钉（含本轮新派）-> min(最早完成 + 15s, nextRefreshAt), persistent=False
+        if has_in_progress:
+            wake_at = (
+                earliest_march_done_ms
+                if earliest_march_done_ms is not None and earliest_march_done_ms > now_ms
+                else now_ms + (DEFAULT_IN_PROGRESS_ESTIMATE_S + MARCH_WAKE_BUFFER_S) * 1000
+            )
+            if next_refresh is not None and next_refresh > now_ms:
+                wake_at = min(wake_at, next_refresh)
+            return TaskExecutionDraft.waiting_schedule(
+                wake_at_ms=wake_at,
+                persistent=False,
+                wait_summary="联盟情报任务进行中，待完成后收割领奖",
+                claimed_made_progress=bool(evidences),
+                action_evidences=evidences,
+                event=summary_event,
+            )
+
+        # 分流 3：无在途且全清/全跳过 -> nextRefreshAt (persistent=True)；无有效刷新时间时诚实 verified_noop
+        if next_refresh is not None and next_refresh > now_ms:
+            return TaskExecutionDraft.waiting_schedule(
+                wake_at_ms=next_refresh,
+                persistent=True,
+                wait_summary="联盟情报已清空或无可执行项，等待下次周期刷新",
+                claimed_made_progress=bool(evidences),
+                action_evidences=evidences,
+                event=summary_event,
+            )
+
+        return TaskExecutionDraft.completed(
+            finish_scope=FinishScope.CYCLE,
+            claimed_made_progress=bool(evidences),
+            action_evidences=evidences,
+            verified_noop=(not evidences),
+            verified_noop_reason=("海图无可执行情报" if not evidences else ""),
+            event=summary_event,
+        )
+
+    # ------------------------------------------------------------------
+    # Stage 6: withdraw（幂等规范撤退，委托 WorldNavigator；硬中断零点击穿透）
+    # ------------------------------------------------------------------
+
+    async def withdraw(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        reason: WithdrawReason,
+        session: Any = None,
+    ) -> None:
+        _ = (reason, session)
+        _io.raise_if_interrupted(ctx)
+        # 若领奖结算遮罩恰巧残留，先点安全空白关闭一次再走 WorldNavigator 幂等分层退路
+        frame = _io.capture(ctx)
+        if not _io.is_clean_hud(ctx, frame) and is_reward_overlay(ctx, frame):
+            _io.click(ctx, RADAR_REWARD_DISMISS_PT, label="world_radar:withdraw_dismiss_reward")
+        self._navigator.withdraw(ctx)
+
+
+class WorldRadarModule(BaseGameplayModule):
+    """联盟情报薄宿主模块：仅负责模块注册、暴露 `WorldRadarTask`、`build_card` 与护栏恢复清理。"""
+
+    descriptor = ModuleDescriptor(
+        module_id=WORLD_RADAR_MODULE_ID,
+        domain="world",
+        target_card=WORLD_RADAR_TARGET_CARD,
+        priority=30,
+    )
+
+    tasks: tuple[TaskDescriptor, ...] = (WorldRadarTask.descriptor,)
+
+    def __init__(
+        self,
+        *,
+        navigator: WorldNavigator | None = None,
+        fleet_service: WorldFleetService | None = None,
+    ) -> None:
+        self._navigator = navigator if navigator is not None else WorldNavigator()
+        self._fleet = fleet_service if fleet_service is not None else WorldFleetService()
+        self._session_state = _RadarSessionState()
+        self._task = WorldRadarTask(
+            navigator=self._navigator,
+            fleet_service=self._fleet,
+            session_state=self._session_state,
+        )
+        self.units: tuple[AutonomousTaskUnit, ...] = (self._task,)
+
+    @property
+    def radar_task(self) -> WorldRadarTask:
+        return self._task
+
+    def on_guard_recovered(
+        self,
+        ctx: CycleContext,
+        *,
+        clear_ephemeral_schedules: bool = False,
+    ) -> None:
+        _ = (ctx, clear_ephemeral_schedules)
+        self._fleet.invalidate_cache()
+        self._session_state.clear()
+
+    def build_card(self, ctx: CycleContext) -> CardContribution:
+        now_ms = ctx.now_ms()
+        raw = ctx.get_module_output(WORLD_RADAR_MODULE_ID)
+        out = raw if isinstance(raw, WorldRadarOutput) else None
+
+        if out is None:
+            world_projection = {
+                "schemaVersion": 1,
+                "serverTime": now_ms // 1000,
+                "resources": {"known": False, "data": None},
+                "fleet": {"known": False, "data": None},
+                "radar": {"known": False, "data": None},
+                "reports": {"known": False, "data": None},
+                "cargo": {"known": False, "data": None},
+                "chipMine": {"known": False, "data": None},
+                "boss": {"known": False, "data": None},
+                "pirate": {"known": False, "data": None},
+                "resField": {"known": False, "data": None},
+                "cityWar": {"known": False, "data": None},
+            }
+            return CardContribution(
+                card_name=WORLD_RADAR_TARGET_CARD,
+                module_id=WORLD_RADAR_MODULE_ID,
+                updated_at=now_ms,
+                latest={
+                    "ts": now_ms,
+                    "status": "info",
+                    "title": "联盟情报子模块已接入",
+                    "desc": "等待首次进海图巡检后诚实回填情报等级、图钉与舰队状态。",
+                },
+                header_stats=[
+                    {"label": "联盟情报", "value": "待巡检"},
+                    {"label": "待领奖", "value": "--"},
+                ],
+                raw_layout={
+                    "schemaVersion": 2,
+                    "projection": {"world": world_projection},
+                },
+            )
+
+        fleet_known = len(out.fleet_items) > 0
+        world_projection = {
+            "schemaVersion": 1,
+            "serverTime": out.observed_at_ms // 1000,
+            "resources": {
+                "known": out.gasoline is not None,
+                "data": (
+                    {"techPoint": None, "seed": None, "gasoline": out.gasoline}
+                    if out.gasoline is not None
+                    else None
+                ),
+            },
+            "fleet": {
+                "known": fleet_known,
+                "data": {"current": list(out.fleet_items), "previous": []} if fleet_known else None,
+            },
+            "radar": {
+                "known": True,
+                "data": {
+                    "level": out.level,
+                    "levelProgress": out.level_progress.to_dict() if out.level_progress is not None else None,
+                    "nextRefreshAt": out.next_refresh_at_ms,
+                    "claimableCount": out.claimable_count,
+                    "petrolPerFleet": self._fleet.petrol_per_fleet,
+                    "items": list(out.radar_items),
+                },
+            },
+            "reports": {"known": False, "data": None},
+            "cargo": {"known": False, "data": None},
+            "chipMine": {"known": False, "data": None},
+            "boss": {"known": False, "data": None},
+            "pirate": {"known": False, "data": None},
+            "resField": {"known": False, "data": None},
+            "cityWar": {"known": False, "data": None},
+        }
+
+        level_text = f"Lv.{out.level}" if out.level is not None else "Lv.--"
+        prog_text = (
+            f"{out.level_progress.current}/{out.level_progress.max}"
+            if out.level_progress is not None
+            else "--"
+        )
+        summary_parts: list[str] = [f"情报 {level_text} ({prog_text})"]
+        if out.claimed_count > 0:
+            summary_parts.append(f"领奖 {out.claimed_count}")
+        if out.dispatched_count > 0:
+            summary_parts.append(f"出征 {out.dispatched_count}")
+        if out.empty_map:
+            summary_parts.append("海图已清空")
+        status = "success" if (out.claimed_count > 0 or out.dispatched_count > 0) else "info"
+        return CardContribution(
+            card_name=WORLD_RADAR_TARGET_CARD,
+            module_id=WORLD_RADAR_MODULE_ID,
+            updated_at=out.observed_at_ms,
+            latest={
+                "ts": out.observed_at_ms,
+                "status": status,
+                "title": " · ".join(summary_parts),
+                "desc": "；".join(out.skipped_notes[:2]) if out.skipped_notes else "零无效切屏诚实投影",
+            },
+            header_stats=[
+                {"label": "情报等级", "value": level_text, "color": "blue"},
+                {"label": "升级进度", "value": prog_text},
+                {"label": "待领奖", "value": f"{out.claimable_count} 枚"},
+                {"label": "可见图钉", "value": f"{len(out.radar_items)} 枚"},
+            ],
+            raw_layout={
+                "schemaVersion": 2,
+                "projection": {"world": world_projection},
+            },
+        )
+
+
+__all__ = [
+    "GASOLINE_SHORTAGE_WAKE_MS",
+    "MAX_CLAIMS_PER_RUN",
+    "MAX_CLAIM_ROUNDS",
+    "MAX_SAME_PIN_CLAIM_NO_CHANGE",
+    "REFUGEE_COOLDOWN_MS",
+    "WORLD_RADAR_MODULE_ID",
+    "WORLD_RADAR_TARGET_CARD",
+    "WORLD_RADAR_TASK_ID",
+    "WorldRadarModule",
+    "WorldRadarOutput",
+    "WorldRadarTask",
+]

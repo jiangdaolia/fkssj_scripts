@@ -6,7 +6,9 @@
 2. 非 前往获取 上下文检出 NPC 对白或白色引导手指，零点击立即要求触发安全熔断；
 3. P0（所需产品不足）-> P1（祝贺遮罩 / 离线收益 / 明确安全 ✕）-> P2（无 ✕ 跨天海报 今日不再弹出 + 左侧暗区）
    -> P3（红返回 / 回基地）严格按优先级消解；
-4. 单次门禁封顶 6 步、连续 2 步画面无变化或防抖复检后仍未命中白名单的未知遮挡，零盲点试探点击并触发安全熔断。
+4. 单次门禁封顶 6 步、连续 2 步画面无变化或防抖复检后仍未命中白名单的未知遮挡，零盲点试探点击并触发安全熔断；
+5. （ADR-0013）在 P1a/P1b/P2/P2b 安全清场之后、P3 之前消解 5 类已实证零付费世界/海图浮层（海图底卡 / [i] 规则卡 / 大地图目标弹窗 /
+   选择舰队左上安全外区 / 远征舰队详情下方暗区）；检出真实世界卡片内的 `购买` + 钻石/直购双特征高危付费子卡则零点击安全熔断。
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ from backend.vision.ports import (
     OperationInterruptedError,
     PlatformPorts,
 )
+from backend.vision.world_safety import WorldOverlayClassification
 
 # 标准 894×1674 基准坐标系下的弹窗与引导识别 ROI
 NPC_DIALOGUE_ROI: tuple[int, int, int, int] = (70, 1180, 825, 1490)
@@ -118,6 +121,7 @@ class FaultCode(str, Enum):
     WINDOW_FOREGROUND_FAILED = "WINDOW_FOREGROUND_FAILED"
     RECONNECT_EXHAUSTED = "RECONNECT_EXHAUSTED"
     BUILDING_LOCATION_DEGRADED = "BUILDING_LOCATION_DEGRADED"
+    PAID_HAZARD_SUBCARD = "PAID_HAZARD_SUBCARD"
 
 
 @dataclass(frozen=True)
@@ -151,6 +155,14 @@ class GateResolutionAction:
     detail: str = ""
 
 
+class _PaidHazardDetected(Exception):
+    """内部信号：当前帧检出高危 `购买 💎` 付费子卡，立即零点击安全熔断。"""
+
+    def __init__(self, detail: str) -> None:
+        self.detail = detail
+        super().__init__(detail)
+
+
 @dataclass(frozen=True)
 class HudGateResult:
     """干净 HUD 门禁执行结果。"""
@@ -177,7 +189,7 @@ def compute_canvas_frame_mad(prev_frame_ref: np.ndarray, curr_frame_ref: np.ndar
 
 
 class HudGate:
-    """基地干净 HUD 四锚点门禁与 P0–P3 严格白名单消解器。"""
+    """基地干净 HUD 四锚点门禁与 P0–P3 严格白名单消解器（含 5 类世界/海图零付费浮层确定性清场）。"""
 
     def __init__(
         self,
@@ -287,6 +299,42 @@ class HudGate:
             return self.ports.vision.match_ui_anchor(frame.frame_bgr, anchor_name)
         except KeyError:
             return None
+
+    def _classify_world_overlay(self, frame: CapturedFrame) -> WorldOverlayClassification | None:
+        classifier = getattr(self.ports.vision, "classify_world_overlay", None)
+        if not callable(classifier):
+            return None
+        return classifier(frame.frame_bgr, frame_id=frame.frame_id)
+
+    def _paid_hazard_breaker(
+        self,
+        *,
+        frame: CapturedFrame,
+        actions: list[GateResolutionAction],
+        detail: str,
+        account_id: int | None,
+        epoch: str,
+        stage: str,
+    ) -> HudGateResult:
+        reason = f"检出高危付费子卡（{detail}），严禁走普通大地图弹窗退路，零点击触发安全熔断"
+        self._log_trajectory(
+            account_id=account_id,
+            epoch=epoch,
+            stage=stage,
+            action="paid_hazard_subcard",
+            outcome="circuit_breaker",
+            detail=reason,
+            meta={"frameId": frame.frame_id, "steps": len(actions)},
+        )
+        return HudGateResult(
+            passed=False,
+            steps_taken=len(actions),
+            actions=tuple(actions),
+            requires_circuit_breaker=True,
+            fault_code=FaultCode.PAID_HAZARD_SUBCARD,
+            reason=reason,
+            last_frame=frame,
+        )
 
     def _log_trajectory(
         self,
@@ -453,6 +501,20 @@ class HudGate:
                     ((CROSS_DAY_LEFT_DIM_PT[0], CROSS_DAY_LEFT_DIM_PT[1], None),),
                 )
 
+        # P1w: 已实证零付费世界/海图浮层（海图底卡 / [i] 规则卡 / 大地图目标弹窗 / 选择舰队 / 远征舰队详情）；
+        # 置于 P1a/P1b/P2/P2b 之后、P3a 之前，绝不劫持既有安全清场；高危 `购买 💎` 子卡零点击安全熔断
+        world_overlay = self._classify_world_overlay(frame)
+        if world_overlay is not None:
+            if world_overlay.kind == "paid_hazard_subcard" or world_overlay.dismiss_pt is None:
+                raise _PaidHazardDetected(world_overlay.detail or world_overlay.kind)
+            wx, wy = world_overlay.dismiss_pt
+            return (
+                "P1",
+                f"dismiss_world_overlay:{world_overlay.kind}",
+                world_overlay.detail,
+                ((float(wx), float(wy), None),),
+            )
+
         # P3a: 左下角红色返回箭头按钮（退出子面板）
         red_match = self._safe_match_anchor(frame, "red_back_btn")
         if (red_match is not None and red_match.matched) or has_red_back_btn(frame.frame_bgr):
@@ -618,7 +680,13 @@ class HudGate:
                 )
 
             # 5. 按 P0–P3 严格白名单分类当前遮挡
-            plan = self._classify_p0_to_p3(frame)
+            try:
+                plan = self._classify_p0_to_p3(frame)
+            except _PaidHazardDetected as hazard:
+                return self._paid_hazard_breaker(
+                    frame=frame, actions=actions, detail=hazard.detail,
+                    account_id=account_id, epoch=epoch, stage=stage,
+                )
             if plan is None:
                 # 未知遮挡：先等待防抖再抓一帧复检，复检仍未知则零盲点试探直接触发安全熔断
                 self._sleep_interruptible(self.config.debounce_delay_s)
@@ -658,7 +726,13 @@ class HudGate:
 
                 frame = recheck_frame
                 hud_check = recheck_hud
-                plan = self._classify_p0_to_p3(frame)
+                try:
+                    plan = self._classify_p0_to_p3(frame)
+                except _PaidHazardDetected as hazard:
+                    return self._paid_hazard_breaker(
+                        frame=frame, actions=actions, detail=hazard.detail,
+                        account_id=account_id, epoch=epoch, stage=stage,
+                    )
                 if plan is None:
                     reason = (
                         "防抖复检后仍检测到未命中 P0–P3 白名单的未知遮挡，"

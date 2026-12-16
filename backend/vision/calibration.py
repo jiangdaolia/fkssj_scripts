@@ -1,15 +1,22 @@
-"""基准画布常量、9 类高危付费硬黑名单、外海安全多边形掩码与画布归一化工具。
+"""基准画布常量、10 类高危付费硬黑名单（Layer A/B/C 三层分级）、强上下文证明、外海安全多边形掩码与画布归一化工具。
 
 所有像素坐标均基于《疯狂水世界》macOS WeChat.app 收起左侧福利边栏的标准 2.0x Retina 整窗基准：
 - 基准整窗：894 × 1674 px（顶部白色标题栏 88 px；严格 9:16 游戏画布 894 × 1586 px）
 - 展开左侧福利边栏态：左侧边栏宽 828 px，总宽 1722 × 1674 px，取右侧 894 × 1586 px 为游戏画布
 - 跨面板物品中心核缩放索引：factory=1.00, resident=0.85, cargo=0.80, guild=0.85
+
+防误充三层分级（ADR-0013 局部演进 ADR-0001）：普通点击/拖拽对 10 类禁区 100% 零豁免；Layer A 任何证明永不豁免；
+仅 OpenCVVisionPipeline 签发的单帧单次 `StrongContextProof` 可放行 Layer B/C 内单点。
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import itertools
 import math
+import secrets
+import threading
+from types import MappingProxyType
 from typing import Literal, Mapping, Sequence
 
 import cv2
@@ -214,6 +221,323 @@ class VerifiedAnchorProof:
         )
 
 
+# ---------------------------------------------------------------------------
+# 10 类防误充禁区三层分级（ADR-0013 局部演进 ADR-0001）
+# ---------------------------------------------------------------------------
+
+ForbiddenZoneLayer = Literal["A", "B", "C"]
+
+# Layer A —— 全局永不豁免区：任何证明、任何场景永远 100% 绝对拦截
+LAYER_A_GLOBAL_ZONES: frozenset[str] = frozenset({"top_diamond_bar"})
+# Layer B —— 背景右侧可遮挡列：模态控件证明或强上下文证明可单帧单点放行
+LAYER_B_SHADOWABLE_ZONES: frozenset[str] = frozenset({SHADOWABLE_BACKGROUND_ZONE})
+# Layer C —— 他屏局部付费区：仅在工厂/农田/试炼/缺货/储量/居民特定面板生效，
+# 普通点击与单点模态证明继续 100% 拦截，仅强上下文证明可单帧单点放行
+LAYER_C_LOCAL_PAID_ZONES: frozenset[str] = frozenset(
+    name
+    for name in REQUIRED_FORBIDDEN_ZONE_NAMES
+    if name not in LAYER_A_GLOBAL_ZONES and name not in LAYER_B_SHADOWABLE_ZONES
+)
+CONTEXT_EXEMPTABLE_ZONES: frozenset[str] = LAYER_B_SHADOWABLE_ZONES | LAYER_C_LOCAL_PAID_ZONES
+
+
+def forbidden_zone_layer(name: str) -> ForbiddenZoneLayer:
+    """返回禁区所属层级；标定 YAML 中未登记的自定义禁区一律按 Layer A（永不豁免）处理。"""
+    if name in LAYER_B_SHADOWABLE_ZONES:
+        return "B"
+    if name in LAYER_C_LOCAL_PAID_ZONES:
+        return "C"
+    return "A"
+
+
+# ---------------------------------------------------------------------------
+# 强上下文证明（radar_fullscreen_map / world_target_cta）与单帧单次消费签发机构
+# ---------------------------------------------------------------------------
+
+ContextKind = Literal["radar_fullscreen_map", "world_target_cta"]
+STRONG_CONTEXT_KINDS: frozenset[str] = frozenset({"radar_fullscreen_map", "world_target_cta"})
+CONTEXT_PROOF_MAX_OFFSET_PX: float = 16.0
+# 全屏海图有效图钉区（含右侧禁区图钉如 (792, 520) 与他屏局部禁区重叠位如 (668, 955)）
+RADAR_PIN_ZONE_Y_RANGE: tuple[float, float] = (300.0, 1320.0)
+# 世界大地图目标弹窗动态动作按钮白名单动作词
+WORLD_CTA_ACTION_WORDS: tuple[str, ...] = ("打捞", "占领", "征收", "攻击", "探查", "解救")
+
+
+class ContextProofRejectedError(PermissionError):
+    """强上下文证明被拒（伪造 / 重放 / 跨帧 / 超容差 / 缺失轨迹审计）时抛出，绝不下发任何点击。"""
+
+    def __init__(self, reason: str, *, context_kind: str = "", frame_id: str = "") -> None:
+        self.reason = reason
+        self.context_kind = context_kind
+        self.frame_id = frame_id
+        super().__init__(
+            f"Strong context proof rejected ({context_kind or 'unknown'} @ {frame_id or '?'}): {reason}"
+        )
+
+
+_CONTEXT_PROOF_ISSUER_TOKEN = object()
+
+
+@dataclass(frozen=True, eq=False)
+class StrongContextProof:
+    """仅由 OpenCVVisionPipeline 基于当前实时帧多锚点正向验真后签发的强上下文证明（ADR-0013）。
+
+    安全红线：
+    1. 业务代码禁止手工构造；未经签发机构登记的副本（含 `dataclasses.replace` / `copy`）一律拒绝；
+    2. 绑定 `frame_id` 单帧单次消费：任一证明被消费或新帧签发后，该帧全部剩余证明立即作废；
+    3. 点击坐标容差 `<= 16px`；仅可豁免 Layer B/C 禁区，Layer A 任何场景永远绝对拦截。
+    """
+
+    context_kind: ContextKind
+    frame_id: str
+    x: float
+    y: float
+    anchor_scores: Mapping[str, float]
+    exempted_zones: frozenset[str]
+    nonce: str
+    action_word: str = ""
+    max_offset_px: float = CONTEXT_PROOF_MAX_OFFSET_PX
+    _issuer_token: object = field(default=None, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if self._issuer_token is not _CONTEXT_PROOF_ISSUER_TOKEN:
+            raise PermissionError(
+                "StrongContextProof 仅允许 OpenCVVisionPipeline 基于当前实时帧多锚点正向验真后签发，严禁手工构造"
+            )
+        if self.context_kind not in STRONG_CONTEXT_KINDS:
+            raise ValueError(f"Unsupported strong context kind: {self.context_kind!r}")
+        if not str(self.frame_id or "").strip():
+            raise ValueError("StrongContextProof.frame_id must be non-empty")
+        if not (0.0 <= float(self.max_offset_px) <= CONTEXT_PROOF_MAX_OFFSET_PX):
+            raise ValueError(
+                f"max_offset_px must be within [0, {CONTEXT_PROOF_MAX_OFFSET_PX}], got {self.max_offset_px}"
+            )
+        zones = frozenset(self.exempted_zones)
+        layer_a = sorted(name for name in zones if forbidden_zone_layer(name) == "A")
+        if layer_a:
+            raise PermissionError(f"Layer A 禁区永不豁免，拒绝签发：{layer_a}")
+        if self.context_kind == "radar_fullscreen_map":
+            lo, hi = RADAR_PIN_ZONE_Y_RANGE
+            if not (lo <= float(self.y) <= hi):
+                raise ValueError(f"radar_fullscreen_map 目标点 y={self.y} 超出图钉有效区 [{lo}, {hi}]")
+        object.__setattr__(self, "exempted_zones", zones)
+        object.__setattr__(
+            self,
+            "anchor_scores",
+            MappingProxyType({str(k): float(v) for k, v in dict(self.anchor_scores).items()}),
+        )
+
+    def matches_point(self, x: float, y: float) -> bool:
+        return math.hypot(float(x) - float(self.x), float(y) - float(self.y)) <= float(self.max_offset_px)
+
+
+def _proof_payload(proof: StrongContextProof) -> tuple:
+    return (
+        proof.context_kind,
+        proof.frame_id,
+        float(proof.x),
+        float(proof.y),
+        tuple(sorted(proof.exempted_zones)),
+        tuple(sorted(proof.anchor_scores.items())),
+        proof.action_word,
+        float(proof.max_offset_px),
+    )
+
+
+class _StrongContextProofAuthority:
+    """进程内唯一的强上下文证明签发/核销机构（仅供视觉管线签发、输入驱动核销）。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._salt = secrets.token_hex(8)
+        self._counter = itertools.count(1)
+        self._current_frame_id: str | None = None
+        self._outstanding: dict[str, tuple[StrongContextProof, tuple]] = {}
+
+    def issue(
+        self,
+        *,
+        context_kind: ContextKind,
+        frame_id: str,
+        x: float,
+        y: float,
+        anchor_scores: Mapping[str, float],
+        exempted_zones: frozenset[str],
+        action_word: str = "",
+    ) -> StrongContextProof:
+        with self._lock:
+            if frame_id != self._current_frame_id:
+                # 新帧签发即作废所有旧帧未消费证明（单帧绑定）
+                self._outstanding.clear()
+                self._current_frame_id = frame_id
+            nonce = f"{self._salt}-{next(self._counter)}-{secrets.token_hex(6)}"
+            proof = StrongContextProof(
+                context_kind=context_kind,
+                frame_id=frame_id,
+                x=float(x),
+                y=float(y),
+                anchor_scores=anchor_scores,
+                exempted_zones=frozenset(exempted_zones),
+                nonce=nonce,
+                action_word=action_word,
+                max_offset_px=CONTEXT_PROOF_MAX_OFFSET_PX,
+                _issuer_token=_CONTEXT_PROOF_ISSUER_TOKEN,
+            )
+            self._outstanding[nonce] = (proof, _proof_payload(proof))
+            return proof
+
+    def is_authentic(self, proof: object) -> bool:
+        return (
+            isinstance(proof, StrongContextProof)
+            and proof._issuer_token is _CONTEXT_PROOF_ISSUER_TOKEN
+            and str(proof.nonce).startswith(f"{self._salt}-")
+        )
+
+    def redeem(self, proof: object) -> StrongContextProof:
+        if not self.is_authentic(proof):
+            raise ContextProofRejectedError("非视觉管线签发的伪造证明")
+        assert isinstance(proof, StrongContextProof)
+        with self._lock:
+            entry = self._outstanding.get(proof.nonce)
+            if entry is None:
+                raise ContextProofRejectedError(
+                    "证明已被消费、已被新帧作废或从未登记（重放拦截）",
+                    context_kind=proof.context_kind,
+                    frame_id=proof.frame_id,
+                )
+            issued, payload = entry
+            if issued is not proof or payload != _proof_payload(proof):
+                raise ContextProofRejectedError(
+                    "证明副本或字段被篡改（仅接受签发机构登记的原始对象）",
+                    context_kind=proof.context_kind,
+                    frame_id=proof.frame_id,
+                )
+            if proof.frame_id != self._current_frame_id:
+                raise ContextProofRejectedError(
+                    "证明所属帧已非当前帧",
+                    context_kind=proof.context_kind,
+                    frame_id=proof.frame_id,
+                )
+            # 单帧单次消费：一次点击后画面即将变化，该帧全部剩余证明一并作废
+            self._outstanding.clear()
+            return proof
+
+
+_CONTEXT_PROOF_AUTHORITY = _StrongContextProofAuthority()
+
+
+def _issue_strong_context_proof(
+    *,
+    context_kind: ContextKind,
+    frame_id: str,
+    x: float,
+    y: float,
+    anchor_scores: Mapping[str, float],
+    exempted_zones: frozenset[str],
+    action_word: str = "",
+) -> StrongContextProof:
+    """内部受信任工厂：仅限 OpenCVVisionPipeline 在完成当前帧多锚点正向验真后调用。"""
+    return _CONTEXT_PROOF_AUTHORITY.issue(
+        context_kind=context_kind,
+        frame_id=str(frame_id),
+        x=x,
+        y=y,
+        anchor_scores=anchor_scores,
+        exempted_zones=exempted_zones,
+        action_word=action_word,
+    )
+
+
+def redeem_strong_context_proof(proof: object) -> StrongContextProof:
+    """核销（单次消费）强上下文证明；伪造 / 重放 / 跨帧 / 篡改副本一律抛出 ContextProofRejectedError。"""
+    return _CONTEXT_PROOF_AUTHORITY.redeem(proof)
+
+
+def is_authentic_strong_context_proof(proof: object) -> bool:
+    """校验对象是否为签发机构签发的强上下文证明（不消费；供离线审计记录器复核）。"""
+    return _CONTEXT_PROOF_AUTHORITY.is_authentic(proof)
+
+
+# ---------------------------------------------------------------------------
+# Layer A 在场付费区实时公告板（视觉管线发布 -> 输入驱动动态硬阻断）
+# ---------------------------------------------------------------------------
+
+LAYER_A_SCENE_HAZARD_KINDS: tuple[str, ...] = (
+    "refugee_item_diamond_buy",  # 解救难民物品来源子卡 `购买 💎`
+    "fleet_select_repair_speedup",  # `选择舰队` 右侧 `维修` / `>>` 加速列
+    "march_ring_speedup",  # 行军圆环 `加速`
+    "fleet_repair_button",  # `远征舰队详情` 等面板内 `维修` 按钮
+)
+
+
+@dataclass(frozen=True)
+class LiveLayerAHazard:
+    """当前实时帧中正向识别到的 Layer A 在场付费区矩形。"""
+
+    kind: str
+    x1: int
+    y1: int
+    x2: int
+    y2: int
+    frame_id: str = ""
+    detail: str = ""
+
+    @property
+    def zone_name(self) -> str:
+        return f"layer_a:{self.kind}"
+
+    def contains(self, x: float, y: float) -> bool:
+        return self.x1 <= x <= self.x2 and self.y1 <= y <= self.y2
+
+
+class LayerAHazardBoard:
+    """视觉管线最近一次 Layer A 在场付费区识别结果的共享公告板。
+
+    输入驱动对任何点击（普通 / 模态证明 / 强上下文证明）均先查询公告板，命中即硬阻断；
+    公告内容保持到下一次对新帧的识别覆盖为止（宁可多拦，绝不漏拦）。
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._frame_id: str | None = None
+        self._hazards: tuple[LiveLayerAHazard, ...] = ()
+
+    def publish(self, frame_id: str, hazards: Sequence[LiveLayerAHazard]) -> None:
+        with self._lock:
+            self._frame_id = str(frame_id)
+            self._hazards = tuple(hazards)
+
+    @property
+    def frame_id(self) -> str | None:
+        return self._frame_id
+
+    def snapshot(self) -> tuple[LiveLayerAHazard, ...]:
+        with self._lock:
+            return self._hazards
+
+    def check(self, x: float, y: float) -> LiveLayerAHazard | None:
+        for hazard in self.snapshot():
+            if hazard.contains(x, y):
+                return hazard
+        return None
+
+
+def check_forbidden_click_under_context(
+    x_ref: float,
+    y_ref: float,
+    *,
+    exempted_zones: Sequence[str] | frozenset[str],
+    zones: Sequence[ForbiddenClickZone] | None = None,
+) -> str | None:
+    """强上下文证明点击专用黑名单校验：仅可豁免 Layer B/C，Layer A（含未登记自定义禁区）永不豁免。"""
+    active_zones = DEFAULT_FORBIDDEN_CLICK_ZONES if zones is None else zones
+    effective_exempt = frozenset(exempted_zones) & CONTEXT_EXEMPTABLE_ZONES
+    for zone in active_zones:
+        if zone.contains(x_ref, y_ref) and zone.name not in effective_exempt:
+            return zone.name
+    return None
+
+
 def _issue_verified_anchor_proof(
     *,
     anchor_name: str,
@@ -360,6 +684,24 @@ class VisionCalibration:
             zones=self.forbidden_zones,
             exempt_zones=exempt_zones,
         )
+
+    def check_forbidden_click_under_context(
+        self,
+        x_ref: float,
+        y_ref: float,
+        *,
+        exempted_zones: Sequence[str] | frozenset[str],
+    ) -> str | None:
+        return check_forbidden_click_under_context(
+            x_ref,
+            y_ref,
+            exempted_zones=exempted_zones,
+            zones=self.forbidden_zones,
+        )
+
+    def zones_containing(self, x_ref: float, y_ref: float) -> tuple[str, ...]:
+        """返回包含该基准坐标的全部禁区名（按标定顺序）。"""
+        return tuple(zone.name for zone in self.forbidden_zones if zone.contains(x_ref, y_ref))
 
     def get_panel_scale(self, panel: str) -> float:
         if panel not in self.panel_item_scales:

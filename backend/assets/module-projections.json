@@ -901,7 +901,7 @@
         "current[].movement",
         "previous[]"
       ],
-      "render": "当前舰队从空数组区分未知；上一份舰队放在折叠明细。"
+      "render": "当前舰队从空数组区分未知；耐久有值时展示「当前/上限」，未采集时留空并展示 --；上一份舰队放在折叠明细。"
     },
     "WorldReports": {
       "evidence": "WorldReports",
@@ -1003,7 +1003,10 @@
       "evidence": "WorldRadarOverview",
       "paths": [
         "level",
+        "levelProgress.current",
+        "levelProgress.max",
         "nextRefreshAt",
+        "claimableCount",
         "items[].id",
         "items[].title",
         "items[].quality",
@@ -1014,7 +1017,7 @@
         "items[].requiredItems[]",
         "items[].rewards[]"
       ],
-      "render": "情报按状态、品质和剩余时间展示；所需物资可标库存及是否足够。"
+      "render": "角标展示「联盟情报 Lv.X」，副行展示情报等级升级进度、下次刷新倒计时与待领奖数；情报按状态、品质和剩余时间展示；所需物资可标库存及是否足够；未查看字段留空并降级为 --。"
     },
     "WorldResource": {
       "evidence": "WorldResourceOverview",

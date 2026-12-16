@@ -68,6 +68,7 @@ EXPECTED_10_CONNECTED_CARDS = frozenset(
         "联盟",
         "试炼副本",
         "福利",
+        "世界",
     }
 )
 
@@ -523,11 +524,11 @@ def test_slice1_native_10_module_projection_role_card_degradation_alert_and_even
 
     modules = assembler.assemble_cards(ctx)
 
-    # 1. 严格仅含 10 张已实现卡片，绝不含任何其余 15 张 unimplemented 卡片
+    # 1. 严格仅含 11 张已实现/部分实现卡片，绝不含任何其余 14 张 unimplemented 卡片
     active_cards = set(assembler.active_card_capabilities().keys())
     assert set(modules.keys()) == EXPECTED_10_CONNECTED_CARDS == active_cards
     unimplemented_cards = set(DEFAULT_25_CARD_MODULES) - EXPECTED_10_CONNECTED_CARDS
-    assert len(unimplemented_cards) == 15
+    assert len(unimplemented_cards) == 14
     for u in unimplemented_cards:
         assert u not in modules
 
@@ -1011,7 +1012,7 @@ async def test_slice2_real_engine_multi_round_adaptive_cooldown_hosting_window_j
             assert 300.0 <= cd_r1_s <= 600.0
             assert rt_r1["nextWakeMinAt"] <= rt_r1["nextWakeAt"] <= rt_r1["nextWakeMaxAt"]
 
-            # 校验 10 张已实现卡片零 layout.metrics + 零 unimplemented 卡片
+            # 校验已实现/部分实现卡片零 layout.metrics + 零 unimplemented 卡片 + 精确键集合
             assert set(state_after_r1["modules"].keys()) == EXPECTED_10_CONNECTED_CARDS
             for cname, cpayload in state_after_r1["modules"].items():
                 assert "metrics" not in cpayload["layout"], f"{cname} 含废弃 metrics"

@@ -504,9 +504,15 @@ export function projectModuleCards(input: ProjectModuleCardsInput): ProjectedMod
   const hiddenSet = new Set(cleanPrefs.hidden)
   const rootProjection =
     input.projectionState.modules['运行状态']?.layout?.projection ?? null
+  const fallbackWorldProjection =
+    input.projectionState.modules['世界']?.layout?.projection?.world ?? null
+  const rawWorldProj =
+    rootProjection && typeof rootProjection.world === 'object' && rootProjection.world !== null
+      ? rootProjection.world
+      : fallbackWorldProjection
   const worldProj =
-    rootProjection && typeof rootProjection.world === 'object'
-      ? (rootProjection.world as Record<string, any>)
+    rawWorldProj && typeof rawWorldProj === 'object'
+      ? (rawWorldProj as Record<string, any>)
       : null
 
   const seaKingOpen =

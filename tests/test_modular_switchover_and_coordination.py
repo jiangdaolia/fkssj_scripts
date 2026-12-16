@@ -85,6 +85,7 @@ def test_default_module_registry_and_dynamic_capabilities_without_mvp_constant()
         "island.resident",
         "welfare.daily",
         "battle.trial",
+        "world.radar",
     }
     assert set(reg.module_ids) == expected_module_ids
     assert "island.gather" not in reg
@@ -109,6 +110,7 @@ def test_default_module_registry_and_dynamic_capabilities_without_mvp_constant()
         "guild.order",
         "welfare.daily",
         "battle.trial",
+        "world.radar",
     }
     assert {k for k, v in caps.items() if v == "connected"} == expected_connected
     assert all(
@@ -430,6 +432,7 @@ async def test_gather_and_floater_resource_card_dedup_across_all_checkpoints_and
         "联盟",
         "试炼副本",
         "福利",
+        "世界",
     }
 
     await engine.stop(acc_id)

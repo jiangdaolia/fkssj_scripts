@@ -375,4 +375,37 @@ describe('Schema 声明式引擎、双向同步、@派生、NFKC 搜索与最小
     })
     expect(legacyResourcesAliasCaps.logCards['资源']).toBe('connected')
   })
+
+  it('「世界」复合卡片与后端同源聚合：零世界模块 unimplemented、仅 world.radar partial、九子面板全齐 connected、模拟引擎 mock', () => {
+    const noneCaps = deriveAccountCapabilitiesFromModules('wechat_vision', {
+      'island.basic': 'connected',
+    })
+    expect(noneCaps.logCards['世界']).toBe('unimplemented')
+
+    const radarOnlyCaps = deriveAccountCapabilitiesFromModules('wechat_vision', {
+      'world.radar': 'connected',
+    })
+    expect(radarOnlyCaps.logCards['世界']).toBe('partial')
+    expect(radarOnlyCaps.sections['world:联盟情报']).toBe('connected')
+
+    const allWorldCaps = deriveAccountCapabilitiesFromModules('wechat_vision', {
+      'world.fleet': 'connected',
+      'world.report': 'connected',
+      'world.treasureLoot': 'connected',
+      'world.chipMine': 'connected',
+      'world.worldBoss': 'connected',
+      'world.pirate': 'connected',
+      'world.radar': 'connected',
+      'world.resField': 'connected',
+      'cityWar.core': 'connected',
+    })
+    expect(allWorldCaps.logCards['世界']).toBe('connected')
+
+    const legacyWorldAliasCaps = deriveAccountCapabilitiesFromModules('wechat_vision', {
+      world: 'connected',
+    })
+    expect(legacyWorldAliasCaps.logCards['世界']).toBe('connected')
+
+    expect(buildFallbackAccountCapabilities('mock').logCards['世界']).toBe('mock')
+  })
 })

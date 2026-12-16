@@ -85,6 +85,7 @@ EXPECTED_13_MODULE_IDS: frozenset[str] = frozenset(
         "island.resident",
         "welfare.daily",
         "battle.trial",
+        "world.radar",
     }
 )
 
@@ -111,6 +112,7 @@ EXPECTED_20_TASK_IDS: frozenset[str] = frozenset(
         "welfare.daily:idle_chest",
         "welfare.daily:redeem_codes",
         "battle.trial:sweep",
+        "world.radar",
     }
 )
 
@@ -145,6 +147,7 @@ GAMEPLAY_HARDCODE_TOKENS: tuple[str, ...] = (
     "guild.order",
     "battle.trial",
     "welfare.daily",
+    "world.radar",
 )
 
 RETIRED_CYCLE_CONTEXT_FIELDS: tuple[str, ...] = (
@@ -234,8 +237,8 @@ def test_all_13_modules_20_tasks_implement_native_autonomous_contract() -> None:
     assert frozenset(reg.module_ids) == EXPECTED_13_MODULE_IDS
     all_descs = reg.all_tasks()
     all_units = reg.all_task_units()
-    assert len(all_descs) == 21
-    assert len(all_units) == 21
+    assert len(all_descs) == 22
+    assert len(all_units) == 22
     assert {t.task_id for t in all_descs} == EXPECTED_20_TASK_IDS
     assert {u.descriptor.task_id for u in all_units} == EXPECTED_20_TASK_IDS
 
@@ -274,6 +277,7 @@ def test_all_20_tasks_covered_by_offline_6_item_contract_matrix_zero_skips() -> 
         test_contract_batch_b_farm_and_factory as batch_b,
         test_contract_batch_c_fulfillment_and_daily as batch_c,
         test_factory_idle_restock_contract as idle_restock_contract,
+        test_world_radar_contract as world_radar_contract,
     )
 
     scenarios = [
@@ -301,15 +305,17 @@ def test_all_20_tasks_covered_by_offline_6_item_contract_matrix_zero_skips() -> 
         batch_c._make_cargo_berth_scenario(3),
         batch_c._make_guild_scenario(),
         batch_c._make_resident_scenario(),
+        # World (Spec #101 / Issue #105)
+        world_radar_contract._build_world_radar_scenario(),
     ]
 
     assert len(CONTRACT_MATRIX_CASE_IDS) == 6
     covered_ids = {sc.task_id for sc in scenarios}
-    assert len(scenarios) == 21
+    assert len(scenarios) == 22
     assert covered_ids == EXPECTED_20_TASK_IDS
 
     # 校验全部契约矩阵测试文件本身无 skip / skipif / xfail 豁免标记
-    for mod in (batch_a, batch_b, batch_c, idle_restock_contract):
+    for mod in (batch_a, batch_b, batch_c, idle_restock_contract, world_radar_contract):
         src_path = Path(mod.__file__)
         tree = ast.parse(src_path.read_text(encoding="utf-8"), filename=str(src_path))
         for node in ast.walk(tree):
@@ -634,8 +640,8 @@ def test_14th_custom_gameplay_module_zero_kernel_edits_e2e(
     custom_mod = _CustomExpeditionModule(runs_log)
     reg = build_default_module_registry()
     reg.register(custom_mod)
-    assert len(reg.modules) == 14
-    assert len(reg.all_tasks()) == 24
+    assert len(reg.modules) == 15
+    assert len(reg.all_tasks()) == 25
 
     assets = load_static_asset_bundle()
     base_cfg = assets.clone_default_desired_config()
@@ -1019,6 +1025,15 @@ def test_module_registry_startup_hard_validation_rejects_legacy_and_incomplete_m
             },
             [],
         ),
+        # STANDALONE（联盟情报，一步进海图正交验真 + dry-run 规范撤退，零硬前置）
+        (
+            "world.radar",
+            {
+                "radar_title": [OcrLine("联盟情报7级", 0.99, (4, 4, 220, 50))],
+                "radar_refresh_top": [OcrLine("下次刷新时间 00:40:30", 0.99, (4, 4, 300, 36))],
+            },
+            ["--no-deps"],
+        ),
     ],
 )
 def test_cli_run_task_offline_smoke_representative_real_tasks(
@@ -1033,13 +1048,18 @@ def test_cli_run_task_offline_smoke_representative_real_tasks(
     clean_hud = synthesize_clean_hud_frame(tpl_store)
 
     # 合成带返回/关闭锚点的面板帧，用于 leaves_clean_hud=True 任务的 dry-run 进场验真与自动撤退
-    panel_frame = np.full((REF_WIN_H, REF_WIN_W, 3), (62, 58, 72), dtype=np.uint8)
-    for anchor_name in ("red_back_btn", "trade_close_x"):
-        anchor = tpl_store.get_ui_anchor(anchor_name)
-        th, tw = anchor.image_bgr.shape[:2]
-        cx, cy = anchor.roi.center
-        x1, y1 = cx - tw // 2, cy - th // 2
-        panel_frame[y1 : y1 + th, x1 : x1 + tw] = anchor.image_bgr
+    if task_id == "world.radar":
+        from tests.helpers.world_safety_frames import make_radar_map_frame
+
+        panel_frame = make_radar_map_frame(tpl_store, red_back=True)
+    else:
+        panel_frame = np.full((REF_WIN_H, REF_WIN_W, 3), (62, 58, 72), dtype=np.uint8)
+        for anchor_name in ("red_back_btn", "trade_close_x"):
+            anchor = tpl_store.get_ui_anchor(anchor_name)
+            th, tw = anchor.image_bgr.shape[:2]
+            cx, cy = anchor.roi.center
+            x1, y1 = cx - tw // 2, cy - th // 2
+            panel_frame[y1 : y1 + th, x1 : x1 + tw] = anchor.image_bgr
 
     db_path = tmp_path / f"smoke_{task_id.replace(':', '_')}.db"
     store = StateStore(db_path)
@@ -1053,6 +1073,7 @@ def test_cli_run_task_offline_smoke_representative_real_tasks(
     cfg["gather"]["floater"] = True
     cfg["gather"]["floaterCollectWhenFull"] = True
     cfg["battle"]["trial"]["enabled"] = True
+    cfg["world"]["radar"]["enabled"] = True
     acc = store.create_account(
         nickname="CLI冒烟号",
         channel="wechat",
@@ -1099,6 +1120,7 @@ def test_cli_run_task_offline_smoke_representative_real_tasks(
                 "open_resource_storage",
                 "click_storage_get",
                 "enter_subscene",
+                "open_radar_shortcut",
             )
         ):
             in_panel["open"] = True

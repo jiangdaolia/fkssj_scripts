@@ -1391,6 +1391,12 @@ class AutonomousTaskUnit(Protocol):
 
     def has_idle_work(self, ctx: TaskExecutionContext) -> bool: ...
 
+    def should_wake_from_clean_hud(
+        self,
+        ctx: TaskExecutionContext,
+        hud_frame: Any,
+    ) -> bool: ...
+
     async def enter(
         self,
         ctx: TaskExecutionContext,
@@ -1426,6 +1432,15 @@ class BaseAutonomousTask:
 
     def has_idle_work(self, ctx: TaskExecutionContext) -> bool:
         _ = ctx
+        return False
+
+    def should_wake_from_clean_hud(
+        self,
+        ctx: TaskExecutionContext,
+        hud_frame: Any,
+    ) -> bool:
+        """活跃波次持有干净主界面帧时的只读提前唤醒探针（默认 False，按需覆写）。"""
+        _ = (ctx, hud_frame)
         return False
 
     async def enter(

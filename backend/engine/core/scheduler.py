@@ -845,16 +845,25 @@ class TaskScheduler:
                 existing.manual_paused = self._is_target_paused(tdesc)
                 existing.degraded = ctx.degradation.is_task_degraded(tdesc.task_id)
                 if elig.status is TaskEligibilityStatus.RUNNABLE:
-                    # 调大当日上限或新增兑换码使原本 finished(daily/cycle) 任务重新可运行
+                    # 调大当日上限、新增兑换码或 watched_config_paths 变更使原本 finished/waiting_schedule 任务重新就绪
                     if existing.finish_scope is FinishScope.DAILY:
                         existing.finish_scope = None
                         existing.finished_day_key = ""
                         existing.ready_since_ms = now_ms
                         existing.ready_seq = self._next_ready_seq()
-                    elif tdesc.task_id in reactivate_set and existing.finish_scope is FinishScope.CYCLE:
-                        existing.finish_scope = None
-                        existing.ready_since_ms = now_ms
-                        existing.ready_seq = self._next_ready_seq()
+                    elif tdesc.task_id in reactivate_set:
+                        reactivated_slot = False
+                        if existing.finish_scope is FinishScope.CYCLE:
+                            existing.finish_scope = None
+                            reactivated_slot = True
+                        if existing.wake_at_ms is not None:
+                            existing.wake_at_ms = None
+                            existing.persistent_schedule = True
+                            existing.wait_summary = ""
+                            reactivated_slot = True
+                        if reactivated_slot:
+                            existing.ready_since_ms = now_ms
+                            existing.ready_seq = self._next_ready_seq()
                 elif elig.status is TaskEligibilityStatus.FINISHED_DAILY:
                     existing.finish_scope = FinishScope.DAILY
                     existing.finished_day_key = day_key
@@ -1430,6 +1439,76 @@ class TaskScheduler:
 
         return reactivated
 
+    def wake_scheduled_tasks_from_clean_hud(
+        self,
+        ctx: CycleContext,
+        hud_frame: Any,
+        *,
+        now_ms: int | None = None,
+    ) -> list[str]:
+        """活跃波次持有干净主界面帧时，通用调用 `should_wake_from_clean_hud` 提前唤醒等待定时任务（零模块硬编码）。"""
+        if hud_frame is None:
+            return []
+        ts = self._now_ms(ctx) if now_ms is None else int(now_ms)
+        woken: list[str] = []
+        for slot in self._slots.values():
+            if slot.manual_paused or slot.degraded or slot.is_running:
+                continue
+            st, reason = self._derive_slot_state(slot, ts)
+            if st is not TaskState.WAITING or reason != WaitingReason.WAITING_SCHEDULE.value:
+                continue
+            tdesc = slot.descriptor
+            unit = self._registry.get_task_unit(tdesc.task_id)
+            if unit is None:
+                continue
+            probe = getattr(unit, "should_wake_from_clean_hud", None)
+            if not callable(probe):
+                continue
+            task_ctx = ctx.to_task_context(module_id=tdesc.task_id.split(":", 1)[0])
+            if not bool(probe(task_ctx, hud_frame)):
+                continue
+            slot.wake_at_ms = None
+            slot.persistent_schedule = True
+            slot.wait_summary = ""
+            slot.ready_since_ms = ts
+            slot.ready_seq = self._next_ready_seq()
+            woken.append(tdesc.task_id)
+        return woken
+
+    def _probe_clean_hud_wakeups_if_needed(self, ctx: CycleContext, now_ms: int) -> list[str]:
+        """仅当存在覆写了 `should_wake_from_clean_hud` 的 `WAITING_SCHEDULE` 槽位时探测干净主界面帧。"""
+        from backend.engine.core.contracts import BaseAutonomousTask
+
+        has_probe_waiter = False
+        for slot in self._slots.values():
+            if slot.manual_paused or slot.degraded or slot.is_running:
+                continue
+            st, reason = self._derive_slot_state(slot, now_ms)
+            if st is not TaskState.WAITING or reason != WaitingReason.WAITING_SCHEDULE.value:
+                continue
+            unit = self._registry.get_task_unit(slot.descriptor.task_id)
+            if unit is None:
+                continue
+            if (
+                getattr(type(unit), "should_wake_from_clean_hud", BaseAutonomousTask.should_wake_from_clean_hud)
+                is not BaseAutonomousTask.should_wake_from_clean_hud
+            ):
+                has_probe_waiter = True
+                break
+        if not has_probe_waiter:
+            return []
+        hud_frame = getattr(ctx.safety, "last_clean_hud_frame", None) if ctx.safety is not None else None
+        if hud_frame is None and ctx.ports is not None:
+            try:
+                captured = ctx.ports.window.capture_frame()
+                if ctx.ports.vision.check_clean_hud(captured.frame_bgr).is_clean_hud:
+                    hud_frame = captured
+            except RuntimeError:
+                hud_frame = None
+        if hud_frame is None:
+            return []
+        return self.wake_scheduled_tasks_from_clean_hud(ctx, hud_frame, now_ms=now_ms)
+
     def earliest_p0_schedule_wake_ms(self, *, now_ms: int | None = None) -> int | None:
         """返回仅 P0 档活跃 waiting_schedule 任务的最早唤醒时间戳（P1~P3 定时等待不截断休眠）。"""
         ts = self._now_ms() if now_ms is None else int(now_ms)
@@ -1830,6 +1909,7 @@ class TaskScheduler:
             ctx.fact_store = self._fact_store
 
         now_ms = self._now_ms(ctx)
+        self._probe_clean_hud_wakeups_if_needed(ctx, now_ms)
         ready_sched = self._ready_schedulable_slots(now_ms)
         if not ready_sched:
             return None
