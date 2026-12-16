@@ -1,11 +1,21 @@
-"""真实执行引擎模块化注册内核统一协议、扁平任务描述符与卡片/事件贡献模型（ADR-0009 / ADR-0012）。"""
+"""真实执行引擎模块化注册内核统一协议、扁平任务描述符、自治任务单元与正交证据契约（ADR-0009 / ADR-0012 / ADR-0014）。"""
 
 from __future__ import annotations
 
 import copy
+import inspect
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, Protocol, runtime_checkable
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Awaitable,
+    Callable,
+    Iterable,
+    Mapping,
+    Protocol,
+    runtime_checkable,
+)
 
 from backend.engine.capabilities import (
     CAPABILITY_ALIAS_TO_CANONICAL,
@@ -16,9 +26,88 @@ from backend.engine.capabilities import (
 from backend.engine.recipe_dag import VALID_GATHER_METHODS, VALID_RECIPE_CATEGORIES
 
 if TYPE_CHECKING:
-    from backend.engine.core.context import CycleContext
+    from backend.engine.core.context import CycleContext, TaskExecutionContext
+    from backend.engine.scheduling_projector import SchedulingProjection
 
 DemandSwitchResolver = Callable[[Mapping[str, Any]], bool]
+
+
+class FactScope(str, Enum):
+    """前置事实（Fact）失效作用域（ADR-0014）。"""
+
+    WAVE = "wave"
+    DAILY = "daily"
+
+
+@dataclass(frozen=True)
+class FactRequirement:
+    """调度任务对某条前置事实的声明式依赖（支持硬依赖与软依赖）。"""
+
+    fact_key: str
+    hard: bool = True
+    description: str = ""
+
+    def __post_init__(self) -> None:
+        clean_key = str(self.fact_key or "").strip()
+        if not clean_key or any(ch.isspace() for ch in clean_key):
+            raise ValueError(f"FactRequirement.fact_key 必须为非空无空白标识符: {self.fact_key!r}")
+        object.__setattr__(self, "fact_key", clean_key)
+        object.__setattr__(self, "hard", bool(self.hard))
+        object.__setattr__(self, "description", str(self.description or "").strip())
+
+
+@dataclass(frozen=True)
+class FactProvision:
+    """调度任务或内置提供者产出的前置事实声明。"""
+
+    fact_key: str
+    scope: FactScope = FactScope.WAVE
+    description: str = ""
+
+    def __post_init__(self) -> None:
+        clean_key = str(self.fact_key or "").strip()
+        if not clean_key or any(ch.isspace() for ch in clean_key):
+            raise ValueError(f"FactProvision.fact_key 必须为非空无空白标识符: {self.fact_key!r}")
+        scope_val = (
+            self.scope if isinstance(self.scope, FactScope) else FactScope(str(self.scope))
+        )
+        object.__setattr__(self, "fact_key", clean_key)
+        object.__setattr__(self, "scope", scope_val)
+        object.__setattr__(self, "description", str(self.description or "").strip())
+
+
+@dataclass(frozen=True)
+class FactRecord:
+    """前置事实账本（FactStore）中的结构化带作用域状态真值记录。"""
+
+    fact_key: str
+    scope: FactScope
+    value: Any
+    producer_task_id: str = ""
+    observed_at_ms: int = 0
+    day_key: str = ""
+    epoch: str = ""
+    revision: int = 1
+    meta: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        clean_key = str(self.fact_key or "").strip()
+        if not clean_key or any(ch.isspace() for ch in clean_key):
+            raise ValueError(f"FactRecord.fact_key 必须为非空无空白标识符: {self.fact_key!r}")
+        scope_val = (
+            self.scope if isinstance(self.scope, FactScope) else FactScope(str(self.scope))
+        )
+        rev = int(self.revision)
+        if rev < 1:
+            raise ValueError(f"FactRecord.revision 必须 >= 1: {self.revision!r}")
+        object.__setattr__(self, "fact_key", clean_key)
+        object.__setattr__(self, "scope", scope_val)
+        object.__setattr__(self, "producer_task_id", str(self.producer_task_id or "").strip())
+        object.__setattr__(self, "observed_at_ms", int(self.observed_at_ms))
+        object.__setattr__(self, "day_key", str(self.day_key or "").strip())
+        object.__setattr__(self, "epoch", str(self.epoch or "").strip())
+        object.__setattr__(self, "revision", rev)
+        object.__setattr__(self, "meta", copy.deepcopy(dict(self.meta or {})))
 
 
 class TaskRole(str, Enum):
@@ -95,7 +184,7 @@ class TaskDescriptor:
     finish_scope: FinishScope = FinishScope.CYCLE
     requires_fresh_ledger: bool = False
     demand_source: str | None = None
-    establishes_reservation: bool = True
+    establishes_reservation: bool | None = None
     is_demand_enabled: DemandSwitchResolver | None = None
     supplies_categories: tuple[str, ...] = ()
     gather_method: str = ""
@@ -103,6 +192,11 @@ class TaskDescriptor:
     preemptible: bool = False
     min_dwell_s: float = 0.0
     idle_fill_before_quiescence: bool = False
+    watched_config_paths: tuple[tuple[str, ...], ...] = ()
+    requires_facts: tuple[FactRequirement, ...] = ()
+    provides_facts: tuple[FactProvision, ...] = ()
+    panel_group: str = ""
+    leaves_clean_hud: bool = True
 
     def __post_init__(self) -> None:
         clean_id = str(self.task_id or "").strip()
@@ -134,6 +228,12 @@ class TaskDescriptor:
         raw_ds = str(self.demand_source or "").strip() if self.demand_source is not None else ""
         norm_ds = raw_ds or None
         object.__setattr__(self, "demand_source", norm_ds)
+
+        if self.establishes_reservation is None:
+            resolved_reservation = role_val is TaskRole.CONSUMER
+        else:
+            resolved_reservation = bool(self.establishes_reservation)
+        object.__setattr__(self, "establishes_reservation", resolved_reservation)
 
         if isinstance(self.supplies_categories, (str, bytes)):
             raw_cats: Iterable[Any] = (self.supplies_categories,)
@@ -235,6 +335,70 @@ class TaskDescriptor:
                 f"TaskDescriptor({clean_id}): 非 preemptible 任务不允许设置正数 min_dwell_s"
             )
         object.__setattr__(self, "min_dwell_s", dwell_val)
+
+        # 归一化关注配置路径：允许 "a.b.c" 或 ("a", "b", "c") 两种声明形式
+        norm_paths: list[tuple[str, ...]] = []
+        raw_paths = self.watched_config_paths or ()
+        if isinstance(raw_paths, (str, bytes)):
+            raw_paths_iter: Iterable[Any] = (raw_paths,)
+        else:
+            raw_paths_iter = raw_paths
+        for entry in raw_paths_iter:
+            if isinstance(entry, str):
+                parts = tuple(seg.strip() for seg in entry.split(".") if seg.strip())
+            elif isinstance(entry, Iterable):
+                parts = tuple(str(seg).strip() for seg in entry if str(seg).strip())
+            else:
+                raise ValueError(
+                    f"TaskDescriptor({clean_id}).watched_config_paths 包含非法项: {entry!r}"
+                )
+            if not parts:
+                raise ValueError(
+                    f"TaskDescriptor({clean_id}).watched_config_paths 不允许空路径: {entry!r}"
+                )
+            if parts not in norm_paths:
+                norm_paths.append(parts)
+        object.__setattr__(self, "watched_config_paths", tuple(norm_paths))
+
+        # 归一化前置事实依赖与产出
+        norm_reqs: list[FactRequirement] = []
+        raw_reqs = self.requires_facts or ()
+        if isinstance(raw_reqs, (str, FactRequirement)):
+            raw_reqs_iter: Iterable[Any] = (raw_reqs,)
+        else:
+            raw_reqs_iter = raw_reqs
+        for req in raw_reqs_iter:
+            if isinstance(req, FactRequirement):
+                norm_reqs.append(req)
+            elif isinstance(req, str):
+                norm_reqs.append(FactRequirement(fact_key=req, hard=True))
+            else:
+                raise TypeError(
+                    f"TaskDescriptor({clean_id}).requires_facts 项必须为 FactRequirement 或 str: {req!r}"
+                )
+        object.__setattr__(self, "requires_facts", tuple(norm_reqs))
+
+        norm_provs: list[FactProvision] = []
+        raw_provs = self.provides_facts or ()
+        if isinstance(raw_provs, FactProvision):
+            raw_provs_iter: Iterable[Any] = (raw_provs,)
+        else:
+            raw_provs_iter = raw_provs
+        for prov in raw_provs_iter:
+            if not isinstance(prov, FactProvision):
+                raise TypeError(
+                    f"TaskDescriptor({clean_id}).provides_facts 项必须为 FactProvision: {prov!r}"
+                )
+            norm_provs.append(prov)
+        object.__setattr__(self, "provides_facts", tuple(norm_provs))
+
+        clean_panel_group = str(self.panel_group or "").strip()
+        if any(ch.isspace() for ch in clean_panel_group):
+            raise ValueError(
+                f"TaskDescriptor({clean_id}).panel_group 不允许包含空白字符: {self.panel_group!r}"
+            )
+        object.__setattr__(self, "panel_group", clean_panel_group)
+        object.__setattr__(self, "leaves_clean_hud", bool(self.leaves_clean_hud))
 
 
 class TaskEligibilityStatus(str, Enum):
@@ -613,9 +777,831 @@ class CardContribution:
         )
 
 
+@dataclass(frozen=True)
+class EligibilityView:
+    """纯只读、零窗口/外部端口副作用的任务资格评估输入视图（停机快照、单跑与调度器共用）。"""
+
+    account_id: int
+    day_key: str
+    now_ms: int
+    desired_config: Mapping[str, Any] = field(default_factory=dict)
+    projection: SchedulingProjection | None = None
+    daily_ledger: Mapping[str, Any] = field(default_factory=dict)
+    runtime_state: Mapping[str, Any] = field(default_factory=dict)
+    pending_redeem_codes: tuple[Mapping[str, Any], ...] = ()
+    module_daily_states: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    module_cooldowns: Mapping[str, Mapping[str, int]] = field(default_factory=dict)
+    facts: Mapping[str, FactRecord] = field(default_factory=dict)
+    epoch: str = ""
+
+    def get_config_slice(self, *keys: str, default: Any = None) -> Any:
+        cur: Any = self.desired_config
+        for key in keys:
+            if not isinstance(cur, Mapping) or key not in cur:
+                return default
+            cur = cur[key]
+        return copy.deepcopy(cur)
+
+    def get_module_daily_state(self, module_id: str) -> dict[str, Any]:
+        clean_id = str(module_id or "").strip()
+        if clean_id in self.module_daily_states:
+            return copy.deepcopy(dict(self.module_daily_states[clean_id]))
+        mod_states = self.daily_ledger.get("moduleStates")
+        if isinstance(mod_states, Mapping) and isinstance(mod_states.get(clean_id), Mapping):
+            return copy.deepcopy(dict(mod_states[clean_id]))
+        return {}
+
+    def get_module_cooldowns(self, module_id: str) -> dict[str, int]:
+        clean_id = str(module_id or "").strip()
+        if clean_id in self.module_cooldowns:
+            return {str(k): int(v) for k, v in self.module_cooldowns[clean_id].items()}
+        raw_cds = self.runtime_state.get("moduleCooldowns")
+        if isinstance(raw_cds, Mapping) and isinstance(raw_cds.get(clean_id), Mapping):
+            return {str(k): int(v) for k, v in raw_cds[clean_id].items() if v is not None}
+        return {}
+
+    def is_cooldown_ready(
+        self,
+        module_id: str,
+        key: str = "nextDueAt",
+    ) -> tuple[bool, int | None]:
+        due_at = self.get_module_cooldowns(module_id).get(key)
+        if due_at is None or int(self.now_ms) >= int(due_at):
+            return True, due_at
+        return False, int(due_at)
+
+    def get_fact(self, fact_key: str) -> FactRecord | None:
+        return self.facts.get(str(fact_key or "").strip())
+
+    @classmethod
+    def from_context(cls, ctx: Any) -> EligibilityView:
+        """从 CycleContext 或 TaskExecutionContext 构造只读资格评估视图。"""
+        now_val = int(ctx.now_ms()) if callable(getattr(ctx, "now_ms", None)) else int(getattr(ctx, "now_ms", 0))
+        daily_ledger = dict(getattr(ctx, "daily_ledger", None) or {})
+        runtime_state = dict(getattr(ctx, "runtime_state", None) or {})
+        mod_states_raw = daily_ledger.get("moduleStates")
+        mod_states = (
+            {
+                str(k): copy.deepcopy(dict(v))
+                for k, v in mod_states_raw.items()
+                if isinstance(v, Mapping)
+            }
+            if isinstance(mod_states_raw, Mapping)
+            else {}
+        )
+        mod_cds_raw = runtime_state.get("moduleCooldowns")
+        mod_cds = (
+            {
+                str(k): {str(ck): int(cv) for ck, cv in v.items() if cv is not None}
+                for k, v in mod_cds_raw.items()
+                if isinstance(v, Mapping)
+            }
+            if isinstance(mod_cds_raw, Mapping)
+            else {}
+        )
+        facts_map: dict[str, FactRecord] = {}
+        fact_store = getattr(ctx, "fact_store", None)
+        if fact_store is not None:
+            snapshot_fn = getattr(fact_store, "snapshot_records", None)
+            if callable(snapshot_fn):
+                for k, rec in snapshot_fn().items():
+                    if isinstance(rec, FactRecord):
+                        facts_map[str(k)] = rec
+            elif isinstance(fact_store, Mapping):
+                for k, rec in fact_store.items():
+                    if isinstance(rec, FactRecord):
+                        facts_map[str(k)] = rec
+        return cls(
+            account_id=int(getattr(ctx, "account_id", 0)),
+            day_key=str(getattr(ctx, "day_key", "")),
+            now_ms=now_val,
+            desired_config=copy.deepcopy(dict(getattr(ctx, "desired_config", None) or {})),
+            projection=getattr(ctx, "projection", None),
+            daily_ledger=copy.deepcopy(daily_ledger),
+            runtime_state=copy.deepcopy(runtime_state),
+            pending_redeem_codes=tuple(
+                copy.deepcopy(dict(c))
+                for c in (getattr(ctx, "pending_redeem_codes", None) or ())
+                if isinstance(c, Mapping)
+            ),
+            module_daily_states=mod_states,
+            module_cooldowns=mod_cds,
+            facts=facts_map,
+            epoch=str(getattr(ctx, "epoch", "")),
+        )
+
+
+class WithdrawReason(str, Enum):
+    """离场任务触发规范撤退的结构化原因枚举（外层硬中断绝不进入撤退）。"""
+
+    COMPLETED = "completed"
+    DRY_RUN = "dry_run"
+    ENTRY_VERIFICATION_FAILED = "entry_verification_failed"
+    PREEMPTED = "preempted"
+    TASK_PAUSED = "task_paused"
+    CONFIG_DISABLED = "config_disabled"
+    WAITING_RESOURCE = "waiting_resource"
+    WAITING_SCHEDULE = "waiting_schedule"
+    RECOVERABLE_ERROR = "recoverable_error"
+
+
+@dataclass(frozen=True)
+class EntryVerificationResult:
+    """`enter` 阶段目标界面正交验真结果。"""
+
+    verified: bool
+    target_name: str = ""
+    matched_anchors: tuple[str, ...] = ()
+    ocr_summary: str = ""
+    reason: str = ""
+    frame_id: str = ""
+    skipped_in_place: bool = False
+    panel_session: Any = None
+    meta: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "verified", bool(self.verified))
+        object.__setattr__(self, "target_name", str(self.target_name or "").strip())
+        object.__setattr__(
+            self,
+            "matched_anchors",
+            tuple(str(a).strip() for a in (self.matched_anchors or ()) if str(a).strip()),
+        )
+        object.__setattr__(self, "ocr_summary", str(self.ocr_summary or "").strip())
+        object.__setattr__(self, "reason", str(self.reason or "").strip())
+        object.__setattr__(self, "frame_id", str(self.frame_id or "").strip())
+        object.__setattr__(self, "skipped_in_place", bool(self.skipped_in_place))
+        object.__setattr__(self, "meta", copy.deepcopy(dict(self.meta or {})))
+
+    @classmethod
+    def ok(
+        cls,
+        target_name: str = "",
+        *,
+        matched_anchors: Iterable[str] = (),
+        ocr_summary: str = "",
+        frame_id: str = "",
+        panel_session: Any = None,
+        meta: Mapping[str, Any] | None = None,
+    ) -> EntryVerificationResult:
+        return cls(
+            verified=True,
+            target_name=target_name,
+            matched_anchors=tuple(matched_anchors),
+            ocr_summary=ocr_summary,
+            frame_id=frame_id,
+            panel_session=panel_session,
+            meta=dict(meta or {}),
+        )
+
+    @classmethod
+    def failed(
+        cls,
+        reason: str,
+        *,
+        target_name: str = "",
+        matched_anchors: Iterable[str] = (),
+        ocr_summary: str = "",
+        frame_id: str = "",
+        meta: Mapping[str, Any] | None = None,
+    ) -> EntryVerificationResult:
+        return cls(
+            verified=False,
+            target_name=target_name,
+            matched_anchors=tuple(matched_anchors),
+            ocr_summary=ocr_summary,
+            reason=str(reason or "目标界面进场正交验真失败"),
+            frame_id=frame_id,
+            meta=dict(meta or {}),
+        )
+
+    @classmethod
+    def in_place(
+        cls,
+        target_name: str = "clean_hud",
+        *,
+        frame_id: str = "",
+    ) -> EntryVerificationResult:
+        return cls(
+            verified=True,
+            target_name=target_name,
+            frame_id=frame_id,
+            skipped_in_place=True,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "verified": self.verified,
+            "targetName": self.target_name,
+            "matchedAnchors": list(self.matched_anchors),
+            "ocrSummary": self.ocr_summary,
+            "reason": self.reason,
+            "frameId": self.frame_id,
+            "skippedInPlace": self.skipped_in_place,
+            "meta": copy.deepcopy(self.meta),
+        }
+
+
+@dataclass(frozen=True)
+class ActionEvidence:
+    """独立于点击动作本身的可审计状态跃迁正交证据（第二档防假阳性硬约束）。"""
+
+    kind: str
+    summary: str = ""
+    before: Any = None
+    after: Any = None
+    delta: int | float | None = None
+    verified: bool = True
+    frame_id: str = ""
+    meta: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "kind", str(self.kind or "").strip())
+        object.__setattr__(self, "summary", str(self.summary or "").strip())
+        object.__setattr__(self, "verified", bool(self.verified))
+        object.__setattr__(self, "frame_id", str(self.frame_id or "").strip())
+        object.__setattr__(self, "meta", copy.deepcopy(dict(self.meta or {})))
+
+    @property
+    def has_state_transition(self) -> bool:
+        """仅当显式验真且存在非零增量、前后态差异或明确正交佐证说明时返回 True。"""
+        if not self.verified or not self.kind:
+            return False
+        if self.delta is not None:
+            return self.delta != 0
+        if self.before is not None or self.after is not None:
+            return self.before != self.after
+        return bool(self.summary)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "summary": self.summary,
+            "before": copy.deepcopy(self.before),
+            "after": copy.deepcopy(self.after),
+            "delta": self.delta,
+            "verified": self.verified,
+            "hasStateTransition": self.has_state_transition,
+            "frameId": self.frame_id,
+            "meta": copy.deepcopy(self.meta),
+        }
+
+
+@dataclass(frozen=True)
+class DailyExhaustionEvidence:
+    """`FinishScope.DAILY` 判定必需的正向耗尽/上限证据（第一档防假阳性硬约束）。"""
+
+    kind: str
+    observed_text: str = ""
+    current_count: int | None = None
+    daily_cap: int | None = None
+    remaining: int | None = None
+    verified_on_target: bool = True
+    source: str = "ui"
+    ocr_empty: bool = False
+    unclassified_text: bool = False
+    frame_id: str = ""
+    meta: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "kind", str(self.kind or "").strip())
+        object.__setattr__(self, "observed_text", str(self.observed_text or "").strip())
+        object.__setattr__(self, "verified_on_target", bool(self.verified_on_target))
+        object.__setattr__(self, "source", str(self.source or "ui").strip() or "ui")
+        object.__setattr__(self, "ocr_empty", bool(self.ocr_empty))
+        object.__setattr__(self, "unclassified_text", bool(self.unclassified_text))
+        object.__setattr__(self, "frame_id", str(self.frame_id or "").strip())
+        object.__setattr__(self, "meta", copy.deepcopy(dict(self.meta or {})))
+
+    @property
+    def is_positive_evidence(self) -> bool:
+        """严禁 OCR 空读、无法分类文本或未验真目标界面伪造当日耗尽证据。"""
+        if self.ocr_empty or self.unclassified_text:
+            return False
+        if not self.kind:
+            return False
+        if self.source != "daily_ledger" and not self.verified_on_target:
+            return False
+        if self.remaining is not None and self.remaining <= 0:
+            return True
+        if (
+            self.current_count is not None
+            and self.daily_cap is not None
+            and self.daily_cap > 0
+            and self.current_count >= self.daily_cap
+        ):
+            return True
+        return bool(self.observed_text)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "observedText": self.observed_text,
+            "currentCount": self.current_count,
+            "dailyCap": self.daily_cap,
+            "remaining": self.remaining,
+            "verifiedOnTarget": self.verified_on_target,
+            "source": self.source,
+            "ocrEmpty": self.ocr_empty,
+            "unclassifiedText": self.unclassified_text,
+            "isPositiveEvidence": self.is_positive_evidence,
+            "frameId": self.frame_id,
+            "meta": copy.deepcopy(self.meta),
+        }
+
+
+@dataclass(frozen=True)
+class TaskEvidenceReport:
+    """内核 `judge` 阶段汇总的正交证据与裁决审计报告。"""
+
+    entry_verified: bool = False
+    entry_target: str = ""
+    action_evidences: tuple[ActionEvidence, ...] = ()
+    daily_exhaustion: DailyExhaustionEvidence | None = None
+    verified_noop: bool = False
+    verified_noop_reason: str = ""
+    unmet_goal_without_progress: bool = False
+    no_change_attempts: int = 0
+    no_change_limit_hit: bool = False
+    judge_rejected_daily: bool = False
+    judge_rejected_progress: bool = False
+    judge_notes: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "entryVerified": self.entry_verified,
+            "entryTarget": self.entry_target,
+            "actionEvidences": [ev.to_dict() for ev in self.action_evidences],
+            "dailyExhaustion": (
+                self.daily_exhaustion.to_dict() if self.daily_exhaustion is not None else None
+            ),
+            "verifiedNoop": self.verified_noop,
+            "verifiedNoopReason": self.verified_noop_reason,
+            "unmetGoalWithoutProgress": self.unmet_goal_without_progress,
+            "noChangeAttempts": self.no_change_attempts,
+            "noChangeLimitHit": self.no_change_limit_hit,
+            "judgeRejectedDaily": self.judge_rejected_daily,
+            "judgeRejectedProgress": self.judge_rejected_progress,
+            "judgeNotes": list(self.judge_notes),
+        }
+
+
+DailyCommitCallback = Callable[[], Awaitable[None] | None]
+
+
+@dataclass
+class TaskExecutionDraft:
+    """`AutonomousTaskUnit.execute` 返回的待裁决执行草稿（须经内核 `judge` 三档证据强裁决）。"""
+
+    status: TaskOutcomeStatus = TaskOutcomeStatus.COMPLETED
+    finish_scope: FinishScope | None = None
+    claimed_made_progress: bool = False
+    action_evidences: tuple[ActionEvidence, ...] = ()
+    daily_exhaustion: DailyExhaustionEvidence | None = None
+    verified_noop: bool = False
+    verified_noop_reason: str = ""
+    unmet_goal_without_progress: bool = False
+    no_change_attempts: int = 0
+    no_change_limit_hit: bool = False
+    wake_at_ms: int | None = None
+    persistent_schedule: bool = True
+    wait_summary: str = ""
+    error_reason: str = ""
+    event: TaskEventContribution | Mapping[str, Any] | None = None
+    resume_context: dict[str, Any] = field(default_factory=dict)
+    daily_commit_fn: DailyCommitCallback | None = field(default=None, repr=False)
+    peer_drafts: dict[str, TaskExecutionDraft] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.status = (
+            self.status
+            if isinstance(self.status, TaskOutcomeStatus)
+            else TaskOutcomeStatus(str(self.status))
+        )
+        if self.finish_scope is not None and not isinstance(self.finish_scope, FinishScope):
+            self.finish_scope = FinishScope(str(self.finish_scope))
+        self.claimed_made_progress = bool(self.claimed_made_progress)
+        self.action_evidences = tuple(self.action_evidences or ())
+        self.verified_noop = bool(self.verified_noop)
+        self.verified_noop_reason = str(self.verified_noop_reason or "").strip()
+        self.unmet_goal_without_progress = bool(self.unmet_goal_without_progress)
+        self.no_change_attempts = max(0, int(self.no_change_attempts))
+        self.no_change_limit_hit = bool(self.no_change_limit_hit)
+        if self.wake_at_ms is not None:
+            self.wake_at_ms = int(self.wake_at_ms)
+        self.resume_context = copy.deepcopy(dict(self.resume_context or {}))
+        self.peer_drafts = dict(self.peer_drafts or {})
+
+    @classmethod
+    def completed(
+        cls,
+        *,
+        finish_scope: FinishScope | None = None,
+        claimed_made_progress: bool = False,
+        action_evidences: Iterable[ActionEvidence] = (),
+        daily_exhaustion: DailyExhaustionEvidence | None = None,
+        verified_noop: bool = False,
+        verified_noop_reason: str = "",
+        unmet_goal_without_progress: bool = False,
+        no_change_attempts: int = 0,
+        no_change_limit_hit: bool = False,
+        event: TaskEventContribution | Mapping[str, Any] | None = None,
+        daily_commit_fn: DailyCommitCallback | None = None,
+        peer_drafts: Mapping[str, TaskExecutionDraft] | None = None,
+    ) -> TaskExecutionDraft:
+        return cls(
+            status=TaskOutcomeStatus.COMPLETED,
+            finish_scope=finish_scope,
+            claimed_made_progress=claimed_made_progress,
+            action_evidences=tuple(action_evidences),
+            daily_exhaustion=daily_exhaustion,
+            verified_noop=verified_noop,
+            verified_noop_reason=verified_noop_reason,
+            unmet_goal_without_progress=unmet_goal_without_progress,
+            no_change_attempts=no_change_attempts,
+            no_change_limit_hit=no_change_limit_hit,
+            event=event,
+            daily_commit_fn=daily_commit_fn,
+            peer_drafts=dict(peer_drafts or {}),
+        )
+
+    @classmethod
+    def waiting_resource(
+        cls,
+        *,
+        wait_summary: str = "",
+        claimed_made_progress: bool = False,
+        action_evidences: Iterable[ActionEvidence] = (),
+        unmet_goal_without_progress: bool = False,
+        no_change_attempts: int = 0,
+        no_change_limit_hit: bool = False,
+        event: TaskEventContribution | Mapping[str, Any] | None = None,
+        peer_drafts: Mapping[str, TaskExecutionDraft] | None = None,
+    ) -> TaskExecutionDraft:
+        return cls(
+            status=TaskOutcomeStatus.WAITING_RESOURCE,
+            wait_summary=str(wait_summary or ""),
+            claimed_made_progress=claimed_made_progress,
+            action_evidences=tuple(action_evidences),
+            unmet_goal_without_progress=unmet_goal_without_progress,
+            no_change_attempts=no_change_attempts,
+            no_change_limit_hit=no_change_limit_hit,
+            event=event,
+            peer_drafts=dict(peer_drafts or {}),
+        )
+
+    @classmethod
+    def waiting_schedule(
+        cls,
+        wake_at_ms: int,
+        *,
+        persistent: bool = True,
+        wait_summary: str = "",
+        claimed_made_progress: bool = False,
+        action_evidences: Iterable[ActionEvidence] = (),
+        event: TaskEventContribution | Mapping[str, Any] | None = None,
+        peer_drafts: Mapping[str, TaskExecutionDraft] | None = None,
+    ) -> TaskExecutionDraft:
+        return cls(
+            status=TaskOutcomeStatus.WAITING_SCHEDULE,
+            wake_at_ms=int(wake_at_ms),
+            persistent_schedule=bool(persistent),
+            wait_summary=str(wait_summary or ""),
+            claimed_made_progress=claimed_made_progress,
+            action_evidences=tuple(action_evidences),
+            event=event,
+            peer_drafts=dict(peer_drafts or {}),
+        )
+
+    @classmethod
+    def preempted(
+        cls,
+        *,
+        claimed_made_progress: bool = False,
+        action_evidences: Iterable[ActionEvidence] = (),
+        resume_context: Mapping[str, Any] | None = None,
+        event: TaskEventContribution | Mapping[str, Any] | None = None,
+        peer_drafts: Mapping[str, TaskExecutionDraft] | None = None,
+    ) -> TaskExecutionDraft:
+        return cls(
+            status=TaskOutcomeStatus.PREEMPTED,
+            claimed_made_progress=claimed_made_progress,
+            action_evidences=tuple(action_evidences),
+            resume_context=dict(resume_context or {}),
+            event=event,
+            peer_drafts=dict(peer_drafts or {}),
+        )
+
+    @classmethod
+    def degraded(
+        cls,
+        reason: str,
+        *,
+        claimed_made_progress: bool = False,
+        action_evidences: Iterable[ActionEvidence] = (),
+        event: TaskEventContribution | Mapping[str, Any] | None = None,
+        peer_drafts: Mapping[str, TaskExecutionDraft] | None = None,
+    ) -> TaskExecutionDraft:
+        return cls(
+            status=TaskOutcomeStatus.DEGRADED,
+            error_reason=str(reason or "子任务执行异常"),
+            claimed_made_progress=claimed_made_progress,
+            action_evidences=tuple(action_evidences),
+            event=event,
+            peer_drafts=dict(peer_drafts or {}),
+        )
+
+
+@dataclass(frozen=True)
+class StageTiming:
+    """六阶段执行器单个阶段的起止时间戳与耗时诊断记录。"""
+
+    stage: str
+    started_at_ms: int
+    ended_at_ms: int
+    duration_ms: int
+    status: str = "ok"
+    detail: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "stage": self.stage,
+            "startedAtMs": self.started_at_ms,
+            "endedAtMs": self.ended_at_ms,
+            "durationMs": self.duration_ms,
+            "status": self.status,
+            "detail": self.detail,
+        }
+
+
+@dataclass(frozen=True)
+class TaskPipelineReport:
+    """六阶段执行器单次任务执行的结构化综合回执（供调度器与 CLI 诊断报告共用）。"""
+
+    task_id: str
+    outcome: TaskExecutionOutcome
+    evidence: TaskEvidenceReport
+    stage_timings: tuple[StageTiming, ...] = ()
+    entry_result: EntryVerificationResult | None = None
+    withdraw_reason: WithdrawReason | None = None
+    withdraw_called: bool = False
+    withdraw_timed_out: bool = False
+    exit_gate_fallback_used: bool = False
+    dry_run: bool = False
+    panel_group: str = ""
+    peer_reports: dict[str, TaskPipelineReport] = field(default_factory=dict)
+    warnings: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "taskId": self.task_id,
+            "outcome": {
+                "status": self.outcome.status.value,
+                "finishScope": (
+                    self.outcome.finish_scope.value
+                    if self.outcome.finish_scope is not None
+                    else None
+                ),
+                "madeProgress": self.outcome.made_progress,
+                "wakeAtMs": self.outcome.wake_at_ms,
+                "waitSummary": self.outcome.wait_summary,
+                "errorReason": self.outcome.error_reason,
+            },
+            "evidence": self.evidence.to_dict(),
+            "stageTimings": [st.to_dict() for st in self.stage_timings],
+            "entryResult": (
+                self.entry_result.to_dict() if self.entry_result is not None else None
+            ),
+            "withdrawReason": (
+                self.withdraw_reason.value if self.withdraw_reason is not None else None
+            ),
+            "withdrawCalled": self.withdraw_called,
+            "withdrawTimedOut": self.withdraw_timed_out,
+            "exitGateFallbackUsed": self.exit_gate_fallback_used,
+            "dryRun": self.dry_run,
+            "panelGroup": self.panel_group,
+            "peerReports": {tid: rep.to_dict() for tid, rep in self.peer_reports.items()},
+            "warnings": list(self.warnings),
+        }
+
+
+@runtime_checkable
+class AutonomousTaskUnit(Protocol):
+    """一等自治调度任务单元统一协议（ADR-0014）。"""
+
+    @property
+    def descriptor(self) -> TaskDescriptor: ...
+
+    def evaluate_eligibility(self, view: EligibilityView) -> TaskEligibility: ...
+
+    def has_idle_work(self, ctx: TaskExecutionContext) -> bool: ...
+
+    async def enter(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        session: Any = None,
+    ) -> EntryVerificationResult: ...
+
+    async def execute(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        entry: EntryVerificationResult,
+        session: Any = None,
+    ) -> TaskExecutionDraft: ...
+
+    async def withdraw(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        reason: WithdrawReason,
+        session: Any = None,
+    ) -> None: ...
+
+
+class BaseAutonomousTask:
+    """一等自治任务单元便利基类（提供原地 no-op 默认实现与可选 post_withdraw_sync 钩子）。"""
+
+    descriptor: TaskDescriptor
+
+    def evaluate_eligibility(self, view: EligibilityView) -> TaskEligibility:
+        _ = view
+        return TaskEligibility.runnable()
+
+    def has_idle_work(self, ctx: TaskExecutionContext) -> bool:
+        _ = ctx
+        return False
+
+    async def enter(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        session: Any = None,
+    ) -> EntryVerificationResult:
+        _ = (ctx, session)
+        if not self.descriptor.leaves_clean_hud:
+            return EntryVerificationResult.in_place(target_name=self.descriptor.task_id)
+        raise NotImplementedError(
+            f"离场任务 {self.descriptor.task_id!r} 必须实现 enter() 并完成目标界面正交验真"
+        )
+
+    async def execute(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        entry: EntryVerificationResult,
+        session: Any = None,
+    ) -> TaskExecutionDraft:
+        _ = (ctx, entry, session)
+        raise NotImplementedError(
+            f"自治任务 {self.descriptor.task_id!r} 尚未实现 execute()"
+        )
+
+    async def withdraw(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        reason: WithdrawReason,
+        session: Any = None,
+    ) -> None:
+        _ = (ctx, reason, session)
+        return None
+
+    async def post_withdraw_sync(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        reason: WithdrawReason,
+        session: Any = None,
+    ) -> None:
+        """退回干净 HUD 后的零点击事实/库存差额回写钩子（可选覆写）。"""
+        _ = (ctx, reason, session)
+        return None
+
+
+class LegacyModuleTaskAdapter:
+    """将尚未迁移的旧 `GameplayModule` 单个任务描述符无缝桥接为 `AutonomousTaskUnit`（Expand 过渡壳）。"""
+
+    is_legacy_adapter: bool = True
+
+    def __init__(self, module: GameplayModule, descriptor: TaskDescriptor) -> None:
+        self._module = module
+        self._descriptor = descriptor
+
+    @property
+    def module(self) -> GameplayModule:
+        return self._module
+
+    @property
+    def descriptor(self) -> TaskDescriptor:
+        return self._descriptor
+
+    def evaluate_eligibility(self, view: EligibilityView | Any) -> TaskEligibility:
+        if isinstance(view, EligibilityView):
+            legacy_eval_view = getattr(self._module, "evaluate_task_eligibility_view", None)
+            if callable(legacy_eval_view):
+                return legacy_eval_view(self._descriptor.task_id, view)
+            return self._module.evaluate_task_eligibility(self._descriptor.task_id, view)  # type: ignore[arg-type]
+        return self._module.evaluate_task_eligibility(self._descriptor.task_id, view)
+
+    def has_idle_work(self, ctx: TaskExecutionContext | Any) -> bool:
+        raw_ctx = ctx.as_legacy_cycle_context() if hasattr(ctx, "as_legacy_cycle_context") else ctx
+        effective_ctx = raw_ctx if raw_ctx is not None else ctx
+        idle_fn = getattr(self._module, "has_idle_work", None)
+        if callable(idle_fn):
+            try:
+                return bool(idle_fn(self._descriptor.task_id, effective_ctx))
+            except TypeError:
+                return bool(idle_fn(effective_ctx))
+        full_fn = getattr(self._module, "_are_managed_materials_full", None)
+        if callable(full_fn):
+            try:
+                return not bool(full_fn(effective_ctx))
+            except Exception:
+                return False
+        return False
+
+    async def enter(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        session: Any = None,
+    ) -> EntryVerificationResult:
+        _ = (ctx, session)
+        return EntryVerificationResult.ok(
+            target_name=self._descriptor.task_id,
+            meta={"legacyAdapter": True},
+        )
+
+    async def execute_legacy(self, ctx: TaskExecutionContext | Any) -> TaskExecutionOutcome:
+        raw_ctx = ctx.as_legacy_cycle_context() if hasattr(ctx, "as_legacy_cycle_context") else ctx
+        effective_ctx = raw_ctx if raw_ctx is not None else ctx
+        raw_res = self._module.execute_task(self._descriptor.task_id, effective_ctx)
+        res = await raw_res if inspect.isawaitable(raw_res) else raw_res
+        if isinstance(res, TaskExecutionOutcome):
+            return res
+        return TaskExecutionOutcome.completed(made_progress=bool(res))
+
+    async def execute(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        entry: EntryVerificationResult,
+        session: Any = None,
+    ) -> TaskExecutionDraft:
+        _ = (entry, session)
+        outcome = await self.execute_legacy(ctx)
+        evidences = (
+            (ActionEvidence(kind="legacy_outcome", summary="legacy module reported progress"),)
+            if outcome.made_progress
+            else ()
+        )
+        daily_ev = (
+            DailyExhaustionEvidence(
+                kind="legacy_daily_outcome",
+                observed_text="legacy module reported daily completion",
+                verified_on_target=True,
+                source="daily_ledger",
+            )
+            if outcome.finish_scope is FinishScope.DAILY
+            else None
+        )
+        return TaskExecutionDraft(
+            status=outcome.status,
+            finish_scope=outcome.finish_scope,
+            claimed_made_progress=outcome.made_progress,
+            action_evidences=evidences,
+            daily_exhaustion=daily_ev,
+            wake_at_ms=outcome.wake_at_ms,
+            persistent_schedule=outcome.persistent_schedule,
+            wait_summary=outcome.wait_summary,
+            error_reason=outcome.error_reason,
+            event=outcome.event,
+            resume_context=outcome.resume_context,
+        )
+
+    async def withdraw(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        reason: WithdrawReason,
+        session: Any = None,
+    ) -> None:
+        _ = session
+        raw_ctx = ctx.as_legacy_cycle_context() if hasattr(ctx, "as_legacy_cycle_context") else ctx
+        effective_ctx = raw_ctx if raw_ctx is not None else ctx
+        if reason is WithdrawReason.RECOVERABLE_ERROR:
+            recover_fn = getattr(self._module, "recover_to_clean_hud", None)
+            if callable(recover_fn):
+                maybe_rec = recover_fn(self._descriptor.task_id, effective_ctx)
+                if inspect.isawaitable(maybe_rec):
+                    await maybe_rec
+
+
 @runtime_checkable
 class GameplayModule(Protocol):
-    """真实执行引擎一等玩法模块统一协议（单一扁平化任务调度入口）。"""
+    """真实执行引擎一等玩法模块统一协议（支持薄宿主 task_units() 与旧模块兼容桥）。"""
 
     @property
     def descriptor(self) -> ModuleDescriptor: ...
@@ -630,15 +1616,34 @@ class GameplayModule(Protocol):
 
 
 class BaseGameplayModule:
-    """提供扁平任务描述符默认实现与空卡片回退的便利基类（可选继承）。"""
+    """提供扁平任务描述符/一等自治任务单元默认实现与空卡片回退的便利基类（薄宿主与旧模块共用）。"""
 
     descriptor: ModuleDescriptor
     tasks: tuple[TaskDescriptor, ...] = ()
+    units: tuple[AutonomousTaskUnit, ...] = ()
+
+    def task_units(self) -> tuple[AutonomousTaskUnit, ...]:
+        if self.units:
+            return tuple(self.units)
+        return tuple(LegacyModuleTaskAdapter(self, td) for td in self.tasks)
 
     def task_descriptors(self) -> tuple[TaskDescriptor, ...]:
-        return tuple(self.tasks)
+        if self.tasks:
+            return tuple(self.tasks)
+        if self.units:
+            return tuple(u.descriptor for u in self.units)
+        return ()
 
     def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
+        if self.units:
+            for unit in self.units:
+                if unit.descriptor.task_id == task_id:
+                    view = (
+                        ctx
+                        if isinstance(ctx, EligibilityView)
+                        else EligibilityView.from_context(ctx)
+                    )
+                    return unit.evaluate_eligibility(view)
         _ = (task_id, ctx)
         return TaskEligibility.runnable()
 
@@ -654,21 +1659,38 @@ class BaseGameplayModule:
 
 
 __all__ = [
+    "ActionEvidence",
+    "AutonomousTaskUnit",
+    "BaseAutonomousTask",
     "BaseGameplayModule",
     "CardContribution",
+    "DailyCommitCallback",
+    "DailyExhaustionEvidence",
     "DemandSwitchResolver",
+    "EligibilityView",
+    "EntryVerificationResult",
+    "FactProvision",
+    "FactRecord",
+    "FactRequirement",
+    "FactScope",
     "FinishScope",
     "GameplayModule",
+    "LegacyModuleTaskAdapter",
     "ModuleDescriptor",
     "PriorityTier",
+    "StageTiming",
     "SuspendedReason",
     "TaskDescriptor",
     "TaskEligibility",
     "TaskEligibilityStatus",
     "TaskEventContribution",
+    "TaskEvidenceReport",
+    "TaskExecutionDraft",
     "TaskExecutionOutcome",
     "TaskOutcomeStatus",
+    "TaskPipelineReport",
     "TaskRole",
     "TaskState",
     "WaitingReason",
+    "WithdrawReason",
 ]
