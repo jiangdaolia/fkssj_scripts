@@ -354,3 +354,45 @@ class RollingJsonlTrajectoryLogger:
                 path.unlink(missing_ok=True)
                 removed.append(path)
         return removed
+
+
+class JsonlContextClickAuditLog:
+    """强上下文证明越过 Layer B/C 禁区点击的单文件 JSONL 轨迹审计日志（ADR-0013，逐行追加）。"""
+
+    def __init__(self, path: Path | str) -> None:
+        self.path = Path(path)
+
+    def record_context_click(self, record: Mapping[str, Any]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        line = json.dumps(dict(record), ensure_ascii=False) + "\n"
+        with self.path.open("a", encoding="utf-8") as fp:
+            fp.write(line)
+
+
+class TrajectoryContextClickAuditSink:
+    """将强上下文证明点击审计并入账号 7 天滚动 JSONL 轨迹（`stage=safety.context_proof`）。"""
+
+    def __init__(
+        self,
+        logger: RollingJsonlTrajectoryLogger,
+        *,
+        account_id: int,
+        epoch: str,
+        stage: str = "safety.context_proof",
+    ) -> None:
+        self.logger = logger
+        self.account_id = int(account_id)
+        self.epoch = str(epoch)
+        self.stage = str(stage)
+
+    def record_context_click(self, record: Mapping[str, Any]) -> None:
+        payload = dict(record)
+        self.logger.record_step(
+            account_id=self.account_id,
+            epoch=self.epoch,
+            stage=self.stage,
+            action=f"context_click:{payload.get('context_kind', 'unknown')}",
+            outcome="clicked",
+            detail=f"exempted={','.join(payload.get('exempted_zones') or []) or '-'}",
+            meta=payload,
+        )

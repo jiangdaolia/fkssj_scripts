@@ -70,7 +70,11 @@ from backend.engine.scheduling_projector import (
     project_scheduling_config,
 )
 from backend.store.database import EngineWindowConflictError
-from backend.vision.artifacts import RollingJsonlTrajectoryLogger, SanitizedSnapshotStore
+from backend.vision.artifacts import (
+    RollingJsonlTrajectoryLogger,
+    SanitizedSnapshotStore,
+    TrajectoryContextClickAuditSink,
+)
 from backend.vision.hud_gate import FaultCode, HudGateConfig
 from backend.vision.macos.overlay_bar import format_overlay_scheduler_label
 from backend.vision.ports import OverlayState, PlatformPorts
@@ -943,6 +947,14 @@ class RealExecutionEngine:
             artifacts_root=self._runtime_artifacts_dir,
             clock=ports.clock,
         )
+        # ADR-0013：强上下文证明越过 Layer B/C 的点击强制并入本账号 JSONL 轨迹审计
+        bind_audit_sink = getattr(ports.input_driver, "set_context_click_audit_sink", None)
+        if callable(bind_audit_sink):
+            bind_audit_sink(
+                TrajectoryContextClickAuditSink(
+                    trajectory_logger, account_id=account_id, epoch=epoch
+                )
+            )
 
         async def _on_substate_change(new_status: str) -> None:
             sess = self._sessions.get(account_id)

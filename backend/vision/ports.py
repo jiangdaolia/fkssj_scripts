@@ -351,6 +351,13 @@ class InputDriver(Protocol):
 
 
 @runtime_checkable
+class ContextClickAuditSink(Protocol):
+    """强上下文证明越区点击的强制 JSONL 轨迹审计接收端（ADR-0013；缺失时强上下文点击一律拒绝）。"""
+
+    def record_context_click(self, record: Mapping[str, Any]) -> None: ...
+
+
+@runtime_checkable
 class HumanActivityMonitor(Protocol):
     """端口 3：全局急停、非脚本键鼠输入、前台窗口与锁屏/窗口存在监听。"""
 

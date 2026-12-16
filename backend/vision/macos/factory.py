@@ -6,6 +6,7 @@ import random
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from backend.vision.calibration import LayerAHazardBoard
 from backend.vision.humanized_input import HumanizedInputConfig, HumanizedInputDriver
 from backend.vision.macos.activity_monitor import MacOSHumanActivityMonitor
 from backend.vision.macos.input_driver import MacOSInputDriver
@@ -68,6 +69,7 @@ def build_macos_platform_ports(
         clock=resolved_clock,
         frameworks=injected,
     )
+    hazard_board = LayerAHazardBoard()
     humanized_input = HumanizedInputDriver(
         inner=raw_input,
         clock=resolved_clock,
@@ -75,6 +77,7 @@ def build_macos_platform_ports(
         config=humanized_config,
         rng=rng,
         activity_monitor=activity_monitor,
+        hazard_board=hazard_board,
     )
     overlay_bar = MacOSOverlayBar(
         panel_driver=panel_driver,
@@ -86,6 +89,7 @@ def build_macos_platform_ports(
         template_store=store,
         ocr_backend=ocr_backend,
         clock=resolved_clock,
+        hazard_board=hazard_board,
     )
     notifier = MacOSNotifier(command_runner=notifier_runner)
 

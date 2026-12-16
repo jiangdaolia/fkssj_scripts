@@ -25,6 +25,7 @@ from backend.vision.calibration import (
     MODAL_RIGHT_COL_ANCHOR_NAMES,
     REF_WIN_H,
     REF_WIN_W,
+    LayerAHazardBoard,
     VerifiedAnchorProof,
     VisionCalibration,
     _issue_verified_anchor_proof,
@@ -40,9 +41,22 @@ from backend.vision.ports import (
     TemplateMatchResult,
 )
 from backend.vision.templates import VisionTemplateStore
+from backend.vision.world_safety import (
+    WORLD_CONTEXT_OCR_ROIS,
+    RadarMapVerification,
+    WorldOverlayClassification,
+    WorldSafetyContextMixin,
+    WorldTargetCtaVerification,
+)
 
 SHORTAGE_MODAL_TITLE_ROI: tuple[int, int, int, int] = (290, 390, 605, 470)
 RED_BACK_BUTTON_ROI: tuple[int, int, int, int] = (20, 1515, 130, 1615)
+
+# 视觉管线世界安全上下文判定涉及的全部 OCR ROI（roi_name -> 矩形），供离线 OCR 转录复用
+WORLD_SAFETY_OCR_ROIS: dict[str, tuple[int, int, int, int]] = {
+    "shortage_modal_title": SHORTAGE_MODAL_TITLE_ROI,
+    **WORLD_CONTEXT_OCR_ROIS,
+}
 
 
 # ---------------------------------------------------------------------------
@@ -416,8 +430,8 @@ class FloaterDetector:
 # ---------------------------------------------------------------------------
 
 
-class OpenCVVisionPipeline:
-    """实现 VisionPipeline Protocol 的零 PyObjC 混合 OpenCV 视觉识别管线。"""
+class OpenCVVisionPipeline(WorldSafetyContextMixin):
+    """实现 VisionPipeline Protocol 的零 PyObjC 混合 OpenCV 视觉识别管线（含世界/海图强上下文证明签发）。"""
 
     def __init__(
         self,
@@ -427,10 +441,12 @@ class OpenCVVisionPipeline:
         clock: RuntimeClock | None = None,
         floater_cooldown_radius_px: float = 56.0,
         floater_cooldown_ttl_s: float = 3.0,
+        hazard_board: LayerAHazardBoard | None = None,
     ) -> None:
         self.template_store = template_store if template_store is not None else VisionTemplateStore()
         self.ocr_backend = ocr_backend
         self._clock = clock
+        self._hazard_board = hazard_board
         self._floater_cooldown = CooldownTracker(
             radius_px=floater_cooldown_radius_px,
             ttl_sec=floater_cooldown_ttl_s,
@@ -508,6 +524,9 @@ class OpenCVVisionPipeline:
             red_back = red_match.matched
 
         is_clean = len(missing) == 0 and not red_back
+        if is_clean and self._hazard_board is not None and self._hazard_board.snapshot():
+            # 已正向验明回到基地干净主界面：世界/海图场景的 Layer A 在场付费区公告随之失效
+            self._hazard_board.publish("clean_hud", ())
         return HudAnchorCheckResult(
             is_clean_hud=is_clean,
             matched_anchors=tuple(matched),
