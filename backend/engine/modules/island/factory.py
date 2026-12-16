@@ -487,18 +487,32 @@ def _dismiss_shortage_modal_fac(
 def _ensure_stage1_camera_reset_fac(ctx: TaskExecutionContext | CycleContext) -> None:
     if ctx.get_module_output(_STAGE1_CAMERA_RESET_KEY):
         return
+    base_settle = _post_click_settle_s_fac(ctx)
+    is_live_settle = base_settle > 0.0
     _safe_click_fac(
         ctx,
         EQUIP_SHORTCUT_PT[0],
         EQUIP_SHORTCUT_PT[1],
         label="stage1:equip_camera_reset",
+        settle_s=max(0.85, base_settle) if is_live_settle else base_settle,
     )
     _safe_click_fac(
         ctx,
         RED_BACK_PT[0],
         RED_BACK_PT[1],
         label="stage1:equip_reset_back",
+        settle_s=max(0.40, base_settle) if is_live_settle else base_settle,
     )
+    if is_live_settle and getattr(ctx, "ports", None) is not None:
+        check_frame = capture_frame(ctx)  # type: ignore[arg-type]
+        if not _is_frame_clean_hud_fac(ctx, check_frame):
+            _safe_click_fac(
+                ctx,
+                RED_BACK_PT[0],
+                RED_BACK_PT[1],
+                label="stage1:equip_reset_back_retry",
+                settle_s=max(0.45, base_settle),
+            )
     ctx.set_module_output(_STAGE1_CAMERA_RESET_KEY, True)
 
 
@@ -3491,6 +3505,15 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                         ctx, frame, FACTORY_TITLE_ROI, roi_name="factory_title"  # type: ignore[arg-type]
                     )
                     official_name, level, raw_title = parse_factory_title(title_lines)
+                    if official_name is None and _post_click_settle_s_fac(ctx) > 0.0:
+                        # 实机收货飘字（如「胡萝卜种子 x1」）会遮挡工厂标题约 0.8s，等待消退后复检一次
+                        sleep_interruptible(ctx, 0.9)  # type: ignore[arg-type]
+                        frame = capture_frame(ctx)  # type: ignore[arg-type]
+                        _dismiss_shortage_modal_fac(ctx, frame)
+                        title_lines = ocr_roi(
+                            ctx, frame, FACTORY_TITLE_ROI, roi_name="factory_title"  # type: ignore[arg-type]
+                        )
+                        official_name, level, raw_title = parse_factory_title(title_lines)
 
                 current_frame = frame
                 current_building = official_name
@@ -3873,6 +3896,14 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                     ctx, next_frame, FACTORY_TITLE_ROI, roi_name="factory_title"  # type: ignore[arg-type]
                 )
                 next_bldg, _next_lv, _raw = parse_factory_title(t_lines)
+                if next_bldg is None and _post_click_settle_s_fac(ctx) > 0.0:
+                    sleep_interruptible(ctx, 0.9)  # type: ignore[arg-type]
+                    next_frame = capture_frame(ctx)  # type: ignore[arg-type]
+                    _dismiss_shortage_modal_fac(ctx, next_frame)
+                    t_lines = ocr_roi(
+                        ctx, next_frame, FACTORY_TITLE_ROI, roi_name="factory_title"  # type: ignore[arg-type]
+                    )
+                    next_bldg, _next_lv, _raw = parse_factory_title(t_lines)
                 current_frame = next_frame
                 current_building = next_bldg
                 if next_bldg == target_bldg:
