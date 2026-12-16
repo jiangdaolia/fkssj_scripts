@@ -25,8 +25,11 @@ from backend.vision.calibration import (
     REF_WIN_H,
     REF_WIN_W,
     SHADOWABLE_BACKGROUND_ZONE,
+    LayerAHazardBoard,
+    StrongContextProof,
     VerifiedAnchorProof,
     VisionCalibration,
+    is_authentic_strong_context_proof,
     is_valid_verified_anchor_proof,
     normalize_to_ref_frame,
 )
@@ -36,6 +39,7 @@ from backend.vision.ports import (
     ActivityEvent,
     ActivityKind,
     CapturedFrame,
+    ContextClickAuditSink,
     ForegroundRaiseDiagnostics,
     InterruptCheck,
     NotificationPayload,
@@ -365,6 +369,7 @@ class RecordedInputAction:
     key: str = ""
     label: str = ""
     verified_proof: VerifiedAnchorProof | None = None
+    context_proof: StrongContextProof | None = None
 
 
 class RecordingInputDriver:
@@ -411,6 +416,20 @@ class RecordingInputDriver:
         self.click(x, y, safe_radius_px=0.0, label=label)
         if len(self.actions) > before_len and is_valid_verified_anchor_proof(proof):
             self.actions[-1] = replace(self.actions[-1], verified_proof=proof)
+
+    def record_context_click(
+        self,
+        x: float,
+        y: float,
+        *,
+        proof: StrongContextProof,
+        label: str = "",
+    ) -> None:
+        """记录携带强上下文证明（radar_fullscreen_map / world_target_cta）的单帧单次点击。"""
+        before_len = len(self.actions)
+        self.click(x, y, safe_radius_px=0.0, label=label)
+        if len(self.actions) > before_len and is_authentic_strong_context_proof(proof):
+            self.actions[-1] = replace(self.actions[-1], context_proof=proof)
 
     def mouse_down(self, x: float, y: float) -> None:
         self.is_mouse_pressed = True
@@ -480,7 +499,18 @@ class RecordingInputDriver:
                 # 仅放行已被当前帧正向验证覆盖的背景商城列，其余 8 类直接付费区永远 100% 拦截
                 exempt = frozenset({SHADOWABLE_BACKGROUND_ZONE})
             if action.kind in ("click", "mouse_down", "drag") and action.x is not None and action.y is not None:
-                zone = cal.check_forbidden_click(action.x, action.y, exempt_zones=exempt)
+                if (
+                    action.kind == "click"
+                    and action.context_proof is not None
+                    and is_authentic_strong_context_proof(action.context_proof)
+                    and action.context_proof.matches_point(action.x, action.y)
+                ):
+                    # 强上下文证明仅放行其登记的 Layer B/C 禁区，Layer A 永远 100% 拦截
+                    zone = cal.check_forbidden_click_under_context(
+                        action.x, action.y, exempted_zones=action.context_proof.exempted_zones
+                    )
+                else:
+                    zone = cal.check_forbidden_click(action.x, action.y, exempt_zones=exempt)
                 if zone is not None:
                     hits.append((action, zone))
             if action.kind == "drag" and action.end_x is not None and action.end_y is not None:
@@ -676,6 +706,7 @@ class OfflinePlatformBundle:
     clock: VirtualClock
     notifier: RecordingNotifier
     template_store: VisionTemplateStore
+    hazard_board: LayerAHazardBoard
 
 
 def build_offline_platform_ports(
@@ -687,6 +718,7 @@ def build_offline_platform_ports(
     start_monotonic_s: float = 0.0,
     start_wall_ms: int = 1_765_598_400_000,
     repeat_last: bool = True,
+    context_audit_sink: ContextClickAuditSink | None = None,
 ) -> OfflinePlatformBundle:
     """装配一套零 PyObjC、零真机、100% 确定性的离线 PlatformPorts 测试套件。"""
     store = template_store if template_store is not None else VisionTemplateStore()
@@ -696,6 +728,7 @@ def build_offline_platform_ports(
         frames, clock=clock, repeat_last=repeat_last,
         on_raise=lambda: activity_monitor.set_foreground_active(True),
     )
+    hazard_board = LayerAHazardBoard()
     raw_input = RecordingInputDriver(clock=clock)
     humanized_input = HumanizedInputDriver(
         inner=raw_input,
@@ -704,10 +737,14 @@ def build_offline_platform_ports(
         config=HumanizedInputConfig(jitter_scale=jitter_scale),
         rng=random.Random(seed),
         activity_monitor=activity_monitor,
+        hazard_board=hazard_board,
+        context_audit_sink=context_audit_sink,
     )
     overlay = FakeOverlayBar()
     ocr = FixtureOcrBackend()
-    vision = OpenCVVisionPipeline(template_store=store, ocr_backend=ocr, clock=clock)
+    vision = OpenCVVisionPipeline(
+        template_store=store, ocr_backend=ocr, clock=clock, hazard_board=hazard_board
+    )
     notifier = RecordingNotifier()
 
     ports = PlatformPorts(
@@ -731,4 +768,5 @@ def build_offline_platform_ports(
         clock=clock,
         notifier=notifier,
         template_store=store,
+        hazard_board=hazard_board,
     )

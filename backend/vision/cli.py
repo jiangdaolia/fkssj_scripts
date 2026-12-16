@@ -1010,16 +1010,19 @@ def _ensure_humanized_input_guard(
     template_store: VisionTemplateStore,
 ) -> PlatformPorts:
     """强制确保 `PlatformPorts.input_driver` 受 `HumanizedInputDriver`（10 类付费硬黑名单）保护。"""
+    from backend.vision.calibration import LayerAHazardBoard
     from backend.vision.humanized_input import HumanizedInputConfig, HumanizedInputDriver
 
     if isinstance(active_ports.input_driver, HumanizedInputDriver):
         return active_ports
+    shared_board = getattr(active_ports.vision, "hazard_board", None)
     wrapped_driver = HumanizedInputDriver(
         inner=active_ports.input_driver,
         clock=active_ports.clock,
         calibration=template_store.calibration,
         config=HumanizedInputConfig(jitter_scale=0.0),
         activity_monitor=active_ports.activity_monitor,
+        hazard_board=shared_board if isinstance(shared_board, LayerAHazardBoard) else None,
     )
     return PlatformPorts(
         window=active_ports.window,

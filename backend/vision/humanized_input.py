@@ -20,14 +20,20 @@ from typing import Literal
 
 from backend.vision.calibration import (
     DEFAULT_CALIBRATION,
+    RADAR_PIN_ZONE_Y_RANGE,
     REF_WIN_H,
     REF_WIN_W,
     SHADOWABLE_BACKGROUND_ZONE,
+    ContextProofRejectedError,
+    LayerAHazardBoard,
+    StrongContextProof,
     VerifiedAnchorProof,
     VisionCalibration,
     is_valid_verified_anchor_proof,
+    redeem_strong_context_proof,
 )
 from backend.vision.ports import (
+    ContextClickAuditSink,
     ForbiddenClickError,
     HumanActivityMonitor,
     InputDriver,
@@ -94,6 +100,8 @@ class HumanizedInputDriver:
         rng: random.Random | None = None,
         activity_monitor: HumanActivityMonitor | None = None,
         interrupt_check: InterruptCheck | None = None,
+        hazard_board: LayerAHazardBoard | None = None,
+        context_audit_sink: ContextClickAuditSink | None = None,
     ) -> None:
         self.inner = inner
         self.clock = clock
@@ -103,11 +111,25 @@ class HumanizedInputDriver:
         self.activity_monitor = activity_monitor
         self._explicit_interrupt_check = interrupt_check
         self._interceptions: list[ForbiddenClickInterception] = []
+        self._hazard_board = hazard_board
+        self._context_audit_sink = context_audit_sink
 
     @property
     def interceptions(self) -> tuple[ForbiddenClickInterception, ...]:
         """返回全部已被硬黑名单阻断的点击审计记录。"""
         return tuple(self._interceptions)
+
+    @property
+    def hazard_board(self) -> LayerAHazardBoard | None:
+        return self._hazard_board
+
+    def set_hazard_board(self, board: LayerAHazardBoard | None) -> None:
+        """绑定视觉管线发布的 Layer A 在场付费区公告板（任何点击命中即硬阻断）。"""
+        self._hazard_board = board
+
+    def set_context_click_audit_sink(self, sink: ContextClickAuditSink | None) -> None:
+        """绑定强上下文证明点击的强制 JSONL 轨迹审计接收端（未绑定时强上下文点击一律拒绝）。"""
+        self._context_audit_sink = sink
 
     def set_interrupt_check(self, interrupt_check: InterruptCheck | None) -> None:
         """绑定外部状态机中断检查回调（用于 Web/悬浮条手动暂停、人工退让与锁屏即时中断）。"""
@@ -135,6 +157,45 @@ class HumanizedInputDriver:
         if reason is not None:
             raise OperationInterruptedError(reason, signal_kind=reason)
 
+    def _block(
+        self,
+        hit: str,
+        x: float,
+        y: float,
+        *,
+        original_x: float,
+        original_y: float,
+        stage: Literal["pre_jitter", "post_jitter"],
+        label: str,
+    ) -> None:
+        self._interceptions.append(
+            ForbiddenClickInterception(
+                timestamp_s=self.clock.monotonic(),
+                zone_name=hit,
+                x=float(x),
+                y=float(y),
+                original_x=float(original_x),
+                original_y=float(original_y),
+                stage=stage,
+                label=label,
+            )
+        )
+        raise ForbiddenClickError(
+            zone_name=hit,
+            x=x,
+            y=y,
+            original_x=original_x,
+            original_y=original_y,
+            stage=stage,
+            label=label,
+        )
+
+    def _live_hazard_hit(self, x: float, y: float) -> str | None:
+        if self._hazard_board is None:
+            return None
+        hazard = self._hazard_board.check(x, y)
+        return hazard.zone_name if hazard is not None else None
+
     def _guard_forbidden_point(
         self,
         x: float,
@@ -146,29 +207,41 @@ class HumanizedInputDriver:
         label: str,
         exempt_zones: frozenset[str] = frozenset(),
     ) -> None:
-        hit = self.calibration.check_forbidden_click(x, y, exempt_zones=exempt_zones)
+        hit = self._live_hazard_hit(x, y) or self.calibration.check_forbidden_click(
+            x, y, exempt_zones=exempt_zones
+        )
         if hit is not None:
-            self._interceptions.append(
-                ForbiddenClickInterception(
-                    timestamp_s=self.clock.monotonic(),
-                    zone_name=hit,
-                    x=float(x),
-                    y=float(y),
-                    original_x=float(original_x),
-                    original_y=float(original_y),
-                    stage=stage,
-                    label=label,
+            self._block(
+                hit, x, y, original_x=original_x, original_y=original_y, stage=stage, label=label
+            )
+
+    def _guard_context_point(
+        self,
+        x: float,
+        y: float,
+        *,
+        proof: StrongContextProof,
+        original_x: float,
+        original_y: float,
+        stage: Literal["pre_jitter", "post_jitter"],
+        label: str,
+    ) -> None:
+        """强上下文点击专用防线：Layer A（静态 + 在场实时）永不豁免，仅放行证明登记的 Layer B/C 禁区。"""
+        hit = self._live_hazard_hit(x, y) or self.calibration.check_forbidden_click_under_context(
+            x, y, exempted_zones=proof.exempted_zones
+        )
+        if hit is not None:
+            self._block(
+                hit, x, y, original_x=original_x, original_y=original_y, stage=stage, label=label
+            )
+        if proof.context_kind == "radar_fullscreen_map":
+            lo, hi = RADAR_PIN_ZONE_Y_RANGE
+            if not (lo <= y <= hi):
+                raise ContextProofRejectedError(
+                    f"点击落点 y={y:.1f} 超出海图图钉有效区 [{lo:.0f}, {hi:.0f}]",
+                    context_kind=proof.context_kind,
+                    frame_id=proof.frame_id,
                 )
-            )
-            raise ForbiddenClickError(
-                zone_name=hit,
-                x=x,
-                y=y,
-                original_x=original_x,
-                original_y=original_y,
-                stage=stage,
-                label=label,
-            )
 
     def _sample_truncated_gaussian_offset(self, max_radius: float) -> tuple[float, float]:
         """采样截断二维高斯偏移 (dx, dy)，严格满足 hypot(dx, dy) <= max_radius。"""
@@ -282,6 +355,101 @@ class HumanizedInputDriver:
             exempt_zones=frozenset({SHADOWABLE_BACKGROUND_ZONE}),
             verified_proof=proof,
         )
+
+    def click_with_context_proof(
+        self,
+        proof: StrongContextProof,
+        *,
+        x: float | None = None,
+        y: float | None = None,
+        safe_radius_px: float | None = None,
+        label: str = "",
+    ) -> None:
+        """凭 OpenCVVisionPipeline 签发的强上下文证明单帧单次点击（可越过 Layer B/C，永不越过 Layer A）。
+
+        顺序不变量：类型校验 -> 签发机构核销（伪造/重放/跨帧/篡改即拒）-> 坐标容差 <= 16px
+        -> 强制审计接收端存在 -> 抖动前后双重 Layer A/B/C 校验 -> 先写 JSONL 审计、后下发点击。
+        """
+        self._raise_if_interrupted()
+        if not isinstance(proof, StrongContextProof):
+            raise TypeError(
+                "click_with_context_proof 必须传入 OpenCVVisionPipeline 签发的 StrongContextProof"
+            )
+        redeem_strong_context_proof(proof)
+
+        ox = float(proof.x) if x is None else float(x)
+        oy = float(proof.y) if y is None else float(y)
+        offset = math.hypot(ox - float(proof.x), oy - float(proof.y))
+        if offset > float(proof.max_offset_px):
+            raise ContextProofRejectedError(
+                f"点击目标偏离证明锚点 {offset:.1f}px > {proof.max_offset_px:.0f}px 容差",
+                context_kind=proof.context_kind,
+                frame_id=proof.frame_id,
+            )
+        sink = self._context_audit_sink
+        if sink is None:
+            raise ContextProofRejectedError(
+                "未绑定 JSONL 轨迹审计接收端，强上下文点击一律拒绝",
+                context_kind=proof.context_kind,
+                frame_id=proof.frame_id,
+            )
+
+        encoded_label = f"context_proof:{proof.context_kind}:{proof.frame_id}"
+        if label:
+            encoded_label = f"{encoded_label}|{label}"
+        self._guard_context_point(
+            ox, oy, proof=proof, original_x=ox, original_y=oy, stage="pre_jitter", label=encoded_label
+        )
+
+        if self.config.jitter_scale == 0.0:
+            tx, ty = ox, oy
+        else:
+            base_radius = (
+                self.config.default_safe_radius_px
+                if safe_radius_px is None
+                else max(0.0, float(safe_radius_px))
+            )
+            # 抖动后落点仍严格收敛在证明锚点 16px 容差圆内
+            eff_radius = min(
+                base_radius * self.config.jitter_scale,
+                max(0.0, float(proof.max_offset_px) - offset),
+            )
+            dx, dy = self._sample_truncated_gaussian_offset(eff_radius)
+            tx = max(0.0, min(float(REF_WIN_W), ox + dx))
+            ty = max(0.0, min(float(REF_WIN_H), oy + dy))
+        self._guard_context_point(
+            tx, ty, proof=proof, original_x=ox, original_y=oy, stage="post_jitter", label=encoded_label
+        )
+
+        crossed = sorted(
+            (
+                set(self.calibration.zones_containing(ox, oy))
+                | set(self.calibration.zones_containing(tx, ty))
+            )
+            & set(proof.exempted_zones)
+        )
+        sink.record_context_click(
+            {
+                "event": "context_proof_click",
+                "ts_ms": int(self.clock.now_ms()),
+                "context_kind": proof.context_kind,
+                "frame_id": proof.frame_id,
+                "proof_nonce": proof.nonce,
+                "action_word": proof.action_word,
+                "anchor_scores": dict(proof.anchor_scores),
+                "target": {"x": float(proof.x), "y": float(proof.y)},
+                "click": {"x": float(tx), "y": float(ty)},
+                "exempted_zones": crossed,
+                "label": label,
+            }
+        )
+
+        self._mark_script_input()
+        record_context = getattr(self.inner, "record_context_click", None)
+        if callable(record_context):
+            record_context(tx, ty, proof=proof, label=encoded_label)
+        else:
+            self.inner.click(tx, ty, safe_radius_px=0.0, label=encoded_label)
 
     def _click_with_exempt(
         self,
