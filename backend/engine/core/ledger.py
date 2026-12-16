@@ -63,16 +63,32 @@ class SupplyInheritanceInfo:
     demanded_items: tuple[str, ...]
 
 
+@dataclass(frozen=True)
+class ResourceRequestView:
+    """统一资源请求队列中的只读排队与生效优先级视图（ADR-0014）。"""
+
+    task_id: str
+    demand_source: str | None
+    demands: dict[str, int]
+    establishes_reservation: bool
+    own_tier: PriorityTier
+    effective_tier: PriorityTier
+    inherited_from: str | None = None
+    queue_rank: int = 0
+
+
 @dataclass
 class _TaskDemandDeclaration:
     task_id: str
-    demand_source: str
+    demand_source: str | None
     demands: dict[str, int]
     establishes_reservation: bool
     require_full_completion: bool = False
     reservation_rank_key: tuple[int, ...] = ()
     wake_bundles: tuple[dict[str, int], ...] = ()
     decl_seq: int = 0
+    explicit_priority_tier: PriorityTier | None = None
+    explicit_inherited_tier: PriorityTier | None = None
 
 
 class SharedResourceLedger:
@@ -115,6 +131,8 @@ class SharedResourceLedger:
         self._decl_counter: int = 0
         self._gap_plan: TopologicalGapPlan | None = None
         self._item_block_reasons: dict[str, UnsatisfiableReason] = {}
+        self._active_requests_snapshot: tuple[ResourceRequestView, ...] = ()
+        self._inherited_request_tiers: dict[str, tuple[PriorityTier, str, int]] = {}
         self._depth_memo: dict[str, int] = {}
         for item_name in self._recipes:
             _compute_item_depth(item_name, self._recipes, self._depth_memo, set())
@@ -372,6 +390,38 @@ class SharedResourceLedger:
         decl = self._declarations.get(str(task_id or "").strip())
         return decl.decl_seq if decl is not None else None
 
+    def active_resource_requests(self) -> tuple[ResourceRequestView, ...]:
+        """返回按当前有效优先度（含 P1 封顶优先级继承插队）排列的活跃资源请求快照。"""
+        return self._active_requests_snapshot
+
+    def submit_resource_request(
+        self,
+        task_id: str,
+        demands: Mapping[str, int],
+        *,
+        establishes_reservation: bool = False,
+        require_full_completion: bool = False,
+        reservation_rank_key: tuple[int, ...] = (),
+        wake_bundles: Sequence[Mapping[str, int]] | None = None,
+        priority_tier: PriorityTier | None = None,
+        inherited_tier: PriorityTier | None = None,
+    ) -> TopologicalGapPlan:
+        """任意调度任务向共享资源账本登记或更新统一资源请求（默认不锁仓，支持优先级继承插队）。"""
+        return self.set_task_demands(
+            task_id,
+            demands,
+            establishes_reservation=bool(establishes_reservation),
+            require_full_completion=require_full_completion,
+            reservation_rank_key=reservation_rank_key,
+            wake_bundles=wake_bundles,
+            priority_tier=priority_tier,
+            inherited_tier=inherited_tier,
+        )
+
+    def revoke_resource_request(self, task_id: str) -> TopologicalGapPlan:
+        """撤销指定 `task_id` 的统一资源请求并立即重算全量账本。"""
+        return self.revoke_task_demands(task_id)
+
     def set_task_demands(
         self,
         task_id: str,
@@ -381,14 +431,16 @@ class SharedResourceLedger:
         require_full_completion: bool = False,
         reservation_rank_key: tuple[int, ...] = (),
         wake_bundles: Sequence[Mapping[str, int]] | None = None,
+        priority_tier: PriorityTier | None = None,
+        inherited_tier: PriorityTier | None = None,
     ) -> TopologicalGapPlan:
-        """以规范 `task_id` 为 `source_key` 登记或更新未完结需求，立即触发确定性全量重算。"""
+        """以规范 `task_id` 为 `source_key` 登记或更新资源请求，立即触发确定性全量重算。"""
         clean_tid = str(task_id or "").strip()
         tdesc = self._registry.get_task(clean_tid)
-        if tdesc is None or tdesc.role is not TaskRole.CONSUMER or not tdesc.demand_source:
-            raise ValueError(
-                f"仅已注册的 consumer 调度任务可声明账本需求: {clean_tid!r}"
-            )
+        if tdesc is None:
+            raise ValueError(f"仅已注册的调度任务可声明账本资源请求: {clean_tid!r}")
+        if tdesc.role is TaskRole.BOOTSTRAP:
+            raise ValueError(f"前置建账任务(bootstrap)禁止声明资源请求: {clean_tid!r}")
         cleaned_demands = {
             str(k).strip(): int(v)
             for k, v in demands.items()
@@ -398,7 +450,7 @@ class SharedResourceLedger:
             return self.revoke_task_demands(clean_tid)
 
         should_res = (
-            tdesc.establishes_reservation
+            bool(tdesc.establishes_reservation)
             if establishes_reservation is None
             else bool(establishes_reservation)
         )
@@ -411,6 +463,17 @@ class SharedResourceLedger:
             )
             norm_bundles = tuple(b for b in norm_bundles if b)
 
+        resolved_own_tier = (
+            priority_tier
+            if (priority_tier is None or isinstance(priority_tier, PriorityTier))
+            else PriorityTier(str(priority_tier))
+        )
+        resolved_inh_tier = (
+            inherited_tier
+            if (inherited_tier is None or isinstance(inherited_tier, PriorityTier))
+            else PriorityTier(str(inherited_tier))
+        )
+
         self._decl_counter += 1
         self._no_progress_tasks.discard(clean_tid)
         self._declarations[clean_tid] = _TaskDemandDeclaration(
@@ -422,6 +485,8 @@ class SharedResourceLedger:
             reservation_rank_key=tuple(int(x) for x in reservation_rank_key),
             wake_bundles=norm_bundles,
             decl_seq=self._decl_counter,
+            explicit_priority_tier=resolved_own_tier,
+            explicit_inherited_tier=resolved_inh_tier,
         )
         return self.recompute()
 
@@ -432,22 +497,84 @@ class SharedResourceLedger:
         self._declarations.pop(clean_tid, None)
         return self.recompute()
 
-    def _ordered_active_declarations(self) -> tuple[list[_TaskDemandDeclaration], set[str]]:
-        """按 `demandPriority` 顺序 + 同源内部排序（如贸易三泊位少缺箱->紧迫度->泊位号）排列活跃声明。"""
+    def _resolve_task_own_tier(
+        self,
+        task_id: str,
+        decl: _TaskDemandDeclaration | None = None,
+        *,
+        explicit_dp_set: set[str] | None = None,
+        has_explicit_dp: bool = False,
+    ) -> PriorityTier:
+        if decl is not None and decl.explicit_priority_tier is not None:
+            return decl.explicit_priority_tier
+        if self._scheduler is not None:
+            tier_fn = getattr(self._scheduler, "get_configured_tier", None)
+            if callable(tier_fn):
+                resolved = tier_fn(task_id)
+                if isinstance(resolved, PriorityTier):
+                    return resolved
+            legacy_tier_fn = getattr(self._scheduler, "_consumer_configured_tier", None)
+            if callable(legacy_tier_fn):
+                resolved = legacy_tier_fn(task_id)
+                if isinstance(resolved, PriorityTier):
+                    return resolved
+
+        tdesc = self._registry.get_task(task_id)
+        basic = self._desired_config.get("basic")
+        raw_tp = basic.get("taskPriorities") if isinstance(basic, Mapping) else None
+        if isinstance(raw_tp, Mapping) and tdesc is not None:
+            for tier_name in ("P0", "P1", "P2", "P3"):
+                entries = raw_tp.get(tier_name)
+                if not isinstance(entries, (list, tuple)):
+                    continue
+                clean_entries = {str(x).strip() for x in entries if str(x).strip()}
+                if tdesc.priority_group in clean_entries or tdesc.task_id in clean_entries:
+                    return PriorityTier(tier_name)
+
+        if (
+            tdesc is not None
+            and tdesc.role is TaskRole.CONSUMER
+            and tdesc.demand_source
+            and has_explicit_dp
+            and explicit_dp_set is not None
+            and tdesc.demand_source not in explicit_dp_set
+        ):
+            return PriorityTier.P2
+
+        if tdesc is not None and tdesc.default_tier is not None:
+            return tdesc.default_tier
+        return PriorityTier.P2
+
+    def _ordered_active_declarations(
+        self,
+        *,
+        inherited_tiers: Mapping[str, tuple[PriorityTier, str, int]] | None = None,
+    ) -> tuple[
+        list[_TaskDemandDeclaration],
+        set[str],
+        set[str],
+        dict[str, tuple[PriorityTier, PriorityTier, str | None]],
+    ]:
+        """按生效优先度（含 P1 封顶优先级继承插队）+ `demandPriority` + 同源细排排列活跃资源请求。"""
         active_dp = self._projection.factory.active_demand_priority
         dp_index = {ds: idx for idx, ds in enumerate(active_dp)}
 
         island = self._desired_config.get("island")
         fac_cfg = island.get("factory") if isinstance(island, Mapping) else None
         raw_dp = fac_cfg.get("demandPriority") if isinstance(fac_cfg, Mapping) else None
+        has_explicit_dp = isinstance(raw_dp, (list, tuple))
         explicit_dp_set = (
             {str(x).strip() for x in raw_dp if str(x).strip()}
-            if isinstance(raw_dp, (list, tuple))
+            if has_explicit_dp
             else set(active_dp)
         )
 
+        inh_map = inherited_tiers or {}
         opportunistic_tasks: set[str] = set()
+        universal_tasks: set[str] = set()
         valid_decls: list[_TaskDemandDeclaration] = []
+        tier_meta: dict[str, tuple[PriorityTier, PriorityTier, str | None]] = {}
+
         for decl in self._declarations.values():
             if self._scheduler is not None:
                 try:
@@ -456,22 +583,72 @@ class SharedResourceLedger:
                         continue
                 except KeyError:
                     continue
-            if decl.demand_source not in dp_index:
+            if decl.demand_source is None:
+                universal_tasks.add(decl.task_id)
+            elif decl.demand_source not in dp_index:
                 if decl.demand_source not in explicit_dp_set:
                     opportunistic_tasks.add(decl.task_id)
                 else:
                     continue
+
+            own_tier = self._resolve_task_own_tier(
+                decl.task_id,
+                decl,
+                explicit_dp_set=explicit_dp_set,
+                has_explicit_dp=has_explicit_dp,
+            )
+            eff_rank = own_tier.rank
+            inh_from: str | None = None
+
+            if decl.explicit_inherited_tier is not None:
+                capped_exp = max(PriorityTier.P1.rank, decl.explicit_inherited_tier.rank)
+                if capped_exp < eff_rank:
+                    eff_rank = capped_exp
+                    inh_from = "explicit_inheritance"
+
+            inh_entry = inh_map.get(decl.task_id)
+            if inh_entry is not None:
+                inh_tier, src_tid, _src_rank = inh_entry
+                capped_inh = max(PriorityTier.P1.rank, inh_tier.rank)
+                if capped_inh < eff_rank:
+                    eff_rank = capped_inh
+                    inh_from = src_tid
+                elif capped_inh == eff_rank and eff_rank == PriorityTier.P1.rank and inh_from is None:
+                    inh_from = src_tid
+
+            eff_tier = PriorityTier(f"P{eff_rank}")
+            tier_meta[decl.task_id] = (own_tier, eff_tier, inh_from)
             valid_decls.append(decl)
 
         def _sort_key(d: _TaskDemandDeclaration) -> tuple[Any, ...]:
-            ds_rank = dp_index.get(d.demand_source, 10_000)
+            _own_tier, eff_tier, _inh_from = tier_meta[d.task_id]
+            in_active_dp = d.demand_source is not None and d.demand_source in dp_index
+            if in_active_dp:
+                role_bucket = 0
+                source_rank = dp_index[d.demand_source]  # type: ignore[index]
+            elif d.establishes_reservation:
+                role_bucket = 1
+                inh_entry = inh_map.get(d.task_id)
+                source_rank = inh_entry[2] if inh_entry is not None else 10_000
+            else:
+                role_bucket = 2
+                inh_entry = inh_map.get(d.task_id)
+                source_rank = inh_entry[2] if inh_entry is not None else 10_000
             tdesc = self._registry.get_task(d.task_id)
             default_ord = tdesc.default_order if tdesc is not None else 100
             sub_key = d.reservation_rank_key if d.reservation_rank_key else (default_ord,)
-            return (ds_rank, sub_key, default_ord, d.task_id)
+            return (
+                eff_tier.rank,
+                role_bucket,
+                source_rank,
+                sub_key,
+                default_ord,
+                d.decl_seq,
+                d.task_id,
+            )
 
         valid_decls.sort(key=_sort_key)
-        return valid_decls, opportunistic_tasks
+        return valid_decls, opportunistic_tasks, universal_tasks, tier_meta
 
     def _is_supply_task_available(self, tdesc: TaskDescriptor) -> bool:
         if self._degradation is not None and self._degradation.is_task_degraded(tdesc.task_id):
@@ -617,21 +794,111 @@ class SharedResourceLedger:
 
         return reasons
 
-    def recompute(self) -> TopologicalGapPlan:
-        """确定性全量重算库存预留、自由库存、四层 DAG 净缺口及 6 类不可满足阻塞原因。"""
-        ordered_decls, opportunistic_tasks = self._ordered_active_declarations()
+    def _derive_request_queue_inheritance(
+        self,
+        plan: TopologicalGapPlan,
+        ordered_decls: Sequence[_TaskDemandDeclaration],
+        tier_meta: Mapping[str, tuple[PriorityTier, PriorityTier, str | None]],
+    ) -> dict[str, tuple[PriorityTier, str, int]]:
+        """从本轮 DAG 活跃净缺口中派生各排队产供请求的 P1 封顶优先级继承（支持多跳链式传递与防自环）。"""
+        if not ordered_decls:
+            return {}
+        rank_map = {src: idx for idx, src in enumerate(plan.evaluated_sources)}
+        active_gap_items: list[tuple[str, RecipeNode]] = []
+        seen_items: set[str] = set()
+        for item, qty in plan.factory_net_gaps.items():
+            if qty > 0 and item not in seen_items:
+                node = self._recipes.get(item)
+                if node is not None:
+                    seen_items.add(item)
+                    active_gap_items.append((item, node))
+        for item, cgap in plan.farm_crop_gaps.items():
+            if cgap.net_gap > 0 and item not in seen_items:
+                node = self._recipes.get(item)
+                if node is not None:
+                    seen_items.add(item)
+                    active_gap_items.append((item, node))
+        for item, qty in plan.gatherable_net_gaps.items():
+            if qty > 0 and item not in seen_items:
+                node = self._recipes.get(item)
+                if node is not None:
+                    seen_items.add(item)
+                    active_gap_items.append((item, node))
+
+        if not active_gap_items:
+            return {}
+
+        eff_ranks: dict[str, int] = {
+            d.task_id: tier_meta[d.task_id][1].rank
+            for d in ordered_decls
+            if d.task_id in tier_meta
+        }
+        inherited: dict[str, tuple[PriorityTier, str, int]] = {}
+
+        decl_descs: dict[str, TaskDescriptor] = {}
+        for d in ordered_decls:
+            td = self._registry.get_task(d.task_id)
+            if td is not None and td.role in (TaskRole.PRODUCER, TaskRole.GATHERER):
+                decl_descs[d.task_id] = td
+
+        if not decl_descs:
+            return {}
+
+        max_iters = max(1, len(ordered_decls))
+        for _ in range(max_iters):
+            changed = False
+            for tid, tdesc in decl_descs.items():
+                best_cand: tuple[int, int, str] | None = None
+                for item, node in active_gap_items:
+                    if not self._does_supply_task_cover_item(tdesc, item, node):
+                        continue
+                    for src_tid in plan.item_sources.get(item, ()):
+                        if src_tid == tid or src_tid not in eff_ranks:
+                            continue
+                        capped_rank = max(PriorityTier.P1.rank, eff_ranks[src_tid])
+                        src_order_rank = rank_map.get(src_tid, 999_999)
+                        cand = (capped_rank, src_order_rank, src_tid)
+                        if best_cand is None or cand < best_cand:
+                            best_cand = cand
+                if best_cand is None:
+                    continue
+                best_rank, best_src_rank, best_src_tid = best_cand
+                prev_inh = inherited.get(tid)
+                new_inh = (PriorityTier(f"P{best_rank}"), best_src_tid, best_src_rank)
+                if prev_inh is None or (best_rank, best_src_rank, best_src_tid) < (
+                    prev_inh[0].rank,
+                    prev_inh[2],
+                    prev_inh[1],
+                ):
+                    inherited[tid] = new_inh
+                    if best_rank < eff_ranks.get(tid, PriorityTier.P3.rank):
+                        eff_ranks[tid] = best_rank
+                    changed = True
+            if not changed:
+                break
+        return inherited
+
+    def _run_gap_plan(
+        self,
+        ordered_decls: Sequence[_TaskDemandDeclaration],
+        opportunistic_tasks: set[str],
+        universal_tasks: set[str],
+    ) -> TopologicalGapPlan:
         demands_map = {d.task_id: dict(d.demands) for d in ordered_decls}
         priority_order = [d.task_id for d in ordered_decls]
-        source_to_ds = {d.task_id: d.demand_source for d in ordered_decls}
+        source_to_ds = {
+            d.task_id: d.demand_source
+            for d in ordered_decls
+            if d.demand_source is not None
+        }
         res_keys = {
             d.task_id
             for d in ordered_decls
             if d.establishes_reservation
-            and d.demand_source not in NON_RESERVATION_DEMAND_SOURCES
+            and (d.demand_source is None or d.demand_source not in NON_RESERVATION_DEMAND_SOURCES)
             and d.task_id not in opportunistic_tasks
         }
-
-        plan = compute_topological_net_gaps(
+        return compute_topological_net_gaps(
             self._projection,
             demands_by_source=demands_map,
             inventory=self._stock,
@@ -644,6 +911,49 @@ class SharedResourceLedger:
             source_to_demand_source=source_to_ds,
             reservation_sources_override=res_keys,
             opportunistic_free_only_sources=opportunistic_tasks,
+            universal_request_sources=universal_tasks,
+        )
+
+    def recompute(self) -> TopologicalGapPlan:
+        """确定性全量重算库存预留、自由库存、优先级继承插队、四层 DAG 净缺口及 6 类不可满足阻塞原因。"""
+        ordered_decls, opportunistic_tasks, universal_tasks, tier_meta = (
+            self._ordered_active_declarations()
+        )
+        plan = self._run_gap_plan(ordered_decls, opportunistic_tasks, universal_tasks)
+        inherited_tiers = self._derive_request_queue_inheritance(plan, ordered_decls, tier_meta)
+        if inherited_tiers:
+            reordered_decls, opp2, univ2, tier_meta2 = self._ordered_active_declarations(
+                inherited_tiers=inherited_tiers
+            )
+            if [d.task_id for d in reordered_decls] != [d.task_id for d in ordered_decls]:
+                ordered_decls = reordered_decls
+                opportunistic_tasks = opp2
+                universal_tasks = univ2
+                tier_meta = tier_meta2
+                plan = self._run_gap_plan(ordered_decls, opportunistic_tasks, universal_tasks)
+            else:
+                tier_meta = tier_meta2
+
+        self._inherited_request_tiers = dict(inherited_tiers)
+        self._active_requests_snapshot = tuple(
+            ResourceRequestView(
+                task_id=d.task_id,
+                demand_source=d.demand_source,
+                demands=dict(d.demands),
+                establishes_reservation=bool(
+                    d.establishes_reservation
+                    and (
+                        d.demand_source is None
+                        or d.demand_source not in NON_RESERVATION_DEMAND_SOURCES
+                    )
+                    and d.task_id not in opportunistic_tasks
+                ),
+                own_tier=tier_meta[d.task_id][0],
+                effective_tier=tier_meta[d.task_id][1],
+                inherited_from=tier_meta[d.task_id][2],
+                queue_rank=idx,
+            )
+            for idx, d in enumerate(ordered_decls)
         )
         self._gap_plan = plan
         self._item_block_reasons = self._compute_item_block_reasons(plan)
@@ -651,8 +961,8 @@ class SharedResourceLedger:
             self._scheduler.sync_waiting_state_from_ledger()
         return plan
 
-    def should_wake_consumer(self, task_id: str) -> bool:
-        """判断处于 `waiting_resource` 的消费任务当前是否已满足唤醒条件（整船/整单凑齐 vs 单笔自由库存可达）。"""
+    def should_wake_requester(self, task_id: str) -> bool:
+        """判断处于 `waiting_resource` 的任意资源请求任务当前是否已满足唤醒条件（整批凑齐 vs 单笔自由库存可达）。"""
         clean_tid = str(task_id or "").strip()
         decl = self._declarations.get(clean_tid)
         if decl is None or self._gap_plan is None:
@@ -666,7 +976,7 @@ class SharedResourceLedger:
             return len(unmet) == 0 and clean_tid in plan.evaluated_sources
 
         if decl.wake_bundles:
-            # 居民订单等多单面板：只要任意一笔未过滤子订单可由分配到的自由库存足额覆盖即可唤醒交单
+            # 多单面板：只要任意一笔未过滤子订单可由分配到的库存足额覆盖即可唤醒
             allocated = (
                 plan.reservations_by_source.get(clean_tid, {})
                 if decl.establishes_reservation
@@ -683,8 +993,12 @@ class SharedResourceLedger:
         consumed = plan.consumed_by_source.get(clean_tid, {})
         return any(consumed.get(it, 0) >= qty for it, qty in decl.demands.items())
 
-    def consumer_unmet_reasons(self, task_id: str) -> dict[str, str]:
-        """返回消费任务各未满足物品的原因码（6 类不可满足原因码或 `awaiting_supply`）。"""
+    def should_wake_consumer(self, task_id: str) -> bool:
+        """`should_wake_requester` 向后兼容别名。"""
+        return self.should_wake_requester(task_id)
+
+    def requester_unmet_reasons(self, task_id: str) -> dict[str, str]:
+        """返回任意资源请求任务各未满足物品的原因码（6 类不可满足原因码或 `awaiting_supply`）。"""
         clean_tid = str(task_id or "").strip()
         if self._gap_plan is None:
             return {}
@@ -712,12 +1026,20 @@ class SharedResourceLedger:
                         out.setdefault(item, UnsatisfiableReason.NO_PROGRESS.value)
         return out
 
-    def is_consumer_deadlocked_for_wave(self, task_id: str) -> bool:
-        """判断消费任务当前全部未满足缺口是否均已落入 6 类本波不可满足原因码。"""
-        reasons = self.consumer_unmet_reasons(task_id)
+    def consumer_unmet_reasons(self, task_id: str) -> dict[str, str]:
+        """`requester_unmet_reasons` 向后兼容别名。"""
+        return self.requester_unmet_reasons(task_id)
+
+    def is_requester_deadlocked_for_wave(self, task_id: str) -> bool:
+        """判断任意资源请求任务当前全部未满足缺口是否均已落入 6 类本波不可满足原因码。"""
+        reasons = self.requester_unmet_reasons(task_id)
         return bool(reasons) and all(code != "awaiting_supply" for code in reasons.values())
 
-    def format_consumer_wait_summary(self, task_id: str) -> str:
+    def is_consumer_deadlocked_for_wave(self, task_id: str) -> bool:
+        """`is_requester_deadlocked_for_wave` 向后兼容别名。"""
+        return self.is_requester_deadlocked_for_wave(task_id)
+
+    def format_requester_wait_summary(self, task_id: str) -> str:
         clean_tid = str(task_id or "").strip()
         if self._gap_plan is None:
             return ""
@@ -728,13 +1050,17 @@ class SharedResourceLedger:
                 unmet = dict(decl.demands)
         if not unmet:
             return ""
-        reasons = self.consumer_unmet_reasons(clean_tid)
+        reasons = self.requester_unmet_reasons(clean_tid)
         parts: list[str] = []
         for item, qty in unmet.items():
             code = reasons.get(item, "awaiting_supply")
             label = UNSATISFIABLE_REASON_LABELS.get(code, code)
             parts.append(f"{item}×{qty}（{label}）")
         return "等待物资：" + "、".join(parts)
+
+    def format_consumer_wait_summary(self, task_id: str) -> str:
+        """`format_requester_wait_summary` 向后兼容别名。"""
+        return self.format_requester_wait_summary(task_id)
 
     def _matching_gap_items_for_supply_task(
         self,
@@ -790,6 +1116,8 @@ class SharedResourceLedger:
         seen_sources: set[str] = set()
         for item in items:
             for src_tid in plan.item_sources.get(item, ()):
+                if src_tid == tdesc.task_id:
+                    continue
                 if src_tid in self._declarations and src_tid not in seen_sources:
                     seen_sources.add(src_tid)
                     active_source_ids.append(src_tid)
@@ -815,6 +1143,9 @@ class SharedResourceLedger:
                     if src_desc is not None and src_desc.default_tier is not None
                     else PriorityTier.P1
                 )
+            inh_entry = self._inherited_request_tiers.get(src_tid)
+            if inh_entry is not None and inh_entry[0].rank < src_tier.rank:
+                src_tier = inh_entry[0]
             order_rank = rank_map.get(src_tid, 999_999)
             cand = (src_tier.rank, order_rank, src_tid)
             if best_tuple is None or cand < best_tuple:
@@ -841,6 +1172,7 @@ class SharedResourceLedger:
 
 __all__ = [
     "LedgerFreshness",
+    "ResourceRequestView",
     "SharedResourceLedger",
     "SupplyInheritanceInfo",
     "UNSATISFIABLE_REASON_LABELS",

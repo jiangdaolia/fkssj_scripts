@@ -248,6 +248,8 @@ class CycleContext:
         next_wake_at: int | None = None,
         registered_module_ids: Iterable[str] = (),
         clock_fn: Callable[[], int] | None = None,
+        ledger: Any = None,
+        fact_store: Any = None,
     ) -> CycleContext:
         ts = (
             int(now_ms)
@@ -292,6 +294,8 @@ class CycleContext:
             next_wake_min_at=next_wake_min_at,
             next_wake_max_at=next_wake_max_at,
             next_wake_at=next_wake_at,
+            ledger=ledger,
+            fact_store=fact_store,
         )
 
     def now_ms(self) -> int:
@@ -836,6 +840,7 @@ class TaskExecutionContext:
     # 当前任务与只读协作调度钩子
     current_task_id: str | None = None
     active_panel_peers: tuple[str, ...] = ()
+    last_clean_hud_frame: Any = None
     _preempt_check_fn: Callable[[], bool] | None = field(default=None, repr=False)
     _dwell_start_fn: Callable[[int | None], None] | None = field(default=None, repr=False)
     _resume_ctx_fn: Callable[[str | None], dict[str, Any]] | None = field(

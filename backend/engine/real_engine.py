@@ -33,6 +33,7 @@ from backend.engine.capabilities import CapabilityStatus
 from backend.engine.core import (
     CardAssembler,
     CycleContext,
+    FactStore,
     GameplayModule,
     ModuleRegistry,
     SharedResourceLedger,
@@ -46,11 +47,10 @@ from backend.engine.core import (
     resolve_clear_degradation_target,
     resolve_effective_task_registry,
 )
-from backend.engine.mock_engine import is_within_hosting_window
+from backend.engine.mock_engine import format_shanghai_day, is_within_hosting_window
 from backend.engine.modules.island.basic import (
     REAL_STATUS_LABELS,
     next_hosting_window_open_ms,
-    observe_clean_hud_baseline,
 )
 from backend.engine.pipeline_types import (
     FixedReductionCalibration,
@@ -150,6 +150,7 @@ class _RealAccountSession:
     modular_ctx: CycleContext | None = None
     scheduler: TaskScheduler | None = None
     ledger: SharedResourceLedger | None = None
+    fact_store: FactStore | None = None
     last_overlay_signature: tuple[Any, ...] | None = None
 
     def set_wake_window(
@@ -682,6 +683,8 @@ class RealExecutionEngine:
                 next_wake_at=session.next_wake_at,
                 registered_module_ids=self._module_registry.module_ids,
                 clock_fn=self._now_ms,
+                ledger=session.ledger,
+                fact_store=session.fact_store,
             )
             if session.top_bar is not None:
                 ctx.top_bar = session.top_bar
@@ -694,6 +697,10 @@ class RealExecutionEngine:
                 ctx.top_bar = session.top_bar
             if ctx.calibration is None and session.calibration is not None:
                 ctx.calibration = session.calibration
+            if ctx.fact_store is None and session.fact_store is not None:
+                ctx.fact_store = session.fact_store
+            if ctx.ledger is None and session.ledger is not None:
+                ctx.ledger = session.ledger
             ctx.refresh_snapshot_view(
                 now_ms=now_ms,
                 run_status=session.run_status,
@@ -1421,11 +1428,17 @@ class RealExecutionEngine:
                     session.safety.degradation if session.safety is not None else None
                 ),
             )
+            session.fact_store = FactStore.with_builtin_providers(
+                day_key=format_shanghai_day(now_ms),
+                epoch=epoch,
+                clock_fn=self._now_ms,
+            )
             session.scheduler = TaskScheduler(
                 registry=eff_task_reg,
                 ledger=session.ledger,
+                fact_store=session.fact_store,
                 clock_fn=self._now_ms,
-                base_observation_fn=observe_clean_hud_baseline,
+                observe_hud_on_ledger_fresh=True,
             )
             session.modular_ctx = CycleContext.for_snapshot(
                 account_id=account_id,
@@ -1450,6 +1463,8 @@ class RealExecutionEngine:
                 next_wake_at=session.next_wake_at,
                 registered_module_ids=self._module_registry.module_ids,
                 clock_fn=self._now_ms,
+                ledger=session.ledger,
+                fact_store=session.fact_store,
             )
             self._apply_execution_config_to_ctx(session, session.modular_ctx)
             await session.scheduler.hydrate(
@@ -1732,7 +1747,9 @@ class RealExecutionEngine:
         # - 活跃排空期（running）即时应用开关启停、配额扩容、finished(cycle) 参数变更重激活与跨档重算抢占；
         # - 冷却/休息/暂停期静默更新开关与 P0~P3 档位视图（同步刷新 evt-state.scheduler），绝不打破休眠或暂停。
         if session.scheduler is not None and session.modular_ctx is not None:
-            changed_targets = detect_changed_task_targets(prev_cfg, cfg_copy)
+            changed_targets = detect_changed_task_targets(
+                prev_cfg, cfg_copy, registry=session.scheduler.registry
+            )
             await session.scheduler.apply_config_update(
                 session.modular_ctx,
                 desired_config=cfg_copy,
@@ -2093,12 +2110,19 @@ class RealExecutionEngine:
                 desired_config=session.desired_config,
                 degradation=session.safety.degradation,
             )
+            session.fact_store = FactStore.with_builtin_providers(
+                day_key=format_shanghai_day(now_ms),
+                epoch=session.epoch,
+                clock_fn=self._now_ms,
+            )
             session.scheduler = TaskScheduler(
                 registry=eff_task_reg,
                 ledger=session.ledger,
+                fact_store=session.fact_store,
                 clock_fn=self._now_ms,
-                base_observation_fn=observe_clean_hud_baseline,
+                observe_hud_on_ledger_fresh=True,
             )
+            ctx.fact_store = session.fact_store
             self._apply_execution_config_to_ctx(session, ctx)
             await session.scheduler.hydrate(
                 ctx,
