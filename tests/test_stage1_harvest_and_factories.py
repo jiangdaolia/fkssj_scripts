@@ -110,7 +110,7 @@ async def test_stage1_dynamic_factory_loop_closes_on_start_building_for_13_and_1
     building_ring: list[str],
 ) -> None:
     """阶段 1 经装备厂复位视口，完成农田收割建账、按起点建筑名动态闭合 13/15 座工厂遍历并收取成品与资源收集器。"""
-    from backend.engine.core import CycleContext, CycleOrchestrator, ModuleRegistry, StageSlot
+    from backend.engine.core import CycleContext, ModuleRegistry, SharedResourceLedger
     from backend.engine.mock_engine import format_shanghai_day
     from backend.engine.modules.island.building import IslandBuildingModule
     from backend.engine.modules.island.factory import IslandFactoryModule
@@ -209,15 +209,16 @@ async def test_stage1_dynamic_factory_loop_closes_on_start_building_for_13_and_1
         sink=sink,
     )
     cfg = _base_stage1_config()
-    registry = ModuleRegistry([IslandFarmModule(), IslandFactoryModule(), IslandBuildingModule()])
+    farm_mod = IslandFarmModule()
+    factory_mod = IslandFactoryModule()
+    bldg_mod = IslandBuildingModule()
+    registry = ModuleRegistry([farm_mod, factory_mod, bldg_mod])
     projection = project_scheduling_config(cfg, module_registry=registry)
-    orch = CycleOrchestrator(
+    ledger = SharedResourceLedger(
         registry=registry,
-        ports=bundle.ports,
-        safety=safety,
-        sink=sink,
-        account_id=account_id,
         projection=projection,
+        desired_config=cfg,
+        degradation=safety.degradation,
     )
     ctx = CycleContext(
         account_id=account_id,
@@ -230,8 +231,11 @@ async def test_stage1_dynamic_factory_loop_closes_on_start_building_for_13_and_1
         safety=safety,
         registered_module_ids=frozenset(registry.module_ids),
     )
+    ctx.ledger = ledger
     await ctx.hydrate_persisted_state()
-    await orch.run_stage_slot(StageSlot.OBSERVATION, ctx)
+    await farm_mod.execute_task("island.farm:harvest", ctx)
+    await factory_mod.execute_task("island.factory:collect", ctx)
+    await bldg_mod.execute_task("island.building:collector", ctx)
 
     assert any(c.label == "stage1:equip_camera_reset" for c in bundle.raw_input.clicks)
     assert len(ctx.visited_buildings) == len(building_ring)
@@ -275,7 +279,7 @@ async def test_stage1_degrades_displaced_building_locally_and_continues_remainin
     tmp_path: Path,
 ) -> None:
     """阶段 1 遇单建筑位移或标题识别失败时，仅当前 epoch 局部降级跳过并落盘脱敏截图，不中断其余工厂与资源收集器。"""
-    from backend.engine.core import CycleContext, CycleOrchestrator, ModuleRegistry, StageSlot
+    from backend.engine.core import CycleContext, ModuleRegistry, SharedResourceLedger
     from backend.engine.mock_engine import format_shanghai_day
     from backend.engine.modules.island.building import IslandBuildingModule
     from backend.engine.modules.island.factory import IslandFactoryModule
@@ -317,15 +321,16 @@ async def test_stage1_degrades_displaced_building_locally_and_continues_remainin
         snapshot_store=snap_store,
     )
     cfg = _base_stage1_config()
-    registry = ModuleRegistry([IslandFarmModule(), IslandFactoryModule(), IslandBuildingModule()])
+    farm_mod = IslandFarmModule()
+    factory_mod = IslandFactoryModule()
+    bldg_mod = IslandBuildingModule()
+    registry = ModuleRegistry([farm_mod, factory_mod, bldg_mod])
     projection = project_scheduling_config(cfg, module_registry=registry)
-    orch = CycleOrchestrator(
+    ledger = SharedResourceLedger(
         registry=registry,
-        ports=bundle.ports,
-        safety=safety,
-        sink=sink,
-        account_id=account_id,
         projection=projection,
+        desired_config=cfg,
+        degradation=safety.degradation,
     )
     ctx = CycleContext(
         account_id=account_id,
@@ -338,8 +343,11 @@ async def test_stage1_degrades_displaced_building_locally_and_continues_remainin
         safety=safety,
         registered_module_ids=frozenset(registry.module_ids),
     )
+    ctx.ledger = ledger
     await ctx.hydrate_persisted_state()
-    await orch.run_stage_slot(StageSlot.OBSERVATION, ctx)
+    await farm_mod.execute_task("island.farm:harvest", ctx)
+    await factory_mod.execute_task("island.factory:collect", ctx)
+    await bldg_mod.execute_task("island.building:collector", ctx)
 
     assert "金属厂" in ctx.factories
     assert "材料厂" in ctx.factories

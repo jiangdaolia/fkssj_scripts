@@ -1,20 +1,20 @@
 """后端真实执行引擎适配器（RealExecutionEngine / WeChatVisionEngine）。
 
-职责边界（ADR-0005 / ADR-0006 / ADR-0007 / ADR-0009）：
+职责边界（ADR-0005 / ADR-0006 / ADR-0007 / ADR-0009 / ADR-0011 / ADR-0012）：
 1. 显式实现 ExecutionEngine 异步协议并由显式 `ModuleRegistry` 动态推导全量 `CapabilityModuleId` 实现状态
-   （默认通过 `build_default_module_registry()` 装配全部 10 类已实现玩法模块与 `island.floater`，
-   其余未实现模块显式推导为 `unimplemented`）。
-2. 将 `CycleOrchestrator`、`CardAssembler` 与 `SafetyRuntime` 完整接入后台周期值守调度循环：
+   （默认通过 `build_default_module_registry()` 装配全部 13 类已实现玩法模块，其余未实现模块显式推导为 `unimplemented`）。
+2. 将扁平五态 `TaskScheduler`、共享资源需求账本 `SharedResourceLedger`、`CardAssembler` 与 `SafetyRuntime` 完整接入后台值守循环：
    - 进程内单窗口互斥锁 + 路由层 HTTP 409 Conflict 双重互斥；
-   - 双档自适应轮间冷却（忙碌追赶 4~8 分钟 / 平稳值守 12~20 分钟），冷却与托管休息期零截屏、零抢焦，
-     持久化预计下轮唤醒区间至 `real_engine_runtime_state`；
-   - 托管时间窗外置 `resting`，窗首叠加 1~5 分钟随机复工抖动；
-   - 悬浮状态条 ↔ Web 控制台双向 `pause` / `resume`（单一真值源，配置热更新不解除 `paused`）、
-     人工退让自动恢复重开（强制重过干净 HUD 门禁）、以及原子安全熔断与资源释放。
-3. 严格控制单轮 4 个快照检查点（子状态切换 / 阶段 1 完成 / 阶段 5 完成 / 阶段 6 进入冷却），
-   仅向 `EngineSink` 推送由 `CardAssembler` 合成的活跃模块原生 `LogModuleCard` 快照
-   （零 `layout.metrics`、零 `unimplemented` 键、零假数据、联盟复合卡片自动聚合 `partial` / `connected`）
-   与每阶段至多 1 条业务聚合事件。
+   - 排空至队列静止（含主动补采空闲补满兜底复检）后立即停 `SCStream` 释放焦点，进入统一 5~10 分钟随机轮间冷却；
+   - 仅 `P0` `waiting_schedule` 可提前截断休眠（轻量排空 + 跨过 `T_regular` 自动转全量排空 + 再次静止重置 5~10 分钟），
+     极端 0 `ready` 纯内存静默重算下次唤醒（零拉窗、零截屏、零门禁），冷却与托管休息期零窗口可见性探测杜绝误熔断；
+   - 托管时间窗外置 `resting`（禁止含 `P0` 在内的任何唤醒，运行中途跨出托管窗纳入 50ms 切片硬中断），窗首 1~5 分钟随机复工抖动仅对到期 `P0` 豁免；
+   - 悬浮状态条 ↔ Web 控制台双向 `pause` / `resume`、人工退让自动恢复重开（重过干净 HUD 门禁后统一清场重算，人工中断额外清贸易船内存返航倒计时），
+     以及原子安全熔断与会话内存销毁。
+3. 执行双边界快照推盘与实效任务事件：
+   - 任务进入 `running` 仅推送轻量调度元数据并递增 `revision`（不动 25 张业务卡片）；
+   - 任务退出回干净主界面增量刷新受影响业务卡片与调度态，达成队列静止前全量刷盘；
+   - 仅真实业务动作或异常告警（局部降级 / 软抢占撤回超 15 秒超时告警）发射至多 1 条任务事件，零空扫噪音事件。
 """
 
 from __future__ import annotations
@@ -25,28 +25,37 @@ import math
 import random
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Literal, Mapping
 
 from backend.engine.capabilities import CapabilityStatus
 from backend.engine.core import (
     CardAssembler,
     CycleContext,
-    CycleOrchestrator,
     GameplayModule,
     ModuleRegistry,
-    StageSlot,
+    SharedResourceLedger,
+    TaskDescriptor,
+    TaskScheduler,
+    TaskStepRecord,
+    apply_paused_target_mutation,
     build_default_module_registry,
+    build_static_scheduler_snapshot,
+    detect_changed_task_targets,
+    resolve_clear_degradation_target,
+    resolve_effective_task_registry,
 )
 from backend.engine.mock_engine import is_within_hosting_window
 from backend.engine.modules.island.basic import (
     REAL_STATUS_LABELS,
     next_hosting_window_open_ms,
+    observe_clean_hud_baseline,
 )
 from backend.engine.pipeline_types import (
     FixedReductionCalibration,
     TopBarObservation,
+    TradeFulfillmentResult,
 )
 from backend.engine.protocol import EngineSink
 from backend.engine.safety_runtime import (
@@ -64,6 +73,7 @@ from backend.engine.scheduling_projector import (
 from backend.store.database import EngineWindowConflictError
 from backend.vision.artifacts import RollingJsonlTrajectoryLogger, SanitizedSnapshotStore
 from backend.vision.hud_gate import FaultCode, HudGateConfig
+from backend.vision.macos.overlay_bar import format_overlay_scheduler_label
 from backend.vision.ports import OverlayState, PlatformPorts
 
 
@@ -80,12 +90,10 @@ def _default_clock_ms() -> int:
 
 @dataclass(frozen=True)
 class RealSchedulerConfig:
-    """真实视觉执行引擎周期值守、双档自适应轮间冷却与托管窗首抖动参数配置（ADR-0006）。"""
+    """真实视觉执行引擎扁平调度、统一 5~10 分钟队列静止轮间冷却与托管窗首抖动参数配置（ADR-0012）。"""
 
-    busy_cooldown_min_s: float = 240.0  # 4 分钟
-    busy_cooldown_max_s: float = 480.0  # 8 分钟
-    calm_cooldown_min_s: float = 720.0  # 12 分钟
-    calm_cooldown_max_s: float = 1200.0  # 20 分钟
+    quiescent_cooldown_min_s: float = 300.0  # 统一 5 分钟轮间冷却下界
+    quiescent_cooldown_max_s: float = 600.0  # 统一 10 分钟轮间冷却上界
     window_open_jitter_min_s: float = 60.0  # 1 分钟
     window_open_jitter_max_s: float = 300.0  # 5 分钟
     idle_poll_s: float = 0.25
@@ -128,6 +136,10 @@ class _RealAccountSession:
     next_wake_min_at: int | None = None
     next_wake_max_at: int | None = None
     next_wake_at: int | None = None
+    next_wake_kind: str | None = None
+    regular_wake_at_ms: int | None = None
+    pending_guard_recovery: Literal["human", "non_human"] | None = None
+    cached_module_cards: dict[str, dict[str, Any]] = field(default_factory=dict)
     last_checkpoint: str = "init"
     safety: SafetyRuntime | None = None
     duty_task: asyncio.Task[None] | None = None
@@ -136,6 +148,9 @@ class _RealAccountSession:
     status_event: asyncio.Event = field(default_factory=asyncio.Event)
     hud_gate_runs_total: int = 0
     modular_ctx: CycleContext | None = None
+    scheduler: TaskScheduler | None = None
+    ledger: SharedResourceLedger | None = None
+    last_overlay_signature: tuple[Any, ...] | None = None
 
     def set_wake_window(
         self,
@@ -144,15 +159,29 @@ class _RealAccountSession:
         next_wake_min_at: int | None,
         next_wake_max_at: int | None,
         next_wake_at: int | None,
+        next_wake_kind: str | None = None,
+        regular_wake_at_ms: int | None = None,
     ) -> None:
         self.last_cooldown_tier = cooldown_tier
         self.next_wake_min_at = next_wake_min_at
         self.next_wake_max_at = next_wake_max_at
         self.next_wake_at = next_wake_at
+        if regular_wake_at_ms is not None:
+            self.regular_wake_at_ms = regular_wake_at_ms
+        elif next_wake_at is None or cooldown_tier == "resting":
+            self.regular_wake_at_ms = None
+        else:
+            self.regular_wake_at_ms = next_wake_at
+        if next_wake_kind is not None:
+            self.next_wake_kind = next_wake_kind
+        elif next_wake_at is None:
+            self.next_wake_kind = None
+        else:
+            self.next_wake_kind = "regular"
 
 
 class RealExecutionEngine:
-    """本机真实视觉执行引擎（ModuleRegistry + CycleOrchestrator + CardAssembler + SafetyRuntime）。"""
+    """本机真实视觉执行引擎（ModuleRegistry + TaskScheduler + SharedResourceLedger + CardAssembler + SafetyRuntime）。"""
 
     def __init__(
         self,
@@ -290,6 +319,76 @@ class RealExecutionEngine:
         session = self._sessions.get(account_id)
         return session.safety if session is not None else None
 
+    def get_task_scheduler(self, account_id: int) -> TaskScheduler | None:
+        session = self._sessions.get(account_id)
+        return session.scheduler if session is not None else None
+
+    def _effective_task_registry(self) -> ModuleRegistry:
+        return resolve_effective_task_registry(self._module_registry)
+
+    def _build_session_scheduler_snapshot(
+        self,
+        session: _RealAccountSession,
+        *,
+        now_ms: int,
+        queue_state_override: str | None = None,
+    ) -> dict[str, Any]:
+        if queue_state_override is not None:
+            resolved_q = queue_state_override
+        elif session.run_status in ("stopped", "error"):
+            resolved_q = "idle"
+        elif session.run_status in ("cooling", "resting", "paused", "yielding"):
+            resolved_q = "quiescent"
+        else:
+            resolved_q = None
+
+        if resolved_q == "idle":
+            wake_at = None
+            wake_kind = None
+        elif session.run_status in ("cooling", "resting"):
+            wake_at = session.next_wake_at
+            wake_kind = session.next_wake_kind
+            if wake_at is not None and wake_kind is None:
+                p0_due = (
+                    session.scheduler.earliest_p0_schedule_wake_ms(now_ms=now_ms)
+                    if session.scheduler is not None
+                    else None
+                )
+                wake_kind = (
+                    "p0_schedule" if (p0_due is not None and p0_due <= wake_at) else "regular"
+                )
+        else:
+            wake_at = None
+            wake_kind = None
+
+        if session.scheduler is not None:
+            snap = session.scheduler.build_scheduler_snapshot(
+                now_ms=now_ms,
+                queue_state=resolved_q,
+                next_wake_at_ms=wake_at,
+                next_wake_kind=wake_kind,
+            )
+            if resolved_q == "idle":
+                snap["runningTaskId"] = None
+                snap["runningDisplayName"] = None
+            return snap
+
+        daily_ledger = self._sink.store.get_real_engine_daily_ledger(
+            session.account_id, now_ms=now_ms
+        )
+        runtime_state = self._sink.store.get_real_engine_runtime_state(session.account_id)
+        return build_static_scheduler_snapshot(
+            desired_config=session.desired_config,
+            daily_ledger=daily_ledger,
+            runtime_state=runtime_state,
+            now_ms=now_ms,
+            queue_state=resolved_q or "draining",
+            registry=self._module_registry,
+            projection=session.projection,
+            next_wake_at_ms=wake_at,
+            next_wake_kind=wake_kind,
+        )
+
     @property
     def redeem_refresh_count(self) -> int:
         return self._redeem_refresh_count
@@ -362,22 +461,79 @@ class RealExecutionEngine:
         account_name: str = "",
         show: bool = True,
         label_override: str | None = None,
+        running_task_name: str | None = None,
+        next_wake_at_ms: int | None = None,
+        next_wake_kind: str | None = None,
+        now_ms: int | None = None,
+        session: _RealAccountSession | None = None,
     ) -> None:
         ports = self._platform_ports
         if ports is None:
             return
         if not show:
+            if session is not None:
+                session.last_overlay_signature = None
             ports.overlay_bar.hide()
             return
-        label = label_override if label_override is not None else REAL_STATUS_LABELS.get(status, status)
+
+        eff_now = self._now_ms() if now_ms is None else int(now_ms)
+        eff_task = running_task_name
+        eff_wake_at = next_wake_at_ms
+        eff_wake_kind = next_wake_kind
+        if session is not None:
+            if eff_task is None and status == "running" and session.scheduler is not None:
+                snap = session.scheduler.build_scheduler_snapshot(now_ms=eff_now)
+                eff_task = snap.get("runningDisplayName")
+            if eff_wake_at is None and status in ("cooling", "resting"):
+                eff_wake_at = session.next_wake_at
+            if eff_wake_kind is None and status in ("cooling", "resting"):
+                eff_wake_kind = session.next_wake_kind
+
+        label = format_overlay_scheduler_label(
+            status,
+            running_task_name=eff_task,
+            next_wake_at_ms=eff_wake_at,
+            next_wake_kind=eff_wake_kind,
+            now_ms=eff_now,
+            label_override=label_override,
+        )
+        paused_flag = status == "paused"
+        sig = (status, label, account_name, paused_flag, True)
+        if session is not None and session.last_overlay_signature == sig:
+            return
+        if session is not None:
+            session.last_overlay_signature = sig
+
         ports.overlay_bar.show()
         ports.overlay_bar.update(
             OverlayState(
                 status=status,
                 label=label,
                 account_name=account_name,
-                paused=(status == "paused"),
+                paused=paused_flag,
             )
+        )
+
+    def sync_overlay_for_scheduler(
+        self,
+        account_id: int,
+        *,
+        running_task_name: str | None = None,
+        now_ms: int | None = None,
+    ) -> None:
+        """按当前调度态低频刷新悬浮状态条（仅在子状态、运行任务或休眠倒计时分钟变化时重绘）。"""
+        session = self._sessions.get(account_id)
+        if session is None or session.stopped:
+            return
+        self._sync_overlay_state(
+            status=session.run_status,
+            account_name=session.account_name,
+            show=True,
+            running_task_name=running_task_name,
+            next_wake_at_ms=session.next_wake_at,
+            next_wake_kind=session.next_wake_kind,
+            now_ms=now_ms,
+            session=session,
         )
 
     def _release_platform_resources(self, *, hide_overlay: bool = True) -> None:
@@ -417,7 +573,11 @@ class RealExecutionEngine:
         return ""
 
     def _compute_resting_wake_window(
-        self, hosting_time: str, now_ms: int
+        self,
+        hosting_time: str,
+        now_ms: int,
+        *,
+        session: _RealAccountSession | None = None,
     ) -> tuple[int | None, int | None, int | None]:
         open_ms = next_hosting_window_open_ms(hosting_time, now_ms)
         if open_ms is None:
@@ -429,27 +589,64 @@ class RealExecutionEngine:
         wake_min = open_ms + int(round(min_s * 1000.0))
         wake_max = open_ms + int(round(max_s * 1000.0))
         wake_at = open_ms + int(round(jitter_s * 1000.0))
+        if session is not None and session.scheduler is not None:
+            if session.scheduler.has_due_or_ready_p0(
+                now_ms=open_ms, ctx=session.modular_ctx
+            ):
+                # 窗首已有到期 P0：豁免 1~5 分钟随机复工抖动，但绝不早于窗首 open_ms
+                return open_ms, wake_max, open_ms
+            p0_due = session.scheduler.earliest_p0_schedule_wake_ms(now_ms=open_ms)
+            if p0_due is not None and open_ms <= p0_due < wake_at:
+                return open_ms, wake_max, int(p0_due)
         return wake_min, wake_max, wake_at
 
-    def _compute_adaptive_cooldown_window(
-        self, *, is_busy: bool, now_ms: int
-    ) -> tuple[str, int, int, int]:
+    def _compute_quiescent_cooldown_window(
+        self, session: _RealAccountSession, *, now_ms: int
+    ) -> tuple[str, int, int, int, int, str]:
+        """计算统一 5~10 分钟队列静止轮间冷却窗口（仅允许 P0 waiting_schedule 提前截断）。"""
         cfg = self._scheduler_config
-        if is_busy:
-            tier = "busy"
-            min_s = max(1.0, float(cfg.busy_cooldown_min_s))
-            max_s = max(min_s, float(cfg.busy_cooldown_max_s))
-        else:
-            tier = "calm"
-            min_s = max(1.0, float(cfg.calm_cooldown_min_s))
-            max_s = max(min_s, float(cfg.calm_cooldown_max_s))
+        min_s = max(1.0, float(cfg.quiescent_cooldown_min_s))
+        max_s = max(min_s, float(cfg.quiescent_cooldown_max_s))
         chosen_s = self._rng.uniform(min_s, max_s)
         wake_min = now_ms + int(round(min_s * 1000.0))
         wake_max = now_ms + int(round(max_s * 1000.0))
-        wake_at = now_ms + int(round(chosen_s * 1000.0))
-        return tier, wake_min, wake_max, wake_at
+        t_regular = now_ms + int(round(chosen_s * 1000.0))
 
-    async def _push_session_snapshot(self, session: _RealAccountSession, *, now_ms: int) -> None:
+        p0_due = (
+            session.scheduler.earliest_p0_schedule_wake_ms(now_ms=now_ms)
+            if session.scheduler is not None
+            else None
+        )
+        if p0_due is not None and p0_due < t_regular:
+            next_wake_at = max(now_ms, int(p0_due))
+            wake_kind = "p0_schedule"
+        else:
+            next_wake_at = t_regular
+            wake_kind = "regular"
+        return "quiescent", wake_min, wake_max, t_regular, next_wake_at, wake_kind
+
+    def _apply_execution_config_to_ctx(
+        self, session: _RealAccountSession, ctx: CycleContext
+    ) -> None:
+        cfg = self._scheduler_config
+        ctx.post_click_settle_s = float(cfg.post_click_settle_s)
+        ctx.ship_depart_settle_s = float(cfg.ship_depart_settle_s)
+        ctx.floater_scan_frames = int(cfg.floater_scan_frames)
+        ctx.verify_hud_on_gather_return = bool(cfg.verify_hud_on_gather_return)
+        ctx.gather_poll_interval_s = max(0.0, float(cfg.gather_poll_interval_s))
+        ctx.gather_max_dwell_s = max(0.0, float(cfg.gather_max_dwell_s))
+        ctx.rng = self._rng
+        ctx.clock_fn = self._now_ms
+        ctx.ports = self._platform_ports
+        ctx.safety = session.safety
+        if session.ledger is not None:
+            ctx.ledger = session.ledger
+            if session.safety is not None:
+                session.ledger.bind_degradation(session.safety.degradation)
+
+    def _refresh_context_for_snapshot(
+        self, session: _RealAccountSession, *, now_ms: int
+    ) -> tuple[CycleContext, dict[str, Any] | None]:
         acc = self._sink.store.get_account(session.account_id)
         window_title = str((acc or {}).get("engineBinding", {}).get("windowTitle", "") or "")
         pending_codes = self._sink.store.list_pending_active_redeem_codes_for_account(
@@ -493,9 +690,6 @@ class RealExecutionEngine:
             session.modular_ctx = ctx
         else:
             ctx.epoch = session.epoch
-            ctx.ports = self._platform_ports
-            ctx.safety = session.safety
-            ctx.clock_fn = self._now_ms
             if ctx.top_bar is None and session.top_bar is not None:
                 ctx.top_bar = session.top_bar
             if ctx.calibration is None and session.calibration is not None:
@@ -518,8 +712,15 @@ class RealExecutionEngine:
                 next_wake_at=session.next_wake_at,
                 registered_module_ids=self._module_registry.module_ids,
             )
+        self._apply_execution_config_to_ctx(session, ctx)
+        return ctx, acc
+
+    async def _push_session_snapshot(self, session: _RealAccountSession, *, now_ms: int) -> None:
+        ctx, acc = self._refresh_context_for_snapshot(session, now_ms=now_ms)
         modules = self._card_assembler.assemble_cards(ctx)
+        session.cached_module_cards = copy.deepcopy(modules)
         role_card = self._card_assembler.build_role_card(ctx, account_row=acc)
+        scheduler_snap = self._build_session_scheduler_snapshot(session, now_ms=now_ms)
         await self._sink.push_scheduling_projection(
             session.account_id,
             engine_type=self._engine_type,
@@ -546,7 +747,103 @@ class RealExecutionEngine:
             modules=modules,
             chat_state={},
             updated_at=now_ms,
+            scheduler=scheduler_snap,
         )
+        self._signal_event_threadsafe(session.status_event)
+
+    async def _push_task_running_metadata(
+        self,
+        session: _RealAccountSession,
+        tdesc: TaskDescriptor,
+        *,
+        now_ms: int,
+    ) -> None:
+        """双边界 ①：任务进入 running 仅推送轻量调度元数据并递增 revision（绝不重算或改动 25 张业务卡片）。"""
+        if session.stopped or session.account_id not in self._sessions:
+            return
+        self.sync_overlay_for_scheduler(
+            session.account_id,
+            running_task_name=tdesc.group_display_name or tdesc.display_name,
+            now_ms=now_ms,
+        )
+        scheduler_snap = self._build_session_scheduler_snapshot(
+            session,
+            now_ms=now_ms,
+            queue_state_override="draining",
+        )
+        await self._sink.update_snapshot_scheduler(
+            session.account_id,
+            scheduler_snap,
+            updated_at=now_ms,
+            run_status="running",
+        )
+        self._signal_event_threadsafe(session.status_event)
+
+    async def _push_task_exit_incremental_snapshot(
+        self,
+        session: _RealAccountSession,
+        record: TaskStepRecord,
+        *,
+        now_ms: int,
+    ) -> None:
+        """双边界 ②：任务退出回干净主界面后增量刷新受影响业务卡片与调度态，并按需发射至多 1 条实效任务事件。"""
+        if session.stopped or session.account_id not in self._sessions:
+            return
+        ctx, acc = self._refresh_context_for_snapshot(session, now_ms=now_ms)
+
+        affected_cards: set[str] = set()
+        eff_reg = self._effective_task_registry()
+        primary_mod = eff_reg.module_for_task(record.task_id) or self._module_registry.module_for_task(
+            record.task_id
+        )
+        if primary_mod is not None and primary_mod.descriptor.target_card:
+            affected_cards.add(primary_mod.descriptor.target_card)
+        for peer_tid in record.outcome.peer_outcomes:
+            peer_mod = eff_reg.module_for_task(peer_tid) or self._module_registry.module_for_task(
+                peer_tid
+            )
+            if peer_mod is not None and peer_mod.descriptor.target_card:
+                affected_cards.add(peer_mod.descriptor.target_card)
+        if record.baseline_observed:
+            affected_cards.update({"登录与连接", "资源"})
+        if ctx.degradation.list_degraded_buildings():
+            affected_cards.add("建筑")
+
+        if not session.cached_module_cards:
+            session.cached_module_cards = self._card_assembler.assemble_cards(ctx)
+        elif affected_cards:
+            delta_cards = self._card_assembler.assemble_cards_for_targets(
+                ctx, affected_cards
+            )
+            session.cached_module_cards.update(delta_cards)
+
+        role_card = self._card_assembler.build_role_card(ctx, account_row=acc)
+        scheduler_snap = self._build_session_scheduler_snapshot(
+            session,
+            now_ms=now_ms,
+            queue_state_override="draining",
+        )
+        await self._sink.push_snapshot(
+            session.account_id,
+            epoch=session.epoch,
+            online=True,
+            limited=False,
+            stale=False,
+            run_status=session.run_status,
+            runtime_metadata={
+                "startupReadyAtMs": session.startup_ready_at_ms,
+                "startupGraceWaiting": bool(session.startup_grace_waiting) and session.run_status == "running",
+                **(session.safety.yield_metadata if session.safety and session.run_status == "yielding" else {}),
+            },
+            role_card=role_card,
+            role_entities=None,
+            modules=copy.deepcopy(session.cached_module_cards),
+            chat_state={},
+            updated_at=now_ms,
+            scheduler=scheduler_snap,
+        )
+        if record.emitted_event is not None:
+            await self._emit_aggregated_event(session, record.emitted_event)
         self._signal_event_threadsafe(session.status_event)
 
     def _signal_event_threadsafe(self, ev: asyncio.Event) -> None:
@@ -619,8 +916,10 @@ class RealExecutionEngine:
                 sess.paused = True
                 self._set_startup_buffer(sess, now_ms=now_ms)
                 sess.requires_clean_hud_restart = True
+                sess.pending_guard_recovery = "human"
             elif new_status == "yielding":
                 sess.requires_clean_hud_restart = True
+                sess.pending_guard_recovery = "human"
             self._sync_overlay_state(
                 status=new_status,
                 account_name=sess.account_name,
@@ -755,7 +1054,7 @@ class RealExecutionEngine:
         resting_window: tuple[int, int, int] | None = None
         if not in_window:
             wake_min, wake_max, wake_at = self._compute_resting_wake_window(
-                hosting_time, now_ms
+                hosting_time, now_ms, session=session
             )
             resting_window = (wake_min, wake_max, wake_at)
             session.pending_window_open_jitter_until_ms = wake_at
@@ -863,6 +1162,7 @@ class RealExecutionEngine:
             session.run_status = "paused"
             self._set_startup_buffer(session, now_ms=self._now_ms())
             session.requires_clean_hud_restart = True
+            session.pending_guard_recovery = "human"
             if session.safety is not None:
                 session.safety.request_pause(source="overlay")
             else:
@@ -945,8 +1245,23 @@ class RealExecutionEngine:
     async def _cleanup_after_circuit_breaker(self, account_id: int) -> None:
         session = self._sessions.pop(account_id, None)
         if session is not None:
-            session.status_event.set()
-            session.cycle_event.set()
+            session.stopped = True
+            idle_sched = self._build_session_scheduler_snapshot(
+                session,
+                now_ms=self._now_ms(),
+                queue_state_override="idle",
+            )
+            await self._sink.update_snapshot_scheduler(
+                account_id,
+                idle_sched,
+                updated_at=self._now_ms(),
+            )
+            session.scheduler = None
+            session.ledger = None
+            session.modular_ctx = None
+            session.cached_module_cards.clear()
+            self._signal_event_threadsafe(session.status_event)
+            self._signal_event_threadsafe(session.cycle_event)
             if not self._sessions:
                 self._release_platform_resources(hide_overlay=False)
 
@@ -1031,8 +1346,10 @@ class RealExecutionEngine:
             )
 
             if not in_window:
+                if session.pending_guard_recovery != "human":
+                    session.pending_guard_recovery = "non_human"
                 wake_min, wake_max, wake_at = self._compute_resting_wake_window(
-                    hosting_time, now_ms
+                    hosting_time, now_ms, session=session
                 )
                 session.pending_window_open_jitter_until_ms = wake_at
                 session.set_wake_window(
@@ -1048,6 +1365,17 @@ class RealExecutionEngine:
                     next_wake_min_at=wake_min,
                     next_wake_max_at=wake_max,
                     next_wake_at=wake_at,
+                )
+            else:
+                # 玩家手动重启新会话时忽略停机前残留的 5~10 分钟短休眠，立即冷启动排空
+                # （严格保留 paused_tasks_json、farm_plots_json 与持久化长冷却时间戳）
+                await self._sink.update_runtime_state(
+                    account_id,
+                    now_ms=now_ms,
+                    last_cooldown_tier="",
+                    next_wake_min_at=None,
+                    next_wake_max_at=None,
+                    next_wake_at=None,
                 )
 
             if self._platform_ports is not None:
@@ -1075,6 +1403,88 @@ class RealExecutionEngine:
                 if geom is not None:
                     ports.overlay_bar.attach_to_window(geom)
 
+            # 冷启动按 SQLite 台账一次性水合未跨日 finished(daily)、未到期长冷却 waiting_schedule 与持久化 manual_paused
+            eff_task_reg = self._effective_task_registry()
+            daily_ledger = self._sink.store.get_real_engine_daily_ledger(
+                account_id, now_ms=now_ms
+            )
+            runtime_state = self._sink.store.get_real_engine_runtime_state(account_id)
+            window_title = str((acc_row or {}).get("engineBinding", {}).get("windowTitle", "") or "")
+            pending_codes = self._sink.store.list_pending_active_redeem_codes_for_account(
+                account_id
+            )
+            session.ledger = SharedResourceLedger(
+                registry=eff_task_reg,
+                projection=projection,
+                desired_config=cfg_copy,
+                degradation=(
+                    session.safety.degradation if session.safety is not None else None
+                ),
+            )
+            session.scheduler = TaskScheduler(
+                registry=eff_task_reg,
+                ledger=session.ledger,
+                clock_fn=self._now_ms,
+                base_observation_fn=observe_clean_hud_baseline,
+            )
+            session.modular_ctx = CycleContext.for_snapshot(
+                account_id=account_id,
+                epoch=epoch,
+                desired_config=cfg_copy,
+                projection=projection,
+                sink=self._sink,
+                now_ms=now_ms,
+                config_revision=int(config_revision),
+                projection_version=1,
+                run_status=run_status,
+                window_title=window_title,
+                ports=self._platform_ports,
+                safety=session.safety,
+                daily_ledger=daily_ledger,
+                runtime_state=runtime_state,
+                pending_redeem_codes=pending_codes,
+                completed_cycles=0,
+                last_cooldown_tier=session.last_cooldown_tier,
+                next_wake_min_at=session.next_wake_min_at,
+                next_wake_max_at=session.next_wake_max_at,
+                next_wake_at=session.next_wake_at,
+                registered_module_ids=self._module_registry.module_ids,
+                clock_fn=self._now_ms,
+            )
+            self._apply_execution_config_to_ctx(session, session.modular_ctx)
+            await session.scheduler.hydrate(
+                session.modular_ctx,
+                paused_targets=runtime_state.get("pausedTasks", ()),
+            )
+            if not in_window:
+                session.pending_guard_recovery = "non_human"
+                wake_min, wake_max, wake_at = self._compute_resting_wake_window(
+                    hosting_time, now_ms, session=session
+                )
+                session.pending_window_open_jitter_until_ms = wake_at
+                wake_kind = (
+                    "p0_schedule"
+                    if session.scheduler.has_due_or_ready_p0(
+                        now_ms=wake_at or now_ms, ctx=session.modular_ctx
+                    )
+                    else "regular"
+                )
+                session.set_wake_window(
+                    cooldown_tier="resting",
+                    next_wake_min_at=wake_min,
+                    next_wake_max_at=wake_max,
+                    next_wake_at=wake_at,
+                    next_wake_kind=wake_kind,
+                )
+                await self._sink.update_runtime_state(
+                    account_id,
+                    now_ms=now_ms,
+                    last_cooldown_tier="resting",
+                    next_wake_min_at=wake_min,
+                    next_wake_max_at=wake_max,
+                    next_wake_at=wake_at,
+                )
+
             effective_startup_delay_s = self._buffer_delay(self._scheduler_config.startup_delay_s, 10.0)
             if in_window:
                 self._set_startup_buffer(session, now_ms=self._now_ms(), delay_s=effective_startup_delay_s)
@@ -1090,6 +1500,10 @@ class RealExecutionEngine:
                 account_name=account_name,
                 show=True,
                 label_override=startup_label,
+                next_wake_at_ms=session.next_wake_at,
+                next_wake_kind=session.next_wake_kind,
+                now_ms=now_ms,
+                session=session,
             )
             # 检查点 1：初始子态快照推送
             await self._push_session_snapshot(session, now_ms=now_ms)
@@ -1152,7 +1566,13 @@ class RealExecutionEngine:
             if session is not None and not self._sessions:
                 self._release_platform_resources(hide_overlay=True)
             await self._sink.clear_scheduling_projection(account_id)
-            await self._sink.freeze_snapshot(account_id)
+            if session is not None:
+                idle_scheduler = self._build_session_scheduler_snapshot(
+                    session, now_ms=now_ms, queue_state_override="idle"
+                )
+                await self._sink.freeze_snapshot(account_id, scheduler=idle_scheduler)
+            else:
+                await self._sink.freeze_snapshot(account_id)
             if session is not None:
                 await self._sink.append_event(
                     account_id,
@@ -1179,6 +1599,7 @@ class RealExecutionEngine:
             session.run_status = "paused"
             self._set_startup_buffer(session, now_ms=now_ms)
             session.requires_clean_hud_restart = True
+            session.pending_guard_recovery = "human"
             if session.safety is not None:
                 session.safety.request_pause(source="web")
             elif self._platform_ports is not None and self._platform_ports.window.is_streaming():
@@ -1187,6 +1608,7 @@ class RealExecutionEngine:
                 status="paused",
                 account_name=session.account_name,
                 show=True,
+                session=session,
             )
             session.wake_event.set()
             await self._push_session_snapshot(session, now_ms=now_ms)
@@ -1223,6 +1645,23 @@ class RealExecutionEngine:
                 resting_window=resting_window,
             )
 
+    def bind_active_scheduler(
+        self,
+        account_id: int,
+        scheduler: TaskScheduler | None,
+        ctx: CycleContext | None = None,
+    ) -> None:
+        """为活跃角色会话绑定当前扁平调度器与上下文，使活跃排空期热更新、单任务暂停与解除降级共用同一实例。"""
+        session = self._sessions.get(account_id)
+        if session is None:
+            return
+        session.scheduler = scheduler
+        session.ledger = scheduler.ledger if scheduler is not None else None
+        if ctx is not None:
+            session.modular_ctx = ctx
+        if session.modular_ctx is not None and session.ledger is not None:
+            session.modular_ctx.ledger = session.ledger
+
     async def on_config_updated(
         self, account_id: int, desired_config: dict[str, Any], config_revision: int
     ) -> None:
@@ -1231,6 +1670,7 @@ class RealExecutionEngine:
             return None
 
         now_ms = self._now_ms()
+        prev_cfg = session.desired_config
         cfg_copy = copy.deepcopy(desired_config)
         session.desired_config = cfg_copy
         session.config_revision = int(config_revision)
@@ -1239,8 +1679,9 @@ class RealExecutionEngine:
 
         hosting_time = self._extract_hosting_time(cfg_copy)
         in_window = is_within_hosting_window(hosting_time, now_ms)
+        should_wake_loop = True
 
-        # 严格守则：配置热更新绝不自动解除手动暂停 paused
+        # 严格守则：配置热更新绝不自动解除手动暂停 paused；休眠期（cooling）热更新绝不提前打破 5~10 分钟休眠（切出托管窗除外）
         if not session.paused and session.run_status != "paused":
             if not in_window:
                 self._set_startup_buffer(session, now_ms=now_ms)
@@ -1250,8 +1691,10 @@ class RealExecutionEngine:
                 if session.safety is not None:
                     session.safety.run_status = "resting"
                     session.safety.cancel_user_takeover()
+                if session.pending_guard_recovery != "human":
+                    session.pending_guard_recovery = "non_human"
                 wake_min, wake_max, wake_at = self._compute_resting_wake_window(
-                    hosting_time, now_ms
+                    hosting_time, now_ms, session=session
                 )
                 session.pending_window_open_jitter_until_ms = wake_at
                 session.set_wake_window(
@@ -1268,6 +1711,9 @@ class RealExecutionEngine:
                     next_wake_max_at=wake_max,
                     next_wake_at=wake_at,
                 )
+            elif session.run_status == "cooling":
+                # 轮间冷却休眠期间仍在托管时间窗内：仅静默更新投影与配置，严禁打破 5~10 分钟休眠
+                should_wake_loop = False
             elif session.run_status == "resting":
                 session.run_status = "running"
                 session.pending_window_open_jitter_until_ms = None
@@ -1279,6 +1725,22 @@ class RealExecutionEngine:
                 )
                 if session.safety is not None:
                     session.safety.run_status = "running"
+        else:
+            should_wake_loop = False
+
+        # 同步活跃调度器与共享资源账本：
+        # - 活跃排空期（running）即时应用开关启停、配额扩容、finished(cycle) 参数变更重激活与跨档重算抢占；
+        # - 冷却/休息/暂停期静默更新开关与 P0~P3 档位视图（同步刷新 evt-state.scheduler），绝不打破休眠或暂停。
+        if session.scheduler is not None and session.modular_ctx is not None:
+            changed_targets = detect_changed_task_targets(prev_cfg, cfg_copy)
+            await session.scheduler.apply_config_update(
+                session.modular_ctx,
+                desired_config=cfg_copy,
+                projection=session.projection,
+                changed_task_ids=changed_targets,
+            )
+
+        if not session.paused and session.run_status != "paused":
             self._sync_overlay_state(
                 status=session.run_status,
                 account_name=session.account_name,
@@ -1288,9 +1750,14 @@ class RealExecutionEngine:
                     if session.run_status == "running" and session.startup_grace_waiting
                     else None
                 ),
+                next_wake_at_ms=session.next_wake_at,
+                next_wake_kind=session.next_wake_kind,
+                now_ms=now_ms,
+                session=session,
             )
 
-        session.wake_event.set()
+        if should_wake_loop:
+            session.wake_event.set()
         await self._push_session_snapshot(session, now_ms=now_ms)
         active_sources = list(session.projection.factory.active_demand_priority)
         status_label = REAL_STATUS_LABELS.get(session.run_status, "运行中")
@@ -1318,6 +1785,148 @@ class RealExecutionEngine:
         for session in list(self._sessions.values()):
             await self._push_session_snapshot(session, now_ms=now_ms)
 
+    async def set_task_paused(
+        self, account_id: int, target_id: str, paused: bool
+    ) -> dict[str, Any]:
+        """单任务/折叠分组持久化暂停与恢复：不修改期望配置、不递增配置修订号、停机/休眠/休息期可预设且绝不打破休眠。"""
+        now_ms = self._now_ms()
+        current_paused = await self._sink.get_paused_tasks(account_id)
+        canonical_key, affected_ids, next_paused = apply_paused_target_mutation(
+            current_paused,
+            self._module_registry,
+            target_id,
+            bool(paused),
+        )
+        persisted_paused = await self._sink.set_paused_tasks(
+            account_id,
+            next_paused,
+            now_ms=now_ms,
+        )
+
+        session = self._sessions.get(account_id)
+        if session is not None:
+            if session.modular_ctx is not None:
+                session.modular_ctx.runtime_state["pausedTasks"] = list(persisted_paused)
+            if session.scheduler is not None:
+                session.scheduler.set_task_paused(
+                    canonical_key,
+                    bool(paused),
+                    now_ms=now_ms,
+                )
+            scheduler_snap = self._build_session_scheduler_snapshot(session, now_ms=now_ms)
+            new_rev = await self._sink.update_snapshot_scheduler(
+                account_id,
+                scheduler_snap,
+                updated_at=now_ms,
+            )
+        else:
+            cfg_rec = self._sink.store.get_account_config(account_id)
+            desired_cfg = cfg_rec["desiredConfig"] if cfg_rec is not None else {}
+            daily_ledger = self._sink.store.get_real_engine_daily_ledger(
+                account_id, now_ms=now_ms
+            )
+            runtime_state = self._sink.store.get_real_engine_runtime_state(account_id)
+            proj = self._project_for_config(desired_cfg) if desired_cfg else None
+            scheduler_snap = build_static_scheduler_snapshot(
+                desired_config=desired_cfg,
+                daily_ledger=daily_ledger,
+                runtime_state=runtime_state,
+                now_ms=now_ms,
+                queue_state="idle",
+                registry=self._module_registry,
+                projection=proj,
+            )
+            new_rev = await self._sink.update_snapshot_scheduler(
+                account_id,
+                scheduler_snap,
+                updated_at=now_ms,
+            )
+
+        return {
+            "accountId": int(account_id),
+            "targetId": canonical_key,
+            "paused": bool(paused),
+            "affectedTaskIds": list(affected_ids),
+            "pausedTasks": list(persisted_paused),
+            "scheduler": scheduler_snap,
+            "revision": int(new_rev or 0),
+        }
+
+    async def clear_task_degradation(
+        self, account_id: int, task_id: str
+    ) -> dict[str, Any]:
+        """解除当前会话内指定子任务（含单贸易泊位、整组或 bootstrap）的局部降级并立即刷新快照。"""
+        now_ms = self._now_ms()
+        clean_target, matched_descs = resolve_clear_degradation_target(
+            self._module_registry, task_id
+        )
+        session = self._sessions.get(account_id)
+        if session is None:
+            snap = self._sink.store.get_runtime_snapshot(account_id)
+            return {
+                "accountId": int(account_id),
+                "targetId": clean_target,
+                "cleared": False,
+                "clearedTaskIds": [],
+                "message": "当前角色未处于活跃会话，无会话内降级状态可解除",
+                "scheduler": snap["scheduler"] if snap is not None else None,
+                "revision": int(snap["revision"]) if snap is not None else 0,
+            }
+
+        cleared_list: list[str] = []
+        if session.scheduler is not None:
+            cleared_list.extend(
+                session.scheduler.clear_task_degradation(
+                    clean_target,
+                    ctx=session.modular_ctx,
+                    now_ms=now_ms,
+                )
+            )
+        # 兜底清理直接记录在 safety.degradation / modular_ctx.degradation 上的子任务降级记录
+        for tdesc in matched_descs:
+            if tdesc.task_id in cleared_list:
+                continue
+            removed = False
+            if (
+                session.safety is not None
+                and session.safety.degradation.clear_task_degraded(tdesc.task_id) is not None
+            ):
+                removed = True
+            if (
+                session.modular_ctx is not None
+                and session.modular_ctx.degradation.clear_task_degraded(tdesc.task_id) is not None
+            ):
+                removed = True
+            if removed:
+                cleared_list.append(tdesc.task_id)
+
+        if not cleared_list:
+            snap = self._sink.store.get_runtime_snapshot(account_id)
+            return {
+                "accountId": int(account_id),
+                "targetId": clean_target,
+                "cleared": False,
+                "clearedTaskIds": [],
+                "message": "指定任务当前未处于降级状态",
+                "scheduler": (
+                    self._build_session_scheduler_snapshot(session, now_ms=now_ms)
+                ),
+                "revision": int(snap["revision"]) if snap is not None else 0,
+            }
+
+        # 刷新完整会话快照（同步更新 evt-state.scheduler 与业务卡片 layout.alert，绝不打破当前休眠/暂停态）
+        await self._push_session_snapshot(session, now_ms=now_ms)
+        snap_after = self._sink.store.get_runtime_snapshot(account_id)
+        return {
+            "accountId": int(account_id),
+            "targetId": clean_target,
+            "cleared": True,
+            "clearedTaskIds": cleared_list,
+            "message": f"已解除 {len(cleared_list)} 项任务的当前会话降级状态",
+            "scheduler": snap_after["scheduler"] if snap_after is not None else None,
+            "revision": int(snap_after["revision"]) if snap_after is not None else 0,
+        }
+
     # ------------------------------------------------------------------
     # Periodic Duty Scheduler (7-Stage Pipeline + Adaptive Cooldown + Resting)
     # ------------------------------------------------------------------
@@ -1339,13 +1948,29 @@ class RealExecutionEngine:
 
         self._set_startup_buffer(session, now_ms=now_ms)
         was_resting = session.run_status == "resting"
-        wake_min, wake_max, wake_at = self._compute_resting_wake_window(hosting_time, now_ms)
+        if session.pending_guard_recovery != "human":
+            session.pending_guard_recovery = "non_human"
+        wake_min, wake_max, wake_at = self._compute_resting_wake_window(
+            hosting_time, now_ms, session=session
+        )
         session.pending_window_open_jitter_until_ms = wake_at
+        resting_wake_kind = (
+            "p0_schedule"
+            if (
+                wake_at is not None
+                and session.scheduler is not None
+                and session.scheduler.has_due_or_ready_p0(
+                    now_ms=wake_at, ctx=session.modular_ctx
+                )
+            )
+            else "regular"
+        )
         session.set_wake_window(
             cooldown_tier="resting",
             next_wake_min_at=wake_min,
             next_wake_max_at=wake_max,
             next_wake_at=wake_at,
+            next_wake_kind=resting_wake_kind,
         )
         await self._sink.update_runtime_state(
             session.account_id,
@@ -1360,7 +1985,13 @@ class RealExecutionEngine:
             session.safety.run_status = "resting"
             session.safety.cancel_user_takeover()
         self._sync_overlay_state(
-            status="resting", account_name=session.account_name, show=True
+            status="resting",
+            account_name=session.account_name,
+            show=True,
+            next_wake_at_ms=wake_at,
+            next_wake_kind=resting_wake_kind,
+            now_ms=now_ms,
+            session=session,
         )
         if not was_resting:
             await self._push_session_snapshot(session, now_ms=now_ms)
@@ -1446,139 +2077,355 @@ class RealExecutionEngine:
             await self._enter_resting_if_needed(
                 session, hosting_time=hosting_time, now_ms=now_ms
             )
+            self.sync_overlay_for_scheduler(account_id, now_ms=now_ms)
             return "resting_wait"
 
         if await self._startup_buffer_pending(session):
             return "startup_wait"
 
+        # 确保扁平 TaskScheduler、共享资源账本与上下文已完整绑定
+        ctx, _ = self._refresh_context_for_snapshot(session, now_ms=now_ms)
+        if session.scheduler is None:
+            eff_task_reg = self._effective_task_registry()
+            session.ledger = SharedResourceLedger(
+                registry=eff_task_reg,
+                projection=session.projection,
+                desired_config=session.desired_config,
+                degradation=session.safety.degradation,
+            )
+            session.scheduler = TaskScheduler(
+                registry=eff_task_reg,
+                ledger=session.ledger,
+                clock_fn=self._now_ms,
+                base_observation_fn=observe_clean_hud_baseline,
+            )
+            self._apply_execution_config_to_ctx(session, ctx)
+            await session.scheduler.hydrate(
+                ctx,
+                paused_targets=ctx.runtime_state.get("pausedTasks", ()),
+            )
+        assert session.scheduler is not None
+
+        # 4. 托管休息窗首恢复门控：默认保留 1~5 分钟随机复工抖动，仅当此刻已有到期 P0 任务时豁免抖动（仍不早于窗首）
         if session.run_status == "resting":
             jitter_until = session.pending_window_open_jitter_until_ms
             if jitter_until is not None and now_ms < jitter_until:
+                if not session.scheduler.has_due_or_ready_p0(now_ms=now_ms, ctx=ctx):
+                    if ports.window.is_streaming():
+                        ports.window.stop_stream()
+                    self.sync_overlay_for_scheduler(account_id, now_ms=now_ms)
+                    return "resting_wait"
+            session.pending_window_open_jitter_until_ms = None
+            if session.pending_guard_recovery is None:
+                session.pending_guard_recovery = "non_human"
+
+        # 5. 轮间冷却休眠等待与唤醒纯内存预处理（冷却期零窗口探测、零截屏、零抢焦）
+        initial_drain_mode: Literal["full", "p0_lightweight"] = "full"
+        original_t_regular: int | None = None
+        if session.run_status == "cooling":
+            wake_at = session.next_wake_at
+            if wake_at is not None and now_ms < wake_at:
                 if ports.window.is_streaming():
                     ports.window.stop_stream()
-                return "resting_wait"
-            session.pending_window_open_jitter_until_ms = None
+                self.sync_overlay_for_scheduler(account_id, now_ms=now_ms)
+                return "cooling_wait"
+
+            is_regular_wake = (
+                session.regular_wake_at_ms is None
+                or now_ms >= session.regular_wake_at_ms
+            )
+            if is_regular_wake:
+                ctx.material_statuses_sampled = False
+                ctx.all_raw_full = False
+            session.scheduler.on_wake_tick(
+                now_ms=now_ms,
+                is_regular_wake=is_regular_wake,
+                ctx=ctx,
+            )
+            await ctx.hydrate_persisted_state()
+            await session.scheduler.refresh_eligibility(ctx)
+
+            # 极端 0 ready 静默护栏：绝不拉起游戏窗口、绝不截屏、绝不走干净主界面门禁，静默重算下次唤醒继续休眠
+            if not session.scheduler.has_ready_schedulable_tasks(now_ms=now_ms):
+                await self._enter_quiescent_cooling(
+                    session,
+                    now_ms=now_ms,
+                    increment_cycle=False,
+                )
+                return "cooling_wait"
+
+            initial_drain_mode = "full" if is_regular_wake else "p0_lightweight"
+            original_t_regular = None if is_regular_wake else session.regular_wake_at_ms
             session.set_wake_window(
                 cooldown_tier="",
                 next_wake_min_at=None,
                 next_wake_max_at=None,
                 next_wake_at=None,
             )
-            # 检查点 1：窗首复工切入 running
             session.run_status = "running"
             session.safety.run_status = "running"
             self._sync_overlay_state(
-                status="running", account_name=session.account_name, show=True
+                status="running", account_name=session.account_name, show=True, session=session
             )
-            await self._push_session_snapshot(session, now_ms=now_ms)
-
-        # 4. 轮间冷却等待门控（冷却期零截屏、零抢焦）
-        if session.run_status == "cooling":
-            wake_at = session.next_wake_at
-            if wake_at is not None and now_ms < wake_at:
-                if ports.window.is_streaming():
-                    ports.window.stop_stream()
-                return "cooling_wait"
-            # 冷却期满，检查点 1：切回 running 开启新一轮巡检
-            session.run_status = "running"
-            session.safety.run_status = "running"
-            self._sync_overlay_state(
-                status="running", account_name=session.account_name, show=True
+        else:
+            # 冷启动或从 paused / resting 恢复：先纯内存校验是否存在可派发 ready 常态任务
+            await ctx.hydrate_persisted_state()
+            await session.scheduler.refresh_eligibility(ctx)
+            has_work = (
+                session.scheduler.would_have_ready_after_guard_recovery(
+                    now_ms=now_ms,
+                    clear_ephemeral_schedules=(session.pending_guard_recovery == "human"),
+                )
+                if session.pending_guard_recovery is not None
+                else session.scheduler.has_ready_schedulable_tasks(now_ms=now_ms)
             )
-            await self._push_session_snapshot(session, now_ms=now_ms)
+            if not has_work:
+                if session.pending_guard_recovery is not None:
+                    await self._apply_guard_recovery_cleanup(
+                        session,
+                        now_ms=now_ms,
+                        human_interrupted=(session.pending_guard_recovery == "human"),
+                    )
+                    session.pending_guard_recovery = None
+                session.safety.cancel_user_takeover()
+                await self._enter_quiescent_cooling(
+                    session,
+                    now_ms=now_ms,
+                    increment_cycle=True,
+                )
+                return "cycled"
 
-        # 5. 通过 CycleOrchestrator 与 CardAssembler 执行完整 7 阶段单轮巡检（含检查点 2、3、4）
-        return await self._run_modular_duty_cycle_step(
+            session.set_wake_window(
+                cooldown_tier="",
+                next_wake_min_at=None,
+                next_wake_max_at=None,
+                next_wake_at=None,
+            )
+            if session.run_status != "running":
+                session.run_status = "running"
+                session.safety.run_status = "running"
+                self._sync_overlay_state(
+                    status="running", account_name=session.account_name, show=True, session=session
+                )
+
+        # 6. 通过扁平 TaskScheduler 排空至队列静止（双边界推盘 + 静止前空闲补满复检 + 5~10m 统一冷却）
+        return await self._run_flat_scheduler_duty_step(
             session=session,
             ports=ports,
             account_id=account_id,
+            initial_drain_mode=initial_drain_mode,
+            original_t_regular=original_t_regular,
         )
 
-    async def _run_modular_duty_cycle_step(
+    @staticmethod
+    def _clear_ephemeral_cargo_return_timers(ctx: CycleContext) -> None:
+        """人工中断（人工退让 / 手动暂停）恢复时同步清除贸易港口卡片上下文中的单船内存返航倒计时。"""
+        prev_trade = ctx.get_module_output("island.cargo")
+        if not isinstance(prev_trade, TradeFulfillmentResult) or not prev_trade.berths:
+            return
+        cleaned_berths = tuple(
+            replace(b, arrival_at_ms=None) if b.arrival_at_ms is not None else b
+            for b in prev_trade.berths
+        )
+        ctx.set_module_output(
+            "island.cargo",
+            replace(prev_trade, berths=cleaned_berths),
+        )
+
+    async def _apply_guard_recovery_cleanup(
+        self,
+        session: _RealAccountSession,
+        *,
+        now_ms: int,
+        human_interrupted: bool,
+    ) -> None:
+        """外层角色护栏重过干净主界面门禁后的统一清场重算（保留 manual_paused / 未跨日 degraded / 未跨日 daily / 持久化定时）。"""
+        assert session.scheduler is not None
+        ctx, _ = self._refresh_context_for_snapshot(session, now_ms=now_ms)
+        ctx.material_statuses_sampled = False
+        ctx.all_raw_full = False
+        if human_interrupted:
+            self._clear_ephemeral_cargo_return_timers(ctx)
+        session.scheduler.on_guard_recovered(
+            now_ms=now_ms,
+            clear_ephemeral_schedules=human_interrupted,
+            ctx=ctx,
+        )
+        await ctx.hydrate_persisted_state()
+        await session.scheduler.refresh_eligibility(ctx)
+
+    async def _enter_quiescent_cooling(
+        self,
+        session: _RealAccountSession,
+        *,
+        now_ms: int,
+        increment_cycle: bool,
+    ) -> None:
+        ports = self._platform_ports
+        if ports is not None and ports.window.is_streaming():
+            ports.window.stop_stream()
+
+        tier, wake_min, wake_max, t_reg, wake_at, wake_kind = (
+            self._compute_quiescent_cooldown_window(session, now_ms=now_ms)
+        )
+        session.pending_window_open_jitter_until_ms = None
+        if increment_cycle:
+            session.completed_cycles += 1
+        session.last_checkpoint = "quiescent_cooldown"
+        session.set_wake_window(
+            cooldown_tier=tier,
+            next_wake_min_at=wake_min,
+            next_wake_max_at=wake_max,
+            next_wake_at=wake_at,
+            next_wake_kind=wake_kind,
+            regular_wake_at_ms=t_reg,
+        )
+        await self._sink.update_runtime_state(
+            session.account_id,
+            now_ms=now_ms,
+            last_cooldown_tier=tier,
+            next_wake_min_at=wake_min,
+            next_wake_max_at=wake_max,
+            next_wake_at=wake_at,
+        )
+        session.run_status = "cooling"
+        if session.safety is not None:
+            session.safety.run_status = "cooling"
+        self._sync_overlay_state(
+            status="cooling",
+            account_name=session.account_name,
+            show=True,
+            next_wake_at_ms=wake_at,
+            next_wake_kind=wake_kind,
+            now_ms=now_ms,
+            session=session,
+        )
+        await self._push_session_snapshot(session, now_ms=now_ms)
+        if increment_cycle:
+            self._signal_event_threadsafe(session.cycle_event)
+
+    async def _run_flat_scheduler_duty_step(
         self,
         *,
         session: _RealAccountSession,
         ports: PlatformPorts,
         account_id: int,
+        initial_drain_mode: Literal["full", "p0_lightweight"] = "full",
+        original_t_regular: int | None = None,
     ) -> str:
-        """通过 `CycleOrchestrator` 与 `CardAssembler` 驱动完整 7 阶段模块化周期巡检与 4 检查点推送。"""
+        """通过扁平 `TaskScheduler` 在 `SafetyRuntime` 安全护栏内排空任务至队列静止。"""
         assert session.safety is not None
+        assert session.scheduler is not None
+        scheduler = session.scheduler
 
-        acc = self._sink.store.get_account(account_id)
-        window_title = str((acc or {}).get("engineBinding", {}).get("windowTitle", "") or "")
-        assembler = self._card_assembler
+        state_box: dict[str, Any] = {
+            "drain_mode": initial_drain_mode,
+            "t_regular": original_t_regular,
+            "executed_lightweight": set(),
+            "idle_fill_rechecked": set(),
+        }
 
-        orchestrator = CycleOrchestrator(
-            registry=self._module_registry,
-            ports=ports,
-            safety=session.safety,
-            sink=self._sink,
-            account_id=account_id,
-            projection=session.projection,
-            rng=self._rng,
-            config_revision=session.config_revision,
-            projection_version=session.projection_version,
-            window_title=window_title,
-            completed_cycles=session.completed_cycles,
-            post_click_settle_s=self._scheduler_config.post_click_settle_s,
-            ship_depart_settle_s=self._scheduler_config.ship_depart_settle_s,
-            floater_scan_frames=self._scheduler_config.floater_scan_frames,
-            verify_hud_on_gather_return=self._scheduler_config.verify_hud_on_gather_return,
-            gather_poll_interval_s=self._scheduler_config.gather_poll_interval_s,
-            gather_max_dwell_s=self._scheduler_config.gather_max_dwell_s,
-            clock_fn=self._now_ms,
-        )
-
-        async def _on_modular_stage1_completed(ctx: CycleContext) -> None:
-            if account_id not in self._sessions or self._sessions[account_id].epoch != session.epoch:
-                return
-            session.modular_ctx = ctx
-            session.top_bar = ctx.top_bar
-            session.calibration = ctx.calibration
-            session.last_checkpoint = "stage1"
-            ts_s1 = self._now_ms()
-            # 检查点 2：阶段 1 收货建账完成
-            await self._push_session_snapshot(session, now_ms=ts_s1)
-            await self._emit_aggregated_event(
-                session, assembler.build_stage_event(StageSlot.CALIBRATION, ctx, now_ms=ts_s1)
-            )
-            await self._emit_aggregated_event(
-                session, assembler.build_stage_event(StageSlot.OBSERVATION, ctx, now_ms=ts_s1)
-            )
-
-        async def _on_modular_stage5_completed(ctx: CycleContext) -> None:
-            if account_id not in self._sessions or self._sessions[account_id].epoch != session.epoch:
-                return
-            session.modular_ctx = ctx
-            session.top_bar = ctx.top_bar
-            session.calibration = ctx.calibration
-            session.last_checkpoint = "stage5"
-            ts_s5 = self._now_ms()
-            # 检查点 3：阶段 5 交单排产完成
-            await self._push_session_snapshot(session, now_ms=ts_s5)
-            for slot in (
-                StageSlot.FULFILLMENT,
-                StageSlot.GATHER,
-                StageSlot.PRODUCTION,
-                StageSlot.BACKTRACK,
-            ):
-                await self._emit_aggregated_event(
-                    session, assembler.build_stage_event(slot, ctx, now_ms=ts_s5)
+        async def _on_clean_hud_ready(
+            _rounds_started: int,
+            guard_recovered: bool,
+            human_interrupted: bool,
+        ) -> None:
+            ext_guard = session.pending_guard_recovery
+            session.pending_guard_recovery = None
+            if guard_recovered or ext_guard is not None:
+                is_human = bool(human_interrupted or ext_guard == "human")
+                await self._apply_guard_recovery_cleanup(
+                    session,
+                    now_ms=self._now_ms(),
+                    human_interrupted=is_human,
                 )
+                state_box["drain_mode"] = "full"
+                state_box["t_regular"] = None
+                state_box["executed_lightweight"].clear()
+                state_box["idle_fill_rechecked"].clear()
+            else:
+                state_box["idle_fill_rechecked"].clear()
 
-        run_kwargs = dict(
-            desired_config=session.desired_config,
-            max_restarts=self._scheduler_config.max_restarts_per_cycle,
-            on_stage1_completed=_on_modular_stage1_completed,
-            on_stage5_completed=_on_modular_stage5_completed,
-        )
-        if getattr(ports.clock, "is_virtual", False):
-            outcome = await orchestrator.run_guarded_cycle(**run_kwargs)
-        else:
-            # 真实时钟/真实 I/O 巡检整体下沉至独立工作线程运行，确保 FastAPI 主事件循环零阻塞
-            outcome = await asyncio.to_thread(
-                lambda: asyncio.run(orchestrator.run_guarded_cycle(**run_kwargs))
+        async def _on_task_running(tdesc: TaskDescriptor, _ctx: CycleContext) -> None:
+            await self._push_task_running_metadata(
+                session,
+                tdesc,
+                now_ms=self._now_ms(),
             )
+
+        async def _drain_wave_on_clean_hud(_round_idx: int) -> CycleContext:
+            ctx, _ = self._refresh_context_for_snapshot(session, now_ms=self._now_ms())
+            max_steps = 256
+            for _ in range(max_steps):
+                cur_ms = self._now_ms()
+                if (
+                    state_box["drain_mode"] == "p0_lightweight"
+                    and state_box["t_regular"] is not None
+                    and cur_ms >= int(state_box["t_regular"])
+                ):
+                    state_box["drain_mode"] = "full"
+                    state_box["t_regular"] = None
+                    ctx.material_statuses_sampled = False
+                    ctx.all_raw_full = False
+                    scheduler.upgrade_lightweight_wake_to_regular(
+                        now_ms=cur_ms,
+                        executed_task_ids=state_box["executed_lightweight"],
+                        ctx=ctx,
+                    )
+                    await ctx.hydrate_persisted_state()
+                    await scheduler.refresh_eligibility(ctx)
+
+                rec = await scheduler.step_once(
+                    ctx,
+                    on_task_running=_on_task_running,
+                )
+                if rec is not None:
+                    if state_box["drain_mode"] == "p0_lightweight":
+                        state_box["executed_lightweight"].add(rec.task_id)
+                        for peer_tid in rec.outcome.peer_outcomes:
+                            state_box["executed_lightweight"].add(str(peer_tid).strip())
+                    session.top_bar = ctx.top_bar
+                    session.calibration = ctx.calibration
+                    session.last_checkpoint = f"task:{rec.task_id}"
+                    await self._push_task_exit_incremental_snapshot(
+                        session,
+                        rec,
+                        now_ms=self._now_ms(),
+                    )
+                    continue
+
+                if (
+                    state_box["drain_mode"] == "p0_lightweight"
+                    and state_box["t_regular"] is not None
+                    and self._now_ms() >= int(state_box["t_regular"])
+                ):
+                    continue
+
+                if state_box["drain_mode"] == "full":
+                    reactivated = await scheduler.recheck_idle_fill_before_quiescence(
+                        ctx,
+                        rechecked_task_ids=state_box["idle_fill_rechecked"],
+                        now_ms=self._now_ms(),
+                    )
+                    if reactivated:
+                        continue
+
+                break
+            return ctx
+
+        async def _execute_guarded() -> Any:
+            assert session.safety is not None
+            return await session.safety.run_guarded_cycle(
+                _drain_wave_on_clean_hud,
+                desired_config=session.desired_config,
+                max_restarts=self._scheduler_config.max_restarts_per_cycle,
+                on_clean_hud_ready=_on_clean_hud_ready,
+            )
+
+        if getattr(ports.clock, "is_virtual", False):
+            outcome = await _execute_guarded()
+        else:
+            outcome = await asyncio.to_thread(lambda: asyncio.run(_execute_guarded()))
         session.hud_gate_runs_total += outcome.hud_gate_runs
 
         if outcome.status == "circuit_breaker":
@@ -1600,56 +2447,26 @@ class RealExecutionEngine:
                     return "resting_wait"
             return "stopped"
 
-        ctx_done: CycleContext = outcome.result
-        session.modular_ctx = ctx_done
-        session.top_bar = ctx_done.top_bar
-        session.calibration = ctx_done.calibration
         if ports.window.is_streaming():
             ports.window.stop_stream()
 
         end_ms = self._now_ms()
-        await self._emit_aggregated_event(
-            session, assembler.build_stage_event(StageSlot.PERIPHERAL, ctx_done, now_ms=end_ms)
-        )
-
         ht_after = self._extract_hosting_time(session.desired_config)
         if not is_within_hosting_window(ht_after, end_ms):
-            tier = "resting"
-            wake_min, wake_max, wake_at = self._compute_resting_wake_window(ht_after, end_ms)
-            session.pending_window_open_jitter_until_ms = wake_at
-            next_status = "resting"
-        else:
-            tier, wake_min, wake_max, wake_at = self._compute_adaptive_cooldown_window(
-                is_busy=ctx_done.compute_has_active_work_for_busy_cooldown(),
+            session.completed_cycles += 1
+            await self._enter_resting_if_needed(
+                session,
+                hosting_time=ht_after,
                 now_ms=end_ms,
             )
-            session.pending_window_open_jitter_until_ms = None
-            next_status = "cooling"
+            self._signal_event_threadsafe(session.cycle_event)
+            return "cycled"
 
-        session.completed_cycles += 1
-        session.last_checkpoint = "stage6_cooldown"
-        session.set_wake_window(
-            cooldown_tier=tier,
-            next_wake_min_at=wake_min,
-            next_wake_max_at=wake_max,
-            next_wake_at=wake_at,
-        )
-        await self._sink.update_runtime_state(
-            account_id,
+        await self._enter_quiescent_cooling(
+            session,
             now_ms=end_ms,
-            last_cooldown_tier=tier,
-            next_wake_min_at=wake_min,
-            next_wake_max_at=wake_max,
-            next_wake_at=wake_at,
+            increment_cycle=True,
         )
-        session.run_status = next_status
-        session.safety.run_status = next_status
-        self._sync_overlay_state(
-            status=next_status, account_name=session.account_name, show=True
-        )
-        # 检查点 4：阶段 6 低频收尾完成并进入冷却/托管休息
-        await self._push_session_snapshot(session, now_ms=end_ms)
-        session.cycle_event.set()
         return "cycled"
 
     async def _duty_loop(self, account_id: int, epoch: str) -> None:

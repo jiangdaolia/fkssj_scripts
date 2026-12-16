@@ -1,6 +1,11 @@
 import rawMigrations from '@assets/migrations.json'
 import rawSeedCatalog from '@assets/merged-offline-seed-catalog.json'
 import rawSchema from '@assets/schema.json'
+import {
+  normalizeTaskPrioritiesObject,
+  syncDemandPriorityFromTaskPriorities,
+  syncTaskPrioritiesFromDemandPriority,
+} from './subEditors/taskPrioritiesDomain'
 import type {
   CatalogOptionItem,
   CatalogPayload,
@@ -43,6 +48,10 @@ for (const tab of SCHEMA_TABS) {
     }
   }
 }
+
+export const SCHEMA_FIELD_COUNT: number = ALL_SCHEMA_FIELDS.length
+export const VISIBLE_SCHEMA_FIELD_COUNT: number = VISIBLE_SCHEMA_FIELDS.length
+export const HIDDEN_SCHEMA_FIELD_COUNT: number = HIDDEN_SCHEMA_FIELDS.length
 
 function deepClone<T>(val: T): T {
   return JSON.parse(JSON.stringify(val)) as T
@@ -194,14 +203,41 @@ export function setByPath(root: Record<string, any>, path: string, value: any): 
     setDerivedValue(root, path, value)
     return
   }
+
+  // 上层 basic.taskPriorities 变更 -> 规范化并原地置换 demandPriority 共有消费源槽位
+  if (path === 'basic.taskPriorities') {
+    const normalizedTp = normalizeTaskPrioritiesObject(value)
+    setByPathDirect(root, 'basic.taskPriorities', normalizedTp)
+    const curDp = getByPathDirect(root, 'island.factory.demandPriority')
+    if (Array.isArray(curDp)) {
+      const nextDp = syncDemandPriorityFromTaskPriorities(curDp, normalizedTp)
+      setByPathDirect(root, 'island.factory.demandPriority', [...nextDp])
+      setByPathDirect(root, 'island.farm.demandPriority', [...nextDp])
+      pruneDemandSpeedUpCompanions(root, nextDp)
+    }
+    return
+  }
+
+  const prevDp =
+    path === 'island.factory.demandPriority' || path === 'island.farm.demandPriority'
+      ? getByPathDirect(root, 'island.factory.demandPriority')
+      : undefined
+
   setByPathDirect(root, path, value)
 
-  // 基地「工厂」与「农田」12 类需求优先级顺序双向同步（各自保留独立的加速/催熟伴随子集，清空保持 []）
+  // 基地「工厂」与「农田」12 类需求优先级顺序双向同步，并同步上层 basic.taskPriorities（含跨档换序与移出落 P2 末尾）
   if (path === 'island.factory.demandPriority' || path === 'island.farm.demandPriority') {
     const list = Array.isArray(value) ? Array.from(new Set(value.map(String))) : []
     setByPathDirect(root, 'island.factory.demandPriority', [...list])
     setByPathDirect(root, 'island.farm.demandPriority', [...list])
     pruneDemandSpeedUpCompanions(root, list)
+    const curTp = getByPathDirect(root, 'basic.taskPriorities')
+    const nextTp = syncTaskPrioritiesFromDemandPriority(
+      curTp,
+      list,
+      Array.isArray(prevDp) ? prevDp.map(String) : null
+    )
+    setByPathDirect(root, 'basic.taskPriorities', nextTp)
   }
 }
 
@@ -876,6 +912,20 @@ export function migrateAndNormalizeDraftConfig(
   merged.island.factory.demandPriority = [...cleanPriority]
   merged.island.farm.demandPriority = [...cleanPriority]
   pruneDemandSpeedUpCompanions(merged, cleanPriority)
+
+  // 上层 basic.taskPriorities 规范化与双边冲突静默对齐（上层非空时以上层为准，缺省/空对象时若改了 demandPriority 则同步上层）
+  const normalizedTp = normalizeTaskPrioritiesObject(data.basic?.taskPriorities)
+  if (Object.keys(normalizedTp).length > 0) {
+    const alignedDp = syncDemandPriorityFromTaskPriorities(cleanPriority, normalizedTp)
+    merged.basic.taskPriorities = normalizedTp
+    merged.island.factory.demandPriority = [...alignedDp]
+    merged.island.farm.demandPriority = [...alignedDp]
+    pruneDemandSpeedUpCompanions(merged, alignedDp)
+  } else if (hasFac || hasFarm) {
+    merged.basic.taskPriorities = syncTaskPrioritiesFromDemandPriority({}, cleanPriority, null)
+  } else {
+    merged.basic.taskPriorities = {}
+  }
 
   return merged
 }

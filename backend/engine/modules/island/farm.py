@@ -1,10 +1,10 @@
 """基地农作物收割与三模式补种模块（`island.farm`）。
 
 独立职责（ADR-0002 / ADR-0006 / ADR-0007 / ADR-0009）：
-1. 阶段 1（`StageSlot.OBSERVATION`，`priority=10`）：读取 SQLite 持久化播种地块台账（单块 5 份，
+1. 前置收割（`island.farm:harvest`）：读取 SQLite 持久化播种地块台账（单块 5 份，
    冷启动未知云朵保守按 0 计），执行镰刀拖拽成熟收割并读取作物/作物种子库存写入 `CycleContext`；
    面板空识别时按当前会话局部降级农田而不触发全局熔断。
-2. 阶段 4（`StageSlot.PRODUCTION`，`priority=10`）：释放已收割最旧地块台账后，按 `demand / custom / automatic`
+2. 农田补种（`island.farm:replant`）：释放已收割最旧地块台账后，按 `demand / custom / automatic`
    三模式执行贝塞尔拖拽补种（严禁触碰 `farm_auto_plant_vip`），同步更新 `CycleContext.stock/in_progress` 并落盘台账。
 3. 卡片投影（「农田」）：原生投射种植状态、作物/种子网格及 `farm_planted_plots` 播种地块台账表。
 """
@@ -20,13 +20,18 @@ from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import (
     BaseGameplayModule,
     CardContribution,
+    FinishScope,
     ModuleDescriptor,
-    StageEventContribution,
-    StageModuleOutcome,
-    StageSlot,
+    PriorityTier,
+    TaskDescriptor,
+    TaskEligibility,
+    TaskEventContribution,
+    TaskExecutionOutcome,
+    TaskRole,
 )
 from backend.engine.mock_engine import format_shanghai_datetime
 from backend.engine.modules.island._supply_helpers import (
+    FARM_WAVE_STATE_KEY,
     capture_frame,
     dismiss_shortage_modal_if_present,
     ensure_stage1_camera_reset,
@@ -39,6 +44,7 @@ from backend.engine.modules.island._supply_helpers import (
     safe_click,
     safe_drag,
     sleep_interruptible,
+    sync_context_from_shared_ledger,
     sync_working_stock_to_context,
 )
 from backend.engine.pipeline_types import (
@@ -50,6 +56,7 @@ from backend.engine.recipe_dag import (
     CANONICAL_CROP_ORDER,
     DEFAULT_CROP_YIELD_PER_PLOT,
 )
+from backend.engine.safety_runtime import DegradedBuildingRecord
 from backend.vision.ports import CapturedFrame, OcrLine
 
 # 基准 894×1674 坐标系 ROI 与安全交互点（零触碰 farm_auto_plant_vip 等 10 类付费硬黑名单）
@@ -206,13 +213,56 @@ class IslandFarmModule(BaseGameplayModule):
         module_id="island.farm",
         target_card="农田",
         domain="island",
-        stage_slots=(StageSlot.OBSERVATION, StageSlot.PRODUCTION),
         priority=10,
     )
+    tasks = (
+        TaskDescriptor(
+            task_id="island.farm:harvest",
+            display_name="农田收割",
+            role=TaskRole.BOOTSTRAP,
+            default_order=30,
+            finish_scope=FinishScope.CYCLE,
+            requires_fresh_ledger=False,
+            preemptible=True,
+        ),
+        TaskDescriptor(
+            task_id="island.farm:replant",
+            display_name="农田补种",
+            role=TaskRole.PRODUCER,
+            default_tier=PriorityTier.P2,
+            default_order=10,
+            finish_scope=FinishScope.CYCLE,
+            requires_fresh_ledger=True,
+            supplies_categories=("crop",),
+            preemptible=True,
+        ),
+    )
 
-    async def _run_stage1_harvest(
-        self, ctx: CycleContext
-    ) -> StageModuleOutcome | None:
+    def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
+        farm_cfg = ctx.projection.farm
+        if not farm_cfg.enabled:
+            return TaskEligibility.disabled("网页配置农田总开关未开启")
+        if task_id == "island.farm:replant" and not farm_cfg.planting_enabled:
+            return TaskEligibility.disabled("网页配置农田补种开关未开启")
+        return TaskEligibility.runnable()
+
+    async def recover_to_clean_hud(self, task_id: str, ctx: CycleContext) -> bool:
+        _ = task_id
+        if ctx.ports is None:
+            return False
+        frame = capture_frame(ctx)
+        dismiss_shortage_modal_if_present(ctx, frame, label="task:farm:recover_shortage")
+        _close_farm_if_not_clean_hud(ctx, frame, label="task:farm:recover_close")
+        return True
+
+    async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
+        if task_id == "island.farm:harvest":
+            return await self._execute_task_harvest(ctx)
+        if task_id == "island.farm:replant":
+            return await self._execute_task_replant(ctx)
+        raise ValueError(f"未知的农田调度任务 task_id: {task_id!r}")
+
+    async def _execute_task_harvest(self, ctx: CycleContext) -> TaskExecutionOutcome:
         raise_if_interrupted(ctx)
         ensure_stage1_camera_reset(ctx)
 
@@ -223,7 +273,6 @@ class IslandFarmModule(BaseGameplayModule):
             1, int(ctx.projection.farm.yield_per_plot or DEFAULT_CROP_YIELD_PER_PLOT)
         )
 
-        # 仅已知作物台账按单块 5 份累加在田预估；冷启动或未知云朵（空 crop）严格保守按 0 计
         growing_yield: dict[str, int] = {}
         if isinstance(farm_plots, Mapping):
             for entry in farm_plots.values():
@@ -235,15 +284,22 @@ class IslandFarmModule(BaseGameplayModule):
                         growing_yield.get(crop_name, 0) + yield_per_plot
                     )
 
-        for crop_name, qty in growing_yield.items():
-            ctx.in_progress[crop_name] = ctx.in_progress.get(crop_name, 0) + qty
+        prev_wave = ctx.get_module_output(FARM_WAVE_STATE_KEY)
+        already_applied_growing = (
+            isinstance(prev_wave, dict) and bool(prev_wave.get("growing_applied", False))
+        )
+        if not already_applied_growing:
+            for crop_name, qty in growing_yield.items():
+                ctx.in_progress[crop_name] = ctx.in_progress.get(crop_name, 0) + qty
 
         if not ctx.projection.farm.enabled:
             ctx.farm_harvest = FarmHarvestSnapshot(
                 enabled=False,
                 growing_crop_yield_from_ledger=growing_yield,
             )
-            return None
+            return TaskExecutionOutcome.completed(
+                finish_scope=FinishScope.CYCLE, made_progress=False
+            )
 
         if ctx.degradation.is_building_degraded("农田"):
             ctx.farm_harvest = FarmHarvestSnapshot(
@@ -251,9 +307,9 @@ class IslandFarmModule(BaseGameplayModule):
                 growing_crop_yield_from_ledger=growing_yield,
                 degraded=True,
             )
-            return None
+            return TaskExecutionOutcome.degraded("农田建筑已局部降级")
 
-        safe_click(ctx, FARM_ENTRY_PT[0], FARM_ENTRY_PT[1], label="stage1:open_farm")
+        safe_click(ctx, FARM_ENTRY_PT[0], FARM_ENTRY_PT[1], label="task:open_farm")
         farm_frame = capture_frame(ctx)
         dismiss_shortage_modal_if_present(ctx, farm_frame)
 
@@ -274,20 +330,32 @@ class IslandFarmModule(BaseGameplayModule):
             and not crop_lines
             and not seed_lines
         ):
+            reason_msg = "点击农田锚点后未识别到农田面板或作物库存，已当前 epoch 局部降级跳过"
             if ctx.safety is not None:
                 await ctx.safety.report_building_degraded(
                     "农田",
                     module_card="农田",
-                    reason="点击农田锚点后未识别到农田面板或作物库存，已当前 epoch 局部降级跳过",
-                    stage="stage1_farm",
+                    reason=reason_msg,
+                    stage="task_farm_harvest",
                     frame_bgr=farm_frame.frame_bgr,
                 )
+            else:
+                ctx.degradation.mark_degraded(
+                    DegradedBuildingRecord(
+                        building_name="农田",
+                        module_card="农田",
+                        reason=reason_msg,
+                        stage="task_farm_harvest",
+                        recorded_at_ms=live_now_ms(ctx),
+                    )
+                )
+            _close_farm_if_not_clean_hud(ctx, farm_frame, label="task:close_farm_degraded")
             ctx.farm_harvest = FarmHarvestSnapshot(
                 enabled=True,
                 growing_crop_yield_from_ledger=growing_yield,
                 degraded=True,
             )
-            return None
+            return TaskExecutionOutcome.degraded(reason_msg)
 
         header_text = " ".join(line.text.strip() for line in header_lines)
         prompt_text = " ".join(line.text.strip() for line in prompt_lines)
@@ -317,27 +385,41 @@ class IslandFarmModule(BaseGameplayModule):
 
         harvested = 0
         exit_frame = farm_frame
+        preempted_mid_harvest = False
+
         if is_live_harvest_prompt:
             if ctx.projection.farm.harvest_enabled:
                 _drag_sickle_z_sweep(
                     ctx,
                     FARM_SICKLE_Z_PATH_PRIMARY,
-                    label="stage1:farm_harvest_sickle_z1",
+                    label="task:farm_harvest_sickle_z1",
                 )
                 exit_frame = capture_frame(ctx)
+                harvested = (
+                    known_ledger_plots
+                    if known_ledger_plots > 0
+                    else LIVE_DEFAULT_FARM_PLOT_COUNT
+                )
+                # 安全检查点：首趟完整镰刀拖拽后若仍有待收割提示且命中软抢占，则跳过二趟补扫立即退回干净 HUD
                 if not require_ports(ctx).vision.check_clean_hud(exit_frame.frame_bgr).is_clean_hud:
                     post_prompts = ocr_roi(
                         ctx, exit_frame, FARM_PROMPT_ROI, roi_name="farm_prompt"
                     )
                     post_prompt_txt = " ".join(l.text.strip() for l in post_prompts)
                     if ("收割" in post_prompt_txt) or ("镰刀" in post_prompt_txt):
-                        _drag_sickle_z_sweep(
-                            ctx,
-                            FARM_SICKLE_Z_PATH_SECONDARY,
-                            label="stage1:farm_harvest_sickle_z2",
-                        )
-                        exit_frame = capture_frame(ctx)
-                    if not require_ports(ctx).vision.check_clean_hud(exit_frame.frame_bgr).is_clean_hud:
+                        if ctx.should_preempt():
+                            preempted_mid_harvest = True
+                        else:
+                            _drag_sickle_z_sweep(
+                                ctx,
+                                FARM_SICKLE_Z_PATH_SECONDARY,
+                                label="task:farm_harvest_sickle_z2",
+                            )
+                            exit_frame = capture_frame(ctx)
+                    if (
+                        not preempted_mid_harvest
+                        and not require_ports(ctx).vision.check_clean_hud(exit_frame.frame_bgr).is_clean_hud
+                    ):
                         refreshed_crops = parse_topleft_crop_bar(
                             ocr_roi(
                                 ctx,
@@ -348,11 +430,6 @@ class IslandFarmModule(BaseGameplayModule):
                         )
                         if refreshed_crops:
                             crop_stock.update(refreshed_crops)
-                harvested = (
-                    known_ledger_plots
-                    if known_ledger_plots > 0
-                    else LIVE_DEFAULT_FARM_PLOT_COUNT
-                )
         else:
             if is_live_plant_prompt and empty_plots <= 0:
                 empty_plots = LIVE_DEFAULT_FARM_PLOT_COUNT
@@ -360,11 +437,11 @@ class IslandFarmModule(BaseGameplayModule):
                 _drag_sickle_z_sweep(
                     ctx,
                     FARM_SICKLE_Z_PATH_PRIMARY,
-                    label="stage1:farm_harvest_sickle",
+                    label="task:farm_harvest_sickle",
                 )
                 harvested = mature_plots
 
-        _close_farm_if_not_clean_hud(ctx, exit_frame, label="stage1:close_farm")
+        _close_farm_if_not_clean_hud(ctx, exit_frame, label="task:close_farm")
 
         ctx.stock.update(crop_stock)
         if seed_stock:
@@ -378,25 +455,53 @@ class IslandFarmModule(BaseGameplayModule):
             growing_crop_yield_from_ledger=growing_yield,
             degraded=False,
         )
-
-        if harvested <= 0:
-            return None
-        return StageModuleOutcome(
-            event=StageEventContribution(
-                module="农田",
-                status="success",
-                title="阶段 1 收货建账完成",
-                desc=f"农田收割 {harvested} 块",
-                meta={"harvestedPlots": harvested},
-                priority=20,
-            ),
-            busy_work=False,
+        ctx.farm_replant = None
+        ctx.set_module_output(
+            FARM_WAVE_STATE_KEY,
+            {
+                "remaining_empty": max(0, empty_plots + harvested),
+                "initial_available_empty": max(0, empty_plots + harvested),
+                "harvest_released": False,
+                "replant_runs": 0,
+                "seed_cascade_used": False,
+                "growing_applied": True,
+                "harvest_ref": id(ctx.farm_harvest),
+            },
         )
 
-    async def _run_stage4_replant(
-        self, ctx: CycleContext
-    ) -> StageModuleOutcome | None:
+        if ctx.ledger is not None:
+            ctx.ledger.set_inventory_snapshot(
+                stock=ctx.stock,
+                in_progress=ctx.in_progress,
+            )
+            sync_context_from_shared_ledger(ctx)
+
+        event = (
+            TaskEventContribution(
+                module="农田",
+                status="success",
+                title="农田成熟收割完成",
+                desc=f"农田收割 {harvested} 块",
+                meta={"harvestedPlots": harvested},
+            )
+            if harvested > 0
+            else None
+        )
+        if preempted_mid_harvest:
+            return TaskExecutionOutcome.preempted(
+                made_progress=(harvested > 0),
+                resume_context={"harvested_plots": harvested},
+                event=event,
+            )
+        return TaskExecutionOutcome.completed(
+            finish_scope=FinishScope.CYCLE,
+            made_progress=(harvested > 0),
+            event=event,
+        )
+
+    async def _execute_task_replant(self, ctx: CycleContext) -> TaskExecutionOutcome:
         raise_if_interrupted(ctx)
+        sync_context_from_shared_ledger(ctx)
         farm_cfg = ctx.projection.farm
         stage1_farm = ctx.farm_harvest or FarmHarvestSnapshot(enabled=farm_cfg.enabled)
 
@@ -406,7 +511,9 @@ class IslandFarmModule(BaseGameplayModule):
                 plant_mode=farm_cfg.plant_mode,
                 skipped_reason="planting_disabled",
             )
-            return None
+            return TaskExecutionOutcome.completed(
+                finish_scope=FinishScope.CYCLE, made_progress=False
+            )
 
         if stage1_farm.degraded or ctx.degradation.is_building_degraded("农田"):
             ctx.farm_replant = FarmReplantResult(
@@ -415,47 +522,74 @@ class IslandFarmModule(BaseGameplayModule):
                 degraded=True,
                 skipped_reason="farm_degraded",
             )
-            return None
+            return TaskExecutionOutcome.degraded("农田建筑已局部降级")
 
-        available_empty = max(
-            0, int(stage1_farm.empty_plots) + int(stage1_farm.harvested_plots)
-        )
-        if available_empty <= 0:
-            ctx.farm_replant = FarmReplantResult(
-                enabled=True,
-                plant_mode=farm_cfg.plant_mode,
-                available_empty_plots=0,
-                skipped_reason="no_empty_plots",
+        wave_state = ctx.get_module_output(FARM_WAVE_STATE_KEY)
+        if not isinstance(wave_state, dict) or wave_state.get("harvest_ref") != id(ctx.farm_harvest):
+            init_empty = max(
+                0, int(stage1_farm.empty_plots) + int(stage1_farm.harvested_plots)
             )
-            return None
+            wave_state = {
+                "remaining_empty": init_empty,
+                "initial_available_empty": init_empty,
+                "harvest_released": False,
+                "replant_runs": 0,
+                "seed_cascade_used": False,
+                "growing_applied": True,
+                "harvest_ref": id(ctx.farm_harvest),
+            }
+            ctx.set_module_output(FARM_WAVE_STATE_KEY, wave_state)
+
+        available_empty = max(0, int(wave_state.get("remaining_empty", 0)))
+        if available_empty <= 0:
+            if ctx.ledger is not None and ctx.ledger.gap_plan is not None:
+                for c_name, c_gap in list(ctx.ledger.gap_plan.farm_crop_gaps.items()):
+                    if c_gap.net_gap > 0:
+                        ctx.ledger.mark_no_progress(item=c_name)
+                sync_context_from_shared_ledger(ctx)
+            if ctx.farm_replant is None:
+                ctx.farm_replant = FarmReplantResult(
+                    enabled=True,
+                    plant_mode=farm_cfg.plant_mode,
+                    available_empty_plots=0,
+                    skipped_reason="no_empty_plots",
+                )
+            return TaskExecutionOutcome.completed(
+                finish_scope=FinishScope.CYCLE, made_progress=False
+            )
 
         working_stock = extract_free_working_stock(ctx)
-        working_in_progress = dict(ctx.in_progress)
-
         runtime_state = await ctx.sink.get_runtime_state(ctx.account_id)
         ctx.runtime_state = dict(runtime_state)
         existing_plots_raw = dict(runtime_state.get("farmPlots") or {})
-
-        # 阶段 1 收割了 harvested_plots 块成熟地块：按最旧播种时间移除对应台账条目以释放地块编号
-        removed_plot_ids: list[int] = []
-        if stage1_farm.harvested_plots > 0 and existing_plots_raw:
-            sorted_existing = sorted(
-                existing_plots_raw.values(),
-                key=lambda item: (
-                    int(item.get("plantedAt") or 0),
-                    int(item.get("plotIndex", 0)),
-                ),
-            )
-            for entry in sorted_existing[: stage1_farm.harvested_plots]:
-                pidx = int(entry.get("plotIndex", 0))
-                removed_plot_ids.append(pidx)
-                existing_plots_raw.pop(str(pidx), None)
 
         yield_per_plot = max(
             1, int(farm_cfg.yield_per_plot or DEFAULT_CROP_YIELD_PER_PLOT)
         )
 
-        # 优先消费阶段 1 选种厂详情卡写入 ctx.stock（经阶段 2 预留扣减后的 working_stock）的精确作物种子单一真值源
+        removed_plot_ids: list[int] = []
+        released_in_progress_deltas: dict[str, int] = {}
+        if not wave_state.get("harvest_released", False):
+            if stage1_farm.harvested_plots > 0 and existing_plots_raw:
+                sorted_existing = sorted(
+                    existing_plots_raw.values(),
+                    key=lambda item: (
+                        int(item.get("plantedAt") or 0),
+                        int(item.get("plotIndex", 0)),
+                    ),
+                )
+                for entry in sorted_existing[: stage1_farm.harvested_plots]:
+                    pidx = int(entry.get("plotIndex", 0))
+                    removed_plot_ids.append(pidx)
+                    old_crop = str(entry.get("crop", "") or "").strip()
+                    if old_crop:
+                        released_in_progress_deltas[old_crop] = (
+                            released_in_progress_deltas.get(old_crop, 0) - yield_per_plot
+                        )
+                    existing_plots_raw.pop(str(pidx), None)
+            else:
+                wave_state["harvest_released"] = True
+
         seed_stock: dict[str, int] = {}
         for crop_name in CANONICAL_CROP_ORDER:
             s_name = f"{crop_name}种子"
@@ -487,7 +621,11 @@ class IslandFarmModule(BaseGameplayModule):
                 priority_order.append(crop_name)
 
         if farm_cfg.plant_mode == "demand":
-            gaps = ctx.farm_crop_gaps
+            gaps = (
+                dict(ctx.ledger.gap_plan.farm_crop_gaps)
+                if (ctx.ledger is not None and ctx.ledger.gap_plan is not None)
+                else dict(ctx.farm_crop_gaps)
+            )
             ordered_crops = [c for c in priority_order if c in gaps] + [
                 c for c in gaps if c not in priority_order
             ]
@@ -528,7 +666,6 @@ class IslandFarmModule(BaseGameplayModule):
                     remaining_empty -= 1
 
         else:
-            # automatic 模式：绝不点击 farm_auto_plant_vip，按当前总库存（现货+在田）最低优先顺序补种
             projected_totals = {
                 c: crop_stock.get(c, 0) + growing_yield.get(c, 0)
                 for c in priority_order
@@ -558,28 +695,50 @@ class IslandFarmModule(BaseGameplayModule):
                     now_ms=live_now_ms(ctx),
                 )
                 ctx.runtime_state = dict(saved_rt)
-            ctx.farm_replant = FarmReplantResult(
-                enabled=True,
-                plant_mode=farm_cfg.plant_mode,
-                available_empty_plots=available_empty,
-                skipped_reason="no_seed_or_demand_to_plant",
-                persisted_farm_plots=existing_plots_raw,
-            )
-            return None
+                wave_state["harvest_released"] = True
+                if released_in_progress_deltas:
+                    if ctx.ledger is not None:
+                        ctx.ledger.record_stock_delta(
+                            {}, in_progress_deltas=released_in_progress_deltas
+                        )
+                    else:
+                        for c_k, d_v in released_in_progress_deltas.items():
+                            ctx.in_progress[c_k] = max(0, ctx.in_progress.get(c_k, 0) + d_v)
 
-        safe_click(ctx, FARM_ENTRY_PT[0], FARM_ENTRY_PT[1], label="stage4:farm:open")
+            wave_state["replant_runs"] = int(wave_state.get("replant_runs", 0)) + 1
+            if ctx.ledger is not None and ctx.ledger.gap_plan is not None:
+                for c_name, c_gap in list(ctx.ledger.gap_plan.farm_crop_gaps.items()):
+                    if c_gap.net_gap > 0:
+                        ctx.ledger.mark_no_progress(item=c_name)
+                sync_context_from_shared_ledger(ctx)
+
+            if ctx.farm_replant is None:
+                ctx.farm_replant = FarmReplantResult(
+                    enabled=True,
+                    plant_mode=farm_cfg.plant_mode,
+                    available_empty_plots=available_empty,
+                    skipped_reason="no_seed_or_demand_to_plant",
+                    persisted_farm_plots=existing_plots_raw,
+                )
+            return TaskExecutionOutcome.completed(
+                finish_scope=FinishScope.CYCLE, made_progress=False
+            )
+
+        safe_click(ctx, FARM_ENTRY_PT[0], FARM_ENTRY_PT[1], label="task:farm:open")
         farm_frame = capture_frame(ctx)
         dismiss_shortage_modal_if_present(ctx, farm_frame)
 
         occupied_indices = {
             int(k) for k in existing_plots_raw.keys() if str(k).isdigit()
         }
-        planted_records: list[FarmPlantingRecord] = []
-        planted_by_crop: dict[str, int] = {}
-        new_plot_entries: dict[int, dict[str, Any]] = {}
+        planted_records_now: list[FarmPlantingRecord] = []
+        planted_by_crop_now: dict[str, int] = {}
+        pending_removes = list(removed_plot_ids)
+        preempted_now = False
+        saved_state: Mapping[str, Any] = ctx.runtime_state
 
         next_plot_candidate = 0
-        for crop_name, seed_item in plant_plan:
+        for pos_idx, (crop_name, seed_item) in enumerate(plant_plan):
             while next_plot_candidate in occupied_indices:
                 next_plot_candidate += 1
             plot_idx = next_plot_candidate
@@ -593,16 +752,48 @@ class IslandFarmModule(BaseGameplayModule):
                 bag_pt[1],
                 plot_pt[0],
                 plot_pt[1],
-                label=f"stage4:farm_plant:{crop_name}:plot_{plot_idx}",
+                label=f"task:farm_plant:{crop_name}:plot_{plot_idx}",
             )
             ts_ms = live_now_ms(ctx)
 
-            working_stock[seed_item] = max(0, working_stock.get(seed_item, 0) - 1)
-            working_in_progress[crop_name] = (
-                working_in_progress.get(crop_name, 0) + yield_per_plot
+            # 单块播种即时落盘，确保软抢占退出时已完成地块 100% 持久化不丢失
+            entry_payload = {
+                "plotIndex": plot_idx,
+                "crop": crop_name,
+                "plantedAt": ts_ms,
+            }
+            saved_state = await ctx.sink.upsert_farm_plots(
+                ctx.account_id,
+                {plot_idx: entry_payload},
+                remove_plots=pending_removes if pending_removes else None,
+                now_ms=ts_ms,
             )
-            planted_by_crop[crop_name] = planted_by_crop.get(crop_name, 0) + 1
-            planted_records.append(
+            ctx.runtime_state = dict(saved_state)
+
+            in_prog_patch: dict[str, int] = {crop_name: yield_per_plot}
+            if pending_removes:
+                pending_removes.clear()
+                wave_state["harvest_released"] = True
+                for old_c, d_val in released_in_progress_deltas.items():
+                    in_prog_patch[old_c] = in_prog_patch.get(old_c, 0) + d_val
+
+            wave_state["remaining_empty"] = max(
+                0, int(wave_state.get("remaining_empty", 0)) - 1
+            )
+            if ctx.ledger is not None:
+                ctx.ledger.record_stock_delta(
+                    {seed_item: -1},
+                    in_progress_deltas=in_prog_patch,
+                )
+                sync_context_from_shared_ledger(ctx)
+            else:
+                working_stock[seed_item] = max(0, working_stock.get(seed_item, 0) - 1)
+                sync_working_stock_to_context(ctx, working_stock)
+                for c_k, d_v in in_prog_patch.items():
+                    ctx.in_progress[c_k] = max(0, ctx.in_progress.get(c_k, 0) + d_v)
+
+            planted_by_crop_now[crop_name] = planted_by_crop_now.get(crop_name, 0) + 1
+            planted_records_now.append(
                 FarmPlantingRecord(
                     plot_index=plot_idx,
                     crop=crop_name,
@@ -610,53 +801,62 @@ class IslandFarmModule(BaseGameplayModule):
                     planted_at_ms=ts_ms,
                 )
             )
-            new_plot_entries[plot_idx] = {
-                "plotIndex": plot_idx,
-                "crop": crop_name,
-                "plantedAt": ts_ms,
-            }
+
+            # 中耗时安全检查点：单块播种落盘后检测内层软抢占信号
+            if ctx.should_preempt():
+                if pos_idx < len(plant_plan) - 1:
+                    preempted_now = True
+                break
 
         exit_frame = capture_frame(ctx)
-        _close_farm_if_not_clean_hud(ctx, exit_frame, label="stage4:farm:close")
+        _close_farm_if_not_clean_hud(ctx, exit_frame, label="task:farm:close")
 
-        saved_state = await ctx.sink.upsert_farm_plots(
-            ctx.account_id,
-            new_plot_entries,
-            remove_plots=removed_plot_ids if removed_plot_ids else None,
-            now_ms=live_now_ms(ctx),
+        prev_replant = ctx.farm_replant
+        merged_records = (
+            list(prev_replant.planted_records) if prev_replant is not None else []
+        ) + planted_records_now
+        merged_by_crop: dict[str, int] = (
+            dict(prev_replant.planted_by_crop) if prev_replant is not None else {}
         )
-        ctx.runtime_state = dict(saved_state)
-        sync_working_stock_to_context(ctx, working_stock)
-        ctx.in_progress = working_in_progress
+        for c_k, c_cnt in planted_by_crop_now.items():
+            merged_by_crop[c_k] = merged_by_crop.get(c_k, 0) + c_cnt
 
         ctx.farm_replant = FarmReplantResult(
             enabled=True,
             plant_mode=farm_cfg.plant_mode,
-            available_empty_plots=available_empty,
-            planted_records=tuple(planted_records),
-            planted_by_crop=planted_by_crop,
+            available_empty_plots=int(wave_state.get("initial_available_empty", available_empty)),
+            planted_records=tuple(merged_records),
+            planted_by_crop=merged_by_crop,
             persisted_farm_plots=dict(saved_state.get("farmPlots") or {}),
         )
-        return StageModuleOutcome(
-            event=StageEventContribution(
-                module="农田",
-                status="success",
-                title="阶段 4 农田补种与工厂排产完成",
-                desc=f"农田补种 {len(planted_records)} 块",
-                meta={"plantedPlots": len(planted_records)},
-                priority=20,
-            ),
-            busy_work=True,
+
+        event = TaskEventContribution(
+            module="农田",
+            status="success",
+            title="农田播种补种完成",
+            desc=f"农田补种 {len(planted_records_now)} 块",
+            meta={"plantedPlots": len(planted_records_now)},
         )
 
-    async def execute_stage(
-        self, stage: StageSlot, ctx: CycleContext
-    ) -> StageModuleOutcome | None:
-        if stage == StageSlot.OBSERVATION:
-            return await self._run_stage1_harvest(ctx)
-        if stage == StageSlot.PRODUCTION:
-            return await self._run_stage4_replant(ctx)
-        return None
+        if preempted_now:
+            return TaskExecutionOutcome.preempted(
+                made_progress=bool(planted_records_now),
+                resume_context={"remaining_empty": int(wave_state["remaining_empty"])},
+                event=event if planted_records_now else None,
+            )
+
+        wave_state["replant_runs"] = int(wave_state.get("replant_runs", 0)) + 1
+        if ctx.ledger is not None and ctx.ledger.gap_plan is not None:
+            for c_name, c_gap in list(ctx.ledger.gap_plan.farm_crop_gaps.items()):
+                if c_gap.net_gap > 0:
+                    ctx.ledger.mark_no_progress(item=c_name)
+            sync_context_from_shared_ledger(ctx)
+
+        return TaskExecutionOutcome.completed(
+            finish_scope=FinishScope.CYCLE,
+            made_progress=bool(planted_records_now),
+            event=event if planted_records_now else None,
+        )
 
     def build_card(self, ctx: CycleContext) -> CardContribution:
         now_ms = ctx.now_ms()

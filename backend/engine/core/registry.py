@@ -16,19 +16,37 @@ from backend.engine.capabilities import (
 from backend.engine.core.contracts import (
     DemandSwitchResolver,
     GameplayModule,
-    StageSlot,
+    TaskDescriptor,
+    TaskRole,
 )
 
 
 class ModuleRegistry:
-    """按 `CapabilityModuleId` 显式索引与编排真实玩法模块的注册容器。"""
+    """按 `CapabilityModuleId` 显式索引与编排真实玩法模块的注册容器（同时维护全局 1:N TaskDescriptor 任务索引）。"""
 
     def __init__(self, modules: Iterable[GameplayModule] = ()) -> None:
         self._modules: dict[str, GameplayModule] = {}
         self._order_index: dict[str, int] = {}
+        self._tasks: dict[str, TaskDescriptor] = {}
+        self._task_to_module_id: dict[str, str] = {}
+        self._module_tasks: dict[str, tuple[TaskDescriptor, ...]] = {}
+        self._task_order_index: dict[str, int] = {}
         self._seq: int = 0
+        self._task_seq: int = 0
         for mod in modules:
             self.register(mod)
+
+    def _module_owner_for_demand_source(self, demand_source: str) -> str | None:
+        clean_ds = str(demand_source or "").strip()
+        if not clean_ds:
+            return None
+        for mod_id, mod in self._modules.items():
+            if mod.descriptor.demand_source == clean_ds:
+                return mod_id
+        for task_id, tdesc in self._tasks.items():
+            if tdesc.demand_source == clean_ds:
+                return self._task_to_module_id.get(task_id)
+        return None
 
     def register(self, module: GameplayModule) -> None:
         desc = module.descriptor
@@ -36,19 +54,100 @@ class ModuleRegistry:
         if mod_id in self._modules:
             raise ValueError(f"重复注册的玩法模块 module_id: {mod_id!r}")
         if desc.demand_source:
-            existing_ds = self.module_for_demand_source(desc.demand_source)
-            if existing_ds is not None:
+            owner = self._module_owner_for_demand_source(desc.demand_source)
+            if owner is not None and owner != mod_id:
                 raise ValueError(
-                    f"需求源 {desc.demand_source!r} 已被模块 {existing_ds.descriptor.module_id!r} 声明，"
+                    f"需求源 {desc.demand_source!r} 已被模块 {owner!r} 声明，"
                     f"不能重复绑定至 {mod_id!r}"
                 )
+
+        task_fn = getattr(module, "task_descriptors", None)
+        raw_tasks = tuple(task_fn() if callable(task_fn) else ())
+        seen_local_task_ids: set[str] = set()
+        seen_local_ds_reservation: dict[str, bool] = {}
+        group_prototypes: dict[str, TaskDescriptor] = {}
+        for existing_task in self._tasks.values():
+            if existing_task.priority_group:
+                group_prototypes.setdefault(existing_task.priority_group, existing_task)
+
+        for item in raw_tasks:
+            if not isinstance(item, TaskDescriptor):
+                raise TypeError(
+                    f"模块 {mod_id!r}.task_descriptors() 必须返回 TaskDescriptor 实例，实际为 {item!r}"
+                )
+            tid = item.task_id
+            if tid != mod_id and not tid.startswith(f"{mod_id}:"):
+                if tid in self._tasks or tid in seen_local_task_ids:
+                    raise ValueError(
+                        f"重复注册的全局调度任务 task_id: {tid!r}（已存在或模块内重复）"
+                    )
+                raise ValueError(
+                    f"模块 {mod_id!r} 声明了跨命名空间的非法 task_id: {tid!r}（须等于 {mod_id!r} 或以 '{mod_id}:' 开头）"
+                )
+            if tid in self._tasks or tid in seen_local_task_ids:
+                raise ValueError(
+                    f"重复注册的全局调度任务 task_id: {tid!r}（已归属模块 {self._task_to_module_id.get(tid, mod_id)!r}）"
+                )
+            seen_local_task_ids.add(tid)
+
+            if item.demand_source:
+                existing_owner = self._module_owner_for_demand_source(item.demand_source)
+                if existing_owner is not None and existing_owner != mod_id:
+                    raise ValueError(
+                        f"任务 {tid!r} 声明的需求源 {item.demand_source!r} 已被模块 {existing_owner!r} 占用"
+                    )
+                if desc.demand_source and item.demand_source != desc.demand_source:
+                    raise ValueError(
+                        f"模块 {mod_id!r} 的 ModuleDescriptor.demand_source={desc.demand_source!r} "
+                        f"与子任务 {tid!r}.demand_source={item.demand_source!r} 不一致"
+                    )
+                if (
+                    desc.demand_source == item.demand_source
+                    and item.establishes_reservation != desc.establishes_reservation
+                ):
+                    raise ValueError(
+                        f"模块 {mod_id!r} 与子任务 {tid!r} 的 establishes_reservation 元数据不一致"
+                    )
+                prev_res = seen_local_ds_reservation.get(item.demand_source)
+                if prev_res is not None and prev_res != item.establishes_reservation:
+                    raise ValueError(
+                        f"同模块共享需求源 {item.demand_source!r} 的多个子任务 establishes_reservation 必须一致"
+                    )
+                seen_local_ds_reservation[item.demand_source] = item.establishes_reservation
+
+            if item.priority_group:
+                proto = group_prototypes.get(item.priority_group)
+                if proto is not None:
+                    if (
+                        proto.default_tier != item.default_tier
+                        or proto.role != item.role
+                        or proto.demand_source != item.demand_source
+                    ):
+                        raise ValueError(
+                            f"折叠分组 priority_group={item.priority_group!r} 内子任务元数据不一致: "
+                            f"{proto.task_id!r} vs {tid!r}"
+                        )
+                else:
+                    group_prototypes[item.priority_group] = item
+
         self._seq += 1
         self._modules[mod_id] = module
         self._order_index[mod_id] = self._seq
+        self._module_tasks[mod_id] = raw_tasks
+        for item in raw_tasks:
+            self._task_seq += 1
+            self._tasks[item.task_id] = item
+            self._task_to_module_id[item.task_id] = mod_id
+            self._task_order_index[item.task_id] = self._task_seq
 
     def unregister(self, module_id: str) -> GameplayModule | None:
         clean_id = str(module_id or "").strip()
         self._order_index.pop(clean_id, None)
+        removed_tasks = self._module_tasks.pop(clean_id, ())
+        for tdesc in removed_tasks:
+            self._tasks.pop(tdesc.task_id, None)
+            self._task_to_module_id.pop(tdesc.task_id, None)
+            self._task_order_index.pop(tdesc.task_id, None)
         return self._modules.pop(clean_id, None)
 
     def get(self, module_id: str) -> GameplayModule | None:
@@ -73,28 +172,58 @@ class ModuleRegistry:
     def module_ids(self) -> tuple[str, ...]:
         return tuple(self._modules.keys())
 
-    def modules_for_stage(self, stage: StageSlot) -> tuple[GameplayModule, ...]:
-        """返回挂载到指定阶段槽位的模块列表，按 `(priority, 注册序, module_id)` 确定性排序。"""
-        matched = [
-            mod for mod in self._modules.values() if stage in mod.descriptor.stage_slots
-        ]
-        matched.sort(
-            key=lambda m: (
-                int(m.descriptor.priority),
-                self._order_index.get(m.descriptor.module_id, 0),
-                m.descriptor.module_id,
+    def all_tasks(self) -> tuple[TaskDescriptor, ...]:
+        """按模块与子任务注册序返回全量已声明的 TaskDescriptor。"""
+        return tuple(self._tasks.values())
+
+    def bootstrap_tasks(self) -> tuple[TaskDescriptor, ...]:
+        """按 `(default_order, 注册序, task_id)` 返回全部前置建账（bootstrap）任务。"""
+        items = [t for t in self._tasks.values() if t.role is TaskRole.BOOTSTRAP]
+        items.sort(
+            key=lambda t: (
+                t.default_order,
+                self._task_order_index.get(t.task_id, 0),
+                t.task_id,
             )
         )
-        return tuple(matched)
+        return tuple(items)
 
-    def module_for_demand_source(self, demand_source: str) -> GameplayModule | None:
+    def schedulable_tasks(self) -> tuple[TaskDescriptor, ...]:
+        """返回全部可排档常态调度任务（排除 bootstrap）。"""
+        return tuple(t for t in self._tasks.values() if t.role is not TaskRole.BOOTSTRAP)
+
+    def get_task(self, task_id: str) -> TaskDescriptor | None:
+        return self._tasks.get(str(task_id or "").strip())
+
+    def module_id_for_task(self, task_id: str) -> str | None:
+        return self._task_to_module_id.get(str(task_id or "").strip())
+
+    def module_for_task(self, task_id: str) -> GameplayModule | None:
+        mod_id = self.module_id_for_task(task_id)
+        if mod_id is None:
+            return None
+        return self._modules.get(mod_id)
+
+    def tasks_for_module(self, module_id: str) -> tuple[TaskDescriptor, ...]:
+        return self._module_tasks.get(str(module_id or "").strip(), ())
+
+    def tasks_for_demand_source(self, demand_source: str) -> tuple[TaskDescriptor, ...]:
         clean_ds = str(demand_source or "").strip()
         if not clean_ds:
+            return ()
+        return tuple(t for t in self._tasks.values() if t.demand_source == clean_ds)
+
+    def tasks_for_priority_group(self, priority_group: str) -> tuple[TaskDescriptor, ...]:
+        clean_grp = str(priority_group or "").strip()
+        if not clean_grp:
+            return ()
+        return tuple(t for t in self._tasks.values() if t.priority_group == clean_grp)
+
+    def module_for_demand_source(self, demand_source: str) -> GameplayModule | None:
+        owner = self._module_owner_for_demand_source(demand_source)
+        if owner is None:
             return None
-        for mod in self._modules.values():
-            if mod.descriptor.demand_source == clean_ds:
-                return mod
-        return None
+        return self._modules.get(owner)
 
     def modules_for_card(self, card_name: str) -> tuple[GameplayModule, ...]:
         """返回向指定日志卡片贡献内容的全部已注册模块（复合卡片优先遵循静态规范子模块序，再按 priority 与注册序排列）。"""
@@ -146,14 +275,19 @@ class ModuleRegistry:
         return caps
 
     def demand_source_to_module_id(self) -> dict[str, str]:
-        """返回已注册消费模块声明的 `demand_source -> effective_capability_id` 动态映射。"""
+        """返回已注册消费模块/任务声明的 `demand_source -> effective_capability_id` 动态映射。"""
         mapping: dict[str, str] = {}
         for mod in self._modules.values():
             ds = mod.descriptor.demand_source
-            if not ds:
-                continue
-            cap_id = mod.descriptor.effective_capability_id or mod.descriptor.module_id
-            mapping[ds] = cap_id
+            if ds:
+                cap_id = mod.descriptor.effective_capability_id or mod.descriptor.module_id
+                mapping[ds] = cap_id
+        for tid, tdesc in self._tasks.items():
+            if tdesc.demand_source and tdesc.demand_source not in mapping:
+                mod = self.module_for_task(tid)
+                if mod is not None:
+                    cap_id = mod.descriptor.effective_capability_id or mod.descriptor.module_id
+                    mapping[tdesc.demand_source] = cap_id
         return mapping
 
     def demand_switch_resolvers(self) -> dict[str, DemandSwitchResolver]:
@@ -162,14 +296,25 @@ class ModuleRegistry:
             ds = mod.descriptor.demand_source
             if ds and mod.descriptor.is_demand_enabled is not None:
                 resolvers[ds] = mod.descriptor.is_demand_enabled
+        for tdesc in self._tasks.values():
+            if (
+                tdesc.demand_source
+                and tdesc.is_demand_enabled is not None
+                and tdesc.demand_source not in resolvers
+            ):
+                resolvers[tdesc.demand_source] = tdesc.is_demand_enabled
         return resolvers
 
     def non_reservation_demand_sources(self) -> frozenset[str]:
-        return frozenset(
+        sources: set[str] = {
             mod.descriptor.demand_source
             for mod in self._modules.values()
             if mod.descriptor.demand_source and not mod.descriptor.establishes_reservation
-        )
+        }
+        for tdesc in self._tasks.values():
+            if tdesc.demand_source and not tdesc.establishes_reservation:
+                sources.add(tdesc.demand_source)
+        return frozenset(sources)
 
 
 def build_default_module_registry(

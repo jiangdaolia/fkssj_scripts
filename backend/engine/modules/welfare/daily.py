@@ -1,13 +1,13 @@
-"""每日福利、双设施经验气泡、晚间任务与游戏兑换码可插拔玩法模块（`welfare.daily`，ADR-0009）。
+"""每日福利、21:00 晚间任务与游戏兑换码可插拔玩法模块（`welfare.daily`，ADR-0009 / ADR-0012）。
 
 职责边界：
-- 归属九大玩法域 `welfare`，挂载于 `StageSlot.PERIPHERAL`（阶段 6 独立低频槽位）；
-- 统一封装 4 项低频福利收尾子任务：
-  1. 主界面/闯关挂机宝箱（`5h ± 20%` 冷却，仅点右下免费领取，关闭按钮强制走 `VerifiedAnchorProof` 验签点击）；
-  2. 基地训练营/冶炼厂挂机经验气泡（`5h ± 20%` 冷却，遵循建筑局部降级隔离与黑名单校验）；
-  3. 每日 `Asia/Shanghai` 20:00 单次日常/活跃宝箱/成长任务集中领奖（严格过滤「前往」防跳商店）；
-  4. 全局游戏兑换码四态核销（`redeemed` / `skipped_claimed` / `skipped_expired` 真实域全局熔断 / `failed` 下轮重试，零污染 mock 域）。
-- 自包含全部专属视觉 ROI/点击坐标、「福利」卡片 `CardContribution`（含 `todayTotals` 与核销回执表）与 `stage6` 事件贡献。
+- 归属九大玩法域 `welfare`，声明扁平化 3 子任务 `TaskDescriptor`；
+- 历史双设施经验气泡兜底逻辑已彻底清理，基地训练营/冶炼厂挂机经验气泡由 `island.building` 独占；
+- 封装 3 项低频福利子任务（按 `task_id` 独立隔离可恢复异常）：
+  1. `welfare.daily:evening_tasks`（默认 `P3` / `daily`，校准至 `Asia/Shanghai 21:00`，0 项领完静默标为 `finished(daily)`）；
+  2. `welfare.daily:idle_chest`（默认 `P3` / `cycle` + `waiting_schedule(5h ± 20%)`，关闭按钮走 `VerifiedAnchorProof`）；
+  3. `welfare.daily:redeem_codes`（默认 `P3` / `cycle`，新增兑换码重激活，四态核销零污染 mock 域）。
+- 自包含全部专属视觉 ROI/点击坐标与「福利」卡片 `CardContribution`（含 `todayTotals` 与核销回执表）。
 """
 
 from __future__ import annotations
@@ -21,10 +21,14 @@ from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import (
     BaseGameplayModule,
     CardContribution,
+    FinishScope,
     ModuleDescriptor,
-    StageEventContribution,
-    StageModuleOutcome,
-    StageSlot,
+    PriorityTier,
+    TaskDescriptor,
+    TaskEligibility,
+    TaskEventContribution,
+    TaskExecutionOutcome,
+    TaskRole,
 )
 from backend.engine.mock_engine import SHANGHAI_TZ, format_shanghai_day
 from backend.engine.pipeline_types import (
@@ -49,7 +53,7 @@ from backend.vision.ports import (
 
 FIVE_HOUR_BASE_MS = 5 * 3600 * 1000
 FIVE_HOUR_JITTER_RATIO = 0.20
-EVENING_TASKS_HOUR_SHANGHAI = 20
+EVENING_TASKS_HOUR_SHANGHAI = 21
 
 RED_BACK_PT: tuple[float, float] = (75.0, 1565.0)
 STAGE_BOTTOM_TAB_PT: tuple[float, float] = (85.0, 1610.0)
@@ -60,9 +64,6 @@ IDLE_CHEST_CLAIM_PT: tuple[float, float] = (630.0, 1353.0)
 # 覆盖右侧商城列，必须通过 VerifiedAnchorProof("hangup_close_x") 验签点击，严禁裸点
 HANGUP_CLOSE_X_PT: tuple[float, float] = (822.0, 355.0)
 CONGRATS_DISMISS_PT: tuple[float, float] = (560.0, 1480.0)
-
-FACILITY_BUBBLE_ROI: tuple[int, int, int, int] = (340, 520, 670, 860)
-FACILITY_BUBBLE_FALLBACK_PT: tuple[float, float] = (505.0, 690.0)
 
 TASK_CLIPBOARD_PT: tuple[float, float] = (62.0, 1390.0)
 DAILY_TASK_TAB_PT: tuple[float, float] = (645.0, 1609.0)
@@ -122,26 +123,61 @@ def classify_redeem_feedback(
     return "failed", False
 
 
+def _evening_window_open_ms(now_ms: int, evening_hour: int) -> int:
+    dt = datetime.fromtimestamp(now_ms / 1000.0, tz=SHANGHAI_TZ)
+    target = dt.replace(hour=int(evening_hour), minute=0, second=0, microsecond=0)
+    return int(target.timestamp() * 1000)
+
+
 @dataclass(frozen=True)
 class WelfareDailyOutput:
-    """每日福利模块单轮执行结果汇总（含挂机宝箱、双设施气泡、20:00 任务与兑换码核销）。"""
+    """每日福利模块单轮执行结果汇总（含挂机宝箱、21:00 晚间任务与兑换码核销）。"""
 
     day_key: str
     idle_chest: IdleChestResult
-    facility_bubbles: FacilityBubbleResult
     evening_tasks: EveningTasksResult
     redeem_codes: RedeemCodesResult
+    facility_bubbles: FacilityBubbleResult | None = None
 
 
 class WelfareDailyModule(BaseGameplayModule):
-    """每日福利（挂机宝箱 + 双设施经验气泡 + 20:00 晚间任务 + 游戏兑换码）可插拔模块。"""
+    """每日福利（21:00 晚间任务 + 挂机宝箱 + 游戏兑换码）可插拔模块。"""
 
     descriptor = ModuleDescriptor(
         module_id="welfare.daily",
         domain="welfare",
         target_card="福利",
-        stage_slots=(StageSlot.PERIPHERAL,),
         priority=20,
+    )
+
+    tasks: tuple[TaskDescriptor, ...] = (
+        TaskDescriptor(
+            task_id="welfare.daily:evening_tasks",
+            display_name="21:00 晚间任务领奖",
+            role=TaskRole.STANDALONE,
+            default_tier=PriorityTier.P3,
+            default_order=20,
+            finish_scope=FinishScope.DAILY,
+            requires_fresh_ledger=False,
+        ),
+        TaskDescriptor(
+            task_id="welfare.daily:idle_chest",
+            display_name="主界面挂机宝箱",
+            role=TaskRole.STANDALONE,
+            default_tier=PriorityTier.P3,
+            default_order=30,
+            finish_scope=FinishScope.CYCLE,
+            requires_fresh_ledger=False,
+        ),
+        TaskDescriptor(
+            task_id="welfare.daily:redeem_codes",
+            display_name="游戏兑换码核销",
+            role=TaskRole.STANDALONE,
+            default_tier=PriorityTier.P3,
+            default_order=50,
+            finish_scope=FinishScope.CYCLE,
+            requires_fresh_ledger=False,
+        ),
     )
 
     def __init__(self, *, evening_hour: int = EVENING_TASKS_HOUR_SHANGHAI) -> None:
@@ -289,18 +325,6 @@ class WelfareDailyModule(BaseGameplayModule):
         return afk_on or other_on
 
     @staticmethod
-    def _facility_bubbles_delegated(ctx: CycleContext) -> bool:
-        """当 `island.building` 已挂载在同一注册表时，双设施经验气泡由其独占执行，避免重复点击与抢占冷却。"""
-        return "island.building" in ctx.registered_module_ids
-
-    @staticmethod
-    def _facility_bubbles_enabled(ctx: CycleContext) -> bool:
-        bldg_cfg = ctx.get_config_slice("island", "building")
-        if not isinstance(bldg_cfg, Mapping):
-            return False
-        return bool(bldg_cfg.get("enabled", False)) and bool(bldg_cfg.get("collect", True))
-
-    @staticmethod
     def _evening_tasks_enabled(ctx: CycleContext) -> bool:
         welfare_cfg = ctx.get_config_slice("welfare")
         if not isinstance(welfare_cfg, Mapping):
@@ -323,179 +347,197 @@ class WelfareDailyModule(BaseGameplayModule):
             include_failed=True,
         )
 
-    def _evaluate_subtasks(
-        self, ctx: CycleContext
-    ) -> tuple[
-        tuple[bool, IdleChestResult | None],
-        tuple[bool, FacilityBubbleResult | None],
-        tuple[bool, EveningTasksResult | None],
-        tuple[bool, RedeemCodesResult | None],
-    ]:
-        now_ms = ctx.now_ms()
-        rt = ctx.runtime_state
-        daily = ctx.daily_ledger
-
-        # 1. 主界面挂机宝箱
-        if not self._idle_chest_enabled(ctx):
-            idle_gate: tuple[bool, IdleChestResult | None] = (
-                False,
-                IdleChestResult(enabled=False, skipped_reason="switch_disabled"),
-            )
-        else:
-            next_due = rt.get("idleChestNextDueAt")
-            if next_due is not None and now_ms < int(next_due):
-                idle_gate = (
-                    False,
-                    IdleChestResult(
-                        enabled=True,
-                        claimed=False,
-                        skipped_reason="cooldown_active",
-                        next_due_at_ms=int(next_due),
-                    ),
+    def _merge_subtask_output(
+        self,
+        ctx: CycleContext,
+        *,
+        idle_chest: IdleChestResult | None = None,
+        evening_tasks: EveningTasksResult | None = None,
+        redeem_codes: RedeemCodesResult | None = None,
+    ) -> WelfareDailyOutput:
+        prev = ctx.get_module_output(self.descriptor.module_id)
+        prev_out = prev if isinstance(prev, WelfareDailyOutput) else None
+        merged = WelfareDailyOutput(
+            day_key=ctx.day_key,
+            idle_chest=(
+                idle_chest
+                if idle_chest is not None
+                else (
+                    prev_out.idle_chest
+                    if prev_out is not None
+                    else IdleChestResult(enabled=self._idle_chest_enabled(ctx))
                 )
-            else:
-                idle_gate = (True, None)
-
-        # 2. 训练营 / 冶炼厂挂机经验气泡（若 island.building 已挂载，则由其独占执行）
-        if self._facility_bubbles_delegated(ctx):
-            bubble_gate: tuple[bool, FacilityBubbleResult | None] = (
-                False,
-                FacilityBubbleResult(
-                    enabled=False, skipped_reason="delegated_to_island_building"
-                ),
-            )
-        elif not self._facility_bubbles_enabled(ctx):
-            bubble_gate = (
-                False,
-                FacilityBubbleResult(enabled=False, skipped_reason="switch_disabled"),
-            )
-        elif ctx.degradation.is_building_degraded("训练营"):
-            bubble_gate = (
-                False,
-                FacilityBubbleResult(
-                    enabled=True,
-                    claimed=False,
-                    skipped_reason="building_degraded",
-                ),
-            )
-        else:
-            next_due = rt.get("trainingBubbleNextDueAt")
-            if next_due is not None and now_ms < int(next_due):
-                bubble_gate = (
-                    False,
-                    FacilityBubbleResult(
-                        enabled=True,
-                        claimed=False,
-                        skipped_reason="cooldown_active",
-                        next_due_at_ms=int(next_due),
-                    ),
+            ),
+            evening_tasks=(
+                evening_tasks
+                if evening_tasks is not None
+                else (
+                    prev_out.evening_tasks
+                    if prev_out is not None
+                    else EveningTasksResult(enabled=self._evening_tasks_enabled(ctx))
                 )
-            else:
-                bubble_gate = (True, None)
-
-        # 3. 每日 20:00 晚间任务
-        if not self._evening_tasks_enabled(ctx):
-            evening_gate: tuple[bool, EveningTasksResult | None] = (
-                False,
-                EveningTasksResult(enabled=False, skipped_reason="switch_disabled"),
-            )
-        elif daily.get("eveningTasksClaimed"):
-            evening_gate = (
-                False,
-                EveningTasksResult(
-                    enabled=True,
-                    claimed=False,
-                    skipped_reason="already_claimed_today",
-                ),
-            )
-        else:
-            shanghai_dt = datetime.fromtimestamp(now_ms / 1000.0, tz=SHANGHAI_TZ)
-            if shanghai_dt.hour < self.evening_hour:
-                evening_gate = (
-                    False,
-                    EveningTasksResult(
-                        enabled=True,
-                        claimed=False,
-                        skipped_reason="before_evening_window",
-                    ),
+            ),
+            redeem_codes=(
+                redeem_codes
+                if redeem_codes is not None
+                else (
+                    prev_out.redeem_codes
+                    if prev_out is not None
+                    else RedeemCodesResult(enabled=self._redeem_codes_enabled(ctx))
                 )
-            else:
-                evening_gate = (True, None)
-
-        # 4. 全局游戏兑换码
-        if not self._redeem_codes_enabled(ctx):
-            redeem_gate: tuple[bool, RedeemCodesResult | None] = (
-                False,
-                RedeemCodesResult(enabled=False, skipped_reason="switch_disabled"),
-            )
-        else:
-            pending = self._list_pending_redeem_codes_sync(ctx)
-            if not pending:
-                redeem_gate = (
-                    False,
-                    RedeemCodesResult(
-                        enabled=True,
-                        attempted_count=0,
-                        skipped_reason="no_pending_codes",
-                    ),
-                )
-            else:
-                redeem_gate = (True, None)
-
-        return idle_gate, bubble_gate, evening_gate, redeem_gate
-
-    def should_run(self, ctx: CycleContext) -> tuple[bool, str]:
-        idle_gate, bubble_gate, evening_gate, redeem_gate = self._evaluate_subtasks(ctx)
-        if idle_gate[0] or bubble_gate[0] or evening_gate[0] or redeem_gate[0]:
-            return True, ""
-
-        idle_res = idle_gate[1] or IdleChestResult(enabled=False, skipped_reason="switch_disabled")
-        bubble_res = bubble_gate[1] or FacilityBubbleResult(
-            enabled=False, skipped_reason="switch_disabled"
-        )
-        evening_res = evening_gate[1] or EveningTasksResult(
-            enabled=False, skipped_reason="switch_disabled"
-        )
-        redeem_res = redeem_gate[1] or RedeemCodesResult(
-            enabled=False, skipped_reason="switch_disabled"
-        )
-
-        ctx.set_module_output(
-            self.descriptor.module_id,
-            WelfareDailyOutput(
-                day_key=ctx.day_key,
-                idle_chest=idle_res,
-                facility_bubbles=bubble_res,
-                evening_tasks=evening_res,
-                redeem_codes=redeem_res,
             ),
         )
+        ctx.set_module_output(self.descriptor.module_id, merged)
+        return merged
 
-        if not (
-            idle_res.enabled
-            or bubble_res.enabled
-            or evening_res.enabled
-            or redeem_res.enabled
-        ):
-            return False, "福利相关配置开关均未开启"
+    def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
+        now_ms = ctx.now_ms()
+        if task_id == "welfare.daily:evening_tasks":
+            if not self._evening_tasks_enabled(ctx):
+                return TaskEligibility.disabled("switch_disabled")
+            if ctx.daily_ledger.get("eveningTasksClaimed"):
+                return TaskEligibility.finished_daily("already_claimed_today")
+            shanghai_dt = datetime.fromtimestamp(now_ms / 1000.0, tz=SHANGHAI_TZ)
+            if shanghai_dt.hour < self.evening_hour:
+                return TaskEligibility.waiting_schedule(
+                    _evening_window_open_ms(now_ms, self.evening_hour),
+                    reason="before_evening_window",
+                    persistent=True,
+                )
+            return TaskEligibility.runnable()
 
-        reasons: list[str] = []
-        if idle_res.enabled and idle_res.skipped_reason == "cooldown_active":
-            reasons.append("挂机宝箱冷却中")
-        if bubble_res.enabled:
-            if bubble_res.skipped_reason == "cooldown_active":
-                reasons.append("双设施气泡冷却中")
-            elif bubble_res.skipped_reason == "building_degraded":
-                reasons.append("双设施建筑已局部降级")
-        if evening_res.enabled:
-            if evening_res.skipped_reason == "already_claimed_today":
-                reasons.append("晚间任务今日已领")
-            elif evening_res.skipped_reason == "before_evening_window":
-                reasons.append(f"晚间任务未到 {self.evening_hour:02d}:00")
-        if redeem_res.enabled and redeem_res.skipped_reason == "no_pending_codes":
-            reasons.append("无待核销兑换码")
+        if task_id == "welfare.daily:idle_chest":
+            if not self._idle_chest_enabled(ctx):
+                return TaskEligibility.disabled("switch_disabled")
+            next_due = ctx.runtime_state.get("idleChestNextDueAt")
+            if next_due is not None and now_ms < int(next_due):
+                return TaskEligibility.waiting_schedule(
+                    int(next_due),
+                    reason="cooldown_active",
+                    persistent=True,
+                )
+            return TaskEligibility.runnable()
 
-        return False, ("；".join(reasons) if reasons else "福利子项均在冷却或已完成")
+        if task_id == "welfare.daily:redeem_codes":
+            if not self._redeem_codes_enabled(ctx):
+                return TaskEligibility.disabled("switch_disabled")
+            pending = self._list_pending_redeem_codes_sync(ctx)
+            if not pending:
+                return TaskEligibility.finished_cycle("no_pending_codes")
+            return TaskEligibility.runnable()
+
+        return TaskEligibility.disabled(f"未知任务: {task_id}")
+
+    async def execute_task(
+        self, task_id: str, ctx: CycleContext
+    ) -> TaskExecutionOutcome:
+        if task_id == "welfare.daily:evening_tasks":
+            res = await self._run_evening_tasks(ctx)
+            self._merge_subtask_output(ctx, evening_tasks=res)
+            if res.skipped_reason == "before_evening_window":
+                wake_ms = _evening_window_open_ms(ctx.now_ms(), self.evening_hour)
+                return TaskExecutionOutcome.waiting_schedule(
+                    wake_ms,
+                    persistent=True,
+                    wait_summary=f"待 {self.evening_hour:02d}:00 触发",
+                    made_progress=False,
+                )
+            total_claimed = (
+                res.daily_tasks_claimed
+                + res.activity_chests_claimed
+                + res.growth_tasks_claimed
+            )
+            if total_claimed == 0:
+                # 玩家已手动领完导致领到 0 项：静默转 finished(daily)，不报错不降级不发噪音事件
+                return TaskExecutionOutcome.completed(
+                    finish_scope=FinishScope.DAILY,
+                    made_progress=False,
+                    event=None,
+                )
+            return TaskExecutionOutcome.completed(
+                finish_scope=FinishScope.DAILY,
+                made_progress=True,
+                event=TaskEventContribution(
+                    module="福利",
+                    title=f"{self.evening_hour:02d}:00 晚间任务领奖完成",
+                    desc=(
+                        f"领取日常 {res.daily_tasks_claimed} 项 · "
+                        f"活跃宝箱 {res.activity_chests_claimed} 项 · "
+                        f"成长任务 {res.growth_tasks_claimed} 项"
+                    ),
+                    status="success",
+                    meta={
+                        "eveningTasksClaimed": True,
+                        "dailyTasksClaimed": res.daily_tasks_claimed,
+                        "activityChestsClaimed": res.activity_chests_claimed,
+                        "growthTasksClaimed": res.growth_tasks_claimed,
+                    },
+                ),
+            )
+
+        if task_id == "welfare.daily:idle_chest":
+            res = await self._run_idle_chest(ctx)
+            self._merge_subtask_output(ctx, idle_chest=res)
+            if res.next_due_at_ms is not None:
+                return TaskExecutionOutcome.waiting_schedule(
+                    int(res.next_due_at_ms),
+                    persistent=True,
+                    wait_summary=f"下次 {_format_shanghai_hhmmss(res.next_due_at_ms)}",
+                    made_progress=bool(res.claimed),
+                    event=(
+                        TaskEventContribution(
+                            module="福利",
+                            title="主界面挂机宝箱已领取",
+                            desc="收取主界面免费挂机宝箱",
+                            status="success",
+                            meta={
+                                "idleChestClaimed": True,
+                                "nextDueAtMs": int(res.next_due_at_ms),
+                            },
+                        )
+                        if res.claimed
+                        else None
+                    ),
+                )
+            return TaskExecutionOutcome.completed(
+                finish_scope=FinishScope.CYCLE, made_progress=False
+            )
+
+        if task_id == "welfare.daily:redeem_codes":
+            res = await self._run_redeem_codes(ctx)
+            self._merge_subtask_output(ctx, redeem_codes=res)
+            redeemed = sum(1 for a in res.attempts if a.status == "redeemed")
+            made_progress = res.attempted_count > 0
+            return TaskExecutionOutcome.completed(
+                finish_scope=FinishScope.CYCLE,
+                made_progress=made_progress,
+                event=(
+                    TaskEventContribution(
+                        module="福利",
+                        title="游戏兑换码核销完成",
+                        desc=f"核销兑换码 {res.attempted_count} 条（成功 {redeemed} 条）",
+                        status="success",
+                        meta={
+                            "redeemAttempted": res.attempted_count,
+                            "redeemSucceeded": redeemed,
+                        },
+                    )
+                    if made_progress
+                    else None
+                ),
+            )
+
+        return TaskExecutionOutcome.completed(
+            finish_scope=FinishScope.CYCLE, made_progress=False
+        )
+
+    async def recover_to_clean_hud(self, task_id: str, ctx: CycleContext) -> None:
+        _ = task_id
+        if ctx.safety is not None:
+            await ctx.safety.resolve_connectivity_and_hud(
+                desired_config=ctx.desired_config,
+                stage="task_recover_welfare_daily",
+            )
 
     # ------------------------------------------------------------------
     # Subtask Execution Implementations
@@ -570,78 +612,6 @@ class WelfareDailyModule(BaseGameplayModule):
             idle_chest_next_due_at=new_next_due,
         )
         return IdleChestResult(enabled=True, claimed=True, next_due_at_ms=new_next_due)
-
-    async def _run_facility_bubbles(self, ctx: CycleContext) -> FacilityBubbleResult:
-        if self._facility_bubbles_delegated(ctx):
-            return FacilityBubbleResult(
-                enabled=False, skipped_reason="delegated_to_island_building"
-            )
-        if not self._facility_bubbles_enabled(ctx):
-            return FacilityBubbleResult(enabled=False, skipped_reason="switch_disabled")
-
-        if ctx.degradation.is_building_degraded("训练营"):
-            return FacilityBubbleResult(
-                enabled=True,
-                claimed=False,
-                skipped_reason="building_degraded",
-            )
-
-        now_ms = ctx.now_ms()
-        next_due = ctx.runtime_state.get("trainingBubbleNextDueAt")
-        if next_due is not None and now_ms < int(next_due):
-            return FacilityBubbleResult(
-                enabled=True,
-                claimed=False,
-                skipped_reason="cooldown_active",
-                next_due_at_ms=int(next_due),
-            )
-
-        frame = self._capture(ctx)
-        bubble_lines = self._ocr(
-            ctx, frame, FACILITY_BUBBLE_ROI, roi_name="training_smelter_bubble"
-        )
-        bubble_text = "".join(line.text for line in bubble_lines)
-        has_bubble = any(kw in bubble_text for kw in ("可领取", "领取", "经验", "强化石"))
-        click_pt = FACILITY_BUBBLE_FALLBACK_PT
-
-        if not has_bubble and ctx.ports is not None:
-            try:
-                match = ctx.ports.vision.match_bubble(
-                    frame.frame_bgr, "building_bubble", roi=FACILITY_BUBBLE_ROI
-                )
-                if match.matched and check_forbidden_click(match.center[0], match.center[1]) is None:
-                    has_bubble = True
-                    click_pt = (float(match.center[0]), float(match.center[1]))
-            except KeyError:
-                has_bubble = False
-
-        claimed = False
-        if has_bubble and check_forbidden_click(click_pt[0], click_pt[1]) is None:
-            self._click(
-                ctx,
-                click_pt[0],
-                click_pt[1],
-                label="stage6:facility_bubbles:claim",
-                safe_radius_px=6.0,
-            )
-            claimed = True
-
-        ts_ms = ctx.now_ms()
-        new_next_due = ts_ms + self._sample_5h_cooldown_ms(ctx)
-        ctx.runtime_state = await ctx.sink.update_runtime_state(
-            ctx.account_id,
-            now_ms=ts_ms,
-            training_bubble_last_claimed_at=ts_ms,
-            training_bubble_next_due_at=new_next_due,
-        )
-        res = FacilityBubbleResult(
-            enabled=True,
-            claimed=claimed,
-            skipped_reason="" if claimed else "no_bubble_detected",
-            next_due_at_ms=new_next_due,
-        )
-        ctx.facility_bubbles = res
-        return res
 
     async def _run_evening_tasks(self, ctx: CycleContext) -> EveningTasksResult:
         if not self._evening_tasks_enabled(ctx):
@@ -746,12 +716,14 @@ class WelfareDailyModule(BaseGameplayModule):
             day_key=ctx.day_key,
             now_ms=ctx.now_ms(),
         )
+        total_claimed = daily_claimed + activity_claimed + growth_claimed
         return EveningTasksResult(
             enabled=True,
-            claimed=True,
+            claimed=total_claimed > 0,
             daily_tasks_claimed=daily_claimed,
             activity_chests_claimed=activity_claimed,
             growth_tasks_claimed=growth_claimed,
+            skipped_reason="" if total_claimed > 0 else "already_claimed_manually",
         )
 
     async def _run_redeem_codes(self, ctx: CycleContext) -> RedeemCodesResult:
@@ -847,53 +819,6 @@ class WelfareDailyModule(BaseGameplayModule):
             attempts=tuple(attempts),
         )
 
-    async def run(self, ctx: CycleContext) -> StageModuleOutcome | None:
-        idle_chest = await self._run_idle_chest(ctx)
-        facility_bubbles = await self._run_facility_bubbles(ctx)
-        evening_tasks = await self._run_evening_tasks(ctx)
-        redeem_codes = await self._run_redeem_codes(ctx)
-
-        output = WelfareDailyOutput(
-            day_key=ctx.day_key,
-            idle_chest=idle_chest,
-            facility_bubbles=facility_bubbles,
-            evening_tasks=evening_tasks,
-            redeem_codes=redeem_codes,
-        )
-        ctx.set_module_output(self.descriptor.module_id, output)
-
-        parts: list[str] = []
-        if idle_chest.claimed:
-            parts.append("收取挂机宝箱")
-        if facility_bubbles.claimed:
-            parts.append("收取训练营/冶炼厂气泡")
-        if evening_tasks.claimed:
-            parts.append("领取 20:00 日常与成长任务")
-        if redeem_codes.attempted_count > 0:
-            redeemed = sum(1 for a in redeem_codes.attempts if a.status == "redeemed")
-            parts.append(
-                f"核销兑换码 {redeem_codes.attempted_count} 条（成功 {redeemed} 条）"
-            )
-
-        if not parts:
-            return None
-
-        return StageModuleOutcome(
-            event=StageEventContribution(
-                module="福利",
-                title="福利与低频日常收尾完成",
-                desc=" · ".join(parts),
-                status="success",
-                priority=10,
-                meta={
-                    "idleChestClaimed": idle_chest.claimed,
-                    "facilityBubblesClaimed": facility_bubbles.claimed,
-                    "eveningTasksClaimed": evening_tasks.claimed,
-                    "redeemAttempted": redeem_codes.attempted_count,
-                },
-            )
-        )
-
     # ------------------------------------------------------------------
     # Self-Contained Card Projection（「福利」）
     # ------------------------------------------------------------------
@@ -905,7 +830,6 @@ class WelfareDailyModule(BaseGameplayModule):
             raw_output if isinstance(raw_output, WelfareDailyOutput) else None
         )
         idle_chest = output.idle_chest if output else None
-        facility_bubbles = output.facility_bubbles if output else None
         evening = output.evening_tasks if output else None
         redeem = output.redeem_codes if output else None
 
@@ -916,6 +840,7 @@ class WelfareDailyModule(BaseGameplayModule):
         evening_claimed = bool(
             (evening and evening.claimed) or daily.get("eveningTasksClaimed")
         )
+        evening_time_str = f"{self.evening_hour:02d}:00"
 
         if idle_chest is not None:
             idle_label = (
@@ -932,27 +857,9 @@ class WelfareDailyModule(BaseGameplayModule):
         else:
             idle_label = "待巡检"
 
-        if facility_bubbles is not None:
-            bubble_label = (
-                "本轮已收取"
-                if facility_bubbles.claimed
-                else (
-                    f"下次 {_format_shanghai_hhmmss(facility_bubbles.next_due_at_ms)}"
-                    if facility_bubbles.next_due_at_ms
-                    else (facility_bubbles.skipped_reason or "待巡检")
-                )
-            )
-        elif rt.get("trainingBubbleNextDueAt"):
-            bubble_label = f"下次 {_format_shanghai_hhmmss(int(rt['trainingBubbleNextDueAt']))}"
-        else:
-            bubble_label = "待巡检"
-
-        delegated_bubbles = self._facility_bubbles_delegated(ctx)
         claimed_items: list[dict[str, Any]] = []
         if idle_chest and idle_chest.claimed:
             claimed_items.append({"name": "挂机宝箱", "count": 1})
-        if (not delegated_bubbles) and facility_bubbles and facility_bubbles.claimed:
-            claimed_items.append({"name": "训练营/冶炼厂气泡", "count": 1})
         if evening and evening.claimed:
             if evening.daily_tasks_claimed > 0:
                 claimed_items.append({"name": "日常任务", "count": evening.daily_tasks_claimed})
@@ -1014,40 +921,37 @@ class WelfareDailyModule(BaseGameplayModule):
         observed = output is not None
         kv_list = [
             {"label": "挂机宝箱状态", "value": idle_label},
+            {
+                "label": f"{evening_time_str} 晚间任务领奖",
+                "value": "今日已领" if evening_claimed else f"待 {evening_time_str} 触发",
+            },
+            {"label": "待核销兑换码", "value": f"{len(pending_redeem_codes)} 条"},
         ]
-        if not delegated_bubbles:
-            kv_list.append({"label": "双设施经验气泡", "value": bubble_label})
-        kv_list.extend(
-            [
-                {
-                    "label": "20:00 晚间任务领奖",
-                    "value": "今日已领" if evening_claimed else "待 20:00 触发",
-                },
-                {"label": "待核销兑换码", "value": f"{len(pending_redeem_codes)} 条"},
-            ]
-        )
 
         header_stats: list[dict[str, Any]] = [
             {"label": "挂机宝箱", "value": idle_label},
+            {
+                "label": "晚间任务",
+                "value": "今日已领" if evening_claimed else f"待 {evening_time_str}",
+                "color": "green" if evening_claimed else "blue",
+            },
+            {"label": "待兑口令", "value": len(pending_redeem_codes), "color": "blue"},
         ]
-        if not delegated_bubbles:
-            header_stats.append({"label": "经验气泡", "value": bubble_label})
-        header_stats.extend(
-            [
-                {
-                    "label": "晚间任务",
-                    "value": "今日已领" if evening_claimed else "待 20:00",
-                    "color": "green" if evening_claimed else "blue",
-                },
-                {"label": "待兑口令", "value": len(pending_redeem_codes), "color": "blue"},
-            ]
-        )
 
-        desc_parts = [f"挂机宝箱：{idle_label}"]
-        if not delegated_bubbles:
-            desc_parts.append(f"双设施气泡：{bubble_label}")
-        desc_parts.append(f"晚间任务：{'已领' if evening_claimed else '待 20:00'}")
-        desc_parts.append(f"待兑口令：{len(pending_redeem_codes)} 条")
+        desc_parts = [
+            f"挂机宝箱：{idle_label}",
+            f"晚间任务：{'已领' if evening_claimed else f'待 {evening_time_str}'}",
+            f"待兑口令：{len(pending_redeem_codes)} 条",
+        ]
+
+        degraded_tasks = ctx.degradation.list_degraded_tasks(
+            module_id=self.descriptor.module_id
+        )
+        latest_status = (
+            "warning"
+            if degraded_tasks
+            else ("success" if total_claimed_count > 0 else "info")
+        )
 
         return CardContribution(
             card_name="福利",
@@ -1056,7 +960,7 @@ class WelfareDailyModule(BaseGameplayModule):
             timeline=True,
             latest={
                 "ts": now_ms,
-                "status": "success" if total_claimed_count > 0 else "info",
+                "status": latest_status,
                 "title": (
                     f"福利与兑换码巡检完成（本轮入账 {total_claimed_count} 项）"
                     if observed
@@ -1088,8 +992,6 @@ __all__ = [
     "CONGRATS_DISMISS_PT",
     "DAILY_TASK_TAB_PT",
     "EVENING_TASKS_HOUR_SHANGHAI",
-    "FACILITY_BUBBLE_FALLBACK_PT",
-    "FACILITY_BUBBLE_ROI",
     "FIVE_HOUR_BASE_MS",
     "FIVE_HOUR_JITTER_RATIO",
     "GROWTH_TASK_TAB_PT",

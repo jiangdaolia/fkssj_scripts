@@ -5,6 +5,7 @@ import {
   formatCountdownOrFrozen,
   normalizeCardAlert,
 } from '../../engine/logDrawerDomain'
+import type { DegradedCardTaskRef } from '../../engine/schedulerOverviewDomain'
 import type {
   ChatChannel,
   EvtHistoryItem,
@@ -27,14 +28,19 @@ const props = withDefaults(
     accountId?: number | null
     moduleEvents: EvtHistoryItem[]
     moduleEventCount: number
+    degradedTasks?: DegradedCardTaskRef[]
+    busyTaskTargetId?: string | null
   }>(),
   {
     startupGraceWaiting: false,
+    degradedTasks: () => [],
+    busyTaskTargetId: null,
   }
 )
 
 const emit = defineEmits<{
   (e: 'filter-module', moduleName: string): void
+  (e: 'clear-degraded', payload: { taskId: string; displayName: string }): void
 }>()
 
 const activeChatChannel = ref<ChatChannel>('world')
@@ -185,14 +191,28 @@ function countByChannel(ch: ChatChannel): number {
 
     <template v-else>
       <!-- 局部降级 / 运行提示横幅 (layout.alert) -->
-      <a-alert
-        v-if="cardAlert"
-        :type="cardAlert.type"
-        :message="cardAlert.message"
-        show-icon
-        banner
-        style="margin-bottom: 8px; border-radius: 7px"
-      />
+      <div v-if="cardAlert" class="ec-alert-wrap">
+        <a-alert
+          :type="cardAlert.type"
+          :message="cardAlert.message"
+          show-icon
+          banner
+          style="border-radius: 7px"
+        />
+        <div v-if="(props.degradedTasks || []).length > 0" class="ec-alert-actions">
+          <button
+            v-for="dt in props.degradedTasks"
+            :key="dt.taskId"
+            type="button"
+            class="ec-clear-deg-btn"
+            :disabled="props.busyTaskTargetId === dt.taskId"
+            title="仅解除当前会话内该子任务的局部降级，不改动期望配置"
+            @click="emit('clear-degraded', { taskId: dt.taskId, displayName: dt.displayName })"
+          >
+            解除降级 · {{ dt.displayName }}
+          </button>
+        </div>
+      </div>
 
       <!-- 最新状态摘要行 -->
       <div v-if="props.card.latest" class="ec-latest-bar">
@@ -731,6 +751,39 @@ function countByChannel(ch: ChatChannel): number {
   flex-wrap: wrap;
   gap: 8px;
   font-size: 12.5px;
+}
+
+.ec-alert-wrap {
+  margin-top: 8px;
+  margin-bottom: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ec-alert-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ec-clear-deg-btn {
+  border: 1px solid #f3b5b5;
+  background: #fff1f1;
+  color: #b91c1c;
+  border-radius: 6px;
+  padding: 2px 9px;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.ec-clear-deg-btn:hover:not(:disabled) {
+  background: #fee2e2;
+}
+
+.ec-clear-deg-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .ec-time {

@@ -546,6 +546,13 @@ class RealEngineRepository:
             normalized[str(plot_index)] = item
         return normalized
 
+    @staticmethod
+    def _normalize_paused_tasks(raw: Iterable[Any] | None) -> list[str]:
+        if raw is None or isinstance(raw, (str, bytes)):
+            return []
+        cleaned = {str(item or "").strip() for item in raw if str(item or "").strip()}
+        return sorted(cleaned)
+
     @classmethod
     def _serialize_runtime_state_row(
         cls,
@@ -568,6 +575,7 @@ class RealEngineRepository:
                 "nextWakeAt": None,
                 "farmPlots": {},
                 "cooldowns": {},
+                "pausedTasks": [],
                 "updatedAt": None,
             }
         try:
@@ -584,6 +592,14 @@ class RealEngineRepository:
             )
         except Exception:
             cooldowns = {}
+        try:
+            raw_paused_json = row["paused_tasks_json"] if "paused_tasks_json" in row.keys() else "[]"
+            raw_paused = json.loads(raw_paused_json or "[]")
+            paused_tasks = (
+                cls._normalize_paused_tasks(raw_paused) if isinstance(raw_paused, list) else []
+            )
+        except Exception:
+            paused_tasks = []
         return {
             "accountId": int(row["account_id"]),
             "exists": True,
@@ -629,6 +645,7 @@ class RealEngineRepository:
             ),
             "farmPlots": farm_plots,
             "cooldowns": cooldowns,
+            "pausedTasks": paused_tasks,
             "updatedAt": int(row["updated_at"]),
         }
 
@@ -641,7 +658,7 @@ class RealEngineRepository:
                        training_bubble_last_claimed_at, training_bubble_next_due_at,
                        floater_last_scanned_at, floater_next_due_at, last_cooldown_tier,
                        next_wake_min_at, next_wake_max_at, next_wake_at,
-                       farm_plots_json, cooldowns_json, updated_at
+                       farm_plots_json, cooldowns_json, paused_tasks_json, updated_at
                 FROM real_engine_runtime_state
                 WHERE account_id = ?;
                 """,
@@ -668,6 +685,7 @@ class RealEngineRepository:
         farm_plots_upsert: Mapping[int | str, Mapping[str, Any]] | None = None,
         farm_plots_remove: Iterable[int | str] | None = None,
         cooldowns_patch: Mapping[str, int | None] | None = None,
+        paused_tasks: Iterable[str] | None = None,
     ) -> dict[str, Any]:
         ts_ms = int(now_ms) if now_ms is not None else self._session.now_ms()
         aid = int(account_id)
@@ -684,7 +702,7 @@ class RealEngineRepository:
                        training_bubble_last_claimed_at, training_bubble_next_due_at,
                        floater_last_scanned_at, floater_next_due_at, last_cooldown_tier,
                        next_wake_min_at, next_wake_max_at, next_wake_at,
-                       farm_plots_json, cooldowns_json, updated_at
+                       farm_plots_json, cooldowns_json, paused_tasks_json, updated_at
                 FROM real_engine_runtime_state
                 WHERE account_id = ?;
                 """,
@@ -732,6 +750,12 @@ class RealEngineRepository:
                     else:
                         next_cooldowns[clean_cd] = int(cd_val)
 
+            next_paused_tasks = (
+                self._normalize_paused_tasks(paused_tasks)
+                if paused_tasks is not None
+                else list(cur["pausedTasks"])
+            )
+
             conn.execute(
                 """
                 INSERT INTO real_engine_runtime_state (
@@ -739,8 +763,8 @@ class RealEngineRepository:
                     training_bubble_last_claimed_at, training_bubble_next_due_at,
                     floater_last_scanned_at, floater_next_due_at, last_cooldown_tier,
                     next_wake_min_at, next_wake_max_at, next_wake_at,
-                    farm_plots_json, cooldowns_json, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    farm_plots_json, cooldowns_json, paused_tasks_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(account_id) DO UPDATE SET
                     idle_chest_last_claimed_at = excluded.idle_chest_last_claimed_at,
                     idle_chest_next_due_at = excluded.idle_chest_next_due_at,
@@ -754,6 +778,7 @@ class RealEngineRepository:
                     next_wake_at = excluded.next_wake_at,
                     farm_plots_json = excluded.farm_plots_json,
                     cooldowns_json = excluded.cooldowns_json,
+                    paused_tasks_json = excluded.paused_tasks_json,
                     updated_at = excluded.updated_at;
                 """,
                 (
@@ -770,6 +795,7 @@ class RealEngineRepository:
                     next_wake,
                     json.dumps(next_plots, ensure_ascii=False),
                     json.dumps(next_cooldowns, ensure_ascii=False),
+                    json.dumps(next_paused_tasks, ensure_ascii=False),
                     ts_ms,
                 ),
             )
@@ -779,13 +805,30 @@ class RealEngineRepository:
                        training_bubble_last_claimed_at, training_bubble_next_due_at,
                        floater_last_scanned_at, floater_next_due_at, last_cooldown_tier,
                        next_wake_min_at, next_wake_max_at, next_wake_at,
-                       farm_plots_json, cooldowns_json, updated_at
+                       farm_plots_json, cooldowns_json, paused_tasks_json, updated_at
                 FROM real_engine_runtime_state
                 WHERE account_id = ?;
                 """,
                 (aid,),
             ).fetchone()
         return self._serialize_runtime_state_row(aid, saved_row)
+
+    def get_paused_tasks(self, account_id: int) -> list[str]:
+        return list(self.get_real_engine_runtime_state(account_id)["pausedTasks"])
+
+    def set_paused_tasks(
+        self,
+        account_id: int,
+        paused_tasks: Iterable[str],
+        *,
+        now_ms: int | None = None,
+    ) -> list[str]:
+        saved = self.update_real_engine_runtime_state(
+            account_id,
+            now_ms=now_ms,
+            paused_tasks=paused_tasks,
+        )
+        return list(saved["pausedTasks"])
 
     def get_module_cooldowns(self, account_id: int, module_id: str) -> dict[str, int]:
         clean_mod = self._normalize_module_id(module_id)
@@ -825,7 +868,7 @@ class RealEngineRepository:
                        training_bubble_last_claimed_at, training_bubble_next_due_at,
                        floater_last_scanned_at, floater_next_due_at, last_cooldown_tier,
                        next_wake_min_at, next_wake_max_at, next_wake_at,
-                       farm_plots_json, cooldowns_json, updated_at
+                       farm_plots_json, cooldowns_json, paused_tasks_json, updated_at
                 FROM real_engine_runtime_state
                 WHERE account_id = ?;
                 """,
@@ -853,8 +896,8 @@ class RealEngineRepository:
                     training_bubble_last_claimed_at, training_bubble_next_due_at,
                     floater_last_scanned_at, floater_next_due_at, last_cooldown_tier,
                     next_wake_min_at, next_wake_max_at, next_wake_at,
-                    farm_plots_json, cooldowns_json, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    farm_plots_json, cooldowns_json, paused_tasks_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(account_id) DO UPDATE SET
                     cooldowns_json = excluded.cooldowns_json,
                     updated_at = excluded.updated_at;
@@ -873,6 +916,7 @@ class RealEngineRepository:
                     cur["nextWakeAt"],
                     json.dumps(cur["farmPlots"], ensure_ascii=False),
                     json.dumps(next_cooldowns, ensure_ascii=False),
+                    json.dumps(cur["pausedTasks"], ensure_ascii=False),
                     ts_ms,
                 ),
             )
@@ -882,7 +926,7 @@ class RealEngineRepository:
                        training_bubble_last_claimed_at, training_bubble_next_due_at,
                        floater_last_scanned_at, floater_next_due_at, last_cooldown_tier,
                        next_wake_min_at, next_wake_max_at, next_wake_at,
-                       farm_plots_json, cooldowns_json, updated_at
+                       farm_plots_json, cooldowns_json, paused_tasks_json, updated_at
                 FROM real_engine_runtime_state
                 WHERE account_id = ?;
                 """,

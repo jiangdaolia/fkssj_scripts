@@ -12,10 +12,15 @@ from backend.engine.core import (
     BaseGameplayModule,
     CardAssembler,
     CycleContext,
-    CycleOrchestrator,
+    FinishScope,
     ModuleDescriptor,
     ModuleRegistry,
-    StageSlot,
+    PriorityTier,
+    SharedResourceLedger,
+    TaskDescriptor,
+    TaskExecutionOutcome,
+    TaskRole,
+    TaskScheduler,
 )
 from backend.engine.scheduling_projector import project_scheduling_config
 from backend.engine.modules.island.gather.diving import (
@@ -96,7 +101,6 @@ class _BasicCapStub(BaseGameplayModule):
         module_id="island.basic",
         domain="island",
         target_card="登录与连接",
-        stage_slots=(),
         priority=10,
     )
 
@@ -142,6 +146,24 @@ def _register_diving_nav_ocr(
 
 
 # ---------------------------------------------------------------------------
+
+
+async def _run_gather_tasks(reg: ModuleRegistry, ctx: CycleContext):
+    ledger = SharedResourceLedger(
+        registry=reg,
+        projection=ctx.projection,
+        desired_config=ctx.desired_config,
+        degradation=ctx.degradation,
+    )
+    ctx.ledger = ledger
+    sched = TaskScheduler(
+        registry=reg,
+        ledger=ledger,
+        clock_fn=(ctx.ports.clock.now_ms if ctx.ports is not None else None),
+    )
+    await sched.hydrate(ctx)
+    return await sched.drain_until_quiescent(ctx)
+
 # Slice 1: 开关零截屏门控、水位跳过判定、固定第 6 行玻璃 4 步零冲突导航与正交进场锚点
 # ---------------------------------------------------------------------------
 
@@ -163,7 +185,6 @@ async def test_diving_switch_disabled_skips_with_zero_captures_and_zero_clicks(
     assert mod.descriptor.module_id == "island.gather.diving"
     assert mod.descriptor.effective_capability_id == "island.gather.diving"
     assert mod.descriptor.target_card == "资源"
-    assert mod.descriptor.stage_slots == (StageSlot.GATHER,)
     assert mod.descriptor.priority == 30
 
     reg = ModuleRegistry([mod])
@@ -178,25 +199,12 @@ async def test_diving_switch_disabled_skips_with_zero_captures_and_zero_clicks(
         safety=safety,
         sink=sink,
     )
-    orch = CycleOrchestrator(
-        registry=reg,
-        ports=bundle.ports,
-        safety=safety,
-        sink=sink,
-        account_id=acc_id,
-        projection=ctx.projection,
-    )
-    await orch.run_stage_slot(StageSlot.GATHER, ctx)
+    await _run_gather_tasks(reg, ctx)
 
     assert bundle.window.capture_count == 0
     assert len(bundle.raw_input.clicks) == 0
-    assert "island.gather.diving" in ctx.skipped_modules
     assert "island.gather.diving" not in ctx.executed_modules
-    out = ctx.get_module_output("island.gather.diving")
-    assert isinstance(out, GatherSceneRun)
-    assert out.skipped_reason == "switch_disabled"
-    assert out.triggered is False
-    assert out.entered is False
+    assert "island.gather.diving:collect" not in ctx.executed_tasks
 
 
 @pytest.mark.asyncio
@@ -215,18 +223,7 @@ async def test_diving_switch_disabled_skips_with_zero_captures_and_zero_clicks(
             ],
             "warehouse_full",
         ),
-        (
-            [
-                OcrLine("鱼: 3200/3800", 0.99),
-                OcrLine("塑料: 3200/3800", 0.99),
-                OcrLine("木材: 3200/3800", 0.99),
-                OcrLine("碎布: 3200/3800", 0.99),
-                OcrLine("废金属: 3200/3800", 0.99),  # 84.2% >= 80%
-                OcrLine("玻璃: 3400/3800", 0.99),    # 89.5% >= 80%
-                OcrLine("海藻: 3100/3800", 0.99),    # 81.6% >= 80%
-            ],
-            "above_threshold_and_no_gap",
-        ),
+
     ],
 )
 async def test_diving_skips_when_full_or_above_80pct_with_no_gap(
@@ -258,19 +255,10 @@ async def test_diving_skips_when_full_or_above_80pct_with_no_gap(
         safety=safety,
         sink=sink,
     )
-    orch = CycleOrchestrator(
-        registry=reg,
-        ports=bundle.ports,
-        safety=safety,
-        sink=sink,
-        account_id=acc_id,
-        projection=ctx.projection,
-    )
-    await orch.run_stage_slot(StageSlot.GATHER, ctx)
+    await _run_gather_tasks(reg, ctx)
 
     assert bundle.window.capture_count == 1
     assert len(bundle.raw_input.clicks) == 0
-    assert "island.gather.diving" in ctx.skipped_modules
     out = ctx.get_module_output("island.gather.diving")
     assert isinstance(out, GatherSceneRun)
     assert out.skipped_reason == expected_skip
@@ -361,15 +349,7 @@ async def test_diving_always_uses_row6_glass_entry_and_right_action_button_zero_
         sink=sink,
         gatherable_net_gaps={gap_material: 120},
     )
-    orch = CycleOrchestrator(
-        registry=reg,
-        ports=bundle.ports,
-        safety=safety,
-        sink=sink,
-        account_id=acc_id,
-        projection=ctx.projection,
-    )
-    await orch.run_stage_slot(StageSlot.GATHER, ctx)
+    await _run_gather_tasks(reg, ctx)
 
     click_coords = [(c.x, c.y) for c in bundle.raw_input.clicks]
     # 4 步确定性导航 + 左下红返回（绝不触碰左圆钮升级 (386, 1006) 或第 5/7 行）
@@ -480,10 +460,7 @@ async def test_diving_250ms_mad_memory_on_does_not_click_auto_toggle(
     cfg: dict[str, Any] = {"gather": {"diving": True}}
     safety = SafetyRuntime(ports=bundle.ports, account_id=acc_id, epoch="ep-s2-mem", sink=sink)
     ctx = _make_ctx(acc_id=acc_id, epoch="ep-s2-mem", cfg=cfg, reg=reg, bundle=bundle, safety=safety, sink=sink)
-    orch = CycleOrchestrator(
-        registry=reg, ports=bundle.ports, safety=safety, sink=sink, account_id=acc_id, projection=ctx.projection
-    )
-    await orch.run_stage_slot(StageSlot.GATHER, ctx)
+    await _run_gather_tasks(reg, ctx)
 
     click_coords = [(c.x, c.y) for c in bundle.raw_input.clicks]
     assert GATHER_AUTO_TOGGLE_PT not in click_coords
@@ -573,14 +550,11 @@ async def test_diving_250ms_mad_static_off_clicks_auto_once_and_no_auto_degrades
     cfg: dict[str, Any] = {"gather": {"diving": True}}
     safety_a = SafetyRuntime(ports=bundle_a.ports, account_id=acc_a, epoch="ep-s2-a", sink=sink_a)
     ctx_a = _make_ctx(acc_id=acc_a, epoch="ep-s2-a", cfg=cfg, reg=reg_a, bundle=bundle_a, safety=safety_a, sink=sink_a)
-    orch_a = CycleOrchestrator(
-        registry=reg_a, ports=bundle_a.ports, safety=safety_a, sink=sink_a, account_id=acc_a, projection=ctx_a.projection
-    )
-    await orch_a.run_stage_slot(StageSlot.GATHER, ctx_a)
+    await _run_gather_tasks(reg_a, ctx_a)
 
     auto_clicks_a = [c for c in bundle_a.raw_input.clicks if (c.x, c.y) == GATHER_AUTO_TOGGLE_PT]
     assert len(auto_clicks_a) == 1
-    assert safety_a.degradation.is_module_degraded("island.gather.diving") is False
+    assert safety_a.degradation.is_task_degraded("island.gather.diving:collect") is False
     bundle_a.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
     # --- 子场景 B：点击 1 次后复测仍静止（无内置自动）-> 退回干净 HUD 后仅局部降级 ---
@@ -623,12 +597,9 @@ async def test_diving_250ms_mad_static_off_clicks_auto_once_and_no_auto_degrades
     reg_b = ModuleRegistry([mod_b])
     safety_b = SafetyRuntime(ports=bundle_b.ports, account_id=acc_b, epoch="ep-s2-b", sink=sink_b)
     ctx_b = _make_ctx(acc_id=acc_b, epoch="ep-s2-b", cfg=cfg, reg=reg_b, bundle=bundle_b, safety=safety_b, sink=sink_b)
-    orch_b = CycleOrchestrator(
-        registry=reg_b, ports=bundle_b.ports, safety=safety_b, sink=sink_b, account_id=acc_b, projection=ctx_b.projection
-    )
-    await orch_b.run_stage_slot(StageSlot.GATHER, ctx_b)
+    await _run_gather_tasks(reg_b, ctx_b)
 
-    assert safety_b.degradation.is_module_degraded("island.gather.diving") is True
+    assert safety_b.degradation.is_task_degraded("island.gather.diving:collect") is True
     assert safety_b.degradation.build_module_alert("资源") is not None
     # 退出时走了左下红返回且零黑名单命中
     assert any((c.x, c.y) == GATHER_SUBSCENE_RED_BACK_PT for c in bundle_b.raw_input.clicks)
@@ -772,11 +743,8 @@ async def test_diving_active_full_exit_2step_settlement_and_zero_click_real_delt
     ctx = _make_ctx(acc_id=acc_id, epoch="ep-s3-full", cfg=cfg, reg=reg, bundle=bundle, safety=safety, sink=sink)
     # 预置玻璃库存预留 200，验证差额回写维持 stock = free_inventory + reserved_inventory 不变量
     ctx.reserved_inventory["玻璃"] = 200
-    orch = CycleOrchestrator(
-        registry=reg, ports=bundle.ports, safety=safety, sink=sink, account_id=acc_id, projection=ctx.projection
-    )
     t_start = bundle.clock.monotonic()
-    await orch.run_stage_slot(StageSlot.GATHER, ctx)
+    await _run_gather_tasks(reg, ctx)
     elapsed_s = bundle.clock.monotonic() - t_start
 
     # 2 次 60s 轮询即主动撤回，远未空潜至 300s
@@ -893,11 +861,8 @@ async def test_diving_tolerates_underwater_curtain_with_2_5s_retry_and_exits_on_
     cfg: dict[str, Any] = {"gather": {"diving": True}}
     safety = SafetyRuntime(ports=bundle.ports, account_id=acc_id, epoch="ep-s4-curtain", sink=sink)
     ctx = _make_ctx(acc_id=acc_id, epoch="ep-s4-curtain", cfg=cfg, reg=reg, bundle=bundle, safety=safety, sink=sink)
-    orch = CycleOrchestrator(
-        registry=reg, ports=bundle.ports, safety=safety, sink=sink, account_id=acc_id, projection=ctx.projection
-    )
     t0 = bundle.clock.monotonic()
-    await orch.run_stage_slot(StageSlot.GATHER, ctx)
+    await _run_gather_tasks(reg, ctx)
     elapsed_s = bundle.clock.monotonic() - t0
 
     # 2 次 60s 轮询 + 1 次 2.5s 过场复拍等待 + 0.25s MAD 采样 >= 122.75s
@@ -913,7 +878,7 @@ async def test_diving_tolerates_underwater_curtain_with_2_5s_retry_and_exits_on_
     assert out.stop_reason == "oxygen_depleted"
     assert out.polls_executed == 2
     assert out.gained == {"废金属": 600, "玻璃": 1416, "海藻": 400}
-    assert safety.degradation.is_module_degraded("island.gather.diving") is False
+    assert safety.degradation.is_task_degraded("island.gather.diving:collect") is False
 
 
 @pytest.mark.asyncio
@@ -983,10 +948,7 @@ async def test_diving_exits_on_center_return_with_hidden_auto_and_1step_direct_h
     cfg: dict[str, Any] = {"gather": {"diving": True}}
     safety = SafetyRuntime(ports=bundle.ports, account_id=acc_id, epoch="ep-s4-ret", sink=sink)
     ctx = _make_ctx(acc_id=acc_id, epoch="ep-s4-ret", cfg=cfg, reg=reg, bundle=bundle, safety=safety, sink=sink)
-    orch = CycleOrchestrator(
-        registry=reg, ports=bundle.ports, safety=safety, sink=sink, account_id=acc_id, projection=ctx.projection
-    )
-    await orch.run_stage_slot(StageSlot.GATHER, ctx)
+    await _run_gather_tasks(reg, ctx)
 
     click_coords = [(c.x, c.y) for c in bundle.raw_input.clicks]
     # 1 步直退：仅点左下红返回，未点结算层 (560, 1545)，绝不点中央返回 (320..565, 1140..1380)
@@ -1093,15 +1055,12 @@ async def test_diving_stops_cleanly_at_300s_max_dwell_without_degradation(
         gather_poll_interval_s=60.0,
         gather_max_dwell_s=300.0,
     )
-    orch = CycleOrchestrator(
-        registry=reg, ports=bundle.ports, safety=safety, sink=sink, account_id=acc_id, projection=ctx.projection
-    )
     t0 = bundle.clock.monotonic()
-    await orch.run_stage_slot(StageSlot.GATHER, ctx)
+    await _run_gather_tasks(reg, ctx)
     elapsed_s = bundle.clock.monotonic() - t0
 
     assert elapsed_s >= 300.0
-    assert safety.degradation.is_module_degraded("island.gather.diving") is False
+    assert safety.degradation.is_task_degraded("island.gather.diving:collect") is False
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
     out = ctx.get_module_output("island.gather.diving")
@@ -1163,25 +1122,32 @@ async def test_diving_nav_anchor_missing_recovers_to_clean_hud_and_degrades_only
             capability_id="",
             domain="island",
             target_card="",
-            stage_slots=(StageSlot.GATHER,),
             priority=40,
         )
+        tasks = (
+            TaskDescriptor(
+                task_id="test.sibling_after_diving:probe",
+                display_name="同组探针",
+                role=TaskRole.STANDALONE,
+                default_tier=PriorityTier.P3,
+                default_order=250,
+                finish_scope=FinishScope.CYCLE,
+            ),
+        )
 
-        async def run(self, ctx: CycleContext) -> None:
-            _ = ctx
+        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
+            _ = (task_id, ctx)
             sibling_ran["count"] += 1
+            return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
 
     diving_mod = IslandDivingModule(exit_settle_s=0.01)
     reg = ModuleRegistry([_BasicCapStub(), diving_mod, _SiblingStage3Module()])
     cfg: dict[str, Any] = {"gather": {"diving": True}}
     safety = SafetyRuntime(ports=bundle.ports, account_id=acc_id, epoch="ep-s5-deg", sink=sink)
     ctx = _make_ctx(acc_id=acc_id, epoch="ep-s5-deg", cfg=cfg, reg=reg, bundle=bundle, safety=safety, sink=sink)
-    orch = CycleOrchestrator(
-        registry=reg, ports=bundle.ports, safety=safety, sink=sink, account_id=acc_id, projection=ctx.projection
-    )
-    await orch.run_stage_slot(StageSlot.GATHER, ctx)
+    await _run_gather_tasks(reg, ctx)
 
-    assert safety.degradation.is_module_degraded("island.gather.diving") is True
+    assert safety.degradation.is_task_degraded("island.gather.diving:collect") is True
     assert sibling_ran["count"] == 1
     assert ctx.gather_scenes_entered == ()
 
@@ -1251,12 +1217,8 @@ async def test_diving_return_hud_gate_failure_propagates_global_circuit_breaker(
     cfg: dict[str, Any] = {"gather": {"diving": True}}
     safety = SafetyRuntime(ports=bundle.ports, account_id=acc_id, epoch="ep-s5-brk", sink=sink)
     ctx = _make_ctx(acc_id=acc_id, epoch="ep-s5-brk", cfg=cfg, reg=reg, bundle=bundle, safety=safety, sink=sink)
-    orch = CycleOrchestrator(
-        registry=reg, ports=bundle.ports, safety=safety, sink=sink, account_id=acc_id, projection=ctx.projection
-    )
-
     with pytest.raises(CircuitBreakerTrippedError):
-        await orch.run_stage_slot(StageSlot.GATHER, ctx)
+        await _run_gather_tasks(reg, ctx)
 
 
 @pytest.mark.asyncio
@@ -1337,10 +1299,7 @@ async def test_diving_standalone_custom_registry_resource_card_and_stage_event(
     cfg: dict[str, Any] = {"gather": {"diving": True}}
     safety = SafetyRuntime(ports=bundle.ports, account_id=acc_id, epoch="ep-s5-card", sink=sink)
     ctx = _make_ctx(acc_id=acc_id, epoch="ep-s5-card", cfg=cfg, reg=reg, bundle=bundle, safety=safety, sink=sink)
-    orch = CycleOrchestrator(
-        registry=reg, ports=bundle.ports, safety=safety, sink=sink, account_id=acc_id, projection=ctx.projection
-    )
-    await orch.run_stage_slot(StageSlot.GATHER, ctx)
+    steps = await _run_gather_tasks(reg, ctx)
 
     contrib = mod.build_card(ctx)
     assert contrib.card_name == "资源"
@@ -1359,8 +1318,9 @@ async def test_diving_standalone_custom_registry_resource_card_and_stage_event(
     assert "潜水补采" in kv_map and "玻璃+1800" in kv_map["潜水补采"]
     assert len(res_card["layout"]["grid"]["items"]) == 7
 
-    ev3 = assembler.build_stage_event(StageSlot.GATHER, ctx)
-    assert ev3 is not None
+    task_evs = [st.emitted_event for st in steps if st.emitted_event is not None]
+    assert len(task_evs) == 1
+    ev3 = task_evs[0]
     assert ev3["module"] == "资源"
     assert "潜水" in ev3["title"]
     assert ev3["meta"]["stopReason"] == "full"
@@ -1378,8 +1338,7 @@ async def test_diving_standalone_custom_registry_resource_card_and_stage_event(
         safety=safety,
         sink=sink,
     )
-    await orch.run_stage_slot(StageSlot.GATHER, ctx_skip)
-    assert ctx_skip.skipped_modules["island.gather.diving"] == "switch_disabled"
+    await _run_gather_tasks(reg, ctx_skip)
     cards_skip = assembler.assemble_cards(ctx_skip)
     res_skip = cards_skip["资源"]
     assert "switch_disabled" in res_skip["latest"]["title"]

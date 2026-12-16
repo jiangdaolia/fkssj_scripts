@@ -108,6 +108,8 @@ export function reconcileRolesWithPlayerRecords(
       yieldSource: rec.runtime?.yieldSource ?? null,
       yieldForegroundApp: rec.runtime?.yieldForegroundApp ?? null,
       roleCard: rec.record?.roleCard ? { ...role.roleCard, ...rec.record.roleCard } : role.roleCard,
+      schedulerSummary:
+        rec.runtime?.schedulerSummary ?? role.schedulerSummary ?? null,
     }
   })
 }

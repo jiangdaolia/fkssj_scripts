@@ -40,12 +40,12 @@ async def test_health_endpoint_verifies_sqlite_wal_foreign_keys_and_all_static_a
         "version": 1,
         "tabCount": 9,
         "groupCount": 67,
-        "fieldCount": 672,
-        "visibleFieldCount": 624,
+        "fieldCount": 673,
+        "visibleFieldCount": 625,
         "hiddenFieldCount": 48,
         "defaultNamespaceCount": 12,
     }
-    assert assets["editors"] == {"editorCount": 5}
+    assert assets["editors"] == {"editorCount": 6}
     assert assets["migrations"] == {"mappingCount": 52, "shapeNormalizationCount": 3}
     assert assets["shareSchema"] == {"schemaVersion": 1, "sectionCount": 9, "maxBytes": 49152}
     assert assets["seaSalt"] == {

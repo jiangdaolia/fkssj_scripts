@@ -2,8 +2,8 @@
 
 职责边界：
 - 归属九大玩法域 `island`，以自身一等能力键 `island.floater` 参与 `island:采集` 与「资源」复合能力聚合；
-- 挂载于 `StageSlot.PERIPHERAL`（阶段 6 独立低频槽位），与阶段 3 的 7 行基础原料满仓状态协同短路；
-- 当阶段 3 三个主动补采开关均关闭、上下文尚未采样 `material_statuses` 时，在 `should_run` 中按需只读调用
+- 作为扁平调度独立任务 `island.floater:scan`（`P3`），与 7 行基础原料满仓状态协同短路；
+- 当三个主动补采开关均关闭、上下文尚未采样 `material_statuses` 时，在执行前按需只读调用
   `ensure_basic_material_statuses(ctx)` 补采共享水位，确保 7 类基础原料全满仓时仍准确短路；
 - 未满仓且满 15 分钟冷却时开启 6 FPS `SCStream` + `FloaterDetector` 波纹复核安全带打捞，退出必关流；
 - 每次动态点击均强制通过付费硬黑名单校验，并将 `CardContribution` 精准定向至「资源」卡片。
@@ -19,10 +19,14 @@ from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import (
     BaseGameplayModule,
     CardContribution,
+    FinishScope,
     ModuleDescriptor,
-    StageEventContribution,
-    StageModuleOutcome,
-    StageSlot,
+    PriorityTier,
+    TaskDescriptor,
+    TaskEligibility,
+    TaskEventContribution,
+    TaskExecutionOutcome,
+    TaskRole,
 )
 from backend.engine.mock_engine import SHANGHAI_TZ
 from backend.engine.modules.island.gather.materials import (
@@ -60,9 +64,127 @@ class IslandFloaterModule(BaseGameplayModule):
         module_id="island.floater",
         domain="island",
         target_card="资源",
-        stage_slots=(StageSlot.PERIPHERAL,),
         priority=10,
     )
+
+    tasks: tuple[TaskDescriptor, ...] = (
+        TaskDescriptor(
+            task_id="island.floater:scan",
+            display_name="外海漂浮物短扫",
+            role=TaskRole.STANDALONE,
+            default_tier=PriorityTier.P3,
+            default_order=60,
+            finish_scope=FinishScope.CYCLE,
+            requires_fresh_ledger=False,
+            preemptible=False,
+        ),
+    )
+
+    def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
+        if task_id != "island.floater:scan":
+            return TaskEligibility.disabled(f"未知任务: {task_id}")
+        if not self._is_enabled(ctx):
+            return TaskEligibility.disabled("网页配置未开启外海漂浮物打捞")
+        next_due = self._resolve_next_due_ms(ctx)
+        now_ms = ctx.now_ms()
+        if next_due is not None and now_ms < next_due:
+            return TaskEligibility.waiting_schedule(
+                next_due,
+                reason="cooldown_active",
+                persistent=True,
+            )
+        if not self._collect_when_full(ctx) and self._is_warehouse_full(ctx):
+            return TaskEligibility.finished_cycle("warehouse_full")
+        return TaskEligibility.runnable()
+
+    async def execute_task(
+        self, task_id: str, ctx: CycleContext
+    ) -> TaskExecutionOutcome:
+        if task_id != "island.floater:scan":
+            return TaskExecutionOutcome.completed(
+                finish_scope=FinishScope.CYCLE, made_progress=False
+            )
+
+        next_due = self._resolve_next_due_ms(ctx)
+        now_ms = ctx.now_ms()
+        if next_due is not None and now_ms < next_due:
+            self._record_result(
+                ctx,
+                FloaterScanResult(
+                    enabled=True,
+                    scanned=False,
+                    skipped_reason="cooldown_active",
+                    next_due_at_ms=next_due,
+                ),
+            )
+            return TaskExecutionOutcome.waiting_schedule(
+                next_due,
+                persistent=True,
+                wait_summary=f"下次 {_format_shanghai_hhmmss(next_due)}",
+                made_progress=False,
+            )
+
+        if not self._collect_when_full(ctx):
+            if (
+                not self._is_warehouse_full(ctx)
+                and not ctx.material_statuses_sampled
+                and len(ctx.material_statuses) < BASIC_RAW_MATERIAL_COUNT
+                and ctx.ports is not None
+            ):
+                ensure_basic_material_statuses(ctx, label_prefix="floater")
+            if self._is_warehouse_full(ctx):
+                self._record_result(
+                    ctx,
+                    FloaterScanResult(
+                        enabled=True,
+                        scanned=False,
+                        skipped_reason="warehouse_full",
+                        next_due_at_ms=next_due,
+                    ),
+                )
+                return TaskExecutionOutcome.completed(
+                    finish_scope=FinishScope.CYCLE,
+                    made_progress=False,
+                )
+
+        await self._run_floater_scan(ctx)
+        res = ctx.floater_result
+        if res is not None and res.next_due_at_ms is not None:
+            return TaskExecutionOutcome.waiting_schedule(
+                int(res.next_due_at_ms),
+                persistent=True,
+                wait_summary=f"下次 {_format_shanghai_hhmmss(res.next_due_at_ms)}",
+                made_progress=res.floaters_clicked > 0,
+                event=(
+                    TaskEventContribution(
+                        module="资源",
+                        title="外海漂浮物打捞完成",
+                        desc=f"打捞外海漂浮物 {res.floaters_clicked} 个",
+                        status="success",
+                        meta={
+                            "floatersClicked": res.floaters_clicked,
+                            "floatersDetected": res.floaters_detected,
+                            "framesProcessed": res.frames_processed,
+                        },
+                    )
+                    if res.floaters_clicked > 0
+                    else None
+                ),
+            )
+        return TaskExecutionOutcome.completed(
+            finish_scope=FinishScope.CYCLE,
+            made_progress=False,
+        )
+
+    async def recover_to_clean_hud(self, task_id: str, ctx: CycleContext) -> None:
+        _ = task_id
+        if ctx.ports is not None:
+            ctx.ports.window.stop_stream()
+        if ctx.safety is not None:
+            await ctx.safety.resolve_connectivity_and_hud(
+                desired_config=ctx.desired_config,
+                stage="task_recover_island_floater",
+            )
 
     # ------------------------------------------------------------------
     # Safe Visual & State Helpers
@@ -147,58 +269,10 @@ class IslandFloaterModule(BaseGameplayModule):
         ctx.set_module_output(self.descriptor.module_id, result)
 
     # ------------------------------------------------------------------
-    # Gate & Execution
+    # Execution
     # ------------------------------------------------------------------
 
-    def should_run(self, ctx: CycleContext) -> tuple[bool, str]:
-        if not self._is_enabled(ctx):
-            self._record_result(
-                ctx,
-                FloaterScanResult(enabled=False, skipped_reason="switch_disabled"),
-            )
-            return False, "网页配置未开启外海漂浮物打捞"
-
-        next_due = self._resolve_next_due_ms(ctx)
-        now_ms = ctx.now_ms()
-        collect_when_full = self._collect_when_full(ctx)
-
-        if not collect_when_full:
-            if (
-                not self._is_warehouse_full(ctx)
-                and not ctx.material_statuses_sampled
-                and len(ctx.material_statuses) < BASIC_RAW_MATERIAL_COUNT
-                and ctx.ports is not None
-                and (next_due is None or now_ms >= next_due)
-            ):
-                ensure_basic_material_statuses(ctx, label_prefix="floater")
-
-            if self._is_warehouse_full(ctx):
-                self._record_result(
-                    ctx,
-                    FloaterScanResult(
-                        enabled=True,
-                        scanned=False,
-                        skipped_reason="warehouse_full",
-                        next_due_at_ms=next_due,
-                    ),
-                )
-                return False, "七类基础原料已满仓，跳过外海漂浮物扫描"
-
-        if next_due is not None and now_ms < next_due:
-            self._record_result(
-                ctx,
-                FloaterScanResult(
-                    enabled=True,
-                    scanned=False,
-                    skipped_reason="cooldown_active",
-                    next_due_at_ms=next_due,
-                ),
-            )
-            return False, "外海漂浮物 15 分钟冷却中"
-
-        return True, ""
-
-    async def run(self, ctx: CycleContext) -> StageModuleOutcome | None:
+    async def _run_floater_scan(self, ctx: CycleContext) -> None:
         if ctx.ports is None:
             raise RuntimeError("IslandFloaterModule 缺少可用 PlatformPorts")
 
@@ -255,23 +329,6 @@ class IslandFloaterModule(BaseGameplayModule):
             next_due_at_ms=new_next_due,
         )
         self._record_result(ctx, result)
-
-        if floaters_clicked > 0:
-            return StageModuleOutcome(
-                event=StageEventContribution(
-                    module="资源",
-                    title="外海漂浮物打捞完成",
-                    desc=f"打捞外海漂浮物 {floaters_clicked} 个",
-                    status="success",
-                    priority=40,
-                    meta={
-                        "floatersClicked": floaters_clicked,
-                        "floatersDetected": floaters_detected,
-                        "framesProcessed": frames_processed,
-                    },
-                )
-            )
-        return None
 
     # ------------------------------------------------------------------
     # Self-Contained Card Contribution（定向至「资源」卡片）

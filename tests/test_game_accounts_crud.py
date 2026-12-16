@@ -42,7 +42,7 @@ EXPECTED_DEFAULT_DEMAND_PRIORITY = [
 
 
 @pytest.mark.asyncio
-async def test_create_role_initializes_672_default_config_isolates_engine_binding_and_persists_across_restart(
+async def test_create_role_initializes_673_default_config_isolates_engine_binding_and_persists_across_restart(
     tmp_path: Path,
 ) -> None:
     db_path = tmp_path / "data" / "console.db"

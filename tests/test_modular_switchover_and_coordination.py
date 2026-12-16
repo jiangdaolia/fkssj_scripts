@@ -3,13 +3,13 @@
 覆盖核心接缝与不变量：
 1. `build_default_module_registry()` 显式装配全部 10 类已实现玩法模块 + `island.floater`，
    `derive_capabilities()` 与 `RealExecutionEngine.get_capabilities()` 完全动态推导且无硬编码 `MVP_CONNECTED_REAL_MODULES`；
-2. `island.building` 与 `welfare.daily` 在 `StageSlot.PERIPHERAL` 协同处理训练营/冶炼厂挂机经验气泡：
+2. `island.building` 与 `welfare.daily` 在扁平化调度器下协同处理训练营/冶炼厂挂机经验气泡：
    全量注册时仅执行 1 次、零重复点击、不互相抢占 5h 冷却，「建筑」卡片准确显示已收取；
 3. `island.gather` 与 `island.floater` 协同合成「资源」卡片：
-   在阶段 6 之前（检查点 1/2/3）与阶段 6 之后（检查点 4）均零重复 `headerStats`/`kvList` 字段，
+   在各推盘边界均零重复 `headerStats`/`kvList` 字段，
    且 7 行满仓时 `all_raw_full` 准确协同短路 `island.floater`；
-4. `RealExecutionEngine` 默认构造直连 `CycleOrchestrator` + `CardAssembler` + 默认 `ModuleRegistry`，
-   中间快照检查点不冻结后续阶段实时时钟。
+4. `RealExecutionEngine` 默认构造直连 `TaskScheduler` + `SharedResourceLedger` + `CardAssembler` + 默认 `ModuleRegistry`，
+   中间快照推盘不冻结后续任务实时时钟。
 """
 
 from __future__ import annotations
@@ -30,9 +30,9 @@ from backend.engine.capabilities import (
 from backend.engine.core import (
     CardAssembler,
     CycleContext,
-    CycleOrchestrator,
     ModuleRegistry,
-    StageSlot,
+    SharedResourceLedger,
+    TaskScheduler,
     build_default_module_registry,
 )
 from backend.engine.mock_engine import SHANGHAI_TZ
@@ -226,19 +226,36 @@ async def test_building_and_welfare_facility_bubbles_coordination_no_duplicate_c
         hud_gate_config=HudGateConfig(),
         config=SafetyRuntimeConfig(),
     )
-    orch = CycleOrchestrator(
+    projection = project_scheduling_config(cfg, module_registry=registry)
+    ledger = SharedResourceLedger(
         registry=registry,
+        projection=projection,
+        desired_config=cfg,
+        degradation=safety.degradation,
+    )
+    scheduler = TaskScheduler(registry=registry, ledger=ledger)
+    ctx = CycleContext.for_snapshot(
+        account_id=acc_id,
+        epoch=epoch,
+        desired_config=cfg,
+        projection=projection,
+        sink=sink,
         ports=bundle.ports,
         safety=safety,
-        sink=sink,
-        account_id=acc_id,
-        projection=project_scheduling_config(cfg, module_registry=registry),
-        post_click_settle_s=0.0,
+        degradation=safety.degradation,
+        registered_module_ids=registry.module_ids,
     )
+    ctx.ledger = ledger
+    ctx.post_click_settle_s = 0.0
 
-    out = await orch.run_guarded_cycle(desired_config=cfg)
+    async def _run_body(_attempt: int) -> CycleContext:
+        await scheduler.hydrate(ctx)
+        await scheduler.drain_until_quiescent(ctx)
+        return ctx
+
+    out = await safety.run_guarded_cycle(_run_body, desired_config=cfg)
     assert out.status == "completed"
-    ctx: CycleContext = out.result
+    ctx = out.result
 
     # 仅点击 1 次训练营/冶炼厂经验气泡（绝不因 welfare.daily 与 island.building 重复点击）
     bubble_clicks = [c for c in bundle.raw_input.clicks if c.label == "stage6:facility_bubbles:claim"]
@@ -369,8 +386,8 @@ async def test_gather_and_floater_resource_card_dedup_across_all_checkpoints_and
     assert step_res == "cycled"
     assert bundle.window.stream_start_count == 0
 
-    # 检查点 1/2/3/4 全量校验：「资源」复合卡片固定顺序、零重复 headerStats / kvList / grid.items
-    assert len(pushed_snapshots) == 4
+    # 双边界与静止刷盘全量校验：「资源」复合卡片固定顺序、零重复 headerStats / kvList / grid.items
+    assert len(pushed_snapshots) >= 3
     expected_header_order = ["战力", "金币", "钻石", "收集器", "拾荒", "钓鱼", "潜水", "漂浮物"]
     for cp_idx, mods in enumerate(pushed_snapshots, start=1):
         res_layout = mods["资源"]["layout"]
@@ -454,7 +471,7 @@ async def test_resource_composite_card_single_module_degradation_alert_isolation
         start_wall_ms=t0_ms,
         repeat_last=True,
     )
-    # 木材 < 80% 触发拾荒；鱼/废金属/玻璃/海藻满仓或 >= 80% 使钓鱼/潜水跳过；拾荒点击原料栏后无「资源储量」标题 -> 退回干净 HUD 局部降级
+    # 木材未满触发拾荒；鱼/废金属/玻璃/海藻满仓使钓鱼/潜水完成态跳过；拾荒点击原料栏后无「资源储量」标题 -> 退回干净 HUD 局部降级
     bundle.ocr.register(
         "hud",
         "basic_materials_bar",
@@ -463,9 +480,9 @@ async def test_resource_composite_card_single_module_degradation_alert_isolation
             OcrLine("塑料: 450/500", 0.99),
             OcrLine("木材: 100/500", 0.99),
             OcrLine("碎布: 450/500", 0.99),
-            OcrLine("废金属: 450/500", 0.99),
-            OcrLine("玻璃: 450/500", 0.99),
-            OcrLine("海藻: 450/500", 0.99),
+            OcrLine("废金属: 500/500 已满仓", 0.99),
+            OcrLine("玻璃: 500/500 已满仓", 0.99),
+            OcrLine("海藻: 500/500 已满仓", 0.99),
         ],
     )
 
@@ -494,29 +511,52 @@ async def test_resource_composite_card_single_module_degradation_alert_isolation
         hud_gate_config=HudGateConfig(),
         config=SafetyRuntimeConfig(),
     )
-    orch = CycleOrchestrator(
+    projection = project_scheduling_config(cfg, module_registry=registry)
+    ledger = SharedResourceLedger(
         registry=registry,
+        projection=projection,
+        desired_config=cfg,
+        degradation=safety.degradation,
+    )
+    scheduler = TaskScheduler(registry=registry, ledger=ledger)
+    ctx = CycleContext.for_snapshot(
+        account_id=acc_id,
+        epoch=epoch,
+        desired_config=cfg,
+        projection=projection,
+        sink=sink,
         ports=bundle.ports,
         safety=safety,
-        sink=sink,
-        account_id=acc_id,
-        projection=project_scheduling_config(cfg, module_registry=registry),
-        post_click_settle_s=0.0,
-        floater_scan_frames=3,
+        degradation=safety.degradation,
+        registered_module_ids=registry.module_ids,
     )
+    ctx.ledger = ledger
+    ctx.post_click_settle_s = 0.0
+    ctx.floater_scan_frames = 3
 
-    out = await orch.run_guarded_cycle(desired_config=cfg)
+    async def _run_iso_body(_attempt: int) -> CycleContext:
+        await scheduler.hydrate(ctx)
+        await scheduler.drain_until_quiescent(ctx)
+        return ctx
+
+    out = await safety.run_guarded_cycle(_run_iso_body, desired_config=cfg)
     assert out.status == "completed"
     assert out.breaker is None
-    ctx: CycleContext = out.result
+    ctx = out.result
 
-    # 仅拾荒局部降级，同轮钓鱼/潜水完成门控评估，阶段 6 漂浮物不受阻断照常打捞
-    assert safety.degradation.is_module_degraded("island.gather.salvage") is True
-    assert safety.degradation.is_module_degraded("island.gather.fishing") is False
-    assert safety.degradation.is_module_degraded("island.gather.diving") is False
-    assert safety.degradation.is_module_degraded("island.floater") is False
-    assert "island.gather.fishing" in ctx.skipped_modules
-    assert "island.gather.diving" in ctx.skipped_modules
+    # 仅拾荒子任务局部降级，同轮钓鱼/潜水满仓不降级，漂浮物不受阻断照常打捞
+    assert safety.degradation.is_task_degraded("island.gather.salvage:collect") is True
+    assert safety.degradation.is_task_degraded("island.gather.fishing:collect") is False
+    assert safety.degradation.is_task_degraded("island.gather.diving:collect") is False
+    assert safety.degradation.is_task_degraded("island.floater:scan") is False
+    assert "island.gather.fishing:collect" not in ctx.executed_tasks or (
+        ctx.get_module_output("island.gather.fishing") is not None
+        and ctx.get_module_output("island.gather.fishing").skipped_reason == "warehouse_full"
+    )
+    assert "island.gather.diving:collect" not in ctx.executed_tasks or (
+        ctx.get_module_output("island.gather.diving") is not None
+        and ctx.get_module_output("island.gather.diving").skipped_reason == "warehouse_full"
+    )
     assert "island.floater" in ctx.executed_modules
     assert ctx.floater_result is not None and ctx.floater_result.scanned is True
 

@@ -16,20 +16,28 @@ from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import (
     BaseGameplayModule,
     CardContribution,
+    FinishScope,
     ModuleDescriptor,
-    StageEventContribution,
-    StageModuleOutcome,
-    StageSlot,
+    PriorityTier,
+    TaskDescriptor,
+    TaskEligibility,
+    TaskEventContribution,
+    TaskExecutionOutcome,
+    TaskRole,
 )
 from backend.engine.modules.island._fulfillment_helpers import (
     RED_BACK_PT,
+    available_stock_for_task,
     capture_frame,
     click_point,
+    consume_task_stock,
     dismiss_shortage_modal_if_present,
     ocr_roi,
+    raise_if_interrupted,
     require_ports,
-    snapshot_post_stage2_inventory,
+    sync_context_from_shared_ledger,
 )
+from backend.engine.modules.island._supply_helpers import live_now_ms
 from backend.engine.pipeline_types import (
     ResidentFulfillmentResult,
     ResidentOrderRecord,
@@ -122,69 +130,123 @@ class IslandResidentModule(BaseGameplayModule):
         module_id="island.resident",
         domain="island",
         target_card="居民需求",
-        stage_slots=(StageSlot.FULFILLMENT,),
         priority=30,
         demand_source="resident",
         establishes_reservation=False,
     )
+    tasks = (
+        TaskDescriptor(
+            task_id="island.resident:deliver",
+            display_name="居民订单",
+            role=TaskRole.CONSUMER,
+            default_tier=PriorityTier.P1,
+            default_order=30,
+            finish_scope=FinishScope.DAILY,
+            requires_fresh_ledger=True,
+            demand_source="resident",
+            establishes_reservation=False,
+            preemptible=True,
+        ),
+    )
 
-    def should_run(self, ctx: CycleContext) -> tuple[bool, str]:
-        if not ctx.projection.resident.enabled:
-            return False, "网页配置开关未开启"
-        return True, ""
-
-    async def execute_stage(
-        self, stage: StageSlot, ctx: CycleContext
-    ) -> StageModuleOutcome | None:
-        if stage != StageSlot.FULFILLMENT:
-            return None
-        return await self._execute_fulfillment(ctx)
-
-    async def _execute_fulfillment(self, ctx: CycleContext) -> StageModuleOutcome | None:
+    def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
+        _ = task_id
         res_cfg = ctx.projection.resident
         if not res_cfg.enabled:
-            res_disabled = ResidentFulfillmentResult(enabled=False)
-            ctx.set_module_output(self.descriptor.module_id, res_disabled)
-            return None
+            return TaskEligibility.disabled("网页配置开关未开启")
+        daily_cap = res_cfg.daily_cap if res_cfg.daily_cap > 0 else DEFAULT_RESIDENT_DAILY_CAP
+        completed_today = int(ctx.daily_ledger.get("residentOrdersCompleted", 0) or 0)
+        if completed_today >= daily_cap:
+            return TaskEligibility.finished_daily("今日居民订单已达上限")
+        return TaskEligibility.runnable()
 
+    async def recover_to_clean_hud(self, task_id: str, ctx: CycleContext) -> bool:
+        _ = task_id
+        if ctx.ports is None:
+            return False
+        ports = require_ports(ctx)
+        frame = capture_frame(ctx)
+        try:
+            if ports.vision.check_clean_hud(frame.frame_bgr).is_clean_hud:
+                return True
+        except RuntimeError:
+            pass
+        dismiss_shortage_modal_if_present(ctx, frame, label="task:resident:recover_shortage")
+        click_point(
+            ctx,
+            RED_BACK_PT[0],
+            RED_BACK_PT[1],
+            label="task:resident:recover_close_plaza",
+        )
+        return True
+
+    async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
+        raise_if_interrupted(ctx)
+        res_cfg = ctx.projection.resident
+        if not res_cfg.enabled:
+            ctx.set_module_output(
+                self.descriptor.module_id, ResidentFulfillmentResult(enabled=False)
+            )
+            if ctx.ledger is not None:
+                ctx.ledger.revoke_task_demands(task_id)
+            return TaskExecutionOutcome.completed(
+                finish_scope=FinishScope.CYCLE, made_progress=False
+            )
+
+        sync_context_from_shared_ledger(ctx)
         ctx.prepare_fulfillment_ledger()
-        now_ms = ctx.now_ms()
-        ledger = await ctx.sink.get_daily_ledger(ctx.account_id, now_ms=now_ms)
-        ctx.daily_ledger = dict(ledger)
-        completed_today = int(ledger.get("residentOrdersCompleted", 0) or 0)
+        now_ms = live_now_ms(ctx)
+        persisted_ledger = await ctx.sink.get_daily_ledger(ctx.account_id, now_ms=now_ms)
+        ctx.daily_ledger = dict(persisted_ledger)
+        completed_today = int(persisted_ledger.get("residentOrdersCompleted", 0) or 0)
         daily_cap = res_cfg.daily_cap if res_cfg.daily_cap > 0 else DEFAULT_RESIDENT_DAILY_CAP
 
         if completed_today >= daily_cap:
-            res_capped = ResidentFulfillmentResult(
-                enabled=True,
-                orders_completed_today=completed_today,
-                daily_cap=daily_cap,
+            ctx.set_module_output(
+                self.descriptor.module_id,
+                ResidentFulfillmentResult(
+                    enabled=True,
+                    orders_completed_today=completed_today,
+                    daily_cap=daily_cap,
+                ),
             )
-            ctx.set_module_output(self.descriptor.module_id, res_capped)
-            return None
+            if ctx.ledger is not None:
+                ctx.ledger.revoke_task_demands(task_id)
+            return TaskExecutionOutcome.completed(
+                finish_scope=FinishScope.DAILY, made_progress=False
+            )
 
         click_point(
             ctx,
             RESIDENT_SHORTCUT_PT[0],
             RESIDENT_SHORTCUT_PT[1],
-            label="stage2:resident:open_plaza",
+            label="task:resident:open_plaza",
         )
 
-        submitted_count = 0
-        consumed_inventory: dict[str, int] = {}
-        unmet_demands: dict[str, int] = {}
+        submitted_this_visit = 0
+        prev_res: ResidentFulfillmentResult | None = ctx.get_module_output(self.descriptor.module_id)
+        consumed_inventory: dict[str, int] = (
+            dict(prev_res.consumed_inventory) if prev_res is not None else {}
+        )
         records: list[ResidentOrderRecord] = []
         shortage_dismissed = 0
+        pending_bundles: list[dict[str, int]] = []
+        gross_pending_demands: dict[str, int] = {}
+        shortage_modal_items: set[str] = set()
+        shortage_modal_hit = False
+        preempted_now = False
+        last_tab_idx = 0
 
         for tab_idx, (tx, ty) in enumerate(RESIDENT_TAB_PTS):
-            if completed_today >= daily_cap:
+            last_tab_idx = tab_idx
+            if completed_today >= daily_cap or preempted_now:
                 break
             if tab_idx > 0:
                 click_point(
                     ctx,
                     tx,
                     ty,
-                    label=f"stage2:resident:select_tab_{tab_idx}",
+                    label=f"task:resident:select_tab_{tab_idx}",
                     safe_radius_px=6.0,
                 )
 
@@ -195,9 +257,15 @@ class IslandResidentModule(BaseGameplayModule):
                     break
                 if dismiss_shortage_modal_if_present(ctx, current_frame):
                     shortage_dismissed += 1
+                    shortage_modal_hit = True
                     break
 
                 items, green_btn = _read_resident_order_items(ctx, current_frame)
+                for item_name, owned, _need, _red in items:
+                    if item_name and owned is not None:
+                        ctx.observe_live_stock(item_name, owned)
+                        sync_context_from_shared_ledger(ctx)
+
                 compact_items = tuple(
                     (name, owned or 0, need or 0) for name, owned, need, _ in items
                 )
@@ -236,6 +304,7 @@ class IslandResidentModule(BaseGameplayModule):
                 order_needs: dict[str, int] = {}
                 all_identified = True
                 physically_ready = green_btn
+                has_physical_shortage = False
                 for item_name, owned, need, red in items:
                     if not item_name or owned is None or need is None or need <= 0:
                         all_identified = False
@@ -244,6 +313,7 @@ class IslandResidentModule(BaseGameplayModule):
                     order_needs[item_name] = order_needs.get(item_name, 0) + need
                     if red or owned < need:
                         physically_ready = False
+                        has_physical_shortage = True
 
                 if not all_identified:
                     records.append(
@@ -256,18 +326,25 @@ class IslandResidentModule(BaseGameplayModule):
                     )
                     break
 
-                # 3. 严格高优预留与库存保留线检查：仅可动用扣除高优预留后的自由库存
+                # 3. 严格保护高优预留与 stockThreshold：严禁建立预留，仅消费自由库存
                 free_shortage_reason = ""
                 for item_name, qty in order_needs.items():
-                    avail_after_threshold = ctx.available_free_stock(
-                        item_name, stock_threshold=res_cfg.stock_threshold
+                    avail_after_threshold = available_stock_for_task(
+                        ctx,
+                        task_id,
+                        "resident",
+                        item_name,
+                        stock_threshold=res_cfg.stock_threshold,
                     )
                     if avail_after_threshold < qty:
                         if ctx.reserved_inventory.get(item_name, 0) > 0:
                             free_shortage_reason = "reserved_for_higher_priority"
                         elif (
                             res_cfg.stock_threshold > 0
-                            and ctx.free_inventory.get(item_name, 0) >= qty
+                            and available_stock_for_task(
+                                ctx, task_id, "resident", item_name, stock_threshold=0
+                            )
+                            >= qty
                         ):
                             free_shortage_reason = "below_stock_threshold"
                         else:
@@ -279,12 +356,17 @@ class IslandResidentModule(BaseGameplayModule):
                         ctx,
                         RESIDENT_SUBMIT_BTN_PT[0],
                         RESIDENT_SUBMIT_BTN_PT[1],
-                        label=f"stage2:resident:submit_tab_{tab_idx}",
+                        label=f"task:resident:submit_tab_{tab_idx}",
                         safe_radius_px=6.0,
                     )
                     next_frame = capture_frame(ctx)
                     if dismiss_shortage_modal_if_present(ctx, next_frame):
                         shortage_dismissed += 1
+                        shortage_modal_hit = True
+                        for it, qty in order_needs.items():
+                            shortage_modal_items.add(it)
+                            gross_pending_demands[it] = gross_pending_demands.get(it, 0) + qty
+                        pending_bundles.append(dict(order_needs))
                         records.append(
                             ResidentOrderRecord(
                                 slot_index=tab_idx,
@@ -296,7 +378,9 @@ class IslandResidentModule(BaseGameplayModule):
                         break
 
                     for item_name, qty in order_needs.items():
-                        actual = ctx.consume_free_inventory(
+                        actual = consume_task_stock(
+                            ctx,
+                            task_id,
                             "resident",
                             item_name,
                             qty,
@@ -306,12 +390,12 @@ class IslandResidentModule(BaseGameplayModule):
                             consumed_inventory[item_name] = (
                                 consumed_inventory.get(item_name, 0) + actual
                             )
-                    submitted_count += 1
+                    submitted_this_visit += 1
                     completed_today += 1
                     updated_ledger = await ctx.sink.update_daily_ledger(
                         ctx.account_id,
                         resident_orders_delta=1,
-                        now_ms=ctx.now_ms(),
+                        now_ms=live_now_ms(ctx),
                     )
                     ctx.daily_ledger = dict(updated_ledger)
                     records.append(
@@ -322,11 +406,15 @@ class IslandResidentModule(BaseGameplayModule):
                             skipped_reason="",
                         )
                     )
-                    # 零冷却原地刷新：复用刚捕获帧继续重扫该槽位
+                    if completed_today >= daily_cap:
+                        break
+                    # 中耗时安全检查点：单笔居民订单交付落账后检查内层软抢占信号
+                    if ctx.should_preempt():
+                        preempted_now = True
+                        break
                     current_frame = next_frame
                     continue
 
-                # 不可交付：记录跳过原因；严禁建立库存预留，仅在允许排产补缺时计入 DAG 待拆解缺口
                 skip_reason = free_shortage_reason or "shortage"
                 records.append(
                     ResidentOrderRecord(
@@ -336,53 +424,116 @@ class IslandResidentModule(BaseGameplayModule):
                         skipped_reason=skip_reason,
                     )
                 )
-                if not res_cfg.skip_production_required_orders:
-                    for item_name, qty in order_needs.items():
-                        unmet_demands[item_name] = unmet_demands.get(item_name, 0) + qty
-                        avail = ctx.available_free_stock(
-                            item_name, stock_threshold=res_cfg.stock_threshold
-                        )
-                        short = max(0, qty - avail)
-                        if short > 0:
-                            ctx.record_unmet_demands("resident", {item_name: short})
+                if free_shortage_reason or has_physical_shortage:
+                    pending_bundles.append(dict(order_needs))
+                    for it, qty in order_needs.items():
+                        gross_pending_demands[it] = gross_pending_demands.get(it, 0) + qty
                 break
 
         click_point(
             ctx,
             RED_BACK_PT[0],
             RED_BACK_PT[1],
-            label="stage2:resident:close_plaza",
+            label="task:resident:close_plaza",
         )
 
-        result = ResidentFulfillmentResult(
-            enabled=True,
-            submitted_count=submitted_count,
-            orders_completed_today=completed_today,
-            daily_cap=daily_cap,
-            consumed_inventory=consumed_inventory,
-            unmet_demands=unmet_demands,
-            records=tuple(records),
-            shortage_modal_dismissed=shortage_dismissed,
-        )
-        ctx.set_module_output(self.descriptor.module_id, result)
-        snapshot_post_stage2_inventory(ctx)
-
-        event = (
-            StageEventContribution(
+        made_progress = submitted_this_visit > 0
+        task_event = (
+            TaskEventContribution(
                 module="居民需求",
-                title="阶段 2 订单履约与库存预留完成",
-                desc=f"居民订单交付 {submitted_count} 单",
+                title="居民订单交付完成",
+                desc=f"居民订单交付 {submitted_this_visit} 单（今日累计 {completed_today}/{daily_cap}）",
                 status="success",
                 meta={
-                    "residentSubmitted": submitted_count,
-                    "reservedItems": dict(ctx.reserved_inventory),
+                    "residentSubmitted": submitted_this_visit,
+                    "residentCompletedToday": completed_today,
                 },
-                priority=self.descriptor.priority,
             )
-            if submitted_count > 0
+            if made_progress
             else None
         )
-        return StageModuleOutcome(event=event)
+
+        total_submitted_wave = (
+            (prev_res.submitted_count if prev_res is not None else 0) + submitted_this_visit
+        )
+
+        if preempted_now:
+            sync_context_from_shared_ledger(ctx)
+            ctx.set_module_output(
+                self.descriptor.module_id,
+                ResidentFulfillmentResult(
+                    enabled=True,
+                    submitted_count=total_submitted_wave,
+                    orders_completed_today=completed_today,
+                    daily_cap=daily_cap,
+                    consumed_inventory=consumed_inventory,
+                    unmet_demands=dict(gross_pending_demands),
+                    records=tuple(records),
+                    shortage_modal_dismissed=shortage_dismissed,
+                ),
+            )
+            return TaskExecutionOutcome.preempted(
+                made_progress=made_progress,
+                resume_context={
+                    "last_tab_idx": last_tab_idx,
+                    "completed_today": completed_today,
+                },
+                event=task_event,
+            )
+
+        unmet_out: dict[str, int] = {}
+        if completed_today >= daily_cap:
+            if ctx.ledger is not None:
+                ctx.ledger.revoke_task_demands(task_id)
+        elif gross_pending_demands and ctx.ledger is not None:
+            plan = ctx.ledger.set_task_demands(
+                task_id,
+                gross_pending_demands,
+                establishes_reservation=False,
+                require_full_completion=False,
+                wake_bundles=pending_bundles,
+            )
+            unmet_out = dict(plan.unmet_by_source.get(task_id, {}))
+            if shortage_modal_hit:
+                if shortage_modal_items:
+                    for it in shortage_modal_items:
+                        ctx.report_shortage_modal(it, task_id=task_id)
+                else:
+                    ctx.report_shortage_modal(task_id=task_id)
+        elif ctx.ledger is not None:
+            ctx.ledger.revoke_task_demands(task_id)
+
+        sync_context_from_shared_ledger(ctx)
+        ctx.set_module_output(
+            self.descriptor.module_id,
+            ResidentFulfillmentResult(
+                enabled=True,
+                submitted_count=total_submitted_wave,
+                orders_completed_today=completed_today,
+                daily_cap=daily_cap,
+                consumed_inventory=consumed_inventory,
+                unmet_demands=unmet_out or dict(gross_pending_demands),
+                records=tuple(records),
+                shortage_modal_dismissed=shortage_dismissed,
+            ),
+        )
+
+        if completed_today >= daily_cap:
+            return TaskExecutionOutcome.completed(
+                finish_scope=FinishScope.DAILY,
+                made_progress=made_progress,
+                event=task_event,
+            )
+        if gross_pending_demands and ctx.ledger is not None:
+            return TaskExecutionOutcome.waiting_resource(
+                made_progress=made_progress,
+                event=task_event,
+            )
+        return TaskExecutionOutcome.completed(
+            finish_scope=FinishScope.CYCLE,
+            made_progress=made_progress,
+            event=task_event,
+        )
 
     def build_card(self, ctx: CycleContext) -> CardContribution:
         now_ms = ctx.now_ms()

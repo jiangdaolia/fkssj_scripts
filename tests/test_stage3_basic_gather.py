@@ -9,9 +9,9 @@ import pytest
 
 from backend.engine.core import (
     CycleContext,
-    CycleOrchestrator,
     ModuleRegistry,
-    StageSlot,
+    SharedResourceLedger,
+    TaskScheduler,
 )
 from backend.engine.mock_engine import format_shanghai_day
 from backend.engine.modules.island.gather import (
@@ -93,15 +93,13 @@ async def _run_modular_stage3(
         ]
     )
     projection = project_scheduling_config(desired_config, module_registry=registry)
-    orch = CycleOrchestrator(
+    ledger = SharedResourceLedger(
         registry=registry,
-        ports=bundle.ports,
-        safety=safety,
-        sink=sink,
-        account_id=account_id,
         projection=projection,
-        post_click_settle_s=0.0,
+        desired_config=desired_config,
+        degradation=safety.degradation,
     )
+    scheduler = TaskScheduler(registry=registry, ledger=ledger)
     ctx = CycleContext(
         account_id=account_id,
         epoch=safety.epoch,
@@ -114,10 +112,12 @@ async def _run_modular_stage3(
         post_click_settle_s=0.0,
         registered_module_ids=frozenset(registry.module_ids),
     )
+    ctx.ledger = ledger
     await ctx.hydrate_persisted_state()
     ctx.stock = dict(stock or {})
     ctx.gatherable_net_gaps = dict(gatherable_net_gaps or {})
-    await orch.run_stage_slot(StageSlot.GATHER, ctx)
+    await scheduler.hydrate(ctx)
+    await scheduler.drain_until_quiescent(ctx)
     return ctx
 
 
@@ -221,13 +221,13 @@ async def test_stage3_triggers_salvage_below_80pct_and_fishing_on_gap_and_skips_
         "hud_init",
         "basic_materials_bar",
         [
-            OcrLine("鱼: 420/500", 0.99),      # 84% >= 80%，但阶段 2 有 gatherable 缺口 40 -> 仍须进入钓鱼
-            OcrLine("木材: 300/500", 0.99),    # 60% < 80% -> 触发拾荒
+            OcrLine("鱼: 420/500", 0.99),
+            OcrLine("木材: 300/500", 0.99),
             OcrLine("塑料: 450/500", 0.99),
             OcrLine("碎布: 460/500", 0.99),
-            OcrLine("废金属: 450/500", 0.99),  # >= 80% 且无缺口 -> 不切入潜水
-            OcrLine("玻璃: 460/500", 0.99),
-            OcrLine("海藻: 450/500", 0.99),
+            OcrLine("废金属: 500/500 已满仓", 0.99),
+            OcrLine("玻璃: 500/500 已满仓", 0.99),
+            OcrLine("海藻: 500/500 已满仓", 0.99),
         ],
     )
     for fid in ("salvage_storage", "fish_storage"):
@@ -239,8 +239,9 @@ async def test_stage3_triggers_salvage_below_80pct_and_fishing_on_gap_and_skips_
         "salvage_poll_1",
         "salvage_capsules",
         [
-            OcrLine("150", 0.99, bbox=(270, 355, 340, 385)),  # 木材 (cx=305 < 395)
-            OcrLine("30", 0.99, bbox=(455, 355, 515, 385)),   # 塑料 (cx=485)
+            OcrLine("200", 0.99, bbox=(270, 355, 340, 385)),  # 木材 (cx=305 < 395) -> 500/500 满仓
+            OcrLine("50", 0.99, bbox=(455, 355, 515, 385)),   # 塑料 (cx=485) -> 500/500 满仓
+            OcrLine("40", 0.99, bbox=(620, 355, 680, 385)),   # 碎布 (cx=650) -> 500/500 满仓
         ],
     )
     bundle.ocr.register(
@@ -248,12 +249,12 @@ async def test_stage3_triggers_salvage_below_80pct_and_fishing_on_gap_and_skips_
         "basic_materials_bar",
         [
             OcrLine("鱼: 420/500", 0.99),
-            OcrLine("木材: 450/500", 0.99),
-            OcrLine("塑料: 480/500", 0.99),
-            OcrLine("碎布: 460/500", 0.99),
-            OcrLine("废金属: 450/500", 0.99),
-            OcrLine("玻璃: 460/500", 0.99),
-            OcrLine("海藻: 450/500", 0.99),
+            OcrLine("木材: 500/500 已满仓", 0.99),
+            OcrLine("塑料: 500/500 已满仓", 0.99),
+            OcrLine("碎布: 500/500 已满仓", 0.99),
+            OcrLine("废金属: 500/500 已满仓", 0.99),
+            OcrLine("玻璃: 500/500 已满仓", 0.99),
+            OcrLine("海藻: 500/500 已满仓", 0.99),
         ],
     )
     bundle.ocr.register(
@@ -267,12 +268,12 @@ async def test_stage3_triggers_salvage_below_80pct_and_fishing_on_gap_and_skips_
         "basic_materials_bar",
         [
             OcrLine("鱼: 500/500 已满仓", 0.99),
-            OcrLine("木材: 450/500", 0.99),
-            OcrLine("塑料: 480/500", 0.99),
-            OcrLine("碎布: 460/500", 0.99),
-            OcrLine("废金属: 450/500", 0.99),
-            OcrLine("玻璃: 460/500", 0.99),
-            OcrLine("海藻: 450/500", 0.99),
+            OcrLine("木材: 500/500 已满仓", 0.99),
+            OcrLine("塑料: 500/500 已满仓", 0.99),
+            OcrLine("碎布: 500/500 已满仓", 0.99),
+            OcrLine("废金属: 500/500 已满仓", 0.99),
+            OcrLine("玻璃: 500/500 已满仓", 0.99),
+            OcrLine("海藻: 500/500 已满仓", 0.99),
         ],
     )
 
@@ -286,27 +287,26 @@ async def test_stage3_triggers_salvage_below_80pct_and_fishing_on_gap_and_skips_
         sink=sink,
         account_id=account_id,
         desired_config=desired_config,
-        stock={"鱼": 420, "木材": 300, "塑料": 450, "碎布": 460, "废金属": 450, "玻璃": 460, "海藻": 450},
+        stock={"鱼": 420, "木材": 300, "塑料": 450, "碎布": 460, "废金属": 500, "玻璃": 500, "海藻": 500},
         gatherable_net_gaps={"鱼": 40},
     )
 
-    assert ctx.all_raw_full is False
+    assert ctx.all_raw_full is True
     assert ctx.gather_scenes_entered == ("拾荒", "钓鱼")
     by_scene = {run.scene: run for run in ctx.gather_scene_runs}
     assert by_scene["拾荒"].entered is True
     assert by_scene["拾荒"].auto_enabled is True
-    assert by_scene["拾荒"].stop_reason == "target_met"
-    assert by_scene["拾荒"].gained["木材"] == 150
+    assert by_scene["拾荒"].stop_reason == "full"
+    assert by_scene["拾荒"].gained["木材"] == 200
     assert by_scene["钓鱼"].entered is True
     assert by_scene["钓鱼"].auto_enabled is True
     assert by_scene["钓鱼"].stop_reason == "full"
     assert by_scene["钓鱼"].gained["鱼"] == 80
-    assert by_scene["潜水"].entered is False
-    assert by_scene["潜水"].skipped_reason == "above_threshold_and_no_gap"
+    assert "潜水" not in by_scene or by_scene["潜水"].entered is False
 
-    # 返基地干净 HUD 零点击真实差额同步更新库存（木材 300+150=450, 塑料 450+30=480, 鱼 420+80=500）
-    assert ctx.stock["木材"] == 450
-    assert ctx.stock["塑料"] == 480
+    # 返基地干净 HUD 零点击真实差额同步更新库存（木材 300+200=500, 塑料 450+50=500, 鱼 420+80=500）
+    assert ctx.stock["木材"] == 500
+    assert ctx.stock["塑料"] == 500
     assert ctx.stock["鱼"] == 500
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
@@ -394,8 +394,8 @@ async def test_stage3_diving_stops_safely_on_oxygen_depleted_and_respects_config
 
     assert ctx.gather_scenes_entered == ("潜水",)
     by_scene = {run.scene: run for run in ctx.gather_scene_runs}
-    assert by_scene["拾荒"].entered is False
-    assert by_scene["拾荒"].skipped_reason == "switch_disabled"
+    assert "拾荒" not in by_scene
+    assert "钓鱼" not in by_scene
     assert by_scene["潜水"].entered is True
     assert by_scene["潜水"].stop_reason == "oxygen_depleted"
     assert by_scene["潜水"].hud_gate_passed_on_return is True

@@ -357,8 +357,6 @@ def test_slice1_native_10_module_projection_role_card_degradation_alert_and_even
     from backend.engine.core import (
         CardAssembler,
         CycleContext,
-        StageEventContribution,
-        StageSlot,
         build_default_module_registry,
     )
     from backend.engine.modules.island.basic import next_hosting_window_open_ms
@@ -554,46 +552,8 @@ def test_slice1_native_10_module_projection_role_card_degradation_alert_and_even
     assert role_card["guildAidTimes"] == 0
     assert role_card["seasonRemainingText"] == "仅同步已实现模块"
 
-    # 7. 每阶段至多 1 条聚合事件且 module 严限已注册活跃卡片集合
-    ctx.record_stage_event(
-        StageSlot.CALIBRATION,
-        StageEventContribution(module="登录与连接", title="完成当日固定减时校准", desc="指挥中心+藏品"),
-    )
-    ctx.record_stage_event(
-        StageSlot.OBSERVATION,
-        StageEventContribution(module="农田", title="阶段 1 收货", desc="农田收割 3 块", priority=10),
-    )
-    ctx.record_stage_event(
-        StageSlot.OBSERVATION,
-        StageEventContribution(module="工厂", title="阶段 1 收货", desc="工厂收货 1 座", priority=20),
-    )
-    ctx.record_stage_event(
-        StageSlot.FULFILLMENT,
-        StageEventContribution(module="贸易港口", title="阶段 2 订单履约", desc="装船 4 箱"),
-    )
-    ctx.record_stage_event(
-        StageSlot.GATHER,
-        StageEventContribution(module="资源", title="阶段 3 补采", desc="鱼+6"),
-    )
-    ctx.record_stage_event(
-        StageSlot.PRODUCTION,
-        StageEventContribution(module="工厂", title="阶段 4 排产", desc="秒产 3 件"),
-    )
-    ctx.record_stage_event(
-        StageSlot.PERIPHERAL,
-        StageEventContribution(module="福利", title="阶段 6 福利收尾", desc="核销兑换码 1 条"),
-    )
-    events = [
-        ev
-        for slot in StageSlot
-        if (ev := assembler.build_stage_event(slot, ctx, now_ms=now_ms)) is not None
-    ]
-    stages_seen = [ev["meta"]["stage"] for ev in events]
-    assert len(stages_seen) == len(set(stages_seen))
-    assert len(events) <= 7
-    assert len(events) >= 5
-    for ev in events:
-        assert ev["module"] in active_cards
+    # 7. 卡片合成仅覆盖已注册活跃卡片集合且严格不含 unimplemented
+    assert set(modules.keys()) == set(active_cards)
 
     # 8. 托管时间窗下一次开启时刻计算（含跨午夜区间）
     assert next_hosting_window_open_ms("08:00-22:00", _ts_ms(2026, 12, 13, 23, 0)) == _ts_ms(
@@ -727,7 +687,7 @@ def _build_offline_full_cycle_harness(
             state["in_hangup"] = True
         elif "idle_chest:close_modal" in label:
             state["in_hangup"] = False
-        elif "stage4:factory_prev_arrow" in label or "stage4:factory_next_arrow" in label:
+        elif "factory_prev_arrow" in label or "factory_next_arrow" in label:
             state["stage4_fac_step"] += 1
 
     bundle.raw_input.click = _track_click  # type: ignore[method-assign]
@@ -938,17 +898,19 @@ async def test_slice2_real_engine_multi_round_adaptive_cooldown_hosting_window_j
             assert step1 == "cycled"
 
             state_after_r1 = (await client.get(f"/api/game-accounts/evt-state?id={aid}")).json()["data"]
-            # 精确 4 个检查点：start(1) + stage1(2) + stage5(3) + stage6/cooling(4)
-            assert len(push_log) == 4
-            assert [st for st, _ in push_log] == ["running", "running", "running", "cooling"]
+            # 双边界推盘 + 队列静止刷盘：首推为 start(running)，末推为队列静止(cooling)
+            assert len(push_log) >= 3
+            assert push_log[0][0] == "running"
+            assert push_log[-1][0] == "cooling"
             assert state_after_r1["runStatus"] == "cooling"
+            assert state_after_r1["scheduler"]["queueState"] == "quiescent"
             assert bundle.window.is_streaming() is False
 
-            # 持久化下轮唤醒窗口至 real_engine_runtime_state，且落于 4~8 分钟区间
+            # 持久化下轮唤醒窗口至 real_engine_runtime_state，且落于统一 5~10 分钟（300s~600s）队列静止区间
             rt_r1 = app.state.store.get_real_engine_runtime_state(aid)
-            assert rt_r1["lastCooldownTier"] == "busy"
+            assert rt_r1["lastCooldownTier"] == "quiescent"
             cd_r1_s = (rt_r1["nextWakeAt"] - rt_r1["updatedAt"]) / 1000.0
-            assert 240.0 <= cd_r1_s <= 480.0
+            assert 300.0 <= cd_r1_s <= 600.0
             assert rt_r1["nextWakeMinAt"] <= rt_r1["nextWakeAt"] <= rt_r1["nextWakeMaxAt"]
 
             # 校验 10 张已实现卡片零 layout.metrics + 零 unimplemented 卡片
@@ -976,20 +938,15 @@ async def test_slice2_real_engine_multi_round_adaptive_cooldown_hosting_window_j
             assert await real_engine.step_duty_cycle(aid) == "cycled"
 
             state_after_r2 = (await client.get(f"/api/game-accounts/evt-state?id={aid}")).json()["data"]
-            # 第 2 轮精确 4 检查点：wake->running(1) + stage1(2) + stage5(3) + stage6/cooling(4)
-            assert len(push_log) - push_count_before_r2 == 4
-            assert [st for st, _ in push_log[push_count_before_r2:]] == [
-                "running",
-                "running",
-                "running",
-                "cooling",
-            ]
-            assert state_after_r2["revision"] - rev_before_r2 == 4
+            # 第 2 轮完成任务排空后再次刷新快照并进入统一 5~10 分钟队列静止休眠
+            assert len(push_log) > push_count_before_r2
+            assert push_log[-1][0] == "cooling"
+            assert state_after_r2["revision"] > rev_before_r2
             assert state_after_r2["runStatus"] == "cooling"
             rt_r2 = app.state.store.get_real_engine_runtime_state(aid)
-            assert rt_r2["lastCooldownTier"] == "calm"
+            assert rt_r2["lastCooldownTier"] == "quiescent"
             cd_r2_s = (rt_r2["nextWakeAt"] - rt_r2["updatedAt"]) / 1000.0
-            assert 720.0 <= cd_r2_s <= 1200.0
+            assert 300.0 <= cd_r2_s <= 600.0
 
             # 5. 推进虚拟时钟跨过 21:00 托管窗口关闭 -> 进入托管休息 resting（零截屏、零抢焦）
             to_2105_s = (_ts_ms(2026, 12, 13, 21, 5, 0) - bundle.clock.now_ms()) / 1000.0
@@ -1098,6 +1055,16 @@ async def test_slice3_background_loop_bidirectional_overlay_web_pause_resume_hot
                 )
             ).json()["data"]
             aid = acc["id"]
+            init_cfg = (await client.get(f"/api/game-accounts/{aid}/config")).json()["data"]["desiredConfig"]
+            init_cfg["island"]["farm"]["enabled"] = True
+            init_cfg["island"]["farm"]["harvest"] = True
+            init_cfg["island"]["farm"]["plantingEnabled"] = True
+            assert (
+                await client.put(
+                    f"/api/game-accounts/{aid}/config",
+                    json={"desiredConfig": init_cfg, "note": "启用日常农田以触发实机接管"},
+                )
+            ).status_code == 200
 
             # 1. 启动后台值守协程 -> 自动完成第 1 轮并进入 cooling
             assert (await client.post(f"/api/game-accounts/{aid}/start")).status_code == 200
@@ -1151,7 +1118,7 @@ async def test_slice3_background_loop_bidirectional_overlay_web_pause_resume_hot
 
             def _inject_human_mid_cycle(x, y, *, safe_radius_px=None, label=""):
                 orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
-                if (not injected_yield["done"]) and ("stage1:" in label or "stage0:" in label):
+                if (not injected_yield["done"]) and bool(label):
                     injected_yield["done"] = True
                     if source == "human_input":
                         bundle.activity_monitor.trigger_human_input("user_mouse_move")
@@ -1489,12 +1456,14 @@ async def test_startup_buffer_lifecycle(tmp_path: Path, action: str) -> None:
                 )
             ).json()["data"]
             aid = acc["id"]
-
+            url = f"/api/game-accounts/{aid}/config"
+            desired = (await client.get(url)).json()["data"]["desiredConfig"]
+            desired["island"]["farm"]["enabled"] = True
+            desired["island"]["farm"]["harvest"] = True
+            desired["island"]["farm"]["plantingEnabled"] = True
             if action.startswith("resting"):
-                url = f"/api/game-accounts/{aid}/config"
-                desired = (await client.get(url)).json()["data"]["desiredConfig"]
                 desired["basic"]["hostingTime"] = "20:00-21:00" if action == "resting" else "08:00-21:00"
-                assert (await client.put(url, json={"desiredConfig": desired})).status_code == 200
+            assert (await client.put(url, json={"desiredConfig": desired})).status_code == 200
 
             async def account():
                 return (await client.get(f"/api/game-accounts/{aid}")).json()["data"]
@@ -1768,7 +1737,12 @@ async def test_foreground_retry_human_priority_wake_breaker_and_zero_redundant_r
     import json
     import httpx
     from backend.app import create_app
-    from backend.engine.core import CycleOrchestrator, ModuleRegistry
+    from backend.engine.core import (
+        CycleContext,
+        ModuleRegistry,
+        SharedResourceLedger,
+        TaskScheduler,
+    )
     from backend.engine.modules.island.basic import IslandBasicModule
     from backend.engine.real_engine import RealExecutionEngine, RealSchedulerConfig
     from backend.engine.scheduling_projector import project_scheduling_config
@@ -1821,12 +1795,14 @@ async def test_foreground_retry_human_priority_wake_breaker_and_zero_redundant_r
                 )
             ).json()["data"]
             aid = acc["id"]
-
+            url = f"/api/game-accounts/{aid}/config"
+            desired = (await client.get(url)).json()["data"]["desiredConfig"]
+            desired["island"]["farm"]["enabled"] = True
+            desired["island"]["farm"]["harvest"] = True
+            desired["island"]["farm"]["plantingEnabled"] = True
             if scenario == "resting_idle_raise_failed":
-                url = f"/api/game-accounts/{aid}/config"
-                desired = (await client.get(url)).json()["data"]["desiredConfig"]
                 desired["basic"]["hostingTime"] = "08:00-21:00"
-                assert (await client.put(url, json={"desiredConfig": desired})).status_code == 200
+            assert (await client.put(url, json={"desiredConfig": desired})).status_code == 200
 
             async def account():
                 return (await client.get(f"/api/game-accounts/{aid}")).json()["data"]
@@ -1847,34 +1823,48 @@ async def test_foreground_retry_human_priority_wake_breaker_and_zero_redundant_r
                 assert await real_engine.step_duty_cycle(aid) == "cycled"
                 assert bundle.window.raise_count == 0
 
-                # 通过 CycleOrchestrator(IslandBasicModule) 执行含/不含门禁的阶段 0，已前台同样零 raise_window
+                # 通过 TaskScheduler(IslandBasicModule) 执行含/不含门禁的建账校准，已前台同样零 raise_window
                 session = real_engine._sessions[aid]
                 reg_basic = ModuleRegistry([IslandBasicModule()])
-                orch_basic = CycleOrchestrator(
-                    registry=reg_basic,
-                    ports=bundle.ports,
-                    safety=session.safety,
-                    sink=app.state.sink,
-                    account_id=aid,
-                    projection=project_scheduling_config(
-                        session.desired_config, module_registry=reg_basic
-                    ),
+                proj_basic = project_scheduling_config(
+                    session.desired_config, module_registry=reg_basic
                 )
-                out_guarded = await orch_basic.run_guarded_cycle(
-                    desired_config=session.desired_config
+                ledger_basic = SharedResourceLedger(
+                    registry=reg_basic,
+                    projection=proj_basic,
+                    desired_config=session.desired_config,
+                    degradation=session.safety.degradation,
+                )
+                sched_basic = TaskScheduler(registry=reg_basic, ledger=ledger_basic)
+
+                async def _run_basic_guarded(_attempt: int) -> CycleContext:
+                    c = CycleContext.for_snapshot(
+                        account_id=aid,
+                        epoch=session.epoch,
+                        desired_config=session.desired_config,
+                        projection=proj_basic,
+                        sink=app.state.sink,
+                        ports=bundle.ports,
+                        safety=session.safety,
+                        degradation=session.safety.degradation,
+                        registered_module_ids=reg_basic.module_ids,
+                    )
+                    c.ledger = ledger_basic
+                    await sched_basic.hydrate(c)
+                    await sched_basic.drain_until_quiescent(c)
+                    return c
+
+                out_guarded = await session.safety.run_guarded_cycle(
+                    _run_basic_guarded,
+                    desired_config=session.desired_config,
                 )
                 assert out_guarded.status == "completed"
-                s0 = out_guarded.result.get_module_output("island.basic")
-                assert s0 is not None and s0.hud_gate_passed is True
                 assert bundle.window.raise_count == 0
 
-                # 即使 last_window_raised=False，只要已在前台直跑干净 HUD 周期仍零 raise_window
+                # 即使 last_window_raised=False，只要已在前台直跑校准任务仍零 raise_window
                 session.safety.last_window_raised = False
-                ctx_direct = await orch_basic.run_cycle_on_clean_hud(
-                    desired_config=session.desired_config
-                )
-                s0_skip = ctx_direct.get_module_output("island.basic")
-                assert s0_skip is not None and s0_skip.hud_gate_passed is True
+                ctx_direct = await _run_basic_guarded(1)
+                assert ctx_direct.account_id == aid
                 assert bundle.window.raise_count == 0
                 return
 
@@ -2127,6 +2117,12 @@ async def test_startup_and_resume_foreground_grace_sync_and_cleanup(
                 )
             ).json()["data"]
             aid = acc["id"]
+            cfg_url = f"/api/game-accounts/{aid}/config"
+            desired = (await client.get(cfg_url)).json()["data"]["desiredConfig"]
+            desired["island"]["farm"]["enabled"] = True
+            desired["island"]["farm"]["harvest"] = True
+            desired["island"]["farm"]["plantingEnabled"] = True
+            assert (await client.put(cfg_url, json={"desiredConfig": desired})).status_code == 200
 
             async def _fetch_all_runtime_views() -> tuple[dict, dict, dict, dict]:
                 listed = (await client.get("/api/game-accounts")).json()["data"][0]

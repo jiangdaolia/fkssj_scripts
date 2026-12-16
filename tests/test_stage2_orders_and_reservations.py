@@ -10,9 +10,9 @@ import pytest
 
 from backend.engine.core import (
     CycleContext,
-    CycleOrchestrator,
     ModuleRegistry,
-    StageSlot,
+    SharedResourceLedger,
+    TaskScheduler,
 )
 from backend.engine.mock_engine import format_shanghai_day
 from backend.engine.modules.guild.order import GuildOrderModule
@@ -244,6 +244,8 @@ async def _run_modular_stage2(
     cfg: dict,
     stage1: Stage1Result,
 ) -> CycleContext:
+    from backend.engine.modules.island._supply_helpers import sync_context_from_shared_ledger
+
     registry = ModuleRegistry(
         [
             IslandFarmModule(),
@@ -254,13 +256,11 @@ async def _run_modular_stage2(
         ]
     )
     projection = project_scheduling_config(cfg, module_registry=registry)
-    orch = CycleOrchestrator(
+    ledger = SharedResourceLedger(
         registry=registry,
-        ports=bundle.ports,
-        safety=safety,
-        sink=sink,
-        account_id=account_id,
         projection=projection,
+        desired_config=cfg,
+        degradation=safety.degradation,
     )
     ctx = CycleContext(
         account_id=account_id,
@@ -273,11 +273,39 @@ async def _run_modular_stage2(
         safety=safety,
         registered_module_ids=frozenset(registry.module_ids),
     )
+    ctx.ledger = ledger
     await ctx.hydrate_persisted_state()
     ctx.stock = dict(stage1.stock)
     ctx.in_progress = dict(stage1.in_progress)
     ctx.free_slots_by_building = dict(stage1.free_slots_by_building)
-    await orch.run_stage_slot(StageSlot.FULFILLMENT, ctx)
+    ledger.set_inventory_snapshot(
+        stock=stage1.stock,
+        in_progress=stage1.in_progress,
+        free_slots_by_building=stage1.free_slots_by_building,
+    )
+    ledger.mark_fresh()
+    ledger.recompute()
+    sync_context_from_shared_ledger(ctx)
+
+    # 按有效需求优先级顺序执行已启用的消费任务（贸易合并进港 -> 联盟 -> 居民）
+    for src in projection.factory.active_demand_priority:
+        if src == "trade":
+            cargo_mod = registry.get("island.cargo")
+            assert cargo_mod is not None
+            await cargo_mod.execute_task("island.cargo:berth_1", ctx)
+            ctx.executed_modules.append("island.cargo")
+        elif src == "guild":
+            guild_mod = registry.get("guild.order")
+            assert guild_mod is not None
+            await guild_mod.execute_task("guild.order:recruit", ctx)
+            ctx.executed_modules.append("guild.order")
+        elif src == "resident":
+            res_mod = registry.get("island.resident")
+            assert res_mod is not None
+            await res_mod.execute_task("island.resident:deliver", ctx)
+            ctx.executed_modules.append("island.resident")
+    ledger.recompute()
+    sync_context_from_shared_ledger(ctx)
     return ctx
 
 
@@ -384,11 +412,11 @@ async def test_stage2_trade_guild_resident_priority_reserves_stock_and_zero_item
     bundle.ocr.register("res_s1_ready", "resident_slot_count", [OcrLine("1", 0.99)])
     bundle.ocr.register("res_s1_ready", "resident_slot_0", [OcrLine("10/2", 0.99)])
     bundle.ocr.register("res_s1_after", "resident_slot_count", [OcrLine("1", 0.99)])
-    bundle.ocr.register("res_s1_after", "resident_slot_0", [OcrLine("0/2", 0.99)])
+    bundle.ocr.register("res_s1_after", "resident_slot_0", [OcrLine("1/2", 0.99)])
     bundle.ocr.register("res_s2", "resident_slot_count", [OcrLine("1", 0.99)])
-    bundle.ocr.register("res_s2", "resident_slot_0", [OcrLine("0/2", 0.99)])
+    bundle.ocr.register("res_s2", "resident_slot_0", [OcrLine("1/2", 0.99)])
     bundle.ocr.register("res_s3", "resident_slot_count", [OcrLine("1", 0.99)])
-    bundle.ocr.register("res_s3", "resident_slot_0", [OcrLine("0/2", 0.99)])
+    bundle.ocr.register("res_s3", "resident_slot_0", [OcrLine("1/2", 0.99)])
 
     safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-s2-1", sink=sink)
     cfg = _full_stage2_config(["museum", "trade", "guild", "resident"])
@@ -410,10 +438,10 @@ async def test_stage2_trade_guild_resident_priority_reserves_stock_and_zero_item
     assert tuple(ctx.executed_modules) == ("island.cargo", "guild.order", "island.resident")
     assert "museum" not in ctx.reservations_by_source
 
-    # 2. Trade: Berth 2（缺 1 箱）先装海藻酒(2)并起航，Berth 1 装衣服(4)，酒精(1/3) 建预留 1
+    # 2. Trade: Berth 2（缺 1 箱）先装海藻酒(2)并起航，Berth 1 装衣服(4)，酒精(1/3) 建预留 1、净缺口 2
     assert trade_res.crates_loaded_now == 2
     assert trade_res.reserved_inventory == {"酒精": 1}
-    assert trade_res.unmet_demands == {"酒精": 3}
+    assert trade_res.unmet_demands == {"酒精": 2}
 
     # 3. Guild: 因酒精已被 Trade 预留导致自由库存不足，不得提交；但为 海藻酒(3) & 衣服(2) 建立高优预留
     assert guild_res.has_recommended_city is True

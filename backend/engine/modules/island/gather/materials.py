@@ -52,8 +52,6 @@ LIVE_BASIC_MATERIAL_ORDER: tuple[str, ...] = (
     "海藻",
 )
 
-GATHER_WATERMARK_THRESHOLD = 0.80
-
 # 未知上限兜底时收紧的真满仓红条像素判别阈值（屏蔽钓鱼椅橙色遮阳棚与潜水船坞黄色竹棚透色）
 FULL_RED_BAR_MIN_R = 185
 FULL_RED_BAR_MIN_R_MINUS_G = 85
@@ -492,6 +490,12 @@ def ensure_basic_material_statuses(
     ctx.material_statuses = statuses
     ctx.all_raw_full = bool(statuses) and all(st.is_full for st in statuses.values())
     ctx.material_statuses_sampled = True
+    if ctx.ledger is not None:
+        for mat_name, st in statuses.items():
+            if st.owned is not None:
+                ctx.ledger.observe_live_stock(mat_name, st.owned)
+            if st.is_full:
+                ctx.ledger.mark_stock_capped(mat_name, is_raw_full=True)
     return statuses
 
 
@@ -571,30 +575,13 @@ def refresh_basic_material_statuses_after_return(
     for mat_name, qty in real_gained.items():
         if qty > 0:
             ctx.gained_materials[mat_name] = ctx.gained_materials.get(mat_name, 0) + qty
+    if ctx.ledger is not None:
+        for mat_name, st in updated_statuses.items():
+            if st.owned is not None:
+                ctx.ledger.observe_live_stock(mat_name, st.owned)
+            if st.is_full:
+                ctx.ledger.mark_stock_capped(mat_name, is_raw_full=True)
     return updated_statuses, real_gained
-
-
-def evaluate_scene_trigger(
-    statuses: Mapping[str, BasicMaterialStatus],
-    materials: Sequence[str],
-    *,
-    watermark_threshold: float = GATHER_WATERMARK_THRESHOLD,
-) -> tuple[bool, str]:
-    """根据负责原料水位与需求缺口判断子场景是否应触发；返回 `(should_trigger, skip_reason)`。"""
-    mat_statuses = [statuses[m] for m in materials if m in statuses]
-    if mat_statuses and all(st.is_full for st in mat_statuses):
-        return False, "warehouse_full"
-    needs_gather = any(
-        (not st.is_full)
-        and (
-            (st.ratio is not None and st.ratio < watermark_threshold)
-            or st.gap_demand > 0
-        )
-        for st in mat_statuses
-    )
-    if not needs_gather:
-        return False, "above_threshold_and_no_gap"
-    return True, ""
 
 
 def build_basic_material_grid_items(
@@ -702,7 +689,6 @@ __all__ = [
     "FULL_RED_BAR_MIN_RATIO",
     "FULL_RED_BAR_MIN_R_MINUS_B",
     "FULL_RED_BAR_MIN_R_MINUS_G",
-    "GATHER_WATERMARK_THRESHOLD",
     "LIVE_BASIC_MATERIAL_ORDER",
     "RAW_MATERIAL_BAR_ROI",
     "RESOURCE_STORAGE_CLOSE_X_PT",
@@ -715,7 +701,6 @@ __all__ = [
     "build_resource_card_base_header_stats",
     "clean_numeric_material_token",
     "ensure_basic_material_statuses",
-    "evaluate_scene_trigger",
     "extract_clean_integer_token",
     "has_unbounded_pure_digit_material_lines",
     "parse_basic_material_bar",

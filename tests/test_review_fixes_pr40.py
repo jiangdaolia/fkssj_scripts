@@ -1011,7 +1011,7 @@ async def test_stage4_checks_recipe_detail_ocr_stock_cap_and_materials_before_cl
     tmp_path: Path,
 ) -> None:
     """选中配方后、点击生产按钮前，必须先读详情卡 OCR：库存满上限或任一原料不足时安全跳过，绝不盲点生产按钮。"""
-    from backend.engine.core import CycleContext, StageSlot
+    from backend.engine.core import CycleContext
     from backend.engine.modules.island.factory import IslandFactoryModule
     from backend.engine.pipeline_types import FactoryBuildingSnapshot
     from backend.engine.protocol import EngineSink
@@ -1129,7 +1129,7 @@ async def test_stage4_checks_recipe_detail_ocr_stock_cap_and_materials_before_cl
     ctx.long_craft_gaps = {"布匹": 1, "长绳": 1, "粗纸": 1}
     ctx.long_craft_gaps_by_building = {"材料厂": {"布匹": 1, "长绳": 1, "粗纸": 1}}
 
-    await fac_mod.execute_stage(StageSlot.PRODUCTION, ctx)
+    await fac_mod.execute_task("island.factory:produce", ctx)
 
     produce_labels = [c.label for c in bundle.raw_input.clicks if "stage4:produce:" in c.label]
     # 布匹（原料不足）与长绳（库存满上限）绝不能发出任何点击生产按钮的动作，仅粗纸允许点击生产
@@ -1153,10 +1153,16 @@ async def test_stage3_return_hud_gate_breaker_aborts_immediately_and_never_runs_
     """阶段 3 返基地后干净 HUD 门禁触发安全熔断时，必须立即中止并上抛熔断结果，绝不继续执行阶段 4-6。"""
     from backend.engine.core import (
         BaseGameplayModule,
-        CycleOrchestrator,
+        CycleContext,
+        FinishScope,
         ModuleDescriptor,
         ModuleRegistry,
-        StageSlot,
+        PriorityTier,
+        SharedResourceLedger,
+        TaskDescriptor,
+        TaskExecutionOutcome,
+        TaskRole,
+        TaskScheduler,
     )
     from backend.engine.modules.island.gather import (
         GATHER_AUTO_GEAR_ROI,
@@ -1289,6 +1295,11 @@ async def test_stage3_return_hud_gate_breaker_aborts_immediately_and_never_runs_
     bundle.ocr._resolver = _ocr
 
     desired_cfg = {
+        "basic": {
+            "taskPriorities": {
+                "P1": ["island.gather.salvage:collect"],
+            }
+        },
         "gather": {"salvage": True, "fishing": True, "diving": False, "floater": False},
         "island": {
             "farm": {"enabled": False},
@@ -1303,38 +1314,66 @@ async def test_stage3_return_hud_gate_breaker_aborts_immediately_and_never_runs_
     }
     stage4_called = {"n": 0}
 
-    class _Stage4ProbeModule(BaseGameplayModule):
+    class _DownstreamProbeModule(BaseGameplayModule):
         descriptor = ModuleDescriptor(
             module_id="island.factory",
             target_card="工厂",
-            stage_slots=(StageSlot.PRODUCTION,),
             priority=20,
         )
+        tasks = (
+            TaskDescriptor(
+                task_id="island.factory:produce",
+                display_name="工厂排产",
+                role=TaskRole.STANDALONE,
+                default_tier=PriorityTier.P3,
+                default_order=200,
+                finish_scope=FinishScope.CYCLE,
+            ),
+        )
 
-        async def execute_stage(self, stage: StageSlot, ctx: Any) -> None:
-            _ = stage, ctx
+        async def execute_task(self, task_id: str, ctx: Any) -> TaskExecutionOutcome:
+            _ = (task_id, ctx)
             stage4_called["n"] += 1
+            return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
 
     registry = ModuleRegistry(
         [
             IslandSalvageModule(exit_settle_s=0.0),
             IslandFishingModule(exit_settle_s=0.0),
-            _Stage4ProbeModule(),
+            _DownstreamProbeModule(),
         ]
     )
     projection = project_scheduling_config(desired_cfg, module_registry=registry)
     safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch=epoch, sink=sink)
-    orch = CycleOrchestrator(
+    ledger = SharedResourceLedger(
         registry=registry,
+        projection=projection,
+        desired_config=desired_cfg,
+        degradation=safety.degradation,
+    )
+    scheduler = TaskScheduler(registry=registry, ledger=ledger)
+    ctx = CycleContext.for_snapshot(
+        account_id=account_id,
+        epoch=epoch,
+        desired_config=desired_cfg,
+        projection=projection,
+        sink=sink,
         ports=bundle.ports,
         safety=safety,
-        sink=sink,
-        account_id=account_id,
-        projection=projection,
-        verify_hud_on_gather_return=True,
+        degradation=safety.degradation,
+        registered_module_ids=registry.module_ids,
     )
+    ctx.ledger = ledger
+    ctx.verify_hud_on_gather_return = True
 
-    outcome = await orch.run_guarded_cycle(desired_config=desired_cfg)
+    async def _run_breaker_body(_attempt: int) -> CycleContext:
+        await scheduler.hydrate(ctx)
+        await scheduler.drain_until_quiescent(ctx)
+        return ctx
+
+    outcome = await safety.run_guarded_cycle(
+        _run_breaker_body, desired_config=desired_cfg
+    )
     assert outcome.status == "circuit_breaker"
     assert stage4_called["n"] == 0
     # 拾荒返基地已熔断 -> 绝不会继续进入钓鱼子场景

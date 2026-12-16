@@ -1,4 +1,73 @@
-import type { CapabilityStatus, EngineType, RoleCardSummary, RoleRuntimeFields } from './console'
+import type {
+  CapabilityStatus,
+  EngineType,
+  RoleCardSummary,
+  RoleRuntimeFields,
+  SchedulerNextWakeKind,
+  SchedulerQueueState,
+} from './console'
+
+export type SchedulerTaskState = 'ready' | 'running' | 'waiting' | 'suspended' | 'finished'
+
+export type SchedulerPriorityTier = 'P0' | 'P1' | 'P2' | 'P3'
+
+export type SchedulerLedgerFreshness = 'stale' | 'fresh'
+
+export interface SchedulerBootstrapTaskPayload {
+  taskId: string
+  displayName: string
+  state: SchedulerTaskState | string
+  reason?: string
+  waitSummary?: string
+  canPause?: boolean
+  canClearDegraded?: boolean
+}
+
+export interface SchedulerTaskPayload {
+  taskId: string
+  groupId?: string
+  displayName: string
+  state: SchedulerTaskState | string
+  reason?: string
+  configuredTier?: SchedulerPriorityTier | string | null
+  effectiveTier?: SchedulerPriorityTier | string | null
+  inheritedFrom?: string | null
+  waitSummary?: string
+  wakeAtMs?: number | null
+  canPause?: boolean
+  canClearDegraded?: boolean
+}
+
+export interface SchedulerSnapshotPayload {
+  queueState: SchedulerQueueState | string
+  runningTaskId?: string | null
+  runningDisplayName?: string | null
+  ledgerFreshness?: SchedulerLedgerFreshness | string
+  nextWakeAtMs?: number | null
+  nextWakeKind?: SchedulerNextWakeKind
+  tasks?: SchedulerTaskPayload[]
+  bootstrapTasks?: SchedulerBootstrapTaskPayload[]
+}
+
+export interface SetTaskPausedResponse {
+  accountId: number
+  targetId: string
+  paused: boolean
+  affectedTaskIds: string[]
+  pausedTasks: string[]
+  scheduler: SchedulerSnapshotPayload | null
+  revision: number
+}
+
+export interface ClearTaskDegradationResponse {
+  accountId: number
+  targetId: string
+  cleared: boolean
+  clearedTaskIds: string[]
+  message?: string
+  scheduler: SchedulerSnapshotPayload | null
+  revision: number
+}
 
 export interface CardPreferences {
   version: number
@@ -173,6 +242,7 @@ export interface EvtStatePayload extends RoleRuntimeFields {
   cardPrefs?: CardPreferences
   roleCard?: RoleCardSummary
   roleEntities?: Record<string, any> | null
+  scheduler?: SchedulerSnapshotPayload | null
   modules: Record<string, RawModuleState>
 }
 
@@ -241,6 +311,7 @@ export interface RuntimeProjectionState extends RoleRuntimeFields {
   capabilities: Record<string, CapabilityStatus>
   roleCard: RoleCardSummary | null
   roleEntities: Record<string, any> | null
+  scheduler: SchedulerSnapshotPayload | null
   modules: Record<string, RawModuleState>
   chat: ChatStateProjection
 }
