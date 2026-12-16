@@ -255,70 +255,6 @@ def _status_chip_color(run_status: str) -> str:
     return "blue"
 
 
-def observe_clean_hud_baseline(
-    ctx: CycleContext,
-    *,
-    hud_frame: CapturedFrame | None = None,
-    force: bool = False,
-) -> tuple[TopBarObservation | None, dict[str, BasicMaterialStatus]]:
-    """波次 `stale -> fresh` 干净主界面零点击前置观测：读取顶栏属性与 7 类基础原料水位并同步共享账本。"""
-    raise_if_interrupted(ctx)
-    if ctx.ports is None:
-        return ctx.top_bar, dict(ctx.material_statuses)
-
-    active_frame = (
-        hud_frame
-        if hud_frame is not None
-        else (
-            ctx.safety.last_clean_hud_frame
-            if (ctx.safety is not None and ctx.safety.last_clean_hud_frame is not None)
-            else capture_frame(ctx)
-        )
-    )
-
-    if force or ctx.top_bar is None:
-        top_lines = ocr_roi(ctx, active_frame, TOP_BAR_ROI, roi_name="top_bar")
-        ctx.top_bar = parse_top_bar_lines(top_lines)
-
-    if force or not ctx.material_statuses_sampled or len(ctx.material_statuses) < 7:
-        working_stock = extract_free_working_stock(ctx)
-        physical_fallback = dict(ctx.stock)
-        for k, v in working_stock.items():
-            physical_fallback.setdefault(
-                k, v + max(0, int(ctx.reserved_inventory.get(k, 0)))
-            )
-
-        bar_lines = ocr_roi(
-            ctx, active_frame, RAW_MATERIAL_BAR_ROI, roi_name="basic_materials_bar"
-        )
-        cached_caps = ctx.material_cap_cache.get_caps(epoch=ctx.epoch)
-        statuses = parse_basic_material_bar(
-            bar_lines,
-            fallback_stock=physical_fallback,
-            gatherable_gaps=ctx.gatherable_net_gaps,
-            frame_bgr=active_frame.frame_bgr,
-            cached_caps=cached_caps,
-        )
-        for mat_name, st in statuses.items():
-            if st.owned is not None:
-                rsv = max(0, int(ctx.reserved_inventory.get(mat_name, 0)))
-                working_stock[mat_name] = max(0, int(st.owned) - rsv)
-
-        sync_working_stock_to_context(ctx, working_stock)
-        ctx.material_statuses = statuses
-        ctx.all_raw_full = bool(statuses) and all(st.is_full for st in statuses.values())
-        ctx.material_statuses_sampled = True
-
-        if ctx.ledger is not None:
-            for mat_name, st in statuses.items():
-                if st.owned is not None:
-                    ctx.ledger.observe_live_stock(mat_name, st.owned)
-                if st.is_full:
-                    ctx.ledger.mark_stock_capped(mat_name, is_raw_full=True)
-
-    return ctx.top_bar, dict(ctx.material_statuses)
-
-
 _REDUCTION_SEMANTIC_KEYWORDS: tuple[str, ...] = (
     "减少",
     "缩减",
@@ -376,9 +312,9 @@ def _resolve_top_bar_from_ctx(ctx: TaskExecutionContext | CycleContext) -> TopBa
         tb_fact = fact_store.get_value(FACT_HUD_TOP_BAR)
         if isinstance(tb_fact, TopBarObservation):
             return tb_fact
-    legacy = ctx.as_legacy_cycle_context() if hasattr(ctx, "as_legacy_cycle_context") else ctx
-    if legacy is not None and getattr(legacy, "top_bar", None) is not None:
-        return legacy.top_bar
+    stage0 = ctx.get_module_output("island.basic") if hasattr(ctx, "get_module_output") else None
+    if isinstance(stage0, Stage0Result) and stage0.top_bar is not None:
+        return stage0.top_bar
     return TopBarObservation()
 
 
@@ -426,12 +362,6 @@ def _sync_calibration_outputs(
         legacy.day_key = day_key
         if daily_ledger is not None:
             legacy.daily_ledger = dict(daily_ledger)
-        legacy.calibration = calibration
-        legacy.predicted_instant_items = set(calibration.predicted_instant_items)
-        legacy.observed_instant_items.update(calibration.observed_instant_items)
-        if top_bar and legacy.top_bar is None:
-            legacy.top_bar = top_bar
-        legacy.set_module_output("island.basic", stage0_out)
 
 
 class IslandBasicCalibrationTask(BaseAutonomousTask):
@@ -443,7 +373,6 @@ class IslandBasicCalibrationTask(BaseAutonomousTask):
         role=TaskRole.BOOTSTRAP,
         default_order=10,
         finish_scope=FinishScope.DAILY,
-        requires_fresh_ledger=False,
         preemptible=False,
         watched_config_paths=(("basic", "hostingTime"),),
         requires_facts=(
@@ -876,40 +805,6 @@ class IslandBasicModule(BaseGameplayModule):
     def task_descriptors(self) -> tuple[TaskDescriptor, ...]:
         return (self._calibration_unit.descriptor,)
 
-    def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
-        if task_id != "island.basic:calibration":
-            return TaskEligibility.disabled(f"未知任务: {task_id}")
-        return self._calibration_unit.evaluate_eligibility(EligibilityView.from_context(ctx))
-
-    async def execute_task(
-        self, task_id: str, ctx: CycleContext
-    ) -> TaskExecutionOutcome:
-        if task_id != "island.basic:calibration":
-            return TaskExecutionOutcome.completed(
-                finish_scope=FinishScope.DAILY, made_progress=False
-            )
-        from backend.engine.core.executor import TaskPipelineExecutor
-
-        report = await TaskPipelineExecutor().run_task_unit(
-            self._calibration_unit,
-            ctx,
-            skip_preflight=True,
-            module_card=self.descriptor.target_card,
-        )
-        return report.outcome
-
-    async def recover_to_clean_hud(self, task_id: str, ctx: CycleContext) -> None:
-        _ = task_id
-        task_ctx = ctx.to_task_context(module_id=self.descriptor.module_id)
-        await self._calibration_unit.withdraw(
-            task_ctx, reason=WithdrawReason.RECOVERABLE_ERROR
-        )
-        if ctx.safety is not None:
-            await ctx.safety.resolve_connectivity_and_hud(
-                desired_config=ctx.desired_config,
-                stage="task_recover_island_basic_calibration",
-            )
-
     def build_card(self, ctx: CycleContext) -> CardContribution:
         now_ms = ctx.now_ms()
         run_status = ctx.run_status
@@ -940,11 +835,15 @@ class IslandBasicModule(BaseGameplayModule):
         else:
             wake_desc = "活跃执勤中"
 
-        cal = ctx.calibration
-        if cal is None and getattr(ctx, "fact_store", None) is not None:
+        cal: FixedReductionCalibration | None = None
+        if getattr(ctx, "fact_store", None) is not None:
             fact_cal = ctx.fact_store.get_value(FACT_BASIC_FIXED_REDUCTION)
             if isinstance(fact_cal, FixedReductionCalibration):
                 cal = fact_cal
+        if cal is None:
+            out_cal = ctx.get_module_output("island.basic:calibration")
+            if isinstance(out_cal, FixedReductionCalibration):
+                cal = out_cal
         cal_chip = f"-{cal.total_fixed_reduction_secs}s" if (cal and cal.calibrated) else "待校准"
         cal_detail = (
             f"指挥中心 {cal.command_center_secs}s + 藏品 {cal.collection_secs}s = "
@@ -963,11 +862,15 @@ class IslandBasicModule(BaseGameplayModule):
         )
         degraded_text = "、".join(degraded_names) if degraded_names else "无"
 
-        tb = ctx.top_bar
-        if tb is None and getattr(ctx, "fact_store", None) is not None:
+        tb: TopBarObservation | None = None
+        if getattr(ctx, "fact_store", None) is not None:
             fact_tb = ctx.fact_store.get_value(FACT_HUD_TOP_BAR)
             if isinstance(fact_tb, TopBarObservation):
                 tb = fact_tb
+        if tb is None:
+            stage0_out = ctx.get_module_output("island.basic")
+            if isinstance(stage0_out, Stage0Result) and stage0_out.top_bar is not None:
+                tb = stage0_out.top_bar
         kv_list: list[dict[str, Any]] = [
             {"label": "绑定窗口", "value": ctx.window_title or "本机真实视觉引擎"},
             {"label": "当前会话 Epoch", "value": ctx.epoch},
@@ -1049,7 +952,6 @@ __all__ = [
     "TOP_BAR_ROI",
     "format_shanghai_hhmmss",
     "next_hosting_window_open_ms",
-    "observe_clean_hud_baseline",
     "parse_duration_seconds",
     "parse_reduction_bonus_lines",
     "parse_top_bar_lines",

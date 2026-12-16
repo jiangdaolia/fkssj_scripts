@@ -363,9 +363,6 @@ def _resolve_farm_plots_fact(
             ),
             degraded=bool(raw_fact.get("degraded", False)),
         )
-    legacy = _legacy_ctx(ctx)
-    if legacy is not None and legacy.farm_harvest is not None:
-        return legacy.farm_harvest
     out_snap = ctx.get_module_output("island.farm:harvest")
     if isinstance(out_snap, FarmHarvestSnapshot):
         return out_snap
@@ -519,7 +516,6 @@ _FARM_HARVEST_DESCRIPTOR = TaskDescriptor(
     role=TaskRole.BOOTSTRAP,
     default_order=30,
     finish_scope=FinishScope.CYCLE,
-    requires_fresh_ledger=False,
     preemptible=True,
     watched_config_paths=(
         ("island", "farm", "enabled"),
@@ -542,7 +538,6 @@ _FARM_REPLANT_DESCRIPTOR = TaskDescriptor(
     default_tier=PriorityTier.P2,
     default_order=10,
     finish_scope=FinishScope.CYCLE,
-    requires_fresh_ledger=True,
     supplies_categories=("crop",),
     preemptible=True,
     watched_config_paths=(
@@ -606,20 +601,15 @@ class FarmHarvestTask(BaseAutonomousTask):
         already_applied_growing = (
             isinstance(prev_wave, dict) and bool(prev_wave.get("growing_applied", False))
         )
-        if not already_applied_growing:
-            if legacy is not None:
-                for crop_name, qty in growing_yield.items():
-                    legacy.in_progress[crop_name] = legacy.in_progress.get(crop_name, 0) + qty
-            elif ctx.ledger is not None and growing_yield:
-                ctx.ledger.record_stock_delta({}, in_progress_deltas=growing_yield)
+        if not already_applied_growing and ctx.ledger is not None and growing_yield:
+            ctx.ledger.record_stock_delta({}, in_progress_deltas=growing_yield)
 
         if not farm_cfg.enabled:
             snap = FarmHarvestSnapshot(
                 enabled=False,
                 growing_crop_yield_from_ledger=growing_yield,
             )
-            if legacy is not None:
-                legacy.farm_harvest = snap
+            ctx.set_module_output("island.farm:harvest", snap)
             return EntryVerificationResult.failed(
                 "网页配置农田总开关未开启", target_name="农田"
             )
@@ -630,8 +620,7 @@ class FarmHarvestTask(BaseAutonomousTask):
                 growing_crop_yield_from_ledger=growing_yield,
                 degraded=True,
             )
-            if legacy is not None:
-                legacy.farm_harvest = snap
+            ctx.set_module_output("island.farm:harvest", snap)
             return EntryVerificationResult.failed("农田建筑已局部降级", target_name="农田")
 
         _ensure_stage1_camera_reset_farm(ctx)
@@ -666,8 +655,7 @@ class FarmHarvestTask(BaseAutonomousTask):
                 growing_crop_yield_from_ledger=growing_yield,
                 degraded=True,
             )
-            if legacy is not None:
-                legacy.farm_harvest = snap
+            ctx.set_module_output("island.farm:harvest", snap)
             return EntryVerificationResult.failed(
                 reason_msg,
                 target_name="农田",
@@ -943,28 +931,18 @@ class FarmHarvestTask(BaseAutonomousTask):
             },
         )
 
-        if legacy is not None:
-            legacy.stock.update(crop_stock)
-            if seed_stock:
-                legacy.stock.update(seed_stock)
-            legacy.farm_harvest = snap
-            legacy.farm_replant = None
+        ctx.set_module_output("island.farm:replant", None)
 
         if ctx.ledger is not None:
             merged_stock = dict(ctx.ledger.stock)
-            if legacy is not None:
-                merged_stock.update(legacy.stock)
             merged_stock.update(crop_stock)
             if seed_stock:
                 merged_stock.update(seed_stock)
             merged_in_prog = dict(ctx.ledger.in_progress)
-            if legacy is not None:
-                merged_in_prog.update(legacy.in_progress)
             ctx.ledger.set_inventory_snapshot(
                 stock=merged_stock,
                 in_progress=merged_in_prog,
             )
-            _sync_legacy_from_ledger(ctx)
 
         event = (
             TaskEventContribution(
@@ -1102,12 +1080,11 @@ class FarmReplantTask(BaseAutonomousTask):
                 wave_state["harvest_released"] = True
 
         ledger_stock = dict(ctx.ledger.stock) if ctx.ledger is not None else {}
-        legacy_stock = dict(legacy.stock) if legacy is not None else {}
 
         seed_stock: dict[str, int] = {}
         for crop_name in CANONICAL_CROP_ORDER:
             s_name = f"{crop_name}种子"
-            if s_name in working_stock or s_name in ledger_stock or s_name in legacy_stock:
+            if s_name in working_stock or s_name in ledger_stock:
                 seed_stock[s_name] = max(0, int(working_stock.get(s_name, 0)))
             elif s_name in stage1_farm.seed_stock:
                 seed_stock[s_name] = max(0, int(stage1_farm.seed_stock[s_name]))
@@ -1140,7 +1117,7 @@ class FarmReplantTask(BaseAutonomousTask):
             gaps = (
                 dict(ctx.ledger.gap_plan.farm_crop_gaps)
                 if (ctx.ledger is not None and ctx.ledger.gap_plan is not None)
-                else (dict(legacy.farm_crop_gaps) if legacy is not None else {})
+                else {}
             )
             ordered_crops = [c for c in priority_order if c in gaps] + [
                 c for c in gaps if c not in priority_order
@@ -1239,8 +1216,6 @@ class FarmReplantTask(BaseAutonomousTask):
                 plant_mode=farm_cfg.plant_mode,
                 skipped_reason="planting_disabled",
             )
-            if legacy is not None:
-                legacy.farm_replant = res
             ctx.set_module_output("island.farm:replant", res)
             return EntryVerificationResult.failed(
                 "网页配置农田补种开关未开启", target_name="农田"
@@ -1254,8 +1229,6 @@ class FarmReplantTask(BaseAutonomousTask):
                 degraded=True,
                 skipped_reason="farm_degraded",
             )
-            if legacy is not None:
-                legacy.farm_replant = res
             ctx.set_module_output("island.farm:replant", res)
             return EntryVerificationResult.failed("农田建筑已局部降级", target_name="农田")
 
@@ -1336,9 +1309,8 @@ class FarmReplantTask(BaseAutonomousTask):
                 available_empty_plots=0,
                 skipped_reason="no_empty_plots",
             )
-            if legacy is not None and legacy.farm_replant is None:
-                legacy.farm_replant = res
-            ctx.set_module_output("island.farm:replant", res)
+            if ctx.get_module_output("island.farm:replant") is None:
+                ctx.set_module_output("island.farm:replant", res)
             return TaskExecutionDraft.completed(
                 finish_scope=FinishScope.CYCLE,
                 claimed_made_progress=False,
@@ -1356,14 +1328,10 @@ class FarmReplantTask(BaseAutonomousTask):
                     now_ms=live_now_ms(ctx),  # type: ignore[arg-type]
                 )
                 wave_state["harvest_released"] = True
-                if released_in_progress_deltas:
-                    if ctx.ledger is not None:
-                        ctx.ledger.record_stock_delta(
-                            {}, in_progress_deltas=released_in_progress_deltas
-                        )
-                    elif legacy is not None:
-                        for c_k, d_v in released_in_progress_deltas.items():
-                            legacy.in_progress[c_k] = max(0, legacy.in_progress.get(c_k, 0) + d_v)
+                if released_in_progress_deltas and ctx.ledger is not None:
+                    ctx.ledger.record_stock_delta(
+                        {}, in_progress_deltas=released_in_progress_deltas
+                    )
 
             wave_state["replant_runs"] = int(wave_state.get("replant_runs", 0)) + 1
 
@@ -1380,7 +1348,6 @@ class FarmReplantTask(BaseAutonomousTask):
                     establishes_reservation=False,
                     wake_bundles=wake_bundles,
                 )
-                _sync_legacy_from_ledger(ctx)
                 wait_summary = ctx.ledger.format_requester_wait_summary(
                     self.descriptor.task_id
                 ) or (
@@ -1394,9 +1361,8 @@ class FarmReplantTask(BaseAutonomousTask):
                     skipped_reason="waiting_seed_factory",
                     persisted_farm_plots=existing_plots_raw,
                 )
-                if legacy is not None and legacy.farm_replant is None:
-                    legacy.farm_replant = res
-                ctx.set_module_output("island.farm:replant", res)
+                if ctx.get_module_output("island.farm:replant") is None:
+                    ctx.set_module_output("island.farm:replant", res)
                 return TaskExecutionDraft.waiting_resource(
                     wait_summary=wait_summary,
                     claimed_made_progress=False,
@@ -1409,7 +1375,6 @@ class FarmReplantTask(BaseAutonomousTask):
                     for c_name, c_gap in list(ctx.ledger.gap_plan.farm_crop_gaps.items()):
                         if c_gap.net_gap > 0:
                             ctx.ledger.mark_no_progress(item=c_name)
-                _sync_legacy_from_ledger(ctx)
 
             res = FarmReplantResult(
                 enabled=True,
@@ -1418,9 +1383,8 @@ class FarmReplantTask(BaseAutonomousTask):
                 skipped_reason="no_seed_or_demand_to_plant",
                 persisted_farm_plots=existing_plots_raw,
             )
-            if legacy is not None and legacy.farm_replant is None:
-                legacy.farm_replant = res
-            ctx.set_module_output("island.farm:replant", res)
+            if ctx.get_module_output("island.farm:replant") is None:
+                ctx.set_module_output("island.farm:replant", res)
             is_clean_noop = not missing_seeds
             return TaskExecutionDraft.completed(
                 finish_scope=FinishScope.CYCLE,
@@ -1585,12 +1549,6 @@ class FarmReplantTask(BaseAutonomousTask):
                     {seed_item: -1},
                     in_progress_deltas=in_prog_patch,
                 )
-                _sync_legacy_from_ledger(ctx)
-            elif legacy is not None:
-                working_stock[seed_item] = max(0, working_stock.get(seed_item, 0) - 1)
-                sync_working_stock_to_context(legacy, working_stock)
-                for c_k, d_v in in_prog_patch.items():
-                    legacy.in_progress[c_k] = max(0, legacy.in_progress.get(c_k, 0) + d_v)
 
             planted_by_crop_now[crop_name] = planted_by_crop_now.get(crop_name, 0) + 1
             planted_records_now.append(
@@ -1610,11 +1568,7 @@ class FarmReplantTask(BaseAutonomousTask):
                     preempted_now = True
                 break
 
-        prev_replant = (
-            legacy.farm_replant
-            if legacy is not None
-            else ctx.get_module_output("island.farm:replant")
-        )
+        prev_replant = ctx.get_module_output("island.farm:replant")
         if not isinstance(prev_replant, FarmReplantResult):
             prev_replant = None
 
@@ -1637,8 +1591,6 @@ class FarmReplantTask(BaseAutonomousTask):
             planted_by_crop=merged_by_crop,
             persisted_farm_plots=dict(saved_state.get("farmPlots") or {}),
         )
-        if legacy is not None:
-            legacy.farm_replant = replant_res
         ctx.set_module_output("island.farm:replant", replant_res)
 
         event = (
@@ -1762,52 +1714,17 @@ class IslandFarmModule(BaseGameplayModule):
     def task_units(self) -> tuple[AutonomousTaskUnit, ...]:
         return self._units
 
-    def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
-        view = ctx if isinstance(ctx, EligibilityView) else EligibilityView.from_context(ctx)
-        for unit in self._units:
-            if unit.descriptor.task_id == task_id:
-                return unit.evaluate_eligibility(view)
-        raise ValueError(f"未知的农田调度任务 task_id: {task_id!r}")
-
-    async def recover_to_clean_hud(self, task_id: str, ctx: CycleContext) -> bool:
-        _ = task_id
-        if ctx.ports is None:
-            return False
-        frame = capture_frame(ctx)
-        _dismiss_shortage_modal_farm(ctx, frame, label="task:farm:recover_shortage")
-        _close_farm_if_not_clean_hud(ctx, frame, label="task:farm:recover_close")
-        return True
-
-    async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-        target_unit: AutonomousTaskUnit | None = None
-        for unit in self._units:
-            if unit.descriptor.task_id == task_id:
-                target_unit = unit
-                break
-        if target_unit is None:
-            raise ValueError(f"未知的农田调度任务 task_id: {task_id!r}")
-        executor = TaskPipelineExecutor(
-            config=TaskPipelineConfig(enforce_hud_gates=False)
-        )
-        report = await executor.run_task_unit(
-            target_unit,
-            ctx,
-            skip_preflight=True,
-            module_card=self.descriptor.target_card,
-        )
-        return report.outcome
-
     def build_card(self, ctx: CycleContext) -> CardContribution:
         now_ms = ctx.now_ms()
         projection = ctx.projection
-        s1_farm = ctx.farm_harvest or (
+        s1_farm = (
             ctx.fact_store.get_value(FACT_FARM_PLOTS)
             if getattr(ctx, "fact_store", None) is not None
             else None
         ) or ctx.get_module_output("island.farm:harvest")
         if not isinstance(s1_farm, FarmHarvestSnapshot):
             s1_farm = None
-        s4_farm = ctx.farm_replant or ctx.get_module_output("island.farm:replant")
+        s4_farm = ctx.get_module_output("island.farm:replant")
         if not isinstance(s4_farm, FarmReplantResult):
             s4_farm = None
         runtime_state = ctx.runtime_state
@@ -1818,13 +1735,14 @@ class IslandFarmModule(BaseGameplayModule):
             0, (s1_farm.empty_plots if s1_farm is not None else 0) - planted
         )
 
+        ledger_stock = getattr(ctx.ledger, "stock", {}) if getattr(ctx, "ledger", None) is not None else {}
         grid_items: list[dict[str, Any]] = []
         if s1_farm is not None:
             for crop_name, qty in s1_farm.crop_stock.items():
                 seed_key = f"{crop_name}种子"
                 seed_qty = (
-                    ctx.stock[seed_key]
-                    if seed_key in ctx.stock
+                    ledger_stock[seed_key]
+                    if seed_key in ledger_stock
                     else s1_farm.seed_stock.get(seed_key)
                 )
                 val_text = f"作物库存 {qty}" + (

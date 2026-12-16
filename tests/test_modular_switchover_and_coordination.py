@@ -272,8 +272,9 @@ async def test_building_and_welfare_facility_bubbles_coordination_no_duplicate_c
     assert len(bubble_clicks) == 1
 
     # 「建筑」卡片必须显示「已收取」（不能被 welfare.daily 抢先写入冷却导致误报 cooldown_active）
-    assert ctx.facility_bubbles is not None
-    assert ctx.facility_bubbles.claimed is True
+    fb_res = ctx.get_module_output("island.building:facility_bubbles")
+    assert fb_res is not None
+    assert fb_res.claimed is True
     cards = assembler.assemble_cards(ctx)
     bldg_headers = {h["label"]: h["value"] for h in cards["建筑"]["layout"]["headerStats"]}
     assert bldg_headers["经验气泡"] == "已收取"
@@ -568,7 +569,8 @@ async def test_resource_composite_card_single_module_degradation_alert_isolation
         and ctx.get_module_output("island.gather.diving").skipped_reason == "warehouse_full"
     )
     assert "island.floater" in ctx.executed_modules
-    assert ctx.floater_result is not None and ctx.floater_result.scanned is True
+    fl_res = ctx.get_module_output("island.floater:scan")
+    assert fl_res is not None and fl_res.scanned is True
 
     cards = CardAssembler(registry).assemble_cards(ctx)
     res_card = cards["资源"]

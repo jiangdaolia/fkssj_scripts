@@ -16,6 +16,7 @@ from backend.vision.calibration import REF_WIN_H, REF_WIN_W
 from backend.vision.ports import OcrLine
 from backend.vision.templates import VisionTemplateStore
 from backend.vision.testing import build_offline_platform_ports
+from tests.helpers.autonomous_stubs import run_module_task_unit
 
 
 def _paste_anchor(frame: np.ndarray, store: VisionTemplateStore, anchor_name: str) -> None:
@@ -115,11 +116,11 @@ async def test_stage1_dynamic_factory_loop_closes_on_start_building_for_13_and_1
     building_ring: list[str],
 ) -> None:
     """阶段 1 经装备厂复位视口，完成农田收割建账、按起点建筑名动态闭合 13/15 座工厂遍历并收取成品与资源收集器。"""
-    from backend.engine.core import CycleContext, ModuleRegistry, SharedResourceLedger
+    from backend.engine.core import CycleContext, FactStore, ModuleRegistry, SharedResourceLedger
     from backend.engine.mock_engine import format_shanghai_day
     from backend.engine.modules.island.building import IslandBuildingModule
-    from backend.engine.modules.island.factory import IslandFactoryModule
-    from backend.engine.modules.island.farm import IslandFarmModule
+    from backend.engine.modules.island.factory import FACT_FACTORY_SNAPSHOT, IslandFactoryModule
+    from backend.engine.modules.island.farm import FACT_FARM_PLOTS, IslandFarmModule
 
     db, sink, account_id = _create_account_and_sink(tmp_path)
     # 预先写入 2 块已知在种玉米地块（单块产额 5 => 在田预估 10）
@@ -258,44 +259,60 @@ async def test_stage1_dynamic_factory_loop_closes_on_start_building_for_13_and_1
         registered_module_ids=frozenset(registry.module_ids),
     )
     ctx.ledger = ledger
+    ctx.fact_store = FactStore.with_builtin_providers(
+        day_key=ctx.day_key,
+        epoch=safety.epoch,
+        clock_fn=bundle.clock.now_ms,
+    )
     await ctx.hydrate_persisted_state()
-    await farm_mod.execute_task("island.farm:harvest", ctx)
-    await factory_mod.execute_task("island.factory:collect", ctx)
-    await bldg_mod.execute_task("island.building:collector", ctx)
+    await run_module_task_unit(farm_mod, "island.farm:harvest", ctx)
+    await run_module_task_unit(factory_mod, "island.factory:collect", ctx)
+    await run_module_task_unit(
+        bldg_mod, "island.building:collector", ctx, enforce_hud_gates=True
+    )
+
+    fac_fact = ctx.fact_store.get_fact(FACT_FACTORY_SNAPSHOT)
+    assert fac_fact is not None and isinstance(fac_fact.value, dict)
+    visited_buildings = fac_fact.value["visited_buildings"]
+    factories = fac_fact.value["factories"]
+    observed_instant_items = set(fac_fact.value.get("observed_instant_items") or ())
+    farm_fact = ctx.fact_store.get_fact(FACT_FARM_PLOTS)
+    farm_harvest = farm_fact.value if farm_fact is not None else ctx.get_module_output("island.farm:harvest")
+    collector = ctx.get_module_output("island.building:collector")
 
     assert any(c.label == "stage1:equip_camera_reset" for c in bundle.raw_input.clicks)
-    assert len(ctx.visited_buildings) == len(building_ring)
-    assert ctx.visited_buildings[0] == "金属厂"
+    assert len(visited_buildings) == len(building_ring)
+    assert visited_buildings[0] == "金属厂"
     if len(building_ring) == 15:
-        assert "饰品厂" in ctx.factories
-        assert "兵工厂" in ctx.factories
-        assert ctx.factories["兵工厂"].short_name == "军工厂"
-        assert ctx.stock["耐火砖"] == 6
-        assert ctx.in_progress["耐火砖"] == 1
-        assert ctx.free_slots_by_building["兵工厂"] == 5
+        assert "饰品厂" in factories
+        assert "兵工厂" in factories
+        assert factories["兵工厂"].short_name == "军工厂"
+        assert ledger.stock["耐火砖"] == 6
+        assert ledger.in_progress["耐火砖"] == 1
+        assert ledger.free_slots_by_building["兵工厂"] == 5
 
     # 金属厂：已点可领取、记录 Stock / InProgress / 空闲槽位、且 3秒 自校准落盘当日实测秒产
-    metal = ctx.factories["金属厂"]
+    metal = factories["金属厂"]
     assert metal.claimed_finished is True
     assert metal.stock["粗铁"] == 14
     assert metal.in_progress["粗铁"] == 2
     assert metal.free_slots == 4
-    assert "粗铁" in ctx.observed_instant_items
+    assert "粗铁" in observed_instant_items
 
-    ledger = db.get_real_engine_daily_ledger(account_id, now_ms=bundle.clock.now_ms())
-    assert "粗铁" in ledger["observedInstantItems"]
+    daily_ledger = db.get_real_engine_daily_ledger(account_id, now_ms=bundle.clock.now_ms())
+    assert "粗铁" in daily_ledger["observedInstantItems"]
 
     # 农田收割 + 台账在田玉米产额（2 块 * 5 = 10）合并进 in_progress
-    assert ctx.farm_harvest is not None
-    assert ctx.farm_harvest.harvested_plots == 2
-    assert ctx.farm_harvest.empty_plots == 3
-    assert ctx.stock["小麦"] == 12
-    assert ctx.stock["小麦种子"] == 8
-    assert ctx.in_progress["玉米"] == 10
-    assert ctx.in_progress["酒精"] == 3
+    assert farm_harvest is not None
+    assert farm_harvest.harvested_plots == 2
+    assert farm_harvest.empty_plots == 3
+    assert ledger.stock["小麦"] == 12
+    assert ledger.stock["小麦种子"] == 8
+    assert ledger.in_progress["玉米"] == 10
+    assert ledger.in_progress["酒精"] == 3
 
     # 资源收集器已收取，且全程零付费黑名单命中
-    assert ctx.collector is not None and ctx.collector.claimed is True
+    assert collector is not None and collector.claimed is True
     assert safety.degradation.list_degraded_buildings() == ()
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
@@ -305,11 +322,11 @@ async def test_stage1_degrades_displaced_building_locally_and_continues_remainin
     tmp_path: Path,
 ) -> None:
     """阶段 1 遇单建筑位移或标题识别失败时，仅当前 epoch 局部降级跳过并落盘脱敏截图，不中断其余工厂与资源收集器。"""
-    from backend.engine.core import CycleContext, ModuleRegistry, SharedResourceLedger
+    from backend.engine.core import CycleContext, FactStore, ModuleRegistry, SharedResourceLedger
     from backend.engine.mock_engine import format_shanghai_day
     from backend.engine.modules.island.building import IslandBuildingModule
-    from backend.engine.modules.island.factory import IslandFactoryModule
-    from backend.engine.modules.island.farm import IslandFarmModule
+    from backend.engine.modules.island.factory import FACT_FACTORY_SNAPSHOT, IslandFactoryModule
+    from backend.engine.modules.island.farm import FACT_FARM_PLOTS, IslandFarmModule
 
     db, sink, account_id = _create_account_and_sink(tmp_path)
     tpl_store = VisionTemplateStore()
@@ -375,16 +392,28 @@ async def test_stage1_degrades_displaced_building_locally_and_continues_remainin
         registered_module_ids=frozenset(registry.module_ids),
     )
     ctx.ledger = ledger
+    ctx.fact_store = FactStore.with_builtin_providers(
+        day_key=ctx.day_key,
+        epoch=safety.epoch,
+        clock_fn=bundle.clock.now_ms,
+    )
     await ctx.hydrate_persisted_state()
-    await farm_mod.execute_task("island.farm:harvest", ctx)
-    await factory_mod.execute_task("island.factory:collect", ctx)
-    await bldg_mod.execute_task("island.building:collector", ctx)
+    await run_module_task_unit(farm_mod, "island.farm:harvest", ctx)
+    await run_module_task_unit(factory_mod, "island.factory:collect", ctx)
+    await run_module_task_unit(
+        bldg_mod, "island.building:collector", ctx, enforce_hud_gates=True
+    )
 
-    assert "金属厂" in ctx.factories
-    assert "材料厂" in ctx.factories
-    assert ctx.stock["布匹"] == 18
+    fac_fact = ctx.fact_store.get_fact(FACT_FACTORY_SNAPSHOT)
+    assert fac_fact is not None and isinstance(fac_fact.value, dict)
+    factories = fac_fact.value["factories"]
+    collector = ctx.get_module_output("island.building:collector")
+
+    assert "金属厂" in factories
+    assert "材料厂" in factories
+    assert ledger.stock["布匹"] == 18
     assert len(safety.degradation.list_degraded_buildings()) == 1
     assert safety.run_status != "error"
     assert safety.degradation.build_module_alert("工厂") is not None
-    assert ctx.collector is not None and ctx.collector.claimed is True
+    assert collector is not None and collector.claimed is True
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)

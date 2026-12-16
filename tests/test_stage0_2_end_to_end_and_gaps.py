@@ -43,6 +43,7 @@ from backend.vision.calibration import REF_WIN_H, REF_WIN_W
 from backend.vision.ports import OcrLine
 from backend.vision.templates import VisionTemplateStore
 from backend.vision.testing import build_offline_platform_ports
+from tests.helpers.autonomous_stubs import run_module_task_unit
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
@@ -270,27 +271,38 @@ async def test_stage2_topological_net_gap_deducts_in_progress_and_farm_ledger_an
         clock_fn=bundle.clock.now_ms,
     )
     fact_store.set_fact(
+        "island.basic:fixed_reduction",
+        cal,
+        scope=FactScope.DAILY,
+        producer_task_id="island.basic:calibration",
+        observed_at_ms=bundle.clock.now_ms(),
+        day_key=ctx.day_key,
+    )
+    fact_store.set_fact(
+        "island.farm:plots",
+        FarmHarvestSnapshot(
+            enabled=True,
+            growing_crop_yield_from_ledger={"小麦": 5} if with_farm_ledger_wheat else {},
+        ),
+        scope=FactScope.WAVE,
+        producer_task_id="island.farm:harvest",
+        observed_at_ms=bundle.clock.now_ms(),
+        day_key=ctx.day_key,
+    )
+    fact_store.set_fact(
         "island.factory:snapshot",
         {"stock": {"海藻酒": 1, "衣服": 0}},
         scope=FactScope.WAVE,
         producer_task_id="island.factory:collect",
         observed_at_ms=bundle.clock.now_ms(),
+        day_key=ctx.day_key,
     )
     ctx.fact_store = fact_store
     await ctx.hydrate_persisted_state()
-    ctx.calibration = cal
-    ctx.predicted_instant_items = set(predicted_instant)
-    ctx.farm_harvest = FarmHarvestSnapshot(
-        enabled=True,
-        growing_crop_yield_from_ledger={"小麦": 5} if with_farm_ledger_wheat else {},
-    )
-    ctx.stock = {"海藻酒": 1, "衣服": 0}
-    ctx.in_progress = in_prog
-    ctx.free_slots_by_building = {"海产厨房": 5, "农作物厨房": 5}
     ledger.set_inventory_snapshot(
-        stock=ctx.stock,
+        stock={"海藻酒": 1, "衣服": 0},
         in_progress=in_prog,
-        free_slots_by_building=ctx.free_slots_by_building,
+        free_slots_by_building={"海产厨房": 5, "农作物厨房": 5},
         effective_instant_items=predicted_instant,
     )
     ledger.mark_fresh()
@@ -298,24 +310,41 @@ async def test_stage2_topological_net_gap_deducts_in_progress_and_farm_ledger_an
     sync_context_from_shared_ledger(ctx)
     cargo_mod = registry.get("island.cargo")
     assert cargo_mod is not None
-    await cargo_mod.execute_task("island.cargo:berth_1", ctx)
+    await run_module_task_unit(
+        cargo_mod, "island.cargo:berth_1", ctx, enforce_hud_gates=True
+    )
     ledger.recompute()
     sync_context_from_shared_ledger(ctx)
+    assert ledger.gap_plan is not None
+    plan = ledger.gap_plan
+    instant_craft_gaps = {
+        k: v for k, v in plan.factory_net_gaps.items() if k in predicted_instant
+    }
+    long_craft_gaps = {
+        k: v for k, v in plan.factory_net_gaps.items() if k not in predicted_instant
+    }
+    instant_craft_gaps_by_building = {
+        b: {k: v for k, v in m.items() if k in predicted_instant}
+        for b, m in plan.factory_gaps_by_building.items()
+    }
+    instant_craft_gaps_by_building = {
+        b: m for b, m in instant_craft_gaps_by_building.items() if m
+    }
 
     # 海藻酒：未满足 3 - 在产 1 = 净缺口 2；酒精：2*1 - 在产 1 = 净缺口 1；衣服：未满足 2 = 净缺口 2
-    assert ctx.long_craft_gaps["海藻酒"] == 2
-    assert ctx.long_craft_gaps["酒精"] == 1
-    assert ctx.long_craft_gaps["衣服"] == 2
+    assert long_craft_gaps["海藻酒"] == 2
+    assert long_craft_gaps["酒精"] == 1
+    assert long_craft_gaps["衣服"] == 2
 
     # 衣服净缺口 2 -> 展开 布匹 x2 与 鱼肠线 x2 -> 均命中当日秒产清单，必须分流到 instant_craft_gaps！
-    assert ctx.instant_craft_gaps == {"布匹": 2, "鱼肠线": 2}
-    assert ctx.instant_craft_gaps_by_building == {
+    assert instant_craft_gaps == {"布匹": 2, "鱼肠线": 2}
+    assert instant_craft_gaps_by_building == {
         "材料厂": {"布匹": 2},
         "切鱼厂": {"鱼肠线": 2},
     }
 
     # 基础原料净缺口：海藻(2*6=12), 玻璃(1*20=20), 木材(1*20=20), 塑料(2*10=20), 碎布(2*20=40), 鱼(2*20=40)
-    assert ctx.gatherable_net_gaps == {
+    assert plan.gatherable_net_gaps == {
         "海藻": 12,
         "玻璃": 20,
         "木材": 20,
@@ -326,15 +355,15 @@ async def test_stage2_topological_net_gap_deducts_in_progress_and_farm_ledger_an
 
     if with_farm_ledger_wheat:
         # 农田台账 1 块小麦产额 5 覆盖酒精所需 3 小麦 -> 农田净缺口为 0，不触发小麦种子/绿洲原种需求
-        assert ctx.farm_crop_gaps == {}
-        assert "小麦种子" not in ctx.long_craft_gaps
-        assert ctx.restricted_raw_needs == {}
+        assert plan.farm_crop_gaps == {}
+        assert "小麦种子" not in long_craft_gaps
+        assert plan.restricted_raw_needs == {}
     else:
         # 冷启动未知云朵保守按 0 -> 小麦净缺口 3 -> 需 1 块地 -> 触发 1 个小麦种子 -> 需 1700 绿洲原种
-        assert ctx.farm_crop_gaps["小麦"].net_gap == 3
-        assert ctx.farm_crop_gaps["小麦"].plots_needed == 1
-        assert ctx.long_craft_gaps["小麦种子"] == 1
-        assert ctx.restricted_raw_needs == {"绿洲原种": 1700}
+        assert plan.farm_crop_gaps["小麦"].net_gap == 3
+        assert plan.farm_crop_gaps["小麦"].plots_needed == 1
+        assert long_craft_gaps["小麦种子"] == 1
+        assert plan.restricted_raw_needs == {"绿洲原种": 1700}
 
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
@@ -459,16 +488,19 @@ async def test_stage2_resident_filters_and_trade_daily_load_limit(tmp_path: Path
     )
     ctx.fact_store = fact_store_flt
     await ctx.hydrate_persisted_state()
-    ctx.stock = {"酒精": 5, "小麦种子": 6, "衣服": 5, "海藻酒": 5}
-    ledger.set_inventory_snapshot(stock=ctx.stock)
+    ledger.set_inventory_snapshot(stock={"酒精": 5, "小麦种子": 6, "衣服": 5, "海藻酒": 5})
     ledger.mark_fresh()
     ledger.recompute()
     sync_context_from_shared_ledger(ctx)
     cargo_mod = registry.get("island.cargo")
     res_mod = registry.get("island.resident")
     assert cargo_mod is not None and res_mod is not None
-    await cargo_mod.execute_task("island.cargo:berth_1", ctx)
-    await res_mod.execute_task("island.resident:deliver", ctx)
+    await run_module_task_unit(
+        cargo_mod, "island.cargo:berth_1", ctx, enforce_hud_gates=True
+    )
+    await run_module_task_unit(
+        res_mod, "island.resident:deliver", ctx, enforce_hud_gates=True
+    )
     ledger.recompute()
     sync_context_from_shared_ledger(ctx)
     trade_res = ctx.get_module_output("island.cargo")
@@ -608,7 +640,6 @@ async def test_stages_0_to_2_guarded_cycle_restarts_from_clean_hud_after_human_y
             IslandCargoModule(),
         ]
     )
-    from backend.engine.modules.island.basic import observe_clean_hud_baseline
 
     projection = project_scheduling_config(cfg, module_registry=registry)
 
@@ -623,7 +654,6 @@ async def test_stages_0_to_2_guarded_cycle_restarts_from_clean_hud_after_human_y
             registry=registry,
             ledger=ledger_r,
             clock_fn=bundle.ports.clock.now_ms,
-            base_observation_fn=observe_clean_hud_baseline,
         )
         ctx_r = CycleContext(
             account_id=account_id,
@@ -653,5 +683,6 @@ async def test_stages_0_to_2_guarded_cycle_restarts_from_clean_hud_after_human_y
     assert "island.basic:calibration" not in outcome.result.executed_tasks
     assert outcome.result.daily_ledger["fixedReductionCalibrated"] is True
     assert outcome.result.daily_ledger["fixedReductionSecs"] == 900
-    assert outcome.result.stock["粗铁"] == 12
+    assert outcome.result.ledger is not None
+    assert outcome.result.ledger.stock["粗铁"] == 12
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)

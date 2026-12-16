@@ -115,7 +115,6 @@ class IslandFishingModule(BaseActiveGatherModule):
             default_tier=PriorityTier.P3,
             default_order=110,
             finish_scope=FinishScope.CYCLE,
-            requires_fresh_ledger=False,
             supplies_categories=("gatherable",),
             gather_method="钓鱼",
             supplies_items=("鱼",),

@@ -168,7 +168,6 @@ class IslandSalvageModule(BaseActiveGatherModule):
             default_tier=PriorityTier.P3,
             default_order=100,
             finish_scope=FinishScope.CYCLE,
-            requires_fresh_ledger=False,
             supplies_categories=("gatherable",),
             gather_method="拾荒",
             supplies_items=("木材", "塑料", "碎布"),

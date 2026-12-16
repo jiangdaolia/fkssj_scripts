@@ -188,9 +188,9 @@ class IslandFloaterScanTask(BaseAutonomousTask):
         default_tier=PriorityTier.P3,
         default_order=60,
         finish_scope=FinishScope.CYCLE,
-        requires_fresh_ledger=False,
         preemptible=True,
         watched_config_paths=(
+            ("island", "floater"),
             ("gather", "floater"),
             ("gather", "floaterCollectWhenFull"),
         ),
@@ -225,10 +225,6 @@ class IslandFloaterScanTask(BaseAutonomousTask):
     def _record_result(ctx: TaskExecutionContext, result: FloaterScanResult) -> None:
         ctx.set_output("island.floater", result)
         ctx.set_output("island.floater:scan", result)
-        legacy = ctx.as_legacy_cycle_context()
-        if legacy is not None:
-            legacy.floater_result = result
-            legacy.set_module_output("island.floater", result)
 
     async def execute(
         self,
@@ -505,52 +501,13 @@ class IslandFloaterModule(BaseGameplayModule):
     def task_descriptors(self) -> tuple[TaskDescriptor, ...]:
         return self.tasks
 
-    def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
-        if task_id != "island.floater:scan":
-            return TaskEligibility.disabled(f"未知任务: {task_id}")
-        elig = self._scan_unit.evaluate_eligibility(EligibilityView.from_context(ctx))
-        if (
-            elig.status.value == "runnable"
-            and not _collect_when_full_from_config(ctx.desired_config)
-            and _is_warehouse_full_for_ctx(ctx)
-        ):
-            return TaskEligibility.finished_cycle("warehouse_full")
-        return elig
-
-    async def execute_task(
-        self, task_id: str, ctx: CycleContext
-    ) -> TaskExecutionOutcome:
-        if task_id != "island.floater:scan":
-            return TaskExecutionOutcome.completed(
-                finish_scope=FinishScope.CYCLE, made_progress=False
-            )
-        from backend.engine.core.executor import TaskPipelineExecutor
-
-        report = await TaskPipelineExecutor().run_task_unit(
-            self._scan_unit,
-            ctx,
-            skip_preflight=True,
-            module_card=self.descriptor.target_card,
-        )
-        return report.outcome
-
-    async def recover_to_clean_hud(self, task_id: str, ctx: CycleContext) -> None:
-        _ = task_id
-        if ctx.ports is not None:
-            ctx.ports.window.stop_stream()
-        if ctx.safety is not None:
-            await ctx.safety.resolve_connectivity_and_hud(
-                desired_config=ctx.desired_config,
-                stage="task_recover_island_floater",
-            )
-
     def build_card(self, ctx: CycleContext) -> CardContribution:
         now_ms = ctx.now_ms()
         raw_out = ctx.get_module_output("island.floater:scan")
         if not isinstance(raw_out, FloaterScanResult):
             raw_out = ctx.get_module_output(self.descriptor.module_id)
         res: FloaterScanResult | None = (
-            raw_out if isinstance(raw_out, FloaterScanResult) else getattr(ctx, "floater_result", None)
+            raw_out if isinstance(raw_out, FloaterScanResult) else None
         )
         next_due = (
             res.next_due_at_ms

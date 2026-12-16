@@ -404,15 +404,12 @@ def _post_click_settle_s(ctx: TaskExecutionContext | CycleContext) -> float:
 def get_basic_material_statuses(
     ctx: TaskExecutionContext | CycleContext,
 ) -> dict[str, BasicMaterialStatus]:
-    """统一读取基础原料水位：优先 FactStore(`hud.basic_materials`)，回退旧黑板。"""
+    """统一从 FactStore(`hud.basic_materials`) 读取基础原料水位。"""
     fact_store = getattr(ctx, "fact_store", None)
     if fact_store is not None and hasattr(fact_store, "get_value"):
         val = fact_store.get_value(FACT_HUD_BASIC_MATERIALS)
         if isinstance(val, Mapping) and val:
             return dict(val)
-    legacy = _legacy_cycle_ctx(ctx)
-    if legacy is not None and legacy.material_statuses:
-        return dict(legacy.material_statuses)
     return {}
 
 
@@ -422,9 +419,14 @@ def set_basic_material_statuses(
     *,
     producer_task_id: str = "island.gather.materials",
 ) -> None:
-    """统一回写基础原料水位至 FactStore、SharedResourceLedger 及过渡期旧黑板。"""
+    """统一回写基础原料水位至 FactStore 与 SharedResourceLedger。"""
     norm_statuses = dict(statuses)
     fact_store = getattr(ctx, "fact_store", None)
+    if fact_store is None and isinstance(ctx, CycleContext):
+        from backend.engine.core.fact_store import FactStore
+
+        fact_store = FactStore()
+        ctx.fact_store = fact_store
     if fact_store is not None and hasattr(fact_store, "set_fact"):
         now_ms = int(ctx.now_ms()) if callable(getattr(ctx, "now_ms", None)) else None
         fact_store.set_fact(
@@ -443,13 +445,6 @@ def set_basic_material_statuses(
                 ledger.observe_live_stock(mat_name, st.owned)
             if st.is_full and hasattr(ledger, "mark_stock_capped"):
                 ledger.mark_stock_capped(mat_name, is_raw_full=True)
-    legacy = _legacy_cycle_ctx(ctx)
-    if legacy is not None:
-        legacy.material_statuses = norm_statuses
-        legacy.all_raw_full = bool(norm_statuses) and all(
-            st.is_full for st in norm_statuses.values()
-        )
-        legacy.material_statuses_sampled = True
 
 
 def get_reserved_inventory_map(
@@ -459,9 +454,6 @@ def get_reserved_inventory_map(
     plan = getattr(ledger, "gap_plan", None) if ledger is not None else None
     if plan is not None and getattr(plan, "total_reserved", None):
         return {str(k): max(0, int(v)) for k, v in plan.total_reserved.items()}
-    legacy = _legacy_cycle_ctx(ctx)
-    if legacy is not None and legacy.reserved_inventory:
-        return {str(k): max(0, int(v)) for k, v in legacy.reserved_inventory.items()}
     return {}
 
 
@@ -472,9 +464,6 @@ def get_gatherable_net_gaps(
     plan = getattr(ledger, "gap_plan", None) if ledger is not None else None
     if plan is not None and getattr(plan, "gatherable_net_gaps", None):
         return {str(k): max(0, int(v)) for k, v in plan.gatherable_net_gaps.items()}
-    legacy = _legacy_cycle_ctx(ctx)
-    if legacy is not None and legacy.gatherable_net_gaps:
-        return {str(k): max(0, int(v)) for k, v in legacy.gatherable_net_gaps.items()}
     return {}
 
 
@@ -542,16 +531,8 @@ def probe_session_material_caps_if_needed(
 def _build_working_and_physical_fallback(
     ctx: TaskExecutionContext | CycleContext,
 ) -> tuple[dict[str, int], dict[str, int]]:
-    """构造当前自由工作库存与还原预留后的物理兜底库存（兼容独立 TaskExecutionContext 与旧 CycleContext）。"""
+    """从 `SharedResourceLedger` 构造当前自由工作库存与物理库存映射。"""
     reserved = get_reserved_inventory_map(ctx)
-    legacy = _legacy_cycle_ctx(ctx)
-    if legacy is not None:
-        working_stock = extract_free_working_stock(legacy)
-        physical_fallback = dict(legacy.stock)
-        for k, v in working_stock.items():
-            physical_fallback.setdefault(k, v + max(0, int(reserved.get(k, 0))))
-        return working_stock, physical_fallback
-
     ledger = getattr(ctx, "ledger", None)
     physical_fallback = dict(ledger.stock) if ledger is not None else {}
     working_stock = {
@@ -569,22 +550,9 @@ def ensure_basic_material_statuses(
     label_prefix: str = "gather",
 ) -> dict[str, BasicMaterialStatus]:
     """单轮幂等懒加载基地主界面 7 行基础原料水位（同轮仅首次采样，会话级 epoch 缓存上限）。"""
-    legacy = _legacy_cycle_ctx(ctx)
     cache = ctx.material_cap_cache
     cached_caps = cache.get_caps(epoch=ctx.epoch)
     cap_probe_pending = (not cached_caps) and (not cache.is_probed(epoch=ctx.epoch))
-
-    if (
-        not force
-        and legacy is not None
-        and legacy.material_statuses_sampled
-        and len(legacy.material_statuses) >= len(LIVE_BASIC_MATERIAL_ORDER)
-    ):
-        has_missing_cap = any(
-            st.cap is None for st in legacy.material_statuses.values()
-        )
-        if not (cap_probe_pending and has_missing_cap):
-            return legacy.material_statuses
 
     existing = get_basic_material_statuses(ctx)
     if not force and len(existing) >= len(LIVE_BASIC_MATERIAL_ORDER):
@@ -600,13 +568,10 @@ def ensure_basic_material_statuses(
     if hud_frame is not None:
         active_frame = hud_frame
     elif not force and existing and cap_probe_pending:
+        safety = getattr(ctx, "safety", None)
         active_frame = (
             getattr(ctx, "last_clean_hud_frame", None)
-            or (
-                legacy.safety.last_clean_hud_frame
-                if (legacy is not None and legacy.safety is not None)
-                else None
-            )
+            or (safety.last_clean_hud_frame if safety is not None else None)
             or capture_frame(ctx)  # type: ignore[arg-type]
         )
     else:
@@ -623,8 +588,6 @@ def ensure_basic_material_statuses(
         and len(existing) >= len(LIVE_BASIC_MATERIAL_ORDER)
         and not has_unbounded_pure_digit_material_lines(bar_lines)
     ):
-        if legacy is not None and legacy.material_statuses_sampled:
-            return legacy.material_statuses
         return existing
 
     cached_caps = probe_session_material_caps_if_needed(
@@ -642,11 +605,8 @@ def ensure_basic_material_statuses(
             rsv = max(0, int(reserved.get(mat_name, 0)))
             working_stock[mat_name] = max(0, int(st.owned) - rsv)
 
-    if legacy is not None:
-        sync_working_stock_to_context(legacy, working_stock)
+    sync_working_stock_to_context(ctx, working_stock)
     set_basic_material_statuses(ctx, statuses, producer_task_id=label_prefix)
-    if legacy is not None:
-        return legacy.material_statuses
     return statuses
 
 
@@ -722,14 +682,15 @@ def refresh_basic_material_statuses_after_return(
             rsv = max(0, int(reserved.get(mat_name, 0)))
             working_stock[mat_name] = max(0, int(st.owned) - rsv)
 
-    legacy = _legacy_cycle_ctx(ctx)
-    if legacy is not None:
-        sync_working_stock_to_context(legacy, working_stock)
-        for mat_name, qty in real_gained.items():
-            if qty > 0:
-                legacy.gained_materials[mat_name] = (
-                    legacy.gained_materials.get(mat_name, 0) + qty
-                )
+    sync_working_stock_to_context(ctx, working_stock)
+    gained_acc = ctx.get_output("island.gather:_gained_materials") if hasattr(ctx, "get_output") else None
+    if not isinstance(gained_acc, dict):
+        gained_acc = {}
+        if hasattr(ctx, "set_output"):
+            ctx.set_output("island.gather:_gained_materials", gained_acc)
+    for mat_name, qty in real_gained.items():
+        if qty > 0:
+            gained_acc[mat_name] = gained_acc.get(mat_name, 0) + qty
     set_basic_material_statuses(
         ctx, updated_statuses, producer_task_id="island.gather.return_sync"
     )
@@ -789,34 +750,19 @@ def build_resource_card_base_header_stats(
     include_floater_fallback: bool = False,
 ) -> list[dict[str, Any]]:
     """构造「资源」卡片共享基础顶栏统计项（战力 / 金币 / 钻石 / 收集器，按需附带漂浮物兜底项）。"""
-    legacy_tb = getattr(ctx, "top_bar", None)
-    fact_tb: TopBarObservation | None = None
+    tb: TopBarObservation | None = None
     fact_store = getattr(ctx, "fact_store", None)
     if fact_store is not None and hasattr(fact_store, "get_value"):
         val = fact_store.get_value(FACT_HUD_TOP_BAR)
         if isinstance(val, TopBarObservation):
-            fact_tb = val
-
-    def _has_tb_values(obs: Any) -> bool:
-        return isinstance(obs, TopBarObservation) and any(
-            (obs.power_text, obs.gold_text, obs.diamond_text, obs.level is not None)
-        )
-
-    if _has_tb_values(legacy_tb):
-        tb: TopBarObservation | None = legacy_tb
-    elif _has_tb_values(fact_tb):
-        tb = fact_tb
-    else:
-        tb = fact_tb if isinstance(fact_tb, TopBarObservation) else (
-            legacy_tb if isinstance(legacy_tb, TopBarObservation) else None
-        )
+            tb = val
+    if tb is None:
+        stage0 = ctx.get_module_output("island.basic")
+        if stage0 is not None and isinstance(getattr(stage0, "top_bar", None), TopBarObservation):
+            tb = stage0.top_bar
 
     raw_col = ctx.get_module_output("island.building:collector")
-    collector = (
-        raw_col
-        if isinstance(raw_col, CollectorSnapshot)
-        else getattr(ctx, "collector", None)
-    )
+    collector = raw_col if isinstance(raw_col, CollectorSnapshot) else None
     collector_label = "待巡检"
     if collector is not None:
         if collector.claimed:
@@ -848,11 +794,7 @@ def build_resource_card_base_header_stats(
         candidate = ctx.get_module_output("island.floater:scan")
         if not isinstance(candidate, FloaterScanResult):
             candidate = ctx.get_module_output("island.floater")
-        floater = (
-            candidate
-            if isinstance(candidate, FloaterScanResult)
-            else getattr(ctx, "floater_result", None)
-        )
+        floater = candidate if isinstance(candidate, FloaterScanResult) else None
         floater_label = "待短扫"
         if floater is not None:
             if floater.scanned:

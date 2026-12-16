@@ -195,7 +195,6 @@ class BattleTrialSweepTask(BaseAutonomousTask):
         default_tier=PriorityTier.P3,
         default_order=10,
         finish_scope=FinishScope.DAILY,
-        requires_fresh_ledger=False,
         preemptible=True,
         leaves_clean_hud=True,
         watched_config_paths=(("battle", "trial"),),
@@ -640,28 +639,6 @@ class BattleTrialModule(BaseGameplayModule):
 
     def task_units(self) -> tuple[AutonomousTaskUnit, ...]:
         return (self._sweep_unit,)
-
-    def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
-        if task_id != self._sweep_unit.descriptor.task_id:
-            return TaskEligibility.disabled(f"未知任务: {task_id}")
-        return self._sweep_unit.evaluate_eligibility(EligibilityView.from_context(ctx))
-
-    async def execute_task(
-        self, task_id: str, ctx: CycleContext
-    ) -> TaskExecutionOutcome:
-        if task_id != self._sweep_unit.descriptor.task_id:
-            return TaskExecutionOutcome.completed(
-                finish_scope=FinishScope.CYCLE, made_progress=False
-            )
-        from backend.engine.core.executor import TaskPipelineExecutor
-
-        report = await TaskPipelineExecutor().run_task_unit(
-            self._sweep_unit,
-            ctx,
-            skip_preflight=True,
-            module_card=self.descriptor.target_card,
-        )
-        return report.outcome
 
     # ------------------------------------------------------------------
     # Self-Contained Card Projection（「试炼副本」）

@@ -40,6 +40,7 @@ from backend.vision.calibration import REF_WIN_H, REF_WIN_W
 from backend.vision.ports import OcrLine
 from backend.vision.templates import VisionTemplateStore
 from backend.vision.testing import build_offline_platform_ports
+from tests.helpers.autonomous_stubs import FunctionTaskUnit
 
 
 def _clone_default_desired_config() -> dict[str, Any]:
@@ -260,21 +261,6 @@ class _StockSeedObservationModule(BaseGameplayModule):
         target_card="工厂",
         priority=10,
     )
-    tasks = (
-        TaskDescriptor(
-            task_id="island.factory:collect",
-            display_name="工厂收获与库存基线",
-            role=TaskRole.BOOTSTRAP,
-            default_order=40,
-            finish_scope=FinishScope.CYCLE,
-            provides_facts=(
-                FactProvision(
-                    fact_key="island.factory:snapshot",
-                    scope=FactScope.WAVE,
-                ),
-            ),
-        ),
-    )
 
     def __init__(
         self,
@@ -286,25 +272,38 @@ class _StockSeedObservationModule(BaseGameplayModule):
         self._stock = dict(stock)
         self._in_progress = dict(in_progress or {})
         self._instant_items = set(instant_items or ())
+        self.units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="island.factory:collect",
+                    display_name="工厂收获与库存基线",
+                    role=TaskRole.BOOTSTRAP,
+                    default_order=40,
+                    finish_scope=FinishScope.CYCLE,
+                    provides_facts=(
+                        FactProvision(
+                            fact_key="island.factory:snapshot",
+                            scope=FactScope.WAVE,
+                        ),
+                    ),
+                    leaves_clean_hud=False,
+                ),
+                execute_fn=self._exec_collect,
+            ),
+        )
 
-    async def execute_task(
-        self, task_id: str, ctx: CycleContext
-    ) -> TaskExecutionOutcome:
-        _ = task_id
-        ctx.stock.update(self._stock)
-        ctx.in_progress.update(self._in_progress)
-        ctx.predicted_instant_items.update(self._instant_items)
+    async def _exec_collect(self, ctx: CycleContext) -> TaskExecutionOutcome:
         if ctx.ledger is not None:
             ctx.ledger.set_inventory_snapshot(
-                stock=ctx.stock,
-                in_progress=ctx.in_progress,
-                effective_instant_items=ctx.predicted_instant_items,
+                stock=self._stock,
+                in_progress=self._in_progress,
+                effective_instant_items=self._instant_items,
             )
             ctx.ledger.mark_fresh()
         if ctx.fact_store is not None:
             ctx.fact_store.set_fact(
                 "island.factory:snapshot",
-                {"stock": dict(ctx.stock)},
+                {"stock": dict(self._stock)},
                 scope=FactScope.WAVE,
                 producer_task_id="island.factory:collect",
                 observed_at_ms=ctx.now_ms(),
@@ -450,7 +449,9 @@ async def test_island_cargo_module_fulfillment_berth_order_reservation_shortage_
     assert bundle.clock.now_ms() - t_before >= 1500
 
     # 2. 库存扣减、高优预留与拓扑净缺口（酒精需 3，预留现有 1，净缺口 2 拆入秒产缺口）
-    assert ctx_done.consumed_inventory_by_source["trade"] == {"海藻酒": 2, "衣服": 4}
+    trade_out_s1 = ctx_done.get_module_output("island.cargo")
+    assert trade_out_s1 is not None and trade_out_s1.crates_loaded_now == 2
+    assert ledger_obj.stock["海藻酒"] == 3 and ledger_obj.stock["衣服"] == 2
     assert ledger_obj.gap_plan is not None
     assert ledger_obj.gap_plan.reservations_by_source.get("island.cargo:berth_1") == {"酒精": 1}
     assert ledger_obj.gap_plan.total_reserved == {"酒精": 1}
@@ -728,7 +729,6 @@ async def test_guild_order_module_guards_aid_block_priority_reorder_and_partial_
     assert g_res_c.shortage_blocked_by_aid is True
     assert ledger_c.gap_plan is not None
     assert ledger_c.gap_plan.reservations_by_source.get("guild.order:recruit") == {"衣服": 2, "酒精": 2}
-    assert ctx_c.skipped_demand_sources["guild:shortage_decompose"] == "skip_unimplemented_aid"
     assert ledger_c.gap_plan.factory_net_gaps == {}
     bundle_c.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
@@ -831,6 +831,19 @@ async def test_guild_order_module_guards_aid_block_priority_reorder_and_partial_
     # 动态追加兄弟子模块（aidAndTech + fortification）时，自动合并 sections 并升格为 connected
     class _FakeAidTechModule(BaseGameplayModule):
         descriptor = ModuleDescriptor(module_id="guild.aidAndTech", target_card="联盟")
+        units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="guild.aidAndTech:assist",
+                    display_name="联盟互助",
+                    role=TaskRole.STANDALONE,
+                    default_tier=PriorityTier.P3,
+                    default_order=10,
+                    finish_scope=FinishScope.CYCLE,
+                    leaves_clean_hud=False,
+                ),
+            ),
+        )
 
         def build_card(self, ctx: CycleContext) -> CardContribution:
             return CardContribution(
@@ -840,6 +853,19 @@ async def test_guild_order_module_guards_aid_block_priority_reorder_and_partial_
 
     class _FakeFortModule(BaseGameplayModule):
         descriptor = ModuleDescriptor(module_id="guild.fortification", target_card="联盟")
+        units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="guild.fortification:donate",
+                    display_name="联盟工事",
+                    role=TaskRole.STANDALONE,
+                    default_tier=PriorityTier.P3,
+                    default_order=20,
+                    finish_scope=FinishScope.CYCLE,
+                    leaves_clean_hud=False,
+                ),
+            ),
+        )
 
         def build_card(self, ctx: CycleContext) -> CardContribution:
             return CardContribution(
@@ -1055,21 +1081,27 @@ async def test_cross_priority_trade_guild_resident_reservations_rescan_filters_a
             target_card="农田",
             priority=5,
         )
-        tasks = (
-            TaskDescriptor(
-                task_id="island.farm:harvest",
-                display_name="农田收获桩",
-                role=TaskRole.BOOTSTRAP,
-                default_order=30,
-                finish_scope=FinishScope.CYCLE,
+        units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="island.farm:harvest",
+                    display_name="农田收获桩",
+                    role=TaskRole.BOOTSTRAP,
+                    default_order=30,
+                    finish_scope=FinishScope.CYCLE,
+                    provides_facts=(
+                        FactProvision(
+                            fact_key="island.farm:plots",
+                            scope=FactScope.WAVE,
+                        ),
+                    ),
+                    leaves_clean_hud=False,
+                ),
+                execute_fn=lambda _ctx: TaskExecutionOutcome.completed(
+                    finish_scope=FinishScope.CYCLE
+                ),
             ),
         )
-
-        async def execute_task(
-            self, task_id: str, ctx: CycleContext
-        ) -> TaskExecutionOutcome:
-            _ = task_id, ctx
-            return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
 
     registry = ModuleRegistry(
         [
@@ -1288,31 +1320,6 @@ class _InstantCraftProductionStubModule(BaseGameplayModule):
         target_card="工厂",
         priority=10,
     )
-    tasks = (
-        TaskDescriptor(
-            task_id="island.factory:collect",
-            display_name="工厂收获与库存基线",
-            role=TaskRole.BOOTSTRAP,
-            default_order=40,
-            finish_scope=FinishScope.CYCLE,
-            provides_facts=(
-                FactProvision(
-                    fact_key="island.factory:snapshot",
-                    scope=FactScope.WAVE,
-                ),
-            ),
-        ),
-        TaskDescriptor(
-            task_id="island.factory:produce",
-            display_name="工厂秒产补缺桩",
-            role=TaskRole.PRODUCER,
-            supplies_categories=("crafted",),
-            default_tier=PriorityTier.P2,
-            default_order=20,
-            finish_scope=FinishScope.CYCLE,
-            requires_fresh_ledger=True,
-        ),
-    )
 
     def __init__(
         self,
@@ -1325,48 +1332,68 @@ class _InstantCraftProductionStubModule(BaseGameplayModule):
         self._crafted = dict(instant_crafted_in_supply)
         self._instant_items = set(instant_items or set(instant_crafted_in_supply.keys()))
         self._produced_once = False
+        self.units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="island.factory:collect",
+                    display_name="工厂收获与库存基线",
+                    role=TaskRole.BOOTSTRAP,
+                    default_order=40,
+                    finish_scope=FinishScope.CYCLE,
+                    provides_facts=(
+                        FactProvision(
+                            fact_key="island.factory:snapshot",
+                            scope=FactScope.WAVE,
+                        ),
+                    ),
+                    leaves_clean_hud=False,
+                ),
+                execute_fn=self._exec_collect,
+            ),
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="island.factory:produce",
+                    display_name="工厂秒产补缺桩",
+                    role=TaskRole.PRODUCER,
+                    supplies_categories=("crafted",),
+                    default_tier=PriorityTier.P2,
+                    default_order=20,
+                    finish_scope=FinishScope.CYCLE,
+                    leaves_clean_hud=False,
+                ),
+                execute_fn=self._exec_produce,
+            ),
+        )
 
-    async def execute_task(
-        self, task_id: str, ctx: CycleContext
-    ) -> TaskExecutionOutcome:
-        if task_id == "island.factory:collect":
-            ctx.stock.update(self._initial_stock)
-            ctx.predicted_instant_items.update(self._instant_items)
-            if ctx.ledger is not None:
-                ctx.ledger.set_inventory_snapshot(
-                    stock=ctx.stock,
-                    effective_instant_items=ctx.predicted_instant_items,
-                )
-                ctx.ledger.mark_fresh()
-            if ctx.fact_store is not None:
-                ctx.fact_store.set_fact(
-                    "island.factory:snapshot",
-                    {"stock": dict(ctx.stock)},
-                    scope=FactScope.WAVE,
-                    producer_task_id="island.factory:collect",
-                    observed_at_ms=ctx.now_ms(),
-                    day_key=ctx.day_key,
-                )
-            return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
-        if task_id == "island.factory:produce":
-            if self._produced_once:
-                return TaskExecutionOutcome.completed(
-                    finish_scope=FinishScope.CYCLE, made_progress=False
-                )
-            self._produced_once = True
-            for item_name, qty in self._crafted.items():
-                if qty <= 0:
-                    continue
-                ctx.instant_crafted_totals[item_name] = (
-                    ctx.instant_crafted_totals.get(item_name, 0) + qty
-                )
-                ctx.stock[item_name] = ctx.stock.get(item_name, 0) + qty
-            if ctx.ledger is not None:
-                ctx.ledger.record_stock_delta(self._crafted)
-            return TaskExecutionOutcome.completed(
-                finish_scope=FinishScope.CYCLE, made_progress=True
+    async def _exec_collect(self, ctx: CycleContext) -> TaskExecutionOutcome:
+        if ctx.ledger is not None:
+            ctx.ledger.set_inventory_snapshot(
+                stock=self._initial_stock,
+                effective_instant_items=self._instant_items,
+            )
+            ctx.ledger.mark_fresh()
+        if ctx.fact_store is not None:
+            ctx.fact_store.set_fact(
+                "island.factory:snapshot",
+                {"stock": dict(self._initial_stock)},
+                scope=FactScope.WAVE,
+                producer_task_id="island.factory:collect",
+                observed_at_ms=ctx.now_ms(),
+                day_key=ctx.day_key,
             )
         return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
+
+    async def _exec_produce(self, ctx: CycleContext) -> TaskExecutionOutcome:
+        if self._produced_once:
+            return TaskExecutionOutcome.completed(
+                finish_scope=FinishScope.CYCLE, made_progress=False
+            )
+        self._produced_once = True
+        if ctx.ledger is not None:
+            ctx.ledger.record_stock_delta(self._crafted)
+        return TaskExecutionOutcome.completed(
+            finish_scope=FinishScope.CYCLE, made_progress=True
+        )
 
 
 @pytest.mark.asyncio

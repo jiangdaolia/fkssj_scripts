@@ -182,7 +182,6 @@ class TaskDescriptor:
     priority_group: str = ""
     group_display_name: str = ""
     finish_scope: FinishScope = FinishScope.CYCLE
-    requires_fresh_ledger: bool = False
     demand_source: str | None = None
     establishes_reservation: bool | None = None
     is_demand_enabled: DemandSwitchResolver | None = None
@@ -268,10 +267,6 @@ class TaskDescriptor:
             if self.default_tier is not None:
                 raise ValueError(
                     f"TaskDescriptor({clean_id}): bootstrap 任务不进入用户优先级列表，禁止声明 default_tier"
-                )
-            if self.requires_fresh_ledger:
-                raise ValueError(
-                    f"TaskDescriptor({clean_id}): bootstrap 建账任务的 requires_fresh_ledger 必须为 False"
                 )
             if raw_group:
                 raise ValueError(
@@ -1480,178 +1475,57 @@ class BaseAutonomousTask:
         return None
 
 
-class LegacyModuleTaskAdapter:
-    """将尚未迁移的旧 `GameplayModule` 单个任务描述符无缝桥接为 `AutonomousTaskUnit`（Expand 过渡壳）。"""
-
-    is_legacy_adapter: bool = True
-
-    def __init__(self, module: GameplayModule, descriptor: TaskDescriptor) -> None:
-        self._module = module
-        self._descriptor = descriptor
-
-    @property
-    def module(self) -> GameplayModule:
-        return self._module
-
-    @property
-    def descriptor(self) -> TaskDescriptor:
-        return self._descriptor
-
-    def evaluate_eligibility(self, view: EligibilityView | Any) -> TaskEligibility:
-        if isinstance(view, EligibilityView):
-            legacy_eval_view = getattr(self._module, "evaluate_task_eligibility_view", None)
-            if callable(legacy_eval_view):
-                return legacy_eval_view(self._descriptor.task_id, view)
-            return self._module.evaluate_task_eligibility(self._descriptor.task_id, view)  # type: ignore[arg-type]
-        return self._module.evaluate_task_eligibility(self._descriptor.task_id, view)
-
-    def has_idle_work(self, ctx: TaskExecutionContext | Any) -> bool:
-        raw_ctx = ctx.as_legacy_cycle_context() if hasattr(ctx, "as_legacy_cycle_context") else ctx
-        effective_ctx = raw_ctx if raw_ctx is not None else ctx
-        idle_fn = getattr(self._module, "has_idle_work", None)
-        if callable(idle_fn):
-            try:
-                return bool(idle_fn(self._descriptor.task_id, effective_ctx))
-            except TypeError:
-                return bool(idle_fn(effective_ctx))
-        full_fn = getattr(self._module, "_are_managed_materials_full", None)
-        if callable(full_fn):
-            try:
-                return not bool(full_fn(effective_ctx))
-            except Exception:
-                return False
-        return False
-
-    async def enter(
-        self,
-        ctx: TaskExecutionContext,
-        *,
-        session: Any = None,
-    ) -> EntryVerificationResult:
-        _ = (ctx, session)
-        return EntryVerificationResult.ok(
-            target_name=self._descriptor.task_id,
-            meta={"legacyAdapter": True},
-        )
-
-    async def execute_legacy(self, ctx: TaskExecutionContext | Any) -> TaskExecutionOutcome:
-        raw_ctx = ctx.as_legacy_cycle_context() if hasattr(ctx, "as_legacy_cycle_context") else ctx
-        effective_ctx = raw_ctx if raw_ctx is not None else ctx
-        raw_res = self._module.execute_task(self._descriptor.task_id, effective_ctx)
-        res = await raw_res if inspect.isawaitable(raw_res) else raw_res
-        if isinstance(res, TaskExecutionOutcome):
-            return res
-        return TaskExecutionOutcome.completed(made_progress=bool(res))
-
-    async def execute(
-        self,
-        ctx: TaskExecutionContext,
-        *,
-        entry: EntryVerificationResult,
-        session: Any = None,
-    ) -> TaskExecutionDraft:
-        _ = (entry, session)
-        outcome = await self.execute_legacy(ctx)
-        evidences = (
-            (ActionEvidence(kind="legacy_outcome", summary="legacy module reported progress"),)
-            if outcome.made_progress
-            else ()
-        )
-        daily_ev = (
-            DailyExhaustionEvidence(
-                kind="legacy_daily_outcome",
-                observed_text="legacy module reported daily completion",
-                verified_on_target=True,
-                source="daily_ledger",
-            )
-            if outcome.finish_scope is FinishScope.DAILY
-            else None
-        )
-        return TaskExecutionDraft(
-            status=outcome.status,
-            finish_scope=outcome.finish_scope,
-            claimed_made_progress=outcome.made_progress,
-            action_evidences=evidences,
-            daily_exhaustion=daily_ev,
-            wake_at_ms=outcome.wake_at_ms,
-            persistent_schedule=outcome.persistent_schedule,
-            wait_summary=outcome.wait_summary,
-            error_reason=outcome.error_reason,
-            event=outcome.event,
-            resume_context=outcome.resume_context,
-        )
-
-    async def withdraw(
-        self,
-        ctx: TaskExecutionContext,
-        *,
-        reason: WithdrawReason,
-        session: Any = None,
-    ) -> None:
-        _ = session
-        raw_ctx = ctx.as_legacy_cycle_context() if hasattr(ctx, "as_legacy_cycle_context") else ctx
-        effective_ctx = raw_ctx if raw_ctx is not None else ctx
-        if reason is WithdrawReason.RECOVERABLE_ERROR:
-            recover_fn = getattr(self._module, "recover_to_clean_hud", None)
-            if callable(recover_fn):
-                maybe_rec = recover_fn(self._descriptor.task_id, effective_ctx)
-                if inspect.isawaitable(maybe_rec):
-                    await maybe_rec
-
-
 @runtime_checkable
 class GameplayModule(Protocol):
-    """真实执行引擎一等玩法模块统一协议（支持薄宿主 task_units() 与旧模块兼容桥）。"""
+    """真实执行引擎一等玩法模块薄宿主协议（ADR-0009 / ADR-0014：100% 经 `task_units()` 暴露自治任务单元）。"""
 
     @property
     def descriptor(self) -> ModuleDescriptor: ...
 
+    def task_units(self) -> tuple[AutonomousTaskUnit, ...]: ...
+
     def task_descriptors(self) -> tuple[TaskDescriptor, ...]: ...
-
-    def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility: ...
-
-    async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome: ...
 
     def build_card(self, ctx: CycleContext) -> CardContribution | None: ...
 
 
 class BaseGameplayModule:
-    """提供扁平任务描述符/一等自治任务单元默认实现与空卡片回退的便利基类（薄宿主与旧模块共用）。"""
+    """薄宿主玩法模块便利基类（所有可执行任务必须通过 `units` / `task_units()` 实现 `AutonomousTaskUnit` 自治契约）。"""
 
     descriptor: ModuleDescriptor
     tasks: tuple[TaskDescriptor, ...] = ()
     units: tuple[AutonomousTaskUnit, ...] = ()
 
     def task_units(self) -> tuple[AutonomousTaskUnit, ...]:
-        if self.units:
-            return tuple(self.units)
-        return tuple(LegacyModuleTaskAdapter(self, td) for td in self.tasks)
+        return tuple(self.units)
 
     def task_descriptors(self) -> tuple[TaskDescriptor, ...]:
-        if self.tasks:
-            return tuple(self.tasks)
         if self.units:
             return tuple(u.descriptor for u in self.units)
+        if self.tasks:
+            return tuple(self.tasks)
         return ()
 
-    def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
-        if self.units:
-            for unit in self.units:
-                if unit.descriptor.task_id == task_id:
-                    view = (
-                        ctx
-                        if isinstance(ctx, EligibilityView)
-                        else EligibilityView.from_context(ctx)
-                    )
-                    return unit.evaluate_eligibility(view)
-        _ = (task_id, ctx)
-        return TaskEligibility.runnable()
+    def evaluate_task_eligibility(self, task_id: str, ctx: Any) -> TaskEligibility:
+        for unit in self.task_units():
+            if unit.descriptor.task_id == task_id:
+                view = (
+                    ctx
+                    if isinstance(ctx, EligibilityView)
+                    else EligibilityView.from_context(ctx)
+                )
+                return unit.evaluate_eligibility(view)
+        raise KeyError(f"模块 {self.descriptor.module_id!r} 未声明任务单元 {task_id!r}")
 
-    async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-        _ = ctx
-        raise NotImplementedError(
-            f"模块 {self.descriptor.module_id!r} 尚未实现 execute_task({task_id!r})"
-        )
+    def on_guard_recovered(
+        self,
+        ctx: CycleContext,
+        *,
+        clear_ephemeral_schedules: bool = False,
+    ) -> None:
+        """外层护栏恢复清场钩子（默认 no-op，模块可按需覆写以清理内存临时态）。"""
+        _ = (ctx, clear_ephemeral_schedules)
+        return None
 
     def build_card(self, ctx: CycleContext) -> CardContribution | None:
         _ = ctx
@@ -1675,7 +1549,6 @@ __all__ = [
     "FactScope",
     "FinishScope",
     "GameplayModule",
-    "LegacyModuleTaskAdapter",
     "ModuleDescriptor",
     "PriorityTier",
     "StageTiming",

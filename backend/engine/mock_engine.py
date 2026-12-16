@@ -2479,12 +2479,16 @@ class MockEngine:
             account_id, now_ms=now_ms
         )
         runtime_state = self._sink.store.get_real_engine_runtime_state(account_id)
+        pending_codes = self._sink.store.list_pending_active_redeem_codes_for_account(
+            account_id, include_failed=True
+        )
         return build_static_scheduler_snapshot(
             desired_config=desired_config,
             daily_ledger=daily_ledger,
             runtime_state=runtime_state,
             now_ms=now_ms,
             queue_state=q_state,
+            pending_redeem_codes=pending_codes,
             degraded_reasons=degraded_tasks,
             ledger_freshness="fresh" if (online and run_status == "running") else "stale",
         )

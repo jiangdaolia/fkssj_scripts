@@ -516,7 +516,6 @@ class TaskPipelineExecutor:
 
         timings: list[StageTiming] = []
         warnings: list[str] = []
-        is_legacy = bool(getattr(unit, "is_legacy_adapter", False))
 
         def _notify_stage(stage_name: str) -> None:
             if stage_observer is not None:
@@ -530,12 +529,7 @@ class TaskPipelineExecutor:
             t0 = task_ctx.now_ms()
             self._raise_if_hard_interrupted(task_ctx)
             if not skip_preflight:
-                elig_arg: Any = (
-                    task_ctx.as_legacy_cycle_context() or task_ctx.to_eligibility_view()
-                    if is_legacy
-                    else task_ctx.to_eligibility_view()
-                )
-                elig = unit.evaluate_eligibility(elig_arg)
+                elig = unit.evaluate_eligibility(task_ctx.to_eligibility_view())
                 if elig.status is not TaskEligibilityStatus.RUNNABLE:
                     t1 = task_ctx.now_ms()
                     self._record_timing(
@@ -631,7 +625,6 @@ class TaskPipelineExecutor:
                 auto_fulfill_builtin_facts
                 and task_ctx.fact_store is not None
                 and desc.requires_facts
-                and not is_legacy
             ):
                 ensure_fn = getattr(task_ctx.fact_store, "ensure_fact", None)
                 get_prov_fn = getattr(task_ctx.fact_store, "get_provider_for_fact", None)
@@ -647,19 +640,6 @@ class TaskPipelineExecutor:
                                 task_ctx,
                                 hud_frame=entry_clean_frame,
                             )
-
-            # ----------------------------------------------------------
-            # 兼容桥分支：未迁移旧模块（LegacyModuleTaskAdapter）
-            # ----------------------------------------------------------
-            if is_legacy:
-                return await self._run_legacy_adapter_pipeline(
-                    unit,
-                    task_ctx,
-                    timings=timings,
-                    warnings=warnings,
-                    dry_run=dry_run,
-                    module_card=module_card,
-                )
 
             # ----------------------------------------------------------
             # Stage 3: enter（离场进场导航 + 目标界面正交验真；原地自动 no-op）
@@ -751,6 +731,14 @@ class TaskPipelineExecutor:
                     recoverable_exc = exc
                     recoverable_stage = "execute"
                     draft = None
+                    logger.warning(
+                        "Task execution degraded (task_id=%s stage=%s account_id=%s): %s",
+                        task_id,
+                        recoverable_stage,
+                        task_ctx.account_id,
+                        exc,
+                        exc_info=True,
+                    )
                 self._record_timing(
                     timings,
                     stage="execute",
@@ -1097,176 +1085,6 @@ class TaskPipelineExecutor:
         finally:
             task_ctx.current_task_id = prev_task_id
             task_ctx.active_panel_peers = prev_peers
-
-    async def _run_legacy_adapter_pipeline(
-        self,
-        unit: AutonomousTaskUnit,
-        task_ctx: TaskExecutionContext,
-        *,
-        timings: list[StageTiming],
-        warnings: list[str],
-        dry_run: bool,
-        module_card: str,
-    ) -> TaskPipelineReport:
-        """未迁移旧模块的零破坏兼容管线（保留既有 TaskExecutionOutcome 语义与外层硬中断零点击红线）。"""
-        desc = unit.descriptor
-        task_id = desc.task_id
-        entry_result = EntryVerificationResult.ok(
-            target_name=task_id,
-            meta={"legacyAdapter": True},
-        )
-        t0 = task_ctx.now_ms()
-        self._record_timing(
-            timings,
-            stage="enter",
-            started_ms=t0,
-            ended_ms=t0,
-            status="skipped",
-            detail="legacy_adapter",
-        )
-
-        t0 = task_ctx.now_ms()
-        self._raise_if_hard_interrupted(task_ctx)
-        recoverable_exc: Exception | None = None
-        outcome: TaskExecutionOutcome
-
-        if dry_run:
-            outcome = TaskExecutionOutcome.completed(
-                finish_scope=FinishScope.CYCLE,
-                made_progress=False,
-            )
-            self._record_timing(
-                timings,
-                stage="execute",
-                started_ms=t0,
-                ended_ms=task_ctx.now_ms(),
-                status="skipped",
-                detail="legacy_dry_run",
-            )
-        else:
-            try:
-                exec_legacy = getattr(unit, "execute_legacy")
-                outcome = await exec_legacy(task_ctx)
-            except FATAL_PASSTHROUGH_EXCEPTIONS:
-                raise
-            except Exception as exc:
-                recoverable_exc = exc
-                err_msg = str(exc) or type(exc).__name__
-                outcome = TaskExecutionOutcome.degraded(err_msg)
-            self._record_timing(
-                timings,
-                stage="execute",
-                started_ms=t0,
-                ended_ms=task_ctx.now_ms(),
-                status="ok" if recoverable_exc is None else "failed",
-                detail="" if recoverable_exc is None else outcome.error_reason,
-            )
-
-        t0 = task_ctx.now_ms()
-        self._record_timing(
-            timings,
-            stage="judge",
-            started_ms=t0,
-            ended_ms=t0,
-            status="degraded" if outcome.status is TaskOutcomeStatus.DEGRADED else "ok",
-            detail="legacy_passthrough",
-        )
-
-        withdraw_called = False
-        withdraw_reason = (
-            WithdrawReason.RECOVERABLE_ERROR
-            if recoverable_exc is not None
-            else (WithdrawReason.DRY_RUN if dry_run else WithdrawReason.COMPLETED)
-        )
-        if recoverable_exc is not None:
-            t0 = task_ctx.now_ms()
-            self._raise_if_hard_interrupted(task_ctx)
-            withdraw_called = True
-            try:
-                maybe_wd = unit.withdraw(task_ctx, reason=WithdrawReason.RECOVERABLE_ERROR)
-                if inspect.isawaitable(maybe_wd):
-                    await maybe_wd
-            except FATAL_PASSTHROUGH_EXCEPTIONS:
-                raise
-            except Exception as exc:
-                warnings.append(f"legacy withdraw 失败: {exc}")
-            self._record_timing(
-                timings,
-                stage="withdraw",
-                started_ms=t0,
-                ended_ms=task_ctx.now_ms(),
-                status="ok",
-                detail="legacy_recover",
-            )
-            await self._record_degraded(
-                task_ctx,
-                descriptor=desc,
-                reason=outcome.error_reason,
-                stage="execute",
-                module_card=module_card,
-                exception_type=type(recoverable_exc).__name__,
-            )
-
-        exit_gate_fallback_used = False
-        t0 = task_ctx.now_ms()
-        if self.config.enforce_hud_gates and task_ctx.ports is not None:
-            is_clean_after, after_frame = await self._capture_and_check_clean_hud(task_ctx)
-            if not is_clean_after:
-                exit_gate_fallback_used = True
-                gate_res = await self._ensure_clean_hud_with_gate(
-                    task_ctx,
-                    stage=f"exit_gate:{task_id}",
-                    initial_frame=after_frame,
-                )
-                if gate_res.passed:
-                    warn_msg = f"兼容任务 {task_id} 退场未净，补跑 HudGate 收敛成功并记本会话降级"
-                    warnings.append(warn_msg)
-                    outcome = TaskExecutionOutcome.degraded(
-                        warn_msg,
-                        made_progress=outcome.made_progress,
-                        event=outcome.event,
-                    )
-                    await self._record_degraded(
-                        task_ctx,
-                        descriptor=desc,
-                        reason=warn_msg,
-                        stage="exit_gate",
-                        module_card=module_card,
-                    )
-                else:
-                    await self._trip_circuit_breaker(
-                        task_ctx,
-                        fault_code=gate_res.fault_code or FaultCode.UNKNOWN_BLOCKING_MODAL,
-                        reason=gate_res.reason or f"兼容任务 {task_id} 退场补跑 HudGate 失败",
-                        stage=f"exit_gate:{task_id}",
-                        frame=gate_res.last_frame or after_frame,
-                    )
-        self._record_timing(
-            timings,
-            stage="exit_gate",
-            started_ms=t0,
-            ended_ms=task_ctx.now_ms(),
-            status="degraded" if exit_gate_fallback_used else "ok",
-            detail="legacy_exit_gate",
-        )
-
-        return TaskPipelineReport(
-            task_id=task_id,
-            outcome=outcome,
-            evidence=TaskEvidenceReport(
-                entry_verified=True,
-                entry_target=task_id,
-                judge_notes=("legacy_adapter_passthrough",),
-            ),
-            stage_timings=tuple(timings),
-            entry_result=entry_result,
-            withdraw_reason=withdraw_reason,
-            withdraw_called=withdraw_called,
-            exit_gate_fallback_used=exit_gate_fallback_used,
-            dry_run=bool(dry_run),
-            panel_group=desc.panel_group,
-            warnings=tuple(warnings),
-        )
 
 
 __all__ = [

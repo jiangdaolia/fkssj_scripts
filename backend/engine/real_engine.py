@@ -56,11 +56,6 @@ from backend.engine.modules.island.basic import (
     REAL_STATUS_LABELS,
     next_hosting_window_open_ms,
 )
-from backend.engine.pipeline_types import (
-    FixedReductionCalibration,
-    TopBarObservation,
-    TradeFulfillmentResult,
-)
 from backend.engine.protocol import EngineSink
 from backend.engine.safety_runtime import (
     STARTUP_GRACE_OVERLAY_LABEL,
@@ -133,8 +128,6 @@ class _RealAccountSession:
     last_startup_countdown_s: int | None = None
     startup_grace_waiting: bool = False
     pending_window_open_jitter_until_ms: int | None = None
-    top_bar: TopBarObservation | None = None
-    calibration: FixedReductionCalibration | None = None
     completed_cycles: int = 0
     last_cooldown_tier: str = ""
     next_wake_min_at: int | None = None
@@ -392,6 +385,9 @@ class RealExecutionEngine:
             session.account_id, now_ms=now_ms
         )
         runtime_state = self._sink.store.get_real_engine_runtime_state(session.account_id)
+        pending_codes = self._sink.store.list_pending_active_redeem_codes_for_account(
+            session.account_id, include_failed=True
+        )
         return build_static_scheduler_snapshot(
             desired_config=session.desired_config,
             daily_ledger=daily_ledger,
@@ -400,6 +396,7 @@ class RealExecutionEngine:
             queue_state=resolved_q or "draining",
             registry=self._module_registry,
             projection=session.projection,
+            pending_redeem_codes=pending_codes,
             next_wake_at_ms=wake_at,
             next_wake_kind=wake_kind,
         )
@@ -728,17 +725,9 @@ class RealExecutionEngine:
                 ledger=session.ledger,
                 fact_store=session.fact_store,
             )
-            if session.top_bar is not None:
-                ctx.top_bar = session.top_bar
-            if session.calibration is not None:
-                ctx.calibration = session.calibration
             session.modular_ctx = ctx
         else:
             ctx.epoch = session.epoch
-            if ctx.top_bar is None and session.top_bar is not None:
-                ctx.top_bar = session.top_bar
-            if ctx.calibration is None and session.calibration is not None:
-                ctx.calibration = session.calibration
             if ctx.fact_store is None and session.fact_store is not None:
                 ctx.fact_store = session.fact_store
             if ctx.ledger is None and session.ledger is not None:
@@ -1893,6 +1882,9 @@ class RealExecutionEngine:
                 account_id, now_ms=now_ms
             )
             runtime_state = self._sink.store.get_real_engine_runtime_state(account_id)
+            pending_codes = self._sink.store.list_pending_active_redeem_codes_for_account(
+                account_id, include_failed=True
+            )
             proj = self._project_for_config(desired_cfg) if desired_cfg else None
             scheduler_snap = build_static_scheduler_snapshot(
                 desired_config=desired_cfg,
@@ -1902,6 +1894,7 @@ class RealExecutionEngine:
                 queue_state="idle",
                 registry=self._module_registry,
                 projection=proj,
+                pending_redeem_codes=pending_codes,
             )
             new_rev = await self._sink.update_snapshot_scheduler(
                 account_id,
@@ -2208,9 +2201,6 @@ class RealExecutionEngine:
                 session.regular_wake_at_ms is None
                 or now_ms >= session.regular_wake_at_ms
             )
-            if is_regular_wake:
-                ctx.material_statuses_sampled = False
-                ctx.all_raw_full = False
             session.scheduler.on_wake_tick(
                 now_ms=now_ms,
                 is_regular_wake=is_regular_wake,
@@ -2291,21 +2281,6 @@ class RealExecutionEngine:
             original_t_regular=original_t_regular,
         )
 
-    @staticmethod
-    def _clear_ephemeral_cargo_return_timers(ctx: CycleContext) -> None:
-        """人工中断（人工退让 / 手动暂停）恢复时同步清除贸易港口卡片上下文中的单船内存返航倒计时。"""
-        prev_trade = ctx.get_module_output("island.cargo")
-        if not isinstance(prev_trade, TradeFulfillmentResult) or not prev_trade.berths:
-            return
-        cleaned_berths = tuple(
-            replace(b, arrival_at_ms=None) if b.arrival_at_ms is not None else b
-            for b in prev_trade.berths
-        )
-        ctx.set_module_output(
-            "island.cargo",
-            replace(prev_trade, berths=cleaned_berths),
-        )
-
     async def _apply_guard_recovery_cleanup(
         self,
         session: _RealAccountSession,
@@ -2316,10 +2291,6 @@ class RealExecutionEngine:
         """外层角色护栏重过干净主界面门禁后的统一清场重算（保留 manual_paused / 未跨日 degraded / 未跨日 daily / 持久化定时）。"""
         assert session.scheduler is not None
         ctx, _ = self._refresh_context_for_snapshot(session, now_ms=now_ms)
-        ctx.material_statuses_sampled = False
-        ctx.all_raw_full = False
-        if human_interrupted:
-            self._clear_ephemeral_cargo_return_timers(ctx)
         session.scheduler.on_guard_recovered(
             now_ms=now_ms,
             clear_ephemeral_schedules=human_interrupted,
@@ -2439,8 +2410,6 @@ class RealExecutionEngine:
                 ):
                     state_box["drain_mode"] = "full"
                     state_box["t_regular"] = None
-                    ctx.material_statuses_sampled = False
-                    ctx.all_raw_full = False
                     scheduler.upgrade_lightweight_wake_to_regular(
                         now_ms=cur_ms,
                         executed_task_ids=state_box["executed_lightweight"],
@@ -2458,8 +2427,6 @@ class RealExecutionEngine:
                         state_box["executed_lightweight"].add(rec.task_id)
                         for peer_tid in rec.outcome.peer_outcomes:
                             state_box["executed_lightweight"].add(str(peer_tid).strip())
-                    session.top_bar = ctx.top_bar
-                    session.calibration = ctx.calibration
                     session.last_checkpoint = f"task:{rec.task_id}"
                     await self._push_task_exit_incremental_snapshot(
                         session,

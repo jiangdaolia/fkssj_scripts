@@ -179,19 +179,17 @@ def _consume_guild_stock(
         return 0
     ledger = getattr(ctx, "ledger", None)
     if ledger is None:
-        leg = _legacy_ctx(ctx)
-        if leg is not None:
-            return leg.consume_free_inventory("guild", clean_item, need)
         return 0
     avail = available_stock_for_task(ctx, task_id, "guild", clean_item)
     consumed = min(avail, need)
     if consumed > 0:
         ledger.record_stock_delta({clean_item: -consumed})
-        leg = _legacy_ctx(ctx)
-        if leg is not None:
-            src_map = leg.consumed_inventory_by_source.setdefault("guild", {})
-            src_map[clean_item] = src_map.get(clean_item, 0) + consumed
-            sync_context_from_shared_ledger(leg)
+        consumed_by_src = ctx.get_output("_consumed_inventory_by_source")
+        if not isinstance(consumed_by_src, dict):
+            consumed_by_src = {}
+            ctx.set_output("_consumed_inventory_by_source", consumed_by_src)
+        src_map = consumed_by_src.setdefault("guild", {})
+        src_map[clean_item] = src_map.get(clean_item, 0) + consumed
     return consumed
 
 
@@ -293,7 +291,6 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
         default_tier=PriorityTier.P1,
         default_order=20,
         finish_scope=FinishScope.DAILY,
-        requires_fresh_ledger=True,
         demand_source="guild",
         establishes_reservation=True,
         preemptible=True,
@@ -311,6 +308,21 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
                 fact_key=FACT_FACTORY_SNAPSHOT,
                 hard=True,
                 description="需要工厂库存快照以建立高优库存预留与缺口拆解",
+            ),
+            FactRequirement(
+                fact_key="island.farm:plots",
+                hard=False,
+                description="软依赖农田收割（若开启则先收割作物入库，关闭/降级不阻塞）",
+            ),
+            FactRequirement(
+                fact_key="island.basic:fixed_reduction",
+                hard=False,
+                description="软依赖当日固定减时校准（用于秒产与长耗时缺口分账，已校准/未注册不阻塞）",
+            ),
+            FactRequirement(
+                fact_key="island.building:collector",
+                hard=False,
+                description="软依赖资源收集器（若开启则先收取被动原料，关闭/降级不阻塞）",
             ),
         ),
     )
@@ -389,9 +401,6 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
                 frame_id=cities_frame.frame_id,
             )
 
-        leg = _legacy_ctx(ctx)
-        if leg is not None:
-            leg.guild_has_recommended_city_hint = has_recommended
         if ctx.ledger is not None:
             ctx.ledger.update_guild_context(has_recommended_city=has_recommended)
 
@@ -466,17 +475,12 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
         gr = _resolve_guild_settings(ctx)
 
         _sync_ledger_if_legacy(ctx)
-        leg = _legacy_ctx(ctx)
-        if leg is not None:
-            leg.prepare_fulfillment_ledger()
 
         now_ms = live_now_ms(ctx)
         if ctx.sink is not None:
             persisted_ledger = await ctx.sink.get_daily_ledger(ctx.account_id, now_ms=now_ms)
             _sync_daily_ledger(ctx, persisted_ledger)
         completed_today = int(ctx.daily_ledger.get("guildOrdersCompleted", 0) or 0)
-        if leg is not None:
-            leg.guild_orders_completed_today_hint = completed_today
         if ctx.ledger is not None:
             ctx.ledger.update_guild_context(orders_completed_today=completed_today)
 
@@ -487,8 +491,6 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
                 orders_completed_today=completed_today,
                 effective_daily_limit=gr["effective_daily_limit"],
             )
-            if leg is not None:
-                leg.skipped_demand_sources["guild"] = "guild_daily_limit_reached"
             ctx.set_module_output(self._module_id, res_limit)
             if ctx.ledger is not None:
                 ctx.ledger.revoke_task_demands(task_id)
@@ -516,8 +518,6 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
                 orders_completed_today=completed_today,
                 effective_daily_limit=gr["effective_daily_limit"],
             )
-            if leg is not None:
-                leg.skipped_demand_sources["guild"] = "guild_no_recommended_city"
             ctx.set_module_output(self._module_id, res_no_rec)
             if ctx.ledger is not None:
                 ctx.ledger.revoke_task_demands(task_id)
@@ -622,8 +622,6 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
                     _consume_guild_stock(ctx, task_id, it, qty)
                 completed_today += 1
                 submitted_in_visit += 1
-                if leg is not None:
-                    leg.guild_orders_completed_today_hint = completed_today
                 if ctx.sink is not None:
                     await ctx.sink.increment_guild_orders_completed(
                         ctx.account_id,
@@ -681,8 +679,6 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
         else:
             if not gr["decompose_shortage_to_factory"]:
                 shortage_blocked_by_aid = True
-                if leg is not None:
-                    leg.skipped_demand_sources["guild:shortage_decompose"] = gr["shortage_action"]
             if ctx.ledger is not None:
                 plan = ctx.ledger.set_task_demands(
                     task_id,
@@ -700,12 +696,8 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
         skipped_reason = ""
         if hit_slot_breaker:
             skipped_reason = "guild_slot_quantity_circuit_breaker"
-            if leg is not None:
-                leg.skipped_demand_sources["guild"] = skipped_reason
         elif hit_daily_limit:
             skipped_reason = "guild_daily_limit_reached"
-            if leg is not None:
-                leg.skipped_demand_sources["guild"] = skipped_reason
 
         prev_res: GuildFulfillmentResult | None = ctx.get_module_output(self._module_id)
         ever_submitted = bool(
@@ -853,26 +845,6 @@ class GuildOrderModule(BaseGameplayModule):
 
     def task_units(self) -> tuple[AutonomousTaskUnit, ...]:
         return (self._recruit_unit,)
-
-    def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
-        if task_id != self._recruit_unit.descriptor.task_id:
-            return TaskEligibility.disabled(f"未知任务: {task_id}")
-        return self._recruit_unit.evaluate_eligibility(EligibilityView.from_context(ctx))
-
-    async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-        if task_id != self._recruit_unit.descriptor.task_id:
-            return TaskExecutionOutcome.completed(
-                finish_scope=FinishScope.CYCLE, made_progress=False
-            )
-        from backend.engine.core.executor import TaskPipelineExecutor
-
-        report = await TaskPipelineExecutor().run_task_unit(
-            self._recruit_unit,
-            ctx,
-            skip_preflight=True,
-            module_card=self.descriptor.target_card,
-        )
-        return report.outcome
 
     def build_card(self, ctx: CycleContext) -> CardContribution:
         """向「联盟」复合卡片仅贡献「联盟募兵」独立 section（经 CardAssembler 自动聚合 partial / connected）。"""

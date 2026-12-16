@@ -38,6 +38,8 @@ def _build_economy_config() -> dict:
 def test_unified_resource_request_queue_priority_inheritance_and_non_reservation_protection() -> None:
     """Slice 1: 非消费角色（产供/自定义）可提交资源请求；优先级继承严格封顶 P1 插队；默认不锁仓绝不阻塞高优订单自由库存；增量回写自动唤醒且 6 类原因码静默收敛。"""
 
+    from tests.helpers.autonomous_stubs import FunctionTaskUnit
+
     class CargoMod(BaseGameplayModule):
         descriptor = ModuleDescriptor(
             module_id="island.cargo",
@@ -45,66 +47,81 @@ def test_unified_resource_request_queue_priority_inheritance_and_non_reservation
             demand_source="trade",
             establishes_reservation=True,
         )
-        tasks = (
-            TaskDescriptor(
-                task_id="island.cargo:berth_1",
-                display_name="贸易泊位1",
-                role=TaskRole.CONSUMER,
-                default_tier=PriorityTier.P1,
-                default_order=11,
-                priority_group="island.cargo",
-                demand_source="trade",
-                establishes_reservation=True,
+        units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="island.cargo:berth_1",
+                    display_name="贸易泊位1",
+                    role=TaskRole.CONSUMER,
+                    default_tier=PriorityTier.P1,
+                    default_order=11,
+                    priority_group="island.cargo",
+                    demand_source="trade",
+                    establishes_reservation=True,
+                    leaves_clean_hud=False,
+                ),
             ),
         )
 
     class FarmMod(BaseGameplayModule):
         descriptor = ModuleDescriptor(module_id="island.farm", target_card="农田")
-        tasks = (
-            TaskDescriptor(
-                task_id="island.farm:replant",
-                display_name="农田补种",
-                role=TaskRole.PRODUCER,
-                default_tier=PriorityTier.P2,
-                default_order=20,
-                supplies_categories=("crop",),
+        units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="island.farm:replant",
+                    display_name="农田补种",
+                    role=TaskRole.PRODUCER,
+                    default_tier=PriorityTier.P2,
+                    default_order=20,
+                    supplies_categories=("crop",),
+                    leaves_clean_hud=False,
+                ),
             ),
         )
 
     class FactoryMod(BaseGameplayModule):
         descriptor = ModuleDescriptor(module_id="island.factory", target_card="工厂")
-        tasks = (
-            TaskDescriptor(
-                task_id="island.factory:produce",
-                display_name="工厂排产",
-                role=TaskRole.PRODUCER,
-                default_tier=PriorityTier.P2,
-                default_order=30,
-                supplies_categories=("crafted",),
+        units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="island.factory:produce",
+                    display_name="工厂排产",
+                    role=TaskRole.PRODUCER,
+                    default_tier=PriorityTier.P2,
+                    default_order=30,
+                    supplies_categories=("crafted",),
+                    leaves_clean_hud=False,
+                ),
             ),
         )
 
     class CustomUrgentP0Mod(BaseGameplayModule):
         descriptor = ModuleDescriptor(module_id="custom.urgent", target_card="世界")
-        tasks = (
-            TaskDescriptor(
-                task_id="custom.urgent:event",
-                display_name="强时效事件备料",
-                role=TaskRole.STANDALONE,
-                default_tier=PriorityTier.P0,
-                default_order=5,
+        units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="custom.urgent:event",
+                    display_name="强时效事件备料",
+                    role=TaskRole.STANDALONE,
+                    default_tier=PriorityTier.P0,
+                    default_order=5,
+                    leaves_clean_hud=False,
+                ),
             ),
         )
 
     class CustomLowMod(BaseGameplayModule):
         descriptor = ModuleDescriptor(module_id="custom.low", target_card="世界")
-        tasks = (
-            TaskDescriptor(
-                task_id="custom.low:sidequest",
-                display_name="低优支线备料",
-                role=TaskRole.STANDALONE,
-                default_tier=PriorityTier.P2,
-                default_order=1,  # default_order 更小，但无 P1 继承，应被继承至 P1 的农田补种插队
+        units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="custom.low:sidequest",
+                    display_name="低优支线备料",
+                    role=TaskRole.STANDALONE,
+                    default_tier=PriorityTier.P2,
+                    default_order=1,  # default_order 更小，但无 P1 继承，应被继承至 P1 的农田补种插队
+                    leaves_clean_hud=False,
+                ),
             ),
         )
 
@@ -337,6 +354,37 @@ async def test_scheduler_wakes_non_consumer_resource_requester_and_converges_on_
 
     trace: list[str] = []
 
+    from tests.helpers.autonomous_stubs import FunctionTaskUnit
+
+    def _exec_cargo(ctx: CycleContext) -> TaskExecutionOutcome:
+        task_id = "island.cargo:berth_1"
+        trace.append(task_id)
+        if ctx.ledger.stock.get("玉米", 0) >= 5:
+            ctx.ledger.record_stock_delta({"玉米": -5})
+            return TaskExecutionOutcome.completed(made_progress=True)
+        ctx.ledger.set_task_demands(task_id, {"玉米": 5}, require_full_completion=True)
+        return TaskExecutionOutcome.waiting_resource()
+
+    def _exec_farm(ctx: CycleContext) -> TaskExecutionOutcome:
+        task_id = "island.farm:replant"
+        trace.append(task_id)
+        if ctx.ledger.stock.get("玉米种子", 0) < 2:
+            # 严禁偷调 ctx.ledger._scheduler，仅声明统一资源请求并转入 waiting_resource
+            ctx.ledger.submit_resource_request(task_id, {"玉米种子": 2})
+            return TaskExecutionOutcome.waiting_resource(wait_summary="缺玉米种子")
+        ctx.ledger.record_stock_delta({"玉米种子": -2, "玉米": 5})
+        return TaskExecutionOutcome.completed(made_progress=True)
+
+    factory_can_produce = {"ok": True}
+
+    def _exec_factory(ctx: CycleContext) -> TaskExecutionOutcome:
+        task_id = "island.factory:produce"
+        trace.append(task_id)
+        if factory_can_produce["ok"] and ctx.ledger.gap_plan.factory_net_gaps.get("玉米种子", 0) > 0:
+            ctx.ledger.record_stock_delta({"玉米种子": 2})
+            return TaskExecutionOutcome.completed(made_progress=True)
+        return TaskExecutionOutcome.completed(made_progress=False)
+
     class CargoMod(BaseGameplayModule):
         descriptor = ModuleDescriptor(
             module_id="island.cargo",
@@ -344,70 +392,56 @@ async def test_scheduler_wakes_non_consumer_resource_requester_and_converges_on_
             demand_source="trade",
             establishes_reservation=True,
         )
-        tasks = (
-            TaskDescriptor(
-                task_id="island.cargo:berth_1",
-                display_name="贸易泊位1",
-                role=TaskRole.CONSUMER,
-                default_tier=PriorityTier.P1,
-                default_order=11,
-                priority_group="island.cargo",
-                demand_source="trade",
-                establishes_reservation=True,
+        units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="island.cargo:berth_1",
+                    display_name="贸易泊位1",
+                    role=TaskRole.CONSUMER,
+                    default_tier=PriorityTier.P1,
+                    default_order=11,
+                    priority_group="island.cargo",
+                    demand_source="trade",
+                    establishes_reservation=True,
+                    leaves_clean_hud=False,
+                ),
+                execute_fn=_exec_cargo,
             ),
         )
-
-        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-            trace.append(task_id)
-            if ctx.ledger.stock.get("玉米", 0) >= 5:
-                ctx.ledger.record_stock_delta({"玉米": -5})
-                return TaskExecutionOutcome.completed(made_progress=True)
-            ctx.ledger.set_task_demands(task_id, {"玉米": 5}, require_full_completion=True)
-            return TaskExecutionOutcome.waiting_resource()
 
     class FarmMod(BaseGameplayModule):
         descriptor = ModuleDescriptor(module_id="island.farm", target_card="农田")
-        tasks = (
-            TaskDescriptor(
-                task_id="island.farm:replant",
-                display_name="农田补种",
-                role=TaskRole.PRODUCER,
-                default_tier=PriorityTier.P2,
-                default_order=20,
-                supplies_categories=("crop",),
+        units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="island.farm:replant",
+                    display_name="农田补种",
+                    role=TaskRole.PRODUCER,
+                    default_tier=PriorityTier.P2,
+                    default_order=20,
+                    supplies_categories=("crop",),
+                    leaves_clean_hud=False,
+                ),
+                execute_fn=_exec_farm,
             ),
         )
-
-        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-            trace.append(task_id)
-            if ctx.ledger.stock.get("玉米种子", 0) < 2:
-                # 严禁偷调 ctx.ledger._scheduler，仅声明统一资源请求并转入 waiting_resource
-                ctx.ledger.submit_resource_request(task_id, {"玉米种子": 2})
-                return TaskExecutionOutcome.waiting_resource(wait_summary="缺玉米种子")
-            ctx.ledger.record_stock_delta({"玉米种子": -2, "玉米": 5})
-            return TaskExecutionOutcome.completed(made_progress=True)
-
-    factory_can_produce = {"ok": True}
 
     class FactoryMod(BaseGameplayModule):
         descriptor = ModuleDescriptor(module_id="island.factory", target_card="工厂")
-        tasks = (
-            TaskDescriptor(
-                task_id="island.factory:produce",
-                display_name="工厂排产",
-                role=TaskRole.PRODUCER,
-                default_tier=PriorityTier.P2,
-                default_order=30,
-                supplies_categories=("crafted",),
+        units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="island.factory:produce",
+                    display_name="工厂排产",
+                    role=TaskRole.PRODUCER,
+                    default_tier=PriorityTier.P2,
+                    default_order=30,
+                    supplies_categories=("crafted",),
+                    leaves_clean_hud=False,
+                ),
+                execute_fn=_exec_factory,
             ),
         )
-
-        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-            trace.append(task_id)
-            if factory_can_produce["ok"] and ctx.ledger.gap_plan.factory_net_gaps.get("玉米种子", 0) > 0:
-                ctx.ledger.record_stock_delta({"玉米种子": 2})
-                return TaskExecutionOutcome.completed(made_progress=True)
-            return TaskExecutionOutcome.completed(made_progress=False)
 
     reg = ModuleRegistry([CargoMod(), FarmMod(), FactoryMod()])
     proj = project_scheduling_config(cfg, module_registry=reg)
