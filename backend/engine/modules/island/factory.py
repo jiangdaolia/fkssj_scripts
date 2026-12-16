@@ -123,7 +123,7 @@ FACTORY_PREV_ARROW_PT: tuple[float, float] = (42.0, 395.0)
 FACTORY_NEXT_ARROW_PT: tuple[float, float] = (852.0, 395.0)
 FACTORY_CLAIMABLE_PT: tuple[float, float] = (720.0, 580.0)
 
-FACTORY_TITLE_ROI: tuple[int, int, int, int] = (200, 718, 700, 788)
+FACTORY_TITLE_ROI: tuple[int, int, int, int] = (200, 710, 700, 795)
 FACTORY_CLAIMABLE_ROI: tuple[int, int, int, int] = (620, 560, 840, 690)
 FACTORY_DETAIL_ROI: tuple[int, int, int, int] = (220, 1260, 500, 1440)
 FACTORY_INGREDIENTS_ROI: tuple[int, int, int, int] = (460, 1260, 860, 1445)
@@ -157,6 +157,29 @@ MAX_IDLE_INSTANT_PER_BUILDING = 10
 MAX_IDLE_INSTANT_PINGPONG_ROUNDS = 4
 
 
+def _edit_distance_le_one(a: str, b: str) -> bool:
+    """判断两字符串编辑距离是否恰好为 1（用于工厂标题 N 级单字 OCR 抖动唯一容错）。"""
+    if a == b:
+        return False
+    la, lb = len(a), len(b)
+    if abs(la - lb) > 1:
+        return False
+    if la == lb:
+        return sum(1 for ca, cb in zip(a, b) if ca != cb) == 1
+    shorter, longer = (a, b) if la < lb else (b, a)
+    i = j = diffs = 0
+    while i < len(shorter) and j < len(longer):
+        if shorter[i] == longer[j]:
+            i += 1
+            j += 1
+        else:
+            diffs += 1
+            if diffs > 1:
+                return False
+            j += 1
+    return True
+
+
 def parse_factory_title(lines: list[OcrLine]) -> tuple[str | None, int | None, str]:
     """解析生产建筑面板标题（如 `玩具厂 1级` / `军工厂 1级`），返回 `(official_name | None, level, raw_text)`。"""
     raw = " ".join(line.text.strip() for line in lines if line.text.strip()).strip()
@@ -172,6 +195,15 @@ def parse_factory_title(lines: list[OcrLine]) -> tuple[str | None, int | None, s
     official = normalize_factory_to_official(name_part)
     if official in FACTORY_OFFICIAL_TO_SHORT:
         return official, level, raw
+    # 单字 OCR 抖动容错（如 `金属/2级`、`衣作物厨房 3级`）：仅在显式匹配到等级且与 15 座常驻官方名存在唯一 1 字差异时生效
+    if level is not None and len(name_part) >= 3:
+        candidates = [
+            cand
+            for cand in FACTORY_OFFICIAL_TO_SHORT
+            if _edit_distance_le_one(name_part, cand)
+        ]
+        if len(candidates) == 1:
+            return candidates[0], level, raw
     return None, level, raw
 
 
@@ -2352,6 +2384,53 @@ def _extract_gap_maps_fac(
     return {}, {}, {}, {}
 
 
+def _count_occupied_queue_slots_visual_fac(frame_bgr: np.ndarray | None) -> int:
+    """基于上方 6 个浅灰队列槽框（四角亮度 >= 165）与内部像素方差（`std >= 12.0`）的零 OCR 占用槽计数。"""
+    if (
+        frame_bgr is None
+        or frame_bgr.ndim != 3
+        or frame_bgr.shape[0] < FACTORY_QUEUE_SLOT_Y2
+        or frame_bgr.shape[1] < max(FACTORY_QUEUE_SLOT_XS) + FACTORY_QUEUE_SLOT_W
+    ):
+        return 0
+    occ = 0
+    for sx in FACTORY_QUEUE_SLOT_XS:
+        slot = frame_bgr[
+            FACTORY_QUEUE_SLOT_Y1:FACTORY_QUEUE_SLOT_Y2,
+            sx : sx + FACTORY_QUEUE_SLOT_W,
+        ]
+        if slot.shape[0] < 30 or slot.shape[1] < 30:
+            continue
+        corners = np.concatenate(
+            [
+                slot[:8, :8].reshape(-1),
+                slot[:8, -8:].reshape(-1),
+                slot[-8:, :8].reshape(-1),
+                slot[-8:, -8:].reshape(-1),
+            ]
+        )
+        if float(np.mean(corners)) < 165.0:
+            continue
+        inner = slot[14:-14, 14:-14]
+        if inner.size > 0 and float(np.std(inner.astype(np.float32))) >= 12.0:
+            occ += 1
+    return occ
+
+
+def _observed_queue_occupied_fac(
+    ctx: TaskExecutionContext | CycleContext,
+    frame: CapturedFrame,
+) -> int:
+    """结合文字 OCR（兼容离线测试）与视觉 6 槽像素占用（真机图形队列零文字）返回占用槽数。"""
+    ocr_count = sum(
+        parse_named_counts(
+            ocr_roi(ctx, frame, FACTORY_QUEUE_ROI, roi_name="factory_queue")  # type: ignore[arg-type]
+        ).values()
+    )
+    visual_count = _count_occupied_queue_slots_visual_fac(frame.frame_bgr)
+    return max(ocr_count, visual_count)
+
+
 def _try_click_produce_once_fac(
     ctx: TaskExecutionContext | CycleContext,
     *,
@@ -2437,11 +2516,7 @@ def _try_click_produce_once_fac(
                 persist_factory_progress_state(ctx, prog_state)
 
     pre_detail_qty, pre_detail_fracs = _extract_detail_fingerprint_fac(ctx, detail_frame)
-    pre_queue_count = sum(
-        parse_named_counts(
-            ocr_roi(ctx, detail_frame, FACTORY_QUEUE_ROI, roi_name="factory_queue")  # type: ignore[arg-type]
-        ).values()
-    )
+    pre_queue_count = _observed_queue_occupied_fac(ctx, detail_frame)
 
     _safe_click_fac(
         ctx,
@@ -2532,18 +2607,15 @@ def _try_click_produce_once_fac(
             ),
         )
 
-    post_queue_count = sum(
-        parse_named_counts(
-            ocr_roi(ctx, post_frame, FACTORY_QUEUE_ROI, roi_name="factory_queue")  # type: ignore[arg-type]
-        ).values()
-    )
+    post_queue_count = _observed_queue_occupied_fac(ctx, post_frame)
     post_detail_qty, post_detail_fracs = _extract_detail_fingerprint_fac(ctx, post_frame)
+    queue_increased = post_queue_count > pre_queue_count
 
-    # 首次生产 2.5s 动画复核 + 当日自学习秒产：真机点下生产后若撞上动画中途闪现的长倒计时，
-    # 等待 2.5s 复核是否实为秒产（可领取 / 新倒计时 <= 5s / 队列已出队），并写入当日实测有效耗时。
+    # 首次生产 2.5s 动画复核 + 当日自学习秒产：真机点下生产后，既可能撞上动画中途闪现的长倒计时，
+    # 也可能在 0.3s 时图标已入第 1 槽（queue_increased）但倒计时文字尚未淡入（rem_secs == 0）。
     # 防串槽：仅当点击前队列为空（第 1 槽必为新点 item）且该品仍需探测/需防呆校验永久秒产时才复核；
     # 队列原本已有其他物品占第 1 槽时严禁把第 1 槽倒计时/出队归因给新点 item（直接按 queued_long 返回）。
-    if has_long_countdown:
+    if has_long_countdown or (queue_increased and pre_queue_count == 0):
         ports = getattr(ctx, "ports", None)
         is_live_rhythm = (
             _post_click_settle_s_fac(ctx) > 0.0
@@ -2583,16 +2655,7 @@ def _try_click_produce_once_fac(
             probe_rem_secs = (
                 parse_duration_seconds(probe_slot1_text) if probe_slot1_text else 0
             )
-            probe_queue_count = sum(
-                parse_named_counts(
-                    ocr_roi(
-                        ctx,
-                        probe_frame,
-                        FACTORY_QUEUE_ROI,
-                        roi_name="factory_queue",  # type: ignore[arg-type]
-                    )
-                ).values()
-            )
+            probe_queue_count = _observed_queue_occupied_fac(ctx, probe_frame)
             probe_is_claimable = (
                 ("可领取" in probe_claim_text)
                 or ("领取" in probe_claim_text)
@@ -2642,17 +2705,14 @@ def _try_click_produce_once_fac(
                     ),
                 )
 
-            # 2.5s 后仍稳定长倒计时：永久秒产防呆降级 / 当日非秒产标记，继续按 queued_long 返回
-            rem_drop = rem_secs - probe_rem_secs
-            if (
-                probe_rem_secs > DEFAULT_INSTANT_CRAFT_THRESHOLD_SECONDS
-                and rem_drop <= DEFAULT_INSTANT_CRAFT_THRESHOLD_SECONDS
-            ):
+            # 2.5s 缩减动画播完后仍停在稳定长倒计时（>5s）：永久秒产防呆降级 / 当日非秒产标记，并更新有效倒计时
+            if probe_rem_secs > DEFAULT_INSTANT_CRAFT_THRESHOLD_SECONDS:
                 _confirm_long_non_instant_fac(
                     ctx, prog_state, node.item, float(probe_rem_secs)
                 )
+                rem_secs = probe_rem_secs
+                has_long_countdown = True
 
-    queue_increased = post_queue_count > pre_queue_count
     detail_changed = (
         (
             pre_detail_qty is not None

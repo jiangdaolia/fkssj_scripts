@@ -591,3 +591,118 @@ def test_idle_restock_batch_soft_preempt_stops_within_click_window() -> None:
     assert rep.pipeline_report.outcome.status.value == "preempted"
     # 软抢占后绝不产生超出 3 件的成品
     assert state["stock"]["布匹"] == 3
+
+
+def test_parse_factory_title_repairs_unique_single_char_ocr_glitch_with_level() -> None:
+    """实机单字 OCR 抖动（`金属/2级`、`衣作物厨房 3级`）带明确等级时唯一纠偏，无等级或非工厂文本严拒假阳性。"""
+    from backend.engine.modules.island.factory import parse_factory_title
+
+    b1, lv1, _ = parse_factory_title([OcrLine("金属/2级", 0.3)])
+    assert b1 == "金属厂"
+    assert lv1 == 2
+
+    b2, lv2, _ = parse_factory_title([OcrLine("衣作物厨房 3级", 0.3)])
+    assert b2 == "农作物厨房"
+    assert lv2 == 3
+
+    # 无等级或编辑距离 > 1 严禁误判
+    assert parse_factory_title([OcrLine("n 10", 0.9)])[0] is None
+    assert parse_factory_title([OcrLine("820/1700", 0.9)])[0] is None
+    assert parse_factory_title([OcrLine("金属/", 0.9)])[0] is None
+    assert parse_factory_title([OcrLine("未知屋 2级", 0.9)])[0] is None
+
+
+def test_produce_visual_slot_occupancy_triggers_2_5s_probe_before_countdown_fades_in() -> None:
+    """提速后 0.3s 图标已入第 1 槽（像素方差增加）但倒计时文字尚未淡入：不误判 no_change，触发 2.5s 复核永久收录秒产。"""
+    import numpy as np
+
+    from backend.engine.modules.island.factory import (
+        FACTORY_QUEUE_SLOT_W,
+        FACTORY_QUEUE_SLOT_XS,
+        FACTORY_QUEUE_SLOT_Y1,
+        FACTORY_QUEUE_SLOT_Y2,
+    )
+
+    harness, _state, _frames = _build_probe_harness(probe_short=True)
+    ctx = harness.ctx
+    node = _node("淡水")
+    working_stock = {"木材": 1000, "塑料": 1000, "淡水": 0}
+
+    # 构造 3 帧：绘制真实工厂的 6 个浅灰队列底框；第 1 帧空槽、第 2 帧第 1 槽出现高纹理图标（0.3s 倒计时字未淡入）、第 3 帧 2.5s 后空槽+可领取
+    base_frame = harness.bundle.window.capture_frame()
+    empty_bgr = base_frame.frame_bgr.copy()
+    for sx in FACTORY_QUEUE_SLOT_XS:
+        empty_bgr[
+            FACTORY_QUEUE_SLOT_Y1:FACTORY_QUEUE_SLOT_Y2,
+            sx : sx + FACTORY_QUEUE_SLOT_W,
+        ] = (232, 226, 224)
+    occupied_bgr = empty_bgr.copy()
+    sx0 = FACTORY_QUEUE_SLOT_XS[0]
+    rng = np.random.default_rng(42)
+    occupied_bgr[
+        FACTORY_QUEUE_SLOT_Y1 + 14 : FACTORY_QUEUE_SLOT_Y2 - 14,
+        sx0 + 14 : sx0 + FACTORY_QUEUE_SLOT_W - 14,
+    ] = rng.integers(
+        0,
+        255,
+        size=(
+            FACTORY_QUEUE_SLOT_Y2 - FACTORY_QUEUE_SLOT_Y1 - 28,
+            FACTORY_QUEUE_SLOT_W - 28,
+            3,
+        ),
+        dtype=np.uint8,
+    )
+
+    seq_bgrs = [empty_bgr, occupied_bgr, empty_bgr]
+    cap_idx = {"i": 0}
+
+    class _VisualSlotWindow:
+        def capture_frame(self):
+            i = min(cap_idx["i"], len(seq_bgrs) - 1)
+            cap_idx["i"] += 1
+            return type(base_frame)(
+                frame_bgr=seq_bgrs[i],
+                timestamp_s=float(i),
+                frame_id=f"vis_{i}",
+                geometry=base_frame.geometry,
+                sidebar_expanded=False,
+            )
+
+        def __getattr__(self, name: str):
+            if name == "_frames":
+                raise AttributeError(name)
+            return getattr(harness.bundle.window, name)
+
+    from dataclasses import replace
+
+    ctx.ports = replace(ctx.ports, window=_VisualSlotWindow())
+
+    def _ocr_visual(_roi: Any, fid: str | None, roi_name: str | None, _bbox: Any):
+        if roi_name in ("factory_detail", "factory_recipe_detail"):
+            return [OcrLine("淡水", 0.99), OcrLine("库存: 1/50", 0.99)]
+        if roi_name == "factory_claimable" and fid == "vis_2":
+            return [OcrLine("可领取", 0.99)]
+        # vis_1 模拟 0.3s 倒计时文字尚未淡入且队列图标无汉字（全空 OCR）
+        return []
+
+    harness.bundle.ocr._resolver = _ocr_visual
+
+    outcome, obs_flag, ev = _try_click_produce_once_fac(
+        ctx,
+        official_name="海水提取厂",
+        node=node,
+        slot_fallback_idx=0,
+        is_instant_mode=False,
+        ordered_recipes=ordered_recipes_for_building(ctx.recipes, "海水提取厂"),
+        scroll_state={"row3": False},
+        live_calibrated_items=set(),
+        working_stock=working_stock,
+        mandatory_gap_ref=None,
+        working_stock_is_raw=True,
+    )
+
+    assert outcome == "crafted_instant"
+    assert obs_flag is True
+    assert ev is not None and ev.kind == "factory_instant_crafted"
+    assert "淡水" in ctx.factory_progress_state.permanent.permanent_instant_items
+
