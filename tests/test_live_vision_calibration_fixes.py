@@ -204,7 +204,18 @@ def test_top_bar_spatial_bbox_parsing_residents_and_card_backfill(tmp_path) -> N
         now_ms=1_765_600_000_000,
         registered_module_ids=reg.module_ids,
     )
-    ctx.top_bar = live_obs
+    from backend.engine.core import FactScope, FactStore
+    from backend.engine.core.fact_store import FACT_HUD_TOP_BAR
+
+    ctx.fact_store = FactStore()
+    ctx.fact_store.set_fact(
+        FACT_HUD_TOP_BAR,
+        live_obs,
+        scope=FactScope.WAVE,
+        producer_task_id="test.seed",
+        observed_at_ms=ctx.now_ms(),
+        day_key=ctx.day_key,
+    )
     assembler = CardAssembler(reg)
     cards = assembler.assemble_cards(ctx)
     login_card = cards["登录与连接"]["layout"]
@@ -409,13 +420,16 @@ async def test_basic_materials_7_row_order_red_bar_full_session_storage_modal_ca
         return await safety.run_guarded_cycle(_body, desired_config=cfg)
 
     # 第 1 轮：未缓存 -> 打开「资源储量」读取 cap=3800 -> VerifiedAnchorProof 关闭右上角 × (805, 298)
+    from backend.engine.modules.island.gather.materials import get_basic_material_statuses
+
     out1 = await _run_raw_round()
     assert out1.status == "completed"
     ctx1 = out1.result
-    assert ctx1.material_statuses["塑料"].cap == 3800
-    assert ctx1.material_statuses["塑料"].owned == 2778
-    assert ctx1.material_statuses["塑料"].ratio == pytest.approx(2778 / 3800)
-    by_scene1 = {r.scene: r for r in ctx1.gather_scene_runs}
+    st1 = get_basic_material_statuses(ctx1)
+    assert st1["塑料"].cap == 3800
+    assert st1["塑料"].owned == 2778
+    assert st1["塑料"].ratio == pytest.approx(2778 / 3800)
+    by_scene1 = {r.scene: r for r in (ctx1.get_output("island.gather:_scene_runs") or ())}
     assert "拾荒" not in by_scene1
     assert "潜水" not in by_scene1
     assert by_scene1["钓鱼"].entered is False and by_scene1["钓鱼"].skipped_reason == "warehouse_full"
@@ -431,8 +445,9 @@ async def test_basic_materials_7_row_order_red_bar_full_session_storage_modal_ca
     assert out2.status == "completed"
     ctx2 = out2.result
     assert len(bundle.raw_input.clicks) == clicks_before_r2
-    assert ctx2.material_statuses["塑料"].cap == 3800
-    assert ctx2.material_statuses["塑料"].ratio == pytest.approx(2778 / 3800)
+    st2 = get_basic_material_statuses(ctx2)
+    assert st2["塑料"].cap == 3800
+    assert st2["塑料"].ratio == pytest.approx(2778 / 3800)
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
 
@@ -500,7 +515,7 @@ async def test_farm_live_prompts_sickle_z_sweep_topleft_crops_seed_ssot_and_safe
 
     # 模拟：打开农田 -> 首轮 Z 字收割后边角仍有残留熟地 -> 第 2 轮 Z 字补扫后游戏自动退回主界面 clean_hud！
     # 阶段 4 再次打开农田补种 -> 只种 2 块（还有 1 块空地未满，仍停在农田面板） -> 点上方安全空白 (447, 320) 关闭！
-    state = {"panel": "hud", "sickle_sweeps": 0}
+    state = {"panel": "hud", "sickle_sweeps": 0, "replant_seeds": 2}
     bundle = build_offline_platform_ports(
         frames=[("hud", clean_hud)],
         template_store=tpl_store,
@@ -524,6 +539,7 @@ async def test_farm_live_prompts_sickle_z_sweep_topleft_crops_seed_ssot_and_safe
     bundle.window.capture_frame = _dyn_capture  # type: ignore[method-assign]
     orig_click = bundle.raw_input.click
     orig_up = bundle.raw_input.mouse_up
+    orig_drag = bundle.ports.input_driver.drag
 
     def _track_click(x: float, y: float, *, safe_radius_px: float | None = None, label: str = "") -> None:
         orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
@@ -540,14 +556,22 @@ async def test_farm_live_prompts_sickle_z_sweep_topleft_crops_seed_ssot_and_safe
                 # 第 2 轮镰刀收割扫完最后一块边角熟地，游戏自动收起面板退回干净主界面！
                 state["panel"] = "hud"
 
+    def _track_drag(sx: float, sy: float, ex: float, ey: float, **kwargs) -> None:
+        orig_drag(sx, sy, ex, ey, **kwargs)
+        if "farm_plant:" in str(kwargs.get("label") or "") and state["replant_seeds"] > 0:
+            state["replant_seeds"] -= 1
+
     bundle.raw_input.click = _track_click  # type: ignore[method-assign]
     bundle.raw_input.mouse_up = _track_mouse_up  # type: ignore[method-assign]
+    bundle.ports.input_driver.drag = _track_drag  # type: ignore[method-assign]
 
     def _ocr_resolver(_roi_bgr, _fid, roi_name, _bbox):
         if roi_name == "farm_prompt":
             if state["sickle_sweeps"] < 2:
                 return [OcrLine("收割:拖动镰刀到选中的农田", 0.99)]
             return [OcrLine("种植:拖动种子到选中的农田", 0.99)]
+        if roi_name == "farm_seed_stock" and state["sickle_sweeps"] >= 2:
+            return [OcrLine(f"小麦种子: {state['replant_seeds']}", 0.99)]
         if roi_name == "farm_crop_bar":
             return [
                 OcrLine("103", 0.99, bbox=(19, 17, 56, 35)),
@@ -589,15 +613,25 @@ async def test_farm_live_prompts_sickle_z_sweep_topleft_crops_seed_ssot_and_safe
         safety=safety,
         registered_module_ids=frozenset(reg.module_ids),
     )
+    from backend.engine.core import FactScope, FactStore, SharedResourceLedger
+    from backend.engine.modules.island.farm import FACT_FARM_PLOTS
+    from tests.helpers.autonomous_stubs import run_module_task_unit
+
+    ledger = SharedResourceLedger(
+        registry=reg, projection=proj, desired_config=cfg, degradation=safety.degradation
+    )
+    ctx.ledger = ledger
+    ctx.fact_store = FactStore()
     await ctx.hydrate_persisted_state()
 
     # --- 农田收割：双轮镰刀 Z 字全覆盖收割 + 左上角作物库存 + 已自动回主界面零额外点击退出 ---
-    await farm_mod.execute_task("island.farm:harvest", ctx)
+    await run_module_task_unit(farm_mod, "island.farm:harvest", ctx)
     assert state["sickle_sweeps"] == 2
-    assert ctx.farm_harvest is not None and ctx.farm_harvest.degraded is False
-    assert ctx.farm_harvest.harvested_plots == 3
-    assert ctx.farm_harvest.crop_stock == {"小麦": 103, "玉米": 240, "土豆": 118, "番茄": 4}
-    assert ctx.stock["小麦"] == 103 and ctx.stock["番茄"] == 4
+    farm_harvest = ctx.fact_store.get_value(FACT_FARM_PLOTS)
+    assert farm_harvest is not None and farm_harvest.degraded is False
+    assert farm_harvest.harvested_plots == 3
+    assert farm_harvest.crop_stock == {"小麦": 103, "玉米": 240, "土豆": 118, "番茄": 4}
+    assert ctx.ledger.stock["小麦"] == 103 and ctx.ledger.stock["番茄"] == 4
 
     # 验证镰刀按压起点精确为 (447, 1440)，且执行了覆盖左中到右上的多点 Z 字移动
     downs_s1 = [a for a in bundle.raw_input.actions if a.kind == "mouse_down"]
@@ -614,23 +648,32 @@ async def test_farm_live_prompts_sickle_z_sweep_topleft_crops_seed_ssot_and_safe
         if c.label != "stage1:equip_reset_back":
             assert (c.x, c.y) != pytest.approx(RED_BACK_PT)
 
-    # --- 阶段 4：选种厂写入 ctx.stock 的精确种子库存为唯一真值源（即使 farm_harvest.seed_stock 有旧脏值 99）---
-    ctx.farm_harvest = type(ctx.farm_harvest)(
+    # --- 阶段 4：选种厂写入 ledger.stock 的精确种子库存为唯一真值源（即使 farm_harvest.seed_stock 有旧脏值 99）---
+    dirty_harvest = type(farm_harvest)(
         enabled=True,
-        harvested_plots=ctx.farm_harvest.harvested_plots,
-        empty_plots=ctx.farm_harvest.empty_plots,
-        crop_stock=ctx.farm_harvest.crop_stock,
-        seed_stock={"小麦种子": 99},  # 模拟过时角标脏值，必须被 ctx.stock 精确值 2 覆盖！
-        growing_crop_yield_from_ledger=ctx.farm_harvest.growing_crop_yield_from_ledger,
+        harvested_plots=farm_harvest.harvested_plots,
+        empty_plots=farm_harvest.empty_plots,
+        crop_stock=farm_harvest.crop_stock,
+        seed_stock={"小麦种子": 99},  # 模拟过时角标脏值，必须被 ledger.stock 精确值 2 覆盖！
+        growing_crop_yield_from_ledger=farm_harvest.growing_crop_yield_from_ledger,
         degraded=False,
     )
-    ctx.stock["小麦种子"] = 2
+    ctx.fact_store.set_fact(
+        FACT_FARM_PLOTS,
+        dirty_harvest,
+        scope=FactScope.WAVE,
+        producer_task_id="island.farm:harvest",
+        observed_at_ms=ctx.now_ms(),
+        day_key=ctx.day_key,
+    )
+    ctx.ledger.observe_live_stock("小麦种子", 2)
 
-    await farm_mod.execute_task("island.farm:replant", ctx)
-    assert ctx.farm_replant is not None
+    await run_module_task_unit(farm_mod, "island.farm:replant", ctx)
+    farm_replant = ctx.get_output("island.farm:replant")
+    assert farm_replant is not None
     # 3 块空地但选种厂真值只有 2 袋小麦种子 -> 严格只种 2 块！
-    assert ctx.farm_replant.planted_by_crop == {"小麦": 2}
-    assert ctx.stock["小麦种子"] == 0
+    assert farm_replant.planted_by_crop == {"小麦": 2}
+    assert ctx.ledger.stock["小麦种子"] == 0
 
     # 未种满最后 1 块空地，面板仍未自动退回 clean_hud -> 点击上方安全空白 (447, 320) 关闭，绝不点 RED_BACK_PT
     close_clicks = [c for c in bundle.raw_input.clicks if c.label == "task:farm:close"]
@@ -906,9 +949,17 @@ async def test_factory_prev_arrow_default_bubble_retry_green_grid_ledger_row3_sc
         }
     }
     fac_mod = IslandFactoryModule()
-    reg = ModuleRegistry([fac_mod])
+    from backend.engine.core import FactStore, SharedResourceLedger
+    from backend.engine.modules.island.factory import FACT_FACTORY_SNAPSHOT
+    from tests.helpers.autonomous_stubs import DemandSeedModule, run_module_task_unit
+
+    seed_mod = DemandSeedModule()
+    reg = ModuleRegistry([fac_mod, seed_mod])
     proj = project_scheduling_config(cfg, module_registry=reg)
     safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-fac-live", sink=sink)
+    ledger = SharedResourceLedger(
+        registry=reg, projection=proj, desired_config=cfg, degradation=safety.degradation
+    )
     ctx = CycleContext(
         account_id=account_id,
         epoch=safety.epoch,
@@ -919,15 +970,19 @@ async def test_factory_prev_arrow_default_bubble_retry_green_grid_ledger_row3_sc
         ports=bundle.ports,
         safety=safety,
         registered_module_ids=frozenset(reg.module_ids),
+        ledger=ledger,
+        fact_store=FactStore(),
     )
     assert ctx.factory_loop_direction == "prev"
     await ctx.hydrate_persisted_state()
 
     # --- 工厂收货：首击补点+备选入口、左箭头闭环、11 个绿格(含上滑第3行)逐格建账、6 槽去绿底自匹配 ---
-    await fac_mod.execute_task("island.factory:collect", ctx)
+    await run_module_task_unit(fac_mod, "island.factory:collect", ctx)
 
-    assert "选种厂" in ctx.factories
-    seed_snap = ctx.factories["选种厂"]
+    snap_payload = ctx.fact_store.get_value(FACT_FACTORY_SNAPSHOT) or {}
+    factories = snap_payload.get("factories") or {}
+    assert "选种厂" in factories
+    seed_snap = factories["选种厂"]
     assert seed_snap.level == 11
     # 1. 同面板去绿底 6 槽自匹配：番茄种子 x1 + 土豆种子 x2 = 3 槽占用，剩余 3 空槽
     assert seed_snap.in_progress == {"番茄种子": 1, "土豆种子": 2}
@@ -947,14 +1002,13 @@ async def test_factory_prev_arrow_default_bubble_retry_green_grid_ledger_row3_sc
     assert not any("factory_next_arrow" in lbl for lbl in s1_labels)
 
     # --- 阶段 4：首击收气泡自动补点第 2 下进入面板 + 排产 slot 11 (花菜种子) 先上滑再点选生产 ---
-    ctx.stock["绿洲原种"] = 50_000
-    ctx.long_craft_gaps = {"花菜种子": 1}
-    ctx.long_craft_gaps_by_building = {"选种厂": {"花菜种子": 1}}
-    ctx.farm_crop_gaps = {"花菜": CropNetGap(crop="花菜", net_gap=5, plots_needed=1, seed_item="花菜种子")}
+    ledger.observe_live_stock("绿洲原种", 50_000)
+    seed_mod.seed(ledger, {"花菜种子": seed_snap.stock["花菜种子"] + 1})
 
-    await fac_mod.execute_task("island.factory:produce", ctx)
+    await run_module_task_unit(fac_mod, "island.factory:produce", ctx)
     assert ui["start_clicks_s4"] == 2
-    assert ctx.factory_pass2_buildings["选种厂"].long_mandatory_queued == {"花菜种子": 1}
+    produce_out = ctx.get_output("island.factory:produce") or {}
+    assert produce_out["buildings"]["选种厂"].long_mandatory_queued == {"花菜种子": 1}
     # 验证排产花菜种子 (slot index=10, 即第 11 格) 时已先执行上滑 (scrolled=True) 再精准点击第 3 行第 1 列
     assert (10, True) in ui["s4_selected_slots"]
     assert any(a.kind == "mouse_down" and a.y == pytest.approx(1180.0) for a in bundle.raw_input.actions)

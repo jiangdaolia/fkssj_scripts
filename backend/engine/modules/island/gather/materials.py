@@ -20,7 +20,9 @@ from typing import Any
 
 import numpy as np
 
-from backend.engine.core.context import CycleContext
+from backend.engine.core.context import CycleContext, TaskExecutionContext
+from backend.engine.core.contracts import FactScope
+from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS, FACT_HUD_TOP_BAR
 from backend.engine.modules.island._supply_helpers import (
     capture_frame,
     click_verified_modal_control,
@@ -30,7 +32,12 @@ from backend.engine.modules.island._supply_helpers import (
     safe_click,
     sync_working_stock_to_context,
 )
-from backend.engine.pipeline_types import BasicMaterialStatus, FloaterScanResult
+from backend.engine.pipeline_types import (
+    BasicMaterialStatus,
+    CollectorSnapshot,
+    FloaterScanResult,
+    TopBarObservation,
+)
 from backend.engine.recipe_dag import GATHERABLE_RAW_MATERIALS
 from backend.engine.safety_runtime import EpochMaterialCapCache
 from backend.vision.ports import CapturedFrame, OcrLine
@@ -378,8 +385,90 @@ def parse_basic_material_bar(
     return ordered_out
 
 
+def _legacy_cycle_ctx(ctx: TaskExecutionContext | CycleContext) -> CycleContext | None:
+    if isinstance(ctx, CycleContext):
+        return ctx
+    as_legacy = getattr(ctx, "as_legacy_cycle_context", None)
+    if callable(as_legacy):
+        return as_legacy()
+    return None
+
+
+def _post_click_settle_s(ctx: TaskExecutionContext | CycleContext) -> float:
+    tuning = getattr(ctx, "tuning", None)
+    if tuning is not None:
+        return max(0.0, float(tuning.post_click_settle_s))
+    return max(0.0, float(getattr(ctx, "post_click_settle_s", 0.0)))
+
+
+def get_basic_material_statuses(
+    ctx: TaskExecutionContext | CycleContext,
+) -> dict[str, BasicMaterialStatus]:
+    """统一从 FactStore(`hud.basic_materials`) 读取基础原料水位。"""
+    fact_store = getattr(ctx, "fact_store", None)
+    if fact_store is not None and hasattr(fact_store, "get_value"):
+        val = fact_store.get_value(FACT_HUD_BASIC_MATERIALS)
+        if isinstance(val, Mapping) and val:
+            return dict(val)
+    return {}
+
+
+def set_basic_material_statuses(
+    ctx: TaskExecutionContext | CycleContext,
+    statuses: Mapping[str, BasicMaterialStatus],
+    *,
+    producer_task_id: str = "island.gather.materials",
+) -> None:
+    """统一回写基础原料水位至 FactStore 与 SharedResourceLedger。"""
+    norm_statuses = dict(statuses)
+    fact_store = getattr(ctx, "fact_store", None)
+    if fact_store is None and isinstance(ctx, CycleContext):
+        from backend.engine.core.fact_store import FactStore
+
+        fact_store = FactStore()
+        ctx.fact_store = fact_store
+    if fact_store is not None and hasattr(fact_store, "set_fact"):
+        now_ms = int(ctx.now_ms()) if callable(getattr(ctx, "now_ms", None)) else None
+        fact_store.set_fact(
+            FACT_HUD_BASIC_MATERIALS,
+            norm_statuses,
+            scope=FactScope.WAVE,
+            producer_task_id=producer_task_id,
+            observed_at_ms=now_ms,
+            day_key=str(getattr(ctx, "day_key", "") or ""),
+            epoch=str(getattr(ctx, "epoch", "") or ""),
+        )
+    ledger = getattr(ctx, "ledger", None)
+    if ledger is not None:
+        for mat_name, st in norm_statuses.items():
+            if st.owned is not None and hasattr(ledger, "observe_live_stock"):
+                ledger.observe_live_stock(mat_name, st.owned)
+            if st.is_full and hasattr(ledger, "mark_stock_capped"):
+                ledger.mark_stock_capped(mat_name, is_raw_full=True)
+
+
+def get_reserved_inventory_map(
+    ctx: TaskExecutionContext | CycleContext,
+) -> dict[str, int]:
+    ledger = getattr(ctx, "ledger", None)
+    plan = getattr(ledger, "gap_plan", None) if ledger is not None else None
+    if plan is not None and getattr(plan, "total_reserved", None):
+        return {str(k): max(0, int(v)) for k, v in plan.total_reserved.items()}
+    return {}
+
+
+def get_gatherable_net_gaps(
+    ctx: TaskExecutionContext | CycleContext,
+) -> dict[str, int]:
+    ledger = getattr(ctx, "ledger", None)
+    plan = getattr(ledger, "gap_plan", None) if ledger is not None else None
+    if plan is not None and getattr(plan, "gatherable_net_gaps", None):
+        return {str(k): max(0, int(v)) for k, v in plan.gatherable_net_gaps.items()}
+    return {}
+
+
 def probe_session_material_caps_if_needed(
-    ctx: CycleContext,
+    ctx: TaskExecutionContext | CycleContext,
     bar_lines: list[OcrLine],
     *,
     label_prefix: str = "gather",
@@ -395,16 +484,18 @@ def probe_session_material_caps_if_needed(
         return cached_caps
 
     cache.mark_probed(epoch=ctx.epoch)
+    settle_s = _post_click_settle_s(ctx)
     safe_click(
-        ctx,
+        ctx,  # type: ignore[arg-type]
         RESOURCE_STORAGE_OPEN_PT[0],
         RESOURCE_STORAGE_OPEN_PT[1],
         label=f"{label_prefix}:open_resource_storage",
         safe_radius_px=4.0,
+        settle_s=settle_s,
     )
-    modal_frame = capture_frame(ctx)
+    modal_frame = capture_frame(ctx)  # type: ignore[arg-type]
     title_lines = ocr_roi(
-        ctx,
+        ctx,  # type: ignore[arg-type]
         modal_frame,
         RESOURCE_STORAGE_TITLE_ROI,
         roi_name="resource_storage_title",
@@ -412,7 +503,7 @@ def probe_session_material_caps_if_needed(
     title_text = "".join(line.text.strip() for line in title_lines)
     if "资源储量" in title_text:
         list_lines = ocr_roi(
-            ctx,
+            ctx,  # type: ignore[arg-type]
             modal_frame,
             RESOURCE_STORAGE_LIST_ROI,
             roi_name="resource_storage_list",
@@ -425,100 +516,125 @@ def probe_session_material_caps_if_needed(
             cache.set_caps(probed_caps, epoch=ctx.epoch)
             cached_caps = dict(probed_caps)
         click_verified_modal_control(
-            ctx,
+            ctx,  # type: ignore[arg-type]
             modal_frame,
             anchor_name="resource_storage_close_x",
             expected_pt=RESOURCE_STORAGE_CLOSE_X_PT,
             panel_verified=True,
             label=f"{label_prefix}:close_resource_storage",
             safe_radius_px=4.0,
+            settle_s=settle_s,
         )
     return cached_caps
 
 
 def _build_working_and_physical_fallback(
-    ctx: CycleContext,
+    ctx: TaskExecutionContext | CycleContext,
 ) -> tuple[dict[str, int], dict[str, int]]:
-    """构造当前自由工作库存与还原预留后的物理兜底库存（供初次采样与返基地复采共享）。"""
-    working_stock = extract_free_working_stock(ctx)
-    physical_fallback = dict(ctx.stock)
-    for k, v in working_stock.items():
-        physical_fallback.setdefault(
-            k, v + max(0, int(ctx.reserved_inventory.get(k, 0)))
-        )
+    """从 `SharedResourceLedger` 构造当前自由工作库存与物理库存映射。"""
+    reserved = get_reserved_inventory_map(ctx)
+    ledger = getattr(ctx, "ledger", None)
+    physical_fallback = dict(ledger.stock) if ledger is not None else {}
+    working_stock = {
+        str(k): max(0, int(v) - max(0, int(reserved.get(str(k), 0))))
+        for k, v in physical_fallback.items()
+    }
     return working_stock, physical_fallback
 
 
 def ensure_basic_material_statuses(
-    ctx: CycleContext,
+    ctx: TaskExecutionContext | CycleContext,
     *,
     hud_frame: CapturedFrame | None = None,
     force: bool = False,
     label_prefix: str = "gather",
 ) -> dict[str, BasicMaterialStatus]:
     """单轮幂等懒加载基地主界面 7 行基础原料水位（同轮仅首次采样，会话级 epoch 缓存上限）。"""
+    cache = ctx.material_cap_cache
+    cached_caps = cache.get_caps(epoch=ctx.epoch)
+    cap_probe_pending = (not cached_caps) and (not cache.is_probed(epoch=ctx.epoch))
+
+    existing = get_basic_material_statuses(ctx)
+    if not force and len(existing) >= len(LIVE_BASIC_MATERIAL_ORDER):
+        has_missing_cap = any(st.cap is None for st in existing.values())
+        if not (cap_probe_pending and has_missing_cap):
+            return existing
+
+    raise_if_interrupted(ctx)  # type: ignore[arg-type]
+    working_stock, physical_fallback = _build_working_and_physical_fallback(ctx)
+    reserved = get_reserved_inventory_map(ctx)
+    gaps = get_gatherable_net_gaps(ctx)
+
+    if hud_frame is not None:
+        active_frame = hud_frame
+    elif not force and existing and cap_probe_pending:
+        safety = getattr(ctx, "safety", None)
+        active_frame = (
+            getattr(ctx, "last_clean_hud_frame", None)
+            or (safety.last_clean_hud_frame if safety is not None else None)
+            or capture_frame(ctx)  # type: ignore[arg-type]
+        )
+    else:
+        active_frame = capture_frame(ctx)  # type: ignore[arg-type]
+    bar_lines = ocr_roi(
+        ctx,  # type: ignore[arg-type]
+        active_frame,
+        RAW_MATERIAL_BAR_ROI,
+        roi_name="basic_materials_bar",
+    )
     if (
         not force
-        and ctx.material_statuses_sampled
-        and len(ctx.material_statuses) >= len(LIVE_BASIC_MATERIAL_ORDER)
+        and existing
+        and len(existing) >= len(LIVE_BASIC_MATERIAL_ORDER)
+        and not has_unbounded_pure_digit_material_lines(bar_lines)
     ):
-        return ctx.material_statuses
+        return existing
 
-    raise_if_interrupted(ctx)
-    working_stock, physical_fallback = _build_working_and_physical_fallback(ctx)
-
-    active_frame = hud_frame if hud_frame is not None else capture_frame(ctx)
-    bar_lines = ocr_roi(
-        ctx, active_frame, RAW_MATERIAL_BAR_ROI, roi_name="basic_materials_bar"
-    )
     cached_caps = probe_session_material_caps_if_needed(
         ctx, bar_lines, label_prefix=label_prefix
     )
     statuses = parse_basic_material_bar(
         bar_lines,
         fallback_stock=physical_fallback,
-        gatherable_gaps=ctx.gatherable_net_gaps,
+        gatherable_gaps=gaps,
         frame_bgr=active_frame.frame_bgr,
         cached_caps=cached_caps,
     )
     for mat_name, st in statuses.items():
         if st.owned is not None:
-            rsv = max(0, int(ctx.reserved_inventory.get(mat_name, 0)))
+            rsv = max(0, int(reserved.get(mat_name, 0)))
             working_stock[mat_name] = max(0, int(st.owned) - rsv)
 
     sync_working_stock_to_context(ctx, working_stock)
-    ctx.material_statuses = statuses
-    ctx.all_raw_full = bool(statuses) and all(st.is_full for st in statuses.values())
-    ctx.material_statuses_sampled = True
-    if ctx.ledger is not None:
-        for mat_name, st in statuses.items():
-            if st.owned is not None:
-                ctx.ledger.observe_live_stock(mat_name, st.owned)
-            if st.is_full:
-                ctx.ledger.mark_stock_capped(mat_name, is_raw_full=True)
+    set_basic_material_statuses(ctx, statuses, producer_task_id=label_prefix)
     return statuses
 
 
 def refresh_basic_material_statuses_after_return(
-    ctx: CycleContext,
+    ctx: TaskExecutionContext | CycleContext,
     hud_frame: CapturedFrame,
     *,
     target_materials: Sequence[str] | None = None,
     before_owned: Mapping[str, int | None] | None = None,
 ) -> tuple[dict[str, BasicMaterialStatus], dict[str, int]]:
-    """退回基地干净 HUD 后零点击复用干净帧重采 7 行真实库存，按 `入库后 - 进场前` 回写上下文与自由库存。"""
-    raise_if_interrupted(ctx)
-    prev_statuses = dict(ctx.material_statuses)
+    """退回基地干净 HUD 后零点击复用干净帧重采 7 行真实库存，按 `入库后 - 进场前` 回写上下文与共享账本。"""
+    raise_if_interrupted(ctx)  # type: ignore[arg-type]
+    prev_statuses = get_basic_material_statuses(ctx)
     working_stock, physical_fallback = _build_working_and_physical_fallback(ctx)
+    reserved = get_reserved_inventory_map(ctx)
+    gaps = get_gatherable_net_gaps(ctx)
 
     bar_lines = ocr_roi(
-        ctx, hud_frame, RAW_MATERIAL_BAR_ROI, roi_name="basic_materials_bar"
+        ctx,  # type: ignore[arg-type]
+        hud_frame,
+        RAW_MATERIAL_BAR_ROI,
+        roi_name="basic_materials_bar",
     )
     cached_caps = ctx.material_cap_cache.get_caps(epoch=ctx.epoch)
     raw_statuses = parse_basic_material_bar(
         bar_lines,
         fallback_stock=physical_fallback,
-        gatherable_gaps=ctx.gatherable_net_gaps,
+        gatherable_gaps=gaps,
         frame_bgr=hud_frame.frame_bgr,
         cached_caps=cached_caps,
     )
@@ -551,7 +667,7 @@ def refresh_basic_material_statuses_after_return(
         prev_gap = (
             prev_st.gap_demand
             if prev_st is not None
-            else max(0, int(ctx.gatherable_net_gaps.get(mat_name, 0)))
+            else max(0, int(gaps.get(mat_name, 0)))
         )
         updated_statuses[mat_name] = BasicMaterialStatus(
             material=st.material,
@@ -563,24 +679,21 @@ def refresh_basic_material_statuses_after_return(
             gap_demand=max(0, prev_gap - delta),
         )
         if st.owned is not None:
-            rsv = max(0, int(ctx.reserved_inventory.get(mat_name, 0)))
+            rsv = max(0, int(reserved.get(mat_name, 0)))
             working_stock[mat_name] = max(0, int(st.owned) - rsv)
 
     sync_working_stock_to_context(ctx, working_stock)
-    ctx.material_statuses = updated_statuses
-    ctx.all_raw_full = bool(updated_statuses) and all(
-        st.is_full for st in updated_statuses.values()
-    )
-    ctx.material_statuses_sampled = True
+    gained_acc = ctx.get_output("island.gather:_gained_materials") if hasattr(ctx, "get_output") else None
+    if not isinstance(gained_acc, dict):
+        gained_acc = {}
+        if hasattr(ctx, "set_output"):
+            ctx.set_output("island.gather:_gained_materials", gained_acc)
     for mat_name, qty in real_gained.items():
         if qty > 0:
-            ctx.gained_materials[mat_name] = ctx.gained_materials.get(mat_name, 0) + qty
-    if ctx.ledger is not None:
-        for mat_name, st in updated_statuses.items():
-            if st.owned is not None:
-                ctx.ledger.observe_live_stock(mat_name, st.owned)
-            if st.is_full:
-                ctx.ledger.mark_stock_capped(mat_name, is_raw_full=True)
+            gained_acc[mat_name] = gained_acc.get(mat_name, 0) + qty
+    set_basic_material_statuses(
+        ctx, updated_statuses, producer_task_id="island.gather.return_sync"
+    )
     return updated_statuses, real_gained
 
 
@@ -632,13 +745,24 @@ def build_basic_material_grid(
 
 
 def build_resource_card_base_header_stats(
-    ctx: CycleContext,
+    ctx: TaskExecutionContext | CycleContext,
     *,
     include_floater_fallback: bool = False,
 ) -> list[dict[str, Any]]:
     """构造「资源」卡片共享基础顶栏统计项（战力 / 金币 / 钻石 / 收集器，按需附带漂浮物兜底项）。"""
-    tb = ctx.top_bar
-    collector = ctx.collector
+    tb: TopBarObservation | None = None
+    fact_store = getattr(ctx, "fact_store", None)
+    if fact_store is not None and hasattr(fact_store, "get_value"):
+        val = fact_store.get_value(FACT_HUD_TOP_BAR)
+        if isinstance(val, TopBarObservation):
+            tb = val
+    if tb is None:
+        stage0 = ctx.get_module_output("island.basic")
+        if stage0 is not None and isinstance(getattr(stage0, "top_bar", None), TopBarObservation):
+            tb = stage0.top_bar
+
+    raw_col = ctx.get_module_output("island.building:collector")
+    collector = raw_col if isinstance(raw_col, CollectorSnapshot) else None
     collector_label = "待巡检"
     if collector is not None:
         if collector.claimed:
@@ -667,11 +791,10 @@ def build_resource_card_base_header_stats(
     ]
 
     if include_floater_fallback:
-        floater = ctx.floater_result
-        if floater is None:
+        candidate = ctx.get_module_output("island.floater:scan")
+        if not isinstance(candidate, FloaterScanResult):
             candidate = ctx.get_module_output("island.floater")
-            if isinstance(candidate, FloaterScanResult):
-                floater = candidate
+        floater = candidate if isinstance(candidate, FloaterScanResult) else None
         floater_label = "待短扫"
         if floater is not None:
             if floater.scanned:
@@ -702,9 +825,13 @@ __all__ = [
     "clean_numeric_material_token",
     "ensure_basic_material_statuses",
     "extract_clean_integer_token",
+    "get_basic_material_statuses",
+    "get_gatherable_net_gaps",
+    "get_reserved_inventory_map",
     "has_unbounded_pure_digit_material_lines",
     "parse_basic_material_bar",
     "parse_resource_storage_modal",
     "probe_session_material_caps_if_needed",
     "refresh_basic_material_statuses_after_return",
+    "set_basic_material_statuses",
 ]

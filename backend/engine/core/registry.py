@@ -14,23 +14,53 @@ from backend.engine.capabilities import (
     CapabilityStatus,
 )
 from backend.engine.core.contracts import (
+    AutonomousTaskUnit,
+    BaseAutonomousTask,
+    BaseGameplayModule,
     DemandSwitchResolver,
     GameplayModule,
+    ModuleDescriptor,
     TaskDescriptor,
     TaskRole,
 )
 
 
+class _SingleUnitHostModule(BaseGameplayModule):
+    """供 `ModuleRegistry.register_task_unit` 独立注册单个自治任务单元时使用的轻量薄宿主。"""
+
+    def __init__(
+        self,
+        unit: AutonomousTaskUnit,
+        *,
+        module_id: str,
+        target_card: str = "",
+        capability_id: str | None = "",
+    ) -> None:
+        td = unit.descriptor
+        self.descriptor = ModuleDescriptor(
+            module_id=module_id,
+            target_card=target_card,
+            demand_source=td.demand_source,
+            establishes_reservation=bool(td.establishes_reservation),
+            is_demand_enabled=td.is_demand_enabled,
+            capability_id=capability_id,
+        )
+        self.units = (unit,)
+
+
 class ModuleRegistry:
-    """按 `CapabilityModuleId` 显式索引与编排真实玩法模块的注册容器（同时维护全局 1:N TaskDescriptor 任务索引）。"""
+    """按 `CapabilityModuleId` 显式索引与编排真实玩法模块的注册容器（同时维护全局 1:N TaskDescriptor 与 AutonomousTaskUnit 索引）。"""
 
     def __init__(self, modules: Iterable[GameplayModule] = ()) -> None:
         self._modules: dict[str, GameplayModule] = {}
         self._order_index: dict[str, int] = {}
         self._tasks: dict[str, TaskDescriptor] = {}
+        self._task_units: dict[str, AutonomousTaskUnit] = {}
         self._task_to_module_id: dict[str, str] = {}
         self._module_tasks: dict[str, tuple[TaskDescriptor, ...]] = {}
+        self._module_task_units: dict[str, tuple[AutonomousTaskUnit, ...]] = {}
         self._task_order_index: dict[str, int] = {}
+        self._panel_group_owner: dict[str, str] = {}
         self._seq: int = 0
         self._task_seq: int = 0
         for mod in modules:
@@ -61,10 +91,76 @@ class ModuleRegistry:
                     f"不能重复绑定至 {mod_id!r}"
                 )
 
+        task_units_fn = getattr(module, "task_units", None)
+        if not callable(task_units_fn):
+            raise TypeError(
+                f"模块 {mod_id!r} 必须实现 task_units() 并返回原生 AutonomousTaskUnit 自治任务单元"
+            )
+        raw_units = tuple(task_units_fn())
         task_fn = getattr(module, "task_descriptors", None)
         raw_tasks = tuple(task_fn() if callable(task_fn) else ())
+
+        if not raw_units:
+            if raw_tasks:
+                raise TypeError(
+                    f"模块 {mod_id!r} 声明了 {len(raw_tasks)} 个 TaskDescriptor，但 task_units() 为空；"
+                    "所有已注册任务必须 100% 实现原生 AutonomousTaskUnit 自治契约"
+                )
+            if callable(getattr(module, "execute_task", None)):
+                raise TypeError(
+                    f"模块 {mod_id!r} 仅定义了旧形态 execute_task() 而未声明原生 task_units()，拒绝注册"
+                )
+            resolved_units: tuple[AutonomousTaskUnit, ...] = ()
+        else:
+            seen_unit_ids: set[str] = set()
+            for unit in raw_units:
+                if not isinstance(unit, AutonomousTaskUnit):
+                    raise TypeError(
+                        f"模块 {mod_id!r}.task_units() 必须返回 AutonomousTaskUnit 实例，实际为 {unit!r}"
+                    )
+                if getattr(unit, "is_legacy_adapter", False):
+                    raise TypeError(
+                        f"模块 {mod_id!r}.task_units() 禁止注册过渡兼容适配器: {unit!r}"
+                    )
+                if not isinstance(unit.descriptor, TaskDescriptor):
+                    raise TypeError(
+                        f"模块 {mod_id!r}.task_units() 中的任务单元 descriptor 必须为 TaskDescriptor 实例"
+                    )
+                if isinstance(unit, BaseAutonomousTask):
+                    if type(unit).execute is BaseAutonomousTask.execute:
+                        raise TypeError(
+                            f"自治任务 {unit.descriptor.task_id!r} 未实现 execute() 契约方法"
+                        )
+                    if (
+                        unit.descriptor.leaves_clean_hud
+                        and type(unit).enter is BaseAutonomousTask.enter
+                    ):
+                        raise TypeError(
+                            f"离场自治任务 {unit.descriptor.task_id!r} 未实现 enter() 契约方法"
+                        )
+                uid = unit.descriptor.task_id
+                if uid in seen_unit_ids:
+                    raise ValueError(
+                        f"模块 {mod_id!r}.task_units() 存在重复的 task_id: {uid!r}"
+                    )
+                seen_unit_ids.add(uid)
+
+            unit_descs = tuple(u.descriptor for u in raw_units)
+            if raw_tasks:
+                desc_ids = [t.task_id for t in raw_tasks if isinstance(t, TaskDescriptor)]
+                unit_ids = [t.task_id for t in unit_descs]
+                if len(desc_ids) != len(raw_tasks) or len(desc_ids) != len(unit_ids) or set(desc_ids) != set(unit_ids):
+                    raise ValueError(
+                        f"模块 {mod_id!r} 的 task_descriptors() 与 task_units() 任务集合必须 100% 一致: "
+                        f"{desc_ids!r} vs {unit_ids!r}"
+                    )
+            else:
+                raw_tasks = unit_descs
+            resolved_units = raw_units
+
         seen_local_task_ids: set[str] = set()
         seen_local_ds_reservation: dict[str, bool] = {}
+        seen_local_panel_groups: set[str] = set()
         group_prototypes: dict[str, TaskDescriptor] = {}
         for existing_task in self._tasks.values():
             if existing_task.priority_group:
@@ -130,24 +226,63 @@ class ModuleRegistry:
                 else:
                     group_prototypes[item.priority_group] = item
 
+            if item.panel_group:
+                pg_owner = self._panel_group_owner.get(item.panel_group)
+                if pg_owner is not None and pg_owner != mod_id:
+                    raise ValueError(
+                        f"同面板会话分组 panel_group={item.panel_group!r} 已被模块 {pg_owner!r} 声明，"
+                        f"禁止跨模块复用于 {mod_id!r} ({tid!r})"
+                    )
+                seen_local_panel_groups.add(item.panel_group)
+
         self._seq += 1
         self._modules[mod_id] = module
         self._order_index[mod_id] = self._seq
         self._module_tasks[mod_id] = raw_tasks
+        self._module_task_units[mod_id] = resolved_units
+        units_by_id = {u.descriptor.task_id: u for u in resolved_units}
         for item in raw_tasks:
             self._task_seq += 1
             self._tasks[item.task_id] = item
+            self._task_units[item.task_id] = units_by_id[item.task_id]
             self._task_to_module_id[item.task_id] = mod_id
             self._task_order_index[item.task_id] = self._task_seq
+        for pg in seen_local_panel_groups:
+            self._panel_group_owner[pg] = mod_id
+
+    def register_task_unit(
+        self,
+        unit: AutonomousTaskUnit,
+        *,
+        module_id: str | None = None,
+        target_card: str = "",
+        capability_id: str | None = "",
+    ) -> None:
+        """将单个自治任务单元以轻量薄宿主形式独立注册到注册表（便于单测与独立运行器装配）。"""
+        if not isinstance(unit, AutonomousTaskUnit):
+            raise TypeError(f"unit 必须实现 AutonomousTaskUnit 协议，实际为 {unit!r}")
+        tid = unit.descriptor.task_id
+        inferred_mod_id = str(module_id or "").strip() or tid.split(":", 1)[0]
+        host = _SingleUnitHostModule(
+            unit,
+            module_id=inferred_mod_id,
+            target_card=target_card,
+            capability_id=capability_id,
+        )
+        self.register(host)
 
     def unregister(self, module_id: str) -> GameplayModule | None:
         clean_id = str(module_id or "").strip()
         self._order_index.pop(clean_id, None)
         removed_tasks = self._module_tasks.pop(clean_id, ())
+        self._module_task_units.pop(clean_id, None)
         for tdesc in removed_tasks:
             self._tasks.pop(tdesc.task_id, None)
+            self._task_units.pop(tdesc.task_id, None)
             self._task_to_module_id.pop(tdesc.task_id, None)
             self._task_order_index.pop(tdesc.task_id, None)
+            if tdesc.panel_group and self._panel_group_owner.get(tdesc.panel_group) == clean_id:
+                self._panel_group_owner.pop(tdesc.panel_group, None)
         return self._modules.pop(clean_id, None)
 
     def get(self, module_id: str) -> GameplayModule | None:
@@ -194,6 +329,30 @@ class ModuleRegistry:
 
     def get_task(self, task_id: str) -> TaskDescriptor | None:
         return self._tasks.get(str(task_id or "").strip())
+
+    def all_task_units(self) -> tuple[AutonomousTaskUnit, ...]:
+        """按注册序返回全量一等自治任务单元（100% 原生实现，零兼容适配器）。"""
+        return tuple(self._task_units.values())
+
+    def get_task_unit(self, task_id: str) -> AutonomousTaskUnit | None:
+        return self._task_units.get(str(task_id or "").strip())
+
+    def task_units_for_module(self, module_id: str) -> tuple[AutonomousTaskUnit, ...]:
+        return self._module_task_units.get(str(module_id or "").strip(), ())
+
+    def tasks_for_panel_group(self, panel_group: str) -> tuple[TaskDescriptor, ...]:
+        clean_pg = str(panel_group or "").strip()
+        if not clean_pg:
+            return ()
+        return tuple(t for t in self._tasks.values() if t.panel_group == clean_pg)
+
+    def task_units_for_panel_group(self, panel_group: str) -> tuple[AutonomousTaskUnit, ...]:
+        clean_pg = str(panel_group or "").strip()
+        if not clean_pg:
+            return ()
+        return tuple(
+            u for u in self._task_units.values() if u.descriptor.panel_group == clean_pg
+        )
 
     def module_id_for_task(self, task_id: str) -> str | None:
         return self._task_to_module_id.get(str(task_id or "").strip())

@@ -67,6 +67,7 @@ async def test_stage0_calibrates_fixed_reduction_once_per_shanghai_day_and_recal
     from backend.engine.core import (
         BaseGameplayModule,
         CycleContext,
+        FactRequirement,
         FinishScope,
         ModuleDescriptor,
         ModuleRegistry,
@@ -77,10 +78,11 @@ async def test_stage0_calibrates_fixed_reduction_once_per_shanghai_day_and_recal
         TaskRole,
         TaskScheduler,
     )
-    from backend.engine.modules.island.basic import (
-        IslandBasicModule,
-        observe_clean_hud_baseline,
-    )
+    from backend.engine.core.fact_store import FACT_HUD_TOP_BAR
+    from backend.engine.modules.island.basic import IslandBasicModule
+    from tests.helpers.autonomous_stubs import FunctionTaskUnit
+
+    FACT_FIXED_REDUCTION = "island.basic:fixed_reduction"
 
     db, sink, account_id = _create_account_and_sink(tmp_path)
     tpl_store = VisionTemplateStore()
@@ -103,33 +105,44 @@ async def test_stage0_calibrates_fixed_reduction_once_per_shanghai_day_and_recal
 
     bundle = build_offline_platform_ports(
         frames=[
-            # Round 1 (Day 1): HUD gate + top bar -> Command Center Appoint -> Collection [i]
+            # Round 1 (Day 1): guard HUD -> entry_gate HUD -> Command Center -> Collection [i] -> withdraw/exit_gate HUD -> probe HUD
+            ("d1_hud_guard", clean_day1),
             ("d1_hud", clean_day1),
             ("d1_cmd", cmd_appoint),
             ("d1_coll", coll_info),
-            # Round 2 (same Day 1): HUD gate only (cached!)
+            ("d1_hud_after", clean_day1_after_coll),
+            ("d1_hud_exit", clean_day1_after_coll),
+            ("d1_probe_hud", clean_day1_after_coll),
+            # Round 2 (same Day 1): guard HUD -> probe HUD (cached!)
             ("d1_r2_hud", clean_day1_round2),
+            ("d1_r2_probe", clean_day1_round2),
             # Round 3 (Day 2 after 00:00 Asia/Shanghai): recalibrate
+            ("d2_hud_guard", clean_day2),
             ("d2_hud", clean_day2),
             ("d2_cmd", cmd_appoint_day2),
             ("d2_coll", coll_info_day2),
+            ("d2_hud_after", clean_day2_after_coll),
+            ("d2_hud_exit", clean_day2_after_coll),
+            ("d2_probe_hud", clean_day2_after_coll),
         ],
         template_store=tpl_store,
         jitter_scale=0.0,
         start_wall_ms=day1_ms,
+        repeat_last=True,
     )
 
     # Day 1 OCR fixtures
-    bundle.ocr.register(
-        "d1_hud",
-        "top_bar",
-        [
-            OcrLine("23级", 0.99),
-            OcrLine("战力 185.2万", 0.98),
-            OcrLine("钻石 16796", 0.99),
-            OcrLine("金币 420.5万", 0.99),
-        ],
-    )
+    for fid in ("d1_hud_guard", "d1_hud", "d1_hud_after", "d1_hud_exit", "d1_probe_hud"):
+        bundle.ocr.register(
+            fid,
+            "top_bar",
+            [
+                OcrLine("23级", 0.99),
+                OcrLine("战力 185.2万", 0.98),
+                OcrLine("钻石 16796", 0.99),
+                OcrLine("金币 420.5万", 0.99),
+            ],
+        )
     bundle.ocr.register(
         "d1_cmd",
         "command_center_appoint",
@@ -158,16 +171,17 @@ async def test_stage0_calibrates_fixed_reduction_once_per_shanghai_day_and_recal
     )
 
     # Day 2 OCR fixtures (upgraded collection -> +18min + 12min = 30min = 1800s)
-    bundle.ocr.register(
-        "d2_hud",
-        "top_bar",
-        [
-            OcrLine("24级", 0.99),
-            OcrLine("战力 192.0万", 0.98),
-            OcrLine("钻石 16896", 0.99),
-            OcrLine("金币 510.0万", 0.99),
-        ],
-    )
+    for fid in ("d2_hud_guard", "d2_hud", "d2_hud_after", "d2_hud_exit", "d2_probe_hud"):
+        bundle.ocr.register(
+            fid,
+            "top_bar",
+            [
+                OcrLine("24级", 0.99),
+                OcrLine("战力 192.0万", 0.98),
+                OcrLine("钻石 16896", 0.99),
+                OcrLine("金币 510.0万", 0.99),
+            ],
+        )
     bundle.ocr.register(
         "d2_cmd",
         "command_center_appoint",
@@ -191,21 +205,23 @@ async def test_stage0_calibrates_fixed_reduction_once_per_shanghai_day_and_recal
             target_card="",
             capability_id="",
         )
-        tasks = (
-            TaskDescriptor(
-                task_id="test.ledger_probe:check",
-                display_name="账本探针",
-                role=TaskRole.STANDALONE,
-                default_tier=PriorityTier.P2,
-                default_order=10,
-                finish_scope=FinishScope.CYCLE,
-                requires_fresh_ledger=True,
+        units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="test.ledger_probe:check",
+                    display_name="账本探针",
+                    role=TaskRole.STANDALONE,
+                    default_tier=PriorityTier.P2,
+                    default_order=10,
+                    finish_scope=FinishScope.CYCLE,
+                    requires_facts=(
+                        FactRequirement(FACT_HUD_TOP_BAR),
+                        FactRequirement(FACT_FIXED_REDUCTION),
+                    ),
+                    leaves_clean_hud=False,
+                ),
             ),
         )
-
-        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-            _ = (task_id, ctx)
-            return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
 
     registry = ModuleRegistry([IslandBasicModule(), _LedgerTriggerProbe()])
     projection = project_scheduling_config({}, module_registry=registry)
@@ -221,7 +237,6 @@ async def test_stage0_calibrates_fixed_reduction_once_per_shanghai_day_and_recal
             registry=registry,
             ledger=ledger,
             clock_fn=bundle.ports.clock.now_ms,
-            base_observation_fn=observe_clean_hud_baseline,
         )
         ctx = CycleContext.for_snapshot(
             account_id=account_id,

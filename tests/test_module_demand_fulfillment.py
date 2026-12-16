@@ -19,6 +19,8 @@ from backend.engine.core import (
     BaseGameplayModule,
     CardAssembler,
     CycleContext,
+    FactProvision,
+    FactScope,
     FinishScope,
     ModuleDescriptor,
     ModuleRegistry,
@@ -38,6 +40,7 @@ from backend.vision.calibration import REF_WIN_H, REF_WIN_W
 from backend.vision.ports import OcrLine
 from backend.vision.templates import VisionTemplateStore
 from backend.vision.testing import build_offline_platform_ports
+from tests.helpers.autonomous_stubs import FunctionTaskUnit
 
 
 def _clone_default_desired_config() -> dict[str, Any]:
@@ -182,22 +185,81 @@ async def _run_flat_guarded_cycle(
     return outcome, scheduler, ledger
 
 
+def _install_panel_queue_driver(
+    bundle: Any,
+    f_hud: np.ndarray,
+    panel_frames: list[tuple[str, np.ndarray]],
+) -> None:
+    """点击感知 HUD/面板帧驱动器：主界面态返回干净 HUD，进面板与每次面板动作按序推进业务帧，退出回主界面。"""
+    from backend.vision.ports import CapturedFrame
+
+    queue = list(panel_frames)
+    state: dict[str, Any] = {"in_panel": False, "current": ("hud", f_hud)}
+    orig_capture = bundle.window.capture_frame
+    orig_click = bundle.raw_input.click
+
+    def _advance() -> None:
+        if queue:
+            state["current"] = queue.pop(0)
+
+    def _capture() -> CapturedFrame:
+        base = orig_capture()
+        fid, img = state["current"] if state["in_panel"] else ("hud", f_hud)
+        return CapturedFrame(
+            frame_bgr=img,
+            timestamp_s=base.timestamp_s,
+            frame_id=fid,
+            geometry=base.geometry,
+            sidebar_expanded=False,
+        )
+
+    def _click(x: float, y: float, *, safe_radius_px: float | None = None, label: str = "") -> None:
+        orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
+        if any(
+            k in label
+            for k in (
+                "trade:open_port",
+                "guild:open_cities",
+                "resident:open_plaza",
+            )
+        ):
+            state["in_panel"] = True
+            _advance()
+        elif any(
+            k in label
+            for k in (
+                "trade:open_crate_",
+                "trade:load_crate_",
+                "trade:claim_berth_",
+                "shortage_modal_close",
+                "guild:open_recommended_city",
+                "guild:submit_recruit",
+                "resident:select_tab_",
+                "resident:submit_tab_",
+            )
+        ):
+            _advance()
+        elif any(
+            k in label
+            for k in (
+                "trade:close_port",
+                "guild:exit_alliance",
+                "resident:close_plaza",
+            )
+        ):
+            state["in_panel"] = False
+
+    bundle.window.capture_frame = _capture  # type: ignore[method-assign]
+    bundle.raw_input.click = _click  # type: ignore[method-assign]
+
+
 class _StockSeedObservationModule(BaseGameplayModule):
-    """在 BOOTSTRAP 阶段注入初始库存与在产基线的轻量测试夹具模块。"""
+    """在 BOOTSTRAP 阶段注入初始库存、在产基线与 `island.factory:snapshot` 事实的轻量测试夹具模块。"""
 
     descriptor = ModuleDescriptor(
         module_id="island.factory",
         target_card="工厂",
         priority=10,
-    )
-    tasks = (
-        TaskDescriptor(
-            task_id="island.factory:collect",
-            display_name="工厂收获与库存基线",
-            role=TaskRole.BOOTSTRAP,
-            default_order=40,
-            finish_scope=FinishScope.CYCLE,
-        ),
     )
 
     def __init__(
@@ -210,21 +272,43 @@ class _StockSeedObservationModule(BaseGameplayModule):
         self._stock = dict(stock)
         self._in_progress = dict(in_progress or {})
         self._instant_items = set(instant_items or ())
+        self.units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="island.factory:collect",
+                    display_name="工厂收获与库存基线",
+                    role=TaskRole.BOOTSTRAP,
+                    default_order=40,
+                    finish_scope=FinishScope.CYCLE,
+                    provides_facts=(
+                        FactProvision(
+                            fact_key="island.factory:snapshot",
+                            scope=FactScope.WAVE,
+                        ),
+                    ),
+                    leaves_clean_hud=False,
+                ),
+                execute_fn=self._exec_collect,
+            ),
+        )
 
-    async def execute_task(
-        self, task_id: str, ctx: CycleContext
-    ) -> TaskExecutionOutcome:
-        _ = task_id
-        ctx.stock.update(self._stock)
-        ctx.in_progress.update(self._in_progress)
-        ctx.predicted_instant_items.update(self._instant_items)
+    async def _exec_collect(self, ctx: CycleContext) -> TaskExecutionOutcome:
         if ctx.ledger is not None:
             ctx.ledger.set_inventory_snapshot(
-                stock=ctx.stock,
-                in_progress=ctx.in_progress,
-                effective_instant_items=ctx.predicted_instant_items,
+                stock=self._stock,
+                in_progress=self._in_progress,
+                effective_instant_items=self._instant_items,
             )
             ctx.ledger.mark_fresh()
+        if ctx.fact_store is not None:
+            ctx.fact_store.set_fact(
+                "island.factory:snapshot",
+                {"stock": dict(self._stock)},
+                scope=FactScope.WAVE,
+                producer_task_id="island.factory:collect",
+                observed_at_ms=ctx.now_ms(),
+                day_key=ctx.day_key,
+            )
         return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
 
 
@@ -267,23 +351,37 @@ async def test_island_cargo_module_fulfillment_berth_order_reservation_shortage_
     )
     f_crate_b1_short = _make_trade_crate_card_frame(tpl_store)
 
+    f_port_after_claim = _make_trade_port_frame(
+        tpl_store,
+        berth_crates={
+            1: ["loaded", "loaded", "ready", "shortage"],
+            2: ["loaded", "loaded", "loaded", "ready"],
+        },
+    )
     bundle = build_offline_platform_ports(
-        frames=[
-            ("hud", f_hud),
+        frames=[("hud", f_hud)],
+        template_store=tpl_store,
+        jitter_scale=0.0,
+        start_wall_ms=1_765_000_000_000,
+        repeat_last=True,
+    )
+    _install_panel_queue_driver(
+        bundle,
+        f_hud,
+        [
             ("trade_port", f_port),
+            ("port_after_claim", f_port_after_claim),
             ("crate_b2", f_crate_b2),
             ("after_b2", f_after_b2),
             ("crate_b1_ready", f_crate_b1_ready),
             ("after_b1_ready", f_after_b1_ready),
             ("crate_b1_short", f_crate_b1_short),
         ],
-        template_store=tpl_store,
-        jitter_scale=0.0,
-        start_wall_ms=1_765_000_000_000,
     )
     bundle.ocr.register("trade_port", "trade_berth_1_btn", [OcrLine("全部交货", 0.99)])
     bundle.ocr.register("trade_port", "trade_berth_2_btn", [OcrLine("全部交货", 0.99)])
     bundle.ocr.register("trade_port", "trade_berth_3_btn", [OcrLine("收货", 0.99)])
+    bundle.ocr.register("port_after_claim", "trade_berth_3_btn", [OcrLine("返回中", 0.99)])
     bundle.ocr.register(
         "crate_b2", "trade_crate_detail", [OcrLine("海藻酒", 0.99), OcrLine("需要: 5/2", 0.99)]
     )
@@ -351,7 +449,9 @@ async def test_island_cargo_module_fulfillment_berth_order_reservation_shortage_
     assert bundle.clock.now_ms() - t_before >= 1500
 
     # 2. 库存扣减、高优预留与拓扑净缺口（酒精需 3，预留现有 1，净缺口 2 拆入秒产缺口）
-    assert ctx_done.consumed_inventory_by_source["trade"] == {"海藻酒": 2, "衣服": 4}
+    trade_out_s1 = ctx_done.get_module_output("island.cargo")
+    assert trade_out_s1 is not None and trade_out_s1.crates_loaded_now == 2
+    assert ledger_obj.stock["海藻酒"] == 3 and ledger_obj.stock["衣服"] == 2
     assert ledger_obj.gap_plan is not None
     assert ledger_obj.gap_plan.reservations_by_source.get("island.cargo:berth_1") == {"酒精": 1}
     assert ledger_obj.gap_plan.total_reserved == {"酒精": 1}
@@ -381,12 +481,15 @@ async def test_island_cargo_module_fulfillment_berth_order_reservation_shortage_
     assert cargo_card["layout"]["headerStats"][1]["value"] == "2 箱"
 
     trade_events = [
-        st.emitted_event
+        ev
         for st in steps_done
-        if st.emitted_event is not None and st.emitted_event.get("module") == "贸易港口"
+        for ev in (st.emitted_events or ((st.emitted_event,) if st.emitted_event is not None else ()))
+        if ev.get("module") == "贸易港口"
     ]
     assert trade_events
-    assert any("贸易装船 2 箱" in str(ev.get("desc", "")) for ev in trade_events)
+    assert sum(int(ev.get("meta", {}).get("tradeCratesLoaded", 0)) for ev in trade_events) == 2
+    assert any(ev.get("meta", {}).get("taskId") == "island.cargo:berth_1" for ev in trade_events)
+    assert any(ev.get("meta", {}).get("taskId") == "island.cargo:berth_2" for ev in trade_events)
 
     # 4. 第三层防误触：装货后意外弹出「所需产品不足」弹窗时，立即通过 VerifiedAnchorProof 点安全 ✕ 关闭
     f_port_short = _make_trade_port_frame(
@@ -404,17 +507,23 @@ async def test_island_cargo_module_fulfillment_berth_order_reservation_shortage_
     f_crate_after_short = _make_trade_crate_card_frame(tpl_store)
 
     bundle2 = build_offline_platform_ports(
-        frames=[
-            ("hud", f_hud),
-            ("port_s", f_port_short),
-            ("crate_s", f_crate_modal),
-            ("shortage_modal", f_shortage_modal),
-            ("port_after_short", f_port_after_short),
-            ("crate_after_short", f_crate_after_short),
-        ],
+        frames=[("hud", f_hud)],
         template_store=tpl_store,
         jitter_scale=0.0,
         start_wall_ms=bundle.clock.now_ms(),
+        repeat_last=True,
+    )
+    _install_panel_queue_driver(
+        bundle2,
+        f_hud,
+        [
+            ("port_s", f_port_short),
+            ("crate_s", f_crate_modal),
+            ("shortage_modal", f_shortage_modal),
+            ("port_close_s", f_port_after_short),
+            ("port_after_short", f_port_after_short),
+            ("crate_after_short", f_crate_after_short),
+        ],
     )
     for pid in ("port_s", "port_after_short"):
         bundle2.ocr.register(pid, "trade_berth_1_btn", [OcrLine("全部交货", 0.99)])
@@ -453,8 +562,8 @@ async def test_island_cargo_module_fulfillment_berth_order_reservation_shortage_
 def _make_alliance_cities_frame(
     store: VisionTemplateStore, *, has_recommended_city: bool
 ) -> np.ndarray:
-    _ = store
     frame = np.full((REF_WIN_H, REF_WIN_W, 3), (55, 60, 75), dtype=np.uint8)
+    _paste_anchor(frame, store, "red_back_btn")
     if has_recommended_city:
         _paint_green_rect(frame, 63, 580, 103, 620)
     return frame
@@ -465,6 +574,7 @@ def _make_guild_recruit_frame(
     slots: list[tuple[str, bool]],
 ) -> np.ndarray:
     frame = np.full((REF_WIN_H, REF_WIN_W, 3), (58, 52, 68), dtype=np.uint8)
+    _paste_anchor(frame, store, "red_back_btn")
     slot_xs = (256, 447, 634)
     for idx, (item_name, is_red) in enumerate(slots):
         sx = slot_xs[idx]
@@ -510,12 +620,15 @@ async def test_guild_order_module_guards_aid_block_priority_reorder_and_partial_
 
     # A. 无推荐城默认跳过，零预留、零拆解
     bundle_a = build_offline_platform_ports(
-        frames=[
-            ("hud", f_hud),
-            ("cities_no_rec", _make_alliance_cities_frame(tpl_store, has_recommended_city=False)),
-        ],
+        frames=[("hud", f_hud)],
         template_store=tpl_store,
         jitter_scale=0.0,
+        repeat_last=True,
+    )
+    _install_panel_queue_driver(
+        bundle_a,
+        f_hud,
+        [("cities_no_rec", _make_alliance_cities_frame(tpl_store, has_recommended_city=False))],
     )
     reg_a = ModuleRegistry(
         [_StockSeedObservationModule({"海藻酒": 0, "衣服": 5, "酒精": 5}), GuildOrderModule()]
@@ -540,8 +653,15 @@ async def test_guild_order_module_guards_aid_block_priority_reorder_and_partial_
 
     # B. 单槽需求量 > 10（12 > 10）自动熔断停手且不拆解
     bundle_b = build_offline_platform_ports(
-        frames=[
-            ("hud", f_hud),
+        frames=[("hud", f_hud)],
+        template_store=tpl_store,
+        jitter_scale=0.0,
+        repeat_last=True,
+    )
+    _install_panel_queue_driver(
+        bundle_b,
+        f_hud,
+        [
             ("cities_rec", _make_alliance_cities_frame(tpl_store, has_recommended_city=True)),
             (
                 "guild_gt10",
@@ -550,8 +670,6 @@ async def test_guild_order_module_guards_aid_block_priority_reorder_and_partial_
                 ),
             ),
         ],
-        template_store=tpl_store,
-        jitter_scale=0.0,
     )
     bundle_b.ocr.register("guild_gt10", "guild_slot_0", [OcrLine("0/12", 0.99)])
     bundle_b.ocr.register("guild_gt10", "guild_slot_1", [OcrLine("5/2", 0.99)])
@@ -577,8 +695,15 @@ async def test_guild_order_module_guards_aid_block_priority_reorder_and_partial_
     # C. orderShortage == "aid" 且 guild.aidAndTech 未实现时：已齐备槽建立预留，但缺口阻断向下拆解
     cfg_aid = _base_guild_cfg(shortage_mode="aid")
     bundle_c = build_offline_platform_ports(
-        frames=[
-            ("hud", f_hud),
+        frames=[("hud", f_hud)],
+        template_store=tpl_store,
+        jitter_scale=0.0,
+        repeat_last=True,
+    )
+    _install_panel_queue_driver(
+        bundle_c,
+        f_hud,
+        [
             ("cities_rec", _make_alliance_cities_frame(tpl_store, has_recommended_city=True)),
             (
                 "guild_aid",
@@ -587,8 +712,6 @@ async def test_guild_order_module_guards_aid_block_priority_reorder_and_partial_
                 ),
             ),
         ],
-        template_store=tpl_store,
-        jitter_scale=0.0,
     )
     bundle_c.ocr.register("guild_aid", "guild_slot_0", [OcrLine("0/3", 0.99)])
     bundle_c.ocr.register("guild_aid", "guild_slot_1", [OcrLine("5/2", 0.99)])
@@ -609,7 +732,6 @@ async def test_guild_order_module_guards_aid_block_priority_reorder_and_partial_
     assert g_res_c.shortage_blocked_by_aid is True
     assert ledger_c.gap_plan is not None
     assert ledger_c.gap_plan.reservations_by_source.get("guild.order:recruit") == {"衣服": 2, "酒精": 2}
-    assert ctx_c.skipped_demand_sources["guild:shortage_decompose"] == "skip_unimplemented_aid"
     assert ledger_c.gap_plan.factory_net_gaps == {}
     bundle_c.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
@@ -627,16 +749,21 @@ async def test_guild_order_module_guards_aid_block_priority_reorder_and_partial_
     f_crate = _make_trade_crate_card_frame(tpl_store)
 
     bundle_d = build_offline_platform_ports(
-        frames=[
-            ("hud", f_hud),
+        frames=[("hud", f_hud)],
+        template_store=tpl_store,
+        jitter_scale=0.0,
+        repeat_last=True,
+    )
+    _install_panel_queue_driver(
+        bundle_d,
+        f_hud,
+        [
             ("cities_rec", _make_alliance_cities_frame(tpl_store, has_recommended_city=True)),
             ("guild_ok", f_guild_ok),
             ("after_guild", f_after_guild),
             ("trade_port", f_trade_port),
             ("crate_b1", f_crate),
         ],
-        template_store=tpl_store,
-        jitter_scale=0.0,
     )
     bundle_d.ocr.register("guild_ok", "guild_slot_0", [OcrLine("3/3", 0.99)])
     bundle_d.ocr.register("guild_ok", "guild_slot_1", [OcrLine("4/2", 0.99)])
@@ -707,6 +834,19 @@ async def test_guild_order_module_guards_aid_block_priority_reorder_and_partial_
     # 动态追加兄弟子模块（aidAndTech + fortification）时，自动合并 sections 并升格为 connected
     class _FakeAidTechModule(BaseGameplayModule):
         descriptor = ModuleDescriptor(module_id="guild.aidAndTech", target_card="联盟")
+        units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="guild.aidAndTech:assist",
+                    display_name="联盟互助",
+                    role=TaskRole.STANDALONE,
+                    default_tier=PriorityTier.P3,
+                    default_order=10,
+                    finish_scope=FinishScope.CYCLE,
+                    leaves_clean_hud=False,
+                ),
+            ),
+        )
 
         def build_card(self, ctx: CycleContext) -> CardContribution:
             return CardContribution(
@@ -716,6 +856,19 @@ async def test_guild_order_module_guards_aid_block_priority_reorder_and_partial_
 
     class _FakeFortModule(BaseGameplayModule):
         descriptor = ModuleDescriptor(module_id="guild.fortification", target_card="联盟")
+        units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="guild.fortification:donate",
+                    display_name="联盟工事",
+                    role=TaskRole.STANDALONE,
+                    default_tier=PriorityTier.P3,
+                    default_order=20,
+                    finish_scope=FinishScope.CYCLE,
+                    leaves_clean_hud=False,
+                ),
+            ),
+        )
 
         def build_card(self, ctx: CycleContext) -> CardContribution:
             return CardContribution(
@@ -871,8 +1024,15 @@ async def test_cross_priority_trade_guild_resident_reservations_rescan_filters_a
     )
 
     bundle = build_offline_platform_ports(
-        frames=[
-            ("hud", f_hud),
+        frames=[("hud", f_hud)],
+        template_store=tpl_store,
+        jitter_scale=0.0,
+        repeat_last=True,
+    )
+    _install_panel_queue_driver(
+        bundle,
+        f_hud,
+        [
             ("trade_port", f_trade_port),
             ("crate_b2", f_crate_b2),
             ("after_load_b2", f_after_load_b2),
@@ -888,8 +1048,6 @@ async def test_cross_priority_trade_guild_resident_reservations_rescan_filters_a
             ("res_s2_crop", f_res_s2_crop),
             ("res_s3_metal", f_res_s3_metal),
         ],
-        template_store=tpl_store,
-        jitter_scale=0.0,
     )
 
     bundle.ocr.register("trade_port", "trade_berth_1_btn", [OcrLine("全部交货", 0.99)])
@@ -926,21 +1084,27 @@ async def test_cross_priority_trade_guild_resident_reservations_rescan_filters_a
             target_card="农田",
             priority=5,
         )
-        tasks = (
-            TaskDescriptor(
-                task_id="island.farm:harvest",
-                display_name="农田收获桩",
-                role=TaskRole.BOOTSTRAP,
-                default_order=30,
-                finish_scope=FinishScope.CYCLE,
+        units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="island.farm:harvest",
+                    display_name="农田收获桩",
+                    role=TaskRole.BOOTSTRAP,
+                    default_order=30,
+                    finish_scope=FinishScope.CYCLE,
+                    provides_facts=(
+                        FactProvision(
+                            fact_key="island.farm:plots",
+                            scope=FactScope.WAVE,
+                        ),
+                    ),
+                    leaves_clean_hud=False,
+                ),
+                execute_fn=lambda _ctx: TaskExecutionOutcome.completed(
+                    finish_scope=FinishScope.CYCLE
+                ),
             ),
         )
-
-        async def execute_task(
-            self, task_id: str, ctx: CycleContext
-        ) -> TaskExecutionOutcome:
-            _ = task_id, ctx
-            return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
 
     registry = ModuleRegistry(
         [
@@ -1068,10 +1232,20 @@ async def test_cross_priority_trade_guild_resident_reservations_rescan_filters_a
     assert res_card["layout"]["headerStats"][1]["value"] == "2 单"
     assert all(o["refreshAt"] is None for o in res_card["layout"]["overview"]["orders"])
 
-    ev_descs = " | ".join(
-        str(st.emitted_event.get("desc", "")) for st in steps_done if st.emitted_event is not None
+    all_emitted = [
+        ev
+        for st in steps_done
+        for ev in (st.emitted_events or ((st.emitted_event,) if st.emitted_event is not None else ()))
+    ]
+    ev_descs = " | ".join(str(ev.get("desc", "")) for ev in all_emitted)
+    assert (
+        sum(
+            int(ev.get("meta", {}).get("tradeCratesLoaded", 0))
+            for ev in all_emitted
+            if ev.get("module") == "贸易港口"
+        )
+        == 2
     )
-    assert "贸易装船 2 箱" in ev_descs
     assert "居民订单交付 2 单" in ev_descs
 
     # 5. 屏蔽材料 (blockedMaterials) + 允许按需排产补缺 (skipProductionRequiredOrders=False) 验证
@@ -1082,16 +1256,21 @@ async def test_cross_priority_trade_guild_resident_reservations_rescan_filters_a
         tpl_store, [("长绳", True)], green_submit_btn=False
     )
     bundle_b = build_offline_platform_ports(
-        frames=[
-            ("hud", f_hud),
+        frames=[("hud", f_hud)],
+        template_store=tpl_store,
+        jitter_scale=0.0,
+        start_wall_ms=bundle.clock.now_ms(),
+        repeat_last=True,
+    )
+    _install_panel_queue_driver(
+        bundle_b,
+        f_hud,
+        [
             ("rb_0", f_res_blocked),
             ("rb_1", f_res_need_craft),
             ("rb_2", f_res_blocked),
             ("rb_3", f_res_blocked),
         ],
-        template_store=tpl_store,
-        jitter_scale=0.0,
-        start_wall_ms=bundle.clock.now_ms(),
     )
     for fid, txt in (("rb_0", "5/2"), ("rb_1", "0/3"), ("rb_2", "5/2"), ("rb_3", "5/2")):
         bundle_b.ocr.register(fid, "resident_slot_count", [OcrLine("1", 0.99)])
@@ -1154,25 +1333,6 @@ class _InstantCraftProductionStubModule(BaseGameplayModule):
         target_card="工厂",
         priority=10,
     )
-    tasks = (
-        TaskDescriptor(
-            task_id="island.factory:collect",
-            display_name="工厂收获与库存基线",
-            role=TaskRole.BOOTSTRAP,
-            default_order=40,
-            finish_scope=FinishScope.CYCLE,
-        ),
-        TaskDescriptor(
-            task_id="island.factory:produce",
-            display_name="工厂秒产补缺桩",
-            role=TaskRole.PRODUCER,
-            supplies_categories=("crafted",),
-            default_tier=PriorityTier.P2,
-            default_order=20,
-            finish_scope=FinishScope.CYCLE,
-            requires_fresh_ledger=True,
-        ),
-    )
 
     def __init__(
         self,
@@ -1185,39 +1345,68 @@ class _InstantCraftProductionStubModule(BaseGameplayModule):
         self._crafted = dict(instant_crafted_in_supply)
         self._instant_items = set(instant_items or set(instant_crafted_in_supply.keys()))
         self._produced_once = False
+        self.units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="island.factory:collect",
+                    display_name="工厂收获与库存基线",
+                    role=TaskRole.BOOTSTRAP,
+                    default_order=40,
+                    finish_scope=FinishScope.CYCLE,
+                    provides_facts=(
+                        FactProvision(
+                            fact_key="island.factory:snapshot",
+                            scope=FactScope.WAVE,
+                        ),
+                    ),
+                    leaves_clean_hud=False,
+                ),
+                execute_fn=self._exec_collect,
+            ),
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="island.factory:produce",
+                    display_name="工厂秒产补缺桩",
+                    role=TaskRole.PRODUCER,
+                    supplies_categories=("crafted",),
+                    default_tier=PriorityTier.P2,
+                    default_order=20,
+                    finish_scope=FinishScope.CYCLE,
+                    leaves_clean_hud=False,
+                ),
+                execute_fn=self._exec_produce,
+            ),
+        )
 
-    async def execute_task(
-        self, task_id: str, ctx: CycleContext
-    ) -> TaskExecutionOutcome:
-        if task_id == "island.factory:collect":
-            ctx.stock.update(self._initial_stock)
-            ctx.predicted_instant_items.update(self._instant_items)
-            if ctx.ledger is not None:
-                ctx.ledger.set_inventory_snapshot(
-                    stock=ctx.stock,
-                    effective_instant_items=ctx.predicted_instant_items,
-                )
-                ctx.ledger.mark_fresh()
-            return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
-        if task_id == "island.factory:produce":
-            if self._produced_once:
-                return TaskExecutionOutcome.completed(
-                    finish_scope=FinishScope.CYCLE, made_progress=False
-                )
-            self._produced_once = True
-            for item_name, qty in self._crafted.items():
-                if qty <= 0:
-                    continue
-                ctx.instant_crafted_totals[item_name] = (
-                    ctx.instant_crafted_totals.get(item_name, 0) + qty
-                )
-                ctx.stock[item_name] = ctx.stock.get(item_name, 0) + qty
-            if ctx.ledger is not None:
-                ctx.ledger.record_stock_delta(self._crafted)
-            return TaskExecutionOutcome.completed(
-                finish_scope=FinishScope.CYCLE, made_progress=True
+    async def _exec_collect(self, ctx: CycleContext) -> TaskExecutionOutcome:
+        if ctx.ledger is not None:
+            ctx.ledger.set_inventory_snapshot(
+                stock=self._initial_stock,
+                effective_instant_items=self._instant_items,
+            )
+            ctx.ledger.mark_fresh()
+        if ctx.fact_store is not None:
+            ctx.fact_store.set_fact(
+                "island.factory:snapshot",
+                {"stock": dict(self._initial_stock)},
+                scope=FactScope.WAVE,
+                producer_task_id="island.factory:collect",
+                observed_at_ms=ctx.now_ms(),
+                day_key=ctx.day_key,
             )
         return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
+
+    async def _exec_produce(self, ctx: CycleContext) -> TaskExecutionOutcome:
+        if self._produced_once:
+            return TaskExecutionOutcome.completed(
+                finish_scope=FinishScope.CYCLE, made_progress=False
+            )
+        self._produced_once = True
+        if ctx.ledger is not None:
+            ctx.ledger.record_stock_delta(self._crafted)
+        return TaskExecutionOutcome.completed(
+            finish_scope=FinishScope.CYCLE, made_progress=True
+        )
 
 
 @pytest.mark.asyncio
@@ -1270,8 +1459,15 @@ async def test_flat_scheduler_wakeup_triggers_once_for_whole_ship_and_guild_and_
     )
 
     bundle = build_offline_platform_ports(
-        frames=[
-            ("hud", f_hud),
+        frames=[("hud", f_hud)],
+        template_store=tpl_store,
+        jitter_scale=0.0,
+        repeat_last=True,
+    )
+    _install_panel_queue_driver(
+        bundle,
+        f_hud,
+        [
             ("port_s2", f_port_s2),
             ("crate_s2", f_crate_s2),
             ("cities_s2", f_cities_s2),
@@ -1283,8 +1479,6 @@ async def test_flat_scheduler_wakeup_triggers_once_for_whole_ship_and_guild_and_
             ("guild_s5", f_guild_s5),
             ("after_guild_s5", f_guild_after_short),
         ],
-        template_store=tpl_store,
-        jitter_scale=0.0,
     )
 
     for pid in ("port_s2", "port_s5", "after_load_s5"):
@@ -1409,16 +1603,21 @@ async def test_flat_scheduler_does_not_wake_when_whole_order_incomplete_without_
     )
 
     bundle = build_offline_platform_ports(
-        frames=[
-            ("hud", f_hud),
+        frames=[("hud", f_hud)],
+        template_store=tpl_store,
+        jitter_scale=0.0,
+        repeat_last=True,
+    )
+    _install_panel_queue_driver(
+        bundle,
+        f_hud,
+        [
             ("port_s2", f_port_s2),
             ("crate_c2", f_crate_c2),
             ("crate_c3", f_crate_c3),
             ("cities_s2", f_cities_s2),
             ("guild_s2", f_guild_s2),
         ],
-        template_store=tpl_store,
-        jitter_scale=0.0,
     )
     bundle.ocr.register("port_s2", "trade_berth_1_btn", [OcrLine("全部交货", 0.99)])
     bundle.ocr.register("port_s2", "trade_berth_2_btn", [OcrLine("返回时间: 01:00:00", 0.99)])
@@ -1579,8 +1778,16 @@ async def test_real_execution_engine_with_three_fulfillment_modules_e2e_snapshot
 
     # 开启真实截断高斯抖动 jitter_scale=1.0，验证拟人化抖动下亦 100% 零命中 9 类付费硬黑名单
     bundle = build_offline_platform_ports(
-        frames=[
-            ("hud", f_hud),
+        frames=[("hud", f_hud)],
+        template_store=tpl_store,
+        jitter_scale=1.0,
+        start_wall_ms=1_766_000_000_000,
+        repeat_last=True,
+    )
+    _install_panel_queue_driver(
+        bundle,
+        f_hud,
+        [
             ("port_s2", f_port_s2),
             ("crate_s2", f_crate_s2),
             ("cities_s2", f_cities_s2),
@@ -1596,12 +1803,7 @@ async def test_real_execution_engine_with_three_fulfillment_modules_e2e_snapshot
             ("cities_s5", f_cities_s5),
             ("guild_s5", f_guild_s5),
             ("after_guild_s5", f_guild_s5_after),
-            ("hud_tail", f_hud),
         ],
-        template_store=tpl_store,
-        jitter_scale=1.0,
-        start_wall_ms=1_766_000_000_000,
-        repeat_last=True,
     )
     for pid in ("port_s2", "port_s5", "after_port_s5"):
         bundle.ocr.register(pid, "trade_berth_1_btn", [OcrLine("全部交货", 0.99)])

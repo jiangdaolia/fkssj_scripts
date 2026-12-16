@@ -24,6 +24,7 @@ from backend.engine.core.contracts import (
     CardContribution,
     GameplayModule,
 )
+from backend.engine.core.fact_store import FACT_HUD_TOP_BAR
 from backend.engine.core.registry import ModuleRegistry
 from backend.engine.mock_engine import format_shanghai_datetime
 from backend.engine.safety_runtime import (
@@ -531,11 +532,22 @@ class CardAssembler:
         now_ms = ctx.now_ms()
         server_name = str((account_row or {}).get("serverName", "") or "") or "S1"
         status_label = _REAL_STATUS_LABELS.get(ctx.run_status, ctx.run_status)
-        tb = ctx.top_bar
+        tb = None
+        if ctx.fact_store is not None and hasattr(ctx.fact_store, "get_value"):
+            tb = ctx.fact_store.get_value(FACT_HUD_TOP_BAR)
+        if tb is None:
+            basic_out = ctx.get_module_output("island.basic")
+            if basic_out is not None and hasattr(basic_out, "top_bar"):
+                tb = getattr(basic_out, "top_bar", None)
+        if tb is None:
+            tb = ctx.get_module_output(FACT_HUD_TOP_BAR)
 
         guild_orders_today = int(ctx.daily_ledger.get("guildOrdersCompleted", 0))
-        if ctx.guild_orders_completed_today_hint is not None:
-            guild_orders_today = max(guild_orders_today, int(ctx.guild_orders_completed_today_hint))
+        guild_out = ctx.get_module_output("guild.order")
+        if guild_out is not None and hasattr(guild_out, "orders_completed_today"):
+            guild_orders_today = max(
+                guild_orders_today, int(getattr(guild_out, "orders_completed_today") or 0)
+            )
 
         cargo_loads_today = int(ctx.daily_ledger.get("cargoLoadsCompleted", 0))
         if cargo_loads_today > 0 or ctx.projection.trade.enabled:

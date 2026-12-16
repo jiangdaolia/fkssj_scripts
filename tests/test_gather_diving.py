@@ -22,6 +22,8 @@ from backend.engine.core import (
     TaskRole,
     TaskScheduler,
 )
+from backend.engine.modules.island.gather.materials import get_basic_material_statuses
+from tests.helpers.autonomous_stubs import DemandSeedModule, FunctionTaskUnit
 from backend.engine.scheduling_projector import project_scheduling_config
 from backend.engine.modules.island.gather.diving import (
     DIVING_CAPSULE_ROI,
@@ -115,10 +117,11 @@ def _make_ctx(
     safety: SafetyRuntime,
     sink: EngineSink,
     gatherable_net_gaps: dict[str, int] | None = None,
+    seed_demands: dict[str, int] | None = None,
     gather_poll_interval_s: float = 60.0,
     gather_max_dwell_s: float = 300.0,
 ) -> CycleContext:
-    return CycleContext(
+    ctx = CycleContext(
         account_id=acc_id,
         epoch=epoch,
         day_key="2026-12-15",
@@ -128,10 +131,14 @@ def _make_ctx(
         safety=safety,
         sink=sink,
         post_click_settle_s=0.0,
-        gatherable_net_gaps=dict(gatherable_net_gaps or {}),
         gather_poll_interval_s=gather_poll_interval_s,
         gather_max_dwell_s=gather_max_dwell_s,
     )
+    if gatherable_net_gaps:
+        ctx.set_output("_test_seed_gaps", dict(gatherable_net_gaps))
+    if seed_demands:
+        ctx.set_output("_test_seed_demands", dict(seed_demands))
+    return ctx
 
 
 def _register_diving_nav_ocr(
@@ -149,15 +156,33 @@ def _register_diving_nav_ocr(
 
 
 async def _run_gather_tasks(reg: ModuleRegistry, ctx: CycleContext):
+    seed_demands = ctx.get_output("_test_seed_demands") or {}
+    seed_gaps = ctx.get_output("_test_seed_gaps") or {}
+    effective_reg = reg
+    seed_mod: DemandSeedModule | None = None
+    if seed_demands or seed_gaps:
+        seed_mod = DemandSeedModule()
+        effective_reg = ModuleRegistry([*list(reg), seed_mod])
     ledger = SharedResourceLedger(
-        registry=reg,
+        registry=effective_reg,
         projection=ctx.projection,
         desired_config=ctx.desired_config,
         degradation=ctx.degradation,
     )
+    combined_demands: dict[str, int] = {}
+    for k, v in seed_demands.items():
+        combined_demands[str(k)] = combined_demands.get(str(k), 0) + int(v)
+    for k, v in seed_gaps.items():
+        combined_demands[str(k)] = combined_demands.get(str(k), 0) + int(v)
+    if seed_mod is not None and combined_demands:
+        seed_mod.seed(
+            ledger,
+            combined_demands,
+            hold_reservation=bool(seed_demands),
+        )
     ctx.ledger = ledger
     sched = TaskScheduler(
-        registry=reg,
+        registry=effective_reg,
         ledger=ledger,
         clock_fn=(ctx.ports.clock.now_ms if ctx.ports is not None else None),
     )
@@ -257,7 +282,8 @@ async def test_diving_skips_when_full_or_above_80pct_with_no_gap(
     )
     await _run_gather_tasks(reg, ctx)
 
-    assert bundle.window.capture_count == 1
+    # ADR-0014 六阶段门禁：入场 HUD 采样(1) + 撤退前置判定(1) + 退场 HUD 门禁(1)，全程零点击
+    assert bundle.window.capture_count == 3
     assert len(bundle.raw_input.clicks) == 0
     out = ctx.get_module_output("island.gather.diving")
     assert isinstance(out, GatherSceneRun)
@@ -284,6 +310,8 @@ async def test_diving_always_uses_row6_glass_entry_and_right_action_button_zero_
             ("f_go_get", f_modal),
             ("f_centered", f_hud),
             ("f_entry_full", f_entry),
+            ("f_wd_pre", f_entry),
+            ("f_wd_cur", f_entry),
             ("f_post_back_clean", f_hud),
             ("f_return_hud", f_hud),
         ],
@@ -347,7 +375,7 @@ async def test_diving_always_uses_row6_glass_entry_and_right_action_button_zero_
         bundle=bundle,
         safety=safety,
         sink=sink,
-        gatherable_net_gaps={gap_material: 120},
+        gatherable_net_gaps={gap_material: 3500 + 120},
     )
     await _run_gather_tasks(reg, ctx)
 
@@ -370,7 +398,7 @@ async def test_diving_always_uses_row6_glass_entry_and_right_action_button_zero_
     assert out.entered is True
     assert out.stop_reason == "full"
     assert out.polls_executed == 0
-    assert ctx.gather_scenes_entered == ("潜水",)
+    assert ctx.get_output("island.gather:_scenes_entered") == ("潜水",)
 
 
 # ---------------------------------------------------------------------------
@@ -471,7 +499,7 @@ async def test_diving_250ms_mad_memory_on_does_not_click_auto_toggle(
     assert out.auto_enabled is True
     assert out.stop_reason == "full"
     assert out.polls_executed == 1
-    assert ctx.gained_materials == {"废金属": 1800, "玻璃": 2600, "海藻": 1300}
+    assert ctx.get_output("island.gather:_gained_materials") == {"废金属": 1800, "玻璃": 2600, "海藻": 1300}
 
 
 @pytest.mark.asyncio
@@ -569,6 +597,8 @@ async def test_diving_250ms_mad_static_off_clicks_auto_once_and_no_auto_degrades
             ("f_static_2", f_static),
             ("f_recheck_1", f_static),
             ("f_recheck_2", f_static),
+            ("f_wd_pre", f_static),
+            ("f_wd_cur", f_static),
             ("f_post_back_clean", f_hud),
             ("f_return_hud", f_hud),
         ],
@@ -674,6 +704,8 @@ async def test_diving_active_full_exit_2step_settlement_and_zero_click_real_delt
             ("f_spin", f_spin),
             ("f_poll_1", f_poll_1),
             ("f_poll_2", f_poll_2),
+            ("f_wd_pre", f_poll_2),
+            ("f_wd_cur", f_poll_2),
             ("f_settlement", f_settlement),
             ("f_return_hud", f_hud),
         ],
@@ -740,9 +772,16 @@ async def test_diving_active_full_exit_2step_settlement_and_zero_click_real_delt
     reg = ModuleRegistry([mod])
     cfg: dict[str, Any] = {"gather": {"diving": True}}
     safety = SafetyRuntime(ports=bundle.ports, account_id=acc_id, epoch="ep-s3-full", sink=sink)
-    ctx = _make_ctx(acc_id=acc_id, epoch="ep-s3-full", cfg=cfg, reg=reg, bundle=bundle, safety=safety, sink=sink)
-    # 预置玻璃库存预留 200，验证差额回写维持 stock = free_inventory + reserved_inventory 不变量
-    ctx.reserved_inventory["玻璃"] = 200
+    ctx = _make_ctx(
+        acc_id=acc_id,
+        epoch="ep-s3-full",
+        cfg=cfg,
+        reg=reg,
+        bundle=bundle,
+        safety=safety,
+        sink=sink,
+        seed_demands={"玻璃": 200},
+    )
     t_start = bundle.clock.monotonic()
     await _run_gather_tasks(reg, ctx)
     elapsed_s = bundle.clock.monotonic() - t_start
@@ -758,9 +797,11 @@ async def test_diving_active_full_exit_2step_settlement_and_zero_click_real_delt
     assert out.stop_reason == "full"
     assert out.polls_executed == 2
     assert out.gained == {"废金属": 172, "玻璃": 3758, "海藻": 548}
-    assert ctx.stock["玻璃"] == 3800
-    assert ctx.free_inventory["玻璃"] == 3600
-    assert ctx.all_raw_full is True
+    assert ctx.ledger is not None
+    assert ctx.ledger.stock["玻璃"] == 3800
+    assert ctx.ledger.stock["玻璃"] - ctx.ledger.gap_plan.total_reserved.get("玻璃", 0) == 3600
+    statuses = get_basic_material_statuses(ctx)
+    assert len(statuses) == 7 and all(st.is_full for st in statuses.values())
 
 
 # ---------------------------------------------------------------------------
@@ -795,6 +836,8 @@ async def test_diving_tolerates_underwater_curtain_with_2_5s_retry_and_exits_on_
             ("f_poll1_curtain", f_curtain),
             ("f_poll1_retry_trip2", f_trip2),
             ("f_poll2_o2_zero", f_o2_zero),
+            ("f_wd_pre", f_o2_zero),
+            ("f_wd_cur", f_o2_zero),
             ("f_settlement", f_settlement),
             ("f_return_hud", f_hud),
         ],
@@ -903,6 +946,8 @@ async def test_diving_exits_on_center_return_with_hidden_auto_and_1step_direct_h
             ("f_entry", f_entry),
             ("f_spin", f_spin),
             ("f_poll_center_ret", f_center_ret),
+            ("f_wd_pre", f_center_ret),
+            ("f_wd_cur", f_center_ret),
             ("f_return_hud", f_hud),
             ("f_return_hud_gate", f_hud),
         ],
@@ -1088,6 +1133,8 @@ async def test_diving_nav_anchor_missing_recovers_to_clean_hud_and_degrades_only
     # 点击右圆钮后画面仍停留在干净 HUD（假阳性进场）-> 必须判定进场失败并仅局部降级潜水模块
     bundle = build_offline_platform_ports(
         frames=[
+            ("hud_sibling_in", f_hud),
+            ("hud_sibling_out", f_hud),
             ("hud_sample", f_hud),
             ("f_storage", f_modal),
             ("f_go_get", f_modal),
@@ -1116,6 +1163,10 @@ async def test_diving_nav_anchor_missing_recovers_to_clean_hud_and_degrades_only
 
     sibling_ran = {"count": 0}
 
+    async def _run_sibling(_ctx: Any) -> TaskExecutionOutcome:
+        sibling_ran["count"] += 1
+        return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
+
     class _SiblingStage3Module(BaseGameplayModule):
         descriptor = ModuleDescriptor(
             module_id="test.sibling_after_diving",
@@ -1124,21 +1175,20 @@ async def test_diving_nav_anchor_missing_recovers_to_clean_hud_and_degrades_only
             target_card="",
             priority=40,
         )
-        tasks = (
-            TaskDescriptor(
-                task_id="test.sibling_after_diving:probe",
-                display_name="同组探针",
-                role=TaskRole.STANDALONE,
-                default_tier=PriorityTier.P3,
-                default_order=250,
-                finish_scope=FinishScope.CYCLE,
+        units = (
+            FunctionTaskUnit(
+                TaskDescriptor(
+                    task_id="test.sibling_after_diving:probe",
+                    display_name="同组探针",
+                    role=TaskRole.STANDALONE,
+                    default_tier=PriorityTier.P3,
+                    default_order=250,
+                    finish_scope=FinishScope.CYCLE,
+                    leaves_clean_hud=False,
+                ),
+                execute_fn=_run_sibling,
             ),
         )
-
-        async def execute_task(self, task_id: str, ctx: CycleContext) -> TaskExecutionOutcome:
-            _ = (task_id, ctx)
-            sibling_ran["count"] += 1
-            return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
 
     diving_mod = IslandDivingModule(exit_settle_s=0.01)
     reg = ModuleRegistry([_BasicCapStub(), diving_mod, _SiblingStage3Module()])
@@ -1149,7 +1199,7 @@ async def test_diving_nav_anchor_missing_recovers_to_clean_hud_and_degrades_only
 
     assert safety.degradation.is_task_degraded("island.gather.diving:collect") is True
     assert sibling_ran["count"] == 1
-    assert ctx.gather_scenes_entered == ()
+    assert tuple(ctx.get_output("island.gather:_scenes_entered") or ()) == ()
 
     cards = CardAssembler(reg, engine_type="wechat_vision").assemble_cards(ctx)
     assert "资源" in cards

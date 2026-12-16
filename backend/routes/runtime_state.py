@@ -235,6 +235,9 @@ async def get_account_evt_state(
             now_ms = int(snap["serverNowMs"])
             daily_ledger = store.get_real_engine_daily_ledger(id, now_ms=now_ms)
             runtime_state = store.get_real_engine_runtime_state(id)
+            pending_codes = store.list_pending_active_redeem_codes_for_account(
+                id, include_failed=True
+            )
             if not snap["online"] or snap["runStatus"] in ("stopped", "error"):
                 fallback_q = "idle"
             elif snap["runStatus"] in ("cooling", "resting", "paused", "yielding"):
@@ -247,6 +250,7 @@ async def get_account_evt_state(
                 runtime_state=runtime_state,
                 now_ms=now_ms,
                 queue_state=fallback_q,
+                pending_redeem_codes=pending_codes,
             )
 
     return {

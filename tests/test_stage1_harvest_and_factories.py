@@ -16,6 +16,7 @@ from backend.vision.calibration import REF_WIN_H, REF_WIN_W
 from backend.vision.ports import OcrLine
 from backend.vision.templates import VisionTemplateStore
 from backend.vision.testing import build_offline_platform_ports
+from tests.helpers.autonomous_stubs import run_module_task_unit
 
 
 def _paste_anchor(frame: np.ndarray, store: VisionTemplateStore, anchor_name: str) -> None:
@@ -27,8 +28,13 @@ def _paste_anchor(frame: np.ndarray, store: VisionTemplateStore, anchor_name: st
     frame[y1 : y1 + th, x1 : x1 + tw] = anchor.image_bgr
 
 
-def _make_clean_hud_frame(store: VisionTemplateStore) -> np.ndarray:
-    frame = np.full((REF_WIN_H, REF_WIN_W, 3), (180, 145, 90), dtype=np.uint8)
+def _make_clean_hud_frame(store: VisionTemplateStore, *, with_collector_bubble: bool = False) -> np.ndarray:
+    frame = np.full((REF_WIN_H, REF_WIN_W, 3), (35, 22, 12), dtype=np.uint8)
+    if with_collector_bubble:
+        from backend.engine.modules.island.building import RESOURCE_COLLECTOR_ROI
+
+        x1, y1, x2, y2 = RESOURCE_COLLECTOR_ROI
+        frame[y1:y2, x1:x2] = (40, 200, 230)
     for name in store.clean_hud_anchor_names:
         _paste_anchor(frame, store, name)
     return frame
@@ -110,11 +116,11 @@ async def test_stage1_dynamic_factory_loop_closes_on_start_building_for_13_and_1
     building_ring: list[str],
 ) -> None:
     """阶段 1 经装备厂复位视口，完成农田收割建账、按起点建筑名动态闭合 13/15 座工厂遍历并收取成品与资源收集器。"""
-    from backend.engine.core import CycleContext, ModuleRegistry, SharedResourceLedger
+    from backend.engine.core import CycleContext, FactStore, ModuleRegistry, SharedResourceLedger
     from backend.engine.mock_engine import format_shanghai_day
     from backend.engine.modules.island.building import IslandBuildingModule
-    from backend.engine.modules.island.factory import IslandFactoryModule
-    from backend.engine.modules.island.farm import IslandFarmModule
+    from backend.engine.modules.island.factory import FACT_FACTORY_SNAPSHOT, IslandFactoryModule
+    from backend.engine.modules.island.farm import FACT_FARM_PLOTS, IslandFarmModule
 
     db, sink, account_id = _create_account_and_sink(tmp_path)
     # 预先写入 2 块已知在种玉米地块（单块产额 5 => 在田预估 10）
@@ -128,14 +134,21 @@ async def test_stage1_dynamic_factory_loop_closes_on_start_building_for_13_and_1
 
     tpl_store = VisionTemplateStore()
     frames: list[tuple[str, np.ndarray]] = []
-    # 1. Farm panel frame
+    # 1. Farm panel frame + post-harvest orthogonal transition (withdraw reuses _FARM_LAST_FRAME_KEY)
     frames.append(("farm_panel", _make_panel_frame(tpl_store, (55, 95, 65))))
-    # 2. Factory ring frames + closing frame returning to starting building
+    frames.append(("farm_panel_post", _make_panel_frame(tpl_store, (55, 95, 65))))
+    # 2. Factory ring frames + post-claim verification frame for fac_0 + closing + withdraw frame
     ring_with_close = [*building_ring, building_ring[0]]
     for idx, _title in enumerate(ring_with_close):
         frames.append((f"fac_{idx}", _make_panel_frame(tpl_store, (60 + idx % 10, 70, 110))))
-    # 3. Base HUD frame for resource collector claim
-    frames.append(("collector_hud", _make_clean_hud_frame(tpl_store)))
+        if idx == 0:
+            frames.append(("fac_0_claimed", _make_panel_frame(tpl_store, (60, 70, 110))))
+    frames.append(("fac_wd", _make_panel_frame(tpl_store, (60, 70, 110))))
+    # 3. Base HUD frames for resource collector (entry_gate + before_claim + post_claim_cleared + exit_gate)
+    frames.append(("collector_hud_entry", _make_clean_hud_frame(tpl_store, with_collector_bubble=True)))
+    frames.append(("collector_hud", _make_clean_hud_frame(tpl_store, with_collector_bubble=True)))
+    frames.append(("collector_hud_post", _make_clean_hud_frame(tpl_store, with_collector_bubble=False)))
+    frames.append(("collector_hud_exit", _make_clean_hud_frame(tpl_store, with_collector_bubble=False)))
 
     bundle = build_offline_platform_ports(
         frames=frames,
@@ -143,10 +156,16 @@ async def test_stage1_dynamic_factory_loop_closes_on_start_building_for_13_and_1
         jitter_scale=0.0,
     )
 
-    # Farm OCR
+    # Farm OCR（拖拽收割后成熟 2->0、空地 3->5 正交跃迁）
     bundle.ocr.register("farm_panel", "farm_header", [OcrLine("农田 空地:3 成熟:2", 0.99)])
+    bundle.ocr.register("farm_panel_post", "farm_header", [OcrLine("农田 空地:5 成熟:0", 0.99)])
     bundle.ocr.register(
         "farm_panel",
+        "farm_stock",
+        [OcrLine("小麦: 12", 0.99), OcrLine("玉米: 4", 0.98)],
+    )
+    bundle.ocr.register(
+        "farm_panel_post",
         "farm_stock",
         [OcrLine("小麦: 12", 0.99), OcrLine("玉米: 4", 0.98)],
     )
@@ -161,15 +180,22 @@ async def test_stage1_dynamic_factory_loop_closes_on_start_building_for_13_and_1
         fid = f"fac_{idx}"
         bundle.ocr.register(fid, "factory_title", [OcrLine(title, 0.99)])
         if idx == 0:
-            # 起点 金属厂：有 可领取 成品，库存 粗铁 14/50，在产 2 槽，且首槽 3秒 触发动态秒产自校准
+            # 起点 金属厂：有 可领取 成品，点击后 fac_0_claimed 气泡消退，库存 粗铁 14/50，在产 2 槽，且首槽 3秒 触发动态秒产自校准
             bundle.ocr.register(fid, "factory_claimable", [OcrLine("可领取", 0.99)])
             bundle.ocr.register(
                 fid,
                 "factory_detail",
+                [OcrLine("粗铁", 0.99), OcrLine("库存: 13/50", 0.99)],
+            )
+            bundle.ocr.register("fac_0_claimed", "factory_title", [OcrLine(title, 0.99)])
+            bundle.ocr.register("fac_0_claimed", "factory_claimable", [])
+            bundle.ocr.register(
+                "fac_0_claimed",
+                "factory_detail",
                 [OcrLine("粗铁", 0.99), OcrLine("库存: 14/50", 0.99)],
             )
-            bundle.ocr.register(fid, "factory_queue", [OcrLine("粗铁 x2", 0.98)])
-            bundle.ocr.register(fid, "factory_slot1_countdown", [OcrLine("3秒", 0.99)])
+            bundle.ocr.register("fac_0_claimed", "factory_queue", [OcrLine("粗铁 x2", 0.98)])
+            bundle.ocr.register("fac_0_claimed", "factory_slot1_countdown", [OcrLine("3秒", 0.99)])
         elif "饰品厂" in title:
             bundle.ocr.register(
                 fid,
@@ -199,8 +225,9 @@ async def test_stage1_dynamic_factory_loop_closes_on_start_building_for_13_and_1
             )
             bundle.ocr.register(fid, "factory_queue", [])
 
-    # Collector bubble OCR
+    # Collector bubble OCR（点击收取后 collector_hud_post 气泡消退）
     bundle.ocr.register("collector_hud", "resource_collector_bubble", [OcrLine("可领取", 0.98)])
+    bundle.ocr.register("collector_hud_post", "resource_collector_bubble", [])
 
     safety = SafetyRuntime(
         ports=bundle.ports,
@@ -232,44 +259,60 @@ async def test_stage1_dynamic_factory_loop_closes_on_start_building_for_13_and_1
         registered_module_ids=frozenset(registry.module_ids),
     )
     ctx.ledger = ledger
+    ctx.fact_store = FactStore.with_builtin_providers(
+        day_key=ctx.day_key,
+        epoch=safety.epoch,
+        clock_fn=bundle.clock.now_ms,
+    )
     await ctx.hydrate_persisted_state()
-    await farm_mod.execute_task("island.farm:harvest", ctx)
-    await factory_mod.execute_task("island.factory:collect", ctx)
-    await bldg_mod.execute_task("island.building:collector", ctx)
+    await run_module_task_unit(farm_mod, "island.farm:harvest", ctx)
+    await run_module_task_unit(factory_mod, "island.factory:collect", ctx)
+    await run_module_task_unit(
+        bldg_mod, "island.building:collector", ctx, enforce_hud_gates=True
+    )
+
+    fac_fact = ctx.fact_store.get_fact(FACT_FACTORY_SNAPSHOT)
+    assert fac_fact is not None and isinstance(fac_fact.value, dict)
+    visited_buildings = fac_fact.value["visited_buildings"]
+    factories = fac_fact.value["factories"]
+    observed_instant_items = set(fac_fact.value.get("observed_instant_items") or ())
+    farm_fact = ctx.fact_store.get_fact(FACT_FARM_PLOTS)
+    farm_harvest = farm_fact.value if farm_fact is not None else ctx.get_module_output("island.farm:harvest")
+    collector = ctx.get_module_output("island.building:collector")
 
     assert any(c.label == "stage1:equip_camera_reset" for c in bundle.raw_input.clicks)
-    assert len(ctx.visited_buildings) == len(building_ring)
-    assert ctx.visited_buildings[0] == "金属厂"
+    assert len(visited_buildings) == len(building_ring)
+    assert visited_buildings[0] == "金属厂"
     if len(building_ring) == 15:
-        assert "饰品厂" in ctx.factories
-        assert "兵工厂" in ctx.factories
-        assert ctx.factories["兵工厂"].short_name == "军工厂"
-        assert ctx.stock["耐火砖"] == 6
-        assert ctx.in_progress["耐火砖"] == 1
-        assert ctx.free_slots_by_building["兵工厂"] == 5
+        assert "饰品厂" in factories
+        assert "兵工厂" in factories
+        assert factories["兵工厂"].short_name == "军工厂"
+        assert ledger.stock["耐火砖"] == 6
+        assert ledger.in_progress["耐火砖"] == 1
+        assert ledger.free_slots_by_building["兵工厂"] == 5
 
     # 金属厂：已点可领取、记录 Stock / InProgress / 空闲槽位、且 3秒 自校准落盘当日实测秒产
-    metal = ctx.factories["金属厂"]
+    metal = factories["金属厂"]
     assert metal.claimed_finished is True
     assert metal.stock["粗铁"] == 14
     assert metal.in_progress["粗铁"] == 2
     assert metal.free_slots == 4
-    assert "粗铁" in ctx.observed_instant_items
+    assert "粗铁" in observed_instant_items
 
-    ledger = db.get_real_engine_daily_ledger(account_id, now_ms=bundle.clock.now_ms())
-    assert "粗铁" in ledger["observedInstantItems"]
+    daily_ledger = db.get_real_engine_daily_ledger(account_id, now_ms=bundle.clock.now_ms())
+    assert "粗铁" in daily_ledger["observedInstantItems"]
 
     # 农田收割 + 台账在田玉米产额（2 块 * 5 = 10）合并进 in_progress
-    assert ctx.farm_harvest is not None
-    assert ctx.farm_harvest.harvested_plots == 2
-    assert ctx.farm_harvest.empty_plots == 3
-    assert ctx.stock["小麦"] == 12
-    assert ctx.stock["小麦种子"] == 8
-    assert ctx.in_progress["玉米"] == 10
-    assert ctx.in_progress["酒精"] == 3
+    assert farm_harvest is not None
+    assert farm_harvest.harvested_plots == 2
+    assert farm_harvest.empty_plots == 3
+    assert ledger.stock["小麦"] == 12
+    assert ledger.stock["小麦种子"] == 8
+    assert ledger.in_progress["玉米"] == 10
+    assert ledger.in_progress["酒精"] == 3
 
     # 资源收集器已收取，且全程零付费黑名单命中
-    assert ctx.collector is not None and ctx.collector.claimed is True
+    assert collector is not None and collector.claimed is True
     assert safety.degradation.list_degraded_buildings() == ()
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
@@ -279,11 +322,11 @@ async def test_stage1_degrades_displaced_building_locally_and_continues_remainin
     tmp_path: Path,
 ) -> None:
     """阶段 1 遇单建筑位移或标题识别失败时，仅当前 epoch 局部降级跳过并落盘脱敏截图，不中断其余工厂与资源收集器。"""
-    from backend.engine.core import CycleContext, ModuleRegistry, SharedResourceLedger
+    from backend.engine.core import CycleContext, FactStore, ModuleRegistry, SharedResourceLedger
     from backend.engine.mock_engine import format_shanghai_day
     from backend.engine.modules.island.building import IslandBuildingModule
-    from backend.engine.modules.island.factory import IslandFactoryModule
-    from backend.engine.modules.island.farm import IslandFarmModule
+    from backend.engine.modules.island.factory import FACT_FACTORY_SNAPSHOT, IslandFactoryModule
+    from backend.engine.modules.island.farm import FACT_FARM_PLOTS, IslandFarmModule
 
     db, sink, account_id = _create_account_and_sink(tmp_path)
     tpl_store = VisionTemplateStore()
@@ -295,7 +338,11 @@ async def test_stage1_degrades_displaced_building_locally_and_continues_remainin
         ("fac_bad", _make_panel_frame(tpl_store, (62, 72, 112))),  # 位移/未知标题建筑
         ("fac_2", _make_panel_frame(tpl_store, (64, 74, 114))),  # 材料厂
         ("fac_close", _make_panel_frame(tpl_store, (60, 70, 110))),  # 回到金属厂闭环
-        ("collector_hud", _make_clean_hud_frame(tpl_store)),
+        ("fac_wd", _make_panel_frame(tpl_store, (60, 70, 110))),
+        ("collector_hud_entry", _make_clean_hud_frame(tpl_store, with_collector_bubble=True)),
+        ("collector_hud", _make_clean_hud_frame(tpl_store, with_collector_bubble=True)),
+        ("collector_hud_post", _make_clean_hud_frame(tpl_store, with_collector_bubble=False)),
+        ("collector_hud_exit", _make_clean_hud_frame(tpl_store, with_collector_bubble=False)),
     ]
 
     bundle = build_offline_platform_ports(
@@ -312,6 +359,7 @@ async def test_stage1_degrades_displaced_building_locally_and_continues_remainin
     bundle.ocr.register("fac_2", "factory_detail", [OcrLine("布匹", 0.99), OcrLine("库存: 18/50", 0.99)])
     bundle.ocr.register("fac_close", "factory_title", [OcrLine("金属厂 1级", 0.99)])
     bundle.ocr.register("collector_hud", "resource_collector_bubble", [OcrLine("可领取", 0.99)])
+    bundle.ocr.register("collector_hud_post", "resource_collector_bubble", [])
 
     safety = SafetyRuntime(
         ports=bundle.ports,
@@ -344,16 +392,28 @@ async def test_stage1_degrades_displaced_building_locally_and_continues_remainin
         registered_module_ids=frozenset(registry.module_ids),
     )
     ctx.ledger = ledger
+    ctx.fact_store = FactStore.with_builtin_providers(
+        day_key=ctx.day_key,
+        epoch=safety.epoch,
+        clock_fn=bundle.clock.now_ms,
+    )
     await ctx.hydrate_persisted_state()
-    await farm_mod.execute_task("island.farm:harvest", ctx)
-    await factory_mod.execute_task("island.factory:collect", ctx)
-    await bldg_mod.execute_task("island.building:collector", ctx)
+    await run_module_task_unit(farm_mod, "island.farm:harvest", ctx)
+    await run_module_task_unit(factory_mod, "island.factory:collect", ctx)
+    await run_module_task_unit(
+        bldg_mod, "island.building:collector", ctx, enforce_hud_gates=True
+    )
 
-    assert "金属厂" in ctx.factories
-    assert "材料厂" in ctx.factories
-    assert ctx.stock["布匹"] == 18
+    fac_fact = ctx.fact_store.get_fact(FACT_FACTORY_SNAPSHOT)
+    assert fac_fact is not None and isinstance(fac_fact.value, dict)
+    factories = fac_fact.value["factories"]
+    collector = ctx.get_module_output("island.building:collector")
+
+    assert "金属厂" in factories
+    assert "材料厂" in factories
+    assert ledger.stock["布匹"] == 18
     assert len(safety.degradation.list_degraded_buildings()) == 1
     assert safety.run_status != "error"
     assert safety.degradation.build_module_alert("工厂") is not None
-    assert ctx.collector is not None and ctx.collector.claimed is True
+    assert collector is not None and collector.claimed is True
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
