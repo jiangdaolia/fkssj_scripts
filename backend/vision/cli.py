@@ -18,6 +18,7 @@ import argparse
 import asyncio
 import difflib
 import json
+import os
 import re
 import sqlite3
 import sys
@@ -1031,6 +1032,14 @@ def _ensure_humanized_input_guard(
     )
 
 
+def _resolve_default_console_db_path() -> Path:
+    """解析托管控制台默认 SQLite 数据库路径（优先 FKSSJ_CONSOLE_DB_PATH，回退 data/console.db）。"""
+    env_val = os.environ.get("FKSSJ_CONSOLE_DB_PATH", "").strip()
+    if env_val:
+        return Path(env_val).expanduser()
+    return Path(__file__).resolve().parents[2] / "data" / "console.db"
+
+
 def run_task_command(
     args: argparse.Namespace,
     *,
@@ -1144,15 +1153,20 @@ def run_task_command(
     )
     active_probe = window_lock_probe
     if active_probe is None:
+        probe_db_path: Path | None = source_db_path
+        if probe_db_path is None:
+            default_db = _resolve_default_console_db_path()
+            if default_db.is_file():
+                probe_db_path = default_db
         lock_path = (
             Path(args.lock_path).expanduser()
             if args.lock_path
-            else default_window_lock_path(source_db_path)
+            else default_window_lock_path(probe_db_path)
         )
         active_probe = FileWindowLockProbe(
             lock_path=lock_path,
-            db_path=source_db_path,
-            check_sqlite=source_db_path is not None,
+            db_path=probe_db_path,
+            check_sqlite=probe_db_path is not None,
         )
 
     try:
@@ -1258,8 +1272,10 @@ def run_task_command(
             if store is not None:
                 active_store = store
             else:
-                target_db = source_db_path if source_db_path is not None else (
-                    Path(__file__).resolve().parents[2] / "data" / "console.db"
+                target_db = (
+                    source_db_path
+                    if source_db_path is not None
+                    else _resolve_default_console_db_path()
                 )
                 active_store = StateStore(target_db)
         else:

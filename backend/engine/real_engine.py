@@ -880,8 +880,13 @@ class RealExecutionEngine:
             updated_at=now_ms,
             scheduler=scheduler_snap,
         )
-        if record.emitted_event is not None:
-            await self._emit_aggregated_event(session, record.emitted_event)
+        events_to_emit = (
+            record.emitted_events
+            if record.emitted_events
+            else ((record.emitted_event,) if record.emitted_event is not None else ())
+        )
+        for ev_item in events_to_emit:
+            await self._emit_aggregated_event(session, ev_item)
         self._signal_event_threadsafe(session.status_event)
 
     def _signal_event_threadsafe(self, ev: asyncio.Event) -> None:

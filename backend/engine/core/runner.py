@@ -36,6 +36,7 @@ from backend.engine.core.fact_store import FactStore
 from backend.engine.core.ledger import SharedResourceLedger
 from backend.engine.core.registry import ModuleRegistry, build_default_module_registry
 from backend.engine.scheduling_projector import project_scheduling_config
+from backend.vision.hud_gate import FaultCode
 from backend.vision.humanized_input import HumanizedInputDriver
 from backend.vision.ports import InputDriver
 
@@ -306,7 +307,6 @@ class StandaloneTaskRunner:
     ) -> None:
         ledger: SharedResourceLedger | None = task_ctx.ledger
         fact_store: FactStore = task_ctx.fact_store
-        legacy = task_ctx.as_legacy_cycle_context()
 
         if inject_stock and ledger is not None:
             cleaned_stock = {
@@ -699,17 +699,26 @@ class StandaloneTaskRunner:
                         and task_ctx.ports is not None
                         and self._executor.config.enforce_hud_gates
                     ):
-                        is_clean, frame = await self._executor._capture_and_check_clean_hud(task_ctx)
+                        is_clean, frame = await self._executor.capture_and_check_clean_hud(task_ctx)
                         if is_clean:
                             hud_frame = frame
                         else:
-                            gate_res = await self._executor._ensure_clean_hud_with_gate(
+                            gate_res = await self._executor.ensure_clean_hud_with_gate(
                                 task_ctx,
                                 stage=f"dep_builtin:{fkey}",
                                 initial_frame=frame,
                             )
-                            if gate_res.passed:
-                                hud_frame = gate_res.last_frame or frame
+                            if not gate_res.passed:
+                                await self._executor.trip_circuit_breaker(
+                                    task_ctx,
+                                    fault_code=gate_res.fault_code
+                                    or FaultCode.UNKNOWN_BLOCKING_MODAL,
+                                    reason=gate_res.reason
+                                    or f"内置前置事实 {fkey} 干净 HUD 门禁失败",
+                                    stage=f"dep_builtin:{fkey}",
+                                    frame=gate_res.last_frame or frame,
+                                )
+                            hud_frame = gate_res.last_frame or frame
                     rec = await fact_store.ensure_fact(fkey, task_ctx, hud_frame=hud_frame)
                     if rec is not None:
                         satisfied_builtin_facts.append(fkey)

@@ -225,8 +225,6 @@ async def test_stage2_topological_net_gap_deducts_in_progress_and_farm_ledger_an
             IslandResidentModule(),
         ]
     )
-    from backend.engine.modules.island._supply_helpers import sync_context_from_shared_ledger
-
     projection = project_scheduling_config(cfg, module_registry=registry)
     safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-gap", sink=sink)
     ledger = SharedResourceLedger(
@@ -307,14 +305,12 @@ async def test_stage2_topological_net_gap_deducts_in_progress_and_farm_ledger_an
     )
     ledger.mark_fresh()
     ledger.recompute()
-    sync_context_from_shared_ledger(ctx)
     cargo_mod = registry.get("island.cargo")
     assert cargo_mod is not None
     await run_module_task_unit(
         cargo_mod, "island.cargo:berth_1", ctx, enforce_hud_gates=True
     )
     ledger.recompute()
-    sync_context_from_shared_ledger(ctx)
     assert ledger.gap_plan is not None
     plan = ledger.gap_plan
     instant_craft_gaps = {
@@ -452,8 +448,6 @@ async def test_stage2_resident_filters_and_trade_daily_load_limit(tmp_path: Path
             IslandResidentModule(),
         ]
     )
-    from backend.engine.modules.island._supply_helpers import sync_context_from_shared_ledger
-
     safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-flt", sink=sink)
     projection = project_scheduling_config(cfg, module_registry=registry)
     ledger = SharedResourceLedger(
@@ -491,7 +485,6 @@ async def test_stage2_resident_filters_and_trade_daily_load_limit(tmp_path: Path
     ledger.set_inventory_snapshot(stock={"酒精": 5, "小麦种子": 6, "衣服": 5, "海藻酒": 5})
     ledger.mark_fresh()
     ledger.recompute()
-    sync_context_from_shared_ledger(ctx)
     cargo_mod = registry.get("island.cargo")
     res_mod = registry.get("island.resident")
     assert cargo_mod is not None and res_mod is not None
@@ -502,7 +495,6 @@ async def test_stage2_resident_filters_and_trade_daily_load_limit(tmp_path: Path
         res_mod, "island.resident:deliver", ctx, enforce_hud_gates=True
     )
     ledger.recompute()
-    sync_context_from_shared_ledger(ctx)
     trade_res = ctx.get_module_output("island.cargo")
     resident_res = ctx.get_module_output("island.resident")
 

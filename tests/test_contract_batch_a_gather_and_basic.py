@@ -1418,3 +1418,140 @@ def test_contract_matrix_island_gather_fishing(case_id: str) -> None:
 @pytest.mark.parametrize("case_id", CONTRACT_MATRIX_CASE_IDS)
 def test_contract_matrix_island_gather_diving(case_id: str) -> None:
     run_contract_matrix_case(_build_gather_scenario("diving"), case_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kind", "mod_cls", "target_mat"),
+    [
+        ("salvage", IslandSalvageModule, "木材"),
+        ("fishing", IslandFishingModule, "鱼"),
+        ("diving", IslandDivingModule, "玻璃"),
+    ],
+)
+async def test_gather_subscene_zero_gain_after_polls_converges_no_progress_and_real_gain_emits_event(
+    kind: str,
+    mod_cls: type[Any],
+    target_mat: str,
+) -> None:
+    """PR #115 Spec-2 回归：三主动补采必须以离场零点击真实库存差额裁决 made_progress 与事件。
+
+    - 进子场景轮询多次但退场零点击复采 0 增产 -> made_progress=False、unmet_goal_without_progress=True、严禁发成功事件；
+    - 退场零点击复采真实增产 > 0 -> made_progress=True、携带真实差额证据并发射成功事件。
+    """
+    from backend.engine.core import TaskPipelineExecutor
+
+    tpl_store = VisionTemplateStore()
+
+    async def _run_case(*, before_qty: int, after_qty: int):
+        scenario = _build_gather_scenario(kind)
+        setup = scenario.normal_flow()
+        # 重写 OCR 中退场后的基础原料数量以精确构造 0 增产 vs 真实增产场景
+        orig_ocr = setup.harness.bundle.ocr._resolver
+
+        def _wrapped_ocr(roi_bgr: np.ndarray, fid: str, roi_name: str, bbox: Any):
+            orig_lines = orig_ocr(roi_bgr, fid, roi_name, bbox)
+            if roi_name == "basic_materials_bar" and orig_lines:
+                out_lines: list[OcrLine] = []
+                for ln in orig_lines:
+                    if ln.text.startswith(f"{target_mat} 500/500"):
+                        out_lines.append(
+                            OcrLine(f"{target_mat} {after_qty}/500", ln.confidence, bbox=ln.bbox)
+                        )
+                    else:
+                        out_lines.append(ln)
+                return out_lines
+            return orig_lines
+
+        setup.harness.bundle.ocr._resolver = _wrapped_ocr
+        for k, v in setup.inject_facts.items():
+            setup.harness.fact_store.set_fact(k, v, scope=FactScope.WAVE)
+        setup.harness.ledger.observe_live_stock(target_mat, before_qty)
+        report = await TaskPipelineExecutor().run_task_unit(setup.unit, setup.harness.ctx)
+        return report, setup.harness
+
+    # 1. 0 增产空转（进场轮询多次但退场零点击复采库存仍为 300）
+    rep_zero, harness_zero = await _run_case(before_qty=300, after_qty=300)
+    run_zero = harness_zero.ctx.get_output(f"island.gather.{kind}:collect")
+    assert run_zero is not None
+    assert run_zero.polls_executed >= 1
+    assert run_zero.gained == {}
+    assert rep_zero.outcome.status is TaskOutcomeStatus.COMPLETED
+    assert rep_zero.outcome.made_progress is False
+    assert rep_zero.outcome.event is None
+    assert rep_zero.evidence.unmet_goal_without_progress is True
+
+    # 2. 真实增产 +200（300 -> 500）
+    rep_gain, harness_gain = await _run_case(before_qty=300, after_qty=500)
+    run_gain = harness_gain.ctx.get_output(f"island.gather.{kind}:collect")
+    assert run_gain is not None
+    assert run_gain.gained.get(target_mat) == 200
+    assert rep_gain.outcome.status is TaskOutcomeStatus.COMPLETED
+    assert rep_gain.outcome.made_progress is True
+    assert rep_gain.outcome.event is not None
+    assert rep_gain.outcome.event.status == "success"
+    assert rep_gain.outcome.event.meta.get(f"{kind}Gained", {}).get(target_mat) == 200
+    assert any(
+        ev.verified and ev.delta == 200 for ev in rep_gain.evidence.action_evidences
+    )
+
+
+@pytest.mark.asyncio
+async def test_building_collector_strictly_in_place_no_camera_reset_under_cycle_context() -> None:
+    """PR #115 Standards-3 回归：IslandBuildingCollectorTask 声明 leaves_clean_hud=False，
+    无论在完整波次 CycleContext 还是独立单跑下都严格原地执行，绝不点击 EQUIP_SHORTCUT_PT / RED_BACK_PT 离场。
+    """
+    from backend.engine.core import TaskPipelineExecutor
+    from backend.engine.core.context import CycleContext, TaskExecutionContext
+    from backend.vision.testing import build_offline_platform_ports
+
+    tpl_store = VisionTemplateStore()
+    f_hud = synthesize_clean_hud_frame(tpl_store)
+    mod = IslandBuildingModule()
+    unit = next(u for u in mod.task_units() if u.descriptor.task_id == "island.building:collector")
+    assert unit.descriptor.leaves_clean_hud is False
+
+    reg = ModuleRegistry([mod])
+    bundle = build_offline_platform_ports(
+        frames=[("hud", f_hud)],
+        template_store=tpl_store,
+        jitter_scale=0.0,
+        start_wall_ms=_T0_MS,
+        repeat_last=True,
+    )
+    bundle.ocr._resolver = lambda _r, _f, _rn, _b: []
+
+    cycle_ctx = CycleContext(
+        account_id=1,
+        epoch="ep-bldg-in-place",
+        day_key="2026-12-16",
+        sink=None,
+        desired_config={"island": {"building": True}},
+        projection=None,
+        ports=bundle.ports,
+        post_click_settle_s=0.0,
+    )
+    rep = await TaskPipelineExecutor().run_task_unit(unit, cycle_ctx)
+    assert rep.outcome.status is TaskOutcomeStatus.COMPLETED
+    click_labels = [c.label for c in bundle.raw_input.clicks]
+    assert "stage1:equip_camera_reset" not in click_labels
+    assert "stage1:equip_reset_back" not in click_labels
+
+    # 与独立单跑模式点击行为完全一致
+    bundle_solo = build_offline_platform_ports(
+        frames=[("hud", f_hud)],
+        template_store=tpl_store,
+        jitter_scale=0.0,
+        start_wall_ms=_T0_MS,
+        repeat_last=True,
+    )
+    bundle_solo.ocr._resolver = lambda _r, _f, _rn, _b: []
+    solo_ctx = TaskExecutionContext.standalone(
+        account_id=1,
+        ports=bundle_solo.ports,
+        desired_config={"island": {"building": True}},
+        now_ms=_T0_MS,
+    )
+    rep_solo = await TaskPipelineExecutor().run_task_unit(unit, solo_ctx)
+    assert rep_solo.outcome.status is TaskOutcomeStatus.COMPLETED
+    assert [c.label for c in bundle_solo.raw_input.clicks] == click_labels

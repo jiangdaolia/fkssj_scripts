@@ -41,21 +41,26 @@ from backend.engine.core.contracts import (
 )
 from backend.engine.modules.island._fulfillment_helpers import (
     available_stock_for_task,
-    sync_context_from_shared_ledger,
+    consume_task_stock,
 )
 from backend.engine.modules.island._supply_helpers import (
     live_now_ms,
     parse_duration_seconds,
 )
 from backend.engine.modules.island._vision_helpers import (
-    SHORTAGE_MODAL_CLOSE_X_PT,
     capture_frame,
     click_verified_modal_control,
+    dismiss_shortage_modal_if_present,
+    frame_mad as _frame_mad,
+    is_clean_hud_frame as _is_clean_hud,
+    match_ui_anchor as _match_anchor,
     ocr_roi,
+    post_click_settle_s as _settle_s,
     raise_if_interrupted,
     require_ports,
     safe_click,
     sleep_interruptible,
+    sync_daily_ledger_to_ctx as _sync_daily_ledger,
 )
 from backend.engine.pipeline_types import (
     TradeBerthSnapshot,
@@ -92,67 +97,11 @@ TRADE_BERTH_SPECS: tuple[
 FACT_FACTORY_SNAPSHOT: str = "island.factory:snapshot"
 
 
-def _settle_s(ctx: TaskExecutionContext | CycleContext) -> float:
-    tuning = getattr(ctx, "tuning", None)
-    if tuning is not None:
-        return max(0.0, float(tuning.post_click_settle_s))
-    return max(0.0, float(getattr(ctx, "post_click_settle_s", 0.0)))
-
-
 def _ship_depart_settle_s(ctx: TaskExecutionContext | CycleContext) -> float:
     tuning = getattr(ctx, "tuning", None)
     if tuning is not None:
         return max(0.0, float(tuning.ship_depart_settle_s))
     return max(0.0, float(getattr(ctx, "ship_depart_settle_s", 0.0)))
-
-
-def _legacy_ctx(ctx: TaskExecutionContext | CycleContext) -> CycleContext | None:
-    if hasattr(ctx, "as_legacy_cycle_context"):
-        return ctx.as_legacy_cycle_context()
-    if isinstance(ctx, CycleContext):
-        return ctx
-    return None
-
-
-def _sync_ledger_if_legacy(ctx: TaskExecutionContext | CycleContext) -> None:
-    leg = _legacy_ctx(ctx)
-    if leg is not None:
-        sync_context_from_shared_ledger(leg)
-
-
-def _sync_daily_ledger(ctx: TaskExecutionContext | CycleContext, updated: Mapping[str, Any]) -> None:
-    ctx.daily_ledger = dict(updated)
-    leg = _legacy_ctx(ctx)
-    if leg is not None:
-        leg.daily_ledger = dict(updated)
-
-
-def _frame_mad(a: np.ndarray, b: np.ndarray) -> float:
-    if a.shape != b.shape or a.size == 0:
-        return 255.0
-    return float(np.mean(np.abs(a.astype(np.int16) - b.astype(np.int16))))
-
-
-def _is_clean_hud(ctx: TaskExecutionContext | CycleContext, frame: CapturedFrame) -> bool:
-    ports = require_ports(ctx)
-    try:
-        return bool(ports.vision.check_clean_hud(frame.frame_bgr).is_clean_hud)
-    except RuntimeError:
-        return False
-
-
-def _match_anchor(
-    ctx: TaskExecutionContext | CycleContext, frame: CapturedFrame, anchor_name: str
-) -> bool:
-    ports = require_ports(ctx)
-    match_fn = getattr(ports.vision, "match_ui_anchor", None)
-    if not callable(match_fn):
-        return False
-    try:
-        res = match_fn(frame.frame_bgr, anchor_name)
-    except (RuntimeError, KeyError):
-        return False
-    return bool(res is not None and getattr(res, "matched", False))
 
 
 def _dismiss_shortage_modal(
@@ -161,25 +110,7 @@ def _dismiss_shortage_modal(
     *,
     label: str = "task:trade:shortage_modal_close",
 ) -> bool:
-    ports = require_ports(ctx)
-    try:
-        triggered, _ = ports.vision.detect_shortage_modal(
-            frame.frame_bgr, frame_id=frame.frame_id
-        )
-    except RuntimeError:
-        triggered = False
-    if not triggered:
-        return False
-    return click_verified_modal_control(
-        ctx,
-        frame,
-        anchor_name="shortage_modal_close_x",
-        expected_pt=SHORTAGE_MODAL_CLOSE_X_PT,
-        panel_verified=True,
-        label=label,
-        safe_radius_px=4.0,
-        settle_s=_settle_s(ctx),
-    )
+    return dismiss_shortage_modal_if_present(ctx, frame, label=label)
 
 
 def _is_trade_enabled(view_or_ctx: Any) -> bool:
@@ -208,32 +139,6 @@ def _resolve_daily_load_limit(ctx: TaskExecutionContext | CycleContext) -> int:
         except (TypeError, ValueError):
             return 0
     return 0
-
-
-def _consume_trade_stock(
-    ctx: TaskExecutionContext | CycleContext,
-    task_id: str,
-    item_name: str,
-    need: int,
-) -> int:
-    clean_item = str(item_name or "").strip()
-    qty = max(0, int(need))
-    if not clean_item or qty <= 0:
-        return 0
-    ledger = getattr(ctx, "ledger", None)
-    if ledger is None:
-        return 0
-    avail = available_stock_for_task(ctx, task_id, "trade", clean_item)
-    consumed = min(avail, qty)
-    if consumed > 0:
-        ledger.record_stock_delta({clean_item: -consumed})
-        consumed_by_src = ctx.get_output("_consumed_inventory_by_source")
-        if not isinstance(consumed_by_src, dict):
-            consumed_by_src = {}
-            ctx.set_output("_consumed_inventory_by_source", consumed_by_src)
-        src_map = consumed_by_src.setdefault("trade", {})
-        src_map[clean_item] = src_map.get(clean_item, 0) + consumed
-    return consumed
 
 
 def _parse_trade_crate_card(
@@ -417,7 +322,6 @@ class IslandCargoBerthTask(BaseAutonomousTask):
         raise_if_interrupted(ctx)
         wait_s = _settle_s(ctx)
         depart_s = _ship_depart_settle_s(ctx)
-        _sync_ledger_if_legacy(ctx)
 
         daily_limit = _resolve_daily_load_limit(ctx)
         now_ms = live_now_ms(ctx)
@@ -539,6 +443,16 @@ class IslandCargoBerthTask(BaseAutonomousTask):
                                     frame_id=post_claim.frame_id,
                                 ),
                             ),
+                            event=TaskEventContribution(
+                                module="贸易港口",
+                                title="贸易订单港口返航领奖",
+                                desc=f"{berth_idx}号泊位领取返航奖励",
+                                status="success",
+                                meta={
+                                    "berthIndex": berth_idx,
+                                    "tradeClaimed": True,
+                                },
+                            ),
                         )
                     else:
                         berth_drafts[berth_tid] = TaskExecutionDraft.completed(
@@ -635,7 +549,6 @@ class IslandCargoBerthTask(BaseAutonomousTask):
                         item_name, owned, need = _parse_trade_crate_card(ctx, card_frame)
                         if item_name and owned is not None:
                             ctx.observe_live_stock(item_name, owned)
-                            _sync_ledger_if_legacy(ctx)
 
                         avail = (
                             available_stock_for_task(ctx, berth_tid, "trade", item_name)
@@ -727,7 +640,7 @@ class IslandCargoBerthTask(BaseAutonomousTask):
 
                             card_open = False
                             panel_state["card_open"] = False
-                            _consume_trade_stock(ctx, berth_tid, item_name, need)
+                            consume_task_stock(ctx, berth_tid, "trade", item_name, need)
                             crates_loaded_this_visit += 1
                             daily_loads_used += 1
                             loaded_in_berth += 1
@@ -809,13 +722,32 @@ class IslandCargoBerthTask(BaseAutonomousTask):
                                 break
 
                     crate_snaps.sort(key=lambda c: c.crate_index)
+                    ship_departed_berth = bool(missing_initial > 0 and remaining_missing == 0)
                     berth_results[berth_idx] = TradeBerthSnapshot(
                         berth_index=berth_idx,
                         state="docked",
                         missing_crates=remaining_missing,
                         crates=tuple(crate_snaps),
                         loaded_count=loaded_in_berth,
-                        ship_departed=(missing_initial > 0 and remaining_missing == 0),
+                        ship_departed=ship_departed_berth,
+                    )
+                    berth_event = (
+                        TaskEventContribution(
+                            module="贸易港口",
+                            title="贸易订单港口巡检与装船",
+                            desc=(
+                                f"{berth_idx}号泊位贸易装船 {loaded_in_berth} 箱"
+                                + ("（发船 1 艘）" if ship_departed_berth else "")
+                            ),
+                            status="success",
+                            meta={
+                                "berthIndex": berth_idx,
+                                "tradeCratesLoaded": loaded_in_berth,
+                                "tradeBerthsDeparted": [berth_idx] if ship_departed_berth else [],
+                            },
+                        )
+                        if loaded_in_berth > 0
+                        else None
                     )
 
                     if berth_preempted_midway:
@@ -823,6 +755,7 @@ class IslandCargoBerthTask(BaseAutonomousTask):
                             claimed_made_progress=(loaded_in_berth > 0),
                             action_evidences=tuple(berth_evidences),
                             resume_context={"berth_index": berth_idx},
+                            event=berth_event,
                         )
                         break
 
@@ -839,6 +772,7 @@ class IslandCargoBerthTask(BaseAutonomousTask):
                                 if (loaded_in_berth == 0 and no_change_in_berth == 0)
                                 else ""
                             ),
+                            event=berth_event,
                         )
                     elif (
                         still_unloaded_needs
@@ -863,6 +797,7 @@ class IslandCargoBerthTask(BaseAutonomousTask):
                                 loaded_in_berth == 0 and no_change_in_berth > 0
                             ),
                             no_change_attempts=no_change_in_berth,
+                            event=berth_event,
                         )
                     else:
                         if ctx.ledger is not None:
@@ -881,6 +816,7 @@ class IslandCargoBerthTask(BaseAutonomousTask):
                                 loaded_in_berth == 0 and no_change_in_berth > 0
                             ),
                             no_change_attempts=no_change_in_berth,
+                            event=berth_event,
                         )
 
                     if preempted_now:
@@ -904,7 +840,6 @@ class IslandCargoBerthTask(BaseAutonomousTask):
                         str(exc) or type(exc).__name__
                     )
 
-        _sync_ledger_if_legacy(ctx)
         agg_reserved: dict[str, int] = {}
         agg_unmet: dict[str, int] = {}
         if ctx.ledger is not None and ctx.ledger.gap_plan is not None:
@@ -934,25 +869,6 @@ class IslandCargoBerthTask(BaseAutonomousTask):
             ),
         )
 
-        made_any_progress = (crates_loaded_this_visit > 0) or claimed_any
-        task_event = (
-            TaskEventContribution(
-                module="贸易港口",
-                title="贸易订单港口巡检与装船",
-                desc=(
-                    f"贸易装船 {crates_loaded_this_visit} 箱"
-                    + (f"（发船 {len(departed_berths_now)} 艘）" if departed_berths_now else "")
-                ),
-                status="success",
-                meta={
-                    "tradeCratesLoaded": crates_loaded_this_visit,
-                    "tradeBerthsDeparted": list(departed_berths_now),
-                },
-            )
-            if made_any_progress
-            else None
-        )
-
         primary_tid = self.descriptor.task_id
         peer_drafts = {tid: d for tid, d in berth_drafts.items() if tid != primary_tid}
         primary = berth_drafts.get(primary_tid)
@@ -960,7 +876,7 @@ class IslandCargoBerthTask(BaseAutonomousTask):
             if preempted_now:
                 return TaskExecutionDraft.preempted(
                     claimed_made_progress=False,
-                    event=task_event,
+                    event=None,
                     peer_drafts=peer_drafts,
                 )
             return TaskExecutionDraft.completed(
@@ -968,7 +884,7 @@ class IslandCargoBerthTask(BaseAutonomousTask):
                 claimed_made_progress=False,
                 verified_noop=True,
                 verified_noop_reason="主泊位本轮无动作",
-                event=task_event,
+                event=None,
                 peer_drafts=peer_drafts,
             )
 
@@ -987,7 +903,7 @@ class IslandCargoBerthTask(BaseAutonomousTask):
             persistent_schedule=primary.persistent_schedule,
             wait_summary=primary.wait_summary,
             error_reason=primary.error_reason,
-            event=task_event,
+            event=primary.event,
             resume_context=dict(primary.resume_context),
             peer_drafts=peer_drafts,
         )

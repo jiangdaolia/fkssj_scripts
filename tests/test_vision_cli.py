@@ -704,3 +704,58 @@ def test_cli_run_task_circuit_breaker_snapshot_and_subprocess_help(
     assert "--dry-run" in proc.stdout
     assert "--persist" in proc.stdout
     assert "--no-deps" in proc.stdout
+
+
+def test_cli_run_task_probes_default_console_db_when_db_path_omitted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """PR #115 Spec-6 回归：缺省 --db-path 时必须自动探测默认 console.db 活跃托管会话并互斥拒跑。"""
+    from backend.schema.assets import load_static_asset_bundle
+    from backend.store.database import StateStore
+
+    default_db = tmp_path / "console.db"
+    st = StateStore(default_db)
+    assets = load_static_asset_bundle()
+    acc = st.create_account(
+        nickname="活跃托管船长",
+        channel="微信",
+        server_name="一区",
+        server_no="1",
+        account_code="cli-default-db-1",
+        sort_order=1,
+        engine_binding={"engineType": "wechat_vision", "windowTitle": "疯狂水世界"},
+        default_desired_config=assets.clone_default_desired_config(),
+        default_card_prefs=assets.default_card_preferences(),
+    )
+    st.begin_account_start(int(acc["id"]))
+
+    monkeypatch.setenv("FKSSJ_CONSOLE_DB_PATH", str(default_db))
+
+    template_store = VisionTemplateStore()
+    clean = _synthesize_clean_hud_frame(template_store)
+    reg = _build_demo_cli_registry()
+    bundle = build_offline_platform_ports(
+        frames=[("f0", clean)],
+        template_store=template_store,
+    )
+
+    rc = cli_main(
+        [
+            "run-task",
+            "demo.cli:task",
+            "--lock-path",
+            str(tmp_path / "other.lock"),
+            "--json",
+        ],
+        ports=bundle.ports,
+        registry=reg,
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 3
+    assert payload["ok"] is False
+    assert payload["errorCode"] == "WINDOW_OCCUPIED"
+    assert payload["windowConflict"]["source"] == "sqlite"
+    assert bundle.window.capture_count == 0
+    assert len(bundle.raw_input.clicks) == 0
