@@ -22,6 +22,27 @@ WORLD_RETURN_TO_BASE_MIN_Y: float = 1630.0
 RADAR_CLAIM_BADGE_ROI: tuple[int, int, int, int] = (82, 1196, 114, 1230)
 
 # ---------------------------------------------------------------------------
+# WorldRadar：全屏海图解析与大地图弹窗区域
+# ---------------------------------------------------------------------------
+
+# 情报等级升级进度条数值（如 `28/50`）
+RADAR_LEVEL_PROGRESS_ROI: tuple[int, int, int, int] = (290, 120, 690, 170)
+# 展开底卡 OCR 区（覆盖标题 `打捞宝箱` / `击退海盗` / `进行中...` 与奖励一览）
+RADAR_BOTTOM_CARD_OCR_ROI: tuple[int, int, int, int] = (20, 1325, 874, 1660)
+# 全屏海图有效图钉区（x[80, 860] × y[300, 1320]，涵盖右侧禁区内 (792, 520)）
+RADAR_PIN_SCAN_ROI: tuple[int, int, int, int] = (80, 300, 860, 1320)
+# 领奖 `恭喜获得` 遮罩安全空白关闭点（严禁命中 10 类付费硬黑名单）
+RADAR_REWARD_DISMISS_PT: tuple[float, float] = (442.0, 1450.0)
+# 救援难民大地图弹窗需求物品槽横向分布与默认数字带（相对 `解救需求` 动态校正）
+REFUGEE_DEMAND_SLOT_X_BANDS: tuple[tuple[int, int], ...] = (
+    (315, 440),
+    (455, 580),
+    (595, 720),
+)
+REFUGEE_DEMAND_DIGIT_DEFAULT_Y: tuple[int, int] = (470, 515)
+REFUGEE_DEMAND_HEADER_TO_DIGIT_DY: tuple[int, int] = (136, 181)
+
+# ---------------------------------------------------------------------------
 # WorldFleetService：世界大地图零弹窗读数
 # ---------------------------------------------------------------------------
 
@@ -77,9 +98,16 @@ __all__ = [
     "FLEET_SELECT_ROW_HEIGHT",
     "FLEET_SELECT_ROW_PITCH",
     "FLEET_SELECT_SAFE_CLOSE_PT",
+    "RADAR_BOTTOM_CARD_OCR_ROI",
     "RADAR_CLAIM_BADGE_ROI",
+    "RADAR_LEVEL_PROGRESS_ROI",
+    "RADAR_PIN_SCAN_ROI",
     "RADAR_RED_BACK_PT",
+    "RADAR_REWARD_DISMISS_PT",
     "RADAR_SHORTCUT_PT",
+    "REFUGEE_DEMAND_DIGIT_DEFAULT_Y",
+    "REFUGEE_DEMAND_HEADER_TO_DIGIT_DY",
+    "REFUGEE_DEMAND_SLOT_X_BANDS",
     "WORLD_FLEET_BAR_ROI",
     "WORLD_FLEET_BAR_SLOT0_X",
     "WORLD_FLEET_BAR_SLOT_PITCH",

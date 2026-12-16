@@ -1069,7 +1069,11 @@ def run_task_command(
     from backend.engine.scheduling_projector import project_scheduling_config
     from backend.schema.assets import load_static_asset_bundle
     from backend.store.database import StateStore
-    from backend.vision.artifacts import SanitizedSnapshotStore
+    from backend.vision.artifacts import (
+        RollingJsonlTrajectoryLogger,
+        SanitizedSnapshotStore,
+        TrajectoryContextClickAuditSink,
+    )
     from backend.vision.ports import ForbiddenClickError, OperationInterruptedError
 
     task_id = str(args.task_id or "").strip()
@@ -1339,6 +1343,21 @@ def run_task_command(
             artifacts_root=artifacts_dir,
             clock=active_ports.clock,
         )
+        trajectory_logger = RollingJsonlTrajectoryLogger(
+            artifacts_root=artifacts_dir,
+            clock=active_ports.clock,
+        )
+        # ADR-0013：单任务 CLI 运行同样强制绑定强上下文证明点击 JSONL 轨迹审计接收端
+        bind_audit_sink = getattr(active_ports.input_driver, "set_context_click_audit_sink", None)
+        if callable(bind_audit_sink):
+            bind_audit_sink(
+                TrajectoryContextClickAuditSink(
+                    trajectory_logger,
+                    account_id=account_id,
+                    epoch=epoch,
+                )
+            )
+            guards_meta["contextClickAuditBound"] = True
         safety = SafetyRuntime(
             ports=active_ports,
             account_id=account_id,
@@ -1346,6 +1365,7 @@ def run_task_command(
             account_name=account_name,
             sink=active_sink,
             snapshot_store=snapshot_store,
+            trajectory_logger=trajectory_logger,
         )
 
         # 启动键鼠人工退让与全局急停监控

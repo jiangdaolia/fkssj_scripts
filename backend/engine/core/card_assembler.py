@@ -344,6 +344,7 @@ class CardAssembler:
         grid_columns = 3
         grid_label = ""
         merged_meta: dict[str, Any] = {}
+        merged_projection: dict[str, Any] = {}
         base_overview: dict[str, Any] | None = None
         overview_kind = ""
         timeline_flag: bool | None = None
@@ -401,6 +402,12 @@ class CardAssembler:
                         merged_grid_items.append(copy.deepcopy(dict(item)))
             if c.meta:
                 merged_meta.update(copy.deepcopy(c.meta))
+            if isinstance(c.raw_layout, Mapping) and isinstance(c.raw_layout.get("projection"), Mapping):
+                for pk, pv in c.raw_layout["projection"].items():
+                    if isinstance(pv, Mapping) and isinstance(merged_projection.get(pk), Mapping):
+                        merged_projection[pk] = {**merged_projection[pk], **copy.deepcopy(dict(pv))}
+                    else:
+                        merged_projection[pk] = copy.deepcopy(pv)
             if c.alert is not None:
                 explicit_alerts.append(dict(c.alert))
 
@@ -432,6 +439,8 @@ class CardAssembler:
             layout["tables"] = merged_tables
         if merged_meta:
             layout["meta"] = merged_meta
+        if merged_projection:
+            layout["projection"] = merged_projection
 
         deg_alert = _resolve_degradation_alert(degradation, card_name)
         if deg_alert is not None:
