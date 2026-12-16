@@ -10,8 +10,11 @@ import pytest
 
 from backend.engine.core import (
     CycleContext,
+    FactScope,
+    FactStore,
     ModuleRegistry,
     SharedResourceLedger,
+    TaskPipelineExecutor,
     TaskScheduler,
 )
 from backend.engine.mock_engine import format_shanghai_day
@@ -104,10 +107,18 @@ def _make_trade_crate_card_frame(store: VisionTemplateStore) -> np.ndarray:
     return frame
 
 
+def _make_clean_hud_frame(store: VisionTemplateStore) -> np.ndarray:
+    frame = np.full((REF_WIN_H, REF_WIN_W, 3), (180, 145, 90), dtype=np.uint8)
+    for name in store.clean_hud_anchor_names:
+        _paste_anchor(frame, store, name)
+    return frame
+
+
 def _make_alliance_cities_frame(
     store: VisionTemplateStore, *, has_recommended_city: bool
 ) -> np.ndarray:
     frame = np.full((REF_WIN_H, REF_WIN_W, 3), (55, 60, 75), dtype=np.uint8)
+    _paste_anchor(frame, store, "red_back_btn")
     if has_recommended_city:
         # 首行第 1 张卡片左缘亮绿 👍 徽标 [83, 600]
         _paint_green_rect(frame, 63, 580, 103, 620)
@@ -119,6 +130,7 @@ def _make_guild_recruit_frame(
     slots: list[tuple[str, bool]],  # [(item_name, is_red_shortage), ...] len=3
 ) -> np.ndarray:
     frame = np.full((REF_WIN_H, REF_WIN_W, 3), (58, 52, 68), dtype=np.uint8)
+    _paste_anchor(frame, store, "red_back_btn")
     slot_xs = (256, 447, 634)
     for idx, (item_name, is_red) in enumerate(slots):
         sx = slot_xs[idx]
@@ -274,6 +286,20 @@ async def _run_modular_stage2(
         registered_module_ids=frozenset(registry.module_ids),
     )
     ctx.ledger = ledger
+    fact_store = FactStore.with_builtin_providers(
+        day_key=ctx.day_key,
+        epoch=safety.epoch,
+        clock_fn=bundle.clock.now_ms,
+    )
+    fact_store.set_fact(
+        "island.factory:snapshot",
+        {"stock": dict(stage1.stock)},
+        scope=FactScope.WAVE,
+        producer_task_id="island.factory:collect",
+        observed_at_ms=bundle.clock.now_ms(),
+        day_key=ctx.day_key,
+    )
+    ctx.fact_store = fact_store
     await ctx.hydrate_persisted_state()
     ctx.stock = dict(stage1.stock)
     ctx.in_progress = dict(stage1.in_progress)
@@ -287,22 +313,51 @@ async def _run_modular_stage2(
     ledger.recompute()
     sync_context_from_shared_ledger(ctx)
 
-    # 按有效需求优先级顺序执行已启用的消费任务（贸易合并进港 -> 联盟 -> 居民）
+    executor = TaskPipelineExecutor()
+    # 按有效需求优先级顺序通过六阶段强制门禁执行器运行已启用的消费任务（贸易经 PanelBatchSession 合并进港 -> 联盟 -> 居民）
     for src in projection.factory.active_demand_priority:
         if src == "trade":
             cargo_mod = registry.get("island.cargo")
             assert cargo_mod is not None
-            await cargo_mod.execute_task("island.cargo:berth_1", ctx)
+            cargo_units = cargo_mod.task_units()
+            await executor.run_task_unit(
+                cargo_units[0],
+                ctx,
+                allow_panel_batch=True,
+                peer_units=cargo_units[1:],
+                module_card=cargo_mod.descriptor.target_card,
+            )
             ctx.executed_modules.append("island.cargo")
         elif src == "guild":
             guild_mod = registry.get("guild.order")
             assert guild_mod is not None
-            await guild_mod.execute_task("guild.order:recruit", ctx)
+            rep = await executor.run_task_unit(
+                guild_mod.task_units()[0],
+                ctx,
+                module_card=guild_mod.descriptor.target_card,
+            )
+            if rep.stage_timings and rep.stage_timings[0].status == "skipped":
+                from backend.engine.pipeline_types import GuildFulfillmentResult
+
+                gr = projection.guild_recruitment
+                ctx.set_module_output(
+                    "guild.order",
+                    GuildFulfillmentResult(
+                        enabled=True,
+                        skipped_reason="guild_daily_limit_reached",
+                        orders_completed_today=int(ctx.daily_ledger.get("guildOrdersCompleted", 0) or 0),
+                        effective_daily_limit=gr.effective_daily_limit,
+                    ),
+                )
             ctx.executed_modules.append("guild.order")
         elif src == "resident":
             res_mod = registry.get("island.resident")
             assert res_mod is not None
-            await res_mod.execute_task("island.resident:deliver", ctx)
+            await executor.run_task_unit(
+                res_mod.task_units()[0],
+                ctx,
+                module_card=res_mod.descriptor.target_card,
+            )
             ctx.executed_modules.append("island.resident")
     ledger.recompute()
     sync_context_from_shared_ledger(ctx)
@@ -367,21 +422,40 @@ async def test_stage2_trade_guild_resident_priority_reserves_stock_and_zero_item
     )
     f_res_empty = _make_resident_panel_frame(tpl_store, [("酒精", True)], green_submit_btn=False)
 
+    f_hud = _make_clean_hud_frame(tpl_store)
     bundle = build_offline_platform_ports(
         frames=[
+            # Trade: entry_gate -> enter -> crates -> withdraw(2 captures) -> exit_gate
+            ("hud_t_in", f_hud),
             ("trade_port", f_trade_port),
             ("crate_b2", f_crate_b2),
             ("after_load_b2", f_after_load_b2),
             ("crate_b1_ready", f_crate_b1_ready),
             ("after_load_b1", f_after_load_b1),
             ("crate_b1_short", f_crate_b1_short),
+            ("after_load_b1_wd0", f_after_load_b1),
+            ("after_load_b1_wd1", f_after_load_b1),
+            ("hud_t_wd_done", f_hud),
+            ("hud_t_exit", f_hud),
+            # Guild: entry_gate -> enter(cities + recruit) -> withdraw -> exit_gate
+            ("hud_g_in", f_hud),
             ("alliance_cities", f_alliance_cities),
             ("guild_panel", f_guild_panel),
+            ("guild_panel_wd0", f_guild_panel),
+            ("guild_panel_wd1", f_guild_panel),
+            ("hud_g_wd_done", f_hud),
+            ("hud_g_exit", f_hud),
+            # Resident: entry_gate -> enter(s0) -> s1_ready -> s1_after -> s2 -> s3 -> withdraw -> exit_gate
+            ("hud_r_in", f_hud),
             ("res_s0", f_res_slot0),
             ("res_s1_ready", f_res_slot1_ready),
             ("res_s1_after", f_res_slot1_after),
             ("res_s2", f_res_empty),
             ("res_s3", f_res_empty),
+            ("res_wd0", f_res_empty),
+            ("res_wd1", f_res_empty),
+            ("hud_r_wd_done", f_hud),
+            ("hud_r_exit", f_hud),
         ],
         template_store=tpl_store,
         jitter_scale=0.0,
@@ -492,17 +566,36 @@ async def test_stage2_reordered_guild_before_trade_submits_guild_first_and_persi
     f_crate = _make_trade_crate_card_frame(tpl_store)
     f_res_short = _make_resident_panel_frame(tpl_store, [("衣服", False)], green_submit_btn=True)
 
+    f_hud = _make_clean_hud_frame(tpl_store)
     bundle = build_offline_platform_ports(
         frames=[
+            # Guild: entry_gate -> cities -> guild_panel -> after_guild -> withdraw -> exit_gate
+            ("hud_g_in", f_hud),
             ("alliance_cities", f_alliance_cities),
             ("guild_panel", f_guild_panel),
             ("after_guild", f_after_guild),
+            ("after_guild_wd0", f_after_guild),
+            ("after_guild_wd1", f_after_guild),
+            ("hud_g_wd_done", f_hud),
+            ("hud_g_exit", f_hud),
+            # Trade: entry_gate -> trade_port -> crate_b1 -> withdraw -> exit_gate
+            ("hud_t_in", f_hud),
             ("trade_port", f_trade_port),
             ("crate_b1", f_crate),
+            ("trade_port_wd0", f_trade_port),
+            ("trade_port_wd1", f_trade_port),
+            ("hud_t_wd_done", f_hud),
+            ("hud_t_exit", f_hud),
+            # Resident: entry_gate -> s0..s3 -> withdraw -> exit_gate
+            ("hud_r_in", f_hud),
             ("res_s0", f_res_short),
             ("res_s1", f_res_short),
             ("res_s2", f_res_short),
             ("res_s3", f_res_short),
+            ("res_wd0", f_res_short),
+            ("res_wd1", f_res_short),
+            ("hud_r_wd_done", f_hud),
+            ("hud_r_exit", f_hud),
         ],
         template_store=tpl_store,
         jitter_scale=0.0,
@@ -559,9 +652,20 @@ async def test_stage2_guild_guards_no_recommended_city_daily_cap_slot_gt_10_and_
     tpl_store = VisionTemplateStore()
     stage1 = _make_stage1_ledger({"海藻酒": 0, "衣服": 5, "酒精": 5})
 
+    f_hud = _make_clean_hud_frame(tpl_store)
+    f_cities_no_rec = _make_alliance_cities_frame(tpl_store, has_recommended_city=False)
+    f_cities_rec = _make_alliance_cities_frame(tpl_store, has_recommended_city=True)
+
     # A. 无推荐城自动跳过
     bundle_a = build_offline_platform_ports(
-        frames=[("cities_no_rec", _make_alliance_cities_frame(tpl_store, has_recommended_city=False))],
+        frames=[
+            ("hud_in", f_hud),
+            ("cities_no_rec", f_cities_no_rec),
+            ("cities_wd0", f_cities_no_rec),
+            ("cities_wd1", f_cities_no_rec),
+            ("hud_wd_done", f_hud),
+            ("hud_exit", f_hud),
+        ],
         template_store=tpl_store,
         jitter_scale=0.0,
     )
@@ -584,10 +688,18 @@ async def test_stage2_guild_guards_no_recommended_city_daily_cap_slot_gt_10_and_
     bundle_a.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
     # B. 单槽需求 > 10（12 > 10）自动熔断停手且不拆解
+    f_gt10 = _make_guild_recruit_frame(
+        tpl_store, [("海藻酒", True), ("衣服", False), ("酒精", False)]
+    )
     bundle_b = build_offline_platform_ports(
         frames=[
-            ("cities_rec", _make_alliance_cities_frame(tpl_store, has_recommended_city=True)),
-            ("guild_gt10", _make_guild_recruit_frame(tpl_store, [("海藻酒", True), ("衣服", False), ("酒精", False)])),
+            ("hud_in", f_hud),
+            ("cities_rec", f_cities_rec),
+            ("guild_gt10", f_gt10),
+            ("guild_wd0", f_gt10),
+            ("guild_wd1", f_gt10),
+            ("hud_wd_done", f_hud),
+            ("hud_exit", f_hud),
         ],
         template_store=tpl_store,
         jitter_scale=0.0,
@@ -613,10 +725,18 @@ async def test_stage2_guild_guards_no_recommended_city_daily_cap_slot_gt_10_and_
     cfg_aid = _full_stage2_config(["guild"], guild_shortage_mode="aid")
     cfg_aid["island"]["cargo"] = False
     cfg_aid["island"]["resident"]["enabled"] = False
+    f_aid = _make_guild_recruit_frame(
+        tpl_store, [("海藻酒", True), ("衣服", False), ("酒精", False)]
+    )
     bundle_c = build_offline_platform_ports(
         frames=[
-            ("cities_rec", _make_alliance_cities_frame(tpl_store, has_recommended_city=True)),
-            ("guild_aid", _make_guild_recruit_frame(tpl_store, [("海藻酒", True), ("衣服", False), ("酒精", False)])),
+            ("hud_in", f_hud),
+            ("cities_rec", f_cities_rec),
+            ("guild_aid", f_aid),
+            ("guild_wd0", f_aid),
+            ("guild_wd1", f_aid),
+            ("hud_wd_done", f_hud),
+            ("hud_exit", f_hud),
         ],
         template_store=tpl_store,
         jitter_scale=0.0,
@@ -679,11 +799,17 @@ async def test_stage2_unexpected_shortage_modal_dismisses_immediately_with_zero_
     f_shortage_modal = np.full((REF_WIN_H, REF_WIN_W, 3), (40, 35, 45), dtype=np.uint8)
     _paste_anchor(f_shortage_modal, tpl_store, "shortage_modal_close_x")
 
+    f_hud = _make_clean_hud_frame(tpl_store)
     bundle = build_offline_platform_ports(
         frames=[
+            ("hud_in", f_hud),
             ("trade_port", f_trade_port),
             ("crate_card", f_crate),
             ("shortage_modal", f_shortage_modal),
+            ("trade_port_wd0", f_trade_port),
+            ("trade_port_wd1", f_trade_port),
+            ("hud_wd_done", f_hud),
+            ("hud_exit", f_hud),
         ],
         template_store=tpl_store,
         jitter_scale=0.0,
