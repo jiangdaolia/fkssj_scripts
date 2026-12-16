@@ -4,7 +4,7 @@
 1. WindowGeometry 未截帧（w_px=0, h_px=0）防零像素坐标塌缩 + MacOSInputDriver.mouse_down 按压前短 settle；
 2. island.basic 顶栏无汉字纯数字坐标分区解析（等级/居民/金币/钻石）+ 卡片与角色卡回填展示（零点击顶栏）；
 3. island.gather 实机 7 行固定顺序 + 下方红条满仓检测 + 每会话首次安全打开「资源储量」缓存上限与 VerifiedAnchorProof 关闭 + 底部「一键补满」付费硬黑名单防护；
-4. island.farm 实机收割/种植提示语、真实镰刀中心 (447, 1440) 双路径 Z 字全覆盖收割、左上角农作物栏、选种厂种子单一真值源与退出先验 clean_hud + 上方安全空白 (447, 320)；
+4. island.farm 实机收割/种植提示语、真实镰刀中心 (480, 1440) 双路径 Z 字全覆盖收割、左上角农作物栏、选种厂种子单一真值源与退出先验 clean_hud + 上方安全空白 (447, 320)；
 5. island.factory 默认左侧 `<` 箭头安全闭环、首击收气泡自动补点与备选入口、三处 ROI 修正、全量绿格详情卡建账、11+ 级按需上滑第 3 行与同面板去绿底 6 槽自匹配。
 """
 
@@ -477,7 +477,7 @@ async def test_farm_live_prompts_sickle_z_sweep_topleft_crops_seed_ssot_and_safe
     from backend.vision.templates import VisionTemplateStore
     from backend.vision.testing import build_offline_platform_ports
 
-    assert FARM_SICKLE_DRAG_START_PT == (447.0, 1440.0)
+    assert FARM_SICKLE_DRAG_START_PT == (480.0, 1440.0)
     assert FARM_SAFE_DISMISS_PT == (447.0, 320.0)
     assert FARM_TOPLEFT_CROP_BAR_ROI == (40, 225, 160, 520)
 
@@ -630,11 +630,11 @@ async def test_farm_live_prompts_sickle_z_sweep_topleft_crops_seed_ssot_and_safe
     assert farm_harvest.crop_stock == {"小麦": 103, "玉米": 240, "土豆": 118, "番茄": 4}
     assert ctx.ledger.stock["小麦"] == 103 and ctx.ledger.stock["番茄"] == 4
 
-    # 验证镰刀按压起点精确为 (447, 1440)，且执行了覆盖左中到右上的多点 Z 字移动
+    # 验证镰刀按压起点精确为 (480, 1440)，且执行了覆盖左中到右上的多点 Z 字移动
     downs_s1 = [a for a in bundle.raw_input.actions if a.kind == "mouse_down"]
     moves_s1 = [a for a in bundle.raw_input.actions if a.kind == "mouse_move"]
     assert len(downs_s1) == 2
-    assert (downs_s1[0].x, downs_s1[0].y) == pytest.approx((447.0, 1440.0))
+    assert (downs_s1[0].x, downs_s1[0].y) == pytest.approx((480.0, 1440.0))
     assert min(m.x for m in moves_s1) <= 120.0
     assert max(m.x for m in moves_s1) >= 600.0
     assert min(m.y for m in moves_s1) <= 760.0

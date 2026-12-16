@@ -695,7 +695,7 @@ async def test_island_farm_harvest_three_replant_modes_cold_start_plot_ledger_an
 
     def _track_md_farm(x: float, y: float) -> None:
         orig_md_farm(x, y)
-        if abs(x - 447.0) < 15.0 and abs(y - 1440.0) < 15.0:
+        if abs(x - 480.0) < 15.0 and abs(y - 1440.0) < 15.0:
             ui_farm["in_sickle"] = True
 
     def _track_mu_farm(x: float, y: float) -> None:
@@ -2123,7 +2123,7 @@ async def test_all_five_upstream_supply_modules_4_checkpoints_blackboard_isolati
 
     def _track_md_s6(x: float, y: float) -> None:
         orig_md_s6(x, y)
-        if abs(x - 447.0) < 15.0 and abs(y - 1440.0) < 15.0:
+        if abs(x - 480.0) < 15.0 and abs(y - 1440.0) < 15.0:
             ui_state["in_sickle"] = True
 
     def _track_mu_s6(x: float, y: float) -> None:

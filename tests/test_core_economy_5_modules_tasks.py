@@ -1073,7 +1073,7 @@ async def test_farm_and_factory_bootstrap_bounded_cascades_ocr_override_and_five
 
     def _md_s4(x: float, y: float) -> None:
         orig_md_s4(x, y)
-        if abs(x - 447.0) < 15.0 and abs(y - 1440.0) < 15.0:
+        if abs(x - 480.0) < 15.0 and abs(y - 1440.0) < 15.0:
             ui_state["in_sickle"] = True
 
     def _mu_s4(x: float, y: float) -> None:
@@ -1711,7 +1711,7 @@ async def test_medium_duration_tasks_soft_preemption_checkpoints_safe_exit_and_a
 
     def _md_farm(x: float, y: float) -> None:
         orig_md_f(x, y)
-        if abs(x - 447.0) < 15.0 and abs(y - 1440.0) < 15.0:
+        if abs(x - 480.0) < 15.0 and abs(y - 1440.0) < 15.0:
             ui_farm["in_sickle"] = True
 
     def _mu_farm(x: float, y: float) -> None:
