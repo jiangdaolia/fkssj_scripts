@@ -170,25 +170,54 @@ def mark_item_permanent_instant(
     *,
     recipes: Mapping[str, RecipeNode] | None = None,
 ) -> tuple[str, ...]:
-    """将 `item` 收录为永久秒产，并按同厂原始耗时单调传播自动收录更短耗时品。
+    """将 `item` 收录为永久秒产，并执行对称向上/向短递归传播（严格排除 `crop` 农作物）。
 
-    写入 `observed_effective_durations_s[item] = 0.0` 并从当日非秒产表移除；
-    同厂内所有「原始耗时 ≤ base(item)」且双方原始耗时均已知的物品一并晋升。
+    写入 `observed_effective_durations_s[cur] = 0.0` 并从当日非秒产表移除；
+    自动递归收录：
+    1. 同厂内所有「原始耗时 ≤ base(cur)」且双方原始耗时均已知的 `crafted` 制作材料；
+    2. 上游所有 `crafted` 制作原料（排除 `crop` 农作物；若双方原始耗时均已知则满足 `≤ base(cur)`）。
     """
-    before = set(state.permanent.permanent_instant_items)
-    state.permanent.permanent_instant_items.add(item)
-    state.daily.daily_non_instant_items.discard(item)
-    state.daily.observed_effective_durations_s[item] = 0.0
+    catalog = recipes if recipes is not None else DEFAULT_RECIPE_CATALOG
+    root_node = catalog.get(item)
+    if root_node is not None and root_node.category == "crop":
+        return ()
 
-    base_item = _base_duration_of(item, state.daily, recipes)
-    if base_item is not None:
-        for other in _same_building_crafted_items(item, recipes):
-            base_other = _base_duration_of(other, state.daily, recipes)
-            if base_other is None or base_other > base_item:
-                continue
-            state.permanent.permanent_instant_items.add(other)
-            state.daily.daily_non_instant_items.discard(other)
-            state.daily.observed_effective_durations_s[other] = 0.0
+    before = set(state.permanent.permanent_instant_items)
+    queue: list[str] = [item]
+    visited: set[str] = {item}
+
+    while queue:
+        cur = queue.pop(0)
+        cur_node = catalog.get(cur)
+        if cur_node is not None and cur_node.category == "crop":
+            continue
+        state.permanent.permanent_instant_items.add(cur)
+        state.daily.daily_non_instant_items.discard(cur)
+        state.daily.observed_effective_durations_s[cur] = 0.0
+
+        base_cur = _base_duration_of(cur, state.daily, catalog)
+        if base_cur is not None:
+            for other in _same_building_crafted_items(cur, catalog):
+                if other in visited:
+                    continue
+                base_other = _base_duration_of(other, state.daily, catalog)
+                if base_other is None or base_other > base_cur:
+                    continue
+                visited.add(other)
+                queue.append(other)
+
+        if cur_node is not None and cur_node.category == "crafted":
+            for ing_name, req_qty in cur_node.ingredients:
+                if req_qty <= 0 or ing_name in visited:
+                    continue
+                ing_node = catalog.get(ing_name)
+                if ing_node is None or ing_node.category != "crafted":
+                    continue
+                base_ing = _base_duration_of(ing_name, state.daily, catalog)
+                if base_cur is not None and base_ing is not None and base_ing > base_cur:
+                    continue
+                visited.add(ing_name)
+                queue.append(ing_name)
 
     return tuple(sorted(state.permanent.permanent_instant_items - before))
 
@@ -217,25 +246,64 @@ def mark_item_daily_non_instant(
     observed_duration_s: float | None = None,
     recipes: Mapping[str, RecipeNode] | None = None,
 ) -> tuple[str, ...]:
-    """将 `item` 标记为当日非秒产，并按同厂原始耗时单调传播自动收录更长耗时品。
+    """将 `item` 标记为当日非秒产，并执行对称向下/向长递归传播（严格排除 `crop` 农作物）。
 
-    同厂内所有「原始耗时 ≥ base(item)」且不在永久秒产表中的物品一并标记，
-    从根上避免对已知长耗时品重复做 2.5s 探测。
+    自动递归收录（跳过已在永久秒产表中的项）：
+    1. 同厂内所有「原始耗时 ≥ base(cur)」的 `crafted` 制作材料；
+    2. 下游所有以 `cur` 为原料的 `crafted` 制作材料（既不从 `crop` 发起，也不纳入 `crop`）。
     """
+    catalog = recipes if recipes is not None else DEFAULT_RECIPE_CATALOG
+    root_node = catalog.get(item)
+    if root_node is not None and root_node.category == "crop":
+        return ()
+
     before = set(state.daily.daily_non_instant_items)
-    state.daily.daily_non_instant_items.add(item)
     if observed_duration_s is not None and observed_duration_s > 0:
         state.daily.observed_effective_durations_s[item] = float(observed_duration_s)
 
-    base_item = _base_duration_of(item, state.daily, recipes)
-    if base_item is not None:
-        for other in _same_building_crafted_items(item, recipes):
-            if other in state.permanent.permanent_instant_items:
-                continue
-            base_other = _base_duration_of(other, state.daily, recipes)
-            if base_other is None or base_other < base_item:
-                continue
-            state.daily.daily_non_instant_items.add(other)
+    downstream_crafted: dict[str, list[str]] = {}
+    for cand_name, cand_node in catalog.items():
+        if cand_node.category != "crafted":
+            continue
+        for ing_name, req_qty in cand_node.ingredients:
+            if req_qty > 0:
+                downstream_crafted.setdefault(ing_name, []).append(cand_name)
+
+    queue: list[str] = [item]
+    visited: set[str] = {item}
+
+    while queue:
+        cur = queue.pop(0)
+        cur_node = catalog.get(cur)
+        if cur_node is not None and cur_node.category == "crop":
+            continue
+        if cur != item and cur in state.permanent.permanent_instant_items:
+            continue
+        state.daily.daily_non_instant_items.add(cur)
+
+        base_cur = _base_duration_of(cur, state.daily, catalog)
+        if base_cur is not None:
+            for other in _same_building_crafted_items(cur, catalog):
+                if other in visited or other in state.permanent.permanent_instant_items:
+                    continue
+                base_other = _base_duration_of(other, state.daily, catalog)
+                if base_other is None or base_other < base_cur:
+                    continue
+                visited.add(other)
+                queue.append(other)
+
+        if cur_node is None or cur_node.category == "crafted":
+            for down_name in downstream_crafted.get(cur, ()):
+                if (
+                    down_name in visited
+                    or down_name in state.permanent.permanent_instant_items
+                ):
+                    continue
+                down_node = catalog.get(down_name)
+                if down_node is None or down_node.category != "crafted":
+                    continue
+                visited.add(down_name)
+                queue.append(down_name)
 
     return tuple(sorted(state.daily.daily_non_instant_items - before))
 

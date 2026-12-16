@@ -219,6 +219,7 @@ class SharedResourceLedger:
         effective_instant_items: Iterable[str] | None = None,
         raw_full_items: Iterable[str] | None = None,
         stock_capped_items: Iterable[str] | None = None,
+        notify_factory_progress: bool = True,
     ) -> TopologicalGapPlan:
         if stock is not None:
             cleaned_stock = {
@@ -230,7 +231,8 @@ class SharedResourceLedger:
                 if old_val is not None and new_val < old_val:
                     consumed[item] = old_val - new_val
             self._stock = cleaned_stock
-            self._sync_factory_progress_consumption(consumed)
+            if notify_factory_progress:
+                self._sync_factory_progress_consumption(consumed)
         if in_progress is not None:
             self._in_progress = {
                 str(k).strip(): max(0, int(v)) for k, v in in_progress.items() if str(k).strip()
@@ -300,6 +302,7 @@ class SharedResourceLedger:
         in_progress_deltas: Mapping[str, int] | None = None,
         free_slots_patch: Mapping[str, int] | None = None,
         long_queued_items: Iterable[str] = (),
+        notify_factory_progress: bool = True,
     ) -> TopologicalGapPlan:
         """波次内任务完成生产/种植/补采/交付后增量回写库存与在产，并立即重算账本。"""
         consumed_items: dict[str, int] = {}
@@ -319,7 +322,8 @@ class SharedResourceLedger:
                 node = self._recipes.get(item)
                 if node is not None and node.stock_cap > 0 and new_qty < node.stock_cap:
                     self._stock_capped_items.discard(item)
-        self._sync_factory_progress_consumption(consumed_items)
+        if notify_factory_progress:
+            self._sync_factory_progress_consumption(consumed_items)
         if in_progress_deltas:
             for raw_item, raw_delta in in_progress_deltas.items():
                 item = str(raw_item or "").strip()

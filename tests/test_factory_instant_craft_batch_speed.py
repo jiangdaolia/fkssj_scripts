@@ -706,3 +706,305 @@ def test_produce_visual_slot_occupancy_triggers_2_5s_probe_before_countdown_fade
     assert ev is not None and ev.kind == "factory_instant_crafted"
     assert "淡水" in ctx.factory_progress_state.permanent.permanent_instant_items
 
+
+def test_paced_instant_craft_fourteen_items_single_claim_no_double_deduction_and_midcheck() -> None:
+    """稳点秒产 14 件（>6 槽）：1 次选格 + 14 下 ~2.75s 稳点 + 仅 1 下可领取 + 每 6 下复核 + 绑定消费回调绝不双扣。"""
+    import pytest
+
+    from backend.engine.factory_progress_bridge import (
+        build_factory_progress_consumer,
+        resolve_factory_progress_state,
+    )
+    from backend.engine.modules.island.factory import (
+        DEFAULT_INSTANT_PACED_CHECK_EVERY,
+        DEFAULT_INSTANT_PACED_INTERVAL_S,
+    )
+
+    assert DEFAULT_INSTANT_PACED_INTERVAL_S == (2.5, 3.0)
+    assert DEFAULT_INSTANT_PACED_CHECK_EVERY == 6
+
+    ring = [("金属厂", 1)]
+    # 粗铁消耗 4 淡水 + 40 废金属：60 淡水 + 1000 废金属 -> 最多造 15 件；初始 36/50 -> 需造 14 件补满 50
+    init_stock = {"废金属": 1000, "淡水": 60, "粗铁": 36}
+    harness, reg, state = _build_idle_restock_instant_harness(
+        ring=ring,
+        initial_stock=init_stock,
+        instant_items={"粗铁"},
+        keep_stock=50,
+        batch_enabled=True,
+    )
+    # 绑定与真机一致的 SharedResourceLedger -> factory_progress_state 消耗同步回调，验证绝不双扣！
+    fp_state = resolve_factory_progress_state(harness.ctx)
+    fp_state.dynamic.calibrated = True
+    fp_state.dynamic.stock = dict(init_stock)
+    harness.ledger.bind_factory_progress_consumer(
+        build_factory_progress_consumer(harness.ctx)
+    )
+
+    produce_times: list[float] = []
+    orig_click = harness.bundle.raw_input.click
+
+    def _timed_click(x: float, y: float, *, safe_radius_px=None, label: str = "") -> None:
+        if ":produce:" in label:
+            produce_times.append(harness.bundle.clock.monotonic())
+        orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
+
+    harness.bundle.raw_input.click = _timed_click  # type: ignore[method-assign]
+
+    orig_ocr = harness.bundle.ocr._resolver
+
+    def _ocr_with_ings(roi: Any, fid: str | None, roi_name: str | None, bbox: Any) -> list[OcrLine]:
+        if state["screen"] == "factory" and roi_name == "factory_recipe_ingredients":
+            return [
+                OcrLine(f"废金属 {state['stock'].get('废金属', 0)}/40", 0.99),
+                OcrLine(f"淡水 {state['stock'].get('淡水', 0)}/4", 0.99),
+            ]
+        return orig_ocr(roi, fid, roi_name, bbox)
+
+    harness.bundle.ocr._resolver = _ocr_with_ings
+
+    fresh_snap = {
+        "factories": {
+            "金属厂": FactoryBuildingSnapshot(
+                official_name="金属厂",
+                short_name="金属厂",
+                level=1,
+                stock={"粗铁": 36},
+                in_progress={},
+                queue_occupied=0,
+                queue_capacity=6,
+                free_slots=6,
+            ),
+        },
+        "visited_buildings": ("金属厂",),
+        "observed_instant_items": frozenset({"粗铁"}),
+        "free_slots_by_building": {"金属厂": 6},
+    }
+    unit = reg.get_task_unit("island.factory:idle_restock")
+    runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    rep = asyncio.run(
+        runner.run_task_unit(
+            unit,
+            harness.ctx,
+            no_deps=True,
+            inject_stock=init_stock,
+            inject_facts={
+                FACT_FACTORY_SNAPSHOT: fresh_snap,
+                FACT_BASIC_FIXED_REDUCTION: {
+                    "value": {
+                        "total_fixed_reduction_secs": 1800,
+                        "predicted_instant_items": ["粗铁"],
+                    },
+                    "scope": "daily",
+                },
+            },
+        )
+    )
+    assert rep.ok is True
+    labels = [c.label for c in harness.bundle.raw_input.clicks]
+    select_clicks = [lb for lb in labels if "select_recipe:金属厂:粗铁" in lb]
+    produce_clicks = [lb for lb in labels if "stage4:produce:金属厂:粗铁" in lb]
+    claim_clicks = [lb for lb in labels if "batch_instant_claim:金属厂:粗铁" in lb]
+
+    assert len(select_clicks) == 1
+    assert len(produce_clicks) == 14
+    assert len(claim_clicks) == 1
+
+    # 离线虚拟时钟下每次点击间隔确定性为 2.75s（落于 [2.5, 3.0]）
+    assert len(produce_times) == 14
+    for prev_t, next_t in zip(produce_times, produce_times[1:]):
+        assert 2.5 <= (next_t - prev_t) <= 3.0
+        assert (next_t - prev_t) == pytest.approx(2.75, abs=0.05)
+
+    # 14 件粗铁耗 56 淡水：60 - 56 = 4，绝不双扣成 0！
+    assert state["stock"]["粗铁"] == 50
+    assert state["stock"]["淡水"] == 4
+    assert harness.ledger.stock["粗铁"] == 50
+    assert harness.ledger.stock["淡水"] == 4
+    assert fp_state.dynamic.stock["粗铁"] == 50
+    assert fp_state.dynamic.stock["淡水"] == 4
+
+    # 外部模块（如 trade）随后扣减 2 淡水，仍正常同步扣减工厂动态账本
+    harness.ledger.record_stock_delta({"淡水": -2})
+    assert fp_state.dynamic.stock["淡水"] == 2
+
+
+def test_paced_instant_craft_midcheck_stops_on_shortage_modal_after_six_clicks() -> None:
+    """稳点秒产每 6 下 0 点击安全复核：第 6 下后若弹出缺料弹窗则关闭并立即停手，绝不盲点后续次数。"""
+    ring = [("材料厂", 1)]
+    init_stock = {"碎布": 2000, "布匹": 0}
+    harness, reg, state = _build_idle_restock_instant_harness(
+        ring=ring,
+        initial_stock=init_stock,
+        instant_items={"布匹"},
+        keep_stock=20,
+        batch_enabled=True,
+    )
+    shortage_active = {"shown": False}
+    orig_detect = harness.bundle.vision.detect_shortage_modal
+    orig_click = harness.bundle.raw_input.click
+
+    def _detect_shortage(frame_bgr: Any, *, frame_id: str = "") -> tuple[bool, Any]:
+        if state["craft_count"] >= 6 and shortage_active["shown"]:
+            return True, None
+        return orig_detect(frame_bgr, frame_id=frame_id)
+
+    def _click_with_shortage(x: float, y: float, *, safe_radius_px=None, label: str = "") -> None:
+        orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
+        if ":produce:" in label and state["craft_count"] == 6:
+            shortage_active["shown"] = True
+        elif "shortage_modal_close" in label:
+            shortage_active["shown"] = False
+
+    harness.bundle.vision.detect_shortage_modal = _detect_shortage  # type: ignore[method-assign]
+    harness.bundle.raw_input.click = _click_with_shortage  # type: ignore[method-assign]
+
+    fresh_snap = {
+        "factories": {
+            "材料厂": FactoryBuildingSnapshot(
+                official_name="材料厂",
+                short_name="材料厂",
+                level=1,
+                stock={"布匹": 0},
+                in_progress={},
+                queue_occupied=0,
+                queue_capacity=6,
+                free_slots=6,
+            ),
+        },
+        "visited_buildings": ("材料厂",),
+        "observed_instant_items": frozenset({"布匹"}),
+        "free_slots_by_building": {"材料厂": 6},
+    }
+    unit = reg.get_task_unit("island.factory:idle_restock")
+    runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    rep = asyncio.run(
+        runner.run_task_unit(
+            unit,
+            harness.ctx,
+            no_deps=True,
+            inject_stock=init_stock,
+            inject_facts={
+                FACT_FACTORY_SNAPSHOT: fresh_snap,
+                FACT_BASIC_FIXED_REDUCTION: {
+                    "value": {"predicted_instant_items": ["布匹"]},
+                    "scope": "daily",
+                },
+            },
+        )
+    )
+    assert rep.ok is True
+    produce_clicks = [
+        c.label for c in harness.bundle.raw_input.clicks
+        if "stage4:produce:材料厂:布匹" in c.label
+    ]
+    assert len(produce_clicks) == 6
+    assert state["stock"]["布匹"] == 6
+
+
+def test_paced_instant_craft_soft_preempt_claims_bubble_while_human_yield_zero_clicks_and_clears_dynamic() -> None:
+    """高优软抢占中途触发时顺手点 1 下可领取再撤退；人工退让硬中断 0 点击撤退并清动态层、保留永久与当日层。"""
+    import pytest
+
+    from backend.engine.factory_progress_bridge import resolve_factory_progress_state
+    from backend.vision.ports import OperationInterruptedError
+
+    # (A) 高优软抢占：第 3 下后触发软抢占 -> 顺手点 1 下 batch_instant_claim 收进已造 3 件
+    ring = [("材料厂", 1)]
+    init_stock = {"碎布": 2000, "布匹": 0}
+    harness_soft, reg_soft, state_soft = _build_idle_restock_instant_harness(
+        ring=ring,
+        initial_stock=init_stock,
+        instant_items={"布匹"},
+        keep_stock=20,
+        batch_enabled=True,
+        preempt_after_crafts=3,
+    )
+    fresh_snap = {
+        "factories": {
+            "材料厂": FactoryBuildingSnapshot(
+                official_name="材料厂",
+                short_name="材料厂",
+                level=1,
+                stock={"布匹": 0},
+                in_progress={},
+                queue_occupied=0,
+                queue_capacity=6,
+                free_slots=6,
+            ),
+        },
+        "visited_buildings": ("材料厂",),
+        "observed_instant_items": frozenset({"布匹"}),
+        "free_slots_by_building": {"材料厂": 6},
+    }
+    runner_soft = StandaloneTaskRunner(registry=reg_soft, executor=harness_soft.executor)
+    rep_soft = asyncio.run(
+        runner_soft.run_task_unit(
+            reg_soft.get_task_unit("island.factory:idle_restock"),
+            harness_soft.ctx,
+            no_deps=True,
+            inject_stock=init_stock,
+            inject_facts={
+                FACT_FACTORY_SNAPSHOT: fresh_snap,
+                FACT_BASIC_FIXED_REDUCTION: {
+                    "value": {"predicted_instant_items": ["布匹"]},
+                    "scope": "daily",
+                },
+            },
+        )
+    )
+    soft_labels = [c.label for c in harness_soft.bundle.raw_input.clicks]
+    assert len([lb for lb in soft_labels if "stage4:produce:材料厂:布匹" in lb]) == 3
+    assert len([lb for lb in soft_labels if "batch_instant_claim:材料厂:布匹" in lb]) == 1
+    assert rep_soft.pipeline_report is not None
+    assert rep_soft.pipeline_report.outcome.status.value == "preempted"
+    assert harness_soft.ledger.stock["布匹"] == 3
+
+    # (B) 人工退让硬中断：第 3 下后等待期间触发 human_input -> 0 下 batch_instant_claim 立刻撒手，清动态层、保留永久与当日层
+    harness_hard, reg_hard, state_hard = _build_idle_restock_instant_harness(
+        ring=ring,
+        initial_stock=init_stock,
+        instant_items={"布匹"},
+        keep_stock=20,
+        batch_enabled=True,
+    )
+    fp_hard = resolve_factory_progress_state(harness_hard.ctx)
+    fp_hard.permanent.permanent_instant_items.add("布匹")
+    fp_hard.daily.daily_non_instant_items.add("木板")
+    fp_hard.dynamic.calibrated = True
+    fp_hard.dynamic.stock = dict(init_stock)
+
+    harness_hard.bundle.clock.set_slice_hook(
+        lambda _clock: (
+            harness_hard.bundle.activity_monitor.trigger_human_input("mouse_move")
+            if state_hard["craft_count"] >= 3
+            else None
+        )
+    )
+    runner_hard = StandaloneTaskRunner(registry=reg_hard, executor=harness_hard.executor)
+    with pytest.raises(OperationInterruptedError):
+        asyncio.run(
+            runner_hard.run_task_unit(
+                reg_hard.get_task_unit("island.factory:idle_restock"),
+                harness_hard.ctx,
+                no_deps=True,
+                inject_stock=init_stock,
+                inject_facts={
+                    FACT_FACTORY_SNAPSHOT: fresh_snap,
+                    FACT_BASIC_FIXED_REDUCTION: {
+                        "value": {"predicted_instant_items": ["布匹"]},
+                        "scope": "daily",
+                    },
+                },
+            )
+        )
+    hard_labels = [c.label for c in harness_hard.bundle.raw_input.clicks]
+    assert len([lb for lb in hard_labels if "stage4:produce:材料厂:布匹" in lb]) == 3
+    assert len([lb for lb in hard_labels if "batch_instant_claim" in lb]) == 0
+    assert fp_hard.dynamic.calibrated is False
+    assert fp_hard.dynamic.stock == {}
+    assert fp_hard.dynamic.buildings == {}
+    assert "布匹" in fp_hard.permanent.permanent_instant_items
+    assert "木板" in fp_hard.daily.daily_non_instant_items
+
+
