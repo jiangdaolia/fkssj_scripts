@@ -688,7 +688,7 @@ class SharedResourceLedger:
                 return False
         elif node.category == "crop":
             frm = self._projection.farm
-            if not (frm.enabled and frm.planting_enabled and frm.plant_mode in ("demand", "custom")):
+            if not (frm.enabled and frm.planting_enabled):
                 return False
 
         sched_supply = [

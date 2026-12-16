@@ -439,6 +439,7 @@ class TopologicalGapPlan:
     in_prod_covered_items: dict[str, int] = field(default_factory=dict)
     item_best_source_rank: dict[str, int] = field(default_factory=dict)
     item_sources: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    idle_farm_crop_gaps: dict[str, CropNetGap] = field(default_factory=dict)
 
 
 def _compute_item_depth(
@@ -531,6 +532,55 @@ def _distribute_child_demand_by_source(
         qty = base + (1 if idx in bonus_indices else 0)
         if qty > 0:
             dest[s] = dest.get(s, 0) + qty
+
+
+def _compute_idle_farm_crop_gaps(
+    projection: SchedulingProjection,
+    recipes: Mapping[str, RecipeNode],
+    remaining_inv: Mapping[str, int],
+    remaining_in_prod: Mapping[str, int],
+) -> dict[str, CropNetGap]:
+    """在全部外部消费请求拓扑拆解完毕后，基于剩余自由库存与剩余在田生长抵扣计算空闲水位/满仓缺口。
+
+    与刚性外部请求缺口层严格隔离：不建立库存预留、不传播来源顺位、不触发优先级继承，
+    供 #127（选种厂三层规划器）与 #128（农田补种）消费。
+    """
+    farm = projection.farm
+    if not (farm.enabled and farm.planting_enabled):
+        return {}
+
+    yield_per_plot = max(1, int(farm.yield_per_plot or DEFAULT_CROP_YIELD_PER_PLOT))
+    idle_gaps: dict[str, CropNetGap] = {}
+
+    def _add_idle_gap(crop_name: str, target_stock: int, seed_item: str) -> None:
+        if crop_name in idle_gaps:
+            return
+        available = remaining_inv.get(crop_name, 0) + remaining_in_prod.get(crop_name, 0)
+        net_crop_gap = max(0, int(target_stock) - available)
+        if net_crop_gap <= 0:
+            return
+        crop_node = recipes.get(crop_name)
+        resolved_seed = (
+            crop_node.ingredients[0][0]
+            if (crop_node and crop_node.ingredients)
+            else seed_item
+        )
+        idle_gaps[crop_name] = CropNetGap(
+            crop=crop_name,
+            net_gap=net_crop_gap,
+            plots_needed=math.ceil(net_crop_gap / yield_per_plot),
+            seed_item=resolved_seed,
+        )
+
+    if farm.plant_mode == "custom":
+        for target in farm.active_crop_targets:
+            _add_idle_gap(target.item_id, target.stock, target.seed_item)
+    elif farm.plant_mode == "automatic":
+        crop_cap = max(1, int(projection.native_stock_cap)) * yield_per_plot
+        for crop_name in CANONICAL_CROP_ORDER:
+            _add_idle_gap(crop_name, crop_cap, f"{crop_name}种子")
+
+    return idle_gaps
 
 
 def compute_topological_net_gaps(
@@ -729,7 +779,6 @@ def compute_topological_net_gaps(
 
     factory_demand_active = projection.factory.demand_produce_enabled
     farm_planting_active = projection.farm.enabled and projection.farm.planting_enabled
-    farm_mode = projection.farm.plant_mode
 
     depth_memo: dict[str, int] = {}
     all_known_items = set(recipe_map.keys()) | set(top_level_unmet.keys())
@@ -761,56 +810,6 @@ def compute_topological_net_gaps(
         item_sources[item_key] = tuple(active_srcs)
         item_best_source_rank[item_key] = source_rank_lookup[active_srcs[0]]
 
-    if farm_planting_active and farm_mode == "custom":
-        for target in projection.farm.active_crop_targets:
-            crop_name = target.item_id
-            crop_node = recipe_map.get(crop_name)
-            free_crop = remaining_inv.get(crop_name, 0)
-            used_free = min(free_crop, target.stock)
-            if used_free > 0:
-                remaining_inv[crop_name] = free_crop - used_free
-            rem_need = target.stock - used_free
-            in_field = remaining_in_prod.get(crop_name, 0)
-            used_in_field = min(in_field, rem_need)
-            if used_in_field > 0:
-                remaining_in_prod[crop_name] = in_field - used_in_field
-                in_prod_covered_items[crop_name] = (
-                    in_prod_covered_items.get(crop_name, 0) + used_in_field
-                )
-            net_crop_gap = rem_need - used_in_field
-            if net_crop_gap <= 0:
-                continue
-            yield_per_plot = max(
-                1,
-                (crop_node.yield_per_batch if crop_node else 0)
-                or projection.farm.yield_per_plot,
-            )
-            plots_needed = math.ceil(net_crop_gap / yield_per_plot)
-            seed_item = (
-                crop_node.ingredients[0][0]
-                if (crop_node and crop_node.ingredients)
-                else target.seed_item
-            )
-            farm_crop_gaps[crop_name] = CropNetGap(
-                crop=crop_name,
-                net_gap=net_crop_gap,
-                plots_needed=plots_needed,
-                seed_item=seed_item,
-            )
-            seed_policy = projection.factory.seed_factory
-            if factory_demand_active and (
-                seed_policy.farm_on_demand_seed_enabled or seed_policy.regular_cap_restock_enabled
-            ):
-                if crop_node and crop_node.ingredients:
-                    for child_item, per_plot_qty in crop_node.ingredients:
-                        gross_child_demands[child_item] = (
-                            gross_child_demands.get(child_item, 0) + plots_needed * per_plot_qty
-                        )
-                else:
-                    gross_child_demands[seed_item] = (
-                        gross_child_demands.get(seed_item, 0) + plots_needed
-                    )
-
     processed: set[str] = set()
     while True:
         candidates = [
@@ -830,7 +829,7 @@ def compute_topological_net_gaps(
             continue
 
         if node is not None and node.category == "crop":
-            if not (farm_planting_active and farm_mode == "demand"):
+            if not farm_planting_active:
                 continue
 
         top_shortage = top_level_unmet.get(item, 0)
@@ -927,6 +926,13 @@ def compute_topological_net_gaps(
                 source_rank_lookup,
             )
 
+    idle_farm_crop_gaps = _compute_idle_farm_crop_gaps(
+        projection,
+        recipe_map,
+        remaining_inv,
+        remaining_in_prod,
+    )
+
     return TopologicalGapPlan(
         evaluated_sources=tuple(evaluated_sources),
         skipped_sources=skipped_sources,
@@ -936,6 +942,7 @@ def compute_topological_net_gaps(
         factory_net_gaps=factory_net_gaps,
         factory_gaps_by_building=factory_gaps_by_building,
         farm_crop_gaps=farm_crop_gaps,
+        idle_farm_crop_gaps=idle_farm_crop_gaps,
         gatherable_net_gaps=gatherable_net_gaps,
         restricted_raw_needs=restricted_raw_needs,
         resident_consumed_inventory=resident_consumed_inventory,

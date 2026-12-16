@@ -70,7 +70,7 @@ items:
     building: 选种厂
     slot: 3
     unlockLevel: 4
-    durationSeconds: 1800
+    durationSeconds: 2400
     stockCap: 50
     ingredients:
       绿洲原种: 2700

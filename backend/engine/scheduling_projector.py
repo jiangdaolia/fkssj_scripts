@@ -574,10 +574,8 @@ def project_scheduling_config(
 
     use_seed_factory_on_shortage = (
         farm_planting
-        and plant_mode in ("demand", "custom")
         and bool(farm_cfg.get("seedFactory", True))
     )
-    farm_automatic_active = farm_planting and plant_mode == "automatic"
 
     raw_crop_settings = farm_cfg.get("cropSettings", [])
     parsed_crops: list[CropWatermarkTarget] = []
@@ -628,9 +626,9 @@ def project_scheduling_config(
         seed_mode: Literal["dual_track_protected", "regular_restock"] = "dual_track_protected"
         seed_regular_restock = False
         seed_regular_keep = 0
-        suppressed_by_auto = seed_restock_flag and farm_automatic_active
+        suppressed_by_auto = False
         per_seed_restock_enabled = (
-            factory_produce and seed_restock_flag and not farm_automatic_active
+            factory_produce and seed_restock_flag
         )
     else:
         seed_mode = "regular_restock"

@@ -349,7 +349,7 @@ def test_farm_three_plant_modes_and_crop_settings_mapping() -> None:
         ("土豆", 120, "土豆种子"),
     ]
 
-    # Mode 3: automatic（自动种植：保留原生自动种植，绝不借用选种厂，并抑制 seedRestock）
+    # Mode 3: automatic（自动种植：保留原生自动种植，且不再压制选种厂逐种备货与缺种借用）
     cfg_auto = _base_config()
     cfg_auto["island"]["factory"]["enabled"] = True
     cfg_auto["island"]["factory"]["produce"] = True
@@ -362,10 +362,10 @@ def test_farm_three_plant_modes_and_crop_settings_mapping() -> None:
     assert proj_auto.farm.plant_mode == "automatic"
     assert proj_auto.farm.active_strategy == "automatic_native_or_sequential"
     assert proj_auto.farm.disable_native_auto_plant is False
-    assert proj_auto.farm.use_seed_factory_on_shortage is False
-    assert proj_auto.factory.seed_factory.farm_on_demand_seed_enabled is False
-    assert proj_auto.factory.seed_factory.per_seed_restock_enabled is False
-    assert proj_auto.factory.seed_factory.suppressed_by_farm_automatic is True
+    assert proj_auto.farm.use_seed_factory_on_shortage is True
+    assert proj_auto.factory.seed_factory.farm_on_demand_seed_enabled is True
+    assert proj_auto.factory.seed_factory.per_seed_restock_enabled is True
+    assert proj_auto.factory.seed_factory.suppressed_by_farm_automatic is False
 
 
 def test_guild_recruitment_daily_limit_circuit_breaker_and_aid_no_factory_decomposition() -> None:
@@ -543,7 +543,7 @@ def test_demand_produce_and_farm_mode_gate_topological_gaps_while_preserving_hig
     assert plan_no_demand_prod.farm_crop_gaps == {}
     assert plan_no_demand_prod.gatherable_net_gaps == {}
 
-    # 3. 保持 factory.demandProduce=False，开启农田自动种植 (automatic) -> 仍由游戏原生自动种植托管，不输出拓扑农田缺口
+    # 3. 保持 factory.demandProduce=False，开启农田自动种植 (automatic) -> 外部订单农作物缺口仍进入刚性 farm_crop_gaps，空闲满仓进入 idle_farm_crop_gaps
     cfg_farm_auto = copy.deepcopy(cfg)
     cfg_farm_auto["island"]["farm"]["enabled"] = True
     cfg_farm_auto["island"]["farm"]["plantingEnabled"] = True
@@ -553,7 +553,10 @@ def test_demand_produce_and_farm_mode_gate_topological_gaps_while_preserving_hig
         demands_by_source={"trade": {"小麦": 12}},
         inventory={"小麦": 2},
     )
-    assert plan_farm_auto.farm_crop_gaps == {}
+    assert plan_farm_auto.farm_crop_gaps["小麦"].net_gap == 10
+    assert plan_farm_auto.farm_crop_gaps["小麦"].plots_needed == 2
+    # 空闲满仓在外部请求结算后按剩余自由库存计算（小麦 2 已被贸易扣净）
+    assert plan_farm_auto.idle_farm_crop_gaps["小麦"].net_gap == 250
 
     # 4. 开启农田按需种植 (demand) -> 直接订单农作物净缺口正常输出，但工厂按需关闭时仍不生成工厂缺口
     cfg_farm_demand = copy.deepcopy(cfg_farm_auto)
@@ -567,7 +570,7 @@ def test_demand_produce_and_farm_mode_gate_topological_gaps_while_preserving_hig
     assert plan_farm_demand.farm_crop_gaps["小麦"].net_gap == 10
     assert plan_farm_demand.farm_crop_gaps["小麦"].plots_needed == 2
 
-    # 5. 开启农田自定义水位种植 (custom) -> 按 cropSettings 目标水位计算农田净缺口
+    # 5. 开启农田自定义水位种植 (custom) -> 外部订单农作物进入刚性 farm_crop_gaps，custom 水位进入 idle_farm_crop_gaps
     cfg_farm_custom = copy.deepcopy(cfg_farm_auto)
     cfg_farm_custom["island"]["farm"]["plantMode"] = "custom"
     cfg_farm_custom["island"]["farm"]["cropSettings"] = [
@@ -580,9 +583,11 @@ def test_demand_produce_and_farm_mode_gate_topological_gaps_while_preserving_hig
         inventory={"玉米": 10},
         in_production={"玉米": 5},
     )
-    assert "小麦" not in plan_farm_custom.farm_crop_gaps
-    assert plan_farm_custom.farm_crop_gaps["玉米"].net_gap == 10
-    assert plan_farm_custom.farm_crop_gaps["玉米"].plots_needed == 2
+    assert plan_farm_custom.farm_crop_gaps["小麦"].net_gap == 12
+    assert plan_farm_custom.farm_crop_gaps["小麦"].plots_needed == 3
+    assert "玉米" not in plan_farm_custom.farm_crop_gaps
+    assert plan_farm_custom.idle_farm_crop_gaps["玉米"].net_gap == 10
+    assert plan_farm_custom.idle_farm_crop_gaps["玉米"].plots_needed == 2
 
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
