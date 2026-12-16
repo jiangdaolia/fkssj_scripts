@@ -300,28 +300,104 @@ async def test_stage6_idle_chest_facility_bubbles_5h_cooldown_free_trials_zero_d
 
     store, sink, acc_id, _, _ = _create_accounts_and_sink(tmp_path)
     tpl_store = VisionTemplateStore()
-    f_base = np.full((REF_WIN_H, REF_WIN_W, 3), (90, 100, 110), dtype=np.uint8)
+    f_hud = np.full((REF_WIN_H, REF_WIN_W, 3), (90, 100, 110), dtype=np.uint8)
     for name in tpl_store.clean_hud_anchor_names:
-        _paste_anchor(f_base, tpl_store, name)
-    _paste_anchor(f_base, tpl_store, "hangup_close_x")
+        _paste_anchor(f_hud, tpl_store, name)
+    f_hangup = np.full((REF_WIN_H, REF_WIN_W, 3), (62, 58, 76), dtype=np.uint8)
+    _paste_anchor(f_hangup, tpl_store, "hangup_close_x")
+    f_congrats = np.full((REF_WIN_H, REF_WIN_W, 3), (95, 80, 50), dtype=np.uint8)
+    f_trial_panel = np.full((REF_WIN_H, REF_WIN_W, 3), (52, 56, 78), dtype=np.uint8)
+    _paste_anchor(f_trial_panel, tpl_store, "red_back_btn")
+    f_evening_panel = np.full((REF_WIN_H, REF_WIN_W, 3), (52, 66, 82), dtype=np.uint8)
+    _paste_anchor(f_evening_panel, tpl_store, "red_back_btn")
 
     # 初始时刻：2025-12-13 20:30 Asia/Shanghai（21:00 之前！）
     t_2030_ms = _shanghai_ms(2025, 12, 13, 20, 30)
     bundle = build_offline_platform_ports(
-        frames=[("base", f_base)],
+        frames=[("base", f_hud)],
         template_store=tpl_store,
         jitter_scale=0.0,
         start_wall_ms=t_2030_ms,
         repeat_last=True,
     )
 
+    ui_s6: dict[str, Any] = {
+        "screen": "hud",
+        "idle_claimed": False,
+        "hero_sweeps": 0,
+        "act_claimed": False,
+        "daily_claimed": False,
+        "growth_claimed": False,
+    }
+    orig_cap_s6 = bundle.window.capture_frame
+    orig_clk_s6 = bundle.raw_input.click
+
+    def _cap_s6():
+        base = orig_cap_s6()
+        sc = ui_s6["screen"]
+        img_map = {
+            "hud": f_hud,
+            "hangup": f_hangup,
+            "congrats": f_congrats,
+            "trial_panel": f_trial_panel,
+            "evening_panel": f_evening_panel,
+        }
+        return type(base)(
+            frame_bgr=img_map[sc].copy(),
+            timestamp_s=base.timestamp_s,
+            frame_id=f"{base.frame_id}_{sc}",
+            geometry=base.geometry,
+            sidebar_expanded=False,
+        )
+
+    def _clk_s6(x: float, y: float, *, safe_radius_px=None, label: str = "") -> None:
+        orig_clk_s6(x, y, safe_radius_px=safe_radius_px, label=label)
+        if "idle_chest:open_modal" in label:
+            ui_s6["idle_claimed"] = False
+            ui_s6["screen"] = "hangup"
+        elif label == "stage6:idle_chest:claim_reward":
+            ui_s6["idle_claimed"] = True
+            ui_s6["screen"] = "congrats"
+        elif label == "stage6:idle_chest:dismiss_congrats":
+            ui_s6["screen"] = "hangup"
+        elif "idle_chest:close_modal" in label or "idle_chest:exit" in label:
+            ui_s6["screen"] = "hud"
+        elif label == "stage6:trials:open_trial_drawer":
+            ui_s6["screen"] = "trial_panel"
+        elif "stage6:trials:free_sweep_" in label:
+            ui_s6["hero_sweeps"] += 1
+            ui_s6["screen"] = "congrats"
+        elif "stage6:trials:dismiss_congrats_" in label:
+            ui_s6["screen"] = "trial_panel"
+        elif "stage6:trials:exit" in label:
+            ui_s6["screen"] = "hud"
+        elif label in ("stage6:tasks:open_clipboard", "stage6:tasks:daily_tab", "stage6:tasks:growth_tab"):
+            ui_s6["screen"] = "evening_panel"
+        elif "stage6:tasks:claim_chest_" in label:
+            ui_s6["act_claimed"] = True
+            ui_s6["screen"] = "congrats"
+        elif "stage6:tasks:chest_congrats_" in label:
+            ui_s6["screen"] = "evening_panel"
+        elif "stage6:tasks:claim_daily_" in label:
+            ui_s6["daily_claimed"] = True
+        elif "stage6:tasks:claim_growth_" in label:
+            ui_s6["growth_claimed"] = True
+        elif "stage6:tasks:exit" in label:
+            ui_s6["screen"] = "hud"
+
+    bundle.window.capture_frame = _cap_s6  # type: ignore[method-assign]
+    bundle.raw_input.click = _clk_s6  # type: ignore[method-assign]
+
     # 模拟三本试炼状态：heroExp 剩 1 次免费后变 💎 50 陷阱；forge 初始即 💎 50；petExp 初始即 📺 免费广告陷阱
-    trial_sweeps_seen = {"heroExp": 0}
     facility_bubble_clicks_baseline = {"count": 0}
 
     def _ocr_resolver(roi_bgr, frame_id, roi_name, roi_bbox):
         if roi_name == "idle_chest_modal":
-            return [OcrLine("挂机时间: 05:30:00", 0.99)]
+            if ui_s6["idle_claimed"]:
+                return [OcrLine("挂机时间: 00:00:00", 0.99)]
+            return [OcrLine("挂机时间: 05:30:00 领取奖励", 0.99)]
+        if roi_name in ("idle_chest_congrats", "trial_congrats_overlay") and ui_s6["screen"] == "congrats":
+            return [OcrLine("恭喜获得", 0.99)]
         if roi_name == "training_smelter_bubble":
             cur_claims = sum(
                 1 for c in bundle.raw_input.clicks if c.label == "stage6:facility_bubbles:claim"
@@ -329,9 +405,10 @@ async def test_stage6_idle_chest_facility_bubbles_5h_cooldown_free_trials_zero_d
             if cur_claims > facility_bubble_clicks_baseline["count"]:
                 return []
             return [OcrLine("可领取 英雄经验", 0.99)]
+        if roi_name == "trial_panel_title":
+            return [OcrLine("试炼副本", 0.99)]
         if roi_name == "trial_heroExp_sweep_btn":
-            if trial_sweeps_seen["heroExp"] == 0:
-                trial_sweeps_seen["heroExp"] += 1
+            if ui_s6["hero_sweeps"] == 0:
                 return [OcrLine("免费扫荡 剩余免费: 1", 0.99)]
             return [OcrLine("扫荡 💎 50 剩余次数: 2", 0.99)]
         if roi_name == "trial_forge_sweep_btn":
@@ -339,11 +416,12 @@ async def test_stage6_idle_chest_facility_bubbles_5h_cooldown_free_trials_zero_d
         if roi_name == "trial_petExp_sweep_btn":
             return [OcrLine("📺 免费 广告扫荡", 0.99)]
         if roi_name == "daily_task_list":
-            return [OcrLine("任务1 领取", 0.99), OcrLine("任务2 前往", 0.99)]
+            t1 = "任务1 已领取" if ui_s6["daily_claimed"] else "任务1 领取"
+            return [OcrLine(t1, 0.99), OcrLine("任务2 前往", 0.99)]
         if roi_name == "activity_chests":
-            return [OcrLine("日活跃 可领取", 0.99)]
+            return [OcrLine("日活跃 已领取" if ui_s6["act_claimed"] else "日活跃 可领取", 0.99)]
         if roi_name == "growth_task_list":
-            return [OcrLine("主线1 领取", 0.99)]
+            return [OcrLine("主线1 已领取" if ui_s6["growth_claimed"] else "主线1 领取", 0.99)]
         return []
 
     bundle.ocr._resolver = _ocr_resolver
@@ -437,7 +515,7 @@ async def test_stage6_idle_chest_facility_bubbles_5h_cooldown_free_trials_zero_d
 
     # Round 4 跨日重置 @ 2025-12-14 04:30（推进 6.5 小时，跨过 Asia/Shanghai 00:00 且超过 6h 冷却上限）
     bundle.clock.advance(6.5 * 3600.0)
-    trial_sweeps_seen["heroExp"] = 0
+    ui_s6["hero_sweeps"] = 0
     facility_bubble_clicks_baseline["count"] = sum(
         1 for c in bundle.raw_input.clicks if c.label == "stage6:facility_bubbles:claim"
     )
@@ -480,17 +558,46 @@ async def test_stage6_redeem_codes_covers_all_four_states_global_expire_breaker_
     id_by_code = {item["code"]: int(item["id"]) for item in batch["created"]}
 
     tpl_store = VisionTemplateStore()
+    f_hud = np.full((REF_WIN_H, REF_WIN_W, 3), (90, 100, 110), dtype=np.uint8)
+    for name in tpl_store.clean_hud_anchor_names:
+        _paste_anchor(f_hud, tpl_store, name)
     f_modal = np.full((REF_WIN_H, REF_WIN_W, 3), (75, 80, 90), dtype=np.uint8)
     _paste_anchor(f_modal, tpl_store, "red_back_btn")
 
     t0_ms = _shanghai_ms(2025, 12, 13, 15, 0)
     bundle = build_offline_platform_ports(
-        frames=[("modal", f_modal)],
+        frames=[("hud", f_hud)],
         template_store=tpl_store,
         jitter_scale=0.0,
         start_wall_ms=t0_ms,
         repeat_last=True,
     )
+
+    redeem_open = {"open": False}
+    orig_cap_rd = bundle.window.capture_frame
+    orig_clk_rd = bundle.raw_input.click
+
+    def _cap_rd():
+        base = orig_cap_rd()
+        if redeem_open["open"]:
+            return type(base)(
+                frame_bgr=f_modal.copy(),
+                timestamp_s=base.timestamp_s,
+                frame_id="modal",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+        return base
+
+    def _clk_rd(x: float, y: float, *, safe_radius_px=None, label: str = "") -> None:
+        orig_clk_rd(x, y, safe_radius_px=safe_radius_px, label=label)
+        if label == "stage6:redeem:open_modal":
+            redeem_open["open"] = True
+        elif "stage6:redeem:exit" in label:
+            redeem_open["open"] = False
+
+    bundle.window.capture_frame = _cap_rd  # type: ignore[method-assign]
+    bundle.raw_input.click = _clk_rd  # type: ignore[method-assign]
 
     typed_history: list[str] = []
     orig_type = bundle.raw_input.type_text

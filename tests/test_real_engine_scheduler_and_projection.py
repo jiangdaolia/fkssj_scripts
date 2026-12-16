@@ -623,11 +623,21 @@ def _build_offline_full_cycle_harness(
     _paste_anchor(f_factory, tpl_store, "red_back_btn")
     f_hangup = np.full((REF_WIN_H, REF_WIN_W, 3), (52, 48, 56), dtype=np.uint8)
     _paste_anchor(f_hangup, tpl_store, "hangup_close_x")
+    f_congrats = np.full((REF_WIN_H, REF_WIN_W, 3), (95, 80, 50), dtype=np.uint8)
+    f_trial_panel = np.full((REF_WIN_H, REF_WIN_W, 3), (52, 56, 78), dtype=np.uint8)
+    _paste_anchor(f_trial_panel, tpl_store, "red_back_btn")
+    f_trade_crate = np.full((REF_WIN_H, REF_WIN_W, 3), (70, 62, 54), dtype=np.uint8)
+    _paste_anchor(f_trade_crate, tpl_store, "trade_close_x")
 
     state: dict[str, Any] = {
         "in_trade": False,
+        "in_trade_crate": False,
         "in_factory": False,
         "in_hangup": False,
+        "idle_claimed": False,
+        "in_congrats": False,
+        "in_trial": False,
+        "hero_sweeps": 0,
         "busy_mode": busy_mode,
         "degrade_factory": degrade_factory,
         "stage4_fac_step": 0,
@@ -644,6 +654,14 @@ def _build_offline_full_cycle_harness(
 
     def _dynamic_capture():
         base = orig_capture()
+        if state["in_trade_crate"]:
+            return type(base)(
+                frame_bgr=f_trade_crate,
+                timestamp_s=base.timestamp_s,
+                frame_id="trade_crate_card",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
         if state["in_trade"]:
             return type(base)(
                 frame_bgr=f_trade,
@@ -660,11 +678,27 @@ def _build_offline_full_cycle_harness(
                 geometry=base.geometry,
                 sidebar_expanded=False,
             )
+        if state["in_congrats"]:
+            return type(base)(
+                frame_bgr=f_congrats,
+                timestamp_s=base.timestamp_s,
+                frame_id="congrats_overlay",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
         if state["in_hangup"]:
             return type(base)(
                 frame_bgr=f_hangup,
                 timestamp_s=base.timestamp_s,
                 frame_id="hangup_modal",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+        if state["in_trial"]:
+            return type(base)(
+                frame_bgr=f_trial_panel,
+                timestamp_s=base.timestamp_s,
+                frame_id="trial_panel",
                 geometry=base.geometry,
                 sidebar_expanded=False,
             )
@@ -677,18 +711,48 @@ def _build_offline_full_cycle_harness(
         orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
         if "trade:open_port" in label:
             state["in_trade"] = True
+            state["in_trade_crate"] = False
+        elif "trade:open_crate" in label:
+            state["in_trade_crate"] = True
+        elif "trade:dismiss_crate" in label or "trade:withdraw_dismiss" in label or "trade:load_crate" in label:
+            state["in_trade_crate"] = False
         elif "trade:close_port" in label:
             state["in_trade"] = False
+            state["in_trade_crate"] = False
         elif "open_start_factory" in label:
             state["in_factory"] = True
         elif "close_factory_panel" in label:
             state["in_factory"] = False
         elif "idle_chest:open_modal" in label:
             state["in_hangup"] = True
-        elif "idle_chest:close_modal" in label:
+            state["idle_claimed"] = False
+        elif label == "stage6:idle_chest:claim_reward":
+            state["idle_claimed"] = True
+            state["in_congrats"] = True
+        elif label == "stage6:idle_chest:dismiss_congrats":
+            state["in_congrats"] = False
+        elif "idle_chest:close_modal" in label or "idle_chest:exit" in label:
             state["in_hangup"] = False
+            state["in_congrats"] = False
+        elif label == "stage6:trials:open_trial_drawer":
+            state["in_trial"] = True
+        elif "stage6:trials:free_sweep_" in label:
+            state["hero_sweeps"] += 1
+            state["in_congrats"] = True
+        elif "stage6:trials:dismiss_congrats_" in label:
+            state["in_congrats"] = False
+        elif "stage6:trials:exit" in label:
+            state["in_trial"] = False
+            state["in_congrats"] = False
         elif "factory_prev_arrow" in label or "factory_next_arrow" in label:
             state["stage4_fac_step"] += 1
+        elif any(k in label for k in ("hud_gate", "clean_hud", "red_back", "withdraw")):
+            state["in_trade"] = False
+            state["in_trade_crate"] = False
+            state["in_factory"] = False
+            state["in_hangup"] = False
+            state["in_congrats"] = False
+            state["in_trial"] = False
 
     bundle.raw_input.click = _track_click  # type: ignore[method-assign]
 
@@ -760,12 +824,17 @@ def _build_offline_full_cycle_harness(
         if roi_name == "gather_salvage_status":
             return [OcrLine("碎布 +250", 0.99)]
         if roi_name == "idle_chest_modal":
-            return [OcrLine("挂机时间: 05:10:00", 0.99)]
+            if state["idle_claimed"]:
+                return [OcrLine("挂机时间: 00:00:00", 0.99)]
+            return [OcrLine("挂机时间: 05:10:00 领取奖励", 0.99)]
+        if roi_name in ("idle_chest_congrats", "trial_congrats_overlay") and state["in_congrats"]:
+            return [OcrLine("恭喜获得", 0.99)]
         if roi_name == "training_smelter_bubble":
             return [OcrLine("可领取 英雄经验", 0.99)]
+        if roi_name == "trial_panel_title":
+            return [OcrLine("试炼副本", 0.99)]
         if roi_name == "trial_heroExp_sweep_btn":
-            state["trial_hero_calls"] += 1
-            if state["trial_hero_calls"] == 1:
+            if state["hero_sweeps"] == 0:
                 return [OcrLine("免费扫荡", 0.99)]
             return [OcrLine("扫荡 💎 50", 0.99)]
         if roi_name in ("trial_forge_sweep_btn", "trial_petExp_sweep_btn"):

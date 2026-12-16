@@ -12,6 +12,8 @@ import pytest
 
 from backend.engine.core import (
     CycleContext,
+    FactScope,
+    FactStore,
     ModuleRegistry,
     SharedResourceLedger,
     TaskScheduler,
@@ -166,8 +168,17 @@ async def test_stage2_topological_net_gap_deducts_in_progress_and_farm_ledger_an
     f_card = np.full((REF_WIN_H, REF_WIN_W, 3), (70, 62, 54), dtype=np.uint8)
     _paste_anchor(f_card, tpl_store, "trade_close_x")
 
+    f_hud = _make_clean_hud_frame(tpl_store)
     bundle = build_offline_platform_ports(
-        frames=[("port", f_port), ("card_0", f_card), ("card_1", f_card)],
+        frames=[
+            ("hud_in", f_hud),
+            ("port", f_port),
+            ("card_0", f_card),
+            ("card_1", f_card),
+            ("port_wd0", f_port),
+            ("hud_wd", f_hud),
+            ("hud_exit", f_hud),
+        ],
         template_store=tpl_store,
         jitter_scale=0.0,
     )
@@ -253,6 +264,19 @@ async def test_stage2_topological_net_gap_deducts_in_progress_and_farm_ledger_an
         registered_module_ids=frozenset(registry.module_ids),
     )
     ctx.ledger = ledger
+    fact_store = FactStore.with_builtin_providers(
+        day_key=ctx.day_key,
+        epoch=safety.epoch,
+        clock_fn=bundle.clock.now_ms,
+    )
+    fact_store.set_fact(
+        "island.factory:snapshot",
+        {"stock": {"海藻酒": 1, "衣服": 0}},
+        scope=FactScope.WAVE,
+        producer_task_id="island.factory:collect",
+        observed_at_ms=bundle.clock.now_ms(),
+    )
+    ctx.fact_store = fact_store
     await ctx.hydrate_persisted_state()
     ctx.calibration = cal
     ctx.predicted_instant_items = set(predicted_instant)
@@ -334,16 +358,25 @@ async def test_stage2_resident_filters_and_trade_daily_load_limit(tmp_path: Path
     f_res_blocked = _make_resident_panel_frame(tpl_store, [("衣服", False)], green_submit_btn=True)
     f_res_thresh = _make_resident_panel_frame(tpl_store, [("海藻酒", False)], green_submit_btn=True)
 
+    f_hud = _make_clean_hud_frame(tpl_store)
     bundle = build_offline_platform_ports(
         frames=[
+            ("trade_hud_in", f_hud),
             ("port", f_port),
             ("card_0", f_card),
             ("after_load_0", f_port),
             ("card_1", f_card),
+            ("port_wd0", f_port),
+            ("trade_hud_wd", f_hud),
+            ("trade_hud_exit", f_hud),
+            ("res_hud_in", f_hud),
             ("res_0", f_res_blocked),
             ("res_1", f_res_thresh),
             ("res_2", f_res_blocked),
             ("res_3", f_res_blocked),
+            ("res_wd0", f_res_blocked),
+            ("res_hud_wd", f_hud),
+            ("res_hud_exit", f_hud),
         ],
         template_store=tpl_store,
         jitter_scale=0.0,
@@ -412,6 +445,19 @@ async def test_stage2_resident_filters_and_trade_daily_load_limit(tmp_path: Path
         registered_module_ids=frozenset(registry.module_ids),
     )
     ctx.ledger = ledger
+    fact_store_flt = FactStore.with_builtin_providers(
+        day_key=ctx.day_key,
+        epoch=safety.epoch,
+        clock_fn=bundle.clock.now_ms,
+    )
+    fact_store_flt.set_fact(
+        "island.factory:snapshot",
+        {"stock": {"酒精": 5, "小麦种子": 6, "衣服": 5, "海藻酒": 5}},
+        scope=FactScope.WAVE,
+        producer_task_id="island.factory:collect",
+        observed_at_ms=bundle.clock.now_ms(),
+    )
+    ctx.fact_store = fact_store_flt
     await ctx.hydrate_persisted_state()
     ctx.stock = {"酒精": 5, "小麦种子": 6, "衣服": 5, "海藻酒": 5}
     ledger.set_inventory_snapshot(stock=ctx.stock)
@@ -458,9 +504,15 @@ async def test_stages_0_to_2_guarded_cycle_restarts_from_clean_hud_after_human_y
     day_ms = int(datetime(2025, 12, 13, 14, 0, 0, tzinfo=SHANGHAI_TZ).timestamp() * 1000)
     bundle = build_offline_platform_ports(
         frames=[
-            # Round 1: safety HUD -> basic:calibration (entry -> cmd -> coll -> withdraw -> exit)
-            # -> building:collector (entry -> capture -> exit) -> factory:collect (entry -> interrupted by human!)
+            # Round 1: safety HUD -> factory:collect (强前置 island.factory:snapshot 提权优先)
+            # -> basic:calibration (落盘 900s 校准台账) -> building:collector -> cargo:berth_1 (被人工输入打断!)
             ("r1_hud", clean_hud),
+            ("r1_fac_entry", clean_hud),
+            ("r1_fac_0", fac_panel),
+            ("r1_fac_close", fac_panel),
+            ("r1_fac_after", fac_panel),
+            ("r1_fac_withdraw", fac_panel),
+            ("r1_fac_exit", clean_hud),
             ("r1_basic_entry", clean_hud),
             ("r1_cmd", cmd_panel),
             ("r1_coll", coll_panel),
@@ -469,21 +521,25 @@ async def test_stages_0_to_2_guarded_cycle_restarts_from_clean_hud_after_human_y
             ("r1_collector_entry", clean_hud),
             ("r1_collector", clean_hud),
             ("r1_collector_exit", clean_hud),
-            ("r1_fac_entry", clean_hud),
-            ("r1_fac_interrupted", fac_panel),
-            # Round 2 (退让空闲恢复): safety HUD (命中校准台账缓存!) -> collector (entry -> capture -> exit)
-            # -> 1 座工厂建账 (entry -> fac_0 -> fac_close -> pre-withdraw -> withdraw -> exit) -> 贸易港口
+            ("r1_trade_entry", clean_hud),
+            ("r1_trade_interrupted", trade_port),
+            # Round 2 (退让空闲恢复): safety HUD (命中校准台账缓存!)
+            # -> factory:collect -> collector -> 贸易港口 (entry -> port -> withdraw -> exit)
             ("r2_hud", clean_hud),
-            ("r2_collector_entry", clean_hud),
-            ("r2_collector", clean_hud),
-            ("r2_collector_exit", clean_hud),
             ("r2_fac_entry", clean_hud),
             ("r2_fac_0", fac_panel),
             ("r2_fac_close", fac_panel),
             ("r2_fac_after", fac_panel),
             ("r2_fac_withdraw", fac_panel),
             ("r2_fac_exit", clean_hud),
+            ("r2_collector_entry", clean_hud),
+            ("r2_collector", clean_hud),
+            ("r2_collector_exit", clean_hud),
+            ("r2_trade_entry", clean_hud),
             ("r2_trade", trade_port),
+            ("r2_trade_wd0", trade_port),
+            ("r2_trade_hud_wd", clean_hud),
+            ("r2_trade_exit", clean_hud),
         ],
         template_store=tpl_store,
         jitter_scale=0.0,
@@ -491,6 +547,11 @@ async def test_stages_0_to_2_guarded_cycle_restarts_from_clean_hud_after_human_y
     )
 
     bundle.ocr.register("r1_hud", "top_bar", [OcrLine("23级", 0.99)])
+    bundle.ocr.register("r1_fac_0", "factory_title", [OcrLine("金属厂 1级", 0.99)])
+    bundle.ocr.register(
+        "r1_fac_0", "factory_detail", [OcrLine("粗铁", 0.99), OcrLine("库存: 12/50", 0.99)]
+    )
+    bundle.ocr.register("r1_fac_close", "factory_title", [OcrLine("金属厂 1级", 0.99)])
     bundle.ocr.register("r1_cmd", "command_center_appoint", [OcrLine("生产时间减少 10分钟", 0.99)])
     bundle.ocr.register("r1_coll", "collection_bonus_info", [OcrLine("全工厂生产时间减少 5分钟", 0.99)])
     bundle.ocr.register("r2_hud", "top_bar", [OcrLine("23级", 0.99)])
@@ -503,13 +564,13 @@ async def test_stages_0_to_2_guarded_cycle_restarts_from_clean_hud_after_human_y
     bundle.ocr.register("r2_trade", "trade_berth_2_btn", [OcrLine("返回时间: 00:30:00", 0.99)])
     bundle.ocr.register("r2_trade", "trade_berth_3_btn", [OcrLine("返回时间: 00:30:00", 0.99)])
 
-    # 在第 1 轮阶段 1 点击进入起始工厂（捕获 r1_fac_interrupted）后注入一次人工键鼠活动
+    # 在第 1 轮阶段 2 点击进入贸易港口（捕获 r1_trade_interrupted）后注入一次人工键鼠活动
     orig_capture = bundle.window.capture_frame
     injected = {"done": False}
 
     def _capture_with_yield():
         frame = orig_capture()
-        if frame.frame_id == "r1_fac_interrupted" and not injected["done"]:
+        if frame.frame_id == "r1_trade_interrupted" and not injected["done"]:
             injected["done"] = True
             bundle.activity_monitor.trigger_human_input("user_moved_mouse")
         return frame

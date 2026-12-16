@@ -467,7 +467,14 @@ async def test_slice2_welfare_21h_zero_claim_silent_no_facility_fallback_and_sub
     await sink.activate_epoch(acc_id, epoch)
 
     tpl_store = VisionTemplateStore()
-    f_hud = _make_clean_hud_frame(tpl_store, extra_anchors=("hangup_close_x",))
+    f_hud = _make_clean_hud_frame(tpl_store)
+    f_idle_modal = np.full((REF_WIN_H, REF_WIN_W, 3), (62, 58, 76), dtype=np.uint8)
+    _paste_anchor(f_idle_modal, tpl_store, "hangup_close_x")
+    f_idle_congrats = np.full((REF_WIN_H, REF_WIN_W, 3), (95, 80, 50), dtype=np.uint8)
+    f_evening_panel = np.full((REF_WIN_H, REF_WIN_W, 3), (52, 66, 82), dtype=np.uint8)
+    _paste_anchor(f_evening_panel, tpl_store, "red_back_btn")
+    f_redeem_modal = np.full((REF_WIN_H, REF_WIN_W, 3), (68, 54, 72), dtype=np.uint8)
+    _paste_anchor(f_redeem_modal, tpl_store, "red_back_btn")
 
     # 20:30（位于旧 20:00 之后、新 21:00 之前）-> evening_tasks 必须处于 waiting_schedule(21:00)
     t_2030_ms = _shanghai_ms(2025, 12, 13, 20, 30)
@@ -479,12 +486,60 @@ async def test_slice2_welfare_21h_zero_claim_silent_no_facility_fallback_and_sub
         start_wall_ms=t_2030_ms,
         repeat_last=True,
     )
+    ui_w: dict[str, Any] = {"screen": "hud", "idle_claimed": False}
+    orig_cap_w = bundle.window.capture_frame
+    orig_clk_w = bundle.raw_input.click
+
+    def _cap_w():
+        base = orig_cap_w()
+        sc = ui_w["screen"]
+        img_map = {
+            "hud": f_hud,
+            "idle_modal": f_idle_modal,
+            "idle_congrats": f_idle_congrats,
+            "evening_panel": f_evening_panel,
+            "redeem_modal": f_redeem_modal,
+        }
+        return type(base)(
+            frame_bgr=img_map[sc],
+            timestamp_s=base.timestamp_s,
+            frame_id=sc,
+            geometry=base.geometry,
+            sidebar_expanded=False,
+        )
+
+    def _clk_w(x: float, y: float, *, safe_radius_px=None, label: str = "") -> None:
+        orig_clk_w(x, y, safe_radius_px=safe_radius_px, label=label)
+        if label == "stage6:idle_chest:open_modal":
+            ui_w["screen"] = "idle_modal"
+        elif label == "stage6:idle_chest:claim_reward":
+            ui_w["idle_claimed"] = True
+            ui_w["screen"] = "idle_congrats"
+        elif label == "stage6:idle_chest:dismiss_congrats":
+            ui_w["screen"] = "idle_modal"
+        elif "stage6:idle_chest:close_modal" in label or "stage6:idle_chest:exit" in label:
+            ui_w["screen"] = "hud"
+        elif label in ("stage6:tasks:open_clipboard", "stage6:tasks:daily_tab"):
+            ui_w["screen"] = "evening_panel"
+        elif "stage6:tasks:exit" in label:
+            ui_w["screen"] = "hud"
+        elif label == "stage6:redeem:open_modal":
+            ui_w["screen"] = "redeem_modal"
+        elif "stage6:redeem:exit" in label:
+            ui_w["screen"] = "hud"
+
+    bundle.window.capture_frame = _cap_w  # type: ignore[method-assign]
+    bundle.raw_input.click = _clk_w  # type: ignore[method-assign]
 
     fail_redeem = {"enabled": False}
 
     def _ocr_resolver(roi_bgr, frame_id, roi_name, roi_bbox):
         if roi_name == "idle_chest_modal":
-            return [OcrLine("挂机时间: 05:10:00", 0.99)]
+            if ui_w["idle_claimed"]:
+                return [OcrLine("挂机时间: 00:00:00", 0.99)]
+            return [OcrLine("挂机时间: 05:10:00 领取奖励", 0.99)]
+        if roi_name == "idle_chest_congrats" and ui_w["screen"] == "idle_congrats":
+            return [OcrLine("恭喜获得", 0.99)]
         # 模拟玩家已手动领完所有晚间任务（0 项可领）
         if roi_name in ("activity_chests", "daily_task_list", "growth_task_list"):
             return [OcrLine("已领取", 0.99)]
@@ -555,6 +610,7 @@ async def test_slice2_welfare_21h_zero_claim_silent_no_facility_fallback_and_sub
 
     # 控制台新增兑换码 -> 重激活 welfare.daily:redeem_codes；若此时 redeem_codes 异常仅降级自身
     store.batch_register_redeem_codes(["VIP2100TEST"], note="测试新码")
+    await ctx.hydrate_persisted_state()
     fail_redeem["enabled"] = True
     await scheduler.refresh_eligibility(
         ctx, reactivate_cycle_ids=["welfare.daily:redeem_codes"]
@@ -601,6 +657,9 @@ async def test_slice2_battle_trial_midpoint_preemption_and_floater_non_preemptib
     for anchor_name in tpl_store.clean_hud_anchor_names:
         _paste_anchor(f_sea, tpl_store, anchor_name)
     f_empty_sea = _make_clean_hud_frame(tpl_store)
+    f_trial_panel = np.full((REF_WIN_H, REF_WIN_W, 3), (52, 56, 78), dtype=np.uint8)
+    _paste_anchor(f_trial_panel, tpl_store, "red_back_btn")
+    f_trial_congrats = np.full((REF_WIN_H, REF_WIN_W, 3), (96, 82, 52), dtype=np.uint8)
     t0_ms = _shanghai_ms(2025, 12, 13, 14, 0)
     # P0 事件定在 t0 + 0.1s，在 trial 第一次扫荡关闭恭喜后触发软抢占
     p0_wake_ms = t0_ms + 100
@@ -612,8 +671,31 @@ async def test_slice2_battle_trial_midpoint_preemption_and_floater_non_preemptib
         repeat_last=True,
     )
     floater_collected = {"done": False}
+    trial_ui: dict[str, Any] = {"screen": "sea", "hero_sweeps": 0}
+    orig_cap_s2 = bundle.window.capture_frame
     orig_stream_s2 = bundle.window.next_stream_frame
     orig_clk_s2 = bundle.raw_input.click
+
+    def _cap_s2():
+        base = orig_cap_s2()
+        sc = trial_ui["screen"]
+        if sc == "trial_panel":
+            return type(base)(
+                frame_bgr=f_trial_panel,
+                timestamp_s=base.timestamp_s,
+                frame_id=f"trial_panel_{trial_ui['hero_sweeps']}",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+        if sc == "trial_congrats":
+            return type(base)(
+                frame_bgr=f_trial_congrats,
+                timestamp_s=base.timestamp_s,
+                frame_id=f"trial_congrats_{trial_ui['hero_sweeps']}",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+        return base
 
     def _stream_s2(timeout_s: float = 1.0):
         base = orig_stream_s2(timeout_s=timeout_s)
@@ -631,17 +713,29 @@ async def test_slice2_battle_trial_midpoint_preemption_and_floater_non_preemptib
         orig_clk_s2(x, y, safe_radius_px=safe_radius_px, label=label)
         if label == "stage6:floater_collect":
             floater_collected["done"] = True
+        elif label == "stage6:trials:open_trial_drawer":
+            trial_ui["screen"] = "trial_panel"
+        elif "stage6:trials:free_sweep_" in label:
+            trial_ui["hero_sweeps"] += 1
+            trial_ui["screen"] = "trial_congrats"
+        elif "stage6:trials:dismiss_congrats_" in label:
+            trial_ui["screen"] = "trial_panel"
+        elif "stage6:trials:exit" in label:
+            trial_ui["screen"] = "sea"
 
+    bundle.window.capture_frame = _cap_s2  # type: ignore[method-assign]
     bundle.window.next_stream_frame = _stream_s2  # type: ignore[method-assign]
     bundle.raw_input.click = _clk_s2  # type: ignore[method-assign]
 
-    sweeps_seen = {"heroExp": 0}
-
     def _ocr_resolver(roi_bgr, frame_id, roi_name, roi_bbox):
+        if roi_name == "trial_panel_title":
+            return [OcrLine("试炼副本", 0.99)]
+        if roi_name == "trial_congrats_overlay" and trial_ui["screen"] == "trial_congrats":
+            return [OcrLine("恭喜获得", 0.99)]
         if roi_name == "trial_heroExp_sweep_btn":
-            if sweeps_seen["heroExp"] < 2:
-                sweeps_seen["heroExp"] += 1
-                return [OcrLine("免费扫荡 剩余免费: 2", 0.99)]
+            rem = 2 - trial_ui["hero_sweeps"]
+            if rem > 0:
+                return [OcrLine(f"免费扫荡 剩余免费: {rem}", 0.99)]
             return [OcrLine("扫荡 💎 50", 0.99)]
         if roi_name == "trial_forge_sweep_btn":
             return [OcrLine("扫荡 💎 50", 0.99)]

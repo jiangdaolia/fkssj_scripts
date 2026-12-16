@@ -229,6 +229,12 @@ async def test_e2e_scenario1_bootstrap_trade_3berth_merge_wakeup_cards_and_zero_
     f_factory = _make_panel_frame(tpl_store, (72, 66, 60))
     f_hangup = np.full((REF_WIN_H, REF_WIN_W, 3), (52, 48, 56), dtype=np.uint8)
     _paste_anchor(f_hangup, tpl_store, "hangup_close_x")
+    f_congrats = np.full((REF_WIN_H, REF_WIN_W, 3), (95, 80, 50), dtype=np.uint8)
+    f_trial_panel = _make_panel_frame(tpl_store, (52, 56, 78))
+    f_evening_panel = _make_panel_frame(tpl_store, (52, 66, 82))
+    f_redeem_modal = _make_panel_frame(tpl_store, (68, 54, 72))
+    f_trade_crate = np.full((REF_WIN_H, REF_WIN_W, 3), (70, 62, 54), dtype=np.uint8)
+    _paste_anchor(f_trade_crate, tpl_store, "trade_close_x")
     f_modal = np.full((REF_WIN_H, REF_WIN_W, 3), (48, 52, 60), dtype=np.uint8)
     f_salvage_a = _make_gear_panel(tpl_store, 50)
     f_salvage_b = _make_gear_panel(tpl_store, 210)
@@ -248,11 +254,22 @@ async def test_e2e_scenario1_bootstrap_trade_3berth_merge_wakeup_cards_and_zero_
     state = {
         "in_basic_panel": False,
         "in_trade": False,
+        "in_trade_crate": False,
         "trade_visits": 0,
+        "trade_b2_claimed": False,
         "trade_loaded_w2": False,
         "in_factory": False,
         "factory_produced": False,
         "in_hangup": False,
+        "idle_claimed": False,
+        "in_congrats": False,
+        "in_trial": False,
+        "hero_sweeps": 0,
+        "in_evening": False,
+        "act_claimed": False,
+        "daily_claimed": False,
+        "growth_claimed": False,
+        "in_redeem": False,
         "gather_phase": "hud",
         "salvage_tick": 0,
         "salvage_done": False,
@@ -293,6 +310,14 @@ async def test_e2e_scenario1_bootstrap_trade_3berth_merge_wakeup_cards_and_zero_
                 geometry=base.geometry,
                 sidebar_expanded=False,
             )
+        if state["in_trade_crate"]:
+            return type(base)(
+                frame_bgr=f_trade_crate,
+                timestamp_s=base.timestamp_s,
+                frame_id="trade_crate_card",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
         if state["in_trade"]:
             if state["trade_loaded_w2"]:
                 img = f_port_w2_loaded
@@ -318,11 +343,43 @@ async def test_e2e_scenario1_bootstrap_trade_3berth_merge_wakeup_cards_and_zero_
                 geometry=base.geometry,
                 sidebar_expanded=False,
             )
+        if state["in_congrats"]:
+            return type(base)(
+                frame_bgr=f_congrats,
+                timestamp_s=base.timestamp_s,
+                frame_id="congrats_overlay",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
         if state["in_hangup"]:
             return type(base)(
                 frame_bgr=f_hangup,
                 timestamp_s=base.timestamp_s,
                 frame_id="hangup_modal",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+        if state["in_trial"]:
+            return type(base)(
+                frame_bgr=f_trial_panel,
+                timestamp_s=base.timestamp_s,
+                frame_id="trial_panel",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+        if state["in_evening"]:
+            return type(base)(
+                frame_bgr=f_evening_panel,
+                timestamp_s=base.timestamp_s,
+                frame_id="evening_panel",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+        if state["in_redeem"]:
+            return type(base)(
+                frame_bgr=f_redeem_modal,
+                timestamp_s=base.timestamp_s,
+                frame_id="redeem_modal",
                 geometry=base.geometry,
                 sidebar_expanded=False,
             )
@@ -382,11 +439,20 @@ async def test_e2e_scenario1_bootstrap_trade_3berth_merge_wakeup_cards_and_zero_
             state["floater_collected"] = True
         elif "trade:open_port" in label:
             state["in_trade"] = True
+            state["in_trade_crate"] = False
             state["trade_visits"] += 1
+        elif "trade:open_crate" in label:
+            state["in_trade_crate"] = True
+        elif "trade:dismiss_crate" in label or "trade:withdraw_dismiss" in label:
+            state["in_trade_crate"] = False
+        elif "trade:claim_berth_2" in label:
+            state["trade_b2_claimed"] = True
         elif "trade:close_port" in label:
             state["in_trade"] = False
+            state["in_trade_crate"] = False
         elif "trade:load_crate" in label:
             state["trade_loaded_w2"] = True
+            state["in_trade_crate"] = False
         elif "open_start_factory" in label:
             state["in_factory"] = True
         elif "close_factory_panel" in label:
@@ -395,8 +461,43 @@ async def test_e2e_scenario1_bootstrap_trade_3berth_merge_wakeup_cards_and_zero_
             state["factory_produced"] = True
         elif "idle_chest:open_modal" in label:
             state["in_hangup"] = True
-        elif "idle_chest:close_modal" in label:
+            state["idle_claimed"] = False
+        elif label == "stage6:idle_chest:claim_reward":
+            state["idle_claimed"] = True
+            state["in_congrats"] = True
+        elif label == "stage6:idle_chest:dismiss_congrats":
+            state["in_congrats"] = False
+        elif "idle_chest:close_modal" in label or "idle_chest:exit" in label:
             state["in_hangup"] = False
+            state["in_congrats"] = False
+        elif label == "stage6:trials:open_trial_drawer":
+            state["in_trial"] = True
+        elif "stage6:trials:free_sweep_" in label:
+            state["hero_sweeps"] += 1
+            state["in_congrats"] = True
+        elif "stage6:trials:dismiss_congrats_" in label:
+            state["in_congrats"] = False
+        elif "stage6:trials:exit" in label:
+            state["in_trial"] = False
+            state["in_congrats"] = False
+        elif label in ("stage6:tasks:open_clipboard", "stage6:tasks:daily_tab", "stage6:tasks:growth_tab"):
+            state["in_evening"] = True
+        elif "stage6:tasks:claim_chest_" in label:
+            state["act_claimed"] = True
+            state["in_congrats"] = True
+        elif "stage6:tasks:chest_congrats_" in label:
+            state["in_congrats"] = False
+        elif "stage6:tasks:claim_daily_" in label:
+            state["daily_claimed"] = True
+        elif "stage6:tasks:claim_growth_" in label:
+            state["growth_claimed"] = True
+        elif "stage6:tasks:exit" in label:
+            state["in_evening"] = False
+            state["in_congrats"] = False
+        elif label == "stage6:redeem:open_modal":
+            state["in_redeem"] = True
+        elif "stage6:redeem:exit" in label:
+            state["in_redeem"] = False
         elif "open_resource_storage" in label:
             state["gather_phase"] = "storage"
         elif "click_storage_get" in label:
@@ -440,7 +541,9 @@ async def test_e2e_scenario1_bootstrap_trade_3berth_merge_wakeup_cards_and_zero_
         if roi_name == "trade_berth_1_btn":
             return [OcrLine("全部交货", 0.99)]
         if roi_name == "trade_berth_2_btn":
-            return [OcrLine("收货", 0.99)] if state["trade_visits"] <= 1 else [OcrLine("返回时间: 01:00:00", 0.99)]
+            if state["trade_visits"] <= 1 and not state["trade_b2_claimed"]:
+                return [OcrLine("收货", 0.99)]
+            return [OcrLine("返回时间: 01:00:00", 0.99)]
         if roi_name == "trade_berth_3_btn":
             return [OcrLine("返回时间: 01:00:00", 0.99)]
         if roi_name == "trade_crate_detail":
@@ -472,22 +575,27 @@ async def test_e2e_scenario1_bootstrap_trade_3berth_merge_wakeup_cards_and_zero_
                 return [OcrLine("400", 0.99, bbox=(610, 355, 680, 385))]
             return []
         if roi_name == "idle_chest_modal":
-            return [OcrLine("挂机时间: 05:10:00", 0.99)]
+            if state["idle_claimed"]:
+                return [OcrLine("挂机时间: 00:00:00", 0.99)]
+            return [OcrLine("挂机时间: 05:10:00 领取奖励", 0.99)]
+        if roi_name in ("idle_chest_congrats", "trial_congrats_overlay") and state["in_congrats"]:
+            return [OcrLine("恭喜获得", 0.99)]
         if roi_name == "training_smelter_bubble":
             return [] if state["facility_bubble_claimed"] else [OcrLine("可领取 英雄经验", 0.99)]
+        if roi_name == "trial_panel_title":
+            return [OcrLine("试炼副本", 0.99)]
         if roi_name == "trial_heroExp_sweep_btn":
-            trial_hero_calls["n"] += 1
-            if trial_hero_calls["n"] == 1:
+            if state["hero_sweeps"] == 0:
                 return [OcrLine("免费扫荡", 0.99)]
             return [OcrLine("扫荡 💎 50", 0.99)]
         if roi_name in ("trial_forge_sweep_btn", "trial_petExp_sweep_btn"):
             return [OcrLine("扫荡 💎 50", 0.99)]
         if roi_name == "activity_chests":
-            return [OcrLine("日活跃 可领取", 0.99)]
+            return [OcrLine("日活跃 已领取" if state["act_claimed"] else "日活跃 可领取", 0.99)]
         if roi_name == "daily_task_list":
-            return [OcrLine("每日1 领取", 0.99)]
+            return [OcrLine("每日1 已领取" if state["daily_claimed"] else "每日1 领取", 0.99)]
         if roi_name == "growth_task_list":
-            return [OcrLine("主线1 领取", 0.99)]
+            return [OcrLine("主线1 已领取" if state["growth_claimed"] else "主线1 领取", 0.99)]
         if roi_name == "redeem_feedback":
             return [OcrLine("兑换成功，奖励已发放至邮箱", 0.99)]
         return []

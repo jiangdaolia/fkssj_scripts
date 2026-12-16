@@ -1728,6 +1728,8 @@ async def test_slice6_dual_boundary_snapshot_pushes_and_real_action_only_task_ev
     t0_ms = _shanghai_ms(2026, 12, 16, 21, 5, 0)
     tpl_store = VisionTemplateStore()
     f_hud = _make_clean_hud_frame(tpl_store)
+    f_evening_panel = np.full((REF_WIN_H, REF_WIN_W, 3), (52, 66, 82), dtype=np.uint8)
+    _paste_anchor(f_evening_panel, tpl_store, "red_back_btn")
     bundle = build_offline_platform_ports(
         frames=[("hud", f_hud)],
         template_store=tpl_store,
@@ -1735,6 +1737,31 @@ async def test_slice6_dual_boundary_snapshot_pushes_and_real_action_only_task_ev
         start_wall_ms=t0_ms,
         repeat_last=True,
     )
+    evening_open = {"open": False}
+    orig_cap_s6 = bundle.window.capture_frame
+    orig_clk_s6 = bundle.raw_input.click
+
+    def _cap_s6():
+        base = orig_cap_s6()
+        if evening_open["open"]:
+            return type(base)(
+                frame_bgr=f_evening_panel.copy(),
+                timestamp_s=base.timestamp_s,
+                frame_id="evening_panel",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+        return base
+
+    def _clk_s6(x: float, y: float, *, safe_radius_px=None, label: str = "") -> None:
+        orig_clk_s6(x, y, safe_radius_px=safe_radius_px, label=label)
+        if label in ("stage6:tasks:open_clipboard", "stage6:tasks:daily_tab", "stage6:tasks:growth_tab"):
+            evening_open["open"] = True
+        elif "stage6:tasks:exit" in label:
+            evening_open["open"] = False
+
+    bundle.window.capture_frame = _cap_s6  # type: ignore[method-assign]
+    bundle.raw_input.click = _clk_s6  # type: ignore[method-assign]
     bundle.ocr.register(
         None,
         "top_bar",

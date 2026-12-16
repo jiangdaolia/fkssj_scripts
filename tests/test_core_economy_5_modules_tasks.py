@@ -20,6 +20,7 @@ from backend.engine.core import (
     BaseGameplayModule,
     CardAssembler,
     CycleContext,
+    FactScope,
     FinishScope,
     ModuleDescriptor,
     ModuleRegistry,
@@ -128,7 +129,7 @@ async def test_core_economy_5_modules_register_8_task_descriptors_and_evaluate_e
     assert guild_t.demand_source == "guild"
     assert guild_t.establishes_reservation is True
     assert guild_t.requires_fresh_ledger is True
-    assert guild_t.preemptible is False
+    assert guild_t.preemptible is True
 
     res_t = reg.get_task("island.resident:deliver")
     assert res_t is not None
@@ -304,20 +305,29 @@ async def test_cargo_three_berths_merged_port_visit_whole_ship_wake_and_single_b
         },
     )
 
+    f_hud = _make_clean_hud_frame(tpl_store)
     bundle = build_offline_platform_ports(
         frames=[
             # Visit 1 (合并处理 berth_1, berth_2, berth_3):
+            ("v1_hud_in", f_hud),
             ("port_v1", f_port_w1),
             ("b2_c3_card", f_card),
             ("b2_c3_loaded", f_port_w1),
             ("b1_c2_card", f_card),
             ("b1_c3_card", f_card),
+            ("v1_port_wd0", f_port_w1),
+            ("v1_hud_wd", f_hud),
+            ("v1_hud_exit", f_hud),
             # Visit 2 (整船凑齐后仅唤醒 berth_1 进港装满 2 箱发船，顺手刷新无数字返航船 berth_2):
+            ("v2_hud_in", f_hud),
             ("port_v2", f_port_w2),
             ("v2_b1_c2_card", f_card),
             ("v2_b1_c2_loaded", f_port_w2),
             ("v2_b1_c3_card", f_card),
             ("v2_b1_c3_loaded", f_port_w2),
+            ("v2_port_wd0", f_port_w2),
+            ("v2_hud_wd", f_hud),
+            ("v2_hud_exit", f_hud),
         ],
         template_store=tpl_store,
         jitter_scale=0.0,
@@ -361,6 +371,13 @@ async def test_cargo_three_berths_merged_port_visit_whole_ship_wake_and_single_b
     scheduler = TaskScheduler(registry=reg, ledger=ledger, clock_fn=bundle.clock.now_ms)
     await scheduler.hydrate(ctx)
     scheduler.mark_ledger_fresh()
+    scheduler.fact_store.set_fact(
+        "island.factory:snapshot",
+        {"stock": dict(ledger.stock)},
+        scope=FactScope.WAVE,
+        producer_task_id="island.factory:collect",
+        observed_at_ms=bundle.clock.now_ms(),
+    )
 
     # 1. 一次 step_once 合并处理全部 3 个就绪泊位（仅打开 1 次港口！）
     step1 = await scheduler.step_once(ctx)
@@ -405,8 +422,9 @@ async def test_cargo_three_berths_merged_port_visit_whole_ship_wake_and_single_b
     assert step2 is not None and step2.task_id == "island.cargo:berth_1"
     assert scheduler.get_task_view("island.cargo:berth_1", now_ms=bundle.clock.now_ms()).state is TaskState.FINISHED
     assert ledger.stock["酒精"] == 0 and ledger.stock["海藻酒"] == 0
+    # ADR-0014 PanelBatchSession 严格隔离：Visit 2 仅 berth_1 就绪，严禁越权改写仍处于定时等待的兄弟泊位 berth_3
     v_b3_refreshed = scheduler.get_task_view("island.cargo:berth_3", now_ms=bundle.clock.now_ms())
-    assert v_b3_refreshed.wake_at_ms is not None and v_b3_refreshed.wake_at_ms < v_b3.wake_at_ms
+    assert v_b3_refreshed.state is TaskState.WAITING and v_b3_refreshed.wake_at_ms == v_b3.wake_at_ms
     daily_after = store.get_real_engine_daily_ledger(account_id, now_ms=bundle.clock.now_ms())
     assert daily_after["cargoLoadsCompleted"] == 3
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
@@ -422,9 +440,14 @@ async def test_cargo_three_berths_merged_port_visit_whole_ship_wake_and_single_b
     )
     bundle_iso = build_offline_platform_ports(
         frames=[
+            ("iso_hud_in", f_hud),
             ("port_iso", f_port_iso),
+            ("iso_b3_claimed", f_port_iso),
             ("iso_b2_c3", f_card),
             ("iso_b1_c3", f_card),
+            ("iso_port_wd0", f_port_iso),
+            ("iso_hud_wd", f_hud),
+            ("iso_hud_exit", f_hud),
         ],
         template_store=tpl_store,
         jitter_scale=0.0,
@@ -464,6 +487,13 @@ async def test_cargo_three_berths_merged_port_visit_whole_ship_wake_and_single_b
     sched_iso = TaskScheduler(registry=reg_iso, ledger=ledger_iso, clock_fn=bundle_iso.clock.now_ms)
     await sched_iso.hydrate(ctx_iso)
     sched_iso.mark_ledger_fresh()
+    sched_iso.fact_store.set_fact(
+        "island.factory:snapshot",
+        {"stock": dict(ledger_iso.stock)},
+        scope=FactScope.WAVE,
+        producer_task_id="island.factory:collect",
+        observed_at_ms=bundle_iso.clock.now_ms(),
+    )
 
     await sched_iso.step_once(ctx_iso)
 
@@ -509,8 +539,8 @@ def _paste_scaled_item(
 def _make_alliance_cities_frame(
     store: VisionTemplateStore, *, has_recommended_city: bool
 ) -> np.ndarray:
-    _ = store
     frame = np.full((REF_WIN_H, REF_WIN_W, 3), (55, 60, 75), dtype=np.uint8)
+    _paste_anchor(frame, store, "red_back_btn")
     if has_recommended_city:
         _paint_green_rect(frame, 63, 580, 103, 620)
     return frame
@@ -521,6 +551,7 @@ def _make_guild_recruit_frame(
     slots: list[tuple[str, bool]],
 ) -> np.ndarray:
     frame = np.full((REF_WIN_H, REF_WIN_W, 3), (58, 52, 68), dtype=np.uint8)
+    _paste_anchor(frame, store, "red_back_btn")
     slot_xs = (256, 447, 634)
     for idx, (item_name, is_red) in enumerate(slots):
         sx = slot_xs[idx]
@@ -538,6 +569,7 @@ def _make_resident_order_frame(
     green_submit: bool,
 ) -> np.ndarray:
     frame = np.full((REF_WIN_H, REF_WIN_W, 3), (62, 58, 52), dtype=np.uint8)
+    _paste_anchor(frame, store, "red_back_btn")
     xs_by_cnt = {1: (431,), 2: (330, 531), 3: (231, 431, 631)}
     xs = xs_by_cnt[len(items)]
     for idx, (item_name, is_red) in enumerate(items):
@@ -617,21 +649,38 @@ async def test_guild_and_resident_progress_driven_multi_round_instant_loop_caps_
         tpl_store, [("海藻酒", True), ("衣服", False), ("酒精", False)]
     )
 
+    f_hud_s3 = _make_clean_hud_frame(tpl_store)
     bundle_g = build_offline_platform_ports(
         frames=[
             # Wave 1: 无推荐城 -> 跳过并结为 finished(cycle)
+            ("w1_hud_in", f_hud_s3),
             ("w1_no_rec", f_cities_no_rec),
+            ("w1_wd0", f_cities_no_rec),
+            ("w1_hud_wd", f_hud_s3),
+            ("w1_hud_exit", f_hud_s3),
             # Wave 2 Visit 1: 读第 1 单缺货 -> 登记预留与缺口 -> waiting_resource
+            ("w2_v1_hud_in", f_hud_s3),
             ("w2_v1_cities", f_cities_rec),
             ("w2_v1_rec", f_g_ord1_short),
+            ("w2_v1_wd0", f_g_ord1_short),
+            ("w2_v1_hud_wd", f_hud_s3),
+            ("w2_v1_hud_exit", f_hud_s3),
             # Wave 2 Visit 2 (第 1 轮秒产后): 交第 1 单 -> post_frame 刷新出第 2 单缺货 -> 登记新缺口 -> waiting_resource
+            ("w2_v2_hud_in", f_hud_s3),
             ("w2_v2_cities", f_cities_rec),
             ("w2_v2_rec", f_g_ord1_ok),
             ("w2_v2_post", f_g_ord2_short),
-            # Wave 2 Visit 3 (第 2 轮秒产后): 交第 2 单 -> post_frame 刷新出第 3 单单槽 0/12 (>10) -> 双阈值封顶转 finished(daily)！
+            ("w2_v2_wd0", f_g_ord2_short),
+            ("w2_v2_hud_wd", f_hud_s3),
+            ("w2_v2_hud_exit", f_hud_s3),
+            # Wave 2 Visit 3 (第 2 轮秒产后): 交第 2 单 -> post_frame 刷新出第 3 单单槽 0/12 (>10) -> 单槽保护转 finished(cycle)！
+            ("w2_v3_hud_in", f_hud_s3),
             ("w2_v3_cities", f_cities_rec),
             ("w2_v3_rec", f_g_ord2_ok),
             ("w2_v3_post", f_g_ord3_gt10),
+            ("w2_v3_wd0", f_g_ord3_gt10),
+            ("w2_v3_hud_wd", f_hud_s3),
+            ("w2_v3_hud_exit", f_hud_s3),
         ],
         template_store=tpl_store,
         jitter_scale=0.0,
@@ -689,22 +738,38 @@ async def test_guild_and_resident_progress_driven_multi_round_instant_loop_caps_
     sched_g = TaskScheduler(registry=reg_g, ledger=ledger_g, clock_fn=bundle_g.clock.now_ms)
     await sched_g.hydrate(ctx_g)
     sched_g.mark_ledger_fresh()
+    sched_g.fact_store.set_fact(
+        "island.factory:snapshot",
+        {"stock": dict(raw_abundant)},
+        scope=FactScope.WAVE,
+        producer_task_id="island.factory:collect",
+        observed_at_ms=bundle_g.clock.now_ms(),
+    )
 
     # Wave 1: 无推荐城 -> 非封顶跳过转 finished(cycle)
     await sched_g.drain_until_quiescent(ctx_g)
     v_g_w1 = sched_g.get_task_view("guild.order:recruit", now_ms=bundle_g.clock.now_ms())
     assert v_g_w1.state is TaskState.FINISHED and v_g_w1.reason == "cycle"
 
-    # Wave 2: 常规唤醒复位 cycle -> 连续 2 轮「补货 -> 交单」提交 2 次，直至第 3 单命中单槽 >10 阈值转 finished(daily)！
+    # Wave 2: 常规唤醒复位 cycle -> 连续 2 轮「补货 -> 交单」提交 2 次，直至第 3 单命中单槽 >10 保护转 finished(cycle)（绝不无正向当日上限计数证据误标 daily）！
     bundle_g.clock.advance(300.0)
     sched_g.on_wake_tick(now_ms=bundle_g.clock.now_ms(), is_regular_wake=True, ctx=ctx_g)
     sched_g.mark_ledger_fresh()
     ledger_g.set_inventory_snapshot(stock=dict(raw_abundant))
+    sched_g.fact_store.set_fact(
+        "island.factory:snapshot",
+        {"stock": dict(raw_abundant)},
+        scope=FactScope.WAVE,
+        producer_task_id="island.factory:collect",
+        observed_at_ms=bundle_g.clock.now_ms(),
+    )
 
     await sched_g.drain_until_quiescent(ctx_g)
     assert stub_fac_g.rounds_executed == 2
     v_g_w2 = sched_g.get_task_view("guild.order:recruit", now_ms=bundle_g.clock.now_ms())
-    assert v_g_w2.state is TaskState.FINISHED and v_g_w2.reason == "daily"
+    assert v_g_w2.state is TaskState.FINISHED and v_g_w2.reason == "cycle"
+    guild_out = ctx_g.get_module_output("guild.order")
+    assert guild_out is not None and guild_out.skipped_reason == "guild_slot_quantity_circuit_breaker"
     assert store.get_real_engine_daily_ledger(account_id, now_ms=bundle_g.clock.now_ms())["guildOrdersCompleted"] == 2
     assert "guild.order:recruit" not in (ledger_g.gap_plan.reservations_by_source if ledger_g.gap_plan else {})
     for act in bundle_g.raw_input.clicks:
@@ -737,31 +802,51 @@ async def test_guild_and_resident_progress_driven_multi_round_instant_loop_caps_
     bundle_r = build_offline_platform_ports(
         frames=[
             # Trade Visit: berth_1 锁定 小麦种子×4 预留，berth_2/3 返航定时等待
+            ("r_port_hud_in", f_hud_s3),
             ("r_port_setup", f_port_r_setup),
             ("r_port_b1_c3", f_card_r_setup),
+            ("r_port_wd0", f_port_r_setup),
+            ("r_port_hud_wd", f_hud_s3),
+            ("r_port_hud_exit", f_hud_s3),
             # Resident Visit 1: Tab0(小麦种子保护高优预留) -> Tab1(过滤酒精) -> Tab2(海藻酒缺货) -> Tab3(过滤酒精)
+            ("r_v1_hud_in", f_hud_s3),
             ("r_v1_t0", f_res_seed_reserved),
             ("r_v1_t1", f_res_blocked_skip),
             ("r_v1_t2", f_res_wine_short),
             ("r_v1_t3", f_res_blocked_skip),
+            ("r_v1_wd0", f_res_blocked_skip),
+            ("r_v1_hud_wd", f_hud_s3),
+            ("r_v1_hud_exit", f_hud_s3),
             # Resident Visit 2 (第 1 轮秒产补出海藻酒后): Tab0 -> Tab1 -> Tab2(交海藻酒 -> 原地刷出衣服缺货) -> Tab3
+            ("r_v2_hud_in", f_hud_s3),
             ("r_v2_t0", f_res_seed_reserved),
             ("r_v2_t1", f_res_blocked_skip),
             ("r_v2_t2_ok", f_res_wine_ok),
             ("r_v2_t2_next", f_res_coat_short),
             ("r_v2_t3", f_res_blocked_skip),
+            ("r_v2_wd0", f_res_blocked_skip),
+            ("r_v2_hud_wd", f_hud_s3),
+            ("r_v2_hud_exit", f_hud_s3),
             # Resident Visit 3 (第 2 轮秒产补出衣服后): Tab0 -> Tab1 -> Tab2(交衣服 -> 原地刷出海藻酒×3缺货) -> Tab3
+            ("r_v3_hud_in", f_hud_s3),
             ("r_v3_t0", f_res_seed_reserved),
             ("r_v3_t1", f_res_blocked_skip),
             ("r_v3_t2_ok", f_res_coat_ok),
             ("r_v3_t2_next", f_res_wine_short),
             ("r_v3_t3", f_res_blocked_skip),
+            ("r_v3_wd0", f_res_blocked_skip),
+            ("r_v3_hud_wd", f_hud_s3),
+            ("r_v3_hud_exit", f_hud_s3),
             # Resident Visit 4 (第 3 轮秒产补出海藻酒后): Tab0 -> Tab1 -> Tab2(点提交意外弹缺料框 -> 安全点 ✕ 并标 no_progress) -> Tab3
+            ("r_v4_hud_in", f_hud_s3),
             ("r_v4_t0", f_res_seed_reserved),
             ("r_v4_t1", f_res_blocked_skip),
             ("r_v4_t2_ok", f_res_wine_ok),
             ("r_v4_t2_modal", f_shortage_modal),
             ("r_v4_t3", f_res_blocked_skip),
+            ("r_v4_wd0", f_res_blocked_skip),
+            ("r_v4_hud_wd", f_hud_s3),
+            ("r_v4_hud_exit", f_hud_s3),
         ],
         template_store=tpl_store,
         jitter_scale=0.0,
@@ -817,6 +902,13 @@ async def test_guild_and_resident_progress_driven_multi_round_instant_loop_caps_
     sched_r = TaskScheduler(registry=reg_r, ledger=ledger_r, clock_fn=bundle_r.clock.now_ms)
     await sched_r.hydrate(ctx_r)
     sched_r.mark_ledger_fresh()
+    sched_r.fact_store.set_fact(
+        "island.factory:snapshot",
+        {"stock": {"小麦种子": 4, "酒精": 10, **raw_abundant}},
+        scope=FactScope.WAVE,
+        producer_task_id="island.factory:collect",
+        observed_at_ms=bundle_r.clock.now_ms(),
+    )
 
     steps_r = await sched_r.drain_until_quiescent(ctx_r, max_steps=30)
     assert len(steps_r) < 20
@@ -1112,8 +1204,8 @@ async def test_farm_and_factory_bootstrap_bounded_cascades_ocr_override_and_five
     steps = await scheduler.drain_until_quiescent(ctx, max_steps=30)
     executed_ids = [s.task_id for s in steps]
 
-    # 1. 按需 bootstrap 建账在前且刷至 fresh
-    assert executed_ids[:2] == ["island.farm:harvest", "island.factory:collect"]
+    # 1. 按需 bootstrap 建账在前且刷至 fresh（工厂快照作为强前置事实优先或与农田收割共同完成建账）
+    assert set(executed_ids[:2]) == {"island.farm:harvest", "island.factory:collect"}
     assert scheduler.ledger_freshness == "fresh"
     assert "玉米种子" in ctx.observed_instant_items
 
@@ -1810,14 +1902,16 @@ async def test_medium_duration_tasks_soft_preemption_checkpoints_safe_exit_and_a
         if roi_name == "resident_slot_count":
             return [OcrLine("1", 0.99)]
         if roi_name == "resident_slot_0":
-            # 每个 tab 仅交 1 笔，第 2 次重扫转缺口促使切 tab
+            # 每次提交后库存实时扣减以提供正向状态跃迁证据，第 2 次后达每日上限/缺口
             if ui_rest["res_submitted"] >= 2:
                 return [OcrLine("0/1", 0.99)]
-            return [OcrLine("2/1", 0.99)]
+            rem_res = max(1, 3 - ui_rest["res_submitted"])
+            return [OcrLine(f"{rem_res}/1", 0.99)]
         if roi_name == "guild_slot_count":
             return [OcrLine("1", 0.99)]
         if roi_name in ("guild_slot_0", "guild_slot_1", "guild_slot_2"):
-            return [OcrLine("5/1", 0.99)]
+            rem_guild = max(1, 5 - ui_rest["guild_submitted"])
+            return [OcrLine(f"{rem_guild}/1", 0.99)]
         return []
 
     bundle_rest.ocr._resolver = _ocr_rest
@@ -1901,16 +1995,23 @@ async def test_medium_duration_tasks_soft_preemption_checkpoints_safe_exit_and_a
     assert c_rec2.state_after is TaskState.FINISHED
     assert store2.get_real_engine_daily_ledger(acc2, now_ms=bundle_rest.clock.now_ms())["cargoLoadsCompleted"] == 2
 
-    # 2b. 联盟募兵（preemptible=False）：第 1 单提交期间 P0 到期，但绝不被打断，原子交完 2 单达上限 FINISHED(daily) 后才轮到 P0
+    # 2b. 联盟募兵（ADR-0014 preemptible=True）：交完第 1 单即命中安全检查点软抢占退回干净 HUD -> 跑 P0 -> 恢复交完第 2 单达上限 FINISHED(daily)
     p0_rest.wake_at_ms = bundle_rest.clock.now_ms() + 50_000
     await sched_rest.refresh_eligibility(ctx_rest, reactivate_cycle_ids=("p0.sentinel:urgent",))
-    g_rec = await sched_rest.step_once(ctx_rest)
-    assert g_rec is not None and g_rec.task_id == "guild.order:recruit"
-    assert g_rec.state_after is TaskState.FINISHED and g_rec.reason_after == "daily"
+    g_rec1 = await sched_rest.step_once(ctx_rest)
+    assert g_rec1 is not None and g_rec1.task_id == "guild.order:recruit"
+    assert g_rec1.state_after is TaskState.READY and g_rec1.reason_after == "preempted"
     assert ui_rest["screen"] == "hud"
-    assert store2.get_real_engine_daily_ledger(acc2, now_ms=bundle_rest.clock.now_ms())["guildOrdersCompleted"] == 2
+    assert store2.get_real_engine_daily_ledger(acc2, now_ms=bundle_rest.clock.now_ms())["guildOrdersCompleted"] == 1
+
     p0_g = await sched_rest.step_once(ctx_rest)
     assert p0_g is not None and p0_g.task_id == "p0.sentinel:urgent"
+
+    g_rec2 = await sched_rest.step_once(ctx_rest)
+    assert g_rec2 is not None and g_rec2.task_id == "guild.order:recruit"
+    assert g_rec2.state_after is TaskState.FINISHED and g_rec2.reason_after == "daily"
+    assert ui_rest["screen"] == "hud"
+    assert store2.get_real_engine_daily_ledger(acc2, now_ms=bundle_rest.clock.now_ms())["guildOrdersCompleted"] == 2
 
     # 2c. 居民订单：交完第 1 单即命中软抢占退回干净 HUD -> 跑 P0 -> 恢复交完第 2 单达上限 FINISHED(daily)
     p0_rest.wake_at_ms = bundle_rest.clock.now_ms() + 50_000
