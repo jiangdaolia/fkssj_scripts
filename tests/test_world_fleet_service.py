@@ -1,0 +1,243 @@
+"""`WorldFleetService` 合成帧离线测试（Issue #104，Linux CI 无 `data/`、无 pyobjc 100% 运行）。
+
+合成 `选择舰队` 弹窗：浅紫底 + 行左上复选框像素（勾选绿块 / 未勾选深色描边 / 隐藏）+ 逐帧注册
+`world_popup_scan` / `world_gasoline` OCR 行（文本与相对 bbox 取自 Apple Vision 实录转录的真实污噪形态）。
+"""
+
+from __future__ import annotations
+
+from typing import Sequence
+
+import cv2
+import numpy as np
+import pytest
+
+from backend.engine.modules.world.fleet_service import WorldFleetService
+from backend.engine.modules.world.fleet_solver import DispatchKind, DispatchMission, FleetState
+from backend.engine.modules.world.fleet_state import CheckboxState
+from backend.engine.modules.world.layout import (
+    FLEET_SELECT_SAFE_CLOSE_PT,
+    fleet_select_checkbox_pt,
+    fleet_select_row_top,
+)
+from backend.vision.calibration import REF_WIN_H, REF_WIN_W
+from backend.vision.ports import OcrLine, OperationInterruptedError
+from tests.helpers.world_screen_sim import Transition, WorldTestRig, around, build_world_rig
+
+ROW_DY = 260  # 相对 world_popup_scan ROI 的行距
+
+
+def _fleet_select_frame(checkboxes: Sequence[CheckboxState]) -> np.ndarray:
+    frame = np.full((REF_WIN_H, REF_WIN_W, 3), (235, 205, 205), dtype=np.uint8)
+    for idx, state in enumerate(checkboxes):
+        top = fleet_select_row_top(idx)
+        if state is CheckboxState.CHECKED:
+            cv2.rectangle(frame, (42, top + 12), (78, top + 48), (60, 200, 60), thickness=-1)
+        elif state is CheckboxState.UNCHECKED:
+            cv2.rectangle(frame, (40, top + 10), (84, top + 54), (30, 30, 30), thickness=4)
+    return frame
+
+
+def _scan_lines(
+    rows: Sequence[tuple[str, str, str | None]],
+    gasoline_text: str,
+    *,
+    title: bool = True,
+) -> list[OcrLine]:
+    """rows: (舰队名, 战力行文本, 独立状态文本或 None)；bbox 相对 world_popup_scan ROI (90, 180)。"""
+    lines: list[OcrLine] = []
+    if title:
+        lines.append(OcrLine("选择舰队", 1.0, (264, 156, 448, 208)))
+    for idx, (name, power_text, state_text) in enumerate(rows):
+        dy = ROW_DY * idx
+        lines.append(OcrLine(name, 1.0, (160, 276 + dy, 272, 314 + dy)))
+        lines.append(OcrLine(power_text, 0.3, (306, 271 + dy, 644, 331 + dy)))
+        if state_text is not None:
+            lines.append(OcrLine(state_text, 1.0, (564, 282 + dy, 642, 310 + dy)))
+        lines.append(OcrLine("维修", 1.0, (674, 282 + dy, 738, 316 + dy)))
+    lines.append(OcrLine(gasoline_text, 0.5, (474, 1054, 628, 1090)))
+    lines.append(OcrLine("舰队详情", 1.0, (98, 1112, 284, 1166)))
+    lines.append(OcrLine("出征", 0.3, (486, 1112, 580, 1164)))
+    return lines
+
+
+ROWS_TWO_IDLE = [("舰队一", "12150.16万9空闲中", None), ("舰队二", "(2234,10万●空闲中", None)]
+WORLD_FRAME = "world_after"
+
+
+def _rig(
+    screens: dict[str, tuple[Sequence[CheckboxState], Sequence[tuple[str, str, str | None]], str]],
+    *,
+    start: str,
+    transitions: Sequence[Transition] = (),
+    title: bool = True,
+) -> WorldTestRig:
+    frames: dict[str, np.ndarray] = {WORLD_FRAME: np.full((REF_WIN_H, REF_WIN_W, 3), (90, 60, 30), dtype=np.uint8)}
+    ocr: dict[tuple[str, str], list[OcrLine]] = {}
+    for fid, (boxes, rows, gas) in screens.items():
+        frames[fid] = _fleet_select_frame(boxes)
+        ocr[(fid, "world_popup_scan")] = _scan_lines(rows, gas, title=title)
+        ocr[(fid, "world_gasoline")] = [OcrLine("30.29万", 1.0, (0, 2, 93, 27))]
+    return build_world_rig(frames=frames, start=start, transitions=transitions, ocr_entries=ocr)
+
+
+C, U, H = CheckboxState.CHECKED, CheckboxState.UNCHECKED, CheckboxState.HIDDEN
+CB0, CB1 = fleet_select_checkbox_pt(0), fleet_select_checkbox_pt(1)
+DEPART = around(533 + 90, 1138 + 180, 45)
+CLOSE = around(*FLEET_SELECT_SAFE_CLOSE_PT)
+
+
+def _depart_clicked(rig: WorldTestRig) -> bool:
+    x1, y1, x2, y2 = DEPART
+    return any(x1 <= x <= x2 and y1 <= y <= y2 for x, y in rig.clicks)
+
+
+def test_read_fleet_select_parses_noisy_rows_checkbox_pixels_and_slashless_gasoline() -> None:
+    rig = _rig({"fs": ((C, U), ROWS_TWO_IDLE, "3029391000")}, start="fs", title=False)
+    snap = WorldFleetService().read_fleet_select(rig.ctx)
+    assert snap is not None
+    assert [(r.name, r.power, r.state, r.checkbox) for r in snap.rows] == [
+        ("舰队一", 1_501_600, FleetState.IDLE, C),
+        ("舰队二", 2_341_000, FleetState.IDLE, U),
+    ]
+    assert (snap.gasoline_balance, snap.gasoline_cost) == (302_939, 1_000)
+
+
+def test_read_fleet_select_marks_marching_row_with_hidden_checkbox() -> None:
+    rows = [("舰队一", "150.16万", "00:04"), ("舰队二", "12234,10万●空闲中", None)]
+    rig = _rig({"fs": ((H, C), rows, "303539/500")}, start="fs")
+    snap = WorldFleetService().read_fleet_select(rig.ctx)
+    assert snap is not None
+    assert [(r.state, r.checkbox, r.march_remaining_s) for r in snap.rows] == [
+        (FleetState.MARCHING, H, 4),
+        (FleetState.IDLE, C, None),
+    ]
+
+
+def test_dispatch_full_double_insurance_flow_unchecks_default_then_checks_target() -> None:
+    """默认勾选舰队一 → 目标舰队二：先取消舰队一（空选中间态），再勾舰队二，双校验通过后出征。"""
+    screens = {
+        "default": ((C, U), ROWS_TWO_IDLE, "302939/500"),
+        "none": ((U, U), ROWS_TWO_IDLE, "302939/0"),
+        "target": ((U, C), ROWS_TWO_IDLE, "302939/500"),
+    }
+    rig = _rig(
+        screens,
+        start="default",
+        transitions=[
+            Transition("default", around(*CB0), "none"),
+            Transition("none", around(*CB1), "target"),
+            Transition("target", DEPART, WORLD_FRAME),
+        ],
+    )
+    mission = DispatchMission(kind=DispatchKind.REPEL_PIRATES, recommended_power=1_800_000, power_margin_pct=115)
+    outcome = WorldFleetService().dispatch(rig.ctx, mission)
+    assert outcome.dispatched, outcome.reason
+    assert outcome.plan is not None and outcome.plan.fleet_indices == (1,)
+    assert rig.clicks[:2] == [CB0, CB1]
+    assert _depart_clicked(rig) and len(rig.clicks) == 3
+    assert outcome.evidence is not None and outcome.evidence.has_state_transition
+    rig.bundle.raw_input.assert_no_forbidden_clicks()
+
+
+def test_dispatch_refuses_depart_when_count_matches_but_bottom_cost_is_doubled() -> None:
+    """勾选像素显示 1 队，但底部耗量 `/1000`（疑似隐藏多选翻倍）→ 安全关闭，绝不出征。"""
+    rig = _rig(
+        {"fs": ((C, U), ROWS_TWO_IDLE, "302939/1000")},
+        start="fs",
+        transitions=[Transition("fs", CLOSE, WORLD_FRAME)],
+    )
+    outcome = WorldFleetService().dispatch(rig.ctx, DispatchMission(kind=DispatchKind.NON_COMBAT))
+    assert not outcome.dispatched and outcome.closed_dialog
+    assert "耗量" in outcome.reason
+    assert rig.clicks == [FLEET_SELECT_SAFE_CLOSE_PT]
+
+
+def test_dispatch_refuses_depart_when_bottom_gasoline_is_unreadable() -> None:
+    rig = _rig(
+        {"fs": ((C, U), ROWS_TWO_IDLE, "出征")},
+        start="fs",
+        transitions=[Transition("fs", CLOSE, WORLD_FRAME)],
+    )
+    outcome = WorldFleetService().dispatch(rig.ctx, DispatchMission(kind=DispatchKind.NON_COMBAT))
+    assert not outcome.dispatched and outcome.closed_dialog
+    assert not _depart_clicked(rig)
+
+
+def test_dispatch_refuses_depart_when_balance_below_cost() -> None:
+    rig = _rig(
+        {"fs": ((C, U), ROWS_TWO_IDLE, "420/500")},
+        start="fs",
+        transitions=[Transition("fs", CLOSE, WORLD_FRAME)],
+    )
+    outcome = WorldFleetService().dispatch(rig.ctx, DispatchMission(kind=DispatchKind.NON_COMBAT))
+    assert not outcome.dispatched and outcome.closed_dialog
+    assert not _depart_clicked(rig)
+
+
+def test_dispatch_without_open_fleet_select_makes_no_click() -> None:
+    rig = build_world_rig(
+        frames={WORLD_FRAME: np.full((REF_WIN_H, REF_WIN_W, 3), (90, 60, 30), dtype=np.uint8)}, start=WORLD_FRAME
+    )
+    outcome = WorldFleetService().dispatch(rig.ctx, DispatchMission(kind=DispatchKind.NON_COMBAT))
+    assert not outcome.dispatched
+    assert rig.clicks == []
+
+
+def test_dispatch_never_selects_garrisoned_fleet_even_if_strongest() -> None:
+    rows = [("舰队一", "150.16万", "空闲中"), ("舰队二", "934.10万", "驻防中")]
+    rig = _rig(
+        {"fs": ((C, U), rows, "302939/500")},
+        start="fs",
+        transitions=[Transition("fs", CLOSE, WORLD_FRAME)],
+    )
+    mission = DispatchMission(kind=DispatchKind.REPEL_PIRATES, recommended_power=3_000_000)
+    outcome = WorldFleetService().dispatch(rig.ctx, mission)
+    assert not outcome.dispatched
+    assert CB1 not in rig.clicks
+    assert rig.clicks == [FLEET_SELECT_SAFE_CLOSE_PT]
+
+
+def test_recall_mining_fleets_is_uncalibrated_safe_degradation_with_zero_clicks() -> None:
+    rig = _rig({"fs": ((C, U), ROWS_TWO_IDLE, "302939/500")}, start="fs")
+    verdict = WorldFleetService().recall_mining_fleets(rig.ctx, required_power=5_000_000)
+    assert verdict.available is False and verdict.recalled_indices == ()
+    assert "未标定" in verdict.reason
+    assert rig.clicks == []
+
+
+@pytest.mark.parametrize("trigger", ["trigger_manual_pause", "trigger_emergency_stop"])
+def test_dispatch_hard_interrupt_mid_flow_stops_without_any_further_click(trigger: str) -> None:
+    screens = {
+        "default": ((C, C), ROWS_TWO_IDLE, "302939/1000"),
+        "single": ((C, U), ROWS_TWO_IDLE, "302939/500"),
+    }
+    rig = _rig(
+        screens,
+        start="default",
+        transitions=[Transition("default", around(*CB1), "single"), Transition("single", DEPART, WORLD_FRAME)],
+    )
+    fired: list[int] = []
+
+    def _hook(_clock: object) -> None:
+        if rig.clicks and not fired:  # 第一次点击（取消勾选）后的 50ms 等待切片中触发外层硬中断
+            fired.append(1)
+            getattr(rig.bundle.activity_monitor, trigger)()
+
+    rig.bundle.clock.set_slice_hook(_hook)
+    with pytest.raises(OperationInterruptedError):
+        WorldFleetService().dispatch(rig.ctx, DispatchMission(kind=DispatchKind.NON_COMBAT))
+    assert rig.clicks == [CB1]  # 硬中断后绝对零额外点击（不关窗、不出征）
+
+
+def test_precheck_and_power_margin_config_feed_from_task_context() -> None:
+    rig = build_world_rig(
+        frames={WORLD_FRAME: np.full((REF_WIN_H, REF_WIN_W, 3), (90, 60, 30), dtype=np.uint8)},
+        start=WORLD_FRAME,
+        desired_config={"world": {"fleet": {"powerMarginPct": 130}}},
+    )
+    assert WorldFleetService.power_margin_pct(rig.ctx) == 130
+    default_rig = build_world_rig(
+        frames={WORLD_FRAME: np.full((REF_WIN_H, REF_WIN_W, 3), (90, 60, 30), dtype=np.uint8)}, start=WORLD_FRAME
+    )
+    assert WorldFleetService.power_margin_pct(default_rig.ctx) == 115
