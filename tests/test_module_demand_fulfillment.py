@@ -481,12 +481,15 @@ async def test_island_cargo_module_fulfillment_berth_order_reservation_shortage_
     assert cargo_card["layout"]["headerStats"][1]["value"] == "2 箱"
 
     trade_events = [
-        st.emitted_event
+        ev
         for st in steps_done
-        if st.emitted_event is not None and st.emitted_event.get("module") == "贸易港口"
+        for ev in (st.emitted_events or ((st.emitted_event,) if st.emitted_event is not None else ()))
+        if ev.get("module") == "贸易港口"
     ]
     assert trade_events
-    assert any("贸易装船 2 箱" in str(ev.get("desc", "")) for ev in trade_events)
+    assert sum(int(ev.get("meta", {}).get("tradeCratesLoaded", 0)) for ev in trade_events) == 2
+    assert any(ev.get("meta", {}).get("taskId") == "island.cargo:berth_1" for ev in trade_events)
+    assert any(ev.get("meta", {}).get("taskId") == "island.cargo:berth_2" for ev in trade_events)
 
     # 4. 第三层防误触：装货后意外弹出「所需产品不足」弹窗时，立即通过 VerifiedAnchorProof 点安全 ✕ 关闭
     f_port_short = _make_trade_port_frame(
@@ -1229,10 +1232,20 @@ async def test_cross_priority_trade_guild_resident_reservations_rescan_filters_a
     assert res_card["layout"]["headerStats"][1]["value"] == "2 单"
     assert all(o["refreshAt"] is None for o in res_card["layout"]["overview"]["orders"])
 
-    ev_descs = " | ".join(
-        str(st.emitted_event.get("desc", "")) for st in steps_done if st.emitted_event is not None
+    all_emitted = [
+        ev
+        for st in steps_done
+        for ev in (st.emitted_events or ((st.emitted_event,) if st.emitted_event is not None else ()))
+    ]
+    ev_descs = " | ".join(str(ev.get("desc", "")) for ev in all_emitted)
+    assert (
+        sum(
+            int(ev.get("meta", {}).get("tradeCratesLoaded", 0))
+            for ev in all_emitted
+            if ev.get("module") == "贸易港口"
+        )
+        == 2
     )
-    assert "贸易装船 2 箱" in ev_descs
     assert "居民订单交付 2 单" in ev_descs
 
     # 5. 屏蔽材料 (blockedMaterials) + 允许按需排产补缺 (skipProductionRequiredOrders=False) 验证

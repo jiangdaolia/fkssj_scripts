@@ -912,3 +912,82 @@ def test_assert_task_contract_matrix_all_in_one_helper() -> None:
     scenario = _build_reference_autonomous_scenario()
     results = assert_task_contract_matrix(scenario)
     assert len(results) == 6
+
+
+@pytest.mark.asyncio
+async def test_standalone_runner_trips_circuit_breaker_when_builtin_fact_hud_gate_fails() -> None:
+    """PR #115 Spec-4 回归：StandaloneTaskRunner 补跑内置事实时 HudGate 失败必须强制熔断。
+
+    绝不允许在 gate_res.passed=False 时以 hud_frame=None 继续调用 ensure_fact 污染 FactStore/Ledger。
+    """
+    from backend.engine.core import (
+        AutonomousTaskUnit,
+        BaseAutonomousTask,
+        BaseGameplayModule,
+        EntryVerificationResult,
+        FactRequirement,
+        ModuleDescriptor,
+        ModuleRegistry,
+        PriorityTier,
+        StandaloneTaskRunner,
+        TaskDescriptor,
+        TaskExecutionContext,
+        TaskExecutionDraft,
+        TaskRole,
+    )
+    from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS
+    from backend.engine.safety_runtime import CircuitBreakerTrippedError
+    from backend.vision.ports import OcrLine
+    from backend.vision.templates import VisionTemplateStore
+    from tests.helpers.task_contract_matrix import (
+        build_contract_offline_context,
+        synthesize_non_hud_frame,
+    )
+
+    store = VisionTemplateStore()
+    unrecoverable_dirty = synthesize_non_hud_frame(
+        store, with_red_back=False, bg_color_bgr=(30, 30, 35)
+    )
+
+    class _NeedsBuiltinFactTask(BaseAutonomousTask):
+        descriptor = TaskDescriptor(
+            task_id="demo.builtin_dep:work",
+            display_name="依赖内置HUD事实的任务",
+            role=TaskRole.STANDALONE,
+            default_tier=PriorityTier.P3,
+            requires_facts=(FactRequirement(fact_key=FACT_HUD_BASIC_MATERIALS, hard=True),),
+            leaves_clean_hud=False,
+        )
+
+        async def execute(
+            self,
+            ctx: TaskExecutionContext,
+            *,
+            entry: EntryVerificationResult,
+            session: Any = None,
+        ) -> TaskExecutionDraft:
+            return TaskExecutionDraft.completed(verified_noop=True)
+
+    class _Mod(BaseGameplayModule):
+        descriptor = ModuleDescriptor(module_id="demo.builtin_dep", target_card="资源")
+
+        def task_units(self) -> tuple[AutonomousTaskUnit, ...]:
+            return (_NeedsBuiltinFactTask(),)
+
+    reg = ModuleRegistry([_Mod()])
+    harness = build_contract_offline_context(
+        frames=[("dirty", unrecoverable_dirty)],
+        registry=reg,
+        template_store=store,
+    )
+    # 即使 OCR 在脏画面上也会返回伪造原料文本，熔断后绝不应进入 ensure_fact 污染 FactStore / Ledger
+    harness.bundle.ocr._resolver = lambda _r, _f, roi_name, _b: (
+        [OcrLine("木材 999/1000", 0.99)] if roi_name == "basic_materials_bar" else []
+    )
+
+    runner = StandaloneTaskRunner(registry=reg)
+    with pytest.raises(CircuitBreakerTrippedError):
+        await runner.run_task("demo.builtin_dep:work", harness.ctx)
+
+    assert harness.fact_store.get_value(FACT_HUD_BASIC_MATERIALS) is None
+    assert harness.ledger.stock == {}

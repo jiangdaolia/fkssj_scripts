@@ -1991,5 +1991,137 @@ def test_batch_c_all_9_tasks_declared_as_first_class_autonomous_units() -> None:
             assert unit.descriptor.preemptible is False
 
 
+@pytest.mark.asyncio
+async def test_panel_group_batch_emits_peer_berth_progress_event_when_primary_berth_has_no_progress() -> None:
+    """PR #115 Spec-3 回归：panel_group 批处理绝不吞没兄弟泊位进展事件。
+
+    场景：调度器合批派发 island.cargo:berth_1（主泊位，全缺货无装货 -> made_progress=False）
+    与 island.cargo:berth_2（兄弟泊位，装船 1 箱成功发船 -> made_progress=True）。
+    断言兄弟泊位 berth_2 的进展事件经 _normalize_task_event 准确发射，绝不被主泊位无进展静默丢弃。
+    """
+    from backend.engine.core.scheduler import TaskScheduler
+
+    store = VisionTemplateStore()
+    f_hud = synthesize_clean_hud_frame(store)
+    # berth_1 缺 2 箱（均缺货），berth_2 缺 1 箱（现货可装），berth_3 已满
+    berth_before = {
+        1: ["loaded", "loaded", "shortage", "shortage"],
+        2: ["loaded", "loaded", "loaded", "ready"],
+        3: ["loaded", "loaded", "loaded", "loaded"],
+    }
+    berth_after = {
+        1: ["loaded", "loaded", "shortage", "shortage"],
+        2: ["loaded", "loaded", "loaded", "loaded"],
+        3: ["loaded", "loaded", "loaded", "loaded"],
+    }
+    f_port_before = _make_trade_port_frame(store, berth_crates=berth_before)
+    f_port_after = _make_trade_port_frame(store, berth_crates=berth_after, bg_color=(72, 62, 52))
+    f_card = _make_trade_crate_card_frame(store)
+
+    mod = IslandCargoModule()
+    reg = ModuleRegistry([mod])
+    cfg = {
+        "island": {
+            "cargo": True,
+            "cargoDailyLoadLimit": 20,
+            "factory": {"enabled": True, "demandPriority": ["trade"]},
+        }
+    }
+    state: dict[str, Any] = {
+        "screen": "hud",
+        "active_berth": 0,
+        "loaded_b2": False,
+    }
+
+    def _ocr_resolver(_roi: Any, frame_id: str | None, roi_name: str | None, _bb: Any) -> list[OcrLine]:
+        if roi_name and roi_name.startswith("trade_berth_") and roi_name.endswith("_btn"):
+            return [OcrLine("全部交货", 0.99)]
+        if roi_name == "trade_crate_detail" and frame_id == "card":
+            if state["active_berth"] == 2:
+                return [OcrLine("烤鱼", 0.99), OcrLine("需要: 10/2", 0.99)]
+            # berth_1 缺货：拥有 0 / 需要 5
+            return [OcrLine("海藻酒", 0.99), OcrLine("需要: 0/5", 0.99)]
+        return []
+
+    harness = build_contract_offline_context(
+        frames=[("hud", f_hud)],
+        registry=reg,
+        template_store=store,
+        desired_config=cfg,
+    )
+    harness.bundle.ocr._resolver = _ocr_resolver
+    harness.fact_store.set_fact("island.factory:snapshot", {"stock": {"烤鱼": 10}}, scope=FactScope.WAVE)
+    harness.ledger.observe_live_stock("烤鱼", 10)
+    harness.ledger.observe_live_stock("海藻酒", 0)
+
+    def _on_click(_x: float, _y: float, label: str) -> None:
+        if "trade:open_port" in label:
+            state["screen"] = "port_before"
+        elif "trade:open_crate_b2_" in label:
+            state["active_berth"] = 2
+            state["screen"] = "card"
+        elif "trade:open_crate_b1_" in label:
+            state["active_berth"] = 1
+            state["screen"] = "card"
+        elif "trade:load_crate_b2_" in label:
+            state["loaded_b2"] = True
+            state["screen"] = "port_after"
+        elif "trade:dismiss_crate" in label:
+            state["screen"] = "port_after" if state["loaded_b2"] else "port_before"
+        elif "trade:close_port" in label or "withdraw_close_port" in label:
+            state["screen"] = "hud"
+
+    _install_dynamic_screen_driver(
+        harness,
+        state=state,
+        screen_frames={
+            "hud": lambda: ("hud", f_hud),
+            "port_before": lambda: ("port_before", f_port_before),
+            "port_after": lambda: ("port_after", f_port_after),
+            "card": lambda: ("card", f_card),
+        },
+        on_click=_on_click,
+    )
+
+    from backend.engine.core.context import CycleContext
+
+    cycle_ctx = CycleContext(
+        account_id=harness.ctx.account_id,
+        epoch=harness.ctx.epoch,
+        day_key=harness.ctx.day_key,
+        sink=None,
+        desired_config=cfg,
+        ports=harness.ctx.ports,
+        ledger=harness.ledger,
+        fact_store=harness.fact_store,
+        projection=harness.ctx.projection,
+        post_click_settle_s=0.0,
+        ship_depart_settle_s=0.0,
+    )
+    scheduler = TaskScheduler(
+        registry=reg,
+        ledger=harness.ledger,
+        fact_store=harness.fact_store,
+        clock_fn=cycle_ctx.now_ms,
+    )
+    await scheduler.hydrate(cycle_ctx)
+    scheduler.mark_ledger_fresh()
+    step = await scheduler.step_once(cycle_ctx)
+    assert step is not None
+    assert step.task_id == "island.cargo:berth_1"
+    assert step.outcome.made_progress is False
+    assert "island.cargo:berth_2" in step.outcome.peer_outcomes
+    assert step.outcome.peer_outcomes["island.cargo:berth_2"].made_progress is True
+
+    # 兄弟泊位 berth_2 装船成功事件绝不能被主泊位无进展吞没！
+    assert step.emitted_event is not None
+    assert step.emitted_event["module"] == "贸易港口"
+    assert step.emitted_event["meta"]["taskId"] == "island.cargo:berth_2"
+    assert "贸易装船 1 箱" in step.emitted_event["desc"]
+    assert hasattr(step, "emitted_events")
+    assert len(step.emitted_events) == 1
+    assert step.emitted_events[0]["meta"]["taskId"] == "island.cargo:berth_2"
+
+
 
 

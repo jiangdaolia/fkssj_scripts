@@ -1134,6 +1134,9 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
         self._run_state["auto_enabled"] = auto_enabled
         self._run_state["stop_reason"] = stop_reason
         self._run_state["polls_executed"] = polls_executed
+        self._run_state["immediate_noop"] = immediate_noop
+        self._run_state["last_poll_detail"] = last_poll_detail
+        self._run_state["last_poll_frame"] = last_poll_frame
 
         if immediate_noop:
             return TaskExecutionDraft.completed(
@@ -1143,70 +1146,17 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
                 verified_noop_reason=f"immediate_{stop_reason}",
             )
 
-        scene = self.nav_spec.scene
-        stop_label = self._stop_reason_labels.get(stop_reason, stop_reason or "已完成")
-        subscene_progress = bool(
-            auto_enabled
-            and polls_executed > 0
-            and stop_reason in ("full", "target_met", "preempted", "oxygen_depleted", "max_dwell_reached")
-        )
-        evidences = (
-            (
-                ActionEvidence(
-                    kind="gather_subscene_collection",
-                    summary=f"{scene} 自动补采({stop_reason}, polls={polls_executed}, {last_poll_detail})",
-                    before={"scene": scene, "polls": 0},
-                    after={
-                        "scene": scene,
-                        "stopReason": stop_reason,
-                        "polls": polls_executed,
-                        "detail": last_poll_detail,
-                    },
-                    delta=polls_executed,
-                    verified=True,
-                    frame_id=last_poll_frame.frame_id,
-                ),
-            )
-            if subscene_progress
-            else ()
-        )
-        cfg_key = self.nav_spec.config_key
-        ev_meta: dict[str, Any] = {
-            "scene": scene,
-            "moduleId": self.nav_spec.module_id,
-            "stopReason": stop_reason,
-            "pollsExecuted": polls_executed,
-            f"{cfg_key}StopReason": stop_reason,
-            f"{cfg_key}Polls": polls_executed,
-            f"{cfg_key}Gained": {},
-        }
-        ev = (
-            TaskEventContribution(
-                module="资源",
-                status="success",
-                title=f"{scene}主动补采完成（{stop_label}）",
-                desc=f"{scene}补采结束（{stop_label}）",
-                meta=ev_meta,
-            )
-            if subscene_progress
-            else None
-        )
-        self._run_state["event_meta"] = ev_meta if ev is not None else None
-
+        # 离场前严禁仅凭 polls_executed > 0 虚报 made_progress=True 或提前发射成功事件；
+        # 真实增产裁决延迟至退回干净 HUD 后的 post_withdraw_sync 零点击差额复采完成。
         if stop_reason == "preempted":
             return TaskExecutionDraft.preempted(
-                claimed_made_progress=subscene_progress,
-                action_evidences=evidences,
+                claimed_made_progress=False,
                 resume_context={"stopReason": "preempted", "pollsExecuted": polls_executed},
-                event=ev,
             )
 
         return TaskExecutionDraft.completed(
             finish_scope=FinishScope.CYCLE,
-            claimed_made_progress=subscene_progress,
-            action_evidences=evidences,
-            unmet_goal_without_progress=not subscene_progress,
-            event=ev,
+            claimed_made_progress=False,
         )
 
     async def withdraw(
@@ -1286,24 +1236,30 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
         *,
         reason: WithdrawReason,
         session: Any = None,
-    ) -> None:
-        """退回干净 HUD 后的零点击基础原料真实差额回写。"""
+    ) -> TaskExecutionDraft | None:
+        """退回干净 HUD 后的零点击基础原料真实差额回写与最终进展证据裁决。"""
         _ = (reason, session)
         if not self._run_state.get("entered"):
-            return
+            return None
         clean_hud_frame = ctx.last_clean_hud_frame
         if clean_hud_frame is None and ctx.safety is not None:
             clean_hud_frame = ctx.safety.last_clean_hud_frame
         if clean_hud_frame is None:
-            return
+            return None
 
         before_owned = self._run_state.get("before_owned")
-        _updated_statuses, real_gained = refresh_basic_material_statuses_after_return(
+        updated_statuses, real_gained = refresh_basic_material_statuses_after_return(
             ctx,
             clean_hud_frame,
             target_materials=self.nav_spec.materials,
             before_owned=before_owned,
         )
+
+        stop_reason = str(self._run_state.get("stop_reason") or "")
+        polls_executed = int(self._run_state.get("polls_executed", 0))
+        auto_enabled = bool(self._run_state.get("auto_enabled", False))
+        immediate_noop = bool(self._run_state.get("immediate_noop", False))
+        last_poll_detail = str(self._run_state.get("last_poll_detail") or "")
 
         run_record = GatherSceneRun(
             scene=self.nav_spec.scene,
@@ -1311,9 +1267,9 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
             materials=self.nav_spec.materials,
             triggered=True,
             entered=True,
-            auto_enabled=bool(self._run_state.get("auto_enabled", False)),
-            stop_reason=str(self._run_state.get("stop_reason") or ""),
-            polls_executed=int(self._run_state.get("polls_executed", 0)),
+            auto_enabled=auto_enabled,
+            stop_reason=stop_reason,
+            polls_executed=polls_executed,
             gained=dict(real_gained),
             hud_gate_passed_on_return=True,
         )
@@ -1335,15 +1291,90 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
             scenes_list.append(self.nav_spec.scene)
         ctx.set_output("island.gather:_scenes_entered", tuple(scenes_list))
 
+        if stop_reason == "auto_unavailable":
+            return None
+
+        total_gained = sum(max(0, int(v)) for v in real_gained.values())
+        if immediate_noop and total_gained == 0:
+            return None
+
+        scene = self.nav_spec.scene
+        cfg_key = self.nav_spec.config_key
+        stop_label = self._stop_reason_labels.get(stop_reason, stop_reason or "已完成")
         gained_acc = ctx.get_output("island.gather:_gained_materials")
-        ev_meta = self._run_state.get("event_meta")
-        if isinstance(ev_meta, dict):
-            cfg_key = self.nav_spec.config_key
-            ev_meta[f"{cfg_key}Gained"] = dict(real_gained)
-            ev_meta["gained"] = (
-                dict(gained_acc) if isinstance(gained_acc, Mapping) else dict(real_gained)
+
+        if total_gained > 0:
+            before_snapshot = {
+                m: (before_owned.get(m) if isinstance(before_owned, Mapping) else None)
+                for m in self.nav_spec.materials
+            }
+            after_snapshot = {
+                m: (updated_statuses[m].owned if m in updated_statuses else None)
+                for m in self.nav_spec.materials
+            }
+            evidences = (
+                ActionEvidence(
+                    kind="gather_subscene_stock_delta",
+                    summary=(
+                        f"{scene} 零点击复采真实增产 +{total_gained}"
+                        f"（{stop_reason}, polls={polls_executed}"
+                        + (f", {last_poll_detail}" if last_poll_detail else "")
+                        + "）"
+                    ),
+                    before=before_snapshot,
+                    after=after_snapshot,
+                    delta=total_gained,
+                    verified=True,
+                    frame_id=clean_hud_frame.frame_id,
+                ),
             )
-            ev_meta["scenesEntered"] = list(scenes_list)
+            ev_meta: dict[str, Any] = {
+                "scene": scene,
+                "moduleId": self.nav_spec.module_id,
+                "stopReason": stop_reason,
+                "pollsExecuted": polls_executed,
+                f"{cfg_key}StopReason": stop_reason,
+                f"{cfg_key}Polls": polls_executed,
+                f"{cfg_key}Gained": dict(real_gained),
+                "gained": (
+                    dict(gained_acc) if isinstance(gained_acc, Mapping) else dict(real_gained)
+                ),
+                "scenesEntered": list(scenes_list),
+            }
+            ev = TaskEventContribution(
+                module="资源",
+                status="success",
+                title=f"{scene}主动补采完成（{stop_label}）",
+                desc=f"{scene}补采结束（{stop_label}）",
+                meta=ev_meta,
+            )
+            if stop_reason == "preempted":
+                return TaskExecutionDraft.preempted(
+                    claimed_made_progress=True,
+                    action_evidences=evidences,
+                    resume_context={"stopReason": "preempted", "pollsExecuted": polls_executed},
+                    event=ev,
+                )
+            return TaskExecutionDraft.completed(
+                finish_scope=FinishScope.CYCLE,
+                claimed_made_progress=True,
+                action_evidences=evidences,
+                event=ev,
+            )
+
+        # 退场零点击复采得 0 增产：严禁虚报 made_progress=True，不发成功事件并收敛为 no_progress
+        if stop_reason == "preempted":
+            return TaskExecutionDraft.preempted(
+                claimed_made_progress=False,
+                resume_context={"stopReason": "preempted", "pollsExecuted": polls_executed},
+                event=None,
+            )
+        return TaskExecutionDraft.completed(
+            finish_scope=FinishScope.CYCLE,
+            claimed_made_progress=False,
+            unmet_goal_without_progress=True,
+            event=None,
+        )
 
 
 class BaseActiveGatherModule(BaseGameplayModule):
