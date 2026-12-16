@@ -1,18 +1,25 @@
 """Tests for the persistent factory progress ledger."""
 
 
+import json
+
 from backend.engine.factory_progress_ledger import (
     AccountFactoryProgressState,
     BuildingProgressProjection,
     BuildingQueueState,
     FactoryDailyCalibration,
     FactoryDynamicProgress,
+    FactoryPermanentCalibration,
     FactoryProgressStore,
     apply_detail_card_truth_sync,
     apply_external_consumption,
     compute_effective_item_duration_s,
+    demote_permanent_instant_item,
     invalidate_on_human_yield,
     is_item_instant_under_daily,
+    mark_item_daily_non_instant,
+    mark_item_permanent_instant,
+    needs_instant_probe,
     project_all_factories,
     project_building_progress,
     reconcile_building_visit_queue_delta,
@@ -240,3 +247,149 @@ def test_project_all_factories_and_has_actionable_work():
     assert mat.has_actionable_work is True
     assert projections["海水提取厂"].predicted_free_slots == 6
     assert projections["海水提取厂"].has_actionable_work is True
+
+
+def _monotonic_recipes() -> dict[str, RecipeNode]:
+    return {
+        "淡水": RecipeNode(
+            "淡水", "crafted", building_official="海水提取厂", duration_seconds=90
+        ),
+        "海藻泥": RecipeNode(
+            "海藻泥", "crafted", building_official="海水提取厂", duration_seconds=780
+        ),
+        "食盐": RecipeNode("食盐", "crafted", building_official="海水提取厂"),
+        "粗铁": RecipeNode(
+            "粗铁", "crafted", building_official="金属厂", duration_seconds=1200
+        ),
+    }
+
+
+def _monotonic_state() -> AccountFactoryProgressState:
+    return AccountFactoryProgressState(
+        1,
+        FactoryDailyCalibration("day", base_durations_s={"食盐": 1800}),
+        FactoryDynamicProgress(),
+    )
+
+
+def test_mark_item_permanent_instant_promotes_shorter_and_survives_rollover_and_yield():
+    recipes = _monotonic_recipes()
+    state = _monotonic_state()
+
+    newly = mark_item_permanent_instant(state, "海藻泥", recipes=recipes)
+    assert set(newly) == {"淡水", "海藻泥"}
+    assert state.permanent.permanent_instant_items == {"淡水", "海藻泥"}
+    assert "海藻泥" not in state.daily.daily_non_instant_items
+    assert state.daily.observed_effective_durations_s["海藻泥"] == 0.0
+    assert state.daily.observed_effective_durations_s["淡水"] == 0.0
+
+    # 跨日：永久秒产表完整保留，当日表清空
+    rollover_if_new_day(state, "next")
+    assert state.permanent.permanent_instant_items == {"淡水", "海藻泥"}
+    assert state.daily.day_key == "next"
+    assert not state.daily.daily_non_instant_items
+
+    # 人工退让：永久表与当日表均完整保留，仅动态层清空
+    state.daily.daily_non_instant_items.add("食盐")
+    invalidate_on_human_yield(state)
+    assert state.permanent.permanent_instant_items == {"淡水", "海藻泥"}
+    assert state.daily.daily_non_instant_items == {"食盐"}
+    assert not state.dynamic.stock
+
+
+def test_mark_item_daily_non_instant_promotes_longer_and_probe_guard():
+    recipes = _monotonic_recipes()
+    state = _monotonic_state()
+
+    newly = mark_item_daily_non_instant(
+        state, "淡水", observed_duration_s=20.0, recipes=recipes
+    )
+    assert set(newly) == {"淡水", "海藻泥", "食盐"}
+    assert state.daily.daily_non_instant_items == {"淡水", "海藻泥", "食盐"}
+    assert state.daily.observed_effective_durations_s["淡水"] == 20.0
+    assert needs_instant_probe(state, "淡水") is False
+    assert needs_instant_probe(state, "海藻泥") is False
+    assert needs_instant_probe(state, "食盐") is False
+    assert needs_instant_probe(state, "粗铁") is True
+
+    # 同厂更长耗时自动收录不得覆盖永久秒产表
+    state2 = _monotonic_state()
+    state2.permanent.permanent_instant_items.add("海藻泥")
+    mark_item_daily_non_instant(state2, "淡水", observed_duration_s=20.0, recipes=recipes)
+    assert "海藻泥" not in state2.daily.daily_non_instant_items
+    assert "海藻泥" in state2.permanent.permanent_instant_items
+
+    # 跨日清空当日非秒产表，永久表保留
+    rollover_if_new_day(state, "next")
+    assert not state.daily.daily_non_instant_items
+
+
+def test_demote_permanent_instant_item_is_single_point_only():
+    recipes = _monotonic_recipes()
+    state = _monotonic_state()
+    mark_item_permanent_instant(state, "海藻泥", recipes=recipes)
+    assert state.permanent.permanent_instant_items == {"淡水", "海藻泥"}
+
+    demote_permanent_instant_item(state, "海藻泥", observed_duration_s=30.0)
+    assert state.permanent.permanent_instant_items == {"淡水"}
+    assert "海藻泥" in state.daily.daily_non_instant_items
+    assert state.daily.observed_effective_durations_s["海藻泥"] == 30.0
+
+
+def test_is_item_instant_under_daily_supports_state_permanent_and_monotonic():
+    recipes = _monotonic_recipes()
+    state = _monotonic_state()
+    state.permanent.permanent_instant_items.add("淡水")
+
+    # 永久秒产表直判 True
+    assert is_item_instant_under_daily("淡水", state, recipes=recipes) is True
+    # 同厂原始耗时单调推导：海藻泥(780) 长于永久秒产淡水(90) -> 秒产
+    assert is_item_instant_under_daily("海藻泥", state, recipes=recipes) is True
+    # 当日非秒产表直判 False
+    state.daily.daily_non_instant_items.add("粗铁")
+    assert is_item_instant_under_daily("粗铁", state, recipes=recipes) is False
+    # 兼容传入 daily + permanent_instant_items 关键字的旧签名
+    assert (
+        is_item_instant_under_daily(
+            "淡水",
+            state.daily,
+            permanent_instant_items={"淡水"},
+            recipes=recipes,
+        )
+        is True
+    )
+
+
+def test_store_roundtrip_permanent_and_daily_non_instant_and_backward_compat(tmp_path):
+    store = FactoryProgressStore(tmp_path)
+    state = AccountFactoryProgressState(
+        1,
+        FactoryDailyCalibration("day"),
+        FactoryDynamicProgress(),
+        permanent=FactoryPermanentCalibration({"淡水", "海藻泥"}),
+    )
+    state.daily.daily_non_instant_items = {"食盐", "黏土"}
+    store.save(state)
+
+    loaded = store.load(1, current_day_key="day")
+    assert loaded.permanent.permanent_instant_items == {"淡水", "海藻泥"}
+    assert loaded.daily.daily_non_instant_items == {"食盐", "黏土"}
+    assert loaded == state
+
+    # 向后兼容：缺少 permanent 字段与 daily_non_instant_items 字段的旧 JSON 恢复为空集
+    path = tmp_path / "factory_progress_account_1.json"
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "account_id": 1,
+                "daily": {"day_key": "day"},
+                "dynamic": {"calibrated": False, "stock": {}, "buildings": {}},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    old = store.load(1, current_day_key="day")
+    assert old.permanent.permanent_instant_items == set()
+    assert old.daily.daily_non_instant_items == set()

@@ -394,9 +394,9 @@ def _build_factory_idle_restock_scenario() -> TaskContractScenario:
     tpl_store = VisionTemplateStore()
 
     def _normal_flow() -> ContractCaseSetup:
-        # ADR-0016 单轮最多 1 圈 <：海水提取厂 1级(淡水, depth=0) -> 金属厂 1级(粗铁 <- 4淡水 + 40废金属, depth=1)
-        # keepStock=20 -> 粗铁总需 20*4=80 淡水 + 自身20 = 100 淡水，单圈受 50 库存上限约束：先补淡水至 50，
-        # 再搓 12 件粗铁（消耗 48 淡水）；同时在单厂内连搓 50 件淡水，验证彻底废除旧 MAX_IDLE_INSTANT_PER_BUILDING=10 节流！
+        # 两阶段排产：海水提取厂 1级(淡水, depth=0) -> 金属厂 1级(粗铁 <- 4淡水 + 40废金属, depth=1)
+        # keepStock=20 -> 粗铁总需 20*4=80 淡水 + 自身20 = 100 淡水，Phase 1 秒产乒乓受 4 轮上限约束：
+        # 淡水补满 -> 粗铁消耗 -> 再补满 -> 再消耗，最终双方收敛至 20，验证彻底废除旧 MAX_IDLE_INSTANT_PER_BUILDING=10 节流！
         ring = [("海水提取厂", 1), ("金属厂", 1)]
         init_stock = {
             "木材": 10_000,
@@ -414,15 +414,15 @@ def _build_factory_idle_restock_scenario() -> TaskContractScenario:
         )
 
         def _post_check(h, _rep) -> bool:
-            # ADR-0016 单轮最多 1 圈 <：单趟先海水厂补淡水至库存上限 50，再金属厂消耗 48 淡水搓粗铁；
-            # 剩余 8 件粗铁与 18 件淡水缺口留待下波循环自然消化，且零 ResourceRequest
+            # 两阶段排产：Phase 1 秒产乒乓受 4 轮上限约束，淡水补满 -> 粗铁消耗 -> 再补满 -> 再消耗，
+            # 最终淡水与粗铁均回到 keepStock=20 目标水位；全程零 ResourceRequest
             out = h.ctx.get_module_output("island.factory:idle_restock")
             assert isinstance(out, dict)
-            assert out["rounds_executed"] == 1
-            assert out["instant_restocked"]["淡水"] == 50
-            assert out["instant_restocked"]["粗铁"] == 12
-            assert h.ledger.stock["淡水"] == 2
-            assert h.ledger.stock["粗铁"] == 12
+            assert out["rounds_executed"] == 4
+            assert out["instant_restocked"]["淡水"] == 100
+            assert out["instant_restocked"]["粗铁"] == 20
+            assert h.ledger.stock["淡水"] == 20
+            assert h.ledger.stock["粗铁"] == 20
             assert h.ledger.active_resource_requests() == ()
             return True
 
@@ -1317,8 +1317,8 @@ def test_cli_run_task_idle_restock_dry_run_and_no_deps(
 
 
 def test_idle_restock_secondary_stock_cap_does_not_block_next_round_replenish() -> None:
-    """ADR-0016 单轮最多 1 圈：次级秒产料「淡水」实机已满 50（stock_cap）后不再重复补产，
-    同圈下游「粗铁」直接消耗现存 50 淡水搓满单圈可排件数，淡水缺口留待下波循环自然消化。
+    """两阶段秒产乒乓：次级秒产料「淡水」实机已满 50（stock_cap）后首圈不再重复补产，
+    下游「粗铁」消耗 48 淡水后，Phase 1 回补淡水并续搓粗铁，最终双方均收敛至 keepStock=20。
     """
     tpl_store = VisionTemplateStore()
     ring = [("海水提取厂", 1), ("金属厂", 1)]
@@ -1396,18 +1396,18 @@ def test_idle_restock_secondary_stock_cap_does_not_block_next_round_replenish() 
     out = harness.ctx.get_module_output("island.factory:idle_restock")
     assert isinstance(out, dict)
     assert "淡水" not in out["blocked_items"]
-    assert state["stock"]["粗铁"] == 12
-    assert state["stock"]["淡水"] == 2
-    assert harness.ledger.stock["粗铁"] == 12
-    assert harness.ledger.stock["淡水"] == 2
-    assert out["instant_restocked"]["粗铁"] == 12
-    # 实机初始 50 淡水已满 50 上限，单圈不再净补淡水（stock_cap 直接跳过）
-    assert out["instant_restocked"].get("淡水", 0) == 0
+    # 两阶段乒乓：首圈粗铁消耗 48 淡水 -> 后续圈回补淡水并续搓粗铁，最终双方均回到 keepStock=20
+    assert state["stock"]["粗铁"] == 20
+    assert state["stock"]["淡水"] == 20
+    assert harness.ledger.stock["粗铁"] == 20
+    assert harness.ledger.stock["淡水"] == 20
+    assert out["instant_restocked"]["粗铁"] == 20
+    assert out["instant_restocked"]["淡水"] == 50
 
 
 def test_idle_restock_crafted_upstream_shortage_retries_next_round_while_raw_shortage_prunes() -> None:
-    """ADR-0016 单轮最多 1 圈：依赖可产 crafted 次级材料的单品命中 shortage 仅跳过当圈（不进入跨圈永久剪枝）；
-    仅依赖不可产基础原料的单品命中 shortage 才进入跨圈永久 blocked_items 剪枝。
+    """两阶段秒产乒乓：依赖可产 crafted 次级材料的单品命中 shortage 仅跳过当圈（不进入永久剪枝），
+    Phase 1 乒乓会回补次级料并续搓该品；仅依赖不可产基础原料的单品才进入永久 blocked_items 剪枝。
     """
     tpl_store = VisionTemplateStore()
     ring = [("金属厂", 1), ("海水提取厂", 1), ("材料厂", 1)]
@@ -1512,10 +1512,9 @@ def test_idle_restock_crafted_upstream_shortage_retries_next_round_while_raw_sho
     assert rep.ok is True
     out = harness.ctx.get_module_output("island.factory:idle_restock")
     assert isinstance(out, dict)
-    # 粗铁依赖可产次级料「淡水」，第 1 圈命中 shortage 后不进入永久剪枝；
-    # 但金属厂环序在海水厂之前，单轮内淡水尚未补齐，跨厂次级料留待下波循环自然消化
+    # 粗铁依赖可产次级料「淡水」，命中 shortage 后不进入永久剪枝；Phase 1 乒乓会回补淡水并续搓粗铁至 keepStock=5
     assert "粗铁" not in out["blocked_items"]
-    assert state["stock"]["粗铁"] == 0
+    assert state["stock"]["粗铁"] == 5
     assert state["stock"]["淡水"] == 5
     # 布匹仅依赖不可产基础原料「碎布」，实机缺碎布后应进入跨圈永久 blocked_items 剪枝
     assert "布匹" in out["blocked_items"]
@@ -1523,8 +1522,8 @@ def test_idle_restock_crafted_upstream_shortage_retries_next_round_while_raw_sho
 
 
 def test_idle_restock_syncs_live_detail_ocr_stock_to_working_inventory() -> None:
-    """ADR-0016 单轮最多 1 圈：实机详情卡 OCR 返回的真实库存低于初始快照假设时即时同步回 working_inventory，
-    但单圈内不再二次折返，剩余缺口留待下波循环自然消化。
+    """实机详情卡 OCR 返回的真实库存低于初始快照假设时即时同步回 working_inventory；
+    Phase 1 秒产乒乓按真实库存继续补至 keepStock 目标（受 4 轮上限 + 零净增量即停约束）。
     """
     tpl_store = VisionTemplateStore()
     ring = [("材料厂", 1)]
@@ -1575,11 +1574,11 @@ def test_idle_restock_syncs_live_detail_ocr_stock_to_working_inventory() -> None
     assert rep.ok is True
     out = harness.ctx.get_module_output("island.factory:idle_restock")
     assert isinstance(out, dict)
-    # 快照假设 15 -> 单圈按假设补 5 件；详情卡实测 10 即时同步，最终 15 件（剩余 5 件留待下波）
-    assert out["instant_restocked"]["布匹"] == 5
-    assert state["stock"]["布匹"] == 15
-    assert harness.ledger.stock["布匹"] == 15
-    assert out["rounds_executed"] == 1
+    # 快照假设 15 -> 详情卡实测 10 即时同步；Phase 1 乒乓两轮补齐至 keepStock=20
+    assert out["instant_restocked"]["布匹"] == 10
+    assert state["stock"]["布匹"] == 20
+    assert harness.ledger.stock["布匹"] == 20
+    assert out["rounds_executed"] == 2
 
 
 def test_cli_run_task_idle_restock_auto_observes_hud_basic_materials_without_inject_stock(
