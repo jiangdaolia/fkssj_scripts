@@ -425,9 +425,9 @@ async def test_slice1_quiescence_idle_fill_recheck_wake_downstream_and_unified_5
                 OcrLine(f"海藻 {st['海藻']}/500", 0.99),
             ]
         if roi_name == "resource_storage_title":
-            return [OcrLine("资源储量", 0.99)]
+            return [OcrLine("资源储量", 0.99)] if world["phase"] == "storage" else []
         if roi_name == "go_get_modal_title":
-            return [OcrLine("获取途径", 0.99)]
+            return [OcrLine("获取途径", 0.99)] if world["phase"] == "go_get" else []
         if roi_name == "go_get_btn":
             return [OcrLine("前往", 0.99)]
         if roi_name == "salvage_header":

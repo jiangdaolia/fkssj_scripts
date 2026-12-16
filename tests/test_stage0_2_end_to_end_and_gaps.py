@@ -55,7 +55,7 @@ def _paste_anchor(frame: np.ndarray, store: VisionTemplateStore, anchor_name: st
 
 
 def _make_clean_hud_frame(store: VisionTemplateStore) -> np.ndarray:
-    frame = np.full((REF_WIN_H, REF_WIN_W, 3), (180, 145, 90), dtype=np.uint8)
+    frame = np.full((REF_WIN_H, REF_WIN_W, 3), (35, 22, 12), dtype=np.uint8)
     for name in store.clean_hud_anchor_names:
         _paste_anchor(frame, store, name)
     return frame
@@ -458,15 +458,24 @@ async def test_stages_0_to_2_guarded_cycle_restarts_from_clean_hud_after_human_y
     day_ms = int(datetime(2025, 12, 13, 14, 0, 0, tzinfo=SHANGHAI_TZ).timestamp() * 1000)
     bundle = build_offline_platform_ports(
         frames=[
-            # Round 1: 顶栏 + 减时校准 (2 面板) -> 资源收集器 -> 起始工厂被人工键鼠打断！
+            # Round 1: safety HUD -> basic:calibration (entry -> cmd -> coll -> withdraw -> exit)
+            # -> building:collector (entry -> capture -> exit) -> factory interrupted by human!
             ("r1_hud", clean_hud),
+            ("r1_basic_entry", clean_hud),
             ("r1_cmd", cmd_panel),
             ("r1_coll", coll_panel),
+            ("r1_basic_after", clean_hud),
+            ("r1_basic_exit", clean_hud),
+            ("r1_collector_entry", clean_hud),
             ("r1_collector", clean_hud),
+            ("r1_collector_exit", clean_hud),
             ("r1_fac_interrupted", fac_panel),
-            # Round 2 (退让空闲恢复): HUD (命中校准台账缓存!) -> 资源收集器 -> 1 座工厂建账 -> 贸易港口
+            # Round 2 (退让空闲恢复): safety HUD (命中校准台账缓存!) -> collector (entry -> capture -> exit)
+            # -> 1 座工厂建账 -> 贸易港口
             ("r2_hud", clean_hud),
+            ("r2_collector_entry", clean_hud),
             ("r2_collector", clean_hud),
+            ("r2_collector_exit", clean_hud),
             ("r2_fac_0", fac_panel),
             ("r2_fac_close", fac_panel),
             ("r2_trade", trade_port),

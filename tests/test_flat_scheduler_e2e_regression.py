@@ -76,6 +76,15 @@ def _paste_anchor(frame: np.ndarray, store: VisionTemplateStore, anchor_name: st
     frame[y1 : y1 + th, x1 : x1 + tw] = anchor.image_bgr
 
 
+def _make_clean_hud_frame(store: VisionTemplateStore) -> np.ndarray:
+    """合成干净 HUD 四锚点基准蓝海帧（无漂浮物）。"""
+    sea_hsv = np.full((REF_WIN_H, REF_WIN_W, 3), (106, 150, 198), dtype=np.uint8)
+    frame = cv2.cvtColor(sea_hsv, cv2.COLOR_HSV2BGR)
+    for name in store.clean_hud_anchor_names:
+        _paste_anchor(frame, store, name)
+    return frame
+
+
 def _make_clean_hud_with_floater(store: VisionTemplateStore) -> np.ndarray:
     """合成同时具备干净 HUD 四锚点与外海安全带真实漂浮物的标准 894×1674 帧。"""
     sea_hsv = np.full((REF_WIN_H, REF_WIN_W, 3), (106, 150, 198), dtype=np.uint8)
@@ -210,7 +219,13 @@ async def test_e2e_scenario1_bootstrap_trade_3berth_merge_wakeup_cards_and_zero_
 ) -> None:
     """场景 1 & 7：全量 13 模块 / 20 任务经 RealExecutionEngine + FastAPI 端到端离线回放，覆盖按需 bootstrap、贸易 3 泊位合并进港与整船唤醒、补采/漂浮物/福利/试炼全收尾、25 卡片布局零破坏与 9 类付费硬黑名单零命中。"""
     tpl_store = VisionTemplateStore()
+    from backend.engine.modules.island.building import (
+        FACILITY_BUBBLE_ROI,
+        RESOURCE_COLLECTOR_ROI,
+    )
+
     f_hud = _make_clean_hud_with_floater(tpl_store)
+    f_hud_no_floater = _make_clean_hud_frame(tpl_store)
     f_factory = _make_panel_frame(tpl_store, (72, 66, 60))
     f_hangup = np.full((REF_WIN_H, REF_WIN_W, 3), (52, 48, 56), dtype=np.uint8)
     _paste_anchor(f_hangup, tpl_store, "hangup_close_x")
@@ -231,6 +246,7 @@ async def test_e2e_scenario1_bootstrap_trade_3berth_merge_wakeup_cards_and_zero_
     )
 
     state = {
+        "in_basic_panel": False,
         "in_trade": False,
         "trade_visits": 0,
         "trade_loaded_w2": False,
@@ -240,6 +256,9 @@ async def test_e2e_scenario1_bootstrap_trade_3berth_merge_wakeup_cards_and_zero_
         "gather_phase": "hud",
         "salvage_tick": 0,
         "salvage_done": False,
+        "collector_claimed": False,
+        "facility_bubble_claimed": False,
+        "floater_collected": False,
     }
 
     t_2115_ms = _shanghai_ms(2025, 12, 13, 21, 15)
@@ -252,9 +271,28 @@ async def test_e2e_scenario1_bootstrap_trade_3berth_merge_wakeup_cards_and_zero_
     )
 
     orig_capture = bundle.window.capture_frame
+    orig_stream_frame = bundle.window.next_stream_frame
+
+    def _render_hud_frame() -> np.ndarray:
+        img = (f_hud_no_floater if state["floater_collected"] else f_hud).copy()
+        if not state["collector_claimed"]:
+            x1, y1, x2, y2 = RESOURCE_COLLECTOR_ROI
+            img[y1:y2, x1:x2] = (40, 200, 230)
+        if not state["facility_bubble_claimed"]:
+            x1, y1, x2, y2 = FACILITY_BUBBLE_ROI
+            img[y1:y2, x1:x2] = (40, 200, 230)
+        return img
 
     def _dynamic_capture():
         base = orig_capture()
+        if state["in_basic_panel"]:
+            return type(base)(
+                frame_bgr=f_factory,
+                timestamp_s=base.timestamp_s,
+                frame_id="basic_panel",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
         if state["in_trade"]:
             if state["trade_loaded_w2"]:
                 img = f_port_w2_loaded
@@ -306,14 +344,43 @@ async def test_e2e_scenario1_bootstrap_trade_3berth_merge_wakeup_cards_and_zero_
                 geometry=base.geometry,
                 sidebar_expanded=False,
             )
-        return base
+        return type(base)(
+            frame_bgr=_render_hud_frame(),
+            timestamp_s=base.timestamp_s,
+            frame_id=base.frame_id,
+            geometry=base.geometry,
+            sidebar_expanded=False,
+        )
+
+    def _dynamic_stream_frame(timeout_s: float = 1.0):
+        base = orig_stream_frame(timeout_s=timeout_s)
+        if base is None:
+            return None
+        return type(base)(
+            frame_bgr=_render_hud_frame(),
+            timestamp_s=base.timestamp_s,
+            frame_id="hud_after_floater" if state["floater_collected"] else base.frame_id,
+            geometry=base.geometry,
+            sidebar_expanded=False,
+        )
 
     bundle.window.capture_frame = _dynamic_capture  # type: ignore[method-assign]
+    bundle.window.next_stream_frame = _dynamic_stream_frame  # type: ignore[method-assign]
     orig_click = bundle.raw_input.click
 
     def _track_click(x, y, *, safe_radius_px=None, label=""):
         orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
-        if "trade:open_port" in label:
+        if any(k in label for k in ("open_command_center", "open_collection_tab")):
+            state["in_basic_panel"] = True
+        elif any(k in label for k in ("close_command_center", "close_collection_tab", "withdraw_red_back")):
+            state["in_basic_panel"] = False
+        elif label == "stage1:claim_resource_collector":
+            state["collector_claimed"] = True
+        elif label == "stage6:facility_bubbles:claim":
+            state["facility_bubble_claimed"] = True
+        elif label == "stage6:floater_collect":
+            state["floater_collected"] = True
+        elif "trade:open_port" in label:
             state["in_trade"] = True
             state["trade_visits"] += 1
         elif "trade:close_port" in label:
@@ -369,7 +436,7 @@ async def test_e2e_scenario1_bootstrap_trade_3berth_merge_wakeup_cards_and_zero_
         if roi_name == "factory_slot1_countdown":
             return [OcrLine("可领取", 0.99)]
         if roi_name == "resource_collector_bubble":
-            return [OcrLine("可领取", 0.99)]
+            return [] if state["collector_claimed"] else [OcrLine("可领取", 0.99)]
         if roi_name == "trade_berth_1_btn":
             return [OcrLine("全部交货", 0.99)]
         if roi_name == "trade_berth_2_btn":
@@ -395,9 +462,9 @@ async def test_e2e_scenario1_bootstrap_trade_3berth_merge_wakeup_cards_and_zero_
                 OcrLine("海藻: 500/500 已满仓", 0.99),
             ]
         if roi_name == "resource_storage_title":
-            return [OcrLine("资源储量", 0.99)]
+            return [OcrLine("资源储量", 0.99)] if state["gather_phase"] == "storage" else []
         if roi_name == "go_get_modal_title":
-            return [OcrLine("获取途径", 0.99)]
+            return [OcrLine("获取途径", 0.99)] if state["gather_phase"] == "go_get" else []
         if roi_name == "salvage_header":
             return [OcrLine("拾荒收获", 0.99)]
         if roi_name == "salvage_capsules":
@@ -407,7 +474,7 @@ async def test_e2e_scenario1_bootstrap_trade_3berth_merge_wakeup_cards_and_zero_
         if roi_name == "idle_chest_modal":
             return [OcrLine("挂机时间: 05:10:00", 0.99)]
         if roi_name == "training_smelter_bubble":
-            return [OcrLine("可领取 英雄经验", 0.99)]
+            return [] if state["facility_bubble_claimed"] else [OcrLine("可领取 英雄经验", 0.99)]
         if roi_name == "trial_heroExp_sweep_btn":
             trial_hero_calls["n"] += 1
             if trial_hero_calls["n"] == 1:
@@ -872,9 +939,9 @@ async def test_e2e_scenario3_gather_soft_preempt_50ms_slice_clean_hud_delta_and_
                 OcrLine("海藻: 500/500 已满仓", 0.99),
             ]
         if roi_name == "resource_storage_title":
-            return [OcrLine("资源储量", 0.99)]
+            return [OcrLine("资源储量", 0.99)] if ui["phase"] == "storage" else []
         if roi_name == "go_get_modal_title":
-            return [OcrLine("获取途径", 0.99)]
+            return [OcrLine("获取途径", 0.99)] if ui["phase"] == "go_get" else []
         if roi_name == "salvage_header":
             return [OcrLine("拾荒收获", 0.99)]
         return []

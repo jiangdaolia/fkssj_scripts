@@ -172,7 +172,11 @@ async def test_slice1_basic_calibration_zero_click_baseline_and_building_subtask
     await sink.activate_epoch(acc_id, epoch)
 
     tpl_store = VisionTemplateStore()
-    f_hud = _make_clean_hud_frame(tpl_store)
+    f_hud = np.full((REF_WIN_H, REF_WIN_W, 3), (35, 22, 12), dtype=np.uint8)
+    for anchor_name in tpl_store.clean_hud_anchor_names:
+        _paste_anchor(f_hud, tpl_store, anchor_name)
+    f_panel = np.full((REF_WIN_H, REF_WIN_W, 3), (60, 75, 110), dtype=np.uint8)
+    _paste_anchor(f_panel, tpl_store, "red_back_btn")
     t0_ms = _shanghai_ms(2025, 12, 13, 10, 0)
     bundle = build_offline_platform_ports(
         frames=[("hud", f_hud)],
@@ -181,50 +185,67 @@ async def test_slice1_basic_calibration_zero_click_baseline_and_building_subtask
         start_wall_ms=t0_ms,
         repeat_last=True,
     )
-    bundle.ocr.register(
-        None,
-        "top_bar",
-        [
-            OcrLine("LV.28", 0.99),
-            OcrLine("战力: 12.5万", 0.99),
-            OcrLine("金币: 88万", 0.99),
-            OcrLine("钻石: 3200", 0.99),
-            OcrLine("居民 45/50", 0.99),
-        ],
-    )
-    bundle.ocr.register(
-        None,
-        "basic_materials_bar",
-        [
-            OcrLine("鱼 400/500", 0.99),
-            OcrLine("塑料 500/500", 0.99),
-            OcrLine("木材 300/500", 0.99),
-            OcrLine("碎布 200/500", 0.99),
-            OcrLine("废金属 500/500", 0.99),
-            OcrLine("玻璃 450/500", 0.99),
-            OcrLine("海藻 500/500", 0.99),
-        ],
-    )
-    bundle.ocr.register(
-        None,
-        "command_center_appoint",
-        [OcrLine("生产时间减少 10分钟", 0.99)],
-    )
-    bundle.ocr.register(
-        None,
-        "collection_bonus_info",
-        [OcrLine("全建筑缩减 2分钟", 0.99)],
-    )
-    bundle.ocr.register(
-        None,
-        "resource_collector_bubble",
-        [OcrLine("可领取", 0.99)],
-    )
-    bundle.ocr.register(
-        None,
-        "training_smelter_bubble",
-        [OcrLine("可领取 经验", 0.99)],
-    )
+    ui_state_s1 = {"panel": "hud"}
+    orig_cap_s1 = bundle.window.capture_frame
+
+    def _cap_s1():
+        base = orig_cap_s1()
+        if ui_state_s1["panel"] != "hud":
+            return type(base)(
+                frame_bgr=f_panel.copy(),
+                timestamp_s=base.timestamp_s,
+                frame_id=f"panel_{ui_state_s1['panel']}",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+        return base
+
+    bundle.window.capture_frame = _cap_s1  # type: ignore[method-assign]
+    orig_clk_s1 = bundle.raw_input.click
+
+    def _clk_s1(x: float, y: float, *, safe_radius_px=None, label: str = "") -> None:
+        orig_clk_s1(x, y, safe_radius_px=safe_radius_px, label=label)
+        if any(k in label for k in ("open_command_center", "open_collection_tab")):
+            ui_state_s1["panel"] = label
+        elif any(k in label for k in ("close_command_center", "close_collection_tab", "withdraw_red_back")):
+            ui_state_s1["panel"] = "hud"
+
+    bundle.raw_input.click = _clk_s1  # type: ignore[method-assign]
+
+    def _ocr_s1(roi_bgr, frame_id, roi_name, roi_bbox):
+        if roi_name == "top_bar":
+            return [
+                OcrLine("LV.28", 0.99),
+                OcrLine("战力: 12.5万", 0.99),
+                OcrLine("金币: 88万", 0.99),
+                OcrLine("钻石: 3200", 0.99),
+                OcrLine("居民 45/50", 0.99),
+            ]
+        if roi_name == "basic_materials_bar":
+            return [
+                OcrLine("鱼 400/500", 0.99),
+                OcrLine("塑料 500/500", 0.99),
+                OcrLine("木材 300/500", 0.99),
+                OcrLine("碎布 200/500", 0.99),
+                OcrLine("废金属 500/500", 0.99),
+                OcrLine("玻璃 450/500", 0.99),
+                OcrLine("海藻 500/500", 0.99),
+            ]
+        if roi_name == "command_center_appoint":
+            return [OcrLine("生产时间减少 10分钟", 0.99)]
+        if roi_name == "collection_bonus_info":
+            return [OcrLine("全建筑缩减 2分钟", 0.99)]
+        if roi_name == "resource_collector_bubble":
+            if any(c.label == "stage1:claim_resource_collector" for c in bundle.raw_input.clicks):
+                return []
+            return [OcrLine("可领取", 0.99)]
+        if roi_name == "training_smelter_bubble":
+            if any(c.label == "stage6:facility_bubbles:claim" for c in bundle.raw_input.clicks):
+                return []
+            return [OcrLine("可领取 经验", 0.99)]
+        return []
+
+    bundle.ocr._resolver = _ocr_s1
 
     basic_mod = IslandBasicModule()
     bldg_mod = IslandBuildingModule()
@@ -331,9 +352,7 @@ async def test_slice1_basic_calibration_zero_click_baseline_and_building_subtask
     def _fail_collector_ocr(roi_bgr, frame_id, roi_name, roi_bbox):
         if roi_name == "resource_collector_bubble":
             raise ValueError("collector_ocr_transient_error")
-        return bundle.ocr._fixtures.get((frame_id, roi_name)) or bundle.ocr._fixtures.get(
-            (None, roi_name), []
-        )
+        return orig_ocr_resolver(roi_bgr, frame_id, roi_name, roi_bbox) if orig_ocr_resolver else []
 
     bundle.ocr._resolver = _fail_collector_ocr
     steps_w2 = await scheduler.drain_until_quiescent(ctx)
@@ -579,6 +598,9 @@ async def test_slice2_battle_trial_midpoint_preemption_and_floater_non_preemptib
 
     tpl_store = VisionTemplateStore()
     f_sea = _make_sea_frame_with_floater(470, 960)
+    for anchor_name in tpl_store.clean_hud_anchor_names:
+        _paste_anchor(f_sea, tpl_store, anchor_name)
+    f_empty_sea = _make_clean_hud_frame(tpl_store)
     t0_ms = _shanghai_ms(2025, 12, 13, 14, 0)
     # P0 事件定在 t0 + 0.1s，在 trial 第一次扫荡关闭恭喜后触发软抢占
     p0_wake_ms = t0_ms + 100
@@ -589,6 +611,29 @@ async def test_slice2_battle_trial_midpoint_preemption_and_floater_non_preemptib
         start_wall_ms=t0_ms,
         repeat_last=True,
     )
+    floater_collected = {"done": False}
+    orig_stream_s2 = bundle.window.next_stream_frame
+    orig_clk_s2 = bundle.raw_input.click
+
+    def _stream_s2(timeout_s: float = 1.0):
+        base = orig_stream_s2(timeout_s=timeout_s)
+        if base is not None and floater_collected["done"]:
+            return type(base)(
+                frame_bgr=f_empty_sea.copy(),
+                timestamp_s=base.timestamp_s,
+                frame_id="sea_after",
+                geometry=base.geometry,
+                sidebar_expanded=base.sidebar_expanded,
+            )
+        return base
+
+    def _clk_s2(x: float, y: float, *, safe_radius_px=None, label: str = "") -> None:
+        orig_clk_s2(x, y, safe_radius_px=safe_radius_px, label=label)
+        if label == "stage6:floater_collect":
+            floater_collected["done"] = True
+
+    bundle.window.next_stream_frame = _stream_s2  # type: ignore[method-assign]
+    bundle.raw_input.click = _clk_s2  # type: ignore[method-assign]
 
     sweeps_seen = {"heroExp": 0}
 
@@ -615,7 +660,7 @@ async def test_slice2_battle_trial_midpoint_preemption_and_floater_non_preemptib
     assert trial_mod.task_descriptors()[0].finish_scope is FinishScope.DAILY
 
     assert [t.task_id for t in floater_mod.task_descriptors()] == ["island.floater:scan"]
-    assert floater_mod.task_descriptors()[0].preemptible is False
+    assert floater_mod.task_descriptors()[0].preemptible is True
 
     desired_config = {
         "battle": {"trial": {"enabled": True}},
@@ -858,9 +903,9 @@ async def test_slice3_gather_dual_tier_inheritance_no_80pct_jump_and_p3_tail_ful
                 OcrLine("海藻 500/500", 0.99),
             ]
         if roi_name == "resource_storage_title":
-            return [OcrLine("资源储量", 0.99)]
+            return [OcrLine("资源储量", 0.99)] if frame_id == "storage" else []
         if roi_name == "go_get_modal_title":
-            return [OcrLine("获取途径", 0.99)]
+            return [OcrLine("获取途径", 0.99)] if frame_id == "go_get" else []
         if roi_name == "go_get_btn":
             return [OcrLine("前往", 0.99)]
         if roi_name == "salvage_header":
@@ -1083,9 +1128,9 @@ async def test_slice3_gather_50ms_slice_soft_preempt_p0_bypasses_15s_dwell_and_n
                 OcrLine("海藻 500/500", 0.99),
             ]
         if roi_name == "resource_storage_title":
-            return [OcrLine("资源储量", 0.99)]
+            return [OcrLine("资源储量", 0.99)] if frame_id == "storage" else []
         if roi_name == "go_get_modal_title":
-            return [OcrLine("获取途径", 0.99)]
+            return [OcrLine("获取途径", 0.99)] if frame_id == "go_get" else []
         if roi_name == "go_get_btn":
             return [OcrLine("前往", 0.99)]
         if roi_name == "salvage_header":
@@ -1383,9 +1428,9 @@ async def test_slice3_diving_atomic_2_5s_curtain_shielded_from_soft_preempt_and_
                 OcrLine("海藻 500/500", 0.99),
             ]
         if roi_name == "resource_storage_title":
-            return [OcrLine("资源储量", 0.99)]
+            return [OcrLine("资源储量", 0.99)] if frame_id == "storage" else []
         if roi_name == "go_get_modal_title":
-            return [OcrLine("获取途径", 0.99)]
+            return [OcrLine("获取途径", 0.99)] if frame_id == "go_get" else []
         if roi_name == "go_get_btn":
             return [OcrLine("前往", 0.99)]
         if roi_name == "diving_top_anchor":

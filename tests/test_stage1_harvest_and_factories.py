@@ -27,8 +27,13 @@ def _paste_anchor(frame: np.ndarray, store: VisionTemplateStore, anchor_name: st
     frame[y1 : y1 + th, x1 : x1 + tw] = anchor.image_bgr
 
 
-def _make_clean_hud_frame(store: VisionTemplateStore) -> np.ndarray:
-    frame = np.full((REF_WIN_H, REF_WIN_W, 3), (180, 145, 90), dtype=np.uint8)
+def _make_clean_hud_frame(store: VisionTemplateStore, *, with_collector_bubble: bool = False) -> np.ndarray:
+    frame = np.full((REF_WIN_H, REF_WIN_W, 3), (35, 22, 12), dtype=np.uint8)
+    if with_collector_bubble:
+        from backend.engine.modules.island.building import RESOURCE_COLLECTOR_ROI
+
+        x1, y1, x2, y2 = RESOURCE_COLLECTOR_ROI
+        frame[y1:y2, x1:x2] = (40, 200, 230)
     for name in store.clean_hud_anchor_names:
         _paste_anchor(frame, store, name)
     return frame
@@ -134,8 +139,10 @@ async def test_stage1_dynamic_factory_loop_closes_on_start_building_for_13_and_1
     ring_with_close = [*building_ring, building_ring[0]]
     for idx, _title in enumerate(ring_with_close):
         frames.append((f"fac_{idx}", _make_panel_frame(tpl_store, (60 + idx % 10, 70, 110))))
-    # 3. Base HUD frame for resource collector claim
-    frames.append(("collector_hud", _make_clean_hud_frame(tpl_store)))
+    # 3. Base HUD frames for resource collector claim (entry_gate -> before_frame -> after_frame)
+    frames.append(("collector_hud_entry", _make_clean_hud_frame(tpl_store, with_collector_bubble=True)))
+    frames.append(("collector_hud", _make_clean_hud_frame(tpl_store, with_collector_bubble=True)))
+    frames.append(("collector_hud_after", _make_clean_hud_frame(tpl_store, with_collector_bubble=False)))
 
     bundle = build_offline_platform_ports(
         frames=frames,
@@ -295,7 +302,9 @@ async def test_stage1_degrades_displaced_building_locally_and_continues_remainin
         ("fac_bad", _make_panel_frame(tpl_store, (62, 72, 112))),  # 位移/未知标题建筑
         ("fac_2", _make_panel_frame(tpl_store, (64, 74, 114))),  # 材料厂
         ("fac_close", _make_panel_frame(tpl_store, (60, 70, 110))),  # 回到金属厂闭环
-        ("collector_hud", _make_clean_hud_frame(tpl_store)),
+        ("collector_hud_entry", _make_clean_hud_frame(tpl_store, with_collector_bubble=True)),
+        ("collector_hud", _make_clean_hud_frame(tpl_store, with_collector_bubble=True)),
+        ("collector_hud_after", _make_clean_hud_frame(tpl_store, with_collector_bubble=False)),
     ]
 
     bundle = build_offline_platform_ports(

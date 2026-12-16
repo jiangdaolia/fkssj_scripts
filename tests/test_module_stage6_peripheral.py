@@ -802,7 +802,7 @@ async def test_island_floater_module_shared_capability_full_warehouse_short_circ
 
     t0_ms = _shanghai_ms(2025, 12, 13, 14, 0)
     bundle = build_offline_platform_ports(
-        frames=[("sea_1", f_sea)],
+        frames=[("hud_0", f_empty_sea), ("hud_entry", f_empty_sea), ("sea_1", f_sea), ("sea_2", f_empty_sea)],
         template_store=tpl_store,
         jitter_scale=0.0,
         start_wall_ms=t0_ms,
@@ -848,6 +848,18 @@ async def test_island_floater_module_shared_capability_full_warehouse_short_circ
             }
             ctx.all_raw_full = full_state["is_full"]
             ctx.material_statuses_sampled = True
+            if ctx.fact_store is not None:
+                from backend.engine.core.contracts import FactScope
+                from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS
+
+                ctx.fact_store.set_fact(
+                    FACT_HUD_BASIC_MATERIALS,
+                    dict(ctx.material_statuses),
+                    scope=FactScope.WAVE,
+                    producer_task_id=task_id,
+                    observed_at_ms=ctx.now_ms(),
+                    day_key=ctx.day_key,
+                )
             return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
 
     registry = ModuleRegistry([_FakeWarehouseStub(), floater_mod])
@@ -876,9 +888,10 @@ async def test_island_floater_module_shared_capability_full_warehouse_short_circ
     cards_full = assembler.assemble_cards(ctx_full)
     assert set(cards_full.keys()) == {"资源"}
 
-    # Round 2: 未满仓首次运行 -> 开启 6 FPS SCStream 打捞漂浮物，退出必关流并落盘 15 分钟冷却
+    # Round 2: 未满仓首次运行（常规波次唤醒复位 WAVE 事实与 CYCLE 完成态）-> 开启 6 FPS SCStream 打捞漂浮物，退出必关流并落盘 15 分钟冷却
     full_state["is_full"] = False
     bundle.window._cursor = 0
+    sched_flt.on_wake_tick(now_ms=bundle.clock.now_ms(), is_regular_wake=True)
     out_scan, _ = await _run_flat_guarded_round(
         registry=registry,
         bundle=bundle,
@@ -968,6 +981,7 @@ async def test_stage6_three_modules_orchestration_priority_card_aggregation_and_
 
     tpl_store = VisionTemplateStore()
     f_sea_hud = _make_sea_frame_with_floater(tpl_store, 470, 960)
+    f_empty_sea_hud = _make_clean_hud_frame(tpl_store)
     f_hangup = _make_clean_hud_frame(tpl_store, extra_anchors=("hangup_close_x",))
 
     t_2015_ms = _shanghai_ms(2025, 12, 13, 20, 15)
@@ -980,7 +994,9 @@ async def test_stage6_three_modules_orchestration_priority_card_aggregation_and_
     )
 
     in_hangup = {"open": False}
+    floater_collected = {"done": False}
     orig_capture = bundle.window.capture_frame
+    orig_stream_frame = bundle.window.next_stream_frame
 
     def _dynamic_capture():
         base = orig_capture()
@@ -992,9 +1008,30 @@ async def test_stage6_three_modules_orchestration_priority_card_aggregation_and_
                 geometry=base.geometry,
                 sidebar_expanded=base.sidebar_expanded,
             )
+        if floater_collected["done"]:
+            return type(base)(
+                frame_bgr=f_empty_sea_hud.copy(),
+                timestamp_s=base.timestamp_s,
+                frame_id=f"{base.frame_id}_after_floater",
+                geometry=base.geometry,
+                sidebar_expanded=base.sidebar_expanded,
+            )
+        return base
+
+    def _dynamic_stream_frame(timeout_s: float = 1.0):
+        base = orig_stream_frame(timeout_s=timeout_s)
+        if base is not None and floater_collected["done"]:
+            return type(base)(
+                frame_bgr=f_empty_sea_hud.copy(),
+                timestamp_s=base.timestamp_s,
+                frame_id=f"{base.frame_id}_after_floater",
+                geometry=base.geometry,
+                sidebar_expanded=base.sidebar_expanded,
+            )
         return base
 
     bundle.window.capture_frame = _dynamic_capture  # type: ignore[method-assign]
+    bundle.window.next_stream_frame = _dynamic_stream_frame  # type: ignore[method-assign]
     orig_click = bundle.raw_input.click
 
     def _track_click(x: float, y: float, *, safe_radius_px=None, label: str = "") -> None:
@@ -1003,6 +1040,8 @@ async def test_stage6_three_modules_orchestration_priority_card_aggregation_and_
             in_hangup["open"] = True
         elif "idle_chest:close_modal" in label or "idle_chest:return_base" in label:
             in_hangup["open"] = False
+        elif label == "stage6:floater_collect":
+            floater_collected["done"] = True
 
     bundle.raw_input.click = _track_click  # type: ignore[method-assign]
 
@@ -1306,15 +1345,21 @@ async def test_island_floater_lazy_samples_basic_materials_when_all_stage3_switc
     store.complete_account_stop_sync(acc_full)
     store.begin_account_start(acc_not_full)
     await sink.activate_epoch(acc_not_full, "ep-flt-lazy-open")
+    f_empty_sea_open = _make_clean_hud_frame(tpl_store)
     bundle_open = build_offline_platform_ports(
-        frames=[("sea_hud_open", f_sea_hud)],
+        frames=[
+            ("sea_hud_open", f_empty_sea_open),
+            ("sea_hud_entry", f_empty_sea_open),
+            ("sea_hud_floater", f_sea_hud),
+            ("sea_hud_after", f_empty_sea_open),
+        ],
         template_store=tpl_store,
         jitter_scale=0.0,
         start_wall_ms=t0_ms,
         repeat_last=True,
     )
     bundle_open.ocr.register(
-        "sea_hud_open",
+        None,
         "basic_materials_bar",
         [
             OcrLine("鱼: 200/500", 0.99),

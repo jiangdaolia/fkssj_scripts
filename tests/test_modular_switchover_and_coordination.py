@@ -190,7 +190,13 @@ async def test_building_and_welfare_facility_bubbles_coordination_no_duplicate_c
     )
 
     tpl_store = VisionTemplateStore()
-    f_hud = _make_clean_hud_frame(tpl_store)
+    f_hud = np.full((REF_WIN_H, REF_WIN_W, 3), (35, 22, 12), dtype=np.uint8)
+    for name in tpl_store.clean_hud_anchor_names:
+        anchor = tpl_store.get_ui_anchor(name)
+        ah, aw = anchor.image_bgr.shape[:2]
+        cx, cy = anchor.roi.center
+        x1, y1 = max(0, cx - aw // 2), max(0, cy - ah // 2)
+        f_hud[y1 : y1 + ah, x1 : x1 + aw] = anchor.image_bgr
 
     bundle = build_offline_platform_ports(
         frames=[("hud", f_hud)],
@@ -198,24 +204,28 @@ async def test_building_and_welfare_facility_bubbles_coordination_no_duplicate_c
         jitter_scale=0.0,
         start_wall_ms=t0_ms,
     )
-    bundle.ocr.register(
-        None,
-        "training_smelter_bubble",
-        [OcrLine(text="可领取 经验", bbox=(360, 560, 520, 610), confidence=0.95)],
-    )
-    bundle.ocr.register(
-        None,
-        "basic_materials_bar",
-        [
-            "木材 50/50",
-            "塑料 50/50",
-            "碎布 50/50",
-            "鱼 50/50",
-            "废金属 50/50",
-            "玻璃 50/50",
-            "海藻 50/50",
-        ],
-    )
+
+    def _coord_ocr_resolver(_roi, _fid, roi_name, _bbox):
+        if roi_name == "training_smelter_bubble":
+            if any(c.label == "stage6:facility_bubbles:claim" for c in bundle.raw_input.clicks):
+                return []
+            return [OcrLine(text="可领取 经验", bbox=(360, 560, 520, 610), confidence=0.95)]
+        if roi_name == "basic_materials_bar":
+            return [
+                OcrLine(text=t, confidence=0.99)
+                for t in (
+                    "木材 50/50",
+                    "塑料 50/50",
+                    "碎布 50/50",
+                    "鱼 50/50",
+                    "废金属 50/50",
+                    "玻璃 50/50",
+                    "海藻 50/50",
+                )
+            ]
+        return []
+
+    bundle.ocr._resolver = _coord_ocr_resolver
     registry = build_default_module_registry()
     assembler = CardAssembler(registry)
     safety = SafetyRuntime(

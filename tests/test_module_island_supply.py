@@ -211,29 +211,39 @@ async def test_island_basic_top_bar_daily_calibration_and_five_substate_card_pro
     day1_ms = int(datetime(2025, 12, 13, 23, 55, 0, tzinfo=SHANGHAI_TZ).timestamp() * 1000)
     bundle = build_offline_platform_ports(
         frames=[
+            # Day 1 Round 1: safety HUD -> basic entry_gate -> cmd -> coll -> withdraw -> exit_gate
             ("d1_hud", clean_day1),
+            ("d1_basic_entry", clean_day1),
             ("d1_cmd", cmd_appoint),
             ("d1_coll", coll_info),
+            ("d1_basic_after", clean_day1),
+            ("d1_basic_exit", clean_day1),
+            # Day 1 Round 2: safety HUD (cached daily ledger, 0 calibration clicks)
             ("d1_r2_hud", clean_day1_round2),
+            # Day 2 Round 3: safety HUD -> basic entry_gate -> cmd -> coll -> withdraw -> exit_gate
             ("d2_hud", clean_day2),
+            ("d2_basic_entry", clean_day2),
             ("d2_cmd", cmd_appoint_day2),
             ("d2_coll", coll_info_day2),
+            ("d2_basic_after", clean_day2),
+            ("d2_basic_exit", clean_day2),
         ],
         template_store=tpl_store,
         jitter_scale=0.0,
         start_wall_ms=day1_ms,
     )
 
-    bundle.ocr.register(
-        "d1_hud",
-        "top_bar",
-        [
-            OcrLine("23级", 0.99),
-            OcrLine("战力 185.2万", 0.98),
-            OcrLine("钻石 16796", 0.99),
-            OcrLine("金币 420.5万", 0.99),
-        ],
-    )
+    for fid in ("d1_hud", "d1_basic_entry"):
+        bundle.ocr.register(
+            fid,
+            "top_bar",
+            [
+                OcrLine("23级", 0.99),
+                OcrLine("战力 185.2万", 0.98),
+                OcrLine("钻石 16796", 0.99),
+                OcrLine("金币 420.5万", 0.99),
+            ],
+        )
     bundle.ocr.register(
         "d1_cmd",
         "command_center_appoint",
@@ -254,16 +264,17 @@ async def test_island_basic_top_bar_daily_calibration_and_five_substate_card_pro
             OcrLine("金币 421.0万", 0.99),
         ],
     )
-    bundle.ocr.register(
-        "d2_hud",
-        "top_bar",
-        [
-            OcrLine("24级", 0.99),
-            OcrLine("战力 192.0万", 0.98),
-            OcrLine("钻石 16896", 0.99),
-            OcrLine("金币 510.0万", 0.99),
-        ],
-    )
+    for fid in ("d2_hud", "d2_basic_entry"):
+        bundle.ocr.register(
+            fid,
+            "top_bar",
+            [
+                OcrLine("24级", 0.99),
+                OcrLine("战力 192.0万", 0.98),
+                OcrLine("钻石 16896", 0.99),
+                OcrLine("金币 510.0万", 0.99),
+            ],
+        )
     bundle.ocr.register(
         "d2_cmd",
         "command_center_appoint",
@@ -469,8 +480,12 @@ async def test_island_building_collector_and_facility_bubbles_5h_cooldown_and_de
 
     def _ocr_resolver(_roi_bgr: Any, _frame_id: str, roi_name: str, _roi_bbox: Any) -> list[OcrLine]:
         if roi_name == "resource_collector_bubble":
+            if any(c.label == "stage1:claim_resource_collector" for c in bundle.raw_input.clicks):
+                return []
             return [OcrLine("可领取", 0.99)] if collector_available["yes"] else []
         if roi_name == "training_smelter_bubble":
+            if any(c.label == "stage6:facility_bubbles:claim" for c in bundle.raw_input.clicks):
+                return []
             return [OcrLine("可领取 英雄经验", 0.99)]
         return []
 
@@ -1321,32 +1336,37 @@ async def test_island_gather_7_row_watermark_gap_triggers_oxygen_exit_return_hud
     bundle_b = build_offline_platform_ports(
         frames=[
             ("hud_gate", f_hud),
+            # 拾荒：entry_gate(复采 7 行水位) + 4 步导航 + 记忆态旋转齿轮 + 1 次轮询达标 + withdraw + exit_gate 复采真实差额
             ("hud_init", f_hud),
-            # 拾荒：4 步导航 + 记忆态旋转齿轮 + 1 次轮询达标 + 退回干净 HUD 复采真实差额
             ("salvage_storage", f_modal),
             ("salvage_go_get", f_modal),
             ("salvage_centered", f_hud),
             ("salvage_entry", f_sub_a),
             ("salvage_mad_spin", f_sub_b),
             ("salvage_poll_1", f_sub_a),
+            ("salvage_wd_check", f_sub_a),
             ("hud_after_salvage_back", f_hud),
             ("hud_after_salvage_gate", f_hud),
-            # 钓鱼：4 步导航 + 记忆态旋转齿轮 + 1 次轮询满仓 + 退回干净 HUD 复采真实差额
+            # 钓鱼：entry_gate + 4 步导航 + 记忆态旋转齿轮 + 1 次轮询满仓 + withdraw + exit_gate 复采真实差额
+            ("fish_entry_gate", f_hud),
             ("fish_storage", f_modal),
             ("fish_go_get", f_modal),
             ("fish_centered", f_hud),
             ("fish_entry", f_sub_a),
             ("fish_mad_spin", f_sub_b),
             ("fish_poll_1", f_sub_a),
+            ("fish_wd_check", f_sub_a),
             ("hud_after_fish_back", f_hud),
             ("hud_after_fish_gate", f_hud),
-            # 潜水：4 步导航 + 记忆态旋转齿轮 + 氧气归零撤回 + 退回干净 HUD 复采真实差额
+            # 潜水：entry_gate + 4 步导航 + 记忆态旋转齿轮 + 氧气归零撤回 + withdraw + exit_gate 复采真实差额
+            ("dive_entry_gate", f_hud),
             ("dive_storage", f_modal),
             ("dive_go_get", f_modal),
             ("dive_centered", f_hud),
             ("dive_entry", f_sub_a),
             ("dive_mad_spin", f_sub_b),
             ("dive_o2_zero", f_sub_a),
+            ("dive_wd_check", f_sub_a),
             ("hud_after_dive_back", f_hud),
             ("hud_after_dive_gate", f_hud),
         ],
@@ -1488,12 +1508,15 @@ async def test_island_gather_7_row_watermark_gap_triggers_oxygen_exit_return_hud
     assert ctx_b.stock["废金属"] == 265
     assert ctx_b.stock["海藻"] == 140
 
+    assert runs_by_scene["拾荒"].gained.get("木材") == 200
     gather_descs = " | ".join(
         str(st.emitted_event.get("desc", ""))
         for st in steps_b
         if st.emitted_event is not None and st.emitted_event.get("module") == "资源"
     )
-    assert "木材+200" in gather_descs
+    assert "拾荒补采结束（满仓撤回）" in gather_descs
+    cards_b = CardAssembler(reg_b).assemble_cards(ctx_b)
+    assert "木材+200" in cards_b["资源"]["latest"]["desc"]
     bundle_b.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
     # --- 场景 C：返基地遭遇未知强遮挡导致干净 HUD 门禁失败 -> 穿透触发安全熔断并立即阻断阶段 4-6 ---
@@ -1574,9 +1597,9 @@ async def test_island_gather_7_row_watermark_gap_triggers_oxygen_exit_return_hud
         if roi_name == "basic_materials_bar":
             return [OcrLine("碎布: 100/500", 0.99), OcrLine("鱼: 100/500", 0.99)]
         if roi_name == "resource_storage_title":
-            return [OcrLine("资源储量", 0.99)]
+            return [OcrLine("资源储量", 0.99)] if ui_state["panel"] == "gather_storage" else []
         if roi_name == "go_get_modal_title":
-            return [OcrLine("获取途径", 0.99)]
+            return [OcrLine("获取途径", 0.99)] if ui_state["panel"] == "gather_go_get" else []
         if roi_name == "salvage_header":
             return [OcrLine("拾荒收获", 0.99)]
         if roi_name == "salvage_center":
@@ -1943,6 +1966,8 @@ async def test_all_five_upstream_supply_modules_4_checkpoints_blackboard_isolati
         if roi_name == "factory_slot1_countdown":
             return [OcrLine("可领取", 0.99)]
         if roi_name == "resource_collector_bubble":
+            if any(c.label == "stage1:claim_resource_collector" for c in bundle.raw_input.clicks):
+                return []
             return [OcrLine("可领取", 0.99)]
         if roi_name == "basic_materials_bar":
             cloth_owned = 500 if ui_state["salvage_done"] else 200
@@ -1959,9 +1984,9 @@ async def test_all_five_upstream_supply_modules_4_checkpoints_blackboard_isolati
                 OcrLine("海藻: 500/500 已满仓", 0.99),
             ]
         if roi_name == "resource_storage_title":
-            return [OcrLine("资源储量", 0.99)]
+            return [OcrLine("资源储量", 0.99)] if ui_state["panel"] == "gather_storage" else []
         if roi_name == "go_get_modal_title":
-            return [OcrLine("获取途径", 0.99)]
+            return [OcrLine("获取途径", 0.99)] if ui_state["panel"] == "gather_go_get" else []
         if roi_name == "salvage_header":
             return [OcrLine("拾荒收获", 0.99)]
         if roi_name == "salvage_capsules":
@@ -1969,6 +1994,8 @@ async def test_all_five_upstream_supply_modules_4_checkpoints_blackboard_isolati
                 return [OcrLine("300", 0.99, bbox=(610, 355, 680, 385))]
             return []
         if roi_name == "training_smelter_bubble":
+            if any(c.label == "stage6:facility_bubbles:claim" for c in bundle.raw_input.clicks):
+                return []
             return [OcrLine("可领取 英雄经验", 0.99)]
         return []
 

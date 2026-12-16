@@ -59,6 +59,36 @@ def _make_sea_frame_with_floater(cx: int = 470, cy: int = 960) -> np.ndarray:
     return frame
 
 
+def _make_clean_sea_frame(store: VisionTemplateStore, *, with_floater: bool = False, cx: int = 470, cy: int = 960) -> np.ndarray:
+    """合成带干净 HUD 四锚点的标准 894×1674 蓝海背景，可选在 open_sea 安全带绘制真实漂浮物。"""
+    if with_floater:
+        frame = _make_sea_frame_with_floater(cx, cy)
+    else:
+        sea_hsv = np.full((REF_WIN_H, REF_WIN_W, 3), (106, 150, 198), dtype=np.uint8)
+        frame = cv2.cvtColor(sea_hsv, cv2.COLOR_HSV2BGR)
+    for name in store.clean_hud_anchor_names:
+        _paste_anchor(frame, store, name)
+    return frame
+
+
+def _full_material_statuses() -> dict:
+    from backend.engine.pipeline_types import BasicMaterialStatus
+
+    scene_map = {
+        "鱼": "钓鱼",
+        "塑料": "拾荒",
+        "木材": "拾荒",
+        "碎布": "拾荒",
+        "废金属": "潜水",
+        "玻璃": "潜水",
+        "海藻": "潜水",
+    }
+    return {
+        mat: BasicMaterialStatus(material=mat, scene=scene, owned=50, cap=50, is_full=True)
+        for mat, scene in scene_map.items()
+    }
+
+
 def _create_accounts_and_sink(tmp_path: Path) -> tuple[StateStore, EngineSink, int, int, int]:
     """创建 2 个真实引擎角色 + 1 个模拟引擎角色用于验证兑换码双域隔离与全局过期熔断。"""
     store = StateStore(tmp_path / "stage6.db")
@@ -128,6 +158,18 @@ async def _run_modular_stage6(
         ledger=ledger,
         clock_fn=bundle.ports.clock.now_ms,
     )
+    if all_raw_full:
+        from backend.engine.core.contracts import FactScope
+        from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS
+
+        scheduler.fact_store.set_fact(
+            FACT_HUD_BASIC_MATERIALS,
+            _full_material_statuses(),
+            scope=FactScope.WAVE,
+            observed_at_ms=bundle.clock.now_ms(),
+            day_key=format_shanghai_day(bundle.clock.now_ms()),
+            producer_task_id="test.stage6_hud_baseline",
+        )
     ctx = CycleContext(
         account_id=account_id,
         epoch=safety.epoch,
@@ -139,6 +181,7 @@ async def _run_modular_stage6(
         safety=safety,
         floater_scan_frames=floater_scan_frames,
         all_raw_full=all_raw_full,
+        material_statuses=_full_material_statuses() if all_raw_full else {},
         material_statuses_sampled=True,
         registered_module_ids=frozenset(registry.module_ids),
     )
@@ -157,15 +200,16 @@ async def test_stage6_floaters_6fps_stream_15min_cooldown_and_full_warehouse_ski
 
     store, sink, acc_id, _, _ = _create_accounts_and_sink(tmp_path)
     tpl_store = VisionTemplateStore()
-    f_sea = _make_sea_frame_with_floater(470, 960)
-    f_empty_sea = cv2.cvtColor(
-        np.full((REF_WIN_H, REF_WIN_W, 3), (106, 150, 198), dtype=np.uint8),
-        cv2.COLOR_HSV2BGR,
-    )
+    f_sea = _make_clean_sea_frame(tpl_store, with_floater=True, cx=470, cy=960)
+    f_empty_sea = _make_clean_sea_frame(tpl_store, with_floater=False)
 
     t0_ms = _shanghai_ms(2025, 12, 13, 14, 0)
     bundle = build_offline_platform_ports(
-        frames=[("sea_1", f_sea), ("sea_2", f_empty_sea)],
+        frames=[
+            ("hud_scan_entry", f_empty_sea),
+            ("sea_1", f_sea),
+            ("sea_2", f_empty_sea),
+        ],
         template_store=tpl_store,
         jitter_scale=0.0,
         start_wall_ms=t0_ms,
@@ -257,8 +301,9 @@ async def test_stage6_idle_chest_facility_bubbles_5h_cooldown_free_trials_zero_d
     store, sink, acc_id, _, _ = _create_accounts_and_sink(tmp_path)
     tpl_store = VisionTemplateStore()
     f_base = np.full((REF_WIN_H, REF_WIN_W, 3), (90, 100, 110), dtype=np.uint8)
+    for name in tpl_store.clean_hud_anchor_names:
+        _paste_anchor(f_base, tpl_store, name)
     _paste_anchor(f_base, tpl_store, "hangup_close_x")
-    _paste_anchor(f_base, tpl_store, "red_back_btn")
 
     # 初始时刻：2025-12-13 20:30 Asia/Shanghai（21:00 之前！）
     t_2030_ms = _shanghai_ms(2025, 12, 13, 20, 30)
@@ -272,11 +317,17 @@ async def test_stage6_idle_chest_facility_bubbles_5h_cooldown_free_trials_zero_d
 
     # 模拟三本试炼状态：heroExp 剩 1 次免费后变 💎 50 陷阱；forge 初始即 💎 50；petExp 初始即 📺 免费广告陷阱
     trial_sweeps_seen = {"heroExp": 0}
+    facility_bubble_clicks_baseline = {"count": 0}
 
     def _ocr_resolver(roi_bgr, frame_id, roi_name, roi_bbox):
         if roi_name == "idle_chest_modal":
             return [OcrLine("挂机时间: 05:30:00", 0.99)]
         if roi_name == "training_smelter_bubble":
+            cur_claims = sum(
+                1 for c in bundle.raw_input.clicks if c.label == "stage6:facility_bubbles:claim"
+            )
+            if cur_claims > facility_bubble_clicks_baseline["count"]:
+                return []
             return [OcrLine("可领取 英雄经验", 0.99)]
         if roi_name == "trial_heroExp_sweep_btn":
             if trial_sweeps_seen["heroExp"] == 0:
@@ -387,6 +438,9 @@ async def test_stage6_idle_chest_facility_bubbles_5h_cooldown_free_trials_zero_d
     # Round 4 跨日重置 @ 2025-12-14 04:30（推进 6.5 小时，跨过 Asia/Shanghai 00:00 且超过 6h 冷却上限）
     bundle.clock.advance(6.5 * 3600.0)
     trial_sweeps_seen["heroExp"] = 0
+    facility_bubble_clicks_baseline["count"] = sum(
+        1 for c in bundle.raw_input.clicks if c.label == "stage6:facility_bubbles:claim"
+    )
     c4 = await _run_modular_stage6(
         bundle=bundle,
         safety=safety,
