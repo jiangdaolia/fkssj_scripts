@@ -224,6 +224,36 @@ def test_humanized_input_action_and_instant_craft_pauses_include_lognormal_and_l
     assert clock.monotonic() == pytest.approx(sum(action_samples) + sum(craft_samples))
 
 
+def test_humanized_input_new_default_rhythm_bounds() -> None:
+    """拟人化节奏新默认值贴近真人利索手速、去掉 3.8s 发呆长尾，同时保留自然随机性。"""
+    from backend.vision.calibration import DEFAULT_CALIBRATION
+    from backend.vision.humanized_input import HumanizedInputConfig, HumanizedInputDriver
+
+    cfg = HumanizedInputConfig()
+    assert cfg.action_lognorm_mu == -1.75
+    assert cfg.action_lognorm_sigma == 0.35
+    assert cfg.action_pause_bounds_s == (0.07, 0.32)
+    assert cfg.wander_probability == 0.015
+    assert cfg.wander_range_s == (0.6, 1.3)
+    assert cfg.instant_craft_interval_s == (0.15, 0.28)
+
+    spy = _SpyInputDriver()
+    clock = _StubClock()
+    driver = HumanizedInputDriver(
+        inner=spy,
+        calibration=DEFAULT_CALIBRATION,
+        clock=clock,
+        config=HumanizedInputConfig(jitter_scale=1.0),
+        rng=random.Random(20251216),
+    )
+    action_samples = [driver.pause_action() for _ in range(200)]
+    # 对数正态停顿被 clamp 在 [0.07, 0.32]，最多叠加一次 [0.6, 1.3] 长尾 -> 上限 1.62
+    assert all(0.07 <= s <= 1.62 for s in action_samples)
+    assert any(s <= 0.32 for s in action_samples)
+    craft_samples = [driver.pause_instant_craft() for _ in range(100)]
+    assert all(0.15 <= s <= 0.28 for s in craft_samples)
+
+
 def test_bezier_drag_curves_with_variable_speed_and_guarantees_mouse_up_on_interrupt() -> None:
     """贝塞尔拖拽在中断信号到来时立即终止后续移动，并保证自动补发 mouseUp 释放按压态。"""
     from backend.vision.calibration import DEFAULT_CALIBRATION

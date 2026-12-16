@@ -49,12 +49,12 @@ class HumanizedInputConfig:
 
     jitter_scale: float = 1.0
     default_safe_radius_px: float = 8.0
-    action_lognorm_mu: float = -1.2
-    action_lognorm_sigma: float = 0.45
-    action_pause_bounds_s: tuple[float, float] = (0.12, 1.15)
-    wander_probability: float = 0.06
-    wander_range_s: tuple[float, float] = (1.6, 3.8)
-    instant_craft_interval_s: tuple[float, float] = (0.16, 0.34)
+    action_lognorm_mu: float = -1.75
+    action_lognorm_sigma: float = 0.35
+    action_pause_bounds_s: tuple[float, float] = (0.07, 0.32)
+    wander_probability: float = 0.015
+    wander_range_s: tuple[float, float] = (0.6, 1.3)
+    instant_craft_interval_s: tuple[float, float] = (0.15, 0.28)
     drag_duration_range_s: tuple[float, float] = (0.32, 0.58)
     drag_steps: int = 12
     drag_end_dwell_s: float = 0.08
@@ -305,6 +305,10 @@ class HumanizedInputDriver:
         lo, hi = self.config.instant_craft_interval_s
         duration = self.rng.uniform(lo, hi) * self.config.jitter_scale
         return self.sleep_interruptible(duration)
+
+    def sleep_instant_craft_interval(self) -> float:
+        """工厂批量秒产连点的节流停顿别名（与 `pause_instant_craft` 同源，供调用方按名探测）。"""
+        return self.pause_instant_craft()
 
     # ------------------------------------------------------------------
     # InputDriver Protocol implementation
