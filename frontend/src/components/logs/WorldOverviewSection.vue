@@ -4,6 +4,13 @@ import {
   WORLD_SECTION_DEFINITIONS,
   formatCountdownOrFrozen,
 } from '../../engine/logDrawerDomain'
+import {
+  formatFleetDurability,
+  formatFleetPower,
+  formatRadarLevelBadge,
+  formatRadarLevelProgress,
+  getRadarClaimableCount,
+} from '../../engine/worldOverviewDomain'
 import type { WorldSectionKey } from '../../types/logDrawer'
 import WorldMapCanvas from './WorldMapCanvas.vue'
 
@@ -122,9 +129,9 @@ function getSectionObj(key: WorldSectionKey): { known: boolean; data: Record<str
             class="ws-row"
           >
             <strong>{{ f.name || f.id }}</strong>
-            <span>战力 {{ f.powerText || f.power }}</span>
-            <span>耐久 {{ f.durability }}/{{ f.maxDurability }}</span>
-            <span class="ws-muted">{{ f.movement || f.state }}</span>
+            <span>战力 {{ formatFleetPower(f) }}</span>
+            <span>耐久 {{ formatFleetDurability(f) }}</span>
+            <span class="ws-muted">{{ f.movement || f.state || '' }}</span>
           </div>
         </template>
         <div v-else class="ws-empty">暂无舰队同步数据</div>
@@ -243,17 +250,24 @@ function getSectionObj(key: WorldSectionKey): { known: boolean; data: Record<str
         <div class="ws-box-title">
           <span>7. 联盟情报</span>
           <span v-if="getSectionObj('radar').known" class="ws-badge">
-            雷达 Lv.{{ getSectionObj('radar').data.level ?? 1 }}
+            {{ formatRadarLevelBadge(getSectionObj('radar').data) }}
           </span>
         </div>
         <template v-if="getSectionObj('radar').known">
+          <div class="ws-subline">
+            升级进度 {{ formatRadarLevelProgress(getSectionObj('radar').data) }}
+            · 下次刷新: {{ formatCd(getSectionObj('radar').data.nextRefreshAt) }}
+            <template v-if="getRadarClaimableCount(getSectionObj('radar').data) !== null">
+              · 待领奖 {{ getRadarClaimableCount(getSectionObj('radar').data) }}
+            </template>
+          </div>
           <div
             v-for="rd in getSectionObj('radar').data.items || []"
             :key="rd.id"
             class="ws-row"
           >
-            <strong>{{ rd.title }}</strong>
-            <span>{{ rd.stateName }}</span>
+            <strong>{{ rd.title || '未识别情报' }}</strong>
+            <span>{{ rd.stateName || '--' }}</span>
             <span v-if="rd.endsAt" class="ws-muted">{{ formatCd(rd.endsAt) }}</span>
           </div>
         </template>

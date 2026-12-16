@@ -169,6 +169,17 @@
       "island.gather.fishing",
       "island.gather.diving",
       "island.floater"
+    ],
+    "世界": [
+      "world.fleet",
+      "world.report",
+      "world.treasureLoot",
+      "world.chipMine",
+      "world.worldBoss",
+      "world.pirate",
+      "world.radar",
+      "world.resField",
+      "cityWar.core"
     ]
   }
 }
