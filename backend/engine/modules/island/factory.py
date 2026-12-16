@@ -90,6 +90,7 @@ from backend.engine.modules.island._supply_helpers import (
 from backend.engine.modules.island._vision_helpers import sleep_preemptible
 from backend.engine.idle_restock_planner import (
     DEFAULT_IDLE_RESTOCK_MAX_ROUNDS,
+    DEFAULT_IDLE_RESTOCK_RESERVE_SLOTS,
     EXCLUDED_IDLE_RESTOCK_BUILDINGS,
     plan_idle_restock_round,
     resolve_idle_restock_targets,
@@ -1326,6 +1327,7 @@ def _factory_progress_skip_decision(
         recipes=ctx.recipes,
         observed_instant_items=effective_instant,
         reserved_free_slot_buildings=pending_bldgs,
+        reserve_free_slots=DEFAULT_IDLE_RESTOCK_RESERVE_SLOTS,
     )
 
 
@@ -1572,6 +1574,43 @@ def _withdraw_factory_panel_common(
         RED_BACK_PT[1],
         label=close_label,
     )
+
+
+def _claim_visible_bubble_before_leave_fac(
+    ctx: TaskExecutionContext | CycleContext,
+    frame: CapturedFrame | None,
+    *,
+    official_name: str,
+    collect_allowed: bool = True,
+    label_prefix: str = "task_idle_restock",
+) -> CapturedFrame | None:
+    """切换工厂或关闭面板前顺手收取当前画面可见的 `可领取` 气泡（纯 UI 动作，绝不参与任何判类）。
+
+    严格最多点 1 下（不循环）：无气泡则 0 点击直接返回；有气泡则点 1 下收起并重拍一帧返回。
+    """
+    if not collect_allowed or frame is None:
+        return frame
+    claim_lines = ocr_roi(
+        ctx, frame, FACTORY_CLAIMABLE_ROI, roi_name="factory_claimable"  # type: ignore[arg-type]
+    )
+    claim_text = "".join(line.text for line in claim_lines)
+    if ("可领取" not in claim_text) and ("领取" not in claim_text):
+        return frame
+    base_settle = _post_click_settle_s_fac(ctx)
+    settle_s = max(0.35, base_settle) if _is_live_rhythm_fac(ctx) else base_settle
+    clicked = _click_verified_fac(
+        ctx,
+        frame,
+        anchor_name="factory_claimable",
+        expected_pt=FACTORY_CLAIMABLE_PT,
+        panel_verified=True,
+        label=f"{label_prefix}:claim_before_leave:{official_name}",
+        safe_radius_px=4.0,
+        settle_s=settle_s,
+    )
+    if not clicked:
+        return frame
+    return capture_frame(ctx)  # type: ignore[arg-type]
 
 
 def _step_factory_ring_common(
@@ -5037,7 +5076,10 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                 ctx.recipes, official_name
             )
             bldg_scroll_state: dict[str, bool] = {"row3": False}
-            min_reserved_slots = 1 if official_name in pending_bldgs else 0
+            min_reserved_slots = max(
+                DEFAULT_IDLE_RESTOCK_RESERVE_SLOTS,
+                1 if official_name in pending_bldgs else 0,
+            )
             produced_qty = 0
             inventory_recalibrated = False
             round_blocked_items: set[str] = set()
@@ -5393,6 +5435,9 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                 if ctx.should_preempt():
                     preempted_now = True
                     break
+
+            if produced_qty > 0 and not preempted_now:
+                current_frame = capture_frame(ctx)  # type: ignore[arg-type]
 
             return produced_qty, inventory_recalibrated
 
@@ -6379,6 +6424,8 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                             observed_instant_items=tuple(bldg_observed_instant),
                         )
                         persist_factory_progress_state(ctx, state)
+                        if not preempted_now:
+                            latest_panel_frame = capture_frame(ctx)  # type: ignore[arg-type]
 
                 if not first_pass:
                     second_pass_need_visit.discard(official_name)
@@ -6391,6 +6438,17 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                 # 次轮需核对的建筑全部核对完毕：立即结束 Step 1，进入统一稳态收工闭环，绝不空按剩余箭头
                 if not first_pass and not second_pass_need_visit:
                     break
+
+                latest_panel_frame = (
+                    _claim_visible_bubble_before_leave_fac(
+                        ctx,
+                        latest_panel_frame,
+                        official_name=official_name,
+                        collect_allowed=collect_allowed,
+                    )
+                    or latest_panel_frame
+                )
+                current_frame = latest_panel_frame
 
                 if not _step_factory_ring_common(
                     ctx,
@@ -6508,6 +6566,25 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
 
                     if current_frame is None:
                         break
+                    cur_pol = (
+                        fac_proj.get_building(current_building)
+                        if current_building
+                        else None
+                    )
+                    cur_collect_allowed = (
+                        bool(cur_pol.collect_enabled)
+                        if cur_pol is not None
+                        else bool(fac_proj.gain_enabled)
+                    )
+                    current_frame = (
+                        _claim_visible_bubble_before_leave_fac(
+                            ctx,
+                            current_frame,
+                            official_name=current_building or "unknown",
+                            collect_allowed=cur_collect_allowed,
+                        )
+                        or current_frame
+                    )
                     if not _step_factory_ring_common(
                         ctx,
                         loop_direction,
@@ -6663,6 +6740,28 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                 # (3) 整轮零进展即停（含未发生库存校准时）
                 if pass_produced <= 0 and not pass_recalibrated:
                     break
+
+        # 离开最后一座工厂关闭面板前：若当前面板仍可见「可领取」气泡，顺手收 1 下（纯 UI 动作，绝不判类）
+        if not preempted_now and current_frame is not None:
+            last_pol = (
+                fac_proj.get_building(current_building)
+                if current_building
+                else None
+            )
+            last_collect_allowed = (
+                bool(last_pol.collect_enabled)
+                if last_pol is not None
+                else bool(fac_proj.gain_enabled)
+            )
+            current_frame = (
+                _claim_visible_bubble_before_leave_fac(
+                    ctx,
+                    current_frame,
+                    official_name=current_building or "unknown",
+                    collect_allowed=last_collect_allowed,
+                )
+                or current_frame
+            )
 
         if newly_observed_instant:
             await _append_observed_instant_items(ctx, sorted(newly_observed_instant))

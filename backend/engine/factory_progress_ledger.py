@@ -454,6 +454,7 @@ def should_skip_factory_visit(
     recipes=None,
     observed_instant_items=None,
     reserved_free_slot_buildings=None,
+    reserve_free_slots: int = 1,
 ) -> FactoryVisitSkipDecision:
     if not state.dynamic.calibrated or state.dynamic.dirty_reason:
         return FactoryVisitSkipDecision(
@@ -462,6 +463,7 @@ def should_skip_factory_visit(
     inventory = dict(state.dynamic.stock)
     inventory.update(available_inventory or {})
     reserved = set(reserved_free_slot_buildings or ())
+    base_reserve = max(0, int(reserve_free_slots))
     permanent = set(state.permanent.permanent_instant_items)
     projections = {}
     needed = []
@@ -488,13 +490,28 @@ def should_skip_factory_visit(
         in_progress = dict(p.predicted_completed)
         for item in p.predicted_remaining_slots:
             in_progress[item] = in_progress.get(item, 0) + 1
-        free = p.predicted_free_slots - (1 if building in reserved else 0)
-        can_make = any(
-            inventory.get(item, 0) + in_progress.get(item, 0)
-            < stock_targets.get(item, 0)
-            for item in items
-        )
-        if free > 0 and can_make:
+        effective_reserve = max(base_reserve, 1 if building in reserved else 0)
+        usable_long_free = max(0, p.predicted_free_slots - effective_reserve)
+        has_instant_gap = False
+        has_long_gap = False
+        for item in items:
+            if (
+                inventory.get(item, 0) + in_progress.get(item, 0)
+                >= stock_targets.get(item, 0)
+            ):
+                continue
+            if is_item_instant_under_daily(
+                item,
+                state,
+                observed_instant_items=observed_instant_items,
+                recipes=recipes,
+            ):
+                has_instant_gap = True
+            else:
+                has_long_gap = True
+        if (p.predicted_free_slots > 0 and has_instant_gap) or (
+            usable_long_free > 0 and has_long_gap
+        ):
             # Ingredient sufficiency is unknown at this abstraction; conservatively visit.
             needed.append(building)
     return FactoryVisitSkipDecision(

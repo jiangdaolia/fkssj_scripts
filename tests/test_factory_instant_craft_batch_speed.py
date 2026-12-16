@@ -1838,6 +1838,318 @@ def test_empty_queue_boundary_probe_fills_known_instant_before_probing_longer_un
     assert fp.dynamic.stock["碎布"] == expected_rag
 
 
+def test_idle_restock_always_reserves_one_empty_slot_5_of_6_and_zero_click_skips() -> None:
+    """场景 6：全工厂长耗时常驻留 1 空槽（5/6 满槽）+ 5/6 时次轮 0 点击跳过，第 1 槽到期成 4/6 才进厂。"""
+    from backend.engine.factory_progress_ledger import (
+        BuildingQueueState,
+        should_skip_factory_visit,
+    )
+    from backend.engine.idle_restock_planner import (
+        DEFAULT_IDLE_RESTOCK_RESERVE_SLOTS,
+        plan_idle_restock_round,
+    )
+    from backend.engine.scheduling_projector import project_scheduling_config
+
+    assert DEFAULT_IDLE_RESTOCK_RESERVE_SLOTS == 1
+
+    cfg = _default_cfg()
+    cfg["island"]["factory"]["enabled"] = True
+    cfg["island"]["factory"]["produce"] = True
+    cfg["island"]["factory"]["keepStock"] = 50
+    cfg["island"]["factory"]["disabledFactories"] = ["种子厂", "军工厂"]
+    proj = project_scheduling_config(cfg)
+
+    # 1) 6 槽空厂、无任何 pending_gap_buildings -> 长耗时木板最多排 5 槽（留 1 空槽 5/6）
+    plan_6 = plan_idle_restock_round(
+        proj,
+        DEFAULT_RECIPE_CATALOG,
+        inventory={"木材": 500, "废金属": 500, "塑料": 500, "木板": 0},
+        in_progress={},
+        free_queue_slots_by_building={"建材厂": 6},
+        instant_items=set(),
+        building_levels={"建材厂": 1},
+        unlocked_items_by_building={"建材厂": ("木板",)},
+    )
+    board_acts = [a for a in plan_6.actions if a.item == "木板"]
+    assert len(board_acts) == 1
+    assert board_acts[0].quantity == 5
+    assert plan_6.projected_free_queue_slots["建材厂"] == 1
+
+    # 2) 仅剩 1 空槽（5/6）-> 长耗时不再排产；但同厂秒产缺口依然允许排产！
+    plan_1_long = plan_idle_restock_round(
+        proj,
+        DEFAULT_RECIPE_CATALOG,
+        inventory={"木材": 500, "废金属": 500, "塑料": 500, "木板": 0},
+        in_progress={"木板": 5},
+        free_queue_slots_by_building={"建材厂": 1},
+        instant_items=set(),
+        building_levels={"建材厂": 1},
+        unlocked_items_by_building={"建材厂": ("木板",)},
+    )
+    assert [a for a in plan_1_long.actions if a.item == "木板"] == []
+    assert plan_1_long.skipped_reasons.get("木板") == "reserved_empty_slot"
+
+    plan_1_inst = plan_idle_restock_round(
+        proj,
+        DEFAULT_RECIPE_CATALOG,
+        inventory={"碎布": 500, "布匹": 40},
+        in_progress={"长绳": 5},
+        free_queue_slots_by_building={"材料厂": 1},
+        instant_items={"布匹"},
+        building_levels={"材料厂": 2},
+        unlocked_items_by_building={"材料厂": ("布匹", "长绳")},
+    )
+    assert any(a.item == "布匹" and a.is_instant and a.quantity == 10 for a in plan_1_inst.actions)
+
+    # 3) should_skip_factory_visit：全厂 5/6（free_slots == 1）且无到期/无秒产缺口 -> 0 点击跳过！
+    #    待第 1 槽到期完工后 free_slots == 2 -> 立即返回 should_skip=False 进厂补第 5 槽。
+    now_ms = 1_000_000
+    fp = AccountFactoryProgressState(
+        account_id=1,
+        daily=FactoryDailyCalibration(
+            day_key="2026-12-17",
+            observed_effective_durations_s={"木板": 600.0},
+            daily_non_instant_items={"木板"},
+        ),
+        dynamic=FactoryDynamicProgress(
+            calibrated=True,
+            stock={"木板": 10},
+            buildings={
+                "建材厂": BuildingQueueState(
+                    official_name="建材厂",
+                    queue_slots=("木板", "木板", "木板", "木板", "木板"),
+                    slot1_remaining_s=300.0,
+                    recorded_at_ms=now_ms,
+                    queue_capacity=6,
+                    level=1,
+                )
+            },
+        ),
+    )
+    dec_full_5_of_6 = should_skip_factory_visit(
+        fp,
+        now_ms=now_ms + 60_000,  # 仅过 60s，第 1 槽未到期，仍是 5/6（free_slots == 1）
+        target_items_by_building={"建材厂": ("木板",)},
+        stock_targets={"木板": 50},
+        recipes=DEFAULT_RECIPE_CATALOG,
+    )
+    assert dec_full_5_of_6.should_skip is True
+    assert dec_full_5_of_6.reason == "no_work_due"
+
+    dec_after_complete = should_skip_factory_visit(
+        fp,
+        now_ms=now_ms + 305_000,  # 305s 后第 1 槽完工，变成 4/6（free_slots == 2）
+        target_items_by_building={"建材厂": ("木板",)},
+        stock_targets={"木板": 50},
+        recipes=DEFAULT_RECIPE_CATALOG,
+    )
+    assert dec_after_complete.should_skip is False
+    assert "建材厂" in dec_after_complete.buildings_needing_visit
+
+
+def test_claim_visible_bubble_before_leave_clicks_once_before_switch_and_close_without_promoting_instant() -> None:
+    """场景 7：切厂（点 <）前与关面板前若可见「可领取」气泡，先点 1 下收起且绝不误标秒产；无气泡时 0 额外点击。"""
+    from backend.engine.factory_progress_bridge import resolve_factory_progress_state
+
+    # --- (A) 有气泡场景：建材厂切到材料厂前先收 1 下，最后离开材料厂关面板前再收 1 下，绝不晋升永久秒产表 ---
+    tpl_store = VisionTemplateStore()
+    hud_frame = synthesize_clean_hud_frame(tpl_store)
+    fac_frame = _make_factory_panel_frame(tpl_store)
+    reg = ModuleRegistry([IslandFactoryModule()])
+    cfg = _default_cfg()
+    cfg["island"]["factory"]["enabled"] = True
+    cfg["island"]["factory"]["gain"] = True
+    cfg["island"]["factory"]["produce"] = True
+    cfg["island"]["factory"]["keepStock"] = 50
+    cfg["island"]["factory"]["disabledFactories"] = ["种子厂", "军工厂"]
+
+    ring = [("建材厂", 1), ("材料厂", 2)]
+    harness = build_contract_offline_context(
+        frames=[("hud", hud_frame)],
+        registry=reg,
+        template_store=tpl_store,
+        desired_config=cfg,
+    )
+    st: dict[str, Any] = {
+        "screen": "hud",
+        "ring_idx": 0,
+        "bubble_by_bldg": {"建材厂": False, "材料厂": False},
+        "produced_in_bldg": set(),
+    }
+    orig_cap = harness.bundle.window.capture_frame
+    orig_click = harness.bundle.raw_input.click
+
+    def _cap():
+        base = orig_cap()
+        img = fac_frame if st["screen"] == "factory" else hud_frame
+        return type(base)(
+            frame_bgr=img,
+            timestamp_s=base.timestamp_s,
+            frame_id=f"cbl_{st['ring_idx']}_{st['screen']}",
+            geometry=base.geometry,
+            sidebar_expanded=False,
+        )
+
+    def _click(x: float, y: float, *, safe_radius_px=None, label: str = "") -> None:
+        orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
+        if "open_start_factory" in label:
+            st["screen"] = "factory"
+            st["ring_idx"] = 0
+        elif "close_factory_panel" in label:
+            st["screen"] = "hud"
+        elif "factory_prev_arrow" in label or "factory_next_arrow" in label:
+            st["ring_idx"] = (st["ring_idx"] + 1) % len(ring)
+        elif ":produce:" in label:
+            cur_b = ring[st["ring_idx"]][0]
+            # 模拟排产期间该厂刚好有先前成品完工弹出「可领取」气泡（离开前可见）
+            st["bubble_by_bldg"][cur_b] = True
+            st["produced_in_bldg"].add(cur_b)
+        elif "claim_before_leave" in label or "claim_factory" in label:
+            cur_b = ring[st["ring_idx"]][0]
+            st["bubble_by_bldg"][cur_b] = False
+
+    def _ocr(_roi: Any, _fid: str | None, roi_name: str | None, _bbox: Any) -> list[OcrLine]:
+        if st["screen"] != "factory":
+            return []
+        bldg, lv = ring[st["ring_idx"]]
+        if roi_name == "factory_title":
+            return [OcrLine(f"{bldg} {lv}级", 0.99)]
+        if roi_name == "factory_detail":
+            if bldg == "建材厂":
+                return [OcrLine("木板: 40", 0.99)]
+            return [OcrLine("布匹: 50", 0.99), OcrLine("长绳: 40", 0.99)]
+        if roi_name == "factory_recipe_detail":
+            return [OcrLine("库存: 40/50", 0.99)]
+        if roi_name == "factory_queue":
+            return [OcrLine("木板 x4", 0.99)] if bldg == "建材厂" else [OcrLine("长绳 x4", 0.99)]
+        if roi_name == "factory_slot1_countdown":
+            return [OcrLine("00:10:00", 0.99)]
+        if roi_name == "factory_claimable":
+            return [OcrLine("可领取", 0.99)] if st["bubble_by_bldg"].get(bldg) else []
+        return []
+
+    harness.bundle.window.capture_frame = _cap  # type: ignore[method-assign]
+    harness.bundle.raw_input.click = _click  # type: ignore[method-assign]
+    harness.bundle.ocr._resolver = _ocr
+
+    fresh_snap = {
+        "factories": {
+            "建材厂": FactoryBuildingSnapshot(
+                official_name="建材厂",
+                short_name="建材厂",
+                level=1,
+                stock={"木板": 40},
+                in_progress={"木板": 4},
+                queue_occupied=4,
+                queue_capacity=6,
+                free_slots=2,
+            ),
+            "材料厂": FactoryBuildingSnapshot(
+                official_name="材料厂",
+                short_name="材料厂",
+                level=2,
+                stock={"布匹": 50, "长绳": 40},
+                in_progress={"长绳": 4},
+                queue_occupied=4,
+                queue_capacity=6,
+                free_slots=2,
+            ),
+        },
+        "visited_buildings": ("建材厂", "材料厂"),
+        "observed_instant_items": frozenset(),
+        "free_slots_by_building": {"建材厂": 2, "材料厂": 2},
+    }
+    runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    rep = asyncio.run(
+        runner.run_task_unit(
+            reg.get_task_unit("island.factory:idle_restock"),
+            harness.ctx,
+            no_deps=True,
+            inject_stock={"木材": 500, "废金属": 500, "塑料": 500, "海藻": 500, "碎布": 500, "木板": 40, "布匹": 50, "长绳": 40},
+            inject_facts={FACT_FACTORY_SNAPSHOT: fresh_snap},
+        )
+    )
+    assert rep.ok is True
+    labels = [c.label for c in harness.bundle.raw_input.clicks]
+    idx_claim_b1 = next(i for i, lb in enumerate(labels) if "claim_before_leave:建材厂" in lb)
+    idx_switch = next(i for i, lb in enumerate(labels) if "factory_prev_arrow" in lb or "factory_next_arrow" in lb)
+    idx_claim_b2 = next(i for i, lb in enumerate(labels) if "claim_before_leave:材料厂" in lb)
+    idx_close = next(i for i, lb in enumerate(labels) if "close_factory_panel" in lb)
+    # 切厂前先收建材厂气泡，关面板前先收材料厂气泡
+    assert idx_claim_b1 < idx_switch
+    assert idx_claim_b2 < idx_close
+    # 纯 UI 动作：绝不因看到/点击可领取气泡将木板或长绳误标入永久秒产表
+    fp = resolve_factory_progress_state(harness.ctx)
+    assert "木板" not in fp.permanent.permanent_instant_items
+    assert "长绳" not in fp.permanent.permanent_instant_items
+
+    # --- (B) 无气泡场景：0 次 claim_before_leave 额外点击 ---
+    reg_no = ModuleRegistry([IslandFactoryModule()])
+    harness_no = build_contract_offline_context(
+        frames=[("hud", hud_frame)],
+        registry=reg_no,
+        template_store=tpl_store,
+        desired_config=cfg,
+    )
+    st_no = {"screen": "hud", "ring_idx": 0}
+    orig_cap_no = harness_no.bundle.window.capture_frame
+    orig_click_no = harness_no.bundle.raw_input.click
+
+    def _cap_no():
+        base = orig_cap_no()
+        img = fac_frame if st_no["screen"] == "factory" else hud_frame
+        return type(base)(
+            frame_bgr=img,
+            timestamp_s=base.timestamp_s,
+            frame_id=f"cbl_no_{st_no['ring_idx']}",
+            geometry=base.geometry,
+            sidebar_expanded=False,
+        )
+
+    def _click_no(x: float, y: float, *, safe_radius_px=None, label: str = "") -> None:
+        orig_click_no(x, y, safe_radius_px=safe_radius_px, label=label)
+        if "open_start_factory" in label:
+            st_no["screen"] = "factory"
+            st_no["ring_idx"] = 0
+        elif "close_factory_panel" in label:
+            st_no["screen"] = "hud"
+        elif "factory_prev_arrow" in label or "factory_next_arrow" in label:
+            st_no["ring_idx"] = (st_no["ring_idx"] + 1) % len(ring)
+
+    def _ocr_no(_roi: Any, _fid: str | None, roi_name: str | None, _bbox: Any) -> list[OcrLine]:
+        if st_no["screen"] != "factory":
+            return []
+        bldg, lv = ring[st_no["ring_idx"]]
+        if roi_name == "factory_title":
+            return [OcrLine(f"{bldg} {lv}级", 0.99)]
+        if roi_name == "factory_detail":
+            return [OcrLine("木板: 40", 0.99)] if bldg == "建材厂" else [OcrLine("布匹: 50", 0.99), OcrLine("长绳: 40", 0.99)]
+        if roi_name == "factory_recipe_detail":
+            return [OcrLine("库存: 40/50", 0.99)]
+        if roi_name == "factory_queue":
+            return [OcrLine("木板 x4", 0.99)] if bldg == "建材厂" else [OcrLine("长绳 x4", 0.99)]
+        if roi_name == "factory_slot1_countdown":
+            return [OcrLine("00:10:00", 0.99)]
+        return []
+
+    harness_no.bundle.window.capture_frame = _cap_no  # type: ignore[method-assign]
+    harness_no.bundle.raw_input.click = _click_no  # type: ignore[method-assign]
+    harness_no.bundle.ocr._resolver = _ocr_no
+
+    runner_no = StandaloneTaskRunner(registry=reg_no, executor=harness_no.executor)
+    rep_no = asyncio.run(
+        runner_no.run_task_unit(
+            reg_no.get_task_unit("island.factory:idle_restock"),
+            harness_no.ctx,
+            no_deps=True,
+            inject_stock={"木材": 500, "废金属": 500, "塑料": 500, "海藻": 500, "碎布": 500, "木板": 40, "布匹": 50, "长绳": 40},
+            inject_facts={FACT_FACTORY_SNAPSHOT: fresh_snap},
+        )
+    )
+    assert rep_no.ok is True
+    assert not any("claim_before_leave" in c.label for c in harness_no.bundle.raw_input.clicks)
+
+
 def test_batch_instant_craft_self_healing_demotes_mislabeled_long_item_after_six_clicks() -> None:
     """场景 5：误标入永久秒产表的非秒产品，第 6 下复核 0 增长 + 第 1 槽长倒计时 -> 自动降级、向下传播并立刻停手（严格 6 下，绝不重试 18 下）。"""
     from backend.engine.factory_progress_bridge import resolve_factory_progress_state

@@ -802,18 +802,18 @@ def test_idle_restock_unified_steady_state_convergence_loop_first_and_second_pas
     )
     assert rep.ok is True
 
-    # 最终稳态：淡水满 50、粗铁满 50、金属厂排满 6 槽铜锭、海水提取厂排满 6 槽食盐
+    # 最终稳态：淡水满 50、粗铁满 50、金属厂排满 5/6 槽铜锭、海水提取厂排满 5/6 槽食盐（常驻留 1 空槽）
     assert sim_state["stock"]["淡水"] == 50
     assert sim_state["stock"]["粗铁"] == 50
-    assert sim_state["queue_by_bldg"]["金属厂"].get("铜锭", 0) == 6
-    assert sim_state["queue_by_bldg"]["海水提取厂"].get("食盐", 0) == 6
+    assert sim_state["queue_by_bldg"]["金属厂"].get("铜锭", 0) == 5
+    assert sim_state["queue_by_bldg"]["海水提取厂"].get("食盐", 0) == 5
 
     # 账本与动态进度账本均无双扣漂移
     assert harness.ledger.stock["淡水"] == 50
     assert fp_state.dynamic.stock["淡水"] == 50
     assert fp_state.dynamic.stock["粗铁"] == 50
-    assert len(fp_state.dynamic.buildings["金属厂"].queue_slots) == 6
-    assert len(fp_state.dynamic.buildings["海水提取厂"].queue_slots) == 6
+    assert len(fp_state.dynamic.buildings["金属厂"].queue_slots) == 5
+    assert len(fp_state.dynamic.buildings["海水提取厂"].queue_slots) == 5
 
     # 次轮严格 0 次 inspect_recipe
     if second_pass:
