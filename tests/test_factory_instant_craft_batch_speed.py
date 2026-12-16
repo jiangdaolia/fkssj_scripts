@@ -708,7 +708,7 @@ def test_produce_visual_slot_occupancy_triggers_2_5s_probe_before_countdown_fade
 
 
 def test_paced_instant_craft_fourteen_items_single_claim_no_double_deduction_and_midcheck() -> None:
-    """稳点秒产 14 件（>6 槽）：1 次选格 + 14 下 ~2.75s 稳点 + 仅 1 下可领取 + 每 6 下复核 + 绑定消费回调绝不双扣。"""
+    """稳点秒产 14 件（>6 槽）：1 次选格 + 14 下 ~1.25s 稳点 + 仅 1 下可领取 + 每 6 下复核 + 绑定消费回调绝不双扣。"""
     import pytest
 
     from backend.engine.factory_progress_bridge import (
@@ -718,10 +718,14 @@ def test_paced_instant_craft_fourteen_items_single_claim_no_double_deduction_and
     from backend.engine.modules.island.factory import (
         DEFAULT_INSTANT_PACED_CHECK_EVERY,
         DEFAULT_INSTANT_PACED_INTERVAL_S,
+        DEFAULT_INSTANT_PACED_QUEUE_BREATHER_S,
+        DEFAULT_INSTANT_PACED_QUEUE_BREATHER_SLOTS,
     )
 
-    assert DEFAULT_INSTANT_PACED_INTERVAL_S == (2.5, 3.0)
+    assert DEFAULT_INSTANT_PACED_INTERVAL_S == (1.0, 1.5)
     assert DEFAULT_INSTANT_PACED_CHECK_EVERY == 6
+    assert DEFAULT_INSTANT_PACED_QUEUE_BREATHER_SLOTS == 5
+    assert DEFAULT_INSTANT_PACED_QUEUE_BREATHER_S == 2.5
 
     ring = [("金属厂", 1)]
     # 粗铁消耗 4 淡水 + 40 废金属：60 淡水 + 1000 废金属 -> 最多造 15 件；初始 36/50 -> 需造 14 件补满 50
@@ -810,11 +814,11 @@ def test_paced_instant_craft_fourteen_items_single_claim_no_double_deduction_and
     assert len(produce_clicks) == 14
     assert len(claim_clicks) == 1
 
-    # 离线虚拟时钟下每次点击间隔确定性为 2.75s（落于 [2.5, 3.0]）
+    # 离线虚拟时钟下每次点击间隔确定性为 1.25s（落于 [1.0, 1.5]）
     assert len(produce_times) == 14
     for prev_t, next_t in zip(produce_times, produce_times[1:]):
-        assert 2.5 <= (next_t - prev_t) <= 3.0
-        assert (next_t - prev_t) == pytest.approx(2.75, abs=0.05)
+        assert 1.0 <= (next_t - prev_t) <= 1.5
+        assert (next_t - prev_t) == pytest.approx(1.25, abs=0.05)
 
     # 14 件粗铁耗 56 淡水：60 - 56 = 4，绝不双扣成 0！
     assert state["stock"]["粗铁"] == 50
@@ -1006,5 +1010,85 @@ def test_paced_instant_craft_soft_preempt_claims_bubble_while_human_yield_zero_c
     assert fp_hard.dynamic.buildings == {}
     assert "布匹" in fp_hard.permanent.permanent_instant_items
     assert "木板" in fp_hard.daily.daily_non_instant_items
+
+
+def test_paced_instant_craft_midcheck_breathes_when_queue_near_full() -> None:
+    """稳点秒产第 6 下复核检测到占槽 ≥5 时，自动插入 2.5s 可抢占喘息防慢秒产堵满 6 槽。"""
+    import pytest
+
+    ring = [("材料厂", 1)]
+    init_stock = {"碎布": 2000, "布匹": 40}
+    harness, reg, state = _build_idle_restock_instant_harness(
+        ring=ring,
+        initial_stock=init_stock,
+        instant_items={"布匹"},
+        keep_stock=50,
+        batch_enabled=True,
+    )
+    produce_times: list[float] = []
+    orig_click = harness.bundle.raw_input.click
+
+    def _timed_click(x: float, y: float, *, safe_radius_px=None, label: str = "") -> None:
+        if ":produce:" in label:
+            produce_times.append(harness.bundle.clock.monotonic())
+        orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
+
+    harness.bundle.raw_input.click = _timed_click  # type: ignore[method-assign]
+
+    orig_ocr = harness.bundle.ocr._resolver
+
+    def _ocr_with_queue_backpressure(
+        roi: Any, fid: str | None, roi_name: str | None, bbox: Any
+    ) -> list[OcrLine]:
+        # 第 6 下复核时模拟队列已占满 5 槽，触发 2.5s 喘息；第 7 下以后队列恢复空闲
+        if state["screen"] == "factory" and roi_name == "factory_queue":
+            if state["craft_count"] == 6:
+                return [OcrLine("布匹x5", 0.99)]
+            return []
+        return orig_ocr(roi, fid, roi_name, bbox)
+
+    harness.bundle.ocr._resolver = _ocr_with_queue_backpressure
+
+    fresh_snap = {
+        "factories": {
+            "材料厂": FactoryBuildingSnapshot(
+                official_name="材料厂",
+                short_name="材料厂",
+                level=1,
+                stock={"布匹": 40},
+                in_progress={},
+                queue_occupied=0,
+                queue_capacity=6,
+                free_slots=6,
+            ),
+        },
+        "visited_buildings": ("材料厂",),
+        "observed_instant_items": frozenset({"布匹"}),
+        "free_slots_by_building": {"材料厂": 6},
+    }
+    runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    rep = asyncio.run(
+        runner.run_task_unit(
+            reg.get_task_unit("island.factory:idle_restock"),
+            harness.ctx,
+            no_deps=True,
+            inject_stock=init_stock,
+            inject_facts={
+                FACT_FACTORY_SNAPSHOT: fresh_snap,
+                FACT_BASIC_FIXED_REDUCTION: {
+                    "value": {"predicted_instant_items": ["布匹"]},
+                    "scope": "daily",
+                },
+            },
+        )
+    )
+    assert rep.ok is True
+    assert len(produce_times) == 10
+    # 第 6 下到第 7 下之间包含 1.25s 常规间隔 + 2.5s 队列喘息 ≈ 3.75s
+    assert (produce_times[6] - produce_times[5]) == pytest.approx(3.75, abs=0.05)
+    # 其余相邻点击维持 1.25s 节奏
+    assert (produce_times[1] - produce_times[0]) == pytest.approx(1.25, abs=0.05)
+    assert (produce_times[8] - produce_times[7]) == pytest.approx(1.25, abs=0.05)
+
 
 

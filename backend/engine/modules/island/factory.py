@@ -148,8 +148,10 @@ FACTORY_QUEUE_SLOT_W = 108
 FACTORY_PRODUCE_DURATION_ROI: tuple[int, int, int, int] = (560, 1455, 860, 1530)
 DEFAULT_INSTANT_STAY_INTERVAL_S = 10.0
 DEFAULT_INSTANT_ANIMATION_PROBE_S: float = 2.5
-DEFAULT_INSTANT_PACED_INTERVAL_S: tuple[float, float] = (2.5, 3.0)
+DEFAULT_INSTANT_PACED_INTERVAL_S: tuple[float, float] = (1.0, 1.5)
 DEFAULT_INSTANT_PACED_CHECK_EVERY: int = 6
+DEFAULT_INSTANT_PACED_QUEUE_BREATHER_SLOTS: int = 5
+DEFAULT_INSTANT_PACED_QUEUE_BREATHER_S: float = 2.5
 
 FACTORY_PRODUCE_BTN_PT: tuple[float, float] = (670.0, 1568.0)
 FACTORY_TOAST_ROI: tuple[int, int, int, int] = (200, 600, 700, 700)
@@ -1038,7 +1040,7 @@ def _is_live_instant_batch_enabled_fac(ctx: TaskExecutionContext | CycleContext)
 def _sample_instant_paced_interval_s_fac(
     ctx: TaskExecutionContext | CycleContext,
 ) -> float:
-    """定拍稳点秒产单次点击间隔：真机在 `DEFAULT_INSTANT_PACED_INTERVAL_S` 随机；离线/`jitter_scale==0` 固定中值 2.75s。"""
+    """定拍稳点秒产单次点击间隔：真机在 `DEFAULT_INSTANT_PACED_INTERVAL_S` 随机；离线/`jitter_scale==0` 固定中值 1.25s。"""
     low, high = DEFAULT_INSTANT_PACED_INTERVAL_S
     mid = (low + high) / 2.0
     ports = getattr(ctx, "ports", None)
@@ -4630,7 +4632,7 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                 act_idx: int,
                 already_selected: bool,
             ) -> tuple[int, str]:
-                """定拍稳点秒产：1 次选格 + 算准总次数 + 2.5s~3.0s 稳点 + 每 6 下 0 点击复核 + 全造完统一收 1 次气泡。
+                """定拍稳点秒产：1 次选格 + 算准总次数 + 1.0s~1.5s 稳点 + 每 6 下 0 点击复核（占槽 ≥5 自动喘息 2.5s）+ 全造完统一收 1 次气泡。
 
                 返回 `(实际入库件数, outcome)`：
                 - 人工退让硬中断由 `raise_if_interrupted` / `sleep_preemptible` 0 点击直接抛出，绝不点可领取；
@@ -4732,7 +4734,7 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                 if total_clicks <= 0:
                     return 0, "shortage"
 
-                # (3) 隔 2.5s~3.0s 稳点（中间不点可领取、不做每下 OCR），每 6 下顺眼 0 点击复核
+                # (3) 隔 1.0s~1.5s 稳点（中间不点可领取、不做每下 OCR），每 6 下顺眼 0 点击复核（占槽 ≥5 自动喘息）
                 sent_clicks = 0
                 soft_preempted = False
                 stopped_by_shortage = False
@@ -4791,6 +4793,15 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                                 stopped_by_stall = True
                                 break
                             last_checked_stock = mid_stock
+                        if (
+                            _observed_queue_occupied_fac(ctx, mid_frame)
+                            >= DEFAULT_INSTANT_PACED_QUEUE_BREATHER_SLOTS
+                        ):
+                            if sleep_preemptible(
+                                ctx, DEFAULT_INSTANT_PACED_QUEUE_BREATHER_S
+                            ):
+                                soft_preempted = True
+                                break
 
                 # (4) 统一收尾：全造完或软抢占已发点时仅点 1 下可领取并覆写同步印刷体真值
                 if soft_preempted:
@@ -4804,6 +4815,17 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                 )
                 claim_check_frame = capture_frame(ctx)  # type: ignore[arg-type]
                 _dismiss_shortage_modal_fac(ctx, claim_check_frame)
+                for _drain_wait in range(3):
+                    if soft_preempted:
+                        break
+                    if _observed_queue_occupied_fac(ctx, claim_check_frame) <= 0:
+                        break
+                    if sleep_preemptible(ctx, 2.0):
+                        soft_preempted = True
+                        preempted_now = True
+                        break
+                    claim_check_frame = capture_frame(ctx)  # type: ignore[arg-type]
+                    _dismiss_shortage_modal_fac(ctx, claim_check_frame)
                 claim_text = "".join(
                     line.text
                     for line in ocr_roi(
@@ -4814,26 +4836,6 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                     )
                 )
                 has_claimable = ("可领取" in claim_text) or ("领取" in claim_text)
-                if (
-                    not has_claimable
-                    and not soft_preempted
-                    and _observed_queue_occupied_fac(ctx, claim_check_frame) > 0
-                ):
-                    if sleep_preemptible(ctx, 2.0):
-                        soft_preempted = True
-                        preempted_now = True
-                    claim_check_frame = capture_frame(ctx)  # type: ignore[arg-type]
-                    _dismiss_shortage_modal_fac(ctx, claim_check_frame)
-                    claim_text = "".join(
-                        line.text
-                        for line in ocr_roi(
-                            ctx,
-                            claim_check_frame,
-                            FACTORY_CLAIMABLE_ROI,
-                            roi_name="factory_claimable",  # type: ignore[arg-type]
-                        )
-                    )
-                    has_claimable = ("可领取" in claim_text) or ("领取" in claim_text)
 
                 if has_claimable:
                     _click_verified_fac(
