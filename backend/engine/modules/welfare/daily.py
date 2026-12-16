@@ -1,13 +1,15 @@
-"""每日福利、21:00 晚间任务与游戏兑换码可插拔玩法模块（`welfare.daily`，ADR-0009 / ADR-0012）。
+"""每日福利、21:00 晚间任务与游戏兑换码可插拔玩法模块（`welfare.daily`，ADR-0009 / ADR-0012 / ADR-0014）。
 
 职责边界：
-- 归属九大玩法域 `welfare`，声明扁平化 3 子任务 `TaskDescriptor`；
-- 历史双设施经验气泡兜底逻辑已彻底清理，基地训练营/冶炼厂挂机经验气泡由 `island.building` 独占；
-- 封装 3 项低频福利子任务（按 `task_id` 独立隔离可恢复异常）：
-  1. `welfare.daily:evening_tasks`（默认 `P3` / `daily`，校准至 `Asia/Shanghai 21:00`，0 项领完静默标为 `finished(daily)`）；
-  2. `welfare.daily:idle_chest`（默认 `P3` / `cycle` + `waiting_schedule(5h ± 20%)`，关闭按钮走 `VerifiedAnchorProof`）；
-  3. `welfare.daily:redeem_codes`（默认 `P3` / `cycle`，新增兑换码重激活，四态核销零污染 mock 域）。
-- 自包含全部专属视觉 ROI/点击坐标与「福利」卡片 `CardContribution`（含 `todayTotals` 与核销回执表）。
+- 归属九大玩法域 `welfare`，作为薄宿主暴露 3 个一等自治任务单元（via `task_units()`）：
+  1. `welfare.daily:evening_tasks`（`P3` / `daily` / `preemptible=True`，校准至 `Asia/Shanghai 21:00`，
+     目标任务面板正交进场验真通过且确认无待领项方可经 `daily_commit_fn` 写当日完结，未开面板/全空 OCR 一律转 `DEGRADED`）；
+  2. `welfare.daily:idle_chest`（`P3` / `cycle` + `waiting_schedule(5h±20%)` / `<3s` 原子短动作 `preemptible=False`，
+     验真弹窗打开与领奖前后变化，使用领奖后实时帧签发 `hangup_close_x` 关窗，未验真绝不写 5h 冷却）；
+  3. `welfare.daily:redeem_codes`（`P3` / `cycle` / `preemptible=True` 逐码检查点，无待核销码合法静默完结，
+     仅存在真实成功核销证据时方置 `made_progress=True`）；
+- 所有点击经 `_vision_helpers.safe_click` / `click_verified_modal_control` 走 10 类付费硬黑名单护栏；
+- 自包含「福利」卡片 `CardContribution`（含 `todayTotals` 与核销回执表）。
 """
 
 from __future__ import annotations
@@ -17,20 +19,39 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal
 
-from backend.engine.core.context import CycleContext
+import numpy as np
+
+from backend.engine.core.context import CycleContext, TaskExecutionContext
 from backend.engine.core.contracts import (
+    ActionEvidence,
+    AutonomousTaskUnit,
+    BaseAutonomousTask,
     BaseGameplayModule,
     CardContribution,
+    DailyExhaustionEvidence,
+    EligibilityView,
+    EntryVerificationResult,
     FinishScope,
     ModuleDescriptor,
     PriorityTier,
     TaskDescriptor,
     TaskEligibility,
     TaskEventContribution,
+    TaskExecutionDraft,
     TaskExecutionOutcome,
     TaskRole,
+    WithdrawReason,
 )
 from backend.engine.mock_engine import SHANGHAI_TZ, format_shanghai_day
+from backend.engine.modules.island._vision_helpers import (
+    capture_frame,
+    click_verified_modal_control,
+    ocr_roi,
+    raise_if_interrupted,
+    require_ports,
+    safe_click,
+    sleep_interruptible,
+)
 from backend.engine.pipeline_types import (
     EveningTasksResult,
     FacilityBubbleResult,
@@ -38,14 +59,7 @@ from backend.engine.pipeline_types import (
     RedeemCodeAttempt,
     RedeemCodesResult,
 )
-from backend.vision.calibration import check_forbidden_click
-from backend.vision.humanized_input import HumanizedInputDriver
-from backend.vision.ports import (
-    CapturedFrame,
-    ForbiddenClickError,
-    OcrLine,
-    OperationInterruptedError,
-)
+from backend.vision.ports import CapturedFrame
 
 # ---------------------------------------------------------------------------
 # 每日福利专属冷却常量与安全交互坐标（894×1674 基准，直接点击点零命中付费黑名单）
@@ -60,6 +74,7 @@ STAGE_BOTTOM_TAB_PT: tuple[float, float] = (85.0, 1610.0)
 BASE_BOTTOM_TAB_PT: tuple[float, float] = (220.0, 1610.0)
 IDLE_CHEST_TV_PT: tuple[float, float] = (90.0, 1280.0)
 IDLE_CHEST_MODAL_ROI: tuple[int, int, int, int] = (140, 380, 740, 1180)
+IDLE_CHEST_CONGRATS_ROI: tuple[int, int, int, int] = (160, 260, 740, 1280)
 IDLE_CHEST_CLAIM_PT: tuple[float, float] = (630.0, 1353.0)
 # 覆盖右侧商城列，必须通过 VerifiedAnchorProof("hangup_close_x") 验签点击，严禁裸点
 HANGUP_CLOSE_X_PT: tuple[float, float] = (822.0, 355.0)
@@ -89,6 +104,7 @@ PROFILE_AVATAR_PT: tuple[float, float] = (65.0, 180.0)
 SETTINGS_REDEEM_BTN_PT: tuple[float, float] = (447.0, 1100.0)
 REDEEM_INPUT_PT: tuple[float, float] = (447.0, 760.0)
 REDEEM_CONFIRM_PT: tuple[float, float] = (447.0, 880.0)
+REDEEM_PANEL_TITLE_ROI: tuple[int, int, int, int] = (160, 240, 740, 480)
 REDEEM_FEEDBACK_ROI: tuple[int, int, int, int] = (160, 520, 735, 900)
 REDEEM_FEEDBACK_DISMISS_PT: tuple[float, float] = (447.0, 1160.0)
 
@@ -98,6 +114,20 @@ _REDEEM_STATUS_LABELS: dict[str, str] = {
     "skipped_expired": "全局失效",
     "failed": "兑换失败",
 }
+
+_IDLE_CHEST_EMPTY_KEYWORDS: tuple[str, ...] = (
+    "暂无奖励",
+    "暂无可领",
+    "已领取",
+    "00:00:00",
+)
+
+_CONGRATS_KEYWORDS: tuple[str, ...] = (
+    "恭喜",
+    "获得",
+    "奖励",
+    "点击空白",
+)
 
 
 def _format_shanghai_hhmmss(ts_ms: int | None) -> str:
@@ -129,6 +159,94 @@ def _evening_window_open_ms(now_ms: int, evening_hour: int) -> int:
     return int(target.timestamp() * 1000)
 
 
+def _settle_s(ctx: TaskExecutionContext | CycleContext) -> float:
+    tuning = getattr(ctx, "tuning", None)
+    if tuning is not None:
+        return max(0.0, float(tuning.post_click_settle_s))
+    return max(0.0, float(getattr(ctx, "post_click_settle_s", 0.0)))
+
+
+def _frame_mad(a: np.ndarray, b: np.ndarray) -> float:
+    if a.shape != b.shape or a.size == 0:
+        return 255.0
+    return float(np.mean(np.abs(a.astype(np.int16) - b.astype(np.int16))))
+
+
+def _is_clean_hud(ctx: TaskExecutionContext | CycleContext, frame: CapturedFrame) -> bool:
+    ports = require_ports(ctx)
+    try:
+        return bool(ports.vision.check_clean_hud(frame.frame_bgr).is_clean_hud)
+    except RuntimeError:
+        return False
+
+
+def _match_anchor(
+    ctx: TaskExecutionContext | CycleContext, frame: CapturedFrame, anchor_name: str
+) -> bool:
+    ports = require_ports(ctx)
+    match_fn = getattr(ports.vision, "match_ui_anchor", None)
+    if not callable(match_fn):
+        return False
+    try:
+        res = match_fn(frame.frame_bgr, anchor_name)
+    except (RuntimeError, KeyError):
+        return False
+    return bool(res is not None and getattr(res, "matched", False))
+
+
+def _idle_chest_enabled(cfg_source: Any) -> bool:
+    afk_cfg = cfg_source.get_config_slice("battle", "stage", "afk")
+    welfare_cfg = cfg_source.get_config_slice("welfare")
+    afk_on = isinstance(afk_cfg, Mapping) and bool(afk_cfg.get("enabled", False))
+    other_on = isinstance(welfare_cfg, Mapping) and bool(welfare_cfg.get("otherRewards", False))
+    return afk_on or other_on
+
+
+def _evening_tasks_enabled(cfg_source: Any) -> bool:
+    welfare_cfg = cfg_source.get_config_slice("welfare")
+    if not isinstance(welfare_cfg, Mapping):
+        return False
+    return any(
+        bool(welfare_cfg.get(k, False))
+        for k in ("dailyTask", "dailyActivity", "weeklyActivity", "mainTask")
+    )
+
+
+def _redeem_codes_enabled(cfg_source: Any) -> bool:
+    welfare_cfg = cfg_source.get_config_slice("welfare")
+    if not isinstance(welfare_cfg, Mapping):
+        return False
+    return bool(welfare_cfg.get("redeemCode", True))
+
+
+def _sample_5h_cooldown_ms(ctx: TaskExecutionContext | CycleContext) -> int:
+    factor = ctx.rng.uniform(1.0 - FIVE_HOUR_JITTER_RATIO, 1.0 + FIVE_HOUR_JITTER_RATIO)
+    return int(round(FIVE_HOUR_BASE_MS * factor))
+
+
+def _sync_daily_ledger(ctx: TaskExecutionContext | CycleContext, updated: Mapping[str, Any]) -> None:
+    ctx.daily_ledger = dict(updated)
+    legacy = ctx.as_legacy_cycle_context() if hasattr(ctx, "as_legacy_cycle_context") else None
+    if legacy is not None:
+        legacy.daily_ledger = dict(updated)
+
+
+def _sync_runtime_state(ctx: TaskExecutionContext | CycleContext, updated: Mapping[str, Any]) -> None:
+    ctx.runtime_state = dict(updated)
+    legacy = ctx.as_legacy_cycle_context() if hasattr(ctx, "as_legacy_cycle_context") else None
+    if legacy is not None:
+        legacy.runtime_state = dict(updated)
+
+
+def _sync_pending_codes(
+    ctx: TaskExecutionContext | CycleContext, pending: tuple[dict[str, Any], ...]
+) -> None:
+    ctx.pending_redeem_codes = pending
+    legacy = ctx.as_legacy_cycle_context() if hasattr(ctx, "as_legacy_cycle_context") else None
+    if legacy is not None:
+        legacy.pending_redeem_codes = pending
+
+
 @dataclass(frozen=True)
 class WelfareDailyOutput:
     """每日福利模块单轮执行结果汇总（含挂机宝箱、21:00 晚间任务与兑换码核销）。"""
@@ -140,584 +258,365 @@ class WelfareDailyOutput:
     facility_bubbles: FacilityBubbleResult | None = None
 
 
-class WelfareDailyModule(BaseGameplayModule):
-    """每日福利（21:00 晚间任务 + 挂机宝箱 + 游戏兑换码）可插拔模块。"""
+def _merge_welfare_output(
+    ctx: TaskExecutionContext | CycleContext,
+    *,
+    module_id: str,
+    idle_chest: IdleChestResult | None = None,
+    evening_tasks: EveningTasksResult | None = None,
+    redeem_codes: RedeemCodesResult | None = None,
+) -> WelfareDailyOutput:
+    prev = ctx.get_module_output(module_id)
+    prev_out = prev if isinstance(prev, WelfareDailyOutput) else None
+    merged = WelfareDailyOutput(
+        day_key=ctx.day_key,
+        idle_chest=(
+            idle_chest
+            if idle_chest is not None
+            else (
+                prev_out.idle_chest
+                if prev_out is not None
+                else IdleChestResult(enabled=_idle_chest_enabled(ctx))
+            )
+        ),
+        evening_tasks=(
+            evening_tasks
+            if evening_tasks is not None
+            else (
+                prev_out.evening_tasks
+                if prev_out is not None
+                else EveningTasksResult(enabled=_evening_tasks_enabled(ctx))
+            )
+        ),
+        redeem_codes=(
+            redeem_codes
+            if redeem_codes is not None
+            else (
+                prev_out.redeem_codes
+                if prev_out is not None
+                else RedeemCodesResult(enabled=_redeem_codes_enabled(ctx))
+            )
+        ),
+    )
+    ctx.set_module_output(module_id, merged)
+    return merged
 
-    descriptor = ModuleDescriptor(
-        module_id="welfare.daily",
-        domain="welfare",
-        target_card="福利",
-        priority=20,
+
+# ---------------------------------------------------------------------------
+# 一等自治任务单元 1：welfare.daily:evening_tasks
+# ---------------------------------------------------------------------------
+
+
+class WelfareEveningTasksTask(BaseAutonomousTask):
+    """21:00 晚间任务领奖一等自治任务单元（支持多步软抢占与防假阳性三档裁决）。"""
+
+    descriptor = TaskDescriptor(
+        task_id="welfare.daily:evening_tasks",
+        display_name="21:00 晚间任务领奖",
+        role=TaskRole.STANDALONE,
+        default_tier=PriorityTier.P3,
+        default_order=20,
+        finish_scope=FinishScope.DAILY,
+        requires_fresh_ledger=False,
+        preemptible=True,
+        leaves_clean_hud=True,
+        watched_config_paths=(
+            ("welfare", "dailyTask"),
+            ("welfare", "dailyActivity"),
+            ("welfare", "weeklyActivity"),
+            ("welfare", "mainTask"),
+        ),
     )
 
-    tasks: tuple[TaskDescriptor, ...] = (
-        TaskDescriptor(
-            task_id="welfare.daily:evening_tasks",
-            display_name="21:00 晚间任务领奖",
-            role=TaskRole.STANDALONE,
-            default_tier=PriorityTier.P3,
-            default_order=20,
-            finish_scope=FinishScope.DAILY,
-            requires_fresh_ledger=False,
-        ),
-        TaskDescriptor(
-            task_id="welfare.daily:idle_chest",
-            display_name="主界面挂机宝箱",
-            role=TaskRole.STANDALONE,
-            default_tier=PriorityTier.P3,
-            default_order=30,
-            finish_scope=FinishScope.CYCLE,
-            requires_fresh_ledger=False,
-        ),
-        TaskDescriptor(
-            task_id="welfare.daily:redeem_codes",
-            display_name="游戏兑换码核销",
-            role=TaskRole.STANDALONE,
-            default_tier=PriorityTier.P3,
-            default_order=50,
-            finish_scope=FinishScope.CYCLE,
-            requires_fresh_ledger=False,
-        ),
-    )
-
-    def __init__(self, *, evening_hour: int = EVENING_TASKS_HOUR_SHANGHAI) -> None:
+    def __init__(
+        self, *, module_id: str = "welfare.daily", evening_hour: int = EVENING_TASKS_HOUR_SHANGHAI
+    ) -> None:
+        self._module_id = module_id
         self.evening_hour = int(evening_hour)
 
-    # ------------------------------------------------------------------
-    # Safe Visual & Timing Helpers
-    # ------------------------------------------------------------------
-
-    @staticmethod
-    def _raise_if_interrupted(ctx: CycleContext) -> None:
-        if ctx.safety is None:
-            return
-        reason = ctx.safety.check_interrupt()
-        if reason is not None:
-            raise OperationInterruptedError(reason, signal_kind=reason)
-
-    @classmethod
-    def _sleep(cls, ctx: CycleContext, duration_s: float) -> None:
-        cls._raise_if_interrupted(ctx)
-        if duration_s <= 0.0 or ctx.ports is None:
-            return
-        interrupt_check = ctx.safety.check_interrupt if ctx.safety is not None else None
-        ctx.ports.clock.sleep_interruptible(
-            duration_s,
-            interrupt_check=interrupt_check,
-            slice_s=0.05,
-        )
-
-    @classmethod
-    def _click(
-        cls,
-        ctx: CycleContext,
-        x: float,
-        y: float,
-        *,
-        label: str,
-        safe_radius_px: float | None = None,
-        settle_s: float | None = None,
-    ) -> None:
-        cls._raise_if_interrupted(ctx)
-        hit = check_forbidden_click(x, y)
-        if hit is not None:
-            raise ForbiddenClickError(
-                zone_name=hit.name,
-                x=x,
-                y=y,
-                reason=hit.reason or f"禁止点击付费黑名单区域 {hit.name}",
-            )
-        if ctx.ports is None:
-            raise RuntimeError("WelfareDailyModule 缺少可用 PlatformPorts")
-        ctx.ports.input_driver.click(x, y, safe_radius_px=safe_radius_px, label=label)
-        cls._sleep(ctx, ctx.post_click_settle_s if settle_s is None else settle_s)
-
-    @classmethod
-    def _click_verified_modal_control(
-        cls,
-        ctx: CycleContext,
-        frame: CapturedFrame,
-        *,
-        anchor_name: str,
-        expected_pt: tuple[float, float] | None,
-        panel_verified: bool,
-        label: str,
-        safe_radius_px: float | None = None,
-        settle_s: float | None = None,
-    ) -> bool:
-        cls._raise_if_interrupted(ctx)
-        if ctx.ports is None:
-            raise RuntimeError("WelfareDailyModule 缺少可用 PlatformPorts")
-        issuer = getattr(ctx.ports.vision, "issue_modal_control_proof", None)
-        if not callable(issuer):
-            return False
-        proof = issuer(
-            frame.frame_bgr,
-            frame_id=frame.frame_id,
-            anchor_name=anchor_name,
-            expected_pt=expected_pt,
-            panel_verified=panel_verified,
-        )
-        if proof is None:
-            return False
-        driver = ctx.ports.input_driver
-        if isinstance(driver, HumanizedInputDriver):
-            driver.click_verified_anchor(
-                proof,
-                safe_radius_px=safe_radius_px,
-                label=label,
-            )
-        else:
-            record_verified = getattr(driver, "record_verified_click", None)
-            if callable(record_verified):
-                record_verified(proof.x, proof.y, proof=proof, label=label)
-            else:
-                driver.click(
-                    proof.x,
-                    proof.y,
-                    safe_radius_px=safe_radius_px,
-                    label=f"verified_anchor:{proof.anchor_name}:{proof.frame_id}|{label}",
-                )
-        cls._sleep(ctx, ctx.post_click_settle_s if settle_s is None else settle_s)
-        return True
-
-    @classmethod
-    def _capture(cls, ctx: CycleContext) -> CapturedFrame:
-        cls._raise_if_interrupted(ctx)
-        if ctx.ports is None:
-            raise RuntimeError("WelfareDailyModule 缺少可用 PlatformPorts")
-        return ctx.ports.window.capture_frame()
-
-    @classmethod
-    def _ocr(
-        cls,
-        ctx: CycleContext,
-        frame: CapturedFrame,
-        roi: tuple[int, int, int, int],
-        *,
-        roi_name: str,
-    ) -> list[OcrLine]:
-        cls._raise_if_interrupted(ctx)
-        if ctx.ports is None:
-            raise RuntimeError("WelfareDailyModule 缺少可用 PlatformPorts")
-        return ctx.ports.vision.ocr_roi(
-            frame.frame_bgr,
-            roi,
-            frame_id=frame.frame_id,
-            roi_name=roi_name,
-        )
-
-    @staticmethod
-    def _sample_5h_cooldown_ms(ctx: CycleContext) -> int:
-        factor = ctx.rng.uniform(1.0 - FIVE_HOUR_JITTER_RATIO, 1.0 + FIVE_HOUR_JITTER_RATIO)
-        return int(round(FIVE_HOUR_BASE_MS * factor))
-
-    # ------------------------------------------------------------------
-    # Config Slice & Subtask Eligibility Evaluation
-    # ------------------------------------------------------------------
-
-    @staticmethod
-    def _idle_chest_enabled(ctx: CycleContext) -> bool:
-        afk_cfg = ctx.get_config_slice("battle", "stage", "afk")
-        welfare_cfg = ctx.get_config_slice("welfare")
-        afk_on = isinstance(afk_cfg, Mapping) and bool(afk_cfg.get("enabled", False))
-        other_on = isinstance(welfare_cfg, Mapping) and bool(welfare_cfg.get("otherRewards", False))
-        return afk_on or other_on
-
-    @staticmethod
-    def _evening_tasks_enabled(ctx: CycleContext) -> bool:
-        welfare_cfg = ctx.get_config_slice("welfare")
-        if not isinstance(welfare_cfg, Mapping):
-            return False
-        return any(
-            bool(welfare_cfg.get(k, False))
-            for k in ("dailyTask", "dailyActivity", "weeklyActivity", "mainTask")
-        )
-
-    @staticmethod
-    def _redeem_codes_enabled(ctx: CycleContext) -> bool:
-        welfare_cfg = ctx.get_config_slice("welfare")
-        if not isinstance(welfare_cfg, Mapping):
-            return False
-        return bool(welfare_cfg.get("redeemCode", True))
-
-    def _list_pending_redeem_codes_sync(self, ctx: CycleContext) -> list[dict[str, Any]]:
-        return ctx.sink.store.list_pending_active_redeem_codes_for_account(
-            ctx.account_id,
-            include_failed=True,
-        )
-
-    def _merge_subtask_output(
-        self,
-        ctx: CycleContext,
-        *,
-        idle_chest: IdleChestResult | None = None,
-        evening_tasks: EveningTasksResult | None = None,
-        redeem_codes: RedeemCodesResult | None = None,
-    ) -> WelfareDailyOutput:
-        prev = ctx.get_module_output(self.descriptor.module_id)
-        prev_out = prev if isinstance(prev, WelfareDailyOutput) else None
-        merged = WelfareDailyOutput(
-            day_key=ctx.day_key,
-            idle_chest=(
-                idle_chest
-                if idle_chest is not None
-                else (
-                    prev_out.idle_chest
-                    if prev_out is not None
-                    else IdleChestResult(enabled=self._idle_chest_enabled(ctx))
-                )
-            ),
-            evening_tasks=(
-                evening_tasks
-                if evening_tasks is not None
-                else (
-                    prev_out.evening_tasks
-                    if prev_out is not None
-                    else EveningTasksResult(enabled=self._evening_tasks_enabled(ctx))
-                )
-            ),
-            redeem_codes=(
-                redeem_codes
-                if redeem_codes is not None
-                else (
-                    prev_out.redeem_codes
-                    if prev_out is not None
-                    else RedeemCodesResult(enabled=self._redeem_codes_enabled(ctx))
-                )
-            ),
-        )
-        ctx.set_module_output(self.descriptor.module_id, merged)
-        return merged
-
-    def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
-        now_ms = ctx.now_ms()
-        if task_id == "welfare.daily:evening_tasks":
-            if not self._evening_tasks_enabled(ctx):
-                return TaskEligibility.disabled("switch_disabled")
-            if ctx.daily_ledger.get("eveningTasksClaimed"):
-                return TaskEligibility.finished_daily("already_claimed_today")
-            shanghai_dt = datetime.fromtimestamp(now_ms / 1000.0, tz=SHANGHAI_TZ)
-            if shanghai_dt.hour < self.evening_hour:
-                return TaskEligibility.waiting_schedule(
-                    _evening_window_open_ms(now_ms, self.evening_hour),
-                    reason="before_evening_window",
-                    persistent=True,
-                )
-            return TaskEligibility.runnable()
-
-        if task_id == "welfare.daily:idle_chest":
-            if not self._idle_chest_enabled(ctx):
-                return TaskEligibility.disabled("switch_disabled")
-            next_due = ctx.runtime_state.get("idleChestNextDueAt")
-            if next_due is not None and now_ms < int(next_due):
-                return TaskEligibility.waiting_schedule(
-                    int(next_due),
-                    reason="cooldown_active",
-                    persistent=True,
-                )
-            return TaskEligibility.runnable()
-
-        if task_id == "welfare.daily:redeem_codes":
-            if not self._redeem_codes_enabled(ctx):
-                return TaskEligibility.disabled("switch_disabled")
-            pending = self._list_pending_redeem_codes_sync(ctx)
-            if not pending:
-                return TaskEligibility.finished_cycle("no_pending_codes")
-            return TaskEligibility.runnable()
-
-        return TaskEligibility.disabled(f"未知任务: {task_id}")
-
-    async def execute_task(
-        self, task_id: str, ctx: CycleContext
-    ) -> TaskExecutionOutcome:
-        if task_id == "welfare.daily:evening_tasks":
-            res = await self._run_evening_tasks(ctx)
-            self._merge_subtask_output(ctx, evening_tasks=res)
-            if res.skipped_reason == "before_evening_window":
-                wake_ms = _evening_window_open_ms(ctx.now_ms(), self.evening_hour)
-                return TaskExecutionOutcome.waiting_schedule(
-                    wake_ms,
-                    persistent=True,
-                    wait_summary=f"待 {self.evening_hour:02d}:00 触发",
-                    made_progress=False,
-                )
-            total_claimed = (
-                res.daily_tasks_claimed
-                + res.activity_chests_claimed
-                + res.growth_tasks_claimed
-            )
-            if total_claimed == 0:
-                # 玩家已手动领完导致领到 0 项：静默转 finished(daily)，不报错不降级不发噪音事件
-                return TaskExecutionOutcome.completed(
-                    finish_scope=FinishScope.DAILY,
-                    made_progress=False,
-                    event=None,
-                )
-            return TaskExecutionOutcome.completed(
-                finish_scope=FinishScope.DAILY,
-                made_progress=True,
-                event=TaskEventContribution(
-                    module="福利",
-                    title=f"{self.evening_hour:02d}:00 晚间任务领奖完成",
-                    desc=(
-                        f"领取日常 {res.daily_tasks_claimed} 项 · "
-                        f"活跃宝箱 {res.activity_chests_claimed} 项 · "
-                        f"成长任务 {res.growth_tasks_claimed} 项"
-                    ),
-                    status="success",
-                    meta={
-                        "eveningTasksClaimed": True,
-                        "dailyTasksClaimed": res.daily_tasks_claimed,
-                        "activityChestsClaimed": res.activity_chests_claimed,
-                        "growthTasksClaimed": res.growth_tasks_claimed,
-                    },
-                ),
-            )
-
-        if task_id == "welfare.daily:idle_chest":
-            res = await self._run_idle_chest(ctx)
-            self._merge_subtask_output(ctx, idle_chest=res)
-            if res.next_due_at_ms is not None:
-                return TaskExecutionOutcome.waiting_schedule(
-                    int(res.next_due_at_ms),
-                    persistent=True,
-                    wait_summary=f"下次 {_format_shanghai_hhmmss(res.next_due_at_ms)}",
-                    made_progress=bool(res.claimed),
-                    event=(
-                        TaskEventContribution(
-                            module="福利",
-                            title="主界面挂机宝箱已领取",
-                            desc="收取主界面免费挂机宝箱",
-                            status="success",
-                            meta={
-                                "idleChestClaimed": True,
-                                "nextDueAtMs": int(res.next_due_at_ms),
-                            },
-                        )
-                        if res.claimed
-                        else None
-                    ),
-                )
-            return TaskExecutionOutcome.completed(
-                finish_scope=FinishScope.CYCLE, made_progress=False
-            )
-
-        if task_id == "welfare.daily:redeem_codes":
-            res = await self._run_redeem_codes(ctx)
-            self._merge_subtask_output(ctx, redeem_codes=res)
-            redeemed = sum(1 for a in res.attempts if a.status == "redeemed")
-            made_progress = res.attempted_count > 0
-            return TaskExecutionOutcome.completed(
-                finish_scope=FinishScope.CYCLE,
-                made_progress=made_progress,
-                event=(
-                    TaskEventContribution(
-                        module="福利",
-                        title="游戏兑换码核销完成",
-                        desc=f"核销兑换码 {res.attempted_count} 条（成功 {redeemed} 条）",
-                        status="success",
-                        meta={
-                            "redeemAttempted": res.attempted_count,
-                            "redeemSucceeded": redeemed,
-                        },
-                    )
-                    if made_progress
-                    else None
-                ),
-            )
-
-        return TaskExecutionOutcome.completed(
-            finish_scope=FinishScope.CYCLE, made_progress=False
-        )
-
-    async def recover_to_clean_hud(self, task_id: str, ctx: CycleContext) -> None:
-        _ = task_id
-        if ctx.safety is not None:
-            await ctx.safety.resolve_connectivity_and_hud(
-                desired_config=ctx.desired_config,
-                stage="task_recover_welfare_daily",
-            )
-
-    # ------------------------------------------------------------------
-    # Subtask Execution Implementations
-    # ------------------------------------------------------------------
-
-    async def _run_idle_chest(self, ctx: CycleContext) -> IdleChestResult:
-        if not self._idle_chest_enabled(ctx):
-            return IdleChestResult(enabled=False, skipped_reason="switch_disabled")
-
-        now_ms = ctx.now_ms()
-        next_due = ctx.runtime_state.get("idleChestNextDueAt")
-        if next_due is not None and now_ms < int(next_due):
-            return IdleChestResult(
-                enabled=True,
-                claimed=False,
-                skipped_reason="cooldown_active",
-                next_due_at_ms=int(next_due),
-            )
-
-        self._click(
-            ctx,
-            STAGE_BOTTOM_TAB_PT[0],
-            STAGE_BOTTOM_TAB_PT[1],
-            label="stage6:idle_chest:open_stage",
-        )
-        self._click(
-            ctx,
-            IDLE_CHEST_TV_PT[0],
-            IDLE_CHEST_TV_PT[1],
-            label="stage6:idle_chest:open_modal",
-        )
-        modal_frame = self._capture(ctx)
-        _ = self._ocr(ctx, modal_frame, IDLE_CHEST_MODAL_ROI, roi_name="idle_chest_modal")
-
-        # 仅点击右下免费「领取奖励」按钮，绝不点击左下「升1级」或底部「开战」
-        self._click(
-            ctx,
-            IDLE_CHEST_CLAIM_PT[0],
-            IDLE_CHEST_CLAIM_PT[1],
-            label="stage6:idle_chest:claim_reward",
-            safe_radius_px=6.0,
-        )
-        self._click(
-            ctx,
-            CONGRATS_DISMISS_PT[0],
-            CONGRATS_DISMISS_PT[1],
-            label="stage6:idle_chest:dismiss_congrats",
-            safe_radius_px=6.0,
-        )
-        self._click_verified_modal_control(
-            ctx,
-            modal_frame,
-            anchor_name="hangup_close_x",
-            expected_pt=HANGUP_CLOSE_X_PT,
-            panel_verified=True,
-            label="stage6:idle_chest:close_modal",
-            safe_radius_px=4.0,
-        )
-        self._click(
-            ctx,
-            BASE_BOTTOM_TAB_PT[0],
-            BASE_BOTTOM_TAB_PT[1],
-            label="stage6:idle_chest:return_base",
-        )
-
-        claimed_at = ctx.now_ms()
-        new_next_due = claimed_at + self._sample_5h_cooldown_ms(ctx)
-        ctx.runtime_state = await ctx.sink.update_runtime_state(
-            ctx.account_id,
-            now_ms=claimed_at,
-            idle_chest_last_claimed_at=claimed_at,
-            idle_chest_next_due_at=new_next_due,
-        )
-        return IdleChestResult(enabled=True, claimed=True, next_due_at_ms=new_next_due)
-
-    async def _run_evening_tasks(self, ctx: CycleContext) -> EveningTasksResult:
-        if not self._evening_tasks_enabled(ctx):
-            return EveningTasksResult(enabled=False, skipped_reason="switch_disabled")
-
-        if ctx.daily_ledger.get("eveningTasksClaimed"):
-            return EveningTasksResult(
-                enabled=True,
-                claimed=False,
-                skipped_reason="already_claimed_today",
-            )
-
-        now_ms = ctx.now_ms()
-        shanghai_dt = datetime.fromtimestamp(now_ms / 1000.0, tz=SHANGHAI_TZ)
+    def evaluate_eligibility(self, view: EligibilityView) -> TaskEligibility:
+        if not _evening_tasks_enabled(view):
+            return TaskEligibility.disabled("switch_disabled")
+        if view.daily_ledger.get("eveningTasksClaimed"):
+            return TaskEligibility.finished_daily("already_claimed_today")
+        shanghai_dt = datetime.fromtimestamp(view.now_ms / 1000.0, tz=SHANGHAI_TZ)
         if shanghai_dt.hour < self.evening_hour:
-            return EveningTasksResult(
-                enabled=True,
-                claimed=False,
-                skipped_reason="before_evening_window",
+            return TaskEligibility.waiting_schedule(
+                _evening_window_open_ms(view.now_ms, self.evening_hour),
+                reason="before_evening_window",
+                persistent=True,
             )
+        return TaskEligibility.runnable()
 
-        self._click(
+    async def enter(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        session: Any = None,
+    ) -> EntryVerificationResult:
+        _ = session
+        raise_if_interrupted(ctx)
+        wait_s = _settle_s(ctx)
+        safe_click(
             ctx,
             TASK_CLIPBOARD_PT[0],
             TASK_CLIPBOARD_PT[1],
             label="stage6:tasks:open_clipboard",
+            settle_s=wait_s,
         )
-        self._click(
+        safe_click(
             ctx,
             DAILY_TASK_TAB_PT[0],
             DAILY_TASK_TAB_PT[1],
             label="stage6:tasks:daily_tab",
+            settle_s=wait_s,
         )
-        daily_frame = self._capture(ctx)
+        daily_frame = capture_frame(ctx)
 
-        # 领取日/周活跃宝箱（仅点标记「可领取/领取」项）
+        if _is_clean_hud(ctx, daily_frame):
+            return EntryVerificationResult.failed(
+                "晚间任务面板未打开（点击入口后仍停留在主界面），禁止误标当日完结",
+                target_name="晚间任务面板",
+                frame_id=daily_frame.frame_id,
+            )
+
+        matched_anchors: list[str] = []
+        if _match_anchor(ctx, daily_frame, "red_back_btn"):
+            matched_anchors.append("red_back_btn")
+
+        chest_lines = ocr_roi(ctx, daily_frame, ACTIVITY_CHESTS_ROI, roi_name="activity_chests")
+        daily_lines = ocr_roi(ctx, daily_frame, TASK_LIST_ROI, roi_name="daily_task_list")
+        ocr_text = " ".join(
+            line.text.strip() for line in (*chest_lines, *daily_lines) if line.text.strip()
+        )
+
+        if not matched_anchors and not ocr_text:
+            return EntryVerificationResult.failed(
+                "未检测到任务面板返回锚点或有效任务文本，目标界面正交验真失败",
+                target_name="晚间任务面板",
+                frame_id=daily_frame.frame_id,
+            )
+
+        return EntryVerificationResult.ok(
+            target_name="晚间任务面板",
+            matched_anchors=tuple(matched_anchors),
+            ocr_summary=ocr_text,
+            frame_id=daily_frame.frame_id,
+            panel_session={
+                "daily_frame": daily_frame,
+                "chest_lines": chest_lines,
+                "daily_lines": daily_lines,
+            },
+        )
+
+    async def execute(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        entry: EntryVerificationResult,
+        session: Any = None,
+    ) -> TaskExecutionDraft:
+        _ = session
+        raise_if_interrupted(ctx)
+        wait_s = _settle_s(ctx)
+
+        now_ms = ctx.now_ms()
+        shanghai_dt = datetime.fromtimestamp(now_ms / 1000.0, tz=SHANGHAI_TZ)
+        if shanghai_dt.hour < self.evening_hour:
+            res_early = EveningTasksResult(
+                enabled=True, claimed=False, skipped_reason="before_evening_window"
+            )
+            _merge_welfare_output(ctx, module_id=self._module_id, evening_tasks=res_early)
+            return TaskExecutionDraft.waiting_schedule(
+                _evening_window_open_ms(now_ms, self.evening_hour),
+                persistent=True,
+                wait_summary=f"待 {self.evening_hour:02d}:00 触发",
+                claimed_made_progress=False,
+            )
+
+        ps = entry.panel_session if isinstance(entry.panel_session, Mapping) else {}
+        daily_frame: CapturedFrame = (
+            ps["daily_frame"] if isinstance(ps.get("daily_frame"), CapturedFrame) else capture_frame(ctx)
+        )
+        chest_lines = (
+            list(ps["chest_lines"])
+            if "chest_lines" in ps
+            else ocr_roi(ctx, daily_frame, ACTIVITY_CHESTS_ROI, roi_name="activity_chests")
+        )
+        daily_lines = (
+            list(ps["daily_lines"])
+            if "daily_lines" in ps
+            else ocr_roi(ctx, daily_frame, TASK_LIST_ROI, roi_name="daily_task_list")
+        )
+
+        action_evidences: list[ActionEvidence] = []
+        observed_texts: list[str] = [
+            line.text.strip() for line in (*chest_lines, *daily_lines) if line.text.strip()
+        ]
         activity_claimed = 0
-        chest_lines = self._ocr(ctx, daily_frame, ACTIVITY_CHESTS_ROI, roi_name="activity_chests")
+        daily_claimed = 0
+        growth_claimed = 0
+        no_change_attempts = 0
+        was_preempted = False
+
+        # 1. 活跃宝箱领取（行间软抢占 + 领奖前后正交变化验证）
+        cur_frame = daily_frame
         for idx, line in enumerate(chest_lines[: len(ACTIVITY_CHEST_CLICK_PTS)]):
             txt = line.text.strip()
             if ("领取" in txt) and ("已领" not in txt):
                 pt = ACTIVITY_CHEST_CLICK_PTS[idx]
-                self._click(
+                before_text = txt
+                before_img = cur_frame.frame_bgr
+                safe_click(
                     ctx,
                     pt[0],
                     pt[1],
                     label=f"stage6:tasks:claim_chest_{idx}",
                     safe_radius_px=6.0,
+                    settle_s=wait_s,
                 )
-                self._click(
+                mid_frame = capture_frame(ctx)
+                mid_mad = _frame_mad(before_img, mid_frame.frame_bgr)
+                safe_click(
                     ctx,
                     CONGRATS_DISMISS_PT[0],
                     CONGRATS_DISMISS_PT[1],
                     label=f"stage6:tasks:chest_congrats_{idx}",
+                    settle_s=wait_s,
                 )
-                activity_claimed += 1
-
-        # 领取已完成日常任务（严禁点击「前往」，防跳转商店消费）
-        daily_claimed = 0
-        daily_lines = self._ocr(ctx, daily_frame, TASK_LIST_ROI, roi_name="daily_task_list")
-        for idx, line in enumerate(daily_lines[: len(TASK_CLAIM_ROW_PTS)]):
-            txt = line.text.strip()
-            if ("领取" in txt) and ("前往" not in txt) and ("已领" not in txt):
-                pt = TASK_CLAIM_ROW_PTS[idx]
-                self._click(
-                    ctx,
-                    pt[0],
-                    pt[1],
-                    label=f"stage6:tasks:claim_daily_{idx}",
-                    safe_radius_px=6.0,
+                after_frame = capture_frame(ctx)
+                after_chests = ocr_roi(
+                    ctx, after_frame, ACTIVITY_CHESTS_ROI, roi_name="activity_chests"
                 )
-                daily_claimed += 1
-
-        # 切入成长任务页领取已完成主线/支线任务（勿点最右漫剧）
-        self._click(
-            ctx,
-            GROWTH_TASK_TAB_PT[0],
-            GROWTH_TASK_TAB_PT[1],
-            label="stage6:tasks:growth_tab",
-        )
-        growth_frame = self._capture(ctx)
-        growth_claimed = 0
-        growth_lines = self._ocr(ctx, growth_frame, TASK_LIST_ROI, roi_name="growth_task_list")
-        for idx, line in enumerate(growth_lines[: len(TASK_CLAIM_ROW_PTS)]):
-            txt = line.text.strip()
-            if ("领取" in txt) and ("前往" not in txt) and ("已领" not in txt):
-                pt = TASK_CLAIM_ROW_PTS[idx]
-                self._click(
-                    ctx,
-                    pt[0],
-                    pt[1],
-                    label=f"stage6:tasks:claim_growth_{idx}",
-                    safe_radius_px=6.0,
+                after_text = (
+                    after_chests[idx].text.strip() if idx < len(after_chests) else ""
                 )
-                growth_claimed += 1
+                after_mad = _frame_mad(before_img, after_frame.frame_bgr)
+                if mid_mad >= 3.0 or after_mad >= 3.0 or (after_text != before_text):
+                    activity_claimed += 1
+                    action_evidences.append(
+                        ActionEvidence(
+                            kind="evening_activity_chest_claimed",
+                            summary=f"领取活跃宝箱 #{idx}",
+                            before=before_text,
+                            after=after_text or f"mad={max(mid_mad, after_mad):.1f}",
+                            delta=1,
+                            verified=True,
+                            frame_id=after_frame.frame_id,
+                        )
+                    )
+                    cur_frame = after_frame
+                else:
+                    no_change_attempts += 1
+                if ctx.should_preempt():
+                    was_preempted = True
+                    break
 
-        self._click(ctx, TASK_RED_BACK_PT[0], TASK_RED_BACK_PT[1], label="stage6:tasks:exit")
+        # 2. 日常任务领取（严禁点击「前往」；行间软抢占 + 领奖前后正交变化验证）
+        if not was_preempted:
+            for idx, line in enumerate(daily_lines[: len(TASK_CLAIM_ROW_PTS)]):
+                txt = line.text.strip()
+                if ("领取" in txt) and ("前往" not in txt) and ("已领" not in txt):
+                    pt = TASK_CLAIM_ROW_PTS[idx]
+                    before_text = txt
+                    before_img = cur_frame.frame_bgr
+                    safe_click(
+                        ctx,
+                        pt[0],
+                        pt[1],
+                        label=f"stage6:tasks:claim_daily_{idx}",
+                        safe_radius_px=6.0,
+                        settle_s=wait_s,
+                    )
+                    after_frame = capture_frame(ctx)
+                    after_daily = ocr_roi(
+                        ctx, after_frame, TASK_LIST_ROI, roi_name="daily_task_list"
+                    )
+                    after_text = (
+                        after_daily[idx].text.strip() if idx < len(after_daily) else ""
+                    )
+                    after_mad = _frame_mad(before_img, after_frame.frame_bgr)
+                    if after_mad >= 3.0 or (after_text != before_text):
+                        daily_claimed += 1
+                        action_evidences.append(
+                            ActionEvidence(
+                                kind="evening_daily_task_claimed",
+                                summary=f"领取日常任务 #{idx}",
+                                before=before_text,
+                                after=after_text or f"mad={after_mad:.1f}",
+                                delta=1,
+                                verified=True,
+                                frame_id=after_frame.frame_id,
+                            )
+                        )
+                        cur_frame = after_frame
+                    else:
+                        no_change_attempts += 1
+                    if ctx.should_preempt():
+                        was_preempted = True
+                        break
 
-        ctx.daily_ledger = await ctx.sink.mark_evening_tasks_claimed(
-            ctx.account_id,
-            claimed=True,
-            day_key=ctx.day_key,
-            now_ms=ctx.now_ms(),
-        )
+        # 3. 切入成长任务页领取（页签切换前/行间软抢占 + 领奖前后正交变化验证）
+        if not was_preempted:
+            safe_click(
+                ctx,
+                GROWTH_TASK_TAB_PT[0],
+                GROWTH_TASK_TAB_PT[1],
+                label="stage6:tasks:growth_tab",
+                settle_s=wait_s,
+            )
+            growth_frame = capture_frame(ctx)
+            growth_lines = ocr_roi(
+                ctx, growth_frame, TASK_LIST_ROI, roi_name="growth_task_list"
+            )
+            observed_texts.extend(
+                line.text.strip() for line in growth_lines if line.text.strip()
+            )
+            cur_g_frame = growth_frame
+            for idx, line in enumerate(growth_lines[: len(TASK_CLAIM_ROW_PTS)]):
+                txt = line.text.strip()
+                if ("领取" in txt) and ("前往" not in txt) and ("已领" not in txt):
+                    pt = TASK_CLAIM_ROW_PTS[idx]
+                    before_text = txt
+                    before_img = cur_g_frame.frame_bgr
+                    safe_click(
+                        ctx,
+                        pt[0],
+                        pt[1],
+                        label=f"stage6:tasks:claim_growth_{idx}",
+                        safe_radius_px=6.0,
+                        settle_s=wait_s,
+                    )
+                    after_frame = capture_frame(ctx)
+                    after_growth = ocr_roi(
+                        ctx, after_frame, TASK_LIST_ROI, roi_name="growth_task_list"
+                    )
+                    after_text = (
+                        after_growth[idx].text.strip() if idx < len(after_growth) else ""
+                    )
+                    after_mad = _frame_mad(before_img, after_frame.frame_bgr)
+                    if after_mad >= 3.0 or (after_text != before_text):
+                        growth_claimed += 1
+                        action_evidences.append(
+                            ActionEvidence(
+                                kind="evening_growth_task_claimed",
+                                summary=f"领取成长任务 #{idx}",
+                                before=before_text,
+                                after=after_text or f"mad={after_mad:.1f}",
+                                delta=1,
+                                verified=True,
+                                frame_id=after_frame.frame_id,
+                            )
+                        )
+                        cur_g_frame = after_frame
+                    else:
+                        no_change_attempts += 1
+                    if ctx.should_preempt():
+                        was_preempted = True
+                        break
+
         total_claimed = daily_claimed + activity_claimed + growth_claimed
-        return EveningTasksResult(
+        res = EveningTasksResult(
             enabled=True,
             claimed=total_claimed > 0,
             daily_tasks_claimed=daily_claimed,
@@ -725,74 +624,567 @@ class WelfareDailyModule(BaseGameplayModule):
             growth_tasks_claimed=growth_claimed,
             skipped_reason="" if total_claimed > 0 else "already_claimed_manually",
         )
+        _merge_welfare_output(ctx, module_id=self._module_id, evening_tasks=res)
 
-    async def _run_redeem_codes(self, ctx: CycleContext) -> RedeemCodesResult:
-        if not self._redeem_codes_enabled(ctx):
-            return RedeemCodesResult(enabled=False, skipped_reason="switch_disabled")
-
-        pending_codes = await ctx.sink.list_pending_redeem_codes(
-            ctx.account_id,
-            include_failed=True,
+        ev = (
+            TaskEventContribution(
+                module="福利",
+                title=f"{self.evening_hour:02d}:00 晚间任务领奖完成",
+                desc=(
+                    f"领取日常 {res.daily_tasks_claimed} 项 · "
+                    f"活跃宝箱 {res.activity_chests_claimed} 项 · "
+                    f"成长任务 {res.growth_tasks_claimed} 项"
+                ),
+                status="success",
+                meta={
+                    "eveningTasksClaimed": not was_preempted,
+                    "dailyTasksClaimed": res.daily_tasks_claimed,
+                    "activityChestsClaimed": res.activity_chests_claimed,
+                    "growthTasksClaimed": res.growth_tasks_claimed,
+                },
+            )
+            if total_claimed > 0
+            else None
         )
-        if not pending_codes:
-            return RedeemCodesResult(
-                enabled=True,
-                attempted_count=0,
-                skipped_reason="no_pending_codes",
+
+        if was_preempted:
+            return TaskExecutionDraft.preempted(
+                claimed_made_progress=total_claimed > 0,
+                action_evidences=tuple(action_evidences),
+                resume_context={"totalClaimed": total_claimed},
+                event=ev,
             )
 
-        if ctx.ports is None:
-            raise RuntimeError("WelfareDailyModule 缺少可用 PlatformPorts")
+        # 三组 OCR 全空 -> 高危 DAILY 假阳性！严禁写库标 DAILY，一律转 DEGRADED
+        if not observed_texts:
+            return TaskExecutionDraft(
+                status=TaskOutcomeStatus.DEGRADED,
+                claimed_made_progress=False,
+                daily_exhaustion=DailyExhaustionEvidence(
+                    kind="evening_tasks_ocr_empty",
+                    verified_on_target=entry.verified,
+                    ocr_empty=True,
+                ),
+                error_reason="晚间任务面板三组 OCR 全为空，严禁误标当日完结",
+            )
 
-        self._click(
+        # 存在可领按钮但点击后毫无变化 -> 不得标 DAILY，防假阳性
+        if total_claimed == 0 and no_change_attempts > 0:
+            return TaskExecutionDraft.completed(
+                finish_scope=FinishScope.CYCLE,
+                claimed_made_progress=False,
+                unmet_goal_without_progress=True,
+                no_change_attempts=no_change_attempts,
+                no_change_limit_hit=(no_change_attempts >= 3),
+            )
+
+        async def _commit_evening_claimed() -> None:
+            if ctx.sink is not None:
+                updated = await ctx.sink.mark_evening_tasks_claimed(
+                    ctx.account_id,
+                    claimed=True,
+                    day_key=ctx.day_key,
+                    now_ms=ctx.now_ms(),
+                )
+                _sync_daily_ledger(ctx, updated)
+            else:
+                updated = dict(ctx.daily_ledger)
+                updated["eveningTasksClaimed"] = True
+                _sync_daily_ledger(ctx, updated)
+
+        return TaskExecutionDraft.completed(
+            finish_scope=FinishScope.DAILY,
+            claimed_made_progress=total_claimed > 0,
+            action_evidences=tuple(action_evidences),
+            daily_exhaustion=DailyExhaustionEvidence(
+                kind="evening_tasks_cleared",
+                observed_text="; ".join(observed_texts[:6]),
+                remaining=0,
+                verified_on_target=entry.verified,
+                source="ui",
+            ),
+            verified_noop=(total_claimed == 0),
+            verified_noop_reason=("晚间任务面板已验真且无待领项" if total_claimed == 0 else ""),
+            event=ev,
+            daily_commit_fn=_commit_evening_claimed,
+        )
+
+    async def withdraw(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        reason: WithdrawReason,
+        session: Any = None,
+    ) -> None:
+        _ = (reason, session)
+        if ctx.ports is None:
+            return
+        wait_s = _settle_s(ctx)
+        for step_idx in range(3):
+            raise_if_interrupted(ctx)
+            frame = capture_frame(ctx)
+            if _is_clean_hud(ctx, frame):
+                return
+            safe_click(
+                ctx,
+                TASK_RED_BACK_PT[0],
+                TASK_RED_BACK_PT[1],
+                label=f"stage6:tasks:exit_{step_idx}" if step_idx > 0 else "stage6:tasks:exit",
+                settle_s=wait_s,
+            )
+
+
+# ---------------------------------------------------------------------------
+# 一等自治任务单元 2：welfare.daily:idle_chest
+# ---------------------------------------------------------------------------
+
+
+class WelfareIdleChestTask(BaseAutonomousTask):
+    """主界面挂机宝箱领取一等自治任务单元（<3s 原子短动作，验真弹窗+领奖前后变化+实时帧关窗）。"""
+
+    descriptor = TaskDescriptor(
+        task_id="welfare.daily:idle_chest",
+        display_name="主界面挂机宝箱",
+        role=TaskRole.STANDALONE,
+        default_tier=PriorityTier.P3,
+        default_order=30,
+        finish_scope=FinishScope.CYCLE,
+        requires_fresh_ledger=False,
+        preemptible=False,
+        leaves_clean_hud=True,
+        watched_config_paths=(
+            ("battle", "stage", "afk"),
+            ("welfare", "otherRewards"),
+        ),
+    )
+
+    def __init__(self, *, module_id: str = "welfare.daily") -> None:
+        self._module_id = module_id
+
+    def evaluate_eligibility(self, view: EligibilityView) -> TaskEligibility:
+        if not _idle_chest_enabled(view):
+            return TaskEligibility.disabled("switch_disabled")
+        next_due = view.runtime_state.get("idleChestNextDueAt")
+        if next_due is not None and view.now_ms < int(next_due):
+            return TaskEligibility.waiting_schedule(
+                int(next_due),
+                reason="cooldown_active",
+                persistent=True,
+            )
+        return TaskEligibility.runnable()
+
+    async def enter(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        session: Any = None,
+    ) -> EntryVerificationResult:
+        _ = session
+        raise_if_interrupted(ctx)
+        wait_s = _settle_s(ctx)
+        safe_click(
+            ctx,
+            STAGE_BOTTOM_TAB_PT[0],
+            STAGE_BOTTOM_TAB_PT[1],
+            label="stage6:idle_chest:open_stage",
+            settle_s=wait_s,
+        )
+        safe_click(
+            ctx,
+            IDLE_CHEST_TV_PT[0],
+            IDLE_CHEST_TV_PT[1],
+            label="stage6:idle_chest:open_modal",
+            settle_s=wait_s,
+        )
+        modal_frame = capture_frame(ctx)
+
+        if _is_clean_hud(ctx, modal_frame):
+            return EntryVerificationResult.failed(
+                "挂机宝箱弹窗未打开（仍停留在主界面）",
+                target_name="挂机宝箱弹窗",
+                frame_id=modal_frame.frame_id,
+            )
+
+        matched_anchors: list[str] = []
+        if _match_anchor(ctx, modal_frame, "hangup_close_x"):
+            matched_anchors.append("hangup_close_x")
+
+        modal_lines = ocr_roi(ctx, modal_frame, IDLE_CHEST_MODAL_ROI, roi_name="idle_chest_modal")
+        modal_text = " ".join(line.text.strip() for line in modal_lines if line.text.strip())
+        ocr_matched = any(
+            kw in modal_text for kw in ("挂机", "奖励", "领取", "时间", "收益", ":")
+        )
+
+        if not matched_anchors and not ocr_matched:
+            return EntryVerificationResult.failed(
+                "挂机宝箱弹窗未命中 hangup_close_x 锚点或有效文案，正交验真失败",
+                target_name="挂机宝箱弹窗",
+                ocr_summary=modal_text,
+                frame_id=modal_frame.frame_id,
+            )
+
+        return EntryVerificationResult.ok(
+            target_name="挂机宝箱弹窗",
+            matched_anchors=tuple(matched_anchors),
+            ocr_summary=modal_text,
+            frame_id=modal_frame.frame_id,
+            panel_session={"modal_frame": modal_frame, "modal_text": modal_text},
+        )
+
+    async def execute(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        entry: EntryVerificationResult,
+        session: Any = None,
+    ) -> TaskExecutionDraft:
+        _ = session
+        raise_if_interrupted(ctx)
+        wait_s = _settle_s(ctx)
+        ps = entry.panel_session if isinstance(entry.panel_session, Mapping) else {}
+        modal_frame: CapturedFrame = (
+            ps["modal_frame"]
+            if isinstance(ps.get("modal_frame"), CapturedFrame)
+            else capture_frame(ctx)
+        )
+        before_text = str(ps.get("modal_text") or "")
+
+        # 已验真弹窗打开但当前明确无奖励可领 -> 合法静默完结，不写 5h 冷却
+        if (
+            before_text
+            and any(kw in before_text for kw in _IDLE_CHEST_EMPTY_KEYWORDS)
+            and ("领取奖励" not in before_text)
+        ):
+            res_empty = IdleChestResult(
+                enabled=True, claimed=False, skipped_reason="no_reward_available"
+            )
+            _merge_welfare_output(ctx, module_id=self._module_id, idle_chest=res_empty)
+            return TaskExecutionDraft.completed(
+                finish_scope=FinishScope.CYCLE,
+                claimed_made_progress=False,
+                verified_noop=True,
+                verified_noop_reason="挂机宝箱弹窗已验真但当前无可领奖励",
+            )
+
+        # 仅点击右下免费「领取奖励」按钮，绝不点击左下「升1级」或底部「开战」
+        safe_click(
+            ctx,
+            IDLE_CHEST_CLAIM_PT[0],
+            IDLE_CHEST_CLAIM_PT[1],
+            label="stage6:idle_chest:claim_reward",
+            safe_radius_px=6.0,
+            settle_s=wait_s,
+        )
+        after_claim_frame = capture_frame(ctx)
+        congrats_lines = ocr_roi(
+            ctx, after_claim_frame, IDLE_CHEST_CONGRATS_ROI, roi_name="idle_chest_congrats"
+        )
+        congrats_text = " ".join(line.text.strip() for line in congrats_lines if line.text.strip())
+        congrats_matched = any(kw in congrats_text for kw in _CONGRATS_KEYWORDS)
+        claim_mad = _frame_mad(modal_frame.frame_bgr, after_claim_frame.frame_bgr)
+
+        safe_click(
+            ctx,
+            CONGRATS_DISMISS_PT[0],
+            CONGRATS_DISMISS_PT[1],
+            label="stage6:idle_chest:dismiss_congrats",
+            safe_radius_px=6.0,
+            settle_s=wait_s,
+        )
+        post_dismiss_frame = capture_frame(ctx)
+        after_lines = ocr_roi(
+            ctx, post_dismiss_frame, IDLE_CHEST_MODAL_ROI, roi_name="idle_chest_modal"
+        )
+        after_text = " ".join(line.text.strip() for line in after_lines if line.text.strip())
+        post_mad = _frame_mad(modal_frame.frame_bgr, post_dismiss_frame.frame_bgr)
+        text_changed = bool(before_text and after_text and after_text != before_text)
+
+        transition_verified = bool(
+            congrats_matched or claim_mad >= 3.0 or post_mad >= 3.0 or text_changed
+        )
+
+        if not transition_verified:
+            res_nc = IdleChestResult(
+                enabled=True, claimed=False, skipped_reason="claim_no_state_transition"
+            )
+            _merge_welfare_output(ctx, module_id=self._module_id, idle_chest=res_nc)
+            return TaskExecutionDraft.completed(
+                finish_scope=FinishScope.CYCLE,
+                claimed_made_progress=False,
+                unmet_goal_without_progress=True,
+                no_change_attempts=1,
+            )
+
+        claimed_at = ctx.now_ms()
+        new_next_due = claimed_at + _sample_5h_cooldown_ms(ctx)
+        if ctx.sink is not None:
+            updated_rt = await ctx.sink.update_runtime_state(
+                ctx.account_id,
+                now_ms=claimed_at,
+                idle_chest_last_claimed_at=claimed_at,
+                idle_chest_next_due_at=new_next_due,
+            )
+            _sync_runtime_state(ctx, updated_rt)
+        else:
+            updated_rt = dict(ctx.runtime_state)
+            updated_rt["idleChestLastClaimedAt"] = claimed_at
+            updated_rt["idleChestNextDueAt"] = new_next_due
+            _sync_runtime_state(ctx, updated_rt)
+
+        res = IdleChestResult(enabled=True, claimed=True, next_due_at_ms=new_next_due)
+        _merge_welfare_output(ctx, module_id=self._module_id, idle_chest=res)
+        return TaskExecutionDraft.waiting_schedule(
+            int(new_next_due),
+            persistent=True,
+            wait_summary=f"下次 {_format_shanghai_hhmmss(new_next_due)}",
+            claimed_made_progress=True,
+            action_evidences=(
+                ActionEvidence(
+                    kind="idle_chest_claimed",
+                    summary="挂机宝箱领取成功",
+                    before=before_text or "modal_open",
+                    after=after_text or congrats_text or f"mad={max(claim_mad, post_mad):.1f}",
+                    delta=1,
+                    verified=True,
+                    frame_id=after_claim_frame.frame_id,
+                ),
+            ),
+            event=TaskEventContribution(
+                module="福利",
+                title="主界面挂机宝箱已领取",
+                desc="收取主界面免费挂机宝箱",
+                status="success",
+                meta={
+                    "idleChestClaimed": True,
+                    "nextDueAtMs": int(new_next_due),
+                },
+            ),
+        )
+
+    async def withdraw(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        reason: WithdrawReason,
+        session: Any = None,
+    ) -> None:
+        _ = (reason, session)
+        if ctx.ports is None:
+            return
+        wait_s = _settle_s(ctx)
+        # 始终使用实时帧签发 hangup_close_x，绝不复用领奖前旧帧
+        for step_idx in range(3):
+            raise_if_interrupted(ctx)
+            live_frame = capture_frame(ctx)
+            if _is_clean_hud(ctx, live_frame):
+                return
+            if _match_anchor(ctx, live_frame, "hangup_close_x"):
+                closed = click_verified_modal_control(
+                    ctx,
+                    live_frame,
+                    anchor_name="hangup_close_x",
+                    expected_pt=HANGUP_CLOSE_X_PT,
+                    panel_verified=True,
+                    label=(
+                        f"stage6:idle_chest:close_modal_{step_idx}"
+                        if step_idx > 0
+                        else "stage6:idle_chest:close_modal"
+                    ),
+                    safe_radius_px=4.0,
+                    settle_s=wait_s,
+                )
+                if closed:
+                    continue
+            safe_click(
+                ctx,
+                BASE_BOTTOM_TAB_PT[0],
+                BASE_BOTTOM_TAB_PT[1],
+                label=(
+                    f"stage6:idle_chest:return_base_{step_idx}"
+                    if step_idx > 0
+                    else "stage6:idle_chest:return_base"
+                ),
+                settle_s=wait_s,
+            )
+
+
+# ---------------------------------------------------------------------------
+# 一等自治任务单元 3：welfare.daily:redeem_codes
+# ---------------------------------------------------------------------------
+
+
+class WelfareRedeemCodesTask(BaseAutonomousTask):
+    """游戏兑换码核销一等自治任务单元（支持逐码软抢占检查点与真实成功核销证据）。"""
+
+    descriptor = TaskDescriptor(
+        task_id="welfare.daily:redeem_codes",
+        display_name="游戏兑换码核销",
+        role=TaskRole.STANDALONE,
+        default_tier=PriorityTier.P3,
+        default_order=50,
+        finish_scope=FinishScope.CYCLE,
+        requires_fresh_ledger=False,
+        preemptible=True,
+        leaves_clean_hud=True,
+        watched_config_paths=(("welfare", "redeemCode"),),
+    )
+
+    def __init__(self, *, module_id: str = "welfare.daily") -> None:
+        self._module_id = module_id
+
+    def evaluate_eligibility(self, view: EligibilityView) -> TaskEligibility:
+        if not _redeem_codes_enabled(view):
+            return TaskEligibility.disabled("switch_disabled")
+        if not view.pending_redeem_codes:
+            return TaskEligibility.finished_cycle("no_pending_codes")
+        return TaskEligibility.runnable()
+
+    async def _load_pending_codes(self, ctx: TaskExecutionContext) -> list[dict[str, Any]]:
+        if ctx.sink is not None:
+            return await ctx.sink.list_pending_redeem_codes(
+                ctx.account_id,
+                include_failed=True,
+            )
+        return [dict(c) for c in (ctx.pending_redeem_codes or ())]
+
+    async def enter(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        session: Any = None,
+    ) -> EntryVerificationResult:
+        _ = session
+        raise_if_interrupted(ctx)
+        pending_codes = await self._load_pending_codes(ctx)
+        if not pending_codes:
+            # 无待核销兑换码：零点击确认无事可做，避免无谓打开头像/设置面板
+            return EntryVerificationResult.ok(
+                target_name="兑换码空队列",
+                meta={"noPendingCodes": True},
+                panel_session={"pending_codes": []},
+            )
+
+        wait_s = _settle_s(ctx)
+        safe_click(
             ctx,
             PROFILE_AVATAR_PT[0],
             PROFILE_AVATAR_PT[1],
             label="stage6:redeem:open_profile",
+            settle_s=wait_s,
         )
-        self._click(
+        safe_click(
             ctx,
             SETTINGS_REDEEM_BTN_PT[0],
             SETTINGS_REDEEM_BTN_PT[1],
             label="stage6:redeem:open_modal",
+            settle_s=wait_s,
+        )
+        modal_frame = capture_frame(ctx)
+
+        if _is_clean_hud(ctx, modal_frame):
+            return EntryVerificationResult.failed(
+                "游戏兑换码弹窗未打开（仍停留在主界面）",
+                target_name="兑换码弹窗",
+                frame_id=modal_frame.frame_id,
+            )
+
+        matched_anchors: list[str] = []
+        if _match_anchor(ctx, modal_frame, "red_back_btn"):
+            matched_anchors.append("red_back_btn")
+        title_lines = ocr_roi(
+            ctx, modal_frame, REDEEM_PANEL_TITLE_ROI, roi_name="redeem_panel_title"
+        )
+        title_text = " ".join(line.text.strip() for line in title_lines if line.text.strip())
+        title_matched = any(kw in title_text for kw in ("兑换", "设置", "礼包", "口令"))
+
+        if not matched_anchors and not title_matched:
+            return EntryVerificationResult.failed(
+                "兑换码弹窗未命中返回锚点或有效标题，正交验真失败",
+                target_name="兑换码弹窗",
+                ocr_summary=title_text,
+                frame_id=modal_frame.frame_id,
+            )
+
+        return EntryVerificationResult.ok(
+            target_name="兑换码弹窗",
+            matched_anchors=tuple(matched_anchors),
+            ocr_summary=title_text,
+            frame_id=modal_frame.frame_id,
+            panel_session={"pending_codes": pending_codes},
         )
 
-        attempts: list[RedeemCodeAttempt] = []
-        for entry in pending_codes:
-            self._raise_if_interrupted(ctx)
-            code_id = int(entry["codeId"])
-            code_str = str(entry["code"])
+    async def execute(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        entry: EntryVerificationResult,
+        session: Any = None,
+    ) -> TaskExecutionDraft:
+        _ = session
+        raise_if_interrupted(ctx)
+        ps = entry.panel_session if isinstance(entry.panel_session, Mapping) else {}
+        pending_codes: list[dict[str, Any]] = (
+            list(ps["pending_codes"])
+            if "pending_codes" in ps
+            else await self._load_pending_codes(ctx)
+        )
+        if not pending_codes:
+            res_empty = RedeemCodesResult(
+                enabled=True, attempted_count=0, skipped_reason="no_pending_codes"
+            )
+            _merge_welfare_output(ctx, module_id=self._module_id, redeem_codes=res_empty)
+            return TaskExecutionDraft.completed(
+                finish_scope=FinishScope.CYCLE,
+                claimed_made_progress=False,
+                verified_noop=True,
+                verified_noop_reason="当前无待核销兑换码",
+            )
 
-            self._click(
+        ports = require_ports(ctx)
+        wait_s = _settle_s(ctx)
+        attempts: list[RedeemCodeAttempt] = []
+        action_evidences: list[ActionEvidence] = []
+        was_preempted = False
+
+        for idx, entry_row in enumerate(pending_codes):
+            raise_if_interrupted(ctx)
+            code_id = int(entry_row["codeId"])
+            code_str = str(entry_row["code"])
+
+            safe_click(
                 ctx,
                 REDEEM_INPUT_PT[0],
                 REDEEM_INPUT_PT[1],
                 label=f"stage6:redeem:focus_{code_id}",
+                settle_s=wait_s,
             )
-            ctx.ports.input_driver.type_text(code_str)
-            self._sleep(ctx, ctx.post_click_settle_s)
-            self._click(
+            ports.input_driver.type_text(code_str)
+            sleep_interruptible(ctx, wait_s)
+            safe_click(
                 ctx,
                 REDEEM_CONFIRM_PT[0],
                 REDEEM_CONFIRM_PT[1],
                 label=f"stage6:redeem:confirm_{code_id}",
+                settle_s=wait_s,
             )
 
-            fb_frame = self._capture(ctx)
-            fb_lines = self._ocr(ctx, fb_frame, REDEEM_FEEDBACK_ROI, roi_name="redeem_feedback")
+            fb_frame = capture_frame(ctx)
+            fb_lines = ocr_roi(ctx, fb_frame, REDEEM_FEEDBACK_ROI, roi_name="redeem_feedback")
             fb_text = " ".join(line.text.strip() for line in fb_lines if line.text.strip())
             status, is_global_expired = classify_redeem_feedback(fb_text)
 
-            await ctx.sink.report_redeem_result(
-                ctx.account_id,
-                code_id,
-                status=status,
-                message=fb_text or ("兑换结果未知，留待下轮重试" if status == "failed" else status),
-                is_global_expired=is_global_expired,
-                domain="real",
-                epoch=ctx.epoch,
-                updated_at=ctx.now_ms(),
-            )
+            if ctx.sink is not None:
+                await ctx.sink.report_redeem_result(
+                    ctx.account_id,
+                    code_id,
+                    status=status,
+                    message=fb_text or ("兑换结果未知，留待下轮重试" if status == "failed" else status),
+                    is_global_expired=is_global_expired,
+                    domain="real",
+                    epoch=ctx.epoch,
+                    updated_at=ctx.now_ms(),
+                )
+
             attempts.append(
                 RedeemCodeAttempt(
                     code_id=code_id,
@@ -802,22 +1194,170 @@ class WelfareDailyModule(BaseGameplayModule):
                     is_global_expired=is_global_expired,
                 )
             )
-            self._click(
+            if status == "redeemed":
+                action_evidences.append(
+                    ActionEvidence(
+                        kind="redeem_code_succeeded",
+                        summary=f"兑换码 {code_str} 核销成功",
+                        before="pending",
+                        after=fb_text or "redeemed",
+                        delta=1,
+                        verified=True,
+                        frame_id=fb_frame.frame_id,
+                    )
+                )
+
+            safe_click(
                 ctx,
                 REDEEM_FEEDBACK_DISMISS_PT[0],
                 REDEEM_FEEDBACK_DISMISS_PT[1],
                 label=f"stage6:redeem:dismiss_{code_id}",
+                settle_s=wait_s,
             )
 
-        self._click(ctx, RED_BACK_PT[0], RED_BACK_PT[1], label="stage6:redeem:exit")
+            # 逐码安全检查点：允许更高优先档位软抢占（若仍有剩余码未核销则返 PREEMPTED）
+            if idx < len(pending_codes) - 1 and ctx.should_preempt():
+                was_preempted = True
+                break
 
-        refreshed_pending = await ctx.sink.list_pending_redeem_codes(ctx.account_id)
-        ctx.pending_redeem_codes = tuple(dict(c) for c in refreshed_pending)
-        return RedeemCodesResult(
+        if ctx.sink is not None:
+            refreshed_pending = await ctx.sink.list_pending_redeem_codes(ctx.account_id)
+            _sync_pending_codes(ctx, tuple(dict(c) for c in refreshed_pending))
+        else:
+            processed_done = {
+                a.code_id for a in attempts if a.status in ("redeemed", "skipped_claimed", "skipped_expired")
+            }
+            remaining = tuple(
+                dict(c) for c in pending_codes if int(c["codeId"]) not in processed_done
+            )
+            _sync_pending_codes(ctx, remaining)
+
+        res = RedeemCodesResult(
             enabled=True,
             attempted_count=len(attempts),
             attempts=tuple(attempts),
         )
+        _merge_welfare_output(ctx, module_id=self._module_id, redeem_codes=res)
+
+        redeemed = sum(1 for a in attempts if a.status == "redeemed")
+        failed = sum(1 for a in attempts if a.status == "failed")
+        made_progress = redeemed > 0
+        ev = (
+            TaskEventContribution(
+                module="福利",
+                title="游戏兑换码核销完成",
+                desc=f"核销兑换码 {res.attempted_count} 条（成功 {redeemed} 条）",
+                status="success",
+                meta={
+                    "redeemAttempted": res.attempted_count,
+                    "redeemSucceeded": redeemed,
+                },
+            )
+            if made_progress
+            else None
+        )
+
+        if was_preempted:
+            return TaskExecutionDraft.preempted(
+                claimed_made_progress=made_progress,
+                action_evidences=tuple(action_evidences),
+                resume_context={"attempted": len(attempts), "redeemed": redeemed},
+                event=ev,
+            )
+
+        return TaskExecutionDraft.completed(
+            finish_scope=FinishScope.CYCLE,
+            claimed_made_progress=made_progress,
+            action_evidences=tuple(action_evidences),
+            verified_noop=(not made_progress and failed == 0),
+            verified_noop_reason=(
+                "所有兑换码均已核销跳过（无新增奖励）" if (not made_progress and failed == 0) else ""
+            ),
+            unmet_goal_without_progress=(not made_progress and failed > 0),
+            no_change_attempts=(failed if not made_progress else 0),
+            event=ev,
+        )
+
+    async def withdraw(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        reason: WithdrawReason,
+        session: Any = None,
+    ) -> None:
+        _ = (reason, session)
+        if ctx.ports is None:
+            return
+        wait_s = _settle_s(ctx)
+        for step_idx in range(3):
+            raise_if_interrupted(ctx)
+            frame = capture_frame(ctx)
+            if _is_clean_hud(ctx, frame):
+                return
+            safe_click(
+                ctx,
+                RED_BACK_PT[0],
+                RED_BACK_PT[1],
+                label=f"stage6:redeem:exit_{step_idx}" if step_idx > 0 else "stage6:redeem:exit",
+                settle_s=wait_s,
+            )
+
+
+class WelfareDailyModule(BaseGameplayModule):
+    """每日福利（21:00 晚间任务 + 挂机宝箱 + 游戏兑换码）薄宿主模块。"""
+
+    descriptor = ModuleDescriptor(
+        module_id="welfare.daily",
+        domain="welfare",
+        target_card="福利",
+        priority=20,
+    )
+
+    tasks: tuple[TaskDescriptor, ...] = (
+        WelfareEveningTasksTask.descriptor,
+        WelfareIdleChestTask.descriptor,
+        WelfareRedeemCodesTask.descriptor,
+    )
+
+    def __init__(self, *, evening_hour: int = EVENING_TASKS_HOUR_SHANGHAI) -> None:
+        self.evening_hour = int(evening_hour)
+        self._evening_unit = WelfareEveningTasksTask(
+            module_id=self.descriptor.module_id, evening_hour=self.evening_hour
+        )
+        self._idle_chest_unit = WelfareIdleChestTask(module_id=self.descriptor.module_id)
+        self._redeem_unit = WelfareRedeemCodesTask(module_id=self.descriptor.module_id)
+        self._units_by_id: dict[str, AutonomousTaskUnit] = {
+            self._evening_unit.descriptor.task_id: self._evening_unit,
+            self._idle_chest_unit.descriptor.task_id: self._idle_chest_unit,
+            self._redeem_unit.descriptor.task_id: self._redeem_unit,
+        }
+
+    def task_units(self) -> tuple[AutonomousTaskUnit, ...]:
+        return (self._evening_unit, self._idle_chest_unit, self._redeem_unit)
+
+    def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
+        unit = self._units_by_id.get(task_id)
+        if unit is None:
+            return TaskEligibility.disabled(f"未知任务: {task_id}")
+        return unit.evaluate_eligibility(EligibilityView.from_context(ctx))
+
+    async def execute_task(
+        self, task_id: str, ctx: CycleContext
+    ) -> TaskExecutionOutcome:
+        unit = self._units_by_id.get(task_id)
+        if unit is None:
+            return TaskExecutionOutcome.completed(
+                finish_scope=FinishScope.CYCLE, made_progress=False
+            )
+        from backend.engine.core.executor import TaskPipelineExecutor
+
+        report = await TaskPipelineExecutor().run_task_unit(
+            unit,
+            ctx,
+            skip_preflight=True,
+            module_card=self.descriptor.target_card,
+        )
+        return report.outcome
 
     # ------------------------------------------------------------------
     # Self-Contained Card Projection（「福利」）
@@ -997,6 +1537,7 @@ __all__ = [
     "GROWTH_TASK_TAB_PT",
     "HANGUP_CLOSE_X_PT",
     "IDLE_CHEST_CLAIM_PT",
+    "IDLE_CHEST_CONGRATS_ROI",
     "IDLE_CHEST_MODAL_ROI",
     "IDLE_CHEST_TV_PT",
     "PROFILE_AVATAR_PT",
@@ -1004,6 +1545,7 @@ __all__ = [
     "REDEEM_FEEDBACK_DISMISS_PT",
     "REDEEM_FEEDBACK_ROI",
     "REDEEM_INPUT_PT",
+    "REDEEM_PANEL_TITLE_ROI",
     "RED_BACK_PT",
     "SETTINGS_REDEEM_BTN_PT",
     "STAGE_BOTTOM_TAB_PT",
@@ -1013,5 +1555,8 @@ __all__ = [
     "TASK_RED_BACK_PT",
     "WelfareDailyModule",
     "WelfareDailyOutput",
+    "WelfareEveningTasksTask",
+    "WelfareIdleChestTask",
+    "WelfareRedeemCodesTask",
     "classify_redeem_feedback",
 ]
