@@ -465,7 +465,7 @@ async def test_farm_live_prompts_sickle_z_sweep_topleft_crops_seed_ssot_and_safe
     from backend.vision.templates import VisionTemplateStore
     from backend.vision.testing import build_offline_platform_ports
 
-    assert FARM_SICKLE_DRAG_START_PT == (447.0, 1440.0)
+    assert FARM_SICKLE_DRAG_START_PT == (480.0, 1440.0)
     assert FARM_SAFE_DISMISS_PT == (447.0, 320.0)
     assert FARM_TOPLEFT_CROP_BAR_ROI == (40, 225, 160, 520)
 
@@ -527,7 +527,7 @@ async def test_farm_live_prompts_sickle_z_sweep_topleft_crops_seed_ssot_and_safe
 
     def _track_click(x: float, y: float, *, safe_radius_px: float | None = None, label: str = "") -> None:
         orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
-        if label in ("task:open_farm", "task:farm:open"):
+        if label in ("task:open_farm", "task:farm_recheck_crop_bar", "task:farm:open"):
             state["panel"] = "farm"
         elif label in ("task:close_farm", "task:farm:close"):
             state["panel"] = "hud"
@@ -549,11 +549,13 @@ async def test_farm_live_prompts_sickle_z_sweep_topleft_crops_seed_ssot_and_safe
                 return [OcrLine("收割:拖动镰刀到选中的农田", 0.99)]
             return [OcrLine("种植:拖动种子到选中的农田", 0.99)]
         if roi_name == "farm_crop_bar":
+            # 第 2 轮镰刀收割完毕后，真实游戏番茄库存增加 15（3 块 * 5 份）
+            tomato_qty = 19 if state["sickle_sweeps"] >= 2 else 4
             return [
                 OcrLine("103", 0.99, bbox=(19, 17, 56, 35)),
                 OcrLine("240", 0.99, bbox=(18, 56, 56, 74)),
                 OcrLine("118", 0.99, bbox=(20, 96, 56, 114)),
-                OcrLine("4", 0.99, bbox=(30, 136, 46, 153)),
+                OcrLine(str(tomato_qty), 0.99, bbox=(30, 136, 46, 153)),
             ]
         return []
 
@@ -591,25 +593,29 @@ async def test_farm_live_prompts_sickle_z_sweep_topleft_crops_seed_ssot_and_safe
     )
     await ctx.hydrate_persisted_state()
 
-    # --- 农田收割：双轮镰刀 Z 字全覆盖收割 + 左上角作物库存 + 已自动回主界面零额外点击退出 ---
+    # --- 农田收割：居中平移 + 双轮全覆盖蛇形镰刀收割 + 库存前后差值核算真实收割块数（+15 => 3 块）---
     await farm_mod.execute_task("island.farm:harvest", ctx)
     assert state["sickle_sweeps"] == 2
     assert ctx.farm_harvest is not None and ctx.farm_harvest.degraded is False
     assert ctx.farm_harvest.harvested_plots == 3
-    assert ctx.farm_harvest.crop_stock == {"小麦": 103, "玉米": 240, "土豆": 118, "番茄": 4}
-    assert ctx.stock["小麦"] == 103 and ctx.stock["番茄"] == 4
+    assert ctx.farm_harvest.crop_stock == {"小麦": 103, "玉米": 240, "土豆": 118, "番茄": 19}
+    assert ctx.stock["小麦"] == 103 and ctx.stock["番茄"] == 19
 
-    # 验证镰刀按压起点精确为 (447, 1440)，且执行了覆盖左中到右上的多点 Z 字移动
+    # 验证第 1 次按压为农田居中平移 (260, 1020)，后 2 次为镰刀中心 (480, 1440) 的 7 道往返全覆盖移动
     downs_s1 = [a for a in bundle.raw_input.actions if a.kind == "mouse_down"]
     moves_s1 = [a for a in bundle.raw_input.actions if a.kind == "mouse_move"]
-    assert len(downs_s1) == 2
-    assert (downs_s1[0].x, downs_s1[0].y) == pytest.approx((447.0, 1440.0))
-    assert min(m.x for m in moves_s1) <= 120.0
-    assert max(m.x for m in moves_s1) >= 600.0
-    assert min(m.y for m in moves_s1) <= 760.0
-    # 已自动退回 clean_hud -> 绝未点击关闭农田，更绝未盲点左下 RED_BACK_PT
+    assert len(downs_s1) == 3
+    assert (downs_s1[0].x, downs_s1[0].y) == pytest.approx((260.0, 1020.0))
+    assert (downs_s1[1].x, downs_s1[1].y) == pytest.approx((480.0, 1440.0))
+    assert (downs_s1[2].x, downs_s1[2].y) == pytest.approx((480.0, 1440.0))
+    assert min(m.x for m in moves_s1) <= 80.0
+    assert max(m.x for m in moves_s1) >= 630.0
+    assert min(m.y for m in moves_s1) <= 650.0
+    assert max(m.y for m in moves_s1) >= 1130.0
+    # 退出绝不盲点左下 RED_BACK_PT，复核库存后由上方安全空白 (447, 320) 退出回干净 HUD
     s1_click_labels = [c.label for c in bundle.raw_input.clicks]
-    assert "task:close_farm" not in s1_click_labels
+    assert "task:farm_recheck_crop_bar" in s1_click_labels
+    assert "task:close_farm" in s1_click_labels
     for c in bundle.raw_input.clicks:
         if c.label != "stage1:equip_reset_back":
             assert (c.x, c.y) != pytest.approx(RED_BACK_PT)
@@ -637,6 +643,209 @@ async def test_farm_live_prompts_sickle_z_sweep_topleft_crops_seed_ssot_and_safe
     assert len(close_clicks) == 1
     assert (close_clicks[0].x, close_clicks[0].y) == pytest.approx(FARM_SAFE_DISMISS_PT)
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
+
+
+@pytest.mark.asyncio
+async def test_farm_probe_empty_then_mature_and_all_empty_zero_harvest_by_crop_delta(
+    tmp_path,
+) -> None:
+    """实机无成熟标志场景：支持先探查空地记基线再命中熟田扫割按库存增量核算精确块数，全空地时严格报 0 块绝不虚报。"""
+    import numpy as np
+
+    from backend.engine.core import CycleContext, ModuleRegistry
+    from backend.engine.mock_engine import format_shanghai_day
+    from backend.engine.modules.island.farm import (
+        FARM_PLOT_PROBE_PTS,
+        IslandFarmModule,
+        compute_harvested_plots_from_crop_delta,
+    )
+    from backend.engine.protocol import EngineSink
+    from backend.engine.safety_runtime import SafetyRuntime
+    from backend.engine.scheduling_projector import project_scheduling_config
+    from backend.store.database import StateStore
+    from backend.vision.ports import OcrLine
+    from backend.vision.templates import VisionTemplateStore
+    from backend.vision.testing import build_offline_platform_ports
+
+    # 1. 纯函数差值换算校验：番茄 +10 (2块) + 土豆 +5 (1块) = 3 块；无增量 = 0 块
+    plots, gained = compute_harvested_plots_from_crop_delta(
+        {"小麦": 211, "玉米": 267, "土豆": 178, "番茄": 154},
+        {"小麦": 211, "玉米": 267, "土豆": 183, "番茄": 164},
+        yield_per_plot=5,
+    )
+    assert plots == 3
+    assert gained == {"土豆": 5, "番茄": 10}
+    assert compute_harvested_plots_from_crop_delta({"番茄": 154}, {"番茄": 154}) == (0, {})
+
+    tpl_store = VisionTemplateStore()
+    clean_hud = _make_clean_hud_synthetic_frame(tpl_store)
+    live_farm_frame = np.full((REF_WIN_H, REF_WIN_W, 3), (110, 130, 95), dtype=np.uint8)
+
+    db = StateStore(tmp_path / "farm_probe.db")
+    acc = db.create_account(
+        nickname="农田探查号",
+        channel="wechat",
+        server_name="S1",
+        server_no="1",
+        account_code="farm-probe",
+        sort_order=1,
+        engine_binding={"engineType": "wechat_vision", "windowTitle": "疯狂水世界"},
+        default_desired_config={},
+        default_card_prefs={},
+    )
+    sink = EngineSink(db)
+    account_id = int(acc["id"])
+    cfg = {
+        "island": {
+            "farm": {"enabled": True, "harvest": True, "plantingEnabled": False},
+            "factory": {"enabled": False},
+        }
+    }
+
+    # 场景 A：第 1 个探查点为空地（读基线），第 2 个探查点命中熟田 -> 镰刀全扫自动回 HUD -> 复读库存算出 3 块
+    state_a = {"panel": "hud", "probe_clicks": 0, "swept": False}
+    bundle_a = build_offline_platform_ports(
+        frames=[("hud", clean_hud)], template_store=tpl_store, jitter_scale=0.0, repeat_last=True
+    )
+    orig_cap_a = bundle_a.window.capture_frame
+
+    def _cap_a():
+        base = orig_cap_a()
+        if state_a["panel"] == "farm":
+            return type(base)(
+                frame_bgr=live_farm_frame,
+                timestamp_s=base.timestamp_s,
+                frame_id=f"farm_a_{state_a['probe_clicks']}_{int(state_a['swept'])}",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+        return base
+
+    bundle_a.window.capture_frame = _cap_a  # type: ignore[method-assign]
+    orig_click_a = bundle_a.raw_input.click
+    orig_up_a = bundle_a.raw_input.mouse_up
+
+    def _click_a(x: float, y: float, *, safe_radius_px: float | None = None, label: str = "") -> None:
+        orig_click_a(x, y, safe_radius_px=safe_radius_px, label=label)
+        if label == "task:open_farm" or label.startswith("task:probe_farm_"):
+            state_a["probe_clicks"] += 1
+            state_a["panel"] = "farm"
+        elif label == "task:farm_recheck_crop_bar":
+            state_a["panel"] = "farm"
+        elif label == "task:close_farm" or label.startswith("task:close_farm_probe_"):
+            state_a["panel"] = "hud"
+
+    def _up_a(x: float, y: float) -> None:
+        orig_up_a(x, y)
+        if state_a["panel"] == "farm":
+            state_a["swept"] = True
+            state_a["panel"] = "hud"
+
+    bundle_a.raw_input.click = _click_a  # type: ignore[method-assign]
+    bundle_a.raw_input.mouse_up = _up_a  # type: ignore[method-assign]
+
+    def _ocr_a(_roi_bgr, _fid, roi_name, _bbox):
+        if roi_name == "farm_prompt":
+            if state_a["probe_clicks"] == 2 and not state_a["swept"]:
+                return [OcrLine("收割:拖动镰刀到选中的农田", 0.99)]
+            return [OcrLine("种植:拖动种子到选中的农田", 0.99)]
+        if roi_name == "farm_crop_bar":
+            potato = 183 if state_a["swept"] else 178
+            tomato = 164 if state_a["swept"] else 154
+            return [
+                OcrLine("211", 0.99, bbox=(19, 17, 56, 35)),
+                OcrLine("267", 0.99, bbox=(18, 56, 56, 74)),
+                OcrLine(str(potato), 0.99, bbox=(20, 96, 56, 114)),
+                OcrLine(str(tomato), 0.99, bbox=(20, 136, 56, 154)),
+            ]
+        return []
+
+    bundle_a.ocr._resolver = _ocr_a
+    farm_mod_a = IslandFarmModule()
+    reg_a = ModuleRegistry([farm_mod_a])
+    proj_a = project_scheduling_config(cfg, module_registry=reg_a)
+    safety_a = SafetyRuntime(ports=bundle_a.ports, account_id=account_id, epoch="ep-farm-probe-a", sink=sink)
+    ctx_a = CycleContext(
+        account_id=account_id,
+        epoch=safety_a.epoch,
+        day_key=format_shanghai_day(bundle_a.clock.now_ms()),
+        desired_config=cfg,
+        projection=proj_a,
+        sink=sink,
+        ports=bundle_a.ports,
+        safety=safety_a,
+        registered_module_ids=frozenset(reg_a.module_ids),
+    )
+    await ctx_a.hydrate_persisted_state()
+    await farm_mod_a.execute_task("island.farm:harvest", ctx_a)
+    assert state_a["probe_clicks"] == 2
+    assert ctx_a.farm_harvest is not None and ctx_a.farm_harvest.degraded is False
+    assert ctx_a.farm_harvest.harvested_plots == 3
+    assert ctx_a.stock["土豆"] == 183 and ctx_a.stock["番茄"] == 164
+    bundle_a.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
+
+    # 场景 B：全部探查点均为空地（无熟田）-> 绝不虚报 4 块，严格返回 0 块且不降级
+    state_b = {"panel": "hud", "probe_clicks": 0}
+    bundle_b = build_offline_platform_ports(
+        frames=[("hud", clean_hud)], template_store=tpl_store, jitter_scale=0.0, repeat_last=True
+    )
+    orig_cap_b = bundle_b.window.capture_frame
+
+    def _cap_b():
+        base = orig_cap_b()
+        if state_b["panel"] == "farm":
+            return type(base)(
+                frame_bgr=live_farm_frame,
+                timestamp_s=base.timestamp_s,
+                frame_id=f"farm_b_{state_b['probe_clicks']}",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+        return base
+
+    bundle_b.window.capture_frame = _cap_b  # type: ignore[method-assign]
+    orig_click_b = bundle_b.raw_input.click
+
+    def _click_b(x: float, y: float, *, safe_radius_px: float | None = None, label: str = "") -> None:
+        orig_click_b(x, y, safe_radius_px=safe_radius_px, label=label)
+        if label == "task:open_farm" or label.startswith("task:probe_farm_"):
+            state_b["probe_clicks"] += 1
+            state_b["panel"] = "farm"
+        elif label == "task:close_farm" or label.startswith("task:close_farm_probe_"):
+            state_b["panel"] = "hud"
+
+    bundle_b.raw_input.click = _click_b  # type: ignore[method-assign]
+    bundle_b.ocr._resolver = lambda _img, _fid, roi_name, _bbox: (
+        [OcrLine("种植:拖动种子到选中的农田", 0.99)]
+        if roi_name == "farm_prompt"
+        else [
+            OcrLine("211", 0.99, bbox=(19, 17, 56, 35)),
+            OcrLine("267", 0.99, bbox=(18, 56, 56, 74)),
+        ]
+        if roi_name == "farm_crop_bar"
+        else []
+    )
+    farm_mod_b = IslandFarmModule()
+    reg_b = ModuleRegistry([farm_mod_b])
+    proj_b = project_scheduling_config(cfg, module_registry=reg_b)
+    safety_b = SafetyRuntime(ports=bundle_b.ports, account_id=account_id, epoch="ep-farm-probe-b", sink=sink)
+    ctx_b = CycleContext(
+        account_id=account_id,
+        epoch=safety_b.epoch,
+        day_key=format_shanghai_day(bundle_b.clock.now_ms()),
+        desired_config=cfg,
+        projection=proj_b,
+        sink=sink,
+        ports=bundle_b.ports,
+        safety=safety_b,
+        registered_module_ids=frozenset(reg_b.module_ids),
+    )
+    await ctx_b.hydrate_persisted_state()
+    await farm_mod_b.execute_task("island.farm:harvest", ctx_b)
+    assert state_b["probe_clicks"] == len(FARM_PLOT_PROBE_PTS)
+    assert ctx_b.farm_harvest is not None and ctx_b.farm_harvest.degraded is False
+    assert ctx_b.farm_harvest.harvested_plots == 0
+    bundle_b.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
 
 # ---------------------------------------------------------------------------

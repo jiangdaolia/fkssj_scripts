@@ -1547,9 +1547,11 @@ async def test_medium_duration_tasks_soft_preemption_checkpoints_safe_exit_and_a
         elif "close_farm" in label or "farm:close" in label:
             ui_farm["screen"] = "hud"
 
+    from backend.engine.modules.island.farm import FARM_SICKLE_DRAG_START_PT
+
     def _md_farm(x: float, y: float) -> None:
         orig_md_f(x, y)
-        if abs(x - 447.0) < 15.0 and abs(y - 1440.0) < 15.0:
+        if abs(x - FARM_SICKLE_DRAG_START_PT[0]) < 15.0 and abs(y - FARM_SICKLE_DRAG_START_PT[1]) < 15.0:
             ui_farm["in_sickle"] = True
 
     def _mu_farm(x: float, y: float) -> None:

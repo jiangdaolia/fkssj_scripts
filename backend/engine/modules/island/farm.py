@@ -60,32 +60,57 @@ from backend.engine.safety_runtime import DegradedBuildingRecord
 from backend.vision.ports import CapturedFrame, OcrLine
 
 # 基准 894×1674 坐标系 ROI 与安全交互点（零触碰 farm_auto_plant_vip 等 10 类付费硬黑名单）
-FARM_ENTRY_PT: tuple[float, float] = (250.0, 1180.0)
+# 1. 装备厂视口复位后轻拖镜头，将原本被左侧快捷栏遮挡/裁出视野的全部农田居中拉入主视野
+FARM_CAMERA_PAN_START_PT: tuple[float, float] = (260.0, 1020.0)
+FARM_CAMERA_PAN_END_PT: tuple[float, float] = (500.0, 860.0)
+# 2. 农田居中视野下的多地块探查点（严格落在安全农田核内 x∈[280,540], y∈[780,1100]，远离装备厂与筒仓）
+# 今后农田追加时可直接增补探查点与扫描范围
+FARM_PLOT_PROBE_PTS: tuple[tuple[float, float], ...] = (
+    (430.0, 880.0),
+    (540.0, 930.0),
+    (440.0, 1020.0),
+    (280.0, 1100.0),
+    (530.0, 780.0),
+    (310.0, 820.0),
+)
+FARM_ENTRY_PT: tuple[float, float] = FARM_PLOT_PROBE_PTS[0]
 FARM_SAFE_DISMISS_PT: tuple[float, float] = (447.0, 320.0)
-FARM_SICKLE_DRAG_START_PT: tuple[float, float] = (447.0, 1440.0)
+FARM_SICKLE_DRAG_START_PT: tuple[float, float] = (480.0, 1440.0)
 FARM_SICKLE_DRAG_END_PT: tuple[float, float] = (380.0, 1120.0)
 
+# 3. 覆盖整片农田安全视野（x∈[70,640], y∈[635,1140]，7 道水平往返，距 10 类付费硬黑名单保持安全距离）
+# 即使点中不同地块导致游戏镜头自动微调居中，仍能正面无死角扫过全部现有及在建地块
 FARM_SICKLE_Z_PATH_PRIMARY: tuple[tuple[float, float], ...] = (
-    (220.0, 1380.0),
-    (90.0, 1120.0),
-    (420.0, 1090.0),
-    (80.0, 1000.0),
-    (620.0, 960.0),
-    (110.0, 860.0),
-    (640.0, 850.0),
-    (240.0, 740.0),
-    (640.0, 760.0),
-    (420.0, 680.0),
+    (70.0, 1140.0),
+    (640.0, 1140.0),
+    (640.0, 1055.0),
+    (70.0, 1055.0),
+    (70.0, 970.0),
+    (640.0, 970.0),
+    (640.0, 885.0),
+    (70.0, 885.0),
+    (70.0, 800.0),
+    (640.0, 800.0),
+    (640.0, 715.0),
+    (70.0, 715.0),
+    (70.0, 635.0),
+    (640.0, 635.0),
 )
 FARM_SICKLE_Z_PATH_SECONDARY: tuple[tuple[float, float], ...] = (
-    (220.0, 1380.0),
+    (640.0, 635.0),
+    (70.0, 635.0),
+    (70.0, 720.0),
+    (640.0, 720.0),
+    (640.0, 805.0),
+    (70.0, 805.0),
+    (70.0, 890.0),
+    (640.0, 890.0),
+    (640.0, 975.0),
+    (70.0, 975.0),
     (70.0, 1060.0),
-    (360.0, 880.0),
-    (630.0, 780.0),
-    (200.0, 720.0),
-    (630.0, 890.0),
-    (240.0, 1120.0),
-    (560.0, 1020.0),
+    (640.0, 1060.0),
+    (640.0, 1140.0),
+    (70.0, 1140.0),
 )
 
 FARM_HEADER_ROI: tuple[int, int, int, int] = (120, 720, 760, 810)
@@ -144,28 +169,68 @@ def parse_topleft_crop_bar(lines: list[OcrLine]) -> dict[str, int]:
     return crops
 
 
+def compute_harvested_plots_from_crop_delta(
+    before_crops: Mapping[str, int],
+    after_crops: Mapping[str, int],
+    *,
+    yield_per_plot: int = DEFAULT_CROP_YIELD_PER_PLOT,
+) -> tuple[int, dict[str, int]]:
+    """通过收割前后左上角农作物库存净增量反推真实收割地块数与分作物入库明细。"""
+    per_plot = max(1, int(yield_per_plot))
+    gained: dict[str, int] = {}
+    plots = 0
+    for crop_name, after_qty in after_crops.items():
+        if crop_name not in before_crops:
+            continue
+        delta = int(after_qty) - int(before_crops[crop_name])
+        if delta > 0:
+            gained[crop_name] = delta
+            plots += max(1, int(math.ceil(delta / per_plot)))
+    return plots, gained
+
+
+def _pan_camera_to_farm_center(
+    ctx: CycleContext,
+    *,
+    label: str = "task:farm_camera_pan",
+) -> None:
+    """在装备厂视口复位后轻拖画面，将左下方全部农田居中拉入无遮挡主视野。"""
+    safe_drag(
+        ctx,
+        FARM_CAMERA_PAN_START_PT[0],
+        FARM_CAMERA_PAN_START_PT[1],
+        FARM_CAMERA_PAN_END_PT[0],
+        FARM_CAMERA_PAN_END_PT[1],
+        label=label,
+    )
+
+
 def _drag_sickle_z_sweep(
     ctx: CycleContext,
     waypoints: Sequence[tuple[float, float]],
     *,
     label: str,
-    steps_per_segment: int = 3,
-    step_delay_s: float = 0.015,
+    step_px: float = 28.0,
+    min_steps_per_segment: int = 4,
+    step_delay_s: float = 0.016,
 ) -> None:
-    """从真实镰刀中心 (447, 1440) 按压不松手执行多点连贯 Z 字全覆盖收割拖拽。"""
+    """从真实镰刀中心 (480, 1440) 按压不松手执行等步长慢速多道往返全覆盖收割拖拽。"""
     raise_if_interrupted(ctx)
     ports = require_ports(ctx)
     driver = ports.input_driver
     sx, sy = FARM_SICKLE_DRAG_START_PT
     last_x, last_y = sx, sy
-    n_seg_steps = max(1, int(steps_per_segment))
     eff_delay = max(0.0, float(step_delay_s)) if ctx.post_click_settle_s > 0.0 else 0.0
+    max_step_px = max(8.0, float(step_px))
+    min_steps = max(1, int(min_steps_per_segment))
 
     driver.mouse_down(sx, sy)
     try:
         for wx, wy in waypoints:
             tx, ty = float(wx), float(wy)
             seg_sx, seg_sy = last_x, last_y
+            dist = math.hypot(tx - seg_sx, ty - seg_sy)
+            n_seg_steps = max(min_steps, int(math.ceil(dist / max_step_px)))
             for s_idx in range(1, n_seg_steps + 1):
                 raise_if_interrupted(ctx)
                 if eff_delay > 0.0:
@@ -309,29 +374,119 @@ class IslandFarmModule(BaseGameplayModule):
             )
             return TaskExecutionOutcome.degraded("农田建筑已局部降级")
 
-        safe_click(ctx, FARM_ENTRY_PT[0], FARM_ENTRY_PT[1], label="task:open_farm")
-        farm_frame = capture_frame(ctx)
-        dismiss_shortage_modal_if_present(ctx, farm_frame)
+        from backend.engine.modules.island._supply_helpers import RED_BACK_PT
 
-        header_lines = ocr_roi(ctx, farm_frame, FARM_HEADER_ROI, roi_name="farm_header")
-        prompt_lines = ocr_roi(ctx, farm_frame, FARM_PROMPT_ROI, roi_name="farm_prompt")
-        crop_bar_lines = ocr_roi(
-            ctx, farm_frame, FARM_TOPLEFT_CROP_BAR_ROI, roi_name="farm_crop_bar"
-        )
-        crop_lines = ocr_roi(ctx, farm_frame, FARM_STOCK_ROI, roi_name="farm_stock")
-        seed_lines = ocr_roi(
-            ctx, farm_frame, FARM_SEED_STOCK_ROI, roi_name="farm_seed_stock"
-        )
+        _pan_camera_to_farm_center(ctx)
 
-        if (
-            not header_lines
-            and not prompt_lines
-            and not crop_bar_lines
-            and not crop_lines
-            and not seed_lines
-        ):
+        before_crops: dict[str, int] = {}
+        crop_stock: dict[str, int] = {}
+        seed_stock: dict[str, int] = {}
+        empty_plots = 0
+        mature_plots = 0
+        is_live_harvest_prompt = False
+        is_live_plant_prompt = False
+        saw_any_farm_ocr = False
+        recheck_crop_pt: tuple[float, float] = FARM_ENTRY_PT
+        farm_frame: CapturedFrame | None = None
+
+        for probe_idx, (px, py) in enumerate(FARM_PLOT_PROBE_PTS):
+            raise_if_interrupted(ctx)
+            click_label = "task:open_farm" if probe_idx == 0 else f"task:probe_farm_{probe_idx}"
+            safe_click(ctx, px, py, label=click_label)
+            farm_frame = capture_frame(ctx)
+            dismiss_shortage_modal_if_present(ctx, farm_frame)
+
+            try:
+                hud_chk = require_ports(ctx).vision.check_clean_hud(farm_frame.frame_bgr)
+                is_clean_now = bool(hud_chk.is_clean_hud)
+                has_red_back = bool(hud_chk.has_red_back_button)
+            except RuntimeError:
+                is_clean_now = False
+                has_red_back = False
+
+            header_lines = ocr_roi(ctx, farm_frame, FARM_HEADER_ROI, roi_name="farm_header")
+            prompt_lines = ocr_roi(ctx, farm_frame, FARM_PROMPT_ROI, roi_name="farm_prompt")
+            header_text_now = " ".join(line.text.strip() for line in header_lines)
+            prompt_text_now = " ".join(line.text.strip() for line in prompt_lines)
+            combined_now = f"{header_text_now} {prompt_text_now}".strip()
+            has_farm_hint = any(
+                kw in combined_now
+                for kw in ("农田", "空地", "成熟", "收割", "镰刀", "种植", "拖动种子")
+            )
+
+            if is_clean_now and not has_farm_hint:
+                # 仍在干净 HUD 主界面且无任何农田提示语（点到水面/空隙未打开农田），严禁将左上角基础原料栏 3800 误读为农作物库存
+                continue
+
+            if has_red_back and not has_farm_hint:
+                # 实机农田面板无红返回按钮；若出现红返回且无农田关键字，说明误点进周边建筑面板（如装备厂），立即退回主城
+                safe_click(
+                    ctx,
+                    RED_BACK_PT[0],
+                    RED_BACK_PT[1],
+                    label=f"task:farm_probe_exit_building_{probe_idx}",
+                )
+                continue
+
+            crop_bar_lines = ocr_roi(
+                ctx, farm_frame, FARM_TOPLEFT_CROP_BAR_ROI, roi_name="farm_crop_bar"
+            )
+            crop_lines = ocr_roi(ctx, farm_frame, FARM_STOCK_ROI, roi_name="farm_stock")
+            seed_lines = ocr_roi(
+                ctx, farm_frame, FARM_SEED_STOCK_ROI, roi_name="farm_seed_stock"
+            )
+
+            if not (
+                header_lines
+                or prompt_lines
+                or crop_bar_lines
+                or crop_lines
+                or seed_lines
+            ):
+                if not saw_any_farm_ocr:
+                    # 非干净 HUD 且全部 5 个农田 OCR ROI 均为空 -> 判定面板异常，不再无意义续点
+                    break
+                continue
+
+            saw_any_farm_ocr = True
+            cur_bar_crops = parse_topleft_crop_bar(crop_bar_lines)
+            if cur_bar_crops:
+                if not before_crops:
+                    before_crops = dict(cur_bar_crops)
+                crop_stock.update(cur_bar_crops)
+                recheck_crop_pt = (px, py)
+            crop_stock.update(parse_named_counts(crop_lines))
+            seed_stock.update(parse_named_counts(seed_lines))
+
+            empty_m = re.search(r"空地\s*[:：]?\s*(\d+)", header_text_now)
+            mature_m = re.search(r"成熟\s*[:：]?\s*(\d+)", header_text_now)
+            if empty_m is not None or mature_m is not None:
+                empty_plots = int(empty_m.group(1)) if empty_m else 0
+                mature_plots = int(mature_m.group(1)) if mature_m else 0
+                if mature_m is None and (("收割" in combined_now) or ("镰刀" in combined_now)):
+                    is_live_harvest_prompt = True
+                break
+
+            if ("收割" in combined_now) or ("镰刀" in combined_now):
+                is_live_harvest_prompt = True
+                if cur_bar_crops:
+                    before_crops = dict(cur_bar_crops)
+                recheck_crop_pt = (px, py)
+                break
+
+            if ("种植" in combined_now) or ("拖动种子" in combined_now):
+                is_live_plant_prompt = True
+
+            # 点到空地/非收割态，若仍在农田面板内则点上方安全空白收起后再探查下一块田
+            _close_farm_if_not_clean_hud(
+                ctx,
+                farm_frame,
+                label=f"task:close_farm_probe_{probe_idx}",
+            )
+
+        if not saw_any_farm_ocr or farm_frame is None:
             reason_msg = "点击农田锚点后未识别到农田面板或作物库存，已当前 epoch 局部降级跳过"
-            if ctx.safety is not None:
+            if ctx.safety is not None and farm_frame is not None:
                 await ctx.safety.report_building_degraded(
                     "农田",
                     module_card="农田",
@@ -349,7 +504,8 @@ class IslandFarmModule(BaseGameplayModule):
                         recorded_at_ms=live_now_ms(ctx),
                     )
                 )
-            _close_farm_if_not_clean_hud(ctx, farm_frame, label="task:close_farm_degraded")
+            if farm_frame is not None:
+                _close_farm_if_not_clean_hud(ctx, farm_frame, label="task:close_farm_degraded")
             ctx.farm_harvest = FarmHarvestSnapshot(
                 enabled=True,
                 growing_crop_yield_from_ledger=growing_yield,
@@ -357,33 +513,8 @@ class IslandFarmModule(BaseGameplayModule):
             )
             return TaskExecutionOutcome.degraded(reason_msg)
 
-        header_text = " ".join(line.text.strip() for line in header_lines)
-        prompt_text = " ".join(line.text.strip() for line in prompt_lines)
-        combined_hint = f"{header_text} {prompt_text}".strip()
-
-        empty_m = re.search(r"空地\s*[:：]?\s*(\d+)", header_text)
-        mature_m = re.search(r"成熟\s*[:：]?\s*(\d+)", header_text)
-        empty_plots = int(empty_m.group(1)) if empty_m else 0
-        mature_plots = int(mature_m.group(1)) if mature_m else 0
-
-        is_live_harvest_prompt = (mature_m is None) and (
-            ("收割" in combined_hint) or ("镰刀" in combined_hint)
-        )
-        is_live_plant_prompt = (empty_m is None) and (
-            ("种植" in combined_hint) or ("拖动种子" in combined_hint)
-        )
-
-        crop_stock = parse_topleft_crop_bar(crop_bar_lines)
-        crop_stock.update(parse_named_counts(crop_lines))
-        seed_stock = parse_named_counts(seed_lines)
-
-        known_ledger_plots = (
-            sum(1 for e in farm_plots.values() if isinstance(e, Mapping))
-            if isinstance(farm_plots, Mapping)
-            else 0
-        )
-
         harvested = 0
+        gained_crops: dict[str, int] = {}
         exit_frame = farm_frame
         preempted_mid_harvest = False
 
@@ -395,11 +526,7 @@ class IslandFarmModule(BaseGameplayModule):
                     label="task:farm_harvest_sickle_z1",
                 )
                 exit_frame = capture_frame(ctx)
-                harvested = (
-                    known_ledger_plots
-                    if known_ledger_plots > 0
-                    else LIVE_DEFAULT_FARM_PLOT_COUNT
-                )
+                after_crops: dict[str, int] = {}
                 # 安全检查点：首趟完整镰刀拖拽后若仍有待收割提示且命中软抢占，则跳过二趟补扫立即退回干净 HUD
                 if not require_ports(ctx).vision.check_clean_hud(exit_frame.frame_bgr).is_clean_hud:
                     post_prompts = ocr_roi(
@@ -416,20 +543,44 @@ class IslandFarmModule(BaseGameplayModule):
                                 label="task:farm_harvest_sickle_z2",
                             )
                             exit_frame = capture_frame(ctx)
-                    if (
-                        not preempted_mid_harvest
-                        and not require_ports(ctx).vision.check_clean_hud(exit_frame.frame_bgr).is_clean_hud
-                    ):
-                        refreshed_crops = parse_topleft_crop_bar(
-                            ocr_roi(
-                                ctx,
-                                exit_frame,
-                                FARM_TOPLEFT_CROP_BAR_ROI,
-                                roi_name="farm_crop_bar",
-                            )
+
+                # 读取收割后左上角作物库存：若仍在农田面板直接读；若已自动退回主城且未软抢占则轻点空地复核库存后再安全关闭
+                if not require_ports(ctx).vision.check_clean_hud(exit_frame.frame_bgr).is_clean_hud:
+                    after_crops = parse_topleft_crop_bar(
+                        ocr_roi(
+                            ctx,
+                            exit_frame,
+                            FARM_TOPLEFT_CROP_BAR_ROI,
+                            roi_name="farm_crop_bar",
                         )
-                        if refreshed_crops:
-                            crop_stock.update(refreshed_crops)
+                    )
+                elif before_crops and not preempted_mid_harvest:
+                    safe_click(
+                        ctx,
+                        recheck_crop_pt[0],
+                        recheck_crop_pt[1],
+                        label="task:farm_recheck_crop_bar",
+                    )
+                    recheck_frame = capture_frame(ctx)
+                    after_crops = parse_topleft_crop_bar(
+                        ocr_roi(
+                            ctx,
+                            recheck_frame,
+                            FARM_TOPLEFT_CROP_BAR_ROI,
+                            roi_name="farm_crop_bar",
+                        )
+                    )
+                    exit_frame = recheck_frame
+
+                if after_crops:
+                    crop_stock.update(after_crops)
+
+                if before_crops and after_crops:
+                    harvested, gained_crops = compute_harvested_plots_from_crop_delta(
+                        before_crops,
+                        after_crops,
+                        yield_per_plot=yield_per_plot,
+                    )
         else:
             if is_live_plant_prompt and empty_plots <= 0:
                 empty_plots = LIVE_DEFAULT_FARM_PLOT_COUNT
@@ -476,13 +627,21 @@ class IslandFarmModule(BaseGameplayModule):
             )
             sync_context_from_shared_ledger(ctx)
 
+        gain_summary = (
+            "（" + "、".join(f"{k}+{v}" for k, v in gained_crops.items()) + "）"
+            if gained_crops
+            else ""
+        )
         event = (
             TaskEventContribution(
                 module="农田",
                 status="success",
                 title="农田成熟收割完成",
-                desc=f"农田收割 {harvested} 块",
-                meta={"harvestedPlots": harvested},
+                desc=f"农田收割 {harvested} 块{gain_summary}",
+                meta={
+                    "harvestedPlots": harvested,
+                    "gainedCrops": dict(gained_crops),
+                },
             )
             if harvested > 0
             else None
