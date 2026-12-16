@@ -475,6 +475,8 @@ class TaskPipelineExecutor:
         peer_units: Sequence[AutonomousTaskUnit] = (),
         skip_preflight: bool = False,
         module_card: str = "",
+        auto_fulfill_builtin_facts: bool = True,
+        stage_observer: Callable[[str], None] | None = None,
     ) -> TaskPipelineReport:
         """强制驱动单个自治任务单元（及可选同 panel_group 兄弟）走完六阶段门禁管线。"""
         desc = unit.descriptor
@@ -516,10 +518,15 @@ class TaskPipelineExecutor:
         warnings: list[str] = []
         is_legacy = bool(getattr(unit, "is_legacy_adapter", False))
 
+        def _notify_stage(stage_name: str) -> None:
+            if stage_observer is not None:
+                stage_observer(stage_name)
+
         try:
             # ----------------------------------------------------------
             # Stage 1: preflight（纯内存资格评估，零截帧零点击）
             # ----------------------------------------------------------
+            _notify_stage("preflight")
             t0 = task_ctx.now_ms()
             self._raise_if_hard_interrupted(task_ctx)
             if not skip_preflight:
@@ -579,6 +586,7 @@ class TaskPipelineExecutor:
             # ----------------------------------------------------------
             # Stage 2: entry_gate（内核强制干净 HUD 门禁）
             # ----------------------------------------------------------
+            _notify_stage("entry_gate")
             t0 = task_ctx.now_ms()
             self._raise_if_hard_interrupted(task_ctx)
             entry_clean_frame: CapturedFrame | None = None
@@ -619,7 +627,12 @@ class TaskPipelineExecutor:
             )
 
             # 复用 entry_gate 干净主界面帧按需自动补齐内置前置事实（零点击、零多余截帧）
-            if task_ctx.fact_store is not None and desc.requires_facts and not is_legacy:
+            if (
+                auto_fulfill_builtin_facts
+                and task_ctx.fact_store is not None
+                and desc.requires_facts
+                and not is_legacy
+            ):
                 ensure_fn = getattr(task_ctx.fact_store, "ensure_fact", None)
                 get_prov_fn = getattr(task_ctx.fact_store, "get_provider_for_fact", None)
                 is_fresh_fn = getattr(task_ctx.fact_store, "is_fresh", None)
@@ -651,6 +664,7 @@ class TaskPipelineExecutor:
             # ----------------------------------------------------------
             # Stage 3: enter（离场进场导航 + 目标界面正交验真；原地自动 no-op）
             # ----------------------------------------------------------
+            _notify_stage("enter")
             t0 = task_ctx.now_ms()
             self._raise_if_hard_interrupted(task_ctx)
             entry_result: EntryVerificationResult
@@ -695,6 +709,7 @@ class TaskPipelineExecutor:
             # ----------------------------------------------------------
             # Stage 4: execute（主体动作循环与证据采集；进场失败绝不执行；dry_run 跳过）
             # ----------------------------------------------------------
+            _notify_stage("execute")
             t0 = task_ctx.now_ms()
             self._raise_if_hard_interrupted(task_ctx)
             draft: TaskExecutionDraft | None = None
@@ -748,6 +763,7 @@ class TaskPipelineExecutor:
             # ----------------------------------------------------------
             # Stage 5: judge（三档正交证据硬裁决 + 同面板兄弟逐个独立裁决）
             # ----------------------------------------------------------
+            _notify_stage("judge")
             t0 = task_ctx.now_ms()
             peer_outcomes: dict[str, TaskExecutionOutcome] = {}
             peer_reports: dict[str, TaskPipelineReport] = {}
@@ -878,6 +894,7 @@ class TaskPipelineExecutor:
             # ----------------------------------------------------------
             # Stage 6: withdraw + exit_gate（幂等规范撤退四规则 + 出场强门禁）
             # ----------------------------------------------------------
+            _notify_stage("withdraw")
             withdraw_reason = self._resolve_withdraw_reason(
                 task_ctx,
                 dry_run=dry_run,
@@ -961,6 +978,7 @@ class TaskPipelineExecutor:
                     )
 
             # 规则 ③：exit_gate 出场干净 HUD 强验真与二级升级兜底
+            _notify_stage("exit_gate")
             t0 = task_ctx.now_ms()
             self._raise_if_hard_interrupted(task_ctx)
             if self.config.enforce_hud_gates and task_ctx.ports is not None:
