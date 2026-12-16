@@ -1,4 +1,4 @@
-"""真实执行引擎单轮共享黑板 `CycleContext` 与按 `module_id` 隔离的台账/冷却读写代理（ADR-0009）。"""
+"""真实执行引擎单轮共享黑板 `CycleContext`、精简任务执行上下文 `TaskExecutionContext` 与按 `module_id` 隔离的台账/冷却读写代理（ADR-0009 / ADR-0014）。"""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Mapping
 
+from backend.engine.core.contracts import EligibilityView
 from backend.engine.mock_engine import format_shanghai_day
 from backend.engine.pipeline_types import (
     BasicMaterialStatus,
@@ -40,10 +41,23 @@ from backend.engine.scheduling_projector import SchedulingProjection
 from backend.vision.ports import PlatformPorts
 
 
+@dataclass(frozen=True)
+class ExecutionTuningConfig:
+    """不可变任务执行调优参数（从旧 CycleContext 裸字段收拢，供 TaskExecutionContext 统一消费）。"""
+
+    post_click_settle_s: float = 0.20
+    ship_depart_settle_s: float = 2.0
+    floater_scan_frames: int = 12
+    verify_hud_on_gather_return: bool = True
+    gather_poll_interval_s: float = 60.0
+    gather_max_dwell_s: float = 300.0
+    factory_loop_direction: str = "prev"
+
+
 class ModuleStateProxy:
     """绑定单个 `module_id` 命名空间的每日状态（`module_states_json`）与跨轮冷却（`cooldowns_json`）读写代理。"""
 
-    def __init__(self, ctx: CycleContext, module_id: str) -> None:
+    def __init__(self, ctx: CycleContext | TaskExecutionContext, module_id: str) -> None:
         self._ctx = ctx
         self._module_id = str(module_id or "").strip()
         if not self._module_id:
@@ -200,6 +214,7 @@ class CycleContext:
     # 扁平化单核调度运行时钩子（与 SafetyRuntime 外层硬中断双通道隔离）
     current_task_id: str | None = None
     ledger: Any = None
+    fact_store: Any = None
     _preempt_check_fn: Callable[[], bool] | None = field(default=None, repr=False)
     _dwell_start_fn: Callable[[int | None], None] | None = field(default=None, repr=False)
     _resume_ctx_fn: Callable[[str | None], dict[str, Any]] | None = field(
@@ -752,6 +767,25 @@ class CycleContext:
         self.stock[clean_item] = new_qty
         return old_qty != new_qty
 
+    @property
+    def tuning(self) -> ExecutionTuningConfig:
+        return ExecutionTuningConfig(
+            post_click_settle_s=float(self.post_click_settle_s),
+            ship_depart_settle_s=float(self.ship_depart_settle_s),
+            floater_scan_frames=int(self.floater_scan_frames),
+            verify_hud_on_gather_return=bool(self.verify_hud_on_gather_return),
+            gather_poll_interval_s=float(self.gather_poll_interval_s),
+            gather_max_dwell_s=float(self.gather_max_dwell_s),
+            factory_loop_direction=str(self.factory_loop_direction),
+        )
+
+    def to_eligibility_view(self) -> EligibilityView:
+        return EligibilityView.from_context(self)
+
+    def to_task_context(self, *, module_id: str | None = None) -> TaskExecutionContext:
+        """零拷贝投影为精简任务执行上下文视图（共享底层端口、账本、输出槽与持久化缓存）。"""
+        return TaskExecutionContext.from_cycle_context(self, module_id=module_id)
+
     def report_shortage_modal(
         self,
         item: str | None = None,
@@ -766,7 +800,379 @@ class CycleContext:
             )
 
 
+@dataclass
+class TaskExecutionContext:
+    """精简自治任务执行上下文视图（ADR-0014）：可脱离旧黑板裸字段独立构造，也可由 CycleContext 零拷贝投影。"""
+
+    account_id: int
+    epoch: str
+    day_key: str
+    desired_config: Mapping[str, Any] = field(default_factory=dict)
+    projection: SchedulingProjection | None = None
+    sink: EngineSink | None = None
+    ports: PlatformPorts | None = None
+    safety: SafetyRuntime | None = None
+    config_revision: int = 1
+    projection_version: int = 1
+    run_status: str = "running"
+    window_title: str = ""
+    recipes: Mapping[str, RecipeNode] = field(default_factory=lambda: DEFAULT_RECIPE_CATALOG)
+    tuning: ExecutionTuningConfig = field(default_factory=ExecutionTuningConfig)
+    rng: random.Random = field(default_factory=lambda: random.Random(20261214))
+    clock_fn: Callable[[], int] | None = None
+    now_ms_override: int | None = None
+
+    # 双通道共享状态与持久化缓存
+    fact_store: Any = None
+    ledger: Any = None
+    daily_ledger: dict[str, Any] = field(default_factory=dict)
+    runtime_state: dict[str, Any] = field(default_factory=dict)
+    pending_redeem_codes: tuple[dict[str, Any], ...] = ()
+    outputs: dict[str, Any] = field(default_factory=dict)
+    standalone_degradation: EpochDegradationRegistry | None = None
+    standalone_material_cap_cache: EpochMaterialCapCache | None = None
+    state_proxy: ModuleStateProxy | None = None
+
+    # 当前任务与只读协作调度钩子
+    current_task_id: str | None = None
+    active_panel_peers: tuple[str, ...] = ()
+    _preempt_check_fn: Callable[[], bool] | None = field(default=None, repr=False)
+    _dwell_start_fn: Callable[[int | None], None] | None = field(default=None, repr=False)
+    _resume_ctx_fn: Callable[[str | None], dict[str, Any]] | None = field(
+        default=None, repr=False
+    )
+    _cycle_ctx: CycleContext | None = field(default=None, repr=False)
+
+    @classmethod
+    def standalone(
+        cls,
+        *,
+        account_id: int = 1,
+        epoch: str = "standalone",
+        desired_config: Mapping[str, Any] | None = None,
+        projection: SchedulingProjection | None = None,
+        sink: EngineSink | None = None,
+        ports: PlatformPorts | None = None,
+        safety: SafetyRuntime | None = None,
+        fact_store: Any = None,
+        ledger: Any = None,
+        tuning: ExecutionTuningConfig | None = None,
+        daily_ledger: Mapping[str, Any] | None = None,
+        runtime_state: Mapping[str, Any] | None = None,
+        pending_redeem_codes: Iterable[Mapping[str, Any]] = (),
+        now_ms: int | None = None,
+        clock_fn: Callable[[], int] | None = None,
+        module_id: str | None = None,
+        window_title: str = "",
+    ) -> TaskExecutionContext:
+        """脱离旧 CycleContext 50+ 裸字段独立轻量构造任务执行上下文（供单测与 StandaloneTaskRunner 使用）。"""
+        ts = (
+            int(now_ms)
+            if now_ms is not None
+            else (
+                int(clock_fn())
+                if clock_fn is not None
+                else (
+                    int(ports.clock.now_ms())
+                    if ports is not None
+                    else int(time.time() * 1000)
+                )
+            )
+        )
+        day_key = format_shanghai_day(ts)
+        ctx = cls(
+            account_id=int(account_id),
+            epoch=str(epoch or "standalone"),
+            day_key=day_key,
+            desired_config=copy.deepcopy(dict(desired_config or {})),
+            projection=projection,
+            sink=sink,
+            ports=ports,
+            safety=safety,
+            tuning=tuning if tuning is not None else ExecutionTuningConfig(),
+            clock_fn=clock_fn,
+            now_ms_override=int(now_ms) if (now_ms is not None and ports is None and clock_fn is None) else None,
+            fact_store=fact_store,
+            ledger=ledger,
+            daily_ledger=dict(daily_ledger or {}),
+            runtime_state=dict(runtime_state or {}),
+            pending_redeem_codes=tuple(dict(c) for c in pending_redeem_codes),
+            window_title=str(window_title or ""),
+        )
+        if module_id:
+            ctx.state_proxy = ctx.for_module(module_id)
+        return ctx
+
+    @classmethod
+    def from_cycle_context(
+        cls,
+        cycle_ctx: CycleContext,
+        *,
+        module_id: str | None = None,
+    ) -> TaskExecutionContext:
+        """由既有 CycleContext 零拷贝投影，共享端口、账本、输出槽、持久化缓存与调度钩子。"""
+        ctx = cls(
+            account_id=cycle_ctx.account_id,
+            epoch=cycle_ctx.epoch,
+            day_key=cycle_ctx.day_key,
+            desired_config=cycle_ctx.desired_config,
+            projection=cycle_ctx.projection,
+            sink=cycle_ctx.sink,
+            ports=cycle_ctx.ports,
+            safety=cycle_ctx.safety,
+            config_revision=cycle_ctx.config_revision,
+            projection_version=cycle_ctx.projection_version,
+            run_status=cycle_ctx.run_status,
+            window_title=cycle_ctx.window_title,
+            recipes=cycle_ctx.recipes,
+            tuning=cycle_ctx.tuning,
+            rng=cycle_ctx.rng,
+            clock_fn=cycle_ctx.clock_fn,
+            now_ms_override=cycle_ctx.now_ms_override,
+            fact_store=cycle_ctx.fact_store,
+            ledger=cycle_ctx.ledger,
+            daily_ledger=cycle_ctx.daily_ledger,
+            runtime_state=cycle_ctx.runtime_state,
+            pending_redeem_codes=cycle_ctx.pending_redeem_codes,
+            outputs=cycle_ctx.module_outputs,
+            standalone_degradation=cycle_ctx.standalone_degradation,
+            standalone_material_cap_cache=cycle_ctx.standalone_material_cap_cache,
+            current_task_id=cycle_ctx.current_task_id,
+            _preempt_check_fn=cycle_ctx._preempt_check_fn,
+            _dwell_start_fn=cycle_ctx._dwell_start_fn,
+            _resume_ctx_fn=cycle_ctx._resume_ctx_fn,
+            _cycle_ctx=cycle_ctx,
+        )
+        if module_id:
+            ctx.state_proxy = ctx.for_module(module_id)
+        return ctx
+
+    def as_legacy_cycle_context(self) -> CycleContext | None:
+        return self._cycle_ctx
+
+    def now_ms(self) -> int:
+        if self.now_ms_override is not None:
+            return int(self.now_ms_override)
+        if self.clock_fn is not None:
+            return int(self.clock_fn())
+        if self.ports is not None:
+            return int(self.ports.clock.now_ms())
+        return int(time.time() * 1000)
+
+    @property
+    def degradation(self) -> EpochDegradationRegistry:
+        if self.safety is not None:
+            return self.safety.degradation
+        if self._cycle_ctx is not None:
+            return self._cycle_ctx.degradation
+        if self.standalone_degradation is None:
+            self.standalone_degradation = EpochDegradationRegistry(self.epoch)
+        return self.standalone_degradation
+
+    @property
+    def material_cap_cache(self) -> EpochMaterialCapCache:
+        if self.safety is not None:
+            self.safety.material_cap_cache.ensure_epoch(self.epoch)
+            return self.safety.material_cap_cache
+        if self._cycle_ctx is not None:
+            return self._cycle_ctx.material_cap_cache
+        if self.standalone_material_cap_cache is None:
+            self.standalone_material_cap_cache = EpochMaterialCapCache(self.epoch)
+        self.standalone_material_cap_cache.ensure_epoch(self.epoch)
+        return self.standalone_material_cap_cache
+
+    def get_config_slice(self, *keys: str, default: Any = None) -> Any:
+        cur: Any = self.desired_config
+        for key in keys:
+            if not isinstance(cur, Mapping) or key not in cur:
+                return default
+            cur = cur[key]
+        return copy.deepcopy(cur)
+
+    def for_module(self, module_id: str) -> ModuleStateProxy:
+        return ModuleStateProxy(self, module_id)
+
+    def get_module_daily_state(self, module_id: str) -> dict[str, Any]:
+        clean_id = str(module_id or "").strip()
+        if self._cycle_ctx is not None:
+            return self._cycle_ctx.get_module_daily_state(clean_id)
+        if self.sink is not None and getattr(self.sink, "store", None) is not None:
+            ts = self.now_ms()
+            cur_day = format_shanghai_day(ts)
+            state = self.sink.store.get_module_daily_state(
+                self.account_id, clean_id, day_key=cur_day, now_ms=ts
+            )
+            mod_states = dict(self.daily_ledger.get("moduleStates") or {})
+            mod_states[clean_id] = copy.deepcopy(state)
+            self.daily_ledger["moduleStates"] = mod_states
+            return state
+        mod_states = self.daily_ledger.get("moduleStates")
+        if isinstance(mod_states, Mapping) and isinstance(mod_states.get(clean_id), Mapping):
+            return copy.deepcopy(dict(mod_states[clean_id]))
+        return {}
+
+    async def update_module_daily_state(
+        self,
+        module_id: str,
+        patch: Mapping[str, Any],
+        *,
+        replace: bool = False,
+    ) -> dict[str, Any]:
+        clean_id = str(module_id or "").strip()
+        if self._cycle_ctx is not None:
+            return await self._cycle_ctx.update_module_daily_state(
+                clean_id, patch, replace=replace
+            )
+        if self.sink is not None:
+            ts = self.now_ms()
+            cur_day = format_shanghai_day(ts)
+            updated = await self.sink.update_module_daily_state(
+                self.account_id,
+                clean_id,
+                patch,
+                day_key=cur_day,
+                now_ms=ts,
+                replace=replace,
+            )
+            self.day_key = cur_day
+            self.daily_ledger = await self.sink.get_daily_ledger(
+                self.account_id, day_key=cur_day, now_ms=ts
+            )
+            return updated
+        mod_states = dict(self.daily_ledger.get("moduleStates") or {})
+        base = {} if replace else dict(mod_states.get(clean_id) or {})
+        base.update(copy.deepcopy(dict(patch)))
+        mod_states[clean_id] = base
+        self.daily_ledger["moduleStates"] = mod_states
+        return copy.deepcopy(base)
+
+    def get_module_cooldowns(self, module_id: str) -> dict[str, int]:
+        clean_id = str(module_id or "").strip()
+        if self._cycle_ctx is not None:
+            return self._cycle_ctx.get_module_cooldowns(clean_id)
+        if self.sink is not None and getattr(self.sink, "store", None) is not None:
+            return self.sink.store.get_module_cooldowns(self.account_id, clean_id)
+        raw_cds = self.runtime_state.get("moduleCooldowns")
+        if isinstance(raw_cds, Mapping) and isinstance(raw_cds.get(clean_id), Mapping):
+            return {str(k): int(v) for k, v in raw_cds[clean_id].items() if v is not None}
+        return {}
+
+    async def update_module_cooldowns(
+        self,
+        module_id: str,
+        patch: Mapping[str, int | None],
+        *,
+        replace: bool = False,
+    ) -> dict[str, int]:
+        clean_id = str(module_id or "").strip()
+        if self._cycle_ctx is not None:
+            return await self._cycle_ctx.update_module_cooldowns(
+                clean_id, patch, replace=replace
+            )
+        if self.sink is not None:
+            ts = self.now_ms()
+            updated = await self.sink.update_module_cooldowns(
+                self.account_id,
+                clean_id,
+                patch,
+                now_ms=ts,
+                replace=replace,
+            )
+            self.runtime_state = await self.sink.get_runtime_state(self.account_id)
+            return updated
+        raw_cds = dict(self.runtime_state.get("moduleCooldowns") or {})
+        base = {} if replace else dict(raw_cds.get(clean_id) or {})
+        for k, v in patch.items():
+            if v is None:
+                base.pop(str(k), None)
+            else:
+                base[str(k)] = int(v)
+        raw_cds[clean_id] = base
+        self.runtime_state["moduleCooldowns"] = raw_cds
+        return dict(base)
+
+    def set_output(self, key: str, value: Any) -> None:
+        self.outputs[str(key).strip()] = value
+
+    def get_output(self, key: str, default: Any = None) -> Any:
+        return self.outputs.get(str(key).strip(), default)
+
+    # 兼容别名
+    def set_module_output(self, module_id: str, output: Any) -> None:
+        self.set_output(module_id, output)
+
+    def get_module_output(self, module_id: str, default: Any = None) -> Any:
+        return self.get_output(module_id, default)
+
+    def bind_task_execution_hooks(
+        self,
+        *,
+        task_id: str | None,
+        preempt_check_fn: Callable[[], bool] | None = None,
+        dwell_start_fn: Callable[[int | None], None] | None = None,
+        resume_ctx_fn: Callable[[str | None], dict[str, Any]] | None = None,
+    ) -> None:
+        self.current_task_id = task_id
+        self._preempt_check_fn = preempt_check_fn
+        self._dwell_start_fn = dwell_start_fn
+        self._resume_ctx_fn = resume_ctx_fn
+        if self._cycle_ctx is not None:
+            self._cycle_ctx.bind_task_execution_hooks(
+                task_id=task_id,
+                preempt_check_fn=preempt_check_fn,
+                dwell_start_fn=dwell_start_fn,
+                resume_ctx_fn=resume_ctx_fn,
+            )
+
+    def should_preempt(self) -> bool:
+        if self._preempt_check_fn is not None:
+            return bool(self._preempt_check_fn())
+        if self._cycle_ctx is not None:
+            return self._cycle_ctx.should_preempt()
+        return False
+
+    def mark_dwell_started(self, *, now_ms: int | None = None) -> None:
+        if self._dwell_start_fn is not None:
+            self._dwell_start_fn(now_ms)
+        elif self._cycle_ctx is not None:
+            self._cycle_ctx.mark_dwell_started(now_ms=now_ms)
+
+    def get_task_resume_context(self, task_id: str | None = None) -> dict[str, Any]:
+        if self._resume_ctx_fn is not None:
+            return self._resume_ctx_fn(task_id or self.current_task_id)
+        if self._cycle_ctx is not None:
+            return self._cycle_ctx.get_task_resume_context(task_id or self.current_task_id)
+        return {}
+
+    def observe_live_stock(self, item: str, owned_qty: int) -> bool:
+        if self._cycle_ctx is not None:
+            return self._cycle_ctx.observe_live_stock(item, owned_qty)
+        clean_item = str(item or "").strip()
+        if not clean_item:
+            return False
+        if self.ledger is not None and hasattr(self.ledger, "observe_live_stock"):
+            return bool(self.ledger.observe_live_stock(clean_item, max(0, int(owned_qty))))
+        return False
+
+    def report_shortage_modal(
+        self,
+        item: str | None = None,
+        *,
+        task_id: str | None = None,
+    ) -> None:
+        if self.ledger is not None and hasattr(self.ledger, "mark_no_progress"):
+            self.ledger.mark_no_progress(
+                item=item,
+                task_id=task_id or self.current_task_id,
+            )
+
+    def to_eligibility_view(self) -> EligibilityView:
+        return EligibilityView.from_context(self)
+
+
 __all__ = [
     "CycleContext",
+    "ExecutionTuningConfig",
     "ModuleStateProxy",
+    "TaskExecutionContext",
 ]
