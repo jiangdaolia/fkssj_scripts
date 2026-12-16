@@ -375,15 +375,15 @@ def test_non_instant_slot_contention_prioritizes_downstream_bottlenecks_then_low
     )
 
     material_actions = [a for a in plan.actions if a.building == "材料厂"]
-    # 预期槽位分配：长绳(2) -> 粗纸(1) -> 隔热棉(3)，合计恰好 6 槽
+    # 常驻留 1 空槽（5/6 满槽）预期槽位分配：长绳(2) -> 粗纸(1) -> 隔热棉(2)，合计恰好 5 槽留 1 空槽
     assert [(a.item, a.quantity) for a in material_actions] == [
         ("长绳", 2),
         ("粗纸", 1),
-        ("隔热棉", 3),
+        ("隔热棉", 2),
     ]
-    assert plan.projected_free_queue_slots["材料厂"] == 0
-    assert plan.skipped_reasons["颜料"] == "no_free_slots"
-    assert plan.skipped_reasons["布匹"] == "no_free_slots"
+    assert plan.projected_free_queue_slots["材料厂"] == 1
+    assert plan.skipped_reasons["颜料"] == "reserved_empty_slot"
+    assert plan.skipped_reasons["布匹"] == "reserved_empty_slot"
 
 
 def test_instant_breaks_old_10_item_cap_while_non_instant_respects_slots_and_never_yields_immediately() -> None:
@@ -423,14 +423,14 @@ def test_instant_breaks_old_10_item_cap_while_non_instant_respects_slots_and_nev
     assert by_item["淡水"].quantity == 45
     assert by_item["淡水"].is_instant is True
     assert instant_plan.projected_free_queue_slots["海水提取厂"] == 6
-    # 粗铁非秒产：淡水即时到库 50 件后，粗铁严格止于 6 个空槽
-    assert by_item["粗铁"].quantity == 6
+    # 粗铁非秒产：淡水即时到库 50 件后，粗铁严格止于 5/6 可用长耗时槽（常驻留 1 空槽）
+    assert by_item["粗铁"].quantity == 5
     assert by_item["粗铁"].is_instant is False
-    assert instant_plan.projected_in_progress["粗铁"] == 6
+    assert instant_plan.projected_in_progress["粗铁"] == 5
     assert instant_plan.projected_inventory["粗铁"] == 0
-    assert instant_plan.projected_free_queue_slots["金属厂"] == 0
+    assert instant_plan.projected_free_queue_slots["金属厂"] == 1
 
-    # 2) 非秒产淡水：淡水库存为 0 时入队 6 件，但绝不当成本圈立即可用原料给粗铁消耗
+    # 2) 非秒产淡水：淡水库存为 0 时入队 5 件（留 1 空槽 5/6），且绝不当成本圈立即可用原料给粗铁消耗
     inv_zero_water = _abundant_external_inventory()
     inv_zero_water["淡水"] = 0
     inv_zero_water["粗铁"] = 0
@@ -444,8 +444,8 @@ def test_instant_breaks_old_10_item_cap_while_non_instant_respects_slots_and_nev
         unlocked_items_by_building={"海水提取厂": {"淡水"}, "金属厂": {"粗铁"}},
     )
     non_instant_by_item = {a.item: a for a in non_instant_plan.actions}
-    assert non_instant_by_item["淡水"].quantity == 6
-    assert non_instant_plan.projected_in_progress["淡水"] == 6
+    assert non_instant_by_item["淡水"].quantity == 5
+    assert non_instant_plan.projected_in_progress["淡水"] == 5
     assert non_instant_plan.projected_inventory["淡水"] == 0
     assert "粗铁" not in non_instant_by_item
     assert non_instant_plan.skipped_reasons["粗铁"] == "insufficient_ingredient:淡水"
@@ -549,8 +549,8 @@ def test_fresh_water_priority_and_fresh_water_stock_compatibility() -> None:
     )
     assert plan.eligible_targets["淡水"] == 50
     assert plan.eligible_targets["海藻泥"] == 30
-    # 淡水虽库存 46 高于海藻泥 0，仍必须占先排在深度 0 最前
-    assert [(a.item, a.quantity) for a in plan.actions] == [("淡水", 4), ("海藻泥", 2)]
+    # 淡水虽库存 46 高于海藻泥 0，仍必须占先排在深度 0 最前；6 槽常驻留 1 空槽 -> 淡水(4) + 海藻泥(1)
+    assert [(a.item, a.quantity) for a in plan.actions] == [("淡水", 4), ("海藻泥", 1)]
 
     # 场景 2：keepStock=50, freshWaterStock=20 -> 淡水目标保持 50（不被拉低）
     proj_lower_fw = _make_projection(keepStock=50, freshWaterStock=20)
@@ -629,7 +629,7 @@ def test_integrated_readonly_yielding_vs_standalone_full_capacity() -> None:
     assert integrated.projected_inventory["木板"] == 16  # 预留零抽干
     assert integrated.projected_inventory["布匹"] == 16  # >= 14 预留零抽干
 
-    # 单跑态：无任何预留与礼让 -> 全力补满
+    # 单跑态：无库存/原料预留，但全厂长耗时依然常驻留 1 空槽（5/6 满槽）
     standalone = plan_idle_restock_round(
         projection,
         DEFAULT_RECIPE_CATALOG,
@@ -640,11 +640,12 @@ def test_integrated_readonly_yielding_vs_standalone_full_capacity() -> None:
         unlocked_items_by_building=unlocked,
     )
     standalone_by_item = {a.item: a.quantity for a in standalone.actions}
-    assert standalone_by_item["布匹"] == 6  # 用满 6 槽
-    assert standalone_by_item["木板"] == 1  # 用满 1 槽
-    assert standalone_by_item["躺椅"] == 10  # 20 木板 + 20 布匹全量转化 10 件躺椅
-    assert standalone.projected_free_queue_slots["材料厂"] == 0
-    assert standalone.projected_free_queue_slots["建材厂"] == 0
+    assert standalone_by_item["布匹"] == 5  # 常驻留 1 空槽 -> 最多排 5 槽
+    assert "木板" not in standalone_by_item  # 建材厂仅剩 1 空槽 -> 常驻留空不排长耗时
+    assert standalone.skipped_reasons["木板"] == "reserved_empty_slot"
+    assert standalone_by_item["躺椅"] == 10  # 20 木板 + 20 布匹全量转化 10 件躺椅（秒产不受 5/6 限制）
+    assert standalone.projected_free_queue_slots["材料厂"] == 1
+    assert standalone.projected_free_queue_slots["建材厂"] == 1
 
 
 def test_blocked_item_pruning_zero_progress_early_stop_and_max_rounds_6_cap() -> None:
@@ -698,8 +699,8 @@ def test_blocked_item_pruning_zero_progress_early_stop_and_max_rounds_6_cap() ->
     )
     assert non_instant_sim.stop_reason == "zero_progress"
     assert non_instant_sim.rounds_executed == 1
-    assert non_instant_sim.final_in_progress["淡水"] == 6
-    assert non_instant_sim.remaining_unmet_targets == {"淡水": 44}
+    assert non_instant_sim.final_in_progress["淡水"] == 5
+    assert non_instant_sim.remaining_unmet_targets == {"淡水": 45}
 
     # 3) max_rounds = 6 封顶收敛：粗铁+铜锭+银锭共需 50*(4+7+15)=1300 淡水，6 圈封顶有序退出
     bounded_sim = simulate_idle_restock_plan(
