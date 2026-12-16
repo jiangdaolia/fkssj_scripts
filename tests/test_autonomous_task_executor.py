@@ -1409,3 +1409,323 @@ async def test_executor_edge_cases_implicit_daily_scope_and_pause_or_disable_wit
         assert seen_reasons == [expected_reason]
         assert rep2.withdraw_reason is expected_reason
         assert rep2.outcome.status is TaskOutcomeStatus.PREEMPTED
+
+
+@pytest.mark.asyncio
+async def test_daily_commit_fn_deferred_until_exit_gate_passes_and_zero_pollution_on_degrade_or_interrupt() -> None:
+    """PR #115 Spec-1 回归：daily_commit_fn 严禁早于 withdraw+exit_gate 落盘。
+
+    - Stage 5 判 DAILY 但 Stage 6 exit_gate 兜底收敛改判 DEGRADED -> 主与兄弟 daily_commit_fn 均绝不调用；
+    - Stage 6 exit_gate 失败熔断 -> daily_commit_fn 绝不调用；
+    - Stage 6 withdraw 期间发生硬中断 -> daily_commit_fn 绝不调用；
+    - 正常 withdraw + exit_gate 通过 -> daily_commit_fn 在 exit_gate 之后落盘。
+    """
+    from backend.engine.core import (
+        BaseAutonomousTask,
+        DailyExhaustionEvidence,
+        TaskOutcomeStatus,
+        TaskPipelineExecutor,
+    )
+    from backend.engine.safety_runtime import CircuitBreakerTrippedError
+    from backend.vision.ports import OperationInterruptedError
+
+    store = VisionTemplateStore()
+    clean_frame = _synthesize_clean_hud_frame(store)
+    recoverable_dirty = _synthesize_recoverable_modal_frame(store)
+    unrecoverable_dirty = np.full((REF_WIN_H, REF_WIN_W, 3), 30, dtype=np.uint8)
+
+    def _make_daily_pair(
+        *,
+        commits: list[str],
+        stage_log: list[str],
+        interrupt_in_withdraw: bool = False,
+    ) -> tuple[BaseAutonomousTask, BaseAutonomousTask]:
+        class _PeerDailyTask(BaseAutonomousTask):
+            descriptor = TaskDescriptor(
+                task_id="demo.daily:peer",
+                display_name="兄弟当日任务",
+                role=TaskRole.STANDALONE,
+                default_tier=PriorityTier.P3,
+                finish_scope=FinishScope.DAILY,
+                leaves_clean_hud=True,
+                panel_group="demo.daily_group",
+            )
+
+        class _PrimaryDailyTask(BaseAutonomousTask):
+            descriptor = TaskDescriptor(
+                task_id="demo.daily:primary",
+                display_name="主当日任务",
+                role=TaskRole.STANDALONE,
+                default_tier=PriorityTier.P3,
+                finish_scope=FinishScope.DAILY,
+                leaves_clean_hud=True,
+                panel_group="demo.daily_group",
+            )
+
+            async def enter(
+                self, task_ctx: TaskExecutionContext, *, session=None
+            ) -> EntryVerificationResult:
+                return EntryVerificationResult.ok("当日面板")
+
+            async def execute(
+                self,
+                task_ctx: TaskExecutionContext,
+                *,
+                entry: EntryVerificationResult,
+                session=None,
+            ) -> TaskExecutionDraft:
+                def _commit_primary() -> None:
+                    stage_log.append("commit:primary")
+                    commits.append("primary")
+
+                def _commit_peer() -> None:
+                    stage_log.append("commit:peer")
+                    commits.append("peer")
+
+                peer_draft = TaskExecutionDraft.completed(
+                    finish_scope=FinishScope.DAILY,
+                    daily_exhaustion=DailyExhaustionEvidence(
+                        kind="peer_daily_zero",
+                        observed_text="剩余次数 0/3",
+                        remaining=0,
+                        verified_on_target=True,
+                    ),
+                    daily_commit_fn=_commit_peer,
+                )
+                return TaskExecutionDraft.completed(
+                    finish_scope=FinishScope.DAILY,
+                    daily_exhaustion=DailyExhaustionEvidence(
+                        kind="primary_daily_zero",
+                        observed_text="剩余次数 0/3",
+                        remaining=0,
+                        verified_on_target=True,
+                    ),
+                    daily_commit_fn=_commit_primary,
+                    peer_drafts={"demo.daily:peer": peer_draft},
+                )
+
+            async def withdraw(
+                self,
+                task_ctx: TaskExecutionContext,
+                *,
+                reason: WithdrawReason,
+                session=None,
+            ) -> None:
+                stage_log.append("withdraw")
+                if interrupt_in_withdraw:
+                    raise OperationInterruptedError("human_mouse", signal_kind="human_mouse")
+
+        return _PrimaryDailyTask(), _PeerDailyTask()
+
+    # 1. Stage 6 exit_gate 兜底收敛后改判 DEGRADED -> 当日台账零污染
+    commits_deg: list[str] = []
+    stages_deg: list[str] = []
+    primary1, peer1 = _make_daily_pair(commits=commits_deg, stage_log=stages_deg)
+    # 帧序列：entry_gate(clean) -> withdraw首帧(dirty) -> exit_gate(dirty) -> HudGate兜底点一次后(clean)
+    bundle1 = build_offline_platform_ports(
+        frames=[clean_frame, recoverable_dirty, recoverable_dirty, clean_frame],
+        template_store=store,
+        repeat_last=True,
+    )
+    ctx1 = TaskExecutionContext.standalone(account_id=1, ports=bundle1.ports)
+    rep1 = await TaskPipelineExecutor().run_task_unit(
+        primary1,
+        ctx1,
+        allow_panel_batch=True,
+        peer_units=(peer1,),
+        stage_observer=stages_deg.append,
+    )
+    assert rep1.exit_gate_fallback_used is True
+    assert rep1.outcome.status is TaskOutcomeStatus.DEGRADED
+    assert rep1.outcome.finish_scope is None
+    assert commits_deg == []
+
+    # 2. Stage 6 exit_gate 兜底失败触发熔断 -> 当日台账零污染
+    commits_cb: list[str] = []
+    stages_cb: list[str] = []
+    primary2, peer2 = _make_daily_pair(commits=commits_cb, stage_log=stages_cb)
+    bundle2 = build_offline_platform_ports(
+        frames=[clean_frame, unrecoverable_dirty, unrecoverable_dirty],
+        template_store=store,
+        repeat_last=True,
+    )
+    ctx2 = TaskExecutionContext.standalone(account_id=1, ports=bundle2.ports)
+    with pytest.raises(CircuitBreakerTrippedError):
+        await TaskPipelineExecutor().run_task_unit(
+            primary2,
+            ctx2,
+            allow_panel_batch=True,
+            peer_units=(peer2,),
+            stage_observer=stages_cb.append,
+        )
+    assert commits_cb == []
+
+    # 3. Stage 6 withdraw 期间硬中断 -> 当日台账零污染
+    commits_int: list[str] = []
+    stages_int: list[str] = []
+    primary3, peer3 = _make_daily_pair(
+        commits=commits_int, stage_log=stages_int, interrupt_in_withdraw=True
+    )
+    bundle3 = build_offline_platform_ports(
+        frames=[clean_frame, recoverable_dirty],
+        template_store=store,
+        repeat_last=True,
+    )
+    ctx3 = TaskExecutionContext.standalone(account_id=1, ports=bundle3.ports)
+    with pytest.raises(OperationInterruptedError):
+        await TaskPipelineExecutor().run_task_unit(
+            primary3,
+            ctx3,
+            allow_panel_batch=True,
+            peer_units=(peer3,),
+            stage_observer=stages_int.append,
+        )
+    assert commits_int == []
+
+    # 4. 正常 withdraw + exit_gate 干净通过 -> daily_commit_fn 在 exit_gate 之后落盘
+    commits_ok: list[str] = []
+    stages_ok: list[str] = []
+    primary4, peer4 = _make_daily_pair(commits=commits_ok, stage_log=stages_ok)
+    bundle4 = build_offline_platform_ports(
+        frames=[clean_frame, recoverable_dirty, clean_frame],
+        template_store=store,
+        repeat_last=True,
+    )
+    ctx4 = TaskExecutionContext.standalone(account_id=1, ports=bundle4.ports)
+    rep4 = await TaskPipelineExecutor().run_task_unit(
+        primary4,
+        ctx4,
+        allow_panel_batch=True,
+        peer_units=(peer4,),
+        stage_observer=stages_ok.append,
+    )
+    assert rep4.outcome.status is TaskOutcomeStatus.COMPLETED
+    assert rep4.outcome.finish_scope is FinishScope.DAILY
+    assert commits_ok == ["primary", "peer"]
+    assert stages_ok.index("exit_gate") < stages_ok.index("commit:primary")
+    assert stages_ok.index("exit_gate") < stages_ok.index("commit:peer")
+
+
+@pytest.mark.asyncio
+async def test_executor_preflight_blocks_missing_hard_required_facts_zero_capture_zero_click() -> None:
+    """PR #115 Spec-5 回归：Stage 1 preflight 必须在零截帧零点击前提下校验 requires_facts 硬前置事实。
+
+    - 缺失非内置硬前置事实 -> Stage 1 直接返回 WAITING_RESOURCE 阻塞报告，0 截帧 0 点击；
+    - 缺失内置自动补齐硬前置事实且 auto_fulfill_builtin_facts=False -> 同样在 Stage 1 零截帧拦截；
+    - 缺失内置硬前置事实且 auto_fulfill_builtin_facts=True -> 放行至 Stage 2 复用干净 HUD 帧补齐；
+    - 缺失软前置事实 (hard=False) -> 不拦截，正常执行；
+    - 注入硬前置事实后 -> Stage 1 通过并正常执行。
+    """
+    from backend.engine.core import (
+        BaseAutonomousTask,
+        TaskOutcomeStatus,
+        TaskPipelineExecutor,
+    )
+    from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS, FactStore
+    from backend.vision.ports import OcrLine
+
+    store = VisionTemplateStore()
+    clean_frame = _synthesize_clean_hud_frame(store)
+
+    class _ExternalFactTask(BaseAutonomousTask):
+        descriptor = TaskDescriptor(
+            task_id="demo.preflight:external",
+            display_name="依赖外部硬前置任务",
+            role=TaskRole.STANDALONE,
+            default_tier=PriorityTier.P3,
+            requires_facts=(
+                FactRequirement(fact_key="demo:external_snapshot", hard=True),
+                FactRequirement(fact_key="demo:optional_hint", hard=False),
+            ),
+            leaves_clean_hud=False,
+        )
+
+        async def execute(
+            self,
+            task_ctx: TaskExecutionContext,
+            *,
+            entry: EntryVerificationResult,
+            session=None,
+        ) -> TaskExecutionDraft:
+            return TaskExecutionDraft.completed(verified_noop=True)
+
+    # 1. 缺外部硬前置事实 -> Stage 1 零截帧零点击拦截
+    stages_1: list[str] = []
+    bundle1 = build_offline_platform_ports(frames=[clean_frame], template_store=store)
+    fs1 = FactStore()
+    ctx1 = TaskExecutionContext.standalone(
+        account_id=1, ports=bundle1.ports, fact_store=fs1
+    )
+    rep1 = await TaskPipelineExecutor().run_task_unit(
+        _ExternalFactTask(), ctx1, stage_observer=stages_1.append
+    )
+    assert stages_1 == ["preflight"]
+    assert bundle1.window.capture_count == 0
+    assert len(bundle1.raw_input.clicks) == 0
+    assert rep1.outcome.status is TaskOutcomeStatus.WAITING_RESOURCE
+    assert "demo:external_snapshot" in rep1.outcome.wait_summary
+    assert rep1.stage_timings[-1].stage == "preflight"
+    assert rep1.stage_timings[-1].status == "blocked"
+
+    # 2. 注入硬前置事实（软前置依然缺失）-> Stage 1 通过并正常执行
+    fs1.set_fact("demo:external_snapshot", {"ready": True}, scope=FactScope.WAVE)
+    stages_2: list[str] = []
+    rep2 = await TaskPipelineExecutor().run_task_unit(
+        _ExternalFactTask(), ctx1, stage_observer=stages_2.append
+    )
+    assert "execute" in stages_2
+    assert rep2.outcome.status is TaskOutcomeStatus.COMPLETED
+
+    # 3. 缺内置硬前置事实 + auto_fulfill_builtin_facts=False -> Stage 1 零截帧拦截
+    class _BuiltinFactTask(BaseAutonomousTask):
+        descriptor = TaskDescriptor(
+            task_id="demo.preflight:builtin",
+            display_name="依赖内置HUD硬前置任务",
+            role=TaskRole.STANDALONE,
+            default_tier=PriorityTier.P3,
+            requires_facts=(
+                FactRequirement(fact_key=FACT_HUD_BASIC_MATERIALS, hard=True),
+            ),
+            leaves_clean_hud=False,
+        )
+
+        async def execute(
+            self,
+            task_ctx: TaskExecutionContext,
+            *,
+            entry: EntryVerificationResult,
+            session=None,
+        ) -> TaskExecutionDraft:
+            return TaskExecutionDraft.completed(verified_noop=True)
+
+    bundle3 = build_offline_platform_ports(frames=[clean_frame], template_store=store)
+    bundle3.ocr._resolver = lambda _r, _f, roi_name, _b: (
+        [OcrLine("木材 100/500", 0.99)] if roi_name == "basic_materials_bar" else []
+    )
+    fs3 = FactStore.with_builtin_providers()
+    ctx3 = TaskExecutionContext.standalone(
+        account_id=1, ports=bundle3.ports, fact_store=fs3
+    )
+    stages_3: list[str] = []
+    rep3 = await TaskPipelineExecutor().run_task_unit(
+        _BuiltinFactTask(),
+        ctx3,
+        auto_fulfill_builtin_facts=False,
+        stage_observer=stages_3.append,
+    )
+    assert stages_3 == ["preflight"]
+    assert bundle3.window.capture_count == 0
+    assert rep3.outcome.status is TaskOutcomeStatus.WAITING_RESOURCE
+    assert FACT_HUD_BASIC_MATERIALS in rep3.outcome.wait_summary
+
+    # 4. auto_fulfill_builtin_facts=True -> 放行至 Stage 2 自动补齐内置事实并执行成功
+    stages_4: list[str] = []
+    rep4 = await TaskPipelineExecutor().run_task_unit(
+        _BuiltinFactTask(),
+        ctx3,
+        auto_fulfill_builtin_facts=True,
+        stage_observer=stages_4.append,
+    )
+    assert "execute" in stages_4
+    assert rep4.outcome.status is TaskOutcomeStatus.COMPLETED
+    assert fs3.get_value(FACT_HUD_BASIC_MATERIALS) is not None

@@ -6,7 +6,12 @@
 
 from __future__ import annotations
 
-from backend.engine.core.context import CycleContext
+from collections.abc import Mapping
+from typing import Any
+
+import numpy as np
+
+from backend.engine.core.context import CycleContext, TaskExecutionContext
 from backend.vision.humanized_input import HumanizedInputDriver
 from backend.vision.ports import (
     CapturedFrame,
@@ -193,8 +198,58 @@ def ocr_roi(
         return []
 
 
+def post_click_settle_s(ctx: TaskExecutionContext | CycleContext) -> float:
+    """统一读取点击后稳定等待时长（兼容 TaskExecutionContext 与 CycleContext）。"""
+    tuning = getattr(ctx, "tuning", None)
+    if tuning is not None:
+        return max(0.0, float(tuning.post_click_settle_s))
+    return max(0.0, float(getattr(ctx, "post_click_settle_s", 0.0)))
+
+
+def frame_mad(a: np.ndarray, b: np.ndarray) -> float:
+    """计算两帧/ROI 的平均绝对像素差（尺寸不一致或空数组返回 255.0）。"""
+    if a.shape != b.shape or a.size == 0:
+        return 255.0
+    return float(np.mean(np.abs(a.astype(np.int16) - b.astype(np.int16))))
+
+
+def is_clean_hud_frame(ctx: TaskExecutionContext | CycleContext, frame: CapturedFrame) -> bool:
+    """无点击检测指定帧是否命中干净 HUD 四锚点。"""
+    ports = require_ports(ctx)
+    try:
+        return bool(ports.vision.check_clean_hud(frame.frame_bgr).is_clean_hud)
+    except RuntimeError:
+        return False
+
+
+def match_ui_anchor(
+    ctx: TaskExecutionContext | CycleContext, frame: CapturedFrame, anchor_name: str
+) -> bool:
+    """无点击检测指定帧中是否命中目标 UI 锚点模板。"""
+    ports = require_ports(ctx)
+    match_fn = getattr(ports.vision, "match_ui_anchor", None)
+    if not callable(match_fn):
+        return False
+    try:
+        res = match_fn(frame.frame_bgr, anchor_name)
+    except (RuntimeError, KeyError):
+        return False
+    return bool(res is not None and getattr(res, "matched", False))
+
+
+def sync_daily_ledger_to_ctx(
+    ctx: TaskExecutionContext | CycleContext, updated: Mapping[str, Any]
+) -> None:
+    """同步最新当日台账字典至当前执行上下文（若包装自 CycleContext 则同步更新镜像）。"""
+    snapshot = dict(updated)
+    ctx.daily_ledger = snapshot
+    legacy = ctx.as_legacy_cycle_context() if hasattr(ctx, "as_legacy_cycle_context") else None
+    if legacy is not None:
+        legacy.daily_ledger = dict(snapshot)
+
+
 def dismiss_shortage_modal_if_present(
-    ctx: CycleContext,
+    ctx: TaskExecutionContext | CycleContext,
     frame: CapturedFrame,
     *,
     label: str = "stage_shortage_modal_close",
@@ -217,6 +272,7 @@ def dismiss_shortage_modal_if_present(
         panel_verified=True,
         label=label,
         safe_radius_px=4.0,
+        settle_s=post_click_settle_s(ctx),
     )
 
 
@@ -227,11 +283,16 @@ __all__ = [
     "capture_frame",
     "click_verified_modal_control",
     "dismiss_shortage_modal_if_present",
+    "frame_mad",
+    "is_clean_hud_frame",
+    "match_ui_anchor",
     "ocr_roi",
+    "post_click_settle_s",
     "raise_if_interrupted",
     "require_ports",
     "safe_click",
     "safe_drag",
     "sleep_interruptible",
     "sleep_preemptible",
+    "sync_daily_ledger_to_ctx",
 ]

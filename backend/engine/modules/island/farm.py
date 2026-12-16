@@ -62,7 +62,6 @@ from backend.engine.modules.island._supply_helpers import (
     safe_click,
     safe_drag,
     sleep_interruptible,
-    sync_context_from_shared_ledger,
     sync_working_stock_to_context,
 )
 from backend.engine.pipeline_types import (
@@ -278,12 +277,6 @@ def _ensure_stage1_camera_reset_farm(ctx: TaskExecutionContext | CycleContext) -
         label="stage1:equip_reset_back",
     )
     ctx.set_module_output(_STAGE1_CAMERA_RESET_KEY, True)
-
-
-def _sync_legacy_from_ledger(ctx: TaskExecutionContext | CycleContext) -> None:
-    legacy = _legacy_ctx(ctx)
-    if legacy is not None and legacy.ledger is not None:
-        sync_context_from_shared_ledger(legacy)
 
 
 def _extract_free_working_stock_farm(
@@ -1011,7 +1004,6 @@ class FarmReplantTask(BaseAutonomousTask):
         self,
         ctx: TaskExecutionContext,
     ) -> dict[str, Any]:
-        _sync_legacy_from_ledger(ctx)
         farm_cfg = _resolve_farm_cfg(ctx)
         legacy = _legacy_ctx(ctx)
         stage1_farm = _resolve_farm_plots_fact(ctx, farm_cfg)
@@ -1302,7 +1294,6 @@ class FarmReplantTask(BaseAutonomousTask):
                     for c_name, c_gap in list(ctx.ledger.gap_plan.farm_crop_gaps.items()):
                         if c_gap.net_gap > 0:
                             ctx.ledger.mark_no_progress(item=c_name)
-                _sync_legacy_from_ledger(ctx)
             res = FarmReplantResult(
                 enabled=True,
                 plant_mode=farm_cfg.plant_mode,
@@ -1639,7 +1630,6 @@ class FarmReplantTask(BaseAutonomousTask):
                 establishes_reservation=False,
                 wake_bundles=wake_bundles,
             )
-            _sync_legacy_from_ledger(ctx)
             wait_summary = ctx.ledger.format_requester_wait_summary(
                 self.descriptor.task_id
             ) or (
@@ -1660,7 +1650,6 @@ class FarmReplantTask(BaseAutonomousTask):
                 for c_name, c_gap in list(ctx.ledger.gap_plan.farm_crop_gaps.items()):
                     if c_gap.net_gap > 0:
                         ctx.ledger.mark_no_progress(item=c_name)
-            _sync_legacy_from_ledger(ctx)
 
         return TaskExecutionDraft.completed(
             finish_scope=FinishScope.CYCLE,

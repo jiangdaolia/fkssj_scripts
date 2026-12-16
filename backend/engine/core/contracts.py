@@ -409,7 +409,7 @@ class TaskEligibilityStatus(str, Enum):
 
 @dataclass(frozen=True)
 class TaskEligibility:
-    """`evaluate_task_eligibility(task_id, ctx)` 结构化返回契约。"""
+    """`AutonomousTaskUnit.evaluate_eligibility(view)` 结构化返回契约。"""
 
     status: TaskEligibilityStatus = TaskEligibilityStatus.RUNNABLE
     reason: str = ""
@@ -474,7 +474,7 @@ class TaskEventContribution:
 
 
 class TaskOutcomeStatus(str, Enum):
-    """`execute_task(task_id, ctx)` 执行完毕退回干净 HUD 后的状态回执枚举。"""
+    """任务单元经六阶段门禁执行完毕退回干净 HUD 后的状态回执枚举。"""
 
     COMPLETED = "completed"
     WAITING_RESOURCE = "waiting_resource"
@@ -1506,17 +1506,6 @@ class BaseGameplayModule:
         if self.tasks:
             return tuple(self.tasks)
         return ()
-
-    def evaluate_task_eligibility(self, task_id: str, ctx: Any) -> TaskEligibility:
-        for unit in self.task_units():
-            if unit.descriptor.task_id == task_id:
-                view = (
-                    ctx
-                    if isinstance(ctx, EligibilityView)
-                    else EligibilityView.from_context(ctx)
-                )
-                return unit.evaluate_eligibility(view)
-        raise KeyError(f"模块 {self.descriptor.module_id!r} 未声明任务单元 {task_id!r}")
 
     def on_guard_recovered(
         self,

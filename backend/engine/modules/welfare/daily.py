@@ -47,11 +47,16 @@ from backend.engine.mock_engine import SHANGHAI_TZ, format_shanghai_day
 from backend.engine.modules.island._vision_helpers import (
     capture_frame,
     click_verified_modal_control,
+    frame_mad as _frame_mad,
+    is_clean_hud_frame as _is_clean_hud,
+    match_ui_anchor as _match_anchor,
     ocr_roi,
+    post_click_settle_s as _settle_s,
     raise_if_interrupted,
     require_ports,
     safe_click,
     sleep_interruptible,
+    sync_daily_ledger_to_ctx as _sync_daily_ledger,
 )
 from backend.engine.pipeline_types import (
     EveningTasksResult,
@@ -160,41 +165,6 @@ def _evening_window_open_ms(now_ms: int, evening_hour: int) -> int:
     return int(target.timestamp() * 1000)
 
 
-def _settle_s(ctx: TaskExecutionContext | CycleContext) -> float:
-    tuning = getattr(ctx, "tuning", None)
-    if tuning is not None:
-        return max(0.0, float(tuning.post_click_settle_s))
-    return max(0.0, float(getattr(ctx, "post_click_settle_s", 0.0)))
-
-
-def _frame_mad(a: np.ndarray, b: np.ndarray) -> float:
-    if a.shape != b.shape or a.size == 0:
-        return 255.0
-    return float(np.mean(np.abs(a.astype(np.int16) - b.astype(np.int16))))
-
-
-def _is_clean_hud(ctx: TaskExecutionContext | CycleContext, frame: CapturedFrame) -> bool:
-    ports = require_ports(ctx)
-    try:
-        return bool(ports.vision.check_clean_hud(frame.frame_bgr).is_clean_hud)
-    except RuntimeError:
-        return False
-
-
-def _match_anchor(
-    ctx: TaskExecutionContext | CycleContext, frame: CapturedFrame, anchor_name: str
-) -> bool:
-    ports = require_ports(ctx)
-    match_fn = getattr(ports.vision, "match_ui_anchor", None)
-    if not callable(match_fn):
-        return False
-    try:
-        res = match_fn(frame.frame_bgr, anchor_name)
-    except (RuntimeError, KeyError):
-        return False
-    return bool(res is not None and getattr(res, "matched", False))
-
-
 def _idle_chest_enabled(cfg_source: Any) -> bool:
     afk_cfg = cfg_source.get_config_slice("battle", "stage", "afk")
     welfare_cfg = cfg_source.get_config_slice("welfare")
@@ -223,13 +193,6 @@ def _redeem_codes_enabled(cfg_source: Any) -> bool:
 def _sample_5h_cooldown_ms(ctx: TaskExecutionContext | CycleContext) -> int:
     factor = ctx.rng.uniform(1.0 - FIVE_HOUR_JITTER_RATIO, 1.0 + FIVE_HOUR_JITTER_RATIO)
     return int(round(FIVE_HOUR_BASE_MS * factor))
-
-
-def _sync_daily_ledger(ctx: TaskExecutionContext | CycleContext, updated: Mapping[str, Any]) -> None:
-    ctx.daily_ledger = dict(updated)
-    legacy = ctx.as_legacy_cycle_context() if hasattr(ctx, "as_legacy_cycle_context") else None
-    if legacy is not None:
-        legacy.daily_ledger = dict(updated)
 
 
 def _sync_runtime_state(ctx: TaskExecutionContext | CycleContext, updated: Mapping[str, Any]) -> None:

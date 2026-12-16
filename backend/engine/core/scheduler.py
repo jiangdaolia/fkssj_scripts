@@ -242,6 +242,7 @@ class TaskStepRecord:
     preempt_timed_out: bool = False
     preempt_withdrawal_ms: int | None = None
     emitted_event: dict[str, Any] | None = None
+    emitted_events: tuple[dict[str, Any], ...] = ()
     baseline_observed: bool = False
     pipeline_report: TaskPipelineReport | None = None
 
@@ -2055,7 +2056,7 @@ class TaskScheduler:
         finally:
             self._exclude_reactivate_task_id = prev_exclude
 
-        emitted_ev = self._normalize_task_event(
+        primary_ev = self._normalize_task_event(
             target_slot,
             outcome,
             ctx=ctx,
@@ -2063,6 +2064,25 @@ class TaskScheduler:
             preempt_timed_out=preempt_timed_out,
             withdrawal_ms=withdrawal_ms,
         )
+        all_emitted: list[dict[str, Any]] = []
+        if primary_ev is not None:
+            all_emitted.append(primary_ev)
+        for peer_tid, peer_outcome in outcome.peer_outcomes.items():
+            clean_ptid = str(peer_tid).strip()
+            peer_slot = self._slots.get(clean_ptid)
+            if peer_slot is None:
+                continue
+            peer_ev = self._normalize_task_event(
+                peer_slot,
+                peer_outcome,
+                ctx=ctx,
+                now_ms=end_ms,
+                preempt_timed_out=False,
+                withdrawal_ms=None,
+            )
+            if peer_ev is not None:
+                all_emitted.append(peer_ev)
+        emitted_ev = all_emitted[0] if all_emitted else None
         st_after, rsn_after = self._derive_slot_state(target_slot, end_ms)
         return TaskStepRecord(
             task_id=tdesc.task_id,
@@ -2073,6 +2093,7 @@ class TaskScheduler:
             preempt_timed_out=preempt_timed_out,
             preempt_withdrawal_ms=withdrawal_ms,
             emitted_event=emitted_ev,
+            emitted_events=tuple(all_emitted),
             baseline_observed=baseline_observed,
             pipeline_report=pipeline_report,
         )

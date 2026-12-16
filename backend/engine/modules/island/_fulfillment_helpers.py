@@ -7,20 +7,22 @@
 from __future__ import annotations
 
 from backend.engine.core.context import CycleContext, TaskExecutionContext
-from backend.engine.modules.island._supply_helpers import (
-    sync_context_from_shared_ledger,
-)
 from backend.engine.modules.island._vision_helpers import (
     RED_BACK_PT,
     SHORTAGE_MODAL_CLOSE_X_PT,
     capture_frame,
     click_verified_modal_control,
     dismiss_shortage_modal_if_present,
+    frame_mad,
+    is_clean_hud_frame,
+    match_ui_anchor,
     ocr_roi,
+    post_click_settle_s,
     raise_if_interrupted,
     require_ports,
     safe_click,
     sleep_interruptible,
+    sync_daily_ledger_to_ctx,
 )
 
 SHORTAGE_MODAL_CLOSE_EXPECTED_PT: tuple[float, float] = SHORTAGE_MODAL_CLOSE_X_PT
@@ -49,7 +51,7 @@ def available_stock_for_task(
     if plan is not None and ctx.projection is not None:
         active_dp = ctx.projection.factory.active_demand_priority
         my_ds_rank = active_dp.index(demand_source) if demand_source in active_dp else 10_000
-        reg = getattr(ledger, "_registry", None)
+        reg = ledger.registry
         for other_tid, rmap in plan.reservations_by_source.items():
             if other_tid == task_id:
                 continue
@@ -110,10 +112,14 @@ __all__ = [
     "click_verified_modal_control",
     "consume_task_stock",
     "dismiss_shortage_modal_if_present",
+    "frame_mad",
+    "is_clean_hud_frame",
+    "match_ui_anchor",
     "ocr_roi",
+    "post_click_settle_s",
     "raise_if_interrupted",
     "require_ports",
     "safe_click",
     "sleep_interruptible",
-    "sync_context_from_shared_ledger",
+    "sync_daily_ledger_to_ctx",
 ]

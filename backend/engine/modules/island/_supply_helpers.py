@@ -106,12 +106,6 @@ def sync_working_stock_to_context(
     ledger.set_inventory_snapshot(stock=merged_stock)
 
 
-def sync_context_from_shared_ledger(ctx: TaskExecutionContext | CycleContext) -> None:
-    """共享账本单真值源模式下的空操作兼容入口（旧黑板镜像字段已彻底退役）。"""
-    _ = ctx
-    return None
-
-
 def parse_duration_seconds(text: str) -> int:
     """解析中文或冒号格式时长文本为秒数（如 `12分钟` -> 720, `1小时30分` -> 5400, `00:00:04` -> 4）。"""
     cleaned = str(text or "").strip()
@@ -191,6 +185,5 @@ __all__ = [
     "safe_drag",
     "sleep_interruptible",
     "sleep_preemptible",
-    "sync_context_from_shared_ledger",
     "sync_working_stock_to_context",
 ]

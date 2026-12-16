@@ -256,8 +256,6 @@ async def _run_modular_stage2(
     cfg: dict,
     stage1: Stage1Result,
 ) -> CycleContext:
-    from backend.engine.modules.island._supply_helpers import sync_context_from_shared_ledger
-
     registry = ModuleRegistry(
         [
             IslandFarmModule(),
@@ -308,7 +306,6 @@ async def _run_modular_stage2(
     )
     ledger.mark_fresh()
     ledger.recompute()
-    sync_context_from_shared_ledger(ctx)
 
     executor = TaskPipelineExecutor()
     # 按有效需求优先级顺序通过六阶段强制门禁执行器运行已启用的消费任务（贸易经 PanelBatchSession 合并进港 -> 联盟 -> 居民）
@@ -357,7 +354,6 @@ async def _run_modular_stage2(
             )
             ctx.executed_modules.append("island.resident")
     ledger.recompute()
-    sync_context_from_shared_ledger(ctx)
     return ctx
 
 

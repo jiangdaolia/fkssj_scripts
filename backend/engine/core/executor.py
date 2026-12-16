@@ -290,7 +290,7 @@ class TaskPipelineExecutor:
         assert ctx.ports is not None
         return HudGate(ctx.ports, interrupt_check=lambda: self._check_hard_interrupt(ctx))
 
-    async def _capture_and_check_clean_hud(
+    async def capture_and_check_clean_hud(
         self,
         ctx: TaskExecutionContext,
     ) -> tuple[bool, CapturedFrame]:
@@ -323,7 +323,7 @@ class TaskPipelineExecutor:
                 ctx.safety.last_clean_hud_frame = frame
         return is_clean, frame
 
-    async def _ensure_clean_hud_with_gate(
+    async def ensure_clean_hud_with_gate(
         self,
         ctx: TaskExecutionContext,
         *,
@@ -346,7 +346,7 @@ class TaskPipelineExecutor:
                 ctx.safety.last_clean_hud_frame = result.last_frame
         return result
 
-    async def _trip_circuit_breaker(
+    async def trip_circuit_breaker(
         self,
         ctx: TaskExecutionContext,
         *,
@@ -568,6 +568,52 @@ class TaskPipelineExecutor:
                         dry_run=bool(dry_run),
                         panel_group=desc.panel_group,
                     )
+                if task_ctx.fact_store is not None and desc.requires_facts:
+                    is_fresh_fn = getattr(task_ctx.fact_store, "is_fresh", None)
+                    get_prov_fn = getattr(task_ctx.fact_store, "get_provider_for_fact", None)
+                    if callable(is_fresh_fn):
+                        missing_hard_facts: list[str] = []
+                        for req in desc.requires_facts:
+                            if not req.hard:
+                                continue
+                            if is_fresh_fn(
+                                req.fact_key,
+                                now_ms=task_ctx.now_ms(),
+                                day_key=task_ctx.day_key,
+                            ):
+                                continue
+                            has_builtin = callable(get_prov_fn) and (
+                                get_prov_fn(req.fact_key) is not None
+                            )
+                            if auto_fulfill_builtin_facts and has_builtin:
+                                continue
+                            missing_hard_facts.append(req.fact_key)
+                        if missing_hard_facts:
+                            t1 = task_ctx.now_ms()
+                            detail = f"missing_required_facts: {', '.join(missing_hard_facts)}"
+                            self._record_timing(
+                                timings,
+                                stage="preflight",
+                                started_ms=t0,
+                                ended_ms=t1,
+                                status="blocked",
+                                detail=detail,
+                            )
+                            return TaskPipelineReport(
+                                task_id=task_id,
+                                outcome=TaskExecutionOutcome.waiting_resource(
+                                    made_progress=False,
+                                    wait_summary=f"缺失必需硬前置事实: {', '.join(missing_hard_facts)}",
+                                ),
+                                evidence=TaskEvidenceReport(
+                                    entry_verified=False,
+                                    verified_noop=True,
+                                    verified_noop_reason=detail,
+                                ),
+                                stage_timings=tuple(timings),
+                                dry_run=bool(dry_run),
+                                panel_group=desc.panel_group,
+                            )
             self._record_timing(
                 timings,
                 stage="preflight",
@@ -585,9 +631,9 @@ class TaskPipelineExecutor:
             self._raise_if_hard_interrupted(task_ctx)
             entry_clean_frame: CapturedFrame | None = None
             if self.config.enforce_hud_gates and task_ctx.ports is not None:
-                is_clean, frame = await self._capture_and_check_clean_hud(task_ctx)
+                is_clean, frame = await self.capture_and_check_clean_hud(task_ctx)
                 if not is_clean:
-                    gate_res = await self._ensure_clean_hud_with_gate(
+                    gate_res = await self.ensure_clean_hud_with_gate(
                         task_ctx,
                         stage=f"entry_gate:{task_id}",
                         initial_frame=frame,
@@ -601,7 +647,7 @@ class TaskPipelineExecutor:
                             status="circuit_breaker",
                             detail=gate_res.reason,
                         )
-                        await self._trip_circuit_breaker(
+                        await self.trip_circuit_breaker(
                             task_ctx,
                             fault_code=gate_res.fault_code or FaultCode.UNKNOWN_BLOCKING_MODAL,
                             reason=gate_res.reason or f"任务 {task_id} 入场干净 HUD 门禁失败",
@@ -755,6 +801,8 @@ class TaskPipelineExecutor:
             t0 = task_ctx.now_ms()
             peer_outcomes: dict[str, TaskExecutionOutcome] = {}
             peer_reports: dict[str, TaskPipelineReport] = {}
+            pending_daily_commit: Callable[[], Any] | None = None
+            pending_peer_daily_commits: list[tuple[str, Callable[[], Any]]] = []
             degraded_reason_to_report: str | None = None
             degraded_stage_to_report = "judge"
             degraded_exc_type = ""
@@ -805,9 +853,8 @@ class TaskPipelineExecutor:
                     max_consecutive_no_change=self.config.max_consecutive_no_change,
                 )
                 if should_commit_daily and draft.daily_commit_fn is not None and not dry_run:
-                    maybe_commit = draft.daily_commit_fn()
-                    if inspect.isawaitable(maybe_commit):
-                        await maybe_commit
+                    # 严格延后至 Stage 6 withdraw + exit_gate 完整通过且未降级/熔断后才落盘
+                    pending_daily_commit = draft.daily_commit_fn
 
                 if evidence_report.unmet_goal_without_progress and task_ctx.ledger is not None:
                     mark_np = getattr(task_ctx.ledger, "mark_no_progress", None)
@@ -831,9 +878,7 @@ class TaskPipelineExecutor:
                         max_consecutive_no_change=self.config.max_consecutive_no_change,
                     )
                     if p_commit and peer_draft.daily_commit_fn is not None and not dry_run:
-                        maybe_p_commit = peer_draft.daily_commit_fn()
-                        if inspect.isawaitable(maybe_p_commit):
-                            await maybe_p_commit
+                        pending_peer_daily_commits.append((pid, peer_draft.daily_commit_fn))
                     if p_evidence.unmet_goal_without_progress and task_ctx.ledger is not None:
                         mark_np = getattr(task_ctx.ledger, "mark_no_progress", None)
                         if callable(mark_np):
@@ -909,7 +954,7 @@ class TaskPipelineExecutor:
                 # 规则 ①：首帧必检 check_clean_hud，已自动回主界面则零点击短路
                 already_clean = False
                 if self.config.enforce_hud_gates and task_ctx.ports is not None:
-                    already_clean, _ = await self._capture_and_check_clean_hud(task_ctx)
+                    already_clean, _ = await self.capture_and_check_clean_hud(task_ctx)
 
                 if already_clean:
                     self._record_timing(
@@ -970,10 +1015,10 @@ class TaskPipelineExecutor:
             t0 = task_ctx.now_ms()
             self._raise_if_hard_interrupted(task_ctx)
             if self.config.enforce_hud_gates and task_ctx.ports is not None:
-                is_clean_after, after_frame = await self._capture_and_check_clean_hud(task_ctx)
+                is_clean_after, after_frame = await self.capture_and_check_clean_hud(task_ctx)
                 if not is_clean_after:
                     exit_gate_fallback_used = True
-                    gate_res = await self._ensure_clean_hud_with_gate(
+                    gate_res = await self.ensure_clean_hud_with_gate(
                         task_ctx,
                         stage=f"exit_gate:{task_id}",
                         initial_frame=after_frame,
@@ -1012,7 +1057,7 @@ class TaskPipelineExecutor:
                             status="circuit_breaker",
                             detail=gate_res.reason,
                         )
-                        await self._trip_circuit_breaker(
+                        await self.trip_circuit_breaker(
                             task_ctx,
                             fault_code=gate_res.fault_code or FaultCode.UNKNOWN_BLOCKING_MODAL,
                             reason=gate_res.reason or f"任务 {task_id} 退场补跑 HudGate 仍失败",
@@ -1038,7 +1083,7 @@ class TaskPipelineExecutor:
                     detail="no_ports",
                 )
 
-            # 规则 ④ 后半段：退回干净 HUD 后允许零点击增量/事实回写
+            # 规则 ④ 后半段：退回干净 HUD 后允许零点击增量/事实回写与延迟证据终裁
             post_sync_fn = getattr(unit, "post_withdraw_sync", None)
             if callable(post_sync_fn) and not dry_run:
                 self._raise_if_hard_interrupted(task_ctx)
@@ -1048,14 +1093,85 @@ class TaskPipelineExecutor:
                         reason=withdraw_reason,
                         session=session,
                     )
-                    if inspect.isawaitable(maybe_sync):
-                        await maybe_sync
+                    post_sync_result = (
+                        await maybe_sync if inspect.isawaitable(maybe_sync) else maybe_sync
+                    )
                 except FATAL_PASSTHROUGH_EXCEPTIONS:
                     raise
                 except Exception as exc:
+                    post_sync_result = None
                     warn_msg = f"任务 {task_id} post_withdraw_sync 异常: {exc}"
                     warnings.append(warn_msg)
                     logger.warning(warn_msg, exc_info=True)
+
+                if (
+                    isinstance(post_sync_result, TaskExecutionDraft)
+                    and recoverable_exc is None
+                    and entry_result.verified
+                    and not exit_gate_fallback_used
+                    and outcome.status is not TaskOutcomeStatus.DEGRADED
+                ):
+                    post_outcome, post_evidence, post_should_commit_daily = judge_task_draft(
+                        desc,
+                        entry_result,
+                        post_sync_result,
+                        max_consecutive_no_change=self.config.max_consecutive_no_change,
+                    )
+                    if peer_outcomes:
+                        post_outcome = TaskExecutionOutcome(
+                            status=post_outcome.status,
+                            finish_scope=post_outcome.finish_scope,
+                            made_progress=post_outcome.made_progress,
+                            wake_at_ms=post_outcome.wake_at_ms,
+                            persistent_schedule=post_outcome.persistent_schedule,
+                            wait_summary=post_outcome.wait_summary,
+                            error_reason=post_outcome.error_reason,
+                            event=post_outcome.event,
+                            resume_context=copy.deepcopy(post_outcome.resume_context),
+                            peer_outcomes=peer_outcomes,
+                        )
+                    outcome = post_outcome
+                    evidence_report = post_evidence
+                    if post_should_commit_daily and post_sync_result.daily_commit_fn is not None:
+                        pending_daily_commit = post_sync_result.daily_commit_fn
+                    elif not post_should_commit_daily:
+                        pending_daily_commit = None
+
+                    if evidence_report.unmet_goal_without_progress and task_ctx.ledger is not None:
+                        mark_np = getattr(task_ctx.ledger, "mark_no_progress", None)
+                        if callable(mark_np):
+                            mark_np(task_id=task_id)
+                        mark_supply_np = getattr(
+                            task_ctx.ledger, "mark_supply_task_no_progress", None
+                        )
+                        if callable(mark_supply_np):
+                            mark_supply_np(desc)
+
+                    if outcome.status is TaskOutcomeStatus.DEGRADED:
+                        degraded_reason_to_report = outcome.error_reason or "退场复采证据裁决降级"
+                        degraded_stage_to_report = "post_withdraw_sync"
+
+            # 仅在 withdraw + exit_gate 完整通过、未发生硬中断/熔断/兜底降级且最终仍为 DAILY 时落盘当日台账
+            if not dry_run and not exit_gate_fallback_used:
+                self._raise_if_hard_interrupted(task_ctx)
+                if (
+                    pending_daily_commit is not None
+                    and outcome.finish_scope is FinishScope.DAILY
+                    and outcome.status is not TaskOutcomeStatus.DEGRADED
+                ):
+                    maybe_commit = pending_daily_commit()
+                    if inspect.isawaitable(maybe_commit):
+                        await maybe_commit
+                for pid, p_commit_fn in pending_peer_daily_commits:
+                    p_out = peer_outcomes.get(pid)
+                    if (
+                        p_out is not None
+                        and p_out.finish_scope is FinishScope.DAILY
+                        and p_out.status is not TaskOutcomeStatus.DEGRADED
+                    ):
+                        maybe_p_commit = p_commit_fn()
+                        if inspect.isawaitable(maybe_p_commit):
+                            await maybe_p_commit
 
             if degraded_reason_to_report is not None:
                 await self._record_degraded(

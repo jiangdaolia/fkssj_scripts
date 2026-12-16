@@ -70,7 +70,6 @@ from backend.engine.modules.island._supply_helpers import (
     safe_click,
     safe_drag,
     sleep_interruptible,
-    sync_context_from_shared_ledger,
     sync_working_stock_to_context,
 )
 from backend.engine.idle_restock_planner import (
@@ -518,12 +517,6 @@ def _is_frame_clean_hud_fac(
         return False
 
 
-def _sync_legacy_from_ledger_fac(ctx: TaskExecutionContext | CycleContext) -> None:
-    legacy = _legacy_ctx_fac(ctx)
-    if legacy is not None and legacy.ledger is not None:
-        sync_context_from_shared_ledger(legacy)
-
-
 def _reserved_inventory_fac(ctx: TaskExecutionContext | CycleContext) -> dict[str, int]:
     if ctx.ledger is not None and ctx.ledger.gap_plan is not None:
         return dict(ctx.ledger.gap_plan.total_reserved)
@@ -675,22 +668,20 @@ def check_recipe_detail_precondition(
             if should_calibrate and node is not None:
                 if live_calibrated_items is not None:
                     live_calibrated_items.add(node.item)
-                if ctx.ledger is not None:
-                    if ctx.observe_live_stock(node.item, cur_qty):
-                        _sync_legacy_from_ledger_fac(ctx)
-                        if working_stock is not None and not working_stock_is_raw:
-                            res_inv = _reserved_inventory_fac(ctx)
-                            working_stock[node.item] = max(
-                                0, cur_qty - res_inv.get(node.item, 0)
-                            )
-                        if mandatory_gap_ref is not None and ctx.ledger.gap_plan is not None:
-                            new_net_gap = max(
-                                0,
-                                int(ctx.ledger.gap_plan.factory_net_gaps.get(node.item, 0)),
-                            )
-                            mandatory_gap_ref[node.item] = new_net_gap
-                            if new_net_gap <= 0:
-                                return "already_satisfied"
+                if ctx.ledger is not None and ctx.observe_live_stock(node.item, cur_qty):
+                    if working_stock is not None and not working_stock_is_raw:
+                        res_inv = _reserved_inventory_fac(ctx)
+                        working_stock[node.item] = max(
+                            0, cur_qty - res_inv.get(node.item, 0)
+                        )
+                    if mandatory_gap_ref is not None and ctx.ledger.gap_plan is not None:
+                        new_net_gap = max(
+                            0,
+                            int(ctx.ledger.gap_plan.factory_net_gaps.get(node.item, 0)),
+                        )
+                        mandatory_gap_ref[node.item] = new_net_gap
+                        if new_net_gap <= 0:
+                            return "already_satisfied"
                 if working_stock is not None and working_stock_is_raw:
                     working_stock[node.item] = max(0, cur_qty)
             if is_stock_capped:
@@ -718,14 +709,12 @@ def check_recipe_detail_precondition(
                 if should_calibrate_ing:
                     if live_calibrated_items is not None:
                         live_calibrated_items.add(matched_ing)
-                    if ctx.ledger is not None:
-                        if ctx.observe_live_stock(matched_ing, owned):
-                            _sync_legacy_from_ledger_fac(ctx)
-                            if working_stock is not None and not working_stock_is_raw:
-                                res_inv = _reserved_inventory_fac(ctx)
-                                working_stock[matched_ing] = max(
-                                    0, owned - res_inv.get(matched_ing, 0)
-                                )
+                    if ctx.ledger is not None and ctx.observe_live_stock(matched_ing, owned):
+                        if working_stock is not None and not working_stock_is_raw:
+                            res_inv = _reserved_inventory_fac(ctx)
+                            working_stock[matched_ing] = max(
+                                0, owned - res_inv.get(matched_ing, 0)
+                            )
                     if working_stock is not None and working_stock_is_raw:
                         working_stock[matched_ing] = max(0, owned)
             if is_shortage:
@@ -1851,7 +1840,6 @@ class FactoryProduceTask(BaseAutonomousTask):
         _, _, eff_instant = _resolve_effective_instant_items(ctx)
         if ctx.ledger is not None:
             ctx.ledger.set_inventory_snapshot(effective_instant_items=eff_instant)
-            _sync_legacy_from_ledger_fac(ctx)
 
         stage1_factories = _resolve_factory_snapshots_fac(ctx)
         schedulable_snaps = [
@@ -2944,8 +2932,6 @@ class FactoryProduceTask(BaseAutonomousTask):
                         )
                 elif ctx.ledger.has_active_declaration(self.descriptor.task_id):
                     ctx.ledger.revoke_resource_request(self.descriptor.task_id)
-
-            _sync_legacy_from_ledger_fac(ctx)
 
         instant_total = sum(instant_crafted_this_run.values())
         long_total = sum(long_queued_this_run.values())
@@ -4239,92 +4225,6 @@ class IslandFactoryModule(BaseGameplayModule):
 
     def task_units(self) -> tuple[AutonomousTaskUnit, ...]:
         return self._units
-
-    def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
-        view = ctx if isinstance(ctx, EligibilityView) else EligibilityView.from_context(ctx)
-        if task_id == "island.factory:collect":
-            return self._collect_unit.evaluate_eligibility(view)
-        if task_id == "island.factory:produce":
-            return self._produce_unit.evaluate_eligibility(view)
-        if task_id == "island.factory:idle_restock":
-            return self._idle_restock_unit.evaluate_eligibility(view)
-        raise ValueError(f"未知的生产建筑调度任务 task_id: {task_id!r}")
-
-    @staticmethod
-    def _has_ingredients(
-        node: RecipeNode,
-        stock: Mapping[str, int],
-        reserved: Mapping[str, int] | None = None,
-    ) -> bool:
-        return _has_ingredients_fac(node, stock, reserved)
-
-    @staticmethod
-    def _deduct_ingredients(node: RecipeNode, stock: dict[str, int]) -> None:
-        _deduct_ingredients_fac(node, stock)
-
-    @staticmethod
-    def _compute_pending_ingredient_reservations(
-        recipes: Mapping[str, RecipeNode],
-        pending_gaps: Mapping[str, int],
-    ) -> dict[str, int]:
-        return _compute_pending_ingredient_reservations_fac(recipes, pending_gaps)
-
-    @staticmethod
-    def _get_idle_candidates_for_building(
-        ctx: CycleContext,
-        official_name: str,
-        *,
-        working_stock: Mapping[str, int],
-        working_in_progress: Mapping[str, int],
-        farm_seed_demands: Mapping[str, int],
-    ) -> list[tuple[str, int]]:
-        return _get_idle_candidates_for_building_fac(
-            ctx,
-            official_name,
-            working_stock=working_stock,
-            working_in_progress=working_in_progress,
-            farm_seed_demands=farm_seed_demands,
-        )
-
-    def try_click_produce_once(
-        self,
-        ctx: CycleContext,
-        *,
-        official_name: str,
-        node: RecipeNode,
-        slot_fallback_idx: int,
-        is_instant_mode: bool,
-        ordered_recipes: Sequence[RecipeNode] | None = None,
-        scroll_state: dict[str, bool] | None = None,
-        live_calibrated_items: set[str] | None = None,
-        working_stock: dict[str, int] | None = None,
-        mandatory_gap_ref: dict[str, int] | None = None,
-    ) -> tuple[
-        Literal[
-            "crafted_instant",
-            "queued_long",
-            "queue_full",
-            "stock_cap",
-            "shortage",
-            "already_satisfied",
-            "no_change",
-        ],
-        bool,
-    ]:
-        """兼容直调接口：单次安全排产（含正交实效核验）。"""
-        outcome, obs_flag, _ev = _try_click_produce_once_fac(
-            ctx,
-            official_name=official_name,
-            node=node,
-            slot_fallback_idx=slot_fallback_idx,
-            is_instant_mode=is_instant_mode,
-            ordered_recipes=ordered_recipes,
-            scroll_state=scroll_state,
-            live_calibrated_items=live_calibrated_items,
-            working_stock=working_stock,
-            mandatory_gap_ref=mandatory_gap_ref,
-        )
-        return outcome, obs_flag
 
     def build_card(self, ctx: CycleContext) -> CardContribution:
         now_ms = ctx.now_ms()

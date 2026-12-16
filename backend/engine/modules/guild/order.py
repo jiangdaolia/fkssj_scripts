@@ -41,17 +41,22 @@ from backend.engine.core.contracts import (
 from backend.engine.modules.island._fulfillment_helpers import (
     RED_BACK_PT,
     available_stock_for_task,
-    sync_context_from_shared_ledger,
+    consume_task_stock,
 )
 from backend.engine.modules.island._supply_helpers import live_now_ms
 from backend.engine.modules.island._vision_helpers import (
-    SHORTAGE_MODAL_CLOSE_X_PT,
     capture_frame,
     click_verified_modal_control,
+    dismiss_shortage_modal_if_present,
+    frame_mad as _frame_mad,
+    is_clean_hud_frame as _is_clean_hud,
+    match_ui_anchor as _match_anchor,
     ocr_roi,
+    post_click_settle_s as _settle_s,
     raise_if_interrupted,
     require_ports,
     safe_click,
+    sync_daily_ledger_to_ctx as _sync_daily_ledger,
 )
 from backend.engine.pipeline_types import (
     GuildFulfillmentResult,
@@ -84,113 +89,13 @@ DEFAULT_GUILD_DAILY_LIMIT = 5
 DEFAULT_GUILD_SLOT_LIMIT = 10
 
 
-def _settle_s(ctx: TaskExecutionContext | CycleContext) -> float:
-    tuning = getattr(ctx, "tuning", None)
-    if tuning is not None:
-        return max(0.0, float(tuning.post_click_settle_s))
-    return max(0.0, float(getattr(ctx, "post_click_settle_s", 0.0)))
-
-
-def _legacy_ctx(ctx: TaskExecutionContext | CycleContext) -> CycleContext | None:
-    if hasattr(ctx, "as_legacy_cycle_context"):
-        return ctx.as_legacy_cycle_context()
-    if isinstance(ctx, CycleContext):
-        return ctx
-    return None
-
-
-def _sync_ledger_if_legacy(ctx: TaskExecutionContext | CycleContext) -> None:
-    leg = _legacy_ctx(ctx)
-    if leg is not None:
-        sync_context_from_shared_ledger(leg)
-
-
-def _sync_daily_ledger(ctx: TaskExecutionContext | CycleContext, updated: Mapping[str, Any]) -> None:
-    ctx.daily_ledger = dict(updated)
-    leg = _legacy_ctx(ctx)
-    if leg is not None:
-        leg.daily_ledger = dict(updated)
-
-
-def _frame_mad(a: np.ndarray, b: np.ndarray) -> float:
-    if a.shape != b.shape or a.size == 0:
-        return 255.0
-    return float(np.mean(np.abs(a.astype(np.int16) - b.astype(np.int16))))
-
-
-def _is_clean_hud(ctx: TaskExecutionContext | CycleContext, frame: CapturedFrame) -> bool:
-    ports = require_ports(ctx)
-    try:
-        return bool(ports.vision.check_clean_hud(frame.frame_bgr).is_clean_hud)
-    except RuntimeError:
-        return False
-
-
-def _match_anchor(
-    ctx: TaskExecutionContext | CycleContext, frame: CapturedFrame, anchor_name: str
-) -> bool:
-    ports = require_ports(ctx)
-    match_fn = getattr(ports.vision, "match_ui_anchor", None)
-    if not callable(match_fn):
-        return False
-    try:
-        res = match_fn(frame.frame_bgr, anchor_name)
-    except (RuntimeError, KeyError):
-        return False
-    return bool(res is not None and getattr(res, "matched", False))
-
-
 def _dismiss_shortage_modal(
     ctx: TaskExecutionContext | CycleContext,
     frame: CapturedFrame,
     *,
     label: str = "task:guild:shortage_modal_close",
 ) -> bool:
-    ports = require_ports(ctx)
-    try:
-        triggered, _ = ports.vision.detect_shortage_modal(
-            frame.frame_bgr, frame_id=frame.frame_id
-        )
-    except RuntimeError:
-        triggered = False
-    if not triggered:
-        return False
-    return click_verified_modal_control(
-        ctx,
-        frame,
-        anchor_name="shortage_modal_close_x",
-        expected_pt=SHORTAGE_MODAL_CLOSE_X_PT,
-        panel_verified=True,
-        label=label,
-        safe_radius_px=4.0,
-        settle_s=_settle_s(ctx),
-    )
-
-
-def _consume_guild_stock(
-    ctx: TaskExecutionContext | CycleContext,
-    task_id: str,
-    item_name: str,
-    qty: int,
-) -> int:
-    clean_item = str(item_name or "").strip()
-    need = max(0, int(qty))
-    if not clean_item or need <= 0:
-        return 0
-    ledger = getattr(ctx, "ledger", None)
-    if ledger is None:
-        return 0
-    avail = available_stock_for_task(ctx, task_id, "guild", clean_item)
-    consumed = min(avail, need)
-    if consumed > 0:
-        ledger.record_stock_delta({clean_item: -consumed})
-        consumed_by_src = ctx.get_output("_consumed_inventory_by_source")
-        if not isinstance(consumed_by_src, dict):
-            consumed_by_src = {}
-            ctx.set_output("_consumed_inventory_by_source", consumed_by_src)
-        src_map = consumed_by_src.setdefault("guild", {})
-        src_map[clean_item] = src_map.get(clean_item, 0) + consumed
-    return consumed
+    return dismiss_shortage_modal_if_present(ctx, frame, label=label)
 
 
 def _resolve_guild_settings(view_or_ctx: Any) -> dict[str, Any]:
@@ -474,7 +379,6 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
         wait_s = _settle_s(ctx)
         gr = _resolve_guild_settings(ctx)
 
-        _sync_ledger_if_legacy(ctx)
 
         now_ms = live_now_ms(ctx)
         if ctx.sink is not None:
@@ -559,7 +463,6 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
             for s in slots:
                 if s.item_name and s.owned is not None:
                     ctx.observe_live_stock(s.item_name, s.owned)
-                    _sync_ledger_if_legacy(ctx)
             latest_slots = slots
 
             if any(s.need is not None and s.need > gr["slot_quantity_limit"] for s in slots):
@@ -619,7 +522,7 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
                     continue
 
                 for it, qty in needed_totals.items():
-                    _consume_guild_stock(ctx, task_id, it, qty)
+                    consume_task_stock(ctx, task_id, "guild", it, qty)
                 completed_today += 1
                 submitted_in_visit += 1
                 if ctx.sink is not None:
@@ -692,7 +595,6 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
                     for it in pending_needed_totals:
                         ctx.report_shortage_modal(it, task_id=task_id)
 
-        _sync_ledger_if_legacy(ctx)
         skipped_reason = ""
         if hit_slot_breaker:
             skipped_reason = "guild_slot_quantity_circuit_breaker"

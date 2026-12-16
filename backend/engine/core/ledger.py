@@ -140,6 +140,10 @@ class SharedResourceLedger:
         self.recompute()
 
     @property
+    def registry(self) -> ModuleRegistry:
+        return self._registry
+
+    @property
     def freshness(self) -> LedgerFreshness:
         return self._freshness
 
@@ -511,11 +515,6 @@ class SharedResourceLedger:
             tier_fn = getattr(self._scheduler, "get_configured_tier", None)
             if callable(tier_fn):
                 resolved = tier_fn(task_id)
-                if isinstance(resolved, PriorityTier):
-                    return resolved
-            legacy_tier_fn = getattr(self._scheduler, "_consumer_configured_tier", None)
-            if callable(legacy_tier_fn):
-                resolved = legacy_tier_fn(task_id)
                 if isinstance(resolved, PriorityTier):
                     return resolved
 

@@ -39,8 +39,6 @@ from backend.engine.core.contracts import (
     WithdrawReason,
 )
 from backend.engine.modules.island._supply_helpers import (
-    EQUIP_SHORTCUT_PT,
-    RED_BACK_PT,
     capture_frame,
     format_shanghai_hhmmss,
     live_now_ms,
@@ -69,7 +67,6 @@ FIVE_HOUR_JITTER_RATIO = 0.20
 
 _BUBBLE_CHANGE_MAD_THRESHOLD = 3.0
 _MAX_FACILITY_BUBBLE_STEPS = 2
-_STAGE1_CAMERA_RESET_KEY = "_island_stage1_camera_reset_done"
 _COLLECTOR_OUTPUT_KEY = "island.building:collector"
 FACT_BUILDING_COLLECTOR = "island.building:collector"
 _FACILITY_BUBBLES_OUTPUT_KEY = "island.building.facility_bubbles"
@@ -261,23 +258,6 @@ class IslandBuildingCollectorTask(BaseAutonomousTask):
                 verified_noop=True,
                 verified_noop_reason="building_degraded",
             )
-
-        # 完整波次 CycleContext 首次访问地面设施时保留单次视口复位，独立原地单跑不离开 HUD
-        legacy = ctx.as_legacy_cycle_context()
-        if legacy is not None and not ctx.get_output(_STAGE1_CAMERA_RESET_KEY):
-            _click_with_tuning(
-                ctx,
-                EQUIP_SHORTCUT_PT[0],
-                EQUIP_SHORTCUT_PT[1],
-                label="stage1:equip_camera_reset",
-            )
-            _click_with_tuning(
-                ctx,
-                RED_BACK_PT[0],
-                RED_BACK_PT[1],
-                label="stage1:equip_reset_back",
-            )
-            ctx.set_output(_STAGE1_CAMERA_RESET_KEY, True)
 
         before_frame = capture_frame(ctx)
         has_bubble = _detect_collector_bubble(ctx, before_frame)

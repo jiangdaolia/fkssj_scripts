@@ -121,18 +121,10 @@ def _resolve_material_statuses(
         val = fact_store.get_value(FACT_HUD_BASIC_MATERIALS)
         if isinstance(val, Mapping) and val:
             return dict(val)
-    legacy = ctx.as_legacy_cycle_context() if hasattr(ctx, "as_legacy_cycle_context") else ctx
-    if legacy is not None:
-        raw_map = getattr(legacy, "material_statuses", None)
-        if isinstance(raw_map, Mapping) and raw_map:
-            return dict(raw_map)
     return {}
 
 
 def _is_warehouse_full_for_ctx(ctx: TaskExecutionContext | CycleContext) -> bool:
-    legacy = ctx.as_legacy_cycle_context() if hasattr(ctx, "as_legacy_cycle_context") else ctx
-    if legacy is not None and bool(getattr(legacy, "all_raw_full", False)):
-        return True
     statuses = _resolve_material_statuses(ctx)
     return _statuses_are_all_full(statuses)
 
