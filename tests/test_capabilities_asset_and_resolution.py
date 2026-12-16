@@ -49,7 +49,87 @@ def test_default_capability_mappings_cover_all_sections_demands_cards_and_compos
             "island.gather.diving",
             "island.floater",
         ),
+        "世界": (
+            "world.fleet",
+            "world.report",
+            "world.treasureLoot",
+            "world.chipMine",
+            "world.worldBoss",
+            "world.pirate",
+            "world.radar",
+            "world.resField",
+            "cityWar.core",
+        ),
     }
+
+
+def test_world_composite_card_aggregates_radar_and_world_submodules_across_engines() -> None:
+    """「世界」复合卡片：零世界子模块 unimplemented、仅 world.radar partial、九子面板全齐 connected、模拟引擎 mock。"""
+    bundle = load_static_asset_bundle()
+
+    # 1. 未注册任何世界子模块（含仅注册无关岛屿模块）-> 零回归保持 unimplemented
+    none_resolved = resolve_account_capabilities(
+        bundle, {"island.basic": "connected"}, "wechat_vision"
+    )
+    assert none_resolved["logCards"]["世界"] == "unimplemented"
+    assert none_resolved["sections"]["world:联盟情报"] == "unimplemented"
+
+    # 2. 仅注册 world.radar -> 「世界」卡片自动聚合为 partial，配置分组「联盟情报」点亮为 connected
+    radar_only = resolve_account_capabilities(bundle, {"world.radar": "connected"}, "wechat_vision")
+    assert radar_only["logCards"]["世界"] == "partial"
+    assert radar_only["capabilities"]["世界"] == "partial"
+    assert radar_only["sections"]["world:联盟情报"] == "connected"
+    assert radar_only["tabs"]["world"]["status"] == "partial"
+    assert (
+        resolve_account_card_capabilities("wechat_vision", {"world.radar": "connected"})["世界"]
+        == "partial"
+    )
+
+    # 3. 全部世界子模块（九个世界子面板对应模块）就绪 -> connected
+    all_world = {
+        mod_id: "connected"
+        for mod_id in (
+            "world.fleet",
+            "world.report",
+            "world.treasureLoot",
+            "world.chipMine",
+            "world.worldBoss",
+            "world.pirate",
+            "world.radar",
+            "world.resField",
+            "cityWar.core",
+        )
+    }
+    full_resolved = resolve_account_capabilities(bundle, all_world, "wechat_vision")
+    assert full_resolved["logCards"]["世界"] == "connected"
+
+    # 缺任意一个世界子模块仍诚实为 partial
+    missing_city_war = {k: v for k, v in all_world.items() if k != "cityWar.core"}
+    assert (
+        resolve_account_capabilities(bundle, missing_city_war, "wechat_vision")["logCards"]["世界"]
+        == "partial"
+    )
+
+    # 4. 历史整组别名 "world" 显式 connected 仍整卡直通（向后兼容）
+    assert (
+        resolve_account_capabilities(bundle, {"world": "connected"}, "wechat_vision")["logCards"]["世界"]
+        == "connected"
+    )
+
+    # 5. 模拟引擎继续保持 mock
+    mock_resolved = resolve_account_capabilities(bundle, {"world.radar": "connected"}, "mock")
+    assert mock_resolved["logCards"]["世界"] == "mock"
+    assert resolve_account_card_capabilities("mock", {})["世界"] == "mock"
+
+
+def test_world_radar_module_descriptor_routes_to_world_card() -> None:
+    """world.radar 模块未显式声明 target_card 时由 compositeLogCards 自动归属到「世界」卡片。"""
+    from backend.engine.core.contracts import ModuleDescriptor
+
+    assert ModuleDescriptor(module_id="world.radar").target_card == "世界"
+    assert ModuleDescriptor(module_id="world.fleet").target_card == "世界"
+    # 聊天虽属 world 域，但归属独立「聊天」卡片
+    assert ModuleDescriptor(module_id="world.chat").target_card == "聊天"
 
 
 def test_resolve_account_capabilities_reads_mappings_from_asset_bundle_dynamically(

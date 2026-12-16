@@ -299,6 +299,46 @@ export interface WorldSectionDefinition {
   name: string
 }
 
+/** 情报等级升级进度（海图顶栏 `28/50` 实测值）。 */
+export interface WorldRadarLevelProgress {
+  current: number | null
+  max: number | null
+}
+
+/** 联盟情报海图图钉条目（未查看字段诚实留空）。 */
+export interface WorldRadarItem {
+  id: string
+  title?: string | null
+  quality?: string | number | null
+  state?: string | number | null
+  stateName?: string | null
+  endsAt?: number | null
+  requiredPower?: number | null
+  requiredItems?: Array<Record<string, unknown>> | null
+  rewards?: unknown
+}
+
+/** `projection.world.radar.data`：联盟情报运行快照投影。 */
+export interface WorldRadarData {
+  level?: number | null
+  levelProgress?: WorldRadarLevelProgress | null
+  nextRefreshAt?: number | null
+  claimableCount?: number | null
+  items?: WorldRadarItem[] | null
+}
+
+/** `projection.world.fleet.data.current[]`：单支舰队实测状态（耐久未采集时留空）。 */
+export interface WorldFleetEntry {
+  id: string | number
+  name?: string | null
+  power?: number | null
+  powerText?: string | null
+  durability?: number | null
+  maxDurability?: number | null
+  state?: string | null
+  movement?: string | null
+}
+
 export interface RuntimeProjectionState extends RoleRuntimeFields {
   epoch: string | null
   revision: number | null
