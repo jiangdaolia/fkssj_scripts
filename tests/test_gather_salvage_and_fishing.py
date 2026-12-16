@@ -346,7 +346,8 @@ async def test_salvage_switch_disabled_zero_capture_and_full_or_healthy_skip(
         desired_config={"gather": {"salvage": True}},
         gatherable_net_gaps={"木材": 50},
     )
-    assert bundle_full.window.capture_count == 1
+    # 六阶段门禁：entry_gate(1) + withdraw 首帧检查(1) + exit_gate(1) = 3 次零点击门禁截帧
+    assert bundle_full.window.capture_count == 3
     assert len(bundle_full.raw_input.clicks) == 0
     run_full = ctx_full.get_module_output("island.gather.salvage")
     assert isinstance(run_full, GatherSceneRun)
@@ -392,6 +393,8 @@ async def test_salvage_full_lifecycle_row3_nav_memory_auto_60s_capsules_settleme
             ("salvage_entry_2", f_spin_2),
             ("salvage_poll_1", f_poll_1),
             ("salvage_poll_2", f_poll_2),
+            ("salvage_before_wd", f_poll_2),
+            ("salvage_wd_cur", f_poll_2),
             ("salvage_settlement", f_settlement),
             ("hud_after_return", f_hud),
         ],
@@ -927,7 +930,8 @@ async def test_fishing_switch_disabled_zero_capture_and_full_or_healthy_skip(
         desired_config={"gather": {"fishing": True}},
         gatherable_net_gaps={"鱼": 30},
     )
-    assert b_full.window.capture_count == 1
+    # 六阶段门禁：entry_gate(1) + withdraw 首帧检查(1) + exit_gate(1) = 3 次零点击门禁截帧
+    assert b_full.window.capture_count == 3
     assert len(b_full.raw_input.clicks) == 0
     run_full = ctx_full.get_module_output("island.gather.fishing")
     assert isinstance(run_full, GatherSceneRun)
@@ -982,6 +986,8 @@ async def test_fishing_row1_nav_codex_auto_verify_pure_digit_roi_gear_stop_cast_
             ("fish_poll_1_mad", f_poll1_b),
             ("fish_poll_2", f_poll2_a),
             ("fish_poll_2_mad", f_poll2_b),
+            ("fish_before_wd", f_poll2_b),
+            ("fish_wd_cur", f_poll2_b),
             ("hud_direct_return", f_hud),
         ],
         template_store=tpl_store,
@@ -1399,15 +1405,20 @@ async def test_salvage_and_fishing_combined_priority_card_dedup_stage_event_and_
             ("s_entry_1", f_spin_1),
             ("s_entry_2", f_spin_2),
             ("s_poll_1", f_poll),
+            ("s_before_wd", f_poll),
+            ("s_wd_cur", f_poll),
             ("hud_after_salvage_back", f_hud),
             ("hud_after_salvage", f_hud),
-            # 钓鱼流程（复用共享水位，零额外进场前采样）
+            # 钓鱼流程（entry_gate 校验干净 HUD，复用 FactStore 共享水位）
+            ("hud_before_fishing", f_hud),
             ("f_storage", f_blank),
             ("f_go_get", f_blank),
             ("f_centered", f_hud),
             ("f_entry_1", f_spin_1),
             ("f_entry_2", f_spin_2),
             ("f_poll_1", f_poll),
+            ("f_before_wd", f_poll),
+            ("f_wd_cur", f_poll),
             ("hud_after_fishing_back", f_hud),
             ("hud_after_fishing", f_hud),
         ],

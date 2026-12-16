@@ -191,7 +191,7 @@ async def test_stage3_triggers_salvage_below_80pct_and_fishing_on_gap_and_skips_
     bundle = build_offline_platform_ports(
         frames=[
             ("hud_init", f_hud),
-            # 拾荒 4 步导航 -> 静态进场 -> 点击自动后旋转 -> 轮询达标 -> 退回干净 HUD 复采真实差额
+            # 拾荒 4 步导航 -> 静态进场 -> 点击自动后旋转 -> 轮询达标 -> 规范撤退 + exit_gate 复采真实差额
             ("salvage_storage", f_modal),
             ("salvage_go_get", f_modal),
             ("salvage_centered", f_hud),
@@ -200,9 +200,12 @@ async def test_stage3_triggers_salvage_below_80pct_and_fishing_on_gap_and_skips_
             ("salvage_mad2_a", f_salvage_static),
             ("salvage_mad2_b", f_salvage_spin),
             ("salvage_poll_1", f_salvage_spin),
+            ("salvage_before_wd", f_salvage_spin),
+            ("salvage_wd_cur", f_salvage_spin),
             ("hud_after_salvage_back", f_hud),
             ("hud_after_salvage_gate", f_hud),
-            # 钓鱼 4 步导航 -> 静态进场 -> 点击自动后旋转 -> 轮询满仓 -> 退回干净 HUD 复采真实差额
+            # 钓鱼 entry_gate -> 4 步导航 -> 静态进场 -> 点击自动后旋转 -> 轮询满仓 -> 规范撤退 + exit_gate 复采真实差额
+            ("hud_fish_entry", f_hud),
             ("fish_storage", f_modal),
             ("fish_go_get", f_modal),
             ("fish_centered", f_hud),
@@ -211,6 +214,8 @@ async def test_stage3_triggers_salvage_below_80pct_and_fishing_on_gap_and_skips_
             ("fish_mad2_a", f_fish_static),
             ("fish_mad2_b", f_fish_spin),
             ("fish_poll_1", f_fish_spin),
+            ("fish_before_wd", f_fish_spin),
+            ("fish_wd_cur", f_fish_spin),
             ("hud_after_fish_back", f_hud),
             ("hud_after_fish_gate", f_hud),
         ],

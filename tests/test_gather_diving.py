@@ -257,7 +257,8 @@ async def test_diving_skips_when_full_or_above_80pct_with_no_gap(
     )
     await _run_gather_tasks(reg, ctx)
 
-    assert bundle.window.capture_count == 1
+    # ADR-0014 六阶段门禁：入场 HUD 采样(1) + 撤退前置判定(1) + 退场 HUD 门禁(1)，全程零点击
+    assert bundle.window.capture_count == 3
     assert len(bundle.raw_input.clicks) == 0
     out = ctx.get_module_output("island.gather.diving")
     assert isinstance(out, GatherSceneRun)
@@ -284,6 +285,8 @@ async def test_diving_always_uses_row6_glass_entry_and_right_action_button_zero_
             ("f_go_get", f_modal),
             ("f_centered", f_hud),
             ("f_entry_full", f_entry),
+            ("f_wd_pre", f_entry),
+            ("f_wd_cur", f_entry),
             ("f_post_back_clean", f_hud),
             ("f_return_hud", f_hud),
         ],
@@ -569,6 +572,8 @@ async def test_diving_250ms_mad_static_off_clicks_auto_once_and_no_auto_degrades
             ("f_static_2", f_static),
             ("f_recheck_1", f_static),
             ("f_recheck_2", f_static),
+            ("f_wd_pre", f_static),
+            ("f_wd_cur", f_static),
             ("f_post_back_clean", f_hud),
             ("f_return_hud", f_hud),
         ],
@@ -674,6 +679,8 @@ async def test_diving_active_full_exit_2step_settlement_and_zero_click_real_delt
             ("f_spin", f_spin),
             ("f_poll_1", f_poll_1),
             ("f_poll_2", f_poll_2),
+            ("f_wd_pre", f_poll_2),
+            ("f_wd_cur", f_poll_2),
             ("f_settlement", f_settlement),
             ("f_return_hud", f_hud),
         ],
@@ -795,6 +802,8 @@ async def test_diving_tolerates_underwater_curtain_with_2_5s_retry_and_exits_on_
             ("f_poll1_curtain", f_curtain),
             ("f_poll1_retry_trip2", f_trip2),
             ("f_poll2_o2_zero", f_o2_zero),
+            ("f_wd_pre", f_o2_zero),
+            ("f_wd_cur", f_o2_zero),
             ("f_settlement", f_settlement),
             ("f_return_hud", f_hud),
         ],
@@ -903,6 +912,8 @@ async def test_diving_exits_on_center_return_with_hidden_auto_and_1step_direct_h
             ("f_entry", f_entry),
             ("f_spin", f_spin),
             ("f_poll_center_ret", f_center_ret),
+            ("f_wd_pre", f_center_ret),
+            ("f_wd_cur", f_center_ret),
             ("f_return_hud", f_hud),
             ("f_return_hud_gate", f_hud),
         ],
