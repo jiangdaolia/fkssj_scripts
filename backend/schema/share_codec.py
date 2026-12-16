@@ -13,7 +13,6 @@ from typing import Any
 
 from backend.schema.assets import StaticAssetBundle
 from backend.schema.normalizer import (
-    ConfigValidationError,
     apply_legacy_migrations,
     validate_and_finalize_desired_config,
 )

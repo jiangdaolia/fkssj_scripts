@@ -1441,8 +1441,6 @@ async def test_gather_subscene_zero_gain_after_polls_converges_no_progress_and_r
     """
     from backend.engine.core import TaskPipelineExecutor
 
-    tpl_store = VisionTemplateStore()
-
     async def _run_case(*, before_qty: int, after_qty: int):
         scenario = _build_gather_scenario(kind)
         setup = scenario.normal_flow()
@@ -1511,7 +1509,6 @@ async def test_building_collector_strictly_in_place_no_camera_reset_under_cycle_
     unit = next(u for u in mod.task_units() if u.descriptor.task_id == "island.building:collector")
     assert unit.descriptor.leaves_clean_hud is False
 
-    reg = ModuleRegistry([mod])
     bundle = build_offline_platform_ports(
         frames=[("hud", f_hud)],
         template_store=tpl_store,

@@ -23,7 +23,6 @@ from backend.engine.core import (
     BaseGameplayModule,
     CardAssembler,
     CycleContext,
-    FACT_HUD_BASIC_MATERIALS,
     FACT_HUD_TOP_BAR,
     FactRequirement,
     FactScope,
@@ -1764,9 +1763,9 @@ async def test_island_gather_7_row_watermark_gap_triggers_oxygen_exit_return_hud
         if roi_name == "basic_materials_bar":
             return [OcrLine("碎布: 100/500", 0.99), OcrLine("鱼: 100/500", 0.99)]
         if roi_name == "resource_storage_title":
-            return [OcrLine("资源储量", 0.99)] if ui_state["panel"] == "gather_storage" else []
+            return [OcrLine("资源储量", 0.99)] if nav_state_c["phase"] == "storage" else []
         if roi_name == "go_get_modal_title":
-            return [OcrLine("获取途径", 0.99)] if ui_state["panel"] == "gather_go_get" else []
+            return [OcrLine("获取途径", 0.99)] if nav_state_c["phase"] == "go_get" else []
         if roi_name == "salvage_header":
             return [OcrLine("拾荒收获", 0.99)]
         if roi_name == "salvage_center":

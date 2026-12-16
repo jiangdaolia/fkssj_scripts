@@ -16,7 +16,6 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any, Literal
 
-import numpy as np
 
 from backend.engine.core.context import CycleContext, TaskExecutionContext
 from backend.engine.core.contracts import (
@@ -35,7 +34,6 @@ from backend.engine.core.contracts import (
     TaskEligibility,
     TaskEventContribution,
     TaskExecutionDraft,
-    TaskExecutionOutcome,
     TaskOutcomeStatus,
     TaskRole,
     WithdrawReason,
@@ -49,7 +47,6 @@ from backend.engine.modules.island._vision_helpers import (
     ocr_roi,
     post_click_settle_s as _settle_s,
     raise_if_interrupted,
-    require_ports,
     safe_click,
     sync_daily_ledger_to_ctx as _sync_daily_ledger_to_ctx,
 )

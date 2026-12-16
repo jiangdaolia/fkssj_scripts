@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 import pytest
 
@@ -166,7 +168,6 @@ async def test_scheduler_config_gather_poll_and_dwell_defaults_and_passthrough(
     """RealSchedulerConfig 默认 60s 轮询 / 300s 驻留，并经 RealExecutionEngine -> TaskScheduler 透传至 CycleContext。"""
     from backend.engine.core import (
         BaseGameplayModule,
-        CycleContext,
         FinishScope,
         ModuleDescriptor,
         ModuleRegistry,
@@ -344,7 +345,6 @@ async def test_shared_material_lazy_load_epoch_cap_cache_and_zero_click_return_r
         LIVE_BASIC_MATERIAL_ORDER,
         build_basic_material_grid,
         ensure_basic_material_statuses,
-        get_basic_material_statuses,
         refresh_basic_material_statuses_after_return,
     )
     from backend.engine.protocol import EngineSink

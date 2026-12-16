@@ -6,7 +6,6 @@ import math
 
 import cv2
 import numpy as np
-import pytest
 
 
 def _make_clean_base_frame(store) -> np.ndarray:

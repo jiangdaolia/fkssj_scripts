@@ -49,6 +49,9 @@ jobs:
       - name: Sync backend dependencies
         run: uv sync --frozen
 
+      - name: Backend static lint check (ruff)
+        run: uv run ruff check backend tests
+
       - name: Backend contract & integration tests (pytest)
         run: uv run pytest -v
 

@@ -35,7 +35,6 @@ from backend.engine.core.contracts import (
     TaskEligibility,
     TaskEventContribution,
     TaskExecutionDraft,
-    TaskExecutionOutcome,
     TaskRole,
 )
 from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS

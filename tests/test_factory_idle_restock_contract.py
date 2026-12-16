@@ -34,12 +34,10 @@ from backend.engine.core.contracts import (
     TaskEligibility,
     TaskEligibilityStatus,
     TaskExecutionDraft,
-    TaskExecutionOutcome,
     TaskOutcomeStatus,
     TaskRole,
-    TaskState,
 )
-from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS, FactStore
+from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS
 from backend.engine.core.ledger import SharedResourceLedger
 from backend.engine.core.registry import ModuleRegistry, build_default_module_registry
 from backend.engine.core.runner import StandaloneTaskRunner

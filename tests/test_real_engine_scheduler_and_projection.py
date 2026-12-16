@@ -399,7 +399,6 @@ def test_slice1_native_10_module_projection_role_card_degradation_alert_and_even
     s2 = cycle.stages_0_to_2.stage2
     s3 = cycle.stages_3_to_6.stage3
     s4 = cycle.stages_3_to_6.stage4
-    s5 = cycle.stages_3_to_6.stage5
     s6 = cycle.stages_3_to_6.stage6
 
     degradation = EpochDegradationRegistry("ep-slice1")

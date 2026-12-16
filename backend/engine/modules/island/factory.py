@@ -44,14 +44,11 @@ from backend.engine.core.contracts import (
     TaskEligibility,
     TaskEventContribution,
     TaskExecutionDraft,
-    TaskExecutionOutcome,
     TaskRole,
     WithdrawReason,
 )
 from backend.engine.core.executor import (
     DEFAULT_MAX_CONSECUTIVE_NO_CHANGE,
-    TaskPipelineConfig,
-    TaskPipelineExecutor,
 )
 from backend.engine.modules.island._supply_helpers import (
     EQUIP_SHORTCUT_PT,
@@ -59,7 +56,6 @@ from backend.engine.modules.island._supply_helpers import (
     SHORTAGE_MODAL_CLOSE_X_PT,
     capture_frame,
     click_verified_modal_control,
-    extract_free_working_stock,
     live_now_ms,
     ocr_roi,
     parse_duration_seconds,
@@ -70,7 +66,6 @@ from backend.engine.modules.island._supply_helpers import (
     safe_click,
     safe_drag,
     sleep_interruptible,
-    sync_working_stock_to_context,
 )
 from backend.engine.idle_restock_planner import (
     DEFAULT_IDLE_RESTOCK_MAX_ROUNDS,
@@ -988,7 +983,6 @@ class FactoryCollectTask(BaseAutonomousTask):
         _ = session
         raise_if_interrupted(ctx)  # type: ignore[arg-type]
         proj = _resolve_projection_fac(ctx)
-        legacy = _legacy_ctx_fac(ctx)
 
         ps = entry.panel_session if isinstance(entry.panel_session, Mapping) else {}
         initial_entry: tuple[CapturedFrame, str | None, int | None, str] | None = ps.get(
@@ -1906,7 +1900,6 @@ class FactoryProduceTask(BaseAutonomousTask):
         raise_if_interrupted(ctx)  # type: ignore[arg-type]
         proj = _resolve_projection_fac(ctx)
         fac_proj = proj.factory
-        legacy = _legacy_ctx_fac(ctx)
 
         ps = entry.panel_session if isinstance(entry.panel_session, Mapping) else {}
         if ps.get("short_circuit") == "full_slots":
@@ -2873,7 +2866,6 @@ class FactoryProduceTask(BaseAutonomousTask):
 
         enter_waiting_resource = False
         wait_summary = ""
-        unmet_reasons: dict[str, str] = {}
 
         if ctx.ledger is not None:
             ctx.ledger.set_inventory_snapshot(
@@ -2925,9 +2917,6 @@ class FactoryProduceTask(BaseAutonomousTask):
                     if not ctx.ledger.should_wake_requester(self.descriptor.task_id):
                         enter_waiting_resource = True
                         wait_summary = ctx.ledger.format_requester_wait_summary(
-                            self.descriptor.task_id
-                        )
-                        unmet_reasons = ctx.ledger.requester_unmet_reasons(
                             self.descriptor.task_id
                         )
                 elif ctx.ledger.has_active_declaration(self.descriptor.task_id):

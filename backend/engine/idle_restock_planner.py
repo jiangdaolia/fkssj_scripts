@@ -469,7 +469,10 @@ def _build_building_batches(
         for idx in depth_indices:
             by_building.setdefault(actions[idx].building, []).append(idx)
 
-        def _building_sort_key(bldg: str) -> tuple[int, int, str]:
+        def _building_sort_key(
+            bldg: str,
+            by_building: dict[str, list[int]] = by_building,
+        ) -> tuple[int, int, str]:
             first_idx = min(by_building[bldg])
             if visit_rank:
                 return (visit_rank.get(bldg, 999_999), first_idx, bldg)

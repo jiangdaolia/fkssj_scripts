@@ -404,7 +404,7 @@ async def test_legacy_runtime_snapshot_migration_preserves_role_data(tmp_path: P
     from backend.store.database import StateStore
 
     for now_ms in (1_800_000_000_000, 1_800_000_001_000):
-        store = StateStore(db_path, clock=lambda: now_ms)
+        store = StateStore(db_path, clock=lambda now_ms=now_ms: now_ms)
         migrated = store.get_runtime_snapshot(aid)
         assert migrated["epoch"] == snapshot["epoch"]
         assert migrated["roleCard"] == snapshot["roleCard"]

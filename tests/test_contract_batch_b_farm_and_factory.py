@@ -1949,7 +1949,6 @@ async def test_bidirectional_farm_seed_shortage_triggers_seed_factory_and_auto_w
         PriorityTier,
         TaskDescriptor,
         TaskExecutionDraft,
-        TaskExecutionOutcome,
         TaskRole,
         TaskState,
     )
