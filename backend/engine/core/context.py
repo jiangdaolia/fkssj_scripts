@@ -195,6 +195,9 @@ class CycleContext:
     current_task_id: str | None = None
     ledger: Any = None
     fact_store: Any = None
+    # 共享工厂进度账本（ADR-0016）：磁盘存储句柄与当前角色内存态
+    factory_progress_store: Any = None
+    factory_progress_state: Any = None
     _preempt_check_fn: Callable[[], bool] | None = field(default=None, repr=False)
     _dwell_start_fn: Callable[[int | None], None] | None = field(default=None, repr=False)
     _resume_ctx_fn: Callable[[str | None], dict[str, Any]] | None = field(
@@ -230,6 +233,8 @@ class CycleContext:
         clock_fn: Callable[[], int] | None = None,
         ledger: Any = None,
         fact_store: Any = None,
+        factory_progress_store: Any = None,
+        factory_progress_state: Any = None,
     ) -> CycleContext:
         ts = (
             int(now_ms)
@@ -276,6 +281,8 @@ class CycleContext:
             next_wake_at=next_wake_at,
             ledger=ledger,
             fact_store=fact_store,
+            factory_progress_store=factory_progress_store,
+            factory_progress_state=factory_progress_state,
         )
 
     def now_ms(self) -> int:
@@ -370,6 +377,8 @@ class CycleContext:
         next_wake_max_at: int | None,
         next_wake_at: int | None,
         registered_module_ids: Iterable[str] | None = None,
+        factory_progress_store: Any = None,
+        factory_progress_state: Any = None,
     ) -> None:
         self.now_ms_override = (
             int(now_ms) if (self.ports is None and self.clock_fn is None) else None
@@ -393,6 +402,10 @@ class CycleContext:
         self.next_wake_min_at = next_wake_min_at
         self.next_wake_max_at = next_wake_max_at
         self.next_wake_at = next_wake_at
+        if factory_progress_store is not None:
+            self.factory_progress_store = factory_progress_store
+        if factory_progress_state is not None:
+            self.factory_progress_state = factory_progress_state
 
     # ------------------------------------------------------------------
     # Module-Isolated Daily State & Cross-Cycle Cooldowns
@@ -597,6 +610,9 @@ class TaskExecutionContext:
     standalone_degradation: EpochDegradationRegistry | None = None
     standalone_material_cap_cache: EpochMaterialCapCache | None = None
     state_proxy: ModuleStateProxy | None = None
+    # 共享工厂进度账本（ADR-0016）：磁盘存储句柄与当前角色内存态
+    factory_progress_store: Any = None
+    factory_progress_state: Any = None
 
     # 当前任务与只读协作调度钩子
     current_task_id: str | None = None
@@ -630,6 +646,8 @@ class TaskExecutionContext:
         clock_fn: Callable[[], int] | None = None,
         module_id: str | None = None,
         window_title: str = "",
+        factory_progress_store: Any = None,
+        factory_progress_state: Any = None,
     ) -> TaskExecutionContext:
         """独立轻量构造任务执行上下文（供单测与 StandaloneTaskRunner 使用）。"""
         ts = (
@@ -664,6 +682,8 @@ class TaskExecutionContext:
             runtime_state=dict(runtime_state or {}),
             pending_redeem_codes=tuple(dict(c) for c in pending_redeem_codes),
             window_title=str(window_title or ""),
+            factory_progress_store=factory_progress_store,
+            factory_progress_state=factory_progress_state,
         )
         if module_id:
             ctx.state_proxy = ctx.for_module(module_id)
@@ -703,6 +723,8 @@ class TaskExecutionContext:
             outputs=cycle_ctx.module_outputs,
             standalone_degradation=cycle_ctx.standalone_degradation,
             standalone_material_cap_cache=cycle_ctx.standalone_material_cap_cache,
+            factory_progress_store=cycle_ctx.factory_progress_store,
+            factory_progress_state=cycle_ctx.factory_progress_state,
             current_task_id=cycle_ctx.current_task_id,
             _preempt_check_fn=cycle_ctx._preempt_check_fn,
             _dwell_start_fn=cycle_ctx._dwell_start_fn,

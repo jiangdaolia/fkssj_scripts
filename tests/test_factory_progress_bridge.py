@@ -1,0 +1,163 @@
+"""工厂进度账本桥接与共享账本跨模块消耗同步测试（ADR-0016）。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from backend.engine.core.context import TaskExecutionContext
+from backend.engine.core.ledger import SharedResourceLedger
+from backend.engine.core.registry import ModuleRegistry
+from backend.engine.factory_progress_bridge import (
+    apply_factory_progress_external_consumption,
+    build_factory_progress_consumer,
+    init_factory_progress_store,
+    invalidate_factory_progress_on_human_yield,
+    resolve_factory_progress_state,
+)
+from backend.engine.factory_progress_ledger import (
+    AccountFactoryProgressState,
+    FactoryProgressStore,
+)
+from backend.engine.modules.island.factory import (
+    DEFAULT_INSTANT_STAY_INTERVAL_S,
+    FACTORY_PRODUCE_DURATION_ROI,
+    parse_produce_button_duration_seconds,
+)
+from backend.engine.scheduling_projector import project_scheduling_config
+from backend.schema.assets import load_static_asset_bundle
+from backend.vision.cli import build_parser
+from backend.vision.ports import OcrLine
+
+
+def _ctx(account_id: int = 1, *, store: FactoryProgressStore | None = None) -> TaskExecutionContext:
+    return TaskExecutionContext.standalone(
+        account_id=account_id,
+        now_ms=1_765_872_000_000,
+        factory_progress_store=store,
+    )
+
+
+def test_parse_produce_button_duration_seconds_real_ocr_texts() -> None:
+    def _p(text: str) -> float | None:
+        return parse_produce_button_duration_seconds([OcrLine(text, 0.99)])
+
+    assert _p("20分钟") == 1200.0
+    assert _p("1小时30分") == 5400.0
+    assert _p("L 20分钟") == 1200.0
+    assert _p("45秒") == 45.0
+    assert _p("2小时15分钟30秒") == 8130.0
+    assert _p("") is None
+    assert _p("   ") is None
+    assert _p("生产") is None
+
+
+def test_produce_duration_roi_is_four_ints() -> None:
+    assert isinstance(FACTORY_PRODUCE_DURATION_ROI, tuple)
+    assert len(FACTORY_PRODUCE_DURATION_ROI) == 4
+    assert all(isinstance(v, int) for v in FACTORY_PRODUCE_DURATION_ROI)
+
+
+def test_default_instant_stay_interval_is_ten_seconds() -> None:
+    assert DEFAULT_INSTANT_STAY_INTERVAL_S == 10.0
+
+
+def test_cli_run_task_exposes_progress_state_dir() -> None:
+    parser = build_parser()
+    args = parser.parse_args(["run-task", "island.factory:idle_restock", "--progress-state-dir", "/tmp/fp"])
+    assert args.progress_state_dir == "/tmp/fp"
+
+
+def test_resolve_progress_state_in_memory_and_rollover() -> None:
+    ctx = _ctx(account_id=7)
+    state = resolve_factory_progress_state(ctx)
+    assert isinstance(state, AccountFactoryProgressState)
+    assert state.account_id == 7
+    assert state.dynamic.calibrated is False
+    assert ctx.factory_progress_state is state
+
+    # 跨日自动清空动态账本
+    state.dynamic.calibrated = True
+    state.dynamic.stock["淡水"] = 3
+    ctx.day_key = "2026-12-17"
+    state2 = resolve_factory_progress_state(ctx)
+    assert state2 is state
+    assert state2.daily.day_key == "2026-12-17"
+    assert state2.dynamic.calibrated is False
+    assert state2.dynamic.stock == {}
+
+
+def test_resolve_progress_state_uses_store_roundtrip(tmp_path: Path) -> None:
+    store = FactoryProgressStore(tmp_path)
+    ctx = _ctx(account_id=42, store=store)
+    state = resolve_factory_progress_state(ctx)
+    state.dynamic.calibrated = True
+    state.daily.base_durations_s["粗铁"] = 600.0
+    store.save(state)
+
+    ctx2 = _ctx(account_id=42, store=store)
+    loaded = resolve_factory_progress_state(ctx2)
+    assert loaded.dynamic.calibrated is True
+    assert loaded.daily.base_durations_s == {"粗铁": 600.0}
+
+
+def test_init_factory_progress_store_persistence_isolation() -> None:
+    # 显式目录始终落盘
+    assert isinstance(init_factory_progress_store(progress_state_dir="/tmp/x", ports=None, db_path=None), FactoryProgressStore)
+    # 真机（ports=None）且存在 db_path 时落 db 同目录 runtime_cache
+    store = init_factory_progress_store(
+        progress_state_dir=None, ports=None, db_path=Path("/a/b/console.db")
+    )
+    assert isinstance(store, FactoryProgressStore)
+    assert store.state_dir == Path("/a/b/runtime_cache")
+    # 离线测试（ports 非空）未显式传入时仅内存
+    assert init_factory_progress_store(progress_state_dir=None, ports=object(), db_path=None) is None
+
+
+def test_human_yield_invalidation_keeps_daily_clears_dynamic() -> None:
+    ctx = _ctx(account_id=3)
+    state = resolve_factory_progress_state(ctx)
+    state.daily.fixed_reduction_secs = 1800.0
+    state.daily.base_durations_s["布匹"] = 1200.0
+    state.dynamic.calibrated = True
+    state.dynamic.stock["布匹"] = 5
+    state.dynamic.buildings["材料厂"] = None  # type: ignore[assignment]
+    invalidate_factory_progress_on_human_yield(ctx)
+    assert state.daily.fixed_reduction_secs == 1800.0
+    assert state.daily.base_durations_s["布匹"] == 1200.0
+    assert state.dynamic.calibrated is False
+    assert state.dynamic.stock == {}
+    assert state.dynamic.buildings == {}
+
+
+def test_ledger_negative_delta_syncs_factory_progress_consumption() -> None:
+    ctx = _ctx(account_id=1)
+    state = resolve_factory_progress_state(ctx)
+    state.dynamic.calibrated = True
+    state.dynamic.stock = {"布匹": 10, "淡水": 5}
+
+    cfg = load_static_asset_bundle().clone_default_desired_config()
+    registry = ModuleRegistry()
+    projection = project_scheduling_config(cfg, module_registry=registry)
+    ledger = SharedResourceLedger(registry=registry, projection=projection)
+    ledger.set_inventory_snapshot(stock={"布匹": 10, "淡水": 5})
+    ledger.bind_factory_progress_consumer(build_factory_progress_consumer(ctx))
+
+    # 贸易/居民订单扣减 4 件布匹
+    ledger.record_stock_delta({"布匹": -4})
+    assert state.dynamic.stock["布匹"] == 6
+    assert state.dynamic.stock["淡水"] == 5
+
+    # set_inventory_snapshot 扣减也应同步
+    ledger.set_inventory_snapshot(stock={"布匹": 6, "淡水": 2})
+    assert state.dynamic.stock["淡水"] == 2
+
+    # 正增量不触发外部消耗同步
+    ledger.record_stock_delta({"布匹": 3})
+    assert state.dynamic.stock["布匹"] == 6
+
+
+def test_apply_external_consumption_ignores_missing_state() -> None:
+    ctx = _ctx(account_id=1)
+    # 未解析状态时（factory_progress_state 为 None）安全空转
+    apply_factory_progress_external_consumption(ctx, {"布匹": 3})
+    assert ctx.factory_progress_state is None
