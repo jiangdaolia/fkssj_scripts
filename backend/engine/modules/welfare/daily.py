@@ -19,7 +19,6 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal
 
-import numpy as np
 
 from backend.engine.core.context import CycleContext, TaskExecutionContext
 from backend.engine.core.contracts import (
@@ -38,7 +37,6 @@ from backend.engine.core.contracts import (
     TaskEligibility,
     TaskEventContribution,
     TaskExecutionDraft,
-    TaskExecutionOutcome,
     TaskOutcomeStatus,
     TaskRole,
     WithdrawReason,

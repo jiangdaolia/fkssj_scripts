@@ -1143,7 +1143,7 @@ async def test_priority_inheritance_p1_cap_instant_revocation_and_six_deadlock_r
         degradation=ctx_p0.degradation,
     )
     ledger_p0.set_inventory_snapshot(stock={"小麦种子": 2}, in_progress={})
-    scheduler_p0 = TaskScheduler(registry=registry if False else reg, ledger=ledger_p0, clock_fn=lambda: clock_ms)
+    scheduler_p0 = TaskScheduler(registry=reg, ledger=ledger_p0, clock_fn=lambda: clock_ms)
     await scheduler_p0.hydrate(ctx_p0)
     scheduler_p0.mark_ledger_fresh()
 
@@ -1642,7 +1642,6 @@ async def test_hot_reload_config_update_p2_opportunistic_fallback_fifo_tiebreak_
     from backend.engine.core import (
         BaseGameplayModule,
         CycleContext,
-        FinishScope,
         ModuleDescriptor,
         ModuleRegistry,
         PriorityTier,

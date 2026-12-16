@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import copy
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from typing import Any, Callable, Mapping
 
 from backend.engine.core.context import CycleContext, TaskExecutionContext
 from backend.engine.core.contracts import (

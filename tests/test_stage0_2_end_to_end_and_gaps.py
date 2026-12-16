@@ -27,10 +27,8 @@ from backend.engine.modules.island.factory import IslandFactoryModule
 from backend.engine.modules.island.farm import IslandFarmModule
 from backend.engine.modules.island.resident import IslandResidentModule
 from backend.engine.pipeline_types import (
-    CollectorSnapshot,
     FarmHarvestSnapshot,
     FixedReductionCalibration,
-    Stage1Result,
 )
 from backend.engine.protocol import EngineSink
 from backend.engine.safety_runtime import SafetyRuntime, SafetyRuntimeConfig

@@ -34,9 +34,7 @@ from backend.engine.core.contracts import (
     TaskEligibility,
     TaskEventContribution,
     TaskExecutionDraft,
-    TaskExecutionOutcome,
     TaskRole,
-    WithdrawReason,
 )
 from backend.engine.modules.island._supply_helpers import (
     capture_frame,

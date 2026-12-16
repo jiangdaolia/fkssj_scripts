@@ -35,8 +35,6 @@ from backend.engine.recipe_dag import (
     HIGH_PRIORITY_RESERVATION_SOURCES,
     NON_RESERVATION_DEMAND_SOURCES,
     RESTRICTED_RAW_MATERIALS,
-    VALID_GATHER_METHODS,
-    VALID_RECIPE_CATEGORIES,
     CropNetGap,
     RecipeCategory,
     RecipeNode,

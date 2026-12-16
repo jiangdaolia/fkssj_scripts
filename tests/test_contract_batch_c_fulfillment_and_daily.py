@@ -37,7 +37,6 @@ from backend.engine.core.contracts import (
     FactScope,
     FinishScope,
     ModuleDescriptor,
-    PriorityTier,
     TaskDescriptor,
     TaskExecutionDraft,
     TaskOutcomeStatus,

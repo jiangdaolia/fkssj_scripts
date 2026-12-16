@@ -150,7 +150,7 @@ def test_default_calibration_enforces_all_nine_empirical_forbidden_click_zones()
     actual_zones = {z.name: (z.x1, z.y1, z.x2, z.y2) for z in DEFAULT_FORBIDDEN_CLICK_ZONES}
     assert actual_zones == expected_zones
 
-    for name, (x1, y1, x2, y2) in expected_zones.items():
+    for _name, (x1, y1, x2, y2) in expected_zones.items():
         cx = (x1 + x2) / 2.0
         cy = (y1 + y2) / 2.0
         hit = check_forbidden_click(cx, cy)

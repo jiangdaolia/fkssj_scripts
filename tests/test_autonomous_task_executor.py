@@ -1054,7 +1054,7 @@ async def test_executor_exit_gate_two_tier_escalation_degraded_and_circuit_break
 @pytest.mark.asyncio
 async def test_executor_dry_run_and_panel_group_batch_vs_isolation() -> None:
     """dry_run 仅验真进场后撤退零业务点击；allow_panel_batch=True 合并进场逐个独立 judge；False 严格隔离单任务。"""
-    from backend.engine.core.contracts import BaseAutonomousTask, TaskOutcomeStatus
+    from backend.engine.core.contracts import BaseAutonomousTask
     from backend.engine.core.executor import PanelBatchSession, TaskPipelineExecutor
 
     store = VisionTemplateStore()
@@ -1383,6 +1383,9 @@ async def test_executor_edge_cases_implicit_daily_scope_and_pause_or_disable_wit
                 preemptible=True,
             )
 
+            def __init__(self, reason_sink: list[WithdrawReason]) -> None:
+                self._reason_sink = reason_sink
+
             async def enter(self, task_ctx: TaskExecutionContext, *, session=None) -> EntryVerificationResult:
                 return EntryVerificationResult.ok("子界面")
 
@@ -1402,10 +1405,10 @@ async def test_executor_edge_cases_implicit_daily_scope_and_pause_or_disable_wit
                 reason: WithdrawReason,
                 session=None,
             ) -> None:
-                seen_reasons.append(reason)
+                self._reason_sink.append(reason)
 
         executor = TaskPipelineExecutor(preempt_reason_fn=lambda _c, r=expected_reason: r)
-        rep2 = await executor.run_task_unit(_PreemptReasonTask(), ctx2)
+        rep2 = await executor.run_task_unit(_PreemptReasonTask(seen_reasons), ctx2)
         assert seen_reasons == [expected_reason]
         assert rep2.withdraw_reason is expected_reason
         assert rep2.outcome.status is TaskOutcomeStatus.PREEMPTED

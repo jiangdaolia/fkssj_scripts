@@ -27,7 +27,6 @@ from backend.engine.core import (
     PriorityTier,
     SharedResourceLedger,
     TaskDescriptor,
-    TaskEligibility,
     TaskExecutionOutcome,
     TaskRole,
     TaskScheduler,
@@ -36,7 +35,6 @@ from backend.engine.core import (
 from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS, FACT_HUD_TOP_BAR
 from backend.engine.modules.island.gather.materials import get_basic_material_statuses
 from tests.helpers.autonomous_stubs import FunctionTaskUnit
-from backend.engine.mock_engine import format_shanghai_day
 from backend.engine.protocol import EngineSink
 from backend.engine.safety_runtime import SafetyRuntime
 from backend.engine.scheduling_projector import project_scheduling_config
@@ -1289,7 +1287,6 @@ async def test_stage6_three_modules_orchestration_priority_card_aggregation_and_
             "redeemCode": True,
         },
     }
-    projection = project_scheduling_config(desired_config, module_registry=registry)
 
     # 场景 1：三模块联合正常运行（按 P3 default_order 确定性执行）
     safety_ok = SafetyRuntime(ports=bundle.ports, account_id=acc_ok, epoch="ep-s6-combo-ok", sink=sink)
@@ -1509,7 +1506,6 @@ async def test_island_floater_lazy_samples_basic_materials_when_all_stage3_switc
             "floaterCollectWhenFull": False,
         }
     }
-    proj = project_scheduling_config(cfg_only_floater, module_registry=registry)
     safety_full = SafetyRuntime(
         ports=bundle_full.ports,
         account_id=acc_full,
