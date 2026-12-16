@@ -621,7 +621,7 @@ def plan_idle_restock_round(
 
     def _action_sort_key(
         item_name: str,
-    ) -> tuple[int, int, int, int, int, int, int, str]:
+    ) -> tuple[int, int, int, int, int, int, int, int, str]:
         d = demands[item_name]
         node = recipes[item_name]
         fw_rank = (
@@ -632,8 +632,11 @@ def plan_idle_restock_round(
         bottleneck_rank = 0 if d.downstream_need > 0 else 1
         effective_stock = d.owned + d.in_progress
         slot_rank = node.slot if node.slot is not None else 999_999
+        # 同深度内秒产优先于长耗时项，避免长耗时项先占满空槽饿死当页秒产（ADR-0016 当页秒产 10s 循环）
+        instant_rank = 0 if item_name in instant_set else 1
         return (
             d.depth,
+            instant_rank,
             fw_rank,
             bottleneck_rank,
             -d.downstream_need,

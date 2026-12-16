@@ -51,6 +51,10 @@ from backend.engine.core import (
     resolve_clear_degradation_target,
     resolve_effective_task_registry,
 )
+from backend.engine.factory_progress_bridge import (
+    build_factory_progress_consumer,
+)
+from backend.engine.factory_progress_ledger import FactoryProgressStore
 from backend.engine.mock_engine import format_shanghai_day, is_within_hosting_window
 from backend.engine.modules.island.basic import (
     REAL_STATUS_LABELS,
@@ -152,6 +156,7 @@ class _RealAccountSession:
     scheduler: TaskScheduler | None = None
     ledger: SharedResourceLedger | None = None
     fact_store: FactStore | None = None
+    factory_progress_store: FactoryProgressStore | None = None
     last_overlay_signature: tuple[Any, ...] | None = None
 
     def set_wake_window(
@@ -198,6 +203,7 @@ class RealExecutionEngine:
         enable_background_loop: bool | None = None,
         scheduler_config: RealSchedulerConfig | None = None,
         runtime_artifacts_dir: Path | str | None = None,
+        factory_progress_state_dir: Path | str | None = None,
         rng: random.Random | None = None,
         native_stock_cap: int = DEFAULT_NATIVE_STOCK_CAP,
         default_guild_daily_limit: int = DEFAULT_GUILD_ORDER_DAILY_LIMIT,
@@ -208,6 +214,12 @@ class RealExecutionEngine:
         self._engine_type = str(engine_type or "wechat_vision")
         self._explicit_clock = clock
         self._platform_ports: PlatformPorts | None = platform_ports
+        self._platform_ports_injected = platform_ports is not None
+        self._factory_progress_state_dir = (
+            Path(factory_progress_state_dir).expanduser()
+            if factory_progress_state_dir is not None
+            else None
+        )
         self._platform_ports_factory: Callable[[], PlatformPorts] = (
             default_platform_ports_factory
             if platform_ports_factory is None
@@ -686,6 +698,35 @@ class RealExecutionEngine:
             ctx.ledger = session.ledger
             if session.safety is not None:
                 session.ledger.bind_degradation(session.safety.degradation)
+
+    def _build_factory_progress_store(self) -> FactoryProgressStore | None:
+        """按持久化隔离边界创建工厂进度账本磁盘存储。
+
+        仅真机托管运行（未注入离线/测试端口）且存在 `db_path` 时默认落盘
+        `db_path.parent / "runtime_cache"`；显式传入目录时始终使用该目录；
+        离线测试/未传目录时仅内存（返回 None），绝不向仓库或用户目录写垃圾文件。
+        """
+        if self._factory_progress_state_dir is not None:
+            return FactoryProgressStore(self._factory_progress_state_dir)
+        if not self._platform_ports_injected:
+            db_path = getattr(self._sink.store, "db_path", None)
+            if db_path:
+                return FactoryProgressStore(
+                    Path(db_path).expanduser().resolve().parent / "runtime_cache"
+                )
+        return None
+
+    def _bind_factory_progress_ledger(
+        self, session: _RealAccountSession, ctx: CycleContext
+    ) -> None:
+        """为会话挂载工厂进度账本并绑定同引擎消耗同步回调（ADR-0016）。"""
+        if session.factory_progress_store is None:
+            session.factory_progress_store = self._build_factory_progress_store()
+        ctx.factory_progress_store = session.factory_progress_store
+        if session.ledger is not None:
+            session.ledger.bind_factory_progress_consumer(
+                build_factory_progress_consumer(ctx)
+            )
 
     def _refresh_context_for_snapshot(
         self, session: _RealAccountSession, *, now_ms: int
@@ -1521,6 +1562,7 @@ class RealExecutionEngine:
                 fact_store=session.fact_store,
             )
             self._apply_execution_config_to_ctx(session, session.modular_ctx)
+            self._bind_factory_progress_ledger(session, session.modular_ctx)
             await session.scheduler.hydrate(
                 session.modular_ctx,
                 paused_targets=runtime_state.get("pausedTasks", ()),
@@ -2184,6 +2226,7 @@ class RealExecutionEngine:
             )
             ctx.fact_store = session.fact_store
             self._apply_execution_config_to_ctx(session, ctx)
+            self._bind_factory_progress_ledger(session, ctx)
             await session.scheduler.hydrate(
                 ctx,
                 paused_targets=ctx.runtime_state.get("pausedTasks", ()),
