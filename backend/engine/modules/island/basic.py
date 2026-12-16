@@ -13,18 +13,30 @@ from datetime import datetime, timedelta
 import re
 from typing import Any
 
-from backend.engine.core.context import CycleContext
+from backend.engine.core.context import CycleContext, TaskExecutionContext
 from backend.engine.core.contracts import (
+    ActionEvidence,
+    AutonomousTaskUnit,
+    BaseAutonomousTask,
     BaseGameplayModule,
     CardContribution,
+    DailyExhaustionEvidence,
+    EligibilityView,
+    EntryVerificationResult,
+    FactProvision,
+    FactRequirement,
+    FactScope,
     FinishScope,
     ModuleDescriptor,
     TaskDescriptor,
     TaskEligibility,
     TaskEventContribution,
+    TaskExecutionDraft,
     TaskExecutionOutcome,
     TaskRole,
+    WithdrawReason,
 )
+from backend.engine.core.fact_store import FACT_HUD_TOP_BAR
 from backend.engine.mock_engine import (
     SHANGHAI_TZ,
     _parse_hhmm_to_minutes,
@@ -40,6 +52,7 @@ from backend.engine.modules.island._supply_helpers import (
     ocr_roi,
     parse_duration_seconds,
     raise_if_interrupted,
+    require_ports,
     safe_click,
     sync_working_stock_to_context,
 )
@@ -55,6 +68,9 @@ from backend.engine.pipeline_types import (
 )
 from backend.engine.recipe_dag import predict_instant_craft_items
 from backend.vision.ports import CapturedFrame, OcrLine
+
+# 跨批次共享自然日级固定减时校准前置事实键（ADR-0014，供 #112 island.factory:produce 软依赖）
+FACT_BASIC_FIXED_REDUCTION: str = "island.basic:fixed_reduction"
 
 # 基准 894×1674 坐标系 ROI 与安全点击点（零触碰 top_diamond_bar 等 9 类付费硬黑名单）
 TOP_BAR_ROI: tuple[int, int, int, int] = (0, 88, 894, 235)
@@ -303,109 +319,280 @@ def observe_clean_hud_baseline(
     return ctx.top_bar, dict(ctx.material_statuses)
 
 
-class IslandBasicModule(BaseGameplayModule):
-    """基地顶栏观测与每日一次全局固定减时校准模块（`island.basic` -> 「登录与连接」卡片）。"""
+_REDUCTION_SEMANTIC_KEYWORDS: tuple[str, ...] = (
+    "减少",
+    "缩减",
+    "减时",
+    "缩短",
+    "速度",
+    "加速",
+    "效率",
+    "委任",
+    "指挥中心",
+    "藏品",
+    "生产",
+    "加成",
+    "无加成",
+)
 
-    descriptor = ModuleDescriptor(
-        module_id="island.basic",
-        target_card="登录与连接",
-        domain="island",
-        priority=10,
+
+def _has_reduction_panel_semantics(lines: list[OcrLine]) -> bool:
+    for line in lines:
+        txt = line.text.strip()
+        if not txt:
+            continue
+        if any(kw in txt for kw in _REDUCTION_SEMANTIC_KEYWORDS):
+            return True
+    return False
+
+
+def _click_with_tuning(
+    ctx: TaskExecutionContext | CycleContext,
+    x: float,
+    y: float,
+    *,
+    label: str,
+    safe_radius_px: float | None = None,
+    settle_s: float | None = None,
+) -> None:
+    resolved_settle = (
+        float(ctx.tuning.post_click_settle_s)
+        if settle_s is None
+        else float(settle_s)
+    )
+    safe_click(
+        ctx,  # type: ignore[arg-type]
+        x,
+        y,
+        label=label,
+        safe_radius_px=safe_radius_px,
+        settle_s=resolved_settle,
     )
 
-    tasks: tuple[TaskDescriptor, ...] = (
-        TaskDescriptor(
-            task_id="island.basic:calibration",
-            display_name="每日固定减时校准",
-            role=TaskRole.BOOTSTRAP,
-            default_order=10,
-            finish_scope=FinishScope.DAILY,
-            requires_fresh_ledger=False,
+
+def _resolve_top_bar_from_ctx(ctx: TaskExecutionContext | CycleContext) -> TopBarObservation:
+    fact_store = getattr(ctx, "fact_store", None)
+    if fact_store is not None and hasattr(fact_store, "get_value"):
+        tb_fact = fact_store.get_value(FACT_HUD_TOP_BAR)
+        if isinstance(tb_fact, TopBarObservation):
+            return tb_fact
+    legacy = ctx.as_legacy_cycle_context() if hasattr(ctx, "as_legacy_cycle_context") else ctx
+    if legacy is not None and getattr(legacy, "top_bar", None) is not None:
+        return legacy.top_bar
+    return TopBarObservation()
+
+
+def _sync_calibration_outputs(
+    ctx: TaskExecutionContext,
+    *,
+    calibration: FixedReductionCalibration,
+    top_bar: TopBarObservation,
+    day_key: str,
+    observed_at_ms: int,
+    daily_ledger: dict[str, Any] | None = None,
+) -> None:
+    if daily_ledger is not None:
+        ctx.daily_ledger = dict(daily_ledger)
+    ctx.day_key = day_key
+    if ctx.fact_store is not None and hasattr(ctx.fact_store, "set_fact"):
+        ctx.fact_store.set_fact(
+            FACT_BASIC_FIXED_REDUCTION,
+            calibration,
+            scope=FactScope.DAILY,
+            producer_task_id="island.basic:calibration",
+            observed_at_ms=observed_at_ms,
+            day_key=day_key,
+            epoch=ctx.epoch,
+            meta={
+                "totalFixedReductionSecs": calibration.total_fixed_reduction_secs,
+                "fromCache": calibration.from_cache,
+            },
+        )
+    if ctx.ledger is not None and hasattr(ctx.ledger, "set_inventory_snapshot"):
+        ctx.ledger.set_inventory_snapshot(
+            effective_instant_items=calibration.effective_instant_items
+        )
+    stage0_out = Stage0Result(
+        hud_gate_passed=True,
+        window_raised=True,
+        top_bar=top_bar,
+        calibration=calibration,
+    )
+    ctx.set_output("island.basic", stage0_out)
+    ctx.set_output("island.basic:calibration", calibration)
+
+    legacy = ctx.as_legacy_cycle_context()
+    if legacy is not None:
+        legacy.day_key = day_key
+        if daily_ledger is not None:
+            legacy.daily_ledger = dict(daily_ledger)
+        legacy.calibration = calibration
+        legacy.predicted_instant_items = set(calibration.predicted_instant_items)
+        legacy.observed_instant_items.update(calibration.observed_instant_items)
+        if top_bar and legacy.top_bar is None:
+            legacy.top_bar = top_bar
+        legacy.set_module_output("island.basic", stage0_out)
+
+
+class IslandBasicCalibrationTask(BaseAutonomousTask):
+    """每日固定减时校准一等自治任务单元（`island.basic:calibration`，ADR-0014）。"""
+
+    descriptor = TaskDescriptor(
+        task_id="island.basic:calibration",
+        display_name="每日固定减时校准",
+        role=TaskRole.BOOTSTRAP,
+        default_order=10,
+        finish_scope=FinishScope.DAILY,
+        requires_fresh_ledger=False,
+        preemptible=False,
+        watched_config_paths=(("basic", "hostingTime"),),
+        requires_facts=(
+            FactRequirement(
+                fact_key=FACT_HUD_TOP_BAR,
+                hard=False,
+                description="主界面顶栏零点击观测（软依赖，复用 entry_gate 干净帧自动补齐）",
+            ),
         ),
+        provides_facts=(
+            FactProvision(
+                fact_key=FACT_BASIC_FIXED_REDUCTION,
+                scope=FactScope.DAILY,
+                description="当日指挥中心委任与藏品固定减时校准档案",
+            ),
+        ),
+        leaves_clean_hud=True,
     )
 
-    def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
-        if task_id != "island.basic:calibration":
-            return TaskEligibility.disabled(f"未知任务: {task_id}")
-        day_key = format_shanghai_day(live_now_ms(ctx))
-        ledger_day = str(ctx.daily_ledger.get("dayKey") or ctx.day_key or "")
-        if ledger_day == day_key and bool(ctx.daily_ledger.get("fixedReductionCalibrated")):
+    def __init__(self) -> None:
+        self._pending_cmd_lines: list[OcrLine] = []
+        self._pending_cmd_frame_id: str = ""
+        self._pending_ledger: dict[str, Any] = {}
+
+    def evaluate_eligibility(self, view: EligibilityView) -> TaskEligibility:
+        day_key = view.day_key or format_shanghai_day(view.now_ms)
+        ledger_day = str(view.daily_ledger.get("dayKey") or "")
+        if (not ledger_day or ledger_day == day_key) and bool(
+            view.daily_ledger.get("fixedReductionCalibrated")
+        ):
             return TaskEligibility.finished_daily("当日已完成固定减时校准")
+        fact = view.get_fact(FACT_BASIC_FIXED_REDUCTION)
+        if fact is not None and (not fact.day_key or fact.day_key == day_key):
+            cal_val = fact.value
+            if isinstance(cal_val, FixedReductionCalibration) and cal_val.calibrated:
+                return TaskEligibility.finished_daily("当日已完成固定减时校准")
         return TaskEligibility.runnable()
 
-    async def execute_task(
-        self, task_id: str, ctx: CycleContext
-    ) -> TaskExecutionOutcome:
-        if task_id != "island.basic:calibration":
-            return TaskExecutionOutcome.completed(
-                finish_scope=FinishScope.DAILY, made_progress=False
-            )
-
-        observe_clean_hud_baseline(ctx, force=True)
-        task_ev = await self._run_daily_calibration(ctx, observe_top_bar=False)
-        if ctx.ledger is not None:
-            ctx.ledger.set_inventory_snapshot(
-                effective_instant_items=ctx.effective_instant_items
-            )
-
-        from_cache = bool(ctx.calibration is not None and ctx.calibration.from_cache)
-        if from_cache or task_ev is None:
-            return TaskExecutionOutcome.completed(
-                finish_scope=FinishScope.DAILY,
-                made_progress=False,
-            )
-
-        return TaskExecutionOutcome.completed(
-            finish_scope=FinishScope.DAILY,
-            made_progress=True,
-            event=task_ev,
-        )
-
-    async def recover_to_clean_hud(self, task_id: str, ctx: CycleContext) -> None:
-        _ = task_id
-        if ctx.safety is not None:
-            await ctx.safety.resolve_connectivity_and_hud(
-                desired_config=ctx.desired_config,
-                stage="task_recover_island_basic_calibration",
-            )
-
-    async def _run_daily_calibration(
+    async def enter(
         self,
-        ctx: CycleContext,
+        ctx: TaskExecutionContext,
         *,
-        observe_top_bar: bool = True,
-    ) -> TaskEventContribution | None:
+        session: Any = None,
+    ) -> EntryVerificationResult:
+        _ = session
         raise_if_interrupted(ctx)
-
-        if observe_top_bar:
-            # 复用门禁刚验证通过的干净 HUD 帧读取顶栏基础属性（零额外截帧、零点击顶栏）
-            hud_frame = (
-                ctx.safety.last_clean_hud_frame
-                if (ctx.safety is not None and ctx.safety.last_clean_hud_frame is not None)
-                else capture_frame(ctx)
-            )
-            top_lines = ocr_roi(ctx, hud_frame, TOP_BAR_ROI, roi_name="top_bar")
-            top_bar = parse_top_bar_lines(top_lines)
-            ctx.top_bar = top_bar
-        else:
-            top_bar = ctx.top_bar or TopBarObservation()
+        self._pending_cmd_lines = []
+        self._pending_cmd_frame_id = ""
+        self._pending_ledger = {}
 
         now_ms = live_now_ms(ctx)
         day_key = format_shanghai_day(now_ms)
         ctx.day_key = day_key
 
-        ledger = await ctx.sink.get_daily_ledger(
-            ctx.account_id, day_key=day_key, now_ms=now_ms
+        if ctx.sink is not None:
+            ledger = await ctx.sink.get_daily_ledger(
+                ctx.account_id, day_key=day_key, now_ms=now_ms
+            )
+            ctx.daily_ledger = dict(ledger)
+        else:
+            ledger = dict(ctx.daily_ledger or {})
+
+        ledger_day = str(ledger.get("dayKey") or "")
+        if (not ledger_day or ledger_day == day_key) and bool(
+            ledger.get("fixedReductionCalibrated")
+        ):
+            self._pending_ledger = dict(ledger)
+            return EntryVerificationResult.ok(
+                target_name="daily_ledger_cache",
+                matched_anchors=("daily_ledger",),
+                ocr_summary="fixedReductionCalibrated=True",
+                meta={"fromCache": True, "dayKey": day_key},
+            )
+
+        ports = require_ports(ctx)
+        _click_with_tuning(
+            ctx,
+            COMMAND_CENTER_ENTRY_PT[0],
+            COMMAND_CENTER_ENTRY_PT[1],
+            label="stage0:open_command_center",
         )
-        ctx.daily_ledger = dict(ledger)
+        _click_with_tuning(
+            ctx,
+            COMMAND_CENTER_APPOINT_TAB_PT[0],
+            COMMAND_CENTER_APPOINT_TAB_PT[1],
+            label="stage0:open_command_center_appoint",
+        )
+        cmd_frame = capture_frame(ctx)
+        if ports.vision.check_clean_hud(cmd_frame.frame_bgr).is_clean_hud:
+            return EntryVerificationResult.failed(
+                "点击指挥中心后仍停留在干净主界面，未命中委任面板",
+                target_name="command_center_appoint",
+                frame_id=cmd_frame.frame_id,
+            )
+
+        cmd_lines = ocr_roi(
+            ctx,
+            cmd_frame,
+            COMMAND_CENTER_APPOINT_ROI,
+            roi_name="command_center_appoint",
+        )
+        non_empty = [line.text.strip() for line in cmd_lines if line.text.strip()]
+        if not non_empty:
+            return EntryVerificationResult.failed(
+                "指挥中心委任面板 OCR 空读，拒绝写入当日台账",
+                target_name="command_center_appoint",
+                frame_id=cmd_frame.frame_id,
+            )
+        if not _has_reduction_panel_semantics(cmd_lines):
+            return EntryVerificationResult.failed(
+                f"指挥中心委任面板文案无法分类（{' / '.join(non_empty[:3])}），拒绝进入校准",
+                target_name="command_center_appoint",
+                ocr_summary=" | ".join(non_empty[:4]),
+                frame_id=cmd_frame.frame_id,
+            )
+
+        self._pending_cmd_lines = list(cmd_lines)
+        self._pending_cmd_frame_id = cmd_frame.frame_id
+        self._pending_ledger = dict(ledger)
+        return EntryVerificationResult.ok(
+            target_name="command_center_appoint",
+            matched_anchors=("non_clean_hud", "command_center_appoint_ocr"),
+            ocr_summary=" | ".join(non_empty[:4]),
+            frame_id=cmd_frame.frame_id,
+            meta={"fromCache": False, "dayKey": day_key},
+        )
+
+    async def execute(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        entry: EntryVerificationResult,
+        session: Any = None,
+    ) -> TaskExecutionDraft:
+        _ = session
+        raise_if_interrupted(ctx)
+        ports = require_ports(ctx)
+
+        now_ms = live_now_ms(ctx)
+        day_key = str(entry.meta.get("dayKey") or format_shanghai_day(now_ms))
+        top_bar = _resolve_top_bar_from_ctx(ctx)
+        ledger = dict(self._pending_ledger or ctx.daily_ledger or {})
         observed_items = frozenset(
             str(x).strip()
             for x in (ledger.get("observedInstantItems") or ())
             if str(x).strip()
         )
-        ctx.observed_instant_items.update(observed_items)
 
-        if ledger.get("fixedReductionCalibrated"):
+        if entry.meta.get("fromCache"):
             cached_secs = int(ledger.get("fixedReductionSecs") or 0)
             profile = dict(ledger.get("reductionProfile") or {})
             cmd_secs = int(profile.get("commandCenterSecs", 0) or 0)
@@ -430,69 +617,106 @@ class IslandBasicModule(BaseGameplayModule):
                 observed_instant_items=observed_items,
                 profile=profile,
             )
-            ctx.calibration = calibration
-            ctx.predicted_instant_items = set(predicted)
-            ctx.set_module_output(
-                "island.basic",
-                Stage0Result(
-                    hud_gate_passed=True,
-                    window_raised=True,
-                    top_bar=top_bar,
-                    calibration=calibration,
+            _sync_calibration_outputs(
+                ctx,
+                calibration=calibration,
+                top_bar=top_bar,
+                day_key=day_key,
+                observed_at_ms=now_ms,
+                daily_ledger=ledger,
+            )
+            return TaskExecutionDraft.completed(
+                finish_scope=FinishScope.DAILY,
+                claimed_made_progress=False,
+                verified_noop=True,
+                verified_noop_reason="当日固定减时校准已命中持久化台账缓存",
+                daily_exhaustion=DailyExhaustionEvidence(
+                    kind="fixed_reduction_cached",
+                    observed_text=f"cached_fixed_reduction={cached_secs}s",
+                    verified_on_target=True,
+                    source="daily_ledger",
                 ),
             )
-            return None
 
-        # 当日首次：只读访问 指挥中心 -> 委任 与 藏品 -> [i] 采样全局固定减时下界并落盘
-        safe_click(
+        # 1. 解析进场已验真的指挥中心委任 OCR 并关闭指挥中心
+        cmd_secs, cmd_speed = parse_reduction_bonus_lines(self._pending_cmd_lines)
+        _click_with_tuning(
             ctx,
-            COMMAND_CENTER_ENTRY_PT[0],
-            COMMAND_CENTER_ENTRY_PT[1],
-            label="stage0:open_command_center",
+            RED_BACK_PT[0],
+            RED_BACK_PT[1],
+            label="stage0:close_command_center",
         )
-        safe_click(
-            ctx,
-            COMMAND_CENTER_APPOINT_TAB_PT[0],
-            COMMAND_CENTER_APPOINT_TAB_PT[1],
-            label="stage0:open_command_center_appoint",
-        )
-        cmd_frame = capture_frame(ctx)
-        cmd_lines = ocr_roi(
-            ctx,
-            cmd_frame,
-            COMMAND_CENTER_APPOINT_ROI,
-            roi_name="command_center_appoint",
-        )
-        cmd_secs, cmd_speed = parse_reduction_bonus_lines(cmd_lines)
-        safe_click(ctx, RED_BACK_PT[0], RED_BACK_PT[1], label="stage0:close_command_center")
 
-        safe_click(
+        # 2. 进入藏品 -> [i] 并执行正交界面验真与 OCR 采样
+        _click_with_tuning(
             ctx,
             COLLECTION_BOTTOM_TAB_PT[0],
             COLLECTION_BOTTOM_TAB_PT[1],
             label="stage0:open_collection_tab",
         )
-        safe_click(
+        _click_with_tuning(
             ctx,
             COLLECTION_INFO_BTN_PT[0],
             COLLECTION_INFO_BTN_PT[1],
             label="stage0:open_collection_info",
         )
         coll_frame = capture_frame(ctx)
+        if ports.vision.check_clean_hud(coll_frame.frame_bgr).is_clean_hud:
+            return TaskExecutionDraft.completed(
+                finish_scope=FinishScope.DAILY,
+                claimed_made_progress=False,
+                daily_exhaustion=DailyExhaustionEvidence(
+                    kind="collection_panel_not_opened",
+                    verified_on_target=False,
+                    ocr_empty=True,
+                    frame_id=coll_frame.frame_id,
+                ),
+            )
+
         coll_lines = ocr_roi(
             ctx,
             coll_frame,
             COLLECTION_BONUS_INFO_ROI,
             roi_name="collection_bonus_info",
         )
+        coll_non_empty = [line.text.strip() for line in coll_lines if line.text.strip()]
+        if not coll_non_empty:
+            return TaskExecutionDraft.completed(
+                finish_scope=FinishScope.DAILY,
+                claimed_made_progress=False,
+                daily_exhaustion=DailyExhaustionEvidence(
+                    kind="collection_bonus_ocr_empty",
+                    verified_on_target=True,
+                    ocr_empty=True,
+                    frame_id=coll_frame.frame_id,
+                ),
+            )
+        if not _has_reduction_panel_semantics(coll_lines):
+            return TaskExecutionDraft.completed(
+                finish_scope=FinishScope.DAILY,
+                claimed_made_progress=False,
+                daily_exhaustion=DailyExhaustionEvidence(
+                    kind="collection_bonus_unclassified",
+                    observed_text=" | ".join(coll_non_empty[:4]),
+                    verified_on_target=True,
+                    unclassified_text=True,
+                    frame_id=coll_frame.frame_id,
+                ),
+            )
+
         coll_secs, coll_speed = parse_reduction_bonus_lines(coll_lines)
-        safe_click(
+        _click_with_tuning(
             ctx,
             SAFE_MODAL_DISMISS_PT[0],
             SAFE_MODAL_DISMISS_PT[1],
             label="stage0:dismiss_collection_info",
         )
-        safe_click(ctx, RED_BACK_PT[0], RED_BACK_PT[1], label="stage0:close_collection_tab")
+        _click_with_tuning(
+            ctx,
+            RED_BACK_PT[0],
+            RED_BACK_PT[1],
+            label="stage0:close_collection_tab",
+        )
 
         total_fixed_secs = cmd_secs + coll_secs
         total_speed = round(cmd_speed + coll_speed, 4)
@@ -502,15 +726,6 @@ class IslandBasicModule(BaseGameplayModule):
             "totalFixedReductionSecs": total_fixed_secs,
             "speedBonusRatio": total_speed,
         }
-        saved_ledger = await ctx.sink.save_fixed_reduction_calibration(
-            ctx.account_id,
-            fixed_reduction_secs=total_fixed_secs,
-            reduction_profile=profile,
-            day_key=day_key,
-            now_ms=live_now_ms(ctx),
-        )
-        ctx.daily_ledger = dict(saved_ledger)
-
         predicted = predict_instant_craft_items(
             fixed_reduction_seconds=total_fixed_secs,
             speed_bonus_ratio=0.0,
@@ -530,18 +745,38 @@ class IslandBasicModule(BaseGameplayModule):
             observed_instant_items=observed_items,
             profile=profile,
         )
-        ctx.calibration = calibration
-        ctx.predicted_instant_items = set(predicted)
-        ctx.set_module_output(
-            "island.basic",
-            Stage0Result(
-                hud_gate_passed=True,
-                window_raised=True,
-                top_bar=top_bar,
+
+        async def _commit_daily() -> None:
+            commit_ts = live_now_ms(ctx)
+            if ctx.sink is not None:
+                saved_ledger = await ctx.sink.save_fixed_reduction_calibration(
+                    ctx.account_id,
+                    fixed_reduction_secs=total_fixed_secs,
+                    reduction_profile=profile,
+                    day_key=day_key,
+                    now_ms=commit_ts,
+                )
+                saved_map = dict(saved_ledger)
+            else:
+                saved_map = dict(ctx.daily_ledger or {})
+                saved_map.update(
+                    {
+                        "dayKey": day_key,
+                        "fixedReductionCalibrated": True,
+                        "fixedReductionSecs": total_fixed_secs,
+                        "reductionProfile": dict(profile),
+                    }
+                )
+            _sync_calibration_outputs(
+                ctx,
                 calibration=calibration,
-            ),
-        )
-        return TaskEventContribution(
+                top_bar=top_bar,
+                day_key=day_key,
+                observed_at_ms=commit_ts,
+                daily_ledger=saved_map,
+            )
+
+        ev = TaskEventContribution(
             module="登录与连接",
             status="info",
             title=f"完成当日固定减时校准（-{calibration.total_fixed_reduction_secs}s）",
@@ -555,6 +790,125 @@ class IslandBasicModule(BaseGameplayModule):
                 "predictedInstantCount": len(calibration.effective_instant_items),
             },
         )
+        return TaskExecutionDraft.completed(
+            finish_scope=FinishScope.DAILY,
+            claimed_made_progress=True,
+            action_evidences=(
+                ActionEvidence(
+                    kind="fixed_reduction_calibrated",
+                    summary=f"commandCenter={cmd_secs}s, collection={coll_secs}s",
+                    before=False,
+                    after={
+                        "calibrated": True,
+                        "commandCenterSecs": cmd_secs,
+                        "collectionSecs": coll_secs,
+                        "totalFixedReductionSecs": total_fixed_secs,
+                    },
+                    delta=total_fixed_secs if total_fixed_secs > 0 else 1,
+                    verified=True,
+                    frame_id=coll_frame.frame_id,
+                ),
+            ),
+            daily_exhaustion=DailyExhaustionEvidence(
+                kind="fixed_reduction_calibrated",
+                observed_text=f"cmd={cmd_secs}s,coll={coll_secs}s,speed={total_speed}",
+                verified_on_target=True,
+                source="ui",
+                frame_id=coll_frame.frame_id,
+            ),
+            event=ev,
+            daily_commit_fn=_commit_daily,
+        )
+
+    async def withdraw(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        reason: WithdrawReason,
+        session: Any = None,
+    ) -> None:
+        _ = (reason, session)
+        ports = require_ports(ctx)
+        for step in range(3):
+            raise_if_interrupted(ctx)
+            frame = capture_frame(ctx)
+            if ports.vision.check_clean_hud(frame.frame_bgr).is_clean_hud:
+                return
+            try:
+                back_match = ports.vision.match_ui_anchor(frame.frame_bgr, "red_back_btn")
+                has_red_back = bool(back_match.matched)
+            except KeyError:
+                has_red_back = False
+            if has_red_back:
+                _click_with_tuning(
+                    ctx,
+                    RED_BACK_PT[0],
+                    RED_BACK_PT[1],
+                    label=f"stage0:withdraw_red_back_{step}",
+                )
+            else:
+                _click_with_tuning(
+                    ctx,
+                    SAFE_MODAL_DISMISS_PT[0],
+                    SAFE_MODAL_DISMISS_PT[1],
+                    label=f"stage0:withdraw_dismiss_modal_{step}",
+                )
+
+
+class IslandBasicModule(BaseGameplayModule):
+    """基地顶栏观测与每日一次全局固定减时校准模块（`island.basic` -> 「登录与连接」卡片，薄宿主）。"""
+
+    descriptor = ModuleDescriptor(
+        module_id="island.basic",
+        target_card="登录与连接",
+        domain="island",
+        priority=10,
+    )
+
+    def __init__(self) -> None:
+        self._calibration_unit = IslandBasicCalibrationTask()
+        self.units = (self._calibration_unit,)
+        self.tasks = (self._calibration_unit.descriptor,)
+
+    def task_units(self) -> tuple[AutonomousTaskUnit, ...]:
+        return (self._calibration_unit,)
+
+    def task_descriptors(self) -> tuple[TaskDescriptor, ...]:
+        return (self._calibration_unit.descriptor,)
+
+    def evaluate_task_eligibility(self, task_id: str, ctx: CycleContext) -> TaskEligibility:
+        if task_id != "island.basic:calibration":
+            return TaskEligibility.disabled(f"未知任务: {task_id}")
+        return self._calibration_unit.evaluate_eligibility(EligibilityView.from_context(ctx))
+
+    async def execute_task(
+        self, task_id: str, ctx: CycleContext
+    ) -> TaskExecutionOutcome:
+        if task_id != "island.basic:calibration":
+            return TaskExecutionOutcome.completed(
+                finish_scope=FinishScope.DAILY, made_progress=False
+            )
+        from backend.engine.core.executor import TaskPipelineExecutor
+
+        report = await TaskPipelineExecutor().run_task_unit(
+            self._calibration_unit,
+            ctx,
+            skip_preflight=True,
+            module_card=self.descriptor.target_card,
+        )
+        return report.outcome
+
+    async def recover_to_clean_hud(self, task_id: str, ctx: CycleContext) -> None:
+        _ = task_id
+        task_ctx = ctx.to_task_context(module_id=self.descriptor.module_id)
+        await self._calibration_unit.withdraw(
+            task_ctx, reason=WithdrawReason.RECOVERABLE_ERROR
+        )
+        if ctx.safety is not None:
+            await ctx.safety.resolve_connectivity_and_hud(
+                desired_config=ctx.desired_config,
+                stage="task_recover_island_basic_calibration",
+            )
 
     def build_card(self, ctx: CycleContext) -> CardContribution:
         now_ms = ctx.now_ms()
@@ -587,6 +941,10 @@ class IslandBasicModule(BaseGameplayModule):
             wake_desc = "活跃执勤中"
 
         cal = ctx.calibration
+        if cal is None and getattr(ctx, "fact_store", None) is not None:
+            fact_cal = ctx.fact_store.get_value(FACT_BASIC_FIXED_REDUCTION)
+            if isinstance(fact_cal, FixedReductionCalibration):
+                cal = fact_cal
         cal_chip = f"-{cal.total_fixed_reduction_secs}s" if (cal and cal.calibrated) else "待校准"
         cal_detail = (
             f"指挥中心 {cal.command_center_secs}s + 藏品 {cal.collection_secs}s = "
@@ -606,6 +964,10 @@ class IslandBasicModule(BaseGameplayModule):
         degraded_text = "、".join(degraded_names) if degraded_names else "无"
 
         tb = ctx.top_bar
+        if tb is None and getattr(ctx, "fact_store", None) is not None:
+            fact_tb = ctx.fact_store.get_value(FACT_HUD_TOP_BAR)
+            if isinstance(fact_tb, TopBarObservation):
+                tb = fact_tb
         kv_list: list[dict[str, Any]] = [
             {"label": "绑定窗口", "value": ctx.window_title or "本机真实视觉引擎"},
             {"label": "当前会话 Epoch", "value": ctx.epoch},
@@ -680,6 +1042,8 @@ __all__ = [
     "COMMAND_CENTER_APPOINT_TAB_PT",
     "COMMAND_CENTER_ENTRY_PT",
     "COOLDOWN_TIER_LABELS",
+    "FACT_BASIC_FIXED_REDUCTION",
+    "IslandBasicCalibrationTask",
     "IslandBasicModule",
     "REAL_STATUS_LABELS",
     "TOP_BAR_ROI",

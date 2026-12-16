@@ -103,16 +103,22 @@ async def test_stage0_calibrates_fixed_reduction_once_per_shanghai_day_and_recal
 
     bundle = build_offline_platform_ports(
         frames=[
-            # Round 1 (Day 1): HUD gate + top bar -> Command Center Appoint -> Collection [i]
+            # Round 1 (Day 1): guard HUD -> entry_gate HUD -> Command Center -> Collection [i] -> withdraw/exit_gate HUD
+            ("d1_hud_guard", clean_day1),
             ("d1_hud", clean_day1),
             ("d1_cmd", cmd_appoint),
             ("d1_coll", coll_info),
-            # Round 2 (same Day 1): HUD gate only (cached!)
+            ("d1_hud_after", clean_day1_after_coll),
+            ("d1_hud_exit", clean_day1_after_coll),
+            # Round 2 (same Day 1): guard HUD only (cached!)
             ("d1_r2_hud", clean_day1_round2),
             # Round 3 (Day 2 after 00:00 Asia/Shanghai): recalibrate
+            ("d2_hud_guard", clean_day2),
             ("d2_hud", clean_day2),
             ("d2_cmd", cmd_appoint_day2),
             ("d2_coll", coll_info_day2),
+            ("d2_hud_after", clean_day2_after_coll),
+            ("d2_hud_exit", clean_day2_after_coll),
         ],
         template_store=tpl_store,
         jitter_scale=0.0,
