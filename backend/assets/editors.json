@@ -645,8 +645,8 @@
         {
           "id": "island.farm:replant",
           "label": "农田补种",
-          "defaultTier": "P2",
-          "defaultOrder": 10,
+          "defaultTier": "P3",
+          "defaultOrder": 100,
           "description": "按需求/自定义/自动模式补种空地，承接高优订单缺口时经优先级继承抬升至 P1"
         },
         {
@@ -746,7 +746,6 @@
           "island.resident:deliver"
         ],
         "P2": [
-          "island.farm:replant",
           "island.factory:produce"
         ],
         "P3": [
@@ -758,7 +757,8 @@
           "island.floater:scan",
           "island.gather.salvage:collect",
           "island.gather.fishing:collect",
-          "island.gather.diving:collect"
+          "island.gather.diving:collect",
+          "island.farm:replant"
         ]
       },
       "relatedPaths": [

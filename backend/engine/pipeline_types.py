@@ -219,6 +219,7 @@ class Stage2Result:
     farm_crop_gaps: dict[str, CropNetGap]
     gatherable_net_gaps: dict[str, int]
     restricted_raw_needs: dict[str, int]
+    idle_farm_crop_gaps: dict[str, CropNetGap] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

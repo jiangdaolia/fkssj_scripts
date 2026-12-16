@@ -147,7 +147,7 @@ async def test_core_economy_5_modules_register_8_task_descriptors_and_evaluate_e
     replant_t = reg.get_task("island.farm:replant")
     assert replant_t is not None
     assert replant_t.role is TaskRole.PRODUCER
-    assert replant_t.default_tier is PriorityTier.P2
+    assert replant_t.default_tier is PriorityTier.P3
     assert replant_t.finish_scope is FinishScope.CYCLE
     assert replant_t.supplies_categories == ("crop",)
     assert any(r.fact_key == "island.farm:plots" for r in replant_t.requires_facts)
