@@ -485,6 +485,20 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin):
         res = np.nan_to_num(res, nan=0.0, posinf=0.0, neginf=0.0)
         _, max_val, _, max_loc = cv2.minMaxLoc(res)
         score = float(max_val)
+        if score < eff_threshold and anchor_name in self.template_store.clean_hud_anchor_names:
+            # 干净 HUD 快捷入口（装备厂/任务剪贴板/联盟/世界）右上角常动态出现绿对勾/红感叹号角标，
+            # 未达阈值时遮罩右上角角标区（高 42% × 宽 42%）复核，兼顾角标抗干扰与弹窗低分拒放行。
+            badge_mask = np.full((th, tw), 255, dtype=np.uint8)
+            badge_mask[0 : int(th * 0.42), int(tw * 0.58) :] = 0
+            masked_res = cv2.matchTemplate(
+                roi_img, anchor.image_bgr, cv2.TM_CCOEFF_NORMED, mask=badge_mask
+            )
+            masked_res = np.nan_to_num(masked_res, nan=0.0, posinf=0.0, neginf=0.0)
+            masked_res = np.clip(masked_res, -1.0, 1.0)
+            _, masked_val, _, masked_loc = cv2.minMaxLoc(masked_res)
+            if float(masked_val) > score:
+                score = float(masked_val)
+                max_loc = masked_loc
         bx1 = roi.x1 + int(max_loc[0])
         by1 = roi.y1 + int(max_loc[1])
         bx2 = bx1 + tw

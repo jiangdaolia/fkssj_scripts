@@ -248,3 +248,39 @@ def test_floater_detector_zero_false_positives_on_waves_and_deduplicates_with_co
     clock.t += 3.5
     after_ttl = pipeline.detect_floaters(drifted_frame, anchor="open_sea")
     assert len(after_ttl) == 2
+
+
+def test_clean_hud_anchor_survives_top_right_status_badge_and_rejects_popup() -> None:
+    """干净 HUD 锚点右上角叠上绿对勾/红感叹号角标时仍稳定命中，弹窗遮挡依然拒放行。"""
+    from backend.vision.pipeline import OpenCVVisionPipeline
+    from backend.vision.templates import VisionTemplateStore
+
+    store = VisionTemplateStore()
+    pipeline = OpenCVVisionPipeline(template_store=store)
+    anchor = store.get_ui_anchor("hud_shortcut_equip")
+    th, tw = anchor.image_bgr.shape[:2]
+
+    frame = np.full((1674, 894, 3), 24, dtype=np.uint8)
+    x0 = anchor.roi.x1 + 12
+    y0 = anchor.roi.y1 + 12
+    frame[y0 : y0 + th, x0 : x0 + tw] = anchor.image_bgr
+
+    # 叠上模拟游戏装备完工的亮绿色右上角对勾角标（压低无遮罩模板匹配分）
+    bx1 = x0 + int(tw * 0.58)
+    by2 = y0 + int(th * 0.42)
+    cv2.rectangle(frame, (bx1, y0), (x0 + tw - 1, by2), (40, 235, 60), thickness=-1)
+    cv2.line(frame, (bx1 + 6, y0 + 18), (bx1 + 15, y0 + 27), (255, 255, 255), 3)
+    cv2.line(frame, (bx1 + 15, y0 + 27), (x0 + tw - 5, y0 + 10), (255, 255, 255), 3)
+
+    matched = pipeline.match_ui_anchor(frame, "hud_shortcut_equip")
+    assert matched.matched is True
+    assert matched.score >= anchor.threshold
+
+    # 模拟整块被首充推广弹窗遮挡：绝不误放行
+    blocked = np.full((1674, 894, 3), 220, dtype=np.uint8)
+    cv2.rectangle(blocked, (x0, y0), (x0 + tw, y0 + th), (40, 90, 210), thickness=-1)
+    cv2.putText(blocked, "VIP", (x0 + 10, y0 + 50), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2)
+    blocked_res = pipeline.match_ui_anchor(blocked, "hud_shortcut_equip")
+    assert blocked_res.matched is False
+    assert blocked_res.score < anchor.threshold
+
