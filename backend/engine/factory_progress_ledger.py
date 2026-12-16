@@ -309,7 +309,7 @@ def mark_item_daily_non_instant(
 
 
 def needs_instant_probe(state: AccountFactoryProgressState, item: str) -> bool:
-    """当且仅当该品既非已知永久秒产、也非当日已知非秒产时才需要 2.5s 探测。"""
+    """当且仅当该品既非已知永久秒产、也非当日已知非秒产时才需要 3.0s 探测。"""
     return (
         item not in state.permanent.permanent_instant_items
         and item not in state.daily.daily_non_instant_items

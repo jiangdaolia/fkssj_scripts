@@ -526,7 +526,7 @@ async def test_stage4_instant_craft_mandatory_gap_idle_cap_10_and_dynamic_5s_sel
         if roi_name == "factory_slot1_countdown":
             if call_state["factory_idx"] == 1:
                 return [OcrLine("00:00:04", 0.99)]
-            return [OcrLine("可领取", 0.99)] if call_state["produced_ready"] else []
+            return [OcrLine("00:00:02", 0.99)] if call_state["produced_ready"] else []
         return []
 
     bundle = build_offline_platform_ports(

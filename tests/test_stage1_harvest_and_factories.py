@@ -291,16 +291,17 @@ async def test_stage1_dynamic_factory_loop_closes_on_start_building_for_13_and_1
         assert ledger.in_progress["耐火砖"] == 1
         assert ledger.free_slots_by_building["兵工厂"] == 5
 
-    # 金属厂：已点可领取、记录 Stock / InProgress / 空闲槽位、且 3秒 自校准落盘当日实测秒产
+    # 金属厂：已点可领取、记录 Stock / InProgress / 空闲槽位；
+    # 队列非空（粗铁 x2）巡检看到最后 3 秒绝不误判秒产，严禁落盘 observedInstantItems
     metal = factories["金属厂"]
     assert metal.claimed_finished is True
     assert metal.stock["粗铁"] == 14
     assert metal.in_progress["粗铁"] == 2
     assert metal.free_slots == 4
-    assert "粗铁" in observed_instant_items
+    assert "粗铁" not in observed_instant_items
 
     daily_ledger = db.get_real_engine_daily_ledger(account_id, now_ms=bundle.clock.now_ms())
-    assert "粗铁" in daily_ledger["observedInstantItems"]
+    assert "粗铁" not in daily_ledger["observedInstantItems"]
 
     # 农田收割 + 台账在田玉米产额（2 块 * 5 = 10）合并进 in_progress
     assert farm_harvest is not None
