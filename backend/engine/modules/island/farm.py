@@ -462,7 +462,18 @@ def _resolve_fresh_factory_seed_fact(
     if isinstance(raw_unlocked, Mapping):
         sf_unlocked = raw_unlocked.get(SEED_FACTORY_OFFICIAL_NAME)
         if sf_unlocked:
-            unlocked_seeds = tuple(str(s).strip() for s in sf_unlocked if str(s).strip())
+            cleaned = [str(s).strip() for s in sf_unlocked if str(s).strip()]
+            if isinstance(sf_unlocked, (set, frozenset)):
+                canonical_seed_order = tuple(f"{c}种子" for c in CANONICAL_CROP_ORDER)
+                cleaned.sort(
+                    key=lambda s: (
+                        canonical_seed_order.index(s)
+                        if s in canonical_seed_order
+                        else 999,
+                        s,
+                    )
+                )
+            unlocked_seeds = tuple(cleaned)
 
     return {
         "fresh": True,

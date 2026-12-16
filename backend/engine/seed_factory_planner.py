@@ -207,7 +207,7 @@ def plan_seed_factory_three_tier(
                 _add(seed, need, "rigid", "外部消费请求刚性缺口种子")
 
     # 第二层（农田喂田）：空闲水位/满仓缺口中缺种待播的品种，按农作物总存量从低到高均衡补齐
-    if idle_gaps and _slots_left() > 0:
+    if seed_on_demand_enabled and idle_gaps and _slots_left() > 0:
         candidates = sorted(
             (
                 gap
@@ -244,7 +244,11 @@ def plan_seed_factory_three_tier(
             if sf.mode == "regular_restock":
                 if not sf.regular_cap_restock_enabled:
                     return 0
-                return min(max(0, sf.effective_regular_keep_stock), cap)
+                configured_keep = max(
+                    sf.effective_regular_keep_stock,
+                    int(projection.factory.configured_keep_stock),
+                )
+                return min(max(0, configured_keep), cap)
             target = 0
             if sf.per_seed_restock_enabled:
                 target = max(target, min(seed_target_map.get(seed, 0), cap))

@@ -218,6 +218,16 @@ async def _scan_seed_factory_panel(
             for seed in unlocked:
                 seed_stock[seed] = ctx.ledger.stock.get(seed, 0)
             oasis_owned = ctx.ledger.stock.get("绿洲原种")
+        if oasis_owned is None and ordered:
+            ing_lines = ocr_roi(
+                ctx,
+                frame,
+                FACTORY_INGREDIENTS_ROI,
+                roi_name="factory_recipe_ingredients",
+            )
+            observed_ing = parse_recipe_ingredient_stocks(ing_lines, ordered[0])
+            if "绿洲原种" in observed_ing:
+                oasis_owned = max(0, int(observed_ing["绿洲原种"]))
 
     if not unlocked:
         for node in ordered:
