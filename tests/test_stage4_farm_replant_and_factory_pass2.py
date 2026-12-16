@@ -627,22 +627,21 @@ async def test_stage4_instant_craft_mandatory_gap_idle_cap_10_and_dynamic_5s_sel
     assert produce_out.get("pass2_short_circuited") is False
     assert tuple(factory_pass2_buildings.keys()) == ("材料厂", "金属厂")
 
-    # 材料厂：先顺手收货 + 刚性缺口布匹 3 件 + 空闲秒产严格封顶 10 件（合计 13 件，不会一路冲到 40 件）
+    # 材料厂（ADR-0015 解耦后）：produce 仅顺手收货 + 刚性缺口布匹 3 件，不再执行旧 10 件常规厂空闲秒产兜底
     mat_res = factory_pass2_buildings["材料厂"]
     assert mat_res.claimed_freed_storage is True
     assert mat_res.instant_mandatory_crafted == {"布匹": 3}
-    assert sum(mat_res.instant_idle_crafted.values()) == 10
-    assert mat_res.instant_idle_crafted == {"布匹": 10}
-    assert ctx.ledger is not None and ctx.ledger.stock["布匹"] == 13
+    assert mat_res.instant_idle_crafted == {}
+    assert ctx.ledger is not None and ctx.ledger.stock["布匹"] == 3
 
-    # 金属厂：粗铁首槽实测 4s <= 5s -> 动态追加至当日实测秒产台账并原地搓齐刚性缺口 2 件（外加空闲秒产封顶 10 件）
+    # 金属厂：粗铁首槽实测 4s <= 5s -> 动态追加至当日实测秒产台账并原地搓齐刚性缺口 2 件（不再执行旧常规厂空闲秒产兜底）
     metal_res = factory_pass2_buildings["金属厂"]
     fac_fact = ctx.fact_store.get_fact(FACT_FACTORY_SNAPSHOT) if ctx.fact_store is not None else None
     obs_instant = set((fac_fact.value or {}).get("observed_instant_items") or ()) if fac_fact is not None else set()
     assert "粗铁" in obs_instant
     assert "粗铁" in metal_res.newly_observed_instant_items
     assert metal_res.instant_mandatory_crafted.get("粗铁", 0) == 2
-    assert sum(metal_res.instant_idle_crafted.values()) <= 10
+    assert metal_res.instant_idle_crafted == {}
 
     ledger = store.get_real_engine_daily_ledger(account_id, day_key="2025-12-13")
     assert "粗铁" in ledger["observedInstantItems"]
@@ -747,10 +746,9 @@ async def test_stage4_pending_blocked_gap_reserves_one_free_slot_and_protects_sh
     produce_out = ctx.get_module_output("island.factory:produce") or {}
     bldg_res = produce_out["buildings"]["海产厨房"]
     assert bldg_res.reserved_slot_for_blocked_gap is True
-    # 4 空槽中必须至少预留 1 空槽 -> 空闲排产最多排 3 槽，剩余 >= 1 空槽
-    assert sum(bldg_res.long_idle_queued.values()) == 3
-    assert bldg_res.free_slots_after >= 1
-    # 共享紧缺原料海藻严禁被海藻汁偷吃（保持完整 25）
+    # ADR-0015 解耦后，常规厂（海产厨房）在 produce 中不再执行旧空闲兜底，保留完整 4 空槽与全部共享海藻 25
+    assert bldg_res.long_idle_queued == {}
+    assert bldg_res.free_slots_after == 4
     assert "海藻汁" not in bldg_res.long_idle_queued
     assert ctx.ledger is not None and ctx.ledger.stock["海藻"] == 25
     assert (produce_out.get("pending_unmet_gaps") or {}).get("海藻酒", 0) == 2
@@ -860,11 +858,11 @@ async def test_stage4_special_buildings_fresh_water_priority_seed_dual_track_and
 
     produce_out = ctx.get_module_output("island.factory:produce") or {}
     pass2_buildings = produce_out["buildings"]
-    # 1. 海水提取厂：淡水优先排满至 freshWaterStock=4
-    assert pass2_buildings["海水提取厂"].long_idle_queued.get("淡水", 0) == 4
-    # 2. 选种厂：双轨护绿洲原种，仅补小麦种子到 3（缺 2），绝不冲常规 50 上限，也不乱造玉米种子
+    # 1. 海水提取厂（常规厂）：ADR-0015 解耦后 produce 不再执行常规厂空闲排产（改由 P3 idle_restock 统筹淡水优先补库）
+    assert pass2_buildings["海水提取厂"].long_idle_queued == {}
+    # 2. 选种厂：保留专属双轨护绿洲原种，仅补小麦种子到 3（缺 2），绝不冲常规 50 上限，也不乱造玉米种子
     assert pass2_buildings["选种厂"].long_idle_queued == {"小麦种子": 2}
-    # 3. 兵工厂：仅按 arsenalStock 补耐火砖 2 个
+    # 3. 兵工厂：保留专属 arsenalStock 水位，仅补耐火砖 2 个
     assert pass2_buildings["兵工厂"].long_idle_queued.get("耐火砖", 0) <= 2
     assert set(pass2_buildings["兵工厂"].long_idle_queued.keys()) <= {"耐火砖"}
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)

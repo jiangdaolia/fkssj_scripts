@@ -167,7 +167,15 @@ def resolve_configured_task_priorities(
                 )
                 continue
 
-        bucket = 2 if tdesc.idle_fill_before_quiescence or tdesc.role is TaskRole.GATHERER else 1
+        bucket = (
+            2
+            if (
+                tdesc.idle_fill_before_quiescence
+                or tdesc.role is TaskRole.GATHERER
+                or tdesc.tail_in_tier
+            )
+            else 1
+        )
         resolved[tdesc.task_id] = ConfiguredTaskPriority(
             configured_tier=tdesc.default_tier,
             intra_tier_order=(bucket, tdesc.default_order, 0),

@@ -99,6 +99,7 @@ EXPECTED_20_TASK_IDS: frozenset[str] = frozenset(
         "island.farm:replant",
         "island.factory:collect",
         "island.factory:produce",
+        "island.factory:idle_restock",
         "island.gather.salvage:collect",
         "island.gather.fishing:collect",
         "island.gather.diving:collect",
@@ -235,8 +236,8 @@ def test_all_13_modules_20_tasks_implement_native_autonomous_contract() -> None:
     assert frozenset(reg.module_ids) == EXPECTED_13_MODULE_IDS
     all_descs = reg.all_tasks()
     all_units = reg.all_task_units()
-    assert len(all_descs) == 20
-    assert len(all_units) == 20
+    assert len(all_descs) == 21
+    assert len(all_units) == 21
     assert {t.task_id for t in all_descs} == EXPECTED_20_TASK_IDS
     assert {u.descriptor.task_id for u in all_units} == EXPECTED_20_TASK_IDS
 
@@ -274,6 +275,7 @@ def test_all_20_tasks_covered_by_offline_6_item_contract_matrix_zero_skips() -> 
         test_contract_batch_a_gather_and_basic as batch_a,
         test_contract_batch_b_farm_and_factory as batch_b,
         test_contract_batch_c_fulfillment_and_daily as batch_c,
+        test_factory_idle_restock_contract as idle_restock_contract,
     )
 
     scenarios = [
@@ -285,11 +287,12 @@ def test_all_20_tasks_covered_by_offline_6_item_contract_matrix_zero_skips() -> 
         batch_a._build_gather_scenario("salvage"),
         batch_a._build_gather_scenario("fishing"),
         batch_a._build_gather_scenario("diving"),
-        # Batch B (4)
+        # Batch B (4 + ADR-0015 idle_restock)
         batch_b._build_farm_harvest_scenario(),
         batch_b._build_farm_replant_scenario(),
         batch_b._build_factory_collect_scenario(),
         batch_b._build_factory_produce_scenario(),
+        idle_restock_contract._build_factory_idle_restock_scenario(),
         # Batch C (9)
         batch_c._make_trial_scenario(),
         batch_c._make_evening_tasks_scenario(),
@@ -304,11 +307,11 @@ def test_all_20_tasks_covered_by_offline_6_item_contract_matrix_zero_skips() -> 
 
     assert len(CONTRACT_MATRIX_CASE_IDS) == 6
     covered_ids = {sc.task_id for sc in scenarios}
-    assert len(scenarios) == 20
+    assert len(scenarios) == 21
     assert covered_ids == EXPECTED_20_TASK_IDS
 
-    # 校验 3 份契约矩阵测试文件本身无 skip / skipif / xfail 豁免标记
-    for mod in (batch_a, batch_b, batch_c):
+    # 校验全部契约矩阵测试文件本身无 skip / skipif / xfail 豁免标记
+    for mod in (batch_a, batch_b, batch_c, idle_restock_contract):
         src_path = Path(mod.__file__)
         tree = ast.parse(src_path.read_text(encoding="utf-8"), filename=str(src_path))
         for node in ast.walk(tree):
@@ -634,7 +637,7 @@ def test_14th_custom_gameplay_module_zero_kernel_edits_e2e(
     reg = build_default_module_registry()
     reg.register(custom_mod)
     assert len(reg.modules) == 14
-    assert len(reg.all_tasks()) == 23
+    assert len(reg.all_tasks()) == 24
 
     assets = load_static_asset_bundle()
     base_cfg = assets.clone_default_desired_config()

@@ -191,6 +191,7 @@ class TaskDescriptor:
     preemptible: bool = False
     min_dwell_s: float = 0.0
     idle_fill_before_quiescence: bool = False
+    tail_in_tier: bool = False
     watched_config_paths: tuple[tuple[str, ...], ...] = ()
     requires_facts: tuple[FactRequirement, ...] = ()
     provides_facts: tuple[FactProvision, ...] = ()
