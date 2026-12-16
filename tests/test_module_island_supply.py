@@ -1329,7 +1329,7 @@ async def test_island_factory_pass2_instant_gap_idle_throttle_10_slot_reserve_sp
         for slot in fac_obj["slots"]:
             assert slot["endsAt"] is None
     table_ids = [t["id"] for t in fac_card["layout"]["tables"]]
-    assert table_ids == ["factory_net_gaps", "factory_instant_items"]
+    assert table_ids == ["factory_net_gaps", "factory_instant_items", "seed_factory_plan"]
 
     fac_ev_descs = " | ".join(
         str(st.emitted_event.get("desc", ""))
