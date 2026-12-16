@@ -1262,11 +1262,11 @@ async def test_registry_supports_native_task_units_standalone_unit_and_legacy_ad
     assert rep_solo.outcome.status is TaskOutcomeStatus.COMPLETED
     assert rep_solo.outcome.made_progress is True
 
-    # 3. 批次 A+B+C 全部 13 个玩法模块 20/20 任务均已升级为原生 AutonomousTaskUnit，0 个旧适配器
+    # 3. 批次 A+B+C + ADR-0015 全部 13 个玩法模块 21/21 任务均已升级为原生 AutonomousTaskUnit，0 个旧适配器
     default_reg = build_default_module_registry()
     assert len(default_reg) == 13
     all_units = default_reg.all_task_units()
-    assert len(all_units) == 20
+    assert len(all_units) == 21
     assert all(isinstance(u, AutonomousTaskUnit) for u in all_units)
     expected_all_native = {
         "island.basic:calibration",
@@ -1280,6 +1280,7 @@ async def test_registry_supports_native_task_units_standalone_unit_and_legacy_ad
         "island.farm:replant",
         "island.factory:collect",
         "island.factory:produce",
+        "island.factory:idle_restock",
         "island.cargo:berth_1",
         "island.cargo:berth_2",
         "island.cargo:berth_3",
@@ -1293,7 +1294,7 @@ async def test_registry_supports_native_task_units_standalone_unit_and_legacy_ad
     native_ids = {u.descriptor.task_id for u in all_units if not isinstance(u, LegacyModuleTaskAdapter)}
     legacy_ids = {u.descriptor.task_id for u in all_units if isinstance(u, LegacyModuleTaskAdapter)}
     assert native_ids == expected_all_native
-    assert len(native_ids) == 20
+    assert len(native_ids) == 21
     assert len(legacy_ids) == 0
 
     # 4. LegacyModuleTaskAdapter 可经 TaskPipelineExecutor 在旧模块上无缝运行与异常恢复

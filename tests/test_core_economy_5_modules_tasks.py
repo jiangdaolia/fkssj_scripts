@@ -101,6 +101,7 @@ async def test_core_economy_5_modules_register_8_task_descriptors_and_evaluate_e
     assert [t.task_id for t in reg.schedulable_tasks()] == [
         "island.farm:replant",
         "island.factory:produce",
+        "island.factory:idle_restock",
         "island.cargo:berth_1",
         "island.cargo:berth_2",
         "island.cargo:berth_3",
@@ -1936,7 +1937,8 @@ async def test_medium_duration_tasks_soft_preemption_checkpoints_safe_exit_and_a
     cfg_rest["island"]["factory"]["enabled"] = True
     cfg_rest["island"]["factory"]["gain"] = True
     cfg_rest["island"]["factory"]["produce"] = True
-    cfg_rest["island"]["factory"]["keepStock"] = 2  # 让材料厂在空闲秒产或刚性缺口中生产 2 件
+    cfg_rest["island"]["factory"]["demandProduce"] = True
+    cfg_rest["island"]["factory"]["keepStock"] = 2
     cfg_rest["island"]["factory"]["demandPriority"] = ["trade", "guild", "resident"]
     proj_rest = project_scheduling_config(cfg_rest, module_registry=reg_rest)
 
@@ -2030,7 +2032,8 @@ async def test_medium_duration_tasks_soft_preemption_checkpoints_safe_exit_and_a
     assert r_rec2.state_after is TaskState.FINISHED and r_rec2.reason_after == "daily"
     assert store2.get_real_engine_daily_ledger(acc2, now_ms=bundle_rest.clock.now_ms())["residentOrdersCompleted"] == 2
 
-    # 2d. 工厂排产：第 1 件布匹秒产瞬领后命中软抢占退回干净 HUD（保留布匹=1）-> 跑 P0 -> 恢复补完第 2 件布匹！
+    # 2d. 工厂排产（ADR-0015 专注刚性需求缺口）：注入 2 件布匹刚性缺口 -> 第 1 件秒产瞬领后命中软抢占退回干净 HUD（保留布匹=1）-> 跑 P0 -> 恢复补完第 2 件布匹！
+    ledger_rest.set_task_demands("island.cargo:berth_1", {"布匹": 2})
     p0_rest.wake_at_ms = bundle_rest.clock.now_ms() + 50_000
     await sched_rest.refresh_eligibility(ctx_rest, reactivate_cycle_ids=("p0.sentinel:urgent",))
     f_rec1 = await sched_rest.step_once(ctx_rest)

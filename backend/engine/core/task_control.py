@@ -7,6 +7,7 @@ from typing import Any, Iterable, Mapping
 from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import (
     BaseGameplayModule,
+    EligibilityView,
     FinishScope,
     ModuleDescriptor,
     PriorityTier,
@@ -647,15 +648,29 @@ def build_static_scheduler_snapshot(
     bootstrap_entries: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
     running_display_name: str | None = None
 
+    elig_view = EligibilityView(
+        account_id=0,
+        day_key=format_shanghai_day(int(now_ms)),
+        now_ms=int(now_ms),
+        desired_config=desired_config or {},
+        projection=projection,
+        daily_ledger=daily_ledger or {},
+        runtime_state=runtime_state or {},
+    )
+
     for reg_idx, tdesc in enumerate(eff_reg.all_tasks()):
-        elig = evaluate_canonical_task_eligibility(
-            tdesc.task_id,
-            desired_config=desired_config,
-            projection=projection,
-            daily_ledger=daily_ledger,
-            runtime_state=runtime_state,
-            now_ms=now_ms,
-        )
+        unit = eff_reg.get_task_unit(tdesc.task_id)
+        if unit is not None and not getattr(unit, "is_legacy_adapter", False):
+            elig = unit.evaluate_eligibility(elig_view)
+        else:
+            elig = evaluate_canonical_task_eligibility(
+                tdesc.task_id,
+                desired_config=desired_config,
+                projection=projection,
+                daily_ledger=daily_ledger,
+                runtime_state=runtime_state,
+                now_ms=now_ms,
+            )
         if elig.status.value == "disabled":
             continue
 
