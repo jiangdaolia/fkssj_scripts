@@ -723,7 +723,7 @@ def _ensure_stage1_camera_reset_fac(ctx: TaskExecutionContext | CycleContext) ->
     panel_opened = _frame_has_red_back_fac(ctx, after_equip)
     if not panel_opened:
         if not _is_frame_clean_hud_fac(ctx, after_equip):
-            # 带绿勾点击后直接收装备弹出奖励浮层：点底部安全暗区收起浮层
+            # 带绿勾点击后直接收装备弹出奖励浮层：点底部安全暗区收起浮层（游戏会直接进入装备厂面板）
             _safe_click_fac(
                 ctx,
                 CONGRATS_SAFE_BLANK_PT[0],
@@ -731,16 +731,19 @@ def _ensure_stage1_camera_reset_fac(ctx: TaskExecutionContext | CycleContext) ->
                 label="stage1:equip_collect_dismiss_dim",
                 settle_s=max(0.5, base_settle),
             )
-        # 补点第 2 下装备厂快捷图标真正打开装备厂面板完成镜头归位
-        _safe_click_fac(
-            ctx,
-            EQUIP_SHORTCUT_PT[0],
-            EQUIP_SHORTCUT_PT[1],
-            label="stage1:equip_camera_reset_retry",
-            settle_s=max(1.2, base_settle),
-        )
-        after_retry = capture_frame(ctx)  # type: ignore[arg-type]
-        panel_opened = _frame_has_red_back_fac(ctx, after_retry)
+            after_dim = capture_frame(ctx)  # type: ignore[arg-type]
+            panel_opened = _frame_has_red_back_fac(ctx, after_dim)
+        if not panel_opened:
+            # 若点完暗区回到了主城（或首击被吞仍在主城），补点第 2 下装备厂快捷图标打开面板完成镜头归位
+            _safe_click_fac(
+                ctx,
+                EQUIP_SHORTCUT_PT[0],
+                EQUIP_SHORTCUT_PT[1],
+                label="stage1:equip_camera_reset_retry",
+                settle_s=max(1.2, base_settle),
+            )
+            after_retry = capture_frame(ctx)  # type: ignore[arg-type]
+            panel_opened = _frame_has_red_back_fac(ctx, after_retry)
 
     if panel_opened:
         _safe_click_fac(
