@@ -722,7 +722,9 @@ async def test_real_execution_engine_explicit_capabilities_cross_engine_rebind_z
             assert cap_data["tabs"]["battle"]["status"] == "partial"
             assert cap_data["tabs"]["guild"]["status"] == "partial"
             assert cap_data["sections"]["guild:联盟"] == "partial"
+            assert cap_data["sections"]["island:采集"] == "partial"
             assert cap_data["logCards"]["联盟"] == "partial"
+            assert cap_data["logCards"]["资源"] == "connected"
             assert cap_data["tabs"]["world"]["status"] == "unimplemented"
 
             # 所有 unimplemented 日志卡片严格不含任何模块数据（零 Mock 模拟污染）；

@@ -1,0 +1,725 @@
+"""基地七类基础原料共享水位观测、会话 epoch 级上限缓存、三项实机防误判与「资源」卡片网格构建。
+
+职责边界（Ticket #62 / ADR-0009）：
+1. 提供幂等懒加载 `ensure_basic_material_statuses(ctx)`：同轮仅首次采样主界面 7 行基础原料水位，
+   会话级「资源储量」精确上限缓存挂在会话 `epoch` 生命周期（`ctx.material_cap_cache`），跨模块跨轮复用，新会话自动失效；
+2. 锁定三项实机防误判规则：
+   - ① 精确上限（`cap > 0`）唯一判满：`is_full` 严格由 `owned >= cap` 决定，禁止被遮阳棚/竹棚背景透色红条覆盖；
+   - ② 未知上限兜底真红阈值收紧：`R > 185, (R - G) > 85, (R - B) > 85`（占比 `>= 0.08`）；
+   - ③ 主界面 7 行纯数字解析前清洗首尾非数字噪点并过滤含 `+` / `小时` / `:` 的干扰行；
+3. 提供返基地干净 HUD 后零点击复用干净帧重采 7 行真实库存并按 `入库后 - 进场前` 回写上下文与自由库存的
+   `refresh_basic_material_statuses_after_return(ctx, hud_frame)`；
+4. 提供「资源」卡片基础水位 3 列网格、顶栏摘要与子场景触发判定 helper，供拾荒 / 钓鱼 / 潜水 / 漂浮物共享复用。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+import re
+from typing import Any
+
+import numpy as np
+
+from backend.engine.core.context import CycleContext
+from backend.engine.modules.island._supply_helpers import (
+    capture_frame,
+    click_verified_modal_control,
+    extract_free_working_stock,
+    ocr_roi,
+    raise_if_interrupted,
+    safe_click,
+    sync_working_stock_to_context,
+)
+from backend.engine.pipeline_types import BasicMaterialStatus, FloaterScanResult
+from backend.engine.recipe_dag import GATHERABLE_RAW_MATERIALS
+from backend.engine.safety_runtime import EpochMaterialCapCache
+from backend.vision.ports import CapturedFrame, OcrLine
+
+# 基地主界面左侧 7 行基础原料栏与「资源储量」弹窗坐标/ROI（894×1674 基准坐标系）
+RAW_MATERIAL_BAR_ROI: tuple[int, int, int, int] = (40, 235, 340, 520)
+RESOURCE_STORAGE_OPEN_PT: tuple[float, float] = (95.0, 340.0)
+RESOURCE_STORAGE_CLOSE_X_PT: tuple[float, float] = (805.0, 298.0)
+RESOURCE_STORAGE_TITLE_ROI: tuple[int, int, int, int] = (300, 260, 600, 340)
+RESOURCE_STORAGE_LIST_ROI: tuple[int, int, int, int] = (60, 355, 690, 1330)
+
+LIVE_BASIC_MATERIAL_ORDER: tuple[str, ...] = (
+    "鱼",
+    "塑料",
+    "木材",
+    "碎布",
+    "废金属",
+    "玻璃",
+    "海藻",
+)
+
+GATHER_WATERMARK_THRESHOLD = 0.80
+
+# 未知上限兜底时收紧的真满仓红条像素判别阈值（屏蔽钓鱼椅橙色遮阳棚与潜水船坞黄色竹棚透色）
+FULL_RED_BAR_MIN_R = 185
+FULL_RED_BAR_MIN_R_MINUS_G = 85
+FULL_RED_BAR_MIN_R_MINUS_B = 85
+FULL_RED_BAR_MIN_RATIO = 0.08
+
+
+DEFAULT_NUMERIC_REJECT_MARKERS: tuple[str, ...] = ("+", "小时", ":", "：")
+SUBSCENE_NUMERIC_REJECT_MARKERS: tuple[str, ...] = ("小时", ":", "：")
+
+
+def clean_numeric_material_token(
+    raw_text: str,
+    *,
+    reject_markers: Sequence[str] = DEFAULT_NUMERIC_REJECT_MARKERS,
+    reject_ascii_letters: bool = False,
+    allow_fraction: bool = True,
+) -> str | None:
+    """清洗纯数字或 `owned/cap` 行的首尾非数字噪点，并按需过滤 `+` / `小时` / `:` 等干扰标记。"""
+    txt = str(raw_text or "").strip()
+    if not txt:
+        return None
+    if any(marker in txt for marker in reject_markers):
+        return None
+    if reject_ascii_letters and re.search(r"[A-Za-z]", txt):
+        return None
+    cleaned = re.sub(r"^[^\d]+|[^\d]+$", "", txt)
+    if not cleaned:
+        return None
+    pattern = r"^\d+(?:\s*/\s*\d+)?$" if allow_fraction else r"^\d+$"
+    if re.match(pattern, cleaned):
+        return cleaned
+    return None
+
+
+def extract_clean_integer_token(
+    raw_text: str,
+    *,
+    reject_markers: Sequence[str] = SUBSCENE_NUMERIC_REJECT_MARKERS,
+    reject_ascii_letters: bool = False,
+    allow_fraction: bool = True,
+) -> int | None:
+    """基于 `clean_numeric_material_token` 提取子场景胶囊/计数区的去噪整数（`owned/cap` 返回分子）。"""
+    cleaned = clean_numeric_material_token(
+        raw_text,
+        reject_markers=reject_markers,
+        reject_ascii_letters=reject_ascii_letters,
+        allow_fraction=allow_fraction,
+    )
+    if cleaned is None:
+        return None
+    frac_m = re.match(r"^(\d+)\s*/\s*(\d+)$", cleaned)
+    if frac_m:
+        return int(frac_m.group(1))
+    return int(cleaned)
+
+
+def _has_red_full_progress_bar(
+    frame_bgr: np.ndarray | None,
+    bar_roi: tuple[int, int, int, int],
+    line_bbox: tuple[int, int, int, int],
+    row_idx: int,
+) -> bool:
+    """未知上限兜底时检测数字下方进度横条是否呈现真满仓红色（R>185, R-G>85, R-B>85, 占比>=0.08）。"""
+    if frame_bgr is None or frame_bgr.ndim != 3 or frame_bgr.size == 0:
+        return False
+    rx1, ry1, rx2, ry2 = bar_roi
+    fh, fw = frame_bgr.shape[:2]
+    if fh >= ry2 and fw >= rx2 and (fh != (ry2 - ry1) or fw != (rx2 - rx1)):
+        roi_img = frame_bgr[max(0, ry1) : min(fh, ry2), max(0, rx1) : min(fw, rx2)]
+    else:
+        roi_img = frame_bgr
+    if roi_img.size == 0:
+        return False
+
+    rh, rw = roi_img.shape[:2]
+    bx1, by1, bx2, by2 = line_bbox
+    if (bx1, by1, bx2, by2) != (0, 0, 0, 0) and by2 > by1:
+        sy1 = max(0, int(by2) - 1)
+        sy2 = min(rh, int(by2) + 10)
+        sx2 = min(rw, max(int(bx2) + 24, 86))
+    else:
+        est_by2 = 26 + int(row_idx) * 40
+        sy1 = max(0, est_by2 - 1)
+        sy2 = min(rh, est_by2 + 10)
+        sx2 = min(rw, 86)
+
+    strip = roi_img[sy1:sy2, 0:sx2]
+    if strip.size == 0:
+        return False
+    b_ch = strip[:, :, 0].astype(np.int16)
+    g_ch = strip[:, :, 1].astype(np.int16)
+    r_ch = strip[:, :, 2].astype(np.int16)
+    red_mask = (
+        (r_ch > FULL_RED_BAR_MIN_R)
+        & ((r_ch - g_ch) > FULL_RED_BAR_MIN_R_MINUS_G)
+        & ((r_ch - b_ch) > FULL_RED_BAR_MIN_R_MINUS_B)
+    )
+    return float(np.mean(red_mask)) >= FULL_RED_BAR_MIN_RATIO
+
+
+def parse_resource_storage_modal(lines: list[OcrLine]) -> dict[str, tuple[int, int]]:
+    """解析「资源储量」弹窗 7 行基础原料 `<拥有>/<上限>`（忽略 `+400/小时` 等速率行）。"""
+    out: dict[str, tuple[int, int]] = {}
+    name_anchors: list[tuple[str, float]] = []
+    frac_rows: list[tuple[int, int, float, int]] = []
+
+    for idx, line in enumerate(lines):
+        txt = line.text.strip()
+        if not txt or "小时" in txt or "+" in txt:
+            continue
+        cy = (
+            (line.bbox[1] + line.bbox[3]) / 2.0
+            if line.bbox != (0, 0, 0, 0)
+            else float(idx * 40)
+        )
+        matched_mat = ""
+        for mat_name in LIVE_BASIC_MATERIAL_ORDER:
+            if mat_name in txt:
+                matched_mat = mat_name
+                break
+        frac_m = re.search(r"(\d+)\s*/\s*(\d+)", txt)
+        if matched_mat and frac_m:
+            out[matched_mat] = (int(frac_m.group(1)), int(frac_m.group(2)))
+        elif matched_mat:
+            name_anchors.append((matched_mat, cy))
+        elif frac_m and re.match(r"^\s*\d+\s*/\s*\d+\s*$", txt):
+            frac_rows.append((int(frac_m.group(1)), int(frac_m.group(2)), cy, idx))
+
+    unmatched_fracs: list[tuple[int, int, float, int]] = []
+    for owned, cap, f_cy, f_idx in frac_rows:
+        best_mat = ""
+        best_dy = 29.0
+        for mat_name, n_cy in name_anchors:
+            if mat_name in out:
+                continue
+            dy = abs(f_cy - n_cy)
+            if dy < best_dy:
+                best_dy = dy
+                best_mat = mat_name
+        if best_mat:
+            out[best_mat] = (owned, cap)
+        else:
+            unmatched_fracs.append((owned, cap, f_cy, f_idx))
+
+    if unmatched_fracs:
+        unmatched_fracs.sort(key=lambda item: (item[2], item[3]))
+        remaining_mats = [m for m in LIVE_BASIC_MATERIAL_ORDER if m not in out]
+        for mat_name, (owned, cap, _cy, _idx) in zip(remaining_mats, unmatched_fracs):
+            out[mat_name] = (owned, cap)
+
+    return out
+
+
+def has_unbounded_pure_digit_material_lines(lines: list[OcrLine]) -> bool:
+    """判断主界面原料栏 OCR 是否为实机无中文名且无 `/上限` 的纯数字形态（支持首尾噪点清洗）。"""
+    named_any = False
+    pure_digit_count = 0
+    for line in lines:
+        txt = line.text.strip()
+        if not txt:
+            continue
+        if any(mat_name in txt for mat_name in LIVE_BASIC_MATERIAL_ORDER):
+            named_any = True
+            break
+        cleaned = clean_numeric_material_token(txt)
+        if cleaned is not None and "/" not in cleaned:
+            pure_digit_count += 1
+    return (not named_any) and pure_digit_count > 0
+
+
+def parse_basic_material_bar(
+    lines: list[OcrLine],
+    *,
+    fallback_stock: Mapping[str, int] | None = None,
+    gatherable_gaps: Mapping[str, int] | None = None,
+    frame_bgr: np.ndarray | None = None,
+    cached_caps: Mapping[str, int] | None = None,
+    bar_roi: tuple[int, int, int, int] = RAW_MATERIAL_BAR_ROI,
+) -> dict[str, BasicMaterialStatus]:
+    """解析主界面 7 行基础原料水位 OCR（含三项实机防误判规则与实机固定 7 行映射）。"""
+    stock_fb = fallback_stock or {}
+    gaps = gatherable_gaps or {}
+    caps_cache = cached_caps or {}
+    parsed: dict[str, BasicMaterialStatus] = {}
+    unnamed_numeric_lines: list[tuple[int, OcrLine, str]] = []
+
+    for idx, line in enumerate(lines):
+        txt = line.text.strip()
+        if not txt:
+            continue
+        matched_named = False
+        for mat_name, scene in GATHERABLE_RAW_MATERIALS.items():
+            if mat_name not in txt:
+                continue
+            matched_named = True
+            row_pos = LIVE_BASIC_MATERIAL_ORDER.index(mat_name)
+            owned: int | None = None
+            cap: int | None = None
+            ratio: float | None = None
+            explicit_full_text = ("已满仓" in txt) or ("满仓" in txt)
+
+            frac_m = re.search(r"(\d+)\s*/\s*(\d+)", txt)
+            if frac_m:
+                owned = int(frac_m.group(1))
+                cap = int(frac_m.group(2))
+            else:
+                pct_m = re.search(r"(\d+(?:\.\d+)?)\s*%", txt)
+                if pct_m:
+                    ratio = max(0.0, min(1.0, float(pct_m.group(1)) / 100.0))
+
+            if cap is None and mat_name in caps_cache and int(caps_cache[mat_name]) > 0:
+                cap = int(caps_cache[mat_name])
+
+            if owned is None and mat_name in stock_fb:
+                owned = max(0, int(stock_fb[mat_name]))
+
+            # 防误判规则 ①：存在精确上限 cap > 0 且已知 owned 时，严格且唯一由 owned >= cap 决定 is_full
+            if cap is not None and cap > 0 and owned is not None:
+                ratio = min(1.0, owned / cap)
+                is_full = owned >= cap
+            else:
+                is_full = explicit_full_text or (ratio is not None and ratio >= 1.0)
+                if not is_full:
+                    is_full = _has_red_full_progress_bar(
+                        frame_bgr, bar_roi, line.bbox, row_pos
+                    )
+                if is_full and ratio is None:
+                    ratio = 1.0
+
+            parsed[mat_name] = BasicMaterialStatus(
+                material=mat_name,
+                scene=scene,
+                owned=owned,
+                cap=cap,
+                ratio=ratio,
+                is_full=is_full,
+                gap_demand=max(0, int(gaps.get(mat_name, 0))),
+            )
+            break
+
+        if not matched_named:
+            cleaned = clean_numeric_material_token(txt)
+            if cleaned is not None:
+                unnamed_numeric_lines.append((idx, line, cleaned))
+
+    if not parsed and unnamed_numeric_lines:
+        unnamed_numeric_lines.sort(
+            key=lambda item: (
+                item[1].bbox[1] if item[1].bbox != (0, 0, 0, 0) else item[0] * 40,
+                item[0],
+            )
+        )
+        for row_idx, (_orig_idx, line, cleaned_txt) in enumerate(
+            unnamed_numeric_lines[: len(LIVE_BASIC_MATERIAL_ORDER)]
+        ):
+            mat_name = LIVE_BASIC_MATERIAL_ORDER[row_idx]
+            scene = GATHERABLE_RAW_MATERIALS[mat_name]
+            frac_m = re.match(r"^(\d+)\s*/\s*(\d+)$", cleaned_txt)
+            if frac_m:
+                owned = int(frac_m.group(1))
+                cap: int | None = int(frac_m.group(2))
+            else:
+                owned = int(cleaned_txt)
+                cap = (
+                    int(caps_cache[mat_name])
+                    if (mat_name in caps_cache and int(caps_cache[mat_name]) > 0)
+                    else None
+                )
+
+            # 防误判规则 ① & ②：cap > 0 时严格且唯一由 owned >= cap 判满；无 cap 才走收紧红条兜底
+            ratio: float | None = None
+            if cap is not None and cap > 0:
+                ratio = min(1.0, owned / cap)
+                is_full = owned >= cap
+            else:
+                is_full = _has_red_full_progress_bar(
+                    frame_bgr, bar_roi, line.bbox, row_idx
+                )
+                if is_full:
+                    ratio = 1.0
+
+            parsed[mat_name] = BasicMaterialStatus(
+                material=mat_name,
+                scene=scene,
+                owned=owned,
+                cap=cap,
+                ratio=ratio,
+                is_full=is_full,
+                gap_demand=max(0, int(gaps.get(mat_name, 0))),
+            )
+
+    ordered_out: dict[str, BasicMaterialStatus] = {}
+    for mat_name in LIVE_BASIC_MATERIAL_ORDER:
+        scene = GATHERABLE_RAW_MATERIALS[mat_name]
+        if mat_name in parsed:
+            ordered_out[mat_name] = parsed[mat_name]
+        else:
+            owned_fb = (
+                max(0, int(stock_fb[mat_name])) if mat_name in stock_fb else None
+            )
+            cap_fb = (
+                int(caps_cache[mat_name])
+                if (mat_name in caps_cache and int(caps_cache[mat_name]) > 0)
+                else None
+            )
+            ratio_fb = (
+                min(1.0, owned_fb / cap_fb)
+                if (owned_fb is not None and cap_fb is not None and cap_fb > 0)
+                else None
+            )
+            ordered_out[mat_name] = BasicMaterialStatus(
+                material=mat_name,
+                scene=scene,
+                owned=owned_fb,
+                cap=cap_fb,
+                ratio=ratio_fb,
+                is_full=bool(
+                    owned_fb is not None and cap_fb is not None and owned_fb >= cap_fb
+                ),
+                gap_demand=max(0, int(gaps.get(mat_name, 0))),
+            )
+
+    return ordered_out
+
+
+def probe_session_material_caps_if_needed(
+    ctx: CycleContext,
+    bar_lines: list[OcrLine],
+    *,
+    label_prefix: str = "gather",
+) -> dict[str, int]:
+    """在会话 epoch 首次读到无上限纯数字行时，安全打开「资源储量」探测并缓存精确上限，关闭右上角 ×。"""
+    cache = ctx.material_cap_cache
+    cached_caps = cache.get_caps(epoch=ctx.epoch)
+    if (
+        cached_caps
+        or cache.is_probed(epoch=ctx.epoch)
+        or not has_unbounded_pure_digit_material_lines(bar_lines)
+    ):
+        return cached_caps
+
+    cache.mark_probed(epoch=ctx.epoch)
+    safe_click(
+        ctx,
+        RESOURCE_STORAGE_OPEN_PT[0],
+        RESOURCE_STORAGE_OPEN_PT[1],
+        label=f"{label_prefix}:open_resource_storage",
+        safe_radius_px=4.0,
+    )
+    modal_frame = capture_frame(ctx)
+    title_lines = ocr_roi(
+        ctx,
+        modal_frame,
+        RESOURCE_STORAGE_TITLE_ROI,
+        roi_name="resource_storage_title",
+    )
+    title_text = "".join(line.text.strip() for line in title_lines)
+    if "资源储量" in title_text:
+        list_lines = ocr_roi(
+            ctx,
+            modal_frame,
+            RESOURCE_STORAGE_LIST_ROI,
+            roi_name="resource_storage_list",
+        )
+        modal_rows = parse_resource_storage_modal(list_lines)
+        probed_caps = {
+            mat: cap for mat, (_own, cap) in modal_rows.items() if cap > 0
+        }
+        if probed_caps:
+            cache.set_caps(probed_caps, epoch=ctx.epoch)
+            cached_caps = dict(probed_caps)
+        click_verified_modal_control(
+            ctx,
+            modal_frame,
+            anchor_name="resource_storage_close_x",
+            expected_pt=RESOURCE_STORAGE_CLOSE_X_PT,
+            panel_verified=True,
+            label=f"{label_prefix}:close_resource_storage",
+            safe_radius_px=4.0,
+        )
+    return cached_caps
+
+
+def _build_working_and_physical_fallback(
+    ctx: CycleContext,
+) -> tuple[dict[str, int], dict[str, int]]:
+    """构造当前自由工作库存与还原预留后的物理兜底库存（供初次采样与返基地复采共享）。"""
+    working_stock = extract_free_working_stock(ctx)
+    physical_fallback = dict(ctx.stock)
+    for k, v in working_stock.items():
+        physical_fallback.setdefault(
+            k, v + max(0, int(ctx.reserved_inventory.get(k, 0)))
+        )
+    return working_stock, physical_fallback
+
+
+def ensure_basic_material_statuses(
+    ctx: CycleContext,
+    *,
+    hud_frame: CapturedFrame | None = None,
+    force: bool = False,
+    label_prefix: str = "gather",
+) -> dict[str, BasicMaterialStatus]:
+    """单轮幂等懒加载基地主界面 7 行基础原料水位（同轮仅首次采样，会话级 epoch 缓存上限）。"""
+    if (
+        not force
+        and ctx.material_statuses_sampled
+        and len(ctx.material_statuses) >= len(LIVE_BASIC_MATERIAL_ORDER)
+    ):
+        return ctx.material_statuses
+
+    raise_if_interrupted(ctx)
+    working_stock, physical_fallback = _build_working_and_physical_fallback(ctx)
+
+    active_frame = hud_frame if hud_frame is not None else capture_frame(ctx)
+    bar_lines = ocr_roi(
+        ctx, active_frame, RAW_MATERIAL_BAR_ROI, roi_name="basic_materials_bar"
+    )
+    cached_caps = probe_session_material_caps_if_needed(
+        ctx, bar_lines, label_prefix=label_prefix
+    )
+    statuses = parse_basic_material_bar(
+        bar_lines,
+        fallback_stock=physical_fallback,
+        gatherable_gaps=ctx.gatherable_net_gaps,
+        frame_bgr=active_frame.frame_bgr,
+        cached_caps=cached_caps,
+    )
+    for mat_name, st in statuses.items():
+        if st.owned is not None:
+            rsv = max(0, int(ctx.reserved_inventory.get(mat_name, 0)))
+            working_stock[mat_name] = max(0, int(st.owned) - rsv)
+
+    sync_working_stock_to_context(ctx, working_stock)
+    ctx.material_statuses = statuses
+    ctx.all_raw_full = bool(statuses) and all(st.is_full for st in statuses.values())
+    ctx.material_statuses_sampled = True
+    return statuses
+
+
+def refresh_basic_material_statuses_after_return(
+    ctx: CycleContext,
+    hud_frame: CapturedFrame,
+    *,
+    target_materials: Sequence[str] | None = None,
+    before_owned: Mapping[str, int | None] | None = None,
+) -> tuple[dict[str, BasicMaterialStatus], dict[str, int]]:
+    """退回基地干净 HUD 后零点击复用干净帧重采 7 行真实库存，按 `入库后 - 进场前` 回写上下文与自由库存。"""
+    raise_if_interrupted(ctx)
+    prev_statuses = dict(ctx.material_statuses)
+    working_stock, physical_fallback = _build_working_and_physical_fallback(ctx)
+
+    bar_lines = ocr_roi(
+        ctx, hud_frame, RAW_MATERIAL_BAR_ROI, roi_name="basic_materials_bar"
+    )
+    cached_caps = ctx.material_cap_cache.get_caps(epoch=ctx.epoch)
+    raw_statuses = parse_basic_material_bar(
+        bar_lines,
+        fallback_stock=physical_fallback,
+        gatherable_gaps=ctx.gatherable_net_gaps,
+        frame_bgr=hud_frame.frame_bgr,
+        cached_caps=cached_caps,
+    )
+
+    watched = (
+        frozenset(target_materials)
+        if target_materials is not None
+        else frozenset(LIVE_BASIC_MATERIAL_ORDER)
+    )
+    real_gained: dict[str, int] = {}
+    updated_statuses: dict[str, BasicMaterialStatus] = {}
+
+    for mat_name, st in raw_statuses.items():
+        prev_st = prev_statuses.get(mat_name)
+        if before_owned is not None and mat_name in before_owned:
+            prev_qty = before_owned[mat_name]
+        elif prev_st is not None and prev_st.owned is not None:
+            prev_qty = prev_st.owned
+        elif mat_name in physical_fallback:
+            prev_qty = physical_fallback[mat_name]
+        else:
+            prev_qty = None
+
+        delta = 0
+        if mat_name in watched and st.owned is not None and prev_qty is not None:
+            delta = max(0, int(st.owned) - int(prev_qty))
+            if delta > 0:
+                real_gained[mat_name] = delta
+
+        prev_gap = (
+            prev_st.gap_demand
+            if prev_st is not None
+            else max(0, int(ctx.gatherable_net_gaps.get(mat_name, 0)))
+        )
+        updated_statuses[mat_name] = BasicMaterialStatus(
+            material=st.material,
+            scene=st.scene,
+            owned=st.owned,
+            cap=st.cap,
+            ratio=st.ratio,
+            is_full=st.is_full,
+            gap_demand=max(0, prev_gap - delta),
+        )
+        if st.owned is not None:
+            rsv = max(0, int(ctx.reserved_inventory.get(mat_name, 0)))
+            working_stock[mat_name] = max(0, int(st.owned) - rsv)
+
+    sync_working_stock_to_context(ctx, working_stock)
+    ctx.material_statuses = updated_statuses
+    ctx.all_raw_full = bool(updated_statuses) and all(
+        st.is_full for st in updated_statuses.values()
+    )
+    ctx.material_statuses_sampled = True
+    for mat_name, qty in real_gained.items():
+        if qty > 0:
+            ctx.gained_materials[mat_name] = ctx.gained_materials.get(mat_name, 0) + qty
+    return updated_statuses, real_gained
+
+
+def evaluate_scene_trigger(
+    statuses: Mapping[str, BasicMaterialStatus],
+    materials: Sequence[str],
+    *,
+    watermark_threshold: float = GATHER_WATERMARK_THRESHOLD,
+) -> tuple[bool, str]:
+    """根据负责原料水位与需求缺口判断子场景是否应触发；返回 `(should_trigger, skip_reason)`。"""
+    mat_statuses = [statuses[m] for m in materials if m in statuses]
+    if mat_statuses and all(st.is_full for st in mat_statuses):
+        return False, "warehouse_full"
+    needs_gather = any(
+        (not st.is_full)
+        and (
+            (st.ratio is not None and st.ratio < watermark_threshold)
+            or st.gap_demand > 0
+        )
+        for st in mat_statuses
+    )
+    if not needs_gather:
+        return False, "above_threshold_and_no_gap"
+    return True, ""
+
+
+def build_basic_material_grid_items(
+    statuses: Mapping[str, BasicMaterialStatus],
+) -> list[dict[str, Any]]:
+    """构造「资源」卡片 7 类基础原料进度网格条目（按 `LIVE_BASIC_MATERIAL_ORDER` 确定性排序）。"""
+    ordered_keys = [m for m in LIVE_BASIC_MATERIAL_ORDER if m in statuses]
+    for extra in statuses:
+        if extra not in ordered_keys:
+            ordered_keys.append(extra)
+
+    grid_items: list[dict[str, Any]] = []
+    for mat_name in ordered_keys:
+        st = statuses[mat_name]
+        item: dict[str, Any] = {
+            "id": f"raw_{mat_name}",
+            "label": f"{mat_name} ({st.scene})",
+            "value": (
+                f"{st.owned}/{st.cap}"
+                if (st.owned is not None and st.cap is not None)
+                else ("已满仓" if st.is_full else "待采样")
+            ),
+        }
+        if st.is_full:
+            item["badge"] = "已满仓"
+        elif st.gap_demand > 0:
+            item["badge"] = f"缺口 {st.gap_demand}"
+        if st.owned is not None and st.cap is not None and st.cap > 0:
+            item["progress"] = {
+                "current": st.owned,
+                "total": st.cap,
+                "label": "原料仓",
+            }
+        grid_items.append(item)
+    return grid_items
+
+
+def build_basic_material_grid(
+    statuses: Mapping[str, BasicMaterialStatus],
+    *,
+    columns: int = 3,
+) -> dict[str, Any] | None:
+    """构造符合 `LogModuleCard.vue` 契约的「资源」卡片 3 列基础原料进度网格。"""
+    items = build_basic_material_grid_items(statuses)
+    if not items:
+        return None
+    return {"columns": int(columns), "items": items}
+
+
+def build_resource_card_base_header_stats(
+    ctx: CycleContext,
+    *,
+    include_floater_fallback: bool = False,
+) -> list[dict[str, Any]]:
+    """构造「资源」卡片共享基础顶栏统计项（战力 / 金币 / 钻石 / 收集器，按需附带漂浮物兜底项）。"""
+    tb = ctx.top_bar
+    collector = ctx.collector
+    collector_label = "待巡检"
+    if collector is not None:
+        if collector.claimed:
+            collector_label = "已收取"
+        elif collector.degraded:
+            collector_label = "局部降级"
+        else:
+            collector_label = "无待收气泡"
+
+    header_stats: list[dict[str, Any]] = [
+        {
+            "label": "战力",
+            "value": (tb.power_text if tb and tb.power_text else "--"),
+            "color": "blue",
+        },
+        {
+            "label": "金币",
+            "value": (tb.gold_text if tb and tb.gold_text else "--"),
+        },
+        {
+            "label": "钻石",
+            "value": (tb.diamond_text if tb and tb.diamond_text else "--"),
+            "color": "blue",
+        },
+        {"label": "收集器", "value": collector_label},
+    ]
+
+    if include_floater_fallback:
+        floater = ctx.floater_result
+        if floater is None:
+            candidate = ctx.get_module_output("island.floater")
+            if isinstance(candidate, FloaterScanResult):
+                floater = candidate
+        floater_label = "待短扫"
+        if floater is not None:
+            if floater.scanned:
+                floater_label = f"已打捞 {floater.floaters_clicked} 个"
+            elif floater.skipped_reason:
+                floater_label = f"已跳过({floater.skipped_reason})"
+        header_stats.append({"label": "漂浮物", "value": floater_label})
+
+    return header_stats
+
+
+__all__ = [
+    "EpochMaterialCapCache",
+    "FULL_RED_BAR_MIN_R",
+    "FULL_RED_BAR_MIN_RATIO",
+    "FULL_RED_BAR_MIN_R_MINUS_B",
+    "FULL_RED_BAR_MIN_R_MINUS_G",
+    "GATHER_WATERMARK_THRESHOLD",
+    "LIVE_BASIC_MATERIAL_ORDER",
+    "RAW_MATERIAL_BAR_ROI",
+    "RESOURCE_STORAGE_CLOSE_X_PT",
+    "RESOURCE_STORAGE_LIST_ROI",
+    "RESOURCE_STORAGE_OPEN_PT",
+    "RESOURCE_STORAGE_TITLE_ROI",
+    "_has_red_full_progress_bar",
+    "build_basic_material_grid",
+    "build_basic_material_grid_items",
+    "build_resource_card_base_header_stats",
+    "clean_numeric_material_token",
+    "ensure_basic_material_statuses",
+    "evaluate_scene_trigger",
+    "extract_clean_integer_token",
+    "has_unbounded_pure_digit_material_lines",
+    "parse_basic_material_bar",
+    "parse_resource_storage_modal",
+    "probe_session_material_caps_if_needed",
+    "refresh_basic_material_statuses_after_return",
+]

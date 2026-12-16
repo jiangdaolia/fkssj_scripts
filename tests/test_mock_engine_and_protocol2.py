@@ -542,6 +542,7 @@ async def test_real_engine_zero_mock_pollution_on_rebind_capabilities_and_card_p
         def get_capabilities(self) -> dict[str, str]:
             return {
                 "island.basic": "connected",
+                "island.gather": "connected",
                 "island.factory": "connected",
                 "island.farm": "connected",
                 "welfare.free": "connected",

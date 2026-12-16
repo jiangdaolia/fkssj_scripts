@@ -69,6 +69,8 @@ class CycleOrchestrator:
         ship_depart_settle_s: float = 2.0,
         floater_scan_frames: int = 12,
         verify_hud_on_gather_return: bool = True,
+        gather_poll_interval_s: float = 60.0,
+        gather_max_dwell_s: float = 300.0,
         clock_fn: Callable[[], int] | None = None,
     ) -> None:
         self.registry = registry
@@ -87,6 +89,8 @@ class CycleOrchestrator:
         self.ship_depart_settle_s = float(ship_depart_settle_s)
         self.floater_scan_frames = int(floater_scan_frames)
         self.verify_hud_on_gather_return = bool(verify_hud_on_gather_return)
+        self.gather_poll_interval_s = max(0.0, float(gather_poll_interval_s))
+        self.gather_max_dwell_s = max(0.0, float(gather_max_dwell_s))
         self.clock_fn = clock_fn
 
     def _raise_if_interrupted(self, label: str) -> None:
@@ -267,6 +271,8 @@ class CycleOrchestrator:
             ship_depart_settle_s=self.ship_depart_settle_s,
             floater_scan_frames=self.floater_scan_frames,
             verify_hud_on_gather_return=self.verify_hud_on_gather_return,
+            gather_poll_interval_s=self.gather_poll_interval_s,
+            gather_max_dwell_s=self.gather_max_dwell_s,
             factory_loop_direction=factory_loop_direction,
             registered_module_ids=frozenset(self.registry.module_ids),
             completed_cycles=self.completed_cycles,

@@ -92,6 +92,52 @@ class DegradedModuleRecord:
     snapshot_path: str | None = None
 
 
+class EpochMaterialCapCache:
+    """绑定会话 epoch 生命周期的「资源储量」基础原料精确库存上限缓存，新 epoch 自动失效。"""
+
+    def __init__(self, epoch: str) -> None:
+        self._epoch = str(epoch)
+        self._caps: dict[str, int] = {}
+        self._probed: bool = False
+
+    @property
+    def epoch(self) -> str:
+        return self._epoch
+
+    def reset_for_epoch(self, new_epoch: str) -> None:
+        clean = str(new_epoch)
+        if clean != self._epoch:
+            self._epoch = clean
+            self._caps.clear()
+            self._probed = False
+
+    def ensure_epoch(self, epoch: str) -> None:
+        self.reset_for_epoch(epoch)
+
+    def is_probed(self, *, epoch: str | None = None) -> bool:
+        if epoch is not None:
+            self.ensure_epoch(epoch)
+        return self._probed
+
+    def mark_probed(self, *, epoch: str | None = None) -> None:
+        if epoch is not None:
+            self.ensure_epoch(epoch)
+        self._probed = True
+
+    def get_caps(self, *, epoch: str | None = None) -> dict[str, int]:
+        if epoch is not None:
+            self.ensure_epoch(epoch)
+        return dict(self._caps)
+
+    def set_caps(self, caps: Mapping[str, int], *, epoch: str | None = None) -> None:
+        if epoch is not None:
+            self.ensure_epoch(epoch)
+        cleaned = {str(k): int(v) for k, v in caps.items() if int(v) > 0}
+        if cleaned:
+            self._caps.update(cleaned)
+            self._probed = True
+
+
 class EpochDegradationRegistry:
     """严格绑定当前 epoch 内存的建筑位移与单模块局部降级注册表，新 epoch 自动清零。"""
 
@@ -320,6 +366,7 @@ class SafetyRuntime:
         self._startup_buffer_pending = startup_buffer_pending
 
         self.degradation = EpochDegradationRegistry(self.epoch)
+        self.material_cap_cache = EpochMaterialCapCache(self.epoch)
         self.run_status: str = "running"
         self._paused: bool = False
         self._stopped: bool = False
@@ -417,6 +464,7 @@ class SafetyRuntime:
     def reset_for_epoch(self, new_epoch: str) -> None:
         self.epoch = str(new_epoch)
         self.degradation.reset_for_epoch(self.epoch)
+        self.material_cap_cache.reset_for_epoch(self.epoch)
         self._requires_clean_hud_restart = True
         self.disconnect_attempts = 0
         self.kickoff_attempts = 0

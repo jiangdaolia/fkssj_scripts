@@ -475,7 +475,8 @@ def test_slice1_native_10_module_projection_role_card_degradation_alert_and_even
     ctx.floater_result = s6.floaters
     ctx.facility_bubbles = s6.facility_bubbles
     ctx.set_module_output("island.basic", s0)
-    ctx.set_module_output("island.gather", s3)
+    for run_item in s3.scene_runs:
+        ctx.set_module_output(f"island.gather.{run_item.config_key}", run_item)
     ctx.set_module_output("island.building.facility_bubbles", s6.facility_bubbles)
     ctx.set_module_output("island.cargo", s2.trade)
     ctx.set_module_output("guild.order", s2.guild)

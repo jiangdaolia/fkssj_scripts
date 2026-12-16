@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, Protocol, ru
 
 from backend.engine.capabilities import (
     CAPABILITY_ALIAS_TO_CANONICAL,
+    CARD_CAPABILITY_ALIASES,
     COMPOSITE_LOG_CARD_CAPABILITY_MODULES,
     LOG_CARD_TO_CAPABILITY_MODULE,
 )
@@ -43,13 +44,14 @@ STAGE_EXECUTION_ORDER: tuple[StageSlot, ...] = (
 
 
 def _infer_primary_card_for_module(module_id: str, capability_id: str) -> str:
-    if module_id == "island.gather" or capability_id == "island.gather":
-        return "资源"
     for card_name, sub_mods in COMPOSITE_LOG_CARD_CAPABILITY_MODULES.items():
         if module_id in sub_mods or capability_id in sub_mods:
             return card_name
     for card_name, primary_mod in LOG_CARD_TO_CAPABILITY_MODULE.items():
         if primary_mod in (module_id, capability_id):
+            return card_name
+    for card_name, aliases in CARD_CAPABILITY_ALIASES.items():
+        if module_id in aliases or capability_id in aliases:
             return card_name
     return ""
 

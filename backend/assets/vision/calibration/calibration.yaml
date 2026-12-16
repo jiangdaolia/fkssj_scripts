@@ -69,10 +69,10 @@ forbidden_click_zones:
     y2: 1005
     reason: 原料自选包使用按钮
   - name: resource_storage_fill_all
-    x1: 680
-    y1: 1395
-    x2: 818
-    y2: 1448
+    x1: 655
+    y1: 1390
+    x2: 820
+    y2: 1462
     reason: 资源储量弹窗一键补满付费按钮
 
 hud_exclusion_rects:

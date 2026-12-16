@@ -142,7 +142,7 @@ DEFAULT_FORBIDDEN_CLICK_ZONES: tuple[ForbiddenClickZone, ...] = (
     ForbiddenClickZone("resident_active_refresh", 730, 1515, 845, 1615, "居民订单主动刷新按钮"),
     ForbiddenClickZone("trial_sweep_diamond_btn", 675, 595, 855, 705, "试炼副本钻石扫荡按钮"),
     ForbiddenClickZone("material_selectable_pack_use", 650, 910, 825, 1005, "原料自选包使用按钮"),
-    ForbiddenClickZone("resource_storage_fill_all", 680, 1395, 818, 1448, "资源储量弹窗一键补满付费按钮"),
+    ForbiddenClickZone("resource_storage_fill_all", 655, 1390, 820, 1462, "资源储量弹窗一键补满付费按钮"),
 )
 
 DEFAULT_PANEL_ITEM_SCALES: dict[str, float] = {

@@ -334,6 +334,7 @@ class CardAssembler:
         merged_kv: list[dict[str, Any]] = []
         merged_tables: list[dict[str, Any]] = []
         merged_grid_items: list[dict[str, Any]] = []
+        seen_grid_ids: set[str] = set()
         grid_columns = 3
         grid_label = ""
         merged_meta: dict[str, Any] = {}
@@ -386,6 +387,11 @@ class CardAssembler:
                     grid_label = str(c.grid["label"])
                 for item in c.grid.get("items") or ():
                     if isinstance(item, Mapping):
+                        item_id = str(item.get("id") or "")
+                        if item_id and item_id in seen_grid_ids:
+                            continue
+                        if item_id:
+                            seen_grid_ids.add(item_id)
                         merged_grid_items.append(copy.deepcopy(dict(item)))
             if c.meta:
                 merged_meta.update(copy.deepcopy(c.meta))

@@ -151,10 +151,24 @@
     "antique": "antique.core"
   },
   "compositeSections": {
-    "guild:联盟": ["guild.order", "guild.aidAndTech"]
+    "guild:联盟": ["guild.order", "guild.aidAndTech"],
+    "island:采集": [
+      "island.gather.salvage",
+      "island.gather.fishing",
+      "island.gather.diving",
+      "island.floater",
+      "island.gather.enhance",
+      "island.gather.extra"
+    ]
   },
   "compositeLogCards": {
     "联盟": ["guild.order", "guild.aidAndTech", "guild.fortification"],
-    "海兽": ["island.pet.breed", "island.pet.combat"]
+    "海兽": ["island.pet.breed", "island.pet.combat"],
+    "资源": [
+      "island.gather.salvage",
+      "island.gather.fishing",
+      "island.gather.diving",
+      "island.floater"
+    ]
   }
 }

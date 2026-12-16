@@ -234,7 +234,10 @@ describe('Schema 声明式引擎、双向同步、@派生、NFKC 搜索与最小
       'island.building': 'connected',
       'island.factory': 'connected',
       'island.farm': 'connected',
-      'island.gather': 'connected',
+      'island.gather.salvage': 'connected',
+      'island.gather.fishing': 'connected',
+      'island.gather.diving': 'connected',
+      'island.floater': 'connected',
       'island.resident': 'connected',
       'island.cargo': 'connected',
       'guild.order': 'connected',
@@ -247,6 +250,10 @@ describe('Schema 声明式引擎、双向同步、@派生、NFKC 搜索与最小
     )
     expect(formatCapabilityBadgeText(getSectionCapability(realCaps, 'island', '工厂'))).toBe(
       '已实现'
+    )
+    expect(getSectionCapability(realCaps, 'island', '采集')).toBe('partial')
+    expect(formatCapabilityBadgeText(getSectionCapability(realCaps, 'island', '采集'))).toBe(
+      '部分实现'
     )
     expect(formatCapabilityBadgeText(getSectionCapability(realCaps, 'guild', '联盟'))).toBe(
       '部分实现'
@@ -330,5 +337,42 @@ describe('Schema 声明式引擎、双向同步、@派生、NFKC 搜索与最小
     expect(aliasedCaps.demandSources.trade).toBe('connected')
     expect(aliasedCaps.logCards['贸易港口']).toBe('connected')
     expect(aliasedCaps.logCards['联盟']).toBe('connected')
+
+    // 方案 6A：island:采集 复合分组与「资源」复合卡片三态聚合 + 防 island.basic 别名短路 + island.gather/resources 兼容别名
+    const basicOnlyCaps = deriveAccountCapabilitiesFromModules('wechat_vision', {
+      'island.basic': 'connected',
+    })
+    expect(basicOnlyCaps.logCards['登录与连接']).toBe('connected')
+    expect(basicOnlyCaps.logCards['资源']).toBe('unimplemented')
+    expect(basicOnlyCaps.sections['island:采集']).toBe('unimplemented')
+
+    const gatherSubsetCaps = deriveAccountCapabilitiesFromModules('wechat_vision', {
+      'island.basic': 'connected',
+      'island.gather.salvage': 'connected',
+      'island.floater': 'connected',
+    })
+    expect(gatherSubsetCaps.sections['island:采集']).toBe('partial')
+    expect(formatCapabilityBadgeText(gatherSubsetCaps.sections['island:采集'])).toBe('部分实现')
+    expect(gatherSubsetCaps.logCards['资源']).toBe('partial')
+
+    const fourGatherCaps = deriveAccountCapabilitiesFromModules('wechat_vision', {
+      'island.basic': 'connected',
+      'island.gather.salvage': 'connected',
+      'island.gather.fishing': 'connected',
+      'island.gather.diving': 'connected',
+      'island.floater': 'connected',
+    })
+    expect(fourGatherCaps.sections['island:采集']).toBe('partial')
+    expect(fourGatherCaps.logCards['资源']).toBe('connected')
+
+    const legacyGatherAliasCaps = deriveAccountCapabilitiesFromModules('wechat_vision', {
+      'island.gather': 'connected',
+    })
+    expect(legacyGatherAliasCaps.logCards['资源']).toBe('connected')
+
+    const legacyResourcesAliasCaps = deriveAccountCapabilitiesFromModules('wechat_vision', {
+      resources: 'connected',
+    })
+    expect(legacyResourcesAliasCaps.logCards['资源']).toBe('connected')
   })
 })

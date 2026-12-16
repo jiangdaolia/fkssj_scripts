@@ -1,10 +1,12 @@
-"""外海漂浮物低频短扫可插拔玩法模块（`island.floater`，ADR-0009）。
+"""外海漂浮物低频短扫可插拔玩法模块（`island.floater`，ADR-0009 / ADR-0011）。
 
 职责边界：
-- 归属九大玩法域 `island`，通过 `capability_id="island.gather"` 共享父能力键（不污染 56 项规范能力键集合）；
+- 归属九大玩法域 `island`，以自身一等能力键 `island.floater` 参与 `island:采集` 与「资源」复合能力聚合；
 - 挂载于 `StageSlot.PERIPHERAL`（阶段 6 独立低频槽位），与阶段 3 的 7 行基础原料满仓状态协同短路；
+- 当阶段 3 三个主动补采开关均关闭、上下文尚未采样 `material_statuses` 时，在 `should_run` 中按需只读调用
+  `ensure_basic_material_statuses(ctx)` 补采共享水位，确保 7 类基础原料全满仓时仍准确短路；
 - 未满仓且满 15 分钟冷却时开启 6 FPS `SCStream` + `FloaterDetector` 波纹复核安全带打捞，退出必关流；
-- 每次动态点击均强制通过 9 类付费硬黑名单校验，并将 `CardContribution` 精准定向至「资源」卡片。
+- 每次动态点击均强制通过付费硬黑名单校验，并将 `CardContribution` 精准定向至「资源」卡片。
 """
 
 from __future__ import annotations
@@ -23,6 +25,11 @@ from backend.engine.core.contracts import (
     StageSlot,
 )
 from backend.engine.mock_engine import SHANGHAI_TZ
+from backend.engine.modules.island.gather.materials import (
+    build_basic_material_grid,
+    build_resource_card_base_header_stats,
+    ensure_basic_material_statuses,
+)
 from backend.engine.pipeline_types import FloaterScanResult
 from backend.vision.calibration import check_forbidden_click
 from backend.vision.ports import OperationInterruptedError
@@ -47,11 +54,10 @@ def _format_shanghai_hhmmss(ts_ms: int | None) -> str:
 
 
 class IslandFloaterModule(BaseGameplayModule):
-    """外海动态漂浮物 15 分钟低频短扫可插拔模块（共享 `island.gather` 能力键，贡献「资源」卡片）。"""
+    """外海动态漂浮物 15 分钟低频短扫一等玩法模块（`island.floater`，贡献「资源」卡片）。"""
 
     descriptor = ModuleDescriptor(
         module_id="island.floater",
-        capability_id="island.gather",
         domain="island",
         target_card="资源",
         stage_slots=(StageSlot.PERIPHERAL,),
@@ -153,20 +159,31 @@ class IslandFloaterModule(BaseGameplayModule):
             return False, "网页配置未开启外海漂浮物打捞"
 
         next_due = self._resolve_next_due_ms(ctx)
-
-        if self._is_warehouse_full(ctx) and not self._collect_when_full(ctx):
-            self._record_result(
-                ctx,
-                FloaterScanResult(
-                    enabled=True,
-                    scanned=False,
-                    skipped_reason="warehouse_full",
-                    next_due_at_ms=next_due,
-                ),
-            )
-            return False, "七类基础原料已满仓，跳过外海漂浮物扫描"
-
         now_ms = ctx.now_ms()
+        collect_when_full = self._collect_when_full(ctx)
+
+        if not collect_when_full:
+            if (
+                not self._is_warehouse_full(ctx)
+                and not ctx.material_statuses_sampled
+                and len(ctx.material_statuses) < BASIC_RAW_MATERIAL_COUNT
+                and ctx.ports is not None
+                and (next_due is None or now_ms >= next_due)
+            ):
+                ensure_basic_material_statuses(ctx, label_prefix="floater")
+
+            if self._is_warehouse_full(ctx):
+                self._record_result(
+                    ctx,
+                    FloaterScanResult(
+                        enabled=True,
+                        scanned=False,
+                        skipped_reason="warehouse_full",
+                        next_due_at_ms=next_due,
+                    ),
+                )
+                return False, "七类基础原料已满仓，跳过外海漂浮物扫描"
+
         if next_due is not None and now_ms < next_due:
             self._record_result(
                 ctx,
@@ -305,7 +322,10 @@ class IslandFloaterModule(BaseGameplayModule):
                 "title": latest_title,
                 "desc": latest_desc,
             },
-            header_stats=[{"label": "漂浮物", "value": floater_label}],
+            header_stats=[
+                *build_resource_card_base_header_stats(ctx, include_floater_fallback=False),
+                {"label": "漂浮物", "value": floater_label},
+            ],
             kv_list=[
                 {
                     "label": "外海漂浮物冷却",
@@ -316,6 +336,7 @@ class IslandFloaterModule(BaseGameplayModule):
                     ),
                 }
             ],
+            grid=build_basic_material_grid(ctx.material_statuses),
         )
 
 
