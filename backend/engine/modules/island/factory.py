@@ -82,6 +82,7 @@ from backend.engine.modules.island._supply_helpers import (
     safe_drag,
     sleep_interruptible,
 )
+from backend.engine.modules.island._vision_helpers import sleep_preemptible
 from backend.engine.idle_restock_planner import (
     DEFAULT_IDLE_RESTOCK_MAX_ROUNDS,
     EXCLUDED_IDLE_RESTOCK_BUILDINGS,
@@ -755,6 +756,14 @@ def _resolve_effective_instant_items(
 _HUMAN_YIELD_SIGNALS: frozenset[str] = frozenset(
     {
         "human_input",
+        "human_yield",
+        "user_input",
+        "human_takeover",
+        "manual_pause",
+        "window_closed",
+        "screen_locked",
+        "emergency_stop",
+        "takeover_pending",
         "foreground_lost",
         "startup_human_active",
         "wake_background_not_idle",
@@ -762,19 +771,31 @@ _HUMAN_YIELD_SIGNALS: frozenset[str] = frozenset(
 )
 
 
+def _factory_human_yield_guard(phase_fn):
+    """工厂系列任务 enter/execute/withdraw 共享硬中断守卫：捕获人工退让硬中断即原子清零动态账本。"""
+
+    @functools.wraps(phase_fn)
+    async def _wrapper(self, ctx, *args, **kwargs):
+        try:
+            return await phase_fn(self, ctx, *args, **kwargs)
+        except OperationInterruptedError as exc:
+            if getattr(exc, "signal_kind", "") in _HUMAN_YIELD_SIGNALS:
+                invalidate_factory_progress_on_human_yield(ctx)
+            raise
+
+    return _wrapper
+
+
 def _factory_execute_guard(execute_fn):
     """工厂系列任务 execute 共享守卫：解析进度账本 + 同步当日校准 + 人工退让清零动态账本（ADR-0016）。"""
+
+    guarded = _factory_human_yield_guard(execute_fn)
 
     @functools.wraps(execute_fn)
     async def _wrapper(self, ctx, *, entry, session=None):
         state = resolve_factory_progress_state(ctx)
         _sync_factory_daily_calibration_fac(ctx, state)
-        try:
-            return await execute_fn(self, ctx, entry=entry, session=session)
-        except OperationInterruptedError as exc:
-            if getattr(exc, "signal_kind", "") in _HUMAN_YIELD_SIGNALS:
-                invalidate_factory_progress_on_human_yield(ctx)
-            raise
+        return await guarded(self, ctx, entry=entry, session=session)
 
     return _wrapper
 
@@ -798,15 +819,19 @@ def _sync_factory_daily_calibration_fac(
         fixed_secs = float(raw_cal.total_fixed_reduction_secs)
         speed_ratio = float(raw_cal.speed_bonus_ratio)
     elif isinstance(raw_cal, Mapping):
-        red_raw = raw_cal.get("total_fixed_reduction_secs") or raw_cal.get(
-            "totalFixedReductionSecs"
-        ) or raw_cal.get("seconds")
+        red_raw = raw_cal.get("total_fixed_reduction_secs")
+        if red_raw is None:
+            red_raw = raw_cal.get("totalFixedReductionSecs")
+        if red_raw is None:
+            red_raw = raw_cal.get("seconds")
         if red_raw is not None:
             try:
                 fixed_secs = float(red_raw)
             except (TypeError, ValueError):
                 fixed_secs = None
-        ratio_raw = raw_cal.get("speed_bonus_ratio") or raw_cal.get("speedBonusRatio")
+        ratio_raw = raw_cal.get("speed_bonus_ratio")
+        if ratio_raw is None:
+            ratio_raw = raw_cal.get("speedBonusRatio")
         if ratio_raw is not None:
             try:
                 speed_ratio = float(ratio_raw)
@@ -1282,6 +1307,7 @@ class FactoryCollectTask(BaseAutonomousTask):
             return TaskEligibility.disabled("网页配置工厂总开关未开启")
         return TaskEligibility.runnable()
 
+    @_factory_human_yield_guard
     async def enter(
         self,
         ctx: TaskExecutionContext,
@@ -1894,6 +1920,7 @@ class FactoryCollectTask(BaseAutonomousTask):
             event=event,
         )
 
+    @_factory_human_yield_guard
     async def withdraw(
         self,
         ctx: TaskExecutionContext,
@@ -2255,6 +2282,7 @@ def _try_click_produce_once_fac(
             is_instant=True,
             now_ms=ctx.now_ms(),
             recipes=ctx.recipes,
+            yield_qty=produced,
         )
         persist_factory_progress_state(ctx, prog_state)
         return (
@@ -2303,6 +2331,7 @@ def _try_click_produce_once_fac(
                 now_ms=ctx.now_ms(),
                 slot1_remaining_s=float(rem_secs) if rem_secs > 0 else None,
                 recipes=ctx.recipes,
+                ingredients=dict(node.ingredients),
             )
             persist_factory_progress_state(ctx, prog_state)
         return (
@@ -2335,6 +2364,7 @@ class FactoryProduceTask(BaseAutonomousTask):
             return TaskEligibility.disabled("网页配置工厂排产开关未开启")
         return TaskEligibility.runnable()
 
+    @_factory_human_yield_guard
     async def enter(
         self,
         ctx: TaskExecutionContext,
@@ -3502,6 +3532,7 @@ class FactoryProduceTask(BaseAutonomousTask):
             event=event,
         )
 
+    @_factory_human_yield_guard
     async def withdraw(
         self,
         ctx: TaskExecutionContext,
@@ -3807,10 +3838,8 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
     descriptor: TaskDescriptor = _FACTORY_IDLE_RESTOCK_DESCRIPTOR
 
     def __init__(self, *, max_rounds: int = DEFAULT_IDLE_RESTOCK_MAX_ROUNDS) -> None:
+        # 保留向后兼容构造参数；单轮早已固定为 1 圈 `<` 遍历，不再使用多圈折返。
         self._max_rounds = max(1, int(max_rounds))
-
-    def _resolve_max_rounds(self) -> int:
-        return self._max_rounds
 
     def evaluate_eligibility(self, view: EligibilityView) -> TaskEligibility:
         proj = _resolve_projection_fac(view)
@@ -3826,6 +3855,7 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
             )
         return TaskEligibility.runnable()
 
+    @_factory_human_yield_guard
     async def enter(
         self,
         ctx: TaskExecutionContext,
@@ -4036,7 +4066,6 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
         rounds_executed = 0
 
         state = resolve_factory_progress_state(ctx)
-        _sync_factory_daily_calibration_fac(ctx, state)
         _enrich_instant_items_from_daily_fac(ctx, state, effective_instant_items)
         first_pass = (not state.dynamic.calibrated) or (state.dynamic.dirty_reason is not None)
 
@@ -4050,13 +4079,19 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
         def _claim_instant_stay_bubble_fac(
             official_name: str,
             node: RecipeNode,
-        ) -> int:
-            """当页秒产停留固定 10 秒后收取可领取气泡并同步共享账本（无完工进展返回 0）。"""
+        ) -> tuple[int, CapturedFrame | None, bool]:
+            """当页秒产停留固定 10 秒后收取可领取气泡并同步共享账本。
+
+            返回 `(produced, latest_frame, preempted)`：
+            - `produced` 为实际收取件数（0 表示无完工进展或已抢占）；
+            - `latest_frame` 为等待/收取后的最新帧（抢占时可为 None）；
+            - `preempted` 为 True 表示等待期间命中软抢占/人工退让硬中断，上层应立即停止循环并撤退。
+            """
             nonlocal preempted_now
-            sleep_interruptible(ctx, _instant_stay_interval_s_fac(ctx))  # type: ignore[arg-type]
-            if ctx.should_preempt():
+            soft_preempted = sleep_preemptible(ctx, _instant_stay_interval_s_fac(ctx))
+            if soft_preempted or ctx.should_preempt():
                 preempted_now = True
-                return 0
+                return 0, None, True
             frame = capture_frame(ctx)  # type: ignore[arg-type]
             _dismiss_shortage_modal_fac(ctx, frame)
             claim_lines = ocr_roi(
@@ -4064,7 +4099,7 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
             )
             claim_text = "".join(line.text for line in claim_lines)
             if "可领取" not in claim_text and "领取" not in claim_text:
-                return 0
+                return 0, frame, False
             _click_verified_fac(
                 ctx,
                 frame,
@@ -4076,16 +4111,28 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                 settle_s=0.0,
             )
             produced = max(1, node.yield_per_batch)
+            # 成功收取后从账本在产队列弹出已领取的秒产品项，避免残留旧槽位误导下一轮 0 点击跳过判定
+            prev = state.dynamic.buildings.get(official_name)
+            observed_queue_slots = None
+            if prev is not None:
+                slots = list(prev.queue_slots)
+                try:
+                    slots.remove(node.item)
+                except ValueError:
+                    pass
+                observed_queue_slots = tuple(slots)
             record_building_action_mutation(
                 state,
                 building=official_name,
                 item=node.item,
                 is_instant=True,
                 now_ms=ctx.now_ms(),
+                observed_queue_slots=observed_queue_slots,
                 recipes=ctx.recipes,
+                yield_qty=produced,
             )
             persist_factory_progress_state(ctx, state)
-            return produced
+            return produced, frame, False
 
         def _service_building_actions_in_place(
             official_name: str,
@@ -4097,6 +4144,7 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
         ) -> tuple[int, bool]:
             """在当页完成该厂秒产 10 秒间隔循环 + 长耗时排满可用队列槽（挂起刚性缺口礼让末槽）。"""
             nonlocal consecutive_no_change, no_change_attempts, no_change_limit_hit, preempted_now
+            nonlocal current_frame
             bldg_ordered_recipes = ordered_recipes_for_building(
                 ctx.recipes, official_name
             )
@@ -4244,9 +4292,13 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
 
                     if outcome == "queued_long" and is_inst:
                         # 秒产已入队但尚未可领取：当页停留 10 秒收取并续排，直至达标/满槽/缺料或连续无进展
-                        claimed_n = _claim_instant_stay_bubble_fac(
-                            official_name, node
+                        claimed_n, latest_frame, wait_preempted = (
+                            _claim_instant_stay_bubble_fac(official_name, node)
                         )
+                        if latest_frame is not None:
+                            current_frame = latest_frame
+                        if wait_preempted:
+                            break
                         if claimed_n > 0:
                             consecutive_no_change = 0
                             step_deltas = {}
@@ -4278,7 +4330,29 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                                     newly_observed_instant.add(action.item)
                             continue
 
-                        # 连续 10 秒无完工进展：留在队列，留待下波循环自然消化
+                        # 连续 10 秒无完工进展：按常规长耗时入队口径扣减原料并同步共享账本，避免残留幻影原料
+                        consecutive_no_change = 0
+                        if ev is not None:
+                            action_evidences.append(ev)
+                        produced = max(1, node.yield_per_batch)
+                        step_deltas = {}
+                        for ing_name, req_qty in node.ingredients:
+                            if req_qty > 0:
+                                working_inventory[ing_name] = max(
+                                    0, working_inventory.get(ing_name, 0) - req_qty
+                                )
+                                step_deltas[ing_name] = (
+                                    step_deltas.get(ing_name, 0) - req_qty
+                                )
+                        produced_qty += produced
+                        working_in_progress[action.item] = (
+                            working_in_progress.get(action.item, 0) + produced
+                        )
+                        new_free = max(0, cur_free - 1)
+                        free_slots_by_building[official_name] = new_free
+                        long_restocked[action.item] = (
+                            long_restocked.get(action.item, 0) + produced
+                        )
                         record_building_action_mutation(
                             state,
                             building=official_name,
@@ -4286,15 +4360,15 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                             is_instant=False,
                             now_ms=ctx.now_ms(),
                             recipes=ctx.recipes,
+                            ingredients=dict(node.ingredients),
                         )
                         persist_factory_progress_state(ctx, state)
-                        working_in_progress[action.item] = (
-                            working_in_progress.get(action.item, 0) + 1
-                        )
-                        free_slots_by_building[official_name] = max(0, cur_free - 1)
-                        long_restocked[action.item] = (
-                            long_restocked.get(action.item, 0) + 1
-                        )
+                        if ctx.ledger is not None:
+                            ctx.ledger.record_stock_delta(
+                                step_deltas,
+                                in_progress_deltas={action.item: produced},
+                                free_slots_patch={official_name: new_free},
+                            )
                         break
 
                     # 长耗时项：入队并扣减原料
@@ -5136,6 +5210,7 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
             event=event,
         )
 
+    @_factory_human_yield_guard
     async def withdraw(
         self,
         ctx: TaskExecutionContext,

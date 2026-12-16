@@ -124,17 +124,22 @@ def init_factory_progress_store(
     progress_state_dir: str | None,
     ports: Any,
     db_path: Path | None,
+    is_live_run: bool | None = None,
 ) -> FactoryProgressStore | None:
     """按 ADR-0016 持久化隔离边界初始化工厂进度账本磁盘存储。
 
     - 显式传入 `progress_state_dir` 时始终使用该目录；
-    - 真实 macOS 实机运行（`ports is None`）且存在 `db_path` 时默认落盘
+    - `progress_state_dir` 为 `None` 时，若 `is_live_run is True` 且存在 `db_path` 则默认落盘
       `Path(db_path).resolve().parent / "runtime_cache"`（独立 JSON，绝不写 console.db）；
-    - 离线测试（`ports is not None`）且未显式传入时仅内存（返回 None）。
+    - 离线测试（`ports is not None` 或显式 `is_live_run=False`）且未显式传入时仅内存（返回 None）。
+
+    `is_live_run` 为 `None` 时按旧 `ports` 参数向后兼容推断（`ports is None` 视为真机）。
     """
     if progress_state_dir:
         return FactoryProgressStore(Path(progress_state_dir).expanduser())
-    if ports is None and db_path is not None:
+    if is_live_run is None:
+        is_live_run = ports is None
+    if is_live_run and db_path is not None:
         resolved = Path(db_path).expanduser().resolve()
         return FactoryProgressStore(resolved.parent / "runtime_cache")
     return None

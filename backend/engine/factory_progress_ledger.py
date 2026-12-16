@@ -64,6 +64,8 @@ class BuildingProgressProjection:
     next_completion_ms: int | None
     slot1_is_instant: bool
     has_pending_completion: bool
+    # 是否有预期完工可收、存在空槽可继续排产，或第 1 槽为秒产（对标 Issue #134 契约）
+    has_actionable_work: bool = False
 
 
 @dataclass(frozen=True)
@@ -161,11 +163,13 @@ def project_building_progress(
             remaining.extend(slots[index:])
             next_ms = now_ms + int((duration - elapsed) * 1000)
             break
+    remaining = tuple(remaining)
+    free = max(0, bldg_state.queue_capacity - len(remaining))
     return BuildingProgressProjection(
         bldg_state.official_name,
         completed,
-        tuple(remaining),
-        max(0, bldg_state.queue_capacity - len(remaining)),
+        remaining,
+        free,
         next_ms,
         bool(
             slots
@@ -177,7 +181,28 @@ def project_building_progress(
             )
         ),
         bool(completed),
+        bool(completed) or bool(remaining) or free > 0,
     )
+
+
+def project_all_factories(
+    state,
+    *,
+    now_ms: int,
+    recipes=None,
+    observed_instant_items=None,
+) -> dict[str, BuildingProgressProjection]:
+    """为全部已记录建筑推导进度投影（对标 Issue #134 契约 `project_all_factories`）。"""
+    return {
+        building: project_building_progress(
+            bldg,
+            state.daily,
+            now_ms=now_ms,
+            recipes=recipes,
+            observed_instant_items=observed_instant_items,
+        )
+        for building, bldg in state.dynamic.buildings.items()
+    }
 
 
 def should_skip_factory_visit(
@@ -258,14 +283,16 @@ def reconcile_building_visit_queue_delta(
         cur[item] = cur.get(item, 0) + 1
     done = {i: n - cur.get(i, 0) for i, n in old.items() if n > cur.get(i, 0)}
     credited = {}
+    # `done` 已天然只包含「队列自然出队推进」的减少量；当 `claimed_finished` 为 True
+    # 时同样按减少量结算（首遍显式收取的完工件数由调用方经详情卡真值同步入库）。
+    # 这里不再依赖 `claimed_finished or prev` 的恒真短路：只要存在减少量即入账。
     for item, count in done.items():
-        if claimed_finished or prev:
-            before = state.dynamic.stock.get(item, 0)
-            cap = (recipes or DEFAULT_RECIPE_CATALOG).get(item)
-            state.dynamic.stock[item] = min(
-                cap.stock_cap if cap else DEFAULT_NATIVE_STOCK_CAP, before + count
-            )
-            credited[item] = state.dynamic.stock[item] - before
+        before = state.dynamic.stock.get(item, 0)
+        cap = (recipes or DEFAULT_RECIPE_CATALOG).get(item)
+        state.dynamic.stock[item] = min(
+            cap.stock_cap if cap else DEFAULT_NATIVE_STOCK_CAP, before + count
+        )
+        credited[item] = state.dynamic.stock[item] - before
     drift = any(n > old.get(i, 0) for i, n in cur.items())
     state.dynamic.buildings[building] = BuildingQueueState(
         building,
@@ -317,11 +344,29 @@ def record_building_action_mutation(
     observed_queue_slots=None,
     slot1_remaining_s=None,
     recipes=None,
+    ingredients: Mapping[str, int] | None = None,
+    yield_qty: int = 1,
+    deduct_ingredients: bool = True,
 ):
     cap = (recipes or DEFAULT_RECIPE_CATALOG).get(item)
     stock_cap = cap.stock_cap if cap else DEFAULT_NATIVE_STOCK_CAP
+
+    if deduct_ingredients:
+        node = (recipes or DEFAULT_RECIPE_CATALOG).get(item)
+        source = ingredients
+        if source is None and node is not None:
+            source = dict(node.ingredients)
+        if source:
+            for ing_name, req_qty in source.items():
+                tracked = state.dynamic.stock.get(ing_name)
+                if tracked is None or int(req_qty) <= 0:
+                    # 只扣已追踪的库存键，绝不凭空制造负数
+                    continue
+                state.dynamic.stock[ing_name] = max(0, tracked - int(req_qty))
+
     if is_instant:
-        state.dynamic.stock[item] = min(stock_cap, state.dynamic.stock.get(item, 0) + 1)
+        produced = max(1, int(yield_qty))
+        state.dynamic.stock[item] = min(stock_cap, state.dynamic.stock.get(item, 0) + produced)
     prev = state.dynamic.buildings.get(building)
     slots = list(
         observed_queue_slots
@@ -394,7 +439,15 @@ class FactoryProgressStore:
             }
             dyn = raw["dynamic"]
             dyn["buildings"] = {
-                k: BuildingQueueState(**v) for k, v in dyn["buildings"].items()
+                k: BuildingQueueState(
+                    official_name=str(v.get("official_name") or k),
+                    queue_slots=tuple(v.get("queue_slots") or ()),
+                    slot1_remaining_s=v.get("slot1_remaining_s"),
+                    recorded_at_ms=int(v.get("recorded_at_ms") or 0),
+                    queue_capacity=int(v.get("queue_capacity") or 6),
+                    level=v.get("level"),
+                )
+                for k, v in dyn["buildings"].items()
             }
             state = AccountFactoryProgressState(
                 int(account_id), d, FactoryDynamicProgress(**dyn)

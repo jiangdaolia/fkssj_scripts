@@ -1418,6 +1418,11 @@ def run_task_command(
             progress_state_dir=getattr(args, "progress_state_dir", None),
             ports=active_ports,
             db_path=source_db_path,
+            is_live_run=(
+                ports is None
+                and not getattr(args, "frame", None)
+                and not getattr(args, "dry_run", False)
+            ),
         )
         task_ctx.factory_progress_store = factory_progress_store
         ledger.bind_factory_progress_consumer(

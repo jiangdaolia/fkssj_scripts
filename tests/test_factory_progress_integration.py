@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -16,13 +17,18 @@ from backend.engine.factory_progress_ledger import (
     BuildingQueueState,
     FactoryDailyCalibration,
     FactoryDynamicProgress,
+    FactoryProgressStore,
 )
 from backend.engine.idle_restock_planner import resolve_idle_restock_targets
 from backend.engine.modules.island import factory as factory_mod
+from backend.engine.protocol import EngineSink
+from backend.engine.real_engine import RealExecutionEngine
 from backend.engine.recipe_dag import normalize_factory_to_official
 from backend.schema.assets import load_static_asset_bundle
+from backend.store.database import StateStore
 from backend.vision.ports import OperationInterruptedError, OcrLine
 from backend.vision.templates import VisionTemplateStore
+from backend.vision.testing import build_offline_platform_ports
 from tests.helpers.task_contract_matrix import (
     build_contract_offline_context,
     synthesize_clean_hud_frame,
@@ -509,3 +515,183 @@ def test_factory_collect_second_pass_zero_click_shares_progress_ledger() -> None
     assert rep2.ok is True
     # 次轮共享已校准账本：0 次 inspect_recipe
     assert click_stats["inspect"] == 0
+
+
+# ===========================================================================
+# PR #136 双轴审查回归：当页秒产无完工进展原料扣减 / 50ms 软抢占 / 人工退让 enter-withdraw 清零 / 真机引擎接线
+# ===========================================================================
+
+
+def test_idle_restock_instant_queued_no_claim_deducts_ingredients_and_syncs_queue() -> None:
+    """秒产已入队但 10s 后仍未可领取（claimed_n == 0）：像常规长耗时入队一样扣原料并同步共享账本。"""
+    ring = [("材料厂", 1)]
+    reg, harness, ui, click_stats = _build_progress_ledger_factory_harness(
+        ring=ring,
+        keep_stock=3,
+        stock_by_recipe={"碎布": 2000, "木材": 2000, "塑料": 2000, "布匹": 0, "淡水": 3},
+        instant_items={"布匹"},
+        claim_delay_s=999.0,
+    )
+    unit = reg.get_task_unit("island.factory:idle_restock")
+    assert unit is not None
+    runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+
+    rep = asyncio.run(
+        runner.run_task_unit(
+            unit,
+            harness.ctx,
+            no_deps=True,
+            inject_stock={"碎布": 2000, "木材": 2000, "塑料": 2000, "布匹": 0, "淡水": 3},
+            inject_facts={
+                factory_mod.FACT_BASIC_FIXED_REDUCTION: {
+                    "value": {"predicted_instant_items": ["布匹"]},
+                    "scope": "daily",
+                },
+            },
+        )
+    )
+    assert rep.ok is True
+
+    state = harness.ctx.factory_progress_state
+    assert state is not None
+    # 共享账本：原料扣减 + 在产队列入账，绝不残留幻影原料
+    assert harness.ctx.ledger is not None
+    assert harness.ctx.ledger.stock.get("碎布", 0) < 2000
+    assert harness.ctx.ledger.in_progress.get("布匹", 0) >= 1
+    # 动态进度账本：入队留待下波自然消化
+    assert "布匹" in state.dynamic.buildings["材料厂"].queue_slots
+    out = harness.ctx.get_module_output("island.factory:idle_restock")
+    assert isinstance(out, dict)
+    assert out.get("long_restocked", {}).get("布匹", 0) >= 1
+
+
+def test_idle_restock_instant_ten_second_wait_soft_preempt_returns_early() -> None:
+    """当页秒产 10s 等待期间 50ms 软抢占立即返回：虚拟时钟推进远小于 10.0s，且软抢占不误清动态账本。"""
+    ring = [("材料厂", 1)]
+    reg, harness, ui, click_stats = _build_progress_ledger_factory_harness(
+        ring=ring,
+        keep_stock=3,
+        stock_by_recipe={"碎布": 2000, "木材": 2000, "塑料": 2000, "布匹": 0, "淡水": 3},
+        instant_items={"布匹"},
+        claim_delay_s=10.0,
+    )
+    unit = reg.get_task_unit("island.factory:idle_restock")
+    assert unit is not None
+    runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+
+    # 排产入队后立即触发外层高优任务软抢占
+    harness.ctx.bind_task_execution_hooks(
+        task_id=None,
+        preempt_check_fn=lambda: ui["claim_ready_at"] is not None,
+    )
+
+    rep = asyncio.run(
+        runner.run_task_unit(
+            unit,
+            harness.ctx,
+            no_deps=True,
+            inject_stock={"碎布": 2000, "木材": 2000, "塑料": 2000, "布匹": 0, "淡水": 3},
+            inject_facts={
+                factory_mod.FACT_BASIC_FIXED_REDUCTION: {
+                    "value": {"predicted_instant_items": ["布匹"]},
+                    "scope": "daily",
+                },
+            },
+        )
+    )
+    after_s = harness.bundle.clock.monotonic()
+    assert rep.ok is True
+    # 10s 等待窗口从排产入队开始：软抢占应立即返回，而不是睡满 10.0s
+    assert ui["produce_times"]
+    wait_s = after_s - ui["produce_times"][0]
+    assert wait_s < 1.0
+
+
+def test_factory_enter_and_withdraw_guards_invalidate_dynamic_on_hard_yield() -> None:
+    """enter 与 withdraw 阶段触发 manual_pause / human_input 硬中断：清空动态账本且保留当日静态校准。"""
+
+    def _make_ctx_with_state() -> tuple[TaskExecutionContext, AccountFactoryProgressState]:
+        ctx = TaskExecutionContext.standalone(account_id=1, now_ms=1_765_872_000_000)
+        state = resolve_factory_progress_state(ctx)
+        state.daily.fixed_reduction_secs = 1800.0
+        state.daily.base_durations_s["布匹"] = 1200.0
+        state.dynamic.calibrated = True
+        state.dynamic.stock["布匹"] = 5
+        state.dynamic.buildings["材料厂"] = BuildingQueueState("材料厂", ("布匹",))
+        return ctx, state
+
+    class _Probe:
+        @factory_mod._factory_human_yield_guard
+        async def enter(self, ctx, *, session=None):
+            raise OperationInterruptedError("manual_pause", signal_kind="manual_pause")
+
+        @factory_mod._factory_human_yield_guard
+        async def withdraw(self, ctx, *, reason=None, session=None):
+            raise OperationInterruptedError("human_input", signal_kind="human_input")
+
+    probe = _Probe()
+    for method_name, kwargs in (("enter", {"session": None}), ("withdraw", {"reason": None, "session": None})):
+        ctx, state = _make_ctx_with_state()
+        with pytest.raises(OperationInterruptedError):
+            asyncio.run(getattr(probe, method_name)(ctx, **kwargs))
+        assert state.daily.fixed_reduction_secs == 1800.0
+        assert state.daily.base_durations_s["布匹"] == 1200.0
+        assert state.dynamic.calibrated is False
+        assert state.dynamic.stock == {}
+        assert state.dynamic.buildings == {}
+
+
+def test_factory_task_enter_and_withdraw_are_guarded() -> None:
+    """三任务的 enter/withdraw 均已挂载人工退让硬中断守卫装饰器。"""
+    for task_cls in (
+        factory_mod.FactoryCollectTask,
+        factory_mod.FactoryProduceTask,
+        factory_mod.FactoryIdleRestockTask,
+    ):
+        assert getattr(task_cls.enter, "__wrapped__", None) is not None
+        assert getattr(task_cls.withdraw, "__wrapped__", None) is not None
+
+
+@pytest.mark.asyncio
+async def test_real_engine_mounts_factory_progress_store_and_binds_consumer(tmp_path: Path) -> None:
+    """真机托管会话初始化：挂载 factory_progress_store 并绑定 SharedResourceLedger 消费回调（tmp_path 零污染）。"""
+    bundle = build_offline_platform_ports(frames=[])
+    cfg = load_static_asset_bundle().clone_default_desired_config()
+    cfg["basic"]["hostingTime"] = "00:00-24:00"
+    cfg["island"]["factory"]["enabled"] = True
+    cfg["island"]["factory"]["produce"] = True
+
+    store = StateStore(tmp_path / "console.db", clock=bundle.clock.now_ms)
+    sink = EngineSink(store)
+    acc = store.create_account(
+        nickname="工厂账本接线测试",
+        channel="微信小游戏",
+        server_name="101服",
+        server_no="101",
+        account_code="FP_WIRE",
+        sort_order=0,
+        engine_binding={"engineType": "wechat_vision", "windowTitle": "疯狂水世界"},
+        default_desired_config=cfg,
+        default_card_prefs={},
+    )
+    aid = int(acc["id"])
+
+    state_dir = tmp_path / "factory_progress_state"
+    engine = RealExecutionEngine(
+        sink,
+        clock=bundle.clock.now_ms,
+        platform_ports=bundle.ports,
+        enable_background_loop=False,
+        factory_progress_state_dir=state_dir,
+    )
+    store.begin_account_start(aid)
+    await engine.start(aid, cfg, config_revision=1)
+    store.complete_account_start_sync(aid)
+
+    session = engine._sessions[aid]
+    assert isinstance(session.factory_progress_store, FactoryProgressStore)
+    assert session.factory_progress_store.state_dir == state_dir
+    assert session.modular_ctx is not None
+    assert session.modular_ctx.factory_progress_store is session.factory_progress_store
+    assert session.ledger is not None
+    assert session.ledger._factory_progress_consumer is not None

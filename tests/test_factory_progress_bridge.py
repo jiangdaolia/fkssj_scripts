@@ -20,7 +20,9 @@ from backend.engine.factory_progress_ledger import (
 )
 from backend.engine.modules.island.factory import (
     DEFAULT_INSTANT_STAY_INTERVAL_S,
+    FACT_BASIC_FIXED_REDUCTION,
     FACTORY_PRODUCE_DURATION_ROI,
+    _sync_factory_daily_calibration_fac,
     parse_produce_button_duration_seconds,
 )
 from backend.engine.scheduling_projector import project_scheduling_config
@@ -111,6 +113,45 @@ def test_init_factory_progress_store_persistence_isolation() -> None:
     assert store.state_dir == Path("/a/b/runtime_cache")
     # 离线测试（ports 非空）未显式传入时仅内存
     assert init_factory_progress_store(progress_state_dir=None, ports=object(), db_path=None) is None
+
+
+def test_init_factory_progress_store_is_live_run_override() -> None:
+    # cli.py 真机路径：注入 active_ports 但显式声明 is_live_run=True 时按 db_path 落盘
+    live_store = init_factory_progress_store(
+        progress_state_dir=None,
+        ports=object(),
+        db_path=Path("/a/b/console.db"),
+        is_live_run=True,
+    )
+    assert isinstance(live_store, FactoryProgressStore)
+    assert live_store.state_dir == Path("/a/b/runtime_cache")
+    # cli.py 离线路径：--frame/--dry-run 或注入 ports 时显式 is_live_run=False 仅内存
+    assert (
+        init_factory_progress_store(
+            progress_state_dir=None,
+            ports=None,
+            db_path=Path("/a/b/console.db"),
+            is_live_run=False,
+        )
+        is None
+    )
+
+
+def test_sync_daily_calibration_preserves_zero_reduction() -> None:
+    """合法 0.0 减时/加速不得被 falsy 短路吞掉（Issue #136）。"""
+    ctx = _ctx(account_id=1)
+    state = resolve_factory_progress_state(ctx)
+
+    class _FactStore:
+        def get_value(self, key: str):
+            assert key == FACT_BASIC_FIXED_REDUCTION
+            return {"total_fixed_reduction_secs": 0.0, "speed_bonus_ratio": 0.0}
+
+    ctx.fact_store = _FactStore()
+    _sync_factory_daily_calibration_fac(ctx, state)
+    assert state.daily.fixed_reduction_secs == 0.0
+    assert state.daily.speed_bonus_ratio == 0.0
+    assert state.daily.reduction_calibrated is True
 
 
 def test_human_yield_invalidation_keeps_daily_clears_dynamic() -> None:
