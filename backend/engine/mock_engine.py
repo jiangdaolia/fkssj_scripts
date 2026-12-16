@@ -861,7 +861,9 @@ class MockEngine:
                 "config": {"enabled": True},
                 "data": {
                     "level": 9,
+                    "levelProgress": {"current": 28, "max": 50},
                     "nextRefreshAt": sim_ts_ms + 1_200_000,
+                    "claimableCount": 1,
                     "items": [
                         {
                             "id": "radar_1",

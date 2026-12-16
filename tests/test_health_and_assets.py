@@ -88,7 +88,7 @@ async def test_health_endpoint_verifies_sqlite_wal_foreign_keys_and_all_static_a
         "demandSourceCount": 12,
         "logCardCount": 25,
         "compositeSectionCount": 2,
-        "compositeLogCardCount": 3,
+        "compositeLogCardCount": 4,
         "aliasCount": 11,
     }
 
