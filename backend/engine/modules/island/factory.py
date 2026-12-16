@@ -783,10 +783,10 @@ _FACTORY_IDLE_RESTOCK_DESCRIPTOR = TaskDescriptor(
     default_tier=PriorityTier.P3,
     default_order=130,
     finish_scope=FinishScope.CYCLE,
-    requires_fresh_ledger=False,
     establishes_reservation=False,
     preemptible=True,
     min_dwell_s=0.0,
+    tail_in_tier=True,
     watched_config_paths=(
         ("island", "factory", "enabled"),
         ("island", "factory", "produce"),

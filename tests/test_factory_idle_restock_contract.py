@@ -23,6 +23,7 @@ import pytest
 from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import (
     AutonomousTaskUnit,
+    BaseAutonomousTask,
     BaseGameplayModule,
     EligibilityView,
     FactScope,
@@ -32,6 +33,7 @@ from backend.engine.core.contracts import (
     TaskDescriptor,
     TaskEligibility,
     TaskEligibilityStatus,
+    TaskExecutionDraft,
     TaskExecutionOutcome,
     TaskOutcomeStatus,
     TaskRole,
@@ -103,7 +105,6 @@ def test_idle_restock_descriptor_contract_and_pure_eligibility() -> None:
     assert desc.default_tier is PriorityTier.P3
     assert desc.default_order == 130
     assert desc.finish_scope is FinishScope.CYCLE
-    assert desc.requires_fresh_ledger is False
     assert desc.establishes_reservation is False
     assert desc.preemptible is True
     assert desc.min_dwell_s == 0.0
@@ -874,6 +875,21 @@ def test_idle_restock_readonly_courteous_yield_and_zero_ledger_requests() -> Non
         keep_stock=20,
     )
 
+    class _StubHighPrioTask(BaseAutonomousTask):
+        descriptor = TaskDescriptor(
+            task_id="island.cargo:berth_1",
+            display_name="贸易1号泊位",
+            role=TaskRole.CONSUMER,
+            default_tier=PriorityTier.P1,
+            default_order=10,
+            demand_source="trade",
+            establishes_reservation=True,
+            leaves_clean_hud=False,
+        )
+
+        async def execute(self, ctx, entry, *, session=None) -> TaskExecutionDraft:
+            return TaskExecutionDraft.completed(finish_scope=FinishScope.CYCLE)
+
     class _StubHighPrioOrder(BaseGameplayModule):
         descriptor = ModuleDescriptor(
             module_id="island.cargo",
@@ -881,17 +897,7 @@ def test_idle_restock_readonly_courteous_yield_and_zero_ledger_requests() -> Non
             demand_source="trade",
             establishes_reservation=True,
         )
-        tasks = (
-            TaskDescriptor(
-                task_id="island.cargo:berth_1",
-                display_name="贸易1号泊位",
-                role=TaskRole.CONSUMER,
-                default_tier=PriorityTier.P1,
-                default_order=10,
-                demand_source="trade",
-                establishes_reservation=True,
-            ),
-        )
+        units = (_StubHighPrioTask(),)
 
     reg.register(_StubHighPrioOrder())
     harness.ctx.desired_config["island"]["cargo"] = True

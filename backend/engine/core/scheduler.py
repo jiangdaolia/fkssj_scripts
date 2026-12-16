@@ -172,7 +172,7 @@ def resolve_configured_task_priorities(
             if (
                 tdesc.idle_fill_before_quiescence
                 or tdesc.role is TaskRole.GATHERER
-                or (tdesc.default_tier is PriorityTier.P3 and tdesc.default_order >= 100)
+                or tdesc.tail_in_tier
             )
             else 1
         )
