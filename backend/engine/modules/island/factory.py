@@ -1126,6 +1126,7 @@ class FactoryCollectTask(BaseAutonomousTask):
             dict(ctx.ledger.free_slots_by_building) if ctx.ledger is not None else {}
         )
         unlocked_accum: dict[str, frozenset[str]] = {}
+        stock_cap_accum: dict[str, int] = {}
 
         for step_idx in range(MAX_FACTORY_LOOP_STEPS):
             raise_if_interrupted(ctx)  # type: ignore[arg-type]
@@ -1279,6 +1280,7 @@ class FactoryCollectTask(BaseAutonomousTask):
             )
             latest_panel_frame = frame
             slot1_matched_item = ""
+            bldg_stock_cap: int | None = None
 
             if green_cells and ordered_bldg_recipes:
                 bldg_stock: dict[str, int] = {}
@@ -1319,6 +1321,11 @@ class FactoryCollectTask(BaseAutonomousTask):
                     qty = parse_detail_stock_quantity(d_lines)
                     if qty is not None:
                         bldg_stock[rec_node.item] = max(0, qty)
+                    live_cap = parse_detail_stock_cap(d_lines)
+                    if live_cap is not None and (
+                        bldg_stock_cap is None or live_cap > bldg_stock_cap
+                    ):
+                        bldg_stock_cap = live_cap
 
                 if len(ordered_bldg_recipes) > 10 and (
                     (level is not None and level > 10) or tenth_unlocked
@@ -1391,6 +1398,9 @@ class FactoryCollectTask(BaseAutonomousTask):
                     ctx, frame, FACTORY_DETAIL_ROI, roi_name="factory_detail"  # type: ignore[arg-type]
                 )
                 bldg_stock = parse_factory_detail_stock(detail_lines)
+                live_cap = parse_detail_stock_cap(detail_lines)
+                if live_cap is not None:
+                    bldg_stock_cap = live_cap
 
                 queue_lines = ocr_roi(
                     ctx, frame, FACTORY_QUEUE_ROI, roi_name="factory_queue"  # type: ignore[arg-type]
@@ -1439,7 +1449,10 @@ class FactoryCollectTask(BaseAutonomousTask):
                 queue_capacity=DEFAULT_FACTORY_QUEUE_CAPACITY,
                 free_slots=free_slots,
                 observed_instant_items=tuple(bldg_observed_instant),
+                stock_cap=bldg_stock_cap,
             )
+            if bldg_stock_cap is not None:
+                stock_cap_accum[official_name] = bldg_stock_cap
             stock_accum.update(bldg_stock)
             for item_name, qty in bldg_in_progress.items():
                 in_prog_accum[item_name] = in_prog_accum.get(item_name, 0) + qty
@@ -1468,6 +1481,8 @@ class FactoryCollectTask(BaseAutonomousTask):
             "observed_instant_items": frozenset(observed_instant),
             "free_slots_by_building": dict(free_slots_accum),
             "unlocked_items_by_building": dict(unlocked_accum),
+            "stock_cap_by_building": dict(stock_cap_accum),
+            "seed_stock_cap": stock_cap_accum.get("选种厂"),
         }
         if ctx.fact_store is not None:
             ctx.fact_store.set_fact(
@@ -3102,6 +3117,7 @@ class FactoryProduceTask(BaseAutonomousTask):
                     queue_capacity=old_snap.queue_capacity,
                     free_slots=b_res.free_slots_after,
                     observed_instant_items=old_snap.observed_instant_items,
+                    stock_cap=old_snap.stock_cap,
                 )
 
         merged_instant: dict[str, int] = (
@@ -3120,6 +3136,20 @@ class FactoryProduceTask(BaseAutonomousTask):
             merged_long[k] = merged_long.get(k, 0) + v
 
         if ctx.fact_store is not None and updated_factories:
+            prev_snap_raw = ctx.fact_store.get_value(FACT_FACTORY_SNAPSHOT)
+            prev_unlocked = (
+                dict(prev_snap_raw.get("unlocked_items_by_building") or {})
+                if isinstance(prev_snap_raw, Mapping)
+                else {}
+            )
+            prev_caps = (
+                dict(prev_snap_raw.get("stock_cap_by_building") or {})
+                if isinstance(prev_snap_raw, Mapping)
+                else {}
+            )
+            for b_name, f_snap in updated_factories.items():
+                if f_snap.stock_cap is not None and b_name not in prev_caps:
+                    prev_caps[b_name] = f_snap.stock_cap
             ctx.fact_store.set_fact(
                 FACT_FACTORY_SNAPSHOT,
                 {
@@ -3129,6 +3159,9 @@ class FactoryProduceTask(BaseAutonomousTask):
                         prior_observed | newly_observed_instant
                     ),
                     "free_slots_by_building": dict(updated_free_slots),
+                    "unlocked_items_by_building": prev_unlocked,
+                    "stock_cap_by_building": prev_caps,
+                    "seed_stock_cap": prev_caps.get("选种厂"),
                 },
                 scope=FactScope.WAVE,
                 producer_task_id=self.descriptor.task_id,

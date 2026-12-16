@@ -160,6 +160,7 @@ class CropWatermarkTarget:
     seed_item: str
     priority: int
     stock: int
+    stock_to_cap: bool = False
 
 
 @dataclass(frozen=True)
@@ -593,17 +594,27 @@ def project_scheduling_config(
             if not crop_name:
                 continue
             prio = _safe_int(item.get("priority", idx + 1), idx + 1)
-            stock = max(0, _safe_int(item.get("stock", 0), 0))
+            raw_stock = item.get("stock", None)
+            is_blank_stock = raw_stock is None or (
+                isinstance(raw_stock, str) and raw_stock.strip() == ""
+            )
+            if is_blank_stock:
+                stock = cap_ceiling * DEFAULT_CROP_YIELD_PER_PLOT
+                stock_to_cap = True
+            else:
+                stock = max(0, _safe_int(raw_stock, 0))
+                stock_to_cap = False
             parsed_crops.append(
                 CropWatermarkTarget(
                     item_id=crop_name,
                     seed_item=f"{crop_name}种子",
                     priority=prio,
                     stock=stock,
+                    stock_to_cap=stock_to_cap,
                 )
             )
     parsed_crops.sort(key=lambda c: (c.priority, c.item_id))
-    active_crop_targets = tuple(c for c in parsed_crops if c.stock > 0)
+    active_crop_targets = tuple(c for c in parsed_crops if c.stock > 0 or c.stock_to_cap)
 
     farm_projection = FarmProjection(
         enabled=farm_enabled,
