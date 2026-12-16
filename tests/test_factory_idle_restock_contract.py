@@ -39,7 +39,7 @@ from backend.engine.core.contracts import (
     TaskRole,
     TaskState,
 )
-from backend.engine.core.fact_store import FactStore
+from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS, FactStore
 from backend.engine.core.ledger import SharedResourceLedger
 from backend.engine.core.registry import ModuleRegistry, build_default_module_registry
 from backend.engine.core.runner import StandaloneTaskRunner
@@ -126,6 +126,7 @@ def test_idle_restock_descriptor_contract_and_pure_eligibility() -> None:
     req_keys = {r.fact_key for r in desc.requires_facts}
     assert FACT_FACTORY_SNAPSHOT in req_keys
     assert FACT_BASIC_FIXED_REDUCTION in req_keys
+    assert FACT_HUD_BASIC_MATERIALS in req_keys
 
     def _eval(cfg: dict[str, Any]) -> TaskEligibility:
         return unit.evaluate_eligibility(
@@ -1309,3 +1310,479 @@ def test_cli_run_task_idle_restock_dry_run_and_no_deps(
     assert live_payload["outcome"]["status"] == "completed"
     assert live_payload["outcome"]["madeProgress"] is True
     assert ui_live["crafted"] == 20
+
+
+# ===========================================================================
+# 7. PR #119 双轴代码审查回归测试（修复 1 ~ 修复 4）
+# ===========================================================================
+
+
+def test_idle_restock_secondary_stock_cap_does_not_block_next_round_replenish() -> None:
+    """修复 1A：次级秒产料「淡水」第 1 圈触达实机 stock_cap 50 后，同圈下游「粗铁」消耗使其跌破 50，
+    下一圈「淡水」绝不被跨圈 blocked_items 永久剪枝，继续回补至目标水位。
+    """
+    tpl_store = VisionTemplateStore()
+    ring = [("海水提取厂", 1), ("金属厂", 1)]
+    # 实机初始淡水已经满 50（cap），废金属/木材/塑料充足，粗铁=0，keepStock=20
+    # 复用快照假设淡水=40（触发第 1 圈先去补淡水并实机命中 stock_cap 50/50！）
+    live_stock = {
+        "木材": 10_000,
+        "塑料": 10_000,
+        "废金属": 10_000,
+        "淡水": 50,
+        "粗铁": 0,
+    }
+    snap_assumed_stock = {
+        "木材": 10_000,
+        "塑料": 10_000,
+        "废金属": 10_000,
+        "淡水": 40,
+        "粗铁": 0,
+    }
+    unit, reg, harness, state = _build_idle_restock_ring_harness(
+        tpl_store,
+        ring=ring,
+        initial_stock=live_stock,
+        instant_items={"淡水", "粗铁"},
+        keep_stock=20,
+    )
+    fresh_snap = {
+        "factories": {
+            "海水提取厂": FactoryBuildingSnapshot(
+                official_name="海水提取厂",
+                short_name="海水厂",
+                level=1,
+                stock={"淡水": 40},
+                in_progress={},
+                queue_occupied=0,
+                queue_capacity=6,
+                free_slots=6,
+            ),
+            "金属厂": FactoryBuildingSnapshot(
+                official_name="金属厂",
+                short_name="金属厂",
+                level=1,
+                stock={"粗铁": 0},
+                in_progress={},
+                queue_occupied=0,
+                queue_capacity=6,
+                free_slots=6,
+            ),
+        },
+        "visited_buildings": ("海水提取厂", "金属厂"),
+        "observed_instant_items": frozenset({"淡水", "粗铁"}),
+        "free_slots_by_building": {"海水提取厂": 6, "金属厂": 6},
+    }
+
+    runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    rep = asyncio.run(
+        runner.run_task_unit(
+            unit,
+            harness.ctx,
+            no_deps=True,
+            inject_stock=snap_assumed_stock,
+            inject_facts={
+                FACT_FACTORY_SNAPSHOT: fresh_snap,
+                FACT_BASIC_FIXED_REDUCTION: {
+                    "value": {
+                        "total_fixed_reduction_secs": 1800,
+                        "predicted_instant_items": ["淡水", "粗铁"],
+                    },
+                    "scope": FactScope.DAILY,
+                },
+            },
+        )
+    )
+    assert rep.ok is True
+    out = harness.ctx.get_module_output("island.factory:idle_restock")
+    assert isinstance(out, dict)
+    assert "淡水" not in out["blocked_items"]
+    assert state["stock"]["粗铁"] == 20
+    assert state["stock"]["淡水"] == 20
+    assert harness.ledger.stock["粗铁"] == 20
+    assert harness.ledger.stock["淡水"] == 20
+    assert out["instant_restocked"]["粗铁"] == 20
+    # 实机初始 50 淡水，20 件粗铁消耗 80 淡水且自身目标 20 -> 净补淡水 50 件
+    assert out["instant_restocked"]["淡水"] == 50
+
+
+def test_idle_restock_crafted_upstream_shortage_retries_next_round_while_raw_shortage_prunes() -> None:
+    """修复 1B：依赖可产 crafted 次级材料的单品命中 shortage 仅跳过当圈（下圈次级料补齐后继续复产）；
+    仅依赖不可产基础原料的单品命中 shortage 才进入跨圈永久 blocked_items 剪枝。
+    """
+    tpl_store = VisionTemplateStore()
+    ring = [("金属厂", 1), ("海水提取厂", 1), ("材料厂", 1)]
+    # 实机：淡水=0（快照误报 20），粗铁=0（依赖可产 crafted 淡水），碎布=0（快照误报 500），布匹=0（仅依赖基础原料碎布）
+    live_stock = {
+        "木材": 10_000,
+        "塑料": 10_000,
+        "废金属": 10_000,
+        "碎布": 0,
+        "淡水": 0,
+        "粗铁": 0,
+        "布匹": 0,
+    }
+    snap_assumed_stock = {
+        "木材": 10_000,
+        "塑料": 10_000,
+        "废金属": 10_000,
+        "碎布": 500,
+        "淡水": 20,
+        "粗铁": 0,
+        "布匹": 0,
+    }
+    unit, reg, harness, state = _build_idle_restock_ring_harness(
+        tpl_store,
+        ring=ring,
+        initial_stock=live_stock,
+        instant_items={"淡水", "粗铁", "布匹"},
+        keep_stock=5,
+    )
+    orig_ocr = harness.bundle.ocr._resolver
+
+    def _ocr_with_ing_fracs(
+        roi: Any, fid: str | None, roi_name: str | None, bbox: Any
+    ) -> list[OcrLine]:
+        if state["screen"] == "factory" and roi_name == "factory_recipe_detail":
+            sel = state["selected_item"]
+            if sel == "粗铁":
+                return [
+                    OcrLine("粗铁", 0.99),
+                    OcrLine(f"库存: {state['stock'].get('粗铁', 0)}/50", 0.99),
+                    OcrLine(f"淡水 {state['stock'].get('淡水', 0)}/4", 0.99),
+                    OcrLine(f"废金属 {state['stock'].get('废金属', 0)}/40", 0.99),
+                ]
+            if sel == "布匹":
+                return [
+                    OcrLine("布匹", 0.99),
+                    OcrLine(f"库存: {state['stock'].get('布匹', 0)}/50", 0.99),
+                    OcrLine(f"碎布 {state['stock'].get('碎布', 0)}/10", 0.99),
+                ]
+        return orig_ocr(roi, fid, roi_name, bbox)
+
+    harness.bundle.ocr._resolver = _ocr_with_ing_fracs
+
+    fresh_snap = {
+        "factories": {
+            "金属厂": FactoryBuildingSnapshot(
+                official_name="金属厂",
+                short_name="金属厂",
+                level=1,
+                stock={"粗铁": 0},
+                free_slots=6,
+            ),
+            "海水提取厂": FactoryBuildingSnapshot(
+                official_name="海水提取厂",
+                short_name="海水厂",
+                level=1,
+                stock={"淡水": 20},
+                free_slots=6,
+            ),
+            "材料厂": FactoryBuildingSnapshot(
+                official_name="材料厂",
+                short_name="材料厂",
+                level=1,
+                stock={"布匹": 0},
+                free_slots=6,
+            ),
+        },
+        "visited_buildings": ("金属厂", "海水提取厂", "材料厂"),
+        "observed_instant_items": frozenset({"淡水", "粗铁", "布匹"}),
+        "free_slots_by_building": {"金属厂": 6, "海水提取厂": 6, "材料厂": 6},
+    }
+
+    runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    rep = asyncio.run(
+        runner.run_task_unit(
+            unit,
+            harness.ctx,
+            no_deps=True,
+            inject_stock=snap_assumed_stock,
+            inject_facts={
+                FACT_FACTORY_SNAPSHOT: fresh_snap,
+                FACT_BASIC_FIXED_REDUCTION: {
+                    "value": {
+                        "total_fixed_reduction_secs": 1800,
+                        "predicted_instant_items": ["淡水", "粗铁", "布匹"],
+                    },
+                    "scope": FactScope.DAILY,
+                },
+            },
+        )
+    )
+    assert rep.ok is True
+    out = harness.ctx.get_module_output("island.factory:idle_restock")
+    assert isinstance(out, dict)
+    # 粗铁依赖可产次级料「淡水」，第 1 圈命中 shortage 后不进入永久剪枝，后续圈次淡水补齐后复产满 5！
+    assert "粗铁" not in out["blocked_items"]
+    assert state["stock"]["粗铁"] == 5
+    assert state["stock"]["淡水"] == 5
+    # 布匹仅依赖不可产基础原料「碎布」，实机缺碎布后应进入跨圈永久 blocked_items 剪枝
+    assert "布匹" in out["blocked_items"]
+    assert state["stock"]["布匹"] == 0
+
+
+def test_idle_restock_syncs_live_detail_ocr_stock_to_working_inventory() -> None:
+    """修复 2：实机详情卡 OCR 返回的真实库存低于初始快照假设时，即时同步回 working_inventory，
+    后续圈次规划按实测真值精确补齐至目标水位。
+    """
+    tpl_store = VisionTemplateStore()
+    ring = [("材料厂", 1)]
+    # 实机真实库存：布匹=10；但快照误以为布匹=15（keepStock=20，第 1 圈规划只排 5 件）
+    live_stock = {"碎布": 2000, "布匹": 10}
+    snap_assumed_stock = {"碎布": 2000, "布匹": 15}
+    unit, reg, harness, state = _build_idle_restock_ring_harness(
+        tpl_store,
+        ring=ring,
+        initial_stock=live_stock,
+        instant_items={"布匹"},
+        keep_stock=20,
+    )
+    fresh_snap = {
+        "factories": {
+            "材料厂": FactoryBuildingSnapshot(
+                official_name="材料厂",
+                short_name="材料厂",
+                level=1,
+                stock={"布匹": 15},
+                free_slots=6,
+            ),
+        },
+        "visited_buildings": ("材料厂",),
+        "observed_instant_items": frozenset({"布匹"}),
+        "free_slots_by_building": {"材料厂": 6},
+    }
+
+    runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    rep = asyncio.run(
+        runner.run_task_unit(
+            unit,
+            harness.ctx,
+            no_deps=True,
+            inject_stock=snap_assumed_stock,
+            inject_facts={
+                FACT_FACTORY_SNAPSHOT: fresh_snap,
+                FACT_BASIC_FIXED_REDUCTION: {
+                    "value": {
+                        "total_fixed_reduction_secs": 1200,
+                        "predicted_instant_items": ["布匹"],
+                    },
+                    "scope": FactScope.DAILY,
+                },
+            },
+        )
+    )
+    assert rep.ok is True
+    out = harness.ctx.get_module_output("island.factory:idle_restock")
+    assert isinstance(out, dict)
+    # 实测 10 -> 目标 20，必须精准补齐全部 10 件，而非按旧假设 15 只补 5 件！
+    assert out["instant_restocked"]["布匹"] == 10
+    assert state["stock"]["布匹"] == 20
+    assert harness.ledger.stock["布匹"] == 20
+    assert out["rounds_executed"] >= 2
+
+
+def test_cli_run_task_idle_restock_auto_observes_hud_basic_materials_without_inject_stock(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """修复 3：无 --inject-stock 时，独立单跑 island.factory:idle_restock 自动复用干净 HUD 7 行基础原料 OCR，
+    软融合木材/塑料/碎布等底料水位并成功执行补库。
+    """
+    from backend.engine.core.window_mutex import FakeWindowLockProbe
+
+    tpl_store = VisionTemplateStore()
+    hud_frame = synthesize_clean_hud_frame(tpl_store)
+    fac_frame = _make_factory_panel_frame(tpl_store)
+
+    db_path = tmp_path / "cli_idle_hud_obs.db"
+    prod_store = StateStore(db_path)
+    assets = load_static_asset_bundle()
+    cfg = assets.clone_default_desired_config()
+    cfg["island"]["factory"]["enabled"] = True
+    cfg["island"]["factory"]["produce"] = True
+    cfg["island"]["factory"]["keepStock"] = 12
+    acc = prod_store.create_account(
+        nickname="零注入HUD观测测试号",
+        channel="微信",
+        server_name="1区",
+        server_no="1",
+        account_code="cli-idle-hud-obs-119",
+        sort_order=1,
+        engine_binding={"engineType": "wechat_vision", "windowTitle": "疯狂水世界"},
+        default_desired_config=cfg,
+        default_card_prefs=assets.default_card_preferences(),
+    )
+    acc_id = int(acc["id"])
+    probe = FakeWindowLockProbe(occupied=False)
+
+    ui = {"screen": "hud", "crafted": 0}
+    bundle = build_offline_platform_ports(
+        frames=[("hud", hud_frame)],
+        template_store=tpl_store,
+        jitter_scale=0.0,
+    )
+    orig_cap = bundle.window.capture_frame
+    orig_click = bundle.raw_input.click
+
+    def _cap():
+        base = orig_cap()
+        return type(base)(
+            frame_bgr=fac_frame if ui["screen"] == "factory" else hud_frame,
+            timestamp_s=base.timestamp_s,
+            frame_id=f"{ui['screen']}_{ui['crafted']}",
+            geometry=base.geometry,
+            sidebar_expanded=False,
+        )
+
+    def _click(x: float, y: float, *, safe_radius_px=None, label: str = "") -> None:
+        orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
+        if "open_start_factory" in label:
+            ui["screen"] = "factory"
+        elif "close_factory_panel" in label:
+            ui["screen"] = "hud"
+        elif ":produce:" in label:
+            ui["crafted"] += 1
+
+    def _ocr(_roi: Any, _fid: str | None, roi_name: str | None, _bbox: Any) -> list[OcrLine]:
+        if ui["screen"] == "hud" and roi_name == "basic_materials_bar":
+            return [
+                OcrLine("鱼 500/2000", 0.99),
+                OcrLine("塑料 2000/5000", 0.99),
+                OcrLine("木材 2000/5000", 0.99),
+                OcrLine("碎布 2000/5000", 0.99),
+                OcrLine("废金属 1000/5000", 0.99),
+                OcrLine("玻璃 500/2000", 0.99),
+                OcrLine("海藻 500/2000", 0.99),
+            ]
+        if ui["screen"] != "factory":
+            return []
+        if roi_name == "factory_title":
+            return [OcrLine("材料厂 1级", 0.99)]
+        if roi_name == "factory_detail":
+            return [OcrLine(f"布匹: {ui['crafted']}", 0.99)]
+        if roi_name == "factory_slot1_countdown" and ui["crafted"] > 0:
+            return [OcrLine("00:00:02", 0.99)]
+        if roi_name == "factory_claimable" and ui["crafted"] > 0:
+            return [OcrLine("可领取", 0.99)]
+        return []
+
+    bundle.window.capture_frame = _cap  # type: ignore[method-assign]
+    bundle.raw_input.click = _click  # type: ignore[method-assign]
+    bundle.ocr._resolver = _ocr
+
+    rc = cli_main(
+        [
+            "run-task",
+            "island.factory:idle_restock",
+            "--inject-facts",
+            '{"island.basic:fixed_reduction":{"value":{"predicted_instant_items":["布匹"]},"scope":"daily"}}',
+            "--db-path",
+            str(db_path),
+            "--account-id",
+            str(acc_id),
+            "--json",
+        ],
+        ports=bundle.ports,
+        window_lock_probe=probe,
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert payload["ok"] is True
+    assert payload["outcome"]["status"] == "completed"
+    assert payload["outcome"]["madeProgress"] is True
+    assert ui["crafted"] == 12
+
+
+def test_factory_collect_snapshot_includes_unlocked_items_and_produce_unwatches_regular_keep_stock() -> None:
+    """修复 4：FactoryCollectTask 写入 FACT_FACTORY_SNAPSHOT 包含 unlocked_items_by_building
+    （与自盘点口径一致），且 island.factory:produce 不再监听常规厂已解耦的 keepStock / freshWaterStock。
+    """
+    from backend.engine.modules.island.factory import (
+        FACTORY_RECIPE_COL_X1S,
+        FACTORY_RECIPE_COL_X2S,
+        FACTORY_RECIPE_ROW_Y1S,
+        FACTORY_RECIPE_ROW_Y2S,
+    )
+
+    mod = IslandFactoryModule()
+    reg = ModuleRegistry([mod])
+    prod_desc = reg.get_task("island.factory:produce")
+    assert prod_desc is not None
+    assert ("island", "factory", "keepStock") not in prod_desc.watched_config_paths
+    assert ("island", "factory", "freshWaterStock") not in prod_desc.watched_config_paths
+    for kept in (
+        ("island", "factory", "enabled"),
+        ("island", "factory", "produce"),
+        ("island", "factory", "demandProduce"),
+        ("island", "factory", "demandPriority"),
+        ("island", "factory", "disabledFactories"),
+        ("island", "factory", "seedRestock"),
+        ("island", "factory", "seedStockMin"),
+        ("island", "factory", "seedStock"),
+        ("island", "factory", "arsenalStock"),
+    ):
+        assert kept in prod_desc.watched_config_paths
+
+    # 运行 FactoryCollectTask 验证绿色解锁格写入 unlocked_items_by_building
+    tpl_store = VisionTemplateStore()
+    hud_frame = synthesize_clean_hud_frame(tpl_store)
+    fac_green = _make_factory_panel_frame(tpl_store).copy()
+    # 涂亮第 0 格（材料厂 slot 0 = 布匹）为亮绿色
+    fac_green[
+        FACTORY_RECIPE_ROW_Y1S[0] : FACTORY_RECIPE_ROW_Y2S[0],
+        FACTORY_RECIPE_COL_X1S[0] : FACTORY_RECIPE_COL_X2S[0],
+    ] = (40, 220, 40)
+
+    cfg = _default_cfg()
+    cfg["island"]["factory"]["enabled"] = True
+    cfg["island"]["factory"]["gain"] = True
+
+    ui = {"screen": "hud"}
+    harness = build_contract_offline_context(
+        frames=[("hud", hud_frame)],
+        registry=reg,
+        template_store=tpl_store,
+        desired_config=cfg,
+    )
+    orig_cap = harness.bundle.window.capture_frame
+    orig_click = harness.bundle.raw_input.click
+
+    def _cap():
+        base = orig_cap()
+        return type(base)(
+            frame_bgr=fac_green if ui["screen"] == "factory" else hud_frame,
+            timestamp_s=base.timestamp_s,
+            frame_id=ui["screen"],
+            geometry=base.geometry,
+            sidebar_expanded=False,
+        )
+
+    def _click(x: float, y: float, *, safe_radius_px=None, label: str = "") -> None:
+        orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
+        if "open_start_factory" in label:
+            ui["screen"] = "factory"
+        elif "close_factory_panel" in label:
+            ui["screen"] = "hud"
+
+    def _ocr(_roi: Any, _fid: str | None, roi_name: str | None, _bbox: Any) -> list[OcrLine]:
+        if ui["screen"] != "factory":
+            return []
+        if roi_name == "factory_title":
+            return [OcrLine("材料厂 5级", 0.99)]
+        if roi_name == "factory_detail":
+            return [OcrLine("库存: 12/50", 0.99)]
+        return []
+
+    harness.bundle.window.capture_frame = _cap  # type: ignore[method-assign]
+    harness.bundle.raw_input.click = _click  # type: ignore[method-assign]
+    harness.bundle.ocr._resolver = _ocr
+
+    collect_unit = reg.get_task_unit("island.factory:collect")
+    assert collect_unit is not None
+    runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    rep = asyncio.run(runner.run_task_unit(collect_unit, harness.ctx, no_deps=True))
+    assert rep.ok is True
+    snap = harness.fact_store.get_value(FACT_FACTORY_SNAPSHOT)
+    assert isinstance(snap, dict)
+    assert "unlocked_items_by_building" in snap
+    assert snap["unlocked_items_by_building"] == {"材料厂": frozenset({"布匹"})}

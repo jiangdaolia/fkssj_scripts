@@ -25,6 +25,7 @@ import cv2
 import numpy as np
 
 from backend.engine.core.context import CycleContext, TaskExecutionContext
+from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS
 from backend.engine.core.contracts import (
     ActionEvidence,
     AutonomousTaskUnit,
@@ -642,6 +643,7 @@ def check_recipe_detail_precondition(
     live_calibrated_items: set[str] | None = None,
     working_stock: dict[str, int] | None = None,
     mandatory_gap_ref: dict[str, int] | None = None,
+    working_stock_is_raw: bool = False,
 ) -> Literal["ok", "stock_cap", "shortage", "already_satisfied"]:
     """排产前详情卡实时 OCR 双重准入校验（ADR-0001 / ADR-0012）：实时覆写实机 owned 库存真值，库存达上限、刚性缺口已由实机库存满足或原料不足时绝不盲点生产。"""
     detail_lines = ocr_roi(
@@ -664,28 +666,34 @@ def check_recipe_detail_precondition(
         if stock_m:
             cur_qty = int(stock_m.group(1))
             cap_qty = int(stock_m.group(2))
-            if (
-                ctx.ledger is not None
-                and node is not None
-                and (live_calibrated_items is None or node.item not in live_calibrated_items)
-            ):
+            is_stock_capped = cap_qty > 0 and cur_qty >= cap_qty
+            should_calibrate = node is not None and (
+                live_calibrated_items is None
+                or node.item not in live_calibrated_items
+                or (working_stock_is_raw and is_stock_capped)
+            )
+            if should_calibrate and node is not None:
                 if live_calibrated_items is not None:
                     live_calibrated_items.add(node.item)
-                if ctx.observe_live_stock(node.item, cur_qty) and working_stock is not None:
-                    _sync_legacy_from_ledger_fac(ctx)
-                    res_inv = _reserved_inventory_fac(ctx)
-                    working_stock[node.item] = max(
-                        0, cur_qty - res_inv.get(node.item, 0)
-                    )
-                    if mandatory_gap_ref is not None and ctx.ledger.gap_plan is not None:
-                        new_net_gap = max(
-                            0,
-                            int(ctx.ledger.gap_plan.factory_net_gaps.get(node.item, 0)),
-                        )
-                        mandatory_gap_ref[node.item] = new_net_gap
-                        if new_net_gap <= 0:
-                            return "already_satisfied"
-            if cap_qty > 0 and cur_qty >= cap_qty:
+                if ctx.ledger is not None:
+                    if ctx.observe_live_stock(node.item, cur_qty):
+                        _sync_legacy_from_ledger_fac(ctx)
+                        if working_stock is not None and not working_stock_is_raw:
+                            res_inv = _reserved_inventory_fac(ctx)
+                            working_stock[node.item] = max(
+                                0, cur_qty - res_inv.get(node.item, 0)
+                            )
+                        if mandatory_gap_ref is not None and ctx.ledger.gap_plan is not None:
+                            new_net_gap = max(
+                                0,
+                                int(ctx.ledger.gap_plan.factory_net_gaps.get(node.item, 0)),
+                            )
+                            mandatory_gap_ref[node.item] = new_net_gap
+                            if new_net_gap <= 0:
+                                return "already_satisfied"
+                if working_stock is not None and working_stock_is_raw:
+                    working_stock[node.item] = max(0, cur_qty)
+            if is_stock_capped:
                 return "stock_cap"
             continue
         if "已达上限" in txt:
@@ -693,7 +701,8 @@ def check_recipe_detail_precondition(
         frac = parse_fraction(txt)
         if frac is not None:
             owned, need = frac
-            if ctx.ledger is not None and node is not None:
+            is_shortage = need > 0 and owned < need
+            if node is not None:
                 matched_ing = ""
                 for cand_ing in ing_names:
                     if cand_ing in txt:
@@ -701,18 +710,25 @@ def check_recipe_detail_precondition(
                         break
                 if not matched_ing and len(node.ingredients) == 1:
                     matched_ing = node.ingredients[0][0]
-                if matched_ing and (
-                    live_calibrated_items is None or matched_ing not in live_calibrated_items
-                ):
+                should_calibrate_ing = bool(matched_ing) and (
+                    live_calibrated_items is None
+                    or matched_ing not in live_calibrated_items
+                    or (working_stock_is_raw and is_shortage)
+                )
+                if should_calibrate_ing:
                     if live_calibrated_items is not None:
                         live_calibrated_items.add(matched_ing)
-                    if ctx.observe_live_stock(matched_ing, owned) and working_stock is not None:
-                        _sync_legacy_from_ledger_fac(ctx)
-                        res_inv = _reserved_inventory_fac(ctx)
-                        working_stock[matched_ing] = max(
-                            0, owned - res_inv.get(matched_ing, 0)
-                        )
-            if need > 0 and owned < need:
+                    if ctx.ledger is not None:
+                        if ctx.observe_live_stock(matched_ing, owned):
+                            _sync_legacy_from_ledger_fac(ctx)
+                            if working_stock is not None and not working_stock_is_raw:
+                                res_inv = _reserved_inventory_fac(ctx)
+                                working_stock[matched_ing] = max(
+                                    0, owned - res_inv.get(matched_ing, 0)
+                                )
+                    if working_stock is not None and working_stock_is_raw:
+                        working_stock[matched_ing] = max(0, owned)
+            if is_shortage:
                 return "shortage"
     return "ok"
 
@@ -753,9 +769,7 @@ _FACTORY_PRODUCE_DESCRIPTOR = TaskDescriptor(
         ("island", "factory", "produce"),
         ("island", "factory", "demandProduce"),
         ("island", "factory", "demandPriority"),
-        ("island", "factory", "keepStock"),
         ("island", "factory", "disabledFactories"),
-        ("island", "factory", "freshWaterStock"),
         ("island", "factory", "seedRestock"),
         ("island", "factory", "seedStockMin"),
         ("island", "factory", "seedStock"),
@@ -805,9 +819,39 @@ _FACTORY_IDLE_RESTOCK_DESCRIPTOR = TaskDescriptor(
             hard=False,
             description="每日固定减时校准事实（软依赖：缺失或降级时按默认配方耗时安全继续）",
         ),
+        FactRequirement(
+            fact_key=FACT_HUD_BASIC_MATERIALS,
+            hard=False,
+            description="零点击干净 HUD 7 行基础原料水位（软依赖：独立单跑时无需手工注入即可识别基础原料）",
+        ),
     ),
     leaves_clean_hud=True,
 )
+
+
+def _withdraw_factory_panel_common(
+    ctx: TaskExecutionContext,
+    *,
+    shortage_label: str,
+    close_label: str,
+) -> None:
+    """工厂系列任务共享幂等撤退：已在干净 HUD 直接返回，优先关闭缺料弹窗，否则点击红返关闭工厂面板。"""
+    raise_if_interrupted(ctx)  # type: ignore[arg-type]
+    if ctx.ports is None:
+        return
+    frame = capture_frame(ctx)  # type: ignore[arg-type]
+    if _is_frame_clean_hud_fac(ctx, frame):
+        return
+    if _dismiss_shortage_modal_fac(ctx, frame, label=shortage_label):
+        after = capture_frame(ctx)  # type: ignore[arg-type]
+        if _is_frame_clean_hud_fac(ctx, after):
+            return
+    _safe_click_fac(
+        ctx,
+        RED_BACK_PT[0],
+        RED_BACK_PT[1],
+        label=close_label,
+    )
 
 
 def _step_factory_ring_common(
@@ -983,6 +1027,7 @@ class FactoryCollectTask(BaseAutonomousTask):
         free_slots_accum: dict[str, int] = (
             dict(ctx.ledger.free_slots_by_building) if ctx.ledger is not None else {}
         )
+        unlocked_accum: dict[str, frozenset[str]] = {}
 
         for step_idx in range(MAX_FACTORY_LOOP_STEPS):
             raise_if_interrupted(ctx)  # type: ignore[arg-type]
@@ -1139,6 +1184,7 @@ class FactoryCollectTask(BaseAutonomousTask):
 
             if green_cells and ordered_bldg_recipes:
                 bldg_stock: dict[str, int] = {}
+                bldg_unlocked: set[str] = set()
                 templates: list[tuple[str, np.ndarray, np.ndarray]] = []
                 tenth_unlocked = False
 
@@ -1149,6 +1195,7 @@ class FactoryCollectTask(BaseAutonomousTask):
                     if slot_idx >= len(ordered_bldg_recipes):
                         continue
                     rec_node = ordered_bldg_recipes[slot_idx]
+                    bldg_unlocked.add(rec_node.item)
                     cell_img = frame.frame_bgr[
                         FACTORY_RECIPE_ROW_Y1S[r] : FACTORY_RECIPE_ROW_Y2S[r],
                         FACTORY_RECIPE_COL_X1S[c] : FACTORY_RECIPE_COL_X2S[c],
@@ -1196,6 +1243,7 @@ class FactoryCollectTask(BaseAutonomousTask):
                         if slot_idx >= len(ordered_bldg_recipes):
                             continue
                         rec_node = ordered_bldg_recipes[slot_idx]
+                        bldg_unlocked.add(rec_node.item)
                         cell_img = scrolled_frame.frame_bgr[
                             FACTORY_RECIPE_ROW_Y1S[1] : FACTORY_RECIPE_ROW_Y2S[1],
                             FACTORY_RECIPE_COL_X1S[c] : FACTORY_RECIPE_COL_X2S[c],
@@ -1239,6 +1287,7 @@ class FactoryCollectTask(BaseAutonomousTask):
                     sum(1 for s_item in slot_items if s_item is not None),
                 )
                 free_slots = max(0, DEFAULT_FACTORY_QUEUE_CAPACITY - queue_occupied)
+                unlocked_accum[official_name] = frozenset(bldg_unlocked)
             else:
                 detail_lines = ocr_roi(
                     ctx, frame, FACTORY_DETAIL_ROI, roi_name="factory_detail"  # type: ignore[arg-type]
@@ -1320,6 +1369,7 @@ class FactoryCollectTask(BaseAutonomousTask):
             "visited_buildings": tuple(visited_order),
             "observed_instant_items": frozenset(observed_instant),
             "free_slots_by_building": dict(free_slots_accum),
+            "unlocked_items_by_building": dict(unlocked_accum),
         }
         if ctx.fact_store is not None:
             ctx.fact_store.set_fact(
@@ -1396,23 +1446,10 @@ class FactoryCollectTask(BaseAutonomousTask):
         session: Any = None,
     ) -> None:
         _ = (reason, session)
-        raise_if_interrupted(ctx)  # type: ignore[arg-type]
-        if ctx.ports is None:
-            return
-        frame = capture_frame(ctx)  # type: ignore[arg-type]
-        if _is_frame_clean_hud_fac(ctx, frame):
-            return
-        if _dismiss_shortage_modal_fac(
-            ctx, frame, label="task:factory:recover_shortage"
-        ):
-            after = capture_frame(ctx)  # type: ignore[arg-type]
-            if _is_frame_clean_hud_fac(ctx, after):
-                return
-        _safe_click_fac(
+        _withdraw_factory_panel_common(
             ctx,
-            RED_BACK_PT[0],
-            RED_BACK_PT[1],
-            label="task_collect:close_factory_panel",
+            shortage_label="task:factory:recover_shortage",
+            close_label="task_collect:close_factory_panel",
         )
 
 
@@ -1458,10 +1495,8 @@ def _get_idle_candidates_for_building_fac(
     working_stock: Mapping[str, int],
     working_in_progress: Mapping[str, int],
     farm_seed_demands: Mapping[str, int],
-    building_level: int | None = None,
 ) -> list[tuple[str, int]]:
     """仅返回选种厂双轨护绿洲原种与兵工厂 6 项专属水位候选（常规厂空闲补库已解耦至 `island.factory:idle_restock`）。"""
-    _ = building_level
     proj = _resolve_projection_fac(ctx)
     fac_proj = proj.factory
     policy = fac_proj.get_building(official_name)
@@ -1570,6 +1605,7 @@ def _try_click_produce_once_fac(
     live_calibrated_items: set[str] | None = None,
     working_stock: dict[str, int] | None = None,
     mandatory_gap_ref: dict[str, int] | None = None,
+    working_stock_is_raw: bool = False,
 ) -> tuple[
     Literal[
         "crafted_instant",
@@ -1651,6 +1687,7 @@ def _try_click_produce_once_fac(
         live_calibrated_items=live_calibrated_items,
         working_stock=working_stock,
         mandatory_gap_ref=mandatory_gap_ref,
+        working_stock_is_raw=working_stock_is_raw,
     )
     if detail_gate == "already_satisfied":
         return "already_satisfied", False, None
@@ -2312,18 +2349,12 @@ class FactoryProduceTask(BaseAutonomousTask):
                     ctx.recipes, all_pending_gaps
                 )
 
-                eff_bldg_level = (
-                    parsed_level
-                    if parsed_level is not None
-                    else (snap1.level if snap1 is not None else None)
-                )
                 idle_candidates = _get_idle_candidates_for_building_fac(
                     ctx,
                     official_name,
                     working_stock=working_stock,
                     working_in_progress=working_in_progress,
                     farm_seed_demands=farm_seed_demands,
-                    building_level=eff_bldg_level,
                 )
 
                 idle_instant_count = 0
@@ -2984,28 +3015,15 @@ class FactoryProduceTask(BaseAutonomousTask):
         session: Any = None,
     ) -> None:
         _ = (reason, session)
-        raise_if_interrupted(ctx)  # type: ignore[arg-type]
-        if ctx.ports is None:
-            return
-        frame = capture_frame(ctx)  # type: ignore[arg-type]
-        if _is_frame_clean_hud_fac(ctx, frame):
-            return
-        if _dismiss_shortage_modal_fac(
-            ctx, frame, label="task:factory:recover_shortage"
-        ):
-            after = capture_frame(ctx)  # type: ignore[arg-type]
-            if _is_frame_clean_hud_fac(ctx, after):
-                return
-        _safe_click_fac(
+        _withdraw_factory_panel_common(
             ctx,
-            RED_BACK_PT[0],
-            RED_BACK_PT[1],
-            label="task_produce:close_factory_panel",
+            shortage_label="task:factory:recover_shortage",
+            close_label="task_produce:close_factory_panel",
         )
 
 
 def _get_fresh_factory_snapshot_fac(
-    ctx: TaskExecutionContext | CycleContext,
+    ctx: TaskExecutionContext,
 ) -> dict[str, Any] | None:
     """仅当共享事实库存在同波次新鲜且非空的 `FACT_FACTORY_SNAPSHOT` 时返回副本（软优化）。"""
     fs = getattr(ctx, "fact_store", None)
@@ -3024,7 +3042,7 @@ def _get_fresh_factory_snapshot_fac(
 
 
 def _extract_readonly_yield_constraints_fac(
-    ctx: TaskExecutionContext | CycleContext,
+    ctx: TaskExecutionContext,
 ) -> tuple[dict[str, int], set[str], dict[str, int]]:
     """只读提取集成态高优库存预留、挂起刚性缺口建筑集合与挂起缺口所需共享原料预留（严禁写账本）。"""
     reserved_inventory: dict[str, int] = {}
@@ -3100,8 +3118,69 @@ def _build_effective_unlocked_map_fac(
     return eff_unlocked
 
 
+def _merge_hud_basic_materials_into_inventory_fac(
+    ctx: TaskExecutionContext,
+    working_inventory: dict[str, int],
+) -> None:
+    """将 `FACT_HUD_BASIC_MATERIALS` 中观测到的 7 类基础原料水位软填入 `working_inventory`（不覆盖已有精确账本值）。"""
+    fs = ctx.fact_store
+    if fs is None or not hasattr(fs, "get_value"):
+        return
+    raw_materials = fs.get_value(FACT_HUD_BASIC_MATERIALS)
+    if not isinstance(raw_materials, Mapping):
+        return
+    for raw_name, entry in raw_materials.items():
+        mat_name = str(raw_name or "").strip()
+        if not mat_name or mat_name in working_inventory:
+            continue
+        qty: int | None = None
+        if isinstance(entry, int) and not isinstance(entry, bool):
+            qty = entry
+        elif isinstance(entry, Mapping):
+            raw_qty = entry.get("owned")
+            if raw_qty is None:
+                raw_qty = entry.get("current")
+            if raw_qty is not None:
+                try:
+                    qty = int(raw_qty)
+                except (TypeError, ValueError):
+                    qty = None
+        else:
+            raw_qty = getattr(entry, "owned", None)
+            if raw_qty is None:
+                raw_qty = getattr(entry, "current", None)
+            if raw_qty is not None:
+                try:
+                    qty = int(raw_qty)
+                except (TypeError, ValueError):
+                    qty = None
+        if qty is not None:
+            working_inventory[mat_name] = max(0, int(qty))
+
+
+def _has_producible_crafted_upstream_fac(
+    node: RecipeNode,
+    recipes: Mapping[str, RecipeNode],
+    eligible_targets: Mapping[str, int],
+    permanent_blocked: Collection[str],
+) -> bool:
+    """判断单品是否依赖任一当前可产且未被永久剪枝的上游 crafted 次级制作材料。"""
+    for ing_name, req_qty in node.ingredients:
+        if req_qty <= 0:
+            continue
+        ing_node = recipes.get(ing_name)
+        if (
+            ing_node is not None
+            and ing_node.category == "crafted"
+            and ing_name in eligible_targets
+            and ing_name not in permanent_blocked
+        ):
+            return True
+    return False
+
+
 def _merge_working_state_from_snapshot_fac(
-    ctx: TaskExecutionContext | CycleContext,
+    ctx: TaskExecutionContext,
     snap_dict: Mapping[str, Any],
 ) -> tuple[
     dict[str, FactoryBuildingSnapshot],
@@ -3170,6 +3249,8 @@ def _merge_working_state_from_snapshot_fac(
                     str(x).strip() for x in items if str(x).strip()
                 )
 
+    _merge_hud_basic_materials_into_inventory_fac(ctx, working_inventory)
+
     return (
         factories,
         visited_order,
@@ -3197,13 +3278,7 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
     def __init__(self, *, max_rounds: int = DEFAULT_IDLE_RESTOCK_MAX_ROUNDS) -> None:
         self._max_rounds = max(1, int(max_rounds))
 
-    def _resolve_max_rounds(self, ctx: TaskExecutionContext | CycleContext) -> int:
-        override = ctx.get_module_output("island.factory:idle_restock:max_rounds")
-        if override is not None:
-            try:
-                return max(1, int(override))
-            except (TypeError, ValueError):
-                pass
+    def _resolve_max_rounds(self) -> int:
         return self._max_rounds
 
     def evaluate_eligibility(self, view: EligibilityView) -> TaskEligibility:
@@ -3328,7 +3403,7 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
         proj = _resolve_projection_fac(ctx)
         fac_proj = proj.factory
         loop_direction = _factory_loop_direction(ctx)
-        max_rounds = self._resolve_max_rounds(ctx)
+        max_rounds = self._resolve_max_rounds()
 
         ps = entry.panel_session if isinstance(entry.panel_session, Mapping) else {}
         if ps.get("short_circuit") == "no_work":
@@ -3380,9 +3455,6 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
         current_building: str | None = (
             initial_entry[1] if initial_entry is not None else None
         )
-        current_level: int | None = (
-            initial_entry[2] if initial_entry is not None else None
-        )
 
         # ------------------------------------------------------------------
         # Step 1: 软复用同波次新鲜快照 OR 自建 < / > 闭环全厂盘点快照
@@ -3405,6 +3477,7 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
             working_inventory = (
                 dict(ctx.ledger.stock) if ctx.ledger is not None else {}
             )
+            _merge_hud_basic_materials_into_inventory_fac(ctx, working_inventory)
             working_in_progress = (
                 dict(ctx.ledger.in_progress) if ctx.ledger is not None else {}
             )
@@ -3433,7 +3506,6 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
 
                 current_frame = frame
                 current_building = official_name
-                current_level = level
 
                 if official_name is None:
                     bad_label = raw_title or f"未知生产建筑#{step_idx + 1}"
@@ -3565,6 +3637,9 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                                     frame_id=post_claim_frame.frame_id,
                                 )
                             )
+                        else:
+                            claimed_finished = False
+                            no_change_attempts += 1
 
                 green_cells = detect_unlocked_green_recipe_cells(frame.frame_bgr)
                 ordered_bldg_recipes = ordered_recipes_for_building(
@@ -3763,7 +3838,7 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
         # Step 2: 多轮有界拓扑补库执行（废除旧 10 件秒产节流，零对外依赖请求）
         # ------------------------------------------------------------------
         def _navigate_to_building(target_bldg: str) -> bool:
-            nonlocal current_frame, current_building, current_level, preempted_now
+            nonlocal current_frame, current_building, preempted_now
             if current_building == target_bldg:
                 return True
             if current_frame is None:
@@ -3790,10 +3865,9 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                 t_lines = ocr_roi(
                     ctx, next_frame, FACTORY_TITLE_ROI, roi_name="factory_title"  # type: ignore[arg-type]
                 )
-                next_bldg, next_lv, _raw = parse_factory_title(t_lines)
+                next_bldg, _next_lv, _raw = parse_factory_title(t_lines)
                 current_frame = next_frame
                 current_building = next_bldg
-                current_level = next_lv
                 if next_bldg == target_bldg:
                     return True
                 if next_bldg is not None:
@@ -3839,6 +3913,8 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                 total_locked[k] = res_inv.get(k, 0) + pending_ing_res.get(k, 0)
 
             round_progress_qty = 0
+            round_blocked_items: set[str] = set()
+            round_inventory_recalibrated = False
             for batch in round_plan.building_batches:
                 raise_if_interrupted(ctx)  # type: ignore[arg-type]
                 if preempted_now or no_change_limit_hit:
@@ -3872,6 +3948,11 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                     if ctx.should_preempt():
                         preempted_now = True
                         break
+                    if (
+                        action.item in round_blocked_items
+                        or action.item in blocked_items
+                    ):
+                        continue
 
                     node = ctx.recipes.get(action.item)
                     if node is None:
@@ -3910,15 +3991,23 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                             + working_in_progress.get(action.item, 0)
                             >= cap
                         ):
-                            blocked_items.add(action.item)
                             break
 
                         if not _has_ingredients_fac(
                             node, working_inventory, total_locked
                         ):
-                            blocked_items.add(action.item)
+                            if _has_producible_crafted_upstream_fac(
+                                node,
+                                ctx.recipes,
+                                round_plan.eligible_targets,
+                                blocked_items,
+                            ):
+                                round_blocked_items.add(action.item)
+                            else:
+                                blocked_items.add(action.item)
                             break
 
+                        inv_before_click = dict(working_inventory)
                         outcome, obs_flag, ev = _try_click_produce_once_fac(
                             ctx,
                             official_name=batch.building,
@@ -3928,17 +4017,30 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                             ordered_recipes=bldg_ordered_recipes,
                             scroll_state=bldg_scroll_state,
                             live_calibrated_items=live_calibrated_items,
-                            working_stock=None,
+                            working_stock=working_inventory,
                             mandatory_gap_ref=None,
+                            working_stock_is_raw=True,
                         )
+                        if working_inventory != inv_before_click:
+                            round_inventory_recalibrated = True
                         if outcome == "already_satisfied":
-                            blocked_items.add(action.item)
                             break
                         if outcome == "stock_cap":
-                            blocked_items.add(action.item)
+                            synced_cap = max(working_inventory.get(action.item, 0), cap)
+                            if synced_cap != working_inventory.get(action.item, 0):
+                                working_inventory[action.item] = synced_cap
+                                round_inventory_recalibrated = True
                             break
                         if outcome == "shortage":
-                            blocked_items.add(action.item)
+                            if _has_producible_crafted_upstream_fac(
+                                node,
+                                ctx.recipes,
+                                round_plan.eligible_targets,
+                                blocked_items,
+                            ):
+                                round_blocked_items.add(action.item)
+                            else:
+                                blocked_items.add(action.item)
                             break
                         if outcome == "queue_full":
                             free_slots_by_building[batch.building] = 0
@@ -4011,7 +4113,11 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                             break
 
             rounds_executed += 1
-            if preempted_now or no_change_limit_hit or round_progress_qty <= 0:
+            if (
+                preempted_now
+                or no_change_limit_hit
+                or (round_progress_qty <= 0 and not round_inventory_recalibrated)
+            ):
                 break
 
         if newly_observed_instant:
@@ -4099,23 +4205,10 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
         session: Any = None,
     ) -> None:
         _ = (reason, session)
-        raise_if_interrupted(ctx)  # type: ignore[arg-type]
-        if ctx.ports is None:
-            return
-        frame = capture_frame(ctx)  # type: ignore[arg-type]
-        if _is_frame_clean_hud_fac(ctx, frame):
-            return
-        if _dismiss_shortage_modal_fac(
-            ctx, frame, label="task_idle_restock:recover_shortage"
-        ):
-            after = capture_frame(ctx)  # type: ignore[arg-type]
-            if _is_frame_clean_hud_fac(ctx, after):
-                return
-        _safe_click_fac(
+        _withdraw_factory_panel_common(
             ctx,
-            RED_BACK_PT[0],
-            RED_BACK_PT[1],
-            label="task_idle_restock:close_factory_panel",
+            shortage_label="task_idle_restock:recover_shortage",
+            close_label="task_idle_restock:close_factory_panel",
         )
 
 
@@ -4184,7 +4277,6 @@ class IslandFactoryModule(BaseGameplayModule):
         working_stock: Mapping[str, int],
         working_in_progress: Mapping[str, int],
         farm_seed_demands: Mapping[str, int],
-        building_level: int | None = None,
     ) -> list[tuple[str, int]]:
         return _get_idle_candidates_for_building_fac(
             ctx,
@@ -4192,7 +4284,6 @@ class IslandFactoryModule(BaseGameplayModule):
             working_stock=working_stock,
             working_in_progress=working_in_progress,
             farm_seed_demands=farm_seed_demands,
-            building_level=building_level,
         )
 
     def try_click_produce_once(
