@@ -630,11 +630,13 @@ async def test_farm_live_prompts_sickle_z_sweep_topleft_crops_seed_ssot_and_safe
     assert farm_harvest.crop_stock == {"小麦": 103, "玉米": 240, "土豆": 118, "番茄": 4}
     assert ctx.ledger.stock["小麦"] == 103 and ctx.ledger.stock["番茄"] == 4
 
-    # 验证镰刀按压起点精确为 (480, 1440)，且执行了覆盖左中到右上的多点 Z 字移动
+    # 验证农田居中平移 (260, 1020) 与双轮镰刀按压起点 (480, 1440)，且执行了覆盖左中到右上的多点 Z 字移动
     downs_s1 = [a for a in bundle.raw_input.actions if a.kind == "mouse_down"]
     moves_s1 = [a for a in bundle.raw_input.actions if a.kind == "mouse_move"]
-    assert len(downs_s1) == 2
-    assert (downs_s1[0].x, downs_s1[0].y) == pytest.approx((480.0, 1440.0))
+    assert len(downs_s1) == 3
+    assert (downs_s1[0].x, downs_s1[0].y) == pytest.approx((260.0, 1020.0))
+    assert (downs_s1[1].x, downs_s1[1].y) == pytest.approx((480.0, 1440.0))
+    assert (downs_s1[2].x, downs_s1[2].y) == pytest.approx((480.0, 1440.0))
     assert min(m.x for m in moves_s1) <= 120.0
     assert max(m.x for m in moves_s1) >= 600.0
     assert min(m.y for m in moves_s1) <= 760.0

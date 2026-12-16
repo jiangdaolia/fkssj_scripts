@@ -62,6 +62,8 @@ class FarmHarvestSnapshot:
     seed_stock: dict[str, int] = field(default_factory=dict)
     growing_crop_yield_from_ledger: dict[str, int] = field(default_factory=dict)
     degraded: bool = False
+    crop_full_flags: dict[str, bool] = field(default_factory=dict)
+    locked_plots_skipped: int = 0
 
 
 @dataclass(frozen=True)
@@ -78,6 +80,7 @@ class FactoryBuildingSnapshot:
     queue_capacity: int = 6
     free_slots: int = 6
     observed_instant_items: tuple[str, ...] = ()
+    stock_cap: int | None = None
 
 
 @dataclass(frozen=True)
@@ -305,6 +308,13 @@ class FarmReplantResult:
     skipped_reason: str = ""
     degraded: bool = False
     persisted_farm_plots: dict[str, dict[str, Any]] = field(default_factory=dict)
+    replant_strategy: str = ""
+    seed_factory_mode: str = ""
+    seed_factory_queued: dict[str, int] = field(default_factory=dict)
+    seed_factory_skipped_reason: str = ""
+    dynamic_crop_cap: int = 0
+    full_crops: tuple[str, ...] = ()
+    missing_seeds: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

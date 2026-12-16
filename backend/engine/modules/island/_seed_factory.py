@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -224,6 +225,12 @@ async def _scan_seed_factory_panel(
                 unlocked.append(node.item)
 
     detail_lines = ocr_roi(ctx, frame, FACTORY_DETAIL_ROI, roi_name="factory_detail")
+    if not green_cells:
+        parsed_detail_stock = parse_factory_detail_stock(detail_lines)
+        for s_item, s_qty in parsed_detail_stock.items():
+            seed_stock[s_item] = max(0, int(s_qty))
+            if s_item not in unlocked:
+                unlocked.append(s_item)
     live_cap = parse_detail_stock_cap(detail_lines)
     if live_cap is not None:
         stock_cap = live_cap
@@ -263,13 +270,19 @@ def _build_three_tier_plan(
     stock_cap: int | None,
     farm_seed_demands: dict[str, int],
     factory_seed_gaps: dict[str, int],
+    full_crops: Collection[str] | None = None,
 ) -> SeedFactoryPlan:
     proj = _resolve_projection(ctx)
     item_rank: dict[str, int] = {}
     idle_gaps = {}
+    full_crop_set = {str(c).strip() for c in (full_crops or ()) if str(c).strip()}
     if ctx.ledger is not None and ctx.ledger.gap_plan is not None:
         item_rank = dict(ctx.ledger.gap_plan.item_best_source_rank)
-        idle_gaps = dict(ctx.ledger.gap_plan.idle_farm_crop_gaps)
+        idle_gaps = {
+            crop_name: gap
+            for crop_name, gap in ctx.ledger.gap_plan.idle_farm_crop_gaps.items()
+            if crop_name not in full_crop_set
+        }
     crop_total: dict[str, int] = {}
     if ctx.ledger is not None:
         for crop in CANONICAL_CROP_ORDER:
@@ -334,10 +347,16 @@ async def produce_seed_factory_only(
     ctx: TaskExecutionContext,
     *,
     max_ring_steps: int = MAX_SEED_FACTORY_RING_STEPS,
+    extra_farm_seed_demands: Mapping[str, int] | None = None,
+    full_crops: Collection[str] | None = None,
 ) -> SeedFactoryScanResult:
     """仅访问选种厂 1 座建筑并按三层规划填满空槽后退回干净主界面。"""
     return await _run_seed_factory_only(
-        ctx, max_ring_steps=max_ring_steps, produce=True
+        ctx,
+        max_ring_steps=max_ring_steps,
+        produce=True,
+        extra_farm_seed_demands=extra_farm_seed_demands,
+        full_crops=full_crops,
     )
 
 
@@ -346,12 +365,16 @@ async def _run_seed_factory_only(
     *,
     max_ring_steps: int,
     produce: bool,
+    extra_farm_seed_demands: Mapping[str, int] | None = None,
+    full_crops: Collection[str] | None = None,
 ) -> SeedFactoryScanResult:
     raise_if_interrupted(ctx)
     frame, level, raw_title, skipped = await _enter_seed_factory_panel(
         ctx, stage_prefix="task_seed_factory", max_ring_steps=max_ring_steps
     )
     if skipped:
+        if frame is not None:
+            await _exit_seed_factory_panel(ctx)
         return SeedFactoryScanResult(
             level=level, skipped_reason=skipped, upgrading=False
         )
@@ -361,7 +384,10 @@ async def _run_seed_factory_only(
     if "升级" in (raw_title or ""):
         await _exit_seed_factory_panel(ctx)
         return SeedFactoryScanResult(
-            level=level, upgrading=True, skipped_reason="选种厂升级中"
+            level=level,
+            upgrading=True,
+            skipped_reason="选种厂升级中",
+            visited_buildings=(SEED_FACTORY_OFFICIAL_NAME,),
         )
 
     claimed_finished = False
@@ -425,10 +451,19 @@ async def _run_seed_factory_only(
             free_slots=0,
             oasis_seed_owned=oasis_owned,
             skipped_reason="6 槽全满",
+            visited_buildings=(SEED_FACTORY_OFFICIAL_NAME,),
             action_evidences=tuple(action_evidences),
         )
 
     farm_seed_demands, factory_seed_gaps = _extract_seed_gap_maps(ctx)
+    if extra_farm_seed_demands:
+        for seed_item, qty in extra_farm_seed_demands.items():
+            clean_seed = str(seed_item or "").strip()
+            clean_qty = max(0, int(qty))
+            if clean_seed and clean_qty > 0:
+                farm_seed_demands[clean_seed] = max(
+                    farm_seed_demands.get(clean_seed, 0), clean_qty
+                )
     plan = _build_three_tier_plan(
         ctx,
         seed_stock=seed_stock,
@@ -437,11 +472,14 @@ async def _run_seed_factory_only(
         stock_cap=stock_cap,
         farm_seed_demands=farm_seed_demands,
         factory_seed_gaps=factory_seed_gaps,
+        full_crops=full_crops,
     )
 
     queued: dict[str, int] = {}
     if produce and free_slots > 0:
         working_stock = _extract_free_working_stock_fac(ctx)
+        if oasis_owned is not None:
+            working_stock["绿洲原种"] = max(0, int(oasis_owned))
         working_in_progress = dict(ctx.ledger.in_progress) if ctx.ledger is not None else {}
         queued = await _queue_seed_plan(
             ctx,
@@ -452,6 +490,8 @@ async def _run_seed_factory_only(
             action_evidences=action_evidences,
         )
         free_slots = max(0, free_slots - sum(queued.values()))
+        if queued and ctx.ledger is not None:
+            ctx.ledger.record_stock_delta({}, in_progress_deltas=queued)
 
     await _exit_seed_factory_panel(ctx)
     return SeedFactoryScanResult(
@@ -537,10 +577,12 @@ async def _queue_seed_plan(
 
 
 __all__ = [
+    "FACTORY_TITLE_ROI",
     "MAX_SEED_FACTORY_RING_STEPS",
     "SEED_FACTORY_OFFICIAL_NAME",
     "SEED_FACTORY_SHORT_NAME",
     "SeedFactoryScanResult",
     "collect_and_scan_seed_factory_only",
+    "parse_factory_title",
     "produce_seed_factory_only",
 ]
