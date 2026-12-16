@@ -23,6 +23,7 @@ from backend.engine.recipe_dag import (
     CANONICAL_SEED_ITEMS,
     CropNetGap,
     DEFAULT_NATIVE_STOCK_CAP,
+    strip_seed_suffix,
 )
 
 if TYPE_CHECKING:
@@ -37,14 +38,6 @@ _TIER_LABELS: dict[SeedFactoryTier, str] = {
     "farm_feed": "农田喂田",
     "full_restock": "全品类满仓",
 }
-
-
-def _strip_seed_suffix(seed: str) -> str:
-    """将 `X种子` 归一为农作物名 `X`（13 种规范作物均不以「种子」结尾）。"""
-    cleaned = str(seed or "").strip()
-    if cleaned.endswith("种子") and len(cleaned) > 2:
-        return cleaned[: -len("种子")]
-    return cleaned
 
 
 @dataclass(frozen=True)
@@ -180,17 +173,14 @@ def plan_seed_factory_three_tier(
     )
 
     # 第一层（刚性请求）：外部消费请求刚性缺口种子，按最高消费来源顺位排序
+    # farm_demands 为农田待播所需毛种子数（plots_needed），须先扣减手头库存与在产队列 cur；
+    # factory_gaps 已在 DAG 拆解中扣减库存与在产，为净缺口。
     if seed_on_demand_enabled:
         rigid_seeds = set(farm_demands.keys()) | set(factory_gaps.keys())
-        rigid_demand = {
-            seed: max(farm_demands.get(seed, 0), factory_gaps.get(seed, 0))
-            for seed in rigid_seeds
-            if max(farm_demands.get(seed, 0), factory_gaps.get(seed, 0)) > 0
-        }
         ordered_rigid = sorted(
-            rigid_demand.keys(),
+            rigid_seeds,
             key=lambda s: (
-                rank_lookup.get(s, rank_lookup.get(_strip_seed_suffix(s), 999_999)),
+                rank_lookup.get(s, rank_lookup.get(strip_seed_suffix(s), 999_999)),
                 s,
             ),
         )
@@ -202,7 +192,10 @@ def plan_seed_factory_three_tier(
             cur = _current_total(seed)
             if cur >= cap:
                 continue
-            need = min(rigid_demand[seed], cap - cur, _slots_left())
+            farm_net = max(0, farm_demands.get(seed, 0) - cur)
+            factory_net = factory_gaps.get(seed, 0)
+            net_need = max(farm_net, factory_net)
+            need = min(net_need, cap - cur, _slots_left())
             if need > 0:
                 _add(seed, need, "rigid", "外部消费请求刚性缺口种子")
 
@@ -266,7 +259,7 @@ def plan_seed_factory_three_tier(
                 if _tier3_target(seed) > 0 and _current_total(seed) < _tier3_target(seed)
             ),
             key=lambda seed: (
-                inv.get(seed, 0) + in_prod.get(seed, 0),
+                _current_total(seed),
                 CANONICAL_SEED_ITEMS.index(seed) if seed in CANONICAL_SEED_ITEMS else 999,
             ),
         )

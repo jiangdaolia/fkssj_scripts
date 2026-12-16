@@ -162,6 +162,13 @@ class CropWatermarkTarget:
     stock: int
     stock_to_cap: bool = False
 
+    def resolve_target_stock(self, dynamic_crop_cap: int) -> int:
+        """按实测动态满仓上限解析生效目标水位（留空或超上限时自动贴齐动态上限）。"""
+        cap = max(1, int(dynamic_crop_cap))
+        if self.stock_to_cap or self.stock >= cap:
+            return cap
+        return max(0, int(self.stock))
+
 
 @dataclass(frozen=True)
 class FarmProjection:
@@ -461,6 +468,7 @@ def project_scheduling_config(
     non_reservation_sources: Collection[str] | None = None,
     module_registry: Any | None = None,
     native_stock_cap: int = DEFAULT_NATIVE_STOCK_CAP,
+    seed_stock_cap: int | None = None,
     default_guild_daily_limit: int = DEFAULT_GUILD_ORDER_DAILY_LIMIT,
     default_guild_slot_quantity_limit: int = DEFAULT_GUILD_ORDER_SLOT_QUANTITY_LIMIT,
 ) -> SchedulingProjection:
@@ -599,7 +607,12 @@ def project_scheduling_config(
                 isinstance(raw_stock, str) and raw_stock.strip() == ""
             )
             if is_blank_stock:
-                stock = cap_ceiling * DEFAULT_CROP_YIELD_PER_PLOT
+                eff_seed_cap = (
+                    max(1, int(seed_stock_cap))
+                    if (seed_stock_cap is not None and int(seed_stock_cap) > 0)
+                    else cap_ceiling
+                )
+                stock = eff_seed_cap * DEFAULT_CROP_YIELD_PER_PLOT
                 stock_to_cap = True
             else:
                 stock = max(0, _safe_int(raw_stock, 0))

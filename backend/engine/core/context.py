@@ -601,6 +601,7 @@ class TaskExecutionContext:
     # 当前任务与只读协作调度钩子
     current_task_id: str | None = None
     active_panel_peers: tuple[str, ...] = ()
+    dry_run: bool = False
     last_clean_hud_frame: Any = None
     _preempt_check_fn: Callable[[], bool] | None = field(default=None, repr=False)
     _dwell_start_fn: Callable[[int | None], None] | None = field(default=None, repr=False)
@@ -630,6 +631,7 @@ class TaskExecutionContext:
         clock_fn: Callable[[], int] | None = None,
         module_id: str | None = None,
         window_title: str = "",
+        dry_run: bool = False,
     ) -> TaskExecutionContext:
         """独立轻量构造任务执行上下文（供单测与 StandaloneTaskRunner 使用）。"""
         ts = (
@@ -664,6 +666,7 @@ class TaskExecutionContext:
             runtime_state=dict(runtime_state or {}),
             pending_redeem_codes=tuple(dict(c) for c in pending_redeem_codes),
             window_title=str(window_title or ""),
+            dry_run=bool(dry_run),
         )
         if module_id:
             ctx.state_proxy = ctx.for_module(module_id)

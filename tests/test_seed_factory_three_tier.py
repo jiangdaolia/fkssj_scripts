@@ -73,7 +73,7 @@ def test_planner_three_tier_order_and_balanced_round_robin() -> None:
 
     plan = plan_seed_factory_three_tier(
         proj,
-        seed_inventory={"小麦种子": 10, "玉米种子": 5, "番茄种子": 30},
+        seed_inventory={"小麦种子": 10, "玉米种子": 5, "番茄种子": 0},
         seed_in_production={},
         rigid_farm_seed_demands={"番茄种子": 1},
         idle_farm_crop_gaps={
