@@ -111,7 +111,8 @@ from backend.engine.recipe_dag import (
     plan_seed_factory_restock,
 )
 from backend.engine.scheduling_projector import project_scheduling_config
-from backend.vision.pipeline import parse_fraction
+from backend.vision.hud_gate import CONGRATS_SAFE_BLANK_PT
+from backend.vision.pipeline import has_red_back_btn, parse_fraction
 from backend.vision.ports import CapturedFrame, OcrLine, OperationInterruptedError
 
 FACT_FACTORY_SNAPSHOT: str = "island.factory:snapshot"
@@ -671,11 +672,32 @@ def _dismiss_shortage_modal_fac(
     )
 
 
+def _frame_has_red_back_fac(
+    ctx: TaskExecutionContext | CycleContext, frame: CapturedFrame
+) -> bool:
+    """判定当前画面是否处于带左下角红色返回键的子面板（绝不在无红返主城误点左下角闯关）。"""
+    ports = require_ports(ctx)  # type: ignore[arg-type]
+    try:
+        hud_check = ports.vision.check_clean_hud(frame.frame_bgr)
+        if hud_check.has_red_back_button:
+            return True
+    except RuntimeError:
+        pass
+    return bool(has_red_back_btn(frame.frame_bgr))
+
+
 def _ensure_stage1_camera_reset_fac(ctx: TaskExecutionContext | CycleContext) -> None:
     if ctx.get_module_output(_STAGE1_CAMERA_RESET_KEY):
         return
     base_settle = _post_click_settle_s_fac(ctx)
     is_live_settle = base_settle > 0.0
+    ports = getattr(ctx, "ports", None)
+    is_live_window = (
+        is_live_settle
+        and ports is not None
+        and not hasattr(ports.window, "_frames")
+    )
+
     _safe_click_fac(
         ctx,
         EQUIP_SHORTCUT_PT[0],
@@ -683,21 +705,55 @@ def _ensure_stage1_camera_reset_fac(ctx: TaskExecutionContext | CycleContext) ->
         label="stage1:equip_camera_reset",
         settle_s=max(1.2, base_settle) if is_live_settle else base_settle,
     )
-    _safe_click_fac(
-        ctx,
-        RED_BACK_PT[0],
-        RED_BACK_PT[1],
-        label="stage1:equip_reset_back",
-        settle_s=max(0.5, base_settle) if is_live_settle else base_settle,
-    )
-    ports = getattr(ctx, "ports", None)
-    if (
-        is_live_settle
-        and ports is not None
-        and not hasattr(ports.window, "_frames")
-    ):
+
+    if not is_live_window:
+        _safe_click_fac(
+            ctx,
+            RED_BACK_PT[0],
+            RED_BACK_PT[1],
+            label="stage1:equip_reset_back",
+            settle_s=base_settle,
+        )
+        ctx.set_module_output(_STAGE1_CAMERA_RESET_KEY, True)
+        return
+
+    # 真机兼容「不带绿勾直接进装备厂」与「带绿勾先收装备弹奖励遮罩」两种状态：
+    # 绝不在无红返回键的主城 HUD 盲点 RED_BACK_PT（否则压中左下角「闯关」按钮）。
+    after_equip = capture_frame(ctx)  # type: ignore[arg-type]
+    panel_opened = _frame_has_red_back_fac(ctx, after_equip)
+    if not panel_opened:
+        if not _is_frame_clean_hud_fac(ctx, after_equip):
+            # 带绿勾点击后直接收装备弹出奖励浮层：点底部安全暗区收起浮层
+            _safe_click_fac(
+                ctx,
+                CONGRATS_SAFE_BLANK_PT[0],
+                CONGRATS_SAFE_BLANK_PT[1],
+                label="stage1:equip_collect_dismiss_dim",
+                settle_s=max(0.5, base_settle),
+            )
+        # 补点第 2 下装备厂快捷图标真正打开装备厂面板完成镜头归位
+        _safe_click_fac(
+            ctx,
+            EQUIP_SHORTCUT_PT[0],
+            EQUIP_SHORTCUT_PT[1],
+            label="stage1:equip_camera_reset_retry",
+            settle_s=max(1.2, base_settle),
+        )
+        after_retry = capture_frame(ctx)  # type: ignore[arg-type]
+        panel_opened = _frame_has_red_back_fac(ctx, after_retry)
+
+    if panel_opened:
+        _safe_click_fac(
+            ctx,
+            RED_BACK_PT[0],
+            RED_BACK_PT[1],
+            label="stage1:equip_reset_back",
+            settle_s=max(0.5, base_settle),
+        )
         check_frame = capture_frame(ctx)  # type: ignore[arg-type]
-        if not _is_frame_clean_hud_fac(ctx, check_frame):
+        if not _is_frame_clean_hud_fac(ctx, check_frame) and _frame_has_red_back_fac(
+            ctx, check_frame
+        ):
             _safe_click_fac(
                 ctx,
                 RED_BACK_PT[0],
