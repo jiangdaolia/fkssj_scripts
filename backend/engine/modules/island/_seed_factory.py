@@ -81,6 +81,7 @@ class SeedFactoryScanResult:
     oasis_seed_owned: int | None = None
     plan: SeedFactoryPlan | None = None
     queued: dict[str, int] = field(default_factory=dict)
+    instant_crafted: dict[str, int] = field(default_factory=dict)
     no_change_limit_hit: bool = False
     visited_buildings: tuple[str, ...] = ()
     action_evidences: tuple[ActionEvidence, ...] = ()
@@ -103,6 +104,7 @@ class SeedFactoryScanResult:
             "oasisSeedOwned": self.oasis_seed_owned,
             "plan": self.plan.to_dict() if self.plan is not None else None,
             "queued": dict(self.queued),
+            "instantCrafted": dict(self.instant_crafted),
             "noChangeLimitHit": self.no_change_limit_hit,
             "visitedBuildings": list(self.visited_buildings),
         }
@@ -137,6 +139,7 @@ async def _scan_seed_factory_panel(
     oasis_owned: int | None = None
     in_progress: dict[str, int] = {}
     templates: list[tuple[str, Any, Any]] = []
+    last_selected_item: str | None = None
 
     green_cells = detect_unlocked_green_recipe_cells(frame.frame_bgr)
     ordered = ordered_recipes_for_building(ctx.recipes, SEED_FACTORY_OFFICIAL_NAME)
@@ -156,6 +159,7 @@ async def _scan_seed_factory_panel(
                 r,
                 label=f"task_seed_factory:inspect_recipe:{node.item}",
             )
+            last_selected_item = node.item
             detail_frame = capture_frame(ctx)
             last_detail_frame = detail_frame
             d_lines = ocr_roi(
@@ -244,6 +248,7 @@ async def _scan_seed_factory_panel(
         "oasis_seed_owned": oasis_owned,
         "in_progress": in_progress,
         "queue_occupied": queue_occupied,
+        "last_selected_item": last_selected_item,
     }
 
 
@@ -421,26 +426,72 @@ async def _run_seed_factory_only(
     )
 
     queued: dict[str, int] = {}
+    instant_crafted: dict[str, int] = {}
     no_change_limit_hit = False
     if produce and free_slots > 0:
         working_stock = extract_free_working_stock(ctx)
         if oasis_owned is not None:
             sync_live_free_working_stock(ctx, "绿洲原种", oasis_owned, working_stock)
         working_in_progress = dict(ctx.ledger.in_progress) if ctx.ledger is not None else {}
-        exec_res = execute_seed_factory_three_tier_plan(
-            ctx,
-            plan=plan,
-            free_slots=free_slots,
-            working_stock=working_stock,
-            working_in_progress=working_in_progress,
-            action_evidences=action_evidences,
-            allow_idle=True,
-        )
-        queued = dict(exec_res.queued_total)
-        free_slots = exec_res.free_slots_after
-        no_change_limit_hit = exec_res.no_change_limit_hit
-        if queued and ctx.ledger is not None:
-            ctx.ledger.record_stock_delta({}, in_progress_deltas=queued)
+        cur_selected_item: str | None = scan.get("last_selected_item")
+        cur_plan = plan
+        # 最多 2 轮：若首轮含永久/观测秒产种子（如小麦种子/玉米种子）不占槽瞬成后仍有空槽，再补排一次填满余槽
+        for _round_idx in range(2):
+            if free_slots <= 0 or not cur_plan.entries:
+                break
+            exec_res = execute_seed_factory_three_tier_plan(
+                ctx,
+                plan=cur_plan,
+                free_slots=free_slots,
+                working_stock=working_stock,
+                working_in_progress=working_in_progress,
+                action_evidences=action_evidences,
+                allow_idle=True,
+                initial_selected_item=cur_selected_item,
+            )
+            cur_selected_item = exec_res.last_selected_item
+            round_queued = dict(exec_res.queued_total)
+            round_instant: dict[str, int] = {}
+            for src_map in (
+                exec_res.instant_mandatory_crafted,
+                exec_res.instant_idle_crafted,
+            ):
+                for s_item, qty in src_map.items():
+                    if qty > 0:
+                        round_instant[s_item] = round_instant.get(s_item, 0) + qty
+            for s_item, qty in round_queued.items():
+                queued[s_item] = queued.get(s_item, 0) + qty
+                in_progress[s_item] = in_progress.get(s_item, 0) + qty
+            for s_item, qty in round_instant.items():
+                instant_crafted[s_item] = instant_crafted.get(s_item, 0) + qty
+                seed_stock[s_item] = seed_stock.get(s_item, 0) + qty
+            free_slots = exec_res.free_slots_after
+            no_change_limit_hit = exec_res.no_change_limit_hit
+            if (round_queued or round_instant) and ctx.ledger is not None:
+                ctx.ledger.record_stock_delta(
+                    round_instant,
+                    in_progress_deltas=round_queued if round_queued else None,
+                )
+            if (
+                not round_instant
+                or free_slots <= 0
+                or no_change_limit_hit
+                or exec_res.queue_full_hit
+                or exec_res.preempted
+                or ctx.should_preempt()
+            ):
+                break
+            cur_plan = _build_three_tier_plan(
+                ctx,
+                seed_stock=seed_stock,
+                seed_in_production=in_progress,
+                unlocked_seeds=unlocked_seeds,
+                stock_cap=stock_cap,
+                farm_seed_demands=farm_seed_demands,
+                factory_seed_gaps=factory_seed_gaps,
+                full_crops=full_crops,
+            )
+            plan = cur_plan
 
     await _exit_seed_factory_panel(ctx)
     return SeedFactoryScanResult(
@@ -455,6 +506,7 @@ async def _run_seed_factory_only(
         oasis_seed_owned=oasis_owned,
         plan=plan,
         queued=queued,
+        instant_crafted=instant_crafted,
         no_change_limit_hit=no_change_limit_hit,
         visited_buildings=(SEED_FACTORY_OFFICIAL_NAME,),
         action_evidences=tuple(action_evidences),

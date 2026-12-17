@@ -401,9 +401,9 @@ async def test_replant_recovers_via_seed_tray_when_seed_factory_upgrading_and_us
 @pytest.mark.asyncio
 async def test_second_wave_mail_seeds_detected_via_tray_and_zero_click_short_circuit_when_observed() -> None:
     """验证次轮邮件/活动新得种子可通过空地托盘覆盖账本 0 值触发补种；且同波次已读托盘全 0 或全作物满仓时零点击短路。"""
-    # --- 场景 A：账本原为 0，harvest 遇空地直接从 3×6 托盘读到活动新得 土豆种子=4 -> replant 立即补种 ---
+    # --- 场景 A：账本原为 0，harvest 遇空地直接从 3×6 托盘读到活动新得 土豆种子=4 -> 首趟原地播 1 块并扣至 3，replant 零点击收敛 ---
     plots_a = {1: "empty", 2: "growing", 3: "growing", 4: "growing"}
-    harness_a, _sim_a, _clicks_a, _drags_a = _make_lattice_sim_harness(
+    harness_a, _sim_a, clicks_a, _drags_a = _make_lattice_sim_harness(
         desired_config=_farm_cfg(factory_enabled=False, seed_factory=False),
         plots_state=plots_a,
         crop_counts={"小麦": 250, "玉米": 250, "土豆": 40, "番茄": 250},
@@ -416,13 +416,17 @@ async def test_second_wave_mail_seeds_detected_via_tray_and_zero_click_short_cir
 
     harvest_a = FarmHarvestTask()
     h_entry_a = await harvest_a.enter(harness_a.ctx)
-    await harvest_a.execute(harness_a.ctx, entry=h_entry_a)
-    assert harness_a.ctx.ledger.stock["土豆种子"] == 4
+    h_draft_a = await harvest_a.execute(harness_a.ctx, entry=h_entry_a)
+    assert h_draft_a.claimed_made_progress is True
+    assert harness_a.ctx.ledger.stock["土豆种子"] == 3
 
+    clicks_a.clear()
     replant_a = FarmReplantTask()
     r_entry_a = await replant_a.enter(harness_a.ctx)
+    assert r_entry_a.ocr_summary == "farm_replant_short_circuit"
     r_draft_a = await replant_a.execute(harness_a.ctx, entry=r_entry_a)
-    assert r_draft_a.claimed_made_progress is True
+    assert r_draft_a.verified_noop is True
+    assert clicks_a == []
     assert harness_a.ctx.get_module_output("island.farm:replant").planted_by_crop == {
         "土豆": 1
     }

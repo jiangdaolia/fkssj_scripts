@@ -603,7 +603,11 @@ class HumanizedInputDriver:
                 self.inner.mouse_move(px, py)
                 last_x, last_y = px, py
             if self.config.jitter_scale > 0.0 and self.config.drag_end_dwell_s > 0.0:
-                self.sleep_interruptible(self.config.drag_end_dwell_s * self.config.jitter_scale)
+                eff_dwell = self.config.drag_end_dwell_s
+                if duration_s is not None:
+                    eff_dwell = min(eff_dwell, eff_duration * 0.25)
+                if eff_dwell > 0.0:
+                    self.sleep_interruptible(eff_dwell * self.config.jitter_scale)
         finally:
             # 无论正常完成还是收到急停/暂停/人工退让中断，均 100% 自动补发 mouse_up 回收按压态
             self._mark_script_input()

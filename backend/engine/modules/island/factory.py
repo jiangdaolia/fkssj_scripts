@@ -2019,6 +2019,9 @@ def _open_start_factory_common(
     return frame, official_name, level, raw_title
 
 
+_DIRECT_ENTRY_MISSED_KEYS: set[tuple[int, str, tuple[float, float]]] = set()
+
+
 def enter_factory_ring_to_building(
     ctx: TaskExecutionContext | CycleContext,
     target_official_name: str,
@@ -2030,17 +2033,38 @@ def enter_factory_ring_to_building(
     """从干净主界面进入工厂面板并定位目标单座建筑。
 
     若提供 `direct_entry_pt`（例如装备厂 HUD 复位后选种厂白色粮仓固定坐标 `(285, 1280)`）且处于实机模式，
-    则先单点直达该建筑（1 步到位，无需按 9 次 `<` 箭头绕行全厂环）；若未命中目标建筑则自动回退到
-    `_open_start_factory_common` + `_factory_loop_direction(ctx)`（默认左侧 `<` 箭头）兜底定位。
+    则先单点直达该建筑（1 步到位，无需按 9 次 `<` 箭头绕行全厂环）；若未命中目标建筑则记录本次账号直达失配
+    避免同会话重复误点，并自动回退到 `_open_start_factory_common` + `_factory_loop_direction(ctx)`（默认左侧 `<` 箭头）兜底定位。
     """
     _ensure_stage1_camera_reset_fac(ctx)
     ports = getattr(ctx, "ports", None)
+    force_direct = bool(ctx.get_module_output("_factory_force_direct_entry"))
+    is_live_window = ports is not None and not hasattr(ports.window, "_frames")
+    direct_miss_key = (
+        (
+            int(getattr(ctx, "account_id", 0)),
+            str(target_official_name),
+            (round(float(direct_entry_pt[0]), 1), round(float(direct_entry_pt[1]), 1)),
+        )
+        if direct_entry_pt is not None
+        else None
+    )
+    ctx_missed_raw = ctx.get_module_output("_factory_direct_entry_missed_keys")
+    ctx_missed: set[tuple[int, str, tuple[float, float]]] = (
+        set(ctx_missed_raw) if isinstance(ctx_missed_raw, (set, frozenset, list, tuple)) else set()
+    )
+    already_missed = (
+        direct_miss_key is not None
+        and not force_direct
+        and (
+            direct_miss_key in ctx_missed
+            or (is_live_window and direct_miss_key in _DIRECT_ENTRY_MISSED_KEYS)
+        )
+    )
     use_direct = (
         direct_entry_pt is not None
-        and (
-            bool(ctx.get_module_output("_factory_force_direct_entry"))
-            or (ports is not None and not hasattr(ports.window, "_frames"))
-        )
+        and not already_missed
+        and (force_direct or is_live_window)
     )
     frame: CapturedFrame | None = None
     official_name: str | None = None
@@ -2062,6 +2086,12 @@ def enter_factory_ring_to_building(
         official_name, level, raw_title = parse_factory_title(title_lines)
         if official_name == target_official_name:
             return frame, level, raw_title, ""
+        # 实机建筑布局因账号而异：直达坐标未命中目标建筑时记忆失配，本会话后续直接走标准起始厂避免重复误点
+        if direct_miss_key is not None:
+            ctx_missed.add(direct_miss_key)
+            ctx.set_module_output("_factory_direct_entry_missed_keys", ctx_missed)
+            if is_live_window:
+                _DIRECT_ENTRY_MISSED_KEYS.add(direct_miss_key)
         if official_name is None:
             # 未进入工厂面板（如误点到空地或农田）：若非干净主界面先安全收起，再走标准起始厂兜底
             if not _is_frame_clean_hud_fac(ctx, frame):
@@ -3192,6 +3222,7 @@ class SeedFactoryQueueExecutionResult:
     no_change_limit_hit: bool = False
     queue_full_hit: bool = False
     preempted: bool = False
+    last_selected_item: str | None = None
 
 
 def execute_seed_factory_three_tier_plan(
@@ -3212,6 +3243,7 @@ def execute_seed_factory_three_tier_plan(
     scroll_state: dict[str, bool] | None = None,
     consecutive_no_change: int = 0,
     max_consecutive_no_change: int = DEFAULT_MAX_CONSECUTIVE_NO_CHANGE,
+    initial_selected_item: str | None = None,
 ) -> SeedFactoryQueueExecutionResult:
     """公共单源选种厂三层入队执行核心。
 
@@ -3263,7 +3295,37 @@ def execute_seed_factory_three_tier_plan(
             cur_g = max(0, int(remaining_long_gaps.get(seed_item, 0)))
             remaining_long_gaps[seed_item] = max(0, cur_g - rem)
 
-    for entry in plan.entries:
+    # 当选种厂队列全空（free_slots == 6）且计划中同时包含永久/已观测秒产种子与长耗时种子时，
+    # 优先执行秒产种子（零占槽即时出货，不阻塞长耗时排产），但仅在预留刚性长耗时种子绿洲原种后仍够料时提前执行空闲秒产。
+    ordered_entries = list(plan.entries)
+    if rem_slots >= DEFAULT_FACTORY_QUEUE_CAPACITY and any(
+        e.seed in eff_instant for e in ordered_entries
+    ):
+        def _oasis_cost(seed_name: str, qty: int) -> int:
+            rnode = ctx.recipes.get(seed_name)
+            if rnode is None:
+                return 0
+            return int(dict(rnode.ingredients).get("绿洲原种", 0)) * int(qty)
+
+        rigid_long_oasis = sum(
+            _oasis_cost(e.seed, e.quantity)
+            for e in ordered_entries
+            if e.tier == "rigid" and e.seed not in eff_instant
+        )
+        avail_oasis = int(working_stock.get("绿洲原种", 0))
+        rigid_inst = [e for e in ordered_entries if e.tier == "rigid" and e.seed in eff_instant]
+        idle_inst = [e for e in ordered_entries if e.tier != "rigid" and e.seed in eff_instant]
+        non_inst = [e for e in ordered_entries if e.seed not in eff_instant]
+        idle_inst_oasis = sum(_oasis_cost(e.seed, e.quantity) for e in idle_inst)
+        rigid_inst_oasis = sum(_oasis_cost(e.seed, e.quantity) for e in rigid_inst)
+        if avail_oasis >= rigid_long_oasis + rigid_inst_oasis + idle_inst_oasis:
+            ordered_entries = rigid_inst + idle_inst + non_inst
+        else:
+            ordered_entries = rigid_inst + non_inst + idle_inst
+
+    last_selected_item: str | None = initial_selected_item
+
+    for entry in ordered_entries:
         if preempted or no_change_limit_hit or queue_full_hit:
             break
         if (not allow_idle) and entry.tier != "rigid":
@@ -3293,7 +3355,12 @@ def execute_seed_factory_three_tier_plan(
                 scroll_state=bldg_scroll,
                 live_calibrated_items=live_calibrated_items,
                 working_stock=working_stock,
+                already_selected=(last_selected_item == entry.seed),
             )
+            if outcome == "shortage":
+                last_selected_item = None
+            elif outcome != "preempted":
+                last_selected_item = entry.seed
             if outcome == "preempted":
                 preempted = True
                 break
@@ -3367,6 +3434,7 @@ def execute_seed_factory_three_tier_plan(
         no_change_limit_hit=no_change_limit_hit,
         queue_full_hit=queue_full_hit,
         preempted=preempted,
+        last_selected_item=last_selected_item,
     )
 
 

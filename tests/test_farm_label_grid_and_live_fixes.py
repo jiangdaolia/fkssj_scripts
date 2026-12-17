@@ -224,13 +224,11 @@ def test_is_neighbor_target_locked_on_hud_and_label_offset() -> None:
 
 @pytest.mark.asyncio
 async def test_zero_drag_hud_reset_lattice_walk_7_plots_harvest_and_replant() -> None:
-    """完整端到端模拟 7 块已解锁农田 + 第 8 块未解锁田：
-    - 第 0 排：1(生长胡萝卜) → 2(成熟玉米) → 3(满仓小麦阻断) → 4(生长玉米)
+    """完整端到端模拟 7 块已解锁农田 + 第 8 块未解锁田（ADR-0017 方案 A 单趟随收随种）：
+    - 第 0 排：1(生长胡萝卜) → 2(成熟玉米：收割后原地复开 (447, 875) 立即播第 1 颗胡萝卜) → 3(满仓小麦阻断) → 4(生长玉米)
     - 换第 1 排先经装备厂 HUD 复位回 1 号田，再 NW 迈入 5 号田：
-      5(空地) → 6(空地) → 7(成熟胡萝卜) → 预检 SW(8号锁田胶囊) 零点击直接停步！
-    - harvest 逐块单拖收割 #2、#7（绝不 Z 扫），记录 7 块解锁田、2 块生长田与 4 块空地（#2/#5/#6/#7）；
-    - replant 复用 FarmLatticeState：仅 2 颗胡萝卜种子，因此访问 Col 0（#1→#2 播 1 颗），
-      然后 HUD 复位进 Col 1（#1→NW #5 播第 2 颗）后**立即提前收尾**，不空跑 #3/#4/#6/#7！
+      5(空地：当场播第 2 颗胡萝卜，至此 2 颗种子用完) → 6(空地无种留空) → 7(成熟胡萝卜：收割后无种不再复开) → 预检 SW(8号锁田胶囊) 零点击直接停步！
+    - 同波次 replant 复用 FarmLatticeState：剩余无可用种子，零点击短路不二次扫田！
     """
     tpl_store = VisionTemplateStore()
     hud_img = synthesize_clean_hud_frame(tpl_store)
@@ -331,6 +329,12 @@ async def test_zero_drag_hud_reset_lattice_walk_7_plots_harvest_and_replant() ->
         ):
             sim["centered_plot"] += FARM_PLOTS_PER_COLUMN
             sim["screen"] = "plot_panel"
+        elif (
+            abs(x - FARM_SELECTED_PLOT_CENTER_PT[0]) <= 2.0
+            and abs(y - FARM_SELECTED_PLOT_CENTER_PT[1]) <= 2.0
+            and sim["centered_plot"] > 0
+        ):
+            sim["screen"] = "plot_panel"
         elif "close" in label or "dismiss" in label:
             sim["screen"] = "hud"
 
@@ -428,7 +432,7 @@ async def test_zero_drag_hud_reset_lattice_walk_7_plots_harvest_and_replant() ->
     harness.bundle.ports.window.capture_frame = _sim_capture  # type: ignore[method-assign]
     harness.bundle.ports.vision.ocr_roi = _sim_ocr_roi  # type: ignore[method-assign]
 
-    # --- Step 1: 执行 harvest ---
+    # --- Step 1: 执行 harvest（方案 A 单趟随收随种）---
     harvest_task = FarmHarvestTask()
     h_entry = await harvest_task.enter(harness.ctx)
     assert h_entry.verified is True
@@ -441,13 +445,15 @@ async def test_zero_drag_hud_reset_lattice_walk_7_plots_harvest_and_replant() ->
     assert snap is not None and fact_rec is not None
     assert fact_rec.meta["discoveredUnlockedPlots"] == 7
     assert fact_rec.meta["lockedPlotsSkipped"] == 1
+    assert fact_rec.meta["plantedInPlacePlots"] == 2  # #2 收割后原地补种 + #5 空地原地补种
     assert snap.harvested_plots == 2  # #2 与 #7 收割成功；#3 满仓静默跳过
-    assert snap.empty_plots == 2  # 收割前 2 块空地（#5, #6）+ 收割 2 块 = 共 4 块空地
+    assert snap.empty_plots == 2  # 收割前 2 块空地（#5, #6）
     assert harness.ctx.get_module_output(_STAGE1_CAMERA_RESET_KEY) is False
-    assert snap.growing_crop_yield_from_ledger.get("胡萝卜") == 5
+    # 1 块原有生长胡萝卜(5) + 2 块首趟原地播下胡萝卜(10) = 15；1 块生长玉米 = 5
+    assert snap.growing_crop_yield_from_ledger.get("胡萝卜") == 15
     assert snap.growing_crop_yield_from_ledger.get("玉米") == 5
 
-    # 验证零手动平移拖屏（所有拖拽都是单块镰刀拖拽至 (447, 875)），且 #8 未解锁田 0 次点击
+    # 验证零手动平移拖屏，所有收割与播种均为单拖至 (447, 875)，且 #8 未解锁田 0 次点击
     assert not any("pan" in lbl for _, _, lbl in recorded_drags)
     assert not any("plot_8" in lbl for _, _, lbl in recorded_clicks)
     harvest_drags = [
@@ -464,24 +470,6 @@ async def test_zero_drag_hud_reset_lattice_walk_7_plots_harvest_and_replant() ->
         assert s_pt == pytest.approx(FARM_SICKLE_DRAG_START_PT, abs=8.0)
         assert e_pt == pytest.approx(FARM_SELECTED_PLOT_CENTER_PT, abs=8.0)
 
-    # 验证换第 1 排时经由 HUD 复位回 1 号田再 NW 步入 5 号田
-    harvest_labels = [lbl for _, _, lbl in recorded_clicks]
-    assert "task:farm_harvest:col0:plot_1" in harvest_labels
-    assert "task:farm_harvest:col1:plot_1" in harvest_labels
-    assert "task:farm_harvest:col1:nw_1" in harvest_labels
-    assert "task:farm_harvest:plot_7" in harvest_labels
-
-    # --- Step 2: 同波次执行 replant ---
-    recorded_clicks.clear()
-    recorded_drags.clear()
-    replant_task = FarmReplantTask()
-    r_entry = await replant_task.enter(harness.ctx)
-    assert r_entry.verified is True
-    assert r_entry.ocr_summary == "farm_replant_lattice_ready"
-    r_draft = await replant_task.execute(harness.ctx, entry=r_entry)
-    assert r_draft.claimed_made_progress is True
-
-    # 验证仅播 2 颗胡萝卜（#2 与 #5），每块单拖至 (447, 875)，无 Z 扫，播完即刻停步不碰 #3/#4/#6/#7
     plant_drags = [
         (s_pt, e_pt, lbl)
         for s_pt, e_pt, lbl in recorded_drags
@@ -493,11 +481,29 @@ async def test_zero_drag_hud_reset_lattice_walk_7_plots_harvest_and_replant() ->
     ]
     for _s_pt, e_pt, _lbl in plant_drags:
         assert e_pt == pytest.approx(FARM_SELECTED_PLOT_CENTER_PT, abs=8.0)
-    replant_click_labels = [lbl for _, _, lbl in recorded_clicks]
-    assert "task:farm_replant:plot_3" not in replant_click_labels
-    assert "task:farm_replant:plot_6" not in replant_click_labels
-    assert "task:farm_replant:plot_7" not in replant_click_labels
-    assert harness.ctx.get_module_output(_STAGE1_CAMERA_RESET_KEY) is False
+
+    # 验证换第 1 排时经由 HUD 复位回 1 号田再 NW 步入 5 号田
+    harvest_labels = [lbl for _, _, lbl in recorded_clicks]
+    assert "task:farm_harvest:col0:plot_1" in harvest_labels
+    assert "task:farm_harvest:col1:plot_1" in harvest_labels
+    assert "task:farm_harvest:col1:nw_1" in harvest_labels
+    assert "task:farm_harvest:plot_7" in harvest_labels
+
+    # --- Step 2: 同波次执行 replant（2 颗种子已于首趟用完，零点击短路不再二次扫田）---
+    recorded_clicks.clear()
+    recorded_drags.clear()
+    replant_task = FarmReplantTask()
+    r_entry = await replant_task.enter(harness.ctx)
+    assert r_entry.verified is True
+    assert r_entry.ocr_summary == "farm_replant_short_circuit"
+    r_draft = await replant_task.execute(harness.ctx, entry=r_entry)
+    assert r_draft.verified_noop is True
+    assert recorded_clicks == []
+    assert recorded_drags == []
+    out = harness.ctx.get_module_output("island.farm:replant")
+    assert out is not None
+    assert out.planted_by_crop == {"胡萝卜": 2}
+    assert out.replant_strategy == "single_pass_in_place"
 
 
 # ---------------------------------------------------------------------------

@@ -9,6 +9,7 @@ from typing import Any
 import numpy as np
 import pytest
 
+from backend.engine.core.contracts import ActionEvidence
 from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS, FactScope
 from backend.engine.core.registry import ModuleRegistry
 from backend.engine.core.runner import StandaloneTaskRunner
@@ -27,6 +28,7 @@ from backend.engine.modules.island._farm_grid import (
 )
 from backend.engine.modules.island._farm_vision import (
     FARM_HEADER_ROI,
+    FARM_SELECTED_PLOT_CENTER_PT,
     FARM_TOPLEFT_CROP_BAR_ROI,
 )
 from backend.engine.modules.island._seed_factory import _scan_seed_factory_panel
@@ -51,6 +53,7 @@ from backend.engine.modules.island.factory import (
 )
 from backend.engine.modules.island.farm import (
     FACT_FACTORY_SNAPSHOT,
+    FACT_FARM_PLOTS,
     FARM_DRAG_STEPS,
     FARM_PLANT_DRAG_DURATION_S,
     FARM_SICKLE_DRAG_DURATION_S,
@@ -454,7 +457,12 @@ async def test_farm_live_lattice_minimal_ocr_and_zero_ocr_transit() -> None:
         7: "mature_carrot",
     }
     hud_with_plot8_locked = hud_img.copy()
-    cap_roi = (228, 835, 368, 965)
+    cap_roi = (
+        int(FARM_NEIGHBOR_SW_PT[0] - 60),
+        int(FARM_NEIGHBOR_SW_PT[1] - 60),
+        int(FARM_NEIGHBOR_SW_PT[0] + 60),
+        int(FARM_NEIGHBOR_SW_PT[1] + 65),
+    )
     cap_overlay = make_synthetic_locked_capsule_frame(cap_roi)
     x1, y1, x2, y2 = cap_roi
     hud_with_plot8_locked[y1:y2, x1:x2] = cap_overlay[y1:y2, x1:x2]
@@ -507,11 +515,23 @@ async def test_farm_live_lattice_minimal_ocr_and_zero_ocr_transit() -> None:
         elif abs(x - FARM_PLOT1_ANCHOR_PT[0]) <= 15.0 and abs(y - FARM_PLOT1_ANCHOR_PT[1]) <= 15.0:
             sim["centered_plot"] = 1
             sim["screen"] = "plot_panel"
+        elif (
+            abs(x - FARM_SELECTED_PLOT_CENTER_PT[0]) <= 15.0
+            and abs(y - FARM_SELECTED_PLOT_CENTER_PT[1]) <= 15.0
+            and sim["centered_plot"] > 0
+        ):
+            sim["screen"] = "plot_panel"
         elif abs(x - FARM_NEIGHBOR_SW_PT[0]) <= 15.0 and abs(y - FARM_NEIGHBOR_SW_PT[1]) <= 15.0:
             sim["centered_plot"] += 1
             sim["screen"] = "plot_panel"
         elif abs(x - FARM_NEIGHBOR_NW_PT[0]) <= 15.0 and abs(y - FARM_NEIGHBOR_NW_PT[1]) <= 15.0:
             sim["centered_plot"] += FARM_PLOTS_PER_COLUMN
+            sim["screen"] = "plot_panel"
+        elif (
+            abs(x - FARM_SELECTED_PLOT_CENTER_PT[0]) <= 15.0
+            and abs(y - FARM_SELECTED_PLOT_CENTER_PT[1]) <= 15.0
+            and sim["centered_plot"] > 0
+        ):
             sim["screen"] = "plot_panel"
 
     def _drag(sx: float, sy: float, ex: float, ey: float, **kw: Any) -> None:
@@ -544,6 +564,8 @@ async def test_farm_live_lattice_minimal_ocr_and_zero_ocr_transit() -> None:
         if sim["screen"] != "plot_panel":
             return []
         st = plots_state.get(sim["centered_plot"], "unknown")
+        if st == "unknown":
+            return []
         if roi == FARM_TOPLEFT_CROP_BAR_ROI:
             return [
                 OcrLine("250", 0.99, bbox=(18, 12, 56, 30)),
@@ -572,11 +594,14 @@ async def test_farm_live_lattice_minimal_ocr_and_zero_ocr_transit() -> None:
     h_entry = await h_task.enter(harness.ctx)
     h_draft = await h_task.execute(harness.ctx, entry=h_entry)
     assert h_draft.claimed_made_progress is True
+    assert all(v != "empty" for v in plots_state.values())
 
+    # 方案 A 首趟随收随种已种完全部空地，replant 零点击短路收敛
     r_task = FarmReplantTask()
     r_entry = await r_task.enter(harness.ctx)
+    assert r_entry.ocr_summary == "farm_replant_short_circuit"
     r_draft = await r_task.execute(harness.ctx, entry=r_entry)
-    assert r_draft.claimed_made_progress is True
+    assert r_draft.verified_noop is True
     assert all(v != "empty" for v in plots_state.values())
 
     # 遗留离线 stock ROI 零调用；洁净 HUD 播种零 shortage_modal OCR；crop_bar/seed_tray 大幅收敛
@@ -645,7 +670,12 @@ async def test_farm_sickle_and_seed_drag_use_fast_paced_duration_and_steps() -> 
     # 仅 1 块成熟田（#2 锁田胶囊），精确测量单块镰刀拖拽与单块种子拖拽参数与时钟耗时
     plots_state: dict[int, str] = {1: "mature_corn"}
     hud_with_plot2_locked = hud_img.copy()
-    cap_roi = (228, 835, 368, 965)
+    cap_roi = (
+        int(FARM_NEIGHBOR_SW_PT[0] - 60),
+        int(FARM_NEIGHBOR_SW_PT[1] - 60),
+        int(FARM_NEIGHBOR_SW_PT[0] + 60),
+        int(FARM_NEIGHBOR_SW_PT[1] + 65),
+    )
     cap_overlay = make_synthetic_locked_capsule_frame(cap_roi)
     x1, y1, x2, y2 = cap_roi
     hud_with_plot2_locked[y1:y2, x1:x2] = cap_overlay[y1:y2, x1:x2]
@@ -706,6 +736,12 @@ async def test_farm_sickle_and_seed_drag_use_fast_paced_duration_and_steps() -> 
         elif abs(x - FARM_PLOT1_ANCHOR_PT[0]) <= 15.0 and abs(y - FARM_PLOT1_ANCHOR_PT[1]) <= 15.0:
             sim["centered_plot"] = 1
             sim["screen"] = "plot_panel"
+        elif (
+            abs(x - FARM_SELECTED_PLOT_CENTER_PT[0]) <= 15.0
+            and abs(y - FARM_SELECTED_PLOT_CENTER_PT[1]) <= 15.0
+            and sim["centered_plot"] > 0
+        ):
+            sim["screen"] = "plot_panel"
 
     def _drag(sx: float, sy: float, ex: float, ey: float, **kw: Any) -> None:
         t0 = clock.monotonic()
@@ -747,6 +783,8 @@ async def test_farm_sickle_and_seed_drag_use_fast_paced_duration_and_steps() -> 
         if sim["screen"] != "plot_panel":
             return []
         st = plots_state.get(sim["centered_plot"], "unknown")
+        if st == "unknown":
+            return []
         if roi == FARM_TOPLEFT_CROP_BAR_ROI:
             return [
                 OcrLine("200", 0.99, bbox=(18, 12, 56, 30)),
@@ -774,7 +812,7 @@ async def test_farm_sickle_and_seed_drag_use_fast_paced_duration_and_steps() -> 
     r_task = FarmReplantTask()
     r_entry = await r_task.enter(harness.ctx)
     r_draft = await r_task.execute(harness.ctx, entry=r_entry)
-    assert r_draft.claimed_made_progress is True
+    assert r_draft.verified_noop is True
 
     harvest_drags = [d for d in recorded_drags if d["label"].startswith("task:farm_harvest:single:")]
     plant_drags = [d for d in recorded_drags if d["label"].startswith("task:farm_plant:")]
@@ -782,7 +820,260 @@ async def test_farm_sickle_and_seed_drag_use_fast_paced_duration_and_steps() -> 
     assert len(plant_drags) == 1
     assert harvest_drags[0]["duration_s"] == pytest.approx(FARM_SICKLE_DRAG_DURATION_S)
     assert harvest_drags[0]["steps"] == FARM_DRAG_STEPS
-    assert harvest_drags[0]["elapsed_s"] < 0.30
+    assert harvest_drags[0]["elapsed_s"] < 0.12
     assert plant_drags[0]["duration_s"] == pytest.approx(FARM_PLANT_DRAG_DURATION_S)
     assert plant_drags[0]["steps"] == FARM_DRAG_STEPS
-    assert plant_drags[0]["elapsed_s"] < 0.30
+    assert plant_drags[0]["elapsed_s"] < 0.14
+
+
+# ---------------------------------------------------------------------------
+# 8. 选种厂三项瓶颈修复与秒产种子优先入账回归测试
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_seed_factory_single_visit_on_standalone_replant_when_pass1_planted_all(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """方案 A 单趟已播完全部空地后，独立单跑 FarmReplantTask 仅进选种厂 1 次（跳过 enter 预扫，execute 单次领种+排产）。"""
+    from backend.engine.modules.island._seed_factory import SeedFactoryScanResult
+    from backend.engine.pipeline_types import FarmHarvestSnapshot
+
+    cfg = load_static_asset_bundle().clone_default_desired_config()
+    cfg["island"]["farm"]["enabled"] = True
+    cfg["island"]["farm"]["harvest"] = True
+    cfg["island"]["farm"]["plantingEnabled"] = True
+    cfg["island"]["farm"]["plantMode"] = "custom"
+    cfg["island"]["farm"]["seedFactory"] = True
+    cfg["island"]["factory"]["enabled"] = False
+    cfg["island"]["factory"]["seedRestock"] = True
+
+    tpl_store = VisionTemplateStore()
+    hud_img = synthesize_clean_hud_frame(tpl_store)
+    reg = ModuleRegistry([IslandFarmModule(), IslandFactoryModule()])
+    harness = build_contract_offline_context(
+        frames=[("hud", hud_img)] * 4,
+        registry=reg,
+        template_store=tpl_store,
+        desired_config=cfg,
+    )
+    snap = FarmHarvestSnapshot(
+        enabled=True,
+        harvested_plots=2,
+        empty_plots=0,
+        crop_stock={"小麦": 100, "玉米": 100},
+        seed_stock={"小麦种子": 8, "玉米种子": 8},
+        seed_tray_observed=True,
+    )
+    harness.ctx.fact_store.set_fact(
+        FACT_FARM_PLOTS,
+        snap,
+        scope=FactScope.WAVE,
+        producer_task_id="island.farm:harvest",
+        observed_at_ms=1000,
+        day_key=harness.ctx.day_key,
+        epoch=harness.ctx.epoch,
+    )
+    from backend.engine.modules.island._supply_helpers import FARM_WAVE_STATE_KEY
+    from backend.engine.pipeline_types import FarmPlantingRecord
+
+    harness.ctx.set_module_output(
+        FARM_WAVE_STATE_KEY,
+        {
+            "remaining_empty": 0,
+            "initial_available_empty": 2,
+            "harvest_released": True,
+            "harvest_released_count": 2,
+            "replant_runs": 0,
+            "growing_applied": True,
+            "harvest_ref": id(snap),
+            "seed_tray_observed": True,
+            "pass1_planted_records": (
+                FarmPlantingRecord(plot_index=0, crop="小麦", seed_item="小麦种子", planted_at_ms=1000),
+                FarmPlantingRecord(plot_index=1, crop="玉米", seed_item="玉米种子", planted_at_ms=1001),
+            ),
+            "pass1_planted_by_crop": {"小麦": 1, "玉米": 1},
+        },
+    )
+
+    collect_calls: list[int] = []
+    produce_calls: list[int] = []
+
+    async def _fake_collect(_ctx: Any, **_kw: Any) -> SeedFactoryScanResult:
+        collect_calls.append(1)
+        return SeedFactoryScanResult(visited_buildings=("选种厂",))
+
+    async def _fake_produce(_ctx: Any, **_kw: Any) -> SeedFactoryScanResult:
+        produce_calls.append(1)
+        return SeedFactoryScanResult(
+            level=5,
+            visited_buildings=("选种厂",),
+            queued={"土豆种子": 2},
+            instant_crafted={"小麦种子": 2},
+            action_evidences=(
+                ActionEvidence(
+                    kind="factory_instant_crafted",
+                    summary="选种厂 秒产瞬领 小麦种子×2",
+                    before="idle",
+                    after="claimed",
+                    delta=2,
+                    frame_id="f1",
+                ),
+            ),
+        )
+
+    monkeypatch.setattr(
+        "backend.engine.modules.island.farm.collect_and_scan_seed_factory_only",
+        _fake_collect,
+    )
+    monkeypatch.setattr(
+        "backend.engine.modules.island.farm.produce_seed_factory_only",
+        _fake_produce,
+    )
+
+    replant = FarmReplantTask()
+    r_entry = await replant.enter(harness.ctx)
+    assert r_entry.verified is True
+    assert r_entry.ocr_summary == "farm_replant_short_circuit"
+    r_draft = await replant.execute(harness.ctx, entry=r_entry)
+
+    # 仅进选种厂 1 次（绝不在 enter 预扫后再在 execute 重进）
+    assert len(collect_calls) == 0
+    assert len(produce_calls) == 1
+    assert r_draft.claimed_made_progress is True
+    out = harness.ctx.get_module_output("island.farm:replant")
+    assert out is not None
+    assert out.planted_by_crop == {"小麦": 1, "玉米": 1}
+    assert out.replant_strategy == "single_pass_in_place"
+    assert out.seed_factory_queued == {"土豆种子": 2, "小麦种子": 2}
+
+
+def test_seed_factory_direct_entry_miss_is_memoized_and_consecutive_same_seed_skips_reselect() -> None:
+    """验证：(1) 选种厂直达坐标失配一次后记忆跳过，二次进入直走起始厂；(2) 连排同种种子跳过重复 select_recipe，且空队优先秒产种子。"""
+    from backend.engine.modules.island._seed_factory import SEED_FACTORY_DIRECT_PT
+    from backend.engine.modules.island.factory import (
+        FACTORY_TITLE_ROI,
+        _DIRECT_ENTRY_MISSED_KEYS,
+        enter_factory_ring_to_building,
+        execute_seed_factory_three_tier_plan,
+    )
+    from backend.engine.seed_factory_planner import SeedFactoryPlan, SeedFactoryPlanEntry
+
+    _DIRECT_ENTRY_MISSED_KEYS.clear()
+    tpl_store = VisionTemplateStore()
+    hud_img = synthesize_clean_hud_frame(tpl_store)
+    fac_img = synthesize_non_hud_frame(tpl_store, with_red_back=True, bg_color_bgr=(72, 72, 72))
+
+    cfg = load_static_asset_bundle().clone_default_desired_config()
+    reg = ModuleRegistry([IslandFactoryModule()])
+    harness = build_contract_offline_context(
+        frames=[("hud", hud_img)] * 4,
+        registry=reg,
+        template_store=tpl_store,
+        desired_config=cfg,
+    )
+    sim = {"screen": "hud", "selected": None, "queued_slots": 0}
+
+    def _cap() -> CapturedFrame:
+        img = fac_img if sim["screen"] == "sf" else hud_img
+        return CapturedFrame(frame_bgr=img, timestamp_s=1.0, frame_id=f"{sim['screen']}_{sim['queued_slots']}")
+
+    orig_click = harness.bundle.raw_input.click
+
+    def _click(x: float, y: float, **kw: Any) -> None:
+        lbl = str(kw.get("label", ""))
+        orig_click(x, y, **kw)
+        if "open_direct_building" in lbl:
+            sim["screen"] = "hud"  # 模拟账号建筑摆位不同，直达坐标落空
+        elif "open_start_factory" in lbl:
+            sim["screen"] = "sf"
+        elif "close_factory_panel" in lbl or "equip_reset_back" in lbl:
+            sim["screen"] = "hud"
+
+    def _ocr(_bgr: Any, roi: tuple[int, int, int, int], *, frame_id: str | None = None, roi_name: str | None = None) -> list[OcrLine]:
+        _ = (frame_id, roi_name)
+        if sim["screen"] == "sf" and roi == FACTORY_TITLE_ROI:
+            return [OcrLine("选种厂 5级", 0.99, bbox=(10, 10, 160, 40))]
+        return []
+
+    harness.ctx.ports = replace(
+        harness.ctx.ports,
+        window=_LiveWindowNoFramesProxy(harness.bundle.window, _cap),
+    )
+    harness.bundle.raw_input.click = _click  # type: ignore[method-assign]
+    harness.ctx.ports.vision.ocr_roi = _ocr  # type: ignore[method-assign]
+
+    # 第 1 次进厂：尝试直达失败后回退起始厂命中
+    _f1, lv1, _r1, err1 = enter_factory_ring_to_building(
+        harness.ctx, "选种厂", stage_prefix="t1", direct_entry_pt=SEED_FACTORY_DIRECT_PT
+    )
+    assert err1 == "" and lv1 == 5
+    t1_labels = [c.label for c in harness.bundle.raw_input.clicks]
+    assert "t1:open_direct_building" in t1_labels
+    assert "t1:open_start_factory" in t1_labels
+
+    # 第 2 次进厂：因已记忆失配，直接走起始厂，0 次 open_direct_building
+    clicks_before_t2 = len(harness.bundle.raw_input.clicks)
+    sim["screen"] = "hud"
+    _f2, lv2, _r2, err2 = enter_factory_ring_to_building(
+        harness.ctx, "选种厂", stage_prefix="t2", direct_entry_pt=SEED_FACTORY_DIRECT_PT
+    )
+    assert err2 == "" and lv2 == 5
+    t2_labels = [c.label for c in harness.bundle.raw_input.clicks[clicks_before_t2:]]
+    assert "t2:open_direct_building" not in t2_labels
+    assert "t2:open_start_factory" in t2_labels
+    _DIRECT_ENTRY_MISSED_KEYS.clear()
+
+    # 测试 (2)：连续排产土豆种子×2 + 空队优先秒产小麦种子×2（already_selected 复用）
+    from backend.engine.modules.island import factory as fac_mod
+
+    produce_trace: list[tuple[str, bool, bool]] = []
+    orig_try = fac_mod._try_click_produce_once_fac
+
+    def _fake_try(ctx: Any, *, official_name: str, node: Any, is_instant_mode: bool, already_selected: bool = False, **kw: Any):
+        _ = (ctx, official_name, kw)
+        produce_trace.append((node.item, is_instant_mode, already_selected))
+        ev = ActionEvidence(
+            kind="factory_instant_crafted" if is_instant_mode else "factory_long_queued",
+            summary=f"选种厂 {node.item}",
+            before=0,
+            after=1,
+            delta=1,
+            frame_id="sf",
+        )
+        return ("crafted_instant" if is_instant_mode else "queued_long"), is_instant_mode, ev
+
+    fac_mod._try_click_produce_once_fac = _fake_try  # type: ignore[assignment]
+    try:
+        plan = SeedFactoryPlan(
+            entries=(
+                SeedFactoryPlanEntry(seed="土豆种子", quantity=2, tier="full_restock"),
+                SeedFactoryPlanEntry(seed="小麦种子", quantity=2, tier="full_restock"),
+            )
+        )
+        ws = {"绿洲原种": 100_000}
+        wip: dict[str, int] = {}
+        evs: list[ActionEvidence] = []
+        res = execute_seed_factory_three_tier_plan(
+            harness.ctx,
+            plan=plan,
+            free_slots=6,
+            working_stock=ws,
+            working_in_progress=wip,
+            action_evidences=evs,
+            effective_instant_items={"小麦种子", "玉米种子"},
+            initial_selected_item="小麦种子",
+        )
+    finally:
+        fac_mod._try_click_produce_once_fac = orig_try  # type: ignore[assignment]
+
+    # 空队时先执行秒产小麦种子×2（不占 6 槽，且首下命中 initial_selected_item 复用选中），再执行土豆种子×2（第 2 下 already_selected=True）
+    assert produce_trace == [
+        ("小麦种子", True, True),
+        ("小麦种子", True, True),
+        ("土豆种子", False, False),
+        ("土豆种子", False, True),
+    ]
+    assert res.instant_idle_crafted == {"小麦种子": 2}
+    assert res.queued_total == {"土豆种子": 2}
+    assert res.free_slots_after == 4
