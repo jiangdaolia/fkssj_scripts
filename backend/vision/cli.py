@@ -1381,7 +1381,7 @@ def run_task_command(
                         need_raise = not bool(is_front_fn())
                 if need_raise:
                     active_ports.window.raise_window(cur_geom)
-                    active_ports.clock.sleep(0.35)
+                    active_ports.clock.sleep_interruptible(0.35)
 
         # 启动键鼠人工退让与全局急停监控
         active_ports.activity_monitor.start()
