@@ -1078,3 +1078,79 @@ def test_spec6_standalone_farm_replant_idle_shortage_feeds_tier2_not_tier1_rigid
     assert harness.ledger.has_active_declaration("island.farm:replant") is False
 
 
+def test_farm_live_camera_reset_waits_1_2s_retries_back_and_pan_settles() -> None:
+    """同步主线 #131：真机模式下农田装备厂视口复位须等 >=1.2s、回城复检未净补点红返且农田居中拖拽稳态等 >=0.45s。"""
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from backend.engine.modules.island.farm import (
+        _ensure_farm_camera_pan,
+        _ensure_stage1_camera_reset_farm,
+    )
+
+    tpl_store = VisionTemplateStore()
+    hud_img = synthesize_clean_hud_frame(tpl_store)
+    reg = ModuleRegistry([IslandFarmModule()])
+    harness = build_contract_offline_context(
+        frames=[("hud", hud_img)],
+        registry=reg,
+        template_store=tpl_store,
+        desired_config=_base_cfg(),
+    )
+    harness.ctx.post_click_settle_s = 0.2
+
+    hud_frame = harness.bundle.window.capture_frame()
+    non_hud_frame = type(hud_frame)(
+        frame_bgr=np.zeros_like(hud_frame.frame_bgr),
+        timestamp_s=hud_frame.timestamp_s,
+        frame_id="still_in_equip",
+        geometry=hud_frame.geometry,
+        sidebar_expanded=False,
+    )
+
+    # 模拟无 `_frames` 的真实窗口对象，首次回城复检仍在装备厂，触发补点重试
+    cap_calls = 0
+
+    def _live_capture():
+        nonlocal cap_calls
+        cap_calls += 1
+        return non_hud_frame if cap_calls == 1 else hud_frame
+
+    live_window = SimpleNamespace(
+        capture_frame=_live_capture,
+        locate_window=harness.bundle.window.locate_window,
+        last_geometry=hud_frame.geometry,
+    )
+    sleep_records: list[float] = []
+    orig_sleep = harness.bundle.clock.sleep_interruptible
+
+    def _rec_sleep(duration_s: float, **kwargs: Any) -> None:
+        sleep_records.append(float(duration_s))
+        orig_sleep(duration_s, **kwargs)
+
+    harness.bundle.clock.sleep_interruptible = _rec_sleep  # type: ignore[method-assign]
+    harness.ctx.ports = type(harness.bundle.ports)(
+        window=live_window,  # type: ignore[arg-type]
+        input_driver=harness.bundle.ports.input_driver,
+        activity_monitor=harness.bundle.ports.activity_monitor,
+        overlay_bar=harness.bundle.ports.overlay_bar,
+        vision=harness.bundle.ports.vision,
+        clock=harness.bundle.clock,
+        notifier=harness.bundle.ports.notifier,
+    )
+
+    _ensure_stage1_camera_reset_farm(harness.ctx)
+    _ensure_farm_camera_pan(harness.ctx)
+
+    labels = [c.label for c in harness.bundle.raw_input.clicks]
+    assert "stage1:equip_camera_reset" in labels
+    assert "stage1:equip_reset_back" in labels
+    assert "stage1:equip_reset_back_retry" in labels
+    assert cap_calls == 1
+    assert any(d >= 1.2 for d in sleep_records)
+    assert any(d >= 0.5 for d in sleep_records)
+    assert any(d >= 0.45 for d in sleep_records)
+
+
+
