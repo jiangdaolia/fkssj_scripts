@@ -278,18 +278,37 @@ def _dismiss_shortage_modal_farm(
 def _ensure_stage1_camera_reset_farm(ctx: TaskExecutionContext | CycleContext) -> None:
     if ctx.get_module_output(_STAGE1_CAMERA_RESET_KEY):
         return
+    base_settle = _post_click_settle_s(ctx)
+    is_live_settle = base_settle > 0.0
     _safe_click_farm(
         ctx,
         EQUIP_SHORTCUT_PT[0],
         EQUIP_SHORTCUT_PT[1],
         label="stage1:equip_camera_reset",
+        settle_s=max(1.2, base_settle) if is_live_settle else base_settle,
     )
     _safe_click_farm(
         ctx,
         RED_BACK_PT[0],
         RED_BACK_PT[1],
         label="stage1:equip_reset_back",
+        settle_s=max(0.5, base_settle) if is_live_settle else base_settle,
     )
+    ports = getattr(ctx, "ports", None)
+    if (
+        is_live_settle
+        and ports is not None
+        and not hasattr(ports.window, "_frames")
+    ):
+        check_frame = capture_frame(ctx)  # type: ignore[arg-type]
+        if not _is_frame_clean_hud(ctx, check_frame):
+            _safe_click_farm(
+                ctx,
+                RED_BACK_PT[0],
+                RED_BACK_PT[1],
+                label="stage1:equip_reset_back_retry",
+                settle_s=max(0.5, base_settle),
+            )
     ctx.set_module_output(_STAGE1_CAMERA_RESET_KEY, True)
     ctx.set_module_output(_FARM_CAMERA_PAN_DONE_KEY, False)
 
@@ -298,6 +317,8 @@ def _ensure_farm_camera_pan(ctx: TaskExecutionContext | CycleContext) -> None:
     """装备厂视口复位后将镜头居中平移至安全农田核（每波复位后执行一次）。"""
     if ctx.get_module_output(_FARM_CAMERA_PAN_DONE_KEY):
         return
+    base_settle = _post_click_settle_s(ctx)
+    is_live_settle = base_settle > 0.0
     _safe_drag_farm(
         ctx,
         FARM_CAMERA_PAN_START_PT[0],
@@ -305,6 +326,7 @@ def _ensure_farm_camera_pan(ctx: TaskExecutionContext | CycleContext) -> None:
         FARM_CAMERA_PAN_END_PT[0],
         FARM_CAMERA_PAN_END_PT[1],
         label="task:farm:camera_pan",
+        settle_s=max(0.45, base_settle) if is_live_settle else base_settle,
     )
     ctx.set_module_output(_FARM_CAMERA_PAN_DONE_KEY, True)
 
