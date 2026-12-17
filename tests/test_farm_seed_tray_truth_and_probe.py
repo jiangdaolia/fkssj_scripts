@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 from backend.engine.core.registry import ModuleRegistry
+from backend.engine.modules.island._farm_grid import PreopenedEmptyPlot
 from backend.engine.modules.island._farm_vision import (
     FARM_HEADER_ROI,
     FARM_NEIGHBOR_NW_PT,
@@ -52,7 +53,7 @@ def _tray_badge_line(
     rx1, ry1, _rx2, _ry2 = FARM_SEED_TRAY_LAYOUT.tray_roi
     col = slot_index % FARM_SEED_TRAY_LAYOUT.cols
     row = slot_index // FARM_SEED_TRAY_LAYOUT.cols
-    row_centers = (1331.0, 1459.0, 1587.0)
+    row_centers = FARM_SEED_TRAY_LAYOUT.effective_row_centers_y
     cx = FARM_SEED_TRAY_LAYOUT.slot_xs[col] + dx - rx1
     cy = row_centers[row] + dy - ry1
     return OcrLine(
@@ -302,8 +303,8 @@ async def test_replant_probes_empty_plot_seed_tray_when_factory_disabled_and_har
     assert r_entry.verified is True
     assert r_entry.ocr_summary == "farm_replant_lattice_ready"
     preopened = r_entry.panel_session.get("preopened_empty_plot")
-    assert preopened is not None
-    assert preopened[0] == 0 and preopened[1] == 1  # 首块已知空地 #2
+    assert isinstance(preopened, PreopenedEmptyPlot)
+    assert preopened.col == 0 and preopened.row_in_col == 1  # 首块已知空地 #2
 
     r_draft = await replant.execute(harness.ctx, entry=r_entry)
     assert r_draft.claimed_made_progress is True
@@ -474,3 +475,138 @@ async def test_second_wave_mail_seeds_detected_via_tray_and_zero_click_short_cir
     r_draft_c = await replant_c.execute(harness_c.ctx, entry=r_entry_c)
     assert r_draft_c.verified_noop is True
     assert clicks_c == []
+
+
+@pytest.mark.asyncio
+async def test_custom_mode_empty_targets_zero_click_short_circuits_without_probing() -> None:
+    """Spec Q7 边界：custom 模式无 cropSettings 目标且无刚性需求时，即便未读过托盘也必须零点击短路，绝不无故探盘。"""
+    cfg = _farm_cfg(factory_enabled=False, seed_factory=False)
+    cfg["island"]["farm"]["plantMode"] = "custom"
+    cfg["island"]["farm"]["cropSettings"] = {}
+
+    plots_state = {1: "growing", 2: "mature", 3: "growing", 4: "growing"}
+    harness, _sim, clicks, _drags = _make_lattice_sim_harness(
+        desired_config=cfg,
+        plots_state=plots_state,
+        crop_counts={"小麦": 50, "玉米": 50, "土豆": 50, "番茄": 50},
+        tray_lines_fn=lambda _p, _kw: [_tray_badge_line(0, "10")],
+    )
+
+    harvest = FarmHarvestTask()
+    h_entry = await harvest.enter(harness.ctx)
+    await harvest.execute(harness.ctx, entry=h_entry)
+
+    clicks.clear()
+    replant = FarmReplantTask()
+    r_entry = await replant.enter(harness.ctx)
+    assert r_entry.ocr_summary == "farm_replant_short_circuit"
+    r_draft = await replant.execute(harness.ctx, entry=r_entry)
+    assert r_draft.verified_noop is True
+    assert clicks == []
+
+
+@pytest.mark.asyncio
+async def test_harvest_non_auto_return_merges_post_parsed_seed_tray_into_snapshot_and_ledger() -> None:
+    """Spec Q4/Q7 边界：单块收割未自动退回主界面而原地转为种植面板时，harvest 必须合并 post_parsed 托盘种子真值，replant 零重复探盘。"""
+    plots_state = {1: "growing", 2: "mature", 3: "growing", 4: "growing"}
+    harness, sim, clicks, _drags = _make_lattice_sim_harness(
+        desired_config=_farm_cfg(factory_enabled=False, seed_factory=False),
+        plots_state=plots_state,
+        crop_counts={"小麦": 50, "玉米": 50, "土豆": 50, "番茄": 50},
+        tray_lines_fn=lambda _p, _kw: [
+            _tray_badge_line(0, "0"),
+            _tray_badge_line(1, "0"),
+            _tray_badge_line(2, "0"),
+            _tray_badge_line(3, "0"),
+        ],
+    )
+    orig_drag = harness.bundle.ports.input_driver.drag
+
+    def _stay_on_farm_after_harvest(
+        sx: float, sy: float, ex: float, ey: float, *, label: str = "", **kw: Any
+    ) -> None:
+        orig_drag(sx, sy, ex, ey, label=label, **kw)
+        if label.startswith("task:farm_harvest:single:"):
+            # 收割后未自动退回 HUD，而是停留在已变为空地的种植面板
+            sim["screen"] = "farm"
+
+    harness.bundle.ports.input_driver.drag = _stay_on_farm_after_harvest  # type: ignore[method-assign]
+
+    harvest = FarmHarvestTask()
+    h_entry = await harvest.enter(harness.ctx)
+    await harvest.execute(harness.ctx, entry=h_entry)
+
+    snap = harness.ctx.fact_store.get_value(FACT_FARM_PLOTS)
+    assert snap is not None
+    assert snap.harvested_plots == 1
+    assert snap.seed_tray_observed is True
+    assert snap.seed_stock == {
+        "小麦种子": 0,
+        "玉米种子": 0,
+        "土豆种子": 0,
+        "番茄种子": 0,
+    }
+    assert harness.ctx.ledger.stock["小麦种子"] == 0
+
+    # replant 复用同波次已读全 0 托盘，零点击短路
+    clicks.clear()
+    replant = FarmReplantTask()
+    r_entry = await replant.enter(harness.ctx)
+    assert r_entry.ocr_summary == "farm_replant_short_circuit"
+    r_draft = await replant.execute(harness.ctx, entry=r_entry)
+    assert r_draft.verified_noop is True
+    assert clicks == []
+
+
+@pytest.mark.asyncio
+async def test_replant_live_tray_probe_clears_stale_red_bar_full_flag_after_order_consumption() -> None:
+    """Spec Q8 边界：harvest 时某作物红条满仓，随后同波次高优订单消耗使其不再满仓；replant 实探空地读到红条消退后必须清除旧 True 标记并正常补种。"""
+    plots_state = {1: "growing", 2: "mature", 3: "growing", 4: "growing"}
+    # 初始：小麦/玉米/番茄满仓(250)，土豆也带红条（full_indices={2}）
+    harness, _sim, _clicks, _drags = _make_lattice_sim_harness(
+        desired_config=_farm_cfg(factory_enabled=False, seed_factory=False),
+        plots_state=plots_state,
+        crop_counts={"小麦": 250, "玉米": 250, "土豆": 120, "番茄": 250},
+        tray_lines_fn=lambda _p, _kw: [_tray_badge_line(2, "6")],
+        full_crop_indices={2},
+    )
+
+    harvest = FarmHarvestTask()
+    h_entry = await harvest.enter(harness.ctx)
+    await harvest.execute(harness.ctx, entry=h_entry)
+    snap = harness.ctx.fact_store.get_value(FACT_FARM_PLOTS)
+    assert snap is not None and snap.crop_full_flags.get("土豆") is True
+
+    # 模拟同波次高优订单消耗土豆，农田左上角红条已消退（替换为无红条 panel_img），且土豆库存降至 120
+    clear_panel_img, _clear_lines = make_synthetic_crop_bar_frame(
+        row_count=4,
+        full_indices=set(),
+        over_harvest_numbers={0: 250, 1: 250, 2: 120, 3: 250},
+    )
+    orig_capture = harness.bundle.ports.window.capture_frame
+
+    def _capture_with_cleared_bar():
+        fr = orig_capture()
+        if "farm" in fr.frame_id:
+            return type(fr)(
+                frame_bgr=clear_panel_img,
+                timestamp_s=fr.timestamp_s,
+                frame_id=fr.frame_id,
+                geometry=fr.geometry,
+                sidebar_expanded=fr.sidebar_expanded,
+            )
+        return fr
+
+    harness.bundle.ports.window.capture_frame = _capture_with_cleared_bar  # type: ignore[method-assign]
+    # 模拟 harvest 尚未看到托盘、仅土豆因旧红条被误判满仓（把其它作物保持 250，另留一个未满玉米库存 200 但无玉米种子以允许补探）
+    harness.ctx.ledger.observe_live_stock("玉米", 200)
+    harness.ctx.ledger.observe_live_stock("土豆", 120)
+
+    replant = FarmReplantTask()
+    r_entry = await replant.enter(harness.ctx)
+    assert r_entry.verified is True
+    assert r_entry.ocr_summary == "farm_replant_lattice_ready"
+    r_draft = await replant.execute(harness.ctx, entry=r_entry)
+    assert r_draft.claimed_made_progress is True
+    out = harness.ctx.get_module_output("island.farm:replant")
+    assert out is not None and out.planted_by_crop == {"土豆": 1}
