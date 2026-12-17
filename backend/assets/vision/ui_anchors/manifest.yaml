@@ -9,8 +9,8 @@ anchors:
   hud_shortcut_equip:
     file: hud_shortcut_equip.png
     roi: [6, 839, 124, 954]
-    threshold: 0.78
-    description: 基地主界面左侧快捷栏第1格（装备厂复位锚点）
+    threshold: 0.70
+    description: 基地主界面左侧快捷栏第1格（装备厂复位锚点；锻造完工带绿色对勾角标时实测约 0.75，弹窗遮罩态 ≤0.31）
   hud_task_clipboard:
     file: hud_task_clipboard.png
     roi: [4, 1329, 124, 1451]

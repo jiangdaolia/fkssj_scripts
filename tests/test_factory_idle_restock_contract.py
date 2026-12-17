@@ -2062,7 +2062,6 @@ def test_stage1_camera_reset_live_window_retries_back_when_equip_panel_lingers()
 
     tpl_store = VisionTemplateStore()
     hud_frame = synthesize_clean_hud_frame(tpl_store)
-    lingering_equip_frame = _make_factory_panel_frame(tpl_store)
 
     class _LiveLikeWindow:
         """不带 _frames 属性的模拟真机窗口会话。"""
@@ -2089,7 +2088,11 @@ def test_stage1_camera_reset_live_window_retries_back_when_equip_panel_lingers()
                 raise AttributeError(name)
             return getattr(self._inner, name)
 
-    # 场景 A：首次点 RED_BACK_PT 后装备厂界面仍在动画中（非干净 HUD）-> 触发一次 stage1:equip_reset_back_retry
+    # 场景 A：装备厂面板出现红返按钮，首次点 RED_BACK_PT 后仍在装备厂界面 -> 触发一次 stage1:equip_reset_back_retry
+    from tests.helpers.task_contract_matrix import synthesize_non_hud_frame
+
+    equip_with_red_back = synthesize_non_hud_frame(tpl_store, with_red_back=True)
+    congrats_modal = synthesize_non_hud_frame(tpl_store, with_red_back=False)
     reg = ModuleRegistry([IslandFactoryModule()])
     harness = build_contract_offline_context(
         frames=[("hud", hud_frame)],
@@ -2098,7 +2101,10 @@ def test_stage1_camera_reset_live_window_retries_back_when_equip_panel_lingers()
         desired_config=_default_cfg(),
     )
     t_before = harness.bundle.clock.monotonic()
-    live_win = _LiveLikeWindow(harness.bundle.window, [lingering_equip_frame])
+    live_win = _LiveLikeWindow(
+        harness.bundle.window,
+        [equip_with_red_back, equip_with_red_back, hud_frame],
+    )
     harness.ctx.ports = replace(harness.ctx.ports, window=live_win)
     harness.ctx.post_click_settle_s = 0.20
 
@@ -2110,10 +2116,10 @@ def test_stage1_camera_reset_live_window_retries_back_when_equip_panel_lingers()
         "stage1:equip_reset_back",
         "stage1:equip_reset_back_retry",
     ]
-    assert live_win.capture_count == 1
+    assert live_win.capture_count == 3
     assert harness.bundle.clock.monotonic() - t_before == pytest.approx(2.2)
 
-    # 场景 B：首次点 RED_BACK_PT 后已回到干净 HUD -> 不触发二次返回
+    # 场景 B：首次点 RED_BACK_PT 后即回到干净 HUD -> 不触发二次返回
     harness_clean = build_contract_offline_context(
         frames=[("hud", hud_frame)],
         registry=reg,
@@ -2121,7 +2127,10 @@ def test_stage1_camera_reset_live_window_retries_back_when_equip_panel_lingers()
         desired_config=_default_cfg(),
     )
     t_clean_before = harness_clean.bundle.clock.monotonic()
-    live_win_clean = _LiveLikeWindow(harness_clean.bundle.window, [hud_frame])
+    live_win_clean = _LiveLikeWindow(
+        harness_clean.bundle.window,
+        [equip_with_red_back, hud_frame],
+    )
     harness_clean.ctx.ports = replace(harness_clean.ctx.ports, window=live_win_clean)
     harness_clean.ctx.post_click_settle_s = 0.20
 
@@ -2132,8 +2141,31 @@ def test_stage1_camera_reset_live_window_retries_back_when_equip_panel_lingers()
         "stage1:equip_camera_reset",
         "stage1:equip_reset_back",
     ]
-    assert live_win_clean.capture_count == 1
+    assert live_win_clean.capture_count == 2
     assert harness_clean.bundle.clock.monotonic() - t_clean_before == pytest.approx(1.7)
+
+    # 场景 C：装备厂锻造完工带绿勾 -> 先弹出「恭喜获得」遮罩 -> 安全点空白关闭 -> 露出装备厂红返 -> 退出回干净 HUD
+    harness_reward = build_contract_offline_context(
+        frames=[("hud", hud_frame)],
+        registry=reg,
+        template_store=tpl_store,
+        desired_config=_default_cfg(),
+    )
+    live_win_reward = _LiveLikeWindow(
+        harness_reward.bundle.window,
+        [congrats_modal, equip_with_red_back, hud_frame],
+    )
+    harness_reward.ctx.ports = replace(harness_reward.ctx.ports, window=live_win_reward)
+    harness_reward.ctx.post_click_settle_s = 0.20
+
+    _ensure_stage1_camera_reset_fac(harness_reward.ctx)
+
+    reward_labels = [c.label for c in harness_reward.bundle.raw_input.clicks]
+    assert reward_labels == [
+        "stage1:equip_camera_reset",
+        "stage1:equip_reset_dismiss_reward",
+        "stage1:equip_reset_back",
+    ]
 
 
 def test_stage1_camera_reset_scripted_frame_sequence_consumes_zero_extra_frames() -> None:

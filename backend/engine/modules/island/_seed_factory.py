@@ -57,6 +57,8 @@ from backend.vision.ports import CapturedFrame
 SEED_FACTORY_OFFICIAL_NAME = "选种厂"
 SEED_FACTORY_SHORT_NAME = "种子厂"
 MAX_SEED_FACTORY_RING_STEPS = 15
+# 装备厂 HUD 复位后选种厂白色粮仓固定直达坐标（±15px 零命中 10 类黑名单，位于任务栏上方 45px、左距钻石买缺口区 30px）
+SEED_FACTORY_DIRECT_PT: tuple[float, float] = (285.0, 1280.0)
 
 
 @dataclass(frozen=True)
@@ -112,12 +114,13 @@ async def _enter_seed_factory_panel(
     stage_prefix: str,
     max_ring_steps: int = MAX_SEED_FACTORY_RING_STEPS,
 ) -> tuple[CapturedFrame | None, int | None, str, str]:
-    """从干净主界面进入工厂面板并沿默认环状方向仅定位「选种厂」1 座建筑（绝不顺带操作其余 12 座厂）。"""
+    """从干净主界面直点选种厂白色粮仓 `(285, 1280)` 一步直达，未命中时再沿左侧 `<` 箭头兜底定位「选种厂」。"""
     return enter_factory_ring_to_building(
         ctx,
         SEED_FACTORY_OFFICIAL_NAME,
         stage_prefix=stage_prefix,
         max_ring_steps=max_ring_steps,
+        direct_entry_pt=SEED_FACTORY_DIRECT_PT,
     )
 
 

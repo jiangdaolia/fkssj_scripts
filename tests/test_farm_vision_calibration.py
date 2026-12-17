@@ -337,9 +337,9 @@ def test_empty_plot_plant_panel_prompt_classification() -> None:
 
 
 def test_drag_farm_labels_offset_and_locked_plot_filtering() -> None:
-    """验证「农田」文字左下偏移 (-12,+116)、升级文案跳过、半透明灰蓝未解锁田块过滤与胶囊检测。"""
-    assert FARM_PLOT_LABEL_TO_BODY_OFFSET == (-12.0, 116.0)
-    assert farm_plot_body_point((362.0, 804.0)) == (350.0, 920.0)
+    """验证「农田」文字右下偏移 (+41,+114)、升级文案跳过、半透明灰蓝未解锁田块过滤与胶囊检测。"""
+    assert FARM_PLOT_LABEL_TO_BODY_OFFSET == (41.0, 114.0)
+    assert farm_plot_body_point((362.0, 804.0)) == (403.0, 918.0)
 
     # 文本升级/解锁条件过滤
     assert is_locked_farm_plot_text("升级农田至6级解锁") is True
@@ -359,11 +359,11 @@ def test_drag_farm_labels_offset_and_locked_plot_filtering() -> None:
     assert len(scan.locked_labels) == 2
     assert len(scan.locked_body_points) == 2
 
-    # 确认每块可种田块中心均完成左下偏移，且视觉未解锁块精确被归入 locked_body_points
-    assert scan.farm_body_points[0] == (500.0, 651.0)
-    assert (201.0, 829.0) in scan.locked_body_points
-    assert is_locked_farm_plot_body(frame, (201.0, 829.0)) is True
-    assert is_locked_farm_plot_body(frame, (500.0, 651.0)) is False
+    # 确认每块可种田块中心均完成右下偏移 (+41,+114)，且视觉未解锁块精确被归入 locked_body_points
+    assert scan.farm_body_points[0] == (553.0, 649.0)
+    assert (254.0, 827.0) in scan.locked_body_points
+    assert is_locked_farm_plot_body(frame, (254.0, 827.0)) is True
+    assert is_locked_farm_plot_body(frame, (553.0, 649.0)) is False
 
     # 静止态未解锁农田上方深底绿/红字资源消耗胶囊检测
     cap_frame = make_synthetic_locked_capsule_frame((280, 690, 420, 820))

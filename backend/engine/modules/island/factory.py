@@ -71,7 +71,6 @@ from backend.engine.factory_progress_ledger import (
     update_daily_calibration,
 )
 from backend.engine.modules.island._supply_helpers import (
-    EQUIP_SHORTCUT_PT,
     RED_BACK_PT,
     SHORTAGE_MODAL_CLOSE_X_PT,
     capture_frame,
@@ -79,6 +78,7 @@ from backend.engine.modules.island._supply_helpers import (
     live_now_ms,
     ocr_roi,
     parse_duration_seconds,
+    reset_stage1_equip_camera,
     parse_named_counts,
     pause_instant_craft,
     raise_if_interrupted,
@@ -342,6 +342,40 @@ def extract_degreened_recipe_template(
     return inner, fg
 
 
+def count_visual_occupied_queue_slots(frame_bgr: np.ndarray | None) -> int:
+    """按队列 6 槽内部像素标准差统计非空槽位数（与 `identify_queue_slots_self_referenced` 同源阈值）。"""
+    if (
+        frame_bgr is None
+        or frame_bgr.ndim != 3
+        or frame_bgr.shape[0] < FACTORY_QUEUE_SLOT_Y2
+        or frame_bgr.shape[1] < max(FACTORY_QUEUE_SLOT_XS) + FACTORY_QUEUE_SLOT_W
+    ):
+        return 0
+    occupied = 0
+    for sx in FACTORY_QUEUE_SLOT_XS:
+        q_slot = frame_bgr[
+            FACTORY_QUEUE_SLOT_Y1:FACTORY_QUEUE_SLOT_Y2,
+            sx : sx + FACTORY_QUEUE_SLOT_W,
+        ]
+        inner = q_slot[14:-14, 14:-14]
+        if inner.size > 0 and float(np.std(inner.astype(np.float32))) >= 12.0:
+            occupied += 1
+    return occupied
+
+
+def _parse_fraction_with_units(txt: str) -> tuple[int, int] | None:
+    """解析 `owned/need` 分数（兼容实机 `57.38万/2700` 等带「万」单位格式）。"""
+    clean = str(txt or "").strip()
+    if not clean:
+        return None
+    if "万" in clean:
+        m_wan = re.search(r"(\d+(?:\.\d+)?)\s*万\s*/\s*(\d+)", clean)
+        if not m_wan:
+            return None
+        return int(round(float(m_wan.group(1)) * 10000)), int(m_wan.group(2))
+    return parse_fraction(clean)
+
+
 def identify_queue_slots_self_referenced(
     frame_bgr: np.ndarray,
     templates: Sequence[tuple[str, np.ndarray, np.ndarray]],
@@ -454,16 +488,10 @@ def parse_recipe_ingredient_stocks(
         txt = line.text.strip()
         if not txt or "库存" in txt:
             continue
-        if "万" in txt:
-            m_wan = re.search(r"(\d+(?:\.\d+)?)\s*万\s*/\s*(\d+)", txt)
-            if not m_wan:
-                continue
-            owned, need = int(round(float(m_wan.group(1)) * 10000)), int(m_wan.group(2))
-        else:
-            frac = parse_fraction(txt)
-            if frac is None:
-                continue
-            owned, need = int(frac[0]), int(frac[1])
+        frac = _parse_fraction_with_units(txt)
+        if frac is None:
+            continue
+        owned, need = int(frac[0]), int(frac[1])
         if owned < 0 or need <= 0:
             continue
         x1 = int(line.bbox[0]) if line.bbox is not None else idx * 100
@@ -668,38 +696,11 @@ def _dismiss_shortage_modal_fac(
 def _ensure_stage1_camera_reset_fac(ctx: TaskExecutionContext | CycleContext) -> None:
     if ctx.get_module_output(_STAGE1_CAMERA_RESET_KEY):
         return
-    base_settle = _post_click_settle_s_fac(ctx)
-    is_live_settle = base_settle > 0.0
-    _safe_click_fac(
+    reset_stage1_equip_camera(
         ctx,
-        EQUIP_SHORTCUT_PT[0],
-        EQUIP_SHORTCUT_PT[1],
-        label="stage1:equip_camera_reset",
-        settle_s=max(1.2, base_settle) if is_live_settle else base_settle,
+        click_fn=_safe_click_fac,
+        base_settle=_post_click_settle_s_fac(ctx),
     )
-    _safe_click_fac(
-        ctx,
-        RED_BACK_PT[0],
-        RED_BACK_PT[1],
-        label="stage1:equip_reset_back",
-        settle_s=max(0.5, base_settle) if is_live_settle else base_settle,
-    )
-    ports = getattr(ctx, "ports", None)
-    if (
-        is_live_settle
-        and ports is not None
-        and not hasattr(ports.window, "_frames")
-    ):
-        check_frame = capture_frame(ctx)  # type: ignore[arg-type]
-        if not _is_frame_clean_hud_fac(ctx, check_frame):
-            _safe_click_fac(
-                ctx,
-                RED_BACK_PT[0],
-                RED_BACK_PT[1],
-                label="stage1:equip_reset_back_retry",
-                settle_s=max(0.5, base_settle),
-            )
-    ctx.set_module_output(_STAGE1_CAMERA_RESET_KEY, True)
 
 
 def _is_frame_clean_hud_fac(
@@ -1642,16 +1643,80 @@ def enter_factory_ring_to_building(
     *,
     stage_prefix: str,
     max_ring_steps: int = 15,
+    direct_entry_pt: tuple[float, float] | None = None,
 ) -> tuple[CapturedFrame | None, int | None, str, str]:
-    """从干净主界面进入工厂面板并沿 `_factory_loop_direction(ctx)`（默认左侧 `<` 箭头）定位目标单座建筑。"""
+    """从干净主界面进入工厂面板并定位目标单座建筑。
+
+    若提供 `direct_entry_pt`（例如装备厂 HUD 复位后选种厂白色粮仓固定坐标 `(285, 1280)`）且处于实机模式，
+    则先单点直达该建筑（1 步到位，无需按 9 次 `<` 箭头绕行全厂环）；若未命中目标建筑则自动回退到
+    `_open_start_factory_common` + `_factory_loop_direction(ctx)`（默认左侧 `<` 箭头）兜底定位。
+    """
     _ensure_stage1_camera_reset_fac(ctx)
-    frame, official_name, level, raw_title = _open_start_factory_common(
-        ctx, stage_prefix=stage_prefix
+    ports = getattr(ctx, "ports", None)
+    use_direct = (
+        direct_entry_pt is not None
+        and (
+            bool(ctx.get_module_output("_factory_force_direct_entry"))
+            or (ports is not None and not hasattr(ports.window, "_frames"))
+        )
     )
-    loop_direction = _factory_loop_direction(ctx)
-    for _ in range(max(0, int(max_ring_steps))):
+    frame: CapturedFrame | None = None
+    official_name: str | None = None
+    level: int | None = None
+    raw_title = ""
+
+    if use_direct and direct_entry_pt is not None:
+        _safe_click_fac(
+            ctx,
+            direct_entry_pt[0],
+            direct_entry_pt[1],
+            label=f"{stage_prefix}:open_direct_building",
+        )
+        frame = capture_frame(ctx)  # type: ignore[arg-type]
+        _dismiss_shortage_modal_fac(ctx, frame)
+        title_lines = ocr_roi(
+            ctx, frame, FACTORY_TITLE_ROI, roi_name="factory_title"  # type: ignore[arg-type]
+        )
+        official_name, level, raw_title = parse_factory_title(title_lines)
         if official_name == target_official_name:
             return frame, level, raw_title, ""
+        if official_name is None:
+            # 未进入工厂面板（如误点到空地或农田）：若非干净主界面先安全收起，再走标准起始厂兜底
+            if not _is_frame_clean_hud_fac(ctx, frame):
+                hud_res = None
+                if ports is not None:
+                    try:
+                        hud_res = ports.vision.check_clean_hud(frame.frame_bgr)
+                    except RuntimeError:
+                        hud_res = None
+                if hud_res is not None and hud_res.has_red_back_button:
+                    _safe_click_fac(
+                        ctx,
+                        RED_BACK_PT[0],
+                        RED_BACK_PT[1],
+                        label=f"{stage_prefix}:direct_miss_red_back",
+                    )
+                else:
+                    _safe_click_fac(
+                        ctx,
+                        447.0,
+                        320.0,
+                        label=f"{stage_prefix}:direct_miss_dismiss",
+                    )
+            frame, official_name, level, raw_title = _open_start_factory_common(
+                ctx, stage_prefix=stage_prefix
+            )
+    else:
+        frame, official_name, level, raw_title = _open_start_factory_common(
+            ctx, stage_prefix=stage_prefix
+        )
+
+    if official_name is None:
+        return frame, level, raw_title, f"未能进入起始工厂面板以定位{target_official_name}"
+    if official_name == target_official_name:
+        return frame, level, raw_title, ""
+    loop_direction = _factory_loop_direction(ctx)
+    for _ in range(max(0, int(max_ring_steps))):
         if not _step_factory_ring_common(
             ctx,
             loop_direction,
@@ -1664,6 +1729,8 @@ def enter_factory_ring_to_building(
         _dismiss_shortage_modal_fac(ctx, frame)
         title_lines = ocr_roi(ctx, frame, FACTORY_TITLE_ROI, roi_name="factory_title")  # type: ignore[arg-type]
         official_name, level, raw_title = parse_factory_title(title_lines)
+        if official_name == target_official_name:
+            return frame, level, raw_title, ""
         if official_name is None and not raw_title:
             break
     return frame, level, raw_title, f"未定位到{target_official_name}"
@@ -2949,7 +3016,7 @@ def _extract_detail_fingerprint_fac(
         txt = line.text.strip()
         if not txt or "库存" in txt:
             continue
-        frac = parse_fraction(txt)
+        frac = _parse_fraction_with_units(txt)
         if frac is not None:
             fracs.append((int(frac[0]), int(frac[1])))
     return qty, tuple(fracs)
@@ -3075,6 +3142,7 @@ def _try_click_produce_once_fac(
                 persist_factory_progress_state(ctx, prog_state)
 
     pre_detail_qty, pre_detail_fracs = _extract_detail_fingerprint_fac(ctx, detail_frame)
+    pre_visual_slots = count_visual_occupied_queue_slots(detail_frame.frame_bgr)
     pre_queue_count = sum(
         parse_named_counts(
             ocr_roi(ctx, detail_frame, FACTORY_QUEUE_ROI, roi_name="factory_queue")  # type: ignore[arg-type]
@@ -3290,7 +3358,10 @@ def _try_click_produce_once_fac(
                     ctx, prog_state, node.item, float(probe_rem_secs)
                 )
 
-    queue_increased = post_queue_count > pre_queue_count
+    post_visual_slots = count_visual_occupied_queue_slots(post_frame.frame_bgr)
+    queue_increased = (post_queue_count > pre_queue_count) or (
+        post_visual_slots > pre_visual_slots
+    )
     detail_changed = (
         (
             pre_detail_qty is not None

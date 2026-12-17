@@ -19,6 +19,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import math
+import re
 
 import numpy as np
 
@@ -43,6 +44,16 @@ FARM_PLOT_PROBE_PTS: tuple[tuple[float, float], ...] = (
     (395.0, 920.0),
     (545.0, 1010.0),
     (245.0, 1010.0),
+)
+# 单块播种自动退回主界面后，镜头仍以刚播田块居中于 (447, 875)；按等距晶格探查四周相邻空地
+# （均避开左侧快捷栏 x<=124 及全部 10 类付费硬黑名单）
+FARM_POST_PLANT_NEIGHBOR_PROBE_PTS: tuple[tuple[float, float], ...] = (
+    (298.0, 785.0),
+    (596.0, 785.0),
+    (447.0, 695.0),
+    (200.0, 895.0),
+    (298.0, 965.0),
+    (596.0, 965.0),
 )
 FARM_ENTRY_PT: tuple[float, float] = FARM_PLOT_PROBE_PTS[0]
 FARM_SAFE_DISMISS_PT: tuple[float, float] = (447.0, 320.0)
@@ -103,7 +114,8 @@ FARM_SICKLE_Z_PATH_SECONDARY: tuple[tuple[float, float], ...] = (
 )
 
 # 农田面板 OCR ROI（894×1674 基准坐标系）
-FARM_HEADER_ROI: tuple[int, int, int, int] = (120, 720, 760, 810)
+# 覆盖生长中田块的作物名 (y≈730)、倒计时条 (y≈785) 与蓝色「加速」按钮 (y≈993..1028)
+FARM_HEADER_ROI: tuple[int, int, int, int] = (120, 720, 760, 1060)
 # 实机空地种植提示语「种植:拖动种子到选中的农田」位于 (275, 1221, 634, 1255)，完整落在本 ROI 内
 FARM_PROMPT_ROI: tuple[int, int, int, int] = (180, 1200, 720, 1275)
 FARM_TOPLEFT_CROP_BAR_ROI: tuple[int, int, int, int] = (40, 225, 160, 520)
@@ -114,8 +126,19 @@ FARM_SEED_STOCK_ROI: tuple[int, int, int, int] = (80, 1290, 720, 1430)
 FARM_PLANT_PROMPT_KEYWORDS: tuple[str, ...] = ("种植", "拖动种子")
 FARM_HARVEST_PROMPT_KEYWORDS: tuple[str, ...] = ("收割", "镰刀")
 FARM_GROWING_SPEEDUP_KEYWORDS: tuple[str, ...] = ("加速",)
+_FARM_GROWING_COUNTDOWN_RE = re.compile(r"\d+\s*(?:小时|分|秒)|\d+\s*[:：]\s*\d+")
 
 LIVE_DEFAULT_FARM_PLOT_COUNT = 4
+
+
+def is_growing_plot_text(text: str) -> bool:
+    """识别生长中田块的特征文案（含「加速」按钮或剩余倒计时如 `55分57秒`，且排除未解锁建造弹窗）。"""
+    txt = str(text or "").strip()
+    if not txt or is_locked_farm_plot_text(txt):
+        return False
+    if any(kw in txt for kw in FARM_GROWING_SPEEDUP_KEYWORDS):
+        return True
+    return bool(_FARM_GROWING_COUNTDOWN_RE.search(txt))
 
 
 def is_empty_plot_plant_panel(
@@ -124,12 +147,12 @@ def is_empty_plot_plant_panel(
     header_text: str = "",
     extra_text: str = "",
 ) -> bool:
-    """判定当前是否处于「选中空耕地」的种植面板（有种植提示语且无生长中倒计时加速按钮）。"""
+    """判定当前是否处于「选中空耕地」的种植面板（有种植提示语且无生长中倒计时/加速按钮）。"""
     prompt = str(prompt_text or "").strip()
     if not any(kw in prompt for kw in FARM_PLANT_PROMPT_KEYWORDS):
         return False
     upper = f"{header_text or ''} {extra_text or ''}"
-    if any(kw in upper for kw in FARM_GROWING_SPEEDUP_KEYWORDS):
+    if is_growing_plot_text(upper):
         return False
     return True
 
@@ -139,13 +162,33 @@ def is_empty_plot_plant_panel(
 # ---------------------------------------------------------------------------
 
 # 拖动屏幕过程中临时浮现「农田」/升级解锁文案的 OCR 区域（停止拖动即消失，不做静态锚点依赖）
-FARM_LABEL_OCR_ROI: tuple[int, int, int, int] = (40, 400, 740, 1180)
+# 覆盖全地图可交互区（避开顶部头像栏 y<220 与底部导航栏 y>1240）
+FARM_LABEL_OCR_ROI: tuple[int, int, int, int] = (20, 220, 860, 1240)
 
-# 实机 7 块农田实测均值：从「农田」标签中心到下方真实菱形田块正中心的精确左下偏移
-# （实测 7 组差值 dx∈[-13,-10], dy∈[+114,+117]，均值 (-12.0, +115.9)）
-FARM_PLOT_LABEL_TO_BODY_OFFSET: tuple[float, float] = (-12.0, 116.0)
+# 实机 7 块农田拖动中截帧实测均值：从「农田」标签中心到下方真实菱形田块正中心的精确右下偏移
+# （「农田」二字位于菱形田块左上缘，实测 7 组差值 dx≈+41, dy≈+114，全部 7 块落于菱形正中心）
+FARM_PLOT_LABEL_TO_BODY_OFFSET: tuple[float, float] = (41.0, 114.0)
 
-# 未解锁农田的升级/解锁前置条件文案关键词（须显式识别并跳过，绝不误计为可种空地或报错）
+# 实机零拖动 1 号田锚点与选中田块居中 (447, 875) 后的恒定邻格偏移（均验证 ±15px 零命中 10 类黑名单）：
+# - 装备厂复位回干净主界面后，1 号田固定位于 (235, 1185)（装备厂左下、选种厂白罐左上）
+# - 选中任意田块居中到 (447, 875) 后，同排下一块（西南 SW）恒为 (298, 965)，下一排同位（西北 NW）恒为 (298, 785)
+FARM_PLOT1_ANCHOR_PT: tuple[float, float] = (235.0, 1185.0)
+FARM_NEIGHBOR_SW_PT: tuple[float, float] = (298.0, 965.0)
+FARM_NEIGHBOR_NW_PT: tuple[float, float] = (298.0, 785.0)
+FARM_NEIGHBOR_NE_PT: tuple[float, float] = (596.0, 785.0)
+FARM_PLOTS_PER_COLUMN: int = 4
+FARM_MAX_COLUMNS: int = 6
+
+# 农田逐块安全点击可视区与拖动标签兼容常量
+FARM_SAFE_CLICK_BOX: tuple[float, float, float, float] = (155.0, 240.0, 735.0, 1180.0)
+FARM_PLOT_DEDUP_RADIUS_PX: float = 55.0
+FARM_MAX_SCAN_TILES: int = 3
+FARM_WIGGLE_ANCHOR_PT: tuple[float, float] = (447.0, 520.0)
+FARM_WIGGLE_DELTA: tuple[float, float] = (24.0, 14.0)
+FARM_MULTIROWS_PAN_STEP: tuple[float, float] = (220.0, -200.0)
+FARM_LABEL_OCR_TOKENS: tuple[str, ...] = ("农田", "农団", "农照", "农用", "农由")
+
+# 未解锁农田的升级/解锁/建造前置条件文案关键词（须显式识别并跳过，绝不误计为可种空地或生长田）
 FARM_LOCKED_PLOT_KEYWORDS: tuple[str, ...] = (
     "升级",
     "解锁",
@@ -153,6 +196,9 @@ FARM_LOCKED_PLOT_KEYWORDS: tuple[str, ...] = (
     "基地达到",
     "需升级",
     "级解锁",
+    "建造",
+    "建造条件",
+    "获取",
 )
 
 # 实机未解锁农田半透明灰蓝本体像素判别阈值：
@@ -185,7 +231,7 @@ def farm_plot_body_point(
     *,
     offset: tuple[float, float] = FARM_PLOT_LABEL_TO_BODY_OFFSET,
 ) -> tuple[float, float]:
-    """将「农田」标签中心换算为实际可点击/可拖拽田块中心（相对文字向左下偏移）。"""
+    """将「农田」标签中心换算为实际可点击/可拖拽田块中心（相对文字向右下偏移 `(+41, +114)`）。"""
     return (
         float(label_center[0]) + float(offset[0]),
         float(label_center[1]) + float(offset[1]),
@@ -254,21 +300,27 @@ def detect_farm_plot_labels(
     *,
     label_roi: tuple[int, int, int, int] = FARM_LABEL_OCR_ROI,
     frame_bgr: np.ndarray | None = None,
+    settled_frame_bgr: np.ndarray | None = None,
     body_offset: tuple[float, float] = FARM_PLOT_LABEL_TO_BODY_OFFSET,
 ) -> FarmPlotLabelScan:
-    """从拖动中帧的 OCR 行解析可种「农田」与未解锁田块坐标，并自动过滤未解锁田块。
+    """从拖动中帧的 OCR 行解析可种「农田」与未解锁田块坐标，并自动过滤未解锁田块（至多 0 或 1 块）。
 
     `lines` 的 bbox 相对 `label_roi`；返回 894×1674 绝对基准坐标。
-    过滤双保险：
+    过滤三重保险：
     1. 文案命中升级/解锁关键词时直接归入 `locked_labels`；
-    2. 文案含「农田」（含 OCR 近似「农団」）时换算左下偏移后的田块中心 `body_pt`，
-       若提供 `frame_bgr` 且田块本体命中未解锁半透明蓝灰特征，同样归入 `locked_labels` 跳过。
+    2. 文案含「农田」（含 OCR 近似「农団」「农照」）时换算右下偏移后的田块中心 `body_pt`，
+       若 `settled_frame_bgr` 上方命中静止态资源升级胶囊，或 `frame_bgr` 命中未解锁半透明蓝灰特征，
+       均归入 `locked_labels` 跳过。
     """
     rx1, ry1, _rx2, _ry2 = (int(v) for v in label_roi)
     farm_labels: list[tuple[float, float]] = []
     locked_labels: list[tuple[float, float]] = []
     farm_bodies: list[tuple[float, float]] = []
     locked_bodies: list[tuple[float, float]] = []
+
+    settled_h = settled_frame_bgr.shape[0] if (settled_frame_bgr is not None and settled_frame_bgr.ndim == 3) else 0
+    settled_w = settled_frame_bgr.shape[1] if (settled_frame_bgr is not None and settled_frame_bgr.ndim == 3) else 0
+
     for line in lines:
         txt = line.text.strip()
         if not txt:
@@ -279,8 +331,23 @@ def detect_farm_plot_labels(
         if is_locked_farm_plot_text(txt):
             locked_labels.append((cx, cy))
             locked_bodies.append(body_pt)
-        elif ("农田" in txt) or ("农団" in txt):
-            if frame_bgr is not None and is_locked_farm_plot_body(frame_bgr, body_pt):
+        elif any(tok in txt for tok in FARM_LABEL_OCR_TOKENS):
+            is_locked_body = frame_bgr is not None and is_locked_farm_plot_body(
+                frame_bgr, body_pt
+            )
+            is_locked_capsule = False
+            if settled_frame_bgr is not None and settled_h > 0 and settled_w > 0:
+                bx, by = int(round(body_pt[0])), int(round(body_pt[1]))
+                cap_roi = (
+                    max(0, bx - 90),
+                    max(0, by - 110),
+                    min(settled_w, bx + 90),
+                    min(settled_h, by + 20),
+                )
+                is_locked_capsule = has_locked_plot_cost_capsules(
+                    settled_frame_bgr, cap_roi
+                )
+            if is_locked_body or is_locked_capsule:
                 locked_labels.append((cx, cy))
                 locked_bodies.append(body_pt)
             else:
@@ -298,11 +365,11 @@ def detect_farm_plot_labels(
 # 3. 左上角农作物栏「红条满仓」视觉检测（含跑马灯遮挡防错位）
 # ---------------------------------------------------------------------------
 
-# 真满仓红条像素判别阈值（实机满仓红条 RGB 均值≈(207, 69, 68)，red_ratio≈0.385；
-# 未满白条 red_ratio=0.000，与 island.gather 基础原料栏同源）
-FULL_RED_BAR_MIN_R = 185
-FULL_RED_BAR_MIN_R_MINUS_G = 85
-FULL_RED_BAR_MIN_R_MINUS_B = 85
+# 真满仓红条像素判别阈值（实机缩放帧满仓红条亮行 RGB 均值≈(180, 72, 80)，red_ratio≈0.13~0.38；
+# 未满白条 red_ratio=0.000，兼容不同窗口缩放抗锯齿）
+FULL_RED_BAR_MIN_R = 155
+FULL_RED_BAR_MIN_R_MINUS_G = 60
+FULL_RED_BAR_MIN_R_MINUS_B = 60
 FULL_RED_BAR_MIN_RATIO = 0.08
 
 # 实机 FARM_TOPLEFT_CROP_BAR_ROI=(40,225,160,520) 内各行数字底边与行距（40px/行）

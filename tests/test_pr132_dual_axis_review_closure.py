@@ -1082,8 +1082,6 @@ def test_farm_live_camera_reset_waits_1_2s_retries_back_and_pan_settles() -> Non
     """同步主线 #131：真机模式下农田装备厂视口复位须等 >=1.2s、回城复检未净补点红返且农田居中拖拽稳态等 >=0.45s。"""
     from types import SimpleNamespace
 
-    import numpy as np
-
     from backend.engine.modules.island.farm import (
         _ensure_farm_camera_pan,
         _ensure_stage1_camera_reset_farm,
@@ -1091,6 +1089,7 @@ def test_farm_live_camera_reset_waits_1_2s_retries_back_and_pan_settles() -> Non
 
     tpl_store = VisionTemplateStore()
     hud_img = synthesize_clean_hud_frame(tpl_store)
+    equip_panel_img = synthesize_non_hud_frame(tpl_store, with_red_back=True)
     reg = ModuleRegistry([IslandFarmModule()])
     harness = build_contract_offline_context(
         frames=[("hud", hud_img)],
@@ -1101,21 +1100,21 @@ def test_farm_live_camera_reset_waits_1_2s_retries_back_and_pan_settles() -> Non
     harness.ctx.post_click_settle_s = 0.2
 
     hud_frame = harness.bundle.window.capture_frame()
-    non_hud_frame = type(hud_frame)(
-        frame_bgr=np.zeros_like(hud_frame.frame_bgr),
+    equip_frame = type(hud_frame)(
+        frame_bgr=equip_panel_img,
         timestamp_s=hud_frame.timestamp_s,
         frame_id="still_in_equip",
         geometry=hud_frame.geometry,
         sidebar_expanded=False,
     )
 
-    # 模拟无 `_frames` 的真实窗口对象，首次回城复检仍在装备厂，触发补点重试
+    # 模拟无 `_frames` 的真实窗口对象：点快捷栏后打开装备厂，首次点红返仍在装备厂，二次补点后回到干净 HUD
     cap_calls = 0
 
     def _live_capture():
         nonlocal cap_calls
         cap_calls += 1
-        return non_hud_frame if cap_calls == 1 else hud_frame
+        return equip_frame if cap_calls <= 2 else hud_frame
 
     live_window = SimpleNamespace(
         capture_frame=_live_capture,
@@ -1147,7 +1146,7 @@ def test_farm_live_camera_reset_waits_1_2s_retries_back_and_pan_settles() -> Non
     assert "stage1:equip_camera_reset" in labels
     assert "stage1:equip_reset_back" in labels
     assert "stage1:equip_reset_back_retry" in labels
-    assert cap_calls == 1
+    assert cap_calls == 3
     assert any(d >= 1.2 for d in sleep_records)
     assert any(d >= 0.5 for d in sleep_records)
     assert any(d >= 0.45 for d in sleep_records)

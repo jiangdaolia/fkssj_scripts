@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime
 import re
 from typing import Mapping
@@ -35,6 +36,8 @@ EQUIP_SHORTCUT_PT: tuple[float, float] = (65.0, 895.0)
 FARM_WAVE_STATE_KEY = "island.farm:_wave_state"
 
 _STAGE1_CAMERA_RESET_KEY = "_island_stage1_camera_reset_done"
+_FARM_CAMERA_PAN_DONE_KEY = "_island_farm_camera_pan_done"
+_EQUIP_REWARD_SAFE_DISMISS_PT: tuple[float, float] = (447.0, 320.0)
 
 
 def live_now_ms(ctx: CycleContext) -> int:
@@ -60,6 +63,87 @@ def pause_instant_craft(ctx: CycleContext) -> None:
         raise_if_interrupted(ctx)
 
 
+def reset_stage1_equip_camera(
+    ctx: TaskExecutionContext | CycleContext,
+    *,
+    click_fn: Callable[..., None],
+    base_settle: float,
+    dismiss_pt: tuple[float, float] = _EQUIP_REWARD_SAFE_DISMISS_PT,
+) -> None:
+    """点击左侧装备厂快捷栏完成镜头复位并安全退回干净主界面。
+
+    实机防误触：若装备厂锻造完工带绿勾角标，点快捷栏会先弹出「恭喜获得」覆盖装备厂面板；
+    严禁在干净主界面盲点 `RED_BACK_PT (75, 1565)`（主界面该位置为「闯关」按钮）。
+    离线 `_frames` 夹具保持原始 2 次点击序列（不额外消费帧）。
+    """
+    is_live_settle = base_settle > 0.0
+    click_fn(
+        ctx,
+        EQUIP_SHORTCUT_PT[0],
+        EQUIP_SHORTCUT_PT[1],
+        label="stage1:equip_camera_reset",
+        settle_s=max(1.2, base_settle) if is_live_settle else base_settle,
+    )
+    ports = getattr(ctx, "ports", None)
+    if (
+        is_live_settle
+        and ports is not None
+        and not hasattr(ports.window, "_frames")
+    ):
+        closed_once = False
+        retried_focus_click = False
+        for step_idx in range(10):
+            check_frame = capture_frame(ctx)  # type: ignore[arg-type]
+            try:
+                hud = ports.vision.check_clean_hud(check_frame.frame_bgr)
+            except RuntimeError:
+                hud = None
+            if hud is not None and hud.is_clean_hud:
+                if step_idx == 0 and not closed_once and not retried_focus_click:
+                    # 首次点击可能仅激活了未聚焦的微信窗口而未打开装备厂：再补点一次装备厂快捷栏
+                    retried_focus_click = True
+                    click_fn(
+                        ctx,
+                        EQUIP_SHORTCUT_PT[0],
+                        EQUIP_SHORTCUT_PT[1],
+                        label="stage1:equip_camera_reset_retry",
+                        settle_s=max(1.2, base_settle),
+                    )
+                    continue
+                break
+            if hud is not None and hud.has_red_back_button:
+                click_fn(
+                    ctx,
+                    RED_BACK_PT[0],
+                    RED_BACK_PT[1],
+                    label=(
+                        "stage1:equip_reset_back_retry"
+                        if closed_once
+                        else "stage1:equip_reset_back"
+                    ),
+                    settle_s=max(0.5, base_settle),
+                )
+                closed_once = True
+            else:
+                click_fn(
+                    ctx,
+                    dismiss_pt[0],
+                    dismiss_pt[1],
+                    label="stage1:equip_reset_dismiss_reward",
+                    settle_s=max(0.8, base_settle),
+                )
+    else:
+        click_fn(
+            ctx,
+            RED_BACK_PT[0],
+            RED_BACK_PT[1],
+            label="stage1:equip_reset_back",
+            settle_s=max(0.5, base_settle) if is_live_settle else base_settle,
+        )
+    ctx.set_module_output(_STAGE1_CAMERA_RESET_KEY, True)
+    ctx.set_module_output(_FARM_CAMERA_PAN_DONE_KEY, False)
+
+
 def ensure_stage1_camera_reset(ctx: CycleContext) -> None:
     """在阶段 1 首次访问基地地面设施前，通过左侧快捷栏装备厂执行单次视口复位（同轮幂等）。"""
     if ctx.get_module_output(_STAGE1_CAMERA_RESET_KEY):
@@ -67,6 +151,7 @@ def ensure_stage1_camera_reset(ctx: CycleContext) -> None:
     safe_click(ctx, EQUIP_SHORTCUT_PT[0], EQUIP_SHORTCUT_PT[1], label="stage1:equip_camera_reset")
     safe_click(ctx, RED_BACK_PT[0], RED_BACK_PT[1], label="stage1:equip_reset_back")
     ctx.set_module_output(_STAGE1_CAMERA_RESET_KEY, True)
+    ctx.set_module_output(_FARM_CAMERA_PAN_DONE_KEY, False)
 
 
 def extract_free_working_stock(ctx: TaskExecutionContext | CycleContext) -> dict[str, int]:
