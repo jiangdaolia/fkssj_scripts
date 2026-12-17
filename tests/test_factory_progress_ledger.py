@@ -464,3 +464,105 @@ def test_mark_item_daily_non_instant_propagates_downstream_crafted_and_excludes_
         state2.daily.daily_non_instant_items
     )
 
+
+def test_should_skip_factory_visit_when_slot1_blocked_at_5_of_6_even_with_instant_gap():
+    """队首阻塞且已达 5/6 时，即便存在永久秒产缺口也 0 点击跳过；4/6 或空队列则需进厂。"""
+    now_ms = 1_000_000
+    recipes = _monotonic_recipes()
+
+    def _make_state(queue_slots: tuple[str, ...]) -> AccountFactoryProgressState:
+        return AccountFactoryProgressState(
+            account_id=1,
+            daily=FactoryDailyCalibration(
+                day_key="2026-12-17",
+                base_durations_s={"食盐": 1800.0},
+                observed_effective_durations_s={"淡水": 0.0, "食盐": 1800.0},
+                daily_non_instant_items={"食盐"},
+            ),
+            dynamic=FactoryDynamicProgress(
+                calibrated=True,
+                stock={"淡水": 10, "食盐": 10},  # 永久秒产淡水 < 50，存在秒产缺口
+                buildings={
+                    "海水提取厂": BuildingQueueState(
+                        official_name="海水提取厂",
+                        queue_slots=queue_slots,
+                        slot1_remaining_s=1200.0 if queue_slots else None,
+                        recorded_at_ms=now_ms,
+                        queue_capacity=6,
+                        level=3,
+                    )
+                },
+            ),
+            permanent=FactoryPermanentCalibration({"淡水"}),
+        )
+
+    # 1) 5/6 且第 1 槽为非秒产（食盐）：即便有永久秒产（淡水 < 50）缺口，仍 0 点击跳过
+    state_5_of_6 = _make_state(("食盐", "食盐", "食盐", "食盐", "食盐"))
+    dec_5 = should_skip_factory_visit(
+        state_5_of_6,
+        now_ms=now_ms + 60_000,
+        target_items_by_building={"海水提取厂": ("淡水", "食盐")},
+        stock_targets={"淡水": 50, "食盐": 50},
+        recipes=recipes,
+    )
+    assert dec_5.should_skip is True
+    assert dec_5.reason == "no_work_due"
+    assert dec_5.buildings_needing_visit == ()
+
+    # 2) 4/6 且第 1 槽为非秒产（食盐）：仍有 1 个可用非保留槽 -> 需要进厂
+    state_4_of_6 = _make_state(("食盐", "食盐", "食盐", "食盐"))
+    dec_4 = should_skip_factory_visit(
+        state_4_of_6,
+        now_ms=now_ms + 60_000,
+        target_items_by_building={"海水提取厂": ("淡水", "食盐")},
+        stock_targets={"淡水": 50, "食盐": 50},
+        recipes=recipes,
+    )
+    assert dec_4.should_skip is False
+    assert "海水提取厂" in dec_4.buildings_needing_visit
+
+    # 3) 空队列且有永久秒产（淡水 < 50）缺口 -> 需要进厂
+    state_empty = _make_state(())
+    dec_empty = should_skip_factory_visit(
+        state_empty,
+        now_ms=now_ms + 60_000,
+        target_items_by_building={"海水提取厂": ("淡水", "食盐")},
+        stock_targets={"淡水": 50, "食盐": 50},
+        recipes=recipes,
+    )
+    assert dec_empty.should_skip is False
+    assert "海水提取厂" in dec_empty.buildings_needing_visit
+
+
+def test_derive_slot1_blocked_buildings_matches_ledger_contract():
+    """纯领域 derive_slot1_blocked_buildings 与 should_skip_factory_visit 队首阻塞口径完全一致。"""
+    from types import SimpleNamespace
+
+    from backend.engine.factory_progress_ledger import derive_slot1_blocked_buildings
+
+    state = AccountFactoryProgressState(
+        account_id=1,
+        daily=FactoryDailyCalibration("2026-12-17", daily_non_instant_items={"食盐"}),
+        dynamic=FactoryDynamicProgress(
+            calibrated=True,
+            buildings={
+                "海水提取厂": BuildingQueueState("海水提取厂", ("食盐", "淡水")),
+                "材料厂": BuildingQueueState("材料厂", ("布匹",)),
+                "建材厂": BuildingQueueState("建材厂", ()),
+            },
+        ),
+        permanent=FactoryPermanentCalibration({"淡水", "布匹"}),
+    )
+    factories = {
+        "金属厂": SimpleNamespace(queue_occupied=2, in_progress={"粗铁": 2}),
+        "玩具厂": SimpleNamespace(queue_occupied=1, in_progress={}),
+    }
+    blocked = derive_slot1_blocked_buildings(
+        state,
+        factories=factories,
+        effective_instant_items={"淡水", "布匹"},
+    )
+    assert blocked == {"海水提取厂", "金属厂", "玩具厂"}
+
+
+

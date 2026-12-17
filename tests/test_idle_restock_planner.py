@@ -882,3 +882,199 @@ def test_find_active_instant_downstream_consumers_requires_free_slot_and_ingredi
         free_queue_slots_by_building={"金属厂": 6},
         free_inventory=starved,
     ) == ()
+
+
+def test_slot1_blocked_building_treats_instant_as_queued_prioritizes_over_long_and_never_credits_inventory() -> None:
+    """队首阻塞且 1/6（4 可用槽）：同厂秒产优先于长耗时、停在 5/6、仅计 in_progress 不供下游消费、且不被 deferred 卡死。"""
+    projection = _make_projection(
+        disabledFactories=[
+            "种子厂",
+            "军工厂",
+            "海产厨房",
+            "服装作坊",
+            "日用品厂",
+            "食品厂B",
+            "切鱼厂",
+            "家具作坊",
+            "材料厂",
+            "药品厂",
+            "玩具厂",
+            "建材厂",
+            "饰品厂",
+        ],
+        keepStock=50,
+    )
+    unlocked = {"海水提取厂": {"淡水", "食盐"}, "金属厂": {"粗铁"}}
+
+    # 场景 A：淡水缺 2 件（库存 48 -> 2 槽，仍需 0 下游阻断不加库存），食盐缺 49 件 -> 先塞 2 淡水再塞 2 食盐，停在 5/6！
+    # 注意：下游金属厂（6 空槽）依赖淡水；若未豁免 deferred_buildings，食盐会被错误暂缓！
+    inv_a = _abundant_external_inventory()
+    inv_a.update({"淡水": 48, "食盐": 0, "粗铁": 0})
+    plan_a = plan_idle_restock_round(
+        projection,
+        DEFAULT_RECIPE_CATALOG,
+        inventory=inv_a,
+        in_progress={"食盐": 1},
+        free_queue_slots_by_building={"海水提取厂": 5, "金属厂": 6},
+        instant_items={"淡水"},
+        unlocked_items_by_building=unlocked,
+        slot1_blocked_buildings={"海水提取厂"},
+    )
+    sea_acts_a = [a for a in plan_a.actions if a.building == "海水提取厂"]
+    assert [a.item for a in sea_acts_a] == ["淡水", "食盐"]
+    assert sea_acts_a[0].is_instant is False
+    assert sea_acts_a[0].quantity == 2
+    assert sea_acts_a[1].is_instant is False
+    assert sea_acts_a[1].quantity == 2
+    assert plan_a.projected_free_queue_slots["海水提取厂"] == 1  # 停在 5/6
+    assert plan_a.projected_in_progress["淡水"] == 2
+    assert plan_a.projected_in_progress["食盐"] == 3  # 原 1 + 新 2
+    assert "deferred_for_active_instant_downstream" not in " ".join(
+        plan_a.skipped_reasons.values()
+    )
+
+    # 场景 B：淡水库存 0（下游金属厂无法立即消费在产淡水），海水提取厂 1/6（4 可用槽）：
+    # 淡水先占满全部 4 个可用槽、绝不加进 projected_inventory，金属厂不得误以为有淡水可消费！
+    inv_b = _abundant_external_inventory()
+    inv_b.update({"淡水": 0, "食盐": 0, "粗铁": 0})
+    plan_b = plan_idle_restock_round(
+        projection,
+        DEFAULT_RECIPE_CATALOG,
+        inventory=inv_b,
+        in_progress={"食盐": 1},
+        free_queue_slots_by_building={"海水提取厂": 5, "金属厂": 6},
+        instant_items={"淡水"},
+        unlocked_items_by_building=unlocked,
+        slot1_blocked_buildings={"海水提取厂"},
+    )
+    sea_acts_b = [a for a in plan_b.actions if a.building == "海水提取厂"]
+    assert len(sea_acts_b) == 1
+    assert sea_acts_b[0].item == "淡水"
+    assert sea_acts_b[0].is_instant is False
+    assert sea_acts_b[0].quantity == 4
+    assert plan_b.projected_free_queue_slots["海水提取厂"] == 1
+    assert plan_b.projected_inventory.get("淡水", 0) == 0
+    assert plan_b.projected_in_progress.get("淡水", 0) == 4
+    assert plan_b.skipped_reasons.get("食盐") == "reserved_empty_slot"
+    assert [a for a in plan_b.actions if a.item == "粗铁"] == []
+    assert plan_b.skipped_reasons.get("粗铁") == "insufficient_ingredient:淡水"
+
+
+def test_slot1_blocked_building_at_5_of_6_reserves_last_slot_for_both_instant_and_long() -> None:
+    """队首阻塞且 5/6（仅剩 1 保留空槽）：同厂秒产与长耗时均不占第 6 格。"""
+    projection = _make_projection(
+        disabledFactories=[
+            "种子厂",
+            "军工厂",
+            "海产厨房",
+            "服装作坊",
+            "日用品厂",
+            "食品厂B",
+            "切鱼厂",
+            "家具作坊",
+            "材料厂",
+            "药品厂",
+            "玩具厂",
+            "建材厂",
+            "饰品厂",
+            "金属厂",
+        ],
+        keepStock=50,
+    )
+    inv = _abundant_external_inventory()
+    inv.update({"淡水": 0, "食盐": 0})
+
+    plan = plan_idle_restock_round(
+        projection,
+        DEFAULT_RECIPE_CATALOG,
+        inventory=inv,
+        in_progress={"食盐": 5},
+        free_queue_slots_by_building={"海水提取厂": 1},
+        instant_items={"淡水"},
+        unlocked_items_by_building={"海水提取厂": {"淡水", "食盐"}},
+        slot1_blocked_buildings={"海水提取厂"},
+    )
+    assert plan.actions == ()
+    assert plan.projected_free_queue_slots["海水提取厂"] == 1
+    assert plan.skipped_reasons["淡水"] == "reserved_empty_slot"
+    assert plan.skipped_reasons["食盐"] == "reserved_empty_slot"
+
+    plan_pending = plan_idle_restock_round(
+        projection,
+        DEFAULT_RECIPE_CATALOG,
+        inventory=inv,
+        in_progress={"食盐": 5},
+        free_queue_slots_by_building={"海水提取厂": 1},
+        instant_items={"淡水"},
+        unlocked_items_by_building={"海水提取厂": {"淡水", "食盐"}},
+        pending_gap_buildings={"海水提取厂"},
+        slot1_blocked_buildings={"海水提取厂"},
+    )
+    assert plan_pending.actions == ()
+    assert plan_pending.skipped_reasons["淡水"] == "reserved_slot_for_pending_gap"
+    assert plan_pending.skipped_reasons["食盐"] == "reserved_slot_for_pending_gap"
+
+
+def test_slot1_blocked_building_batches_keep_higher_depth_instant_before_lower_depth_long() -> None:
+    """队首阻塞厂内若秒产拓扑深度高于同厂长耗时（depth(秒产) > depth(长耗时)），
+    building_batches 中该阻塞厂批次内仍必须保持秒产排在长耗时之前。
+    """
+    from backend.engine.recipe_dag import RecipeNode
+
+    # 构造自定义小图：
+    # - 海水提取厂: 淡水 (depth=0, 秒产, 畅通)
+    # - 金属厂(队首阻塞): 原始长料 (depth=0, 非秒产) + 粗铁 (depth=1, 依赖淡水, 永久秒产)
+    custom_recipes = {
+        "淡水": RecipeNode(
+            "淡水",
+            "crafted",
+            building_official="海水提取厂",
+            slot=0,
+            stock_cap=50,
+            duration_seconds=90,
+            ingredients=(("木材", 5), ("塑料", 5)),
+        ),
+        "原始长料": RecipeNode(
+            "原始长料",
+            "crafted",
+            building_official="金属厂",
+            slot=0,
+            stock_cap=50,
+            duration_seconds=1800,
+            ingredients=(("废金属", 10),),
+        ),
+        "粗铁": RecipeNode(
+            "粗铁",
+            "crafted",
+            building_official="金属厂",
+            slot=1,
+            stock_cap=50,
+            duration_seconds=60,
+            ingredients=(("废金属", 10), ("淡水", 1)),
+        ),
+    }
+    projection = _make_projection(disabledFactories=["种子厂", "军工厂"], keepStock=50)
+    inv = {"木材": 500, "塑料": 500, "废金属": 500, "淡水": 45, "原始长料": 10, "粗铁": 48}
+    plan = plan_idle_restock_round(
+        projection,
+        custom_recipes,
+        inventory=inv,
+        in_progress={"原始长料": 1},
+        free_queue_slots_by_building={"海水提取厂": 6, "金属厂": 5},
+        instant_items={"淡水", "粗铁"},
+        unlocked_items_by_building={
+            "海水提取厂": ("淡水",),
+            "金属厂": ("原始长料", "粗铁"),
+        },
+        slot1_blocked_buildings={"金属厂"},
+    )
+    metal_actions = [a for a in plan.actions if a.building == "金属厂"]
+    assert [a.item for a in metal_actions] == ["粗铁", "原始长料"]
+    assert metal_actions[0].depth == 1 and metal_actions[1].depth == 0
+
+    metal_batches = [b for b in plan.building_batches if b.building == "金属厂"]
+    assert len(metal_batches) == 1
+    assert [a.item for a in metal_batches[0].actions] == ["粗铁", "原始长料"]
+    assert [a.quantity for a in metal_batches[0].actions] == [2, 2]
+
+
