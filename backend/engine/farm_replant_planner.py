@@ -275,9 +275,19 @@ def plan_farm_replant(
             all_targets_full = True
 
     elif farm_cfg.plant_mode == "custom":
-        has_any_target = bool(farm_cfg.active_crop_targets)
+        unlocked_crop_filter: set[str] | None = (
+            {strip_seed_suffix(s) for s in unlocked_seeds if str(s).strip()}
+            if unlocked_seeds
+            else None
+        )
+        effective_targets = [
+            t
+            for t in farm_cfg.active_crop_targets
+            if unlocked_crop_filter is None or t.item_id in unlocked_crop_filter
+        ]
+        has_any_target = bool(effective_targets)
         any_target_unfull = False
-        for target in farm_cfg.active_crop_targets:
+        for target in effective_targets:
             crop_name = target.item_id
             seed_item = target.seed_item or f"{crop_name}种子"
             if _is_full(crop_name):

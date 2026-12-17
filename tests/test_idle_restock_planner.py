@@ -624,10 +624,30 @@ def test_integrated_readonly_yielding_vs_standalone_full_capacity() -> None:
     assert integrated.projected_free_queue_slots["建材厂"] == 1
     assert integrated.skipped_reasons["木板"] == "reserved_slot_for_pending_gap"
 
-    # 躺椅仅可动用扣除预留后的自由木板(20-16=4)与自由布匹(20-14=6) -> 最多做 2 件
-    assert integrated_by_item["躺椅"] == 2
-    assert integrated.projected_inventory["木板"] == 16  # 预留零抽干
-    assert integrated.projected_inventory["布匹"] == 16  # >= 14 预留零抽干
+    # 畅通秒产（躺椅，家具作坊未队首阻塞）优先于其他订单需求，直接动用物理木板(20)+布匹(20) -> 造满 10 件
+    assert integrated_by_item["躺椅"] == 10
+    assert integrated.projected_inventory["木板"] == 0
+    assert integrated.projected_inventory["布匹"] == 0
+
+    # 除非秒产被堵塞了：当家具作坊处于队首阻塞（slot1_blocked）时，躺椅降级为普通排队项并严格礼让订单预留
+    blocked_integrated = plan_idle_restock_round(
+        projection,
+        DEFAULT_RECIPE_CATALOG,
+        inventory=base_inv,
+        in_progress={},
+        free_queue_slots_by_building={"材料厂": 6, "建材厂": 1, "家具作坊": 5},
+        instant_items={"躺椅"},
+        slot1_blocked_buildings={"家具作坊"},
+        unlocked_items_by_building=unlocked,
+        reserved_inventory={"木板": 16, "布匹": 14},
+        pending_ingredient_reservations={"碎布": 120},
+        pending_gap_buildings=["材料厂", "建材厂"],
+    )
+    blocked_by_item = {a.item: a.quantity for a in blocked_integrated.actions}
+    # 阻塞厂躺椅仅可动用扣除预留后的自由木板(20-16=4)与自由布匹(20-14=6) -> 最多做 2 件
+    assert blocked_by_item["躺椅"] == 2
+    assert blocked_integrated.projected_inventory["木板"] == 16  # 预留零抽干
+    assert blocked_integrated.projected_inventory["布匹"] == 16  # >= 14 预留零抽干
 
     # 单跑态：无库存/原料预留，但全厂长耗时依然常驻留 1 空槽（5/6 满槽）
     standalone = plan_idle_restock_round(

@@ -21,6 +21,7 @@ from dataclasses import dataclass
 import math
 import re
 
+import cv2
 import numpy as np
 
 from backend.engine.recipe_dag import (
@@ -800,6 +801,154 @@ def parse_seed_tray_slot_counts(
     }
 
 
+_SEED_TRAY_COMPOSITE_ROW_H = 72
+_SEED_TRAY_COMPOSITE_RE = re.compile(r"[xX×]\s*(\d[\d,]*)")
+
+
+def build_seed_tray_composite_ocr_strip(
+    frame_bgr: np.ndarray | None,
+    *,
+    unlocked_seeds: Sequence[str] = (),
+    layout: FarmSeedTrayLayout = FARM_SEED_TRAY_LAYOUT,
+    page: int = 0,
+) -> tuple[np.ndarray | None, tuple[str, ...], dict[str, int]]:
+    """当 1x 低清/高纹理背景导致整区托盘 OCR 漏读时，基于彩袋/灰袋饱和度分离与软白字提取构造单次合并 OCR 条。
+
+    返回 `(composite_bgr, row_seed_names, grayscale_zero_seeds)`：
+    - 仅当槽位袋体具备真实纹理方差（`std >= 15.0`，自动免疫纯色离线测试帧）时启用；
+    - 灰显无种袋（`high_sat < 0.05`）直接以 0 成本判定为 `0` 颗；
+    - 有种彩袋（`high_sat >= 0.05`）裁取底边数字带并保留抗锯齿白字灰度，加 `S{idx:02d}x` 锚定前缀纵向拼成单图一次 OCR。
+    """
+    if frame_bgr is None or frame_bgr.ndim != 3 or frame_bgr.size == 0:
+        return None, (), {}
+    fh, fw = frame_bgr.shape[:2]
+    order = _normalize_seed_order(unlocked_seeds)
+    if not order:
+        return None, (), {}
+
+    col_xs = tuple(int(round(x)) for x in layout.slot_xs)
+    row_ys = tuple(int(round(y)) for y in layout.effective_row_centers_y)
+    max_slots_on_page = min(layout.page_size, len(col_xs) * len(row_ys))
+    base_idx = max(0, int(page)) * layout.page_size
+
+    hsv_full = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
+    rows_img: list[np.ndarray] = []
+    row_seed_names: list[str] = []
+    zero_seeds: dict[str, int] = {}
+    kernel3 = np.ones((3, 3), dtype=np.uint8)
+
+    for slot_in_page in range(max_slots_on_page):
+        global_idx = base_idx + slot_in_page
+        if global_idx >= len(order):
+            break
+        col = slot_in_page % layout.cols
+        row = slot_in_page // layout.cols
+        if col >= len(col_xs) or row >= len(row_ys):
+            continue
+        cx, cy = col_xs[col], row_ys[row]
+        py1, py2 = max(0, cy - 35), min(fh, cy + 15)
+        px1, px2 = max(0, cx - 35), min(fw, cx + 35)
+        if py2 <= py1 or px2 <= px1:
+            continue
+        bag_bgr = frame_bgr[py1:py2, px1:px2]
+        if float(np.std(bag_bgr)) < 15.0:
+            continue
+        patch_hsv = hsv_full[py1:py2, px1:px2]
+        high_sat_ratio = float(np.mean(patch_hsv[:, :, 1] > 60))
+        seed_name = order[global_idx]
+        if high_sat_ratio < 0.05:
+            zero_seeds[seed_name] = 0
+            continue
+
+        by1, by2 = max(0, cy + 28), min(fh, cy + 64)
+        bx1, bx2 = max(0, cx - 38), min(fw, cx + 45)
+        if by2 <= by1 or bx2 <= bx1:
+            continue
+        sub_hsv = hsv_full[by1:by2, bx1:bx2]
+        w_core = (sub_hsv[:, :, 2] >= 200) & (sub_hsv[:, :, 1] <= 60)
+        ys, xs = np.where(w_core)
+        if len(ys) == 0:
+            continue
+        w_near = (sub_hsv[:, :, 2] >= 160) & (sub_hsv[:, :, 1] <= 80)
+        w_dil = cv2.dilate(w_near.astype(np.uint8), kernel3) > 0
+        gray_inv = np.full(sub_hsv.shape[:2], 255, dtype=np.uint8)
+        gray_inv[w_dil] = 255 - sub_hsv[:, :, 2][w_dil]
+
+        y0 = max(0, int(ys.min()) - 2)
+        y1 = min(gray_inv.shape[0], int(ys.max()) + 3)
+        x0 = max(0, int(xs.min()) - 2)
+        x1 = min(gray_inv.shape[1], int(xs.max()) + 3)
+        crop = gray_inv[y0:y1, x0:x1]
+        ch, cw = crop.shape[:2]
+        if ch <= 0 or cw <= 0:
+            continue
+        scale = 44.0 / float(ch)
+        dig = cv2.resize(
+            crop,
+            (max(1, int(round(cw * scale))), 44),
+            interpolation=cv2.INTER_CUBIC,
+        )
+        row_canvas = np.full((_SEED_TRAY_COMPOSITE_ROW_H, 260), 255, dtype=np.uint8)
+        cv2.putText(
+            row_canvas,
+            f"S{slot_in_page:02d}x",
+            (15, 50),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            1.15,
+            (0,),
+            3,
+            cv2.LINE_AA,
+        )
+        dx0 = 122
+        w_clip = min(dig.shape[1], 260 - dx0 - 4)
+        if w_clip <= 0:
+            continue
+        row_canvas[14 : 14 + 44, dx0 : dx0 + w_clip] = dig[:, :w_clip]
+        rows_img.append(row_canvas)
+        row_seed_names.append(seed_name)
+
+    if not rows_img:
+        return None, (), zero_seeds
+    stacked = np.vstack(rows_img)
+    return cv2.cvtColor(stacked, cv2.COLOR_GRAY2BGR), tuple(row_seed_names), zero_seeds
+
+
+def parse_seed_tray_composite_ocr_lines(
+    lines: Sequence[OcrLine],
+    row_seed_names: Sequence[str],
+    *,
+    grayscale_zero_seeds: Mapping[str, int] | None = None,
+) -> dict[str, int]:
+    """按纵向拼接行中心 Y 坐标解析合并 OCR 条的精确**作物种子**余量，并合并灰袋 0 值。"""
+    result: dict[str, int] = dict(grayscale_zero_seeds or {})
+    if not lines or not row_seed_names:
+        return result
+
+    best_by_row: dict[int, tuple[float, int]] = {}
+    for line in lines:
+        txt = str(line.text or "").strip()
+        if not txt:
+            continue
+        m = _SEED_TRAY_COMPOSITE_RE.search(txt)
+        if not m:
+            continue
+        bx1, by1, bx2, by2 = (int(v) for v in line.bbox)
+        if (bx1, by1, bx2, by2) == (0, 0, 0, 0) or by2 <= by1:
+            continue
+        row_idx = int(((by1 + by2) / 2.0) // _SEED_TRAY_COMPOSITE_ROW_H)
+        if not (0 <= row_idx < len(row_seed_names)):
+            continue
+        qty = max(0, int(m.group(1).replace(",", "")))
+        conf = float(getattr(line, "confidence", 0.0) or 0.0)
+        prev = best_by_row.get(row_idx)
+        if prev is None or conf >= prev[0]:
+            best_by_row[row_idx] = (conf, qty)
+
+    for row_idx, (_conf, qty) in sorted(best_by_row.items()):
+        result[row_seed_names[row_idx]] = qty
+    return result
+
+
 __all__ = [
     "CROP_BAR_ROW0_BY2",
     "CROP_BAR_ROW_STEP_Y",
@@ -838,6 +987,7 @@ __all__ = [
     "LIVE_DEFAULT_FARM_PLOT_COUNT",
     "LOCKED_PLOT_MAX_HSV_SAT",
     "LOCKED_PLOT_MAX_R_MINUS_B",
+    "build_seed_tray_composite_ocr_strip",
     "compute_dynamic_crop_caps",
     "detect_farm_plot_labels",
     "detect_topleft_crop_bar_full_crops",
@@ -847,6 +997,7 @@ __all__ = [
     "is_locked_farm_plot_body",
     "is_locked_farm_plot_text",
     "judge_crop_full",
+    "parse_seed_tray_composite_ocr_lines",
     "parse_seed_tray_slot_counts",
     "parse_topleft_crop_bar_with_full_flags",
     "seed_tray_page_count",

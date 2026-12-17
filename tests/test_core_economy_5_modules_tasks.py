@@ -1879,7 +1879,7 @@ async def test_medium_duration_tasks_soft_preemption_checkpoints_safe_exit_and_a
             ui_rest["screen"] = "factory"
         elif "close_factory_panel" in label:
             ui_rest["screen"] = "hud"
-        elif "instant_claim:" in label:
+        elif "stage4:instant_claim:" in label:
             ui_rest["fac_claims"] += 1
             if ui_rest["fac_claims"] == 1:
                 bundle_rest.clock.advance(60.0)

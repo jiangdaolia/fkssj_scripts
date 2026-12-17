@@ -11,8 +11,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass, field
+import inspect
 from typing import Any
 
 from backend.engine.core.context import TaskExecutionContext
@@ -57,8 +58,8 @@ from backend.vision.ports import CapturedFrame
 SEED_FACTORY_OFFICIAL_NAME = "选种厂"
 SEED_FACTORY_SHORT_NAME = "种子厂"
 MAX_SEED_FACTORY_RING_STEPS = 15
-# 装备厂 HUD 复位后选种厂白色粮仓固定直达坐标（±15px 零命中 10 类黑名单，位于任务栏上方 45px、左距钻石买缺口区 30px）
-SEED_FACTORY_DIRECT_PT: tuple[float, float] = (285.0, 1280.0)
+# 装备厂 HUD 复位后选种厂白色粮仓本体中心直达坐标（±15px 零命中 10 类黑名单：右距钻石买缺口 x=315 留 25px，下距任务栏 y=1340 留 20px）
+SEED_FACTORY_DIRECT_PT: tuple[float, float] = (275.0, 1305.0)
 
 
 @dataclass(frozen=True)
@@ -82,6 +83,7 @@ class SeedFactoryScanResult:
     plan: SeedFactoryPlan | None = None
     queued: dict[str, int] = field(default_factory=dict)
     instant_crafted: dict[str, int] = field(default_factory=dict)
+    produced_in_place: bool = False
     no_change_limit_hit: bool = False
     visited_buildings: tuple[str, ...] = ()
     action_evidences: tuple[ActionEvidence, ...] = ()
@@ -312,10 +314,20 @@ async def collect_and_scan_seed_factory_only(
     ctx: TaskExecutionContext,
     *,
     max_ring_steps: int = MAX_SEED_FACTORY_RING_STEPS,
+    produce_if_no_farm_work_fn: Callable[[SeedFactoryScanResult], Awaitable[bool] | bool] | None = None,
+    full_crops: Collection[str] | None = None,
 ) -> SeedFactoryScanResult:
-    """仅访问选种厂 1 座建筑：收待领气泡、读种子库存/上限/队列/绿洲原种，退回干净主界面（不排产）。"""
+    """仅访问选种厂 1 座建筑：收待领气泡、读种子库存/上限/队列/绿洲原种，退回干净主界面。
+
+    若传入 `produce_if_no_farm_work_fn` 且其在领种建账后返回 `True`（表明农田当前无待播计划），
+    则在关闭选种厂面板前原地直接完成三层排产再一次退场，杜绝关面板后立即重进选种厂的二次进出开销。
+    """
     return await _run_seed_factory_only(
-        ctx, max_ring_steps=max_ring_steps, produce=False
+        ctx,
+        max_ring_steps=max_ring_steps,
+        produce=False,
+        produce_if_no_farm_work_fn=produce_if_no_farm_work_fn,
+        full_crops=full_crops,
     )
 
 
@@ -346,6 +358,7 @@ async def _run_seed_factory_only(
     produce: bool,
     extra_farm_seed_demands: Mapping[str, int] | None = None,
     full_crops: Collection[str] | None = None,
+    produce_if_no_farm_work_fn: Callable[[SeedFactoryScanResult], Awaitable[bool] | bool] | None = None,
 ) -> SeedFactoryScanResult:
     raise_if_interrupted(ctx)
     frame, level, raw_title, skipped = await _enter_seed_factory_panel(
@@ -428,7 +441,32 @@ async def _run_seed_factory_only(
     queued: dict[str, int] = {}
     instant_crafted: dict[str, int] = {}
     no_change_limit_hit = False
-    if produce and free_slots > 0:
+    should_produce_now = bool(produce)
+    produced_in_place = False
+    if (not should_produce_now) and produce_if_no_farm_work_fn is not None and free_slots > 0:
+        pre_scan = SeedFactoryScanResult(
+            level=level,
+            claimed_finished=claimed_finished,
+            seed_stock=dict(seed_stock),
+            stock_cap=stock_cap,
+            unlocked_seeds=unlocked_seeds,
+            in_progress=dict(in_progress),
+            queue_occupied=queue_occupied,
+            free_slots=free_slots,
+            oasis_seed_owned=oasis_owned,
+            plan=plan,
+            visited_buildings=(SEED_FACTORY_OFFICIAL_NAME,),
+            action_evidences=tuple(action_evidences),
+        )
+        raw_decision = produce_if_no_farm_work_fn(pre_scan)
+        decision = (
+            await raw_decision if inspect.isawaitable(raw_decision) else raw_decision
+        )
+        if bool(decision):
+            should_produce_now = True
+            produced_in_place = True
+
+    if should_produce_now and free_slots > 0:
         working_stock = extract_free_working_stock(ctx)
         if oasis_owned is not None:
             sync_live_free_working_stock(ctx, "绿洲原种", oasis_owned, working_stock)
@@ -507,6 +545,7 @@ async def _run_seed_factory_only(
         plan=plan,
         queued=queued,
         instant_crafted=instant_crafted,
+        produced_in_place=produced_in_place,
         no_change_limit_hit=no_change_limit_hit,
         visited_buildings=(SEED_FACTORY_OFFICIAL_NAME,),
         action_evidences=tuple(action_evidences),

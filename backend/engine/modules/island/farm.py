@@ -102,6 +102,7 @@ from backend.engine.modules.island._farm_vision import (
     LIVE_DEFAULT_FARM_PLOT_COUNT,
     FarmPlotLabelScan,
     FarmSeedTrayLayout,
+    build_seed_tray_composite_ocr_strip,
     compute_dynamic_crop_caps,
     detect_farm_plot_labels,
     detect_topleft_crop_bar_full_crops,
@@ -112,6 +113,7 @@ from backend.engine.modules.island._farm_vision import (
     is_locked_farm_plot_body,
     is_locked_farm_plot_text,
     judge_crop_full,
+    parse_seed_tray_composite_ocr_lines,
     parse_seed_tray_slot_counts,
     parse_topleft_crop_bar_with_full_flags,
     seed_tray_page_count,
@@ -163,11 +165,11 @@ FACT_FARM_PLOTS: str = "island.farm:plots"
 FACT_FACTORY_SNAPSHOT: str = "island.factory:snapshot"
 _STAGE1_CAMERA_RESET_KEY = "_island_stage1_camera_reset_done"
 _FARM_CAMERA_PAN_DONE_KEY = "_island_farm_camera_pan_done"
-# 农田单块镰刀收割与种子播种快拖节拍（相比默认 0.32~0.58s/12 步提速约 6 倍，兼顾 60 FPS 触控拖拽识别与贴近人工快划手感）
-FARM_SICKLE_DRAG_DURATION_S: float = 0.055
-FARM_PLANT_DRAG_DURATION_S: float = 0.070
-FARM_DRAG_STEPS: int = 4
-FARM_POST_DRAG_SETTLE_CAP_S: float = 0.08
+# 农田单块镰刀收割与种子播种快拖节拍（贴近人工快划速度：镰刀 25ms / 3 步，种子 35ms / 3 步）
+FARM_SICKLE_DRAG_DURATION_S: float = 0.025
+FARM_PLANT_DRAG_DURATION_S: float = 0.035
+FARM_DRAG_STEPS: int = 3
+FARM_POST_DRAG_SETTLE_CAP_S: float = 0.06
 _FARM_LAST_FRAME_KEY = "island.farm:_last_frame"
 
 _WRONG_BUILDING_TITLE_KEYWORDS: tuple[str, ...] = (
@@ -925,6 +927,30 @@ def _read_farm_panel_ocr(
         tray_seed_stock = parse_seed_tray_slot_counts(
             tray_lines, layout=FARM_SEED_TRAY_LAYOUT
         )
+        # 1x 低清/高纹理背景兜底：整区 OCR 未读出数字时，按彩袋/灰袋分离 + 软白字拼条单次 OCR
+        if not tray_seed_stock:
+            ports = getattr(ctx, "ports", None)
+            ocr_backend = (
+                getattr(ports.vision, "ocr_backend", None)
+                if ports is not None
+                else None
+            )
+            if ocr_backend is not None and getattr(ocr_backend, "_resolver", None) is None:
+                strip_bgr, row_seeds, zero_seeds = build_seed_tray_composite_ocr_strip(
+                    frame.frame_bgr, layout=FARM_SEED_TRAY_LAYOUT
+                )
+                if strip_bgr is not None and row_seeds:
+                    try:
+                        comp_lines = ocr_backend.recognize(strip_bgr)
+                    except RuntimeError:
+                        comp_lines = []
+                    tray_seed_stock = parse_seed_tray_composite_ocr_lines(
+                        comp_lines,
+                        row_seeds,
+                        grayscale_zero_seeds=zero_seeds,
+                    )
+                elif zero_seeds:
+                    tray_seed_stock = dict(zero_seeds)
     seed_stock = dict(tray_seed_stock)
     seed_stock.update(named_seed_stock)
 
@@ -2177,6 +2203,15 @@ class FarmHarvestTask(BaseAutonomousTask):
             for full_c in live_red_full_crops:
                 merged_flags[full_c] = True
 
+            # custom 模式下若尚无选种厂解锁清单但已实测左上角作物栏（仅显示已解锁作物），按作物栏推导已解锁种子过滤未解锁占位配置
+            eff_unlocked_seeds = unlocked_seeds
+            if (
+                not eff_unlocked_seeds
+                and farm_cfg.plant_mode == "custom"
+                and crop_stock
+            ):
+                eff_unlocked_seeds = tuple(f"{c}种子" for c in crop_stock.keys())
+
             return plan_farm_replant(
                 proj,
                 available_empty_plots=1,
@@ -2188,7 +2223,7 @@ class FarmHarvestTask(BaseAutonomousTask):
                 item_best_source_rank=item_rank,
                 crop_full_flags=merged_flags,
                 seed_stock_cap=seed_stock_cap,
-                unlocked_seeds=unlocked_seeds or None,
+                unlocked_seeds=eff_unlocked_seeds or None,
             )
 
         def _sync_full_flags_from_parsed(parsed_map: Mapping[str, Any] | None) -> None:
@@ -3090,7 +3125,31 @@ class FarmReplantTask(BaseAutonomousTask):
             if pre_available_empty <= 0 or not pre_has_potential_target:
                 deferred_single_seed_factory = True
             else:
-                sf_scan = await collect_and_scan_seed_factory_only(ctx)
+                stage1_full_crops = sorted(
+                    k for k, v in (stage1_farm.crop_full_flags or {}).items() if v
+                )
+
+                async def _should_produce_sf_in_place(
+                    pre_sf: SeedFactoryScanResult,
+                ) -> bool:
+                    _sync_seed_factory_scan_to_ledger(ctx, pre_sf)
+                    preview_ctx = await self._prepare_replant_plan(
+                        ctx,
+                        fresh_factory_fact=None,
+                        sf_scan=pre_sf,
+                        seed_factory_mode=seed_factory_mode,
+                    )
+                    return not bool(preview_ctx["plant_plan"])
+
+                try:
+                    sf_scan = await collect_and_scan_seed_factory_only(
+                        ctx,
+                        produce_if_no_farm_work_fn=_should_produce_sf_in_place,
+                        full_crops=stage1_full_crops or None,
+                    )
+                except TypeError:
+                    # 兼容单测 monkeypatch 仅接受旧签名 (_ctx, **kw) 之外的位置/简化桩
+                    sf_scan = await collect_and_scan_seed_factory_only(ctx)
                 if sf_scan.visited_buildings:
                     _invalidate_farm_camera_state(ctx)
                     _sync_seed_factory_scan_to_ledger(ctx, sf_scan)
@@ -3257,6 +3316,8 @@ class FarmReplantTask(BaseAutonomousTask):
         if not deferred_single_visit:
             if sf_scan is None or not sf_scan.visited_buildings:
                 return None
+            if getattr(sf_scan, "produced_in_place", False):
+                return None
             if sf_scan.upgrading or sf_scan.free_slots <= 0:
                 return None
             has_scan_plan = sf_scan.plan is not None and sf_scan.plan.total_quantity > 0
@@ -3346,7 +3407,11 @@ class FarmReplantTask(BaseAutonomousTask):
         action_evidences: list[ActionEvidence] = []
         if sf_scan is not None and sf_scan.action_evidences:
             action_evidences.extend(sf_scan.action_evidences)
-        sf_queued: dict[str, int] = {}
+        sf_queued: dict[str, int] = (
+            _merge_sf_produced(sf_scan)
+            if (sf_scan is not None and getattr(sf_scan, "produced_in_place", False))
+            else {}
+        )
         sf_skipped_reason = sf_scan.skipped_reason if sf_scan is not None else ""
 
         # 短路路径 1：无空地（含方案 A 首趟已原地种完全部空地，或实机探查全部田块均在生长中）

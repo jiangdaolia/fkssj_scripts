@@ -376,6 +376,8 @@ def compute_cascade_demands(
     reserved_inventory: Mapping[str, int] | None = None,
     external_available: Mapping[str, int] | None = None,
     depths: Mapping[str, int] | None = None,
+    instant_items: Collection[str] = (),
+    physical_available: Mapping[str, int] | None = None,
 ) -> dict[str, ItemCascadeDemand]:
     """自顶向下计算所有可达目标制作材料的自身缺口、下游级联需求、总需求与剩余原生上限容量。"""
     depth_map = dict(depths) if depths is not None else compute_crafted_depths(recipes)
@@ -387,6 +389,12 @@ def compute_cascade_demands(
         if external_available is not None
         else None
     )
+    phys_avail_map = (
+        _normalize_item_int_map(physical_available)
+        if physical_available is not None
+        else None
+    )
+    instant_set = _normalize_item_set(instant_items)
     blocked_set = _normalize_item_set(blocked_items)
 
     eligible_targets: dict[str, int] = {
@@ -448,7 +456,12 @@ def compute_cascade_demands(
             continue
 
         expandable_need = total_need
-        if ext_map is not None:
+        eff_ext_map = (
+            phys_avail_map
+            if (item in instant_set and phys_avail_map is not None)
+            else ext_map
+        )
+        if eff_ext_map is not None:
             for ing_name, per_unit in node.ingredients:
                 if per_unit <= 0:
                     continue
@@ -459,7 +472,7 @@ def compute_cascade_demands(
                     and ing_name in producible_items
                 )
                 if not is_producible_crafted:
-                    avail = ext_map.get(ing_name, 0)
+                    avail = eff_ext_map.get(ing_name, 0)
                     expandable_need = min(expandable_need, avail // per_unit)
                     if expandable_need <= 0:
                         break
@@ -684,6 +697,13 @@ def plan_idle_restock_round(
         free_inv[key] = max(0, phys_inv.get(key, 0) - total_locked.get(key, 0))
 
     depths = compute_crafted_depths(recipes)
+    unblocked_instant_set = frozenset(
+        it
+        for it in instant_set
+        if it in recipes
+        and normalize_factory_to_official(recipes[it].building_official)
+        not in blocked_slot1_bldg_set
+    )
     demands = compute_cascade_demands(
         recipes,
         targets=eligible_targets,
@@ -693,6 +713,8 @@ def plan_idle_restock_round(
         reserved_inventory=total_locked,
         external_available=free_inv,
         depths=depths,
+        instant_items=unblocked_instant_set,
+        physical_available=phys_inv,
     )
 
     skipped_reasons: dict[str, str] = {}
@@ -837,10 +859,14 @@ def plan_idle_restock_round(
 
         max_by_ingredients = desired_qty
         missing_ingredient: str | None = None
+        # 秒产补充优先于其他订单需求（除非队首被非秒产堵塞导致 is_instant=False）：
+        # 畅通秒产直接按物理库存 phys_inv 计算可用原料，不受订单预留 total_locked 节流；
+        # 非秒产与队首阻塞厂仍严格遵守 free_inv（扣除订单预留）单向礼让。
+        ing_source_inv = phys_inv if is_instant else free_inv
         for ing_name, per_unit in node.ingredients:
             if per_unit <= 0:
                 continue
-            avail = free_inv.get(ing_name, 0)
+            avail = ing_source_inv.get(ing_name, 0)
             possible = avail // per_unit
             if possible < max_by_ingredients:
                 max_by_ingredients = possible
@@ -861,13 +887,17 @@ def plan_idle_restock_round(
             if per_unit <= 0:
                 continue
             used = qty * per_unit
-            free_inv[ing_name] = max(0, free_inv.get(ing_name, 0) - used)
             phys_inv[ing_name] = max(0, phys_inv.get(ing_name, 0) - used)
+            free_inv[ing_name] = max(
+                0, phys_inv[ing_name] - total_locked.get(ing_name, 0)
+            )
             consumed.append((ing_name, used))
 
         if is_instant:
             phys_inv[item_name] = phys_inv.get(item_name, 0) + qty
-            free_inv[item_name] = free_inv.get(item_name, 0) + qty
+            free_inv[item_name] = max(
+                0, phys_inv[item_name] - total_locked.get(item_name, 0)
+            )
         else:
             in_prog[item_name] = in_prog.get(item_name, 0) + qty
             norm_slots[building] = max(0, raw_free_slots - qty)

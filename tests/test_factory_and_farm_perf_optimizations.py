@@ -1077,3 +1077,659 @@ def test_seed_factory_direct_entry_miss_is_memoized_and_consecutive_same_seed_sk
     assert res.instant_idle_crafted == {"小麦种子": 2}
     assert res.queued_total == {"土豆种子": 2}
     assert res.free_slots_after == 4
+
+
+def test_seed_tray_composite_strip_separates_colored_and_grayscale_bags_and_custom_filters_unlocked() -> None:
+    """验证 1x 托盘彩袋/灰袋分离与拼条解析、纯色测试帧免疫，以及 custom 模式按已解锁作物过滤不误复点。"""
+    import cv2
+
+    from backend.engine.farm_replant_planner import plan_farm_replant
+    from backend.engine.modules.island._farm_vision import (
+        FARM_SEED_TRAY_LAYOUT,
+        build_seed_tray_composite_ocr_strip,
+        parse_seed_tray_composite_ocr_lines,
+    )
+    from backend.engine.scheduling_projector import project_scheduling_config
+
+    # 1. 纯色离线测试帧（std==0）必须免疫，不伪造任何 0 值
+    solid_frame = np.full((1674, 894, 3), 90, dtype=np.uint8)
+    strip_s, rows_s, zeros_s = build_seed_tray_composite_ocr_strip(solid_frame)
+    assert strip_s is None and rows_s == () and zeros_s == {}
+
+    # 2. 合成纹理帧：槽 0 小麦彩袋+白字块、槽 1 玉米灰袋（高方差无饱和度）
+    tex_frame = np.full((1674, 894, 3), 40, dtype=np.uint8)
+    rng = np.random.default_rng(42)
+    cx0, cy0 = int(FARM_SEED_TRAY_LAYOUT.slot_xs[0]), int(FARM_SEED_TRAY_LAYOUT.effective_row_centers_y[0])
+    # 彩袋：高饱和黄色纹理
+    tex_frame[cy0 - 30 : cy0 + 10, cx0 - 30 : cx0 + 30] = rng.integers(
+        low=[10, 180, 200], high=[40, 230, 255], size=(40, 60, 3), dtype=np.uint8
+    )
+    # 彩袋底边白字像素
+    cv2.putText(tex_frame, "48", (cx0 - 15, cy0 + 52), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+
+    cx1, cy1 = int(FARM_SEED_TRAY_LAYOUT.slot_xs[1]), int(FARM_SEED_TRAY_LAYOUT.effective_row_centers_y[0])
+    # 灰袋：高方差灰阶纹理（R==G==B）
+    gray_noise = rng.integers(50, 190, size=(40, 60, 1), dtype=np.uint8)
+    tex_frame[cy1 - 30 : cy1 + 10, cx1 - 30 : cx1 + 30] = np.repeat(gray_noise, 3, axis=2)
+
+    strip_bgr, row_seeds, zero_seeds = build_seed_tray_composite_ocr_strip(tex_frame)
+    assert strip_bgr is not None
+    assert row_seeds == ("小麦种子",)
+    assert zero_seeds == {"玉米种子": 0}
+
+    parsed = parse_seed_tray_composite_ocr_lines(
+        [OcrLine("S00x 48", 0.5, bbox=(10, 15, 180, 58))],
+        row_seeds,
+        grayscale_zero_seeds=zero_seeds,
+    )
+    assert parsed == {"小麦种子": 48, "玉米种子": 0}
+
+    # 3. custom 模式传入已解锁种子清单（如仅解锁前 5 种）：前 5 种均超水位时直接 all_targets_full=True，不误挂未解锁作物缺种
+    cfg = load_static_asset_bundle().clone_default_desired_config()
+    cfg["island"]["farm"]["enabled"] = True
+    cfg["island"]["farm"]["plantingEnabled"] = True
+    cfg["island"]["farm"]["plantMode"] = "custom"
+    cfg["island"]["farm"]["cropSettings"] = [
+        {"itemId": "小麦", "priority": 1, "stock": 200},
+        {"itemId": "玉米", "priority": 2, "stock": 200},
+        {"itemId": "卷心菜", "priority": 3, "stock": 100},
+    ]
+    proj = project_scheduling_config(cfg)
+    plan = plan_farm_replant(
+        proj,
+        available_empty_plots=5,
+        crop_stock={"小麦": 217, "玉米": 227},
+        seed_stock={"小麦种子": 48, "玉米种子": 49},
+        unlocked_seeds=("小麦种子", "玉米种子"),
+    )
+    assert plan.plant_sequence == ()
+    assert plan.missing_seeds == {}
+    assert plan.all_targets_full is True
+
+
+@pytest.mark.asyncio
+async def test_seed_factory_produces_in_place_when_no_farm_work_avoiding_second_entry() -> None:
+    """独立单跑 enter 进选种厂领种建账后若无农田可播计划，直接原地排产后一次退场，绝不关闭重进。"""
+    from backend.engine.modules.island._seed_factory import (
+        FACTORY_TITLE_ROI,
+        collect_and_scan_seed_factory_only,
+    )
+    from backend.engine.modules.island import factory as fac_mod
+
+    tpl_store = VisionTemplateStore()
+    hud_img = synthesize_clean_hud_frame(tpl_store)
+    fac_img = synthesize_non_hud_frame(tpl_store, with_red_back=True, bg_color_bgr=(72, 72, 72))
+    cfg = load_static_asset_bundle().clone_default_desired_config()
+    cfg["island"]["farm"]["enabled"] = True
+    cfg["island"]["farm"]["plantingEnabled"] = True
+    cfg["island"]["farm"]["plantMode"] = "custom"
+    cfg["island"]["farm"]["seedFactory"] = True
+    cfg["island"]["factory"]["enabled"] = False
+    cfg["island"]["factory"]["seedRestock"] = True
+
+    reg = ModuleRegistry([IslandFarmModule(), IslandFactoryModule()])
+    harness = build_contract_offline_context(
+        frames=[("hud", hud_img)] * 4,
+        registry=reg,
+        template_store=tpl_store,
+        desired_config=cfg,
+    )
+    harness.ctx.ledger.set_inventory_snapshot(stock={"绿洲原种": 50_000}, in_progress={})
+    ui = {"screen": "hud", "entered": 0}
+
+    def _cap() -> CapturedFrame:
+        img = fac_img if ui["screen"] == "sf" else hud_img
+        return CapturedFrame(frame_bgr=img, timestamp_s=1.0, frame_id=ui["screen"])
+
+    orig_click = harness.bundle.raw_input.click
+
+    def _click(x: float, y: float, **kw: Any) -> None:
+        lbl = str(kw.get("label", ""))
+        orig_click(x, y, **kw)
+        if "open_start_factory" in lbl or "open_direct_building" in lbl:
+            ui["screen"] = "sf"
+            ui["entered"] += 1
+        elif "close_factory_panel" in lbl or "equip_reset_back" in lbl:
+            ui["screen"] = "hud"
+
+    def _ocr(_bgr: Any, roi: tuple[int, int, int, int], *, frame_id: str | None = None, roi_name: str | None = None) -> list[OcrLine]:
+        _ = frame_id
+        if ui["screen"] != "sf":
+            return []
+        if roi == FACTORY_TITLE_ROI:
+            return [OcrLine("选种厂 5级", 0.99, bbox=(10, 10, 160, 40))]
+        if roi_name == "factory_detail":
+            return [OcrLine("小麦种子 库存: 0/50", 0.99)]
+        return []
+
+    harness.bundle.window.capture_frame = _cap  # type: ignore[method-assign]
+    harness.bundle.raw_input.click = _click  # type: ignore[method-assign]
+    harness.ctx.ports.vision.ocr_roi = _ocr  # type: ignore[method-assign]
+
+    orig_try = fac_mod._try_click_produce_once_fac
+
+    def _fake_try(ctx: Any, *, official_name: str, node: Any, is_instant_mode: bool, **kw: Any):
+        _ = (ctx, official_name, is_instant_mode, kw)
+        return (
+            "queued_long",
+            False,
+            ActionEvidence(
+                kind="factory_long_queued",
+                summary=f"选种厂 入队 {node.item}",
+                before=0,
+                after=1,
+                delta=1,
+                frame_id="sf",
+            ),
+        )
+
+    fac_mod._try_click_produce_once_fac = _fake_try  # type: ignore[assignment]
+    try:
+        res = await collect_and_scan_seed_factory_only(
+            harness.ctx,
+            produce_if_no_farm_work_fn=lambda _pre: True,
+        )
+    finally:
+        fac_mod._try_click_produce_once_fac = orig_try  # type: ignore[assignment]
+
+    assert ui["entered"] == 1
+    assert res.produced_in_place is True
+    assert sum(res.queued.values()) >= 1
+
+
+# ---------------------------------------------------------------------------
+# 10. 全链路秒产优先（全厂已知秒产先于非秒产探测、BOOTSTRAP 先于订单、阻塞厂跳过）
+# ---------------------------------------------------------------------------
+
+
+def test_idle_restock_finishes_all_buildings_known_instants_before_probing_any_non_instant() -> None:
+    """多厂首遍巡检：金属厂(粗铁已满50 + 未知铜锭)排在材料厂(已知秒产布匹46/50 + 未知长绳)前面。
+    必须先把材料厂的已知秒产布匹补满到 50/50，之后才在 Step 2 Phase 1.5 去探测铜锭/长绳。
+    """
+    from backend.engine.core import StandaloneTaskRunner
+    from backend.engine.factory_progress_bridge import (
+        build_factory_progress_consumer,
+        resolve_factory_progress_state,
+    )
+
+    from backend.engine.modules.island.cargo import IslandCargoModule
+
+    tpl_store = VisionTemplateStore()
+    hud_frame = synthesize_clean_hud_frame(tpl_store)
+    fac_frame = synthesize_non_hud_frame(tpl_store, with_red_back=True, bg_color_bgr=(72, 72, 72))
+    reg = ModuleRegistry([IslandFactoryModule(), IslandCargoModule()])
+    cfg = load_static_asset_bundle().clone_default_desired_config()
+    cfg["island"]["factory"]["enabled"] = True
+    cfg["island"]["factory"]["gain"] = True
+    cfg["island"]["factory"]["produce"] = True
+    cfg["island"]["factory"]["keepStock"] = 50
+    cfg["island"]["factory"]["disabledFactories"] = ["种子厂", "军工厂"]
+
+    init_stock = {
+        "废金属": 500,
+        "玻璃": 500,
+        "淡水": 500,
+        "碎布": 500,
+        "海藻": 500,
+        "木材": 500,
+        "塑料": 500,
+        "粗铁": 50,
+        "铜锭": 10,
+        "布匹": 46,
+        "长绳": 20,
+    }
+    harness = build_contract_offline_context(
+        frames=[("hud", hud_frame)],
+        registry=reg,
+        template_store=tpl_store,
+        desired_config=cfg,
+    )
+    harness.ctx.instant_probe_enabled = True
+    fp = resolve_factory_progress_state(harness.ctx)
+    fp.permanent.permanent_instant_items.update({"粗铁", "布匹"})
+    harness.ledger.bind_factory_progress_consumer(
+        build_factory_progress_consumer(harness.ctx)
+    )
+
+    ring = [("金属厂", 3), ("材料厂", 3)]
+    ui: dict[str, Any] = {
+        "screen": "hud",
+        "ring_idx": 0,
+        "selected": "",
+        "stock": dict(init_stock),
+        "queues": {"金属厂": [], "材料厂": []},
+        "produce_order": [],
+        "has_bubble": {"金属厂": False, "材料厂": False},
+    }
+    orig_cap = harness.bundle.window.capture_frame
+    orig_click = harness.bundle.raw_input.click
+
+    def _active_queue(bldg: str) -> list[str]:
+        now = harness.bundle.clock.monotonic()
+        still: list[tuple[str, float]] = []
+        for it, fin in ui["queues"][bldg]:
+            if now >= fin:
+                ui["stock"][it] = ui["stock"].get(it, 0) + 1
+                ui["has_bubble"][bldg] = True
+            else:
+                still.append((it, fin))
+        ui["queues"][bldg] = still
+        return [it for it, _ in still]
+
+    def _cap() -> CapturedFrame:
+        base = orig_cap()
+        bldg = ring[ui["ring_idx"] % len(ring)][0]
+        _active_queue(bldg)
+        img = fac_frame if ui["screen"] == "factory" else hud_frame
+        return type(base)(
+            frame_bgr=img,
+            timestamp_s=base.timestamp_s,
+            frame_id=f"mb_{ui['ring_idx']}_{len(ui['produce_order'])}_{ui['selected']}",
+            geometry=base.geometry,
+            sidebar_expanded=False,
+        )
+
+    def _click(x: float, y: float, *, safe_radius_px=None, label: str = "") -> None:
+        orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
+        if "open_start_factory" in label:
+            ui["screen"] = "factory"
+            ui["ring_idx"] = 0
+            ui["selected"] = ""
+        elif "close_factory_panel" in label:
+            ui["screen"] = "hud"
+        elif "factory_prev_arrow" in label or "factory_next_arrow" in label:
+            ui["ring_idx"] = (ui["ring_idx"] + 1) % len(ring)
+            ui["selected"] = ""
+        elif "select_recipe:" in label:
+            ui["selected"] = label.split(":")[-1]
+        elif "claim" in label:
+            bldg = ring[ui["ring_idx"] % len(ring)][0]
+            ui["has_bubble"][bldg] = False
+        elif ":produce:" in label:
+            item = label.split(":")[-1]
+            bldg = ring[ui["ring_idx"] % len(ring)][0]
+            node = harness.ctx.recipes[item]
+            for ing, qty in node.ingredients:
+                ui["stock"][ing] = max(0, ui["stock"].get(ing, 0) - qty)
+            now = harness.bundle.clock.monotonic()
+            ui["produce_order"].append(item)
+            if item in ("粗铁", "布匹"):
+                ui["queues"][bldg].append((item, now + 1.2))
+            else:
+                ui["queues"][bldg].append((item, now + 300.0))
+
+    def _ocr(_roi: Any, _fid: str | None, roi_name: str | None, _bbox: Any) -> list[OcrLine]:
+        if ui["screen"] != "factory":
+            return []
+        bldg, lv = ring[ui["ring_idx"] % len(ring)]
+        q_items = _active_queue(bldg)
+        if roi_name == "factory_title":
+            return [OcrLine(f"{bldg} {lv}级", 0.99)]
+        if roi_name == "factory_detail":
+            if bldg == "金属厂":
+                return [
+                    OcrLine(f"粗铁: {ui['stock']['粗铁']}", 0.99),
+                    OcrLine(f"铜锭: {ui['stock']['铜锭']}", 0.99),
+                ]
+            return [
+                OcrLine(f"布匹: {ui['stock']['布匹']}", 0.99),
+                OcrLine(f"长绳: {ui['stock']['长绳']}", 0.99),
+            ]
+        if roi_name == "factory_recipe_detail":
+            sel = ui["selected"]
+            if sel:
+                return [OcrLine(sel, 0.99), OcrLine(f"库存: {ui['stock'].get(sel, 0)}/50", 0.99)]
+            return []
+        if roi_name == "factory_recipe_ingredients":
+            sel = ui["selected"]
+            if sel == "布匹":
+                return [OcrLine(f"碎布 {ui['stock']['碎布']}/20", 0.99)]
+            if sel == "铜锭":
+                return [
+                    OcrLine(f"废金属 {ui['stock']['废金属']}/80", 0.99),
+                    OcrLine(f"玻璃 {ui['stock']['玻璃']}/60", 0.99),
+                    OcrLine(f"淡水 {ui['stock']['淡水']}/7", 0.99),
+                ]
+            if sel == "长绳":
+                return [
+                    OcrLine(f"海藻 {ui['stock']['海藻']}/25", 0.99),
+                    OcrLine(f"碎布 {ui['stock']['碎布']}/25", 0.99),
+                ]
+            return []
+        if roi_name == "factory_claimable":
+            return [OcrLine("可领取", 0.99)] if ui["has_bubble"][bldg] else []
+        if roi_name == "factory_queue":
+            counts: dict[str, int] = {}
+            for it in q_items:
+                counts[it] = counts.get(it, 0) + 1
+            return [OcrLine(f"{it} x{cnt}", 0.99) for it, cnt in counts.items()]
+        if roi_name == "factory_slot1_countdown":
+            return [OcrLine("00:05:00", 0.99)] if q_items else []
+        return []
+
+    harness.bundle.window.capture_frame = _cap  # type: ignore[method-assign]
+    harness.bundle.raw_input.click = _click  # type: ignore[method-assign]
+    harness.bundle.ocr._resolver = _ocr
+
+    runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    rep = asyncio.run(
+        runner.run_task_unit(
+            reg.get_task_unit("island.factory:idle_restock"),
+            harness.ctx,
+            no_deps=True,
+            inject_stock=init_stock,
+        )
+    )
+    assert rep.ok is True
+    # 核心不变量：必须先把材料厂的已知秒产布匹补满 4 件（前 4 下全为布匹），之后才探测非秒产铜锭/长绳！
+    assert ui["produce_order"][:4] == ["布匹", "布匹", "布匹", "布匹"]
+    non_inst_indices = [
+        idx for idx, it in enumerate(ui["produce_order"]) if it in ("铜锭", "长绳")
+    ]
+    assert non_inst_indices and min(non_inst_indices) >= 4
+    assert ui["stock"]["布匹"] == 50
+    assert "铜锭" in fp.daily.daily_non_instant_items
+    assert "长绳" in fp.daily.daily_non_instant_items
+
+
+def test_factory_collect_bootstrap_tops_up_unblocked_known_instants_and_skips_blocked() -> None:
+    """全链路优先（BOOTSTRAP 先于 P1 订单）：
+    island.factory:collect 在盘点时就地把畅通厂已知秒产（材料厂布匹 47->50）补满，
+    同时对队首已被非秒产堵塞的厂（建材厂第 1 槽有木板长耗时/非秒产）直接跳过不卡死。
+    """
+    from backend.engine.core import StandaloneTaskRunner
+    from backend.engine.factory_progress_bridge import resolve_factory_progress_state
+
+    from backend.engine.modules.island.cargo import IslandCargoModule
+
+    tpl_store = VisionTemplateStore()
+    hud_frame = synthesize_clean_hud_frame(tpl_store)
+    fac_frame = synthesize_non_hud_frame(tpl_store, with_red_back=True, bg_color_bgr=(72, 72, 72))
+    reg = ModuleRegistry([IslandFactoryModule(), IslandCargoModule()])
+    cfg = load_static_asset_bundle().clone_default_desired_config()
+    cfg["island"]["factory"]["enabled"] = True
+    cfg["island"]["factory"]["gain"] = True
+    cfg["island"]["factory"]["produce"] = True
+    cfg["island"]["factory"]["keepStock"] = 50
+    cfg["island"]["factory"]["disabledFactories"] = ["种子厂", "军工厂"]
+
+    init_stock = {
+        "碎布": 500,
+        "木材": 500,
+        "布匹": 47,
+        "木板": 40,
+    }
+    harness = build_contract_offline_context(
+        frames=[("hud", hud_frame)],
+        registry=reg,
+        template_store=tpl_store,
+        desired_config=cfg,
+    )
+    fp = resolve_factory_progress_state(harness.ctx)
+    fp.permanent.permanent_instant_items.update({"布匹", "木板"})
+
+    ring = [("材料厂", 3), ("建材厂", 3)]
+    ui: dict[str, Any] = {
+        "screen": "hud",
+        "ring_idx": 0,
+        "selected": "",
+        "stock": dict(init_stock),
+        "queues": {
+            "材料厂": [],
+            "建材厂": ["预制板"],  # 队首被非秒产堵塞 -> 必须跳过木板补库
+        },
+        "produced": [],
+    }
+    orig_cap = harness.bundle.window.capture_frame
+    orig_click = harness.bundle.raw_input.click
+
+    def _cap() -> CapturedFrame:
+        base = orig_cap()
+        img = fac_frame if ui["screen"] == "factory" else hud_frame
+        return type(base)(
+            frame_bgr=img,
+            timestamp_s=base.timestamp_s,
+            frame_id=f"cb_{ui['ring_idx']}_{len(ui['produced'])}",
+            geometry=base.geometry,
+            sidebar_expanded=False,
+        )
+
+    def _click(x: float, y: float, *, safe_radius_px=None, label: str = "") -> None:
+        orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
+        if "open_start_factory" in label:
+            ui["screen"] = "factory"
+            ui["ring_idx"] = 0
+            ui["selected"] = ""
+        elif "close_factory_panel" in label:
+            ui["screen"] = "hud"
+        elif "factory_prev_arrow" in label or "factory_next_arrow" in label:
+            ui["ring_idx"] = (ui["ring_idx"] + 1) % len(ring)
+            ui["selected"] = ""
+        elif "select_recipe:" in label:
+            ui["selected"] = label.split(":")[-1]
+        elif ":produce:" in label:
+            item = label.split(":")[-1]
+            node = harness.ctx.recipes[item]
+            for ing, qty in node.ingredients:
+                ui["stock"][ing] = max(0, ui["stock"].get(ing, 0) - qty)
+            ui["stock"][item] = ui["stock"].get(item, 0) + 1
+            ui["produced"].append(item)
+
+    def _ocr(_roi: Any, _fid: str | None, roi_name: str | None, _bbox: Any) -> list[OcrLine]:
+        if ui["screen"] != "factory":
+            return []
+        bldg, lv = ring[ui["ring_idx"] % len(ring)]
+        q_items = ui["queues"][bldg]
+        if roi_name == "factory_title":
+            return [OcrLine(f"{bldg} {lv}级", 0.99)]
+        if roi_name == "factory_detail":
+            if bldg == "材料厂":
+                return [OcrLine(f"布匹: {ui['stock']['布匹']}", 0.99)]
+            return [OcrLine(f"木板: {ui['stock']['木板']}", 0.99)]
+        if roi_name == "factory_recipe_detail":
+            sel = ui["selected"]
+            if sel:
+                return [OcrLine(sel, 0.99), OcrLine(f"库存: {ui['stock'].get(sel, 0)}/50", 0.99)]
+            return []
+        if roi_name == "factory_recipe_ingredients":
+            sel = ui["selected"]
+            if sel == "布匹":
+                return [OcrLine(f"碎布 {ui['stock']['碎布']}/20", 0.99)]
+            if sel == "木板":
+                return [OcrLine(f"木材 {ui['stock']['木材']}/20", 0.99)]
+            return []
+        if roi_name == "factory_queue":
+            return [OcrLine(f"{it} x1", 0.99) for it in q_items]
+        if roi_name == "factory_slot1_countdown":
+            return [OcrLine("00:15:00", 0.99)] if q_items else []
+        return []
+
+    harness.bundle.window.capture_frame = _cap  # type: ignore[method-assign]
+    harness.bundle.raw_input.click = _click  # type: ignore[method-assign]
+    harness.bundle.ocr._resolver = _ocr
+
+    runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    rep = asyncio.run(
+        runner.run_task_unit(
+            reg.get_task_unit("island.factory:collect"),
+            harness.ctx,
+            no_deps=True,
+            inject_stock=init_stock,
+        )
+    )
+    assert rep.ok is True
+    # 畅通厂材料厂在 BOOTSTRAP 阶段即把布匹补满 50（抢在所有 P1 订单前），阻塞厂建材厂跳过不卡死
+    assert ui["produced"] == ["布匹", "布匹", "布匹"]
+    assert ui["stock"]["布匹"] == 50
+    assert ui["stock"]["木板"] == 40
+    assert harness.ledger.stock["布匹"] == 50
+
+
+def test_factory_produce_tops_up_empty_building_known_instant_before_queuing_order_long_gap() -> None:
+    """订单排产（island.factory:produce）：向空队列材料厂排订单长耗时「长绳」前，
+    先就地把本厂未满水位的已知秒产「布匹」(48->50)补满，再把长绳排入第 1 槽。
+    """
+    from backend.engine.core import StandaloneTaskRunner
+    from backend.engine.factory_progress_bridge import resolve_factory_progress_state
+    from backend.engine.modules.island.factory import FACT_FACTORY_SNAPSHOT
+    from backend.engine.pipeline_types import FactoryBuildingSnapshot
+
+    from backend.engine.modules.island.cargo import IslandCargoModule
+
+    tpl_store = VisionTemplateStore()
+    hud_frame = synthesize_clean_hud_frame(tpl_store)
+    fac_frame = synthesize_non_hud_frame(tpl_store, with_red_back=True, bg_color_bgr=(72, 72, 72))
+    reg = ModuleRegistry([IslandFactoryModule(), IslandCargoModule()])
+    cfg = load_static_asset_bundle().clone_default_desired_config()
+    cfg["island"]["cargo"] = True
+    cfg["island"]["factory"]["enabled"] = True
+    cfg["island"]["factory"]["gain"] = True
+    cfg["island"]["factory"]["produce"] = True
+    cfg["island"]["factory"]["demandProduce"] = True
+    cfg["island"]["factory"]["keepStock"] = 50
+    cfg["island"]["factory"]["disabledFactories"] = ["种子厂", "军工厂"]
+
+    init_stock = {
+        "碎布": 500,
+        "海藻": 500,
+        "布匹": 48,
+        "长绳": 0,
+    }
+    harness = build_contract_offline_context(
+        frames=[("hud", hud_frame)],
+        registry=reg,
+        template_store=tpl_store,
+        desired_config=cfg,
+    )
+    fp = resolve_factory_progress_state(harness.ctx)
+    fp.permanent.permanent_instant_items.add("布匹")
+
+    # 注入材料厂空闲快照 + 订单刚性长耗时需求（长绳 x1）
+    harness.fact_store.set_fact(
+        FACT_FACTORY_SNAPSHOT,
+        {
+            "factories": {
+                "材料厂": FactoryBuildingSnapshot(
+                    official_name="材料厂",
+                    short_name="材料厂",
+                    level=3,
+                    claimed_finished=False,
+                    stock={"布匹": 48, "长绳": 0},
+                    in_progress={},
+                    queue_occupied=0,
+                    queue_capacity=6,
+                    free_slots=6,
+                ),
+            },
+            "visited_buildings": ("材料厂",),
+            "observed_instant_items": frozenset({"布匹"}),
+            "free_slots_by_building": {"材料厂": 6},
+            "unlocked_items_by_building": {"材料厂": frozenset({"布匹", "长绳"})},
+        },
+        scope=FactScope.WAVE,
+        producer_task_id="island.factory:collect",
+        observed_at_ms=1000,
+        day_key=harness.ctx.day_key,
+        epoch=harness.ctx.epoch,
+    )
+    harness.ledger.set_inventory_snapshot(
+        stock=init_stock,
+        in_progress={},
+        free_slots_by_building={"材料厂": 6},
+        effective_instant_items={"布匹"},
+    )
+    harness.ledger.set_task_demands(
+        "island.cargo:berth_1",
+        {"长绳": 1},
+        establishes_reservation=True,
+    )
+
+    ui: dict[str, Any] = {
+        "screen": "hud",
+        "selected": "",
+        "stock": dict(init_stock),
+        "queue": [],
+        "produce_order": [],
+    }
+    orig_cap = harness.bundle.window.capture_frame
+    orig_click = harness.bundle.raw_input.click
+
+    def _cap() -> CapturedFrame:
+        base = orig_cap()
+        img = fac_frame if ui["screen"] == "factory" else hud_frame
+        return type(base)(
+            frame_bgr=img,
+            timestamp_s=base.timestamp_s,
+            frame_id=f"fp_{len(ui['produce_order'])}_{ui['selected']}",
+            geometry=base.geometry,
+            sidebar_expanded=False,
+        )
+
+    def _click(x: float, y: float, *, safe_radius_px=None, label: str = "") -> None:
+        orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
+        if "open_start_factory" in label:
+            ui["screen"] = "factory"
+            ui["selected"] = ""
+        elif "close_factory_panel" in label:
+            ui["screen"] = "hud"
+        elif "select_recipe:" in label:
+            ui["selected"] = label.split(":")[-1]
+        elif ":produce:" in label:
+            item = label.split(":")[-1]
+            node = harness.ctx.recipes[item]
+            for ing, qty in node.ingredients:
+                ui["stock"][ing] = max(0, ui["stock"].get(ing, 0) - qty)
+            ui["produce_order"].append(item)
+            if item == "布匹":
+                ui["stock"][item] = ui["stock"].get(item, 0) + 1
+            else:
+                ui["queue"].append(item)
+
+    def _ocr(_roi: Any, _fid: str | None, roi_name: str | None, _bbox: Any) -> list[OcrLine]:
+        if ui["screen"] != "factory":
+            return []
+        if roi_name == "factory_title":
+            return [OcrLine("材料厂 3级", 0.99)]
+        if roi_name == "factory_detail":
+            return [
+                OcrLine(f"布匹: {ui['stock']['布匹']}", 0.99),
+                OcrLine(f"长绳: {ui['stock']['长绳']}", 0.99),
+            ]
+        if roi_name == "factory_recipe_detail":
+            sel = ui["selected"]
+            if sel:
+                return [OcrLine(sel, 0.99), OcrLine(f"库存: {ui['stock'].get(sel, 0)}/50", 0.99)]
+            return []
+        if roi_name == "factory_recipe_ingredients":
+            sel = ui["selected"]
+            if sel == "布匹":
+                return [OcrLine(f"碎布 {ui['stock']['碎布']}/20", 0.99)]
+            if sel == "长绳":
+                return [
+                    OcrLine(f"海藻 {ui['stock']['海藻']}/25", 0.99),
+                    OcrLine(f"碎布 {ui['stock']['碎布']}/25", 0.99),
+                ]
+            return []
+        if roi_name == "factory_queue":
+            return [OcrLine(f"{it} x1", 0.99) for it in ui["queue"]]
+        if roi_name == "factory_slot1_countdown":
+            return [OcrLine("00:18:00", 0.99)] if ui["queue"] else []
+        return []
+
+    harness.bundle.window.capture_frame = _cap  # type: ignore[method-assign]
+    harness.bundle.raw_input.click = _click  # type: ignore[method-assign]
+    harness.bundle.ocr._resolver = _ocr
+
+    runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    rep = asyncio.run(
+        runner.run_task_unit(
+            reg.get_task_unit("island.factory:produce"),
+            harness.ctx,
+            no_deps=True,
+        )
+    )
+    assert rep.ok is True
+    # 必须先补满已知秒产布匹(2 件 -> 50/50)，再排订单长耗时「长绳」
+    assert ui["produce_order"][:2] == ["布匹", "布匹"]
+    assert ui["produce_order"][2] == "长绳"
+    assert ui["stock"]["布匹"] == 50
