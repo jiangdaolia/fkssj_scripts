@@ -967,6 +967,7 @@ def test_paced_instant_craft_midcheck_stops_on_shortage_modal_after_six_clicks()
         if "stage4:produce:材料厂:布匹" in c.label
     ]
     assert len(produce_clicks) == 6
+
     assert state["stock"]["布匹"] == 6
 
 
@@ -1391,7 +1392,8 @@ def test_non_empty_slot1_3s_probe_marks_non_instant_and_skips_when_queue_decreme
     assert "墙纸" in fp_a.daily.daily_non_instant_items  # 同厂更长传播
     assert "木板" not in fp_a.permanent.permanent_instant_items
 
-    # --- 子场景 B：海水提取厂 [淡水, 淡水] 3s 后变成 [淡水]（队列减槽）-> skip，既不判秒产也不判非秒产 ---
+    # --- 子场景 B：海水提取厂 [淡水, 淡水] 2.5s 减为 [淡水]（原第 1 槽出队绝不判秒产）且第 2 槽 5s 仍不出队 ->
+    #     即便同时挂着「可领取」气泡也绝不误判秒产，且新顶上第 2 槽 5s 实测后确认为当日非秒产 ---
     frame_water_2 = _paint_panel_with_queue(
         fac_base,
         slot_patterns=[(0, pat_a), (1, pat_a)],
@@ -1422,7 +1424,7 @@ def test_non_empty_slot1_3s_probe_marks_non_instant_and_skips_when_queue_decreme
             if st_b["entered_at"] is None:
                 st_b["entered_at"] = harness_b.bundle.clock.monotonic()
             elapsed = harness_b.bundle.clock.monotonic() - st_b["entered_at"]
-            # 3s 探测后队列从 2 槽减为 1 槽（前个淡水完工，后个同名淡水顶上）
+            # 原第 1 槽 2.5s 出队变为 1 槽，新顶上第 2 槽持续 5s 仍不出队
             img = frame_water_1 if elapsed >= 2.5 else frame_water_2
         return type(base)(
             frame_bgr=img,
@@ -1467,7 +1469,7 @@ def test_non_empty_slot1_3s_probe_marks_non_instant_and_skips_when_queue_decreme
     assert rep_b.ok is True
     fp_b = harness_b.ctx.factory_progress_state
     assert "淡水" not in fp_b.permanent.permanent_instant_items
-    assert "淡水" not in fp_b.daily.daily_non_instant_items
+    assert "淡水" in fp_b.daily.daily_non_instant_items
 
 
 def test_empty_queue_boundary_probe_shortest_first_propagates_and_stops_on_first_non_instant() -> None:
@@ -2308,6 +2310,692 @@ def test_batch_instant_craft_stall_without_countdown_does_not_retry_three_batche
         if "stage4:produce:材料厂:布匹" in c.label
     ]
     assert len(produce_clicks) == 6
+
+
+# ===========================================================================
+# 严格 TDD：非空队列队首 5s 递归放行 + 阻塞厂执行期硬防呆 + 跨槽防误杀
+# ===========================================================================
+
+
+def _paint_queue_panel(
+    base_bgr: Any,
+    slot_patterns: list[tuple[int, Any]],
+    cell_patterns: list[tuple[int, int, Any]],
+) -> Any:
+    from backend.engine.modules.island.factory import (
+        FACTORY_QUEUE_SLOT_W,
+        FACTORY_QUEUE_SLOT_XS,
+        FACTORY_QUEUE_SLOT_Y1,
+        FACTORY_QUEUE_SLOT_Y2,
+        FACTORY_RECIPE_COL_X1S,
+        FACTORY_RECIPE_COL_X2S,
+        FACTORY_RECIPE_ROW_Y1S,
+        FACTORY_RECIPE_ROW_Y2S,
+    )
+
+    img = base_bgr.copy()
+    for sx in FACTORY_QUEUE_SLOT_XS:
+        img[
+            FACTORY_QUEUE_SLOT_Y1:FACTORY_QUEUE_SLOT_Y2,
+            sx : sx + FACTORY_QUEUE_SLOT_W,
+        ] = (232, 226, 224)
+    for r, c, pat in cell_patterns:
+        y1, y2 = FACTORY_RECIPE_ROW_Y1S[r], FACTORY_RECIPE_ROW_Y2S[r]
+        x1, x2 = FACTORY_RECIPE_COL_X1S[c], FACTORY_RECIPE_COL_X2S[c]
+        img[y1:y2, x1:x2] = (40, 220, 40)
+        ph, pw = pat.shape[:2]
+        cy, cx = (y1 + y2) // 2, (x1 + x2) // 2
+        img[cy - ph // 2 : cy - ph // 2 + ph, cx - pw // 2 : cx - pw // 2 + pw] = pat
+    for s_idx, pat in slot_patterns:
+        sx = FACTORY_QUEUE_SLOT_XS[s_idx]
+        ph, pw = pat.shape[:2]
+        cy = (FACTORY_QUEUE_SLOT_Y1 + FACTORY_QUEUE_SLOT_Y2) // 2
+        cx = sx + FACTORY_QUEUE_SLOT_W // 2
+        img[cy - ph // 2 : cy - ph // 2 + ph, cx - pw // 2 : cx - pw // 2 + pw] = pat
+    return img
+
+
+def test_non_empty_slot1_known_daily_non_instant_stops_with_zero_wait() -> None:
+    """原第 1 槽已在当日非秒产表 -> 0 等待立刻停等、标记阻塞（不消耗 5s 探测时间）。"""
+    import numpy as np
+
+    from backend.engine.factory_progress_bridge import resolve_factory_progress_state
+    from backend.engine.modules.island.factory import DEFAULT_SLOT1_NON_INSTANT_PROBE_S
+
+    assert DEFAULT_SLOT1_NON_INSTANT_PROBE_S == 5.0
+
+    rng = np.random.default_rng(3001)
+    pat_water = rng.integers(30, 230, size=(52, 52, 3), dtype=np.uint8)
+    pat_kelp = rng.integers(30, 230, size=(52, 52, 3), dtype=np.uint8)
+    pat_clay = rng.integers(30, 230, size=(52, 52, 3), dtype=np.uint8)
+
+    tpl_store = VisionTemplateStore()
+    hud_frame = synthesize_clean_hud_frame(tpl_store)
+    fac_base = _make_factory_panel_frame(tpl_store)
+    frame_clay = _paint_queue_panel(
+        fac_base,
+        slot_patterns=[(0, pat_clay), (1, pat_clay)],
+        cell_patterns=[(0, 0, pat_water), (0, 1, pat_kelp), (0, 2, pat_clay)],
+    )
+
+    reg = ModuleRegistry([IslandFactoryModule()])
+    cfg = _default_cfg()
+    cfg["island"]["factory"]["enabled"] = True
+    cfg["island"]["factory"]["gain"] = True
+    cfg["island"]["factory"]["produce"] = True
+    cfg["island"]["factory"]["keepStock"] = 50
+    cfg["island"]["factory"]["disabledFactories"] = ["种子厂", "军工厂"]
+
+    harness = build_contract_offline_context(
+        frames=[("hud", hud_frame)],
+        registry=reg,
+        template_store=tpl_store,
+        desired_config=cfg,
+    )
+    harness.ctx.instant_probe_enabled = True
+    fp = resolve_factory_progress_state(harness.ctx)
+    fp.daily.daily_non_instant_items.add("黏土")
+
+    st = {"screen": "hud"}
+    orig_cap = harness.bundle.window.capture_frame
+    orig_click = harness.bundle.raw_input.click
+
+    def _cap():
+        base = orig_cap()
+        return type(base)(
+            frame_bgr=frame_clay if st["screen"] == "factory" else hud_frame,
+            timestamp_s=base.timestamp_s,
+            frame_id="known_long_slot1",
+            geometry=base.geometry,
+            sidebar_expanded=False,
+        )
+
+    def _click(x: float, y: float, *, safe_radius_px=None, label: str = "") -> None:
+        orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
+        if "open_start_factory" in label:
+            st["screen"] = "factory"
+        elif "close_factory_panel" in label:
+            st["screen"] = "hud"
+
+    def _ocr(_roi: Any, _fid: str | None, roi_name: str | None, _bbox: Any) -> list[OcrLine]:
+        if st["screen"] != "factory":
+            return []
+        if roi_name == "factory_title":
+            return [OcrLine("海水提取厂 3级", 0.99)]
+        if roi_name in ("factory_detail", "factory_recipe_detail"):
+            return [OcrLine("库存: 50/50", 0.99)]
+        if roi_name == "factory_slot1_countdown":
+            return [OcrLine("00:25:00", 0.99)]
+        return []
+
+    harness.bundle.window.capture_frame = _cap  # type: ignore[method-assign]
+    harness.bundle.raw_input.click = _click  # type: ignore[method-assign]
+    harness.bundle.ocr._resolver = _ocr
+
+    cap_count = {"n": 0}
+    orig_cap_wrapped = harness.bundle.window.capture_frame
+
+    def _cap_counting():
+        cap_count["n"] += 1
+        return orig_cap_wrapped()
+
+    harness.bundle.window.capture_frame = _cap_counting  # type: ignore[method-assign]
+
+    t0 = harness.bundle.clock.monotonic()
+    runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    rep = asyncio.run(
+        runner.run_task_unit(
+            reg.get_task_unit("island.factory:idle_restock"),
+            harness.ctx,
+            no_deps=True,
+            inject_stock={"木材": 0, "塑料": 0, "海藻": 0, "玻璃": 0},
+        )
+    )
+    elapsed = harness.bundle.clock.monotonic() - t0
+    assert rep.ok is True
+    # 0 等待立刻停等：总耗时绝不含 5.0s 探测等待，且未发生 10 次 0.5s 轮询拍帧
+    assert elapsed < DEFAULT_SLOT1_NON_INSTANT_PROBE_S
+    assert cap_count["n"] < 12
+
+
+def test_non_empty_slot1_recursive_5s_drain_classifies_promoted_slots_only_and_stops_on_long() -> None:
+    """非空队列 5s 递归放行全链路：
+    原第 1 槽(食盐, 未知, 首眼>5s) 1.5s 出队 -> 不对原第 1 槽自判秒产；
+    新顶上第 2/3 槽(同品未知海藻泥)各 1.5s 出队(靠占槽数减少判定) -> 确认海藻泥永久秒产 + 向上传播淡水；
+    新顶上第 4 槽(未知黏土) 5s 未出队 -> 确认黏土当日非秒产 + 向下传播预制板/瓷砖并立刻停等标记阻塞。
+    """
+    import numpy as np
+
+    from backend.engine.factory_progress_bridge import resolve_factory_progress_state
+
+    rng = np.random.default_rng(3002)
+    pat_water = rng.integers(30, 230, size=(52, 52, 3), dtype=np.uint8)
+    pat_kelp = rng.integers(30, 230, size=(52, 52, 3), dtype=np.uint8)
+    pat_clay = rng.integers(30, 230, size=(52, 52, 3), dtype=np.uint8)
+    pat_salt = rng.integers(30, 230, size=(52, 52, 3), dtype=np.uint8)
+
+    tpl_store = VisionTemplateStore()
+    hud_frame = synthesize_clean_hud_frame(tpl_store)
+    fac_base = _make_factory_panel_frame(tpl_store)
+    cells = [
+        (0, 0, pat_water),
+        (0, 1, pat_kelp),
+        (0, 2, pat_clay),
+        (0, 3, pat_salt),
+    ]
+    # 队列 4 个阶段帧：
+    # [0, 1.5s): [食盐, 海藻泥, 海藻泥, 黏土] (4 槽)
+    # [1.5s, 3.0s): [海藻泥, 海藻泥, 黏土] (3 槽)
+    # [3.0s, 4.5s): [海藻泥, 黏土] (2 槽 — 同品海藻泥靠占槽数减少判定出队！)
+    # [4.5s, +inf): [黏土] (1 槽 — 超过 5s 仍不出队！)
+    f4 = _paint_queue_panel(
+        fac_base, [(0, pat_salt), (1, pat_kelp), (2, pat_kelp), (3, pat_clay)], cells
+    )
+    f3 = _paint_queue_panel(
+        fac_base, [(0, pat_kelp), (1, pat_kelp), (2, pat_clay)], cells
+    )
+    f2 = _paint_queue_panel(fac_base, [(0, pat_kelp), (1, pat_clay)], cells)
+    f1 = _paint_queue_panel(fac_base, [(0, pat_clay)], cells)
+
+    reg = ModuleRegistry([IslandFactoryModule()])
+    cfg = _default_cfg()
+    cfg["island"]["factory"]["enabled"] = True
+    cfg["island"]["factory"]["gain"] = True
+    cfg["island"]["factory"]["produce"] = True
+    cfg["island"]["factory"]["keepStock"] = 50
+    cfg["island"]["factory"]["disabledFactories"] = ["种子厂", "军工厂"]
+
+    harness = build_contract_offline_context(
+        frames=[("hud", hud_frame)],
+        registry=reg,
+        template_store=tpl_store,
+        desired_config=cfg,
+    )
+    harness.ctx.instant_probe_enabled = True
+    fp = resolve_factory_progress_state(harness.ctx)
+
+    st: dict[str, Any] = {"screen": "hud", "entered_at": None}
+    orig_cap = harness.bundle.window.capture_frame
+    orig_click = harness.bundle.raw_input.click
+
+    def _elapsed() -> float:
+        if st["entered_at"] is None:
+            return 0.0
+        return harness.bundle.clock.monotonic() - st["entered_at"]
+
+    def _cap():
+        base = orig_cap()
+        if st["screen"] != "factory":
+            img = hud_frame
+        else:
+            if st["entered_at"] is None:
+                st["entered_at"] = harness.bundle.clock.monotonic()
+            el = _elapsed()
+            if el < 1.5:
+                img = f4
+            elif el < 3.0:
+                img = f3
+            elif el < 4.5:
+                img = f2
+            else:
+                img = f1
+        return type(base)(
+            frame_bgr=img,
+            timestamp_s=base.timestamp_s,
+            frame_id=f"rec_{int(_elapsed() * 10)}",
+            geometry=base.geometry,
+            sidebar_expanded=False,
+        )
+
+    def _click(x: float, y: float, *, safe_radius_px=None, label: str = "") -> None:
+        orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
+        if "open_start_factory" in label:
+            st["screen"] = "factory"
+        elif "close_factory_panel" in label:
+            st["screen"] = "hud"
+
+    def _ocr(_roi: Any, _fid: str | None, roi_name: str | None, _bbox: Any) -> list[OcrLine]:
+        if st["screen"] != "factory":
+            return []
+        if roi_name == "factory_title":
+            return [OcrLine("海水提取厂 4级", 0.99)]
+        if roi_name in ("factory_detail", "factory_recipe_detail"):
+            return [OcrLine("库存: 50/50", 0.99)]
+        if roi_name == "factory_slot1_countdown":
+            el = _elapsed()
+            if el < 1.5:
+                # 第一眼 > 5s（模拟加速缩减动画），仍需观察最多 5s
+                return [OcrLine("00:01:30", 0.99)]
+            if el >= 4.5:
+                return [OcrLine("00:20:00", 0.99)]
+            return [OcrLine("00:00:02", 0.99)]
+        return []
+
+    harness.bundle.window.capture_frame = _cap  # type: ignore[method-assign]
+    harness.bundle.raw_input.click = _click  # type: ignore[method-assign]
+    harness.bundle.ocr._resolver = _ocr
+
+    runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    rep = asyncio.run(
+        runner.run_task_unit(
+            reg.get_task_unit("island.factory:idle_restock"),
+            harness.ctx,
+            no_deps=True,
+            inject_stock={"木材": 0, "塑料": 0, "海藻": 0, "玻璃": 0, "碎布": 0},
+        )
+    )
+    assert rep.ok is True
+    # 1) 原第 1 槽食盐虽 1.5s 出队，绝不对原第 1 槽自判秒产！
+    assert "食盐" not in fp.permanent.permanent_instant_items
+    # 2) 新顶上第 2/3 槽同品海藻泥 5s 内出队 -> 确认为永久秒产 + 同厂向短传播淡水！
+    assert "海藻泥" in fp.permanent.permanent_instant_items
+    assert "淡水" in fp.permanent.permanent_instant_items
+    # 3) 新顶上第 4 槽黏土 5s 后仍在队列 -> 确认当日非秒产 + 向下传播预制板/瓷砖！
+    assert "黏土" in fp.daily.daily_non_instant_items
+    assert "预制板" in fp.daily.daily_non_instant_items
+    assert "瓷砖" in fp.daily.daily_non_instant_items
+    # 4) 动态账本同步为最新的 1 槽 [黏土]
+    assert fp.dynamic.buildings["海水提取厂"].queue_slots == ("黏土",)
+
+
+def test_non_empty_slot1_recursive_drain_empties_queue_and_enters_empty_instant_fill() -> None:
+    """连续秒产全部出队后队列变空 -> 停止等待标记队首畅通，同步 6 空槽并无缝进入空队列就地补满秒产。"""
+    import numpy as np
+
+    from backend.engine.factory_progress_bridge import resolve_factory_progress_state
+
+    rng = np.random.default_rng(3003)
+    pat_water = rng.integers(30, 230, size=(52, 52, 3), dtype=np.uint8)
+    pat_kelp = rng.integers(30, 230, size=(52, 52, 3), dtype=np.uint8)
+    pat_clay = rng.integers(30, 230, size=(52, 52, 3), dtype=np.uint8)
+    pat_salt = rng.integers(30, 230, size=(52, 52, 3), dtype=np.uint8)
+
+    tpl_store = VisionTemplateStore()
+    hud_frame = synthesize_clean_hud_frame(tpl_store)
+    fac_base = _make_factory_panel_frame(tpl_store)
+    cells = [
+        (0, 0, pat_water),
+        (0, 1, pat_kelp),
+        (0, 2, pat_clay),
+        (0, 3, pat_salt),
+    ]
+    f2 = _paint_queue_panel(fac_base, [(0, pat_salt), (1, pat_kelp)], cells)
+    f1 = _paint_queue_panel(fac_base, [(0, pat_kelp)], cells)
+    f0 = _paint_queue_panel(fac_base, [], cells)
+
+    reg = ModuleRegistry([IslandFactoryModule()])
+    cfg = _default_cfg()
+    cfg["island"]["factory"]["enabled"] = True
+    cfg["island"]["factory"]["gain"] = True
+    cfg["island"]["factory"]["produce"] = True
+    cfg["island"]["factory"]["keepStock"] = 50
+    cfg["island"]["factory"]["disabledFactories"] = ["种子厂", "军工厂"]
+
+    harness = build_contract_offline_context(
+        frames=[("hud", hud_frame)],
+        registry=reg,
+        template_store=tpl_store,
+        desired_config=cfg,
+    )
+    harness.ctx.instant_probe_enabled = True
+    fp = resolve_factory_progress_state(harness.ctx)
+
+    ui: dict[str, Any] = {
+        "screen": "hud",
+        "entered_at": None,
+        "selected": "",
+        "stock": {
+            "木材": 500,
+            "塑料": 500,
+            "海藻": 0,
+            "玻璃": 0,
+            "碎布": 0,
+            "淡水": 47,
+            "海藻泥": 50,
+            "黏土": 50,
+            "食盐": 50,
+        },
+        "has_bubble": False,
+    }
+    orig_cap = harness.bundle.window.capture_frame
+    orig_click = harness.bundle.raw_input.click
+
+    def _elapsed() -> float:
+        if ui["entered_at"] is None:
+            return 0.0
+        return harness.bundle.clock.monotonic() - ui["entered_at"]
+
+    def _cap():
+        base = orig_cap()
+        if ui["screen"] != "factory":
+            img = hud_frame
+        else:
+            if ui["entered_at"] is None:
+                ui["entered_at"] = harness.bundle.clock.monotonic()
+            el = _elapsed()
+            if el < 1.0:
+                img = f2
+            elif el < 2.2:
+                img = f1
+            else:
+                img = f0
+        return type(base)(
+            frame_bgr=img,
+            timestamp_s=base.timestamp_s,
+            frame_id=f"emp_{int(_elapsed() * 10)}_{ui['stock']['淡水']}",
+            geometry=base.geometry,
+            sidebar_expanded=False,
+        )
+
+    def _click(x: float, y: float, *, safe_radius_px=None, label: str = "") -> None:
+        orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
+        if "open_start_factory" in label:
+            ui["screen"] = "factory"
+        elif "close_factory_panel" in label:
+            ui["screen"] = "hud"
+        elif "inspect_recipe:" in label or "select_recipe:" in label:
+            ui["selected"] = label.split(":")[-1]
+        elif ":produce:" in label:
+            item = label.split(":")[-1]
+            node = harness.ctx.recipes[item]
+            for ing, req in node.ingredients:
+                ui["stock"][ing] = max(0, ui["stock"].get(ing, 0) - req)
+            ui["stock"][item] = ui["stock"].get(item, 0) + 1
+            ui["has_bubble"] = True
+        elif "claim" in label:
+            ui["has_bubble"] = False
+
+    def _ocr(_roi: Any, _fid: str | None, roi_name: str | None, _bbox: Any) -> list[OcrLine]:
+        if ui["screen"] != "factory":
+            return []
+        if roi_name == "factory_title":
+            return [OcrLine("海水提取厂 4级", 0.99)]
+        if roi_name in ("factory_detail", "factory_recipe_detail"):
+            sel = ui["selected"] or "淡水"
+            return [OcrLine(sel, 0.99), OcrLine(f"库存: {ui['stock'].get(sel, 0)}/50", 0.99)]
+        if roi_name == "factory_recipe_ingredients":
+            if ui["selected"] == "淡水":
+                return [
+                    OcrLine(f"木材 {ui['stock']['木材']}/5", 0.99),
+                    OcrLine(f"塑料 {ui['stock']['塑料']}/5", 0.99),
+                ]
+            return []
+        if roi_name == "factory_claimable":
+            return [OcrLine("可领取", 0.99)] if ui["has_bubble"] else []
+        if roi_name == "factory_slot1_countdown":
+            if _elapsed() < 2.2:
+                return [OcrLine("00:00:03", 0.99)]
+            return []
+        return []
+
+    harness.bundle.window.capture_frame = _cap  # type: ignore[method-assign]
+    harness.bundle.raw_input.click = _click  # type: ignore[method-assign]
+    harness.bundle.ocr._resolver = _ocr
+
+    runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    rep = asyncio.run(
+        runner.run_task_unit(
+            reg.get_task_unit("island.factory:idle_restock"),
+            harness.ctx,
+            no_deps=True,
+            inject_stock=dict(ui["stock"]),
+        )
+    )
+    assert rep.ok is True
+    assert "食盐" not in fp.permanent.permanent_instant_items
+    assert "海藻泥" in fp.permanent.permanent_instant_items
+    assert "淡水" in fp.permanent.permanent_instant_items
+    # 队列变空后队首畅通，无缝进入空队列秒产就地补满淡水到 50/50！
+    assert ui["stock"]["淡水"] == 50
+    assert fp.dynamic.buildings["海水提取厂"].queue_slots == ()
+
+
+def test_slot1_blocked_building_never_enters_batch_instant_craft_caps_at_5_of_6_and_fills_instant_before_long() -> None:
+    """队首阻塞厂有秒产动作时：绝不进 _batch_instant_craft_in_place（0 claim、0 drain、不超 5/6），
+    且同厂秒产优先于长耗时入槽、不被 deferred_buildings 卡死、不冤杀永久秒产。
+    """
+    import numpy as np
+
+    from backend.engine.factory_progress_bridge import resolve_factory_progress_state
+
+    rng = np.random.default_rng(3004)
+    pat_water = rng.integers(30, 230, size=(52, 52, 3), dtype=np.uint8)
+    pat_kelp = rng.integers(30, 230, size=(52, 52, 3), dtype=np.uint8)
+    pat_clay = rng.integers(30, 230, size=(52, 52, 3), dtype=np.uint8)
+
+    tpl_store = VisionTemplateStore()
+    hud_frame = synthesize_clean_hud_frame(tpl_store)
+    fac_base = _make_factory_panel_frame(tpl_store)
+    cells = [(0, 0, pat_water), (0, 1, pat_kelp), (0, 2, pat_clay)]
+
+    def _frame_for_queue(q_items: list[str]) -> Any:
+        pat_map = {"淡水": pat_water, "海藻泥": pat_kelp, "黏土": pat_clay}
+        slots = [(idx, pat_map[it]) for idx, it in enumerate(q_items[:6]) if it in pat_map]
+        return _paint_queue_panel(fac_base, slots, cells)
+
+    reg = ModuleRegistry([IslandFactoryModule()])
+    cfg = _default_cfg()
+    cfg["island"]["factory"]["enabled"] = True
+    cfg["island"]["factory"]["gain"] = True
+    cfg["island"]["factory"]["produce"] = True
+    cfg["island"]["factory"]["keepStock"] = 50
+    cfg["island"]["factory"]["disabledFactories"] = ["种子厂", "军工厂"]
+
+    harness = build_contract_offline_context(
+        frames=[("hud", hud_frame)],
+        registry=reg,
+        template_store=tpl_store,
+        desired_config=cfg,
+    )
+    harness.ctx.instant_probe_enabled = True
+    harness.ctx.instant_batch_craft_enabled = True
+    fp = resolve_factory_progress_state(harness.ctx)
+    fp.permanent.permanent_instant_items.add("淡水")
+    fp.daily.daily_non_instant_items.add("黏土")
+
+    ui: dict[str, Any] = {
+        "screen": "hud",
+        "selected": "",
+        "queue": ["黏土"],  # 1/6：第 1 槽被已知非秒产黏土堵住！
+        "stock": {
+            "木材": 2000,
+            "塑料": 2000,
+            "海藻": 2000,
+            "玻璃": 2000,
+            "淡水": 48,  # 永久秒产缺 2 件 -> 应优先排 2 槽
+            "海藻泥": 50,
+            "黏土": 10,  # 长耗时缺 40 件 -> 排剩余 2 槽，停在 5/6
+        },
+        "produced_order": [],
+    }
+    orig_cap = harness.bundle.window.capture_frame
+    orig_click = harness.bundle.raw_input.click
+
+    def _cap():
+        base = orig_cap()
+        img = _frame_for_queue(ui["queue"]) if ui["screen"] == "factory" else hud_frame
+        return type(base)(
+            frame_bgr=img,
+            timestamp_s=base.timestamp_s,
+            frame_id=f"blk_{len(ui['queue'])}_{ui['selected']}",
+            geometry=base.geometry,
+            sidebar_expanded=False,
+        )
+
+    def _click(x: float, y: float, *, safe_radius_px=None, label: str = "") -> None:
+        orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
+        if "open_start_factory" in label:
+            ui["screen"] = "factory"
+        elif "close_factory_panel" in label:
+            ui["screen"] = "hud"
+        elif "inspect_recipe:" in label or "select_recipe:" in label:
+            ui["selected"] = label.split(":")[-1]
+        elif ":produce:" in label:
+            item = label.split(":")[-1]
+            node = harness.ctx.recipes[item]
+            for ing, req in node.ingredients:
+                ui["stock"][ing] = max(0, ui["stock"].get(ing, 0) - req)
+            if len(ui["queue"]) < 6:
+                ui["queue"].append(item)
+                ui["produced_order"].append(item)
+
+    def _ocr(_roi: Any, _fid: str | None, roi_name: str | None, _bbox: Any) -> list[OcrLine]:
+        if ui["screen"] != "factory":
+            return []
+        if roi_name == "factory_title":
+            return [OcrLine("海水提取厂 3级", 0.99)]
+        if roi_name in ("factory_detail", "factory_recipe_detail"):
+            sel = ui["selected"] or "淡水"
+            return [OcrLine(sel, 0.99), OcrLine(f"库存: {ui['stock'].get(sel, 0)}/50", 0.99)]
+        if roi_name == "factory_recipe_ingredients":
+            sel = ui["selected"]
+            if sel == "淡水":
+                return [
+                    OcrLine(f"木材 {ui['stock']['木材']}/5", 0.99),
+                    OcrLine(f"塑料 {ui['stock']['塑料']}/5", 0.99),
+                ]
+            if sel == "黏土":
+                return [
+                    OcrLine(f"海藻 {ui['stock']['海藻']}/60", 0.99),
+                    OcrLine(f"玻璃 {ui['stock']['玻璃']}/60", 0.99),
+                ]
+            return []
+        if roi_name == "factory_queue":
+            counts: dict[str, int] = {}
+            for it in ui["queue"]:
+                counts[it] = counts.get(it, 0) + 1
+            return [OcrLine(f"{it} x{cnt}", 0.99) for it, cnt in counts.items()]
+        if roi_name == "factory_slot1_countdown":
+            return [OcrLine("00:25:00", 0.99)]
+        return []
+
+    harness.bundle.window.capture_frame = _cap  # type: ignore[method-assign]
+    harness.bundle.raw_input.click = _click  # type: ignore[method-assign]
+    harness.bundle.ocr._resolver = _ocr
+
+    t0 = harness.bundle.clock.monotonic()
+    runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    rep = asyncio.run(
+        runner.run_task_unit(
+            reg.get_task_unit("island.factory:idle_restock"),
+            harness.ctx,
+            no_deps=True,
+            inject_stock=dict(ui["stock"]),
+        )
+    )
+    elapsed = harness.bundle.clock.monotonic() - t0
+    assert rep.ok is True
+
+    labels = [c.label for c in harness.bundle.raw_input.clicks]
+    batch_claims = [lb for lb in labels if "batch_instant_claim" in lb]
+    water_selects = [lb for lb in labels if "select_recipe:海水提取厂:淡水" in lb]
+
+    # 1) 绝不进 _batch_instant_craft_in_place：0 次 batch_instant_claim，0 次 range(7) 14s 队尾等待
+    assert len(batch_claims) == 0
+    assert elapsed < 12.0
+    # 2) 同厂秒产淡水先入 2 槽，再排长耗时黏土 2 槽，严格停在 5/6（绝不占第 6 格）
+    assert ui["produced_order"] == ["淡水", "淡水", "黏土", "黏土"]
+    assert len(ui["queue"]) == 5
+    # 3) already_selected=True 生效：淡水连点 2 下仅选格 1 次
+    assert len(water_selects) == 1
+    # 4) 永久秒产淡水绝不被误降级
+    assert "淡水" in fp.permanent.permanent_instant_items
+    assert "淡水" not in fp.daily.daily_non_instant_items
+
+
+def test_batch_instant_craft_never_demotes_permanent_instant_when_pre_queue_has_other_long_item() -> None:
+    """防跨槽误杀：即使快照谎称空队列让永久秒产进入批量秒产入口，只要实时画面动工前队列非空且第 1 槽为他人长耗时，
+    绝不触发 6 下自愈降级把当前永久秒产踢出永久秒产表。
+    """
+    from backend.engine.factory_progress_bridge import resolve_factory_progress_state
+
+    ring = [("材料厂", 2)]
+    init_stock = {"碎布": 2000, "海藻": 2000, "布匹": 0, "长绳": 50}
+    harness, reg, state = _build_idle_restock_instant_harness(
+        ring=ring,
+        initial_stock=init_stock,
+        instant_items={"布匹"},
+        keep_stock=20,
+        batch_enabled=True,
+    )
+    fp = resolve_factory_progress_state(harness.ctx)
+    fp.permanent.permanent_instant_items.add("布匹")
+
+    # 模拟真实游戏里第 1 槽已被别人的长耗时「长绳」占据：点布匹不会立刻涨库存，倒计时是长绳的 14:30
+    orig_raw_click = harness.bundle.raw_input.click
+
+    def _click_blocked_by_rope(x: float, y: float, *, safe_radius_px=None, label: str = "") -> None:
+        stock_before = state["stock"].get("布匹", 0)
+        orig_raw_click(x, y, safe_radius_px=safe_radius_px, label=label)
+        if ":produce:" in label and label.endswith(":布匹"):
+            state["stock"]["布匹"] = stock_before
+            q = state["queue_by_bldg"]["材料厂"]
+            q["布匹"] = q.get("布匹", 0) + 1
+
+    harness.bundle.raw_input.click = _click_blocked_by_rope  # type: ignore[method-assign]
+    state["queue_by_bldg"]["材料厂"] = {"长绳": 1}
+
+    orig_ocr = harness.bundle.ocr._resolver
+
+    def _ocr_with_rope_slot1(
+        roi: Any, fid: str | None, roi_name: str | None, bbox: Any
+    ) -> list[OcrLine]:
+        if state["screen"] == "factory":
+            if roi_name == "factory_queue":
+                qmap = state["queue_by_bldg"]["材料厂"]
+                # 保持长绳在第 1 槽
+                lines = []
+                if qmap.get("长绳", 0) > 0:
+                    lines.append(OcrLine(f"长绳 x{qmap['长绳']}", 0.99))
+                for k, v in qmap.items():
+                    if k != "长绳" and v > 0:
+                        lines.append(OcrLine(f"{k} x{v}", 0.99))
+                return lines
+            if roi_name == "factory_slot1_countdown":
+                return [OcrLine("00:14:30", 0.99)]
+            if roi_name == "factory_claimable":
+                return []
+        return orig_ocr(roi, fid, roi_name, bbox)
+
+    harness.bundle.ocr._resolver = _ocr_with_rope_slot1
+
+    # 故意构造陈旧快照声称队列为空，强行探测 _batch_instant_craft_in_place 内部防跨槽守卫！
+    stale_snap = {
+        "factories": {
+            "材料厂": FactoryBuildingSnapshot(
+                official_name="材料厂",
+                short_name="材料厂",
+                level=2,
+                stock={"布匹": 0, "长绳": 50},
+                in_progress={},
+                queue_occupied=0,
+                queue_capacity=6,
+                free_slots=6,
+            ),
+        },
+        "visited_buildings": ("材料厂",),
+        "observed_instant_items": frozenset({"布匹"}),
+        "free_slots_by_building": {"材料厂": 6},
+    }
+    runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    rep = asyncio.run(
+        runner.run_task_unit(
+            reg.get_task_unit("island.factory:idle_restock"),
+            harness.ctx,
+            no_deps=True,
+            inject_stock=init_stock,
+            inject_facts={FACT_FACTORY_SNAPSHOT: stale_snap},
+        )
+    )
+    assert rep.ok is True
+
+    # 核心防跨槽红线：布匹绝不被长绳的长倒计时冤杀踢出永久秒产表！
+    assert "布匹" in fp.permanent.permanent_instant_items
+    assert "布匹" not in fp.daily.daily_non_instant_items
+    labels = [c.label for c in harness.bundle.raw_input.clicks]
+    assert not any("batch_instant_claim:材料厂:布匹" in lb for lb in labels)
+
+
 
 
 

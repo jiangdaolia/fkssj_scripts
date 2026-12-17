@@ -509,7 +509,12 @@ def should_skip_factory_visit(
                 has_instant_gap = True
             else:
                 has_long_gap = True
-        if (p.predicted_free_slots > 0 and has_instant_gap) or (
+        slot1_blocked = bool(p.predicted_remaining_slots) and not p.slot1_is_instant
+        if slot1_blocked:
+            if usable_long_free > 0 and (has_instant_gap or has_long_gap):
+                # 队首被非秒产占据时，秒产同样受 5/6 留 1 空槽约束；已达 5/6 且无到期槽时 0 点击跳过。
+                needed.append(building)
+        elif (p.predicted_free_slots > 0 and has_instant_gap) or (
             usable_long_free > 0 and has_long_gap
         ):
             # Ingredient sufficiency is unknown at this abstraction; conservatively visit.

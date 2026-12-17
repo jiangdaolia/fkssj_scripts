@@ -628,6 +628,7 @@ def plan_idle_restock_round(
     pending_ingredient_reservations: Mapping[str, int] | None = None,
     blocked_items: Collection[str] | None = None,
     building_visit_order: Sequence[str] | None = None,
+    slot1_blocked_buildings: Collection[str] | None = None,
 ) -> IdleRestockRoundPlan:
     """规划单圈全厂闲时拓扑补库动作（纯只读礼让，零外部资源请求）。"""
     phys_inv = _normalize_item_int_map(inventory)
@@ -637,6 +638,7 @@ def plan_idle_restock_round(
     instant_set = _normalize_item_set(instant_items)
     blocked_set = _normalize_item_set(blocked_items)
     pending_gap_bldg_set = _normalize_building_set(pending_gap_buildings)
+    blocked_slot1_bldg_set = _normalize_building_set(slot1_blocked_buildings)
 
     eligible_targets = resolve_idle_restock_targets(
         projection,
@@ -698,9 +700,12 @@ def plan_idle_restock_round(
 
     # 秒产瓶颈料活跃下游保护：若 X 仍存在可立即消耗它的下游消费者，则暂缓在 X 所在建筑排非秒产，
     # 保持该厂可随时回补 X；待下游全部满槽生产中/满目标后自动放行该厂排本厂其他长耗时缺口。
+    # 若该建筑处于队首阻塞状态，本轮本就无法秒产回补，不纳入暂缓保护，允许剩余到 5/6 的槽正常排长耗时。
     deferred_buildings: dict[str, str] = {}
     for item_name, demand in demands.items():
         if item_name not in instant_set or demand.downstream_need <= 0:
+            continue
+        if demand.building in blocked_slot1_bldg_set:
             continue
         consumers = find_active_instant_downstream_consumers(
             item_name,
@@ -712,6 +717,19 @@ def plan_idle_restock_round(
         )
         if consumers:
             deferred_buildings[demand.building] = item_name
+
+    # 队首阻塞建筑内，若同时存在秒产与长耗时，保证该厂未满秒产无论深度均优先排在同厂长耗时前面。
+    blocked_bldg_max_instant_depth: dict[str, int] = {}
+    if blocked_slot1_bldg_set:
+        for item_name, d in demands.items():
+            if (
+                d.total_need > 0
+                and d.building in blocked_slot1_bldg_set
+                and item_name in instant_set
+            ):
+                prev_d = blocked_bldg_max_instant_depth.get(d.building, -1)
+                if d.depth > prev_d:
+                    blocked_bldg_max_instant_depth[d.building] = d.depth
 
     def _action_sort_key(
         item_name: str,
@@ -728,8 +746,14 @@ def plan_idle_restock_round(
         slot_rank = node.slot if node.slot is not None else 999_999
         # 同深度内秒产优先于长耗时项，避免长耗时项先占满空槽饿死当页秒产（ADR-0016 当页秒产 10s 循环）
         instant_rank = 0 if item_name in instant_set else 1
+        eff_depth = d.depth
+        if (
+            d.building in blocked_bldg_max_instant_depth
+            and item_name not in instant_set
+        ):
+            eff_depth = max(eff_depth, blocked_bldg_max_instant_depth[d.building])
         return (
-            d.depth,
+            eff_depth,
             instant_rank,
             fw_rank,
             bottleneck_rank,
@@ -750,7 +774,9 @@ def plan_idle_restock_round(
 
         node = recipes[item_name]
         building = demand.building
-        is_instant = item_name in instant_set
+        is_instant = (item_name in instant_set) and (
+            building not in blocked_slot1_bldg_set
+        )
 
         # 秒产瓶颈料活跃下游保护：非秒产长耗时项在同厂存在活跃待消耗秒产下游时暂缓，
         # 避免长耗时项占满该厂 6 槽导致秒产回补被饿死。
@@ -900,6 +926,7 @@ def simulate_idle_restock_plan(
     pending_ingredient_reservations: Mapping[str, int] | None = None,
     blocked_items: Collection[str] | None = None,
     building_visit_order: Sequence[str] | None = None,
+    slot1_blocked_buildings: Collection[str] | None = None,
     max_rounds: int = DEFAULT_IDLE_RESTOCK_MAX_ROUNDS,
 ) -> IdleRestockSimulationResult:
     """多轮有界内存推演：验证 stockCap=50 反复补产消耗、整圈零增量即停与 max_rounds 封顶收敛。"""
@@ -953,6 +980,7 @@ def simulate_idle_restock_plan(
             pending_ingredient_reservations=pending_ingredient_reservations,
             blocked_items=blocked_set,
             building_visit_order=building_visit_order,
+            slot1_blocked_buildings=slot1_blocked_buildings,
         )
         last_skipped = dict(round_plan.skipped_reasons)
         if not round_plan.has_progress:

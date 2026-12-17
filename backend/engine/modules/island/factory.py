@@ -157,6 +157,8 @@ FACTORY_QUEUE_SLOT_W = 108
 FACTORY_PRODUCE_DURATION_ROI: tuple[int, int, int, int] = (560, 1455, 860, 1530)
 DEFAULT_INSTANT_STAY_INTERVAL_S = 10.0
 DEFAULT_INSTANT_ANIMATION_PROBE_S: float = 3.0
+DEFAULT_SLOT1_NON_INSTANT_PROBE_S: float = 5.0
+DEFAULT_SLOT1_PROBE_POLL_S: float = 0.5
 DEFAULT_INSTANT_PACED_INTERVAL_S: tuple[float, float] = (0.3, 0.5)
 DEFAULT_INSTANT_PACED_CHECK_EVERY: int = 6
 DEFAULT_INSTANT_PACED_QUEUE_BREATHER_SLOTS: int = 5
@@ -1105,6 +1107,391 @@ def _classify_slot1_probe_result(
     ):
         return "non_instant"
     return "skip"
+
+
+@dataclass(frozen=True)
+class _Slot1DrainResult:
+    """非空队列队首 5s 递归放行与判类结果。"""
+
+    slot1_blocked: bool
+    preempted: bool
+    queue_changed: bool
+    slot1_item: str
+    queue_occupied: int
+    slot_items: list[str | None] | None
+    bldg_in_progress: dict[str, int]
+    slot1_remaining_s: float | None
+    latest_frame: CapturedFrame
+
+
+def _probe_and_drain_non_empty_slot1_fac(
+    ctx: TaskExecutionContext | CycleContext,
+    state: Any,
+    *,
+    frame: CapturedFrame,
+    templates: Sequence[tuple[str, np.ndarray, np.ndarray]],
+    initial_slot1_item: str,
+    initial_queue_occupied: int,
+    initial_slot_items: list[str | None] | None,
+    initial_bldg_in_progress: Mapping[str, int],
+    initial_slot1_remaining_s: float | None,
+    effective_instant_items: set[str],
+    prior_observed: Collection[str],
+    newly_observed_instant: set[str],
+    probe_timeout_s: float = DEFAULT_SLOT1_NON_INSTANT_PROBE_S,
+    poll_interval_s: float = DEFAULT_SLOT1_PROBE_POLL_S,
+) -> _Slot1DrainResult:
+    """非空队列队首统一 5s 递归放行与判类（严禁依赖「可领取」气泡、保持 50ms 可抢占与人工退让硬中断）。
+
+    - Phase 1（原第 1 槽）：
+      * 已在当日非秒产表 -> 0 等待立刻停等、标记阻塞；
+      * 否则（未知或已知永久秒产）无论第一眼倒计时 >5s 还是 <=5s，统一观察最多 5.0s：
+        - 5.0s 内出队（占槽数减少 / 队列变空 / 队首换品）-> 绝不对原第 1 槽自判秒产，进入 Phase 2；
+        - 5.0s 后未出队 -> 未知项确认为当日非秒产并向下/向长双传播，立刻停等并标记阻塞。
+    - Phase 2（新顶上槽循环，从零计时，最多 DEFAULT_FACTORY_QUEUE_CAPACITY 轮）：
+      * 队列变空 -> 停止等待，标记队首畅通；
+      * 已在当日非秒产表 -> 0 等待立刻停等、标记阻塞；
+      * 未知 -> 观察最多 5.0s：出队确认永久秒产（+ 向上传播）并继续下一轮；未出队确认当日非秒产（+ 向下传播）并停等阻塞；
+      * 已知永久秒产 -> 最多 5.0s 等其出队并继续；超时保护安全停等标记阻塞。
+    """
+    cur_slot1 = initial_slot1_item
+    cur_occ = min(DEFAULT_FACTORY_QUEUE_CAPACITY, max(0, int(initial_queue_occupied)))
+    cur_slots = list(initial_slot_items) if initial_slot_items is not None else None
+    cur_in_prog = dict(initial_bldg_in_progress)
+    cur_cd1 = initial_slot1_remaining_s
+    cur_frame = frame
+    queue_changed = False
+
+    if cur_occ <= 0:
+        return _Slot1DrainResult(
+            slot1_blocked=False,
+            preempted=False,
+            queue_changed=False,
+            slot1_item="",
+            queue_occupied=0,
+            slot_items=cur_slots,
+            bldg_in_progress=cur_in_prog,
+            slot1_remaining_s=cur_cd1,
+            latest_frame=cur_frame,
+        )
+
+    def _observe(
+        obs_frame: CapturedFrame,
+    ) -> tuple[str | None, int, list[str | None] | None, dict[str, int], float | None]:
+        obs_slot1: str | None = None
+        obs_slots: list[str | None] | None = None
+        obs_map: dict[str, int] = {}
+        matched_cnt = 0
+        if templates:
+            obs_slots = identify_queue_slots_self_referenced(
+                obs_frame.frame_bgr, templates
+            )
+            obs_slot1 = obs_slots[0] if obs_slots else None
+            for s_it in obs_slots:
+                if s_it is not None:
+                    obs_map[s_it] = obs_map.get(s_it, 0) + 1
+                    matched_cnt += 1
+        else:
+            obs_map = parse_named_counts(
+                ocr_roi(
+                    ctx,
+                    obs_frame,
+                    FACTORY_QUEUE_ROI,
+                    roi_name="factory_queue",  # type: ignore[arg-type]
+                )
+            )
+            obs_slot1 = next(iter(obs_map.keys()), None)
+            matched_cnt = sum(obs_map.values())
+        occ = min(
+            DEFAULT_FACTORY_QUEUE_CAPACITY,
+            max(matched_cnt, _observed_queue_occupied_fac(ctx, obs_frame)),
+        )
+        cd_text = " ".join(
+            line.text.strip()
+            for line in ocr_roi(
+                ctx,
+                obs_frame,
+                FACTORY_SLOT1_COUNTDOWN_ROI,
+                roi_name="factory_slot1_countdown",  # type: ignore[arg-type]
+            )
+        )
+        cd_raw = parse_duration_seconds(cd_text) if cd_text.strip() else 0
+        cd1 = float(cd_raw) if cd_raw > 0 else None
+        return obs_slot1, occ, obs_slots, obs_map, cd1
+
+    def _wait_for_dequeue(
+        expected_slot1: str,
+        expected_occ: int,
+        base_frame: CapturedFrame,
+        base_slots: list[str | None] | None,
+        base_map: dict[str, int],
+        base_cd1: float | None,
+    ) -> tuple[
+        Literal["dequeued", "stayed", "preempted"],
+        tuple[str | None, int, list[str | None] | None, dict[str, int], float | None],
+        CapturedFrame,
+    ]:
+        elapsed = 0.0
+        timeout = max(0.0, float(probe_timeout_s))
+        step_poll = max(0.1, float(poll_interval_s))
+        last_obs: tuple[
+            str | None, int, list[str | None] | None, dict[str, int], float | None
+        ] = (
+            expected_slot1 or None,
+            expected_occ,
+            base_slots,
+            base_map,
+            base_cd1,
+        )
+        latest_f = base_frame
+        while elapsed < timeout - 1e-6:
+            step_s = min(step_poll, timeout - elapsed)
+            if sleep_preemptible(ctx, step_s):
+                return "preempted", last_obs, latest_f
+            elapsed += step_s
+            poll_frame = capture_frame(ctx)  # type: ignore[arg-type]
+            _dismiss_shortage_modal_fac(ctx, poll_frame)
+            latest_f = poll_frame
+            obs = _observe(poll_frame)
+            last_obs = obs
+            after_slot1, after_occ, _after_slots, _after_map, _after_cd1 = obs
+            dequeued = (
+                after_occ == 0
+                or after_occ < expected_occ
+                or (
+                    after_slot1 is not None
+                    and bool(expected_slot1)
+                    and after_slot1 != expected_slot1
+                )
+            )
+            if dequeued:
+                return "dequeued", obs, poll_frame
+        return "stayed", last_obs, latest_f
+
+    # Phase 1：原第 1 槽检查
+    if cur_slot1 and cur_slot1 in state.daily.daily_non_instant_items:
+        return _Slot1DrainResult(
+            slot1_blocked=True,
+            preempted=False,
+            queue_changed=False,
+            slot1_item=cur_slot1,
+            queue_occupied=cur_occ,
+            slot_items=cur_slots,
+            bldg_in_progress=cur_in_prog,
+            slot1_remaining_s=cur_cd1,
+            latest_frame=cur_frame,
+        )
+
+    orig_status, orig_obs, orig_frame = _wait_for_dequeue(
+        cur_slot1, cur_occ, cur_frame, cur_slots, cur_in_prog, cur_cd1
+    )
+    after_slot1, after_occ, after_slots, after_map, after_cd1 = orig_obs
+    cur_frame = orig_frame
+    if orig_status == "preempted":
+        return _Slot1DrainResult(
+            slot1_blocked=True,
+            preempted=True,
+            queue_changed=queue_changed,
+            slot1_item=cur_slot1,
+            queue_occupied=cur_occ,
+            slot_items=cur_slots,
+            bldg_in_progress=cur_in_prog,
+            slot1_remaining_s=cur_cd1,
+            latest_frame=cur_frame,
+        )
+    if orig_status == "stayed":
+        is_orig_known_instant = bool(cur_slot1) and (
+            cur_slot1 in state.permanent.permanent_instant_items
+            or cur_slot1 in effective_instant_items
+        )
+        if cur_slot1 and not is_orig_known_instant:
+            classification = _classify_slot1_probe_result(
+                before_slot1_item=cur_slot1,
+                before_queue_count=cur_occ,
+                after_slot1_item=after_slot1,
+                after_queue_count=after_occ,
+                after_cd1=after_cd1,
+            )
+            if classification == "non_instant":
+                _confirm_long_non_instant_fac(
+                    ctx,
+                    state,
+                    cur_slot1,
+                    after_cd1
+                    if after_cd1 is not None
+                    and after_cd1 > DEFAULT_INSTANT_CRAFT_THRESHOLD_SECONDS
+                    else None,
+                )
+        final_slot1 = after_slot1 if after_slot1 is not None else cur_slot1
+        return _Slot1DrainResult(
+            slot1_blocked=True,
+            preempted=False,
+            queue_changed=(
+                after_occ != cur_occ or (final_slot1 != initial_slot1_item)
+            ),
+            slot1_item=final_slot1,
+            queue_occupied=after_occ,
+            slot_items=after_slots,
+            bldg_in_progress=after_map,
+            slot1_remaining_s=after_cd1,
+            latest_frame=cur_frame,
+        )
+
+    # 原第 1 槽已出队（绝不对原第 1 槽自判秒产）-> 更新队列状态并进入 Phase 2（新顶上槽循环）
+    queue_changed = True
+    cur_slot1 = after_slot1 or ""
+    cur_occ = after_occ
+    cur_slots = after_slots
+    cur_in_prog = after_map
+    cur_cd1 = after_cd1
+
+    # Phase 2：新顶上槽循环（从零开始计时，安全上限 DEFAULT_FACTORY_QUEUE_CAPACITY 轮）
+    for _ in range(DEFAULT_FACTORY_QUEUE_CAPACITY):
+        if cur_occ <= 0:
+            return _Slot1DrainResult(
+                slot1_blocked=False,
+                preempted=False,
+                queue_changed=True,
+                slot1_item="",
+                queue_occupied=0,
+                slot_items=cur_slots,
+                bldg_in_progress={},
+                slot1_remaining_s=None,
+                latest_frame=cur_frame,
+            )
+
+        if cur_slot1 and cur_slot1 in state.daily.daily_non_instant_items:
+            return _Slot1DrainResult(
+                slot1_blocked=True,
+                preempted=False,
+                queue_changed=True,
+                slot1_item=cur_slot1,
+                queue_occupied=cur_occ,
+                slot_items=cur_slots,
+                bldg_in_progress=cur_in_prog,
+                slot1_remaining_s=cur_cd1,
+                latest_frame=cur_frame,
+            )
+
+        is_known_instant = bool(cur_slot1) and (
+            cur_slot1 in state.permanent.permanent_instant_items
+            or cur_slot1 in effective_instant_items
+        )
+        is_unknown = (
+            bool(cur_slot1)
+            and not is_known_instant
+            and needs_instant_probe(state, cur_slot1)
+        )
+
+        next_status, next_obs, next_frame = _wait_for_dequeue(
+            cur_slot1, cur_occ, cur_frame, cur_slots, cur_in_prog, cur_cd1
+        )
+        after_slot1, after_occ, after_slots, after_map, after_cd1 = next_obs
+        cur_frame = next_frame
+        if next_status == "preempted":
+            return _Slot1DrainResult(
+                slot1_blocked=True,
+                preempted=True,
+                queue_changed=True,
+                slot1_item=cur_slot1,
+                queue_occupied=cur_occ,
+                slot_items=cur_slots,
+                bldg_in_progress=cur_in_prog,
+                slot1_remaining_s=cur_cd1,
+                latest_frame=cur_frame,
+            )
+        if next_status == "dequeued":
+            if is_unknown:
+                # 新顶上未知槽在 5.0s 内出队 -> 货真价实确认为永久秒产（+ 向上/同厂向短对称传播）
+                promoted = _confirm_instant_permanent_fac(ctx, state, cur_slot1)
+                effective_instant_items.add(cur_slot1)
+                effective_instant_items.update(state.permanent.permanent_instant_items)
+                if promoted:
+                    effective_instant_items.update(promoted)
+                if cur_slot1 not in prior_observed:
+                    newly_observed_instant.add(cur_slot1)
+            cur_slot1 = after_slot1 or ""
+            cur_occ = after_occ
+            cur_slots = after_slots
+            cur_in_prog = after_map
+            cur_cd1 = after_cd1
+            continue
+
+        # 新顶上槽 5.0s 后仍未出队且未减槽 -> 未知项确认为当日非秒产（+ 向下/同厂向长对称传播），立刻停等阻塞
+        if is_unknown:
+            classification = _classify_slot1_probe_result(
+                before_slot1_item=cur_slot1,
+                before_queue_count=cur_occ,
+                after_slot1_item=after_slot1,
+                after_queue_count=after_occ,
+                after_cd1=after_cd1,
+            )
+            if classification == "non_instant":
+                _confirm_long_non_instant_fac(
+                    ctx,
+                    state,
+                    cur_slot1,
+                    after_cd1
+                    if after_cd1 is not None
+                    and after_cd1 > DEFAULT_INSTANT_CRAFT_THRESHOLD_SECONDS
+                    else None,
+                )
+        final_slot1 = after_slot1 if after_slot1 is not None else cur_slot1
+        return _Slot1DrainResult(
+            slot1_blocked=True,
+            preempted=False,
+            queue_changed=True,
+            slot1_item=final_slot1,
+            queue_occupied=after_occ,
+            slot_items=after_slots,
+            bldg_in_progress=after_map,
+            slot1_remaining_s=after_cd1,
+            latest_frame=cur_frame,
+        )
+
+    return _Slot1DrainResult(
+        slot1_blocked=(cur_occ > 0),
+        preempted=False,
+        queue_changed=True,
+        slot1_item=cur_slot1,
+        queue_occupied=cur_occ,
+        slot_items=cur_slots,
+        bldg_in_progress=cur_in_prog,
+        slot1_remaining_s=cur_cd1,
+        latest_frame=cur_frame,
+    )
+
+
+def _derive_slot1_blocked_buildings_fac(
+    factories: Mapping[str, FactoryBuildingSnapshot],
+    state: Any,
+    effective_instant_items: Collection[str],
+) -> set[str]:
+    """根据建筑快照与动态进度账本推导当前队首被非秒产占据的建筑集合。"""
+    instant_all: set[str] = set(effective_instant_items)
+    if state is not None and getattr(state, "permanent", None) is not None:
+        instant_all.update(state.permanent.permanent_instant_items)
+    blocked: set[str] = set()
+    dyn_buildings = (
+        state.dynamic.buildings
+        if state is not None and getattr(state, "dynamic", None) is not None
+        else {}
+    )
+    for bldg_name in set(factories.keys()) | set(dyn_buildings.keys()):
+        bq = dyn_buildings.get(bldg_name)
+        if bq is not None and bq.queue_slots:
+            if bq.queue_slots[0] not in instant_all:
+                blocked.add(bldg_name)
+            continue
+        snap = factories.get(bldg_name)
+        if snap is not None and snap.queue_occupied > 0:
+            if snap.in_progress:
+                first_item = next(iter(snap.in_progress.keys()))
+                if first_item not in instant_all:
+                    blocked.add(bldg_name)
+            else:
+                blocked.add(bldg_name)
+    return blocked
 
 
 def _compute_max_affordable_fac(
@@ -5317,6 +5704,10 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
             eff_unlocked = _build_effective_unlocked_map_fac(
                 ctx.recipes, factories, raw_unlocked, ctx.degradation
             )
+            pre_state = resolve_factory_progress_state(ctx)
+            pre_slot1_blocked = _derive_slot1_blocked_buildings_fac(
+                factories, pre_state, eff_instant
+            )
             pre_plan = plan_idle_restock_round(
                 proj,
                 ctx.recipes,
@@ -5330,6 +5721,7 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                 pending_gap_buildings=pending_bldgs,
                 pending_ingredient_reservations=pending_ing_res,
                 building_visit_order=visited_order,
+                slot1_blocked_buildings=pre_slot1_blocked,
             )
             if not pre_plan.has_progress:
                 return EntryVerificationResult.ok(
@@ -5468,6 +5860,7 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
         instant_restocked: dict[str, int] = {}
         long_restocked: dict[str, int] = {}
         blocked_items: set[str] = set()
+        slot1_blocked_buildings: set[str] = set()
         live_calibrated_items: set[str] = set()
         preempted_now = False
         consecutive_no_change = 0
@@ -5565,6 +5958,8 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
             - 正常完工以印刷体 `stock_after` / `observed_ings` 覆写同步工作库存、动态账本与共享账本（`notify_factory_progress=False` 杜绝双扣）。
             """
             nonlocal preempted_now, current_frame
+            if official_name in slot1_blocked_buildings:
+                return 0, "slot1_blocked"
             _select_recipe_slot_fac(
                 ctx,
                 official_name=official_name,
@@ -5595,6 +5990,36 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                 return 0, "stock_cap"
             if gate == "shortage":
                 return 0, "shortage"
+
+            # 内部兜底防呆 + 跨槽防误杀：动工前实时检查队列占用与队首；
+            # 若动工前队列非空且队首非本品，立即退出绝不跑批量等待与 6 下跨槽降级。
+            pre_queue_occ = _observed_queue_occupied_fac(ctx, detail_frame)
+            pre_queue_was_empty = pre_queue_occ == 0
+            pre_slot1_item: str | None = None
+            if not pre_queue_was_empty:
+                pre_q_map = parse_named_counts(
+                    ocr_roi(
+                        ctx,
+                        detail_frame,
+                        FACTORY_QUEUE_ROI,
+                        roi_name="factory_queue",  # type: ignore[arg-type]
+                    )
+                )
+                pre_slot1_item = next(iter(pre_q_map.keys()), None)
+                if pre_slot1_item is None and state is not None:
+                    bq_pre = state.dynamic.buildings.get(official_name)
+                    if bq_pre is not None and bq_pre.queue_slots:
+                        pre_slot1_item = bq_pre.queue_slots[0]
+                if pre_slot1_item != node.item:
+                    slot1_blocked_buildings.add(official_name)
+                    free_slots_by_building[official_name] = max(
+                        0, DEFAULT_FACTORY_QUEUE_CAPACITY - pre_queue_occ
+                    )
+                    current_frame = detail_frame
+                    return 0, "slot1_blocked"
+            allow_self_heal_demote = pre_queue_was_empty or (
+                pre_slot1_item == node.item
+            )
 
             # (1) 读 1 次详情卡 `库存: X/50` 与「生产所需」拿精确 stock_before 与实时原料
             detail_lines = ocr_roi(
@@ -5733,20 +6158,40 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                                 else 0
                             )
                             if mid_rem_secs > DEFAULT_INSTANT_CRAFT_THRESHOLD_SECONDS:
-                                _confirm_long_non_instant_fac(
-                                    ctx, state, node.item, float(mid_rem_secs)
+                                mid_q_map = parse_named_counts(
+                                    ocr_roi(
+                                        ctx,
+                                        mid_frame,
+                                        FACTORY_QUEUE_ROI,
+                                        roi_name="factory_queue",  # type: ignore[arg-type]
+                                    )
                                 )
-                                effective_instant_items.discard(node.item)
-                                demoted_long = True
-                                demoted_delta = max(0, mid_stock - eff_stock_before)
-                                obs_occ = _observed_queue_occupied_fac(ctx, mid_frame)
-                                est_occ = max(
-                                    obs_occ,
-                                    min(DEFAULT_FACTORY_QUEUE_CAPACITY, sent_clicks),
+                                mid_slot1_item = next(iter(mid_q_map.keys()), None)
+                                slot1_confirmed_other = (
+                                    mid_slot1_item is not None
+                                    and mid_slot1_item != node.item
                                 )
-                                free_slots_by_building[official_name] = max(
-                                    0, DEFAULT_FACTORY_QUEUE_CAPACITY - est_occ
-                                )
+                                if allow_self_heal_demote and not slot1_confirmed_other:
+                                    _confirm_long_non_instant_fac(
+                                        ctx, state, node.item, float(mid_rem_secs)
+                                    )
+                                    effective_instant_items.discard(node.item)
+                                    slot1_blocked_buildings.add(official_name)
+                                    demoted_long = True
+                                    demoted_delta = max(0, mid_stock - eff_stock_before)
+                                    obs_occ = _observed_queue_occupied_fac(ctx, mid_frame)
+                                    est_occ = max(
+                                        obs_occ,
+                                        min(DEFAULT_FACTORY_QUEUE_CAPACITY, sent_clicks),
+                                    )
+                                    free_slots_by_building[official_name] = max(
+                                        0, DEFAULT_FACTORY_QUEUE_CAPACITY - est_occ
+                                    )
+                                    current_frame = mid_frame
+                                    break
+                                # 跨槽防误杀：非空队列且队首非本品时绝不踢出永久秒产表
+                                slot1_blocked_buildings.add(official_name)
+                                stopped_by_stall = True
                                 current_frame = mid_frame
                                 break
                             stopped_by_stall = True
@@ -5968,10 +6413,12 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                     continue
 
                 cap = node.stock_cap if node.stock_cap > 0 else proj.native_stock_cap
-                is_inst = action.is_instant or action.item in effective_instant_items
-                # 已知秒产或首下后刚被实机识别为秒产时，动态切换为当页持续补满模式。
-                # 已知秒产严格按规划器精确规划量 `action.quantity`；新识别秒产不再受旧 ≤ 6 槽
-                # 限制，动态放开到满库存 cap（默认 50）。
+                bldg_slot1_blocked = official_name in slot1_blocked_buildings
+                is_inst = (not bldg_slot1_blocked) and (
+                    action.is_instant or action.item in effective_instant_items
+                )
+                # 已知秒产或首下后刚被实机识别为秒产时，动态切换为当页持续补满模式；
+                # 当建筑处于队首阻塞状态时严禁 continuous_instant / 批量秒产，仅按普通排队点入 <= 5/6 空槽。
                 continuous_instant = is_inst
                 already_selected = False
                 step = 0
@@ -5983,6 +6430,9 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                     if ctx.should_preempt():
                         preempted_now = True
                         break
+                    if official_name in slot1_blocked_buildings:
+                        bldg_slot1_blocked = True
+                        continuous_instant = False
                     if step >= action.quantity and (
                         not continuous_instant or action.is_instant
                     ):
@@ -6017,8 +6467,12 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                             blocked_items.add(action.item)
                         break
 
-                    # 定拍稳点秒产模式（真机非脚本窗口或显式启用批量秒产）：不再受 6 槽限制，单次算准全造完仅收 1 次气泡
-                    if continuous_instant and _is_live_instant_batch_enabled_fac(ctx):
+                    # 定拍稳点秒产模式（真机非脚本窗口或显式启用批量秒产，且队首畅通）：不再受 6 槽限制，单次算准全造完仅收 1 次气泡
+                    if (
+                        continuous_instant
+                        and not bldg_slot1_blocked
+                        and _is_live_instant_batch_enabled_fac(ctx)
+                    ):
                         target_need = (
                             max(0, action.quantity - step)
                             if action.is_instant
@@ -6046,13 +6500,23 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                                 consecutive_no_change = 0
                                 step += max(1, _delta)
                                 continue
-                            if batch_outcome == "stalled":
+                            if batch_outcome == "slot1_blocked":
+                                slot1_blocked_buildings.add(official_name)
+                                bldg_slot1_blocked = True
+                                continuous_instant = False
+                                cur_free = free_slots_by_building.get(
+                                    official_name, DEFAULT_FACTORY_QUEUE_CAPACITY
+                                )
+                                if cur_free <= min_reserved_slots:
+                                    break
+                                # 降级为普通排队单次入槽（复用 already_selected=True）
+                            elif batch_outcome == "stalled":
                                 consecutive_no_change = 0
                                 step += max(1, _delta)
                                 break
-                            if batch_outcome == "preempted":
+                            elif batch_outcome == "preempted":
                                 break
-                            if batch_outcome == "stock_cap":
+                            elif batch_outcome == "stock_cap":
                                 synced_cap = max(
                                     working_inventory.get(action.item, 0), cap
                                 )
@@ -6060,12 +6524,14 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                                     working_inventory[action.item] = synced_cap
                                     inventory_recalibrated = True
                                 break
-                            if batch_outcome == "already_satisfied":
+                            elif batch_outcome == "already_satisfied":
                                 break
-                            if batch_outcome == "demoted_long":
+                            elif batch_outcome == "demoted_long":
+                                slot1_blocked_buildings.add(official_name)
+                                bldg_slot1_blocked = True
                                 continuous_instant = False
                                 break
-                            if batch_outcome == "shortage":
+                            elif batch_outcome == "shortage":
                                 if _has_producible_crafted_upstream_fac(
                                     node,
                                     ctx.recipes,
@@ -6076,16 +6542,17 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                                 else:
                                     blocked_items.add(action.item)
                                 break
-                            # no_change：批量秒产停滞 0 增长立即停手跳出该物品，绝不在同一 action 内盲目重试多轮批量点击
-                            consecutive_no_change += 1
-                            no_change_attempts += 1
-                            if (
-                                consecutive_no_change
-                                >= DEFAULT_MAX_CONSECUTIVE_NO_CHANGE
-                            ):
-                                no_change_limit_hit = True
-                            blocked_items.add(action.item)
-                            break
+                            else:
+                                # no_change：批量秒产停滞 0 增长立即停手跳出该物品，绝不在同一 action 内盲目重试多轮批量点击
+                                consecutive_no_change += 1
+                                no_change_attempts += 1
+                                if (
+                                    consecutive_no_change
+                                    >= DEFAULT_MAX_CONSECUTIVE_NO_CHANGE
+                                ):
+                                    no_change_limit_hit = True
+                                blocked_items.add(action.item)
+                                break
 
                     inv_before_click = dict(working_inventory)
                     outcome, obs_flag, ev = _try_click_produce_once_fac(
@@ -6141,9 +6608,10 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                         continue
 
                     if outcome == "crafted_instant":
-                        # 秒产即时可领取：立即切换为当页持续补满模式
+                        # 秒产即时可领取：队首畅通时切换为当页持续补满模式
                         consecutive_no_change = 0
-                        continuous_instant = True
+                        if not bldg_slot1_blocked:
+                            continuous_instant = True
                         if ev is not None:
                             action_evidences.append(ev)
                         produced = max(1, node.yield_per_batch)
@@ -6248,6 +6716,11 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                         )
                         new_free = max(0, cur_free - 1)
                         free_slots_by_building[official_name] = new_free
+                        if (
+                            cur_free >= DEFAULT_FACTORY_QUEUE_CAPACITY
+                            and action.item not in effective_instant_items
+                        ):
+                            slot1_blocked_buildings.add(official_name)
                         long_restocked[action.item] = (
                             long_restocked.get(action.item, 0) + produced
                         )
@@ -6288,6 +6761,12 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                     )
                     new_free = max(0, cur_free - 1)
                     free_slots_by_building[official_name] = new_free
+                    if (
+                        cur_free >= DEFAULT_FACTORY_QUEUE_CAPACITY
+                        and action.item not in effective_instant_items
+                    ):
+                        slot1_blocked_buildings.add(official_name)
+                        bldg_slot1_blocked = True
                     long_restocked[action.item] = (
                         long_restocked.get(action.item, 0) + produced
                     )
@@ -6323,6 +6802,11 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                 building_levels,
                 raw_unlocked,
             ) = _merge_working_state_from_snapshot_fac(ctx, reused_snap)
+            slot1_blocked_buildings.update(
+                _derive_slot1_blocked_buildings_fac(
+                    factories, state, effective_instant_items
+                )
+            )
         else:
             factories = {}
             visited_order = []
@@ -6378,6 +6862,14 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                         queue_capacity=int(bq.queue_capacity),
                         free_slots=max(0, int(bq.queue_capacity) - qlen),
                     )
+                    if (
+                        qslots
+                        and qslots[0] not in effective_instant_items
+                        and qslots[0] not in state.permanent.permanent_instant_items
+                    ):
+                        slot1_blocked_buildings.add(bldg_name)
+                    else:
+                        slot1_blocked_buildings.discard(bldg_name)
                 for bldg_name, items in state.daily.unlocked_items_by_building.items():
                     if items:
                         raw_unlocked[bldg_name] = frozenset(items)
@@ -6803,7 +7295,7 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                         )
                     # 严禁在巡检非空槽时以「可领取」或 <=5s 倒计时误判秒产
 
-                    # 队列非空时：只读第 1 槽 + 等 3.0 秒 + 仅判「非秒产」（绝不判秒产、不要求 cd0 > 10s）
+                    # 队列非空时：队首统一 5s 递归放行与判类（原第 1 槽绝不自判秒产，新顶上槽从零计时 5s 判类，遇非秒产立刻停等标记阻塞）
                     probe_slot1_item = slot1_matched_item or next(
                         iter(bldg_in_progress.keys()), ""
                     )
@@ -6812,76 +7304,83 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                     )
                     if (
                         pre_queue_count_slot1 > 0
-                        and probe_slot1_item
-                        and needs_instant_probe(state, probe_slot1_item)
                         and _is_instant_probe_enabled_fac(ctx)
                         and not preempted_now
                     ):
-                        if sleep_preemptible(ctx, DEFAULT_INSTANT_ANIMATION_PROBE_S):
+                        drain_res = _probe_and_drain_non_empty_slot1_fac(
+                            ctx,
+                            state,
+                            frame=latest_panel_frame,
+                            templates=templates,
+                            initial_slot1_item=probe_slot1_item,
+                            initial_queue_occupied=pre_queue_count_slot1,
+                            initial_slot_items=slot_items,
+                            initial_bldg_in_progress=bldg_in_progress,
+                            initial_slot1_remaining_s=slot1_remaining_s,
+                            effective_instant_items=effective_instant_items,
+                            prior_observed=prior_observed,
+                            newly_observed_instant=newly_observed_instant,
+                        )
+                        latest_panel_frame = drain_res.latest_frame
+                        current_frame = drain_res.latest_frame
+                        if drain_res.preempted:
                             preempted_now = True
                             break
-                        probe_frame = capture_frame(ctx)  # type: ignore[arg-type]
-                        _dismiss_shortage_modal_fac(ctx, probe_frame)
-                        after_slot1_item: str | None = None
-                        after_matched_count = 0
-                        if templates:
-                            after_slot_items = identify_queue_slots_self_referenced(
-                                probe_frame.frame_bgr, templates
+                        if drain_res.queue_changed:
+                            slot_items = drain_res.slot_items
+                            bldg_in_progress = dict(drain_res.bldg_in_progress)
+                            queue_occupied = drain_res.queue_occupied
+                            free_slots = max(
+                                0, DEFAULT_FACTORY_QUEUE_CAPACITY - queue_occupied
                             )
-                            after_slot1_item = (
-                                after_slot_items[0] if after_slot_items else None
-                            )
-                            after_matched_count = sum(
-                                1 for s_it in after_slot_items if s_it is not None
-                            )
-                        else:
-                            after_queue_map = parse_named_counts(
-                                ocr_roi(
-                                    ctx,
-                                    probe_frame,
-                                    FACTORY_QUEUE_ROI,
-                                    roi_name="factory_queue",  # type: ignore[arg-type]
+                            slot1_matched_item = drain_res.slot1_item
+                            slot1_remaining_s = drain_res.slot1_remaining_s
+                            if not first_pass:
+                                drained_slots = (
+                                    tuple(s for s in slot_items if s is not None)
+                                    if slot_items is not None
+                                    else tuple(
+                                        it
+                                        for it, cnt in bldg_in_progress.items()
+                                        for _ in range(max(0, int(cnt)))
+                                    )
                                 )
+                                drain_recon = reconcile_building_visit_queue_delta(
+                                    state,
+                                    building=official_name,
+                                    observed_queue_slots=drained_slots,
+                                    slot1_remaining_s=slot1_remaining_s,
+                                    now_ms=ctx.now_ms(),
+                                    claimed_finished=claimed_finished,
+                                    recipes=ctx.recipes,
+                                )
+                                for it_name, credited in drain_recon.credited_counts.items():
+                                    if credited > 0:
+                                        working_inventory[it_name] = max(
+                                            0, working_inventory.get(it_name, 0) + credited
+                                        )
+                                        if ctx.ledger is not None:
+                                            ctx.ledger.observe_live_stock(
+                                                it_name, working_inventory[it_name]
+                                            )
+                        if drain_res.slot1_blocked:
+                            slot1_blocked_buildings.add(official_name)
+                        else:
+                            slot1_blocked_buildings.discard(official_name)
+                    elif pre_queue_count_slot1 > 0:
+                        if (
+                            probe_slot1_item
+                            and (
+                                probe_slot1_item in effective_instant_items
+                                or probe_slot1_item
+                                in state.permanent.permanent_instant_items
                             )
-                            after_slot1_item = next(iter(after_queue_map.keys()), None)
-                            after_matched_count = sum(after_queue_map.values())
-                        after_queue_count = max(
-                            after_matched_count,
-                            _observed_queue_occupied_fac(ctx, probe_frame),
-                        )
-                        probe_slot1_text = " ".join(
-                            line.text.strip()
-                            for line in ocr_roi(
-                                ctx,
-                                probe_frame,
-                                FACTORY_SLOT1_COUNTDOWN_ROI,
-                                roi_name="factory_slot1_countdown",  # type: ignore[arg-type]
-                            )
-                        )
-                        probe_cd1_raw = (
-                            parse_duration_seconds(probe_slot1_text)
-                            if probe_slot1_text.strip()
-                            else 0
-                        )
-                        probe_cd1 = float(probe_cd1_raw) if probe_cd1_raw > 0 else None
-                        classification = _classify_slot1_probe_result(
-                            before_slot1_item=probe_slot1_item,
-                            before_queue_count=pre_queue_count_slot1,
-                            after_slot1_item=after_slot1_item,
-                            after_queue_count=after_queue_count,
-                            after_cd1=probe_cd1,
-                        )
-                        if classification == "non_instant":
-                            _confirm_long_non_instant_fac(
-                                ctx,
-                                state,
-                                probe_slot1_item,
-                                probe_cd1
-                                if probe_cd1 is not None
-                                and probe_cd1 > DEFAULT_INSTANT_CRAFT_THRESHOLD_SECONDS
-                                else None,
-                            )
-                        latest_panel_frame = probe_frame
+                        ):
+                            slot1_blocked_buildings.discard(official_name)
+                        else:
+                            slot1_blocked_buildings.add(official_name)
+                    else:
+                        slot1_blocked_buildings.discard(official_name)
 
                 if level is not None:
                     building_levels[official_name] = int(level)
@@ -7070,8 +7569,9 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                             if b_outcome == "preempted":
                                 preempted_now = True
                                 break
-                            if b_outcome == "demoted_long":
+                            if b_outcome in ("demoted_long", "slot1_blocked"):
                                 probe_did_action = True
+                                slot1_blocked_buildings.add(official_name)
                                 free_slots = free_slots_by_building.get(official_name, 0)
                                 queue_occupied = max(
                                     0, DEFAULT_FACTORY_QUEUE_CAPACITY - free_slots
@@ -7195,7 +7695,8 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                                 if fill_outcome == "preempted":
                                     preempted_now = True
                                     break
-                                if fill_outcome == "demoted_long":
+                                if fill_outcome in ("demoted_long", "slot1_blocked"):
+                                    slot1_blocked_buildings.add(official_name)
                                     free_slots = free_slots_by_building.get(
                                         official_name, 0
                                     )
@@ -7255,10 +7756,12 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                                     free_slots_patch={official_name: free_slots},
                                     notify_factory_progress=False,
                                 )
-                            # 已命中本厂首个非秒产并完成向下/向长对称双传播，且队列已非空：立即停止探测
+                            # 已命中本厂首个非秒产并完成向下/向长对称双传播，且队列已非空：立即停止探测并标记队首阻塞
+                            slot1_blocked_buildings.add(official_name)
                             break
                         if probe_outcome == "queue_full":
                             probe_did_action = True
+                            slot1_blocked_buildings.add(official_name)
                             queue_occupied = DEFAULT_FACTORY_QUEUE_CAPACITY
                             free_slots = 0
                             free_slots_by_building[official_name] = 0
@@ -7494,11 +7997,14 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                     pending_ingredient_reservations=pending_ing_res,
                     blocked_items=blocked_items,
                     building_visit_order=visited_order,
+                    slot1_blocked_buildings=slot1_blocked_buildings,
                 )
 
             def _has_slot1_instant_pending() -> bool:
                 for bldg_name in factories:
                     if bldg_name in EXCLUDED_IDLE_RESTOCK_BUILDINGS:
+                        continue
+                    if bldg_name in slot1_blocked_buildings:
                         continue
                     if ctx.degradation.is_building_degraded(bldg_name):
                         continue
@@ -7534,7 +8040,7 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                 pass_produced = 0
                 pass_recalibrated = False
 
-                # (1) 秒产乒乓：把所有可执行秒产稳点补满并跨厂消耗，直至无可造秒产
+                # (1) 秒产乒乓：仅筛选队首畅通厂的可执行秒产（a.is_instant 且不在 slot1_blocked_buildings）
                 pingpong_rounds = 0
                 while (
                     pingpong_rounds < MAX_IDLE_INSTANT_PINGPONG_ROUNDS
@@ -7544,11 +8050,9 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                     pp_plan = _plan_round()
                     pp_actions_by_building: dict[str, list[Any]] = {}
                     for batch in pp_plan.building_batches:
-                        inst_acts = [
-                            a
-                            for a in batch.actions
-                            if a.is_instant or a.item in effective_instant_items
-                        ]
+                        if batch.building in slot1_blocked_buildings:
+                            continue
+                        inst_acts = [a for a in batch.actions if a.is_instant]
                         if inst_acts:
                             pp_actions_by_building.setdefault(
                                 batch.building, []
@@ -7572,25 +8076,27 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                 if preempted_now or no_change_limit_hit:
                     break
 
-                # (2) 长耗时填槽：对有可用空槽（含礼让末槽）且无活跃待消耗秒产下游阻塞的厂排满长耗时
+                # (2) 填槽：对有可用空槽（含礼让末槽）的厂执行队列填槽
+                #     队首阻塞厂的排队型秒产（a.is_instant=False）与长耗时按规划器顺序一并填槽，
+                #     绝不因 item in effective_instant_items 误归入乒乓或误跳过该厂长耗时填槽。
                 long_plan = _plan_round()
                 long_actions_by_building: dict[str, list[Any]] = {}
                 for batch in long_plan.building_batches:
-                    has_pending_inst_in_bldg = any(
-                        a.is_instant or a.item in effective_instant_items
-                        for a in batch.actions
+                    is_blocked_bldg = batch.building in slot1_blocked_buildings
+                    has_pending_inst_in_bldg = (not is_blocked_bldg) and any(
+                        a.is_instant for a in batch.actions
                     )
                     if has_pending_inst_in_bldg:
                         continue
-                    long_acts = [
+                    fill_acts = [
                         a
                         for a in batch.actions
-                        if not (a.is_instant or a.item in effective_instant_items)
+                        if is_blocked_bldg or not a.is_instant
                     ]
-                    if long_acts:
+                    if fill_acts:
                         long_actions_by_building.setdefault(
                             batch.building, []
-                        ).extend(long_acts)
+                        ).extend(fill_acts)
                 if long_actions_by_building:
                     long_executed, long_produced, long_recal = (
                         _run_building_action_loop(
@@ -8197,6 +8703,7 @@ __all__ = [
     "DEFAULT_FACTORY_QUEUE_CAPACITY",
     "DEFAULT_INSTANT_ANIMATION_PROBE_S",
     "DEFAULT_INSTANT_STAY_INTERVAL_S",
+    "DEFAULT_SLOT1_NON_INSTANT_PROBE_S",
     "FACT_BASIC_FIXED_REDUCTION",
     "FACT_FACTORY_SNAPSHOT",
     "FACTORY_CLAIMABLE_PT",
