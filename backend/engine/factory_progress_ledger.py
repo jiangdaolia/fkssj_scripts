@@ -7,7 +7,7 @@ import os
 import tempfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Mapping
+from typing import Any, Collection, Mapping, Sequence
 
 from backend.engine.recipe_dag import (
     DEFAULT_INSTANT_CRAFT_THRESHOLD_SECONDS,
@@ -444,6 +444,53 @@ def project_all_factories(
     }
 
 
+def is_slot1_blocked_by_non_instant(
+    queue_slots: Sequence[str] | None,
+    *,
+    slot1_is_instant: bool,
+) -> bool:
+    """统一队首阻塞判定口径：队列非空且当前第 1 槽非秒产即为队首阻塞。"""
+    return bool(queue_slots) and not slot1_is_instant
+
+
+def derive_slot1_blocked_buildings(
+    state: AccountFactoryProgressState | None,
+    *,
+    factories: Mapping[str, Any] | None = None,
+    effective_instant_items: Collection[str] = (),
+) -> set[str]:
+    """根据动态进度账本与建筑快照统一推导当前处于队首阻塞状态的生产建筑集合。"""
+    instant_all: set[str] = set(effective_instant_items)
+    if state is not None and getattr(state, "permanent", None) is not None:
+        instant_all.update(state.permanent.permanent_instant_items)
+    dyn_buildings = (
+        state.dynamic.buildings
+        if state is not None and getattr(state, "dynamic", None) is not None
+        else {}
+    )
+    fac_map = factories or {}
+    blocked: set[str] = set()
+    for bldg_name in set(fac_map.keys()) | set(dyn_buildings.keys()):
+        bq = dyn_buildings.get(bldg_name)
+        if bq is not None and bq.queue_slots:
+            if is_slot1_blocked_by_non_instant(
+                bq.queue_slots,
+                slot1_is_instant=(bq.queue_slots[0] in instant_all),
+            ):
+                blocked.add(bldg_name)
+            continue
+        snap = fac_map.get(bldg_name)
+        if snap is not None and getattr(snap, "queue_occupied", 0) > 0:
+            in_prog = getattr(snap, "in_progress", None) or {}
+            first_item = next(iter(in_prog.keys()), "")
+            if is_slot1_blocked_by_non_instant(
+                (first_item or "__occupied__",),
+                slot1_is_instant=(bool(first_item) and first_item in instant_all),
+            ):
+                blocked.add(bldg_name)
+    return blocked
+
+
 def should_skip_factory_visit(
     state: AccountFactoryProgressState,
     *,
@@ -509,7 +556,10 @@ def should_skip_factory_visit(
                 has_instant_gap = True
             else:
                 has_long_gap = True
-        slot1_blocked = bool(p.predicted_remaining_slots) and not p.slot1_is_instant
+        slot1_blocked = is_slot1_blocked_by_non_instant(
+            p.predicted_remaining_slots,
+            slot1_is_instant=p.slot1_is_instant,
+        )
         if slot1_blocked:
             if usable_long_free > 0 and (has_instant_gap or has_long_gap):
                 # 队首被非秒产占据时，秒产同样受 5/6 留 1 空槽约束；已达 5/6 且无到期槽时 0 点击跳过。

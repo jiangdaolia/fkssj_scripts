@@ -488,6 +488,7 @@ def _build_building_batches(
     recipes: Mapping[str, RecipeNode],
     *,
     building_visit_order: Sequence[str] | None = None,
+    action_batch_depths: Sequence[int] | None = None,
 ) -> tuple[BuildingRestockBatch, ...]:
     """将全局拓扑动作按建筑切分为依赖安全且尽量减少切厂次数的进厂批次。"""
     if not actions:
@@ -502,6 +503,11 @@ def _build_building_batches(
 
     unbatched_indices: list[int] = list(range(len(actions)))
     unbatched_set: set[int] = set(unbatched_indices)
+    batch_depths: tuple[int, ...] = (
+        tuple(action_batch_depths)
+        if action_batch_depths is not None and len(action_batch_depths) == len(actions)
+        else tuple(action.depth for action in actions)
+    )
 
     # 仅需跟踪尚未排入批次的秒产产物：只有秒产产出会被本圈内更高层动作消费
     remaining_instant_items: dict[str, int] = {}
@@ -531,13 +537,13 @@ def _build_building_batches(
         return True
 
     raw_batches: list[tuple[str, list[IdleRestockAction]]] = []
-    all_depths = sorted({action.depth for action in actions})
+    all_depths = sorted(set(batch_depths))
 
     for depth in all_depths:
         depth_indices = [
             idx
             for idx in unbatched_indices
-            if idx in unbatched_set and actions[idx].depth == depth
+            if idx in unbatched_set and batch_depths[idx] == depth
         ]
         if not depth_indices:
             continue
@@ -556,11 +562,11 @@ def _build_building_batches(
             return (0, first_idx, bldg)
 
         for bldg in sorted(by_building.keys(), key=_building_sort_key):
-            batch_actions: list[IdleRestockAction] = []
+            batch_indices: list[int] = []
             for idx in by_building[bldg]:
                 if idx in unbatched_set:
                     _mark_batched(idx)
-                    batch_actions.append(actions[idx])
+                    batch_indices.append(idx)
 
             # 顺路批量处理同厂已满足全部本圈前置依赖的高层动作，减少重复进出厂
             while True:
@@ -573,13 +579,17 @@ def _build_building_batches(
                         continue
                     if _is_dependency_ready(idx):
                         _mark_batched(idx)
-                        batch_actions.append(act)
+                        batch_indices.append(idx)
                         progressed = True
                 if not progressed:
                     break
 
-            if not batch_actions:
+            if not batch_indices:
                 continue
+
+            # 同厂批内保持 actions 原始优先级顺序（如阻塞厂高深度秒产优先于低深度长耗时）
+            batch_indices.sort()
+            batch_actions = [actions[idx] for idx in batch_indices]
 
             if raw_batches and raw_batches[-1][0] == bldg:
                 raw_batches[-1][1].extend(batch_actions)
@@ -877,10 +887,20 @@ def plan_idle_restock_round(
         )
 
     actions_tuple = tuple(actions)
+    action_batch_depths = tuple(
+        max(act.depth, blocked_bldg_max_instant_depth[act.building])
+        if (
+            act.building in blocked_bldg_max_instant_depth
+            and act.item not in instant_set
+        )
+        else act.depth
+        for act in actions_tuple
+    )
     building_batches = _build_building_batches(
         actions_tuple,
         recipes,
         building_visit_order=building_visit_order,
+        action_batch_depths=action_batch_depths,
     )
 
     return IdleRestockRoundPlan(

@@ -534,3 +534,35 @@ def test_should_skip_factory_visit_when_slot1_blocked_at_5_of_6_even_with_instan
     assert "海水提取厂" in dec_empty.buildings_needing_visit
 
 
+def test_derive_slot1_blocked_buildings_matches_ledger_contract():
+    """纯领域 derive_slot1_blocked_buildings 与 should_skip_factory_visit 队首阻塞口径完全一致。"""
+    from types import SimpleNamespace
+
+    from backend.engine.factory_progress_ledger import derive_slot1_blocked_buildings
+
+    state = AccountFactoryProgressState(
+        account_id=1,
+        daily=FactoryDailyCalibration("2026-12-17", daily_non_instant_items={"食盐"}),
+        dynamic=FactoryDynamicProgress(
+            calibrated=True,
+            buildings={
+                "海水提取厂": BuildingQueueState("海水提取厂", ("食盐", "淡水")),
+                "材料厂": BuildingQueueState("材料厂", ("布匹",)),
+                "建材厂": BuildingQueueState("建材厂", ()),
+            },
+        ),
+        permanent=FactoryPermanentCalibration({"淡水", "布匹"}),
+    )
+    factories = {
+        "金属厂": SimpleNamespace(queue_occupied=2, in_progress={"粗铁": 2}),
+        "玩具厂": SimpleNamespace(queue_occupied=1, in_progress={}),
+    }
+    blocked = derive_slot1_blocked_buildings(
+        state,
+        factories=factories,
+        effective_instant_items={"淡水", "布匹"},
+    )
+    assert blocked == {"海水提取厂", "金属厂", "玩具厂"}
+
+
+

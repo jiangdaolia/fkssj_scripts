@@ -1014,3 +1014,67 @@ def test_slot1_blocked_building_at_5_of_6_reserves_last_slot_for_both_instant_an
     assert plan_pending.skipped_reasons["淡水"] == "reserved_slot_for_pending_gap"
     assert plan_pending.skipped_reasons["食盐"] == "reserved_slot_for_pending_gap"
 
+
+def test_slot1_blocked_building_batches_keep_higher_depth_instant_before_lower_depth_long() -> None:
+    """队首阻塞厂内若秒产拓扑深度高于同厂长耗时（depth(秒产) > depth(长耗时)），
+    building_batches 中该阻塞厂批次内仍必须保持秒产排在长耗时之前。
+    """
+    from backend.engine.recipe_dag import RecipeNode
+
+    # 构造自定义小图：
+    # - 海水提取厂: 淡水 (depth=0, 秒产, 畅通)
+    # - 金属厂(队首阻塞): 原始长料 (depth=0, 非秒产) + 粗铁 (depth=1, 依赖淡水, 永久秒产)
+    custom_recipes = {
+        "淡水": RecipeNode(
+            "淡水",
+            "crafted",
+            building_official="海水提取厂",
+            slot=0,
+            stock_cap=50,
+            duration_seconds=90,
+            ingredients=(("木材", 5), ("塑料", 5)),
+        ),
+        "原始长料": RecipeNode(
+            "原始长料",
+            "crafted",
+            building_official="金属厂",
+            slot=0,
+            stock_cap=50,
+            duration_seconds=1800,
+            ingredients=(("废金属", 10),),
+        ),
+        "粗铁": RecipeNode(
+            "粗铁",
+            "crafted",
+            building_official="金属厂",
+            slot=1,
+            stock_cap=50,
+            duration_seconds=60,
+            ingredients=(("废金属", 10), ("淡水", 1)),
+        ),
+    }
+    projection = _make_projection(disabledFactories=["种子厂", "军工厂"], keepStock=50)
+    inv = {"木材": 500, "塑料": 500, "废金属": 500, "淡水": 45, "原始长料": 10, "粗铁": 48}
+    plan = plan_idle_restock_round(
+        projection,
+        custom_recipes,
+        inventory=inv,
+        in_progress={"原始长料": 1},
+        free_queue_slots_by_building={"海水提取厂": 6, "金属厂": 5},
+        instant_items={"淡水", "粗铁"},
+        unlocked_items_by_building={
+            "海水提取厂": ("淡水",),
+            "金属厂": ("原始长料", "粗铁"),
+        },
+        slot1_blocked_buildings={"金属厂"},
+    )
+    metal_actions = [a for a in plan.actions if a.building == "金属厂"]
+    assert [a.item for a in metal_actions] == ["粗铁", "原始长料"]
+    assert metal_actions[0].depth == 1 and metal_actions[1].depth == 0
+
+    metal_batches = [b for b in plan.building_batches if b.building == "金属厂"]
+    assert len(metal_batches) == 1
+    assert [a.item for a in metal_batches[0].actions] == ["粗铁", "原始长料"]
+    assert [a.quantity for a in metal_batches[0].actions] == [2, 2]
+
+
