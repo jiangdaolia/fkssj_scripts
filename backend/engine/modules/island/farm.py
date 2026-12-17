@@ -163,6 +163,11 @@ FACT_FARM_PLOTS: str = "island.farm:plots"
 FACT_FACTORY_SNAPSHOT: str = "island.factory:snapshot"
 _STAGE1_CAMERA_RESET_KEY = "_island_stage1_camera_reset_done"
 _FARM_CAMERA_PAN_DONE_KEY = "_island_farm_camera_pan_done"
+# 农田单块镰刀收割与种子播种快拖节拍（相比默认 0.32~0.58s/12 步提速约 3 倍，兼顾 60 FPS 触控拖拽识别与平滑曲线）
+FARM_SICKLE_DRAG_DURATION_S: float = 0.14
+FARM_PLANT_DRAG_DURATION_S: float = 0.16
+FARM_DRAG_STEPS: int = 6
+FARM_POST_DRAG_SETTLE_CAP_S: float = 0.12
 _FARM_LAST_FRAME_KEY = "island.farm:_last_frame"
 
 _WRONG_BUILDING_TITLE_KEYWORDS: tuple[str, ...] = (
@@ -211,6 +216,16 @@ def _post_click_settle_s(ctx: TaskExecutionContext | CycleContext) -> float:
     return 0.0
 
 
+def _is_live_rhythm_farm(ctx: TaskExecutionContext | CycleContext) -> bool:
+    """真机节奏判定：存在真实点击后 settle 且非离线 `_frames` 帧序列窗口。"""
+    ports = getattr(ctx, "ports", None)
+    return (
+        _post_click_settle_s(ctx) > 0.0
+        and ports is not None
+        and not hasattr(ports.window, "_frames")
+    )
+
+
 def _resolve_projection_farm(ctx_or_view: Any) -> Any:
     proj = getattr(ctx_or_view, "projection", None)
     if proj is not None:
@@ -252,6 +267,8 @@ def _safe_drag_farm(
     *,
     label: str,
     settle_s: float | None = None,
+    duration_s: float | None = None,
+    steps: int | None = None,
 ) -> None:
     eff_settle = _post_click_settle_s(ctx) if settle_s is None else max(0.0, float(settle_s))
     safe_drag(
@@ -262,6 +279,8 @@ def _safe_drag_farm(
         y2,
         label=label,
         settle_s=eff_settle,
+        duration_s=duration_s,
+        steps=steps,
     )
 
 
@@ -722,8 +741,8 @@ def _drag_z_sweep_from(
     waypoints: Sequence[tuple[float, float]],
     *,
     label: str,
-    steps_per_segment: int = 3,
-    step_delay_s: float = 0.015,
+    steps_per_segment: int = 2,
+    step_delay_s: float = 0.010,
 ) -> None:
     """从指定起点（镰刀中心或作物种子袋中心）按压不松手执行校准后 Z 字全覆盖连贯拖拽。"""
     _ = label
@@ -761,8 +780,8 @@ def _drag_sickle_z_sweep(
     waypoints: Sequence[tuple[float, float]],
     *,
     label: str,
-    steps_per_segment: int = 3,
-    step_delay_s: float = 0.015,
+    steps_per_segment: int = 2,
+    step_delay_s: float = 0.010,
 ) -> None:
     """从真实镰刀中心 (480, 1440) 按压不松手执行多点连贯 Z 字全覆盖收割拖拽。"""
     _drag_z_sweep_from(
@@ -784,12 +803,14 @@ def _close_farm_if_not_clean_hud(
     """退出农田安全守则：一律先检 check_clean_hud，已自动退回主界面则零点击；未退回才点击上方安全空白 (447, 320)，绝不盲点左下 RED_BACK_PT。"""
     if _is_frame_clean_hud(ctx, frame):
         return False
+    base_settle = _post_click_settle_s(ctx)
     _safe_click_farm(
         ctx,
         FARM_SAFE_DISMISS_PT[0],
         FARM_SAFE_DISMISS_PT[1],
         label=label,
         safe_radius_px=8.0,
+        settle_s=min(base_settle, 0.12) if base_settle > 0.0 else 0.0,
     )
     return True
 
@@ -829,19 +850,43 @@ async def _load_farm_runtime_state(
 def _read_farm_panel_ocr(
     ctx: TaskExecutionContext | CycleContext,
     frame: CapturedFrame,
+    *,
+    read_crop_bar: bool = True,
+    read_seed_tray: bool = True,
+    read_legacy_stock_rois: bool | None = None,
 ) -> dict[str, Any]:
-    header_lines = ocr_roi(ctx, frame, FARM_HEADER_ROI, roi_name="farm_header")  # type: ignore[arg-type]
+    use_legacy_rois = (
+        (not _is_live_rhythm_farm(ctx))
+        if read_legacy_stock_rois is None
+        else bool(read_legacy_stock_rois)
+    )
     prompt_lines = ocr_roi(ctx, frame, FARM_PROMPT_ROI, roi_name="farm_prompt")  # type: ignore[arg-type]
-    crop_bar_lines = ocr_roi(
-        ctx, frame, FARM_TOPLEFT_CROP_BAR_ROI, roi_name="farm_crop_bar"  # type: ignore[arg-type]
+    prompt_text = " ".join(line.text.strip() for line in prompt_lines)
+    # 真机成熟田提示（收割:拖动镰刀...）已唯一确定面板状态，无需再跑 farm_header OCR
+    skip_header_on_live_harvest = (
+        not use_legacy_rois
+        and any(kw in prompt_text for kw in FARM_HARVEST_PROMPT_KEYWORDS)
     )
-    crop_lines = ocr_roi(ctx, frame, FARM_STOCK_ROI, roi_name="farm_stock")  # type: ignore[arg-type]
-    seed_lines = ocr_roi(
-        ctx, frame, FARM_SEED_STOCK_ROI, roi_name="farm_seed_stock"  # type: ignore[arg-type]
-    )
+    if skip_header_on_live_harvest:
+        header_lines: list[OcrLine] = []
+    else:
+        header_lines = ocr_roi(ctx, frame, FARM_HEADER_ROI, roi_name="farm_header")  # type: ignore[arg-type]
+    if read_crop_bar:
+        crop_bar_lines = ocr_roi(
+            ctx, frame, FARM_TOPLEFT_CROP_BAR_ROI, roi_name="farm_crop_bar"  # type: ignore[arg-type]
+        )
+    else:
+        crop_bar_lines = []
+    if use_legacy_rois:
+        crop_lines = ocr_roi(ctx, frame, FARM_STOCK_ROI, roi_name="farm_stock")  # type: ignore[arg-type]
+        seed_lines = ocr_roi(
+            ctx, frame, FARM_SEED_STOCK_ROI, roi_name="farm_seed_stock"  # type: ignore[arg-type]
+        )
+    else:
+        crop_lines = []
+        seed_lines = []
 
     header_text = " ".join(line.text.strip() for line in header_lines)
-    prompt_text = " ".join(line.text.strip() for line in prompt_lines)
     combined_hint = f"{header_text} {prompt_text}".strip()
 
     empty_m = re.search(r"空地\s*[:：]?\s*(\d+)", header_text)
@@ -859,15 +904,18 @@ def _read_farm_panel_ocr(
     is_growing_plot_panel = is_growing_plot_text(combined_hint)
     is_locked_plot_panel = is_locked_farm_plot_text(combined_hint)
 
-    crop_bar_stock, crop_full_flags = parse_topleft_crop_bar_with_full_flags(
-        frame.frame_bgr, crop_bar_lines
-    )
+    if read_crop_bar:
+        crop_bar_stock, crop_full_flags = parse_topleft_crop_bar_with_full_flags(
+            frame.frame_bgr, crop_bar_lines
+        )
+    else:
+        crop_bar_stock, crop_full_flags = {}, {}
     named_crop_stock = parse_named_counts(crop_lines)
     crop_stock = dict(crop_bar_stock)
     crop_stock.update(named_crop_stock)
     named_seed_stock = parse_named_counts(seed_lines)
     tray_seed_stock: dict[str, int] = {}
-    if is_live_plant_prompt:
+    if is_live_plant_prompt and read_seed_tray:
         tray_lines = ocr_roi(
             ctx,
             frame,
@@ -1007,6 +1055,10 @@ def _has_crop_cap_toast(ctx: TaskExecutionContext | CycleContext, frame: Capture
 def _inspect_clicked_farm_frame(
     ctx: TaskExecutionContext | CycleContext,
     frame: CapturedFrame,
+    *,
+    read_crop_bar: bool = True,
+    read_seed_tray: bool = True,
+    transit_only: bool = False,
 ) -> tuple[str, CapturedFrame, dict[str, Any] | None]:
     """判定点击农田锚点/邻格后截帧的状态（严格过滤周边建筑红返回、锁田与未知弹窗，零误触解锁按钮）。"""
     if _is_frame_clean_hud(ctx, frame):
@@ -1022,7 +1074,17 @@ def _inspect_clicked_farm_frame(
         )
         return "wrong_building", frame, None
 
-    parsed = _read_farm_panel_ocr(ctx, frame)
+    # 已知已解锁田块的纯过路步进（换排 NW 中转 / replant 跨过已知非空田）：
+    # 已通过非干净 HUD + 无红返双重 OpenCV 门禁，直接放行零 OCR 提速。
+    if transit_only:
+        return "growing", frame, {}
+
+    parsed = _read_farm_panel_ocr(
+        ctx,
+        frame,
+        read_crop_bar=read_crop_bar,
+        read_seed_tray=read_seed_tray,
+    )
     if parsed["is_locked_plot_panel"]:
         if _has_red_back_anchor(ctx, frame):
             _safe_click_farm(
@@ -1082,22 +1144,34 @@ def _reset_and_enter_column_head(
     col: int,
     *,
     label_prefix: str,
+    read_crop_bar: bool = True,
+    read_seed_tray: bool = True,
+    target_transit_only: bool = False,
 ) -> tuple[str, CapturedFrame | None, dict[str, Any] | None]:
     """经装备厂 HUD 复位回干净主界面 → 零拖动直点 1 号田 (235, 1185) → 沿 NW (298, 785) 步进至第 `col` 排排头。"""
     raise_if_interrupted(ctx)  # type: ignore[arg-type]
     _invalidate_farm_camera_state(ctx)
     _ensure_stage1_camera_reset_farm(ctx)
 
+    base_settle = _post_click_settle_s(ctx)
+    transit_settle = min(base_settle, 0.12) if base_settle > 0.0 else 0.0
+    p1_is_transit = (col > 0) or target_transit_only
     _safe_click_farm(
         ctx,
         FARM_PLOT1_ANCHOR_PT[0],
         FARM_PLOT1_ANCHOR_PT[1],
         label=f"{label_prefix}:col{col}:plot_1",
+        settle_s=transit_settle if p1_is_transit else None,
     )
     frame = capture_frame(ctx)  # type: ignore[arg-type]
     ctx.set_module_output(_FARM_LAST_FRAME_KEY, frame)
-    _dismiss_shortage_modal_farm(ctx, frame)
-    state, frame, parsed = _inspect_clicked_farm_frame(ctx, frame)
+    state, frame, parsed = _inspect_clicked_farm_frame(
+        ctx,
+        frame,
+        read_crop_bar=read_crop_bar,
+        read_seed_tray=read_seed_tray,
+        transit_only=p1_is_transit,
+    )
     if state not in ("mature", "empty", "growing"):
         return state, frame, parsed
 
@@ -1116,16 +1190,23 @@ def _reset_and_enter_column_head(
             ctx.set_module_output(_FARM_LAST_FRAME_KEY, None)
             return "locked", hud_frame, None
 
+        nw_is_transit = (nw_idx < col - 1) or target_transit_only
         _safe_click_farm(
             ctx,
             FARM_NEIGHBOR_NW_PT[0],
             FARM_NEIGHBOR_NW_PT[1],
             label=f"{label_prefix}:col{col}:nw_{nw_idx + 1}",
+            settle_s=transit_settle if nw_is_transit else None,
         )
         next_frame = capture_frame(ctx)  # type: ignore[arg-type]
         ctx.set_module_output(_FARM_LAST_FRAME_KEY, next_frame)
-        _dismiss_shortage_modal_farm(ctx, next_frame)
-        state, next_frame, parsed = _inspect_clicked_farm_frame(ctx, next_frame)
+        state, next_frame, parsed = _inspect_clicked_farm_frame(
+            ctx,
+            next_frame,
+            read_crop_bar=read_crop_bar,
+            read_seed_tray=read_seed_tray,
+            transit_only=nw_is_transit,
+        )
         cur_frame = next_frame
         if state not in ("mature", "empty", "growing"):
             return state, next_frame, parsed
@@ -1138,6 +1219,9 @@ def _step_sw_to_next_plot(
     *,
     current_frame: CapturedFrame | None,
     label: str,
+    read_crop_bar: bool = True,
+    read_seed_tray: bool = True,
+    transit_only: bool = False,
 ) -> tuple[str, CapturedFrame | None, dict[str, Any] | None]:
     """关闭当前田块面板回干净主界面（保持当前田居中于 (447, 875)），预检锁田胶囊后点击西南邻格 SW (298, 965)。"""
     raise_if_interrupted(ctx)  # type: ignore[arg-type]
@@ -1148,16 +1232,23 @@ def _step_sw_to_next_plot(
         ctx.set_module_output(_FARM_LAST_FRAME_KEY, None)
         return "locked", hud_frame, None
 
+    base_settle = _post_click_settle_s(ctx)
     _safe_click_farm(
         ctx,
         FARM_NEIGHBOR_SW_PT[0],
         FARM_NEIGHBOR_SW_PT[1],
         label=label,
+        settle_s=(min(base_settle, 0.12) if base_settle > 0.0 else 0.0) if transit_only else None,
     )
     next_frame = capture_frame(ctx)  # type: ignore[arg-type]
     ctx.set_module_output(_FARM_LAST_FRAME_KEY, next_frame)
-    _dismiss_shortage_modal_farm(ctx, next_frame)
-    return _inspect_clicked_farm_frame(ctx, next_frame)
+    return _inspect_clicked_farm_frame(
+        ctx,
+        next_frame,
+        read_crop_bar=read_crop_bar,
+        read_seed_tray=read_seed_tray,
+        transit_only=transit_only,
+    )
 
 
 def _enter_farm_panel_common(
@@ -1965,6 +2056,9 @@ class FarmHarvestTask(BaseAutonomousTask):
         no_change_attempts = 0
         mature_full_blocked_count = 0
         reached_end = False
+        crop_bar_fresh = False
+        seed_tray_fresh = False
+        seed_tray_attempts = 0
 
         for col in range(FARM_MAX_COLUMNS):
             raise_if_interrupted(ctx)  # type: ignore[arg-type]
@@ -1974,7 +2068,11 @@ class FarmHarvestTask(BaseAutonomousTask):
                 parsed: dict[str, Any] | None = dict(ps.get("plot1_parsed") or {})
             else:
                 state, frame, parsed = _reset_and_enter_column_head(
-                    ctx, col=col, label_prefix="task:farm_harvest"
+                    ctx,
+                    col=col,
+                    label_prefix="task:farm_harvest",
+                    read_crop_bar=not crop_bar_fresh,
+                    read_seed_tray=(not seed_tray_fresh and seed_tray_attempts < 2),
                 )
                 if state not in ("mature", "empty", "growing") or frame is None:
                     lattice.mark_locked(col, 0)
@@ -1990,6 +2088,8 @@ class FarmHarvestTask(BaseAutonomousTask):
                         ctx,
                         current_frame=open_frame,
                         label=f"task:farm_harvest:plot_{plot_num}",
+                        read_crop_bar=not crop_bar_fresh,
+                        read_seed_tray=(not seed_tray_fresh and seed_tray_attempts < 2),
                     )
                     open_frame = frame
                     if state not in ("mature", "empty", "growing") or frame is None:
@@ -2002,14 +2102,22 @@ class FarmHarvestTask(BaseAutonomousTask):
                 if parsed is not None:
                     if parsed.get("crop_stock"):
                         crop_stock.update(parsed["crop_stock"])
+                        crop_bar_fresh = True
                     if parsed.get("crop_full_flags"):
                         crop_full_flags.update(parsed["crop_full_flags"])
                     if parsed.get("seed_stock"):
                         seed_stock.update(parsed["seed_stock"])
+                    if parsed.get("seed_tray_observed"):
+                        seed_tray_fresh = True
+                    elif state == "empty" and parsed.get("is_live_plant_prompt"):
+                        seed_tray_attempts += 1
 
                 if state == "mature" and frame is not None and parsed is not None:
                     if farm_cfg.harvest_enabled:
-                        pre_crop_total = sum(dict(parsed.get("crop_stock") or {}).values())
+                        pre_crop_total = sum(
+                            dict(parsed.get("crop_stock") or crop_stock).values()
+                        )
+                        harvest_settle = _post_click_settle_s(ctx)
                         _safe_drag_farm(
                             ctx,
                             FARM_SICKLE_DRAG_START_PT[0],
@@ -2017,12 +2125,20 @@ class FarmHarvestTask(BaseAutonomousTask):
                             FARM_SELECTED_PLOT_CENTER_PT[0],
                             FARM_SELECTED_PLOT_CENTER_PT[1],
                             label=f"task:farm_harvest:single:plot_{plot_num}",
+                            duration_s=FARM_SICKLE_DRAG_DURATION_S,
+                            steps=FARM_DRAG_STEPS,
+                            settle_s=(
+                                min(harvest_settle, FARM_POST_DRAG_SETTLE_CAP_S)
+                                if harvest_settle > 0.0
+                                else 0.0
+                            ),
                         )
                         post_frame = capture_frame(ctx)  # type: ignore[arg-type]
                         ctx.set_module_output(_FARM_LAST_FRAME_KEY, post_frame)
                         auto_returned = _is_frame_clean_hud(ctx, post_frame)
                         if auto_returned:
                             harvested += 1
+                            crop_bar_fresh = False
                             rec.status = "empty"
                             open_frame = None
                             action_evidences.append(
@@ -2037,9 +2153,19 @@ class FarmHarvestTask(BaseAutonomousTask):
                             )
                         else:
                             open_frame = post_frame
-                            post_parsed = _read_farm_panel_ocr(ctx, post_frame)
+                            post_parsed = _read_farm_panel_ocr(
+                                ctx,
+                                post_frame,
+                                read_crop_bar=True,
+                                read_seed_tray=(not seed_tray_fresh and seed_tray_attempts < 2),
+                            )
                             if post_parsed.get("crop_stock"):
                                 crop_stock.update(post_parsed["crop_stock"])
+                                crop_bar_fresh = True
+                            if post_parsed.get("seed_tray_observed"):
+                                seed_tray_fresh = True
+                            elif post_parsed.get("is_live_plant_prompt"):
+                                seed_tray_attempts += 1
                             if post_parsed.get("seed_stock"):
                                 seed_stock.update(post_parsed["seed_stock"])
                             _observe_live_stocks_to_ledger(
@@ -3107,6 +3233,7 @@ class FarmReplantTask(BaseAutonomousTask):
                         unlocked_seeds=unlocked_seeds,
                     )
                     drop_x, drop_y = FARM_SELECTED_PLOT_CENTER_PT
+                    plant_settle = _post_click_settle_s(ctx)
                     _safe_drag_farm(
                         ctx,
                         bag_x,
@@ -3114,12 +3241,20 @@ class FarmReplantTask(BaseAutonomousTask):
                         drop_x,
                         drop_y,
                         label=f"task:farm_plant:{crop_name}:plot_{plot_num}",
+                        duration_s=FARM_PLANT_DRAG_DURATION_S,
+                        steps=FARM_DRAG_STEPS,
+                        settle_s=(
+                            min(plant_settle, FARM_POST_DRAG_SETTLE_CAP_S)
+                            if plant_settle > 0.0
+                            else 0.0
+                        ),
                     )
                     post_frame = capture_frame(ctx)  # type: ignore[arg-type]
                     ctx.set_module_output(_FARM_LAST_FRAME_KEY, post_frame)
                     open_frame = post_frame
 
-                    if _dismiss_shortage_modal_farm(
+                    post_is_clean_hud = _is_frame_clean_hud(ctx, post_frame)
+                    if not post_is_clean_hud and _dismiss_shortage_modal_farm(
                         ctx, post_frame, label="task:farm_plant:shortage_close"
                     ):
                         missing_seeds[seed_item] = missing_seeds.get(seed_item, 0) + 1
@@ -3181,12 +3316,75 @@ class FarmReplantTask(BaseAutonomousTask):
                     return open_frame, True
                 return open_frame, False
 
+            stage1_farm_fact = _resolve_farm_plots_fact(ctx, farm_cfg)
+            replant_crop_bar_fresh = bool(
+                stage1_farm_fact.crop_stock
+                or (preopened is not None and preopened.parsed.get("crop_stock"))
+            )
+            replant_seed_tray_fresh = bool(
+                wave_state.get("seed_tray_observed")
+                or stage1_farm_fact.seed_tray_observed
+                or (preopened is not None and preopened.parsed.get("seed_tray_observed"))
+                or seed_factory_mode in ("reuse_fresh_fact", "standalone_self_contained")
+            )
+            replant_seed_tray_attempts = 0
+
+            def _replant_enter_col_head(
+                c: TaskExecutionContext,
+                *,
+                col: int,
+                label_prefix: str,
+                target_transit_only: bool = False,
+            ) -> tuple[str, CapturedFrame | None, dict[str, Any] | None]:
+                nonlocal replant_crop_bar_fresh, replant_seed_tray_fresh, replant_seed_tray_attempts
+                st, fr, pa = _reset_and_enter_column_head(
+                    c,
+                    col=col,
+                    label_prefix=label_prefix,
+                    read_crop_bar=not replant_crop_bar_fresh,
+                    read_seed_tray=(not replant_seed_tray_fresh and replant_seed_tray_attempts < 1),
+                    target_transit_only=target_transit_only,
+                )
+                if pa:
+                    if pa.get("crop_stock"):
+                        replant_crop_bar_fresh = True
+                    if pa.get("seed_tray_observed"):
+                        replant_seed_tray_fresh = True
+                    elif st == "empty" and pa.get("is_live_plant_prompt"):
+                        replant_seed_tray_attempts += 1
+                return st, fr, pa
+
+            def _replant_step_sw(
+                c: TaskExecutionContext,
+                *,
+                current_frame: CapturedFrame | None,
+                label: str,
+                transit_only: bool = False,
+            ) -> tuple[str, CapturedFrame | None, dict[str, Any] | None]:
+                nonlocal replant_crop_bar_fresh, replant_seed_tray_fresh, replant_seed_tray_attempts
+                st, fr, pa = _step_sw_to_next_plot(
+                    c,
+                    current_frame=current_frame,
+                    label=label,
+                    read_crop_bar=not replant_crop_bar_fresh,
+                    read_seed_tray=(not replant_seed_tray_fresh and replant_seed_tray_attempts < 1),
+                    transit_only=transit_only,
+                )
+                if pa:
+                    if pa.get("crop_stock"):
+                        replant_crop_bar_fresh = True
+                    if pa.get("seed_tray_observed"):
+                        replant_seed_tray_fresh = True
+                    elif st == "empty" and pa.get("is_live_plant_prompt"):
+                        replant_seed_tray_attempts += 1
+                return st, fr, pa
+
             unconsumed_preopened = await walk_lattice_empty_plots(
                 ctx,
                 lattice_map=lattice_map,
                 label_prefix="task:farm_replant",
-                enter_col_head=_reset_and_enter_column_head,
-                step_sw=_step_sw_to_next_plot,
+                enter_col_head=_replant_enter_col_head,
+                step_sw=_replant_step_sw,
                 close_panel=_close_farm_if_not_clean_hud,
                 clear_last_frame=lambda: ctx.set_module_output(_FARM_LAST_FRAME_KEY, None),
                 on_empty_plot=_plant_on_empty_lattice_plot,
@@ -3351,6 +3549,7 @@ class FarmReplantTask(BaseAutonomousTask):
 
                 # 逐块精准混种严格落点于选中空地正中心 (447, 875)
                 drop_x, drop_y = FARM_SELECTED_PLOT_CENTER_PT
+                plant_settle = _post_click_settle_s(ctx)
                 _safe_drag_farm(
                     ctx,
                     bag_x,
@@ -3358,6 +3557,13 @@ class FarmReplantTask(BaseAutonomousTask):
                     drop_x,
                     drop_y,
                     label=f"task:farm_plant:{crop_name}:plot_{plot_idx}",
+                    duration_s=FARM_PLANT_DRAG_DURATION_S,
+                    steps=FARM_DRAG_STEPS,
+                    settle_s=(
+                        min(plant_settle, FARM_POST_DRAG_SETTLE_CAP_S)
+                        if plant_settle > 0.0
+                        else 0.0
+                    ),
                 )
 
                 post_frame = capture_frame(ctx)  # type: ignore[arg-type]

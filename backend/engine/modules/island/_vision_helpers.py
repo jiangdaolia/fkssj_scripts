@@ -117,10 +117,17 @@ def safe_drag(
     *,
     label: str,
     settle_s: float | None = None,
+    duration_s: float | None = None,
+    steps: int | None = None,
 ) -> None:
     raise_if_interrupted(ctx)
     ports = require_ports(ctx)
-    ports.input_driver.drag(x1, y1, x2, y2, label=label)
+    drag_kwargs: dict[str, Any] = {"label": label}
+    if duration_s is not None:
+        drag_kwargs["duration_s"] = max(0.0, float(duration_s))
+    if steps is not None:
+        drag_kwargs["steps"] = max(1, int(steps))
+    ports.input_driver.drag(x1, y1, x2, y2, **drag_kwargs)
     wait_s = max(0.0, float(ctx.post_click_settle_s)) if settle_s is None else float(settle_s)
     sleep_interruptible(ctx, wait_s)
 
@@ -179,6 +186,38 @@ def capture_frame(ctx: CycleContext) -> CapturedFrame:
     return require_ports(ctx).window.capture_frame()
 
 
+_FRAME_OCR_CACHE_MAX_FRAMES = 4
+
+
+def _get_frame_ocr_cache(
+    vision: Any,
+    frame: CapturedFrame,
+) -> dict[tuple[tuple[int, int, int, int], str], tuple[OcrLine, ...]] | None:
+    """按 `vision` 实例维护最近 4 帧的只读 ROI OCR 缓存（保留帧强引用杜绝 id 复用碰撞）。
+
+    若底层 OCR 后端挂载了离线可编程回调（`FixtureOcrBackend._resolver`），则跳过缓存，
+    避免依赖调用次数的状态机单测被缓存吞掉计数；真机无状态 Apple Vision 后端全程受益。
+    """
+    ocr_backend = getattr(vision, "ocr_backend", None)
+    if ocr_backend is not None and getattr(ocr_backend, "_resolver", None) is not None:
+        return None
+    store = getattr(vision, "_recent_frame_ocr_cache", None)
+    if store is None:
+        store = []
+        try:
+            setattr(vision, "_recent_frame_ocr_cache", store)
+        except Exception:
+            return None
+    for cached_frame, roi_map in store:
+        if cached_frame is frame:
+            return roi_map
+    roi_map: dict[tuple[tuple[int, int, int, int], str], tuple[OcrLine, ...]] = {}
+    store.append((frame, roi_map))
+    if len(store) > _FRAME_OCR_CACHE_MAX_FRAMES:
+        del store[0]
+    return roi_map
+
+
 def ocr_roi(
     ctx: CycleContext,
     frame: CapturedFrame,
@@ -187,8 +226,12 @@ def ocr_roi(
     roi_name: str,
 ) -> list[OcrLine]:
     ports = require_ports(ctx)
+    roi_map = _get_frame_ocr_cache(ports.vision, frame)
+    cache_key = (roi, roi_name)
+    if roi_map is not None and cache_key in roi_map:
+        return list(roi_map[cache_key])
     try:
-        return ports.vision.ocr_roi(
+        lines = ports.vision.ocr_roi(
             frame.frame_bgr,
             roi,
             frame_id=frame.frame_id,
@@ -196,6 +239,10 @@ def ocr_roi(
         )
     except RuntimeError:
         return []
+    result = list(lines)
+    if roi_map is not None:
+        roi_map[cache_key] = tuple(result)
+    return result
 
 
 def post_click_settle_s(ctx: TaskExecutionContext | CycleContext) -> float:

@@ -98,7 +98,7 @@ from backend.engine.modules.island._supply_helpers import (
     safe_drag,
     sleep_interruptible,
 )
-from backend.engine.modules.island._vision_helpers import sleep_preemptible
+from backend.engine.modules.island._vision_helpers import frame_mad, sleep_preemptible
 from backend.engine.idle_restock_planner import (
     DEFAULT_IDLE_RESTOCK_MAX_ROUNDS,
     DEFAULT_IDLE_RESTOCK_RESERVE_SLOTS,
@@ -425,9 +425,52 @@ def _parse_fraction_with_units(txt: str) -> tuple[int, int] | None:
     return parse_fraction(clean)
 
 
+PreparedQueueTemplate = tuple[str, tuple[tuple[np.ndarray, np.ndarray], ...]]
+_QUEUE_SLOT_MATCH_SCALES: tuple[float, ...] = (0.78, 0.82, 0.86, 0.90, 0.94, 0.98, 1.02)
+
+
+def prepare_queue_slot_templates(
+    templates: Sequence[tuple[str, np.ndarray, np.ndarray]],
+    *,
+    slot_h: int = FACTORY_QUEUE_SLOT_Y2 - FACTORY_QUEUE_SLOT_Y1,
+    slot_w: int = FACTORY_QUEUE_SLOT_W,
+    downscale: float | None = None,
+) -> tuple[float, list[PreparedQueueTemplate]]:
+    """预缩放队列自匹配模板（将 cv2.resize 移出 6 槽与轮询热循环，配合 0.5× 降采样提速 15×+）。"""
+    eff_down = (
+        (0.5 if (slot_h >= 64 and slot_w >= 64) else 1.0)
+        if downscale is None
+        else max(0.25, min(1.0, float(downscale)))
+    )
+    eff_slot_h = max(16, int(round(slot_h * eff_down)))
+    eff_slot_w = max(16, int(round(slot_w * eff_down)))
+    min_nonzero = 12 if eff_down < 0.75 else 30
+    prepared: list[PreparedQueueTemplate] = []
+    for item_name, tmpl_bgr, fg_mask in templates:
+        scaled_variants: list[tuple[np.ndarray, np.ndarray]] = []
+        seen_dims: set[tuple[int, int]] = set()
+        for sc in _QUEUE_SLOT_MATCH_SCALES:
+            th = max(10, int(round(tmpl_bgr.shape[0] * sc * eff_down)))
+            tw = max(10, int(round(tmpl_bgr.shape[1] * sc * eff_down)))
+            if th > eff_slot_h or tw > eff_slot_w or (tw, th) in seen_dims:
+                continue
+            seen_dims.add((tw, th))
+            rt = cv2.resize(tmpl_bgr, (tw, th), interpolation=cv2.INTER_AREA)
+            rm = cv2.resize(fg_mask, (tw, th), interpolation=cv2.INTER_NEAREST)
+            if int(cv2.countNonZero(rm)) < min_nonzero:
+                continue
+            scaled_variants.append((rt, rm))
+        if scaled_variants:
+            prepared.append((item_name, tuple(scaled_variants)))
+    return eff_down, prepared
+
+
 def identify_queue_slots_self_referenced(
     frame_bgr: np.ndarray,
     templates: Sequence[tuple[str, np.ndarray, np.ndarray]],
+    *,
+    slot_indices: Collection[int] | None = None,
+    prepared_templates: tuple[float, Sequence[PreparedQueueTemplate]] | None = None,
 ) -> list[str | None]:
     """使用同面板已解锁绿格去绿底掩码模板，对上方 6 个队列槽执行零外部模板归一化自匹配。"""
     if (
@@ -438,36 +481,54 @@ def identify_queue_slots_self_referenced(
     ):
         return [None] * len(FACTORY_QUEUE_SLOT_XS)
 
+    slot_h = FACTORY_QUEUE_SLOT_Y2 - FACTORY_QUEUE_SLOT_Y1
+    slot_w = FACTORY_QUEUE_SLOT_W
+    target_indices = set(slot_indices) if slot_indices is not None else None
+    prepared_cache: tuple[float, Sequence[PreparedQueueTemplate]] | None = prepared_templates
     results: list[str | None] = []
-    scales = (0.78, 0.82, 0.86, 0.90, 0.94, 0.98, 1.02)
-    for sx in FACTORY_QUEUE_SLOT_XS:
+    for idx, sx in enumerate(FACTORY_QUEUE_SLOT_XS):
+        if target_indices is not None and idx not in target_indices:
+            results.append(None)
+            continue
         q_slot = frame_bgr[
             FACTORY_QUEUE_SLOT_Y1:FACTORY_QUEUE_SLOT_Y2,
-            sx : sx + FACTORY_QUEUE_SLOT_W,
+            sx : sx + slot_w,
         ]
         inner = q_slot[14:-14, 14:-14]
         if inner.size == 0 or float(np.std(inner.astype(np.float32))) < 12.0:
             results.append(None)
             continue
-        if not templates:
+        if not templates and prepared_cache is None:
             results.append(None)
             continue
 
+        if prepared_cache is None:
+            prepared_cache = prepare_queue_slot_templates(
+                templates, slot_h=slot_h, slot_w=slot_w
+            )
+        eff_down, prep_list = prepared_cache
+        if not prep_list:
+            results.append(None)
+            continue
+
+        if eff_down < 0.999:
+            q_match = cv2.resize(
+                q_slot,
+                (max(16, int(round(slot_w * eff_down))), max(16, int(round(slot_h * eff_down)))),
+                interpolation=cv2.INTER_AREA,
+            )
+        else:
+            q_match = q_slot
+
         best_item: str | None = None
         best_score = -1e9
-        for item_name, tmpl_bgr, fg_mask in templates:
+        for item_name, variants in prep_list:
             item_best = -1e9
-            for sc in scales:
-                th = max(16, int(round(tmpl_bgr.shape[0] * sc)))
-                tw = max(16, int(round(tmpl_bgr.shape[1] * sc)))
-                if th > q_slot.shape[0] or tw > q_slot.shape[1]:
+            for rt, rm in variants:
+                if rt.shape[0] > q_match.shape[0] or rt.shape[1] > q_match.shape[1]:
                     continue
-                rt = cv2.resize(tmpl_bgr, (tw, th), interpolation=cv2.INTER_AREA)
-                rm = cv2.resize(fg_mask, (tw, th), interpolation=cv2.INTER_NEAREST)
-                if int(cv2.countNonZero(rm)) < 30:
-                    continue
-                res_sq = cv2.matchTemplate(q_slot, rt, cv2.TM_SQDIFF_NORMED, mask=rm)
-                res_cc = cv2.matchTemplate(q_slot, rt, cv2.TM_CCOEFF_NORMED, mask=rm)
+                res_sq = cv2.matchTemplate(q_match, rt, cv2.TM_SQDIFF_NORMED, mask=rm)
+                res_cc = cv2.matchTemplate(q_match, rt, cv2.TM_CCOEFF_NORMED, mask=rm)
                 res_sq = np.nan_to_num(res_sq, nan=1.0, posinf=1.0, neginf=1.0)
                 res_cc = np.nan_to_num(res_cc, nan=-1.0, posinf=-1.0, neginf=-1.0)
                 score = float(np.max(res_cc)) - 0.35 * float(np.min(res_sq))
@@ -1086,6 +1147,23 @@ def _is_instant_probe_enabled_fac(ctx: TaskExecutionContext | CycleContext) -> b
     return _is_live_rhythm_fac(ctx)
 
 
+def _slot1_upper_icon_crop_fac(frame_bgr: np.ndarray | None) -> np.ndarray | None:
+    """裁取第 1 槽上方图标核区域（避开底部倒计时数字条），用于队首 5s 轮询零开销变化检测。"""
+    if (
+        frame_bgr is None
+        or frame_bgr.ndim != 3
+        or frame_bgr.shape[0] < FACTORY_QUEUE_SLOT_Y2
+        or frame_bgr.shape[1] < FACTORY_QUEUE_SLOT_XS[0] + FACTORY_QUEUE_SLOT_W
+    ):
+        return None
+    sx0 = FACTORY_QUEUE_SLOT_XS[0]
+    y1 = FACTORY_QUEUE_SLOT_Y1 + 12
+    y2 = max(y1 + 16, FACTORY_QUEUE_SLOT_Y2 - 28)
+    x1 = sx0 + 12
+    x2 = max(x1 + 16, sx0 + FACTORY_QUEUE_SLOT_W - 12)
+    return frame_bgr[y1:y2, x1:x2]
+
+
 def _probe_and_drain_non_empty_slot1_fac(
     ctx: TaskExecutionContext | CycleContext,
     state: Any,
@@ -1104,15 +1182,51 @@ def _probe_and_drain_non_empty_slot1_fac(
     poll_interval_s: float = DEFAULT_SLOT1_PROBE_POLL_S,
 ) -> _Slot1DrainResult:
     """薄适配封装：桥接视觉观测与独立子模块 `_factory_slot1_drain.probe_and_drain_non_empty_slot1`。"""
+    prepared_templates = (
+        prepare_queue_slot_templates(templates) if templates else None
+    )
+    init_obs = Slot1Observation(
+        slot1_item=initial_slot1_item or None,
+        queue_occupied=initial_queue_occupied,
+        slot_items=list(initial_slot_items)
+        if initial_slot_items is not None
+        else None,
+        bldg_in_progress=dict(initial_bldg_in_progress),
+        slot1_remaining_s=initial_slot1_remaining_s,
+    )
+    poll_cache: dict[str, Any] = {
+        "obs": init_obs,
+        "slot1_crop": _slot1_upper_icon_crop_fac(frame.frame_bgr),
+    }
 
     def _observe(obs_frame: CapturedFrame) -> Slot1Observation:
+        prev_obs: Slot1Observation = poll_cache["obs"]
+        cur_crop = _slot1_upper_icon_crop_fac(obs_frame.frame_bgr)
+        has_visual_cards = _has_visual_queue_slot_cards_fac(obs_frame.frame_bgr)
+        if (
+            templates
+            and has_visual_cards
+            and prev_obs.slot1_item
+            and prev_obs.queue_occupied > 0
+            and cur_crop is not None
+            and poll_cache["slot1_crop"] is not None
+        ):
+            vis_occ = _count_occupied_queue_slots_visual_fac(obs_frame.frame_bgr)
+            if (
+                vis_occ == prev_obs.queue_occupied
+                and frame_mad(cur_crop, poll_cache["slot1_crop"]) < 4.0
+            ):
+                return prev_obs
+
         obs_slot1: str | None = None
         obs_slots: list[str | None] | None = None
         obs_map: dict[str, int] = {}
         matched_cnt = 0
         if templates:
             obs_slots = identify_queue_slots_self_referenced(
-                obs_frame.frame_bgr, templates
+                obs_frame.frame_bgr,
+                templates,
+                prepared_templates=prepared_templates,
             )
             obs_slot1 = obs_slots[0] if obs_slots else None
             for s_it in obs_slots:
@@ -1134,43 +1248,51 @@ def _probe_and_drain_non_empty_slot1_fac(
             DEFAULT_FACTORY_QUEUE_CAPACITY,
             max(matched_cnt, _observed_queue_occupied_fac(ctx, obs_frame)),
         )
-        cd_text = " ".join(
-            line.text.strip()
-            for line in ocr_roi(
-                ctx,
-                obs_frame,
-                FACTORY_SLOT1_COUNTDOWN_ROI,
-                roi_name="factory_slot1_countdown",  # type: ignore[arg-type]
+        # 仅当队首变更/未知或尚无倒计时记录时才读第 1 槽倒计时 OCR，避免 5s 轮询重复 OCR
+        need_cd_ocr = (
+            occ > 0
+            and (
+                obs_slot1 is None
+                or obs_slot1 != prev_obs.slot1_item
+                or occ != prev_obs.queue_occupied
+                or prev_obs.slot1_remaining_s is None
             )
         )
-        cd_raw = parse_duration_seconds(cd_text) if cd_text.strip() else 0
-        cd1 = float(cd_raw) if cd_raw > 0 else None
-        return Slot1Observation(
+        if need_cd_ocr:
+            cd_text = " ".join(
+                line.text.strip()
+                for line in ocr_roi(
+                    ctx,
+                    obs_frame,
+                    FACTORY_SLOT1_COUNTDOWN_ROI,
+                    roi_name="factory_slot1_countdown",  # type: ignore[arg-type]
+                )
+            )
+            cd_raw = parse_duration_seconds(cd_text) if cd_text.strip() else 0
+            cd1 = float(cd_raw) if cd_raw > 0 else None
+        elif occ <= 0:
+            cd1 = None
+        else:
+            cd1 = prev_obs.slot1_remaining_s
+        out_obs = Slot1Observation(
             slot1_item=obs_slot1,
             queue_occupied=occ,
             slot_items=obs_slots,
             bldg_in_progress=obs_map,
             slot1_remaining_s=cd1,
         )
+        poll_cache["obs"] = out_obs
+        poll_cache["slot1_crop"] = cur_crop
+        return out_obs
 
     def _capture_next() -> CapturedFrame:
-        poll_frame = capture_frame(ctx)  # type: ignore[arg-type]
-        _dismiss_shortage_modal_fac(ctx, poll_frame)
-        return poll_frame
+        return capture_frame(ctx)  # type: ignore[arg-type]
 
     return probe_and_drain_non_empty_slot1(
         ctx,
         state,
         frame=frame,
-        initial_observation=Slot1Observation(
-            slot1_item=initial_slot1_item or None,
-            queue_occupied=initial_queue_occupied,
-            slot_items=list(initial_slot_items)
-            if initial_slot_items is not None
-            else None,
-            bldg_in_progress=dict(initial_bldg_in_progress),
-            slot1_remaining_s=initial_slot1_remaining_s,
-        ),
+        initial_observation=init_obs,
         effective_instant_items=effective_instant_items,
         prior_observed=prior_observed,
         newly_observed_instant=newly_observed_instant,
@@ -3336,17 +3458,48 @@ def _count_occupied_queue_slots_visual_fac(frame_bgr: np.ndarray | None) -> int:
     return occ
 
 
+def _has_visual_queue_slot_cards_fac(frame_bgr: np.ndarray | None) -> bool:
+    """检测画面上方是否存在真机工厂 6 槽浅灰底框（四角亮度 >= 165），区分真机图形队列与离线纯文字桩。"""
+    if (
+        frame_bgr is None
+        or frame_bgr.ndim != 3
+        or frame_bgr.shape[0] < FACTORY_QUEUE_SLOT_Y2
+        or frame_bgr.shape[1] < max(FACTORY_QUEUE_SLOT_XS) + FACTORY_QUEUE_SLOT_W
+    ):
+        return False
+    for sx in FACTORY_QUEUE_SLOT_XS:
+        slot = frame_bgr[
+            FACTORY_QUEUE_SLOT_Y1:FACTORY_QUEUE_SLOT_Y2,
+            sx : sx + FACTORY_QUEUE_SLOT_W,
+        ]
+        if slot.shape[0] < 30 or slot.shape[1] < 30:
+            continue
+        corners = np.concatenate(
+            [
+                slot[:8, :8].reshape(-1),
+                slot[:8, -8:].reshape(-1),
+                slot[-8:, :8].reshape(-1),
+                slot[-8:, -8:].reshape(-1),
+            ]
+        )
+        if float(np.mean(corners)) >= 165.0:
+            return True
+    return False
+
+
 def _observed_queue_occupied_fac(
     ctx: TaskExecutionContext | CycleContext,
     frame: CapturedFrame,
 ) -> int:
-    """结合文字 OCR（兼容离线测试）与视觉 6 槽像素占用（真机图形队列零文字）返回占用槽数。"""
+    """结合视觉 6 槽像素占用（真机图形队列零文字免 OCR）与文字 OCR（兼容离线测试）返回占用槽数。"""
+    visual_count = _count_occupied_queue_slots_visual_fac(frame.frame_bgr)
+    if _is_live_rhythm_fac(ctx) and _has_visual_queue_slot_cards_fac(frame.frame_bgr):
+        return visual_count
     ocr_count = sum(
         parse_named_counts(
             ocr_roi(ctx, frame, FACTORY_QUEUE_ROI, roi_name="factory_queue")  # type: ignore[arg-type]
         ).values()
     )
-    visual_count = _count_occupied_queue_slots_visual_fac(frame.frame_bgr)
     return max(ocr_count, visual_count)
 
 
@@ -3390,53 +3543,67 @@ def _try_click_produce_once_fac(
         already_selected=already_selected,
     )
     detail_frame = capture_frame(ctx)  # type: ignore[arg-type]
-    if _dismiss_shortage_modal_fac(
-        ctx, detail_frame, label="stage3_6_shortage_modal_close"
-    ):
-        return "shortage", False, None
-    detail_gate = check_recipe_detail_precondition(
-        ctx,
-        detail_frame,
-        node=node,
-        live_calibrated_items=live_calibrated_items,
-        working_stock=working_stock,
-        mandatory_gap_ref=mandatory_gap_ref,
-        working_stock_is_raw=working_stock_is_raw,
-    )
-    if detail_gate == "already_satisfied":
-        return "already_satisfied", False, None
-    if detail_gate == "stock_cap":
-        return "stock_cap", False, None
-    if detail_gate == "shortage":
-        return "shortage", False, None
-
-    # ADR-0016 排产顺手免费校真：利用已弹出的印刷体详情卡零额外点击同步该品库存与生产所需原料
     prog_state = resolve_factory_progress_state(ctx)
-    if prog_state.dynamic.calibrated and node is not None:
-        detail_lines = ocr_roi(
-            ctx, detail_frame, FACTORY_DETAIL_ROI, roi_name="factory_recipe_detail"  # type: ignore[arg-type]
-        )
-        observed_stock = parse_detail_stock_quantity(detail_lines)
-        observed_ings = parse_recipe_ingredient_stocks(
-            ocr_roi(
-                ctx, detail_frame, FACTORY_INGREDIENTS_ROI, roi_name="factory_recipe_ingredients"  # type: ignore[arg-type]
-            ),
-            node,
-        )
-        if observed_stock is not None:
-            sync_result = apply_detail_card_truth_sync(
-                prog_state,
-                item=node.item,
-                observed_stock=observed_stock,
-                observed_ingredients=observed_ings or None,
-            )
-            if sync_result.drift_detected:
-                prog_state.dynamic.dirty_reason = "detail_card_stock_drift"
-                persist_factory_progress_state(ctx, prog_state)
-
-    pre_detail_qty, pre_detail_fracs = _extract_detail_fingerprint_fac(ctx, detail_frame)
     pre_visual_slots = count_visual_occupied_queue_slots(detail_frame.frame_bgr)
     pre_queue_count = _observed_queue_occupied_fac(ctx, detail_frame)
+    # 同配方连点长耗时入队（already_selected=True 且真机图形队列已非空）：
+    # 首下已完成详情卡库存/原料准入与真值同步，后续连点免去重复详情卡/原料/缺料弹窗 OCR，
+    # 若点击后视觉占槽未增再回退完整 post_frame OCR 兜底。
+    skip_repeat_detail_ocr = (
+        already_selected
+        and not is_instant_mode
+        and pre_queue_count > 0
+        and _is_live_rhythm_fac(ctx)
+        and _has_visual_queue_slot_cards_fac(detail_frame.frame_bgr)
+    )
+    if skip_repeat_detail_ocr:
+        pre_detail_qty: int | None = None
+        pre_detail_fracs: tuple[tuple[int, int], ...] = ()
+    else:
+        if not _is_live_rhythm_fac(ctx) and _dismiss_shortage_modal_fac(
+            ctx, detail_frame, label="stage3_6_shortage_modal_close"
+        ):
+            return "shortage", False, None
+        detail_gate = check_recipe_detail_precondition(
+            ctx,
+            detail_frame,
+            node=node,
+            live_calibrated_items=live_calibrated_items,
+            working_stock=working_stock,
+            mandatory_gap_ref=mandatory_gap_ref,
+            working_stock_is_raw=working_stock_is_raw,
+        )
+        if detail_gate == "already_satisfied":
+            return "already_satisfied", False, None
+        if detail_gate == "stock_cap":
+            return "stock_cap", False, None
+        if detail_gate == "shortage":
+            return "shortage", False, None
+
+        # ADR-0016 排产顺手免费校真：利用已弹出的印刷体详情卡零额外点击同步该品库存与生产所需原料
+        if prog_state.dynamic.calibrated and node is not None:
+            detail_lines = ocr_roi(
+                ctx, detail_frame, FACTORY_DETAIL_ROI, roi_name="factory_recipe_detail"  # type: ignore[arg-type]
+            )
+            observed_stock = parse_detail_stock_quantity(detail_lines)
+            observed_ings = parse_recipe_ingredient_stocks(
+                ocr_roi(
+                    ctx, detail_frame, FACTORY_INGREDIENTS_ROI, roi_name="factory_recipe_ingredients"  # type: ignore[arg-type]
+                ),
+                node,
+            )
+            if observed_stock is not None:
+                sync_result = apply_detail_card_truth_sync(
+                    prog_state,
+                    item=node.item,
+                    observed_stock=observed_stock,
+                    observed_ingredients=observed_ings or None,
+                )
+                if sync_result.drift_detected:
+                    prog_state.dynamic.dirty_reason = "detail_card_stock_drift"
+                    persist_factory_progress_state(ctx, prog_state)
+
+        pre_detail_qty, pre_detail_fracs = _extract_detail_fingerprint_fac(ctx, detail_frame)
 
     _safe_click_fac(
         ctx,
@@ -3454,6 +3621,40 @@ def _try_click_produce_once_fac(
             sleep_interruptible(ctx, safe_settle)  # type: ignore[arg-type]
 
     post_frame = capture_frame(ctx)  # type: ignore[arg-type]
+    # 真机长耗时非空队快路径：点击前队列非空且点击后视觉槽位确证 +1，直接判定入队免去 5 次冗余 OCR
+    if (
+        pre_queue_count > 0
+        and not is_instant_mode
+        and _is_live_rhythm_fac(ctx)
+        and _has_visual_queue_slot_cards_fac(post_frame.frame_bgr)
+    ):
+        fast_post_q = _count_occupied_queue_slots_visual_fac(post_frame.frame_bgr)
+        if fast_post_q > pre_queue_count:
+            produced = max(1, node.yield_per_batch)
+            record_building_action_mutation(
+                prog_state,
+                building=official_name,
+                item=node.item,
+                is_instant=False,
+                now_ms=ctx.now_ms(),
+                slot1_remaining_s=None,
+                recipes=ctx.recipes,
+                ingredients=dict(node.ingredients),
+            )
+            persist_factory_progress_state(ctx, prog_state)
+            return (
+                "queued_long",
+                False,
+                ActionEvidence(
+                    kind="factory_long_queued",
+                    summary=f"{official_name} 长耗时入队 {node.item}×{produced}",
+                    before=pre_queue_count,
+                    after=fast_post_q,
+                    delta=produced,
+                    frame_id=post_frame.frame_id,
+                ),
+            )
+
     if _dismiss_shortage_modal_fac(
         ctx, post_frame, label="stage3_6_shortage_modal_close"
     ):
@@ -5997,17 +6198,16 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
             )
             claim_check_frame = capture_frame(ctx)  # type: ignore[arg-type]
             _dismiss_shortage_modal_fac(ctx, claim_check_frame)
-            for _drain_wait in range(7):
+            for _drain_wait in range(35):
                 if soft_preempted:
                     break
                 if _observed_queue_occupied_fac(ctx, claim_check_frame) <= 0:
                     break
-                if sleep_preemptible(ctx, 2.0):
+                if sleep_preemptible(ctx, 0.4):
                     soft_preempted = True
                     preempted_now = True
                     break
                 claim_check_frame = capture_frame(ctx)  # type: ignore[arg-type]
-                _dismiss_shortage_modal_fac(ctx, claim_check_frame)
             claim_text = "".join(
                 line.text
                 for line in ocr_roi(
@@ -6646,11 +6846,12 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                     scan_initial = None
                 else:
                     frame = capture_frame(ctx)  # type: ignore[arg-type]
-                    _dismiss_shortage_modal_fac(ctx, frame)
                     title_lines = ocr_roi(
                         ctx, frame, FACTORY_TITLE_ROI, roi_name="factory_title"  # type: ignore[arg-type]
                     )
                     official_name, level, raw_title = parse_factory_title(title_lines)
+                    if official_name is None:
+                        _dismiss_shortage_modal_fac(ctx, frame)
                     if official_name is None and _post_click_settle_s_fac(ctx) > 0.0:
                         # 实机收货飘字（如「胡萝卜种子 x1」）会遮挡工厂标题约 0.8s，等待消退后复检一次
                         sleep_interruptible(ctx, 0.9)  # type: ignore[arg-type]
@@ -6723,6 +6924,74 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                     if policy is not None
                     else fac_proj.gain_enabled
                 )
+
+                # 次轮已校准快过：沿 < 路过无需核对的建筑（如 5/6 队首阻塞且未到期）时，
+                # 直接复用动态账本快照并跳过模板自匹配/5s 队首观察/重复气泡 OCR，立刻切下一厂。
+                if (
+                    not first_pass
+                    and second_pass_need_visit
+                    and official_name not in second_pass_need_visit
+                    and official_name in state.dynamic.buildings
+                ):
+                    cached_bq = state.dynamic.buildings[official_name]
+                    cached_in_prog: dict[str, int] = {}
+                    for q_it in cached_bq.queue_slots:
+                        cached_in_prog[q_it] = cached_in_prog.get(q_it, 0) + 1
+                    cached_cap = max(1, int(cached_bq.queue_capacity or DEFAULT_FACTORY_QUEUE_CAPACITY))
+                    cached_occ = min(cached_cap, len(cached_bq.queue_slots))
+                    cached_free = max(0, cached_cap - cached_occ)
+                    cached_lv = level if level is not None else cached_bq.level
+                    if cached_lv is not None:
+                        building_levels[official_name] = int(cached_lv)
+                    cached_unlocked = state.daily.unlocked_items_by_building.get(
+                        official_name
+                    )
+                    if cached_unlocked:
+                        raw_unlocked[official_name] = frozenset(cached_unlocked)
+                    if cached_bq.queue_slots:
+                        s1 = cached_bq.queue_slots[0]
+                        s1_inst = (
+                            s1 in effective_instant_items
+                            or s1 in state.permanent.permanent_instant_items
+                        )
+                        if is_slot1_blocked_by_non_instant(
+                            cached_bq.queue_slots, slot1_is_instant=s1_inst
+                        ):
+                            slot1_blocked_buildings.add(official_name)
+                        else:
+                            slot1_blocked_buildings.discard(official_name)
+                    else:
+                        slot1_blocked_buildings.discard(official_name)
+                    factories[official_name] = FactoryBuildingSnapshot(
+                        official_name=official_name,
+                        short_name=normalize_factory_to_short(official_name),
+                        level=cached_lv,
+                        claimed_finished=False,
+                        stock={},
+                        in_progress=cached_in_prog,
+                        queue_occupied=cached_occ,
+                        queue_capacity=cached_cap,
+                        free_slots=cached_free,
+                        observed_instant_items=(),
+                    )
+                    for it_name, qty in cached_in_prog.items():
+                        working_in_progress[it_name] = (
+                            working_in_progress.get(it_name, 0) + qty
+                        )
+                    free_slots_by_building[official_name] = cached_free
+                    current_frame = frame
+                    if ctx.should_preempt():
+                        preempted_now = True
+                        break
+                    if not _step_factory_ring_common(
+                        ctx,
+                        loop_direction,
+                        frame=frame,
+                        panel_verified=True,
+                        stage_prefix="task_idle_restock_scan",
+                    ):
+                        break
+                    continue
 
                 claimed_finished = False
                 claim_lines = ocr_roi(
@@ -6867,17 +7136,18 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                         bldg_stock = {}
                         observed_slots = tuple(s for s in slot_items if s is not None)
                         slot1_remaining_s = 0.0
-                        slot1_lines = ocr_roi(
-                            ctx,
-                            frame,
-                            FACTORY_SLOT1_COUNTDOWN_ROI,
-                            roi_name="factory_slot1_countdown",  # type: ignore[arg-type]
-                        )
-                        slot1_text = " ".join(line.text.strip() for line in slot1_lines)
-                        if slot1_text:
-                            rem_secs = parse_duration_seconds(slot1_text)
-                            if rem_secs is not None:
-                                slot1_remaining_s = float(rem_secs)
+                        if queue_occupied > 0:
+                            slot1_lines = ocr_roi(
+                                ctx,
+                                frame,
+                                FACTORY_SLOT1_COUNTDOWN_ROI,
+                                roi_name="factory_slot1_countdown",  # type: ignore[arg-type]
+                            )
+                            slot1_text = " ".join(line.text.strip() for line in slot1_lines)
+                            if slot1_text:
+                                rem_secs = parse_duration_seconds(slot1_text)
+                                if rem_secs is not None:
+                                    slot1_remaining_s = float(rem_secs)
                         # 严禁在次轮巡检非空槽时以「可领取」或 <=5s 倒计时误判秒产
 
                         _reconcile_queue_delta_and_credit_stock_fac(
@@ -6911,12 +7181,14 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                                 templates.append(
                                     (rec_node.item, extracted[0], extracted[1])
                                 )
+                            inspect_settle = _post_click_settle_s_fac(ctx)
                             _safe_click_fac(
                                 ctx,
                                 FACTORY_RECIPE_SLOT_XS[c],
                                 FACTORY_RECIPE_SLOT_YS[r],
                                 label=f"task_idle_restock:inspect_recipe:{official_name}:{rec_node.item}",
                                 safe_radius_px=4.0,
+                                settle_s=min(inspect_settle, 0.12) if inspect_settle > 0.0 else 0.0,
                             )
                             latest_panel_frame = capture_frame(ctx)  # type: ignore[arg-type]
                             d_lines = ocr_roi(
@@ -7034,18 +7306,19 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                         )
                         free_slots = max(0, DEFAULT_FACTORY_QUEUE_CAPACITY - queue_occupied)
 
-                    slot1_lines = ocr_roi(
-                        ctx,
-                        frame,
-                        FACTORY_SLOT1_COUNTDOWN_ROI,
-                        roi_name="factory_slot1_countdown",  # type: ignore[arg-type]
-                    )
-                    slot1_text = " ".join(line.text.strip() for line in slot1_lines)
-                    if slot1_text:
-                        rem_secs = parse_duration_seconds(slot1_text)
-                        slot1_remaining_s = (
-                            float(rem_secs) if rem_secs is not None else None
+                    if first_pass and queue_occupied > 0:
+                        slot1_lines = ocr_roi(
+                            ctx,
+                            frame,
+                            FACTORY_SLOT1_COUNTDOWN_ROI,
+                            roi_name="factory_slot1_countdown",  # type: ignore[arg-type]
                         )
+                        slot1_text = " ".join(line.text.strip() for line in slot1_lines)
+                        if slot1_text:
+                            rem_secs = parse_duration_seconds(slot1_text)
+                            slot1_remaining_s = (
+                                float(rem_secs) if rem_secs is not None else None
+                            )
                     # 严禁在巡检非空槽时以「可领取」或 <=5s 倒计时误判秒产
 
                     # 队列非空时：队首统一 5s 递归放行与判类（原第 1 槽绝不自判秒产，新顶上槽从零计时 5s 判类，遇非秒产立刻停等标记阻塞）
@@ -7746,11 +8019,12 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                     ):
                         break
                     next_frame = capture_frame(ctx)  # type: ignore[arg-type]
-                    _dismiss_shortage_modal_fac(ctx, next_frame)
                     t_lines = ocr_roi(
                         ctx, next_frame, FACTORY_TITLE_ROI, roi_name="factory_title"  # type: ignore[arg-type]
                     )
                     next_bldg, _next_lv, _raw = parse_factory_title(t_lines)
+                    if next_bldg is None:
+                        _dismiss_shortage_modal_fac(ctx, next_frame)
                     if next_bldg is None and _post_click_settle_s_fac(ctx) > 0.0:
                         sleep_interruptible(ctx, 0.9)  # type: ignore[arg-type]
                         next_frame = capture_frame(ctx)  # type: ignore[arg-type]

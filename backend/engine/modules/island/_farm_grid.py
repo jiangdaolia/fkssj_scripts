@@ -215,8 +215,14 @@ async def walk_lattice_empty_plots(
                 max_row_in_col = max(max_row_in_col, start_row)
         else:
             start_row = 0
+            head_is_transit = (
+                known_rows_in_col is not None and 0 not in known_rows_in_col
+            )
             state, frame, parsed = enter_col_head(
-                ctx, col=col, label_prefix=label_prefix
+                ctx,
+                col=col,
+                label_prefix=label_prefix,
+                target_transit_only=head_is_transit,
             )
             if state not in ("mature", "empty", "growing") or frame is None:
                 if mark_locked_on_end:
@@ -235,10 +241,15 @@ async def walk_lattice_empty_plots(
 
             plot_num = col * FARM_PLOTS_PER_COLUMN + row_in_col + 1
             if row_in_col > start_row:
+                step_is_transit = (
+                    known_rows_in_col is not None
+                    and row_in_col not in known_rows_in_col
+                )
                 state, frame, parsed = step_sw(
                     ctx,
                     current_frame=open_frame,
                     label=f"{label_prefix}:plot_{plot_num}",
+                    transit_only=step_is_transit,
                 )
                 open_frame = frame
                 if state not in ("mature", "empty", "growing") or frame is None:

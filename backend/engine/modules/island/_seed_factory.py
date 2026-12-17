@@ -142,6 +142,7 @@ async def _scan_seed_factory_panel(
     ordered = ordered_recipes_for_building(ctx.recipes, SEED_FACTORY_OFFICIAL_NAME)
 
     if green_cells and ordered:
+        last_detail_frame = frame
         for r, c, _gr in green_cells:
             slot_idx = r * 5 + c
             if slot_idx >= len(ordered):
@@ -156,6 +157,7 @@ async def _scan_seed_factory_panel(
                 label=f"task_seed_factory:inspect_recipe:{node.item}",
             )
             detail_frame = capture_frame(ctx)
+            last_detail_frame = detail_frame
             d_lines = ocr_roi(
                 ctx, detail_frame, FACTORY_DETAIL_ROI, roi_name="factory_detail"
             )
@@ -165,15 +167,17 @@ async def _scan_seed_factory_panel(
             live_cap = parse_detail_stock_cap(d_lines)
             if live_cap is not None and (stock_cap is None or live_cap > stock_cap):
                 stock_cap = live_cap
-            ing_lines = ocr_roi(
-                ctx,
-                detail_frame,
-                FACTORY_INGREDIENTS_ROI,
-                roi_name="factory_recipe_ingredients",
-            )
-            observed_ing = parse_recipe_ingredient_stocks(ing_lines, node)
-            if "绿洲原种" in observed_ing and oasis_owned is None:
-                oasis_owned = observed_ing["绿洲原种"]
+            # 绿洲原种为全选种厂共享原料，首格读出即停，避免后续每格重复 OCR 原料区
+            if oasis_owned is None:
+                ing_lines = ocr_roi(
+                    ctx,
+                    detail_frame,
+                    FACTORY_INGREDIENTS_ROI,
+                    roi_name="factory_recipe_ingredients",
+                )
+                observed_ing = parse_recipe_ingredient_stocks(ing_lines, node)
+                if "绿洲原种" in observed_ing:
+                    oasis_owned = observed_ing["绿洲原种"]
             cell_img = frame.frame_bgr[
                 FACTORY_RECIPE_ROW_Y1S[r] : FACTORY_RECIPE_ROW_Y2S[r],
                 FACTORY_RECIPE_COL_X1S[c] : FACTORY_RECIPE_COL_X2S[c],
@@ -181,7 +185,7 @@ async def _scan_seed_factory_panel(
             extracted = extract_degreened_recipe_template(cell_img)
             if extracted is not None:
                 templates.append((node.item, extracted[0], extracted[1]))
-        frame = capture_frame(ctx)
+        frame = last_detail_frame
     else:
         # 绿格未识别（离线 OCR 夹具等）时回退为等级放行 + 账本库存口径
         for node in ordered:
@@ -209,26 +213,27 @@ async def _scan_seed_factory_panel(
             if node.unlock_level is None:
                 unlocked.append(node.item)
 
-    detail_lines = ocr_roi(ctx, frame, FACTORY_DETAIL_ROI, roi_name="factory_detail")
-    if not green_cells:
-        parsed_detail_stock = parse_factory_detail_stock(detail_lines)
-        for s_item, s_qty in parsed_detail_stock.items():
-            seed_stock[s_item] = max(0, int(s_qty))
-            if s_item not in unlocked:
-                unlocked.append(s_item)
-    live_cap = parse_detail_stock_cap(detail_lines)
-    if live_cap is not None:
-        stock_cap = live_cap
+    if not green_cells or stock_cap is None:
+        detail_lines = ocr_roi(ctx, frame, FACTORY_DETAIL_ROI, roi_name="factory_detail")
+        if not green_cells:
+            parsed_detail_stock = parse_factory_detail_stock(detail_lines)
+            for s_item, s_qty in parsed_detail_stock.items():
+                seed_stock[s_item] = max(0, int(s_qty))
+                if s_item not in unlocked:
+                    unlocked.append(s_item)
+        live_cap = parse_detail_stock_cap(detail_lines)
+        if live_cap is not None:
+            stock_cap = live_cap
     if stock_cap is None:
         stock_cap = proj.native_stock_cap
 
-    queue_lines = ocr_roi(ctx, frame, FACTORY_QUEUE_ROI, roi_name="factory_queue")
     if templates:
         slot_items = identify_queue_slots_self_referenced(frame.frame_bgr, templates)
         for s_item in slot_items:
             if s_item is not None:
                 in_progress[s_item] = in_progress.get(s_item, 0) + 1
     else:
+        queue_lines = ocr_roi(ctx, frame, FACTORY_QUEUE_ROI, roi_name="factory_queue")
         in_progress = parse_named_counts(queue_lines)
     queue_occupied = min(DEFAULT_FACTORY_QUEUE_CAPACITY, sum(in_progress.values()))
 
