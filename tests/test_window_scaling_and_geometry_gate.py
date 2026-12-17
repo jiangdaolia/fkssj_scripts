@@ -126,9 +126,12 @@ def test_normalize_to_ref_frame_without_title_px_defaults_to_ref_title_height() 
     [
         (447.0, 837.0, 894, 1674, False),  # 标准 2x Retina
         (465.0, 870.0, 930, 1740, False),  # 实机放大 1.04x
-        (320.0, 612.0, 640, 1224, False),  # 2x 最小安全下限（画布 640×1136）
+        (486.0, 907.0, 486, 907, False),  # 1x 1080p 实机标准窗（画布 486×863）
+        (447.0, 837.0, 447, 837, False),  # 1x 默认尺寸（画布 447×793）
+        (388.0, 734.0, 388, 734, False),  # 1x 最小安全下限（画布 388×690，实机 486×863 的 80%）
+        (194.0, 389.0, 388, 778, False),  # 2x 最小安全下限（画布 388×690）
         (650.0, 1200.0, 1300, 2400, False),  # 大尺寸无上限
-        (640.0, 1180.0, 640, 1180, False),  # 1x 非 Retina 达标尺寸
+        (640.0, 1180.0, 640, 1180, False),  # 1x 高分屏大窗
         (861.0, 837.0, 1722, 1674, True),  # 展开侧边栏标准尺寸
         (645.5, 639.0, 1291, 1278, True),  # 展开侧边栏等比缩小安全尺寸
         (465.0, 870.0, 0, 0, False),  # 首帧前 w_px/h_px=0 按 2x 逻辑尺寸兜底
@@ -160,23 +163,23 @@ def test_validate_window_geometry_accepts_valid_proportional_sizes(
     res = validate_window_geometry(geom)
     assert res.valid is True, f"Expected valid for {geom}, got {res}"
     assert res.reason_code is None
-    assert res.canvas_w_px >= 640
-    assert res.canvas_h_px >= 1136
+    assert res.canvas_w_px >= 388
+    assert res.canvas_h_px >= 690
 
 
 @pytest.mark.parametrize(
     ("w_pt", "h_pt", "w_px", "h_px", "sidebar_expanded", "expected_code"),
     [
-        # 2x Retina 过小（画布 600×1068 < 640×1136）
-        (300.0, 578.0, 600, 1156, False, "too_small"),
-        # 1x 非 Retina 过小（画布 447×793 < 640×1136）
-        (447.0, 837.0, 447, 837, False, "too_small"),
+        # 2x Retina 过小（画布 360×640 < 388×690）
+        (180.0, 364.0, 360, 728, False, "too_small"),
+        # 1x 非 Retina 过小（画布 360×640 < 388×690）
+        (360.0, 684.0, 360, 684, False, "too_small"),
         # 过窄（画布宽高比 720/1586 = 0.454 < 0.53）
         (360.0, 837.0, 720, 1674, False, "aspect_ratio_out_of_range"),
         # 过宽但未到展开侧栏阈值（1080/1674 = 0.645 <= 0.78，画布比 1080/1586 = 0.681 > 0.60）
         (540.0, 837.0, 1080, 1674, False, "aspect_ratio_out_of_range"),
-        # 展开侧栏但画布高度过小（1120 - 88 = 1032 < 1136）
-        (600.0, 560.0, 1200, 1120, True, "too_small"),
+        # 展开侧栏但画布高度过小（760 - 88 = 672 < 690）
+        (400.0, 380.0, 800, 760, True, "too_small"),
         # 显式标记展开侧栏但整窗宽度不足以容纳 9:16 画布
         (400.0, 837.0, 800, 1674, True, "sidebar_width_insufficient"),
         # 窗口高度不大于顶栏高度
@@ -213,8 +216,8 @@ def test_validate_window_geometry_rejects_too_small_or_distorted_windows(
     assert res.message
     meta = res.to_meta()
     assert meta["reasonCode"] == expected_code
-    assert meta["minCanvasWidthPx"] == 640
-    assert meta["minCanvasHeightPx"] == 1136
+    assert meta["minCanvasWidthPx"] == 388
+    assert meta["minCanvasHeightPx"] == 690
 
 
 def _build_fake_macos_session(
@@ -385,11 +388,11 @@ def test_macos_window_session_capture_passes_dynamic_title_px_and_rejects_invali
     assert int(frame.frame_bgr[REF_TITLE_H - 2, 10, 0]) > 240
     assert tuple(int(v) for v in frame.frame_bgr[REF_TITLE_H + 2, 6]) == (10, 220, 30)
 
-    # 窗口被缩到过小（300×578 pt / 600×1156 px，画布 600×1068 < 640×1136）必须拒绝并抛异常
-    win_state["w_pt"] = 300.0
-    win_state["h_pt"] = 578.0
-    win_state["scale"] = 2.0
-    win_state["raw_bgr"] = _make_canvas_with_top_marker(total_w=600, total_h=1156, title_px=88)
+    # 窗口被缩到过小（1x 360×684 pt / 360×684 px，画布 360×640 < 388×690）必须拒绝并抛异常
+    win_state["w_pt"] = 360.0
+    win_state["h_pt"] = 684.0
+    win_state["scale"] = 1.0
+    win_state["raw_bgr"] = _make_canvas_with_top_marker(total_w=360, total_h=684, title_px=44)
     with pytest.raises(WindowGeometryInvalidError) as exc_info:
         session.capture_frame()
     assert exc_info.value.validation.reason_code == "too_small"
@@ -434,9 +437,10 @@ def test_macos_window_session_stream_rebuilds_on_resize_and_raises_on_invalid_re
     assert fresh is not None
     assert tuple(int(v) for v in fresh.frame_bgr[REF_TITLE_H + 2, 6]) == (10, 220, 30)
 
-    # 流运行中窗口被缩到过小尺寸（280×540 pt）→ 停流并抛 WindowGeometryInvalidError
-    win_state["w_pt"] = 280.0
-    win_state["h_pt"] = 540.0
+    # 流运行中窗口被缩到过小尺寸（1x 360×684 pt / 360×684 px，画布 360×640 < 388×690）→ 停流并抛 WindowGeometryInvalidError
+    win_state["w_pt"] = 360.0
+    win_state["h_pt"] = 684.0
+    win_state["scale"] = 1.0
     with pytest.raises(WindowGeometryInvalidError) as exc_info:
         session.next_stream_frame(timeout_s=0.05)
     assert exc_info.value.validation.reason_code == "too_small"
@@ -509,10 +513,10 @@ async def test_safety_runtime_triggers_window_geometry_invalid_circuit_breaker_o
         title="疯狂水世界",
         x_pt=100.0,
         y_pt=50.0,
-        w_pt=300.0,
-        h_pt=578.0,
-        w_px=600,
-        h_px=1156,
+        w_pt=180.0,
+        h_pt=364.0,
+        w_px=360,
+        h_px=728,
         sidebar_expanded=False,
     )
     runtime, bundle, db, aid = await _build_safety_runtime_fixture(tmp_path, geom=small_geom)
@@ -535,8 +539,8 @@ async def test_safety_runtime_triggers_window_geometry_invalid_circuit_breaker_o
     err_ev = next(ev for ev in events if ev.get("meta", {}).get("faultCode") == "WINDOW_GEOMETRY_INVALID")
     assert err_ev["meta"]["faultCode"] == "WINDOW_GEOMETRY_INVALID"
     assert err_ev["meta"]["reasonCode"] == "too_small"
-    assert err_ev["meta"]["canvasWidthPx"] == 600
-    assert err_ev["meta"]["minCanvasWidthPx"] == 640
+    assert err_ev["meta"]["canvasWidthPx"] == 360
+    assert err_ev["meta"]["minCanvasWidthPx"] == 388
 
 
 async def test_safety_runtime_catches_window_geometry_invalid_error_during_capture(
@@ -546,7 +550,7 @@ async def test_safety_runtime_catches_window_geometry_invalid_error_during_captu
     from backend.vision.hud_gate import FaultCode
     from backend.vision.ports import WindowGeometryInvalidError, validate_window_geometry
 
-    # 逻辑 pt 看起来是 447×837（未测像素前按 2x 估算合法），截帧时才发现 1x 像素 447×837 过小
+    # 逻辑 pt 看起来是 360×684（未测像素前按 2x 估算 720×1280 合法），截帧时才发现 1x 像素 360×684（画布 360×640）过小
     unmeasured_geom = WindowGeometry(
         window_id=11,
         pid=476,
@@ -554,8 +558,8 @@ async def test_safety_runtime_catches_window_geometry_invalid_error_during_captu
         title="疯狂水世界",
         x_pt=100.0,
         y_pt=50.0,
-        w_pt=447.0,
-        h_pt=837.0,
+        w_pt=360.0,
+        h_pt=684.0,
         w_px=0,
         h_px=0,
         sidebar_expanded=False,
@@ -569,10 +573,10 @@ async def test_safety_runtime_catches_window_geometry_invalid_error_during_captu
         title="疯狂水世界",
         x_pt=100.0,
         y_pt=50.0,
-        w_pt=447.0,
-        h_pt=837.0,
-        w_px=447,
-        h_px=837,
+        w_pt=360.0,
+        h_pt=684.0,
+        w_px=360,
+        h_px=684,
         sidebar_expanded=False,
     )
     invalid_val = validate_window_geometry(measured_1x)
@@ -695,21 +699,21 @@ def test_window_geometry_invalid_error_is_fatal_passthrough_for_scheduler_and_ex
 
 
 def test_macos_window_session_stream_callback_rejects_cross_dpi_invalid_frame_and_avoids_resize_race() -> None:
-    """Spec Review #2: 流回调遇到跨 DPI 跌破 640×1136 的非法帧必须报错并停流，且改尺寸重建前绝不提前污染流几何。"""
+    """Spec Review #2: 流回调遇到跨 DPI 跌破 388×690 的非法帧必须报错并停流，且改尺寸重建前绝不提前污染流几何。"""
     from backend.vision.ports import WindowGeometryInvalidError
 
-    raw_init = _make_canvas_with_top_marker(total_w=894, total_h=1674, title_px=88, marker_h=32, marker_w=32)
+    raw_init = _make_canvas_with_top_marker(total_w=720, total_h=1368, title_px=88, marker_h=32, marker_w=32)
     win_state: dict[str, object] = {
-        "w_pt": 447.0,
-        "h_pt": 837.0,
+        "w_pt": 360.0,
+        "h_pt": 684.0,
         "scale": 2.0,
         "raw_bgr": raw_init,
     }
     session = _build_fake_macos_session(win_state=win_state)
     session.start_stream(fps=6.0)
 
-    # 模拟窗口拖到 1x 外接屏：逻辑 pt 仍是 447×837，但流帧像素突然跌成 447×837（画布 447×793 < 640×1136）
-    raw_1x_small = _make_canvas_with_top_marker(total_w=447, total_h=837, title_px=44)
+    # 模拟窗口拖到 1x 外接屏：逻辑 pt 仍是 360×684，但流帧像素突然跌成 360×684（画布 360×640 < 388×690）
+    raw_1x_small = _make_canvas_with_top_marker(total_w=360, total_h=684, title_px=44)
     with pytest.raises(WindowGeometryInvalidError) as exc_info:
         session.push_stream_frame_bgr(raw_1x_small, timestamp_s=3.0)
     assert exc_info.value.validation.reason_code == "too_small"
@@ -771,10 +775,10 @@ async def test_safety_runtime_revalidates_geometry_on_takeover_retry_before_seco
             title="疯狂水世界",
             x_pt=100.0,
             y_pt=50.0,
-            w_pt=300.0,
-            h_pt=578.0,
-            w_px=600,
-            h_px=1156,
+            w_pt=180.0,
+            h_pt=364.0,
+            w_px=360,
+            h_px=728,
             sidebar_expanded=False,
             z_occluded_by=["OtherApp:遮挡"],
         )
