@@ -620,6 +620,7 @@ class TaskExecutionContext:
     # 当前任务与只读协作调度钩子
     current_task_id: str | None = None
     active_panel_peers: tuple[str, ...] = ()
+    dry_run: bool = False
     last_clean_hud_frame: Any = None
     _preempt_check_fn: Callable[[], bool] | None = field(default=None, repr=False)
     _dwell_start_fn: Callable[[int | None], None] | None = field(default=None, repr=False)
@@ -649,6 +650,7 @@ class TaskExecutionContext:
         clock_fn: Callable[[], int] | None = None,
         module_id: str | None = None,
         window_title: str = "",
+        dry_run: bool = False,
         factory_progress_store: Any = None,
         factory_progress_state: Any = None,
     ) -> TaskExecutionContext:
@@ -685,6 +687,7 @@ class TaskExecutionContext:
             runtime_state=dict(runtime_state or {}),
             pending_redeem_codes=tuple(dict(c) for c in pending_redeem_codes),
             window_title=str(window_title or ""),
+            dry_run=bool(dry_run),
             factory_progress_store=factory_progress_store,
             factory_progress_state=factory_progress_state,
         )

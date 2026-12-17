@@ -117,6 +117,7 @@ class SharedResourceLedger:
         self._stock: dict[str, int] = {}
         self._in_progress: dict[str, int] = {}
         self._free_slots_by_building: dict[str, int] = {}
+        self._seed_stock_cap: int | None = None
         self._effective_instant_items: set[str] = set()
         self._raw_full_items: set[str] = set()
         self._stock_capped_items: set[str] = set()
@@ -159,6 +160,22 @@ class SharedResourceLedger:
     @property
     def free_slots_by_building(self) -> dict[str, int]:
         return dict(self._free_slots_by_building)
+
+    @property
+    def seed_stock_cap(self) -> int | None:
+        return self._seed_stock_cap
+
+    def set_seed_stock_cap(self, seed_stock_cap: int | None) -> TopologicalGapPlan:
+        """同步选种厂实测动态种子库存上限并立即重算空闲满仓缺口与全量账本。"""
+        normalized = (
+            max(1, int(seed_stock_cap))
+            if (seed_stock_cap is not None and int(seed_stock_cap) > 0)
+            else None
+        )
+        if self._seed_stock_cap == normalized and self._gap_plan is not None:
+            return self._gap_plan
+        self._seed_stock_cap = normalized
+        return self.recompute()
 
     @property
     def gap_plan(self) -> TopologicalGapPlan | None:
@@ -219,6 +236,7 @@ class SharedResourceLedger:
         effective_instant_items: Iterable[str] | None = None,
         raw_full_items: Iterable[str] | None = None,
         stock_capped_items: Iterable[str] | None = None,
+        seed_stock_cap: int | None = None,
         notify_factory_progress: bool = True,
     ) -> TopologicalGapPlan:
         if stock is not None:
@@ -253,6 +271,8 @@ class SharedResourceLedger:
             self._stock_capped_items = {
                 str(x).strip() for x in stock_capped_items if str(x).strip()
             }
+        if seed_stock_cap is not None and int(seed_stock_cap) > 0:
+            self._seed_stock_cap = max(1, int(seed_stock_cap))
         return self.recompute()
 
     def _discard_ancestors_no_progress(self, child_item: str) -> None:
@@ -727,7 +747,7 @@ class SharedResourceLedger:
                 return False
         elif node.category == "crop":
             frm = self._projection.farm
-            if not (frm.enabled and frm.planting_enabled and frm.plant_mode in ("demand", "custom")):
+            if not (frm.enabled and frm.planting_enabled):
                 return False
 
         sched_supply = [
@@ -950,6 +970,7 @@ class SharedResourceLedger:
             reservation_sources_override=res_keys,
             opportunistic_free_only_sources=opportunistic_tasks,
             universal_request_sources=universal_tasks,
+            seed_stock_cap=self._seed_stock_cap,
         )
 
     def recompute(self) -> TopologicalGapPlan:

@@ -1368,6 +1368,21 @@ def run_task_command(
             trajectory_logger=trajectory_logger,
         )
 
+        # 非 dry-run 实机单跑前自动将微信小游戏窗口激活置前，避免左侧快捷栏被终端/浏览器遮挡
+        if not dry_run and not hasattr(active_ports.window, "_frames"):
+            cur_geom = active_ports.window.locate_window(args.title)
+            if cur_geom is not None:
+                is_front_fn = getattr(active_ports.window, "is_game_window_frontmost", None)
+                need_raise = True
+                if callable(is_front_fn):
+                    try:
+                        need_raise = not bool(is_front_fn(cur_geom))
+                    except TypeError:
+                        need_raise = not bool(is_front_fn())
+                if need_raise:
+                    active_ports.window.raise_window(cur_geom)
+                    active_ports.clock.sleep(0.35)
+
         # 启动键鼠人工退让与全局急停监控
         active_ports.activity_monitor.start()
         monitor_started = True

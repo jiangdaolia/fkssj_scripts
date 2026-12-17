@@ -1,12 +1,25 @@
-"""基地农作物收割与三模式补种模块（`island.farm`）。
+"""基地农作物收割与三模式精准混种/同种全扫补种模块（`island.farm`，ADR-0014 / ADR-0017）。
 
-独立职责（ADR-0002 / ADR-0006 / ADR-0007 / ADR-0009）：
-1. 前置收割（`island.farm:harvest`）：读取 SQLite 持久化播种地块台账（单块 5 份，
-   冷启动未知云朵保守按 0 计），执行镰刀拖拽成熟收割并读取作物/作物种子库存写入 `CycleContext`；
-   面板空识别时按当前会话局部降级农田而不触发全局熔断。
-2. 农田补种（`island.farm:replant`）：释放已收割最旧地块台账后，按 `demand / custom / automatic`
-   三模式执行贝塞尔拖拽补种（严禁触碰 `farm_auto_plant_vip`），同步更新 `CycleContext.stock/in_progress` 并落盘台账。
-3. 卡片投影（「农田」）：原生投射种植状态、作物/种子网格及 `farm_planted_plots` 播种地块台账表。
+独立职责：
+1. 前置收割（`island.farm:harvest`）：经共享入口（装备厂视口复位 + 农田居中平移 +
+   5 点安全农田核探查 + 未解锁田三重过滤 + 误入周边建筑立即红返回退出）进入农田，
+   使用校准后的 7 道蛇形镰刀路径（`FARM_SICKLE_Z_PATH_PRIMARY/SECONDARY`）收割熟田，
+   读取左上角农作物库存与红条满仓标记（`crop_full_flags`）写入 `FACT_FARM_PLOTS`；
+   满仓导致熟田收割零增量时静默跳过不误降级。
+2. 农田补种（`island.farm:replant`，默认 `P3`）：
+   - 双模式自适应：同波次 `FactStore` 已有新鲜 `FACT_FACTORY_SNAPSHOT` 时零点击复用选种厂
+     实时种子库存、动态 `stock_cap` 与已解锁列表，由 `island.factory:produce` 衔接排产；
+     独立单跑（`StandaloneTaskRunner` / `cli.py run-task`）或工厂总开关关闭但开启借用
+     （`seedFactory`）时，自动调用单座选种厂直连原语（`collect_and_scan_seed_factory_only`
+     收种建账 → 农田补种 → `produce_seed_factory_only` 三层回填空槽），绝不触碰另外 12 座厂；
+   - 复用纯领域规划器 `plan_farm_replant` 执行 `demand` / `custom` / `automatic` 三模式规划、
+     双判满仓停种（动态上限 `stock_cap × 5` 或左上角红条任一命中即停）与在田生长抵扣；
+   - 多品种混种或少量补差走逐块精准拖拽（3×6 托盘安全偏移 + 翻页 → `FARM_SELECTED_PLOT_CENTER_PT`
+     → 正交证据 → 单块即时落盘与安全检查点）；全部剩余空地仅需单一品种时自动切换至校准后的
+     农田 Z 字路径（`FARM_SICKLE_Z_PATH_PRIMARY`）一趟全扫提速；
+   - 退场严格先验 `check_clean_hud`，未自动退回才点击上方安全空白 `FARM_SAFE_DISMISS_PT (447, 320)`。
+3. 卡片投影（「农田」）：投射满仓/红条标记、本轮收割/混种明细、选种厂协同模式、播种策略
+   与 `farm_planted_plots` 播种地块台账表。
 """
 
 from __future__ import annotations
@@ -14,7 +27,9 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 import math
 import re
-from typing import Any
+from typing import Any, Literal
+
+import numpy as np
 
 from backend.engine.core.context import CycleContext, TaskExecutionContext
 from backend.engine.core.contracts import (
@@ -38,12 +53,76 @@ from backend.engine.core.contracts import (
     TaskRole,
     WithdrawReason,
 )
-from backend.engine.core.executor import (
-    DEFAULT_MAX_CONSECUTIVE_NO_CHANGE,
+from backend.engine.core.executor import DEFAULT_MAX_CONSECUTIVE_NO_CHANGE
+from backend.engine.farm_replant_planner import (
+    FarmReplantPlan,
+    plan_farm_replant,
 )
 from backend.engine.mock_engine import format_shanghai_datetime
+from backend.engine.modules.island._farm_grid import (
+    FARM_MAX_COLUMNS,
+    FARM_NEIGHBOR_NW_PT,
+    FARM_NEIGHBOR_SW_PT,
+    FARM_PLOT1_ANCHOR_PT,
+    FARM_PLOTS_PER_COLUMN,
+    FarmLatticeState,
+    is_live_lattice_walk_supported,
+    is_neighbor_target_locked_on_hud,
+)
+from backend.engine.modules.island._farm_vision import (
+    FARM_CAMERA_PAN_END_PT,
+    FARM_CAMERA_PAN_START_PT,
+    FARM_ENTRY_PT,
+    FARM_GROWING_SPEEDUP_KEYWORDS,
+    FARM_HARVEST_PROMPT_KEYWORDS,
+    FARM_HEADER_ROI,
+    FARM_LABEL_OCR_ROI,
+    FARM_LOCKED_PLOT_KEYWORDS,
+    FARM_PLANT_PROMPT_KEYWORDS,
+    FARM_PLANT_SELECTED_PLOT_DROP_PTS,
+    FARM_PLOT_ISOMETRIC_STEP_SE,
+    FARM_PLOT_ISOMETRIC_STEP_SW,
+    FARM_PLOT_LABEL_TO_BODY_OFFSET,
+    FARM_PLOT_PROBE_PTS,
+    FARM_POST_PLANT_NEIGHBOR_PROBE_PTS,
+    FARM_PROMPT_ROI,
+    FARM_SAFE_DISMISS_PT,
+    FARM_SEED_STOCK_ROI,
+    FARM_SEED_TRAY_LAYOUT,
+    FARM_SELECTED_PLOT_CENTER_PT,
+    FARM_SICKLE_DRAG_END_PT,
+    FARM_SICKLE_DRAG_START_PT,
+    FARM_SICKLE_Z_PATH_PRIMARY,
+    FARM_SICKLE_Z_PATH_SECONDARY,
+    FARM_STOCK_ROI,
+    FARM_TOPLEFT_CROP_BAR_ROI,
+    LIVE_DEFAULT_FARM_PLOT_COUNT,
+    FarmPlotLabelScan,
+    FarmSeedTrayLayout,
+    compute_dynamic_crop_caps,
+    detect_farm_plot_labels,
+    detect_topleft_crop_bar_full_crops,
+    farm_plot_body_point,
+    has_locked_plot_cost_capsules,
+    is_empty_plot_plant_panel,
+    is_growing_plot_text,
+    is_locked_farm_plot_body,
+    is_locked_farm_plot_text,
+    judge_crop_full,
+    parse_topleft_crop_bar_with_full_flags,
+    seed_tray_page_count,
+    seed_tray_slot_position,
+    seed_tray_swipe_plan,
+)
+from backend.engine.modules.island._seed_factory import (
+    FACTORY_TITLE_ROI,
+    SEED_FACTORY_OFFICIAL_NAME,
+    SeedFactoryScanResult,
+    collect_and_scan_seed_factory_only,
+    parse_factory_title,
+    produce_seed_factory_only,
+)
 from backend.engine.modules.island._supply_helpers import (
-    EQUIP_SHORTCUT_PT,
     FARM_WAVE_STATE_KEY,
     RED_BACK_PT,
     SHORTAGE_MODAL_CLOSE_X_PT,
@@ -52,14 +131,17 @@ from backend.engine.modules.island._supply_helpers import (
     extract_free_working_stock,
     live_now_ms,
     ocr_roi,
+    parse_duration_seconds,
     parse_named_counts,
     raise_if_interrupted,
     require_ports,
+    reset_stage1_equip_camera,
     safe_click,
     safe_drag,
     sleep_interruptible,
 )
 from backend.engine.pipeline_types import (
+    FactoryBuildingSnapshot,
     FarmHarvestSnapshot,
     FarmPlantingRecord,
     FarmReplantResult,
@@ -67,98 +149,44 @@ from backend.engine.pipeline_types import (
 from backend.engine.recipe_dag import (
     CANONICAL_CROP_ORDER,
     DEFAULT_CROP_YIELD_PER_PLOT,
+    DEFAULT_NATIVE_STOCK_CAP,
 )
 from backend.engine.safety_runtime import DegradedBuildingRecord
 from backend.engine.scheduling_projector import project_scheduling_config
 from backend.vision.ports import CapturedFrame, OcrLine
 
 FACT_FARM_PLOTS: str = "island.farm:plots"
+FACT_FACTORY_SNAPSHOT: str = "island.factory:snapshot"
 _STAGE1_CAMERA_RESET_KEY = "_island_stage1_camera_reset_done"
+_FARM_CAMERA_PAN_DONE_KEY = "_island_farm_camera_pan_done"
 _FARM_LAST_FRAME_KEY = "island.farm:_last_frame"
 
-# 基准 894×1674 坐标系 ROI 与安全交互点（零触碰 farm_auto_plant_vip 等 10 类付费硬黑名单）
-FARM_ENTRY_PT: tuple[float, float] = (250.0, 1180.0)
-FARM_SAFE_DISMISS_PT: tuple[float, float] = (447.0, 320.0)
-FARM_SICKLE_DRAG_START_PT: tuple[float, float] = (447.0, 1440.0)
-FARM_SICKLE_DRAG_END_PT: tuple[float, float] = (380.0, 1120.0)
-
-FARM_SICKLE_Z_PATH_PRIMARY: tuple[tuple[float, float], ...] = (
-    (220.0, 1380.0),
-    (90.0, 1120.0),
-    (420.0, 1090.0),
-    (80.0, 1000.0),
-    (620.0, 960.0),
-    (110.0, 860.0),
-    (640.0, 850.0),
-    (240.0, 740.0),
-    (640.0, 760.0),
-    (420.0, 680.0),
-)
-FARM_SICKLE_Z_PATH_SECONDARY: tuple[tuple[float, float], ...] = (
-    (220.0, 1380.0),
-    (70.0, 1060.0),
-    (360.0, 880.0),
-    (630.0, 780.0),
-    (200.0, 720.0),
-    (630.0, 890.0),
-    (240.0, 1120.0),
-    (560.0, 1020.0),
+_WRONG_BUILDING_TITLE_KEYWORDS: tuple[str, ...] = (
+    "装备",
+    "仓库",
+    "大厅",
+    "英雄",
+    "商店",
+    "招募",
+    "训练营",
+    "冶炼厂",
+    "研发",
+    "医院",
+    "码头",
+    "指挥",
 )
 
-FARM_HEADER_ROI: tuple[int, int, int, int] = (120, 720, 760, 810)
-FARM_PROMPT_ROI: tuple[int, int, int, int] = (180, 1200, 720, 1275)
-FARM_TOPLEFT_CROP_BAR_ROI: tuple[int, int, int, int] = (40, 225, 160, 520)
-FARM_STOCK_ROI: tuple[int, int, int, int] = (80, 1160, 720, 1290)
-FARM_SEED_STOCK_ROI: tuple[int, int, int, int] = (80, 1290, 720, 1430)
-
-LIVE_DEFAULT_FARM_PLOT_COUNT = 4
-
+# 基准 894×1674 坐标系 ROI 与安全交互点（与 `_farm_vision` 保持单一真值源同源派生）
 FARM_SEED_BAG_PTS: dict[str, tuple[float, float]] = {
-    "小麦": (96.0, 1365.0),
-    "玉米": (200.0, 1365.0),
-    "土豆": (304.0, 1365.0),
-    "番茄": (408.0, 1365.0),
-    "胡萝卜": (512.0, 1365.0),
-    "卷心菜": (616.0, 1365.0),
-    "大豆": (96.0, 1455.0),
-    "南瓜": (200.0, 1455.0),
-    "辣椒": (304.0, 1455.0),
-    "茄子": (408.0, 1455.0),
-    "花菜": (512.0, 1455.0),
-    "可可豆": (616.0, 1455.0),
-    "橡胶": (96.0, 1545.0),
+    crop: seed_tray_slot_position(crop)[:2] for crop in CANONICAL_CROP_ORDER
 }
-
-FARM_PLOT_TARGET_PTS: tuple[tuple[float, float], ...] = (
-    (150.0, 1080.0),
-    (230.0, 1080.0),
-    (310.0, 1080.0),
-    (390.0, 1080.0),
-    (150.0, 1140.0),
-    (230.0, 1140.0),
-    (310.0, 1140.0),
-    (390.0, 1140.0),
-    (190.0, 1040.0),
-    (270.0, 1040.0),
-    (350.0, 1040.0),
-    (430.0, 1040.0),
-)
+FARM_PLOT_TARGET_PTS: tuple[tuple[float, float], ...] = FARM_PLANT_SELECTED_PLOT_DROP_PTS
 
 
 def parse_topleft_crop_bar(lines: list[OcrLine]) -> dict[str, int]:
-    """解析点开农田后左上角头像下方自动切换的农作物库存栏（按小麦/玉米/土豆/番茄…顺序）。"""
-    numeric_rows: list[tuple[int, int, int]] = []
-    for idx, line in enumerate(lines):
-        txt = line.text.strip().replace(",", "")
-        if not txt or not re.match(r"^\d+$", txt):
-            continue
-        y_order = line.bbox[1] if line.bbox != (0, 0, 0, 0) else idx * 40
-        numeric_rows.append((y_order, idx, int(txt)))
-    numeric_rows.sort(key=lambda item: (item[0], item[1]))
-    crops: dict[str, int] = {}
-    for crop_name, (_y, _i, qty) in zip(CANONICAL_CROP_ORDER, numeric_rows):
-        crops[crop_name] = max(0, qty)
-    return crops
+    """解析点开农田后左上角头像下方自动切换的农作物库存栏（按行槽位映射到 canonical 顺序）。"""
+    counts, _full_flags = parse_topleft_crop_bar_with_full_flags(None, lines)
+    return counts
 
 
 def _legacy_ctx(ctx: TaskExecutionContext | CycleContext) -> CycleContext | None:
@@ -179,12 +207,16 @@ def _post_click_settle_s(ctx: TaskExecutionContext | CycleContext) -> float:
     return 0.0
 
 
-def _resolve_farm_cfg(ctx_or_view: Any) -> Any:
+def _resolve_projection_farm(ctx_or_view: Any) -> Any:
     proj = getattr(ctx_or_view, "projection", None)
     if proj is not None:
-        return proj.farm
+        return proj
     cfg = getattr(ctx_or_view, "desired_config", None)
-    return project_scheduling_config(cfg or {}).farm
+    return project_scheduling_config(cfg or {})
+
+
+def _resolve_farm_cfg(ctx_or_view: Any) -> Any:
+    return _resolve_projection_farm(ctx_or_view).farm
 
 
 def _safe_click_farm(
@@ -257,21 +289,41 @@ def _dismiss_shortage_modal_farm(
 
 
 def _ensure_stage1_camera_reset_farm(ctx: TaskExecutionContext | CycleContext) -> None:
-    if ctx.get_module_output(_STAGE1_CAMERA_RESET_KEY):
+    if ctx.get_module_output(_STAGE1_CAMERA_RESET_KEY) or ctx.get_module_output(
+        _FARM_CAMERA_PAN_DONE_KEY
+    ):
         return
-    _safe_click_farm(
+    reset_stage1_equip_camera(
         ctx,
-        EQUIP_SHORTCUT_PT[0],
-        EQUIP_SHORTCUT_PT[1],
-        label="stage1:equip_camera_reset",
+        click_fn=_safe_click_farm,
+        base_settle=_post_click_settle_s(ctx),
+        dismiss_pt=FARM_SAFE_DISMISS_PT,
     )
-    _safe_click_farm(
+
+
+def _ensure_farm_camera_pan(ctx: TaskExecutionContext | CycleContext) -> None:
+    """装备厂视口复位后将镜头居中平移至安全农田核（每波复位后执行一次）。"""
+    if ctx.get_module_output(_FARM_CAMERA_PAN_DONE_KEY):
+        return
+    base_settle = _post_click_settle_s(ctx)
+    is_live_settle = base_settle > 0.0
+    _safe_drag_farm(
         ctx,
-        RED_BACK_PT[0],
-        RED_BACK_PT[1],
-        label="stage1:equip_reset_back",
+        FARM_CAMERA_PAN_START_PT[0],
+        FARM_CAMERA_PAN_START_PT[1],
+        FARM_CAMERA_PAN_END_PT[0],
+        FARM_CAMERA_PAN_END_PT[1],
+        label="task:farm:camera_pan",
+        settle_s=max(0.45, base_settle) if is_live_settle else base_settle,
     )
-    ctx.set_module_output(_STAGE1_CAMERA_RESET_KEY, True)
+    # 镜头已从装备厂平移至农田，必须清零装备厂锚点标志，防止后续工厂/选种厂跳过复位直接盲点
+    ctx.set_module_output(_STAGE1_CAMERA_RESET_KEY, False)
+    ctx.set_module_output(_FARM_CAMERA_PAN_DONE_KEY, True)
+
+
+def _invalidate_farm_camera_state(ctx: TaskExecutionContext | CycleContext) -> None:
+    ctx.set_module_output(_STAGE1_CAMERA_RESET_KEY, False)
+    ctx.set_module_output(_FARM_CAMERA_PAN_DONE_KEY, False)
 
 
 def _extract_free_working_stock_farm(
@@ -350,11 +402,274 @@ def _resolve_farm_plots_fact(
                 raw_fact.get("growing_crop_yield_from_ledger", {}) or {}
             ),
             degraded=bool(raw_fact.get("degraded", False)),
+            crop_full_flags={
+                str(k): bool(v)
+                for k, v in (
+                    raw_fact.get("crop_full_flags", raw_fact.get("cropFullFlags", {})) or {}
+                ).items()
+            },
+            locked_plots_skipped=int(
+                raw_fact.get("locked_plots_skipped", raw_fact.get("lockedPlotsSkipped", 0))
+                or 0
+            ),
         )
     out_snap = ctx.get_module_output("island.farm:harvest")
     if isinstance(out_snap, FarmHarvestSnapshot):
         return out_snap
     return FarmHarvestSnapshot(enabled=farm_cfg.enabled)
+
+
+def _resolve_fresh_factory_seed_fact(
+    ctx: TaskExecutionContext | CycleContext,
+) -> dict[str, Any] | None:
+    """检查同波次 FactStore 是否有新鲜 FACT_FACTORY_SNAPSHOT 并零点击提取选种厂种子事实。"""
+    fact_store = getattr(ctx, "fact_store", None)
+    if fact_store is None:
+        return None
+    is_fresh_fn = getattr(fact_store, "is_fresh", None)
+    if callable(is_fresh_fn):
+        if not is_fresh_fn(
+            FACT_FACTORY_SNAPSHOT,
+            now_ms=live_now_ms(ctx),  # type: ignore[arg-type]
+            day_key=ctx.day_key,
+        ):
+            return None
+    raw_snap = (
+        fact_store.get_value(FACT_FACTORY_SNAPSHOT)
+        if hasattr(fact_store, "get_value")
+        else None
+    )
+    if not isinstance(raw_snap, Mapping):
+        return None
+
+    seed_stock: dict[str, int] = {}
+    stock_cap: int | None = None
+    unlocked_seeds: tuple[str, ...] = ()
+
+    factories_map = raw_snap.get("factories")
+    if isinstance(factories_map, Mapping):
+        sf_entry = factories_map.get(SEED_FACTORY_OFFICIAL_NAME)
+        if isinstance(sf_entry, FactoryBuildingSnapshot):
+            seed_stock.update({str(k): max(0, int(v)) for k, v in sf_entry.stock.items()})
+            if sf_entry.stock_cap is not None and int(sf_entry.stock_cap) > 0:
+                stock_cap = int(sf_entry.stock_cap)
+        elif isinstance(sf_entry, Mapping):
+            raw_s = sf_entry.get("stock")
+            if isinstance(raw_s, Mapping):
+                seed_stock.update({str(k): max(0, int(v)) for k, v in raw_s.items()})
+            raw_cap = sf_entry.get("stock_cap", sf_entry.get("stockCap"))
+            if raw_cap is not None and int(raw_cap) > 0:
+                stock_cap = int(raw_cap)
+
+    raw_caps_map = raw_snap.get("stock_cap_by_building")
+    if isinstance(raw_caps_map, Mapping):
+        sf_cap = raw_caps_map.get(SEED_FACTORY_OFFICIAL_NAME)
+        if sf_cap is not None and int(sf_cap) > 0:
+            stock_cap = int(sf_cap)
+    raw_seed_cap = raw_snap.get("seed_stock_cap", raw_snap.get("seedStockCap"))
+    if raw_seed_cap is not None and int(raw_seed_cap) > 0:
+        stock_cap = int(raw_seed_cap)
+
+    raw_unlocked = raw_snap.get("unlocked_items_by_building")
+    if isinstance(raw_unlocked, Mapping):
+        sf_unlocked = raw_unlocked.get(SEED_FACTORY_OFFICIAL_NAME)
+        if sf_unlocked:
+            cleaned = [str(s).strip() for s in sf_unlocked if str(s).strip()]
+            if isinstance(sf_unlocked, (set, frozenset)):
+                canonical_seed_order = tuple(f"{c}种子" for c in CANONICAL_CROP_ORDER)
+                cleaned.sort(
+                    key=lambda s: (
+                        canonical_seed_order.index(s)
+                        if s in canonical_seed_order
+                        else 999,
+                        s,
+                    )
+                )
+            unlocked_seeds = tuple(cleaned)
+
+    return {
+        "fresh": True,
+        "seed_stock": seed_stock,
+        "stock_cap": stock_cap,
+        "unlocked_seeds": unlocked_seeds,
+    }
+
+
+def _should_self_manage_seed_factory(
+    ctx: TaskExecutionContext | CycleContext,
+    fresh_factory_fact: Mapping[str, Any] | None,
+) -> bool:
+    """无新鲜工厂前置事实时，判断是否启动独立单跑/工厂关停自给自足选种厂原语。"""
+    if fresh_factory_fact is not None:
+        return False
+    if ctx.ports is None:
+        return False
+    if bool(getattr(ctx, "dry_run", False) or ctx.get_output("_pipeline_dry_run")):
+        return False
+    proj = _resolve_projection_farm(ctx)
+    farm_cfg = proj.farm
+    sf_cfg = proj.factory.seed_factory
+    return bool(
+        farm_cfg.use_seed_factory_on_shortage
+        or sf_cfg.regular_cap_restock_enabled
+        or sf_cfg.per_seed_restock_enabled
+    )
+
+
+def _observe_crop_stock_to_ledger(
+    ctx: TaskExecutionContext | CycleContext,
+    crop_stock: Mapping[str, Any] | None,
+) -> None:
+    if ctx.ledger is None or not crop_stock:
+        return
+    for crop_name, qty in crop_stock.items():
+        ctx.ledger.observe_live_stock(str(crop_name), max(0, int(qty)))
+
+
+def _sync_seed_factory_scan_to_ledger(
+    ctx: TaskExecutionContext | CycleContext,
+    scan: SeedFactoryScanResult,
+) -> None:
+    """将单座选种厂直连扫描得到的实时种子库存、在产、动态上限与绿洲原种增量回写至共享账本。"""
+    if ctx.ledger is None:
+        return
+    if not scan.visited_buildings:
+        return
+    merged_stock = dict(ctx.ledger.stock)
+    changed = False
+    for seed_name, qty in scan.seed_stock.items():
+        merged_stock[seed_name] = max(0, int(qty))
+        changed = True
+    if scan.oasis_seed_owned is not None:
+        merged_stock["绿洲原种"] = max(0, int(scan.oasis_seed_owned))
+        changed = True
+    merged_in_prog = dict(ctx.ledger.in_progress)
+    for seed_name, qty in scan.in_progress.items():
+        merged_in_prog[seed_name] = max(0, int(qty))
+        changed = True
+    free_slots = dict(ctx.ledger.free_slots_by_building)
+    free_slots[SEED_FACTORY_OFFICIAL_NAME] = max(0, int(scan.free_slots))
+    live_cap = scan.stock_cap if (scan.stock_cap is not None and scan.stock_cap > 0) else None
+    if (
+        changed
+        or SEED_FACTORY_OFFICIAL_NAME not in ctx.ledger.free_slots_by_building
+        or (live_cap is not None and getattr(ctx.ledger, "seed_stock_cap", None) != live_cap)
+    ):
+        ctx.ledger.set_inventory_snapshot(
+            stock=merged_stock,
+            in_progress=merged_in_prog,
+            free_slots_by_building=free_slots,
+            seed_stock_cap=live_cap,
+        )
+
+
+def _extract_farm_plant_ocr_snapshot(
+    parsed: Mapping[str, Any],
+    seed_item: str,
+) -> tuple[int | None, int | None, bool]:
+    """提取农田播种前后对比所需的 3 路 OCR 观测状态（种子余量、空地数、种植提示态）。"""
+    seed_ocr = parsed.get("seed_stock", {}).get(seed_item)
+    empty_ocr = (
+        int(parsed["empty_plots"])
+        if parsed.get("empty_m") is not None
+        else None
+    )
+    is_plant_prompt = bool(parsed.get("is_live_plant_prompt", False))
+    return seed_ocr, empty_ocr, is_plant_prompt
+
+
+def _evaluate_farm_plant_evidence(
+    ctx: TaskExecutionContext,
+    *,
+    post_frame: CapturedFrame,
+    crop_name: str,
+    seed_item: str,
+    pre_snapshot: tuple[int | None, int | None, bool],
+    planned_count: int = 1,
+    is_z_sweep: bool = False,
+) -> tuple[bool, Mapping[str, Any], int, ActionEvidence | None]:
+    """公共农田播种后置 OCR 采集与 4 路正交 `ActionEvidence` 构造（供 Z 字全扫与逐块混种共用）。"""
+    pre_seed_ocr, pre_empty_ocr, pre_is_plant_prompt = pre_snapshot
+    auto_returned = _is_frame_clean_hud(ctx, post_frame)
+    post_parsed: Mapping[str, Any] = (
+        {} if auto_returned else _read_farm_panel_ocr(ctx, post_frame)
+    )
+    post_seed_ocr, post_empty_ocr, post_is_plant_prompt = (
+        (None, None, False)
+        if auto_returned
+        else _extract_farm_plant_ocr_snapshot(post_parsed, seed_item)
+    )
+
+    planted_count = 0
+    ev: ActionEvidence | None = None
+    if auto_returned:
+        planted_count = planned_count if is_z_sweep else 1
+        ev = ActionEvidence(
+            kind="farm_plant_z_sweep_auto_return_hud" if is_z_sweep else "farm_plant_auto_return_hud",
+            summary=(
+                f"同种 Z 字全扫播种 {crop_name}×{planted_count} 块并自动退回主界面"
+                if is_z_sweep
+                else f"播种 {crop_name} 完成并自动退回主界面"
+            ),
+            before="farm_panel",
+            after="clean_hud",
+            delta=planted_count,
+            frame_id=post_frame.frame_id,
+        )
+    elif (
+        pre_seed_ocr is not None
+        and post_seed_ocr is not None
+        and post_seed_ocr < pre_seed_ocr
+    ):
+        raw_delta = pre_seed_ocr - post_seed_ocr
+        planted_count = min(planned_count, raw_delta) if is_z_sweep else 1
+        ev = ActionEvidence(
+            kind="farm_plant_z_sweep_seed_delta" if is_z_sweep else "farm_seed_stock_delta",
+            summary=(
+                f"同种 Z 字全扫播种 {crop_name} 扣减 {seed_item} ({pre_seed_ocr}->{post_seed_ocr})"
+                if is_z_sweep
+                else f"播种 {crop_name} 扣减 {seed_item} ({pre_seed_ocr}->{post_seed_ocr})"
+            ),
+            before=pre_seed_ocr,
+            after=post_seed_ocr,
+            delta=planted_count if is_z_sweep else raw_delta,
+            frame_id=post_frame.frame_id,
+        )
+    elif (
+        pre_empty_ocr is not None
+        and post_empty_ocr is not None
+        and post_empty_ocr < pre_empty_ocr
+    ):
+        raw_delta = pre_empty_ocr - post_empty_ocr
+        planted_count = min(planned_count, raw_delta) if is_z_sweep else 1
+        ev = ActionEvidence(
+            kind="farm_plant_z_sweep_empty_delta" if is_z_sweep else "farm_empty_plots_delta",
+            summary=(
+                f"同种 Z 字全扫播种 {crop_name} 减少空地 ({pre_empty_ocr}->{post_empty_ocr})"
+                if is_z_sweep
+                else f"播种 {crop_name} 减少空地 ({pre_empty_ocr}->{post_empty_ocr})"
+            ),
+            before=pre_empty_ocr,
+            after=post_empty_ocr,
+            delta=planted_count if is_z_sweep else raw_delta,
+            frame_id=post_frame.frame_id,
+        )
+    elif pre_is_plant_prompt and not post_is_plant_prompt:
+        planted_count = planned_count if is_z_sweep else 1
+        ev = ActionEvidence(
+            kind="farm_plant_z_sweep_prompt_transition" if is_z_sweep else "farm_plant_prompt_transition",
+            summary=(
+                f"同种 Z 字全扫播种 {crop_name}×{planted_count} 块后种植提示消退"
+                if is_z_sweep
+                else f"播种 {crop_name} 后种植提示消退"
+            ),
+            before="plant_prompt",
+            after="cleared",
+            delta=planted_count,
+            frame_id=post_frame.frame_id,
+        )
+
+    return auto_returned, post_parsed, planted_count, ev
 
 
 def _is_frame_clean_hud(
@@ -367,19 +682,32 @@ def _is_frame_clean_hud(
         return False
 
 
-def _drag_sickle_z_sweep(
+def _has_red_back_anchor(
+    ctx: TaskExecutionContext | CycleContext, frame: CapturedFrame
+) -> bool:
+    ports = require_ports(ctx)  # type: ignore[arg-type]
+    try:
+        m = ports.vision.match_ui_anchor(frame.frame_bgr, "red_back_btn")
+        return bool(m is not None and m.matched)
+    except RuntimeError:
+        return False
+
+
+def _drag_z_sweep_from(
     ctx: TaskExecutionContext | CycleContext,
+    start_pt: tuple[float, float],
     waypoints: Sequence[tuple[float, float]],
     *,
     label: str,
     steps_per_segment: int = 3,
     step_delay_s: float = 0.015,
 ) -> None:
-    """从真实镰刀中心 (447, 1440) 按压不松手执行多点连贯 Z 字全覆盖收割拖拽。"""
+    """从指定起点（镰刀中心或作物种子袋中心）按压不松手执行校准后 Z 字全覆盖连贯拖拽。"""
+    _ = label
     raise_if_interrupted(ctx)  # type: ignore[arg-type]
     ports = require_ports(ctx)  # type: ignore[arg-type]
     driver = ports.input_driver
-    sx, sy = FARM_SICKLE_DRAG_START_PT
+    sx, sy = float(start_pt[0]), float(start_pt[1])
     last_x, last_y = sx, sy
     n_seg_steps = max(1, int(steps_per_segment))
     post_settle = _post_click_settle_s(ctx)
@@ -405,6 +733,25 @@ def _drag_sickle_z_sweep(
     sleep_interruptible(ctx, post_settle)  # type: ignore[arg-type]
 
 
+def _drag_sickle_z_sweep(
+    ctx: TaskExecutionContext | CycleContext,
+    waypoints: Sequence[tuple[float, float]],
+    *,
+    label: str,
+    steps_per_segment: int = 3,
+    step_delay_s: float = 0.015,
+) -> None:
+    """从真实镰刀中心 (480, 1440) 按压不松手执行多点连贯 Z 字全覆盖收割拖拽。"""
+    _drag_z_sweep_from(
+        ctx,
+        FARM_SICKLE_DRAG_START_PT,
+        waypoints,
+        label=label,
+        steps_per_segment=steps_per_segment,
+        step_delay_s=step_delay_s,
+    )
+
+
 def _close_farm_if_not_clean_hud(
     ctx: TaskExecutionContext | CycleContext,
     frame: CapturedFrame,
@@ -422,6 +769,25 @@ def _close_farm_if_not_clean_hud(
         safe_radius_px=8.0,
     )
     return True
+
+
+def _withdraw_farm_panel_common(
+    ctx: TaskExecutionContext | CycleContext,
+    *,
+    shortage_label: str,
+    close_label: str,
+) -> None:
+    """农田收割与补种共享幂等撤退：优先关闭缺料弹窗，再先验 clean_hud，仅未退回时点上方安全空白。"""
+    raise_if_interrupted(ctx)  # type: ignore[arg-type]
+    if ctx.ports is None:
+        return
+    last_frame = ctx.get_module_output(_FARM_LAST_FRAME_KEY)
+    if isinstance(last_frame, CapturedFrame):
+        frame = last_frame
+    else:
+        frame = capture_frame(ctx)  # type: ignore[arg-type]
+    _dismiss_shortage_modal_farm(ctx, frame, label=shortage_label)
+    _close_farm_if_not_clean_hud(ctx, frame, label=close_label)
 
 
 async def _load_farm_runtime_state(
@@ -460,21 +826,29 @@ def _read_farm_panel_ocr(
     empty_plots = int(empty_m.group(1)) if empty_m else 0
     mature_plots = int(mature_m.group(1)) if mature_m else 0
 
-    is_live_harvest_prompt = (mature_m is None) and (
-        ("收割" in combined_hint) or ("镰刀" in combined_hint)
+    is_live_harvest_prompt = (mature_m is None) and any(
+        kw in combined_hint for kw in FARM_HARVEST_PROMPT_KEYWORDS
     )
-    is_live_plant_prompt = (empty_m is None) and (
-        ("种植" in combined_hint) or ("拖动种子" in combined_hint)
+    is_live_plant_prompt = (empty_m is None) and is_empty_plot_plant_panel(
+        prompt_text or combined_hint,
+        header_text=header_text,
     )
+    is_growing_plot_panel = is_growing_plot_text(combined_hint)
+    is_locked_plot_panel = is_locked_farm_plot_text(combined_hint)
 
-    crop_bar_stock = parse_topleft_crop_bar(crop_bar_lines)
+    crop_bar_stock, crop_full_flags = parse_topleft_crop_bar_with_full_flags(
+        frame.frame_bgr, crop_bar_lines
+    )
     named_crop_stock = parse_named_counts(crop_lines)
     crop_stock = dict(crop_bar_stock)
     crop_stock.update(named_crop_stock)
     seed_stock = parse_named_counts(seed_lines)
 
     has_farm_header = any(k in header_text for k in ("农田", "空地", "成熟"))
-    has_farm_prompt = any(k in prompt_text for k in ("收割", "镰刀", "种植", "拖动种子"))
+    has_farm_prompt = any(
+        k in prompt_text
+        for k in (*FARM_HARVEST_PROMPT_KEYWORDS, *FARM_PLANT_PROMPT_KEYWORDS)
+    )
     has_farm_stock = bool(crop_bar_stock or named_crop_stock or seed_stock)
 
     return {
@@ -492,10 +866,498 @@ def _read_farm_panel_ocr(
         "mature_plots": mature_plots,
         "is_live_harvest_prompt": is_live_harvest_prompt,
         "is_live_plant_prompt": is_live_plant_prompt,
+        "is_growing_plot_panel": is_growing_plot_panel,
+        "is_locked_plot_panel": is_locked_plot_panel,
         "crop_stock": crop_stock,
+        "crop_full_flags": crop_full_flags,
         "seed_stock": seed_stock,
-        "verified": bool(has_farm_header or has_farm_prompt or has_farm_stock),
+        "verified": bool(
+            (has_farm_header or has_farm_prompt or has_farm_stock)
+            and not is_locked_plot_panel
+        ),
     }
+
+
+def _is_wrong_surrounding_building(
+    ctx: TaskExecutionContext | CycleContext,
+    frame: CapturedFrame,
+    parsed: Mapping[str, Any],
+) -> bool:
+    """正向判定是否误入农田周边建筑面板（如装备厂/选种厂/材料厂等），便于立即红返回退出。"""
+    if parsed.get("verified"):
+        return False
+    combined = str(parsed.get("combined_hint") or "")
+    if any(kw in combined for kw in _WRONG_BUILDING_TITLE_KEYWORDS):
+        return True
+    title_lines = ocr_roi(ctx, frame, FACTORY_TITLE_ROI, roi_name="factory_title")  # type: ignore[arg-type]
+    official_name, _lv, raw_title = parse_factory_title(title_lines)
+    if official_name is not None:
+        return True
+    if raw_title and any(kw in raw_title for kw in _WRONG_BUILDING_TITLE_KEYWORDS):
+        return True
+    return False
+
+
+def _filter_pre_probe_locked_points(
+    hud_frame_bgr: np.ndarray | None,
+    probe_pts: Sequence[tuple[float, float]],
+) -> tuple[list[tuple[int, tuple[float, float]]], int]:
+    """在探查前按未解锁田块静态特征（资源消耗胶囊 + 半透明灰蓝本体）过滤明显未解锁田。"""
+    if hud_frame_bgr is None or hud_frame_bgr.ndim != 3 or hud_frame_bgr.size == 0:
+        return [(idx, pt) for idx, pt in enumerate(probe_pts)], 0
+
+    fh, fw = hud_frame_bgr.shape[:2]
+    body_flags: list[bool] = []
+    capsule_flags: list[bool] = []
+    for pt in probe_pts:
+        body_flags.append(is_locked_farm_plot_body(hud_frame_bgr, pt))
+        cx, cy = int(round(pt[0])), int(round(pt[1]))
+        cap_roi = (max(0, cx - 70), max(0, cy - 90), min(fw, cx + 70), min(fh, cy + 20))
+        capsule_flags.append(has_locked_plot_cost_capsules(hud_frame_bgr, cap_roi))
+
+    # 若纯单色合成测试帧导致全部点同时命中低饱和度，则仅依据高置信度资源胶囊过滤，避免误杀全点
+    all_body_locked = all(body_flags) and not any(capsule_flags)
+    candidates: list[tuple[int, tuple[float, float]]] = []
+    skipped = 0
+    for idx, pt in enumerate(probe_pts):
+        is_locked = capsule_flags[idx] or (body_flags[idx] and not all_body_locked)
+        if is_locked:
+            skipped += 1
+        else:
+            candidates.append((idx, pt))
+    return candidates, skipped
+
+
+def _is_acceptable_replant_panel(parsed: Mapping[str, Any]) -> bool:
+    """判定当前农田面板是否为空耕地可播种态（排除生长中加速态与仅收割态）。"""
+    if parsed.get("is_locked_plot_panel") or parsed.get("is_growing_plot_panel"):
+        return False
+    if parsed.get("is_live_plant_prompt"):
+        return True
+    if parsed.get("empty_m") is not None and int(parsed.get("empty_plots", 0)) > 0:
+        return True
+    if (
+        parsed.get("verified")
+        and parsed.get("seed_stock")
+        and not parsed.get("is_live_harvest_prompt")
+    ):
+        return True
+    return False
+
+
+def _parse_growing_plot_info(header_text: str) -> tuple[str, int]:
+    """从生长中田块面板标题（如 `胡萝卜 49分26秒 加速`）提取作物名与剩余生长秒数。"""
+    txt = str(header_text or "").strip()
+    crop_found = ""
+    for c_name in CANONICAL_CROP_ORDER:
+        if c_name in txt:
+            crop_found = c_name
+            break
+    rem_s = parse_duration_seconds(txt) if txt else 0
+    return crop_found, max(0, int(rem_s))
+
+
+def _has_crop_cap_toast(ctx: TaskExecutionContext | CycleContext, frame: CapturedFrame) -> bool:
+    """检测农田拖拽后是否弹出「该农作物库存已达上限」类满仓提示条。"""
+    toast_lines = ocr_roi(
+        ctx, frame, (120, 560, 770, 700), roi_name="farm_toast"  # type: ignore[arg-type]
+    )
+    txt = "".join(line.text for line in toast_lines)
+    return ("已达上限" in txt) or ("库存已满" in txt)
+
+
+def _inspect_clicked_farm_frame(
+    ctx: TaskExecutionContext | CycleContext,
+    frame: CapturedFrame,
+) -> tuple[str, CapturedFrame, dict[str, Any] | None]:
+    """判定点击农田锚点/邻格后截帧的状态（严格过滤周边建筑红返回、锁田与未知弹窗，零误触解锁按钮）。"""
+    if _is_frame_clean_hud(ctx, frame):
+        return "missed", frame, None
+
+    # 农田面板（空地/熟田/生长中）左下角永不出现红色返回箭头；凡命中 red_back_btn 一律为误入周边建筑面板（如装备厂）
+    if _has_red_back_anchor(ctx, frame):
+        _safe_click_farm(
+            ctx,
+            RED_BACK_PT[0],
+            RED_BACK_PT[1],
+            label="task:farm:wrong_building_red_back",
+        )
+        return "wrong_building", frame, None
+
+    parsed = _read_farm_panel_ocr(ctx, frame)
+    if parsed["is_locked_plot_panel"]:
+        if _has_red_back_anchor(ctx, frame):
+            _safe_click_farm(
+                ctx, RED_BACK_PT[0], RED_BACK_PT[1], label="task:farm:locked_red_back"
+            )
+        else:
+            _close_farm_if_not_clean_hud(
+                ctx, frame, label="task:farm:dismiss_locked_plot"
+            )
+        return "locked", frame, parsed
+
+    if _is_wrong_surrounding_building(ctx, frame, parsed):
+        if _has_red_back_anchor(ctx, frame):
+            _safe_click_farm(
+                ctx,
+                RED_BACK_PT[0],
+                RED_BACK_PT[1],
+                label="task:farm:wrong_building_red_back",
+            )
+        else:
+            _close_farm_if_not_clean_hud(
+                ctx, frame, label="task:farm:wrong_building_dismiss"
+            )
+        return "wrong_building", frame, parsed
+
+    if not parsed["verified"]:
+        if _has_red_back_anchor(ctx, frame):
+            _safe_click_farm(
+                ctx, RED_BACK_PT[0], RED_BACK_PT[1], label="task:farm:unknown_red_back"
+            )
+        else:
+            _close_farm_if_not_clean_hud(
+                ctx, frame, label="task:farm:dismiss_unknown_panel"
+            )
+        return "locked", frame, parsed
+
+    _observe_crop_stock_to_ledger(ctx, parsed.get("crop_stock"))
+    if parsed["is_live_harvest_prompt"]:
+        return "mature", frame, parsed
+    if parsed["is_growing_plot_panel"]:
+        return "growing", frame, parsed
+    if _is_acceptable_replant_panel(parsed):
+        return "empty", frame, parsed
+    if _has_red_back_anchor(ctx, frame):
+        _safe_click_farm(
+            ctx, RED_BACK_PT[0], RED_BACK_PT[1], label="task:farm:unknown_state_red_back"
+        )
+    else:
+        _close_farm_if_not_clean_hud(
+            ctx, frame, label="task:farm:dismiss_unknown_state"
+        )
+    return "unknown", frame, parsed
+
+
+def _reset_and_enter_column_head(
+    ctx: TaskExecutionContext | CycleContext,
+    col: int,
+    *,
+    label_prefix: str,
+) -> tuple[str, CapturedFrame | None, dict[str, Any] | None]:
+    """经装备厂 HUD 复位回干净主界面 → 零拖动直点 1 号田 (235, 1185) → 沿 NW (298, 785) 步进至第 `col` 排排头。"""
+    raise_if_interrupted(ctx)  # type: ignore[arg-type]
+    _invalidate_farm_camera_state(ctx)
+    _ensure_stage1_camera_reset_farm(ctx)
+
+    _safe_click_farm(
+        ctx,
+        FARM_PLOT1_ANCHOR_PT[0],
+        FARM_PLOT1_ANCHOR_PT[1],
+        label=f"{label_prefix}:col{col}:plot_1",
+    )
+    frame = capture_frame(ctx)  # type: ignore[arg-type]
+    ctx.set_module_output(_FARM_LAST_FRAME_KEY, frame)
+    _dismiss_shortage_modal_farm(ctx, frame)
+    state, frame, parsed = _inspect_clicked_farm_frame(ctx, frame)
+    if state not in ("mature", "empty", "growing"):
+        return state, frame, parsed
+
+    if col <= 0:
+        return state, frame, parsed
+
+    cur_frame: CapturedFrame | None = frame
+    for nw_idx in range(col):
+        raise_if_interrupted(ctx)  # type: ignore[arg-type]
+        if cur_frame is not None:
+            _close_farm_if_not_clean_hud(
+                ctx, cur_frame, label=f"{label_prefix}:col{col}:nw_close_{nw_idx}"
+            )
+        hud_frame = capture_frame(ctx)  # type: ignore[arg-type]
+        if is_neighbor_target_locked_on_hud(hud_frame.frame_bgr, FARM_NEIGHBOR_NW_PT):
+            ctx.set_module_output(_FARM_LAST_FRAME_KEY, None)
+            return "locked", hud_frame, None
+
+        _safe_click_farm(
+            ctx,
+            FARM_NEIGHBOR_NW_PT[0],
+            FARM_NEIGHBOR_NW_PT[1],
+            label=f"{label_prefix}:col{col}:nw_{nw_idx + 1}",
+        )
+        next_frame = capture_frame(ctx)  # type: ignore[arg-type]
+        ctx.set_module_output(_FARM_LAST_FRAME_KEY, next_frame)
+        _dismiss_shortage_modal_farm(ctx, next_frame)
+        state, next_frame, parsed = _inspect_clicked_farm_frame(ctx, next_frame)
+        cur_frame = next_frame
+        if state not in ("mature", "empty", "growing"):
+            return state, next_frame, parsed
+
+    return state, cur_frame, parsed
+
+
+def _step_sw_to_next_plot(
+    ctx: TaskExecutionContext | CycleContext,
+    *,
+    current_frame: CapturedFrame | None,
+    label: str,
+) -> tuple[str, CapturedFrame | None, dict[str, Any] | None]:
+    """关闭当前田块面板回干净主界面（保持当前田居中于 (447, 875)），预检锁田胶囊后点击西南邻格 SW (298, 965)。"""
+    raise_if_interrupted(ctx)  # type: ignore[arg-type]
+    if current_frame is not None:
+        _close_farm_if_not_clean_hud(ctx, current_frame, label=f"{label}:close_prev")
+    hud_frame = capture_frame(ctx)  # type: ignore[arg-type]
+    if is_neighbor_target_locked_on_hud(hud_frame.frame_bgr, FARM_NEIGHBOR_SW_PT):
+        ctx.set_module_output(_FARM_LAST_FRAME_KEY, None)
+        return "locked", hud_frame, None
+
+    _safe_click_farm(
+        ctx,
+        FARM_NEIGHBOR_SW_PT[0],
+        FARM_NEIGHBOR_SW_PT[1],
+        label=label,
+    )
+    next_frame = capture_frame(ctx)  # type: ignore[arg-type]
+    ctx.set_module_output(_FARM_LAST_FRAME_KEY, next_frame)
+    _dismiss_shortage_modal_farm(ctx, next_frame)
+    return _inspect_clicked_farm_frame(ctx, next_frame)
+
+
+def _enter_farm_panel_common(
+    ctx: TaskExecutionContext | CycleContext,
+    *,
+    purpose: Literal["harvest", "replant"],
+    open_label: str,
+    skip_camera_reset: bool = False,
+) -> dict[str, Any]:
+    """农田收割与补种共享进场探查：装备厂视口复位 + 农田居中平移 + 5 点安全探查 + 锁田过滤 + 误入红返。"""
+    raise_if_interrupted(ctx)  # type: ignore[arg-type]
+    if not skip_camera_reset:
+        _ensure_stage1_camera_reset_farm(ctx)
+        _ensure_farm_camera_pan(ctx)
+
+    hud_ref = getattr(ctx, "last_clean_hud_frame", None)
+    hud_bgr = hud_ref.frame_bgr if isinstance(hud_ref, CapturedFrame) else None
+    probe_source = (
+        FARM_POST_PLANT_NEIGHBOR_PROBE_PTS
+        if (skip_camera_reset and purpose == "replant")
+        else FARM_PLOT_PROBE_PTS
+    )
+    candidates, locked_skipped = _filter_pre_probe_locked_points(
+        hud_bgr, probe_source
+    )
+
+    last_frame: CapturedFrame | None = None
+    last_parsed: dict[str, Any] | None = None
+    saw_growing_plot = False
+    fallback_harvest_result: tuple[CapturedFrame, dict[str, Any]] | None = None
+
+    for seq_idx, (orig_idx, pt) in enumerate(candidates):
+        raise_if_interrupted(ctx)  # type: ignore[arg-type]
+        lbl = open_label if seq_idx == 0 else f"{open_label}:probe_{orig_idx}"
+        _safe_click_farm(ctx, pt[0], pt[1], label=lbl)
+        frame = capture_frame(ctx)  # type: ignore[arg-type]
+        ctx.set_module_output(_FARM_LAST_FRAME_KEY, frame)
+        _dismiss_shortage_modal_farm(ctx, frame)
+        last_frame = frame
+
+        # 点到海面/空地仍停留在干净主界面：直接探查下一个候选点
+        if _is_frame_clean_hud(ctx, frame):
+            continue
+
+        parsed = _read_farm_panel_ocr(ctx, frame)
+        last_parsed = parsed
+
+        # 1. 未解锁农田文案命中：显式跳过并关闭后继续探查
+        if parsed["is_locked_plot_panel"]:
+            locked_skipped += 1
+            if _has_red_back_anchor(ctx, frame):
+                _safe_click_farm(
+                    ctx, RED_BACK_PT[0], RED_BACK_PT[1], label="task:farm:locked_red_back"
+                )
+            else:
+                _close_farm_if_not_clean_hud(
+                    ctx, frame, label="task:farm:dismiss_locked_plot"
+                )
+            continue
+
+        # 2. 误入周边建筑（如装备厂/选种厂/普通工厂）：立即红返回退出后继续探查
+        if _is_wrong_surrounding_building(ctx, frame, parsed):
+            if _has_red_back_anchor(ctx, frame):
+                _safe_click_farm(
+                    ctx,
+                    RED_BACK_PT[0],
+                    RED_BACK_PT[1],
+                    label="task:farm:wrong_building_red_back",
+                )
+            else:
+                _close_farm_if_not_clean_hud(
+                    ctx, frame, label="task:farm:wrong_building_dismiss"
+                )
+            continue
+
+        # 3. 命中农田面板：按 harvest / replant 目的分流验真
+        if purpose == "harvest":
+            if parsed["verified"]:
+                if (
+                    parsed["is_growing_plot_panel"]
+                    and not parsed["is_live_harvest_prompt"]
+                    and int(parsed["mature_plots"]) <= 0
+                    and seq_idx < len(candidates) - 1
+                ):
+                    saw_growing_plot = True
+                    if fallback_harvest_result is None:
+                        fallback_harvest_result = (frame, parsed)
+                    _close_farm_if_not_clean_hud(
+                        ctx, frame, label="task:farm:dismiss_growing_plot"
+                    )
+                    continue
+                return {
+                    "ok": True,
+                    "frame": frame,
+                    "parsed": parsed,
+                    "locked_plots_skipped": locked_skipped,
+                    "all_plots_occupied": False,
+                    "probe_index": orig_idx,
+                }
+            # 非干净 HUD 且无建筑/农田/锁田特征：避免在固定帧离线桩里消耗后续帧，直接判定进场失败
+            break
+
+        # purpose == "replant"
+        if _is_acceptable_replant_panel(parsed):
+            return {
+                "ok": True,
+                "frame": frame,
+                "parsed": parsed,
+                "locked_plots_skipped": locked_skipped,
+                "all_plots_occupied": False,
+                "probe_index": orig_idx,
+            }
+
+        if parsed["is_growing_plot_panel"] or parsed["is_live_harvest_prompt"]:
+            saw_growing_plot = True
+            _close_farm_if_not_clean_hud(
+                ctx, frame, label="task:farm:dismiss_non_empty_plot"
+            )
+            continue
+
+        # 未识别到任何合法农田/建筑特征：立即终止探查，交由外层降级/撤退
+        break
+
+    if purpose == "harvest" and fallback_harvest_result is not None:
+        fb_frame, fb_parsed = fallback_harvest_result
+        return {
+            "ok": True,
+            "frame": fb_frame,
+            "parsed": fb_parsed,
+            "locked_plots_skipped": locked_skipped,
+            "all_plots_occupied": False,
+            "probe_index": 0,
+        }
+
+    if purpose == "replant" and saw_growing_plot:
+        ctx.set_module_output(_FARM_LAST_FRAME_KEY, None)
+        return {
+            "ok": True,
+            "frame": last_frame,
+            "parsed": last_parsed or {},
+            "locked_plots_skipped": locked_skipped,
+            "all_plots_occupied": True,
+            "probe_index": -1,
+        }
+
+    return {
+        "ok": False,
+        "frame": last_frame,
+        "parsed": last_parsed or {},
+        "locked_plots_skipped": locked_skipped,
+        "all_plots_occupied": False,
+        "probe_index": -1,
+    }
+
+
+def _any_crop_full_blocking_harvest(
+    crop_stock: Mapping[str, int],
+    crop_full_flags: Mapping[str, bool],
+    farm_plots: Mapping[str, Any],
+    dynamic_crop_cap: int,
+) -> bool:
+    """判定熟田收割零增量是否由农作物满仓引起（红条满仓或达动态上限，静默容错不误降级）。"""
+    if any(bool(v) for v in crop_full_flags.values()):
+        return True
+    planted_crops: set[str] = set()
+    if isinstance(farm_plots, Mapping):
+        for entry in farm_plots.values():
+            if isinstance(entry, Mapping):
+                cname = str(entry.get("crop", "") or "").strip()
+                if cname:
+                    planted_crops.add(cname)
+    check_crops = planted_crops if planted_crops else set(crop_stock.keys())
+    for crop_name in check_crops:
+        if crop_name in crop_stock and judge_crop_full(
+            crop_name,
+            crop_owned=int(crop_stock.get(crop_name, 0)),
+            red_bar_full=crop_full_flags,
+            crop_cap=dynamic_crop_cap,
+        ):
+            return True
+    return False
+
+
+def _resolve_dynamic_crop_cap(
+    ctx: TaskExecutionContext | CycleContext,
+    *,
+    seed_stock_cap: int | None = None,
+) -> int:
+    proj = _resolve_projection_farm(ctx)
+    yield_per_plot = max(
+        1, int(proj.farm.yield_per_plot or DEFAULT_CROP_YIELD_PER_PLOT)
+    )
+    eff_seed_cap = seed_stock_cap
+    if eff_seed_cap is None:
+        fac_fact = _resolve_fresh_factory_seed_fact(ctx)
+        if fac_fact is not None and fac_fact.get("stock_cap"):
+            eff_seed_cap = int(fac_fact["stock_cap"])
+    caps = compute_dynamic_crop_caps(
+        eff_seed_cap,
+        yield_per_plot=yield_per_plot,
+        default_seed_stock_cap=max(
+            1, int(proj.native_stock_cap or DEFAULT_NATIVE_STOCK_CAP)
+        ),
+    )
+    return next(iter(caps.values()), DEFAULT_NATIVE_STOCK_CAP * yield_per_plot)
+
+
+def _swipe_seed_tray_to_page(
+    ctx: TaskExecutionContext | CycleContext,
+    *,
+    current_page: int,
+    target_page: int,
+    unlocked_seeds: Sequence[str],
+    layout: FarmSeedTrayLayout = FARM_SEED_TRAY_LAYOUT,
+) -> int:
+    """底部作物种子托盘翻页（当前 13 种同屏 3×6 恒在 page=0 零滑动；>18 种时安全滚屏翻页）。"""
+    if target_page == current_page:
+        return current_page
+    pages, start_pt, end_pt = seed_tray_swipe_plan(
+        unlocked_seeds=unlocked_seeds, layout=layout
+    )
+    if pages <= 1:
+        return 0
+    step_dir = 1 if target_page > current_page else -1
+    cur = current_page
+    while cur != target_page:
+        sx, sy = start_pt if step_dir > 0 else end_pt
+        ex, ey = end_pt if step_dir > 0 else start_pt
+        _safe_drag_farm(
+            ctx,
+            sx,
+            sy,
+            ex,
+            ey,
+            label=f"task:farm:seed_tray_page_{cur}_to_{cur + step_dir}",
+        )
+        cur += step_dir
+    return cur
 
 
 _FARM_HARVEST_DESCRIPTOR = TaskDescriptor(
@@ -513,7 +1375,7 @@ _FARM_HARVEST_DESCRIPTOR = TaskDescriptor(
         FactProvision(
             fact_key=FACT_FARM_PLOTS,
             scope=FactScope.WAVE,
-            description="农田空地、熟田、作物库存与台账在田产额快照",
+            description="农田空地、熟田、作物库存、红条满仓标记与台账在田产额快照",
         ),
     ),
     leaves_clean_hud=True,
@@ -523,8 +1385,8 @@ _FARM_REPLANT_DESCRIPTOR = TaskDescriptor(
     task_id="island.farm:replant",
     display_name="农田补种",
     role=TaskRole.PRODUCER,
-    default_tier=PriorityTier.P2,
-    default_order=10,
+    default_tier=PriorityTier.P3,
+    default_order=100,
     finish_scope=FinishScope.CYCLE,
     supplies_categories=("crop",),
     preemptible=True,
@@ -540,7 +1402,12 @@ _FARM_REPLANT_DESCRIPTOR = TaskDescriptor(
         FactRequirement(
             fact_key=FACT_FARM_PLOTS,
             hard=True,
-            description="农田收割建账产出的空地与作物/种子快照",
+            description="农田收割建账产出的空地与作物/红条满仓快照",
+        ),
+        FactRequirement(
+            fact_key=FACT_FACTORY_SNAPSHOT,
+            hard=False,
+            description="同波次工厂前置事实（软依赖：新鲜时零点击复用选种厂种子库存与动态上限，缺失时自给自足直连选种厂）",
         ),
     ),
     leaves_clean_hud=True,
@@ -548,7 +1415,7 @@ _FARM_REPLANT_DESCRIPTOR = TaskDescriptor(
 
 
 class FarmHarvestTask(BaseAutonomousTask):
-    """农田收割与空地/作物库存前置事实建账自治任务单元（`island.farm:harvest`）。"""
+    """农田收割与空地/作物库存/红条满仓前置事实建账自治任务单元（`island.farm:harvest`）。"""
 
     descriptor: TaskDescriptor = _FARM_HARVEST_DESCRIPTOR
 
@@ -610,14 +1477,34 @@ class FarmHarvestTask(BaseAutonomousTask):
             ctx.set_module_output("island.farm:harvest", snap)
             return EntryVerificationResult.failed("农田建筑已局部降级", target_name="农田")
 
-        _ensure_stage1_camera_reset_farm(ctx)
-        _safe_click_farm(ctx, FARM_ENTRY_PT[0], FARM_ENTRY_PT[1], label="task:open_farm")
-        farm_frame = capture_frame(ctx)  # type: ignore[arg-type]
-        ctx.set_module_output(_FARM_LAST_FRAME_KEY, farm_frame)
-        _dismiss_shortage_modal_farm(ctx, farm_frame)
+        # 实机主协议（ADR-0017）：装备厂 HUD 复位 → 零拖动直点 1 号田 (235, 1185) → 固定邻格步进巡检
+        if is_live_lattice_walk_supported(ctx):
+            p1_state, p1_frame, p1_parsed = _reset_and_enter_column_head(
+                ctx, col=0, label_prefix="task:farm_harvest"
+            )
+            if p1_state in ("mature", "empty", "growing") and p1_frame is not None:
+                return EntryVerificationResult.ok(
+                    target_name="农田",
+                    ocr_summary=f"farm_lattice_plot1:{p1_state}",
+                    frame_id=p1_frame.frame_id,
+                    panel_session={
+                        "lattice_walk": True,
+                        "plot1_state": p1_state,
+                        "plot1_frame": p1_frame,
+                        "plot1_parsed": p1_parsed or {},
+                        "farm_plots": farm_plots,
+                        "growing_yield": growing_yield,
+                        "yield_per_plot": yield_per_plot,
+                    },
+                )
 
-        parsed = _read_farm_panel_ocr(ctx, farm_frame)
-        if not parsed["verified"]:
+        probe = _enter_farm_panel_common(
+            ctx,
+            purpose="harvest",
+            open_label="task:open_farm",
+        )
+        if not probe["ok"] or probe["frame"] is None:
+            farm_frame = probe["frame"]
             reason_msg = "点击农田锚点后未识别到农田面板或作物库存，已当前 epoch 局部降级跳过"
             if ctx.safety is not None:
                 await ctx.safety.report_building_degraded(
@@ -625,7 +1512,7 @@ class FarmHarvestTask(BaseAutonomousTask):
                     module_card="农田",
                     reason=reason_msg,
                     stage="task_farm_harvest",
-                    frame_bgr=farm_frame.frame_bgr,
+                    frame_bgr=farm_frame.frame_bgr if farm_frame is not None else None,
                 )
             else:
                 ctx.degradation.mark_degraded(
@@ -641,14 +1528,18 @@ class FarmHarvestTask(BaseAutonomousTask):
                 enabled=True,
                 growing_crop_yield_from_ledger=growing_yield,
                 degraded=True,
+                locked_plots_skipped=int(probe["locked_plots_skipped"]),
             )
             ctx.set_module_output("island.farm:harvest", snap)
             return EntryVerificationResult.failed(
                 reason_msg,
                 target_name="农田",
-                frame_id=farm_frame.frame_id,
+                frame_id=farm_frame.frame_id if farm_frame is not None else "",
             )
 
+        farm_frame = probe["frame"]
+        parsed = probe["parsed"]
+        _observe_crop_stock_to_ledger(ctx, parsed.get("crop_stock"))
         return EntryVerificationResult.ok(
             target_name="农田",
             ocr_summary=parsed["combined_hint"] or "farm_stock_verified",
@@ -659,6 +1550,7 @@ class FarmHarvestTask(BaseAutonomousTask):
                 "farm_plots": farm_plots,
                 "growing_yield": growing_yield,
                 "yield_per_plot": yield_per_plot,
+                "locked_plots_skipped": int(probe["locked_plots_skipped"]),
             },
         )
 
@@ -674,6 +1566,9 @@ class FarmHarvestTask(BaseAutonomousTask):
         farm_cfg = _resolve_farm_cfg(ctx)
 
         ps = entry.panel_session if isinstance(entry.panel_session, Mapping) else {}
+        if ps.get("lattice_walk"):
+            return await self._execute_lattice_harvest(ctx, farm_cfg=farm_cfg, ps=ps)
+
         farm_frame: CapturedFrame = ps["farm_frame"]
         parsed: Mapping[str, Any] = ps["parsed"]
         farm_plots = ps.get("farm_plots") or {}
@@ -682,15 +1577,18 @@ class FarmHarvestTask(BaseAutonomousTask):
             ps.get("yield_per_plot")
             or max(1, int(farm_cfg.yield_per_plot or DEFAULT_CROP_YIELD_PER_PLOT))
         )
+        locked_plots_skipped = int(ps.get("locked_plots_skipped", 0))
 
         empty_plots = int(parsed["empty_plots"])
         mature_plots = int(parsed["mature_plots"])
         is_live_harvest_prompt = bool(parsed["is_live_harvest_prompt"])
         is_live_plant_prompt = bool(parsed["is_live_plant_prompt"])
         crop_stock: dict[str, int] = dict(parsed["crop_stock"])
+        crop_full_flags: dict[str, bool] = dict(parsed.get("crop_full_flags") or {})
         seed_stock: dict[str, int] = dict(parsed["seed_stock"])
         prompt_text = str(parsed["prompt_text"])
         before_crop_total = sum(crop_stock.values())
+        dynamic_crop_cap = _resolve_dynamic_crop_cap(ctx)
 
         known_ledger_plots = (
             sum(1 for e in farm_plots.values() if isinstance(e, Mapping))
@@ -729,13 +1627,17 @@ class FarmHarvestTask(BaseAutonomousTask):
                     post_prompt_txt = str(post_parsed["prompt_text"])
                     if post_parsed["crop_stock"]:
                         crop_stock.update(post_parsed["crop_stock"])
-                    still_harvest_prompt = (
-                        ("收割" in post_prompt_txt) or ("镰刀" in post_prompt_txt)
+                    if post_parsed.get("crop_full_flags"):
+                        crop_full_flags.update(post_parsed["crop_full_flags"])
+                    still_harvest_prompt = any(
+                        kw in post_prompt_txt for kw in FARM_HARVEST_PROMPT_KEYWORDS
                     )
                     if still_harvest_prompt:
                         if ctx.should_preempt():
                             preempted_mid_harvest = True
-                        else:
+                        elif not _any_crop_full_blocking_harvest(
+                            crop_stock, crop_full_flags, farm_plots, dynamic_crop_cap
+                        ):
                             _drag_sickle_z_sweep(
                                 ctx,
                                 FARM_SICKLE_Z_PATH_SECONDARY,
@@ -750,8 +1652,11 @@ class FarmHarvestTask(BaseAutonomousTask):
                                 post_prompt_txt = str(post_parsed2["prompt_text"])
                                 if post_parsed2["crop_stock"]:
                                     crop_stock.update(post_parsed2["crop_stock"])
-                                still_harvest_prompt = (
-                                    ("收割" in post_prompt_txt) or ("镰刀" in post_prompt_txt)
+                                if post_parsed2.get("crop_full_flags"):
+                                    crop_full_flags.update(post_parsed2["crop_full_flags"])
+                                still_harvest_prompt = any(
+                                    kw in post_prompt_txt
+                                    for kw in FARM_HARVEST_PROMPT_KEYWORDS
                                 )
                             else:
                                 still_harvest_prompt = False
@@ -800,8 +1705,15 @@ class FarmHarvestTask(BaseAutonomousTask):
                             frame_id=exit_frame.frame_id,
                         )
                     )
+                elif _any_crop_full_blocking_harvest(
+                    crop_stock, crop_full_flags, farm_plots, dynamic_crop_cap
+                ):
+                    # 满仓导致熟田收割零增量：静默跳过，绝不误触发任务降级或安全熔断
+                    harvested = 0
+                    verified_noop = True
+                    verified_noop_reason = "农作物满仓导致熟田暂无法收割入仓，静默跳过"
                 else:
-                    # 拖拽前后作物库存与收割提示均无变化：绝不按默认 4 块虚报 made_progress=True
+                    # 非满仓且拖拽前后作物库存与收割提示均无变化：绝不虚报 made_progress=True
                     harvested = 0
                     no_change_attempts = sweeps_done
                     unmet_goal_without_progress = True
@@ -840,6 +1752,8 @@ class FarmHarvestTask(BaseAutonomousTask):
                     post_empty = int(post_ocr["empty_plots"])
                     post_mature = int(post_ocr["mature_plots"])
                     post_crop_stock = dict(post_ocr["crop_stock"])
+                    if post_ocr.get("crop_full_flags"):
+                        crop_full_flags.update(post_ocr["crop_full_flags"])
                     post_crop_total = sum(post_crop_stock.values())
                     crop_delta = max(0, post_crop_total - pre_crop_total)
                     if post_crop_stock:
@@ -872,6 +1786,12 @@ class FarmHarvestTask(BaseAutonomousTask):
                                 frame_id=post_frame.frame_id,
                             )
                         )
+                    elif _any_crop_full_blocking_harvest(
+                        crop_stock, crop_full_flags, farm_plots, dynamic_crop_cap
+                    ):
+                        harvested = 0
+                        verified_noop = True
+                        verified_noop_reason = "农作物满仓导致熟田暂无法收割入仓，静默跳过"
                     else:
                         harvested = 0
                         no_change_attempts = 1
@@ -885,9 +1805,11 @@ class FarmHarvestTask(BaseAutonomousTask):
             seed_stock=seed_stock,
             growing_crop_yield_from_ledger=growing_yield,
             degraded=False,
+            crop_full_flags=crop_full_flags,
+            locked_plots_skipped=locked_plots_skipped,
         )
 
-        # 写入 WAVE 级前置事实 island.farm:plots
+        # 写入 WAVE 级前置事实 island.farm:plots（透传红条满仓标记与过滤统计）
         if ctx.fact_store is not None:
             ctx.fact_store.set_fact(
                 FACT_FARM_PLOTS,
@@ -901,6 +1823,8 @@ class FarmHarvestTask(BaseAutonomousTask):
                     "emptyPlots": empty_plots,
                     "harvestedPlots": harvested,
                     "availableEmpty": max(0, empty_plots + harvested),
+                    "fullCrops": sorted(k for k, v in crop_full_flags.items() if v),
+                    "lockedPlotsSkipped": locked_plots_skipped,
                 },
             )
 
@@ -916,7 +1840,6 @@ class FarmHarvestTask(BaseAutonomousTask):
                 "harvest_ref": id(snap),
             },
         )
-
         ctx.set_module_output("island.farm:replant", None)
 
         if ctx.ledger is not None:
@@ -960,6 +1883,278 @@ class FarmHarvestTask(BaseAutonomousTask):
             event=event,
         )
 
+    async def _execute_lattice_harvest(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        farm_cfg: Any,
+        ps: Mapping[str, Any],
+    ) -> TaskExecutionDraft:
+        """实机零拖动 1 号田锚定 + HUD 复位换排 + 邻格 SW 逐块单拖收割主路径（ADR-0017）。"""
+        farm_plots = ps.get("farm_plots") or {}
+        growing_yield: dict[str, int] = dict(ps.get("growing_yield") or {})
+        yield_per_plot = int(
+            ps.get("yield_per_plot")
+            or max(1, int(farm_cfg.yield_per_plot or DEFAULT_CROP_YIELD_PER_PLOT))
+        )
+        dynamic_crop_cap = _resolve_dynamic_crop_cap(ctx)
+
+        lattice = FarmLatticeState(
+            plots_per_column=FARM_PLOTS_PER_COLUMN,
+            max_columns=FARM_MAX_COLUMNS,
+        )
+        crop_stock: dict[str, int] = {}
+        crop_full_flags: dict[str, bool] = {}
+        seed_stock: dict[str, int] = {}
+        harvested = 0
+        preempted_mid_harvest = False
+        action_evidences: list[ActionEvidence] = []
+        no_change_attempts = 0
+        mature_full_blocked_count = 0
+        reached_end = False
+
+        for col in range(FARM_MAX_COLUMNS):
+            raise_if_interrupted(ctx)  # type: ignore[arg-type]
+            if col == 0:
+                state = str(ps.get("plot1_state") or "unknown")
+                frame: CapturedFrame | None = ps.get("plot1_frame")
+                parsed: dict[str, Any] | None = dict(ps.get("plot1_parsed") or {})
+            else:
+                state, frame, parsed = _reset_and_enter_column_head(
+                    ctx, col=col, label_prefix="task:farm_harvest"
+                )
+                if state not in ("mature", "empty", "growing") or frame is None:
+                    lattice.mark_locked(col, 0)
+                    reached_end = True
+                    break
+
+            open_frame: CapturedFrame | None = frame
+            for row_in_col in range(FARM_PLOTS_PER_COLUMN):
+                raise_if_interrupted(ctx)  # type: ignore[arg-type]
+                plot_num = col * FARM_PLOTS_PER_COLUMN + row_in_col + 1
+                if row_in_col > 0:
+                    state, frame, parsed = _step_sw_to_next_plot(
+                        ctx,
+                        current_frame=open_frame,
+                        label=f"task:farm_harvest:plot_{plot_num}",
+                    )
+                    open_frame = frame
+                    if state not in ("mature", "empty", "growing") or frame is None:
+                        lattice.mark_locked(col, row_in_col)
+                        open_frame = None
+                        reached_end = True
+                        break
+
+                rec = lattice.get_or_create(col, row_in_col)
+                if parsed is not None:
+                    if parsed.get("crop_stock"):
+                        crop_stock.update(parsed["crop_stock"])
+                    if parsed.get("crop_full_flags"):
+                        crop_full_flags.update(parsed["crop_full_flags"])
+                    if parsed.get("seed_stock"):
+                        seed_stock.update(parsed["seed_stock"])
+
+                if state == "mature" and frame is not None and parsed is not None:
+                    if farm_cfg.harvest_enabled:
+                        pre_crop_total = sum(dict(parsed.get("crop_stock") or {}).values())
+                        _safe_drag_farm(
+                            ctx,
+                            FARM_SICKLE_DRAG_START_PT[0],
+                            FARM_SICKLE_DRAG_START_PT[1],
+                            FARM_SELECTED_PLOT_CENTER_PT[0],
+                            FARM_SELECTED_PLOT_CENTER_PT[1],
+                            label=f"task:farm_harvest:single:plot_{plot_num}",
+                        )
+                        post_frame = capture_frame(ctx)  # type: ignore[arg-type]
+                        ctx.set_module_output(_FARM_LAST_FRAME_KEY, post_frame)
+                        auto_returned = _is_frame_clean_hud(ctx, post_frame)
+                        if auto_returned:
+                            harvested += 1
+                            rec.status = "empty"
+                            open_frame = None
+                            action_evidences.append(
+                                ActionEvidence(
+                                    kind="farm_harvest_single_plot",
+                                    summary=f"农田单块收割完成并自动退回主界面（#{plot_num}号田）",
+                                    before="farm_harvest_prompt",
+                                    after="clean_hud",
+                                    delta=1,
+                                    frame_id=post_frame.frame_id,
+                                )
+                            )
+                        else:
+                            open_frame = post_frame
+                            post_parsed = _read_farm_panel_ocr(ctx, post_frame)
+                            if post_parsed.get("crop_stock"):
+                                crop_stock.update(post_parsed["crop_stock"])
+                                _observe_crop_stock_to_ledger(ctx, post_parsed["crop_stock"])
+                            if post_parsed.get("crop_full_flags"):
+                                crop_full_flags.update(post_parsed["crop_full_flags"])
+                            post_crop_total = sum(
+                                dict(post_parsed.get("crop_stock") or {}).values()
+                            )
+                            crop_delta = max(0, post_crop_total - pre_crop_total)
+                            still_harvest = bool(post_parsed.get("is_live_harvest_prompt"))
+                            if crop_delta > 0 or not still_harvest:
+                                harvested += 1
+                                rec.status = "empty"
+                                action_evidences.append(
+                                    ActionEvidence(
+                                        kind="farm_harvest_single_plot",
+                                        summary=f"农田单块收割完成（#{plot_num}号田，作物+{crop_delta}）",
+                                        before=pre_crop_total,
+                                        after=post_crop_total,
+                                        delta=max(1, crop_delta),
+                                        frame_id=post_frame.frame_id,
+                                    )
+                                )
+                            elif _has_crop_cap_toast(
+                                ctx, post_frame
+                            ) or _any_crop_full_blocking_harvest(
+                                crop_stock, crop_full_flags, farm_plots, dynamic_crop_cap
+                            ):
+                                rec.status = "mature_full_blocked"
+                                mature_full_blocked_count += 1
+                            else:
+                                rec.status = "mature_full_blocked"
+                                no_change_attempts += 1
+                elif state == "growing" and parsed is not None:
+                    crop_name, rem_s = _parse_growing_plot_info(
+                        str(parsed.get("header_text") or "")
+                    )
+                    rec.status = "growing"
+                    if crop_name:
+                        rec.crop_name = crop_name
+                    rec.remaining_s = rem_s
+                elif state == "empty":
+                    rec.status = "empty"
+
+                if ctx.should_preempt():
+                    preempted_mid_harvest = True
+                    break
+
+            if open_frame is not None:
+                _close_farm_if_not_clean_hud(
+                    ctx, open_frame, label=f"task:farm_harvest:col{col}_close"
+                )
+                ctx.set_module_output(_FARM_LAST_FRAME_KEY, None)
+            if reached_end or preempted_mid_harvest:
+                break
+
+        # 邻格步进已将镜头移至最后巡检的田块，清除装备厂锚点标记以防后续选种厂直达跳过复位
+        _invalidate_farm_camera_state(ctx)
+
+        observed_growing_yield = lattice.growing_yield_by_crop(yield_per_plot)
+        for c_k, obs_qty in observed_growing_yield.items():
+            growing_yield[c_k] = max(int(growing_yield.get(c_k, 0)), int(obs_qty))
+
+        total_empty_after = len(lattice.empty_plots())
+        pre_harvest_empty = max(0, total_empty_after - harvested)
+        locked_plots_skipped = 1 if lattice.locked_plot_num is not None else 0
+
+        snap = FarmHarvestSnapshot(
+            enabled=True,
+            harvested_plots=harvested,
+            empty_plots=pre_harvest_empty,
+            crop_stock=crop_stock,
+            seed_stock=seed_stock,
+            growing_crop_yield_from_ledger=growing_yield,
+            degraded=False,
+            crop_full_flags=crop_full_flags,
+            locked_plots_skipped=locked_plots_skipped,
+        )
+
+        if ctx.fact_store is not None:
+            ctx.fact_store.set_fact(
+                FACT_FARM_PLOTS,
+                snap,
+                scope=FactScope.WAVE,
+                producer_task_id=self.descriptor.task_id,
+                observed_at_ms=live_now_ms(ctx),  # type: ignore[arg-type]
+                day_key=ctx.day_key,
+                epoch=ctx.epoch,
+                meta={
+                    "emptyPlots": pre_harvest_empty,
+                    "harvestedPlots": harvested,
+                    "availableEmpty": total_empty_after,
+                    "discoveredUnlockedPlots": len(lattice.unlocked_plots()),
+                    "growingPlots": len(lattice.growing_plots()),
+                    "fullCrops": sorted(k for k, v in crop_full_flags.items() if v),
+                    "lockedPlotsSkipped": locked_plots_skipped,
+                },
+            )
+
+        ctx.set_module_output("island.farm:harvest", snap)
+        ctx.set_module_output(
+            FARM_WAVE_STATE_KEY,
+            {
+                "remaining_empty": total_empty_after,
+                "initial_available_empty": total_empty_after,
+                "harvest_released": False,
+                "replant_runs": 0,
+                "growing_applied": True,
+                "harvest_ref": id(snap),
+                "farm_lattice": lattice,
+            },
+        )
+        ctx.set_module_output("island.farm:replant", None)
+        ctx.set_module_output(_FARM_LAST_FRAME_KEY, None)
+
+        if ctx.ledger is not None:
+            merged_stock = dict(ctx.ledger.stock)
+            merged_stock.update(crop_stock)
+            if seed_stock:
+                merged_stock.update(seed_stock)
+            merged_in_prog = dict(ctx.ledger.in_progress)
+            ctx.ledger.set_inventory_snapshot(
+                stock=merged_stock,
+                in_progress=merged_in_prog,
+            )
+
+        verified_noop = False
+        verified_noop_reason = ""
+        if harvested == 0:
+            if not farm_cfg.harvest_enabled:
+                verified_noop = True
+                verified_noop_reason = "农田自动收割开关未开启"
+            elif mature_full_blocked_count > 0:
+                verified_noop = True
+                verified_noop_reason = "农作物满仓导致熟田暂无法收割入仓，静默跳过"
+            else:
+                verified_noop = True
+                verified_noop_reason = "农田当前无成熟地块需收割"
+
+        event = (
+            TaskEventContribution(
+                module="农田",
+                status="success",
+                title="农田成熟收割完成",
+                desc=f"农田收割 {harvested} 块",
+                meta={"harvestedPlots": harvested},
+            )
+            if harvested > 0
+            else None
+        )
+
+        if preempted_mid_harvest:
+            return TaskExecutionDraft.preempted(
+                claimed_made_progress=(harvested > 0),
+                action_evidences=action_evidences,
+                resume_context={"harvested_plots": harvested},
+                event=event,
+            )
+
+        return TaskExecutionDraft.completed(
+            finish_scope=FinishScope.CYCLE,
+            claimed_made_progress=(harvested > 0),
+            action_evidences=action_evidences,
+            verified_noop=verified_noop,
+            verified_noop_reason=verified_noop_reason,
+            no_change_attempts=no_change_attempts,
+            unmet_goal_without_progress=False,
+            event=event,
+        )
+
     async def withdraw(
         self,
         ctx: TaskExecutionContext,
@@ -968,20 +2163,15 @@ class FarmHarvestTask(BaseAutonomousTask):
         session: Any = None,
     ) -> None:
         _ = (reason, session)
-        raise_if_interrupted(ctx)  # type: ignore[arg-type]
-        if ctx.ports is None:
-            return
-        last_frame = ctx.get_module_output(_FARM_LAST_FRAME_KEY)
-        if isinstance(last_frame, CapturedFrame):
-            frame = last_frame
-        else:
-            frame = capture_frame(ctx)  # type: ignore[arg-type]
-        _dismiss_shortage_modal_farm(ctx, frame, label="task:farm:recover_shortage")
-        _close_farm_if_not_clean_hud(ctx, frame, label="task:close_farm")
+        _withdraw_farm_panel_common(
+            ctx,
+            shortage_label="task:farm:recover_shortage",
+            close_label="task:close_farm",
+        )
 
 
 class FarmReplantTask(BaseAutonomousTask):
-    """农田三模式补种与缺种统一资源请求自治任务单元（`island.farm:replant`）。"""
+    """农田 P3 三模式精准混种/同种全扫、双判满仓停种与双模式自适应单跑自治任务单元（`island.farm:replant`）。"""
 
     descriptor: TaskDescriptor = _FARM_REPLANT_DESCRIPTOR
 
@@ -996,9 +2186,34 @@ class FarmReplantTask(BaseAutonomousTask):
     async def _prepare_replant_plan(
         self,
         ctx: TaskExecutionContext,
+        *,
+        fresh_factory_fact: Mapping[str, Any] | None = None,
+        sf_scan: SeedFactoryScanResult | None = None,
+        seed_factory_mode: str = "disabled",
     ) -> dict[str, Any]:
-        farm_cfg = _resolve_farm_cfg(ctx)
+        proj = _resolve_projection_farm(ctx)
+        farm_cfg = proj.farm
         stage1_farm = _resolve_farm_plots_fact(ctx, farm_cfg)
+        yield_per_plot = max(
+            1, int(farm_cfg.yield_per_plot or DEFAULT_CROP_YIELD_PER_PLOT)
+        )
+
+        # 解析动态种子库存上限与已解锁种子清单（同波次前置事实 / 单跑直连选种厂 / 默认值）
+        seed_stock_cap: int | None = None
+        unlocked_seeds: tuple[str, ...] = ()
+        fact_seed_stock: dict[str, int] = {}
+        if fresh_factory_fact is not None:
+            if fresh_factory_fact.get("stock_cap"):
+                seed_stock_cap = int(fresh_factory_fact["stock_cap"])
+            if fresh_factory_fact.get("unlocked_seeds"):
+                unlocked_seeds = tuple(fresh_factory_fact["unlocked_seeds"])
+            fact_seed_stock = dict(fresh_factory_fact.get("seed_stock") or {})
+        elif sf_scan is not None and sf_scan.visited_buildings:
+            if sf_scan.stock_cap is not None and sf_scan.stock_cap > 0:
+                seed_stock_cap = int(sf_scan.stock_cap)
+            if sf_scan.unlocked_seeds:
+                unlocked_seeds = tuple(sf_scan.unlocked_seeds)
+            fact_seed_stock = dict(sf_scan.seed_stock)
 
         wave_state = ctx.get_module_output(FARM_WAVE_STATE_KEY)
         if not isinstance(wave_state, dict) or wave_state.get("harvest_ref") != id(stage1_farm):
@@ -1016,33 +2231,14 @@ class FarmReplantTask(BaseAutonomousTask):
             ctx.set_module_output(FARM_WAVE_STATE_KEY, wave_state)
 
         available_empty = max(0, int(wave_state.get("remaining_empty", 0)))
-        if available_empty <= 0:
-            return {
-                "farm_cfg": farm_cfg,
-                "stage1_farm": stage1_farm,
-                "wave_state": wave_state,
-                "available_empty": 0,
-                "plant_plan": [],
-                "missing_seeds": {},
-                "removed_plot_ids": [],
-                "released_in_progress_deltas": {},
-                "existing_plots_raw": {},
-                "working_stock": {},
-                "yield_per_plot": max(
-                    1, int(farm_cfg.yield_per_plot or DEFAULT_CROP_YIELD_PER_PLOT)
-                ),
-            }
-
         working_stock = _extract_free_working_stock_farm(ctx)
+        ledger_stock = dict(ctx.ledger.stock) if ctx.ledger is not None else {}
         runtime_state = await _load_farm_runtime_state(ctx)
         existing_plots_raw = dict(runtime_state.get("farmPlots") or {})
-        yield_per_plot = max(
-            1, int(farm_cfg.yield_per_plot or DEFAULT_CROP_YIELD_PER_PLOT)
-        )
 
         removed_plot_ids: list[int] = []
         released_in_progress_deltas: dict[str, int] = {}
-        if not wave_state.get("harvest_released", False):
+        if available_empty > 0 and not wave_state.get("harvest_released", False):
             if stage1_farm.harvested_plots > 0 and existing_plots_raw:
                 sorted_existing = sorted(
                     existing_plots_raw.values(),
@@ -1063,21 +2259,26 @@ class FarmReplantTask(BaseAutonomousTask):
             else:
                 wave_state["harvest_released"] = True
 
-        ledger_stock = dict(ctx.ledger.stock) if ctx.ledger is not None else {}
-
+        # 隔离自由工作库存与原始物理库存口径（CODING_STANDARDS #2）
         seed_stock: dict[str, int] = {}
         for crop_name in CANONICAL_CROP_ORDER:
             s_name = f"{crop_name}种子"
             if s_name in working_stock or s_name in ledger_stock:
                 seed_stock[s_name] = max(0, int(working_stock.get(s_name, 0)))
+            elif s_name in fact_seed_stock:
+                seed_stock[s_name] = max(0, int(fact_seed_stock[s_name]))
             elif s_name in stage1_farm.seed_stock:
                 seed_stock[s_name] = max(0, int(stage1_farm.seed_stock[s_name]))
 
-        crop_stock: dict[str, int] = dict(stage1_farm.crop_stock)
+        free_crop_stock: dict[str, int] = dict(stage1_farm.crop_stock)
+        raw_crop_stock: dict[str, int] = dict(stage1_farm.crop_stock)
         for crop_name in CANONICAL_CROP_ORDER:
             if crop_name in working_stock:
-                crop_stock[crop_name] = max(0, int(working_stock[crop_name]))
+                free_crop_stock[crop_name] = max(0, int(working_stock[crop_name]))
+            if crop_name in ledger_stock:
+                raw_crop_stock[crop_name] = max(0, int(ledger_stock[crop_name]))
 
+        # 在田生长抵扣：优先合并同波次实测发现的在田生长块数与本地持久化台账（冷启动不再漏扣）
         growing_yield: dict[str, int] = {}
         for entry_row in existing_plots_raw.values():
             if not isinstance(entry_row, Mapping):
@@ -1085,102 +2286,58 @@ class FarmReplantTask(BaseAutonomousTask):
             c_name = str(entry_row.get("crop", "") or "").strip()
             if c_name:
                 growing_yield[c_name] = growing_yield.get(c_name, 0) + yield_per_plot
+        prior_lattice = wave_state.get("farm_lattice")
+        if isinstance(prior_lattice, FarmLatticeState):
+            for c_name, obs_qty in prior_lattice.growing_yield_by_crop(yield_per_plot).items():
+                growing_yield[c_name] = max(int(growing_yield.get(c_name, 0)), int(obs_qty))
+        for c_name, snap_qty in (stage1_farm.growing_crop_yield_from_ledger or {}).items():
+            growing_yield[c_name] = max(int(growing_yield.get(c_name, 0)), int(snap_qty))
 
-        plant_plan: list[tuple[str, str]] = []
-        missing_seeds: dict[str, int] = {}
-        temp_seeds = dict(seed_stock)
-        remaining_empty = available_empty
-        remaining_capacity_for_need = available_empty
+        rigid_gaps = (
+            dict(ctx.ledger.gap_plan.farm_crop_gaps)
+            if (ctx.ledger is not None and ctx.ledger.gap_plan is not None)
+            else {}
+        )
+        item_rank = (
+            dict(ctx.ledger.gap_plan.item_best_source_rank)
+            if (ctx.ledger is not None and ctx.ledger.gap_plan is not None)
+            else {}
+        )
 
-        priority_order = [t.item_id for t in farm_cfg.crop_targets]
-        for crop_name in CANONICAL_CROP_ORDER:
-            if crop_name not in priority_order:
-                priority_order.append(crop_name)
-
-        if farm_cfg.plant_mode == "demand":
-            gaps = (
-                dict(ctx.ledger.gap_plan.farm_crop_gaps)
-                if (ctx.ledger is not None and ctx.ledger.gap_plan is not None)
-                else {}
-            )
-            ordered_crops = [c for c in priority_order if c in gaps] + [
-                c for c in gaps if c not in priority_order
-            ]
-            for crop_name in ordered_crops:
-                if remaining_capacity_for_need <= 0:
-                    break
-                gap = gaps[crop_name]
-                seed_item = gap.seed_item or f"{crop_name}种子"
-                desired_plots = min(remaining_capacity_for_need, max(0, int(gap.plots_needed)))
-                if desired_plots <= 0:
-                    continue
-                have_seeds = max(0, temp_seeds.get(seed_item, 0))
-                can_plant = min(remaining_empty, desired_plots, have_seeds)
-                for _ in range(can_plant):
-                    plant_plan.append((crop_name, seed_item))
-                    temp_seeds[seed_item] = temp_seeds.get(seed_item, 0) - 1
-                    remaining_empty -= 1
-                short_plots = max(0, desired_plots - can_plant)
-                if short_plots > 0:
-                    missing_seeds[seed_item] = missing_seeds.get(seed_item, 0) + short_plots
-                remaining_capacity_for_need = max(0, remaining_capacity_for_need - desired_plots)
-
-        elif farm_cfg.plant_mode == "custom":
-            for target in farm_cfg.active_crop_targets:
-                if remaining_capacity_for_need <= 0:
-                    break
-                crop_name = target.item_id
-                seed_item = target.seed_item or f"{crop_name}种子"
-                cur_total = crop_stock.get(crop_name, 0) + growing_yield.get(crop_name, 0)
-                gap_qty = max(0, target.stock - cur_total)
-                if gap_qty <= 0:
-                    continue
-                plots_needed = math.ceil(gap_qty / yield_per_plot)
-                desired_plots = min(remaining_capacity_for_need, plots_needed)
-                have_seeds = max(0, temp_seeds.get(seed_item, 0))
-                can_plant = min(remaining_empty, desired_plots, have_seeds)
-                for _ in range(can_plant):
-                    plant_plan.append((crop_name, seed_item))
-                    temp_seeds[seed_item] = temp_seeds.get(seed_item, 0) - 1
-                    remaining_empty -= 1
-                short_plots = max(0, desired_plots - can_plant)
-                if short_plots > 0:
-                    missing_seeds[seed_item] = missing_seeds.get(seed_item, 0) + short_plots
-                remaining_capacity_for_need = max(0, remaining_capacity_for_need - desired_plots)
-
-        else:
-            projected_totals = {
-                c: crop_stock.get(c, 0) + growing_yield.get(c, 0)
-                for c in priority_order
-            }
-            while remaining_empty > 0:
-                candidates = [
-                    c for c in priority_order if temp_seeds.get(f"{c}种子", 0) > 0
-                ]
-                if not candidates:
-                    break
-                candidates.sort(
-                    key=lambda c: (projected_totals.get(c, 0), priority_order.index(c))
-                )
-                chosen = candidates[0]
-                seed_item = f"{chosen}种子"
-                plant_plan.append((chosen, seed_item))
-                temp_seeds[seed_item] -= 1
-                projected_totals[chosen] = projected_totals.get(chosen, 0) + yield_per_plot
-                remaining_empty -= 1
+        replant_plan: FarmReplantPlan = plan_farm_replant(
+            proj,
+            available_empty_plots=available_empty,
+            crop_stock=free_crop_stock,
+            raw_crop_stock=raw_crop_stock,
+            seed_stock=seed_stock,
+            growing_yield_by_crop=growing_yield,
+            rigid_farm_crop_gaps=rigid_gaps,
+            item_best_source_rank=item_rank,
+            crop_full_flags=stage1_farm.crop_full_flags,
+            seed_stock_cap=seed_stock_cap,
+            unlocked_seeds=unlocked_seeds or None,
+        )
 
         return {
             "farm_cfg": farm_cfg,
             "stage1_farm": stage1_farm,
             "wave_state": wave_state,
             "available_empty": available_empty,
-            "plant_plan": plant_plan,
-            "missing_seeds": missing_seeds,
+            "replant_plan": replant_plan,
+            "plant_plan": list(replant_plan.plant_sequence),
+            "missing_seeds": dict(replant_plan.missing_seeds),
+            "rigid_missing_seeds": dict(replant_plan.rigid_missing_seeds),
+            "idle_missing_seeds": dict(replant_plan.idle_missing_seeds),
+            "rigid_gap_crops": frozenset(rigid_gaps.keys()),
             "removed_plot_ids": removed_plot_ids,
             "released_in_progress_deltas": released_in_progress_deltas,
             "existing_plots_raw": existing_plots_raw,
             "working_stock": working_stock,
             "yield_per_plot": yield_per_plot,
+            "unlocked_seeds": unlocked_seeds,
+            "seed_stock_cap": seed_stock_cap,
+            "seed_factory_mode": seed_factory_mode,
+            "sf_scan": sf_scan,
         }
 
     async def enter(
@@ -1215,7 +2372,26 @@ class FarmReplantTask(BaseAutonomousTask):
             ctx.set_module_output("island.farm:replant", res)
             return EntryVerificationResult.failed("农田建筑已局部降级", target_name="农田")
 
-        plan_ctx = await self._prepare_replant_plan(ctx)
+        # 双模式自适应前置：有新鲜工厂前置事实则零点击复用；否则单跑/工厂关停时直连选种厂领种建账
+        fresh_factory_fact = _resolve_fresh_factory_seed_fact(ctx)
+        sf_scan: SeedFactoryScanResult | None = None
+        if fresh_factory_fact is not None:
+            seed_factory_mode = "reuse_fresh_fact"
+        elif _should_self_manage_seed_factory(ctx, fresh_factory_fact):
+            seed_factory_mode = "standalone_self_contained"
+            sf_scan = await collect_and_scan_seed_factory_only(ctx)
+            if sf_scan.visited_buildings:
+                _invalidate_farm_camera_state(ctx)
+                _sync_seed_factory_scan_to_ledger(ctx, sf_scan)
+        else:
+            seed_factory_mode = "disabled"
+
+        plan_ctx = await self._prepare_replant_plan(
+            ctx,
+            fresh_factory_fact=fresh_factory_fact,
+            sf_scan=sf_scan,
+            seed_factory_mode=seed_factory_mode,
+        )
         if plan_ctx["available_empty"] <= 0 or not plan_ctx["plant_plan"]:
             ctx.set_module_output(_FARM_LAST_FRAME_KEY, None)
             return EntryVerificationResult.ok(
@@ -1224,30 +2400,112 @@ class FarmReplantTask(BaseAutonomousTask):
                 panel_session={"short_circuit": True, **plan_ctx},
             )
 
-        _safe_click_farm(ctx, FARM_ENTRY_PT[0], FARM_ENTRY_PT[1], label="task:farm:open")
-        farm_frame = capture_frame(ctx)  # type: ignore[arg-type]
-        ctx.set_module_output(_FARM_LAST_FRAME_KEY, farm_frame)
-        _dismiss_shortage_modal_farm(ctx, farm_frame)
-
-        parsed = _read_farm_panel_ocr(ctx, farm_frame)
-        if not parsed["verified"]:
-            return EntryVerificationResult.failed(
-                "点击农田入口后未识别到农田面板或作物库存（进场正交验真失败）",
+        # 实机主协议（ADR-0017）：零拖动 1 号田锚定 + HUD 复位换排 + 邻格步进精准补种
+        if is_live_lattice_walk_supported(ctx):
+            prior_lattice = (plan_ctx.get("wave_state") or {}).get("farm_lattice")
+            ctx.set_module_output(_FARM_LAST_FRAME_KEY, None)
+            return EntryVerificationResult.ok(
                 target_name="农田",
-                frame_id=farm_frame.frame_id,
+                ocr_summary="farm_replant_lattice_ready",
+                panel_session={
+                    "short_circuit": False,
+                    "all_plots_occupied": False,
+                    "lattice_walk": True,
+                    "farm_lattice": (
+                        prior_lattice if isinstance(prior_lattice, FarmLatticeState) else None
+                    ),
+                    "parsed": {},
+                    **plan_ctx,
+                },
             )
 
+        probe = _enter_farm_panel_common(
+            ctx,
+            purpose="replant",
+            open_label="task:farm:open",
+        )
+        if not probe["ok"]:
+            farm_frame = probe["frame"]
+            return EntryVerificationResult.failed(
+                "点击农田入口后未识别到空地种植面板或作物库存（进场正交验真失败）",
+                target_name="农田",
+                frame_id=farm_frame.frame_id if farm_frame is not None else "",
+            )
+
+        if probe["all_plots_occupied"]:
+            return EntryVerificationResult.ok(
+                target_name="农田",
+                ocr_summary="farm_all_plots_occupied",
+                panel_session={
+                    "short_circuit": True,
+                    "all_plots_occupied": True,
+                    **plan_ctx,
+                },
+            )
+
+        farm_frame = probe["frame"]
+        parsed = probe["parsed"]
+        _observe_crop_stock_to_ledger(ctx, parsed.get("crop_stock"))
         return EntryVerificationResult.ok(
             target_name="农田",
             ocr_summary=parsed["combined_hint"] or "farm_panel_verified",
-            frame_id=farm_frame.frame_id,
+            frame_id=farm_frame.frame_id if farm_frame is not None else "",
             panel_session={
                 "short_circuit": False,
+                "all_plots_occupied": False,
                 "farm_frame": farm_frame,
                 "parsed": parsed,
                 **plan_ctx,
             },
         )
+
+    async def _maybe_run_standalone_seed_factory_produce(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        seed_factory_mode: str,
+        sf_scan: SeedFactoryScanResult | None,
+        rigid_missing_seeds: Mapping[str, int],
+        idle_missing_seeds: Mapping[str, int],
+        full_crops: Sequence[str],
+        force_backfill: bool,
+        close_farm_first: bool,
+    ) -> SeedFactoryScanResult | None:
+        """独立单跑/工厂关停模式下，在农田完成后按三层顺位回填选种厂空槽（仅访问选种厂 1 座）。
+
+        严格遵守双轨隔离：仅将 `rigid_missing_seeds` 送入第一层 `extra_farm_seed_demands`，
+        空闲缺种 `idle_missing_seeds` 严禁升格进第一层，而是由第二层 `idle_farm_crop_gaps`
+        按农作物总存量从低到高均衡喂田。
+        """
+        if seed_factory_mode != "standalone_self_contained":
+            return None
+        if sf_scan is None or not sf_scan.visited_buildings:
+            return None
+        if sf_scan.upgrading or sf_scan.free_slots <= 0:
+            return None
+        if ctx.should_preempt():
+            return None
+        has_scan_plan = sf_scan.plan is not None and sf_scan.plan.total_quantity > 0
+        if not (rigid_missing_seeds or idle_missing_seeds or force_backfill or has_scan_plan):
+            return None
+
+        if close_farm_first:
+            last_frame = ctx.get_module_output(_FARM_LAST_FRAME_KEY)
+            if isinstance(last_frame, CapturedFrame):
+                _close_farm_if_not_clean_hud(ctx, last_frame, label="task:farm:close")
+            check_frame = capture_frame(ctx)  # type: ignore[arg-type]
+            if not _is_frame_clean_hud(ctx, check_frame):
+                ctx.set_module_output(_FARM_LAST_FRAME_KEY, check_frame)
+                return None
+
+        sf_produce = await produce_seed_factory_only(
+            ctx,
+            extra_farm_seed_demands=rigid_missing_seeds or None,
+            full_crops=full_crops or None,
+        )
+        _invalidate_farm_camera_state(ctx)
+        ctx.set_module_output(_FARM_LAST_FRAME_KEY, None)
+        return sf_produce
 
     async def execute(
         self,
@@ -1262,8 +2520,12 @@ class FarmReplantTask(BaseAutonomousTask):
         farm_cfg = ps.get("farm_cfg") or _resolve_farm_cfg(ctx)
         wave_state: dict[str, Any] = ps.get("wave_state") or {}
         available_empty = int(ps.get("available_empty", 0))
+        replant_plan: FarmReplantPlan | None = ps.get("replant_plan")
         plant_plan: list[tuple[str, str]] = list(ps.get("plant_plan") or [])
         missing_seeds: dict[str, int] = dict(ps.get("missing_seeds") or {})
+        rigid_missing_seeds: dict[str, int] = dict(ps.get("rigid_missing_seeds") or {})
+        idle_missing_seeds: dict[str, int] = dict(ps.get("idle_missing_seeds") or {})
+        rigid_gap_crops: frozenset[str] = frozenset(ps.get("rigid_gap_crops") or ())
         removed_plot_ids: list[int] = list(ps.get("removed_plot_ids") or [])
         released_in_progress_deltas: dict[str, int] = dict(
             ps.get("released_in_progress_deltas") or {}
@@ -1273,9 +2535,27 @@ class FarmReplantTask(BaseAutonomousTask):
             ps.get("yield_per_plot")
             or max(1, int(farm_cfg.yield_per_plot or DEFAULT_CROP_YIELD_PER_PLOT))
         )
+        unlocked_seeds: tuple[str, ...] = tuple(ps.get("unlocked_seeds") or ())
+        seed_factory_mode = str(ps.get("seed_factory_mode") or "disabled")
+        sf_scan: SeedFactoryScanResult | None = ps.get("sf_scan")
+        all_plots_occupied = bool(ps.get("all_plots_occupied", False))
 
-        # 短路路径 1：无空地
-        if available_empty <= 0:
+        dynamic_crop_cap = (
+            replant_plan.dynamic_crop_cap
+            if replant_plan is not None
+            else _resolve_dynamic_crop_cap(ctx)
+        )
+        full_crops_set: set[str] = set(replant_plan.full_crops if replant_plan else ())
+        all_targets_full = bool(replant_plan.all_targets_full) if replant_plan else False
+
+        action_evidences: list[ActionEvidence] = []
+        if sf_scan is not None and sf_scan.action_evidences:
+            action_evidences.extend(sf_scan.action_evidences)
+        sf_queued: dict[str, int] = {}
+        sf_skipped_reason = sf_scan.skipped_reason if sf_scan is not None else ""
+
+        # 短路路径 1：无空地（或实机探查全部田块均在生长中）
+        if available_empty <= 0 or all_plots_occupied:
             if ctx.ledger is not None:
                 if ctx.ledger.has_active_declaration(self.descriptor.task_id):
                     ctx.ledger.revoke_resource_request(self.descriptor.task_id)
@@ -1283,22 +2563,51 @@ class FarmReplantTask(BaseAutonomousTask):
                     for c_name, c_gap in list(ctx.ledger.gap_plan.farm_crop_gaps.items()):
                         if c_gap.net_gap > 0:
                             ctx.ledger.mark_no_progress(item=c_name)
+
+            sf_produce = await self._maybe_run_standalone_seed_factory_produce(
+                ctx,
+                seed_factory_mode=seed_factory_mode,
+                sf_scan=sf_scan,
+                rigid_missing_seeds={},
+                idle_missing_seeds={},
+                full_crops=sorted(full_crops_set),
+                force_backfill=False,
+                close_farm_first=False,
+            )
+            if sf_produce is not None:
+                sf_queued = dict(sf_produce.queued)
+                if sf_produce.skipped_reason:
+                    sf_skipped_reason = sf_produce.skipped_reason
+                action_evidences.extend(sf_produce.action_evidences)
+
             res = FarmReplantResult(
                 enabled=True,
                 plant_mode=farm_cfg.plant_mode,
-                available_empty_plots=0,
-                skipped_reason="no_empty_plots",
+                available_empty_plots=0 if available_empty <= 0 else available_empty,
+                skipped_reason="all_plots_occupied" if all_plots_occupied else "no_empty_plots",
+                persisted_farm_plots=existing_plots_raw,
+                replant_strategy="short_circuit",
+                seed_factory_mode=seed_factory_mode,
+                seed_factory_queued=sf_queued,
+                seed_factory_skipped_reason=sf_skipped_reason,
+                dynamic_crop_cap=dynamic_crop_cap,
+                full_crops=tuple(sorted(full_crops_set)),
+                missing_seeds={},
             )
-            if ctx.get_module_output("island.farm:replant") is None:
+            if ctx.get_module_output("island.farm:replant") is None or sf_queued:
                 ctx.set_module_output("island.farm:replant", res)
+            has_progress = bool(action_evidences)
             return TaskExecutionDraft.completed(
                 finish_scope=FinishScope.CYCLE,
-                claimed_made_progress=False,
-                verified_noop=True,
-                verified_noop_reason="农田当前无空余耕地可补种",
+                claimed_made_progress=has_progress,
+                action_evidences=action_evidences,
+                verified_noop=not has_progress,
+                verified_noop_reason=(
+                    "农田当前无空余耕地可补种" if not has_progress else ""
+                ),
             )
 
-        # 短路路径 2：有空地但当前无立即可种计划（可能因缺作物种子需发统一资源请求，或无目标需求）
+        # 短路路径 2：有空地但当前无立即可种计划（全部满仓 / 无外部需求 / 缺作物种子）
         if not plant_plan:
             if removed_plot_ids:
                 await _persist_farm_plots(
@@ -1315,16 +2624,79 @@ class FarmReplantTask(BaseAutonomousTask):
 
             wave_state["replant_runs"] = int(wave_state.get("replant_runs", 0)) + 1
 
-            # 缺作物种子且允许选种厂补产：通过共享账本发出非锁仓统一资源请求进入 waiting_resource
+            # 独立单跑且实机触达选种厂：原地按三层顺位回填选种厂空槽，升级/满槽/绿洲不足静默收敛
             if (
-                missing_seeds
+                seed_factory_mode == "standalone_self_contained"
+                and sf_scan is not None
+                and bool(sf_scan.visited_buildings)
+            ):
+                sf_produce = await self._maybe_run_standalone_seed_factory_produce(
+                    ctx,
+                    seed_factory_mode=seed_factory_mode,
+                    sf_scan=sf_scan,
+                    rigid_missing_seeds=rigid_missing_seeds,
+                    idle_missing_seeds=idle_missing_seeds,
+                    full_crops=sorted(full_crops_set),
+                    force_backfill=bool(missing_seeds),
+                    close_farm_first=False,
+                )
+                if sf_produce is not None:
+                    sf_queued = dict(sf_produce.queued)
+                    if sf_produce.skipped_reason:
+                        sf_skipped_reason = sf_produce.skipped_reason
+                    action_evidences.extend(sf_produce.action_evidences)
+
+                if all_targets_full:
+                    skip_tag = "all_crops_full"
+                    noop_msg = "全部目标农作物已达满仓上限，静默停种"
+                elif sf_scan.upgrading or sf_scan.free_slots <= 0:
+                    skip_tag = "seed_factory_busy_or_upgrading"
+                    noop_msg = f"选种厂暂不可排产（{sf_skipped_reason}），静默收敛"
+                elif sf_queued:
+                    skip_tag = "seed_factory_backfilled"
+                    noop_msg = ""
+                elif missing_seeds:
+                    skip_tag = "seed_shortage_converged"
+                    noop_msg = "缺种且选种厂受限（绿洲原种不足或满槽），静默收敛"
+                else:
+                    skip_tag = "no_seed_or_demand_to_plant"
+                    noop_msg = "农田当前无待补种作物目标"
+
+                res = FarmReplantResult(
+                    enabled=True,
+                    plant_mode=farm_cfg.plant_mode,
+                    available_empty_plots=available_empty,
+                    skipped_reason=skip_tag,
+                    persisted_farm_plots=existing_plots_raw,
+                    replant_strategy="short_circuit",
+                    seed_factory_mode=seed_factory_mode,
+                    seed_factory_queued=sf_queued,
+                    seed_factory_skipped_reason=sf_skipped_reason,
+                    dynamic_crop_cap=dynamic_crop_cap,
+                    full_crops=tuple(sorted(full_crops_set)),
+                    missing_seeds=dict(missing_seeds),
+                )
+                ctx.set_module_output("island.farm:replant", res)
+                has_progress = bool(action_evidences)
+                return TaskExecutionDraft.completed(
+                    finish_scope=FinishScope.CYCLE,
+                    claimed_made_progress=has_progress,
+                    action_evidences=action_evidences,
+                    verified_noop=not has_progress,
+                    verified_noop_reason=noop_msg if not has_progress else "",
+                )
+
+            # 集成模式或未直连选种厂且缺种借用开启：仅刚性外部请求缺种发非锁仓统一资源请求进入 waiting_resource；
+            # 空闲水位/满仓缺种严禁升格塞入刚性请求，交由选种厂第二层按农作物存量从低到高均衡喂田。
+            if (
+                rigid_missing_seeds
                 and farm_cfg.use_seed_factory_on_shortage
                 and ctx.ledger is not None
             ):
-                wake_bundles = [{s_item: 1} for s_item in missing_seeds]
+                wake_bundles = [{s_item: 1} for s_item in rigid_missing_seeds]
                 ctx.ledger.submit_resource_request(
                     self.descriptor.task_id,
-                    missing_seeds,
+                    rigid_missing_seeds,
                     establishes_reservation=False,
                     wake_bundles=wake_bundles,
                 )
@@ -1332,7 +2704,7 @@ class FarmReplantTask(BaseAutonomousTask):
                     self.descriptor.task_id
                 ) or (
                     "等待选种厂补产："
-                    + "、".join(f"{k}×{v}" for k, v in missing_seeds.items())
+                    + "、".join(f"{k}×{v}" for k, v in rigid_missing_seeds.items())
                 )
                 res = FarmReplantResult(
                     enabled=True,
@@ -1340,6 +2712,11 @@ class FarmReplantTask(BaseAutonomousTask):
                     available_empty_plots=available_empty,
                     skipped_reason="waiting_seed_factory",
                     persisted_farm_plots=existing_plots_raw,
+                    replant_strategy="short_circuit",
+                    seed_factory_mode=seed_factory_mode,
+                    dynamic_crop_cap=dynamic_crop_cap,
+                    full_crops=tuple(sorted(full_crops_set)),
+                    missing_seeds=dict(missing_seeds),
                 )
                 if ctx.get_module_output("island.farm:replant") is None:
                     ctx.set_module_output("island.farm:replant", res)
@@ -1356,163 +2733,139 @@ class FarmReplantTask(BaseAutonomousTask):
                         if c_gap.net_gap > 0:
                             ctx.ledger.mark_no_progress(item=c_name)
 
+            if all_targets_full:
+                skip_tag = "all_crops_full"
+            elif idle_missing_seeds and not rigid_missing_seeds:
+                skip_tag = "idle_seed_shortage_deferred_to_tier2"
+            else:
+                skip_tag = "no_seed_or_demand_to_plant"
             res = FarmReplantResult(
                 enabled=True,
                 plant_mode=farm_cfg.plant_mode,
                 available_empty_plots=available_empty,
-                skipped_reason="no_seed_or_demand_to_plant",
+                skipped_reason=skip_tag,
                 persisted_farm_plots=existing_plots_raw,
+                replant_strategy="short_circuit",
+                seed_factory_mode=seed_factory_mode,
+                dynamic_crop_cap=dynamic_crop_cap,
+                full_crops=tuple(sorted(full_crops_set)),
+                missing_seeds=dict(missing_seeds),
             )
             if ctx.get_module_output("island.farm:replant") is None:
                 ctx.set_module_output("island.farm:replant", res)
-            is_clean_noop = not missing_seeds
+            is_clean_noop = not rigid_missing_seeds
             return TaskExecutionDraft.completed(
                 finish_scope=FinishScope.CYCLE,
                 claimed_made_progress=False,
                 verified_noop=is_clean_noop,
-                verified_noop_reason="农田当前无待补种作物目标" if is_clean_noop else "",
-                unmet_goal_without_progress=bool(missing_seeds),
+                verified_noop_reason=(
+                    "全部目标农作物已满仓停种"
+                    if all_targets_full
+                    else (
+                        "农田空闲补种缺种，交由选种厂第二层均衡喂田"
+                        if (idle_missing_seeds and not rigid_missing_seeds)
+                        else ("农田当前无待补种作物目标" if is_clean_noop else "")
+                    )
+                ),
+                unmet_goal_without_progress=bool(rigid_missing_seeds),
             )
 
-        # 主体补种路径：逐块贝塞尔拖拽 + 种子扣减/空地减少正交增量核算 + 连续无变化上限中止 + 软抢占
+        # ------------------------------------------------------------------
+        # 主体补种路径：全空地同种 Z 字全扫 vs 逐块精准混种（含托盘翻页、红条实时停种、部分缺种继续）
+        # ------------------------------------------------------------------
         cur_parsed: Mapping[str, Any] = ps["parsed"]
+        live_red_full_crops: set[str] = set()
+        for c_k, is_red_full in (cur_parsed.get("crop_full_flags") or {}).items():
+            if is_red_full:
+                clean_ck = str(c_k)
+                full_crops_set.add(clean_ck)
+                live_red_full_crops.add(clean_ck)
+        for c_k, live_qty in (cur_parsed.get("crop_stock") or {}).items():
+            clean_ck = str(c_k)
+            if judge_crop_full(
+                clean_ck,
+                crop_owned=int(live_qty),
+                red_bar_full=clean_ck in live_red_full_crops,
+                crop_cap=dynamic_crop_cap,
+            ):
+                full_crops_set.add(clean_ck)
+                live_red_full_crops.add(clean_ck)
+
+        # 实时复筛：仅剔除进场后左上角红条已实时满仓的品种（保留规划内待播至满仓的最后几块）
+        plant_plan = [(c, s) for c, s in plant_plan if c not in live_red_full_crops]
+        if not plant_plan:
+            res = FarmReplantResult(
+                enabled=True,
+                plant_mode=farm_cfg.plant_mode,
+                available_empty_plots=available_empty,
+                skipped_reason="all_crops_full",
+                persisted_farm_plots=existing_plots_raw,
+                replant_strategy="short_circuit",
+                seed_factory_mode=seed_factory_mode,
+                dynamic_crop_cap=dynamic_crop_cap,
+                full_crops=tuple(sorted(full_crops_set)),
+                missing_seeds=dict(missing_seeds),
+            )
+            ctx.set_module_output("island.farm:replant", res)
+            return TaskExecutionDraft.completed(
+                finish_scope=FinishScope.CYCLE,
+                claimed_made_progress=bool(action_evidences),
+                action_evidences=action_evidences,
+                verified_noop=not action_evidences,
+                verified_noop_reason="农田面板红条满仓复核：待播品种均已满仓，静默停种",
+            )
 
         occupied_indices = {
             int(k) for k in existing_plots_raw.keys() if str(k).isdigit()
         }
         planted_records_now: list[FarmPlantingRecord] = []
         planted_by_crop_now: dict[str, int] = {}
-        action_evidences: list[ActionEvidence] = []
         pending_removes = list(removed_plot_ids)
         preempted_now = False
         consecutive_no_change = 0
         no_change_limit_hit = False
         saved_state: Mapping[str, Any] = ctx.runtime_state
-
+        current_tray_page = 0
+        out_of_seed_items: set[str] = set()
+        used_strategy = "mixed_per_plot"
+        panel_auto_returned = False
         next_plot_candidate = 0
-        for pos_idx, (crop_name, seed_item) in enumerate(plant_plan):
-            raise_if_interrupted(ctx)  # type: ignore[arg-type]
-            while next_plot_candidate in occupied_indices:
-                next_plot_candidate += 1
-            plot_idx = next_plot_candidate
 
-            pre_seed_ocr = cur_parsed.get("seed_stock", {}).get(seed_item)
-            pre_empty_ocr = (
-                int(cur_parsed["empty_plots"])
-                if cur_parsed.get("empty_m") is not None
-                else None
-            )
-            pre_is_plant_prompt = bool(cur_parsed.get("is_live_plant_prompt", False))
-
-            bag_pt = FARM_SEED_BAG_PTS.get(crop_name, FARM_SEED_BAG_PTS["小麦"])
-            plot_pt = FARM_PLOT_TARGET_PTS[plot_idx % len(FARM_PLOT_TARGET_PTS)]
-            _safe_drag_farm(
-                ctx,
-                bag_pt[0],
-                bag_pt[1],
-                plot_pt[0],
-                plot_pt[1],
-                label=f"task:farm_plant:{crop_name}:plot_{plot_idx}",
-            )
-
-            post_frame = capture_frame(ctx)  # type: ignore[arg-type]
-            ctx.set_module_output(_FARM_LAST_FRAME_KEY, post_frame)
-            if _dismiss_shortage_modal_farm(
-                ctx, post_frame, label="task:farm_plant:shortage_close"
-            ):
-                missing_seeds[seed_item] = missing_seeds.get(seed_item, 0) + 1
-                break
-
-            auto_returned = _is_frame_clean_hud(ctx, post_frame)
-            post_parsed: Mapping[str, Any] = (
-                {} if auto_returned else _read_farm_panel_ocr(ctx, post_frame)
-            )
-            post_seed_ocr = (
-                None if auto_returned else post_parsed.get("seed_stock", {}).get(seed_item)
-            )
-            post_empty_ocr = (
-                None
-                if (auto_returned or post_parsed.get("empty_m") is None)
-                else int(post_parsed["empty_plots"])
-            )
-            post_is_plant_prompt = (
-                False
-                if auto_returned
-                else bool(post_parsed.get("is_live_plant_prompt", False))
-            )
-
-            ev: ActionEvidence | None = None
-            if auto_returned:
-                ev = ActionEvidence(
-                    kind="farm_plant_auto_return_hud",
-                    summary=f"播种 {crop_name} 完成并自动退回主界面",
-                    before="farm_panel",
-                    after="clean_hud",
-                    delta=1,
-                    frame_id=post_frame.frame_id,
-                )
-            elif (
-                pre_seed_ocr is not None
-                and post_seed_ocr is not None
-                and post_seed_ocr < pre_seed_ocr
-            ):
-                ev = ActionEvidence(
-                    kind="farm_seed_stock_delta",
-                    summary=f"播种 {crop_name} 扣减 {seed_item} ({pre_seed_ocr}->{post_seed_ocr})",
-                    before=pre_seed_ocr,
-                    after=post_seed_ocr,
-                    delta=pre_seed_ocr - post_seed_ocr,
-                    frame_id=post_frame.frame_id,
-                )
-            elif (
-                pre_empty_ocr is not None
-                and post_empty_ocr is not None
-                and post_empty_ocr < pre_empty_ocr
-            ):
-                ev = ActionEvidence(
-                    kind="farm_empty_plots_delta",
-                    summary=f"播种 {crop_name} 减少空地 ({pre_empty_ocr}->{post_empty_ocr})",
-                    before=pre_empty_ocr,
-                    after=post_empty_ocr,
-                    delta=pre_empty_ocr - post_empty_ocr,
-                    frame_id=post_frame.frame_id,
-                )
-            elif pre_is_plant_prompt and not post_is_plant_prompt:
-                ev = ActionEvidence(
-                    kind="farm_plant_prompt_transition",
-                    summary=f"播种 {crop_name} 后种植提示消退",
-                    before="plant_prompt",
-                    after="cleared",
-                    delta=1,
-                    frame_id=post_frame.frame_id,
-                )
-
-            if ev is None:
-                consecutive_no_change += 1
-                if consecutive_no_change >= DEFAULT_MAX_CONSECUTIVE_NO_CHANGE:
-                    no_change_limit_hit = True
-                    break
-                continue
-
-            consecutive_no_change = 0
-            action_evidences.append(ev)
-            cur_parsed = post_parsed
-            occupied_indices.add(plot_idx)
-
+        async def _record_planted_plots(
+            crop_name: str,
+            seed_item: str,
+            count: int,
+        ) -> None:
+            nonlocal next_plot_candidate, saved_state
             ts_ms = live_now_ms(ctx)  # type: ignore[arg-type]
-            entry_payload = {
-                "plotIndex": plot_idx,
-                "crop": crop_name,
-                "plantedAt": ts_ms,
-            }
+            upsert_batch: dict[int, dict[str, Any]] = {}
+            new_records: list[FarmPlantingRecord] = []
+            for _ in range(count):
+                while next_plot_candidate in occupied_indices:
+                    next_plot_candidate += 1
+                pidx = next_plot_candidate
+                occupied_indices.add(pidx)
+                upsert_batch[pidx] = {
+                    "plotIndex": pidx,
+                    "crop": crop_name,
+                    "plantedAt": ts_ms,
+                }
+                new_records.append(
+                    FarmPlantingRecord(
+                        plot_index=pidx,
+                        crop=crop_name,
+                        seed_item=seed_item,
+                        planted_at_ms=ts_ms,
+                    )
+                )
+
             saved_state = await _persist_farm_plots(
                 ctx,
-                {plot_idx: entry_payload},
+                upsert_batch,
                 remove_plots=pending_removes if pending_removes else None,
                 now_ms=ts_ms,
             )
-
-            in_prog_patch: dict[str, int] = {crop_name: yield_per_plot}
+            in_prog_patch: dict[str, int] = {crop_name: yield_per_plot * count}
             if pending_removes:
                 pending_removes.clear()
                 wave_state["harvest_released"] = True
@@ -1520,31 +2873,471 @@ class FarmReplantTask(BaseAutonomousTask):
                     in_prog_patch[old_c] = in_prog_patch.get(old_c, 0) + d_val
 
             wave_state["remaining_empty"] = max(
-                0, int(wave_state.get("remaining_empty", 0)) - 1
+                0, int(wave_state.get("remaining_empty", 0)) - count
             )
             if ctx.ledger is not None:
                 ctx.ledger.record_stock_delta(
-                    {seed_item: -1},
+                    {seed_item: -count},
                     in_progress_deltas=in_prog_patch,
                 )
+            planted_by_crop_now[crop_name] = planted_by_crop_now.get(crop_name, 0) + count
+            planted_records_now.extend(new_records)
 
-            planted_by_crop_now[crop_name] = planted_by_crop_now.get(crop_name, 0) + 1
-            planted_records_now.append(
-                FarmPlantingRecord(
-                    plot_index=plot_idx,
-                    crop=crop_name,
-                    seed_item=seed_item,
-                    planted_at_ms=ts_ms,
+        # --- 分支 0（实机主协议 ADR-0017）：零拖动 1 号田锚定 + HUD 复位换排 + 邻格步进单拖补种 ---
+        if ps.get("lattice_walk"):
+            prior_lattice_obj = ps.get("farm_lattice")
+            lattice_map = (
+                prior_lattice_obj
+                if isinstance(prior_lattice_obj, FarmLatticeState)
+                else FarmLatticeState(
+                    plots_per_column=FARM_PLOTS_PER_COLUMN,
+                    max_columns=FARM_MAX_COLUMNS,
                 )
             )
+            has_known_empty_map = bool(lattice_map.empty_plots())
+            target_cols = (
+                lattice_map.columns_with_empty_plots()
+                if has_known_empty_map
+                else list(range(FARM_MAX_COLUMNS))
+            )
+            used_strategy = "mixed_per_plot"
+            plan_cursor = 0
 
-            if auto_returned:
-                break
+            def _advance_plan_cursor() -> None:
+                nonlocal plan_cursor
+                while plan_cursor < len(plant_plan):
+                    cand_c, cand_s = plant_plan[plan_cursor]
+                    if cand_s in out_of_seed_items or cand_c in live_red_full_crops:
+                        plan_cursor += 1
+                    else:
+                        break
 
-            if ctx.should_preempt():
-                if pos_idx < len(plant_plan) - 1:
-                    preempted_now = True
-                break
+            for col in target_cols:
+                raise_if_interrupted(ctx)  # type: ignore[arg-type]
+                _advance_plan_cursor()
+                if (
+                    plan_cursor >= len(plant_plan)
+                    or int(wave_state.get("remaining_empty", 0)) <= 0
+                    or no_change_limit_hit
+                    or preempted_now
+                ):
+                    break
+
+                known_rows_in_col = (
+                    set(lattice_map.empty_rows_in_column(col))
+                    if has_known_empty_map
+                    else None
+                )
+                max_row_in_col = (
+                    max(known_rows_in_col)
+                    if known_rows_in_col
+                    else (FARM_PLOTS_PER_COLUMN - 1)
+                )
+
+                state, frame, parsed = _reset_and_enter_column_head(
+                    ctx, col=col, label_prefix="task:farm_replant"
+                )
+                if state not in ("mature", "empty", "growing") or frame is None:
+                    lattice_map.mark_locked(col, 0)
+                    if not has_known_empty_map:
+                        break
+                    continue
+
+                open_frame: CapturedFrame | None = frame
+                reached_col_end = False
+
+                for row_in_col in range(max_row_in_col + 1):
+                    raise_if_interrupted(ctx)  # type: ignore[arg-type]
+                    _advance_plan_cursor()
+                    if (
+                        plan_cursor >= len(plant_plan)
+                        or int(wave_state.get("remaining_empty", 0)) <= 0
+                        or no_change_limit_hit
+                        or preempted_now
+                    ):
+                        break
+
+                    plot_num = col * FARM_PLOTS_PER_COLUMN + row_in_col + 1
+                    if row_in_col > 0:
+                        state, frame, parsed = _step_sw_to_next_plot(
+                            ctx,
+                            current_frame=open_frame,
+                            label=f"task:farm_replant:plot_{plot_num}",
+                        )
+                        open_frame = frame
+                        if (
+                            state not in ("mature", "empty", "growing")
+                            or frame is None
+                        ):
+                            lattice_map.mark_locked(col, row_in_col)
+                            open_frame = None
+                            reached_col_end = True
+                            break
+
+                    # 若已知空地表标明本格非空地（如生长中），顺路跳过继续 SW 迈向本排下一块空地
+                    if known_rows_in_col is not None and row_in_col not in known_rows_in_col:
+                        continue
+                    if state != "empty" or frame is None or parsed is None:
+                        continue
+
+                    cur_parsed = parsed
+                    current_tray_page = 0
+                    for c_k, is_red in (cur_parsed.get("crop_full_flags") or {}).items():
+                        if is_red:
+                            full_crops_set.add(str(c_k))
+                            live_red_full_crops.add(str(c_k))
+                    for c_k, live_qty in (cur_parsed.get("crop_stock") or {}).items():
+                        clean_ck = str(c_k)
+                        if judge_crop_full(
+                            clean_ck,
+                            crop_owned=int(live_qty),
+                            red_bar_full=clean_ck in live_red_full_crops,
+                            crop_cap=dynamic_crop_cap,
+                        ):
+                            full_crops_set.add(clean_ck)
+                            live_red_full_crops.add(clean_ck)
+
+                    rec = lattice_map.get_or_create(col, row_in_col)
+                    plot_planted = False
+                    while plan_cursor < len(plant_plan):
+                        crop_name, seed_item = plant_plan[plan_cursor]
+                        if seed_item in out_of_seed_items or crop_name in live_red_full_crops:
+                            plan_cursor += 1
+                            continue
+
+                        pre_snapshot = _extract_farm_plant_ocr_snapshot(
+                            cur_parsed, seed_item
+                        )
+                        bag_x, bag_y, target_page = seed_tray_slot_position(
+                            crop_name,
+                            unlocked_seeds=unlocked_seeds,
+                            layout=FARM_SEED_TRAY_LAYOUT,
+                        )
+                        current_tray_page = _swipe_seed_tray_to_page(
+                            ctx,
+                            current_page=current_tray_page,
+                            target_page=target_page,
+                            unlocked_seeds=unlocked_seeds,
+                        )
+                        drop_x, drop_y = FARM_SELECTED_PLOT_CENTER_PT
+                        _safe_drag_farm(
+                            ctx,
+                            bag_x,
+                            bag_y,
+                            drop_x,
+                            drop_y,
+                            label=f"task:farm_plant:{crop_name}:plot_{plot_num}",
+                        )
+                        post_frame = capture_frame(ctx)  # type: ignore[arg-type]
+                        ctx.set_module_output(_FARM_LAST_FRAME_KEY, post_frame)
+                        open_frame = post_frame
+
+                        if _dismiss_shortage_modal_farm(
+                            ctx, post_frame, label="task:farm_plant:shortage_close"
+                        ):
+                            missing_seeds[seed_item] = missing_seeds.get(seed_item, 0) + 1
+                            if crop_name in rigid_gap_crops:
+                                rigid_missing_seeds[seed_item] = (
+                                    rigid_missing_seeds.get(seed_item, 0) + 1
+                                )
+                            else:
+                                idle_missing_seeds[seed_item] = (
+                                    idle_missing_seeds.get(seed_item, 0) + 1
+                                )
+                            out_of_seed_items.add(seed_item)
+                            plan_cursor += 1
+                            continue
+
+                        auto_returned, post_parsed, _planted_cnt, ev = (
+                            _evaluate_farm_plant_evidence(
+                                ctx,
+                                post_frame=post_frame,
+                                crop_name=crop_name,
+                                seed_item=seed_item,
+                                pre_snapshot=pre_snapshot,
+                                planned_count=1,
+                                is_z_sweep=False,
+                            )
+                        )
+                        if not auto_returned and _has_crop_cap_toast(ctx, post_frame):
+                            full_crops_set.add(crop_name)
+                            live_red_full_crops.add(crop_name)
+                            plan_cursor += 1
+                            continue
+
+                        if ev is None:
+                            consecutive_no_change += 1
+                            if consecutive_no_change >= DEFAULT_MAX_CONSECUTIVE_NO_CHANGE:
+                                no_change_limit_hit = True
+                            break
+
+                        consecutive_no_change = 0
+                        action_evidences.append(ev)
+                        cur_parsed = post_parsed
+                        for c_k, is_red in (post_parsed.get("crop_full_flags") or {}).items():
+                            if is_red:
+                                full_crops_set.add(str(c_k))
+                                live_red_full_crops.add(str(c_k))
+                        rec.status = "planted"
+                        rec.crop_name = crop_name
+                        await _record_planted_plots(crop_name, seed_item, 1)
+                        plan_cursor += 1
+                        plot_planted = True
+                        if auto_returned:
+                            open_frame = None
+                        break
+
+                    if plot_planted and ctx.should_preempt():
+                        _advance_plan_cursor()
+                        if plan_cursor < len(plant_plan):
+                            preempted_now = True
+                        break
+
+                if open_frame is not None:
+                    _close_farm_if_not_clean_hud(
+                        ctx, open_frame, label=f"task:farm_replant:col{col}_close"
+                    )
+                    ctx.set_module_output(_FARM_LAST_FRAME_KEY, None)
+                if reached_col_end and not has_known_empty_map:
+                    break
+
+            plant_plan = []
+            panel_auto_returned = True
+            # 邻格步进已将镜头移至最后播种的田块，清除装备厂锚点标记以防后续选种厂回填跳过复位
+            _invalidate_farm_camera_state(ctx)
+
+        # --- 分支 A：全空地同种 Z 字全扫（仅离线兼容回退路径）---
+        desired_strategy = (
+            replant_plan.strategy
+            if (
+                replant_plan is not None
+                and replant_plan.strategy == "single_crop_z_sweep"
+                and len({c for c, _ in plant_plan}) == 1
+                and len(plant_plan) == available_empty
+            )
+            else "mixed_per_plot"
+        )
+        if desired_strategy == "single_crop_z_sweep" and plant_plan:
+            sweep_crop, sweep_seed = plant_plan[0]
+            bag_x, bag_y, target_page = seed_tray_slot_position(
+                sweep_crop,
+                unlocked_seeds=unlocked_seeds,
+                layout=FARM_SEED_TRAY_LAYOUT,
+            )
+            current_tray_page = _swipe_seed_tray_to_page(
+                ctx,
+                current_page=current_tray_page,
+                target_page=target_page,
+                unlocked_seeds=unlocked_seeds,
+            )
+
+            pre_snapshot = _extract_farm_plant_ocr_snapshot(cur_parsed, sweep_seed)
+
+            _drag_z_sweep_from(
+                ctx,
+                (bag_x, bag_y),
+                FARM_SICKLE_Z_PATH_PRIMARY,
+                label=f"task:farm_plant_z_sweep:{sweep_crop}",
+            )
+            post_frame = capture_frame(ctx)  # type: ignore[arg-type]
+            ctx.set_module_output(_FARM_LAST_FRAME_KEY, post_frame)
+            shortage_hit = _dismiss_shortage_modal_farm(
+                ctx, post_frame, label="task:farm_plant_z_sweep:shortage_close"
+            )
+            if shortage_hit:
+                missing_seeds[sweep_seed] = missing_seeds.get(sweep_seed, 0) + 1
+                if sweep_crop in rigid_gap_crops:
+                    rigid_missing_seeds[sweep_seed] = (
+                        rigid_missing_seeds.get(sweep_seed, 0) + 1
+                    )
+                else:
+                    idle_missing_seeds[sweep_seed] = (
+                        idle_missing_seeds.get(sweep_seed, 0) + 1
+                    )
+                out_of_seed_items.add(sweep_seed)
+                plant_plan = []
+            else:
+                auto_returned, post_parsed, swept_count, sweep_ev = (
+                    _evaluate_farm_plant_evidence(
+                        ctx,
+                        post_frame=post_frame,
+                        crop_name=sweep_crop,
+                        seed_item=sweep_seed,
+                        pre_snapshot=pre_snapshot,
+                        planned_count=len(plant_plan),
+                        is_z_sweep=True,
+                    )
+                )
+
+                if swept_count > 0 and sweep_ev is not None:
+                    used_strategy = "single_crop_z_sweep"
+                    action_evidences.append(sweep_ev)
+                    await _record_planted_plots(sweep_crop, sweep_seed, swept_count)
+                    plant_plan = plant_plan[swept_count:]
+                    cur_parsed = post_parsed
+                    panel_auto_returned = auto_returned
+                    for c_k, is_red in (post_parsed.get("crop_full_flags") or {}).items():
+                        if is_red:
+                            full_crops_set.add(str(c_k))
+                    if plant_plan and ctx.should_preempt():
+                        preempted_now = True
+                else:
+                    # Z 字全扫未观察到正交变化：计 1 次无变化并无缝回退逐块精准落点拖拽
+                    consecutive_no_change += 1
+
+        # --- 分支 B：逐块精准混种（拖拽至选中空地正中心 FARM_SELECTED_PLOT_CENTER_PT）---
+        if not preempted_now and plant_plan:
+            for pos_idx, (crop_name, seed_item) in enumerate(plant_plan):
+                raise_if_interrupted(ctx)  # type: ignore[arg-type]
+                if seed_item in out_of_seed_items or crop_name in live_red_full_crops:
+                    continue
+
+                if panel_auto_returned:
+                    if int(wave_state.get("remaining_empty", 0)) <= 0:
+                        break
+                    reprobe = _enter_farm_panel_common(
+                        ctx,
+                        purpose="replant",
+                        open_label="task:farm:open:next_plot",
+                        skip_camera_reset=True,
+                    )
+                    if (
+                        not reprobe["ok"]
+                        or reprobe["all_plots_occupied"]
+                        or reprobe["frame"] is None
+                    ):
+                        break
+                    cur_parsed = reprobe["parsed"]
+                    _observe_crop_stock_to_ledger(ctx, cur_parsed.get("crop_stock"))
+                    current_tray_page = 0
+                    panel_auto_returned = False
+                    for c_k, is_red in (cur_parsed.get("crop_full_flags") or {}).items():
+                        if is_red:
+                            full_crops_set.add(str(c_k))
+                            live_red_full_crops.add(str(c_k))
+                    for c_k, live_qty in (cur_parsed.get("crop_stock") or {}).items():
+                        clean_ck = str(c_k)
+                        if judge_crop_full(
+                            clean_ck,
+                            crop_owned=int(live_qty),
+                            red_bar_full=clean_ck in live_red_full_crops,
+                            crop_cap=dynamic_crop_cap,
+                        ):
+                            full_crops_set.add(clean_ck)
+                            live_red_full_crops.add(clean_ck)
+                    if crop_name in live_red_full_crops:
+                        continue
+
+                while next_plot_candidate in occupied_indices:
+                    next_plot_candidate += 1
+                plot_idx = next_plot_candidate
+
+                pre_snapshot = _extract_farm_plant_ocr_snapshot(cur_parsed, seed_item)
+
+                bag_x, bag_y, target_page = seed_tray_slot_position(
+                    crop_name,
+                    unlocked_seeds=unlocked_seeds,
+                    layout=FARM_SEED_TRAY_LAYOUT,
+                )
+                current_tray_page = _swipe_seed_tray_to_page(
+                    ctx,
+                    current_page=current_tray_page,
+                    target_page=target_page,
+                    unlocked_seeds=unlocked_seeds,
+                )
+
+                # 逐块精准混种严格落点于选中空地正中心 (447, 875)
+                drop_x, drop_y = FARM_SELECTED_PLOT_CENTER_PT
+                _safe_drag_farm(
+                    ctx,
+                    bag_x,
+                    bag_y,
+                    drop_x,
+                    drop_y,
+                    label=f"task:farm_plant:{crop_name}:plot_{plot_idx}",
+                )
+
+                post_frame = capture_frame(ctx)  # type: ignore[arg-type]
+                ctx.set_module_output(_FARM_LAST_FRAME_KEY, post_frame)
+                if _dismiss_shortage_modal_farm(
+                    ctx, post_frame, label="task:farm_plant:shortage_close"
+                ):
+                    missing_seeds[seed_item] = missing_seeds.get(seed_item, 0) + 1
+                    if crop_name in rigid_gap_crops:
+                        rigid_missing_seeds[seed_item] = (
+                            rigid_missing_seeds.get(seed_item, 0) + 1
+                        )
+                    else:
+                        idle_missing_seeds[seed_item] = (
+                            idle_missing_seeds.get(seed_item, 0) + 1
+                        )
+                    out_of_seed_items.add(seed_item)
+                    # 部分缺种容错：仅跳过该缺种品类，继续播完手头有种的其它未满仓品种
+                    continue
+
+                auto_returned, post_parsed, _planted_cnt, ev = (
+                    _evaluate_farm_plant_evidence(
+                        ctx,
+                        post_frame=post_frame,
+                        crop_name=crop_name,
+                        seed_item=seed_item,
+                        pre_snapshot=pre_snapshot,
+                        planned_count=1,
+                        is_z_sweep=False,
+                    )
+                )
+
+                if ev is None:
+                    consecutive_no_change += 1
+                    if consecutive_no_change >= DEFAULT_MAX_CONSECUTIVE_NO_CHANGE:
+                        no_change_limit_hit = True
+                        break
+                    continue
+
+                consecutive_no_change = 0
+                action_evidences.append(ev)
+                cur_parsed = post_parsed
+                for c_k, is_red in (post_parsed.get("crop_full_flags") or {}).items():
+                    if is_red:
+                        full_crops_set.add(str(c_k))
+                        live_red_full_crops.add(str(c_k))
+
+                await _record_planted_plots(crop_name, seed_item, 1)
+
+                if ctx.should_preempt():
+                    remaining_planned = [
+                        (c, s)
+                        for c, s in plant_plan[pos_idx + 1 :]
+                        if s not in out_of_seed_items and c not in live_red_full_crops
+                    ]
+                    if remaining_planned:
+                        preempted_now = True
+                    break
+
+                if auto_returned:
+                    panel_auto_returned = True
+                    if pos_idx >= len(plant_plan) - 1 or int(
+                        wave_state.get("remaining_empty", 0)
+                    ) <= 0:
+                        break
+
+        # --- Phase D：独立单跑/工厂关停模式下，播种后按三层顺位回填选种厂空槽 ---
+        if not preempted_now and not no_change_limit_hit:
+            sf_produce = await self._maybe_run_standalone_seed_factory_produce(
+                ctx,
+                seed_factory_mode=seed_factory_mode,
+                sf_scan=sf_scan,
+                rigid_missing_seeds=rigid_missing_seeds,
+                idle_missing_seeds=idle_missing_seeds,
+                full_crops=sorted(full_crops_set),
+                force_backfill=bool(planted_records_now),
+                close_farm_first=True,
+            )
+            if sf_produce is not None:
+                sf_queued = dict(sf_produce.queued)
+                if sf_produce.skipped_reason:
+                    sf_skipped_reason = sf_produce.skipped_reason
+                action_evidences.extend(sf_produce.action_evidences)
 
         prev_replant = ctx.get_module_output("island.farm:replant")
         if not isinstance(prev_replant, FarmReplantResult):
@@ -1568,6 +3361,13 @@ class FarmReplantTask(BaseAutonomousTask):
             planted_records=tuple(merged_records),
             planted_by_crop=merged_by_crop,
             persisted_farm_plots=dict(saved_state.get("farmPlots") or {}),
+            replant_strategy=used_strategy,
+            seed_factory_mode=seed_factory_mode,
+            seed_factory_queued=sf_queued,
+            seed_factory_skipped_reason=sf_skipped_reason,
+            dynamic_crop_cap=dynamic_crop_cap,
+            full_crops=tuple(sorted(full_crops_set)),
+            missing_seeds=dict(missing_seeds),
         )
         ctx.set_module_output("island.farm:replant", replant_res)
 
@@ -1577,7 +3377,13 @@ class FarmReplantTask(BaseAutonomousTask):
                 status="success",
                 title="农田播种补种完成",
                 desc=f"农田补种 {len(planted_records_now)} 块",
-                meta={"plantedPlots": len(planted_records_now)},
+                meta={
+                    "plantedPlots": len(planted_records_now),
+                    "plantedByCrop": dict(planted_by_crop_now),
+                    "replantStrategy": used_strategy,
+                    "seedFactoryMode": seed_factory_mode,
+                    "seedFactoryQueued": dict(sf_queued),
+                },
             )
             if planted_records_now
             else None
@@ -1585,7 +3391,7 @@ class FarmReplantTask(BaseAutonomousTask):
 
         if preempted_now:
             return TaskExecutionDraft.preempted(
-                claimed_made_progress=bool(planted_records_now),
+                claimed_made_progress=bool(planted_records_now or action_evidences),
                 action_evidences=action_evidences,
                 resume_context={"remaining_empty": int(wave_state.get("remaining_empty", 0))},
                 event=event,
@@ -1606,14 +3412,19 @@ class FarmReplantTask(BaseAutonomousTask):
         remaining_after = int(wave_state.get("remaining_empty", 0))
         if (
             remaining_after > 0
-            and missing_seeds
+            and rigid_missing_seeds
             and farm_cfg.use_seed_factory_on_shortage
             and ctx.ledger is not None
+            and not (
+                seed_factory_mode == "standalone_self_contained"
+                and sf_scan is not None
+                and bool(sf_scan.visited_buildings)
+            )
         ):
-            wake_bundles = [{s_item: 1} for s_item in missing_seeds]
+            wake_bundles = [{s_item: 1} for s_item in rigid_missing_seeds]
             ctx.ledger.submit_resource_request(
                 self.descriptor.task_id,
-                missing_seeds,
+                rigid_missing_seeds,
                 establishes_reservation=False,
                 wake_bundles=wake_bundles,
             )
@@ -1621,11 +3432,11 @@ class FarmReplantTask(BaseAutonomousTask):
                 self.descriptor.task_id
             ) or (
                 "等待选种厂补产："
-                + "、".join(f"{k}×{v}" for k, v in missing_seeds.items())
+                + "、".join(f"{k}×{v}" for k, v in rigid_missing_seeds.items())
             )
             return TaskExecutionDraft.waiting_resource(
                 wait_summary=wait_summary,
-                claimed_made_progress=bool(planted_records_now),
+                claimed_made_progress=bool(planted_records_now or action_evidences),
                 action_evidences=action_evidences,
                 event=event,
             )
@@ -1638,10 +3449,13 @@ class FarmReplantTask(BaseAutonomousTask):
                     if c_gap.net_gap > 0:
                         ctx.ledger.mark_no_progress(item=c_name)
 
+        has_progress = bool(planted_records_now or action_evidences)
         return TaskExecutionDraft.completed(
             finish_scope=FinishScope.CYCLE,
-            claimed_made_progress=bool(planted_records_now),
+            claimed_made_progress=has_progress,
             action_evidences=action_evidences,
+            verified_noop=not has_progress,
+            verified_noop_reason=("本轮无需额外播种" if not has_progress else ""),
             event=event,
         )
 
@@ -1653,20 +3467,28 @@ class FarmReplantTask(BaseAutonomousTask):
         session: Any = None,
     ) -> None:
         _ = (reason, session)
-        raise_if_interrupted(ctx)  # type: ignore[arg-type]
-        if ctx.ports is None:
-            return
-        last_frame = ctx.get_module_output(_FARM_LAST_FRAME_KEY)
-        if isinstance(last_frame, CapturedFrame):
-            frame = last_frame
-        else:
-            frame = capture_frame(ctx)  # type: ignore[arg-type]
-        _dismiss_shortage_modal_farm(ctx, frame, label="task:farm:recover_shortage")
-        _close_farm_if_not_clean_hud(ctx, frame, label="task:farm:close")
+        _withdraw_farm_panel_common(
+            ctx,
+            shortage_label="task:farm:recover_shortage",
+            close_label="task:farm:close",
+        )
+
+
+_STRATEGY_LABELS: dict[str, str] = {
+    "mixed_per_plot": "逐块精准混种",
+    "single_crop_z_sweep": "同种 Z 字全扫",
+    "short_circuit": "零点击短路",
+}
+
+_SEED_MODE_LABELS: dict[str, str] = {
+    "reuse_fresh_fact": "复用波次工厂前置事实",
+    "standalone_self_contained": "独立单跑直连选种厂",
+    "disabled": "未启用选种厂联动",
+}
 
 
 class IslandFarmModule(BaseGameplayModule):
-    """农作物收割、三模式贝塞尔补种与本地播种地块台账维护薄模块宿主（`island.farm` -> 「农田」卡片）。"""
+    """农作物收割、三模式精准混种/全扫补种与本地播种地块台账维护薄模块宿主（`island.farm` -> 「农田」卡片）。"""
 
     descriptor = ModuleDescriptor(
         module_id="island.farm",
@@ -1707,11 +3529,34 @@ class IslandFarmModule(BaseGameplayModule):
 
         harvested = s1_farm.harvested_plots if s1_farm is not None else 0
         planted = len(s4_farm.planted_records) if s4_farm is not None else 0
-        empty_after = max(
-            0, (s1_farm.empty_plots if s1_farm is not None else 0) - planted
-        )
+        if s4_farm is not None and s4_farm.available_empty_plots > 0:
+            empty_after = max(0, s4_farm.available_empty_plots - planted)
+        elif s1_farm is not None:
+            empty_after = max(0, (s1_farm.empty_plots + s1_farm.harvested_plots) - planted)
+        else:
+            empty_after = 0
 
-        ledger_stock = getattr(ctx.ledger, "stock", {}) if getattr(ctx, "ledger", None) is not None else {}
+        yield_per_plot = max(
+            1, int(projection.farm.yield_per_plot or DEFAULT_CROP_YIELD_PER_PLOT)
+        )
+        eff_crop_cap = (
+            s4_farm.dynamic_crop_cap
+            if (s4_farm is not None and s4_farm.dynamic_crop_cap > 0)
+            else max(1, int(projection.native_stock_cap or DEFAULT_NATIVE_STOCK_CAP))
+            * yield_per_plot
+        )
+        crop_full_flags: dict[str, bool] = (
+            dict(s1_farm.crop_full_flags) if s1_farm is not None else {}
+        )
+        full_crops_all: set[str] = {k for k, v in crop_full_flags.items() if v}
+        if s4_farm is not None:
+            full_crops_all.update(s4_farm.full_crops)
+
+        ledger_stock = (
+            getattr(ctx.ledger, "stock", {})
+            if getattr(ctx, "ledger", None) is not None
+            else {}
+        )
         grid_items: list[dict[str, Any]] = []
         if s1_farm is not None:
             for crop_name, qty in s1_farm.crop_stock.items():
@@ -1721,6 +3566,15 @@ class IslandFarmModule(BaseGameplayModule):
                     if seed_key in ledger_stock
                     else s1_farm.seed_stock.get(seed_key)
                 )
+                is_red_full = bool(crop_full_flags.get(crop_name, False))
+                is_cap_full = crop_name in full_crops_all or judge_crop_full(
+                    crop_name,
+                    crop_owned=int(qty),
+                    red_bar_full=is_red_full,
+                    crop_cap=eff_crop_cap,
+                )
+                if is_cap_full:
+                    full_crops_all.add(crop_name)
                 val_text = f"作物库存 {qty}" + (
                     f" · 种子 {seed_qty}" if seed_qty is not None else ""
                 )
@@ -1729,11 +3583,29 @@ class IslandFarmModule(BaseGameplayModule):
                     "label": crop_name,
                     "value": val_text,
                 }
-                if s4_farm is not None and s4_farm.planted_by_crop.get(crop_name, 0) > 0:
-                    item_obj["badge"] = f"本轮种 {s4_farm.planted_by_crop[crop_name]} 块"
+                planted_cnt = (
+                    s4_farm.planted_by_crop.get(crop_name, 0)
+                    if s4_farm is not None
+                    else 0
+                )
+                if planted_cnt > 0 and is_cap_full:
+                    item_obj["badge"] = f"本轮种 {planted_cnt} 块 · 已满仓"
+                elif planted_cnt > 0:
+                    item_obj["badge"] = f"本轮种 {planted_cnt} 块"
+                elif is_red_full:
+                    item_obj["badge"] = "红条满仓"
+                elif is_cap_full:
+                    item_obj["badge"] = "已满仓"
+                if is_cap_full:
+                    item_obj["fullFlag"] = True
+                    item_obj["redBarFull"] = is_red_full
                 grid_items.append(item_obj)
 
-        if not grid_items and runtime_state and isinstance(runtime_state.get("farmPlots"), Mapping):
+        if (
+            not grid_items
+            and runtime_state
+            and isinstance(runtime_state.get("farmPlots"), Mapping)
+        ):
             for plot_id, info in list(runtime_state["farmPlots"].items())[:9]:
                 if isinstance(info, Mapping):
                     crop_label = str(info.get("crop", "") or "").strip() or "未知作物"
@@ -1745,6 +3617,16 @@ class IslandFarmModule(BaseGameplayModule):
                         }
                     )
 
+        seed_mode_key = s4_farm.seed_factory_mode if s4_farm is not None else ""
+        seed_mode_label = _SEED_MODE_LABELS.get(
+            seed_mode_key,
+            "开启" if projection.farm.use_seed_factory_on_shortage else "关闭",
+        )
+        strategy_label = (
+            _STRATEGY_LABELS.get(s4_farm.replant_strategy, s4_farm.replant_strategy)
+            if (s4_farm is not None and s4_farm.replant_strategy)
+            else "待巡检"
+        )
         kv_list: list[dict[str, Any]] = [
             {"label": "种植模式", "value": projection.farm.plant_mode},
             {
@@ -1759,7 +3641,39 @@ class IslandFarmModule(BaseGameplayModule):
                 "label": "本轮收割 / 补种",
                 "value": f"收割 {harvested} 块 · 补种 {planted} 块",
             },
+            {"label": "选种厂协同模式", "value": seed_mode_label},
+            {"label": "播种策略", "value": strategy_label},
+            {
+                "label": "动态满仓上限",
+                "value": f"{eff_crop_cap} 份/品种"
+                + (f"（满仓停种 {len(full_crops_all)} 种）" if full_crops_all else ""),
+            },
         ]
+        if s4_farm is not None and s4_farm.planted_by_crop:
+            kv_list.append(
+                {
+                    "label": "本轮混种明细",
+                    "value": "、".join(
+                        f"{c}×{n}块" for c, n in s4_farm.planted_by_crop.items()
+                    ),
+                }
+            )
+        if s4_farm is not None and s4_farm.seed_factory_queued:
+            kv_list.append(
+                {
+                    "label": "选种厂回填排产",
+                    "value": "、".join(
+                        f"{s}×{n}" for s, n in s4_farm.seed_factory_queued.items()
+                    ),
+                }
+            )
+        if full_crops_all:
+            kv_list.append(
+                {
+                    "label": "满仓停种作物",
+                    "value": "、".join(sorted(full_crops_all)),
+                }
+            )
 
         merged_plots: dict[str, dict[str, Any]] = {}
         if runtime_state and isinstance(runtime_state.get("farmPlots"), Mapping):
@@ -1851,7 +3765,15 @@ class IslandFarmModule(BaseGameplayModule):
             kv_list=kv_list,
             grid={"columns": 3, "items": grid_items} if grid_items else None,
             tables=farm_tables,
-            meta={"schedulingProjection": ctx.projection_summary["farm"]},
+            meta={
+                "schedulingProjection": ctx.projection_summary["farm"],
+                "cropFullFlags": crop_full_flags,
+                "fullCrops": sorted(full_crops_all),
+                "dynamicCropCap": eff_crop_cap,
+                "replantStrategy": s4_farm.replant_strategy if s4_farm is not None else "",
+                "seedFactoryMode": seed_mode_key,
+                "plantedByCrop": dict(s4_farm.planted_by_crop) if s4_farm is not None else {},
+            },
             latest={
                 "ts": now_ms,
                 "status": latest_status,
@@ -1861,23 +3783,42 @@ class IslandFarmModule(BaseGameplayModule):
                     else f"农田种植模式：{projection.farm.plant_mode}"
                 ),
                 "desc": (
-                    "允许缺种借用选种厂"
-                    if projection.farm.use_seed_factory_on_shortage
-                    else "不借用选种厂"
+                    f"{seed_mode_label} · {strategy_label}"
+                    if has_inspected
+                    else (
+                        "允许缺种借用选种厂"
+                        if projection.farm.use_seed_factory_on_shortage
+                        else "不借用选种厂"
+                    )
                 ),
             },
         )
 
 
 __all__ = [
+    "FACT_FACTORY_SNAPSHOT",
     "FACT_FARM_PLOTS",
+    "FARM_CAMERA_PAN_END_PT",
+    "FARM_CAMERA_PAN_START_PT",
     "FARM_ENTRY_PT",
+    "FARM_GROWING_SPEEDUP_KEYWORDS",
+    "FARM_HARVEST_PROMPT_KEYWORDS",
     "FARM_HEADER_ROI",
+    "FARM_LABEL_OCR_ROI",
+    "FARM_LOCKED_PLOT_KEYWORDS",
+    "FARM_PLANT_PROMPT_KEYWORDS",
+    "FARM_PLANT_SELECTED_PLOT_DROP_PTS",
+    "FARM_PLOT_ISOMETRIC_STEP_SE",
+    "FARM_PLOT_ISOMETRIC_STEP_SW",
+    "FARM_PLOT_LABEL_TO_BODY_OFFSET",
+    "FARM_PLOT_PROBE_PTS",
     "FARM_PLOT_TARGET_PTS",
     "FARM_PROMPT_ROI",
     "FARM_SAFE_DISMISS_PT",
     "FARM_SEED_BAG_PTS",
     "FARM_SEED_STOCK_ROI",
+    "FARM_SEED_TRAY_LAYOUT",
+    "FARM_SELECTED_PLOT_CENTER_PT",
     "FARM_SICKLE_DRAG_END_PT",
     "FARM_SICKLE_DRAG_START_PT",
     "FARM_SICKLE_Z_PATH_PRIMARY",
@@ -1885,7 +3826,25 @@ __all__ = [
     "FARM_STOCK_ROI",
     "FARM_TOPLEFT_CROP_BAR_ROI",
     "FarmHarvestTask",
+    "FarmPlotLabelScan",
+    "FarmReplantPlan",
     "FarmReplantTask",
+    "FarmSeedTrayLayout",
     "IslandFarmModule",
+    "LIVE_DEFAULT_FARM_PLOT_COUNT",
+    "compute_dynamic_crop_caps",
+    "detect_farm_plot_labels",
+    "detect_topleft_crop_bar_full_crops",
+    "farm_plot_body_point",
+    "has_locked_plot_cost_capsules",
+    "is_empty_plot_plant_panel",
+    "is_locked_farm_plot_body",
+    "is_locked_farm_plot_text",
+    "judge_crop_full",
     "parse_topleft_crop_bar",
+    "parse_topleft_crop_bar_with_full_flags",
+    "plan_farm_replant",
+    "seed_tray_page_count",
+    "seed_tray_slot_position",
+    "seed_tray_swipe_plan",
 ]

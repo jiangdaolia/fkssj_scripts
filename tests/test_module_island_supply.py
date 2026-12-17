@@ -695,7 +695,7 @@ async def test_island_farm_harvest_three_replant_modes_cold_start_plot_ledger_an
 
     def _track_md_farm(x: float, y: float) -> None:
         orig_md_farm(x, y)
-        if abs(x - 447.0) < 15.0 and abs(y - 1440.0) < 15.0:
+        if abs(x - 480.0) < 15.0 and abs(y - 1440.0) < 15.0:
             ui_farm["in_sickle"] = True
 
     def _track_mu_farm(x: float, y: float) -> None:
@@ -1329,7 +1329,7 @@ async def test_island_factory_pass2_instant_gap_idle_throttle_10_slot_reserve_sp
         for slot in fac_obj["slots"]:
             assert slot["endsAt"] is None
     table_ids = [t["id"] for t in fac_card["layout"]["tables"]]
-    assert table_ids == ["factory_net_gaps", "factory_instant_items"]
+    assert table_ids == ["factory_net_gaps", "factory_instant_items", "seed_factory_plan"]
 
     fac_ev_descs = " | ".join(
         str(st.emitted_event.get("desc", ""))
@@ -2123,7 +2123,7 @@ async def test_all_five_upstream_supply_modules_4_checkpoints_blackboard_isolati
 
     def _track_md_s6(x: float, y: float) -> None:
         orig_md_s6(x, y)
-        if abs(x - 447.0) < 15.0 and abs(y - 1440.0) < 15.0:
+        if abs(x - 480.0) < 15.0 and abs(y - 1440.0) < 15.0:
             ui_state["in_sickle"] = True
 
     def _track_mu_s6(x: float, y: float) -> None:

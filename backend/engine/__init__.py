@@ -31,6 +31,11 @@ from backend.engine.core import (
     build_default_module_registry,
     resolve_configured_task_priorities,
 )
+from backend.engine.farm_replant_planner import (
+    FarmReplantPlan,
+    ReplantStrategy,
+    plan_farm_replant,
+)
 from backend.engine.real_engine import RealExecutionEngine, WeChatVisionEngine
 from backend.engine.safety_runtime import (
     CircuitBreakerReport,
@@ -44,12 +49,15 @@ from backend.engine.safety_runtime import (
 )
 from backend.engine.scheduling_projector import (
     SchedulingProjection,
+    SeedFactoryPlan,
+    SeedFactoryPlanEntry,
     TopologicalGapPlan,
     compute_topological_net_gaps,
     normalize_factory_to_official,
     normalize_factory_to_short,
     plan_arsenal_factory_restock,
     plan_seed_factory_restock,
+    plan_seed_factory_three_tier,
     project_scheduling_config,
 )
 
@@ -63,6 +71,7 @@ __all__ = [
     "DegradedModuleRecord",
     "DegradedTaskRecord",
     "EpochDegradationRegistry",
+    "FarmReplantPlan",
     "FinishScope",
     "GameplayModule",
     "GuardedCycleOutcome",
@@ -71,9 +80,12 @@ __all__ = [
     "ModuleRegistry",
     "PriorityTier",
     "RealExecutionEngine",
+    "ReplantStrategy",
     "SafetyRuntime",
     "SafetyRuntimeConfig",
     "SchedulingProjection",
+    "SeedFactoryPlan",
+    "SeedFactoryPlanEntry",
     "SharedResourceLedger",
     "SupplyInheritanceInfo",
     "SuspendedReason",
@@ -98,7 +110,9 @@ __all__ = [
     "normalize_factory_to_official",
     "normalize_factory_to_short",
     "plan_arsenal_factory_restock",
+    "plan_farm_replant",
     "plan_seed_factory_restock",
+    "plan_seed_factory_three_tier",
     "project_scheduling_config",
     "resolve_configured_task_priorities",
 ]

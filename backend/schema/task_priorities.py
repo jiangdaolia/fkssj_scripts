@@ -34,8 +34,8 @@ _FALLBACK_DEFAULT_GROUPS: tuple[dict[str, Any], ...] = (
     {
         "id": "island.farm:replant",
         "label": "农田补种",
-        "defaultTier": "P2",
-        "defaultOrder": 10,
+        "defaultTier": "P3",
+        "defaultOrder": 100,
     },
     {
         "id": "island.factory:produce",
@@ -377,7 +377,7 @@ def sync_task_priorities_from_demand_priority(
 
     # 1. 先处理从 demandPriority 移除的消费源 -> 抽离旧槽并移至 P2 末尾（保留 P2 默认产供项在前）
     if missing_shared:
-        # 若 P2 中缺少内置默认 P2 任务（如 farm:replant / factory:produce），确保它们位于被降级消费源之前
+        # 若 P2 中缺少内置默认 P2 任务（如 factory:produce），确保它们位于被降级消费源之前
         all_present = {gid for lst in working.values() for gid in lst}
         for meta in spec.default_groups:
             if meta.default_tier == "P2" and meta.group_id not in all_present:

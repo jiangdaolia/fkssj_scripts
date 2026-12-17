@@ -2105,7 +2105,8 @@ def test_stage1_camera_reset_live_window_retries_back_when_equip_panel_lingers()
     )
     t_before = harness.bundle.clock.monotonic()
     live_win = _LiveLikeWindow(
-        harness.bundle.window, [lingering_equip_frame, lingering_equip_frame]
+        harness.bundle.window,
+        [lingering_equip_frame, lingering_equip_frame, hud_frame],
     )
     harness.ctx.ports = replace(harness.ctx.ports, window=live_win)
     harness.ctx.post_click_settle_s = 0.20
@@ -2118,7 +2119,7 @@ def test_stage1_camera_reset_live_window_retries_back_when_equip_panel_lingers()
         "stage1:equip_reset_back",
         "stage1:equip_reset_back_retry",
     ]
-    assert live_win.capture_count == 2
+    assert live_win.capture_count == 3
     assert harness.bundle.clock.monotonic() - t_before == pytest.approx(2.2)
 
     # 场景 B（不带绿勾）：首次点 RED_BACK_PT 后已回到干净 HUD -> 不触发二次返回
@@ -2145,7 +2146,7 @@ def test_stage1_camera_reset_live_window_retries_back_when_equip_panel_lingers()
     assert live_win_clean.capture_count == 2
     assert harness_clean.bundle.clock.monotonic() - t_clean_before == pytest.approx(1.7)
 
-    # 场景 C1（带绿勾直进）：首击装备厂弹出收装备奖励暗区浮层 -> 点底部安全暗区直接进入装备厂（出现红返）
+    # 场景 C1（带绿勾直进）：首击装备厂弹出收装备奖励暗区浮层 -> 点安全空白直接进入装备厂（出现红返）
     # -> 绝不重复点装备厂图标，直接点红返安全退出
     reward_overlay_frame = np.full((1674, 894, 3), 24, dtype=np.uint8)
     harness_green_direct = build_contract_offline_context(
@@ -2168,11 +2169,11 @@ def test_stage1_camera_reset_live_window_retries_back_when_equip_panel_lingers()
     green_direct_labels = [c.label for c in harness_green_direct.bundle.raw_input.clicks]
     assert green_direct_labels == [
         "stage1:equip_camera_reset",
-        "stage1:equip_collect_dismiss_dim",
+        "stage1:equip_reset_dismiss_reward",
         "stage1:equip_reset_back",
     ]
 
-    # 场景 C2（带绿勾退回主城兜底）：点暗区后回到干净主城 -> 补点装备厂打开面板（出现红返）-> 点红返安全退出
+    # 场景 C2（带绿勾退回主城兜底）：点空白后回到干净主城 -> 补点装备厂打开面板（出现红返）-> 点红返安全退出
     harness_green = build_contract_offline_context(
         frames=[("hud", hud_frame)],
         registry=reg,
@@ -2191,7 +2192,7 @@ def test_stage1_camera_reset_live_window_retries_back_when_equip_panel_lingers()
     green_labels = [c.label for c in harness_green.bundle.raw_input.clicks]
     assert green_labels == [
         "stage1:equip_camera_reset",
-        "stage1:equip_collect_dismiss_dim",
+        "stage1:equip_reset_dismiss_reward",
         "stage1:equip_camera_reset_retry",
         "stage1:equip_reset_back",
     ]
@@ -2219,7 +2220,6 @@ def test_stage1_camera_reset_live_window_retries_back_when_equip_panel_lingers()
         "stage1:equip_camera_reset_retry",
     ]
     assert "stage1:equip_reset_back" not in no_open_labels
-
 
 def test_stage1_camera_reset_scripted_frame_sequence_consumes_zero_extra_frames() -> None:
     """脚本化 FrameSequenceWindowSession（含 _frames）即使 post_click_settle_s > 0 也不额外 capture_frame，防止离线帧序列错位。"""

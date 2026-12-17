@@ -49,6 +49,12 @@ from backend.engine.recipe_dag import (
     plan_seed_factory_restock,
     predict_instant_craft_items,
 )
+from backend.engine.seed_factory_planner import (
+    DEFAULT_SEED_FACTORY_QUEUE_CAPACITY,
+    SeedFactoryPlan,
+    SeedFactoryPlanEntry,
+    plan_seed_factory_three_tier,
+)
 
 DEFAULT_GUILD_ORDER_DAILY_LIMIT = 5
 DEFAULT_GUILD_ORDER_SLOT_QUANTITY_LIMIT = 10
@@ -154,6 +160,14 @@ class CropWatermarkTarget:
     seed_item: str
     priority: int
     stock: int
+    stock_to_cap: bool = False
+
+    def resolve_target_stock(self, dynamic_crop_cap: int) -> int:
+        """按实测动态满仓上限解析生效目标水位（留空或超上限时自动贴齐动态上限）。"""
+        cap = max(1, int(dynamic_crop_cap))
+        if self.stock_to_cap or self.stock >= cap:
+            return cap
+        return max(0, int(self.stock))
 
 
 @dataclass(frozen=True)
@@ -454,6 +468,7 @@ def project_scheduling_config(
     non_reservation_sources: Collection[str] | None = None,
     module_registry: Any | None = None,
     native_stock_cap: int = DEFAULT_NATIVE_STOCK_CAP,
+    seed_stock_cap: int | None = None,
     default_guild_daily_limit: int = DEFAULT_GUILD_ORDER_DAILY_LIMIT,
     default_guild_slot_quantity_limit: int = DEFAULT_GUILD_ORDER_SLOT_QUANTITY_LIMIT,
 ) -> SchedulingProjection:
@@ -574,10 +589,8 @@ def project_scheduling_config(
 
     use_seed_factory_on_shortage = (
         farm_planting
-        and plant_mode in ("demand", "custom")
         and bool(farm_cfg.get("seedFactory", True))
     )
-    farm_automatic_active = farm_planting and plant_mode == "automatic"
 
     raw_crop_settings = farm_cfg.get("cropSettings", [])
     parsed_crops: list[CropWatermarkTarget] = []
@@ -589,17 +602,32 @@ def project_scheduling_config(
             if not crop_name:
                 continue
             prio = _safe_int(item.get("priority", idx + 1), idx + 1)
-            stock = max(0, _safe_int(item.get("stock", 0), 0))
+            raw_stock = item.get("stock", None)
+            is_blank_stock = raw_stock is None or (
+                isinstance(raw_stock, str) and raw_stock.strip() == ""
+            )
+            if is_blank_stock:
+                eff_seed_cap = (
+                    max(1, int(seed_stock_cap))
+                    if (seed_stock_cap is not None and int(seed_stock_cap) > 0)
+                    else cap_ceiling
+                )
+                stock = eff_seed_cap * DEFAULT_CROP_YIELD_PER_PLOT
+                stock_to_cap = True
+            else:
+                stock = max(0, _safe_int(raw_stock, 0))
+                stock_to_cap = False
             parsed_crops.append(
                 CropWatermarkTarget(
                     item_id=crop_name,
                     seed_item=f"{crop_name}种子",
                     priority=prio,
                     stock=stock,
+                    stock_to_cap=stock_to_cap,
                 )
             )
     parsed_crops.sort(key=lambda c: (c.priority, c.item_id))
-    active_crop_targets = tuple(c for c in parsed_crops if c.stock > 0)
+    active_crop_targets = tuple(c for c in parsed_crops if c.stock > 0 or c.stock_to_cap)
 
     farm_projection = FarmProjection(
         enabled=farm_enabled,
@@ -628,9 +656,9 @@ def project_scheduling_config(
         seed_mode: Literal["dual_track_protected", "regular_restock"] = "dual_track_protected"
         seed_regular_restock = False
         seed_regular_keep = 0
-        suppressed_by_auto = seed_restock_flag and farm_automatic_active
+        suppressed_by_auto = False
         per_seed_restock_enabled = (
-            factory_produce and seed_restock_flag and not farm_automatic_active
+            factory_produce and seed_restock_flag
         )
     else:
         seed_mode = "regular_restock"
@@ -890,6 +918,7 @@ __all__ = [
     "DEFAULT_NATIVE_STOCK_CAP",
     "DEFAULT_RECIPES_YAML_PATH",
     "DEFAULT_RECIPE_CATALOG",
+    "DEFAULT_SEED_FACTORY_QUEUE_CAPACITY",
     "DemandSwitchResolver",
     "FACTORY_OFFICIAL_TO_SHORT",
     "FACTORY_SHORT_TO_OFFICIAL",
@@ -905,6 +934,8 @@ __all__ = [
     "RecipeNode",
     "ResidentOrderProjection",
     "SchedulingProjection",
+    "SeedFactoryPlan",
+    "SeedFactoryPlanEntry",
     "SeedFactoryProjection",
     "TopologicalGapPlan",
     "TradeOrderProjection",
@@ -917,6 +948,7 @@ __all__ = [
     "normalize_factory_to_short",
     "plan_arsenal_factory_restock",
     "plan_seed_factory_restock",
+    "plan_seed_factory_three_tier",
     "predict_instant_craft_items",
     "project_scheduling_config",
 ]

@@ -54,7 +54,7 @@ describe('全局调度优先级 (basic.taskPriorities) 纯域逻辑与双向联�
       ])
     )
 
-    // 稀疏默认 {} 展开视图：P0 为空，P1 含贸易/联盟/居民，P2 含农田/工厂，P3 含 9 项外围与兜底补采
+    // 稀疏默认 {} 展开视图：P0 为空，P1 含贸易/联盟/居民，P2 含工厂，P3 含农田补种与 9 项外围/兜底补采
     expect(isDefaultTaskPriorities({})).toBe(true)
     const defaultView = resolveEffectiveTaskPriorityView({})
     expect(defaultView.isDefault).toBe(true)
@@ -65,10 +65,9 @@ describe('全局调度优先级 (basic.taskPriorities) 纯域逻辑与双向联�
       'island.resident:deliver',
     ])
     expect(defaultView.tiers.P2.map((x) => x.id)).toEqual([
-      'island.farm:replant',
       'island.factory:produce',
     ])
-    expect(defaultView.tiers.P3).toHaveLength(9)
+    expect(defaultView.tiers.P3).toHaveLength(10)
 
     // 泊位别名自动折叠，bootstrap 任务绝不入表
     const cleaned = normalizeTaskPrioritiesObject({

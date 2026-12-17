@@ -489,7 +489,9 @@ class TaskPipelineExecutor:
         )
         prev_task_id = task_ctx.current_task_id
         prev_peers = task_ctx.active_panel_peers
+        prev_dry_run = task_ctx.dry_run
         task_ctx.current_task_id = task_id
+        task_ctx.dry_run = bool(dry_run)
 
         # 仅当显式允许批处理且 panel_group 非空时接纳同组兄弟任务；单跑模式严格单任务隔离
         active_peers: tuple[AutonomousTaskUnit, ...] = ()
@@ -1201,6 +1203,7 @@ class TaskPipelineExecutor:
         finally:
             task_ctx.current_task_id = prev_task_id
             task_ctx.active_panel_peers = prev_peers
+            task_ctx.dry_run = prev_dry_run
 
 
 __all__ = [
