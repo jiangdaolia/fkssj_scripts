@@ -27,6 +27,7 @@ from backend.vision.calibration import (
     REF_CANVAS_H,
     REF_CANVAS_W,
     REF_TITLE_H,
+    REF_TITLEBAR_HEIGHT_PT,
     SIDEBAR_EXPANDED_ASPECT_THRESHOLD,
 )
 
@@ -94,19 +95,130 @@ class WindowGeometry:
 
     @property
     def title_px(self) -> int:
-        return int(round(44.0 * self.scale_y))
+        return int(round(REF_TITLEBAR_HEIGHT_PT * self.scale_y))
 
-    def canvas_roi_px(self) -> tuple[int, int, int, int]:
-        """返回原始整窗截图中的 9:16 游戏画布像素 ROI (x1, y1, x2, y2)。"""
+    def _resolve_canvas_metrics(self) -> tuple[int, int, int, int, int, bool]:
+        """解析有效整窗像素、固定顶栏高度、画布高度、期望 9:16 画布宽与侧栏展开态。"""
         eff_w_px = self.w_px if self.w_px > 0 else int(round(self.w_pt * self.scale_x))
         eff_h_px = self.h_px if self.h_px > 0 else int(round(self.h_pt * self.scale_y))
         title_px = self.title_px
-        canvas_h = max(1, eff_h_px - title_px)
-        expected_w = int(round(canvas_h * (REF_CANVAS_W / REF_CANVAS_H)))
-        if self.sidebar_expanded or (eff_w_px / max(1, eff_h_px)) > SIDEBAR_EXPANDED_ASPECT_THRESHOLD:
+        canvas_h = eff_h_px - title_px
+        expected_w = int(round(max(1, canvas_h) * (REF_CANVAS_W / REF_CANVAS_H)))
+        expanded = bool(
+            self.sidebar_expanded
+            or (eff_h_px > 0 and (eff_w_px / eff_h_px) > SIDEBAR_EXPANDED_ASPECT_THRESHOLD)
+        )
+        return (eff_w_px, eff_h_px, title_px, canvas_h, expected_w, expanded)
+
+    def canvas_roi_px(self) -> tuple[int, int, int, int]:
+        """返回原始整窗截图中的 9:16 游戏画布像素 ROI (x1, y1, x2, y2)。"""
+        eff_w_px, eff_h_px, title_px, _canvas_h, expected_w, expanded = self._resolve_canvas_metrics()
+        if expanded:
             x1 = max(0, eff_w_px - expected_w)
             return (x1, title_px, eff_w_px, eff_h_px)
         return (0, title_px, eff_w_px, eff_h_px)
+
+    def validate(self) -> WindowGeometryValidation:
+        """校验当前窗口画布物理像素下限与 9:16 比例安全边界（ADR-0018）。"""
+        eff_w_px, eff_h_px, title_px, canvas_h, expected_w, expanded = self._resolve_canvas_metrics()
+
+        def _result(
+            *,
+            valid: bool,
+            reason_code: WindowGeometryReasonCode | None,
+            message: str,
+            canvas_w_px: int,
+            canvas_h_px: int,
+            canvas_aspect: float,
+            sidebar_expanded: bool,
+        ) -> WindowGeometryValidation:
+            return WindowGeometryValidation(
+                valid=valid,
+                reason_code=reason_code,
+                message=message,
+                w_pt=self.w_pt,
+                h_pt=self.h_pt,
+                w_px=eff_w_px,
+                h_px=eff_h_px,
+                title_px=title_px,
+                canvas_w_px=canvas_w_px,
+                canvas_h_px=canvas_h_px,
+                canvas_aspect=canvas_aspect,
+                sidebar_expanded=sidebar_expanded,
+            )
+
+        if self.w_pt <= 0.0 or self.h_pt <= 0.0 or eff_w_px <= 0 or canvas_h <= 0:
+            return _result(
+                valid=False,
+                reason_code="invalid_dimensions",
+                message=(
+                    f"当前《疯狂水世界》窗口尺寸无效（{self.w_pt:.0f}×{self.h_pt:.0f} pt / "
+                    f"{eff_w_px}×{eff_h_px} px），已保护性停机。请恢复窗口正常显示后重新启动。"
+                ),
+                canvas_w_px=max(0, eff_w_px),
+                canvas_h_px=max(0, canvas_h),
+                canvas_aspect=0.0,
+                sidebar_expanded=expanded,
+            )
+
+        if expanded:
+            if eff_w_px < expected_w:
+                return _result(
+                    valid=False,
+                    reason_code="sidebar_width_insufficient",
+                    message=(
+                        f"当前展开侧栏窗口宽度不足以容纳 9:16 游戏画布（整窗 {eff_w_px}×{eff_h_px} px，"
+                        f"画布至少需宽 {expected_w} px），已保护性停机。请将窗口恢复正常比例后重新启动。"
+                    ),
+                    canvas_w_px=eff_w_px,
+                    canvas_h_px=canvas_h,
+                    canvas_aspect=eff_w_px / canvas_h,
+                    sidebar_expanded=True,
+                )
+            canvas_w = expected_w
+            canvas_aspect = canvas_w / canvas_h
+        else:
+            canvas_w = eff_w_px
+            canvas_aspect = canvas_w / canvas_h
+            if not (MIN_CANVAS_ASPECT <= canvas_aspect <= MAX_CANVAS_ASPECT):
+                return _result(
+                    valid=False,
+                    reason_code="aspect_ratio_out_of_range",
+                    message=(
+                        f"当前《疯狂水世界》游戏画布宽高比异常（实测 {canvas_w}×{canvas_h} px，比例 "
+                        f"{canvas_aspect:.3f}，安全范围 {MIN_CANVAS_ASPECT:.2f}–{MAX_CANVAS_ASPECT:.2f}），"
+                        "为避免误点高危付费区域已保护性停机。请将窗口恢复正常 9:16 比例后重新启动。"
+                    ),
+                    canvas_w_px=canvas_w,
+                    canvas_h_px=canvas_h,
+                    canvas_aspect=canvas_aspect,
+                    sidebar_expanded=False,
+                )
+
+        if canvas_w < MIN_CANVAS_W_PX or canvas_h < MIN_CANVAS_H_PX:
+            return _result(
+                valid=False,
+                reason_code="too_small",
+                message=(
+                    f"当前《疯狂水世界》游戏画布尺寸过小（实测 {canvas_w}×{canvas_h} px，"
+                    f"最低要求 {MIN_CANVAS_W_PX}×{MIN_CANVAS_H_PX} px），低清画面易引发识别漂移，"
+                    "已保护性停机。请将小游戏窗口拉大后重新启动。"
+                ),
+                canvas_w_px=canvas_w,
+                canvas_h_px=canvas_h,
+                canvas_aspect=canvas_aspect,
+                sidebar_expanded=expanded,
+            )
+
+        return _result(
+            valid=True,
+            reason_code=None,
+            message="",
+            canvas_w_px=canvas_w,
+            canvas_h_px=canvas_h,
+            canvas_aspect=canvas_aspect,
+            sidebar_expanded=expanded,
+        )
 
     def ref_px_to_screen_pt(self, x_ref: float, y_ref: float) -> tuple[float, float]:
         """将标准 894×1674 基准像素坐标映射为全局逻辑点击坐标 (pt)。"""
@@ -179,114 +291,7 @@ class WindowGeometryInvalidError(RuntimeError):
 
 def validate_window_geometry(geom: WindowGeometry) -> WindowGeometryValidation:
     """校验小游戏窗口画布物理像素下限与 9:16 比例安全边界（ADR-0018）。"""
-    eff_w_px = geom.w_px if geom.w_px > 0 else int(round(geom.w_pt * geom.scale_x))
-    eff_h_px = geom.h_px if geom.h_px > 0 else int(round(geom.h_pt * geom.scale_y))
-    title_px = geom.title_px
-    canvas_h = eff_h_px - title_px
-    expanded = bool(
-        geom.sidebar_expanded
-        or (eff_h_px > 0 and (eff_w_px / eff_h_px) > SIDEBAR_EXPANDED_ASPECT_THRESHOLD)
-    )
-
-    if geom.w_pt <= 0.0 or geom.h_pt <= 0.0 or eff_w_px <= 0 or canvas_h <= 0:
-        return WindowGeometryValidation(
-            valid=False,
-            reason_code="invalid_dimensions",
-            message=(
-                f"当前《疯狂水世界》窗口尺寸无效（{geom.w_pt:.0f}×{geom.h_pt:.0f} pt / "
-                f"{eff_w_px}×{eff_h_px} px），已保护性停机。请恢复窗口正常显示后重新启动。"
-            ),
-            w_pt=geom.w_pt,
-            h_pt=geom.h_pt,
-            w_px=eff_w_px,
-            h_px=eff_h_px,
-            title_px=title_px,
-            canvas_w_px=max(0, eff_w_px),
-            canvas_h_px=max(0, canvas_h),
-            canvas_aspect=0.0,
-            sidebar_expanded=expanded,
-        )
-
-    expected_w = int(round(canvas_h * (REF_CANVAS_W / REF_CANVAS_H)))
-    if expanded:
-        if eff_w_px < expected_w:
-            actual_aspect = eff_w_px / canvas_h
-            return WindowGeometryValidation(
-                valid=False,
-                reason_code="sidebar_width_insufficient",
-                message=(
-                    f"当前展开侧栏窗口宽度不足以容纳 9:16 游戏画布（整窗 {eff_w_px}×{eff_h_px} px，"
-                    f"画布至少需宽 {expected_w} px），已保护性停机。请将窗口恢复正常比例后重新启动。"
-                ),
-                w_pt=geom.w_pt,
-                h_pt=geom.h_pt,
-                w_px=eff_w_px,
-                h_px=eff_h_px,
-                title_px=title_px,
-                canvas_w_px=eff_w_px,
-                canvas_h_px=canvas_h,
-                canvas_aspect=actual_aspect,
-                sidebar_expanded=True,
-            )
-        canvas_w = expected_w
-        canvas_aspect = canvas_w / canvas_h
-    else:
-        canvas_w = eff_w_px
-        canvas_aspect = canvas_w / canvas_h
-        if not (MIN_CANVAS_ASPECT <= canvas_aspect <= MAX_CANVAS_ASPECT):
-            return WindowGeometryValidation(
-                valid=False,
-                reason_code="aspect_ratio_out_of_range",
-                message=(
-                    f"当前《疯狂水世界》游戏画布宽高比异常（实测 {canvas_w}×{canvas_h} px，比例 "
-                    f"{canvas_aspect:.3f}，安全范围 {MIN_CANVAS_ASPECT:.2f}–{MAX_CANVAS_ASPECT:.2f}），"
-                    "为避免误点高危付费区域已保护性停机。请将窗口恢复正常 9:16 比例后重新启动。"
-                ),
-                w_pt=geom.w_pt,
-                h_pt=geom.h_pt,
-                w_px=eff_w_px,
-                h_px=eff_h_px,
-                title_px=title_px,
-                canvas_w_px=canvas_w,
-                canvas_h_px=canvas_h,
-                canvas_aspect=canvas_aspect,
-                sidebar_expanded=False,
-            )
-
-    if canvas_w < MIN_CANVAS_W_PX or canvas_h < MIN_CANVAS_H_PX:
-        return WindowGeometryValidation(
-            valid=False,
-            reason_code="too_small",
-            message=(
-                f"当前《疯狂水世界》游戏画布尺寸过小（实测 {canvas_w}×{canvas_h} px，"
-                f"最低要求 {MIN_CANVAS_W_PX}×{MIN_CANVAS_H_PX} px），低清画面易引发识别漂移，"
-                "已保护性停机。请将小游戏窗口拉大后重新启动。"
-            ),
-            w_pt=geom.w_pt,
-            h_pt=geom.h_pt,
-            w_px=eff_w_px,
-            h_px=eff_h_px,
-            title_px=title_px,
-            canvas_w_px=canvas_w,
-            canvas_h_px=canvas_h,
-            canvas_aspect=canvas_aspect,
-            sidebar_expanded=expanded,
-        )
-
-    return WindowGeometryValidation(
-        valid=True,
-        reason_code=None,
-        message="",
-        w_pt=geom.w_pt,
-        h_pt=geom.h_pt,
-        w_px=eff_w_px,
-        h_px=eff_h_px,
-        title_px=title_px,
-        canvas_w_px=canvas_w,
-        canvas_h_px=canvas_h,
-        canvas_aspect=canvas_aspect,
-        sidebar_expanded=expanded,
-    )
+    return geom.validate()
 
 
 @dataclass(frozen=True)

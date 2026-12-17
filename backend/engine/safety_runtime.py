@@ -850,6 +850,9 @@ class SafetyRuntime:
                     return "stopped"
                 if cur_geom is None:
                     return "window_closed"
+                geom_invalid = self._validate_takeover_geometry(cur_geom)
+                if geom_invalid is not None:
+                    return geom_invalid
                 if not (monitor.is_foreground_active() and not bool(cur_geom.z_occluded_by)):
                     self._log_trajectory(
                         stage="takeover_foreground",
@@ -909,6 +912,14 @@ class SafetyRuntime:
             if not grace_cleared:
                 await self._notify_startup_grace_change(False)
 
+    def _validate_takeover_geometry(self, geom: Any) -> str | None:
+        """校验窗口尺寸与比例；越界时记录诊断上下文并返回 `window_geometry_invalid`。"""
+        validation = validate_window_geometry(geom)
+        if not validation.valid:
+            self._last_geometry_failure = validation
+            return "window_geometry_invalid"
+        return None
+
     async def _prepare_takeover(self) -> str | None:
         """在 HUD 门禁前确认本轮接管授权：支持已前台短路、前台撤手短顺延、0.8s 可中断短退避复试与人工输入优先。"""
         monitor = self.ports.activity_monitor
@@ -937,10 +948,9 @@ class SafetyRuntime:
             return "stopped"
         if geom is None:
             return "window_closed"
-        geom_validation = validate_window_geometry(geom)
-        if not geom_validation.valid:
-            self._last_geometry_failure = geom_validation
-            return "window_geometry_invalid"
+        geom_invalid = self._validate_takeover_geometry(geom)
+        if geom_invalid is not None:
+            return geom_invalid
 
         now_s = clock.monotonic()
         hands_off_idle_s = max(0.0, float(self.config.startup_hands_off_idle_s))
@@ -1022,6 +1032,9 @@ class SafetyRuntime:
                 )
                 if cur_geom is None:
                     return "window_closed"
+                geom_invalid = self._validate_takeover_geometry(cur_geom)
+                if geom_invalid is not None:
+                    return geom_invalid
 
                 try:
                     raise_ok = bool(
@@ -1043,6 +1056,9 @@ class SafetyRuntime:
                 after_geom = await self._run_sync(self.ports.window.locate_window)
                 if after_geom is None:
                     return "window_closed"
+                geom_invalid_after = self._validate_takeover_geometry(after_geom)
+                if geom_invalid_after is not None:
+                    return geom_invalid_after
                 fg_after = monitor.is_foreground_active() and not bool(after_geom.z_occluded_by)
                 if fg_after:
                     self._acknowledge_non_emergency_interrupt()
@@ -2120,6 +2136,32 @@ class SafetyRuntime:
 
         return "restart", None, "other"
 
+    async def _build_geometry_invalid_outcome(
+        self,
+        validation: WindowGeometryValidation,
+        *,
+        stage: str,
+        rounds_started: int,
+        hud_gate_runs: int,
+        yield_count: int,
+        pause_count: int,
+        reconnect_count: int,
+    ) -> GuardedCycleOutcome:
+        """统一收口采集期/轮次期 WindowGeometryInvalidError 的安全熔断返回体。"""
+        self._last_geometry_failure = validation
+        _action, brk, _counter_kind = await self._handle_interrupt_signal(
+            "window_geometry_invalid", stage=stage
+        )
+        return GuardedCycleOutcome(
+            status="circuit_breaker",
+            rounds_started=rounds_started,
+            hud_gate_runs=hud_gate_runs,
+            yield_count=yield_count,
+            pause_count=pause_count,
+            reconnect_count=reconnect_count,
+            breaker=brk,
+        )
+
     async def run_guarded_cycle(
         self,
         round_fn: Callable[[int], Awaitable[Any] | Any],
@@ -2189,18 +2231,14 @@ class SafetyRuntime:
                     desired_config=desired_config, stage="hud_gate"
                 )
             except WindowGeometryInvalidError as exc:
-                self._last_geometry_failure = exc.validation
-                _action, brk, _counter_kind = await self._handle_interrupt_signal(
-                    "window_geometry_invalid", stage="hud_gate"
-                )
-                return GuardedCycleOutcome(
-                    status="circuit_breaker",
+                return await self._build_geometry_invalid_outcome(
+                    exc.validation,
+                    stage="hud_gate",
                     rounds_started=rounds_started,
                     hud_gate_runs=hud_gate_runs,
                     yield_count=yield_count,
                     pause_count=pause_count,
                     reconnect_count=reconnect_count,
-                    breaker=brk,
                 )
             except OperationInterruptedError as exc:
                 action, brk, counter_kind = await self._handle_interrupt_signal(
@@ -2270,18 +2308,14 @@ class SafetyRuntime:
                 maybe_coro = round_fn(rounds_started)
                 result = await maybe_coro if inspect.isawaitable(maybe_coro) else maybe_coro
             except WindowGeometryInvalidError as exc:
-                self._last_geometry_failure = exc.validation
-                _action, brk, _counter_kind = await self._handle_interrupt_signal(
-                    "window_geometry_invalid", stage="round_execution"
-                )
-                return GuardedCycleOutcome(
-                    status="circuit_breaker",
+                return await self._build_geometry_invalid_outcome(
+                    exc.validation,
+                    stage="round_execution",
                     rounds_started=rounds_started,
                     hud_gate_runs=hud_gate_runs,
                     yield_count=yield_count,
                     pause_count=pause_count,
                     reconnect_count=reconnect_count,
-                    breaker=brk,
                 )
             except CircuitBreakerTrippedError as exc:
                 return GuardedCycleOutcome(

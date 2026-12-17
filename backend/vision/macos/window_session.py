@@ -18,6 +18,7 @@ import numpy as np
 from backend.vision.calibration import (
     REF_CANVAS_H,
     REF_CANVAS_W,
+    REF_TITLEBAR_HEIGHT_PT,
     SIDEBAR_EXPANDED_ASPECT_THRESHOLD,
     normalize_to_ref_frame,
 )
@@ -41,7 +42,7 @@ from backend.vision.ports import (
 TARGET_WECHAT_OWNERS: tuple[str, ...] = ("微信", "WeChat", "WeChatAppEx", "小程序")
 DEFAULT_WINDOW_TITLE_KEYWORD: str = "疯狂水世界"
 CV_PIXEL_FORMAT_32BGRA: int = 0x42475241  # FourCC 'BGRA'
-TITLEBAR_HEIGHT_PT: float = 44.0
+TITLEBAR_HEIGHT_PT: float = REF_TITLEBAR_HEIGHT_PT
 TITLEBAR_LEFT_SAFE_MARGIN_PT: float = 100.0
 TITLEBAR_EXPANDED_CANVAS_LEFT_MARGIN_PT: float = 80.0
 TITLEBAR_RIGHT_SAFE_MARGIN_PT: float = 150.0
@@ -395,6 +396,8 @@ class MacOSWindowSession:
         self._latest_stream_frame: CapturedFrame | None = None
         self._stream_seq: int = 0
         self._stream_size_pt: tuple[float, float] | None = None
+        self._stream_geometry: WindowGeometry | None = None
+        self._stream_error: WindowGeometryInvalidError | None = None
 
     def set_script_input_window_marker(
         self, marker: Callable[[float], None] | None
@@ -1084,6 +1087,23 @@ class MacOSWindowSession:
                 cfg.setPixelFormat_(CV_PIXEL_FORMAT_32BGRA)
         return cfg
 
+    def _apply_measured_geometry(
+        self,
+        geom: WindowGeometry,
+        *,
+        w_px: int,
+        h_px: int,
+    ) -> WindowGeometry:
+        """回写实测物理像素尺寸与侧栏态，同步更新 `_last_geometry` 并执行几何安全门禁校验。"""
+        geom.w_px = int(w_px)
+        geom.h_px = int(h_px)
+        geom.sidebar_expanded = (geom.w_px / max(1, geom.h_px)) > SIDEBAR_EXPANDED_ASPECT_THRESHOLD
+        self._last_geometry = geom
+        validation = validate_window_geometry(geom)
+        if not validation.valid:
+            raise WindowGeometryInvalidError(validation)
+        return geom
+
     def capture_frame(self) -> CapturedFrame:
         """通过 SCScreenshotManager 按需捕获单帧并归一化至 894×1674 基准坐标系。"""
         geom = self.locate_window()
@@ -1119,14 +1139,7 @@ class MacOSWindowSession:
             bytes(data_ref), width=iw, height=ih, bytes_per_row=bpr
         )
 
-        geom.w_px = iw
-        geom.h_px = ih
-        geom.sidebar_expanded = (iw / max(1, ih)) > SIDEBAR_EXPANDED_ASPECT_THRESHOLD
-        self._last_geometry = geom
-
-        validation = validate_window_geometry(geom)
-        if not validation.valid:
-            raise WindowGeometryInvalidError(validation)
+        geom = self._apply_measured_geometry(geom, w_px=iw, h_px=ih)
 
         norm_bgr, expanded = normalize_to_ref_frame(
             raw_bgr,
@@ -1150,15 +1163,29 @@ class MacOSWindowSession:
     ) -> CapturedFrame:
         """将原始 BGR 帧标准化后写入 6 FPS 流式最新帧槽位并唤醒等待者（供 SCStream 回调及单测使用）。"""
         ih, iw = raw_bgr.shape[:2]
-        geom = self._last_geometry
-        if geom is not None:
-            geom.w_px = iw
-            geom.h_px = ih
-            geom.sidebar_expanded = (iw / max(1, ih)) > SIDEBAR_EXPANDED_ASPECT_THRESHOLD
+        with self._stream_cond:
+            base_geom = self._stream_geometry if self._stream_geometry is not None else self._last_geometry
+        frame_geom: WindowGeometry | None = None
+        if base_geom is not None:
+            frame_geom = replace(
+                base_geom,
+                w_px=iw,
+                h_px=ih,
+                sidebar_expanded=(iw / max(1, ih)) > SIDEBAR_EXPANDED_ASPECT_THRESHOLD,
+            )
+            validation = validate_window_geometry(frame_geom)
+            if not validation.valid:
+                err = WindowGeometryInvalidError(validation)
+                with self._stream_cond:
+                    self._stream_error = err
+                    self._latest_stream_frame = None
+                    self._stream_cond.notify_all()
+                raise err
+            self._last_geometry = frame_geom
         norm_bgr, expanded = normalize_to_ref_frame(
             raw_bgr,
-            title_px=(geom.title_px if geom is not None else None),
-            sidebar_expanded=(geom.sidebar_expanded if geom is not None else None),
+            title_px=(frame_geom.title_px if frame_geom is not None else None),
+            sidebar_expanded=(frame_geom.sidebar_expanded if frame_geom is not None else None),
         )
         ts = self._now_monotonic() if timestamp_s is None else float(timestamp_s)
 
@@ -1169,8 +1196,8 @@ class MacOSWindowSession:
                 frame_bgr=norm_bgr,
                 timestamp_s=ts,
                 frame_id=f"mac_stream_{self._frame_seq}",
-                geometry=geom,
-                sidebar_expanded=bool((geom.sidebar_expanded if geom else False) or expanded),
+                geometry=frame_geom,
+                sidebar_expanded=bool((frame_geom.sidebar_expanded if frame_geom else False) or expanded),
             )
             self._latest_stream_frame = captured
             self._stream_cond.notify_all()
@@ -1205,13 +1232,7 @@ class MacOSWindowSession:
             raise RuntimeError(f"启动 SCStream 失败：未找到 {self.title_keyword!r} 窗口")
 
         sck, content_filter, w_px, h_px = self._resolve_sc_window(geom)
-        geom.w_px = w_px
-        geom.h_px = h_px
-        geom.sidebar_expanded = (w_px / max(1, h_px)) > SIDEBAR_EXPANDED_ASPECT_THRESHOLD
-        self._last_geometry = geom
-        validation = validate_window_geometry(geom)
-        if not validation.valid:
-            raise WindowGeometryInvalidError(validation)
+        geom = self._apply_measured_geometry(geom, w_px=w_px, h_px=h_px)
         cfg = self._build_stream_config(sck, w_px, h_px, fps=fps)
         stream = sck.SCStream.alloc().initWithFilter_configuration_delegate_(
             content_filter, cfg, None
@@ -1242,6 +1263,8 @@ class MacOSWindowSession:
             self._active_delegate = delegate
             self._stream_fps = float(fps)
             self._stream_size_pt = (float(geom.w_pt), float(geom.h_pt))
+            self._stream_geometry = replace(geom)
+            self._stream_error = None
             self._streaming = True
             self._latest_stream_frame = None
 
@@ -1253,6 +1276,8 @@ class MacOSWindowSession:
             self._active_delegate = None
             self._latest_stream_frame = None
             self._stream_size_pt = None
+            self._stream_geometry = None
+            self._stream_error = None
             self._stream_cond.notify_all()
 
         if stream is not None:
@@ -1268,18 +1293,29 @@ class MacOSWindowSession:
             return self._streaming
 
     def _sync_stream_geometry_if_resized(self) -> bool:
-        """若 6 FPS 流运行期间窗口逻辑尺寸发生变化，丢弃旧帧并按新尺寸校验后重建流（ADR-0018）。"""
+        """若 6 FPS 流运行期间收到异常帧或窗口尺寸变更，先停旧流再按新尺寸校验重建（ADR-0018）。"""
         with self._stream_cond:
-            if not self._streaming or self._stream_size_pt is None:
-                return False
-            expected_w_pt, expected_h_pt = self._stream_size_pt
+            pending_err = self._stream_error
+            if pending_err is not None:
+                self._stream_error = None
+            streaming = self._streaming
+            expected_pt = self._stream_size_pt
             fps = self._stream_fps
-        fresh = self.locate_window()
+        if pending_err is not None:
+            self.stop_stream()
+            raise pending_err
+        if not streaming or expected_pt is None:
+            return False
+        # 只读探测当前窗口几何，避免停旧流前提前覆盖 _last_geometry 引发并发回调错配
+        fresh = select_game_window_from_cg_list(
+            self._list_on_screen_cg_windows(),
+            title_keyword=self.title_keyword,
+        )
         if fresh is None:
             return False
         if (
-            abs(float(fresh.w_pt) - expected_w_pt) < 1.0
-            and abs(float(fresh.h_pt) - expected_h_pt) < 1.0
+            abs(float(fresh.w_pt) - expected_pt[0]) < 1.0
+            and abs(float(fresh.h_pt) - expected_pt[1]) < 1.0
         ):
             return False
         self.stop_stream()
@@ -1289,20 +1325,23 @@ class MacOSWindowSession:
     def next_stream_frame(self, timeout_s: float = 1.0) -> CapturedFrame | None:
         self._sync_stream_geometry_if_resized()
         deadline = time.monotonic() + max(0.0, float(timeout_s))
+        pending_err: WindowGeometryInvalidError | None = None
+        frame: CapturedFrame | None = None
         with self._stream_cond:
             if not self._streaming:
                 return None
-            if self._latest_stream_frame is not None:
-                frame = self._latest_stream_frame
-                self._latest_stream_frame = None
-                return frame
-            while self._streaming and self._latest_stream_frame is None:
+            while self._streaming and self._latest_stream_frame is None and self._stream_error is None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0.0:
                     return None
                 self._stream_cond.wait(timeout=remaining)
-            if not self._streaming:
-                return None
-            frame = self._latest_stream_frame
-            self._latest_stream_frame = None
-            return frame
+            if self._stream_error is not None:
+                pending_err = self._stream_error
+                self._stream_error = None
+            elif self._streaming:
+                frame = self._latest_stream_frame
+                self._latest_stream_frame = None
+        if pending_err is not None:
+            self.stop_stream()
+            raise pending_err
+        return frame

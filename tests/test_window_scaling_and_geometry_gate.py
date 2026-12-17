@@ -684,3 +684,106 @@ async def test_safety_runtime_allows_valid_proportional_resized_window_across_cy
     outcome_2 = await runtime.run_guarded_cycle(lambda r: f"round-{r}")
     assert outcome_2.status == "completed"
     assert outcome_2.rounds_started == 1
+
+
+def test_window_geometry_invalid_error_is_fatal_passthrough_for_scheduler_and_executor() -> None:
+    """Spec Review #1: WindowGeometryInvalidError 必须属于 FATAL_PASSTHROUGH_EXCEPTIONS，禁止被调度器/执行器吞并或继续 withdraw 点击。"""
+    from backend.engine.core.card_assembler import FATAL_PASSTHROUGH_EXCEPTIONS
+    from backend.vision.ports import WindowGeometryInvalidError
+
+    assert WindowGeometryInvalidError in FATAL_PASSTHROUGH_EXCEPTIONS
+
+
+def test_macos_window_session_stream_callback_rejects_cross_dpi_invalid_frame_and_avoids_resize_race() -> None:
+    """Spec Review #2: 流回调遇到跨 DPI 跌破 640×1136 的非法帧必须报错并停流，且改尺寸重建前绝不提前污染流几何。"""
+    from backend.vision.ports import WindowGeometryInvalidError
+
+    raw_init = _make_canvas_with_top_marker(total_w=894, total_h=1674, title_px=88, marker_h=32, marker_w=32)
+    win_state: dict[str, object] = {
+        "w_pt": 447.0,
+        "h_pt": 837.0,
+        "scale": 2.0,
+        "raw_bgr": raw_init,
+    }
+    session = _build_fake_macos_session(win_state=win_state)
+    session.start_stream(fps=6.0)
+
+    # 模拟窗口拖到 1x 外接屏：逻辑 pt 仍是 447×837，但流帧像素突然跌成 447×837（画布 447×793 < 640×1136）
+    raw_1x_small = _make_canvas_with_top_marker(total_w=447, total_h=837, title_px=44)
+    with pytest.raises(WindowGeometryInvalidError) as exc_info:
+        session.push_stream_frame_bgr(raw_1x_small, timestamp_s=3.0)
+    assert exc_info.value.validation.reason_code == "too_small"
+
+    # 后续消费者调 next_stream_frame 也必须感知流几何异常、停流并抛出 WindowGeometryInvalidError
+    with pytest.raises(WindowGeometryInvalidError) as next_exc:
+        session.next_stream_frame(timeout_s=0.05)
+    assert next_exc.value.validation.reason_code == "too_small"
+    assert session.is_streaming() is False
+
+
+async def test_safety_runtime_revalidates_geometry_on_takeover_retry_before_second_raise(
+    tmp_path,
+) -> None:
+    """Spec Review #3: 前置首试失败、退避复试期间窗口被缩至非法尺寸时，复试前必须拦截并熔断，绝不再调 raise_window。"""
+    from backend.engine.safety_runtime import SafetyRuntimeConfig
+    from backend.vision.hud_gate import FaultCode
+    from backend.vision.ports import ForegroundRaiseDiagnostics
+
+    valid_geom = WindowGeometry(
+        window_id=14,
+        pid=476,
+        owner="微信",
+        title="疯狂水世界",
+        x_pt=100.0,
+        y_pt=50.0,
+        w_pt=465.0,
+        h_pt=870.0,
+        w_px=930,
+        h_px=1740,
+        sidebar_expanded=False,
+        z_occluded_by=["OtherApp:遮挡"],
+    )
+    runtime, bundle, _db, _aid = await _build_safety_runtime_fixture(tmp_path, geom=valid_geom)
+    runtime.config = SafetyRuntimeConfig(
+        startup_hands_off_idle_s=0.0,
+        background_idle_resume_s=0.0,
+        foreground_retry_backoff_s=0.01,
+        max_foreground_attempts=2,
+    )
+    bundle.activity_monitor.set_foreground_active(False)
+    bundle.activity_monitor.frontmost_app_name = "OtherApp"
+    bundle.window.last_raise_diagnostics = ForegroundRaiseDiagnostics(
+        succeeded=False,
+        hit_layer="failed",
+        frontmost_app="OtherApp",
+    )
+
+    raise_calls = 0
+
+    def _fail_first_then_shrink(geometry=None) -> bool:
+        nonlocal raise_calls
+        raise_calls += 1
+        # 首试前置失败后，模拟窗口在复试前被缩成非法小尺寸
+        bundle.window.geometry = WindowGeometry(
+            window_id=14,
+            pid=476,
+            owner="微信",
+            title="疯狂水世界",
+            x_pt=100.0,
+            y_pt=50.0,
+            w_pt=300.0,
+            h_pt=578.0,
+            w_px=600,
+            h_px=1156,
+            sidebar_expanded=False,
+            z_occluded_by=["OtherApp:遮挡"],
+        )
+        return False
+
+    bundle.window.raise_window = _fail_first_then_shrink  # type: ignore[method-assign]
+
+    outcome = await runtime.run_guarded_cycle(lambda _r: "never")
+    assert outcome.status == "circuit_breaker"
+    assert outcome.breaker is not None
+    assert outcome.breaker.fault_code == FaultCode.WINDOW_GEOMETRY_INVALID
+    assert raise_calls == 1

@@ -89,7 +89,7 @@ def test_window_session_stream_output_nsobject_class_registered_only_once() -> N
         def stopCaptureWithCompletionHandler_(self, cb) -> None:
             cb(None)
 
-    raw_bgra = np.zeros((4, 4, 4), dtype=np.uint8)
+    raw_bgra = np.empty((REF_WIN_H, REF_WIN_W, 4), dtype=np.uint8)
     raw_bgra[:, :] = [15, 180, 220, 255]
     raw_bytes = raw_bgra.tobytes()
 
@@ -109,9 +109,9 @@ def test_window_session_stream_output_nsobject_class_registered_only_once() -> N
         ],
         CVPixelBufferLockBaseAddress=lambda _buf, _flags: None,
         CVPixelBufferUnlockBaseAddress=lambda _buf, _flags: None,
-        CVPixelBufferGetWidth=lambda _buf: 4,
-        CVPixelBufferGetHeight=lambda _buf: 4,
-        CVPixelBufferGetBytesPerRow=lambda _buf: 16,
+        CVPixelBufferGetWidth=lambda _buf: REF_WIN_W,
+        CVPixelBufferGetHeight=lambda _buf: REF_WIN_H,
+        CVPixelBufferGetBytesPerRow=lambda _buf: REF_WIN_W * 4,
         CVPixelBufferGetBaseAddress=lambda _buf: raw_bytes,
     )
     fake_cocoa = SimpleNamespace(NSObject=FakeNSObject)

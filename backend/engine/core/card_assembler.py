@@ -32,7 +32,11 @@ from backend.engine.safety_runtime import (
     EpochDegradationRegistry,
 )
 from backend.vision.macos.runtime import MacOSPlatformError
-from backend.vision.ports import ForbiddenClickError, OperationInterruptedError
+from backend.vision.ports import (
+    ForbiddenClickError,
+    OperationInterruptedError,
+    WindowGeometryInvalidError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +68,7 @@ FATAL_PASSTHROUGH_EXCEPTIONS = (
     OperationInterruptedError,
     CircuitBreakerTrippedError,
     ForbiddenClickError,
+    WindowGeometryInvalidError,
     MacOSPlatformError,
 )
 
