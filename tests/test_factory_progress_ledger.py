@@ -339,13 +339,14 @@ def test_demote_permanent_instant_item_is_single_point_only():
 def test_is_item_instant_under_daily_supports_state_permanent_and_monotonic():
     recipes = _monotonic_recipes()
     state = _monotonic_state()
-    state.permanent.permanent_instant_items.add("淡水")
+    state.permanent.permanent_instant_items.add("海藻泥")
 
     # 永久秒产表直判 True
-    assert is_item_instant_under_daily("淡水", state, recipes=recipes) is True
-    # 同厂原始耗时单调推导：海藻泥(780) 长于永久秒产淡水(90) -> 秒产
     assert is_item_instant_under_daily("海藻泥", state, recipes=recipes) is True
-    # 当日非秒产表直判 False
+    # 同厂原始耗时单调推导：淡水(90) 短于永久秒产海藻泥(780) -> 必秒产；食盐(1800) 长于海藻泥 -> 绝不误推秒产
+    assert is_item_instant_under_daily("淡水", state, recipes=recipes) is True
+    assert is_item_instant_under_daily("食盐", state, recipes=recipes) is False
+    # 当日非秒产表直判 False，且更长项同厂单调推导 False
     state.daily.daily_non_instant_items.add("粗铁")
     assert is_item_instant_under_daily("粗铁", state, recipes=recipes) is False
     # 兼容传入 daily + permanent_instant_items 关键字的旧签名
@@ -353,7 +354,7 @@ def test_is_item_instant_under_daily_supports_state_permanent_and_monotonic():
         is_item_instant_under_daily(
             "淡水",
             state.daily,
-            permanent_instant_items={"淡水"},
+            permanent_instant_items={"海藻泥"},
             recipes=recipes,
         )
         is True
@@ -393,3 +394,73 @@ def test_store_roundtrip_permanent_and_daily_non_instant_and_backward_compat(tmp
     old = store.load(1, current_day_key="day")
     assert old.permanent.permanent_instant_items == set()
     assert old.daily.daily_non_instant_items == set()
+
+
+def test_mark_item_permanent_instant_propagates_upstream_crafted_and_excludes_crops():
+    """对称向上传播：确认粗铁秒产自动收录上游淡水并继续同厂向短传播；绝不卷入农作物。"""
+    state = AccountFactoryProgressState(
+        1,
+        FactoryDailyCalibration("day"),
+        FactoryDynamicProgress(),
+    )
+    state.daily.daily_non_instant_items.update({"粗铁", "淡水"})
+
+    newly = mark_item_permanent_instant(state, "粗铁")
+    assert "粗铁" in newly
+    assert "淡水" in newly
+    assert "粗铁" in state.permanent.permanent_instant_items
+    assert "淡水" in state.permanent.permanent_instant_items
+    assert "粗铁" not in state.daily.daily_non_instant_items
+    assert "淡水" not in state.daily.daily_non_instant_items
+    assert state.daily.observed_effective_durations_s["粗铁"] == 0.0
+    assert state.daily.observed_effective_durations_s["淡水"] == 0.0
+    # 农作物绝不被卷入
+    assert "小麦" not in state.permanent.permanent_instant_items
+
+    # 依赖农作物的 crafted（海鲜披萨依赖小麦/番茄）不向农作物传播；直接传农作物为空操作
+    state2 = AccountFactoryProgressState(
+        1,
+        FactoryDailyCalibration("day"),
+        FactoryDynamicProgress(),
+    )
+    mark_item_permanent_instant(state2, "海鲜披萨")
+    assert "海鲜披萨" in state2.permanent.permanent_instant_items
+    assert "小麦" not in state2.permanent.permanent_instant_items
+    assert "番茄" not in state2.permanent.permanent_instant_items
+    assert mark_item_permanent_instant(state2, "小麦") == ()
+    assert "小麦" not in state2.permanent.permanent_instant_items
+
+
+def test_mark_item_daily_non_instant_propagates_downstream_crafted_and_excludes_crops():
+    """对称向下传播：确认木板非秒产自动收录下游桌子/躺椅/晾衣架；跳过永久秒产且绝不卷入农作物。"""
+    state = AccountFactoryProgressState(
+        1,
+        FactoryDailyCalibration("day"),
+        FactoryDynamicProgress(),
+    )
+    # 预先把躺椅放进永久秒产，验证向下传播不会覆盖永久秒产表
+    state.permanent.permanent_instant_items.add("躺椅")
+
+    newly = mark_item_daily_non_instant(state, "木板", observed_duration_s=120.0)
+    assert "木板" in newly
+    assert "桌子" in state.daily.daily_non_instant_items
+    assert "晾衣架" in state.daily.daily_non_instant_items
+    assert "躺椅" not in state.daily.daily_non_instant_items
+    assert "躺椅" in state.permanent.permanent_instant_items
+    assert state.daily.observed_effective_durations_s["木板"] == 120.0
+
+    # 农作物既不作为传播起点也不作为传播节点
+    state2 = AccountFactoryProgressState(
+        1,
+        FactoryDailyCalibration("day"),
+        FactoryDynamicProgress(),
+    )
+    assert mark_item_daily_non_instant(state2, "小麦", observed_duration_s=60.0) == ()
+    assert "小麦" not in state2.daily.daily_non_instant_items
+    assert "海鲜披萨" not in state2.daily.daily_non_instant_items
+    # 正常无永久秒产阻挡时，躺椅也被向下收录
+    mark_item_daily_non_instant(state2, "木板", observed_duration_s=120.0)
+    assert {"木板", "桌子", "躺椅", "晾衣架"}.issubset(
+        state2.daily.daily_non_instant_items
+    )
+

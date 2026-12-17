@@ -197,6 +197,32 @@ def test_ledger_negative_delta_syncs_factory_progress_consumption() -> None:
     assert state.dynamic.stock["布匹"] == 6
 
 
+def test_ledger_notify_factory_progress_false_prevents_double_deduction_while_default_true_syncs_external() -> None:
+    """notify_factory_progress=False 时不重复扣减工厂动态库存；外部模块（默认 True）仍正常同步。"""
+    ctx = _ctx(account_id=1)
+    state = resolve_factory_progress_state(ctx)
+    state.dynamic.calibrated = True
+    state.dynamic.stock = {"淡水": 50, "布匹": 10}
+
+    cfg = load_static_asset_bundle().clone_default_desired_config()
+    registry = ModuleRegistry()
+    projection = project_scheduling_config(cfg, module_registry=registry)
+    ledger = SharedResourceLedger(registry=registry, projection=projection)
+    ledger.set_inventory_snapshot(stock={"淡水": 50, "布匹": 10})
+    ledger.bind_factory_progress_consumer(build_factory_progress_consumer(ctx))
+
+    # 模拟工厂内部已同步扣减 state.dynamic.stock["淡水"] -= 4，调 ledger 传 notify_factory_progress=False
+    state.dynamic.stock["淡水"] -= 4
+    ledger.record_stock_delta({"淡水": -4, "粗铁": 1}, notify_factory_progress=False)
+    assert ledger.stock["淡水"] == 46
+    assert state.dynamic.stock["淡水"] == 46  # 绝不双扣成 42
+
+    # 外部模块（如 trade）默认 notify_factory_progress=True 仍自动扣减工厂动态账本
+    ledger.record_stock_delta({"布匹": -3})
+    assert ledger.stock["布匹"] == 7
+    assert state.dynamic.stock["布匹"] == 7
+
+
 def test_apply_external_consumption_ignores_missing_state() -> None:
     ctx = _ctx(account_id=1)
     # 未解析状态时（factory_progress_state 为 None）安全空转

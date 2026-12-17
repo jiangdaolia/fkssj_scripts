@@ -92,15 +92,15 @@ def reset_stage1_equip_camera(
     ):
         closed_once = False
         retried_focus_click = False
-        for step_idx in range(10):
+        for _step_idx in range(10):
             check_frame = capture_frame(ctx)  # type: ignore[arg-type]
             try:
                 hud = ports.vision.check_clean_hud(check_frame.frame_bgr)
             except RuntimeError:
                 hud = None
             if hud is not None and hud.is_clean_hud:
-                if step_idx == 0 and not closed_once and not retried_focus_click:
-                    # 首次点击可能仅激活了未聚焦的微信窗口而未打开装备厂：再补点一次装备厂快捷栏
+                if not closed_once and not retried_focus_click:
+                    # 首次点击被未聚焦窗口吞掉，或带绿勾收装备点完奖励暗区回到主城：补点一次装备厂快捷栏完成归位
                     retried_focus_click = True
                     click_fn(
                         ctx,

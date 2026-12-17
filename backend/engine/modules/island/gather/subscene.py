@@ -1,4 +1,4 @@
-"""基地主动补采子场景通用骨架（4 步零冲突导航、250ms MAD 齿轮判别、60s 低频轮询与故障隔离）。
+"""基地主动补采子场景通用骨架（4 步零冲突导航、250ms MAD 齿轮判别、10s 低频轮询与故障隔离）。
 
 职责边界（Ticket #62 / ADR-0009）：
 1. 4 步确定性入口导航：
@@ -11,7 +11,7 @@
    - 间隔 250 ms 抓两帧计算右下角齿轮区 `(730, 1455, 850, 1545)` 的 MAD：
      - `MAD >= 3.0` 判定记忆态已开启，严禁盲点反关停；
      - `MAD < 3.0` 仅安全点击一次 `(792, 1495)` 并复测双帧确认启动；
-3. 可中断 50 ms 分片、每 `gather_poll_interval_s`（默认 60s）低频轮询与 `gather_max_dwell_s`（默认 300s）驻留上限；
+3. 可中断 50 ms 分片、每 `gather_poll_interval_s`（默认 10s）低频轮询与 `gather_max_dwell_s`（默认 300s）驻留上限；
 4. 统一安全退出：任何终止原因统一点击左下角红返回 `(65, 1515)` + 按需点安全空白 `(560, 1545)` 关闭结算层，
    过干净 HUD 门禁后零点击复用干净帧调用 `refresh_basic_material_statuses_after_return` 按真实差额回写上下文；
 5. 单模块局部降级 vs 全局安全熔断标准边界：
@@ -648,7 +648,7 @@ async def run_gather_subscene(
     exit_settle_s: float = 0.5,
     enable_soft_preempt: bool = False,
 ) -> GatherSubsceneExecutionResult:
-    """一站式执行主动补采子场景：4 步导航 -> 第 0 秒满仓/齿轮判别 -> 60s 低频轮询(300s 上限) -> 安全退出 + 零点击差额复采。"""
+    """一站式执行主动补采子场景：4 步导航 -> 第 0 秒满仓/齿轮判别 -> 10s 低频轮询(300s 上限) -> 安全退出 + 零点击差额复采。"""
     raise_if_interrupted(ctx)
     ports = require_ports(ctx)
 
@@ -713,7 +713,7 @@ async def run_gather_subscene(
             if enable_soft_preempt:
                 ctx.mark_dwell_started()
 
-    # 4. 每 gather_poll_interval_s (默认 60s) 截 1 帧低频轮询（50 ms 可中断/可软抢占分片，上限 gather_max_dwell_s=300s）
+    # 4. 每 gather_poll_interval_s (默认 10s) 截 1 帧低频轮询（50 ms 可中断/可软抢占分片，上限 gather_max_dwell_s=300s）
     if not stop_reason:
         poll_interval_s = max(0.0, float(ctx.gather_poll_interval_s))
         max_dwell_s = max(0.0, float(ctx.gather_max_dwell_s))

@@ -24,6 +24,7 @@ from backend.engine.scheduling_projector import SchedulingProjection
 EXCLUDED_IDLE_RESTOCK_BUILDINGS: frozenset[str] = frozenset({"选种厂", "兵工厂"})
 DEFAULT_IDLE_RESTOCK_MAX_ROUNDS: int = 6
 DEFAULT_QUEUE_SLOTS_PER_BUILDING: int = 6
+DEFAULT_IDLE_RESTOCK_RESERVE_SLOTS: int = 1
 FRESH_WATER_ITEM: str = "淡水"
 
 SimulationStopReason = Literal[
@@ -277,7 +278,11 @@ def find_active_instant_downstream_consumers(
         raw_free = max(
             0, int(free_queue_slots_by_building.get(building, DEFAULT_QUEUE_SLOTS_PER_BUILDING))
         )
-        effective_free = max(0, raw_free - (1 if building in pending_set else 0))
+        reserved_slot = max(
+            DEFAULT_IDLE_RESTOCK_RESERVE_SLOTS,
+            1 if building in pending_set else 0,
+        )
+        effective_free = max(0, raw_free - reserved_slot)
         if effective_free <= 0:
             continue
         if free_inventory is not None:
@@ -772,13 +777,20 @@ def plan_idle_restock_round(
                 continue
             slot_budget = current_headroom
         else:
-            reserved_slot = 1 if building in pending_gap_bldg_set else 0
+            reserved_slot = max(
+                DEFAULT_IDLE_RESTOCK_RESERVE_SLOTS,
+                1 if building in pending_gap_bldg_set else 0,
+            )
             effective_free_slots = max(0, raw_free_slots - reserved_slot)
             if effective_free_slots <= 0:
                 skipped_reasons[item_name] = (
                     "reserved_slot_for_pending_gap"
-                    if (raw_free_slots > 0 and reserved_slot > 0)
-                    else "no_free_slots"
+                    if (raw_free_slots > 0 and building in pending_gap_bldg_set)
+                    else (
+                        "reserved_empty_slot"
+                        if (raw_free_slots > 0 and reserved_slot > 0)
+                        else "no_free_slots"
+                    )
                 )
                 continue
             slot_budget = effective_free_slots
@@ -986,6 +998,7 @@ def simulate_idle_restock_plan(
 __all__ = [
     "BuildingRestockBatch",
     "DEFAULT_IDLE_RESTOCK_MAX_ROUNDS",
+    "DEFAULT_IDLE_RESTOCK_RESERVE_SLOTS",
     "DEFAULT_QUEUE_SLOTS_PER_BUILDING",
     "EXCLUDED_IDLE_RESTOCK_BUILDINGS",
     "FRESH_WATER_ITEM",

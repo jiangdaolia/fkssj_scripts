@@ -530,7 +530,7 @@ async def test_e2e_scenario1_bootstrap_trade_3berth_merge_wakeup_cards_and_zero_
         if roi_name == "factory_claimable":
             return [OcrLine("可领取", 0.99)]
         if roi_name == "factory_slot1_countdown":
-            return [OcrLine("可领取", 0.99)]
+            return [OcrLine("00:00:02", 0.99)]
         if roi_name == "resource_collector_bubble":
             return [] if state["collector_claimed"] else [OcrLine("可领取", 0.99)]
         if roi_name == "trade_berth_1_btn":

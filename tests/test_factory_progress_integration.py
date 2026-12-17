@@ -695,3 +695,130 @@ async def test_real_engine_mounts_factory_progress_store_and_binds_consumer(tmp_
     assert session.modular_ctx.factory_progress_store is session.factory_progress_store
     assert session.ledger is not None
     assert session.ledger._factory_progress_consumer is not None
+
+
+@pytest.mark.parametrize("second_pass", [False, True])
+def test_idle_restock_unified_steady_state_convergence_loop_first_and_second_pass(
+    second_pass: bool,
+) -> None:
+    """统一三步稳态闭环（首遍/次轮均可）：
+    补淡水 → 粗铁消耗 → 补淡水满 50 → 铜锭排满 6 槽消耗 42 淡水 → 补淡水满 50 → 海水厂排满 6 槽食盐收工。
+    """
+    from backend.engine.factory_progress_bridge import build_factory_progress_consumer
+
+    ring = [("海水提取厂", 4), ("金属厂", 2)]
+    initial_stock = {
+        "木材": 50_000,
+        "塑料": 50_000,
+        "废金属": 50_000,
+        "玻璃": 50_000,
+        "碎布": 50_000,
+        "淡水": 10,
+        "食盐": 0,
+        "粗铁": 0,
+        "铜锭": 0,
+    }
+    tpl_store = VisionTemplateStore()
+    unit, reg, harness, sim_state = _build_idle_restock_ring_harness(
+        tpl_store,
+        ring=ring,
+        initial_stock=initial_stock,
+        instant_items={"淡水", "粗铁"},
+        keep_stock=50,
+    )
+    harness.ctx.instant_batch_craft_enabled = True
+    # 绑定与真机一致的消费回调，同步校验全闭环零双扣
+    harness.ledger.bind_factory_progress_consumer(
+        build_factory_progress_consumer(harness.ctx)
+    )
+    fp_state = resolve_factory_progress_state(harness.ctx)
+    fp_state.permanent.permanent_instant_items.update({"淡水", "粗铁"})
+    fp_state.daily.daily_non_instant_items.update({"食盐", "铜锭"})
+    if second_pass:
+        fp_state.daily.unlocked_items_by_building = {
+            "海水提取厂": ("淡水", "食盐"),
+            "金属厂": ("粗铁", "铜锭"),
+        }
+        fp_state.dynamic.calibrated = True
+        fp_state.dynamic.stock = dict(initial_stock)
+        fp_state.dynamic.buildings = {
+            "海水提取厂": BuildingQueueState(
+                "海水提取厂", (), recorded_at_ms=harness.ctx.now_ms() - 10_000, level=4
+            ),
+            "金属厂": BuildingQueueState(
+                "金属厂", (), recorded_at_ms=harness.ctx.now_ms() - 10_000, level=2
+            ),
+        }
+    else:
+        # 限制两座厂的解锁配方为本场景 4 个配方（淡水/食盐、粗铁/铜锭）
+        orig_ocr = harness.bundle.ocr._resolver
+
+        def _filtered_ocr(roi: Any, fid: str | None, roi_name: str | None, bbox: Any) -> list[OcrLine]:
+            return orig_ocr(roi, fid, roi_name, bbox)
+
+        harness.bundle.ocr._resolver = _filtered_ocr
+        # 首遍同样通过限制建筑等级 + 仅保留 4 个测试目标（通过 daily unlocked 由测试前置裁剪不可选）
+        # 注意：海水厂 Lv4 还含海藻泥(Lv2)等，这里给足海藻=0 让海藻泥缺基础原料被自然剪枝，专注 淡水/食盐/粗铁/铜锭 闭环
+        initial_stock["海藻"] = 0
+        sim_state["stock"]["海藻"] = 0
+
+    # 覆盖 _build_idle_restock_ring_harness 的瞬领判断以适配 batch_instant_claim（批量稳点一次收齐）
+    orig_click = harness.bundle.raw_input.click
+    orig_ocr2 = harness.bundle.ocr._resolver
+
+    def _click_paced(x: float, y: float, *, safe_radius_px=None, label: str = "") -> None:
+        orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
+        if ":produce:" in label:
+            item = label.split(":")[-1]
+            if item in {"淡水", "粗铁"}:
+                sim_state["claimable_bldg"] = ring[sim_state["ring_idx"]][0]
+        elif "batch_instant_claim" in label:
+            sim_state["claimable_bldg"] = ""
+
+    def _ocr_paced(roi: Any, fid: str | None, roi_name: str | None, bbox: Any) -> list[OcrLine]:
+        if sim_state["screen"] == "factory" and roi_name == "factory_claimable":
+            bldg_name, _ = ring[sim_state["ring_idx"]]
+            if sim_state.get("claimable_bldg") == bldg_name:
+                return [OcrLine("可领取", 0.99)]
+        return orig_ocr2(roi, fid, roi_name, bbox)
+
+    harness.bundle.raw_input.click = _click_paced  # type: ignore[method-assign]
+    harness.bundle.ocr._resolver = _ocr_paced
+
+    runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    rep = asyncio.run(
+        runner.run_task_unit(
+            unit,
+            harness.ctx,
+            no_deps=True,
+            inject_stock=initial_stock,
+            inject_facts={
+                factory_mod.FACT_BASIC_FIXED_REDUCTION: {
+                    "value": {"predicted_instant_items": ["淡水", "粗铁"]},
+                    "scope": "daily",
+                },
+            },
+        )
+    )
+    assert rep.ok is True
+
+    # 最终稳态：淡水满 50、粗铁满 50、金属厂排满 5/6 槽铜锭、海水提取厂排满 5/6 槽食盐（常驻留 1 空槽）
+    assert sim_state["stock"]["淡水"] == 50
+    assert sim_state["stock"]["粗铁"] == 50
+    assert sim_state["queue_by_bldg"]["金属厂"].get("铜锭", 0) == 5
+    assert sim_state["queue_by_bldg"]["海水提取厂"].get("食盐", 0) == 5
+
+    # 账本与动态进度账本均无双扣漂移
+    assert harness.ledger.stock["淡水"] == 50
+    assert fp_state.dynamic.stock["淡水"] == 50
+    assert fp_state.dynamic.stock["粗铁"] == 50
+    assert len(fp_state.dynamic.buildings["金属厂"].queue_slots) == 5
+    assert len(fp_state.dynamic.buildings["海水提取厂"].queue_slots) == 5
+
+    # 次轮严格 0 次 inspect_recipe
+    if second_pass:
+        inspect_clicks = [
+            c for c in harness.bundle.raw_input.clicks if "inspect_recipe" in c.label
+        ]
+        assert inspect_clicks == []
+

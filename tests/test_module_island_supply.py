@@ -1153,7 +1153,7 @@ async def test_island_factory_pass2_instant_gap_idle_throttle_10_slot_reserve_sp
                 if "金属厂" in title:
                     return [OcrLine("00:00:04", 0.99)]  # <= 5s 动态秒产自校准！
                 if "材料厂" in title:
-                    return [OcrLine("可领取", 0.99)]
+                    return [OcrLine("00:00:02", 0.99)]
                 return [OcrLine("00:35:00", 0.99)]
             return []
         return []
@@ -2173,7 +2173,7 @@ async def test_all_five_upstream_supply_modules_4_checkpoints_blackboard_isolati
                 OcrLine("预制板: 50", 0.99),
             ]
         if roi_name == "factory_slot1_countdown":
-            return [OcrLine("可领取", 0.99)]
+            return [OcrLine("00:00:02", 0.99)]
         if roi_name == "resource_collector_bubble":
             if any(c.label == "stage1:claim_resource_collector" for c in bundle.raw_input.clicks):
                 return []
