@@ -24,6 +24,9 @@ from backend.engine.safety_runtime import (
 from backend.engine.scheduling_projector import SchedulingProjection
 from backend.vision.ports import PlatformPorts
 
+# 基地主动补采子场景（拾荒 / 钓鱼 / 潜水）默认满仓与耗氧轮询间隔（秒）单一真值常量（ADR-0011 演进修订）
+DEFAULT_GATHER_POLL_INTERVAL_S: float = 10.0
+
 
 @dataclass(frozen=True)
 class ExecutionTuningConfig:
@@ -33,7 +36,7 @@ class ExecutionTuningConfig:
     ship_depart_settle_s: float = 2.0
     floater_scan_frames: int = 12
     verify_hud_on_gather_return: bool = True
-    gather_poll_interval_s: float = 60.0
+    gather_poll_interval_s: float = DEFAULT_GATHER_POLL_INTERVAL_S
     gather_max_dwell_s: float = 300.0
     factory_loop_direction: str = "prev"
 
@@ -167,7 +170,7 @@ class CycleContext:
     ship_depart_settle_s: float = 2.0
     floater_scan_frames: int = 12
     verify_hud_on_gather_return: bool = True
-    gather_poll_interval_s: float = 60.0
+    gather_poll_interval_s: float = DEFAULT_GATHER_POLL_INTERVAL_S
     gather_max_dwell_s: float = 300.0
     factory_loop_direction: str = "prev"
 
@@ -967,6 +970,7 @@ class TaskExecutionContext:
 
 __all__ = [
     "CycleContext",
+    "DEFAULT_GATHER_POLL_INTERVAL_S",
     "ExecutionTuningConfig",
     "ModuleStateProxy",
     "TaskExecutionContext",

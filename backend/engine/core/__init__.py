@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from backend.engine.core.card_assembler import FATAL_PASSTHROUGH_EXCEPTIONS, CardAssembler
 from backend.engine.core.context import (
+    DEFAULT_GATHER_POLL_INTERVAL_S,
     CycleContext,
     ExecutionTuningConfig,
     ModuleStateProxy,
@@ -117,6 +118,7 @@ __all__ = [
     "CardContribution",
     "ConfiguredTaskPriority",
     "CycleContext",
+    "DEFAULT_GATHER_POLL_INTERVAL_S",
     "DEFAULT_MAX_CONSECUTIVE_NO_CHANGE",
     "DEFAULT_WINDOW_LOCK_FILENAME",
     "DEFAULT_WITHDRAW_TIMEOUT_S",

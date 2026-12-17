@@ -7,7 +7,7 @@
 - 以底部 ROI `(420, 1450, 860, 1600)` 同时命中 `图鉴` 与 `自动` 且干净 HUD 四锚点未命中作为 `entered=True` 硬门槛（顶部无标题）；
 - 第 0 秒满仓短路 + `250 ms MAD` 齿轮旋转判别：若单次点击 `自动` 后复测仍 `MAD < 3.0` 且中央常驻 `甩杆`
   （进场瞬间被动产出满仓），判定正常 `stop_reason="full"` 撤回而不触发局部降级；
-- 每 60 秒截帧读取左上角纯数字区 ROI `(88, 132, 205, 182)`（避开鱼头图标误识）追踪单调累计鱼获，
+- 每 10 秒截帧读取左上角纯数字区 ROI `(88, 132, 205, 182)`（避开鱼头图标误识）追踪单调累计鱼获，
   满足预计满仓、达标（`>= 80%` 且补齐 `gap_demand`）、或「齿轮停转（`250 ms MAD < 1.5`）+ 中央 ROI
   `(340, 1200, 540, 1315)` 常驻 `甩杆`」或 300 秒驻留上限时，统一走左下红返回 `(65, 1515)` 撤回
   （一步直退且兼容门禁兜底），并在干净 HUD 门禁通过后零点击复采真实库存差额回写。
@@ -231,7 +231,7 @@ class IslandFishingModule(BaseActiveGatherModule):
                             detail=f"gear_stopped_mad={mad:.2f}_persistent_cast",
                         )
 
-            # 3. 扁平调度单趟统一补满，未满仓则继续下个 60s 轮询周期
+            # 3. 扁平调度单趟统一补满，未满仓则继续下个 10s 轮询周期
             return GatherPollDecision(should_stop=False)
 
         return GatherSubsceneCallbacks(
