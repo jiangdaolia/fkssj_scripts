@@ -714,6 +714,93 @@ def seed_tray_swipe_plan(
     return pages, layout.swipe_start_pt, layout.swipe_end_pt
 
 
+# 底部 3×6 托盘每行种子袋中心 y（对应 Row0 [1278,1384]、Row1 [1406,1512]、Row2 [1534,1640]）
+_SEED_TRAY_ROW_BAG_CENTERS_Y: tuple[float, ...] = (1331.0, 1459.0, 1587.0)
+_SEED_TRAY_BADGE_COUNT_RE = re.compile(
+    r"^[xX×]?\s*(\d[\d,]*)(?:\s*/\s*\d[\d,]*)?$"
+)
+
+
+def parse_seed_tray_slot_counts(
+    tray_lines: Sequence[OcrLine],
+    *,
+    unlocked_seeds: Sequence[str] = (),
+    layout: FarmSeedTrayLayout = FARM_SEED_TRAY_LAYOUT,
+    page: int = 0,
+) -> dict[str, int]:
+    """按 3×6 固定托盘槽位解析空地种植面板底部的纯数字**作物种子**余量角标。
+
+    规则（ADR-0017 实测真值源契约）：
+    - `tray_lines` 的 `bbox` 相对 `layout.tray_roi`；跳过无有效 `bbox`（全 0）或非数字文本；
+    - 仅输出实际识别到数字的槽位（含 `0`），漏读或遮挡槽位绝不伪造为 `0`，由上层保留账本原值；
+    - 同槽多条候选时优先高置信度匹配。
+    """
+    if not tray_lines:
+        return {}
+
+    canonical_order = [f"{c}种子" for c in CANONICAL_CROP_ORDER]
+    if unlocked_seeds:
+        order = [
+            s if str(s).endswith("种子") else f"{s}种子"
+            for s in unlocked_seeds
+            if str(s).strip()
+        ]
+    else:
+        order = canonical_order
+    if not order:
+        return {}
+
+    rx1, ry1, _rx2, _ry2 = (int(v) for v in layout.tray_roi)
+    col_xs = tuple(float(x) for x in layout.slot_xs)
+    if layout is FARM_SEED_TRAY_LAYOUT:
+        row_ys = _SEED_TRAY_ROW_BAG_CENTERS_Y
+    else:
+        row_ys = tuple(float(y) for y in layout.slot_ys)
+
+    col_half_pitch = (
+        abs(col_xs[1] - col_xs[0]) / 2.0 + 4.0 if len(col_xs) >= 2 else 72.0
+    )
+    row_half_pitch = (
+        abs(row_ys[1] - row_ys[0]) / 2.0 if len(row_ys) >= 2 else 64.0
+    )
+
+    best_by_slot: dict[int, tuple[float, int]] = {}
+    for line in tray_lines:
+        txt = str(line.text or "").strip()
+        if not txt:
+            continue
+        m = _SEED_TRAY_BADGE_COUNT_RE.match(txt)
+        if not m:
+            continue
+        bx1, by1, bx2, by2 = (int(v) for v in line.bbox)
+        if (bx1, by1, bx2, by2) == (0, 0, 0, 0) or bx2 <= bx1 or by2 <= by1:
+            continue
+        qty = max(0, int(m.group(1).replace(",", "")))
+        abs_cx = rx1 + (bx1 + bx2) / 2.0
+        abs_cy = ry1 + (by1 + by2) / 2.0
+
+        best_col = min(range(len(col_xs)), key=lambda c: abs(abs_cx - col_xs[c]))
+        if abs(abs_cx - col_xs[best_col]) > col_half_pitch:
+            continue
+        best_row = min(range(len(row_ys)), key=lambda r: abs(abs_cy - row_ys[r]))
+        if abs(abs_cy - row_ys[best_row]) > row_half_pitch:
+            continue
+
+        slot_in_page = best_row * layout.cols + best_col
+        global_idx = max(0, int(page)) * layout.page_size + slot_in_page
+        if global_idx >= len(order):
+            continue
+        conf = float(getattr(line, "confidence", 0.0) or 0.0)
+        prev = best_by_slot.get(global_idx)
+        if prev is None or conf >= prev[0]:
+            best_by_slot[global_idx] = (conf, qty)
+
+    return {
+        order[idx]: qty
+        for idx, (_conf, qty) in sorted(best_by_slot.items())
+    }
+
+
 __all__ = [
     "CROP_BAR_ROW0_BY2",
     "CROP_BAR_ROW_STEP_Y",
@@ -761,6 +848,7 @@ __all__ = [
     "is_locked_farm_plot_body",
     "is_locked_farm_plot_text",
     "judge_crop_full",
+    "parse_seed_tray_slot_counts",
     "parse_topleft_crop_bar_with_full_flags",
     "seed_tray_page_count",
     "seed_tray_slot_position",
