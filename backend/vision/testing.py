@@ -179,6 +179,14 @@ class FrameSequenceWindowSession:
         self.capture_count: int = 0
 
     @property
+    def geometry(self) -> WindowGeometry:
+        return self._geometry
+
+    @geometry.setter
+    def geometry(self, value: WindowGeometry) -> None:
+        self._geometry = value
+
+    @property
     def last_raise_diagnostics(self) -> ForegroundRaiseDiagnostics | None:
         return self._last_raise_diagnostics
 

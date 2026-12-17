@@ -28,6 +28,11 @@ REF_TITLE_H = 88
 REF_CANVAS_W = 894
 REF_CANVAS_H = 1586
 REF_SIDEBAR_W = 828
+SIDEBAR_EXPANDED_ASPECT_THRESHOLD = 0.78
+MIN_CANVAS_W_PX = 640
+MIN_CANVAS_H_PX = 1136
+MIN_CANVAS_ASPECT = 0.53
+MAX_CANVAS_ASPECT = 0.60
 
 REQUIRED_FORBIDDEN_ZONE_NAMES: tuple[str, ...] = (
     "top_diamond_bar",
@@ -749,22 +754,63 @@ class VisionCalibration:
 DEFAULT_CALIBRATION = VisionCalibration()
 
 
-def normalize_to_ref_frame(bgr: np.ndarray) -> tuple[np.ndarray, bool]:
-    """将任意合法尺寸（含左侧栏展开态）的整窗 BGR 截图归一化至 894×1674 基准坐标系。"""
+def _resize_bgr(src: np.ndarray, dst_w: int, dst_h: int) -> np.ndarray:
+    sh, sw = src.shape[:2]
+    if sw == dst_w and sh == dst_h:
+        return src
+    interp = cv2.INTER_AREA if (sw >= dst_w and sh >= dst_h) else cv2.INTER_LINEAR
+    return cv2.resize(src, (dst_w, dst_h), interpolation=interp)
+
+
+def normalize_to_ref_frame(
+    bgr: np.ndarray,
+    *,
+    title_px: int | None = None,
+    sidebar_expanded: bool | None = None,
+) -> tuple[np.ndarray, bool]:
+    """将任意合法等比缩放尺寸（含左侧栏展开态）的整窗 BGR 截图归一化至 894×1674 基准坐标系（ADR-0018）。
+
+    与 `WindowGeometry.canvas_roi_px()` 保持同口径：先按固定标题栏像素高度 `title_px` 分离顶栏与下方 9:16
+    游戏画布，再分别归一化至 `894×88` 与 `894×1586` 拼接输出，消除等比缩放时的顶栏占比 Y 轴漂移。
+    """
     if bgr is None or bgr.ndim != 3 or bgr.shape[0] == 0 or bgr.shape[1] == 0:
         raise ValueError("Expected non-empty 3-channel BGR image array")
     h, w = bgr.shape[:2]
-    if w == REF_WIN_W and h == REF_WIN_H:
-        return bgr, False
+    eff_title_px = (
+        max(0, min(h - 1, int(title_px)))
+        if title_px is not None
+        else (REF_TITLE_H if h > REF_TITLE_H else 0)
+    )
     # 展开左侧福利栏时整窗宽高比约为 1722/1674 ≈ 1.028，收起态约为 894/1674 ≈ 0.534
-    sidebar_expanded = (w / max(1, h)) > 0.78
-    if sidebar_expanded:
-        crop_w = int(round(h * (REF_WIN_W / REF_WIN_H)))
-        cropped = bgr[:, max(0, w - crop_w) : w]
-        norm = cv2.resize(cropped, (REF_WIN_W, REF_WIN_H), interpolation=cv2.INTER_AREA)
-        return norm, True
-    norm = cv2.resize(bgr, (REF_WIN_W, REF_WIN_H), interpolation=cv2.INTER_AREA)
-    return norm, False
+    is_expanded = (
+        bool(sidebar_expanded)
+        if sidebar_expanded is not None
+        else (w / max(1, h)) > SIDEBAR_EXPANDED_ASPECT_THRESHOLD
+    )
+    if (
+        w == REF_WIN_W
+        and h == REF_WIN_H
+        and eff_title_px == REF_TITLE_H
+        and not is_expanded
+    ):
+        return bgr, False
+
+    raw_title = bgr[:eff_title_px, :]
+    raw_canvas = bgr[eff_title_px:, :]
+    if is_expanded:
+        canvas_h = max(1, h - eff_title_px)
+        crop_w = int(round(canvas_h * (REF_CANVAS_W / REF_CANVAS_H)))
+        x1 = max(0, w - crop_w)
+        raw_title = raw_title[:, x1:w]
+        raw_canvas = raw_canvas[:, x1:w]
+
+    norm_canvas = _resize_bgr(raw_canvas, REF_CANVAS_W, REF_CANVAS_H)
+    if eff_title_px > 0 and raw_title.shape[0] > 0 and raw_title.shape[1] > 0:
+        norm_title = _resize_bgr(raw_title, REF_WIN_W, REF_TITLE_H)
+    else:
+        norm_title = np.zeros((REF_TITLE_H, REF_WIN_W, bgr.shape[2]), dtype=bgr.dtype)
+    norm = np.vstack([norm_title, norm_canvas])
+    return norm, is_expanded
 
 
 def crop_ref(frame: np.ndarray, x1: int, y1: int, x2: int, y2: int) -> np.ndarray:

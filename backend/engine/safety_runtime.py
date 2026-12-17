@@ -30,6 +30,9 @@ from backend.vision.ports import (
     OperationInterruptedError,
     OverlayState,
     PlatformPorts,
+    WindowGeometryInvalidError,
+    WindowGeometryValidation,
+    validate_window_geometry,
 )
 
 # 网络加载 / 断线 / 手机顶号弹窗 OCR 识别 ROI 与安全重连按钮坐标（全部远离 9 类付费硬黑名单）
@@ -477,6 +480,7 @@ class SafetyRuntime:
         self._last_observed_foreground: bool = False
         self._user_takeover_pending = False
         self._last_foreground_failure: _ForegroundFailureContext | None = None
+        self._last_geometry_failure: WindowGeometryValidation | None = None
         self.yield_metadata: dict[str, Any] = {}
         self.startup_grace_waiting: bool = False
 
@@ -923,6 +927,7 @@ class SafetyRuntime:
         self._user_takeover_pending = False
         self.last_window_raised = False
         self._last_foreground_failure = None
+        self._last_geometry_failure = None
 
         geom = await self._run_sync(self.ports.window.locate_window)
         pending = self._check_interrupt(executing=False)
@@ -932,6 +937,10 @@ class SafetyRuntime:
             return "stopped"
         if geom is None:
             return "window_closed"
+        geom_validation = validate_window_geometry(geom)
+        if not geom_validation.valid:
+            self._last_geometry_failure = geom_validation
+            return "window_geometry_invalid"
 
         now_s = clock.monotonic()
         hands_off_idle_s = max(0.0, float(self.config.startup_hands_off_idle_s))
@@ -2064,6 +2073,27 @@ class SafetyRuntime:
             )
             return "circuit_breaker", breaker, "window_foreground"
 
+        if signal_kind == "window_geometry_invalid":
+            geom_failure = self._last_geometry_failure
+            reason = (
+                geom_failure.message
+                if geom_failure is not None and geom_failure.message
+                else (
+                    "当前《疯狂水世界》窗口尺寸过小或比例异常，已保护性停机。"
+                    "请将小游戏窗口拉大或恢复正常 9:16 比例后重新启动。"
+                )
+            )
+            breaker = await self.trigger_circuit_breaker(
+                fault_code=FaultCode.WINDOW_GEOMETRY_INVALID,
+                title="游戏窗口尺寸异常，已触发安全熔断",
+                reason=reason,
+                stage=stage if stage != "pre_cycle" else "takeover_geometry",
+                frame_bgr=None,
+                meta=(geom_failure.to_meta() if geom_failure is not None else None),
+                overlay_label="安全熔断：窗口尺寸异常",
+            )
+            return "circuit_breaker", breaker, "window_geometry"
+
         if signal_kind in (
             "human_input",
             "foreground_lost",
@@ -2158,6 +2188,20 @@ class SafetyRuntime:
                 passed, breaker = await self.resolve_connectivity_and_hud(
                     desired_config=desired_config, stage="hud_gate"
                 )
+            except WindowGeometryInvalidError as exc:
+                self._last_geometry_failure = exc.validation
+                _action, brk, _counter_kind = await self._handle_interrupt_signal(
+                    "window_geometry_invalid", stage="hud_gate"
+                )
+                return GuardedCycleOutcome(
+                    status="circuit_breaker",
+                    rounds_started=rounds_started,
+                    hud_gate_runs=hud_gate_runs,
+                    yield_count=yield_count,
+                    pause_count=pause_count,
+                    reconnect_count=reconnect_count,
+                    breaker=brk,
+                )
             except OperationInterruptedError as exc:
                 action, brk, counter_kind = await self._handle_interrupt_signal(
                     exc.signal_kind, stage="hud_gate"
@@ -2225,6 +2269,20 @@ class SafetyRuntime:
             try:
                 maybe_coro = round_fn(rounds_started)
                 result = await maybe_coro if inspect.isawaitable(maybe_coro) else maybe_coro
+            except WindowGeometryInvalidError as exc:
+                self._last_geometry_failure = exc.validation
+                _action, brk, _counter_kind = await self._handle_interrupt_signal(
+                    "window_geometry_invalid", stage="round_execution"
+                )
+                return GuardedCycleOutcome(
+                    status="circuit_breaker",
+                    rounds_started=rounds_started,
+                    hud_gate_runs=hud_gate_runs,
+                    yield_count=yield_count,
+                    pause_count=pause_count,
+                    reconnect_count=reconnect_count,
+                    breaker=brk,
+                )
             except CircuitBreakerTrippedError as exc:
                 return GuardedCycleOutcome(
                     status="circuit_breaker",
