@@ -487,3 +487,23 @@ def test_context_click_audit_can_be_merged_into_account_rolling_trajectory(tmp_p
     assert record["meta"]["exempted_zones"] == ["right_shop_and_packs_col"]
     assert record["meta"]["target"] == {"x": 792.0, "y": 520.0}
     assert "title" in record["meta"]["anchor_scores"]
+
+
+def test_reward_overlay_with_garbled_title_and_diamond_card_not_flagged_as_paid_hazard(tmp_path: Path) -> None:
+    """实机校准回归：`茄喜获得` 奖励结算遮罩中含 `钻石 60` 奖励卡时，`classify_world_overlay` 绝不误判为付费子卡。"""
+    from tests.helpers.world_safety_frames import make_world_popup_frame
+
+    frame = make_world_popup_frame(card=(125, 200, 770, 960), button=None, buy_button=(280, 500, 420, 650))
+    bundle = _world_bundle(
+        tmp_path,
+        frame,
+        "reward_diamond",
+        [
+            ("茄喜获得", (274, 259, 628, 361)),
+            ("钻石", (316, 676, 368, 702)),
+            ("60", (376, 614, 418, 648)),
+            ("购买", (310, 520, 390, 560)),
+        ],
+    )
+    overlay = bundle.vision.classify_world_overlay(frame, frame_id="reward_diamond")
+    assert overlay is None or overlay.kind != "paid_hazard_subcard"

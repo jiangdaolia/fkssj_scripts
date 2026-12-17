@@ -79,6 +79,8 @@ WORLD_RADAR_TARGET_CARD = "世界"
 MAX_CLAIM_ROUNDS: int = 3
 MAX_CLAIMS_PER_RUN: int = 20
 MAX_SAME_PIN_CLAIM_NO_CHANGE: int = 2
+MAX_REWARD_DISMISS_CLICKS: int = 4
+RADAR_OPEN_SETTLE_MIN_S: float = 0.75
 REFILL_SETTLE_S: float = 0.8
 REFUGEE_COOLDOWN_MS: int = 30 * 60 * 1000
 GASOLINE_SHORTAGE_WAKE_MS: int = 30 * 60 * 1000
@@ -374,8 +376,45 @@ class WorldRadarTask(BaseAutonomousTask):
         _io.click(ctx, RADAR_BOTTOM_CARD_COLLAPSE_PT, label="world_radar:collapse_bottom_card")
         return _io.capture(ctx)
 
+    def _dismiss_reward_overlay(
+        self,
+        ctx: TaskExecutionContext,
+        frame: CapturedFrame,
+        *,
+        label: str = "world_radar:dismiss_reward_overlay",
+    ) -> CapturedFrame:
+        """有界关闭「恭喜获得」全屏奖励遮罩（兼容多段动画需多次点空白收罩与含钻石奖励卡场景，绝不越界点击付费区）。"""
+        cur = frame
+        dx, dy = RADAR_REWARD_DISMISS_PT
+        for _ in range(MAX_REWARD_DISMISS_CLICKS):
+            _io.raise_if_interrupted(ctx)
+            overlay = self._classify_overlay(ctx, cur)
+            if overlay is not None and overlay.kind == "paid_hazard_subcard":
+                return cur
+            hazards = self._detect_hazards(ctx, cur)
+            if any(h.contains(dx, dy) for h in hazards):
+                return cur
+            if hazards and not is_reward_overlay(ctx, cur):
+                return cur
+            _io.click(ctx, RADAR_REWARD_DISMISS_PT, label=label)
+            cur = _io.capture(ctx)
+            if _io.is_clean_hud(ctx, cur):
+                return cur
+            v_radar = self._verify_radar(ctx, cur)
+            if v_radar is not None and v_radar.verified:
+                return cur
+            if is_reward_overlay(ctx, cur):
+                continue
+            # 若存在海图校验器但仍未回到合法海图（例如遮罩标题 OCR 暂漏或关闭动画未完），继续有界收罩
+            if v_radar is not None and not v_radar.verified:
+                continue
+            return cur
+        return cur
+
     def _return_to_radar_map(self, ctx: TaskExecutionContext) -> CapturedFrame | None:
         """从大地图目标弹窗 / 世界大地图安全返回全屏海图；若遇高危付费子卡立即返回 None 交外层熔断。"""
+        base_settle = _io.settle_s(ctx)
+        reopen_settle = max(base_settle, RADAR_OPEN_SETTLE_MIN_S) if base_settle > 0.0 else 0.0
         for _ in range(4):
             frame = _io.capture(ctx)
             radar = self._verify_radar(ctx, frame)
@@ -391,9 +430,12 @@ class WorldRadarTask(BaseAutonomousTask):
                 _io.click(ctx, overlay.dismiss_pt, label=f"world_radar:dismiss_{overlay.kind}")
                 continue
             if self._navigator.is_world_map(ctx, frame) or _io.is_clean_hud(ctx, frame):
-                _io.click(ctx, RADAR_SHORTCUT_PT, label="world_radar:reopen_radar_shortcut")
+                _io.click(ctx, RADAR_SHORTCUT_PT, label="world_radar:reopen_radar_shortcut", settle=reopen_settle)
                 continue
-            # 既非海图也非已识别浮层/世界大地图，保守尝试一次快捷入口或放弃
+            # 真机大地图镜头飞移 / 弹窗展开过渡帧可能短暂未命中任一稳态锚点：等待一次 settle 后复检，离线零延迟直接退出
+            if base_settle > 0.0:
+                _io.sleep_hard_interruptible(ctx, base_settle)
+                continue
             break
         final = _io.capture(ctx)
         radar = self._verify_radar(ctx, final)
@@ -579,19 +621,33 @@ class WorldRadarTask(BaseAutonomousTask):
                     after_click = _io.capture(ctx)
                     saw_reward = is_reward_overlay(ctx, after_click)
                     if saw_reward:
-                        _io.click(ctx, RADAR_REWARD_DISMISS_PT, label="world_radar:dismiss_reward_overlay")
-                        after_dismiss = _io.capture(ctx)
-                        if is_reward_overlay(ctx, after_dismiss):
-                            _io.click(ctx, RADAR_REWARD_DISMISS_PT, label="world_radar:dismiss_reward_overlay")
-                            after_dismiss = _io.capture(ctx)
-                        map_frame = after_dismiss
+                        map_frame = self._dismiss_reward_overlay(ctx, after_click)
                     else:
-                        # 若误展开底卡先收起恢复干净海图态
+                        # 若误展开底卡先收起恢复干净海图态；若既非海图也无付费危险，按未识别奖励动画遮罩有界收罩
                         v_after = self._verify_radar(ctx, after_click)
-                        if v_after is not None and v_after.verified and v_after.bottom_card_open:
-                            map_frame = self._collapse_bottom_card(ctx)
+                        if v_after is not None and v_after.verified:
+                            if v_after.bottom_card_open:
+                                map_frame = self._collapse_bottom_card(ctx)
+                            else:
+                                map_frame = after_click
+                        elif v_after is not None and not v_after.verified and not self._detect_hazards(ctx, after_click):
+                            map_frame = self._dismiss_reward_overlay(ctx, after_click)
+                            v_recovered = self._verify_radar(ctx, map_frame)
+                            if v_recovered is not None and v_recovered.verified:
+                                saw_reward = True
                         else:
                             map_frame = after_click
+
+                    # 严禁将非海图遮罩帧（如残留奖励卡片）误扫为海图覆盖 scan 导致提前 completed 退出
+                    v_final = self._verify_radar(ctx, map_frame)
+                    if v_final is not None and not v_final.verified:
+                        no_change_attempts += 1
+                        if attempt + 1 >= MAX_SAME_PIN_CLAIM_NO_CHANGE:
+                            skipped_claim_slots.add(pin.slot_key)
+                            warnings.append(
+                                f"坐标 {pin.slot_key} 领奖后未能恢复合法海图态，跳过该图钉防误扫遮罩"
+                            )
+                        continue
 
                     next_scan = scan_radar_map(ctx, map_frame)
                     still_claimable = any(
@@ -708,8 +764,7 @@ class WorldRadarTask(BaseAutonomousTask):
                 if is_reward_overlay(ctx, sel_frame):
                     before_progress = scan.level_progress.current if scan.level_progress is not None else None
                     before_count = len(scan.pins)
-                    _io.click(ctx, RADAR_REWARD_DISMISS_PT, label="world_radar:dismiss_reward_overlay")
-                    refreshed = _io.capture(ctx)
+                    refreshed = self._dismiss_reward_overlay(ctx, sel_frame)
                     next_scan = scan_radar_map(ctx, refreshed)
                     claimed_total += 1
                     self._session_state.clear_badge_stuck()
@@ -756,7 +811,7 @@ class WorldRadarTask(BaseAutonomousTask):
                 if not sel.bottom_card_open:
                     map_frame, scan = _handle_unopened_pin_selection(pin, sel.frame, pin.title or pin.slot_key)
                     continue
-                card = parse_bottom_card(ctx, sel.frame)
+                card = parse_bottom_card(ctx, sel.frame, near=(pin.x, pin.y))
                 if card.in_progress:
                     state_overrides[pin.slot_key] = RadarPinState.IN_PROGRESS
                     if card.canonical_title:
@@ -838,7 +893,7 @@ class WorldRadarTask(BaseAutonomousTask):
                     map_frame, scan = _handle_unopened_pin_selection(live_pin, sel.frame, eff_title)
                     continue
 
-                card = parse_bottom_card(ctx, sel.frame)
+                card = parse_bottom_card(ctx, sel.frame, near=(live_pin.x, live_pin.y))
                 if card.canonical_title:
                     eff_title = card.canonical_title
                     title_overrides[cand.slot_key] = eff_title
@@ -882,6 +937,11 @@ class WorldRadarTask(BaseAutonomousTask):
                 popup_frame = _io.capture(ctx)
                 # 三级故障隔离：检出高危 `购买 💎` 付费子卡直接穿透安全熔断（绝不盲点退出）
                 overlay = self._classify_overlay(ctx, popup_frame)
+                if overlay is None and _io.settle_s(ctx) > 0.0:
+                    # 远距离目标点「前往」后大地图相机存在 ~0.5s 飞移动画，目标弹窗延迟弹出时再等一拍稳态重抓
+                    _io.sleep_hard_interruptible(ctx, max(_io.settle_s(ctx), 0.45))
+                    popup_frame = _io.capture(ctx)
+                    overlay = self._classify_overlay(ctx, popup_frame)
                 if overlay is not None and overlay.kind == "paid_hazard_subcard":
                     await self._trip_paid_hazard_breaker(ctx, popup_frame, overlay.detail or "购买💎")
 
@@ -1170,10 +1230,10 @@ class WorldRadarTask(BaseAutonomousTask):
     ) -> None:
         _ = (reason, session)
         _io.raise_if_interrupted(ctx)
-        # 若领奖结算遮罩恰巧残留，先点安全空白关闭一次再走 WorldNavigator 幂等分层退路
+        # 若领奖结算遮罩恰巧残留，先点安全空白有界关闭再走 WorldNavigator 幂等分层退路
         frame = _io.capture(ctx)
         if not _io.is_clean_hud(ctx, frame) and is_reward_overlay(ctx, frame):
-            _io.click(ctx, RADAR_REWARD_DISMISS_PT, label="world_radar:withdraw_dismiss_reward")
+            self._dismiss_reward_overlay(ctx, frame, label="world_radar:withdraw_dismiss_reward")
         self._navigator.withdraw(ctx)
 
 

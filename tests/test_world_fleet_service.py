@@ -241,3 +241,44 @@ def test_precheck_and_power_margin_config_feed_from_task_context() -> None:
         frames={WORLD_FRAME: np.full((REF_WIN_H, REF_WIN_W, 3), (90, 60, 30), dtype=np.uint8)}, start=WORLD_FRAME
     )
     assert WorldFleetService.power_margin_pct(default_rig.ctx) == 115
+
+
+def test_read_fleet_select_prefers_focused_row_power_ocr_over_glued_popup_line() -> None:
+    """实机校准回归：整弹窗 OCR 把舰队一战力粘连误识时，聚焦单行纯战力裁切 OCR 返回的清晰数值优先覆盖。"""
+    from backend.vision.ports import OcrLine
+
+    glued_rows = [("舰队一", "1299999万&空闲中", "空闲中"), ("舰队二", "152.89万", "空闲中")]
+    rig = _rig({"fs": ((C, U), glued_rows, "644511/500")}, start="fs")
+    rig.bundle.ocr.register("fs", "fleet_select_row_power_0", [OcrLine("327.45万", 0.99, (10, 10, 260, 80))])
+    rig.bundle.ocr.register("fs", "fleet_select_row_power_1", [OcrLine("152.89万", 0.99, (10, 10, 260, 80))])
+    snap = WorldFleetService().read_fleet_select(rig.ctx)
+    assert snap is not None
+    assert len(snap.rows) == 2
+    assert snap.rows[0].power == 3_274_500
+    assert snap.rows[1].power == 1_528_900
+
+
+def test_read_fleet_select_does_not_reject_slashed_gasoline_due_to_dimmed_top_bar_misread() -> None:
+    """实机校准回归：选队弹窗压暗遮罩下顶栏把 `65.65万` 误读为 `05.05万` 时，绝不否决底部清晰 `656571/500`。"""
+    from backend.vision.ports import OcrLine
+
+    rig = _rig({"fs": ((C, U), ROWS_TWO_IDLE, "656571/500")}, start="fs")
+    rig.bundle.ocr.register("fs", "world_gasoline", [OcrLine("05.05万", 0.5, (4, 2, 90, 26))])
+    snap = WorldFleetService().read_fleet_select(rig.ctx)
+    assert snap is not None
+    assert snap.gasoline_balance == 656_571
+    assert snap.gasoline_cost == 500
+
+
+def test_read_coarse_gasoline_ignores_truncated_two_digit_noise_when_high_balance_cached() -> None:
+    """实机回归：世界顶栏偶发将 `65.65万` 截断识为 `65` 时，不覆盖本会话已观测的高额汽油缓存、绝不误报缺油。"""
+    from backend.vision.ports import OcrLine
+
+    rig = _rig({"fs": ((C, U), ROWS_TWO_IDLE, "656571/500")}, start="fs")
+    svc = WorldFleetService()
+    snap = svc.read_fleet_select(rig.ctx)
+    assert snap is not None and snap.gasoline_balance == 656_571
+
+    rig.bundle.ocr.register("fs", "world_gasoline", [OcrLine("65", 0.5, (4, 2, 40, 26))])
+    coarse = svc.read_coarse_gasoline(rig.ctx, rig.bundle.window.capture_frame())
+    assert coarse == 656_571

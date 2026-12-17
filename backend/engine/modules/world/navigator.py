@@ -177,7 +177,10 @@ class WorldNavigator:
                     break
                 _io.sleep_hard_interruptible(ctx, _io.settle_s(ctx))
             attempts += 1
-            _io.click(ctx, RADAR_SHORTCUT_PT, label="world_nav:open_radar_shortcut")
+            base_settle = _io.settle_s(ctx)
+            # 真机首次点开全屏海图时图钉存在 ~0.4s 淡入缩放动画；仅当 settle_s > 0（非离线零延迟）时留足稳态等待，不增加截帧次数
+            open_settle = max(base_settle, 0.75) if base_settle > 0.0 else 0.0
+            _io.click(ctx, RADAR_SHORTCUT_PT, label="world_nav:open_radar_shortcut", settle=open_settle)
             for poll in range(_ENTRY_POLLS):
                 if poll:
                     _io.sleep_hard_interruptible(ctx, _io.settle_s(ctx))

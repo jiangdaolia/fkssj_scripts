@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import cv2
 import numpy as np
 
 from backend.engine.core.context import TaskExecutionContext
@@ -107,6 +108,49 @@ def ocr_lines(
     return out
 
 
+def ocr_lines_upscaled(
+    ctx: TaskExecutionContext,
+    frame: CapturedFrame,
+    roi: tuple[int, int, int, int],
+    *,
+    roi_name: str,
+    scale: float = 2.0,
+) -> list[WorldOcrLine]:
+    """对小字 ROI 放大后执行 OCR（如舰队行黄字小数点战力），再换算回基准绝对坐标。"""
+    vision = require_ports(ctx).vision
+    backend = getattr(vision, "ocr_backend", None)
+    if backend is None:
+        return ocr_lines(ctx, frame, roi, roi_name=roi_name)
+    roi_img = crop(frame.frame_bgr, roi)
+    if roi_img.size == 0:
+        return []
+    factor = max(1.0, float(scale))
+    target_img = (
+        cv2.resize(roi_img, None, fx=factor, fy=factor, interpolation=cv2.INTER_CUBIC)
+        if factor > 1.0
+        else roi_img
+    )
+    try:
+        lines = backend.recognize(
+            target_img,
+            frame_id=frame.frame_id,
+            roi_name=roi_name,
+            roi_bbox=roi,
+        )
+    except RuntimeError:
+        return []
+    rx1, ry1 = int(roi[0]), int(roi[1])
+    out: list[WorldOcrLine] = []
+    for line in lines:
+        x1, y1, x2, y2 = (int(round(float(v) / factor)) for v in line.bbox)
+        if x2 <= x1 or y2 <= y1:
+            bbox = (int(roi[0]), int(roi[1]), int(roi[2]), int(roi[3]))
+        else:
+            bbox = (rx1 + x1, ry1 + y1, rx1 + x2, ry1 + y2)
+        out.append(WorldOcrLine(text=str(line.text), confidence=float(line.confidence), bbox=bbox))
+    return out
+
+
 def is_clean_hud(ctx: TaskExecutionContext, frame: CapturedFrame) -> bool:
     try:
         return bool(require_ports(ctx).vision.check_clean_hud(frame.frame_bgr).is_clean_hud)
@@ -140,6 +184,7 @@ __all__ = [
     "crop",
     "is_clean_hud",
     "ocr_lines",
+    "ocr_lines_upscaled",
     "raise_if_interrupted",
     "require_ports",
     "settle_s",

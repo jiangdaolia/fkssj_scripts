@@ -101,6 +101,9 @@ _DIAMOND_FEATURE_KEYWORDS: tuple[str, ...] = ("💎", "钻石")
 _REFUGEE_SOURCE_CONTEXT_KEYWORDS: tuple[str, ...] = ("前往获取", "解救难民", "解救需求", "生产获得", "拥有")
 _PAID_SUBCARD_EXCLUSION_KEYWORDS: tuple[str, ...] = (
     "恭喜获得",
+    "恭喜获",
+    "喜获得",
+    "茄喜获",
     "获得奖励",
     "今日不再弹出",
     "不再弹出",

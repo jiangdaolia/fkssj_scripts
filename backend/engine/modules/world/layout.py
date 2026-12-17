@@ -31,6 +31,8 @@ RADAR_LEVEL_PROGRESS_ROI: tuple[int, int, int, int] = (290, 120, 690, 170)
 RADAR_BOTTOM_CARD_OCR_ROI: tuple[int, int, int, int] = (20, 1325, 874, 1660)
 # 全屏海图有效图钉区（x[80, 860] × y[300, 1320]，涵盖右侧禁区内 (792, 520)）
 RADAR_PIN_SCAN_ROI: tuple[int, int, int, int] = (80, 300, 860, 1320)
+# 全屏海图右上角装饰罗盘排除区（N/E/S/W 橙黄色纹饰，远高于首行合法图钉 y≈508）
+RADAR_COMPASS_EXCLUSION_ROI: tuple[int, int, int, int] = (675, 300, 860, 395)
 # 领奖 `恭喜获得` 遮罩安全空白关闭点（严禁命中 10 类付费硬黑名单）
 RADAR_REWARD_DISMISS_PT: tuple[float, float] = (442.0, 1450.0)
 # 救援难民大地图弹窗需求物品槽横向分布与默认数字带（相对 `解救需求` 动态校正）
@@ -68,6 +70,9 @@ FLEET_SELECT_CHECKBOX_X: tuple[int, int] = (32, 100)
 FLEET_SELECT_CHECKBOX_DY: tuple[int, int] = (5, 70)
 FLEET_SELECT_CHECKBOX_CLICK_X: float = 62.0
 FLEET_SELECT_CHECKBOX_CLICK_DY: float = 33.0
+# 行顶纯战力数值聚焦裁切区（严格避开左侧拳头图标 x<=442 与右侧状态/加速列 x>=625）
+FLEET_SELECT_POWER_X: tuple[int, int] = (446, 622)
+FLEET_SELECT_POWER_HEIGHT: int = 95
 # 底部精确汽油 `余额/耗量`（如 `302939/500`）所在带
 FLEET_SELECT_GASOLINE_BAND: tuple[int, int, int, int] = (520, 1215, 760, 1290)
 # `出征` 按钮参考中心与 OCR 定位容差
@@ -85,6 +90,11 @@ def fleet_select_checkbox_pt(index: int) -> tuple[float, float]:
     return (FLEET_SELECT_CHECKBOX_CLICK_X, float(fleet_select_row_top(index)) + FLEET_SELECT_CHECKBOX_CLICK_DY)
 
 
+def fleet_select_power_roi(index: int) -> tuple[int, int, int, int]:
+    top = fleet_select_row_top(index)
+    return (FLEET_SELECT_POWER_X[0], top, FLEET_SELECT_POWER_X[1], top + FLEET_SELECT_POWER_HEIGHT)
+
+
 __all__ = [
     "FLEET_SELECT_CHECKBOX_CLICK_DY",
     "FLEET_SELECT_CHECKBOX_CLICK_X",
@@ -94,12 +104,15 @@ __all__ = [
     "FLEET_SELECT_DEPART_TOLERANCE_PX",
     "FLEET_SELECT_GASOLINE_BAND",
     "FLEET_SELECT_MAX_ROWS",
+    "FLEET_SELECT_POWER_HEIGHT",
+    "FLEET_SELECT_POWER_X",
     "FLEET_SELECT_ROW0_TOP",
     "FLEET_SELECT_ROW_HEIGHT",
     "FLEET_SELECT_ROW_PITCH",
     "FLEET_SELECT_SAFE_CLOSE_PT",
     "RADAR_BOTTOM_CARD_OCR_ROI",
     "RADAR_CLAIM_BADGE_ROI",
+    "RADAR_COMPASS_EXCLUSION_ROI",
     "RADAR_LEVEL_PROGRESS_ROI",
     "RADAR_PIN_SCAN_ROI",
     "RADAR_RED_BACK_PT",
@@ -115,5 +128,6 @@ __all__ = [
     "WORLD_RETURN_TO_BASE_MIN_Y",
     "WORLD_RETURN_TO_BASE_PT",
     "fleet_select_checkbox_pt",
+    "fleet_select_power_roi",
     "fleet_select_row_top",
 ]

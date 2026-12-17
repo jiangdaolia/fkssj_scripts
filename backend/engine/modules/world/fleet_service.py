@@ -64,6 +64,7 @@ from backend.engine.modules.world.layout import (
     WORLD_FLEET_BAR_SLOT_PITCH,
     WORLD_GASOLINE_ROI,
     fleet_select_checkbox_pt,
+    fleet_select_power_roi,
     fleet_select_row_top,
 )
 from backend.vision.ports import CapturedFrame
@@ -192,11 +193,17 @@ class WorldFleetService:
     # ------------------------------------------------------------------
 
     def read_coarse_gasoline(self, ctx: TaskExecutionContext, frame: CapturedFrame) -> int | None:
-        lines = _io.ocr_lines(ctx, frame, WORLD_GASOLINE_ROI, roi_name=WORLD_GASOLINE_ROI_NAME)
+        # 顶栏粗汽油字号较小（如 `65.65万`），2x 放大避免丢 `.65万` 被截断误识为 `65`
+        lines = _io.ocr_lines_upscaled(ctx, frame, WORLD_GASOLINE_ROI, roi_name=WORLD_GASOLINE_ROI_NAME, scale=2.0)
+        cached = self._cache.gasoline(ctx.epoch)
         for line in lines:
             value = parse_coarse_gasoline(line.text)
-            if value is not None:
-                return value
+            if value is None:
+                continue
+            # 实机防护：若顶栏偶发截断丢失 `万` 字（读出 <500 的 2~3 位残数），且同会话已有 >=10000 的真实缓存余额，绝不误报缺油
+            if value < self._petrol_per_fleet and "万" not in line.text and cached is not None and cached >= 10_000:
+                return cached
+            return value
         return None
 
     def read_world_status(
@@ -268,6 +275,9 @@ class WorldFleetService:
             checkbox = classify_checkbox(frm.frame_bgr, idx)
             if name_line is None and power is None and checkbox is CheckboxState.HIDDEN:
                 continue
+            focused_power = self._read_row_power_focused(ctx, frm, idx)
+            if focused_power is not None:
+                power = focused_power
             name_match = _FLEET_NAME_RE.search(name_line.compact) if name_line is not None else None
             fleet_state, remaining = state if state is not None else (FleetState.UNKNOWN, None)
             rows.append(
@@ -282,9 +292,9 @@ class WorldFleetService:
             )
 
         gas_text = " ".join(ln.compact for ln in lines if _in_band(ln, FLEET_SELECT_GASOLINE_BAND))
-        hint = self.read_coarse_gasoline(ctx, frm)
-        if hint is None:
-            hint = self._cache.gasoline(ctx.epoch)
+        # 选择舰队弹窗打开时顶栏被半透明遮罩压暗，优先使用无遮罩世界大地图 / 上次精确读数缓存的汽油量级
+        cached_hint = self._cache.gasoline(ctx.epoch)
+        hint = cached_hint if cached_hint is not None else self.read_coarse_gasoline(ctx, frm)
         reading = parse_gasoline_ratio(
             gas_text,
             balance_hint=hint,
@@ -292,6 +302,21 @@ class WorldFleetService:
             petrol_per_fleet=self._petrol_per_fleet,
             max_fleets=self._max_fleets,
         )
+        if reading is None and cached_hint is None and "/" in gas_text:
+            # 压暗顶栏偶发把 `65.05万` 识成 `05.05万`；当底部含明确斜杠且耗量为单队耗油合法倍数时，不被压暗误读否决
+            fallback = parse_gasoline_ratio(
+                gas_text,
+                balance_hint=None,
+                expected_cost=expected_cost,
+                petrol_per_fleet=self._petrol_per_fleet,
+                max_fleets=self._max_fleets,
+            )
+            if (
+                fallback is not None
+                and fallback.cost % self._petrol_per_fleet == 0
+                and 1 <= (fallback.cost // self._petrol_per_fleet) <= self._max_fleets
+            ):
+                reading = fallback
         depart_line = next((ln for ln in lines if ln.compact == "出征"), None)
         depart_pt: tuple[float, float] | None = None
         if depart_line is not None:
@@ -312,6 +337,23 @@ class WorldFleetService:
         if refresh_cache and rows:
             self._cache.overwrite_from_fleet_select(ctx.epoch, snapshot, now_ms=ctx.now_ms())
         return snapshot
+
+    @staticmethod
+    def _read_row_power_focused(ctx: TaskExecutionContext, frame: CapturedFrame, row_index: int) -> int | None:
+        """聚焦裁切并 2x 放大单行纯战力数值区（避开左侧拳头图标与右侧状态列），避免整弹窗 OCR 粘连丢小数点。"""
+        roi = fleet_select_power_roi(row_index)
+        lines = _io.ocr_lines_upscaled(
+            ctx,
+            frame,
+            roi,
+            roi_name=f"fleet_select_row_power_{int(row_index)}",
+            scale=2.0,
+        )
+        for ln in lines:
+            val = parse_fleet_power(ln.compact)
+            if val is not None:
+                return val
+        return None
 
     # ------------------------------------------------------------------
     # 开窗前零弹窗预检 / 挖矿召回扩展口
