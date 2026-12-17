@@ -144,12 +144,14 @@ def test_parse_refresh_countdown_parses_top_and_center_banner_formats(
         ("征收科技点", RadarEventType.COLLECT_RES, "征收科技点"),
         ("征收种子", RadarEventType.COLLECT_RES, "征收种子"),
         ("探查敌城", RadarEventType.CITY_SPY, "探查敌城"),
+        ("採查敌城", RadarEventType.CITY_SPY, "探查敌城"),
         ("打捞宝箱", RadarEventType.OTHER, "打捞宝箱"),
         ("打捞宝葙", RadarEventType.OTHER, "打捞宝箱"),
         ("打捞宝額", RadarEventType.OTHER, "打捞宝箱"),
         ("占领宝藏", RadarEventType.OTHER, "占领宝藏"),
         ("占领主藏", RadarEventType.OTHER, "占领宝藏"),
         ("救海兽", RadarEventType.OTHER, "救海兽"),
+        ("救助海豚", RadarEventType.OTHER, "救助海豚"),
         ("解救难民", RadarEventType.REFUGEE, "解救难民"),
         ("解救雄民", RadarEventType.REFUGEE, "解救难民"),
         ("深渊神秘商队", RadarEventType.UNKNOWN, "深渊神秘商队"),
@@ -189,6 +191,77 @@ def test_detect_radar_pins_classifies_quality_state_known_and_unknown_icons_on_s
 
     assert by_y[4].quality is RadarQuality.BLUE and by_y[4].icon_key == "box"
     assert by_y[4].state is RadarPinState.CLAIMABLE
+
+
+def test_detect_radar_pins_excludes_top_right_compass_and_keeps_dim_orange_in_progress() -> None:
+    """实机校准回归：右上装饰罗盘绝不误检为图钉；半透明变暗橙色进行中图钉（S≈82）稳定检出为 IN_PROGRESS。"""
+    frame = make_radar_map_frame(STORE)
+    # 模拟右上角装饰罗盘下半部分落入 y∈[300,375] × x∈[711,808] 的橙黄色区域
+    cv2.rectangle(frame, (711, 300), (808, 375), hsv_to_bgr(17, 170, 175), thickness=-1)
+    # 模拟真实半透明橙色进行中图钉（实机中位数 H=16, S=82, V=150，白图标 p90_V=190）
+    cx, cy = 300, 651
+    pts = np.array(
+        [[cx - 32, cy - 34], [cx + 32, cy - 34], [cx + 41, cy + 8], [cx, cy + 44], [cx - 41, cy + 8]],
+        dtype=np.int32,
+    )
+    cv2.fillPoly(frame, [pts], hsv_to_bgr(16, 85, 155))
+    scaled = cv2.resize((ICON_BITMAPS["tools"].astype(np.uint8) * 255), (36, 36), interpolation=cv2.INTER_NEAREST)
+    roi = frame[cy - 22 : cy + 14, cx - 18 : cx + 18]
+    roi[scaled > 0] = (190, 190, 190)
+
+    pins = detect_radar_pins(frame)
+    assert len(pins) == 1
+    assert abs(pins[0].x - cx) <= 10 and abs(pins[0].y - cy) <= 10
+    assert pins[0].quality is RadarQuality.ORANGE
+    assert pins[0].state is RadarPinState.IN_PROGRESS
+    assert pins[0].icon_key == "tools"
+
+
+def test_detect_radar_pins_recognizes_siren_dolphin_rescue_as_other_event() -> None:
+    """实机校准回归：警报灯图标（救助海豚 / 救海兽）归类为 `world.radar.other`，无需退回未知底卡。"""
+    frame = make_radar_map_frame(STORE)
+    _draw_synthetic_pin(frame, 547, 508, quality=RadarQuality.BLUE, icon_key="siren", state=RadarPinState.IDLE)
+    pins = detect_radar_pins(frame)
+    assert len(pins) == 1
+    assert pins[0].icon_key == "siren"
+    assert pins[0].event_type is RadarEventType.OTHER
+    assert pins[0].title == "救助海豚"
+
+
+def test_detect_radar_pins_recognizes_horned_louis_pin_without_selected_false_positive() -> None:
+    """实机 8 级回归：双角路易斯图钉宽 109×高 92 不得被误判为 `selected`（正圆 118×118），且直认 FIXED/路易斯的行踪。"""
+    from backend.engine.modules.world.radar_vision import _LOUIS_SKULL_BITMAP
+
+    frame = make_radar_map_frame(STORE)
+    cx, cy = 671, 1073
+    # 绘制 109×92 双角橙色路易斯图钉（宽>=106、高<106）
+    cv2.rectangle(frame, (cx - 54, cy - 41), (cx + 55, cy + 51), hsv_to_bgr(17, 196, 185), thickness=-1)
+    scaled = cv2.resize((_LOUIS_SKULL_BITMAP.astype(np.uint8) * 255), (36, 36), interpolation=cv2.INTER_NEAREST)
+    roi = frame[cy - 22 : cy + 14, cx - 18 : cx + 18]
+    roi[scaled > 0] = (255, 255, 255)
+
+    pins = detect_radar_pins(frame)
+    assert len(pins) == 1
+    assert pins[0].selected is False
+    assert pins[0].state is RadarPinState.IDLE
+    assert pins[0].quality is RadarQuality.ORANGE
+    assert pins[0].icon_key == "skull"
+    assert pins[0].event_type is RadarEventType.FIXED
+    assert pins[0].title == "路易斯的行踪"
+
+
+@pytest.mark.parametrize("header_text", ["恭喜获得", "恭喜获锝", "茄喜获得", "茄喜获误"])
+def test_is_reward_overlay_detects_live_garbled_header_before_footer_appears(header_text: str) -> None:
+    """实机校准回归：领奖动画播完前底部关闭提示尚未出现且标题被识为 `茄喜获得`/`茄喜获误` 时仍须识别为领奖遮罩。"""
+    frame_img = np.full((1674, 894, 3), (65, 52, 48), dtype=np.uint8)
+    rig = build_world_rig(frames={"reward_anim": frame_img}, start="reward_anim")
+    rig.bundle.ocr.register(
+        "reward_anim",
+        "world_popup_scan",
+        [ocr_line(header_text, WORLD_POPUP_SCAN_ROI, (274, 259, 628, 361))],
+    )
+    rig.bundle.ocr.register("reward_anim", "modal_footer", [])
+    assert is_reward_overlay(rig.ctx, rig.bundle.window.capture_frame()) is True
 
 
 def test_assess_refugee_popup_sufficiency_accepts_all_green_and_rejects_red_or_gray_digits() -> None:

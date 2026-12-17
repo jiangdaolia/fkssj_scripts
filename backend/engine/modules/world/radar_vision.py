@@ -26,6 +26,7 @@ from backend.engine.modules.world import _io
 from backend.engine.modules.world.fleet_ocr import parse_fleet_power
 from backend.engine.modules.world.layout import (
     RADAR_BOTTOM_CARD_OCR_ROI,
+    RADAR_COMPASS_EXCLUSION_ROI,
     RADAR_LEVEL_PROGRESS_ROI,
     RADAR_PIN_SCAN_ROI,
     REFUGEE_DEMAND_DIGIT_DEFAULT_Y,
@@ -55,6 +56,7 @@ _RAW_ICON_HEX: dict[str, str] = {
     "box": "00000000000000000000000000000000000000000003c000000ff000003ff80000fff30003ff8fe00ffe3ff81ff8fff021c3ff84380fff1c3f1ffcfc3fc7e3fc3ff08ffc3bfc3ffc387f7ffc3c1f7ffc3f0f7ffc3fc77ffc3fff7ffc3fff7ffc3fff7ffc3fff7ff80fff7ff00000000000000000000000000000000000000000",
     "swords": "0000000000000000000000000000000000000000018000c001f80fc001fc1fc001fe3fc000fe7fc000fcff800071ff000003fe000007fc00000ffc00001ff800003fe4000e7fcf300eff9fb00fff3ff00ffe3ff003fc1fe001fc1fc00ffc1ff01fbc1ff83f9c1cfc000000000000000000000000000000000000000000000000",
     "tools": "000000000000000000000000000000000000000003003e0001e07f8001e07f8000e03fc020f01fe039f01ff03ff83ff81ffc7ffc1ffe7ffc03ff3ffc00ff9c78007f8000003fe000001fe000000ff0000067f00000f3fc0001f9ff8003f8fff007f87ff00ff03ff01fe01f380000000000000000000000000000000000000000",
+    "siren": "00000000000000000000000000000000000180000001800000018000020180c0030180c0038181800180038001c003000087c300001ff000003ffc043c7ffe3c3efffe7800ffff0000ffff0000ff7f0000fe7f0000fe7f0000fc3f0000f83f0000fe7f0000fe7f0000feff000000000000000000000000000000000000000000",
 }
 
 
@@ -64,11 +66,16 @@ def _unpack_bitmap(hex_str: str) -> np.ndarray:
 
 
 ICON_BITMAPS: dict[str, np.ndarray] = {k: _unpack_bitmap(v) for k, v in _RAW_ICON_HEX.items()}
+# 8 级+ 路易斯双角红底骷髅图钉（宽 w≈109 × 高 h≈92，独立几何门槛防挤占常规 7 图标匹配 margin）
+_LOUIS_SKULL_BITMAP: np.ndarray = _unpack_bitmap(
+    "00000000000000000800002038000030301ff018307ffc1c31fffe1c3fffff7c3ffffffc3ffffff83ffffff83ffffff03ffffff01ffffff00efffce0063ff8c00f1ff1c00f0fe1e01f1fe1e01ffffff01ffffff00fffffe007ffffc003ffff8003bffb000386c300038203000380038003800380000000000000000000000000"
+)
+_LOUIS_SKULL_MIN_IOU: float = 0.65
 
-# 品质 HSV 分割阈值（OpenCV H∈[0,179]）
+# 品质 HSV 分割阈值（OpenCV H∈[0,179]；橙色 S 下限覆盖实机半透明进行中图钉 S≈82, V≈150）
 _PIN_BLUE_HSV = ((103, 125, 115), (120, 255, 255))
 _PIN_PURPLE_HSV = ((123, 115, 110), (148, 255, 255))
-_PIN_ORANGE_HSV = ((10, 130, 120), (28, 255, 255))
+_PIN_ORANGE_HSV = ((10, 72, 115), (28, 255, 255))
 # 绿勾角标检测阈值（实测有角标 g>=230, w>=500；无角标 g=0, w<=21）
 _CLAIM_BADGE_GREEN_HSV = ((35, 90, 100), (85, 255, 255))
 _CLAIM_BADGE_WHITE_HSV = ((0, 0, 215), (180, 45, 255))
@@ -171,9 +178,9 @@ class RadarEventType(str, Enum):
             RadarEventType.PIRATE: ("攻击",),
             RadarEventType.COLLECT_RES: ("征收",),
             RadarEventType.CITY_SPY: ("探查",),
-            RadarEventType.OTHER: ("打捞", "占领", "解救", "攻击"),
+            RadarEventType.OTHER: ("打捞", "占领", "救助", "解救", "攻击"),
             RadarEventType.REFUGEE: ("解救",),
-            RadarEventType.UNKNOWN: ("打捞", "占领", "征收", "攻击", "探查", "解救"),
+            RadarEventType.UNKNOWN: ("打捞", "占领", "征收", "攻击", "探查", "解救", "救助"),
         }[self]
 
 
@@ -183,6 +190,7 @@ _ICON_TO_EVENT: dict[str, tuple[RadarEventType, str]] = {
     "horn": (RadarEventType.CITY_SPY, "探查敌城"),
     "flag": (RadarEventType.OTHER, "占领宝藏"),
     "box": (RadarEventType.OTHER, "打捞宝箱"),
+    "siren": (RadarEventType.OTHER, "救助海豚"),
     "heart": (RadarEventType.REFUGEE, "解救难民"),
 }
 
@@ -304,7 +312,7 @@ def classify_radar_title(raw_title: str) -> tuple[RadarEventType, str]:
         return RadarEventType.COLLECT_RES, "征收种子"
     if "收集资源" in norm or "征收" in norm:
         return RadarEventType.COLLECT_RES, "收集资源"
-    if "探查敌城" in norm or "探查" in norm:
+    if "探查敌城" in norm or "探查" in norm or "採查" in norm or "敌城" in norm:
         return RadarEventType.CITY_SPY, "探查敌城"
     if "打捞宝" in norm or "打捞" in norm:
         return RadarEventType.OTHER, "打捞宝箱"
@@ -312,6 +320,8 @@ def classify_radar_title(raw_title: str) -> tuple[RadarEventType, str]:
         return RadarEventType.OTHER, "占领宝藏"
     if "救海兽" in norm or "海兽" in norm:
         return RadarEventType.OTHER, "救海兽"
+    if "救助海豚" in norm or "海豚" in norm or "救助" in norm:
+        return RadarEventType.OTHER, "救助海豚"
     if "难民" in norm or "雄民" in norm or "解救" in norm or "救援" in norm:
         return RadarEventType.REFUGEE, "解救难民"
     return RadarEventType.UNKNOWN, norm
@@ -418,6 +428,13 @@ def detect_radar_pins(frame_bgr: np.ndarray) -> tuple[RadarPin, ...]:
     m_purple = cv2.inRange(hsv, np.array(_PIN_PURPLE_HSV[0]), np.array(_PIN_PURPLE_HSV[1]))
     m_orange = cv2.inRange(hsv, np.array(_PIN_ORANGE_HSV[0]), np.array(_PIN_ORANGE_HSV[1]))
     color_mask = cv2.bitwise_or(cv2.bitwise_or(m_blue, m_purple), m_orange)
+    # 屏蔽右上角装饰罗盘区域，防止被误检为橙色进行中图钉
+    ex1 = max(0, RADAR_COMPASS_EXCLUSION_ROI[0] - rx1)
+    ey1 = max(0, RADAR_COMPASS_EXCLUSION_ROI[1] - ry1)
+    ex2 = min(zone.shape[1], RADAR_COMPASS_EXCLUSION_ROI[2] - rx1)
+    ey2 = min(zone.shape[0], RADAR_COMPASS_EXCLUSION_ROI[3] - ry1)
+    if ex2 > ex1 and ey2 > ey1:
+        color_mask[ey1:ey2, ex1:ex2] = 0
     closed = cv2.morphologyEx(color_mask, cv2.MORPH_CLOSE, np.ones((21, 21), np.uint8))
     closed = cv2.morphologyEx(closed, cv2.MORPH_OPEN, np.ones((9, 9), np.uint8))
 
@@ -435,7 +452,8 @@ def detect_radar_pins(frame_bgr: np.ndarray) -> tuple[RadarPin, ...]:
             continue
         med_h = float(np.median(sub_hsv[:, 0]))
         quality = _classify_pin_quality(med_h)
-        is_selected = w >= 106 or h >= 106
+        # 选中态原地大圆钮「前往」实测为 118×118 正圆（w>=106 且 h>=106），避免把 109×92 双角路易斯橙钉误判为 selected
+        is_selected = w >= 106 and h >= 106
         claimable = (not is_selected) and _has_claim_badge(frame_bgr, cx, cy)
         icon_mask, p90_v = _extract_icon_and_brightness(frame_bgr, cx, cy, mask_badge=claimable)
 
@@ -450,8 +468,19 @@ def detect_radar_pins(frame_bgr: np.ndarray) -> tuple[RadarPin, ...]:
                 state = RadarPinState.IN_PROGRESS
             else:
                 state = RadarPinState.IDLE
-            icon_key, icon_score = _match_icon_bitmap(icon_mask)
-            ev_type, title = _ICON_TO_EVENT.get(icon_key, (RadarEventType.UNKNOWN, "未知情报"))
+            if quality is RadarQuality.ORANGE and w >= 98 and h < 106 and icon_mask is not None:
+                inter = int(np.count_nonzero(icon_mask & _LOUIS_SKULL_BITMAP))
+                union = int(np.count_nonzero(icon_mask | _LOUIS_SKULL_BITMAP))
+                skull_iou = float(inter) / float(union) if union > 0 else 0.0
+                if skull_iou >= _LOUIS_SKULL_MIN_IOU:
+                    icon_key, icon_score = "skull", round(skull_iou, 4)
+                    ev_type, title = RadarEventType.FIXED, "路易斯的行踪"
+                else:
+                    icon_key, icon_score = _match_icon_bitmap(icon_mask)
+                    ev_type, title = _ICON_TO_EVENT.get(icon_key, (RadarEventType.UNKNOWN, "未知情报"))
+            else:
+                icon_key, icon_score = _match_icon_bitmap(icon_mask)
+                ev_type, title = _ICON_TO_EVENT.get(icon_key, (RadarEventType.UNKNOWN, "未知情报"))
 
         bbox = (rx1 + x, ry1 + y, rx1 + x + w, ry1 + y + h)
         pin_id = f"pin-{int(round(cx / 20.0) * 20)}-{int(round(cy / 20.0) * 20)}"
@@ -531,7 +560,12 @@ def scan_radar_map(
     )
 
 
-def parse_bottom_card(ctx: TaskExecutionContext, frame: CapturedFrame) -> BottomCardInfo:
+def parse_bottom_card(
+    ctx: TaskExecutionContext,
+    frame: CapturedFrame,
+    *,
+    near: tuple[float, float] | None = None,
+) -> BottomCardInfo:
     """解析海图展开底卡标题、进行中状态及原地圆形 `前往` 按钮中心。"""
     card_lines = _io.ocr_lines(ctx, frame, RADAR_BOTTOM_CARD_OCR_ROI, roi_name=RADAR_BOTTOM_CARD_ROI_NAME)
     in_progress = any("进行中" in ln.compact for ln in card_lines)
@@ -551,18 +585,25 @@ def parse_bottom_card(ctx: TaskExecutionContext, frame: CapturedFrame) -> Bottom
         if not raw_title and ln.center[1] < 1455 and any("\u4e00" <= ch <= "\u9fff" for ch in compact):
             raw_title, ev_type, canonical = compact, mapped_type, mapped_title
 
-    # 定位原地圆形 `前往` 按钮：优先从当前帧选中态大圆图钉（118×118）取中心，再兜底 OCR `前往`
+    # 定位原地圆形 `前往` 按钮：优先从当前帧选中态大圆图钉（118×118）取最近中心，再兜底 OCR `前往`
     go_pt: tuple[float, float] | None = None
-    for pin in detect_radar_pins(frame.frame_bgr):
-        if pin.selected:
-            go_pt = (pin.x, pin.y)
-            break
+    selected_pins = [pin for pin in detect_radar_pins(frame.frame_bgr) if pin.selected]
+    if selected_pins:
+        if near is not None:
+            nx, ny = float(near[0]), float(near[1])
+            chosen = min(selected_pins, key=lambda p: (p.x - nx) ** 2 + (p.y - ny) ** 2)
+        else:
+            chosen = selected_pins[0]
+        go_pt = (chosen.x, chosen.y)
     if go_pt is None:
         scan_lines = _io.ocr_lines(ctx, frame, WORLD_POPUP_SCAN_ROI, roi_name="world_popup_scan")
-        for ln in scan_lines:
-            if ln.compact == "前往" and 300.0 <= ln.center[1] <= 1320.0:
-                go_pt = ln.center
-                break
+        go_candidates = [ln.center for ln in scan_lines if ln.compact == "前往" and 300.0 <= ln.center[1] <= 1320.0]
+        if go_candidates:
+            if near is not None:
+                nx, ny = float(near[0]), float(near[1])
+                go_pt = min(go_candidates, key=lambda pt: (pt[0] - nx) ** 2 + (pt[1] - ny) ** 2)
+            else:
+                go_pt = go_candidates[0]
 
     return BottomCardInfo(
         frame_id=frame.frame_id,
@@ -575,10 +616,14 @@ def parse_bottom_card(ctx: TaskExecutionContext, frame: CapturedFrame) -> Bottom
 
 
 def is_reward_overlay(ctx: TaskExecutionContext, frame: CapturedFrame) -> bool:
-    """识别领奖 `恭喜获得` 结算遮罩（兼容 Apple Vision `恭喜获锝` 与底部 `点击空白区域关闭`）。"""
+    """识别领奖 `恭喜获得` 结算遮罩（兼容 Apple Vision `恭喜获锝`/`茄喜获得`/`茄喜获误` 与底部 `点击空白区域关闭`）。"""
     scan_lines = _io.ocr_lines(ctx, frame, WORLD_POPUP_SCAN_ROI, roi_name="world_popup_scan")
-    if any(("恭喜获" in ln.compact or "恭喜获得" in ln.compact) for ln in scan_lines):
-        return True
+    for ln in scan_lines:
+        compact = ln.compact
+        if "恭喜获" in compact or "恭喜获得" in compact or "喜获得" in compact:
+            return True
+        if "喜获" in compact and ln.center[1] < 460.0:
+            return True
     footer_lines = _io.ocr_lines(ctx, frame, (180, 1440, 720, 1650), roi_name="modal_footer")
     return any("点击空白区域关闭" in ln.compact or "空白区域关闭" in ln.compact for ln in footer_lines)
 

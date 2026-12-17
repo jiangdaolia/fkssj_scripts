@@ -44,7 +44,14 @@ def parse_fleet_power(text: str) -> int | None:
     match = _POWER_UNIT_RE.search(norm)
     if match is not None:
         int_part, frac_part, unit = match.group(1), match.group(2), match.group(3)
-        if unit == "万" and len(int_part) in (4, 5) and int_part.startswith("12"):
+        if unit == "万" and frac_part is None and len(int_part) in (6, 7) and int_part.startswith("12"):
+            # 前置拳头图标误识为 `12` 且丢失两位小数点（如 `1232745万` -> `327.45万`、`125289万` -> `52.89万`）
+            stripped = int_part[2:]
+            int_part, frac_part = stripped[:-2], stripped[-2:]
+        elif unit == "万" and frac_part is None and len(int_part) == 5:
+            # 局部裁切仅丢失小数点（游戏以 `万` 计单舰队恒保留两位小数，如 `32745万` -> `327.45万`）
+            int_part, frac_part = int_part[:-2], int_part[-2:]
+        elif unit == "万" and len(int_part) in (4, 5) and int_part.startswith("12"):
             int_part = int_part[2:]
         elif len(int_part) > 3:
             int_part = int_part[-3:]

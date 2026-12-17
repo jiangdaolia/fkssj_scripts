@@ -260,7 +260,7 @@ CONTEXT_PROOF_MAX_OFFSET_PX: float = 16.0
 # 全屏海图有效图钉区（含右侧禁区图钉如 (792, 520) 与他屏局部禁区重叠位如 (668, 955)）
 RADAR_PIN_ZONE_Y_RANGE: tuple[float, float] = (300.0, 1320.0)
 # 世界大地图目标弹窗动态动作按钮白名单动作词
-WORLD_CTA_ACTION_WORDS: tuple[str, ...] = ("打捞", "占领", "征收", "攻击", "探查", "解救")
+WORLD_CTA_ACTION_WORDS: tuple[str, ...] = ("打捞", "占领", "征收", "攻击", "探查", "解救", "救助")
 
 
 class ContextProofRejectedError(PermissionError):

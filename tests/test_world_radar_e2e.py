@@ -127,6 +127,10 @@ class _RadarWorldSimulator:
         refresh_text: str = "下次刷新时间 00:40:00",
         progress: int = 28,
         progress_max: int = 50,
+        reward_header_text: str = "恭喜获锝",
+        reward_show_footer: bool = True,
+        reward_dismiss_taps: int = 1,
+        reward_draw_cards: bool = False,
     ) -> None:
         self.pins: list[SimPin] = list(pins)
         self.fleets: list[SimFleet] = list(fleets)
@@ -136,6 +140,11 @@ class _RadarWorldSimulator:
         self._clock: Any = None
         self.progress = int(progress)
         self.progress_max = int(progress_max)
+        self.reward_header_text = reward_header_text
+        self.reward_show_footer = reward_show_footer
+        self.reward_dismiss_taps = max(1, int(reward_dismiss_taps))
+        self.reward_draw_cards = bool(reward_draw_cards)
+        self._reward_taps_left = 0
 
         self.screen = "hud"
         self.selected_pin: SimPin | None = None
@@ -148,6 +157,15 @@ class _RadarWorldSimulator:
         self._clean_hud = make_clean_hud_frame(STORE)
         self._world_idle = make_world_map_idle_frame(STORE)
         self._reward_overlay = np.full((REF_WIN_H, REF_WIN_W, 3), (65, 52, 48), dtype=np.uint8)
+        if reward_draw_cards:
+            # 模拟实机「恭喜获得」4 张蓝/紫奖励物品卡片（易被 detect_radar_pins 误检为 selected 图钉）
+            for card_x, col in (
+                (80, hsv_to_bgr(111, 180, 190)),
+                (265, hsv_to_bgr(135, 160, 210)),
+                (476, hsv_to_bgr(135, 160, 210)),
+                (687, hsv_to_bgr(135, 160, 210)),
+            ):
+                cv2.rectangle(self._reward_overlay, (card_x, 500), (card_x + 150, 652), col, thickness=-1)
 
     def _draw_pin(self, frame: np.ndarray, pin: SimPin, *, selected: bool = False) -> None:
         if selected:
@@ -270,9 +288,18 @@ class _RadarWorldSimulator:
             return []
         if self.screen == "reward":
             if roi_name == "world_popup_scan":
-                return [OcrLine("恭喜获锝", 0.99, (180, 80, 520, 170))]
+                out: list[OcrLine] = []
+                if self.reward_header_text:
+                    out.append(OcrLine(self.reward_header_text, 0.3, (184, 79, 538, 181)))
+                if self.reward_draw_cards and self.reward_header_text:
+                    # 模拟实机「恭喜获得」奖励列表中含「钻石 45」卡片（坐标在中上部，距底部关闭点 700px+）
+                    out.append(OcrLine("钻石", 1.0, (226, 496, 278, 522)))
+                    out.append(OcrLine("45", 1.0, (286, 434, 328, 468)))
+                return out
             if roi_name == "modal_footer":
-                return [OcrLine("点击空白区域关闭", 0.99, (150, 80, 370, 110))]
+                if self.reward_show_footer or self._reward_taps_left <= 1:
+                    return [OcrLine("点击空白区域关闭", 0.99, (150, 80, 370, 110))]
+                return []
             return []
         if self.screen == "world":
             return self._world_bar_ocr(roi_name)
@@ -355,7 +382,9 @@ class _RadarWorldSimulator:
             return
         if self.screen == "reward":
             if abs(x - RADAR_REWARD_DISMISS_PT[0]) <= 150 and abs(y - RADAR_REWARD_DISMISS_PT[1]) <= 150:
-                self.screen = "radar"
+                self._reward_taps_left = max(0, self._reward_taps_left - 1)
+                if self._reward_taps_left == 0:
+                    self.screen = "radar"
             return
         if self.screen == "radar":
             if self.selected_pin is not None:
@@ -381,6 +410,7 @@ class _RadarWorldSimulator:
                             for npin in p.refill_on_claim:
                                 self.pins.append(npin)
                             self.screen = "reward"
+                            self._reward_taps_left = self.reward_dismiss_taps
                         return
                     if p.icon_key == "unknown":
                         self.unknown_clicks.append(p.bottom_title)
@@ -389,6 +419,7 @@ class _RadarWorldSimulator:
                         self.progress += 1
                         self.claim_order.append(p.bottom_title)
                         self.screen = "reward"
+                        self._reward_taps_left = self.reward_dismiss_taps
                         return
                     if p.fail_open_card:
                         return
@@ -1115,4 +1146,78 @@ async def test_41_fixture_frames_full_e2e_claim_and_repel_pirates_dispatch_loop(
     assert "world_fleet_dispatch" in kinds
     assert seq_state["cur"] == "01_base_clean_hud"
     assert audit_path.is_file() and len(audit_path.read_text(encoding="utf-8").splitlines()) >= 4
+    bundle.raw_input.assert_no_forbidden_clicks(STORE.calibration)
+
+
+@pytest.mark.asyncio
+async def test_claim_multi_tap_garbled_reward_overlay_with_cards_claims_all_and_continues_dispatch(
+    tmp_path: Path,
+) -> None:
+    """实机事故回归：点第 1 个绿勾弹出 `茄喜获得`（无底部关闭文字 + 4 张奖励卡 + 需点 3 下关闭），
+    须完整关闭遮罩、继续领取第 2 个绿勾并派兵，绝不将奖励卡误扫为海图提前 completed 退出。"""
+    sim = _RadarWorldSimulator(
+        pins=[
+            SimPin(300, 650, RadarQuality.ORANGE, "tools", RadarPinState.CLAIMABLE, "征收科技点", "征收"),
+            SimPin(674, 938, RadarQuality.BLUE, "swords", RadarPinState.CLAIMABLE, "击退海盗", "攻击", "29.90万"),
+            SimPin(548, 937, RadarQuality.ORANGE, "tools", RadarPinState.IDLE, "征收种子", "征收"),
+        ],
+        fleets=[SimFleet("舰队一", "327.45万", "空闲中", checked=True)],
+        progress=37,
+        reward_header_text="茄喜获得",
+        reward_show_footer=False,
+        reward_dismiss_taps=3,
+        reward_draw_cards=True,
+    )
+    _, runner, ctx, bundle, _ = _mount_sim(tmp_path, sim)
+    rep = await runner.run_task(WORLD_RADAR_TASK_ID, ctx)
+    assert rep.ok is True
+    assert sim.claim_order == ["征收科技点", "击退海盗"]
+    assert sim.progress == 39
+    assert sim.dispatch_order == ["征收种子(orange,k=1)"]
+    assert sim.screen == "hud"
+    bundle.raw_input.assert_no_forbidden_clicks(STORE.calibration)
+
+
+@pytest.mark.asyncio
+async def test_claim_unrecognized_non_radar_overlay_never_pollutes_scan_or_exits_early(
+    tmp_path: Path,
+) -> None:
+    """实机事故兜底：即使领奖遮罩标题 OCR 完全丢失（非海图态），也须安全点空白收罩回海图，绝不误扫遮罩提前完结。"""
+    sim = _RadarWorldSimulator(
+        pins=[
+            SimPin(300, 650, RadarQuality.ORANGE, "tools", RadarPinState.CLAIMABLE, "征收科技点", "征收"),
+            SimPin(674, 938, RadarQuality.BLUE, "swords", RadarPinState.CLAIMABLE, "击退海盗", "攻击", "29.90万"),
+        ],
+        fleets=[SimFleet("舰队一", "327.45万", "空闲中", checked=True)],
+        progress=37,
+        reward_header_text="",
+        reward_show_footer=False,
+        reward_dismiss_taps=2,
+        reward_draw_cards=True,
+    )
+    _, runner, ctx, bundle, _ = _mount_sim(tmp_path, sim)
+    rep = await runner.run_task(WORLD_RADAR_TASK_ID, ctx)
+    assert rep.ok is True
+    assert sim.claim_order == ["征收科技点", "击退海盗"]
+    assert sim.progress == 39
+    assert sim.screen == "hud"
+    bundle.raw_input.assert_no_forbidden_clicks(STORE.calibration)
+
+
+@pytest.mark.asyncio
+async def test_siren_dolphin_rescue_dispatches_via_other_switch_and_rescue_cta(tmp_path: Path) -> None:
+    """实机回归：警报灯「救助海豚」属于 `world.radar.other`（救海兽），点击大地图 `救助` 按钮派最弱空闲队。"""
+    sim = _RadarWorldSimulator(
+        pins=[SimPin(547, 508, RadarQuality.BLUE, "siren", RadarPinState.IDLE, "救助海豚", "救助")],
+        fleets=[
+            SimFleet("舰队一", "327.45万", "空闲中", checked=True),
+            SimFleet("舰队二", "152.89万", "空闲中", checked=False),
+        ],
+        progress=45,
+    )
+    _, runner, ctx, bundle, _ = _mount_sim(tmp_path, sim)
+    rep = await runner.run_task(WORLD_RADAR_TASK_ID, ctx)
+    assert rep.ok is True
+    assert sim.dispatch_order == ["救助海豚(blue,k=1)"]
+    assert sim.screen == "hud"
     bundle.raw_input.assert_no_forbidden_clicks(STORE.calibration)
