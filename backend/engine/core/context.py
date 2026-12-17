@@ -33,7 +33,7 @@ class ExecutionTuningConfig:
     ship_depart_settle_s: float = 2.0
     floater_scan_frames: int = 12
     verify_hud_on_gather_return: bool = True
-    gather_poll_interval_s: float = 60.0
+    gather_poll_interval_s: float = 10.0
     gather_max_dwell_s: float = 300.0
     factory_loop_direction: str = "prev"
 
@@ -167,7 +167,7 @@ class CycleContext:
     ship_depart_settle_s: float = 2.0
     floater_scan_frames: int = 12
     verify_hud_on_gather_return: bool = True
-    gather_poll_interval_s: float = 60.0
+    gather_poll_interval_s: float = 10.0
     gather_max_dwell_s: float = 300.0
     factory_loop_direction: str = "prev"
 

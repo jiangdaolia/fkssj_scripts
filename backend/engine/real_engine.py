@@ -111,7 +111,7 @@ class RealSchedulerConfig:
     floater_scan_frames: int = 12
     post_click_settle_s: float = 0.20
     verify_hud_on_gather_return: bool = True
-    gather_poll_interval_s: float = 60.0
+    gather_poll_interval_s: float = 10.0
     gather_max_dwell_s: float = 300.0
     max_restarts_per_cycle: int = 8
     safety_config: SafetyRuntimeConfig | None = None

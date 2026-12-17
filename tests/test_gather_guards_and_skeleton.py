@@ -165,9 +165,11 @@ def test_hud_gate_p1b_dismisses_settlement_overlay_when_art_font_misread(
 async def test_scheduler_config_gather_poll_and_dwell_defaults_and_passthrough(
     tmp_path,
 ) -> None:
-    """RealSchedulerConfig 默认 60s 轮询 / 300s 驻留，并经 RealExecutionEngine -> TaskScheduler 透传至 CycleContext。"""
+    """RealSchedulerConfig / ExecutionTuningConfig / CycleContext 默认 10s 轮询 / 300s 驻留，并经 RealExecutionEngine -> TaskScheduler 透传至上下文。"""
     from backend.engine.core import (
         BaseGameplayModule,
+        CycleContext,
+        ExecutionTuningConfig,
         FinishScope,
         ModuleDescriptor,
         ModuleRegistry,
@@ -182,8 +184,12 @@ async def test_scheduler_config_gather_poll_and_dwell_defaults_and_passthrough(
     from backend.store.database import StateStore
 
     default_cfg = RealSchedulerConfig()
-    assert default_cfg.gather_poll_interval_s == pytest.approx(60.0)
+    assert default_cfg.gather_poll_interval_s == pytest.approx(10.0)
     assert default_cfg.gather_max_dwell_s == pytest.approx(300.0)
+
+    default_tuning = ExecutionTuningConfig()
+    assert default_tuning.gather_poll_interval_s == pytest.approx(10.0)
+    assert default_tuning.gather_max_dwell_s == pytest.approx(300.0)
 
     observed: list[tuple[float, float]] = []
 
@@ -215,6 +221,18 @@ async def test_scheduler_config_gather_poll_and_dwell_defaults_and_passthrough(
         )
 
     store_db = StateStore(tmp_path / "sched_cfg.db")
+    from backend.engine.scheduling_projector import project_scheduling_config
+
+    default_ctx = CycleContext(
+        account_id=1,
+        epoch="e1",
+        day_key="2026-12-17",
+        desired_config={},
+        projection=project_scheduling_config({}),
+        sink=EngineSink(store_db),
+    )
+    assert default_ctx.gather_poll_interval_s == pytest.approx(10.0)
+    assert default_ctx.gather_max_dwell_s == pytest.approx(300.0)
     acc = store_db.create_account(
         nickname="调度配置测试号",
         channel="wechat",
