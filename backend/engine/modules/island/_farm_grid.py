@@ -11,8 +11,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 
@@ -25,6 +26,8 @@ from backend.engine.modules.island._farm_vision import (
     FARM_PLOTS_PER_COLUMN,
     has_locked_plot_cost_capsules,
 )
+from backend.engine.modules.island._supply_helpers import raise_if_interrupted
+from backend.vision.ports import CapturedFrame
 
 PlotStatus = Literal[
     "unknown",
@@ -139,6 +142,181 @@ def is_neighbor_target_locked_on_hud(
     return has_locked_plot_cost_capsules(hud_frame_bgr, cap_roi)
 
 
+@dataclass(frozen=True)
+class PreopenedEmptyPlot:
+    """补探阶段已打开且保持在屏的空地上下文（供 `replant` 原地开种，避免重复点开）。"""
+
+    col: int
+    row_in_col: int
+    frame: CapturedFrame
+    parsed: dict[str, Any]
+
+
+async def walk_lattice_empty_plots(
+    ctx: TaskExecutionContext,
+    *,
+    lattice_map: FarmLatticeState,
+    label_prefix: str,
+    enter_col_head: Callable[..., tuple[str, CapturedFrame | None, dict[str, Any] | None]],
+    step_sw: Callable[..., tuple[str, CapturedFrame | None, dict[str, Any] | None]],
+    close_panel: Callable[..., bool],
+    clear_last_frame: Callable[[], None],
+    on_empty_plot: Callable[
+        [int, int, CapturedFrame, dict[str, Any]],
+        Awaitable[tuple[CapturedFrame | None, bool]],
+    ],
+    should_stop: Callable[[], bool] | None = None,
+    preopened: PreopenedEmptyPlot | None = None,
+    mark_locked_on_end: bool = True,
+) -> PreopenedEmptyPlot | None:
+    """共享零拖动晶格空地遍历与规范退场核心（供补探首块空地与 `replant` 逐块混种共用，CODING_STANDARDS #3）。
+
+    返回未被消费的 `preopened`（调用方若非 None 须负责关闭），正常遍历或已被接管后返回 `None`。
+    """
+    has_known_empty_map = bool(lattice_map.empty_plots())
+    target_cols = (
+        lattice_map.columns_with_empty_plots()
+        if has_known_empty_map
+        else list(range(FARM_MAX_COLUMNS))
+    )
+    pending_preopened = preopened
+    if pending_preopened is not None:
+        pre_col = int(pending_preopened.col)
+        if pre_col in target_cols:
+            target_cols = [pre_col] + [c for c in target_cols if c != pre_col]
+        else:
+            target_cols = [pre_col] + list(target_cols)
+
+    stopped_by_callback = False
+    for col in target_cols:
+        raise_if_interrupted(ctx)  # type: ignore[arg-type]
+        if should_stop is not None and should_stop():
+            break
+
+        known_rows_in_col = (
+            set(lattice_map.empty_rows_in_column(col))
+            if has_known_empty_map
+            else None
+        )
+        max_row_in_col = (
+            max(known_rows_in_col)
+            if known_rows_in_col
+            else (FARM_PLOTS_PER_COLUMN - 1)
+        )
+
+        if pending_preopened is not None and col == int(pending_preopened.col):
+            start_row = int(pending_preopened.row_in_col)
+            state = "empty"
+            frame: CapturedFrame | None = pending_preopened.frame
+            parsed: dict[str, Any] | None = pending_preopened.parsed
+            pending_preopened = None
+            if known_rows_in_col is not None:
+                known_rows_in_col = set(known_rows_in_col) | {start_row}
+                max_row_in_col = max(max_row_in_col, start_row)
+        else:
+            start_row = 0
+            state, frame, parsed = enter_col_head(
+                ctx, col=col, label_prefix=label_prefix
+            )
+            if state not in ("mature", "empty", "growing") or frame is None:
+                if mark_locked_on_end:
+                    lattice_map.mark_locked(col, 0)
+                if not has_known_empty_map:
+                    break
+                continue
+
+        open_frame: CapturedFrame | None = frame
+        reached_col_end = False
+
+        for row_in_col in range(start_row, max_row_in_col + 1):
+            raise_if_interrupted(ctx)  # type: ignore[arg-type]
+            if should_stop is not None and should_stop():
+                break
+
+            plot_num = col * FARM_PLOTS_PER_COLUMN + row_in_col + 1
+            if row_in_col > start_row:
+                state, frame, parsed = step_sw(
+                    ctx,
+                    current_frame=open_frame,
+                    label=f"{label_prefix}:plot_{plot_num}",
+                )
+                open_frame = frame
+                if state not in ("mature", "empty", "growing") or frame is None:
+                    if mark_locked_on_end:
+                        lattice_map.mark_locked(col, row_in_col)
+                    open_frame = None
+                    reached_col_end = True
+                    break
+
+            if known_rows_in_col is not None and row_in_col not in known_rows_in_col:
+                continue
+            if state != "empty" or frame is None or parsed is None:
+                continue
+
+            open_frame, stop_now = await on_empty_plot(col, row_in_col, frame, parsed)
+            if stop_now:
+                stopped_by_callback = True
+                break
+
+        if open_frame is not None:
+            close_panel(ctx, open_frame, label=f"{label_prefix}:col{col}_close")
+            clear_last_frame()
+        if stopped_by_callback or (reached_col_end and not has_known_empty_map):
+            break
+
+    return pending_preopened
+
+
+async def probe_first_empty_plot_seed_tray(
+    ctx: TaskExecutionContext,
+    *,
+    prior_lattice: FarmLatticeState | None,
+    enter_col_head: Callable[..., tuple[str, CapturedFrame | None, dict[str, Any] | None]],
+    step_sw: Callable[..., tuple[str, CapturedFrame | None, dict[str, Any] | None]],
+    close_panel: Callable[..., bool],
+    clear_last_frame: Callable[[], None],
+    invalidate_camera: Callable[[], None],
+) -> PreopenedEmptyPlot | None:
+    """复走共享晶格步进打开首块空地并保持该面板在屏，供 `replant` 实读 3×6 托盘并原地开种。"""
+    lattice_map = (
+        prior_lattice
+        if isinstance(prior_lattice, FarmLatticeState)
+        else FarmLatticeState(
+            plots_per_column=FARM_PLOTS_PER_COLUMN,
+            max_columns=FARM_MAX_COLUMNS,
+        )
+    )
+    found: PreopenedEmptyPlot | None = None
+
+    async def _capture_first_empty(
+        col: int,
+        row_in_col: int,
+        frame: CapturedFrame,
+        parsed: dict[str, Any],
+    ) -> tuple[CapturedFrame | None, bool]:
+        nonlocal found
+        found = PreopenedEmptyPlot(
+            col=col, row_in_col=row_in_col, frame=frame, parsed=parsed
+        )
+        # 返回 None 保留该空地面板打开供调用方原地开种（或复算仍无计划时由调用方统一关闭）
+        return None, True
+
+    await walk_lattice_empty_plots(
+        ctx,
+        lattice_map=lattice_map,
+        label_prefix="task:farm_replant_probe",
+        enter_col_head=enter_col_head,
+        step_sw=step_sw,
+        close_panel=close_panel,
+        clear_last_frame=clear_last_frame,
+        on_empty_plot=_capture_first_empty,
+        mark_locked_on_end=False,
+    )
+    if found is None:
+        invalidate_camera()
+    return found
+
+
 __all__ = [
     "FARM_MAX_COLUMNS",
     "FARM_NEIGHBOR_NW_PT",
@@ -148,6 +326,9 @@ __all__ = [
     "FarmLatticePlot",
     "FarmLatticeState",
     "PlotStatus",
+    "PreopenedEmptyPlot",
     "is_live_lattice_walk_supported",
     "is_neighbor_target_locked_on_hud",
+    "probe_first_empty_plot_seed_tray",
+    "walk_lattice_empty_plots",
 ]

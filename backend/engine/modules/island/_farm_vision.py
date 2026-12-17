@@ -601,6 +601,7 @@ class FarmSeedTrayLayout:
     swipe_start_pt: tuple[float, float]
     swipe_end_pt: tuple[float, float]
     slot_point_overrides: tuple[tuple[int, tuple[float, float]], ...] = ()
+    row_bag_centers_y: tuple[float, ...] = ()
 
     def __post_init__(self) -> None:
         if self.page_size <= 0:
@@ -617,6 +618,11 @@ class FarmSeedTrayLayout:
     @property
     def rows(self) -> int:
         return len(self.slot_ys)
+
+    @property
+    def effective_row_centers_y(self) -> tuple[float, ...]:
+        """各行种子袋视觉中心 y（未单独配置时回退至安全起拖 y）。"""
+        return self.row_bag_centers_y if self.row_bag_centers_y else self.slot_ys
 
     def slot_point(self, slot_in_page: int) -> tuple[float, float]:
         """返回页内第 `slot_in_page` (0-based) 槽位的安全起拖坐标。"""
@@ -655,7 +661,19 @@ FARM_SEED_TRAY_LAYOUT = FarmSeedTrayLayout(
         (14, (368.5, 1630.0)),
         (17, (752.0, 1625.0)),
     ),
+    row_bag_centers_y=(1331.0, 1459.0, 1587.0),
 )
+
+
+def _normalize_seed_order(unlocked_seeds: Sequence[str] = ()) -> list[str]:
+    """统一归一底部 3×6 种子托盘的有序**作物种子**名录（默认按 `CANONICAL_CROP_ORDER`）。"""
+    if unlocked_seeds:
+        return [
+            s if str(s).endswith("种子") else f"{s}种子"
+            for s in unlocked_seeds
+            if str(s).strip()
+        ]
+    return [f"{c}种子" for c in CANONICAL_CROP_ORDER]
 
 
 def seed_tray_page_count(
@@ -683,14 +701,8 @@ def seed_tray_slot_position(
     seed_name = str(crop_name).strip()
     if not seed_name.endswith("种子"):
         seed_name = f"{seed_name}种子"
-    canonical_order = [f"{c}种子" for c in CANONICAL_CROP_ORDER]
-    if unlocked_seeds:
-        order = [
-            s if str(s).endswith("种子") else f"{s}种子"
-            for s in unlocked_seeds
-        ]
-    else:
-        order = canonical_order
+    canonical_order = _normalize_seed_order()
+    order = _normalize_seed_order(unlocked_seeds) if unlocked_seeds else canonical_order
     if seed_name in order:
         idx = order.index(seed_name)
     else:
@@ -712,6 +724,80 @@ def seed_tray_swipe_plan(
         p0 = layout.slot_point(0)
         return 1, p0, p0
     return pages, layout.swipe_start_pt, layout.swipe_end_pt
+
+
+_SEED_TRAY_BADGE_COUNT_RE = re.compile(
+    r"^[xX×]?\s*(\d[\d,]*)(?:\s*/\s*\d[\d,]*)?$"
+)
+
+
+def parse_seed_tray_slot_counts(
+    tray_lines: Sequence[OcrLine],
+    *,
+    unlocked_seeds: Sequence[str] = (),
+    layout: FarmSeedTrayLayout = FARM_SEED_TRAY_LAYOUT,
+    page: int = 0,
+) -> dict[str, int]:
+    """按 3×6 固定托盘槽位解析空地种植面板底部的纯数字**作物种子**余量角标。
+
+    规则（ADR-0017 实测真值源契约）：
+    - `tray_lines` 的 `bbox` 相对 `layout.tray_roi`；跳过无有效 `bbox`（全 0）或非数字文本；
+    - 仅输出实际识别到数字的槽位（含 `0`），漏读或遮挡槽位绝不伪造为 `0`，由上层保留账本原值；
+    - 同槽多条候选时优先高置信度匹配。
+    """
+    if not tray_lines:
+        return {}
+
+    order = _normalize_seed_order(unlocked_seeds)
+    if not order:
+        return {}
+
+    rx1, ry1, _rx2, _ry2 = (int(v) for v in layout.tray_roi)
+    col_xs = tuple(float(x) for x in layout.slot_xs)
+    row_ys = tuple(float(y) for y in layout.effective_row_centers_y)
+
+    col_half_pitch = (
+        abs(col_xs[1] - col_xs[0]) / 2.0 + 4.0 if len(col_xs) >= 2 else 72.0
+    )
+    row_half_pitch = (
+        abs(row_ys[1] - row_ys[0]) / 2.0 if len(row_ys) >= 2 else 64.0
+    )
+
+    best_by_slot: dict[int, tuple[float, int]] = {}
+    for line in tray_lines:
+        txt = str(line.text or "").strip()
+        if not txt:
+            continue
+        m = _SEED_TRAY_BADGE_COUNT_RE.match(txt)
+        if not m:
+            continue
+        bx1, by1, bx2, by2 = (int(v) for v in line.bbox)
+        if (bx1, by1, bx2, by2) == (0, 0, 0, 0) or bx2 <= bx1 or by2 <= by1:
+            continue
+        qty = max(0, int(m.group(1).replace(",", "")))
+        abs_cx = rx1 + (bx1 + bx2) / 2.0
+        abs_cy = ry1 + (by1 + by2) / 2.0
+
+        best_col = min(range(len(col_xs)), key=lambda c: abs(abs_cx - col_xs[c]))
+        if abs(abs_cx - col_xs[best_col]) > col_half_pitch:
+            continue
+        best_row = min(range(len(row_ys)), key=lambda r: abs(abs_cy - row_ys[r]))
+        if abs(abs_cy - row_ys[best_row]) > row_half_pitch:
+            continue
+
+        slot_in_page = best_row * layout.cols + best_col
+        global_idx = max(0, int(page)) * layout.page_size + slot_in_page
+        if global_idx >= len(order):
+            continue
+        conf = float(getattr(line, "confidence", 0.0) or 0.0)
+        prev = best_by_slot.get(global_idx)
+        if prev is None or conf >= prev[0]:
+            best_by_slot[global_idx] = (conf, qty)
+
+    return {
+        order[idx]: qty
+        for idx, (_conf, qty) in sorted(best_by_slot.items())
+    }
 
 
 __all__ = [
@@ -761,6 +847,7 @@ __all__ = [
     "is_locked_farm_plot_body",
     "is_locked_farm_plot_text",
     "judge_crop_full",
+    "parse_seed_tray_slot_counts",
     "parse_topleft_crop_bar_with_full_flags",
     "seed_tray_page_count",
     "seed_tray_slot_position",

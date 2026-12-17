@@ -64,6 +64,7 @@ class FarmHarvestSnapshot:
     degraded: bool = False
     crop_full_flags: dict[str, bool] = field(default_factory=dict)
     locked_plots_skipped: int = 0
+    seed_tray_observed: bool = False
 
 
 @dataclass(frozen=True)
