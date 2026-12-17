@@ -1,0 +1,323 @@
+{
+  "total_recorded_runs": 12,
+  "runs": [
+    {
+      "run_name": "run10_adshop_hero_exp",
+      "mode": "normal",
+      "final_state": "completed",
+      "ad_started_at_s": 5.28,
+      "reward_ready_at_s": 33.42,
+      "close_clicks": 1,
+      "settlement_clicks": 0,
+      "size_changes": 0,
+      "max_extra_wechat_windows": 1,
+      "non_wechat_frontmost_ticks": 0,
+      "ready_close_pts": [
+        [
+          824.5,
+          149.0
+        ]
+      ],
+      "close_x_range": [
+        821.5,
+        824.5
+      ],
+      "close_y_range": [
+        149.0,
+        152.0
+      ],
+      "tick_count": 20
+    },
+    {
+      "run_name": "run11_adshop_beast_exp",
+      "mode": "normal",
+      "final_state": "completed",
+      "ad_started_at_s": 1.86,
+      "reward_ready_at_s": 25.62,
+      "close_clicks": 1,
+      "settlement_clicks": 0,
+      "size_changes": 0,
+      "max_extra_wechat_windows": 1,
+      "non_wechat_frontmost_ticks": 0,
+      "ready_close_pts": [
+        [
+          824.5,
+          149.0
+        ]
+      ],
+      "close_x_range": [
+        810.5,
+        826.5
+      ],
+      "close_y_range": [
+        148.0,
+        149.0
+      ],
+      "tick_count": 17
+    },
+    {
+      "run_name": "run12_adshop_speedup",
+      "mode": "normal",
+      "final_state": "completed",
+      "ad_started_at_s": 1.89,
+      "reward_ready_at_s": 33.41,
+      "close_clicks": 1,
+      "settlement_clicks": 0,
+      "size_changes": 0,
+      "max_extra_wechat_windows": 1,
+      "non_wechat_frontmost_ticks": 0,
+      "ready_close_pts": [
+        [
+          825.5,
+          149.0
+        ]
+      ],
+      "close_x_range": [
+        808.5,
+        837.5
+      ],
+      "close_y_range": [
+        147.0,
+        152.5
+      ],
+      "tick_count": 22
+    },
+    {
+      "run_name": "run13_adshop_blueprint",
+      "mode": "normal",
+      "final_state": "completed",
+      "ad_started_at_s": 5.79,
+      "reward_ready_at_s": 35.17,
+      "close_clicks": 1,
+      "settlement_clicks": 0,
+      "size_changes": 0,
+      "max_extra_wechat_windows": 1,
+      "non_wechat_frontmost_ticks": 0,
+      "ready_close_pts": [
+        [
+          824.5,
+          149.0
+        ]
+      ],
+      "close_x_range": [
+        824.5,
+        824.5
+      ],
+      "close_y_range": [
+        148.0,
+        149.0
+      ],
+      "tick_count": 21
+    },
+    {
+      "run_name": "run1_collectible_normal",
+      "mode": "normal",
+      "final_state": "completed",
+      "ad_started_at_s": 4.61,
+      "reward_ready_at_s": 33.41,
+      "close_clicks": 1,
+      "settlement_clicks": 0,
+      "size_changes": 0,
+      "max_extra_wechat_windows": 1,
+      "non_wechat_frontmost_ticks": 0,
+      "ready_close_pts": [
+        [
+          825.0,
+          149.0
+        ]
+      ],
+      "close_x_range": [
+        821.0,
+        825.0
+      ],
+      "close_y_range": [
+        149.0,
+        149.0
+      ],
+      "tick_count": 20
+    },
+    {
+      "run_name": "run3_collectible_dwell",
+      "mode": "post_reward_dwell",
+      "final_state": "completed",
+      "ad_started_at_s": 1.86,
+      "reward_ready_at_s": 26.2,
+      "close_clicks": 1,
+      "settlement_clicks": 0,
+      "size_changes": 0,
+      "max_extra_wechat_windows": 1,
+      "non_wechat_frontmost_ticks": 0,
+      "ready_close_pts": [
+        [
+          825.0,
+          149.0
+        ],
+        [
+          825.0,
+          149.0
+        ]
+      ],
+      "close_x_range": [
+        816.0,
+        825.0
+      ],
+      "close_y_range": [
+        149.0,
+        149.0
+      ],
+      "tick_count": 29
+    },
+    {
+      "run_name": "run4_trial_retention_abort",
+      "mode": "early_close_abort",
+      "final_state": "aborted_early",
+      "ad_started_at_s": 5.8,
+      "reward_ready_at_s": null,
+      "close_clicks": 0,
+      "settlement_clicks": 0,
+      "size_changes": 0,
+      "max_extra_wechat_windows": 1,
+      "non_wechat_frontmost_ticks": 0,
+      "ready_close_pts": [],
+      "close_x_range": [
+        813.0,
+        825.0
+      ],
+      "close_y_range": [
+        149.0,
+        149.0
+      ],
+      "tick_count": 9
+    },
+    {
+      "run_name": "run5_trial_normal_no_modal",
+      "mode": "normal",
+      "final_state": "failed_timeout",
+      "ad_started_at_s": 4.14,
+      "reward_ready_at_s": null,
+      "close_clicks": 0,
+      "settlement_clicks": 0,
+      "size_changes": 0,
+      "max_extra_wechat_windows": 1,
+      "non_wechat_frontmost_ticks": 0,
+      "ready_close_pts": [],
+      "close_x_range": [
+        822.0,
+        825.0
+      ],
+      "close_y_range": [
+        148.0,
+        149.0
+      ],
+      "tick_count": 40
+    },
+    {
+      "run_name": "run6_trial_beast_dualpass_ocr",
+      "mode": "normal",
+      "final_state": "completed",
+      "ad_started_at_s": 1.91,
+      "reward_ready_at_s": 33.33,
+      "close_clicks": 1,
+      "settlement_clicks": 0,
+      "size_changes": 0,
+      "max_extra_wechat_windows": 1,
+      "non_wechat_frontmost_ticks": 0,
+      "ready_close_pts": [
+        [
+          824.5,
+          148.0
+        ]
+      ],
+      "close_x_range": [
+        824.5,
+        824.5
+      ],
+      "close_y_range": [
+        148.0,
+        148.0
+      ],
+      "tick_count": 21
+    },
+    {
+      "run_name": "run7_hero_2of3",
+      "mode": "normal",
+      "final_state": "completed",
+      "ad_started_at_s": 2.47,
+      "reward_ready_at_s": 33.1,
+      "close_clicks": 1,
+      "settlement_clicks": 0,
+      "size_changes": 0,
+      "max_extra_wechat_windows": 1,
+      "non_wechat_frontmost_ticks": 0,
+      "ready_close_pts": [
+        [
+          824.5,
+          148.0
+        ]
+      ],
+      "close_x_range": [
+        824.5,
+        824.5
+      ],
+      "close_y_range": [
+        148.0,
+        148.0
+      ],
+      "tick_count": 20
+    },
+    {
+      "run_name": "run8_hero_3of3",
+      "mode": "normal",
+      "final_state": "completed",
+      "ad_started_at_s": 1.87,
+      "reward_ready_at_s": 29.22,
+      "close_clicks": 1,
+      "settlement_clicks": 0,
+      "size_changes": 0,
+      "max_extra_wechat_windows": 1,
+      "non_wechat_frontmost_ticks": 0,
+      "ready_close_pts": [
+        [
+          824.5,
+          148.0
+        ]
+      ],
+      "close_x_range": [
+        823.5,
+        839.0
+      ],
+      "close_y_range": [
+        148.0,
+        150.0
+      ],
+      "tick_count": 18
+    },
+    {
+      "run_name": "run9_adshop_skillbook",
+      "mode": "normal",
+      "final_state": "completed",
+      "ad_started_at_s": 5.35,
+      "reward_ready_at_s": 33.02,
+      "close_clicks": 1,
+      "settlement_clicks": 0,
+      "size_changes": 0,
+      "max_extra_wechat_windows": 1,
+      "non_wechat_frontmost_ticks": 0,
+      "ready_close_pts": [
+        [
+          824.5,
+          149.0
+        ]
+      ],
+      "close_x_range": [
+        821.5,
+        824.5
+      ],
+      "close_y_range": [
+        149.0,
+        152.0
+      ],
+      "tick_count": 20
+    }
+  ]
+}
