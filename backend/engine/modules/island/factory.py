@@ -2535,10 +2535,6 @@ class FactoryCollectTask(BaseAutonomousTask):
             no_change_attempts += pre_probe.no_change_count
             if pre_probe.preempted:
                 preempted_now = True
-                if c_inst_did:
-                    stock_accum.update(bldg_stock)
-                    persist_factory_progress_state(ctx, state)
-                break
 
             if green_cells and ordered_bldg_recipes:
                 bldg_unlocked: set[str] = set(pre_unlocked_from_green)
@@ -2547,8 +2543,8 @@ class FactoryCollectTask(BaseAutonomousTask):
                 )
                 tenth_unlocked = any(r * 5 + c == 9 for r, c, _ in green_cells)
 
-                if not first_pass:
-                    # ADR-0016 次轮 0 点格：零点击绿格模板 + 6 槽同面板自匹配（基于补秒产后最新帧）
+                if not first_pass or preempted_now:
+                    # ADR-0016 次轮或软抢占态 0 点格：绝不继续点击配方格或滚屏，仅做零点击槽位自匹配
                     slot_items = identify_queue_slots_self_referenced(
                         latest_panel_frame.frame_bgr, templates
                     )
@@ -2864,7 +2860,7 @@ class FactoryCollectTask(BaseAutonomousTask):
             free_slots_accum[official_name] = free_slots
 
             # 首遍建账：将补完秒产后的本厂库存/在产队列/解锁清单/当日耗时基线同步写入共享账本
-            if first_pass:
+            if first_pass and not preempted_now:
                 _record_first_pass_building_scan_fac(
                     ctx,
                     state,
