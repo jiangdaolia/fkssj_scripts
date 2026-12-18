@@ -6,6 +6,7 @@ import json
 import os
 import tempfile
 from dataclasses import asdict, dataclass, field
+from datetime import date
 from pathlib import Path
 from typing import Any, Collection, Mapping, Sequence
 
@@ -19,6 +20,7 @@ from backend.engine.recipe_dag import (
 
 DEFAULT_MIN_BATCH_DURATION_S: float = 300.0
 DEFAULT_MISSING_COUNTDOWN_FALLBACK_S: float = 300.0
+DEFAULT_NON_INSTANT_REFRESH_DAYS: int = 7
 
 
 class _UnsetType:
@@ -44,8 +46,14 @@ class FactoryDailyCalibration:
     base_durations_s: dict[str, float] = field(default_factory=dict)
     observed_effective_durations_s: dict[str, float] = field(default_factory=dict)
     unlocked_items_by_building: dict[str, tuple[str, ...]] = field(default_factory=dict)
-    # 当日非秒产表（DAILY 作用域）：仅跨日 00:00 清空，人工退让完整保留
+    # 非秒产表（默认每 7 天自动刷新一次，且支持主动手动刷新；人工退让与 7 天内跨日完整保留）
     daily_non_instant_items: set[str] = field(default_factory=set)
+    # 非秒产与实测耗时校准锚点日（YYYY-MM-DD）；缺失或为空时默认回填为 day_key
+    non_instant_calibrated_day_key: str = ""
+
+    def __post_init__(self) -> None:
+        anchor = str(self.non_instant_calibrated_day_key or "").strip()
+        self.non_instant_calibrated_day_key = anchor if anchor else self.day_key
 
 
 @dataclass
@@ -1027,11 +1035,73 @@ def invalidate_on_human_yield(state, *, reason="human_yield"):
     state.dynamic = FactoryDynamicProgress(dirty_reason=reason)
 
 
-def rollover_if_new_day(state, current_day_key):
-    """跨日：完整保留 `state.permanent`（永久秒产表），清空 `state.daily` 与 `state.dynamic`。"""
-    if state.daily.day_key != current_day_key:
-        state.daily = FactoryDailyCalibration(current_day_key)
-        state.dynamic = FactoryDynamicProgress()
+def invalidate_non_instant_calibration(
+    state: AccountFactoryProgressState,
+    *,
+    current_day_key: str | None = None,
+    reason: str = "manual_non_instant_refresh",
+) -> None:
+    """主动手动刷新非秒产清单与实测有效耗时。
+
+    - 完整保留 `state.permanent`（永久秒产表）；
+    - 保留 `base_durations_s` 与 `unlocked_items_by_building`，清空 `daily_non_instant_items`、
+      `observed_effective_durations_s` 并重置减时校准，同时重置 `day_key` 与锚点日；
+    - 清空 `state.dynamic` 并标记 `dirty_reason`，驱动下次进厂自动重新建账与探测。
+    """
+    resolved_day = (
+        str(current_day_key).strip()
+        if current_day_key is not None and str(current_day_key).strip()
+        else state.daily.day_key
+    )
+    state.daily = FactoryDailyCalibration(
+        day_key=resolved_day,
+        base_durations_s=dict(state.daily.base_durations_s),
+        unlocked_items_by_building=dict(state.daily.unlocked_items_by_building),
+        non_instant_calibrated_day_key=resolved_day,
+    )
+    state.dynamic = FactoryDynamicProgress(dirty_reason=reason)
+
+
+def _parse_iso_day(day_key: str) -> date | None:
+    """严格解析 `YYYY-MM-DD` 格式的自然日键；非法或测试占位符返回 `None`。"""
+    text = str(day_key or "").strip()
+    if len(text) != 10 or text[4] != "-" or text[7] != "-":
+        return None
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def rollover_if_new_day(
+    state: AccountFactoryProgressState,
+    current_day_key: str,
+    *,
+    non_instant_refresh_days: int = DEFAULT_NON_INSTANT_REFRESH_DAYS,
+) -> None:
+    """跨自然日结转：始终保留 `state.permanent` 并清空 `state.dynamic`；非秒产与实测耗时每 N 天（默认 7 天）自动刷新。"""
+    if state.daily.day_key == current_day_key:
+        return
+
+    state.dynamic = FactoryDynamicProgress()
+
+    anchor_day = state.daily.non_instant_calibrated_day_key or state.daily.day_key
+    anchor_date = _parse_iso_day(anchor_day)
+    current_date = _parse_iso_day(current_day_key)
+    refresh_days = max(1, int(non_instant_refresh_days))
+    if (
+        anchor_date is not None
+        and current_date is not None
+        and 0 <= (current_date - anchor_date).days < refresh_days
+    ):
+        state.daily.day_key = current_day_key
+        state.daily.non_instant_calibrated_day_key = anchor_day
+        return
+
+    state.daily = FactoryDailyCalibration(
+        current_day_key,
+        non_instant_calibrated_day_key=current_day_key,
+    )
 
 
 class FactoryProgressStore:
@@ -1041,7 +1111,13 @@ class FactoryProgressStore:
     def _path(self, account_id):
         return self.state_dir / f"factory_progress_account_{account_id}.json"
 
-    def load(self, account_id, *, current_day_key):
+    def load(
+        self,
+        account_id,
+        *,
+        current_day_key,
+        non_instant_refresh_days: int = DEFAULT_NON_INSTANT_REFRESH_DAYS,
+    ):
         try:
             raw = json.loads(self._path(account_id).read_text(encoding="utf-8"))
             if raw.get("schema_version") != 1 or int(raw["account_id"]) != int(
@@ -1050,7 +1126,11 @@ class FactoryProgressStore:
                 raise ValueError("incompatible state")
             raw_daily = dict(raw["daily"])
             daily_non_instant = raw_daily.pop("daily_non_instant_items", None) or []
-            d = FactoryDailyCalibration(**raw_daily)
+            raw_anchor = raw_daily.pop("non_instant_calibrated_day_key", None)
+            d = FactoryDailyCalibration(
+                **raw_daily,
+                non_instant_calibrated_day_key=str(raw_anchor or "").strip(),
+            )
             d.daily_non_instant_items = {
                 str(x).strip() for x in daily_non_instant if str(x).strip()
             }
@@ -1094,7 +1174,11 @@ class FactoryProgressStore:
                 FactoryDailyCalibration(current_day_key),
                 FactoryDynamicProgress(),
             )
-        rollover_if_new_day(state, current_day_key)
+        rollover_if_new_day(
+            state,
+            current_day_key,
+            non_instant_refresh_days=non_instant_refresh_days,
+        )
         return state
 
     def save(self, state):
@@ -1124,5 +1208,21 @@ class FactoryProgressStore:
     def clear_dynamic(self, account_id, *, current_day_key, reason="human_yield"):
         state = self.load(account_id, current_day_key=current_day_key)
         invalidate_on_human_yield(state, reason=reason)
+        self.save(state)
+        return state
+
+    def clear_non_instant_calibration(
+        self,
+        account_id: int,
+        *,
+        current_day_key: str,
+        reason: str = "manual_non_instant_refresh",
+    ) -> AccountFactoryProgressState:
+        state = self.load(account_id, current_day_key=current_day_key)
+        invalidate_non_instant_calibration(
+            state,
+            current_day_key=current_day_key,
+            reason=reason,
+        )
         self.save(state)
         return state

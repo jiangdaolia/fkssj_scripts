@@ -11,6 +11,7 @@ from backend.engine.factory_progress_bridge import (
     apply_factory_progress_external_consumption,
     build_factory_progress_consumer,
     init_factory_progress_store,
+    invalidate_factory_non_instant_calibration,
     invalidate_factory_progress_on_human_yield,
     resolve_factory_progress_state,
 )
@@ -268,3 +269,75 @@ def test_human_yield_invalidation_clears_next_claim_and_preserves_permanent_and_
     assert reloaded.permanent.permanent_instant_items == {"淡水"}
     assert reloaded.daily.observed_effective_durations_s == {"食盐": 480.0}
     assert reloaded.daily.daily_non_instant_items == {"食盐"}
+
+
+def test_bridge_weekly_rollover_and_manual_non_instant_refresh(tmp_path: Path) -> None:
+    """桥接层遵循 7 天周期跨日保留/重置，且支持主动手动刷新并原子落盘。"""
+    store = FactoryProgressStore(tmp_path)
+    ctx = _ctx(account_id=15, store=store)
+    ctx.day_key = "2026-12-01"
+
+    state = resolve_factory_progress_state(ctx)
+    state.permanent.permanent_instant_items.add("淡水")
+    state.daily.base_durations_s["食盐"] = 1800.0
+    state.daily.observed_effective_durations_s["食盐"] = 480.0
+    state.daily.unlocked_items_by_building["海水提取厂"] = ("淡水", "食盐")
+    state.daily.daily_non_instant_items.add("食盐")
+    state.daily.fixed_reduction_secs = 120.0
+    state.daily.reduction_calibrated = True
+    state.dynamic.calibrated = True
+    state.dynamic.stock["食盐"] = 7
+    store.save(state)
+
+    # 跨 6 天：保留非秒产表、实测耗时与原锚点，仅清动态层
+    ctx.day_key = "2026-12-07"
+    st_d7 = resolve_factory_progress_state(ctx)
+    assert st_d7.daily.day_key == "2026-12-07"
+    assert st_d7.daily.non_instant_calibrated_day_key == "2026-12-01"
+    assert st_d7.daily.daily_non_instant_items == {"食盐"}
+    assert st_d7.daily.observed_effective_durations_s == {"食盐": 480.0}
+    assert st_d7.permanent.permanent_instant_items == {"淡水"}
+    assert st_d7.dynamic.calibrated is False
+    assert st_d7.dynamic.stock == {}
+
+    # 7 天内主动手动刷新：立即清空非秒产表、实测耗时与动态层，保留永久秒产表、原始耗时与已解锁列表，并原子落盘
+    st_d7.dynamic.calibrated = True
+    st_d7.dynamic.stock["食盐"] = 5
+    refreshed = invalidate_factory_non_instant_calibration(
+        ctx, reason="manual_non_instant_refresh"
+    )
+    assert refreshed is st_d7
+    assert refreshed.permanent.permanent_instant_items == {"淡水"}
+    assert refreshed.daily.day_key == "2026-12-07"
+    assert refreshed.daily.non_instant_calibrated_day_key == "2026-12-07"
+    assert refreshed.daily.daily_non_instant_items == set()
+    assert refreshed.daily.observed_effective_durations_s == {}
+    assert refreshed.daily.fixed_reduction_secs == 0.0
+    assert refreshed.daily.reduction_calibrated is False
+    assert refreshed.daily.base_durations_s == {"食盐": 1800.0}
+    assert refreshed.daily.unlocked_items_by_building == {"海水提取厂": ("淡水", "食盐")}
+    assert refreshed.dynamic.calibrated is False
+    assert refreshed.dynamic.dirty_reason == "manual_non_instant_refresh"
+
+    # 从磁盘重新加载验证落盘结果
+    ctx_reload = _ctx(account_id=15, store=store)
+    ctx_reload.day_key = "2026-12-07"
+    reloaded = resolve_factory_progress_state(ctx_reload)
+    assert reloaded.permanent.permanent_instant_items == {"淡水"}
+    assert reloaded.daily.non_instant_calibrated_day_key == "2026-12-07"
+    assert reloaded.daily.daily_non_instant_items == set()
+    assert reloaded.daily.observed_effective_durations_s == {}
+    assert reloaded.daily.unlocked_items_by_building == {"海水提取厂": ("淡水", "食盐")}
+    assert reloaded.dynamic.dirty_reason == "manual_non_instant_refresh"
+
+    # 写入新非秒产后跨满 7 天（2026-12-14）：自动清空非秒产与实测耗时，保留永久秒产
+    reloaded.daily.daily_non_instant_items.add("粗铁")
+    reloaded.daily.observed_effective_durations_s["粗铁"] = 600.0
+    ctx_reload.day_key = "2026-12-14"
+    st_week2 = resolve_factory_progress_state(ctx_reload)
+    assert st_week2.daily.day_key == "2026-12-14"
+    assert st_week2.daily.non_instant_calibrated_day_key == "2026-12-14"
+    assert st_week2.daily.daily_non_instant_items == set()
+    assert st_week2.daily.observed_effective_durations_s == {}
+    assert st_week2.permanent.permanent_instant_items == {"淡水"}
+
