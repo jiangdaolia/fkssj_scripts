@@ -1525,6 +1525,42 @@ class TaskScheduler:
                     earliest = slot.wake_at_ms
         return earliest
 
+    def earliest_higher_priority_schedule_wake_ms(
+        self,
+        *,
+        reference_task_id: str,
+        now_ms: int | None = None,
+        include_p0: bool = False,
+    ) -> int | None:
+        """返回严格高于参考任务有效优先级大档的活跃 `waiting_schedule` 最早未来唤醒时刻。"""
+        ts = self._now_ms() if now_ms is None else int(now_ms)
+        ref_id = str(reference_task_id or "").strip()
+        ref_slot = self._slots.get(ref_id)
+        if ref_slot is None:
+            return None
+        _, ref_tier, _, _ = self._effective_priority_info(ref_slot)
+        if ref_tier is None:
+            return None
+
+        earliest: int | None = None
+        for slot in self._slots.values():
+            if slot.descriptor.role is TaskRole.BOOTSTRAP:
+                continue
+            st, reason = self._derive_slot_state(slot, ts)
+            if st is not TaskState.WAITING or reason != WaitingReason.WAITING_SCHEDULE.value:
+                continue
+            if slot.wake_at_ms is None or slot.wake_at_ms <= ts:
+                continue
+            _, eff_tier, _, _ = self._effective_priority_info(slot)
+            if eff_tier is None:
+                continue
+            if not include_p0 and eff_tier is PriorityTier.P0:
+                continue
+            if eff_tier.rank < ref_tier.rank:
+                if earliest is None or slot.wake_at_ms < earliest:
+                    earliest = slot.wake_at_ms
+        return earliest
+
     def should_preempt_running(self, *, now_ms: int | None = None) -> bool:
         """内层协作软抢占判定：仅严格跨大档位（B.effective_tier < A.effective_tier）触发；15s 最小驻留防抖窗对 P0 永久豁免。"""
         running = self._running_slot()
