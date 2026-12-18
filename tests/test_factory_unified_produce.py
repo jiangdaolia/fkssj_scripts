@@ -160,8 +160,12 @@ def _build_unified_produce_sim(
             sim["visited_steps"].append(ring[0][0])
         elif "close_factory_panel" in label:
             sim["screen"] = "hud"
-        elif "factory_prev_arrow" in label or "factory_next_arrow" in label:
+        elif "factory_prev_arrow" in label:
             sim["ring_idx"] = (sim["ring_idx"] + 1) % len(ring)
+            sim["selected"] = ""
+            sim["visited_steps"].append(ring[sim["ring_idx"]][0])
+        elif "factory_next_arrow" in label:
+            sim["ring_idx"] = (sim["ring_idx"] - 1) % len(ring)
             sim["selected"] = ""
             sim["visited_steps"].append(ring[sim["ring_idx"]][0])
         elif "select_recipe:" in label or "inspect_recipe:" in label:

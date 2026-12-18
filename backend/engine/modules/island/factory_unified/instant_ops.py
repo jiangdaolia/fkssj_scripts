@@ -571,7 +571,10 @@ def drain_consumed_empty_instant_refills(
             n_ring = max(1, len(runtime.visited_order))
             eligible_refills.sort(
                 key=lambda b: (
-                    (runtime.visited_order.index(b) - cur_pos) % n_ring
+                    min(
+                        (runtime.visited_order.index(b) - cur_pos) % n_ring,
+                        (cur_pos - runtime.visited_order.index(b)) % n_ring,
+                    )
                     if b in runtime.visited_order
                     else 999,
                     b,
