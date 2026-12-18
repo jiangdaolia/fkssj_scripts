@@ -600,8 +600,8 @@ def test_cycle_unknown_duration_at_slot1_returns_probe_and_at_slot2_stops_immedi
     inv = _abundant_external_inventory()
     unlocked = {"材料厂": ["布匹", "长绳", "粗纸"]}
 
-    # 1. 第 1 槽遇未知（布匹不在 permanent_instant_items 且不在 daily_known_durations_s，
-    #    即使在 daily_non_instant_items 也算未知耗时） -> 返回 probe_slot1，不排入也不扣库存
+    # 1. 第 1 槽遇未知（布匹不在 permanent_instant_items 且不在 daily_known_durations_s）
+    #    -> 返回 probe_slot1，不排入也不扣库存
     probe_plan = plan_empty_building_cycle(
         "材料厂",
         recipes=DEFAULT_RECIPE_CATALOG,
@@ -609,7 +609,6 @@ def test_cycle_unknown_duration_at_slot1_returns_probe_and_at_slot2_stops_immedi
         keep_stock=10,
         raw_inventory=inv,
         daily_known_durations_s={"长绳": 120.0},
-        daily_non_instant_items={"布匹"},
     )
     assert probe_plan.probe_slot1_item == "布匹"
     assert probe_plan.probe_slot1_decision is not None

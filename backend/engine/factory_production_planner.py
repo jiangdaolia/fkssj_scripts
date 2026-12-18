@@ -2,7 +2,7 @@
 
 职责边界：
 - 零视觉、零 IO、零 asyncio、零调度器耦合；全部对外接口为纯函数与不可变 dataclass。
-- 合并常规生产建筑的「订单刚性排产」与「备货水位补库」为单一确定决策内核；
+- 合并常规生产建筑的「需求缺口刚性排产」与「闲时补库」为单一确定决策内核；
   队列容量固定 6/6 全用（不预留空槽），选种厂与兵工厂保持专属规划器，绝不纳入常规厂统一盲补。
 - 严格隔离原始物理总库存（供空厂畅通秒产无节流补满）与扣除高优库存预留后的自由可用库存
   （供非秒产、未知项与非空厂排队补秒产礼让使用），禁止对同一库存值做二次预留扣减。
@@ -13,8 +13,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Collection, Literal, Mapping, Sequence
 
+from backend.engine.factory_progress_ledger import DEFAULT_MIN_BATCH_DURATION_S
 from backend.engine.recipe_dag import (
     DEFAULT_NATIVE_STOCK_CAP,
     DEFAULT_RECIPE_CATALOG,
@@ -24,7 +26,6 @@ from backend.engine.recipe_dag import (
 
 EXCLUDED_REGULAR_FACTORY_BUILDINGS: frozenset[str] = frozenset({"选种厂", "兵工厂"})
 DEFAULT_QUEUE_CAPACITY: int = 6
-DEFAULT_MIN_BATCH_DURATION_S: float = 300.0
 FRESH_WATER_ITEM: str = "淡水"
 
 PriorityTier = Literal["order", "fresh_water", "restock"]
@@ -57,7 +58,15 @@ class ConsumedInstantRefillPlan:
     """按本次生产实际消耗精准触发的秒产回补集合。"""
 
     same_building_items: tuple[str, ...]
-    other_empty_buildings_to_refill: dict[str, tuple[str, ...]]
+    other_empty_buildings_to_refill: Mapping[str, tuple[str, ...]]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.other_empty_buildings_to_refill, MappingProxyType):
+            object.__setattr__(
+                self,
+                "other_empty_buildings_to_refill",
+                MappingProxyType(dict(self.other_empty_buildings_to_refill)),
+            )
 
     @property
     def has_refills(self) -> bool:
@@ -136,11 +145,22 @@ class EmptyBuildingCyclePlan:
     stop_reason: CycleStopReason
     estimated_claim_duration_s: float
     occupied_slots_before_instant_fill: int
-    consumed_ingredients: dict[str, int]
+    consumed_ingredients: Mapping[str, int]
     same_building_instant_fills: tuple[QueuedInstantSlotAction, ...]
-    other_empty_buildings_to_refill: dict[str, tuple[str, ...]]
-    projected_raw_inventory: dict[str, int]
-    projected_in_progress: dict[str, int]
+    other_empty_buildings_to_refill: Mapping[str, tuple[str, ...]]
+    projected_raw_inventory: Mapping[str, int]
+    projected_in_progress: Mapping[str, int]
+
+    def __post_init__(self) -> None:
+        for attr in (
+            "consumed_ingredients",
+            "other_empty_buildings_to_refill",
+            "projected_raw_inventory",
+            "projected_in_progress",
+        ):
+            val = getattr(self, attr)
+            if not isinstance(val, MappingProxyType):
+                object.__setattr__(self, attr, MappingProxyType(dict(val)))
 
     @property
     def total_occupied_slots(self) -> int:
@@ -718,6 +738,7 @@ def plan_non_empty_building_instant_slot_fill(
     unlocked_items_by_building: Mapping[str, Collection[str]] | None = None,
     disabled_factories: Collection[str] = (),
     downstream_needs: Mapping[str, int] | None = None,
+    allowed_items: Collection[str] | None = None,
     queue_capacity: int = DEFAULT_QUEUE_CAPACITY,
     stock_cap: int = DEFAULT_NATIVE_STOCK_CAP,
 ) -> tuple[QueuedInstantSlotAction, ...]:
@@ -753,11 +774,13 @@ def plan_non_empty_building_instant_slot_fill(
     work_in_prog = _normalize_item_int_map(in_progress_by_item)
     depths = compute_crafted_depths(recipes)
 
+    allowed_set = _normalize_item_set(allowed_items) if allowed_items is not None else None
     building_instants = [
         (item, node)
         for item, node in eligible.items()
         if normalize_factory_to_official(node.building_official) == norm_bldg
         and item in instant_set
+        and (allowed_set is None or item in allowed_set)
     ]
     if not building_instants:
         return ()
@@ -1042,7 +1065,6 @@ def select_next_item_for_empty_building(
     order_item_priority: Mapping[str, int] | None = None,
     permanent_instant_items: Collection[str] = (),
     daily_known_durations_s: Mapping[str, float] | None = None,
-    daily_non_instant_items: Collection[str] = (),
 ) -> NextItemDecision | None:
     """在单座空厂当前实时库存与在产状态下，按统一优先级选出最优先的 1 个可排非秒产或未知项。
 
@@ -1084,8 +1106,6 @@ def select_next_item_for_empty_building(
     in_prog = _normalize_item_int_map(in_progress_by_item)
     instant_set = _normalize_item_set(permanent_instant_items)
     known_durations = _normalize_known_durations(daily_known_durations_s)
-    # 兼容入参声明：即使项在 daily_non_instant_items 中但无正数实测耗时，仍视作未知耗时项
-    _ = _normalize_item_set(daily_non_instant_items)
     depths = compute_crafted_depths(recipes)
 
     # 1. 订单刚性净缺口（含本厂/上游级联）
@@ -1221,7 +1241,6 @@ def plan_empty_building_cycle(
     order_item_priority: Mapping[str, int] | None = None,
     permanent_instant_items: Collection[str] = (),
     daily_known_durations_s: Mapping[str, float] | None = None,
-    daily_non_instant_items: Collection[str] = (),
     empty_buildings: Collection[str] = (),
     min_batch_seconds: float = DEFAULT_MIN_BATCH_DURATION_S,
     queue_capacity: int = DEFAULT_QUEUE_CAPACITY,
@@ -1304,7 +1323,6 @@ def plan_empty_building_cycle(
             order_item_priority=order_item_priority,
             permanent_instant_items=permanent_instant_items,
             daily_known_durations_s=daily_known_durations_s,
-            daily_non_instant_items=daily_non_instant_items,
         )
         if decision is None:
             stop_reason = "no_more_candidates"
@@ -1366,9 +1384,25 @@ def plan_empty_building_cycle(
         stock_cap=stock_cap,
     )
 
-    # 若本厂排产后已非空且仍有空位，基于最新库存计算本厂空位补秒产（最多填满 6/6）
+    # 第 3 步收尾空位补本厂秒产严格按「本次是否消耗本厂秒产且低于目标水位」门控
+    initial_refill_plan = collect_consumed_instant_refills(
+        consumed_ingredients,
+        current_building=norm_bldg,
+        current_inventory=work_raw,
+        in_progress_by_item=work_in_prog,
+        targets=targets,
+        permanent_instant_items=permanent_instant_items,
+        empty_buildings=empty_buildings,
+        recipes=recipes,
+        disabled_factories=disabled_factories,
+    )
+
     same_building_fills: tuple[QueuedInstantSlotAction, ...] = ()
-    if occupied_before_instant > 0 and occupied_before_instant < cap_slots:
+    if (
+        occupied_before_instant > 0
+        and occupied_before_instant < cap_slots
+        and initial_refill_plan.same_building_items
+    ):
         same_building_fills = plan_non_empty_building_instant_slot_fill(
             norm_bldg,
             occupied_slots=occupied_before_instant,
@@ -1380,6 +1414,7 @@ def plan_empty_building_cycle(
             permanent_instant_items=permanent_instant_items,
             unlocked_items_by_building=unlocked_items_by_building,
             disabled_factories=disabled_factories,
+            allowed_items=initial_refill_plan.same_building_items,
             queue_capacity=cap_slots,
             stock_cap=stock_cap,
         )
@@ -1393,16 +1428,20 @@ def plan_empty_building_cycle(
                     consumed_ingredients.get(ing_name, 0) + used_qty
                 )
 
-    refill_plan = collect_consumed_instant_refills(
-        consumed_ingredients,
-        current_building=norm_bldg,
-        current_inventory=work_raw,
-        in_progress_by_item=work_in_prog,
-        targets=targets,
-        permanent_instant_items=permanent_instant_items,
-        empty_buildings=empty_buildings,
-        recipes=recipes,
-        disabled_factories=disabled_factories,
+    refill_plan = (
+        collect_consumed_instant_refills(
+            consumed_ingredients,
+            current_building=norm_bldg,
+            current_inventory=work_raw,
+            in_progress_by_item=work_in_prog,
+            targets=targets,
+            permanent_instant_items=permanent_instant_items,
+            empty_buildings=empty_buildings,
+            recipes=recipes,
+            disabled_factories=disabled_factories,
+        )
+        if same_building_fills
+        else initial_refill_plan
     )
 
     return EmptyBuildingCyclePlan(

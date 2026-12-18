@@ -102,10 +102,22 @@ def invalidate_factory_progress_on_human_yield(
     *,
     reason: str = "human_yield",
 ) -> None:
-    """人工退让硬中断时清空动态库存与队列账本，保留当日静态减时/耗时基线并原子落盘。"""
+    """人工退让硬中断时清空动态库存与队列账本，保留永久秒产表与当日静态减时/耗时基线并原子落盘。"""
     state = resolve_factory_progress_state(ctx)
     invalidate_on_human_yield(state, reason=reason)
     persist_factory_progress_state(ctx, state)
+
+
+def invalidate_factory_progress_on_restart(
+    ctx: TaskExecutionContext | CycleContext,
+    *,
+    reason: str = "engine_restart",
+) -> AccountFactoryProgressState:
+    """脚本重启或新建引擎会话时清空动态层（保留永久秒产表与当日耗时表）并原子落盘。"""
+    state = resolve_factory_progress_state(ctx)
+    invalidate_on_human_yield(state, reason=reason)
+    persist_factory_progress_state(ctx, state)
+    return state
 
 
 def build_factory_progress_consumer(
@@ -150,6 +162,7 @@ __all__ = [
     "build_factory_progress_consumer",
     "init_factory_progress_store",
     "invalidate_factory_progress_on_human_yield",
+    "invalidate_factory_progress_on_restart",
     "persist_factory_progress_state",
     "resolve_factory_progress_state",
 ]

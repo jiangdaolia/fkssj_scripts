@@ -710,7 +710,7 @@ def test_unified_descriptor_config_paths_and_card_without_idle_restock() -> None
     card = mod.build_card(harness.ctx)  # type: ignore[arg-type]
     assert card.card_name == "工厂"
     assert card.overview["summary"]["idleRestockedTotal"] == 5
-    assert any(kv["label"] == "备货补库" and "5" in kv["value"] for kv in card.kv_list)
+    assert any(kv["label"] == "闲时补库" and "5" in kv["value"] for kv in card.kv_list)
 
 
 def test_unified_player_manual_multi_slot_next_claim_estimation_and_no_cancel() -> None:

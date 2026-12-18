@@ -573,6 +573,8 @@ def should_skip_factory_visit(
     reserve_free_slots: int = 0,
     respect_next_claim_at: bool = True,
     fill_non_empty_instant_slots: bool = False,
+    check_ingredients: bool = False,
+    reserved_inventory: Mapping[str, int] | None = None,
 ) -> FactoryVisitSkipDecision:
     if not state.dynamic.calibrated or state.dynamic.dirty_reason:
         return FactoryVisitSkipDecision(
@@ -583,6 +585,85 @@ def should_skip_factory_visit(
     reserved = set(reserved_free_slot_buildings or ())
     base_reserve = max(0, int(reserve_free_slots))
     permanent = set(state.permanent.permanent_instant_items)
+    catalog = recipes if recipes is not None else DEFAULT_RECIPE_CATALOG
+
+    # 开启原料可达性过滤时，先推演空厂畅通秒产在当前原料下可即刻提供的虚拟库存，避免误跳过级联可造项
+    virtual_raw: dict[str, int] = dict(inventory)
+    virtual_free: dict[str, int] = dict(inventory)
+    if check_ingredients:
+        empty_unblocked_buildings: set[str] = set()
+        for b_name, b_state in state.dynamic.buildings.items():
+            b_proj = project_building_progress(
+                b_state,
+                state.daily,
+                now_ms=now_ms,
+                recipes=recipes,
+                observed_instant_items=observed_instant_items,
+                permanent_instant_items=permanent,
+            )
+            b_explicit_wait = (
+                respect_next_claim_at
+                and b_state.next_claim_at_ms is not None
+                and bool(b_state.queue_slots)
+                and now_ms < b_state.next_claim_at_ms
+            )
+            if not b_proj.predicted_remaining_slots and not b_explicit_wait:
+                empty_unblocked_buildings.add(b_name)
+
+        if empty_unblocked_buildings:
+            instant_nodes: list[tuple[str, RecipeNode]] = []
+            for cand_name, cand_node in catalog.items():
+                if cand_node.category != "crafted" or not cand_node.building_official:
+                    continue
+                if cand_node.building_official not in empty_unblocked_buildings:
+                    continue
+                if is_item_instant_under_daily(
+                    cand_name,
+                    state,
+                    observed_instant_items=observed_instant_items,
+                    recipes=recipes,
+                ):
+                    instant_nodes.append((cand_name, cand_node))
+            for _ in range(max(1, len(instant_nodes))):
+                changed = False
+                for cand_name, cand_node in instant_nodes:
+                    max_batches: int | None = None
+                    for ing_name, req_qty in cand_node.ingredients:
+                        if req_qty <= 0:
+                            continue
+                        possible = virtual_raw.get(ing_name, 0) // int(req_qty)
+                        max_batches = (
+                            possible if max_batches is None else min(max_batches, possible)
+                        )
+                    if max_batches is None:
+                        max_batches = 1
+                    if max_batches <= 0:
+                        continue
+                    yield_per = max(1, int(cand_node.yield_per_batch))
+                    cap = (
+                        cand_node.stock_cap
+                        if cand_node.stock_cap > 0
+                        else DEFAULT_NATIVE_STOCK_CAP
+                    )
+                    target_cap = max(cap, int(stock_targets.get(cand_name, 0)))
+                    potential_qty = min(
+                        target_cap,
+                        inventory.get(cand_name, 0) + max_batches * yield_per,
+                    )
+                    if potential_qty > virtual_raw.get(cand_name, 0):
+                        virtual_raw[cand_name] = potential_qty
+                        changed = True
+                if not changed:
+                    break
+
+        reserved_inv_map = {
+            str(k): max(0, int(v)) for k, v in (reserved_inventory or {}).items()
+        }
+        virtual_free = {
+            k: max(0, virtual_raw.get(k, 0) - reserved_inv_map.get(k, 0))
+            for k in (set(virtual_raw.keys()) | set(reserved_inv_map.keys()))
+        }
+
     projections = {}
     needed = []
     wakeups = []
@@ -620,6 +701,13 @@ def should_skip_factory_visit(
             in_progress[item] = in_progress.get(item, 0) + 1
         effective_reserve = max(base_reserve, 1 if building in reserved else 0)
         usable_free = max(0, p.predicted_free_slots - effective_reserve)
+        slot1_blocked = is_slot1_blocked_by_non_instant(
+            p.predicted_remaining_slots,
+            slot1_is_instant=p.slot1_is_instant,
+        )
+        non_empty_waiting = slot1_blocked or (
+            has_explicit_claim and bool(bldg.queue_slots)
+        )
         has_instant_gap = False
         has_long_gap = False
         for item in items:
@@ -628,22 +716,30 @@ def should_skip_factory_visit(
                 >= stock_targets.get(item, 0)
             ):
                 continue
-            if is_item_instant_under_daily(
+            item_is_instant = is_item_instant_under_daily(
                 item,
                 state,
                 observed_instant_items=observed_instant_items,
                 recipes=recipes,
-            ):
+            )
+            if check_ingredients:
+                node = catalog.get(item)
+                if node is not None and node.ingredients:
+                    avail_for_item = (
+                        virtual_raw
+                        if (item_is_instant and not non_empty_waiting)
+                        else virtual_free
+                    )
+                    if any(
+                        avail_for_item.get(ing_name, 0) < int(req_qty)
+                        for ing_name, req_qty in node.ingredients
+                        if req_qty > 0
+                    ):
+                        continue
+            if item_is_instant:
                 has_instant_gap = True
             else:
                 has_long_gap = True
-        slot1_blocked = is_slot1_blocked_by_non_instant(
-            p.predicted_remaining_slots,
-            slot1_is_instant=p.slot1_is_instant,
-        )
-        non_empty_waiting = slot1_blocked or (
-            has_explicit_claim and bool(bldg.queue_slots)
-        )
         if non_empty_waiting:
             if has_explicit_claim or fill_non_empty_instant_slots:
                 # 统一算法契约：非空厂在未到 next_claim_at_ms 前仅在允许空位补秒产且
@@ -657,7 +753,6 @@ def should_skip_factory_visit(
         elif (p.predicted_free_slots > 0 and has_instant_gap) or (
             usable_free > 0 and has_long_gap
         ):
-            # Ingredient sufficiency is unknown at this abstraction; conservatively visit.
             needed.append(building)
     return FactoryVisitSkipDecision(
         not needed,
@@ -677,7 +772,7 @@ def reconcile_building_visit_queue_delta(
     now_ms,
     claimed_finished=False,
     recipes=None,
-    next_claim_at_ms: int | None = None,
+    next_claim_at_ms: int | None | _UnsetType = _UNSET,
 ):
     prev = state.dynamic.buildings.get(building)
     old, cur = {}, {}
@@ -699,11 +794,39 @@ def reconcile_building_visit_queue_delta(
         credited[item] = state.dynamic.stock[item] - before
     drift = any(n > old.get(i, 0) for i, n in cur.items())
     resolved_slots = tuple(observed_queue_slots)
-    resolved_next_claim = (
-        int(next_claim_at_ms)
-        if next_claim_at_ms is not None and resolved_slots
-        else None
-    )
+    if not resolved_slots:
+        resolved_next_claim: int | None = None
+    elif not isinstance(next_claim_at_ms, _UnsetType):
+        resolved_next_claim = (
+            int(next_claim_at_ms) if next_claim_at_ms is not None else None
+        )
+    else:
+        preserve_prev = False
+        if (
+            prev is not None
+            and prev.queue_slots == resolved_slots
+            and prev.next_claim_at_ms is not None
+            and int(now_ms) < int(prev.next_claim_at_ms)
+        ):
+            preserve_prev = True
+            if slot1_remaining_s is not None and prev.slot1_remaining_s is not None:
+                elapsed_s = max(
+                    0.0, (int(now_ms) - int(prev.recorded_at_ms)) / 1000.0
+                )
+                expected_rem_s = max(0.0, float(prev.slot1_remaining_s) - elapsed_s)
+                if abs(float(slot1_remaining_s) - expected_rem_s) > 30.0:
+                    preserve_prev = False
+        if preserve_prev and prev is not None and prev.next_claim_at_ms is not None:
+            resolved_next_claim = int(prev.next_claim_at_ms)
+        else:
+            resolved_next_claim = compute_queue_next_claim_at_ms(
+                now_ms=int(now_ms),
+                queue_slots=resolved_slots,
+                slot1_remaining_s=slot1_remaining_s,
+                daily=state.daily,
+                permanent_instant_items=state.permanent.permanent_instant_items,
+                recipes=recipes,
+            )
     state.dynamic.buildings[building] = BuildingQueueState(
         building,
         resolved_slots,

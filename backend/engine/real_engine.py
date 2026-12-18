@@ -54,6 +54,8 @@ from backend.engine.core import (
 )
 from backend.engine.factory_progress_bridge import (
     build_factory_progress_consumer,
+    invalidate_factory_progress_on_human_yield,
+    invalidate_factory_progress_on_restart,
 )
 from backend.engine.factory_progress_ledger import FactoryProgressStore
 from backend.engine.mock_engine import format_shanghai_day, is_within_hosting_window
@@ -158,6 +160,7 @@ class _RealAccountSession:
     ledger: SharedResourceLedger | None = None
     fact_store: FactStore | None = None
     factory_progress_store: FactoryProgressStore | None = None
+    factory_progress_restart_invalidated: bool = False
     last_overlay_signature: tuple[Any, ...] | None = None
 
     def set_wake_window(
@@ -695,6 +698,8 @@ class RealExecutionEngine:
         ctx.clock_fn = self._now_ms
         ctx.ports = self._platform_ports
         ctx.safety = session.safety
+        if session.factory_progress_store is not None and ctx.factory_progress_store is None:
+            ctx.factory_progress_store = session.factory_progress_store
         if session.ledger is not None:
             ctx.ledger = session.ledger
             if session.safety is not None:
@@ -720,10 +725,13 @@ class RealExecutionEngine:
     def _bind_factory_progress_ledger(
         self, session: _RealAccountSession, ctx: CycleContext
     ) -> None:
-        """为会话挂载工厂进度账本并绑定同引擎消耗同步回调（ADR-0016）。"""
+        """为会话挂载工厂进度账本、首启清动态层并绑定同引擎消耗同步回调（ADR-0016 / ADR-0020）。"""
         if session.factory_progress_store is None:
             session.factory_progress_store = self._build_factory_progress_store()
         ctx.factory_progress_store = session.factory_progress_store
+        if not session.factory_progress_restart_invalidated:
+            session.factory_progress_restart_invalidated = True
+            invalidate_factory_progress_on_restart(ctx, reason="engine_restart")
         if session.ledger is not None:
             session.ledger.bind_factory_progress_consumer(
                 build_factory_progress_consumer(ctx)
@@ -1017,6 +1025,17 @@ class RealExecutionEngine:
             elif new_status == "yielding":
                 sess.requires_clean_hud_restart = True
                 sess.pending_guard_recovery = "human"
+                if sess.modular_ctx is not None:
+                    if (
+                        sess.modular_ctx.factory_progress_store is None
+                        and sess.factory_progress_store is not None
+                    ):
+                        sess.modular_ctx.factory_progress_store = (
+                            sess.factory_progress_store
+                        )
+                    invalidate_factory_progress_on_human_yield(
+                        sess.modular_ctx, reason="human_yield"
+                    )
             self._sync_overlay_state(
                 status=new_status,
                 account_name=sess.account_name,
@@ -2352,6 +2371,13 @@ class RealExecutionEngine:
         """外层角色护栏重过干净主界面门禁后的统一清场重算（保留 manual_paused / 未跨日 degraded / 未跨日 daily / 持久化定时）。"""
         assert session.scheduler is not None
         ctx, _ = self._refresh_context_for_snapshot(session, now_ms=now_ms)
+        if human_interrupted:
+            if (
+                ctx.factory_progress_store is None
+                and session.factory_progress_store is not None
+            ):
+                ctx.factory_progress_store = session.factory_progress_store
+            invalidate_factory_progress_on_human_yield(ctx, reason="human_yield")
         session.scheduler.on_guard_recovered(
             now_ms=now_ms,
             clear_ephemeral_schedules=human_interrupted,
