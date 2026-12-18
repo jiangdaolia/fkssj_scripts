@@ -521,10 +521,10 @@ class SharedResourceLedger:
         """撤销指定 `task_id` 的统一资源请求并立即重算全量账本。"""
         return self.revoke_task_demands(task_id)
 
-    def set_task_demands(
+    def _register_task_declaration(
         self,
         task_id: str,
-        demands: Mapping[str, int],
+        resolved_demands: Mapping[str, int],
         *,
         establishes_reservation: bool | None = None,
         require_full_completion: bool = False,
@@ -532,8 +532,8 @@ class SharedResourceLedger:
         wake_bundles: Sequence[Mapping[str, int]] | None = None,
         priority_tier: PriorityTier | None = None,
         inherited_tier: PriorityTier | None = None,
+        pending_baseline_deficits: Mapping[str, int] | None = None,
     ) -> TopologicalGapPlan:
-        """以规范 `task_id` 为 `source_key` 登记或更新资源请求，立即触发确定性全量重算。"""
         clean_tid = str(task_id or "").strip()
         tdesc = self._registry.get_task(clean_tid)
         if tdesc is None:
@@ -542,7 +542,7 @@ class SharedResourceLedger:
             raise ValueError(f"前置建账任务(bootstrap)禁止声明资源请求: {clean_tid!r}")
         cleaned_demands = {
             str(k).strip(): int(v)
-            for k, v in demands.items()
+            for k, v in resolved_demands.items()
             if str(k).strip() and int(v) > 0
         }
         if not cleaned_demands:
@@ -586,8 +586,34 @@ class SharedResourceLedger:
             decl_seq=self._decl_counter,
             explicit_priority_tier=resolved_own_tier,
             explicit_inherited_tier=resolved_inh_tier,
+            pending_baseline_deficits=dict(pending_baseline_deficits or {}),
+            unobserved_positive_deltas={},
         )
         return self.recompute()
+
+    def set_task_demands(
+        self,
+        task_id: str,
+        demands: Mapping[str, int],
+        *,
+        establishes_reservation: bool | None = None,
+        require_full_completion: bool = False,
+        reservation_rank_key: tuple[int, ...] = (),
+        wake_bundles: Sequence[Mapping[str, int]] | None = None,
+        priority_tier: PriorityTier | None = None,
+        inherited_tier: PriorityTier | None = None,
+    ) -> TopologicalGapPlan:
+        """以规范 `task_id` 为 `source_key` 登记或更新资源请求，立即触发确定性全量重算。"""
+        return self._register_task_declaration(
+            task_id,
+            demands,
+            establishes_reservation=establishes_reservation,
+            require_full_completion=require_full_completion,
+            reservation_rank_key=reservation_rank_key,
+            wake_bundles=wake_bundles,
+            priority_tier=priority_tier,
+            inherited_tier=inherited_tier,
+        )
 
     def set_task_net_deficits(
         self,
@@ -600,64 +626,32 @@ class SharedResourceLedger:
         priority_tier: PriorityTier | None = None,
         inherited_tier: PriorityTier | None = None,
     ) -> TopologicalGapPlan:
-        """按实机缺口弹窗回报的精确净缺口登记需求：已观测品直接折算为 `physical_stock + deficit`，未观测品待首次观测自动校准基线（ADR-0022）。"""
-        clean_tid = str(task_id or "").strip()
-        tdesc = self._registry.get_task(clean_tid)
-        if tdesc is None:
-            raise ValueError(f"仅已注册的调度任务可声明账本资源请求: {clean_tid!r}")
-        if tdesc.role is TaskRole.BOOTSTRAP:
-            raise ValueError(f"前置建账任务(bootstrap)禁止声明资源请求: {clean_tid!r}")
+        """按实机缺口弹窗回报的精确净缺口登记需求：统一按当前物理库存折算 `stock + deficit` 防冲抵，未观测品待首次实测自动重校准基线（ADR-0022）。"""
         cleaned_deficits = {
             str(k).strip(): int(v)
             for k, v in net_deficits.items()
             if str(k).strip() and int(v) > 0
         }
-        if not cleaned_deficits:
-            return self.revoke_task_demands(clean_tid)
-
-        should_res = (
-            bool(tdesc.establishes_reservation)
-            if establishes_reservation is None
-            else bool(establishes_reservation)
-        )
-        resolved_own_tier = (
-            priority_tier
-            if (priority_tier is None or isinstance(priority_tier, PriorityTier))
-            else PriorityTier(str(priority_tier))
-        )
-        resolved_inh_tier = (
-            inherited_tier
-            if (inherited_tier is None or isinstance(inherited_tier, PriorityTier))
-            else PriorityTier(str(inherited_tier))
-        )
-
         resolved_demands: dict[str, int] = {}
         pending_baseline: dict[str, int] = {}
         for item, deficit in cleaned_deficits.items():
-            if item in self._observed_stock_items:
-                physical_stock = max(0, int(self._stock.get(item, 0)))
-                resolved_demands[item] = physical_stock + deficit
-            else:
-                resolved_demands[item] = deficit
+            # 无论是否已观测，均先垫上当前 _stock 防止跨波次旧库存或先行 delta 冲抵至 unmet=0；
+            # 若尚未观测，则同时写入 pending_baseline，待首次 observe_live_stock 用真值一次性重校准。
+            current_stock = max(0, int(self._stock.get(item, 0)))
+            resolved_demands[item] = current_stock + deficit
+            if item not in self._observed_stock_items:
                 pending_baseline[item] = deficit
 
-        self._decl_counter += 1
-        self._no_progress_tasks.discard(clean_tid)
-        self._declarations[clean_tid] = _TaskDemandDeclaration(
-            task_id=clean_tid,
-            demand_source=tdesc.demand_source,
-            demands=resolved_demands,
-            establishes_reservation=should_res,
-            require_full_completion=bool(require_full_completion),
-            reservation_rank_key=tuple(int(x) for x in reservation_rank_key),
-            wake_bundles=(),
-            decl_seq=self._decl_counter,
-            explicit_priority_tier=resolved_own_tier,
-            explicit_inherited_tier=resolved_inh_tier,
+        return self._register_task_declaration(
+            task_id,
+            resolved_demands,
+            establishes_reservation=establishes_reservation,
+            require_full_completion=require_full_completion,
+            reservation_rank_key=reservation_rank_key,
+            priority_tier=priority_tier,
+            inherited_tier=inherited_tier,
             pending_baseline_deficits=pending_baseline,
-            unobserved_positive_deltas={},
         )
-        return self.recompute()
 
     def has_higher_priority_reservation(
         self,
@@ -665,8 +659,9 @@ class SharedResourceLedger:
         *,
         demand_source: str | None = None,
         include_peer_group: bool = True,
+        reservation_rank_key: tuple[int, ...] | None = None,
     ) -> bool:
-        """判断当前是否存在排在指定任务之前（更高优需求源或可选同组先序任务）的已生效库存预留（ADR-0022）。"""
+        """判断当前是否存在严格排在指定任务之前（更高优需求源或同组更先序）的已生效库存预留（ADR-0022）。"""
         plan = self._gap_plan
         if plan is None or not plan.reservations_by_source:
             return False
@@ -677,6 +672,12 @@ class SharedResourceLedger:
         active_dp = self._projection.factory.active_demand_priority
         my_ds_rank = active_dp.index(my_ds) if (my_ds and my_ds in active_dp) else 10_000
         my_own_tier = self._resolve_task_own_tier(clean_tid)
+        my_decl = self._declarations.get(clean_tid)
+        my_rank_key: tuple[int, ...] = (
+            tuple(int(x) for x in reservation_rank_key)
+            if reservation_rank_key is not None
+            else (my_decl.reservation_rank_key if my_decl is not None else ())
+        )
 
         for other_tid, rmap in plan.reservations_by_source.items():
             if other_tid == clean_tid:
@@ -699,7 +700,14 @@ class SharedResourceLedger:
             if other_ds_rank < my_ds_rank:
                 return True
             if include_peer_group and other_ds_rank == my_ds_rank:
-                return True
+                other_decl = self._declarations.get(other_tid)
+                other_rank_key = other_decl.reservation_rank_key if other_decl is not None else ()
+                # 同源泊位仅当对方严格更优先（rank_key 更小，相等时 task_id 更先）才触发单箱回退
+                if other_rank_key and my_rank_key:
+                    if (other_rank_key, other_tid) < (my_rank_key, clean_tid):
+                        return True
+                elif other_tid < clean_tid:
+                    return True
         return False
 
     def revoke_task_demands(self, task_id: str) -> TopologicalGapPlan:

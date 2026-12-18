@@ -22,7 +22,6 @@ from backend.engine.modules.guild.order import GuildOrderModule
 from backend.engine.modules.island.cargo import (
     TRADE_BERTH_SPECS,
     TRADE_CONGRATS_DISMISS_PT,
-    TRADE_CRATE_XS,
     TRADE_PORT_GO_BADGE_ROI,
     IslandCargoModule,
     count_checked_crates,
@@ -40,38 +39,20 @@ from tests.helpers.task_contract_matrix import (
     synthesize_clean_hud_frame,
     synthesize_non_hud_frame,
 )
+from tests.helpers.trade_port_fixtures import (
+    paste_trade_crate_checked,
+    paste_ui_anchor,
+)
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
-_CHECKED_TPL_PATH = Path("backend/assets/vision/ui_anchors/trade_crate_checked.png")
 
 
 def _shanghai_ms(year: int, month: int, day: int, hour: int, minute: int = 0) -> int:
     return int(datetime(year, month, day, hour, minute, tzinfo=SHANGHAI_TZ).timestamp() * 1000)
 
 
-def _paste_anchor(frame: np.ndarray, store: VisionTemplateStore, anchor_name: str) -> None:
-    anchor = store.get_ui_anchor(anchor_name)
-    th, tw = anchor.image_bgr.shape[:2]
-    cx, cy = anchor.roi.center
-    x1 = cx - tw // 2
-    y1 = cy - th // 2
-    frame[y1 : y1 + th, x1 : x1 + tw] = anchor.image_bgr
-
-
 def _paste_checked_mark(frame: np.ndarray, *, berth_idx: int, crate_idx: int) -> None:
-    """将标准化去底大绿勾前景模板贴到指定泊位货箱中心（供离线测试精确模拟已装船状态）。"""
-    raw = cv2.imread(str(_CHECKED_TPL_PATH), cv2.IMREAD_UNCHANGED)
-    assert raw is not None and raw.shape[2] == 4
-    bgr = raw[:, :, :3]
-    alpha = raw[:, :, 3] > 0
-    th, tw = bgr.shape[:2]
-    spec = next(s for s in TRADE_BERTH_SPECS if s[0] == berth_idx)
-    cx = TRADE_CRATE_XS[crate_idx]
-    cy = spec[1]
-    x1 = cx - tw // 2
-    y1 = cy - th // 2
-    roi = frame[y1 : y1 + th, x1 : x1 + tw]
-    roi[alpha] = bgr[alpha]
+    paste_trade_crate_checked(frame, berth_idx=berth_idx, crate_idx=crate_idx)
 
 
 def _make_port_frame(
@@ -81,13 +62,13 @@ def _make_port_frame(
     with_shortage_modal: bool = False,
 ) -> np.ndarray:
     frame = synthesize_non_hud_frame(store, with_red_back=False, bg_color_bgr=(215, 210, 195))
-    _paste_anchor(frame, store, "trade_close_x")
+    paste_ui_anchor(frame, store, "trade_close_x")
     if isinstance(checked_by_berth, Mapping):
         for berth_idx, crate_indices in checked_by_berth.items():
             for c_idx in crate_indices:
                 _paste_checked_mark(frame, berth_idx=berth_idx, crate_idx=c_idx)
     if with_shortage_modal:
-        _paste_anchor(frame, store, "shortage_modal_close_x")
+        paste_ui_anchor(frame, store, "shortage_modal_close_x")
     return frame
 
 
@@ -381,7 +362,9 @@ async def test_trade_port_claim_congrats_in_place_new_ship_and_two_phase_load_al
     ships = {s["id"]: s for s in cards["贸易港口"]["layout"]["overview"]["ships"]}
     assert ships["berth_1"]["arrivalAt"] == v1.wake_at_ms
     assert ships["berth_2"]["stateName"] == "未解锁"
-    assert ships["berth_3"]["products"] == [{"name": "缺:面包", "count": 2, "filled": False, "color": "red"}]
+    assert ships["berth_3"]["products"] == [
+        {"name": "缺:面包", "count": 2, "filled": False, "isShortage": True, "color": "red"}
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -491,7 +474,7 @@ async def test_higher_priority_reservation_falls_back_to_single_crate_safe_mode(
     f_hud = synthesize_clean_hud_frame(store_tpl)
     f_port = _make_port_frame(store_tpl, checked_by_berth={1: (0, 1, 2)})
     f_card = synthesize_non_hud_frame(store_tpl, with_red_back=False, bg_color_bgr=(180, 185, 200))
-    _paste_anchor(f_card, store_tpl, "trade_close_x")
+    paste_ui_anchor(f_card, store_tpl, "trade_close_x")
 
     cfg: dict[str, Any] = {
         "island": {
@@ -720,4 +703,338 @@ async def test_enter_retries_once_when_first_go_click_stays_on_hud(tmp_path: Pat
     assert rep.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
     assert any(c.label == "task:trade:open_port" for c in harness.bundle.raw_input.clicks)
     assert any(c.label == "task:trade:open_port_retry" for c in harness.bundle.raw_input.clicks)
+
+
+# ---------------------------------------------------------------------------
+# 9. PR #171 双轴审查回归矩阵（Spec (a)-1, (c)-1 ~ (c)-4）
+# ---------------------------------------------------------------------------
+
+
+def test_unobserved_net_deficit_not_canceled_by_stale_stock_across_waves() -> None:
+    """Spec (c)-1：跨波次 mark_stale 保留旧 _stock 后登记未观测净缺口，绝不被旧库存冲抵为 0。"""
+    mod = IslandCargoModule()
+    reg = ModuleRegistry([mod])
+    proj = project_scheduling_config(
+        {"island": {"cargo": True, "factory": {"enabled": True, "demandProduce": True, "demandPriority": ["trade"]}}}
+    )
+    ledger = SharedResourceLedger(registry=reg, projection=proj)
+
+    # 上一轮观测到面包=5，然后跨波次 mark_stale（清空 _observed_stock_items 但保留 _stock=5）
+    ledger.observe_live_stock("面包", 5)
+    ledger.mark_stale(clear_demands=True)
+    assert ledger.is_stock_observed("面包") is False
+    assert ledger.stock["面包"] == 5
+
+    # 新波次贸易泊位先于工厂进港，弹窗实报「面包还需: 2」
+    plan = ledger.set_task_net_deficits(
+        "island.cargo:berth_1",
+        {"面包": 2},
+        establishes_reservation=True,
+        require_full_completion=True,
+    )
+    # 立即保持 unmet=2（不冲抵至 0、不假唤醒！）
+    assert plan.unmet_by_source.get("island.cargo:berth_1", {}).get("面包") == 2
+    assert ledger.should_wake_requester("island.cargo:berth_1") is False
+
+    # 随后工厂实测回写真实物理库存为 3（旧库存已过时），账本一次性重校准为 3+2=5（净缺口仍=2）
+    ledger.observe_live_stock("面包", 3)
+    plan2 = ledger.gap_plan
+    assert plan2 is not None
+    assert plan2.reservations_by_source.get("island.cargo:berth_1", {}).get("面包") == 3
+    assert plan2.unmet_by_source.get("island.cargo:berth_1", {}).get("面包") == 2
+    assert ledger.should_wake_requester("island.cargo:berth_1") is False
+
+
+def test_peer_berth_reservation_only_triggers_fallback_for_lower_priority_peer() -> None:
+    """Spec (c)-3：同源低优泊位预留不得迫使高优泊位退回单箱流，仅严格先序预留才触发。"""
+    mod = IslandCargoModule()
+    reg = ModuleRegistry([mod])
+    proj = project_scheduling_config(
+        {"island": {"cargo": True, "factory": {"enabled": True, "demandProduce": True, "demandPriority": ["trade"]}}}
+    )
+    ledger = SharedResourceLedger(registry=reg, projection=proj)
+    ledger.observe_live_stock("面包", 3)
+
+    # 低优泊位 2（缺 3 箱，rank_key=(3, 1800, 2)）持有面包预留
+    plan = ledger.set_task_demands(
+        "island.cargo:berth_2",
+        {"面包": 5},
+        establishes_reservation=True,
+        reservation_rank_key=(3, 1800, 2),
+    )
+    assert plan.reservations_by_source.get("island.cargo:berth_2", {}).get("面包") == 3
+    # 更高优泊位 1（缺 1 箱，rank_key=(1, 600, 1)）不应被低优泊位 2 拖入单箱回退
+    assert (
+        ledger.has_higher_priority_reservation(
+            "island.cargo:berth_1",
+            demand_source="trade",
+            include_peer_group=True,
+            reservation_rank_key=(1, 600, 1),
+        )
+        is False
+    )
+    # 更低优泊位 3（缺 4 箱，rank_key=(4, 3600, 3)）排在泊位 2 之后，应触发单箱回退保护泊位 2 预留
+    assert (
+        ledger.has_higher_priority_reservation(
+            "island.cargo:berth_3",
+            demand_source="trade",
+            include_peer_group=True,
+            reservation_rank_key=(4, 3600, 3),
+        )
+        is True
+    )
+
+
+@pytest.mark.asyncio
+async def test_short_circuit_re_registers_docked_net_deficits_after_new_wave_clear(tmp_path: Path) -> None:
+    """Spec (c)-2：稳态 GO! 无绿勾 0 点击短路在跨波次账本清空后仍须重登在港船净缺口与预留。"""
+    store_tpl = VisionTemplateStore()
+    f_hud = synthesize_clean_hud_frame(store_tpl)
+    f_port_shortage = _make_port_frame(
+        store_tpl, checked_by_berth={1: (0, 1, 2)}, with_shortage_modal=True
+    )
+    f_port_docked = _make_port_frame(store_tpl, checked_by_berth={1: (0, 1, 2)})
+
+    cfg: dict[str, Any] = {"island": {"cargo": True, "cargoDailyLoadLimit": 10}}
+    _db, sink, acc_id = _create_sink(tmp_path, db_name="trade_sc_rekeep.db", desired_config=cfg)
+    mod = IslandCargoModule()
+    reg = ModuleRegistry([mod])
+    harness = build_contract_offline_context(
+        frames=[("hud", f_hud)],
+        registry=reg,
+        template_store=store_tpl,
+        desired_config=cfg,
+        sink=sink,
+        account_id=acc_id,
+    )
+    state: dict[str, Any] = {"screen": "hud"}
+
+    def _ocr_resolver(_roi: Any, frame_id: str | None, roi_name: str | None, _bb: Any) -> list[OcrLine]:
+        if frame_id == "port_shortage":
+            if roi_name == "shortage_modal_title":
+                return [OcrLine("所需产品不足", 1.0)]
+            if roi_name and roi_name.startswith("trade_shortage_list"):
+                return [OcrLine("面包还需:", 1.0), OcrLine("2", 1.0)]
+        if frame_id == "port_docked":
+            if roi_name == "trade_port_title":
+                return [OcrLine("贸易港口", 1.0)]
+            if roi_name in ("trade_berth_1_btn", "trade_berth_1_band"):
+                return [OcrLine("全部交货", 1.0)]
+        return []
+
+    harness.bundle.ocr._resolver = _ocr_resolver
+    orig_capture = harness.bundle.window.capture_frame
+    orig_click = harness.bundle.raw_input.click
+
+    def _cap() -> CapturedFrame:
+        base = orig_capture()
+        if state["screen"] == "port_shortage":
+            return CapturedFrame(
+                frame_bgr=f_port_shortage, timestamp_s=base.timestamp_s, frame_id="port_shortage", geometry=base.geometry, sidebar_expanded=False
+            )
+        if state["screen"] == "port_docked":
+            return CapturedFrame(
+                frame_bgr=f_port_docked, timestamp_s=base.timestamp_s, frame_id="port_docked", geometry=base.geometry, sidebar_expanded=False
+            )
+        return CapturedFrame(
+            frame_bgr=f_hud, timestamp_s=base.timestamp_s, frame_id="hud", geometry=base.geometry, sidebar_expanded=False
+        )
+
+    def _clk(x: float, y: float, *, safe_radius_px: float | None = None, label: str = "") -> None:
+        orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
+        if "open_port" in label:
+            state["screen"] = "port_docked"
+        elif "load_all_b1" in label:
+            state["screen"] = "port_shortage"
+        elif "shortage_close" in label:
+            state["screen"] = "port_docked"
+        elif "close_port" in label:
+            state["screen"] = "hud"
+
+    harness.bundle.window.capture_frame = _cap  # type: ignore[method-assign]
+    harness.bundle.raw_input.click = _clk  # type: ignore[method-assign]
+
+    executor = TaskPipelineExecutor()
+    # Wave 1：冷启动建账 -> 发现缺 2 个面包
+    rep1 = await executor.run_task_unit(mod.task_units()[0], harness.ctx)
+    assert rep1.outcome.status is TaskOutcomeStatus.WAITING_RESOURCE
+    assert harness.ledger.gap_plan is not None
+    assert harness.ledger.gap_plan.unmet_by_source.get("island.cargo:berth_1") == {"面包": 2}
+
+    # 模拟新波次清空账本声明，但主界面 GO! 依然无绿勾
+    harness.ledger.mark_stale(clear_demands=True)
+    assert harness.ledger.has_active_declaration("island.cargo:berth_1") is False
+    clicks_before = len(harness.bundle.raw_input.clicks)
+
+    # Wave 2：稳态 0 点击短路，但必须自动重登净缺口并返回 WAITING_RESOURCE（绝不蒸发缺口）
+    rep2 = await executor.run_task_unit(mod.task_units()[0], harness.ctx)
+    assert len(harness.bundle.raw_input.clicks) == clicks_before
+    assert rep2.outcome.status is TaskOutcomeStatus.WAITING_RESOURCE
+    assert harness.ledger.has_active_declaration("island.cargo:berth_1") is True
+    assert harness.ledger.gap_plan is not None
+    assert harness.ledger.gap_plan.unmet_by_source.get("island.cargo:berth_1") == {"面包": 2}
+
+
+@pytest.mark.asyncio
+async def test_unknown_post_state_without_depart_evidence_never_counts_departed(tmp_path: Path) -> None:
+    """Spec (c)-4：点击全部交货后 OCR 抖动返回 unknown 且无 4 绿勾、无返航倒计时时，严禁误判满载发船。"""
+    store_tpl = VisionTemplateStore()
+    f_hud = synthesize_clean_hud_frame(store_tpl)
+    f_port_before = _make_port_frame(store_tpl, checked_by_berth={1: (0, 1)})
+    f_port_jitter = _make_port_frame(store_tpl, checked_by_berth={1: (0, 1)})
+
+    cfg: dict[str, Any] = {"island": {"cargo": True, "cargoDailyLoadLimit": 10}}
+    db, sink, acc_id = _create_sink(tmp_path, db_name="trade_unknown_guard.db", desired_config=cfg)
+    mod = IslandCargoModule()
+    reg = ModuleRegistry([mod])
+    harness = build_contract_offline_context(
+        frames=[("hud", f_hud)],
+        registry=reg,
+        template_store=store_tpl,
+        desired_config=cfg,
+        sink=sink,
+        account_id=acc_id,
+    )
+    state: dict[str, Any] = {"screen": "hud"}
+
+    def _ocr_resolver(_roi: Any, frame_id: str | None, roi_name: str | None, _bb: Any) -> list[OcrLine]:
+        if frame_id == "port_before":
+            if roi_name == "trade_port_title":
+                return [OcrLine("贸易港口", 1.0)]
+            if roi_name in ("trade_berth_1_btn", "trade_berth_1_band"):
+                return [OcrLine("全部交货", 1.0)]
+        # port_jitter 模拟 OCR 抖动全空 -> unknown
+        return []
+
+    harness.bundle.ocr._resolver = _ocr_resolver
+    orig_capture = harness.bundle.window.capture_frame
+    orig_click = harness.bundle.raw_input.click
+
+    def _cap() -> CapturedFrame:
+        base = orig_capture()
+        if state["screen"] == "port_before":
+            return CapturedFrame(
+                frame_bgr=f_port_before, timestamp_s=base.timestamp_s, frame_id="port_before", geometry=base.geometry, sidebar_expanded=False
+            )
+        if state["screen"] == "port_jitter":
+            return CapturedFrame(
+                frame_bgr=f_port_jitter, timestamp_s=base.timestamp_s, frame_id="port_jitter", geometry=base.geometry, sidebar_expanded=False
+            )
+        return CapturedFrame(
+            frame_bgr=f_hud, timestamp_s=base.timestamp_s, frame_id="hud", geometry=base.geometry, sidebar_expanded=False
+        )
+
+    def _clk(x: float, y: float, *, safe_radius_px: float | None = None, label: str = "") -> None:
+        orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
+        if "open_port" in label:
+            state["screen"] = "port_before"
+        elif "load_all_b1" in label:
+            state["screen"] = "port_jitter"
+        elif "close_port" in label:
+            state["screen"] = "hud"
+
+    harness.bundle.window.capture_frame = _cap  # type: ignore[method-assign]
+    harness.bundle.raw_input.click = _clk  # type: ignore[method-assign]
+
+    executor = TaskPipelineExecutor()
+    rep = await executor.run_task_unit(mod.task_units()[0], harness.ctx)
+    # 严禁误判发船、严禁虚报进展、每日装货次数保持 0
+    assert rep.outcome.made_progress is False
+    assert rep.evidence.no_change_attempts >= 1
+    assert db.get_real_engine_daily_ledger(acc_id, now_ms=harness.ctx.now_ms())["cargoLoadsCompleted"] == 0
+
+
+@pytest.mark.asyncio
+async def test_partial_load_all_consumes_satisfied_known_deficit_items(tmp_path: Path) -> None:
+    """Spec (a)-1：分支 C 局部装船装走部分既有已知缺口品时，精准扣减账本与工厂进度账本。"""
+    store_tpl = VisionTemplateStore()
+    f_hud = synthesize_clean_hud_frame(store_tpl)
+    f_port_before = _make_port_frame(store_tpl, checked_by_berth={1: (0, 1)})
+    f_port_after = _make_port_frame(store_tpl, checked_by_berth={1: (0, 1, 2)})
+    f_port_shortage = _make_port_frame(
+        store_tpl, checked_by_berth={1: (0, 1, 2)}, with_shortage_modal=True
+    )
+
+    cfg: dict[str, Any] = {"island": {"cargo": True, "cargoDailyLoadLimit": 10}}
+    _db, sink, acc_id = _create_sink(tmp_path, db_name="trade_partial_consume.db", desired_config=cfg)
+    mod = IslandCargoModule()
+    reg = ModuleRegistry([mod])
+    harness = build_contract_offline_context(
+        frames=[("hud", f_hud)],
+        registry=reg,
+        template_store=store_tpl,
+        desired_config=cfg,
+        sink=sink,
+        account_id=acc_id,
+    )
+    # 模拟上轮 1 号泊位登记已知缺口：面包×2 与 烤鱼×3；此时面包已凑齐 2 个，烤鱼仍缺 3 个
+    consumed_factory_events: list[dict[str, int]] = []
+    harness.ledger.bind_factory_progress_consumer(lambda items: consumed_factory_events.append(dict(items)))
+    harness.ledger.observe_live_stock("面包", 2)
+    harness.ledger.observe_live_stock("烤鱼", 0)
+    harness.ledger.set_task_demands(
+        "island.cargo:berth_1",
+        {"面包": 2, "烤鱼": 3},
+        establishes_reservation=True,
+        require_full_completion=True,
+    )
+
+    state: dict[str, Any] = {"screen": "hud"}
+
+    def _ocr_resolver(_roi: Any, frame_id: str | None, roi_name: str | None, _bb: Any) -> list[OcrLine]:
+        if frame_id == "port_shortage":
+            if roi_name == "shortage_modal_title":
+                return [OcrLine("所需产品不足", 1.0)]
+            if roi_name and roi_name.startswith("trade_shortage_list"):
+                return [OcrLine("烤鱼还需:", 1.0), OcrLine("3", 1.0)]
+        if frame_id in ("port_before", "port_after"):
+            if roi_name == "trade_port_title":
+                return [OcrLine("贸易港口", 1.0)]
+            if roi_name in ("trade_berth_1_btn", "trade_berth_1_band"):
+                return [OcrLine("全部交货", 1.0)]
+        return []
+
+    harness.bundle.ocr._resolver = _ocr_resolver
+    orig_capture = harness.bundle.window.capture_frame
+    orig_click = harness.bundle.raw_input.click
+
+    def _cap() -> CapturedFrame:
+        base = orig_capture()
+        mapping = {
+            "hud": ("hud", f_hud),
+            "port_before": ("port_before", f_port_before),
+            "port_after": ("port_after", f_port_after),
+            "port_shortage": ("port_shortage", f_port_shortage),
+        }
+        fid, img = mapping[state["screen"]]
+        return CapturedFrame(
+            frame_bgr=img, timestamp_s=base.timestamp_s, frame_id=fid, geometry=base.geometry, sidebar_expanded=False
+        )
+
+    def _clk(x: float, y: float, *, safe_radius_px: float | None = None, label: str = "") -> None:
+        orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
+        if "open_port" in label:
+            state["screen"] = "port_before"
+        elif "load_all_b1" in label:
+            state["screen"] = "port_after"
+        elif "probe_shortage_b1" in label:
+            state["screen"] = "port_shortage"
+        elif "shortage_close" in label:
+            state["screen"] = "port_after"
+        elif "close_port" in label:
+            state["screen"] = "hud"
+
+    harness.bundle.window.capture_frame = _cap  # type: ignore[method-assign]
+    harness.bundle.raw_input.click = _clk  # type: ignore[method-assign]
+
+    executor = TaskPipelineExecutor()
+    rep = await executor.run_task_unit(mod.task_units()[0], harness.ctx)
+    assert rep.outcome.status is TaskOutcomeStatus.WAITING_RESOURCE
+    assert rep.outcome.made_progress is True
+    # 已装走的面包×2 必须精准从共享账本与工厂进度账本扣减；仍缺的烤鱼×3 保持在账本等待补产
+    assert harness.ledger.stock["面包"] == 0
+    assert any(ev.get("面包") == 2 for ev in consumed_factory_events)
+    assert harness.ledger.gap_plan is not None
+    assert harness.ledger.gap_plan.unmet_by_source.get("island.cargo:berth_1") == {"烤鱼": 3}
+
 

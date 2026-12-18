@@ -377,9 +377,9 @@ function countByChannel(ch: ChatChannel): number {
               v-for="(p, pIdx) in ship.products || []"
               :key="pIdx"
               class="ov-mat-chip"
-              :class="{ 'is-shortage': p.color === 'red' || p.filled === false }"
+              :class="{ 'is-shortage': Boolean(p.isShortage) || p.color === 'red' || p.filled === false }"
             >
-              {{ String(p.name || '').startsWith('缺:') ? `${p.name}×${p.count}` : `货箱: ${p.name}×${p.count}` }}
+              {{ (Boolean(p.isShortage) || String(p.name || '').startsWith('缺:')) ? `${p.name}×${p.count}` : `货箱: ${p.name}×${p.count}` }}
             </span>
           </div>
         </div>

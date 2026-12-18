@@ -109,7 +109,7 @@ describe('贸易港口卡片与主页角色卡规范术语契约 (ADR-0022)', ()
                     state: 'docked',
                     stateName: '在港装船（缺 1 箱）',
                     arrivalAt: null,
-                    products: [{ name: '缺:面包', count: 2, filled: false, color: 'red' }],
+                    products: [{ name: '缺:面包', count: 2, filled: false, isShortage: true, color: 'red' }],
                   },
                   {
                     id: 'berth_2',
