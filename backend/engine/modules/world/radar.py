@@ -78,6 +78,8 @@ WORLD_RADAR_TARGET_CARD = "世界"
 
 MAX_CLAIM_ROUNDS: int = 3
 MAX_CLAIMS_PER_RUN: int = 20
+MAX_DISPATCHES_PER_RUN: int = 20
+MAX_WORK_CYCLES: int = 10
 MAX_SAME_PIN_CLAIM_NO_CHANGE: int = 2
 MAX_REWARD_DISMISS_CLICKS: int = 4
 RADAR_OPEN_SETTLE_MIN_S: float = 0.75
@@ -550,6 +552,8 @@ class WorldRadarTask(BaseAutonomousTask):
         no_change_attempts = 0
         claim_cap_hit = False
         skipped_claim_slots: set[str] = set()
+        unnavigable_slots: set[str] = set()
+        non_recoverable_slots: set[str] = set()
         latest_world_status: WorldFleetStatus | None = None
         latest_gasoline: int | None = self._fleet.cached_gasoline(ctx)
         fleet_march_done_ms: dict[int, int] = {}
@@ -744,83 +748,118 @@ class WorldRadarTask(BaseAutonomousTask):
                     scan = scan_radar_map(ctx, map_frame)
             return rounds_done, None
 
-        claim_rounds, preempt_draft = _drain_claimable_pins(max_rounds=MAX_CLAIM_ROUNDS)
-        if preempt_draft is not None:
-            return preempt_draft
+        def _handle_unopened_pin_selection(
+            selected_pin: RadarPin,
+            sel_frame: CapturedFrame,
+            label_title: str,
+        ) -> tuple[CapturedFrame, RadarMapScan, bool]:
+            """点击图钉后底卡未展开：若弹出 `恭喜获得` 按领奖收罩，否则仅刷新海图并安全跳过（严禁假留证/拉黑/盲点收底卡）。"""
+            nonlocal claimed_total
+            if is_reward_overlay(ctx, sel_frame):
+                before_progress = scan.level_progress.current if scan.level_progress is not None else None
+                before_count = len(scan.pins)
+                refreshed = self._dismiss_reward_overlay(ctx, sel_frame)
+                next_scan = scan_radar_map(ctx, refreshed)
+                claimed_total += 1
+                state_overrides.pop(selected_pin.slot_key, None)
+                in_flight_dispatched_slots.discard(selected_pin.slot_key)
+                self._session_state.clear_badge_stuck()
+                after_val = (
+                    next_scan.level_progress.current
+                    if next_scan.level_progress is not None
+                    else len(next_scan.pins)
+                )
+                evidences.append(
+                    ActionEvidence(
+                        kind="world_radar_claim",
+                        summary=f"领取联盟情报奖励（{label_title}）",
+                        before=before_progress if before_progress is not None else before_count,
+                        after=after_val,
+                        delta=1,
+                        verified=True,
+                        frame_id=refreshed.frame_id,
+                        meta={
+                            "slot": selected_pin.slot_key,
+                            "sawRewardOverlay": True,
+                            "triggeredDuringSelect": True,
+                        },
+                    )
+                )
+                return refreshed, next_scan, True
+            radar_check = self._verify_radar(ctx, sel_frame)
+            if radar_check is not None and radar_check.verified:
+                return sel_frame, scan_radar_map(ctx, sel_frame), False
+            return map_frame, scan, False
 
-        # 若本轮存在所有待领奖图钉均连续未消，设防呆避免 HUD 绿勾探针死循环重唤醒
-        remaining_claimables = [
-            p for p in scan.pins if p.state is RadarPinState.CLAIMABLE and p.slot_key not in skipped_claim_slots
-        ]
-        if skipped_claim_slots and not remaining_claimables and claimed_total == 0:
-            self._session_state.mark_badge_stuck(cycle_key)
+        def _pin_eff_type(p: RadarPin) -> RadarEventType:
+            return type_overrides.get(p.slot_key, p.event_type)
 
-        # 领奖达硬上限（3 轮或 20 枚）且仍有未领绿勾：交内核规范撤退并返回 completed(made_progress=True) 让权
-        if (claim_cap_hit or claim_rounds >= MAX_CLAIM_ROUNDS) and remaining_claimables and evidences:
-            _publish_output(scan)
-            return TaskExecutionDraft.completed(
-                finish_scope=FinishScope.CYCLE,
-                claimed_made_progress=True,
-                action_evidences=evidences,
-                no_change_attempts=no_change_attempts,
-                event=self._build_summary_event(
-                    claimed=claimed_total,
-                    dispatched=dispatched_total,
-                    warnings=warnings,
-                    pure_claim_mode=pure_claim_mode,
-                ),
+        def _collect_dispatch_candidates(cur_scan: RadarMapScan) -> list[RadarPin]:
+            cands = [
+                p
+                for p in cur_scan.pins
+                if p.state is RadarPinState.IDLE
+                and state_overrides.get(p.slot_key, p.state) is RadarPinState.IDLE
+                and p.slot_key not in unnavigable_slots
+                and p.slot_key not in non_recoverable_slots
+                and _pin_eff_type(p) is not RadarEventType.UNKNOWN
+                and sub_enabled.get(_pin_eff_type(p), False)
+            ]
+            cands.sort(
+                key=lambda p: (
+                    _pin_eff_type(p).priority_rank,
+                    p.quality.priority_rank,
+                    p.y,
+                    p.x,
+                )
             )
+            return cands
 
         # --------------------------------------------------------------
-        # Step 3: 派发符合子开关的空闲图钉（纯领奖模式直接跳过 0 派兵）
+        # 多波连贯闭环：收割绿勾（刷出储存池新任务） <-> 持续派兵直至三船全忙或可派清空
         # --------------------------------------------------------------
-        if not pure_claim_mode and not scan.empty_map:
-            def _handle_unopened_pin_selection(
-                selected_pin: RadarPin,
-                sel_frame: CapturedFrame,
-                label_title: str,
-            ) -> tuple[CapturedFrame, RadarMapScan]:
-                """点击图钉后底卡未展开：若弹出 `恭喜获得` 按领奖收罩，否则仅刷新海图并安全跳过（严禁假留证/拉黑/盲点收底卡）。"""
-                nonlocal claimed_total
-                if is_reward_overlay(ctx, sel_frame):
-                    before_progress = scan.level_progress.current if scan.level_progress is not None else None
-                    before_count = len(scan.pins)
-                    refreshed = self._dismiss_reward_overlay(ctx, sel_frame)
-                    next_scan = scan_radar_map(ctx, refreshed)
-                    claimed_total += 1
-                    self._session_state.clear_badge_stuck()
-                    after_val = (
-                        next_scan.level_progress.current
-                        if next_scan.level_progress is not None
-                        else len(next_scan.pins)
-                    )
-                    evidences.append(
-                        ActionEvidence(
-                            kind="world_radar_claim",
-                            summary=f"领取联盟情报奖励（{label_title}）",
-                            before=before_progress if before_progress is not None else before_count,
-                            after=after_val,
-                            delta=1,
-                            verified=True,
-                            frame_id=refreshed.frame_id,
-                            meta={
-                                "slot": selected_pin.slot_key,
-                                "sawRewardOverlay": True,
-                                "triggeredDuringSelect": True,
-                            },
-                        )
-                    )
-                    return refreshed, next_scan
-                radar_check = self._verify_radar(ctx, sel_frame)
-                if radar_check is not None and radar_check.verified:
-                    return sel_frame, scan_radar_map(ctx, sel_frame)
-                return map_frame, scan
+        for wave_idx in range(MAX_WORK_CYCLES):
+            wave_claim_rounds, preempt_draft = _drain_claimable_pins(max_rounds=MAX_CLAIM_ROUNDS)
+            if preempt_draft is not None:
+                return preempt_draft
+
+            # 仅首波检测领奖卡死防呆；达到单次硬上限且仍有绿勾时规范让权
+            remaining_claimables = [
+                p for p in scan.pins if p.state is RadarPinState.CLAIMABLE and p.slot_key not in skipped_claim_slots
+            ]
+            if wave_idx == 0 and skipped_claim_slots and not remaining_claimables and claimed_total == 0:
+                self._session_state.mark_badge_stuck(cycle_key)
+
+            if (claim_cap_hit or (wave_idx == 0 and wave_claim_rounds >= MAX_CLAIM_ROUNDS)) and remaining_claimables and evidences:
+                _publish_output(scan)
+                return TaskExecutionDraft.completed(
+                    finish_scope=FinishScope.CYCLE,
+                    claimed_made_progress=True,
+                    action_evidences=evidences,
+                    no_change_attempts=no_change_attempts,
+                    event=self._build_summary_event(
+                        claimed=claimed_total,
+                        dispatched=dispatched_total,
+                        warnings=warnings,
+                        pure_claim_mode=pure_claim_mode,
+                    ),
+                )
+
+            if pure_claim_mode or scan.empty_map or gasoline_exhausted or dispatched_total >= MAX_DISPATCHES_PER_RUN:
+                break
 
             # 3a. 先对未知图标图钉在零付费海图内单击展开底卡 OCR 分类（以便未知图标为路易斯时获最高优先级）
+            wave_dispatched = 0
+            wave_select_claimed = 0
+            no_idle_fleets = False
             unknown_idle = [
                 p
                 for p in scan.pins
-                if p.state is RadarPinState.IDLE and p.event_type is RadarEventType.UNKNOWN
+                if p.state is RadarPinState.IDLE
+                and p.event_type is RadarEventType.UNKNOWN
+                and p.slot_key not in type_overrides
+                and p.slot_key not in unnavigable_slots
+                and p.slot_key not in non_recoverable_slots
             ]
             for pin in unknown_idle:
                 if self._session_state.is_unknown_skipped(cycle_key, pin.slot_key):
@@ -830,7 +869,11 @@ class WorldRadarTask(BaseAutonomousTask):
                 if not sel.selected or sel.frame is None:
                     continue
                 if not sel.bottom_card_open:
-                    map_frame, scan = _handle_unopened_pin_selection(pin, sel.frame, pin.title or pin.slot_key)
+                    map_frame, scan, sel_claimed = _handle_unopened_pin_selection(
+                        pin, sel.frame, pin.title or pin.slot_key
+                    )
+                    if sel_claimed:
+                        wave_select_claimed += 1
                     continue
                 card = parse_bottom_card(ctx, sel.frame, near=(pin.x, pin.y))
                 if card.in_progress:
@@ -864,29 +907,10 @@ class WorldRadarTask(BaseAutonomousTask):
                         ),
                     )
 
-            # 3b. 按固定类序 + 同类品质序（橙 → 紫 → 蓝）排序全部可派候选图钉
-            def _pin_eff_type(p: RadarPin) -> RadarEventType:
-                return type_overrides.get(p.slot_key, p.event_type)
-
-            candidates = [
-                p
-                for p in scan.pins
-                if p.state is RadarPinState.IDLE
-                and state_overrides.get(p.slot_key, p.state) is RadarPinState.IDLE
-                and _pin_eff_type(p) is not RadarEventType.UNKNOWN
-                and sub_enabled.get(_pin_eff_type(p), False)
-            ]
-            candidates.sort(
-                key=lambda p: (
-                    _pin_eff_type(p).priority_rank,
-                    p.quality.priority_rank,
-                    p.y,
-                    p.x,
-                )
-            )
-
+            # 3b. 按固定类序 + 同类品质序（橙 → 紫 → 蓝）持续派发，直至本波清空或三船全忙
+            candidates = _collect_dispatch_candidates(scan)
             for cand in candidates:
-                if gasoline_exhausted or no_idle_fleets:
+                if gasoline_exhausted or no_idle_fleets or dispatched_total >= MAX_DISPATCHES_PER_RUN:
                     break
                 eff_type = _pin_eff_type(cand)
                 eff_title = title_overrides.get(cand.slot_key, cand.title or eff_type.default_title)
@@ -911,7 +935,9 @@ class WorldRadarTask(BaseAutonomousTask):
                     warnings.append(f"选中图钉 {eff_title}（{cand.slot_key}）失败，跳过")
                     continue
                 if not sel.bottom_card_open:
-                    map_frame, scan = _handle_unopened_pin_selection(live_pin, sel.frame, eff_title)
+                    map_frame, scan, sel_claimed = _handle_unopened_pin_selection(live_pin, sel.frame, eff_title)
+                    if sel_claimed:
+                        wave_select_claimed += 1
                     continue
 
                 card = parse_bottom_card(ctx, sel.frame, near=(live_pin.x, live_pin.y))
@@ -966,6 +992,29 @@ class WorldRadarTask(BaseAutonomousTask):
                 if overlay is not None and overlay.kind == "paid_hazard_subcard":
                     await self._trip_paid_hazard_breaker(ctx, popup_frame, overlay.detail or "购买💎")
 
+                # 实机保护：若点击「前往」后仍停留在海图底卡展开态（目标不可跳转），本轮剪枝跳过避免多波空点
+                radar_after_go = self._verify_radar(ctx, popup_frame)
+                if radar_after_go is not None and radar_after_go.verified and radar_after_go.bottom_card_open:
+                    unnavigable_slots.add(cand.slot_key)
+                    warnings.append(f"跳过{eff_title}：点击「前往」后停留在海图（目标可能不可前往），本轮跳过")
+                    map_frame = self._collapse_bottom_card(ctx)
+                    scan = scan_radar_map(ctx, map_frame)
+                    _io.raise_if_interrupted(ctx)
+                    if ctx.should_preempt():
+                        _publish_output(scan)
+                        return TaskExecutionDraft.preempted(
+                            claimed_made_progress=bool(evidences),
+                            action_evidences=evidences,
+                            event=self._build_summary_event(
+                                claimed=claimed_total,
+                                dispatched=dispatched_total,
+                                warnings=warnings,
+                                pure_claim_mode=pure_claim_mode,
+                                preempted=True,
+                            ),
+                        )
+                    continue
+
                 # 大地图零弹窗读取当前舰队三态与粗汽油
                 world_status = self._fleet.read_world_status(ctx, popup_frame)
                 if world_status is not None:
@@ -978,6 +1027,7 @@ class WorldRadarTask(BaseAutonomousTask):
 
                 skip_reason: str | None = None
                 mission: DispatchMission | None = None
+                recoverable_skip = False
 
                 # 粗汽油 < 500 立即中止剩余派兵
                 if (
@@ -986,6 +1036,7 @@ class WorldRadarTask(BaseAutonomousTask):
                     and world_status.coarse_gasoline < self._fleet.petrol_per_fleet
                 ):
                     gasoline_exhausted = True
+                    recoverable_skip = True
                     skip_reason = f"汽油不足（当前约 {world_status.coarse_gasoline} < {self._fleet.petrol_per_fleet}）"
 
                 # 救援难民：仅大地图弹窗正向亮绿白名单直判，严禁点击物品图标
@@ -1047,8 +1098,10 @@ class WorldRadarTask(BaseAutonomousTask):
                                 )
                             ):
                                 gasoline_exhausted = True
+                                recoverable_skip = True
                             elif "无空闲" in verdict.reason and eff_type is not RadarEventType.FIXED:
                                 no_idle_fleets = True
+                                recoverable_skip = True
 
                 # 通过预检：签发 `world_target_cta` 强证明点击白名单动作钮并走 `WorldFleetService.dispatch`
                 if skip_reason is None and mission is not None:
@@ -1075,10 +1128,11 @@ class WorldRadarTask(BaseAutonomousTask):
                             latest_gasoline = outcome.snapshot.gasoline_balance
                         if outcome.dispatched and outcome.evidence is not None:
                             dispatched_total += 1
+                            wave_dispatched += 1
                             in_flight_dispatched_slots.add(cand.slot_key)
                             state_overrides[cand.slot_key] = RadarPinState.IN_PROGRESS
                             evidences.append(outcome.evidence)
-                            # 读一次出征后世界大地图舰队条获取行军倒计时（用于精确 WAITING_SCHEDULE）
+                            # 读一次出征后世界大地图舰队条获取行军倒计时（用于精确 WAITING_SCHEDULE 与三船全忙即停）
                             post_frame = _io.capture(ctx)
                             post_ws = self._fleet.read_world_status(ctx, post_frame)
                             if post_ws is not None:
@@ -1086,6 +1140,8 @@ class WorldRadarTask(BaseAutonomousTask):
                                 if post_ws.coarse_gasoline is not None and latest_gasoline is None:
                                     latest_gasoline = post_ws.coarse_gasoline
                                 _record_world_fleet_timers(post_ws, ctx.now_ms())
+                                if post_ws.slots and post_ws.idle_count == 0:
+                                    no_idle_fleets = True
                         else:
                             skip_reason = outcome.reason or "选队出征未通过双保险校验"
                             if (
@@ -1096,11 +1152,15 @@ class WorldRadarTask(BaseAutonomousTask):
                                 )
                             ):
                                 gasoline_exhausted = True
+                                recoverable_skip = True
                             elif "无空闲" in skip_reason and eff_type is not RadarEventType.FIXED:
                                 no_idle_fleets = True
+                                recoverable_skip = True
 
                 if skip_reason is not None:
                     warnings.append(f"跳过{eff_title}：{skip_reason}")
+                    if not recoverable_skip:
+                        non_recoverable_slots.add(cand.slot_key)
 
                 # 非阻塞：每枚处理完毕立即回到海图继续下一枚，并在安全检查点检测软抢占
                 returned = self._return_to_radar_map(ctx)
@@ -1139,14 +1199,24 @@ class WorldRadarTask(BaseAutonomousTask):
                         ),
                     )
 
-            # 3c. 尾轮顺手收割：短行军任务在多队派兵期间已完成亮绿勾时，当场领奖免多跑一趟进出图
-            if not claim_cap_hit and any(
+            # 波间闭环判定：
+            # 1) 海图上已出现新完成的绿勾（即便三船全忙，领完奖可能刷出新任务且先发船已返程空闲）-> 立刻进入下一波先领奖再续派
+            has_new_claimables = (not claim_cap_hit) and any(
                 p.state is RadarPinState.CLAIMABLE and p.slot_key not in skipped_claim_slots
                 for p in scan.pins
+            )
+            if has_new_claimables:
+                continue
+            # 2) 本波有新进展、仍有空闲船且海图上存在新出现的可派候选 -> 继续派满
+            if (
+                (wave_dispatched > 0 or wave_select_claimed > 0)
+                and not gasoline_exhausted
+                and not no_idle_fleets
+                and dispatched_total < MAX_DISPATCHES_PER_RUN
+                and _collect_dispatch_candidates(scan)
             ):
-                _, tail_preempt = _drain_claimable_pins(max_rounds=1)
-                if tail_preempt is not None:
-                    return tail_preempt
+                continue
+            break
 
         # --------------------------------------------------------------
         # Step 4: 诚实运行快照、单条汇总事件与三类不破休眠 WAITING_SCHEDULE 分流

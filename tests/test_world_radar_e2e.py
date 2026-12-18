@@ -597,7 +597,8 @@ async def test_e2e_priority_non_combat_city_ring_pirate_multi_fleet_and_louis_de
     # 验证诚实观测：路易斯与海盗实际进弹窗有 requiredPower，其余未进弹窗图钉为 None
     by_title = {it["title"]: it for it in out.radar_items}
     assert by_title["击退海盗"]["requiredPower"] == 2_800_000
-    assert by_title["征收科技点"]["requiredPower"] is None
+    collect_item = by_title.get("征收科技点") or by_title["收集资源"]
+    assert collect_item["requiredPower"] is None
 
     # 3 支空闲队跑非战斗 4 类：严格按 征收科技点 -> 探查敌城(城市三圆环) -> 占领宝藏(橙) -> (无空闲停止)，释放后再派 打捞宝箱(蓝)
     sim2 = _RadarWorldSimulator(
@@ -1320,4 +1321,104 @@ async def test_e2e_garrisoned_in_progress_fallback_uses_realistic_short_estimate
     assert out.wake_at_ms is not None
     wake_delta_s = (out.wake_at_ms - bundle.clock.now_ms()) / 1000.0
     assert 10.0 <= wake_delta_s <= 35.0, f"wake_delta_s={wake_delta_s}"
+    bundle.raw_input.assert_no_forbidden_clicks(STORE.calibration)
+
+
+@pytest.mark.asyncio
+async def test_e2e_multi_wave_dispatch_till_all_fleets_busy_claim_refill_and_continue(tmp_path: Path) -> None:
+    """实机交互闭环：持续派兵直到 3 船全忙；若回海图时已有任务完成亮绿勾，
+    自动领奖（刷出储存池新任务）且在空闲船可用时继续派兵，直至全部清完或三船全忙无绿勾。"""
+
+    class _MultiWaveSim(_RadarWorldSimulator):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._wave1_pins: list[SimPin] = []
+
+        def on_click(self, x: float, y: float, label: str) -> None:
+            was_fs = self.screen == "fleet_select"
+            active_pin = self.active_popup_pin
+            prev_dispatches = len(self.dispatch_order)
+            super().on_click(x, y, label)
+            if was_fs and len(self.dispatch_order) > prev_dispatches and active_pin is not None:
+                self._wave1_pins.append(active_pin)
+                # 第 3 队刚派出（3 船全忙瞬间），第 1 队恰好完成变绿勾且返程空闲
+                if len(self.dispatch_order) == 3:
+                    self._wave1_pins[0].state = RadarPinState.CLAIMABLE
+                    self.fleets[2].state = "空闲中"
+
+    refill_pin = SimPin(680, 520, RadarQuality.ORANGE, "box", RadarPinState.IDLE, "储存池橙箱", cta_word="打捞")
+    sim = _MultiWaveSim(
+        pins=[
+            SimPin(
+                180, 520, RadarQuality.ORANGE, "tools", RadarPinState.IDLE,
+                "征收科技点", cta_word="征收", refill_on_claim=(refill_pin,),
+            ),
+            SimPin(420, 660, RadarQuality.PURPLE, "flag", RadarPinState.IDLE, "占领宝藏", cta_word="占领"),
+            SimPin(545, 760, RadarQuality.BLUE, "box", RadarPinState.IDLE, "打捞宝箱", cta_word="打捞"),
+        ],
+        fleets=[
+            SimFleet("舰队一", "200.00万", "空闲中"),
+            SimFleet("舰队二", "180.00万", "空闲中"),
+            SimFleet("舰队三", "150.00万", "空闲中"),
+        ],
+        gasoline=300_000,
+        refresh_text="下次刷新时间 02:00:00",
+    )
+    _, runner, ctx, bundle, _ = _mount_sim(tmp_path, sim)
+    rep = await runner.run_task(WORLD_RADAR_TASK_ID, ctx)
+    assert rep.ok is True and rep.pipeline_report is not None
+    # 第 1 波派满 3 船 -> 领走已完成的「征收科技点」并补出「储存池橙箱」 -> 第 2 波用刚空闲的船继续派「储存池橙箱」
+    assert sim.claim_order == ["征收科技点"]
+    assert sim.dispatch_order == [
+        "征收科技点(orange,k=1)",
+        "占领宝藏(purple,k=1)",
+        "打捞宝箱(blue,k=1)",
+        "储存池橙箱(orange,k=1)",
+    ]
+    bundle.raw_input.assert_no_forbidden_clicks(STORE.calibration)
+
+
+@pytest.mark.asyncio
+async def test_e2e_unnavigable_go_button_skips_cleanly_without_repeating_across_waves(tmp_path: Path) -> None:
+    """实机回归：若某枚图钉点击「前往」后游戏仍停留在海图底卡展开态（目标不可跳转），
+    须收起底卡、给出明确跳过诊断并在后续波次剪枝，绝不重复空点同一个死图钉。"""
+
+    class _DeadGoSim(_RadarWorldSimulator):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.dead_go_clicks = 0
+
+        def on_click(self, x: float, y: float, label: str) -> None:
+            if "world_radar:go:" in label and self.selected_pin is not None and self.selected_pin.bottom_title == "死城探查":
+                self.dead_go_clicks += 1
+                # 模拟游戏客户端对「前往」无响应，保持海图底卡展开态
+                return
+            was_fs = self.screen == "fleet_select"
+            active_pin = self.active_popup_pin
+            prev_dispatches = len(self.dispatch_order)
+            super().on_click(x, y, label)
+            if was_fs and len(self.dispatch_order) > prev_dispatches and active_pin is not None:
+                # 另一枚正常任务完成后触发第 2 波，检验死图钉不会被重复空点
+                active_pin.state = RadarPinState.CLAIMABLE
+                for fl in self.fleets:
+                    fl.state = "空闲中"
+
+    sim = _DeadGoSim(
+        pins=[
+            SimPin(300, 940, RadarQuality.BLUE, "horn", RadarPinState.IDLE, "死城探查", cta_word="探查", popup_style="city_ring"),
+            SimPin(545, 760, RadarQuality.BLUE, "box", RadarPinState.IDLE, "打捞宝箱", cta_word="打捞"),
+        ],
+        fleets=[SimFleet("舰队一", "180.00万", "空闲中")],
+        gasoline=300_000,
+        refresh_text="下次刷新时间 02:00:00",
+    )
+    _, runner, ctx, bundle, _ = _mount_sim(tmp_path, sim)
+    rep = await runner.run_task(WORLD_RADAR_TASK_ID, ctx)
+    assert rep.ok is True
+    assert sim.dead_go_clicks == 1
+    assert sim.dispatch_order == ["打捞宝箱(blue,k=1)"]
+    assert sim.claim_order == ["打捞宝箱"]
+    out = ctx.get_module_output(WORLD_RADAR_MODULE_ID)
+    assert isinstance(out, WorldRadarOutput)
+    assert any("探查" in note and "停留在海图" in note for note in out.skipped_notes)
     bundle.raw_input.assert_no_forbidden_clicks(STORE.calibration)

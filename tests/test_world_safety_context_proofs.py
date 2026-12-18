@@ -507,3 +507,20 @@ def test_reward_overlay_with_garbled_title_and_diamond_card_not_flagged_as_paid_
     )
     overlay = bundle.vision.classify_world_overlay(frame, frame_id="reward_diamond")
     assert overlay is None or overlay.kind != "paid_hazard_subcard"
+
+
+def test_orange_reward_card_on_radar_bottom_card_does_not_spoof_red_back_button(tmp_path: Path) -> None:
+    """实机事故回归：橙色打捞宝箱展开底卡时，左下首张橙色奖励卡片落入红返回检测区（H≈10~12），
+    绝不可误判为 `red_back_visible=True` 而吞掉 `bottom_card_open=True`。"""
+    import cv2
+    import numpy as np
+
+    bundle, frame_id = _radar_bundle(tmp_path, bottom_card=True)
+    frame = bundle.window.capture_frame().frame_bgr.copy()
+    # 在左下角绘制与实机橙色品质卡片一致的橙色（HSV H=11, S=210, V=220）覆盖 _RED_BACK_ROI 大部区域
+    orange_bgr = cv2.cvtColor(np.uint8([[[11, 210, 220]]]), cv2.COLOR_HSV2BGR)[0, 0].tolist()
+    cv2.rectangle(frame, (52, 1512), (168, 1632), tuple(int(c) for c in orange_bgr), thickness=-1)
+    ver = bundle.vision.verify_radar_fullscreen_map(frame, frame_id=frame_id)
+    assert ver.verified is True
+    assert ver.bottom_card_open is True
+    assert ver.red_back_visible is False

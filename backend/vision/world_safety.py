@@ -331,22 +331,29 @@ class WorldSafetyContextMixin:
         """海图顶栏浅紫标题带像素占比（全屏海图≈ 0.9+，基地/世界/弹窗态≈ 0）。"""
         return _hsv_ratio(frame_ref, RADAR_TITLE_BAND_ROI, _RADAR_BAND_HSV_LO, _RADAR_BAND_HSV_HI)
 
-    def _red_back_score(self, frame_ref: np.ndarray) -> float:
+    def _red_back_probe(self, frame_ref: np.ndarray) -> tuple[float, bool]:
+        """返回 `(红返回得分, 模板是否命中)`；严格收紧纯红 Hue 避开橙色奖励卡片误触发。"""
         roi = crop_ref(frame_ref, *_RED_BACK_ROI)
         pixel_score = 0.0
         if roi.size:
             hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-            m1 = cv2.inRange(hsv, np.array([0, 110, 110]), np.array([12, 255, 255]))
-            m2 = cv2.inRange(hsv, np.array([165, 110, 110]), np.array([180, 255, 255]))
+            m1 = cv2.inRange(hsv, np.array([0, 110, 110]), np.array([7, 255, 255]))
+            m2 = cv2.inRange(hsv, np.array([168, 110, 110]), np.array([180, 255, 255]))
             ratio = float(cv2.countNonZero(cv2.bitwise_or(m1, m2))) / float(roi.shape[0] * roi.shape[1])
             if ratio > 0.12:
                 pixel_score = min(1.0, ratio / 0.24)
         template_score = 0.0
+        template_matched = False
         if "red_back_btn" in self.template_store.list_ui_anchor_names():
             match = self.match_ui_anchor(frame_ref, "red_back_btn")
             if match.matched:
                 template_score = float(match.score)
-        return round(max(pixel_score, template_score), 4)
+                template_matched = True
+        return round(max(pixel_score, template_score), 4), template_matched
+
+    def _red_back_score(self, frame_ref: np.ndarray) -> float:
+        score, _ = self._red_back_probe(frame_ref)
+        return score
 
     # ------------------------------------------------------------------
     # radar_fullscreen_map
@@ -398,12 +405,17 @@ class WorldSafetyContextMixin:
         if level is None:
             reasons.append("title_missing")
 
-        red_score = self._red_back_score(frame_ref)
-        red_visible = red_score > 0.0
+        red_score, red_tpl_matched = self._red_back_probe(frame_ref)
+        bottom_ratio = _hsv_ratio(frame_ref, RADAR_BOTTOM_CARD_ROI, _LAVENDER_CARD_HSV_LO, _LAVENDER_CARD_HSV_HI)
+        # 底卡展开态淡紫色大卡片会完全遮盖左下红返回键；仅在模板未命中且底卡已铺满底部时优先判为底卡展开，防止橙色首张奖励卡误判为红返回
+        if bottom_ratio >= _RADAR_BOTTOM_CARD_MIN_RATIO and not red_tpl_matched:
+            red_visible = False
+            bottom_open = True
+        else:
+            red_visible = red_score > 0.0
+            bottom_open = bottom_ratio >= _RADAR_BOTTOM_CARD_MIN_RATIO and not red_visible
         if red_visible:
             scores["red_back_btn"] = _score(red_score)
-        bottom_ratio = _hsv_ratio(frame_ref, RADAR_BOTTOM_CARD_ROI, _LAVENDER_CARD_HSV_LO, _LAVENDER_CARD_HSV_HI)
-        bottom_open = bottom_ratio >= _RADAR_BOTTOM_CARD_MIN_RATIO and not red_visible
         if bottom_open:
             scores["bottom_card"] = _score(bottom_ratio)
         refresh_hit = next(
