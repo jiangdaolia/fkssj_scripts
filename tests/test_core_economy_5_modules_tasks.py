@@ -103,7 +103,6 @@ async def test_core_economy_5_modules_register_8_task_descriptors_and_evaluate_e
     assert [t.task_id for t in reg.schedulable_tasks()] == [
         "island.farm:replant",
         "island.factory:produce",
-        "island.factory:idle_restock",
         "island.cargo:berth_1",
         "island.cargo:berth_2",
         "island.cargo:berth_3",
@@ -1563,14 +1562,14 @@ async def test_bounded_three_tier_factory_cascade_and_live_ocr_stock_override_co
     steps = await scheduler.drain_until_quiescent(ctx, max_steps=25)
     executed_ids = [s.task_id for s in steps]
 
-    # 1. 工厂排产整波仅执行 1 次；三级跨厂链仅推进海水提取厂(淡水×16) + 1趟定向补排金属厂(粗铁×4)，绝不第2趟补排建材厂(防风门窗=0)
+    # 1. 工厂排产整波仅执行 1 次；统一闭环在单次执行内即完成跨厂秒产级联（淡水×16 -> 粗铁×4 -> 防风门窗×1）
     assert executed_ids.count("island.factory:produce") == 1
     instant_crafted = (ctx.get_module_output("island.factory:produce") or {}).get(
         "instant_crafted", {}
     )
     assert instant_crafted.get("淡水") == 16
     assert instant_crafted.get("粗铁") == 4
-    assert instant_crafted.get("防风门窗", 0) == 0
+    assert instant_crafted.get("防风门窗") == 1
 
     # 2. 无空耕地（empty_plots=0）时，即便选种厂秒产出玉米种子(+1)，绝不回唤 island.farm:replant
     assert instant_crafted.get("玉米种子") == 1

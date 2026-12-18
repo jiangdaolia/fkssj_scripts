@@ -1,4 +1,4 @@
-"""工厂进度账本与闲时补库任务 0 点击短路/次轮 0 点格集成测试（ADR-0016）。"""
+"""工厂进度账本与统一 `island.factory:produce` 0 点击短路/次轮 0 点格集成测试（ADR-0016 / Issue #158）。"""
 
 from __future__ import annotations
 
@@ -9,24 +9,31 @@ from typing import Any
 import pytest
 
 from backend.engine.core.context import TaskExecutionContext
+from backend.engine.core.contracts import FactScope, TaskOutcomeStatus
 from backend.engine.core.registry import ModuleRegistry
 from backend.engine.core.runner import StandaloneTaskRunner
-from backend.engine.factory_progress_bridge import resolve_factory_progress_state
+from backend.engine.factory_progress_bridge import (
+    build_factory_progress_consumer,
+    resolve_factory_progress_state,
+)
 from backend.engine.factory_progress_ledger import (
     AccountFactoryProgressState,
     BuildingQueueState,
     FactoryDailyCalibration,
     FactoryDynamicProgress,
+    FactoryPermanentCalibration,
     FactoryProgressStore,
 )
-from backend.engine.idle_restock_planner import resolve_idle_restock_targets
 from backend.engine.modules.island import factory as factory_mod
+from backend.engine.modules.island._factory_unified_produce import (
+    resolve_regular_targets_from_projection,
+)
 from backend.engine.protocol import EngineSink
 from backend.engine.real_engine import RealExecutionEngine
 from backend.engine.recipe_dag import normalize_factory_to_official
 from backend.schema.assets import load_static_asset_bundle
 from backend.store.database import StateStore
-from backend.vision.ports import OperationInterruptedError, OcrLine
+from backend.vision.ports import OcrLine, OperationInterruptedError
 from backend.vision.templates import VisionTemplateStore
 from backend.vision.testing import build_offline_platform_ports
 from tests.helpers.task_contract_matrix import (
@@ -34,62 +41,234 @@ from tests.helpers.task_contract_matrix import (
     synthesize_clean_hud_frame,
     synthesize_non_hud_frame,
 )
-from tests.test_factory_idle_restock_contract import _build_idle_restock_ring_harness
 
 
-def _seed_calibrated_full_state(harness: Any, *, stock_override: dict[str, int] | None = None) -> AccountFactoryProgressState:
+def _inject_min_factory_snapshot(
+    harness: Any,
+    ring: list[tuple[str, int]],
+    *,
+    free_slots: int = 6,
+) -> None:
+    harness.ctx.fact_store.set_fact(
+        factory_mod.FACT_FACTORY_SNAPSHOT,
+        {
+            "factories": {},
+            "visited_buildings": tuple(b for b, _ in ring),
+            "free_slots_by_building": {b: free_slots for b, _ in ring},
+        },
+        scope=FactScope.WAVE,
+        producer_task_id="island.factory:collect",
+        observed_at_ms=harness.ctx.now_ms(),
+        day_key=harness.ctx.day_key,
+        epoch=harness.ctx.epoch,
+    )
+
+
+def _build_produce_ring_harness(
+    tpl_store: VisionTemplateStore,
+    *,
+    ring: list[tuple[str, int]],
+    initial_stock: dict[str, int],
+    keep_stock: int = 50,
+    instant_items: set[str] | None = None,
+    fresh_water_stock: int = 0,
+) -> tuple[Any, ModuleRegistry, Any, dict[str, Any]]:
+    """构造自包含的统一工厂排产环状离线测试夹具。"""
+    hud_frame = synthesize_clean_hud_frame(tpl_store)
+    fac_frame = synthesize_non_hud_frame(
+        tpl_store, with_red_back=False, bg_color_bgr=(64, 76, 96)
+    )
+    cfg = load_static_asset_bundle().clone_default_desired_config()
+    cfg["island"]["factory"]["enabled"] = True
+    cfg["island"]["factory"]["gain"] = True
+    cfg["island"]["factory"]["produce"] = True
+    cfg["island"]["factory"]["keepStock"] = keep_stock
+    cfg["island"]["factory"]["freshWaterStock"] = fresh_water_stock
+    cfg["island"]["factory"]["disabledFactories"] = ["种子厂", "军工厂"]
+
+    mod = factory_mod.IslandFactoryModule()
+    reg = ModuleRegistry([mod])
+    unit = reg.get_task_unit("island.factory:produce")
+    assert unit is not None
+
+    harness = build_contract_offline_context(
+        frames=[("hud", hud_frame)],
+        registry=reg,
+        template_store=tpl_store,
+        desired_config=cfg,
+    )
+    _inject_min_factory_snapshot(harness, ring)
+
+    inst_set = set(instant_items or ())
+    sim: dict[str, Any] = {
+        "screen": "hud",
+        "ring_idx": 0,
+        "selected": "",
+        "stock": dict(initial_stock),
+        "queue_by_bldg": {b: {} for b, _ in ring},
+        "claimable_bldg": "",
+    }
+    orig_cap = harness.bundle.window.capture_frame
+    orig_click = harness.bundle.raw_input.click
+
+    def _cap() -> Any:
+        base = orig_cap()
+        return type(base)(
+            frame_bgr=fac_frame if sim["screen"] == "factory" else hud_frame,
+            timestamp_s=base.timestamp_s,
+            frame_id=f"fac_{sim['ring_idx']}_{sim['selected']}"
+            if sim["screen"] == "factory"
+            else "hud",
+            geometry=base.geometry,
+            sidebar_expanded=False,
+        )
+
+    def _click(x: float, y: float, *, safe_radius_px=None, label: str = "") -> None:
+        orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
+        if "open_start_factory" in label:
+            sim["screen"] = "factory"
+            sim["ring_idx"] = 0
+            sim["selected"] = ""
+        elif "close_factory_panel" in label:
+            sim["screen"] = "hud"
+        elif "factory_prev_arrow" in label or "factory_next_arrow" in label:
+            sim["ring_idx"] = (sim["ring_idx"] + 1) % len(ring)
+            sim["selected"] = ""
+        elif "select_recipe:" in label or "inspect_recipe:" in label:
+            sim["selected"] = label.split(":")[-1]
+        elif ":produce:" in label:
+            item = label.split(":")[-1]
+            bldg = ring[sim["ring_idx"]][0]
+            node = harness.ctx.recipes[item]
+            for ing, qty in node.ingredients:
+                sim["stock"][ing] = max(0, sim["stock"].get(ing, 0) - qty)
+            if item in inst_set:
+                sim["stock"][item] = sim["stock"].get(item, 0) + 1
+                sim["claimable_bldg"] = bldg
+            else:
+                qmap = sim["queue_by_bldg"][bldg]
+                qmap[item] = qmap.get(item, 0) + 1
+        elif "claim" in label:
+            sim["claimable_bldg"] = ""
+
+    def _ocr(_roi: Any, _fid: str | None, roi_name: str | None, _bbox: Any) -> list[OcrLine]:
+        if sim["screen"] != "factory":
+            return []
+        bldg, lv = ring[sim["ring_idx"]]
+        if roi_name == "factory_title":
+            return [OcrLine(f"{bldg} {lv}级", 0.99)]
+        if roi_name in ("factory_recipe_detail", "factory_detail"):
+            sel = sim["selected"]
+            if sel:
+                return [
+                    OcrLine(sel, 0.99),
+                    OcrLine(f"库存: {sim['stock'].get(sel, 0)}/50", 0.99),
+                ]
+            return []
+        if roi_name == "factory_recipe_ingredients":
+            sel = sim["selected"]
+            node = harness.ctx.recipes.get(sel) if sel else None
+            if node is not None:
+                return [
+                    OcrLine(f"{ing} {sim['stock'].get(ing, 0)}/{qty}", 0.99)
+                    for ing, qty in node.ingredients
+                ]
+            return []
+        if roi_name == "factory_queue":
+            qmap = sim["queue_by_bldg"].get(bldg, {})
+            return [OcrLine(f"{k} x{v}", 0.99) for k, v in qmap.items() if v > 0]
+        if roi_name == "factory_slot1_countdown":
+            qmap = sim["queue_by_bldg"].get(bldg, {})
+            if sum(qmap.values()) > 0:
+                return [OcrLine("00:10:00", 0.99)]
+            return []
+        if roi_name == "factory_claimable":
+            if sim["claimable_bldg"] == bldg:
+                return [OcrLine("可领取", 0.99)]
+            return []
+        return []
+
+    harness.bundle.window.capture_frame = _cap  # type: ignore[method-assign]
+    harness.bundle.raw_input.click = _click  # type: ignore[method-assign]
+    harness.bundle.ocr._resolver = _ocr
+
+    return unit, reg, harness, sim
+
+
+def _seed_calibrated_full_state(
+    harness: Any,
+    *,
+    stock_override: dict[str, int] | None = None,
+    next_claim_offset_ms: int | None = None,
+) -> AccountFactoryProgressState:
     """为全部常规目标建筑播种已校准且库存达标的状态，令 `should_skip_factory_visit` 可短路。"""
     proj = harness.ctx.projection
-    targets = resolve_idle_restock_targets(proj, harness.ctx.recipes)
+    targets = resolve_regular_targets_from_projection(proj, harness.ctx.recipes)
     daily = FactoryDailyCalibration(harness.ctx.day_key)
     dyn = FactoryDynamicProgress(calibrated=True)
     now_ms = harness.ctx.now_ms()
     for item_name, target in targets.items():
         node = harness.ctx.recipes.get(item_name)
-        building = normalize_factory_to_official(node.building_official) if node is not None else ""
+        building = (
+            normalize_factory_to_official(node.building_official)
+            if node is not None
+            else ""
+        )
         dyn.stock[item_name] = int((stock_override or {}).get(item_name, target))
         if building and building not in dyn.buildings:
-            dyn.buildings[building] = BuildingQueueState(
-                building, (), recorded_at_ms=now_ms - 1_000_000
-            )
+            if next_claim_offset_ms is not None and building == "材料厂":
+                dyn.buildings[building] = BuildingQueueState(
+                    building,
+                    ("长绳",),
+                    slot1_remaining_s=float(next_claim_offset_ms) / 1000.0,
+                    recorded_at_ms=now_ms,
+                    next_claim_at_ms=now_ms + next_claim_offset_ms,
+                )
+            else:
+                dyn.buildings[building] = BuildingQueueState(
+                    building, (), recorded_at_ms=now_ms - 1_000_000
+                )
     state = AccountFactoryProgressState(harness.ctx.account_id, daily, dyn)
     harness.ctx.factory_progress_state = state
     return state
 
 
-def test_idle_restock_calibrated_full_factory_zero_click_short_circuit() -> None:
-    """已校准且全厂未到期/无空槽缺口时：0 点击直接 verified_noop 完成并记录 nextWakeupMs/skippedReason。"""
+def test_produce_calibrated_full_factory_zero_click_short_circuit() -> None:
+    """已校准且全厂未到期/无空槽缺口时：0 点击直接跳过并返回全厂最早唤醒时间。"""
     tpl_store = VisionTemplateStore()
-    unit, reg, harness, _interact = _build_idle_restock_ring_harness(
+    unit, reg, harness, _interact = _build_produce_ring_harness(
         tpl_store,
         ring=[("材料厂", 1)],
         initial_stock={"碎布": 1000, "布匹": 20},
         keep_stock=20,
         instant_items={"布匹"},
     )
-    _seed_calibrated_full_state(harness, stock_override={"布匹": 20})
+    now_ms = harness.ctx.now_ms()
+    _seed_calibrated_full_state(
+        harness, stock_override={"布匹": 20}, next_claim_offset_ms=600_000
+    )
 
     runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
     rep = asyncio.run(runner.run_task_unit(unit, harness.ctx, no_deps=True))
     assert rep.ok is True
     assert rep.pipeline_report is not None
-    assert rep.pipeline_report.outcome.made_progress is False
-    assert rep.pipeline_report.evidence.verified_noop is True
+    assert rep.pipeline_report.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert rep.pipeline_report.outcome.wake_at_ms == now_ms + 600_000
 
     # 进厂前短路：零业务点击、零导航点击（连镜头归位/打开工厂面板都未发生）
     assert len(harness.bundle.raw_input.clicks) == 0
 
-    out = harness.ctx.get_module_output("island.factory:idle_restock")
+    out = harness.ctx.get_module_output("island.factory:produce")
     assert isinstance(out, dict)
+    assert out["pass2_short_circuited"] is True
     assert "skippedReason" in out
-    assert "nextWakeupMs" in out
-    assert out["rounds_executed"] == 0
+    assert out["nextWakeupMs"] == now_ms + 600_000
 
 
-def test_idle_restock_second_round_reconciles_queue_without_inspect_clicks() -> None:
+def test_produce_second_round_reconciles_queue_without_inspect_clicks() -> None:
     """次轮 0 点格：沿 < 路过厂不点配方格，以 6 槽差值结算完工入库并刷新动态账本。"""
     tpl_store = VisionTemplateStore()
-    unit, reg, harness, _interact = _build_idle_restock_ring_harness(
+    unit, reg, harness, _interact = _build_produce_ring_harness(
         tpl_store,
         ring=[("材料厂", 1)],
         initial_stock={"碎布": 2000, "布匹": 0},
@@ -109,7 +288,10 @@ def test_idle_restock_second_round_reconciles_queue_without_inspect_clicks() -> 
         },
     )
     harness.ctx.factory_progress_state = AccountFactoryProgressState(
-        harness.ctx.account_id, daily, dyn
+        harness.ctx.account_id,
+        daily,
+        dyn,
+        permanent=FactoryPermanentCalibration(permanent_instant_items={"布匹"}),
     )
 
     runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
@@ -130,7 +312,6 @@ def test_idle_restock_second_round_reconciles_queue_without_inspect_clicks() -> 
     assert inspect_clicks == []
 
     state = harness.ctx.factory_progress_state
-    # 差值结算：上轮队列 (布匹,) -> 本轮空队列 => 完工入库 1 件
     assert state.dynamic.buildings["材料厂"].queue_slots == ()
     assert state.dynamic.stock.get("布匹", 0) >= 1
 
@@ -161,11 +342,6 @@ async def test_factory_execute_guard_invalidates_dynamic_on_human_yield() -> Non
     assert state.dynamic.buildings == {}
 
 
-# ===========================================================================
-# ADR-0016 端到端闭环测试（首遍建账落盘 / 次轮 0 点格 / 当页秒产 10s 循环）
-# ===========================================================================
-
-
 def _build_progress_ledger_factory_harness(
     *,
     ring: list[tuple[str, int]],
@@ -173,15 +349,14 @@ def _build_progress_ledger_factory_harness(
     stock_by_recipe: dict[str, int],
     queue_by_bldg: dict[str, dict[str, int]] | None = None,
     instant_items: set[str] | None = None,
-    claim_delay_s: float | None = None,
 ) -> tuple[Any, Any, Any, dict[str, Any]]:
-    """构造可测绿色配方格、0 点格 6 槽自匹配与当页秒产 10 秒停留循环的离线工厂夹具。"""
+    """构造可测绿色配方格、首遍建账与次轮 0 点格差值结算的离线工厂夹具。"""
     tpl_store = VisionTemplateStore()
     hud_frame = synthesize_clean_hud_frame(tpl_store)
     fac_frame = synthesize_non_hud_frame(
         tpl_store, with_red_back=False, bg_color_bgr=(64, 76, 96)
     )
-    # 涂亮第 0 格（材料厂 slot0=布匹 / 海水提取厂 slot0=淡水）为亮绿色，触发绿格识别
+    # 涂亮第 0 格为亮绿色，触发绿格识别
     fac_frame[
         factory_mod.FACTORY_RECIPE_ROW_Y1S[0] : factory_mod.FACTORY_RECIPE_ROW_Y2S[0],
         factory_mod.FACTORY_RECIPE_COL_X1S[0] : factory_mod.FACTORY_RECIPE_COL_X2S[0],
@@ -203,19 +378,16 @@ def _build_progress_ledger_factory_harness(
         "ring_idx": 0,
         "last_inspected": "",
         "last_selected": "",
-        "last_produced": "",
-        "claim_ready_at": None,
         "fake_stock": dict(stock_by_recipe),
         "queue_by_bldg": {
             b: dict((queue_by_bldg or {}).get(b, {})) for b, _ in ring
         },
-        "produce_times": [],
+        "claimable": set(),
     }
     click_stats: dict[str, Any] = {
         "inspect": 0,
         "arrows": 0,
-        "claims": [],
-        "claim_items": [],
+        "produce": 0,
     }
     inst_set = set(instant_items or ())
 
@@ -225,7 +397,7 @@ def _build_progress_ledger_factory_harness(
         template_store=tpl_store,
         desired_config=cfg,
     )
-    clock = harness.bundle.clock
+    _inject_min_factory_snapshot(harness, ring)
     orig_cap = harness.bundle.window.capture_frame
     orig_click = harness.bundle.raw_input.click
 
@@ -234,7 +406,9 @@ def _build_progress_ledger_factory_harness(
         return type(base)(
             frame_bgr=fac_frame if ui["screen"] == "factory" else hud_frame,
             timestamp_s=base.timestamp_s,
-            frame_id=f"fac_{ui['ring_idx']}" if ui["screen"] == "factory" else "hud",
+            frame_id=f"fac_{ui['ring_idx']}_{click_stats['produce']}"
+            if ui["screen"] == "factory"
+            else "hud",
             geometry=base.geometry,
             sidebar_expanded=False,
         )
@@ -258,17 +432,13 @@ def _build_progress_ledger_factory_harness(
             ui["last_inspected"] = ui["last_selected"]
         elif ":produce:" in label:
             item = label.split(":")[-1]
-            ui["last_produced"] = item
-            if claim_delay_s is not None and item in inst_set:
-                ui["claim_ready_at"] = clock.monotonic() + float(claim_delay_s)
-                ui["produce_times"].append(clock.monotonic())
-        elif "instant_claim" in label or "claim_factory" in label:
-            item = ui.get("last_produced", "")
-            if item:
+            bldg = ring[ui["ring_idx"]][0]
+            click_stats["produce"] += 1
+            if item in inst_set:
                 ui["fake_stock"][item] = ui["fake_stock"].get(item, 0) + 1
-                ui["claim_ready_at"] = None
-                click_stats["claims"].append(clock.monotonic())
-                click_stats["claim_items"].append(item)
+                ui["claimable"].add(bldg)
+        elif "claim" in label:
+            ui["claimable"].discard(ring[ui["ring_idx"]][0])
 
     def _ocr(roi: Any, fid: str | None, roi_name: str | None, bbox: Any) -> list[OcrLine]:
         if ui["screen"] != "factory":
@@ -276,41 +446,19 @@ def _build_progress_ledger_factory_harness(
         bldg_name, bldg_lv = ring[ui["ring_idx"]]
         if roi_name == "factory_title":
             return [OcrLine(f"{bldg_name} {bldg_lv}级", 0.99)]
-        if roi_name == "factory_detail":
-            if ui["last_inspected"]:
+        if roi_name in ("factory_detail", "factory_recipe_detail"):
+            key = ui["last_selected"] or ui["last_inspected"]
+            if key:
                 return [
-                    OcrLine(
-                        f"库存: {ui['fake_stock'].get(ui['last_inspected'], 0)}/50", 0.99
-                    )
-                ]
-            return []
-        if roi_name == "factory_recipe_detail":
-            if ui["last_selected"]:
-                return [
-                    OcrLine(ui["last_selected"], 0.99),
-                    OcrLine(
-                        f"库存: {ui['fake_stock'].get(ui['last_selected'], 0)}/50", 0.99
-                    ),
+                    OcrLine(key, 0.99),
+                    OcrLine(f"库存: {ui['fake_stock'].get(key, 0)}/50", 0.99),
                 ]
             return []
         if roi_name == "factory_queue":
             qmap = ui["queue_by_bldg"].get(bldg_name, {})
             return [OcrLine(f"{k}: {v}", 0.99) for k, v in qmap.items() if v > 0]
-        if roi_name == "factory_slot1_countdown":
-            if (
-                claim_delay_s is not None
-                and ui["claim_ready_at"] is not None
-                and clock.monotonic() < ui["claim_ready_at"]
-            ):
-                return [OcrLine("00:00:10", 0.99)]
-            return []
         if roi_name == "factory_claimable":
-            if (
-                ui["claim_ready_at"] is not None
-                and clock.monotonic() >= ui["claim_ready_at"]
-            ):
-                return [OcrLine("可领取", 0.99)]
-            return []
+            return [OcrLine("可领取", 0.99)] if bldg_name in ui["claimable"] else []
         return []
 
     harness.bundle.window.capture_frame = _cap  # type: ignore[method-assign]
@@ -320,8 +468,8 @@ def _build_progress_ledger_factory_harness(
     return reg, harness, ui, click_stats
 
 
-def test_idle_restock_first_pass_calibrates_then_second_pass_zero_click_reconciles_and_exits_early() -> None:
-    """首遍真实建账落盘 -> 次轮 0 点格 6 槽差值精确加库存 + 单趟 < 提前退出。"""
+def test_produce_first_pass_calibrates_then_second_pass_zero_click_reconciles() -> None:
+    """首遍真实建账落盘 -> 次轮 0 点格 6 槽差值精确加库存 + 单趟 < 退出。"""
     ring = [("材料厂", 1), ("海水提取厂", 1)]
     reg, harness, ui, click_stats = _build_progress_ledger_factory_harness(
         ring=ring,
@@ -329,7 +477,7 @@ def test_idle_restock_first_pass_calibrates_then_second_pass_zero_click_reconcil
         stock_by_recipe={"碎布": 2000, "木材": 2000, "塑料": 2000, "布匹": 5, "淡水": 10},
         instant_items={"布匹", "淡水"},
     )
-    unit = reg.get_task_unit("island.factory:idle_restock")
+    unit = reg.get_task_unit("island.factory:produce")
     assert unit is not None
     runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
 
@@ -348,7 +496,6 @@ def test_idle_restock_first_pass_calibrates_then_second_pass_zero_click_reconcil
         )
     )
     assert rep1.ok is True
-    # 首遍真实建账：逐绿格点击印刷体详情卡 > 0
     assert click_stats["inspect"] > 0
 
     state = harness.ctx.factory_progress_state
@@ -365,6 +512,7 @@ def test_idle_restock_first_pass_calibrates_then_second_pass_zero_click_reconcil
         recorded_at_ms=harness.ctx.now_ms() - 1_000_000,
     )
     ui["last_inspected"] = ""
+    ui["last_selected"] = ""
     click_stats["inspect"] = 0
     click_stats["arrows"] = 0
 
@@ -377,108 +525,23 @@ def test_idle_restock_first_pass_calibrates_then_second_pass_zero_click_reconcil
         )
     )
     assert rep2.ok is True
-    # 次轮 0 点格：绝不逐格点击配方详情卡
     assert click_stats["inspect"] == 0
-    # 6 槽差值结算：prev (布匹,) -> curr () => 精确加库存 1 件
     assert state.dynamic.stock["布匹"] == 6
-    # 单趟 < 提前退出：全部待处理厂处理完立即退出，不空按剩余箭头（<= 单圈 2 次）
     assert click_stats["arrows"] <= len(ring)
 
 
-def test_idle_restock_in_page_instant_ten_second_stay_loop() -> None:
-    """当页秒产 10 秒间隔循环：排产后第 1 槽等待 10s 才出现可领取，在当页循环收取续排且不切厂；
-    等待期间触发人工退让会立刻中止并清空 dynamic、保留 daily。
-    """
-    ring = [("材料厂", 1), ("海水提取厂", 1)]
-    reg, harness, ui, click_stats = _build_progress_ledger_factory_harness(
-        ring=ring,
-        keep_stock=3,
-        stock_by_recipe={"碎布": 2000, "木材": 2000, "塑料": 2000, "布匹": 0, "淡水": 3},
-        instant_items={"布匹"},
-        claim_delay_s=10.0,
-    )
-    unit = reg.get_task_unit("island.factory:idle_restock")
-    assert unit is not None
-    runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
-
-    rep = asyncio.run(
-        runner.run_task_unit(
-            unit,
-            harness.ctx,
-            no_deps=True,
-            inject_stock={"碎布": 2000, "木材": 2000, "塑料": 2000, "布匹": 0, "淡水": 3},
-            inject_facts={
-                factory_mod.FACT_BASIC_FIXED_REDUCTION: {
-                    "value": {"predicted_instant_items": ["布匹"]},
-                    "scope": "daily",
-                },
-            },
-        )
-    )
-    assert rep.ok is True
-    # 在当页循环收取并继续补产直至达标（3 件）；除单圈巡检 2 次 < 外绝不额外切厂
-    assert click_stats["claim_items"].count("布匹") == 3
-    assert click_stats["arrows"] == len(ring)
-    # 每次排产到收取精确推进 10.0s
-    assert len(click_stats["claims"]) == 3
-    for produce_t, claim_t in zip(ui["produce_times"], click_stats["claims"]):
-        assert claim_t - produce_t == pytest.approx(10.0)
-
-    # 人工退让阶段：等待期间触发 human_input 立即中止并清空 dynamic、保留 daily
-    _, harness2, ui2, _ = _build_progress_ledger_factory_harness(
-        ring=ring,
-        keep_stock=3,
-        stock_by_recipe={"碎布": 2000, "木材": 2000, "塑料": 2000, "布匹": 0, "淡水": 3},
-        instant_items={"布匹"},
-        claim_delay_s=10.0,
-    )
-    state2 = resolve_factory_progress_state(harness2.ctx)
-    state2.daily.fixed_reduction_secs = 1200.0
-    state2.daily.base_durations_s["布匹"] = 10.0
-    state2.daily.unlocked_items_by_building["材料厂"] = ("布匹",)
-    state2.dynamic.calibrated = True
-    state2.dynamic.stock["布匹"] = 0
-    state2.dynamic.buildings["材料厂"] = BuildingQueueState(
-        "材料厂", (), recorded_at_ms=harness2.ctx.now_ms() - 1_000_000
-    )
-    harness2.bundle.clock.set_slice_hook(
-        lambda _clock: (
-            harness2.bundle.activity_monitor.trigger_human_input("mouse_move")
-            if ui2["claim_ready_at"] is not None
-            else None
-        )
-    )
-    unit2 = reg.get_task_unit("island.factory:idle_restock")
-    runner2 = StandaloneTaskRunner(registry=reg, executor=harness2.executor)
-    with pytest.raises(OperationInterruptedError):
-        asyncio.run(
-            runner2.run_task_unit(
-                unit2,
-                harness2.ctx,
-                no_deps=True,
-                inject_stock={"碎布": 2000, "布匹": 0},
-            )
-        )
-    assert state2.daily.fixed_reduction_secs == 1200.0
-    assert state2.daily.base_durations_s["布匹"] == 10.0
-    assert state2.dynamic.calibrated is False
-    assert state2.dynamic.stock == {}
-    assert state2.dynamic.buildings == {}
-
-
 def test_factory_collect_second_pass_zero_click_shares_progress_ledger() -> None:
-    """首遍由 FactoryCollectTask 建账后，FactoryIdleRestockTask 次轮巡检 0 次 inspect_recipe。"""
+    """首遍由 FactoryCollectTask 建账后，FactoryProduceTask 次轮巡检 0 次 inspect_recipe。"""
     ring = [("材料厂", 1), ("海水提取厂", 1)]
     reg, harness, ui, click_stats = _build_progress_ledger_factory_harness(
         ring=ring,
         keep_stock=5,
         stock_by_recipe={"碎布": 2000, "木材": 2000, "塑料": 2000, "布匹": 5, "淡水": 10},
         instant_items={"布匹", "淡水"},
-        claim_delay_s=0.0,
     )
     collect_unit = reg.get_task_unit("island.factory:collect")
-    idle_unit = reg.get_task_unit("island.factory:idle_restock")
-    assert collect_unit is not None and idle_unit is not None
+    produce_unit = reg.get_task_unit("island.factory:produce")
+    assert collect_unit is not None and produce_unit is not None
     runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
 
     rep1 = asyncio.run(
@@ -497,10 +560,11 @@ def test_factory_collect_second_pass_zero_click_shares_progress_ledger() -> None
 
     click_stats["inspect"] = 0
     ui["last_inspected"] = ""
+    ui["last_selected"] = ""
 
     rep2 = asyncio.run(
         runner.run_task_unit(
-            idle_unit,
+            produce_unit,
             harness.ctx,
             no_deps=True,
             inject_stock={"碎布": 2000, "木材": 2000, "塑料": 2000, "布匹": 5, "淡水": 10},
@@ -513,98 +577,88 @@ def test_factory_collect_second_pass_zero_click_shares_progress_ledger() -> None
         )
     )
     assert rep2.ok is True
-    # 次轮共享已校准账本：0 次 inspect_recipe
     assert click_stats["inspect"] == 0
 
 
-# ===========================================================================
-# PR #136 双轴审查回归：当页秒产无完工进展原料扣减 / 50ms 软抢占 / 人工退让 enter-withdraw 清零 / 真机引擎接线
-# ===========================================================================
-
-
-def test_idle_restock_instant_queued_no_claim_deducts_ingredients_and_syncs_queue() -> None:
-    """秒产已入队但 10s 后仍未可领取（claimed_n == 0）：像常规长耗时入队一样扣原料并同步共享账本。"""
+def test_produce_instant_batch_soft_preempt_and_human_yield_guard() -> None:
+    """批量秒产执行期间支持 50ms 软抢占提前返回；人工退让硬中断立刻清动态层并保留永久/当日层。"""
     ring = [("材料厂", 1)]
     reg, harness, ui, click_stats = _build_progress_ledger_factory_harness(
         ring=ring,
-        keep_stock=3,
-        stock_by_recipe={"碎布": 2000, "木材": 2000, "塑料": 2000, "布匹": 0, "淡水": 3},
+        keep_stock=10,
+        stock_by_recipe={"碎布": 2000, "布匹": 0},
         instant_items={"布匹"},
-        claim_delay_s=999.0,
     )
-    unit = reg.get_task_unit("island.factory:idle_restock")
-    assert unit is not None
-    runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
-
-    rep = asyncio.run(
-        runner.run_task_unit(
-            unit,
-            harness.ctx,
-            no_deps=True,
-            inject_stock={"碎布": 2000, "木材": 2000, "塑料": 2000, "布匹": 0, "淡水": 3},
-            inject_facts={
-                factory_mod.FACT_BASIC_FIXED_REDUCTION: {
-                    "value": {"predicted_instant_items": ["布匹"]},
-                    "scope": "daily",
-                },
-            },
-        )
+    state = resolve_factory_progress_state(harness.ctx)
+    state.permanent.permanent_instant_items.add("布匹")
+    state.daily.fixed_reduction_secs = 1200.0
+    state.daily.unlocked_items_by_building["材料厂"] = ("布匹",)
+    state.dynamic.calibrated = True
+    state.dynamic.stock["布匹"] = 0
+    state.dynamic.buildings["材料厂"] = BuildingQueueState(
+        "材料厂", (), recorded_at_ms=harness.ctx.now_ms() - 10_000
     )
-    assert rep.ok is True
 
-    state = harness.ctx.factory_progress_state
-    assert state is not None
-    # 共享账本：原料扣减 + 在产队列入账，绝不残留幻影原料
-    assert harness.ctx.ledger is not None
-    assert harness.ctx.ledger.stock.get("碎布", 0) < 2000
-    assert harness.ctx.ledger.in_progress.get("布匹", 0) >= 1
-    # 动态进度账本：入队留待下波自然消化
-    assert "布匹" in state.dynamic.buildings["材料厂"].queue_slots
-    out = harness.ctx.get_module_output("island.factory:idle_restock")
-    assert isinstance(out, dict)
-    assert out.get("long_restocked", {}).get("布匹", 0) >= 1
-
-
-def test_idle_restock_instant_ten_second_wait_soft_preempt_returns_early() -> None:
-    """当页秒产 10s 等待期间 50ms 软抢占立即返回：虚拟时钟推进远小于 10.0s，且软抢占不误清动态账本。"""
-    ring = [("材料厂", 1)]
-    reg, harness, ui, click_stats = _build_progress_ledger_factory_harness(
-        ring=ring,
-        keep_stock=3,
-        stock_by_recipe={"碎布": 2000, "木材": 2000, "塑料": 2000, "布匹": 0, "淡水": 3},
-        instant_items={"布匹"},
-        claim_delay_s=10.0,
-    )
-    unit = reg.get_task_unit("island.factory:idle_restock")
-    assert unit is not None
-    runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
-
-    # 排产入队后立即触发外层高优任务软抢占
     harness.ctx.bind_task_execution_hooks(
         task_id=None,
-        preempt_check_fn=lambda: ui["claim_ready_at"] is not None,
+        preempt_check_fn=lambda: click_stats["produce"] >= 2,
     )
-
+    unit = reg.get_task_unit("island.factory:produce")
+    assert unit is not None
+    runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
     rep = asyncio.run(
         runner.run_task_unit(
             unit,
             harness.ctx,
             no_deps=True,
-            inject_stock={"碎布": 2000, "木材": 2000, "塑料": 2000, "布匹": 0, "淡水": 3},
-            inject_facts={
-                factory_mod.FACT_BASIC_FIXED_REDUCTION: {
-                    "value": {"predicted_instant_items": ["布匹"]},
-                    "scope": "daily",
-                },
-            },
+            inject_stock={"碎布": 2000, "布匹": 0},
         )
     )
-    after_s = harness.bundle.clock.monotonic()
     assert rep.ok is True
-    # 10s 等待窗口从排产入队开始：软抢占应立即返回，而不是睡满 10.0s
-    assert ui["produce_times"]
-    wait_s = after_s - ui["produce_times"][0]
-    assert wait_s < 1.0
+    assert rep.pipeline_report is not None
+    assert rep.pipeline_report.outcome.status is TaskOutcomeStatus.PREEMPTED
+    assert 2 <= click_stats["produce"] < 10
+    assert state.dynamic.calibrated is True
+
+    # 人工退让阶段：触发 human_input 立即清空 dynamic、保留 permanent 与 daily
+    reg2, harness2, _ui2, cs2 = _build_progress_ledger_factory_harness(
+        ring=ring,
+        keep_stock=10,
+        stock_by_recipe={"碎布": 2000, "布匹": 0},
+        instant_items={"布匹"},
+    )
+    state2 = resolve_factory_progress_state(harness2.ctx)
+    state2.permanent.permanent_instant_items.add("布匹")
+    state2.daily.fixed_reduction_secs = 1200.0
+    state2.daily.unlocked_items_by_building["材料厂"] = ("布匹",)
+    state2.dynamic.calibrated = True
+    state2.dynamic.stock["布匹"] = 0
+    state2.dynamic.buildings["材料厂"] = BuildingQueueState(
+        "材料厂", (), recorded_at_ms=harness2.ctx.now_ms() - 10_000
+    )
+    harness2.bundle.clock.set_slice_hook(
+        lambda _clock: (
+            harness2.bundle.activity_monitor.trigger_human_input("mouse_move")
+            if cs2["produce"] >= 1
+            else None
+        )
+    )
+    unit2 = reg2.get_task_unit("island.factory:produce")
+    runner2 = StandaloneTaskRunner(registry=reg2, executor=harness2.executor)
+    with pytest.raises(OperationInterruptedError):
+        asyncio.run(
+            runner2.run_task_unit(
+                unit2,
+                harness2.ctx,
+                no_deps=True,
+                inject_stock={"碎布": 2000, "布匹": 0},
+            )
+        )
+    assert "布匹" in state2.permanent.permanent_instant_items
+    assert state2.daily.fixed_reduction_secs == 1200.0
+    assert state2.dynamic.calibrated is False
+    assert state2.dynamic.stock == {}
+    assert state2.dynamic.buildings == {}
 
 
 def test_factory_enter_and_withdraw_guards_invalidate_dynamic_on_hard_yield() -> None:
@@ -630,7 +684,10 @@ def test_factory_enter_and_withdraw_guards_invalidate_dynamic_on_hard_yield() ->
             raise OperationInterruptedError("human_input", signal_kind="human_input")
 
     probe = _Probe()
-    for method_name, kwargs in (("enter", {"session": None}), ("withdraw", {"reason": None, "session": None})):
+    for method_name, kwargs in (
+        ("enter", {"session": None}),
+        ("withdraw", {"reason": None, "session": None}),
+    ):
         ctx, state = _make_ctx_with_state()
         with pytest.raises(OperationInterruptedError):
             asyncio.run(getattr(probe, method_name)(ctx, **kwargs))
@@ -642,18 +699,19 @@ def test_factory_enter_and_withdraw_guards_invalidate_dynamic_on_hard_yield() ->
 
 
 def test_factory_task_enter_and_withdraw_are_guarded() -> None:
-    """三任务的 enter/withdraw 均已挂载人工退让硬中断守卫装饰器。"""
+    """工厂双任务（collect / produce）的 enter/withdraw 均已挂载人工退让硬中断守卫装饰器。"""
     for task_cls in (
         factory_mod.FactoryCollectTask,
         factory_mod.FactoryProduceTask,
-        factory_mod.FactoryIdleRestockTask,
     ):
         assert getattr(task_cls.enter, "__wrapped__", None) is not None
         assert getattr(task_cls.withdraw, "__wrapped__", None) is not None
 
 
 @pytest.mark.asyncio
-async def test_real_engine_mounts_factory_progress_store_and_binds_consumer(tmp_path: Path) -> None:
+async def test_real_engine_mounts_factory_progress_store_and_binds_consumer(
+    tmp_path: Path,
+) -> None:
     """真机托管会话初始化：挂载 factory_progress_store 并绑定 SharedResourceLedger 消费回调（tmp_path 零污染）。"""
     bundle = build_offline_platform_ports(frames=[])
     cfg = load_static_asset_bundle().clone_default_desired_config()
@@ -698,14 +756,13 @@ async def test_real_engine_mounts_factory_progress_store_and_binds_consumer(tmp_
 
 
 @pytest.mark.parametrize("second_pass", [False, True])
-def test_idle_restock_unified_steady_state_convergence_loop_first_and_second_pass(
+def test_produce_unified_steady_state_convergence_loop_first_and_second_pass(
     second_pass: bool,
 ) -> None:
-    """统一三步稳态闭环（首遍/次轮均可）：
-    补淡水 → 粗铁消耗 → 补淡水满 50 → 铜锭排满 6 槽消耗 42 淡水 → 补淡水满 50 → 海水厂排满 6 槽食盐收工。
+    """统一 4 步闭环（首遍/次轮均可）：
+    补淡水满 50 → 粗铁补满 50（消耗淡水）→ 按消耗回补淡水满 50 → 金属厂排 1 件铜锭（>5 分钟，消耗 7 淡水）
+    → 立刻定向回补海水提取厂淡水满 50 → 海水厂排 1 件食盐（>5 分钟）并落盘 `next_claim_at_ms`。
     """
-    from backend.engine.factory_progress_bridge import build_factory_progress_consumer
-
     ring = [("海水提取厂", 4), ("金属厂", 2)]
     initial_stock = {
         "木材": 50_000,
@@ -713,13 +770,14 @@ def test_idle_restock_unified_steady_state_convergence_loop_first_and_second_pas
         "废金属": 50_000,
         "玻璃": 50_000,
         "碎布": 50_000,
+        "海藻": 0,
         "淡水": 10,
         "食盐": 0,
         "粗铁": 0,
         "铜锭": 0,
     }
     tpl_store = VisionTemplateStore()
-    unit, reg, harness, sim_state = _build_idle_restock_ring_harness(
+    unit, reg, harness, sim_state = _build_produce_ring_harness(
         tpl_store,
         ring=ring,
         initial_stock=initial_stock,
@@ -727,13 +785,14 @@ def test_idle_restock_unified_steady_state_convergence_loop_first_and_second_pas
         keep_stock=50,
     )
     harness.ctx.instant_batch_craft_enabled = True
-    # 绑定与真机一致的消费回调，同步校验全闭环零双扣
     harness.ledger.bind_factory_progress_consumer(
         build_factory_progress_consumer(harness.ctx)
     )
     fp_state = resolve_factory_progress_state(harness.ctx)
     fp_state.permanent.permanent_instant_items.update({"淡水", "粗铁"})
     fp_state.daily.daily_non_instant_items.update({"食盐", "铜锭"})
+    fp_state.daily.observed_effective_durations_s["铜锭"] = 600.0
+    fp_state.daily.observed_effective_durations_s["食盐"] = 600.0
     if second_pass:
         fp_state.daily.unlocked_items_by_building = {
             "海水提取厂": ("淡水", "食盐"),
@@ -749,41 +808,6 @@ def test_idle_restock_unified_steady_state_convergence_loop_first_and_second_pas
                 "金属厂", (), recorded_at_ms=harness.ctx.now_ms() - 10_000, level=2
             ),
         }
-    else:
-        # 限制两座厂的解锁配方为本场景 4 个配方（淡水/食盐、粗铁/铜锭）
-        orig_ocr = harness.bundle.ocr._resolver
-
-        def _filtered_ocr(roi: Any, fid: str | None, roi_name: str | None, bbox: Any) -> list[OcrLine]:
-            return orig_ocr(roi, fid, roi_name, bbox)
-
-        harness.bundle.ocr._resolver = _filtered_ocr
-        # 首遍同样通过限制建筑等级 + 仅保留 4 个测试目标（通过 daily unlocked 由测试前置裁剪不可选）
-        # 注意：海水厂 Lv4 还含海藻泥(Lv2)等，这里给足海藻=0 让海藻泥缺基础原料被自然剪枝，专注 淡水/食盐/粗铁/铜锭 闭环
-        initial_stock["海藻"] = 0
-        sim_state["stock"]["海藻"] = 0
-
-    # 覆盖 _build_idle_restock_ring_harness 的瞬领判断以适配 batch_instant_claim（批量稳点一次收齐）
-    orig_click = harness.bundle.raw_input.click
-    orig_ocr2 = harness.bundle.ocr._resolver
-
-    def _click_paced(x: float, y: float, *, safe_radius_px=None, label: str = "") -> None:
-        orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
-        if ":produce:" in label:
-            item = label.split(":")[-1]
-            if item in {"淡水", "粗铁"}:
-                sim_state["claimable_bldg"] = ring[sim_state["ring_idx"]][0]
-        elif "batch_instant_claim" in label:
-            sim_state["claimable_bldg"] = ""
-
-    def _ocr_paced(roi: Any, fid: str | None, roi_name: str | None, bbox: Any) -> list[OcrLine]:
-        if sim_state["screen"] == "factory" and roi_name == "factory_claimable":
-            bldg_name, _ = ring[sim_state["ring_idx"]]
-            if sim_state.get("claimable_bldg") == bldg_name:
-                return [OcrLine("可领取", 0.99)]
-        return orig_ocr2(roi, fid, roi_name, bbox)
-
-    harness.bundle.raw_input.click = _click_paced  # type: ignore[method-assign]
-    harness.bundle.ocr._resolver = _ocr_paced
 
     runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
     rep = asyncio.run(
@@ -802,23 +826,22 @@ def test_idle_restock_unified_steady_state_convergence_loop_first_and_second_pas
     )
     assert rep.ok is True
 
-    # 最终稳态：淡水满 50、粗铁满 50、金属厂排满 5/6 槽铜锭、海水提取厂排满 5/6 槽食盐（常驻留 1 空槽）
+    # 最终稳态：淡水满 50（消耗后精准回补）、粗铁满 50、单件 >5 分钟的铜锭与食盐各排 1 件并记录 next_claim_at_ms
     assert sim_state["stock"]["淡水"] == 50
     assert sim_state["stock"]["粗铁"] == 50
-    assert sim_state["queue_by_bldg"]["金属厂"].get("铜锭", 0) == 5
-    assert sim_state["queue_by_bldg"]["海水提取厂"].get("食盐", 0) == 5
+    assert sim_state["queue_by_bldg"]["金属厂"].get("铜锭", 0) == 1
+    assert sim_state["queue_by_bldg"]["海水提取厂"].get("食盐", 0) == 1
 
-    # 账本与动态进度账本均无双扣漂移
     assert harness.ledger.stock["淡水"] == 50
     assert fp_state.dynamic.stock["淡水"] == 50
     assert fp_state.dynamic.stock["粗铁"] == 50
-    assert len(fp_state.dynamic.buildings["金属厂"].queue_slots) == 5
-    assert len(fp_state.dynamic.buildings["海水提取厂"].queue_slots) == 5
+    assert fp_state.dynamic.buildings["金属厂"].queue_slots == ("铜锭",)
+    assert fp_state.dynamic.buildings["海水提取厂"].queue_slots == ("食盐",)
+    assert fp_state.dynamic.buildings["金属厂"].next_claim_at_ms is not None
+    assert fp_state.dynamic.buildings["海水提取厂"].next_claim_at_ms is not None
 
-    # 次轮严格 0 次 inspect_recipe
     if second_pass:
         inspect_clicks = [
             c for c in harness.bundle.raw_input.clicks if "inspect_recipe" in c.label
         ]
         assert inspect_clicks == []
-

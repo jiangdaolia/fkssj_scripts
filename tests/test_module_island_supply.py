@@ -1085,7 +1085,7 @@ async def test_island_factory_pass2_instant_gap_idle_throttle_10_slot_reserve_sp
             state["in_factory"] = True
             state["phase"] = "stage1"
             state["step"] = 0
-        elif "task_produce:open_start_factory" in label or "task_idle_restock:open_start_factory" in label:
+        elif "task_produce:open_start_factory" in label:
             state["in_factory"] = True
             state["phase"] = "stage4"
             state["step"] = 0
@@ -1283,15 +1283,13 @@ async def test_island_factory_pass2_instant_gap_idle_throttle_10_slot_reserve_sp
     produce_p2_out = ctx.get_module_output("island.factory:produce") or {}
     pass2_bldgs = produce_p2_out["buildings"]
     assert produce_p2_out.get("pass2_short_circuited") is False
-    # 1) 材料厂（ADR-0015 解耦后）：produce 仅顺手收货 + 刚性布匹 3 件，不再执行旧 10 件常规厂空闲兜底；
-    #    随后的 P3 idle_restock 任务会接管常规厂空闲补库并突破旧 10 件节流，且粗纸仍因详情卡 OCR 缺料零点击生产！
+    # 1) 材料厂（Issue #158 统一闭环）：produce 顺手收货 + 刚性布匹 3 件 + 原地补满常规水位（突破旧 10 件节流），
+    #    且粗纸仍因详情卡 OCR 缺料零点击生产！
     mat_res = pass2_bldgs["材料厂"]
     assert mat_res.claimed_freed_storage is True
     assert mat_res.instant_mandatory_crafted == {"布匹": 3}
-    assert mat_res.instant_idle_crafted == {}
-    idle_out = ctx.get_module_output("island.factory:idle_restock")
-    assert isinstance(idle_out, dict)
-    assert idle_out["instant_restocked"].get("布匹", 0) > 10
+    assert mat_res.instant_idle_crafted.get("布匹", 0) > 10
+    assert produce_p2_out["instant_restocked"].get("布匹", 0) > 10
     assert ctx.ledger is not None and ctx.ledger.stock["布匹"] >= 13
     produce_labels = [c.label for c in bundle.raw_input.clicks if "stage4:produce:" in c.label]
     assert all("粗纸" not in lb for lb in produce_labels)
@@ -1305,18 +1303,14 @@ async def test_island_factory_pass2_instant_gap_idle_throttle_10_slot_reserve_sp
     )
     assert "粗铁" in ledger["observedInstantItems"]
 
-    # 3) 海产厨房：海藻酒 x2 因缺酒精挂起 -> produce 不对常规厂做旧空闲兜底，P3 idle_restock 只读礼让留 1 空槽且绝不抢共享海藻！
+    # 3) 海产厨房（非空厂且无已知秒产）：绝不取消原队，保持现有 4 空位且绝不抢共享海藻！
     kitchen_res = pass2_bldgs["海产厨房"]
-    assert kitchen_res.reserved_slot_for_blocked_gap is True
+    assert kitchen_res.free_slots_after == 4
     assert kitchen_res.long_idle_queued == {}
-    assert ctx.ledger is not None and ctx.ledger.free_slots_by_building["海产厨房"] >= 1
-    assert idle_out["long_restocked"].get("烤鱼", 0) == 3
-    assert "海藻汁" not in idle_out["long_restocked"]
     assert ctx.ledger.stock["海藻"] == 25
 
-    # 4) 海水提取厂（常规厂）由 idle_restock 补库，选种厂与兵工厂继续由 produce 按专属水位保护排产
-    assert pass2_bldgs["海水提取厂"].long_idle_queued == {}
-    assert idle_out["long_restocked"].get("淡水", 0) >= 1
+    # 4) 海水提取厂（常规厂）、选种厂与兵工厂均由统一 produce 闭环完成排产
+    assert pass2_bldgs["海水提取厂"].long_idle_queued.get("淡水", 0) >= 1
     assert pass2_bldgs["选种厂"].long_idle_queued == {"小麦种子": 2}
     assert set(pass2_bldgs["兵工厂"].long_idle_queued.keys()) <= {"耐火砖"}
 

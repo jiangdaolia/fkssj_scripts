@@ -1,0 +1,324 @@
+"""选种厂与兵工厂专属排产封装及安全增量库存同步（CODING_STANDARDS #2）。"""
+
+from __future__ import annotations
+
+from collections.abc import Collection, Mapping
+from typing import Any
+
+from backend.engine.core.executor import DEFAULT_MAX_CONSECUTIVE_NO_CHANGE
+from backend.engine.modules.island._supply_helpers import ocr_roi
+from backend.engine.modules.island.factory_unified.click_ops import _FactoryRingNavigator
+from backend.engine.pipeline_types import FactoryPass2BuildingResult
+from backend.engine.recipe_dag import (
+    normalize_factory_to_short,
+    plan_arsenal_factory_restock,
+)
+
+
+def _fac_module() -> Any:
+    """延迟加载 `island.factory` 模块，避免子包导入期与 `factory.py` 循环依赖。"""
+    from backend.engine.modules.island import factory as fac
+
+    return fac
+
+
+def sync_free_stock_delta_to_raw(
+    before_free: Mapping[str, int],
+    after_free: Mapping[str, int],
+    raw_inventory: dict[str, int],
+    *,
+    newly_calibrated_items: Collection[str] = (),
+    ledger_stock: Mapping[str, int] | None = None,
+) -> None:
+    """仅按自由工作库存增量（或详情卡新校真总库存）同步回 `raw_inventory`。
+
+    严禁全表按 `raw[k] = free[k] + reserved[k]` 反写，杜绝把已被空厂秒产合法消耗至低于
+    `reserved` 的无关物品虚增回 `reserved`。
+    """
+    calibrated_set = set(newly_calibrated_items)
+    all_keys = set(before_free.keys()) | set(after_free.keys()) | calibrated_set
+    for key in all_keys:
+        before_v = int(before_free.get(key, 0))
+        after_v = int(after_free.get(key, 0))
+        delta = after_v - before_v
+        if delta != 0:
+            raw_inventory[key] = max(0, int(raw_inventory.get(key, 0)) + delta)
+        elif (
+            key in calibrated_set
+            and ledger_stock is not None
+            and key in ledger_stock
+        ):
+            # 若详情卡刚校真了某项总库存（但因 raw <= reserved 导致 free 维持 0），直接同步总库存真值
+            raw_inventory[key] = max(0, int(ledger_stock[key]))
+
+
+def service_special_building(
+    runtime: Any,
+    official_name: str,
+    navigator: _FactoryRingNavigator,
+    *,
+    claimed_freed: bool,
+    free_slots: int,
+    shortage_dismissed_init: int = 0,
+) -> None:
+    """选种厂（三层护绿洲原种）与兵工厂（6 项独立水位）专属排产与安全增量库存同步。"""
+    fac = _fac_module()
+    ctx = runtime.ctx
+    proj = runtime.proj
+    fac_proj = proj.factory
+
+    bldg_ordered = fac.ordered_recipes_for_building(ctx.recipes, official_name)
+    bldg_scroll = {"row3": False}
+    free_working_stock = {
+        k: max(0, runtime.raw_inventory.get(k, 0) - runtime.reserved_inventory.get(k, 0))
+        for k in (
+            set(runtime.raw_inventory.keys()) | set(runtime.reserved_inventory.keys())
+        )
+    }
+    shortage_dismissed = shortage_dismissed_init
+
+    if official_name == "选种厂":
+        if "绿洲原种" not in free_working_stock and bldg_ordered:
+            ing_lines = ocr_roi(
+                ctx,
+                navigator.frame,
+                fac.FACTORY_INGREDIENTS_ROI,
+                roi_name="factory_recipe_ingredients",  # type: ignore[arg-type]
+            )
+            obs_ing = fac.parse_recipe_ingredient_stocks(ing_lines, bldg_ordered[0])
+            if "绿洲原种" in obs_ing:
+                runtime.raw_inventory["绿洲原种"] = max(0, int(obs_ing["绿洲原种"]))
+                fac.sync_live_free_working_stock(
+                    ctx, "绿洲原种", obs_ing["绿洲原种"], free_working_stock
+                )
+        unlocked_seeds = runtime.unlocked_by_building.get("选种厂") or None
+        seed_order_gaps = {
+            k: v
+            for k, v in runtime.order_demands.items()
+            if v > 0
+            and ctx.recipes.get(k) is not None
+            and ctx.recipes[k].building_official == "选种厂"
+        }
+        seed_plan = fac.build_seed_factory_three_tier_plan(
+            ctx,
+            seed_stock=free_working_stock,
+            seed_in_production=runtime.in_progress_by_item,
+            farm_seed_demands=runtime.farm_seed_demands,
+            factory_seed_gaps=seed_order_gaps,
+            unlocked_seeds=unlocked_seeds,
+        )
+        runtime.seed_factory_plan_out = seed_plan.to_dict()
+        bldg_inst_seed_gaps = {
+            k: v
+            for k, v in seed_order_gaps.items()
+            if k in runtime.effective_instant_items
+        }
+        bldg_long_seed_gaps = {
+            k: v
+            for k, v in seed_order_gaps.items()
+            if k not in runtime.effective_instant_items
+        }
+        before_free = dict(free_working_stock)
+        before_cal = set(runtime.live_calibrated_items)
+        sf_exec = fac.execute_seed_factory_three_tier_plan(
+            ctx,
+            plan=seed_plan,
+            free_slots=free_slots,
+            working_stock=free_working_stock,
+            working_in_progress=runtime.in_progress_by_item,
+            action_evidences=runtime.action_evidences,
+            allow_idle=True,
+            effective_instant_items=runtime.effective_instant_items,
+            prior_observed_instant=runtime.prior_observed,
+            live_calibrated_items=runtime.live_calibrated_items,
+            remaining_long_gaps=bldg_long_seed_gaps,
+            remaining_instant_gaps=bldg_inst_seed_gaps,
+            ordered_recipes=bldg_ordered,
+            scroll_state=bldg_scroll,
+            consecutive_no_change=runtime.consecutive_no_change,
+            max_consecutive_no_change=DEFAULT_MAX_CONSECUTIVE_NO_CHANGE,
+        )
+        sync_free_stock_delta_to_raw(
+            before_free,
+            free_working_stock,
+            runtime.raw_inventory,
+            newly_calibrated_items=(runtime.live_calibrated_items - before_cal),
+            ledger_stock=(ctx.ledger.stock if ctx.ledger is not None else None),
+        )
+        free_slots = sf_exec.free_slots_after
+        runtime.free_slots_by_building[official_name] = free_slots
+        runtime.consecutive_no_change = sf_exec.consecutive_no_change
+        runtime.no_change_attempts += sf_exec.no_change_attempts
+        if sf_exec.no_change_limit_hit:
+            runtime.no_change_limit_hit = True
+        if sf_exec.preempted:
+            runtime.preempted_now = True
+        shortage_dismissed += sf_exec.shortage_modal_dismissed
+        runtime.stock_capped_hit.update(sf_exec.stock_capped_items)
+        runtime.long_queued_items_hit.update(sf_exec.long_queued_items)
+        for s_k, s_v in sf_exec.instant_mandatory_crafted.items():
+            runtime.order_demands[s_k] = max(0, runtime.order_demands.get(s_k, 0) - s_v)
+            runtime.instant_crafted_this_run[s_k] = (
+                runtime.instant_crafted_this_run.get(s_k, 0) + s_v
+            )
+        for s_k, s_v in sf_exec.instant_idle_crafted.items():
+            runtime.instant_crafted_this_run[s_k] = (
+                runtime.instant_crafted_this_run.get(s_k, 0) + s_v
+            )
+            runtime.instant_restocked_this_run[s_k] = (
+                runtime.instant_restocked_this_run.get(s_k, 0) + s_v
+            )
+        for s_k, s_v in sf_exec.long_mandatory_queued.items():
+            runtime.order_demands[s_k] = max(0, runtime.order_demands.get(s_k, 0) - s_v)
+            runtime.long_queued_this_run[s_k] = (
+                runtime.long_queued_this_run.get(s_k, 0) + s_v
+            )
+        for s_k, s_v in sf_exec.long_idle_queued.items():
+            runtime.long_queued_this_run[s_k] = (
+                runtime.long_queued_this_run.get(s_k, 0) + s_v
+            )
+            runtime.long_restocked_this_run[s_k] = (
+                runtime.long_restocked_this_run.get(s_k, 0) + s_v
+            )
+        for s_k, s_v in sf_exec.queued_total.items():
+            runtime.seed_factory_queued_out[s_k] = (
+                runtime.seed_factory_queued_out.get(s_k, 0) + s_v
+            )
+        runtime.newly_observed_instant.update(sf_exec.newly_observed_instant_items)
+        runtime.buildings_out[official_name] = FactoryPass2BuildingResult(
+            official_name=official_name,
+            short_name=normalize_factory_to_short(official_name),
+            claimed_freed_storage=claimed_freed,
+            instant_mandatory_crafted=dict(sf_exec.instant_mandatory_crafted),
+            instant_idle_crafted=dict(sf_exec.instant_idle_crafted),
+            long_mandatory_queued=dict(sf_exec.long_mandatory_queued),
+            long_idle_queued=dict(sf_exec.long_idle_queued),
+            newly_observed_instant_items=tuple(sf_exec.newly_observed_instant_items),
+            free_slots_after=free_slots,
+            shortage_modal_dismissed=shortage_dismissed,
+        )
+        return
+
+    # 兵工厂：订单刚性缺口 + 6 项专属军工水位保护
+    b_res = runtime.ensure_building_result(official_name)
+    runtime.update_building_result(
+        official_name,
+        claimed_freed_storage=b_res.claimed_freed_storage or claimed_freed,
+    )
+    queue_full_hit = free_slots <= 0
+
+    arsenal_candidates: list[tuple[str, int, bool]] = []
+    if fac_proj.demand_produce_enabled:
+        for item_name, need_qty in list(runtime.order_demands.items()):
+            if need_qty <= 0:
+                continue
+            node = ctx.recipes.get(item_name)
+            if node is not None and node.building_official == "兵工厂":
+                arsenal_candidates.append((item_name, need_qty, True))
+    planned_arsenal = plan_arsenal_factory_restock(
+        proj,
+        inventory=free_working_stock,
+        in_production=runtime.in_progress_by_item,
+    )
+    for item_name, need_qty in planned_arsenal.items():
+        if need_qty > 0:
+            arsenal_candidates.append((item_name, need_qty, False))
+
+    for idx_item, (item_name, need_qty, is_order) in enumerate(arsenal_candidates):
+        if runtime.preempted_now or runtime.no_change_limit_hit or queue_full_hit:
+            break
+        node = ctx.recipes.get(item_name)
+        if node is None:
+            continue
+        is_inst = item_name in runtime.effective_instant_items
+        already_sel = False
+        for _ in range(need_qty):
+            if (
+                (not is_inst and free_slots <= 0)
+                or runtime.preempted_now
+                or runtime.no_change_limit_hit
+            ):
+                break
+            if not fac._has_ingredients_fac(node, free_working_stock):
+                break
+            before_click_free = dict(free_working_stock)
+            before_click_cal = set(runtime.live_calibrated_items)
+            outcome, obs_flag, ev = fac._try_click_produce_once_fac(
+                ctx,
+                official_name=official_name,
+                node=node,
+                slot_fallback_idx=idx_item,
+                is_instant_mode=is_inst,
+                ordered_recipes=bldg_ordered,
+                scroll_state=bldg_scroll,
+                live_calibrated_items=runtime.live_calibrated_items,
+                working_stock=free_working_stock,
+                already_selected=already_sel,
+            )
+            sync_free_stock_delta_to_raw(
+                before_click_free,
+                free_working_stock,
+                runtime.raw_inventory,
+                newly_calibrated_items=(runtime.live_calibrated_items - before_click_cal),
+                ledger_stock=(ctx.ledger.stock if ctx.ledger is not None else None),
+            )
+            already_sel = True
+            if outcome == "preempted":
+                runtime.preempted_now = True
+                break
+            if outcome == "shortage":
+                shortage_dismissed += 1
+                runtime.shortage_items_hit.add(item_name)
+                runtime.shortage_modal_items_hit.add(item_name)
+                break
+            if outcome == "queue_full":
+                free_slots = 0
+                queue_full_hit = True
+                break
+            if outcome in ("stock_cap", "already_satisfied"):
+                if outcome == "stock_cap":
+                    runtime.stock_capped_hit.add(item_name)
+                break
+            if outcome == "no_change":
+                if runtime.record_no_change():
+                    break
+                continue
+
+            runtime.consecutive_no_change = 0
+            if ev is not None:
+                runtime.action_evidences.append(ev)
+            fac._deduct_ingredients_fac(node, free_working_stock)
+            fac._deduct_ingredients_fac(node, runtime.raw_inventory)
+            produced = max(1, node.yield_per_batch)
+            if outcome == "crafted_instant":
+                free_working_stock[item_name] = (
+                    free_working_stock.get(item_name, 0) + produced
+                )
+                runtime.raw_inventory[item_name] = (
+                    runtime.raw_inventory.get(item_name, 0) + produced
+                )
+                runtime.record_instant_production(official_name, item_name, produced)
+                if obs_flag and item_name not in runtime.prior_observed:
+                    runtime.effective_instant_items.add(item_name)
+                    runtime.newly_observed_instant.add(item_name)
+            else:
+                runtime.in_progress_by_item[item_name] = (
+                    runtime.in_progress_by_item.get(item_name, 0) + produced
+                )
+                free_slots = max(0, free_slots - 1)
+                runtime.record_long_queue(
+                    official_name, item_name, produced, is_order=is_order
+                )
+            if ctx.should_preempt():
+                runtime.preempted_now = True
+                break
+
+    runtime.free_slots_by_building[official_name] = free_slots
+    cur_arsenal_res = runtime.ensure_building_result(official_name)
+    runtime.update_building_result(
+        official_name,
+        free_slots_after=free_slots,
+        shortage_modal_dismissed=(
+            cur_arsenal_res.shortage_modal_dismissed + shortage_dismissed
+        ),
+    )

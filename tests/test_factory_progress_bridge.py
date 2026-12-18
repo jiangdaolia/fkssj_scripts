@@ -16,6 +16,7 @@ from backend.engine.factory_progress_bridge import (
 )
 from backend.engine.factory_progress_ledger import (
     AccountFactoryProgressState,
+    BuildingQueueState,
     FactoryProgressStore,
 )
 from backend.engine.modules.island.factory import (
@@ -65,7 +66,7 @@ def test_default_instant_stay_interval_is_ten_seconds() -> None:
 
 def test_cli_run_task_exposes_progress_state_dir() -> None:
     parser = build_parser()
-    args = parser.parse_args(["run-task", "island.factory:idle_restock", "--progress-state-dir", "/tmp/fp"])
+    args = parser.parse_args(["run-task", "island.factory:produce", "--progress-state-dir", "/tmp/fp"])
     assert args.progress_state_dir == "/tmp/fp"
 
 
@@ -228,3 +229,42 @@ def test_apply_external_consumption_ignores_missing_state() -> None:
     # 未解析状态时（factory_progress_state 为 None）安全空转
     apply_factory_progress_external_consumption(ctx, {"布匹": 3})
     assert ctx.factory_progress_state is None
+
+
+def test_human_yield_invalidation_clears_next_claim_and_preserves_permanent_and_daily_persisted(
+    tmp_path: Path,
+) -> None:
+    """人工退让经 bridge 落盘时清空动态层（含 next_claim_at_ms），保留永久秒产表与当日耗时表。"""
+    store = FactoryProgressStore(tmp_path)
+    ctx = _ctx(account_id=11, store=store)
+    state = resolve_factory_progress_state(ctx)
+    state.permanent.permanent_instant_items.add("淡水")
+    state.daily.observed_effective_durations_s["食盐"] = 480.0
+    state.daily.daily_non_instant_items.add("食盐")
+    state.dynamic.calibrated = True
+    state.dynamic.stock["食盐"] = 9
+    state.dynamic.buildings["海水提取厂"] = BuildingQueueState(
+        official_name="海水提取厂",
+        queue_slots=("食盐",),
+        slot1_remaining_s=400.0,
+        recorded_at_ms=1_765_872_000_000,
+        queue_capacity=6,
+        level=3,
+        next_claim_at_ms=1_765_872_400_000,
+    )
+    store.save(state)
+
+    invalidate_factory_progress_on_human_yield(ctx, reason="human_yield")
+    assert state.dynamic.calibrated is False
+    assert state.dynamic.buildings == {}
+    assert state.dynamic.dirty_reason == "human_yield"
+    assert state.permanent.permanent_instant_items == {"淡水"}
+    assert state.daily.observed_effective_durations_s == {"食盐": 480.0}
+
+    # 重新从磁盘加载同样验证清空与保留一致
+    reloaded = resolve_factory_progress_state(_ctx(account_id=11, store=store))
+    assert reloaded.dynamic.calibrated is False
+    assert reloaded.dynamic.buildings == {}
+    assert reloaded.permanent.permanent_instant_items == {"淡水"}
+    assert reloaded.daily.observed_effective_durations_s == {"食盐": 480.0}
+    assert reloaded.daily.daily_non_instant_items == {"食盐"}
