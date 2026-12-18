@@ -1230,7 +1230,10 @@ async def execute_unified_factory_produce(
 
     # 第 1 步：一圈遍历（收成品 + 非空厂接管 + 空厂初始秒产补满 + 选种/兵工厂）
     _run_step1_ring_pass(runtime, navigator)
-    if runtime.visited_order:
+    if runtime.visited_order and (
+        not runtime.preempted_now
+        or len(runtime.visited_order) >= len(navigator.ring_order)
+    ):
         navigator.set_ring_order(runtime.visited_order)
 
     # 第 2 步：全岛空厂秒产补满 — 按消耗精准触发（未消耗 0 绕厂）

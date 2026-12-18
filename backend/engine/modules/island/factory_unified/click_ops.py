@@ -13,7 +13,6 @@ from backend.engine.factory_progress_bridge import persist_factory_progress_stat
 from backend.engine.factory_progress_ledger import (
     AccountFactoryProgressState,
     DEFAULT_MISSING_COUNTDOWN_FALLBACK_S,
-    apply_detail_card_truth_sync,
     record_building_action_mutation,
 )
 from backend.engine.modules.island._factory_slot1_drain import (
@@ -29,6 +28,10 @@ from backend.engine.modules.island._supply_helpers import (
     sleep_interruptible,
 )
 from backend.engine.modules.island._vision_helpers import sleep_preemptible
+from backend.engine.modules.island.factory_unified.collect_instant_ops import (
+    read_detail_card_snapshot,
+    sync_detail_card_truth,
+)
 from backend.engine.recipe_dag import (
     DEFAULT_INSTANT_CRAFT_THRESHOLD_SECONDS,
     RecipeNode,
@@ -201,7 +204,10 @@ class _FactoryRingNavigator:
             forward_direction=self.loop_direction,
         )
         max_steps = max(fac.MAX_FACTORY_LOOP_STEPS, max(1, ring_size_hint) + 2)
-        for _ in range(max_steps):
+        remaining_steps = max_steps
+        fell_back = False
+        while remaining_steps > 0:
+            remaining_steps -= 1
             stepped = self.step_once(
                 stage_prefix=stage_prefix,
                 claim_before_leave=True,
@@ -210,9 +216,11 @@ class _FactoryRingNavigator:
             if not stepped:
                 if self.preempted:
                     return False
-                if chosen_dir != self.loop_direction:
-                    # 反向箭头（如右侧 > 锚点证明拒签）不可用时无缝回退主方向，绝不卡死
+                if chosen_dir != self.loop_direction and not fell_back:
+                    # 反向箭头（如右侧 > 锚点证明拒签）不可用时无缝回退主方向，并补足完整单向步数预算
+                    fell_back = True
                     chosen_dir = self.loop_direction
+                    remaining_steps = max(remaining_steps, max_steps - 1)
                     if not self.step_once(
                         stage_prefix=stage_prefix,
                         claim_before_leave=False,
@@ -250,45 +258,15 @@ def _read_detail_card_truth(
 
     返回 `(observed_stock, observed_ingredients, observed_cap)`。
     """
-    fac = _fac_module()
-    detail_lines = ocr_roi(
-        ctx, frame, fac.FACTORY_DETAIL_ROI, roi_name="factory_recipe_detail"  # type: ignore[arg-type]
+    obs_stock, obs_ings, obs_cap = read_detail_card_snapshot(ctx, frame, node)
+    sync_detail_card_truth(
+        ctx,
+        state,
+        node,
+        obs_stock=obs_stock,
+        obs_ings=obs_ings,
+        raw_inventory=raw_inventory,
     )
-    if not detail_lines:
-        detail_lines = ocr_roi(
-            ctx, frame, fac.FACTORY_DETAIL_ROI, roi_name="factory_detail"  # type: ignore[arg-type]
-        )
-    obs_stock = fac.parse_detail_stock_quantity(detail_lines)
-    obs_cap = fac.parse_detail_stock_cap(detail_lines)
-
-    ing_lines = ocr_roi(
-        ctx, frame, fac.FACTORY_INGREDIENTS_ROI, roi_name="factory_recipe_ingredients"  # type: ignore[arg-type]
-    )
-    obs_ings = fac.parse_recipe_ingredient_stocks(ing_lines, node)
-
-    if obs_stock is not None:
-        clean_s = max(0, int(obs_stock))
-        raw_inventory[node.item] = clean_s
-        if ctx.ledger is not None:
-            ctx.observe_live_stock(node.item, clean_s)
-    if obs_ings:
-        for ing_name, qty in obs_ings.items():
-            clean_q = max(0, int(qty))
-            raw_inventory[ing_name] = clean_q
-            if ctx.ledger is not None:
-                ctx.observe_live_stock(ing_name, clean_q)
-    if obs_stock is not None or obs_ings:
-        if obs_stock is not None:
-            apply_detail_card_truth_sync(
-                state,
-                item=node.item,
-                observed_stock=obs_stock,
-                observed_ingredients=obs_ings or None,
-            )
-        else:
-            for ing_name, qty in obs_ings.items():
-                state.dynamic.stock[ing_name] = max(0, int(qty))
-
     return obs_stock, obs_ings, obs_cap
 
 
