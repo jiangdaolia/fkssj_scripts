@@ -1221,3 +1221,103 @@ async def test_siren_dolphin_rescue_dispatches_via_other_switch_and_rescue_cta(t
     assert sim.dispatch_order == ["救助海豚(blue,k=1)"]
     assert sim.screen == "hud"
     bundle.raw_input.assert_no_forbidden_clicks(STORE.calibration)
+
+
+@pytest.mark.asyncio
+async def test_e2e_expired_early_march_does_not_discard_active_march_timer_and_claims_tail_rewards(
+    tmp_path: Path,
+) -> None:
+    """实机回归：多队派兵期间，第 1 队短行军(9s)先完成并变为可领奖绿勾且早先记录的完成时间已过期时，
+    1) 派兵结束后须在同次会话内顺手收割新出现的绿勾；
+    2) 结算唤醒时刻须采用仍在途舰队的真实未来倒计时（00:07 + buffer），绝不因早期时间戳过期回退到 75s。"""
+
+    class _TimedRadarSim(_RadarWorldSimulator):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._dispatch_seq = 0
+            self._first_pin: SimPin | None = None
+
+        def on_click(self, x: float, y: float, label: str) -> None:
+            was_fs = self.screen == "fleet_select"
+            active_pin = self.active_popup_pin
+            prev_dispatches = len(self.dispatch_order)
+            super().on_click(x, y, label)
+            if was_fs and len(self.dispatch_order) > prev_dispatches:
+                self._dispatch_seq += 1
+                if self._dispatch_seq == 1:
+                    self._first_pin = active_pin
+                    # 第 1 队：短行军 00:09
+                    for fl in self.fleets:
+                        if fl.state == "00:16":
+                            fl.state = "00:09"
+                elif self._dispatch_seq == 2:
+                    # 模拟两笔派兵间经过 25 秒：第 1 队已完成变绿勾且已返程空闲，第 2 队新派 00:07
+                    if self._clock is not None:
+                        self._clock.advance(25.0)
+                    for fl in self.fleets:
+                        if fl.state == "00:09":
+                            fl.state = "空闲中"
+                        elif fl.state == "00:16":
+                            fl.state = "00:07"
+                    if self._first_pin is not None:
+                        self._first_pin.state = RadarPinState.CLAIMABLE
+
+    start_ms = 1_765_872_000_000
+    sim = _TimedRadarSim(
+        pins=[
+            SimPin(320, 540, RadarQuality.ORANGE, "swords", RadarPinState.IDLE, "击退海盗", cta_word="攻击", recommended_power_text="29.90万"),
+            SimPin(545, 760, RadarQuality.BLUE, "box", RadarPinState.IDLE, "打捞宝箱", cta_word="打捞"),
+        ],
+        fleets=[
+            SimFleet("舰队一", "182.61万", "空闲中"),
+            SimFleet("舰队二", "146.38万", "空闲中"),
+        ],
+        gasoline=300_000,
+        refresh_text="下次刷新时间 02:00:00",
+    )
+    _, runner, ctx, bundle, _ = _mount_sim(tmp_path, sim, start_wall_ms=start_ms)
+    rep = await runner.run_task(WORLD_RADAR_TASK_ID, ctx)
+    assert rep.ok is True and rep.pipeline_report is not None
+    out = rep.pipeline_report.outcome
+    # 第 1 队在派兵期间已完成，应在同次会话尾轮顺手领奖
+    assert sim.claim_order == ["击退海盗"]
+    assert len(sim.dispatch_order) == 2
+    assert out.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert out.wake_at_ms is not None
+    end_ms = bundle.clock.now_ms()
+    wake_delta_s = (out.wake_at_ms - end_ms) / 1000.0
+    # 仍在途第 2 队为 00:07，唤醒等待应在 (7 + MARCH_WAKE_BUFFER_S) 附近，绝不退回 75s
+    assert 5.0 <= wake_delta_s <= (7 + MARCH_WAKE_BUFFER_S + 3), f"wake_delta_s={wake_delta_s}"
+    bundle.raw_input.assert_no_forbidden_clicks(STORE.calibration)
+
+
+@pytest.mark.asyncio
+async def test_e2e_garrisoned_in_progress_fallback_uses_realistic_short_estimate(tmp_path: Path) -> None:
+    """实机回归：当在途舰队已到达进入 `驻防中`（无 MM:SS 倒计时）时，兜底唤醒等待应贴合实机短耗时（<= 35s，而非 75s）。"""
+
+    class _GarrisonedSim(_RadarWorldSimulator):
+        def on_click(self, x: float, y: float, label: str) -> None:
+            was_fs = self.screen == "fleet_select"
+            prev_dispatches = len(self.dispatch_order)
+            super().on_click(x, y, label)
+            if was_fs and len(self.dispatch_order) > prev_dispatches:
+                for fl in self.fleets:
+                    if fl.state == "00:16":
+                        fl.state = "驻防中"
+
+    start_ms = 1_765_872_000_000
+    sim = _GarrisonedSim(
+        pins=[SimPin(545, 760, RadarQuality.PURPLE, "flag", RadarPinState.IDLE, "占领宝藏", cta_word="占领")],
+        fleets=[SimFleet("舰队一", "182.61万", "空闲中")],
+        gasoline=300_000,
+        refresh_text="下次刷新时间 02:00:00",
+    )
+    _, runner, ctx, bundle, _ = _mount_sim(tmp_path, sim, start_wall_ms=start_ms)
+    rep = await runner.run_task(WORLD_RADAR_TASK_ID, ctx)
+    assert rep.ok is True and rep.pipeline_report is not None
+    out = rep.pipeline_report.outcome
+    assert out.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert out.wake_at_ms is not None
+    wake_delta_s = (out.wake_at_ms - bundle.clock.now_ms()) / 1000.0
+    assert 10.0 <= wake_delta_s <= 35.0, f"wake_delta_s={wake_delta_s}"
+    bundle.raw_input.assert_no_forbidden_clicks(STORE.calibration)

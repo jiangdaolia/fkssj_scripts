@@ -50,10 +50,11 @@ REFUGEE_DEMAND_HEADER_TO_DIGIT_DY: tuple[int, int] = (136, 181)
 
 # 世界大地图顶栏粗粒度汽油（如 `30.38万`）
 WORLD_GASOLINE_ROI: tuple[int, int, int, int] = (556, 119, 651, 148)
-# 世界大地图左下常驻「我的舰队」条（各槽 `空闲中` / 行军 `MM:SS` / `驻防中`）
+# 世界大地图左下常驻「我的舰队」条（各槽 `空闲中` / 行军 `MM:SS` / `交战中` / `驻防中`）
 WORLD_FLEET_BAR_ROI: tuple[int, int, int, int] = (0, 1300, 440, 1432)
-# 「我的舰队」条各槽状态文字中心 x（槽距 120px；首槽≈ 130）
+# 「我的舰队」条各槽状态文字中心 x（槽距 120px；2 队布局首槽≈ 130，3 队布局首槽左移至≈ 75）
 WORLD_FLEET_BAR_SLOT0_X: float = 130.0
+WORLD_FLEET_BAR_SLOT0_X_3FLEETS: float = 75.0
 WORLD_FLEET_BAR_SLOT_PITCH: float = 120.0
 
 # ---------------------------------------------------------------------------
@@ -123,6 +124,7 @@ __all__ = [
     "REFUGEE_DEMAND_SLOT_X_BANDS",
     "WORLD_FLEET_BAR_ROI",
     "WORLD_FLEET_BAR_SLOT0_X",
+    "WORLD_FLEET_BAR_SLOT0_X_3FLEETS",
     "WORLD_FLEET_BAR_SLOT_PITCH",
     "WORLD_GASOLINE_ROI",
     "WORLD_RETURN_TO_BASE_MIN_Y",

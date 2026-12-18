@@ -84,8 +84,8 @@ RADAR_OPEN_SETTLE_MIN_S: float = 0.75
 REFILL_SETTLE_S: float = 0.8
 REFUGEE_COOLDOWN_MS: int = 30 * 60 * 1000
 GASOLINE_SHORTAGE_WAKE_MS: int = 30 * 60 * 1000
-MARCH_WAKE_BUFFER_S: int = 15
-DEFAULT_IN_PROGRESS_ESTIMATE_S: int = 60
+MARCH_WAKE_BUFFER_S: int = 10
+DEFAULT_IN_PROGRESS_ESTIMATE_S: int = 20
 
 _RADAR_SUBSWITCH_KEYS: tuple[tuple[RadarEventType, str, bool], ...] = (
     (RadarEventType.PIRATE, "pirate", True),
@@ -546,14 +546,26 @@ class WorldRadarTask(BaseAutonomousTask):
 
         claimed_total = 0
         dispatched_total = 0
+        in_flight_dispatched_slots: set[str] = set()
         no_change_attempts = 0
         claim_cap_hit = False
         skipped_claim_slots: set[str] = set()
         latest_world_status: WorldFleetStatus | None = None
         latest_gasoline: int | None = self._fleet.cached_gasoline(ctx)
-        earliest_march_done_ms: int | None = None
+        fleet_march_done_ms: dict[int, int] = {}
         gasoline_exhausted = False
         no_idle_fleets = False
+
+        def _record_world_fleet_timers(ws: WorldFleetStatus, observed_ms: int) -> None:
+            for slot in ws.slots:
+                if slot.state is FleetState.MARCHING and slot.march_remaining_s is not None:
+                    fleet_march_done_ms[slot.index] = observed_ms + (slot.march_remaining_s + MARCH_WAKE_BUFFER_S) * 1000
+                elif slot.state is FleetState.IDLE:
+                    fleet_march_done_ms.pop(slot.index, None)
+
+        def _earliest_active_march_done_ms(now_ms: int) -> int | None:
+            future = [t for t in fleet_march_done_ms.values() if t > now_ms]
+            return min(future) if future else None
 
         def _publish_output(cur_scan: RadarMapScan) -> None:
             fleet_items = self._fleet.build_snapshot_items(ctx, latest_world_status)
@@ -581,151 +593,160 @@ class WorldRadarTask(BaseAutonomousTask):
             ctx.set_output(WORLD_RADAR_MODULE_ID, out)
 
         # --------------------------------------------------------------
-        # Step 2: 有界循环收割全奖（最多 3 轮、单次最多 20 枚、同坐标连续 2 次未消告警跳过）
+        # Step 2: 有界循环收割全奖（入场与派兵尾轮共用同一收敛过程，最多 3 轮 / 单次最多 20 枚）
         # --------------------------------------------------------------
-        claim_rounds = 0
-        for round_idx in range(MAX_CLAIM_ROUNDS):
-            claimables = [
-                p
-                for p in scan.pins
-                if p.state is RadarPinState.CLAIMABLE and p.slot_key not in skipped_claim_slots
-            ]
-            if not claimables:
-                break
-            claim_rounds += 1
-            claimed_this_round = 0
-
-            for pin in claimables:
-                if claimed_total >= MAX_CLAIMS_PER_RUN:
-                    claim_cap_hit = True
+        def _drain_claimable_pins(*, max_rounds: int) -> tuple[int, TaskExecutionDraft | None]:
+            nonlocal map_frame, scan, claimed_total, no_change_attempts, claim_cap_hit
+            rounds_done = 0
+            for round_idx in range(max_rounds):
+                claimables = [
+                    p
+                    for p in scan.pins
+                    if p.state is RadarPinState.CLAIMABLE and p.slot_key not in skipped_claim_slots
+                ]
+                if not claimables:
                     break
-                _io.raise_if_interrupted(ctx)
+                rounds_done += 1
+                claimed_this_round = 0
 
-                claimed_ok = False
-                for attempt in range(MAX_SAME_PIN_CLAIM_NO_CHANGE):
-                    before_progress = scan.level_progress.current if scan.level_progress is not None else None
-                    before_count = len(scan.pins)
-                    clicked = self._click_radar_with_proof(
-                        ctx,
-                        map_frame,
-                        (pin.x, pin.y),
-                        label=f"world_radar:claim:{pin.slot_key}",
-                    )
-                    if not clicked:
-                        no_change_attempts += 1
-                        if attempt + 1 >= MAX_SAME_PIN_CLAIM_NO_CHANGE:
-                            skipped_claim_slots.add(pin.slot_key)
-                            warnings.append(f"坐标 {pin.slot_key} 未能签发海图领奖证明，跳过该图钉")
-                        continue
+                for pin in claimables:
+                    if claimed_total >= MAX_CLAIMS_PER_RUN:
+                        claim_cap_hit = True
+                        break
+                    _io.raise_if_interrupted(ctx)
 
-                    after_click = _io.capture(ctx)
-                    saw_reward = is_reward_overlay(ctx, after_click)
-                    if saw_reward:
-                        map_frame = self._dismiss_reward_overlay(ctx, after_click)
-                    else:
-                        # 若误展开底卡先收起恢复干净海图态；若既非海图也无付费危险，按未识别奖励动画遮罩有界收罩
-                        v_after = self._verify_radar(ctx, after_click)
-                        if v_after is not None and v_after.verified:
-                            if v_after.bottom_card_open:
-                                map_frame = self._collapse_bottom_card(ctx)
+                    claimed_ok = False
+                    for attempt in range(MAX_SAME_PIN_CLAIM_NO_CHANGE):
+                        before_progress = scan.level_progress.current if scan.level_progress is not None else None
+                        before_count = len(scan.pins)
+                        clicked = self._click_radar_with_proof(
+                            ctx,
+                            map_frame,
+                            (pin.x, pin.y),
+                            label=f"world_radar:claim:{pin.slot_key}",
+                        )
+                        if not clicked:
+                            no_change_attempts += 1
+                            if attempt + 1 >= MAX_SAME_PIN_CLAIM_NO_CHANGE:
+                                skipped_claim_slots.add(pin.slot_key)
+                                warnings.append(f"坐标 {pin.slot_key} 未能签发海图领奖证明，跳过该图钉")
+                            continue
+
+                        after_click = _io.capture(ctx)
+                        saw_reward = is_reward_overlay(ctx, after_click)
+                        if saw_reward:
+                            map_frame = self._dismiss_reward_overlay(ctx, after_click)
+                        else:
+                            # 若误展开底卡先收起恢复干净海图态；若既非海图也无付费危险，按未识别奖励动画遮罩有界收罩
+                            v_after = self._verify_radar(ctx, after_click)
+                            if v_after is not None and v_after.verified:
+                                if v_after.bottom_card_open:
+                                    map_frame = self._collapse_bottom_card(ctx)
+                                else:
+                                    map_frame = after_click
+                            elif v_after is not None and not v_after.verified and not self._detect_hazards(ctx, after_click):
+                                map_frame = self._dismiss_reward_overlay(ctx, after_click)
+                                v_recovered = self._verify_radar(ctx, map_frame)
+                                if v_recovered is not None and v_recovered.verified:
+                                    saw_reward = True
                             else:
                                 map_frame = after_click
-                        elif v_after is not None and not v_after.verified and not self._detect_hazards(ctx, after_click):
-                            map_frame = self._dismiss_reward_overlay(ctx, after_click)
-                            v_recovered = self._verify_radar(ctx, map_frame)
-                            if v_recovered is not None and v_recovered.verified:
-                                saw_reward = True
-                        else:
-                            map_frame = after_click
 
-                    # 严禁将非海图遮罩帧（如残留奖励卡片）误扫为海图覆盖 scan 导致提前 completed 退出
-                    v_final = self._verify_radar(ctx, map_frame)
-                    if v_final is not None and not v_final.verified:
+                        # 严禁将非海图遮罩帧（如残留奖励卡片）误扫为海图覆盖 scan 导致提前 completed 退出
+                        v_final = self._verify_radar(ctx, map_frame)
+                        if v_final is not None and not v_final.verified:
+                            no_change_attempts += 1
+                            if attempt + 1 >= MAX_SAME_PIN_CLAIM_NO_CHANGE:
+                                skipped_claim_slots.add(pin.slot_key)
+                                warnings.append(
+                                    f"坐标 {pin.slot_key} 领奖后未能恢复合法海图态，跳过该图钉防误扫遮罩"
+                                )
+                            continue
+
+                        next_scan = scan_radar_map(ctx, map_frame)
+                        still_claimable = any(
+                            p.slot_key == pin.slot_key and p.state is RadarPinState.CLAIMABLE
+                            for p in next_scan.pins
+                        )
+                        progress_up = (
+                            before_progress is not None
+                            and next_scan.level_progress is not None
+                            and next_scan.level_progress.current > before_progress
+                        )
+                        pin_removed = len(next_scan.pins) < before_count
+                        claim_verified = (saw_reward and progress_up) or (
+                            (not still_claimable) and (saw_reward or progress_up or pin_removed)
+                        )
+                        if claim_verified:
+                            claimed_ok = True
+                            claimed_total += 1
+                            claimed_this_round += 1
+                            state_overrides.pop(pin.slot_key, None)
+                            in_flight_dispatched_slots.discard(pin.slot_key)
+                            self._session_state.clear_badge_stuck()
+                            after_val = (
+                                next_scan.level_progress.current
+                                if next_scan.level_progress is not None
+                                else len(next_scan.pins)
+                            )
+                            evidences.append(
+                                ActionEvidence(
+                                    kind="world_radar_claim",
+                                    summary=f"领取联盟情报奖励（{pin.title}）",
+                                    before=before_progress if before_progress is not None else before_count,
+                                    after=after_val,
+                                    delta=1,
+                                    verified=True,
+                                    frame_id=map_frame.frame_id,
+                                    meta={
+                                        "slot": pin.slot_key,
+                                        "sawRewardOverlay": saw_reward,
+                                        "progressUp": progress_up,
+                                    },
+                                )
+                            )
+                            scan = next_scan
+                            break
+
+                        # 同坐标点击后绿勾未消
                         no_change_attempts += 1
+                        scan = next_scan
                         if attempt + 1 >= MAX_SAME_PIN_CLAIM_NO_CHANGE:
                             skipped_claim_slots.add(pin.slot_key)
                             warnings.append(
-                                f"坐标 {pin.slot_key} 领奖后未能恢复合法海图态，跳过该图钉防误扫遮罩"
+                                f"坐标 {pin.slot_key} 连续 {MAX_SAME_PIN_CLAIM_NO_CHANGE} 次点击领奖绿勾未消，停止重试并跳过"
                             )
-                        continue
 
-                    next_scan = scan_radar_map(ctx, map_frame)
-                    still_claimable = any(
-                        p.slot_key == pin.slot_key and p.state is RadarPinState.CLAIMABLE
-                        for p in next_scan.pins
-                    )
-                    progress_up = (
-                        before_progress is not None
-                        and next_scan.level_progress is not None
-                        and next_scan.level_progress.current > before_progress
-                    )
-                    pin_removed = len(next_scan.pins) < before_count
-                    claim_verified = (saw_reward and progress_up) or (
-                        (not still_claimable) and (saw_reward or progress_up or pin_removed)
-                    )
-                    if claim_verified:
-                        claimed_ok = True
-                        claimed_total += 1
-                        claimed_this_round += 1
-                        self._session_state.clear_badge_stuck()
-                        after_val = (
-                            next_scan.level_progress.current
-                            if next_scan.level_progress is not None
-                            else len(next_scan.pins)
+                    # 安全检查点：每枚图钉回到海图后立即检查外硬内软中断
+                    _io.raise_if_interrupted(ctx)
+                    if ctx.should_preempt():
+                        _publish_output(scan)
+                        return rounds_done, TaskExecutionDraft.preempted(
+                            claimed_made_progress=bool(evidences),
+                            action_evidences=evidences,
+                            event=self._build_summary_event(
+                                claimed=claimed_total,
+                                dispatched=dispatched_total,
+                                warnings=warnings,
+                                pure_claim_mode=pure_claim_mode,
+                                preempted=True,
+                            ),
                         )
-                        evidences.append(
-                            ActionEvidence(
-                                kind="world_radar_claim",
-                                summary=f"领取联盟情报奖励（{pin.title}）",
-                                before=before_progress if before_progress is not None else before_count,
-                                after=after_val,
-                                delta=1,
-                                verified=True,
-                                frame_id=map_frame.frame_id,
-                                meta={
-                                    "slot": pin.slot_key,
-                                    "sawRewardOverlay": saw_reward,
-                                    "progressUp": progress_up,
-                                },
-                            )
-                        )
-                        scan = next_scan
+                    if not claimed_ok and claimed_total >= MAX_CLAIMS_PER_RUN:
+                        claim_cap_hit = True
                         break
 
-                    # 同坐标点击后绿勾未消
-                    no_change_attempts += 1
-                    scan = next_scan
-                    if attempt + 1 >= MAX_SAME_PIN_CLAIM_NO_CHANGE:
-                        skipped_claim_slots.add(pin.slot_key)
-                        warnings.append(
-                            f"坐标 {pin.slot_key} 连续 {MAX_SAME_PIN_CLAIM_NO_CHANGE} 次点击领奖绿勾未消，停止重试并跳过"
-                        )
-
-                # 安全检查点：每枚图钉回到海图后立即检查外硬内软中断
-                _io.raise_if_interrupted(ctx)
-                if ctx.should_preempt():
-                    _publish_output(scan)
-                    return TaskExecutionDraft.preempted(
-                        claimed_made_progress=bool(evidences),
-                        action_evidences=evidences,
-                        event=self._build_summary_event(
-                            claimed=claimed_total,
-                            dispatched=dispatched_total,
-                            warnings=warnings,
-                            pure_claim_mode=pure_claim_mode,
-                            preempted=True,
-                        ),
-                    )
-                if not claimed_ok and claimed_total >= MAX_CLAIMS_PER_RUN:
-                    claim_cap_hit = True
+                if claim_cap_hit:
                     break
+                if claimed_this_round > 0 and round_idx + 1 < max_rounds:
+                    _io.sleep_hard_interruptible(ctx, REFILL_SETTLE_S)
+                    map_frame = _io.capture(ctx)
+                    scan = scan_radar_map(ctx, map_frame)
+            return rounds_done, None
 
-            if claim_cap_hit:
-                break
-            if claimed_this_round > 0 and round_idx + 1 < MAX_CLAIM_ROUNDS:
-                _io.sleep_hard_interruptible(ctx, REFILL_SETTLE_S)
-                map_frame = _io.capture(ctx)
-                scan = scan_radar_map(ctx, map_frame)
+        claim_rounds, preempt_draft = _drain_claimable_pins(max_rounds=MAX_CLAIM_ROUNDS)
+        if preempt_draft is not None:
+            return preempt_draft
 
         # 若本轮存在所有待领奖图钉均连续未消，设防呆避免 HUD 绿勾探针死循环重唤醒
         remaining_claimables = [
@@ -951,11 +972,7 @@ class WorldRadarTask(BaseAutonomousTask):
                     latest_world_status = world_status
                     if world_status.coarse_gasoline is not None:
                         latest_gasoline = world_status.coarse_gasoline
-                    for slot in world_status.slots:
-                        if slot.state is FleetState.MARCHING and slot.march_remaining_s is not None:
-                            done_ms = ctx.now_ms() + (slot.march_remaining_s + MARCH_WAKE_BUFFER_S) * 1000
-                            if earliest_march_done_ms is None or done_ms < earliest_march_done_ms:
-                                earliest_march_done_ms = done_ms
+                    _record_world_fleet_timers(world_status, ctx.now_ms())
 
                 popup_lines = _io.ocr_lines(ctx, popup_frame, WORLD_POPUP_SCAN_ROI, roi_name="world_popup_scan")
 
@@ -1058,6 +1075,7 @@ class WorldRadarTask(BaseAutonomousTask):
                             latest_gasoline = outcome.snapshot.gasoline_balance
                         if outcome.dispatched and outcome.evidence is not None:
                             dispatched_total += 1
+                            in_flight_dispatched_slots.add(cand.slot_key)
                             state_overrides[cand.slot_key] = RadarPinState.IN_PROGRESS
                             evidences.append(outcome.evidence)
                             # 读一次出征后世界大地图舰队条获取行军倒计时（用于精确 WAITING_SCHEDULE）
@@ -1067,11 +1085,7 @@ class WorldRadarTask(BaseAutonomousTask):
                                 latest_world_status = post_ws
                                 if post_ws.coarse_gasoline is not None and latest_gasoline is None:
                                     latest_gasoline = post_ws.coarse_gasoline
-                                for slot in post_ws.slots:
-                                    if slot.state is FleetState.MARCHING and slot.march_remaining_s is not None:
-                                        done_ms = ctx.now_ms() + (slot.march_remaining_s + MARCH_WAKE_BUFFER_S) * 1000
-                                        if earliest_march_done_ms is None or done_ms < earliest_march_done_ms:
-                                            earliest_march_done_ms = done_ms
+                                _record_world_fleet_timers(post_ws, ctx.now_ms())
                         else:
                             skip_reason = outcome.reason or "选队出征未通过双保险校验"
                             if (
@@ -1125,6 +1139,15 @@ class WorldRadarTask(BaseAutonomousTask):
                         ),
                     )
 
+            # 3c. 尾轮顺手收割：短行军任务在多队派兵期间已完成亮绿勾时，当场领奖免多跑一趟进出图
+            if not claim_cap_hit and any(
+                p.state is RadarPinState.CLAIMABLE and p.slot_key not in skipped_claim_slots
+                for p in scan.pins
+            ):
+                _, tail_preempt = _drain_claimable_pins(max_rounds=1)
+                if tail_preempt is not None:
+                    return tail_preempt
+
         # --------------------------------------------------------------
         # Step 4: 诚实运行快照、单条汇总事件与三类不破休眠 WAITING_SCHEDULE 分流
         # --------------------------------------------------------------
@@ -1137,6 +1160,7 @@ class WorldRadarTask(BaseAutonomousTask):
         )
         now_ms = ctx.now_ms()
         next_refresh = scan.next_refresh_at_ms
+        earliest_march_done_ms = _earliest_active_march_done_ms(now_ms)
 
         # 若本轮有待领奖点击连续未消且零净产出，诚实回报 unmet_goal_without_progress（防假阳性）
         if no_change_attempts > 0 and not evidences:
@@ -1150,7 +1174,7 @@ class WorldRadarTask(BaseAutonomousTask):
             )
 
         has_in_progress = (
-            dispatched_total > 0
+            bool(in_flight_dispatched_slots)
             or any(
                 state_overrides.get(p.slot_key, p.state) is RadarPinState.IN_PROGRESS
                 for p in scan.pins

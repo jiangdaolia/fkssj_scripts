@@ -61,6 +61,7 @@ from backend.engine.modules.world.layout import (
     FLEET_SELECT_SAFE_CLOSE_PT,
     WORLD_FLEET_BAR_ROI,
     WORLD_FLEET_BAR_SLOT0_X,
+    WORLD_FLEET_BAR_SLOT0_X_3FLEETS,
     WORLD_FLEET_BAR_SLOT_PITCH,
     WORLD_GASOLINE_ROI,
     fleet_select_checkbox_pt,
@@ -90,10 +91,33 @@ def _state_from_text(text: str) -> tuple[FleetState, int | None] | None:
         return FleetState.IDLE, None
     if "驻防" in text:
         return FleetState.GARRISONED, None
+    if "交战" in text or "战斗" in text:
+        return FleetState.MARCHING, None
     match = _MMSS_RE.search(text)
     if match is not None:
         return FleetState.MARCHING, int(match.group(1)) * 60 + int(match.group(2))
     return None
+
+
+def _select_fleet_bar_slot0_x(centers_x: list[float], *, max_fleets: int) -> float:
+    """在 2 队（slot0≈130）与 3 队（slot0≈75）布局间按最小拟合残差择优，兼容单槽漏识。"""
+    candidates = (WORLD_FLEET_BAR_SLOT0_X, WORLD_FLEET_BAR_SLOT0_X_3FLEETS)
+    best_x = WORLD_FLEET_BAR_SLOT0_X
+    best_score = float("inf")
+    for anchor_x in candidates:
+        residual = 0.0
+        valid = True
+        for cx in centers_x:
+            idx = int(round((cx - anchor_x) / WORLD_FLEET_BAR_SLOT_PITCH))
+            if idx < 0 or idx >= max_fleets:
+                valid = False
+                break
+            expected = anchor_x + idx * WORLD_FLEET_BAR_SLOT_PITCH
+            residual += (cx - expected) ** 2
+        if valid and residual < best_score:
+            best_score = residual
+            best_x = anchor_x
+    return best_x
 
 
 def classify_checkbox(frame_bgr: np.ndarray, row_index: int) -> CheckboxState:
@@ -217,13 +241,22 @@ class WorldFleetService:
         compact = "".join(line.compact for line in lines)
         if not ("我的" in compact and "舰队" in compact):
             return None
-        slots: dict[int, FleetSlot] = {}
+        parsed_lines: list[tuple[float, FleetState, int | None]] = []
         for line in lines:
             parsed = _state_from_text(line.compact)
             if parsed is None:
                 continue
             state, remaining = parsed
-            idx = int(round((line.center[0] - WORLD_FLEET_BAR_SLOT0_X) / WORLD_FLEET_BAR_SLOT_PITCH))
+            parsed_lines.append((float(line.center[0]), state, remaining))
+        if not parsed_lines:
+            return None
+        slot0_x = _select_fleet_bar_slot0_x(
+            [cx for cx, _, _ in parsed_lines],
+            max_fleets=self._max_fleets,
+        )
+        slots: dict[int, FleetSlot] = {}
+        for cx, state, remaining in parsed_lines:
+            idx = int(round((cx - slot0_x) / WORLD_FLEET_BAR_SLOT_PITCH))
             if idx < 0 or idx >= self._max_fleets or idx in slots:
                 continue
             slots[idx] = FleetSlot(index=idx, state=state, march_remaining_s=remaining)

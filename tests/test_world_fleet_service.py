@@ -282,3 +282,49 @@ def test_read_coarse_gasoline_ignores_truncated_two_digit_noise_when_high_balanc
     rig.bundle.ocr.register("fs", "world_gasoline", [OcrLine("65", 0.5, (4, 2, 40, 26))])
     coarse = svc.read_coarse_gasoline(rig.ctx, rig.bundle.window.capture_frame())
     assert coarse == 656_571
+
+
+def test_read_world_status_supports_three_fleet_layout_and_combat_state() -> None:
+    """实机回归：3 支舰队时左下舰队条槽心左移至 x=75/195/315 且会出现 `交战中` 状态。"""
+    from backend.vision.ports import OcrLine
+
+    rig = build_world_rig(
+        frames={WORLD_FRAME: np.full((REF_WIN_H, REF_WIN_W, 3), (90, 60, 30), dtype=np.uint8)},
+        start=WORLD_FRAME,
+    )
+    rig.bundle.ocr.register(
+        WORLD_FRAME,
+        "world_fleet_bar",
+        [
+            OcrLine("我的", 0.99, (362, 70, 412, 98)),
+            OcrLine("舰队", 0.99, (362, 98, 412, 126)),
+            OcrLine("空闲中", 0.99, (46, 110, 104, 132)),
+            OcrLine("00:02", 0.99, (170, 114, 220, 132)),
+            OcrLine("交战中", 0.99, (286, 110, 344, 132)),
+        ],
+    )
+    rig.bundle.ocr.register(WORLD_FRAME, "world_gasoline", [OcrLine("63.86万", 0.99, (4, 2, 90, 26))])
+    status = WorldFleetService().read_world_status(rig.ctx)
+    assert status is not None
+    assert len(status.slots) == 3
+    assert status.slots[0].state is FleetState.IDLE
+    assert status.slots[1].state is FleetState.MARCHING and status.slots[1].march_remaining_s == 2
+    assert status.slots[2].state is FleetState.MARCHING and status.slots[2].march_remaining_s is None
+
+    # 偶发漏识槽 0 时，槽 1(x=195) 与槽 2(x=315) 仍准确落位而不错位到 0/1
+    rig.bundle.ocr.register(
+        WORLD_FRAME,
+        "world_fleet_bar",
+        [
+            OcrLine("我的", 0.99, (362, 70, 412, 98)),
+            OcrLine("舰队", 0.99, (362, 98, 412, 126)),
+            OcrLine("00:07", 0.99, (170, 113, 219, 133)),
+            OcrLine("驻防中", 0.99, (286, 112, 342, 132)),
+        ],
+    )
+    partial = WorldFleetService().read_world_status(rig.ctx)
+    assert partial is not None
+    assert len(partial.slots) == 3
+    assert partial.slots[0].state is FleetState.UNKNOWN
+    assert partial.slots[1].state is FleetState.MARCHING and partial.slots[1].march_remaining_s == 7
+    assert partial.slots[2].state is FleetState.GARRISONED
