@@ -104,6 +104,7 @@ from backend.engine.idle_restock_planner import (
     DEFAULT_IDLE_RESTOCK_MAX_ROUNDS,
     DEFAULT_IDLE_RESTOCK_RESERVE_SLOTS,
     EXCLUDED_IDLE_RESTOCK_BUILDINGS,
+    plan_building_follow_up_fill,
     plan_idle_restock_round,
     resolve_idle_restock_targets,
     select_next_idle_restock_step,
@@ -182,7 +183,8 @@ MAX_FACTORY_LOOP_STEPS = 24
 DEFAULT_FACTORY_QUEUE_CAPACITY = 6
 MAX_IDLE_INSTANT_PER_BUILDING = 10
 MAX_IDLE_INSTANT_PINGPONG_ROUNDS = 12
-MAX_CONVERGENCE_PASSES = 6
+MAX_PROBE_ITEM_NO_CHANGE_RETRIES = 2
+MAX_RING_NAV_FAIL_RETRIES = 2
 
 
 def _edit_distance_le_one(a: str, b: str) -> bool:
@@ -6087,60 +6089,6 @@ def _select_next_known_instant_candidate_fac(
     return best_cand
 
 
-def _select_next_unknown_probe_candidate_fac(
-    *,
-    bldg_targets: Mapping[str, int],
-    recipes: Mapping[str, RecipeNode],
-    ordered_bldg_recipes: Sequence[RecipeNode],
-    state: AccountFactoryProgressState,
-    effective_instant_items: Collection[str],
-    working_inventory: Mapping[str, int],
-    blocked_items: Collection[str],
-    done_items: Collection[str],
-    total_locked: Mapping[str, int],
-    native_stock_cap: int,
-) -> tuple[float, int, str, RecipeNode, int] | None:
-    """从本厂目标中选取下一项「尚未判定秒产/非秒产且未达标且原料充足」的最短耗时候选。"""
-    best_cand: tuple[float, int, str, RecipeNode, int] | None = None
-    for cand_item, raw_target in bldg_targets.items():
-        if cand_item in blocked_items or cand_item in done_items:
-            continue
-        if cand_item in state.daily.daily_non_instant_items:
-            continue
-        is_known_instant = (
-            cand_item in effective_instant_items
-            or cand_item in state.permanent.permanent_instant_items
-        )
-        if is_known_instant or not needs_instant_probe(state, cand_item):
-            continue
-        cand_node = recipes.get(cand_item)
-        if cand_node is None or cand_node.category != "crafted":
-            continue
-        cand_cap = cand_node.stock_cap if cand_node.stock_cap > 0 else native_stock_cap
-        cand_target = min(max(0, int(raw_target)), cand_cap)
-        if cand_target <= 0 or working_inventory.get(cand_item, 0) >= cand_target:
-            continue
-        if _compute_max_affordable_fac(cand_node, working_inventory, total_locked) < 1:
-            continue
-        base_dur_raw = (
-            state.daily.base_durations_s.get(cand_item) or cand_node.duration_seconds
-        )
-        dur_key = (
-            float(base_dur_raw)
-            if (base_dur_raw is not None and base_dur_raw > 0)
-            else float("inf")
-        )
-        slot_key = resolve_recipe_slot_index(
-            cand_node,
-            ordered_recipes=ordered_bldg_recipes,
-            fallback_idx=10_000,
-        )
-        cand_tuple = (dur_key, slot_key, cand_item, cand_node, cand_target)
-        if best_cand is None or cand_tuple[:3] < best_cand[:3]:
-            best_cand = cand_tuple
-    return best_cand
-
-
 def _batch_instant_craft_in_place_fac(
     ctx: TaskExecutionContext,
     state: AccountFactoryProgressState | None,
@@ -8224,7 +8172,7 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                         ctx.ledger.observe_live_stock(it_name, qty)
 
                 # 队列为空时：Step 1 巡检阶段仅就地补满「已知秒产」（不探测未知/非秒产品），
-                # 严格确保全厂所有已知秒产补满后，再在 Step 2 Phase 1.5 统一探测未知非秒产边界。
+                # 严格确保全厂所有已知秒产补满后，再在 Step 2 按 ADR-0019 消费秒产优先闭环内联探测未知项。
                 if (
                     not skip_recipe_inspection
                     and not preempted_now
@@ -8585,8 +8533,26 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                     strict_buildings_only=True,
                 )
 
-            probe_no_change_items: set[str] = set()
+            probe_no_change_counts: dict[str, int] = {}
+            nav_fail_counts: dict[str, int] = {}
             probe_shortage_sig: dict[str, tuple[int, ...]] = {}
+
+            def _rotated_visit_order_from_current() -> tuple[str, ...]:
+                if current_building and current_building in visited_order:
+                    idx_cur = visited_order.index(current_building)
+                    return tuple(visited_order[idx_cur:] + visited_order[:idx_cur])
+                return tuple(visited_order)
+
+            def _deduct_probe_ingredients(cand_node: RecipeNode) -> dict[str, int]:
+                deltas: dict[str, int] = {}
+                for ing_name, req_qty in cand_node.ingredients:
+                    if req_qty > 0:
+                        working_inventory[ing_name] = max(
+                            0, working_inventory.get(ing_name, 0) - req_qty
+                        )
+                        deltas[ing_name] = deltas.get(ing_name, 0) - req_qty
+                        state.dynamic.stock[ing_name] = working_inventory[ing_name]
+                return deltas
 
             def _ingredient_stock_sig(item_name: str) -> tuple[int, ...]:
                 node = ctx.recipes.get(item_name)
@@ -8606,6 +8572,8 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                     if bldg_name in EXCLUDED_IDLE_RESTOCK_BUILDINGS:
                         continue
                     if bldg_name in slot1_blocked_buildings:
+                        continue
+                    if nav_fail_counts.get(bldg_name, 0) >= MAX_RING_NAV_FAIL_RETRIES:
                         continue
                     if ctx.degradation.is_building_degraded(bldg_name):
                         continue
@@ -8627,7 +8595,8 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                         if (
                             cand_item in blocked_items
                             or cand_item in effective_instant_items
-                            or cand_item in probe_no_change_items
+                            or probe_no_change_counts.get(cand_item, 0)
+                            >= MAX_PROBE_ITEM_NO_CHANGE_RETRIES
                         ):
                             continue
                         if not needs_instant_probe(state, cand_item):
@@ -8736,24 +8705,14 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                 if probe_outcome == "preempted":
                     preempted_now = True
                 elif probe_outcome == "crafted_instant":
+                    probe_no_change_counts.pop(cand_item, None)
                     did_action = True
                     recalibrated = True
                     if probe_ev is not None:
                         action_evidences.append(probe_ev)
                     produced = max(1, cand_node.yield_per_batch)
                     produced_qty += produced
-                    step_deltas: dict[str, int] = {}
-                    for ing_name, req_qty in cand_node.ingredients:
-                        if req_qty > 0:
-                            working_inventory[ing_name] = max(
-                                0, working_inventory.get(ing_name, 0) - req_qty
-                            )
-                            step_deltas[ing_name] = (
-                                step_deltas.get(ing_name, 0) - req_qty
-                            )
-                            state.dynamic.stock[ing_name] = working_inventory[
-                                ing_name
-                            ]
+                    step_deltas = _deduct_probe_ingredients(cand_node)
                     working_inventory[cand_item] = (
                         working_inventory.get(cand_item, 0) + produced
                     )
@@ -8816,24 +8775,14 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                         elif fill_outcome == "no_change":
                             no_change_attempts += 1
                 elif probe_outcome == "queued_long":
+                    probe_no_change_counts.pop(cand_item, None)
                     did_action = True
                     recalibrated = True
                     if probe_ev is not None:
                         action_evidences.append(probe_ev)
                     produced = max(1, cand_node.yield_per_batch)
                     produced_qty += produced
-                    step_deltas = {}
-                    for ing_name, req_qty in cand_node.ingredients:
-                        if req_qty > 0:
-                            working_inventory[ing_name] = max(
-                                0, working_inventory.get(ing_name, 0) - req_qty
-                            )
-                            step_deltas[ing_name] = (
-                                step_deltas.get(ing_name, 0) - req_qty
-                            )
-                            state.dynamic.stock[ing_name] = working_inventory[
-                                ing_name
-                            ]
+                    step_deltas = _deduct_probe_ingredients(cand_node)
                     working_in_progress[cand_item] = (
                         working_in_progress.get(cand_item, 0) + produced
                     )
@@ -8854,56 +8803,44 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                         )
                     slot1_blocked_buildings.add(bldg_name)
 
-                    # 确认为非秒产后：趁仍在当前厂，把本厂本波应做的剩余槽位顺手排完，出厂再立刻回补秒产
+                    # 确认为非秒产后：委托纯领域规划器计算本厂续排槽位，趁仍在当前厂顺手排完再出厂回补秒产
                     if not preempted_now and not no_change_limit_hit:
-                        follow_plan = _plan_round(
-                            bypass_deferred_buildings=(
-                                (bldg_name,) if phase == "cycle_break" else None
-                            )
+                        follow_acts, follow_targets = plan_building_follow_up_fill(
+                            proj,
+                            ctx.recipes,
+                            building=bldg_name,
+                            phase=phase,  # type: ignore[arg-type]
+                            inventory=working_inventory,
+                            in_progress=working_in_progress,
+                            free_queue_slots_by_building=free_slots_by_building,
+                            instant_items=effective_instant_items,
+                            building_levels=building_levels,
+                            unlocked_items_by_building=eff_unlocked,
+                            reserved_inventory=res_inv,
+                            pending_gap_buildings=pending_bldgs,
+                            pending_ingredient_reservations=pending_ing_res,
+                            blocked_items=blocked_items,
+                            building_visit_order=_rotated_visit_order_from_current(),
+                            slot1_blocked_buildings=slot1_blocked_buildings,
                         )
-                        unblocked_inst_now = frozenset(
-                            it
-                            for it in effective_instant_items
-                            if it in ctx.recipes
-                            and normalize_factory_to_official(
-                                ctx.recipes[it].building_official
-                            )
-                            not in slot1_blocked_buildings
-                        )
-                        follow_acts = [
-                            a
-                            for a in follow_plan.actions
-                            if a.building == bldg_name and not a.is_instant
-                        ]
-                        if phase in ("instant_consumer", "cycle_break"):
-                            follow_acts = [
-                                a
-                                for a in follow_acts
-                                if (
-                                    a.item in effective_instant_items
-                                    or any(
-                                        ing in unblocked_inst_now
-                                        for ing, q in ctx.recipes[a.item].ingredients
-                                        if q > 0
-                                    )
-                                )
-                            ]
                         if follow_acts:
                             f_delta, f_recal = _service_building_actions_in_place(
                                 bldg_name,
-                                follow_acts,
+                                list(follow_acts),
                                 total_locked=total_locked,
                                 pending_bldgs=pending_bldgs,
-                                eligible_targets=follow_plan.eligible_targets,
+                                eligible_targets=follow_targets,
                             )
                             produced_qty += f_delta
                             recalibrated = recalibrated or f_recal
                 elif probe_outcome == "queue_full":
+                    probe_no_change_counts.pop(cand_item, None)
                     did_action = True
                     recalibrated = True
                     slot1_blocked_buildings.add(bldg_name)
                     free_slots_by_building[bldg_name] = 0
                 elif probe_outcome == "stock_cap":
+                    probe_no_change_counts.pop(cand_item, None)
                     recalibrated = True
                     working_inventory[cand_item] = max(
                         working_inventory.get(cand_item, 0), cand_target
@@ -8913,7 +8850,9 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                     probe_shortage_sig[cand_item] = _ingredient_stock_sig(cand_item)
                 elif probe_outcome == "no_change":
                     no_change_attempts += 1
-                    probe_no_change_items.add(cand_item)
+                    probe_no_change_counts[cand_item] = (
+                        probe_no_change_counts.get(cand_item, 0) + 1
+                    )
                     recalibrated = not no_change_limit_hit
                 else:
                     probe_shortage_sig[cand_item] = _ingredient_stock_sig(cand_item)
@@ -8966,7 +8905,7 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                     pending_gap_buildings=pending_bldgs,
                     pending_ingredient_reservations=pending_ing_res,
                     blocked_items=blocked_items,
-                    building_visit_order=visited_order,
+                    building_visit_order=_rotated_visit_order_from_current(),
                     slot1_blocked_buildings=slot1_blocked_buildings,
                 )
 
@@ -8993,6 +8932,7 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                     target_bldg = step_decision.building
                     probe_item = step_decision.probe_item
                     if _navigate_to_building_in_ring(target_bldg):
+                        nav_fail_counts.pop(target_bldg, None)
                         did_pr, pr_qty, pr_recal = (
                             _probe_single_item_and_follow_up_in_place(
                                 target_bldg,
@@ -9006,8 +8946,13 @@ class FactoryIdleRestockTask(BaseAutonomousTask):
                             rounds_executed += 1
                     else:
                         if not preempted_now and not no_change_limit_hit:
-                            probe_no_change_items.add(probe_item)
-                            step_recalibrated = True
+                            nav_fail_counts[target_bldg] = (
+                                nav_fail_counts.get(target_bldg, 0) + 1
+                            )
+                            step_recalibrated = (
+                                nav_fail_counts[target_bldg]
+                                <= MAX_RING_NAV_FAIL_RETRIES
+                            )
 
                 elif (
                     step_decision.kind == "fill_building"

@@ -1478,4 +1478,153 @@ def test_select_next_step_unknown_probe_respects_order_reservations() -> None:
     assert unblocked.probe_item == "粗铁"
 
 
+def test_select_next_step_instant_consumer_not_starved_by_same_building_lower_depth_pure_long() -> None:
+    """同厂同时缺 depth 0 纯非秒产（服装作坊救生衣）与 depth 1 耗秒产项（衣服耗布匹）时，
+    优先组不得被救生衣抢占 5 槽导致衣服被过滤为空，必须先排衣服再回补布匹。
+    """
+    from backend.engine.idle_restock_planner import select_next_idle_restock_step
+
+    projection = _make_projection(
+        disabledFactories=[
+            "种子厂",
+            "军工厂",
+            "海产厨房",
+            "日用品厂",
+            "食品厂B",
+            "切鱼厂",
+            "家具作坊",
+            "药品厂",
+            "玩具厂",
+            "建材厂",
+            "饰品厂",
+            "金属厂",
+            "海水提取厂",
+        ],
+        keepStock=50,
+    )
+    inv = _abundant_external_inventory()
+    inv.update({"布匹": 50, "鱼肠线": 50, "救生衣": 0, "衣服": 0})
+    decision = select_next_idle_restock_step(
+        projection,
+        DEFAULT_RECIPE_CATALOG,
+        inventory=inv,
+        in_progress={},
+        free_queue_slots_by_building={"材料厂": 6, "服装作坊": 6},
+        instant_items={"布匹"},
+        unknown_probe_items=set(),
+        unlocked_items_by_building={
+            "材料厂": {"布匹"},
+            "服装作坊": {"救生衣", "衣服"},
+        },
+        strict_buildings_only=True,
+    )
+    assert decision.kind == "fill_building"
+    assert decision.phase == "instant_consumer"
+    assert decision.building == "服装作坊"
+    assert [a.item for a in decision.actions] == ["衣服"]
+    assert decision.actions[0].quantity == 5
+
+
+def test_select_next_step_aligned_protection_when_instant_locked_by_order_reservation() -> None:
+    """秒产库存被高优订单预留锁空（free_inv 不足以供下游开工）时，保护表与收尾填槽口径完全一致，放行上游厂填槽。"""
+    from backend.engine.idle_restock_planner import select_next_idle_restock_step
+
+    projection = _make_projection(
+        disabledFactories=[
+            "种子厂",
+            "军工厂",
+            "海产厨房",
+            "服装作坊",
+            "日用品厂",
+            "食品厂B",
+            "切鱼厂",
+            "家具作坊",
+            "材料厂",
+            "药品厂",
+            "玩具厂",
+            "建材厂",
+            "饰品厂",
+        ],
+        keepStock=50,
+    )
+    inv = _abundant_external_inventory()
+    inv.update({"淡水": 50, "海藻泥": 0, "粗铁": 0})
+    decision = select_next_idle_restock_step(
+        projection,
+        DEFAULT_RECIPE_CATALOG,
+        inventory=inv,
+        in_progress={},
+        free_queue_slots_by_building={"海水提取厂": 6, "金属厂": 6},
+        instant_items={"淡水"},
+        unknown_probe_items=set(),
+        unlocked_items_by_building={
+            "海水提取厂": {"淡水", "海藻泥"},
+            "金属厂": {"粗铁"},
+        },
+        reserved_inventory={"淡水": 48},  # free_inv 仅 2 < 4，金属厂无法开工粗铁
+        strict_buildings_only=True,
+    )
+    assert "海水提取厂" not in decision.protected_buildings
+    assert decision.kind == "fill_building"
+    assert decision.phase == "tail"
+    assert decision.building == "海水提取厂"
+    assert [a.item for a in decision.actions] == ["海藻泥"]
+
+
+def test_select_next_step_cycle_break_uses_building_visit_order_as_tie_breaker() -> None:
+    """互锁环内双方剩余活跃下游消耗总量与厂数完全相同时，按 building_visit_order（相对当前厂 < 距离）破环。"""
+    from backend.engine.idle_restock_planner import select_next_idle_restock_step
+
+    projection = _make_projection(
+        disabledFactories=[
+            "种子厂",
+            "军工厂",
+            "海产厨房",
+            "服装作坊",
+            "日用品厂",
+            "食品厂B",
+            "家具作坊",
+            "材料厂",
+            "药品厂",
+            "玩具厂",
+            "建材厂",
+            "饰品厂",
+            "金属厂",
+        ],
+        keepStock=50,
+    )
+    inv = _abundant_external_inventory()
+    # 鱼丸缺 4 件耗食盐 4*5=20，海藻霉菌缺 5 件耗鱼油 5*4=20 -> 双方消耗总量均为 20、厂数均为 1
+    inv.update({"鱼油": 50, "食盐": 50, "鱼丸": 46, "海藻霉菌": 45})
+    unlocked = {"切鱼厂": {"鱼油", "鱼丸"}, "海水提取厂": {"食盐", "海藻霉菌"}}
+
+    d1 = select_next_idle_restock_step(
+        projection,
+        DEFAULT_RECIPE_CATALOG,
+        inventory=inv,
+        in_progress={},
+        free_queue_slots_by_building={"切鱼厂": 6, "海水提取厂": 6},
+        instant_items={"鱼油", "食盐"},
+        unknown_probe_items=set(),
+        unlocked_items_by_building=unlocked,
+        building_visit_order=("海水提取厂", "切鱼厂"),
+        strict_buildings_only=True,
+    )
+    d2 = select_next_idle_restock_step(
+        projection,
+        DEFAULT_RECIPE_CATALOG,
+        inventory=inv,
+        in_progress={},
+        free_queue_slots_by_building={"切鱼厂": 6, "海水提取厂": 6},
+        instant_items={"鱼油", "食盐"},
+        unknown_probe_items=set(),
+        unlocked_items_by_building=unlocked,
+        building_visit_order=("切鱼厂", "海水提取厂"),
+        strict_buildings_only=True,
+    )
+    assert d1.phase == "cycle_break" and d1.building == "海水提取厂"
+    assert d2.phase == "cycle_break" and d2.building == "切鱼厂"
+
+
+
 
