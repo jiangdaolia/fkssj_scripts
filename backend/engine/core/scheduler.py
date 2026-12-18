@@ -1509,39 +1509,14 @@ class TaskScheduler:
             return []
         return self.wake_scheduled_tasks_from_clean_hud(ctx, hud_frame, now_ms=now_ms)
 
-    def earliest_p0_schedule_wake_ms(self, *, now_ms: int | None = None) -> int | None:
-        """返回仅 P0 档活跃 waiting_schedule 任务的最早唤醒时间戳（P1~P3 定时等待不截断休眠）。"""
-        ts = self._now_ms() if now_ms is None else int(now_ms)
-        earliest: int | None = None
-        for slot in self._slots.values():
-            if slot.descriptor.role is TaskRole.BOOTSTRAP:
-                continue
-            st, reason = self._derive_slot_state(slot, ts)
-            if st is not TaskState.WAITING or reason != WaitingReason.WAITING_SCHEDULE.value:
-                continue
-            _, eff_tier, _, _ = self._effective_priority_info(slot)
-            if eff_tier is PriorityTier.P0 and slot.wake_at_ms is not None:
-                if earliest is None or slot.wake_at_ms < earliest:
-                    earliest = slot.wake_at_ms
-        return earliest
-
-    def earliest_higher_priority_schedule_wake_ms(
+    def _earliest_matching_schedule_wake_ms(
         self,
+        predicate: Callable[[_TaskSlot, PriorityTier], bool],
         *,
-        reference_task_id: str,
         now_ms: int | None = None,
-        include_p0: bool = False,
     ) -> int | None:
-        """返回严格高于参考任务有效优先级大档的活跃 `waiting_schedule` 最早未来唤醒时刻。"""
+        """遍历活跃非 BOOTSTRAP `waiting_schedule` 槽位，返回满足谓词的严格未来最早唤醒时间戳。"""
         ts = self._now_ms() if now_ms is None else int(now_ms)
-        ref_id = str(reference_task_id or "").strip()
-        ref_slot = self._slots.get(ref_id)
-        if ref_slot is None:
-            return None
-        _, ref_tier, _, _ = self._effective_priority_info(ref_slot)
-        if ref_tier is None:
-            return None
-
         earliest: int | None = None
         for slot in self._slots.values():
             if slot.descriptor.role is TaskRole.BOOTSTRAP:
@@ -1554,12 +1529,41 @@ class TaskScheduler:
             _, eff_tier, _, _ = self._effective_priority_info(slot)
             if eff_tier is None:
                 continue
-            if not include_p0 and eff_tier is PriorityTier.P0:
-                continue
-            if eff_tier.rank < ref_tier.rank:
+            if predicate(slot, eff_tier):
                 if earliest is None or slot.wake_at_ms < earliest:
                     earliest = slot.wake_at_ms
         return earliest
+
+    def earliest_p0_schedule_wake_ms(self, *, now_ms: int | None = None) -> int | None:
+        """返回仅 P0 档活跃 waiting_schedule 任务的最早唤醒时间戳（P1~P3 定时等待不截断休眠）。"""
+        return self._earliest_matching_schedule_wake_ms(
+            lambda _slot, eff_tier: eff_tier is PriorityTier.P0,
+            now_ms=now_ms,
+        )
+
+    def earliest_higher_priority_schedule_wake_ms(
+        self,
+        *,
+        reference_task_id: str,
+        now_ms: int | None = None,
+        include_p0: bool = False,
+        fallback_tier: PriorityTier | None = None,
+    ) -> int | None:
+        """返回严格高于参考任务基础配置大档（`configured_tier`，槽位缺失时回退 `fallback_tier`）的活跃 `waiting_schedule` 最早未来唤醒时刻。"""
+        ref_id = str(reference_task_id or "").strip()
+        ref_slot = self._slots.get(ref_id)
+        if ref_slot is not None:
+            ref_tier, _, _, _ = self._effective_priority_info(ref_slot)
+        else:
+            ref_tier = fallback_tier
+        if ref_tier is None:
+            return None
+
+        return self._earliest_matching_schedule_wake_ms(
+            lambda _slot, eff_tier: (include_p0 or eff_tier is not PriorityTier.P0)
+            and eff_tier.rank < ref_tier.rank,
+            now_ms=now_ms,
+        )
 
     def should_preempt_running(self, *, now_ms: int | None = None) -> bool:
         """内层协作软抢占判定：仅严格跨大档位（B.effective_tier < A.effective_tier）触发；15s 最小驻留防抖窗对 P0 永久豁免。"""

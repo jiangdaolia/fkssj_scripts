@@ -52,11 +52,12 @@ from backend.engine.core import (
     resolve_clear_degradation_target,
     resolve_effective_task_registry,
 )
-from backend.engine.core.contracts import TaskState, WaitingReason
+from backend.engine.core.contracts import PriorityTier, TaskState
 from backend.engine.factory_progress_bridge import (
     build_factory_progress_consumer,
     invalidate_factory_progress_on_human_yield,
     invalidate_factory_progress_on_restart,
+    resolve_earliest_factory_claim_ms,
 )
 from backend.engine.factory_progress_ledger import FactoryProgressStore
 from backend.engine.mock_engine import format_shanghai_day, is_within_hosting_window
@@ -65,7 +66,6 @@ from backend.engine.modules.island.basic import (
     next_hosting_window_open_ms,
 )
 from backend.engine.protocol import EngineSink
-from backend.engine.recipe_dag import normalize_factory_to_official
 from backend.engine.safety_runtime import (
     STARTUP_GRACE_OVERLAY_LABEL,
     SafetyRuntime,
@@ -668,7 +668,7 @@ class RealExecutionEngine:
     def _resolve_factory_earliest_claim_ms(
         self, session: _RealAccountSession, *, now_ms: int
     ) -> int | None:
-        """解析未禁用生产建筑中严格大于 `now_ms` 的最早领取时刻（未启用、暂停、降级或动态账本未校准/标脏返回 `None`）。"""
+        """校验工厂启用与任务暂停/降级门禁后，委托 `resolve_earliest_factory_claim_ms` 解析最早未来领取时刻。"""
         ctx = session.modular_ctx
         if ctx is None:
             return None
@@ -685,7 +685,6 @@ class RealExecutionEngine:
         if not isinstance(factory_cfg, Mapping) or not bool(factory_cfg.get("enabled", False)):
             return None
 
-        produce_view = None
         if session.scheduler is not None:
             try:
                 produce_view = session.scheduler.get_task_view(
@@ -705,52 +704,21 @@ class RealExecutionEngine:
         if degradation is not None and degradation.is_task_degraded(_FACTORY_PRODUCE_TASK_ID):
             return None
 
-        state = getattr(ctx, "factory_progress_state", None)
-        dynamic = getattr(state, "dynamic", None) if state is not None else None
-        if dynamic is None or dynamic.calibrated is not True or dynamic.dirty_reason:
-            return None
-
-        disabled_official: set[str] = set()
         raw_disabled = factory_cfg.get("disabledFactories", ())
-        if isinstance(raw_disabled, (list, tuple, set, frozenset)):
-            for entry in raw_disabled:
-                norm = normalize_factory_to_official(str(entry or ""))
-                if norm:
-                    disabled_official.add(norm)
-
-        candidates: list[int] = []
-        buildings = getattr(dynamic, "buildings", None)
-        if isinstance(buildings, Mapping):
-            for bldg_key, bldg in buildings.items():
-                official_name = normalize_factory_to_official(
-                    str(getattr(bldg, "official_name", "") or bldg_key or "")
-                )
-                if official_name and official_name in disabled_official:
-                    continue
-                if (
-                    degradation is not None
-                    and official_name
-                    and degradation.is_building_degraded(official_name)
-                ):
-                    continue
-                if not getattr(bldg, "queue_slots", None):
-                    continue
-                raw_claim = getattr(bldg, "next_claim_at_ms", None)
-                if raw_claim is not None:
-                    claim_ms = int(raw_claim)
-                    if claim_ms > now_ms:
-                        candidates.append(claim_ms)
-
-        if (
-            produce_view is not None
-            and produce_view.state is TaskState.WAITING
-            and produce_view.reason == WaitingReason.WAITING_SCHEDULE.value
-            and produce_view.wake_at_ms is not None
-            and int(produce_view.wake_at_ms) > now_ms
-        ):
-            candidates.append(int(produce_view.wake_at_ms))
-
-        return min(candidates) if candidates else None
+        disabled_factories = (
+            raw_disabled if isinstance(raw_disabled, (list, tuple, set, frozenset)) else ()
+        )
+        degraded_buildings = (
+            tuple(rec.building_name for rec in degradation.list_degraded_buildings())
+            if degradation is not None
+            else ()
+        )
+        return resolve_earliest_factory_claim_ms(
+            ctx,
+            now_ms=now_ms,
+            disabled_factories=disabled_factories,
+            degraded_buildings=degraded_buildings,
+        )
 
     def _compute_quiescent_cooldown_window(
         self, session: _RealAccountSession, *, now_ms: int
@@ -768,6 +736,7 @@ class RealExecutionEngine:
                     reference_task_id=_FACTORY_PRODUCE_TASK_ID,
                     now_ms=now_ms,
                     include_p0=False,
+                    fallback_tier=PriorityTier.P2,
                 )
                 if session.scheduler is not None
                 else None

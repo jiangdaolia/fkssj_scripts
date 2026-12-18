@@ -32,6 +32,7 @@ from backend.engine.factory_progress_ledger import (
 )
 from backend.engine.protocol import EngineSink
 from backend.engine.real_engine import RealExecutionEngine, RealSchedulerConfig
+from backend.engine.safety_runtime import DegradedBuildingRecord
 from backend.engine.scheduling_projector import project_scheduling_config
 from backend.schema.assets import load_static_asset_bundle
 from backend.store.database import StateStore
@@ -178,6 +179,8 @@ async def _build_real_engine_session(
     *,
     now_ms: int,
     factory_enabled: bool = True,
+    factory_produce: bool | None = None,
+    demand_produce: bool = False,
     disabled_factories: list[str] | None = None,
     task_priorities: dict[str, list[str]] | None = None,
     scheduler_config: RealSchedulerConfig | None = None,
@@ -188,8 +191,11 @@ async def _build_real_engine_session(
     if task_priorities is not None:
         cfg["basic"]["taskPriorities"] = copy.deepcopy(task_priorities)
     cfg["island"]["factory"]["enabled"] = factory_enabled
-    cfg["island"]["factory"]["produce"] = factory_enabled
+    cfg["island"]["factory"]["produce"] = (
+        factory_enabled if factory_produce is None else factory_produce
+    )
     cfg["island"]["factory"]["gain"] = factory_enabled
+    cfg["island"]["factory"]["demandProduce"] = demand_produce
     cfg["island"]["factory"]["disabledFactories"] = list(disabled_factories or [])
     cfg["island"]["cargo"] = True
     cfg["gather"]["floater"] = True
@@ -311,6 +317,16 @@ async def test_scheduler_earliest_higher_priority_schedule_wake_ms_filters_by_ti
         == now_ms + 18 * 60_000
     )
 
+    # 参考任务不在 _slots 但传入 fallback_tier=P2 时，仍按 fallback_tier 比较并命中 P1a(18m)
+    assert (
+        sched.earliest_higher_priority_schedule_wake_ms(
+            reference_task_id="nonexistent:task",
+            now_ms=now_ms,
+            fallback_tier=PriorityTier.P2,
+        )
+        == now_ms + 18 * 60_000
+    )
+
     # P1a 过期（<= now_ms）时忽略，仅剩 P2/P3 均不高于 P2 -> 返回 None
     sched._slots["test.p1a:cargo"].wake_at_ms = now_ms
     assert (
@@ -368,7 +384,7 @@ async def test_quiescent_cooldown_aligns_to_factory_due_without_upper_cap(tmp_pa
 async def test_quiescent_cooldown_takes_min_of_enabled_factories_ignoring_disabled(
     tmp_path: Path,
 ) -> None:
-    """场景 2：多工厂队列取未禁用厂 min(next_claim_at_ms)，禁用厂更早时间戳不干扰；兼顾调度器自身 WAITING_SCHEDULE。"""
+    """场景 2：多工厂队列取未禁用厂 min(next_claim_at_ms)，禁用厂更早时间戳不干扰；且不混入未过滤的 produce_view.wake_at_ms。"""
     now_ms = _shanghai_ms(2026, 12, 18, 10, 0)
     engine, aid, session = await _build_real_engine_session(
         tmp_path,
@@ -410,7 +426,8 @@ async def test_quiescent_cooldown_takes_min_of_enabled_factories_ignoring_disabl
     assert wake_min == wake_max == t_reg == next_wake == enabled_earliest
     assert wake_kind == "regular"
 
-    # 若建筑未记录 next_claim_at_ms，但 island.factory:produce 自身持有 WAITING_SCHEDULE，也纳入候选
+    # 若所有未禁用建筑均未记录未来 next_claim_at_ms，即使 island.factory:produce 自身持有 WAITING_SCHEDULE
+    # 也绝不混入未经过禁用/降级过滤的 produce_view.wake_at_ms，而是安全回退默认 5~10 分钟窗口
     sched_wake = now_ms + 22 * 60_000
     session.modular_ctx.factory_progress_state = _make_factory_progress_state(
         account_id=aid,
@@ -425,10 +442,14 @@ async def test_quiescent_cooldown_takes_min_of_enabled_factories_ignoring_disabl
         },
     )
     session.scheduler._slots["island.factory:produce"].wake_at_ms = sched_wake
+    assert engine._resolve_factory_earliest_claim_ms(session, now_ms=now_ms) is None
     _, wake_min2, wake_max2, t_reg2, next_wake2, wake_kind2 = (
         engine._compute_quiescent_cooldown_window(session, now_ms=now_ms)
     )
-    assert wake_min2 == wake_max2 == t_reg2 == next_wake2 == sched_wake
+    assert wake_min2 == now_ms + 300_000
+    assert wake_max2 == now_ms + 600_000
+    assert wake_min2 <= t_reg2 <= wake_max2
+    assert next_wake2 == t_reg2
     assert wake_kind2 == "regular"
 
     await engine.stop(aid)
@@ -535,7 +556,7 @@ async def test_quiescent_cooldown_p0_lightweight_truncation_preserves_factory_re
 async def test_quiescent_cooldown_higher_priority_p1_wakes_early_while_p2_p3_do_not(
     tmp_path: Path,
 ) -> None:
-    """场景 5 & 6：P1 定时唤醒更早（12m 贸易货轮）提前唤醒；P2/P3（6m 漂浮物/挂机宝箱）不打断工厂 45m 睡眠。"""
+    """场景 5 & 6：P1 定时唤醒更早（12m 贸易订单货轮）提前唤醒；P2/P3（6m 漂浮物/挂机宝箱）不打断工厂 45m 睡眠。"""
     now_ms = _shanghai_ms(2026, 12, 18, 10, 0)
     factory_due = now_ms + 45 * 60_000
     p3_floater_due = now_ms + 6 * 60_000
@@ -565,7 +586,7 @@ async def test_quiescent_cooldown_higher_priority_p1_wakes_early_while_p2_p3_do_
     assert wake_min == wake_max == t_reg == next_wake == factory_due
     assert wake_kind == "regular"
 
-    # 再设置 P1 贸易货轮返航（12m，严格高于工厂 P2）-> 提前唤醒至 12m
+    # 再设置 P1 贸易订单货轮返航（12m，严格高于工厂 P2）-> 提前唤醒至 12m
     session.scheduler._slots["island.cargo:berth_1"].wake_at_ms = p1_cargo_due
     _, wake_min2, wake_max2, t_reg2, next_wake2, wake_kind2 = (
         engine._compute_quiescent_cooldown_window(session, now_ms=now_ms)
@@ -573,7 +594,7 @@ async def test_quiescent_cooldown_higher_priority_p1_wakes_early_while_p2_p3_do_
     assert wake_min2 == wake_max2 == t_reg2 == next_wake2 == p1_cargo_due
     assert wake_kind2 == "regular"
 
-    # 若 P1 贸易货轮返航晚于工厂到期（如 60m > 45m）-> 仍按工厂 45m 唤醒
+    # 若 P1 贸易订单货轮返航晚于工厂到期（如 60m > 45m）-> 仍按工厂 45m 唤醒
     session.scheduler._slots["island.cargo:berth_1"].wake_at_ms = now_ms + 60 * 60_000
     _, wake_min3, wake_max3, t_reg3, next_wake3, wake_kind3 = (
         engine._compute_quiescent_cooldown_window(session, now_ms=now_ms)
@@ -668,6 +689,190 @@ async def test_quiescent_cooldown_falls_back_to_default_window_when_factory_inel
     assert wake_max == now_ms + 600_000
     assert wake_min <= t_reg <= wake_max
     assert next_wake == t_reg
+    assert wake_kind == "regular"
+
+    await engine.stop(aid)
+
+
+# ---------------------------------------------------------------------------
+# 3. PR #172 双轴审查边界回归：produce 关闭、优先级继承、单建筑降级
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_quiescent_cooldown_p1_wakes_early_when_factory_enabled_but_produce_disabled(
+    tmp_path: Path,
+) -> None:
+    """回归 1：factory.enabled=True 且 produce=False（island.factory:produce 不在槽位）时，P1 定时事件仍提前截断 45m 睡眠。"""
+    now_ms = _shanghai_ms(2026, 12, 18, 10, 0)
+    factory_due = now_ms + 45 * 60_000
+    p1_cargo_due = now_ms + 12 * 60_000
+    p2_radar_due = now_ms + 8 * 60_000
+
+    engine, aid, session = await _build_real_engine_session(
+        tmp_path,
+        now_ms=now_ms,
+        factory_enabled=True,
+        factory_produce=False,
+    )
+    assert "island.factory:produce" not in session.scheduler._slots
+
+    session.modular_ctx.factory_progress_state = _make_factory_progress_state(
+        account_id=aid,
+        now_ms=now_ms,
+        buildings={
+            "材料厂": BuildingQueueState(
+                official_name="材料厂",
+                queue_slots=("绳子",),
+                recorded_at_ms=now_ms,
+                next_claim_at_ms=factory_due,
+            )
+        },
+    )
+    # P2 同档定时不截断，P1 贸易订单货轮返航应截断 45m 睡眠
+    session.scheduler._slots["world.radar"].wake_at_ms = p2_radar_due
+    _, wake_min0, wake_max0, t_reg0, next_wake0, wake_kind0 = (
+        engine._compute_quiescent_cooldown_window(session, now_ms=now_ms)
+    )
+    assert wake_min0 == wake_max0 == t_reg0 == next_wake0 == factory_due
+    assert wake_kind0 == "regular"
+
+    session.scheduler._slots["island.cargo:berth_1"].wake_at_ms = p1_cargo_due
+    _, wake_min, wake_max, t_reg, next_wake, wake_kind = (
+        engine._compute_quiescent_cooldown_window(session, now_ms=now_ms)
+    )
+    assert wake_min == wake_max == t_reg == next_wake == p1_cargo_due
+    assert wake_kind == "regular"
+
+    await engine.stop(aid)
+
+
+@pytest.mark.asyncio
+async def test_quiescent_cooldown_p1_wakes_early_even_when_factory_inherited_to_p1(
+    tmp_path: Path,
+) -> None:
+    """回归 2：island.factory:produce 因未满足订单临时继承到 P1 时，仍按 configured_tier=P2 比较，不吞掉其他 P1 定时唤醒。"""
+    now_ms = _shanghai_ms(2026, 12, 18, 10, 0)
+    factory_due = now_ms + 45 * 60_000
+    p1_berth2_due = now_ms + 12 * 60_000
+
+    engine, aid, session = await _build_real_engine_session(
+        tmp_path,
+        now_ms=now_ms,
+        demand_produce=True,
+    )
+    assert session.ledger is not None
+    session.ledger.set_inventory_snapshot(
+        stock={"木材": 100, "废金属": 100, "塑料": 100},
+        in_progress={},
+    )
+    session.scheduler.mark_ledger_fresh()
+    # 1 号泊位贸易订单声明制作材料缺口 -> 将 island.factory:produce 临时抬升至 effective_tier=P1
+    session.ledger.set_task_demands(
+        "island.cargo:berth_1",
+        {"木板": 1},
+        require_full_completion=True,
+    )
+    produce_view = session.scheduler.get_task_view("island.factory:produce", now_ms=now_ms)
+    assert produce_view.configured_tier is PriorityTier.P2
+    assert produce_view.effective_tier is PriorityTier.P1
+
+    session.modular_ctx.factory_progress_state = _make_factory_progress_state(
+        account_id=aid,
+        now_ms=now_ms,
+        buildings={
+            "建材厂": BuildingQueueState(
+                official_name="建材厂",
+                queue_slots=("木板",),
+                recorded_at_ms=now_ms,
+                next_claim_at_ms=factory_due,
+            )
+        },
+    )
+    # 2 号泊位贸易订单货轮在 12m 后返航（P1）
+    session.scheduler._slots["island.cargo:berth_2"].wake_at_ms = p1_berth2_due
+
+    assert (
+        session.scheduler.earliest_higher_priority_schedule_wake_ms(
+            reference_task_id="island.factory:produce",
+            now_ms=now_ms,
+            include_p0=False,
+        )
+        == p1_berth2_due
+    )
+    _, wake_min, wake_max, t_reg, next_wake, wake_kind = (
+        engine._compute_quiescent_cooldown_window(session, now_ms=now_ms)
+    )
+    assert wake_min == wake_max == t_reg == next_wake == p1_berth2_due
+    assert wake_kind == "regular"
+
+    await engine.stop(aid)
+
+
+@pytest.mark.asyncio
+async def test_quiescent_cooldown_excludes_degraded_building_and_unfiltered_produce_wake(
+    tmp_path: Path,
+) -> None:
+    """回归 3：单建筑降级过滤（降级建筑更早 next_claim_at_ms 与 produce_view.wake_at_ms 均被排除，仅取未降级未禁用建筑的最早时间）。"""
+    now_ms = _shanghai_ms(2026, 12, 18, 10, 0)
+    degraded_earlier = now_ms + 8 * 60_000
+    disabled_earlier = now_ms + 10 * 60_000
+    produce_slot_earlier = now_ms + 9 * 60_000
+    healthy_earliest = now_ms + 32 * 60_000
+    healthy_later = now_ms + 50 * 60_000
+
+    engine, aid, session = await _build_real_engine_session(
+        tmp_path,
+        now_ms=now_ms,
+        disabled_factories=["服装厂"],
+    )
+    # 标记「建材厂」单建筑降级，同时在 produce 槽写入来自已降级/禁用建筑的更早 wake_at_ms
+    session.modular_ctx.degradation.mark_degraded(
+        DegradedBuildingRecord(
+            building_name="建材厂",
+            module_card="工厂",
+            reason="模拟单建筑定位失败降级",
+            stage="factory_enter",
+            recorded_at_ms=now_ms,
+        )
+    )
+    session.scheduler._slots["island.factory:produce"].wake_at_ms = produce_slot_earlier
+    session.modular_ctx.factory_progress_state = _make_factory_progress_state(
+        account_id=aid,
+        now_ms=now_ms,
+        buildings={
+            "建材厂": BuildingQueueState(
+                official_name="建材厂",
+                queue_slots=("木板",),
+                recorded_at_ms=now_ms,
+                next_claim_at_ms=degraded_earlier,
+            ),
+            "服装作坊": BuildingQueueState(
+                official_name="服装作坊",
+                queue_slots=("皮衣",),
+                recorded_at_ms=now_ms,
+                next_claim_at_ms=disabled_earlier,
+            ),
+            "金属厂": BuildingQueueState(
+                official_name="金属厂",
+                queue_slots=("铁锭",),
+                recorded_at_ms=now_ms,
+                next_claim_at_ms=healthy_earliest,
+            ),
+            "材料厂": BuildingQueueState(
+                official_name="材料厂",
+                queue_slots=("绳子",),
+                recorded_at_ms=now_ms,
+                next_claim_at_ms=healthy_later,
+            ),
+        },
+    )
+
+    assert engine._resolve_factory_earliest_claim_ms(session, now_ms=now_ms) == healthy_earliest
+    _, wake_min, wake_max, t_reg, next_wake, wake_kind = (
+        engine._compute_quiescent_cooldown_window(session, now_ms=now_ms)
+    )
+    assert wake_min == wake_max == t_reg == next_wake == healthy_earliest
     assert wake_kind == "regular"
 
     await engine.stop(aid)

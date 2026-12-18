@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 from backend.engine.core.context import CycleContext, TaskExecutionContext
 from backend.engine.factory_progress_ledger import (
@@ -24,6 +24,7 @@ from backend.engine.factory_progress_ledger import (
     rollover_if_new_day,
 )
 from backend.engine.mock_engine import format_shanghai_day
+from backend.engine.recipe_dag import normalize_factory_to_official
 
 
 def _current_day_key(ctx: TaskExecutionContext | CycleContext) -> str:
@@ -174,6 +175,63 @@ def init_factory_progress_store(
     return None
 
 
+def resolve_earliest_factory_claim_ms(
+    ctx: TaskExecutionContext | CycleContext,
+    *,
+    now_ms: int,
+    disabled_factories: Iterable[str] = (),
+    degraded_buildings: Iterable[str] = (),
+) -> int | None:
+    """解析未禁用且未降级生产建筑非空队列中严格大于 `now_ms` 的最早 `next_claim_at_ms`。
+
+    当上下文缺少工厂进度状态、动态层未校准（`calibrated is not True`）或存在 `dirty_reason` 时返回 `None`。
+    """
+    state = getattr(ctx, "factory_progress_state", None)
+    dynamic = getattr(state, "dynamic", None) if state is not None else None
+    if dynamic is None or dynamic.calibrated is not True or dynamic.dirty_reason:
+        return None
+
+    disabled_official: set[str] = set()
+    for entry in disabled_factories:
+        norm = normalize_factory_to_official(str(entry or ""))
+        if norm:
+            disabled_official.add(norm)
+
+    degraded_official: set[str] = set()
+    for entry in degraded_buildings:
+        raw = str(entry or "").strip()
+        if not raw:
+            continue
+        degraded_official.add(raw)
+        norm = normalize_factory_to_official(raw)
+        if norm:
+            degraded_official.add(norm)
+
+    buildings = getattr(dynamic, "buildings", None)
+    if not isinstance(buildings, Mapping):
+        return None
+
+    earliest: int | None = None
+    for bldg_key, bldg in buildings.items():
+        raw_name = str(getattr(bldg, "official_name", "") or bldg_key or "").strip()
+        official_name = normalize_factory_to_official(raw_name)
+        if official_name and official_name in disabled_official:
+            continue
+        if (official_name and official_name in degraded_official) or (
+            raw_name and raw_name in degraded_official
+        ):
+            continue
+        if not getattr(bldg, "queue_slots", None):
+            continue
+        raw_claim = getattr(bldg, "next_claim_at_ms", None)
+        if raw_claim is None:
+            continue
+        claim_ms = int(raw_claim)
+        if claim_ms > now_ms and (earliest is None or claim_ms < earliest):
+            earliest = claim_ms
+    return earliest
+
+
 __all__ = [
     "apply_factory_progress_external_consumption",
     "build_factory_progress_consumer",
@@ -182,5 +240,6 @@ __all__ = [
     "invalidate_factory_progress_on_human_yield",
     "invalidate_factory_progress_on_restart",
     "persist_factory_progress_state",
+    "resolve_earliest_factory_claim_ms",
     "resolve_factory_progress_state",
 ]
