@@ -408,6 +408,48 @@ def test_factory_collect_row3_known_instant_and_scroll_back_top_no_misalignment(
     assert inspect_row0 and all(ev[2] is False for ev in inspect_row0)
 
 
+def test_factory_collect_first_pass_preempted_during_instant_topup_skips_cell_inspect() -> None:
+    """复查 P1：首遍空厂补秒产期间发生软抢占时，必须立即短路退出，绝不再点击任何剩余配方格。"""
+    unit, reg, harness, ui = _build_collect_sim(
+        building="海水提取厂",
+        level=4,
+        green_cell_count=4,
+        initial_stock={
+            "木材": 2000,
+            "塑料": 2000,
+            "海藻": 2000,
+            "碎布": 2000,
+            "玻璃": 2000,
+            "淡水": 45,
+            "海藻泥": 50,
+            "黏土": 50,
+            "食盐": 44,
+        },
+    )
+    fp = resolve_factory_progress_state(harness.ctx)
+    fp.permanent.permanent_instant_items.add("淡水")
+    fp.dynamic.calibrated = False
+    fp.dynamic.stock = {}
+
+    orig_click = harness.bundle.raw_input.click
+
+    def _preempt_after_first_produce(
+        x: float, y: float, *, safe_radius_px=None, label: str = ""
+    ) -> None:
+        orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
+        if ":produce:" in label:
+            harness.ctx.should_preempt = lambda: True  # type: ignore[method-assign]
+
+    harness.bundle.raw_input.click = _preempt_after_first_produce  # type: ignore[method-assign]
+
+    runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    rep = asyncio.run(runner.run_task_unit(unit, harness.ctx, no_deps=True))
+    assert rep.ok is True
+    # 软抢占发生后绝不进入首遍逐格 inspect_recipe 循环，也不把残缺首遍标为 calibrated=True
+    assert not any(ev[0] == "inspect" for ev in ui["events"])
+    assert fp.dynamic.calibrated is False
+
+
 def test_factory_collect_same_building_consumption_and_stale_high_cache_fill_to_cap() -> None:
     """Spec P1 #3：同厂上下游消耗（海水提取厂 淡水->溴素）后 bldg_stock/state.dynamic.stock 不得倒退回 50，
     且首遍即使动态层含偏高旧缓存（缓存 49、实机 45），仍应按实机读数一口气补满至 50。"""

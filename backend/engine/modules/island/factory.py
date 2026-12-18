@@ -2535,6 +2535,10 @@ class FactoryCollectTask(BaseAutonomousTask):
             no_change_attempts += pre_probe.no_change_count
             if pre_probe.preempted:
                 preempted_now = True
+                if c_inst_did:
+                    stock_accum.update(bldg_stock)
+                    persist_factory_progress_state(ctx, state)
+                break
 
             if green_cells and ordered_bldg_recipes:
                 bldg_unlocked: set[str] = set(pre_unlocked_from_green)
