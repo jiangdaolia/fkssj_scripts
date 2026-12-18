@@ -54,7 +54,7 @@ class HumanizedInputConfig:
     action_pause_bounds_s: tuple[float, float] = (0.07, 0.32)
     wander_probability: float = 0.015
     wander_range_s: tuple[float, float] = (0.6, 1.3)
-    instant_craft_interval_s: tuple[float, float] = (0.15, 0.28)
+    instant_craft_interval_s: tuple[float, float] = (0.225, 0.42)
     drag_duration_range_s: tuple[float, float] = (0.32, 0.58)
     drag_steps: int = 12
     drag_end_dwell_s: float = 0.08
