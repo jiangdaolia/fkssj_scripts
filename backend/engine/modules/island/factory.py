@@ -1858,8 +1858,10 @@ def _step_factory_ring_common(
             label=f"{stage_prefix}:factory_prev_arrow",
             safe_radius_px=6.0,
         )
+        # 切厂已移动基地地图视口，退回主界面后不再处于装备厂基准镜头，必须失效复位缓存
+        ctx.set_module_output(_STAGE1_CAMERA_RESET_KEY, False)
         return True
-    return _click_verified_fac(
+    stepped = _click_verified_fac(
         ctx,
         frame,
         anchor_name="factory_next_arrow",
@@ -1868,6 +1870,9 @@ def _step_factory_ring_common(
         label=f"{stage_prefix}:factory_next_arrow",
         safe_radius_px=6.0,
     )
+    if stepped:
+        ctx.set_module_output(_STAGE1_CAMERA_RESET_KEY, False)
+    return stepped
 
 
 def _open_start_factory_common(

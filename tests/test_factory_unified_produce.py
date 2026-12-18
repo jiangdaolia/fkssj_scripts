@@ -947,3 +947,165 @@ def test_unified_multi_factory_non_instant_first_refill_then_instant_factory_and
     )
     assert rep2.pipeline_report.outcome.wake_at_ms == b_furn.next_claim_at_ms
     assert len(harness.bundle.raw_input.clicks) == clicks_before_round2
+
+
+def test_step_factory_ring_invalidates_stage1_camera_reset_flag() -> None:
+    """切厂移动基地视口后必须失效 `_STAGE1_CAMERA_RESET_KEY`，防止后续排产跳过装备厂复位盲点空水面。"""
+    from backend.engine.modules.island import factory as fac
+
+    ring = [("金属厂", 2), ("饰品厂", 1)]
+    _unit, _reg, harness, _sim = _build_unified_produce_sim(
+        ring=ring,
+        initial_stock={"废金属": 2000, "淡水": 50, "粗铁": 50, "铜锭": 50},
+        item_real_durations_s={"粗铁": 0.0, "铜锭": 600.0},
+        keep_stock=50,
+    )
+    harness.ctx.set_module_output(fac._STAGE1_CAMERA_RESET_KEY, True)
+    frame = harness.bundle.window.capture_frame()
+    stepped = fac._step_factory_ring_common(
+        harness.ctx,
+        "prev",
+        frame=frame,
+        panel_verified=True,
+        stage_prefix="task_collect",
+    )
+    assert stepped is True
+    assert harness.ctx.get_module_output(fac._STAGE1_CAMERA_RESET_KEY) is False
+
+
+def test_unified_non_empty_building_under_5min_tops_up_non_instant_to_over_5min() -> None:
+    """场景 11：非空厂剩余队列总时长 < 5 分钟且有空槽时（实机切鱼厂复现：鱼皮剩 90s），
+    绝不取消原队，自动在第 2 槽续排非秒产凑够 > 5 分钟，并同步更新 next_claim_at_ms。"""
+    ring = [("切鱼厂", 5)]
+    init_stock = {
+        "鱼": 4000,
+        "碎布": 4000,
+        "废金属": 4000,
+        "生鱼片": 50,
+        "鱼油": 50,
+        "鱼肠线": 50,
+        "鱼皮": 49,
+        "鱼骨": 10,
+    }
+    unit, reg, harness, sim = _build_unified_produce_sim(
+        ring=ring,
+        initial_stock=init_stock,
+        item_real_durations_s={
+            "生鱼片": 0.0,
+            "鱼油": 0.0,
+            "鱼肠线": 0.0,
+            "鱼皮": 464.0,
+            "鱼骨": 600.0,
+        },
+        initial_queues={"切鱼厂": [("鱼皮", 90.0)]},
+        keep_stock=50,
+    )
+    fp = resolve_factory_progress_state(harness.ctx)
+    fp.permanent.permanent_instant_items.update({"生鱼片", "鱼油", "鱼肠线"})
+    fp.daily.unlocked_items_by_building = {
+        "切鱼厂": ("生鱼片", "鱼油", "鱼皮", "鱼肠线", "鱼骨"),
+    }
+    fp.daily.daily_non_instant_items.update({"鱼皮", "鱼骨"})
+    fp.daily.observed_effective_durations_s["鱼皮"] = 464.0
+    fp.daily.observed_effective_durations_s["鱼骨"] = 600.0
+
+    t0_ms = harness.ctx.now_ms()
+    runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    rep = asyncio.run(
+        runner.run_task_unit(unit, harness.ctx, no_deps=True, inject_stock=init_stock)
+    )
+    assert rep.ok is True
+    q_after = [it for it, _ in sim["queues"]["切鱼厂"]]
+    assert q_after == ["鱼皮", "鱼骨"]
+    b_state = fp.dynamic.buildings["切鱼厂"]
+    assert b_state.queue_slots == ("鱼皮", "鱼骨")
+    assert b_state.next_claim_at_ms is not None
+    delta_s = (b_state.next_claim_at_ms - t0_ms) / 1000.0
+    assert 680.0 <= delta_s <= 705.0
+
+
+def test_unified_non_empty_building_under_5min_multi_short_and_step0_does_not_skip() -> None:
+    """场景 12：非空厂剩余 90s（< 5 分钟）且存在短耗时缺口（粗纸 120s）：
+    1) 第 0 步 0 点击预判必须放行进厂（不得 0 点击跳过）；
+    2) 进厂后不取消原第 1 槽长绳，在后续空位续排 2 件粗纸（90 + 120 + 120 = 330s > 300s）即停；
+    3) 续排达到 > 5 分钟后再运行下一轮，第 0 步立即 0 点击跳过。"""
+    ring = [("材料厂", 3)]
+    init_stock = {"碎布": 3000, "海藻": 3000, "木材": 3000, "塑料": 3000, "布匹": 50, "长绳": 49, "粗纸": 10}
+    unit, reg, harness, sim = _build_unified_produce_sim(
+        ring=ring,
+        initial_stock=init_stock,
+        item_real_durations_s={"布匹": 0.0, "长绳": 120.0, "粗纸": 120.0},
+        initial_queues={"材料厂": [("长绳", 90.0)]},
+        keep_stock=50,
+    )
+    now_ms = harness.ctx.now_ms()
+    fp = resolve_factory_progress_state(harness.ctx)
+    fp.permanent.permanent_instant_items.add("布匹")
+    fp.daily.unlocked_items_by_building = {"材料厂": ("布匹", "长绳", "粗纸")}
+    fp.daily.daily_non_instant_items.update({"长绳", "粗纸"})
+    fp.daily.observed_effective_durations_s["长绳"] = 120.0
+    fp.daily.observed_effective_durations_s["粗纸"] = 120.0
+    fp.dynamic.calibrated = True
+    fp.dynamic.stock = dict(init_stock)
+    fp.dynamic.buildings = {
+        "材料厂": BuildingQueueState(
+            "材料厂",
+            ("长绳",),
+            slot1_remaining_s=90.0,
+            recorded_at_ms=now_ms,
+            next_claim_at_ms=now_ms + 90_000,
+        )
+    }
+
+    runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    rep1 = asyncio.run(
+        runner.run_task_unit(unit, harness.ctx, no_deps=True, inject_stock=init_stock)
+    )
+    assert rep1.ok is True
+    assert rep1.pipeline_report is not None
+    assert rep1.pipeline_report.outcome.status is TaskOutcomeStatus.COMPLETED
+    q_after = [it for it, _ in sim["queues"]["材料厂"]]
+    assert q_after == ["长绳", "粗纸", "粗纸"]
+    b_state = fp.dynamic.buildings["材料厂"]
+    assert b_state.queue_slots == ("长绳", "粗纸", "粗纸")
+    assert b_state.next_claim_at_ms is not None
+    assert (b_state.next_claim_at_ms - now_ms) / 1000.0 >= 320.0
+
+    # 凑够 > 5 分钟后下一轮立刻 0 点击跳过
+    clicks_before = len(harness.bundle.raw_input.clicks)
+    rep2 = asyncio.run(
+        runner.run_task_unit(
+            unit, harness.ctx, no_deps=True, inject_stock=dict(sim["stock"])
+        )
+    )
+    assert rep2.ok is True
+    assert rep2.pipeline_report is not None
+    assert rep2.pipeline_report.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert len(harness.bundle.raw_input.clicks) == clicks_before
+
+
+def test_unified_non_empty_building_with_unknown_slot_does_not_blindly_top_up() -> None:
+    """场景 13：非空厂第 1 槽剩 90s 但第 2 槽已是未知耗时项时，保守止步绝不盲目继续往后塞非秒产。"""
+    ring = [("材料厂", 3)]
+    init_stock = {"碎布": 3000, "海藻": 3000, "木材": 3000, "塑料": 3000, "布匹": 50, "长绳": 10, "粗纸": 10}
+    unit, reg, harness, sim = _build_unified_produce_sim(
+        ring=ring,
+        initial_stock=init_stock,
+        item_real_durations_s={"布匹": 0.0, "长绳": 120.0, "粗纸": 900.0},
+        initial_queues={"材料厂": [("长绳", 90.0), ("粗纸", 990.0)]},
+        keep_stock=50,
+    )
+    fp = resolve_factory_progress_state(harness.ctx)
+    fp.permanent.permanent_instant_items.add("布匹")
+    fp.daily.unlocked_items_by_building = {"材料厂": ("布匹", "长绳", "粗纸")}
+    fp.daily.daily_non_instant_items.add("长绳")
+    fp.daily.observed_effective_durations_s["长绳"] = 120.0
+    # 故意不登记粗纸耗时 -> 第 2 槽为未知耗时项
+
+    runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    rep = asyncio.run(
+        runner.run_task_unit(unit, harness.ctx, no_deps=True, inject_stock=init_stock)
+    )
+    assert rep.ok is True
+    q_after = [it for it, _ in sim["queues"]["材料厂"]]
+    assert q_after == ["长绳", "粗纸"]

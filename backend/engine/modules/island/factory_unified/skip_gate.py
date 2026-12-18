@@ -343,6 +343,7 @@ def evaluate_produce_skip_decision(
             reserve_free_slots=0,
             respect_next_claim_at=True,
             fill_non_empty_instant_slots=True,
+            top_up_short_non_empty=True,
             check_ingredients=True,
             reserved_inventory=reserved_inv,
         )
