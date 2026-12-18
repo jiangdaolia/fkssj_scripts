@@ -5,8 +5,8 @@
    （默认通过 `build_default_module_registry()` 装配全部 13 类已实现玩法模块，其余未实现模块显式推导为 `unimplemented`）。
 2. 将扁平五态 `TaskScheduler`、共享资源需求账本 `SharedResourceLedger`、`CardAssembler` 与 `SafetyRuntime` 完整接入后台值守循环：
    - 进程内单窗口互斥锁 + 路由层 HTTP 409 Conflict 双重互斥；
-   - 排空至队列静止（含主动补采空闲补满兜底复检）后立即停 `SCStream` 释放焦点，进入统一 5~10 分钟随机轮间冷却；
-   - 仅 `P0` `waiting_schedule` 可提前截断休眠（轻量排空 + 跨过 `T_regular` 自动转全量排空 + 再次静止重置 5~10 分钟），
+   - 排空至队列静止（含主动补采空闲补满兜底复检）后立即停 `SCStream` 释放焦点，优先对齐工厂最早到期时间进入轮间冷却（不设上封顶并允许更高优先级定时事件提前唤醒，否则回退统一 5~10 分钟随机轮间冷却）；
+   - `P0` `waiting_schedule` 继续以 `"p0_schedule"` 轻量提前截断休眠（保留常规 `T_regular`，跨过 `T_regular` 自动转全量排空），
      极端 0 `ready` 纯内存静默重算下次唤醒（零拉窗、零截屏、零门禁），冷却与托管休息期零窗口可见性探测杜绝误熔断；
    - 托管时间窗外置 `resting`（禁止含 `P0` 在内的任何唤醒，运行中途跨出托管窗纳入 50ms 切片硬中断），窗首 1~5 分钟随机复工抖动仅对到期 `P0` 豁免；
    - 悬浮状态条 ↔ Web 控制台双向 `pause` / `resume`、人工退让自动恢复重开（重过干净 HUD 门禁后统一清场重算，人工中断额外清贸易船内存返航倒计时），
@@ -52,10 +52,12 @@ from backend.engine.core import (
     resolve_clear_degradation_target,
     resolve_effective_task_registry,
 )
+from backend.engine.core.contracts import PriorityTier, TaskState
 from backend.engine.factory_progress_bridge import (
     build_factory_progress_consumer,
     invalidate_factory_progress_on_human_yield,
     invalidate_factory_progress_on_restart,
+    resolve_earliest_factory_claim_ms,
 )
 from backend.engine.factory_progress_ledger import FactoryProgressStore
 from backend.engine.mock_engine import format_shanghai_day, is_within_hosting_window
@@ -94,16 +96,20 @@ def default_platform_ports_factory() -> PlatformPorts:
     return build_macos_platform_ports()
 
 
+_FACTORY_PRODUCE_TASK_ID = "island.factory:produce"
+
+
 def _default_clock_ms() -> int:
     return int(time.time() * 1000)
 
 
 @dataclass(frozen=True)
 class RealSchedulerConfig:
-    """真实视觉执行引擎扁平调度、统一 5~10 分钟队列静止轮间冷却与托管窗首抖动参数配置（ADR-0012）。"""
+    """真实视觉执行引擎扁平调度、工厂到期驱动/统一 5~10 分钟队列静止轮间冷却与托管窗首抖动参数配置（ADR-0012 / ADR-0020）。"""
 
     quiescent_cooldown_min_s: float = 300.0  # 统一 5 分钟轮间冷却下界
     quiescent_cooldown_max_s: float = 600.0  # 统一 10 分钟轮间冷却上界
+    factory_wakeup_min_cooldown_s: float = 10.0  # 工厂到期驱动唤醒的最小防抖底线（秒）
     window_open_jitter_min_s: float = 60.0  # 1 分钟
     window_open_jitter_max_s: float = 300.0  # 5 分钟
     idle_poll_s: float = 0.25
@@ -659,17 +665,94 @@ class RealExecutionEngine:
                 return open_ms, wake_max, int(p0_due)
         return wake_min, wake_max, wake_at
 
+    def _resolve_factory_earliest_claim_ms(
+        self, session: _RealAccountSession, *, now_ms: int
+    ) -> int | None:
+        """校验工厂启用与任务暂停/降级门禁后，委托 `resolve_earliest_factory_claim_ms` 解析最早未来领取时刻。"""
+        ctx = session.modular_ctx
+        if ctx is None:
+            return None
+
+        desired_cfg = (
+            session.desired_config
+            if isinstance(session.desired_config, Mapping) and session.desired_config
+            else getattr(ctx, "desired_config", None)
+        )
+        if not isinstance(desired_cfg, Mapping):
+            return None
+        island_cfg = desired_cfg.get("island")
+        factory_cfg = island_cfg.get("factory") if isinstance(island_cfg, Mapping) else None
+        if not isinstance(factory_cfg, Mapping) or not bool(factory_cfg.get("enabled", False)):
+            return None
+
+        if session.scheduler is not None:
+            try:
+                produce_view = session.scheduler.get_task_view(
+                    _FACTORY_PRODUCE_TASK_ID, now_ms=now_ms
+                )
+            except KeyError:
+                produce_view = None
+            if produce_view is not None and produce_view.state is TaskState.SUSPENDED:
+                return None
+            if (
+                produce_view is None
+                and _FACTORY_PRODUCE_TASK_ID in session.scheduler.paused_target_ids()
+            ):
+                return None
+
+        degradation = getattr(ctx, "degradation", None)
+        if degradation is not None and degradation.is_task_degraded(_FACTORY_PRODUCE_TASK_ID):
+            return None
+
+        raw_disabled = factory_cfg.get("disabledFactories", ())
+        disabled_factories = (
+            raw_disabled if isinstance(raw_disabled, (list, tuple, set, frozenset)) else ()
+        )
+        degraded_buildings = (
+            tuple(rec.building_name for rec in degradation.list_degraded_buildings())
+            if degradation is not None
+            else ()
+        )
+        return resolve_earliest_factory_claim_ms(
+            ctx,
+            now_ms=now_ms,
+            disabled_factories=disabled_factories,
+            degraded_buildings=degraded_buildings,
+        )
+
     def _compute_quiescent_cooldown_window(
         self, session: _RealAccountSession, *, now_ms: int
     ) -> tuple[str, int, int, int, int, str]:
-        """计算统一 5~10 分钟队列静止轮间冷却窗口（仅允许 P0 waiting_schedule 提前截断）。"""
+        """计算队列静止轮间冷却窗口：优先对齐工厂最早到期时间（不设上封顶，允许更高优先级定时事件提前唤醒），否则回退 5~10 分钟。"""
         cfg = self._scheduler_config
-        min_s = max(1.0, float(cfg.quiescent_cooldown_min_s))
-        max_s = max(min_s, float(cfg.quiescent_cooldown_max_s))
-        chosen_s = self._rng.uniform(min_s, max_s)
-        wake_min = now_ms + int(round(min_s * 1000.0))
-        wake_max = now_ms + int(round(max_s * 1000.0))
-        t_regular = now_ms + int(round(chosen_s * 1000.0))
+        factory_due = self._resolve_factory_earliest_claim_ms(session, now_ms=now_ms)
+        if factory_due is not None:
+            floor_ms = now_ms + int(
+                round(max(1.0, float(cfg.factory_wakeup_min_cooldown_s)) * 1000.0)
+            )
+            target_regular = max(floor_ms, int(factory_due))
+            higher_due = (
+                session.scheduler.earliest_higher_priority_schedule_wake_ms(
+                    reference_task_id=_FACTORY_PRODUCE_TASK_ID,
+                    now_ms=now_ms,
+                    include_p0=False,
+                    fallback_tier=PriorityTier.P2,
+                )
+                if session.scheduler is not None
+                else None
+            )
+            if higher_due is not None and higher_due < target_regular:
+                target_regular = max(floor_ms, int(higher_due))
+            t_regular = target_regular
+            wake_min = t_regular
+            wake_max = t_regular
+        else:
+            min_s = max(1.0, float(cfg.quiescent_cooldown_min_s))
+            max_s = max(min_s, float(cfg.quiescent_cooldown_max_s))
+            chosen_s = self._rng.uniform(min_s, max_s)
+            wake_min = now_ms + int(round(min_s * 1000.0))
+            wake_max = now_ms + int(round(max_s * 1000.0))
+            t_regular = now_ms + int(round(chosen_s * 1000.0))
 
         p0_due = (
             session.scheduler.earliest_p0_schedule_wake_ms(now_ms=now_ms)
