@@ -55,6 +55,7 @@ from backend.vision.ports import OcrLine
 from backend.vision.templates import VisionTemplateStore
 from backend.vision.testing import build_offline_platform_ports
 from tests.helpers.autonomous_stubs import FunctionTaskUnit
+from tests.helpers.trade_port_fixtures import make_trade_port_frame
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
@@ -94,28 +95,12 @@ def _make_clean_hud_with_floater(store: VisionTemplateStore) -> np.ndarray:
     return frame
 
 
-def _paint_green_rect(frame: np.ndarray, x1: int, y1: int, x2: int, y2: int) -> None:
-    frame[y1:y2, x1:x2] = (30, 220, 30)
-
-
 def _make_trade_port_frame(
     store: VisionTemplateStore,
     *,
     berth_crates: dict[int, list[str]],
 ) -> np.ndarray:
-    frame = np.full((REF_WIN_H, REF_WIN_W, 3), (65, 55, 45), dtype=np.uint8)
-    _paste_anchor(frame, store, "trade_close_x")
-    berth_y = {1: (412, 455, 492), 2: (823, 866, 903), 3: (1234, 1277, 1314)}
-    crate_xs = (240, 378, 515, 653)
-    for b_idx, states in berth_crates.items():
-        cy, ny1, ny2 = berth_y[b_idx]
-        for c_idx, st in enumerate(states):
-            cx = crate_xs[c_idx]
-            if st == "loaded":
-                _paint_green_rect(frame, cx - 28, cy - 28, cx + 28, cy + 28)
-            elif st == "ready":
-                _paint_green_rect(frame, cx - 18, ny1 + 8, cx + 18, ny2 - 8)
-    return frame
+    return make_trade_port_frame(store, berth_crates=berth_crates)
 
 
 def _make_panel_frame(store: VisionTemplateStore, color: tuple[int, int, int]) -> np.ndarray:
@@ -231,6 +216,8 @@ async def test_e2e_scenario1_bootstrap_trade_3berth_merge_wakeup_cards_and_zero_
     f_redeem_modal = _make_panel_frame(tpl_store, (68, 54, 72))
     f_trade_crate = np.full((REF_WIN_H, REF_WIN_W, 3), (70, 62, 54), dtype=np.uint8)
     _paste_anchor(f_trade_crate, tpl_store, "trade_close_x")
+    f_trade_shortage = np.full((REF_WIN_H, REF_WIN_W, 3), (70, 62, 54), dtype=np.uint8)
+    _paste_anchor(f_trade_shortage, tpl_store, "shortage_modal_close_x")
     f_modal = np.full((REF_WIN_H, REF_WIN_W, 3), (48, 52, 60), dtype=np.uint8)
     f_salvage_a = _make_gear_panel(tpl_store, 50)
     f_salvage_b = _make_gear_panel(tpl_store, 210)
@@ -251,6 +238,7 @@ async def test_e2e_scenario1_bootstrap_trade_3berth_merge_wakeup_cards_and_zero_
         "in_basic_panel": False,
         "in_trade": False,
         "in_trade_crate": False,
+        "in_trade_shortage": False,
         "trade_visits": 0,
         "trade_b2_claimed": False,
         "trade_loaded_w2": False,
@@ -303,6 +291,14 @@ async def test_e2e_scenario1_bootstrap_trade_3berth_merge_wakeup_cards_and_zero_
                 frame_bgr=f_factory,
                 timestamp_s=base.timestamp_s,
                 frame_id="basic_panel",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+        if state["in_trade_shortage"]:
+            return type(base)(
+                frame_bgr=f_trade_shortage,
+                timestamp_s=base.timestamp_s,
+                frame_id="trade_shortage_modal",
                 geometry=base.geometry,
                 sidebar_expanded=False,
             )
@@ -436,7 +432,16 @@ async def test_e2e_scenario1_bootstrap_trade_3berth_merge_wakeup_cards_and_zero_
         elif "trade:open_port" in label:
             state["in_trade"] = True
             state["in_trade_crate"] = False
+            state["in_trade_shortage"] = False
             state["trade_visits"] += 1
+        elif "trade:load_all_b1" in label or "trade:probe_shortage_b1" in label:
+            if state["factory_produced"]:
+                state["trade_loaded_w2"] = True
+                state["in_trade_shortage"] = False
+            else:
+                state["in_trade_shortage"] = True
+        elif "trade:shortage_close" in label or "trade:withdraw_shortage" in label:
+            state["in_trade_shortage"] = False
         elif "trade:open_crate" in label:
             state["in_trade_crate"] = True
         elif "trade:dismiss_crate" in label or "trade:withdraw_dismiss" in label:
@@ -446,6 +451,7 @@ async def test_e2e_scenario1_bootstrap_trade_3berth_merge_wakeup_cards_and_zero_
         elif "trade:close_port" in label:
             state["in_trade"] = False
             state["in_trade_crate"] = False
+            state["in_trade_shortage"] = False
         elif "trade:load_crate" in label:
             state["trade_loaded_w2"] = True
             state["in_trade_crate"] = False
@@ -533,13 +539,21 @@ async def test_e2e_scenario1_bootstrap_trade_3berth_merge_wakeup_cards_and_zero_
             return [OcrLine("00:00:02", 0.99)]
         if roi_name == "resource_collector_bubble":
             return [] if state["collector_claimed"] else [OcrLine("可领取", 0.99)]
-        if roi_name == "trade_berth_1_btn":
+        if state["in_trade_shortage"]:
+            if roi_name == "shortage_modal_title":
+                return [OcrLine("所需产品不足", 0.99)]
+            if roi_name and roi_name.startswith("trade_shortage_list"):
+                return [OcrLine("布匹还需:", 0.99), OcrLine("2", 0.99)]
+            return []
+        if roi_name in ("trade_berth_1_btn", "trade_berth_1_band"):
+            if state["trade_loaded_w2"]:
+                return [OcrLine("返回时间: 01:00:00", 0.99)]
             return [OcrLine("全部交货", 0.99)]
-        if roi_name == "trade_berth_2_btn":
+        if roi_name in ("trade_berth_2_btn", "trade_berth_2_band"):
             if state["trade_visits"] <= 1 and not state["trade_b2_claimed"]:
                 return [OcrLine("收货", 0.99)]
             return [OcrLine("返回时间: 01:00:00", 0.99)]
-        if roi_name == "trade_berth_3_btn":
+        if roi_name in ("trade_berth_3_btn", "trade_berth_3_band"):
             return [OcrLine("返回时间: 01:00:00", 0.99)]
         if roi_name == "trade_crate_detail":
             if state["factory_produced"]:

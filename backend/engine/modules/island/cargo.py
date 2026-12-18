@@ -1,19 +1,20 @@
-"""贸易订单玩法模块 `island.cargo`（ADR-0002 / ADR-0006 / ADR-0007 / ADR-0009 / ADR-0014）。
+"""贸易订单玩法模块 `island.cargo`（ADR-0002 / ADR-0006 / ADR-0007 / ADR-0009 / ADR-0012 / ADR-0014 / ADR-0022）。
 
 职责：
 - 声明 3 个独立一等自治任务单元 `island.cargo:berth_1..3`（`demand_source="trade"`, `establishes_reservation=True`,
-  `panel_group="island.cargo"`, `preemptible=True`, `requires_facts=("island.factory:snapshot",)`）；
-- 完整调度波次中经 `TaskPipelineExecutor` 传入的 `PanelBatchSession` 合并进港并逐泊位独立走完三档正交证据裁决；
-  单任务独立运行模式下严格仅操作目标单泊位，绝不越权触碰兄弟泊位；
-- 港口面板标题/锚点正交进场验真、装货/收货前后状态跃迁证据、自内向外幂等规范撤退（缺货弹窗→货箱子卡→港口面板）；
-- 自报「贸易港口」原生 `CardContribution`（严禁伪造船期 `arrivalAt`）。
+  `panel_group="island.cargo"`, `preemptible=True`；全部前置事实均为软依赖，支持未开工厂独立单跑）；
+- 稳态下借助干净 HUD 左侧 `GO!` 快捷图标亮绿勾 `✔` 零点击短路（冷启动首轮与人工退让恢复后必进港全量建账）；
+- 泊位四态整行 OCR 识别（返航居中倒计时 / 待收货 / 在港待装 / 未解锁静默跳过），收货经安全空白点关闭「恭喜获得」并原地接管新船；
+- 默认主路径走「两段式全部交货」（1 键批量装船 + 剩余缺货箱触发「所需产品不足」一屏读取 179 项官方词典净缺口并验签安全关闭，
+  发船后原地重读返航倒计时挂入 `waiting_schedule`；每日上限按每次实际装货的批量请求计 1 次）；
+- 仅当共享账本存在生效的更高优任务库存预留时，自动回退为标准化大绿勾双判 + 单箱详情卡核验安全装货，零破坏跨优先级预留契约；
+- 未知秒装货箱不标脏清空工厂进度账本动态层（协同 ADR-0016 / ADR-0020）；已知缺口品凑齐装船时精准扣减账本与工厂进度账本。
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from typing import Any
-
 
 from backend.engine.core.card_assembler import FATAL_PASSTHROUGH_EXCEPTIONS
 from backend.engine.core.context import CycleContext, TaskExecutionContext
@@ -36,18 +37,45 @@ from backend.engine.core.contracts import (
     TaskRole,
     WithdrawReason,
 )
-from backend.engine.modules.island._fulfillment_helpers import (
-    available_stock_for_task,
-    consume_task_stock,
+from backend.engine.modules.island._cargo_fallback import execute_single_crate_fallback
+from backend.engine.modules.island._cargo_vision import (
+    TRADE_BERTH_BAND_ROIS,
+    TRADE_BERTH_SPECS,
+    TRADE_CLOSE_X_PT,
+    TRADE_CONGRATS_DISMISS_PT,
+    TRADE_CONGRATS_HINT_ROI,
+    TRADE_CONGRATS_TITLE_ROI,
+    TRADE_CRATE_CARD_DISMISS_PT,
+    TRADE_CRATE_DETAIL_ROI,
+    TRADE_CRATE_LOAD_BTN_PT,
+    TRADE_CRATE_XS,
+    TRADE_PORT_GO_BADGE_GREEN_THRESHOLD,
+    TRADE_PORT_GO_BADGE_ROI,
+    TRADE_PORT_SHORTCUT_PT,
+    TRADE_PORT_TITLE_ROI,
+    TRADE_SHORTAGE_LIST_ROI,
+    _classify_berth_state,
+    _close_shortage_modal_verified,
+    _dismiss_congrats_modal_if_present,
+    _dismiss_shortage_modal,
+    _is_congrats_modal,
+    _is_shortage_modal_open,
+    _is_trade_enabled,
+    _load_all_settle_s,
+    _parse_berth_idx,
+    _resolve_daily_load_limit,
+    _save_unknown_item_crop_best_effort,
+    _ship_depart_settle_s,
+    count_checked_crates,
+    has_trade_port_go_badge,
+    is_trade_crate_checked,
+    parse_shortage_modal_deficits,
 )
-from backend.engine.modules.island._supply_helpers import (
-    live_now_ms,
-    parse_duration_seconds,
-)
+from backend.engine.modules.island._fulfillment_helpers import consume_task_stock
+from backend.engine.modules.island._supply_helpers import live_now_ms
 from backend.engine.modules.island._vision_helpers import (
     capture_frame,
     click_verified_modal_control,
-    dismiss_shortage_modal_if_present,
     frame_mad as _frame_mad,
     is_clean_hud_frame as _is_clean_hud,
     match_ui_anchor as _match_anchor,
@@ -60,110 +88,13 @@ from backend.engine.modules.island._vision_helpers import (
 )
 from backend.engine.pipeline_types import (
     TradeBerthSnapshot,
-    TradeCrateSnapshot,
     TradeFulfillmentResult,
 )
 from backend.vision.calibration import crop_ref
-from backend.vision.pipeline import green_pixel_ratio, parse_fraction
 from backend.vision.ports import CapturedFrame
 
-# ---------------------------------------------------------------------------
-# 贸易港口专属 ROI 与点击坐标（基准 894×1674，100% 规避 10 类付费硬黑名单）
-# ---------------------------------------------------------------------------
-
-TRADE_PORT_SHORTCUT_PT: tuple[float, float] = (65.0, 1010.0)
-TRADE_CLOSE_X_PT: tuple[float, float] = (830.0, 255.0)
-TRADE_PORT_TITLE_ROI: tuple[int, int, int, int] = (220, 195, 680, 290)
-# 装货按钮取上半区 y=1185，与 shortage_modal_buy_diamond (y1=1215) 保持 30px 净空
-TRADE_CRATE_LOAD_BTN_PT: tuple[float, float] = (454.0, 1185.0)
-TRADE_CRATE_CARD_DISMISS_PT: tuple[float, float] = (447.0, 350.0)
-TRADE_CRATE_DETAIL_ROI: tuple[int, int, int, int] = (290, 510, 740, 690)
-TRADE_CRATE_XS: tuple[int, int, int, int] = (240, 378, 515, 653)
-# (berth_idx, icon_cy, click_y, num_y1, num_y2, claim_pt, btn_roi)
-# 泊位 3 货箱点击 y=1200（箱体上半部），严格避开 shortage_modal_buy_diamond (y1=1215)；
-# 泊位 3 收货按钮点击 x=640（按钮左半安全区），严格避开扩容后的 resource_storage_fill_all (x1=655)
-TRADE_BERTH_SPECS: tuple[
-    tuple[int, int, float, int, int, tuple[float, float], tuple[int, int, int, int]], ...
-] = (
-    (1, 412, 412.0, 455, 492, (645.0, 634.0), (590, 598, 810, 670)),
-    (2, 823, 823.0, 866, 903, (700.0, 1045.0), (590, 1009, 810, 1081)),
-    (3, 1234, 1200.0, 1277, 1314, (640.0, 1456.0), (590, 1420, 810, 1492)),
-)
-
 FACT_FACTORY_SNAPSHOT: str = "island.factory:snapshot"
-
-
-def _ship_depart_settle_s(ctx: TaskExecutionContext | CycleContext) -> float:
-    tuning = getattr(ctx, "tuning", None)
-    if tuning is not None:
-        return max(0.0, float(tuning.ship_depart_settle_s))
-    return max(0.0, float(getattr(ctx, "ship_depart_settle_s", 0.0)))
-
-
-def _dismiss_shortage_modal(
-    ctx: TaskExecutionContext | CycleContext,
-    frame: CapturedFrame,
-    *,
-    label: str = "task:trade:shortage_modal_close",
-) -> bool:
-    return dismiss_shortage_modal_if_present(ctx, frame, label=label)
-
-
-def _is_trade_enabled(view_or_ctx: Any) -> bool:
-    proj = getattr(view_or_ctx, "projection", None)
-    if proj is not None and getattr(proj, "trade", None) is not None:
-        return bool(proj.trade.enabled)
-    raw_island = view_or_ctx.get_config_slice("island")
-    if isinstance(raw_island, Mapping):
-        if "cargo" in raw_island:
-            return bool(raw_island.get("cargo"))
-        trade_sub = raw_island.get("trade")
-        if isinstance(trade_sub, Mapping) and "enabled" in trade_sub:
-            return bool(trade_sub.get("enabled"))
-    return False
-
-
-def _resolve_daily_load_limit(ctx: TaskExecutionContext | CycleContext) -> int:
-    proj = getattr(ctx, "projection", None)
-    if proj is not None and getattr(proj, "trade", None) is not None:
-        return max(0, int(proj.trade.daily_load_limit))
-    raw_island = ctx.get_config_slice("island")
-    if isinstance(raw_island, Mapping):
-        val = raw_island.get("cargoDailyLoadLimit", 0)
-        try:
-            return max(0, int(val or 0))
-        except (TypeError, ValueError):
-            return 0
-    return 0
-
-
-def _parse_trade_crate_card(
-    ctx: TaskExecutionContext | CycleContext, frame: CapturedFrame
-) -> tuple[str, int | None, int | None]:
-    lines = ocr_roi(ctx, frame, TRADE_CRATE_DETAIL_ROI, roi_name="trade_crate_detail")
-    item_name = ""
-    owned: int | None = None
-    need: int | None = None
-    for line in lines:
-        txt = line.text.strip()
-        if not txt:
-            continue
-        frac = parse_fraction(txt)
-        if frac is not None:
-            owned, need = frac
-        elif not item_name and "需要" not in txt:
-            item_name = txt
-    return item_name, owned, need
-
-
-def _parse_berth_idx(task_id: str) -> int:
-    try:
-        idx = int(str(task_id).rsplit("_", 1)[-1])
-    except ValueError as exc:
-        raise ValueError(f"非法贸易泊位 task_id: {task_id!r}") from exc
-    if idx not in (1, 2, 3):
-        raise ValueError(f"非法贸易泊位编号: {idx!r}")
-    return idx
+_PORT_CALIBRATED_OUTPUT_KEY: str = "_trade_port_baseline_calibrated"
 
 
 def _make_cargo_berth_descriptor(berth_idx: int) -> TaskDescriptor:
@@ -189,8 +120,8 @@ def _make_cargo_berth_descriptor(berth_idx: int) -> TaskDescriptor:
         requires_facts=(
             FactRequirement(
                 fact_key=FACT_FACTORY_SNAPSHOT,
-                hard=True,
-                description="需要工厂收货与库存快照建立履约账本",
+                hard=False,
+                description="软依赖工厂收货与库存快照（未开工厂或单跑不阻塞，由实机面板实时裁决）",
             ),
             FactRequirement(
                 fact_key="island.farm:plots",
@@ -226,71 +157,6 @@ class IslandCargoBerthTask(BaseAutonomousTask):
             return TaskEligibility.disabled("网页配置开关未开启")
         return TaskEligibility.runnable()
 
-    async def enter(
-        self,
-        ctx: TaskExecutionContext,
-        *,
-        session: Any = None,
-    ) -> EntryVerificationResult:
-        raise_if_interrupted(ctx)
-        wait_s = _settle_s(ctx)
-        safe_click(
-            ctx,
-            TRADE_PORT_SHORTCUT_PT[0],
-            TRADE_PORT_SHORTCUT_PT[1],
-            label="task:trade:open_port",
-            settle_s=wait_s,
-        )
-        port_frame = capture_frame(ctx)
-
-        if _is_clean_hud(ctx, port_frame):
-            return EntryVerificationResult.failed(
-                "贸易港口面板未打开（点击入口后仍停留在主界面）",
-                target_name="贸易港口",
-                frame_id=port_frame.frame_id,
-            )
-
-        matched_anchors: list[str] = []
-        if _match_anchor(ctx, port_frame, "trade_close_x"):
-            matched_anchors.append("trade_close_x")
-
-        title_lines = ocr_roi(ctx, port_frame, TRADE_PORT_TITLE_ROI, roi_name="trade_port_title")
-        title_text = " ".join(line.text.strip() for line in title_lines if line.text.strip())
-        title_matched = any(kw in title_text for kw in ("贸易", "港口", "订单", "货轮", "船"))
-
-        # 正交复核目标泊位按钮 OCR
-        target_spec = next(s for s in TRADE_BERTH_SPECS if s[0] == self.berth_index)
-        probe_lines = ocr_roi(
-            ctx, port_frame, target_spec[6], roi_name=f"trade_berth_{self.berth_index}_btn"
-        )
-        probe_text = " ".join(line.text.strip() for line in probe_lines if line.text.strip())
-        btn_matched = any(kw in probe_text for kw in ("交货", "收货", "返回", ":"))
-
-        if not matched_anchors and not title_matched and not btn_matched:
-            return EntryVerificationResult.failed(
-                "未命中贸易港口关闭锚点、标题或有效泊位按钮，目标界面正交验真失败",
-                target_name="贸易港口",
-                ocr_summary=title_text or probe_text,
-                frame_id=port_frame.frame_id,
-            )
-
-        panel_state: dict[str, Any] = {
-            "port_frame": port_frame,
-            "latest_port_frame": port_frame,
-            "card_open": False,
-            "probed_btn_text": {self.berth_index: probe_text} if probe_text else {},
-        }
-        if session is not None and hasattr(session, "shared_state"):
-            session.shared_state.update(panel_state)
-
-        return EntryVerificationResult.ok(
-            target_name="贸易港口",
-            matched_anchors=tuple(matched_anchors),
-            ocr_summary=title_text or probe_text,
-            frame_id=port_frame.frame_id,
-            panel_session=panel_state,
-        )
-
     def _resolve_target_berth_indices(self, session: Any) -> set[int]:
         """严格遵循 PanelBatchSession：单跑模式只操作自身单泊位，绝不触碰兄弟泊位。"""
         if (
@@ -308,6 +174,616 @@ class IslandCargoBerthTask(BaseAutonomousTask):
                 return allowed
         return {self.berth_index}
 
+    def _can_zero_click_short_circuit(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        target_berths: set[int],
+        hud_frame: CapturedFrame | None,
+    ) -> tuple[bool, str]:
+        """稳态下根据主界面 `GO!` 绿勾判断是否可直接 0 点击短路跳过进港（ADR-0022）。"""
+        if hud_frame is None or not bool(ctx.get_output(_PORT_CALIBRATED_OUTPUT_KEY)):
+            return False, ""
+        prev_trade: TradeFulfillmentResult | None = ctx.get_module_output(self._module_id)
+        if prev_trade is None or not prev_trade.berths:
+            return False, ""
+        prev_by_idx = {b.berth_index: b for b in prev_trade.berths}
+        now_ms = live_now_ms(ctx)
+
+        for idx in target_berths:
+            berth = prev_by_idx.get(idx)
+            if berth is None:
+                return False, ""
+            if berth.state == "claim":
+                return False, ""
+            if berth.state == "returning":
+                if berth.arrival_at_ms is None or now_ms >= berth.arrival_at_ms:
+                    return False, ""
+            elif berth.state == "docked":
+                btid = f"island.cargo:berth_{idx}"
+                if ctx.ledger is not None and ctx.ledger.should_wake_requester(btid):
+                    return False, ""
+
+        if has_trade_port_go_badge(hud_frame.frame_bgr):
+            return False, ""
+
+        return True, "主界面 GO! 快捷图标无亮绿勾且已知泊位无到期返航或补齐唤醒，0 点击短路"
+
+    async def enter(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        session: Any = None,
+    ) -> EntryVerificationResult:
+        raise_if_interrupted(ctx)
+        target_berths = self._resolve_target_berth_indices(session)
+        hud_frame: CapturedFrame | None = None
+        if session is not None and isinstance(getattr(session, "shared_state", None), dict):
+            cand = session.shared_state.get("entry_clean_frame")
+            if isinstance(cand, CapturedFrame):
+                hud_frame = cand
+
+        should_skip, skip_reason = self._can_zero_click_short_circuit(
+            ctx, target_berths=target_berths, hud_frame=hud_frame
+        )
+        if should_skip:
+            panel_state: dict[str, Any] = {
+                "short_circuited": True,
+                "short_circuit_reason": skip_reason,
+                "card_open": False,
+            }
+            if session is not None and hasattr(session, "shared_state"):
+                session.shared_state.update(panel_state)
+            return EntryVerificationResult.ok(
+                target_name="贸易港口",
+                matched_anchors=("go_badge_absent_noop",),
+                ocr_summary=skip_reason,
+                frame_id=hud_frame.frame_id if hud_frame is not None else "",
+                panel_session=panel_state,
+            )
+
+        wait_s = _settle_s(ctx)
+        open_settle_s = max(wait_s, 0.45) if wait_s > 0.0 else 0.0
+        port_frame: CapturedFrame | None = None
+        # 实机上若窗口刚失焦或镜头不在码头，首次点击 GO! 可能仅激活窗口或平移镜头；
+        # 仍停留在干净主界面时当步安全重试 1 次（总计最多 2 次）。
+        for attempt in range(2):
+            raise_if_interrupted(ctx)
+            safe_click(
+                ctx,
+                TRADE_PORT_SHORTCUT_PT[0],
+                TRADE_PORT_SHORTCUT_PT[1],
+                label="task:trade:open_port" if attempt == 0 else "task:trade:open_port_retry",
+                safe_radius_px=4.0,
+                settle_s=open_settle_s,
+            )
+            port_frame = capture_frame(ctx)
+            if not _is_clean_hud(ctx, port_frame):
+                break
+
+        assert port_frame is not None
+        if _is_clean_hud(ctx, port_frame):
+            return EntryVerificationResult.failed(
+                "贸易港口面板未打开（点击入口后仍停留在主界面）",
+                target_name="贸易港口",
+                frame_id=port_frame.frame_id,
+            )
+
+        matched_anchors: list[str] = []
+        if _match_anchor(ctx, port_frame, "trade_close_x"):
+            matched_anchors.append("trade_close_x")
+
+        title_lines = ocr_roi(ctx, port_frame, TRADE_PORT_TITLE_ROI, roi_name="trade_port_title")
+        title_text = " ".join(line.text.strip() for line in title_lines if line.text.strip())
+        title_matched = any(kw in title_text for kw in ("贸易", "港口", "订单", "货轮", "船"))
+
+        # 正交复核目标泊位整行与按钮 OCR（覆盖居中返航倒计时与右下操作按钮）
+        target_spec = next(s for s in TRADE_BERTH_SPECS if s[0] == self.berth_index)
+        probe_btn_lines = ocr_roi(
+            ctx, port_frame, target_spec[6], roi_name=f"trade_berth_{self.berth_index}_btn"
+        )
+        probe_btn_text = " ".join(line.text.strip() for line in probe_btn_lines if line.text.strip())
+        probe_band_lines = ocr_roi(
+            ctx,
+            port_frame,
+            TRADE_BERTH_BAND_ROIS[self.berth_index],
+            roi_name=f"trade_berth_{self.berth_index}_band",
+        )
+        probe_band_text = " ".join(
+            line.text.strip() for line in probe_band_lines if line.text.strip()
+        )
+        probe_combined = f"{probe_btn_text} {probe_band_text}".strip()
+        btn_matched = any(kw in probe_combined for kw in ("交货", "收货", "返回", ":", "解锁"))
+
+        if not matched_anchors and not title_matched and not btn_matched:
+            return EntryVerificationResult.failed(
+                "未命中贸易港口关闭锚点、标题或有效泊位特征，目标界面正交验真失败",
+                target_name="贸易港口",
+                ocr_summary=title_text or probe_combined,
+                frame_id=port_frame.frame_id,
+            )
+
+        panel_state = {
+            "short_circuited": False,
+            "port_frame": port_frame,
+            "latest_port_frame": port_frame,
+            "card_open": False,
+            "probed_btn_text": {self.berth_index: probe_btn_text} if probe_btn_text else {},
+        }
+        if session is not None and hasattr(session, "shared_state"):
+            session.shared_state.update(panel_state)
+
+        return EntryVerificationResult.ok(
+            target_name="贸易港口",
+            matched_anchors=tuple(matched_anchors),
+            ocr_summary=title_text or probe_combined,
+            frame_id=port_frame.frame_id,
+            panel_session=panel_state,
+        )
+
+    async def _increment_daily_batch_load(
+        self,
+        ctx: TaskExecutionContext,
+        daily_loads_used: int,
+    ) -> int:
+        next_used = daily_loads_used + 1
+        if ctx.sink is not None:
+            updated_ledger = await ctx.sink.update_daily_ledger(
+                ctx.account_id,
+                cargo_loads_delta=1,
+                now_ms=live_now_ms(ctx),
+            )
+            _sync_daily_ledger(ctx, updated_ledger)
+            return max(next_used, int(ctx.daily_ledger.get("cargoLoadsCompleted", 0) or 0))
+        updated_mem = dict(ctx.daily_ledger)
+        updated_mem["cargoLoadsCompleted"] = next_used
+        _sync_daily_ledger(ctx, updated_mem)
+        return next_used
+
+    def _consume_known_demands_on_depart(
+        self,
+        ctx: TaskExecutionContext,
+        berth_tid: str,
+        prev_known_demands: Mapping[str, int],
+    ) -> None:
+        """若本泊位上轮已登记已知缺口（补齐凑满回来发船），精准扣减账本与工厂进度账本；未知秒装不标脏。"""
+        if ctx.ledger is None or not prev_known_demands:
+            return
+        for item_name, qty in prev_known_demands.items():
+            if item_name and int(qty) > 0:
+                consume_task_stock(ctx, berth_tid, "trade", item_name, int(qty))
+
+    def _read_departed_return_countdown(
+        self,
+        ctx: TaskExecutionContext,
+        current_frame: CapturedFrame,
+        spec: tuple[int, int, float, int, int, tuple[float, float], tuple[int, int, int, int]],
+        panel_state: dict[str, Any],
+    ) -> tuple[int, CapturedFrame]:
+        """4 箱满载发船后，等起航动画落稳（>=2.0s）并原地重扫该泊位正中 `返回时间：HH:MM:SS`。"""
+        state_now, _txt, rem_secs = _classify_berth_state(ctx, current_frame, spec)
+        if state_now == "returning" and rem_secs > 0:
+            return rem_secs, current_frame
+        depart_s = _ship_depart_settle_s(ctx)
+        if depart_s > 0.0:
+            sleep_interruptible(ctx, depart_s)
+        after_depart = capture_frame(ctx)
+        panel_state["latest_port_frame"] = after_depart
+        state_after, _txt2, rem_secs2 = _classify_berth_state(ctx, after_depart, spec)
+        if state_after == "returning" and rem_secs2 > 0:
+            return rem_secs2, after_depart
+        return 0, after_depart
+
+    async def _execute_two_phase_load_all(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        berth_idx: int,
+        berth_tid: str,
+        spec: tuple[int, int, float, int, int, tuple[float, float], tuple[int, int, int, int]],
+        port_frame: CapturedFrame,
+        panel_state: dict[str, Any],
+        before_checked: set[int],
+        urgency_secs: int,
+        daily_limit: int,
+        daily_loads_used: int,
+        prev_known_demands: Mapping[str, int],
+        prior_evidences: list[ActionEvidence],
+        claimed_reward_now: bool,
+    ) -> tuple[TradeBerthSnapshot, TaskExecutionDraft, int, int, int, int, CapturedFrame]:
+        """主路径：两段式「全部交货」（1 键装船 + 「所需产品不足」一屏净缺口读报，ADR-0022）。
+
+        返回 `(berth_snap, draft, crates_loaded, batch_loads_delta, daily_loads_used, shortage_dismissed, latest_frame)`。
+        """
+        icon_cy = spec[1]
+        action_pt = spec[5]
+        load_wait_s = _load_all_settle_s(ctx)
+        shortage_dismissed = 0
+        evidences = list(prior_evidences)
+        latest_frame = port_frame
+
+        # 每日装货上限门控：达上限后不再装货并撤销预留缺口（已执行的免费收货证据仍保留）
+        if daily_limit > 0 and daily_loads_used >= daily_limit:
+            if ctx.ledger is not None:
+                ctx.ledger.revoke_task_demands(berth_tid)
+            snap = TradeBerthSnapshot(
+                berth_index=berth_idx,
+                state="docked",
+                missing_crates=max(0, 4 - len(before_checked)),
+                claimed_reward=claimed_reward_now,
+            )
+            draft = TaskExecutionDraft.completed(
+                finish_scope=FinishScope.CYCLE,
+                claimed_made_progress=claimed_reward_now,
+                action_evidences=tuple(evidences),
+                verified_noop=not claimed_reward_now,
+                verified_noop_reason=(
+                    f"{berth_idx}号泊位今日贸易装货已达上限({daily_loads_used}/{daily_limit})"
+                    if not claimed_reward_now
+                    else ""
+                ),
+            )
+            return snap, draft, 0, 0, daily_loads_used, 0, latest_frame
+
+        def _parse_and_close_shortage(modal_frame: CapturedFrame, phase_tag: str) -> tuple[dict[str, int], list[str], CapturedFrame]:
+            nonlocal shortage_dismissed
+            list_lines = ocr_roi(
+                ctx,
+                modal_frame,
+                TRADE_SHORTAGE_LIST_ROI,
+                roi_name=f"trade_shortage_list_b{berth_idx}_{phase_tag}",
+            )
+            deficits, invalid_rows = parse_shortage_modal_deficits(list_lines)
+            if invalid_rows:
+                _save_unknown_item_crop_best_effort(
+                    modal_frame.frame_bgr,
+                    TRADE_SHORTAGE_LIST_ROI,
+                    tag=f"trade_shortage_b{berth_idx}",
+                )
+            closed = _close_shortage_modal_verified(
+                ctx,
+                modal_frame,
+                label=f"task:trade:shortage_close_b{berth_idx}_{phase_tag}",
+            )
+            if closed:
+                shortage_dismissed += 1
+            after_close = capture_frame(ctx)
+            panel_state["latest_port_frame"] = after_close
+            return deficits, invalid_rows, after_close
+
+        # 第 1 次点击「全部交货」
+        safe_click(
+            ctx,
+            action_pt[0],
+            action_pt[1],
+            label=f"task:trade:load_all_b{berth_idx}",
+            safe_radius_px=6.0,
+            settle_s=load_wait_s,
+        )
+        post_frame = capture_frame(ctx)
+        panel_state["latest_port_frame"] = post_frame
+        latest_frame = post_frame
+
+        # 分支 A：直接弹出「所需产品不足」→ 原本 0 箱可装，一屏读取全部净缺口
+        if _is_shortage_modal_open(ctx, post_frame):
+            deficits, invalid_rows, latest_frame = _parse_and_close_shortage(post_frame, "p1")
+            remaining_missing = max(0, 4 - len(before_checked))
+            if deficits:
+                if ctx.ledger is not None:
+                    ctx.ledger.set_task_net_deficits(
+                        berth_tid,
+                        deficits,
+                        establishes_reservation=True,
+                        require_full_completion=True,
+                        reservation_rank_key=(remaining_missing, urgency_secs, berth_idx),
+                    )
+                snap = TradeBerthSnapshot(
+                    berth_index=berth_idx,
+                    state="docked",
+                    missing_crates=remaining_missing,
+                    claimed_reward=claimed_reward_now,
+                    net_deficits=dict(deficits),
+                )
+                draft = TaskExecutionDraft.waiting_resource(
+                    claimed_made_progress=claimed_reward_now,
+                    action_evidences=tuple(evidences),
+                )
+                return snap, draft, 0, 0, daily_loads_used, shortage_dismissed, latest_frame
+
+            if ctx.ledger is not None:
+                ctx.ledger.revoke_task_demands(berth_tid)
+            snap = TradeBerthSnapshot(
+                berth_index=berth_idx,
+                state="docked",
+                missing_crates=remaining_missing,
+                claimed_reward=claimed_reward_now,
+            )
+            err_msg = (
+                f"{berth_idx}号泊位「所需产品不足」弹窗未解析出有效官方物品名"
+                + (f"（异常行：{', '.join(invalid_rows[:3])}）" if invalid_rows else "")
+            )
+            return snap, TaskExecutionDraft.degraded(err_msg), 0, 0, daily_loads_used, shortage_dismissed, latest_frame
+
+        # 检测点击后泊位是否已跃迁发船
+        post_state, _post_text, _post_rem = _classify_berth_state(ctx, post_frame, spec)
+        if post_state == "returning" or post_state != "docked":
+            # 分支 B：4 箱全齐发船！等待动画落稳并原地重扫返航倒计时
+            loaded_crates = max(1, 4 - len(before_checked))
+            daily_loads_used = await self._increment_daily_batch_load(ctx, daily_loads_used)
+            self._consume_known_demands_on_depart(ctx, berth_tid, prev_known_demands)
+            if ctx.ledger is not None:
+                ctx.ledger.revoke_task_demands(berth_tid)
+            rem_secs, latest_frame = self._read_departed_return_countdown(
+                ctx, post_frame, spec, panel_state
+            )
+            cur_ts = live_now_ms(ctx)
+            arr_ms = (cur_ts + rem_secs * 1000) if rem_secs > 0 else None
+            evidences.append(
+                ActionEvidence(
+                    kind="trade_batch_departed",
+                    summary=f"{berth_idx}号泊位全部交货装满发船（{loaded_crates}箱）",
+                    before={"checked": len(before_checked), "state": "docked"},
+                    after={"state": "returning" if arr_ms else "departed", "rem_secs": rem_secs},
+                    delta=loaded_crates,
+                    verified=True,
+                    frame_id=latest_frame.frame_id,
+                )
+            )
+            event = TaskEventContribution(
+                module="贸易港口",
+                title="贸易订单港口巡检与装船",
+                desc=(
+                    f"{berth_idx}号泊位批量装船 {loaded_crates} 箱并满载发船"
+                    + (f"（返航约 {max(1, (rem_secs + 59) // 60)} 分钟）" if rem_secs > 0 else "")
+                ),
+                status="success",
+                meta={
+                    "berthIndex": berth_idx,
+                    "tradeCratesLoaded": loaded_crates,
+                    "tradeBatchLoads": 1,
+                    "tradeBerthsDeparted": [berth_idx],
+                },
+            )
+            snap = TradeBerthSnapshot(
+                berth_index=berth_idx,
+                state="returning" if arr_ms is not None else "docked",
+                missing_crates=0,
+                loaded_count=loaded_crates,
+                claimed_reward=claimed_reward_now,
+                ship_departed=True,
+                arrival_at_ms=arr_ms,
+            )
+            if arr_ms is not None:
+                draft = TaskExecutionDraft.waiting_schedule(
+                    arr_ms,
+                    persistent=False,
+                    wait_summary=f"货船发船返航途中（剩余约 {max(1, (rem_secs + 59) // 60)} 分钟）",
+                    claimed_made_progress=True,
+                    action_evidences=tuple(evidences),
+                    event=event,
+                )
+            else:
+                draft = TaskExecutionDraft.completed(
+                    finish_scope=FinishScope.CYCLE,
+                    claimed_made_progress=True,
+                    action_evidences=tuple(evidences),
+                    event=event,
+                )
+            return snap, draft, loaded_crates, 1, daily_loads_used, shortage_dismissed, latest_frame
+
+        # 分支 C：仍停留在 `docked`（全部交货）→ 严格用大绿勾数量新增作为装货正交证据
+        after_checked = count_checked_crates(post_frame.frame_bgr, icon_cy)
+        newly_loaded = len(after_checked - before_checked)
+        if newly_loaded <= 0:
+            # 点击「全部交货」既未弹缺货窗、也未发船、也无新增绿勾：严禁记装货/虚报进展！
+            if ctx.ledger is not None:
+                ctx.ledger.revoke_task_demands(berth_tid)
+            snap = TradeBerthSnapshot(
+                berth_index=berth_idx,
+                state="docked",
+                missing_crates=max(0, 4 - len(after_checked)),
+                claimed_reward=claimed_reward_now,
+            )
+            draft = TaskExecutionDraft.completed(
+                finish_scope=FinishScope.CYCLE,
+                claimed_made_progress=claimed_reward_now,
+                action_evidences=tuple(evidences),
+                unmet_goal_without_progress=not claimed_reward_now,
+                no_change_attempts=1,
+            )
+            return snap, draft, 0, 0, daily_loads_used, shortage_dismissed, latest_frame
+
+        # 确认局部批量装船成功！
+        daily_loads_used = await self._increment_daily_batch_load(ctx, daily_loads_used)
+        remaining_missing = max(0, 4 - len(after_checked))
+        evidences.append(
+            ActionEvidence(
+                kind="trade_batch_loaded",
+                summary=f"{berth_idx}号泊位全部交货局部装船 {newly_loaded} 箱",
+                before={"checked": sorted(before_checked)},
+                after={"checked": sorted(after_checked)},
+                delta=newly_loaded,
+                verified=True,
+                frame_id=post_frame.frame_id,
+            )
+        )
+        load_event = TaskEventContribution(
+            module="贸易港口",
+            title="贸易订单港口巡检与装船",
+            desc=f"{berth_idx}号泊位批量装船 {newly_loaded} 箱（仍缺 {remaining_missing} 箱）",
+            status="success",
+            meta={
+                "berthIndex": berth_idx,
+                "tradeCratesLoaded": newly_loaded,
+                "tradeBatchLoads": 1,
+                "tradeBerthsDeparted": [],
+            },
+        )
+
+        # 若 4 箱其实都已打勾（动画稍慢未切出返回时间），顺手等动画落稳重扫返航倒计时
+        if remaining_missing == 0:
+            self._consume_known_demands_on_depart(ctx, berth_tid, prev_known_demands)
+            if ctx.ledger is not None:
+                ctx.ledger.revoke_task_demands(berth_tid)
+            rem_secs, latest_frame = self._read_departed_return_countdown(
+                ctx, post_frame, spec, panel_state
+            )
+            cur_ts = live_now_ms(ctx)
+            arr_ms = (cur_ts + rem_secs * 1000) if rem_secs > 0 else None
+            snap = TradeBerthSnapshot(
+                berth_index=berth_idx,
+                state="returning" if arr_ms is not None else "docked",
+                missing_crates=0,
+                loaded_count=newly_loaded,
+                claimed_reward=claimed_reward_now,
+                ship_departed=True,
+                arrival_at_ms=arr_ms,
+            )
+            if arr_ms is not None:
+                draft = TaskExecutionDraft.waiting_schedule(
+                    arr_ms,
+                    persistent=False,
+                    wait_summary=f"货船发船返航途中（剩余约 {max(1, (rem_secs + 59) // 60)} 分钟）",
+                    claimed_made_progress=True,
+                    action_evidences=tuple(evidences),
+                    event=load_event,
+                )
+            else:
+                draft = TaskExecutionDraft.completed(
+                    finish_scope=FinishScope.CYCLE,
+                    claimed_made_progress=True,
+                    action_evidences=tuple(evidences),
+                    event=load_event,
+                )
+            return snap, draft, newly_loaded, 1, daily_loads_used, shortage_dismissed, latest_frame
+
+        # 若装完本批恰好触达每日装货上限，不再探测缺口上报生产
+        if daily_limit > 0 and daily_loads_used >= daily_limit:
+            if ctx.ledger is not None:
+                ctx.ledger.revoke_task_demands(berth_tid)
+            snap = TradeBerthSnapshot(
+                berth_index=berth_idx,
+                state="docked",
+                missing_crates=remaining_missing,
+                loaded_count=newly_loaded,
+                claimed_reward=claimed_reward_now,
+            )
+            draft = TaskExecutionDraft.completed(
+                finish_scope=FinishScope.CYCLE,
+                claimed_made_progress=True,
+                action_evidences=tuple(evidences),
+                event=load_event,
+            )
+            return snap, draft, newly_loaded, 1, daily_loads_used, shortage_dismissed, latest_frame
+
+        # 补点第 2 次「全部交货」前检查跨档软抢占安全检查点（保住已装船增量进展）
+        if ctx.should_preempt():
+            snap = TradeBerthSnapshot(
+                berth_index=berth_idx,
+                state="docked",
+                missing_crates=remaining_missing,
+                loaded_count=newly_loaded,
+                claimed_reward=claimed_reward_now,
+            )
+            draft = TaskExecutionDraft.preempted(
+                claimed_made_progress=True,
+                action_evidences=tuple(evidences),
+                resume_context={"berth_index": berth_idx},
+                event=load_event,
+            )
+            return snap, draft, newly_loaded, 1, daily_loads_used, shortage_dismissed, latest_frame
+
+        # 补点第 2 次「全部交货」弹出「所需产品不足」一屏读取剩余全部净缺口
+        safe_click(
+            ctx,
+            action_pt[0],
+            action_pt[1],
+            label=f"task:trade:probe_shortage_b{berth_idx}",
+            safe_radius_px=6.0,
+            settle_s=_settle_s(ctx),
+        )
+        modal_frame = capture_frame(ctx)
+        panel_state["latest_port_frame"] = modal_frame
+        latest_frame = modal_frame
+
+        deficits: dict[str, int] = {}
+        if _is_shortage_modal_open(ctx, modal_frame):
+            deficits, _invalid_rows, latest_frame = _parse_and_close_shortage(modal_frame, "p2")
+
+        if deficits and ctx.ledger is not None:
+            ctx.ledger.set_task_net_deficits(
+                berth_tid,
+                deficits,
+                establishes_reservation=True,
+                require_full_completion=True,
+                reservation_rank_key=(remaining_missing, urgency_secs, berth_idx),
+            )
+            snap = TradeBerthSnapshot(
+                berth_index=berth_idx,
+                state="docked",
+                missing_crates=remaining_missing,
+                loaded_count=newly_loaded,
+                claimed_reward=claimed_reward_now,
+                net_deficits=dict(deficits),
+            )
+            draft = TaskExecutionDraft.waiting_resource(
+                claimed_made_progress=True,
+                action_evidences=tuple(evidences),
+                event=load_event,
+            )
+            return snap, draft, newly_loaded, 1, daily_loads_used, shortage_dismissed, latest_frame
+
+        if ctx.ledger is not None:
+            ctx.ledger.revoke_task_demands(berth_tid)
+        snap = TradeBerthSnapshot(
+            berth_index=berth_idx,
+            state="docked",
+            missing_crates=remaining_missing,
+            loaded_count=newly_loaded,
+            claimed_reward=claimed_reward_now,
+        )
+        draft = TaskExecutionDraft.completed(
+            finish_scope=FinishScope.CYCLE,
+            claimed_made_progress=True,
+            action_evidences=tuple(evidences),
+            event=load_event,
+        )
+        return snap, draft, newly_loaded, 1, daily_loads_used, shortage_dismissed, latest_frame
+
+    async def _execute_single_crate_fallback(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        berth_idx: int,
+        berth_tid: str,
+        spec: tuple[int, int, float, int, int, tuple[float, float], tuple[int, int, int, int]],
+        port_frame: CapturedFrame,
+        panel_state: dict[str, Any],
+        before_checked: set[int],
+        urgency_secs: int,
+        daily_limit: int,
+        daily_loads_used: int,
+        prior_evidences: list[ActionEvidence],
+        claimed_reward_now: bool,
+    ) -> tuple[TradeBerthSnapshot, TaskExecutionDraft, int, int, int, int, bool, CapturedFrame]:
+        """高优预留回退路径委派（实现独立收敛于 `_cargo_fallback.py`）。"""
+        return await execute_single_crate_fallback(
+            ctx,
+            berth_idx=berth_idx,
+            berth_tid=berth_tid,
+            spec=spec,
+            port_frame=port_frame,
+            panel_state=panel_state,
+            before_checked=before_checked,
+            urgency_secs=urgency_secs,
+            daily_limit=daily_limit,
+            daily_loads_used=daily_loads_used,
+            prior_evidences=prior_evidences,
+            claimed_reward_now=claimed_reward_now,
+            increment_daily_batch_load=self._increment_daily_batch_load,
+            read_departed_return_countdown=self._read_departed_return_countdown,
+        )
+
     async def execute(
         self,
         ctx: TaskExecutionContext,
@@ -317,7 +793,6 @@ class IslandCargoBerthTask(BaseAutonomousTask):
     ) -> TaskExecutionDraft:
         raise_if_interrupted(ctx)
         wait_s = _settle_s(ctx)
-        depart_s = _ship_depart_settle_s(ctx)
 
         daily_limit = _resolve_daily_load_limit(ctx)
         now_ms = live_now_ms(ctx)
@@ -332,6 +807,52 @@ class IslandCargoBerthTask(BaseAutonomousTask):
             if (session is not None and isinstance(getattr(session, "shared_state", None), dict))
             else (dict(entry.panel_session) if isinstance(entry.panel_session, Mapping) else {})
         )
+
+        # 稳态零点击短路：直接按已知泊位状态返回 verified_noop / 保留原等待态
+        if panel_state.get("short_circuited"):
+            skip_reason = str(
+                panel_state.get("short_circuit_reason") or "主界面 GO! 无绿勾，0 点击短路"
+            )
+            prev_trade: TradeFulfillmentResult | None = ctx.get_module_output(self._module_id)
+            prev_by_idx = (
+                {b.berth_index: b for b in prev_trade.berths} if prev_trade is not None else {}
+            )
+            peer_drafts: dict[str, TaskExecutionDraft] = {}
+            primary_draft: TaskExecutionDraft | None = None
+            for idx in sorted(target_berths):
+                btid = f"island.cargo:berth_{idx}"
+                prev_b = prev_by_idx.get(idx)
+                if prev_b is not None and prev_b.state == "returning" and prev_b.arrival_at_ms is not None:
+                    d = TaskExecutionDraft.waiting_schedule(
+                        prev_b.arrival_at_ms,
+                        persistent=False,
+                        wait_summary=skip_reason,
+                        claimed_made_progress=False,
+                    )
+                else:
+                    d = TaskExecutionDraft.completed(
+                        finish_scope=FinishScope.CYCLE,
+                        claimed_made_progress=False,
+                        verified_noop=True,
+                        verified_noop_reason=skip_reason,
+                    )
+                if btid == self.descriptor.task_id:
+                    primary_draft = d
+                else:
+                    peer_drafts[btid] = d
+            assert primary_draft is not None
+            return TaskExecutionDraft(
+                status=primary_draft.status,
+                finish_scope=primary_draft.finish_scope,
+                claimed_made_progress=False,
+                verified_noop=primary_draft.verified_noop,
+                verified_noop_reason=primary_draft.verified_noop_reason,
+                wake_at_ms=primary_draft.wake_at_ms,
+                persistent_schedule=primary_draft.persistent_schedule,
+                wait_summary=primary_draft.wait_summary,
+                peer_drafts=peer_drafts,
+            )
+
         port_frame: CapturedFrame = (
             panel_state["port_frame"]
             if isinstance(panel_state.get("port_frame"), CapturedFrame)
@@ -340,49 +861,56 @@ class IslandCargoBerthTask(BaseAutonomousTask):
         probed_btn_cache: dict[int, str] = dict(panel_state.get("probed_btn_text") or {})
         shortage_dismissed = 1 if _dismiss_shortage_modal(ctx, port_frame) else 0
 
-        prev_trade: TradeFulfillmentResult | None = ctx.get_module_output(self._module_id)
+        prev_trade = ctx.get_module_output(self._module_id)
         prev_berths: dict[int, TradeBerthSnapshot] = (
             {b.berth_index: b for b in prev_trade.berths} if prev_trade is not None else {}
         )
 
-        docked_candidates: list[tuple[int, int, int, float, list[tuple[int, int, str, float]]]] = []
+        # (missing_count, urgency_secs, berth_idx, spec, checked_set, prior_evidences, claimed_now)
+        docked_candidates: list[
+            tuple[
+                int,
+                int,
+                int,
+                tuple[int, int, float, int, int, tuple[float, float], tuple[int, int, int, int]],
+                set[int],
+                list[ActionEvidence],
+                bool,
+            ]
+        ] = []
         berth_results: dict[int, TradeBerthSnapshot] = dict(prev_berths)
         berth_drafts: dict[str, TaskExecutionDraft] = {}
         crates_loaded_this_visit = 0
-        departed_berths_now: list[int] = []
+        batch_loads_this_visit = 0
         preempted_now = False
 
-        # Step 1: 严格仅巡检 target_berths（单跑下仅 1 个泊位；波次合并下为所有 READY 泊位）
-        for berth_idx, icon_cy, click_y, ny1, ny2, claim_pt, btn_roi in TRADE_BERTH_SPECS:
+        # Step 1: 严格仅巡检 target_berths（优先收货领奖并原地接管新船，返航挂起，未解锁静默跳过）
+        for spec in TRADE_BERTH_SPECS:
+            berth_idx, icon_cy, _click_y, _ny1, _ny2, action_pt, btn_roi = spec
             if berth_idx not in target_berths:
                 continue
             berth_tid = f"island.cargo:berth_{berth_idx}"
             try:
-                if berth_idx in probed_btn_cache and probed_btn_cache[berth_idx]:
-                    btn_text = probed_btn_cache[berth_idx]
-                else:
-                    btn_lines = ocr_roi(
-                        ctx, port_frame, btn_roi, roi_name=f"trade_berth_{berth_idx}_btn"
-                    )
-                    btn_text = "".join(line.text for line in btn_lines)
-
-                is_returning = ("返回" in btn_text) or (
-                    ":" in btn_text and "交货" not in btn_text and "收货" not in btn_text
+                cached_btn = probed_btn_cache.get(berth_idx, "")
+                state, combined_text, rem_or_urg = _classify_berth_state(
+                    ctx, port_frame, spec, cached_btn_text=cached_btn
                 )
-                if is_returning:
-                    rem_secs = parse_duration_seconds(btn_text)
+
+                if state == "returning":
                     cur_ts = live_now_ms(ctx)
-                    arr_ms = (cur_ts + rem_secs * 1000) if rem_secs > 0 else None
+                    arr_ms = (cur_ts + rem_or_urg * 1000) if rem_or_urg > 0 else None
                     berth_results[berth_idx] = TradeBerthSnapshot(
                         berth_index=berth_idx,
                         state="returning",
                         arrival_at_ms=arr_ms,
                     )
-                    if rem_secs > 0 and arr_ms is not None:
+                    if ctx.ledger is not None:
+                        ctx.ledger.revoke_task_demands(berth_tid)
+                    if rem_or_urg > 0 and arr_ms is not None:
                         berth_drafts[berth_tid] = TaskExecutionDraft.waiting_schedule(
                             arr_ms,
                             persistent=False,
-                            wait_summary=f"货船返航途中（剩余约 {max(1, (rem_secs + 59) // 60)} 分钟）",
+                            wait_summary=f"货船返航途中（剩余约 {max(1, (rem_or_urg + 59) // 60)} 分钟）",
                             claimed_made_progress=False,
                         )
                     else:
@@ -394,94 +922,129 @@ class IslandCargoBerthTask(BaseAutonomousTask):
                         )
                     continue
 
-                if "收货" in btn_text:
+                if state == "locked":
+                    if ctx.ledger is not None:
+                        ctx.ledger.revoke_task_demands(berth_tid)
+                    berth_results[berth_idx] = TradeBerthSnapshot(
+                        berth_index=berth_idx,
+                        state="locked",
+                    )
+                    berth_drafts[berth_tid] = TaskExecutionDraft.completed(
+                        finish_scope=FinishScope.CYCLE,
+                        claimed_made_progress=False,
+                        verified_noop=True,
+                        verified_noop_reason=f"{berth_idx}号泊位尚未解锁，静默跳过",
+                    )
+                    continue
+
+                if state == "claim":
                     before_btn_crop = crop_ref(port_frame.frame_bgr, *btn_roi)
                     safe_click(
                         ctx,
-                        claim_pt[0],
-                        claim_pt[1],
+                        action_pt[0],
+                        action_pt[1],
                         label=f"task:trade:claim_berth_{berth_idx}",
                         safe_radius_px=6.0,
                         settle_s=wait_s,
                     )
-                    post_claim = capture_frame(ctx)
-                    panel_state["latest_port_frame"] = post_claim
-                    after_btn_lines = ocr_roi(
-                        ctx, post_claim, btn_roi, roi_name=f"trade_berth_{berth_idx}_btn"
+                    post_claim_raw = capture_frame(ctx)
+                    congrats_dismissed, post_claim = _dismiss_congrats_modal_if_present(
+                        ctx,
+                        post_claim_raw,
+                        label_prefix=f"task:trade:dismiss_congrats_b{berth_idx}",
                     )
-                    after_btn_text = "".join(line.text for line in after_btn_lines)
+                    panel_state["latest_port_frame"] = post_claim
+                    port_frame = post_claim
+
+                    after_state, after_text, after_urg = _classify_berth_state(
+                        ctx, post_claim, spec
+                    )
                     after_btn_crop = crop_ref(post_claim.frame_bgr, *btn_roi)
                     btn_mad = _frame_mad(before_btn_crop, after_btn_crop)
                     claim_verified = bool(
-                        ("收货" not in after_btn_text) or btn_mad >= 3.0
-                    )
-                    berth_results[berth_idx] = TradeBerthSnapshot(
-                        berth_index=berth_idx,
-                        state="claim",
-                        claimed_reward=claim_verified,
+                        congrats_dismissed or after_state != "claim" or btn_mad >= 3.0
                     )
                     if ctx.ledger is not None:
                         ctx.ledger.revoke_task_demands(berth_tid)
-                    if claim_verified:
-                        berth_drafts[berth_tid] = TaskExecutionDraft.completed(
-                            finish_scope=FinishScope.CYCLE,
-                            claimed_made_progress=True,
-                            action_evidences=(
-                                ActionEvidence(
-                                    kind="trade_berth_claim",
-                                    summary=f"{berth_idx}号泊位收货领奖成功",
-                                    before=btn_text,
-                                    after=after_btn_text or f"mad={btn_mad:.1f}",
-                                    delta=1,
-                                    verified=True,
-                                    frame_id=post_claim.frame_id,
-                                ),
-                            ),
-                            event=TaskEventContribution(
-                                module="贸易港口",
-                                title="贸易订单港口返航领奖",
-                                desc=f"{berth_idx}号泊位领取返航奖励",
-                                status="success",
-                                meta={
-                                    "berthIndex": berth_idx,
-                                    "tradeClaimed": True,
-                                },
-                            ),
+
+                    if not claim_verified:
+                        berth_results[berth_idx] = TradeBerthSnapshot(
+                            berth_index=berth_idx,
+                            state="claim",
+                            claimed_reward=False,
                         )
-                    else:
                         berth_drafts[berth_tid] = TaskExecutionDraft.completed(
                             finish_scope=FinishScope.CYCLE,
                             claimed_made_progress=False,
                             unmet_goal_without_progress=True,
                             no_change_attempts=1,
                         )
+                        continue
+
+                    claim_ev = ActionEvidence(
+                        kind="trade_berth_claim",
+                        summary=f"{berth_idx}号泊位收货领奖成功",
+                        before=combined_text or "收货",
+                        after=after_text or f"mad={btn_mad:.1f}",
+                        delta=1,
+                        verified=True,
+                        frame_id=post_claim.frame_id,
+                    )
+
+                    # 原地立即接管刚停入的新空船（除非触发软抢占或未识别为 docked）
+                    if not ctx.should_preempt() and after_state == "docked":
+                        new_checked = count_checked_crates(post_claim.frame_bgr, icon_cy)
+                        new_missing = max(0, 4 - len(new_checked))
+                        urgency_val = after_urg if after_urg > 0 else 999_999_999
+                        docked_candidates.append(
+                            (
+                                new_missing,
+                                urgency_val,
+                                berth_idx,
+                                spec,
+                                new_checked,
+                                [claim_ev],
+                                True,
+                            )
+                        )
+                        continue
+
+                    berth_results[berth_idx] = TradeBerthSnapshot(
+                        berth_index=berth_idx,
+                        state="claim",
+                        claimed_reward=True,
+                    )
+                    berth_drafts[berth_tid] = TaskExecutionDraft.completed(
+                        finish_scope=FinishScope.CYCLE,
+                        claimed_made_progress=True,
+                        action_evidences=(claim_ev,),
+                        event=TaskEventContribution(
+                            module="贸易港口",
+                            title="贸易订单港口返航领奖",
+                            desc=f"{berth_idx}号泊位领取返航奖励",
+                            status="success",
+                            meta={"berthIndex": berth_idx, "tradeClaimed": True},
+                        ),
+                    )
                     if ctx.should_preempt():
                         preempted_now = True
                         break
                     continue
 
-                parsed_urgency = parse_duration_seconds(btn_text)
-                urgency_secs = parsed_urgency if parsed_urgency > 0 else 999_999_999
-
-                crate_states: list[tuple[int, int, str, float]] = []
-                missing = 0
-                for c_idx, cx in enumerate(TRADE_CRATE_XS):
-                    icon_roi = crop_ref(
-                        port_frame.frame_bgr, cx - 42, icon_cy - 42, cx + 42, icon_cy + 42
+                if state == "docked":
+                    checked_set = count_checked_crates(port_frame.frame_bgr, icon_cy)
+                    missing = max(0, 4 - len(checked_set))
+                    urgency_val = rem_or_urg if rem_or_urg > 0 else 999_999_999
+                    docked_candidates.append(
+                        (missing, urgency_val, berth_idx, spec, checked_set, [], False)
                     )
-                    num_roi = crop_ref(port_frame.frame_bgr, cx - 40, ny1, cx + 40, ny2)
-                    icon_green = green_pixel_ratio(icon_roi)
-                    if icon_green > 0.14:
-                        st = "loaded"
-                    elif green_pixel_ratio(num_roi) > 0.015:
-                        st = "ready"
-                        missing += 1
-                    else:
-                        st = "shortage"
-                        missing += 1
-                    crate_states.append((c_idx, cx, st, icon_green))
-                docked_candidates.append(
-                    (missing, urgency_secs, berth_idx, click_y, crate_states)
+                    continue
+
+                # unknown 状态：严禁盲点，单泊位局部降级
+                if ctx.ledger is not None:
+                    ctx.ledger.revoke_task_demands(berth_tid)
+                berth_drafts[berth_tid] = TaskExecutionDraft.degraded(
+                    f"{berth_idx}号泊位状态无法归类（OCR={combined_text!r}）"
                 )
             except FATAL_PASSTHROUGH_EXCEPTIONS:
                 raise
@@ -496,329 +1059,99 @@ class IslandCargoBerthTask(BaseAutonomousTask):
         docked_candidates.sort(key=lambda item: (item[0], item[1], item[2]))
 
         if not preempted_now:
-            for missing_initial, urgency_secs, berth_idx, click_y, crate_states in docked_candidates:
+            for (
+                _missing_initial,
+                urgency_secs,
+                berth_idx,
+                spec,
+                before_checked,
+                prior_evidences,
+                claimed_now,
+            ) in docked_candidates:
                 berth_tid = f"island.cargo:berth_{berth_idx}"
-                icon_cy = next(s[1] for s in TRADE_BERTH_SPECS if s[0] == berth_idx)
-                crate_snaps: list[TradeCrateSnapshot] = []
-                berth_evidences: list[ActionEvidence] = []
-                loaded_in_berth = 0
-                no_change_in_berth = 0
-                remaining_missing = missing_initial
-                still_unloaded_needs: dict[str, int] = {}
-                card_open = False
-                berth_preempted_midway = False
-
                 try:
-                    unloaded = [c for c in crate_states if c[2] != "loaded"]
-                    unloaded.sort(key=lambda c: (0 if c[2] == "ready" else 1, c[0]))
+                    prev_known_demands: dict[str, int] = {}
+                    if ctx.ledger is not None and ctx.ledger.gap_plan is not None:
+                        for req in ctx.ledger.active_resource_requests():
+                            if req.task_id == berth_tid:
+                                prev_known_demands = dict(req.demands)
+                                break
 
-                    for c_idx, _cx, st, _g in crate_states:
-                        if st == "loaded":
-                            crate_snaps.append(
-                                TradeCrateSnapshot(crate_index=c_idx, state="loaded")
-                            )
+                    use_single_crate_fallback = bool(
+                        ctx.ledger is not None
+                        and ctx.ledger.has_higher_priority_reservation(
+                            berth_tid, demand_source="trade", include_peer_group=True
+                        )
+                    )
 
-                    for pos_idx, (c_idx, cx, _st, before_icon_green) in enumerate(unloaded):
-                        safe_click(
+                    if use_single_crate_fallback:
+                        (
+                            snap,
+                            draft,
+                            loaded_now,
+                            batch_delta,
+                            daily_loads_used,
+                            s_dismissed,
+                            berth_preempted,
+                            port_frame,
+                        ) = await self._execute_single_crate_fallback(
                             ctx,
-                            float(cx),
-                            click_y,
-                            label=f"task:trade:open_crate_b{berth_idx}_c{c_idx}",
-                            safe_radius_px=4.0,
-                            settle_s=wait_s,
+                            berth_idx=berth_idx,
+                            berth_tid=berth_tid,
+                            spec=spec,
+                            port_frame=port_frame,
+                            panel_state=panel_state,
+                            before_checked=before_checked,
+                            urgency_secs=urgency_secs,
+                            daily_limit=daily_limit,
+                            daily_loads_used=daily_loads_used,
+                            prior_evidences=prior_evidences,
+                            claimed_reward_now=claimed_now,
                         )
-                        card_open = True
-                        panel_state["card_open"] = True
-                        card_frame = capture_frame(ctx)
-                        if _dismiss_shortage_modal(ctx, card_frame):
-                            card_open = False
-                            panel_state["card_open"] = False
-                            shortage_dismissed += 1
-                            ctx.report_shortage_modal(task_id=berth_tid)
-                            crate_snaps.append(
-                                TradeCrateSnapshot(crate_index=c_idx, state="shortage")
-                            )
-                            continue
-
-                        item_name, owned, need = _parse_trade_crate_card(ctx, card_frame)
-                        if item_name and owned is not None:
-                            ctx.observe_live_stock(item_name, owned)
-
-                        avail = (
-                            available_stock_for_task(ctx, berth_tid, "trade", item_name)
-                            if item_name
-                            else 0
-                        )
-                        can_load = (
-                            bool(item_name)
-                            and owned is not None
-                            and need is not None
-                            and need > 0
-                            and owned >= need
-                            and avail >= need
-                            and (daily_limit == 0 or daily_loads_used < daily_limit)
-                        )
-
-                        if can_load:
-                            assert need is not None
-                            safe_click(
-                                ctx,
-                                TRADE_CRATE_LOAD_BTN_PT[0],
-                                TRADE_CRATE_LOAD_BTN_PT[1],
-                                label=f"task:trade:load_crate_b{berth_idx}_c{c_idx}",
-                                safe_radius_px=6.0,
-                                settle_s=wait_s,
-                            )
-                            post_frame = capture_frame(ctx)
-                            panel_state["latest_port_frame"] = post_frame
-                            if _dismiss_shortage_modal(ctx, post_frame):
-                                card_open = False
-                                panel_state["card_open"] = False
-                                shortage_dismissed += 1
-                                ctx.report_shortage_modal(item_name, task_id=berth_tid)
-                                still_unloaded_needs[item_name] = (
-                                    still_unloaded_needs.get(item_name, 0) + need
-                                )
-                                crate_snaps.append(
-                                    TradeCrateSnapshot(
-                                        crate_index=c_idx,
-                                        state="shortage",
-                                        item_name=item_name,
-                                        owned=owned,
-                                        need=need,
-                                        loaded_now=False,
-                                    )
-                                )
-                                continue
-
-                            # 正交装货状态跃迁证据：绿勾像素上升 或 货箱子卡关闭（画面相对 card_frame 显著变化）
-                            after_icon_roi = crop_ref(
-                                post_frame.frame_bgr,
-                                cx - 42,
-                                icon_cy - 42,
-                                cx + 42,
-                                icon_cy + 42,
-                            )
-                            after_icon_green = green_pixel_ratio(after_icon_roi)
-                            green_increased = (
-                                after_icon_green > 0.14
-                                and after_icon_green > before_icon_green + 0.03
-                            )
-                            card_to_port_mad = _frame_mad(card_frame.frame_bgr, post_frame.frame_bgr)
-                            load_verified = bool(green_increased or card_to_port_mad >= 3.0)
-
-                            if not load_verified:
-                                # 点击装货后毫无变化：严禁扣库存/写台账/置 made_progress=True！
-                                no_change_in_berth += 1
-                                safe_click(
-                                    ctx,
-                                    TRADE_CRATE_CARD_DISMISS_PT[0],
-                                    TRADE_CRATE_CARD_DISMISS_PT[1],
-                                    label=f"task:trade:dismiss_crate_nochange_b{berth_idx}_c{c_idx}",
-                                    safe_radius_px=6.0,
-                                    settle_s=wait_s,
-                                )
-                                card_open = False
-                                panel_state["card_open"] = False
-                                crate_snaps.append(
-                                    TradeCrateSnapshot(
-                                        crate_index=c_idx,
-                                        state="shortage",
-                                        item_name=item_name,
-                                        owned=owned,
-                                        need=need,
-                                        loaded_now=False,
-                                    )
-                                )
-                                continue
-
-                            card_open = False
-                            panel_state["card_open"] = False
-                            consume_task_stock(ctx, berth_tid, "trade", item_name, need)
-                            crates_loaded_this_visit += 1
-                            daily_loads_used += 1
-                            loaded_in_berth += 1
-                            remaining_missing = max(0, remaining_missing - 1)
-                            if ctx.sink is not None:
-                                updated_ledger = await ctx.sink.update_daily_ledger(
-                                    ctx.account_id,
-                                    cargo_loads_delta=1,
-                                    now_ms=live_now_ms(ctx),
-                                )
-                                _sync_daily_ledger(ctx, updated_ledger)
-                            else:
-                                updated_mem = dict(ctx.daily_ledger)
-                                updated_mem["cargoLoadsCompleted"] = daily_loads_used
-                                _sync_daily_ledger(ctx, updated_mem)
-                            berth_evidences.append(
-                                ActionEvidence(
-                                    kind="trade_crate_loaded",
-                                    summary=f"{berth_idx}号泊位装货 {item_name}×{need}",
-                                    before={"owned": owned, "green": round(before_icon_green, 3)},
-                                    after={
-                                        "owned": max(0, owned - need),
-                                        "green": round(after_icon_green, 3),
-                                    },
-                                    delta=1,
-                                    verified=True,
-                                    frame_id=post_frame.frame_id,
-                                )
-                            )
-                            crate_snaps.append(
-                                TradeCrateSnapshot(
-                                    crate_index=c_idx,
-                                    state="loaded",
-                                    item_name=item_name,
-                                    owned=owned,
-                                    need=need,
-                                    loaded_now=True,
-                                )
-                            )
-                            if remaining_missing == 0:
-                                departed_berths_now.append(berth_idx)
-                                if depart_s > 0.0:
-                                    sleep_interruptible(ctx, depart_s)
-
-                            if ctx.should_preempt():
-                                preempted_now = True
-                                if pos_idx < len(unloaded) - 1:
-                                    berth_preempted_midway = True
-                                break
-                        else:
-                            safe_click(
-                                ctx,
-                                TRADE_CRATE_CARD_DISMISS_PT[0],
-                                TRADE_CRATE_CARD_DISMISS_PT[1],
-                                label=f"task:trade:dismiss_crate_b{berth_idx}_c{c_idx}",
-                                safe_radius_px=6.0,
-                                settle_s=wait_s,
-                            )
-                            card_open = False
-                            panel_state["card_open"] = False
-                            if item_name and need is not None and need > 0:
-                                still_unloaded_needs[item_name] = (
-                                    still_unloaded_needs.get(item_name, 0) + need
-                                )
-                            crate_snaps.append(
-                                TradeCrateSnapshot(
-                                    crate_index=c_idx,
-                                    state="shortage",
-                                    item_name=item_name,
-                                    owned=owned,
-                                    need=need,
-                                    loaded_now=False,
-                                )
-                            )
-                            if ctx.should_preempt():
-                                preempted_now = True
-                                if pos_idx < len(unloaded) - 1:
-                                    berth_preempted_midway = True
-                                break
-
-                    crate_snaps.sort(key=lambda c: c.crate_index)
-                    ship_departed_berth = bool(missing_initial > 0 and remaining_missing == 0)
-                    berth_results[berth_idx] = TradeBerthSnapshot(
-                        berth_index=berth_idx,
-                        state="docked",
-                        missing_crates=remaining_missing,
-                        crates=tuple(crate_snaps),
-                        loaded_count=loaded_in_berth,
-                        ship_departed=ship_departed_berth,
-                    )
-                    berth_event = (
-                        TaskEventContribution(
-                            module="贸易港口",
-                            title="贸易订单港口巡检与装船",
-                            desc=(
-                                f"{berth_idx}号泊位贸易装船 {loaded_in_berth} 箱"
-                                + ("（发船 1 艘）" if ship_departed_berth else "")
-                            ),
-                            status="success",
-                            meta={
-                                "berthIndex": berth_idx,
-                                "tradeCratesLoaded": loaded_in_berth,
-                                "tradeBerthsDeparted": [berth_idx] if ship_departed_berth else [],
-                            },
-                        )
-                        if loaded_in_berth > 0
-                        else None
-                    )
-
-                    if berth_preempted_midway:
-                        berth_drafts[berth_tid] = TaskExecutionDraft.preempted(
-                            claimed_made_progress=(loaded_in_berth > 0),
-                            action_evidences=tuple(berth_evidences),
-                            resume_context={"berth_index": berth_idx},
-                            event=berth_event,
-                        )
-                        break
-
-                    if remaining_missing == 0:
-                        if ctx.ledger is not None:
-                            ctx.ledger.revoke_task_demands(berth_tid)
-                        berth_drafts[berth_tid] = TaskExecutionDraft.completed(
-                            finish_scope=FinishScope.CYCLE,
-                            claimed_made_progress=(loaded_in_berth > 0),
-                            action_evidences=tuple(berth_evidences),
-                            verified_noop=(loaded_in_berth == 0 and no_change_in_berth == 0),
-                            verified_noop_reason=(
-                                f"{berth_idx}号泊位货箱已满无需装货"
-                                if (loaded_in_berth == 0 and no_change_in_berth == 0)
-                                else ""
-                            ),
-                            event=berth_event,
-                        )
-                    elif (
-                        still_unloaded_needs
-                        and (daily_limit == 0 or daily_loads_used < daily_limit)
-                        and ctx.ledger is not None
-                    ):
-                        ctx.ledger.set_task_demands(
-                            berth_tid,
-                            still_unloaded_needs,
-                            establishes_reservation=True,
-                            require_full_completion=True,
-                            reservation_rank_key=(
-                                remaining_missing,
-                                urgency_secs,
-                                berth_idx,
-                            ),
-                        )
-                        berth_drafts[berth_tid] = TaskExecutionDraft.waiting_resource(
-                            claimed_made_progress=(loaded_in_berth > 0),
-                            action_evidences=tuple(berth_evidences),
-                            unmet_goal_without_progress=(
-                                loaded_in_berth == 0 and no_change_in_berth > 0
-                            ),
-                            no_change_attempts=no_change_in_berth,
-                            event=berth_event,
-                        )
+                        berth_results[berth_idx] = snap
+                        berth_drafts[berth_tid] = draft
+                        crates_loaded_this_visit += loaded_now
+                        batch_loads_this_visit += batch_delta
+                        shortage_dismissed += s_dismissed
+                        if berth_preempted or ctx.should_preempt():
+                            preempted_now = True
+                            break
                     else:
-                        if ctx.ledger is not None:
-                            ctx.ledger.revoke_task_demands(berth_tid)
-                        berth_drafts[berth_tid] = TaskExecutionDraft.completed(
-                            finish_scope=FinishScope.CYCLE,
-                            claimed_made_progress=(loaded_in_berth > 0),
-                            action_evidences=tuple(berth_evidences),
-                            verified_noop=(loaded_in_berth == 0 and no_change_in_berth == 0),
-                            verified_noop_reason=(
-                                f"{berth_idx}号泊位当前无可执行装货"
-                                if (loaded_in_berth == 0 and no_change_in_berth == 0)
-                                else ""
-                            ),
-                            unmet_goal_without_progress=(
-                                loaded_in_berth == 0 and no_change_in_berth > 0
-                            ),
-                            no_change_attempts=no_change_in_berth,
-                            event=berth_event,
+                        (
+                            snap,
+                            draft,
+                            loaded_now,
+                            batch_delta,
+                            daily_loads_used,
+                            s_dismissed,
+                            port_frame,
+                        ) = await self._execute_two_phase_load_all(
+                            ctx,
+                            berth_idx=berth_idx,
+                            berth_tid=berth_tid,
+                            spec=spec,
+                            port_frame=port_frame,
+                            panel_state=panel_state,
+                            before_checked=before_checked,
+                            urgency_secs=urgency_secs,
+                            daily_limit=daily_limit,
+                            daily_loads_used=daily_loads_used,
+                            prev_known_demands=prev_known_demands,
+                            prior_evidences=prior_evidences,
+                            claimed_reward_now=claimed_now,
                         )
-
-                    if preempted_now:
-                        break
+                        berth_results[berth_idx] = snap
+                        berth_drafts[berth_tid] = draft
+                        crates_loaded_this_visit += loaded_now
+                        batch_loads_this_visit += batch_delta
+                        shortage_dismissed += s_dismissed
+                        if ctx.should_preempt():
+                            preempted_now = True
+                            break
                 except FATAL_PASSTHROUGH_EXCEPTIONS:
                     raise
                 except Exception as exc:
-                    if card_open:
+                    if panel_state.get("card_open"):
                         safe_click(
                             ctx,
                             TRADE_CRATE_CARD_DISMISS_PT[0],
@@ -846,9 +1179,8 @@ class IslandCargoBerthTask(BaseAutonomousTask):
                     agg_unmet[it] = agg_unmet.get(it, 0) + int(q)
 
         prev_loaded = prev_trade.crates_loaded_now if prev_trade is not None else 0
-        ordered_berths = tuple(
-            berth_results[idx] for idx in sorted(berth_results.keys())
-        )
+        prev_batches = prev_trade.batch_loads_now if prev_trade is not None else 0
+        ordered_berths = tuple(berth_results[idx] for idx in sorted(berth_results.keys()))
         ctx.set_module_output(
             self._module_id,
             TradeFulfillmentResult(
@@ -860,8 +1192,12 @@ class IslandCargoBerthTask(BaseAutonomousTask):
                 unmet_demands=agg_unmet,
                 reserved_inventory=agg_reserved,
                 shortage_modal_dismissed=shortage_dismissed,
+                batch_loads_now=prev_batches + batch_loads_this_visit,
             ),
         )
+        # 仅当目标泊位全部建账完毕（无抢占中断）后才置位稳态零点击短路基线标记
+        if not preempted_now and all(idx in berth_results for idx in target_berths):
+            ctx.set_output(_PORT_CALIBRATED_OUTPUT_KEY, True)
 
         primary_tid = self.descriptor.task_id
         peer_drafts = {tid: d for tid, d in berth_drafts.items() if tid != primary_tid}
@@ -918,15 +1254,30 @@ class IslandCargoBerthTask(BaseAutonomousTask):
             if (session is not None and isinstance(getattr(session, "shared_state", None), dict))
             else {}
         )
-        for step_idx in range(4):
+        if panel_state.get("short_circuited"):
+            return
+        for step_idx in range(5):
             raise_if_interrupted(ctx)
             frame = capture_frame(ctx)
             if _is_clean_hud(ctx, frame):
                 return
-            # 1. 优先消解缺货弹窗
-            if _dismiss_shortage_modal(ctx, frame, label=f"task:trade:withdraw_shortage_{step_idx}"):
+            # 1. 优先消解「恭喜获得」领奖遮罩
+            if _is_congrats_modal(ctx, frame):
+                safe_click(
+                    ctx,
+                    TRADE_CONGRATS_DISMISS_PT[0],
+                    TRADE_CONGRATS_DISMISS_PT[1],
+                    label=f"task:trade:withdraw_congrats_{step_idx}",
+                    safe_radius_px=8.0,
+                    settle_s=wait_s,
+                )
                 continue
-            # 2. 若货箱子卡打开，先关闭子卡
+            # 2. 消解「所需产品不足」弹窗
+            if _dismiss_shortage_modal(
+                ctx, frame, label=f"task:trade:withdraw_shortage_{step_idx}"
+            ):
+                continue
+            # 3. 若货箱子卡打开，先关闭子卡
             if panel_state.get("card_open"):
                 safe_click(
                     ctx,
@@ -938,7 +1289,7 @@ class IslandCargoBerthTask(BaseAutonomousTask):
                 )
                 panel_state["card_open"] = False
                 continue
-            # 3. 实时帧签发 trade_close_x 关闭港口面板
+            # 4. 实时帧验签 trade_close_x 关闭贸易港口面板
             closed = click_verified_modal_control(
                 ctx,
                 frame,
@@ -955,11 +1306,11 @@ class IslandCargoBerthTask(BaseAutonomousTask):
             )
             if closed:
                 continue
-            # 4. 兜底轻点货箱子卡关闭位再重试
+            # 5. 兜底轻点安全空白区尝试收起残余子卡或领奖遮罩
             safe_click(
                 ctx,
-                TRADE_CRATE_CARD_DISMISS_PT[0],
-                TRADE_CRATE_CARD_DISMISS_PT[1],
+                TRADE_CONGRATS_DISMISS_PT[0],
+                TRADE_CONGRATS_DISMISS_PT[1],
                 label=f"task:trade:withdraw_dismiss_fallback_{step_idx}",
                 safe_radius_px=6.0,
                 settle_s=wait_s,
@@ -996,9 +1347,10 @@ class IslandCargoModule(BaseGameplayModule):
         *,
         clear_ephemeral_schedules: bool = False,
     ) -> None:
-        """人工中断恢复时清除贸易港口卡片上下文中的单船内存返航倒计时。"""
+        """人工中断恢复时清除单船内存返航倒计时与稳态短路基线标记，迫使下轮进港重新建账。"""
         if not clear_ephemeral_schedules:
             return
+        ctx.set_output(_PORT_CALIBRATED_OUTPUT_KEY, False)
         prev_trade = ctx.get_module_output(self.descriptor.module_id)
         if not isinstance(prev_trade, TradeFulfillmentResult) or not prev_trade.berths:
             return
@@ -1027,28 +1379,51 @@ class IslandCargoModule(BaseGameplayModule):
         if trade is not None:
             for berth in trade.berths:
                 departed = bool(berth.ship_departed)
-                if departed:
-                    state_name = "本轮已装满发船"
+                if berth.state == "locked":
+                    state_name = "未解锁"
                 elif berth.state == "returning":
-                    state_name = "返航途中"
+                    state_name = "发船返航中" if departed else "返航途中"
+                elif departed:
+                    state_name = "本轮已装满发船"
                 elif berth.state == "claim":
                     state_name = "待领取航行奖励"
                 else:
                     state_name = f"在港装船（缺 {berth.missing_crates} 箱）"
+
+                products: list[dict[str, Any]] = []
+                if berth.net_deficits:
+                    for item_name, qty in berth.net_deficits.items():
+                        products.append(
+                            {
+                                "name": f"缺:{item_name}",
+                                "count": int(qty),
+                                "filled": False,
+                                "color": "red",
+                            }
+                        )
+                else:
+                    for c in berth.crates:
+                        if c.item_name:
+                            products.append(
+                                {
+                                    "name": c.item_name,
+                                    "count": int(c.need or 0),
+                                    "filled": c.state == "loaded",
+                                    "color": "green" if c.state == "loaded" else "red",
+                                }
+                            )
+
                 ships_payload.append(
                     {
                         "id": f"berth_{berth.berth_index}",
-                        "state": "departed" if departed else berth.state,
+                        "state": (
+                            "returning"
+                            if berth.state == "returning"
+                            else ("departed" if departed else berth.state)
+                        ),
                         "stateName": state_name,
-                        "arrivalAt": None if departed else berth.arrival_at_ms,
-                        "products": [
-                            {
-                                "name": c.item_name or f"货箱#{c.crate_index}",
-                                "count": int(c.need or 0),
-                            }
-                            for c in berth.crates
-                            if c.item_name
-                        ],
+                        "arrivalAt": berth.arrival_at_ms,
+                        "products": products,
                     }
                 )
 
@@ -1093,7 +1468,7 @@ class IslandCargoModule(BaseGameplayModule):
                     else ("running" if ctx.projection.trade.enabled else "waiting")
                 ),
                 "title": (
-                    f"贸易港口本轮装船 {total_loaded} 箱（今日累计 {daily_used} 次）"
+                    f"贸易港口本轮装船 {total_loaded} 箱（今日批量 {daily_used} 次）"
                     if trade is not None
                     else ("贸易订单已接入" if ctx.projection.trade.enabled else "贸易订单未开启")
                 ),
@@ -1133,12 +1508,23 @@ __all__ = [
     "FACT_FACTORY_SNAPSHOT",
     "IslandCargoBerthTask",
     "IslandCargoModule",
+    "TRADE_BERTH_BAND_ROIS",
     "TRADE_BERTH_SPECS",
     "TRADE_CLOSE_X_PT",
+    "TRADE_CONGRATS_DISMISS_PT",
+    "TRADE_CONGRATS_HINT_ROI",
+    "TRADE_CONGRATS_TITLE_ROI",
     "TRADE_CRATE_CARD_DISMISS_PT",
     "TRADE_CRATE_DETAIL_ROI",
     "TRADE_CRATE_LOAD_BTN_PT",
     "TRADE_CRATE_XS",
+    "TRADE_PORT_GO_BADGE_GREEN_THRESHOLD",
+    "TRADE_PORT_GO_BADGE_ROI",
     "TRADE_PORT_SHORTCUT_PT",
     "TRADE_PORT_TITLE_ROI",
+    "TRADE_SHORTAGE_LIST_ROI",
+    "count_checked_crates",
+    "has_trade_port_go_badge",
+    "is_trade_crate_checked",
+    "parse_shortage_modal_deficits",
 ]

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, Sequence
 
@@ -89,6 +89,8 @@ class _TaskDemandDeclaration:
     decl_seq: int = 0
     explicit_priority_tier: PriorityTier | None = None
     explicit_inherited_tier: PriorityTier | None = None
+    pending_baseline_deficits: dict[str, int] = field(default_factory=dict)
+    unobserved_positive_deltas: dict[str, int] = field(default_factory=dict)
 
 
 class SharedResourceLedger:
@@ -115,6 +117,7 @@ class SharedResourceLedger:
 
         self._freshness: LedgerFreshness = LedgerFreshness.STALE
         self._stock: dict[str, int] = {}
+        self._observed_stock_items: set[str] = set()
         self._in_progress: dict[str, int] = {}
         self._free_slots_by_building: dict[str, int] = {}
         self._seed_stock_cap: int | None = None
@@ -216,12 +219,32 @@ class SharedResourceLedger:
 
     def mark_stale(self, *, clear_demands: bool = False) -> None:
         self._freshness = LedgerFreshness.STALE
+        self._observed_stock_items.clear()
         self._no_progress_items.clear()
         self._no_progress_tasks.clear()
         self._long_queued_items.clear()
         if clear_demands:
             self._declarations.clear()
         self.recompute()
+
+    def is_stock_observed(self, item: str) -> bool:
+        """判断指定物品在本波次是否已有实机物理库存真值观测（用于未观测净缺口基线校准，ADR-0022）。"""
+        clean_item = str(item or "").strip()
+        return bool(clean_item) and clean_item in self._observed_stock_items
+
+    def _calibrate_pending_deficits_for_item(self, item: str, live_owned: int) -> bool:
+        """当上游首次回写某未观测物品的物理库存时，将待校准净缺口一次性对齐为 `initial_owned + deficit`。"""
+        calibrated = False
+        safe_owned = max(0, int(live_owned))
+        for decl in self._declarations.values():
+            if item not in decl.pending_baseline_deficits:
+                continue
+            deficit = decl.pending_baseline_deficits.pop(item)
+            pos_delta = decl.unobserved_positive_deltas.pop(item, 0)
+            initial_owned = max(0, safe_owned - max(0, int(pos_delta)))
+            decl.demands[item] = initial_owned + deficit
+            calibrated = True
+        return calibrated
 
     def mark_fresh(self) -> None:
         self._freshness = LedgerFreshness.FRESH
@@ -249,6 +272,9 @@ class SharedResourceLedger:
                 if old_val is not None and new_val < old_val:
                     consumed[item] = old_val - new_val
             self._stock = cleaned_stock
+            for item, new_val in cleaned_stock.items():
+                self._observed_stock_items.add(item)
+                self._calibrate_pending_deficits_for_item(item, new_val)
             if notify_factory_progress:
                 self._sync_factory_progress_consumption(consumed)
         if in_progress is not None:
@@ -295,13 +321,18 @@ class SharedResourceLedger:
         return str(item or "").strip() in self._raw_full_items
 
     def observe_live_stock(self, item: str, owned_qty: int) -> bool:
-        """实机界面 OCR 读到最新库存 owned 时立即覆写真值并触发全量重算。"""
+        """实机界面 OCR 读到最新库存 owned 时立即覆写真值、完成待校准净缺口基线对齐并触发全量重算。"""
         clean_item = str(item or "").strip()
         if not clean_item:
             return False
         new_val = max(0, int(owned_qty))
+        self._observed_stock_items.add(clean_item)
+        calibrated = self._calibrate_pending_deficits_for_item(clean_item, new_val)
         prev_val = self._stock.get(clean_item)
         if prev_val == new_val:
+            if calibrated:
+                self.recompute()
+                return True
             return False
         self._stock[clean_item] = new_val
         node = self._recipes.get(clean_item)
@@ -336,6 +367,11 @@ class SharedResourceLedger:
             if delta > 0:
                 self._no_progress_items.discard(item)
                 self._discard_ancestors_no_progress(item)
+                for decl in self._declarations.values():
+                    if item in decl.pending_baseline_deficits:
+                        decl.unobserved_positive_deltas[item] = (
+                            decl.unobserved_positive_deltas.get(item, 0) + delta
+                        )
             elif delta < 0:
                 consumed_items[item] = consumed_items.get(item, 0) + (-delta)
                 self._raw_full_items.discard(item)
@@ -552,6 +588,119 @@ class SharedResourceLedger:
             explicit_inherited_tier=resolved_inh_tier,
         )
         return self.recompute()
+
+    def set_task_net_deficits(
+        self,
+        task_id: str,
+        net_deficits: Mapping[str, int],
+        *,
+        establishes_reservation: bool | None = None,
+        require_full_completion: bool = False,
+        reservation_rank_key: tuple[int, ...] = (),
+        priority_tier: PriorityTier | None = None,
+        inherited_tier: PriorityTier | None = None,
+    ) -> TopologicalGapPlan:
+        """按实机缺口弹窗回报的精确净缺口登记需求：已观测品直接折算为 `physical_stock + deficit`，未观测品待首次观测自动校准基线（ADR-0022）。"""
+        clean_tid = str(task_id or "").strip()
+        tdesc = self._registry.get_task(clean_tid)
+        if tdesc is None:
+            raise ValueError(f"仅已注册的调度任务可声明账本资源请求: {clean_tid!r}")
+        if tdesc.role is TaskRole.BOOTSTRAP:
+            raise ValueError(f"前置建账任务(bootstrap)禁止声明资源请求: {clean_tid!r}")
+        cleaned_deficits = {
+            str(k).strip(): int(v)
+            for k, v in net_deficits.items()
+            if str(k).strip() and int(v) > 0
+        }
+        if not cleaned_deficits:
+            return self.revoke_task_demands(clean_tid)
+
+        should_res = (
+            bool(tdesc.establishes_reservation)
+            if establishes_reservation is None
+            else bool(establishes_reservation)
+        )
+        resolved_own_tier = (
+            priority_tier
+            if (priority_tier is None or isinstance(priority_tier, PriorityTier))
+            else PriorityTier(str(priority_tier))
+        )
+        resolved_inh_tier = (
+            inherited_tier
+            if (inherited_tier is None or isinstance(inherited_tier, PriorityTier))
+            else PriorityTier(str(inherited_tier))
+        )
+
+        resolved_demands: dict[str, int] = {}
+        pending_baseline: dict[str, int] = {}
+        for item, deficit in cleaned_deficits.items():
+            if item in self._observed_stock_items:
+                physical_stock = max(0, int(self._stock.get(item, 0)))
+                resolved_demands[item] = physical_stock + deficit
+            else:
+                resolved_demands[item] = deficit
+                pending_baseline[item] = deficit
+
+        self._decl_counter += 1
+        self._no_progress_tasks.discard(clean_tid)
+        self._declarations[clean_tid] = _TaskDemandDeclaration(
+            task_id=clean_tid,
+            demand_source=tdesc.demand_source,
+            demands=resolved_demands,
+            establishes_reservation=should_res,
+            require_full_completion=bool(require_full_completion),
+            reservation_rank_key=tuple(int(x) for x in reservation_rank_key),
+            wake_bundles=(),
+            decl_seq=self._decl_counter,
+            explicit_priority_tier=resolved_own_tier,
+            explicit_inherited_tier=resolved_inh_tier,
+            pending_baseline_deficits=pending_baseline,
+            unobserved_positive_deltas={},
+        )
+        return self.recompute()
+
+    def has_higher_priority_reservation(
+        self,
+        task_id: str,
+        *,
+        demand_source: str | None = None,
+        include_peer_group: bool = True,
+    ) -> bool:
+        """判断当前是否存在排在指定任务之前（更高优需求源或可选同组先序任务）的已生效库存预留（ADR-0022）。"""
+        plan = self._gap_plan
+        if plan is None or not plan.reservations_by_source:
+            return False
+        clean_tid = str(task_id or "").strip()
+        tdesc = self._registry.get_task(clean_tid)
+        my_ds = demand_source if demand_source is not None else (tdesc.demand_source if tdesc else None)
+        my_group = tdesc.priority_group if tdesc is not None else ""
+        active_dp = self._projection.factory.active_demand_priority
+        my_ds_rank = active_dp.index(my_ds) if (my_ds and my_ds in active_dp) else 10_000
+        my_own_tier = self._resolve_task_own_tier(clean_tid)
+
+        for other_tid, rmap in plan.reservations_by_source.items():
+            if other_tid == clean_tid:
+                continue
+            if not any(int(qty) > 0 for qty in rmap.values()):
+                continue
+            other_desc = self._registry.get_task(other_tid)
+            other_group = other_desc.priority_group if other_desc is not None else ""
+            if not include_peer_group and my_group and other_group == my_group:
+                continue
+            other_tier = self._resolve_task_own_tier(other_tid)
+            if other_tier.rank < my_own_tier.rank:
+                return True
+            if other_tier.rank > my_own_tier.rank:
+                continue
+            other_ds = other_desc.demand_source if other_desc is not None else None
+            other_ds_rank = (
+                active_dp.index(other_ds) if (other_ds and other_ds in active_dp) else 10_000
+            )
+            if other_ds_rank < my_ds_rank:
+                return True
+            if include_peer_group and other_ds_rank == my_ds_rank:
+                return True
+        return False
 
     def revoke_task_demands(self, task_id: str) -> TopologicalGapPlan:
         """立即撤销指定 `task_id` 在共享账本中的库存预留与需求缺口，并重算全量账本。"""

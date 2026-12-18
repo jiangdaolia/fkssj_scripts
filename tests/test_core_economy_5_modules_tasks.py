@@ -48,6 +48,7 @@ from backend.store.database import StateStore
 from backend.vision.calibration import REF_WIN_H, REF_WIN_W
 from backend.vision.ports import OcrLine
 from backend.vision.templates import VisionTemplateStore
+from tests.helpers.trade_port_fixtures import make_trade_port_frame as _make_trade_port_frame_tpl
 from backend.vision.testing import build_offline_platform_ports
 from tests.helpers.autonomous_stubs import FunctionTaskUnit
 
@@ -248,20 +249,13 @@ def _make_trade_port_frame(
     store: VisionTemplateStore,
     *,
     berth_crates: dict[int, list[str]],
+    with_shortage_modal: bool = False,
 ) -> np.ndarray:
-    frame = np.full((REF_WIN_H, REF_WIN_W, 3), (65, 55, 45), dtype=np.uint8)
-    _paste_anchor(frame, store, "trade_close_x")
-    berth_y = {1: (412, 455, 492), 2: (823, 866, 903), 3: (1234, 1277, 1314)}
-    crate_xs = (240, 378, 515, 653)
-    for b_idx, states in berth_crates.items():
-        cy, ny1, ny2 = berth_y[b_idx]
-        for c_idx, st in enumerate(states):
-            cx = crate_xs[c_idx]
-            if st == "loaded":
-                _paint_green_rect(frame, cx - 28, cy - 28, cx + 28, cy + 28)
-            elif st == "ready":
-                _paint_green_rect(frame, cx - 18, ny1 + 8, cx + 18, ny2 - 8)
-    return frame
+    return _make_trade_port_frame_tpl(
+        store,
+        berth_crates=berth_crates,
+        with_shortage_modal=with_shortage_modal,
+    )
 
 
 def _make_trade_crate_card_frame(store: VisionTemplateStore) -> np.ndarray:
@@ -283,7 +277,6 @@ async def test_cargo_three_berths_merged_port_visit_whole_ship_wake_and_single_b
     # 泊位 1：在港缺 2 箱（酒精×2 + 海藻酒×2，按钮 "全部交货 30:00"）
     # 泊位 2：在港缺 1 箱（酒精×2，按钮 "全部交货 08:00" -> 少缺箱且更紧迫，优先拿到现有 1 个酒精预留！）
     # 泊位 3：返航中且 OCR 给出明确时长 "返回时间: 00:15:00" -> 入 waiting_schedule(start_ms + 900_000) 且卡片 arrivalAt 有真值
-    f_card = _make_trade_crate_card_frame(tpl_store)
     # 第二次进港（仅泊位 1 被整船凑齐唤醒，泊位 2 已被我们模拟补齐或此处让泊位 1 单独缺 2 箱测试整船唤醒）：
     # 让泊位 2 先装满发船，泊位 1 缺 2 箱测试“半船不醒、整船才醒”，再单独验证同缺箱紧迫度预留排序！
     f_port_w1 = _make_trade_port_frame(
@@ -293,10 +286,31 @@ async def test_cargo_three_berths_merged_port_visit_whole_ship_wake_and_single_b
             2: ["loaded", "loaded", "loaded", "ready"],
         },
     )
+    f_port_w1_b2_done = _make_trade_port_frame(
+        tpl_store,
+        berth_crates={
+            1: ["loaded", "loaded", "shortage", "shortage"],
+            2: ["loaded", "loaded", "loaded", "loaded"],
+        },
+    )
+    f_port_w1_b1_short = _make_trade_port_frame(
+        tpl_store,
+        berth_crates={
+            1: ["loaded", "loaded", "shortage", "shortage"],
+            2: ["loaded", "loaded", "loaded", "loaded"],
+        },
+        with_shortage_modal=True,
+    )
     f_port_w2 = _make_trade_port_frame(
         tpl_store,
         berth_crates={
             1: ["loaded", "loaded", "ready", "ready"],
+        },
+    )
+    f_port_w2_done = _make_trade_port_frame(
+        tpl_store,
+        berth_crates={
+            1: ["loaded", "loaded", "loaded", "loaded"],
         },
     )
 
@@ -306,21 +320,19 @@ async def test_cargo_three_berths_merged_port_visit_whole_ship_wake_and_single_b
             # Visit 1 (合并处理 berth_1, berth_2, berth_3):
             ("v1_hud_in", f_hud),
             ("port_v1", f_port_w1),
-            ("b2_c3_card", f_card),
-            ("b2_c3_loaded", f_port_w1),
-            ("b1_c2_card", f_card),
-            ("b1_c3_card", f_card),
-            ("v1_port_wd0", f_port_w1),
+            ("b2_departed", f_port_w1_b2_done),
+            ("b2_departed_post", f_port_w1_b2_done),
+            ("b1_shortage_modal", f_port_w1_b1_short),
+            ("b1_after_close", f_port_w1_b2_done),
+            ("v1_port_wd0", f_port_w1_b2_done),
             ("v1_hud_wd", f_hud),
             ("v1_hud_exit", f_hud),
-            # Visit 2 (整船凑齐后仅唤醒 berth_1 进港装满 2 箱发船，顺手刷新无数字返航船 berth_2):
+            # Visit 2 (整船凑齐后仅唤醒 berth_1 进港 1 键全部交货发船):
             ("v2_hud_in", f_hud),
             ("port_v2", f_port_w2),
-            ("v2_b1_c2_card", f_card),
-            ("v2_b1_c2_loaded", f_port_w2),
-            ("v2_b1_c3_card", f_card),
-            ("v2_b1_c3_loaded", f_port_w2),
-            ("v2_port_wd0", f_port_w2),
+            ("v2_b1_departed", f_port_w2_done),
+            ("v2_b1_departed_post", f_port_w2_done),
+            ("v2_port_wd0", f_port_w2_done),
             ("v2_hud_wd", f_hud),
             ("v2_hud_exit", f_hud),
         ],
@@ -330,16 +342,21 @@ async def test_cargo_three_berths_merged_port_visit_whole_ship_wake_and_single_b
     )
     bundle.ocr.register("port_v1", "trade_berth_1_btn", [OcrLine("全部交货", 0.99)])
     bundle.ocr.register("port_v1", "trade_berth_2_btn", [OcrLine("全部交货", 0.99)])
-    bundle.ocr.register("port_v1", "trade_berth_3_btn", [OcrLine("返回时间: 00:15:00", 0.99)])
-    bundle.ocr.register("b2_c3_card", "trade_crate_detail", [OcrLine("烤鱼", 0.99), OcrLine("需要: 2/2", 0.99)])
-    bundle.ocr.register("b1_c2_card", "trade_crate_detail", [OcrLine("酒精", 0.99), OcrLine("需要: 1/3", 0.99)])
-    bundle.ocr.register("b1_c3_card", "trade_crate_detail", [OcrLine("海藻酒", 0.99), OcrLine("需要: 0/2", 0.99)])
+    bundle.ocr.register("port_v1", "trade_berth_3_band", [OcrLine("返回时间: 00:15:00", 0.99)])
+    bundle.ocr.register("b2_departed", "trade_berth_2_band", [OcrLine("返回中", 0.99)])
+    bundle.ocr.register("b2_departed_post", "trade_berth_2_band", [OcrLine("返回中", 0.99)])
+    bundle.ocr.register("b1_shortage_modal", "shortage_modal_title", [OcrLine("所需产品不足", 0.99)])
+    bundle.ocr.register(
+        "b1_shortage_modal",
+        "trade_shortage_list_b1_p1",
+        [OcrLine("酒精还需: 2", 0.99), OcrLine("海藻酒还需: 2", 0.99)],
+    )
 
     bundle.ocr.register("port_v2", "trade_berth_1_btn", [OcrLine("全部交货", 0.99)])
-    bundle.ocr.register("port_v2", "trade_berth_2_btn", [OcrLine("返回中", 0.99)])  # 无明确时长：严禁伪造船期
-    bundle.ocr.register("port_v2", "trade_berth_3_btn", [OcrLine("返回时间: 00:14:00", 0.99)])
-    bundle.ocr.register("v2_b1_c2_card", "trade_crate_detail", [OcrLine("酒精", 0.99), OcrLine("需要: 3/3", 0.99)])
-    bundle.ocr.register("v2_b1_c3_card", "trade_crate_detail", [OcrLine("海藻酒", 0.99), OcrLine("需要: 2/2", 0.99)])
+    bundle.ocr.register("port_v2", "trade_berth_2_band", [OcrLine("返回中", 0.99)])  # 无明确时长：严禁伪造船期
+    bundle.ocr.register("port_v2", "trade_berth_3_band", [OcrLine("返回时间: 00:14:00", 0.99)])
+    bundle.ocr.register("v2_b1_departed", "trade_berth_1_band", [OcrLine("返回中", 0.99)])
+    bundle.ocr.register("v2_b1_departed_post", "trade_berth_1_band", [OcrLine("返回中", 0.99)])
 
     reg = ModuleRegistry([IslandCargoModule()])
     cfg = _clone_default_desired_config()
@@ -362,7 +379,7 @@ async def test_cargo_three_berths_merged_port_visit_whole_ship_wake_and_single_b
     ctx.post_click_settle_s = 0.0
     ctx.ship_depart_settle_s = 0.5
     ledger = SharedResourceLedger(registry=reg, projection=proj, desired_config=cfg, degradation=ctx.degradation)
-    ledger.set_inventory_snapshot(stock={"烤鱼": 2, "酒精": 0, "海藻酒": 0})
+    ledger.set_inventory_snapshot(stock={"烤鱼": 2, "酒精": 1, "海藻酒": 0})
     scheduler = TaskScheduler(registry=reg, ledger=ledger, clock_fn=bundle.clock.now_ms)
     await scheduler.hydrate(ctx)
     scheduler.mark_ledger_fresh()
@@ -380,7 +397,7 @@ async def test_cargo_three_berths_merged_port_visit_whole_ship_wake_and_single_b
     open_port_clicks = [c for c in bundle.raw_input.clicks if "open_port" in c.label]
     assert len(open_port_clicks) == 1
 
-    # 实机 OCR 在 b1_c2_card 读到 "需要: 1/3" (owned=1 != 账本旧值 0) -> 立刻覆写真值并锁定酒精×1 预留！
+    # 弹窗读出「酒精还需: 2」+ 账本已观测库存 1 -> 自动折算总需求 3 并锁定酒精×1 预留！
     assert ledger.stock["酒精"] == 1
     assert ledger.gap_plan is not None
     assert ledger.gap_plan.reservations_by_source["island.cargo:berth_1"] == {"酒精": 1}
@@ -421,7 +438,8 @@ async def test_cargo_three_berths_merged_port_visit_whole_ship_wake_and_single_b
     v_b3_refreshed = scheduler.get_task_view("island.cargo:berth_3", now_ms=bundle.clock.now_ms())
     assert v_b3_refreshed.state is TaskState.WAITING and v_b3_refreshed.wake_at_ms == v_b3.wake_at_ms
     daily_after = store.get_real_engine_daily_ledger(account_id, now_ms=bundle.clock.now_ms())
-    assert daily_after["cargoLoadsCompleted"] == 3
+    # ADR-0022: 每日装货上限按批量装货请求计 1 次（berth_2 1 批 + berth_1 1 批 = 2 次）
+    assert daily_after["cargoLoadsCompleted"] == 2
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
     # --- Part B: 同缺箱按紧迫度->泊位号分配预留 + 单泊位异常仅降级该泊位不连坐同面板健康泊位 ---
@@ -433,13 +451,23 @@ async def test_cargo_three_berths_merged_port_visit_whole_ship_wake_and_single_b
             3: ["loaded", "loaded", "loaded", "shortage"],
         },
     )
+    f_port_iso_short = _make_trade_port_frame(
+        tpl_store,
+        berth_crates={
+            1: ["loaded", "loaded", "loaded", "shortage"],
+            2: ["loaded", "loaded", "loaded", "shortage"],
+            3: ["loaded", "loaded", "loaded", "shortage"],
+        },
+        with_shortage_modal=True,
+    )
     bundle_iso = build_offline_platform_ports(
         frames=[
             ("iso_hud_in", f_hud),
             ("port_iso", f_port_iso),
             ("iso_b3_claimed", f_port_iso),
-            ("iso_b2_c3", f_card),
-            ("iso_b1_c3", f_card),
+            ("iso_b2_shortage", f_port_iso_short),
+            ("iso_b1_shortage", f_port_iso_short),
+            ("iso_b1_after_close", f_port_iso),
             ("iso_port_wd0", f_port_iso),
             ("iso_hud_wd", f_hud),
             ("iso_hud_exit", f_hud),
@@ -457,10 +485,14 @@ async def test_cargo_three_berths_merged_port_visit_whole_ship_wake_and_single_b
                 return [OcrLine("全部交货 05:00", 0.99)]  # 同缺 1 箱但剩余时间更紧迫 -> 优先排序！
             if roi_name == "trade_berth_3_btn":
                 return [OcrLine("收货", 0.99)]
-        if frame_id == "iso_b1_c3" and roi_name == "trade_crate_detail":
-            return [OcrLine("酒精", 0.99), OcrLine("需要: 1/2", 0.99)]
-        if frame_id == "iso_b2_c3" and roi_name == "trade_crate_detail":
-            raise ValueError("模拟 2 号泊位货箱详情 OCR 崩溃")
+        if frame_id == "iso_b3_claimed" and roi_name == "trade_berth_3_btn":
+            return [OcrLine("返回中", 0.99)]
+        if frame_id == "iso_b2_shortage" and roi_name == "shortage_modal_title":
+            raise ValueError("模拟 2 号泊位缺口弹窗 OCR 崩溃")
+        if frame_id == "iso_b1_shortage" and roi_name == "shortage_modal_title":
+            return [OcrLine("所需产品不足", 0.99)]
+        if frame_id == "iso_b1_shortage" and roi_name == "trade_shortage_list_b1_p1":
+            return [OcrLine("酒精还需: 1", 0.99)]
         return []
 
     bundle_iso.ocr._resolver = _iso_ocr_resolver
@@ -794,7 +826,11 @@ async def test_guild_and_resident_progress_driven_multi_round_instant_loop_caps_
         tpl_store,
         berth_crates={1: ["loaded", "loaded", "loaded", "shortage"]},
     )
-    f_card_r_setup = _make_trade_crate_card_frame(tpl_store)
+    f_port_r_shortage = _make_trade_port_frame(
+        tpl_store,
+        berth_crates={1: ["loaded", "loaded", "loaded", "shortage"]},
+        with_shortage_modal=True,
+    )
     f_res_seed_reserved = _make_resident_order_frame(tpl_store, [("小麦种子", False)], green_submit=True)
     f_res_blocked_skip = _make_resident_order_frame(tpl_store, [("酒精", True)], green_submit=False)
     f_res_wine_short = _make_resident_order_frame(tpl_store, [("海藻酒", True)], green_submit=False)
@@ -806,10 +842,11 @@ async def test_guild_and_resident_progress_driven_multi_round_instant_loop_caps_
 
     bundle_r = build_offline_platform_ports(
         frames=[
-            # Trade Visit: berth_1 锁定 小麦种子×4 预留，berth_2/3 返航定时等待
+            # Trade Visit: berth_1 点全部交货弹所需产品不足(还需 2) + 已有 4 -> 锁定 小麦种子×4 预留，berth_2/3 返航定时等待
             ("r_port_hud_in", f_hud_s3),
             ("r_port_setup", f_port_r_setup),
-            ("r_port_b1_c3", f_card_r_setup),
+            ("r_port_b1_short", f_port_r_shortage),
+            ("r_port_after_close", f_port_r_setup),
             ("r_port_wd0", f_port_r_setup),
             ("r_port_hud_wd", f_hud_s3),
             ("r_port_hud_exit", f_hud_s3),
@@ -864,9 +901,10 @@ async def test_guild_and_resident_progress_driven_multi_round_instant_loop_caps_
         start_wall_ms=start_ms,
     )
     bundle_r.ocr.register("r_port_setup", "trade_berth_1_btn", [OcrLine("全部交货", 0.99)])
-    bundle_r.ocr.register("r_port_setup", "trade_berth_2_btn", [OcrLine("返回时间: 01:00:00", 0.99)])
-    bundle_r.ocr.register("r_port_setup", "trade_berth_3_btn", [OcrLine("返回时间: 01:00:00", 0.99)])
-    bundle_r.ocr.register("r_port_b1_c3", "trade_crate_detail", [OcrLine("小麦种子", 0.99), OcrLine("需要: 4/6", 0.99)])
+    bundle_r.ocr.register("r_port_setup", "trade_berth_2_band", [OcrLine("返回时间: 01:00:00", 0.99)])
+    bundle_r.ocr.register("r_port_setup", "trade_berth_3_band", [OcrLine("返回时间: 01:00:00", 0.99)])
+    bundle_r.ocr.register("r_port_b1_short", "shortage_modal_title", [OcrLine("所需产品不足", 0.99)])
+    bundle_r.ocr.register("r_port_b1_short", "trade_shortage_list_b1_p1", [OcrLine("小麦种子还需: 2", 0.99)])
     bundle_r.ocr.register(None, "resident_slot_count", [OcrLine("1", 0.99)])
     for fid in ("r_v1_t0", "r_v2_t0", "r_v3_t0", "r_v4_t0"):
         bundle_r.ocr.register(fid, "resident_slot_0", [OcrLine("4/2", 0.99)])
@@ -969,7 +1007,11 @@ async def test_farm_and_factory_bootstrap_bounded_cascades_ocr_override_and_five
         tpl_store,
         berth_crates={1: ["loaded", "loaded", "shortage", "shortage"]},
     )
-    crate_card = _make_trade_crate_card_frame(tpl_store)
+    port_shortage_panel = _make_trade_port_frame(
+        tpl_store,
+        berth_crates={1: ["loaded", "loaded", "shortage", "shortage"]},
+        with_shortage_modal=True,
+    )
     cities_no_rec = _make_alliance_cities_frame(tpl_store, has_recommended_city=False)
     res_skip_frame = _make_resident_order_frame(tpl_store, [("酒精", True)], green_submit=False)
 
@@ -980,7 +1022,6 @@ async def test_farm_and_factory_bootstrap_bounded_cascades_ocr_override_and_five
         "fac_phase": "collect",
         "fac_step": 0,
         "selected_recipe": "",
-        "crate_idx": 0,
         "farm_mature": 1,
         "farm_empty": 2,
         "corn_seeds": 0,
@@ -1009,9 +1050,9 @@ async def test_farm_and_factory_bootstrap_bounded_cascades_ocr_override_and_five
         elif sc == "trade_port":
             img = port_panel
             fid = "trade_port"
-        elif sc == "trade_crate":
-            img = crate_card
-            fid = f"trade_crate_{ui_state['crate_idx']}"
+        elif sc == "trade_shortage":
+            img = port_shortage_panel
+            fid = "trade_shortage"
         elif sc == "guild_cities":
             img = cities_no_rec
             fid = "guild_cities"
@@ -1049,10 +1090,9 @@ async def test_farm_and_factory_bootstrap_bounded_cascades_ocr_override_and_five
             ui_state["corn_seeds"] += 1
         elif "open_port" in label:
             ui_state["screen"] = "trade_port"
-        elif "open_crate_b1_c" in label:
-            ui_state["screen"] = "trade_crate"
-            ui_state["crate_idx"] = int(label.rsplit("_c", 1)[-1])
-        elif "dismiss_crate_" in label or "load_crate_" in label:
+        elif "load_all_b1" in label:
+            ui_state["screen"] = "trade_shortage"
+        elif "shortage_close_b1" in label:
             ui_state["screen"] = "trade_port"
         elif "close_port" in label:
             ui_state["screen"] = "hud"
@@ -1126,12 +1166,12 @@ async def test_farm_and_factory_bootstrap_bounded_cascades_ocr_override_and_five
 
         if roi_name == "trade_berth_1_btn":
             return [OcrLine("全部交货", 0.99)]
-        if roi_name in ("trade_berth_2_btn", "trade_berth_3_btn"):
+        if roi_name in ("trade_berth_2_band", "trade_berth_3_band"):
             return [OcrLine("返回时间: 01:00:00", 0.99)]
-        if frame_id == "trade_crate_2" and roi_name == "trade_crate_detail":
-            return [OcrLine("衣服", 0.99), OcrLine("需要: 0/2", 0.99)]
-        if frame_id == "trade_crate_3" and roi_name == "trade_crate_detail":
-            return [OcrLine("玉米", 0.99), OcrLine("需要: 0/15", 0.99)]
+        if frame_id == "trade_shortage" and roi_name == "shortage_modal_title":
+            return [OcrLine("所需产品不足", 0.99)]
+        if frame_id == "trade_shortage" and roi_name == "trade_shortage_list_b1_p1":
+            return [OcrLine("衣服还需: 2", 0.99), OcrLine("玉米还需: 15", 0.99)]
         if roi_name == "resident_slot_count":
             return [OcrLine("1", 0.99)]
         if roi_name == "resident_slot_0":
@@ -1422,7 +1462,7 @@ async def test_bounded_three_tier_factory_cascade_and_live_ocr_stock_override_co
 
     bundle.ocr._resolver = _ocr_resolver
 
-    # 让 1 号泊位仅缺衣服×2，2 号泊位缺防风门窗×1 + 布匹×1 + 玉米×5
+    # 让 1 号泊位仅缺木板×2，2 号泊位缺防风门窗×1 + 布匹×1 + 玉米×5
     port_b1_b2 = _make_trade_port_frame(
         tpl_store,
         berth_crates={
@@ -1430,7 +1470,21 @@ async def test_bounded_three_tier_factory_cascade_and_live_ocr_stock_override_co
             2: ["loaded", "shortage", "shortage", "shortage"],
         },
     )
-    # 泊位 3 返航中
+    port_b1_b2_short = _make_trade_port_frame(
+        tpl_store,
+        berth_crates={
+            1: ["loaded", "loaded", "shortage", "loaded"],
+            2: ["loaded", "shortage", "shortage", "shortage"],
+        },
+        with_shortage_modal=True,
+    )
+    port_b1_departed = _make_trade_port_frame(
+        tpl_store,
+        berth_crates={
+            1: ["loaded", "loaded", "loaded", "loaded"],
+            2: ["loaded", "shortage", "shortage", "shortage"],
+        },
+    )
     port_b1_b2_raw = port_b1_b2
 
     def _dyn_capture_v2():
@@ -1445,11 +1499,15 @@ async def test_bounded_three_tier_factory_cascade_and_live_ocr_stock_override_co
             img = fac_panel
             fid = f"fac_{ui_state['fac_phase']}_{ui_state['fac_step']}"
         elif sc == "trade_port":
-            img = port_b1_b2_raw if ui_state["b1_visits"] <= 1 else port_b1_ready
-            fid = f"trade_port_v{ui_state['b1_visits']}"
-        elif sc == "trade_crate":
-            img = crate_card
-            fid = f"trade_crate_{ui_state['last_crate_label']}"
+            if ui_state.get("b1_departed"):
+                img = port_b1_departed
+                fid = "trade_port_b1_departed"
+            else:
+                img = port_b1_b2_raw if ui_state["b1_visits"] <= 1 else port_b1_ready
+                fid = f"trade_port_v{ui_state['b1_visits']}"
+        elif sc == "trade_shortage":
+            img = port_b1_b2_short
+            fid = f"trade_shortage_b{ui_state.get('shortage_berth', 1)}"
         return type(base)(
             frame_bgr=img,
             timestamp_s=base.timestamp_s,
@@ -1461,26 +1519,44 @@ async def test_bounded_three_tier_factory_cascade_and_live_ocr_stock_override_co
     bundle.window.capture_frame = _dyn_capture_v2  # type: ignore[method-assign]
 
     def _track_click_v2(x: float, y: float, *, safe_radius_px: float | None = None, label: str = "") -> None:
-        if "open_crate_b" in label:
-            ui_state["last_crate_label"] = label.split("open_crate_", 1)[-1]
+        if "load_all_b1" in label:
+            if ui_state["b1_visits"] <= 1:
+                ui_state["screen"] = "trade_shortage"
+                ui_state["shortage_berth"] = 1
+            else:
+                ui_state["b1_departed"] = True
+                ui_state["screen"] = "trade_port"
+            orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
+            return
+        if "load_all_b2" in label:
+            ui_state["screen"] = "trade_shortage"
+            ui_state["shortage_berth"] = 2
+            orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
+            return
+        if "shortage_close_b" in label:
+            ui_state["screen"] = "trade_port"
+            orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
+            return
         _track_click(x, y, safe_radius_px=safe_radius_px, label=label)
 
     bundle.raw_input.click = _track_click_v2  # type: ignore[method-assign]
 
     def _ocr_resolver_v2(_roi_bgr: Any, frame_id: str | None, roi_name: str | None, _bbox: Any) -> list[OcrLine]:
-        if roi_name == "trade_crate_detail" and frame_id is not None:
-            if ui_state["b1_visits"] == 1:
-                if frame_id.endswith("b1_c2"):
-                    return [OcrLine("木板", 0.99), OcrLine("需要: 0/2", 0.99)]
-                if frame_id.endswith("b2_c1"):
-                    return [OcrLine("防风门窗", 0.99), OcrLine("需要: 0/1", 0.99)]
-                if frame_id.endswith("b2_c2"):
-                    return [OcrLine("布匹", 0.99), OcrLine("需要: 0/1", 0.99)]
-                if frame_id.endswith("b2_c3"):
-                    return [OcrLine("玉米", 0.99), OcrLine("需要: 0/5", 0.99)]
-            else:
-                if frame_id.endswith("b1_c2"):
-                    return [OcrLine("木板", 0.99), OcrLine("库存: 2/2", 0.99)]
+        if frame_id and frame_id.startswith("trade_shortage"):
+            if roi_name == "shortage_modal_title":
+                return [OcrLine("所需产品不足", 0.99)]
+            if roi_name == "trade_shortage_list_b1_p1":
+                return [OcrLine("木板还需: 2", 0.99)]
+            if roi_name == "trade_shortage_list_b2_p1":
+                return [
+                    OcrLine("防风门窗还需: 1", 0.99),
+                    OcrLine("布匹还需: 1", 0.99),
+                    OcrLine("玉米还需: 5", 0.99),
+                ]
+        if frame_id == "trade_port_b1_departed" and roi_name == "trade_berth_1_band":
+            return [OcrLine("返回中", 0.99)]
+        if roi_name == "trade_berth_1_btn" and frame_id == "trade_port_b1_departed":
+            return []
         return _ocr_resolver(_roi_bgr, frame_id, roi_name, _bbox)
 
     bundle.ocr._resolver = _ocr_resolver_v2
@@ -1852,7 +1928,12 @@ async def test_medium_duration_tasks_soft_preemption_checkpoints_safe_exit_and_a
         if sc == "factory":
             img = fac_panel
         elif sc == "trade_port":
-            img = port_2_ready if ui_rest["cargo_loaded"] == 0 else port_1_left
+            if ui_rest["cargo_loaded"] == 0:
+                img = port_2_ready
+            elif ui_rest["cargo_loaded"] == 1:
+                img = port_1_left
+            else:
+                img = port_1_left
         elif sc == "trade_crate":
             img = crate_card
         elif sc == "resident":
@@ -1864,7 +1945,7 @@ async def test_medium_duration_tasks_soft_preemption_checkpoints_safe_exit_and_a
         return type(base)(
             frame_bgr=img,
             timestamp_s=base.timestamp_s,
-            frame_id=sc,
+            frame_id=f"{sc}_{ui_rest['cargo_loaded']}" if sc == "trade_port" else sc,
             geometry=base.geometry,
             sidebar_expanded=False,
         )
@@ -1884,9 +1965,7 @@ async def test_medium_duration_tasks_soft_preemption_checkpoints_safe_exit_and_a
                 bundle_rest.clock.advance(60.0)
         elif "open_port" in label:
             ui_rest["screen"] = "trade_port"
-        elif "open_crate_b1_" in label:
-            ui_rest["screen"] = "trade_crate"
-        elif "load_crate_b1_" in label:
+        elif "load_all_b1" in label:
             ui_rest["cargo_loaded"] += 1
             ui_rest["screen"] = "trade_port"
             if ui_rest["cargo_loaded"] == 1:
@@ -1916,7 +1995,7 @@ async def test_medium_duration_tasks_soft_preemption_checkpoints_safe_exit_and_a
 
     bundle_rest.raw_input.click = _click_rest  # type: ignore[method-assign]
 
-    def _ocr_rest(_roi: Any, _fid: str | None, roi_name: str | None, _bb: Any) -> list[OcrLine]:
+    def _ocr_rest(_roi: Any, fid: str | None, roi_name: str | None, _bb: Any) -> list[OcrLine]:
         if roi_name == "factory_title":
             return [OcrLine("材料厂 4级", 0.99)]
         if roi_name == "factory_slot1_countdown":
@@ -1924,12 +2003,13 @@ async def test_medium_duration_tasks_soft_preemption_checkpoints_safe_exit_and_a
         if roi_name == "factory_claimable":
             return [OcrLine("可领取", 0.99)]
         if roi_name == "trade_berth_1_btn":
+            if ui_rest["cargo_loaded"] >= 2:
+                return []
             return [OcrLine("全部交货", 0.99)]
-        if roi_name in ("trade_berth_2_btn", "trade_berth_3_btn"):
+        if roi_name == "trade_berth_1_band" and ui_rest["cargo_loaded"] >= 2:
+            return [OcrLine("返回中", 0.99)]
+        if roi_name in ("trade_berth_2_band", "trade_berth_3_band"):
             return [OcrLine("返回时间: 01:00:00", 0.99)]
-        if roi_name == "trade_crate_detail":
-            rem_alc = max(2, 4 - ui_rest["cargo_loaded"] * 2)
-            return [OcrLine("酒精", 0.99), OcrLine(f"库存: {rem_alc}/2", 0.99)]
         if roi_name == "resident_slot_count":
             return [OcrLine("1", 0.99)]
         if roi_name == "resident_slot_0":

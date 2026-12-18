@@ -79,6 +79,7 @@ from tests.helpers.task_contract_matrix import (
     synthesize_clean_hud_frame,
     synthesize_non_hud_frame,
 )
+from tests.helpers.trade_port_fixtures import make_trade_port_frame
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
@@ -125,10 +126,6 @@ def _paste_anchor(frame: np.ndarray, store: VisionTemplateStore, anchor_name: st
     frame[y1 : y1 + th, x1 : x1 + tw] = anchor.image_bgr
 
 
-def _paint_green_rect(frame: np.ndarray, x1: int, y1: int, x2: int, y2: int) -> None:
-    frame[y1:y2, x1:x2] = (30, 220, 30)
-
-
 def _paint_red_crop_bar_row(frame_bgr: np.ndarray, slot_idx: int) -> None:
     """在左上角农作物栏指定行槽下绘制实机同款满仓红条（RGB≈(207, 69, 68)）。"""
     rx1, ry1, rx2, ry2 = FARM_TOPLEFT_CROP_BAR_ROI
@@ -145,19 +142,7 @@ def _make_trade_port_frame(
     *,
     berth_crates: dict[int, list[str]],
 ) -> np.ndarray:
-    frame = np.full((REF_WIN_H, REF_WIN_W, 3), (65, 55, 45), dtype=np.uint8)
-    _paste_anchor(frame, store, "trade_close_x")
-    berth_y = {1: (412, 455, 492), 2: (823, 866, 903), 3: (1234, 1277, 1314)}
-    crate_xs = (240, 378, 515, 653)
-    for b_idx, states in berth_crates.items():
-        cy, ny1, ny2 = berth_y[b_idx]
-        for c_idx, st in enumerate(states):
-            cx = crate_xs[c_idx]
-            if st == "loaded":
-                _paint_green_rect(frame, cx - 28, cy - 28, cx + 28, cy + 28)
-            elif st == "ready":
-                _paint_green_rect(frame, cx - 18, ny1 + 8, cx + 18, ny2 - 8)
-    return frame
+    return make_trade_port_frame(store, berth_crates=berth_crates)
 
 
 def _assert_global_safety_audit(
@@ -269,7 +254,7 @@ class _AutoPlantingWorldSimulator:
         self.trade_visits = 0
 
         # UI 屏幕状态机
-        self.screen = "hud"  # hud | farm | factory | trade_port | trade_crate
+        self.screen = "hud"  # hud | farm | factory | trade_port | trade_crate | trade_shortage
         self.factory_idx = 0
         self.last_factory_item = ""
         self.last_factory_action = ""
@@ -298,6 +283,8 @@ class _AutoPlantingWorldSimulator:
         )
         self.f_trade_crate = np.full((REF_WIN_H, REF_WIN_W, 3), (70, 62, 54), dtype=np.uint8)
         _paste_anchor(self.f_trade_crate, tpl_store, "trade_close_x")
+        self.f_trade_shortage = np.full((REF_WIN_H, REF_WIN_W, 3), (70, 62, 54), dtype=np.uint8)
+        _paste_anchor(self.f_trade_shortage, tpl_store, "shortage_modal_close_x")
 
         self.bundle = build_offline_platform_ports(
             frames=[("hud", self.f_hud)],
@@ -378,6 +365,9 @@ class _AutoPlantingWorldSimulator:
             elif sim.screen == "factory":
                 img = sim.f_factory
                 fid = f"fac_{sim.current_building()}_{sim.last_factory_item}"
+            elif sim.screen == "trade_shortage":
+                img = sim.f_trade_shortage
+                fid = "trade_shortage"
             elif sim.screen == "trade_crate":
                 img = sim.f_trade_crate
                 fid = "trade_crate"
@@ -403,7 +393,7 @@ class _AutoPlantingWorldSimulator:
             # 农田进出场
             if label.startswith("task:open_farm") or label.startswith("task:farm:open"):
                 sim.screen = "farm"
-            elif (
+            elif not label.startswith("task:trade:") and (
                 label in ("task:close_farm", "task:farm:close", "task:farm:recover_shortage")
                 or "dismiss_" in label
                 or "wrong_building_" in label
@@ -473,10 +463,23 @@ class _AutoPlantingWorldSimulator:
                         sim.seed_queued_history.append(item)
                         sim.last_factory_action = f"queued:{item}"
 
-            # 贸易港口进出场与装货
+            # 贸易港口进出场与装货（ADR-0022 两阶段全部交货 + 单箱回退双契约）
             elif "trade:open_port" in label:
                 sim.screen = "trade_port"
                 sim.trade_visits += 1
+            elif "trade:load_all_b1" in label or "trade:probe_shortage_b1" in label:
+                if (
+                    sim.trade_demand_crop
+                    and sim.crop_stock.get(sim.trade_demand_crop, 0) >= sim.trade_demand_qty
+                ):
+                    sim.crop_stock[sim.trade_demand_crop] -= sim.trade_demand_qty
+                    sim.red_bar_full_crops.discard(sim.trade_demand_crop)
+                    sim.trade_loaded = True
+                    sim.screen = "trade_port"
+                else:
+                    sim.screen = "trade_shortage"
+            elif "trade:shortage_close" in label or "trade:withdraw_shortage" in label:
+                sim.screen = "trade_port"
             elif "trade:open_crate" in label:
                 sim.screen = "trade_crate"
             elif "trade:dismiss_crate" in label or "trade:withdraw_dismiss" in label:
@@ -693,12 +696,30 @@ class _AutoPlantingWorldSimulator:
                     return []
                 return []
 
+            if sim.screen == "trade_shortage":
+                if roi_name == "shortage_modal_title":
+                    return [OcrLine("所需产品不足", 0.99)]
+                if roi_name and roi_name.startswith("trade_shortage_list") and sim.trade_demand_crop:
+                    owned = sim.crop_stock.get(sim.trade_demand_crop, 0)
+                    deficit = max(0, sim.trade_demand_qty - owned)
+                    if deficit > 0:
+                        return [
+                            OcrLine(f"{sim.trade_demand_crop}还需:", 0.99),
+                            OcrLine(str(deficit), 0.99),
+                        ]
+                return []
+
             if sim.screen in ("trade_port", "trade_crate"):
-                if roi_name == "trade_berth_1_btn":
+                if roi_name in ("trade_berth_1_btn", "trade_berth_1_band"):
                     if sim.trade_loaded or not sim.trade_demand_crop:
                         return [OcrLine("返回时间: 01:00:00", 0.99)]
                     return [OcrLine("全部交货", 0.99)]
-                if roi_name in ("trade_berth_2_btn", "trade_berth_3_btn"):
+                if roi_name in (
+                    "trade_berth_2_btn",
+                    "trade_berth_2_band",
+                    "trade_berth_3_btn",
+                    "trade_berth_3_band",
+                ):
                     return [OcrLine("返回时间: 01:00:00", 0.99)]
                 if roi_name == "trade_crate_detail" and sim.trade_demand_crop:
                     owned = sim.crop_stock.get(sim.trade_demand_crop, 0)
