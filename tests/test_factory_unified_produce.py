@@ -1,14 +1,16 @@
-"""统一 `island.factory:produce` 4 步执行闭环端到端集成测试（Issue #158 / ADR-0020）。
+"""统一 `island.factory:produce` 4 步执行闭环端到端集成测试（Issue #158 / #159 / ADR-0020）。
 
-覆盖 8 大核心场景：
+覆盖 10 大核心场景：
 1. 订单 + 水位合并（订单高优且单件 >5 分钟也只排 1 个并记录 `next_claim_at_ms`）；
 2. 短耗时动态重算混排至 >5 分钟（已知耗时 0 等待不等 5 秒）；
 3. 第 1 槽未知等 5 秒（出队转永久秒产原地补满 vs 5 秒后仍在队列算 `remaining_s + 5.0` 入当日表再 0 等待续排）；
 4. 第 2 槽遇未知排 1 个即停，`next_claim_at_ms` 停在前面已知部分完工；
 5. 按详情卡消耗精准定向回补（消耗别厂秒产定向回补 + 本厂空位补秒产至 6/6；未消耗秒产零额外绕厂）；
 6. 玩家手排非空厂绝不取消原队 + 记录 `next_claim_at_ms` + 空位补秒产至 6/6 + 人工退让清动态层重扫；
-7. 未到全厂最早 `next_claim_at_ms` 且无空厂可做时 0 点击跳过并返回 `min(next_claim_at_ms)` 定点唤醒；
-8. 配置监听路径（`keepStock` / `freshWaterStock`）与卡片投影完整无遗漏。
+7. 未到全厂最早 `next_claim_at_ms` 且无空厂/空位秒产可做时 0 点击跳过并返回 `min(next_claim_at_ms)` 定点唤醒；
+8. 配置监听路径（`keepStock` / `freshWaterStock`）与卡片投影完整无遗漏；
+9. 玩家手排多槽（2 个已知短耗时 2 分钟 + 3 分钟；1 个已知短/长耗时 + 1 个未知项）的 `next_claim_at_ms` 推算与不取消原队；
+10. 多厂全链路闭环（第 3 步先排无秒产厂 → 消耗别厂秒产定向回补 → 最后排带秒产厂并本厂空位补秒产 → 退出后全厂 `min(next_claim_at_ms)` 0 点击跳过）。
 """
 
 from __future__ import annotations
@@ -709,3 +711,239 @@ def test_unified_descriptor_config_paths_and_card_without_idle_restock() -> None
     assert card.card_name == "工厂"
     assert card.overview["summary"]["idleRestockedTotal"] == 5
     assert any(kv["label"] == "备货补库" and "5" in kv["value"] for kv in card.kv_list)
+
+
+def test_unified_player_manual_multi_slot_next_claim_estimation_and_no_cancel() -> None:
+    """场景 9：玩家手排多槽的 `next_claim_at_ms` 精确推算与绝不取消原队：
+    (A) 2 个已知短耗时（2 分钟 + 3 分钟）累加为 5 分钟，空位补本厂秒产至 6/6 不拉长领取时间；
+    (B) 1 个已知短耗时（2 分钟）+ 1 个未知项，遇未知槽止步停在第 1 槽 2 分钟；
+    (C) 1 个已知长耗时（10 分钟）+ 1 个未知项，停在第 1 槽 10 分钟。
+    """
+    init_stock = {
+        "碎布": 2000,
+        "海藻": 2000,
+        "木材": 2000,
+        "塑料": 2000,
+        "布匹": 45,  # 本厂已知秒产，低于水位 50
+        "长绳": 10,
+        "粗纸": 10,
+    }
+
+    # --- (A) 玩家手排：槽 1 长绳(剩余 120s) + 槽 2 粗纸(当日已知 180s) -> 累加 300s，空位补 4 个布匹至 6/6 ---
+    unit_a, reg_a, harness_a, sim_a = _build_unified_produce_sim(
+        ring=[("材料厂", 3)],
+        initial_stock=init_stock,
+        item_real_durations_s={"布匹": 0.0, "长绳": 120.0, "粗纸": 180.0},
+        initial_queues={"材料厂": [("长绳", 120.0), ("粗纸", 300.0)]},
+        keep_stock=50,
+    )
+    fp_a = resolve_factory_progress_state(harness_a.ctx)
+    fp_a.permanent.permanent_instant_items.add("布匹")
+    fp_a.daily.daily_non_instant_items.update({"长绳", "粗纸"})
+    fp_a.daily.observed_effective_durations_s["长绳"] = 120.0
+    fp_a.daily.observed_effective_durations_s["粗纸"] = 180.0
+
+    t0_a_ms = harness_a.ctx.now_ms()
+    runner_a = StandaloneTaskRunner(registry=reg_a, executor=harness_a.executor)
+    rep_a = asyncio.run(
+        runner_a.run_task_unit(
+            unit_a,
+            harness_a.ctx,
+            no_deps=True,
+            inject_stock=init_stock,
+        )
+    )
+    assert rep_a.ok is True
+    q_a = [it for it, _ in sim_a["queues"]["材料厂"]]
+    # 绝不取消玩家手排的 2 槽，余下 4 槽填满本厂秒产布匹至 6/6
+    assert q_a[:2] == ["长绳", "粗纸"]
+    assert q_a[2:] == ["布匹", "布匹", "布匹", "布匹"]
+    assert len(q_a) == 6
+    b_state_a = fp_a.dynamic.buildings["材料厂"]
+    assert b_state_a.queue_slots == ("长绳", "粗纸", "布匹", "布匹", "布匹", "布匹")
+    assert b_state_a.next_claim_at_ms is not None
+    delta_a_s = (b_state_a.next_claim_at_ms - t0_a_ms) / 1000.0
+    assert 295.0 <= delta_a_s <= 305.0
+
+    # --- (B) 玩家手排：槽 1 长绳(已知 120s) + 槽 2 粗纸(耗时未知) -> 遇未知止步，停在第 1 槽 120s ---
+    unit_b, reg_b, harness_b, sim_b = _build_unified_produce_sim(
+        ring=[("材料厂", 3)],
+        initial_stock=init_stock,
+        item_real_durations_s={"布匹": 0.0, "长绳": 120.0, "粗纸": 900.0},
+        initial_queues={"材料厂": [("长绳", 120.0), ("粗纸", 1020.0)]},
+        keep_stock=50,
+    )
+    fp_b = resolve_factory_progress_state(harness_b.ctx)
+    fp_b.permanent.permanent_instant_items.add("布匹")
+    fp_b.daily.daily_non_instant_items.add("长绳")
+    fp_b.daily.observed_effective_durations_s["长绳"] = 120.0
+
+    t0_b_ms = harness_b.ctx.now_ms()
+    runner_b = StandaloneTaskRunner(registry=reg_b, executor=harness_b.executor)
+    rep_b = asyncio.run(
+        runner_b.run_task_unit(
+            unit_b,
+            harness_b.ctx,
+            no_deps=True,
+            inject_stock=init_stock,
+        )
+    )
+    assert rep_b.ok is True
+    q_b = [it for it, _ in sim_b["queues"]["材料厂"]]
+    assert q_b[:2] == ["长绳", "粗纸"]
+    assert q_b[2:] == ["布匹", "布匹", "布匹", "布匹"]
+    b_state_b = fp_b.dynamic.buildings["材料厂"]
+    assert b_state_b.next_claim_at_ms is not None
+    delta_b_s = (b_state_b.next_claim_at_ms - t0_b_ms) / 1000.0
+    assert 115.0 <= delta_b_s <= 125.0
+
+    # --- (C) 玩家手排：槽 1 长绳(已知长耗时 600s) + 槽 2 粗纸(耗时未知) -> 停在第 1 槽 600s ---
+    unit_c, reg_c, harness_c, sim_c = _build_unified_produce_sim(
+        ring=[("材料厂", 3)],
+        initial_stock=init_stock,
+        item_real_durations_s={"布匹": 0.0, "长绳": 600.0, "粗纸": 900.0},
+        initial_queues={"材料厂": [("长绳", 600.0), ("粗纸", 1500.0)]},
+        keep_stock=50,
+    )
+    fp_c = resolve_factory_progress_state(harness_c.ctx)
+    fp_c.permanent.permanent_instant_items.add("布匹")
+    fp_c.daily.daily_non_instant_items.add("长绳")
+    fp_c.daily.observed_effective_durations_s["长绳"] = 600.0
+
+    t0_c_ms = harness_c.ctx.now_ms()
+    runner_c = StandaloneTaskRunner(registry=reg_c, executor=harness_c.executor)
+    rep_c = asyncio.run(
+        runner_c.run_task_unit(
+            unit_c,
+            harness_c.ctx,
+            no_deps=True,
+            inject_stock=init_stock,
+        )
+    )
+    assert rep_c.ok is True
+    q_c = [it for it, _ in sim_c["queues"]["材料厂"]]
+    assert q_c[:2] == ["长绳", "粗纸"]
+    assert q_c[2:] == ["布匹", "布匹", "布匹", "布匹"]
+    b_state_c = fp_c.dynamic.buildings["材料厂"]
+    assert b_state_c.next_claim_at_ms is not None
+    delta_c_s = (b_state_c.next_claim_at_ms - t0_c_ms) / 1000.0
+    assert 595.0 <= delta_c_s <= 605.0
+
+
+def test_unified_multi_factory_non_instant_first_refill_then_instant_factory_and_zero_click_skip() -> None:
+    """场景 10：多厂完整闭环端到端验证：
+    1) 第 3 步先排无秒产厂（家具作坊 -> 躺椅 600s，消耗建材厂秒产木板）；
+    2) 立刻定向回补建材厂空队列秒产木板至满水位 50；
+    3) 最后排带秒产厂（建材厂 -> 防水地板 900s，消耗本厂秒产木板 20），并用本厂余下 5 空位补木板至 6/6；
+    4) 退出后次轮在未到全厂 min(next_claim_at_ms) 前 0 点击跳过，并返回全厂最早唤醒时间。
+    """
+    # 故意将带秒产的建材厂放在环首，验证第 3 步依赖安全排序仍先排无秒产厂家具作坊
+    ring = [("建材厂", 8), ("家具作坊", 2)]
+    init_stock = {
+        "木材": 5000,
+        "塑料": 5000,
+        "废金属": 5000,
+        "玻璃": 5000,
+        "碎布": 5000,
+        "海藻": 5000,
+        "橡胶": 50,
+        "防水漆": 50,
+        "布匹": 50,
+        # 其余建材厂与家具作坊成品置满水位 50，聚焦验证躺椅 + 木板 + 防水地板链路
+        "墙纸": 50,
+        "彩玻璃": 50,
+        "排水管": 50,
+        "琉璃瓦": 50,
+        "瓷砖": 50,
+        "电线": 50,
+        "防风门窗": 50,
+        "制冰机": 50,
+        "吊床": 50,
+        "吊灯": 50,
+        "壁挂闹钟": 50,
+        "收音机": 50,
+        "桌子": 50,
+        "橱柜": 50,
+        "沙发": 50,
+        "烤箱": 50,
+        "风扇": 50,
+        "马桶": 50,
+        "木板": 50,      # 建材厂已知秒产，初始满 50
+        "防水地板": 10,  # 建材厂非秒产 900s，消耗 20 木板
+        "躺椅": 10,      # 家具作坊非秒产 600s，消耗 2 木板 + 2 布匹
+    }
+    unit, reg, harness, sim = _build_unified_produce_sim(
+        ring=ring,
+        initial_stock=init_stock,
+        item_real_durations_s={
+            "木板": 0.0,
+            "躺椅": 600.0,
+            "防水地板": 900.0,
+        },
+        keep_stock=50,
+    )
+    fp = resolve_factory_progress_state(harness.ctx)
+    fp.permanent.permanent_instant_items.add("木板")
+    fp.daily.unlocked_items_by_building = {
+        "建材厂": ("木板", "防水地板"),
+        "家具作坊": ("躺椅",),
+    }
+    fp.daily.daily_non_instant_items.update({"躺椅", "防水地板"})
+    fp.daily.observed_effective_durations_s["躺椅"] = 600.0
+    fp.daily.observed_effective_durations_s["防水地板"] = 900.0
+
+    runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    rep1 = asyncio.run(
+        runner.run_task_unit(
+            unit,
+            harness.ctx,
+            no_deps=True,
+            inject_stock=init_stock,
+        )
+    )
+    assert rep1.ok is True
+
+    # 校验严格执行顺序：
+    # 1) 先在无秒产厂家具作坊排躺椅 -> 2) 立刻定向回补建材厂空队列秒产木板 -> 3) 最后排建材厂防水地板并空位补 5 个木板
+    events = [(b, it) for b, it, _ in sim["produce_events"]]
+    idx_chair = events.index(("家具作坊", "躺椅"))
+    idx_floor = events.index(("建材厂", "防水地板"))
+    assert idx_chair == 0
+    assert idx_chair < idx_floor
+    # 在躺椅排完之后、防水地板排入之前，必须先定向回补了建材厂的木板（补回消耗的 2 件）
+    refill_before_floor = [
+        ev for ev in events[idx_chair + 1 : idx_floor] if ev == ("建材厂", "木板")
+    ]
+    assert len(refill_before_floor) == 2
+    # 防水地板排入后，剩余 5 空位全部补本厂秒产木板至 6/6
+    tail_same_bldg_fill = events[idx_floor + 1 :]
+    assert tail_same_bldg_fill == [("建材厂", "木板")] * 5
+
+    b_furn = fp.dynamic.buildings["家具作坊"]
+    b_mat = fp.dynamic.buildings["建材厂"]
+    assert b_furn.queue_slots == ("躺椅",)
+    assert b_mat.queue_slots == ("防水地板", "木板", "木板", "木板", "木板", "木板")
+    assert b_furn.next_claim_at_ms is not None
+    assert b_mat.next_claim_at_ms is not None
+    assert b_furn.next_claim_at_ms < b_mat.next_claim_at_ms
+    assert fp.dynamic.calibrated is True
+    assert fp.dynamic.dirty_reason is None
+
+    # 4) 退出后在未到全厂 min(next_claim_at_ms) 前执行下一轮 -> 必须 0 点击跳过并返回最早唤醒时间！
+    clicks_before_round2 = len(harness.bundle.raw_input.clicks)
+    rep2 = asyncio.run(
+        runner.run_task_unit(
+            unit,
+            harness.ctx,
+            no_deps=True,
+            inject_stock=dict(sim["stock"]),
+        )
+    )
+    assert rep2.ok is True
+    assert rep2.pipeline_report is not None
+    assert rep2.pipeline_report.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert rep2.pipeline_report.outcome.wake_at_ms == min(
+        b_furn.next_claim_at_ms, b_mat.next_claim_at_ms
+    )
+    assert rep2.pipeline_report.outcome.wake_at_ms == b_furn.next_claim_at_ms
+    assert len(harness.bundle.raw_input.clicks) == clicks_before_round2
