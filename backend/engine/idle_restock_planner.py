@@ -34,6 +34,21 @@ SimulationStopReason = Literal[
     "disabled",
 ]
 
+IdleRestockStepKind = Literal[
+    "instant_top_up",
+    "probe_unknown",
+    "fill_building",
+    "done",
+]
+
+IdleRestockStepPhase = Literal[
+    "instant_top_up",
+    "instant_consumer",
+    "cycle_break",
+    "tail",
+    "done",
+]
+
 
 @dataclass(frozen=True)
 class ItemCascadeDemand:
@@ -117,6 +132,20 @@ class IdleRestockRoundPlan:
     @property
     def total_queued_quantity(self) -> int:
         return sum(action.quantity for action in self.actions if not action.is_instant)
+
+
+@dataclass(frozen=True)
+class IdleRestockStepDecision:
+    """单步闲时补库调度决策（ADR-0019：秒产优先、消费秒产优先内联探测、上游保护与破环）。"""
+
+    kind: IdleRestockStepKind
+    phase: IdleRestockStepPhase
+    building: str | None
+    probe_item: str | None
+    actions: tuple[IdleRestockAction, ...]
+    protected_buildings: dict[str, tuple[str, ...]]
+    cycle_broken_building: str | None = None
+    round_plan: IdleRestockRoundPlan | None = None
 
 
 @dataclass(frozen=True)
@@ -253,6 +282,40 @@ def _transitive_depends_on(
     return result
 
 
+def _unit_demand_via_unblocked_instants(
+    item: str,
+    target: str,
+    recipes: Mapping[str, RecipeNode],
+    unblocked_instants: frozenset[str] | None,
+    memo: dict[tuple[str, str], int],
+) -> int:
+    """计算制造 1 件 `item` 直接或仅经由畅通秒产中间品传递消耗 `target` 的数量。
+
+    `unblocked_instants is None` 时退化为沿任意 crafted 边递归（兼容既有直接调用方）。
+    """
+    key = (item, target)
+    if key in memo:
+        return memo[key]
+    node = recipes.get(item)
+    if node is None:
+        memo[key] = 0
+        return 0
+    total = 0
+    for ing_name, per_unit in node.ingredients:
+        if per_unit <= 0:
+            continue
+        if ing_name == target:
+            total += int(per_unit)
+        elif unblocked_instants is None or ing_name in unblocked_instants:
+            sub = _unit_demand_via_unblocked_instants(
+                ing_name, target, recipes, unblocked_instants, memo
+            )
+            if sub > 0:
+                total += int(per_unit) * sub
+    memo[key] = total
+    return total
+
+
 def find_active_instant_downstream_consumers(
     instant_item: str,
     *,
@@ -261,20 +324,41 @@ def find_active_instant_downstream_consumers(
     free_queue_slots_by_building: Mapping[str, int],
     pending_gap_buildings: Collection[str] = (),
     free_inventory: Mapping[str, int] | None = None,
+    unblocked_instant_items: Collection[str] | None = None,
+    require_instant_stock: bool = False,
 ) -> tuple[str, ...]:
-    """返回此刻仍可立即消耗 `instant_item` 的下游目标品（直接或间接依赖、未满目标、有空槽、未被其他原料阻塞）。"""
+    """返回此刻仍可立即消耗 `instant_item` 的其他建筑下游目标品（排除同厂自依赖、需有空槽与上限余量且原料就绪）。"""
     pending_set = _normalize_building_set(pending_gap_buildings)
-    memo: dict[tuple[str, str], bool] = {}
+    unblocked_set = (
+        _normalize_item_set(unblocked_instant_items)
+        if unblocked_instant_items is not None
+        else None
+    )
+    inst_node = recipes.get(instant_item)
+    inst_building = (
+        normalize_factory_to_official(inst_node.building_official)
+        if inst_node is not None
+        else ""
+    )
+    memo: dict[tuple[str, str], int] = {}
     consumers: list[str] = []
     for item, demand in demands.items():
-        if item == instant_item or demand.total_need <= 0:
+        if item == instant_item or demand.total_need <= 0 or demand.headroom <= 0:
             continue
         node = recipes.get(item)
         if node is None or node.category != "crafted":
             continue
-        if not _transitive_depends_on(item, instant_item, recipes, memo):
-            continue
         building = normalize_factory_to_official(node.building_official)
+        # 同厂自依赖（如溴素→淡水、蔬菜鸡尾酒→酒精、防水地板→木板）绝不触发自我保护
+        if inst_building and building == inst_building:
+            continue
+        if (
+            _unit_demand_via_unblocked_instants(
+                item, instant_item, recipes, unblocked_set, memo
+            )
+            <= 0
+        ):
+            continue
         raw_free = max(
             0, int(free_queue_slots_by_building.get(building, DEFAULT_QUEUE_SLOTS_PER_BUILDING))
         )
@@ -288,7 +372,9 @@ def find_active_instant_downstream_consumers(
         if free_inventory is not None:
             blocked = False
             for ing_name, per_unit in node.ingredients:
-                if per_unit <= 0 or ing_name == instant_item:
+                if per_unit <= 0:
+                    continue
+                if not require_instant_stock and ing_name == instant_item:
                     continue
                 if int(free_inventory.get(ing_name, 0)) < int(per_unit):
                     blocked = True
@@ -652,6 +738,8 @@ def plan_idle_restock_round(
     blocked_items: Collection[str] | None = None,
     building_visit_order: Sequence[str] | None = None,
     slot1_blocked_buildings: Collection[str] | None = None,
+    strict_buildings_only: bool = False,
+    bypass_deferred_buildings: Collection[str] | None = None,
 ) -> IdleRestockRoundPlan:
     """规划单圈全厂闲时拓扑补库动作（纯只读礼让，零外部资源请求）。"""
     phys_inv = _normalize_item_int_map(inventory)
@@ -662,12 +750,14 @@ def plan_idle_restock_round(
     blocked_set = _normalize_item_set(blocked_items)
     pending_gap_bldg_set = _normalize_building_set(pending_gap_buildings)
     blocked_slot1_bldg_set = _normalize_building_set(slot1_blocked_buildings)
+    bypass_deferred_set = _normalize_building_set(bypass_deferred_buildings)
 
     eligible_targets = resolve_idle_restock_targets(
         projection,
         recipes,
         building_levels=building_levels,
         unlocked_items_by_building=unlocked_items_by_building,
+        strict_buildings_only=strict_buildings_only,
     )
 
     norm_slots = _normalize_building_int_map(free_queue_slots_by_building)
@@ -739,6 +829,8 @@ def plan_idle_restock_round(
             continue
         if demand.building in blocked_slot1_bldg_set:
             continue
+        if demand.building in bypass_deferred_set:
+            continue
         consumers = find_active_instant_downstream_consumers(
             item_name,
             demands=demands,
@@ -746,6 +838,7 @@ def plan_idle_restock_round(
             free_queue_slots_by_building=norm_slots,
             pending_gap_buildings=pending_gap_bldg_set,
             free_inventory=free_inv,
+            unblocked_instant_items=unblocked_instant_set,
         )
         if consumers:
             deferred_buildings[demand.building] = item_name
@@ -945,6 +1038,464 @@ def plan_idle_restock_round(
     )
 
 
+def select_next_idle_restock_step(
+    projection: SchedulingProjection,
+    recipes: Mapping[str, RecipeNode] = DEFAULT_RECIPE_CATALOG,
+    *,
+    inventory: Mapping[str, int] | None = None,
+    in_progress: Mapping[str, int] | None = None,
+    free_queue_slots_by_building: Mapping[str, int] | None = None,
+    instant_items: Collection[str] = (),
+    unknown_probe_items: Collection[str] = (),
+    base_durations_s: Mapping[str, float] | None = None,
+    building_levels: Mapping[str, int] | None = None,
+    unlocked_items_by_building: Mapping[str, Collection[str]] | None = None,
+    reserved_inventory: Mapping[str, int] | None = None,
+    pending_gap_buildings: Collection[str] | None = None,
+    pending_ingredient_reservations: Mapping[str, int] | None = None,
+    blocked_items: Collection[str] | None = None,
+    building_visit_order: Sequence[str] | None = None,
+    slot1_blocked_buildings: Collection[str] | None = None,
+    strict_buildings_only: bool = False,
+) -> IdleRestockStepDecision:
+    """按 ADR-0019 计算闲时补库的下一步单步动作。
+
+    执行序：
+    1. 存在未阻塞已知秒产缺口 -> `instant_top_up`；
+    2. 消费畅通秒产的未受保护厂 -> 空厂优先探最短未知（含冷启动 depth 0），否则单厂填槽后立刻回补；
+    3. 仅剩双向互依互锁环 -> 按自身秒产剩余活跃下游消耗总量最小破环；
+    4. 收尾阶段 -> 放行未受保护空厂未知探测及剩余纯非秒产/上游厂填槽；
+    5. 全部就绪或受限 -> `done`。
+    """
+    phys_inv = _normalize_item_int_map(inventory)
+    in_prog = _normalize_item_int_map(in_progress)
+    res_inv = _normalize_item_int_map(reserved_inventory)
+    pend_ing_res = _normalize_item_int_map(pending_ingredient_reservations)
+    instant_set = _normalize_item_set(instant_items)
+    unknown_set = _normalize_item_set(unknown_probe_items)
+    blocked_set = _normalize_item_set(blocked_items)
+    pending_gap_bldg_set = _normalize_building_set(pending_gap_buildings)
+    blocked_slot1_bldg_set = _normalize_building_set(slot1_blocked_buildings)
+
+    base_plan = plan_idle_restock_round(
+        projection,
+        recipes,
+        inventory=phys_inv,
+        in_progress=in_prog,
+        free_queue_slots_by_building=free_queue_slots_by_building,
+        instant_items=instant_set,
+        building_levels=building_levels,
+        unlocked_items_by_building=unlocked_items_by_building,
+        reserved_inventory=res_inv,
+        pending_gap_buildings=pending_gap_bldg_set,
+        pending_ingredient_reservations=pend_ing_res,
+        blocked_items=blocked_set,
+        building_visit_order=building_visit_order,
+        slot1_blocked_buildings=blocked_slot1_bldg_set,
+        strict_buildings_only=strict_buildings_only,
+    )
+
+    eligible_targets = base_plan.eligible_targets
+    if not eligible_targets:
+        return IdleRestockStepDecision(
+            kind="done",
+            phase="done",
+            building=None,
+            probe_item=None,
+            actions=(),
+            protected_buildings={},
+            round_plan=base_plan,
+        )
+
+    norm_slots = _normalize_building_int_map(free_queue_slots_by_building)
+    all_buildings_set: set[str] = set()
+    for item_name in eligible_targets:
+        bldg = normalize_factory_to_official(recipes[item_name].building_official)
+        if bldg:
+            all_buildings_set.add(bldg)
+            if bldg not in norm_slots:
+                norm_slots[bldg] = DEFAULT_QUEUE_SLOTS_PER_BUILDING
+
+    visit_rank: dict[str, int] = {}
+    if building_visit_order:
+        for idx, raw_bldg in enumerate(building_visit_order):
+            official = normalize_factory_to_official(str(raw_bldg))
+            if official and official not in visit_rank:
+                visit_rank[official] = idx
+
+    total_locked: dict[str, int] = {}
+    for key in set(res_inv.keys()) | set(pend_ing_res.keys()):
+        total_locked[key] = res_inv.get(key, 0) + pend_ing_res.get(key, 0)
+    free_inv: dict[str, int] = {}
+    for key in set(phys_inv.keys()) | set(total_locked.keys()):
+        free_inv[key] = max(0, phys_inv.get(key, 0) - total_locked.get(key, 0))
+
+    depths = compute_crafted_depths(recipes)
+    unblocked_instant_set = frozenset(
+        it
+        for it in instant_set
+        if it in recipes
+        and normalize_factory_to_official(recipes[it].building_official)
+        not in blocked_slot1_bldg_set
+    )
+
+    # 计算保护表与每个受保护上游厂的剩余活跃下游消耗总量（用于互锁破环）
+    protected_items_by_bldg: dict[str, list[str]] = {}
+    downstream_consumption_by_bldg: dict[str, int] = {}
+    downstream_buildings_by_bldg: dict[str, set[str]] = {}
+    unit_memo: dict[tuple[str, str], int] = {}
+
+    for inst_item in sorted(unblocked_instant_set):
+        demand = base_plan.demands.get(inst_item)
+        if demand is None or demand.downstream_need <= 0:
+            continue
+        inst_bldg = demand.building
+        if inst_bldg in blocked_slot1_bldg_set:
+            continue
+        consumers = find_active_instant_downstream_consumers(
+            inst_item,
+            demands=base_plan.demands,
+            recipes=recipes,
+            free_queue_slots_by_building=norm_slots,
+            pending_gap_buildings=pending_gap_bldg_set,
+            free_inventory=free_inv,
+            unblocked_instant_items=unblocked_instant_set,
+            require_instant_stock=True,
+        )
+        if not consumers:
+            continue
+        protected_items_by_bldg.setdefault(inst_bldg, []).append(inst_item)
+        b_set = downstream_buildings_by_bldg.setdefault(inst_bldg, set())
+        cons_total = downstream_consumption_by_bldg.get(inst_bldg, 0)
+        for c_item in consumers:
+            c_dem = base_plan.demands[c_item]
+            c_bldg = c_dem.building
+            b_set.add(c_bldg)
+            raw_free = norm_slots.get(c_bldg, DEFAULT_QUEUE_SLOTS_PER_BUILDING)
+            reserved_slot = max(
+                DEFAULT_IDLE_RESTOCK_RESERVE_SLOTS,
+                1 if c_bldg in pending_gap_bldg_set else 0,
+            )
+            eff_free = max(0, raw_free - reserved_slot)
+            per_unit = _unit_demand_via_unblocked_instants(
+                c_item, inst_item, recipes, unblocked_instant_set, unit_memo
+            )
+            est_units = min(c_dem.total_need, c_dem.headroom, eff_free)
+            if est_units > 0 and per_unit > 0:
+                cons_total += est_units * per_unit
+        downstream_consumption_by_bldg[inst_bldg] = cons_total
+
+    protected_buildings: dict[str, tuple[str, ...]] = {
+        bldg: tuple(items) for bldg, items in protected_items_by_bldg.items()
+    }
+
+    # (1) 优先补满所有未阻塞已知秒产
+    instant_actions = tuple(a for a in base_plan.actions if a.is_instant)
+    if instant_actions:
+        return IdleRestockStepDecision(
+            kind="instant_top_up",
+            phase="instant_top_up",
+            building=None,
+            probe_item=None,
+            actions=instant_actions,
+            protected_buildings=protected_buildings,
+            round_plan=base_plan,
+        )
+
+    def _effective_free_slots(bldg: str) -> int:
+        raw_free = norm_slots.get(bldg, DEFAULT_QUEUE_SLOTS_PER_BUILDING)
+        reserved_slot = max(
+            DEFAULT_IDLE_RESTOCK_RESERVE_SLOTS,
+            1 if bldg in pending_gap_bldg_set else 0,
+        )
+        return max(0, raw_free - reserved_slot)
+
+    def _is_empty_unblocked(bldg: str) -> bool:
+        return (
+            bldg not in blocked_slot1_bldg_set
+            and norm_slots.get(bldg, DEFAULT_QUEUE_SLOTS_PER_BUILDING)
+            >= DEFAULT_QUEUE_SLOTS_PER_BUILDING
+        )
+
+    def _affordable_in_free_inv(item_name: str) -> bool:
+        node = recipes.get(item_name)
+        if node is None:
+            return False
+        for ing_name, per_unit in node.ingredients:
+            if per_unit <= 0:
+                continue
+            if free_inv.get(ing_name, 0) < per_unit:
+                return False
+        return True
+
+    def _consumes_unblocked_instant(item_name: str) -> bool:
+        node = recipes.get(item_name)
+        if node is None:
+            return False
+        return any(
+            ing_name in unblocked_instant_set
+            for ing_name, per_unit in node.ingredients
+            if per_unit > 0
+        )
+
+    def _base_duration_for(item_name: str) -> float:
+        if base_durations_s and item_name in base_durations_s:
+            val = float(base_durations_s[item_name])
+            if val > 0:
+                return val
+        node = recipes.get(item_name)
+        if node is not None and node.duration_seconds and node.duration_seconds > 0:
+            return float(node.duration_seconds)
+        return 1_000_000.0
+
+    def _slot_rank_for(item_name: str) -> int:
+        node = recipes.get(item_name)
+        return node.slot if (node is not None and node.slot is not None) else 999_999
+
+    def _craftable_unknowns_for_building(bldg: str) -> list[str]:
+        if not _is_empty_unblocked(bldg) or _effective_free_slots(bldg) <= 0:
+            return []
+        cands: list[str] = []
+        for item_name in unknown_set:
+            if item_name in blocked_set or item_name in instant_set:
+                continue
+            if item_name not in eligible_targets:
+                continue
+            node = recipes.get(item_name)
+            if node is None:
+                continue
+            if normalize_factory_to_official(node.building_official) != bldg:
+                continue
+            dem = base_plan.demands.get(item_name)
+            if dem is None or dem.total_need <= 0 or dem.headroom <= 0:
+                continue
+            if not _affordable_in_free_inv(item_name):
+                continue
+            cands.append(item_name)
+        cands.sort(
+            key=lambda it: (
+                _base_duration_for(it),
+                depths.get(it, 0),
+                _slot_rank_for(it),
+                it,
+            )
+        )
+        return cands
+
+    def _has_craftable_instant_consumer(bldg: str) -> bool:
+        if _effective_free_slots(bldg) <= 0:
+            return False
+        for item_name, dem in base_plan.demands.items():
+            if dem.building != bldg or dem.total_need <= 0 or dem.headroom <= 0:
+                continue
+            if item_name in blocked_set or item_name in unblocked_instant_set:
+                continue
+            if not _consumes_unblocked_instant(item_name):
+                continue
+            if _affordable_in_free_inv(item_name):
+                return True
+        return False
+
+    def _fill_actions_for_building(
+        bldg: str,
+        *,
+        only_instant_consuming: bool,
+        bypass_deferred: bool,
+    ) -> tuple[IdleRestockAction, ...]:
+        use_plan = (
+            plan_idle_restock_round(
+                projection,
+                recipes,
+                inventory=phys_inv,
+                in_progress=in_prog,
+                free_queue_slots_by_building=free_queue_slots_by_building,
+                instant_items=instant_set,
+                building_levels=building_levels,
+                unlocked_items_by_building=unlocked_items_by_building,
+                reserved_inventory=res_inv,
+                pending_gap_buildings=pending_gap_bldg_set,
+                pending_ingredient_reservations=pend_ing_res,
+                blocked_items=blocked_set,
+                building_visit_order=building_visit_order,
+                slot1_blocked_buildings=blocked_slot1_bldg_set,
+                strict_buildings_only=strict_buildings_only,
+                bypass_deferred_buildings=(bldg,),
+            )
+            if bypass_deferred
+            else base_plan
+        )
+        b_acts = [a for a in use_plan.actions if a.building == bldg and not a.is_instant]
+        if only_instant_consuming:
+            b_acts = [
+                a
+                for a in b_acts
+                if _consumes_unblocked_instant(a.item)
+                or (bldg in blocked_slot1_bldg_set and a.item in instant_set)
+            ]
+        return tuple(b_acts)
+
+    action_first_rank: dict[str, int] = {}
+    for idx, act in enumerate(base_plan.actions):
+        if act.is_instant:
+            continue
+        if act.building not in action_first_rank:
+            action_first_rank[act.building] = idx
+
+    # (2) 优先组：未受保护且消耗畅通秒产的厂（含未满 5/6 的队首阻塞厂）
+    b1_buildings = sorted(
+        b
+        for b in all_buildings_set
+        if b not in protected_buildings and _has_craftable_instant_consumer(b)
+    )
+    if b1_buildings:
+        # 2a: 优先组内的空厂有未判项 -> 先探最短未知项（同时覆盖冷启动 depth 0 短未知优先）
+        b1_probes: list[tuple[str, str]] = []
+        for bldg in b1_buildings:
+            unk = _craftable_unknowns_for_building(bldg)
+            if unk:
+                b1_probes.append((bldg, unk[0]))
+        if b1_probes:
+            b1_probes.sort(
+                key=lambda pair: (
+                    _base_duration_for(pair[1]),
+                    depths.get(pair[1], 0),
+                    visit_rank.get(pair[0], 999_999),
+                    _slot_rank_for(pair[1]),
+                    pair[1],
+                )
+            )
+            chosen_bldg, chosen_item = b1_probes[0]
+            return IdleRestockStepDecision(
+                kind="probe_unknown",
+                phase="instant_consumer",
+                building=chosen_bldg,
+                probe_item=chosen_item,
+                actions=(),
+                protected_buildings=protected_buildings,
+                round_plan=base_plan,
+            )
+
+        # 2b: 优先组内填槽（单厂填完本波消费秒产槽后出厂立刻回补）
+        b1_fill_candidates: list[tuple[str, tuple[IdleRestockAction, ...]]] = []
+        for bldg in b1_buildings:
+            acts = _fill_actions_for_building(
+                bldg, only_instant_consuming=True, bypass_deferred=False
+            )
+            if acts:
+                b1_fill_candidates.append((bldg, acts))
+        if b1_fill_candidates:
+            b1_fill_candidates.sort(
+                key=lambda pair: (
+                    action_first_rank.get(pair[0], 999_999),
+                    visit_rank.get(pair[0], 999_999),
+                    pair[0],
+                )
+            )
+            chosen_bldg, chosen_acts = b1_fill_candidates[0]
+            return IdleRestockStepDecision(
+                kind="fill_building",
+                phase="instant_consumer",
+                building=chosen_bldg,
+                probe_item=None,
+                actions=chosen_acts,
+                protected_buildings=protected_buildings,
+                round_plan=base_plan,
+            )
+
+    # (3) 互锁破环：仅当无未受保护的消费秒产厂、且受保护厂间形成互依环时触发
+    b2_buildings = [
+        b for b in protected_buildings if _has_craftable_instant_consumer(b)
+    ]
+    if b2_buildings:
+        b2_buildings.sort(
+            key=lambda b: (
+                downstream_consumption_by_bldg.get(b, 0),
+                len(downstream_buildings_by_bldg.get(b, ())),
+                visit_rank.get(b, 999_999),
+                b,
+            )
+        )
+        for b_release in b2_buildings:
+            unk = _craftable_unknowns_for_building(b_release)
+            if unk:
+                return IdleRestockStepDecision(
+                    kind="probe_unknown",
+                    phase="cycle_break",
+                    building=b_release,
+                    probe_item=unk[0],
+                    actions=(),
+                    protected_buildings=protected_buildings,
+                    cycle_broken_building=b_release,
+                    round_plan=base_plan,
+                )
+            acts = _fill_actions_for_building(
+                b_release, only_instant_consuming=True, bypass_deferred=True
+            )
+            if acts:
+                return IdleRestockStepDecision(
+                    kind="fill_building",
+                    phase="cycle_break",
+                    building=b_release,
+                    probe_item=None,
+                    actions=acts,
+                    protected_buildings=protected_buildings,
+                    cycle_broken_building=b_release,
+                    round_plan=base_plan,
+                )
+
+    # (4) 收尾阶段：放行纯非秒产厂及已无活跃下游的上游厂（空厂最短未知探测 -> 填槽）
+    tail_probes: list[tuple[str, str]] = []
+    for bldg in sorted(all_buildings_set):
+        if bldg in protected_buildings:
+            continue
+        unk = _craftable_unknowns_for_building(bldg)
+        if unk:
+            tail_probes.append((bldg, unk[0]))
+    if tail_probes:
+        tail_probes.sort(
+            key=lambda pair: (
+                _base_duration_for(pair[1]),
+                depths.get(pair[1], 0),
+                visit_rank.get(pair[0], 999_999),
+                _slot_rank_for(pair[1]),
+                pair[1],
+            )
+        )
+        chosen_bldg, chosen_item = tail_probes[0]
+        return IdleRestockStepDecision(
+            kind="probe_unknown",
+            phase="tail",
+            building=chosen_bldg,
+            probe_item=chosen_item,
+            actions=(),
+            protected_buildings=protected_buildings,
+            round_plan=base_plan,
+        )
+
+    for batch in base_plan.building_batches:
+        acts = tuple(a for a in batch.actions if not a.is_instant)
+        if acts:
+            return IdleRestockStepDecision(
+                kind="fill_building",
+                phase="tail",
+                building=batch.building,
+                probe_item=None,
+                actions=acts,
+                protected_buildings=protected_buildings,
+                round_plan=base_plan,
+            )
+
+    return IdleRestockStepDecision(
+        kind="done",
+        phase="done",
+        building=None,
+        probe_item=None,
+        actions=(),
+        protected_buildings=protected_buildings,
+        round_plan=base_plan,
+    )
+
+
 def _compute_remaining_unmet_targets(
     eligible_targets: Mapping[str, int],
     inventory: Mapping[str, int],
@@ -1083,6 +1634,9 @@ __all__ = [
     "IdleRestockAction",
     "IdleRestockRoundPlan",
     "IdleRestockSimulationResult",
+    "IdleRestockStepDecision",
+    "IdleRestockStepKind",
+    "IdleRestockStepPhase",
     "ItemCascadeDemand",
     "SimulationStopReason",
     "compute_cascade_demands",
@@ -1090,5 +1644,6 @@ __all__ = [
     "find_active_instant_downstream_consumers",
     "plan_idle_restock_round",
     "resolve_idle_restock_targets",
+    "select_next_idle_restock_step",
     "simulate_idle_restock_plan",
 ]

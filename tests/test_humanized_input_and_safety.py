@@ -235,7 +235,7 @@ def test_humanized_input_new_default_rhythm_bounds() -> None:
     assert cfg.action_pause_bounds_s == (0.07, 0.32)
     assert cfg.wander_probability == 0.015
     assert cfg.wander_range_s == (0.6, 1.3)
-    assert cfg.instant_craft_interval_s == (0.15, 0.28)
+    assert cfg.instant_craft_interval_s == (0.225, 0.42)
 
     spy = _SpyInputDriver()
     clock = _StubClock()
@@ -251,7 +251,7 @@ def test_humanized_input_new_default_rhythm_bounds() -> None:
     assert all(0.07 <= s <= 1.62 for s in action_samples)
     assert any(s <= 0.32 for s in action_samples)
     craft_samples = [driver.pause_instant_craft() for _ in range(100)]
-    assert all(0.15 <= s <= 0.28 for s in craft_samples)
+    assert all(0.225 <= s <= 0.42 for s in craft_samples)
 
 
 def test_bezier_drag_curves_with_variable_speed_and_guarantees_mouse_up_on_interrupt() -> None:

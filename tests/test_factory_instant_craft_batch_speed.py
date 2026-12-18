@@ -772,7 +772,7 @@ def test_produce_visual_slot_occupancy_triggers_2_5s_probe_before_countdown_fade
 
 
 def test_paced_instant_craft_fourteen_items_single_claim_no_double_deduction_and_midcheck() -> None:
-    """稳点秒产 14 件（>6 槽）：1 次选格 + 14 下 ~0.4s 稳点 + 仅 1 下可领取 + 每 6 下复核 + 绑定消费回调绝不双扣。"""
+    """稳点秒产 14 件（>6 槽）：1 次选格 + 14 下 ~0.6s 稳点 + 仅 1 下可领取 + 每 6 下复核 + 绑定消费回调绝不双扣。"""
     import pytest
 
     from backend.engine.factory_progress_bridge import (
@@ -786,7 +786,7 @@ def test_paced_instant_craft_fourteen_items_single_claim_no_double_deduction_and
         DEFAULT_INSTANT_PACED_QUEUE_BREATHER_SLOTS,
     )
 
-    assert DEFAULT_INSTANT_PACED_INTERVAL_S == (0.3, 0.5)
+    assert DEFAULT_INSTANT_PACED_INTERVAL_S == (0.45, 0.75)
     assert DEFAULT_INSTANT_PACED_CHECK_EVERY == 6
     assert DEFAULT_INSTANT_PACED_QUEUE_BREATHER_SLOTS == 5
     assert DEFAULT_INSTANT_PACED_QUEUE_BREATHER_S == 2.5
@@ -878,11 +878,11 @@ def test_paced_instant_craft_fourteen_items_single_claim_no_double_deduction_and
     assert len(produce_clicks) == 14
     assert len(claim_clicks) == 1
 
-    # 离线虚拟时钟下每次点击间隔确定性为 0.4s（落于 [0.3, 0.5]）
+    # 离线虚拟时钟下每次点击间隔确定性为 0.6s（落于 [0.45, 0.75]）
     assert len(produce_times) == 14
     for prev_t, next_t in zip(produce_times, produce_times[1:]):
-        assert 0.3 <= (next_t - prev_t) <= 0.5
-        assert (next_t - prev_t) == pytest.approx(0.4, abs=0.05)
+        assert 0.45 <= (next_t - prev_t) <= 0.75
+        assert (next_t - prev_t) == pytest.approx(0.6, abs=0.05)
 
     # 14 件粗铁耗 56 淡水：60 - 56 = 4，绝不双扣成 0！
     assert state["stock"]["粗铁"] == 50
@@ -1149,11 +1149,11 @@ def test_paced_instant_craft_midcheck_breathes_when_queue_near_full() -> None:
     )
     assert rep.ok is True
     assert len(produce_times) == 10
-    # 第 6 下到第 7 下之间包含 0.4s 常规间隔 + 2.5s 队列喘息 ≈ 2.90s
-    assert (produce_times[6] - produce_times[5]) == pytest.approx(2.90, abs=0.05)
-    # 其余相邻点击维持 0.4s 节奏
-    assert (produce_times[1] - produce_times[0]) == pytest.approx(0.4, abs=0.05)
-    assert (produce_times[8] - produce_times[7]) == pytest.approx(0.4, abs=0.05)
+    # 第 6 下到第 7 下之间包含 0.6s 常规间隔 + 2.5s 队列喘息 ≈ 3.10s
+    assert (produce_times[6] - produce_times[5]) == pytest.approx(3.10, abs=0.05)
+    # 其余相邻点击维持 0.6s 节奏
+    assert (produce_times[1] - produce_times[0]) == pytest.approx(0.6, abs=0.05)
+    assert (produce_times[8] - produce_times[7]) == pytest.approx(0.6, abs=0.05)
 
 
 # ===========================================================================
@@ -3413,6 +3413,416 @@ def test_non_empty_slot1_drain_syncs_visual_occupancy_when_unchanged_and_credits
     assert fp_b.dynamic.stock["海藻泥"] == 41
     assert harness_b.ledger.stock["黏土"] == 41
     assert harness_b.ledger.stock["海藻泥"] == 41
+
+
+# ===========================================================================
+# ADR-0019 Seam 2：消费秒产优先、上游空厂保护禁探、内联探测即造满并即时回补秒产
+# ===========================================================================
+
+
+def _build_mixed_instant_long_harness(
+    *,
+    ring: list[tuple[str, int]],
+    initial_stock: dict[str, int],
+    true_instant_items: set[str],
+    keep_stock: int = 50,
+) -> tuple[Any, ModuleRegistry, dict[str, Any]]:
+    """支持同时模拟真秒产（即时入库+空队列）与真长耗时（入队列+25分钟倒计时）的多厂闭环夹具。"""
+    tpl_store = VisionTemplateStore()
+    hud_frame = synthesize_clean_hud_frame(tpl_store)
+    fac_frame = _make_factory_panel_frame(tpl_store)
+    reg = ModuleRegistry([IslandFactoryModule()])
+    cfg = _default_cfg()
+    cfg["island"]["factory"]["enabled"] = True
+    cfg["island"]["factory"]["gain"] = True
+    cfg["island"]["factory"]["produce"] = True
+    cfg["island"]["factory"]["keepStock"] = keep_stock
+    cfg["island"]["factory"]["freshWaterStock"] = 0
+    cfg["island"]["factory"]["disabledFactories"] = ["种子厂", "军工厂"]
+
+    state: dict[str, Any] = {
+        "screen": "hud",
+        "ring_idx": 0,
+        "stock": dict(initial_stock),
+        "queue_by_bldg": {b: {} for b, _ in ring},
+        "selected_item": "",
+        "craft_count": 0,
+    }
+    harness = build_contract_offline_context(
+        frames=[("hud", hud_frame)],
+        registry=reg,
+        template_store=tpl_store,
+        desired_config=cfg,
+    )
+    harness.ctx.instant_batch_craft_enabled = True
+    harness.ctx.instant_probe_enabled = True
+
+    orig_cap = harness.bundle.window.capture_frame
+    orig_click = harness.bundle.raw_input.click
+
+    def _cap():
+        base = orig_cap()
+        img = fac_frame if state["screen"] == "factory" else hud_frame
+        fid = f"mix_{state['ring_idx']}_{state['craft_count']}_{state['selected_item']}"
+        return type(base)(
+            frame_bgr=img,
+            timestamp_s=base.timestamp_s,
+            frame_id=fid,
+            geometry=base.geometry,
+            sidebar_expanded=False,
+        )
+
+    def _click(x: float, y: float, *, safe_radius_px=None, label: str = "") -> None:
+        orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
+        if "open_start_factory" in label:
+            state["screen"] = "factory"
+            state["ring_idx"] = 0
+            state["selected_item"] = ""
+        elif "close_factory_panel" in label:
+            state["screen"] = "hud"
+        elif "factory_prev_arrow" in label or "factory_next_arrow" in label:
+            state["ring_idx"] = (state["ring_idx"] + 1) % max(1, len(ring))
+            state["selected_item"] = ""
+        elif "select_recipe:" in label:
+            state["selected_item"] = label.split(":")[-1]
+        elif ":produce:" in label:
+            item = label.split(":")[-1]
+            bldg_name, _ = ring[state["ring_idx"]]
+            node = harness.ctx.recipes.get(item)
+            if node is not None:
+                for ing_name, req_qty in node.ingredients:
+                    if req_qty > 0:
+                        state["stock"][ing_name] = max(
+                            0, state["stock"].get(ing_name, 0) - req_qty
+                        )
+            if item in true_instant_items and not state["queue_by_bldg"][bldg_name]:
+                state["stock"][item] = state["stock"].get(item, 0) + 1
+            else:
+                q_map = state["queue_by_bldg"][bldg_name]
+                q_map[item] = q_map.get(item, 0) + 1
+            state["craft_count"] += 1
+
+    def _ocr(_roi: Any, _fid: str | None, roi_name: str | None, _bbox: Any) -> list[OcrLine]:
+        if state["screen"] != "factory":
+            return []
+        bldg_name, bldg_lv = ring[state["ring_idx"]]
+        if roi_name == "factory_title":
+            return [OcrLine(f"{bldg_name} {bldg_lv}级", 0.99)]
+        if roi_name == "factory_detail":
+            return [
+                OcrLine(f"{item_name}: {state['stock'].get(item_name, 0)}", 0.99)
+                for item_name, node in harness.ctx.recipes.items()
+                if node.category == "crafted" and node.building_official == bldg_name
+            ]
+        if roi_name == "factory_recipe_detail":
+            sel = state["selected_item"]
+            if sel:
+                return [OcrLine(sel, 0.99), OcrLine(f"库存: {state['stock'].get(sel, 0)}/50", 0.99)]
+            return []
+        if roi_name == "factory_queue":
+            q_map = state["queue_by_bldg"][bldg_name]
+            return [OcrLine(f"{it} x{cnt}", 0.99) for it, cnt in q_map.items() if cnt > 0]
+        if roi_name == "factory_slot1_countdown":
+            q_map = state["queue_by_bldg"][bldg_name]
+            if q_map:
+                return [OcrLine("00:25:00", 0.99)]
+            if state["craft_count"] > 0:
+                return [OcrLine("00:00:02", 0.99)]
+            return []
+        return []
+
+    harness.bundle.window.capture_frame = _cap  # type: ignore[method-assign]
+    harness.bundle.raw_input.click = _click  # type: ignore[method-assign]
+    harness.bundle.ocr._resolver = _ocr
+    return harness, reg, state
+
+
+def test_adr0019_protects_upstream_empty_factory_from_premature_probe_and_refills_instant_after_consumer_fill() -> None:
+    """上游海水提取厂空队列且含更短未知非秒产(海藻泥)时，因淡水被金属厂(未知粗铁)活跃消费而受保护：
+    必须先探/填完金属厂粗铁(5/6) → 立刻回补淡水至 50 → 最后才放行海水提取厂探并填海藻泥(5/6)。
+    """
+    from backend.engine.factory_progress_bridge import resolve_factory_progress_state
+
+    ring = [("海水提取厂", 2), ("金属厂", 1)]
+    init_stock = {
+        "木材": 2000,
+        "塑料": 2000,
+        "玻璃": 2000,
+        "废金属": 2000,
+        "海藻": 2000,
+        "淡水": 50,
+        "海藻泥": 0,
+        "粗铁": 0,
+    }
+    harness, reg, state = _build_mixed_instant_long_harness(
+        ring=ring,
+        initial_stock=init_stock,
+        true_instant_items={"淡水"},
+        keep_stock=50,
+    )
+    fp_state = resolve_factory_progress_state(harness.ctx)
+    fp_state.permanent.permanent_instant_items.add("淡水")
+    fp_state.daily.base_durations_s["海藻泥"] = 60.0
+    fp_state.daily.base_durations_s["粗铁"] = 300.0
+    fp_state.daily.unlocked_items_by_building["海水提取厂"] = ("淡水", "海藻泥")
+    fp_state.daily.unlocked_items_by_building["金属厂"] = ("粗铁",)
+    fp_state.dynamic.calibrated = True
+    fp_state.dynamic.stock = dict(init_stock)
+
+    fresh_snap = {
+        "factories": {
+            "海水提取厂": FactoryBuildingSnapshot(
+                official_name="海水提取厂",
+                short_name="海水提取厂",
+                level=2,
+                stock={"淡水": 50, "海藻泥": 0},
+                in_progress={},
+                queue_occupied=0,
+                queue_capacity=6,
+                free_slots=6,
+            ),
+            "金属厂": FactoryBuildingSnapshot(
+                official_name="金属厂",
+                short_name="金属厂",
+                level=1,
+                stock={"粗铁": 0},
+                in_progress={},
+                queue_occupied=0,
+                queue_capacity=6,
+                free_slots=6,
+            ),
+        },
+        "visited_buildings": ("海水提取厂", "金属厂"),
+        "observed_instant_items": frozenset({"淡水"}),
+        "free_slots_by_building": {"海水提取厂": 6, "金属厂": 6},
+    }
+
+    runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    rep = asyncio.run(
+        runner.run_task_unit(
+            reg.get_task_unit("island.factory:idle_restock"),
+            harness.ctx,
+            no_deps=True,
+            inject_stock=init_stock,
+            inject_facts={FACT_FACTORY_SNAPSHOT: fresh_snap},
+        )
+    )
+    assert rep.ok is True
+
+    produce_order = [
+        c.label.split(":produce:")[-1]
+        for c in harness.bundle.raw_input.clicks
+        if ":produce:" in c.label
+    ]
+    iron_indices = [i for i, tag in enumerate(produce_order) if tag == "金属厂:粗铁"]
+    water_indices = [i for i, tag in enumerate(produce_order) if tag == "海水提取厂:淡水"]
+    kelp_indices = [i for i, tag in enumerate(produce_order) if tag == "海水提取厂:海藻泥"]
+
+    # 1. 粗铁必须先于海藻泥探测并一次性填满 5/6；随后立刻回补淡水，最后才放行海水提取厂排海藻泥
+    assert len(iron_indices) == 5
+    assert len(water_indices) >= 1
+    assert len(kelp_indices) == 5
+    assert max(iron_indices) < min(water_indices)
+    assert max(water_indices) < min(kelp_indices)
+    # 2. 收工时淡水满 50（绝不会因海水厂提前被海藻泥探堵而掉成 30）
+    assert state["stock"]["淡水"] == 50
+    assert state["queue_by_bldg"]["金属厂"].get("粗铁", 0) == 5
+    assert state["queue_by_bldg"]["海水提取厂"].get("海藻泥", 0) == 5
+
+
+def test_adr0019_inline_probe_discovers_new_instant_crafts_full_and_immediately_refills_upstream_instant() -> None:
+    """金属厂未知项粗铁实测为秒产：就地造满至 50 后立刻回补其秒产原料淡水至 50 再收工。"""
+    from backend.engine.factory_progress_bridge import resolve_factory_progress_state
+
+    ring = [("海水提取厂", 1), ("金属厂", 1)]
+    init_stock = {
+        "木材": 2000,
+        "塑料": 2000,
+        "废金属": 2000,
+        "淡水": 50,
+        "粗铁": 40,
+    }
+    harness, reg, state = _build_mixed_instant_long_harness(
+        ring=ring,
+        initial_stock=init_stock,
+        true_instant_items={"淡水", "粗铁"},
+        keep_stock=50,
+    )
+    fp_state = resolve_factory_progress_state(harness.ctx)
+    fp_state.permanent.permanent_instant_items.add("淡水")
+    fp_state.daily.unlocked_items_by_building["海水提取厂"] = ("淡水",)
+    fp_state.daily.unlocked_items_by_building["金属厂"] = ("粗铁",)
+    fp_state.dynamic.calibrated = True
+    fp_state.dynamic.stock = dict(init_stock)
+
+    fresh_snap = {
+        "factories": {
+            "海水提取厂": FactoryBuildingSnapshot(
+                official_name="海水提取厂",
+                short_name="海水提取厂",
+                level=1,
+                stock={"淡水": 50},
+                in_progress={},
+                queue_occupied=0,
+                queue_capacity=6,
+                free_slots=6,
+            ),
+            "金属厂": FactoryBuildingSnapshot(
+                official_name="金属厂",
+                short_name="金属厂",
+                level=1,
+                stock={"粗铁": 40},
+                in_progress={},
+                queue_occupied=0,
+                queue_capacity=6,
+                free_slots=6,
+            ),
+        },
+        "visited_buildings": ("海水提取厂", "金属厂"),
+        "observed_instant_items": frozenset({"淡水"}),
+        "free_slots_by_building": {"海水提取厂": 6, "金属厂": 6},
+    }
+
+    runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    rep = asyncio.run(
+        runner.run_task_unit(
+            reg.get_task_unit("island.factory:idle_restock"),
+            harness.ctx,
+            no_deps=True,
+            inject_stock=init_stock,
+            inject_facts={FACT_FACTORY_SNAPSHOT: fresh_snap},
+        )
+    )
+    assert rep.ok is True
+    assert "粗铁" in fp_state.permanent.permanent_instant_items
+    assert state["stock"]["粗铁"] == 50
+    assert state["stock"]["淡水"] == 50
+
+
+def test_adr0019_consumer_building_fill_immediately_refills_consumed_instant_before_next_consumer() -> None:
+    """多个消费秒产的已知非秒产厂（金属厂耗淡水、服装作坊耗布匹）：
+    每填完一家消费厂即立刻回补其消耗的畅通秒产，最终所有畅通秒产均满 50 收工。
+    """
+    from backend.engine.factory_progress_bridge import resolve_factory_progress_state
+
+    ring = [("海水提取厂", 1), ("材料厂", 1), ("金属厂", 1), ("服装作坊", 2)]
+    init_stock = {
+        "木材": 2000,
+        "塑料": 2000,
+        "碎布": 2000,
+        "废金属": 2000,
+        "淡水": 50,
+        "布匹": 50,
+        "鱼肠线": 50,
+        "救生衣": 50,
+        "粗铁": 0,
+        "衣服": 0,
+    }
+    harness, reg, state = _build_mixed_instant_long_harness(
+        ring=ring,
+        initial_stock=init_stock,
+        true_instant_items={"淡水", "布匹"},
+        keep_stock=50,
+    )
+    fp_state = resolve_factory_progress_state(harness.ctx)
+    fp_state.permanent.permanent_instant_items.update({"淡水", "布匹"})
+    fp_state.daily.daily_non_instant_items.update({"粗铁", "衣服"})
+    fp_state.daily.unlocked_items_by_building["海水提取厂"] = ("淡水",)
+    fp_state.daily.unlocked_items_by_building["材料厂"] = ("布匹",)
+    fp_state.daily.unlocked_items_by_building["金属厂"] = ("粗铁",)
+    fp_state.daily.unlocked_items_by_building["服装作坊"] = ("衣服",)
+    fp_state.dynamic.calibrated = True
+    fp_state.dynamic.stock = dict(init_stock)
+
+    fresh_snap = {
+        "factories": {
+            "海水提取厂": FactoryBuildingSnapshot(
+                official_name="海水提取厂",
+                short_name="海水提取厂",
+                level=1,
+                stock={"淡水": 50},
+                in_progress={},
+                queue_occupied=0,
+                queue_capacity=6,
+                free_slots=6,
+            ),
+            "材料厂": FactoryBuildingSnapshot(
+                official_name="材料厂",
+                short_name="材料厂",
+                level=1,
+                stock={"布匹": 50},
+                in_progress={},
+                queue_occupied=0,
+                queue_capacity=6,
+                free_slots=6,
+            ),
+            "金属厂": FactoryBuildingSnapshot(
+                official_name="金属厂",
+                short_name="金属厂",
+                level=1,
+                stock={"粗铁": 0},
+                in_progress={},
+                queue_occupied=0,
+                queue_capacity=6,
+                free_slots=6,
+            ),
+            "服装作坊": FactoryBuildingSnapshot(
+                official_name="服装作坊",
+                short_name="服装作坊",
+                level=2,
+                stock={"衣服": 0},
+                in_progress={},
+                queue_occupied=0,
+                queue_capacity=6,
+                free_slots=6,
+            ),
+        },
+        "visited_buildings": ("海水提取厂", "材料厂", "金属厂", "服装作坊"),
+        "observed_instant_items": frozenset({"淡水", "布匹"}),
+        "free_slots_by_building": {
+            "海水提取厂": 6,
+            "材料厂": 6,
+            "金属厂": 6,
+            "服装作坊": 6,
+        },
+    }
+
+    runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    rep = asyncio.run(
+        runner.run_task_unit(
+            reg.get_task_unit("island.factory:idle_restock"),
+            harness.ctx,
+            no_deps=True,
+            inject_stock=init_stock,
+            inject_facts={FACT_FACTORY_SNAPSHOT: fresh_snap},
+        )
+    )
+    assert rep.ok is True
+
+    produce_order = [
+        c.label.split(":produce:")[-1]
+        for c in harness.bundle.raw_input.clicks
+        if ":produce:" in c.label
+    ]
+    iron_indices = [i for i, tag in enumerate(produce_order) if tag == "金属厂:粗铁"]
+    water_indices = [i for i, tag in enumerate(produce_order) if tag == "海水提取厂:淡水"]
+    clothes_indices = [i for i, tag in enumerate(produce_order) if tag == "服装作坊:衣服"]
+    cloth_indices = [i for i, tag in enumerate(produce_order) if tag == "材料厂:布匹"]
+
+    assert len(iron_indices) == 5
+    assert len(clothes_indices) == 5
+    assert len(water_indices) >= 1
+    assert len(cloth_indices) >= 1
+    # 哪家先填完，其消耗的秒产必须在另一家开工前立刻回补！
+    if min(iron_indices) < min(clothes_indices):
+        assert max(iron_indices) < min(water_indices) < min(clothes_indices)
+        assert max(clothes_indices) < min(cloth_indices)
+    else:
+        assert max(clothes_indices) < min(cloth_indices) < min(iron_indices)
+        assert max(iron_indices) < min(water_indices)
+    assert state["stock"]["淡水"] == 50
+    assert state["stock"]["布匹"] == 50
+
 
 
 
