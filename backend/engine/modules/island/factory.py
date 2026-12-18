@@ -83,6 +83,7 @@ from backend.engine.modules.island._factory_slot1_drain import (
     probe_and_drain_non_empty_slot1,
 )
 from backend.engine.modules.island._factory_stock_scan import (
+    extract_green_cell_templates,
     scan_factory_green_cells_with_badge_digits,
 )
 from backend.engine.modules.island._supply_helpers import (
@@ -2517,21 +2518,9 @@ class FactoryCollectTask(BaseAutonomousTask):
 
                 if not first_pass:
                     # ADR-0016 次轮 0 点格：零点击绿格模板 + 6 槽同面板自匹配
-                    for r, c, _gr in green_cells:
-                        slot_idx = r * 5 + c
-                        if slot_idx >= len(ordered_bldg_recipes):
-                            continue
-                        rec_node = ordered_bldg_recipes[slot_idx]
-                        bldg_unlocked.add(rec_node.item)
-                        cell_img = frame.frame_bgr[
-                            FACTORY_RECIPE_ROW_Y1S[r] : FACTORY_RECIPE_ROW_Y2S[r],
-                            FACTORY_RECIPE_COL_X1S[c] : FACTORY_RECIPE_COL_X2S[c],
-                        ]
-                        extracted = extract_degreened_recipe_template(cell_img)
-                        if extracted is not None:
-                            templates.append(
-                                (rec_node.item, extracted[0], extracted[1])
-                            )
+                    bldg_unlocked, templates = extract_green_cell_templates(
+                        frame.frame_bgr, green_cells, ordered_bldg_recipes
+                    )
                     slot_items = identify_queue_slots_self_referenced(
                         frame.frame_bgr, templates
                     )
@@ -2556,11 +2545,8 @@ class FactoryCollectTask(BaseAutonomousTask):
                         green_cells=green_cells,
                         level=level,
                         state=state,
-                        working_inventory=stock_accum,
+                        raw_inventory=stock_accum,
                         label_prefix="task_collect",
-                        sync_live_truth=False,
-                        read_base_durations=True,
-                        allow_row3_scroll=True,
                     )
                     latest_panel_frame = scan_res.latest_frame
                     bldg_stock = scan_res.bldg_stock
@@ -4131,42 +4117,6 @@ def _merge_hud_basic_materials_into_inventory_fac(
                     qty = None
         if qty is not None:
             working_inventory[mat_name] = max(0, int(qty))
-
-
-def _observe_recipe_detail_ingredients_fac(
-    ctx: TaskExecutionContext,
-    frame: CapturedFrame,
-    rec_node: RecipeNode,
-    working_inventory: dict[str, int],
-) -> None:
-    """自盘点点击配方格后，按需从详情卡右下角「生产所需」顺手观测农作物或缺失原料的现存数量。"""
-    needs_ing_ocr = False
-    for ing_name, req_qty in rec_node.ingredients:
-        if req_qty <= 0:
-            continue
-        ing_node = ctx.recipes.get(ing_name)
-        if ing_node is None:
-            continue
-        if ing_node.category == "crop" or ing_name not in working_inventory:
-            needs_ing_ocr = True
-            break
-    if not needs_ing_ocr:
-        return
-    ing_lines = ocr_roi(
-        ctx,
-        frame,
-        FACTORY_INGREDIENTS_ROI,
-        roi_name="factory_recipe_ingredients",  # type: ignore[arg-type]
-    )
-    observed = parse_recipe_ingredient_stocks(ing_lines, rec_node)
-    for ing_name, qty in observed.items():
-        ing_node = ctx.recipes.get(ing_name)
-        if ing_node is None:
-            continue
-        if ing_node.category == "crop" or ing_name not in working_inventory:
-            working_inventory[ing_name] = max(0, int(qty))
-            if ctx.ledger is not None:
-                ctx.observe_live_stock(ing_name, int(qty))
 
 
 def _select_next_known_instant_candidate_fac(

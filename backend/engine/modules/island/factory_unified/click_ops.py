@@ -13,7 +13,6 @@ from backend.engine.factory_progress_bridge import persist_factory_progress_stat
 from backend.engine.factory_progress_ledger import (
     AccountFactoryProgressState,
     DEFAULT_MISSING_COUNTDOWN_FALLBACK_S,
-    apply_detail_card_truth_sync,
     record_building_action_mutation,
 )
 from backend.engine.modules.island._factory_slot1_drain import (
@@ -21,6 +20,8 @@ from backend.engine.modules.island._factory_slot1_drain import (
     DEFAULT_SLOT1_PROBE_POLL_S,
 )
 from backend.engine.modules.island._factory_stock_scan import (
+    extract_green_cell_templates,
+    read_detail_card_truth as _read_detail_card_truth,
     scan_factory_green_cells_with_badge_digits,
 )
 from backend.engine.modules.island._supply_helpers import (
@@ -168,60 +169,6 @@ def _read_monotonic_s(ctx: TaskExecutionContext) -> float | None:
     return None
 
 
-def _read_detail_card_truth(
-    ctx: TaskExecutionContext,
-    frame: CapturedFrame,
-    node: RecipeNode,
-    *,
-    state: AccountFactoryProgressState,
-    raw_inventory: dict[str, int],
-) -> tuple[int | None, dict[str, int], int | None]:
-    """读取当前已选配方格的 `FACTORY_DETAIL_ROI` + `FACTORY_INGREDIENTS_ROI`，同步物理真值。
-
-    返回 `(observed_stock, observed_ingredients, observed_cap)`。
-    """
-    fac = _fac_module()
-    detail_lines = ocr_roi(
-        ctx, frame, fac.FACTORY_DETAIL_ROI, roi_name="factory_recipe_detail"  # type: ignore[arg-type]
-    )
-    if not detail_lines:
-        detail_lines = ocr_roi(
-            ctx, frame, fac.FACTORY_DETAIL_ROI, roi_name="factory_detail"  # type: ignore[arg-type]
-        )
-    obs_stock = fac.parse_detail_stock_quantity(detail_lines)
-    obs_cap = fac.parse_detail_stock_cap(detail_lines)
-
-    ing_lines = ocr_roi(
-        ctx, frame, fac.FACTORY_INGREDIENTS_ROI, roi_name="factory_recipe_ingredients"  # type: ignore[arg-type]
-    )
-    obs_ings = fac.parse_recipe_ingredient_stocks(ing_lines, node)
-
-    if obs_stock is not None:
-        clean_s = max(0, int(obs_stock))
-        raw_inventory[node.item] = clean_s
-        if ctx.ledger is not None:
-            ctx.observe_live_stock(node.item, clean_s)
-    if obs_ings:
-        for ing_name, qty in obs_ings.items():
-            clean_q = max(0, int(qty))
-            raw_inventory[ing_name] = clean_q
-            if ctx.ledger is not None:
-                ctx.observe_live_stock(ing_name, clean_q)
-    if obs_stock is not None or obs_ings:
-        if obs_stock is not None:
-            apply_detail_card_truth_sync(
-                state,
-                item=node.item,
-                observed_stock=obs_stock,
-                observed_ingredients=obs_ings or None,
-            )
-        else:
-            for ing_name, qty in obs_ings.items():
-                state.dynamic.stock[ing_name] = max(0, int(qty))
-
-    return obs_stock, obs_ings, obs_cap
-
-
 def _observe_building_panel_queue(
     ctx: TaskExecutionContext,
     frame: CapturedFrame,
@@ -263,11 +210,8 @@ def _observe_building_panel_queue(
                 green_cells=green_cells,
                 level=level,
                 state=state,
-                working_inventory=raw_inventory,
+                raw_inventory=raw_inventory,
                 label_prefix="task_produce",
-                sync_live_truth=True,
-                read_base_durations=True,
-                allow_row3_scroll=True,
             )
             latest_frame = scan_res.latest_frame
             templates = scan_res.templates
@@ -275,19 +219,9 @@ def _observe_building_panel_queue(
             bldg_stock = scan_res.bldg_stock
             bldg_stock_cap = scan_res.bldg_stock_cap
         else:
-            for r, c, _gr in green_cells:
-                slot_idx = r * 5 + c
-                if slot_idx >= len(ordered_recipes):
-                    continue
-                rec_node = ordered_recipes[slot_idx]
-                bldg_unlocked.add(rec_node.item)
-                cell_img = frame.frame_bgr[
-                    fac.FACTORY_RECIPE_ROW_Y1S[r] : fac.FACTORY_RECIPE_ROW_Y2S[r],
-                    fac.FACTORY_RECIPE_COL_X1S[c] : fac.FACTORY_RECIPE_COL_X2S[c],
-                ]
-                extracted = fac.extract_degreened_recipe_template(cell_img)
-                if extracted is not None:
-                    templates.append((rec_node.item, extracted[0], extracted[1]))
+            bldg_unlocked, templates = extract_green_cell_templates(
+                frame.frame_bgr, green_cells, ordered_recipes
+            )
     else:
         for rec_node in ordered_recipes:
             if rec_node.unlock_level is None or (

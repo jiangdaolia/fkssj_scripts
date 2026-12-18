@@ -239,17 +239,18 @@ def _check_safe_zero_gate(
         )
 
     # 合成纯色块防误杀门禁：
-    # 1. 真实物品格主体区一定具备卡通图标纹理（灰度标准差 >= 8.0）；
-    # 2. 真实绿格右下角底纹带自然渐变与圆角高光（inner_std >= 1.0），而离线合成测试的纯色绿底为严格零方差（inner_std == 0.0）。
+    # 1. 真实绿格右下角底纹带自然渐变与圆角高光（inner_std >= 1.0），而离线合成纯色绿底严格零方差，
+    #    无论是否传入 cell_bgr 均必须拦截；
+    # 2. 传入 cell_bgr 时进一步校验物品格主体区卡通图标纹理（灰度标准差 >= 8.0）。
+    inner_std = float(np.std(inner_gray.astype(np.float32)))
+    if inner_std < _ZERO_MIN_INNER_STD:
+        return BadgeDigitReadResult(
+            value=None,
+            confidence=0.0,
+            margin=0.0,
+            reason="synthetic_or_empty_cell",
+        )
     if cell_bgr is not None:
-        inner_std = float(np.std(inner_gray.astype(np.float32)))
-        if inner_std < _ZERO_MIN_INNER_STD:
-            return BadgeDigitReadResult(
-                value=None,
-                confidence=0.0,
-                margin=0.0,
-                reason="synthetic_or_empty_cell",
-            )
         if cell_bgr.ndim != 3 or cell_bgr.size == 0:
             return BadgeDigitReadResult(
                 value=None,
@@ -436,12 +437,13 @@ def recognize_badge_digit_roi(
     chain_min_score = min(sl.score for sl in chain)
     chain_min_margin = min(slot_margins)
 
-    if len(chain) > 1 and chain[0].digit == "0":
+    # 游戏内库存为 0 时不绘制角标，任何首位为 '0' 的识别链（包括单字符 '0' 与多字符 '05'）均属漏高位异常
+    if chain[0].digit == "0":
         return BadgeDigitReadResult(
             value=None,
             confidence=chain_min_score,
             margin=chain_min_margin,
-            reason="invalid_leading_zero",
+            reason="leading_zero",
             digits=digits_tuple,
         )
 
