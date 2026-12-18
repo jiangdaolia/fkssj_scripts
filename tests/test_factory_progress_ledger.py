@@ -4,6 +4,8 @@
 import json
 
 from backend.engine.factory_progress_ledger import (
+    DEFAULT_MIN_BATCH_DURATION_S,
+    DEFAULT_MISSING_COUNTDOWN_FALLBACK_S,
     AccountFactoryProgressState,
     BuildingProgressProjection,
     BuildingQueueState,
@@ -14,6 +16,7 @@ from backend.engine.factory_progress_ledger import (
     apply_detail_card_truth_sync,
     apply_external_consumption,
     compute_effective_item_duration_s,
+    compute_queue_next_claim_at_ms,
     demote_permanent_instant_item,
     invalidate_on_human_yield,
     is_item_instant_under_daily,
@@ -465,8 +468,9 @@ def test_mark_item_daily_non_instant_propagates_downstream_crafted_and_excludes_
     )
 
 
-def test_should_skip_factory_visit_when_slot1_blocked_at_5_of_6_even_with_instant_gap():
-    """队首阻塞且已达 5/6 时，即便存在永久秒产缺口也 0 点击跳过；4/6 或空队列则需进厂。"""
+def test_should_skip_factory_visit_when_slot1_blocked_at_6_of_6_default_and_5_of_6_reserved():
+    """默认 6/6 无预留：队首阻塞 6/6 时即便有秒产缺口也 0 点击跳过，5/6 仍可补满；
+    显式传入 reserve_free_slots=1 时兼容旧 5/6 跳过语义。"""
     now_ms = 1_000_000
     recipes = _monotonic_recipes()
 
@@ -496,32 +500,57 @@ def test_should_skip_factory_visit_when_slot1_blocked_at_5_of_6_even_with_instan
             permanent=FactoryPermanentCalibration({"淡水"}),
         )
 
-    # 1) 5/6 且第 1 槽为非秒产（食盐）：即便有永久秒产（淡水 < 50）缺口，仍 0 点击跳过
-    state_5_of_6 = _make_state(("食盐", "食盐", "食盐", "食盐", "食盐"))
-    dec_5 = should_skip_factory_visit(
+    # 1) 默认 6/6 无预留：6/6 满槽且第 1 槽为非秒产（食盐）-> 即便有秒产缺口也 0 点击跳过
+    state_6_of_6 = _make_state(("食盐",) * 6)
+    dec_6 = should_skip_factory_visit(
+        state_6_of_6,
+        now_ms=now_ms + 60_000,
+        target_items_by_building={"海水提取厂": ("淡水", "食盐")},
+        stock_targets={"淡水": 50, "食盐": 50},
+        recipes=recipes,
+    )
+    assert dec_6.should_skip is True
+    assert dec_6.reason == "no_work_due"
+    assert dec_6.buildings_needing_visit == ()
+
+    # 2) 默认 6/6 无预留：5/6 且未设置 next_claim_at_ms -> 仍有 1 个空槽可补满 -> 需要进厂
+    state_5_of_6 = _make_state(("食盐",) * 5)
+    dec_5_default = should_skip_factory_visit(
         state_5_of_6,
         now_ms=now_ms + 60_000,
         target_items_by_building={"海水提取厂": ("淡水", "食盐")},
         stock_targets={"淡水": 50, "食盐": 50},
         recipes=recipes,
     )
-    assert dec_5.should_skip is True
-    assert dec_5.reason == "no_work_due"
-    assert dec_5.buildings_needing_visit == ()
+    assert dec_5_default.should_skip is False
+    assert "海水提取厂" in dec_5_default.buildings_needing_visit
 
-    # 2) 4/6 且第 1 槽为非秒产（食盐）：仍有 1 个可用非保留槽 -> 需要进厂
-    state_4_of_6 = _make_state(("食盐", "食盐", "食盐", "食盐"))
-    dec_4 = should_skip_factory_visit(
+    # 3) 显式 reserve_free_slots=1：5/6 队首阻塞时即便有永久秒产缺口也 0 点击跳过；4/6 需进厂
+    dec_5_reserved = should_skip_factory_visit(
+        state_5_of_6,
+        now_ms=now_ms + 60_000,
+        target_items_by_building={"海水提取厂": ("淡水", "食盐")},
+        stock_targets={"淡水": 50, "食盐": 50},
+        recipes=recipes,
+        reserve_free_slots=1,
+    )
+    assert dec_5_reserved.should_skip is True
+    assert dec_5_reserved.reason == "no_work_due"
+    assert dec_5_reserved.buildings_needing_visit == ()
+
+    state_4_of_6 = _make_state(("食盐",) * 4)
+    dec_4_reserved = should_skip_factory_visit(
         state_4_of_6,
         now_ms=now_ms + 60_000,
         target_items_by_building={"海水提取厂": ("淡水", "食盐")},
         stock_targets={"淡水": 50, "食盐": 50},
         recipes=recipes,
+        reserve_free_slots=1,
     )
-    assert dec_4.should_skip is False
-    assert "海水提取厂" in dec_4.buildings_needing_visit
+    assert dec_4_reserved.should_skip is False
+    assert "海水提取厂" in dec_4_reserved.buildings_needing_visit
 
-    # 3) 空队列且有永久秒产（淡水 < 50）缺口 -> 需要进厂
+    # 4) 空队列且有永久秒产（淡水 < 50）缺口 -> 需要进厂
     state_empty = _make_state(())
     dec_empty = should_skip_factory_visit(
         state_empty,
@@ -563,6 +592,452 @@ def test_derive_slot1_blocked_buildings_matches_ledger_contract():
         effective_instant_items={"淡水", "布匹"},
     )
     assert blocked == {"海水提取厂", "金属厂", "玩具厂"}
+
+
+def test_store_roundtrip_next_claim_at_ms_and_legacy_json_compat(tmp_path):
+    """BuildingQueueState.next_claim_at_ms 持久化往返一致，且兼容缺失该字段的旧 JSON。"""
+    store = FactoryProgressStore(tmp_path)
+    state = AccountFactoryProgressState(
+        9,
+        FactoryDailyCalibration(
+            "2026-12-18",
+            observed_effective_durations_s={"食盐": 600.0},
+            daily_non_instant_items={"食盐"},
+        ),
+        FactoryDynamicProgress(
+            calibrated=True,
+            stock={"食盐": 4},
+            buildings={
+                "海水提取厂": BuildingQueueState(
+                    official_name="海水提取厂",
+                    queue_slots=("食盐", "淡水"),
+                    slot1_remaining_s=540.0,
+                    recorded_at_ms=1_000_000,
+                    queue_capacity=6,
+                    level=3,
+                    next_claim_at_ms=1_540_000,
+                )
+            },
+        ),
+        permanent=FactoryPermanentCalibration({"淡水"}),
+    )
+    path = store.save(state)
+    loaded = store.load(9, current_day_key="2026-12-18")
+    assert loaded == state
+    assert loaded.dynamic.buildings["海水提取厂"].next_claim_at_ms == 1_540_000
+
+    # 人工退让清空动态层（含 next_claim_at_ms），完整保留永久秒产表与当日实测耗时表
+    cleared = store.clear_dynamic(9, current_day_key="2026-12-18")
+    assert cleared.dynamic.buildings == {}
+    assert cleared.dynamic.calibrated is False
+    assert cleared.permanent.permanent_instant_items == {"淡水"}
+    assert cleared.daily.observed_effective_durations_s == {"食盐": 600.0}
+    assert cleared.daily.daily_non_instant_items == {"食盐"}
+
+    # 旧版本 JSON 缺少 next_claim_at_ms 字段时安全恢复为 None
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "account_id": 9,
+                "daily": {"day_key": "2026-12-18"},
+                "permanent": {"permanent_instant_items": ["淡水"]},
+                "dynamic": {
+                    "calibrated": True,
+                    "stock": {"食盐": 4},
+                    "buildings": {
+                        "海水提取厂": {
+                            "official_name": "海水提取厂",
+                            "queue_slots": ["食盐"],
+                            "slot1_remaining_s": 500.0,
+                            "recorded_at_ms": 1_000_000,
+                            "queue_capacity": 6,
+                            "level": 3,
+                        }
+                    },
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    legacy = store.load(9, current_day_key="2026-12-18")
+    assert legacy.dynamic.buildings["海水提取厂"].next_claim_at_ms is None
+    assert legacy.dynamic.buildings["海水提取厂"].queue_slots == ("食盐",)
+
+
+def test_reconcile_and_mutation_passthrough_and_update_next_claim_at_ms():
+    """reconcile 与 record_building_action_mutation 支持 next_claim_at_ms 透传、保留与显式清空。"""
+    state = AccountFactoryProgressState(
+        1,
+        FactoryDailyCalibration("2026-12-18"),
+        FactoryDynamicProgress(
+            calibrated=True,
+            stock={"食盐": 2},
+            buildings={
+                "海水提取厂": BuildingQueueState(
+                    "海水提取厂",
+                    ("食盐", "食盐"),
+                    slot1_remaining_s=100.0,
+                    recorded_at_ms=1000,
+                    next_claim_at_ms=101_000,
+                )
+            },
+        ),
+    )
+
+    # 1) reconcile 显式传入 next_claim_at_ms -> 更新为新值
+    reconcile_building_visit_queue_delta(
+        state,
+        building="海水提取厂",
+        observed_queue_slots=("食盐",),
+        slot1_remaining_s=600.0,
+        now_ms=200_000,
+        next_claim_at_ms=800_000,
+    )
+    assert state.dynamic.buildings["海水提取厂"].next_claim_at_ms == 800_000
+
+    # 2) mutation 未传入 next_claim_at_ms 且队首未变 -> 保留既有 next_claim_at_ms
+    record_building_action_mutation(
+        state,
+        building="海水提取厂",
+        item="淡水",
+        is_instant=False,
+        now_ms=201_000,
+        observed_queue_slots=("食盐", "淡水"),
+        recipes={},
+    )
+    assert state.dynamic.buildings["海水提取厂"].next_claim_at_ms == 800_000
+
+    # 3) mutation 显式更新 next_claim_at_ms
+    record_building_action_mutation(
+        state,
+        building="海水提取厂",
+        item="食盐",
+        is_instant=False,
+        now_ms=202_000,
+        observed_queue_slots=("食盐", "淡水", "食盐"),
+        next_claim_at_ms=950_000,
+        recipes={},
+    )
+    assert state.dynamic.buildings["海水提取厂"].next_claim_at_ms == 950_000
+
+    # 4) mutation 显式传 None 清空 next_claim_at_ms
+    record_building_action_mutation(
+        state,
+        building="海水提取厂",
+        item="食盐",
+        is_instant=False,
+        now_ms=203_000,
+        observed_queue_slots=("食盐",),
+        next_claim_at_ms=None,
+        recipes={},
+    )
+    assert state.dynamic.buildings["海水提取厂"].next_claim_at_ms is None
+
+    # 5) reconcile 变为空队列时自动置 None，不残留过期时间戳
+    reconcile_building_visit_queue_delta(
+        state,
+        building="海水提取厂",
+        observed_queue_slots=(),
+        slot1_remaining_s=None,
+        now_ms=999_000,
+        next_claim_at_ms=1_100_000,
+    )
+    assert state.dynamic.buildings["海水提取厂"].next_claim_at_ms is None
+
+
+def test_compute_queue_next_claim_at_ms_all_cases():
+    """覆盖空队列、单件>5m、短耗时累加>5m、第2槽未知止步、队尾/中间秒产与 OCR 缺失兜底。"""
+    assert DEFAULT_MIN_BATCH_DURATION_S == 300.0
+    assert DEFAULT_MISSING_COUNTDOWN_FALLBACK_S == 300.0
+
+    now_ms = 1_000_000
+    recipes = {
+        "长品": RecipeNode("长品", "crafted", building_official="金属厂", duration_seconds=900),
+        "短品": RecipeNode("短品", "crafted", building_official="建材厂", duration_seconds=180),
+        "未知品": RecipeNode("未知品", "crafted", building_official="建材厂", duration_seconds=240),
+        "纯未知": RecipeNode("纯未知", "crafted", building_official="建材厂"),
+        "淡水": RecipeNode("淡水", "crafted", building_official="海水提取厂", duration_seconds=90),
+    }
+    daily = FactoryDailyCalibration(
+        day_key="2026-12-18",
+        observed_effective_durations_s={"短品": 120.0, "长品": 600.0, "零秒品": 0.0},
+    )
+
+    # 1) 空队列 -> None
+    assert (
+        compute_queue_next_claim_at_ms(
+            now_ms=now_ms,
+            queue_slots=(),
+            slot1_remaining_s=None,
+            daily=daily,
+            recipes=recipes,
+        )
+        is None
+    )
+
+    # 2) 单件 > 5m：即便后面还有已知短耗时也不再累加
+    assert (
+        compute_queue_next_claim_at_ms(
+            now_ms=now_ms,
+            queue_slots=("长品", "短品", "短品"),
+            slot1_remaining_s=420.0,
+            daily=daily,
+            recipes=recipes,
+        )
+        == now_ms + 420_000
+    )
+
+    # 3) 短耗时累加 > 5m：120 + 120 + 120 = 360 > 300，第 4 槽不再累加
+    assert (
+        compute_queue_next_claim_at_ms(
+            now_ms=now_ms,
+            queue_slots=("短品", "短品", "短品", "短品"),
+            slot1_remaining_s=120.0,
+            daily=daily,
+            recipes=recipes,
+        )
+        == now_ms + 360_000
+    )
+
+    # 4) 边界 acc_s == 300.0（<= 300s）继续累加下一已知槽
+    assert (
+        compute_queue_next_claim_at_ms(
+            now_ms=now_ms,
+            queue_slots=("短品", "短品"),
+            slot1_remaining_s=300.0,
+            daily=daily,
+            recipes=recipes,
+        )
+        == now_ms + 420_000
+    )
+
+    # 5) 第 2 槽遇耗时未知项（即使 recipes 有基础耗时，但当日未实测）-> 立刻止步于第 1 槽完工
+    assert (
+        compute_queue_next_claim_at_ms(
+            now_ms=now_ms,
+            queue_slots=("短品", "未知品", "短品"),
+            slot1_remaining_s=120.0,
+            daily=daily,
+            recipes=recipes,
+        )
+        == now_ms + 120_000
+    )
+
+    # 6) 队尾秒产（永久秒产 & 当日已测 0s）不拉长领取时间；中间秒产不中断后续已知短耗时扫描
+    assert (
+        compute_queue_next_claim_at_ms(
+            now_ms=now_ms,
+            queue_slots=("短品", "淡水", "零秒品"),
+            slot1_remaining_s=110.0,
+            daily=daily,
+            permanent_instant_items={"淡水"},
+            recipes=recipes,
+        )
+        == now_ms + 110_000
+    )
+    assert (
+        compute_queue_next_claim_at_ms(
+            now_ms=now_ms,
+            queue_slots=("短品", "淡水", "短品", "零秒品", "短品", "短品"),
+            slot1_remaining_s=100.0,
+            daily=daily,
+            permanent_instant_items={"淡水"},
+            recipes=recipes,
+        )
+        == now_ms + 340_000  # 100 + 0 + 120 + 0 + 120 = 340 > 300，第 6 槽不累加
+    )
+
+    # 7) 第 1 槽倒计时 OCR 缺失：依次回退 永久秒产(0) -> 当日实测耗时 -> 配方原始耗时 -> fallback 300s
+    assert (
+        compute_queue_next_claim_at_ms(
+            now_ms=now_ms,
+            queue_slots=("短品",),
+            slot1_remaining_s=None,
+            daily=daily,
+            recipes=recipes,
+        )
+        == now_ms + 120_000
+    )
+    assert (
+        compute_queue_next_claim_at_ms(
+            now_ms=now_ms,
+            queue_slots=("未知品",),
+            slot1_remaining_s=None,
+            daily=daily,
+            recipes=recipes,
+        )
+        == now_ms + 240_000
+    )
+    assert (
+        compute_queue_next_claim_at_ms(
+            now_ms=now_ms,
+            queue_slots=("纯未知",),
+            slot1_remaining_s=None,
+            daily=daily,
+            recipes=recipes,
+        )
+        == now_ms + 300_000
+    )
+    assert (
+        compute_queue_next_claim_at_ms(
+            now_ms=now_ms,
+            queue_slots=("纯未知",),
+            slot1_remaining_s=-5.0,
+            daily=daily,
+            recipes=recipes,
+            missing_countdown_fallback_s=180.0,
+        )
+        == now_ms + 180_000
+    )
+    assert (
+        compute_queue_next_claim_at_ms(
+            now_ms=now_ms,
+            queue_slots=("淡水",),
+            slot1_remaining_s=None,
+            daily=daily,
+            permanent_instant_items={"淡水"},
+            recipes=recipes,
+        )
+        == now_ms
+    )
+
+
+def test_should_skip_factory_visit_next_claim_at_min_wakeup_and_fill_non_empty_instant():
+    """验证 next_claim_at_ms 到期唤醒、短耗时多槽未到期跳过、多厂 min(...) 唤醒与空位补秒产。"""
+    now_ms = 1_000_000
+    recipes = _monotonic_recipes()
+
+    state = AccountFactoryProgressState(
+        account_id=1,
+        daily=FactoryDailyCalibration(
+            day_key="2026-12-18",
+            observed_effective_durations_s={"淡水": 0.0, "食盐": 120.0, "粗铁": 1200.0},
+            daily_non_instant_items={"食盐", "粗铁"},
+        ),
+        dynamic=FactoryDynamicProgress(
+            calibrated=True,
+            stock={"淡水": 50, "食盐": 10, "粗铁": 10},
+            buildings={
+                # 短耗时 3 槽合并批次（总 360s）：仅过 150s 时第 1 槽已过 120s，但整体未到 next_claim_at_ms
+                "海水提取厂": BuildingQueueState(
+                    official_name="海水提取厂",
+                    queue_slots=("食盐", "食盐", "食盐"),
+                    slot1_remaining_s=120.0,
+                    recorded_at_ms=now_ms,
+                    queue_capacity=6,
+                    level=3,
+                    next_claim_at_ms=now_ms + 360_000,
+                ),
+                # 金属厂单件长耗时，next_claim_at_ms 更晚
+                "金属厂": BuildingQueueState(
+                    official_name="金属厂",
+                    queue_slots=("粗铁",),
+                    slot1_remaining_s=1200.0,
+                    recorded_at_ms=now_ms,
+                    queue_capacity=6,
+                    level=2,
+                    next_claim_at_ms=now_ms + 1_200_000,
+                ),
+            },
+        ),
+        permanent=FactoryPermanentCalibration({"淡水"}),
+    )
+
+    # 1) 第 1 槽已过 120s 但整体未到 next_claim_at_ms(360s)，且无秒产缺口 -> 0 点击跳过，唤醒点取多厂 min
+    dec_mid = should_skip_factory_visit(
+        state,
+        now_ms=now_ms + 150_000,
+        target_items_by_building={"海水提取厂": ("淡水", "食盐"), "金属厂": ("粗铁",)},
+        stock_targets={"淡水": 50, "食盐": 50, "粗铁": 50},
+        recipes=recipes,
+        fill_non_empty_instant_slots=True,
+    )
+    assert dec_mid.should_skip is True
+    assert dec_mid.reason == "no_work_due"
+    assert dec_mid.next_wakeup_ms == now_ms + 360_000
+
+    # 2) 海水提取厂到点（now >= next_claim_at_ms）-> 必进海水提取厂；另一厂未到期保留其 wakeup
+    dec_due = should_skip_factory_visit(
+        state,
+        now_ms=now_ms + 360_000,
+        target_items_by_building={"海水提取厂": ("淡水", "食盐"), "金属厂": ("粗铁",)},
+        stock_targets={"淡水": 50, "食盐": 50, "粗铁": 50},
+        recipes=recipes,
+        fill_non_empty_instant_slots=True,
+    )
+    assert dec_due.should_skip is False
+    assert dec_due.buildings_needing_visit == ("海水提取厂",)
+    assert dec_due.next_wakeup_ms == now_ms + 1_200_000
+
+    # 3) 未到期但淡水跌破水位（存在秒产缺口）且海水提取厂有空位（3/6）：
+    #    fill_non_empty_instant_slots=True -> 进厂做空位补秒产；False -> 仍 0 点击跳过
+    state.dynamic.stock["淡水"] = 20
+    dec_fill_on = should_skip_factory_visit(
+        state,
+        now_ms=now_ms + 60_000,
+        target_items_by_building={"海水提取厂": ("淡水", "食盐"), "金属厂": ("粗铁",)},
+        stock_targets={"淡水": 50, "食盐": 50, "粗铁": 50},
+        recipes=recipes,
+        fill_non_empty_instant_slots=True,
+    )
+    assert dec_fill_on.should_skip is False
+    assert dec_fill_on.buildings_needing_visit == ("海水提取厂",)
+
+    dec_fill_off = should_skip_factory_visit(
+        state,
+        now_ms=now_ms + 60_000,
+        target_items_by_building={"海水提取厂": ("淡水", "食盐"), "金属厂": ("粗铁",)},
+        stock_targets={"淡水": 50, "食盐": 50, "粗铁": 50},
+        recipes=recipes,
+        fill_non_empty_instant_slots=False,
+    )
+    assert dec_fill_off.should_skip is True
+    assert dec_fill_off.next_wakeup_ms == now_ms + 360_000
+
+    # 4) 6/6 满槽且未到期：即便启用 fill_non_empty_instant_slots 且有秒产缺口，无空位 -> 0 点击跳过
+    state.dynamic.buildings["海水提取厂"] = BuildingQueueState(
+        official_name="海水提取厂",
+        queue_slots=("食盐",) * 6,
+        slot1_remaining_s=600.0,
+        recorded_at_ms=now_ms,
+        queue_capacity=6,
+        level=3,
+        next_claim_at_ms=now_ms + 600_000,
+    )
+    dec_full_6 = should_skip_factory_visit(
+        state,
+        now_ms=now_ms + 60_000,
+        target_items_by_building={"海水提取厂": ("淡水", "食盐"), "金属厂": ("粗铁",)},
+        stock_targets={"淡水": 50, "食盐": 50, "粗铁": 50},
+        recipes=recipes,
+        fill_non_empty_instant_slots=True,
+    )
+    assert dec_full_6.should_skip is True
+    assert dec_full_6.next_wakeup_ms == now_ms + 600_000
+
+    # 5) respect_next_claim_at=False 时忽略显式 next_claim_at_ms，回退投影推导
+    state.dynamic.buildings["海水提取厂"] = BuildingQueueState(
+        official_name="海水提取厂",
+        queue_slots=("食盐", "食盐", "食盐"),
+        slot1_remaining_s=120.0,
+        recorded_at_ms=now_ms,
+        queue_capacity=6,
+        level=3,
+        next_claim_at_ms=now_ms + 360_000,
+    )
+    state.dynamic.stock["淡水"] = 50
+    dec_ignore = should_skip_factory_visit(
+        state,
+        now_ms=now_ms + 150_000,
+        target_items_by_building={"海水提取厂": ("淡水", "食盐")},
+        stock_targets={"淡水": 50, "食盐": 50},
+        recipes=recipes,
+        respect_next_claim_at=False,
+    )
+    assert dec_ignore.should_skip is False
+    assert dec_ignore.buildings_needing_visit == ("海水提取厂",)
 
 
 

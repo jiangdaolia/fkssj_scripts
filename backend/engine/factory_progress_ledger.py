@@ -17,6 +17,17 @@ from backend.engine.recipe_dag import (
 )
 
 
+DEFAULT_MIN_BATCH_DURATION_S: float = 300.0
+DEFAULT_MISSING_COUNTDOWN_FALLBACK_S: float = 300.0
+
+
+class _UnsetType:
+    """区分可选参数未传入与显式传入 `None` 的哨兵类型。"""
+
+
+_UNSET = _UnsetType()
+
+
 @dataclass
 class FactoryPermanentCalibration:
     """永久秒产表（层 1）：按 `account_id` 永久落盘，跨日 `00:00` 与人工退让均不清零。"""
@@ -45,6 +56,7 @@ class BuildingQueueState:
     recorded_at_ms: int = 0
     queue_capacity: int = 6
     level: int | None = None
+    next_claim_at_ms: int | None = None
 
 
 @dataclass
@@ -491,6 +503,63 @@ def derive_slot1_blocked_buildings(
     return blocked
 
 
+def compute_queue_next_claim_at_ms(
+    *,
+    now_ms: int,
+    queue_slots: Sequence[str],
+    slot1_remaining_s: float | None,
+    daily: FactoryDailyCalibration,
+    permanent_instant_items: Collection[str] = (),
+    recipes: Mapping[str, RecipeNode] | None = None,
+    min_batch_seconds: float = DEFAULT_MIN_BATCH_DURATION_S,
+    missing_countdown_fallback_s: float = DEFAULT_MISSING_COUNTDOWN_FALLBACK_S,
+) -> int | None:
+    """根据当前队列槽位、第 1 槽倒计时与当日已知单件耗时推算下次领取时间戳（毫秒）。
+
+    规则：
+    - 队列为空 → 返回 `None`；
+    - 第 1 槽：优先使用合法 `slot1_remaining_s`（`>= 0`）；若倒计时 OCR 偶发缺失，
+      先查永久秒产（`0.0`），再查当日实测有效耗时/配方原始耗时，仍未知则以
+      `missing_countdown_fallback_s`（默认 300s）兜底；
+    - 第 2~6 槽：在累计耗时未超过 `min_batch_seconds`（默认 300s）前继续扫描：
+      - 永久秒产或当日已测为 `0.0s` 秒产 → 耗时 `0.0`，不拉长累计耗时并继续看下一槽；
+      - 当日实测正耗时（`daily.observed_effective_durations_s`）→ 累加至总耗时；
+      - 耗时未知项（第 2~6 槽无法观察倒计时）→ 立刻止步，返回当前累计完工时间戳。
+    """
+    if not queue_slots:
+        return None
+
+    permanent_set = set(permanent_instant_items)
+    first_item = queue_slots[0]
+    if slot1_remaining_s is not None and slot1_remaining_s >= 0:
+        acc_s = float(slot1_remaining_s)
+    elif first_item in permanent_set:
+        acc_s = 0.0
+    else:
+        eff_s = compute_effective_item_duration_s(first_item, daily, recipes=recipes)
+        if eff_s is not None and eff_s >= 0:
+            acc_s = float(eff_s)
+        else:
+            base_s = _base_duration_of(first_item, daily, recipes)
+            if base_s is not None and base_s >= 0:
+                acc_s = float(base_s)
+            else:
+                acc_s = max(0.0, float(missing_countdown_fallback_s))
+
+    for item in queue_slots[1:]:
+        if acc_s > min_batch_seconds:
+            break
+        observed = daily.observed_effective_durations_s.get(item)
+        if item in permanent_set or (observed is not None and observed == 0.0):
+            continue
+        if observed is not None and observed > 0.0:
+            acc_s += float(observed)
+            continue
+        break
+
+    return int(now_ms) + int(round(max(0.0, acc_s) * 1000))
+
+
 def should_skip_factory_visit(
     state: AccountFactoryProgressState,
     *,
@@ -501,7 +570,9 @@ def should_skip_factory_visit(
     recipes=None,
     observed_instant_items=None,
     reserved_free_slot_buildings=None,
-    reserve_free_slots: int = 1,
+    reserve_free_slots: int = 0,
+    respect_next_claim_at: bool = True,
+    fill_non_empty_instant_slots: bool = False,
 ) -> FactoryVisitSkipDecision:
     if not state.dynamic.calibrated or state.dynamic.dirty_reason:
         return FactoryVisitSkipDecision(
@@ -529,16 +600,26 @@ def should_skip_factory_visit(
             permanent_instant_items=permanent,
         )
         projections[building] = p
-        if p.next_completion_ms is not None:
-            wakeups.append(p.next_completion_ms)
-        if p.has_pending_completion or p.slot1_is_instant:
-            needed.append(building)
-            continue
+        has_explicit_claim = (
+            respect_next_claim_at and bldg.next_claim_at_ms is not None
+        )
+        if has_explicit_claim:
+            assert bldg.next_claim_at_ms is not None
+            if now_ms >= bldg.next_claim_at_ms:
+                needed.append(building)
+                continue
+            wakeups.append(bldg.next_claim_at_ms)
+        else:
+            if p.next_completion_ms is not None:
+                wakeups.append(p.next_completion_ms)
+            if p.has_pending_completion or p.slot1_is_instant:
+                needed.append(building)
+                continue
         in_progress = dict(p.predicted_completed)
         for item in p.predicted_remaining_slots:
             in_progress[item] = in_progress.get(item, 0) + 1
         effective_reserve = max(base_reserve, 1 if building in reserved else 0)
-        usable_long_free = max(0, p.predicted_free_slots - effective_reserve)
+        usable_free = max(0, p.predicted_free_slots - effective_reserve)
         has_instant_gap = False
         has_long_gap = False
         for item in items:
@@ -560,12 +641,21 @@ def should_skip_factory_visit(
             p.predicted_remaining_slots,
             slot1_is_instant=p.slot1_is_instant,
         )
-        if slot1_blocked:
-            if usable_long_free > 0 and (has_instant_gap or has_long_gap):
-                # 队首被非秒产占据时，秒产同样受 5/6 留 1 空槽约束；已达 5/6 且无到期槽时 0 点击跳过。
+        non_empty_waiting = slot1_blocked or (
+            has_explicit_claim and bool(bldg.queue_slots)
+        )
+        if non_empty_waiting:
+            if has_explicit_claim or fill_non_empty_instant_slots:
+                # 统一算法契约：非空厂在未到 next_claim_at_ms 前仅在允许空位补秒产且
+                # 存在可用空槽与秒产缺口时进厂，否则（含 6/6 满槽或无秒产缺口）0 点击跳过。
+                if fill_non_empty_instant_slots and usable_free > 0 and has_instant_gap:
+                    needed.append(building)
+            elif usable_free > 0 and (has_instant_gap or has_long_gap):
+                # 兼容未设置 next_claim_at_ms 的调用方：有可用空槽且存在缺口时进厂补排，
+                # 满槽（默认 6/6 或显式 reserve_free_slots=1 时 5/6）0 点击跳过。
                 needed.append(building)
         elif (p.predicted_free_slots > 0 and has_instant_gap) or (
-            usable_long_free > 0 and has_long_gap
+            usable_free > 0 and has_long_gap
         ):
             # Ingredient sufficiency is unknown at this abstraction; conservatively visit.
             needed.append(building)
@@ -587,6 +677,7 @@ def reconcile_building_visit_queue_delta(
     now_ms,
     claimed_finished=False,
     recipes=None,
+    next_claim_at_ms: int | None = None,
 ):
     prev = state.dynamic.buildings.get(building)
     old, cur = {}, {}
@@ -607,13 +698,20 @@ def reconcile_building_visit_queue_delta(
         )
         credited[item] = state.dynamic.stock[item] - before
     drift = any(n > old.get(i, 0) for i, n in cur.items())
+    resolved_slots = tuple(observed_queue_slots)
+    resolved_next_claim = (
+        int(next_claim_at_ms)
+        if next_claim_at_ms is not None and resolved_slots
+        else None
+    )
     state.dynamic.buildings[building] = BuildingQueueState(
         building,
-        tuple(observed_queue_slots),
+        resolved_slots,
         slot1_remaining_s,
         now_ms,
         prev.queue_capacity if prev else 6,
         prev.level if prev else None,
+        next_claim_at_ms=resolved_next_claim,
     )
     return QueueDeltaReconciliation(
         building, done, credited, drift, "unexpected_queue_growth" if drift else None
@@ -660,6 +758,7 @@ def record_building_action_mutation(
     ingredients: Mapping[str, int] | None = None,
     yield_qty: int = 1,
     deduct_ingredients: bool = True,
+    next_claim_at_ms: int | None | _UnsetType = _UNSET,
 ):
     cap = (recipes or DEFAULT_RECIPE_CATALOG).get(item)
     stock_cap = cap.stock_cap if cap else DEFAULT_NATIVE_STOCK_CAP
@@ -688,13 +787,32 @@ def record_building_action_mutation(
     )
     if not is_instant and observed_queue_slots is None:
         slots.append(item)
+    resolved_slots = tuple(slots)
+    if isinstance(next_claim_at_ms, _UnsetType):
+        resolved_next_claim = (
+            prev.next_claim_at_ms
+            if (
+                resolved_slots
+                and prev is not None
+                and prev.queue_slots
+                and resolved_slots[0] == prev.queue_slots[0]
+            )
+            else None
+        )
+    else:
+        resolved_next_claim = (
+            int(next_claim_at_ms)
+            if next_claim_at_ms is not None and resolved_slots
+            else None
+        )
     state.dynamic.buildings[building] = BuildingQueueState(
         building,
-        tuple(slots),
+        resolved_slots,
         slot1_remaining_s,
         now_ms,
         prev.queue_capacity if prev else 6,
         prev.level if prev else None,
+        next_claim_at_ms=resolved_next_claim,
     )
 
 
@@ -763,7 +881,7 @@ class FactoryProgressStore:
             permanent = FactoryPermanentCalibration(
                 {str(x).strip() for x in permanent_instant if str(x).strip()}
             )
-            dyn = raw["dynamic"]
+            dyn = dict(raw["dynamic"])
             dyn["buildings"] = {
                 k: BuildingQueueState(
                     official_name=str(v.get("official_name") or k),
@@ -772,8 +890,14 @@ class FactoryProgressStore:
                     recorded_at_ms=int(v.get("recorded_at_ms") or 0),
                     queue_capacity=int(v.get("queue_capacity") or 6),
                     level=v.get("level"),
+                    next_claim_at_ms=(
+                        int(v["next_claim_at_ms"])
+                        if v.get("next_claim_at_ms") is not None
+                        and not isinstance(v.get("next_claim_at_ms"), bool)
+                        else None
+                    ),
                 )
-                for k, v in dyn["buildings"].items()
+                for k, v in (dyn.get("buildings") or {}).items()
             }
             state = AccountFactoryProgressState(
                 int(account_id),

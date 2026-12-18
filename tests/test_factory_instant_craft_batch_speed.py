@@ -1938,6 +1938,7 @@ def test_idle_restock_always_reserves_one_empty_slot_5_of_6_and_zero_click_skips
         target_items_by_building={"建材厂": ("木板",)},
         stock_targets={"木板": 50},
         recipes=DEFAULT_RECIPE_CATALOG,
+        reserve_free_slots=1,
     )
     assert dec_full_5_of_6.should_skip is True
     assert dec_full_5_of_6.reason == "no_work_due"
@@ -1948,6 +1949,7 @@ def test_idle_restock_always_reserves_one_empty_slot_5_of_6_and_zero_click_skips
         target_items_by_building={"建材厂": ("木板",)},
         stock_targets={"木板": 50},
         recipes=DEFAULT_RECIPE_CATALOG,
+        reserve_free_slots=1,
     )
     assert dec_after_complete.should_skip is False
     assert "建材厂" in dec_after_complete.buildings_needing_visit
@@ -3226,6 +3228,7 @@ def test_non_empty_slot1_known_permanent_instant_stayed_5s_demotes_and_enables_5
         target_items_by_building={"海水提取厂": ("淡水",)},
         stock_targets={"淡水": 50},
         recipes=DEFAULT_RECIPE_CATALOG,
+        reserve_free_slots=1,
     )
     assert dec.should_skip is True
     assert dec.reason == "no_work_due"
