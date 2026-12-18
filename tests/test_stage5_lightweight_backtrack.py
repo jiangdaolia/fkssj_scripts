@@ -27,6 +27,7 @@ from backend.store.database import StateStore
 from backend.vision.calibration import REF_WIN_H, REF_WIN_W
 from backend.vision.ports import OcrLine
 from backend.vision.templates import VisionTemplateStore
+from tests.helpers.trade_port_fixtures import make_trade_port_frame as _make_trade_port_frame_tpl
 from backend.vision.testing import build_offline_platform_ports
 
 
@@ -72,20 +73,14 @@ def _paint_red_rect(frame: np.ndarray, x1: int, y1: int, x2: int, y2: int) -> No
 def _make_trade_port_frame(
     store: VisionTemplateStore,
     berth_crates: dict[int, list[str]],
+    *,
+    with_shortage_modal: bool = False,
 ) -> np.ndarray:
-    frame = np.full((REF_WIN_H, REF_WIN_W, 3), (65, 55, 45), dtype=np.uint8)
-    _paste_anchor(frame, store, "trade_close_x")
-    berth_y = {1: (412, 455, 492), 2: (823, 866, 903), 3: (1234, 1277, 1314)}
-    crate_xs = (240, 378, 515, 653)
-    for b_idx, states in berth_crates.items():
-        cy, ny1, ny2 = berth_y[b_idx]
-        for c_idx, st in enumerate(states):
-            cx = crate_xs[c_idx]
-            if st == "loaded":
-                _paint_green_rect(frame, cx - 28, cy - 28, cx + 28, cy + 28)
-            elif st == "ready":
-                _paint_green_rect(frame, cx - 18, ny1 + 8, cx + 18, ny2 - 8)
-    return frame
+    return _make_trade_port_frame_tpl(
+        store,
+        berth_crates=berth_crates,
+        with_shortage_modal=with_shortage_modal,
+    )
 
 
 def _make_trade_crate_card_frame(store: VisionTemplateStore) -> np.ndarray:
@@ -156,6 +151,11 @@ async def test_instant_craft_completion_wakes_whole_trade_ship_and_guild_order_o
         tpl_store,
         berth_crates={1: ["loaded", "loaded", "loaded", "shortage"]},
     )
+    f_port_shortage_modal = _make_trade_port_frame(
+        tpl_store,
+        berth_crates={1: ["loaded", "loaded", "loaded", "shortage"]},
+        with_shortage_modal=True,
+    )
     f_port_ready = _make_trade_port_frame(
         tpl_store,
         berth_crates={1: ["loaded", "loaded", "loaded", "ready"]},
@@ -164,7 +164,6 @@ async def test_instant_craft_completion_wakes_whole_trade_ship_and_guild_order_o
         tpl_store,
         berth_crates={1: ["loaded", "loaded", "loaded", "loaded"]},
     )
-    f_card = _make_trade_crate_card_frame(tpl_store)
     f_alliance_cities = _make_alliance_cities_frame(tpl_store, has_recommended_city=True)
     f_guild_panel = _make_guild_recruit_frame(
         tpl_store, [("衣服", False), ("酒精", False), ("海藻酒", False)]
@@ -173,10 +172,11 @@ async def test_instant_craft_completion_wakes_whole_trade_ship_and_guild_order_o
     f_hud = _make_clean_hud_frame(tpl_store)
     bundle = build_offline_platform_ports(
         frames=[
-            # Wave 1: 贸易进港扫描缺料 -> 联盟扫描缺料
+            # Wave 1: 贸易进港点全部交货 -> 弹所需产品不足读缺口并关窗 -> 退回 HUD -> 联盟扫描缺料
             ("w1_trade_hud_in", f_hud),
             ("w1_port", f_port_short),
-            ("w1_card", f_card),
+            ("w1_shortage", f_port_shortage_modal),
+            ("w1_port_after_close", f_port_short),
             ("w1_port_wd0", f_port_short),
             ("w1_trade_hud_wd", f_hud),
             ("w1_trade_hud_exit", f_hud),
@@ -186,11 +186,11 @@ async def test_instant_craft_completion_wakes_whole_trade_ship_and_guild_order_o
             ("w1_guild_wd0", f_guild_panel),
             ("w1_guild_hud_wd", f_hud),
             ("w1_guild_hud_exit", f_hud),
-            # Wave 2 (秒产补齐后二次唤醒): 贸易装满发船 -> 联盟提交 1 单后刷新为缺货
+            # Wave 2 (秒产补齐后二次唤醒): 贸易 1 键全部交货发船 -> 退回 HUD -> 联盟提交 1 单后刷新为缺货
             ("w2_trade_hud_in", f_hud),
             ("w2_port", f_port_ready),
-            ("w2_card", f_card),
             ("w2_port_after", f_port_loaded),
+            ("w2_port_departed", f_port_loaded),
             ("w2_port_wd0", f_port_loaded),
             ("w2_trade_hud_wd", f_hud),
             ("w2_trade_hud_exit", f_hud),
@@ -206,12 +206,14 @@ async def test_instant_craft_completion_wakes_whole_trade_ship_and_guild_order_o
         jitter_scale=0.0,
         repeat_last=True,
     )
-    for pid in ("w1_port", "w2_port", "w2_port_after"):
+    for pid in ("w1_port", "w2_port"):
         bundle.ocr.register(pid, "trade_berth_1_btn", [OcrLine("全部交货", 0.99)])
-        bundle.ocr.register(pid, "trade_berth_2_btn", [OcrLine("返回时间: 01:00:00", 0.99)])
-        bundle.ocr.register(pid, "trade_berth_3_btn", [OcrLine("返回时间: 01:00:00", 0.99)])
-    bundle.ocr.register("w1_card", "trade_crate_detail", [OcrLine("衣服", 0.99), OcrLine("需要: 1/3", 0.99)])
-    bundle.ocr.register("w2_card", "trade_crate_detail", [OcrLine("衣服", 0.99), OcrLine("需要: 4/3", 0.99)])
+        bundle.ocr.register(pid, "trade_berth_2_band", [OcrLine("返回时间: 01:00:00", 0.99)])
+        bundle.ocr.register(pid, "trade_berth_3_band", [OcrLine("返回时间: 01:00:00", 0.99)])
+    bundle.ocr.register("w1_shortage", "shortage_modal_title", [OcrLine("所需产品不足", 0.99)])
+    bundle.ocr.register("w1_shortage", "trade_shortage_list_b1_p1", [OcrLine("衣服还需: 2", 0.99)])
+    bundle.ocr.register("w2_port_after", "trade_berth_1_band", [OcrLine("返回中", 0.99)])
+    bundle.ocr.register("w2_port_departed", "trade_berth_1_band", [OcrLine("返回中", 0.99)])
 
     bundle.ocr.register("w1_guild", "guild_slot_0", [OcrLine("1/1", 0.99)])
     bundle.ocr.register("w1_guild", "guild_slot_1", [OcrLine("2/2", 0.99)])
@@ -307,7 +309,11 @@ async def test_partial_instant_craft_never_wakes_incomplete_trade_ship_or_guild_
         tpl_store,
         berth_crates={1: ["loaded", "loaded", "shortage", "shortage"]},
     )
-    f_card = _make_trade_crate_card_frame(tpl_store)
+    f_port_shortage_modal = _make_trade_port_frame(
+        tpl_store,
+        berth_crates={1: ["loaded", "loaded", "shortage", "shortage"]},
+        with_shortage_modal=True,
+    )
     f_alliance_cities = _make_alliance_cities_frame(tpl_store, has_recommended_city=True)
     f_guild_panel = _make_guild_recruit_frame(
         tpl_store, [("衣服", True), ("海藻酒", True), ("酒精", False)]
@@ -318,8 +324,8 @@ async def test_partial_instant_craft_never_wakes_incomplete_trade_ship_or_guild_
         frames=[
             ("w1_trade_hud_in", f_hud),
             ("w1_port", f_port_short),
-            ("w1_card_0", f_card),
-            ("w1_card_1", f_card),
+            ("w1_shortage", f_port_shortage_modal),
+            ("w1_port_after_close", f_port_short),
             ("w1_port_wd0", f_port_short),
             ("w1_trade_hud_wd", f_hud),
             ("w1_trade_hud_exit", f_hud),
@@ -335,10 +341,14 @@ async def test_partial_instant_craft_never_wakes_incomplete_trade_ship_or_guild_
         repeat_last=True,
     )
     bundle.ocr.register("w1_port", "trade_berth_1_btn", [OcrLine("全部交货", 0.99)])
-    bundle.ocr.register("w1_port", "trade_berth_2_btn", [OcrLine("返回时间: 01:00:00", 0.99)])
-    bundle.ocr.register("w1_port", "trade_berth_3_btn", [OcrLine("返回时间: 01:00:00", 0.99)])
-    bundle.ocr.register("w1_card_0", "trade_crate_detail", [OcrLine("衣服", 0.99), OcrLine("需要: 0/2", 0.99)])
-    bundle.ocr.register("w1_card_1", "trade_crate_detail", [OcrLine("海藻酒", 0.99), OcrLine("需要: 0/2", 0.99)])
+    bundle.ocr.register("w1_port", "trade_berth_2_band", [OcrLine("返回时间: 01:00:00", 0.99)])
+    bundle.ocr.register("w1_port", "trade_berth_3_band", [OcrLine("返回时间: 01:00:00", 0.99)])
+    bundle.ocr.register("w1_shortage", "shortage_modal_title", [OcrLine("所需产品不足", 0.99)])
+    bundle.ocr.register(
+        "w1_shortage",
+        "trade_shortage_list_b1_p1",
+        [OcrLine("衣服还需: 2", 0.99), OcrLine("海藻酒还需: 2", 0.99)],
+    )
     bundle.ocr.register("w1_guild", "guild_slot_0", [OcrLine("0/2", 0.99)])
     bundle.ocr.register("w1_guild", "guild_slot_1", [OcrLine("0/1", 0.99)])
     bundle.ocr.register("w1_guild", "guild_slot_2", [OcrLine("2/2", 0.99)])

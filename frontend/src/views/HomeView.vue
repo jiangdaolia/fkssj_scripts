@@ -256,7 +256,7 @@ function isRoleSelected(id: number): boolean {
               </div>
 
               <div class="role-stat-cell">
-                搁浅货轮：<strong>{{ role.roleCard.cargoRemainingText }}</strong>
+                贸易港口：<strong>{{ role.roleCard.cargoRemainingText }}</strong>
               </div>
               <div class="role-stat-cell">
                 世界BOSS：<strong>{{ role.roleCard.worldBossText }}</strong>

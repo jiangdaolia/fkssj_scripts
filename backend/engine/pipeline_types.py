@@ -127,13 +127,14 @@ class TradeBerthSnapshot:
     """贸易港口单个泊位货船状态与装货摘要。"""
 
     berth_index: int
-    state: Literal["docked", "returning", "claim"]
+    state: Literal["docked", "returning", "claim", "locked"]
     missing_crates: int = 0
     crates: tuple[TradeCrateSnapshot, ...] = ()
     loaded_count: int = 0
     claimed_reward: bool = False
     ship_departed: bool = False
     arrival_at_ms: int | None = None
+    net_deficits: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -148,6 +149,7 @@ class TradeFulfillmentResult:
     unmet_demands: dict[str, int] = field(default_factory=dict)
     reserved_inventory: dict[str, int] = field(default_factory=dict)
     shortage_modal_dismissed: int = 0
+    batch_loads_now: int = 0
 
 
 @dataclass(frozen=True)

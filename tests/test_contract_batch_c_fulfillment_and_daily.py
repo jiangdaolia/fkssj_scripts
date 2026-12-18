@@ -57,6 +57,7 @@ from backend.store.database import StateStore
 from backend.vision.calibration import REF_WIN_H, REF_WIN_W
 from backend.vision.ports import CapturedFrame, OcrLine
 from backend.vision.templates import VisionTemplateStore
+from tests.helpers.trade_port_fixtures import make_trade_port_frame as _make_trade_port_frame_tpl
 from tests.helpers.task_contract_matrix import (
     CONTRACT_MATRIX_CASE_IDS,
     ContractCaseSetup,
@@ -1017,20 +1018,14 @@ def _make_trade_port_frame(
     *,
     berth_crates: Mapping[int, Sequence[str]],
     bg_color: tuple[int, int, int] = (65, 55, 45),
+    with_shortage_modal: bool = False,
 ) -> np.ndarray:
-    frame = np.full((REF_WIN_H, REF_WIN_W, 3), bg_color, dtype=np.uint8)
-    _paste_anchor(frame, store, "trade_close_x")
-    berth_y = {1: (412, 455, 492), 2: (823, 866, 903), 3: (1234, 1277, 1314)}
-    crate_xs = (240, 378, 515, 653)
-    for b_idx, states in berth_crates.items():
-        cy, ny1, ny2 = berth_y[b_idx]
-        for c_idx, st in enumerate(states):
-            cx = crate_xs[c_idx]
-            if st == "loaded":
-                _paint_green(frame, cx - 28, cy - 28, cx + 28, cy + 28)
-            elif st == "ready":
-                _paint_green(frame, cx - 18, ny1 + 8, cx + 18, ny2 - 8)
-    return frame
+    return _make_trade_port_frame_tpl(
+        store,
+        berth_crates={k: list(v) for k, v in berth_crates.items()},
+        with_shortage_modal=with_shortage_modal,
+        bg_color_bgr=bg_color,
+    )
 
 
 def _make_trade_crate_card_frame(store: VisionTemplateStore) -> np.ndarray:
@@ -1054,8 +1049,8 @@ def _build_cargo_berth_harness(
     f_hud = synthesize_clean_hud_frame(store)
 
     if mode == "preempt":
-        initial_crates = ["loaded", "loaded", "ready", "ready"]
-        after_one_crates = ["loaded", "loaded", "loaded", "ready"]
+        initial_crates = ["loaded", "loaded", "ready", "shortage"]
+        after_one_crates = ["loaded", "loaded", "loaded", "shortage"]
     elif mode == "noop":
         initial_crates = ["loaded", "loaded", "loaded", "loaded"]
         after_one_crates = ["loaded", "loaded", "loaded", "loaded"]
@@ -1076,7 +1071,6 @@ def _build_cargo_berth_harness(
     f_port_after = _make_trade_port_frame(
         store, berth_crates=berth_map_after, bg_color=(72, 62, 52)
     )
-    f_card = _make_trade_crate_card_frame(store)
     f_dirty_red = synthesize_non_hud_frame(store, with_red_back=True, bg_color_bgr=(60, 50, 45))
     f_stuck = synthesize_non_hud_frame(store, with_red_back=False, bg_color_bgr=(35, 35, 40))
 
@@ -1104,12 +1098,11 @@ def _build_cargo_berth_harness(
         if roi_name == f"trade_berth_{berth_idx}_btn":
             if mode == "noop":
                 return [OcrLine("返回中", 0.99)]
+            if frame_id == "port_after" and mode != "preempt":
+                return [OcrLine("返回中", 0.99)]
             return [OcrLine("全部交货", 0.99)]
         if roi_name and roi_name.startswith("trade_berth_") and roi_name.endswith("_btn"):
             return [OcrLine("全部交货", 0.99)]
-        if roi_name == "trade_crate_detail" and frame_id == "card":
-            owned = max(2, 10 - c_state["loaded_count"] * 2)
-            return [OcrLine("烤鱼", 0.99), OcrLine(f"需要: {owned}/2", 0.99)]
         return []
 
     harness = build_contract_offline_context(
@@ -1124,20 +1117,16 @@ def _build_cargo_berth_harness(
     def _on_click(_x: float, _y: float, label: str) -> None:
         if "trade:open_port" in label:
             c_state["screen"] = "hud" if mode == "entry_not_opened" else "port_before"
-        elif "trade:open_crate_b" in label:
+        elif "trade:load_all_b" in label:
             for b in (1, 2, 3):
-                if f"_b{b}_" in label:
+                if f"_b{b}" in label:
                     c_state["touched_berths"].add(b)
-            c_state["screen"] = "card"
-        elif "trade:load_crate_b" in label:
             if mode != "no_change":
                 c_state["loaded_count"] += 1
                 c_state["screen"] = "port_after"
                 if mode == "preempt" and c_state["loaded_count"] >= 1:
                     c_state["preempt_armed"] = True
-            # mode == "no_change" 时保持停留在 card，验证无变化拦截
-        elif "trade:dismiss_crate" in label:
-            c_state["screen"] = "port_after" if c_state["loaded_count"] > 0 else "port_before"
+            # mode == "no_change" 时保持停留在 port_before，无新增绿勾，验证无变化拦截
         elif "trade:close_port" in label or "withdraw_close_port" in label:
             if mode == "dirty_exit_degraded":
                 c_state["screen"] = "dirty_red"
@@ -1155,7 +1144,6 @@ def _build_cargo_berth_harness(
             "hud": lambda: ("hud", f_hud),
             "port_before": lambda: ("port_before", f_port_before),
             "port_after": lambda: ("port_after", f_port_after),
-            "card": lambda: ("card", f_card),
             "dirty_red": lambda: ("dirty_red", f_dirty_red),
             "stuck": lambda: ("stuck", f_stuck),
         },
@@ -1265,7 +1253,8 @@ def _make_cargo_berth_scenario(berth_idx: int) -> TaskContractScenario:
         normal_flow=_normal,
         verified_noop=_noop,
         false_positive=_fp,
-        missing_facts=_missing_facts,
+        # ADR-0022: island.factory:snapshot 已降为软依赖，贸易港口支持零硬依赖独立运行
+        missing_facts=None,
         soft_preempt_and_recovery=_preempt,
         dirty_exit_escalation_degraded=_dirty_deg,
         dirty_exit_escalation_breaker=_dirty_brk,
@@ -1340,12 +1329,12 @@ async def test_island_cargo_panel_batch_vs_standalone_single_berth_isolation(
     state: dict[str, Any] = {"screen": "hud", "loaded": 0, "open_port_clicks": 0, "berths": set()}
 
     def _ocr(_roi: Any, frame_id: str | None, roi_name: str | None, _bb: Any) -> list[OcrLine]:
-        if roi_name in ("trade_berth_1_btn", "trade_berth_2_btn"):
-            return [OcrLine("全部交货", 0.99)]
+        if roi_name == "trade_berth_1_btn":
+            return [OcrLine("返回中", 0.99)] if state["loaded"] >= 1 else [OcrLine("全部交货", 0.99)]
+        if roi_name == "trade_berth_2_btn":
+            return [OcrLine("返回中", 0.99)] if state["loaded"] >= 2 else [OcrLine("全部交货", 0.99)]
         if roi_name == "trade_berth_3_btn":
             return [OcrLine("返回时间: 00:10:00", 0.99)]
-        if roi_name == "trade_crate_detail" and frame_id == "card":
-            return [OcrLine("烤鱼", 0.99), OcrLine("需要: 6/2", 0.99)]
         return []
 
     harness.bundle.ocr._resolver = _ocr
@@ -1354,12 +1343,10 @@ async def test_island_cargo_panel_batch_vs_standalone_single_berth_isolation(
         if "trade:open_port" in label:
             state["open_port_clicks"] += 1
             state["screen"] = "port"
-        elif "trade:open_crate_b" in label:
+        elif "trade:load_all_b" in label:
             for b in (1, 2, 3):
-                if f"_b{b}_" in label:
+                if f"_b{b}" in label:
                     state["berths"].add(b)
-            state["screen"] = "card"
-        elif "trade:load_crate_b" in label:
             state["loaded"] += 1
             state["screen"] = "port"
         elif "trade:close_port" in label:
@@ -2015,7 +2002,9 @@ async def test_panel_group_batch_emits_peer_berth_progress_event_when_primary_be
     }
     f_port_before = _make_trade_port_frame(store, berth_crates=berth_before)
     f_port_after = _make_trade_port_frame(store, berth_crates=berth_after, bg_color=(72, 62, 52))
-    f_card = _make_trade_crate_card_frame(store)
+    f_port_shortage = _make_trade_port_frame(
+        store, berth_crates=berth_after, with_shortage_modal=True, bg_color=(72, 62, 52)
+    )
 
     mod = IslandCargoModule()
     reg = ModuleRegistry([mod])
@@ -2028,18 +2017,20 @@ async def test_panel_group_batch_emits_peer_berth_progress_event_when_primary_be
     }
     state: dict[str, Any] = {
         "screen": "hud",
-        "active_berth": 0,
         "loaded_b2": False,
     }
 
     def _ocr_resolver(_roi: Any, frame_id: str | None, roi_name: str | None, _bb: Any) -> list[OcrLine]:
-        if roi_name and roi_name.startswith("trade_berth_") and roi_name.endswith("_btn"):
+        if roi_name == "shortage_modal_title" and frame_id == "port_shortage":
+            return [OcrLine("所需产品不足", 0.99)]
+        if roi_name == "trade_shortage_list_b1_p1" and frame_id == "port_shortage":
+            return [OcrLine("海藻酒还需: 5", 0.99)]
+        if roi_name == "trade_berth_2_btn":
+            return [OcrLine("返回中", 0.99)] if state["loaded_b2"] else [OcrLine("全部交货", 0.99)]
+        if roi_name == "trade_berth_3_btn":
+            return [OcrLine("返回中", 0.99)]
+        if roi_name == "trade_berth_1_btn":
             return [OcrLine("全部交货", 0.99)]
-        if roi_name == "trade_crate_detail" and frame_id == "card":
-            if state["active_berth"] == 2:
-                return [OcrLine("烤鱼", 0.99), OcrLine("需要: 10/2", 0.99)]
-            # berth_1 缺货：拥有 0 / 需要 5
-            return [OcrLine("海藻酒", 0.99), OcrLine("需要: 0/5", 0.99)]
         return []
 
     harness = build_contract_offline_context(
@@ -2056,17 +2047,13 @@ async def test_panel_group_batch_emits_peer_berth_progress_event_when_primary_be
     def _on_click(_x: float, _y: float, label: str) -> None:
         if "trade:open_port" in label:
             state["screen"] = "port_before"
-        elif "trade:open_crate_b2_" in label:
-            state["active_berth"] = 2
-            state["screen"] = "card"
-        elif "trade:open_crate_b1_" in label:
-            state["active_berth"] = 1
-            state["screen"] = "card"
-        elif "trade:load_crate_b2_" in label:
+        elif "trade:load_all_b2" in label:
             state["loaded_b2"] = True
             state["screen"] = "port_after"
-        elif "trade:dismiss_crate" in label:
-            state["screen"] = "port_after" if state["loaded_b2"] else "port_before"
+        elif "trade:load_all_b1" in label:
+            state["screen"] = "port_shortage"
+        elif "trade:shortage_close_b1" in label:
+            state["screen"] = "port_after"
         elif "trade:close_port" in label or "withdraw_close_port" in label:
             state["screen"] = "hud"
 
@@ -2077,7 +2064,7 @@ async def test_panel_group_batch_emits_peer_berth_progress_event_when_primary_be
             "hud": lambda: ("hud", f_hud),
             "port_before": lambda: ("port_before", f_port_before),
             "port_after": lambda: ("port_after", f_port_after),
-            "card": lambda: ("card", f_card),
+            "port_shortage": lambda: ("port_shortage", f_port_shortage),
         },
         on_click=_on_click,
     )
@@ -2116,7 +2103,7 @@ async def test_panel_group_batch_emits_peer_berth_progress_event_when_primary_be
     assert step.emitted_event is not None
     assert step.emitted_event["module"] == "贸易港口"
     assert step.emitted_event["meta"]["taskId"] == "island.cargo:berth_2"
-    assert "贸易装船 1 箱" in step.emitted_event["desc"]
+    assert "装船 1 箱" in step.emitted_event["desc"]
     assert hasattr(step, "emitted_events")
     assert len(step.emitted_events) == 1
     assert step.emitted_events[0]["meta"]["taskId"] == "island.cargo:berth_2"

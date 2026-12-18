@@ -659,6 +659,8 @@ class TaskPipelineExecutor:
                     entry_clean_frame = gate_res.last_frame or frame
                 else:
                     entry_clean_frame = frame
+            if session is not None and entry_clean_frame is not None:
+                session.shared_state["entry_clean_frame"] = entry_clean_frame
             self._record_timing(
                 timings,
                 stage="entry_gate",

@@ -372,9 +372,14 @@ function countByChannel(ch: ChatChannel): number {
               船期: {{ formatCd(ship.arrivalAt) }}
             </span>
           </div>
-          <div class="ov-order-reqs">
-            <span v-for="(p, pIdx) in ship.products || []" :key="pIdx" class="ov-mat-chip">
-              货箱: {{ p.name }}×{{ p.count }}
+          <div v-if="(ship.products || []).length > 0" class="ov-order-reqs">
+            <span
+              v-for="(p, pIdx) in ship.products || []"
+              :key="pIdx"
+              class="ov-mat-chip"
+              :class="{ 'is-shortage': Boolean(p.isShortage) || p.color === 'red' || p.filled === false }"
+            >
+              {{ (Boolean(p.isShortage) || String(p.name || '').startsWith('缺:')) ? `${p.name}×${p.count}` : `货箱: ${p.name}×${p.count}` }}
             </span>
           </div>
         </div>
@@ -979,6 +984,11 @@ function countByChannel(ch: ChatChannel): number {
   color: #41586b;
   border-radius: 5px;
   padding: 1px 7px;
+}
+
+.ov-mat-chip.is-shortage {
+  background: #fef2f2;
+  color: #b91c1c;
 }
 
 .ov-order-reason {
