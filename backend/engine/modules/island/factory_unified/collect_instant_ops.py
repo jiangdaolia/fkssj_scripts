@@ -15,8 +15,12 @@ from backend.engine.factory_production_planner import (
 )
 from backend.engine.factory_progress_ledger import (
     AccountFactoryProgressState,
-    apply_detail_card_truth_sync,
     reconcile_building_visit_queue_delta,
+)
+from backend.engine.modules.island._factory_stock_scan import (
+    extract_green_cell_templates,
+    read_detail_card_snapshot,
+    sync_detail_card_truth,
 )
 from backend.engine.modules.island._supply_helpers import (
     capture_frame,
@@ -32,78 +36,6 @@ def _fac_module() -> Any:
     from backend.engine.modules.island import factory as fac
 
     return fac
-
-
-def read_detail_card_snapshot(
-    ctx: TaskExecutionContext,
-    frame: CapturedFrame,
-    node: RecipeNode,
-) -> tuple[int | None, dict[str, int], int | None]:
-    """纯只读解析当前已选配方格的 `FACTORY_DETAIL_ROI` + `FACTORY_INGREDIENTS_ROI`。
-
-    返回 `(observed_stock, observed_ingredients, observed_cap)`，不修改任何库存或账本状态。
-    """
-    fac = _fac_module()
-    detail_lines = ocr_roi(
-        ctx,
-        frame,
-        fac.FACTORY_DETAIL_ROI,
-        roi_name="factory_recipe_detail",  # type: ignore[arg-type]
-    )
-    if not detail_lines:
-        detail_lines = ocr_roi(
-            ctx,
-            frame,
-            fac.FACTORY_DETAIL_ROI,
-            roi_name="factory_detail",  # type: ignore[arg-type]
-        )
-    obs_stock = fac.parse_detail_stock_quantity(detail_lines)
-    obs_cap = fac.parse_detail_stock_cap(detail_lines)
-
-    ing_lines = ocr_roi(
-        ctx,
-        frame,
-        fac.FACTORY_INGREDIENTS_ROI,
-        roi_name="factory_recipe_ingredients",  # type: ignore[arg-type]
-    )
-    obs_ings = fac.parse_recipe_ingredient_stocks(ing_lines, node)
-    return obs_stock, obs_ings, obs_cap
-
-
-def sync_detail_card_truth(
-    ctx: TaskExecutionContext,
-    state: AccountFactoryProgressState | None,
-    node: RecipeNode,
-    *,
-    obs_stock: int | None,
-    obs_ings: Mapping[str, int] | None,
-    raw_inventory: dict[str, int],
-) -> None:
-    """将详情卡实测成品与原料真值统一回写至本地字典、`ctx.ledger` 与工厂进度账本。"""
-    clean_ings: dict[str, int] = {}
-    if obs_ings:
-        for ing_name, qty in obs_ings.items():
-            clean_q = max(0, int(qty))
-            clean_ings[ing_name] = clean_q
-            raw_inventory[ing_name] = clean_q
-            if ctx.ledger is not None:
-                ctx.observe_live_stock(ing_name, clean_q)
-    if obs_stock is not None:
-        clean_s = max(0, int(obs_stock))
-        raw_inventory[node.item] = clean_s
-        if ctx.ledger is not None:
-            ctx.observe_live_stock(node.item, clean_s)
-    if state is not None and (obs_stock is not None or clean_ings):
-        if obs_stock is not None:
-            apply_detail_card_truth_sync(
-                state,
-                item=node.item,
-                observed_stock=max(0, int(obs_stock)),
-                observed_ingredients=clean_ings or None,
-            )
-        else:
-            for ing_name, clean_q in clean_ings.items():
-                state.dynamic.stock[ing_name] = clean_q
 
 
 def claim_visible_bubble_once(
@@ -188,19 +120,9 @@ def probe_collect_pre_queue_and_top_up_empty(
     pre_slot_items: list[str | None] | None = None
     pre_visual_occ = fac._observed_queue_occupied_fac(ctx, frame)
     if green_cells and ordered_bldg_recipes:
-        for r, c, _gr in green_cells:
-            slot_idx = r * 5 + c
-            if slot_idx >= len(ordered_bldg_recipes):
-                continue
-            rec_node = ordered_bldg_recipes[slot_idx]
-            pre_unlocked_from_green.add(rec_node.item)
-            cell_img = frame.frame_bgr[
-                fac.FACTORY_RECIPE_ROW_Y1S[r] : fac.FACTORY_RECIPE_ROW_Y2S[r],
-                fac.FACTORY_RECIPE_COL_X1S[c] : fac.FACTORY_RECIPE_COL_X2S[c],
-            ]
-            extracted = fac.extract_degreened_recipe_template(cell_img)
-            if extracted is not None:
-                pre_templates.append((rec_node.item, extracted[0], extracted[1]))
+        pre_unlocked_from_green, pre_templates = extract_green_cell_templates(
+            frame.frame_bgr, green_cells, ordered_bldg_recipes
+        )
         pre_slot_items = fac.identify_queue_slots_self_referenced(
             frame.frame_bgr, pre_templates
         )
@@ -366,3 +288,12 @@ def probe_collect_pre_queue_and_top_up_empty(
         preempted=preempted,
         no_change_count=nc_count,
     )
+
+
+__all__ = [
+    "CollectPreQueueResult",
+    "claim_visible_bubble_once",
+    "probe_collect_pre_queue_and_top_up_empty",
+    "read_detail_card_snapshot",
+    "sync_detail_card_truth",
+]

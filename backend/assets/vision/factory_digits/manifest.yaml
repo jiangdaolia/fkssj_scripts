@@ -1,0 +1,67 @@
+schemaVersion: 1
+description: 《疯狂水世界》生产建筑绿色配方格右下角 0~9 带黑描边固定灰度字模（894x1674 基准画布，脱敏均值字模）
+referenceSize:
+- 894
+- 1674
+templateHeight: 23
+digits:
+  '0':
+    image: 0.png
+    mask: 0_mask.png
+    width: 16
+    height: 23
+    sampleCount: 42
+  '1':
+    image: 1.png
+    mask: 1_mask.png
+    width: 12
+    height: 23
+    sampleCount: 40
+  '2':
+    image: 2.png
+    mask: 2_mask.png
+    width: 16
+    height: 23
+    sampleCount: 18
+  '3':
+    image: 3.png
+    mask: 3_mask.png
+    width: 16
+    height: 23
+    sampleCount: 10
+  '4':
+    image: 4.png
+    mask: 4_mask.png
+    width: 16
+    height: 23
+    sampleCount: 20
+  '5':
+    image: 5.png
+    mask: 5_mask.png
+    width: 16
+    height: 23
+    sampleCount: 38
+  '6':
+    image: 6.png
+    mask: 6_mask.png
+    width: 16
+    height: 23
+    sampleCount: 2
+  '7':
+    image: 7.png
+    mask: 7_mask.png
+    width: 16
+    height: 23
+    sampleCount: 3
+  '8':
+    image: 8.png
+    mask: 8_mask.png
+    width: 16
+    height: 23
+    sampleCount: 6
+  '9':
+    image: 9.png
+    mask: 9_mask.png
+    width: 16
+    height: 23
+    sampleCount: 8
