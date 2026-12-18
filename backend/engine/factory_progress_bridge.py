@@ -19,6 +19,7 @@ from backend.engine.factory_progress_ledger import (
     FactoryDynamicProgress,
     FactoryProgressStore,
     apply_external_consumption,
+    invalidate_non_instant_calibration,
     invalidate_on_human_yield,
     rollover_if_new_day,
 )
@@ -113,9 +114,25 @@ def invalidate_factory_progress_on_restart(
     *,
     reason: str = "engine_restart",
 ) -> AccountFactoryProgressState:
-    """脚本重启或新建引擎会话时清空动态层（保留永久秒产表与当日耗时表）并原子落盘。"""
+    """脚本重启或新建引擎会话时清空动态层（保留永久秒产表与周期内静态耗时表）并原子落盘。"""
     state = resolve_factory_progress_state(ctx)
     invalidate_on_human_yield(state, reason=reason)
+    persist_factory_progress_state(ctx, state)
+    return state
+
+
+def invalidate_factory_non_instant_calibration(
+    ctx: TaskExecutionContext | CycleContext,
+    *,
+    reason: str = "manual_non_instant_refresh",
+) -> AccountFactoryProgressState:
+    """主动手动刷新非秒产清单与实测有效耗时：清空静态非秒产/实测耗时与动态层，保留永久秒产表并原子落盘。"""
+    state = resolve_factory_progress_state(ctx)
+    invalidate_non_instant_calibration(
+        state,
+        current_day_key=_current_day_key(ctx),
+        reason=reason,
+    )
     persist_factory_progress_state(ctx, state)
     return state
 
@@ -161,6 +178,7 @@ __all__ = [
     "apply_factory_progress_external_consumption",
     "build_factory_progress_consumer",
     "init_factory_progress_store",
+    "invalidate_factory_non_instant_calibration",
     "invalidate_factory_progress_on_human_yield",
     "invalidate_factory_progress_on_restart",
     "persist_factory_progress_state",
