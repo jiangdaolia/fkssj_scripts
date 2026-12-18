@@ -17,6 +17,7 @@ from backend.engine.factory_progress_ledger import (
     apply_external_consumption,
     compute_effective_item_duration_s,
     compute_queue_next_claim_at_ms,
+    decay_slot1_remaining_s,
     demote_permanent_instant_item,
     estimate_queue_known_remaining_s,
     invalidate_on_human_yield,
@@ -1169,6 +1170,40 @@ def test_estimate_queue_known_remaining_s_and_top_up_short_non_empty_skip_gate()
         top_up_short_non_empty=True,
     )
     assert dec_advanced.should_skip is True
+
+    # 5) 仅在 observed_instant_items 中（尚未写入 permanent）的秒产在第 2 槽时不得被误判为未知槽
+    state.dynamic.buildings["材料厂"] = BuildingQueueState(
+        official_name="材料厂",
+        queue_slots=("短品", "未知品"),
+        slot1_remaining_s=90.0,
+        recorded_at_ms=now_ms,
+        queue_capacity=6,
+        level=3,
+        next_claim_at_ms=now_ms + 90_000,
+    )
+    dec_obs_instant = should_skip_factory_visit(
+        state,
+        now_ms=now_ms,
+        target_items_by_building={"材料厂": ("淡水", "短品", "长品")},
+        stock_targets={"淡水": 50, "短品": 50, "长品": 50},
+        recipes=recipes,
+        observed_instant_items={"未知品"},
+        fill_non_empty_instant_slots=True,
+        top_up_short_non_empty=True,
+    )
+    assert dec_obs_instant.should_skip is False
+    assert dec_obs_instant.buildings_needing_visit == ("材料厂",)
+
+    # 6) decay_slot1_remaining_s 扣减流逝且下界为 0.0
+    b_sample = BuildingQueueState(
+        official_name="材料厂",
+        queue_slots=("短品",),
+        slot1_remaining_s=45.0,
+        recorded_at_ms=now_ms,
+    )
+    assert decay_slot1_remaining_s(None, now_ms) is None
+    assert decay_slot1_remaining_s(b_sample, now_ms + 15_000) == 30.0
+    assert decay_slot1_remaining_s(b_sample, now_ms + 90_000) == 0.0
 
 
 

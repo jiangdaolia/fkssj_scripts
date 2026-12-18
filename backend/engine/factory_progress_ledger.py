@@ -503,6 +503,17 @@ def derive_slot1_blocked_buildings(
     return blocked
 
 
+def decay_slot1_remaining_s(
+    bldg_state: BuildingQueueState | None,
+    now_ms: int,
+) -> float | None:
+    """按当前时间戳扣减记录时刻以来的流逝秒数，返回第 1 槽剩余秒数下界（>= 0）。"""
+    if bldg_state is None or bldg_state.slot1_remaining_s is None:
+        return None
+    elapsed_s = max(0.0, (int(now_ms) - int(bldg_state.recorded_at_ms)) / 1000.0)
+    return max(0.0, float(bldg_state.slot1_remaining_s) - elapsed_s)
+
+
 def estimate_queue_known_remaining_s(
     *,
     queue_slots: Sequence[str],
@@ -785,7 +796,8 @@ def should_skip_factory_visit(
                         queue_slots=p.predicted_remaining_slots,
                         slot1_remaining_s=adj_slot1_s,
                         daily=state.daily,
-                        permanent_instant_items=permanent,
+                        permanent_instant_items=permanent
+                        | set(observed_instant_items or ()),
                         recipes=recipes,
                     )
                     if (
