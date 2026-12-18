@@ -58,8 +58,10 @@ from backend.vision.ports import CapturedFrame
 SEED_FACTORY_OFFICIAL_NAME = "选种厂"
 SEED_FACTORY_SHORT_NAME = "种子厂"
 MAX_SEED_FACTORY_RING_STEPS = 15
-# 装备厂 HUD 复位后选种厂白色粮仓本体中心直达坐标（±15px 零命中 10 类黑名单：右距钻石买缺口 x=315 留 25px，下距任务栏 y=1340 留 20px）
-SEED_FACTORY_DIRECT_PT: tuple[float, float] = (275.0, 1305.0)
+# 装备厂 HUD 复位后先点 1 号田 (235, 1185) 居中再收起，将选种厂完整移出任务栏与钻石买缺口黑名单夹缝，
+# 随后直点选种厂绿棚地面正中 (620, 1080)（两者均验证 ±20px 零命中 10 类黑名单，0 次 `<` 箭头绕环）
+SEED_FACTORY_PIVOT_PT: tuple[float, float] = (235.0, 1185.0)
+SEED_FACTORY_DIRECT_PT: tuple[float, float] = (620.0, 1080.0)
 
 
 @dataclass(frozen=True)
@@ -118,13 +120,14 @@ async def _enter_seed_factory_panel(
     stage_prefix: str,
     max_ring_steps: int = MAX_SEED_FACTORY_RING_STEPS,
 ) -> tuple[CapturedFrame | None, int | None, str, str]:
-    """从干净主界面直点选种厂白色粮仓 `(285, 1280)` 一步直达，未命中时再沿左侧 `<` 箭头兜底定位「选种厂」。"""
+    """经 1 号田中继居中 `(235, 1185)` 后直点选种厂 `(620, 1080)` 零绕环直达，未命中时再沿左侧 `<` 箭头兜底定位「选种厂」。"""
     return enter_factory_ring_to_building(
         ctx,
         SEED_FACTORY_OFFICIAL_NAME,
         stage_prefix=stage_prefix,
         max_ring_steps=max_ring_steps,
         direct_entry_pt=SEED_FACTORY_DIRECT_PT,
+        direct_pivot_pt=SEED_FACTORY_PIVOT_PT,
     )
 
 

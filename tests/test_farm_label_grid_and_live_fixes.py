@@ -649,20 +649,27 @@ def test_live_bug_regressions_manifest_camera_invalidation_and_factory_guards() 
     assert st4 == "wrong_building"
     assert any(c.label == "task:farm:wrong_building_red_back" for c in harness4.bundle.raw_input.clicks)
 
-    # 8. 选种厂直达坐标 (285, 1280) ±15px 远离 10 类付费黑名单，实机模式 1 次点击直达零绕环
-    from backend.engine.modules.island._seed_factory import SEED_FACTORY_DIRECT_PT
+    # 8. 选种厂中继点 (235, 1185) 与直达点 (620, 1080) ±20px 远离 10 类付费黑名单，实机模式零绕环直达
+    from backend.engine.modules.island._seed_factory import (
+        SEED_FACTORY_DIRECT_PT,
+        SEED_FACTORY_PIVOT_PT,
+    )
     from backend.engine.modules.island.factory import FACTORY_TITLE_ROI
 
-    for dx in (-15.0, 0.0, 15.0):
-        for dy in (-15.0, 0.0, 15.0):
-            assert (
-                check_forbidden_click(
-                    SEED_FACTORY_DIRECT_PT[0] + dx,
-                    SEED_FACTORY_DIRECT_PT[1] + dy,
-                    zones=DEFAULT_FORBIDDEN_CLICK_ZONES,
+    assert SEED_FACTORY_PIVOT_PT == (235.0, 1185.0)
+    assert SEED_FACTORY_DIRECT_PT == (620.0, 1080.0)
+
+    for pt in (SEED_FACTORY_PIVOT_PT, SEED_FACTORY_DIRECT_PT):
+        for dx in (-20.0, 0.0, 20.0):
+            for dy in (-20.0, 0.0, 20.0):
+                assert (
+                    check_forbidden_click(
+                        pt[0] + dx,
+                        pt[1] + dy,
+                        zones=DEFAULT_FORBIDDEN_CLICK_ZONES,
+                    )
+                    is None
                 )
-                is None
-            )
 
     harness5 = build_contract_offline_context(
         frames=[("sf", equip_panel_img)] * 4,
@@ -681,9 +688,12 @@ def test_live_bug_regressions_manifest_camera_invalidation_and_factory_guards() 
         "选种厂",
         stage_prefix="test_direct",
         direct_entry_pt=SEED_FACTORY_DIRECT_PT,
+        direct_pivot_pt=SEED_FACTORY_PIVOT_PT,
     )
     assert sf_err == ""
     assert sf_lv == 5
     direct_labels = [c.label for c in harness5.bundle.raw_input.clicks]
+    assert "test_direct:direct_pivot" in direct_labels
+    assert "test_direct:direct_pivot_dismiss" in direct_labels
     assert "test_direct:open_direct_building" in direct_labels
     assert not any("factory_prev_arrow" in lbl for lbl in direct_labels)
