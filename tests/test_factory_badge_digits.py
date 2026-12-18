@@ -1003,3 +1003,148 @@ def test_zero_click_high_confidence_falls_back_to_first_cell_when_cap_or_oasis_m
     assert bldg_stock_b == seed_gt
     assert raw_inv_b["绿洲原种"] == 9500
     assert state_b.dynamic.stock["绿洲原种"] == 9500
+
+
+def test_first_pass_empty_building_instant_topup_then_zero_click_badge_scan() -> None:
+    """#164 + #163 协同回归：首波空厂先补已知秒产，再对剩余非秒产绿格一屏 0 点击字模取数。"""
+    templates = load_factory_digit_templates()
+    tpl_store = VisionTemplateStore()
+    hud_frame = synthesize_clean_hud_frame(tpl_store)
+    base_fac = synthesize_non_hud_frame(
+        tpl_store, with_red_back=True, bg_color_bgr=(72, 72, 72)
+    )
+
+    ui: dict[str, Any] = {
+        "screen": "hud",
+        "selected": "",
+        "stock": {
+            "木材": 2000,
+            "塑料": 2000,
+            "淡水": 48,
+            "海藻泥": 12,
+            "黏土": 0,
+            "食盐": 44,
+        },
+        "produced": [],
+    }
+    ordered_items = ("淡水", "海藻泥", "黏土", "食盐")
+
+    def _render_factory_panel() -> np.ndarray:
+        panel = base_fac.copy()
+        for col_idx, item in enumerate(ordered_items):
+            _paint_realistic_green_cell(
+                panel,
+                0,
+                col_idx,
+                value=ui["stock"][item],
+                templates=templates,
+                icon_seed=200 + col_idx,
+            )
+        return panel
+
+    cfg = load_static_asset_bundle().clone_default_desired_config()
+    cfg["island"]["factory"]["enabled"] = True
+    cfg["island"]["factory"]["gain"] = True
+    cfg["island"]["factory"]["produce"] = True
+    cfg["island"]["factory"]["keepStock"] = 50
+    cfg["island"]["factory"]["disabledFactories"] = ["种子厂", "军工厂"]
+
+    reg = ModuleRegistry([factory_mod.IslandFactoryModule()])
+    harness = build_contract_offline_context(
+        frames=[("hud", hud_frame)],
+        registry=reg,
+        template_store=tpl_store,
+        desired_config=cfg,
+    )
+    fp = resolve_factory_progress_state(harness.ctx)
+    fp.permanent.permanent_instant_items.add("淡水")
+    fp.dynamic.calibrated = False
+    fp.dynamic.stock = {}
+
+    orig_cap = harness.bundle.window.capture_frame
+    orig_click = harness.bundle.raw_input.click
+
+    def _cap() -> CapturedFrame:
+        base = orig_cap()
+        if ui["screen"] != "factory":
+            return CapturedFrame(
+                frame_bgr=hud_frame,
+                timestamp_s=base.timestamp_s,
+                frame_id="hud",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+        return CapturedFrame(
+            frame_bgr=_render_factory_panel(),
+            timestamp_s=base.timestamp_s,
+            frame_id=f"fac_sw_{len(ui['produced'])}_{ui['selected'] or 'default'}",
+            geometry=base.geometry,
+            sidebar_expanded=False,
+        )
+
+    def _click(x: float, y: float, **kw: Any) -> None:
+        lbl = str(kw.get("label", ""))
+        orig_click(x, y, **kw)
+        if "open_start_factory" in lbl:
+            ui["screen"] = "factory"
+            ui["selected"] = ""
+        elif "close_factory_panel" in lbl:
+            ui["screen"] = "hud"
+        elif "select_recipe:" in lbl or "inspect_recipe:" in lbl:
+            ui["selected"] = lbl.split(":")[-1]
+        elif ":produce:" in lbl:
+            item = lbl.split(":")[-1]
+            node = harness.ctx.recipes[item]
+            for ing, qty in node.ingredients:
+                ui["stock"][ing] = max(0, ui["stock"].get(ing, 0) - qty)
+            ui["stock"][item] = min(50, ui["stock"].get(item, 0) + 1)
+            ui["produced"].append(item)
+
+    def _ocr(
+        _roi: Any, _fid: str | None, roi_name: str | None, _bbox: Any
+    ) -> list[OcrLine]:
+        if ui["screen"] != "factory":
+            return []
+        if roi_name == "factory_title":
+            return [OcrLine("海水提取厂 4级", 0.99)]
+        if roi_name in ("factory_recipe_detail", "factory_detail"):
+            sel = ui["selected"] or "淡水"
+            return [OcrLine(sel, 0.99), OcrLine(f"库存: {ui['stock'][sel]}/50", 0.99)]
+        if roi_name == "factory_recipe_ingredients":
+            sel = ui["selected"] or "淡水"
+            node = harness.ctx.recipes.get(sel)
+            if node is None:
+                return []
+            return [
+                OcrLine(f"{ing} {ui['stock'].get(ing, 0)}/{qty}", 0.99)
+                for ing, qty in node.ingredients
+            ]
+        return []
+
+    harness.bundle.window.capture_frame = _cap  # type: ignore[method-assign]
+    harness.bundle.raw_input.click = _click  # type: ignore[method-assign]
+    harness.bundle.ocr._resolver = _ocr
+
+    runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    rep = asyncio.run(
+        runner.run_task_unit(
+            reg.get_task_unit("island.factory:collect"),
+            harness.ctx,
+            no_deps=True,
+        )
+    )
+    assert rep.ok is True
+    assert ui["produced"] == ["淡水", "淡水"]
+
+    inspect_clicks = [
+        c.label for c in harness.bundle.raw_input.clicks if "inspect_recipe:" in c.label
+    ]
+    assert inspect_clicks == []
+
+    snap = harness.ctx.get_module_output("island.factory:collect")
+    assert isinstance(snap, dict)
+    sw_snap = snap["factories"]["海水提取厂"]
+    assert sw_snap.stock == {"淡水": 50, "海藻泥": 12, "黏土": 0, "食盐": 44}
+    assert sw_snap.stock_cap == 50
+    for item, qty in sw_snap.stock.items():
+        assert fp.dynamic.stock[item] == qty

@@ -61,8 +61,43 @@ def _fac_module() -> Any:
     return fac
 
 
+def choose_shortest_ring_direction(
+    ring_order: Sequence[str],
+    current_building: str | None,
+    target_building: str,
+    *,
+    forward_direction: str = "prev",
+) -> tuple[str, int]:
+    """根据已知环状建筑顺序，在左箭头 `<` 与右箭头 `>` 之间选择最短切厂方向。
+
+    约定 `ring_order` 按 `forward_direction`（默认 `"prev"`）步进记录：
+    - 沿 `forward_direction` 步数为 `(tgt_idx - cur_idx) % n`；
+    - 沿反方向步数为 `(cur_idx - tgt_idx) % n`；
+    - 仅当反方向严格更短时切反方向，步数相等时保留 `forward_direction`。
+    """
+    fwd = "next" if forward_direction == "next" else "prev"
+    rev = "prev" if fwd == "next" else "next"
+    if (
+        not current_building
+        or current_building == target_building
+        or len(ring_order) < 2
+    ):
+        return fwd, 0
+    try:
+        cur_idx = ring_order.index(current_building)
+        tgt_idx = ring_order.index(target_building)
+    except ValueError:
+        return fwd, len(ring_order)
+    n = len(ring_order)
+    fwd_steps = (tgt_idx - cur_idx) % n
+    rev_steps = (cur_idx - tgt_idx) % n
+    if rev_steps < fwd_steps:
+        return rev, rev_steps
+    return fwd, fwd_steps
+
+
 class _FactoryRingNavigator:
-    """工厂单向 `<`（或配置方向）环状导航共享封装（去重切厂、收气泡与标题解析）。"""
+    """工厂双向 `< / >` 最短路径环状导航共享封装（去重切厂、收气泡与标题解析）。"""
 
     def __init__(
         self,
@@ -74,6 +109,7 @@ class _FactoryRingNavigator:
         initial_raw_title: str,
         loop_direction: str,
         proj: SchedulingProjection,
+        ring_order: Sequence[str] = (),
     ) -> None:
         self.ctx = ctx
         self.frame: CapturedFrame = initial_frame
@@ -82,7 +118,14 @@ class _FactoryRingNavigator:
         self.raw_title: str = initial_raw_title
         self.loop_direction = loop_direction
         self.proj = proj
+        self.ring_order: list[str] = list(ring_order)
         self.preempted: bool = False
+
+    def set_ring_order(self, ring_order: Sequence[str]) -> None:
+        """更新沿 `self.loop_direction` 步进观测到的最新工厂环顺序。"""
+        cleaned = [b for b in ring_order if b]
+        if cleaned:
+            self.ring_order = cleaned
 
     def _collect_allowed_for(self, building: str | None) -> bool:
         if not building:
@@ -107,7 +150,11 @@ class _FactoryRingNavigator:
             self.frame = updated
 
     def step_once(
-        self, *, stage_prefix: str = "task_produce", claim_before_leave: bool = True
+        self,
+        *,
+        stage_prefix: str = "task_produce",
+        claim_before_leave: bool = True,
+        direction: str | None = None,
     ) -> bool:
         fac = _fac_module()
         raise_if_interrupted(self.ctx)  # type: ignore[arg-type]
@@ -116,9 +163,10 @@ class _FactoryRingNavigator:
             return False
         if claim_before_leave:
             self.claim_visible_bubble()
+        eff_direction = direction or self.loop_direction
         if not fac._step_factory_ring_common(
             self.ctx,
-            self.loop_direction,
+            eff_direction,
             frame=self.frame,
             panel_verified=True,
             stage_prefix=stage_prefix,
@@ -142,16 +190,46 @@ class _FactoryRingNavigator:
         self,
         target_building: str,
         *,
+        ring_order: Sequence[str] | None = None,
         ring_size_hint: int = 15,
         stage_prefix: str = "task_produce",
     ) -> bool:
         fac = _fac_module()
         if self.building == target_building:
             return True
+        order = tuple(ring_order) if ring_order is not None else tuple(self.ring_order)
+        chosen_dir, _est_steps = choose_shortest_ring_direction(
+            order,
+            self.building,
+            target_building,
+            forward_direction=self.loop_direction,
+        )
         max_steps = max(fac.MAX_FACTORY_LOOP_STEPS, max(1, ring_size_hint) + 2)
-        for _ in range(max_steps):
-            if not self.step_once(stage_prefix=stage_prefix, claim_before_leave=True):
-                return False
+        remaining_steps = max_steps
+        fell_back = False
+        while remaining_steps > 0:
+            remaining_steps -= 1
+            stepped = self.step_once(
+                stage_prefix=stage_prefix,
+                claim_before_leave=True,
+                direction=chosen_dir,
+            )
+            if not stepped:
+                if self.preempted:
+                    return False
+                if chosen_dir != self.loop_direction and not fell_back:
+                    # 反向箭头（如右侧 > 锚点证明拒签）不可用时无缝回退主方向，并补足完整单向步数预算
+                    fell_back = True
+                    chosen_dir = self.loop_direction
+                    remaining_steps = max(remaining_steps, max_steps - 1)
+                    if not self.step_once(
+                        stage_prefix=stage_prefix,
+                        claim_before_leave=False,
+                        direction=chosen_dir,
+                    ):
+                        return False
+                else:
+                    return False
             if self.building == target_building:
                 return True
         return self.building == target_building

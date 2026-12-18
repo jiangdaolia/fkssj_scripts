@@ -15,7 +15,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -111,17 +111,14 @@ def _sync_live_raw_stock(
     return clean_qty
 
 
-def read_detail_card_truth(
+def read_detail_card_snapshot(
     ctx: TaskExecutionContext,
     frame: CapturedFrame,
     node: RecipeNode,
-    *,
-    state: AccountFactoryProgressState,
-    raw_inventory: dict[str, int],
 ) -> tuple[int | None, dict[str, int], int | None]:
-    """读取当前已选配方格的 `FACTORY_DETAIL_ROI` + `FACTORY_INGREDIENTS_ROI`，同步原始总库存真值。
+    """纯只读解析当前已选配方格的 `FACTORY_DETAIL_ROI` + `FACTORY_INGREDIENTS_ROI`。
 
-    返回 `(observed_stock, observed_ingredients, observed_cap)`。
+    返回 `(observed_stock, observed_ingredients, observed_cap)`，不修改任何库存或账本状态。
     """
     fac = _fac_module()
     detail_lines = read_detail_roi_lines(ctx, frame)
@@ -135,30 +132,66 @@ def read_detail_card_truth(
         roi_name="factory_recipe_ingredients",  # type: ignore[arg-type]
     )
     obs_ings = fac.parse_recipe_ingredient_stocks(ing_lines, node)
+    return obs_stock, obs_ings, obs_cap
 
+
+def sync_detail_card_truth(
+    ctx: TaskExecutionContext,
+    state: AccountFactoryProgressState | None,
+    node: RecipeNode,
+    *,
+    obs_stock: int | None,
+    obs_ings: Mapping[str, int] | None,
+    raw_inventory: dict[str, int],
+) -> None:
+    """将详情卡实测成品与原料真值统一回写至本地字典、`ctx.ledger` 与工厂进度账本。"""
+    clean_ings: dict[str, int] = {}
+    if obs_ings:
+        for ing_name, qty in obs_ings.items():
+            clean_q = max(0, int(qty))
+            clean_ings[ing_name] = clean_q
+            raw_inventory[ing_name] = clean_q
+            if ctx.ledger is not None:
+                ctx.observe_live_stock(ing_name, clean_q)
     if obs_stock is not None:
         clean_s = max(0, int(obs_stock))
         raw_inventory[node.item] = clean_s
         if ctx.ledger is not None:
             ctx.observe_live_stock(node.item, clean_s)
-    if obs_ings:
-        for ing_name, qty in obs_ings.items():
-            clean_q = max(0, int(qty))
-            raw_inventory[ing_name] = clean_q
-            if ctx.ledger is not None:
-                ctx.observe_live_stock(ing_name, clean_q)
-    if obs_stock is not None or obs_ings:
+    if state is not None and (obs_stock is not None or clean_ings):
         if obs_stock is not None:
             apply_detail_card_truth_sync(
                 state,
                 item=node.item,
-                observed_stock=obs_stock,
-                observed_ingredients=obs_ings or None,
+                observed_stock=max(0, int(obs_stock)),
+                observed_ingredients=clean_ings or None,
             )
         else:
-            for ing_name, qty in obs_ings.items():
-                state.dynamic.stock[ing_name] = max(0, int(qty))
+            for ing_name, clean_q in clean_ings.items():
+                state.dynamic.stock[ing_name] = clean_q
 
+
+def read_detail_card_truth(
+    ctx: TaskExecutionContext,
+    frame: CapturedFrame,
+    node: RecipeNode,
+    *,
+    state: AccountFactoryProgressState,
+    raw_inventory: dict[str, int],
+) -> tuple[int | None, dict[str, int], int | None]:
+    """读取当前已选配方格的 `FACTORY_DETAIL_ROI` + `FACTORY_INGREDIENTS_ROI`，同步原始总库存真值。
+
+    返回 `(observed_stock, observed_ingredients, observed_cap)`。
+    """
+    obs_stock, obs_ings, obs_cap = read_detail_card_snapshot(ctx, frame, node)
+    sync_detail_card_truth(
+        ctx,
+        state,
+        node,
+        obs_stock=obs_stock,
+        obs_ings=obs_ings,
+        raw_inventory=raw_inventory,
+    )
     return obs_stock, obs_ings, obs_cap
 
 
@@ -208,19 +241,23 @@ def scan_factory_green_cells_with_badge_digits(
     label_prefix: str,
     badge_reader: Callable[..., Mapping[tuple[int, int], BadgeDigitReadResult]]
     | None = None,
+    pre_inspected_items: Collection[str] = (),
+    initial_stock: Mapping[str, int] | None = None,
+    initial_stock_cap: int | None = None,
 ) -> FactoryGreenCellScanResult:
     """一屏字模识别全部已解锁绿格原始库存，仅对低置信/存疑格单点详情卡兜底。"""
     fac = _fac_module()
     reader = badge_reader or read_factory_badge_stocks
 
     latest_frame = frame
-    bldg_stock: dict[str, int] = {}
+    bldg_stock: dict[str, int] = dict(initial_stock) if initial_stock else {}
     bldg_unlocked: set[str] = set()
     templates: list[tuple[str, np.ndarray, np.ndarray]] = []
-    bldg_stock_cap: int | None = None
+    bldg_stock_cap: int | None = initial_stock_cap
     oasis_seed_observed: int | None = None
     badge_hit_items: list[str] = []
     detail_fallback_items: list[str] = []
+    pre_inspected_set: frozenset[str] = frozenset(pre_inspected_items)
     tenth_unlocked = False
     first_screen1_cell: tuple[int, int, RecipeNode] | None = None
 
@@ -326,6 +363,9 @@ def scan_factory_green_cells_with_badge_digits(
             if record_first_cell and first_screen1_cell is None:
                 first_screen1_cell = (r, c, rec_node)
 
+            if rec_node.item in pre_inspected_set and rec_node.item in bldg_stock:
+                continue
+
             badge_res = badge_results.get((r, c))
             if badge_res is not None and badge_res.value is not None:
                 clean_qty = _sync_live_raw_stock(
@@ -395,7 +435,9 @@ def scan_factory_green_cells_with_badge_digits(
 __all__ = [
     "FactoryGreenCellScanResult",
     "extract_green_cell_templates",
+    "read_detail_card_snapshot",
     "read_detail_card_truth",
     "read_detail_roi_lines",
     "scan_factory_green_cells_with_badge_digits",
+    "sync_detail_card_truth",
 ]
