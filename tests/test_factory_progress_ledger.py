@@ -17,7 +17,9 @@ from backend.engine.factory_progress_ledger import (
     apply_external_consumption,
     compute_effective_item_duration_s,
     compute_queue_next_claim_at_ms,
+    decay_slot1_remaining_s,
     demote_permanent_instant_item,
+    estimate_queue_known_remaining_s,
     invalidate_on_human_yield,
     is_item_instant_under_daily,
     mark_item_daily_non_instant,
@@ -1038,6 +1040,171 @@ def test_should_skip_factory_visit_next_claim_at_min_wakeup_and_fill_non_empty_i
     )
     assert dec_ignore.should_skip is False
     assert dec_ignore.buildings_needing_visit == ("海水提取厂",)
+
+
+def test_estimate_queue_known_remaining_s_and_top_up_short_non_empty_skip_gate():
+    """验证 estimate_queue_known_remaining_s 与 top_up_short_non_empty 的 0 点击预判边界。"""
+    now_ms = 2_000_000
+    recipes = {
+        "短品": RecipeNode("短品", "crafted", building_official="材料厂", duration_seconds=120),
+        "长品": RecipeNode("长品", "crafted", building_official="材料厂", duration_seconds=600),
+        "未知品": RecipeNode("未知品", "crafted", building_official="材料厂"),
+        "淡水": RecipeNode("淡水", "crafted", building_official="材料厂", duration_seconds=0),
+    }
+    daily = FactoryDailyCalibration(
+        day_key="2026-12-18",
+        observed_effective_durations_s={"短品": 120.0, "长品": 600.0},
+        daily_non_instant_items={"短品", "长品", "未知品"},
+    )
+
+    assert estimate_queue_known_remaining_s(
+        queue_slots=(), slot1_remaining_s=None, daily=daily, recipes=recipes
+    ) == (0.0, False)
+    assert estimate_queue_known_remaining_s(
+        queue_slots=("短品", "淡水"),
+        slot1_remaining_s=90.0,
+        daily=daily,
+        permanent_instant_items={"淡水"},
+        recipes=recipes,
+    ) == (90.0, False)
+    assert estimate_queue_known_remaining_s(
+        queue_slots=("短品", "未知品"),
+        slot1_remaining_s=90.0,
+        daily=daily,
+        recipes=recipes,
+    ) == (90.0, True)
+
+    state = AccountFactoryProgressState(
+        account_id=1,
+        daily=daily,
+        dynamic=FactoryDynamicProgress(
+            calibrated=True,
+            stock={"淡水": 50, "短品": 10, "长品": 10, "未知品": 10},
+            buildings={
+                "材料厂": BuildingQueueState(
+                    official_name="材料厂",
+                    queue_slots=("短品",),
+                    slot1_remaining_s=90.0,
+                    recorded_at_ms=now_ms,
+                    queue_capacity=6,
+                    level=3,
+                    next_claim_at_ms=now_ms + 90_000,
+                )
+            },
+        ),
+        permanent=FactoryPermanentCalibration({"淡水"}),
+    )
+
+    # 1) 剩余 90s < 300s，开启 top_up_short_non_empty -> 必须放行进厂
+    dec_short = should_skip_factory_visit(
+        state,
+        now_ms=now_ms,
+        target_items_by_building={"材料厂": ("淡水", "短品", "长品")},
+        stock_targets={"淡水": 50, "短品": 50, "长品": 50},
+        recipes=recipes,
+        fill_non_empty_instant_slots=True,
+        top_up_short_non_empty=True,
+    )
+    assert dec_short.should_skip is False
+    assert dec_short.buildings_needing_visit == ("材料厂",)
+
+    # 2) 恰好剩余 300s（不严格小于 300s）-> 0 点击跳过
+    state.dynamic.buildings["材料厂"] = BuildingQueueState(
+        official_name="材料厂",
+        queue_slots=("短品",),
+        slot1_remaining_s=300.0,
+        recorded_at_ms=now_ms,
+        queue_capacity=6,
+        level=3,
+        next_claim_at_ms=now_ms + 300_000,
+    )
+    dec_eq = should_skip_factory_visit(
+        state,
+        now_ms=now_ms,
+        target_items_by_building={"材料厂": ("淡水", "短品", "长品")},
+        stock_targets={"淡水": 50, "短品": 50, "长品": 50},
+        recipes=recipes,
+        fill_non_empty_instant_slots=True,
+        top_up_short_non_empty=True,
+    )
+    assert dec_eq.should_skip is True
+
+    # 3) 第 2 槽含未知耗时项 -> 不得盲目放行续排，0 点击跳过
+    state.dynamic.buildings["材料厂"] = BuildingQueueState(
+        official_name="材料厂",
+        queue_slots=("短品", "未知品"),
+        slot1_remaining_s=90.0,
+        recorded_at_ms=now_ms,
+        queue_capacity=6,
+        level=3,
+        next_claim_at_ms=now_ms + 90_000,
+    )
+    dec_unknown = should_skip_factory_visit(
+        state,
+        now_ms=now_ms,
+        target_items_by_building={"材料厂": ("淡水", "短品", "长品")},
+        stock_targets={"淡水": 50, "短品": 50, "长品": 50},
+        recipes=recipes,
+        fill_non_empty_instant_slots=True,
+        top_up_short_non_empty=True,
+    )
+    assert dec_unknown.should_skip is True
+
+    # 4) 多槽队列中第 1 槽已在投影中完工，第 2 槽仍剩 590s -> 不得误判为 < 300s，0 点击跳过
+    state.dynamic.buildings["材料厂"] = BuildingQueueState(
+        official_name="材料厂",
+        queue_slots=("短品", "长品"),
+        slot1_remaining_s=120.0,
+        recorded_at_ms=now_ms,
+        queue_capacity=6,
+        level=3,
+        next_claim_at_ms=now_ms + 720_000,
+    )
+    dec_advanced = should_skip_factory_visit(
+        state,
+        now_ms=now_ms + 130_000,
+        target_items_by_building={"材料厂": ("淡水", "短品", "长品")},
+        stock_targets={"淡水": 50, "短品": 50, "长品": 50},
+        recipes=recipes,
+        fill_non_empty_instant_slots=True,
+        top_up_short_non_empty=True,
+    )
+    assert dec_advanced.should_skip is True
+
+    # 5) 仅在 observed_instant_items 中（尚未写入 permanent）的秒产在第 2 槽时不得被误判为未知槽
+    state.dynamic.buildings["材料厂"] = BuildingQueueState(
+        official_name="材料厂",
+        queue_slots=("短品", "未知品"),
+        slot1_remaining_s=90.0,
+        recorded_at_ms=now_ms,
+        queue_capacity=6,
+        level=3,
+        next_claim_at_ms=now_ms + 90_000,
+    )
+    dec_obs_instant = should_skip_factory_visit(
+        state,
+        now_ms=now_ms,
+        target_items_by_building={"材料厂": ("淡水", "短品", "长品")},
+        stock_targets={"淡水": 50, "短品": 50, "长品": 50},
+        recipes=recipes,
+        observed_instant_items={"未知品"},
+        fill_non_empty_instant_slots=True,
+        top_up_short_non_empty=True,
+    )
+    assert dec_obs_instant.should_skip is False
+    assert dec_obs_instant.buildings_needing_visit == ("材料厂",)
+
+    # 6) decay_slot1_remaining_s 扣减流逝且下界为 0.0
+    b_sample = BuildingQueueState(
+        official_name="材料厂",
+        queue_slots=("短品",),
+        slot1_remaining_s=45.0,
+        recorded_at_ms=now_ms,
+    )
+    assert decay_slot1_remaining_s(None, now_ms) is None
+    assert decay_slot1_remaining_s(b_sample, now_ms + 15_000) == 30.0
+    assert decay_slot1_remaining_s(b_sample, now_ms + 90_000) == 0.0
+
 
 
 

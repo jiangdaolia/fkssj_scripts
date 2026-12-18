@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from backend.engine.core.context import TaskExecutionContext
@@ -28,6 +29,9 @@ from backend.engine.factory_progress_ledger import (
     DEFAULT_MIN_BATCH_DURATION_S,
     DEFAULT_MISSING_COUNTDOWN_FALLBACK_S,
     compute_queue_next_claim_at_ms,
+    decay_slot1_remaining_s,
+    estimate_queue_known_remaining_s,
+    project_building_progress,
 )
 from backend.engine.modules.island._supply_helpers import (
     capture_frame,
@@ -234,14 +238,7 @@ def _run_step1_ring_pass(
         )
         if warm_known_blocked and prev_dyn_bldg is not None:
             now_ms_cur = runtime.ctx.now_ms()
-            elapsed_s = max(
-                0.0, (now_ms_cur - int(prev_dyn_bldg.recorded_at_ms)) / 1000.0
-            )
-            adjusted_rem_s = (
-                max(0.0, float(prev_dyn_bldg.slot1_remaining_s) - elapsed_s)
-                if prev_dyn_bldg.slot1_remaining_s is not None
-                else None
-            )
+            adjusted_rem_s = decay_slot1_remaining_s(prev_dyn_bldg, now_ms_cur)
             claim_due = (
                 prev_dyn_bldg.next_claim_at_ms is not None
                 and now_ms_cur >= int(prev_dyn_bldg.next_claim_at_ms)
@@ -527,11 +524,119 @@ def _run_step1_ring_pass(
             break
 
 
-def _run_step3_empty_building_cycles(
-    runtime: UnifiedProduceRuntime, navigator: _FactoryRingNavigator
+@dataclass(frozen=True)
+class _Step3BuildingTarget:
+    building: str
+    is_empty: bool
+
+
+@dataclass(frozen=True)
+class _ProjectedQueueSnapshot:
+    remaining_slots: tuple[str, ...]
+    slot1_remaining_s: float | None
+    known_remaining_s: float
+    has_unknown_slot: bool
+
+
+def _project_non_empty_queue_at(
+    runtime: UnifiedProduceRuntime,
+    bldg: str,
+    now_ms: int,
+) -> _ProjectedQueueSnapshot | None:
+    """按 `now_ms` 使用多槽时间推进投影非空厂当前真实队列与已知剩余总时长。"""
+    dyn = runtime.state.dynamic.buildings.get(bldg)
+    existing_slots = tuple(
+        runtime.queue_slots_by_building.get(bldg)
+        or (dyn.queue_slots if dyn is not None else ())
+    )
+    if not existing_slots:
+        return None
+    if dyn is not None:
+        base_state = (
+            dyn
+            if tuple(dyn.queue_slots) == existing_slots
+            else BuildingQueueState(
+                official_name=bldg,
+                queue_slots=existing_slots,
+                slot1_remaining_s=dyn.slot1_remaining_s,
+                recorded_at_ms=dyn.recorded_at_ms,
+                queue_capacity=dyn.queue_capacity,
+                level=dyn.level,
+                next_claim_at_ms=dyn.next_claim_at_ms,
+            )
+        )
+        proj = project_building_progress(
+            base_state,
+            runtime.state.daily,
+            now_ms=now_ms,
+            recipes=runtime.ctx.recipes,
+            observed_instant_items=runtime.effective_instant_items,
+            permanent_instant_items=runtime.state.permanent.permanent_instant_items,
+        )
+        rem_slots = tuple(proj.predicted_remaining_slots)
+        adj_slot1_rem = (
+            max(0.0, (int(proj.next_completion_ms) - int(now_ms)) / 1000.0)
+            if proj.next_completion_ms is not None
+            else None
+        )
+    else:
+        rem_slots = existing_slots
+        adj_slot1_rem = None
+    rem_s, has_unknown = estimate_queue_known_remaining_s(
+        queue_slots=rem_slots,
+        slot1_remaining_s=adj_slot1_rem,
+        daily=runtime.state.daily,
+        permanent_instant_items=runtime.effective_instant_items,
+        recipes=runtime.ctx.recipes,
+    )
+    return _ProjectedQueueSnapshot(
+        remaining_slots=rem_slots,
+        slot1_remaining_s=adj_slot1_rem,
+        known_remaining_s=rem_s,
+        has_unknown_slot=has_unknown,
+    )
+
+
+def _collect_short_non_empty_buildings(
+    runtime: UnifiedProduceRuntime,
+) -> list[str]:
+    """筛出剩余已知总时长严格 < 5 分钟、不含未知槽且仍有空槽的非空常规厂（按巡检序）。"""
+    now_ms = runtime.ctx.now_ms()
+    order_hint = list(runtime.visited_order) + [
+        b for b in sorted(runtime.non_empty_buildings) if b not in runtime.visited_order
+    ]
+    out: list[str] = []
+    for bldg in order_hint:
+        if (
+            bldg not in runtime.non_empty_buildings
+            or bldg in runtime.empty_buildings
+            or bldg in EXCLUDED_REGULAR_FACTORY_BUILDINGS
+            or bldg in runtime.disabled_set
+            or runtime.ctx.degradation.is_building_degraded(bldg)
+        ):
+            continue
+        snap = _project_non_empty_queue_at(runtime, bldg, now_ms)
+        if snap is None or len(snap.remaining_slots) >= DEFAULT_QUEUE_CAPACITY:
+            continue
+        if snap.has_unknown_slot or snap.known_remaining_s >= DEFAULT_MIN_BATCH_DURATION_S:
+            continue
+        out.append(bldg)
+    return out
+
+
+def _run_step3_building_production_cycles(
+    runtime: UnifiedProduceRuntime,
+    navigator: _FactoryRingNavigator,
+    *,
+    short_non_empty_buildings: Sequence[str] | None = None,
 ) -> None:
-    """第 3 步：空厂动态选品循环（>5 分钟 / 已知 0 等待 / 首次等 5s / 按消耗门控空位补秒产）。"""
+    """第 3 步：短剩余（< 5 分钟）非空厂优先续排，随后空厂动态选品循环（>5 分钟 / 已知 0 等待 / 首次等 5s / 按消耗门控回补）。"""
     fac = _fac_module()
+    short_non_empty = (
+        list(short_non_empty_buildings)
+        if short_non_empty_buildings is not None
+        else _collect_short_non_empty_buildings(runtime)
+    )
     candidate_empty = [
         b
         for b in runtime.empty_buildings
@@ -560,7 +665,17 @@ def _run_step3_empty_building_cycles(
         else 0
     )
 
-    for bldg in ordered_empty:
+    # 先排短剩余非空厂、再排空厂：短剩余非空厂本身已非空，不会锁死上游空秒产厂，
+    # 其消耗的上游空厂秒产可立即触发跨厂原地连搓回补，同时避免被空厂耗时拉长漂移。
+    work_targets: list[_Step3BuildingTarget] = [
+        _Step3BuildingTarget(building=b, is_empty=False) for b in short_non_empty
+    ] + [
+        _Step3BuildingTarget(building=b, is_empty=True) for b in ordered_empty
+    ]
+
+    for target in work_targets:
+        bldg = target.building
+        is_empty_target = target.is_empty
         raise_if_interrupted(runtime.ctx)  # type: ignore[arg-type]
         if (
             runtime.preempted_now
@@ -570,9 +685,10 @@ def _run_step3_empty_building_cycles(
             if runtime.ctx.should_preempt():
                 runtime.preempted_now = True
             break
-        if bldg not in runtime.empty_buildings:
+        if is_empty_target and bldg not in runtime.empty_buildings:
             continue
 
+        pre_unlocked = runtime.current_unlocked_map()
         known_durs_pre = {
             k: float(v)
             for k, v in runtime.state.daily.observed_effective_durations_s.items()
@@ -581,7 +697,7 @@ def _run_step3_empty_building_cycles(
         pre_decision = select_next_item_for_empty_building(
             bldg,
             recipes=runtime.ctx.recipes,
-            unlocked_items_by_building=runtime.current_unlocked_map() or None,
+            unlocked_items_by_building=pre_unlocked or None,
             disabled_factories=runtime.disabled_factories,
             keep_stock=runtime.fac_proj.effective_keep_stock,
             fresh_water_stock=fw_stock_cfg,
@@ -611,10 +727,28 @@ def _run_step3_empty_building_cycles(
 
         bldg_ordered = fac.ordered_recipes_for_building(runtime.ctx.recipes, bldg)
         bldg_scroll = {"row3": False}
-        accumulated_s = 0.0
-        occupied_slots = 0
-        queued_slots_this_bldg: list[str] = []
-        slot1_rem_this_bldg: float | None = None
+        slot1_anchor_ms: int | None = None
+        if is_empty_target:
+            queued_slots_this_bldg: list[str] = []
+            slot1_rem_this_bldg: float | None = None
+            accumulated_s = 0.0
+        else:
+            now_enter_ms = runtime.ctx.now_ms()
+            enter_snap = _project_non_empty_queue_at(runtime, bldg, now_enter_ms)
+            if (
+                enter_snap is None
+                or enter_snap.has_unknown_slot
+                or len(enter_snap.remaining_slots) >= DEFAULT_QUEUE_CAPACITY
+                or enter_snap.known_remaining_s >= DEFAULT_MIN_BATCH_DURATION_S
+            ):
+                continue
+            queued_slots_this_bldg = list(enter_snap.remaining_slots)
+            slot1_rem_this_bldg = enter_snap.slot1_remaining_s
+            accumulated_s = float(enter_snap.known_remaining_s)
+            if queued_slots_this_bldg:
+                slot1_anchor_ms = now_enter_ms
+        occupied_slots = len(queued_slots_this_bldg)
+        initial_occupied_slots = occupied_slots
         bldg_consumed: dict[str, int] = {}
         bldg_skipped_items: set[str] = set()
         last_selected_item: str | None = None
@@ -630,9 +764,15 @@ def _run_step3_empty_building_cycles(
                 if runtime.ctx.should_preempt():
                     runtime.preempted_now = True
                 break
+            live_elapsed_s = (
+                max(0.0, (runtime.ctx.now_ms() - slot1_anchor_ms) / 1000.0)
+                if (slot1_anchor_ms is not None and occupied_slots > 0)
+                else 0.0
+            )
+            live_accumulated_s = max(0.0, accumulated_s - live_elapsed_s)
             if (
                 occupied_slots >= DEFAULT_QUEUE_CAPACITY
-                or accumulated_s > DEFAULT_MIN_BATCH_DURATION_S
+                or live_accumulated_s > DEFAULT_MIN_BATCH_DURATION_S
                 or stopped_on_unknown_slot
             ):
                 break
@@ -807,10 +947,11 @@ def _run_step3_empty_building_cycles(
                     if (unit_dur_s is not None and unit_dur_s > 0)
                     else float(DEFAULT_MISSING_COUNTDOWN_FALLBACK_S)
                 )
-                accumulated_s += eff_dur
                 occupied_slots += 1
                 queued_slots_this_bldg.append(decision.item)
                 slot1_rem_this_bldg = rem_s if rem_s is not None else eff_dur
+                slot1_anchor_ms = runtime.ctx.now_ms()
+                accumulated_s = float(slot1_rem_this_bldg)
                 runtime.in_progress_by_item[decision.item] = (
                     runtime.in_progress_by_item.get(decision.item, 0) + produced
                 )
@@ -915,19 +1056,49 @@ def _run_step3_empty_building_cycles(
             )
 
             if decision.is_known_duration and decision.known_duration_s is not None:
-                accumulated_s += float(decision.known_duration_s)
                 if occupied_slots == 1:
                     slot1_rem_this_bldg = (
                         rem_s
                         if (rem_s is not None and rem_s > 0)
                         else float(decision.known_duration_s)
                     )
+                    slot1_anchor_ms = runtime.ctx.now_ms()
+                    accumulated_s = float(slot1_rem_this_bldg)
+                else:
+                    accumulated_s += float(decision.known_duration_s)
             else:
                 stopped_on_unknown_slot = True
                 break
 
         # ── 本厂排完收尾 ─────────────────────────────────────────────
-        if occupied_slots > 0:
+        if occupied_slots > initial_occupied_slots:
+            now_end_ms = runtime.ctx.now_ms()
+            if slot1_anchor_ms is not None and slot1_rem_this_bldg is not None:
+                tmp_state = BuildingQueueState(
+                    official_name=bldg,
+                    queue_slots=tuple(queued_slots_this_bldg),
+                    slot1_remaining_s=slot1_rem_this_bldg,
+                    recorded_at_ms=slot1_anchor_ms,
+                    queue_capacity=DEFAULT_QUEUE_CAPACITY,
+                    level=runtime.building_levels.get(bldg),
+                )
+                end_proj = project_building_progress(
+                    tmp_state,
+                    runtime.state.daily,
+                    now_ms=now_end_ms,
+                    recipes=runtime.ctx.recipes,
+                    observed_instant_items=runtime.effective_instant_items,
+                    permanent_instant_items=runtime.state.permanent.permanent_instant_items,
+                )
+                if end_proj.predicted_remaining_slots:
+                    queued_slots_this_bldg = list(end_proj.predicted_remaining_slots)
+                    occupied_slots = len(queued_slots_this_bldg)
+                    slot1_rem_this_bldg = (
+                        max(0.0, (int(end_proj.next_completion_ms) - now_end_ms) / 1000.0)
+                        if end_proj.next_completion_ms is not None
+                        else None
+                    )
+
             runtime.empty_buildings.discard(bldg)
             runtime.non_empty_buildings.add(bldg)
             runtime.slot1_blocked_buildings.add(bldg)
@@ -939,20 +1110,14 @@ def _run_step3_empty_building_cycles(
                 bldg, free_slots_after=runtime.free_slots_by_building[bldg]
             )
 
-            now_end_ms = runtime.ctx.now_ms()
-            if accumulated_s > 0:
-                bldg_next_claim_ms: int | None = now_end_ms + int(
-                    round(accumulated_s * 1000)
-                )
-            else:
-                bldg_next_claim_ms = compute_queue_next_claim_at_ms(
-                    now_ms=now_end_ms,
-                    queue_slots=tuple(queued_slots_this_bldg),
-                    slot1_remaining_s=slot1_rem_this_bldg,
-                    daily=runtime.state.daily,
-                    permanent_instant_items=runtime.effective_instant_items,
-                    recipes=runtime.ctx.recipes,
-                )
+            bldg_next_claim_ms = compute_queue_next_claim_at_ms(
+                now_ms=now_end_ms,
+                queue_slots=tuple(queued_slots_this_bldg),
+                slot1_remaining_s=slot1_rem_this_bldg,
+                daily=runtime.state.daily,
+                permanent_instant_items=runtime.effective_instant_items,
+                recipes=runtime.ctx.recipes,
+            )
             runtime.state.dynamic.buildings[bldg] = BuildingQueueState(
                 official_name=bldg,
                 queue_slots=tuple(queued_slots_this_bldg),
@@ -1063,13 +1228,15 @@ async def execute_unified_factory_produce(
     ):
         drain_consumed_empty_instant_refills(runtime, navigator)
 
-    # 第 3 步：空厂动态选品循环（>5 分钟 / 已知 0 等待 / 首次等 5s / 按消耗门控空位补秒产）
-    if (
-        not runtime.preempted_now
-        and not runtime.no_change_limit_hit
-        and runtime.empty_buildings
-    ):
-        _run_step3_empty_building_cycles(runtime, navigator)
+    # 第 3 步：短剩余（< 5 分钟）非空厂优先续排 + 空厂动态选品循环（>5 分钟 / 已知 0 等待 / 首次等 5s / 按消耗门控回补）
+    if not runtime.preempted_now and not runtime.no_change_limit_hit:
+        short_non_empty_buildings = _collect_short_non_empty_buildings(runtime)
+        if runtime.empty_buildings or short_non_empty_buildings:
+            _run_step3_building_production_cycles(
+                runtime,
+                navigator,
+                short_non_empty_buildings=short_non_empty_buildings,
+            )
 
     # 第 4 步：收工退出与定点唤醒
     return await finalize_step4(runtime, navigator)

@@ -503,9 +503,19 @@ def derive_slot1_blocked_buildings(
     return blocked
 
 
-def compute_queue_next_claim_at_ms(
-    *,
+def decay_slot1_remaining_s(
+    bldg_state: BuildingQueueState | None,
     now_ms: int,
+) -> float | None:
+    """按当前时间戳扣减记录时刻以来的流逝秒数，返回第 1 槽剩余秒数下界（>= 0）。"""
+    if bldg_state is None or bldg_state.slot1_remaining_s is None:
+        return None
+    elapsed_s = max(0.0, (int(now_ms) - int(bldg_state.recorded_at_ms)) / 1000.0)
+    return max(0.0, float(bldg_state.slot1_remaining_s) - elapsed_s)
+
+
+def estimate_queue_known_remaining_s(
+    *,
     queue_slots: Sequence[str],
     slot1_remaining_s: float | None,
     daily: FactoryDailyCalibration,
@@ -513,21 +523,20 @@ def compute_queue_next_claim_at_ms(
     recipes: Mapping[str, RecipeNode] | None = None,
     min_batch_seconds: float = DEFAULT_MIN_BATCH_DURATION_S,
     missing_countdown_fallback_s: float = DEFAULT_MISSING_COUNTDOWN_FALLBACK_S,
-) -> int | None:
-    """根据当前队列槽位、第 1 槽倒计时与当日已知单件耗时推算下次领取时间戳（毫秒）。
+) -> tuple[float, bool]:
+    """估算当前队列的已知剩余总耗时（秒）及是否在后续槽位遇到未知耗时项止步。
 
-    规则：
-    - 队列为空 → 返回 `None`；
-    - 第 1 槽：优先使用合法 `slot1_remaining_s`（`>= 0`）；若倒计时 OCR 偶发缺失，
-      先查永久秒产（`0.0`），再查当日实测有效耗时/配方原始耗时，仍未知则以
-      `missing_countdown_fallback_s`（默认 300s）兜底；
+    返回 `(known_remaining_s, stopped_on_unknown)`：
+    - 队列为空 → `(0.0, False)`；
+    - 第 1 槽：优先使用合法 `slot1_remaining_s`（`>= 0`）；缺失时依次查永久秒产（`0.0`）、
+      当日实测有效耗时、配方原始耗时，仍未知则以 `missing_countdown_fallback_s`（默认 300s）兜底；
     - 第 2~6 槽：在累计耗时未超过 `min_batch_seconds`（默认 300s）前继续扫描：
-      - 永久秒产或当日已测为 `0.0s` 秒产 → 耗时 `0.0`，不拉长累计耗时并继续看下一槽；
+      - 永久秒产或当日已测 `0.0s` 秒产 → 耗时 `0.0`，不拉长总耗时并继续；
       - 当日实测正耗时（`daily.observed_effective_durations_s`）→ 累加至总耗时；
-      - 耗时未知项（第 2~6 槽无法观察倒计时）→ 立刻止步，返回当前累计完工时间戳。
+      - 耗时未知项（第 2~6 槽无法观察倒计时）→ 标记 `stopped_on_unknown=True` 并立刻止步。
     """
     if not queue_slots:
-        return None
+        return 0.0, False
 
     permanent_set = set(permanent_instant_items)
     first_item = queue_slots[0]
@@ -546,6 +555,7 @@ def compute_queue_next_claim_at_ms(
             else:
                 acc_s = max(0.0, float(missing_countdown_fallback_s))
 
+    stopped_on_unknown = False
     for item in queue_slots[1:]:
         if acc_s > min_batch_seconds:
             break
@@ -555,9 +565,36 @@ def compute_queue_next_claim_at_ms(
         if observed is not None and observed > 0.0:
             acc_s += float(observed)
             continue
+        stopped_on_unknown = True
         break
 
-    return int(now_ms) + int(round(max(0.0, acc_s) * 1000))
+    return max(0.0, acc_s), stopped_on_unknown
+
+
+def compute_queue_next_claim_at_ms(
+    *,
+    now_ms: int,
+    queue_slots: Sequence[str],
+    slot1_remaining_s: float | None,
+    daily: FactoryDailyCalibration,
+    permanent_instant_items: Collection[str] = (),
+    recipes: Mapping[str, RecipeNode] | None = None,
+    min_batch_seconds: float = DEFAULT_MIN_BATCH_DURATION_S,
+    missing_countdown_fallback_s: float = DEFAULT_MISSING_COUNTDOWN_FALLBACK_S,
+) -> int | None:
+    """根据当前队列槽位、第 1 槽倒计时与当日已知单件耗时推算下次领取时间戳（毫秒）。"""
+    if not queue_slots:
+        return None
+    acc_s, _ = estimate_queue_known_remaining_s(
+        queue_slots=queue_slots,
+        slot1_remaining_s=slot1_remaining_s,
+        daily=daily,
+        permanent_instant_items=permanent_instant_items,
+        recipes=recipes,
+        min_batch_seconds=min_batch_seconds,
+        missing_countdown_fallback_s=missing_countdown_fallback_s,
+    )
+    return int(now_ms) + int(round(acc_s * 1000))
 
 
 def should_skip_factory_visit(
@@ -573,6 +610,7 @@ def should_skip_factory_visit(
     reserve_free_slots: int = 0,
     respect_next_claim_at: bool = True,
     fill_non_empty_instant_slots: bool = False,
+    top_up_short_non_empty: bool = False,
     check_ingredients: bool = False,
     reserved_inventory: Mapping[str, int] | None = None,
 ) -> FactoryVisitSkipDecision:
@@ -742,10 +780,31 @@ def should_skip_factory_visit(
                 has_long_gap = True
         if non_empty_waiting:
             if has_explicit_claim or fill_non_empty_instant_slots:
-                # 统一算法契约：非空厂在未到 next_claim_at_ms 前仅在允许空位补秒产且
-                # 存在可用空槽与秒产缺口时进厂，否则（含 6/6 满槽或无秒产缺口）0 点击跳过。
+                # 统一算法契约：非空厂在未到 next_claim_at_ms 前：
+                # 1) 允许空位补秒产且存在可用空槽与秒产缺口 -> 进厂；
+                # 2) 开启短队列续排且剩余已知总时长严格 < 5 分钟（不含未知槽）、有可用空槽且存在可排非秒产缺口 -> 进厂续排；
+                # 否则（含 6/6 满槽、剩余 >= 5 分钟、含未知槽或无缺口）0 点击跳过。
                 if fill_non_empty_instant_slots and usable_free > 0 and has_instant_gap:
                     needed.append(building)
+                elif top_up_short_non_empty and usable_free > 0 and has_long_gap:
+                    adj_slot1_s = (
+                        max(0.0, (int(p.next_completion_ms) - now_ms) / 1000.0)
+                        if p.next_completion_ms is not None
+                        else None
+                    )
+                    rem_known_s, has_unknown_slot = estimate_queue_known_remaining_s(
+                        queue_slots=p.predicted_remaining_slots,
+                        slot1_remaining_s=adj_slot1_s,
+                        daily=state.daily,
+                        permanent_instant_items=permanent
+                        | set(observed_instant_items or ()),
+                        recipes=recipes,
+                    )
+                    if (
+                        not has_unknown_slot
+                        and rem_known_s < DEFAULT_MIN_BATCH_DURATION_S
+                    ):
+                        needed.append(building)
             elif usable_free > 0 and (has_instant_gap or has_long_gap):
                 # 兼容未设置 next_claim_at_ms 的调用方：有可用空槽且存在缺口时进厂补排，
                 # 满槽（默认 6/6 或显式 reserve_free_slots=1 时 5/6）0 点击跳过。

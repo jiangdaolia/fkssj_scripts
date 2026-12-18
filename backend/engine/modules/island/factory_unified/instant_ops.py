@@ -15,6 +15,7 @@ from backend.engine.factory_progress_bridge import persist_factory_progress_stat
 from backend.engine.factory_progress_ledger import (
     BuildingQueueState,
     compute_queue_next_claim_at_ms,
+    decay_slot1_remaining_s,
 )
 from backend.engine.modules.island._supply_helpers import (
     capture_frame,
@@ -477,14 +478,15 @@ def fill_non_empty_building_instant_slots(
             )
             runtime.record_long_queue(official_name, node.item, produced, is_order=False)
 
+    now_fill_ms = runtime.ctx.now_ms()
     prev_b = runtime.state.dynamic.buildings.get(official_name)
-    slot1_rem = prev_b.slot1_remaining_s if prev_b is not None else None
+    slot1_rem = decay_slot1_remaining_s(prev_b, now_fill_ms)
     prev_next_claim = prev_b.next_claim_at_ms if prev_b is not None else None
     recomputed_claim = (
         prev_next_claim
         if prev_next_claim is not None
         else compute_queue_next_claim_at_ms(
-            now_ms=runtime.ctx.now_ms(),
+            now_ms=now_fill_ms,
             queue_slots=tuple(cur_slots),
             slot1_remaining_s=slot1_rem,
             daily=runtime.state.daily,
@@ -496,7 +498,7 @@ def fill_non_empty_building_instant_slots(
         official_name=official_name,
         queue_slots=tuple(cur_slots),
         slot1_remaining_s=slot1_rem,
-        recorded_at_ms=runtime.ctx.now_ms(),
+        recorded_at_ms=now_fill_ms,
         queue_capacity=DEFAULT_QUEUE_CAPACITY,
         level=runtime.building_levels.get(official_name),
         next_claim_at_ms=recomputed_claim,

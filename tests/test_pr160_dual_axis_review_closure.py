@@ -51,8 +51,9 @@ from tests.test_factory_unified_produce import _build_unified_produce_sim
 
 
 def test_spec1_warm_known_blocked_deducts_elapsed_and_never_pushes_back_next_claim() -> None:
-    """Spec #1：t=0 时 A 厂剩余 600s（next_claim=600s），t=300s 因 B 厂到期绕经 A 厂，
-    A 厂的 next_claim_at_ms 必须保持 t0+600_000（绝不推迟到 t0+900_000），且 slot1_remaining_s 约为 300s。
+    """Spec #1：t=0 时 A 厂剩余 600s（next_claim=600s），t=200s 因 B 厂到期绕经 A 厂（此时 A 厂尚余
+    ~400s > 300s，不触发非空厂 <5 分钟续排），A 厂的 next_claim_at_ms 必须保持 t0+600_000
+    （绝不推迟到 t0+800_000），且 slot1_remaining_s 约为 400s。
     """
     ring = [("材料厂", 2), ("建材厂", 1)]
     init_stock = {
@@ -66,10 +67,10 @@ def test_spec1_warm_known_blocked_deducts_elapsed_and_never_pushes_back_next_cla
     unit, reg, harness, sim = _build_unified_produce_sim(
         ring=ring,
         initial_stock=init_stock,
-        item_real_durations_s={"布匹": 0.0, "长绳": 600.0, "木板": 300.0},
+        item_real_durations_s={"布匹": 0.0, "长绳": 600.0, "木板": 200.0},
         initial_queues={
             "材料厂": [("长绳", 600.0)],
-            "建材厂": [("木板", 300.0)],
+            "建材厂": [("木板", 200.0)],
         },
         keep_stock=50,
     )
@@ -82,7 +83,7 @@ def test_spec1_warm_known_blocked_deducts_elapsed_and_never_pushes_back_next_cla
     }
     fp.daily.daily_non_instant_items.update({"长绳", "木板"})
     fp.daily.observed_effective_durations_s["长绳"] = 600.0
-    fp.daily.observed_effective_durations_s["木板"] = 300.0
+    fp.daily.observed_effective_durations_s["木板"] = 200.0
     fp.dynamic.calibrated = True
     fp.dynamic.dirty_reason = None
     fp.dynamic.stock = dict(init_stock)
@@ -97,14 +98,14 @@ def test_spec1_warm_known_blocked_deducts_elapsed_and_never_pushes_back_next_cla
         "建材厂": BuildingQueueState(
             "建材厂",
             ("木板",),
-            slot1_remaining_s=300.0,
+            slot1_remaining_s=200.0,
             recorded_at_ms=t0_ms,
-            next_claim_at_ms=t0_ms + 300_000,
+            next_claim_at_ms=t0_ms + 200_000,
         ),
     }
 
-    # 时钟推进 300s：B 厂（建材厂）到期，A 厂（材料厂）尚余 300s 且处于 warm_known_blocked
-    harness.bundle.clock.advance(300.0)
+    # 时钟推进 200s：B 厂（建材厂）到期，A 厂（材料厂）尚余 ~400s（> 300s）且处于 warm_known_blocked
+    harness.bundle.clock.advance(200.0)
     harness.ctx.fact_store.set_fact(
         FACT_FACTORY_SNAPSHOT,
         {
@@ -128,7 +129,7 @@ def test_spec1_warm_known_blocked_deducts_elapsed_and_never_pushes_back_next_cla
     a_state = fp.dynamic.buildings["材料厂"]
     assert a_state.next_claim_at_ms == t0_ms + 600_000
     assert a_state.slot1_remaining_s is not None
-    assert 295.0 <= a_state.slot1_remaining_s <= 305.0
+    assert 395.0 <= a_state.slot1_remaining_s <= 405.0
 
 
 def test_spec2a_reconcile_preserves_or_recomputes_next_claim_at_ms() -> None:
