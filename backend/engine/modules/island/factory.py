@@ -82,6 +82,9 @@ from backend.engine.modules.island._factory_slot1_drain import (
     classify_slot1_probe_result as _classify_slot1_probe_result,  # noqa: F401 - 兼容导出给单测与外部调用方
     probe_and_drain_non_empty_slot1,
 )
+from backend.engine.modules.island._factory_stock_scan import (
+    scan_factory_green_cells_with_badge_digits,
+)
 from backend.engine.modules.island._supply_helpers import (
     RED_BACK_PT,
     SHORTAGE_MODAL_CLOSE_X_PT,
@@ -2511,7 +2514,6 @@ class FactoryCollectTask(BaseAutonomousTask):
                 bldg_stock: dict[str, int] = {}
                 bldg_unlocked: set[str] = set()
                 templates: list[tuple[str, np.ndarray, np.ndarray]] = []
-                tenth_unlocked = False
 
                 if not first_pass:
                     # ADR-0016 次轮 0 点格：零点击绿格模板 + 6 槽同面板自匹配
@@ -2545,147 +2547,27 @@ class FactoryCollectTask(BaseAutonomousTask):
                     free_slots = max(0, DEFAULT_FACTORY_QUEUE_CAPACITY - queue_occupied)
                     unlocked_accum[official_name] = frozenset(bldg_unlocked)
                 else:
-                    # 首遍印刷体详情卡建账：逐绿格点击读取库存/生产所需原料/原始耗时
-                    for r, c, _gr in green_cells:
-                        slot_idx = r * 5 + c
-                        if slot_idx == 9:
-                            tenth_unlocked = True
-                        if slot_idx >= len(ordered_bldg_recipes):
-                            continue
-                        rec_node = ordered_bldg_recipes[slot_idx]
-                        bldg_unlocked.add(rec_node.item)
-                        cell_img = frame.frame_bgr[
-                            FACTORY_RECIPE_ROW_Y1S[r] : FACTORY_RECIPE_ROW_Y2S[r],
-                            FACTORY_RECIPE_COL_X1S[c] : FACTORY_RECIPE_COL_X2S[c],
-                        ]
-                        extracted = extract_degreened_recipe_template(cell_img)
-                        if extracted is not None:
-                            templates.append(
-                                (rec_node.item, extracted[0], extracted[1])
-                            )
-
-                        _safe_click_fac(
-                            ctx,
-                            FACTORY_RECIPE_SLOT_XS[c],
-                            FACTORY_RECIPE_SLOT_YS[r],
-                            label=f"task_collect:inspect_recipe:{official_name}:{rec_node.item}",
-                            safe_radius_px=4.0,
-                        )
-                        latest_panel_frame = capture_frame(ctx)  # type: ignore[arg-type]
-                        d_lines = ocr_roi(
-                            ctx,
-                            latest_panel_frame,
-                            FACTORY_DETAIL_ROI,
-                            roi_name="factory_detail",  # type: ignore[arg-type]
-                        )
-                        qty = parse_detail_stock_quantity(d_lines)
-                        if qty is not None:
-                            bldg_stock[rec_node.item] = max(0, qty)
-                        live_cap = parse_detail_stock_cap(d_lines)
-                        if live_cap is not None and (
-                            bldg_stock_cap is None or live_cap > bldg_stock_cap
-                        ):
-                            bldg_stock_cap = live_cap
-                        if official_name == "选种厂" and oasis_seed_observed is None:
-                            ing_lines = ocr_roi(
-                                ctx,
-                                latest_panel_frame,
-                                FACTORY_INGREDIENTS_ROI,
-                                roi_name="factory_recipe_ingredients",  # type: ignore[arg-type]
-                            )
-                            obs_ing = parse_recipe_ingredient_stocks(ing_lines, rec_node)
-                            if "绿洲原种" in obs_ing:
-                                oasis_seed_observed = max(0, int(obs_ing["绿洲原种"]))
-                                stock_accum["绿洲原种"] = oasis_seed_observed
-                        _observe_recipe_detail_ingredients_fac(
-                            ctx, latest_panel_frame, rec_node, stock_accum
-                        )
-                        if rec_node.duration_seconds is None:
-                            raw_dur = _read_produce_button_duration_seconds_fac(
-                                ctx, latest_panel_frame
-                            )
-                            if raw_dur is not None and raw_dur > 0:
-                                state.daily.base_durations_s[rec_node.item] = raw_dur
-
-                    if len(ordered_bldg_recipes) > 10 and (
-                        (level is not None and level > 10) or tenth_unlocked
-                    ):
-                        _safe_drag_fac(
-                            ctx,
-                            FACTORY_RECIPE_SCROLL_FROM_PT[0],
-                            FACTORY_RECIPE_SCROLL_FROM_PT[1],
-                            FACTORY_RECIPE_SCROLL_TO_PT[0],
-                            FACTORY_RECIPE_SCROLL_TO_PT[1],
-                            label=f"task_collect:scroll_recipe_row3:{official_name}",
-                        )
-                        scrolled_frame = capture_frame(ctx)  # type: ignore[arg-type]
-                        latest_panel_frame = scrolled_frame
-                        row3_green = detect_unlocked_green_recipe_cells(
-                            scrolled_frame.frame_bgr, row_indices=(1,)
-                        )
-                        for _r, c, _gr in row3_green:
-                            slot_idx = 10 + c
-                            if slot_idx >= len(ordered_bldg_recipes):
-                                continue
-                            rec_node = ordered_bldg_recipes[slot_idx]
-                            bldg_unlocked.add(rec_node.item)
-                            cell_img = scrolled_frame.frame_bgr[
-                                FACTORY_RECIPE_ROW_Y1S[1] : FACTORY_RECIPE_ROW_Y2S[1],
-                                FACTORY_RECIPE_COL_X1S[c] : FACTORY_RECIPE_COL_X2S[c],
-                            ]
-                            extracted = extract_degreened_recipe_template(cell_img)
-                            if extracted is not None:
-                                templates.append(
-                                    (rec_node.item, extracted[0], extracted[1])
-                                )
-                            _safe_click_fac(
-                                ctx,
-                                FACTORY_RECIPE_SLOT_XS[c],
-                                FACTORY_RECIPE_SLOT_YS[1],
-                                label=f"task_collect:inspect_recipe:{official_name}:{rec_node.item}",
-                                safe_radius_px=4.0,
-                            )
-                            latest_panel_frame = capture_frame(ctx)  # type: ignore[arg-type]
-                            d_lines = ocr_roi(
-                                ctx,
-                                latest_panel_frame,
-                                FACTORY_DETAIL_ROI,
-                                roi_name="factory_detail",  # type: ignore[arg-type]
-                            )
-                            qty = parse_detail_stock_quantity(d_lines)
-                            if qty is not None:
-                                bldg_stock[rec_node.item] = max(0, qty)
-                            live_cap = parse_detail_stock_cap(d_lines)
-                            if live_cap is not None and (
-                                bldg_stock_cap is None or live_cap > bldg_stock_cap
-                            ):
-                                bldg_stock_cap = live_cap
-                            if official_name == "选种厂" and oasis_seed_observed is None:
-                                ing_lines = ocr_roi(
-                                    ctx,
-                                    latest_panel_frame,
-                                    FACTORY_INGREDIENTS_ROI,
-                                    roi_name="factory_recipe_ingredients",  # type: ignore[arg-type]
-                                )
-                                obs_ing = parse_recipe_ingredient_stocks(
-                                    ing_lines, rec_node
-                                )
-                                if "绿洲原种" in obs_ing:
-                                    oasis_seed_observed = max(
-                                        0, int(obs_ing["绿洲原种"])
-                                    )
-                                    stock_accum["绿洲原种"] = oasis_seed_observed
-                            _observe_recipe_detail_ingredients_fac(
-                                ctx, latest_panel_frame, rec_node, stock_accum
-                            )
-                            if rec_node.duration_seconds is None:
-                                raw_dur = _read_produce_button_duration_seconds_fac(
-                                    ctx, latest_panel_frame
-                                )
-                                if raw_dur is not None and raw_dur > 0:
-                                    state.daily.base_durations_s[
-                                        rec_node.item
-                                    ] = raw_dur
+                    # 首遍建账（ADR-0021）：一屏字模识别全部已解锁绿格，低置信格才单点详情卡兜底
+                    scan_res = scan_factory_green_cells_with_badge_digits(
+                        ctx,
+                        frame,
+                        official_name=official_name,
+                        ordered_recipes=ordered_bldg_recipes,
+                        green_cells=green_cells,
+                        level=level,
+                        state=state,
+                        working_inventory=stock_accum,
+                        label_prefix="task_collect",
+                        sync_live_truth=False,
+                        read_base_durations=True,
+                        allow_row3_scroll=True,
+                    )
+                    latest_panel_frame = scan_res.latest_frame
+                    bldg_stock = scan_res.bldg_stock
+                    bldg_unlocked = scan_res.bldg_unlocked
+                    templates = scan_res.templates
+                    bldg_stock_cap = scan_res.bldg_stock_cap
+                    oasis_seed_observed = scan_res.oasis_seed_observed
 
                     slot_items = identify_queue_slots_self_referenced(
                         frame.frame_bgr, templates

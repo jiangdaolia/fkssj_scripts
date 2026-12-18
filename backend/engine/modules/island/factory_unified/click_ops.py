@@ -20,6 +20,9 @@ from backend.engine.modules.island._factory_slot1_drain import (
     DEFAULT_SLOT1_NON_INSTANT_PROBE_S,
     DEFAULT_SLOT1_PROBE_POLL_S,
 )
+from backend.engine.modules.island._factory_stock_scan import (
+    scan_factory_green_cells_with_badge_digits,
+)
 from backend.engine.modules.island._supply_helpers import (
     capture_frame,
     ocr_roi,
@@ -251,42 +254,40 @@ def _observe_building_panel_queue(
     latest_frame = frame
 
     if green_cells and ordered_recipes:
-        for r, c, _gr in green_cells:
-            slot_idx = r * 5 + c
-            if slot_idx >= len(ordered_recipes):
-                continue
-            rec_node = ordered_recipes[slot_idx]
-            bldg_unlocked.add(rec_node.item)
-            cell_img = frame.frame_bgr[
-                fac.FACTORY_RECIPE_ROW_Y1S[r] : fac.FACTORY_RECIPE_ROW_Y2S[r],
-                fac.FACTORY_RECIPE_COL_X1S[c] : fac.FACTORY_RECIPE_COL_X2S[c],
-            ]
-            extracted = fac.extract_degreened_recipe_template(cell_img)
-            if extracted is not None:
-                templates.append((rec_node.item, extracted[0], extracted[1]))
-
-            if first_pass_inspect_cells:
-                fac.click_factory_recipe_slot(
-                    ctx,
-                    c,
-                    r,
-                    label=f"task_produce:inspect_recipe:{official_name}:{rec_node.item}",
-                )
-                det_frame = capture_frame(ctx)  # type: ignore[arg-type]
-                latest_frame = det_frame
-                obs_s, _obs_ings, obs_cap = _read_detail_card_truth(
-                    ctx,
-                    det_frame,
-                    rec_node,
-                    state=state,
-                    raw_inventory=raw_inventory,
-                )
-                if obs_s is not None:
-                    bldg_stock[rec_node.item] = obs_s
-                if obs_cap is not None and (
-                    bldg_stock_cap is None or obs_cap > bldg_stock_cap
-                ):
-                    bldg_stock_cap = obs_cap
+        if first_pass_inspect_cells:
+            scan_res = scan_factory_green_cells_with_badge_digits(
+                ctx,
+                frame,
+                official_name=official_name,
+                ordered_recipes=ordered_recipes,
+                green_cells=green_cells,
+                level=level,
+                state=state,
+                working_inventory=raw_inventory,
+                label_prefix="task_produce",
+                sync_live_truth=True,
+                read_base_durations=True,
+                allow_row3_scroll=True,
+            )
+            latest_frame = scan_res.latest_frame
+            templates = scan_res.templates
+            bldg_unlocked = scan_res.bldg_unlocked
+            bldg_stock = scan_res.bldg_stock
+            bldg_stock_cap = scan_res.bldg_stock_cap
+        else:
+            for r, c, _gr in green_cells:
+                slot_idx = r * 5 + c
+                if slot_idx >= len(ordered_recipes):
+                    continue
+                rec_node = ordered_recipes[slot_idx]
+                bldg_unlocked.add(rec_node.item)
+                cell_img = frame.frame_bgr[
+                    fac.FACTORY_RECIPE_ROW_Y1S[r] : fac.FACTORY_RECIPE_ROW_Y2S[r],
+                    fac.FACTORY_RECIPE_COL_X1S[c] : fac.FACTORY_RECIPE_COL_X2S[c],
+                ]
+                extracted = fac.extract_degreened_recipe_template(cell_img)
+                if extracted is not None:
+                    templates.append((rec_node.item, extracted[0], extracted[1]))
     else:
         for rec_node in ordered_recipes:
             if rec_node.unlock_level is None or (
