@@ -1935,11 +1935,13 @@ def enter_factory_ring_to_building(
     stage_prefix: str,
     max_ring_steps: int = 15,
     direct_entry_pt: tuple[float, float] | None = None,
+    direct_pivot_pt: tuple[float, float] | None = None,
 ) -> tuple[CapturedFrame | None, int | None, str, str]:
     """从干净主界面进入工厂面板并定位目标单座建筑。
 
-    若提供 `direct_entry_pt`（例如装备厂 HUD 复位后选种厂白色粮仓固定坐标 `(285, 1280)`）且处于实机模式，
-    则先单点直达该建筑（1 步到位，无需按 9 次 `<` 箭头绕行全厂环）；若未命中目标建筑则记录本次账号直达失配
+    若提供 `direct_entry_pt`（可选配合 `direct_pivot_pt`，例如先点 1 号田 `(235, 1185)` 居中并收起面板，
+    将选种厂完整挪出任务栏与钻石黑名单夹缝，再直点 `(620, 1080)`）且处于实机模式，
+    则先直达该建筑（0 次 `<` 箭头绕行全厂环）；若未命中目标建筑则记录本次账号直达失配
     避免同会话重复误点，并自动回退到 `_open_start_factory_common` + `_factory_loop_direction(ctx)`（默认左侧 `<` 箭头）兜底定位。
     """
     _ensure_stage1_camera_reset_fac(ctx)
@@ -1978,6 +1980,20 @@ def enter_factory_ring_to_building(
     raw_title = ""
 
     if use_direct and direct_entry_pt is not None:
+        if direct_pivot_pt is not None:
+            _safe_click_fac(
+                ctx,
+                direct_pivot_pt[0],
+                direct_pivot_pt[1],
+                label=f"{stage_prefix}:direct_pivot",
+            )
+            _safe_click_fac(
+                ctx,
+                447.0,
+                320.0,
+                label=f"{stage_prefix}:direct_pivot_dismiss",
+            )
+            ctx.set_module_output(_STAGE1_CAMERA_RESET_KEY, False)
         _safe_click_fac(
             ctx,
             direct_entry_pt[0],
@@ -1999,7 +2015,7 @@ def enter_factory_ring_to_building(
             if is_live_window:
                 _DIRECT_ENTRY_MISSED_KEYS.add(direct_miss_key)
         if official_name is None:
-            # 未进入工厂面板（如误点到空地或农田）：若非干净主界面先安全收起，再走标准起始厂兜底
+            # 未进入工厂面板（如误点到空地或农田）：若非干净主界面先安全收起，再复位回装备厂走标准起始厂兜底
             if not _is_frame_clean_hud_fac(ctx, frame):
                 hud_res = None
                 if ports is not None:
@@ -2021,6 +2037,8 @@ def enter_factory_ring_to_building(
                         320.0,
                         label=f"{stage_prefix}:direct_miss_dismiss",
                     )
+            if direct_pivot_pt is not None:
+                _ensure_stage1_camera_reset_fac(ctx)
             frame, official_name, level, raw_title = _open_start_factory_common(
                 ctx, stage_prefix=stage_prefix
             )
