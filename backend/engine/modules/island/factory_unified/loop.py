@@ -1207,6 +1207,16 @@ async def execute_unified_factory_produce(
         )
 
     runtime = UnifiedProduceRuntime(ctx, proj=proj, state=state, task_id=task_id)
+    snap_fact_val = (
+        ctx.fact_store.get_value(fac.FACT_FACTORY_SNAPSHOT)
+        if ctx.fact_store is not None
+        else None
+    )
+    initial_ring_order: tuple[str, ...] = (
+        tuple(str(b) for b in snap_fact_val.get("visited_buildings", ()) if b)
+        if isinstance(snap_fact_val, Mapping)
+        else ()
+    )
     navigator = _FactoryRingNavigator(
         ctx,
         initial_frame=initial_entry_p[0],
@@ -1215,10 +1225,13 @@ async def execute_unified_factory_produce(
         initial_raw_title=initial_entry_p[3],
         loop_direction=fac._factory_loop_direction(ctx),
         proj=proj,
+        ring_order=initial_ring_order,
     )
 
     # 第 1 步：一圈遍历（收成品 + 非空厂接管 + 空厂初始秒产补满 + 选种/兵工厂）
     _run_step1_ring_pass(runtime, navigator)
+    if runtime.visited_order:
+        navigator.set_ring_order(runtime.visited_order)
 
     # 第 2 步：全岛空厂秒产补满 — 按消耗精准触发（未消耗 0 绕厂）
     if (
