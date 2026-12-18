@@ -34,6 +34,7 @@ from backend.engine.core import (
     DEFAULT_GATHER_POLL_INTERVAL_S,
     CardAssembler,
     CycleContext,
+    CycleLoopPolicy,
     FactStore,
     GameplayModule,
     ModuleRegistry,
@@ -53,6 +54,10 @@ from backend.engine.core import (
     resolve_effective_task_registry,
 )
 from backend.engine.core.contracts import PriorityTier, TaskState
+from backend.engine.display_sleep_guard import (
+    DisplaySleepGuard,
+    MacOSDisplaySleepGuard,
+)
 from backend.engine.factory_progress_bridge import (
     build_factory_progress_consumer,
     invalidate_factory_progress_on_human_yield,
@@ -77,6 +82,12 @@ from backend.engine.scheduling_projector import (
     DEFAULT_NATIVE_STOCK_CAP,
     SchedulingProjection,
     project_scheduling_config,
+)
+from backend.engine.three_module_loop import (
+    DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S,
+    build_three_module_loop_policy,
+    compute_shortest_production_wake_at_ms,
+    resolve_earliest_factory_claim_ms as resolve_three_module_factory_claim_ms,
 )
 from backend.store.database import EngineWindowConflictError
 from backend.vision.artifacts import (
@@ -125,6 +136,25 @@ class RealSchedulerConfig:
     max_restarts_per_cycle: int = 8
     safety_config: SafetyRuntimeConfig | None = None
     hud_gate_config: HudGateConfig | None = None
+    cycle_loop_policy: CycleLoopPolicy | None = None
+    prevent_display_sleep: bool = True
+
+    @classmethod
+    def for_three_module_loop(
+        cls,
+        *,
+        fallback_cooldown_s: float = DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S,
+        prevent_display_sleep: bool = True,
+        **kwargs: Any,
+    ) -> "RealSchedulerConfig":
+        """构造「农作物 -> 工厂 -> 基础原料采补」三模块循环 + 工厂最短生成时间唤醒配置。"""
+        return cls(
+            cycle_loop_policy=build_three_module_loop_policy(
+                fallback_cooldown_s=fallback_cooldown_s,
+            ),
+            prevent_display_sleep=prevent_display_sleep,
+            **kwargs,
+        )
 
 
 @dataclass
@@ -167,6 +197,7 @@ class _RealAccountSession:
     fact_store: FactStore | None = None
     factory_progress_store: FactoryProgressStore | None = None
     factory_progress_restart_invalidated: bool = False
+    anchor_stage_completed_at_ms: int | None = None
     last_overlay_signature: tuple[Any, ...] | None = None
 
     def set_wake_window(
@@ -219,6 +250,7 @@ class RealExecutionEngine:
         default_guild_daily_limit: int = DEFAULT_GUILD_ORDER_DAILY_LIMIT,
         default_guild_slot_quantity_limit: int = DEFAULT_GUILD_ORDER_SLOT_QUANTITY_LIMIT,
         window_lock_probe: WindowLockProbe | None = None,
+        display_sleep_guard: DisplaySleepGuard | None = None,
     ) -> None:
         self._sink = sink
         self._engine_type = str(engine_type or "wechat_vision")
@@ -276,6 +308,8 @@ class RealExecutionEngine:
             )
         )
         self._active_window_lock_handle: WindowLockHandle | None = None
+        self._display_sleep_guard: DisplaySleepGuard | None = display_sleep_guard
+        self._display_sleep_guard_injected: bool = display_sleep_guard is not None
         self._event_loop: asyncio.AbstractEventLoop | None = None
         self._epoch_seq: int = 0
         self._redeem_refresh_count: int = 0
@@ -600,7 +634,25 @@ class RealExecutionEngine:
             ignore_account_id=int(account_id),
         )
 
+    def _acquire_display_sleep_guard(self) -> None:
+        if not self._scheduler_config.prevent_display_sleep:
+            return
+        if self._display_sleep_guard is None:
+            is_virtual_clock = self._explicit_clock is not None or (
+                self._platform_ports is not None
+                and bool(getattr(self._platform_ports.clock, "is_virtual", False))
+            )
+            if is_virtual_clock:
+                return
+            self._display_sleep_guard = MacOSDisplaySleepGuard()
+        self._display_sleep_guard.acquire()
+
+    def _release_display_sleep_guard(self) -> None:
+        if self._display_sleep_guard is not None:
+            self._display_sleep_guard.release()
+
     def _release_platform_resources(self, *, hide_overlay: bool = True) -> None:
+        self._release_display_sleep_guard()
         self._release_window_mutex()
         ports = self._platform_ports
         if ports is None:
@@ -723,8 +775,45 @@ class RealExecutionEngine:
     def _compute_quiescent_cooldown_window(
         self, session: _RealAccountSession, *, now_ms: int
     ) -> tuple[str, int, int, int, int, str]:
-        """计算队列静止轮间冷却窗口：优先对齐工厂最早到期时间（不设上封顶，允许更高优先级定时事件提前唤醒），否则回退 5~10 分钟。"""
+        """计算队列静止轮间冷却窗口：受控三模块循环取工厂最早到期时间（保底 5 分钟），否则走 PR #172 工厂到期/5~10 分钟策略。"""
         cfg = self._scheduler_config
+        policy = cfg.cycle_loop_policy
+        if policy is not None and policy.use_shortest_production_wakeup:
+            earliest_factory_ms = self._resolve_factory_earliest_claim_ms(
+                session, now_ms=now_ms
+            )
+            if (
+                earliest_factory_ms is None
+                and session.anchor_stage_completed_at_ms is not None
+            ):
+                earliest_factory_ms = self._resolve_factory_earliest_claim_ms(
+                    session, now_ms=session.anchor_stage_completed_at_ms
+                )
+            if earliest_factory_ms is None:
+                rt_state = (
+                    session.modular_ctx.runtime_state
+                    if session.modular_ctx is not None
+                    else None
+                )
+                earliest_factory_ms = resolve_three_module_factory_claim_ms(
+                    session.modular_ctx,
+                    runtime_state=rt_state,
+                )
+            next_wake_at, _source = compute_shortest_production_wake_at_ms(
+                now_ms=now_ms,
+                earliest_production_ms=earliest_factory_ms,
+                fallback_cooldown_s=policy.fallback_cooldown_s,
+                anchor_stage_completed_at_ms=session.anchor_stage_completed_at_ms,
+            )
+            return (
+                "quiescent",
+                next_wake_at,
+                next_wake_at,
+                next_wake_at,
+                next_wake_at,
+                "regular",
+            )
+
         factory_due = self._resolve_factory_earliest_claim_ms(session, now_ms=now_ms)
         if factory_due is not None:
             floor_ms = now_ms + int(
@@ -1637,6 +1726,7 @@ class RealExecutionEngine:
                 fact_store=session.fact_store,
                 clock_fn=self._now_ms,
                 observe_hud_on_ledger_fresh=True,
+                cycle_loop_policy=self._scheduler_config.cycle_loop_policy,
             )
             session.modular_ctx = CycleContext.for_snapshot(
                 account_id=account_id,
@@ -1704,6 +1794,7 @@ class RealExecutionEngine:
                 self._set_startup_buffer(session, now_ms=self._now_ms(), delay_s=effective_startup_delay_s)
 
             self._sessions[account_id] = session
+            self._acquire_display_sleep_guard()
             startup_label = (
                 f"启动缓冲 {session.last_startup_countdown_s}s 后托管"
                 if session.startup_ready_at_ms is not None
@@ -1778,6 +1869,7 @@ class RealExecutionEngine:
 
             now_ms = self._now_ms()
             if not self._sessions:
+                self._release_display_sleep_guard()
                 self._release_window_mutex()
             if session is not None and not self._sessions:
                 self._release_platform_resources(hide_overlay=True)
@@ -1804,6 +1896,7 @@ class RealExecutionEngine:
         """应用关闭时清理全部活跃真实引擎会话与后台值守协程。"""
         for account_id in list(self._sessions.keys()):
             await self.stop(account_id)
+        self._release_display_sleep_guard()
 
     async def pause(self, account_id: int) -> None:
         async with self._window_lock:
@@ -2326,6 +2419,7 @@ class RealExecutionEngine:
                 fact_store=session.fact_store,
                 clock_fn=self._now_ms,
                 observe_hud_on_ledger_fresh=True,
+                cycle_loop_policy=self._scheduler_config.cycle_loop_policy,
             )
             ctx.fact_store = session.fact_store
             self._apply_execution_config_to_ctx(session, ctx)
@@ -2483,6 +2577,7 @@ class RealExecutionEngine:
         tier, wake_min, wake_max, t_reg, wake_at, wake_kind = (
             self._compute_quiescent_cooldown_window(session, now_ms=now_ms)
         )
+        session.anchor_stage_completed_at_ms = None
         session.pending_window_open_jitter_until_ms = None
         if increment_cycle:
             session.completed_cycles += 1
@@ -2570,6 +2665,13 @@ class RealExecutionEngine:
 
         async def _drain_wave_on_clean_hud(_round_idx: int) -> CycleContext:
             ctx, _ = self._refresh_context_for_snapshot(session, now_ms=self._now_ms())
+            session.anchor_stage_completed_at_ms = None
+            policy = self._scheduler_config.cycle_loop_policy
+            anchor_task_ids = (
+                frozenset(policy.stage_task_ids(policy.wakeup_anchor_stage_index))
+                if (policy is not None and policy.wakeup_anchor_stage_index is not None)
+                else frozenset()
+            )
             max_steps = 256
             for _ in range(max_steps):
                 cur_ms = self._now_ms()
@@ -2593,6 +2695,8 @@ class RealExecutionEngine:
                     on_task_running=_on_task_running,
                 )
                 if rec is not None:
+                    if anchor_task_ids and rec.task_id in anchor_task_ids:
+                        session.anchor_stage_completed_at_ms = self._now_ms()
                     if state_box["drain_mode"] == "p0_lightweight":
                         state_box["executed_lightweight"].add(rec.task_id)
                         for peer_tid in rec.outcome.peer_outcomes:

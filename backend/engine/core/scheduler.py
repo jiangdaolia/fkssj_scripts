@@ -13,6 +13,7 @@ from backend.engine.core.card_assembler import FATAL_PASSTHROUGH_EXCEPTIONS
 from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import (
     AutonomousTaskUnit,
+    CycleLoopPolicy,
     EligibilityView,
     FactScope,
     FinishScope,
@@ -290,6 +291,7 @@ class TaskScheduler:
         clock_fn: Callable[[], int] | None = None,
         preempt_timeout_ms: int = PREEMPT_WITHDRAWAL_TIMEOUT_MS,
         observe_hud_on_ledger_fresh: bool = False,
+        cycle_loop_policy: CycleLoopPolicy | None = None,
     ) -> None:
         self._registry = registry
         self._ledger: Any = None
@@ -308,6 +310,7 @@ class TaskScheduler:
         self._clock_fn = clock_fn
         self._preempt_timeout_ms = max(1, int(preempt_timeout_ms))
         self._observe_hud_on_ledger_fresh = bool(observe_hud_on_ledger_fresh)
+        self._cycle_loop_policy = cycle_loop_policy
 
         self._slots: dict[str, _TaskSlot] = {}
         self._paused_targets: set[str] = set()
@@ -334,6 +337,10 @@ class TaskScheduler:
     @property
     def executor(self) -> TaskPipelineExecutor:
         return self._executor
+
+    @property
+    def cycle_loop_policy(self) -> CycleLoopPolicy | None:
+        return self._cycle_loop_policy
 
     def bind_fact_store(self, fact_store: FactStore) -> None:
         self._fact_store = fact_store
@@ -543,6 +550,22 @@ class TaskScheduler:
 
     def _dispatch_sort_key(self, slot: _TaskSlot) -> tuple[Any, ...]:
         tdesc = slot.descriptor
+        preempt_flag = 0 if slot.preempted else 1
+        policy = self._cycle_loop_policy
+        if policy is not None and policy.has_stage_order():
+            pos = policy.task_stage_position(tdesc.task_id)
+            if pos is not None:
+                stage_idx, intra_idx = pos
+            else:
+                stage_idx, intra_idx = (len(policy.ordered_task_stages), slot.reg_order)
+            return (
+                stage_idx,
+                intra_idx,
+                preempt_flag,
+                slot.ready_since_ms,
+                tdesc.task_id,
+            )
+
         cfg_prio = self._configured_priorities.get(tdesc.task_id)
         intra_cfg = (
             cfg_prio.intra_tier_order
@@ -551,8 +574,6 @@ class TaskScheduler:
         )
         cfg_tier, eff_tier, inherited_from, source_rank = self._effective_priority_info(slot)
         assert eff_tier is not None and cfg_tier is not None
-
-        preempt_flag = 0 if slot.preempted else 1
 
         if eff_tier is PriorityTier.P1:
             is_inherited_supply = (
@@ -713,6 +734,20 @@ class TaskScheduler:
                 # 软依赖仅在提供者是 READY 的 bootstrap 任务时顺带前置执行；否则直接放行下游按默认继续
                 if not req.hard and p_desc.role is not TaskRole.BOOTSTRAP:
                     continue
+                if (
+                    not req.hard
+                    and self._cycle_loop_policy is not None
+                    and self._cycle_loop_policy.has_stage_order()
+                    and self._cycle_loop_policy.strict_stage_soft_facts
+                ):
+                    slot_pos = self._cycle_loop_policy.task_stage_position(tdesc.task_id)
+                    prov_pos = self._cycle_loop_policy.task_stage_position(p_desc.task_id)
+                    if (
+                        slot_pos is not None
+                        and prov_pos is not None
+                        and prov_pos[0] > slot_pos[0]
+                    ):
+                        continue
                 if p_desc.task_id in seen:
                     continue
                 p_slot = self._slots.get(p_desc.task_id)
@@ -800,7 +835,13 @@ class TaskScheduler:
             mod = self._registry.module_for_task(tdesc.task_id)
             if mod is None:
                 continue
-            elig = await self._evaluate_eligibility(mod, tdesc, ctx)
+            if (
+                self._cycle_loop_policy is not None
+                and not self._cycle_loop_policy.is_module_allowed(mod.descriptor.module_id)
+            ):
+                elig = TaskEligibility.disabled("cycle_loop_policy_excluded")
+            else:
+                elig = await self._evaluate_eligibility(mod, tdesc, ctx)
             existing = self._slots.get(tdesc.task_id)
 
             if elig.status is TaskEligibilityStatus.DISABLED:
@@ -1395,6 +1436,11 @@ class TaskScheduler:
     ) -> list[str]:
         """临近队列静止前的主动补采空闲补满兜底复检：
         若仍有未满仓基础原料且本波未因耗氧 / 300s 驻留上限 / no_progress / stock_cap 完结，重激活至多一轮兜底补满。"""
+        if (
+            self._cycle_loop_policy is not None
+            and not self._cycle_loop_policy.allow_idle_fill_recheck
+        ):
+            return []
         ts = self._now_ms(ctx) if now_ms is None else int(now_ms)
         candidates: list[_TaskSlot] = []
         for slot in self._slots.values():
@@ -1586,6 +1632,18 @@ class TaskScheduler:
         best = candidates[0]
         if best.descriptor.task_id == tdesc.task_id:
             return False
+
+        policy = self._cycle_loop_policy
+        if policy is not None and policy.has_stage_order():
+            run_pos = policy.task_stage_position(tdesc.task_id)
+            best_pos = policy.task_stage_position(best.descriptor.task_id)
+            run_stage = run_pos[0] if run_pos is not None else len(policy.ordered_task_stages)
+            best_stage = best_pos[0] if best_pos is not None else len(policy.ordered_task_stages)
+            if best_stage >= run_stage:
+                return False
+            if running.preempt_requested_at_ms is None:
+                running.preempt_requested_at_ms = ts
+            return True
 
         _, best_tier, _, _ = self._effective_priority_info(best)
         assert best_tier is not None

@@ -1,0 +1,717 @@
+"""三模块受控循环（农作物 -> 工厂 -> 基础原料采补）、工厂最短生成时间唤醒（保底 5 分钟）与防熄屏守护测试。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from backend.app import create_app
+from backend.engine.core import (
+    BaseAutonomousTask,
+    BaseGameplayModule,
+    CycleContext,
+    FactProvision,
+    FactRequirement,
+    FactScope,
+    FinishScope,
+    ModuleDescriptor,
+    ModuleRegistry,
+    PriorityTier,
+    TaskDescriptor,
+    TaskEligibility,
+    TaskExecutionContext,
+    TaskExecutionDraft,
+    TaskRole,
+    TaskScheduler,
+    build_default_module_registry,
+)
+from backend.engine.display_sleep_guard import MacOSDisplaySleepGuard, NoopDisplaySleepGuard
+from backend.engine.factory_progress_bridge import resolve_factory_progress_state
+from backend.engine.factory_progress_ledger import BuildingQueueState
+from backend.engine.protocol import EngineSink
+from backend.engine.real_engine import RealExecutionEngine, RealSchedulerConfig
+from backend.engine.scheduling_projector import project_scheduling_config
+from backend.engine.three_module_loop import (
+    DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S,
+    THREE_MODULE_ALLOWED_MODULE_IDS,
+    THREE_MODULE_ORDERED_STAGES,
+    build_three_module_loop_policy,
+    compute_shortest_production_wake_at_ms,
+    resolve_earliest_factory_claim_ms,
+)
+from backend.schema.assets import load_static_asset_bundle
+from backend.store.database import StateStore
+from backend.vision.calibration import REF_WIN_H, REF_WIN_W
+from backend.vision.templates import VisionTemplateStore
+from backend.vision.testing import build_offline_platform_ports
+
+
+@dataclass
+class _StubTaskSpec:
+    task_id: str
+    role: TaskRole
+    default_tier: PriorityTier | None
+    default_order: int = 50
+    provides_facts: tuple[FactProvision, ...] = ()
+    requires_facts: tuple[FactRequirement, ...] = ()
+    supplies_categories: tuple[str, ...] = ()
+    demand_source: str | None = None
+    idle_fill_before_quiescence: bool = False
+
+
+class _StubTaskUnit(BaseAutonomousTask):
+    def __init__(
+        self,
+        spec: _StubTaskSpec,
+        log: list[str],
+        *,
+        on_execute: Any = None,
+    ) -> None:
+        self.descriptor = TaskDescriptor(
+            task_id=spec.task_id,
+            display_name=spec.task_id,
+            role=spec.role,
+            default_tier=spec.default_tier,
+            default_order=spec.default_order,
+            finish_scope=FinishScope.CYCLE,
+            provides_facts=spec.provides_facts,
+            requires_facts=spec.requires_facts,
+            supplies_categories=spec.supplies_categories,
+            demand_source=spec.demand_source,
+            idle_fill_before_quiescence=spec.idle_fill_before_quiescence,
+            leaves_clean_hud=False,
+        )
+        self._log = log
+        self._on_execute = on_execute
+        self.idle_check_calls = 0
+
+    def evaluate_eligibility(self, view: Any) -> TaskEligibility:
+        _ = view
+        return TaskEligibility.runnable()
+
+    def has_idle_work(self, ctx: TaskExecutionContext) -> bool:
+        _ = ctx
+        self.idle_check_calls += 1
+        return True
+
+    async def execute(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        entry: Any = None,
+        session: Any = None,
+    ) -> TaskExecutionDraft:
+        _ = (entry, session)
+        self._log.append(self.descriptor.task_id)
+        if self._on_execute is not None:
+            self._on_execute(ctx, self.descriptor.task_id)
+        for prov in self.descriptor.provides_facts:
+            if ctx.fact_store is not None:
+                ctx.fact_store.set_fact(
+                    prov.fact_key,
+                    {"from": self.descriptor.task_id},
+                    scope=prov.scope,
+                    producer_task_id=self.descriptor.task_id,
+                    observed_at_ms=ctx.now_ms(),
+                    day_key=ctx.day_key,
+                    epoch=ctx.epoch,
+                )
+        return TaskExecutionDraft.completed(
+            finish_scope=FinishScope.CYCLE,
+            claimed_made_progress=False,
+            verified_noop=True,
+            verified_noop_reason="stub ok",
+        )
+
+
+class _StubModule(BaseGameplayModule):
+    def __init__(self, module_id: str, units: tuple[_StubTaskUnit, ...]) -> None:
+        self.descriptor = ModuleDescriptor(
+            module_id=module_id,
+            target_card="工厂",
+            domain="island",
+        )
+        self.units = units
+
+
+class _SpyDisplaySleepGuard(NoopDisplaySleepGuard):
+    def __init__(self) -> None:
+        super().__init__()
+        self.acquire_count = 0
+        self.release_count = 0
+
+    def acquire(self) -> bool:
+        self.acquire_count += 1
+        return super().acquire()
+
+    def release(self) -> None:
+        self.release_count += 1
+        super().release()
+
+
+def _build_stub_registry(
+    log: list[str],
+    *,
+    on_execute: Any = None,
+) -> tuple[ModuleRegistry, list[_StubTaskUnit]]:
+    farm_harvest = _StubTaskUnit(
+        _StubTaskSpec(
+            task_id="island.farm:harvest",
+            role=TaskRole.BOOTSTRAP,
+            default_tier=None,
+            default_order=30,
+            provides_facts=(FactProvision("island.farm:plots", scope=FactScope.WAVE),),
+        ),
+        log,
+        on_execute=on_execute,
+    )
+    farm_replant = _StubTaskUnit(
+        _StubTaskSpec(
+            task_id="island.farm:replant",
+            role=TaskRole.PRODUCER,
+            default_tier=PriorityTier.P3,
+            default_order=100,
+            supplies_categories=("crop",),
+            requires_facts=(
+                FactRequirement("island.farm:plots", hard=True),
+                # 与真实 farm.py 一致：对工厂快照存在软依赖，三模块严格阶段序下不得提前拉起工厂
+                FactRequirement("island.factory:snapshot", hard=False),
+            ),
+        ),
+        log,
+        on_execute=on_execute,
+    )
+    factory_collect = _StubTaskUnit(
+        _StubTaskSpec(
+            task_id="island.factory:collect",
+            role=TaskRole.BOOTSTRAP,
+            default_tier=None,
+            default_order=40,
+            provides_facts=(
+                FactProvision("island.factory:snapshot", scope=FactScope.WAVE),
+            ),
+        ),
+        log,
+        on_execute=on_execute,
+    )
+    factory_produce = _StubTaskUnit(
+        _StubTaskSpec(
+            task_id="island.factory:produce",
+            role=TaskRole.PRODUCER,
+            # 与真实 factory.py 一致：默认 P2 高于 farm:replant 的 P3
+            default_tier=PriorityTier.P2,
+            default_order=20,
+            supplies_categories=("crafted",),
+            requires_facts=(
+                FactRequirement("island.factory:snapshot", hard=True),
+                FactRequirement("island.farm:plots", hard=False),
+            ),
+        ),
+        log,
+        on_execute=on_execute,
+    )
+    salvage = _StubTaskUnit(
+        _StubTaskSpec(
+            task_id="island.gather.salvage:collect",
+            role=TaskRole.GATHERER,
+            default_tier=PriorityTier.P3,
+            default_order=100,
+            supplies_categories=("gatherable",),
+            idle_fill_before_quiescence=True,
+        ),
+        log,
+        on_execute=on_execute,
+    )
+    fishing = _StubTaskUnit(
+        _StubTaskSpec(
+            task_id="island.gather.fishing:collect",
+            role=TaskRole.GATHERER,
+            default_tier=PriorityTier.P3,
+            default_order=110,
+            supplies_categories=("gatherable",),
+            idle_fill_before_quiescence=True,
+        ),
+        log,
+        on_execute=on_execute,
+    )
+    diving = _StubTaskUnit(
+        _StubTaskSpec(
+            task_id="island.gather.diving:collect",
+            role=TaskRole.GATHERER,
+            default_tier=PriorityTier.P3,
+            default_order=120,
+            supplies_categories=("gatherable",),
+            idle_fill_before_quiescence=True,
+        ),
+        log,
+        on_execute=on_execute,
+    )
+    # 其余不应被执行的模块（即使优先级为 P0/P1）
+    world_radar = _StubTaskUnit(
+        _StubTaskSpec(
+            task_id="world.radar",
+            role=TaskRole.STANDALONE,
+            default_tier=PriorityTier.P0,
+            default_order=1,
+        ),
+        log,
+        on_execute=on_execute,
+    )
+    cargo = _StubTaskUnit(
+        _StubTaskSpec(
+            task_id="island.cargo:berth_1",
+            role=TaskRole.CONSUMER,
+            default_tier=PriorityTier.P1,
+            default_order=10,
+            demand_source="trade",
+        ),
+        log,
+        on_execute=on_execute,
+    )
+    floater = _StubTaskUnit(
+        _StubTaskSpec(
+            task_id="island.floater:scan",
+            role=TaskRole.GATHERER,
+            default_tier=PriorityTier.P2,
+            default_order=50,
+            supplies_categories=("gatherable",),
+        ),
+        log,
+        on_execute=on_execute,
+    )
+    collector = _StubTaskUnit(
+        _StubTaskSpec(
+            task_id="island.building:collector",
+            role=TaskRole.GATHERER,
+            default_tier=PriorityTier.P2,
+            default_order=40,
+            supplies_categories=("gatherable",),
+        ),
+        log,
+        on_execute=on_execute,
+    )
+
+    reg = ModuleRegistry(
+        (
+            _StubModule("world.radar", (world_radar,)),
+            _StubModule("island.cargo", (cargo,)),
+            _StubModule("island.floater", (floater,)),
+            _StubModule("island.building", (collector,)),
+            _StubModule("island.farm", (farm_harvest, farm_replant)),
+            _StubModule("island.factory", (factory_collect, factory_produce)),
+            _StubModule("island.gather.salvage", (salvage,)),
+            _StubModule("island.gather.fishing", (fishing,)),
+            _StubModule("island.gather.diving", (diving,)),
+        )
+    )
+    return reg, [salvage, fishing, diving]
+
+
+@pytest.mark.asyncio
+async def test_three_module_policy_runs_only_three_modules_in_strict_stage_order() -> None:
+    """三模块策略下仅运行农作物、工厂、主动补采三件套，且严格按 农作物 -> 工厂 -> 采补 顺序执行。"""
+    log: list[str] = []
+    reg, gather_units = _build_stub_registry(log)
+    policy = build_three_module_loop_policy()
+
+    now_ms = 1_766_000_000_000
+    scheduler = TaskScheduler(
+        registry=reg,
+        clock_fn=lambda: now_ms,
+        cycle_loop_policy=policy,
+    )
+    ctx = CycleContext.for_snapshot(
+        account_id=1,
+        epoch="test-three-loop",
+        desired_config={},
+        projection=project_scheduling_config({}),
+        sink=None,  # type: ignore[arg-type]
+        now_ms=now_ms,
+        daily_ledger={},
+        runtime_state={},
+        clock_fn=lambda: now_ms,
+    )
+    await scheduler.hydrate(ctx)
+    await scheduler.drain_until_quiescent(ctx)
+
+    expected_order = [
+        "island.farm:harvest",
+        "island.farm:replant",
+        "island.factory:collect",
+        "island.factory:produce",
+        "island.gather.salvage:collect",
+        "island.gather.fishing:collect",
+        "island.gather.diving:collect",
+    ]
+    assert log == expected_order
+
+    # 静止前不再触发额外 idle_fill_before_quiescence 重扫
+    rechecked = await scheduler.recheck_idle_fill_before_quiescence(
+        ctx, rechecked_task_ids=set(), now_ms=now_ms
+    )
+    assert rechecked == []
+    assert all(u.idle_check_calls == 0 for u in gather_units)
+
+    # 模拟阶段 0 农作物运行期间，阶段 1 工厂（默认 P2）不得抢占阶段 0（默认 P3）
+    scheduler.on_wake_tick(now_ms=now_ms + 60_000, is_regular_wake=True, ctx=ctx)
+    farm_slot = scheduler._slots["island.farm:replant"]
+    farm_slot.is_running = True
+    assert scheduler.should_preempt_running(now_ms=now_ms + 60_000) is False
+    farm_slot.is_running = False
+
+
+def test_compute_shortest_production_wake_at_ms_covers_all_boundaries() -> None:
+    """工厂最短生成时间唤醒计算覆盖短于5分钟、长于5分钟、采补期间刚到期、无在产兜底与过期防死循环。"""
+    base = 1_766_000_000_000
+
+    # 1. 短于 5 分钟（90 秒）：严格按 90 秒唤醒，不被 5 分钟拉长
+    wake_short, src_short = compute_shortest_production_wake_at_ms(
+        now_ms=base,
+        earliest_production_ms=base + 90_000,
+    )
+    assert wake_short == base + 90_000
+    assert src_short == "factory_shortest"
+
+    # 2. 长于 5 分钟（18 分钟）：严格按 18 分钟唤醒
+    wake_long, src_long = compute_shortest_production_wake_at_ms(
+        now_ms=base,
+        earliest_production_ms=base + 18 * 60_000,
+    )
+    assert wake_long == base + 18 * 60_000
+    assert src_long == "factory_shortest"
+
+    # 3. 无在产 / 拿不到最短时间：严格保底 5 分钟（300 秒）
+    wake_fallback, src_fallback = compute_shortest_production_wake_at_ms(
+        now_ms=base,
+        earliest_production_ms=None,
+    )
+    assert wake_fallback == base + int(DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S * 1000)
+    assert src_fallback == "fallback_5m"
+
+    # 4. 工厂在 t=base-60s 结束时排了个 30s 后完工的制品，采补耗了 60s 到 t=base 时刚到期 -> 立刻唤醒
+    wake_due, src_due = compute_shortest_production_wake_at_ms(
+        now_ms=base,
+        earliest_production_ms=base - 30_000,
+        anchor_stage_completed_at_ms=base - 60_000,
+    )
+    assert wake_due == base
+    assert src_due == "factory_due_now"
+
+    # 5. 工厂在 t=base-60s 结束时该时间戳就已经过期（t=base-90s 未消化，如满仓卡住）-> 保底 5 分钟防 0ms 空转
+    wake_stale, src_stale = compute_shortest_production_wake_at_ms(
+        now_ms=base,
+        earliest_production_ms=base - 90_000,
+        anchor_stage_completed_at_ms=base - 60_000,
+    )
+    assert wake_stale == base + 300_000
+    assert src_stale == "fallback_5m"
+
+
+def _make_clean_hud_frame(tpl_store: VisionTemplateStore) -> Any:
+    import numpy as np
+
+    frame = np.full((REF_WIN_H, REF_WIN_W, 3), (120, 145, 165), dtype=np.uint8)
+    for name in tpl_store.clean_hud_anchor_names:
+        anchor = tpl_store.get_ui_anchor(name)
+        th, tw = anchor.image_bgr.shape[:2]
+        cx, cy = anchor.roi.center
+        x0 = max(0, min(REF_WIN_W - tw, cx - tw // 2))
+        y0 = max(0, min(REF_WIN_H - th, cy - th // 2))
+        frame[y0 : y0 + th, x0 : x0 + tw] = anchor.image_bgr
+    return frame
+
+
+@pytest.mark.asyncio
+async def test_real_engine_three_module_loop_tracks_factory_shortest_and_fallback_and_sleep_guard(
+    tmp_path: Path,
+) -> None:
+    """端到端验收：RealExecutionEngine 按 农作物->工厂->采补 循环，间隔取工厂最短生成时间（无在产保底5分钟）并全程持有防熄屏。"""
+    assets = load_static_asset_bundle()
+    desired = assets.clone_default_desired_config()
+    desired["basic"]["hostingTime"] = "00:00-23:59"
+
+    tpl_store = VisionTemplateStore()
+    hud_frame = _make_clean_hud_frame(tpl_store)
+    bundle = build_offline_platform_ports(
+        frames=[("hud", hud_frame)],
+        template_store=tpl_store,
+        start_wall_ms=1_766_000_000_000,
+        repeat_last=True,
+    )
+    store = StateStore(tmp_path / "loop.db", clock=bundle.clock.now_ms)
+    sink = EngineSink(store)
+    acc = store.create_account(
+        nickname="三模块循环测试号",
+        channel="微信小游戏",
+        server_name="1服",
+        server_no=1,
+        account_code="three_loop_1",
+        sort_order=1,
+        default_desired_config=desired,
+        default_card_prefs={},
+        engine_binding={"engineType": "wechat_vision"},
+    )
+    aid = int(acc["id"])
+
+    log: list[str] = []
+    round_state: dict[str, Any] = {"round": 0}
+
+    def _on_execute(ctx: TaskExecutionContext, task_id: str) -> None:
+        if task_id != "island.factory:produce":
+            return
+        round_state["round"] += 1
+        r = round_state["round"]
+        state = resolve_factory_progress_state(ctx)
+        state.dynamic.buildings.clear()
+        now = ctx.now_ms()
+        if r == 1:
+            # 第 1 轮：两个工厂在产，最短 90 秒（短于 5 分钟）
+            state.dynamic.buildings["建材厂"] = BuildingQueueState(
+                official_name="建材厂",
+                queue_slots=("木板",),
+                next_claim_at_ms=now + 90_000,
+            )
+            state.dynamic.buildings["食品厂"] = BuildingQueueState(
+                official_name="食品厂",
+                queue_slots=("面包",),
+                next_claim_at_ms=now + 420_000,
+            )
+        elif r == 2:
+            # 第 2 轮：无任何在产队列 -> 应触发保底 5 分钟（300 秒）
+            pass
+        else:
+            # 第 3 轮：工厂最短 12 分钟（720 秒，长于 5 分钟）
+            state.dynamic.buildings["纺织厂"] = BuildingQueueState(
+                official_name="纺织厂",
+                queue_slots=("棉布",),
+                next_claim_at_ms=now + 720_000,
+            )
+
+    reg, _ = _build_stub_registry(log, on_execute=_on_execute)
+    sleep_guard = _SpyDisplaySleepGuard()
+    engine = RealExecutionEngine(
+        sink,
+        module_registry=reg,
+        platform_ports=bundle.ports,
+        clock=bundle.clock.now_ms,
+        enable_background_loop=False,
+        scheduler_config=RealSchedulerConfig.for_three_module_loop(
+            startup_delay_s=0.0,
+            resume_delay_s=0.0,
+        ),
+        display_sleep_guard=sleep_guard,
+    )
+
+    assert sleep_guard.is_active is False
+    await engine.start(aid, desired, config_revision=1)
+    assert sleep_guard.is_active is True
+    assert sleep_guard.acquire_count == 1
+
+    # 第 1 轮：严格顺序执行 3 模块，进入 90 秒工厂最短时间等待
+    assert await engine.step_duty_cycle(aid) == "cycled"
+    expected_single_round = [
+        "island.farm:harvest",
+        "island.farm:replant",
+        "island.factory:collect",
+        "island.factory:produce",
+        "island.gather.salvage:collect",
+        "island.gather.fishing:collect",
+        "island.gather.diving:collect",
+    ]
+    assert log == expected_single_round
+    rt1 = store.get_real_engine_runtime_state(aid)
+    assert rt1["nextWakeAt"] - rt1["updatedAt"] == 90_000
+    assert sleep_guard.is_active is True
+
+    # 等待 60 秒（未到 90 秒）仍处于 cooling_wait 且不熄屏
+    bundle.clock.advance(60.0)
+    assert await engine.step_duty_cycle(aid) == "cooling_wait"
+    assert sleep_guard.is_active is True
+
+    # 再推进 30 秒达到 90 秒 -> 第 2 轮启动，跑完后工厂无在产 -> 保底 5 分钟（300 秒）
+    bundle.clock.advance(30.0)
+    assert await engine.step_duty_cycle(aid) == "cycled"
+    assert log == expected_single_round * 2
+    rt2 = store.get_real_engine_runtime_state(aid)
+    assert rt2["nextWakeAt"] - rt2["updatedAt"] == 300_000
+
+    # 推进 5 分钟 -> 第 3 轮启动，工厂最短 12 分钟（720 秒） -> 精准等待 12 分钟
+    bundle.clock.advance(300.0)
+    assert await engine.step_duty_cycle(aid) == "cycled"
+    assert log == expected_single_round * 3
+    rt3 = store.get_real_engine_runtime_state(aid)
+    assert rt3["nextWakeAt"] - rt3["updatedAt"] == 720_000
+
+    # 停止托管后立刻释放防熄屏守护
+    await engine.stop(aid)
+    assert sleep_guard.is_active is False
+    assert sleep_guard.release_count >= 1
+
+
+@pytest.mark.asyncio
+async def test_real_engine_three_module_loop_wakes_immediately_when_factory_matures_during_gather(
+    tmp_path: Path,
+) -> None:
+    """工厂排完短耗时制品后在采补阶段恰好到期时，应立即唤醒开下一轮而非倒退保底 5 分钟。"""
+    assets = load_static_asset_bundle()
+    desired = assets.clone_default_desired_config()
+    desired["basic"]["hostingTime"] = "00:00-23:59"
+
+    tpl_store = VisionTemplateStore()
+    hud_frame = _make_clean_hud_frame(tpl_store)
+    bundle = build_offline_platform_ports(
+        frames=[("hud", hud_frame)],
+        template_store=tpl_store,
+        start_wall_ms=1_766_000_000_000,
+        repeat_last=True,
+    )
+    store = StateStore(tmp_path / "due_during_gather.db", clock=bundle.clock.now_ms)
+    sink = EngineSink(store)
+    acc = store.create_account(
+        nickname="采补期间到期号",
+        channel="微信小游戏",
+        server_name="1服",
+        server_no=1,
+        account_code="due_during_gather_1",
+        sort_order=1,
+        default_desired_config=desired,
+        default_card_prefs={},
+        engine_binding={"engineType": "wechat_vision"},
+    )
+    aid = int(acc["id"])
+
+    log: list[str] = []
+
+    def _on_execute(ctx: TaskExecutionContext, task_id: str) -> None:
+        if task_id == "island.factory:produce":
+            state = resolve_factory_progress_state(ctx)
+            state.dynamic.buildings["材料厂"] = BuildingQueueState(
+                official_name="材料厂",
+                queue_slots=("绳子",),
+                next_claim_at_ms=ctx.now_ms() + 30_000,
+            )
+        elif task_id == "island.gather.salvage:collect":
+            # 拾荒耗时 60 秒 -> 采补结束后材料厂 30 秒制品已到期
+            bundle.clock.advance(60.0)
+
+    reg, _ = _build_stub_registry(log, on_execute=_on_execute)
+    engine = RealExecutionEngine(
+        sink,
+        module_registry=reg,
+        platform_ports=bundle.ports,
+        clock=bundle.clock.now_ms,
+        enable_background_loop=False,
+        scheduler_config=RealSchedulerConfig.for_three_module_loop(
+            startup_delay_s=0.0,
+            resume_delay_s=0.0,
+        ),
+        display_sleep_guard=_SpyDisplaySleepGuard(),
+    )
+    await engine.start(aid, desired, config_revision=1)
+    assert await engine.step_duty_cycle(aid) == "cycled"
+    rt = store.get_real_engine_runtime_state(aid)
+    assert rt["nextWakeAt"] == rt["updatedAt"]
+    await engine.stop(aid)
+
+
+def test_resolve_earliest_factory_claim_ms_reads_fallback_outputs_and_cooldowns() -> None:
+    """无工厂动态账本状态时可兜底读取排产输出或模块冷却中的 nextClaimAt。"""
+    proj = project_scheduling_config({})
+    ctx = CycleContext.for_snapshot(
+        account_id=1,
+        epoch="ep",
+        desired_config={},
+        projection=proj,
+        sink=None,  # type: ignore[arg-type]
+        now_ms=1_766_000_000_000,
+        daily_ledger={},
+        runtime_state={},
+    )
+    assert resolve_earliest_factory_claim_ms(ctx) is None
+
+    ctx.set_output("island.factory:produce", {"nextWakeupMs": 1_766_000_120_000})
+    assert resolve_earliest_factory_claim_ms(ctx) == 1_766_000_120_000
+
+    ctx2 = CycleContext.for_snapshot(
+        account_id=1,
+        epoch="ep2",
+        desired_config={},
+        projection=proj,
+        sink=None,  # type: ignore[arg-type]
+        now_ms=1_766_000_000_000,
+        daily_ledger={},
+        runtime_state={"moduleCooldowns": {"island.factory": {"nextClaimAt": 1_766_000_240_000}}},
+    )
+    assert resolve_earliest_factory_claim_ms(ctx2) == 1_766_000_240_000
+
+
+def test_macos_display_sleep_guard_uses_caffeinate_bound_to_owner_pid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MacOSDisplaySleepGuard 使用 `caffeinate -d -i -w <pid>` 且 acquire/release 幂等安全。"""
+    spawned: list[list[str]] = []
+
+    class _FakeProc:
+        def __init__(self, cmd: list[str]) -> None:
+            self.cmd = cmd
+            self.terminated = False
+            self.waited = False
+
+        def poll(self) -> int | None:
+            return 0 if self.terminated else None
+
+        def terminate(self) -> None:
+            self.terminated = True
+
+        def wait(self, timeout: float | None = None) -> int:
+            _ = timeout
+            self.waited = True
+            return 0
+
+    procs: list[_FakeProc] = []
+
+    def _fake_popen(cmd: list[str], **_kwargs: Any) -> _FakeProc:
+        spawned.append(list(cmd))
+        p = _FakeProc(cmd)
+        procs.append(p)
+        return p
+
+    monkeypatch.setattr("platform.system", lambda: "Darwin")
+    monkeypatch.setattr("subprocess.Popen", _fake_popen)
+
+    guard = MacOSDisplaySleepGuard(caffeinate_bin="/usr/bin/caffeinate", owner_pid=42424)
+    assert guard.is_active is False
+    assert guard.acquire() is True
+    assert guard.acquire() is True  # 幂等不重复拉起
+    assert guard.is_active is True
+    assert spawned == [["/usr/bin/caffeinate", "-d", "-i", "-w", "42424"]]
+
+    guard.release()
+    assert guard.is_active is False
+    assert procs[0].terminated is True
+    assert procs[0].waited is True
+    guard.release()  # 二次释放幂等无异常
+
+
+def test_create_app_defaults_to_three_module_loop_while_preserving_full_capabilities(
+    tmp_path: Path,
+) -> None:
+    """create_app() 默认真实主引擎装配三模块循环 + 防熄屏，同时完整保留全 14 模块能力声明。"""
+    app = create_app(db_path=tmp_path / "app.db", enable_mock_background_loop=False)
+    real_eng = app.state.engines["wechat_vision"]
+    assert isinstance(real_eng, RealExecutionEngine)
+    policy = real_eng._scheduler_config.cycle_loop_policy
+    assert policy is not None
+    assert policy.allowed_module_ids == THREE_MODULE_ALLOWED_MODULE_IDS
+    assert policy.ordered_task_stages == THREE_MODULE_ORDERED_STAGES
+    assert policy.fallback_cooldown_s == DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S
+    assert policy.use_shortest_production_wakeup is True
+    assert real_eng._scheduler_config.prevent_display_sleep is True
+
+    # 模块注册表仍包含全部 14 模块，不破坏能力声明与卡片契约
+    assert set(real_eng.module_registry.module_ids) == set(
+        build_default_module_registry().module_ids
+    )

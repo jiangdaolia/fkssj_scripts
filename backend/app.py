@@ -14,7 +14,7 @@ from backend.catalog.provider import CatalogProvider
 from backend.engine.lifecycle import AccountLifecycleScheduler, recover_accounts_on_startup
 from backend.engine.mock_engine import MockEngine
 from backend.engine.protocol import EngineSink, ExecutionEngine
-from backend.engine.real_engine import RealExecutionEngine
+from backend.engine.real_engine import RealExecutionEngine, RealSchedulerConfig
 from backend.routes.catalog_overrides import router as catalog_overrides_router
 from backend.routes.config_share import router as config_share_router
 from backend.routes.desired_config import router as desired_config_router
@@ -45,6 +45,7 @@ def create_app(
     mock_seed: int = 20260420,
     enable_mock_background_loop: bool | None = None,
     mock_tick_interval_seconds: float = 5.0,
+    real_scheduler_config: RealSchedulerConfig | None = None,
 ) -> FastAPI:
     resolved_db_path = (
         Path(db_path)
@@ -87,9 +88,15 @@ def create_app(
         if runtime_artifacts_dir is not None
         else resolved_db_path.parent / "runtime-artifacts"
     )
+    resolved_real_scheduler_config = (
+        real_scheduler_config
+        if real_scheduler_config is not None
+        else RealSchedulerConfig.for_three_module_loop()
+    )
     default_real_engine = RealExecutionEngine(
         sink,
         clock=clock,
+        scheduler_config=resolved_real_scheduler_config,
         runtime_artifacts_dir=resolved_artifacts_dir,
         auto_bind_platform_ports=True,
         enable_background_loop=True,

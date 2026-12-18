@@ -1536,12 +1536,49 @@ class BaseGameplayModule:
         return None
 
 
+@dataclass(frozen=True)
+class CycleLoopPolicy:
+    """通用受控循环调度策略：声明允许运行的模块白名单、严格阶段顺序及轮间唤醒策略。"""
+
+    allowed_module_ids: tuple[str, ...] = ()
+    ordered_task_stages: tuple[tuple[str, ...], ...] = ()
+    fallback_cooldown_s: float = 300.0
+    use_shortest_production_wakeup: bool = False
+    wakeup_anchor_stage_index: int | None = None
+    strict_stage_soft_facts: bool = True
+    allow_idle_fill_recheck: bool = False
+
+    def is_module_allowed(self, module_id: str) -> bool:
+        if not self.allowed_module_ids:
+            return True
+        return str(module_id or "").strip() in self.allowed_module_ids
+
+    def has_stage_order(self) -> bool:
+        return bool(self.ordered_task_stages)
+
+    def task_stage_position(self, task_id: str) -> tuple[int, int] | None:
+        clean_id = str(task_id or "").strip()
+        if not clean_id or not self.ordered_task_stages:
+            return None
+        for stage_idx, stage_tasks in enumerate(self.ordered_task_stages):
+            for intra_idx, tid in enumerate(stage_tasks):
+                if tid == clean_id:
+                    return (stage_idx, intra_idx)
+        return None
+
+    def stage_task_ids(self, stage_index: int) -> tuple[str, ...]:
+        if stage_index < 0 or stage_index >= len(self.ordered_task_stages):
+            return ()
+        return self.ordered_task_stages[stage_index]
+
+
 __all__ = [
     "ActionEvidence",
     "AutonomousTaskUnit",
     "BaseAutonomousTask",
     "BaseGameplayModule",
     "CardContribution",
+    "CycleLoopPolicy",
     "DailyCommitCallback",
     "DailyExhaustionEvidence",
     "DemandSwitchResolver",
