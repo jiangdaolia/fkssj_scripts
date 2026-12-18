@@ -14,6 +14,7 @@ from dataclasses import replace
 from typing import Any
 
 
+from backend.engine.core.contracts import FactScope
 from backend.engine.core.registry import ModuleRegistry
 from backend.engine.core.runner import StandaloneTaskRunner
 from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS
@@ -41,6 +42,22 @@ from tests.helpers.task_contract_matrix import (
     synthesize_clean_hud_frame,
     synthesize_non_hud_frame,
 )
+
+
+
+def _ensure_produce_snapshot(ctx: Any) -> None:
+    if ctx.fact_store is not None and not ctx.fact_store.is_fresh(
+        FACT_FACTORY_SNAPSHOT, now_ms=ctx.now_ms(), day_key=ctx.day_key
+    ):
+        ctx.fact_store.set_fact(
+            FACT_FACTORY_SNAPSHOT,
+            {"factories": {}, "visited_buildings": (), "free_slots_by_building": {}},
+            scope=FactScope.WAVE,
+            producer_task_id="island.factory:collect",
+            observed_at_ms=ctx.now_ms(),
+            day_key=ctx.day_key,
+            epoch=ctx.epoch,
+        )
 
 
 def _default_cfg() -> dict[str, Any]:
@@ -362,13 +379,13 @@ def _build_idle_restock_instant_harness(
     preempt_after_crafts: int | None = None,
     batch_enabled: bool = False,
 ) -> tuple[Any, ModuleRegistry, dict[str, Any]]:
-    """构造可模拟「规划器按长耗时排 6 槽、实机却秒产」的 idle_restock 离线夹具。"""
+    """构造可模拟「秒产批量连点与动态转秒产」的统一 produce 离线夹具。"""
     tpl_store = VisionTemplateStore()
     hud_frame = synthesize_clean_hud_frame(tpl_store)
     fac_frame = _make_factory_panel_frame(tpl_store)
     mod = IslandFactoryModule()
     reg = ModuleRegistry([mod])
-    unit = reg.get_task_unit("island.factory:idle_restock")
+    unit = reg.get_task_unit("island.factory:produce")
     assert unit is not None
 
     cfg = _default_cfg()
@@ -394,6 +411,19 @@ def _build_idle_restock_instant_harness(
         template_store=tpl_store,
         desired_config=cfg,
         preempt_check_fn=lambda: bool(state["preempt"]),
+    )
+    harness.ctx.fact_store.set_fact(
+        FACT_FACTORY_SNAPSHOT,
+        {
+            "factories": {},
+            "visited_buildings": tuple(b for b, _ in ring),
+            "free_slots_by_building": {b: 6 for b, _ in ring},
+        },
+        scope=FactScope.WAVE,
+        producer_task_id="island.factory:collect",
+        observed_at_ms=harness.ctx.now_ms(),
+        day_key=harness.ctx.day_key,
+        epoch=harness.ctx.epoch,
     )
     if batch_enabled:
         harness.ctx.instant_batch_craft_enabled = True
@@ -508,8 +538,9 @@ def test_idle_restock_dynamic_instant_breaks_six_slot_limit_and_fills_to_cap() -
         "observed_instant_items": frozenset(),
         "free_slots_by_building": {"材料厂": 6},
     }
-    unit = reg.get_task_unit("island.factory:idle_restock")
+    unit = reg.get_task_unit("island.factory:produce")
     runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    _ensure_produce_snapshot(harness.ctx)
     rep = asyncio.run(
         runner.run_task_unit(
             unit,
@@ -520,7 +551,7 @@ def test_idle_restock_dynamic_instant_breaks_six_slot_limit_and_fills_to_cap() -
         )
     )
     assert rep.ok is True
-    out = harness.ctx.get_module_output("island.factory:idle_restock")
+    out = harness.ctx.get_module_output("island.factory:produce")
     assert out["instant_restocked"]["布匹"] == 50
     assert harness.ctx.factory_progress_state.daily.observed_effective_durations_s["布匹"] == 0.0
 
@@ -561,8 +592,9 @@ def test_idle_restock_batch_six_clicks_single_claim_respects_affordable() -> Non
         "observed_instant_items": frozenset({"布匹"}),
         "free_slots_by_building": {"材料厂": 6},
     }
-    unit = reg.get_task_unit("island.factory:idle_restock")
+    unit = reg.get_task_unit("island.factory:produce")
     runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    _ensure_produce_snapshot(harness.ctx)
     rep = asyncio.run(
         runner.run_task_unit(
             unit,
@@ -582,7 +614,7 @@ def test_idle_restock_batch_six_clicks_single_claim_respects_affordable() -> Non
         )
     )
     assert rep.ok is True
-    out = harness.ctx.get_module_output("island.factory:idle_restock")
+    out = harness.ctx.get_module_output("island.factory:produce")
     assert out["instant_restocked"]["布匹"] == 6
     assert harness.ledger.stock["碎布"] == 0
     assert harness.ledger.stock["布匹"] == 6
@@ -626,8 +658,9 @@ def test_idle_restock_batch_soft_preempt_stops_within_click_window() -> None:
         "observed_instant_items": frozenset({"布匹"}),
         "free_slots_by_building": {"材料厂": 6},
     }
-    unit = reg.get_task_unit("island.factory:idle_restock")
+    unit = reg.get_task_unit("island.factory:produce")
     runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    _ensure_produce_snapshot(harness.ctx)
     rep = asyncio.run(
         runner.run_task_unit(
             unit,
@@ -848,8 +881,9 @@ def test_paced_instant_craft_fourteen_items_single_claim_no_double_deduction_and
         "observed_instant_items": frozenset({"粗铁"}),
         "free_slots_by_building": {"金属厂": 6},
     }
-    unit = reg.get_task_unit("island.factory:idle_restock")
+    unit = reg.get_task_unit("island.factory:produce")
     runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    _ensure_produce_snapshot(harness.ctx)
     rep = asyncio.run(
         runner.run_task_unit(
             unit,
@@ -944,8 +978,9 @@ def test_paced_instant_craft_midcheck_stops_on_shortage_modal_after_six_clicks()
         "observed_instant_items": frozenset({"布匹"}),
         "free_slots_by_building": {"材料厂": 6},
     }
-    unit = reg.get_task_unit("island.factory:idle_restock")
+    unit = reg.get_task_unit("island.factory:produce")
     runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    _ensure_produce_snapshot(harness.ctx)
     rep = asyncio.run(
         runner.run_task_unit(
             unit,
@@ -1007,9 +1042,10 @@ def test_paced_instant_craft_soft_preempt_claims_bubble_while_human_yield_zero_c
         "free_slots_by_building": {"材料厂": 6},
     }
     runner_soft = StandaloneTaskRunner(registry=reg_soft, executor=harness_soft.executor)
+    _ensure_produce_snapshot(harness_soft.ctx)
     rep_soft = asyncio.run(
         runner_soft.run_task_unit(
-            reg_soft.get_task_unit("island.factory:idle_restock"),
+            reg_soft.get_task_unit("island.factory:produce"),
             harness_soft.ctx,
             no_deps=True,
             inject_stock=init_stock,
@@ -1052,9 +1088,10 @@ def test_paced_instant_craft_soft_preempt_claims_bubble_while_human_yield_zero_c
     )
     runner_hard = StandaloneTaskRunner(registry=reg_hard, executor=harness_hard.executor)
     with pytest.raises(OperationInterruptedError):
+        _ensure_produce_snapshot(harness_hard.ctx)
         asyncio.run(
             runner_hard.run_task_unit(
-                reg_hard.get_task_unit("island.factory:idle_restock"),
+                reg_hard.get_task_unit("island.factory:produce"),
                 harness_hard.ctx,
                 no_deps=True,
                 inject_stock=init_stock,
@@ -1132,9 +1169,10 @@ def test_paced_instant_craft_midcheck_breathes_when_queue_near_full() -> None:
         "free_slots_by_building": {"材料厂": 6},
     }
     runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    _ensure_produce_snapshot(harness.ctx)
     rep = asyncio.run(
         runner.run_task_unit(
-            reg.get_task_unit("island.factory:idle_restock"),
+            reg.get_task_unit("island.factory:produce"),
             harness.ctx,
             no_deps=True,
             inject_stock=init_stock,
@@ -1382,9 +1420,10 @@ def test_non_empty_slot1_3s_probe_marks_non_instant_and_skips_when_queue_decreme
     harness_a.bundle.ocr._resolver = _ocr_a
 
     runner_a = StandaloneTaskRunner(registry=reg, executor=harness_a.executor)
+    _ensure_produce_snapshot(harness_a.ctx)
     rep_a = asyncio.run(
         runner_a.run_task_unit(
-            reg.get_task_unit("island.factory:idle_restock"),
+            reg.get_task_unit("island.factory:produce"),
             harness_a.ctx,
             no_deps=True,
             inject_stock={"木材": 0, "废金属": 0, "塑料": 0},
@@ -1462,9 +1501,10 @@ def test_non_empty_slot1_3s_probe_marks_non_instant_and_skips_when_queue_decreme
     harness_b.bundle.ocr._resolver = _ocr_b
 
     runner_b = StandaloneTaskRunner(registry=reg_b, executor=harness_b.executor)
+    _ensure_produce_snapshot(harness_b.ctx)
     rep_b = asyncio.run(
         runner_b.run_task_unit(
-            reg_b.get_task_unit("island.factory:idle_restock"),
+            reg_b.get_task_unit("island.factory:produce"),
             harness_b.ctx,
             no_deps=True,
             inject_stock={"木材": 0, "塑料": 0},
@@ -1504,8 +1544,8 @@ def test_empty_queue_boundary_probe_shortest_first_propagates_and_stops_on_first
         "木材": 500,
         "塑料": 500,
         "布匹": 46,  # 探测 1 件 + 立刻就地稳点补满 3 件 -> 50/50
-        "长绳": 40,
-        "粗纸": 30,
+        "长绳": 47,
+        "粗纸": 49,
     }
     harness = build_contract_offline_context(
         frames=[("hud", hud_frame)],
@@ -1625,9 +1665,10 @@ def test_empty_queue_boundary_probe_shortest_first_propagates_and_stops_on_first
     harness.bundle.ocr._resolver = _ocr
 
     runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    _ensure_produce_snapshot(harness.ctx)
     rep = asyncio.run(
         runner.run_task_unit(
-            reg.get_task_unit("island.factory:idle_restock"),
+            reg.get_task_unit("island.factory:produce"),
             harness.ctx,
             no_deps=True,
             inject_stock=init_stock,
@@ -1693,7 +1734,7 @@ def test_empty_queue_boundary_probe_fills_known_instant_before_probing_longer_un
         "塑料": 500,
         "布匹": 45,  # 已知永久秒产未满，应先补满 5 件 -> 50/50
         "长绳": 40,
-        "粗纸": 30,
+        "粗纸": 45,
     }
     harness = build_contract_offline_context(
         frames=[("hud", hud_frame)],
@@ -1810,9 +1851,10 @@ def test_empty_queue_boundary_probe_fills_known_instant_before_probing_longer_un
     harness.bundle.ocr._resolver = _ocr
 
     runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    _ensure_produce_snapshot(harness.ctx)
     rep = asyncio.run(
         runner.run_task_unit(
-            reg.get_task_unit("island.factory:idle_restock"),
+            reg.get_task_unit("island.factory:produce"),
             harness.ctx,
             no_deps=True,
             inject_stock=init_stock,
@@ -1844,71 +1886,35 @@ def test_empty_queue_boundary_probe_fills_known_instant_before_probing_longer_un
     assert fp.dynamic.stock["碎布"] == expected_rag
 
 
-def test_idle_restock_always_reserves_one_empty_slot_5_of_6_and_zero_click_skips() -> None:
-    """场景 6：全工厂长耗时常驻留 1 空槽（5/6 满槽）+ 5/6 时次轮 0 点击跳过，第 1 槽到期成 4/6 才进厂。"""
+def test_produce_uses_full_6_of_6_no_slot_reserve_and_zero_click_skips_until_next_claim() -> None:
+    """场景 6（Issue #156/#158）：全厂 6/6 无预留；非空厂未到 `next_claim_at_ms` 且无空位秒产缺口时 0 点击跳过，到期立即进厂。"""
+    from backend.engine.factory_production_planner import (
+        DEFAULT_QUEUE_CAPACITY,
+        plan_non_empty_building_instant_slot_fill,
+    )
     from backend.engine.factory_progress_ledger import (
         BuildingQueueState,
         should_skip_factory_visit,
     )
-    from backend.engine.idle_restock_planner import (
-        DEFAULT_IDLE_RESTOCK_RESERVE_SLOTS,
-        plan_idle_restock_round,
-    )
-    from backend.engine.scheduling_projector import project_scheduling_config
 
-    assert DEFAULT_IDLE_RESTOCK_RESERVE_SLOTS == 1
+    assert DEFAULT_QUEUE_CAPACITY == 6
 
-    cfg = _default_cfg()
-    cfg["island"]["factory"]["enabled"] = True
-    cfg["island"]["factory"]["produce"] = True
-    cfg["island"]["factory"]["keepStock"] = 50
-    cfg["island"]["factory"]["disabledFactories"] = ["种子厂", "军工厂"]
-    proj = project_scheduling_config(cfg)
-
-    # 1) 6 槽空厂、无任何 pending_gap_buildings -> 长耗时木板最多排 5 槽（留 1 空槽 5/6）
-    plan_6 = plan_idle_restock_round(
-        proj,
-        DEFAULT_RECIPE_CATALOG,
-        inventory={"木材": 500, "废金属": 500, "塑料": 500, "木板": 0},
-        in_progress={},
-        free_queue_slots_by_building={"建材厂": 6},
-        instant_items=set(),
-        building_levels={"建材厂": 1},
-        unlocked_items_by_building={"建材厂": ("木板",)},
-    )
-    board_acts = [a for a in plan_6.actions if a.item == "木板"]
-    assert len(board_acts) == 1
-    assert board_acts[0].quantity == 5
-    assert plan_6.projected_free_queue_slots["建材厂"] == 1
-
-    # 2) 仅剩 1 空槽（5/6）-> 长耗时不再排产；但同厂秒产缺口依然允许排产！
-    plan_1_long = plan_idle_restock_round(
-        proj,
-        DEFAULT_RECIPE_CATALOG,
-        inventory={"木材": 500, "废金属": 500, "塑料": 500, "木板": 0},
-        in_progress={"木板": 5},
-        free_queue_slots_by_building={"建材厂": 1},
-        instant_items=set(),
-        building_levels={"建材厂": 1},
-        unlocked_items_by_building={"建材厂": ("木板",)},
-    )
-    assert [a for a in plan_1_long.actions if a.item == "木板"] == []
-    assert plan_1_long.skipped_reasons.get("木板") == "reserved_empty_slot"
-
-    plan_1_inst = plan_idle_restock_round(
-        proj,
-        DEFAULT_RECIPE_CATALOG,
-        inventory={"碎布": 500, "布匹": 40},
-        in_progress={"长绳": 5},
-        free_queue_slots_by_building={"材料厂": 1},
-        instant_items={"布匹"},
-        building_levels={"材料厂": 2},
+    # 1) 非空厂占 4 槽（余 2 空位）→ 6/6 无预留，允许用满全部 2 个空位补排本厂已知秒产
+    fills = plan_non_empty_building_instant_slot_fill(
+        "材料厂",
+        occupied_slots=4,
+        recipes=DEFAULT_RECIPE_CATALOG,
+        targets={"布匹": 50, "长绳": 50},
+        raw_inventory={"碎布": 500, "布匹": 40, "长绳": 0},
+        in_progress_by_item={"长绳": 4},
+        permanent_instant_items={"布匹"},
         unlocked_items_by_building={"材料厂": ("布匹", "长绳")},
+        queue_capacity=6,
     )
-    assert any(a.item == "布匹" and a.is_instant and a.quantity == 10 for a in plan_1_inst.actions)
+    assert len(fills) == 1 and fills[0].item == "布匹" and fills[0].quantity == 2
 
-    # 3) should_skip_factory_visit：全厂 5/6（free_slots == 1）且无到期/无秒产缺口 -> 0 点击跳过！
-    #    待第 1 槽到期完工后 free_slots == 2 -> 立即返回 should_skip=False 进厂补第 5 槽。
+    # 2) should_skip_factory_visit(reserve_free_slots=0, respect_next_claim_at=True)：
+    #    未到 next_claim_at_ms 且无本厂秒产缺口 → 0 点击跳过；到期后立即返回 should_skip=False 进厂！
     now_ms = 1_000_000
     fp = AccountFactoryProgressState(
         account_id=1,
@@ -1923,36 +1929,42 @@ def test_idle_restock_always_reserves_one_empty_slot_5_of_6_and_zero_click_skips
             buildings={
                 "建材厂": BuildingQueueState(
                     official_name="建材厂",
-                    queue_slots=("木板", "木板", "木板", "木板", "木板"),
-                    slot1_remaining_s=300.0,
+                    queue_slots=("木板",),
+                    slot1_remaining_s=600.0,
                     recorded_at_ms=now_ms,
                     queue_capacity=6,
                     level=1,
+                    next_claim_at_ms=now_ms + 600_000,
                 )
             },
         ),
     )
-    dec_full_5_of_6 = should_skip_factory_visit(
+    dec_before = should_skip_factory_visit(
         fp,
-        now_ms=now_ms + 60_000,  # 仅过 60s，第 1 槽未到期，仍是 5/6（free_slots == 1）
+        now_ms=now_ms + 60_000,
         target_items_by_building={"建材厂": ("木板",)},
         stock_targets={"木板": 50},
         recipes=DEFAULT_RECIPE_CATALOG,
-        reserve_free_slots=1,
+        reserve_free_slots=0,
+        respect_next_claim_at=True,
+        fill_non_empty_instant_slots=True,
     )
-    assert dec_full_5_of_6.should_skip is True
-    assert dec_full_5_of_6.reason == "no_work_due"
+    assert dec_before.should_skip is True
+    assert dec_before.reason == "no_work_due"
+    assert dec_before.next_wakeup_ms == now_ms + 600_000
 
-    dec_after_complete = should_skip_factory_visit(
+    dec_due = should_skip_factory_visit(
         fp,
-        now_ms=now_ms + 305_000,  # 305s 后第 1 槽完工，变成 4/6（free_slots == 2）
+        now_ms=now_ms + 600_000,
         target_items_by_building={"建材厂": ("木板",)},
         stock_targets={"木板": 50},
         recipes=DEFAULT_RECIPE_CATALOG,
-        reserve_free_slots=1,
+        reserve_free_slots=0,
+        respect_next_claim_at=True,
+        fill_non_empty_instant_slots=True,
     )
-    assert dec_after_complete.should_skip is False
-    assert "建材厂" in dec_after_complete.buildings_needing_visit
+    assert dec_due.should_skip is False
+    assert "建材厂" in dec_due.buildings_needing_visit
 
 
 def test_claim_visible_bubble_before_leave_clicks_once_before_switch_and_close_without_promoting_instant() -> None:
@@ -2029,9 +2041,11 @@ def test_claim_visible_bubble_before_leave_clicks_once_before_switch_and_close_w
         if roi_name == "factory_recipe_detail":
             return [OcrLine("库存: 40/50", 0.99)]
         if roi_name == "factory_queue":
-            return [OcrLine("木板 x4", 0.99)] if bldg == "建材厂" else [OcrLine("长绳 x4", 0.99)]
+            return [OcrLine("木板 x1", 0.99)] if (bldg == "建材厂" and "建材厂" in st["produced_in_bldg"]) else (
+                [OcrLine("长绳 x1", 0.99)] if (bldg == "材料厂" and "材料厂" in st["produced_in_bldg"]) else []
+            )
         if roi_name == "factory_slot1_countdown":
-            return [OcrLine("00:10:00", 0.99)]
+            return [OcrLine("00:10:00", 0.99)] if bldg in st["produced_in_bldg"] else []
         if roi_name == "factory_claimable":
             return [OcrLine("可领取", 0.99)] if st["bubble_by_bldg"].get(bldg) else []
         return []
@@ -2047,30 +2061,31 @@ def test_claim_visible_bubble_before_leave_clicks_once_before_switch_and_close_w
                 short_name="建材厂",
                 level=1,
                 stock={"木板": 40},
-                in_progress={"木板": 4},
-                queue_occupied=4,
+                in_progress={},
+                queue_occupied=0,
                 queue_capacity=6,
-                free_slots=2,
+                free_slots=6,
             ),
             "材料厂": FactoryBuildingSnapshot(
                 official_name="材料厂",
                 short_name="材料厂",
                 level=2,
                 stock={"布匹": 50, "长绳": 40},
-                in_progress={"长绳": 4},
-                queue_occupied=4,
+                in_progress={},
+                queue_occupied=0,
                 queue_capacity=6,
-                free_slots=2,
+                free_slots=6,
             ),
         },
         "visited_buildings": ("建材厂", "材料厂"),
         "observed_instant_items": frozenset(),
-        "free_slots_by_building": {"建材厂": 2, "材料厂": 2},
+        "free_slots_by_building": {"建材厂": 6, "材料厂": 6},
     }
     runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    _ensure_produce_snapshot(harness.ctx)
     rep = asyncio.run(
         runner.run_task_unit(
-            reg.get_task_unit("island.factory:idle_restock"),
+            reg.get_task_unit("island.factory:produce"),
             harness.ctx,
             no_deps=True,
             inject_stock={"木材": 500, "废金属": 500, "塑料": 500, "海藻": 500, "碎布": 500, "木板": 40, "布匹": 50, "长绳": 40},
@@ -2080,11 +2095,14 @@ def test_claim_visible_bubble_before_leave_clicks_once_before_switch_and_close_w
     assert rep.ok is True
     labels = [c.label for c in harness.bundle.raw_input.clicks]
     idx_claim_b1 = next(i for i, lb in enumerate(labels) if "claim_before_leave:建材厂" in lb)
-    idx_switch = next(i for i, lb in enumerate(labels) if "factory_prev_arrow" in lb or "factory_next_arrow" in lb)
+    idx_switch_after_b1 = next(
+        i for i, lb in enumerate(labels)
+        if i > idx_claim_b1 and ("factory_prev_arrow" in lb or "factory_next_arrow" in lb)
+    )
     idx_claim_b2 = next(i for i, lb in enumerate(labels) if "claim_before_leave:材料厂" in lb)
     idx_close = next(i for i, lb in enumerate(labels) if "close_factory_panel" in lb)
     # 切厂前先收建材厂气泡，关面板前先收材料厂气泡
-    assert idx_claim_b1 < idx_switch
+    assert idx_claim_b1 < idx_switch_after_b1
     assert idx_claim_b2 < idx_close
     # 纯 UI 动作：绝不因看到/点击可领取气泡将木板或长绳误标入永久秒产表
     fp = resolve_factory_progress_state(harness.ctx)
@@ -2135,9 +2153,11 @@ def test_claim_visible_bubble_before_leave_clicks_once_before_switch_and_close_w
         if roi_name == "factory_recipe_detail":
             return [OcrLine("库存: 40/50", 0.99)]
         if roi_name == "factory_queue":
-            return [OcrLine("木板 x4", 0.99)] if bldg == "建材厂" else [OcrLine("长绳 x4", 0.99)]
+            return [OcrLine("木板 x1", 0.99)] if (bldg == "建材厂" and "建材厂" in st["produced_in_bldg"]) else (
+                [OcrLine("长绳 x1", 0.99)] if (bldg == "材料厂" and "材料厂" in st["produced_in_bldg"]) else []
+            )
         if roi_name == "factory_slot1_countdown":
-            return [OcrLine("00:10:00", 0.99)]
+            return [OcrLine("00:10:00", 0.99)] if bldg in st["produced_in_bldg"] else []
         return []
 
     harness_no.bundle.window.capture_frame = _cap_no  # type: ignore[method-assign]
@@ -2145,9 +2165,10 @@ def test_claim_visible_bubble_before_leave_clicks_once_before_switch_and_close_w
     harness_no.bundle.ocr._resolver = _ocr_no
 
     runner_no = StandaloneTaskRunner(registry=reg_no, executor=harness_no.executor)
+    _ensure_produce_snapshot(harness_no.ctx)
     rep_no = asyncio.run(
         runner_no.run_task_unit(
-            reg_no.get_task_unit("island.factory:idle_restock"),
+            reg_no.get_task_unit("island.factory:produce"),
             harness_no.ctx,
             no_deps=True,
             inject_stock={"木材": 500, "废金属": 500, "塑料": 500, "海藻": 500, "碎布": 500, "木板": 40, "布匹": 50, "长绳": 40},
@@ -2219,9 +2240,10 @@ def test_batch_instant_craft_self_healing_demotes_mislabeled_long_item_after_six
         "free_slots_by_building": {"材料厂": 6},
     }
     runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    _ensure_produce_snapshot(harness.ctx)
     rep = asyncio.run(
         runner.run_task_unit(
-            reg.get_task_unit("island.factory:idle_restock"),
+            reg.get_task_unit("island.factory:produce"),
             harness.ctx,
             no_deps=True,
             inject_stock={**init_stock, "布匹": 50},
@@ -2295,9 +2317,10 @@ def test_batch_instant_craft_stall_without_countdown_does_not_retry_three_batche
         "free_slots_by_building": {"材料厂": 6},
     }
     runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    _ensure_produce_snapshot(harness.ctx)
     rep = asyncio.run(
         runner.run_task_unit(
-            reg.get_task_unit("island.factory:idle_restock"),
+            reg.get_task_unit("island.factory:produce"),
             harness.ctx,
             no_deps=True,
             inject_stock=init_stock,
@@ -2411,9 +2434,10 @@ def test_non_empty_slot1_known_daily_non_instant_stops_with_zero_wait() -> None:
 
     t0 = harness.bundle.clock.monotonic()
     runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    _ensure_produce_snapshot(harness.ctx)
     rep = asyncio.run(
         runner.run_task_unit(
-            reg.get_task_unit("island.factory:idle_restock"),
+            reg.get_task_unit("island.factory:produce"),
             harness.ctx,
             no_deps=True,
             inject_stock={"木材": 0, "塑料": 0, "海藻": 0, "玻璃": 0},
@@ -2544,9 +2568,10 @@ def test_non_empty_slot1_recursive_5s_drain_classifies_promoted_slots_only_and_s
     harness.bundle.ocr._resolver = _ocr
 
     runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    _ensure_produce_snapshot(harness.ctx)
     rep = asyncio.run(
         runner.run_task_unit(
-            reg.get_task_unit("island.factory:idle_restock"),
+            reg.get_task_unit("island.factory:produce"),
             harness.ctx,
             no_deps=True,
             inject_stock={"木材": 0, "塑料": 0, "海藻": 0, "玻璃": 0, "碎布": 0},
@@ -2701,9 +2726,10 @@ def test_non_empty_slot1_recursive_drain_empties_queue_and_enters_empty_instant_
     harness.bundle.ocr._resolver = _ocr
 
     runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    _ensure_produce_snapshot(harness.ctx)
     rep = asyncio.run(
         runner.run_task_unit(
-            reg.get_task_unit("island.factory:idle_restock"),
+            reg.get_task_unit("island.factory:produce"),
             harness.ctx,
             no_deps=True,
             inject_stock=dict(ui["stock"]),
@@ -2843,9 +2869,10 @@ def test_slot1_blocked_building_never_enters_batch_instant_craft_caps_at_5_of_6_
 
     t0 = harness.bundle.clock.monotonic()
     runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    _ensure_produce_snapshot(harness.ctx)
     rep = asyncio.run(
         runner.run_task_unit(
-            reg.get_task_unit("island.factory:idle_restock"),
+            reg.get_task_unit("island.factory:produce"),
             harness.ctx,
             no_deps=True,
             inject_stock=dict(ui["stock"]),
@@ -2861,9 +2888,9 @@ def test_slot1_blocked_building_never_enters_batch_instant_craft_caps_at_5_of_6_
     # 1) 绝不进 _batch_instant_craft_in_place：0 次 batch_instant_claim，0 次 range(7) 14s 队尾等待
     assert len(batch_claims) == 0
     assert elapsed < 12.0
-    # 2) 同厂秒产淡水先入 2 槽，再排长耗时黏土 2 槽，严格停在 5/6（绝不占第 6 格）
-    assert ui["produced_order"] == ["淡水", "淡水", "黏土", "黏土"]
-    assert len(ui["queue"]) == 5
+    # 2) 非空队首阻塞厂（Issue #158 统一算法）：剩余空位仅顺手补排本厂低于水位的已知秒产（淡水×2），绝不续排长耗时黏土
+    assert ui["produced_order"] == ["淡水", "淡水"]
+    assert len(ui["queue"]) == 3
     # 3) already_selected=True 生效：淡水连点 2 下仅选格 1 次
     assert len(water_selects) == 1
     # 4) 永久秒产淡水绝不被误降级
@@ -2946,9 +2973,10 @@ def test_batch_instant_craft_never_demotes_permanent_instant_when_pre_queue_has_
         "free_slots_by_building": {"材料厂": 6},
     }
     runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    _ensure_produce_snapshot(harness.ctx)
     rep = asyncio.run(
         runner.run_task_unit(
-            reg.get_task_unit("island.factory:idle_restock"),
+            reg.get_task_unit("island.factory:produce"),
             harness.ctx,
             no_deps=True,
             inject_stock=init_stock,
@@ -3112,9 +3140,10 @@ def test_batch_instant_craft_cross_slot_midcheck_skips_drain_wait_and_claim() ->
     }
     t0 = harness.bundle.clock.monotonic()
     runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    _ensure_produce_snapshot(harness.ctx)
     rep = asyncio.run(
         runner.run_task_unit(
-            reg.get_task_unit("island.factory:idle_restock"),
+            reg.get_task_unit("island.factory:produce"),
             harness.ctx,
             no_deps=True,
             inject_stock=init_stock,
@@ -3209,9 +3238,10 @@ def test_non_empty_slot1_known_permanent_instant_stayed_5s_demotes_and_enables_5
     harness.bundle.ocr._resolver = _ocr
 
     runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    _ensure_produce_snapshot(harness.ctx)
     rep = asyncio.run(
         runner.run_task_unit(
-            reg.get_task_unit("island.factory:idle_restock"),
+            reg.get_task_unit("island.factory:produce"),
             harness.ctx,
             no_deps=True,
             inject_stock={"木材": 0, "塑料": 0, "淡水": 10},
@@ -3319,20 +3349,24 @@ def test_non_empty_slot1_drain_syncs_visual_occupancy_when_unchanged_and_credits
     harness_a.bundle.ocr._resolver = _ocr_a
 
     runner_a = StandaloneTaskRunner(registry=reg_a, executor=harness_a.executor)
+    _ensure_produce_snapshot(harness_a.ctx)
     rep_a = asyncio.run(
         runner_a.run_task_unit(
-            reg_a.get_task_unit("island.factory:idle_restock"),
+            reg_a.get_task_unit("island.factory:produce"),
             harness_a.ctx,
             no_deps=True,
             inject_stock={"木材": 0, "塑料": 0, "海藻": 2000, "玻璃": 2000, "淡水": 50, "海藻泥": 50, "黏土": 10},
         )
     )
     assert rep_a.ok is True
-    # 关键：视觉实占 3 槽且 queue_changed=False -> free_slots 必须同步为 3（最多再排 2 槽停在 5/6，而非按 OCR 1 槽高估 free_slots=5 去排 4 槽！）
+    # 关键：视觉实占 3 槽且为非空厂（无本厂已知秒产缺口）-> 绝不续排长耗时黏土，保留原队 3 槽与 next_claim_at_ms
     clay_produces = [
         c for c in harness_a.bundle.raw_input.clicks if ":produce:海水提取厂:黏土" in c.label
     ]
-    assert len(clay_produces) == 2
+    assert len(clay_produces) == 0
+    fp_a = resolve_factory_progress_state(harness_a.ctx)
+    assert len(fp_a.dynamic.buildings["海水提取厂"].queue_slots) == 3
+    assert fp_a.dynamic.buildings["海水提取厂"].next_claim_at_ms is not None
 
     # --- (B) 首遍放行期间 [食盐, 海藻泥] -> []：详情卡放行前读到 40，放行出队后库存必须 +1 变为 41 不被旧值覆盖！ ---
     cells = [(0, 0, pat_water), (0, 1, pat_kelp), (0, 2, pat_salt)]
@@ -3402,9 +3436,10 @@ def test_non_empty_slot1_drain_syncs_visual_occupancy_when_unchanged_and_credits
     harness_b.bundle.ocr._resolver = _ocr_b
 
     runner_b = StandaloneTaskRunner(registry=reg_b, executor=harness_b.executor)
+    _ensure_produce_snapshot(harness_b.ctx)
     rep_b = asyncio.run(
         runner_b.run_task_unit(
-            reg_b.get_task_unit("island.factory:idle_restock"),
+            reg_b.get_task_unit("island.factory:produce"),
             harness_b.ctx,
             no_deps=True,
             inject_stock={"木材": 0, "塑料": 0, "海藻": 0, "玻璃": 0},
@@ -3601,9 +3636,10 @@ def test_adr0019_protects_upstream_empty_factory_from_premature_probe_and_refill
     }
 
     runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    _ensure_produce_snapshot(harness.ctx)
     rep = asyncio.run(
         runner.run_task_unit(
-            reg.get_task_unit("island.factory:idle_restock"),
+            reg.get_task_unit("island.factory:produce"),
             harness.ctx,
             no_deps=True,
             inject_stock=init_stock,
@@ -3621,16 +3657,16 @@ def test_adr0019_protects_upstream_empty_factory_from_premature_probe_and_refill
     water_indices = [i for i, tag in enumerate(produce_order) if tag == "海水提取厂:淡水"]
     kelp_indices = [i for i, tag in enumerate(produce_order) if tag == "海水提取厂:海藻泥"]
 
-    # 1. 粗铁必须先于海藻泥探测并一次性填满 5/6；随后立刻回补淡水，最后才放行海水提取厂排海藻泥
-    assert len(iron_indices) == 5
+    # 1. 粗铁（单件 >5 分钟）必须先于海藻泥探测并排 1 件；随后立刻定向回补淡水至 50，最后才放行海水提取厂排海藻泥 1 件
+    assert len(iron_indices) == 1
     assert len(water_indices) >= 1
-    assert len(kelp_indices) == 5
+    assert len(kelp_indices) == 1
     assert max(iron_indices) < min(water_indices)
     assert max(water_indices) < min(kelp_indices)
-    # 2. 收工时淡水满 50（绝不会因海水厂提前被海藻泥探堵而掉成 30）
+    # 2. 收工时淡水满 50（绝不会因海水厂提前被海藻泥探堵而掉水位）
     assert state["stock"]["淡水"] == 50
-    assert state["queue_by_bldg"]["金属厂"].get("粗铁", 0) == 5
-    assert state["queue_by_bldg"]["海水提取厂"].get("海藻泥", 0) == 5
+    assert state["queue_by_bldg"]["金属厂"].get("粗铁", 0) == 1
+    assert state["queue_by_bldg"]["海水提取厂"].get("海藻泥", 0) == 1
 
 
 def test_adr0019_inline_probe_discovers_new_instant_crafts_full_and_immediately_refills_upstream_instant() -> None:
@@ -3687,9 +3723,10 @@ def test_adr0019_inline_probe_discovers_new_instant_crafts_full_and_immediately_
     }
 
     runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    _ensure_produce_snapshot(harness.ctx)
     rep = asyncio.run(
         runner.run_task_unit(
-            reg.get_task_unit("island.factory:idle_restock"),
+            reg.get_task_unit("island.factory:produce"),
             harness.ctx,
             no_deps=True,
             inject_stock=init_stock,
@@ -3791,9 +3828,10 @@ def test_adr0019_consumer_building_fill_immediately_refills_consumed_instant_bef
     }
 
     runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
+    _ensure_produce_snapshot(harness.ctx)
     rep = asyncio.run(
         runner.run_task_unit(
-            reg.get_task_unit("island.factory:idle_restock"),
+            reg.get_task_unit("island.factory:produce"),
             harness.ctx,
             no_deps=True,
             inject_stock=init_stock,
@@ -3812,11 +3850,11 @@ def test_adr0019_consumer_building_fill_immediately_refills_consumed_instant_bef
     clothes_indices = [i for i, tag in enumerate(produce_order) if tag == "服装作坊:衣服"]
     cloth_indices = [i for i, tag in enumerate(produce_order) if tag == "材料厂:布匹"]
 
-    assert len(iron_indices) == 5
-    assert len(clothes_indices) == 5
+    assert len(iron_indices) == 1
+    assert len(clothes_indices) == 1
     assert len(water_indices) >= 1
     assert len(cloth_indices) >= 1
-    # 哪家先填完，其消耗的秒产必须在另一家开工前立刻回补！
+    # 哪家先排完，其消耗的秒产必须在另一家开工前立刻定向回补！
     if min(iron_indices) < min(clothes_indices):
         assert max(iron_indices) < min(water_indices) < min(clothes_indices)
         assert max(clothes_indices) < min(cloth_indices)

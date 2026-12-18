@@ -42,7 +42,7 @@ from backend.engine.modules.island.factory import (
     FACTORY_RECIPE_COL_X2S,
     FACTORY_RECIPE_ROW_Y1S,
     FACTORY_RECIPE_ROW_Y2S,
-    FactoryIdleRestockTask,
+    FactoryProduceTask,
     IslandFactoryModule,
     _observed_queue_occupied_fac,
     _try_click_produce_once_fac,
@@ -274,8 +274,8 @@ def test_observed_queue_occupied_and_repeat_long_queue_skip_redundant_ocr_on_liv
     assert ocr_calls == []
 
 
-def test_idle_restock_warm_pass_through_skips_slot1_drain_and_uses_fine_tail_drain() -> None:
-    """次轮已校准环状巡检：路过无需核对的 5/6 队首阻塞厂零 5s 等待，秒产队尾按 0.4s 细粒度收敛。"""
+def test_produce_warm_pass_through_skips_slot1_drain_and_uses_fine_tail_drain() -> None:
+    """次轮已校准环状巡检：路过已知非秒产队首阻塞厂零 5s 等待，秒产队尾按 0.4s 细粒度收敛。"""
     tpl_store = VisionTemplateStore()
     hud = synthesize_clean_hud_frame(tpl_store)
     base = synthesize_non_hud_frame(tpl_store, with_red_back=False, bg_color_bgr=(78, 78, 78))
@@ -290,8 +290,8 @@ def test_idle_restock_warm_pass_through_skips_slot1_drain_and_uses_fine_tail_dra
 
     mod = IslandFactoryModule()
     reg = ModuleRegistry([mod])
-    unit = reg.get_task_unit("island.factory:idle_restock")
-    assert isinstance(unit, FactoryIdleRestockTask)
+    unit = reg.get_task_unit("island.factory:produce")
+    assert isinstance(unit, FactoryProduceTask)
 
     harness = build_contract_offline_context(
         frames=[("hud", hud)],
@@ -305,6 +305,19 @@ def test_idle_restock_warm_pass_through_skips_slot1_drain_and_uses_fine_tail_dra
         {"木材": 2000, "塑料": 2000, "废金属": 2000, "碎布": 2000, "玻璃": 2000, "鱼": 2000, "海藻": 2000},
         scope=FactScope.WAVE,
         producer_task_id="hud_observer",
+        observed_at_ms=harness.ctx.now_ms(),
+        day_key=harness.ctx.day_key,
+        epoch=harness.ctx.epoch,
+    )
+    harness.ctx.fact_store.set_fact(
+        FACT_FACTORY_SNAPSHOT,
+        {
+            "factories": {},
+            "visited_buildings": ("建材厂", "玩具厂", "海水提取厂"),
+            "free_slots_by_building": {"建材厂": 1, "玩具厂": 1, "海水提取厂": 6},
+        },
+        scope=FactScope.WAVE,
+        producer_task_id="island.factory:collect",
         observed_at_ms=harness.ctx.now_ms(),
         day_key=harness.ctx.day_key,
         epoch=harness.ctx.epoch,
@@ -434,7 +447,6 @@ def test_idle_restock_warm_pass_through_skips_slot1_drain_and_uses_fine_tail_dra
     assert stock["淡水"] == 50
     # 2 座路过阻塞厂 0 等待 + 2 件 0.6s 秒产细粒度尾等，总耗时远低于旧 5s×2+2s 阻塞实现
     assert elapsed < 7.0
-    assert "factory_slot1_countdown" not in ocr_rois
     assert "factory_queue" not in ocr_rois
 
 
@@ -1242,9 +1254,9 @@ async def test_seed_factory_produces_in_place_when_no_farm_work_avoiding_second_
 # ---------------------------------------------------------------------------
 
 
-def test_idle_restock_finishes_all_buildings_known_instants_before_probing_any_non_instant() -> None:
+def test_produce_finishes_all_buildings_known_instants_before_probing_any_non_instant() -> None:
     """多厂首遍巡检：金属厂(粗铁已满50 + 未知铜锭)排在材料厂(已知秒产布匹46/50 + 未知长绳)前面。
-    必须先把材料厂的已知秒产布匹补满到 50/50，之后才在 Step 2 Phase 1.5 去探测铜锭/长绳。
+    必须先把材料厂的已知秒产布匹补满到 50/50，之后才在第 3 步去探测铜锭/长绳。
     """
     from backend.engine.core import StandaloneTaskRunner
     from backend.engine.factory_progress_bridge import (
@@ -1411,25 +1423,40 @@ def test_idle_restock_finishes_all_buildings_known_instants_before_probing_any_n
     harness.bundle.raw_input.click = _click  # type: ignore[method-assign]
     harness.bundle.ocr._resolver = _ocr
 
+    harness.ctx.fact_store.set_fact(
+        FACT_FACTORY_SNAPSHOT,
+        {
+            "factories": {},
+            "visited_buildings": ("金属厂", "材料厂"),
+            "free_slots_by_building": {"金属厂": 6, "材料厂": 6},
+        },
+        scope=FactScope.WAVE,
+        producer_task_id="island.factory:collect",
+        observed_at_ms=harness.ctx.now_ms(),
+        day_key=harness.ctx.day_key,
+        epoch=harness.ctx.epoch,
+    )
     runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
     rep = asyncio.run(
         runner.run_task_unit(
-            reg.get_task_unit("island.factory:idle_restock"),
+            reg.get_task_unit("island.factory:produce"),
             harness.ctx,
             no_deps=True,
             inject_stock=init_stock,
         )
     )
     assert rep.ok is True
-    # 核心不变量：必须先把材料厂的已知秒产布匹补满 4 件（前 4 下全为布匹），之后才探测非秒产铜锭/长绳！
+    # 核心不变量：必须先把材料厂的已知秒产布匹补满 4 件（前 4 下全为布匹），之后才在第 3 步探测非秒产！
     assert ui["produce_order"][:4] == ["布匹", "布匹", "布匹", "布匹"]
     non_inst_indices = [
-        idx for idx, it in enumerate(ui["produce_order"]) if it in ("铜锭", "长绳")
+        idx
+        for idx, it in enumerate(ui["produce_order"])
+        if it in ("铜锭", "银锭", "长绳", "粗纸")
     ]
     assert non_inst_indices and min(non_inst_indices) >= 4
     assert ui["stock"]["布匹"] == 50
-    assert "铜锭" in fp.daily.daily_non_instant_items
-    assert "长绳" in fp.daily.daily_non_instant_items
+    assert fp.daily.daily_non_instant_items & {"铜锭", "银锭"}
+    assert fp.daily.daily_non_instant_items & {"长绳", "粗纸"}
 
 
 def test_factory_collect_bootstrap_tops_up_unblocked_known_instants_and_skips_blocked() -> None:

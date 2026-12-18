@@ -66,7 +66,7 @@ def test_default_instant_stay_interval_is_ten_seconds() -> None:
 
 def test_cli_run_task_exposes_progress_state_dir() -> None:
     parser = build_parser()
-    args = parser.parse_args(["run-task", "island.factory:idle_restock", "--progress-state-dir", "/tmp/fp"])
+    args = parser.parse_args(["run-task", "island.factory:produce", "--progress-state-dir", "/tmp/fp"])
     assert args.progress_state_dir == "/tmp/fp"
 
 
