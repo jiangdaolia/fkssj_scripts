@@ -1,8 +1,8 @@
-"""统一工厂排产第 0 步短路输出与第 4 步收工落盘/唤醒点同步。"""
+"""统一工厂排产第 0 步短路输出与第 4 步收工落盘、快照前置事实发布及唤醒点同步（ADR-0024）。"""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping, Sequence
 import math
 from typing import Any
 
@@ -13,6 +13,7 @@ from backend.engine.core.contracts import (
     TaskEventContribution,
     TaskExecutionDraft,
 )
+from backend.engine.factory_production_planner import DEFAULT_QUEUE_CAPACITY
 from backend.engine.factory_progress_bridge import persist_factory_progress_state
 from backend.engine.factory_progress_ledger import (
     AccountFactoryProgressState,
@@ -26,6 +27,10 @@ from backend.engine.modules.island.factory_unified.skip_gate import (
     extract_order_demands_and_priorities,
 )
 from backend.engine.pipeline_types import FactoryBuildingSnapshot
+from backend.engine.recipe_dag import (
+    normalize_factory_to_official,
+    normalize_factory_to_short,
+)
 
 
 def _fac_module() -> Any:
@@ -50,6 +55,115 @@ async def sync_factory_next_claim_cooldown(
     )
 
 
+def _collect_building_stock_for_snapshot(
+    ctx: TaskExecutionContext,
+    bldg: str,
+    *,
+    raw_inventory: Mapping[str, int],
+    explicit_stock: Mapping[str, int] | None = None,
+    fallback_snap: FactoryBuildingSnapshot | None = None,
+) -> dict[str, int]:
+    """为单座建筑汇总最新原始总库存字典（独立于旧 `stage1_factories` 亦可完整建账）。"""
+    out: dict[str, int] = {}
+    if fallback_snap is not None:
+        for k, v in fallback_snap.stock.items():
+            out[k] = max(0, int(raw_inventory.get(k, v)))
+    if explicit_stock:
+        for k, v in explicit_stock.items():
+            out[str(k)] = max(0, int(raw_inventory.get(k, v)))
+    for item_name, node in ctx.recipes.items():
+        if node.category != "crafted":
+            continue
+        if normalize_factory_to_official(node.building_official) == bldg:
+            if item_name in raw_inventory:
+                out[item_name] = max(0, int(raw_inventory[item_name]))
+    return out
+
+
+def _publish_factory_snapshot_fact(
+    ctx: TaskExecutionContext,
+    *,
+    task_id: str,
+    factories: Mapping[str, FactoryBuildingSnapshot],
+    visited_buildings: Sequence[str],
+    observed_instant_items: Collection[str],
+    free_slots_by_building: Mapping[str, int],
+    unlocked_by_building: Mapping[str, Collection[str]],
+    stock_cap_by_building: Mapping[str, int],
+    short_circuited: bool = False,
+    next_wakeup_ms: int | None = None,
+) -> None:
+    """共享单源：向 `ctx.fact_store` 稳定发布波次级 `FACT_FACTORY_SNAPSHOT` 前置事实。"""
+    if ctx.fact_store is None or not factories:
+        return
+    fac = _fac_module()
+    prev_snap_raw = ctx.fact_store.get_value(fac.FACT_FACTORY_SNAPSHOT)
+    prev_unlocked: dict[str, frozenset[str]] = (
+        {
+            str(b): frozenset(items)
+            for b, items in (prev_snap_raw.get("unlocked_items_by_building") or {}).items()
+            if items
+        }
+        if isinstance(prev_snap_raw, Mapping)
+        else {}
+    )
+    for b_name, u_items in unlocked_by_building.items():
+        if u_items:
+            prev_unlocked[str(b_name)] = frozenset(u_items)
+
+    merged_caps: dict[str, int] = (
+        {
+            str(b): int(c)
+            for b, c in (prev_snap_raw.get("stock_cap_by_building") or {}).items()
+            if c is not None and int(c) > 0
+        }
+        if isinstance(prev_snap_raw, Mapping)
+        else {}
+    )
+    for b_name, cap_v in stock_cap_by_building.items():
+        if cap_v is not None and int(cap_v) > 0:
+            merged_caps[str(b_name)] = int(cap_v)
+    for b_name, f_snap in factories.items():
+        if f_snap.stock_cap is not None and int(f_snap.stock_cap) > 0:
+            merged_caps.setdefault(b_name, int(f_snap.stock_cap))
+
+    ledger_seed_cap = (
+        getattr(ctx.ledger, "seed_stock_cap", None) if ctx.ledger is not None else None
+    )
+    seed_cap = merged_caps.get("选种厂") or (
+        int(ledger_seed_cap)
+        if isinstance(ledger_seed_cap, int) and ledger_seed_cap > 0
+        else None
+    )
+    if seed_cap is not None and "选种厂" not in merged_caps:
+        merged_caps["选种厂"] = seed_cap
+
+    visited_tuple = tuple(visited_buildings) if visited_buildings else tuple(factories.keys())
+    payload: dict[str, Any] = {
+        "factories": dict(factories),
+        "visited_buildings": visited_tuple,
+        "observed_instant_items": frozenset(observed_instant_items),
+        "free_slots_by_building": dict(free_slots_by_building),
+        "unlocked_items_by_building": prev_unlocked,
+        "stock_cap_by_building": merged_caps,
+        "seed_stock_cap": seed_cap,
+    }
+    if short_circuited:
+        payload["short_circuited"] = True
+        payload["nextWakeupMs"] = next_wakeup_ms
+
+    ctx.fact_store.set_fact(
+        fac.FACT_FACTORY_SNAPSHOT,
+        payload,
+        scope=FactScope.WAVE,
+        producer_task_id=task_id,
+        observed_at_ms=live_now_ms(ctx),  # type: ignore[arg-type]
+        day_key=ctx.day_key,
+        epoch=ctx.epoch,
+        meta={"visitedBuildings": list(visited_tuple)},
+    )
+
+
 async def handle_step0_short_circuit(
     ctx: TaskExecutionContext,
     state: AccountFactoryProgressState,
@@ -58,29 +172,99 @@ async def handle_step0_short_circuit(
     short_circuit_kind: str,
     task_id: str,
 ) -> TaskExecutionDraft:
-    """第 0 步 0 点击短路分支：写入模块输出、唤醒冷却并返回 `waiting_schedule` 或 `CYCLE`。"""
+    """第 0 步 0 点击短路分支：发布波次级快照、同步共享资源账本与唤醒冷却，返回 `waiting_schedule` 或 `CYCLE`。"""
     fac = _fac_module()
     next_wakeup_ms = ps.get("next_wakeup_ms")
     skipped_reason = str(ps.get("skipped_reason") or short_circuit_kind)
-    _, _, eff_instant = fac._resolve_effective_instant_items(ctx)
+    _, prior_observed, eff_instant = fac._resolve_effective_instant_items(ctx)
+    fac._enrich_instant_items_from_daily_fac(ctx, state, eff_instant)
     order_demands, _, _ = extract_order_demands_and_priorities(ctx)
     pending_long = {
         k: v for k, v in order_demands.items() if v > 0 and k not in eff_instant
     }
+
+    stage1_factories = fac._resolve_factory_snapshots_fac(ctx)
+    sc_stock = dict(state.dynamic.stock)
+    for b_snap in stage1_factories.values():
+        for it, qty in b_snap.stock.items():
+            sc_stock.setdefault(it, max(0, int(qty)))
     if ctx.ledger is not None:
-        free_map = {
-            b_name: max(0, b_state.queue_capacity - len(b_state.queue_slots))
-            for b_name, b_state in state.dynamic.buildings.items()
-        }
-        if not free_map:
-            for snap in ps.get("schedulable_snaps") or ():
-                free_map[snap.official_name] = snap.free_slots
+        for it, qty in ctx.ledger.stock.items():
+            sc_stock.setdefault(it, max(0, int(qty)))
+    fac._merge_hud_basic_materials_into_inventory_fac(ctx, sc_stock)
+
+    sc_factories: dict[str, FactoryBuildingSnapshot] = dict(stage1_factories)
+    sc_in_prog: dict[str, int] = {}
+    sc_free_slots: dict[str, int] = {
+        b: max(0, int(s.free_slots)) for b, s in stage1_factories.items()
+    }
+    sc_caps: dict[str, int] = {
+        b: int(s.stock_cap)
+        for b, s in stage1_factories.items()
+        if s.stock_cap is not None and int(s.stock_cap) > 0
+    }
+    for b_name, b_state in state.dynamic.buildings.items():
+        b_in_prog: dict[str, int] = {}
+        for s_it in b_state.queue_slots:
+            b_in_prog[s_it] = b_in_prog.get(s_it, 0) + 1
+            sc_in_prog[s_it] = sc_in_prog.get(s_it, 0) + 1
+        free_cnt = max(0, b_state.queue_capacity - len(b_state.queue_slots))
+        sc_free_slots[b_name] = free_cnt
+        old_snap = sc_factories.get(b_name)
+        b_stock = _collect_building_stock_for_snapshot(
+            ctx,
+            b_name,
+            raw_inventory=sc_stock,
+            fallback_snap=old_snap,
+        )
+        sc_factories[b_name] = FactoryBuildingSnapshot(
+            official_name=b_name,
+            short_name=normalize_factory_to_short(b_name),
+            level=(
+                b_state.level
+                if b_state.level is not None
+                else (old_snap.level if old_snap else None)
+            ),
+            claimed_finished=False,
+            stock=b_stock,
+            in_progress=b_in_prog,
+            queue_occupied=len(b_state.queue_slots),
+            queue_capacity=b_state.queue_capacity,
+            free_slots=free_cnt,
+            observed_instant_items=(
+                old_snap.observed_instant_items if old_snap else ()
+            ),
+            stock_cap=old_snap.stock_cap if old_snap else None,
+        )
+
+    if not sc_free_slots:
+        for snap in ps.get("schedulable_snaps") or ():
+            sc_free_slots[snap.official_name] = snap.free_slots
+
+    _publish_factory_snapshot_fact(
+        ctx,
+        task_id=task_id,
+        factories=sc_factories,
+        visited_buildings=tuple(state.dynamic.buildings.keys() or sc_factories.keys()),
+        observed_instant_items=prior_observed | state.permanent.permanent_instant_items,
+        free_slots_by_building=sc_free_slots,
+        unlocked_by_building=state.daily.unlocked_items_by_building,
+        stock_cap_by_building=sc_caps,
+        short_circuited=True,
+        next_wakeup_ms=int(next_wakeup_ms) if next_wakeup_ms is not None else None,
+    )
+
+    if ctx.ledger is not None:
         ctx.ledger.set_inventory_snapshot(
-            free_slots_by_building=free_map or None,
+            stock=sc_stock or None,
+            in_progress=sc_in_prog or None,
+            free_slots_by_building=sc_free_slots or None,
             effective_instant_items=eff_instant,
+            notify_factory_progress=False,
         )
         if ctx.ledger.has_active_declaration(task_id):
             ctx.ledger.revoke_resource_request(task_id)
+
     await sync_factory_next_claim_cooldown(
         ctx, int(next_wakeup_ms) if next_wakeup_ms is not None else None
     )
@@ -94,6 +278,7 @@ async def handle_step0_short_circuit(
             "long_restocked": {},
             "total_restocked": 0,
             "pending_unmet_gaps": dict(pending_long),
+            "visited_buildings": list(state.dynamic.buildings.keys() or sc_factories.keys()),
             "nextWakeupMs": next_wakeup_ms,
             "skippedReason": skipped_reason,
         },
@@ -126,10 +311,16 @@ async def finalize_step4(
     runtime: UnifiedProduceRuntime,
     navigator: _FactoryRingNavigator,
 ) -> TaskExecutionDraft:
-    """第 4 步：收工退出、原子落盘三层账本、同步共享账本与定点唤醒点。"""
+    """第 4 步：离厂唯一 1 次收气泡、原子落盘三层账本、独立发布波次快照与定点唤醒点。"""
     fac = _fac_module()
-    if not runtime.preempted_now:
-        navigator.claim_visible_bubble()
+    # 离厂单次收气泡铁律：最后退出回 HUD 前（含高优软抢占安全撤退，不含人工退让硬中断）
+    # 对当前建筑最多点击唯一 1 次可见气泡
+    if navigator.claim_visible_bubble():
+        runtime.any_claimed_freed = True
+        if navigator.building:
+            runtime.update_building_result(
+                navigator.building, claimed_freed_storage=True
+            )
 
     if runtime.newly_observed_instant:
         await fac._append_observed_instant_items(
@@ -145,7 +336,7 @@ async def finalize_step4(
             runtime.state.dynamic.calibrated = True
             runtime.state.dynamic.dirty_reason = None
             runtime.state.dynamic.last_full_calibration_ms = now_fin_ms
-        # 工厂完整结束一轮后写入最低 5 分钟循环下界，确保期间补到 < 5 分钟的非空厂在下次醒来时已自然完工变空
+        # 工厂完整结束一轮后写入最低 5 分钟循环下界，确保期间补到 <= 5 分钟的队列在下次醒来时已自然清空
         runtime.state.dynamic.min_next_visit_at_ms = now_fin_ms + int(
             round(DEFAULT_MIN_BATCH_DURATION_S * 1000.0)
         )
@@ -171,19 +362,45 @@ async def finalize_step4(
         else {}
     )
     updated_free_slots.update(runtime.free_slots_by_building)
+
+    # 独立构造全厂 FactoryBuildingSnapshot（不再依赖旧 stage1_factories）
     updated_factories: dict[str, FactoryBuildingSnapshot] = dict(
         runtime.stage1_factories
     )
-    for b_name, b_res in runtime.buildings_out.items():
-        updated_free_slots[b_name] = b_res.free_slots_after
-        if b_name in updated_factories:
-            old_snap = updated_factories[b_name]
+    all_building_names: list[str] = []
+    seen_b: set[str] = set()
+    for b_name in (
+        list(runtime.visited_order)
+        + list(runtime.buildings_out.keys())
+        + list(runtime.state.dynamic.buildings.keys())
+        + list(runtime.stage1_factories.keys())
+    ):
+        if b_name and b_name not in seen_b:
+            seen_b.add(b_name)
+            all_building_names.append(b_name)
+
+    for b_name in all_building_names:
+        old_snap = updated_factories.get(b_name)
+        b_res = runtime.buildings_out.get(b_name)
+        dyn_b = runtime.state.dynamic.buildings.get(b_name)
+        q_cap = (
+            dyn_b.queue_capacity
+            if dyn_b is not None
+            else (old_snap.queue_capacity if old_snap is not None else DEFAULT_QUEUE_CAPACITY)
+        )
+
+        merged_b_in_prog: dict[str, int] = {}
+        if b_name in runtime.queue_slots_by_building:
+            for q_it in runtime.queue_slots_by_building[b_name]:
+                merged_b_in_prog[q_it] = merged_b_in_prog.get(q_it, 0) + 1
+            q_occ = min(q_cap, len(runtime.queue_slots_by_building[b_name]))
+        elif dyn_b is not None:
+            for q_it in dyn_b.queue_slots:
+                merged_b_in_prog[q_it] = merged_b_in_prog.get(q_it, 0) + 1
+            q_occ = min(q_cap, len(dyn_b.queue_slots))
+        elif old_snap is not None:
             merged_b_in_prog = dict(old_snap.in_progress)
-            if b_name in runtime.queue_slots_by_building:
-                merged_b_in_prog = {}
-                for q_it in runtime.queue_slots_by_building[b_name]:
-                    merged_b_in_prog[q_it] = merged_b_in_prog.get(q_it, 0) + 1
-            else:
+            if b_res is not None:
                 for q_item, q_cnt in b_res.long_mandatory_queued.items():
                     merged_b_in_prog[q_item] = merged_b_in_prog.get(q_item, 0) + int(
                         q_cnt
@@ -192,24 +409,72 @@ async def finalize_step4(
                     merged_b_in_prog[q_item] = merged_b_in_prog.get(q_item, 0) + int(
                         q_cnt
                     )
-            updated_factories[b_name] = FactoryBuildingSnapshot(
-                official_name=old_snap.official_name,
-                short_name=old_snap.short_name,
-                level=old_snap.level,
-                claimed_finished=(
-                    old_snap.claimed_finished or b_res.claimed_freed_storage
-                ),
-                stock={
-                    k: runtime.raw_inventory.get(k, v)
-                    for k, v in old_snap.stock.items()
-                },
-                in_progress=merged_b_in_prog,
-                queue_occupied=max(0, old_snap.queue_capacity - b_res.free_slots_after),
-                queue_capacity=old_snap.queue_capacity,
-                free_slots=b_res.free_slots_after,
-                observed_instant_items=old_snap.observed_instant_items,
-                stock_cap=old_snap.stock_cap,
+            q_occ = (
+                max(0, q_cap - b_res.free_slots_after)
+                if b_res is not None
+                else old_snap.queue_occupied
             )
+        else:
+            q_occ = 0
+
+        free_after = (
+            b_res.free_slots_after
+            if b_res is not None
+            else max(0, q_cap - q_occ)
+        )
+        # 队列槽位若更精确，以队列槽位为准对齐 free_slots / queue_occupied
+        if b_name in runtime.queue_slots_by_building or dyn_b is not None:
+            free_after = max(0, q_cap - q_occ)
+        updated_free_slots[b_name] = free_after
+
+        b_stock = _collect_building_stock_for_snapshot(
+            runtime.ctx,
+            b_name,
+            raw_inventory=runtime.raw_inventory,
+            explicit_stock=runtime.building_stock_by_building.get(b_name),
+            fallback_snap=old_snap,
+        )
+        level_val = (
+            runtime.building_levels.get(b_name)
+            if b_name in runtime.building_levels
+            else (
+                dyn_b.level
+                if (dyn_b is not None and dyn_b.level is not None)
+                else (old_snap.level if old_snap is not None else None)
+            )
+        )
+        cap_val = runtime.building_stock_cap.get(b_name) or (
+            old_snap.stock_cap if old_snap is not None else None
+        )
+        obs_inst_bldg = tuple(
+            sorted(
+                it
+                for it in (runtime.prior_observed | runtime.newly_observed_instant)
+                if (
+                    (n := runtime.ctx.recipes.get(it)) is not None
+                    and normalize_factory_to_official(n.building_official) == b_name
+                )
+            )
+        )
+        updated_factories[b_name] = FactoryBuildingSnapshot(
+            official_name=b_name,
+            short_name=normalize_factory_to_short(b_name),
+            level=level_val,
+            claimed_finished=bool(
+                (old_snap.claimed_finished if old_snap is not None else False)
+                or (b_res.claimed_freed_storage if b_res is not None else False)
+            ),
+            stock=b_stock,
+            in_progress=merged_b_in_prog,
+            queue_occupied=q_occ,
+            queue_capacity=q_cap,
+            free_slots=free_after,
+            observed_instant_items=(
+                obs_inst_bldg
+                or (old_snap.observed_instant_items if old_snap is not None else ())
+            ),
+            stock_cap=cap_val,
+        )
 
     merged_instant: dict[str, int] = (
         dict(runtime.prev_produce_out.get("instant_crafted") or {})
@@ -244,45 +509,16 @@ async def finalize_step4(
         merged_long_restocked.values()
     )
 
-    if runtime.ctx.fact_store is not None and updated_factories:
-        prev_snap_raw = runtime.ctx.fact_store.get_value(fac.FACT_FACTORY_SNAPSHOT)
-        prev_unlocked = (
-            dict(prev_snap_raw.get("unlocked_items_by_building") or {})
-            if isinstance(prev_snap_raw, Mapping)
-            else {}
-        )
-        for b_name, u_items in runtime.unlocked_by_building.items():
-            if u_items:
-                prev_unlocked[b_name] = frozenset(u_items)
-        prev_caps = (
-            dict(prev_snap_raw.get("stock_cap_by_building") or {})
-            if isinstance(prev_snap_raw, Mapping)
-            else {}
-        )
-        for b_name, f_snap in updated_factories.items():
-            if f_snap.stock_cap is not None and b_name not in prev_caps:
-                prev_caps[b_name] = f_snap.stock_cap
-        runtime.ctx.fact_store.set_fact(
-            fac.FACT_FACTORY_SNAPSHOT,
-            {
-                "factories": updated_factories,
-                "visited_buildings": tuple(
-                    runtime.visited_order or updated_factories.keys()
-                ),
-                "observed_instant_items": frozenset(
-                    runtime.prior_observed | runtime.newly_observed_instant
-                ),
-                "free_slots_by_building": dict(updated_free_slots),
-                "unlocked_items_by_building": prev_unlocked,
-                "stock_cap_by_building": prev_caps,
-                "seed_stock_cap": prev_caps.get("选种厂"),
-            },
-            scope=FactScope.WAVE,
-            producer_task_id=runtime.task_id,
-            observed_at_ms=live_now_ms(runtime.ctx),  # type: ignore[arg-type]
-            day_key=runtime.ctx.day_key,
-            epoch=runtime.ctx.epoch,
-        )
+    _publish_factory_snapshot_fact(
+        runtime.ctx,
+        task_id=runtime.task_id,
+        factories=updated_factories,
+        visited_buildings=runtime.visited_order or tuple(updated_factories.keys()),
+        observed_instant_items=runtime.prior_observed | runtime.newly_observed_instant,
+        free_slots_by_building=updated_free_slots,
+        unlocked_by_building=runtime.unlocked_by_building,
+        stock_cap_by_building=runtime.building_stock_cap,
+    )
 
     runtime.ctx.set_module_output(
         "island.factory:produce",
@@ -365,8 +601,6 @@ async def finalize_step4(
                 long_queued_items=sorted(runtime.long_queued_items_hit),
                 notify_factory_progress=False,
             )
-        # 仅真实游戏弹出缺料弹窗时上报 report_shortage_modal；
-        # 详情卡实时 OCR 证实的物理缺料仅收敛账本 no_progress，预留礼让（reserved_yield）两者均不触发。
         for short_item in runtime.shortage_modal_items_hit:
             runtime.ctx.report_shortage_modal(short_item)
         for detail_short_item in (

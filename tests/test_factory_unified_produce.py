@@ -293,7 +293,7 @@ def test_unified_order_and_restock_merged_single_long_item_stops_after_one() -> 
 
 
 def test_unified_short_duration_dynamic_mix_to_over_5min_with_zero_probe_wait() -> None:
-    """场景 2：短耗时已知非秒产动态重算混排至 >5 分钟，全程 0 等待（不等 5 秒）。"""
+    """场景 2（ADR-0024）：短耗时已知非秒产在统一 `<= 5 分钟` 上限内动态重算混排，全程 0 等待（不等 5 秒）。"""
     ring = [("材料厂", 3)]
     init_stock = {
         "碎布": 2000,
@@ -302,7 +302,7 @@ def test_unified_short_duration_dynamic_mix_to_over_5min_with_zero_probe_wait() 
         "塑料": 2000,
         "布匹": 50,
         "长绳": 10,  # 已知 120s
-        "粗纸": 11,  # 已知 120s（排 1 件长绳后长绳=11、粗纸=11，再动态重算混排）
+        "粗纸": 10,  # 已知 120s（排 1 件长绳后长绳=11 > 粗纸=10，动态重算交替混排）
     }
     unit, reg, harness, sim = _build_unified_produce_sim(
         ring=ring,
@@ -329,14 +329,14 @@ def test_unified_short_duration_dynamic_mix_to_over_5min_with_zero_probe_wait() 
     )
     elapsed_s = harness.bundle.clock.monotonic() - t0
     assert rep.ok is True
-    # 3 件 × 120s = 360s > 300s 停手，且长绳与粗纸动态重算交替混排
+    # ADR-0024 统一 <= 5 分钟封顶：2 件 × 120s = 240s <= 300s（第 3 件 360s > 300s 停手），且动态重算交替混排
     produced = [it for _, it, _ in sim["produce_events"]]
-    assert len(produced) == 3
+    assert len(produced) == 2
     assert set(produced) == {"长绳", "粗纸"}
     # 已知耗时 0 等待，绝不等 5 秒
     assert elapsed_s < 4.0
     b_state = fp.dynamic.buildings["材料厂"]
-    assert len(b_state.queue_slots) == 3
+    assert len(b_state.queue_slots) == 2
     assert b_state.next_claim_at_ms is not None
 
 
@@ -367,11 +367,11 @@ def test_unified_slot1_unknown_5s_probe_instant_topup_vs_real_duration_learning(
     assert "布匹" in fp_a.permanent.permanent_instant_items
     assert sim_a["stock"]["布匹"] == 50
 
-    # --- (B) 第 1 槽未知长绳真实耗时 180s -> 等 5 秒读到 ~175s -> 写入 ~180s 到当日表，再 0 等待排第 2 件凑够 360s > 300s ---
+    # --- (B) 第 1 槽未知长绳真实耗时 120s -> 等 5 秒读到 ~115s -> 写入 ~120s 到当日表，再 0 等待排第 2 件凑至 240s <= 300s ---
     unit_b, reg_b, harness_b, sim_b = _build_unified_produce_sim(
         ring=[("材料厂", 2)],
         initial_stock={"碎布": 2000, "海藻": 2000, "布匹": 50, "长绳": 10},
-        item_real_durations_s={"布匹": 0.0, "长绳": 180.0},
+        item_real_durations_s={"布匹": 0.0, "长绳": 120.0},
         keep_stock=50,
         probe_enabled=True,
     )
@@ -393,14 +393,14 @@ def test_unified_slot1_unknown_5s_probe_instant_topup_vs_real_duration_learning(
     assert "长绳" in fp_b.daily.daily_non_instant_items
     learned_s = fp_b.daily.observed_effective_durations_s.get("长绳")
     assert learned_s is not None
-    assert 178.0 <= learned_s <= 182.0
-    # 排了 2 件长绳（180 + 180 = 360s > 300s），且只等了第 1 件的 5 秒（第 2 件 0 等待！）
+    assert 118.0 <= learned_s <= 122.0
+    # ADR-0024 <= 5m 封顶：排了 2 件长绳（240s <= 300s，第 3 件 360s > 300s 停手），且只等了第 1 件的 5 秒！
     assert [it for _, it, _ in sim_b["produce_events"]] == ["长绳", "长绳"]
-    assert 5.0 <= elapsed_b < 8.0
+    assert 5.0 <= elapsed_b < 9.0
 
 
 def test_unified_slot2_unknown_stops_immediately_and_keeps_next_claim_at_known_part() -> None:
-    """场景 4：第 1 槽已知 120s，第 2 槽遇耗时未知项排 1 个即停，且 `next_claim_at_ms` 停在前面已知 120s 完工。"""
+    """场景 4（ADR-0024）：第 1 槽已知 120s，第 2 槽自动跳过未知耗时的粗纸、仅续排已知 <= 5m 的长绳（总 240s <= 300s）。"""
     ring = [("材料厂", 3)]
     init_stock = {
         "碎布": 2000,
@@ -409,7 +409,7 @@ def test_unified_slot2_unknown_stops_immediately_and_keeps_next_claim_at_known_p
         "塑料": 2000,
         "布匹": 50,
         "长绳": 10,  # 第 1 槽：已知 120s，当前最缺
-        "粗纸": 10,  # 第 2 槽：耗时未知（排完 1 件长绳后长绳 11 > 粗纸 10，选出未知粗纸！）
+        "粗纸": 10,  # 耗时未知：第 2~6 槽统一跳过未知项，绝不塞入破坏 <= 5m 封顶
     }
     unit, reg, harness, sim = _build_unified_produce_sim(
         ring=ring,
@@ -436,15 +436,14 @@ def test_unified_slot2_unknown_stops_immediately_and_keeps_next_claim_at_known_p
     )
     elapsed_s = harness.bundle.clock.monotonic() - t0
     assert rep.ok is True
-    # 第 1 槽排长绳（已知 120s），第 2 槽排未知粗纸 1 个后立刻停手，全程不等 5 秒！
-    assert [it for _, it, _ in sim["produce_events"]] == ["长绳", "粗纸"]
+    # ADR-0024：第 2 槽跳过未知粗纸，续排已知 120s 长绳凑至 240s <= 300s，全程不等 5 秒！
+    assert [it for _, it, _ in sim["produce_events"]] == ["长绳", "长绳"]
     assert elapsed_s < 4.0
     b_state = fp.dynamic.buildings["材料厂"]
-    assert b_state.queue_slots == ("长绳", "粗纸")
+    assert b_state.queue_slots == ("长绳", "长绳")
     assert b_state.next_claim_at_ms is not None
-    # next_claim_at_ms 停在前面已知部分（120s），绝不拉长到 120 + 900s
     delta_s = (b_state.next_claim_at_ms - now_start_ms) / 1000.0
-    assert 115.0 <= delta_s <= 130.0
+    assert 230.0 <= delta_s <= 250.0
 
 
 def test_unified_precise_consumed_instant_refill_same_bldg_and_zero_extra_hops() -> None:
@@ -506,10 +505,10 @@ def test_unified_precise_consumed_instant_refill_same_bldg_and_zero_extra_hops()
         )
     )
     assert rep_a.ok is True
-    # 1) 金属厂排铜锭消耗 7 淡水 -> 定向回补海水厂淡水至 50
-    assert sim_a["stock"]["淡水"] == 50
-    assert any(b == "海水提取厂" and it == "淡水" for b, it, _ in sim_a["produce_events"])
-    # 2) 新契约：建材厂排防水地板后非空队尾不再补本厂秒产木板（仅占第 1 槽）
+    # 1) ADR-0024 零跨厂折返：海水提取厂仅含秒产淡水（无非秒产），Wave 2 不折返海水提取厂（金属厂耗 7 淡水后余 43）
+    assert sim_a["stock"]["淡水"] == 43
+    assert not any(b == "海水提取厂" and it == "淡水" for b, it, _ in sim_a["produce_events"])
+    # 2) 建材厂排防水地板后非空队尾不再补本厂秒产木板（仅占第 1 槽）
     bldg_slots = fp_a.dynamic.buildings["建材厂"].queue_slots
     assert bldg_slots == ("防水地板",)
 

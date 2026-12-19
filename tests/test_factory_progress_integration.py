@@ -792,7 +792,7 @@ def test_produce_unified_steady_state_convergence_loop_first_and_second_pass(
     fp_state = resolve_factory_progress_state(harness.ctx)
     fp_state.permanent.permanent_instant_items.update({"淡水", "粗铁"})
     fp_state.daily.daily_non_instant_items.update({"食盐", "铜锭"})
-    fp_state.daily.observed_effective_durations_s["铜锭"] = 600.0
+    fp_state.daily.observed_effective_durations_s["铜锭"] = 500.0
     fp_state.daily.observed_effective_durations_s["食盐"] = 600.0
     if second_pass:
         fp_state.daily.unlocked_items_by_building = {

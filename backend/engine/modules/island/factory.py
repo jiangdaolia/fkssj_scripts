@@ -3167,6 +3167,7 @@ def execute_seed_factory_three_tier_plan(
     consecutive_no_change: int = 0,
     max_consecutive_no_change: int = DEFAULT_MAX_CONSECUTIVE_NO_CHANGE,
     initial_selected_item: str | None = None,
+    claim_bubble_on_instant: bool = True,
 ) -> SeedFactoryQueueExecutionResult:
     """公共单源选种厂三层入队执行核心。
 
@@ -3280,6 +3281,7 @@ def execute_seed_factory_three_tier_plan(
                 live_calibrated_items=live_calibrated_items,
                 working_stock=working_stock,
                 already_selected=(last_selected_item == entry.seed),
+                claim_bubble_on_instant=claim_bubble_on_instant,
             )
             if outcome == "shortage":
                 last_selected_item = None
@@ -3511,6 +3513,7 @@ def _try_click_produce_once_fac(
     mandatory_gap_ref: dict[str, int] | None = None,
     working_stock_is_raw: bool = False,
     already_selected: bool = False,
+    claim_bubble_on_instant: bool = True,
 ) -> tuple[
     Literal[
         "crafted_instant",
@@ -3695,7 +3698,7 @@ def _try_click_produce_once_fac(
     if pre_queue_count == 0 and (post_stock_increased or is_short_countdown):
         if is_short_countdown and not post_stock_increased and not has_claimable_ui:
             sleep_interruptible(ctx, float(rem_secs))  # type: ignore[arg-type]
-        if has_claimable_ui:
+        if claim_bubble_on_instant and has_claimable_ui:
             _click_verified_fac(
                 ctx,
                 post_frame,
@@ -3820,7 +3823,7 @@ def _try_click_produce_once_fac(
                 _confirm_instant_permanent_fac(ctx, prog_state, node.item)
                 if probe_is_short and not probe_has_claimable_ui:
                     sleep_interruptible(ctx, float(probe_rem_secs))  # type: ignore[arg-type]
-                if probe_has_claimable_ui:
+                if claim_bubble_on_instant and probe_has_claimable_ui:
                     _click_verified_fac(
                         ctx,
                         probe_frame,
@@ -4198,6 +4201,8 @@ def _batch_instant_craft_in_place_fac(
     observed_stock_cap_ref: list[int | None] | None = None,
     verified_detail_items: set[str] | None = None,
     label_prefix: str = "task_produce",
+    claim_bubble: bool = True,
+    max_verify_rounds: int | None = None,
 ) -> tuple[int, str, CapturedFrame | None, bool]:
     """全工厂单源定拍稳点秒产补满（供 `collect` / `produce` 共用）。
 
@@ -4351,7 +4356,12 @@ def _batch_instant_craft_in_place_fac(
     cross_slot_delta = 0
     latest_frame: CapturedFrame = detail_frame
 
-    for verify_round in range(DEFAULT_INSTANT_VERIFY_MAX_ROUNDS):
+    verify_rounds_limit = (
+        max(1, int(max_verify_rounds))
+        if max_verify_rounds is not None
+        else DEFAULT_INSTANT_VERIFY_MAX_ROUNDS
+    )
+    for verify_round in range(verify_rounds_limit):
         round_need = max(0, desired_stock - cur_stock)
         if round_need <= 0:
             break
@@ -4544,13 +4554,18 @@ def _batch_instant_craft_in_place_fac(
                 break
             claim_check_frame = capture_frame(ctx)  # type: ignore[arg-type]
 
-        claim_label = f"{label_prefix}:batch_instant_claim:{official_name}:{node.item}"
-        after_frame, claimed_once = claim_visible_bubble_once(
-            ctx,
-            claim_check_frame,
-            anchor_label=claim_label,
-            settle_s=claim_settle_s,
-        )
+        if claim_bubble:
+            claim_label = f"{label_prefix}:batch_instant_claim:{official_name}:{node.item}"
+            after_frame, claimed_once = claim_visible_bubble_once(
+                ctx,
+                claim_check_frame,
+                anchor_label=claim_label,
+                settle_s=claim_settle_s,
+            )
+        else:
+            claim_label = f"{label_prefix}:batch_instant_claim:{official_name}:{node.item}"
+            after_frame = claim_check_frame
+            claimed_once = False
         latest_frame = after_frame
         stock_after, obs_ings_first, obs_cap_after = read_detail_card_snapshot(
             ctx, after_frame, node
@@ -4561,7 +4576,8 @@ def _batch_instant_craft_in_place_fac(
         round_expected_stock = min(desired_stock, cur_stock + sent_clicks * yield_per)
         # 若复核未达到本轮应达库存且可领取气泡仍有晚落地成品，先再领 1 次并复读真值（避免白多点生产）
         if (
-            not soft_preempted
+            claim_bubble
+            and not soft_preempted
             and stock_after is not None
             and stock_after < round_expected_stock
         ):
@@ -4885,14 +4901,21 @@ class IslandFactoryModule(BaseGameplayModule):
 
         factories_map = _resolve_factory_snapshots_fac(ctx)
         collect_out = ctx.get_module_output("island.factory:collect")
-        visited_buildings = (
-            tuple(collect_out.get("visited_buildings") or ())
-            if isinstance(collect_out, Mapping)
-            else ()
-        )
         produce_out = ctx.get_module_output("island.factory:produce")
         if not isinstance(produce_out, Mapping):
             produce_out = {}
+        snap_fact = (
+            ctx.fact_store.get_value(FACT_FACTORY_SNAPSHOT)
+            if getattr(ctx, "fact_store", None) is not None
+            else None
+        )
+        visited_buildings: tuple[str, ...] = ()
+        if isinstance(collect_out, Mapping) and collect_out.get("visited_buildings"):
+            visited_buildings = tuple(collect_out.get("visited_buildings") or ())
+        elif isinstance(snap_fact, Mapping) and snap_fact.get("visited_buildings"):
+            visited_buildings = tuple(snap_fact.get("visited_buildings") or ())
+        elif produce_out.get("visited_buildings"):
+            visited_buildings = tuple(produce_out.get("visited_buildings") or ())
         restock_instant = dict(produce_out.get("instant_restocked") or {})
         restock_long = dict(produce_out.get("long_restocked") or {})
         idle_restocked_total = int(

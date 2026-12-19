@@ -1830,7 +1830,7 @@ def _build_factory_produce_scenario() -> TaskContractScenario:
                 ui["step"] = 0
             elif "close_factory_panel" in label:
                 ui["screen"] = "hud"
-            elif "instant_claim:" in label:
+            elif ":produce:" in label:
                 ui["preempt"] = True
 
         def _ocr(_roi: Any, _fid: str | None, roi_name: str | None, _bbox: Any) -> list[OcrLine]:
@@ -2061,7 +2061,7 @@ async def test_bidirectional_farm_seed_shortage_triggers_seed_factory_and_auto_w
             ui["screen"] = "hud"
         elif "factory_prev_arrow" in label or "factory_next_arrow" in label:
             ui["step"] += 1
-        elif "instant_claim:" in label and "玉米种子" in label:
+        elif ":produce:" in label and "玉米种子" in label:
             ui["seeds"] += 1
 
     def _drag(sx: float, sy: float, ex: float, ey: float, **kwargs: Any) -> None:

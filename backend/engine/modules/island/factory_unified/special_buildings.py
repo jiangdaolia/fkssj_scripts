@@ -197,6 +197,7 @@ def service_special_building(
             scroll_state=bldg_scroll,
             consecutive_no_change=runtime.consecutive_no_change,
             max_consecutive_no_change=DEFAULT_MAX_CONSECUTIVE_NO_CHANGE,
+            claim_bubble_on_instant=False,
         )
         sync_free_stock_delta_to_raw(
             before_free,
@@ -332,6 +333,7 @@ def service_special_building(
                 live_calibrated_items=runtime.live_calibrated_items,
                 working_stock=free_working_stock,
                 already_selected=already_sel,
+                claim_bubble_on_instant=False,
             )
             sync_free_stock_delta_to_raw(
                 before_click_free,

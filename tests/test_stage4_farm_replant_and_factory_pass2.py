@@ -545,8 +545,9 @@ async def test_stage4_instant_craft_mandatory_gap_idle_cap_10_and_dynamic_5s_sel
         if "factory_prev_arrow" in label or "factory_next_arrow" in label:
             call_state["factory_idx"] += 1
             call_state["produced_ready"] = False
-        elif "claim_freed:" in label:
+        elif "claim_freed:" in label or "claim_before_leave:" in label:
             call_state["freed_claimed"] = True
+            call_state["produced_ready"] = False
         elif "stage4:produce:" in label:
             call_state["produced_ready"] = True
         elif "stage4:instant_claim:" in label:

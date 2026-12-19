@@ -232,13 +232,17 @@ class _FactoryRingNavigator:
         max_steps = max(fac.MAX_FACTORY_LOOP_STEPS, max(1, ring_size_hint) + 2)
         remaining_steps = max_steps
         fell_back = False
+        first_hop = True
         while remaining_steps > 0:
             remaining_steps -= 1
+            # 离厂单次收气泡铁律（ADR-0024）：仅离开当前停留建筑的第 1 步收取气泡，
+            # 途经中间建筑跳步时绝不多余点击气泡。
             stepped = self.step_once(
                 stage_prefix=stage_prefix,
-                claim_before_leave=True,
+                claim_before_leave=first_hop,
                 direction=chosen_dir,
             )
+            first_hop = False
             if not stepped:
                 if self.preempted:
                     return False
@@ -691,19 +695,9 @@ def _click_and_probe_slot1_unknown(
     ]:
         if short_rem > 0 and not has_claim and not post_stock_increased:
             sleep_interruptible(ctx, float(short_rem))  # type: ignore[arg-type]
+        # 离厂单次收气泡铁律（ADR-0024）：第 1 槽探测确认秒产后绝不在途中点击「可领取」气泡，
+        # 统一留待离开当前生产建筑前由单一离厂边界钩子收口。
         final_f = ev_frame
-        if has_claim:
-            fac._click_verified_fac(
-                ctx,
-                ev_frame,
-                anchor_name="factory_claimable",
-                expected_pt=fac.FACTORY_CLAIMABLE_PT,
-                panel_verified=True,
-                label=f"stage4:instant_claim:{official_name}:{node.item}",
-                safe_radius_px=4.0,
-                settle_s=0.0,
-            )
-            final_f = capture_frame(ctx)  # type: ignore[arg-type]
         produced = max(1, node.yield_per_batch)
         fac._confirm_instant_permanent_fac(ctx, state, node.item)
         record_building_action_mutation(
