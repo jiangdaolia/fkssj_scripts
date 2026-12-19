@@ -127,6 +127,7 @@ from backend.engine.modules.island._supply_helpers import (
     capture_frame,
     click_verified_modal_control,
     extract_free_working_stock,
+    format_shanghai_hhmmss,
     live_now_ms,
     ocr_roi,
     parse_duration_seconds,
@@ -165,6 +166,9 @@ FARM_PLANT_DRAG_DURATION_S: float = 0.035
 FARM_DRAG_STEPS: int = 3
 FARM_POST_DRAG_SETTLE_CAP_S: float = 0.06
 _FARM_LAST_FRAME_KEY = "island.farm:_last_frame"
+_FARM_SKIP_GATE_KEY = "island.farm:_skip_gate_state"
+_FARM_FRESH_PLANTED_META_KEY = "island.farm:_fresh_planted_meta"
+FARM_COOLDOWN_NEXT_MATURE_AT_KEY = "nextMatureAt"
 
 _WRONG_BUILDING_TITLE_KEYWORDS: tuple[str, ...] = (
     "装备",
@@ -395,6 +399,154 @@ async def _persist_farm_plots(
     if legacy is not None and legacy is not ctx:
         legacy.runtime_state = saved
     return saved
+
+
+def invalidate_farm_progress_on_human_yield(
+    ctx: TaskExecutionContext | CycleContext | None,
+    *,
+    reason: str = "human_yield",
+) -> None:
+    """人工退让或引擎重启后失效农田 0 点击跳过门禁，确保下轮重新巡检农田状态。"""
+    if ctx is None:
+        return
+    gate = ctx.get_module_output(_FARM_SKIP_GATE_KEY)
+    if isinstance(gate, dict):
+        gate = dict(gate)
+        gate["invalidated"] = True
+        gate["invalidated_reason"] = str(reason or "human_yield")
+        ctx.set_module_output(_FARM_SKIP_GATE_KEY, gate)
+    else:
+        ctx.set_module_output(
+            _FARM_SKIP_GATE_KEY,
+            {"invalidated": True, "invalidated_reason": str(reason or "human_yield")},
+        )
+    ctx.set_module_output(_FARM_FRESH_PLANTED_META_KEY, {})
+    legacy = _legacy_ctx(ctx)
+    if legacy is not None and legacy is not ctx:
+        legacy.set_module_output(
+            _FARM_SKIP_GATE_KEY,
+            {"invalidated": True, "invalidated_reason": str(reason or "human_yield")},
+        )
+        legacy.set_module_output(_FARM_FRESH_PLANTED_META_KEY, {})
+
+
+def _load_observed_crop_durations_s(
+    ctx: TaskExecutionContext | CycleContext,
+) -> dict[str, int]:
+    """从 `island.farm` 当日状态读取已自动观测学习的作物真实生长耗时（秒）。"""
+    out: dict[str, int] = {}
+    if ctx.sink is not None and hasattr(ctx.sink, "store"):
+        daily = ctx.get_module_daily_state("island.farm")
+    else:
+        dl = ctx.daily_ledger if isinstance(ctx.daily_ledger, Mapping) else {}
+        ms = dl.get("moduleStates") if isinstance(dl, Mapping) else None
+        daily = ms.get("island.farm") if isinstance(ms, Mapping) else {}
+    raw = daily.get("observedCropDurationsS") if isinstance(daily, Mapping) else None
+    if isinstance(raw, Mapping):
+        for k, v in raw.items():
+            clean_k = str(k or "").strip()
+            if not clean_k or isinstance(v, bool) or v is None:
+                continue
+            try:
+                sec = int(round(float(v)))
+            except (TypeError, ValueError):
+                continue
+            if sec > 0:
+                out[clean_k] = sec
+    return out
+
+
+async def _persist_observed_crop_durations_s(
+    ctx: TaskExecutionContext | CycleContext,
+    durations: Mapping[str, int],
+) -> None:
+    clean = {
+        str(k).strip(): int(v)
+        for k, v in durations.items()
+        if str(k).strip() and int(v) > 0
+    }
+    if not clean:
+        return
+    if ctx.sink is not None and hasattr(ctx.sink, "update_module_daily_state"):
+        await ctx.update_module_daily_state(
+            "island.farm", {"observedCropDurationsS": clean}
+        )
+        return
+    dl = dict(ctx.daily_ledger or {})
+    ms = dict(dl.get("moduleStates") or {})
+    farm_st = dict(ms.get("island.farm") or {})
+    farm_st["observedCropDurationsS"] = clean
+    ms["island.farm"] = farm_st
+    dl["moduleStates"] = ms
+    ctx.daily_ledger = dl
+    legacy = _legacy_ctx(ctx)
+    if legacy is not None and legacy is not ctx:
+        legacy.daily_ledger = dl
+
+
+async def _persist_farm_next_mature_at(
+    ctx: TaskExecutionContext | CycleContext,
+    next_mature_at_ms: int | None,
+    *,
+    now_ms: int,
+) -> None:
+    """将农田最早成熟时间戳同步写入 `island.farm` 模块冷却 `nextMatureAt`。"""
+    val = int(next_mature_at_ms) if (next_mature_at_ms is not None and int(next_mature_at_ms) > 0) else None
+    if ctx.sink is not None and hasattr(ctx.sink, "update_module_cooldowns"):
+        await ctx.update_module_cooldowns(
+            "island.farm", {FARM_COOLDOWN_NEXT_MATURE_AT_KEY: val}
+        )
+        return
+    rt = dict(ctx.runtime_state or {})
+    mod_cds = dict(rt.get("moduleCooldowns") or {})
+    farm_cd = dict(mod_cds.get("island.farm") or {})
+    if val is None:
+        farm_cd.pop(FARM_COOLDOWN_NEXT_MATURE_AT_KEY, None)
+    else:
+        farm_cd[FARM_COOLDOWN_NEXT_MATURE_AT_KEY] = val
+    mod_cds["island.farm"] = farm_cd
+    rt["moduleCooldowns"] = mod_cds
+    cds_flat = dict(rt.get("cooldowns") or {})
+    flat_key = f"island.farm:{FARM_COOLDOWN_NEXT_MATURE_AT_KEY}"
+    if val is None:
+        cds_flat.pop(flat_key, None)
+    else:
+        cds_flat[flat_key] = val
+    rt["cooldowns"] = cds_flat
+    ctx.runtime_state = rt
+    legacy = _legacy_ctx(ctx)
+    if legacy is not None and legacy is not ctx:
+        legacy.runtime_state = rt
+    _ = now_ms
+
+
+def _can_skip_farm_harvest_via_gate(
+    ctx: TaskExecutionContext | CycleContext,
+    *,
+    now_ms: int,
+) -> dict[str, Any] | None:
+    """判断本轮农田是否可凭在田成熟倒计时 0 点击跳过（全田均在生长中且最早成熟 > now_ms）。"""
+    if not is_live_lattice_walk_supported(ctx):
+        return None
+    gate = ctx.get_module_output(_FARM_SKIP_GATE_KEY)
+    if not isinstance(gate, Mapping):
+        return None
+    if gate.get("invalidated"):
+        return None
+    if str(gate.get("epoch") or "") != str(ctx.epoch or ""):
+        return None
+    if not bool(gate.get("all_plots_known_growing", False)):
+        return None
+    raw_next = gate.get("next_mature_at_ms")
+    if isinstance(raw_next, bool) or raw_next is None:
+        return None
+    try:
+        next_ms = int(raw_next)
+    except (TypeError, ValueError):
+        return None
+    if next_ms <= int(now_ms):
+        return None
+    return dict(gate)
 
 
 def _resolve_farm_plots_fact(
@@ -1570,8 +1722,23 @@ class FarmHarvestTask(BaseAutonomousTask):
             ctx.set_module_output("island.farm:harvest", snap)
             return EntryVerificationResult.failed("农田建筑已局部降级", target_name="农田")
 
-        # 实机主协议（ADR-0017）：装备厂 HUD 复位 → 零拖动直点 1 号田 (235, 1185) → 固定邻格步进巡检
+        # 实机主协议（ADR-0017）：若本会话全田均在生长中且最早成熟时刻尚未到期，0 点击跳过巡检
         if is_live_lattice_walk_supported(ctx):
+            skip_gate = _can_skip_farm_harvest_via_gate(ctx, now_ms=live_now_ms(ctx))  # type: ignore[arg-type]
+            if skip_gate is not None:
+                return EntryVerificationResult.ok(
+                    target_name="农田",
+                    ocr_summary="farm_skip_gate_growing",
+                    frame_id="farm_skip_gate",
+                    panel_session={
+                        "skip_gate_hit": True,
+                        "skip_gate": skip_gate,
+                        "farm_plots": farm_plots,
+                        "growing_yield": growing_yield,
+                        "yield_per_plot": yield_per_plot,
+                    },
+                )
+
             p1_state, p1_frame, p1_parsed = _reset_and_enter_column_head(
                 ctx, col=0, label_prefix="task:farm_harvest"
             )
@@ -1659,6 +1826,69 @@ class FarmHarvestTask(BaseAutonomousTask):
         farm_cfg = _resolve_farm_cfg(ctx)
 
         ps = entry.panel_session if isinstance(entry.panel_session, Mapping) else {}
+        if ps.get("skip_gate_hit"):
+            skip_gate = ps.get("skip_gate") if isinstance(ps.get("skip_gate"), Mapping) else {}
+            cached_crop_stock = dict(skip_gate.get("crop_stock") or {})
+            cached_full_flags = dict(skip_gate.get("crop_full_flags") or {})
+            cached_seed_stock = dict(skip_gate.get("seed_stock") or {})
+            cached_growing = dict(skip_gate.get("growing_yield") or ps.get("growing_yield") or {})
+            next_mature_ms = skip_gate.get("next_mature_at_ms")
+            plot_cnt = int(skip_gate.get("plot_count") or 0)
+            snap = FarmHarvestSnapshot(
+                enabled=True,
+                harvested_plots=0,
+                empty_plots=0,
+                crop_stock=cached_crop_stock,
+                seed_stock=cached_seed_stock,
+                growing_crop_yield_from_ledger=cached_growing,
+                degraded=False,
+                crop_full_flags=cached_full_flags,
+                locked_plots_skipped=0,
+                seed_tray_observed=bool(cached_seed_stock),
+            )
+            if ctx.fact_store is not None:
+                ctx.fact_store.set_fact(
+                    FACT_FARM_PLOTS,
+                    snap,
+                    scope=FactScope.WAVE,
+                    producer_task_id=self.descriptor.task_id,
+                    observed_at_ms=live_now_ms(ctx),  # type: ignore[arg-type]
+                    day_key=ctx.day_key,
+                    epoch=ctx.epoch,
+                    meta={
+                        "emptyPlots": 0,
+                        "harvestedPlots": 0,
+                        "availableEmpty": 0,
+                        "growingPlots": plot_cnt,
+                        "nextMatureAtMs": next_mature_ms,
+                        "skipGateHit": True,
+                    },
+                )
+            ctx.set_module_output("island.farm:harvest", snap)
+            ctx.set_module_output(
+                FARM_WAVE_STATE_KEY,
+                {
+                    "remaining_empty": 0,
+                    "initial_available_empty": 0,
+                    "harvest_released": True,
+                    "harvest_released_count": 0,
+                    "replant_runs": 0,
+                    "growing_applied": True,
+                    "harvest_ref": id(snap),
+                    "farm_lattice": skip_gate.get("farm_lattice"),
+                    "next_mature_at_ms": next_mature_ms,
+                    "all_plots_known_growing": True,
+                },
+            )
+            ctx.set_module_output("island.farm:replant", None)
+            hhmm = format_shanghai_hhmmss(int(next_mature_ms)) if next_mature_ms else "--"
+            return TaskExecutionDraft.completed(
+                finish_scope=FinishScope.CYCLE,
+                claimed_made_progress=False,
+                action_evidences=(),
+                verified_noop=True,
+                verified_noop_reason=f"全部 {plot_cnt} 块农田生长中，最早成熟 {hhmm}，零点击跳过",
+            )
         if ps.get("lattice_walk"):
             return await self._execute_lattice_harvest(ctx, farm_cfg=farm_cfg, ps=ps)
 
@@ -2073,6 +2303,12 @@ class FarmHarvestTask(BaseAutonomousTask):
         released_count_pass1 = 0
         next_plot_candidate = 0
         saved_state_pass1: Mapping[str, Any] = ctx.runtime_state
+        observed_crop_durations_s = _load_observed_crop_durations_s(ctx)
+        durations_dirty = False
+        raw_fresh_meta = ctx.get_module_output(_FARM_FRESH_PLANTED_META_KEY)
+        fresh_planted_meta: dict[int, tuple[str, int]] = (
+            dict(raw_fresh_meta) if isinstance(raw_fresh_meta, Mapping) else {}
+        )
 
         def _has_potential_in_place_target() -> bool:
             if not in_place_replant_enabled or in_place_no_change_limit_hit:
@@ -2188,6 +2424,7 @@ class FarmHarvestTask(BaseAutonomousTask):
         ) -> CapturedFrame | None:
             nonlocal in_place_no_change, in_place_no_change_limit_hit
             nonlocal released_count_pass1, next_plot_candidate, saved_state_pass1
+            nonlocal durations_dirty
             if not _has_potential_in_place_target() or ctx.should_preempt():
                 return cur_open_frame
             _sync_full_flags_from_parsed(cur_parsed)
@@ -2303,11 +2540,35 @@ class FarmHarvestTask(BaseAutonomousTask):
                 pidx = next_plot_candidate
                 occupied_indices.add(pidx)
                 ts_ms = live_now_ms(ctx)  # type: ignore[arg-type]
-                plot_payload = {
+                _post_crop, post_rem_s = _parse_growing_plot_info(
+                    str(post_parsed.get("header_text") or "")
+                )
+                mature_at_ms: int | None = None
+                if post_rem_s > 0:
+                    mature_at_ms = ts_ms + int(post_rem_s) * 1000
+                    observed_crop_durations_s[crop_name] = int(post_rem_s)
+                    durations_dirty = True
+                    fresh_planted_meta.pop(plot_num, None)
+                elif observed_crop_durations_s.get(crop_name, 0) > 0:
+                    dur_s = int(observed_crop_durations_s[crop_name])
+                    mature_at_ms = ts_ms + dur_s * 1000
+                    fresh_planted_meta[plot_num] = (crop_name, ts_ms)
+                else:
+                    fresh_planted_meta[plot_num] = (crop_name, ts_ms)
+                rec.observed_at_ms = ts_ms
+                rec.mature_at_ms = mature_at_ms
+                rec.remaining_s = (
+                    max(0, int((mature_at_ms - ts_ms) // 1000))
+                    if mature_at_ms is not None
+                    else 0
+                )
+                plot_payload: dict[str, Any] = {
                     "plotIndex": pidx,
                     "crop": crop_name,
                     "plantedAt": ts_ms,
                 }
+                if mature_at_ms is not None:
+                    plot_payload["matureAt"] = mature_at_ms
                 existing_plots_raw[str(pidx)] = plot_payload
                 saved_state_pass1 = await _persist_farm_plots(
                     ctx,
@@ -2570,10 +2831,26 @@ class FarmHarvestTask(BaseAutonomousTask):
                     crop_name, rem_s = _parse_growing_plot_info(
                         str(parsed.get("header_text") or "")
                     )
+                    obs_ms = live_now_ms(ctx)  # type: ignore[arg-type]
                     rec.status = "growing"
                     if crop_name:
                         rec.crop_name = crop_name
                     rec.remaining_s = rem_s
+                    rec.observed_at_ms = obs_ms
+                    if rem_s > 0:
+                        rec.mature_at_ms = obs_ms + int(rem_s) * 1000
+                        prior_fresh = fresh_planted_meta.pop(plot_num, None)
+                        if prior_fresh is not None:
+                            p_crop, p_ts = prior_fresh
+                            if (not crop_name or crop_name == p_crop) and (
+                                0 <= obs_ms - int(p_ts) <= 86_400_000
+                            ):
+                                learned_s = int(round((obs_ms - int(p_ts)) / 1000.0)) + int(rem_s)
+                                if learned_s > 0:
+                                    observed_crop_durations_s[p_crop] = learned_s
+                                    durations_dirty = True
+                    else:
+                        rec.mature_at_ms = None
                 elif state == "empty":
                     rec.status = "empty"
                     if (
@@ -2601,6 +2878,10 @@ class FarmHarvestTask(BaseAutonomousTask):
         # 邻格步进已将镜头移至最后巡检的田块，清除装备厂锚点标记以防后续选种厂直达跳过复位
         _invalidate_farm_camera_state(ctx)
 
+        if durations_dirty:
+            await _persist_observed_crop_durations_s(ctx, observed_crop_durations_s)
+        ctx.set_module_output(_FARM_FRESH_PLANTED_META_KEY, fresh_planted_meta)
+
         observed_growing_yield = lattice.growing_yield_by_crop(yield_per_plot)
         for c_k in (
             set(persisted_prior_growing.keys())
@@ -2620,6 +2901,40 @@ class FarmHarvestTask(BaseAutonomousTask):
         pre_harvest_empty = max(0, total_empty_after + planted_count_pass1 - harvested)
         locked_plots_skipped = 1 if lattice.locked_plot_num is not None else 0
         seed_tray_observed = bool(seed_stock)
+
+        unlocked_now = lattice.unlocked_plots()
+        next_mature_at_ms = lattice.earliest_mature_at_ms()
+        all_plots_known_growing = bool(
+            unlocked_now
+            and not preempted_mid_harvest
+            and total_empty_after == 0
+            and mature_full_blocked_count == 0
+            and next_mature_at_ms is not None
+            and all(
+                p.status in ("growing", "planted")
+                and p.mature_at_ms is not None
+                and int(p.mature_at_ms) > 0
+                for p in unlocked_now
+            )
+        )
+        await _persist_farm_next_mature_at(
+            ctx, next_mature_at_ms, now_ms=live_now_ms(ctx)  # type: ignore[arg-type]
+        )
+        ctx.set_module_output(
+            _FARM_SKIP_GATE_KEY,
+            {
+                "epoch": ctx.epoch,
+                "invalidated": False,
+                "all_plots_known_growing": all_plots_known_growing,
+                "next_mature_at_ms": next_mature_at_ms,
+                "plot_count": len(unlocked_now),
+                "crop_stock": dict(crop_stock),
+                "crop_full_flags": dict(crop_full_flags),
+                "seed_stock": dict(seed_stock),
+                "growing_yield": dict(growing_yield),
+                "farm_lattice": lattice,
+            },
+        )
 
         snap = FarmHarvestSnapshot(
             enabled=True,
@@ -2680,6 +2995,8 @@ class FarmHarvestTask(BaseAutonomousTask):
                 ),
                 "pass1_dynamic_crop_cap": dynamic_crop_cap,
                 "pass1_persisted_farm_plots": persisted_plots_map,
+                "next_mature_at_ms": next_mature_at_ms,
+                "all_plots_known_growing": all_plots_known_growing,
             },
         )
         if planted_records_pass1:
@@ -2797,7 +3114,9 @@ class FarmHarvestTask(BaseAutonomousTask):
         reason: WithdrawReason,
         session: Any = None,
     ) -> None:
-        _ = (reason, session)
+        if isinstance(session, Mapping) and session.get("skip_gate_hit"):
+            return
+        _ = reason
         _withdraw_farm_panel_common(
             ctx,
             shortage_label="task:farm:recover_shortage",
@@ -3424,14 +3743,56 @@ class FarmReplantTask(BaseAutonomousTask):
         used_strategy = "mixed_per_plot"
         panel_auto_returned = False
         next_plot_candidate = 0
+        observed_crop_durations_s = _load_observed_crop_durations_s(ctx)
+        durations_dirty = False
+        raw_fresh_meta = ctx.get_module_output(_FARM_FRESH_PLANTED_META_KEY)
+        fresh_planted_meta: dict[int, tuple[str, int]] = (
+            dict(raw_fresh_meta) if isinstance(raw_fresh_meta, Mapping) else {}
+        )
+        active_lattice_map: FarmLatticeState | None = (
+            ps.get("farm_lattice")
+            if isinstance(ps.get("farm_lattice"), FarmLatticeState)
+            else (
+                wave_state.get("farm_lattice")
+                if isinstance(wave_state.get("farm_lattice"), FarmLatticeState)
+                else None
+            )
+        )
 
         async def _record_planted_plots(
             crop_name: str,
             seed_item: str,
             count: int,
+            *,
+            post_header_text: str = "",
+            lattice_rec: Any = None,
         ) -> None:
-            nonlocal next_plot_candidate, saved_state
+            nonlocal next_plot_candidate, saved_state, durations_dirty
             ts_ms = live_now_ms(ctx)  # type: ignore[arg-type]
+            _pc, post_rem_s = _parse_growing_plot_info(post_header_text)
+            mature_at_ms: int | None = None
+            if post_rem_s > 0:
+                mature_at_ms = ts_ms + int(post_rem_s) * 1000
+                observed_crop_durations_s[crop_name] = int(post_rem_s)
+                durations_dirty = True
+                if lattice_rec is not None:
+                    fresh_planted_meta.pop(int(lattice_rec.plot_num), None)
+            elif observed_crop_durations_s.get(crop_name, 0) > 0:
+                mature_at_ms = ts_ms + int(observed_crop_durations_s[crop_name]) * 1000
+                if lattice_rec is not None:
+                    fresh_planted_meta[int(lattice_rec.plot_num)] = (crop_name, ts_ms)
+            elif lattice_rec is not None:
+                fresh_planted_meta[int(lattice_rec.plot_num)] = (crop_name, ts_ms)
+
+            if lattice_rec is not None:
+                lattice_rec.observed_at_ms = ts_ms
+                lattice_rec.mature_at_ms = mature_at_ms
+                lattice_rec.remaining_s = (
+                    max(0, int((mature_at_ms - ts_ms) // 1000))
+                    if mature_at_ms is not None
+                    else 0
+                )
+
             upsert_batch: dict[int, dict[str, Any]] = {}
             new_records: list[FarmPlantingRecord] = []
             for _ in range(count):
@@ -3439,11 +3800,14 @@ class FarmReplantTask(BaseAutonomousTask):
                     next_plot_candidate += 1
                 pidx = next_plot_candidate
                 occupied_indices.add(pidx)
-                upsert_batch[pidx] = {
+                row_payload: dict[str, Any] = {
                     "plotIndex": pidx,
                     "crop": crop_name,
                     "plantedAt": ts_ms,
                 }
+                if mature_at_ms is not None:
+                    row_payload["matureAt"] = mature_at_ms
+                upsert_batch[pidx] = row_payload
                 new_records.append(
                     FarmPlantingRecord(
                         plot_index=pidx,
@@ -3632,7 +3996,13 @@ class FarmReplantTask(BaseAutonomousTask):
                             live_red_full_crops.add(str(c_k))
                     rec.status = "planted"
                     rec.crop_name = crop_name
-                    await _record_planted_plots(crop_name, seed_item, 1)
+                    await _record_planted_plots(
+                        crop_name,
+                        seed_item,
+                        1,
+                        post_header_text=str(post_parsed.get("header_text") or ""),
+                        lattice_rec=rec,
+                    )
                     plan_cursor += 1
                     plot_planted = True
                     if auto_returned:
@@ -3941,7 +4311,12 @@ class FarmReplantTask(BaseAutonomousTask):
                         full_crops_set.add(str(c_k))
                         live_red_full_crops.add(str(c_k))
 
-                await _record_planted_plots(crop_name, seed_item, 1)
+                await _record_planted_plots(
+                    crop_name,
+                    seed_item,
+                    1,
+                    post_header_text=str(post_parsed.get("header_text") or ""),
+                )
 
                 if ctx.should_preempt():
                     remaining_planned = [
@@ -3972,6 +4347,57 @@ class FarmReplantTask(BaseAutonomousTask):
         )
         for c_k, c_cnt in planted_by_crop_now.items():
             merged_by_crop[c_k] = merged_by_crop.get(c_k, 0) + c_cnt
+
+        if durations_dirty:
+            await _persist_observed_crop_durations_s(ctx, observed_crop_durations_s)
+        ctx.set_module_output(_FARM_FRESH_PLANTED_META_KEY, fresh_planted_meta)
+
+        replant_next_mature_ms: int | None = None
+        if active_lattice_map is not None:
+            replant_next_mature_ms = active_lattice_map.earliest_mature_at_ms()
+        if replant_next_mature_ms is None:
+            persisted_after_map = dict(saved_state.get("farmPlots") or {})
+            plot_matures = [
+                int(v["matureAt"])
+                for v in persisted_after_map.values()
+                if isinstance(v, Mapping)
+                and v.get("matureAt") is not None
+                and not isinstance(v.get("matureAt"), bool)
+                and int(v["matureAt"]) > 0
+            ]
+            if plot_matures:
+                replant_next_mature_ms = min(plot_matures)
+        if replant_next_mature_ms is not None:
+            await _persist_farm_next_mature_at(
+                ctx, replant_next_mature_ms, now_ms=live_now_ms(ctx)  # type: ignore[arg-type]
+            )
+            wave_state["next_mature_at_ms"] = replant_next_mature_ms
+            if active_lattice_map is not None:
+                unlocked_after = active_lattice_map.unlocked_plots()
+                all_growing_after = bool(
+                    unlocked_after
+                    and not preempted_now
+                    and int(wave_state.get("remaining_empty", 0)) == 0
+                    and all(
+                        p.status in ("growing", "planted")
+                        and p.mature_at_ms is not None
+                        and int(p.mature_at_ms) > 0
+                        for p in unlocked_after
+                    )
+                )
+                prev_gate = ctx.get_module_output(_FARM_SKIP_GATE_KEY)
+                gate_dict = dict(prev_gate) if isinstance(prev_gate, Mapping) else {}
+                gate_dict.update(
+                    {
+                        "epoch": ctx.epoch,
+                        "invalidated": False,
+                        "all_plots_known_growing": all_growing_after,
+                        "next_mature_at_ms": replant_next_mature_ms,
+                        "plot_count": len(unlocked_after),
+                        "farm_lattice": active_lattice_map,
+                    }
+                )
+                ctx.set_module_output(_FARM_SKIP_GATE_KEY, gate_dict)
 
         replant_res = FarmReplantResult(
             enabled=True,

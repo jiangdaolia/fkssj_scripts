@@ -70,6 +70,9 @@ from backend.engine.modules.island.basic import (
     REAL_STATUS_LABELS,
     next_hosting_window_open_ms,
 )
+from backend.engine.modules.island.farm import (
+    invalidate_farm_progress_on_human_yield,
+)
 from backend.engine.protocol import EngineSink
 from backend.engine.safety_runtime import (
     STARTUP_GRACE_OVERLAY_LABEL,
@@ -88,6 +91,7 @@ from backend.engine.three_module_loop import (
     build_three_module_loop_policy,
     compute_shortest_production_wake_at_ms,
     resolve_earliest_factory_claim_ms as resolve_three_module_factory_claim_ms,
+    resolve_earliest_farm_mature_ms,
 )
 from backend.store.database import EngineWindowConflictError
 from backend.vision.artifacts import (
@@ -108,6 +112,8 @@ def default_platform_ports_factory() -> PlatformPorts:
 
 
 _FACTORY_PRODUCE_TASK_ID = "island.factory:produce"
+_FARM_HARVEST_TASK_ID = "island.farm:harvest"
+_FARM_REPLANT_TASK_ID = "island.farm:replant"
 
 
 def _default_clock_ms() -> int:
@@ -198,6 +204,7 @@ class _RealAccountSession:
     factory_progress_store: FactoryProgressStore | None = None
     factory_progress_restart_invalidated: bool = False
     anchor_stage_completed_at_ms: int | None = None
+    farm_stage_completed_at_ms: int | None = None
     last_overlay_signature: tuple[Any, ...] | None = None
 
     def set_wake_window(
@@ -781,10 +788,59 @@ class RealExecutionEngine:
             degraded_buildings=degraded_buildings,
         )
 
+    def _resolve_farm_earliest_mature_ms(
+        self, session: _RealAccountSession, *, now_ms: int
+    ) -> int | None:
+        """校验农田启用与任务暂停/降级门禁后，解析在田作物最早成熟时间戳。"""
+        ctx = session.modular_ctx
+        if ctx is None:
+            return None
+
+        desired_cfg = (
+            session.desired_config
+            if isinstance(session.desired_config, Mapping) and session.desired_config
+            else getattr(ctx, "desired_config", None)
+        )
+        if not isinstance(desired_cfg, Mapping):
+            return None
+        island_cfg = desired_cfg.get("island")
+        farm_cfg = island_cfg.get("farm") if isinstance(island_cfg, Mapping) else None
+        if not isinstance(farm_cfg, Mapping) or not bool(farm_cfg.get("enabled", False)):
+            return None
+
+        if session.scheduler is not None:
+            try:
+                harvest_view = session.scheduler.get_task_view(
+                    _FARM_HARVEST_TASK_ID, now_ms=now_ms
+                )
+            except KeyError:
+                harvest_view = None
+            if harvest_view is not None and harvest_view.state is TaskState.SUSPENDED:
+                return None
+            if (
+                harvest_view is None
+                and _FARM_HARVEST_TASK_ID in session.scheduler.paused_target_ids()
+            ):
+                return None
+
+        degradation = getattr(ctx, "degradation", None)
+        if degradation is not None:
+            if degradation.is_task_degraded(_FARM_HARVEST_TASK_ID):
+                return None
+            if degradation.is_building_degraded("农田"):
+                return None
+
+        rt_state = ctx.runtime_state if isinstance(ctx.runtime_state, Mapping) else None
+        return resolve_earliest_farm_mature_ms(
+            ctx,
+            runtime_state=rt_state,
+            now_ms=now_ms,
+        )
+
     def _compute_quiescent_cooldown_window(
         self, session: _RealAccountSession, *, now_ms: int
     ) -> tuple[str, int, int, int, int, str]:
-        """计算队列静止轮间冷却窗口：受控三模块循环取工厂最早到期时间（保底 5 分钟），否则走 PR #172 工厂到期/5~10 分钟策略。"""
+        """计算队列静止轮间冷却窗口：受控三模块循环取工厂与农田最早到期时间（保底 5 分钟），否则走工厂/农田到期与 5~10 分钟策略。"""
         cfg = self._scheduler_config
         policy = cfg.cycle_loop_policy
         if policy is not None and policy.use_shortest_production_wakeup:
@@ -808,11 +864,23 @@ class RealExecutionEngine:
                     session.modular_ctx,
                     runtime_state=rt_state,
                 )
+            earliest_farm_ms = self._resolve_farm_earliest_mature_ms(
+                session, now_ms=now_ms
+            )
+            if (
+                earliest_farm_ms is None
+                and session.farm_stage_completed_at_ms is not None
+            ):
+                earliest_farm_ms = self._resolve_farm_earliest_mature_ms(
+                    session, now_ms=session.farm_stage_completed_at_ms
+                )
             next_wake_at, _source = compute_shortest_production_wake_at_ms(
                 now_ms=now_ms,
                 earliest_production_ms=earliest_factory_ms,
                 fallback_cooldown_s=policy.fallback_cooldown_s,
                 anchor_stage_completed_at_ms=session.anchor_stage_completed_at_ms,
+                earliest_farm_ms=earliest_farm_ms,
+                farm_stage_completed_at_ms=session.farm_stage_completed_at_ms,
             )
             return (
                 "quiescent",
@@ -824,11 +892,21 @@ class RealExecutionEngine:
             )
 
         factory_due = self._resolve_factory_earliest_claim_ms(session, now_ms=now_ms)
-        if factory_due is not None:
+        farm_due_raw = self._resolve_farm_earliest_mature_ms(session, now_ms=now_ms)
+        farm_due = (
+            int(farm_due_raw)
+            if (farm_due_raw is not None and int(farm_due_raw) > int(now_ms))
+            else None
+        )
+        production_candidates = [
+            int(ts) for ts in (factory_due, farm_due) if ts is not None
+        ]
+        earliest_production_due = min(production_candidates) if production_candidates else None
+        if earliest_production_due is not None:
             floor_ms = now_ms + int(
                 round(max(1.0, float(cfg.factory_wakeup_min_cooldown_s)) * 1000.0)
             )
-            target_regular = max(floor_ms, int(factory_due))
+            target_regular = max(floor_ms, earliest_production_due)
             higher_due = (
                 session.scheduler.earliest_higher_priority_schedule_wake_ms(
                     reference_task_id=_FACTORY_PRODUCE_TASK_ID,
@@ -913,6 +991,7 @@ class RealExecutionEngine:
         if not session.factory_progress_restart_invalidated:
             session.factory_progress_restart_invalidated = True
             invalidate_factory_progress_on_restart(ctx, reason="engine_restart")
+            invalidate_farm_progress_on_human_yield(ctx, reason="engine_restart")
         if session.ledger is not None:
             session.ledger.bind_factory_progress_consumer(
                 build_factory_progress_consumer(ctx)
@@ -1215,6 +1294,9 @@ class RealExecutionEngine:
                             sess.factory_progress_store
                         )
                     invalidate_factory_progress_on_human_yield(
+                        sess.modular_ctx, reason="human_yield"
+                    )
+                    invalidate_farm_progress_on_human_yield(
                         sess.modular_ctx, reason="human_yield"
                     )
             self._sync_overlay_state(
@@ -2564,6 +2646,7 @@ class RealExecutionEngine:
             ):
                 ctx.factory_progress_store = session.factory_progress_store
             invalidate_factory_progress_on_human_yield(ctx, reason="human_yield")
+            invalidate_farm_progress_on_human_yield(ctx, reason="human_yield")
         session.scheduler.on_guard_recovered(
             now_ms=now_ms,
             clear_ephemeral_schedules=human_interrupted,
@@ -2587,6 +2670,7 @@ class RealExecutionEngine:
             self._compute_quiescent_cooldown_window(session, now_ms=now_ms)
         )
         session.anchor_stage_completed_at_ms = None
+        session.farm_stage_completed_at_ms = None
         session.pending_window_open_jitter_until_ms = None
         if increment_cycle:
             session.completed_cycles += 1
@@ -2675,6 +2759,7 @@ class RealExecutionEngine:
         async def _drain_wave_on_clean_hud(_round_idx: int) -> CycleContext:
             ctx, _ = self._refresh_context_for_snapshot(session, now_ms=self._now_ms())
             session.anchor_stage_completed_at_ms = None
+            session.farm_stage_completed_at_ms = None
             policy = self._scheduler_config.cycle_loop_policy
             anchor_task_ids = (
                 frozenset(policy.stage_task_ids(policy.wakeup_anchor_stage_index))
@@ -2706,6 +2791,8 @@ class RealExecutionEngine:
                 if rec is not None:
                     if anchor_task_ids and rec.task_id in anchor_task_ids:
                         session.anchor_stage_completed_at_ms = self._now_ms()
+                    if rec.task_id in (_FARM_HARVEST_TASK_ID, _FARM_REPLANT_TASK_ID):
+                        session.farm_stage_completed_at_ms = self._now_ms()
                     if state_box["drain_mode"] == "p0_lightweight":
                         state_box["executed_lightweight"].add(rec.task_id)
                         for peer_tid in rec.outcome.peer_outcomes:

@@ -52,6 +52,8 @@ class FarmLatticePlot:
     status: PlotStatus = "unknown"
     crop_name: str = ""
     remaining_s: int = 0
+    observed_at_ms: int = 0
+    mature_at_ms: int | None = None
 
 
 @dataclass
@@ -91,6 +93,17 @@ class FarmLatticeState:
 
     def growing_plots(self) -> list[FarmLatticePlot]:
         return [p for p in self.unlocked_plots() if p.status == "growing"]
+
+    def earliest_mature_at_ms(self) -> int | None:
+        """返回所有在田生长/新种地块中已知的最早成熟毫秒时间戳；无有效倒计时返回 None。"""
+        candidates = [
+            int(p.mature_at_ms)
+            for p in self.unlocked_plots()
+            if p.status in ("growing", "planted")
+            and p.mature_at_ms is not None
+            and int(p.mature_at_ms) > 0
+        ]
+        return min(candidates) if candidates else None
 
     def growing_yield_by_crop(self, yield_per_plot: int = 5) -> dict[str, int]:
         out: dict[str, int] = {}
