@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import math
 import re
+from collections.abc import Collection
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -833,6 +834,32 @@ def _sync_demand_priority(
     write_synced_demand_priority(merged, normalized_priority)
 
 
+def enforce_locked_schema_fields(
+    config: dict[str, Any],
+    assets: StaticAssetBundle,
+    *,
+    tabs: Collection[str] | None = None,
+    only_if_present: bool = False,
+) -> None:
+    """将 schema.json 中声明为 locked=True 的字段强制矫正为 lockedValue（如原子工厂双开关）。"""
+    allowed_tabs = set(tabs) if tabs is not None else None
+    for tab in assets.schema.get("tabs", []):
+        tab_key = str(tab.get("key", ""))
+        if allowed_tabs is not None and tab_key not in allowed_tabs:
+            continue
+        for grp in tab.get("groups", []):
+            for field in grp.get("fields", []):
+                if field.get("locked") is not True or "lockedValue" not in field:
+                    continue
+                path = str(field.get("path", ""))
+                if not path or path.startswith("@"):
+                    continue
+                parts = path.split(".")
+                if only_if_present and not _has_exact_path(config, parts):
+                    continue
+                _set_exact_path(config, parts, copy.deepcopy(field["lockedValue"]))
+
+
 def normalize_desired_config(
     raw_input: dict[str, Any],
     assets: StaticAssetBundle,
@@ -882,6 +909,9 @@ def normalize_desired_config(
         assets.editors,
         previous_config=previous_config,
     )
+
+    # 声明式锁定字段强兜底（如原子工厂闭环下永久锁定开启的 gain / produce）
+    enforce_locked_schema_fields(merged, assets)
 
     return merged
 

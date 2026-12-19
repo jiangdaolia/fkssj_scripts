@@ -700,10 +700,10 @@ async def test_quiescent_cooldown_falls_back_to_default_window_when_factory_inel
 
 
 @pytest.mark.asyncio
-async def test_quiescent_cooldown_p1_wakes_early_when_factory_enabled_but_produce_disabled(
+async def test_quiescent_cooldown_p1_wakes_early_when_factory_enabled_but_produce_slot_missing(
     tmp_path: Path,
 ) -> None:
-    """回归 1：factory.enabled=True 且 produce=False（island.factory:produce 不在槽位）时，P1 定时事件仍提前截断 45m 睡眠。"""
+    """回归 1：ADR-0024 下 factory_enabled=True & legacy produce=False 仍强锁定启用槽位；且即使 produce 槽位缺失，P1 定时事件仍按 fallback_tier=P2 提前截断 45m 睡眠。"""
     now_ms = _shanghai_ms(2026, 12, 18, 10, 0)
     factory_due = now_ms + 45 * 60_000
     p1_cargo_due = now_ms + 12 * 60_000
@@ -715,6 +715,10 @@ async def test_quiescent_cooldown_p1_wakes_early_when_factory_enabled_but_produc
         factory_enabled=True,
         factory_produce=False,
     )
+    # ADR-0024 强锁定：旧档案 produce=False 在总开关开启时仍自动矫正启用
+    assert "island.factory:produce" in session.scheduler._slots
+    # 模拟槽位缺失场景，验证 fallback_tier=P2 兜底不退化
+    session.scheduler._slots.pop("island.factory:produce")
     assert "island.factory:produce" not in session.scheduler._slots
 
     session.modular_ctx.factory_progress_state = _make_factory_progress_state(

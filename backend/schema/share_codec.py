@@ -14,6 +14,7 @@ from typing import Any
 from backend.schema.assets import StaticAssetBundle
 from backend.schema.normalizer import (
     apply_legacy_migrations,
+    enforce_locked_schema_fields,
     validate_and_finalize_desired_config,
 )
 from backend.schema.task_priorities import (
@@ -486,6 +487,9 @@ def export_config_share(
     sanitized_src = _sanitize_against_schema_node(
         migrated, share_schema["configSchema"], "", ignored_export
     )
+    enforce_locked_schema_fields(
+        sanitized_src, assets, tabs=selected_set, only_if_present=True
+    )
 
     _, delta_obj = _extract_sparse_delta_node(
         sanitized_src,
@@ -827,6 +831,9 @@ def _apply_companion_expansions_and_sync(
                                 order["excludeCityIds"] = []
                             if order.get("followPlayer") is None:
                                 order["followPlayer"] = ""
+
+    # 强制矫正本次导入所选页签内的声明式锁定字段（如旧分享码/补丁中的 gain=false / produce=false）
+    enforce_locked_schema_fields(reconstructed, assets, tabs=effective_tabs)
 
 
 def _format_value_text(

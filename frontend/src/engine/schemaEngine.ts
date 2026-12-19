@@ -897,6 +897,13 @@ export function migrateAndNormalizeDraftConfig(
 
   const merged = mergeWithDefaults(SCHEMA_DEFAULTS, data) as Record<string, any>
 
+  // 声明式锁定字段强兜底（如原子工厂闭环下永久锁定开启的 gain / produce）
+  for (const field of ALL_SCHEMA_FIELDS) {
+    if (field.locked && field.lockedValue !== undefined && !field.path.startsWith('@')) {
+      setByPathDirect(merged, field.path, field.lockedValue)
+    }
+  }
+
   // 同步工厂与农田需求优先级（空数组 [] 显式保留，不回填默认 12 项）
   const hasFac = Array.isArray(data.island?.factory?.demandPriority)
   const hasFarm = Array.isArray(data.island?.farm?.demandPriority)

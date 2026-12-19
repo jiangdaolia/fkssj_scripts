@@ -67,16 +67,16 @@ async def test_share_export_and_roundtrip_strips_private_fields_and_preserves_ex
             cfg_b = (await client.get(f"/api/game-accounts/{bid}/config")).json()["data"][
                 "desiredConfig"
             ]
-            default_produce = cfg_a["island"]["factory"]["produce"]
+            default_demand_produce = cfg_a["island"]["factory"]["demandProduce"]
             default_keep_stock = cfg_a["island"]["factory"]["keepStock"]
 
             # 源角色 A：
-            # - 在 island 页签中：island.factory.produce 保持默认值，island.factory.keepStock 改为 12，
+            # - 在 island 页签中：island.factory.demandProduce 保持默认值，island.factory.keepStock 改为 12，
             #   island.factory.demandPriority 改为 ["trade", "resident"]
             # - 配置了私有 proxy.fishManager.baseUrl（必须物理剥离）
             # - 在 world.cityWar（属于 cityWar 页签，非 world）和 world.pirate（属于 world 页签）均有改动
             # - 在 guild 页签有改动
-            cfg_a["island"]["factory"]["produce"] = default_produce
+            cfg_a["island"]["factory"]["demandProduce"] = default_demand_produce
             cfg_a["island"]["factory"]["keepStock"] = 12
             cfg_a["island"]["factory"]["demandPriority"] = ["trade", "resident"]
             cfg_a["island"]["factory"]["demandSpeedUpSources"] = ["trade"]
@@ -91,10 +91,10 @@ async def test_share_export_and_roundtrip_strips_private_fields_and_preserves_ex
             assert save_a.status_code == 200
 
             # 目标角色 B：
-            # - 在 island 页签中：island.factory.produce 改成了「非默认值」（!default_produce），keepStock 改为 55
+            # - 在 island 页签中：island.factory.demandProduce 改成了「非默认值」（!default_demand_produce），keepStock 改为 55
             # - 配置了自己的私有 proxy.fishManager.baseUrl（导入后必须完整保留 B 自己的 proxy！）
             # - 在未勾选的 guild / world / cityWar 页签中都有自定义值（导入 island+cityWar 时，guild & world 必须 100% 原样不动）
-            cfg_b["island"]["factory"]["produce"] = not default_produce
+            cfg_b["island"]["factory"]["demandProduce"] = not default_demand_produce
             cfg_b["island"]["factory"]["keepStock"] = 55
             cfg_b["proxy"]["fishManager"]["baseUrl"] = "https://private-proxy-b.example.com"
             cfg_b["guild"]["aidMode"] = "merit"
@@ -124,7 +124,7 @@ async def test_share_export_and_roundtrip_strips_private_fields_and_preserves_ex
             assert exp["schemaVersion"] == 1
 
             # 手工 raw-deflate 解码验证载荷严格符合规格：含 v/project/schemaVersion/tabs/delta，无 proxy/engine_binding，
-            # 无未勾选页签 (guild, world.pirate, world.trade)，且 delta 稀疏（不含等于默认值的 island.factory.produce）
+            # 无未勾选页签 (guild, world.pirate, world.trade)，且 delta 稀疏（不含等于默认值的 island.factory.demandProduce）
             raw_b64 = share_code.split(".", 1)[1]
             padded = raw_b64 + "=" * ((4 - len(raw_b64) % 4) % 4)
             decoded_json = json.loads(
@@ -141,7 +141,7 @@ async def test_share_export_and_roundtrip_strips_private_fields_and_preserves_ex
             assert "trade" not in decoded_json["delta"].get("world", {})
             assert decoded_json["delta"]["world"]["cityWar"]["enabled"] is True
             assert decoded_json["delta"]["island"]["factory"]["keepStock"] == 12
-            assert "produce" not in decoded_json["delta"]["island"]["factory"]
+            assert "demandProduce" not in decoded_json["delta"]["island"]["factory"]
 
             # 可读 JSON 导出同样强制物理剥离 proxy 与 engine_binding，仅包含所选页签子树
             json_export = exp["jsonPayload"]
@@ -175,8 +175,8 @@ async def test_share_export_and_roundtrip_strips_private_fields_and_preserves_ex
             assert prev["changeCount"] >= 3
 
             merged = prev["mergedConfig"]
-            # 核心不变量 1：导出方在所选页签内保持默认值的 island.factory.produce 必须将目标角色 B 准确复位回默认值
-            assert merged["island"]["factory"]["produce"] is default_produce
+            # 核心不变量 1：导出方在所选页签内保持默认值的 island.factory.demandProduce 必须将目标角色 B 准确复位回默认值
+            assert merged["island"]["factory"]["demandProduce"] is default_demand_produce
             assert merged["island"]["factory"]["keepStock"] == 12
             assert merged["island"]["factory"]["demandPriority"] == ["trade", "resident"]
             assert merged["island"]["farm"]["demandPriority"] == ["trade", "resident"]
@@ -197,10 +197,15 @@ async def test_share_export_and_roundtrip_strips_private_fields_and_preserves_ex
             changed_paths = {
                 ch["path"]: ch for grp in prev["groups"] for ch in grp["changes"]
             }
-            assert "island.factory.produce" in changed_paths
-            assert changed_paths["island.factory.produce"]["oldValue"] is (not default_produce)
-            assert changed_paths["island.factory.produce"]["newValue"] is default_produce
-            assert changed_paths["island.factory.produce"]["isResetToDefault"] is True
+            assert "island.factory.demandProduce" in changed_paths
+            assert changed_paths["island.factory.demandProduce"]["oldValue"] is (
+                not default_demand_produce
+            )
+            assert (
+                changed_paths["island.factory.demandProduce"]["newValue"]
+                is default_demand_produce
+            )
+            assert changed_paths["island.factory.demandProduce"]["isResetToDefault"] is True
             assert "island.factory.keepStock" in changed_paths
             assert changed_paths["island.factory.keepStock"]["oldValue"] == 55
             assert changed_paths["island.factory.keepStock"]["newValue"] == 12
@@ -461,11 +466,11 @@ async def test_batch_patch_isolates_conflicting_accounts_notifies_running_engine
             id_conflict = role_conflict["id"]
             id_ok_stop = role_ok_stopped["id"]
 
-            # 设置 role_ok_running 的 island.factory.produce = False（保存为 v2），用于一并验证所选页签先重置为默认树再叠加 delta
+            # 设置 role_ok_running 的 island.factory.demandProduce = True（保存为 v2），用于一并验证所选页签先重置为默认树再叠加 delta
             cfg_run = (await client.get(f"/api/game-accounts/{id_ok_run}/config")).json()["data"][
                 "desiredConfig"
             ]
-            cfg_run["island"]["factory"]["produce"] = False
+            cfg_run["island"]["factory"]["demandProduce"] = True
             assert (
                 await client.put(
                     f"/api/game-accounts/{id_ok_run}/config", json={"desiredConfig": cfg_run}
@@ -529,7 +534,7 @@ async def test_batch_patch_isolates_conflicting_accounts_notifies_running_engine
             }
             by_id = {item["accountId"]: item for item in p_data["results"]}
             assert by_id[id_ok_run]["status"] == "ready"
-            assert by_id[id_ok_run]["changeCount"] == 2  # produce 复位为默认 True + keepStock 改为 45
+            assert by_id[id_ok_run]["changeCount"] == 2  # demandProduce 复位为默认 False + keepStock 改为 45
             assert by_id[id_ok_stop]["status"] == "ready"
             assert by_id[id_conflict]["status"] == "conflict"
             assert "retainMinLevel" in by_id[id_conflict]["error"]
@@ -569,11 +574,12 @@ async def test_batch_patch_isolates_conflicting_accounts_notifies_running_engine
 
             assert res_by_id[99999]["success"] is False
 
-            # 验证仅运行中且校验通过的 id_ok_run 收到了真实引擎热通知（evt-history 产生 #v3 热更新事件，停机号仍为离线），且 island 页签未包含在补丁内的 produce 已复位为默认 True
+            # 验证仅运行中且校验通过的 id_ok_run 收到了真实引擎热通知（evt-history 产生 #v3 热更新事件，停机号仍为离线），且 island 页签未包含在补丁内的 demandProduce 已复位为默认 False、锁定开关 produce 恒定为 True
             ok_run_cfg = (await client.get(f"/api/game-accounts/{id_ok_run}/config")).json()["data"][
                 "desiredConfig"
             ]
             assert ok_run_cfg["island"]["factory"]["keepStock"] == 45
+            assert ok_run_cfg["island"]["factory"]["demandProduce"] is False
             assert ok_run_cfg["island"]["factory"]["produce"] is True
 
             ok_run_hist = (

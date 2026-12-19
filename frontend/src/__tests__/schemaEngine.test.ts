@@ -220,6 +220,56 @@ describe('Schema 声明式引擎、双向同步、@派生、NFKC 搜索与最小
     expect(serializeHostingTimeMask(toggled)).toBe('08:30-11:00')
   })
 
+  it('工厂自动领取与自动生产开关声明永久锁定开启，前端草稿归一化强兜底旧 false 值且保留总开关与禁用列表自由编辑 (ADR-0024)', () => {
+    const enabledField = FIELD_BY_PATH.get('island.factory.enabled')
+    const gainField = FIELD_BY_PATH.get('island.factory.gain')
+    const produceField = FIELD_BY_PATH.get('island.factory.produce')
+    const disabledField = FIELD_BY_PATH.get('island.factory.disabledFactories')
+
+    expect(enabledField?.locked).toBeFalsy()
+    expect(disabledField?.locked).toBeFalsy()
+
+    expect(gainField?.locked).toBe(true)
+    expect(gainField?.lockedValue).toBe(true)
+    expect(gainField?.notice).toContain('原子工厂')
+    expect(gainField?.tooltip).toContain('离开')
+
+    expect(produceField?.locked).toBe(true)
+    expect(produceField?.lockedValue).toBe(true)
+    expect(produceField?.notice).toContain('原子工厂')
+    expect(produceField?.tooltip).toContain('恒定开启')
+
+    const migratedEnabled = migrateAndNormalizeDraftConfig({
+      island: {
+        factory: {
+          enabled: true,
+          gain: false,
+          produce: false,
+          disabledFactories: ['材料厂'],
+        },
+      },
+    })
+    expect(migratedEnabled.island.factory.enabled).toBe(true)
+    expect(migratedEnabled.island.factory.gain).toBe(true)
+    expect(migratedEnabled.island.factory.produce).toBe(true)
+    expect(migratedEnabled.island.factory.disabledFactories).toEqual(['材料厂'])
+
+    const migratedDisabled = migrateAndNormalizeDraftConfig({
+      island: {
+        factory: {
+          enabled: false,
+          gain: false,
+          produce: false,
+          disabledFactories: [],
+        },
+      },
+    })
+    expect(migratedDisabled.island.factory.enabled).toBe(false)
+    expect(migratedDisabled.island.factory.gain).toBe(true)
+    expect(migratedDisabled.island.factory.produce).toBe(true)
+    expect(migratedDisabled.island.factory.disabledFactories).toEqual([])
+  })
+
   it('严格派生「全量零隐藏 + 尚未实现」规范文案（覆盖 67 分组、12 需求源、联盟复合部分实现与保守空态回退）', () => {
     const mockCaps = buildFallbackAccountCapabilities('mock')
     const conservativeRealFallback = buildFallbackAccountCapabilities('wechat_vision')
