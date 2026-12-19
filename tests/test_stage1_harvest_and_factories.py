@@ -66,7 +66,13 @@ def _base_stage1_config() -> dict:
     return {
         "island": {
             "farm": {"enabled": True, "harvest": True, "plantingEnabled": True, "plantMode": "demand"},
-            "factory": {"enabled": True, "gain": True, "produce": True, "demandProduce": True},
+            "factory": {
+                "enabled": True,
+                "gain": True,
+                "produce": True,
+                "demandProduce": True,
+                "disabledFactories": ["军工厂"],
+            },
         }
     }
 
@@ -137,7 +143,8 @@ async def test_stage1_dynamic_factory_loop_closes_on_start_building_for_13_and_1
     # 1. Farm panel frame + post-harvest orthogonal transition (withdraw reuses _FARM_LAST_FRAME_KEY)
     frames.append(("farm_panel", _make_panel_frame(tpl_store, (55, 95, 65))))
     frames.append(("farm_panel_post", _make_panel_frame(tpl_store, (55, 95, 65))))
-    # 2. Factory ring frames + post-claim verification frame for fac_0 + closing + withdraw frame
+    # 2. HUD frame for basic materials fact + Factory ring frames + post-claim frame for fac_0 + closing + withdraw
+    frames.append(("hud_basic", _make_clean_hud_frame(tpl_store)))
     ring_with_close = [*building_ring, building_ring[0]]
     for idx, _title in enumerate(ring_with_close):
         frames.append((f"fac_{idx}", _make_panel_frame(tpl_store, (60 + idx % 10, 70, 110))))
@@ -180,13 +187,16 @@ async def test_stage1_dynamic_factory_loop_closes_on_start_building_for_13_and_1
         fid = f"fac_{idx}"
         bundle.ocr.register(fid, "factory_title", [OcrLine(title, 0.99)])
         if idx == 0:
-            # 起点 金属厂：有 可领取 成品，点击后 fac_0_claimed 气泡消退，库存 粗铁 14/50，在产 2 槽，且首槽 3秒 触发动态秒产自校准
+            # 起点 金属厂：ADR-0024 离厂单次收气泡铁律——先在 fac_0 观测库存/非空队列（粗铁 x2，剩余 15秒 >=5s 0等待判非空），
+            # 切离金属厂前唯一 1 次点击可领取气泡进入 fac_0_claimed 刷出 粗铁 14/50，且绝不误判秒产
             bundle.ocr.register(fid, "factory_claimable", [OcrLine("可领取", 0.99)])
             bundle.ocr.register(
                 fid,
                 "factory_detail",
                 [OcrLine("粗铁", 0.99), OcrLine("库存: 13/50", 0.99)],
             )
+            bundle.ocr.register(fid, "factory_queue", [OcrLine("粗铁 x2", 0.98)])
+            bundle.ocr.register(fid, "factory_slot1_countdown", [OcrLine("15秒", 0.99)])
             bundle.ocr.register("fac_0_claimed", "factory_title", [OcrLine(title, 0.99)])
             bundle.ocr.register("fac_0_claimed", "factory_claimable", [])
             bundle.ocr.register(
@@ -195,7 +205,7 @@ async def test_stage1_dynamic_factory_loop_closes_on_start_building_for_13_and_1
                 [OcrLine("粗铁", 0.99), OcrLine("库存: 14/50", 0.99)],
             )
             bundle.ocr.register("fac_0_claimed", "factory_queue", [OcrLine("粗铁 x2", 0.98)])
-            bundle.ocr.register("fac_0_claimed", "factory_slot1_countdown", [OcrLine("3秒", 0.99)])
+            bundle.ocr.register("fac_0_claimed", "factory_slot1_countdown", [OcrLine("15秒", 0.99)])
         elif "饰品厂" in title:
             bundle.ocr.register(
                 fid,
@@ -266,7 +276,7 @@ async def test_stage1_dynamic_factory_loop_closes_on_start_building_for_13_and_1
     )
     await ctx.hydrate_persisted_state()
     await run_module_task_unit(farm_mod, "island.farm:harvest", ctx)
-    await run_module_task_unit(factory_mod, "island.factory:collect", ctx)
+    await run_module_task_unit(factory_mod, "island.factory:produce", ctx)
     await run_module_task_unit(
         bldg_mod, "island.building:collector", ctx, enforce_hud_gates=True
     )
@@ -335,6 +345,7 @@ async def test_stage1_degrades_displaced_building_locally_and_continues_remainin
 
     frames = [
         ("farm_panel", _make_panel_frame(tpl_store, (55, 95, 65))),
+        ("hud_basic", _make_clean_hud_frame(tpl_store)),
         ("fac_0", _make_panel_frame(tpl_store, (60, 70, 110))),  # 金属厂
         ("fac_bad", _make_panel_frame(tpl_store, (62, 72, 112))),  # 位移/未知标题建筑
         ("fac_2", _make_panel_frame(tpl_store, (64, 74, 114))),  # 材料厂
@@ -400,7 +411,7 @@ async def test_stage1_degrades_displaced_building_locally_and_continues_remainin
     )
     await ctx.hydrate_persisted_state()
     await run_module_task_unit(farm_mod, "island.farm:harvest", ctx)
-    await run_module_task_unit(factory_mod, "island.factory:collect", ctx)
+    await run_module_task_unit(factory_mod, "island.factory:produce", ctx)
     await run_module_task_unit(
         bldg_mod, "island.building:collector", ctx, enforce_hud_gates=True
     )

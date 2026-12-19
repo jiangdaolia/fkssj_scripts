@@ -342,11 +342,6 @@ def _observe_building_panel_queue(
                 frame.frame_bgr, green_cells, ordered_recipes
             )
     else:
-        for rec_node in ordered_recipes:
-            if rec_node.unlock_level is None or (
-                level is not None and rec_node.unlock_level <= level
-            ):
-                bldg_unlocked.add(rec_node.item)
         detail_lines = ocr_roi(
             ctx, latest_frame, fac.FACTORY_DETAIL_ROI, roi_name="factory_detail"  # type: ignore[arg-type]
         )
@@ -361,6 +356,21 @@ def _observe_building_panel_queue(
         obs_cap = fac.parse_detail_stock_cap(detail_lines)
         if obs_cap is not None:
             bldg_stock_cap = obs_cap
+        if official_name == "选种厂" and ordered_recipes:
+            inferred_seed_unlocked = {
+                item
+                for item in bldg_stock
+                if item in ctx.recipes
+                and ctx.recipes[item].building_official == "选种厂"
+            }
+            if inferred_seed_unlocked:
+                bldg_unlocked.update(inferred_seed_unlocked)
+        if not bldg_unlocked:
+            for rec_node in ordered_recipes:
+                if rec_node.unlock_level is None or (
+                    level is not None and rec_node.unlock_level <= level
+                ):
+                    bldg_unlocked.add(rec_node.item)
 
     slot_items: list[str | None] | None = None
     bldg_in_progress: dict[str, int] = {}

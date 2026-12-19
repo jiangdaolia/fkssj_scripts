@@ -264,6 +264,14 @@ def _service_special_building_wave1(
     else:
         cur_free = DEFAULT_QUEUE_CAPACITY
 
+    # 用本建筑实时观测队列替换旧波次残留的 in_progress_by_item，防止已完工队列跨波次泄漏导致漏补产
+    for r_node in bldg_ordered:
+        runtime.in_progress_by_item.pop(r_node.item, None)
+    for q_it in existing_sp_slots:
+        runtime.in_progress_by_item[q_it] = (
+            runtime.in_progress_by_item.get(q_it, 0) + 1
+        )
+
     if not produce_allowed:
         runtime.free_slots_by_building[official_name] = cur_free
         runtime.buildings_out[official_name] = FactoryPass2BuildingResult(
@@ -343,7 +351,7 @@ def _snapshot_regular_building_stock(
     runtime.record_building_stock_snapshot(official_name, merged, observed_cap)
 
 
-def run_wave1_ring_and_instant_convergence(
+async def run_wave1_ring_and_instant_convergence(
     runtime: UnifiedProduceRuntime,
     navigator: _FactoryRingNavigator,
 ) -> None:
@@ -367,6 +375,18 @@ def run_wave1_ring_and_instant_convergence(
         frame = navigator.frame
 
         if official_name is None:
+            bad_label = navigator.raw_title or f"未知生产建筑#{step_idx + 1}"
+            if runtime.ctx.safety is not None:
+                await runtime.ctx.safety.report_building_degraded(
+                    bad_label,
+                    module_card="工厂",
+                    reason=(
+                        f"生产建筑 < / > 遍历第 {step_idx + 1} 步未能识别合法常驻工厂标题"
+                        f"（OCR={navigator.raw_title!r}），已局部降级跳过"
+                    ),
+                    stage="task_factory_produce",
+                    frame_bgr=frame.frame_bgr,
+                )
             if start_official is None and step_idx == 0:
                 break
             continue
@@ -417,7 +437,10 @@ def run_wave1_ring_and_instant_convergence(
         )
         need_inspect_cells = (
             runtime.first_pass_uncalibrated
-            or (official_name not in runtime.stage1_factories)
+            or (
+                official_name not in runtime.state.dynamic.buildings
+                and official_name not in runtime.stage1_factories
+            )
         )
         prev_dyn_bldg = runtime.state.dynamic.buildings.get(official_name)
         preserved_next_claim_ms: int | None = None
@@ -545,6 +568,11 @@ def run_wave1_ring_and_instant_convergence(
             obs_tuple = _expand_queue_slots(
                 slot_items, bldg_in_progress, queue_occupied=queue_occupied
             )
+            for r_node in bldg_ordered:
+                runtime.in_progress_by_item.pop(r_node.item, None)
+            for it_k, it_cnt in bldg_in_progress.items():
+                if it_cnt > 0:
+                    runtime.in_progress_by_item[it_k] = it_cnt
             now_dis_ms = runtime.ctx.now_ms()
             if (
                 warm_known_blocked
@@ -685,6 +713,8 @@ def run_wave1_ring_and_instant_convergence(
                         runtime.effective_instant_items.discard(slot1_head)
 
         # (1.4) 依据最终判空结果分流：非空厂记账 vs 空厂秒产 OCR 复核闭环
+        for r_node in bldg_ordered:
+            runtime.in_progress_by_item.pop(r_node.item, None)
         if queue_occupied > 0:
             obs_tuple = _expand_queue_slots(
                 slot_items, bldg_in_progress, queue_occupied=queue_occupied
@@ -696,9 +726,8 @@ def run_wave1_ring_and_instant_convergence(
             runtime.empty_buildings.discard(official_name)
             runtime.slot1_blocked_buildings.add(official_name)
             for it_k, it_cnt in bldg_in_progress.items():
-                runtime.in_progress_by_item[it_k] = max(
-                    runtime.in_progress_by_item.get(it_k, 0), it_cnt
-                )
+                if it_cnt > 0:
+                    runtime.in_progress_by_item[it_k] = it_cnt
 
             now_rec_ms = runtime.ctx.now_ms()
             if (

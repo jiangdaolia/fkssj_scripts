@@ -5,7 +5,7 @@
 六端口离线回放接缝（`PlatformPorts`）下，覆盖全部 4 条核心端到端路径与安全红线全局审计：
 
 - **路径 A（控制台集成全托管闲时滚满 → 双满仓静默稳态）**：
-  无外部请求时 `island.farm:replant` 严格在 `P3` 执行且零点击复用同波次 `island.factory:collect`
+  无外部请求时 `island.farm:replant` 严格在 `P3` 执行且零点击复用同波次 `island.factory:produce`
   产出的选种厂前置事实（绝不重复进厂）；选种厂实机同款 `"39.94万/1700"` 绿洲原种解析与
   三层产能分配（优先喂饱未满仓农田 → 再将全部已解锁作物种子均衡轮补至 `50/50`）；农田按低库存
   均衡混种至满仓（含动态上限 `seed_stock_cap × 5` + 左上角红条双判与在田生长块数 `× 5` 抵扣），
@@ -897,7 +897,6 @@ async def test_e2e_path_a_console_managed_idle_fill_to_dual_full_quiescence(
             assert sess.modular_ctx is not None
             exec_order = list(sess.modular_ctx.executed_tasks)
             assert exec_order.index("island.farm:harvest") < exec_order.index("island.farm:replant")
-            assert exec_order.index("island.factory:collect") < exec_order.index("island.farm:replant")
             assert exec_order.index("island.factory:produce") < exec_order.index("island.farm:replant")
 
             # 严格校验集成态零点击复用同波次 FACT_FACTORY_SNAPSHOT，绝不走单座选种厂原语重复进厂
@@ -1764,7 +1763,7 @@ def test_e2e_integration_regression_guards() -> None:
             "seed_stock_cap": 60,
         },
         scope=FactScope.WAVE,
-        producer_task_id="island.factory:collect",
+        producer_task_id="island.factory:produce",
         observed_at_ms=1_000_000,
         day_key="2026-06-15",
         epoch="ep-guard",

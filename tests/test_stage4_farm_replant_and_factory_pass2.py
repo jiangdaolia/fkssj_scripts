@@ -246,7 +246,7 @@ async def _run_modular_stage4(
             "free_slots_by_building": dict(s02.stage1.free_slots_by_building),
         },
         scope=FactScope.WAVE,
-        producer_task_id="island.factory:collect",
+        producer_task_id="island.factory:produce",
         observed_at_ms=bundle.clock.now_ms(),
         day_key=s02.day_key,
     )

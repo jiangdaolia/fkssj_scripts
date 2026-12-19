@@ -144,7 +144,7 @@ async def execute_unified_factory_produce(
     )
 
     # 第 1 波：首圈全厂巡检（< 5s 判空 + 空厂秒产 OCR 复核 + 选种/兵工厂原地处理）+ 跨厂秒产收敛
-    run_wave1_ring_and_instant_convergence(runtime, navigator)
+    await run_wave1_ring_and_instant_convergence(runtime, navigator)
 
     # 第 2 波：面板内纯内存离线规划 + 按时长从短到长零回头执行 + 非空不变量闭环
     if not runtime.preempted_now and not runtime.no_change_limit_hit:

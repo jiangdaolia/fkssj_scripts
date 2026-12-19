@@ -99,7 +99,6 @@ async def test_core_economy_5_modules_register_8_task_descriptors_and_evaluate_e
 
     assert [t.task_id for t in reg.bootstrap_tasks()] == [
         "island.farm:harvest",
-        "island.factory:collect",
     ]
     assert [t.task_id for t in reg.schedulable_tasks()] == [
         "island.farm:replant",
@@ -159,7 +158,8 @@ async def test_core_economy_5_modules_register_8_task_descriptors_and_evaluate_e
     assert prod_t.default_tier is PriorityTier.P2
     assert prod_t.finish_scope is FinishScope.CYCLE
     assert prod_t.supplies_categories == ("crafted",)
-    assert any(r.fact_key == FACT_FACTORY_SNAPSHOT for r in prod_t.requires_facts)
+    assert any(p.fact_key == FACT_FACTORY_SNAPSHOT for p in prod_t.provides_facts)
+    assert not any(r.fact_key == FACT_FACTORY_SNAPSHOT for r in prod_t.requires_facts)
     assert prod_t.preemptible is True
 
     # 2. 资格评估：关闭贸易开关、农田补种开关，且今日联盟募兵(5/5)与居民订单(40/40)已达上限
@@ -197,7 +197,7 @@ async def test_core_economy_5_modules_register_8_task_descriptors_and_evaluate_e
 
     assert "island.cargo:berth_1" not in active_ids
     assert "island.farm:replant" not in active_ids
-    assert boot_ids == {"island.farm:harvest", "island.factory:collect"}
+    assert boot_ids == {"island.farm:harvest"}
 
     guild_view = scheduler.get_task_view("guild.order:recruit")
     assert guild_view.state is TaskState.FINISHED
@@ -387,7 +387,7 @@ async def test_cargo_three_berths_merged_port_visit_whole_ship_wake_and_single_b
         "island.factory:snapshot",
         {"stock": dict(ledger.stock)},
         scope=FactScope.WAVE,
-        producer_task_id="island.factory:collect",
+        producer_task_id="island.factory:produce",
         observed_at_ms=bundle.clock.now_ms(),
     )
 
@@ -518,7 +518,7 @@ async def test_cargo_three_berths_merged_port_visit_whole_ship_wake_and_single_b
         "island.factory:snapshot",
         {"stock": dict(ledger_iso.stock)},
         scope=FactScope.WAVE,
-        producer_task_id="island.factory:collect",
+        producer_task_id="island.factory:produce",
         observed_at_ms=bundle_iso.clock.now_ms(),
     )
 
@@ -779,7 +779,7 @@ async def test_guild_and_resident_progress_driven_multi_round_instant_loop_caps_
         "island.factory:snapshot",
         {"stock": dict(raw_abundant)},
         scope=FactScope.WAVE,
-        producer_task_id="island.factory:collect",
+        producer_task_id="island.factory:produce",
         observed_at_ms=bundle_g.clock.now_ms(),
     )
 
@@ -797,7 +797,7 @@ async def test_guild_and_resident_progress_driven_multi_round_instant_loop_caps_
         "island.factory:snapshot",
         {"stock": dict(raw_abundant)},
         scope=FactScope.WAVE,
-        producer_task_id="island.factory:collect",
+        producer_task_id="island.factory:produce",
         observed_at_ms=bundle_g.clock.now_ms(),
     )
 
@@ -955,7 +955,7 @@ async def test_guild_and_resident_progress_driven_multi_round_instant_loop_caps_
         "island.factory:snapshot",
         {"stock": {"小麦种子": 4, "酒精": 10, **raw_abundant}},
         scope=FactScope.WAVE,
-        producer_task_id="island.factory:collect",
+        producer_task_id="island.factory:produce",
         observed_at_ms=bundle_r.clock.now_ms(),
     )
 
@@ -1025,6 +1025,7 @@ async def test_farm_and_factory_bootstrap_bounded_cascades_ocr_override_and_five
         "farm_mature": 1,
         "farm_empty": 2,
         "corn_seeds": 0,
+        "fac_stock": {"衣服": 0, "布匹": 0, "玉米种子": 0, "小麦种子": 0},
     }
 
     bundle = build_offline_platform_ports(
@@ -1086,8 +1087,14 @@ async def test_farm_and_factory_bootstrap_bounded_cascades_ocr_override_and_five
             ui_state["fac_step"] += 1
         elif "select_recipe:" in label:
             ui_state["selected_recipe"] = label.rsplit(":", 1)[-1]
-        elif "stage4:instant_claim:" in label and label.endswith(":玉米种子"):
-            ui_state["corn_seeds"] += 1
+        elif ":produce:" in label:
+            prod_item = label.rsplit(":", 1)[-1]
+            if prod_item in ui_state["fac_stock"]:
+                ui_state["fac_stock"][prod_item] += 1
+            if prod_item == "衣服":
+                ui_state["fac_stock"]["布匹"] = max(0, ui_state["fac_stock"]["布匹"] - 1)
+            if prod_item == "玉米种子":
+                ui_state["corn_seeds"] += 1
         elif "open_port" in label:
             ui_state["screen"] = "trade_port"
         elif "load_all_b1" in label:
@@ -1145,16 +1152,17 @@ async def test_farm_and_factory_bootstrap_bounded_cascades_ocr_override_and_five
             title = ring[ui_state["fac_step"] % len(ring)]
             if roi_name == "factory_title":
                 return [OcrLine(title, 0.99)]
-            if roi_name == "factory_detail" and ui_state["fac_phase"] == "collect":
+            if roi_name == "factory_detail":
                 if "服装作坊" in title:
-                    return [OcrLine("衣服: 0", 0.99)]
+                    return [OcrLine(f"衣服: {ui_state['fac_stock']['衣服']}", 0.99)]
                 if "材料厂" in title:
-                    return [OcrLine("布匹: 0", 0.99)]
+                    return [OcrLine(f"布匹: {ui_state['fac_stock']['布匹']}", 0.99)]
                 if "选种厂" in title:
-                    return [OcrLine("玉米种子: 0", 0.99), OcrLine("小麦种子: 0", 0.99)]
-            if roi_name == "factory_queue" and ui_state["fac_phase"] == "collect":
-                if "选种厂" in title:
-                    return [OcrLine("玉米种子 x1", 0.99)]
+                    return [
+                        OcrLine(f"玉米种子: {ui_state['corn_seeds']}", 0.99),
+                        OcrLine(f"小麦种子: {ui_state['fac_stock']['小麦种子']}", 0.99),
+                    ]
+            if roi_name == "factory_queue":
                 return []
             if roi_name == "factory_slot1_countdown":
                 if "选种厂" in title or ui_state["fac_phase"] == "produce":
@@ -1261,19 +1269,22 @@ async def test_farm_and_factory_bootstrap_bounded_cascades_ocr_override_and_five
     steps = await scheduler.drain_until_quiescent(ctx, max_steps=30)
     executed_ids = [s.task_id for s in steps]
 
-    # 1. 按需 bootstrap 建账在前且刷至 fresh（工厂快照作为强前置事实优先或与农田收割共同完成建账）
-    assert set(executed_ids[:2]) == {"island.farm:harvest", "island.factory:collect"}
+    # 1. 按需前置建账与单原子工厂闭环在消费需求之前产出快照，且刷至 fresh
+    assert "island.farm:harvest" in executed_ids
+    assert "island.factory:produce" in executed_ids
+    assert executed_ids.index("island.factory:produce") < executed_ids.index("guild.order:recruit")
     assert scheduler.ledger_freshness == "fresh"
     fac_fact = scheduler.fact_store.get_fact(FACT_FACTORY_SNAPSHOT)
     assert fac_fact is not None and "玉米种子" in set(
         (fac_fact.value or {}).get("observed_instant_items") or ()
     )
 
-    # 2. 有界级联验证：
-    #    - island.factory:produce 仅派发 1 次，但在该次内部由材料厂秒产布匹(+2)触发 <=1 趟定向补排服装作坊秒产出衣服×2！
-    #    - island.farm:replant 共派发 2 次（首访无种子种 0 块 + 选种厂秒产玉米种子(+2)后回唤补种 1 次种下 2 块玉米，绝不第 2 次回唤）！
+    # 2. 单原子工厂闭环与有界级联验证（ADR-0024）：
+    #    - island.factory:produce 仅派发 1 次（单次 HUD 进出同时产出 FACT_FACTORY_SNAPSHOT，并在该次内部由材料厂
+    #      秒产布匹(+2)触发定向补排服装作坊秒产出衣服×2 + 选种厂原地顺手秒产玉米种子×2）！
+    #    - island.farm:replant 直接消费选种厂已备好的 2 颗玉米种子，1 次完成全部 2 块玉米补种，无多余空跑！
     assert executed_ids.count("island.factory:produce") == 1
-    assert executed_ids.count("island.farm:replant") == 2
+    assert executed_ids.count("island.farm:replant") == 1
     assert scheduler.is_quiescent is True
 
     # 3. 核验库存、在田产额与持久化农田地块台账
@@ -2091,11 +2102,20 @@ async def test_medium_duration_tasks_soft_preemption_checkpoints_safe_exit_and_a
         observed_at_ms=bundle_rest.clock.now_ms(),
         day_key=ctx_rest.day_key,
     )
+    # 预先注入同波次工厂快照，聚焦 2a/2b/2c/2d 四类任务的软抢占与恢复验证
+    sched_rest.fact_store.set_fact(
+        FACT_FACTORY_SNAPSHOT,
+        {
+            "factories": {},
+            "visited_buildings": ("材料厂",),
+            "free_slots_by_building": {"材料厂": 6},
+        },
+        scope=FactScope.WAVE,
+        producer_task_id="island.factory:produce",
+        observed_at_ms=bundle_rest.clock.now_ms(),
+        day_key=ctx_rest.day_key,
+    )
     await sched_rest.hydrate(ctx_rest)
-
-    # 先跑完 bootstrap: island.factory:collect
-    b_rec = await sched_rest.step_once(ctx_rest)
-    assert b_rec is not None and b_rec.task_id == "island.factory:collect"
 
     # 2a. 贸易 1 号泊位：装完第 1 箱即命中软抢占退回干净 HUD -> 跑 P0 -> 恢复装完第 2 箱发船
     p0_rest.wake_at_ms = bundle_rest.clock.now_ms() + 50_000

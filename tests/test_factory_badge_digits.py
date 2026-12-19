@@ -408,12 +408,12 @@ def test_blur_low_contrast_and_dark_occlusion_trigger_safe_fallback() -> None:
     assert res_map[(0, 2)].reason in ("low_contrast", "uncertain_zero_region")
 
 
-def _run_collect_integration_scenario(
+def _run_produce_scan_integration_scenario(
     *,
     blur_col: int | None = None,
     include_seed_factory: bool = True,
 ) -> tuple[dict[str, Any], list[Any]]:
-    """构造带真实字模合成绿格的 FactoryCollectTask 首遍建账集成测试。"""
+    """构造带真实字模合成绿格的 FactoryProduceTask 首遍建账集成测试。"""
     templates = load_factory_digit_templates()
     tpl_store = VisionTemplateStore()
     hud_frame = synthesize_clean_hud_frame(tpl_store)
@@ -452,8 +452,11 @@ def _run_collect_integration_scenario(
     cfg = load_static_asset_bundle().clone_default_desired_config()
     cfg["island"]["factory"]["enabled"] = True
     cfg["island"]["factory"]["gain"] = True
-    cfg["island"]["factory"]["produce"] = False
-    cfg["island"]["factory"]["disabledFactories"] = ["军工厂"]
+    cfg["island"]["factory"]["produce"] = True
+    cfg["island"]["factory"]["keepStock"] = 0
+    cfg["island"]["factory"]["freshWaterStock"] = 0
+    cfg["island"]["factory"]["seedRestock"] = False
+    cfg["island"]["factory"]["disabledFactories"] = ["种子厂", "军工厂"]
 
     mod = factory_mod.IslandFactoryModule()
     reg = ModuleRegistry([mod])
@@ -525,13 +528,14 @@ def _run_collect_integration_scenario(
     runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
     rep = asyncio.run(
         runner.run_task_unit(
-            reg.get_task_unit("island.factory:collect"),
+            reg.get_task_unit("island.factory:produce"),
             harness.ctx,
             no_deps=True,
+            inject_stock={"木材": 2000, "塑料": 2000},
         )
     )
     assert rep.ok is True
-    snap = harness.ctx.get_module_output("island.factory:collect")
+    snap = harness.ctx.fact_store.get_value(factory_mod.FACT_FACTORY_SNAPSHOT)
     assert isinstance(snap, dict)
     inspect_clicks = [
         c for c in harness.bundle.raw_input.clicks if "inspect_recipe:" in c.label
@@ -539,9 +543,9 @@ def _run_collect_integration_scenario(
     return snap, inspect_clicks
 
 
-def test_factory_collect_zero_clicks_on_high_confidence_and_preserves_stock_caps() -> None:
-    """FactoryCollectTask 在高置信画面下 0 点击绿格读出全厂库存，且零点击拿齐 stock_cap 与 seed_stock_cap。"""
-    snap, inspect_clicks = _run_collect_integration_scenario(
+def test_factory_produce_zero_clicks_on_high_confidence_and_preserves_stock_caps() -> None:
+    """FactoryProduceTask 在高置信画面下 0 点击绿格读出全厂库存，且零点击拿齐 stock_cap 与 seed_stock_cap。"""
+    snap, inspect_clicks = _run_produce_scan_integration_scenario(
         blur_col=None, include_seed_factory=True
     )
     assert inspect_clicks == []
@@ -558,13 +562,13 @@ def test_factory_collect_zero_clicks_on_high_confidence_and_preserves_stock_caps
     assert snap["seed_stock_cap"] == 60
 
 
-def test_factory_collect_clicks_only_blurred_cell_for_detail_card_fallback() -> None:
-    """FactoryCollectTask 当其中 1 格故意模糊遮挡时，仅点击那 1 格读详情卡兜底。"""
-    snap, inspect_clicks = _run_collect_integration_scenario(
+def test_factory_produce_clicks_only_blurred_cell_for_detail_card_fallback() -> None:
+    """FactoryProduceTask 当其中 1 格故意模糊遮挡时，仅点击那 1 格读详情卡兜底。"""
+    snap, inspect_clicks = _run_produce_scan_integration_scenario(
         blur_col=2, include_seed_factory=False
     )
     assert len(inspect_clicks) == 1
-    assert inspect_clicks[0].label == "task_collect:inspect_recipe:材料厂:粗纸"
+    assert inspect_clicks[0].label == "task_produce:inspect_recipe:材料厂:粗纸"
 
     mat_snap = snap["factories"]["材料厂"]
     assert mat_snap.stock == {"布匹": 12, "长绳": 0, "粗纸": 50}
@@ -1128,9 +1132,10 @@ def test_first_pass_empty_building_instant_topup_then_zero_click_badge_scan() ->
     runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
     rep = asyncio.run(
         runner.run_task_unit(
-            reg.get_task_unit("island.factory:collect"),
+            reg.get_task_unit("island.factory:produce"),
             harness.ctx,
             no_deps=True,
+            inject_stock={"木材": 2000, "塑料": 2000},
         )
     )
     assert rep.ok is True
@@ -1141,7 +1146,7 @@ def test_first_pass_empty_building_instant_topup_then_zero_click_badge_scan() ->
     ]
     assert inspect_clicks == []
 
-    snap = harness.ctx.get_module_output("island.factory:collect")
+    snap = harness.ctx.fact_store.get_value(factory_mod.FACT_FACTORY_SNAPSHOT)
     assert isinstance(snap, dict)
     sw_snap = snap["factories"]["海水提取厂"]
     assert sw_snap.stock == {"淡水": 50, "海藻泥": 12, "黏土": 0, "食盐": 44}

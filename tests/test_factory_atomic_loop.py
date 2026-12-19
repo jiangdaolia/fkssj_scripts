@@ -15,7 +15,9 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from backend.engine.core.contracts import TaskOutcomeStatus
+import pytest
+
+from backend.engine.core.contracts import FinishScope, TaskOutcomeStatus
 from backend.engine.core.registry import ModuleRegistry
 from backend.engine.factory_progress_bridge import (
     build_factory_progress_consumer,
@@ -42,7 +44,7 @@ def _run_produce_unit(
     inject_stock: dict[str, int] | None = None,
     inject_demands: dict[str, int] | None = None,
 ) -> Any:
-    """在 Seam 1 直接通过内核执行器驱动 `FactoryProduceTask`（不依赖旧 `island.factory:collect` 预置快照）。"""
+    """在 Seam 1 直接通过内核执行器驱动 `FactoryProduceTask`（单原子任务，无独立前置 collect 任务）。"""
     if inject_stock:
         harness.ledger.set_inventory_snapshot(stock=dict(inject_stock))
     if inject_demands:
@@ -155,7 +157,7 @@ def _build_atomic_factory_sim(
                 "free_slots_by_building": {},
             },
             scope=FactScope.WAVE,
-            producer_task_id="island.factory:collect",
+            producer_task_id="island.factory:produce",
             observed_at_ms=harness.ctx.now_ms(),
             day_key=harness.ctx.day_key,
             epoch=harness.ctx.epoch,
@@ -385,7 +387,7 @@ def test_atomic_single_hud_entry_publishes_snapshot_independently_and_on_step0_s
         FACT_FACTORY_SNAPSHOT,
         {"factories": {}, "visited_buildings": (), "free_slots_by_building": {}},
         scope=FactScope.WAVE,
-        producer_task_id="island.factory:collect",
+        producer_task_id="island.factory:produce",
         observed_at_ms=harness.ctx.now_ms(),
         day_key=harness.ctx.day_key,
         epoch=harness.ctx.epoch,
@@ -859,3 +861,149 @@ def test_non_empty_invariants_all_four_execution_guarantees() -> None:
     assert rep4.outcome.status is TaskOutcomeStatus.COMPLETED
     assert len(sim4["queues"]["建材厂"]) >= 1
     assert [it for it, _ in sim4["queues"]["材料厂"]] == ["长绳"]
+
+
+@pytest.mark.asyncio
+async def test_full_scheduler_downstream_hard_consumers_pull_single_atomic_produce_and_card_projection() -> None:
+    """Issue #183 验收：全量调度器下下游硬依赖消费者拉起单一原子 island.factory:produce（绝不反抢占）、
+    整轮仅进出 HUD 1 次、直接消费快照、卡片投影完整，且三模块循环阶段与工厂5m/农田+2m唤醒无回归。"""
+    from backend.engine.core import (
+        BaseAutonomousTask,
+        BaseGameplayModule,
+        CycleContext,
+        FactRequirement,
+        ModuleDescriptor,
+        PriorityTier,
+        TaskDescriptor,
+        TaskExecutionDraft,
+        TaskRole,
+        TaskScheduler,
+    )
+    from backend.engine.three_module_loop import (
+        DEFAULT_FARM_WAKEUP_DELAY_S,
+        THREE_MODULE_ORDERED_STAGES,
+        compute_shortest_production_wake_at_ms,
+    )
+
+    observed_by_consumers: dict[str, dict[str, Any]] = {}
+
+    class _ConsumerStub(BaseAutonomousTask):
+        def __init__(self, task_id: str, demand_source: str | None, tier: PriorityTier, hard: bool) -> None:
+            self.descriptor = TaskDescriptor(
+                task_id=task_id,
+                display_name=task_id,
+                role=TaskRole.CONSUMER if demand_source else TaskRole.PRODUCER,
+                default_tier=tier,
+                default_order=20,
+                demand_source=demand_source,
+                supplies_categories=("crop",) if not demand_source else (),
+                requires_facts=(FactRequirement(fact_key=FACT_FACTORY_SNAPSHOT, hard=hard),),
+                leaves_clean_hud=False,
+            )
+
+        async def execute(self, ctx, *, entry, session=None) -> TaskExecutionDraft:
+            _ = (entry, session)
+            fact = ctx.fact_store.get_fact(FACT_FACTORY_SNAPSHOT) if ctx.fact_store is not None else None
+            assert fact is not None
+            observed_by_consumers[self.descriptor.task_id] = {
+                "producer": fact.producer_task_id,
+                "factories": sorted((fact.value or {}).get("factories", {}).keys()),
+            }
+            return TaskExecutionDraft.completed(
+                finish_scope=FinishScope.CYCLE,
+                claimed_made_progress=False,
+                verified_noop=True,
+                verified_noop_reason="verified snapshot consumption",
+            )
+
+    class _ConsumerMod(BaseGameplayModule):
+        def __init__(self, module_id: str, unit: BaseAutonomousTask) -> None:
+            self.descriptor = ModuleDescriptor(module_id=module_id, target_card="工厂", domain="island")
+            self.units = (unit,)
+
+    _prod_unit, _reg, harness, sim = _build_atomic_factory_sim(
+        ring=[("材料厂", 2), ("建材厂", 1)],
+        initial_stock={"碎布": 5000, "海藻": 5000, "木材": 5000, "废金属": 5000, "塑料": 5000, "布匹": 48, "长绳": 10, "木板": 10},
+        item_real_durations_s={"布匹": 0.0, "长绳": 600.0, "木板": 600.0},
+        keep_stock=50,
+        inject_pre_snapshot=False,
+    )
+    cycle_ctx = CycleContext.for_snapshot(
+        account_id=harness.ctx.account_id,
+        epoch=harness.ctx.epoch,
+        desired_config=harness.ctx.desired_config,
+        projection=harness.ctx.projection,
+        sink=harness.ctx.sink,
+        ports=harness.bundle.ports,
+        daily_ledger={},
+        runtime_state={},
+        clock_fn=harness.bundle.clock.now_ms,
+        now_ms=harness.bundle.clock.now_ms(),
+    )
+    cycle_ctx.post_click_settle_s = 0.0
+    cycle_ctx.fact_store = harness.ctx.fact_store
+    cycle_ctx.ledger = harness.ledger
+    cycle_ctx.factory_progress_state = resolve_factory_progress_state(harness.ctx)
+    fp = cycle_ctx.factory_progress_state
+    fp.permanent.permanent_instant_items.add("布匹")
+    fp.daily.day_key = cycle_ctx.day_key
+    fp.daily.non_instant_calibrated_day_key = cycle_ctx.day_key
+    fp.daily.unlocked_items_by_building = {"材料厂": ("布匹", "长绳"), "建材厂": ("木板",)}
+    fp.daily.daily_non_instant_items.update({"长绳", "木板"})
+    fp.daily.observed_effective_durations_s.update({"长绳": 600.0, "木板": 600.0})
+
+    fac_mod = IslandFactoryModule()
+    reg = ModuleRegistry(
+        [
+            fac_mod,
+            _ConsumerMod("guild.order", _ConsumerStub("guild.order:recruit", "guild", PriorityTier.P1, True)),
+            _ConsumerMod("island.resident", _ConsumerStub("island.resident:deliver", "resident", PriorityTier.P1, True)),
+            _ConsumerMod("island.farm", _ConsumerStub("island.farm:replant", None, PriorityTier.P3, False)),
+        ]
+    )
+    harness.ledger.set_inventory_snapshot(stock=dict(sim["stock"]))
+    scheduler = TaskScheduler(
+        registry=reg,
+        ledger=harness.ledger,
+        fact_store=cycle_ctx.fact_store,
+        clock_fn=harness.bundle.clock.now_ms,
+    )
+    await scheduler.hydrate(cycle_ctx)
+    steps = await scheduler.drain_until_quiescent(cycle_ctx, max_steps=15)
+    exec_ids = [s.task_id for s in steps]
+
+    # 1. 下游硬依赖消费者自动拉起单一原子 island.factory:produce，且未被 P1 消费者反抢占
+    assert exec_ids[0] == "island.factory:produce"
+    assert exec_ids.count("island.factory:produce") == 1
+    assert sim["hud_enter_count"] == 1
+    assert sim["hud_exit_count"] == 1
+
+    # 2. 联盟募兵、居民订单、农田均直接消费 island.factory:produce 产出的 FACT_FACTORY_SNAPSHOT
+    for consumer_id in ("guild.order:recruit", "island.resident:deliver", "island.farm:replant"):
+        assert observed_by_consumers[consumer_id]["producer"] == "island.factory:produce"
+        assert observed_by_consumers[consumer_id]["factories"] == ["建材厂", "材料厂"]
+
+    # 3. 工厂卡片投影完整无回归（不依赖任何旧 collect 输出）
+    card = fac_mod.build_card(cycle_ctx)
+    assert card.card_name == "工厂"
+    assert card.overview is not None
+    assert len(card.overview["factories"]) == 2
+    assert card.latest is not None and "工厂排产完成" in card.latest["title"]
+
+    # 4. 三模块循环工厂阶段收口为单一任务，工厂 5m 底线与农田独立 +2m 唤醒完全正确
+    assert THREE_MODULE_ORDERED_STAGES[1] == ("island.factory:produce",)
+    base_ms = 1_766_000_000_000
+    wake_fac, src_fac = compute_shortest_production_wake_at_ms(
+        now_ms=base_ms,
+        earliest_production_ms=base_ms + 120_000,
+        factory_min_next_visit_at_ms=base_ms + 300_000,
+    )
+    assert (wake_fac, src_fac) == (base_ms + 300_000, "factory_shortest")
+    wake_farm, src_farm = compute_shortest_production_wake_at_ms(
+        now_ms=base_ms,
+        earliest_production_ms=base_ms + 600_000,
+        factory_min_next_visit_at_ms=base_ms + 300_000,
+        earliest_farm_ms=base_ms + 60_000,
+    )
+    assert DEFAULT_FARM_WAKEUP_DELAY_S == 120.0
+    assert (wake_farm, src_farm) == (base_ms + 180_000, "farm_shortest")

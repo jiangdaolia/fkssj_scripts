@@ -1135,7 +1135,7 @@ async def test_stage4_checks_recipe_detail_ocr_stock_cap_and_materials_before_cl
             "visited_buildings": ("材料厂",),
         },
         scope=FactScope.WAVE,
-        producer_task_id="island.factory:collect",
+        producer_task_id="island.factory:produce",
         observed_at_ms=bundle.clock.now_ms(),
         day_key="2025-12-13",
     )
@@ -1598,7 +1598,7 @@ def test_factory_and_farm_cards_project_native_tables_matching_log_module_card_s
             "visited_buildings": ("材料厂",),
         },
         scope=FactScope.WAVE,
-        producer_task_id="island.factory:collect",
+        producer_task_id="island.factory:produce",
         observed_at_ms=now_ms,
         day_key="2025-12-13",
     )

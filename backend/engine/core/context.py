@@ -470,6 +470,19 @@ class CycleContext:
     ) -> dict[str, int]:
         clean_id = str(module_id or "").strip()
         ts = self.now_ms()
+        if self.sink is None:
+            rt = dict(self.runtime_state) if isinstance(self.runtime_state, Mapping) else {}
+            mod_cds = dict(rt.get("moduleCooldowns") or {})
+            cur = {} if replace else dict(mod_cds.get(clean_id) or {})
+            for k, v in patch.items():
+                if v is None:
+                    cur.pop(str(k), None)
+                else:
+                    cur[str(k)] = int(v)
+            mod_cds[clean_id] = cur
+            rt["moduleCooldowns"] = mod_cds
+            self.runtime_state = rt
+            return cur
         updated = await self.sink.update_module_cooldowns(
             self.account_id,
             clean_id,
