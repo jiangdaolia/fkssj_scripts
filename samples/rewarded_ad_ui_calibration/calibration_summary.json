@@ -1,0 +1,556 @@
+{
+  "ticket": "#166",
+  "canvas_ref": {
+    "width": 894,
+    "height": 1674,
+    "title_bar_h": 88
+  },
+  "daily_limits_truth_table": {
+    "welfare.adShop:claim": {
+      "items": 6,
+      "per_item_daily": 1,
+      "total_daily": 6,
+      "cooldown_s": 0,
+      "reset_tz": "Asia/Shanghai 00:00",
+      "settlement_modal": true
+    },
+    "hero.adRecruit:claim": {
+      "daily": 3,
+      "cooldown_s": 0,
+      "reset_tz": "Asia/Shanghai 00:00",
+      "settlement_modal": true
+    },
+    "antique.adRecruit:claim": {
+      "daily": 3,
+      "cooldown_s": 0,
+      "reset_tz": "Asia/Shanghai 00:00",
+      "settlement_modal": true
+    },
+    "battle.trial:ad_sweep": {
+      "dungeons": 3,
+      "per_dungeon_daily": 1,
+      "total_daily": 3,
+      "cooldown_s": 0,
+      "reset_tz": "Asia/Shanghai 00:00",
+      "settlement_modal": false,
+      "prereq_free_sweep_daily_per_dungeon": 1
+    },
+    "battle.stage.adAfk:claim": {
+      "daily": 1,
+      "cooldown_s": 0,
+      "reset_tz": "Asia/Shanghai 00:00",
+      "settlement_modal": true,
+      "prereq_afk_timer_lt_s": 60
+    }
+  },
+  "domains": {
+    "welfare.adShop": {
+      "nav_primary_base_only": [
+        {
+          "step": "open_trade_port_shortcut",
+          "pt": [
+            65.0,
+            1010.0
+          ]
+        },
+        {
+          "step": "close_trade_port_verified",
+          "anchor": "trade_close_x",
+          "pt": [
+            830.0,
+            255.0
+          ]
+        },
+        {
+          "step": "drag_to_shop",
+          "from": [
+            680.0,
+            520.0
+          ],
+          "to": [
+            180.0,
+            1040.0
+          ]
+        },
+        {
+          "step": "click_shop_platform",
+          "pt": [
+            415.0,
+            895.0
+          ]
+        },
+        {
+          "step": "click_tab2_adshop",
+          "pt": [
+            383.5,
+            458.0
+          ]
+        }
+      ],
+      "nav_fallback_taskboard": [
+        {
+          "step": "open_task_clipboard",
+          "pt": [
+            62.0,
+            1390.0
+          ]
+        },
+        {
+          "step": "click_discount_shop_goto_safe",
+          "pt": [
+            725.0,
+            837.0
+          ],
+          "clearance_right_col_px": 30.0
+        },
+        {
+          "step": "click_shop_platform",
+          "pt": [
+            415.0,
+            895.0
+          ]
+        },
+        {
+          "step": "click_tab2_adshop",
+          "pt": [
+            383.5,
+            458.0
+          ]
+        }
+      ],
+      "context_proof_anchors": {
+        "tab1_roi": [
+          40,
+          430,
+          240,
+          485
+        ],
+        "tab2_roi": [
+          280,
+          430,
+          485,
+          485
+        ],
+        "tab_active_hsv_s_delta_min": 50.0,
+        "measured_discount_tab1_tab2_s": [
+          147.1,
+          66.3
+        ],
+        "measured_adshop_tab1_tab2_s": [
+          67.8,
+          150.3
+        ],
+        "footer_vip_roi": [
+          130,
+          1545,
+          770,
+          1620
+        ],
+        "footer_vip_keyword": "跳过广告特权",
+        "negative_exclude_keywords": [
+          "免费刷新",
+          "4折",
+          "6折",
+          "8折"
+        ]
+      },
+      "cards_2x3": [
+        {
+          "key": "legendHeroShard",
+          "name": "传说英雄万能碎片",
+          "card_roi": [
+            40,
+            545,
+            295,
+            865
+          ],
+          "btn_bbox": [
+            87,
+            784,
+            249,
+            849
+          ],
+          "safe_click_pt": [
+            168.0,
+            816.0
+          ],
+          "sold_out_roi": [
+            60,
+            745,
+            275,
+            855
+          ]
+        },
+        {
+          "key": "legendSkillBook",
+          "name": "传说技能书",
+          "card_roi": [
+            315,
+            545,
+            575,
+            865
+          ],
+          "btn_bbox": [
+            365,
+            784,
+            527,
+            849
+          ],
+          "safe_click_pt": [
+            446.0,
+            816.0
+          ],
+          "sold_out_roi": [
+            335,
+            745,
+            555,
+            855
+          ]
+        },
+        {
+          "key": "heroExp",
+          "name": "英雄经验",
+          "card_roi": [
+            595,
+            545,
+            855,
+            865
+          ],
+          "btn_bbox": [
+            642,
+            784,
+            805,
+            849
+          ],
+          "safe_click_pt": [
+            695.0,
+            816.0
+          ],
+          "clearance_right_col_px": 60.0,
+          "sold_out_roi": [
+            615,
+            745,
+            835,
+            855
+          ]
+        },
+        {
+          "key": "petExp",
+          "name": "海兽经验",
+          "card_roi": [
+            40,
+            885,
+            295,
+            1205
+          ],
+          "btn_bbox": [
+            87,
+            1125,
+            249,
+            1190
+          ],
+          "safe_click_pt": [
+            168.0,
+            1158.0
+          ],
+          "sold_out_roi": [
+            60,
+            1085,
+            275,
+            1195
+          ]
+        },
+        {
+          "key": "speedup",
+          "name": "加速器",
+          "card_roi": [
+            315,
+            885,
+            575,
+            1205
+          ],
+          "btn_bbox": [
+            365,
+            1125,
+            527,
+            1190
+          ],
+          "safe_click_pt": [
+            446.0,
+            1158.0
+          ],
+          "sold_out_roi": [
+            335,
+            1085,
+            555,
+            1195
+          ]
+        },
+        {
+          "key": "blueprint",
+          "name": "建筑蓝图",
+          "card_roi": [
+            595,
+            885,
+            855,
+            1205
+          ],
+          "btn_bbox": [
+            642,
+            1125,
+            805,
+            1190
+          ],
+          "safe_click_pt": [
+            695.0,
+            1158.0
+          ],
+          "clearance_right_col_px": 60.0,
+          "clearance_farm_vip_px": 55.2,
+          "sold_out_roi": [
+            615,
+            1085,
+            835,
+            1195
+          ]
+        }
+      ]
+    },
+    "hero_and_antique.adRecruit": {
+      "panel_group": "hero_recruit_panel",
+      "nav": {
+        "bottom_hero_tab_pt": [
+          220.0,
+          1610.0
+        ],
+        "hero_recruit_enter_safe_pt": [
+          560.0,
+          1558.0
+        ],
+        "hero_recruit_enter_clearance_factory_vip_px": 80.0,
+        "bottom_tab_hero_safe_pt": [
+          515.0,
+          1555.0
+        ],
+        "bottom_tab_hero_clearance_factory_vip_px": 35.0,
+        "bottom_tab_antique_safe_pt": [
+          640.0,
+          1555.0
+        ],
+        "bottom_tab_antique_clearance_resident_refresh_px": 90.0
+      },
+      "tv_trigger": {
+        "diff_bbox_0of3_vs_3of3": [
+          25,
+          420,
+          150,
+          589
+        ],
+        "tv_icon_roi": [
+          25,
+          420,
+          150,
+          525
+        ],
+        "count_ocr_roi": [
+          15,
+          515,
+          165,
+          600
+        ],
+        "safe_click_pt": [
+          88.0,
+          490.0
+        ]
+      },
+      "panel_anchors": {
+        "hero_tab_roi": [
+          300,
+          1495,
+          535,
+          1595
+        ],
+        "antique_tab_roi": [
+          575,
+          1495,
+          815,
+          1595
+        ],
+        "hero_active_v_vs_inactive": [
+          197.4,
+          134.4
+        ],
+        "antique_active_v_vs_inactive": [
+          201.6,
+          132.9
+        ],
+        "hero_pity_roi": [
+          210,
+          1010,
+          690,
+          1085
+        ],
+        "hero_keywords": [
+          "再招募",
+          "传说品质英雄",
+          "招募10次"
+        ],
+        "antique_keywords": [
+          "再搜集",
+          "史诗品质藏品",
+          "搜集10次"
+        ]
+      }
+    },
+    "battle.trial": {
+      "nav": {
+        "challenge_bottom_tab_pt": [
+          505.0,
+          1610.0
+        ],
+        "trial_drawer_entry_pt": [
+          404.0,
+          1430.0
+        ],
+        "tabs_safe_pts": {
+          "heroExp": {
+            "pt": [
+              515.0,
+              1560.0
+            ],
+            "clearance_factory_vip_px": 35.0
+          },
+          "forge": {
+            "pt": [
+              630.0,
+              1560.0
+            ],
+            "clearance_px": 100.0
+          },
+          "petExp": {
+            "pt": [
+              780.0,
+              1500.0
+            ],
+            "clearance_resident_refresh_px": 15.0,
+            "clearance_right_col_px": 35.0
+          }
+        }
+      },
+      "top_row_three_states": {
+        "sweep_btn_roi": [
+          650,
+          595,
+          870,
+          705
+        ],
+        "green_free_btn_bbox": [
+          674,
+          610,
+          860,
+          685
+        ],
+        "green_free_safe_edge_pt": [
+          670.0,
+          650.0
+        ],
+        "green_free_safe_radius_px": 2.0,
+        "purple_bubble_hsv_bbox": [
+          545,
+          563,
+          671,
+          629
+        ],
+        "purple_bubble_detect_roi": [
+          535,
+          548,
+          672,
+          636
+        ],
+        "purple_bubble_safe_click_pt": [
+          600.0,
+          600.0
+        ],
+        "purple_bubble_clearance_diamond_btn_px": 75.0,
+        "state_signatures": {
+          "state1_free_unexhausted": {
+            "green_px_min": 6000,
+            "blue_px_max": 500,
+            "purple_px_max": 300
+          },
+          "state2_purple_ad_ready": {
+            "green_px_max": 500,
+            "blue_px_min": 8000,
+            "purple_px_min": 800,
+            "ocr_keyword": "免费"
+          },
+          "state3_diamond_exhausted": {
+            "green_px_max": 500,
+            "blue_px_min": 8000,
+            "purple_px_max": 200
+          }
+        }
+      }
+    },
+    "battle.stage.adAfk": {
+      "nav": {
+        "stage_bottom_tab_pt": [
+          85.0,
+          1610.0
+        ],
+        "hangup_tv_pt": [
+          95.0,
+          1300.0
+        ],
+        "free_claim_btn_pt": [
+          628.0,
+          1353.0
+        ],
+        "close_modal_anchor": "hangup_close_x",
+        "close_modal_pt": [
+          822.0,
+          355.0
+        ]
+      },
+      "context_proof_anchors": {
+        "title_roi": [
+          320,
+          315,
+          570,
+          395
+        ],
+        "title_keyword": "挂机奖励",
+        "timer_roi": [
+          140,
+          1195,
+          720,
+          1260
+        ],
+        "hangup_close_x_score_observed": 0.9919
+      },
+      "ad_2h_bubble": {
+        "purple_bbox": [
+          675,
+          1251,
+          822,
+          1315
+        ],
+        "detect_roi": [
+          660,
+          1235,
+          840,
+          1330
+        ],
+        "safe_click_pt": [
+          712.0,
+          1295.0
+        ],
+        "clearance_farm_vip_px": 29.7,
+        "clearance_right_col_px": 43.0,
+        "available_purple_px_observed": 2153,
+        "exhausted_purple_px_observed": 0,
+        "ocr_keyword": "2小时收益"
+      }
+    }
+  }
+}
