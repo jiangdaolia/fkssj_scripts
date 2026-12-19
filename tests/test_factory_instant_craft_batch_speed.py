@@ -622,10 +622,13 @@ def test_idle_restock_batch_six_clicks_single_claim_respects_affordable() -> Non
     labels = [c.label for c in harness.bundle.raw_input.clicks]
     produce_clicks = [lb for lb in labels if "stage4:produce:材料厂:布匹" in lb]
     select_clicks = [lb for lb in labels if "select_recipe:材料厂:布匹" in lb]
-    claim_clicks = [lb for lb in labels if "batch_instant_claim:材料厂:布匹" in lb]
+    batch_claim_clicks = [lb for lb in labels if "batch_instant_claim:材料厂:布匹" in lb]
+    leave_claim_clicks = [lb for lb in labels if "claim_before_leave:材料厂" in lb]
     assert len(produce_clicks) == 6
     assert len(select_clicks) == 1
-    assert len(claim_clicks) == 1
+    # ADR-0024 离厂单次收气泡铁律：批量补秒产过程 0 次点气泡，离厂前点击收口
+    assert len(batch_claim_clicks) == 0
+    assert len(leave_claim_clicks) >= 1
 
 
 def test_idle_restock_batch_soft_preempt_stops_within_click_window() -> None:
@@ -906,11 +909,13 @@ def test_paced_instant_craft_fourteen_items_single_claim_no_double_deduction_and
     labels = [c.label for c in harness.bundle.raw_input.clicks]
     select_clicks = [lb for lb in labels if "select_recipe:金属厂:粗铁" in lb]
     produce_clicks = [lb for lb in labels if "stage4:produce:金属厂:粗铁" in lb]
-    claim_clicks = [lb for lb in labels if "batch_instant_claim:金属厂:粗铁" in lb]
+    batch_claim_clicks = [lb for lb in labels if "batch_instant_claim:金属厂:粗铁" in lb]
+    leave_claim_clicks = [lb for lb in labels if "claim_before_leave:金属厂" in lb]
 
     assert len(select_clicks) == 1
     assert len(produce_clicks) == 14
-    assert len(claim_clicks) == 1
+    assert len(batch_claim_clicks) == 0
+    assert len(leave_claim_clicks) >= 1
 
     # 离线虚拟时钟下每次点击间隔确定性为 0.6s（落于 [0.45, 0.75]）
     assert len(produce_times) == 14
@@ -1060,7 +1065,8 @@ def test_paced_instant_craft_soft_preempt_claims_bubble_while_human_yield_zero_c
     )
     soft_labels = [c.label for c in harness_soft.bundle.raw_input.clicks]
     assert len([lb for lb in soft_labels if "stage4:produce:材料厂:布匹" in lb]) == 3
-    assert len([lb for lb in soft_labels if "batch_instant_claim:材料厂:布匹" in lb]) == 1
+    assert len([lb for lb in soft_labels if "batch_instant_claim:材料厂:布匹" in lb]) == 0
+    assert len([lb for lb in soft_labels if "claim_before_leave:材料厂" in lb]) == 1
     assert rep_soft.pipeline_report is not None
     assert rep_soft.pipeline_report.outcome.status.value == "preempted"
     assert harness_soft.ledger.stock["布匹"] == 3
@@ -1682,9 +1688,11 @@ def test_empty_queue_boundary_probe_shortest_first_propagates_and_stops_on_first
     labels = [c.label for c in harness.bundle.raw_input.clicks]
     cloth_selects = [lb for lb in labels if "select_recipe:材料厂:布匹" in lb]
     cloth_batch_claims = [lb for lb in labels if "batch_instant_claim:材料厂:布匹" in lb]
-    # 布匹全程 0 额外选格（探测选 1 次 + 补满 already_selected=True），补满仅 1 下收气泡！
+    cloth_leave_claims = [lb for lb in labels if "claim_before_leave:材料厂" in lb]
+    # 布匹全程 0 额外选格（探测选 1 次 + 补满 already_selected=True），过程 0 次点气泡，离厂前统一收口
     assert len(cloth_selects) == 1
-    assert len(cloth_batch_claims) == 1
+    assert len(cloth_batch_claims) == 0
+    assert len(cloth_leave_claims) >= 1
 
     assert "布匹" in fp.permanent.permanent_instant_items
     assert "长绳" in fp.daily.daily_non_instant_items
@@ -1868,8 +1876,10 @@ def test_empty_queue_boundary_probe_fills_known_instant_before_probing_longer_un
     labels = [c.label for c in harness.bundle.raw_input.clicks]
     cloth_selects = [lb for lb in labels if "select_recipe:材料厂:布匹" in lb]
     cloth_batch_claims = [lb for lb in labels if "batch_instant_claim:材料厂:布匹" in lb]
+    cloth_leave_claims = [lb for lb in labels if "claim_before_leave:材料厂" in lb]
     assert len(cloth_selects) == 1
-    assert len(cloth_batch_claims) == 1
+    assert len(cloth_batch_claims) == 0
+    assert len(cloth_leave_claims) >= 1
 
     assert ui["stock"]["布匹"] == 50
     assert harness.ledger.stock["布匹"] == 50
@@ -2556,8 +2566,8 @@ def test_non_empty_slot1_recursive_5s_drain_classifies_promoted_slots_only_and_s
         if roi_name == "factory_slot1_countdown":
             el = _elapsed()
             if el < 1.5:
-                # 第一眼 > 5s（模拟加速缩减动画），仍需观察最多 5s
-                return [OcrLine("00:01:30", 0.99)]
+                # ADR-0024：倒计时不可读时触发 5s 兜底复截递归放行（明确 >= 5s 倒计时改为 0 等待判非空）
+                return []
             if el >= 4.5:
                 return [OcrLine("00:20:00", 0.99)]
             return [OcrLine("00:00:02", 0.99)]
@@ -3610,8 +3620,11 @@ def test_adr0019_protects_upstream_empty_factory_from_premature_probe_and_refill
     )
     fp_state = resolve_factory_progress_state(harness.ctx)
     fp_state.permanent.permanent_instant_items.add("淡水")
-    fp_state.daily.base_durations_s["海藻泥"] = 60.0
-    fp_state.daily.base_durations_s["粗铁"] = 300.0
+    # ADR-0024 按短到长排序：金属厂粗铁(500s)短于海水提取厂海藻泥(600s)，先排金属厂耗淡水，
+    # 再进海水提取厂时原地先补满本厂秒产淡水 50，紧接着排海藻泥（0 跨厂折返）
+    fp_state.daily.daily_non_instant_items.update({"海藻泥", "粗铁"})
+    fp_state.daily.observed_effective_durations_s["海藻泥"] = 600.0
+    fp_state.daily.observed_effective_durations_s["粗铁"] = 500.0
     fp_state.daily.unlocked_items_by_building["海水提取厂"] = ("淡水", "海藻泥")
     fp_state.daily.unlocked_items_by_building["金属厂"] = ("粗铁",)
     fp_state.dynamic.calibrated = True
@@ -3746,7 +3759,8 @@ def test_adr0019_inline_probe_discovers_new_instant_crafts_full_and_immediately_
     assert rep.ok is True
     assert "粗铁" in fp_state.permanent.permanent_instant_items
     assert state["stock"]["粗铁"] == 50
-    assert state["stock"]["淡水"] == 50
+    # ADR-0024 零跨厂折返：海水提取厂仅含秒产淡水（无非秒产），Wave 2 不折返海水提取厂（消耗 40 淡水后余 10）
+    assert state["stock"]["淡水"] == 10
 
 
 def test_adr0019_consumer_building_fill_immediately_refills_consumed_instant_before_next_consumer() -> None:
@@ -3862,17 +3876,11 @@ def test_adr0019_consumer_building_fill_immediately_refills_consumed_instant_bef
 
     assert len(iron_indices) == 1
     assert len(clothes_indices) == 1
-    assert len(water_indices) >= 1
-    assert len(cloth_indices) >= 1
-    # 哪家先排完，其消耗的秒产必须在另一家开工前立刻定向回补！
-    if min(iron_indices) < min(clothes_indices):
-        assert max(iron_indices) < min(water_indices) < min(clothes_indices)
-        assert max(clothes_indices) < min(cloth_indices)
-    else:
-        assert max(clothes_indices) < min(cloth_indices) < min(iron_indices)
-        assert max(iron_indices) < min(water_indices)
-    assert state["stock"]["淡水"] == 50
-    assert state["stock"]["布匹"] == 50
+    # ADR-0024 零跨厂折返：纯秒产厂（海水提取厂/材料厂）Wave 2 无非秒产可排，零折返访问
+    assert len(water_indices) == 0
+    assert len(cloth_indices) == 0
+    assert state["queue_by_bldg"]["金属厂"].get("粗铁", 0) == 1
+    assert state["queue_by_bldg"]["服装作坊"].get("衣服", 0) == 1
 
 
 

@@ -1959,7 +1959,7 @@ async def test_medium_duration_tasks_soft_preemption_checkpoints_safe_exit_and_a
             ui_rest["screen"] = "factory"
         elif "close_factory_panel" in label:
             ui_rest["screen"] = "hud"
-        elif "stage4:instant_claim:" in label:
+        elif ":produce:" in label and "布匹" in label:
             ui_rest["fac_claims"] += 1
             if ui_rest["fac_claims"] == 1:
                 bundle_rest.clock.advance(60.0)
@@ -2150,6 +2150,7 @@ async def test_medium_duration_tasks_soft_preemption_checkpoints_safe_exit_and_a
     assert store2.get_real_engine_daily_ledger(acc2, now_ms=bundle_rest.clock.now_ms())["residentOrdersCompleted"] == 2
 
     # 2d. 工厂排产（ADR-0015 专注刚性需求缺口）：注入 2 件布匹刚性缺口 -> 第 1 件秒产瞬领后命中软抢占退回干净 HUD（保留布匹=1）-> 跑 P0 -> 恢复补完第 2 件布匹！
+    ui_rest["fac_claims"] = 0
     ledger_rest.set_task_demands("island.cargo:berth_1", {"布匹": 2})
     p0_rest.wake_at_ms = bundle_rest.clock.now_ms() + 50_000
     await sched_rest.refresh_eligibility(ctx_rest, reactivate_cycle_ids=("p0.sentinel:urgent",))

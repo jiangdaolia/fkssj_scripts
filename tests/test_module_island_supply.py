@@ -1097,9 +1097,14 @@ async def test_island_factory_pass2_instant_gap_idle_throttle_10_slot_reserve_sp
             state["instant_ready"] = False
         elif "select_recipe:" in label:
             state["selected_item"] = label.rsplit(":", 1)[-1]
-        elif "claim_finished:" in label or "claim_freed:" in label:
+        elif (
+            "claim_finished:" in label
+            or "claim_freed:" in label
+            or "claim_before_leave:" in label
+        ):
             cur_title = ring[state["step"] % len(ring)]
             state["claimed_freed_bldgs"].add((state["phase"], cur_title))
+            state["instant_ready"] = False
         elif "stage4:produce:" in label:
             cur_title = ring[state["step"] % len(ring)]
             if "材料厂" in cur_title or "金属厂" in cur_title:
@@ -2105,7 +2110,12 @@ async def test_all_five_upstream_supply_modules_4_checkpoints_blackboard_isolati
             )
         ):
             ui_state["panel"] = "hud"
-        elif "claim_finished:" in label or "claim_freed:" in label or "instant_claim:" in label:
+        elif (
+            "claim_finished:" in label
+            or "claim_freed:" in label
+            or "instant_claim:" in label
+            or "claim_before_leave:" in label
+        ):
             ui_state["fac_claimed"] = True
         elif "stage4:produce:" in label:
             ui_state["fac_claimed"] = False

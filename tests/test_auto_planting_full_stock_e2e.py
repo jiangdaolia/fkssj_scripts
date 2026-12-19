@@ -423,6 +423,7 @@ class _AutoPlantingWorldSimulator:
                 or "claim_factory" in label
                 or "claim_finished" in label
                 or "claim_freed" in label
+                or "claim_before_leave" in label
             ):
                 bldg = sim.current_building()
                 sim.factory_business_clicks_by_building.setdefault(bldg, []).append(label)
