@@ -6,19 +6,27 @@ import ast
 from pathlib import Path
 
 from backend.engine.factory_production_planner import (
+    DEFAULT_ENTRY_EMPTY_THRESHOLD_S,
     DEFAULT_MIN_BATCH_DURATION_S,
     DEFAULT_QUEUE_CAPACITY,
     EXCLUDED_REGULAR_FACTORY_BUILDINGS,
     FRESH_WATER_ITEM,
+    EntryQueueClassification,
+    Wave2BuildingPlan,
+    Wave2BuildingSnapshot,
+    classify_entry_queue_snapshot,
     collect_consumed_instant_refills,
     compute_crafted_depths,
+    compute_ring_shortest_distance,
     order_empty_buildings_for_production,
     plan_empty_building_cycle,
     plan_empty_building_instant_topups,
     plan_non_empty_building_instant_slot_fill,
+    plan_wave2_buildings,
     resolve_regular_factory_targets,
     select_next_item_for_empty_building,
 )
+from backend.engine.factory_progress_ledger import FactoryDailyCalibration
 from backend.engine.recipe_dag import (
     CANONICAL_ARSENAL_ITEMS,
     CANONICAL_CROP_ORDER,
@@ -44,15 +52,12 @@ def test_constants_and_pure_domain_import_boundaries() -> None:
     assert EXCLUDED_REGULAR_FACTORY_BUILDINGS == frozenset({"选种厂", "兵工厂"})
     assert DEFAULT_QUEUE_CAPACITY == 6
     assert DEFAULT_MIN_BATCH_DURATION_S == 300.0
+    assert DEFAULT_ENTRY_EMPTY_THRESHOLD_S == 5.0
     assert FRESH_WATER_ITEM == "淡水"
+    assert EntryQueueClassification is not None
+    assert callable(classify_entry_queue_snapshot)
 
-    planner_path = (
-        Path(__file__).resolve().parents[1]
-        / "backend"
-        / "engine"
-        / "factory_production_planner.py"
-    )
-    tree = ast.parse(planner_path.read_text(encoding="utf-8"))
+    repo_root = Path(__file__).resolve().parents[1]
     forbidden_prefixes = (
         "asyncio",
         "cv2",
@@ -64,12 +69,25 @@ def test_constants_and_pure_domain_import_boundaries() -> None:
         "backend.engine.idle_restock_planner",
         "backend.vision",
     )
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                assert not alias.name.startswith(forbidden_prefixes), alias.name
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            assert not node.module.startswith(forbidden_prefixes), node.module
+    for rel_path in (
+        "backend/engine/factory_production_planner.py",
+        "backend/engine/factory_wave2_planner.py",
+    ):
+        mod_path = repo_root / rel_path
+        assert mod_path.is_file(), f"缺少纯领域模块: {rel_path}"
+        source = mod_path.read_text(encoding="utf-8")
+        assert len(source.splitlines()) < 1500, f"{rel_path} 超出 1500 行规范"
+        tree = ast.parse(source)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not alias.name.startswith(forbidden_prefixes), (
+                        f"{rel_path}: {alias.name}"
+                    )
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                assert not node.module.startswith(forbidden_prefixes), (
+                    f"{rel_path}: {node.module}"
+                )
 
 
 # ==================== 2. resolve_regular_factory_targets ====================
@@ -538,11 +556,10 @@ def test_cycle_short_durations_recompute_each_step_mixed_and_same_item() -> None
     inv = _abundant_external_inventory()
     unlocked = {"材料厂": ["布匹", "长绳"]}
 
-    # 场景 A：不同品混排（2min + 3min + 2min = 7min > 5min）
+    # 场景 A：统一 <= 5 分钟封顶（不同品混排：120s + 180s = 300s <= 300s 恰好封顶，第 3 件会超 300s 停手）
     # 初始 布匹=0, 长绳=0：
     # - 第 1 步选布匹 (120s, acc=120s)，布匹 in_prog=1
-    # - 第 2 步重算：长绳持有 0 < 布匹持有 1 -> 切去排长绳 (180s, acc=300s 恰好不超 300s)
-    # - 第 3 步重算：两者持有均 1，slot 更小的布匹胜出 (120s, acc=420s > 300s -> 停手)
+    # - 第 2 步重算：长绳持有 0 < 布匹持有 1，且 120 + 180 = 300 <= 300 -> 排长绳 (acc=300s 达封顶停手)
     mixed_plan = plan_empty_building_cycle(
         "材料厂",
         recipes=DEFAULT_RECIPE_CATALOG,
@@ -551,14 +568,15 @@ def test_cycle_short_durations_recompute_each_step_mixed_and_same_item() -> None
         raw_inventory=inv,
         daily_known_durations_s={"布匹": 120.0, "长绳": 180.0},
     )
-    assert [s.item for s in mixed_plan.steps] == ["布匹", "长绳", "布匹"]
-    assert [s.slot_index for s in mixed_plan.steps] == [1, 2, 3]
-    assert mixed_plan.estimated_claim_duration_s == 420.0
+    assert [s.item for s in mixed_plan.steps] == ["布匹", "长绳"]
+    assert [s.slot_index for s in mixed_plan.steps] == [1, 2]
+    assert mixed_plan.estimated_claim_duration_s == 300.0
     assert mixed_plan.stop_reason == "duration_threshold_reached"
-    assert mixed_plan.projected_in_progress["布匹"] == 2
+    assert mixed_plan.projected_in_progress["布匹"] == 1
     assert mixed_plan.projected_in_progress["长绳"] == 1
 
-    # 场景 B：同品连排（订单缺口 5 件布匹，单件 120s -> 连排 3 件 = 360s > 300s 停手）
+    # 场景 B：同品连排（订单缺口 5 件布匹，单件 120s -> 连排 2 件 = 240s <= 300s；
+    # 第 3 件布匹 360s > 300s 被跳过，且长绳 180s -> 420s > 300s 亦超预算，停在 240s）
     same_plan = plan_empty_building_cycle(
         "材料厂",
         recipes=DEFAULT_RECIPE_CATALOG,
@@ -568,10 +586,10 @@ def test_cycle_short_durations_recompute_each_step_mixed_and_same_item() -> None
         order_demands={"布匹": 5},
         daily_known_durations_s={"布匹": 120.0, "长绳": 180.0},
     )
-    assert [s.item for s in same_plan.steps] == ["布匹", "布匹", "布匹"]
+    assert [s.item for s in same_plan.steps] == ["布匹", "布匹"]
     assert all(s.is_order_demand for s in same_plan.steps)
-    assert same_plan.estimated_claim_duration_s == 360.0
-    assert same_plan.stop_reason == "duration_threshold_reached"
+    assert same_plan.estimated_claim_duration_s == 240.0
+    assert same_plan.stop_reason == "no_more_candidates"
 
 
 def test_cycle_caps_at_6_of_6_slots_for_ultra_short_non_instants() -> None:
@@ -596,9 +614,9 @@ def test_cycle_caps_at_6_of_6_slots_for_ultra_short_non_instants() -> None:
     assert plan.total_occupied_slots == 6
 
 
-def test_cycle_unknown_duration_at_slot1_returns_probe_and_at_slot2_stops_immediately() -> None:
+def test_cycle_unknown_duration_at_slot1_returns_probe_and_slot2_skips_unknown_or_over_budget() -> None:
     inv = _abundant_external_inventory()
-    unlocked = {"材料厂": ["布匹", "长绳", "粗纸"]}
+    unlocked = {"材料厂": ["布匹", "长绳", "粗纸", "隔热棉"]}
 
     # 1. 第 1 槽遇未知（布匹不在 permanent_instant_items 且不在 daily_known_durations_s）
     #    -> 返回 probe_slot1，不排入也不扣库存
@@ -619,24 +637,40 @@ def test_cycle_unknown_duration_at_slot1_returns_probe_and_at_slot2_stops_immedi
     assert probe_plan.stop_reason == "probe_slot1"
     assert probe_plan.stopped_on_unknown_slot is False
 
-    # 2. 第 1 槽已知(布匹 120s)，第 2 槽遇未知(长绳无耗时) -> 排入 1 个长绳后立即停手，
-    #    且 estimated_claim_duration_s 停在前面已知部分 120.0s（不等待长绳）
-    slot2_unknown_plan = plan_empty_building_cycle(
+    # 2. 第 1 槽已知(布匹 180s)，第 2 槽开始跳过未知耗时(长绳)与超预算长耗时(粗纸 200s -> 380s > 300s)，
+    #    挑取放得下的最高优已知短耗时货(隔热棉 100s -> 280s <= 300s)！
+    slot2_pack_plan = plan_empty_building_cycle(
         "材料厂",
         recipes=DEFAULT_RECIPE_CATALOG,
         unlocked_items_by_building=unlocked,
         keep_stock=10,
         raw_inventory=inv,
-        daily_known_durations_s={"布匹": 120.0, "粗纸": 120.0},
+        order_demands={"粗纸": 3},
+        daily_known_durations_s={"布匹": 180.0, "粗纸": 200.0, "隔热棉": 100.0},
+        initial_occupied_slots=1,
+        initial_accumulated_s=180.0,
     )
-    assert [s.item for s in slot2_unknown_plan.steps] == ["布匹", "长绳"]
-    assert slot2_unknown_plan.steps[0].is_known_duration is True
-    assert slot2_unknown_plan.steps[1].is_known_duration is False
-    assert slot2_unknown_plan.steps[1].known_duration_s is None
-    assert slot2_unknown_plan.stopped_on_unknown_slot is True
-    assert slot2_unknown_plan.stop_reason == "stopped_on_unknown_slot"
-    assert slot2_unknown_plan.estimated_claim_duration_s == 120.0
-    assert slot2_unknown_plan.occupied_slots_before_instant_fill == 2
+    assert [s.item for s in slot2_pack_plan.steps] == ["隔热棉"]
+    assert slot2_pack_plan.steps[0].is_known_duration is True
+    assert slot2_pack_plan.steps[0].known_duration_s == 100.0
+    assert slot2_pack_plan.stopped_on_unknown_slot is False
+    assert slot2_pack_plan.estimated_claim_duration_s == 280.0
+    assert slot2_pack_plan.occupied_slots_before_instant_fill == 2
+
+    # 3. 从空厂第 1 槽起：第 1 槽布匹(120s)，第 2 槽跳过未知(长绳)，选中已知短耗时粗纸(120s -> 240s <= 300s)，
+    #    第 3 槽隔热棉(60s -> 300s == 300s 恰好凑满 5 分钟停手)
+    full_pack = plan_empty_building_cycle(
+        "材料厂",
+        recipes=DEFAULT_RECIPE_CATALOG,
+        unlocked_items_by_building=unlocked,
+        keep_stock=10,
+        raw_inventory=inv,
+        daily_known_durations_s={"布匹": 120.0, "粗纸": 120.0, "隔热棉": 60.0},
+    )
+    assert [s.item for s in full_pack.steps] == ["布匹", "粗纸", "隔热棉"]
+    assert full_pack.estimated_claim_duration_s == 300.0
+    assert full_pack.stop_reason == "duration_threshold_reached"
+    assert full_pack.stopped_on_unknown_slot is False
 
 
 def test_cycle_end_fills_same_building_instants_and_triggers_exact_other_empty_refills() -> None:
@@ -676,12 +710,11 @@ def test_cycle_end_fills_same_building_instants_and_triggers_exact_other_empty_r
     assert plan.consumed_ingredients["橡胶"] == 3
 
 
-def test_non_empty_under_5min_cycle_strictly_caps_below_5min_and_skips_long_or_unknown() -> None:
-    """非空厂续排（cap_total_under_min_batch=True）跳过超时长件与未知耗时项，严格补到总耗时 < 5 分钟。"""
+def test_non_empty_under_5min_cycle_caps_at_or_under_5min_and_blocks_unknown_or_over_5min() -> None:
+    """非空厂续排统一遵循 <= 5 分钟（含等号），跳过超预算件与未知耗时项；已有 >= 5 分钟或含未知槽不补。"""
     inv = _abundant_external_inventory()
     # 材料厂：长绳（600s 超预算）、粗纸（未知耗时）、隔热棉（90s 可塞入）
-    # 订单高优要长绳，但因非空厂剩余 120s 预算仅剩 180s，必须跳过长绳与未知粗纸，仅排 1 件隔热棉（120+90=210 < 300），
-    # 再加 1 件隔热棉为 300s（不严格小于 300s）立即停手！
+    # 剩余 120s，预算 180s -> 跳过长绳与未知粗纸，连排 2 件隔热棉恰好凑满 120 + 90 + 90 = 300.0s <= 300.0s！
     inv.update({"布匹": 50, "长绳": 0, "粗纸": 0, "隔热棉": 0})
     unlocked = {"材料厂": ["布匹", "长绳", "粗纸", "隔热棉"]}
     plan = plan_empty_building_cycle(
@@ -698,10 +731,69 @@ def test_non_empty_under_5min_cycle_strictly_caps_below_5min_and_skips_long_or_u
         initial_accumulated_s=120.0,
         cap_total_under_min_batch=True,
     )
-    assert [s.item for s in plan.steps] == ["隔热棉"]
-    assert plan.estimated_claim_duration_s == 210.0
+    assert [s.item for s in plan.steps] == ["隔热棉", "隔热棉"]
+    assert plan.estimated_claim_duration_s == 300.0
+    assert plan.stop_reason == "duration_threshold_reached"
     assert plan.stopped_on_unknown_slot is False
     assert plan.same_building_instant_fills == ()
+
+    # 非空厂已有队列 >= 5 分钟 -> 不补
+    plan_ge_5m = plan_empty_building_cycle(
+        "材料厂",
+        recipes=DEFAULT_RECIPE_CATALOG,
+        unlocked_items_by_building=unlocked,
+        keep_stock=50,
+        raw_inventory=inv,
+        permanent_instant_items={"布匹"},
+        daily_known_durations_s={"隔热棉": 60.0},
+        initial_occupied_slots=1,
+        initial_accumulated_s=300.0,
+    )
+    assert plan_ge_5m.steps == ()
+    assert plan_ge_5m.stop_reason == "duration_threshold_reached"
+
+    # 非空厂队列含未知耗时槽 -> 不补
+    plan_with_unk = plan_empty_building_cycle(
+        "材料厂",
+        recipes=DEFAULT_RECIPE_CATALOG,
+        unlocked_items_by_building=unlocked,
+        keep_stock=50,
+        raw_inventory=inv,
+        permanent_instant_items={"布匹"},
+        daily_known_durations_s={"隔热棉": 60.0},
+        initial_occupied_slots=2,
+        initial_accumulated_s=120.0,
+        initial_has_unknown_slot=True,
+    )
+    assert plan_with_unk.steps == ()
+    assert plan_with_unk.stopped_on_unknown_slot is True
+    assert plan_with_unk.stop_reason == "stopped_on_unknown_slot"
+
+    # select_next_item_for_empty_building: max_known_duration_s 含等号，strict_max_known_duration_s 保持严格小于
+    dec_inclusive = select_next_item_for_empty_building(
+        "材料厂",
+        recipes=DEFAULT_RECIPE_CATALOG,
+        unlocked_items_by_building=unlocked,
+        keep_stock=50,
+        raw_inventory=inv,
+        permanent_instant_items={"布匹"},
+        daily_known_durations_s={"隔热棉": 90.0},
+        max_known_duration_s=90.0,
+    )
+    assert dec_inclusive is not None
+    assert dec_inclusive.item == "隔热棉"
+
+    dec_strict = select_next_item_for_empty_building(
+        "材料厂",
+        recipes=DEFAULT_RECIPE_CATALOG,
+        unlocked_items_by_building=unlocked,
+        keep_stock=50,
+        raw_inventory=inv,
+        permanent_instant_items={"布匹"},
+        daily_known_durations_s={"隔热棉": 90.0},
+        strict_max_known_duration_s=90.0,
+    )
+    assert dec_strict is None
 
 
 def test_cycle_isolates_raw_and_reserved_inventory_without_double_deduction() -> None:
@@ -762,10 +854,10 @@ def test_cycle_resumes_after_slot1_probe_and_handles_same_building_order_cascade
         initial_occupied_slots=1,
         initial_accumulated_s=120.0,
     )
-    # 第 2 槽切去排长绳(180s -> 300s)，第 3 槽再排布匹(120s -> 420s > 300s 停手)
-    assert [(s.slot_index, s.item) for s in resumed.steps] == [(2, "长绳"), (3, "布匹")]
-    assert resumed.estimated_claim_duration_s == 420.0
-    assert resumed.occupied_slots_before_instant_fill == 3
+    # 第 2 槽切去排长绳(180s -> 300s <= 300s 恰好封顶停手，不再排会超 5 分钟的第 3 槽)
+    assert [(s.slot_index, s.item) for s in resumed.steps] == [(2, "长绳")]
+    assert resumed.estimated_claim_duration_s == 300.0
+    assert resumed.occupied_slots_before_instant_fill == 2
     assert resumed.stop_reason == "duration_threshold_reached"
 
     # 同厂订单级联：订单要 防水地板 1 件(需木板 20)，现有木板 18 -> 仅排 2 件木板即满足级联缺口，
@@ -819,4 +911,434 @@ def test_cycle_respects_stock_cap_and_excluded_or_disabled_buildings() -> None:
         assert plan.steps == ()
         assert plan.probe_slot1_item is None
         assert plan.stop_reason == "no_more_candidates"
+
+
+# ==================== 9. 第 2 波多厂离线规划、排序与非空底线 ====================
+
+
+def test_compute_ring_shortest_distance_handles_bidirectional_wrap_and_aliases() -> None:
+    ring = ["海水提取厂", "材料厂", "建材厂", "金属厂", "家具作坊"]
+    assert compute_ring_shortest_distance(ring, "海水厂", "海水提取厂") == 0
+    assert compute_ring_shortest_distance(ring, "海水提取厂", "材料厂") == 1
+    assert compute_ring_shortest_distance(ring, "海水提取厂", "家具厂") == 1
+    assert compute_ring_shortest_distance(ring, "海水提取厂", "建材厂") == 2
+    assert compute_ring_shortest_distance(ring, "海水提取厂", "金属厂") == 2
+    assert compute_ring_shortest_distance(ring, "材料厂", "家具作坊") == 2
+    # 未在环中或当前建筑未知时不抛异常
+    assert compute_ring_shortest_distance(ring, None, "材料厂") > len(ring)
+    assert compute_ring_shortest_distance(ring, "材料厂", "未知厂") > len(ring)
+
+
+def test_plan_wave2_buildings_sorts_shortest_to_longest_with_unknown_buckets_and_ring_tiebreak() -> None:
+    """按预计总时长升序排序：<=5m（含减时估算）-> 无参考未知第 1 槽 -> >5m（含减时估算），同档按环距近优先。"""
+    custom_recipes = {
+        "木材": RecipeNode(item="木材", category="gatherable", gather_method="拾荒"),
+        # 1. 短已知空厂：单件 140s -> 2 件 = 280s <= 300s
+        "品A": RecipeNode(
+            item="品A",
+            category="crafted",
+            building_official="海水提取厂",
+            duration_seconds=140,
+            ingredients=(("木材", 1),),
+            slot=1,
+        ),
+        # 2. 短已知空厂（与品F同为 120s，用于测试环距破平）
+        "品B": RecipeNode(
+            item="品B",
+            category="crafted",
+            building_official="材料厂",
+            duration_seconds=120,
+            ingredients=(("木材", 1),),
+            slot=1,
+        ),
+        # 3. 未知第 1 槽，配方 360s 经 180s 固定减时 -> 估算 180s <= 300s (bucket 0)
+        "品C": RecipeNode(
+            item="品C",
+            category="crafted",
+            building_official="建材厂",
+            duration_seconds=360,
+            ingredients=(("木材", 1),),
+            slot=1,
+        ),
+        # 4. 未知第 1 槽，无配方参考耗时 -> bucket 1（位于 <=300s 与 >300s 之间）
+        "品D": RecipeNode(
+            item="品D",
+            category="crafted",
+            building_official="金属厂",
+            duration_seconds=None,
+            ingredients=(("木材", 1),),
+            slot=1,
+        ),
+        # 5. 未知第 1 槽，配方 600s 经 180s 固定减时 -> 估算 420s > 300s (bucket 2)
+        "品E": RecipeNode(
+            item="品E",
+            category="crafted",
+            building_official="切鱼厂",
+            duration_seconds=600,
+            ingredients=(("木材", 1),),
+            slot=1,
+        ),
+        # 6. 已知长耗时空厂：单件 500s > 300s -> 排 1 件即停 (bucket 2)
+        "品F": RecipeNode(
+            item="品F",
+            category="crafted",
+            building_official="家具作坊",
+            duration_seconds=500,
+            ingredients=(("木材", 1),),
+            slot=1,
+        ),
+        # 7. 非空短剩余厂：原有 100s + 新增 1 件 120s = 220s <= 300s (bucket 0)
+        "品G": RecipeNode(
+            item="品G",
+            category="crafted",
+            building_official="海产厨房",
+            duration_seconds=120,
+            ingredients=(("木材", 1),),
+            slot=1,
+        ),
+        # 8. 满库存或不可排建筑：应被跳过
+        "品H": RecipeNode(
+            item="品H",
+            category="crafted",
+            building_official="纺织厂",
+            duration_seconds=100,
+            ingredients=(("木材", 1),),
+            slot=1,
+        ),
+        "品I": RecipeNode(
+            item="品I",
+            category="crafted",
+            building_official="化工厂",
+            duration_seconds=120,
+            ingredients=(("木材", 1),),
+            slot=1,
+        ),
+        # 与材料厂同为 240s（2x120s），但距当前建筑更近（环距 1 vs 2）
+        "品J": RecipeNode(
+            item="品J",
+            category="crafted",
+            building_official="精炼厂",
+            duration_seconds=240,
+            ingredients=(("木材", 1),),
+            slot=1,
+        ),
+    }
+
+    ring_order = [
+        "海水提取厂",  # idx 0 (dist 0)
+        "精炼厂",      # idx 1 (dist 1)
+        "材料厂",      # idx 2 (dist 2)
+        "建材厂",      # idx 3 (dist 3)
+        "金属厂",      # idx 4 (dist 4)
+        "切鱼厂",      # idx 5 (dist 5)
+        "家具作坊",    # idx 6 (dist 4)
+        "海产厨房",    # idx 7 (dist 3)
+        "纺织厂",      # idx 8 (dist 2)
+        "化工厂",      # idx 9 (dist 1)
+    ]
+    daily_cal = FactoryDailyCalibration(
+        day_key="2026-12-19",
+        fixed_reduction_secs=180.0,
+        speed_bonus_ratio=0.0,
+    )
+    snapshots = [
+        Wave2BuildingSnapshot("家具作坊", is_empty=True),
+        Wave2BuildingSnapshot("切鱼厂", is_empty=True),
+        Wave2BuildingSnapshot("金属厂", is_empty=True),
+        Wave2BuildingSnapshot("建材厂", is_empty=True),
+        Wave2BuildingSnapshot("材料厂", is_empty=True),
+        Wave2BuildingSnapshot("精炼厂", is_empty=True),
+        Wave2BuildingSnapshot("海水提取厂", is_empty=True),
+        Wave2BuildingSnapshot("海产厨房", is_empty=False, occupied_slots=1, known_remaining_s=100.0),
+        # 应自动跳过的厂：满库存空厂、已有 >=300s 非空厂、含未知槽非空厂、禁用/专属厂
+        Wave2BuildingSnapshot("纺织厂", is_empty=True),
+        Wave2BuildingSnapshot("化工厂", is_empty=False, occupied_slots=2, known_remaining_s=120.0, has_unknown_slot=True),
+        Wave2BuildingSnapshot("选种厂", is_empty=True),
+    ]
+    plans = plan_wave2_buildings(
+        snapshots,
+        recipes=custom_recipes,
+        keep_stock=10,
+        raw_inventory={"木材": 1_000, "品H": 10},
+        daily_known_durations_s={
+            "品A": 140.0,
+            "品B": 120.0,
+            "品F": 500.0,
+            "品G": 120.0,
+            "品H": 100.0,
+            "品I": 120.0,
+            "品J": 240.0,
+        },
+        daily_calibration=daily_cal,
+        ring_order=ring_order,
+        current_building="海水提取厂",
+    )
+
+    assert all(isinstance(p, Wave2BuildingPlan) for p in plans)
+    ordered_buildings = [p.building for p in plans]
+    # 预期顺序：
+    # 1. 建材厂: 未知第 1 槽减时估算 180s (bucket 0)
+    # 2. 食品厂: 非空原有 100s + 1 件 120s = 220s (bucket 0)
+    # 3. 精炼厂: 240s, dist=1 (bucket 0) —— 同为 240s，环距 1 < 材料厂环距 2，必须更靠前！
+    # 4. 材料厂: 2*120s = 240s, dist=2 (bucket 0)
+    # 5. 海水提取厂: 2*140s = 280s (bucket 0)
+    # 6. 金属厂: 无配方参考耗时未知第 1 槽 (bucket 1)
+    # 7. 切鱼厂: 未知第 1 槽减时估算 420s (bucket 2)
+    # 8. 家具作坊: 已知单件 500s (bucket 2)
+    # 跳过: 纺织厂(满库)、化工厂(含未知槽)、选种厂(专属)
+    assert ordered_buildings == [
+        "建材厂",
+        "海产厨房",
+        "精炼厂",
+        "材料厂",
+        "海水提取厂",
+        "金属厂",
+        "切鱼厂",
+        "家具作坊",
+    ]
+    by_bldg = {p.building: p for p in plans}
+    assert by_bldg["建材厂"].planned_total_s == 180.0
+    assert by_bldg["建材厂"].sort_bucket == 0
+    assert by_bldg["海产厨房"].planned_total_s == 220.0
+    assert by_bldg["精炼厂"].planned_total_s == 240.0
+    assert by_bldg["精炼厂"].ring_distance == 1
+    assert by_bldg["材料厂"].planned_total_s == 240.0
+    assert by_bldg["材料厂"].ring_distance == 2
+    assert by_bldg["金属厂"].planned_total_s is None
+    assert by_bldg["金属厂"].sort_bucket == 1
+    assert by_bldg["切鱼厂"].planned_total_s == 420.0
+    assert by_bldg["切鱼厂"].sort_bucket == 2
+    assert by_bldg["家具作坊"].planned_total_s == 500.0
+    assert by_bldg["家具作坊"].sort_bucket == 2
+
+
+def test_plan_wave2_separates_fixed_raw_from_regenerable_empty_instants_and_never_drops_fallback_empty_factory() -> None:
+    """区分固定消耗原料与空厂可原地再生秒产，并严守「非满库存必在产」规划底线。"""
+    custom_recipes = {
+        "木材": RecipeNode(item="木材", category="gatherable", gather_method="拾荒"),
+        "玻璃": RecipeNode(item="玻璃", category="gatherable", gather_method="潜水"),
+        # 海水提取厂（空厂）：淡水为永久秒产，海藻泥为长耗时非秒产（600s）
+        "淡水": RecipeNode(
+            item="淡水",
+            category="crafted",
+            building_official="海水提取厂",
+            duration_seconds=0,
+            ingredients=(("木材", 1),),
+            slot=1,
+        ),
+        "海藻泥": RecipeNode(
+            item="海藻泥",
+            category="crafted",
+            building_official="海水提取厂",
+            duration_seconds=600,
+            ingredients=(("木材", 1),),
+            slot=2,
+        ),
+        # 材料厂（空厂）：布匹消耗 10 淡水（空厂已知秒产）+ 10 木材（固定原料），单件 120s
+        "布匹": RecipeNode(
+            item="布匹",
+            category="crafted",
+            building_official="材料厂",
+            duration_seconds=120,
+            ingredients=(("淡水", 10), ("木材", 10)),
+            slot=1,
+        ),
+        # 建材厂（空厂）：高优订单要「木板」(耗木材 10, 260s > 材料厂 240s)，另有备货替代品「玻璃窗」(耗玻璃 5, 450s > 5m)
+        "木板": RecipeNode(
+            item="木板",
+            category="crafted",
+            building_official="建材厂",
+            duration_seconds=260,
+            ingredients=(("淡水", 10), ("木材", 10)),
+            slot=1,
+        ),
+        "玻璃窗": RecipeNode(
+            item="玻璃窗",
+            category="crafted",
+            building_official="建材厂",
+            duration_seconds=450,
+            ingredients=(("淡水", 10), ("玻璃", 5)),
+            slot=2,
+        ),
+    }
+    # 共享固定原料：木材 21（高优预留 0）-> 材料厂先排 2 件布匹(240s <= 300s) 耗掉 20 木材，仅剩 1 木材！
+    # 淡水（空厂已知秒产）在 Wave 1 补满为 20：
+    # - 材料厂单厂耗 20 淡水，但淡水是空厂海水提取厂的可原地再生秒产 -> 跨厂不永久扣光淡水！
+    # - 轮到建材厂时：木材仅剩 1 不够造木板(需 10)，但淡水未扣光且玻璃=50 充足 ->
+    #   建材厂自动回退挑选替代品「玻璃窗」(450s > 5m 排 1 件)，绝不把建材厂整座丢弃！
+    # - 海水提取厂剩 1 木材刚好够造 1 件「海藻泥」(600s > 5m 排 1 件)，同样纳入第 2 波！
+    raw_inv = {"木材": 21, "玻璃": 50, "淡水": 20}
+    raw_copy = dict(raw_inv)
+    reserved_inv = {"玻璃": 10}
+    reserved_copy = dict(reserved_inv)
+
+    plans = plan_wave2_buildings(
+        [
+            Wave2BuildingSnapshot("材料厂", is_empty=True),
+            Wave2BuildingSnapshot("建材厂", is_empty=True),
+            Wave2BuildingSnapshot("海水提取厂", is_empty=True),
+        ],
+        recipes=custom_recipes,
+        keep_stock=10,
+        raw_inventory=raw_inv,
+        reserved_inventory=reserved_inv,
+        order_demands={"木板": 2},
+        permanent_instant_items={"淡水"},
+        daily_known_durations_s={
+            "布匹": 120.0,
+            "木板": 260.0,
+            "玻璃窗": 450.0,
+            "海藻泥": 600.0,
+        },
+        ring_order=["材料厂", "建材厂", "海水提取厂"],
+        current_building="材料厂",
+    )
+
+    # 输入字典未被修改
+    assert raw_inv == raw_copy
+    assert reserved_inv == reserved_copy
+
+    by_bldg = {p.building: p for p in plans}
+    assert set(by_bldg.keys()) == {"材料厂", "建材厂", "海水提取厂"}
+    assert [s.item for s in by_bldg["材料厂"].cycle_plan.steps] == ["布匹", "布匹"]
+    # 建材厂不因共享木材被耗尽或淡水保守扣减而被整座丢弃，自动回退选中「玻璃窗」保证在产！
+    assert [s.item for s in by_bldg["建材厂"].cycle_plan.steps] == ["玻璃窗"]
+    assert [s.item for s in by_bldg["海水提取厂"].cycle_plan.steps] == ["海藻泥"]
+    # 从短到长排序：材料厂(240s) -> 建材厂(450s) -> 海水提取厂(600s)
+    assert [p.building for p in plans] == ["材料厂", "建材厂", "海水提取厂"]
+
+
+def test_plan_wave2_deducts_non_empty_building_instants_as_fixed_and_never_fabricates_zero_stock_instants() -> None:
+    """非空厂所产已知秒产不能原地再生（按固定原料扣减）；初始 0 库存空厂秒产绝不凭空无中生有。"""
+    custom_recipes = {
+        "木材": RecipeNode(item="木材", category="gatherable", gather_method="拾荒"),
+        "淡水": RecipeNode(
+            item="淡水",
+            category="crafted",
+            building_official="海水提取厂",
+            duration_seconds=0,
+            ingredients=(("木材", 1),),
+            slot=1,
+        ),
+        "品1": RecipeNode(
+            item="品1",
+            category="crafted",
+            building_official="材料厂",
+            duration_seconds=120,
+            ingredients=(("淡水", 10),),
+            slot=1,
+        ),
+        "品2": RecipeNode(
+            item="品2",
+            category="crafted",
+            building_official="建材厂",
+            duration_seconds=200,
+            ingredients=(("淡水", 10),),
+            slot=1,
+        ),
+    }
+
+    # 场景 1：海水提取厂是非空厂（队首阻塞，不能原地补淡水），淡水仅 10 -> 材料厂用完后建材厂无可用淡水而被跳过
+    plans_non_empty_src = plan_wave2_buildings(
+        [
+            Wave2BuildingSnapshot("海水提取厂", is_empty=False, occupied_slots=2, known_remaining_s=500.0),
+            Wave2BuildingSnapshot("材料厂", is_empty=True),
+            Wave2BuildingSnapshot("建材厂", is_empty=True),
+        ],
+        recipes=custom_recipes,
+        keep_stock=10,
+        raw_inventory={"淡水": 10},
+        permanent_instant_items={"淡水"},
+        daily_known_durations_s={"品1": 120.0, "品2": 200.0},
+    )
+    assert [p.building for p in plans_non_empty_src] == ["材料厂"]
+
+    # 场景 2：海水提取厂为空厂，但 Wave 1 结束时淡水物理库存为 0（缺外部原料）-> 绝不无中生有
+    plans_zero_stock = plan_wave2_buildings(
+        [
+            Wave2BuildingSnapshot("海水提取厂", is_empty=True),
+            Wave2BuildingSnapshot("材料厂", is_empty=True),
+        ],
+        recipes=custom_recipes,
+        keep_stock=10,
+        raw_inventory={"淡水": 0, "木材": 0},
+        permanent_instant_items={"淡水"},
+        daily_known_durations_s={"品1": 120.0},
+    )
+    assert plans_zero_stock == ()
+
+
+def test_plan_wave2_edge_cases_daily_calibration_dedup_and_non_empty_skip() -> None:
+    """仅传 daily_calibration 时自动复用实测耗时、支持加速+减时估算、建筑别名去重、短剩余塞不下时自动跳过。"""
+    custom_recipes = {
+        "木材": RecipeNode(item="木材", category="gatherable", gather_method="拾荒"),
+        # 已知实测 100s（仅写入 daily_calibration.observed_effective_durations_s）
+        "短货": RecipeNode(
+            item="短货",
+            category="crafted",
+            building_official="海水提取厂",
+            duration_seconds=300,
+            ingredients=(("木材", 1),),
+            slot=1,
+        ),
+        # 未知第 1 槽：原始 600s / (1 + 0.5) - 250 = 150s <= 300s (bucket 0)
+        "加速未知货": RecipeNode(
+            item="加速未知货",
+            category="crafted",
+            building_official="材料厂",
+            duration_seconds=600,
+            ingredients=(("木材", 1),),
+            slot=1,
+        ),
+        # 仅剩 220s 货的非空短剩余厂（剩余 120s -> 120 + 220 = 340 > 300 塞不下）-> 必须跳过
+        "中长货": RecipeNode(
+            item="中长货",
+            category="crafted",
+            building_official="建材厂",
+            duration_seconds=220,
+            ingredients=(("木材", 1),),
+            slot=1,
+        ),
+        # 空厂仅剩单件 1800s（> 5 分钟）的未满库存品 -> 严守「非满库存必在产」底线，必须纳入第 2 波
+        "超长货": RecipeNode(
+            item="超长货",
+            category="crafted",
+            building_official="金属厂",
+            duration_seconds=1800,
+            ingredients=(("木材", 1),),
+            slot=1,
+        ),
+    }
+    daily_cal = FactoryDailyCalibration(
+        day_key="2026-12-19",
+        speed_bonus_ratio=0.5,
+        fixed_reduction_secs=250.0,
+        observed_effective_durations_s={"短货": 100.0, "中长货": 220.0, "超长货": 1800.0},
+    )
+    plans = plan_wave2_buildings(
+        [
+            Wave2BuildingSnapshot("海水厂", is_empty=True),
+            Wave2BuildingSnapshot("海水提取厂", is_empty=True),  # 别名重复，应自动去重
+            Wave2BuildingSnapshot("材料厂", is_empty=True),
+            Wave2BuildingSnapshot("建材厂", is_empty=False, occupied_slots=1, known_remaining_s=120.0),
+            Wave2BuildingSnapshot("金属厂", is_empty=True),
+        ],
+        recipes=custom_recipes,
+        keep_stock=10,
+        raw_inventory={"木材": 100},
+        daily_calibration=daily_cal,
+    )
+    # 顺序：材料厂(未知第 1 槽估算 150s) -> 海水提取厂(3*100s = 300s) -> 金属厂(单件 1800s)
+    # 建材厂(120 + 220 > 300) 自动跳过
+    assert [p.building for p in plans] == ["材料厂", "海水提取厂", "金属厂"]
+    assert plans[0].cycle_plan.probe_slot1_item == "加速未知货"
+    assert plans[0].planned_total_s == 150.0
+    assert plans[0].sort_bucket == 0
+    assert len(plans[1].cycle_plan.steps) == 3
+    assert plans[1].planned_total_s == 300.0
+    assert [s.item for s in plans[2].cycle_plan.steps] == ["超长货"]
+    assert plans[2].planned_total_s == 1800.0
+    assert plans[2].sort_bucket == 2
+
+
 
