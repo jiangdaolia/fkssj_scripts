@@ -711,7 +711,10 @@ def test_create_app_defaults_to_three_module_loop_while_preserving_full_capabili
     assert isinstance(real_eng, RealExecutionEngine)
     policy = real_eng._scheduler_config.cycle_loop_policy
     assert policy is not None
-    assert policy.allowed_module_ids == THREE_MODULE_WITH_REWARDED_AD_ALLOWED_MODULE_IDS
+    assert policy.allowed_module_ids == (
+        *THREE_MODULE_WITH_REWARDED_AD_ALLOWED_MODULE_IDS,
+        "island.museum",
+    )
     assert set(REWARDED_AD_ALLOWED_MODULE_IDS).issubset(set(policy.allowed_module_ids))
     assert set(THREE_MODULE_ALLOWED_MODULE_IDS).issubset(set(policy.allowed_module_ids))
     assert policy.ordered_task_stages == THREE_MODULE_ORDERED_STAGES

@@ -104,10 +104,10 @@ async def test_schema_options_and_account_capabilities_expose_zero_hiding_metada
             # 基地已实现分组与尚未实现分组并存
             assert real_cap["sections"]["island:工厂"] == "connected"
             assert real_cap["sections"]["island:农田"] == "connected"
-            assert real_cap["sections"]["island:博物馆"] == "unimplemented"
+            assert real_cap["sections"]["island:博物馆"] == "partial"
             assert real_cap["sections"]["world:搁浅的货轮"] == "unimplemented"
             assert real_cap["sections"]["welfare:福利"] == "connected"
-            # 12 类需求源中 4 类已实现、8 类尚未实现
+            # 12 类需求源中 4 类已实现、1 类部分实现（museum 仅探宝派遣，不含工厂需求源）、7 类尚未实现
             connected_demands = {
                 k for k, v in real_cap["demandSources"].items() if v == "connected"
             }
@@ -115,8 +115,8 @@ async def test_schema_options_and_account_capabilities_expose_zero_hiding_metada
                 k for k, v in real_cap["demandSources"].items() if v == "unimplemented"
             }
             assert connected_demands == {"trade", "guild", "resident", "factory"}
+            assert real_cap["demandSources"]["museum"] == "partial"
             assert unimplemented_demands == {
-                "museum",
                 "guildShip",
                 "heroRaid",
                 "weekOrder",
@@ -130,7 +130,7 @@ async def test_schema_options_and_account_capabilities_expose_zero_hiding_metada
             assert real_cap["logCards"]["福利"] == "connected"
             assert real_cap["tabs"]["welfare"]["status"] == "connected"
             assert real_cap["tabs"]["welfare"]["label"] == "已实现"
-            assert real_cap["tabs"]["island"]["label"] == "部分实现 7/17"
+            assert real_cap["tabs"]["island"]["label"] == "部分实现 8/17"
             assert real_cap["tabs"]["world"]["label"] == "部分实现 1/14"
             assert real_cap["tabs"]["activity"]["label"] == "尚未实现"
 

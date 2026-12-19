@@ -430,7 +430,7 @@ class ModuleRegistry:
             cap_id = mod.descriptor.effective_capability_id
             if not cap_id:
                 continue
-            caps[cap_id] = "connected"
+            caps[cap_id] = mod.descriptor.capability_status
         return caps
 
     def demand_source_to_module_id(self) -> dict[str, str]:
@@ -481,7 +481,7 @@ def build_default_module_registry(
     *,
     extra_modules: Iterable[GameplayModule] = (),
 ) -> ModuleRegistry:
-    """构造显式集中玩法模块注册表：默认装配全部 19 类已实现一等玩法模块（含 5 个跨模块激励广告自治任务）。"""
+    """构造显式集中玩法模块注册表：默认装配全部 20 类已实现一等玩法模块（含博物馆探宝与 5 个跨模块激励广告自治任务）。"""
     if modules is not None:
         reg = ModuleRegistry(modules)
     else:
@@ -502,6 +502,7 @@ def build_default_module_registry(
             IslandFishingModule,
             IslandSalvageModule,
         )
+        from backend.engine.modules.island.museum import IslandMuseumModule
         from backend.engine.modules.island.resident import IslandResidentModule
         from backend.engine.modules.welfare.ad_shop import WelfareAdShopModule
         from backend.engine.modules.welfare.daily import WelfareDailyModule
@@ -520,6 +521,7 @@ def build_default_module_registry(
                 IslandCargoModule(),
                 GuildOrderModule(),
                 IslandResidentModule(),
+                IslandMuseumModule(),
                 WelfareDailyModule(),
                 WelfareAdShopModule(),
                 HeroAdRecruitModule(),

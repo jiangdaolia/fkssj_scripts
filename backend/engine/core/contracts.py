@@ -21,6 +21,7 @@ from backend.engine.capabilities import (
     CARD_CAPABILITY_ALIASES,
     COMPOSITE_LOG_CARD_CAPABILITY_MODULES,
     LOG_CARD_TO_CAPABILITY_MODULE,
+    CapabilityStatus,
 )
 from backend.engine.recipe_dag import VALID_GATHER_METHODS, VALID_RECIPE_CATEGORIES
 
@@ -638,6 +639,7 @@ class ModuleDescriptor:
     establishes_reservation: bool = True
     is_demand_enabled: DemandSwitchResolver | None = None
     capability_id: str | None = None
+    capability_status: CapabilityStatus = "connected"
 
     def __post_init__(self) -> None:
         clean_id = str(self.module_id or "").strip()

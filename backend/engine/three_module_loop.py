@@ -58,6 +58,9 @@ REWARDED_AD_ALLOWED_MODULE_IDS: tuple[str, ...] = (
     "battle.stage.adAfk",
 )
 
+# 博物馆 4 小时循环探宝派遣模块：受 `island.museum.enabled` 与 4h/返航倒计时持久化冷却门控
+MUSEUM_ALLOWED_MODULE_IDS: tuple[str, ...] = ("island.museum",)
+
 THREE_MODULE_WITH_REWARDED_AD_ALLOWED_MODULE_IDS: tuple[str, ...] = (
     *THREE_MODULE_ALLOWED_MODULE_IDS,
     *REWARDED_AD_ALLOWED_MODULE_IDS,
@@ -284,6 +287,7 @@ __all__ = [
     "DEFAULT_FARM_WAKEUP_DELAY_S",
     "DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S",
     "FACTORY_ANCHOR_STAGE_INDEX",
+    "MUSEUM_ALLOWED_MODULE_IDS",
     "REWARDED_AD_ALLOWED_MODULE_IDS",
     "THREE_MODULE_ALLOWED_MODULE_IDS",
     "THREE_MODULE_ORDERED_STAGES",
