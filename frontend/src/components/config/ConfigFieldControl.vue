@@ -72,6 +72,9 @@ const displayLabel = computed(() => {
 })
 
 const baseOptionsList = computed<CatalogOptionItem[]>(() => {
+  if (Array.isArray(props.field.staticOptions) && props.field.staticOptions.length > 0) {
+    return props.field.staticOptions
+  }
   if (!props.field.options) return []
   return props.catalog.options[props.field.options] || []
 })

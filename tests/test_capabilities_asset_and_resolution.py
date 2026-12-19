@@ -22,12 +22,12 @@ from backend.schema.assets import load_static_asset_bundle
 
 
 def test_default_capability_mappings_cover_all_sections_demands_cards_and_composites() -> None:
-    assert len(SECTION_TO_CAPABILITY_MODULE) == 67
+    assert len(SECTION_TO_CAPABILITY_MODULE) == 68
     assert len(DEMAND_SOURCE_TO_CAPABILITY_MODULE) == 12
     assert len(LOG_CARD_TO_CAPABILITY_MODULE) == 25
     assert len(CARD_CAPABILITY_ALIASES) == 25
     assert len(CAPABILITY_ALIAS_TO_CANONICAL) == 11
-    assert len(ALL_CAPABILITY_MODULE_IDS) == 62
+    assert len(ALL_CAPABILITY_MODULE_IDS) == 67
 
     assert COMPOSITE_SECTION_CAPABILITY_MODULES == {
         "guild:联盟": ("guild.order", "guild.aidAndTech"),
@@ -38,6 +38,13 @@ def test_default_capability_mappings_cover_all_sections_demands_cards_and_compos
             "island.floater",
             "island.gather.enhance",
             "island.gather.extra",
+        ),
+        "welfare:激励广告": (
+            "welfare.adShop",
+            "hero.adRecruit",
+            "antique.adRecruit",
+            "battle.trial.adSweep",
+            "battle.stage.adAfk",
         ),
     }
     assert COMPOSITE_LOG_CARD_CAPABILITY_MODULES == {
@@ -59,6 +66,14 @@ def test_default_capability_mappings_cover_all_sections_demands_cards_and_compos
             "world.radar",
             "world.resField",
             "cityWar.core",
+        ),
+        "福利": (
+            "welfare.daily",
+            "welfare.adShop",
+            "hero.adRecruit",
+            "antique.adRecruit",
+            "battle.trial.adSweep",
+            "battle.stage.adAfk",
         ),
     }
 

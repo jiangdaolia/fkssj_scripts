@@ -97,6 +97,36 @@ _FALLBACK_DEFAULT_GROUPS: tuple[dict[str, Any], ...] = (
         "defaultTier": "P3",
         "defaultOrder": 90,
     },
+    {
+        "id": "welfare.adShop:claim",
+        "label": "广告商店激励广告",
+        "defaultTier": "P3",
+        "defaultOrder": 110,
+    },
+    {
+        "id": "hero.adRecruit:claim",
+        "label": "英雄视频招募",
+        "defaultTier": "P3",
+        "defaultOrder": 120,
+    },
+    {
+        "id": "antique.adRecruit:claim",
+        "label": "藏品视频搜集",
+        "defaultTier": "P3",
+        "defaultOrder": 130,
+    },
+    {
+        "id": "battle.trial.adSweep:claim",
+        "label": "试炼广告扫荡",
+        "defaultTier": "P3",
+        "defaultOrder": 140,
+    },
+    {
+        "id": "battle.stage.adAfk:claim",
+        "label": "闯关挂机 2 小时收益",
+        "defaultTier": "P3",
+        "defaultOrder": 150,
+    },
 )
 
 _FALLBACK_BOOTSTRAP_IDS: frozenset[str] = frozenset(

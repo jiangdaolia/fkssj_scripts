@@ -178,10 +178,10 @@ def test_legacy_7_stage_orchestration_contract_completely_retired() -> None:
     assert cfg.quiescent_cooldown_min_s == 300.0
     assert cfg.quiescent_cooldown_max_s == 600.0
 
-    # 全量默认注册表（14 模块 / 21 任务，原 idle_restock 已合并进统一 island.factory:produce）均严格遵循扁平化任务契约，零 execute_stage / stage_slots 残留
+    # 全量默认注册表（19 模块 / 26 任务，含 5 个跨模块激励广告自治任务）均严格遵循扁平化任务契约，零 execute_stage / stage_slots 残留
     registry = build_default_module_registry()
-    assert len(registry.modules) == 14
-    assert len(registry.all_tasks()) == 21
+    assert len(registry.modules) == 19
+    assert len(registry.all_tasks()) == 26
     for module in registry.modules:
         assert not hasattr(module.descriptor, "stage_slots")
         assert not hasattr(module, "execute_stage")
@@ -1622,10 +1622,10 @@ async def test_e2e_scenario6_hot_reload_priorities_persistent_pause_subtask_clea
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://testserver"
         ) as client:
-            # 1) 健康检查确认 673 字段契约
+            # 1) 健康检查确认 681 字段契约
             health = (await client.get("/api/health")).json()
             assert health["data"]["status"] == "ok"
-            assert health["data"]["assets"]["schema"]["fieldCount"] == 673
+            assert health["data"]["assets"]["schema"]["fieldCount"] == 681
 
             acc = (
                 await client.post(

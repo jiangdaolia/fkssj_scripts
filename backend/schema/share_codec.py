@@ -843,8 +843,13 @@ def _format_value_text(
     if val is None:
         return "默认/空"
     opt_key = field.get("options") if isinstance(field, dict) else None
+    static_opts = field.get("staticOptions") if isinstance(field, dict) else None
     label_map: dict[str, str] = {}
-    if isinstance(opt_key, str):
+    if isinstance(static_opts, list):
+        for opt in static_opts:
+            if isinstance(opt, dict) and "value" in opt:
+                label_map[str(opt["value"])] = str(opt.get("label", opt["value"]))
+    elif isinstance(opt_key, str):
         for opt in catalog.get("options", {}).get(opt_key, []):
             if isinstance(opt, dict) and "value" in opt:
                 label_map[str(opt["value"])] = str(opt.get("label", opt["value"]))

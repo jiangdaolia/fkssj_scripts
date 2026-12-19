@@ -196,6 +196,7 @@ class TaskDescriptor:
     provides_facts: tuple[FactProvision, ...] = ()
     panel_group: str = ""
     leaves_clean_hud: bool = True
+    preempt_withdrawal_timeout_ms: int | None = None
 
     def __post_init__(self) -> None:
         clean_id = str(self.task_id or "").strip()
@@ -394,6 +395,19 @@ class TaskDescriptor:
             )
         object.__setattr__(self, "panel_group", clean_panel_group)
         object.__setattr__(self, "leaves_clean_hud", bool(self.leaves_clean_hud))
+
+        if self.preempt_withdrawal_timeout_ms is not None:
+            raw_timeout = self.preempt_withdrawal_timeout_ms
+            if (
+                isinstance(raw_timeout, bool)
+                or not isinstance(raw_timeout, int)
+                or raw_timeout <= 0
+            ):
+                raise ValueError(
+                    f"TaskDescriptor({clean_id}).preempt_withdrawal_timeout_ms 必须为正整数: "
+                    f"{raw_timeout!r}"
+                )
+            object.__setattr__(self, "preempt_withdrawal_timeout_ms", raw_timeout)
 
 
 class TaskEligibilityStatus(str, Enum):
@@ -788,6 +802,7 @@ class EligibilityView:
     module_cooldowns: Mapping[str, Mapping[str, int]] = field(default_factory=dict)
     facts: Mapping[str, FactRecord] = field(default_factory=dict)
     epoch: str = ""
+    rewarded_ad_ledger: Any = None
 
     def get_config_slice(self, *keys: str, default: Any = None) -> Any:
         cur: Any = self.desired_config
@@ -883,6 +898,7 @@ class EligibilityView:
             module_cooldowns=mod_cds,
             facts=facts_map,
             epoch=str(getattr(ctx, "epoch", "")),
+            rewarded_ad_ledger=getattr(ctx, "rewarded_ad_ledger", None),
         )
 
 

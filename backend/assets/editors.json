@@ -718,6 +718,41 @@
           "defaultTier": "P3",
           "defaultOrder": 90,
           "description": "有深海原料缺口时经优先级继承抬升至 P1，无缺口时临近静止按 P3 末尾兜底补满"
+        },
+        {
+          "id": "welfare.adShop:claim",
+          "label": "广告商店激励广告",
+          "defaultTier": "P3",
+          "defaultOrder": 110,
+          "description": "每日领取基地 SHOP 广告商店已勾选 2×3 免费激励广告道具（各 1 次/日，严禁触碰折扣商店）"
+        },
+        {
+          "id": "hero.adRecruit:claim",
+          "label": "英雄视频招募",
+          "defaultTier": "P3",
+          "defaultOrder": 120,
+          "description": "每日领取英雄招募左侧小电视免费激励广告招募（3 次/日）"
+        },
+        {
+          "id": "antique.adRecruit:claim",
+          "label": "藏品视频搜集",
+          "defaultTier": "P3",
+          "defaultOrder": 130,
+          "description": "每日领取藏品搜集左侧小电视免费激励广告搜集（3 次/日）"
+        },
+        {
+          "id": "battle.trial.adSweep:claim",
+          "label": "试炼广告扫荡",
+          "defaultTier": "P3",
+          "defaultOrder": 140,
+          "description": "每日领取试炼三副本紫色气泡激励广告扫荡（各 1 次/日，绝不越权代点纯免费或钻石扫荡）"
+        },
+        {
+          "id": "battle.stage.adAfk:claim",
+          "label": "闯关挂机 2 小时收益",
+          "defaultTier": "P3",
+          "defaultOrder": 150,
+          "description": "每日领取主线闯关挂机奖励弹窗内紫色气泡 2 小时激励广告收益（1 次/日）"
         }
       ],
       "bootstrapTaskIds": [
@@ -758,7 +793,12 @@
           "island.gather.salvage:collect",
           "island.gather.fishing:collect",
           "island.gather.diving:collect",
-          "island.farm:replant"
+          "island.farm:replant",
+          "welfare.adShop:claim",
+          "hero.adRecruit:claim",
+          "antique.adRecruit:claim",
+          "battle.trial.adSweep:claim",
+          "battle.stage.adAfk:claim"
         ]
       },
       "relatedPaths": [

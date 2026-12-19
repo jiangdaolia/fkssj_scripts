@@ -1116,6 +1116,25 @@ def run_task_command(
         return 2
 
     # 2. 解析显式注入参数与任务注册表
+    raw_max_ads = getattr(args, "max_ads", None)
+    if raw_max_ads is not None and (isinstance(raw_max_ads, bool) or int(raw_max_ads) < 0):
+        err_msg = f"--max-ads 必须为非负整数，收到：{raw_max_ads!r}"
+        _emit(
+            {
+                "command": "run-task",
+                "ok": False,
+                "taskId": task_id,
+                "errorCode": "INVALID_ARGS",
+                "error": err_msg,
+                "guards": guards_meta,
+            },
+            as_json=bool(args.json),
+            human_lines=[f"[run-task] 参数错误：{err_msg}"],
+        )
+        return 2
+    max_ads_override: int | None = int(raw_max_ads) if raw_max_ads is not None else None
+    guards_meta["maxAdsOverride"] = max_ads_override
+
     try:
         inject_stock = _parse_int_mapping_args(args.inject_stock)
         inject_demands = _parse_demands_args(args.inject_demands)
@@ -1406,6 +1425,14 @@ def run_task_command(
             clock_fn=lambda: int(active_ports.clock.now_ms()),
         )
 
+        from backend.engine.rewarded_ad_ledger import RewardedAdSessionLedger
+
+        rewarded_ad_ledger = RewardedAdSessionLedger(
+            epoch=epoch,
+            override_max_ads=max_ads_override,
+            exempt_wave_budget=(max_ads_override is None),
+        )
+
         task_ctx = TaskExecutionContext.standalone(
             account_id=account_id,
             epoch=epoch,
@@ -1421,6 +1448,7 @@ def run_task_command(
             pending_redeem_codes=pending_codes,
             clock_fn=lambda: int(active_ports.clock.now_ms()),
             window_title=window_title,
+            rewarded_ad_ledger=rewarded_ad_ledger,
         )
 
         # ADR-0016：按持久化隔离边界初始化工厂进度账本并绑定同引擎消耗同步回调
@@ -1509,7 +1537,11 @@ def run_task_command(
                 else:
                     matched = list(snapshot_store.snapshots_root.rglob(raw_snap.name))
                     snaps.append(str(matched[0]) if matched else str(breaker.snapshot_path))
-            fault_val = breaker.fault_code.value if breaker is not None else "CIRCUIT_BREAKER"
+            fault_val = (
+                str(getattr(breaker.fault_code, "value", breaker.fault_code))
+                if breaker is not None
+                else "CIRCUIT_BREAKER"
+            )
             payload = {
                 "command": "run-task",
                 "ok": False,
@@ -1681,6 +1713,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="工厂进度账本落盘目录（默认：真机且存在 db-path 时落 db 同目录 runtime_cache，离线测试仅内存）",
     )
     p_run.add_argument("--skip-preflight", action="store_true", help="跳过纯内存资格预检强制进入门禁与目标界面")
+    p_run.add_argument(
+        "--max-ads",
+        type=int,
+        default=None,
+        help="单跑激励广告条数上限（未传默认豁免波次预算即不限；0=不限；正整数 N 限流至 N 条）",
+    )
     p_run.add_argument("--json", action="store_true", help="以 JSON 格式输出完整阶段耗时、证据裁决与动作审计诊断报告")
 
     return parser

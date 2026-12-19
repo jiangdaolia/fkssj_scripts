@@ -1039,16 +1039,25 @@ def validate_and_finalize_desired_config(
 
         elif kind in ("radio", "select", "checkbox", "ordered"):
             opt_key = field.get("options")
-            if not isinstance(opt_key, str):
+            static_opts = field.get("staticOptions")
+            if not isinstance(opt_key, str) and not isinstance(static_opts, list):
                 # 无静态候选绑定（如 mode='tags' 的自由昵称关键词数组）
                 if field.get("mode") in ("tags", "multiple") and not isinstance(val, list):
                     raise ConfigValidationError(f"{path} 必须为列表")
                 continue
 
-            opt_items = options_map.get(opt_key, [])
+            opt_items = (
+                options_map.get(opt_key, [])
+                if isinstance(opt_key, str)
+                else list(static_opts or [])
+            )
             allowed_values = {opt.get("value") for opt in opt_items if isinstance(opt, dict)}
             allowed_str_values = {str(v) for v in allowed_values}
-            is_open_entity = kind != "radio" and opt_key in OPEN_ENTITY_OPTION_GROUPS
+            is_open_entity = (
+                kind != "radio"
+                and isinstance(opt_key, str)
+                and opt_key in OPEN_ENTITY_OPTION_GROUPS
+            )
 
             is_list_field = (
                 kind in ("checkbox", "ordered")

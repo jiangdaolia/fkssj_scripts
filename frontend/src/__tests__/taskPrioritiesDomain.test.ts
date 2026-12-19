@@ -23,10 +23,10 @@ import {
 } from '../engine/subEditors/taskPrioritiesDomain'
 
 describe('全局调度优先级 (basic.taskPriorities) 纯域逻辑与双向联动', () => {
-  it('解析 673 字段 Schema、注册 basic.taskPriorities 子编辑器字段并支持关键词搜索', () => {
-    expect(SCHEMA_FIELD_COUNT).toBe(673)
-    expect(ALL_SCHEMA_FIELDS).toHaveLength(673)
-    expect(VISIBLE_SCHEMA_FIELDS).toHaveLength(625)
+  it('解析 681 字段 Schema、注册 basic.taskPriorities 子编辑器字段并支持关键词搜索', () => {
+    expect(SCHEMA_FIELD_COUNT).toBe(681)
+    expect(ALL_SCHEMA_FIELDS).toHaveLength(681)
+    expect(VISIBLE_SCHEMA_FIELDS).toHaveLength(633)
 
     const field = FIELD_BY_PATH.get('basic.taskPriorities')
     expect(field).toBeDefined()
@@ -42,9 +42,9 @@ describe('全局调度优先级 (basic.taskPriorities) 纯域逻辑与双向联�
     expect(hits.some((h) => h.field.path === 'basic.taskPriorities')).toBe(true)
   })
 
-  it('默认 14 项可排档分组（贸易 3 泊位折叠、P0 留空、4 项 bootstrap 绝不入表）并支持跨档/档内调序与一键恢复默认', () => {
+  it('默认 19 项可排档分组（含 5 项 P3 末尾激励广告任务、贸易 3 泊位折叠、P0 留空、4 项 bootstrap 绝不入表）并支持跨档/档内调序与一键恢复默认', () => {
     expect(TASK_PRIORITY_TIERS).toEqual(['P0', 'P1', 'P2', 'P3'])
-    expect(DEFAULT_TASK_PRIORITY_GROUPS).toHaveLength(14)
+    expect(DEFAULT_TASK_PRIORITY_GROUPS).toHaveLength(19)
     expect(BOOTSTRAP_TASK_IDS).toEqual(
       new Set([
         'island.basic:calibration',
@@ -67,7 +67,14 @@ describe('全局调度优先级 (basic.taskPriorities) 纯域逻辑与双向联�
     expect(defaultView.tiers.P2.map((x) => x.id)).toEqual([
       'island.factory:produce',
     ])
-    expect(defaultView.tiers.P3).toHaveLength(10)
+    expect(defaultView.tiers.P3).toHaveLength(15)
+    expect(defaultView.tiers.P3.slice(-5).map((x) => x.id)).toEqual([
+      'welfare.adShop:claim',
+      'hero.adRecruit:claim',
+      'antique.adRecruit:claim',
+      'battle.trial.adSweep:claim',
+      'battle.stage.adAfk:claim',
+    ])
 
     // 泊位别名自动折叠，bootstrap 任务绝不入表
     const cleaned = normalizeTaskPrioritiesObject({

@@ -39,9 +39,9 @@ async def test_health_endpoint_verifies_sqlite_wal_foreign_keys_and_all_static_a
     assert assets["schema"] == {
         "version": 1,
         "tabCount": 9,
-        "groupCount": 67,
-        "fieldCount": 673,
-        "visibleFieldCount": 625,
+        "groupCount": 68,
+        "fieldCount": 681,
+        "visibleFieldCount": 633,
         "hiddenFieldCount": 48,
         "defaultNamespaceCount": 12,
     }
@@ -84,11 +84,11 @@ async def test_health_endpoint_verifies_sqlite_wal_foreign_keys_and_all_static_a
     }
     assert assets["capabilities"] == {
         "schemaVersion": 1,
-        "sectionCount": 67,
+        "sectionCount": 68,
         "demandSourceCount": 12,
         "logCardCount": 25,
-        "compositeSectionCount": 2,
-        "compositeLogCardCount": 4,
+        "compositeSectionCount": 3,
+        "compositeLogCardCount": 5,
         "aliasCount": 11,
     }
 

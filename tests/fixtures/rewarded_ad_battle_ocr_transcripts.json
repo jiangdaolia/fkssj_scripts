@@ -1,0 +1,432 @@
+{
+  "schemaVersion": 1,
+  "source": "Apple Vision VNRecognizeTextRequest (zh-Hans, en-US; accurate; usesLanguageCorrection=False)",
+  "fixtures": [
+    "rewarded_ad_ui_calibration"
+  ],
+  "frameIds": [
+    "10_trial_state1_free_green_heroExp",
+    "11_trial_state1_free_green_petExp",
+    "12_trial_state2_purple_bubble_ready",
+    "13_trial_state3_diamond_exhausted",
+    "14_stage_afk_before_claim_over1min",
+    "15_stage_afk_under1min_2h_bubble",
+    "16_stage_afk_exhausted_under1min"
+  ],
+  "rois": {
+    "trial_panel_title": {
+      "rect": [
+        160,
+        120,
+        740,
+        260
+      ],
+      "channel": "raw"
+    },
+    "trial_sweep_btn": {
+      "rect": [
+        650,
+        595,
+        870,
+        705
+      ],
+      "channel": "raw"
+    },
+    "trial_purple_bubble": {
+      "rect": [
+        535,
+        548,
+        672,
+        636
+      ],
+      "channel": "raw"
+    },
+    "stage_afk_title": {
+      "rect": [
+        320,
+        315,
+        570,
+        395
+      ],
+      "channel": "raw"
+    },
+    "stage_afk_timer": {
+      "rect": [
+        140,
+        1195,
+        720,
+        1260
+      ],
+      "channel": "raw"
+    },
+    "stage_afk_2h_bubble": {
+      "rect": [
+        660,
+        1235,
+        840,
+        1330
+      ],
+      "channel": "raw"
+    }
+  },
+  "frames": {
+    "10_trial_state1_free_green_heroExp": {
+      "trial_panel_title": [
+        [
+          "TEUスJムEI",
+          0.3,
+          [
+            298,
+            108,
+            578,
+            138
+          ]
+        ]
+      ],
+      "trial_sweep_btn": [
+        [
+          "扫荡",
+          1.0,
+          [
+            76,
+            32,
+            158,
+            76
+          ]
+        ]
+      ],
+      "stage_afk_title": [
+        [
+          "推荐英雄:",
+          0.3,
+          [
+            80,
+            0,
+            234,
+            32
+          ]
+        ]
+      ],
+      "stage_afk_timer": [
+        [
+          "ROTH",
+          1.0,
+          [
+            159,
+            10,
+            243,
+            55
+          ]
+        ]
+      ],
+      "stage_afk_2h_bubble": [
+        [
+          "就B",
+          0.3,
+          [
+            60,
+            0,
+            146,
+            28
+          ]
+        ]
+      ]
+    },
+    "11_trial_state1_free_green_petExp": {
+      "trial_sweep_btn": [
+        [
+          "扫荡",
+          1.0,
+          [
+            76,
+            32,
+            158,
+            76
+          ]
+        ]
+      ],
+      "stage_afk_title": [
+        [
+          "推荐英雄:",
+          1.0,
+          [
+            82,
+            0,
+            236,
+            34
+          ]
+        ]
+      ],
+      "stage_afk_timer": [
+        [
+          "ROTH",
+          1.0,
+          [
+            159,
+            10,
+            243,
+            55
+          ]
+        ]
+      ],
+      "stage_afk_2h_bubble": [
+        [
+          "就B",
+          0.3,
+          [
+            60,
+            0,
+            146,
+            28
+          ]
+        ]
+      ]
+    },
+    "12_trial_state2_purple_bubble_ready": {
+      "trial_panel_title": [
+        [
+          "TEURJムEI",
+          0.3,
+          [
+            300,
+            108,
+            578,
+            138
+          ]
+        ]
+      ],
+      "trial_sweep_btn": [
+        [
+          "扫荡",
+          0.5,
+          [
+            84,
+            24,
+            146,
+            56
+          ]
+        ],
+        [
+          "750",
+          0.3,
+          [
+            90,
+            70,
+            152,
+            96
+          ]
+        ]
+      ],
+      "stage_afk_title": [
+        [
+          "推荐英雄:",
+          0.3,
+          [
+            80,
+            0,
+            234,
+            32
+          ]
+        ]
+      ],
+      "stage_afk_timer": [
+        [
+          "ROTH",
+          1.0,
+          [
+            159,
+            10,
+            243,
+            55
+          ]
+        ]
+      ]
+    },
+    "13_trial_state3_diamond_exhausted": {
+      "trial_sweep_btn": [
+        [
+          "扫荡",
+          1.0,
+          [
+            86,
+            24,
+            146,
+            58
+          ]
+        ],
+        [
+          "50",
+          1.0,
+          [
+            120,
+            72,
+            152,
+            94
+          ]
+        ]
+      ],
+      "stage_afk_title": [
+        [
+          "推荐央雄:",
+          0.5,
+          [
+            80,
+            0,
+            234,
+            32
+          ]
+        ]
+      ],
+      "stage_afk_timer": [
+        [
+          "ROTH",
+          1.0,
+          [
+            158,
+            11,
+            243,
+            55
+          ]
+        ]
+      ],
+      "stage_afk_2h_bubble": [
+        [
+          "JルP",
+          0.3,
+          [
+            62,
+            0,
+            146,
+            28
+          ]
+        ]
+      ]
+    },
+    "14_stage_afk_before_claim_over1min": {
+      "trial_sweep_btn": [
+        [
+          "5时",
+          0.3,
+          [
+            0,
+            66,
+            86,
+            108
+          ]
+        ]
+      ],
+      "stage_afk_title": [
+        [
+          "挂机奖励",
+          1.0,
+          [
+            30,
+            14,
+            218,
+            67
+          ]
+        ]
+      ],
+      "stage_afk_timer": [
+        [
+          "挂机时间:00:10 24(最多9小时)",
+          0.5,
+          [
+            18,
+            10,
+            550,
+            57
+          ]
+        ]
+      ]
+    },
+    "15_stage_afk_under1min_2h_bubble": {
+      "trial_sweep_btn": [
+        [
+          "5时",
+          0.3,
+          [
+            0,
+            66,
+            86,
+            108
+          ]
+        ]
+      ],
+      "stage_afk_title": [
+        [
+          "挂机奖励",
+          1.0,
+          [
+            30,
+            14,
+            218,
+            67
+          ]
+        ]
+      ],
+      "stage_afk_timer": [
+        [
+          "挂机时间:00:00:05(最多9小时)",
+          0.5,
+          [
+            18,
+            14,
+            550,
+            55
+          ]
+        ]
+      ],
+      "stage_afk_2h_bubble": [
+        [
+          "2小时收益",
+          1.0,
+          [
+            40,
+            45,
+            156,
+            74
+          ]
+        ]
+      ]
+    },
+    "16_stage_afk_exhausted_under1min": {
+      "trial_sweep_btn": [
+        [
+          "5时",
+          0.3,
+          [
+            0,
+            66,
+            86,
+            108
+          ]
+        ]
+      ],
+      "stage_afk_title": [
+        [
+          "挂机奖励",
+          1.0,
+          [
+            30,
+            14,
+            218,
+            67
+          ]
+        ]
+      ],
+      "stage_afk_timer": [
+        [
+          "挂机时间:00:00:04(最多9小时)",
+          0.5,
+          [
+            18,
+            14,
+            550,
+            55
+          ]
+        ]
+      ]
+    }
+  }
+}

@@ -236,4 +236,5 @@ data/
 *.sqlite3-wal
 *.sqlite3-shm
 .DS_Store
+.local/
 

@@ -40,6 +40,11 @@ from backend.engine.core.fact_store import (
 from backend.engine.core.ledger import LedgerFreshness
 from backend.engine.core.registry import ModuleRegistry
 from backend.engine.mock_engine import format_shanghai_day
+from backend.engine.rewarded_ad_ledger import extract_external_jump_fault
+from backend.engine.safety_runtime import (
+    CircuitBreakerReport,
+    CircuitBreakerTrippedError,
+)
 from backend.engine.scheduling_projector import SchedulingProjection
 from backend.vision.ports import OperationInterruptedError
 
@@ -292,9 +297,11 @@ class TaskScheduler:
         preempt_timeout_ms: int = PREEMPT_WITHDRAWAL_TIMEOUT_MS,
         observe_hud_on_ledger_fresh: bool = False,
         cycle_loop_policy: CycleLoopPolicy | None = None,
+        rewarded_ad_ledger: Any = None,
     ) -> None:
         self._registry = registry
         self._ledger: Any = None
+        self._rewarded_ad_ledger: Any = rewarded_ad_ledger
         self._fact_store: FactStore = (
             fact_store
             if fact_store is not None
@@ -315,6 +322,7 @@ class TaskScheduler:
         self._slots: dict[str, _TaskSlot] = {}
         self._paused_targets: set[str] = set()
         self._configured_priorities: dict[str, ConfiguredTaskPriority] = {}
+        self._last_desired_config: Mapping[str, Any] | None = None
         self._ready_counter: int = 0
         self._current_day_key: str = ""
         self._standalone_freshness: LedgerFreshness = LedgerFreshness.STALE
@@ -341,6 +349,13 @@ class TaskScheduler:
     @property
     def cycle_loop_policy(self) -> CycleLoopPolicy | None:
         return self._cycle_loop_policy
+
+    @property
+    def rewarded_ad_ledger(self) -> Any:
+        return self._rewarded_ad_ledger
+
+    def bind_rewarded_ad_ledger(self, rewarded_ad_ledger: Any) -> None:
+        self._rewarded_ad_ledger = rewarded_ad_ledger
 
     def bind_fact_store(self, fact_store: FactStore) -> None:
         self._fact_store = fact_store
@@ -575,6 +590,48 @@ class TaskScheduler:
         cfg_tier, eff_tier, inherited_from, source_rank = self._effective_priority_info(slot)
         assert eff_tier is not None and cfg_tier is not None
 
+        ad_ledger = self._rewarded_ad_ledger
+        if (
+            ad_ledger is not None
+            and hasattr(ad_ledger, "task_order")
+            and tdesc.task_id in ad_ledger.task_order
+            and (
+                getattr(ad_ledger, "rotation_offset", 0) > 0
+                or getattr(ad_ledger, "has_rotation_yield", False)
+            )
+            and (
+                not hasattr(ad_ledger, "effective_max_per_wake")
+                or ad_ledger.effective_max_per_wake(self._last_desired_config) > 0
+            )
+        ):
+            # 同档内跨波次公平轮转（兼容稀疏与非稀疏 basic.taskPriorities，绝不破坏用户跨档调优）
+            same_tier_peers: list[tuple[str, tuple[int, int, int]]] = []
+            for peer_slot in self._slots.values():
+                peer_tid = peer_slot.descriptor.task_id
+                if peer_tid not in ad_ledger.task_order:
+                    continue
+                peer_prio = self._configured_priorities.get(peer_tid)
+                peer_tier = (
+                    peer_prio.configured_tier
+                    if peer_prio is not None
+                    else (peer_slot.descriptor.default_tier or PriorityTier.P3)
+                )
+                if peer_tier is not cfg_tier:
+                    continue
+                peer_intra = (
+                    peer_prio.intra_tier_order
+                    if peer_prio is not None
+                    else (1, peer_slot.descriptor.default_order, 0)
+                )
+                same_tier_peers.append((peer_tid, peer_intra))
+            if len(same_tier_peers) > 1:
+                ordered_slot_keys = sorted(p_intra for _, p_intra in same_tier_peers)
+                rotated_ids = sorted(
+                    (p_tid for p_tid, _ in same_tier_peers),
+                    key=lambda tid: int(ad_ledger.rotation_rank(tid)),
+                )
+                intra_cfg = ordered_slot_keys[rotated_ids.index(tdesc.task_id)]
+
         if eff_tier is PriorityTier.P1:
             is_inherited_supply = (
                 tdesc.role in (TaskRole.PRODUCER, TaskRole.GATHERER)
@@ -796,7 +853,12 @@ class TaskScheduler:
             ctx.fact_store = self._fact_store
         elif self._fact_store is not ctx.fact_store and isinstance(ctx.fact_store, FactStore):
             self._fact_store = ctx.fact_store
+        if self._rewarded_ad_ledger is not None:
+            ctx.rewarded_ad_ledger = self._rewarded_ad_ledger
+        elif ctx.rewarded_ad_ledger is not None:
+            self._rewarded_ad_ledger = ctx.rewarded_ad_ledger
 
+        self._last_desired_config = ctx.desired_config
         self._configured_priorities = resolve_configured_task_priorities(
             self._registry,
             ctx.desired_config,
@@ -818,6 +880,7 @@ class TaskScheduler:
             self._apply_cross_day_reset(day_key, now_ms=now_ms, ctx=ctx)
         self._current_day_key = day_key
 
+        self._last_desired_config = ctx.desired_config
         self._configured_priorities = resolve_configured_task_priorities(
             self._registry,
             ctx.desired_config,
@@ -963,6 +1026,11 @@ class TaskScheduler:
         ctx: CycleContext | None = None,
     ) -> None:
         self._fact_store.invalidate_for_day(new_day_key)
+        ad_ledger = self._rewarded_ad_ledger or (
+            ctx.rewarded_ad_ledger if ctx is not None else None
+        )
+        if ad_ledger is not None and callable(getattr(ad_ledger, "reset_for_day", None)):
+            ad_ledger.reset_for_day(new_day_key)
         if ctx is not None:
             ctx.degradation.reset_for_day(new_day_key)
         for slot in self._slots.values():
@@ -998,6 +1066,11 @@ class TaskScheduler:
         if is_regular_wake:
             self.mark_ledger_stale(clear_demands=True)
             self._fact_store.invalidate_scope(FactScope.WAVE)
+            ad_ledger = self._rewarded_ad_ledger or (
+                ctx.rewarded_ad_ledger if ctx is not None else None
+            )
+            if ad_ledger is not None and callable(getattr(ad_ledger, "reset_wave_budget", None)):
+                ad_ledger.reset_wave_budget()
             for slot in self._slots.values():
                 was_reset = False
                 if slot.finish_scope is FinishScope.CYCLE:
@@ -1039,6 +1112,11 @@ class TaskScheduler:
         excluded = {str(tid).strip() for tid in executed_task_ids if str(tid).strip()}
         self.mark_ledger_stale(clear_demands=True)
         self._fact_store.invalidate_scope(FactScope.WAVE)
+        ad_ledger = self._rewarded_ad_ledger or (
+            ctx.rewarded_ad_ledger if ctx is not None else None
+        )
+        if ad_ledger is not None and callable(getattr(ad_ledger, "reset_wave_budget", None)):
+            ad_ledger.reset_wave_budget()
         for task_id, slot in self._slots.items():
             if task_id in excluded:
                 continue
@@ -1853,17 +1931,31 @@ class TaskScheduler:
 
         timeout_rec: dict[str, Any] | None = None
         if preempt_timed_out and withdrawal_ms is not None:
+            effective_budget_ms = (
+                slot.descriptor.preempt_withdrawal_timeout_ms
+                if slot.descriptor.preempt_withdrawal_timeout_ms is not None
+                else self._preempt_timeout_ms
+            )
+            budget_label = (
+                f"{effective_budget_ms // 1000}s"
+                if effective_budget_ms % 1000 == 0
+                else f"{effective_budget_ms / 1000.0:.1f}s"
+            )
             timeout_rec = {
                 "ts": now_ms,
                 "module": card_name,
                 "status": "warning",
                 "title": f"任务「{slot.descriptor.display_name}」软抢占撤回超时告警",
-                "desc": f"收到高大档位软抢占信号后耗时 {withdrawal_ms / 1000.0:.1f}s 才退回干净主界面（超出 15s 预算）",
+                "desc": (
+                    f"收到高大档位软抢占信号后耗时 {withdrawal_ms / 1000.0:.1f}s "
+                    f"才退回干净主界面（超出 {budget_label} 预算）"
+                ),
                 "waitReason": "",
                 "errorReason": "PREEMPT_WITHDRAWAL_TIMEOUT",
                 "meta": {
                     "taskId": slot.descriptor.task_id,
                     "withdrawalMs": withdrawal_ms,
+                    "timeoutMs": effective_budget_ms,
                 },
             }
             self._preemption_timeouts.append(timeout_rec)
@@ -2005,6 +2097,8 @@ class TaskScheduler:
             ctx.ledger = self._ledger
         if ctx.fact_store is None:
             ctx.fact_store = self._fact_store
+        if self._rewarded_ad_ledger is not None and ctx.rewarded_ad_ledger is None:
+            ctx.rewarded_ad_ledger = self._rewarded_ad_ledger
 
         now_ms = self._now_ms(ctx)
         self._probe_clean_hud_wakeups_if_needed(ctx, now_ms)
@@ -2122,6 +2216,35 @@ class TaskScheduler:
             ctx.bind_task_execution_hooks(task_id=None)
             raise
         except Exception as exc:
+            jump_fault = extract_external_jump_fault(
+                exc,
+                default_reason=f"任务 {tdesc.task_id} 检测到非人工激励广告外跳",
+            )
+            if jump_fault is not None:
+                target_slot.is_running = False
+                target_slot.running_started_at_ms = None
+                target_slot.dwell_started_at_ms = None
+                target_slot.preempt_requested_at_ms = None
+                ctx.bind_task_execution_hooks(task_id=None)
+                if ctx.safety is not None:
+                    breaker = await ctx.safety.trigger_circuit_breaker(
+                        fault_code=jump_fault.fault_code,
+                        reason=jump_fault.reason,
+                        stage=f"task_execution:{tdesc.task_id}",
+                        frame_bgr=jump_fault.frame_bgr,
+                        module=module.descriptor.target_card or "福利",
+                        title=jump_fault.title,
+                    )
+                else:
+                    breaker = CircuitBreakerReport(
+                        fault_code=jump_fault.fault_code,
+                        reason=jump_fault.reason,
+                        stage=f"task_execution:{tdesc.task_id}",
+                        snapshot_path=None,
+                        tripped_at_ms=self._now_ms(ctx),
+                        notified=False,
+                    )
+                raise CircuitBreakerTrippedError(breaker, jump_fault.reason) from exc
             logger.warning(
                 "Task execution degraded (task_id=%s account_id=%s): %s",
                 tdesc.task_id,
@@ -2164,8 +2287,13 @@ class TaskScheduler:
         end_ms = self._now_ms(ctx)
         preempt_req_ms = target_slot.preempt_requested_at_ms
         withdrawal_ms = (end_ms - preempt_req_ms) if preempt_req_ms is not None else None
+        effective_preempt_timeout_ms = (
+            tdesc.preempt_withdrawal_timeout_ms
+            if tdesc.preempt_withdrawal_timeout_ms is not None
+            else self._preempt_timeout_ms
+        )
         preempt_timed_out = (
-            withdrawal_ms is not None and withdrawal_ms > self._preempt_timeout_ms
+            withdrawal_ms is not None and withdrawal_ms > effective_preempt_timeout_ms
         )
 
         target_slot.is_running = False

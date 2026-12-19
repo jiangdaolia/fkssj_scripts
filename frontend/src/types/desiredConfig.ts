@@ -47,6 +47,7 @@ export interface SchemaField {
   hidden?: boolean
   when?: string[]
   options?: string
+  staticOptions?: CatalogOptionItem[]
   mode?: 'multiple' | 'tags'
   fixedItems?: boolean
   companionPath?: string

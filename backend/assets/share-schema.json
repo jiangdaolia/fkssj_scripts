@@ -2576,6 +2576,63 @@
           },
           "redeemCode": {
             "type": "boolean"
+          },
+          "rewardedAd": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "maxPerWake": {
+                "type": "number"
+              },
+              "adShop": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "items": {
+                    "type": "array",
+                    "item": {
+                      "type": "string"
+                    }
+                  }
+                }
+              },
+              "heroRecruit": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  }
+                }
+              },
+              "antiqueRecruit": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  }
+                }
+              },
+              "trialSweep": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  }
+                }
+              },
+              "stageAfkBonus": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  }
+                }
+              }
+            }
           }
         }
       },
@@ -5256,6 +5313,63 @@
           },
           "redeemCode": {
             "type": "boolean"
+          },
+          "rewardedAd": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "maxPerWake": {
+                "type": "number"
+              },
+              "adShop": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "items": {
+                    "type": "array",
+                    "item": {
+                      "type": "string"
+                    }
+                  }
+                }
+              },
+              "heroRecruit": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  }
+                }
+              },
+              "antiqueRecruit": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  }
+                }
+              },
+              "trialSweep": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  }
+                }
+              },
+              "stageAfkBonus": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  }
+                }
+              }
+            }
           }
         }
       },

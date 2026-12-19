@@ -35,6 +35,7 @@ from backend.engine.core.contracts import (
     TaskPipelineReport,
     WithdrawReason,
 )
+from backend.engine.rewarded_ad_ledger import extract_external_jump_fault
 from backend.engine.safety_runtime import (
     CircuitBreakerReport,
     CircuitBreakerTrippedError,
@@ -350,19 +351,28 @@ class TaskPipelineExecutor:
         self,
         ctx: TaskExecutionContext,
         *,
-        fault_code: FaultCode,
+        fault_code: FaultCode | str,
         reason: str,
         stage: str,
         frame: CapturedFrame | None = None,
+        frame_bgr: Any = None,
+        module: str = "登录与连接",
+        title: str | None = None,
     ) -> None:
-        frame_bgr = frame.frame_bgr if frame is not None else None
+        resolved_bgr = frame_bgr if frame_bgr is not None else (
+            frame.frame_bgr if frame is not None else None
+        )
         if ctx.safety is not None:
-            breaker = await ctx.safety.trigger_circuit_breaker(
-                fault_code=fault_code,
-                reason=reason,
-                stage=stage,
-                frame_bgr=frame_bgr,
-            )
+            kwargs: dict[str, Any] = {
+                "fault_code": fault_code,
+                "reason": reason,
+                "stage": stage,
+                "frame_bgr": resolved_bgr,
+                "module": module,
+            }
+            if title is not None:
+                kwargs["title"] = title
+            breaker = await ctx.safety.trigger_circuit_breaker(**kwargs)
         else:
             breaker = CircuitBreakerReport(
                 fault_code=fault_code,
@@ -373,6 +383,33 @@ class TaskPipelineExecutor:
                 notified=False,
             )
         raise CircuitBreakerTrippedError(breaker, reason)
+
+    async def _maybe_trip_external_jump_breaker(
+        self,
+        ctx: TaskExecutionContext,
+        exc: BaseException,
+        *,
+        stage: str,
+        task_id: str,
+        module_card: str = "",
+    ) -> None:
+        """若异常携带 `AD_EXTERNAL_JUMP` 熔断码，零点击直接触发全局安全熔断并穿透。"""
+        jump_fault = extract_external_jump_fault(
+            exc,
+            default_reason=f"任务 {task_id} 检测到非人工激励广告外跳",
+        )
+        if jump_fault is None:
+            return
+        await self.trip_circuit_breaker(
+            ctx,
+            fault_code=jump_fault.fault_code,
+            reason=jump_fault.reason,
+            stage=f"{stage}:{task_id}",
+            frame=jump_fault.frame if isinstance(jump_fault.frame, CapturedFrame) else None,
+            frame_bgr=jump_fault.frame_bgr,
+            module=module_card or "福利",
+            title=jump_fault.title,
+        )
 
     async def _record_degraded(
         self,
@@ -721,6 +758,13 @@ class TaskPipelineExecutor:
                     # 外层硬中断 / 熔断 / 禁区误点：直接穿透，绝不触发 withdraw
                     raise
                 except Exception as exc:
+                    await self._maybe_trip_external_jump_breaker(
+                        task_ctx,
+                        exc,
+                        stage="enter",
+                        task_id=task_id,
+                        module_card=module_card,
+                    )
                     recoverable_exc = exc
                     recoverable_stage = "enter"
                     entry_result = EntryVerificationResult.failed(
@@ -778,6 +822,13 @@ class TaskPipelineExecutor:
                     # 外层硬中断红线：零点击穿透，绝不触发 withdraw
                     raise
                 except Exception as exc:
+                    await self._maybe_trip_external_jump_breaker(
+                        task_ctx,
+                        exc,
+                        stage="execute",
+                        task_id=task_id,
+                        module_card=module_card,
+                    )
                     recoverable_exc = exc
                     recoverable_stage = "execute"
                     draft = None
@@ -984,6 +1035,13 @@ class TaskPipelineExecutor:
                     except FATAL_PASSTHROUGH_EXCEPTIONS:
                         raise
                     except Exception as exc:
+                        await self._maybe_trip_external_jump_breaker(
+                            task_ctx,
+                            exc,
+                            stage="withdraw",
+                            task_id=task_id,
+                            module_card=module_card,
+                        )
                         withdraw_err = exc
                         warn_msg = f"任务 {task_id} withdraw 异常({type(exc).__name__}): {exc}"
                         warnings.append(warn_msg)
@@ -1103,6 +1161,13 @@ class TaskPipelineExecutor:
                 except FATAL_PASSTHROUGH_EXCEPTIONS:
                     raise
                 except Exception as exc:
+                    await self._maybe_trip_external_jump_breaker(
+                        task_ctx,
+                        exc,
+                        stage="post_withdraw_sync",
+                        task_id=task_id,
+                        module_card=module_card,
+                    )
                     post_sync_result = None
                     warn_msg = f"任务 {task_id} post_withdraw_sync 异常: {exc}"
                     warnings.append(warn_msg)

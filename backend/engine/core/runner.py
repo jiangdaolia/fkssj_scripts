@@ -15,6 +15,8 @@
 from __future__ import annotations
 
 import copy
+import math
+import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping
 
@@ -35,6 +37,7 @@ from backend.engine.core.executor import (
 from backend.engine.core.fact_store import FactStore
 from backend.engine.core.ledger import SharedResourceLedger
 from backend.engine.core.registry import ModuleRegistry, build_default_module_registry
+from backend.engine.rewarded_ad_ledger import RewardedAdSessionLedger
 from backend.engine.scheduling_projector import project_scheduling_config
 from backend.vision.hud_gate import FaultCode
 from backend.vision.humanized_input import HumanizedInputDriver
@@ -160,6 +163,9 @@ class StandaloneRunReport:
         }
 
 
+_COMPOSITE_DRAG_MIN_DISPLACEMENT_PX: float = 5.0
+
+
 class _AuditingInputProxy:
     """轻量动作审计代理：仅包装底层 `InputDriver`，不改变外层 `HumanizedInputDriver` 类型与护栏。"""
 
@@ -168,6 +174,8 @@ class _AuditingInputProxy:
         self._stage_getter = stage_getter
         self.clicks: list[dict[str, Any]] = []
         self.drags: list[dict[str, Any]] = []
+        self._pending_drag: dict[str, Any] | None = None
+        self._in_explicit_drag: bool = False
 
     def click(self, x_ref: float, y_ref: float, *args: Any, **kwargs: Any) -> None:
         stage = self._stage_getter()
@@ -181,6 +189,46 @@ class _AuditingInputProxy:
             }
         )
 
+    def mouse_down(self, x_ref: float, y_ref: float, *args: Any, **kwargs: Any) -> None:
+        self._inner.mouse_down(x_ref, y_ref, *args, **kwargs)
+        if not self._in_explicit_drag:
+            self._pending_drag = {
+                "start_x": float(x_ref),
+                "start_y": float(y_ref),
+                "started_at": time.monotonic(),
+                "stage": self._stage_getter(),
+                "moved_far": False,
+            }
+
+    def mouse_move(self, x_ref: float, y_ref: float, *args: Any, **kwargs: Any) -> None:
+        self._inner.mouse_move(x_ref, y_ref, *args, **kwargs)
+        if not self._in_explicit_drag and self._pending_drag is not None:
+            dist = math.hypot(
+                float(x_ref) - float(self._pending_drag["start_x"]),
+                float(y_ref) - float(self._pending_drag["start_y"]),
+            )
+            if dist >= _COMPOSITE_DRAG_MIN_DISPLACEMENT_PX:
+                self._pending_drag["moved_far"] = True
+
+    def mouse_up(self, x_ref: float, y_ref: float, *args: Any, **kwargs: Any) -> None:
+        pending = self._pending_drag
+        self._pending_drag = None
+        self._inner.mouse_up(x_ref, y_ref, *args, **kwargs)
+        if not self._in_explicit_drag and pending is not None and pending["moved_far"]:
+            self.drags.append(
+                {
+                    "startX": round(float(pending["start_x"]), 2),
+                    "startY": round(float(pending["start_y"]), 2),
+                    "endX": round(float(x_ref), 2),
+                    "endY": round(float(y_ref), 2),
+                    "durationS": round(
+                        max(0.0, time.monotonic() - float(pending["started_at"])), 4
+                    ),
+                    "label": "",
+                    "stage": str(pending["stage"]),
+                }
+            )
+
     def drag(
         self,
         start_x_ref: float,
@@ -191,14 +239,20 @@ class _AuditingInputProxy:
         **kwargs: Any,
     ) -> None:
         stage = self._stage_getter()
-        self._inner.drag(
-            start_x_ref,
-            start_y_ref,
-            end_x_ref,
-            end_y_ref,
-            *args,
-            **kwargs,
-        )
+        self._in_explicit_drag = True
+        self._pending_drag = None
+        try:
+            self._inner.drag(
+                start_x_ref,
+                start_y_ref,
+                end_x_ref,
+                end_y_ref,
+                *args,
+                **kwargs,
+            )
+        finally:
+            self._in_explicit_drag = False
+            self._pending_drag = None
         self.drags.append(
             {
                 "startX": round(float(start_x_ref), 2),
@@ -293,6 +347,16 @@ class StandaloneTaskRunner:
             legacy = task_ctx.as_legacy_cycle_context()
             if legacy is not None:
                 legacy.ledger = ledger
+
+        if task_ctx.rewarded_ad_ledger is None:
+            ad_ledger = RewardedAdSessionLedger(
+                epoch=task_ctx.epoch,
+                exempt_wave_budget=True,
+            )
+            task_ctx.rewarded_ad_ledger = ad_ledger
+            legacy = task_ctx.as_legacy_cycle_context()
+            if legacy is not None:
+                legacy.rewarded_ad_ledger = ad_ledger
 
         _ = target_unit
 

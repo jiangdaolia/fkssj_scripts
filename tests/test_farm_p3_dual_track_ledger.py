@@ -53,7 +53,8 @@ def test_farm_replant_defaults_to_p3_tail_while_harvest_stays_bootstrap() -> Non
     tiers = resolve_effective_task_priority_tiers({}, spec)
     assert "island.farm:replant" not in tiers["P2"]
     assert "island.farm:replant" in tiers["P3"]
-    assert tiers["P3"][-1] == "island.farm:replant"
+    # 农田补种仍排在三大补采之后（后续仅紧接 5 项 P3 末尾激励广告任务）
+    assert tiers["P3"].index("island.farm:replant") > tiers["P3"].index("island.gather.diving:collect")
 
 
 def test_dual_track_crop_gap_split_rigid_external_vs_idle_watermark() -> None:
@@ -152,6 +153,6 @@ def test_automatic_mode_no_longer_suppresses_seed_factory_and_schema_zero_new_fi
     assert proj.factory.seed_factory.per_seed_restock_enabled is True
     assert proj.factory.seed_factory.suppressed_by_farm_automatic is False
 
-    # 零新增字段：静态 Schema 仍为 673 字段
+    # 静态 Schema 当前基线为 681 字段（农田本身零新增字段）
     assets = load_static_asset_bundle()
-    assert assets.schema.get("fieldCount") == 673
+    assert assets.schema.get("fieldCount") == 681

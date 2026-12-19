@@ -74,6 +74,7 @@ from backend.engine.modules.island.farm import (
     invalidate_farm_progress_on_human_yield,
 )
 from backend.engine.protocol import EngineSink
+from backend.engine.rewarded_ad_ledger import RewardedAdSessionLedger
 from backend.engine.safety_runtime import (
     STARTUP_GRACE_OVERLAY_LABEL,
     SafetyRuntime,
@@ -202,6 +203,7 @@ class _RealAccountSession:
     scheduler: TaskScheduler | None = None
     ledger: SharedResourceLedger | None = None
     fact_store: FactStore | None = None
+    rewarded_ad_ledger: RewardedAdSessionLedger | None = None
     factory_progress_store: FactoryProgressStore | None = None
     factory_progress_restart_invalidated: bool = False
     anchor_stage_completed_at_ms: int | None = None
@@ -398,6 +400,10 @@ class RealExecutionEngine:
     def get_task_scheduler(self, account_id: int) -> TaskScheduler | None:
         session = self._sessions.get(account_id)
         return session.scheduler if session is not None else None
+
+    def get_rewarded_ad_ledger(self, account_id: int) -> RewardedAdSessionLedger | None:
+        session = self._sessions.get(account_id)
+        return session.rewarded_ad_ledger if session is not None else None
 
     def _effective_task_registry(self) -> ModuleRegistry:
         return resolve_effective_task_registry(self._module_registry)
@@ -1053,6 +1059,7 @@ class RealExecutionEngine:
                 clock_fn=self._now_ms,
                 ledger=session.ledger,
                 fact_store=session.fact_store,
+                rewarded_ad_ledger=session.rewarded_ad_ledger,
             )
             session.modular_ctx = ctx
         else:
@@ -1061,6 +1068,9 @@ class RealExecutionEngine:
                 ctx.fact_store = session.fact_store
             if ctx.ledger is None and session.ledger is not None:
                 ctx.ledger = session.ledger
+            if session.rewarded_ad_ledger is not None:
+                session.rewarded_ad_ledger.ensure_epoch(session.epoch)
+                ctx.rewarded_ad_ledger = session.rewarded_ad_ledger
             ctx.refresh_snapshot_view(
                 now_ms=now_ms,
                 run_status=session.run_status,
@@ -1652,6 +1662,7 @@ class RealExecutionEngine:
             )
             session.scheduler = None
             session.ledger = None
+            session.rewarded_ad_ledger = None
             session.modular_ctx = None
             session.cached_module_cards.clear()
             self._signal_event_threadsafe(session.status_event)
@@ -1826,6 +1837,7 @@ class RealExecutionEngine:
                 epoch=epoch,
                 clock_fn=self._now_ms,
             )
+            session.rewarded_ad_ledger = RewardedAdSessionLedger(epoch=epoch)
             session.scheduler = TaskScheduler(
                 registry=eff_task_reg,
                 ledger=session.ledger,
@@ -1833,6 +1845,7 @@ class RealExecutionEngine:
                 clock_fn=self._now_ms,
                 observe_hud_on_ledger_fresh=True,
                 cycle_loop_policy=self._scheduler_config.cycle_loop_policy,
+                rewarded_ad_ledger=session.rewarded_ad_ledger,
             )
             session.modular_ctx = CycleContext.for_snapshot(
                 account_id=account_id,
@@ -1859,6 +1872,7 @@ class RealExecutionEngine:
                 clock_fn=self._now_ms,
                 ledger=session.ledger,
                 fact_store=session.fact_store,
+                rewarded_ad_ledger=session.rewarded_ad_ledger,
             )
             self._apply_execution_config_to_ctx(session, session.modular_ctx)
             self._bind_factory_progress_ledger(session, session.modular_ctx)
@@ -2519,6 +2533,10 @@ class RealExecutionEngine:
                 epoch=session.epoch,
                 clock_fn=self._now_ms,
             )
+            if session.rewarded_ad_ledger is None:
+                session.rewarded_ad_ledger = RewardedAdSessionLedger(epoch=session.epoch)
+            else:
+                session.rewarded_ad_ledger.ensure_epoch(session.epoch)
             session.scheduler = TaskScheduler(
                 registry=eff_task_reg,
                 ledger=session.ledger,
@@ -2526,8 +2544,10 @@ class RealExecutionEngine:
                 clock_fn=self._now_ms,
                 observe_hud_on_ledger_fresh=True,
                 cycle_loop_policy=self._scheduler_config.cycle_loop_policy,
+                rewarded_ad_ledger=session.rewarded_ad_ledger,
             )
             ctx.fact_store = session.fact_store
+            ctx.rewarded_ad_ledger = session.rewarded_ad_ledger
             self._apply_execution_config_to_ctx(session, ctx)
             self._bind_factory_progress_ledger(session, ctx)
             await session.scheduler.hydrate(

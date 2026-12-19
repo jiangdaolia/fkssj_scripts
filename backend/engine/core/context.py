@@ -201,6 +201,8 @@ class CycleContext:
     # 共享工厂进度账本（ADR-0016）：磁盘存储句柄与当前角色内存态
     factory_progress_store: Any = None
     factory_progress_state: Any = None
+    # 会话级激励广告池与波次限流账本（ADR-0023）
+    rewarded_ad_ledger: Any = None
     _preempt_check_fn: Callable[[], bool] | None = field(default=None, repr=False)
     _dwell_start_fn: Callable[[int | None], None] | None = field(default=None, repr=False)
     _resume_ctx_fn: Callable[[str | None], dict[str, Any]] | None = field(
@@ -238,6 +240,7 @@ class CycleContext:
         fact_store: Any = None,
         factory_progress_store: Any = None,
         factory_progress_state: Any = None,
+        rewarded_ad_ledger: Any = None,
     ) -> CycleContext:
         ts = (
             int(now_ms)
@@ -286,6 +289,7 @@ class CycleContext:
             fact_store=fact_store,
             factory_progress_store=factory_progress_store,
             factory_progress_state=factory_progress_state,
+            rewarded_ad_ledger=rewarded_ad_ledger,
         )
 
     def now_ms(self) -> int:
@@ -616,6 +620,8 @@ class TaskExecutionContext:
     # 共享工厂进度账本（ADR-0016）：磁盘存储句柄与当前角色内存态
     factory_progress_store: Any = None
     factory_progress_state: Any = None
+    # 会话级激励广告池与波次限流账本（ADR-0023）
+    rewarded_ad_ledger: Any = None
 
     # 当前任务与只读协作调度钩子
     current_task_id: str | None = None
@@ -653,6 +659,7 @@ class TaskExecutionContext:
         dry_run: bool = False,
         factory_progress_store: Any = None,
         factory_progress_state: Any = None,
+        rewarded_ad_ledger: Any = None,
     ) -> TaskExecutionContext:
         """独立轻量构造任务执行上下文（供单测与 StandaloneTaskRunner 使用）。"""
         ts = (
@@ -690,6 +697,7 @@ class TaskExecutionContext:
             dry_run=bool(dry_run),
             factory_progress_store=factory_progress_store,
             factory_progress_state=factory_progress_state,
+            rewarded_ad_ledger=rewarded_ad_ledger,
         )
         if module_id:
             ctx.state_proxy = ctx.for_module(module_id)
@@ -731,6 +739,7 @@ class TaskExecutionContext:
             standalone_material_cap_cache=cycle_ctx.standalone_material_cap_cache,
             factory_progress_store=cycle_ctx.factory_progress_store,
             factory_progress_state=cycle_ctx.factory_progress_state,
+            rewarded_ad_ledger=cycle_ctx.rewarded_ad_ledger,
             current_task_id=cycle_ctx.current_task_id,
             _preempt_check_fn=cycle_ctx._preempt_check_fn,
             _dwell_start_fn=cycle_ctx._dwell_start_fn,

@@ -19,6 +19,7 @@ from backend.engine.protocol import (
     filter_circuit_breaker_extra_meta,
     merge_circuit_breaker_meta,
 )
+from backend.engine.rewarded_ad_ledger import extract_external_jump_fault
 from backend.vision.artifacts import RollingJsonlTrajectoryLogger, SanitizedSnapshotStore
 from backend.vision.humanized_input import HumanizedInputDriver
 from backend.vision.hud_gate import FaultCode, HudGate, HudGateConfig
@@ -374,7 +375,7 @@ class SafetyRuntimeConfig:
 class CircuitBreakerReport:
     """安全熔断原子停机结果回执。"""
 
-    fault_code: FaultCode
+    fault_code: FaultCode | str
     reason: str
     stage: str
     snapshot_path: str | None
@@ -1785,7 +1786,7 @@ class SafetyRuntime:
     async def trigger_circuit_breaker(
         self,
         *,
-        fault_code: FaultCode,
+        fault_code: FaultCode | str,
         reason: str,
         stage: str,
         frame_bgr: np.ndarray | None = None,
@@ -1798,9 +1799,10 @@ class SafetyRuntime:
         if self.ports.window.is_streaming():
             self.ports.window.stop_stream()
 
+        fc_str = str(getattr(fault_code, "value", fault_code))
         now_ms = self.ports.clock.now_ms()
         snapshot_path = self._save_sanitized_snapshot(
-            fault_code=fault_code.value,
+            fault_code=fc_str,
             stage=stage,
             frame_bgr=frame_bgr,
         )
@@ -1810,7 +1812,7 @@ class SafetyRuntime:
         extra_meta = filter_circuit_breaker_extra_meta(meta)
         traj_meta = merge_circuit_breaker_meta(
             extra_meta,
-            fault_code=fault_code.value,
+            fault_code=fc_str,
             snapshot_path=snapshot_path,
             stage=stage,
             omit_empty=False,
@@ -1830,7 +1832,7 @@ class SafetyRuntime:
                 self.epoch,
                 reason,
                 snapshot_path=snapshot_path,
-                fault_code=fault_code.value,
+                fault_code=fc_str,
                 stage=stage,
                 module=module,
                 title=title,
@@ -1844,7 +1846,7 @@ class SafetyRuntime:
                 label=(
                     overlay_label
                     if overlay_label is not None
-                    else f"安全熔断：{fault_code.value}"
+                    else f"安全熔断：{fc_str}"
                 ),
                 account_name=self.account_name,
                 paused=False,
@@ -2403,6 +2405,30 @@ class SafetyRuntime:
                         breaker=brk,
                     )
                 continue
+            except Exception as exc:
+                jump_fault = extract_external_jump_fault(
+                    exc,
+                    default_reason="检测到非人工激励广告外跳，已触发安全熔断",
+                )
+                if jump_fault is None:
+                    raise
+                breaker = await self.trigger_circuit_breaker(
+                    fault_code=jump_fault.fault_code,
+                    reason=jump_fault.reason,
+                    stage="round_execution",
+                    frame_bgr=jump_fault.frame_bgr,
+                    module="福利",
+                    title=jump_fault.title,
+                )
+                return GuardedCycleOutcome(
+                    status="circuit_breaker",
+                    rounds_started=rounds_started,
+                    hud_gate_runs=hud_gate_runs,
+                    yield_count=yield_count,
+                    pause_count=pause_count,
+                    reconnect_count=reconnect_count,
+                    breaker=breaker,
+                )
 
             status: Literal["completed", "restarted_and_completed"] = (
                 "restarted_and_completed" if rounds_started > 1 else "completed"
