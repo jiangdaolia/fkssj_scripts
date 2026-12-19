@@ -39,11 +39,31 @@ from backend.engine.core.contracts import (
     WithdrawReason,
 )
 from backend.engine.mock_engine import format_shanghai_day
+from backend.engine.modules.battle._trial_layout import (
+    CHALLENGE_BOTTOM_TAB_PT,
+    CONGRATS_DISMISS_PT,
+    RED_BACK_PT,
+    TRIAL_CARD_LABELS,
+    TRIAL_CONGRATS_KEYWORDS,
+    TRIAL_CONGRATS_ROI,
+    TRIAL_DRAWER_ENTRY_PT,
+    TRIAL_FREE_SWEEP_BTN_PT,
+    TRIAL_FREE_SWEEP_SAFE_RADIUS_PX,
+    TRIAL_PANEL_TITLE_KEYWORDS,
+    TRIAL_PANEL_TITLE_ROI,
+    TRIAL_PURPLE_BUBBLE_DETECT_ROI,
+    TRIAL_SWEEP_BTN_ROI,
+    TRIAL_TAB_SPECS,
+    TrialTopRowState,
+    classify_trial_top_row,
+    enter_trial_panel,
+    select_trial_tab,
+    withdraw_from_trial_panel,
+)
 from backend.engine.modules.island._vision_helpers import (
     capture_frame,
     frame_mad as _frame_mad,
     is_clean_hud_frame as _is_clean_hud_frame,
-    match_ui_anchor as _match_anchor_present,
     ocr_roi,
     post_click_settle_s as _settle_s,
     raise_if_interrupted,
@@ -57,48 +77,10 @@ from backend.engine.pipeline_types import (
 from backend.vision.ports import CapturedFrame
 
 # ---------------------------------------------------------------------------
-# 试炼副本专属视觉 ROI 与安全点击坐标（894×1674 基准，全部零命中付费硬黑名单）
+# 纯免费试炼扫荡专属常量（共享坐标与三档像素判据统一由 `_trial_layout` 提供）
 # ---------------------------------------------------------------------------
 
-RED_BACK_PT: tuple[float, float] = (75.0, 1565.0)
-CHALLENGE_BOTTOM_TAB_PT: tuple[float, float] = (505.0, 1610.0)
-TRIAL_DRAWER_ENTRY_PT: tuple[float, float] = (404.0, 1430.0)
-TRIAL_PANEL_TITLE_ROI: tuple[int, int, int, int] = (160, 120, 740, 260)
-TRIAL_CONGRATS_ROI: tuple[int, int, int, int] = (160, 260, 740, 1280)
-TRIAL_SWEEP_BTN_ROI: tuple[int, int, int, int] = (580, 595, 865, 705)
-# 纯免费扫荡安全落点 x=630 (< 675)，严格避开 trial_sweep_diamond_btn (675..855, 595..705)
-TRIAL_FREE_SWEEP_BTN_PT: tuple[float, float] = (630.0, 650.0)
-CONGRATS_DISMISS_PT: tuple[float, float] = (560.0, 1480.0)
 MAX_FREE_SWEEPS_PER_TRIAL = 5
-
-TRIAL_TAB_SPECS: tuple[
-    tuple[Literal["heroExp", "forge", "petExp"], str, tuple[float, float]], ...
-] = (
-    ("heroExp", "英雄经验", (180.0, 1560.0)),
-    ("forge", "强化石", (540.0, 1560.0)),
-    ("petExp", "海兽经验", (680.0, 1560.0)),
-)
-
-TRIAL_CARD_LABELS: tuple[tuple[Literal["heroExp", "forge", "petExp"], str], ...] = (
-    ("heroExp", "英雄经验试炼"),
-    ("forge", "强化石试炼"),
-    ("petExp", "海兽经验试炼"),
-)
-
-TRIAL_PANEL_TITLE_KEYWORDS: tuple[str, ...] = (
-    "试炼",
-    "英雄经验",
-    "强化石",
-    "海兽经验",
-    "副本",
-)
-
-TRIAL_CONGRATS_KEYWORDS: tuple[str, ...] = (
-    "恭喜",
-    "获得",
-    "奖励",
-    "点击空白",
-)
 
 TRIAL_PAID_OR_AD_KEYWORDS: tuple[str, ...] = (
     "💎",
@@ -176,55 +158,7 @@ class BattleTrialSweepTask(BaseAutonomousTask):
         session: Any = None,
     ) -> EntryVerificationResult:
         _ = session
-        raise_if_interrupted(ctx)
-        wait_s = _settle_s(ctx)
-        safe_click(
-            ctx,
-            CHALLENGE_BOTTOM_TAB_PT[0],
-            CHALLENGE_BOTTOM_TAB_PT[1],
-            label="stage6:trials:open_challenge",
-            settle_s=wait_s,
-        )
-        safe_click(
-            ctx,
-            TRIAL_DRAWER_ENTRY_PT[0],
-            TRIAL_DRAWER_ENTRY_PT[1],
-            label="stage6:trials:open_trial_drawer",
-            settle_s=wait_s,
-        )
-        entry_frame = capture_frame(ctx)
-
-        if _is_clean_hud_frame(ctx, entry_frame):
-            return EntryVerificationResult.failed(
-                "试炼副本面板未打开（点击入口后仍停留在主界面）",
-                target_name="试炼副本",
-                frame_id=entry_frame.frame_id,
-            )
-
-        matched_anchors: list[str] = []
-        if _match_anchor_present(ctx, entry_frame, "red_back_btn"):
-            matched_anchors.append("red_back_btn")
-
-        title_lines = ocr_roi(
-            ctx, entry_frame, TRIAL_PANEL_TITLE_ROI, roi_name="trial_panel_title"
-        )
-        title_text = " ".join(line.text.strip() for line in title_lines if line.text.strip())
-        title_matched = any(kw in title_text for kw in TRIAL_PANEL_TITLE_KEYWORDS)
-
-        if not matched_anchors and not title_matched:
-            return EntryVerificationResult.failed(
-                "未检测到试炼副本标题或返回锚点，目标界面正交验真失败",
-                target_name="试炼副本",
-                ocr_summary=title_text,
-                frame_id=entry_frame.frame_id,
-            )
-
-        return EntryVerificationResult.ok(
-            target_name="试炼副本",
-            matched_anchors=tuple(matched_anchors),
-            ocr_summary=title_text,
-            frame_id=entry_frame.frame_id,
-        )
+        return enter_trial_panel(ctx, label_prefix="stage6:trials")
 
     async def execute(
         self,
@@ -265,12 +199,11 @@ class BattleTrialSweepTask(BaseAutonomousTask):
                 positive_exhausted_notes.append(f"{label}:台账已日清")
                 continue
 
-            safe_click(
+            select_trial_tab(
                 ctx,
-                tab_pt[0],
-                tab_pt[1],
-                label=f"stage6:trials:select_{trial_key}",
-                safe_radius_px=6.0,
+                trial_key,
+                tab_pt,
+                label_prefix="stage6:trials",
                 settle_s=wait_s,
             )
 
@@ -294,6 +227,32 @@ class BattleTrialSweepTask(BaseAutonomousTask):
                     roi_name=f"trial_{trial_key}_sweep_btn",
                 )
                 btn_text = " ".join(line.text.strip() for line in btn_lines if line.text.strip())
+                bubble_lines = ocr_roi(
+                    ctx,
+                    before_frame,
+                    TRIAL_PURPLE_BUBBLE_DETECT_ROI,
+                    roi_name=f"trial_{trial_key}_purple_bubble",
+                )
+                bubble_text = " ".join(
+                    line.text.strip() for line in bubble_lines if line.text.strip()
+                )
+                visual = classify_trial_top_row(
+                    before_frame.frame_bgr,
+                    bubble_ocr_text=bubble_text,
+                    sweep_ocr_text=btn_text,
+                )
+
+                # 优先同帧像素三档正向判据；第 2/3 档蓝色按钮严守零钻石/零广告红线直接判免费已耗尽
+                if visual.state in (
+                    TrialTopRowState.AD_PURPLE_READY,
+                    TrialTopRowState.DIAMOND_EXHAUSTED,
+                ):
+                    diamond_trap = True
+                    exhausted = True
+                    newly_exhausted_keys.append(trial_key)
+                    note_txt = btn_text or visual.state.value
+                    positive_exhausted_notes.append(f"{label}:{note_txt}")
+                    break
 
                 # 严格防假阳性红线：OCR 空读绝不判耗尽、绝不写当日台账！
                 if not btn_text:
@@ -303,12 +262,21 @@ class BattleTrialSweepTask(BaseAutonomousTask):
 
                 has_paid_or_ad = any(kw in btn_text for kw in TRIAL_PAID_OR_AD_KEYWORDS)
                 has_exhausted_text = any(kw in btn_text for kw in TRIAL_EXHAUSTED_KEYWORDS)
-                is_pure_free = (
-                    (not has_paid_or_ad)
-                    and (not has_exhausted_text)
-                    and ("免费" in btn_text)
-                    and ("扫荡" in btn_text)
-                )
+                if visual.state is TrialTopRowState.FREE_GREEN:
+                    # 实机第 1 档绿色免费按钮 OCR 仅显示「扫荡」，同帧绿色像素验真通过且无付费/耗尽关键词即放行
+                    is_pure_free = (
+                        (not has_paid_or_ad)
+                        and (not has_exhausted_text)
+                        and ("扫荡" in btn_text)
+                    )
+                else:
+                    # 兼容既有合成纯色测试帧的纯 OCR 判定路径
+                    is_pure_free = (
+                        (not has_paid_or_ad)
+                        and (not has_exhausted_text)
+                        and ("免费" in btn_text)
+                        and ("扫荡" in btn_text)
+                    )
 
                 if has_paid_or_ad or has_exhausted_text:
                     diamond_trap = has_paid_or_ad
@@ -325,13 +293,13 @@ class BattleTrialSweepTask(BaseAutonomousTask):
                     )
                     break
 
-                # 纯免费确认后点击左侧安全免费区（远离 trial_sweep_diamond_btn）
+                # 纯免费确认后点击左沿安全免费点 (670, 650) 并收紧半径 <= 2px（远离 trial_sweep_diamond_btn）
                 safe_click(
                     ctx,
                     TRIAL_FREE_SWEEP_BTN_PT[0],
                     TRIAL_FREE_SWEEP_BTN_PT[1],
                     label=f"stage6:trials:free_sweep_{trial_key}",
-                    safe_radius_px=6.0,
+                    safe_radius_px=TRIAL_FREE_SWEEP_SAFE_RADIUS_PX,
                     settle_s=wait_s,
                 )
                 after_sweep_frame = capture_frame(ctx)
@@ -394,7 +362,25 @@ class BattleTrialSweepTask(BaseAutonomousTask):
                 )
                 cached_frame = after_dismiss_frame
 
-                # 若已能从关浮层后的按钮文案看出付费/耗尽，直接收尾该本（无需多截一帧）
+                # 若已能从关浮层后的像素三档态或按钮文案看出付费/耗尽，直接收尾该本（无需多截一帧）
+                after_visual = classify_trial_top_row(
+                    after_dismiss_frame.frame_bgr,
+                    sweep_ocr_text=after_btn_text,
+                )
+                if after_visual.state in (
+                    TrialTopRowState.AD_PURPLE_READY,
+                    TrialTopRowState.DIAMOND_EXHAUSTED,
+                ):
+                    diamond_trap = True
+                    exhausted = True
+                    newly_exhausted_keys.append(trial_key)
+                    positive_exhausted_notes.append(
+                        f"{label}:{after_btn_text or after_visual.state.value}"
+                    )
+                    cached_frame = None
+                    if ctx.should_preempt():
+                        was_preempted = True
+                    break
                 if after_btn_text:
                     after_paid = any(kw in after_btn_text for kw in TRIAL_PAID_OR_AD_KEYWORDS)
                     after_ex = any(kw in after_btn_text for kw in TRIAL_EXHAUSTED_KEYWORDS)
@@ -549,35 +535,7 @@ class BattleTrialSweepTask(BaseAutonomousTask):
         session: Any = None,
     ) -> None:
         _ = (reason, session)
-        if ctx.ports is None:
-            return
-        wait_s = _settle_s(ctx)
-        for step_idx in range(3):
-            raise_if_interrupted(ctx)
-            frame = capture_frame(ctx)
-            if _is_clean_hud_frame(ctx, frame):
-                return
-            congrats_lines = ocr_roi(
-                ctx, frame, TRIAL_CONGRATS_ROI, roi_name="trial_congrats_overlay"
-            )
-            congrats_text = " ".join(line.text.strip() for line in congrats_lines if line.text.strip())
-            if any(kw in congrats_text for kw in TRIAL_CONGRATS_KEYWORDS):
-                safe_click(
-                    ctx,
-                    CONGRATS_DISMISS_PT[0],
-                    CONGRATS_DISMISS_PT[1],
-                    label=f"stage6:trials:withdraw_dismiss_congrats_{step_idx}",
-                    safe_radius_px=6.0,
-                    settle_s=wait_s,
-                )
-                continue
-            safe_click(
-                ctx,
-                RED_BACK_PT[0],
-                RED_BACK_PT[1],
-                label=f"stage6:trials:exit_{step_idx}" if step_idx > 0 else "stage6:trials:exit",
-                settle_s=wait_s,
-            )
+        withdraw_from_trial_panel(ctx, label_prefix="stage6:trials")
 
 
 class BattleTrialModule(BaseGameplayModule):

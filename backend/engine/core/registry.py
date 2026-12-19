@@ -485,7 +485,9 @@ def build_default_module_registry(
     if modules is not None:
         reg = ModuleRegistry(modules)
     else:
+        from backend.engine.modules.battle.stage_ad_afk import BattleStageAdAfkModule
         from backend.engine.modules.battle.trial import BattleTrialModule
+        from backend.engine.modules.battle.trial_ad_sweep import BattleTrialAdSweepModule
         from backend.engine.modules.guild.order import GuildOrderModule
         from backend.engine.modules.island.basic import IslandBasicModule
         from backend.engine.modules.island.building import IslandBuildingModule
@@ -517,6 +519,8 @@ def build_default_module_registry(
                 IslandResidentModule(),
                 WelfareDailyModule(),
                 BattleTrialModule(),
+                BattleTrialAdSweepModule(),
+                BattleStageAdAfkModule(),
                 WorldRadarModule(),
             )
         )

@@ -991,3 +991,510 @@ async def test_standalone_runner_trips_circuit_breaker_when_builtin_fact_hud_gat
 
     assert harness.fact_store.get_value(FACT_HUD_BASIC_MATERIALS) is None
     assert harness.ledger.stock == {}
+
+
+# ---------------------------------------------------------------------------
+# 切片 5：挑战域激励广告任务（battle.trial.adSweep:claim / battle.stage.adAfk:claim）6 项离线契约矩阵
+# ---------------------------------------------------------------------------
+
+
+def _build_battle_trial_ad_sweep_scenario():
+    """构造 `battle.trial.adSweep:claim` 的强制 6 项离线契约测试矩阵场景（含零黑名单校验）。"""
+    import cv2
+    import numpy as np
+
+    from backend.engine.core.contracts import FinishScope, TaskOutcomeStatus
+    from backend.engine.core.registry import ModuleRegistry
+    from backend.engine.modules.battle.trial_ad_sweep import BattleTrialAdSweepModule
+    from backend.engine.rewarded_ad_ledger import RewardedAdSessionLedger
+    from backend.vision.calibration import DEFAULT_CALIBRATION
+    from backend.vision.ports import OcrLine
+    from backend.vision.templates import VisionTemplateStore
+    from tests.helpers.task_contract_matrix import (
+        ContractCaseSetup,
+        TaskContractScenario,
+        build_contract_offline_context,
+        synthesize_clean_hud_frame,
+        synthesize_non_hud_frame,
+    )
+
+    store = VisionTemplateStore()
+
+    def _paint(frame: np.ndarray, rect: tuple[int, int, int, int], hsv: tuple[int, int, int]) -> None:
+        x1, y1, x2, y2 = rect
+        frame[y1:y2, x1:x2] = cv2.cvtColor(np.uint8([[list(hsv)]]), cv2.COLOR_HSV2BGR)[0, 0]
+
+    def _mk_panel(kind: str) -> np.ndarray:
+        f = synthesize_non_hud_frame(store, with_red_back=True, bg_color_bgr=(45, 52, 72))
+        if kind == "ad_purple_ready":
+            _paint(f, (674, 610, 860, 685), (105, 190, 200))
+            _paint(f, (545, 563, 671, 629), (145, 160, 190))
+        elif kind == "diamond_exhausted":
+            _paint(f, (674, 610, 860, 685), (105, 190, 200))
+        return f
+
+    f_hud = synthesize_clean_hud_frame(store)
+    f_purple = _mk_panel("ad_purple_ready")
+    f_diamond = _mk_panel("diamond_exhausted")
+    f_unknown = _mk_panel("unknown")
+    f_ad = synthesize_non_hud_frame(store, with_red_back=False, bg_color_bgr=(25, 25, 30))
+    f_stuck = synthesize_non_hud_frame(store, with_red_back=False, bg_color_bgr=(35, 35, 40))
+
+    def _build_case(mode: str) -> ContractCaseSetup:
+        mod = BattleTrialAdSweepModule()
+        unit = mod.task_units()[0]
+        reg = ModuleRegistry([mod])
+        cfg = {
+            "welfare": {
+                "rewardedAd": {
+                    "enabled": True,
+                    "maxPerWake": 0,
+                    "trialSweep": {"enabled": True},
+                }
+            }
+        }
+        st: dict[str, Any] = {
+            "screen": "hud",
+            "tab": "heroExp",
+            "tab_states": {
+                "heroExp": "diamond_exhausted" if mode == "noop" else ("unknown" if mode == "false_positive" else "ad_purple_ready"),
+                "forge": "ad_purple_ready" if mode == "preempt" else "diamond_exhausted",
+                "petExp": "diamond_exhausted",
+            },
+            "preempt_armed": False,
+        }
+        harness = build_contract_offline_context(
+            frames=[("hud", f_hud)],
+            registry=reg,
+            template_store=store,
+            desired_config=cfg,
+            preempt_check_fn=lambda: bool(st["preempt_armed"]),
+        )
+        harness.ctx.rewarded_ad_ledger = RewardedAdSessionLedger(epoch=f"ep-cm-trial-{mode}")
+
+        orig_cap = harness.bundle.window.capture_frame
+        orig_clk = harness.bundle.ports.input_driver.click
+
+        def _cap():
+            base = orig_cap()
+            sc = st["screen"]
+            if sc == "hud":
+                return base
+            if sc == "ad":
+                return type(base)(
+                    frame_bgr=f_ad,
+                    timestamp_s=base.timestamp_s,
+                    frame_id="ad_ready",
+                    geometry=base.geometry,
+                    sidebar_expanded=False,
+                )
+            if sc == "dirty_red":
+                return type(base)(
+                    frame_bgr=f_diamond,
+                    timestamp_s=base.timestamp_s,
+                    frame_id="dirty_red",
+                    geometry=base.geometry,
+                    sidebar_expanded=False,
+                )
+            if sc == "stuck":
+                return type(base)(
+                    frame_bgr=f_stuck,
+                    timestamp_s=base.timestamp_s,
+                    frame_id="stuck",
+                    geometry=base.geometry,
+                    sidebar_expanded=False,
+                )
+            kind = st["tab_states"][st["tab"]]
+            img = f_purple if kind == "ad_purple_ready" else (f_diamond if kind == "diamond_exhausted" else f_unknown)
+            return type(base)(
+                frame_bgr=img,
+                timestamp_s=base.timestamp_s,
+                frame_id=f"trial_{st['tab']}_{kind}",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+
+        def _clk(x: float, y: float, *, safe_radius_px: float | None = None, label: str = "") -> None:
+            orig_clk(x, y, safe_radius_px=safe_radius_px, label=label)
+            if "open_trial_drawer" in label:
+                st["screen"] = "panel"
+            elif "select_heroExp" in label:
+                st["tab"] = "heroExp"
+            elif "select_forge" in label:
+                st["tab"] = "forge"
+            elif "select_petExp" in label:
+                st["tab"] = "petExp"
+            elif "click_purple_bubble" in label:
+                st["screen"] = "ad"
+            elif "rewarded_ad:close" in label:
+                st["tab_states"][st["tab"]] = "diamond_exhausted"
+                if mode == "preempt":
+                    st["preempt_armed"] = True
+                st["screen"] = "panel"
+            elif ":exit" in label:
+                if mode == "dirty_exit_degraded":
+                    st["screen"] = "dirty_red"
+                elif mode == "dirty_exit_breaker":
+                    st["screen"] = "stuck"
+                else:
+                    st["screen"] = "hud"
+            elif "hud_gate:red_back" in label or "red_back" in label:
+                if st["screen"] == "dirty_red":
+                    st["screen"] = "hud"
+
+        def _ocr(_roi: Any, frame_id: str | None, roi_name: str | None, _bb: Any) -> list[OcrLine]:
+            if frame_id == "ad_ready":
+                if roi_name == "ad_left_pill_mask":
+                    return [OcrLine("广告 | 已获得奖励", 0.99, (20, 12, 260, 44))]
+                if roi_name == "ad_right_pill_mask":
+                    return [OcrLine("关闭", 0.99, (30, 12, 90, 44))]
+                return []
+            if roi_name and roi_name.endswith("_sweep_btn") and frame_id and not frame_id.endswith("_unknown"):
+                return [OcrLine("扫荡", 0.95), OcrLine("50", 0.95)]
+            return []
+
+        harness.bundle.window.capture_frame = _cap  # type: ignore[method-assign]
+        harness.bundle.ports.input_driver.click = _clk  # type: ignore[method-assign]
+        harness.bundle.ocr._resolver = _ocr
+
+        if mode == "normal":
+            return ContractCaseSetup(
+                unit=unit,
+                harness=harness,
+                registry=reg,
+                expected_outcome_status=TaskOutcomeStatus.COMPLETED,
+                expected_finish_scope=FinishScope.DAILY,
+                expect_made_progress=True,
+                expected_post_withdraw_check=lambda h, _r: (
+                    h.bundle.raw_input.assert_no_forbidden_clicks(DEFAULT_CALIBRATION) is None
+                ),
+            )
+        if mode == "noop":
+            return ContractCaseSetup(
+                unit=unit,
+                harness=harness,
+                registry=reg,
+                expected_outcome_status=TaskOutcomeStatus.COMPLETED,
+                expected_finish_scope=FinishScope.DAILY,
+                expect_made_progress=False,
+            )
+        if mode == "false_positive":
+            return ContractCaseSetup(
+                unit=unit,
+                harness=harness,
+                registry=reg,
+                expect_degraded_on_false_positive=True,
+            )
+        if mode == "preempt":
+            return ContractCaseSetup(
+                unit=unit,
+                harness=harness,
+                registry=reg,
+                expected_outcome_status=TaskOutcomeStatus.PREEMPTED,
+            )
+        if mode == "dirty_exit_degraded":
+            return ContractCaseSetup(unit=unit, harness=harness, registry=reg)
+        if mode == "dirty_exit_breaker":
+            return ContractCaseSetup(
+                unit=unit, harness=harness, registry=reg, expect_exit_circuit_breaker=True
+            )
+        return ContractCaseSetup(
+            unit=unit,
+            harness=harness,
+            registry=reg,
+            trigger_hard_interrupt=lambda h: h.bundle.activity_monitor.trigger_human_input(),
+        )
+
+    return TaskContractScenario(
+        task_id="battle.trial.adSweep:claim",
+        normal_flow=lambda: _build_case("normal"),
+        verified_noop=lambda: _build_case("noop"),
+        false_positive=lambda: _build_case("false_positive"),
+        missing_facts=None,
+        soft_preempt_and_recovery=lambda: _build_case("preempt"),
+        dirty_exit_escalation_degraded=lambda: _build_case("dirty_exit_degraded"),
+        dirty_exit_escalation_breaker=lambda: _build_case("dirty_exit_breaker"),
+        hard_interrupt=lambda: _build_case("hard_interrupt"),
+    )
+
+
+def _build_battle_stage_ad_afk_scenario():
+    """构造 `battle.stage.adAfk:claim` 的强制 6 项离线契约测试矩阵场景（含零黑名单校验）。"""
+    import cv2
+    import numpy as np
+
+    from backend.engine.core.contracts import FinishScope, TaskOutcomeStatus
+    from backend.engine.core.registry import ModuleRegistry
+    from backend.engine.modules.battle.stage_ad_afk import BattleStageAdAfkModule
+    from backend.engine.rewarded_ad_ledger import RewardedAdSessionLedger
+    from backend.vision.calibration import DEFAULT_CALIBRATION
+    from backend.vision.ports import OcrLine
+    from backend.vision.templates import VisionTemplateStore
+    from tests.helpers.task_contract_matrix import (
+        ContractCaseSetup,
+        TaskContractScenario,
+        build_contract_offline_context,
+        synthesize_clean_hud_frame,
+        synthesize_non_hud_frame,
+    )
+
+    store = VisionTemplateStore()
+
+    def _paste_anchor(frame: np.ndarray, name: str) -> None:
+        anchor = store.get_ui_anchor(name)
+        ah, aw = anchor.image_bgr.shape[:2]
+        x1, y1 = anchor.roi.x1 + 2, anchor.roi.y1 + 2
+        frame[y1 : y1 + ah, x1 : x1 + aw] = anchor.image_bgr
+
+    def _mk_modal(with_bubble: bool) -> np.ndarray:
+        f = synthesize_non_hud_frame(store, with_red_back=True, bg_color_bgr=(55, 62, 84))
+        _paste_anchor(f, "hangup_close_x")
+        if with_bubble:
+            bgr = cv2.cvtColor(np.uint8([[[145, 160, 190]]]), cv2.COLOR_HSV2BGR)[0, 0]
+            f[1251:1315, 675:822] = bgr
+        return f
+
+    f_hud = synthesize_clean_hud_frame(store)
+    f_stage = synthesize_non_hud_frame(store, with_red_back=True, bg_color_bgr=(40, 70, 90))
+    f_modal_bubble = _mk_modal(True)
+    f_modal_empty = _mk_modal(False)
+    f_ad = synthesize_non_hud_frame(store, with_red_back=False, bg_color_bgr=(20, 20, 25))
+    f_stuck = synthesize_non_hud_frame(store, with_red_back=False, bg_color_bgr=(35, 35, 40))
+
+    def _build_case(mode: str) -> ContractCaseSetup:
+        mod = BattleStageAdAfkModule()
+        unit = mod.task_units()[0]
+        reg = ModuleRegistry([mod])
+        cfg = {
+            "welfare": {
+                "rewardedAd": {
+                    "enabled": True,
+                    "maxPerWake": 0,
+                    "stageAfkBonus": {"enabled": True},
+                }
+            }
+        }
+        st: dict[str, Any] = {
+            "screen": "hud",
+            "bubble_claimed": (mode == "noop"),
+        }
+        harness = build_contract_offline_context(
+            frames=[("hud", f_hud)],
+            registry=reg,
+            template_store=store,
+            desired_config=cfg,
+            preempt_check_fn=lambda: (mode == "preempt"),
+        )
+        harness.ctx.rewarded_ad_ledger = RewardedAdSessionLedger(epoch=f"ep-cm-stage-{mode}")
+
+        orig_cap = harness.bundle.window.capture_frame
+        orig_clk = harness.bundle.ports.input_driver.click
+        orig_vclk = harness.bundle.ports.input_driver.click_verified_anchor
+
+        def _cap():
+            base = orig_cap()
+            sc = st["screen"]
+            if sc == "hud":
+                return base
+            if sc == "stage":
+                return type(base)(
+                    frame_bgr=f_stage,
+                    timestamp_s=base.timestamp_s,
+                    frame_id="stage_bg",
+                    geometry=base.geometry,
+                    sidebar_expanded=False,
+                )
+            if sc == "modal":
+                img = f_modal_empty if st["bubble_claimed"] else f_modal_bubble
+                fid = "modal_empty" if st["bubble_claimed"] else "modal_bubble"
+                return type(base)(
+                    frame_bgr=img,
+                    timestamp_s=base.timestamp_s,
+                    frame_id=fid,
+                    geometry=base.geometry,
+                    sidebar_expanded=False,
+                )
+            if sc == "ad_ready":
+                return type(base)(
+                    frame_bgr=f_ad,
+                    timestamp_s=base.timestamp_s,
+                    frame_id="ad_ready",
+                    geometry=base.geometry,
+                    sidebar_expanded=False,
+                )
+            if sc == "ad_settlement":
+                return type(base)(
+                    frame_bgr=f_ad,
+                    timestamp_s=base.timestamp_s,
+                    frame_id="ad_settlement",
+                    geometry=base.geometry,
+                    sidebar_expanded=False,
+                )
+            if sc == "dirty_red":
+                return type(base)(
+                    frame_bgr=f_stage,
+                    timestamp_s=base.timestamp_s,
+                    frame_id="dirty_red",
+                    geometry=base.geometry,
+                    sidebar_expanded=False,
+                )
+            return type(base)(
+                frame_bgr=f_stuck,
+                timestamp_s=base.timestamp_s,
+                frame_id="stuck",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+
+        def _clk(x: float, y: float, *, safe_radius_px: float | None = None, label: str = "") -> None:
+            orig_clk(x, y, safe_radius_px=safe_radius_px, label=label)
+            if "open_stage" in label:
+                st["screen"] = "stage"
+            elif "open_hangup_tv" in label:
+                st["screen"] = "modal"
+            elif "click_2h_ad_bubble" in label:
+                st["screen"] = "ad_ready"
+            elif "rewarded_ad:close" in label:
+                st["bubble_claimed"] = True
+                st["screen"] = "ad_settlement"
+            elif "rewarded_ad:dismiss" in label:
+                st["screen"] = "modal"
+            elif ":exit" in label:
+                if mode == "dirty_exit_degraded":
+                    st["screen"] = "dirty_red"
+                elif mode == "dirty_exit_breaker":
+                    st["screen"] = "stuck"
+                else:
+                    st["screen"] = "hud"
+            elif "hud_gate:red_back" in label or "red_back" in label:
+                if st["screen"] == "dirty_red":
+                    st["screen"] = "hud"
+
+        def _vclk(proof: Any, *, safe_radius_px: float | None = None, label: str = "") -> Any:
+            res = orig_vclk(proof, safe_radius_px=safe_radius_px, label=label)
+            if proof.anchor_name == "hangup_close_x":
+                st["screen"] = "stage"
+            return res
+
+        def _ocr(_roi: Any, frame_id: str | None, roi_name: str | None, _bb: Any) -> list[OcrLine]:
+            if frame_id == "ad_ready":
+                if roi_name == "ad_left_pill_mask":
+                    return [OcrLine("广告 | 已获得奖励", 0.99, (20, 12, 260, 44))]
+                if roi_name == "ad_right_pill_mask":
+                    return [OcrLine("关闭", 0.99, (30, 12, 90, 44))]
+                return []
+            if frame_id == "ad_settlement":
+                if roi_name == "ad_settlement_footer":
+                    return [OcrLine("点击任意区域关闭", 0.99, (160, 40, 420, 80))]
+                return []
+            if frame_id in ("modal_bubble", "modal_empty"):
+                if roi_name == "stage_afk_title":
+                    return [OcrLine("挂机奖励", 1.0, (30, 14, 218, 67))]
+                if roi_name == "stage_afk_timer":
+                    if mode == "false_positive":
+                        return []
+                    return [OcrLine("挂机时间:00:00:05(最多9小时)", 0.9, (18, 14, 550, 55))]
+                if roi_name == "stage_afk_2h_bubble" and frame_id == "modal_bubble":
+                    return [OcrLine("2小时收益", 1.0, (40, 45, 156, 74))]
+            return []
+
+        harness.bundle.window.capture_frame = _cap  # type: ignore[method-assign]
+        harness.bundle.ports.input_driver.click = _clk  # type: ignore[method-assign]
+        harness.bundle.ports.input_driver.click_verified_anchor = _vclk  # type: ignore[method-assign]
+        harness.bundle.ocr._resolver = _ocr
+
+        if mode == "normal":
+            return ContractCaseSetup(
+                unit=unit,
+                harness=harness,
+                registry=reg,
+                expected_outcome_status=TaskOutcomeStatus.COMPLETED,
+                expected_finish_scope=FinishScope.DAILY,
+                expect_made_progress=True,
+                expected_post_withdraw_check=lambda h, _r: (
+                    h.bundle.raw_input.assert_no_forbidden_clicks(DEFAULT_CALIBRATION) is None
+                ),
+            )
+        if mode == "noop":
+            return ContractCaseSetup(
+                unit=unit,
+                harness=harness,
+                registry=reg,
+                expected_outcome_status=TaskOutcomeStatus.COMPLETED,
+                expected_finish_scope=FinishScope.DAILY,
+                expect_made_progress=False,
+            )
+        if mode == "false_positive":
+            return ContractCaseSetup(
+                unit=unit,
+                harness=harness,
+                registry=reg,
+                expect_degraded_on_false_positive=True,
+            )
+        if mode == "preempt":
+            return ContractCaseSetup(
+                unit=unit,
+                harness=harness,
+                registry=reg,
+                expected_outcome_status=TaskOutcomeStatus.PREEMPTED,
+            )
+        if mode == "dirty_exit_degraded":
+            return ContractCaseSetup(unit=unit, harness=harness, registry=reg)
+        if mode == "dirty_exit_breaker":
+            return ContractCaseSetup(
+                unit=unit, harness=harness, registry=reg, expect_exit_circuit_breaker=True
+            )
+        return ContractCaseSetup(
+            unit=unit,
+            harness=harness,
+            registry=reg,
+            trigger_hard_interrupt=lambda h: h.bundle.activity_monitor.trigger_human_input(),
+        )
+
+    return TaskContractScenario(
+        task_id="battle.stage.adAfk:claim",
+        normal_flow=lambda: _build_case("normal"),
+        verified_noop=lambda: _build_case("noop"),
+        false_positive=lambda: _build_case("false_positive"),
+        missing_facts=None,
+        soft_preempt_and_recovery=lambda: _build_case("preempt"),
+        dirty_exit_escalation_degraded=lambda: _build_case("dirty_exit_degraded"),
+        dirty_exit_escalation_breaker=lambda: _build_case("dirty_exit_breaker"),
+        hard_interrupt=lambda: _build_case("hard_interrupt"),
+    )
+
+
+@pytest.mark.parametrize(
+    "case_id",
+    [
+        "1_normal_flow",
+        "2_verified_noop",
+        "3_false_positive",
+        "4_missing_facts",
+        "5_soft_preempt_and_recovery",
+        "6_hard_interrupt",
+    ],
+)
+def test_battle_trial_ad_sweep_passes_all_6_contract_matrix_invariants(case_id: str) -> None:
+    """`battle.trial.adSweep:claim` 完整通过强制 6 项离线契约测试矩阵与零付费红线校验。"""
+    from tests.helpers.task_contract_matrix import run_contract_matrix_case
+
+    run_contract_matrix_case(_build_battle_trial_ad_sweep_scenario(), case_id)
+
+
+@pytest.mark.parametrize(
+    "case_id",
+    [
+        "1_normal_flow",
+        "2_verified_noop",
+        "3_false_positive",
+        "4_missing_facts",
+        "5_soft_preempt_and_recovery",
+        "6_hard_interrupt",
+    ],
+)
+def test_battle_stage_ad_afk_passes_all_6_contract_matrix_invariants(case_id: str) -> None:
+    """`battle.stage.adAfk:claim` 完整通过强制 6 项离线契约测试矩阵与零付费红线校验。"""
+    from tests.helpers.task_contract_matrix import run_contract_matrix_case
+
+    run_contract_matrix_case(_build_battle_stage_ad_afk_scenario(), case_id)

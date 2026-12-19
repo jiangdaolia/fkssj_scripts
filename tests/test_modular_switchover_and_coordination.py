@@ -85,6 +85,8 @@ def test_default_module_registry_and_dynamic_capabilities_without_mvp_constant()
         "island.resident",
         "welfare.daily",
         "battle.trial",
+        "battle.trial.adSweep",
+        "battle.stage.adAfk",
         "world.radar",
     }
     assert set(reg.module_ids) == expected_module_ids
@@ -110,6 +112,8 @@ def test_default_module_registry_and_dynamic_capabilities_without_mvp_constant()
         "guild.order",
         "welfare.daily",
         "battle.trial",
+        "battle.trial.adSweep",
+        "battle.stage.adAfk",
         "world.radar",
     }
     assert {k for k, v in caps.items() if v == "connected"} == expected_connected

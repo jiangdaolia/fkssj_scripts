@@ -85,6 +85,8 @@ EXPECTED_13_MODULE_IDS: frozenset[str] = frozenset(
         "island.resident",
         "welfare.daily",
         "battle.trial",
+        "battle.trial.adSweep",
+        "battle.stage.adAfk",
         "world.radar",
     }
 )
@@ -111,6 +113,8 @@ EXPECTED_20_TASK_IDS: frozenset[str] = frozenset(
         "welfare.daily:idle_chest",
         "welfare.daily:redeem_codes",
         "battle.trial:sweep",
+        "battle.trial.adSweep:claim",
+        "battle.stage.adAfk:claim",
         "world.radar",
     }
 )
@@ -236,8 +240,8 @@ def test_all_13_modules_20_tasks_implement_native_autonomous_contract() -> None:
     assert frozenset(reg.module_ids) == EXPECTED_13_MODULE_IDS
     all_descs = reg.all_tasks()
     all_units = reg.all_task_units()
-    assert len(all_descs) == 21
-    assert len(all_units) == 21
+    assert len(all_descs) == len(EXPECTED_20_TASK_IDS)
+    assert len(all_units) == len(EXPECTED_20_TASK_IDS)
     assert {t.task_id for t in all_descs} == EXPECTED_20_TASK_IDS
     assert {u.descriptor.task_id for u in all_units} == EXPECTED_20_TASK_IDS
 
@@ -275,6 +279,7 @@ def test_all_20_tasks_covered_by_offline_6_item_contract_matrix_zero_skips() -> 
         test_contract_batch_a_gather_and_basic as batch_a,
         test_contract_batch_b_farm_and_factory as batch_b,
         test_contract_batch_c_fulfillment_and_daily as batch_c,
+        test_standalone_runner_and_contract_matrix as standalone_matrix,
         test_world_radar_contract as world_radar_contract,
     )
 
@@ -302,17 +307,20 @@ def test_all_20_tasks_covered_by_offline_6_item_contract_matrix_zero_skips() -> 
         batch_c._make_cargo_berth_scenario(3),
         batch_c._make_guild_scenario(),
         batch_c._make_resident_scenario(),
+        # Battle Rewarded Ad Tasks (Issue #177)
+        standalone_matrix._build_battle_trial_ad_sweep_scenario(),
+        standalone_matrix._build_battle_stage_ad_afk_scenario(),
         # World (Spec #101 / Issue #105)
         world_radar_contract._build_world_radar_scenario(),
     ]
 
     assert len(CONTRACT_MATRIX_CASE_IDS) == 6
     covered_ids = {sc.task_id for sc in scenarios}
-    assert len(scenarios) == 21
+    assert len(scenarios) == len(EXPECTED_20_TASK_IDS)
     assert covered_ids == EXPECTED_20_TASK_IDS
 
     # 校验全部契约矩阵测试文件本身无 skip / skipif / xfail 豁免标记
-    for mod in (batch_a, batch_b, batch_c, world_radar_contract):
+    for mod in (batch_a, batch_b, batch_c, standalone_matrix, world_radar_contract):
         src_path = Path(mod.__file__)
         tree = ast.parse(src_path.read_text(encoding="utf-8"), filename=str(src_path))
         for node in ast.walk(tree):
@@ -636,9 +644,11 @@ def test_14th_custom_gameplay_module_zero_kernel_edits_e2e(
     runs_log: list[str] = []
     custom_mod = _CustomExpeditionModule(runs_log)
     reg = build_default_module_registry()
+    base_mod_count = len(reg.modules)
+    base_task_count = len(reg.all_tasks())
     reg.register(custom_mod)
-    assert len(reg.modules) == 15
-    assert len(reg.all_tasks()) == 24
+    assert len(reg.modules) == base_mod_count + 1
+    assert len(reg.all_tasks()) == base_task_count + 3
 
     assets = load_static_asset_bundle()
     base_cfg = assets.clone_default_desired_config()
