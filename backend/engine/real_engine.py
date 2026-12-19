@@ -89,6 +89,7 @@ from backend.engine.scheduling_projector import (
 )
 from backend.engine.three_module_loop import (
     DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S,
+    REWARDED_AD_ALLOWED_MODULE_IDS,
     build_three_module_loop_policy,
     compute_farm_wakeup_at_ms,
     compute_shortest_production_wake_at_ms,
@@ -153,12 +154,20 @@ class RealSchedulerConfig:
         *,
         fallback_cooldown_s: float = DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S,
         prevent_display_sleep: bool = True,
+        include_rewarded_ad: bool = False,
         **kwargs: Any,
     ) -> "RealSchedulerConfig":
-        """构造「农作物 -> 工厂 -> 基础原料采补」三模块循环 + 工厂最短生成时间唤醒配置。"""
+        """构造「农作物 -> 工厂 -> 基础原料采补」三模块循环 + 工厂最短生成时间唤醒配置。
+
+        当 `include_rewarded_ad=True`（控制台默认模式）时，在三模块阶段之后额外放行 5 个常驻激励广告模块，
+        其执行受控制台开关 `welfare.rewardedAd.enabled` 与每日 `FinishScope.DAILY` 持久化门控。
+        """
         return cls(
             cycle_loop_policy=build_three_module_loop_policy(
                 fallback_cooldown_s=fallback_cooldown_s,
+                extra_allowed_module_ids=(
+                    REWARDED_AD_ALLOWED_MODULE_IDS if include_rewarded_ad else ()
+                ),
             ),
             prevent_display_sleep=prevent_display_sleep,
             **kwargs,

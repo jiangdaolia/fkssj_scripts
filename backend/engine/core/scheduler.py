@@ -572,7 +572,24 @@ class TaskScheduler:
             if pos is not None:
                 stage_idx, intra_idx = pos
             else:
-                stage_idx, intra_idx = (len(policy.ordered_task_stages), slot.reg_order)
+                stage_idx = len(policy.ordered_task_stages)
+                ad_ledger = self._rewarded_ad_ledger
+                if (
+                    ad_ledger is not None
+                    and hasattr(ad_ledger, "task_order")
+                    and tdesc.task_id in ad_ledger.task_order
+                    and (
+                        getattr(ad_ledger, "rotation_offset", 0) > 0
+                        or getattr(ad_ledger, "has_rotation_yield", False)
+                    )
+                    and (
+                        not hasattr(ad_ledger, "effective_max_per_wake")
+                        or ad_ledger.effective_max_per_wake(self._last_desired_config) > 0
+                    )
+                ):
+                    intra_idx = int(ad_ledger.rotation_rank(tdesc.task_id))
+                else:
+                    intra_idx = slot.reg_order
             return (
                 stage_idx,
                 intra_idx,

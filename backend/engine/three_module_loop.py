@@ -13,7 +13,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from backend.engine.core.context import CycleContext
@@ -49,6 +49,20 @@ THREE_MODULE_ALLOWED_MODULE_IDS: tuple[str, ...] = (
     "island.gather.diving",
 )
 
+# 5 个常驻激励广告自治模块（ADR-0023）：控制台默认放行，受 `welfare.rewardedAd.enabled` 与当日 `DAILY` 持久化门控
+REWARDED_AD_ALLOWED_MODULE_IDS: tuple[str, ...] = (
+    "welfare.adShop",
+    "hero.adRecruit",
+    "antique.adRecruit",
+    "battle.trial.adSweep",
+    "battle.stage.adAfk",
+)
+
+THREE_MODULE_WITH_REWARDED_AD_ALLOWED_MODULE_IDS: tuple[str, ...] = (
+    *THREE_MODULE_ALLOWED_MODULE_IDS,
+    *REWARDED_AD_ALLOWED_MODULE_IDS,
+)
+
 THREE_MODULE_ORDERED_STAGES: tuple[tuple[str, ...], ...] = (
     ("island.farm:harvest", "island.farm:replant"),
     ("island.factory:collect", "island.factory:produce"),
@@ -65,10 +79,20 @@ FACTORY_ANCHOR_STAGE_INDEX: int = 1
 def build_three_module_loop_policy(
     *,
     fallback_cooldown_s: float = DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S,
+    extra_allowed_module_ids: Sequence[str] = (),
 ) -> CycleLoopPolicy:
-    """构造「农作物 -> 工厂 -> 基础原料采补（拾荒/钓鱼/潜水）」三模块循环策略。"""
+    """构造「农作物 -> 工厂 -> 基础原料采补（拾荒/钓鱼/潜水）」三模块循环策略。
+
+    `extra_allowed_module_ids` 为空时严格保持纯净三模块白名单；若显式传入附加模块（例如
+    `REWARDED_AD_ALLOWED_MODULE_IDS`），这些模块自动排在三模块阶段之后执行，不影响原有阶段顺序与唤醒机制。
+    """
+    allowed: list[str] = list(THREE_MODULE_ALLOWED_MODULE_IDS)
+    for raw_id in extra_allowed_module_ids:
+        clean_id = str(raw_id or "").strip()
+        if clean_id and clean_id not in allowed:
+            allowed.append(clean_id)
     return CycleLoopPolicy(
-        allowed_module_ids=THREE_MODULE_ALLOWED_MODULE_IDS,
+        allowed_module_ids=tuple(allowed),
         ordered_task_stages=THREE_MODULE_ORDERED_STAGES,
         fallback_cooldown_s=max(1.0, float(fallback_cooldown_s)),
         use_shortest_production_wakeup=True,
@@ -260,8 +284,10 @@ __all__ = [
     "DEFAULT_FARM_WAKEUP_DELAY_S",
     "DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S",
     "FACTORY_ANCHOR_STAGE_INDEX",
+    "REWARDED_AD_ALLOWED_MODULE_IDS",
     "THREE_MODULE_ALLOWED_MODULE_IDS",
     "THREE_MODULE_ORDERED_STAGES",
+    "THREE_MODULE_WITH_REWARDED_AD_ALLOWED_MODULE_IDS",
     "build_three_module_loop_policy",
     "compute_farm_wakeup_at_ms",
     "compute_shortest_production_wake_at_ms",

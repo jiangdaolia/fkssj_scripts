@@ -33,11 +33,17 @@ from backend.engine.factory_progress_bridge import resolve_factory_progress_stat
 from backend.engine.factory_progress_ledger import BuildingQueueState
 from backend.engine.protocol import EngineSink
 from backend.engine.real_engine import RealExecutionEngine, RealSchedulerConfig
+from backend.engine.rewarded_ad_ledger import (
+    WAVE_AD_BUDGET_EXHAUSTED_REASON,
+    RewardedAdSessionLedger,
+)
 from backend.engine.scheduling_projector import project_scheduling_config
 from backend.engine.three_module_loop import (
     DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S,
+    REWARDED_AD_ALLOWED_MODULE_IDS,
     THREE_MODULE_ALLOWED_MODULE_IDS,
     THREE_MODULE_ORDERED_STAGES,
+    THREE_MODULE_WITH_REWARDED_AD_ALLOWED_MODULE_IDS,
     build_three_module_loop_policy,
     compute_shortest_production_wake_at_ms,
     resolve_earliest_factory_claim_ms,
@@ -699,19 +705,269 @@ def test_macos_display_sleep_guard_uses_caffeinate_bound_to_owner_pid(
 def test_create_app_defaults_to_three_module_loop_while_preserving_full_capabilities(
     tmp_path: Path,
 ) -> None:
-    """create_app() 默认真实主引擎装配三模块循环 + 防熄屏，同时完整保留全 14 模块能力声明。"""
+    """create_app() 默认真实主引擎装配「三模块循环 + 5 个激励广告任务」+ 防熄屏，同时完整保留全量模块能力声明。"""
     app = create_app(db_path=tmp_path / "app.db", enable_mock_background_loop=False)
     real_eng = app.state.engines["wechat_vision"]
     assert isinstance(real_eng, RealExecutionEngine)
     policy = real_eng._scheduler_config.cycle_loop_policy
     assert policy is not None
-    assert policy.allowed_module_ids == THREE_MODULE_ALLOWED_MODULE_IDS
+    assert policy.allowed_module_ids == THREE_MODULE_WITH_REWARDED_AD_ALLOWED_MODULE_IDS
+    assert set(REWARDED_AD_ALLOWED_MODULE_IDS).issubset(set(policy.allowed_module_ids))
+    assert set(THREE_MODULE_ALLOWED_MODULE_IDS).issubset(set(policy.allowed_module_ids))
     assert policy.ordered_task_stages == THREE_MODULE_ORDERED_STAGES
     assert policy.fallback_cooldown_s == DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S
     assert policy.use_shortest_production_wakeup is True
     assert real_eng._scheduler_config.prevent_display_sleep is True
 
-    # 模块注册表仍包含全部 14 模块，不破坏能力声明与卡片契约
+    # 纯净三模块工厂默认仍严格保持 5 个基地经济模块不变
+    pure_policy = RealSchedulerConfig.for_three_module_loop().cycle_loop_policy
+    assert pure_policy is not None
+    assert pure_policy.allowed_module_ids == THREE_MODULE_ALLOWED_MODULE_IDS
+
+    # 模块注册表仍包含全部已注册模块，不破坏能力声明与卡片契约
     assert set(real_eng.module_registry.module_ids) == set(
         build_default_module_registry().module_ids
     )
+
+
+class _StubRewardedAdTaskUnit(BaseAutonomousTask):
+    """测试用激励广告任务桩：支持开关控制、DAILY 完成态与 maxPerWake 波次预算耗尽。"""
+
+    def __init__(
+        self,
+        task_id: str,
+        log: list[str],
+        *,
+        finish_daily_on_run: bool = True,
+    ) -> None:
+        self.descriptor = TaskDescriptor(
+            task_id=task_id,
+            display_name=task_id,
+            role=TaskRole.STANDALONE,
+            default_tier=PriorityTier.P3,
+            default_order=120,
+            finish_scope=FinishScope.DAILY,
+            preemptible=True,
+            preempt_withdrawal_timeout_ms=90_000,
+            leaves_clean_hud=False,
+        )
+        self._log = log
+        self._finish_daily_on_run = finish_daily_on_run
+
+    def evaluate_eligibility(self, view: Any) -> TaskEligibility:
+        welfare = view.desired_config.get("welfare") or {}
+        rad = welfare.get("rewardedAd") or {}
+        if not bool(rad.get("enabled", False)):
+            return TaskEligibility.disabled("rewarded_ad_disabled")
+        ledger = getattr(view, "rewarded_ad_ledger", None)
+        if ledger is not None:
+            elig = ledger.check_task_eligibility(
+                self.descriptor.task_id,
+                now_ms=view.now_ms,
+                desired_config=view.desired_config,
+            )
+            if elig is not None:
+                return elig
+        return TaskEligibility.runnable()
+
+    async def execute(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        entry: Any,
+        session: Any = None,
+    ) -> TaskExecutionDraft:
+        _ = (entry, session)
+        ledger = getattr(ctx, "rewarded_ad_ledger", None)
+        if ledger is not None and ledger.is_wave_budget_exhausted(ctx.desired_config):
+            ledger.mark_yielded_for_budget(self.descriptor.task_id)
+            return TaskExecutionDraft.completed(
+                finish_scope=FinishScope.CYCLE,
+                claimed_made_progress=False,
+                verified_noop=True,
+                verified_noop_reason=WAVE_AD_BUDGET_EXHAUSTED_REASON,
+            )
+        self._log.append(self.descriptor.task_id)
+        if ledger is not None:
+            ledger.record_outcome(
+                self.descriptor.task_id,
+                "rewarded_completed",
+                now_ms=ctx.now_ms(),
+                desired_config=ctx.desired_config,
+            )
+        if self._finish_daily_on_run:
+            return TaskExecutionDraft.completed(
+                finish_scope=FinishScope.DAILY,
+                claimed_made_progress=True,
+            )
+        return TaskExecutionDraft.completed(
+            finish_scope=FinishScope.CYCLE,
+            claimed_made_progress=True,
+        )
+
+
+@pytest.mark.asyncio
+async def test_three_module_with_rewarded_ad_runs_after_three_modules_and_skips_once_daily_done() -> None:
+    """控制台模式（三模块 + 激励广告）：
+    1. 未开开关时 5 个广告任务均不运行；
+    2. 开启开关后严格排在 农田 -> 工厂 -> 补采 之后执行；
+    3. 当日已完成或检测到已看完（FinishScope.DAILY）后，当日后续所有波次零再跑，次日 00:00 后才重新恢复。
+    """
+    log: list[str] = []
+    base_reg, _ = _build_stub_registry(log)
+    ad_shop = _StubRewardedAdTaskUnit("welfare.adShop:claim", log, finish_daily_on_run=True)
+    hero_ad = _StubRewardedAdTaskUnit("hero.adRecruit:claim", log, finish_daily_on_run=True)
+    reg = ModuleRegistry(
+        (
+            *base_reg.modules,
+            _StubModule("welfare.adShop", (ad_shop,)),
+            _StubModule("hero.adRecruit", (hero_ad,)),
+        )
+    )
+    policy = build_three_module_loop_policy(
+        extra_allowed_module_ids=REWARDED_AD_ALLOWED_MODULE_IDS,
+    )
+
+    # 2026-06-15 10:00:00+08:00
+    day1_ms = 1_781_488_800_000
+    now_box = [day1_ms]
+    ad_ledger = RewardedAdSessionLedger(epoch="ep-console-daily")
+    scheduler = TaskScheduler(
+        registry=reg,
+        clock_fn=lambda: now_box[0],
+        cycle_loop_policy=policy,
+        rewarded_ad_ledger=ad_ledger,
+    )
+
+    # 1. 默认关闭 welfare.rewardedAd.enabled -> 仅跑三模块，广告零执行
+    cfg_off: dict[str, Any] = {"welfare": {"rewardedAd": {"enabled": False, "maxPerWake": 0}}}
+    ctx_off = CycleContext.for_snapshot(
+        account_id=1,
+        epoch="ep-console-daily",
+        desired_config=cfg_off,
+        projection=project_scheduling_config(cfg_off),
+        sink=None,  # type: ignore[arg-type]
+        now_ms=now_box[0],
+        daily_ledger={},
+        runtime_state={},
+        clock_fn=lambda: now_box[0],
+        rewarded_ad_ledger=ad_ledger,
+    )
+    await scheduler.hydrate(ctx_off)
+    await scheduler.drain_until_quiescent(ctx_off)
+    three_module_order = [
+        "island.farm:harvest",
+        "island.farm:replant",
+        "island.factory:collect",
+        "island.factory:produce",
+        "island.gather.salvage:collect",
+        "island.gather.fishing:collect",
+        "island.gather.diving:collect",
+    ]
+    assert log == three_module_order
+
+    # 2. 开启激励广告：第 1 波严格在三模块之后跑完并写入 FinishScope.DAILY
+    log.clear()
+    now_box[0] += 300_000
+    cfg_on: dict[str, Any] = {"welfare": {"rewardedAd": {"enabled": True, "maxPerWake": 0}}}
+    ctx_on = CycleContext.for_snapshot(
+        account_id=1,
+        epoch="ep-console-daily",
+        desired_config=cfg_on,
+        projection=project_scheduling_config(cfg_on),
+        sink=None,  # type: ignore[arg-type]
+        now_ms=now_box[0],
+        daily_ledger={},
+        runtime_state={},
+        clock_fn=lambda: now_box[0],
+        rewarded_ad_ledger=ad_ledger,
+    )
+    scheduler.on_wake_tick(now_ms=now_box[0], is_regular_wake=True, ctx=ctx_on)
+    await scheduler.refresh_eligibility(ctx_on)
+    await scheduler.drain_until_quiescent(ctx_on)
+    assert log == [*three_module_order, "welfare.adShop:claim", "hero.adRecruit:claim"]
+
+    # 3. 当日第 2 波常规唤醒：广告任务已 DAILY，严禁再次进入
+    log.clear()
+    now_box[0] += 300_000
+    scheduler.on_wake_tick(now_ms=now_box[0], is_regular_wake=True, ctx=ctx_on)
+    await scheduler.refresh_eligibility(ctx_on)
+    await scheduler.drain_until_quiescent(ctx_on)
+    assert log == three_module_order
+
+    # 4. 跨至次日（+24 小时）：DAILY 复位，次日激励广告再次在三模块之后执行
+    log.clear()
+    now_box[0] += 86_400_000
+    scheduler.on_wake_tick(now_ms=now_box[0], is_regular_wake=True, ctx=ctx_on)
+    await scheduler.refresh_eligibility(ctx_on)
+    await scheduler.drain_until_quiescent(ctx_on)
+    assert log == [*three_module_order, "welfare.adShop:claim", "hero.adRecruit:claim"]
+
+
+@pytest.mark.asyncio
+async def test_three_module_with_rewarded_ad_supports_max_per_wake_fair_rotation() -> None:
+    """三模块 + 激励广告模式下配置 maxPerWake=1 时，每波末尾仅跑 1 个广告并跨波次公平轮转，不饥饿。"""
+    log: list[str] = []
+    base_reg, _ = _build_stub_registry(log)
+    ad_shop = _StubRewardedAdTaskUnit("welfare.adShop:claim", log, finish_daily_on_run=False)
+    hero_ad = _StubRewardedAdTaskUnit("hero.adRecruit:claim", log, finish_daily_on_run=False)
+    antique_ad = _StubRewardedAdTaskUnit("antique.adRecruit:claim", log, finish_daily_on_run=False)
+    reg = ModuleRegistry(
+        (
+            *base_reg.modules,
+            _StubModule("welfare.adShop", (ad_shop,)),
+            _StubModule("hero.adRecruit", (hero_ad,)),
+            _StubModule("antique.adRecruit", (antique_ad,)),
+        )
+    )
+    policy = build_three_module_loop_policy(
+        extra_allowed_module_ids=REWARDED_AD_ALLOWED_MODULE_IDS,
+    )
+
+    now_box = [1_781_488_800_000]
+    ad_ledger = RewardedAdSessionLedger(epoch="ep-console-rotation")
+    scheduler = TaskScheduler(
+        registry=reg,
+        clock_fn=lambda: now_box[0],
+        cycle_loop_policy=policy,
+        rewarded_ad_ledger=ad_ledger,
+    )
+    cfg: dict[str, Any] = {"welfare": {"rewardedAd": {"enabled": True, "maxPerWake": 1}}}
+    ctx = CycleContext.for_snapshot(
+        account_id=1,
+        epoch="ep-console-rotation",
+        desired_config=cfg,
+        projection=project_scheduling_config(cfg),
+        sink=None,  # type: ignore[arg-type]
+        now_ms=now_box[0],
+        daily_ledger={},
+        runtime_state={},
+        clock_fn=lambda: now_box[0],
+        rewarded_ad_ledger=ad_ledger,
+    )
+    await scheduler.hydrate(ctx)
+
+    ad_runs_by_wave: list[list[str]] = []
+    for wave_idx in range(3):
+        log.clear()
+        if wave_idx > 0:
+            now_box[0] += 300_000
+            scheduler.on_wake_tick(now_ms=now_box[0], is_regular_wake=True, ctx=ctx)
+            await scheduler.refresh_eligibility(ctx)
+        await scheduler.drain_until_quiescent(ctx)
+        assert log[:7] == [
+            "island.farm:harvest",
+            "island.farm:replant",
+            "island.factory:collect",
+            "island.factory:produce",
+            "island.gather.salvage:collect",
+            "island.gather.fishing:collect",
+            "island.gather.diving:collect",
+        ]
+        ad_runs_by_wave.append(log[7:])
+
+    assert ad_runs_by_wave == [
+        ["welfare.adShop:claim"],
+        ["hero.adRecruit:claim"],
+        ["antique.adRecruit:claim"],
+    ]
