@@ -74,6 +74,8 @@ class FactoryDynamicProgress:
     buildings: dict[str, BuildingQueueState] = field(default_factory=dict)
     last_full_calibration_ms: int = 0
     dirty_reason: str | None = None
+    # 工厂循环最低 5 分钟冷却下界（仅工厂完整结束一轮后写入；人工退让/重启/跨日自动清零）
+    min_next_visit_at_ms: int | None = None
 
 
 @dataclass
@@ -532,51 +534,55 @@ def estimate_queue_known_remaining_s(
     min_batch_seconds: float = DEFAULT_MIN_BATCH_DURATION_S,
     missing_countdown_fallback_s: float = DEFAULT_MISSING_COUNTDOWN_FALLBACK_S,
 ) -> tuple[float, bool]:
-    """估算当前队列的已知剩余总耗时（秒）及是否在后续槽位遇到未知耗时项止步。
+    """估算整个队列所有已知槽的剩余总耗时（秒）及是否包含耗时未知槽。
 
-    返回 `(known_remaining_s, stopped_on_unknown)`：
+    返回 `(known_remaining_s, has_unknown_slot)`：
     - 队列为空 → `(0.0, False)`；
-    - 第 1 槽：优先使用合法 `slot1_remaining_s`（`>= 0`）；缺失时依次查永久秒产（`0.0`）、
-      当日实测有效耗时、配方原始耗时，仍未知则以 `missing_countdown_fallback_s`（默认 300s）兜底；
-    - 第 2~6 槽：在累计耗时未超过 `min_batch_seconds`（默认 300s）前继续扫描：
-      - 永久秒产或当日已测 `0.0s` 秒产 → 耗时 `0.0`，不拉长总耗时并继续；
-      - 当日实测正耗时（`daily.observed_effective_durations_s`）→ 累加至总耗时；
-      - 耗时未知项（第 2~6 槽无法观察倒计时）→ 标记 `stopped_on_unknown=True` 并立刻止步。
+    - 完整扫描整条队列（不在 `> 5 分钟` 处截断，也不在未知槽处截断）：
+      - 第 1 槽：优先使用合法 `slot1_remaining_s`（`>= 0`）；缺失时依次查永久秒产（`0.0`）、
+        当日实测有效耗时、配方原始耗时，仍未知则以 `missing_countdown_fallback_s`（默认 300s）兜底；
+      - 第 2~6 槽：
+        - 永久秒产或当日已测 `0.0s` 秒产 → 耗时 `0.0`，继续累加后续槽；
+        - 当日实测正耗时（`daily.observed_effective_durations_s`）→ 累加至整队总耗时；
+        - 耗时未知项（未实测有效耗时）→ 标记 `has_unknown_slot=True` 并跳过该槽，继续累加后续所有已知槽。
     """
+    _ = min_batch_seconds
     if not queue_slots:
         return 0.0, False
 
     permanent_set = set(permanent_instant_items)
     first_item = queue_slots[0]
+    has_unknown_slot = False
     if slot1_remaining_s is not None and slot1_remaining_s >= 0:
         acc_s = float(slot1_remaining_s)
     elif first_item in permanent_set:
         acc_s = 0.0
     else:
-        eff_s = compute_effective_item_duration_s(first_item, daily, recipes=recipes)
-        if eff_s is not None and eff_s >= 0:
-            acc_s = float(eff_s)
+        obs_first = daily.observed_effective_durations_s.get(first_item)
+        if obs_first is not None and obs_first >= 0:
+            acc_s = float(obs_first)
         else:
-            base_s = _base_duration_of(first_item, daily, recipes)
-            if base_s is not None and base_s >= 0:
-                acc_s = float(base_s)
+            eff_s = compute_effective_item_duration_s(first_item, daily, recipes=recipes)
+            if eff_s is not None and eff_s >= 0:
+                acc_s = float(eff_s)
             else:
-                acc_s = max(0.0, float(missing_countdown_fallback_s))
+                base_s = _base_duration_of(first_item, daily, recipes)
+                if base_s is not None and base_s >= 0:
+                    acc_s = float(base_s)
+                else:
+                    acc_s = max(0.0, float(missing_countdown_fallback_s))
+                    has_unknown_slot = True
 
-    stopped_on_unknown = False
     for item in queue_slots[1:]:
-        if acc_s > min_batch_seconds:
-            break
         observed = daily.observed_effective_durations_s.get(item)
         if item in permanent_set or (observed is not None and observed == 0.0):
             continue
         if observed is not None and observed > 0.0:
             acc_s += float(observed)
             continue
-        stopped_on_unknown = True
-        break
+        has_unknown_slot = True
 
-    return max(0.0, acc_s), stopped_on_unknown
+    return max(0.0, acc_s), has_unknown_slot
 
 
 def compute_queue_next_claim_at_ms(
@@ -621,10 +627,51 @@ def should_skip_factory_visit(
     top_up_short_non_empty: bool = False,
     check_ingredients: bool = False,
     reserved_inventory: Mapping[str, int] | None = None,
+    respect_min_next_visit: bool = True,
 ) -> FactoryVisitSkipDecision:
     if not state.dynamic.calibrated or state.dynamic.dirty_reason:
         return FactoryVisitSkipDecision(
             False, "calibration_required", None, tuple(target_items_by_building), {}
+        )
+    min_next_visit_ms = (
+        int(state.dynamic.min_next_visit_at_ms)
+        if (
+            respect_min_next_visit
+            and state.dynamic.min_next_visit_at_ms is not None
+            and not isinstance(state.dynamic.min_next_visit_at_ms, bool)
+        )
+        else None
+    )
+    if min_next_visit_ms is not None and now_ms < min_next_visit_ms:
+        projections_cd: dict[str, BuildingProgressProjection] = {}
+        wakeups_cd: list[int] = []
+        permanent_cd = set(state.permanent.permanent_instant_items)
+        all_bldg_names = set(target_items_by_building) | set(state.dynamic.buildings)
+        for building in all_bldg_names:
+            bldg_cd = state.dynamic.buildings.get(building)
+            if bldg_cd is None:
+                continue
+            p_cd = project_building_progress(
+                bldg_cd,
+                state.daily,
+                now_ms=now_ms,
+                recipes=recipes,
+                observed_instant_items=observed_instant_items,
+                permanent_instant_items=permanent_cd,
+            )
+            if building in target_items_by_building:
+                projections_cd[building] = p_cd
+            if bldg_cd.queue_slots and bldg_cd.next_claim_at_ms is not None:
+                wakeups_cd.append(max(int(bldg_cd.next_claim_at_ms), min_next_visit_ms))
+            elif p_cd.next_completion_ms is not None:
+                wakeups_cd.append(max(int(p_cd.next_completion_ms), min_next_visit_ms))
+        effective_cd_wake = min(wakeups_cd) if wakeups_cd else min_next_visit_ms
+        return FactoryVisitSkipDecision(
+            True,
+            "min_visit_cooldown",
+            effective_cd_wake,
+            (),
+            projections_cd,
         )
     inventory = dict(state.dynamic.stock)
     inventory.update(available_inventory or {})
@@ -756,6 +803,7 @@ def should_skip_factory_visit(
         )
         has_instant_gap = False
         has_long_gap = False
+        long_gap_items: list[str] = []
         for item in items:
             if (
                 inventory.get(item, 0) + in_progress.get(item, 0)
@@ -786,12 +834,14 @@ def should_skip_factory_visit(
                 has_instant_gap = True
             else:
                 has_long_gap = True
+                long_gap_items.append(item)
         if non_empty_waiting:
             if has_explicit_claim or fill_non_empty_instant_slots:
                 # 统一算法契约：非空厂在未到 next_claim_at_ms 前：
-                # 1) 允许空位补秒产且存在可用空槽与秒产缺口 -> 进厂；
-                # 2) 开启短队列续排且剩余已知总时长严格 < 5 分钟（不含未知槽）、有可用空槽且存在可排非秒产缺口 -> 进厂续排；
-                # 否则（含 6/6 满槽、剩余 >= 5 分钟、含未知槽或无缺口）0 点击跳过。
+                # 1) 仅在显式开启 fill_non_empty_instant_slots 时才允许空位补秒产进厂（默认关闭）；
+                # 2) 开启短队列续排且整队剩余已知总时长严格 < 5 分钟（不含未知槽）、有可用空槽，
+                #    且存在至少 1 项已知正耗时可排非秒产加上后总时长仍严格 < 5 分钟 -> 进厂续排；
+                # 否则（含 6/6 满槽、剩余 >= 5 分钟、含未知槽或塞不下任何 <5 分钟非秒产）0 点击跳过。
                 if fill_non_empty_instant_slots and usable_free > 0 and has_instant_gap:
                     needed.append(building)
                 elif top_up_short_non_empty and usable_free > 0 and has_long_gap:
@@ -812,7 +862,18 @@ def should_skip_factory_visit(
                         not has_unknown_slot
                         and rem_known_s < DEFAULT_MIN_BATCH_DURATION_S
                     ):
-                        needed.append(building)
+                        remaining_budget_s = DEFAULT_MIN_BATCH_DURATION_S - rem_known_s
+                        can_fit_under_budget = any(
+                            (
+                                (dur := state.daily.observed_effective_durations_s.get(cand))
+                                is not None
+                                and float(dur) > 0.0
+                                and float(dur) < remaining_budget_s
+                            )
+                            for cand in long_gap_items
+                        )
+                        if can_fit_under_budget:
+                            needed.append(building)
             elif usable_free > 0 and (has_instant_gap or has_long_gap):
                 # 兼容未设置 next_claim_at_ms 的调用方：有可用空槽且存在缺口时进厂补排，
                 # 满槽（默认 6/6 或显式 reserve_free_slots=1 时 5/6）0 点击跳过。
@@ -1144,6 +1205,12 @@ class FactoryProgressStore:
                 {str(x).strip() for x in permanent_instant if str(x).strip()}
             )
             dyn = dict(raw["dynamic"])
+            raw_min_visit = dyn.get("min_next_visit_at_ms")
+            dyn["min_next_visit_at_ms"] = (
+                int(raw_min_visit)
+                if raw_min_visit is not None and not isinstance(raw_min_visit, bool)
+                else None
+            )
             dyn["buildings"] = {
                 k: BuildingQueueState(
                     official_name=str(v.get("official_name") or k),

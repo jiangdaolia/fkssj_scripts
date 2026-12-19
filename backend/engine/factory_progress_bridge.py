@@ -211,6 +211,13 @@ def resolve_earliest_factory_claim_ms(
     if not isinstance(buildings, Mapping):
         return None
 
+    raw_min_visit = getattr(dynamic, "min_next_visit_at_ms", None)
+    min_visit_ms = (
+        int(raw_min_visit)
+        if raw_min_visit is not None and not isinstance(raw_min_visit, bool)
+        else None
+    )
+
     earliest: int | None = None
     for bldg_key, bldg in buildings.items():
         raw_name = str(getattr(bldg, "official_name", "") or bldg_key or "").strip()
@@ -227,8 +234,15 @@ def resolve_earliest_factory_claim_ms(
         if raw_claim is None:
             continue
         claim_ms = int(raw_claim)
-        if claim_ms > now_ms and (earliest is None or claim_ms < earliest):
-            earliest = claim_ms
+        effective_claim_ms = (
+            max(claim_ms, min_visit_ms)
+            if (min_visit_ms is not None and min_visit_ms > now_ms)
+            else claim_ms
+        )
+        if effective_claim_ms > now_ms and (
+            earliest is None or effective_claim_ms < earliest
+        ):
+            earliest = effective_claim_ms
     return earliest
 
 

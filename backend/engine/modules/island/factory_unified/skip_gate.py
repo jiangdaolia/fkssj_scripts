@@ -134,11 +134,20 @@ def compute_earliest_factory_wakeup_ms(
     *,
     extra_wakeups_ms: Sequence[int | None] = (),
 ) -> int | None:
-    """汇总全厂所有非空队列的 `next_claim_at_ms` 及外部等待源，严格取 `min(...)`（CODING_STANDARDS #5）。"""
+    """汇总全厂所有非空队列的 `next_claim_at_ms` 及外部等待源，应用工厂 5 分钟循环底线后严格取 `min(...)`（CODING_STANDARDS #5）。"""
+    raw_min_visit = getattr(state.dynamic, "min_next_visit_at_ms", None)
+    min_visit_ms = (
+        int(raw_min_visit)
+        if raw_min_visit is not None and not isinstance(raw_min_visit, bool)
+        else None
+    )
     candidates: list[int] = []
     for bldg in state.dynamic.buildings.values():
         if bldg.queue_slots and bldg.next_claim_at_ms is not None:
-            candidates.append(int(bldg.next_claim_at_ms))
+            claim_ms = int(bldg.next_claim_at_ms)
+            if min_visit_ms is not None:
+                claim_ms = max(claim_ms, min_visit_ms)
+            candidates.append(claim_ms)
     for w in extra_wakeups_ms:
         if w is not None:
             candidates.append(int(w))
@@ -355,22 +364,26 @@ def evaluate_produce_skip_decision(
             observed_instant_items=eff_instant,
             reserve_free_slots=0,
             respect_next_claim_at=True,
-            fill_non_empty_instant_slots=True,
+            fill_non_empty_instant_slots=False,
             top_up_short_non_empty=True,
             check_ingredients=True,
             reserved_inventory=reserved_inv,
+            respect_min_next_visit=True,
         )
-        if decision.should_skip and not _has_special_building_pending_work(
-            ctx,
-            state,
-            proj=proj,
-            stage1_factories=stage1_factories,
-            raw_inventory=raw_inv,
-            reserved_inventory=reserved_inv,
-            in_progress_by_item=in_prog,
-            order_demands=order_demands,
-            farm_seed_demands=farm_seed_demands,
-            now_ms=now_ms,
+        if decision.should_skip and (
+            decision.reason == "min_visit_cooldown"
+            or not _has_special_building_pending_work(
+                ctx,
+                state,
+                proj=proj,
+                stage1_factories=stage1_factories,
+                raw_inventory=raw_inv,
+                reserved_inventory=reserved_inv,
+                in_progress_by_item=in_prog,
+                order_demands=order_demands,
+                farm_seed_demands=farm_seed_demands,
+                now_ms=now_ms,
+            )
         ):
             earliest_wake = compute_earliest_factory_wakeup_ms(
                 state, extra_wakeups_ms=(decision.next_wakeup_ms,)

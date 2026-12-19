@@ -525,7 +525,7 @@ def _can_skip_farm_harvest_via_gate(
     *,
     now_ms: int,
 ) -> dict[str, Any] | None:
-    """判断本轮农田是否可凭在田成熟倒计时 0 点击跳过（全田均在生长中且最早成熟 > now_ms）。"""
+    """判断本轮农田是否可凭在田成熟倒计时 0 点击跳过（全田均在生长中且尚未到达「最早成熟 + 2 分钟」启动时刻）。"""
     if not is_live_lattice_walk_supported(ctx):
         return None
     gate = ctx.get_module_output(_FARM_SKIP_GATE_KEY)
@@ -544,9 +544,14 @@ def _can_skip_farm_harvest_via_gate(
         next_ms = int(raw_next)
     except (TypeError, ValueError):
         return None
-    if next_ms <= int(now_ms):
+    from backend.engine.three_module_loop import compute_farm_wakeup_at_ms
+
+    wake_ms = compute_farm_wakeup_at_ms(next_ms)
+    if wake_ms is None or wake_ms <= int(now_ms):
         return None
-    return dict(gate)
+    result = dict(gate)
+    result["wake_at_ms"] = wake_ms
+    return result
 
 
 def _resolve_farm_plots_fact(
@@ -1882,12 +1887,16 @@ class FarmHarvestTask(BaseAutonomousTask):
             )
             ctx.set_module_output("island.farm:replant", None)
             hhmm = format_shanghai_hhmmss(int(next_mature_ms)) if next_mature_ms else "--"
+            wake_ms = skip_gate.get("wake_at_ms")
+            wake_hhmm = format_shanghai_hhmmss(int(wake_ms)) if wake_ms else hhmm
             return TaskExecutionDraft.completed(
                 finish_scope=FinishScope.CYCLE,
                 claimed_made_progress=False,
                 action_evidences=(),
                 verified_noop=True,
-                verified_noop_reason=f"全部 {plot_cnt} 块农田生长中，最早成熟 {hhmm}，零点击跳过",
+                verified_noop_reason=(
+                    f"全部 {plot_cnt} 块农田生长中，最早成熟 {hhmm}（+2分钟于 {wake_hhmm} 启动），零点击跳过"
+                ),
             )
         if ps.get("lattice_walk"):
             return await self._execute_lattice_harvest(ctx, farm_cfg=farm_cfg, ps=ps)

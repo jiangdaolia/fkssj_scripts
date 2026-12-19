@@ -16,7 +16,6 @@ from backend.engine.core.contracts import (
 from backend.engine.factory_production_planner import (
     DEFAULT_QUEUE_CAPACITY,
     EXCLUDED_REGULAR_FACTORY_BUILDINGS,
-    collect_consumed_instant_refills,
     order_empty_buildings_for_production,
     select_next_item_for_empty_building,
 )
@@ -55,7 +54,6 @@ from backend.engine.modules.island.factory_unified.finalize import (
 from backend.engine.modules.island.factory_unified.instant_ops import (
     _has_unrecoverable_base_shortage,  # noqa: F401 - 供单测与内部调用兼容引用
     drain_consumed_empty_instant_refills,
-    fill_non_empty_building_instant_slots,
     top_up_empty_building_instants,
 )
 from backend.engine.modules.island.factory_unified.runtime import UnifiedProduceRuntime
@@ -564,19 +562,7 @@ def _run_step1_ring_pass(
             )
             persist_factory_progress_state(runtime.ctx, runtime.state)
             runtime.update_building_result(official_name, free_slots_after=free_now)
-
-            # 第 1 步遇到原本就非空的厂（含玩家手排）：剩余空位顺手补排本厂所有缺口已知秒产至 6/6
-            if (
-                free_now > 0
-                and not runtime.preempted_now
-                and not runtime.no_change_limit_hit
-            ):
-                fill_consumed = fill_non_empty_building_instant_slots(
-                    runtime, official_name, navigator
-                )
-                runtime.enqueue_consumed_other_empty_refills(
-                    fill_consumed, current_building=official_name
-                )
+            # 非空厂（第 1 槽非秒产）不再往队尾补秒产；若整队剩余 < 5 分钟则留待第 3 步按 <5 分钟预算补非秒产
         else:
             # (1.5) 空厂：记录为空厂并立即补满本厂已知秒产
             runtime.queue_slots_by_building[official_name] = []
@@ -695,7 +681,7 @@ def _collect_short_non_empty_buildings(
     *,
     exclude_buildings: Collection[str] = (),
 ) -> list[str]:
-    """筛出剩余已知总时长 <= 5 分钟、不含未知槽且仍有空槽的非空常规厂（按巡检序）。"""
+    """筛出整队已知剩余总时长严格 < 5 分钟、不含未知槽且仍有空槽的非空常规厂（按巡检序）。"""
     now_ms = runtime.ctx.now_ms()
     excluded = set(exclude_buildings)
     order_hint = list(runtime.visited_order) + [
@@ -719,7 +705,7 @@ def _collect_short_non_empty_buildings(
             or len(snap.remaining_slots) >= DEFAULT_QUEUE_CAPACITY
         ):
             continue
-        if snap.has_unknown_slot or snap.known_remaining_s > DEFAULT_MIN_BATCH_DURATION_S:
+        if snap.has_unknown_slot or snap.known_remaining_s >= DEFAULT_MIN_BATCH_DURATION_S:
             continue
         out.append(bldg)
     return out
@@ -801,6 +787,22 @@ def _run_step3_building_production_cycles(
             for k, v in runtime.state.daily.observed_effective_durations_s.items()
             if v is not None and float(v) > 0.0
         }
+        pre_strict_budget_s: float | None = None
+        if not is_empty_target:
+            pre_snap = _project_non_empty_queue_at(runtime, bldg, runtime.ctx.now_ms())
+            if (
+                pre_snap is None
+                or not pre_snap.remaining_slots
+                or pre_snap.has_unknown_slot
+                or len(pre_snap.remaining_slots) >= DEFAULT_QUEUE_CAPACITY
+                or pre_snap.known_remaining_s >= DEFAULT_MIN_BATCH_DURATION_S
+            ):
+                if exhausted_short_out is not None:
+                    exhausted_short_out.add(bldg)
+                continue
+            pre_strict_budget_s = max(
+                0.0, DEFAULT_MIN_BATCH_DURATION_S - float(pre_snap.known_remaining_s)
+            )
         pre_decision = select_next_item_for_empty_building(
             bldg,
             recipes=runtime.ctx.recipes,
@@ -819,6 +821,7 @@ def _run_step3_building_production_cycles(
             order_item_priority=runtime.order_item_priority,
             permanent_instant_items=runtime.effective_instant_items,
             daily_known_durations_s=known_durs_pre,
+            strict_max_known_duration_s=pre_strict_budget_s,
         )
         if pre_decision is None:
             if not is_empty_target and exhausted_short_out is not None:
@@ -849,7 +852,7 @@ def _run_step3_building_production_cycles(
                 or not enter_snap.remaining_slots
                 or enter_snap.has_unknown_slot
                 or len(enter_snap.remaining_slots) >= DEFAULT_QUEUE_CAPACITY
-                or enter_snap.known_remaining_s > DEFAULT_MIN_BATCH_DURATION_S
+                or enter_snap.known_remaining_s >= DEFAULT_MIN_BATCH_DURATION_S
             ):
                 continue
             queued_slots_this_bldg = list(enter_snap.remaining_slots)
@@ -882,7 +885,11 @@ def _run_step3_building_production_cycles(
             live_accumulated_s = max(0.0, accumulated_s - live_elapsed_s)
             if (
                 occupied_slots >= DEFAULT_QUEUE_CAPACITY
-                or live_accumulated_s > DEFAULT_MIN_BATCH_DURATION_S
+                or (
+                    live_accumulated_s >= DEFAULT_MIN_BATCH_DURATION_S
+                    if not is_empty_target
+                    else live_accumulated_s > DEFAULT_MIN_BATCH_DURATION_S
+                )
                 or stopped_on_unknown_slot
             ):
                 break
@@ -899,6 +906,11 @@ def _run_step3_building_production_cycles(
                 for k, v in runtime.state.daily.observed_effective_durations_s.items()
                 if v is not None and float(v) > 0.0
             }
+            step_strict_budget_s = (
+                max(0.0, DEFAULT_MIN_BATCH_DURATION_S - live_accumulated_s)
+                if not is_empty_target
+                else None
+            )
             decision = select_next_item_for_empty_building(
                 bldg,
                 recipes=runtime.ctx.recipes,
@@ -919,6 +931,7 @@ def _run_step3_building_production_cycles(
                 order_item_priority=runtime.order_item_priority,
                 permanent_instant_items=runtime.effective_instant_items,
                 daily_known_durations_s=known_durs_now,
+                strict_max_known_duration_s=step_strict_budget_s,
             )
             if decision is None:
                 break
@@ -1242,35 +1255,7 @@ def _run_step3_building_production_cycles(
             )
             persist_factory_progress_state(runtime.ctx, runtime.state)
 
-            # 第 3 步收尾空位补本厂秒产严格按「本次是否消耗本厂秒产且低于水位」门控
-            if (
-                occupied_slots < DEFAULT_QUEUE_CAPACITY
-                and not runtime.preempted_now
-                and not runtime.no_change_limit_hit
-            ):
-                tail_refill = collect_consumed_instant_refills(
-                    bldg_consumed,
-                    current_building=bldg,
-                    current_inventory=runtime.raw_inventory,
-                    in_progress_by_item=runtime.in_progress_by_item,
-                    targets=runtime.current_regular_targets(),
-                    permanent_instant_items=runtime.effective_instant_items,
-                    empty_buildings=runtime.empty_buildings,
-                    recipes=runtime.ctx.recipes,
-                    disabled_factories=runtime.disabled_factories,
-                )
-                if tail_refill.same_building_items:
-                    tail_fill_consumed = fill_non_empty_building_instant_slots(
-                        runtime,
-                        bldg,
-                        navigator,
-                        scroll_state=bldg_scroll,
-                        allowed_items=tail_refill.same_building_items,
-                    )
-                    for ing_k, ing_v in tail_fill_consumed.items():
-                        bldg_consumed[ing_k] = bldg_consumed.get(ing_k, 0) + ing_v
-
-            # 若消耗了其他仍空着厂的秒产（低于水位）→ 立刻定向去回补那些空厂
+            # 非空厂队尾不再补本厂秒产；仅当消耗了其他仍空着厂的秒产（低于水位）→ 立刻定向去回补那些空厂
             added_other = runtime.enqueue_consumed_other_empty_refills(
                 bldg_consumed, current_building=bldg
             )
@@ -1432,7 +1417,7 @@ async def execute_unified_factory_produce(
                 include_empty=True,
                 exhausted_short_out=exhausted_short,
             )
-        # 退出前尾轮复检：把排产流逝期间新跌入 <= 5 分钟且仍有空槽的非空厂补产至超过 5 分钟，保障唤醒时间 > 5 分钟
+        # 退出前尾轮复检：把排产流逝期间新跌入 < 5 分钟且仍有空槽/放得下短耗时非秒产的非空厂顺手补满 5 分钟空窗（仍严格 < 5 分钟）
         for _tail_round in range(2):
             if runtime.preempted_now or runtime.no_change_limit_hit:
                 break

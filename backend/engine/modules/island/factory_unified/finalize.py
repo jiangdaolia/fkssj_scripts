@@ -14,7 +14,10 @@ from backend.engine.core.contracts import (
     TaskExecutionDraft,
 )
 from backend.engine.factory_progress_bridge import persist_factory_progress_state
-from backend.engine.factory_progress_ledger import AccountFactoryProgressState
+from backend.engine.factory_progress_ledger import (
+    AccountFactoryProgressState,
+    DEFAULT_MIN_BATCH_DURATION_S,
+)
 from backend.engine.modules.island._supply_helpers import live_now_ms
 from backend.engine.modules.island.factory_unified.click_ops import _FactoryRingNavigator
 from backend.engine.modules.island.factory_unified.runtime import UnifiedProduceRuntime
@@ -137,10 +140,17 @@ async def finalize_step4(
         {str(k): max(0, int(v)) for k, v in runtime.raw_inventory.items()}
     )
     if not runtime.preempted_now and runtime.visited_order:
+        now_fin_ms = runtime.ctx.now_ms()
         if runtime.first_pass_uncalibrated:
             runtime.state.dynamic.calibrated = True
             runtime.state.dynamic.dirty_reason = None
-            runtime.state.dynamic.last_full_calibration_ms = runtime.ctx.now_ms()
+            runtime.state.dynamic.last_full_calibration_ms = now_fin_ms
+        # 工厂完整结束一轮后写入最低 5 分钟循环下界，确保期间补到 < 5 分钟的非空厂在下次醒来时已自然完工变空
+        runtime.state.dynamic.min_next_visit_at_ms = now_fin_ms + int(
+            round(DEFAULT_MIN_BATCH_DURATION_S * 1000.0)
+        )
+    elif runtime.preempted_now:
+        runtime.state.dynamic.min_next_visit_at_ms = None
     persist_factory_progress_state(runtime.ctx, runtime.state)
 
     next_wakeup_ms = compute_earliest_factory_wakeup_ms(runtime.state)

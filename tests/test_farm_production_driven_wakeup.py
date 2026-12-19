@@ -39,19 +39,19 @@ from backend.vision.testing import build_offline_platform_ports
 
 
 def test_combined_shortest_wakeup_picks_min_of_factory_and_farm() -> None:
-    """工厂与农田均在产/生长时，取两者中更早到期者；任意一方空闲时取另一方；均无则保底 5 分钟。"""
+    """工厂（受 5 分钟底线约束）与农田（第 1 波成熟 + 2 分钟独立启动）均活跃时取更早者；均无则保底 5 分钟。"""
     now = 1_800_000_000_000
 
-    # 1) 农田比工厂更早成熟（农田 +5 分钟，工厂 +20 分钟）-> 按农田唤醒
+    # 1) 农田 +5 分钟成熟 -> +2 分钟即 +7 分钟启动，早于工厂 +20 分钟 -> 按农田唤醒
     wake, src = compute_shortest_production_wake_at_ms(
         now_ms=now,
         earliest_production_ms=now + 1_200_000,
         earliest_farm_ms=now + 300_000,
     )
-    assert wake == now + 300_000
+    assert wake == now + 420_000
     assert src == "farm_shortest"
 
-    # 2) 工厂比农田更早完工（工厂 +6 分钟，农田 +30 分钟）-> 按工厂唤醒
+    # 2) 工厂 +6 分钟完工，农田 +30 分钟成熟（+32 分钟启动）-> 按工厂唤醒
     wake2, src2 = compute_shortest_production_wake_at_ms(
         now_ms=now,
         earliest_production_ms=now + 360_000,
@@ -60,45 +60,65 @@ def test_combined_shortest_wakeup_picks_min_of_factory_and_farm() -> None:
     assert wake2 == now + 360_000
     assert src2 == "factory_shortest"
 
-    # 3) 工厂空闲，农田 +12 分钟成熟 -> 按农田唤醒
+    # 3) 工厂空闲，农田 +12 分钟成熟 -> +14 分钟启动
     wake3, src3 = compute_shortest_production_wake_at_ms(
         now_ms=now,
         earliest_production_ms=None,
         earliest_farm_ms=now + 720_000,
     )
-    assert wake3 == now + 720_000
+    assert wake3 == now + 840_000
     assert src3 == "farm_shortest"
 
-    # 4) 农田在本轮工厂/采补执行期间刚刚成熟 -> 立即唤醒
+    # 4) 农田第 1 波成熟 + 2 分钟恰好在本轮后续阶段期间到期 -> 立即唤醒
     wake4, src4 = compute_shortest_production_wake_at_ms(
         now_ms=now,
         earliest_production_ms=now + 900_000,
         anchor_stage_completed_at_ms=now - 20_000,
-        earliest_farm_ms=now - 5_000,
+        earliest_farm_ms=now - 125_000,  # +120s = now - 5s > farm_stage_completed_at_ms
         farm_stage_completed_at_ms=now - 60_000,
     )
     assert wake4 == now
     assert src4 == "farm_due_now"
 
-    # 5) 农田时间在农田阶段完成前就已陈旧过期 -> 忽略陈旧时间，回退工厂未来时间防 0ms 空转
+    # 5) 农田启动时刻（成熟+2m）在农田阶段完成前就已陈旧过期 -> 忽略陈旧时间，回退工厂未来时间防 0ms 空转
     wake5, src5 = compute_shortest_production_wake_at_ms(
         now_ms=now,
         earliest_production_ms=now + 900_000,
         anchor_stage_completed_at_ms=now - 20_000,
-        earliest_farm_ms=now - 120_000,
+        earliest_farm_ms=now - 240_000,  # +120s = now - 120s <= farm_stage_completed_at_ms
         farm_stage_completed_at_ms=now - 60_000,
     )
     assert wake5 == now + 900_000
     assert src5 == "factory_shortest"
 
-    # 6) 两者均无有效未来时间 -> 保底 5 分钟
+    # 6) 农田第 1 波 1 分钟熟（+2m = 3 分钟启动）早于工厂 5 分钟底线 -> 农田单独 3 分钟醒来，不被工厂 5 分钟拖慢
     wake6, src6 = compute_shortest_production_wake_at_ms(
+        now_ms=now,
+        earliest_production_ms=now + 210_000,  # 工厂有厂补到 3.5 分钟
+        factory_min_next_visit_at_ms=now + 300_000,  # 工厂循环最低 5 分钟
+        earliest_farm_ms=now + 60_000,  # 农田 1 分钟熟 -> 3 分钟启动
+    )
+    assert wake6 == now + 180_000
+    assert src6 == "farm_shortest"
+
+    # 7) 工厂有厂补到 3.5 分钟 + 5 分钟循环底线，且农田 20 分钟熟 -> 工厂在 5 分钟准时唤醒（而非 3.5 分钟）
+    wake7, src7 = compute_shortest_production_wake_at_ms(
+        now_ms=now,
+        earliest_production_ms=now + 210_000,
+        factory_min_next_visit_at_ms=now + 300_000,
+        earliest_farm_ms=now + 1_200_000,
+    )
+    assert wake7 == now + 300_000
+    assert src7 == "factory_shortest"
+
+    # 8) 两者均无有效未来时间 -> 保底 5 分钟
+    wake8, src8 = compute_shortest_production_wake_at_ms(
         now_ms=now,
         earliest_production_ms=None,
         earliest_farm_ms=None,
     )
-    assert wake6 == now + 300_000
-    assert src6 == "fallback_5m"
+    assert wake8 == now + 300_000
+    assert src8 == "fallback_5m"
 
 
 def test_resolve_earliest_farm_mature_ms_precedence_and_fallbacks() -> None:
@@ -199,8 +219,11 @@ async def test_farm_harvest_zero_click_skip_gate_and_human_yield_invalidation() 
     assert wave["remaining_empty"] == 0
     assert wave["next_mature_at_ms"] == now + 600_000
 
-    # 到期后门禁不再命中
-    assert _can_skip_farm_harvest_via_gate(tctx, now_ms=now + 600_001) is None
+    # 第 1 波成熟时刻刚到但未满 +2 分钟缓冲期 -> 门禁依然 0 点击跳过
+    assert _can_skip_farm_harvest_via_gate(tctx, now_ms=now + 600_001) is not None
+    assert _can_skip_farm_harvest_via_gate(tctx, now_ms=now + 719_999) is not None
+    # 满成熟 + 2 分钟（+720s）后门禁放行
+    assert _can_skip_farm_harvest_via_gate(tctx, now_ms=now + 720_000) is None
 
     # 人工退让失效后门禁立即失效
     invalidate_farm_progress_on_human_yield(cycle_ctx, reason="human_yield")
@@ -283,8 +306,21 @@ def test_real_engine_quiescent_cooldown_honors_farm_earliest_mature(tmp_path: Pa
     _tier, _wmin, _wmax, _treg, wake_at, _wkind = engine._compute_quiescent_cooldown_window(
         session, now_ms=now  # type: ignore[arg-type]
     )
-    # 农田 7 分钟成熟早于工厂 30 分钟 -> 按农田 7 分钟唤醒
-    assert wake_at == now + 420_000
+    # 农田 7 分钟成熟 + 2 分钟延迟 = 9 分钟启动，早于工厂 30 分钟 -> 按农田 9 分钟唤醒
+    assert wake_at == now + 540_000
+
+    # 第 1 波已成熟 1 分钟（处于 +2 分钟缓冲期内）且存在第 2 波 15 分钟熟的田 -> 仍精准在 +1 分钟（即第 1 波熟后 2 分钟）唤醒农田
+    ctx.runtime_state["farmPlots"]["1"]["matureAt"] = now - 60_000
+    ctx.runtime_state["farmPlots"]["2"] = {
+        "plotIndex": 2,
+        "crop": "玉米",
+        "plantedAt": now - 60_000,
+        "matureAt": now + 900_000,
+    }
+    _t_buf, _w1, _w2, _tr, wake_buf, _wk = engine._compute_quiescent_cooldown_window(
+        session, now_ms=now  # type: ignore[arg-type]
+    )
+    assert wake_buf == now + 60_000
 
     # 禁用农田后，回退按工厂 30 分钟唤醒
     session.desired_config = {
@@ -297,3 +333,78 @@ def test_real_engine_quiescent_cooldown_honors_farm_earliest_mature(tmp_path: Pa
         engine._compute_quiescent_cooldown_window(session, now_ms=now)  # type: ignore[arg-type]
     )
     assert wake_at2 == now + 1_800_000
+
+
+def test_real_engine_decouples_farm_cycle_from_factory_5min_floor(tmp_path: Path) -> None:
+    """农田按第 1 波成熟 + 2 分钟独立唤醒，工厂按 5 分钟底线循环：
+    即使农田在 t=4 分钟醒来（此时工厂 3.5 分钟队列已完工），工厂仍精准锚定在 t=5 分钟唤醒。"""
+    from backend.engine.factory_progress_bridge import resolve_factory_progress_state
+    from backend.engine.factory_progress_ledger import BuildingQueueState
+
+    t0 = 1_800_000_000_000
+    store = StateStore(tmp_path / "farm_factory_decouple.db")
+    sink = EngineSink(store)
+    engine = RealExecutionEngine(
+        sink,
+        module_registry=build_default_module_registry(),
+        enable_background_loop=False,
+        scheduler_config=RealSchedulerConfig.for_three_module_loop(
+            prevent_display_sleep=False
+        ),
+    )
+    cfg = {
+        "island": {
+            "farm": {"enabled": True, "harvest": True, "plantingEnabled": True},
+            "factory": {"enabled": True, "gain": True, "produce": True},
+        }
+    }
+    proj = project_scheduling_config(cfg)
+    ctx = CycleContext.for_snapshot(
+        account_id=3,
+        epoch="ep_decouple",
+        desired_config=cfg,
+        projection=proj,
+        sink=sink,
+        now_ms=t0 + 240_000,  # t = 4 分钟（农田刚跑完，新种 20 分钟作物）
+        daily_ledger={},
+        runtime_state={
+            "farmPlots": {
+                "1": {
+                    "plotIndex": 1,
+                    "crop": "玉米",
+                    "plantedAt": t0 + 240_000,
+                    "matureAt": t0 + 1_440_000,
+                }
+            }
+        },
+    )
+    fp = resolve_factory_progress_state(ctx)
+    fp.dynamic.calibrated = True
+    fp.dynamic.min_next_visit_at_ms = t0 + 300_000  # 工厂在 t0 完成，5 分钟底线 = t0 + 5m
+    fp.dynamic.buildings["材料厂"] = BuildingQueueState(
+        official_name="材料厂",
+        queue_slots=("长绳", "粗纸"),
+        slot1_remaining_s=90.0,
+        recorded_at_ms=t0,
+        next_claim_at_ms=t0 + 210_000,  # 3.5 分钟完工（t=4m 时已经 <= now_ms！）
+    )
+    fp.dynamic.buildings["建材厂"] = BuildingQueueState(
+        official_name="建材厂",
+        queue_slots=("防水地板",),
+        slot1_remaining_s=900.0,
+        recorded_at_ms=t0,
+        next_claim_at_ms=t0 + 900_000,  # 15 分钟完工
+    )
+    session = SimpleNamespace(
+        account_id=3,
+        desired_config=cfg,
+        modular_ctx=ctx,
+        scheduler=None,
+        anchor_stage_completed_at_ms=t0 + 240_000,
+        farm_stage_completed_at_ms=t0 + 240_000,
+    )
+    _tier, _wmin, _wmax, _treg, wake_at, _wkind = engine._compute_quiescent_cooldown_window(
+        session, now_ms=t0 + 240_000  # type: ignore[arg-type]
+    )
+    # 绝不能因材料厂 3.5m <= 4m 而漏判拖到建材厂 15m，必须准时在工厂 5 分钟底线 t0 + 300_000 唤醒！
+    assert wake_at == t0 + 300_000

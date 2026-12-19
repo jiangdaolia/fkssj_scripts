@@ -1065,8 +1065,9 @@ def select_next_item_for_empty_building(
     order_item_priority: Mapping[str, int] | None = None,
     permanent_instant_items: Collection[str] = (),
     daily_known_durations_s: Mapping[str, float] | None = None,
+    strict_max_known_duration_s: float | None = None,
 ) -> NextItemDecision | None:
-    """在单座空厂当前实时库存与在产状态下，按统一优先级选出最优先的 1 个可排非秒产或未知项。
+    """在单座生产建筑当前实时库存与在产状态下，按统一优先级选出最优先的 1 个可排非秒产或未知项。
 
     统一优先级：
     1. 订单刚性缺口（`demand_produce_enabled=True` 且存在直接或级联订单缺口）：
@@ -1077,6 +1078,8 @@ def select_next_item_for_empty_building(
 
     所有候选均须满足：不属于 `permanent_instant_items`、当前自由可用原料充足
     （`free = max(0, raw - reserved)`，严禁双扣）、且 `owned + in_progress < cap`。
+    若传入 `strict_max_known_duration_s`（非空厂 `< 5 分钟` 续排预算），则仅保留
+    「当日已知正耗时且严格 `< strict_max_known_duration_s`」的候选（自动跳过未知耗时项与超时长件）。
     """
     norm_bldg = normalize_factory_to_official(building)
     disabled_set = _normalize_building_set(disabled_factories)
@@ -1201,6 +1204,9 @@ def select_next_item_for_empty_building(
             continue
 
         known_dur = known_durations.get(item)
+        if strict_max_known_duration_s is not None:
+            if known_dur is None or known_dur >= float(strict_max_known_duration_s):
+                continue
         decision = NextItemDecision(
             item=item,
             building=norm_bldg,
@@ -1246,20 +1252,21 @@ def plan_empty_building_cycle(
     queue_capacity: int = DEFAULT_QUEUE_CAPACITY,
     initial_occupied_slots: int = 0,
     initial_accumulated_s: float = 0.0,
+    cap_total_under_min_batch: bool = False,
 ) -> EmptyBuildingCyclePlan:
-    """完整规划/模拟单座空厂的「凑够 > 5 分钟」动态重算排产循环及收尾秒产回补。
+    """完整规划/模拟单座常规厂的动态重算排产循环及跨厂空队列秒产回补。
 
     规则：
-    - 每步调用 `select_next_item_for_empty_building` 重新选当前最优先的 1 件：
+    - 空厂模式（默认 `cap_total_under_min_batch=False`，含第 1 槽 5s 探测后续排）：
       - 第 1 槽遇未知耗时 -> 立即停止并返回 `probe_slot1_item`（交由执行层探测 5 秒）；
-      - 已知非秒产 -> 排入 1 件，扣减工作库存、累加在产与 `accumulated_s`；
-      - 第 2~6 槽遇未知耗时 -> 排入 1 件后标记 `stopped_on_unknown_slot=True` 立刻停手，
-        且不累加 `accumulated_s`（下次领取时间停在前面已知部分完工）。
-    - 停手条件：`accumulated_s > min_batch_seconds`、达到 `queue_capacity`（默认 6）、
-      `stopped_on_unknown_slot`、`probe_slot1_item` 或无更多可排项。
-    - 收尾自动计算：总消耗原料 `consumed_ingredients`、本厂空位补秒产
-      `same_building_instant_fills`（最多填满 6/6），以及按消耗精准触发的
-      `other_empty_buildings_to_refill`。
+      - 已知非秒产 -> 排入 1 件并累加 `accumulated_s`，凑够 `accumulated_s > min_batch_seconds` 即停；
+      - 第 2~6 槽遇未知耗时 -> 排入 1 件后标记 `stopped_on_unknown_slot=True` 立刻停手。
+    - 非空厂续排模式（显式 `cap_total_under_min_batch=True`）：
+      - 绝不往队尾补秒产，仅按统一优先级挑选已知正耗时且 `accumulated_s + dur < min_batch_seconds`
+        的非秒产，保持整队总耗时严格 `< 5 分钟`，确保 5 分钟最低循环唤醒时该厂已自然完工清空；
+      - 遇无符合预算候选或满 `6/6` 即停。
+    - 收尾不再向本厂非空队尾填充秒产（`same_building_instant_fills=()`），但继续按消耗精准计算
+      `other_empty_buildings_to_refill` 触发其他空厂秒产定向回补。
     """
     norm_bldg = normalize_factory_to_official(building)
     work_raw = _normalize_item_int_map(raw_inventory)
@@ -1272,6 +1279,7 @@ def plan_empty_building_cycle(
     occupied_slots = max(0, int(initial_occupied_slots))
     accumulated_s = max(0.0, float(initial_accumulated_s))
     threshold_s = max(0.0, float(min_batch_seconds))
+    under_cap_mode = bool(cap_total_under_min_batch)
 
     if (
         not norm_bldg
@@ -1303,10 +1311,17 @@ def plan_empty_building_cycle(
 
     if occupied_slots >= cap_slots:
         stop_reason = "queue_full"
-    elif accumulated_s > threshold_s:
+    elif under_cap_mode and accumulated_s >= threshold_s:
+        stop_reason = "duration_threshold_reached"
+    elif (not under_cap_mode) and accumulated_s > threshold_s:
         stop_reason = "duration_threshold_reached"
 
-    while occupied_slots < cap_slots and accumulated_s <= threshold_s:
+    while occupied_slots < cap_slots and (
+        accumulated_s < threshold_s if under_cap_mode else accumulated_s <= threshold_s
+    ):
+        strict_budget = (
+            max(0.0, threshold_s - accumulated_s) if under_cap_mode else None
+        )
         decision = select_next_item_for_empty_building(
             norm_bldg,
             recipes=recipes,
@@ -1323,6 +1338,7 @@ def plan_empty_building_cycle(
             order_item_priority=order_item_priority,
             permanent_instant_items=permanent_instant_items,
             daily_known_durations_s=daily_known_durations_s,
+            strict_max_known_duration_s=strict_budget,
         )
         if decision is None:
             stop_reason = "no_more_candidates"
@@ -1362,7 +1378,7 @@ def plan_empty_building_cycle(
 
         if decision.is_known_duration and decision.known_duration_s is not None:
             accumulated_s += decision.known_duration_s
-            if accumulated_s > threshold_s:
+            if (not under_cap_mode) and accumulated_s > threshold_s:
                 stop_reason = "duration_threshold_reached"
                 break
             if occupied_slots >= cap_slots:
@@ -1384,8 +1400,8 @@ def plan_empty_building_cycle(
         stock_cap=stock_cap,
     )
 
-    # 第 3 步收尾空位补本厂秒产严格按「本次是否消耗本厂秒产且低于目标水位」门控
-    initial_refill_plan = collect_consumed_instant_refills(
+    # 非空厂队尾不再补本厂秒产；仅保留按实际消耗精准触发其他空厂秒产定向回补
+    refill_plan = collect_consumed_instant_refills(
         consumed_ingredients,
         current_building=norm_bldg,
         current_inventory=work_raw,
@@ -1395,53 +1411,6 @@ def plan_empty_building_cycle(
         empty_buildings=empty_buildings,
         recipes=recipes,
         disabled_factories=disabled_factories,
-    )
-
-    same_building_fills: tuple[QueuedInstantSlotAction, ...] = ()
-    if (
-        occupied_before_instant > 0
-        and occupied_before_instant < cap_slots
-        and initial_refill_plan.same_building_items
-    ):
-        same_building_fills = plan_non_empty_building_instant_slot_fill(
-            norm_bldg,
-            occupied_slots=occupied_before_instant,
-            recipes=recipes,
-            targets=targets,
-            raw_inventory=work_raw,
-            reserved_inventory=reserved,
-            in_progress_by_item=work_in_prog,
-            permanent_instant_items=permanent_instant_items,
-            unlocked_items_by_building=unlocked_items_by_building,
-            disabled_factories=disabled_factories,
-            allowed_items=initial_refill_plan.same_building_items,
-            queue_capacity=cap_slots,
-            stock_cap=stock_cap,
-        )
-        for fill_action in same_building_fills:
-            work_in_prog[fill_action.item] = (
-                work_in_prog.get(fill_action.item, 0) + fill_action.quantity
-            )
-            for ing_name, used_qty in fill_action.consumed_ingredients:
-                work_raw[ing_name] = max(0, work_raw.get(ing_name, 0) - used_qty)
-                consumed_ingredients[ing_name] = (
-                    consumed_ingredients.get(ing_name, 0) + used_qty
-                )
-
-    refill_plan = (
-        collect_consumed_instant_refills(
-            consumed_ingredients,
-            current_building=norm_bldg,
-            current_inventory=work_raw,
-            in_progress_by_item=work_in_prog,
-            targets=targets,
-            permanent_instant_items=permanent_instant_items,
-            empty_buildings=empty_buildings,
-            recipes=recipes,
-            disabled_factories=disabled_factories,
-        )
-        if same_building_fills
-        else initial_refill_plan
     )
 
     return EmptyBuildingCyclePlan(
@@ -1454,7 +1423,7 @@ def plan_empty_building_cycle(
         estimated_claim_duration_s=accumulated_s,
         occupied_slots_before_instant_fill=occupied_before_instant,
         consumed_ingredients=consumed_ingredients,
-        same_building_instant_fills=same_building_fills,
+        same_building_instant_fills=(),
         other_empty_buildings_to_refill=refill_plan.other_empty_buildings_to_refill,
         projected_raw_inventory=work_raw,
         projected_in_progress=work_in_prog,

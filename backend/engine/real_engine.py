@@ -89,6 +89,7 @@ from backend.engine.scheduling_projector import (
 from backend.engine.three_module_loop import (
     DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S,
     build_three_module_loop_policy,
+    compute_farm_wakeup_at_ms,
     compute_shortest_production_wake_at_ms,
     resolve_earliest_factory_claim_ms as resolve_three_module_factory_claim_ms,
     resolve_earliest_farm_mature_ms,
@@ -864,6 +865,18 @@ class RealExecutionEngine:
                     session.modular_ctx,
                     runtime_state=rt_state,
                 )
+            factory_min_next_visit_ms: int | None = None
+            if session.modular_ctx is not None:
+                f_state = getattr(session.modular_ctx, "factory_progress_state", None)
+                f_dyn = getattr(f_state, "dynamic", None) if f_state is not None else None
+                if (
+                    f_dyn is not None
+                    and getattr(f_dyn, "calibrated", False) is True
+                    and not getattr(f_dyn, "dirty_reason", None)
+                ):
+                    raw_min_v = getattr(f_dyn, "min_next_visit_at_ms", None)
+                    if raw_min_v is not None and not isinstance(raw_min_v, bool):
+                        factory_min_next_visit_ms = int(raw_min_v)
             earliest_farm_ms = self._resolve_farm_earliest_mature_ms(
                 session, now_ms=now_ms
             )
@@ -881,6 +894,7 @@ class RealExecutionEngine:
                 anchor_stage_completed_at_ms=session.anchor_stage_completed_at_ms,
                 earliest_farm_ms=earliest_farm_ms,
                 farm_stage_completed_at_ms=session.farm_stage_completed_at_ms,
+                factory_min_next_visit_at_ms=factory_min_next_visit_ms,
             )
             return (
                 "quiescent",
@@ -893,9 +907,10 @@ class RealExecutionEngine:
 
         factory_due = self._resolve_factory_earliest_claim_ms(session, now_ms=now_ms)
         farm_due_raw = self._resolve_farm_earliest_mature_ms(session, now_ms=now_ms)
+        farm_wake_raw = compute_farm_wakeup_at_ms(farm_due_raw)
         farm_due = (
-            int(farm_due_raw)
-            if (farm_due_raw is not None and int(farm_due_raw) > int(now_ms))
+            int(farm_wake_raw)
+            if (farm_wake_raw is not None and int(farm_wake_raw) > int(now_ms))
             else None
         )
         production_candidates = [

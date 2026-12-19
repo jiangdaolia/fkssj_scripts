@@ -439,21 +439,23 @@ def test_spec4_step3_same_building_instant_fill_gated_by_consumption() -> None:
     assert plan_no_consume.same_building_instant_fills == ()
     assert plan_no_consume.total_occupied_slots == 1
 
-    # (B) 建材厂排防水地板（消耗本厂秒产木板 20）-> 剩余 5 空位补木板至 6/6！
+    # (B) 建材厂排防水地板（消耗本厂秒产木板 20 + 材料厂秒产防水漆 3）->
+    # 新契约下非空厂队尾不再补本厂秒产（same_building_instant_fills=()），
+    # 但若材料厂仍空着则仍精准触发跨厂空队列秒产定向回补
     plan_consumed = plan_empty_building_cycle(
         "建材厂",
         recipes=DEFAULT_RECIPE_CATALOG,
-        unlocked_items_by_building={"建材厂": ["木板", "防水地板"]},
+        unlocked_items_by_building={"建材厂": ["木板", "防水地板"], "材料厂": ["防水漆"]},
         keep_stock=50,
         raw_inventory=inv,
-        permanent_instant_items={"木板"},
+        permanent_instant_items={"木板", "防水漆"},
         daily_known_durations_s={"防水地板": 600.0},
+        empty_buildings=["建材厂", "材料厂"],
     )
     assert [s.item for s in plan_consumed.steps] == ["防水地板"]
-    assert [(a.item, a.quantity) for a in plan_consumed.same_building_instant_fills] == [
-        ("木板", 5)
-    ]
-    assert plan_consumed.total_occupied_slots == 6
+    assert plan_consumed.same_building_instant_fills == ()
+    assert plan_consumed.total_occupied_slots == 1
+    assert plan_consumed.other_empty_buildings_to_refill == {"材料厂": ("防水漆",)}
 
 
 def test_spec5_collect_pingpong_removed_and_produce_writes_wakeup_cooldown() -> None:

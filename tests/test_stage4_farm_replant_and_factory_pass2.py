@@ -744,9 +744,9 @@ async def test_stage4_pending_blocked_gap_reserves_one_free_slot_and_protects_sh
 
     produce_out = ctx.get_module_output("island.factory:produce") or {}
     bldg_res = produce_out["buildings"]["海产厨房"]
-    # Issue #158 统一闭环：非空厂（占 2 槽余 4 槽）6/6 无预留，剩余 4 空位顺手补排本厂已知秒产，同时保留挂起刚性缺口
-    assert bldg_res.free_slots_after == 0
-    assert sum(bldg_res.long_idle_queued.values()) == 4
+    # 新契约：非空厂（占 2 槽余 4 槽）不再往队尾补排秒产，保留 4 空位与挂起刚性缺口且绝不抢走预留海藻
+    assert bldg_res.free_slots_after == 4
+    assert sum(bldg_res.long_idle_queued.values()) == 0
     assert (produce_out.get("pending_unmet_gaps") or {}).get("海藻酒", 0) == 2
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 

@@ -25,6 +25,21 @@ from backend.engine.modules.island.factory_unified.skip_gate import (
 )
 
 DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S: float = 300.0
+DEFAULT_FARM_WAKEUP_DELAY_S: float = 120.0  # 农田第 1 波成熟后再延迟 2 分钟启动
+
+
+def compute_farm_wakeup_at_ms(
+    earliest_mature_at_ms: int | None,
+    *,
+    delay_s: float = DEFAULT_FARM_WAKEUP_DELAY_S,
+) -> int | None:
+    """按「第 1 波成熟后再过 2 分钟启动」单源计算农田独立唤醒时间戳（禁止重复叠加）。"""
+    if earliest_mature_at_ms is None or isinstance(earliest_mature_at_ms, bool):
+        return None
+    base_ms = int(earliest_mature_at_ms)
+    if base_ms <= 0:
+        return None
+    return base_ms + int(round(max(0.0, float(delay_s)) * 1000.0))
 
 THREE_MODULE_ALLOWED_MODULE_IDS: tuple[str, ...] = (
     "island.farm",
@@ -172,9 +187,10 @@ def resolve_earliest_farm_mature_ms(
     if not candidates:
         return None
     if now_ms is not None:
-        future = [ts for ts in candidates if ts > int(now_ms)]
-        if future:
-            return min(future)
+        delay_ms = int(round(DEFAULT_FARM_WAKEUP_DELAY_S * 1000.0))
+        pending_wake = [ts for ts in candidates if (ts + delay_ms) > int(now_ms)]
+        if pending_wake:
+            return min(pending_wake)
     return min(candidates)
 
 
@@ -186,33 +202,53 @@ def compute_shortest_production_wake_at_ms(
     anchor_stage_completed_at_ms: int | None = None,
     earliest_farm_ms: int | None = None,
     farm_stage_completed_at_ms: int | None = None,
+    farm_wakeup_delay_s: float = DEFAULT_FARM_WAKEUP_DELAY_S,
+    factory_min_next_visit_at_ms: int | None = None,
 ) -> tuple[int, str]:
-    """根据工厂最短剩余生成时间、农田最早成熟时间与保底时长计算下次循环唤醒时刻。
+    """根据工厂最短剩余生成时间（含最低 5 分钟循环底线）、农田独立成熟唤醒（第 1 波成熟 + 2 分钟）与保底时长计算下次循环唤醒时刻。
 
     返回 `(next_wake_at_ms, source_tag)`：
-    - 分别评估工厂（`earliest_production_ms`）与农田（`earliest_farm_ms`）：
-      - 若未到期（`target_ms > now_ms`），纳入候选 `(target_ms, "<src>_shortest")`；
-      - 若在其阶段执行完后、后续阶段期间刚刚到期（`stage_completed_ms < target_ms <= now_ms`），
-        纳入立即唤醒候选 `(now_ms, "<src>_due_now")`；
-      - 若在对应阶段结束前已过期（未能消化），视为陈旧过期时间忽略防 0ms 空转；
+    - 工厂候选：若有 `factory_min_next_visit_at_ms` 下界则先取 `max(earliest_production_ms, factory_min_next_visit_at_ms)`；
+      - 若未到期（`target_ms > now_ms`），纳入 `(target_ms, "factory_shortest")`；
+      - 若在工厂阶段执行完后、后续阶段期间刚刚到期（`anchor_stage_completed_at_ms < target_ms <= now_ms`），
+        纳入立即唤醒候选 `(now_ms, "factory_due_now")`；
+    - 农田候选（完全独立于工厂 5 分钟底线）：对真实最早成熟时刻单源加 `farm_wakeup_delay_s`（默认 120s / 2 分钟）得到 `farm_target_ms`；
+      - 若未到期（`farm_target_ms > now_ms`），纳入 `(farm_target_ms, "farm_shortest")`；
+      - 若在农田阶段执行完后、后续阶段期间刚刚到达启动时刻（`farm_stage_completed_at_ms < farm_target_ms <= now_ms`），
+        纳入立即唤醒候选 `(now_ms, "farm_due_now")`；
     - 在全部有效候选中取最早时刻唤醒；若均无有效候选，回退至保底 `fallback_cooldown_s`（默认 5 分钟）。
     """
     fallback_ms = int(now_ms) + int(round(max(1.0, float(fallback_cooldown_s)) * 1000.0))
     now_i = int(now_ms)
 
     candidates: list[tuple[int, str]] = []
-    sources: tuple[tuple[int | None, int | None, str], ...] = (
-        (earliest_production_ms, anchor_stage_completed_at_ms, "factory"),
-        (earliest_farm_ms, farm_stage_completed_at_ms, "farm"),
+
+    if earliest_production_ms is not None:
+        fac_target_ms = int(earliest_production_ms)
+        if (
+            factory_min_next_visit_at_ms is not None
+            and not isinstance(factory_min_next_visit_at_ms, bool)
+        ):
+            fac_target_ms = max(fac_target_ms, int(factory_min_next_visit_at_ms))
+        if fac_target_ms > now_i:
+            candidates.append((fac_target_ms, "factory_shortest"))
+        elif (
+            anchor_stage_completed_at_ms is not None
+            and fac_target_ms > int(anchor_stage_completed_at_ms)
+        ):
+            candidates.append((now_i, "factory_due_now"))
+
+    farm_target_ms = compute_farm_wakeup_at_ms(
+        earliest_farm_ms, delay_s=farm_wakeup_delay_s
     )
-    for raw_ms, stage_done_ms, tag in sources:
-        if raw_ms is None:
-            continue
-        target_ms = int(raw_ms)
-        if target_ms > now_i:
-            candidates.append((target_ms, f"{tag}_shortest"))
-        elif stage_done_ms is not None and target_ms > int(stage_done_ms):
-            candidates.append((now_i, f"{tag}_due_now"))
+    if farm_target_ms is not None:
+        if farm_target_ms > now_i:
+            candidates.append((farm_target_ms, "farm_shortest"))
+        elif (
+            farm_stage_completed_at_ms is not None
+            and farm_target_ms > int(farm_stage_completed_at_ms)
+        ):
+            candidates.append((now_i, "farm_due_now"))
 
     if not candidates:
         return fallback_ms, "fallback_5m"
@@ -221,11 +257,13 @@ def compute_shortest_production_wake_at_ms(
 
 
 __all__ = [
+    "DEFAULT_FARM_WAKEUP_DELAY_S",
     "DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S",
     "FACTORY_ANCHOR_STAGE_INDEX",
     "THREE_MODULE_ALLOWED_MODULE_IDS",
     "THREE_MODULE_ORDERED_STAGES",
     "build_three_module_loop_policy",
+    "compute_farm_wakeup_at_ms",
     "compute_shortest_production_wake_at_ms",
     "resolve_earliest_factory_claim_ms",
     "resolve_earliest_farm_mature_ms",

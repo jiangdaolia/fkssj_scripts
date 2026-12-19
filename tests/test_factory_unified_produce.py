@@ -509,11 +509,9 @@ def test_unified_precise_consumed_instant_refill_same_bldg_and_zero_extra_hops()
     # 1) 金属厂排铜锭消耗 7 淡水 -> 定向回补海水厂淡水至 50
     assert sim_a["stock"]["淡水"] == 50
     assert any(b == "海水提取厂" and it == "淡水" for b, it, _ in sim_a["produce_events"])
-    # 2) 建材厂排防水地板消耗 20 木板 -> 本厂剩余 5 空位顺手补排本厂秒产木板，精准填满 6/6！
+    # 2) 新契约：建材厂排防水地板后非空队尾不再补本厂秒产木板（仅占第 1 槽）
     bldg_slots = fp_a.dynamic.buildings["建材厂"].queue_slots
-    assert bldg_slots[0] == "防水地板"
-    assert bldg_slots.count("木板") == 5
-    assert len(bldg_slots) == 6
+    assert bldg_slots == ("防水地板",)
 
     # --- (B) 未消耗其他空厂秒产 -> 0 额外绕厂去海水提取厂！ ---
     ring_b = [("材料厂", 2), ("海水提取厂", 1)]
@@ -579,14 +577,15 @@ def test_unified_player_non_empty_queue_never_cancelled_fills_6_of_6_and_human_y
         )
     )
     assert rep.ok is True
-    # 1) 绝不取消玩家手排的 4 槽长绳；剩余 2 空位顺手补排本厂已知秒产布匹至 6/6 满槽！
+    # 1) 绝不取消玩家手排的 4 槽长绳；非空厂整队总时长 = 2400s >= 300s 且不再向队尾补秒产布匹
     q_items = [it for it, _ in sim["queues"]["材料厂"]]
-    assert q_items[:4] == ["长绳", "长绳", "长绳", "长绳"]
-    assert q_items[4:] == ["布匹", "布匹"]
-    assert len(q_items) == 6
+    assert q_items == ["长绳", "长绳", "长绳", "长绳"]
+    assert len(q_items) == 4
     b_state = fp.dynamic.buildings["材料厂"]
-    assert len(b_state.queue_slots) == 6
+    assert b_state.queue_slots == ("长绳", "长绳", "长绳", "长绳")
     assert b_state.next_claim_at_ms is not None
+    # 整队全槽时长：600 * 4 = 2400s
+    assert 2385.0 <= (b_state.next_claim_at_ms - b_state.recorded_at_ms) / 1000.0 <= 2405.0
 
     # 2) 人工退让硬中断 -> 清空动态层、保留永久层与当日层
     harness.bundle.clock.set_slice_hook(
@@ -718,22 +717,22 @@ def test_unified_descriptor_config_paths_and_card_without_idle_restock() -> None
 
 
 def test_unified_player_manual_multi_slot_next_claim_estimation_and_no_cancel() -> None:
-    """场景 9：玩家手排多槽的 `next_claim_at_ms` 精确推算与绝不取消原队：
-    (A) 2 个已知短耗时（2 分钟 + 3 分钟）累加为 5 分钟，空位补本厂秒产至 6/6 不拉长领取时间；
-    (B) 1 个已知短耗时（2 分钟）+ 1 个未知项，遇未知槽止步停在第 1 槽 2 分钟；
-    (C) 1 个已知长耗时（10 分钟）+ 1 个未知项，停在第 1 槽 10 分钟。
+    """场景 9：玩家手排多槽的整队 `next_claim_at_ms` 精确推算与绝不取消原队、且不补秒产：
+    (A) 2 个已知短耗时（2 分钟 + 3 分钟）累加为 5 分钟（>= 5m 不补货，且不补秒产）；
+    (B) 1 个已知短耗时（2 分钟）+ 1 个未知项 + 1 个已知短耗时（2 分钟）：跳过未知槽累加其余已知槽 = 4 分钟，且不补货；
+    (C) 1 个已知长耗时（10 分钟）+ 1 个未知项：停在已知部分 10 分钟，不补秒产。
     """
     init_stock = {
         "碎布": 2000,
         "海藻": 2000,
         "木材": 2000,
         "塑料": 2000,
-        "布匹": 45,  # 本厂已知秒产，低于水位 50
+        "布匹": 45,  # 本厂已知秒产，低于水位 50，但非空厂绝不往队尾塞秒产
         "长绳": 10,
         "粗纸": 10,
     }
 
-    # --- (A) 玩家手排：槽 1 长绳(剩余 120s) + 槽 2 粗纸(当日已知 180s) -> 累加 300s，空位补 4 个布匹至 6/6 ---
+    # --- (A) 玩家手排：槽 1 长绳(剩余 120s) + 槽 2 粗纸(当日已知 180s) -> 累加 300s，绝不补秒产也不续非秒产 ---
     unit_a, reg_a, harness_a, sim_a = _build_unified_produce_sim(
         ring=[("材料厂", 3)],
         initial_stock=init_stock,
@@ -759,22 +758,19 @@ def test_unified_player_manual_multi_slot_next_claim_estimation_and_no_cancel() 
     )
     assert rep_a.ok is True
     q_a = [it for it, _ in sim_a["queues"]["材料厂"]]
-    # 绝不取消玩家手排的 2 槽，余下 4 槽填满本厂秒产布匹至 6/6
-    assert q_a[:2] == ["长绳", "粗纸"]
-    assert q_a[2:] == ["布匹", "布匹", "布匹", "布匹"]
-    assert len(q_a) == 6
+    assert q_a == ["长绳", "粗纸"]
     b_state_a = fp_a.dynamic.buildings["材料厂"]
-    assert b_state_a.queue_slots == ("长绳", "粗纸", "布匹", "布匹", "布匹", "布匹")
+    assert b_state_a.queue_slots == ("长绳", "粗纸")
     assert b_state_a.next_claim_at_ms is not None
     delta_a_s = (b_state_a.next_claim_at_ms - t0_a_ms) / 1000.0
     assert 295.0 <= delta_a_s <= 305.0
 
-    # --- (B) 玩家手排：槽 1 长绳(已知 120s) + 槽 2 粗纸(耗时未知) -> 遇未知止步，停在第 1 槽 120s ---
+    # --- (B) 玩家手排：槽 1 长绳(已知 120s) + 槽 2 粗纸(耗时未知) + 槽 3 长绳(已知 120s) -> 跳过未知槽累加其余已知槽 = 240s ---
     unit_b, reg_b, harness_b, sim_b = _build_unified_produce_sim(
         ring=[("材料厂", 3)],
         initial_stock=init_stock,
         item_real_durations_s={"布匹": 0.0, "长绳": 120.0, "粗纸": 900.0},
-        initial_queues={"材料厂": [("长绳", 120.0), ("粗纸", 1020.0)]},
+        initial_queues={"材料厂": [("长绳", 120.0), ("粗纸", 1020.0), ("长绳", 1140.0)]},
         keep_stock=50,
     )
     fp_b = resolve_factory_progress_state(harness_b.ctx)
@@ -794,14 +790,13 @@ def test_unified_player_manual_multi_slot_next_claim_estimation_and_no_cancel() 
     )
     assert rep_b.ok is True
     q_b = [it for it, _ in sim_b["queues"]["材料厂"]]
-    assert q_b[:2] == ["长绳", "粗纸"]
-    assert q_b[2:] == ["布匹", "布匹", "布匹", "布匹"]
+    assert q_b == ["长绳", "粗纸", "长绳"]
     b_state_b = fp_b.dynamic.buildings["材料厂"]
     assert b_state_b.next_claim_at_ms is not None
     delta_b_s = (b_state_b.next_claim_at_ms - t0_b_ms) / 1000.0
-    assert 115.0 <= delta_b_s <= 125.0
+    assert 235.0 <= delta_b_s <= 245.0
 
-    # --- (C) 玩家手排：槽 1 长绳(已知长耗时 600s) + 槽 2 粗纸(耗时未知) -> 停在第 1 槽 600s ---
+    # --- (C) 玩家手排：槽 1 长绳(已知长耗时 600s) + 槽 2 粗纸(耗时未知) -> 已知部分 600s，绝不补秒产 ---
     unit_c, reg_c, harness_c, sim_c = _build_unified_produce_sim(
         ring=[("材料厂", 3)],
         initial_stock=init_stock,
@@ -826,8 +821,7 @@ def test_unified_player_manual_multi_slot_next_claim_estimation_and_no_cancel() 
     )
     assert rep_c.ok is True
     q_c = [it for it, _ in sim_c["queues"]["材料厂"]]
-    assert q_c[:2] == ["长绳", "粗纸"]
-    assert q_c[2:] == ["布匹", "布匹", "布匹", "布匹"]
+    assert q_c == ["长绳", "粗纸"]
     b_state_c = fp_c.dynamic.buildings["材料厂"]
     assert b_state_c.next_claim_at_ms is not None
     delta_c_s = (b_state_c.next_claim_at_ms - t0_c_ms) / 1000.0
@@ -908,7 +902,7 @@ def test_unified_multi_factory_non_instant_first_refill_then_instant_factory_and
     assert rep1.ok is True
 
     # 校验严格执行顺序：
-    # 1) 先在无秒产厂家具作坊排躺椅 -> 2) 立刻定向回补建材厂空队列秒产木板 -> 3) 最后排建材厂防水地板并空位补 5 个木板
+    # 1) 先在无秒产厂家具作坊排躺椅 -> 2) 立刻定向回补建材厂空队列秒产木板 -> 3) 最后排建材厂防水地板（非空队尾不再补本厂秒产）
     events = [(b, it) for b, it, _ in sim["produce_events"]]
     idx_chair = events.index(("家具作坊", "躺椅"))
     idx_floor = events.index(("建材厂", "防水地板"))
@@ -919,14 +913,14 @@ def test_unified_multi_factory_non_instant_first_refill_then_instant_factory_and
         ev for ev in events[idx_chair + 1 : idx_floor] if ev == ("建材厂", "木板")
     ]
     assert len(refill_before_floor) == 2
-    # 防水地板排入后，剩余 5 空位全部补本厂秒产木板至 6/6
+    # 防水地板排入后不再往队尾补本厂秒产
     tail_same_bldg_fill = events[idx_floor + 1 :]
-    assert tail_same_bldg_fill == [("建材厂", "木板")] * 5
+    assert tail_same_bldg_fill == []
 
     b_furn = fp.dynamic.buildings["家具作坊"]
     b_mat = fp.dynamic.buildings["建材厂"]
     assert b_furn.queue_slots == ("躺椅",)
-    assert b_mat.queue_slots == ("防水地板", "木板", "木板", "木板", "木板", "木板")
+    assert b_mat.queue_slots == ("防水地板",)
     assert b_furn.next_claim_at_ms is not None
     assert b_mat.next_claim_at_ms is not None
     assert b_furn.next_claim_at_ms < b_mat.next_claim_at_ms
@@ -1005,15 +999,15 @@ def test_step_factory_ring_invalidates_stage1_camera_reset_flag(
     assert harness.ctx.get_module_output(fac._STAGE1_CAMERA_RESET_KEY) is True
 
 
-def test_unified_non_empty_building_under_5min_tops_up_non_instant_to_over_5min() -> None:
-    """场景 11：非空厂剩余队列总时长 < 5 分钟且有空槽时（实机切鱼厂复现：鱼皮剩 90s），
-    绝不取消原队，自动在第 2 槽续排非秒产凑够 > 5 分钟，并同步更新 next_claim_at_ms。"""
+def test_unified_non_empty_building_under_5min_skips_long_item_to_keep_under_5min() -> None:
+    """场景 11：非空厂剩余 90s（< 5 分钟），但候选非秒产均为长耗时（鱼皮 464s、鱼骨 600s，塞入即超 5 分钟）：
+    绝不塞入长耗时锁死秒产厂，也不补秒产；保留原队 90s，工厂最低 5 分钟循环后醒来该厂已自然清空！"""
     ring = [("切鱼厂", 5)]
     init_stock = {
         "鱼": 4000,
         "碎布": 4000,
         "废金属": 4000,
-        "生鱼片": 50,
+        "生鱼片": 45,  # 低于水位，但非空厂不补秒产
         "鱼油": 50,
         "鱼肠线": 50,
         "鱼皮": 49,
@@ -1048,21 +1042,24 @@ def test_unified_non_empty_building_under_5min_tops_up_non_instant_to_over_5min(
     )
     assert rep.ok is True
     q_after = [it for it, _ in sim["queues"]["切鱼厂"]]
-    assert q_after == ["鱼皮", "鱼骨"]
+    assert q_after == ["鱼皮"]
     b_state = fp.dynamic.buildings["切鱼厂"]
-    assert b_state.queue_slots == ("鱼皮", "鱼骨")
+    assert b_state.queue_slots == ("鱼皮",)
     assert b_state.next_claim_at_ms is not None
-    delta_s = (b_state.next_claim_at_ms - t0_ms) / 1000.0
-    assert 680.0 <= delta_s <= 705.0
+    assert 80.0 <= (b_state.next_claim_at_ms - t0_ms) / 1000.0 <= 95.0
+    # 工厂完整结束一轮后设置最低 5 分钟循环下界
+    assert fp.dynamic.min_next_visit_at_ms is not None
+    assert fp.dynamic.min_next_visit_at_ms >= t0_ms + 300_000
 
 
-def test_unified_non_empty_building_under_5min_multi_short_and_step0_does_not_skip() -> None:
+def test_unified_non_empty_building_under_5min_tops_up_strictly_under_5min_and_empty_after_5min() -> None:
     """场景 12：非空厂剩余 90s（< 5 分钟）且存在短耗时缺口（粗纸 120s）：
-    1) 第 0 步 0 点击预判必须放行进厂（不得 0 点击跳过）；
-    2) 进厂后不取消原第 1 槽长绳，在后续空位续排 2 件粗纸（90 + 120 + 120 = 330s > 300s）即停；
-    3) 续排达到 > 5 分钟后再运行下一轮，第 0 步立即 0 点击跳过。"""
+    1) 第 0 步 0 点击预判必须放行进厂（90 + 120 = 210 < 300s 可塞入）；
+    2) 进厂后仅补 1 件粗纸（90 + 120 = 210s < 300s），第 2 件会达 330s >= 300s 坚决停手；
+    3) 5 分钟内再运行下一轮 -> 受工厂最低 5 分钟底线约束 0 点击跳过，返回唤醒时间 = 5 分钟后；
+    4) 5 分钟后再次循环 -> 队列已 100% 完工变空，进厂直接原地补满秒产布匹！"""
     ring = [("材料厂", 3)]
-    init_stock = {"碎布": 3000, "海藻": 3000, "木材": 3000, "塑料": 3000, "布匹": 50, "长绳": 49, "粗纸": 10}
+    init_stock = {"碎布": 3000, "海藻": 3000, "木材": 3000, "塑料": 3000, "布匹": 45, "长绳": 49, "粗纸": 10}
     unit, reg, harness, sim = _build_unified_produce_sim(
         ring=ring,
         initial_stock=init_stock,
@@ -1097,13 +1094,16 @@ def test_unified_non_empty_building_under_5min_multi_short_and_step0_does_not_sk
     assert rep1.pipeline_report is not None
     assert rep1.pipeline_report.outcome.status is TaskOutcomeStatus.COMPLETED
     q_after = [it for it, _ in sim["queues"]["材料厂"]]
-    assert q_after == ["长绳", "粗纸", "粗纸"]
+    # 只补 1 件粗纸（90 + 120 = 210s < 300s），绝不补第 2 件粗纸，也不往队尾塞秒产布匹
+    assert q_after == ["长绳", "粗纸"]
     b_state = fp.dynamic.buildings["材料厂"]
-    assert b_state.queue_slots == ("长绳", "粗纸", "粗纸")
+    assert b_state.queue_slots == ("长绳", "粗纸")
     assert b_state.next_claim_at_ms is not None
-    assert (b_state.next_claim_at_ms - now_ms) / 1000.0 >= 320.0
+    assert 195.0 <= (b_state.next_claim_at_ms - now_ms) / 1000.0 < 300.0
+    assert fp.dynamic.min_next_visit_at_ms is not None
 
-    # 凑够 > 5 分钟后下一轮立刻 0 点击跳过
+    # 3 分钟后（未到 5 分钟工厂循环底线）-> 0 点击跳过且唤醒点稳稳锚定在 min_next_visit_at_ms
+    harness.bundle.clock.advance(180.0)
     clicks_before = len(harness.bundle.raw_input.clicks)
     rep2 = asyncio.run(
         runner.run_task_unit(
@@ -1113,7 +1113,18 @@ def test_unified_non_empty_building_under_5min_multi_short_and_step0_does_not_sk
     assert rep2.ok is True
     assert rep2.pipeline_report is not None
     assert rep2.pipeline_report.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert rep2.pipeline_report.outcome.wake_at_ms == fp.dynamic.min_next_visit_at_ms
     assert len(harness.bundle.raw_input.clicks) == clicks_before
+
+    # 再推进 125 秒（累计 > 5 分钟）-> 此时长绳+粗纸均已完工变空，进厂直接原地补满秒产布匹至 50！
+    harness.bundle.clock.advance(125.0)
+    rep3 = asyncio.run(
+        runner.run_task_unit(
+            unit, harness.ctx, no_deps=True, inject_stock=dict(sim["stock"])
+        )
+    )
+    assert rep3.ok is True
+    assert sim["stock"]["布匹"] == 50
 
 
 def test_unified_non_empty_building_with_unknown_slot_does_not_blindly_top_up() -> None:
@@ -1144,8 +1155,8 @@ def test_unified_non_empty_building_with_unknown_slot_does_not_blindly_top_up() 
 
 
 def test_unified_short_non_empty_runs_before_empty_and_triggers_cross_factory_instant_refill() -> None:
-    """场景 14（Spec H2）：短剩余非空下游厂（金属厂剩 90s 续排铜锭消耗 7 淡水）先于上游空厂
-    （海水提取厂产秒产淡水）执行，消耗淡水后立刻触发海水提取厂原地回补满 50，再排海水厂食盐。"""
+    """场景 14（Spec H2）：短剩余非空下游厂（金属厂剩 90s 续排 150s 铜锭 -> 总 240s < 300s，消耗 7 淡水）
+    先于上游空厂（海水提取厂产秒产淡水）执行，消耗淡水后立刻触发海水提取厂原地回补满 50，再排海水厂食盐。"""
     ring = [("海水提取厂", 4), ("金属厂", 2)]
     init_stock = {
         "木材": 5000,
@@ -1168,7 +1179,7 @@ def test_unified_short_non_empty_runs_before_empty_and_triggers_cross_factory_in
             "淡水": 0.0,
             "食盐": 600.0,
             "粗铁": 400.0,
-            "铜锭": 600.0,
+            "铜锭": 150.0,
         },
         initial_queues={"金属厂": [("粗铁", 90.0)]},
         keep_stock=50,
@@ -1181,7 +1192,7 @@ def test_unified_short_non_empty_runs_before_empty_and_triggers_cross_factory_in
     }
     fp.daily.daily_non_instant_items.update({"食盐", "粗铁", "铜锭"})
     fp.daily.observed_effective_durations_s.update(
-        {"食盐": 600.0, "粗铁": 400.0, "铜锭": 600.0}
+        {"食盐": 600.0, "粗铁": 400.0, "铜锭": 150.0}
     )
 
     runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
@@ -1189,7 +1200,7 @@ def test_unified_short_non_empty_runs_before_empty_and_triggers_cross_factory_in
         runner.run_task_unit(unit, harness.ctx, no_deps=True, inject_stock=init_stock)
     )
     assert rep.ok is True
-    # 金属厂续排铜锭（消耗 7 淡水），海水提取厂在被食盐锁死前先原地补回 7 淡水至 50，随后再排食盐
+    # 金属厂续排 1 件铜锭（90 + 150 = 240s < 300s，消耗 7 淡水），海水提取厂在被食盐锁死前先原地补回 7 淡水至 50，随后再排食盐
     assert [it for it, _ in sim["queues"]["金属厂"]] == ["粗铁", "铜锭"]
     assert [it for it, _ in sim["queues"]["海水提取厂"]] == ["食盐"]
     assert sim["stock"]["淡水"] == 50
@@ -1200,9 +1211,9 @@ def test_unified_short_non_empty_runs_before_empty_and_triggers_cross_factory_in
     assert idx_copper < idx_fw_refill < idx_salt
 
 
-def test_unified_non_empty_under_5min_selects_unknown_item_stops_and_next_round_skips() -> None:
-    """场景 15（Spec L2.2）：非空厂剩 90s 续排选中未知耗时项（粗纸）→ 排 1 件即停、
-    next_claim_at_ms 停在原第 1 槽完工时间，下一轮因第 2 槽含未知项第 0 步 0 点击跳过。"""
+def test_unified_non_empty_under_5min_skips_unknown_item_and_next_round_skips() -> None:
+    """场景 15（Spec L2.2）：非空厂剩 90s 仅有未知耗时项（粗纸）可排时，绝不塞入未知项防堵秒产，
+    保持原队 90s 并设置 5 分钟工厂循环底线，下一轮在 5 分钟内 0 点击跳过。"""
     ring = [("材料厂", 3)]
     init_stock = {"碎布": 3000, "海藻": 3000, "木材": 3000, "塑料": 3000, "布匹": 50, "长绳": 49, "粗纸": 10}
     unit, reg, harness, sim = _build_unified_produce_sim(
@@ -1225,14 +1236,14 @@ def test_unified_non_empty_under_5min_selects_unknown_item_stops_and_next_round_
         runner.run_task_unit(unit, harness.ctx, no_deps=True, inject_stock=init_stock)
     )
     assert rep1.ok is True
-    assert [it for it, _ in sim["queues"]["材料厂"]] == ["长绳", "粗纸"]
+    assert [it for it, _ in sim["queues"]["材料厂"]] == ["长绳"]
     b_state = fp.dynamic.buildings["材料厂"]
-    assert b_state.queue_slots == ("长绳", "粗纸")
+    assert b_state.queue_slots == ("长绳",)
     assert b_state.next_claim_at_ms is not None
     delta_s = (b_state.next_claim_at_ms - t0_ms) / 1000.0
     assert 80.0 <= delta_s <= 95.0
 
-    # 下一轮第 0 步因队列含未知槽且未到 next_claim_at_ms -> 0 点击跳过
+    # 下一轮第 0 步因工厂 5 分钟底线未到期 -> 0 点击跳过
     clicks_before = len(harness.bundle.raw_input.clicks)
     rep2 = asyncio.run(
         runner.run_task_unit(

@@ -340,8 +340,8 @@ async def test_seed_factory_scan_uses_single_screen_badge_ocr_zero_slot_clicks(
     assert len(bundle.raw_input.clicks) == 0
 
 
-def test_collect_short_non_empty_buildings_includes_exact_300s_and_supports_exclusions() -> None:
-    """总生产时间 <= 5 分钟（含正好 300s 与不足 300s）的非空厂均纳入补产，且可排除已穷尽厂防死循环。"""
+def test_collect_short_non_empty_buildings_strictly_under_300s_and_supports_exclusions() -> None:
+    """整队总生产时间严格 < 5 分钟（不含正好 300s 与 > 300s）的非空厂才纳入补产，且可排除已穷尽厂防死循环。"""
     now_ms = 1_766_000_000_000
     desired = {"island": {"factory": {"enabled": True, "gain": True, "produce": True}}}
     proj = project_scheduling_config(desired)
@@ -394,8 +394,8 @@ def test_collect_short_non_empty_buildings_includes_exact_300s_and_supports_excl
     rt.non_empty_buildings = {"药品厂", "家具作坊", "建材厂"}
 
     short_list = _collect_short_non_empty_buildings(rt)
-    assert short_list == ["药品厂", "家具作坊"]
-    assert _collect_short_non_empty_buildings(rt, exclude_buildings={"药品厂"}) == ["家具作坊"]
+    assert short_list == ["药品厂"]
+    assert _collect_short_non_empty_buildings(rt, exclude_buildings={"药品厂"}) == []
 
 
 def test_parse_factory_title_tolerates_floating_toast_prefix_noise() -> None:

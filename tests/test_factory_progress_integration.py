@@ -505,7 +505,8 @@ def test_produce_first_pass_calibrates_then_second_pass_zero_click_reconciles() 
     assert state.dynamic.stock["淡水"] == 10
     assert state.daily.unlocked_items_by_building["材料厂"] == ("布匹",)
 
-    # 模拟首遍记录的 6 槽在产队列（布匹 1 件）在虚拟时钟推进后已完工
+    # 模拟首遍记录的 6 槽在产队列（布匹 1 件）在虚拟时钟推进超过 5 分钟循环底线后已完工
+    harness.bundle.clock.advance(305.0)
     state.dynamic.buildings["材料厂"] = BuildingQueueState(
         "材料厂",
         ("布匹",),

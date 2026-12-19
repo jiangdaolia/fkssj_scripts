@@ -752,7 +752,7 @@ def test_reconcile_and_mutation_passthrough_and_update_next_claim_at_ms():
 
 
 def test_compute_queue_next_claim_at_ms_all_cases():
-    """覆盖空队列、单件>5m、短耗时累加>5m、第2槽未知止步、队尾/中间秒产与 OCR 缺失兜底。"""
+    """覆盖空队列、整队全槽累加（不截断）、含未知槽时跳过未知槽累加其余已知槽、队尾/中间秒产与 OCR 缺失兜底。"""
     assert DEFAULT_MIN_BATCH_DURATION_S == 300.0
     assert DEFAULT_MISSING_COUNTDOWN_FALLBACK_S == 300.0
 
@@ -781,7 +781,7 @@ def test_compute_queue_next_claim_at_ms_all_cases():
         is None
     )
 
-    # 2) 单件 > 5m：即便后面还有已知短耗时也不再累加
+    # 2) 单件 > 5m：整队全槽累加，不再在 > 5m 处截断（420 + 120 + 120 = 660s）
     assert (
         compute_queue_next_claim_at_ms(
             now_ms=now_ms,
@@ -790,10 +790,10 @@ def test_compute_queue_next_claim_at_ms_all_cases():
             daily=daily,
             recipes=recipes,
         )
-        == now_ms + 420_000
+        == now_ms + 660_000
     )
 
-    # 3) 短耗时累加 > 5m：120 + 120 + 120 = 360 > 300，第 4 槽不再累加
+    # 3) 短耗时多槽：整队 4 槽全部累加（120 * 4 = 480s）
     assert (
         compute_queue_next_claim_at_ms(
             now_ms=now_ms,
@@ -802,10 +802,10 @@ def test_compute_queue_next_claim_at_ms_all_cases():
             daily=daily,
             recipes=recipes,
         )
-        == now_ms + 360_000
+        == now_ms + 480_000
     )
 
-    # 4) 边界 acc_s == 300.0（<= 300s）继续累加下一已知槽
+    # 4) 边界 acc_s == 300.0 同样继续累加后续所有已知槽（300 + 120 = 420s）
     assert (
         compute_queue_next_claim_at_ms(
             now_ms=now_ms,
@@ -817,7 +817,13 @@ def test_compute_queue_next_claim_at_ms_all_cases():
         == now_ms + 420_000
     )
 
-    # 5) 第 2 槽遇耗时未知项（即使 recipes 有基础耗时，但当日未实测）-> 立刻止步于第 1 槽完工
+    # 5) 含未知耗时槽：跳过未知槽并累加未知槽以外的所有已知槽（120 + 120 = 240s），且标记 has_unknown_slot=True
+    assert estimate_queue_known_remaining_s(
+        queue_slots=("短品", "未知品", "短品"),
+        slot1_remaining_s=120.0,
+        daily=daily,
+        recipes=recipes,
+    ) == (240.0, True)
     assert (
         compute_queue_next_claim_at_ms(
             now_ms=now_ms,
@@ -826,10 +832,16 @@ def test_compute_queue_next_claim_at_ms_all_cases():
             daily=daily,
             recipes=recipes,
         )
-        == now_ms + 120_000
+        == now_ms + 240_000
     )
+    assert estimate_queue_known_remaining_s(
+        queue_slots=("短品", "未知品", "长品", "短品"),
+        slot1_remaining_s=90.0,
+        daily=daily,
+        recipes=recipes,
+    ) == (810.0, True)
 
-    # 6) 队尾秒产（永久秒产 & 当日已测 0s）不拉长领取时间；中间秒产不中断后续已知短耗时扫描
+    # 6) 队尾/中间秒产（永久秒产 & 当日已测 0s）按 0s 计且不中断后续全槽扫描
     assert (
         compute_queue_next_claim_at_ms(
             now_ms=now_ms,
@@ -850,7 +862,7 @@ def test_compute_queue_next_claim_at_ms_all_cases():
             permanent_instant_items={"淡水"},
             recipes=recipes,
         )
-        == now_ms + 340_000  # 100 + 0 + 120 + 0 + 120 = 340 > 300，第 6 槽不累加
+        == now_ms + 460_000  # 100 + 0 + 120 + 0 + 120 + 120 = 460s
     )
 
     # 7) 第 1 槽倒计时 OCR 缺失：依次回退 永久秒产(0) -> 当日实测耗时 -> 配方原始耗时 -> fallback 300s
@@ -1196,7 +1208,55 @@ def test_estimate_queue_known_remaining_s_and_top_up_short_non_empty_skip_gate()
     assert dec_obs_instant.should_skip is False
     assert dec_obs_instant.buildings_needing_visit == ("材料厂",)
 
-    # 6) decay_slot1_remaining_s 扣减流逝且下界为 0.0
+    # 6) 剩余 90s 但仅剩长品(600s)或未知项，没有任何已知短耗时可塞入 < 300s 预算 -> 0 点击跳过
+    state.dynamic.buildings["材料厂"] = BuildingQueueState(
+        official_name="材料厂",
+        queue_slots=("短品",),
+        slot1_remaining_s=90.0,
+        recorded_at_ms=now_ms,
+        queue_capacity=6,
+        level=3,
+        next_claim_at_ms=now_ms + 90_000,
+    )
+    dec_no_fit = should_skip_factory_visit(
+        state,
+        now_ms=now_ms,
+        target_items_by_building={"材料厂": ("淡水", "长品", "未知品")},
+        stock_targets={"淡水": 50, "长品": 50, "未知品": 50},
+        recipes=recipes,
+        fill_non_empty_instant_slots=False,
+        top_up_short_non_empty=True,
+    )
+    assert dec_no_fit.should_skip is True
+
+    # 7) 工厂最低 5 分钟循环下界 min_next_visit_at_ms 未到期 -> 即使某厂 next_claim_at_ms < 5 分钟也 0 点击跳过
+    state.dynamic.min_next_visit_at_ms = now_ms + 300_000
+    dec_min_cd = should_skip_factory_visit(
+        state,
+        now_ms=now_ms + 180_000,
+        target_items_by_building={"材料厂": ("淡水", "短品", "长品")},
+        stock_targets={"淡水": 50, "短品": 50, "长品": 50},
+        recipes=recipes,
+        fill_non_empty_instant_slots=False,
+        top_up_short_non_empty=True,
+    )
+    assert dec_min_cd.should_skip is True
+    assert dec_min_cd.reason == "min_visit_cooldown"
+    assert dec_min_cd.next_wakeup_ms == now_ms + 300_000
+    # 5 分钟一到 -> 放行进厂（此时 90s 队列已自然完工变空）
+    dec_after_5m = should_skip_factory_visit(
+        state,
+        now_ms=now_ms + 300_000,
+        target_items_by_building={"材料厂": ("淡水", "短品", "长品")},
+        stock_targets={"淡水": 50, "短品": 50, "长品": 50},
+        recipes=recipes,
+        fill_non_empty_instant_slots=False,
+        top_up_short_non_empty=True,
+    )
+    assert dec_after_5m.should_skip is False
+    state.dynamic.min_next_visit_at_ms = None
+
+    # 8) decay_slot1_remaining_s 扣减流逝且下界为 0.0
     b_sample = BuildingQueueState(
         official_name="材料厂",
         queue_slots=("短品",),

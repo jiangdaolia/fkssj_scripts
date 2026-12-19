@@ -664,16 +664,44 @@ def test_cycle_end_fills_same_building_instants_and_triggers_exact_other_empty_r
     assert [s.item for s in plan.steps] == ["防水地板"]
     assert plan.occupied_slots_before_instant_fill == 1
     assert plan.estimated_claim_duration_s == 400.0
-    # 建材厂消耗了 20 个本厂秒产木板（50 -> 30 < 50），利用剩余 5 个空位补至 6/6
-    assert [(a.item, a.quantity) for a in plan.same_building_instant_fills] == [("木板", 5)]
-    assert plan.total_occupied_slots == 6
-    # 消耗了材料厂秒产防水漆（50 -> 47 < 50）且材料厂是空厂 -> 精准触发材料厂；
+    # 新契约：非空厂队尾不再补本厂秒产（避免白占槽位/破坏 0 点击跳过），
+    # 但仍精准触发其他仍为空队列的秒产厂（材料厂防水漆）定向回补；
     # 海水提取厂未消耗淡水 -> 绝不出现在 other_empty_buildings_to_refill 中；
     # 建材厂自身也不出现在 other_empty_buildings_to_refill 中
+    assert plan.same_building_instant_fills == ()
+    assert plan.total_occupied_slots == 1
     assert plan.other_empty_buildings_to_refill == {"材料厂": ("防水漆",)}
     assert plan.consumed_ingredients["木板"] == 20
     assert plan.consumed_ingredients["防水漆"] == 3
     assert plan.consumed_ingredients["橡胶"] == 3
+
+
+def test_non_empty_under_5min_cycle_strictly_caps_below_5min_and_skips_long_or_unknown() -> None:
+    """非空厂续排（cap_total_under_min_batch=True）跳过超时长件与未知耗时项，严格补到总耗时 < 5 分钟。"""
+    inv = _abundant_external_inventory()
+    # 材料厂：长绳（600s 超预算）、粗纸（未知耗时）、隔热棉（90s 可塞入）
+    # 订单高优要长绳，但因非空厂剩余 120s 预算仅剩 180s，必须跳过长绳与未知粗纸，仅排 1 件隔热棉（120+90=210 < 300），
+    # 再加 1 件隔热棉为 300s（不严格小于 300s）立即停手！
+    inv.update({"布匹": 50, "长绳": 0, "粗纸": 0, "隔热棉": 0})
+    unlocked = {"材料厂": ["布匹", "长绳", "粗纸", "隔热棉"]}
+    plan = plan_empty_building_cycle(
+        "材料厂",
+        recipes=DEFAULT_RECIPE_CATALOG,
+        unlocked_items_by_building=unlocked,
+        keep_stock=50,
+        raw_inventory=inv,
+        order_demands={"长绳": 5},
+        order_item_priority={"长绳": 1},
+        permanent_instant_items={"布匹"},
+        daily_known_durations_s={"长绳": 600.0, "隔热棉": 90.0},
+        initial_occupied_slots=1,
+        initial_accumulated_s=120.0,
+        cap_total_under_min_batch=True,
+    )
+    assert [s.item for s in plan.steps] == ["隔热棉"]
+    assert plan.estimated_claim_duration_s == 210.0
+    assert plan.stopped_on_unknown_slot is False
+    assert plan.same_building_instant_fills == ()
 
 
 def test_cycle_isolates_raw_and_reserved_inventory_without_double_deduction() -> None:

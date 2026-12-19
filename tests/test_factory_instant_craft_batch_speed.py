@@ -2888,12 +2888,11 @@ def test_slot1_blocked_building_never_enters_batch_instant_craft_caps_at_5_of_6_
     # 1) 绝不进 _batch_instant_craft_in_place：0 次 batch_instant_claim，0 次 range(7) 14s 队尾等待
     assert len(batch_claims) == 0
     assert elapsed < 12.0
-    # 2) 非空队首阻塞厂（Issue #158 统一算法）：剩余空位仅顺手补排本厂低于水位的已知秒产（淡水×2），绝不续排长耗时黏土
-    assert ui["produced_order"] == ["淡水", "淡水"]
-    assert len(ui["queue"]) == 3
-    # 3) already_selected=True 生效：淡水连点 2 下仅选格 1 次
-    assert len(water_selects) == 1
-    # 4) 永久秒产淡水绝不被误降级
+    # 2) 新契约：非空队首阻塞厂不再往队尾补排本厂秒产（淡水），也不续排长耗时黏土（原队剩 900s >= 300s）
+    assert ui["produced_order"] == []
+    assert len(ui["queue"]) == 1
+    assert len(water_selects) == 0
+    # 3) 永久秒产淡水绝不被误降级
     assert "淡水" in fp.permanent.permanent_instant_items
     assert "淡水" not in fp.daily.daily_non_instant_items
 
@@ -3251,7 +3250,17 @@ def test_non_empty_slot1_known_permanent_instant_stayed_5s_demotes_and_enables_5
     assert "淡水" not in fp.permanent.permanent_instant_items
     assert "淡水" in fp.daily.daily_non_instant_items
 
-    # 次轮 5/6 队首已降级为非秒产 -> should_skip_factory_visit 立即 0 点击跳过！
+    # 次轮 5/6 队首已降级为非秒产 -> 5 分钟内命中 min_visit_cooldown，忽略冷却门禁时亦为 no_work_due 0 点击跳过！
+    dec_cd = should_skip_factory_visit(
+        fp,
+        now_ms=harness.ctx.now_ms() + 10_000,
+        target_items_by_building={"海水提取厂": ("淡水",)},
+        stock_targets={"淡水": 50},
+        recipes=DEFAULT_RECIPE_CATALOG,
+        reserve_free_slots=1,
+    )
+    assert dec_cd.should_skip is True
+    assert dec_cd.reason == "min_visit_cooldown"
     dec = should_skip_factory_visit(
         fp,
         now_ms=harness.ctx.now_ms() + 10_000,
@@ -3259,6 +3268,7 @@ def test_non_empty_slot1_known_permanent_instant_stayed_5s_demotes_and_enables_5
         stock_targets={"淡水": 50},
         recipes=DEFAULT_RECIPE_CATALOG,
         reserve_free_slots=1,
+        respect_min_next_visit=False,
     )
     assert dec.should_skip is True
     assert dec.reason == "no_work_due"
