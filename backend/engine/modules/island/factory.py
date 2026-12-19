@@ -87,6 +87,7 @@ from backend.engine.modules.island._supply_helpers import (
     live_now_ms,
     ocr_roi,
     parse_duration_seconds,
+    parse_duration_seconds_optional,
     parse_factory_title,
     reset_stage1_equip_camera,
     parse_named_counts,
@@ -1205,8 +1206,8 @@ def _probe_and_drain_non_empty_slot1_fac(
                     roi_name="factory_slot1_countdown",  # type: ignore[arg-type]
                 )
             )
-            cd_raw = parse_duration_seconds(cd_text) if cd_text.strip() else 0
-            cd1 = float(cd_raw) if cd_raw > 0 else None
+            cd_raw = parse_duration_seconds_optional(cd_text)
+            cd1 = float(cd_raw) if (cd_raw is not None and cd_raw >= 0) else None
         elif occ <= 0:
             cd1 = None
         else:
@@ -3172,14 +3173,16 @@ class FactoryProduceTask(BaseAutonomousTask):
             ctx, stage_prefix="task_produce"
         )
         if official_name is None:
-            bad_label = raw_title or "未知生产建筑#1"
+            raw_clean = str(raw_title or "").strip()
             reason = (
                 f"工厂排产进场点击后未能识别合法常驻工厂标题（OCR={raw_title!r}），"
                 "进场正交验真失败"
             )
-            if ctx.safety is not None:
+            # CODING_STANDARDS #1：仅当 OCR 读出非空未收录标题时上报降级留证；
+            # 面板未打开或过渡帧空标题仅按当步进场验真失败处理，严禁构造伪名上报降级。
+            if raw_clean and ctx.safety is not None:
                 await ctx.safety.report_building_degraded(
-                    bad_label,
+                    raw_clean,
                     module_card="工厂",
                     reason=reason,
                     stage="task_factory_produce",

@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import IntEnum
 from typing import TYPE_CHECKING, Collection, Mapping, Sequence
 
 from backend.engine.factory_progress_ledger import (
@@ -34,6 +35,14 @@ if TYPE_CHECKING:
 
 _DEFAULT_RING_FALLBACK_DISTANCE: int = 999_999
 _DURATION_EPSILON_S: float = 1e-9
+
+
+class Wave2SortBucket(IntEnum):
+    """第 2 波离线排序分档（按补完货后预计总时长从短到长）。"""
+
+    KNOWN_WITHIN_CAP = 0
+    UNKNOWN_NO_REFERENCE = 1
+    KNOWN_OVER_CAP = 2
 
 
 @dataclass(frozen=True)
@@ -55,7 +64,7 @@ class Wave2BuildingPlan:
     is_empty: bool
     cycle_plan: EmptyBuildingCyclePlan
     planned_total_s: float | None
-    sort_bucket: int
+    sort_bucket: Wave2SortBucket
     sort_duration_s: float
     ring_distance: int
 
@@ -128,18 +137,22 @@ def _resolve_wave2_sort_metrics(
     recipes: Mapping[str, RecipeNode],
     daily_calibration: FactoryDailyCalibration | None,
     max_batch_seconds: float,
-) -> tuple[float | None, int, float]:
+) -> tuple[float | None, Wave2SortBucket, float]:
     """计算 `(planned_total_s, sort_bucket, sort_duration_s)`。
 
     分档规则：
-    - `sort_bucket = 0`：已知总时长或未知第 1 槽参考估算 `<= max_batch_seconds`；
-    - `sort_bucket = 1`：无配方参考耗时的未知第 1 槽（排在 `<= 5 分钟` 与 `> 5 分钟` 之间）；
-    - `sort_bucket = 2`：已知总时长或未知第 1 槽参考估算 `> max_batch_seconds`。
+    - `Wave2SortBucket.KNOWN_WITHIN_CAP` (`0`)：已知总时长或未知第 1 槽参考估算 `<= max_batch_seconds`；
+    - `Wave2SortBucket.UNKNOWN_NO_REFERENCE` (`1`)：无配方参考耗时的未知第 1 槽（排在 `<= 5 分钟` 与 `> 5 分钟` 之间）；
+    - `Wave2SortBucket.KNOWN_OVER_CAP` (`2`)：已知总时长或未知第 1 槽参考估算 `> max_batch_seconds`。
     """
     cap_s = max(0.0, float(max_batch_seconds))
     if cycle_plan.steps:
         total_s = max(0.0, float(cycle_plan.estimated_claim_duration_s))
-        bucket = 0 if total_s <= cap_s + _DURATION_EPSILON_S else 2
+        bucket = (
+            Wave2SortBucket.KNOWN_WITHIN_CAP
+            if total_s <= cap_s + _DURATION_EPSILON_S
+            else Wave2SortBucket.KNOWN_OVER_CAP
+        )
         return total_s, bucket, total_s
 
     probe_item = cycle_plan.probe_slot1_item
@@ -150,11 +163,15 @@ def _resolve_wave2_sort_metrics(
             daily_calibration=daily_calibration,
         )
         if est_s is None:
-            return None, 1, cap_s
-        bucket = 0 if est_s <= cap_s + _DURATION_EPSILON_S else 2
+            return None, Wave2SortBucket.UNKNOWN_NO_REFERENCE, cap_s
+        bucket = (
+            Wave2SortBucket.KNOWN_WITHIN_CAP
+            if est_s <= cap_s + _DURATION_EPSILON_S
+            else Wave2SortBucket.KNOWN_OVER_CAP
+        )
         return est_s, bucket, est_s
 
-    return 0.0, 0, 0.0
+    return 0.0, Wave2SortBucket.KNOWN_WITHIN_CAP, 0.0
 
 
 def _wave2_plan_sort_key(plan: Wave2BuildingPlan) -> tuple[int, float, int, str]:
@@ -351,5 +368,6 @@ def plan_wave2_buildings(
                     0, sim_order_demands[step.item] - 1
                 )
 
-    planned_results.sort(key=_wave2_plan_sort_key)
+    # 直接返回贪心迭代选定顺序，确保返回序与共享固定原料扣料因果顺序严格一致，
+    # 避免事后按 planned_total_s 重排将因余料不足被截短的后选厂翻到前面导致因果倒挂。
     return tuple(planned_results)

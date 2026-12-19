@@ -25,6 +25,7 @@ from backend.engine.factory_progress_ledger import (
 from backend.engine.factory_wave2_planner import (
     Wave2BuildingPlan as Wave2BuildingPlan,
     Wave2BuildingSnapshot as Wave2BuildingSnapshot,
+    Wave2SortBucket as Wave2SortBucket,
     compute_ring_shortest_distance as compute_ring_shortest_distance,
     plan_wave2_buildings as plan_wave2_buildings,
 )
@@ -1269,7 +1270,6 @@ def plan_empty_building_cycle(
     initial_occupied_slots: int = 0,
     initial_accumulated_s: float = 0.0,
     initial_has_unknown_slot: bool = False,
-    cap_total_under_min_batch: bool = False,
 ) -> EmptyBuildingCyclePlan:
     """完整规划/模拟单座常规厂统一 `<= 5 分钟` 封顶排产循环及跨厂空队列秒产回补。
 
@@ -1283,9 +1283,7 @@ def plan_empty_building_cycle(
     - 空厂第 2~6 槽及短剩余非空厂空槽（`occupied_slots > 0`）：
       - 仅挑选已知正耗时且满足 `accumulated_s + dur <= min_batch_seconds`（含等号）的最高优候选，
         自动跳过超预算长耗时项与未知耗时项，凑近但不超过 5 分钟，直至满 `6/6`、达封顶或无放得下的候选。
-    - `cap_total_under_min_batch` 参数保留向后兼容（统一规则已对第 2~6 槽及非空厂空槽一致生效）。
     """
-    _ = cap_total_under_min_batch
     norm_bldg = normalize_factory_to_official(building)
     work_raw = _normalize_item_int_map(raw_inventory)
     reserved = _normalize_item_int_map(reserved_inventory)

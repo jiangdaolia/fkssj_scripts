@@ -48,7 +48,10 @@ def _run_produce_unit(
     if inject_stock:
         harness.ledger.set_inventory_snapshot(stock=dict(inject_stock))
     if inject_demands:
-        harness.ledger.update_demands("guild_order", dict(inject_demands))
+        harness.ledger.set_task_demands(
+            "guild_order",
+            dict(inject_demands),
+        )
     return asyncio.run(harness.executor.run_task_unit(unit, harness.ctx))
 
 
@@ -1007,3 +1010,371 @@ async def test_full_scheduler_downstream_hard_consumers_pull_single_atomic_produ
     )
     assert DEFAULT_FARM_WAKEUP_DELAY_S == 120.0
     assert (wake_farm, src_farm) == (base_ms + 180_000, "farm_shortest")
+
+
+def test_empty_title_never_reports_degraded_while_non_empty_unrecognized_title_still_reports() -> None:
+    """PR #184 Standards #1: 空标题（面板未打开/过渡帧）严禁上报降级留证；真实非空未收录标题照常上报。"""
+
+    class _SafetySpy:
+        def __init__(self, degradation: Any) -> None:
+            self.degradation = degradation
+            self.reported: list[str] = []
+
+        def check_interrupt(self) -> None:
+            return None
+
+        async def report_building_degraded(
+            self, building_label: str, **_kwargs: Any
+        ) -> None:
+            self.reported.append(building_label)
+
+    # (A) enter：空标题 / 纯空白标题 -> 验真失败但 0 次 report_building_degraded
+    for blank_title in ("", "   "):
+        unit, _reg, harness, sim = _build_atomic_factory_sim(
+            ring=[("材料厂", 2)],
+            initial_stock={"碎布": 5000, "布匹": 10},
+            item_real_durations_s={"布匹": 0.0},
+        )
+        safety_spy = _SafetySpy(harness.ctx.degradation)
+        harness.ctx.safety = safety_spy
+
+        orig_ocr = harness.bundle.ocr._resolver
+
+        def _blank_title_ocr(
+            roi: Any,
+            fid: str | None,
+            roi_name: str | None,
+            bbox: Any,
+            _orig: Any = orig_ocr,
+            _txt: str = blank_title,
+        ) -> list[OcrLine]:
+            if roi_name == "factory_title":
+                return [OcrLine(_txt, 0.99)] if _txt else []
+            return _orig(roi, fid, roi_name, bbox)
+
+        harness.bundle.ocr._resolver = _blank_title_ocr
+        entry_res = asyncio.run(unit.enter(harness.ctx))
+        assert entry_res.verified is False
+        assert safety_spy.reported == []
+
+    # (B) enter：非空未收录标题 -> 验真失败且照常上报降级留证（不构造 未知生产建筑#1）
+    unit_u, _reg_u, harness_u, _sim_u = _build_atomic_factory_sim(
+        ring=[("材料厂", 2)],
+        initial_stock={"碎布": 5000, "布匹": 10},
+        item_real_durations_s={"布匹": 0.0},
+    )
+    safety_u = _SafetySpy(harness_u.ctx.degradation)
+    harness_u.ctx.safety = safety_u
+    orig_ocr_u = harness_u.bundle.ocr._resolver
+
+    def _unknown_title_ocr(
+        roi: Any, fid: str | None, roi_name: str | None, bbox: Any
+    ) -> list[OcrLine]:
+        if roi_name == "factory_title":
+            return [OcrLine("神秘异界工坊 2级", 0.99)]
+        return orig_ocr_u(roi, fid, roi_name, bbox)
+
+    harness_u.bundle.ocr._resolver = _unknown_title_ocr
+    entry_u = asyncio.run(unit_u.enter(harness_u.ctx))
+    assert entry_u.verified is False
+    assert safety_u.reported == ["神秘异界工坊 2级"]
+
+    # (C) Wave 1 环状遍历中途：第 2 步空标题不报降级，第 3 步非空未收录标题照常报降级
+    unit_w, _reg_w, harness_w, sim_w = _build_atomic_factory_sim(
+        ring=[("材料厂", 2), ("建材厂", 1), ("金属厂", 1)],
+        initial_stock={"碎布": 5000, "海藻": 5000, "布匹": 50, "长绳": 10},
+        item_real_durations_s={"布匹": 0.0, "长绳": 600.0},
+    )
+    fp_w = resolve_factory_progress_state(harness_w.ctx)
+    fp_w.permanent.permanent_instant_items.add("布匹")
+    fp_w.daily.unlocked_items_by_building = {"材料厂": ("布匹", "长绳")}
+    fp_w.daily.daily_non_instant_items.add("长绳")
+    fp_w.daily.observed_effective_durations_s["长绳"] = 600.0
+
+    safety_w = _SafetySpy(harness_w.ctx.degradation)
+    harness_w.ctx.safety = safety_w
+    orig_ocr_w = harness_w.bundle.ocr._resolver
+
+    def _wave1_mixed_title_ocr(
+        roi: Any, fid: str | None, roi_name: str | None, bbox: Any
+    ) -> list[OcrLine]:
+        if roi_name == "factory_title":
+            if sim_w["ring_idx"] == 1:
+                return []  # 过渡帧空标题 -> 严禁上报降级留证
+            if sim_w["ring_idx"] == 2:
+                return [OcrLine("未收录秘境窑 1级", 0.99)]  # 非空未收录标题 -> 照常上报
+        return orig_ocr_w(roi, fid, roi_name, bbox)
+
+    harness_w.bundle.ocr._resolver = _wave1_mixed_title_ocr
+    rep_w = _run_produce_unit(
+        harness_w,
+        unit_w,
+        inject_stock={"碎布": 5000, "海藻": 5000, "布匹": 50, "长绳": 10},
+    )
+    assert rep_w.outcome.status is TaskOutcomeStatus.COMPLETED
+    assert safety_w.reported == ["未收录秘境窑 1级"]
+
+
+def test_wave2_handles_fallback_probe_5s_and_converts_naturally_drained_factory_to_empty() -> None:
+    """PR #184 Spec #7 & Standards #2: Wave 2 到达短剩余非空厂遇 fallback_probe_5s 必须执行 5s 兜底复截，清空后切入空厂逻辑。"""
+    ring = [("材料厂", 2), ("建材厂", 2)]
+    init_stock = {
+        "碎布": 5000,
+        "海藻": 5000,
+        "木材": 5000,
+        "废金属": 5000,
+        "塑料": 5000,
+        "粗纸": 50,
+        "布匹": 50,
+        "长绳": 10,
+        "木板": 47,  # 建材厂已知秒产，缺 3 件
+        "墙纸": 10,  # 建材厂非秒产 600s
+    }
+    # 建材厂在 Wave 1 剩 12s（>= 5s -> Wave 1 记为短剩余非空厂，不等待）；
+    # 在 Wave 2 到达建材厂时，将其倒计时设为不可读（fallback_probe_5s）且剩余仅 2s，
+    # 必须走 5s 兜底复截等待自然清空 -> 自动转空厂先补木板至 50 再排入墙纸！
+    unit, _reg, harness, sim = _build_atomic_factory_sim(
+        ring=ring,
+        initial_stock=init_stock,
+        item_real_durations_s={
+            "布匹": 0.0,
+            "木板": 0.0,
+            "长绳": 120.0,
+            "墙纸": 120.0,
+        },
+        initial_queues={"建材厂": [("墙纸", 12.0)]},
+    )
+    fp = resolve_factory_progress_state(harness.ctx)
+    fp.permanent.permanent_instant_items.update({"布匹", "木板"})
+    fp.daily.unlocked_items_by_building = {
+        "材料厂": ("布匹", "长绳"),
+        "建材厂": ("木板", "墙纸"),
+    }
+    fp.daily.daily_non_instant_items.update({"长绳", "墙纸"})
+    fp.daily.observed_effective_durations_s.update({"长绳": 120.0, "墙纸": 120.0})
+
+    orig_click = harness.bundle.raw_input.click
+    wave2_arrived_bm = False
+
+    def _hook_click(x: float, y: float, *, safe_radius_px=None, label: str = "") -> None:
+        nonlocal wave2_arrived_bm
+        orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
+        if (
+            "task_produce_wave2" in label
+            and ring[sim["ring_idx"]][0] == "建材厂"
+            and not wave2_arrived_bm
+        ):
+            wave2_arrived_bm = True
+            # 模拟到达建材厂时队首仅剩 2s 且倒计时 OCR 不可读 -> 触发 fallback_probe_5s
+            sim["queues"]["建材厂"] = [("墙纸", harness.bundle.clock.monotonic() + 2.0)]
+            sim["unreadable_countdown"].add("建材厂")
+
+    harness.bundle.raw_input.click = _hook_click  # type: ignore[method-assign]
+
+    rep = _run_produce_unit(harness, unit, inject_stock=init_stock)
+    assert rep.outcome.status is TaskOutcomeStatus.COMPLETED
+    assert wave2_arrived_bm is True
+    # 5s 兜底复截等待自然清空后，必须切入空厂逻辑：先补满秒产木板至 50，再排入新墙纸保证结束非空！
+    assert sim["stock"]["木板"] == 50
+    assert len(sim["queues"]["建材厂"]) >= 1
+    assert all(it == "墙纸" for it, _ in sim["queues"]["建材厂"])
+    assert any(b == "建材厂" and it == "墙纸" for b, it, _ in sim["produce_events"])
+
+
+def test_wave2_exits_scheduling_when_post_promotion_instant_topup_blocks_slot1() -> None:
+    """PR #184 Spec #8 & Standards #3: 第 1 槽晋升秒产后原地补秒产触发自愈降级塞住队首时，必须立即退出空厂续排并保留槽 1。"""
+    ring = [("建材厂", 9)]
+    init_stock = {
+        "木材": 25,  # 仅够补 1 件木板，确保队列仅占 1/6（仍留 5 个空位），严格验证并非因队满退出
+        "废金属": 5000,
+        "塑料": 5000,
+        "玻璃": 5000,
+        "橡胶": 50,
+        "防水漆": 50,
+        "颜料": 50,
+        "彩陶黏土": 50,
+        "木板": 50,  # Wave 1 已满 50（暂不触发点击），但实机真实耗时 600s（误标永久秒产，待消耗后触发自愈降级）
+        "防水地板": 0,  # 未知耗时且库存最低，耗 20 木板，实机 0s -> Wave 2 第 1 槽探测晋升秒产并拉起补木板
+        "琉璃瓦": 10,  # 已知 600s 非秒产（同阶，库存高于防水地板，确保先选防水地板）
+    }
+    unit, _reg, harness, sim = _build_atomic_factory_sim(
+        ring=ring,
+        initial_stock=init_stock,
+        item_real_durations_s={
+            "防水地板": 0.0,
+            "木板": 600.0,  # 误标永久秒产，补点时触发自愈降级并塞住第 1 槽！
+            "琉璃瓦": 600.0,
+        },
+    )
+    fp = resolve_factory_progress_state(harness.ctx)
+    fp.permanent.permanent_instant_items.add("木板")
+    fp.daily.unlocked_items_by_building = {"建材厂": ("木板", "防水地板", "琉璃瓦")}
+    fp.daily.daily_non_instant_items.add("琉璃瓦")
+    fp.daily.observed_effective_durations_s["琉璃瓦"] = 600.0
+
+    rep = _run_produce_unit(
+        harness,
+        unit,
+        inject_stock=init_stock,
+    )
+    assert rep.outcome.status is TaskOutcomeStatus.COMPLETED
+    # 防水地板已成功晋升秒产，补木板触发自愈降级塞住第 1 槽 -> 必须立即退出，绝不再排入琉璃瓦，也不得覆写账本丢掉木板槽 1！
+    assert "防水地板" in fp.permanent.permanent_instant_items
+    assert not any(it == "琉璃瓦" for _, it, _ in sim["produce_events"])
+    assert [it for it, _ in sim["queues"]["建材厂"]] == ["木板"]
+    dyn_bm = fp.dynamic.buildings.get("建材厂")
+    assert dyn_bm is not None
+    assert dyn_bm.queue_slots == ("木板",)
+
+
+def test_instant_ocr_verify_stops_after_one_round_when_obs_stock_none_reports_optimistic_delta_but_ocr_shows_zero_growth() -> None:
+    """PR #184 Spec #9: 批量前详情卡库存未读(obs_stock=None)导致乐观记账 reported>0，但 OCR 复核显示 0 增长时必须第 1 轮即止。"""
+    # 场景：布匹初始 47（缺 3 件），所有点击全部吞点（真实库存恒为 47）。
+    # 第 1 轮选格前置详情卡隐藏库存行（obs_stock=None）-> 走单点乐观分支记录 reported=3，
+    # 随后整厂 OCR 复核能正常读到真实库存 47（ocr_verified=True, gross_observed=0）。
+    # 必须严格在第 1 轮即止（总点击 3 次），绝不可被 max(reported, gross_observed) 掩盖空跑满 3 轮（9 次）！
+    unit, _reg, harness, sim = _build_atomic_factory_sim(
+        ring=[("材料厂", 1)],
+        initial_stock={"碎布": 5000, "布匹": 47},
+        item_real_durations_s={"布匹": 0.0},
+        initial_claimable={"材料厂"},  # 场内已有残留可领取气泡，使 obs_stock=None 单点分支乐观报告 reported=3
+        swallow_plan={"布匹": [True] * 20},
+    )
+    fp = resolve_factory_progress_state(harness.ctx)
+    fp.permanent.permanent_instant_items.add("布匹")
+    fp.daily.unlocked_items_by_building = {"材料厂": ("布匹",)}
+
+    orig_ocr = harness.bundle.ocr._resolver
+    swallowed_clicks = 0
+    orig_click = harness.bundle.raw_input.click
+
+    # 控制 OCR：
+    # - 点击前与点击瞬间隐藏详情卡库存行（obs_stock is None -> 走乐观单点分支），并在点击后首帧给出短暂 00:00:01
+    #   动画读数使单点分支乐观返回 crafted_instant（reported=3），但服务端吞点真实库存恒为 47；
+    # - 3 次点击结束进入整厂 OCR 复核时，详情卡清晰读出真实库存 47/50（ocr_verified=True, gross_observed=0）。
+    just_clicked = False
+    post_click_detail_skipped = False
+    verify_done_for_click_count = 0
+
+    def _count_click(x: float, y: float, *, safe_radius_px=None, label: str = "") -> None:
+        nonlocal swallowed_clicks, just_clicked, post_click_detail_skipped
+        if ":produce:" in label and label.endswith(":布匹"):
+            swallowed_clicks += 1
+            just_clicked = True
+            post_click_detail_skipped = False
+        orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
+
+    harness.bundle.raw_input.click = _count_click  # type: ignore[method-assign]
+
+    def _ocr_hide_pre_detail_show_verify(
+        roi: Any, fid: str | None, roi_name: str | None, bbox: Any
+    ) -> list[OcrLine]:
+        nonlocal just_clicked, post_click_detail_skipped, verify_done_for_click_count
+        if roi_name == "factory_slot1_countdown" and just_clicked:
+            just_clicked = False
+            return [OcrLine("00:00:01", 0.99)]
+        if roi_name == "factory_recipe_detail" and sim["selected"] == "布匹":
+            # 每轮第 3 次点击后：跳过点击自身 post_frame 的 1 次详情指纹读取，
+            # 紧接着的整厂 OCR 复核（_verify_building_stocks_via_ocr）清晰返回真实库存 47/50！
+            if (
+                swallowed_clicks > 0
+                and swallowed_clicks % 3 == 0
+                and not just_clicked
+                and verify_done_for_click_count != swallowed_clicks
+            ):
+                if not post_click_detail_skipped:
+                    post_click_detail_skipped = True
+                    return [OcrLine("布匹", 0.99)]
+                verify_done_for_click_count = swallowed_clicks
+                return [OcrLine("布匹", 0.99), OcrLine("库存: 47/50", 0.99)]
+            return [OcrLine("布匹", 0.99)]
+        return orig_ocr(roi, fid, roi_name, bbox)
+
+    harness.bundle.ocr._resolver = _ocr_hide_pre_detail_show_verify
+
+    rep = _run_produce_unit(
+        harness,
+        unit,
+        inject_stock={"碎布": 5000, "布匹": 47},
+    )
+    assert rep.outcome.status is TaskOutcomeStatus.COMPLETED
+    assert sim["stock"]["布匹"] == 47
+    # 严格第 1 轮（3 次）即止，绝不空跑第 2/3 轮（6~9 次）！
+    assert swallowed_clicks == 3
+
+
+def test_observe_building_panel_queue_parses_zero_countdown_as_zero_not_none_and_dead_helper_removed() -> None:
+    """PR #184 Spec #10 & Standards #4: 00:00 倒计时必须解析为 0.0 而非 None；死函数 fill_non_empty_building_instant_slots 已移除。"""
+    from backend.engine.modules.island.factory_unified import instant_ops
+    from backend.engine.modules.island.factory_unified.click_ops import (
+        _observe_building_panel_queue,
+    )
+
+    assert not hasattr(instant_ops, "fill_non_empty_building_instant_slots")
+
+    unit, _reg, harness, sim = _build_atomic_factory_sim(
+        ring=[("材料厂", 2)],
+        initial_stock={"碎布": 5000, "海藻": 5000, "布匹": 50, "长绳": 10},
+        item_real_durations_s={"布匹": 0.0, "长绳": 600.0},
+        initial_queues={"材料厂": [("长绳", 10.0)]},
+    )
+    sim["screen"] = "factory"
+    fp = resolve_factory_progress_state(harness.ctx)
+    bldg_ordered = [
+        n
+        for n in harness.ctx.recipes.values()
+        if n.category == "crafted" and n.building_official == "材料厂"
+    ]
+    orig_ocr = harness.bundle.ocr._resolver
+    cd_override = "00:00"
+
+    def _cd_ocr(roi: Any, fid: str | None, roi_name: str | None, bbox: Any) -> list[OcrLine]:
+        if roi_name == "factory_slot1_countdown":
+            return [OcrLine(cd_override, 0.99)] if cd_override else []
+        return orig_ocr(roi, fid, roi_name, bbox)
+
+    harness.bundle.ocr._resolver = _cd_ocr
+    frame = harness.bundle.window.capture_frame()
+
+    # 1. "00:00" -> 0.0（绝不可丢弃为 None 误触发 5s 兜底）
+    res_zero = _observe_building_panel_queue(
+        harness.ctx,
+        frame,
+        official_name="材料厂",
+        ordered_recipes=bldg_ordered,
+        level=2,
+        first_pass_inspect_cells=False,
+        state=fp,
+        raw_inventory=dict(sim["stock"]),
+    )
+    assert res_zero[6] == 0.0
+
+    # 2. "00:00:00" -> 0.0
+    cd_override = "00:00:00"
+    res_zero_hms = _observe_building_panel_queue(
+        harness.ctx,
+        frame,
+        official_name="材料厂",
+        ordered_recipes=bldg_ordered,
+        level=2,
+        first_pass_inspect_cells=False,
+        state=fp,
+        raw_inventory=dict(sim["stock"]),
+    )
+    assert res_zero_hms[6] == 0.0
+
+    # 3. 空串或非时长乱码 -> 仍返回 None（倒计时不可读）
+    for unreadable in ("", "生产中"):
+        cd_override = unreadable
+        res_unr = _observe_building_panel_queue(
+            harness.ctx,
+            frame,
+            official_name="材料厂",
+            ordered_recipes=bldg_ordered,
+            level=2,
+            first_pass_inspect_cells=False,
+            state=fp,
+            raw_inventory=dict(sim["stock"]),
+        )
+        assert res_unr[6] is None
+

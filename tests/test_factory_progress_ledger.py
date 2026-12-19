@@ -1693,6 +1693,51 @@ def test_classify_entry_queue_snapshot_empty_non_empty_and_fallback_probe():
     assert res_mismatch_occ.classification == "non_empty"
     assert res_mismatch_occ.known_total_remaining_s == 10.0
 
+    # 12. 倒计时不可读（None 或 < 0），但后续已知槽耗时之和 >= 5.0s -> 下界已达阈值，直接判 non_empty（0 等待）
+    res_unreadable_tail_ge_5 = classify_entry_queue_snapshot(
+        queue_occupied=2,
+        queue_slots=("短品", "短品"),
+        slot1_remaining_s=None,
+        daily=daily,
+        permanent_instant_items=permanent,
+    )
+    assert res_unreadable_tail_ge_5.classification == "non_empty"
+    assert res_unreadable_tail_ge_5.known_total_remaining_s == 120.0
+    assert res_unreadable_tail_ge_5.has_unknown_slot is True
+
+    res_unreadable_tail_exact_5 = classify_entry_queue_snapshot(
+        queue_occupied=3,
+        queue_slots=("未知第1槽", "微短品", "微短品"),
+        slot1_remaining_s=None,
+        daily=daily,
+        permanent_instant_items=permanent,
+    )
+    assert res_unreadable_tail_exact_5.classification == "non_empty"
+    assert res_unreadable_tail_exact_5.known_total_remaining_s == 8.0
+
+    # 13. 倒计时可读且恰好为 0.0s（如 00:00）-> 单槽直接判 empty，若后槽 >= 5s 则判 non_empty
+    res_zero_cd_single = classify_entry_queue_snapshot(
+        queue_occupied=1,
+        queue_slots=("短品",),
+        slot1_remaining_s=0.0,
+        daily=daily,
+        permanent_instant_items=permanent,
+    )
+    assert res_zero_cd_single.classification == "empty"
+    assert res_zero_cd_single.known_total_remaining_s == 0.0
+    assert res_zero_cd_single.has_unknown_slot is False
+
+    res_zero_cd_with_long_tail = classify_entry_queue_snapshot(
+        queue_occupied=2,
+        queue_slots=("短品", "短品"),
+        slot1_remaining_s=0.0,
+        daily=daily,
+        permanent_instant_items=permanent,
+    )
+    assert res_zero_cd_with_long_tail.classification == "non_empty"
+    assert res_zero_cd_with_long_tail.known_total_remaining_s == 120.0
+
+
 
 
 

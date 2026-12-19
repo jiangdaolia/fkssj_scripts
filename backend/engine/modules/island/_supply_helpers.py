@@ -196,11 +196,11 @@ def sync_working_stock_to_context(
     ledger.set_inventory_snapshot(stock=merged_stock)
 
 
-def parse_duration_seconds(text: str) -> int:
-    """解析中文或冒号格式时长文本为秒数（如 `12分钟` -> 720, `1小时30分` -> 5400, `00:00:04` -> 4）。"""
+def parse_duration_seconds_optional(text: str) -> int | None:
+    """解析中文或冒号格式时长文本为秒数；未命中任何合法时长片段时返回 None（区分 `00:00` -> `0` 与不可读 -> `None`）。"""
     cleaned = str(text or "").strip()
     if not cleaned:
-        return 0
+        return None
 
     colon_match = re.search(r"(\d{1,2}):(\d{2})(?::(\d{2}))?", cleaned)
     if colon_match:
@@ -222,7 +222,13 @@ def parse_duration_seconds(text: str) -> int:
     for sec_m in re.finditer(r"(\d+)\s*(?:秒钟|秒|s)", cleaned, flags=re.IGNORECASE):
         total += int(sec_m.group(1))
         matched_any = True
-    return total if matched_any else 0
+    return total if matched_any else None
+
+
+def parse_duration_seconds(text: str) -> int:
+    """解析中文或冒号格式时长文本为秒数（如 `12分钟` -> 720, `1小时30分` -> 5400, `00:00:04` -> 4）。"""
+    parsed = parse_duration_seconds_optional(text)
+    return parsed if parsed is not None else 0
 
 
 def parse_named_counts(lines: list[OcrLine]) -> dict[str, int]:
@@ -339,6 +345,7 @@ __all__ = [
     "live_now_ms",
     "ocr_roi",
     "parse_duration_seconds",
+    "parse_duration_seconds_optional",
     "parse_factory_title",
     "parse_named_counts",
     "pause_instant_craft",
