@@ -36,6 +36,7 @@ from backend.engine.modules.hero.ad_recruit import (
     RECRUIT_TV_SAFE_CLICK_PT,
     HeroAdRecruitClaimTask,
     HeroAdRecruitModule,
+    _parse_tv_count,
     probe_recruit_tv,
     verify_recruit_panel_context,
 )
@@ -587,4 +588,86 @@ def test_antique_ad_recruit_budget_exhausted_with_unverified_no_change_returns_d
     assert rep.outcome.made_progress is False
     assert "no_change_attempts=1" in rep.outcome.error_reason
     assert ledger.wave_watched_count == 1
+    bundle.raw_input.assert_no_forbidden_clicks(DEFAULT_CALIBRATION)
+
+
+@pytest.mark.parametrize(
+    ("ocr_text", "expected"),
+    [
+        # 标准斜杠 / 全角斜杠 / 细体 1 OCR 抖动
+        ("招募1次 (0/3)", (0, 3)),
+        ("搜集1次 （ 2 ／ 3 ）", (2, 3)),
+        ("招募1次 (I/3)", (1, 3)),
+        ("招募1次 (l/3)", (1, 3)),
+        ("招募1次 (|/3)", (1, 3)),
+        # 实机 Apple Vision 漏斜杠兼容（括号内合法 0..3 + 日上限 3）
+        ("(03)", (0, 3)),
+        ("(13)", (1, 3)),
+        ("招募1次 (23)", (2, 3)),
+        ("搜集1次 （23）", (2, 3)),
+        ("( 2 3 )", (2, 3)),
+        ("招募1次 (I3)", (1, 3)),
+        ("招募1次 (l3)", (1, 3)),
+        ("招募1次 (|3)", (1, 3)),
+        ("(33)", (3, 3)),
+        # 严格负向防误匹配：无括号、分子越界、分母不等于 3、三位数字或无计数
+        ("招募1次 23", (None, 3)),
+        ("招募1次 (43)", (None, 3)),
+        ("招募1次 (25)", (None, 3)),
+        ("招募1次 (234)", (None, 3)),
+        ("招募1次", (None, 3)),
+        ("", (None, 3)),
+    ],
+)
+def test_parse_tv_count_tolerates_slash_dropped_ocr_without_false_positives(
+    ocr_text: str,
+    expected: tuple[int | None, int],
+) -> None:
+    """实机 Apple Vision 偶发将 `(2/3)` 漏斜杠读作 `(23)`：
+    仅在括弧内且分子为 `0..3`/`I`/`l`/`|`、分母为日上限 `3` 时兜底识别，严防裸数字误匹配。
+    """
+    assert _parse_tv_count(ocr_text) == expected
+
+
+def test_hero_ad_recruit_verifies_progress_when_post_ad_ocr_drops_slash() -> None:
+    """端到端回归：英雄视频招募进场 `(1/3)`，完播返回时 OCR 漏斜杠识为 `招募1次 (23)` 仍应正向验真。"""
+    store = VisionTemplateStore()
+    clean = make_clean_hud_frame(store)
+    hero_main = _make_hero_main_frame()
+    h_avail = _make_recruit_frame(active="hero", has_tv=True)
+
+    frames = [
+        ("clean_0", clean),
+        ("hero_main", hero_main),
+        ("opened_1of3", h_avail),
+        ("after_23_dropped_slash", h_avail),
+        ("withdraw_clean", clean),
+        ("exit_clean", clean),
+    ]
+    bundle = build_offline_platform_ports(
+        frames=frames,
+        template_store=store,
+        jitter_scale=0.0,
+        repeat_last=True,
+    )
+    bundle.ocr.register("hero_main", "hero_main_recruit_btn", [OcrLine("英雄招募", 0.99, (100, 40, 350, 115))])
+    _register_recruit_ocr(bundle.ocr, "opened_1of3", target="hero", tv_texts=["招募1次", "(1/3)"])
+    _register_recruit_ocr(bundle.ocr, "after_23_dropped_slash", target="hero", tv_texts=["招募1次 (23)"])
+
+    player = _ScriptedPlayer([RewardedAdResult(RewardedAdStatus.REWARDED_COMPLETED, 32.0, True, 1, "ok")])
+    ledger = RewardedAdSessionLedger(epoch="ep-hero-slash-drop")
+    ctx = TaskExecutionContext.standalone(
+        ports=bundle.ports,
+        desired_config=_make_ad_config(max_per_wake=1),
+        rewarded_ad_ledger=ledger,
+        now_ms=1_770_000_000_000,
+    )
+    rep = asyncio.run(
+        TaskPipelineExecutor().run_task_unit(HeroAdRecruitClaimTask(player_factory=lambda _c: player), ctx)
+    )
+    assert rep.outcome.status is TaskOutcomeStatus.COMPLETED
+    assert rep.outcome.finish_scope is FinishScope.CYCLE
+    assert rep.outcome.made_progress is True
+    assert len(rep.evidence.action_evidences) == 1
+    assert rep.evidence.action_evidences[0].verified is True
     bundle.raw_input.assert_no_forbidden_clicks(DEFAULT_CALIBRATION)

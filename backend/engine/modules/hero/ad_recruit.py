@@ -112,12 +112,18 @@ ANTIQUE_PANEL_KEYWORDS: tuple[str, ...] = (
 RECRUIT_DAILY_CAP: int = 3
 # 兼容半角/全角括号、斜杠与空格，及 Apple Vision 对细体数字 1 偶发识作 I/l/| 的清洗
 _TV_COUNT_RE = re.compile(r"[\(（]?\s*([0-9Il|])\s*[/／]\s*([1-9])\s*[\)）]?")
+# 实机 Apple Vision 偶发将细体斜杠漏识（如 `(2/3)` -> `(23)`）：
+# 仅在成对括号内且分子为合法 0..3（含细体 1 抖动 I/l/|）、分母精确为日上限 3 时兜底，避免裸数字误匹配。
+_TV_COUNT_NO_SLASH_RE = re.compile(r"[\(（]\s*([0-3Il|])\s*(3)\s*[\)）]")
 _TV_TRIGGER_KEYWORDS: tuple[str, ...] = ("招募1次", "搜集1次", "招募", "搜集")
 
 
 def _parse_tv_count(ocr_text: str) -> tuple[int | None, int]:
-    """解析小电视下方 `(n/3)` 计数（兼容全角括号、空格与细体 1 识成 I/l/| 的 OCR 抖动）。"""
-    m = _TV_COUNT_RE.search(str(ocr_text or ""))
+    """解析小电视下方 `(n/3)` 计数（兼容全角括号、空格、细体 1 抖动 I/l/| 及偶发漏斜杠如 `(23)`）。"""
+    text = str(ocr_text or "")
+    m = _TV_COUNT_RE.search(text)
+    if m is None:
+        m = _TV_COUNT_NO_SLASH_RE.search(text)
     if m is None:
         return None, RECRUIT_DAILY_CAP
     raw_claimed = m.group(1)
