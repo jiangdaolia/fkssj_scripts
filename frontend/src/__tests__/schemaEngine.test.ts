@@ -30,7 +30,7 @@ import {
 } from '../engine/capabilities'
 
 describe('Schema 声明式引擎、双向同步、@派生、NFKC 搜索与最小前置解锁', () => {
-  it('完整加载 9 大页签、67 个分组与 673 项期望配置（625 可见 + 48 隐藏）及 12 命名空间默认树', () => {
+  it('完整加载 9 大页签、68 个分组与 681 项期望配置（633 可见 + 48 隐藏）及 12 命名空间默认树', () => {
     expect(SCHEMA_TABS.map((t) => t.key)).toEqual([
       'island',
       'hero',
@@ -43,9 +43,9 @@ describe('Schema 声明式引擎、双向同步、@派生、NFKC 搜索与最小
       'cityWar',
     ])
     const totalGroups = SCHEMA_TABS.reduce((acc, tab) => acc + tab.groups.length, 0)
-    expect(totalGroups).toBe(67)
-    expect(ALL_SCHEMA_FIELDS).toHaveLength(673)
-    expect(VISIBLE_SCHEMA_FIELDS).toHaveLength(625)
+    expect(totalGroups).toBe(68)
+    expect(ALL_SCHEMA_FIELDS).toHaveLength(681)
+    expect(VISIBLE_SCHEMA_FIELDS).toHaveLength(633)
     expect(HIDDEN_SCHEMA_FIELDS).toHaveLength(48)
 
     const defaults = cloneDefaultDesiredConfig()
@@ -273,14 +273,15 @@ describe('Schema 声明式引擎、双向同步、@派生、NFKC 搜索与最小
 
     expect(getTabCapabilitySummary(realCaps, islandTab).label).toBe('部分实现 7/17')
     expect(getTabCapabilitySummary(realCaps, guildTab).label).toBe('部分实现 1/3')
-    expect(getTabCapabilitySummary(realCaps, welfareTab).label).toBe('已实现')
+    expect(getTabCapabilitySummary(realCaps, welfareTab).label).toBe('部分实现 1/2')
     expect(getTabCapabilitySummary(realCaps, worldTab).label).toBe('尚未实现')
     expect(getTabCapabilitySummary(mockCaps, worldTab).label).toBe('尚未实现（当前为模拟数据）')
 
-    // 全量 25 类日志卡片能力映射零遗漏（真实引擎 9 已实现 + 1 部分实现[联盟] + 15 尚未实现；模拟引擎全量 mock）
+    // 全量 25 类日志卡片能力映射零遗漏（真实引擎 8 已实现 + 2 部分实现[联盟/福利] + 15 尚未实现；模拟引擎全量 mock）
     expect(Object.keys(realCaps.logCards)).toHaveLength(25)
-    expect(Object.values(realCaps.logCards).filter((s) => s === 'connected')).toHaveLength(9)
+    expect(Object.values(realCaps.logCards).filter((s) => s === 'connected')).toHaveLength(8)
     expect(realCaps.logCards['联盟']).toBe('partial')
+    expect(realCaps.logCards['福利']).toBe('partial')
     expect(Object.values(realCaps.logCards).filter((s) => s === 'unimplemented')).toHaveLength(15)
     expect(Object.values(mockCaps.logCards).every((s) => s === 'mock')).toBe(true)
   })
@@ -332,6 +333,39 @@ describe('Schema 声明式引擎、双向同步、@派生、NFKC 搜索与最小
     expect(aliasedCaps.modules['welfare.daily']).toBe('connected')
     expect(aliasedCaps.sections['welfare:福利']).toBe('connected')
     expect(aliasedCaps.logCards['福利']).toBe('connected')
+
+    // 激励广告分组与「福利」复合卡片聚合：零污染英雄/藏品/试炼/闯关卡片，旧草稿默认 rewardedAd.enabled === false
+    const rewardedPartial = deriveAccountCapabilitiesFromModules('wechat_vision', {
+      'welfare.daily': 'connected',
+      'welfare.adShop': 'connected',
+    })
+    expect(rewardedPartial.sections['welfare:激励广告']).toBe('partial')
+    expect(rewardedPartial.logCards['福利']).toBe('partial')
+    expect(rewardedPartial.logCards['英雄']).toBe('unimplemented')
+    expect(rewardedPartial.logCards['藏品']).toBe('unimplemented')
+    expect(rewardedPartial.logCards['试炼副本']).toBe('unimplemented')
+    expect(rewardedPartial.logCards['闯关']).toBe('unimplemented')
+
+    const rewardedFull = deriveAccountCapabilitiesFromModules('wechat_vision', {
+      'welfare.daily': 'connected',
+      'welfare.adShop': 'connected',
+      'hero.adRecruit': 'connected',
+      'antique.adRecruit': 'connected',
+      'battle.trial.adSweep': 'connected',
+      'battle.stage.adAfk': 'connected',
+    })
+    expect(rewardedFull.sections['welfare:激励广告']).toBe('connected')
+    expect(rewardedFull.logCards['福利']).toBe('connected')
+    expect(rewardedFull.modules['hero.growth']).toBe('unimplemented')
+    expect(rewardedFull.modules['antique.core']).toBe('unimplemented')
+    expect(rewardedFull.modules['battle.stage']).toBe('unimplemented')
+
+    const legacyDraft = cloneDefaultDesiredConfig()
+    delete legacyDraft.welfare.rewardedAd
+    const normalizedLegacy = migrateAndNormalizeDraftConfig(legacyDraft)
+    expect(normalizedLegacy.welfare.rewardedAd.enabled).toBe(false)
+    expect(normalizedLegacy.welfare.rewardedAd.maxPerWake).toBe(0)
+    expect(normalizedLegacy.welfare.rewardedAd.adShop.items).toHaveLength(6)
     expect(aliasedCaps.modules['island.cargo']).toBe('connected')
     expect(aliasedCaps.sections['island:贸易港口']).toBe('connected')
     expect(aliasedCaps.demandSources.trade).toBe('connected')

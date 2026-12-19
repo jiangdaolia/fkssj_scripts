@@ -37,10 +37,10 @@ async def test_schema_options_and_account_capabilities_expose_zero_hiding_metada
                 "welfare",
                 "cityWar",
             ]
-            assert sum(len(t["groups"]) for t in tabs) == 67
+            assert sum(len(t["groups"]) for t in tabs) == 68
             all_fields = [f for t in tabs for g in t["groups"] for f in g["fields"]]
-            assert len(all_fields) == 673
-            assert sum(1 for f in all_fields if not f.get("hidden")) == 625
+            assert len(all_fields) == 681
+            assert sum(1 for f in all_fields if not f.get("hidden")) == 633
             assert sum(1 for f in all_fields if f.get("hidden")) == 48
 
             # 2. 离线候选词典接口：82 组零空置 options + 6 组子编辑器动态目录
@@ -89,7 +89,7 @@ async def test_schema_options_and_account_capabilities_expose_zero_hiding_metada
             assert mock_cap_resp.status_code == 200
             mock_cap = mock_cap_resp.json()["data"]
             assert mock_cap["engineType"] == "mock"
-            assert len(mock_cap["sections"]) == 67
+            assert len(mock_cap["sections"]) == 68
             assert all(v == "mock" for v in mock_cap["sections"].values())
             assert len(mock_cap["demandSources"]) == 12
             assert all(v == "mock" for v in mock_cap["demandSources"].values())
@@ -100,7 +100,7 @@ async def test_schema_options_and_account_capabilities_expose_zero_hiding_metada
             assert real_cap_resp.status_code == 200
             real_cap = real_cap_resp.json()["data"]
             assert real_cap["engineType"] == "wechat_vision"
-            assert len(real_cap["sections"]) == 67
+            assert len(real_cap["sections"]) == 68
             # 基地已实现分组与尚未实现分组并存
             assert real_cap["sections"]["island:工厂"] == "connected"
             assert real_cap["sections"]["island:农田"] == "connected"
@@ -125,8 +125,8 @@ async def test_schema_options_and_account_capabilities_expose_zero_hiding_metada
                 "petAdvance",
                 "petFeed",
             }
-            # 页签顶栏聚合实现进度涵盖三种规范文案：已实现 / 部分实现 X/Y / 尚未实现
-            assert real_cap["tabs"]["welfare"]["label"] == "已实现"
+            # 页签顶栏聚合实现进度涵盖规范文案（福利页签含「福利」与「激励广告」2 分组）
+            assert real_cap["tabs"]["welfare"]["label"] == "部分实现 1/2"
             assert real_cap["tabs"]["island"]["label"] == "部分实现 7/17"
             assert real_cap["tabs"]["world"]["label"] == "部分实现 1/14"
             assert real_cap["tabs"]["activity"]["label"] == "尚未实现"

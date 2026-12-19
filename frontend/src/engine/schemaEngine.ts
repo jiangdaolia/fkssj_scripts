@@ -483,9 +483,11 @@ export function searchSchemaFields(
       `${field.label} ${field.companionLabel || ''} ${aliasText}`
     )
     const dynamicOptsText =
-      field.options && catalogOptions[field.options]
-        ? catalogOptions[field.options].map((o) => o.label).join(' ')
-        : ''
+      Array.isArray(field.staticOptions) && field.staticOptions.length > 0
+        ? field.staticOptions.map((o) => o.label).join(' ')
+        : field.options && catalogOptions[field.options]
+          ? catalogOptions[field.options].map((o) => o.label).join(' ')
+          : ''
     const fullHay = normalizeSearchText(
       `${field.search?.text || ''} ${titleHay} ${field.tab} ${
         TAB_LABEL_BY_KEY.get(field.tab) || ''

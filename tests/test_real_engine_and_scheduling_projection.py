@@ -715,14 +715,14 @@ async def test_real_execution_engine_explicit_capabilities_cross_engine_rebind_z
             assert real_state["runStatus"] == "running"
             assert real_state["roleEntities"] is None
 
-            # 核验全界面 9 页签 / 67 分组 / 12 需求源 / 25 日志卡片能力声明零隐藏三态联动
+            # 核验全界面 9 页签 / 68 分组 / 12 需求源 / 25 日志卡片能力声明零隐藏三态联动
             cap_data = (await client.get(f"/api/game-accounts/{aid}/capabilities")).json()["data"]
             assert len(cap_data["tabs"]) == 9
-            assert len(cap_data["sections"]) == 67
+            assert len(cap_data["sections"]) == 68
             assert len(cap_data["demandSources"]) == 12
             assert len(cap_data["logCards"]) == 25
             assert set(cap_data["logCards"].keys()) == set(DEFAULT_25_CARD_MODULES)
-            assert cap_data["tabs"]["welfare"]["status"] == "connected"
+            assert cap_data["tabs"]["welfare"]["status"] == "partial"
             assert cap_data["tabs"]["island"]["status"] == "partial"
             assert cap_data["tabs"]["battle"]["status"] == "partial"
             assert cap_data["tabs"]["guild"]["status"] == "partial"

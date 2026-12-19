@@ -35,6 +35,7 @@ from backend.engine.core.executor import (
 from backend.engine.core.fact_store import FactStore
 from backend.engine.core.ledger import SharedResourceLedger
 from backend.engine.core.registry import ModuleRegistry, build_default_module_registry
+from backend.engine.rewarded_ad_ledger import RewardedAdSessionLedger
 from backend.engine.scheduling_projector import project_scheduling_config
 from backend.vision.hud_gate import FaultCode
 from backend.vision.humanized_input import HumanizedInputDriver
@@ -293,6 +294,16 @@ class StandaloneTaskRunner:
             legacy = task_ctx.as_legacy_cycle_context()
             if legacy is not None:
                 legacy.ledger = ledger
+
+        if task_ctx.rewarded_ad_ledger is None:
+            ad_ledger = RewardedAdSessionLedger(
+                epoch=task_ctx.epoch,
+                exempt_wave_budget=True,
+            )
+            task_ctx.rewarded_ad_ledger = ad_ledger
+            legacy = task_ctx.as_legacy_cycle_context()
+            if legacy is not None:
+                legacy.rewarded_ad_ledger = ad_ledger
 
         _ = target_unit
 

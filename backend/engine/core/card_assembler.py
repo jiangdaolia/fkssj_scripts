@@ -344,6 +344,7 @@ class CardAssembler:
         merged_headers: list[dict[str, Any]] = []
         merged_kv: list[dict[str, Any]] = []
         merged_tables: list[dict[str, Any]] = []
+        seen_table_ids: set[str] = set()
         merged_grid_items: list[dict[str, Any]] = []
         seen_grid_ids: set[str] = set()
         grid_columns = 3
@@ -391,7 +392,13 @@ class CardAssembler:
                 if kv_label and any(str(ex.get("label") or "") == kv_label for ex in merged_kv):
                     continue
                 merged_kv.append(copy.deepcopy(kv))
-            merged_tables.extend(copy.deepcopy(c.tables))
+            for tbl in c.tables:
+                tbl_id = str(tbl.get("id") or "")
+                if tbl_id and tbl_id in seen_table_ids:
+                    continue
+                if tbl_id:
+                    seen_table_ids.add(tbl_id)
+                merged_tables.append(copy.deepcopy(tbl))
             if c.grid is not None:
                 if c.grid.get("columns"):
                     grid_columns = int(c.grid["columns"])

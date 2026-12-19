@@ -14,7 +14,7 @@
       "sha256": "b0a91b5ab56fa0ad6aae0ef2da48c63a05a9e14963fe823362ecd78a21060bc1"
     }
   },
-  "fieldCount": 673,
+  "fieldCount": 681,
   "sourceSymbols": {
     "fields": "e_e / U_e",
     "defaults": "hbe / X_e",
@@ -1060,6 +1060,33 @@
         "prize": false,
         "reward": "",
         "keepTickets": 10000
+      },
+      "rewardedAd": {
+        "enabled": false,
+        "maxPerWake": 0,
+        "adShop": {
+          "enabled": true,
+          "items": [
+            "legendHeroShard",
+            "legendSkillBook",
+            "heroExp",
+            "petExp",
+            "speedup",
+            "blueprint"
+          ]
+        },
+        "heroRecruit": {
+          "enabled": true
+        },
+        "antiqueRecruit": {
+          "enabled": true
+        },
+        "trialSweep": {
+          "enabled": true
+        },
+        "stageAfkBonus": {
+          "enabled": true
+        }
       }
     },
     "shop": {
@@ -6973,7 +7000,7 @@
               "section": "英雄",
               "sectionNote": "Lv.6 解锁",
               "kind": "switch",
-              "tooltip": "自动使用免费招募，包括每日三次视频英雄招募。视频奖励受登录渠道、客户端版本、角色等级和每日剩余额度限制，未开放时显示等待原因。",
+              "tooltip": "仅执行纯免费招募，绝不触发激励广告；每日视频英雄招募请前往「福利 › 激励广告」单独开启。",
               "when": [
                 "@recruit"
               ],
@@ -6992,7 +7019,7 @@
               "search": {
                 "label": "免费招募",
                 "breadcrumb": "英雄 › 英雄",
-                "text": "免费招募 英雄 › 英雄 自动使用免费招募,包括每日三次视频英雄招募。视频奖励受登录渠道、客户端版本、角色等级和每日剩余额度限制,未开放时显示等待原因。 hero.recruit.enabled"
+                "text": "免费招募 英雄 › 英雄 仅执行纯免费招募,绝不触发激励广告;每日视频英雄招募请前往「福利 › 激励广告」单独开启。 hero.recruit.enabled"
               }
             },
             {
@@ -8152,7 +8179,7 @@
               "section": "藏品",
               "sectionNote": "Lv.10 解锁",
               "kind": "switch",
-              "tooltip": "开启后默认进行免费搜集，包括每日三次视频藏品搜集，需同时开启藏品总开关。视频奖励受登录渠道、客户端版本、角色等级和每日剩余额度限制，未开放时显示等待原因。",
+              "tooltip": "开启后仅执行纯免费藏品搜集，绝不触发激励广告（需同时开启藏品总开关）；每日视频藏品搜集请前往「福利 › 激励广告」单独开启。",
               "when": [
                 "antique.enabled"
               ],
@@ -8171,7 +8198,7 @@
               "search": {
                 "label": "自动搜集",
                 "breadcrumb": "藏品 › 藏品",
-                "text": "自动搜集 藏品 › 藏品 开启后默认进行免费搜集,包括每日三次视频藏品搜集,需同时开启藏品总开关。视频奖励受登录渠道、客户端版本、角色等级和每日剩余额度限制,未开放时显示等待原因。 antique.recruit.enabled"
+                "text": "自动搜集 藏品 › 藏品 开启后仅执行纯免费藏品搜集,绝不触发激励广告(需同时开启藏品总开关);每日视频藏品搜集请前往「福利 › 激励广告」单独开启。 antique.recruit.enabled"
               }
             },
             {
@@ -22156,7 +22183,7 @@
               "section": "福利",
               "sectionNote": "",
               "kind": "switch",
-              "tooltip": "统一领取渠道、新手登录、皮肤活动免费奖、赛季、风暴/海盗、免费点金、通关礼包、成就、开服榜、每日礼包、转盘免费包与累计抽奖次数奖、硅晶达标免费礼包与积分奖、英雄升星活动奖、成长助力、战令免费档、跨服积分赛每日奖和漫剧奖励；不含 VIP、月卡、赛季卡、邮件、战报、日/周活跃、日常任务、主线/支线，挂机收益/升级/等级奖在「挑战」页签单独控制，也不会进行消耗型玩法动作。另含杀敌冲榜达标奖励、广告商店各项免费奖励；视频奖励受渠道、客户端版本、角色等级和每日剩余额度限制，未开放时显示等待原因。",
+              "tooltip": "仅领取纯免费领奖，绝不触发激励广告：统一领取渠道、新手登录、皮肤活动免费奖、赛季、风暴/海盗、免费点金、通关礼包、成就、开服榜、每日礼包、转盘免费包与累计抽奖次数奖、硅晶达标免费礼包与积分奖、英雄升星活动奖、成长助力、战令免费档、跨服积分赛每日奖和漫剧奖励；不含 VIP、月卡、赛季卡、邮件、战报、日/周活跃、日常任务、主线/支线，挂机收益/升级/等级奖在「挑战」页签单独控制，也不会进行消耗型玩法动作。另含杀敌冲榜达标奖励；广告商店等激励广告入口请前往「福利 › 激励广告」单独开启。",
               "when": [],
               "referenceLine": 27795,
               "ordinal": 654,
@@ -22168,7 +22195,7 @@
               "search": {
                 "label": "其他免费奖励",
                 "breadcrumb": "福利 › 福利",
-                "text": "其他免费奖励 福利 › 福利 统一领取渠道、新手登录、皮肤活动免费奖、赛季、风暴/海盗、免费点金、通关礼包、成就、开服榜、每日礼包、转盘免费包与累计抽奖次数奖、硅晶达标免费礼包与积分奖、英雄升星活动奖、成长助力、战令免费档、跨服积分赛每日奖和漫剧奖励;不含 vip、月卡、赛季卡、邮件、战报、日/周活跃、日常任务、主线/支线,挂机收益/升级/等级奖在「挑战」页签单独控制,也不会进行消耗型玩法动作。另含杀敌冲榜达标奖励、广告商店各项免费奖励;视频奖励受渠道、客户端版本、角色等级和每日剩余额度限制,未开放时显示等待原因。 welfare.otherrewards"
+                "text": "其他免费奖励 福利 › 福利 仅领取纯免费领奖,绝不触发激励广告:统一领取渠道、新手登录、皮肤活动免费奖、赛季、风暴/海盗、免费点金、通关礼包、成就、开服榜、每日礼包、转盘免费包与累计抽奖次数奖、硅晶达标免费礼包与积分奖、英雄升星活动奖、成长助力、战令免费档、跨服积分赛每日奖和漫剧奖励;不含 vip、月卡、赛季卡、邮件、战报、日/周活跃、日常任务、主线/支线,挂机收益/升级/等级奖在「挑战」页签单独控制,也不会进行消耗型玩法动作。另含杀敌冲榜达标奖励;广告商店等激励广告入口请前往「福利 › 激励广告」单独开启。 welfare.otherrewards"
               }
             },
             {
@@ -22611,9 +22638,274 @@
               }
             }
           ]
+        },
+        {
+          "label": "激励广告",
+          "fields": [
+            {
+              "path": "welfare.rewardedAd.enabled",
+              "label": "启用激励广告自动领取",
+              "tab": "welfare",
+              "section": "激励广告",
+              "sectionNote": "",
+              "kind": "switch",
+              "tooltip": "总门禁，默认关闭；开启后仅自动观看常驻免费激励广告或走免广短路领奖，严禁触碰任何钻石或现金付费入口。",
+              "when": [],
+              "ordinal": 672,
+              "storage": "desiredConfig",
+              "visibility": {
+                "all": []
+              },
+              "default": false,
+              "search": {
+                "label": "启用激励广告自动领取",
+                "breadcrumb": "福利 › 激励广告",
+                "text": "启用激励广告自动领取 福利 › 激励广告 总门禁,默认关闭;开启后仅自动观看常驻免费激励广告或走免广短路领奖,严禁触碰任何钻石或现金付费入口。 welfare.rewardedad.enabled"
+              }
+            },
+            {
+              "path": "welfare.rewardedAd.maxPerWake",
+              "label": "单次唤醒广告上限",
+              "tab": "welfare",
+              "section": "激励广告",
+              "sectionNote": "",
+              "kind": "number",
+              "min": 0,
+              "max": 20,
+              "step": 1,
+              "precision": 0,
+              "addonAfter": "条",
+              "tooltip": "单次常规唤醒最多观看激励广告条数；0 表示不限条数一次排空当日剩余广告。免广短路与失败不计入限额，达上限后按跨波次公平轮转游标于下波续跑。",
+              "when": [
+                "welfare.rewardedAd.enabled"
+              ],
+              "ordinal": 673,
+              "storage": "desiredConfig",
+              "visibility": {
+                "all": [
+                  {
+                    "path": "welfare.rewardedAd.enabled",
+                    "invert": false
+                  }
+                ]
+              },
+              "default": 0,
+              "search": {
+                "label": "单次唤醒广告上限",
+                "breadcrumb": "福利 › 激励广告",
+                "text": "单次唤醒广告上限 福利 › 激励广告 单次常规唤醒最多观看激励广告条数;0 表示不限条数一次排空当日剩余广告。免广短路与失败不计入限额,达上限后按跨波次公平轮转游标于下波续跑。 welfare.rewardedad.maxperwake"
+              }
+            },
+            {
+              "path": "welfare.rewardedAd.adShop.enabled",
+              "label": "广告商店自动领取",
+              "tab": "welfare",
+              "section": "激励广告",
+              "sectionNote": "",
+              "kind": "switch",
+              "tooltip": "自动前往基地 SHOP 广告商店领取已勾选的每日免费激励广告道具（2×3 六项各 1 次/日），严禁触碰折扣商店付费商品。",
+              "when": [
+                "welfare.rewardedAd.enabled"
+              ],
+              "ordinal": 674,
+              "storage": "desiredConfig",
+              "visibility": {
+                "all": [
+                  {
+                    "path": "welfare.rewardedAd.enabled",
+                    "invert": false
+                  }
+                ]
+              },
+              "default": true,
+              "search": {
+                "label": "广告商店自动领取",
+                "breadcrumb": "福利 › 激励广告",
+                "text": "广告商店自动领取 福利 › 激励广告 自动前往基地 shop 广告商店领取已勾选的每日免费激励广告道具(2×3 六项各 1 次/日),严禁触碰折扣商店付费商品。 welfare.rewardedad.adshop.enabled"
+              }
+            },
+            {
+              "path": "welfare.rewardedAd.adShop.items",
+              "label": "广告商店领取项",
+              "tab": "welfare",
+              "section": "激励广告",
+              "sectionNote": "",
+              "kind": "checkbox",
+              "staticOptions": [
+                {
+                  "value": "legendHeroShard",
+                  "label": "传说英雄万能碎片"
+                },
+                {
+                  "value": "legendSkillBook",
+                  "label": "传说技能书"
+                },
+                {
+                  "value": "heroExp",
+                  "label": "英雄经验"
+                },
+                {
+                  "value": "petExp",
+                  "label": "海兽经验"
+                },
+                {
+                  "value": "speedup",
+                  "label": "加速器"
+                },
+                {
+                  "value": "blueprint",
+                  "label": "蓝图"
+                }
+              ],
+              "tooltip": "勾选每日自动领取的广告商店 2×3 激励广告道具（各 1 次/日）。",
+              "when": [
+                "welfare.rewardedAd.enabled",
+                "welfare.rewardedAd.adShop.enabled"
+              ],
+              "ordinal": 675,
+              "storage": "desiredConfig",
+              "visibility": {
+                "all": [
+                  {
+                    "path": "welfare.rewardedAd.enabled",
+                    "invert": false
+                  },
+                  {
+                    "path": "welfare.rewardedAd.adShop.enabled",
+                    "invert": false
+                  }
+                ]
+              },
+              "default": [
+                "legendHeroShard",
+                "legendSkillBook",
+                "heroExp",
+                "petExp",
+                "speedup",
+                "blueprint"
+              ],
+              "search": {
+                "label": "广告商店领取项",
+                "breadcrumb": "福利 › 激励广告",
+                "text": "广告商店领取项 福利 › 激励广告 勾选每日自动领取的广告商店 2×3 激励广告道具(各 1 次/日)。 传说英雄万能碎片 传说技能书 英雄经验 海兽经验 加速器 蓝图 welfare.rewardedad.adshop.items"
+              }
+            },
+            {
+              "path": "welfare.rewardedAd.heroRecruit.enabled",
+              "label": "英雄视频招募",
+              "tab": "welfare",
+              "section": "激励广告",
+              "sectionNote": "",
+              "kind": "switch",
+              "tooltip": "自动领取英雄招募界面左侧小电视视频招募（每日 3 次），独立于「英雄 › 免费招募」纯免费开关。",
+              "when": [
+                "welfare.rewardedAd.enabled"
+              ],
+              "ordinal": 676,
+              "storage": "desiredConfig",
+              "visibility": {
+                "all": [
+                  {
+                    "path": "welfare.rewardedAd.enabled",
+                    "invert": false
+                  }
+                ]
+              },
+              "default": true,
+              "search": {
+                "label": "英雄视频招募",
+                "breadcrumb": "福利 › 激励广告",
+                "text": "英雄视频招募 福利 › 激励广告 自动领取英雄招募界面左侧小电视视频招募(每日 3 次),独立于「英雄 › 免费招募」纯免费开关。 welfare.rewardedad.herorecruit.enabled"
+              }
+            },
+            {
+              "path": "welfare.rewardedAd.antiqueRecruit.enabled",
+              "label": "藏品视频搜集",
+              "tab": "welfare",
+              "section": "激励广告",
+              "sectionNote": "",
+              "kind": "switch",
+              "tooltip": "自动领取藏品搜集界面左侧小电视视频搜集（每日 3 次），独立于「藏品 › 自动搜集」纯免费开关。",
+              "when": [
+                "welfare.rewardedAd.enabled"
+              ],
+              "ordinal": 677,
+              "storage": "desiredConfig",
+              "visibility": {
+                "all": [
+                  {
+                    "path": "welfare.rewardedAd.enabled",
+                    "invert": false
+                  }
+                ]
+              },
+              "default": true,
+              "search": {
+                "label": "藏品视频搜集",
+                "breadcrumb": "福利 › 激励广告",
+                "text": "藏品视频搜集 福利 › 激励广告 自动领取藏品搜集界面左侧小电视视频搜集(每日 3 次),独立于「藏品 › 自动搜集」纯免费开关。 welfare.rewardedad.antiquerecruit.enabled"
+              }
+            },
+            {
+              "path": "welfare.rewardedAd.trialSweep.enabled",
+              "label": "试炼广告扫荡",
+              "tab": "welfare",
+              "section": "激励广告",
+              "sectionNote": "",
+              "kind": "switch",
+              "tooltip": "自动领取英雄经验、强化石与海兽经验三副本每日各 1 次紫色气泡激励广告扫荡（严禁越权代点纯免费扫荡或消耗钻石）。",
+              "when": [
+                "welfare.rewardedAd.enabled"
+              ],
+              "ordinal": 678,
+              "storage": "desiredConfig",
+              "visibility": {
+                "all": [
+                  {
+                    "path": "welfare.rewardedAd.enabled",
+                    "invert": false
+                  }
+                ]
+              },
+              "default": true,
+              "search": {
+                "label": "试炼广告扫荡",
+                "breadcrumb": "福利 › 激励广告",
+                "text": "试炼广告扫荡 福利 › 激励广告 自动领取英雄经验、强化石与海兽经验三副本每日各 1 次紫色气泡激励广告扫荡(严禁越权代点纯免费扫荡或消耗钻石)。 welfare.rewardedad.trialsweep.enabled"
+              }
+            },
+            {
+              "path": "welfare.rewardedAd.stageAfkBonus.enabled",
+              "label": "闯关挂机 2 小时收益",
+              "tab": "welfare",
+              "section": "激励广告",
+              "sectionNote": "",
+              "kind": "switch",
+              "tooltip": "自动领取主线闯关挂机奖励弹窗内每日 1 次激励广告 2 小时收益；开启后显式授权在挂机时间 ≥ 1 分钟时先领取 1 次纯免费挂机奖励以露出广告入口。",
+              "when": [
+                "welfare.rewardedAd.enabled"
+              ],
+              "ordinal": 679,
+              "storage": "desiredConfig",
+              "visibility": {
+                "all": [
+                  {
+                    "path": "welfare.rewardedAd.enabled",
+                    "invert": false
+                  }
+                ]
+              },
+              "default": true,
+              "search": {
+                "label": "闯关挂机 2 小时收益",
+                "breadcrumb": "福利 › 激励广告",
+                "text": "闯关挂机 2 小时收益 福利 › 激励广告 自动领取主线闯关挂机奖励弹窗内每日 1 次激励广告 2 小时收益;开启后显式授权在挂机时间 ≥ 1 分钟时先领取 1 次纯免费挂机奖励以露出广告入口。 welfare.rewardedad.stageafkbonus.enabled"
+              }
+            }
+          ]
         }
       ],
-      "fieldCount": 18,
+      "fieldCount": 26,
       "hiddenCount": 0
     },
     {

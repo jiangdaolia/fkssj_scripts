@@ -64,6 +64,7 @@
     "activity:机械蛞蝓入侵": "activity.mechanicalSlug",
     "activity:极限试炼": "activity.ultraTrial",
     "welfare:福利": "welfare.daily",
+    "welfare:激励广告": "welfare.adShop",
     "cityWar:城战": "cityWar.core",
     "cityWar:城战 · 舰队1": "cityWar.core",
     "cityWar:城战 · 舰队2": "cityWar.core",
@@ -159,6 +160,13 @@
       "island.floater",
       "island.gather.enhance",
       "island.gather.extra"
+    ],
+    "welfare:激励广告": [
+      "welfare.adShop",
+      "hero.adRecruit",
+      "antique.adRecruit",
+      "battle.trial.adSweep",
+      "battle.stage.adAfk"
     ]
   },
   "compositeLogCards": {
@@ -180,6 +188,14 @@
       "world.radar",
       "world.resField",
       "cityWar.core"
+    ],
+    "福利": [
+      "welfare.daily",
+      "welfare.adShop",
+      "hero.adRecruit",
+      "antique.adRecruit",
+      "battle.trial.adSweep",
+      "battle.stage.adAfk"
     ]
   }
 }
