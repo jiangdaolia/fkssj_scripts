@@ -92,6 +92,7 @@ GATHER_GEAR_SPIN_MAD_THRESHOLD: float = 3.0
 GATHER_SUBSCENE_RED_BACK_PT: tuple[float, float] = (65.0, 1515.0)
 GATHER_SETTLEMENT_DISMISS_PT: tuple[float, float] = CONGRATS_SAFE_BLANK_PT  # (560.0, 1545.0)
 DEFAULT_GATHER_EXIT_SETTLE_S: float = 0.5
+MAX_GATHER_SETTLEMENT_DISMISS_CLICKS: int = 3
 
 DEFAULT_GATHER_STOP_REASON_LABELS: dict[str, str] = {
     "full": "满仓撤回",
@@ -108,6 +109,7 @@ GATHER_SETTLEMENT_KEYWORDS: tuple[str, ...] = (
     "点击任意区域",
     "点击空白处",
     "点击任意位置",
+    "点击屏幕继续",
 )
 
 
@@ -561,6 +563,83 @@ def ensure_subscene_auto_enabled(
     )
 
 
+def _matches_gather_settlement_overlay(ctx: Any, frame: CapturedFrame) -> bool:
+    """判定当前帧是否停留在主动补采退出后的「恭喜获得 / 点击空白区域」结算遮罩。"""
+    header_txt = "".join(
+        line.text.strip()
+        for line in ocr_roi(ctx, frame, MODAL_HEADER_ROI, roi_name="modal_header")
+    )
+    footer_txt = "".join(
+        line.text.strip()
+        for line in ocr_roi(ctx, frame, MODAL_FOOTER_ROI, roi_name="modal_footer")
+    )
+    combined = f"{header_txt} {footer_txt}"
+    return any(kw in combined for kw in GATHER_SETTLEMENT_KEYWORDS)
+
+
+def _poll_and_dismiss_gather_settlement(
+    ctx: Any,
+    *,
+    config_key: str,
+    click_fn: Callable[..., Any],
+    exit_settle_s: float,
+    max_dismiss_clicks: int = MAX_GATHER_SETTLEMENT_DISMISS_CLICKS,
+) -> tuple[CapturedFrame, bool]:
+    """红返回后轮询等待回到干净主界面；若命中结算遮罩则最多补点 `max_dismiss_clicks` 次安全空白。
+
+    实机上「恭喜获得 / 点击空白区域」动画尚未播完时，首击安全空白可能仅快进动画而未关闭遮罩，
+    因此点击后需复验是否回到干净 HUD；若仍命中结算层关键词则继续补点，避免退出后遗留遮罩触发内核降级。
+    """
+    ports = require_ports(ctx)
+    is_live_clock = not bool(getattr(ports.clock, "is_virtual", False))
+    max_exit_polls = 10 if is_live_clock else 1
+    settle_checks = 5 if is_live_clock else 1
+    settlement_dismissed = False
+    dismiss_clicks = 0
+    last_frame: CapturedFrame | None = None
+
+    for poll_idx in range(max_exit_polls):
+        if poll_idx > 0:
+            sleep_interruptible(ctx, 0.40)
+        frame = capture_frame(ctx)
+        last_frame = frame
+        if ports.vision.check_clean_hud(frame.frame_bgr).is_clean_hud:
+            return frame, settlement_dismissed
+
+        if not _matches_gather_settlement_overlay(ctx, frame):
+            continue
+
+        while dismiss_clicks < max_dismiss_clicks:
+            click_fn(
+                ctx,
+                GATHER_SETTLEMENT_DISMISS_PT[0],
+                GATHER_SETTLEMENT_DISMISS_PT[1],
+                label=f"gather:{config_key}:dismiss_settlement",
+                safe_radius_px=4.0,
+                settle_s=exit_settle_s,
+            )
+            settlement_dismissed = True
+            dismiss_clicks += 1
+
+            chk_f: CapturedFrame | None = None
+            for w_idx in range(settle_checks):
+                if w_idx > 0:
+                    sleep_interruptible(ctx, 0.25)
+                chk_f = capture_frame(ctx)
+                last_frame = chk_f
+                if ports.vision.check_clean_hud(chk_f.frame_bgr).is_clean_hud:
+                    return chk_f, settlement_dismissed
+
+            if chk_f is None or not _matches_gather_settlement_overlay(ctx, chk_f):
+                break
+
+        if dismiss_clicks >= max_dismiss_clicks or not is_live_clock:
+            break
+
+    assert last_frame is not None
+    return last_frame, settlement_dismissed
+
+
 async def exit_gather_subscene_to_clean_hud(
     ctx: CycleContext,
     spec: GatherSubsceneNavSpec,
@@ -584,50 +663,12 @@ async def exit_gather_subscene_to_clean_hud(
         settle_s=exit_settle_s,
     )
 
-    post_back_frame = capture_frame(ctx)
-    settlement_dismissed = False
-    is_live_clock = not bool(getattr(ports.clock, "is_virtual", False))
-    hud_check = ports.vision.check_clean_hud(post_back_frame.frame_bgr)
-    if not hud_check.is_clean_hud:
-        max_exit_polls = 10 if is_live_clock else 1
-        for poll_idx in range(max_exit_polls):
-            if poll_idx > 0:
-                sleep_interruptible(ctx, 0.40)
-                post_back_frame = capture_frame(ctx)
-                hud_check = ports.vision.check_clean_hud(post_back_frame.frame_bgr)
-                if hud_check.is_clean_hud:
-                    break
-            header_txt = "".join(
-                line.text.strip()
-                for line in ocr_roi(
-                    ctx, post_back_frame, MODAL_HEADER_ROI, roi_name="modal_header"
-                )
-            )
-            footer_txt = "".join(
-                line.text.strip()
-                for line in ocr_roi(
-                    ctx, post_back_frame, MODAL_FOOTER_ROI, roi_name="modal_footer"
-                )
-            )
-            combined = f"{header_txt} {footer_txt}"
-            if any(kw in combined for kw in GATHER_SETTLEMENT_KEYWORDS):
-                safe_click(
-                    ctx,
-                    GATHER_SETTLEMENT_DISMISS_PT[0],
-                    GATHER_SETTLEMENT_DISMISS_PT[1],
-                    label=f"gather:{spec.config_key}:dismiss_settlement",
-                    safe_radius_px=4.0,
-                    settle_s=exit_settle_s,
-                )
-                settlement_dismissed = True
-                if is_live_clock:
-                    for _w in range(5):
-                        chk_f = capture_frame(ctx)
-                        if ports.vision.check_clean_hud(chk_f.frame_bgr).is_clean_hud:
-                            post_back_frame = chk_f
-                            break
-                        sleep_interruptible(ctx, 0.25)
-                break
+    post_back_frame, settlement_dismissed = _poll_and_dismiss_gather_settlement(
+        ctx,
+        config_key=spec.config_key,
+        click_fn=safe_click,
+        exit_settle_s=exit_settle_s,
+    )
 
     clean_hud_frame: CapturedFrame
     if ctx.verify_hud_on_gather_return and ctx.safety is not None:
@@ -647,9 +688,10 @@ async def exit_gather_subscene_to_clean_hud(
             else post_back_frame
         )
     else:
-        clean_hud_frame = (
-            capture_frame(ctx) if settlement_dismissed else post_back_frame
-        )
+        if settlement_dismissed and not ports.vision.check_clean_hud(post_back_frame.frame_bgr).is_clean_hud:
+            clean_hud_frame = capture_frame(ctx)
+        else:
+            clean_hud_frame = post_back_frame
 
     return clean_hud_frame, settlement_dismissed
 
@@ -1294,7 +1336,7 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
             if closed_storage:
                 return
 
-        # 统一点击左下红返回 (65, 1515)，若弹出「恭喜获得」结算层（含潜水过场 LOADING 后延迟弹出）则点安全空白 (560, 1545) 关闭
+        # 统一点击左下红返回 (65, 1515)，若弹出「恭喜获得」结算层（含潜水过场 LOADING 后延迟弹出或动画吞首击）则点安全空白 (560, 1545) 关闭直至回到干净 HUD
         _click_with_tuning(
             ctx,
             GATHER_SUBSCENE_RED_BACK_PT[0],
@@ -1303,44 +1345,12 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
             safe_radius_px=4.0,
             settle_s=self._exit_settle_s,
         )
-        is_live_clock = not bool(getattr(ports.clock, "is_virtual", False))
-        max_exit_polls = 10 if is_live_clock else 1
-        for poll_idx in range(max_exit_polls):
-            if poll_idx > 0:
-                sleep_interruptible(ctx, 0.40)  # type: ignore[arg-type]
-            post_back_frame = capture_frame(ctx)  # type: ignore[arg-type]
-            if ports.vision.check_clean_hud(post_back_frame.frame_bgr).is_clean_hud:
-                return
-
-            header_txt = "".join(
-                line.text.strip()
-                for line in ocr_roi(
-                    ctx, post_back_frame, MODAL_HEADER_ROI, roi_name="modal_header"  # type: ignore[arg-type]
-                )
-            )
-            footer_txt = "".join(
-                line.text.strip()
-                for line in ocr_roi(
-                    ctx, post_back_frame, MODAL_FOOTER_ROI, roi_name="modal_footer"  # type: ignore[arg-type]
-                )
-            )
-            combined = f"{header_txt} {footer_txt}"
-            if any(kw in combined for kw in GATHER_SETTLEMENT_KEYWORDS):
-                _click_with_tuning(
-                    ctx,
-                    GATHER_SETTLEMENT_DISMISS_PT[0],
-                    GATHER_SETTLEMENT_DISMISS_PT[1],
-                    label=f"gather:{self.nav_spec.config_key}:dismiss_settlement",
-                    safe_radius_px=4.0,
-                    settle_s=self._exit_settle_s,
-                )
-                if is_live_clock:
-                    for _w in range(5):
-                        chk_f = capture_frame(ctx)  # type: ignore[arg-type]
-                        if ports.vision.check_clean_hud(chk_f.frame_bgr).is_clean_hud:
-                            return
-                        sleep_interruptible(ctx, 0.25)  # type: ignore[arg-type]
-                return
+        _poll_and_dismiss_gather_settlement(
+            ctx,
+            config_key=self.nav_spec.config_key,
+            click_fn=_click_with_tuning,
+            exit_settle_s=self._exit_settle_s,
+        )
 
     async def post_withdraw_sync(
         self,

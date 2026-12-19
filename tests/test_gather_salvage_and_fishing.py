@@ -1590,3 +1590,143 @@ async def test_salvage_and_fishing_combined_priority_card_dedup_stage_event_and_
     cards_solo = CardAssembler(reg_solo, engine_type="wechat_vision").assemble_cards(ctx_solo)
     assert "资源" in cards_solo
     assert "switch_disabled" in cards_solo["资源"]["latest"]["title"]
+
+
+@pytest.mark.asyncio
+async def test_salvage_withdraw_retries_settlement_dismiss_when_first_tap_is_swallowed(
+    tmp_path: Path,
+) -> None:
+    """实机回归：结算层动画吞掉首击空白区域时，withdraw 应自动补点直至回到干净 HUD，不触发内核降级。"""
+    from backend.engine.modules.island.gather.salvage import IslandSalvageModule
+    from backend.engine.modules.island.gather.subscene import (
+        GATHER_SETTLEMENT_DISMISS_PT,
+        GATHER_SUBSCENE_RED_BACK_PT,
+        MAX_GATHER_SETTLEMENT_DISMISS_CLICKS,
+        _poll_and_dismiss_gather_settlement,
+    )
+    from backend.engine.modules.island._supply_helpers import safe_click
+
+    _, sink, account_id = _create_account_and_sink(tmp_path, "salvage_double_tap.db")
+    tpl_store = VisionTemplateStore()
+    f_hud = _make_clean_hud_frame(tpl_store)
+    f_storage = _make_blank_frame((52, 48, 72))
+    f_go_get = _make_blank_frame((56, 54, 78))
+    f_centered = _make_clean_hud_frame(tpl_store)
+    f_spin_1 = _make_subscene_frame_with_gear(tpl_store, gear_value=40)
+    f_spin_2 = _make_subscene_frame_with_gear(tpl_store, gear_value=110)
+    f_poll_full = _make_subscene_frame_with_gear(tpl_store, gear_value=90)
+    f_settlement = _make_blank_frame((38, 38, 48))
+
+    bundle = build_offline_platform_ports(
+        frames=[
+            ("hud_init", f_hud),
+            ("storage", f_storage),
+            ("go_get", f_go_get),
+            ("centered", f_centered),
+            ("salvage_entry_1", f_spin_1),
+            ("salvage_entry_2", f_spin_2),
+            ("salvage_poll_1", f_poll_full),
+            ("salvage_before_wd", f_poll_full),
+            ("salvage_wd_cur", f_poll_full),
+            ("salvage_settlement_1", f_settlement),
+            ("salvage_settlement_2", f_settlement),
+            ("hud_after_return", f_hud),
+        ],
+        template_store=tpl_store,
+        jitter_scale=0.0,
+        repeat_last=True,
+    )
+    bundle.ocr.register(
+        "hud_init",
+        "basic_materials_bar",
+        [
+            OcrLine("鱼: 500/500", 0.99),
+            OcrLine("塑料: 400/500", 0.99),
+            OcrLine("木材: 200/500", 0.99),
+            OcrLine("碎布: 500/500", 0.99),
+            OcrLine("废金属: 500/500", 0.99),
+            OcrLine("玻璃: 500/500", 0.99),
+            OcrLine("海藻: 500/500", 0.99),
+        ],
+    )
+    bundle.ocr.register("storage", "resource_storage_title", [OcrLine("资源储量", 0.99)])
+    bundle.ocr.register("go_get", "go_get_modal_title", [OcrLine("获取途径", 0.99)])
+    bundle.ocr.register("salvage_entry_1", "salvage_header", [OcrLine("拾荒收获", 0.96)])
+    bundle.ocr.register(
+        "salvage_poll_1",
+        "salvage_capsules",
+        [
+            OcrLine("已满仓", 0.99, bbox=(280, 355, 340, 385)),
+            OcrLine("已满仓", 0.99, bbox=(450, 355, 510, 385)),
+            OcrLine("已满仓", 0.99, bbox=(620, 355, 680, 385)),
+        ],
+    )
+    for fid in ("salvage_settlement_1", "salvage_settlement_2"):
+        bundle.ocr.register(fid, "modal_header", [OcrLine("恭喜获得", 0.96)])
+        bundle.ocr.register(fid, "modal_footer", [OcrLine("点击空白区域关闭", 0.98)])
+    bundle.ocr.register(
+        "hud_after_return",
+        "basic_materials_bar",
+        [
+            OcrLine("鱼: 500/500", 0.99),
+            OcrLine("塑料: 500/500", 0.99),
+            OcrLine("木材: 500/500", 0.99),
+            OcrLine("碎布: 500/500", 0.99),
+            OcrLine("废金属: 500/500", 0.99),
+            OcrLine("玻璃: 500/500", 0.99),
+            OcrLine("海藻: 500/500", 0.99),
+        ],
+    )
+
+    safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-s-double-tap", sink=sink)
+    ctx, _ = await _run_stage3_with_modules(
+        modules=[IslandSalvageModule(exit_settle_s=0.0)],
+        bundle=bundle,
+        safety=safety,
+        sink=sink,
+        account_id=account_id,
+        desired_config={"gather": {"salvage": True}},
+        gather_poll_interval_s=60.0,
+        gather_max_dwell_s=300.0,
+    )
+
+    steps = ctx.get_module_output("_test_scheduler_steps") or []
+    assert len(steps) == 1
+    assert steps[0].outcome.status.value == "completed"
+    assert steps[0].reason_after != "degraded"
+    assert steps[0].state_after.value != "suspended"
+
+    pts = [(round(c.x, 1), round(c.y, 1)) for c in bundle.raw_input.clicks]
+    assert pts[-3:] == [
+        GATHER_SUBSCENE_RED_BACK_PT,
+        GATHER_SETTLEMENT_DISMISS_PT,
+        GATHER_SETTLEMENT_DISMISS_PT,
+    ]
+    _assert_no_forbidden_or_out_of_scope_clicks(bundle, tpl_store)
+
+    # 边界保护：若结算层一直卡住无法关闭，补点次数受 MAX_GATHER_SETTLEMENT_DISMISS_CLICKS 硬上限约束
+    b_stuck = build_offline_platform_ports(
+        frames=[("stuck_settlement", f_settlement)],
+        template_store=tpl_store,
+        jitter_scale=0.0,
+        repeat_last=True,
+    )
+    b_stuck.ocr.register("stuck_settlement", "modal_footer", [OcrLine("点击空白区域", 0.98)])
+    ctx_stuck = CycleContext(
+        account_id=account_id,
+        epoch="ep-s-stuck",
+        day_key="2026-12-19",
+        desired_config={},
+        projection=project_scheduling_config({}),
+        sink=sink,
+        ports=b_stuck.ports,
+        post_click_settle_s=0.0,
+    )
+    _, dismissed = _poll_and_dismiss_gather_settlement(
+        ctx_stuck,
+        config_key="salvage",
+        click_fn=safe_click,
+        exit_settle_s=0.0,
+    )
+    assert dismissed is True
+    assert len(b_stuck.raw_input.clicks) == MAX_GATHER_SETTLEMENT_DISMISS_CLICKS
