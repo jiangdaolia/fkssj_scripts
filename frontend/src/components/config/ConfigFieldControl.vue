@@ -42,13 +42,27 @@ const emit = defineEmits<{
   (e: 'change'): void
 }>()
 
+const isLockedSwitch = computed(
+  () => props.field.kind === 'switch' && Boolean(props.field.locked)
+)
+
 const val = computed({
   get: () => getByPath(props.config, props.field.path),
   set: (nextVal: any) => {
+    if (props.field.locked) return
     setByPath(props.config, props.field.path, nextVal)
     emit('change')
   },
 })
+
+const switchChecked = computed(() =>
+  isLockedSwitch.value ? Boolean(props.field.lockedValue ?? true) : Boolean(val.value)
+)
+
+function handleSwitchChange(nextVal: any) {
+  if (isLockedSwitch.value) return
+  val.value = Boolean(nextVal)
+}
 
 const companionVal = computed({
   get: () =>
@@ -607,11 +621,13 @@ const currentTrialScore = computed(() => {
         style="display: flex; align-items: center; gap: 10px"
       >
         <a-switch
-          :checked="Boolean(val)"
+          :checked="switchChecked"
+          :disabled="isLockedSwitch"
           :checked-children="props.field.checkedLabel"
           :un-checked-children="props.field.uncheckedLabel"
-          @change="(v: any) => (val = Boolean(v))"
+          @change="handleSwitchChange"
         />
+        <span v-if="isLockedSwitch" class="cf-locked-badge">已锁定开启</span>
       </div>
 
       <!-- 2. interval (ms <-> 分钟) -->
@@ -1623,6 +1639,19 @@ const currentTrialScore = computed(() => {
   background: #287eae;
   border-color: #287eae;
   color: #fff;
+}
+
+.cf-locked-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  line-height: 18px;
+  color: #1d5b7a;
+  background: #e6f4fa;
+  border: 1px solid #b5dce9;
+  user-select: none;
 }
 
 @media (max-width: 640px) {

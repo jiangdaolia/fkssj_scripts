@@ -45,6 +45,8 @@ export interface SchemaField {
   storage?: string
   default?: unknown
   hidden?: boolean
+  locked?: boolean
+  lockedValue?: boolean
   when?: string[]
   options?: string
   staticOptions?: CatalogOptionItem[]

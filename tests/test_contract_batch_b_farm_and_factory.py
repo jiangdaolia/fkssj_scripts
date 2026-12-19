@@ -1484,8 +1484,7 @@ def test_factory_produce_unit_contract_metadata_readonly_eligibility_and_zero_sc
     )
 
     cfg_off = _default_cfg()
-    cfg_off["island"]["factory"]["enabled"] = True
-    cfg_off["island"]["factory"]["produce"] = False
+    cfg_off["island"]["factory"]["enabled"] = False
     view_off = EligibilityView(
         account_id=1,
         day_key="2025-12-16",
@@ -1493,6 +1492,18 @@ def test_factory_produce_unit_contract_metadata_readonly_eligibility_and_zero_sc
         desired_config=cfg_off,
     )
     assert unit.evaluate_eligibility(view_off).status is TaskEligibilityStatus.DISABLED
+
+    # ADR-0024：凡工厂总开关开启，即使旧档案残留 produce=False 也强锁定为 RUNNABLE
+    cfg_legacy_false = _default_cfg()
+    cfg_legacy_false["island"]["factory"]["enabled"] = True
+    cfg_legacy_false["island"]["factory"]["produce"] = False
+    view_legacy_false = EligibilityView(
+        account_id=1,
+        day_key="2025-12-16",
+        now_ms=1_765_800_000_000,
+        desired_config=cfg_legacy_false,
+    )
+    assert unit.evaluate_eligibility(view_legacy_false).status is TaskEligibilityStatus.RUNNABLE
 
     cfg_on = _default_cfg()
     cfg_on["island"]["factory"]["enabled"] = True
