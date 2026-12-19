@@ -984,21 +984,49 @@ class WorldRadarTask(BaseAutonomousTask):
                 popup_frame = _io.capture(ctx)
                 # 三级故障隔离：检出高危 `购买 💎` 付费子卡直接穿透安全熔断（绝不盲点退出）
                 overlay = self._classify_overlay(ctx, popup_frame)
-                if overlay is None and _io.settle_s(ctx) > 0.0:
-                    # 远距离目标点「前往」后大地图相机存在 ~0.5s 飞移动画，目标弹窗延迟弹出时再等一拍稳态重抓
-                    _io.sleep_hard_interruptible(ctx, max(_io.settle_s(ctx), 0.45))
+                for _ in range(2):
+                    if overlay is not None and overlay.kind != "radar_bottom_card":
+                        break
+                    # 远距离目标点「前往」后海图关闭与大地图相机飞移存在 ~0.5~1.0s 延迟，首帧仍见海图底卡或空白大地图时须稳态重抓
+                    if _io.settle_s(ctx) > 0.0:
+                        _io.sleep_hard_interruptible(ctx, max(_io.settle_s(ctx), 0.5))
                     popup_frame = _io.capture(ctx)
                     overlay = self._classify_overlay(ctx, popup_frame)
                 if overlay is not None and overlay.kind == "paid_hazard_subcard":
                     await self._trip_paid_hazard_breaker(ctx, popup_frame, overlay.detail or "购买💎")
 
-                # 实机保护：若点击「前往」后仍停留在海图底卡展开态（目标不可跳转），本轮剪枝跳过避免多波空点
+                # 实机保护：若稳态重抓后仍停留在海图底卡展开态（目标不可跳转），收底卡并验真仍在海图再本轮剪枝
                 radar_after_go = self._verify_radar(ctx, popup_frame)
                 if radar_after_go is not None and radar_after_go.verified and radar_after_go.bottom_card_open:
-                    unnavigable_slots.add(cand.slot_key)
-                    warnings.append(f"跳过{eff_title}：点击「前往」后停留在海图（目标可能不可前往），本轮跳过")
-                    map_frame = self._collapse_bottom_card(ctx)
-                    scan = scan_radar_map(ctx, map_frame)
+                    collapsed = self._collapse_bottom_card(ctx)
+                    v_collapsed = self._verify_radar(ctx, collapsed)
+                    if v_collapsed is not None and v_collapsed.verified:
+                        unnavigable_slots.add(cand.slot_key)
+                        warnings.append(f"跳过{eff_title}：点击「前往」后停留在海图（目标可能不可前往），本轮跳过")
+                        map_frame = collapsed
+                        scan = scan_radar_map(ctx, map_frame)
+                    else:
+                        # 收底卡瞬间游戏延迟切出了大地图：绝不将大地图误扫为 0 图钉海图，也不写入本轮不可跳转剪枝
+                        returned_late = self._return_to_radar_map(ctx)
+                        if returned_late is None:
+                            cur_f = _io.capture(ctx)
+                            ov = self._classify_overlay(ctx, cur_f)
+                            if ov is not None and ov.kind == "paid_hazard_subcard":
+                                await self._trip_paid_hazard_breaker(ctx, cur_f, ov.detail or "购买💎")
+                            _publish_output(scan)
+                            return TaskExecutionDraft.degraded(
+                                "点击「前往」后延迟切离海图且未能返回联盟情报海图，转局部任务降级交由 exit_gate 规范撤退",
+                                claimed_made_progress=bool(evidences),
+                                action_evidences=evidences,
+                                event=self._build_summary_event(
+                                    claimed=claimed_total,
+                                    dispatched=dispatched_total,
+                                    warnings=warnings,
+                                    pure_claim_mode=pure_claim_mode,
+                                ),
+                            )
+                        map_frame = returned_late
+                        scan = scan_radar_map(ctx, map_frame)
                     _io.raise_if_interrupted(ctx)
                     if ctx.should_preempt():
                         _publish_output(scan)

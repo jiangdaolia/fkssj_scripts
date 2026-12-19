@@ -1422,3 +1422,93 @@ async def test_e2e_unnavigable_go_button_skips_cleanly_without_repeating_across_
     assert isinstance(out, WorldRadarOutput)
     assert any("探查" in note and "停留在海图" in note for note in out.skipped_notes)
     bundle.raw_input.assert_no_forbidden_clicks(STORE.calibration)
+
+
+@pytest.mark.asyncio
+async def test_e2e_delayed_go_transition_from_radar_bottom_card_retries_settle_and_dispatches(
+    tmp_path: Path,
+) -> None:
+    """实机竞态回归：点「前往」后游戏切图慢半拍，首帧仍为 `radar_bottom_card`，
+    稳态重抓后再切到世界目标弹窗时，须正常派兵而绝不误判为死图钉。"""
+
+    class _DelayedGoSim(_RadarWorldSimulator):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._pending_popup_renders = 0
+            self._delayed_pin: SimPin | None = None
+
+        def on_click(self, x: float, y: float, label: str) -> None:
+            if "world_radar:go:" in label and self.selected_pin is not None:
+                self._delayed_pin = self.selected_pin
+                self._pending_popup_renders = 1  # 首帧保持 radar_bottom_card，第 2 帧切入 popup
+                return
+            super().on_click(x, y, label)
+
+        def render_frame(self) -> tuple[str, np.ndarray]:
+            if self._delayed_pin is not None:
+                if self._pending_popup_renders > 0:
+                    self._pending_popup_renders -= 1
+                else:
+                    self.active_popup_pin = self._delayed_pin
+                    self.selected_pin = None
+                    self._delayed_pin = None
+                    self.screen = "popup"
+            return super().render_frame()
+
+    sim = _DelayedGoSim(
+        pins=[SimPin(545, 760, RadarQuality.BLUE, "box", RadarPinState.IDLE, "打捞宝箱", cta_word="打捞")],
+        fleets=[SimFleet("舰队一", "180.00万", "空闲中")],
+        gasoline=300_000,
+        refresh_text="下次刷新时间 02:00:00",
+    )
+    from dataclasses import replace
+
+    _, runner, ctx, bundle, _ = _mount_sim(tmp_path, sim)
+    # 模拟真机非零稳态等待（FakeClock 瞬时推进）
+    ctx.tuning = replace(ctx.tuning, post_click_settle_s=0.05)
+    rep = await runner.run_task(WORLD_RADAR_TASK_ID, ctx)
+    assert rep.ok is True
+    assert sim.dispatch_order == ["打捞宝箱(blue,k=1)"]
+    bundle.raw_input.assert_no_forbidden_clicks(STORE.calibration)
+
+
+@pytest.mark.asyncio
+async def test_e2e_collapse_bottom_card_after_late_world_transition_recovers_without_zero_pin_exit(
+    tmp_path: Path,
+) -> None:
+    """实机竞态回归：若点「前往」后一直滞留海图直到点 `collapse_bottom_card` 瞬间才切到大地图弹窗，
+    收底卡后须验真仍在海图；发现已切出大地图时须先切回海图再扫，绝不误扫大地图为 0 图钉提前退出。"""
+
+    class _VeryLateGoSim(_RadarWorldSimulator):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._late_pin: SimPin | None = None
+
+        def on_click(self, x: float, y: float, label: str) -> None:
+            if "world_radar:go:" in label and self.selected_pin is not None and self.selected_pin.bottom_title == "探查敌城":
+                self._late_pin = self.selected_pin
+                return
+            if label == "world_radar:collapse_bottom_card" and self._late_pin is not None:
+                # 就在收底卡瞬间，游戏延迟完成了向世界大地图弹窗的切换
+                self.active_popup_pin = self._late_pin
+                self.selected_pin = None
+                self._late_pin = None
+                self.screen = "popup"
+                return
+            super().on_click(x, y, label)
+
+    sim = _VeryLateGoSim(
+        pins=[
+            SimPin(300, 940, RadarQuality.BLUE, "horn", RadarPinState.IDLE, "探查敌城", cta_word="探查", popup_style="city_ring"),
+            SimPin(545, 760, RadarQuality.BLUE, "box", RadarPinState.IDLE, "打捞宝箱", cta_word="打捞"),
+        ],
+        fleets=[SimFleet("舰队一", "180.00万", "空闲中")],
+        gasoline=300_000,
+        refresh_text="下次刷新时间 02:00:00",
+    )
+    _, runner, ctx, bundle, _ = _mount_sim(tmp_path, sim)
+    rep = await runner.run_task(WORLD_RADAR_TASK_ID, ctx)
+    assert rep.ok is True
+    # 绝不能因为第 1 枚竞态就把大地图误扫成 0 图钉提前退出，第 2 枚「打捞宝箱」必须正常派出
+    assert sim.dispatch_order == ["打捞宝箱(blue,k=1)"]
+    bundle.raw_input.assert_no_forbidden_clicks(STORE.calibration)
