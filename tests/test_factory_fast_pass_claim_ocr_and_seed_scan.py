@@ -396,3 +396,10 @@ def test_collect_short_non_empty_buildings_includes_exact_300s_and_supports_excl
     short_list = _collect_short_non_empty_buildings(rt)
     assert short_list == ["药品厂", "家具作坊"]
     assert _collect_short_non_empty_buildings(rt, exclude_buildings={"药品厂"}) == ["家具作坊"]
+
+
+def test_parse_factory_title_tolerates_floating_toast_prefix_noise() -> None:
+    """实机浮窗收获提示重叠工厂标题区时（如 `粗纸 x1 家具作坊 4级`、`日海藻汁X7 建材/3级`），仍能稳健识别常驻工厂名与等级。"""
+    assert fac.parse_factory_title([OcrLine("可深几ス 玩具厂3级", 0.9)])[:2] == ("玩具厂", 3)
+    assert fac.parse_factory_title([OcrLine("粗纸 x1 家具作坊 4级", 0.9)])[:2] == ("家具作坊", 4)
+    assert fac.parse_factory_title([OcrLine("日海藻汁X7 建材/3级", 0.9)])[:2] == ("建材厂", 3)

@@ -1755,6 +1755,31 @@ def _withdraw_factory_panel_common(
         RED_BACK_PT[1],
         label=close_label,
     )
+    if _is_live_rhythm_fac(ctx):
+        # 真机工厂面板关闭动画需 ~0.35~0.5s，确认退回干净 HUD 再交还内核 exit_gate，避免重复点击红返误触发降级
+        for _wait_idx in range(5):
+            post_close = capture_frame(ctx)  # type: ignore[arg-type]
+            if _is_frame_clean_hud_fac(ctx, post_close):
+                return
+            sleep_interruptible(ctx, 0.15)  # type: ignore[arg-type]
+        retry_frame = capture_frame(ctx)  # type: ignore[arg-type]
+        if _is_frame_clean_hud_fac(ctx, retry_frame):
+            return
+        if _dismiss_shortage_modal_fac(ctx, retry_frame, label=shortage_label):
+            after_retry = capture_frame(ctx)  # type: ignore[arg-type]
+            if _is_frame_clean_hud_fac(ctx, after_retry):
+                return
+        _safe_click_fac(
+            ctx,
+            RED_BACK_PT[0],
+            RED_BACK_PT[1],
+            label=f"{close_label}_retry",
+        )
+        for _wait_idx in range(4):
+            post_retry = capture_frame(ctx)  # type: ignore[arg-type]
+            if _is_frame_clean_hud_fac(ctx, post_retry):
+                return
+            sleep_interruptible(ctx, 0.15)  # type: ignore[arg-type]
 
 
 def _claim_visible_bubble_before_leave_fac(

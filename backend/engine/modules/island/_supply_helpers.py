@@ -290,8 +290,14 @@ def parse_factory_title(lines: list[OcrLine]) -> tuple[str | None, int | None, s
     official = normalize_factory_to_official(name_part)
     if official in FACTORY_OFFICIAL_TO_SHORT:
         return official, level, raw
-    # 单字 OCR 抖动容错（如 `金属/2级`、`衣作物厨房 3级`）：仅在显式匹配到等级且与 15 座常驻官方名存在唯一 1 字差异时生效
+    # 浮窗收获提示重叠标题区容错（如 `粗纸 x1 家具作坊 4级`、`可深几ス 玩具厂3级`、`日海藻汁X7 建材/3级`）：
+    # 仅在显式匹配到等级时，依次尝试唯一官方子串命中与按空格切分尾词的单字编辑距离 <= 1 容错
     if level is not None and len(name_part) >= 3:
+        sub_matches = [
+            cand for cand in FACTORY_OFFICIAL_TO_SHORT if cand in name_part
+        ]
+        if len(sub_matches) == 1:
+            return sub_matches[0], level, raw
         candidates = [
             cand
             for cand in FACTORY_OFFICIAL_TO_SHORT
@@ -299,6 +305,21 @@ def parse_factory_title(lines: list[OcrLine]) -> tuple[str | None, int | None, s
         ]
         if len(candidates) == 1:
             return candidates[0], level, raw
+        for token in reversed(name_part.split()):
+            clean_tok = token.strip()
+            if len(clean_tok) < 2:
+                continue
+            tok_official = normalize_factory_to_official(clean_tok)
+            if tok_official in FACTORY_OFFICIAL_TO_SHORT:
+                return tok_official, level, raw
+            if len(clean_tok) >= 3:
+                tok_cands = [
+                    cand
+                    for cand in FACTORY_OFFICIAL_TO_SHORT
+                    if _edit_distance_le_one(clean_tok, cand)
+                ]
+                if len(tok_cands) == 1:
+                    return tok_cands[0], level, raw
     return None, level, raw
 
 

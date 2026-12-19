@@ -586,31 +586,48 @@ async def exit_gather_subscene_to_clean_hud(
 
     post_back_frame = capture_frame(ctx)
     settlement_dismissed = False
+    is_live_clock = not bool(getattr(ports.clock, "is_virtual", False))
     hud_check = ports.vision.check_clean_hud(post_back_frame.frame_bgr)
     if not hud_check.is_clean_hud:
-        header_txt = "".join(
-            line.text.strip()
-            for line in ocr_roi(
-                ctx, post_back_frame, MODAL_HEADER_ROI, roi_name="modal_header"
+        max_exit_polls = 10 if is_live_clock else 1
+        for poll_idx in range(max_exit_polls):
+            if poll_idx > 0:
+                sleep_interruptible(ctx, 0.40)
+                post_back_frame = capture_frame(ctx)
+                hud_check = ports.vision.check_clean_hud(post_back_frame.frame_bgr)
+                if hud_check.is_clean_hud:
+                    break
+            header_txt = "".join(
+                line.text.strip()
+                for line in ocr_roi(
+                    ctx, post_back_frame, MODAL_HEADER_ROI, roi_name="modal_header"
+                )
             )
-        )
-        footer_txt = "".join(
-            line.text.strip()
-            for line in ocr_roi(
-                ctx, post_back_frame, MODAL_FOOTER_ROI, roi_name="modal_footer"
+            footer_txt = "".join(
+                line.text.strip()
+                for line in ocr_roi(
+                    ctx, post_back_frame, MODAL_FOOTER_ROI, roi_name="modal_footer"
+                )
             )
-        )
-        combined = f"{header_txt} {footer_txt}"
-        if any(kw in combined for kw in GATHER_SETTLEMENT_KEYWORDS):
-            safe_click(
-                ctx,
-                GATHER_SETTLEMENT_DISMISS_PT[0],
-                GATHER_SETTLEMENT_DISMISS_PT[1],
-                label=f"gather:{spec.config_key}:dismiss_settlement",
-                safe_radius_px=4.0,
-                settle_s=exit_settle_s,
-            )
-            settlement_dismissed = True
+            combined = f"{header_txt} {footer_txt}"
+            if any(kw in combined for kw in GATHER_SETTLEMENT_KEYWORDS):
+                safe_click(
+                    ctx,
+                    GATHER_SETTLEMENT_DISMISS_PT[0],
+                    GATHER_SETTLEMENT_DISMISS_PT[1],
+                    label=f"gather:{spec.config_key}:dismiss_settlement",
+                    safe_radius_px=4.0,
+                    settle_s=exit_settle_s,
+                )
+                settlement_dismissed = True
+                if is_live_clock:
+                    for _w in range(5):
+                        chk_f = capture_frame(ctx)
+                        if ports.vision.check_clean_hud(chk_f.frame_bgr).is_clean_hud:
+                            post_back_frame = chk_f
+                            break
+                        sleep_interruptible(ctx, 0.25)
+                break
 
     clean_hud_frame: CapturedFrame
     if ctx.verify_hud_on_gather_return and ctx.safety is not None:
@@ -803,6 +820,8 @@ async def _navigate_for_unit_entry(
     raise_if_interrupted(ctx)  # type: ignore[arg-type]
     ports = require_ports(ctx)  # type: ignore[arg-type]
 
+    is_live_clock = not bool(getattr(ports.clock, "is_virtual", False))
+
     # Step 1: 干净 HUD 点左侧原料栏 (95, 340) 打开「资源储量」并校验标题
     _click_with_tuning(
         ctx,
@@ -812,13 +831,55 @@ async def _navigate_for_unit_entry(
         safe_radius_px=4.0,
     )
     storage_frame = capture_frame(ctx)  # type: ignore[arg-type]
-    storage_title_lines = ocr_roi(
-        ctx,  # type: ignore[arg-type]
-        storage_frame,
-        RESOURCE_STORAGE_TITLE_ROI,
-        roi_name="resource_storage_title",
+    storage_title_text = "".join(
+        line.text.strip()
+        for line in ocr_roi(
+            ctx,  # type: ignore[arg-type]
+            storage_frame,
+            RESOURCE_STORAGE_TITLE_ROI,
+            roi_name="resource_storage_title",
+        )
     )
-    storage_title_text = "".join(line.text.strip() for line in storage_title_lines)
+    if "资源储量" not in storage_title_text and is_live_clock:
+        # 真机弹窗展开耗时 ~0.3~0.6s，轮询等待；若仍停在干净 HUD（首击被前序关闭动画吞掉），补点 1 次原料栏
+        for _wait_s1 in range(4):
+            sleep_interruptible(ctx, 0.25)  # type: ignore[arg-type]
+            storage_frame = capture_frame(ctx)  # type: ignore[arg-type]
+            storage_title_text = "".join(
+                line.text.strip()
+                for line in ocr_roi(
+                    ctx,  # type: ignore[arg-type]
+                    storage_frame,
+                    RESOURCE_STORAGE_TITLE_ROI,
+                    roi_name="resource_storage_title",
+                )
+            )
+            if "资源储量" in storage_title_text:
+                break
+        if "资源储量" not in storage_title_text and ports.vision.check_clean_hud(
+            storage_frame.frame_bgr
+        ).is_clean_hud:
+            _click_with_tuning(
+                ctx,
+                RESOURCE_STORAGE_OPEN_PT[0],
+                RESOURCE_STORAGE_OPEN_PT[1],
+                label=f"gather:{spec.config_key}:open_resource_storage_retry",
+                safe_radius_px=4.0,
+            )
+            for _wait_s1_r in range(4):
+                storage_frame = capture_frame(ctx)  # type: ignore[arg-type]
+                storage_title_text = "".join(
+                    line.text.strip()
+                    for line in ocr_roi(
+                        ctx,  # type: ignore[arg-type]
+                        storage_frame,
+                        RESOURCE_STORAGE_TITLE_ROI,
+                        roi_name="resource_storage_title",
+                    )
+                )
+                if "资源储量" in storage_title_text:
+                    break
+                sleep_interruptible(ctx, 0.25)  # type: ignore[arg-type]
     if "资源储量" not in storage_title_text:
         return None, "点击原料栏后未识别到「资源储量」标题"
 
@@ -847,10 +908,35 @@ async def _navigate_for_unit_entry(
         ("获取途径" not in go_get_title)
         and ("前往" not in go_get_btn_text)
         and ("前往" not in go_get_title)
+        and is_live_clock
+    ):
+        for _wait_s2 in range(4):
+            sleep_interruptible(ctx, 0.25)  # type: ignore[arg-type]
+            go_get_frame = capture_frame(ctx)  # type: ignore[arg-type]
+            go_get_title = "".join(
+                line.text.strip()
+                for line in ocr_roi(
+                    ctx, go_get_frame, GO_GET_TITLE_ROI, roi_name="go_get_modal_title"  # type: ignore[arg-type]
+                )
+            )
+            go_get_btn_text = "".join(
+                line.text.strip()
+                for line in ocr_roi(
+                    ctx, go_get_frame, GO_GET_BTN_ROI, roi_name="go_get_btn"  # type: ignore[arg-type]
+                )
+            )
+            if (
+                ("获取途径" in go_get_title)
+                or ("前往" in go_get_btn_text)
+                or ("前往" in go_get_title)
+            ):
+                break
+    if (
+        ("获取途径" not in go_get_title)
+        and ("前往" not in go_get_btn_text)
+        and ("前往" not in go_get_title)
     ):
         return None, "点击安全行「获取」后未识别到「获取途径」或「前往」锚点"
-
-    is_live_clock = not bool(getattr(ports.clock, "is_virtual", False))
 
     # Step 3: 点击第 1 行蓝色「前往」左中安全点 (715, 768) 居中目标设施（显式豁免白色引导手）
     _click_with_tuning(
@@ -1208,7 +1294,7 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
             if closed_storage:
                 return
 
-        # 统一点击左下红返回 (65, 1515)，若弹出「恭喜获得」结算层则按需点安全空白 (560, 1545) 关闭
+        # 统一点击左下红返回 (65, 1515)，若弹出「恭喜获得」结算层（含潜水过场 LOADING 后延迟弹出）则点安全空白 (560, 1545) 关闭
         _click_with_tuning(
             ctx,
             GATHER_SUBSCENE_RED_BACK_PT[0],
@@ -1217,32 +1303,44 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
             safe_radius_px=4.0,
             settle_s=self._exit_settle_s,
         )
-        post_back_frame = capture_frame(ctx)  # type: ignore[arg-type]
-        if ports.vision.check_clean_hud(post_back_frame.frame_bgr).is_clean_hud:
-            return
+        is_live_clock = not bool(getattr(ports.clock, "is_virtual", False))
+        max_exit_polls = 10 if is_live_clock else 1
+        for poll_idx in range(max_exit_polls):
+            if poll_idx > 0:
+                sleep_interruptible(ctx, 0.40)  # type: ignore[arg-type]
+            post_back_frame = capture_frame(ctx)  # type: ignore[arg-type]
+            if ports.vision.check_clean_hud(post_back_frame.frame_bgr).is_clean_hud:
+                return
 
-        header_txt = "".join(
-            line.text.strip()
-            for line in ocr_roi(
-                ctx, post_back_frame, MODAL_HEADER_ROI, roi_name="modal_header"  # type: ignore[arg-type]
+            header_txt = "".join(
+                line.text.strip()
+                for line in ocr_roi(
+                    ctx, post_back_frame, MODAL_HEADER_ROI, roi_name="modal_header"  # type: ignore[arg-type]
+                )
             )
-        )
-        footer_txt = "".join(
-            line.text.strip()
-            for line in ocr_roi(
-                ctx, post_back_frame, MODAL_FOOTER_ROI, roi_name="modal_footer"  # type: ignore[arg-type]
+            footer_txt = "".join(
+                line.text.strip()
+                for line in ocr_roi(
+                    ctx, post_back_frame, MODAL_FOOTER_ROI, roi_name="modal_footer"  # type: ignore[arg-type]
+                )
             )
-        )
-        combined = f"{header_txt} {footer_txt}"
-        if any(kw in combined for kw in GATHER_SETTLEMENT_KEYWORDS):
-            _click_with_tuning(
-                ctx,
-                GATHER_SETTLEMENT_DISMISS_PT[0],
-                GATHER_SETTLEMENT_DISMISS_PT[1],
-                label=f"gather:{self.nav_spec.config_key}:dismiss_settlement",
-                safe_radius_px=4.0,
-                settle_s=self._exit_settle_s,
-            )
+            combined = f"{header_txt} {footer_txt}"
+            if any(kw in combined for kw in GATHER_SETTLEMENT_KEYWORDS):
+                _click_with_tuning(
+                    ctx,
+                    GATHER_SETTLEMENT_DISMISS_PT[0],
+                    GATHER_SETTLEMENT_DISMISS_PT[1],
+                    label=f"gather:{self.nav_spec.config_key}:dismiss_settlement",
+                    safe_radius_px=4.0,
+                    settle_s=self._exit_settle_s,
+                )
+                if is_live_clock:
+                    for _w in range(5):
+                        chk_f = capture_frame(ctx)  # type: ignore[arg-type]
+                        if ports.vision.check_clean_hud(chk_f.frame_bgr).is_clean_hud:
+                            return
+                        sleep_interruptible(ctx, 0.25)  # type: ignore[arg-type]
+                return
 
     async def post_withdraw_sync(
         self,
