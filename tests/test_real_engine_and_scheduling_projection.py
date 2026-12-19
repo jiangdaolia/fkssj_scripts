@@ -722,7 +722,12 @@ async def test_real_execution_engine_explicit_capabilities_cross_engine_rebind_z
             assert len(cap_data["demandSources"]) == 12
             assert len(cap_data["logCards"]) == 25
             assert set(cap_data["logCards"].keys()) == set(DEFAULT_25_CARD_MODULES)
-            assert cap_data["tabs"]["welfare"]["status"] == "partial"
+            assert cap_data["tabs"]["welfare"]["status"] == "connected"
+            assert cap_data["sections"]["welfare:激励广告"] == "connected"
+            assert cap_data["logCards"]["福利"] == "connected"
+            assert cap_data["logCards"]["英雄"] == "unimplemented"
+            assert cap_data["logCards"]["藏品"] == "unimplemented"
+            assert cap_data["logCards"]["闯关"] == "unimplemented"
             assert cap_data["tabs"]["island"]["status"] == "partial"
             assert cap_data["tabs"]["battle"]["status"] == "partial"
             assert cap_data["tabs"]["guild"]["status"] == "partial"
