@@ -84,6 +84,7 @@ from backend.engine.modules.island._factory_stock_scan import (
     scan_factory_green_cells_with_badge_digits,
 )
 from backend.engine.modules.island._supply_helpers import (
+    FACTORY_TITLE_ROI,
     RED_BACK_PT,
     SHORTAGE_MODAL_CLOSE_X_PT,
     capture_frame,
@@ -91,6 +92,7 @@ from backend.engine.modules.island._supply_helpers import (
     live_now_ms,
     ocr_roi,
     parse_duration_seconds,
+    parse_factory_title,
     reset_stage1_equip_camera,
     parse_named_counts,
     pause_instant_craft,
@@ -109,7 +111,6 @@ from backend.engine.scheduling_projector import SchedulingProjection
 from backend.engine.recipe_dag import (
     CANONICAL_CROP_ORDER,
     DEFAULT_INSTANT_CRAFT_THRESHOLD_SECONDS,
-    FACTORY_OFFICIAL_TO_SHORT,
     GATHERABLE_RAW_MATERIALS,
     RecipeNode,
     compute_idle_farm_crop_gaps,
@@ -136,7 +137,6 @@ FACTORY_PREV_ARROW_PT: tuple[float, float] = (42.0, 395.0)
 FACTORY_NEXT_ARROW_PT: tuple[float, float] = (852.0, 395.0)
 FACTORY_CLAIMABLE_PT: tuple[float, float] = (720.0, 580.0)
 
-FACTORY_TITLE_ROI: tuple[int, int, int, int] = (200, 710, 700, 795)
 FACTORY_CLAIMABLE_ROI: tuple[int, int, int, int] = (620, 560, 840, 690)
 FACTORY_DETAIL_ROI: tuple[int, int, int, int] = (220, 1260, 500, 1440)
 FACTORY_INGREDIENTS_ROI: tuple[int, int, int, int] = (460, 1260, 860, 1445)
@@ -174,56 +174,6 @@ DEFAULT_FACTORY_QUEUE_CAPACITY = 6
 MAX_IDLE_INSTANT_PER_BUILDING = 10
 MAX_PROBE_ITEM_NO_CHANGE_RETRIES = 2
 MAX_RING_NAV_FAIL_RETRIES = 2
-
-
-def _edit_distance_le_one(a: str, b: str) -> bool:
-    """判断两字符串编辑距离是否恰好为 1（用于工厂标题 N 级单字 OCR 抖动唯一容错）。"""
-    if a == b:
-        return False
-    la, lb = len(a), len(b)
-    if abs(la - lb) > 1:
-        return False
-    if la == lb:
-        return sum(1 for ca, cb in zip(a, b) if ca != cb) == 1
-    shorter, longer = (a, b) if la < lb else (b, a)
-    i = j = diffs = 0
-    while i < len(shorter) and j < len(longer):
-        if shorter[i] == longer[j]:
-            i += 1
-            j += 1
-        else:
-            diffs += 1
-            if diffs > 1:
-                return False
-            j += 1
-    return True
-
-
-def parse_factory_title(lines: list[OcrLine]) -> tuple[str | None, int | None, str]:
-    """解析生产建筑面板标题（如 `玩具厂 1级` / `军工厂 1级`），返回 `(official_name | None, level, raw_text)`。"""
-    raw = " ".join(line.text.strip() for line in lines if line.text.strip()).strip()
-    if not raw:
-        return None, None, ""
-    level: int | None = None
-    lv_m = re.search(r"(?:LV\.?\s*(\d+)|(\d+)\s*级)", raw, flags=re.IGNORECASE)
-    if lv_m:
-        level = int(lv_m.group(1) or lv_m.group(2))
-    name_part = re.sub(
-        r"(?:LV\.?\s*\d+|\d+\s*级)", "", raw, flags=re.IGNORECASE
-    ).strip()
-    official = normalize_factory_to_official(name_part)
-    if official in FACTORY_OFFICIAL_TO_SHORT:
-        return official, level, raw
-    # 单字 OCR 抖动容错（如 `金属/2级`、`衣作物厨房 3级`）：仅在显式匹配到等级且与 15 座常驻官方名存在唯一 1 字差异时生效
-    if level is not None and len(name_part) >= 3:
-        candidates = [
-            cand
-            for cand in FACTORY_OFFICIAL_TO_SHORT
-            if _edit_distance_le_one(name_part, cand)
-        ]
-        if len(candidates) == 1:
-            return candidates[0], level, raw
-    return None, level, raw
 
 
 def parse_factory_detail_stock(lines: list[OcrLine]) -> dict[str, int]:
@@ -2288,14 +2238,30 @@ class FactoryCollectTask(BaseAutonomousTask):
                 )
             sc_stock = dict(state.dynamic.stock)
             _merge_hud_basic_materials_into_inventory_fac(ctx, sc_stock)
+            sc_caps: dict[str, int] = {}
+            for b_name, f_snap in sc_factories.items():
+                if f_snap.stock_cap is not None and f_snap.stock_cap > 0:
+                    sc_caps[b_name] = int(f_snap.stock_cap)
+            ledger_seed_cap = (
+                getattr(ctx.ledger, "seed_stock_cap", None)
+                if ctx.ledger is not None
+                else None
+            )
+            sc_seed_cap = sc_caps.get("选种厂") or (
+                int(ledger_seed_cap)
+                if isinstance(ledger_seed_cap, int) and ledger_seed_cap > 0
+                else None
+            )
+            if sc_seed_cap is not None and "选种厂" not in sc_caps:
+                sc_caps["选种厂"] = sc_seed_cap
             snapshot_fact_sc = {
                 "factories": sc_factories,
                 "visited_buildings": tuple(state.dynamic.buildings.keys()),
                 "observed_instant_items": frozenset(prior_observed_set),
                 "free_slots_by_building": sc_free_slots,
                 "unlocked_items_by_building": sc_unlocked,
-                "stock_cap_by_building": {},
-                "seed_stock_cap": None,
+                "stock_cap_by_building": sc_caps,
+                "seed_stock_cap": sc_seed_cap,
                 "instant_restocked": {},
                 "short_circuited": True,
                 "nextWakeupMs": ps.get("next_wakeup_ms"),
@@ -3154,6 +3120,7 @@ class SeedFactoryQueueExecutionResult:
     queue_full_hit: bool = False
     preempted: bool = False
     last_selected_item: str | None = None
+    queued_slot_sequence: tuple[str, ...] = ()
 
 
 def execute_seed_factory_three_tier_plan(
@@ -3200,6 +3167,7 @@ def execute_seed_factory_three_tier_plan(
     no_change_cap = max(1, int(max_consecutive_no_change))
 
     queued_total: dict[str, int] = {}
+    queued_slot_seq: list[str] = []
     inst_mandatory: dict[str, int] = {}
     inst_idle: dict[str, int] = {}
     long_mandatory: dict[str, int] = {}
@@ -3343,6 +3311,7 @@ def execute_seed_factory_three_tier_plan(
                 else:
                     long_idle[entry.seed] = long_idle.get(entry.seed, 0) + produced
                 queued_total[entry.seed] = queued_total.get(entry.seed, 0) + produced
+                queued_slot_seq.append(entry.seed)
                 long_queued_items.add(entry.seed)
 
             if ctx.should_preempt():
@@ -3366,6 +3335,7 @@ def execute_seed_factory_three_tier_plan(
         queue_full_hit=queue_full_hit,
         preempted=preempted,
         last_selected_item=last_selected_item,
+        queued_slot_sequence=tuple(queued_slot_seq),
     )
 
 

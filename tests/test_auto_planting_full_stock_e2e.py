@@ -1300,14 +1300,14 @@ def test_e2e_path_c_standalone_runner_and_cli_self_contained_loop(
     assert sim_dry.screen == "hud"
     _assert_global_safety_audit(sim_dry.bundle, tpl_store)
 
-    # --- C2：CLI 默认沙盒 + --inject-demands（领种建账 -> 农田混种请求作物排最先 -> 选种厂三层回填 -> 零触碰其余 12 厂 -> 零污染生产库）---
+    # --- C2：CLI 默认沙盒 + --inject-demands（纯农田解耦：自动补跑收割 -> 农田混种请求作物排最先 -> 零触碰全部 15 座工厂含选种厂 -> 零污染生产库）---
     sim_sandbox = _AutoPlantingWorldSimulator(
         tpl_store,
         unlocked_crops=("小麦", "玉米", "土豆", "番茄"),
         # 小麦库存最低(5)，但 --inject-demands 注入 番茄=10 -> 番茄必须排最先播 2 块！
         crop_stock={"小麦": 5, "玉米": 20, "土豆": 30, "番茄": 0},
-        seed_stock={"小麦种子": 2, "玉米种子": 2, "土豆种子": 2, "番茄种子": 1},
-        claimable_seeds={"番茄种子": 1},  # 选种厂待领 1 颗番茄种子 -> 领种建账后共 2 颗刚好播 2 块！
+        seed_stock={"小麦种子": 2, "玉米种子": 2, "土豆种子": 2, "番茄种子": 2},
+        claimable_seeds={"番茄种子": 1},  # 选种厂待领气泡由工厂模块管理，农田单跑绝不越权触碰
         seed_stock_cap=50,
         oasis_seeds=399_400,
         total_plots=4,
@@ -1336,8 +1336,9 @@ def test_e2e_path_c_standalone_runner_and_cli_self_contained_loop(
     assert payload_sb["ok"] is True
     assert payload_sb["sandboxed"] is True
     assert "island.farm:harvest" in payload_sb["autoRanDependencies"]
-    # 1) 领种建账生效：选种厂待领番茄种子被领取
-    assert sim_sandbox.seed_claimed_history == [{"番茄种子": 1}]
+    # 1) 农田与选种厂彻底解耦：绝不跨界进入或领取选种厂
+    assert sim_sandbox.seed_claimed_history == []
+    assert sim_sandbox.seed_queued_history == []
     # 2) --inject-demands 严格将番茄排最先播种（尽管小麦库存=5 比其他作物低，番茄仍排前两块！）
     assert sim_sandbox.planted_history[:2] == ["番茄", "番茄"], sim_sandbox.planted_history
     assert len(sim_sandbox.planted_history) == 4
@@ -1345,13 +1346,11 @@ def test_e2e_path_c_standalone_runner_and_cli_self_contained_loop(
     for dx, dy in sim_sandbox.plant_drop_points:
         assert abs(dx - FARM_SELECTED_PLOT_CENTER_PT[0]) <= 2.0
         assert abs(dy - FARM_SELECTED_PLOT_CENTER_PT[1]) <= 2.0
-    # 4) 农田播完后自动回填选种厂空槽（6 槽三层回填）
-    assert len(sim_sandbox.seed_queued_history) == 6
-    # 5) 严格断言零触碰另外 12 座生产建筑（及兵工厂/农作物厨房）：所有业务点击仅发生在选种厂！
+    # 4) 严格断言零触碰任何生产建筑（含选种厂与另外 12 座厂）
     touched_buildings = set(sim_sandbox.factory_business_clicks_by_building.keys())
-    assert touched_buildings == {"选种厂"}, f"误触非选种厂建筑: {touched_buildings}"
+    assert touched_buildings == set(), f"农田单跑误触生产建筑: {touched_buildings}"
     assert not (touched_buildings & set(OTHER_12_REGULAR_FACTORIES))
-    # 6) 默认沙盒模式绝不污染生产库
+    # 5) 默认沙盒模式绝不污染生产库
     rt_before = prod_store.get_real_engine_runtime_state(aid)
     assert not rt_before.get("farmPlots")
     assert sim_sandbox.screen == "hud"
@@ -1392,7 +1391,7 @@ def test_e2e_path_c_standalone_runner_and_cli_self_contained_loop(
     assert payload_ps["persisted"] is True
     assert payload_ps["sandboxed"] is False
     assert sim_persist.planted_history[:2] == ["番茄", "番茄"]
-    assert set(sim_persist.factory_business_clicks_by_building.keys()) == {"选种厂"}
+    assert set(sim_persist.factory_business_clicks_by_building.keys()) == set()
 
     # 验证生产库 SQLite 已持久化 4 块 farmPlots 台账
     rt_persisted = prod_store.get_real_engine_runtime_state(aid)
@@ -1402,7 +1401,7 @@ def test_e2e_path_c_standalone_runner_and_cli_self_contained_loop(
     assert persisted_crops.count("番茄") >= 2
     _assert_global_safety_audit(sim_persist.bundle, tpl_store)
 
-    # 直接通过 StandaloneTaskRunner 校验同种 Z 字全扫（全部 4 块空地均只需播同一种作物）
+    # 直接通过 StandaloneTaskRunner 校验同种 Z 字全扫（全部 4 块空地均只需播同一种作物，且零触碰选种厂）
     sim_runner = _AutoPlantingWorldSimulator(
         tpl_store,
         unlocked_crops=("小麦",),
@@ -1428,7 +1427,7 @@ def test_e2e_path_c_standalone_runner_and_cli_self_contained_loop(
     assert report.ok is True
     assert sim_runner.z_sweep_crops == ["小麦"]
     assert sim_runner.planted_history == ["小麦", "小麦", "小麦", "小麦"]
-    assert set(sim_runner.factory_business_clicks_by_building.keys()) == {"选种厂"}
+    assert set(sim_runner.factory_business_clicks_by_building.keys()) == set()
     assert sim_runner.screen == "hud"
     _assert_global_safety_audit(sim_runner.bundle, tpl_store)
 

@@ -16,10 +16,10 @@ from backend.engine.factory_progress_ledger import (
     FactoryDailyCalibration,
     FactoryDynamicProgress,
 )
-from backend.engine.modules.island import _seed_factory as sf_mod
 from backend.engine.modules.island import factory as fac
 from backend.engine.modules.island._factory_stock_scan import (
     refresh_building_stock_after_claim,
+    scan_factory_green_cells_with_badge_digits,
 )
 from backend.engine.modules.island.factory_unified.click_ops import _FactoryRingNavigator
 from backend.engine.modules.island.factory_unified.loop import (
@@ -313,13 +313,30 @@ async def test_seed_factory_scan_uses_single_screen_badge_ocr_zero_slot_clicks(
         timestamp_s=1.0,
         frame_id="sf1",
     )
-    scan = await sf_mod._scan_seed_factory_panel(ctx, frame, level=5)
     ordered = fac.ordered_recipes_for_building(ctx.recipes, "选种厂")
-    assert scan["seed_stock"][ordered[0].item] == 18
-    assert scan["seed_stock"][ordered[1].item] == 24
-    assert scan["seed_stock"][ordered[2].item] == 9
-    assert scan["stock_cap"] == 50
-    assert scan["oasis_seed_owned"] == 1200
+    green_cells = fac.detect_unlocked_green_recipe_cells(img)
+    state = AccountFactoryProgressState(
+        account_id=1,
+        daily=FactoryDailyCalibration(day_key="2026-12-19"),
+        dynamic=FactoryDynamicProgress(),
+    )
+    raw_inventory: dict[str, int] = {}
+    scan = scan_factory_green_cells_with_badge_digits(
+        ctx,
+        frame,
+        official_name="选种厂",
+        ordered_recipes=ordered,
+        green_cells=green_cells,
+        level=5,
+        state=state,
+        raw_inventory=raw_inventory,
+        label_prefix="test_seed_scan",
+    )
+    assert scan.bldg_stock[ordered[0].item] == 18
+    assert scan.bldg_stock[ordered[1].item] == 24
+    assert scan.bldg_stock[ordered[2].item] == 9
+    assert scan.bldg_stock_cap == 50
+    assert scan.oasis_seed_observed == 1200
     assert len(bundle.raw_input.clicks) == 0
 
 

@@ -1,11 +1,11 @@
-"""工单 #127：选种厂三层产能分配纯领域规划器、island.factory:produce 接入与单座选种厂直连原语契约测试。
+"""工单 #127 与农田/选种厂解耦回归测试：选种厂三层产能分配规划器、island.factory:produce 统一接管与进度账本 0 点击跳检。
 
 覆盖范围（ADR-0017）：
 1. 三层排产顺序（刚性请求 -> 农田喂田 -> 全品类满仓）与低库存均衡轮流排产；
 2. 移出/留禁 disabledFactories 双态（满仓 vs 保护绿洲原种的逐种水位/缺种借用）；
 3. 未解锁灰格/满仓跳过、动态库存上限截断、至多 6 槽有界；
 4. island.factory:produce 选种厂排产分支（三层顺序、双态、满槽/绿洲原种不足静默收敛、灰格跳过）；
-5. 单座选种厂直连原语（仅 1 座建筑、干净主界面退出、硬黑名单审计、升级中静默收敛）；
+5. 选种厂纳入 factory_progress_ledger 动态层与 next_claim_at_ms 0 点击跳检（满槽跳过、到期唤醒、缺原种不误阻断）；
 6. 「工厂」卡片运行快照投射选种厂模式与三层排产明细。
 """
 
@@ -18,17 +18,17 @@ from typing import Any
 from backend.engine.core.context import CycleContext
 from backend.engine.core.registry import ModuleRegistry
 from backend.engine.core.runner import StandaloneTaskRunner
-from backend.engine.modules.island._seed_factory import (
-    SeedFactoryScanResult,
-    collect_and_scan_seed_factory_only,
-    produce_seed_factory_only,
-)
-from backend.engine.modules.island.farm import IslandFarmModule
+from backend.engine.factory_progress_bridge import resolve_factory_progress_state
+from backend.engine.factory_progress_ledger import BuildingQueueState
 from backend.engine.modules.island.factory import (
     FACT_BASIC_FIXED_REDUCTION,
     FACT_FACTORY_SNAPSHOT,
     IslandFactoryModule,
 )
+from backend.engine.modules.island.factory_unified.skip_gate import (
+    evaluate_produce_skip_decision,
+)
+from backend.engine.modules.island.farm import IslandFarmModule
 from backend.engine.pipeline_types import FactoryBuildingSnapshot
 from backend.engine.recipe_dag import CropNetGap
 from backend.engine.scheduling_projector import project_scheduling_config
@@ -457,102 +457,230 @@ def test_factory_card_projects_seed_factory_mode_and_plan() -> None:
 
 
 # ===========================================================================
-# 3. 单座选种厂直连原语
+# 3. 选种厂归口工厂进度账本动态层与 0 点击跳检（next_claim_at_ms）
 # ===========================================================================
 
 
-def _primitive_harness(cfg: dict[str, Any], *, ring: list[str]) -> Any:
+def test_seed_factory_records_dynamic_progress_and_enables_zero_click_skip_until_due() -> None:
+    """选种厂在 island.factory:produce 排满 6/6 后写入进度账本动态层与 next_claim_at_ms；
+    未到期时第 0 步 0 点击跳过并返回选种厂到期时间，到期后自动放行进厂收种。
+    """
+    cfg = _enable_factory(_cfg())
+    cfg["island"]["factory"]["disabledFactories"] = ["种子厂"]
+    cfg["island"]["factory"]["seedRestock"] = True
+    cfg["island"]["factory"]["seedStock"] = {"小麦种子": 6}
+    # 其余工厂全部禁用，仅保留选种厂参与检验
+    cfg["island"]["factory"]["disabledFactories"] = [
+        "金属厂", "材料厂", "建材厂", "切鱼厂", "海水厂", "海产厨房",
+        "服装作坊", "家具作坊", "玩具厂", "日用品厂", "饰品厂", "药品厂",
+        "军工厂", "农作物厨房", "种子厂",
+    ]
+    factories = {
+        "选种厂": FactoryBuildingSnapshot(
+            official_name="选种厂",
+            short_name="种子厂",
+            level=5,
+            stock={"小麦种子": 0},
+            in_progress={},
+            queue_occupied=0,
+            queue_capacity=6,
+            free_slots=6,
+            stock_cap=50,
+        )
+    }
+    harness, unit, runner, snap, init_stock = _produce_harness(
+        cfg,
+        factories=factories,
+        unlocked_by_building={"选种厂": ["小麦种子"]},
+        init_stock={"绿洲原种": 100_000, "小麦种子": 0},
+    )
+    rep = asyncio.run(
+        runner.run_task_unit(
+            unit,
+            harness.ctx,
+            inject_stock=init_stock,
+            inject_facts={
+                FACT_FACTORY_SNAPSHOT: snap,
+                FACT_BASIC_FIXED_REDUCTION: {"fixedReductionSeconds": 0, "calibrated": True},
+            },
+        )
+    )
+    assert rep.ok is True
+
+    state = resolve_factory_progress_state(harness.ctx)
+    assert state.dynamic.calibrated is True
+    sf_dyn = state.dynamic.buildings.get("选种厂")
+    assert sf_dyn is not None
+    assert len(sf_dyn.queue_slots) == 6
+    assert all(s == "小麦种子" for s in sf_dyn.queue_slots)
+    assert sf_dyn.next_claim_at_ms is not None
+    assert sf_dyn.next_claim_at_ms > harness.ctx.now_ms()
+
+    # 未到期：第 0 步 0 点击跳过，且唤醒时间对齐选种厂 next_claim_at_ms
+    proj = project_scheduling_config(cfg)
+    skip_before = evaluate_produce_skip_decision(harness.ctx, state, proj=proj)
+    assert skip_before.should_skip is True
+    assert skip_before.short_circuit_kind == "progress_skip"
+    assert skip_before.next_wakeup_ms == sf_dyn.next_claim_at_ms
+
+    # 时间推进到到期后：不再跳过，触发进厂收种
+    harness.ctx.now_ms = lambda: int(sf_dyn.next_claim_at_ms) + 1000  # type: ignore[assignment]
+    skip_after = evaluate_produce_skip_decision(harness.ctx, state, proj=proj)
+    assert skip_after.should_skip is False
+
+
+def test_seed_factory_oasis_shortage_does_not_block_zero_click_skip() -> None:
+    """已观测到绿洲原种不足以生产计划中任何一颗种子时，选种厂不误阻断第 0 步 0 点击跳过。"""
+    cfg = _enable_factory(_cfg())
+    cfg["island"]["factory"]["disabledFactories"] = [
+        "金属厂", "材料厂", "建材厂", "切鱼厂", "海水厂", "海产厨房",
+        "服装作坊", "家具作坊", "玩具厂", "日用品厂", "饰品厂", "药品厂",
+        "军工厂", "农作物厨房", "种子厂",
+    ]
+    cfg["island"]["factory"]["seedRestock"] = True
+    cfg["island"]["factory"]["seedStock"] = {"番茄种子": 10}
+    factories = {
+        "选种厂": FactoryBuildingSnapshot(
+            official_name="选种厂",
+            short_name="种子厂",
+            level=5,
+            stock={"番茄种子": 0},
+            in_progress={"番茄种子": 2},
+            queue_occupied=2,
+            queue_capacity=6,
+            free_slots=4,
+            stock_cap=50,
+        )
+    }
+    harness, _unit, _runner, _snap, _init_stock = _produce_harness(
+        cfg,
+        factories=factories,
+        unlocked_by_building={"选种厂": ["番茄种子"]},
+        init_stock={"绿洲原种": 500, "番茄种子": 0},
+    )
+    harness.ledger.set_inventory_snapshot(stock={"绿洲原种": 500, "番茄种子": 0})
+    state = resolve_factory_progress_state(harness.ctx)
+    now_ms = harness.ctx.now_ms()
+    state.dynamic.calibrated = True
+    state.dynamic.dirty_reason = None
+    state.dynamic.stock["绿洲原种"] = 500
+    state.dynamic.stock["番茄种子"] = 0
+    state.daily.unlocked_items_by_building["选种厂"] = ("番茄种子",)
+    state.dynamic.buildings["选种厂"] = BuildingQueueState(
+        official_name="选种厂",
+        queue_slots=("番茄种子", "番茄种子"),
+        slot1_remaining_s=1800.0,
+        recorded_at_ms=now_ms,
+        queue_capacity=6,
+        level=5,
+        next_claim_at_ms=now_ms + 1_800_000,
+    )
+    proj = project_scheduling_config(cfg)
+    decision = evaluate_produce_skip_decision(harness.ctx, state, proj=proj)
+    assert decision.should_skip is True
+    assert decision.short_circuit_kind == "progress_skip"
+    assert decision.next_wakeup_ms == now_ms + 1_800_000
+
+
+def test_farm_seed_factory_flag_requires_factory_enabled_and_never_deadlocks_waiting() -> None:
+    """island.farm.seedFactory 语义收归工厂模块：关闭工厂总开关时，选种厂不启用排产且农田不死等 waiting_resource。"""
+    from backend.engine.core.contracts import TaskOutcomeStatus
+    from backend.engine.modules.island.farm import FACT_FARM_PLOTS
+    from backend.engine.pipeline_types import FarmHarvestSnapshot
+
+    cfg = _cfg()
+    cfg["island"]["factory"]["enabled"] = False
+    cfg["island"]["factory"]["produce"] = True
+    cfg["island"]["farm"]["enabled"] = True
+    cfg["island"]["farm"]["plantingEnabled"] = True
+    cfg["island"]["farm"]["plantMode"] = "demand"
+    cfg["island"]["farm"]["seedFactory"] = True
+
+    proj = project_scheduling_config(cfg)
+    assert proj.farm.use_seed_factory_on_shortage is True
+    assert proj.factory.seed_factory.farm_on_demand_seed_enabled is False
+    sf_policy = proj.factory.get_building("选种厂")
+    assert sf_policy is not None and sf_policy.produce_enabled is False
+
     tpl_store = VisionTemplateStore()
     hud_frame = synthesize_clean_hud_frame(tpl_store)
-    fac_frame = _make_factory_panel_frame(tpl_store)
-
-    mod = IslandFactoryModule()
-    reg = ModuleRegistry([mod])
-    ui = {"screen": "hud", "idx": 0}
+    reg = ModuleRegistry([IslandFarmModule(), IslandFactoryModule()])
+    unit = reg.get_task_unit("island.farm:replant")
+    assert unit is not None
     harness = build_contract_offline_context(
         frames=[("hud", hud_frame)],
         registry=reg,
         template_store=tpl_store,
         desired_config=cfg,
     )
-    orig_cap = harness.bundle.window.capture_frame
-    orig_click = harness.bundle.raw_input.click
-
-    def _cap():
-        base = orig_cap()
-        img = fac_frame if ui["screen"] == "factory" else hud_frame
-        return type(base)(
-            frame_bgr=img,
-            timestamp_s=base.timestamp_s,
-            frame_id=f"fac_{ui['idx']}" if ui["screen"] == "factory" else "hud",
-            geometry=base.geometry,
-            sidebar_expanded=False,
+    snap = FarmHarvestSnapshot(
+        enabled=True,
+        harvested_plots=0,
+        empty_plots=2,
+        crop_stock={"玉米": 0},
+        seed_stock={"玉米种子": 0},
+    )
+    rep = asyncio.run(
+        harness.runner.run_task_unit(
+            unit,
+            harness.ctx,
+            inject_stock={"玉米": 0, "玉米种子": 0, "绿洲原种": 10_000},
+            inject_demands={"玉米": 10},
+            inject_facts={FACT_FARM_PLOTS: snap},
         )
-
-    def _click(x: float, y: float, *, safe_radius_px=None, label: str = "") -> None:
-        orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
-        if "open_start_factory" in label:
-            ui["screen"] = "factory"
-            ui["idx"] = 0
-        elif "close_factory_panel" in label or "recover_shortage" in label:
-            ui["screen"] = "hud"
-        elif "factory_next_arrow" in label:
-            ui["idx"] = (ui["idx"] + 1) % len(ring)
-
-    def _ocr(_roi: Any, _fid: str | None, roi_name: str | None, _bbox: Any) -> list[OcrLine]:
-        if ui["screen"] != "factory":
-            return []
-        if roi_name == "factory_title":
-            return [OcrLine(f"{ring[ui['idx']]} 3级", 0.99)]
-        if roi_name == "factory_queue":
-            return [OcrLine("小麦种子: 2", 0.99)]
-        if roi_name == "factory_slot1_countdown":
-            return [OcrLine("00:30:00", 0.99)]
-        return []
-
-    harness.bundle.window.capture_frame = _cap  # type: ignore[method-assign]
-    harness.bundle.raw_input.click = _click  # type: ignore[method-assign]
-    harness.bundle.ocr._resolver = _ocr
-    return harness
+    )
+    assert rep.pipeline_report is not None
+    assert rep.pipeline_report.outcome.status is TaskOutcomeStatus.COMPLETED
+    assert not harness.bundle.raw_input.clicks
 
 
-def test_primitive_only_visits_seed_factory_and_exits_clean_hud() -> None:
-    """单座选种厂直连原语仅处理选种厂 1 座建筑，按三层规划填满空槽后退回干净主界面。"""
+def test_real_engine_earliest_claim_includes_seed_factory_when_borrowed_despite_disabled_list() -> None:
+    """种子厂位于 disabledFactories 但开启按需借用/逐种补种时，其 next_claim_at_ms 正常参与最短唤醒计算。"""
+    from types import SimpleNamespace
+    from backend.engine.real_engine import RealExecutionEngine
+
     cfg = _enable_factory(_cfg())
-    cfg["island"]["factory"]["disabledFactories"] = ["种子厂"]
+    cfg["island"]["factory"]["disabledFactories"] = ["种子厂", "材料厂"]
     cfg["island"]["factory"]["seedRestock"] = True
-    cfg["island"]["factory"]["seedStock"] = {"小麦种子": 3}
-    ring = ["选种厂", "金属厂", "材料厂", "建材厂", "切鱼厂", "海水提取厂", "海产厨房",
-            "服装作坊", "家具作坊", "玩具厂", "日用品厂", "饰品厂", "药品厂", "兵工厂", "农作物厨房"]
-    harness = _primitive_harness(cfg, ring=ring)
-    harness.ledger.set_inventory_snapshot(stock={"绿洲原种": 100_000, "小麦种子": 0})
-    result = asyncio.run(produce_seed_factory_only(harness.ctx))
-    assert isinstance(result, SeedFactoryScanResult)
-    assert result.official_name == "选种厂"
-    assert result.visited_buildings == ("选种厂",)
-    assert result.queued == {"小麦种子": 1}  # 目标 3 - (库存 0 + 在产 2)
-    assert result.free_slots == 3  # 6 - 2 在产 - 1 入队
-    harness.bundle.raw_input.assert_no_forbidden_clicks(harness.template_store.calibration)
+    cfg["island"]["factory"]["seedStock"] = {"小麦种子": 10}
 
-
-def test_primitive_upgrading_silent_converge() -> None:
-    """选种厂升级中静默收敛退出。"""
-    cfg = _enable_factory(_cfg())
-    ring = ["选种厂 升级中"]
-    harness = _primitive_harness(cfg, ring=ring)
-    result = asyncio.run(produce_seed_factory_only(harness.ctx))
-    assert result.upgrading is True
-    assert result.skipped_reason == "选种厂升级中"
-    harness.bundle.raw_input.assert_no_forbidden_clicks(harness.template_store.calibration)
-
-
-def test_primitive_collect_scan_only_does_not_produce() -> None:
-    """collect_and_scan_seed_factory_only 只收种建账不排产。"""
-    cfg = _enable_factory(_cfg())
-    cfg["island"]["factory"]["disabledFactories"] = []
-    cfg["island"]["factory"]["keepStock"] = 50
-    ring = ["选种厂"]
-    harness = _primitive_harness(cfg, ring=ring)
-    result = asyncio.run(collect_and_scan_seed_factory_only(harness.ctx))
-    assert result.queued == {}
-    harness.bundle.raw_input.assert_no_forbidden_clicks(harness.template_store.calibration)
+    tpl_store = VisionTemplateStore()
+    hud_frame = synthesize_clean_hud_frame(tpl_store)
+    reg = ModuleRegistry([IslandFactoryModule()])
+    harness = build_contract_offline_context(
+        frames=[("hud", hud_frame)],
+        registry=reg,
+        template_store=tpl_store,
+        desired_config=cfg,
+    )
+    state = resolve_factory_progress_state(harness.ctx)
+    now_ms = 1_765_800_000_000
+    state.dynamic.calibrated = True
+    state.dynamic.dirty_reason = None
+    state.dynamic.buildings["选种厂"] = BuildingQueueState(
+        official_name="选种厂",
+        queue_slots=("小麦种子",),
+        slot1_remaining_s=1200.0,
+        recorded_at_ms=now_ms,
+        queue_capacity=6,
+        level=5,
+        next_claim_at_ms=now_ms + 1_200_000,
+    )
+    state.dynamic.buildings["材料厂"] = BuildingQueueState(
+        official_name="材料厂",
+        queue_slots=("绳子",),
+        slot1_remaining_s=300.0,
+        recorded_at_ms=now_ms,
+        queue_capacity=6,
+        level=5,
+        next_claim_at_ms=now_ms + 300_000,
+    )
+    session = SimpleNamespace(
+        modular_ctx=harness.ctx,
+        desired_config=cfg,
+        scheduler=None,
+    )
+    engine = RealExecutionEngine.__new__(RealExecutionEngine)
+    # 材料厂真禁用被过滤，选种厂因 seedRestock=True 实际可排产，应返回选种厂到期时间
+    earliest = engine._resolve_factory_earliest_claim_ms(session, now_ms=now_ms)
+    assert earliest == now_ms + 1_200_000

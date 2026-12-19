@@ -211,7 +211,20 @@ def _has_special_building_pending_work(
                 unlocked_seeds=unlocked_seeds,
             )
             if any(entry.quantity > 0 for entry in seed_plan.entries):
-                return True
+                # 若已观测到绿洲原种库存，进一步过滤全计划均缺绿洲原种的场景，防止 0 点击门禁被无法生产的缺料计划阻断
+                if "绿洲原种" in free_inv:
+                    can_craft_any = False
+                    for entry in seed_plan.entries:
+                        if entry.quantity <= 0:
+                            continue
+                        s_node = ctx.recipes.get(entry.seed)
+                        if s_node is not None and fac._has_ingredients_fac(s_node, free_inv):
+                            can_craft_any = True
+                            break
+                    if can_craft_any:
+                        return True
+                else:
+                    return True
         elif special_name == "兵工厂":
             arsenal_order = any(
                 v > 0

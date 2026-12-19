@@ -650,16 +650,12 @@ def test_live_bug_regressions_manifest_camera_invalidation_and_factory_guards() 
     assert any(c.label == "task:farm:wrong_building_red_back" for c in harness4.bundle.raw_input.clicks)
 
     # 8. 选种厂中继点 (235, 1185) 与直达点 (620, 1080) ±20px 远离 10 类付费黑名单，实机模式零绕环直达
-    from backend.engine.modules.island._seed_factory import (
-        SEED_FACTORY_DIRECT_PT,
-        SEED_FACTORY_PIVOT_PT,
-    )
     from backend.engine.modules.island.factory import FACTORY_TITLE_ROI
 
-    assert SEED_FACTORY_PIVOT_PT == (235.0, 1185.0)
-    assert SEED_FACTORY_DIRECT_PT == (620.0, 1080.0)
+    seed_factory_pivot_pt = (235.0, 1185.0)
+    seed_factory_direct_pt = (620.0, 1080.0)
 
-    for pt in (SEED_FACTORY_PIVOT_PT, SEED_FACTORY_DIRECT_PT):
+    for pt in (seed_factory_pivot_pt, seed_factory_direct_pt):
         for dx in (-20.0, 0.0, 20.0):
             for dy in (-20.0, 0.0, 20.0):
                 assert (
@@ -687,8 +683,8 @@ def test_live_bug_regressions_manifest_camera_invalidation_and_factory_guards() 
         harness5.ctx,
         "选种厂",
         stage_prefix="test_direct",
-        direct_entry_pt=SEED_FACTORY_DIRECT_PT,
-        direct_pivot_pt=SEED_FACTORY_PIVOT_PT,
+        direct_entry_pt=seed_factory_direct_pt,
+        direct_pivot_pt=seed_factory_pivot_pt,
     )
     assert sf_err == ""
     assert sf_lv == 5

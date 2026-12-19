@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from typing import Any
 
 from backend.engine.core.executor import DEFAULT_MAX_CONSECUTIVE_NO_CHANGE
+from backend.engine.factory_production_planner import DEFAULT_QUEUE_CAPACITY
+from backend.engine.factory_progress_ledger import (
+    BuildingQueueState,
+    compute_queue_next_claim_at_ms,
+)
 from backend.engine.modules.island._supply_helpers import ocr_roi
 from backend.engine.modules.island.factory_unified.click_ops import _FactoryRingNavigator
 from backend.engine.pipeline_types import FactoryPass2BuildingResult
@@ -52,6 +57,51 @@ def sync_free_stock_delta_to_raw(
             raw_inventory[key] = max(0, int(ledger_stock[key]))
 
 
+def _record_special_building_dynamic_state(
+    runtime: Any,
+    official_name: str,
+    *,
+    final_queue_slots: Sequence[str],
+    slot1_remaining_s: float | None,
+    preserved_next_claim_at_ms: int | None,
+    level: int | None,
+    mutated_queue: bool,
+) -> None:
+    """将选种厂/兵工厂最新在产队列与 `next_claim_at_ms` 写入工厂进度账本动态层。"""
+    now_ms = runtime.ctx.now_ms()
+    slots_tuple = tuple(final_queue_slots)[:DEFAULT_QUEUE_CAPACITY]
+    runtime.queue_slots_by_building[official_name] = slots_tuple
+    if not slots_tuple:
+        next_claim_ms: int | None = None
+        eff_rem_s: float | None = None
+    elif (
+        not mutated_queue
+        and preserved_next_claim_at_ms is not None
+        and now_ms < int(preserved_next_claim_at_ms)
+    ):
+        next_claim_ms = int(preserved_next_claim_at_ms)
+        eff_rem_s = slot1_remaining_s
+    else:
+        eff_rem_s = slot1_remaining_s
+        next_claim_ms = compute_queue_next_claim_at_ms(
+            now_ms=now_ms,
+            queue_slots=slots_tuple,
+            slot1_remaining_s=eff_rem_s,
+            daily=runtime.state.daily,
+            permanent_instant_items=runtime.state.permanent.permanent_instant_items,
+            recipes=runtime.ctx.recipes,
+        )
+    runtime.state.dynamic.buildings[official_name] = BuildingQueueState(
+        official_name=official_name,
+        queue_slots=slots_tuple,
+        slot1_remaining_s=eff_rem_s,
+        recorded_at_ms=now_ms,
+        queue_capacity=DEFAULT_QUEUE_CAPACITY,
+        level=level,
+        next_claim_at_ms=next_claim_ms,
+    )
+
+
 def service_special_building(
     runtime: Any,
     official_name: str,
@@ -60,6 +110,10 @@ def service_special_building(
     claimed_freed: bool,
     free_slots: int,
     shortage_dismissed_init: int = 0,
+    existing_queue_slots: Sequence[str] = (),
+    slot1_remaining_s: float | None = None,
+    preserved_next_claim_at_ms: int | None = None,
+    level: int | None = None,
 ) -> None:
     """选种厂（三层护绿洲原种）与兵工厂（6 项独立水位）专属排产与安全增量库存同步。"""
     fac = _fac_module()
@@ -87,11 +141,17 @@ def service_special_building(
             )
             obs_ing = fac.parse_recipe_ingredient_stocks(ing_lines, bldg_ordered[0])
             if "绿洲原种" in obs_ing:
-                runtime.raw_inventory["绿洲原种"] = max(0, int(obs_ing["绿洲原种"]))
+                oasis_qty = max(0, int(obs_ing["绿洲原种"]))
+                runtime.raw_inventory["绿洲原种"] = oasis_qty
+                runtime.state.dynamic.stock["绿洲原种"] = oasis_qty
                 fac.sync_live_free_working_stock(
-                    ctx, "绿洲原种", obs_ing["绿洲原种"], free_working_stock
+                    ctx, "绿洲原种", oasis_qty, free_working_stock
                 )
         unlocked_seeds = runtime.unlocked_by_building.get("选种厂") or None
+        if unlocked_seeds:
+            runtime.state.daily.unlocked_items_by_building["选种厂"] = tuple(
+                sorted(unlocked_seeds)
+            )
         seed_order_gaps = {
             k: v
             for k, v in runtime.order_demands.items()
@@ -185,6 +245,23 @@ def service_special_building(
                 runtime.seed_factory_queued_out.get(s_k, 0) + s_v
             )
         runtime.newly_observed_instant.update(sf_exec.newly_observed_instant_items)
+        final_sf_slots = (
+            tuple(existing_queue_slots) + tuple(sf_exec.queued_slot_sequence)
+        )[:DEFAULT_QUEUE_CAPACITY]
+        if sf_exec.queue_full_hit and len(final_sf_slots) < DEFAULT_QUEUE_CAPACITY:
+            final_sf_slots = tuple(
+                list(final_sf_slots)
+                + ["__unknown__"] * (DEFAULT_QUEUE_CAPACITY - len(final_sf_slots))
+            )
+        _record_special_building_dynamic_state(
+            runtime,
+            official_name,
+            final_queue_slots=final_sf_slots,
+            slot1_remaining_s=slot1_remaining_s if existing_queue_slots else None,
+            preserved_next_claim_at_ms=preserved_next_claim_at_ms,
+            level=level,
+            mutated_queue=bool(sf_exec.queued_slot_sequence or sf_exec.queue_full_hit or claimed_freed),
+        )
         runtime.buildings_out[official_name] = FactoryPass2BuildingResult(
             official_name=official_name,
             short_name=normalize_factory_to_short(official_name),
@@ -206,6 +283,7 @@ def service_special_building(
         claimed_freed_storage=b_res.claimed_freed_storage or claimed_freed,
     )
     queue_full_hit = free_slots <= 0
+    arsenal_queued_seq: list[str] = []
 
     arsenal_candidates: list[tuple[str, int, bool]] = []
     if fac_proj.demand_produce_enabled:
@@ -306,6 +384,7 @@ def service_special_building(
                     runtime.in_progress_by_item.get(item_name, 0) + produced
                 )
                 free_slots = max(0, free_slots - 1)
+                arsenal_queued_seq.append(item_name)
                 runtime.record_long_queue(
                     official_name, item_name, produced, is_order=is_order
                 )
@@ -313,6 +392,23 @@ def service_special_building(
                 runtime.preempted_now = True
                 break
 
+    final_arsenal_slots = (
+        tuple(existing_queue_slots) + tuple(arsenal_queued_seq)
+    )[:DEFAULT_QUEUE_CAPACITY]
+    if queue_full_hit and len(final_arsenal_slots) < DEFAULT_QUEUE_CAPACITY:
+        final_arsenal_slots = tuple(
+            list(final_arsenal_slots)
+            + ["__unknown__"] * (DEFAULT_QUEUE_CAPACITY - len(final_arsenal_slots))
+        )
+    _record_special_building_dynamic_state(
+        runtime,
+        official_name,
+        final_queue_slots=final_arsenal_slots,
+        slot1_remaining_s=slot1_remaining_s if existing_queue_slots else None,
+        preserved_next_claim_at_ms=preserved_next_claim_at_ms,
+        level=level,
+        mutated_queue=bool(arsenal_queued_seq or queue_full_hit or claimed_freed),
+    )
     runtime.free_slots_by_building[official_name] = free_slots
     cur_arsenal_res = runtime.ensure_building_result(official_name)
     runtime.update_building_result(

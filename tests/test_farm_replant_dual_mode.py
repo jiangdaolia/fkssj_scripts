@@ -659,18 +659,17 @@ def test_integrated_console_zero_click_reuses_fresh_factory_fact() -> None:
     harness.bundle.raw_input.assert_no_forbidden_clicks(harness.template_store.calibration)
 
 
-def test_standalone_self_contained_seed_factory_collect_replant_backfill_and_never_touches_other_12_factories() -> None:
-    """独立单跑（无新鲜工厂事实）自动完成：选种厂领种建账 -> 农田收割混种 -> 选种厂三层回填，绝不触碰另外 12 座厂。"""
+def test_standalone_farm_replant_decoupled_from_seed_factory_and_never_touches_any_factory() -> None:
+    """农田独立单跑与选种厂彻底解耦：仅收割并消费手头已有种子混种，绝不跨界进出选种厂或其余 12 座厂。"""
     cfg = _farm_cfg(
         plant_mode="custom",
-        factory_enabled=False,  # 工厂总开关关闭但农田开启 seedFactory 借用
+        factory_enabled=False,
         seed_factory=True,
         crop_settings=[
             {"itemId": "番茄", "priority": 1, "stock": 50},
             {"itemId": "小麦", "priority": 2, "stock": 50},
         ],
     )
-    # 模拟选种厂位于入口，紧邻其余 12 座厂；待领气泡会领出 2 颗番茄种子，种完后缺种再回填选种厂！
     ring = [
         "选种厂 5级",
         "金属厂 5级",
@@ -689,8 +688,8 @@ def test_standalone_self_contained_seed_factory_collect_replant_backfill_and_nev
     harness, state = _build_dual_mode_harness(
         cfg,
         sf_ring=ring,
-        sf_claimable=True,  # 选种厂有待领番茄种子气泡 (+2)
-        sf_seed_stock={"番茄种子": 0, "小麦种子": 2},
+        sf_claimable=True,
+        sf_seed_stock={"番茄种子": 2, "小麦种子": 2},
         sf_stock_cap=50,
         sf_queue={"小麦种子": 2},
         farm_empty=3,
@@ -704,22 +703,22 @@ def test_standalone_self_contained_seed_factory_collect_replant_backfill_and_nev
         harness.runner.run_task_unit(
             unit,
             harness.ctx,
-            inject_demands={"番茄": 15},  # 刚性需求 3 块番茄（领种得 2 颗 -> 种 2 块番茄 + 1 块小麦，仍缺 1 颗番茄种子回填选种厂！）
+            inject_stock={"番茄种子": 2, "小麦种子": 2},
+            inject_demands={"番茄": 15},  # 刚性需求 3 块番茄（手头 2 颗番茄种子 + 1 颗小麦种子 -> 种 2 块番茄 + 1 块小麦）
         )
     )
     assert rep.ok is True
     assert "island.farm:harvest" in rep.auto_ran_dependencies
-    # 仅访问选种厂，绝未步进或触碰另外 12 座厂！
-    assert state["sf_visited_titles"]
-    assert all("选种厂" in title for title in state["sf_visited_titles"])
-    assert state["sf_claimable"] is False
-    assert state["sf_produce_clicks"] >= 1
+    # 农田彻底与选种厂解耦：零进入、零领取、零排产选种厂或任何工厂
+    assert state["sf_visited_titles"] == []
+    assert state["sf_claimable"] is True
+    assert state["sf_produce_clicks"] == 0
 
     res = harness.ctx.get_module_output("island.farm:replant")
     assert isinstance(res, FarmReplantResult)
-    assert res.seed_factory_mode == "standalone_self_contained"
+    assert res.seed_factory_mode == "disabled"
     assert res.planted_by_crop == {"番茄": 2, "小麦": 1}
-    assert res.seed_factory_queued.get("番茄种子", 0) >= 1
+    assert res.seed_factory_queued == {}
     harness.bundle.raw_input.assert_no_forbidden_clicks(harness.template_store.calibration)
 
 
@@ -818,7 +817,7 @@ def test_cli_run_task_farm_replant_dry_run_persist_and_inject_demands(
     persisted_plots = store.get_real_engine_runtime_state(acc_id).get("farmPlots") or {}
     assert len(persisted_plots) == 2
     assert all(row["crop"] == "番茄" for row in persisted_plots.values())
-    assert state_live["sf_visited_titles"] == ["选种厂 5级", "选种厂 5级"]
+    assert state_live["sf_visited_titles"] == []
     harness_live.bundle.raw_input.assert_no_forbidden_clicks(
         harness_live.template_store.calibration
     )
@@ -1433,8 +1432,7 @@ def test_farm_card_projects_full_badges_mixed_details_seed_mode_and_plot_ledger(
         ),
         planted_by_crop={"番茄": 2},
         replant_strategy="mixed_per_plot",
-        seed_factory_mode="standalone_self_contained",
-        seed_factory_queued={"番茄种子": 2},
+        seed_factory_mode="disabled",
         dynamic_crop_cap=250,
         full_crops=("小麦", "玉米"),
     )
@@ -1454,12 +1452,12 @@ def test_farm_card_projects_full_badges_mixed_details_seed_mode_and_plot_ledger(
     assert grid_by_id["crop_番茄"]["badge"] == "本轮种 2 块"
 
     kv_map = {kv["label"]: kv["value"] for kv in card.kv_list}
-    assert kv_map["选种厂协同模式"] == "独立单跑直连选种厂"
+    assert kv_map["选种厂协同模式"] == "独立耕种（选种厂归口工厂）"
     assert kv_map["播种策略"] == "逐块精准混种"
     assert "250" in kv_map["动态满仓上限"]
     assert "番茄×2块" in kv_map["本轮混种明细"]
-    assert "番茄种子×2" in kv_map["选种厂回填排产"]
+    assert "选种厂回填排产" not in kv_map
     assert card.meta["cropFullFlags"]["玉米"] is True
     assert card.meta["dynamicCropCap"] == 250
-    assert card.meta["seedFactoryMode"] == "standalone_self_contained"
+    assert card.meta["seedFactoryMode"] == "disabled"
     assert card.meta["replantStrategy"] == "mixed_per_plot"

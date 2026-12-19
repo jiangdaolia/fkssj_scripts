@@ -757,9 +757,18 @@ class RealExecutionEngine:
             return None
 
         raw_disabled = factory_cfg.get("disabledFactories", ())
-        disabled_factories = (
+        disabled_factories: tuple[str, ...] | list[str] | set[str] | frozenset[str] = (
             raw_disabled if isinstance(raw_disabled, (list, tuple, set, frozenset)) else ()
         )
+        proj = getattr(ctx, "projection", None)
+        if proj is not None and getattr(proj, "factory", None) is not None:
+            effective_disabled: list[str] = []
+            for entry in disabled_factories:
+                b_policy = proj.factory.get_building(str(entry))
+                if b_policy is not None and b_policy.produce_enabled:
+                    continue
+                effective_disabled.append(str(entry))
+            disabled_factories = tuple(effective_disabled)
         degraded_buildings = (
             tuple(rec.building_name for rec in degradation.list_degraded_buildings())
             if degradation is not None

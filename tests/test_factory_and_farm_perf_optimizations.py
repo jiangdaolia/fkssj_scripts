@@ -31,7 +31,6 @@ from backend.engine.modules.island._farm_vision import (
     FARM_SELECTED_PLOT_CENTER_PT,
     FARM_TOPLEFT_CROP_BAR_ROI,
 )
-from backend.engine.modules.island._seed_factory import _scan_seed_factory_panel
 from backend.engine.modules.island._vision_helpers import ocr_roi
 from backend.engine.modules.island.factory import (
     FACTORY_QUEUE_SLOT_W,
@@ -625,51 +624,6 @@ async def test_farm_live_lattice_minimal_ocr_and_zero_ocr_transit() -> None:
 
 
 @pytest.mark.asyncio
-async def test_seed_factory_scan_reads_oasis_once_and_skips_queue_ocr_when_templates_present() -> None:
-    """选种厂建账：绿洲原种首格读出即停不逐格重复 OCR，提取绿格模板后跳过废弃的 factory_queue OCR。"""
-    tpl_store = VisionTemplateStore()
-    base = synthesize_non_hud_frame(tpl_store, with_red_back=False, bg_color_bgr=(78, 78, 78))
-    panel = _paint_graphical_factory_panel(base, num_recipes=5, queue_slot_indices=(0, 1))
-
-    reg = ModuleRegistry([IslandFactoryModule()])
-    harness = build_contract_offline_context(
-        frames=[("sf", panel)] * 12,
-        registry=reg,
-        template_store=tpl_store,
-        desired_config=load_static_asset_bundle().clone_default_desired_config(),
-    )
-
-    ocr_counts: dict[str, int] = {}
-
-    first_seed = ordered_recipes_for_building(harness.ctx.recipes, "选种厂")[0]
-    first_req = next(q for name, q in first_seed.ingredients if name == "绿洲原种")
-
-    def _ocr(_bgr: Any, _roi: Any, *, frame_id: str | None = None, roi_name: str | None = None) -> list[OcrLine]:
-        _ = frame_id
-        if roi_name:
-            ocr_counts[roi_name] = ocr_counts.get(roi_name, 0) + 1
-        if roi_name == "factory_detail":
-            return [OcrLine("库存: 12/50", 0.99)]
-        if roi_name == "factory_recipe_ingredients":
-            return [OcrLine(f"5.2万/{first_req}", 0.99)]
-        return []
-
-    harness.ctx.ports.vision.ocr_roi = _ocr  # type: ignore[method-assign]
-    snap = await _scan_seed_factory_panel(
-        harness.ctx,
-        CapturedFrame(frame_bgr=panel, timestamp_s=1.0, frame_id="sf0"),
-        level=5,
-    )
-    assert len(snap["unlocked_seeds"]) == 5
-    assert snap["oasis_seed_owned"] == 52000
-    assert snap["stock_cap"] == 50
-    assert snap["queue_occupied"] == 2
-    assert ocr_counts.get("factory_recipe_ingredients", 0) == 1
-    assert ocr_counts.get("factory_queue", 0) == 0
-    assert ocr_counts.get("factory_detail", 0) == 5
-
-
-@pytest.mark.asyncio
 async def test_farm_sickle_and_seed_drag_use_fast_paced_duration_and_steps() -> None:
     """农田单块镰刀收割与种子播种透传快速拖拽时长与步数，真机 jitter_scale=1.0 下单次拖拽耗时显著低于默认慢拖。"""
     import random
@@ -844,11 +798,8 @@ async def test_farm_sickle_and_seed_drag_use_fast_paced_duration_and_steps() -> 
 
 
 @pytest.mark.asyncio
-async def test_seed_factory_single_visit_on_standalone_replant_when_pass1_planted_all(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """方案 A 单趟已播完全部空地后，独立单跑 FarmReplantTask 仅进选种厂 1 次（跳过 enter 预扫，execute 单次领种+排产）。"""
-    from backend.engine.modules.island._seed_factory import SeedFactoryScanResult
+async def test_farm_replant_zero_click_converges_without_touching_seed_factory_when_pass1_planted_all() -> None:
+    """方案 A 单趟已播完全部空地后，二趟 FarmReplantTask 零点击短路收敛，且绝不跨界进出选种厂。"""
     from backend.engine.pipeline_types import FarmHarvestSnapshot
 
     cfg = load_static_asset_bundle().clone_default_desired_config()
@@ -908,61 +859,25 @@ async def test_seed_factory_single_visit_on_standalone_replant_when_pass1_plante
         },
     )
 
-    collect_calls: list[int] = []
-    produce_calls: list[int] = []
-
-    async def _fake_collect(_ctx: Any, **_kw: Any) -> SeedFactoryScanResult:
-        collect_calls.append(1)
-        return SeedFactoryScanResult(visited_buildings=("选种厂",))
-
-    async def _fake_produce(_ctx: Any, **_kw: Any) -> SeedFactoryScanResult:
-        produce_calls.append(1)
-        return SeedFactoryScanResult(
-            level=5,
-            visited_buildings=("选种厂",),
-            queued={"土豆种子": 2},
-            instant_crafted={"小麦种子": 2},
-            action_evidences=(
-                ActionEvidence(
-                    kind="factory_instant_crafted",
-                    summary="选种厂 秒产瞬领 小麦种子×2",
-                    before="idle",
-                    after="claimed",
-                    delta=2,
-                    frame_id="f1",
-                ),
-            ),
-        )
-
-    monkeypatch.setattr(
-        "backend.engine.modules.island.farm.collect_and_scan_seed_factory_only",
-        _fake_collect,
-    )
-    monkeypatch.setattr(
-        "backend.engine.modules.island.farm.produce_seed_factory_only",
-        _fake_produce,
-    )
-
     replant = FarmReplantTask()
     r_entry = await replant.enter(harness.ctx)
     assert r_entry.verified is True
     assert r_entry.ocr_summary == "farm_replant_short_circuit"
     r_draft = await replant.execute(harness.ctx, entry=r_entry)
 
-    # 仅进选种厂 1 次（绝不在 enter 预扫后再在 execute 重进）
-    assert len(collect_calls) == 0
-    assert len(produce_calls) == 1
-    assert r_draft.claimed_made_progress is True
+    # 零点击直接收敛，绝不跨界进出选种厂
+    assert len(harness.bundle.raw_input.clicks) == 0
+    assert r_draft.claimed_made_progress is False
+    assert r_draft.verified_noop is True
     out = harness.ctx.get_module_output("island.farm:replant")
     assert out is not None
     assert out.planted_by_crop == {"小麦": 1, "玉米": 1}
     assert out.replant_strategy == "single_pass_in_place"
-    assert out.seed_factory_queued == {"土豆种子": 2, "小麦种子": 2}
+    assert out.seed_factory_queued == {}
 
 
 def test_seed_factory_direct_entry_miss_is_memoized_and_consecutive_same_seed_skips_reselect() -> None:
     """验证：(1) 选种厂直达坐标失配一次后记忆跳过，二次进入直走起始厂；(2) 连排同种种子跳过重复 select_recipe，且空队优先秒产种子。"""
-    from backend.engine.modules.island._seed_factory import SEED_FACTORY_DIRECT_PT
     from backend.engine.modules.island.factory import (
         FACTORY_TITLE_ROI,
         _DIRECT_ENTRY_MISSED_KEYS,
@@ -970,6 +885,8 @@ def test_seed_factory_direct_entry_miss_is_memoized_and_consecutive_same_seed_sk
         execute_seed_factory_three_tier_plan,
     )
     from backend.engine.seed_factory_planner import SeedFactoryPlan, SeedFactoryPlanEntry
+
+    SEED_FACTORY_DIRECT_PT = (620.0, 1080.0)
 
     _DIRECT_ENTRY_MISSED_KEYS.clear()
     tpl_store = VisionTemplateStore()
@@ -1157,96 +1074,6 @@ def test_seed_tray_composite_strip_separates_colored_and_grayscale_bags_and_cust
     assert plan.plant_sequence == ()
     assert plan.missing_seeds == {}
     assert plan.all_targets_full is True
-
-
-@pytest.mark.asyncio
-async def test_seed_factory_produces_in_place_when_no_farm_work_avoiding_second_entry() -> None:
-    """独立单跑 enter 进选种厂领种建账后若无农田可播计划，直接原地排产后一次退场，绝不关闭重进。"""
-    from backend.engine.modules.island._seed_factory import (
-        FACTORY_TITLE_ROI,
-        collect_and_scan_seed_factory_only,
-    )
-    from backend.engine.modules.island import factory as fac_mod
-
-    tpl_store = VisionTemplateStore()
-    hud_img = synthesize_clean_hud_frame(tpl_store)
-    fac_img = synthesize_non_hud_frame(tpl_store, with_red_back=True, bg_color_bgr=(72, 72, 72))
-    cfg = load_static_asset_bundle().clone_default_desired_config()
-    cfg["island"]["farm"]["enabled"] = True
-    cfg["island"]["farm"]["plantingEnabled"] = True
-    cfg["island"]["farm"]["plantMode"] = "custom"
-    cfg["island"]["farm"]["seedFactory"] = True
-    cfg["island"]["factory"]["enabled"] = False
-    cfg["island"]["factory"]["seedRestock"] = True
-
-    reg = ModuleRegistry([IslandFarmModule(), IslandFactoryModule()])
-    harness = build_contract_offline_context(
-        frames=[("hud", hud_img)] * 4,
-        registry=reg,
-        template_store=tpl_store,
-        desired_config=cfg,
-    )
-    harness.ctx.ledger.set_inventory_snapshot(stock={"绿洲原种": 50_000}, in_progress={})
-    ui = {"screen": "hud", "entered": 0}
-
-    def _cap() -> CapturedFrame:
-        img = fac_img if ui["screen"] == "sf" else hud_img
-        return CapturedFrame(frame_bgr=img, timestamp_s=1.0, frame_id=ui["screen"])
-
-    orig_click = harness.bundle.raw_input.click
-
-    def _click(x: float, y: float, **kw: Any) -> None:
-        lbl = str(kw.get("label", ""))
-        orig_click(x, y, **kw)
-        if "open_start_factory" in lbl or "open_direct_building" in lbl:
-            ui["screen"] = "sf"
-            ui["entered"] += 1
-        elif "close_factory_panel" in lbl or "equip_reset_back" in lbl:
-            ui["screen"] = "hud"
-
-    def _ocr(_bgr: Any, roi: tuple[int, int, int, int], *, frame_id: str | None = None, roi_name: str | None = None) -> list[OcrLine]:
-        _ = frame_id
-        if ui["screen"] != "sf":
-            return []
-        if roi == FACTORY_TITLE_ROI:
-            return [OcrLine("选种厂 5级", 0.99, bbox=(10, 10, 160, 40))]
-        if roi_name == "factory_detail":
-            return [OcrLine("小麦种子 库存: 0/50", 0.99)]
-        return []
-
-    harness.bundle.window.capture_frame = _cap  # type: ignore[method-assign]
-    harness.bundle.raw_input.click = _click  # type: ignore[method-assign]
-    harness.ctx.ports.vision.ocr_roi = _ocr  # type: ignore[method-assign]
-
-    orig_try = fac_mod._try_click_produce_once_fac
-
-    def _fake_try(ctx: Any, *, official_name: str, node: Any, is_instant_mode: bool, **kw: Any):
-        _ = (ctx, official_name, is_instant_mode, kw)
-        return (
-            "queued_long",
-            False,
-            ActionEvidence(
-                kind="factory_long_queued",
-                summary=f"选种厂 入队 {node.item}",
-                before=0,
-                after=1,
-                delta=1,
-                frame_id="sf",
-            ),
-        )
-
-    fac_mod._try_click_produce_once_fac = _fake_try  # type: ignore[assignment]
-    try:
-        res = await collect_and_scan_seed_factory_only(
-            harness.ctx,
-            produce_if_no_farm_work_fn=lambda _pre: True,
-        )
-    finally:
-        fac_mod._try_click_produce_once_fac = orig_try  # type: ignore[assignment]
-
-    assert ui["entered"] == 1
-    assert res.produced_in_place is True
-    assert sum(res.queued.values()) >= 1
 
 
 # ---------------------------------------------------------------------------

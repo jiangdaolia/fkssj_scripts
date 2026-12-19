@@ -213,13 +213,47 @@ def _run_step1_ring_pass(
                         )
                     )
 
-        # (1.2) 选种厂 & 兵工厂保持专属逻辑
+        # (1.2) 选种厂 & 兵工厂保持专属逻辑，同时同步在产队列与 next_claim_at_ms 进进度账本动态层
         if official_name in EXCLUDED_REGULAR_FACTORY_BUILDINGS:
+            prev_dyn_sp = runtime.state.dynamic.buildings.get(official_name)
             snap1 = runtime.stage1_factories.get(official_name)
-            cur_free = snap1.free_slots if snap1 is not None else DEFAULT_QUEUE_CAPACITY
-            if claimed_freed:
-                cur_free = min(DEFAULT_QUEUE_CAPACITY, cur_free + 1)
+            now_sp_ms = runtime.ctx.now_ms()
+            existing_sp_slots: tuple[str, ...] = ()
+            sp_slot1_rem_s: float | None = None
+            preserved_sp_next_claim_ms: int | None = None
+            if snap1 is not None:
+                if snap1.in_progress or snap1.queue_occupied > 0:
+                    existing_sp_slots = _expand_queue_slots(
+                        None, snap1.in_progress, queue_occupied=snap1.queue_occupied
+                    )
+            elif prev_dyn_sp is not None and prev_dyn_sp.queue_slots:
+                existing_sp_slots = tuple(prev_dyn_sp.queue_slots)
+            if (
+                prev_dyn_sp is not None
+                and prev_dyn_sp.queue_slots
+                and not claimed_freed
+            ):
+                sp_slot1_rem_s = decay_slot1_remaining_s(prev_dyn_sp, now_sp_ms)
+                if (
+                    prev_dyn_sp.next_claim_at_ms is not None
+                    and existing_sp_slots == prev_dyn_sp.queue_slots
+                    and now_sp_ms < int(prev_dyn_sp.next_claim_at_ms)
+                ):
+                    preserved_sp_next_claim_ms = int(prev_dyn_sp.next_claim_at_ms)
+            if claimed_freed and existing_sp_slots:
+                existing_sp_slots = existing_sp_slots[1:]
+                sp_slot1_rem_s = None
+                preserved_sp_next_claim_ms = None
+            if snap1 is not None:
+                cur_free = snap1.free_slots
+                if claimed_freed:
+                    cur_free = min(DEFAULT_QUEUE_CAPACITY, cur_free + 1)
+            elif existing_sp_slots:
+                cur_free = max(0, DEFAULT_QUEUE_CAPACITY - len(existing_sp_slots))
+            else:
+                cur_free = DEFAULT_QUEUE_CAPACITY
             if not produce_allowed:
+                runtime.free_slots_by_building[official_name] = cur_free
                 runtime.buildings_out[official_name] = FactoryPass2BuildingResult(
                     official_name=official_name,
                     short_name=normalize_factory_to_short(official_name),
@@ -227,6 +261,40 @@ def _run_step1_ring_pass(
                     free_slots_after=cur_free,
                     skipped_reason="produce_disabled",
                 )
+                if existing_sp_slots:
+                    sp_next_claim = (
+                        preserved_sp_next_claim_ms
+                        if preserved_sp_next_claim_ms is not None
+                        else compute_queue_next_claim_at_ms(
+                            now_ms=now_sp_ms,
+                            queue_slots=existing_sp_slots,
+                            slot1_remaining_s=sp_slot1_rem_s,
+                            daily=runtime.state.daily,
+                            permanent_instant_items=runtime.state.permanent.permanent_instant_items,
+                            recipes=runtime.ctx.recipes,
+                        )
+                    )
+                    runtime.queue_slots_by_building[official_name] = existing_sp_slots
+                    runtime.state.dynamic.buildings[official_name] = BuildingQueueState(
+                        official_name=official_name,
+                        queue_slots=existing_sp_slots,
+                        slot1_remaining_s=sp_slot1_rem_s,
+                        recorded_at_ms=now_sp_ms,
+                        queue_capacity=DEFAULT_QUEUE_CAPACITY,
+                        level=parsed_level,
+                        next_claim_at_ms=sp_next_claim,
+                    )
+                else:
+                    runtime.queue_slots_by_building[official_name] = ()
+                    runtime.state.dynamic.buildings[official_name] = BuildingQueueState(
+                        official_name=official_name,
+                        queue_slots=(),
+                        slot1_remaining_s=None,
+                        recorded_at_ms=now_sp_ms,
+                        queue_capacity=DEFAULT_QUEUE_CAPACITY,
+                        level=parsed_level,
+                        next_claim_at_ms=None,
+                    )
                 continue
             service_special_building(
                 runtime,
@@ -234,6 +302,10 @@ def _run_step1_ring_pass(
                 navigator,
                 claimed_freed=claimed_freed,
                 free_slots=cur_free,
+                existing_queue_slots=existing_sp_slots,
+                slot1_remaining_s=sp_slot1_rem_s,
+                preserved_next_claim_at_ms=preserved_sp_next_claim_ms,
+                level=parsed_level,
             )
             if runtime.preempted_now or runtime.no_change_limit_hit:
                 break

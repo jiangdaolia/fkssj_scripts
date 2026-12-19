@@ -960,17 +960,20 @@ def test_farm_replant_contract_matrix(case_id: str) -> None:
 
 def test_farm_replant_missing_seed_submits_unified_resource_request_and_auto_wakes() -> None:
     """Slice 2c: 农田补种刚性外部请求缺作物种子时提交非锁仓统一资源请求进入 waiting_resource，库存增量回写后经账本自动唤醒。"""
+    from backend.engine.modules.island.factory import IslandFactoryModule
     from backend.engine.pipeline_types import FarmHarvestSnapshot
 
     tpl_store = VisionTemplateStore()
     hud_frame = synthesize_clean_hud_frame(tpl_store)
 
     mod = IslandFarmModule()
-    reg = ModuleRegistry([mod])
+    reg = ModuleRegistry([mod, IslandFactoryModule()])
     unit = reg.get_task_unit("island.farm:replant")
     assert unit is not None
 
     cfg = _default_cfg()
+    cfg["island"]["factory"]["enabled"] = True
+    cfg["island"]["factory"]["produce"] = True
     cfg["island"]["farm"]["enabled"] = True
     cfg["island"]["farm"]["plantingEnabled"] = True
     cfg["island"]["farm"]["plantMode"] = "custom"

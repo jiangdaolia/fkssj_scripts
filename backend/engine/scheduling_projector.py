@@ -673,7 +673,7 @@ def project_scheduling_config(
         collect_enabled=factory_gain,
         regular_cap_restock_enabled=seed_regular_restock,
         effective_regular_keep_stock=seed_regular_keep,
-        farm_on_demand_seed_enabled=use_seed_factory_on_shortage,
+        farm_on_demand_seed_enabled=(factory_produce and use_seed_factory_on_shortage),
         seed_stock_min=seed_stock_min,
         per_seed_restock_enabled=per_seed_restock_enabled,
         suppressed_by_farm_automatic=suppressed_by_auto,

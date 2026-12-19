@@ -13,6 +13,10 @@ from typing import Mapping
 
 from backend.engine.core.context import CycleContext, TaskExecutionContext
 from backend.engine.mock_engine import SHANGHAI_TZ
+from backend.engine.recipe_dag import (
+    FACTORY_OFFICIAL_TO_SHORT,
+    normalize_factory_to_official,
+)
 from backend.engine.modules.island._vision_helpers import (
     RED_BACK_PT,
     SAFE_MODAL_DISMISS_PT,
@@ -33,6 +37,7 @@ from backend.vision.ports import OcrLine
 
 # 基地左侧快捷栏装备厂坐标（用于阶段 1 单次视口复位，零重叠 9 类付费硬黑名单）
 EQUIP_SHORTCUT_PT: tuple[float, float] = (65.0, 895.0)
+FACTORY_TITLE_ROI: tuple[int, int, int, int] = (200, 710, 700, 795)
 FARM_WAVE_STATE_KEY = "island.farm:_wave_state"
 
 _STAGE1_CAMERA_RESET_KEY = "_island_stage1_camera_reset_done"
@@ -247,8 +252,59 @@ def parse_named_counts(lines: list[OcrLine]) -> dict[str, int]:
     return result
 
 
+def _edit_distance_le_one(a: str, b: str) -> bool:
+    """判断两字符串编辑距离是否恰好为 1（用于工厂标题 N 级单字 OCR 抖动唯一容错）。"""
+    if a == b:
+        return False
+    la, lb = len(a), len(b)
+    if abs(la - lb) > 1:
+        return False
+    if la == lb:
+        return sum(1 for ca, cb in zip(a, b) if ca != cb) == 1
+    shorter, longer = (a, b) if la < lb else (b, a)
+    i = j = diffs = 0
+    while i < len(shorter) and j < len(longer):
+        if shorter[i] == longer[j]:
+            i += 1
+            j += 1
+        else:
+            diffs += 1
+            if diffs > 1:
+                return False
+            j += 1
+    return True
+
+
+def parse_factory_title(lines: list[OcrLine]) -> tuple[str | None, int | None, str]:
+    """解析生产建筑面板标题（如 `玩具厂 1级` / `军工厂 1级`），返回 `(official_name | None, level, raw_text)`。"""
+    raw = " ".join(line.text.strip() for line in lines if line.text.strip()).strip()
+    if not raw:
+        return None, None, ""
+    level: int | None = None
+    lv_m = re.search(r"(?:LV\.?\s*(\d+)|(\d+)\s*级)", raw, flags=re.IGNORECASE)
+    if lv_m:
+        level = int(lv_m.group(1) or lv_m.group(2))
+    name_part = re.sub(
+        r"(?:LV\.?\s*\d+|\d+\s*级)", "", raw, flags=re.IGNORECASE
+    ).strip()
+    official = normalize_factory_to_official(name_part)
+    if official in FACTORY_OFFICIAL_TO_SHORT:
+        return official, level, raw
+    # 单字 OCR 抖动容错（如 `金属/2级`、`衣作物厨房 3级`）：仅在显式匹配到等级且与 15 座常驻官方名存在唯一 1 字差异时生效
+    if level is not None and len(name_part) >= 3:
+        candidates = [
+            cand
+            for cand in FACTORY_OFFICIAL_TO_SHORT
+            if _edit_distance_le_one(name_part, cand)
+        ]
+        if len(candidates) == 1:
+            return candidates[0], level, raw
+    return None, level, raw
+
+
 __all__ = [
     "EQUIP_SHORTCUT_PT",
+    "FACTORY_TITLE_ROI",
     "FARM_WAVE_STATE_KEY",
     "RED_BACK_PT",
     "SAFE_MODAL_DISMISS_PT",
@@ -262,6 +318,7 @@ __all__ = [
     "live_now_ms",
     "ocr_roi",
     "parse_duration_seconds",
+    "parse_factory_title",
     "parse_named_counts",
     "pause_instant_craft",
     "raise_if_interrupted",

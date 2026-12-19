@@ -2,8 +2,7 @@
 
 职责边界：
 - 零截帧、零点击、零 capabilities 静态表依赖的确定性纯算账模块，供 `island.factory:produce`
-  选种厂排产分支、单座选种厂直连原语（`backend.engine.modules.island._seed_factory`）与
-  `#128` 农田独立单跑 100% 同源复用。
+  选种厂专属排产分支（`factory_unified/special_buildings.py`）与 0 点击跳过门禁（`skip_gate.py`）同源复用。
 - 针对选种厂空闲队列槽（至多 `DEFAULT_SEED_FACTORY_QUEUE_CAPACITY = 6` 槽）生成有序排产清单：
     第一层（刚性请求）：外部消费请求经四层 DAG 拆解后急缺的**作物种子**，按最高消费来源顺位排序；
     第二层（农田喂田）：`idle_farm_crop_gaps` 中尚有未达标**农作物**待播、且手头可用**作物种子**

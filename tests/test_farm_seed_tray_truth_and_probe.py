@@ -19,7 +19,6 @@ from backend.engine.modules.island._farm_vision import (
     FARM_TOPLEFT_CROP_BAR_ROI,
     parse_seed_tray_slot_counts,
 )
-from backend.engine.modules.island._seed_factory import SeedFactoryScanResult
 from backend.engine.modules.island.factory import IslandFactoryModule
 from backend.engine.modules.island.farm import (
     FACT_FARM_PLOTS,
@@ -328,17 +327,15 @@ async def test_replant_probes_empty_plot_seed_tray_when_factory_disabled_and_har
 
 
 @pytest.mark.asyncio
-async def test_replant_recovers_via_seed_tray_when_seed_factory_upgrading_and_uses_ledger_cap_fallback(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """选种厂升级中无法读详情卡时，农田仍按 3×6 托盘实测补种、漏读槽保留账本旧值，且满仓上限回退账本最近已知 seed_stock_cap × 5。"""
+async def test_replant_recovers_via_seed_tray_when_seed_factory_upgrading_and_uses_ledger_cap_fallback() -> None:
+    """农田与选种厂解耦且无本轮工厂快照时，农田零触碰选种厂、按 3×6 托盘实测补种、漏读槽保留账本旧值，且满仓上限回退账本最近已知 seed_stock_cap × 5。"""
     plots_state = {1: "growing", 2: "mature", 3: "growing", 4: "growing"}
     # 托盘明确读出 小麦种子=5、土豆种子=10；玉米种子因遮挡漏读（不在 tray_lines 中）
     tray_lines = [
         _tray_badge_line(0, "5"),  # 小麦种子
         _tray_badge_line(2, "10"),  # 土豆种子
     ]
-    harness, _sim, _clicks, _drags = _make_lattice_sim_harness(
+    harness, _sim, clicks, _drags = _make_lattice_sim_harness(
         desired_config=_farm_cfg(factory_enabled=False, seed_factory=True),
         plots_state=plots_state,
         # 小麦=260（若误退 250 会当满仓；按账本 seed_stock_cap=60 -> 300 应继续补种），土豆=300（已满仓）
@@ -350,29 +347,6 @@ async def test_replant_recovers_via_seed_tray_when_seed_factory_upgrading_and_us
         stock={"玉米种子": 3},
         in_progress={},
         seed_stock_cap=60,
-    )
-
-    async def _fake_upgrading_scan(_ctx: Any, **_kw: Any) -> SeedFactoryScanResult:
-        return SeedFactoryScanResult(
-            level=6,
-            upgrading=True,
-            skipped_reason="选种厂升级中",
-            visited_buildings=("选种厂",),
-        )
-
-    produce_calls: list[dict[str, Any]] = []
-
-    async def _fake_produce(_ctx: Any, **kw: Any) -> SeedFactoryScanResult:
-        produce_calls.append(kw)
-        return SeedFactoryScanResult()
-
-    monkeypatch.setattr(
-        "backend.engine.modules.island.farm.collect_and_scan_seed_factory_only",
-        _fake_upgrading_scan,
-    )
-    monkeypatch.setattr(
-        "backend.engine.modules.island.farm.produce_seed_factory_only",
-        _fake_produce,
     )
 
     harvest = FarmHarvestTask()
@@ -389,12 +363,13 @@ async def test_replant_recovers_via_seed_tray_when_seed_factory_upgrading_and_us
     assert out is not None
     assert out.dynamic_crop_cap == 300
     assert out.planted_by_crop == {"小麦": 1}
+    assert out.seed_factory_mode == "disabled"
     # 漏读的玉米种子保留旧值 3，未被覆写为 0；明确读出的小麦种子回写后扣减为 4
     assert harness.ctx.ledger.stock["玉米种子"] == 3
     assert harness.ctx.ledger.stock["小麦种子"] == 4
     assert harness.ctx.ledger.stock["土豆种子"] == 10
-    # 选种厂升级中，Phase D 静默跳过回填，绝不误降级
-    assert produce_calls == []
+    # 农田全程零触碰选种厂，且不误降级
+    assert not any("seed_factory" in lbl for _, _, lbl in clicks)
     assert out.degraded is False
 
 

@@ -3,22 +3,21 @@
 独立职责：
 1. 前置收割（`island.farm:harvest`）：经共享入口（装备厂视口复位 + 农田居中平移 +
    5 点安全农田核探查 + 未解锁田三重过滤 + 误入周边建筑立即红返回退出）进入农田，
-   使用校准后的 7 道蛇形镰刀路径（`FARM_SICKLE_Z_PATH_PRIMARY/SECONDARY`）收割熟田，
+   使用校准后的 7 道蛇形镰刀路径（`FARM_SICKLE_Z_PATH_PRIMARY/SECONDARY`）或单趟随收随种收割熟田，
    读取左上角农作物库存与红条满仓标记（`crop_full_flags`）写入 `FACT_FARM_PLOTS`；
    满仓导致熟田收割零增量时静默跳过不误降级。
 2. 农田补种（`island.farm:replant`，默认 `P3`）：
-   - 双模式自适应：同波次 `FactStore` 已有新鲜 `FACT_FACTORY_SNAPSHOT` 时零点击复用选种厂
-     实时种子库存、动态 `stock_cap` 与已解锁列表，由 `island.factory:produce` 衔接排产；
-     独立单跑（`StandaloneTaskRunner` / `cli.py run-task`）或工厂总开关关闭但开启借用
-     （`seedFactory`）时，自动调用单座选种厂直连原语（`collect_and_scan_seed_factory_only`
-     收种建账 → 农田补种 → `produce_seed_factory_only` 三层回填空槽），绝不触碰另外 12 座厂；
+   - 与选种厂彻底解耦：农田绝不直接进出或操作选种厂（选种厂 100% 归口 `island.factory` 统一管理）；
+     同波次 `FactStore` 已有新鲜 `FACT_FACTORY_SNAPSHOT` 时零点击复用选种厂实时种子库存、动态 `stock_cap`
+     与已解锁列表；否则直接依赖空地 3×6 种子托盘实测余量与共享账本已持久化 `seed_stock_cap`（回退 250），
+     刚性缺种统一登记为共享账本 `ResourceRequest` 交由 `island.factory` 排产衔接；
    - 复用纯领域规划器 `plan_farm_replant` 执行 `demand` / `custom` / `automatic` 三模式规划、
      双判满仓停种（动态上限 `stock_cap × 5` 或左上角红条任一命中即停）与在田生长抵扣；
    - 多品种混种或少量补差走逐块精准拖拽（3×6 托盘安全偏移 + 翻页 → `FARM_SELECTED_PLOT_CENTER_PT`
      → 正交证据 → 单块即时落盘与安全检查点）；全部剩余空地仅需单一品种时自动切换至校准后的
      农田 Z 字路径（`FARM_SICKLE_Z_PATH_PRIMARY`）一趟全扫提速；
    - 退场严格先验 `check_clean_hud`，未自动退回才点击上方安全空白 `FARM_SAFE_DISMISS_PT (447, 320)`。
-3. 卡片投影（「农田」）：投射满仓/红条标记、本轮收割/混种明细、选种厂协同模式、播种策略
+3. 卡片投影（「农田」）：投射满仓/红条标记、本轮收割/混种明细、播种策略
    与 `farm_planted_plots` 播种地块台账表。
 """
 
@@ -120,15 +119,8 @@ from backend.engine.modules.island._farm_vision import (
     seed_tray_slot_position,
     seed_tray_swipe_plan,
 )
-from backend.engine.modules.island._seed_factory import (
-    FACTORY_TITLE_ROI,
-    SEED_FACTORY_OFFICIAL_NAME,
-    SeedFactoryScanResult,
-    collect_and_scan_seed_factory_only,
-    parse_factory_title,
-    produce_seed_factory_only,
-)
 from backend.engine.modules.island._supply_helpers import (
+    FACTORY_TITLE_ROI,
     FARM_WAVE_STATE_KEY,
     RED_BACK_PT,
     SHORTAGE_MODAL_CLOSE_X_PT,
@@ -138,6 +130,7 @@ from backend.engine.modules.island._supply_helpers import (
     live_now_ms,
     ocr_roi,
     parse_duration_seconds,
+    parse_factory_title,
     parse_named_counts,
     raise_if_interrupted,
     require_ports,
@@ -163,6 +156,7 @@ from backend.vision.ports import CapturedFrame, OcrLine
 
 FACT_FARM_PLOTS: str = "island.farm:plots"
 FACT_FACTORY_SNAPSHOT: str = "island.factory:snapshot"
+SEED_FACTORY_OFFICIAL_NAME: str = "选种厂"
 _STAGE1_CAMERA_RESET_KEY = "_island_stage1_camera_reset_done"
 _FARM_CAMERA_PAN_DONE_KEY = "_island_farm_camera_pan_done"
 # 农田单块镰刀收割与种子播种快拖节拍（贴近人工快划速度：镰刀 25ms / 3 步，种子 35ms / 3 步）
@@ -523,27 +517,6 @@ def _resolve_fresh_factory_seed_fact(
     }
 
 
-def _should_self_manage_seed_factory(
-    ctx: TaskExecutionContext | CycleContext,
-    fresh_factory_fact: Mapping[str, Any] | None,
-) -> bool:
-    """无新鲜工厂前置事实时，判断是否启动独立单跑/工厂关停自给自足选种厂原语。"""
-    if fresh_factory_fact is not None:
-        return False
-    if ctx.ports is None:
-        return False
-    if bool(getattr(ctx, "dry_run", False) or ctx.get_output("_pipeline_dry_run")):
-        return False
-    proj = _resolve_projection_farm(ctx)
-    farm_cfg = proj.farm
-    sf_cfg = proj.factory.seed_factory
-    return bool(
-        farm_cfg.use_seed_factory_on_shortage
-        or sf_cfg.regular_cap_restock_enabled
-        or sf_cfg.per_seed_restock_enabled
-    )
-
-
 def _observe_live_stocks_to_ledger(
     ctx: TaskExecutionContext | CycleContext,
     *stock_maps: Mapping[str, Any] | None,
@@ -563,48 +536,11 @@ def _observe_live_stocks_to_ledger(
 def _resolve_ledger_seed_stock_cap(
     ctx: TaskExecutionContext | CycleContext,
 ) -> int | None:
-    """从共享账本读取最近已知的选种厂动态种子上限（供选种厂不可用时降级回退）。"""
+    """从共享账本读取最近已知的选种厂动态种子上限（供本轮无工厂快照时回退）。"""
     if ctx.ledger is None:
         return None
     ledger_cap = getattr(ctx.ledger, "seed_stock_cap", None)
     return int(ledger_cap) if (isinstance(ledger_cap, int) and ledger_cap > 0) else None
-
-
-def _sync_seed_factory_scan_to_ledger(
-    ctx: TaskExecutionContext | CycleContext,
-    scan: SeedFactoryScanResult,
-) -> None:
-    """将单座选种厂直连扫描得到的实时种子库存、在产、动态上限与绿洲原种增量回写至共享账本。"""
-    if ctx.ledger is None:
-        return
-    if not scan.visited_buildings:
-        return
-    merged_stock = dict(ctx.ledger.stock)
-    changed = False
-    for seed_name, qty in scan.seed_stock.items():
-        merged_stock[seed_name] = max(0, int(qty))
-        changed = True
-    if scan.oasis_seed_owned is not None:
-        merged_stock["绿洲原种"] = max(0, int(scan.oasis_seed_owned))
-        changed = True
-    merged_in_prog = dict(ctx.ledger.in_progress)
-    for seed_name, qty in scan.in_progress.items():
-        merged_in_prog[seed_name] = max(0, int(qty))
-        changed = True
-    free_slots = dict(ctx.ledger.free_slots_by_building)
-    free_slots[SEED_FACTORY_OFFICIAL_NAME] = max(0, int(scan.free_slots))
-    live_cap = scan.stock_cap if (scan.stock_cap is not None and scan.stock_cap > 0) else None
-    if (
-        changed
-        or SEED_FACTORY_OFFICIAL_NAME not in ctx.ledger.free_slots_by_building
-        or (live_cap is not None and getattr(ctx.ledger, "seed_stock_cap", None) != live_cap)
-    ):
-        ctx.ledger.set_inventory_snapshot(
-            stock=merged_stock,
-            in_progress=merged_in_prog,
-            free_slots_by_building=free_slots,
-            seed_stock_cap=live_cap,
-        )
 
 
 def _extract_farm_plant_ocr_snapshot(
@@ -2870,7 +2806,7 @@ class FarmHarvestTask(BaseAutonomousTask):
 
 
 class FarmReplantTask(BaseAutonomousTask):
-    """农田 P3 三模式精准混种/同种全扫、双判满仓停种与双模式自适应单跑自治任务单元（`island.farm:replant`）。"""
+    """农田 P3 三模式精准混种/同种全扫与双判满仓停种自治任务单元（`island.farm:replant`，与选种厂解耦）。"""
 
     descriptor: TaskDescriptor = _FARM_REPLANT_DESCRIPTOR
 
@@ -2887,7 +2823,6 @@ class FarmReplantTask(BaseAutonomousTask):
         ctx: TaskExecutionContext,
         *,
         fresh_factory_fact: Mapping[str, Any] | None = None,
-        sf_scan: SeedFactoryScanResult | None = None,
         seed_factory_mode: str = "disabled",
         live_tray_seed_stock: Mapping[str, int] | None = None,
         live_crop_full_flags: Mapping[str, bool] | None = None,
@@ -2899,7 +2834,7 @@ class FarmReplantTask(BaseAutonomousTask):
             1, int(farm_cfg.yield_per_plot or DEFAULT_CROP_YIELD_PER_PLOT)
         )
 
-        # 解析动态种子库存上限与已解锁种子清单（同波次前置事实 / 单跑直连选种厂 / 账本缓存 / 默认值）
+        # 解析动态种子库存上限与已解锁种子清单（同波次工厂前置事实 / 账本缓存 / 默认值）
         seed_stock_cap: int | None = None
         unlocked_seeds: tuple[str, ...] = ()
         fact_seed_stock: dict[str, int] = {}
@@ -2909,12 +2844,6 @@ class FarmReplantTask(BaseAutonomousTask):
             if fresh_factory_fact.get("unlocked_seeds"):
                 unlocked_seeds = tuple(fresh_factory_fact["unlocked_seeds"])
             fact_seed_stock = dict(fresh_factory_fact.get("seed_stock") or {})
-        elif sf_scan is not None and sf_scan.visited_buildings:
-            if sf_scan.stock_cap is not None and sf_scan.stock_cap > 0:
-                seed_stock_cap = int(sf_scan.stock_cap)
-            if sf_scan.unlocked_seeds:
-                unlocked_seeds = tuple(sf_scan.unlocked_seeds)
-            fact_seed_stock = dict(sf_scan.seed_stock)
         if seed_stock_cap is None:
             seed_stock_cap = _resolve_ledger_seed_stock_cap(ctx)
 
@@ -3057,7 +2986,6 @@ class FarmReplantTask(BaseAutonomousTask):
             "unlocked_seeds": unlocked_seeds,
             "seed_stock_cap": seed_stock_cap,
             "seed_factory_mode": seed_factory_mode,
-            "sf_scan": sf_scan,
         }
 
     async def enter(
@@ -3092,77 +3020,15 @@ class FarmReplantTask(BaseAutonomousTask):
             ctx.set_module_output("island.farm:replant", res)
             return EntryVerificationResult.failed("农田建筑已局部降级", target_name="农田")
 
-        # 双模式自适应前置：有新鲜工厂前置事实则零点击复用；
-        # 否则单跑/工厂关停时，若当前无空地（如方案 A 首趟已原地种完）或无任何潜在补种目标（如 demand 模式无需求），
-        # 跳过 enter 阶段的收种预扫，统一延后至 execute 单次进选种厂完成领种+排产，彻底消除进厂两遍开销。
+        # 农田与选种厂彻底解耦：仅零点击复用同波次新鲜工厂快照（若存在），绝不跨界进出选种厂
         fresh_factory_fact = _resolve_fresh_factory_seed_fact(ctx)
-        sf_scan: SeedFactoryScanResult | None = None
-        deferred_single_seed_factory = False
-        wave_state_pre = ctx.get_module_output(FARM_WAVE_STATE_KEY)
-        if (
-            isinstance(wave_state_pre, Mapping)
-            and wave_state_pre.get("harvest_ref") == id(stage1_farm)
-        ):
-            pre_available_empty = max(0, int(wave_state_pre.get("remaining_empty", 0)))
-        else:
-            pre_available_empty = max(
-                0, int(stage1_farm.empty_plots) + int(stage1_farm.harvested_plots)
-            )
-        pre_has_rigid_gaps = bool(
-            ctx.ledger is not None
-            and ctx.ledger.gap_plan is not None
-            and ctx.ledger.gap_plan.farm_crop_gaps
-        )
-        pre_has_potential_target = (
-            farm_cfg.plant_mode == "automatic"
-            or (farm_cfg.plant_mode == "custom" and bool(farm_cfg.active_crop_targets))
-            or pre_has_rigid_gaps
-        )
-        if fresh_factory_fact is not None:
-            seed_factory_mode = "reuse_fresh_fact"
-        elif _should_self_manage_seed_factory(ctx, fresh_factory_fact):
-            seed_factory_mode = "standalone_self_contained"
-            if pre_available_empty <= 0 or not pre_has_potential_target:
-                deferred_single_seed_factory = True
-            else:
-                stage1_full_crops = sorted(
-                    k for k, v in (stage1_farm.crop_full_flags or {}).items() if v
-                )
-
-                async def _should_produce_sf_in_place(
-                    pre_sf: SeedFactoryScanResult,
-                ) -> bool:
-                    _sync_seed_factory_scan_to_ledger(ctx, pre_sf)
-                    preview_ctx = await self._prepare_replant_plan(
-                        ctx,
-                        fresh_factory_fact=None,
-                        sf_scan=pre_sf,
-                        seed_factory_mode=seed_factory_mode,
-                    )
-                    return not bool(preview_ctx["plant_plan"])
-
-                try:
-                    sf_scan = await collect_and_scan_seed_factory_only(
-                        ctx,
-                        produce_if_no_farm_work_fn=_should_produce_sf_in_place,
-                        full_crops=stage1_full_crops or None,
-                    )
-                except TypeError:
-                    # 兼容单测 monkeypatch 仅接受旧签名 (_ctx, **kw) 之外的位置/简化桩
-                    sf_scan = await collect_and_scan_seed_factory_only(ctx)
-                if sf_scan.visited_buildings:
-                    _invalidate_farm_camera_state(ctx)
-                    _sync_seed_factory_scan_to_ledger(ctx, sf_scan)
-        else:
-            seed_factory_mode = "disabled"
+        seed_factory_mode = "reuse_fresh_fact" if fresh_factory_fact is not None else "disabled"
 
         plan_ctx = await self._prepare_replant_plan(
             ctx,
             fresh_factory_fact=fresh_factory_fact,
-            sf_scan=sf_scan,
             seed_factory_mode=seed_factory_mode,
         )
-        plan_ctx["deferred_single_seed_factory"] = deferred_single_seed_factory
 
         # 防误短路补探（ADR-0017）：有空地 + 仍有未满仓/未达标作物 + 初步计划为空 + 本波次尚未读过空地 3×6 托盘时，
         # 点开首块空地实读托盘回写账本并重算；若重算可种则保持该空地打开原地开种，零多余点击。
@@ -3207,7 +3073,6 @@ class FarmReplantTask(BaseAutonomousTask):
                 plan_ctx = await self._prepare_replant_plan(
                     ctx,
                     fresh_factory_fact=fresh_factory_fact,
-                    sf_scan=sf_scan,
                     seed_factory_mode=seed_factory_mode,
                     live_tray_seed_stock=p_seeds,
                     live_crop_full_flags=p_full,
@@ -3290,65 +3155,6 @@ class FarmReplantTask(BaseAutonomousTask):
             },
         )
 
-    async def _maybe_run_standalone_seed_factory_produce(
-        self,
-        ctx: TaskExecutionContext,
-        *,
-        seed_factory_mode: str,
-        sf_scan: SeedFactoryScanResult | None,
-        rigid_missing_seeds: Mapping[str, int],
-        idle_missing_seeds: Mapping[str, int],
-        full_crops: Sequence[str],
-        force_backfill: bool,
-        close_farm_first: bool,
-        deferred_single_visit: bool = False,
-    ) -> SeedFactoryScanResult | None:
-        """独立单跑/工厂关停模式下，在农田完成后按三层顺位回填选种厂空槽（仅访问选种厂 1 座）。
-
-        严格遵守双轨隔离：仅将 `rigid_missing_seeds` 送入第一层 `extra_farm_seed_demands`，
-        空闲缺种 `idle_missing_seeds` 严禁升格进第一层，而是由第二层 `idle_farm_crop_gaps`
-        按农作物总存量从低到高均衡喂田。
-        """
-        if seed_factory_mode != "standalone_self_contained":
-            return None
-        if ctx.should_preempt():
-            return None
-        if not deferred_single_visit:
-            if sf_scan is None or not sf_scan.visited_buildings:
-                return None
-            if getattr(sf_scan, "produced_in_place", False):
-                return None
-            if sf_scan.upgrading or sf_scan.free_slots <= 0:
-                return None
-            has_scan_plan = sf_scan.plan is not None and sf_scan.plan.total_quantity > 0
-            if not (
-                rigid_missing_seeds
-                or idle_missing_seeds
-                or force_backfill
-                or has_scan_plan
-            ):
-                return None
-
-        if close_farm_first:
-            last_frame = ctx.get_module_output(_FARM_LAST_FRAME_KEY)
-            if isinstance(last_frame, CapturedFrame):
-                _close_farm_if_not_clean_hud(ctx, last_frame, label="task:farm:close")
-            check_frame = capture_frame(ctx)  # type: ignore[arg-type]
-            if not _is_frame_clean_hud(ctx, check_frame):
-                ctx.set_module_output(_FARM_LAST_FRAME_KEY, check_frame)
-                return None
-
-        sf_produce = await produce_seed_factory_only(
-            ctx,
-            extra_farm_seed_demands=rigid_missing_seeds or None,
-            full_crops=full_crops or None,
-        )
-        if sf_produce.visited_buildings:
-            _sync_seed_factory_scan_to_ledger(ctx, sf_produce)
-        _invalidate_farm_camera_state(ctx)
-        ctx.set_module_output(_FARM_LAST_FRAME_KEY, None)
-        return sf_produce
-
     async def execute(
         self,
         ctx: TaskExecutionContext,
@@ -3379,8 +3185,6 @@ class FarmReplantTask(BaseAutonomousTask):
         )
         unlocked_seeds: tuple[str, ...] = tuple(ps.get("unlocked_seeds") or ())
         seed_factory_mode = str(ps.get("seed_factory_mode") or "disabled")
-        sf_scan: SeedFactoryScanResult | None = ps.get("sf_scan")
-        deferred_single_seed_factory = bool(ps.get("deferred_single_seed_factory", False))
         all_plots_occupied = bool(ps.get("all_plots_occupied", False))
         pass1_planted_records: tuple[FarmPlantingRecord, ...] = tuple(
             wave_state.get("pass1_planted_records") or ()
@@ -3388,13 +3192,6 @@ class FarmReplantTask(BaseAutonomousTask):
         pass1_planted_by_crop: dict[str, int] = dict(
             wave_state.get("pass1_planted_by_crop") or {}
         )
-
-        def _merge_sf_produced(sf_res: SeedFactoryScanResult) -> dict[str, int]:
-            out_q: dict[str, int] = dict(sf_res.queued)
-            for s_k, s_v in (sf_res.instant_crafted or {}).items():
-                if s_v > 0:
-                    out_q[s_k] = out_q.get(s_k, 0) + int(s_v)
-            return out_q
 
         dynamic_crop_cap = (
             replant_plan.dynamic_crop_cap
@@ -3405,14 +3202,6 @@ class FarmReplantTask(BaseAutonomousTask):
         all_targets_full = bool(replant_plan.all_targets_full) if replant_plan else False
 
         action_evidences: list[ActionEvidence] = []
-        if sf_scan is not None and sf_scan.action_evidences:
-            action_evidences.extend(sf_scan.action_evidences)
-        sf_queued: dict[str, int] = (
-            _merge_sf_produced(sf_scan)
-            if (sf_scan is not None and getattr(sf_scan, "produced_in_place", False))
-            else {}
-        )
-        sf_skipped_reason = sf_scan.skipped_reason if sf_scan is not None else ""
 
         # 短路路径 1：无空地（含方案 A 首趟已原地种完全部空地，或实机探查全部田块均在生长中）
         if available_empty <= 0 or all_plots_occupied:
@@ -3423,23 +3212,6 @@ class FarmReplantTask(BaseAutonomousTask):
                     for c_name, c_gap in list(ctx.ledger.gap_plan.farm_crop_gaps.items()):
                         if c_gap.net_gap > 0:
                             ctx.ledger.mark_no_progress(item=c_name)
-
-            sf_produce = await self._maybe_run_standalone_seed_factory_produce(
-                ctx,
-                seed_factory_mode=seed_factory_mode,
-                sf_scan=sf_scan,
-                rigid_missing_seeds={},
-                idle_missing_seeds={},
-                full_crops=sorted(full_crops_set),
-                force_backfill=bool(pass1_planted_records),
-                close_farm_first=False,
-                deferred_single_visit=deferred_single_seed_factory,
-            )
-            if sf_produce is not None:
-                sf_queued = _merge_sf_produced(sf_produce)
-                if sf_produce.skipped_reason:
-                    sf_skipped_reason = sf_produce.skipped_reason
-                action_evidences.extend(sf_produce.action_evidences)
 
             init_avail_empty = int(
                 wave_state.get(
@@ -3465,33 +3237,24 @@ class FarmReplantTask(BaseAutonomousTask):
                     "single_pass_in_place" if pass1_planted_records else "short_circuit"
                 ),
                 seed_factory_mode=seed_factory_mode,
-                seed_factory_queued=sf_queued,
-                seed_factory_skipped_reason=sf_skipped_reason,
                 dynamic_crop_cap=dynamic_crop_cap,
                 full_crops=tuple(sorted(full_crops_set)),
                 missing_seeds={},
             )
             if (
                 ctx.get_module_output("island.farm:replant") is None
-                or sf_queued
                 or pass1_planted_records
-                or sf_skipped_reason
             ):
                 ctx.set_module_output("island.farm:replant", res)
-            has_progress = bool(action_evidences)
             return TaskExecutionDraft.completed(
                 finish_scope=FinishScope.CYCLE,
-                claimed_made_progress=has_progress,
-                action_evidences=action_evidences,
-                verified_noop=not has_progress,
+                claimed_made_progress=False,
+                action_evidences=(),
+                verified_noop=True,
                 verified_noop_reason=(
-                    (
-                        "农田首趟已完成全部原地补种，二趟零点击收敛"
-                        if pass1_planted_records
-                        else "农田当前无空余耕地可补种"
-                    )
-                    if not has_progress
-                    else ""
+                    "农田首趟已完成全部原地补种，二趟零点击收敛"
+                    if pass1_planted_records
+                    else "农田当前无空余耕地可补种"
                 ),
             )
 
@@ -3512,82 +3275,16 @@ class FarmReplantTask(BaseAutonomousTask):
 
             wave_state["replant_runs"] = int(wave_state.get("replant_runs", 0)) + 1
 
-            # 独立单跑且实机触达选种厂（或延后单次进厂）：原地按三层顺位回填选种厂空槽，升级/满槽/绿洲不足静默收敛
-            if seed_factory_mode == "standalone_self_contained" and (
-                deferred_single_seed_factory
-                or (sf_scan is not None and bool(sf_scan.visited_buildings))
-            ):
-                sf_produce = await self._maybe_run_standalone_seed_factory_produce(
-                    ctx,
-                    seed_factory_mode=seed_factory_mode,
-                    sf_scan=sf_scan,
-                    rigid_missing_seeds=rigid_missing_seeds,
-                    idle_missing_seeds=idle_missing_seeds,
-                    full_crops=sorted(full_crops_set),
-                    force_backfill=bool(missing_seeds or pass1_planted_records),
-                    close_farm_first=False,
-                    deferred_single_visit=deferred_single_seed_factory,
-                )
-                if sf_produce is not None:
-                    sf_queued = _merge_sf_produced(sf_produce)
-                    if sf_produce.skipped_reason:
-                        sf_skipped_reason = sf_produce.skipped_reason
-                    action_evidences.extend(sf_produce.action_evidences)
-
-                sf_effective = sf_produce if sf_produce is not None else sf_scan
-                if all_targets_full:
-                    skip_tag = "all_crops_full"
-                    noop_msg = "全部目标农作物已达满仓上限，静默停种"
-                elif sf_effective is not None and (
-                    sf_effective.upgrading or (sf_effective.free_slots <= 0 and not sf_queued)
-                ):
-                    skip_tag = "seed_factory_busy_or_upgrading"
-                    noop_msg = f"选种厂暂不可排产（{sf_skipped_reason}），静默收敛"
-                elif sf_queued:
-                    skip_tag = "seed_factory_backfilled"
-                    noop_msg = ""
-                elif missing_seeds:
-                    skip_tag = "seed_shortage_converged"
-                    noop_msg = "缺种且选种厂受限（绿洲原种不足或满槽），静默收敛"
-                else:
-                    skip_tag = "no_seed_or_demand_to_plant"
-                    noop_msg = "农田当前无待补种作物目标"
-
-                res = FarmReplantResult(
-                    enabled=True,
-                    plant_mode=farm_cfg.plant_mode,
-                    available_empty_plots=int(
-                        wave_state.get("initial_available_empty", available_empty)
-                    ),
-                    planted_records=pass1_planted_records,
-                    planted_by_crop=pass1_planted_by_crop,
-                    skipped_reason=skip_tag,
-                    persisted_farm_plots=existing_plots_raw,
-                    replant_strategy=(
-                        "single_pass_in_place" if pass1_planted_records else "short_circuit"
-                    ),
-                    seed_factory_mode=seed_factory_mode,
-                    seed_factory_queued=sf_queued,
-                    seed_factory_skipped_reason=sf_skipped_reason,
-                    dynamic_crop_cap=dynamic_crop_cap,
-                    full_crops=tuple(sorted(full_crops_set)),
-                    missing_seeds=dict(missing_seeds),
-                )
-                ctx.set_module_output("island.farm:replant", res)
-                has_progress = bool(action_evidences)
-                return TaskExecutionDraft.completed(
-                    finish_scope=FinishScope.CYCLE,
-                    claimed_made_progress=has_progress,
-                    action_evidences=action_evidences,
-                    verified_noop=not has_progress,
-                    verified_noop_reason=noop_msg if not has_progress else "",
-                )
-
-            # 集成模式或未直连选种厂且缺种借用开启：仅刚性外部请求缺种发非锁仓统一资源请求进入 waiting_resource；
+            # 仅在工厂模块启用且允许选种厂按需制种时，为刚性外部请求缺种发非锁仓资源请求进入 waiting_resource；
             # 空闲水位/满仓缺种严禁升格塞入刚性请求，交由选种厂第二层按农作物存量从低到高均衡喂田。
+            proj_cur = _resolve_projection_farm(ctx)
+            can_wait_seed_factory = bool(
+                farm_cfg.use_seed_factory_on_shortage
+                and proj_cur.factory.seed_factory.farm_on_demand_seed_enabled
+            )
             if (
                 rigid_missing_seeds
-                and farm_cfg.use_seed_factory_on_shortage
+                and can_wait_seed_factory
                 and ctx.ledger is not None
             ):
                 wake_bundles = [{s_item: 1} for s_item in rigid_missing_seeds]
@@ -3958,7 +3655,7 @@ class FarmReplantTask(BaseAutonomousTask):
                 wave_state.get("seed_tray_observed")
                 or stage1_farm_fact.seed_tray_observed
                 or (preopened is not None and preopened.parsed.get("seed_tray_observed"))
-                or seed_factory_mode in ("reuse_fresh_fact", "standalone_self_contained")
+                or seed_factory_mode == "reuse_fresh_fact"
             )
             replant_seed_tray_attempts = 0
 
@@ -4263,24 +3960,6 @@ class FarmReplantTask(BaseAutonomousTask):
                     ) <= 0:
                         break
 
-        # --- Phase D：独立单跑/工厂关停模式下，播种后按三层顺位回填选种厂空槽 ---
-        if not preempted_now and not no_change_limit_hit:
-            sf_produce = await self._maybe_run_standalone_seed_factory_produce(
-                ctx,
-                seed_factory_mode=seed_factory_mode,
-                sf_scan=sf_scan,
-                rigid_missing_seeds=rigid_missing_seeds,
-                idle_missing_seeds=idle_missing_seeds,
-                full_crops=sorted(full_crops_set),
-                force_backfill=bool(planted_records_now),
-                close_farm_first=True,
-            )
-            if sf_produce is not None:
-                sf_queued = _merge_sf_produced(sf_produce)
-                if sf_produce.skipped_reason:
-                    sf_skipped_reason = sf_produce.skipped_reason
-                action_evidences.extend(sf_produce.action_evidences)
-
         prev_replant = ctx.get_module_output("island.farm:replant")
         if not isinstance(prev_replant, FarmReplantResult):
             prev_replant = None
@@ -4305,8 +3984,6 @@ class FarmReplantTask(BaseAutonomousTask):
             persisted_farm_plots=dict(saved_state.get("farmPlots") or {}),
             replant_strategy=used_strategy,
             seed_factory_mode=seed_factory_mode,
-            seed_factory_queued=sf_queued,
-            seed_factory_skipped_reason=sf_skipped_reason,
             dynamic_crop_cap=dynamic_crop_cap,
             full_crops=tuple(sorted(full_crops_set)),
             missing_seeds=dict(missing_seeds),
@@ -4324,7 +4001,6 @@ class FarmReplantTask(BaseAutonomousTask):
                     "plantedByCrop": dict(planted_by_crop_now),
                     "replantStrategy": used_strategy,
                     "seedFactoryMode": seed_factory_mode,
-                    "seedFactoryQueued": dict(sf_queued),
                 },
             )
             if planted_records_now
@@ -4352,16 +4028,13 @@ class FarmReplantTask(BaseAutonomousTask):
             )
 
         remaining_after = int(wave_state.get("remaining_empty", 0))
+        proj_after = _resolve_projection_farm(ctx)
         if (
             remaining_after > 0
             and rigid_missing_seeds
             and farm_cfg.use_seed_factory_on_shortage
+            and proj_after.factory.seed_factory.farm_on_demand_seed_enabled
             and ctx.ledger is not None
-            and not (
-                seed_factory_mode == "standalone_self_contained"
-                and sf_scan is not None
-                and bool(sf_scan.visited_buildings)
-            )
         ):
             wake_bundles = [{s_item: 1} for s_item in rigid_missing_seeds]
             ctx.ledger.submit_resource_request(
@@ -4425,8 +4098,7 @@ _STRATEGY_LABELS: dict[str, str] = {
 
 _SEED_MODE_LABELS: dict[str, str] = {
     "reuse_fresh_fact": "复用波次工厂前置事实",
-    "standalone_self_contained": "独立单跑直连选种厂",
-    "disabled": "未启用选种厂联动",
+    "disabled": "独立耕种（选种厂归口工厂）",
 }
 
 
@@ -4598,15 +4270,6 @@ class IslandFarmModule(BaseGameplayModule):
                     "label": "本轮混种明细",
                     "value": "、".join(
                         f"{c}×{n}块" for c, n in s4_farm.planted_by_crop.items()
-                    ),
-                }
-            )
-        if s4_farm is not None and s4_farm.seed_factory_queued:
-            kv_list.append(
-                {
-                    "label": "选种厂回填排产",
-                    "value": "、".join(
-                        f"{s}×{n}" for s, n in s4_farm.seed_factory_queued.items()
                     ),
                 }
             )
