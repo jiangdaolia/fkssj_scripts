@@ -74,8 +74,9 @@ FLEET_SELECT_CHECKBOX_CLICK_DY: float = 33.0
 # 行顶纯战力数值聚焦裁切区（严格避开左侧拳头图标 x<=442 与右侧状态/加速列 x>=625）
 FLEET_SELECT_POWER_X: tuple[int, int] = (446, 622)
 FLEET_SELECT_POWER_HEIGHT: int = 95
-# 底部精确汽油 `余额/耗量`（如 `302939/500`）所在带
+# 底部精确汽油 `余额/耗量`（如 `302939/500`）所在带与避开左侧油桶图标的聚焦纯数字裁切区
 FLEET_SELECT_GASOLINE_BAND: tuple[int, int, int, int] = (520, 1215, 760, 1290)
+FLEET_SELECT_GASOLINE_FOCUSED_ROI: tuple[int, int, int, int] = (550, 1222, 745, 1282)
 # `出征` 按钮参考中心与 OCR 定位容差
 FLEET_SELECT_DEPART_PT: tuple[float, float] = (621.0, 1320.0)
 FLEET_SELECT_DEPART_TOLERANCE_PX: float = 40.0
@@ -104,6 +105,7 @@ __all__ = [
     "FLEET_SELECT_DEPART_PT",
     "FLEET_SELECT_DEPART_TOLERANCE_PX",
     "FLEET_SELECT_GASOLINE_BAND",
+    "FLEET_SELECT_GASOLINE_FOCUSED_ROI",
     "FLEET_SELECT_MAX_ROWS",
     "FLEET_SELECT_POWER_HEIGHT",
     "FLEET_SELECT_POWER_X",

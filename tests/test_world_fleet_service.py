@@ -328,3 +328,67 @@ def test_read_world_status_supports_three_fleet_layout_and_combat_state() -> Non
     assert partial.slots[0].state is FleetState.UNKNOWN
     assert partial.slots[1].state is FleetState.MARCHING and partial.slots[1].march_remaining_s == 7
     assert partial.slots[2].state is FleetState.GARRISONED
+
+
+def test_read_fleet_select_recovers_from_dropped_leading_digit_even_with_cached_hint() -> None:
+    """实机事故回归：6 位数汽油（如 `781234/500`）首位偶发丢字识成 `81234/500` 时，
+    即使会话已有 `cached_hint`，也不应否决清晰斜杠读数导致明明有空闲船却拒发出征；且残数不污染缓存。"""
+    from backend.vision.ports import OcrLine
+
+    svc = WorldFleetService()
+    # 场景 A：先缓存真实余额 781234，再遇丢首位 `80734/500` -> 不返回 None，且不污染高量级缓存
+    rig = _rig(
+        {
+            "fs1": ((C, U), ROWS_TWO_IDLE, "781234/500"),
+            "fs2": ((C, U), ROWS_TWO_IDLE, "80734/500"),
+        },
+        start="fs1",
+    )
+    snap1 = svc.read_fleet_select(rig.ctx)
+    assert snap1 is not None and snap1.gasoline_balance == 781_234 and snap1.gasoline_cost == 500
+    assert rig.screen is not None
+    rig.screen.jump_to("fs2")
+    snap2 = svc.read_fleet_select(rig.ctx)
+    assert snap2 is not None
+    assert snap2.gasoline_cost == 500
+    assert snap2.gasoline_balance is not None and snap2.gasoline_balance >= 500
+    # 高量级缓存不被丢首位残数污染
+    assert svc.cached_gasoline(rig.ctx) is not None and svc.cached_gasoline(rig.ctx) >= 700_000
+
+    # 场景 B：聚焦放大 OCR 返回清晰完整 `645478/500` 时，优先于整弹窗截断文本 `45478/500`
+    svc_b = WorldFleetService()
+    rig_b = _rig({"fs_trunc": ((C, U), ROWS_TWO_IDLE, "45478/500")}, start="fs_trunc")
+    rig_b.bundle.ocr.register("fs_trunc", "fleet_select_gasoline", [OcrLine("645478/500", 0.99, (8, 6, 170, 44))])
+    snap_b = svc_b.read_fleet_select(rig_b.ctx)
+    assert snap_b is not None
+    assert snap_b.gasoline_balance == 645_478
+    assert snap_b.gasoline_cost == 500
+
+
+def test_dispatch_retries_fleet_select_open_when_dialog_animates_late() -> None:
+    """实机回归：点击目标动作钮后选队弹窗慢半拍（首帧仍在大地图、第 2 帧才出选队窗），须稳态重抓并成功出征。"""
+    from dataclasses import replace
+
+    rig = _rig(
+        {
+            "fs": ((C, U), ROWS_TWO_IDLE, "645000/500"),
+        },
+        transitions=[
+            Transition("fs", DEPART, WORLD_FRAME),
+        ],
+        start=WORLD_FRAME,
+    )
+    # 模拟选队窗在首帧后第 2 次抓帧才渲染完成（舰队一已是最弱空闲 150.16万，默认勾选即可直接出征）
+    orig_cap = rig.bundle.window.capture_frame
+    calls = {"n": 0}
+
+    def _delayed_cap():
+        calls["n"] += 1
+        if calls["n"] == 2 and rig.screen is not None:
+            rig.screen.jump_to("fs")
+        return orig_cap()
+
+    rig.bundle.window.capture_frame = _delayed_cap  # type: ignore[method-assign]
+    rig.ctx.tuning = replace(rig.ctx.tuning, post_click_settle_s=0.05)
+    outcome = WorldFleetService().dispatch(rig.ctx, DispatchMission(kind=DispatchKind.NON_COMBAT))
+    assert outcome.dispatched is True

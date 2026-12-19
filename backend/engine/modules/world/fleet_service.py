@@ -56,6 +56,7 @@ from backend.engine.modules.world.layout import (
     FLEET_SELECT_DEPART_PT,
     FLEET_SELECT_DEPART_TOLERANCE_PX,
     FLEET_SELECT_GASOLINE_BAND,
+    FLEET_SELECT_GASOLINE_FOCUSED_ROI,
     FLEET_SELECT_MAX_ROWS,
     FLEET_SELECT_ROW_HEIGHT,
     FLEET_SELECT_SAFE_CLOSE_PT,
@@ -325,31 +326,45 @@ class WorldFleetService:
             )
 
         gas_text = " ".join(ln.compact for ln in lines if _in_band(ln, FLEET_SELECT_GASOLINE_BAND))
+        focused_gas_text = self._read_gasoline_focused(ctx, frm)
         # 选择舰队弹窗打开时顶栏被半透明遮罩压暗，优先使用无遮罩世界大地图 / 上次精确读数缓存的汽油量级
         cached_hint = self._cache.gasoline(ctx.epoch)
         hint = cached_hint if cached_hint is not None else self.read_coarse_gasoline(ctx, frm)
-        reading = parse_gasoline_ratio(
-            gas_text,
-            balance_hint=hint,
-            expected_cost=expected_cost,
-            petrol_per_fleet=self._petrol_per_fleet,
-            max_fleets=self._max_fleets,
-        )
-        if reading is None and cached_hint is None and "/" in gas_text:
-            # 压暗顶栏偶发把 `65.05万` 识成 `05.05万`；当底部含明确斜杠且耗量为单队耗油合法倍数时，不被压暗误读否决
-            fallback = parse_gasoline_ratio(
-                gas_text,
-                balance_hint=None,
+        reading = None
+        for cand_text in (focused_gas_text, gas_text):
+            if not cand_text:
+                continue
+            reading = parse_gasoline_ratio(
+                cand_text,
+                balance_hint=hint,
                 expected_cost=expected_cost,
                 petrol_per_fleet=self._petrol_per_fleet,
                 max_fleets=self._max_fleets,
             )
-            if (
-                fallback is not None
-                and fallback.cost % self._petrol_per_fleet == 0
-                and 1 <= (fallback.cost // self._petrol_per_fleet) <= self._max_fleets
-            ):
-                reading = fallback
+            if reading is not None:
+                gas_text = cand_text
+                break
+        if reading is None:
+            # 实机防护：6 位数汽油首位偶发丢字（如 `781234/500` -> `81234/500`）或顶栏压暗误读，
+            # 只要聚焦/整弹窗文本含清晰斜杠且耗量为单队耗油合法倍数，绝不被旧 hint 一票否决导致空闲船拒发。
+            for cand_text in (focused_gas_text, gas_text):
+                if not cand_text or "/" not in cand_text:
+                    continue
+                fallback = parse_gasoline_ratio(
+                    cand_text,
+                    balance_hint=None,
+                    expected_cost=expected_cost,
+                    petrol_per_fleet=self._petrol_per_fleet,
+                    max_fleets=self._max_fleets,
+                )
+                if (
+                    fallback is not None
+                    and fallback.cost % self._petrol_per_fleet == 0
+                    and 1 <= (fallback.cost // self._petrol_per_fleet) <= self._max_fleets
+                ):
+                    reading = fallback
+                    gas_text = cand_text
+                    break
         depart_line = next((ln for ln in lines if ln.compact == "出征"), None)
         depart_pt: tuple[float, float] | None = None
         if depart_line is not None:
@@ -368,8 +383,36 @@ class WorldFleetService:
             depart_pt=depart_pt,
         )
         if refresh_cache and rows:
-            self._cache.overwrite_from_fleet_select(ctx.epoch, snapshot, now_ms=ctx.now_ms())
+            # 防止偶发丢首位残数（如 `80734` 对比已缓存 `781234`）反向污染高量级汽油缓存
+            cache_snap = snapshot
+            if (
+                cached_hint is not None
+                and cached_hint >= 100_000
+                and snapshot.gasoline_balance is not None
+                and snapshot.gasoline_balance < int(cached_hint * 0.2)
+            ):
+                cache_snap = FleetSelectSnapshot(
+                    frame_id=snapshot.frame_id,
+                    rows=snapshot.rows,
+                    gasoline_balance=cached_hint,
+                    gasoline_cost=snapshot.gasoline_cost,
+                    gasoline_text=snapshot.gasoline_text,
+                    depart_pt=snapshot.depart_pt,
+                )
+            self._cache.overwrite_from_fleet_select(ctx.epoch, cache_snap, now_ms=ctx.now_ms())
         return snapshot
+
+    @staticmethod
+    def _read_gasoline_focused(ctx: TaskExecutionContext, frame: CapturedFrame) -> str:
+        """聚焦裁切并 2x 放大底部纯汽油数字区（避开左侧油桶图标），降低 6 位数首位丢字概率。"""
+        lines = _io.ocr_lines_upscaled(
+            ctx,
+            frame,
+            FLEET_SELECT_GASOLINE_FOCUSED_ROI,
+            roi_name="fleet_select_gasoline",
+            scale=2.0,
+        )
+        return " ".join(ln.compact for ln in lines if ln.compact)
 
     @staticmethod
     def _read_row_power_focused(ctx: TaskExecutionContext, frame: CapturedFrame, row_index: int) -> int | None:
@@ -475,6 +518,14 @@ class WorldFleetService:
         clicks: list[str] = []
         frame = _io.capture(ctx)
         first = self.read_fleet_select(ctx, frame)
+        if first is None and _io.settle_s(ctx) > 0.0:
+            # 选队弹窗动画慢半拍时稳态重抓最多 2 拍，避免空手返回
+            for _ in range(2):
+                _io.sleep_hard_interruptible(ctx, max(_io.settle_s(ctx), 0.45))
+                frame = _io.capture(ctx)
+                first = self.read_fleet_select(ctx, frame)
+                if first is not None:
+                    break
         if first is None:
             return DispatchOutcome(dispatched=False, reason="选择舰队弹窗未打开（正向识别失败），未做任何点击")
         expected_cost = self._petrol_per_fleet * max(1, len(first.checked_indices))

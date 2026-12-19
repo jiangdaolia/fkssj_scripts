@@ -1512,3 +1512,11 @@ async def test_e2e_collapse_bottom_card_after_late_world_transition_recovers_wit
     # 绝不能因为第 1 枚竞态就把大地图误扫成 0 图钉提前退出，第 2 枚「打捞宝箱」必须正常派出
     assert sim.dispatch_order == ["打捞宝箱(blue,k=1)"]
     bundle.raw_input.assert_no_forbidden_clicks(STORE.calibration)
+
+
+def test_radar_bottom_card_collapse_point_is_outside_world_minimap_and_forbidden_zones() -> None:
+    """实机事故回归：收海图底卡安全点绝不可落入世界大地图左上角小地图（x∈[0,260]×y∈[160,410]）或任何付费禁区。"""
+    cx, cy = RADAR_BOTTOM_CARD_COLLAPSE_PT
+    in_minimap = (0.0 <= cx <= 260.0) and (160.0 <= cy <= 410.0)
+    assert not in_minimap, f"RADAR_BOTTOM_CARD_COLLAPSE_PT={RADAR_BOTTOM_CARD_COLLAPSE_PT} 落入世界小地图区域"
+    assert STORE.calibration.check_forbidden_click(cx, cy) is None

@@ -567,6 +567,13 @@ class WorldRadarTask(BaseAutonomousTask):
                 elif slot.state is FleetState.IDLE:
                     fleet_march_done_ms.pop(slot.index, None)
 
+        def _record_fleet_select_timers(snapshot: Any, observed_ms: int) -> None:
+            for row in getattr(snapshot, "rows", ()):
+                if row.state is FleetState.MARCHING and row.march_remaining_s is not None:
+                    fleet_march_done_ms[row.index] = observed_ms + (row.march_remaining_s + MARCH_WAKE_BUFFER_S) * 1000
+                elif row.state is FleetState.IDLE:
+                    fleet_march_done_ms.pop(row.index, None)
+
         def _earliest_active_march_done_ms(now_ms: int) -> int | None:
             future = [t for t in fleet_march_done_ms.values() if t > now_ms]
             return min(future) if future else None
@@ -984,12 +991,13 @@ class WorldRadarTask(BaseAutonomousTask):
                 popup_frame = _io.capture(ctx)
                 # 三级故障隔离：检出高危 `购买 💎` 付费子卡直接穿透安全熔断（绝不盲点退出）
                 overlay = self._classify_overlay(ctx, popup_frame)
-                for _ in range(2):
+                max_go_settle_polls = 4 if _io.settle_s(ctx) > 0.0 else 2
+                for _ in range(max_go_settle_polls):
                     if overlay is not None and overlay.kind != "radar_bottom_card":
                         break
-                    # 远距离目标点「前往」后海图关闭与大地图相机飞移存在 ~0.5~1.0s 延迟，首帧仍见海图底卡或空白大地图时须稳态重抓
+                    # 首次从基地切世界大地图或加载特殊目标（如路易斯）时渲染可冻结 1.5~2.2s，须稳态重抓确认
                     if _io.settle_s(ctx) > 0.0:
-                        _io.sleep_hard_interruptible(ctx, max(_io.settle_s(ctx), 0.5))
+                        _io.sleep_hard_interruptible(ctx, max(_io.settle_s(ctx), 0.55))
                     popup_frame = _io.capture(ctx)
                     overlay = self._classify_overlay(ctx, popup_frame)
                 if overlay is not None and overlay.kind == "paid_hazard_subcard":
@@ -1152,8 +1160,10 @@ class WorldRadarTask(BaseAutonomousTask):
                         ctx_clicker(cta_proof, label=f"world_radar:cta:{cta_proof.action_word}")
                         _io.sleep_hard_interruptible(ctx, _io.settle_s(ctx))
                         outcome = self._fleet.dispatch(ctx, mission)
-                        if outcome.snapshot is not None and outcome.snapshot.gasoline_balance is not None:
-                            latest_gasoline = outcome.snapshot.gasoline_balance
+                        if outcome.snapshot is not None:
+                            if outcome.snapshot.gasoline_balance is not None:
+                                latest_gasoline = outcome.snapshot.gasoline_balance
+                            _record_fleet_select_timers(outcome.snapshot, ctx.now_ms())
                         if outcome.dispatched and outcome.evidence is not None:
                             dispatched_total += 1
                             wave_dispatched += 1

@@ -123,7 +123,8 @@ _SCOUT_RING_SIBLINGS: tuple[str, ...] = ("宣战", "守军")
 WORLD_POPUP_DISMISS_ACTION_WORDS: tuple[str, ...] = (*WORLD_CTA_ACTION_WORDS, "进攻")
 
 # HudGate 世界/海图零付费浮层已实证确定性关闭点
-RADAR_BOTTOM_CARD_COLLAPSE_PT: tuple[float, float] = (150.0, 350.0)
+# 海图展开底卡收起点（正中上方空白海图区，同时避开世界大地图左上角小地图 x<=260,y<=410 与全部付费禁区）
+RADAR_BOTTOM_CARD_COLLAPSE_PT: tuple[float, float] = (445.0, 365.0)
 RADAR_RULES_CARD_CLOSE_PT: tuple[float, float] = (150.0, 1200.0)
 WORLD_POPUP_BLANK_SEA_PT: tuple[float, float] = (150.0, 1150.0)
 FLEET_SELECT_SAFE_OUTSIDE_PT: tuple[float, float] = (200.0, 260.0)

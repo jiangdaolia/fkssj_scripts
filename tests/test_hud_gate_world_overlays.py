@@ -10,6 +10,7 @@ import pytest
 from backend.vision.ports import OcrLine
 from backend.vision.templates import VisionTemplateStore
 from backend.vision.testing import build_offline_platform_ports
+from backend.vision.world_safety import RADAR_BOTTOM_CARD_COLLAPSE_PT
 from tests.helpers.world_safety_frames import (
     make_clean_hud_frame,
     make_radar_map_frame,
@@ -66,7 +67,7 @@ def test_radar_bottom_card_and_rules_card_collapse_then_red_back_to_clean_hud() 
         "dismiss_world_overlay:radar_rules_card",
         "click_red_back_btn",
     ]
-    assert res.actions[0].coords == ((150.0, 350.0),)
+    assert res.actions[0].coords == (RADAR_BOTTOM_CARD_COLLAPSE_PT,)
     assert res.actions[1].coords == ((150.0, 1200.0),)
     bundle.raw_input.assert_no_forbidden_clicks()
 
