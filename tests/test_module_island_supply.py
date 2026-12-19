@@ -1009,10 +1009,19 @@ async def test_island_factory_pass1_dynamic_ring_degradation_and_full_slot_short
     assert fac_fact.value["factories"]["兵工厂"].short_name == "军工厂"
     assert safety.degradation.build_module_alert("工厂") is not None
 
-    # 满 6/6 槽且无秒产缺口 -> 二趟直接短路，零 task_produce 点击！
+    # Round 1 单原子工厂闭环完成 15 座建筑巡检（全 6/6 满槽 -> 零排产点击）并写入进度账本
+    produce_r1_out = ctx.get_module_output("island.factory:produce") or {}
+    assert produce_r1_out.get("pass2_short_circuited") is False
+    assert not any(":produce:" in c.label for c in bundle.raw_input.clicks)
+
+    # Round 2（同一波次/5 分钟内再次触发，全厂仍 6/6 满槽且无秒产缺口）-> 第 0 步直接 0 点击短路跳过！
+    clicks_before_r2 = len(bundle.raw_input.clicks)
+    sched_sc.on_wake_tick(now_ms=bundle.clock.now_ms() + 1_000, is_regular_wake=True, ctx=ctx)
+    await sched_sc.drain_until_quiescent(ctx)
+    assert len(bundle.raw_input.clicks) == clicks_before_r2
+
     produce_sc_out = ctx.get_module_output("island.factory:produce") or {}
     assert produce_sc_out.get("pass2_short_circuited") is True
-    assert not any("task_produce:" in c.label for c in bundle.raw_input.clicks)
 
     cards = assembler.assemble_cards(ctx)
     fac_card = cards["工厂"]
@@ -1107,6 +1116,9 @@ async def test_island_factory_pass2_instant_gap_idle_throttle_10_slot_reserve_sp
             state["instant_ready"] = False
         elif "stage4:produce:" in label:
             cur_title = ring[state["step"] % len(ring)]
+            item_p = label.rsplit(":", 1)[-1]
+            if item_p == "布匹":
+                state["cloth_stock"] = state.get("cloth_stock", 0) + 1
             if "材料厂" in cur_title or "金属厂" in cur_title:
                 state["instant_ready"] = True
         elif "stage4:instant_claim:" in label:
@@ -1125,10 +1137,10 @@ async def test_island_factory_pass2_instant_gap_idle_throttle_10_slot_reserve_sp
             if "材料厂" in title and (state["phase"], title) not in state["claimed_freed_bldgs"]:
                 return [OcrLine("可领取", 0.99)]
             return []
-        if roi_name == "factory_detail" and state["phase"] == "stage1":
+        if roi_name == "factory_detail":
             if "材料厂" in title:
                 return [
-                    OcrLine("布匹: 0", 0.99),
+                    OcrLine(f"布匹: {state.get('cloth_stock', 0)}", 0.99),
                     OcrLine("长绳: 50", 0.99),
                     OcrLine("粗纸: 0", 0.99),
                     OcrLine("预制板: 50", 0.99),
@@ -1143,24 +1155,22 @@ async def test_island_factory_pass2_instant_gap_idle_throttle_10_slot_reserve_sp
                 return [OcrLine("小麦种子: 1", 0.99), OcrLine("玉米种子: 0", 0.99)]
             if "兵工厂" in title:
                 return [OcrLine("耐火砖: 0", 0.99)]
-        if roi_name == "factory_queue" and state["phase"] == "stage1":
+        if roi_name == "factory_queue":
             if "海产厨房" in title:
                 # 2 槽占用 -> 剩 4 个空槽
                 return [OcrLine("烤鱼 x2", 0.99)]
             return []
-        if roi_name == "factory_recipe_detail" and state["phase"] == "stage4":
+        if roi_name == "factory_recipe_detail":
             # 详情卡双重准入：粗纸故意返回塑料不足 (塑料 25/30)，验证绝不盲点生产按钮且保留足够塑料供海水厂排产！
             if state["selected_item"] == "粗纸":
                 return [OcrLine("库存: 0/50", 0.99), OcrLine("塑料 25/30", 0.99)]
             return []
         if roi_name == "factory_slot1_countdown":
-            if state["phase"] == "stage4":
-                if "金属厂" in title:
-                    return [OcrLine("00:00:04", 0.99)]  # <= 5s 动态秒产自校准！
-                if "材料厂" in title:
-                    return [OcrLine("00:00:02", 0.99)]
-                return [OcrLine("00:35:00", 0.99)]
-            return []
+            if "金属厂" in title:
+                return [OcrLine("00:00:04", 0.99)]  # <= 5s 动态秒产自校准！
+            if "材料厂" in title:
+                return [OcrLine("00:00:02", 0.99)]
+            return [OcrLine("00:35:00", 0.99)]
         return []
 
     bundle.ocr._resolver = _ocr_resolver
@@ -1187,7 +1197,7 @@ async def test_island_factory_pass2_instant_gap_idle_throttle_10_slot_reserve_sp
                         default_tier=PriorityTier.P1,
                         default_order=10,
                         finish_scope=FinishScope.CYCLE,
-                        requires_facts=(FactRequirement(FACT_FACTORY_SNAPSHOT, hard=True),),
+                        requires_facts=(FactRequirement(FACT_FACTORY_SNAPSHOT, hard=False),),
                         leaves_clean_hud=False,
                     ),
                     execute_fn=self._exec_seed,
@@ -1315,7 +1325,11 @@ async def test_island_factory_pass2_instant_gap_idle_throttle_10_slot_reserve_sp
     assert ctx.ledger.stock["海藻"] == 25
 
     # 4) 海水提取厂（常规厂）、选种厂与兵工厂均由统一 produce 闭环完成排产
-    assert pass2_bldgs["海水提取厂"].long_idle_queued.get("淡水", 0) >= 1
+    sw_res = pass2_bldgs["海水提取厂"]
+    assert (
+        sw_res.long_idle_queued.get("淡水", 0)
+        + sw_res.long_mandatory_queued.get("淡水", 0)
+    ) >= 1
     assert pass2_bldgs["选种厂"].long_idle_queued == {"小麦种子": 2}
     assert set(pass2_bldgs["兵工厂"].long_idle_queued.keys()) <= {"耐火砖"}
 

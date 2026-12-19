@@ -166,6 +166,7 @@ def service_special_building(
             farm_seed_demands=runtime.farm_seed_demands,
             factory_seed_gaps=seed_order_gaps,
             unlocked_seeds=unlocked_seeds,
+            stock_cap=runtime.building_stock_cap.get("选种厂"),
         )
         runtime.seed_factory_plan_out = seed_plan.to_dict()
         bldg_inst_seed_gaps = {

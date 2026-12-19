@@ -1,6 +1,6 @@
 """生产建筑已解锁绿格一屏字模建账 + 低置信详情卡兜底共享 helper（ADR-0021）。
 
-由 `FactoryCollectTask`（`factory.py`）与统一排产面板观测 `_observe_building_panel_queue`
+由原子工厂排产闭环（`factory_unified/wave1.py` / `wave2.py`）与统一排产面板观测 `_observe_building_panel_queue`
 （`factory_unified/click_ops.py`）共同调用，严格遵循 `CODING_STANDARDS.md` 第 2、3 条契约：
 1. 进厂先零点击读取当前帧默认选中格 `FACTORY_DETAIL_ROI` 获取 `bldg_stock_cap`
    （选种厂同步零点击读 `FACTORY_INGREDIENTS_ROI` 获取 `绿洲原种`）；

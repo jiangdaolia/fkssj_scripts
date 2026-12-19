@@ -1724,9 +1724,47 @@ class TaskScheduler:
         candidates = self._ready_schedulable_slots(ts)
         if not candidates:
             return False
-        best = candidates[0]
-        if best.descriptor.task_id == tdesc.task_id:
+
+        day_key = format_shanghai_day(ts)
+        provided_unfresh_facts: set[str] = set()
+        for prov in tdesc.provides_facts:
+            if not self._fact_store.is_fresh(prov.fact_key, now_ms=ts, day_key=day_key):
+                provided_unfresh_facts.add(prov.fact_key)
+
+        def _needs_running_unfresh_hard_fact(slot: _TaskSlot) -> bool:
+            if not provided_unfresh_facts or not slot.descriptor.requires_facts:
+                return False
+            for req in slot.descriptor.requires_facts:
+                if req.hard and req.fact_key in provided_unfresh_facts:
+                    provs = self._fact_store.providers_for_fact(req.fact_key)
+                    if any(
+                        not self._fact_store.is_provider_unavailable(p.provider_id)
+                        for p in provs
+                    ):
+                        continue
+                    return True
             return False
+
+        # 若当前运行任务正在产出某就绪任务硬依赖的前置事实，该依赖方绝不可反过来抢占提供者；
+        # 同时提供者在产出该前置事实期间继承依赖方最高优先级档位，防止同档兄弟任务中途打断建账。
+        effective_running_rank_override: int | None = None
+        eligible_candidates: list[_TaskSlot] = []
+        for cand in candidates:
+            if cand.descriptor.task_id == tdesc.task_id:
+                continue
+            if _needs_running_unfresh_hard_fact(cand):
+                _, dep_tier, _, _ = self._effective_priority_info(cand)
+                if dep_tier is not None and (
+                    effective_running_rank_override is None
+                    or dep_tier.rank < effective_running_rank_override
+                ):
+                    effective_running_rank_override = dep_tier.rank
+                continue
+            eligible_candidates.append(cand)
+
+        if not eligible_candidates:
+            return False
+        best = eligible_candidates[0]
 
         policy = self._cycle_loop_policy
         if policy is not None and policy.has_stage_order():
@@ -1752,9 +1790,14 @@ class TaskScheduler:
 
         _, running_tier, _, _ = self._effective_priority_info(running)
         assert running_tier is not None
+        running_eff_rank = (
+            min(running_tier.rank, effective_running_rank_override)
+            if effective_running_rank_override is not None
+            else running_tier.rank
+        )
 
         # 同大档位绝不互相抢占，仅严格跨大档位触发
-        if best_tier.rank >= running_tier.rank:
+        if best_tier.rank >= running_eff_rank:
             return False
 
         # 最小驻留防抖窗（如主动补采 15s）：仅屏蔽非 P0 抢占，P0 强时效事件永远豁免

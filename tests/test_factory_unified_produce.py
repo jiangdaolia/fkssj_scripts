@@ -116,7 +116,7 @@ def _build_unified_produce_sim(
             },
         },
         scope=FactScope.WAVE,
-        producer_task_id="island.factory:collect",
+        producer_task_id="island.factory:produce",
         observed_at_ms=harness.ctx.now_ms(),
         day_key=harness.ctx.day_key,
         epoch=harness.ctx.epoch,
@@ -663,7 +663,7 @@ def test_unified_zero_click_skip_before_earliest_next_claim_and_wakes_when_due()
         FACT_FACTORY_SNAPSHOT,
         {"factories": {}, "visited_buildings": ("材料厂", "建材厂"), "free_slots_by_building": {"材料厂": 6, "建材厂": 5}},
         scope=FactScope.WAVE,
-        producer_task_id="island.factory:collect",
+        producer_task_id="island.factory:produce",
         observed_at_ms=harness.ctx.now_ms(),
         day_key=harness.ctx.day_key,
         epoch=harness.ctx.epoch,
@@ -680,8 +680,8 @@ def test_unified_descriptor_config_paths_and_card_without_idle_restock() -> None
     mod = IslandFactoryModule()
     reg = ModuleRegistry([mod])
     assert reg.get_task("island.factory:idle_restock") is None
+    assert reg.get_task("island.factory:collect") is None
     assert [t.task_id for t in mod.tasks] == [
-        "island.factory:collect",
         "island.factory:produce",
     ]
     prod_desc = reg.get_task("island.factory:produce")

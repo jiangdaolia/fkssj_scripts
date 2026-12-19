@@ -875,22 +875,21 @@ async def test_factory_prev_arrow_default_bubble_retry_green_grid_ledger_row3_sc
 
     def _track_click(x: float, y: float, *, safe_radius_px: float | None = None, label: str = "") -> None:
         orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
-        if "task_collect:open_start_factory" in label:
-            ui["phase"] = "s1"
-            ui["start_clicks_s1"] += 1
-            # 模拟金属厂两次点击均未打开，直到触发备选入口才进入面板
-        elif "fallback" in label and "task_collect" in label:
+        if "open_start_factory" in label:
+            if ui["phase"] == "s1":
+                ui["start_clicks_s1"] += 1
+                # 模拟金属厂两次点击均未打开，直到触发备选入口才进入面板
+            else:
+                ui["start_clicks_s4"] += 1
+                if ui["start_clicks_s4"] >= 2:
+                    # 排产首击收掉气泡，补点第 2 下成功进入面板！
+                    ui["in_panel"] = True
+                    ui["scrolled"] = False
+                    ui["active_slot"] = 0
+        elif "fallback" in label and ui["phase"] == "s1":
             ui["in_panel"] = True
             ui["scrolled"] = False
             ui["active_slot"] = 0
-        elif "task_produce:open_start_factory" in label:
-            ui["phase"] = "s4"
-            ui["start_clicks_s4"] += 1
-            if ui["start_clicks_s4"] >= 2:
-                # 排产首击收掉气泡，补点第 2 下成功进入面板！
-                ui["in_panel"] = True
-                ui["scrolled"] = False
-                ui["active_slot"] = 0
         elif "close_factory_panel" in label:
             ui["in_panel"] = False
             ui["scrolled"] = False
@@ -975,8 +974,8 @@ async def test_factory_prev_arrow_default_bubble_retry_green_grid_ledger_row3_sc
     assert ctx.factory_loop_direction == "prev"
     await ctx.hydrate_persisted_state()
 
-    # --- 工厂收货：首击补点+备选入口、左箭头闭环、11 个绿格(含上滑第3行)逐格建账、6 槽去绿底自匹配 ---
-    await run_module_task_unit(fac_mod, "island.factory:collect", ctx)
+    # --- 第 1 趟（单原子工厂建账）：首击补点+备选入口、左箭头闭环、11 个绿格(含上滑第3行)逐格建账、6 槽去绿底自匹配 ---
+    await run_module_task_unit(fac_mod, "island.factory:produce", ctx)
 
     snap_payload = ctx.fact_store.get_value(FACT_FACTORY_SNAPSHOT) or {}
     factories = snap_payload.get("factories") or {}
@@ -1000,7 +999,8 @@ async def test_factory_prev_arrow_default_bubble_retry_green_grid_ledger_row3_sc
     assert any("factory_prev_arrow" in lbl for lbl in s1_labels)
     assert not any("factory_next_arrow" in lbl for lbl in s1_labels)
 
-    # --- 阶段 4：首击收气泡自动补点第 2 下进入面板 + 排产 slot 11 (花菜种子) 先上滑再点选生产 ---
+    # --- 第 2 趟（含刚性种子缺口）：首击收气泡自动补点第 2 下进入面板 + 排产 slot 11 (花菜种子) 先上滑再点选生产 ---
+    ui["phase"] = "s4"
     ledger.observe_live_stock("绿洲原种", 50_000)
     seed_mod.seed(ledger, {"花菜种子": seed_snap.stock["花菜种子"] + 1})
 

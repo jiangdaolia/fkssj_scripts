@@ -316,7 +316,7 @@ def test_produce_warm_pass_through_skips_slot1_drain_and_uses_fine_tail_drain() 
             "free_slots_by_building": {"建材厂": 1, "玩具厂": 1, "海水提取厂": 6},
         },
         scope=FactScope.WAVE,
-        producer_task_id="island.factory:collect",
+        producer_task_id="island.factory:produce",
         observed_at_ms=harness.ctx.now_ms(),
         day_key=harness.ctx.day_key,
         epoch=harness.ctx.epoch,
@@ -504,7 +504,7 @@ async def test_farm_live_lattice_minimal_ocr_and_zero_ocr_transit() -> None:
             },
         },
         scope=FactScope.WAVE,
-        producer_task_id="island.factory:collect",
+        producer_task_id="island.factory:produce",
         observed_at_ms=1000,
         day_key=harness.ctx.day_key,
         epoch=harness.ctx.epoch,
@@ -670,7 +670,7 @@ async def test_farm_sickle_and_seed_drag_use_fast_paced_duration_and_steps() -> 
             "unlocked_items_by_building": {"选种厂": ("小麦种子", "玉米种子", "胡萝卜种子")},
         },
         scope=FactScope.WAVE,
-        producer_task_id="island.factory:collect",
+        producer_task_id="island.factory:produce",
         observed_at_ms=1000,
         day_key=harness.ctx.day_key,
         epoch=harness.ctx.epoch,
@@ -1258,7 +1258,7 @@ def test_produce_finishes_all_buildings_known_instants_before_probing_any_non_in
             "free_slots_by_building": {"金属厂": 6, "材料厂": 6},
         },
         scope=FactScope.WAVE,
-        producer_task_id="island.factory:collect",
+        producer_task_id="island.factory:produce",
         observed_at_ms=harness.ctx.now_ms(),
         day_key=harness.ctx.day_key,
         epoch=harness.ctx.epoch,
@@ -1286,10 +1286,10 @@ def test_produce_finishes_all_buildings_known_instants_before_probing_any_non_in
     assert fp.daily.daily_non_instant_items & {"长绳", "粗纸"}
 
 
-def test_factory_collect_bootstrap_tops_up_unblocked_known_instants_and_skips_blocked() -> None:
-    """全链路优先（BOOTSTRAP 先于 P1 订单）：
-    island.factory:collect 在盘点时就地把畅通厂已知秒产（材料厂布匹 47->50）补满，
-    同时对队首已被非秒产堵塞的厂（建材厂第 1 槽有木板长耗时/非秒产）直接跳过不卡死。
+def test_factory_produce_wave1_tops_up_unblocked_known_instants_and_skips_blocked() -> None:
+    """单原子工厂闭环 Wave 1 优先补秒产：
+    island.factory:produce 在首圈巡检时就地把畅通厂已知秒产（材料厂布匹 47->50）补满，
+    同时对队首已被非秒产堵塞的厂（建材厂第 1 槽有预制板长耗时/非秒产）直接跳过不卡死。
     """
     from backend.engine.core import StandaloneTaskRunner
     from backend.engine.factory_progress_bridge import resolve_factory_progress_state
@@ -1405,7 +1405,7 @@ def test_factory_collect_bootstrap_tops_up_unblocked_known_instants_and_skips_bl
     runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
     rep = asyncio.run(
         runner.run_task_unit(
-            reg.get_task_unit("island.factory:collect"),
+            reg.get_task_unit("island.factory:produce"),
             harness.ctx,
             no_deps=True,
             inject_stock=init_stock,
@@ -1481,7 +1481,7 @@ def test_factory_produce_tops_up_empty_building_known_instant_before_queuing_ord
             "unlocked_items_by_building": {"材料厂": frozenset({"布匹", "长绳"})},
         },
         scope=FactScope.WAVE,
-        producer_task_id="island.factory:collect",
+        producer_task_id="island.factory:produce",
         observed_at_ms=1000,
         day_key=harness.ctx.day_key,
         epoch=harness.ctx.epoch,

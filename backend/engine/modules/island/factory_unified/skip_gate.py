@@ -352,6 +352,7 @@ def evaluate_produce_skip_decision(
             ):
                 target_items_by_building[bldg_name] = []
 
+        has_rigid_demands = bool(order_demands) or bool(farm_seed_demands)
         decision = should_skip_factory_visit(
             state,
             now_ms=now_ms,
@@ -368,10 +369,10 @@ def evaluate_produce_skip_decision(
             top_up_short_non_empty=True,
             check_ingredients=True,
             reserved_inventory=reserved_inv,
-            respect_min_next_visit=True,
+            respect_min_next_visit=not has_rigid_demands,
         )
         if decision.should_skip and (
-            decision.reason == "min_visit_cooldown"
+            (decision.reason == "min_visit_cooldown" and not has_rigid_demands)
             or not _has_special_building_pending_work(
                 ctx,
                 state,

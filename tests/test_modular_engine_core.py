@@ -411,7 +411,7 @@ async def test_task_scheduler_priority_eligibility_recoverable_degradation_and_f
     from tests.helpers.autonomous_stubs import FunctionTaskUnit
 
     def _exec_stock_seed(ctx: CycleContext) -> TaskExecutionOutcome:
-        execution_trace.append("island.factory:collect")
+        execution_trace.append("island.factory:produce")
         if ctx.ledger is not None:
             ctx.ledger.set_inventory_snapshot(stock={"布匹": 3})
         if ctx.fact_store is not None:
@@ -419,7 +419,7 @@ async def test_task_scheduler_priority_eligibility_recoverable_degradation_and_f
                 "island.factory:snapshot",
                 {"factories": {}},
                 scope=FactScope.WAVE,
-                producer_task_id="island.factory:collect",
+                producer_task_id="island.factory:produce",
                 observed_at_ms=ctx.now_ms(),
                 day_key=ctx.day_key,
             )
@@ -427,7 +427,7 @@ async def test_task_scheduler_priority_eligibility_recoverable_degradation_and_f
             finish_scope=FinishScope.CYCLE,
             made_progress=True,
             event=TaskEventContribution(
-                module="工厂", title="一趟收货完成", desc="盘点布匹×3"
+                module="工厂", title="工厂原子建账与排产完成", desc="盘点布匹×3"
             ),
         )
 
@@ -440,10 +440,12 @@ async def test_task_scheduler_priority_eligibility_recoverable_degradation_and_f
         units = (
             FunctionTaskUnit(
                 TaskDescriptor(
-                    task_id="island.factory:collect",
-                    display_name="工厂收货",
-                    role=TaskRole.BOOTSTRAP,
-                    default_order=10,
+                    task_id="island.factory:produce",
+                    display_name="工厂排产",
+                    role=TaskRole.PRODUCER,
+                    supplies_categories=("crafted",),
+                    default_tier=PriorityTier.P2,
+                    default_order=20,
                     finish_scope=FinishScope.CYCLE,
                     provides_facts=(FactProvision("island.factory:snapshot", FactScope.WAVE),),
                     leaves_clean_hud=False,
@@ -698,7 +700,7 @@ async def test_task_scheduler_priority_eligibility_recoverable_degradation_and_f
     ctx_done: CycleContext = outcome.result
 
     assert execution_trace == [
-        "island.factory:collect",
+        "island.factory:produce",
         "island.museum:exhibit",
         "island.resident:deliver",
         "activity.seaKing:trade:attempt",
@@ -977,7 +979,7 @@ async def test_real_execution_engine_e2e_custom_module_registry_http_lifecycle_a
             )
 
     def _exec_fac_stock(ctx: CycleContext) -> TaskExecutionOutcome:
-        round_events_log.append("island.factory:collect")
+        round_events_log.append("island.factory:produce")
         if ctx.ledger is not None:
             ctx.ledger.set_inventory_snapshot(stock={"布匹": 4, "海藻酒": 1})
         if ctx.fact_store is not None:
@@ -985,7 +987,7 @@ async def test_real_execution_engine_e2e_custom_module_registry_http_lifecycle_a
                 "island.factory:snapshot",
                 {"factories": {}},
                 scope=FactScope.WAVE,
-                producer_task_id="island.factory:collect",
+                producer_task_id="island.factory:produce",
                 observed_at_ms=ctx.now_ms(),
                 day_key=ctx.day_key,
             )
@@ -995,7 +997,7 @@ async def test_real_execution_engine_e2e_custom_module_registry_http_lifecycle_a
             event=TaskEventContribution(
                 module="工厂",
                 status="success",
-                title="一趟库存建账完成",
+                title="工厂原子建账与排产完成",
                 desc="布匹×4 · 海藻酒×1",
             ),
         )
@@ -1009,9 +1011,11 @@ async def test_real_execution_engine_e2e_custom_module_registry_http_lifecycle_a
         units = (
             FunctionTaskUnit(
                 TaskDescriptor(
-                    task_id="island.factory:collect",
-                    display_name="工厂收货",
-                    role=TaskRole.BOOTSTRAP,
+                    task_id="island.factory:produce",
+                    display_name="工厂排产",
+                    role=TaskRole.PRODUCER,
+                    supplies_categories=("crafted",),
+                    default_tier=PriorityTier.P2,
                     default_order=20,
                     finish_scope=FinishScope.CYCLE,
                     provides_facts=(FactProvision("island.factory:snapshot", FactScope.WAVE),),
@@ -1478,7 +1482,7 @@ async def test_real_execution_engine_e2e_custom_module_registry_http_lifecycle_a
             assert step1 == "cycled"
             assert round_events_log == [
                 "island.basic:calibration",
-                "island.factory:collect",
+                "island.factory:produce",
                 "island.museum:exhibit",
                 "island.resident:deliver",
                 "battle.trial:sweep",

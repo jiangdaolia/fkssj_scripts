@@ -3,7 +3,7 @@
 核心契约：
 - 仅运行三大基地经济循环模块，并按严格阶段顺序执行：
   1. 农作物模块：`island.farm:harvest` -> `island.farm:replant`
-  2. 工厂模块：`island.factory:collect` -> `island.factory:produce`
+  2. 工厂模块：`island.factory:produce`（单一原子任务：单次 HUD 进出完成收货建账与排产闭环）
   3. 基础原料采补模块（主动补采三件套）：`island.gather.salvage:collect` ->
      `island.gather.fishing:collect` -> `island.gather.diving:collect`
 - 每轮排空进入轮间冷却后，下次唤醒时刻取工厂在产最短剩余生成时间（`min(next_claim_at_ms)`）
@@ -65,7 +65,7 @@ THREE_MODULE_WITH_REWARDED_AD_ALLOWED_MODULE_IDS: tuple[str, ...] = (
 
 THREE_MODULE_ORDERED_STAGES: tuple[tuple[str, ...], ...] = (
     ("island.farm:harvest", "island.farm:replant"),
-    ("island.factory:collect", "island.factory:produce"),
+    ("island.factory:produce",),
     (
         "island.gather.salvage:collect",
         "island.gather.fishing:collect",

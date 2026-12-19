@@ -190,29 +190,18 @@ def _build_stub_registry(
         log,
         on_execute=on_execute,
     )
-    factory_collect = _StubTaskUnit(
-        _StubTaskSpec(
-            task_id="island.factory:collect",
-            role=TaskRole.BOOTSTRAP,
-            default_tier=None,
-            default_order=40,
-            provides_facts=(
-                FactProvision("island.factory:snapshot", scope=FactScope.WAVE),
-            ),
-        ),
-        log,
-        on_execute=on_execute,
-    )
     factory_produce = _StubTaskUnit(
         _StubTaskSpec(
             task_id="island.factory:produce",
             role=TaskRole.PRODUCER,
-            # 与真实 factory.py 一致：默认 P2 高于 farm:replant 的 P3
+            # 与真实 factory.py 一致：默认 P2 高于 farm:replant 的 P3，且直接提供波次级工厂快照
             default_tier=PriorityTier.P2,
             default_order=20,
             supplies_categories=("crafted",),
+            provides_facts=(
+                FactProvision("island.factory:snapshot", scope=FactScope.WAVE),
+            ),
             requires_facts=(
-                FactRequirement("island.factory:snapshot", hard=True),
                 FactRequirement("island.farm:plots", hard=False),
             ),
         ),
@@ -307,7 +296,7 @@ def _build_stub_registry(
             _StubModule("island.floater", (floater,)),
             _StubModule("island.building", (collector,)),
             _StubModule("island.farm", (farm_harvest, farm_replant)),
-            _StubModule("island.factory", (factory_collect, factory_produce)),
+            _StubModule("island.factory", (factory_produce,)),
             _StubModule("island.gather.salvage", (salvage,)),
             _StubModule("island.gather.fishing", (fishing,)),
             _StubModule("island.gather.diving", (diving,)),
@@ -346,7 +335,6 @@ async def test_three_module_policy_runs_only_three_modules_in_strict_stage_order
     expected_order = [
         "island.farm:harvest",
         "island.farm:replant",
-        "island.factory:collect",
         "island.factory:produce",
         "island.gather.salvage:collect",
         "island.gather.fishing:collect",
@@ -521,7 +509,6 @@ async def test_real_engine_three_module_loop_tracks_factory_shortest_and_fallbac
     expected_single_round = [
         "island.farm:harvest",
         "island.farm:replant",
-        "island.factory:collect",
         "island.factory:produce",
         "island.gather.salvage:collect",
         "island.gather.fishing:collect",
@@ -858,7 +845,6 @@ async def test_three_module_with_rewarded_ad_runs_after_three_modules_and_skips_
     three_module_order = [
         "island.farm:harvest",
         "island.farm:replant",
-        "island.factory:collect",
         "island.factory:produce",
         "island.gather.salvage:collect",
         "island.gather.fishing:collect",
@@ -955,16 +941,15 @@ async def test_three_module_with_rewarded_ad_supports_max_per_wake_fair_rotation
             scheduler.on_wake_tick(now_ms=now_box[0], is_regular_wake=True, ctx=ctx)
             await scheduler.refresh_eligibility(ctx)
         await scheduler.drain_until_quiescent(ctx)
-        assert log[:7] == [
+        assert log[:6] == [
             "island.farm:harvest",
             "island.farm:replant",
-            "island.factory:collect",
             "island.factory:produce",
             "island.gather.salvage:collect",
             "island.gather.fishing:collect",
             "island.gather.diving:collect",
         ]
-        ad_runs_by_wave.append(log[7:])
+        ad_runs_by_wave.append(log[6:])
 
     assert ad_runs_by_wave == [
         ["welfare.adShop:claim"],

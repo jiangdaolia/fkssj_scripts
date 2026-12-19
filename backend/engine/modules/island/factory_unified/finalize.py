@@ -586,9 +586,25 @@ async def finalize_step4(
     wait_summary = ""
 
     if runtime.ctx.ledger is not None:
+        # 以本轮最终各建筑快照为单源重建 crafted 在产映射（保留非 crafted 农作物在田产额），严防跨波次旧队列泄漏
+        synced_in_progress: dict[str, int] = {
+            k: int(v)
+            for k, v in runtime.ctx.ledger.in_progress.items()
+            if (
+                (n := runtime.ctx.recipes.get(k)) is None
+                or n.category != "crafted"
+            )
+            and int(v) > 0
+        }
+        for b_snap in updated_factories.values():
+            for q_it, q_cnt in b_snap.in_progress.items():
+                if int(q_cnt) > 0:
+                    synced_in_progress[q_it] = (
+                        synced_in_progress.get(q_it, 0) + int(q_cnt)
+                    )
         runtime.ctx.ledger.set_inventory_snapshot(
             stock=runtime.raw_inventory,
-            in_progress=runtime.in_progress_by_item,
+            in_progress=synced_in_progress,
             free_slots_by_building=updated_free_slots,
             effective_instant_items=runtime.effective_instant_items,
             notify_factory_progress=False,
