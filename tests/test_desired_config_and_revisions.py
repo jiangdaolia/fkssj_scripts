@@ -125,8 +125,8 @@ async def test_schema_options_and_account_capabilities_expose_zero_hiding_metada
                 "petAdvance",
                 "petFeed",
             }
-            # 页签顶栏聚合实现进度涵盖规范文案（福利页签含「福利」与「激励广告」2 分组）
-            assert real_cap["tabs"]["welfare"]["label"] == "部分实现 1/2"
+            # 页签顶栏聚合实现进度涵盖规范文案（福利页签含「福利」已实现与「激励广告」部分实现，共 2/2 活跃分组）
+            assert real_cap["tabs"]["welfare"]["label"] == "部分实现 2/2"
             assert real_cap["tabs"]["island"]["label"] == "部分实现 7/17"
             assert real_cap["tabs"]["world"]["label"] == "部分实现 1/14"
             assert real_cap["tabs"]["activity"]["label"] == "尚未实现"

@@ -178,10 +178,10 @@ def test_legacy_7_stage_orchestration_contract_completely_retired() -> None:
     assert cfg.quiescent_cooldown_min_s == 300.0
     assert cfg.quiescent_cooldown_max_s == 600.0
 
-    # 全量默认注册表（14 模块 / 21 任务，原 idle_restock 已合并进统一 island.factory:produce）均严格遵循扁平化任务契约，零 execute_stage / stage_slots 残留
+    # 全量默认注册表（17 模块 / 24 任务，含广告商店与英雄/藏品视频招募）均严格遵循扁平化任务契约，零 execute_stage / stage_slots 残留
     registry = build_default_module_registry()
-    assert len(registry.modules) == 14
-    assert len(registry.all_tasks()) == 21
+    assert len(registry.modules) == 17
+    assert len(registry.all_tasks()) == 24
     for module in registry.modules:
         assert not hasattr(module.descriptor, "stage_slots")
         assert not hasattr(module, "execute_stage")

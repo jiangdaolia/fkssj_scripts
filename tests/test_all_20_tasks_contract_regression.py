@@ -233,13 +233,23 @@ def _iter_non_docstring_string_literals(tree: ast.AST) -> list[tuple[int, str]]:
 def test_all_13_modules_20_tasks_implement_native_autonomous_contract() -> None:
     """校验默认注册表全部 13 模块 / 20 任务 100% 实现原生 AutonomousTaskUnit 契约，零兼容桥、零缺失。"""
     reg = build_default_module_registry()
-    assert frozenset(reg.module_ids) == EXPECTED_13_MODULE_IDS
+    expected_default_modules = EXPECTED_13_MODULE_IDS | {
+        "welfare.adShop",
+        "hero.adRecruit",
+        "antique.adRecruit",
+    }
+    expected_default_tasks = EXPECTED_20_TASK_IDS | {
+        "welfare.adShop:claim",
+        "hero.adRecruit:claim",
+        "antique.adRecruit:claim",
+    }
+    assert frozenset(reg.module_ids) == expected_default_modules
     all_descs = reg.all_tasks()
     all_units = reg.all_task_units()
-    assert len(all_descs) == 21
-    assert len(all_units) == 21
-    assert {t.task_id for t in all_descs} == EXPECTED_20_TASK_IDS
-    assert {u.descriptor.task_id for u in all_units} == EXPECTED_20_TASK_IDS
+    assert len(all_descs) == 24
+    assert len(all_units) == 24
+    assert {t.task_id for t in all_descs} == expected_default_tasks
+    assert {u.descriptor.task_id for u in all_units} == expected_default_tasks
 
     assets = load_static_asset_bundle()
     default_cfg = assets.clone_default_desired_config()
@@ -637,8 +647,8 @@ def test_14th_custom_gameplay_module_zero_kernel_edits_e2e(
     custom_mod = _CustomExpeditionModule(runs_log)
     reg = build_default_module_registry()
     reg.register(custom_mod)
-    assert len(reg.modules) == 15
-    assert len(reg.all_tasks()) == 24
+    assert len(reg.modules) == 18
+    assert len(reg.all_tasks()) == 27
 
     assets = load_static_asset_bundle()
     base_cfg = assets.clone_default_desired_config()

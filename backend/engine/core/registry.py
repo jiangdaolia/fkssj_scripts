@@ -481,12 +481,14 @@ def build_default_module_registry(
     *,
     extra_modules: Iterable[GameplayModule] = (),
 ) -> ModuleRegistry:
-    """构造显式集中玩法模块注册表：默认装配全部 14 类已实现一等玩法模块（含拾荒 / 钓鱼 / 潜水 / 漂浮物 / 联盟情报）。"""
+    """构造显式集中玩法模块注册表：默认装配全部 17 类已实现一等玩法模块（含广告商店与英雄/藏品视频招募）。"""
     if modules is not None:
         reg = ModuleRegistry(modules)
     else:
+        from backend.engine.modules.antique.ad_recruit import AntiqueAdRecruitModule
         from backend.engine.modules.battle.trial import BattleTrialModule
         from backend.engine.modules.guild.order import GuildOrderModule
+        from backend.engine.modules.hero.ad_recruit import HeroAdRecruitModule
         from backend.engine.modules.island.basic import IslandBasicModule
         from backend.engine.modules.island.building import IslandBuildingModule
         from backend.engine.modules.island.cargo import IslandCargoModule
@@ -499,6 +501,7 @@ def build_default_module_registry(
             IslandSalvageModule,
         )
         from backend.engine.modules.island.resident import IslandResidentModule
+        from backend.engine.modules.welfare.ad_shop import WelfareAdShopModule
         from backend.engine.modules.welfare.daily import WelfareDailyModule
         from backend.engine.modules.world.radar import WorldRadarModule
 
@@ -516,6 +519,9 @@ def build_default_module_registry(
                 GuildOrderModule(),
                 IslandResidentModule(),
                 WelfareDailyModule(),
+                WelfareAdShopModule(),
+                HeroAdRecruitModule(),
+                AntiqueAdRecruitModule(),
                 BattleTrialModule(),
                 WorldRadarModule(),
             )

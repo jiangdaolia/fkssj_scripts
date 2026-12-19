@@ -1264,11 +1264,11 @@ async def test_registry_enforces_native_task_units_and_rejects_legacy_modules() 
     assert rep_solo.outcome.status is TaskOutcomeStatus.COMPLETED
     assert rep_solo.outcome.made_progress is True
 
-    # 3. 批次 A+B+C + Spec #101 + Issue #158 全部 14 个玩法模块 21/21 任务均已升级为原生 AutonomousTaskUnit，0 个旧适配器
+    # 3. 批次 A+B+C + Spec #101 + Issue #158 + Issue #176 全部 17 个玩法模块 24/24 任务均已升级为原生 AutonomousTaskUnit，0 个旧适配器
     default_reg = build_default_module_registry()
-    assert len(default_reg) == 14
+    assert len(default_reg) == 17
     all_units = default_reg.all_task_units()
-    assert len(all_units) == 21
+    assert len(all_units) == 24
     assert all(isinstance(u, AutonomousTaskUnit) for u in all_units)
     expected_all_native = {
         "island.basic:calibration",
@@ -1292,10 +1292,13 @@ async def test_registry_enforces_native_task_units_and_rejects_legacy_modules() 
         "welfare.daily:evening_tasks",
         "welfare.daily:idle_chest",
         "welfare.daily:redeem_codes",
+        "welfare.adShop:claim",
+        "hero.adRecruit:claim",
+        "antique.adRecruit:claim",
     }
     native_ids = {u.descriptor.task_id for u in all_units}
     assert native_ids == expected_all_native
-    assert len(native_ids) == 21
+    assert len(native_ids) == 24
 
     # 4. 启动期硬校验：旧形态仅声明 tasks + execute_task 但未实现原生 task_units() 的模块必须立即拒注册
     class _LegacyMod(BaseGameplayModule):

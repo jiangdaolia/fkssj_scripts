@@ -565,8 +565,9 @@ def test_slice1_native_10_module_projection_role_card_degradation_alert_and_even
         assert ship.get("arrivalAt") is None
     assert modules["居民需求"]["layout"]["overview"]["kind"] == "resident"
     assert modules["福利"]["layout"]["overview"]["kind"] == "welfare"
-    assert len(modules["福利"]["layout"]["tables"]) == 1
+    assert len(modules["福利"]["layout"]["tables"]) == 2
     assert modules["福利"]["layout"]["tables"][0]["rows"][0]["code"] == "VIP2026"
+    assert modules["福利"]["layout"]["tables"][1]["id"] == "rewarded_ad_breakdown"
 
     # 6. role_card 仅反映实机观测字段，未实现域固定 "--" / 0 / "仅同步已实现模块"
     role_card = assembler.build_role_card(ctx, account_row={"serverName": "201服"})

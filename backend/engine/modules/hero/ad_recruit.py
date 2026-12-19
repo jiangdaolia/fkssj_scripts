@@ -1,0 +1,939 @@
+"""英雄 · 视频招募自治任务模块与英雄/藏品共享招募只读导航/视觉判定辅助（`hero.adRecruit` → `hero.adRecruit:claim`，ADR-0023 / Issue #176）。
+
+架构与去重契约：
+- 英雄视频招募（`hero.adRecruit`）与藏品视频搜集（`antique.adRecruit`）为彼此独立的细粒度模块，均声明
+  `target_card="福利"`、`default_tier=P3`、`preempt_withdrawal_timeout_ms=90_000`、不设跨模块 `panel_group`；
+- 遵循 `CODING_STANDARDS.md` 第 3 条去重，共享底部标签亮度差 `ΔV >= +40` + 正交文案验真、左侧小电视图标+计数
+  探针、进出场导航与三层异常治理循环基类 `_BaseAdRecruitClaimTask`；
+- 全部点击坐标 0 命中 10 类付费硬黑名单（绝不申请 `StrongContextProof` 豁免）。
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import Any, Literal
+
+import cv2
+import numpy as np
+
+from backend.engine.core.context import CycleContext, TaskExecutionContext
+from backend.engine.core.contracts import (
+    ActionEvidence,
+    AutonomousTaskUnit,
+    BaseAutonomousTask,
+    BaseGameplayModule,
+    CardContribution,
+    DailyExhaustionEvidence,
+    EligibilityView,
+    EntryVerificationResult,
+    FinishScope,
+    ModuleDescriptor,
+    PriorityTier,
+    TaskDescriptor,
+    TaskEligibility,
+    TaskEventContribution,
+    TaskExecutionDraft,
+    TaskRole,
+    WithdrawReason,
+)
+from backend.engine.modules.island._vision_helpers import (
+    RED_BACK_PT,
+    capture_frame,
+    is_clean_hud_frame as _is_clean_hud,
+    ocr_roi,
+    post_click_settle_s as _settle_s,
+    raise_if_interrupted,
+    require_ports,
+    safe_click,
+)
+from backend.engine.rewarded_ad_ledger import (
+    WAVE_AD_BUDGET_EXHAUSTED_REASON,
+    RewardedAdSessionLedger,
+    build_rewarded_ad_card_contribution,
+    extract_rewarded_ad_config,
+)
+from backend.vision.calibration import crop_ref
+from backend.vision.ports import CapturedFrame
+from backend.vision.rewarded_ad import (
+    AdExternalJumpError,
+    RewardedAdPlayerService,
+    RewardedAdResult,
+    RewardedAdStatus,
+)
+
+# ---------------------------------------------------------------------------
+# 英雄 & 藏品视频招募共享实机标定真值（894×1674 基准，全部 0 命中 10 类硬黑名单）
+# ---------------------------------------------------------------------------
+
+HERO_BOTTOM_TAB_PT: tuple[float, float] = (220.0, 1610.0)
+HERO_MAIN_RECRUIT_BTN_ROI: tuple[int, int, int, int] = (220, 1480, 680, 1610)
+# 英雄主界面底部「英雄招募」大按钮右半区安全点（避让 factory_auto_produce_vip +80px）
+HERO_RECRUIT_ENTER_SAFE_PT: tuple[float, float] = (560.0, 1558.0)
+
+# 招募页底部切换标签安全点（避让 factory_auto_produce_vip +35px 与 resident_active_refresh +90px）
+HERO_TAB_SAFE_PT: tuple[float, float] = (515.0, 1555.0)
+ANTIQUE_TAB_SAFE_PT: tuple[float, float] = (640.0, 1555.0)
+
+HERO_TAB_ROI: tuple[int, int, int, int] = (300, 1495, 535, 1595)
+ANTIQUE_TAB_ROI: tuple[int, int, int, int] = (575, 1495, 815, 1595)
+RECRUIT_TAB_ACTIVE_V_DELTA_MIN: float = 40.0
+
+RECRUIT_TV_ICON_ROI: tuple[int, int, int, int] = (25, 420, 150, 525)
+RECRUIT_TV_COUNT_ROI: tuple[int, int, int, int] = (15, 515, 165, 600)
+RECRUIT_TV_SAFE_CLICK_PT: tuple[float, float] = (88.0, 490.0)
+
+RECRUIT_PITY_BAND_ROI: tuple[int, int, int, int] = (180, 990, 720, 1100)
+RECRUIT_CTA_BAND_ROI: tuple[int, int, int, int] = (100, 1140, 800, 1380)
+
+HERO_PANEL_KEYWORDS: tuple[str, ...] = (
+    "必得传说品质英雄",
+    "传说品质英雄",
+    "招募10次",
+    "/800",
+)
+ANTIQUE_PANEL_KEYWORDS: tuple[str, ...] = (
+    "必得史诗品质藏品",
+    "史诗品质藏品",
+    "搜集10次",
+    "/600",
+)
+
+RECRUIT_DAILY_CAP: int = 3
+_TV_COUNT_RE = re.compile(r"[\(（]?\s*(\d)\s*/\s*(\d)\s*[\)）]?")
+_TV_TRIGGER_KEYWORDS: tuple[str, ...] = ("招募1次", "搜集1次", "招募", "搜集")
+
+RecruitTarget = Literal["hero", "antique"]
+RecruitTvState = Literal["available", "absent", "unknown"]
+AdPlayerFactory = Callable[[TaskExecutionContext], Any]
+
+
+@dataclass(frozen=True)
+class RecruitPanelVerification:
+    """英雄招募 / 藏品搜集目标页签双锚点（亮度差 ΔV >= +40 + 正交文案）验真结果。"""
+
+    verified: bool
+    target: RecruitTarget
+    hero_tab_v: float
+    antique_tab_v: float
+    v_delta: float
+    v_anchor_ok: bool
+    keyword_anchor_ok: bool
+    matched_keywords: tuple[str, ...]
+    ocr_text: str
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class RecruitTvProbe:
+    """左侧激励广告小电视图标与 `(n/3)` 计数探针结果。"""
+
+    state: RecruitTvState
+    claimed_count: int | None
+    daily_cap: int
+    icon_present: bool
+    ocr_text: str
+
+
+# ---------------------------------------------------------------------------
+# 英雄 / 藏品共享只读视觉判定与配置助手（公开 Seam）
+# ---------------------------------------------------------------------------
+
+
+def is_ad_recruit_enabled(
+    cfg_or_view: Any,
+    *,
+    config_subkey: Literal["heroRecruit", "antiqueRecruit"],
+) -> tuple[bool, str]:
+    """同时校验总门禁 `welfare.rewardedAd.enabled` 与子开关（`heroRecruit.enabled` / `antiqueRecruit.enabled`）。"""
+    desired = getattr(cfg_or_view, "desired_config", None)
+    ad_cfg = extract_rewarded_ad_config(desired)
+    if not bool(ad_cfg.get("enabled", False)):
+        return False, "rewarded_ad_master_disabled"
+    sub_cfg = ad_cfg.get(config_subkey)
+    if isinstance(sub_cfg, Mapping) and not bool(sub_cfg.get("enabled", True)):
+        return False, f"{config_subkey}_subswitch_disabled"
+    return True, ""
+
+
+def compute_recruit_tab_v_delta(frame_bgr: np.ndarray) -> tuple[float, float]:
+    """计算英雄左标签与藏品右标签 ROI 的 HSV 平均亮度 `(hero_v, antique_v)`。"""
+    h_crop = crop_ref(frame_bgr, *HERO_TAB_ROI)
+    a_crop = crop_ref(frame_bgr, *ANTIQUE_TAB_ROI)
+    if h_crop.size == 0 or a_crop.size == 0:
+        return 0.0, 0.0
+    hv = float(cv2.cvtColor(h_crop, cv2.COLOR_BGR2HSV)[:, :, 2].mean())
+    av = float(cv2.cvtColor(a_crop, cv2.COLOR_BGR2HSV)[:, :, 2].mean())
+    return round(hv, 2), round(av, 2)
+
+
+def verify_recruit_panel_context(
+    ctx: TaskExecutionContext,
+    frame: CapturedFrame,
+    *,
+    target: RecruitTarget,
+) -> RecruitPanelVerification:
+    """双锚点校验当前画面处于目标招募/搜集子页（亮度差 ΔV >= +40 + 正交文案且排斥对侧关键词）。"""
+    hero_v, antique_v = compute_recruit_tab_v_delta(frame.frame_bgr)
+    v_delta = round((hero_v - antique_v) if target == "hero" else (antique_v - hero_v), 2)
+    v_ok = v_delta >= RECRUIT_TAB_ACTIVE_V_DELTA_MIN
+
+    pity_lines = ocr_roi(ctx, frame, RECRUIT_PITY_BAND_ROI, roi_name="recruit_pity_band")
+    cta_lines = ocr_roi(ctx, frame, RECRUIT_CTA_BAND_ROI, roi_name="recruit_cta_band")
+    ocr_text = " ".join(ln.text.strip() for ln in (*pity_lines, *cta_lines) if ln.text.strip())
+
+    pos_kws = HERO_PANEL_KEYWORDS if target == "hero" else ANTIQUE_PANEL_KEYWORDS
+    opp_kws = ANTIQUE_PANEL_KEYWORDS if target == "hero" else HERO_PANEL_KEYWORDS
+    matched = tuple(kw for kw in pos_kws if kw in ocr_text)
+    opp_matched = tuple(kw for kw in opp_kws if kw in ocr_text)
+    kw_ok = bool(matched) and not opp_matched
+
+    reasons: list[str] = []
+    if not v_ok:
+        reasons.append(f"底部标签亮度差不足(ΔV={v_delta:+.1f} < +{RECRUIT_TAB_ACTIVE_V_DELTA_MIN:.0f})")
+    if opp_matched:
+        reasons.append(f"命中对侧页签关键词({','.join(opp_matched)})")
+    elif not matched:
+        reasons.append(f"未命中目标页签正交文案(ocr={ocr_text!r})")
+
+    return RecruitPanelVerification(
+        verified=bool(v_ok and kw_ok),
+        target=target,
+        hero_tab_v=hero_v,
+        antique_tab_v=antique_v,
+        v_delta=v_delta,
+        v_anchor_ok=v_ok,
+        keyword_anchor_ok=kw_ok,
+        matched_keywords=matched,
+        ocr_text=ocr_text,
+        reason="；".join(reasons),
+    )
+
+
+def detect_recruit_tv_icon(frame_bgr: np.ndarray) -> tuple[bool, dict[str, float]]:
+    """无点击检测左侧小电视图标 ROI `(25, 420, 150, 525)` 是否存在小电视视觉特征。
+
+    实机标定真值：
+    - 存在小电视（07/08）：purple_px ≈ 1095, val_std ≈ 62.2, bright_px ≈ 2033；
+    - 小电视消失（09/11）：purple_px = 0, val_std ≈ 22.8, bright_px ≈ 46。
+    """
+    crop = crop_ref(frame_bgr, *RECRUIT_TV_ICON_ROI)
+    if crop.size == 0:
+        return False, {"purple_px": 0.0, "val_std": 0.0, "bright_px": 0.0}
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    purple_mask = (
+        (hsv[:, :, 0] >= 120)
+        & (hsv[:, :, 0] <= 165)
+        & (hsv[:, :, 1] >= 70)
+        & (hsv[:, :, 2] >= 70)
+    )
+    purple_px = float(int(purple_mask.sum()))
+    val_std = float(hsv[:, :, 2].std())
+    bright_px = float(int((hsv[:, :, 2] >= 220).sum()))
+    present = bool(purple_px >= 200.0 or (val_std >= 40.0 and bright_px >= 500.0))
+    return present, {
+        "purple_px": purple_px,
+        "val_std": round(val_std, 2),
+        "bright_px": bright_px,
+    }
+
+
+def probe_recruit_tv(
+    ctx: TaskExecutionContext,
+    frame: CapturedFrame,
+) -> RecruitTvProbe:
+    """结合左侧小电视图标视觉特征与下方 `(n/3)` 计数 OCR，给出严格防假阳性的三态判类。"""
+    icon_present, _ = detect_recruit_tv_icon(frame.frame_bgr)
+    lines = ocr_roi(ctx, frame, RECRUIT_TV_COUNT_ROI, roi_name="recruit_tv_count")
+    ocr_text = " ".join(ln.text.strip() for ln in lines if ln.text.strip())
+
+    claimed: int | None = None
+    cap: int = RECRUIT_DAILY_CAP
+    m = _TV_COUNT_RE.search(ocr_text)
+    if m is not None:
+        claimed = int(m.group(1))
+        cap = max(1, int(m.group(2)))
+
+    has_trigger_kw = any(kw in ocr_text for kw in _TV_TRIGGER_KEYWORDS)
+
+    if claimed is not None and claimed < cap:
+        return RecruitTvProbe(
+            state="available",
+            claimed_count=claimed,
+            daily_cap=cap,
+            icon_present=icon_present,
+            ocr_text=ocr_text,
+        )
+    if has_trigger_kw and icon_present:
+        return RecruitTvProbe(
+            state="available",
+            claimed_count=claimed,
+            daily_cap=cap,
+            icon_present=True,
+            ocr_text=ocr_text,
+        )
+    if not icon_present and not has_trigger_kw and claimed is None:
+        return RecruitTvProbe(
+            state="absent",
+            claimed_count=RECRUIT_DAILY_CAP,
+            daily_cap=RECRUIT_DAILY_CAP,
+            icon_present=False,
+            ocr_text=ocr_text,
+        )
+    if not icon_present and claimed is not None and claimed >= cap:
+        return RecruitTvProbe(
+            state="absent",
+            claimed_count=claimed,
+            daily_cap=cap,
+            icon_present=False,
+            ocr_text=ocr_text,
+        )
+    return RecruitTvProbe(
+        state="unknown",
+        claimed_count=claimed,
+        daily_cap=cap,
+        icon_present=icon_present,
+        ocr_text=ocr_text,
+    )
+
+
+def _sync_module_daily_state_mem(
+    ctx: TaskExecutionContext,
+    module_id: str,
+    patch: Mapping[str, Any],
+) -> None:
+    updated = dict(ctx.daily_ledger)
+    mod_states = dict(updated.get("moduleStates") or {})
+    cur = dict(mod_states.get(module_id) or {})
+    cur.update(dict(patch))
+    mod_states[module_id] = cur
+    updated["moduleStates"] = mod_states
+    ctx.daily_ledger = updated
+    legacy = ctx.as_legacy_cycle_context() if hasattr(ctx, "as_legacy_cycle_context") else None
+    if legacy is not None:
+        legacy.daily_ledger = dict(updated)
+
+
+# ---------------------------------------------------------------------------
+# 英雄 & 藏品共享自治任务基类（独立模块复用，严守零跨模块 panel_group）
+# ---------------------------------------------------------------------------
+
+
+class _BaseAdRecruitClaimTask(BaseAutonomousTask):
+    """英雄视频招募与藏品视频搜集共享的自治任务基类。"""
+
+    recruit_target: RecruitTarget
+    config_subkey: Literal["heroRecruit", "antiqueRecruit"]
+    target_label: str
+    tab_safe_pt: tuple[float, float]
+
+    def __init__(
+        self,
+        *,
+        module_id: str,
+        player_factory: AdPlayerFactory | None = None,
+    ) -> None:
+        self._module_id = module_id
+        self._player_factory = player_factory
+
+    def _build_player(self, ctx: TaskExecutionContext) -> Any:
+        if self._player_factory is not None:
+            return self._player_factory(ctx)
+        return RewardedAdPlayerService(require_ports(ctx))
+
+    def _get_ledger(self, ctx: TaskExecutionContext) -> RewardedAdSessionLedger | None:
+        ledger = getattr(ctx, "rewarded_ad_ledger", None)
+        return ledger if isinstance(ledger, RewardedAdSessionLedger) else None
+
+    def evaluate_eligibility(self, view: EligibilityView) -> TaskEligibility:
+        enabled, reason = is_ad_recruit_enabled(view, config_subkey=self.config_subkey)
+        if not enabled:
+            return TaskEligibility.disabled(reason)
+
+        daily_state = view.get_module_daily_state(self._module_id)
+        if daily_state.get("dailyCompleted") or daily_state.get("exhaustedToday"):
+            return TaskEligibility.finished_daily(f"今日{self.target_label}激励广告已耗尽")
+
+        wait_candidates: list[tuple[int, str, bool]] = []
+        ad_ledger = getattr(view, "rewarded_ad_ledger", None)
+        if isinstance(ad_ledger, RewardedAdSessionLedger):
+            ledger_elig = ad_ledger.check_task_eligibility(
+                self.descriptor.task_id,
+                now_ms=view.now_ms,
+                desired_config=view.desired_config,
+            )
+            if ledger_elig is not None:
+                if ledger_elig.wake_at_ms is not None:
+                    wait_candidates.append(
+                        (
+                            int(ledger_elig.wake_at_ms),
+                            ledger_elig.reason,
+                            ledger_elig.persistent_schedule,
+                        )
+                    )
+                else:
+                    return ledger_elig
+
+        ready_mod_cd, mod_due_ms = view.is_cooldown_ready(self._module_id)
+        if not ready_mod_cd and mod_due_ms is not None:
+            wait_candidates.append((int(mod_due_ms), "module_cooldown_active", False))
+
+        if wait_candidates:
+            earliest_ms, earliest_reason, persistent = min(wait_candidates, key=lambda x: x[0])
+            return TaskEligibility.waiting_schedule(
+                earliest_ms,
+                reason=earliest_reason,
+                persistent=persistent,
+            )
+
+        return TaskEligibility.runnable()
+
+    async def enter(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        session: Any = None,
+    ) -> EntryVerificationResult:
+        _ = session
+        raise_if_interrupted(ctx)
+        wait_s = _settle_s(ctx)
+
+        # 1. 底栏「英雄」(220.0, 1610.0)
+        safe_click(
+            ctx,
+            HERO_BOTTOM_TAB_PT[0],
+            HERO_BOTTOM_TAB_PT[1],
+            label=f"{self._module_id}:open_hero_tab",
+            safe_radius_px=4.0,
+            settle_s=wait_s,
+        )
+        hero_main_frame = capture_frame(ctx)
+        if _is_clean_hud(ctx, hero_main_frame):
+            return EntryVerificationResult.failed(
+                f"点击英雄底栏后仍停留在主界面，无法进入{self.target_label}",
+                target_name=self.target_label,
+                frame_id=hero_main_frame.frame_id,
+            )
+
+        # 2. 若已在招募子页则跳过大按钮，否则确认「英雄招募」入口并点击右半区安全点 (560.0, 1558.0)
+        pre_check = verify_recruit_panel_context(ctx, hero_main_frame, target=self.recruit_target)
+        if pre_check.verified:
+            recruit_frame = hero_main_frame
+            panel_ver = pre_check
+        else:
+            btn_lines = ocr_roi(
+                ctx, hero_main_frame, HERO_MAIN_RECRUIT_BTN_ROI, roi_name="hero_main_recruit_btn"
+            )
+            btn_text = " ".join(ln.text.strip() for ln in btn_lines if ln.text.strip())
+            other_target: RecruitTarget = "antique" if self.recruit_target == "hero" else "hero"
+            already_in_other_tab = verify_recruit_panel_context(
+                ctx, hero_main_frame, target=other_target
+            ).verified
+            if not already_in_other_tab:
+                if btn_text and ("招募" not in btn_text and "搜集" not in btn_text):
+                    return EntryVerificationResult.failed(
+                        f"英雄主界面未命中「英雄招募」入口(ocr={btn_text!r})",
+                        target_name=self.target_label,
+                        ocr_summary=btn_text,
+                        frame_id=hero_main_frame.frame_id,
+                    )
+                safe_click(
+                    ctx,
+                    HERO_RECRUIT_ENTER_SAFE_PT[0],
+                    HERO_RECRUIT_ENTER_SAFE_PT[1],
+                    label=f"{self._module_id}:enter_recruit",
+                    safe_radius_px=4.0,
+                    settle_s=wait_s,
+                )
+                recruit_frame = capture_frame(ctx)
+            else:
+                recruit_frame = hero_main_frame
+
+            panel_ver = verify_recruit_panel_context(ctx, recruit_frame, target=self.recruit_target)
+            if not panel_ver.verified:
+                # 切换至目标底部标签（英雄 (515,1555) / 藏品 (640,1555)）并复核双锚点
+                safe_click(
+                    ctx,
+                    self.tab_safe_pt[0],
+                    self.tab_safe_pt[1],
+                    label=f"{self._module_id}:select_{self.recruit_target}_tab",
+                    safe_radius_px=4.0,
+                    settle_s=wait_s,
+                )
+                recruit_frame = capture_frame(ctx)
+                panel_ver = verify_recruit_panel_context(
+                    ctx, recruit_frame, target=self.recruit_target
+                )
+
+        if not panel_ver.verified:
+            return EntryVerificationResult.failed(
+                f"{self.target_label}面板双锚点正交验真失败：{panel_ver.reason}",
+                target_name=self.target_label,
+                ocr_summary=panel_ver.ocr_text,
+                frame_id=recruit_frame.frame_id,
+                meta={"vDelta": panel_ver.v_delta},
+            )
+
+        return EntryVerificationResult.ok(
+            target_name=self.target_label,
+            matched_anchors=(f"{self.recruit_target}_tab_v_delta", *panel_ver.matched_keywords),
+            ocr_summary=panel_ver.ocr_text,
+            frame_id=recruit_frame.frame_id,
+            panel_session={
+                "recruit_frame": recruit_frame,
+                "panel_verification": panel_ver,
+            },
+            meta={"vDelta": panel_ver.v_delta},
+        )
+
+    async def execute(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        entry: EntryVerificationResult,
+        session: Any = None,
+    ) -> TaskExecutionDraft:
+        _ = session
+        raise_if_interrupted(ctx)
+        if ctx.dry_run:
+            return TaskExecutionDraft.completed(
+                finish_scope=FinishScope.CYCLE,
+                claimed_made_progress=False,
+                verified_noop=True,
+                verified_noop_reason="dry_run: 零业务点击",
+            )
+
+        wait_s = _settle_s(ctx)
+        ps = entry.panel_session if isinstance(entry.panel_session, Mapping) else {}
+        cur_frame: CapturedFrame = (
+            ps["recruit_frame"]
+            if isinstance(ps.get("recruit_frame"), CapturedFrame)
+            else capture_frame(ctx)
+        )
+        ledger = self._get_ledger(ctx)
+        player = self._build_player(ctx)
+        interrupt_fn = ctx.safety.check_interrupt if ctx.safety is not None else None
+
+        action_evidences: list[ActionEvidence] = []
+        claimed_now = 0
+        shortcut_now = 0
+        observed_claimed_today = 0
+        no_change_attempts = 0
+        tv_absent_verified = False
+
+        def _make_event(*, suffix: str = "") -> TaskEventContribution | None:
+            if claimed_now <= 0:
+                return None
+            extra = f"（{suffix}）" if suffix else ""
+            return TaskEventContribution(
+                module="福利",
+                title=f"{self.target_label}领取 {claimed_now} 次{extra}",
+                desc=(
+                    f"当日进度 {min(RECRUIT_DAILY_CAP, observed_claimed_today)}/{RECRUIT_DAILY_CAP}"
+                    + (f"（含免广短路 {shortcut_now} 次）" if shortcut_now > 0 else "")
+                ),
+                status="success",
+                meta={
+                    "taskId": self.descriptor.task_id,
+                    "claimedNow": claimed_now,
+                    "shortcutNow": shortcut_now,
+                    "observedClaimedToday": observed_claimed_today,
+                },
+            )
+
+        for _attempt in range(RECRUIT_DAILY_CAP + 1):
+            raise_if_interrupted(ctx)
+            panel_ver = verify_recruit_panel_context(ctx, cur_frame, target=self.recruit_target)
+            if not panel_ver.verified:
+                return TaskExecutionDraft.degraded(
+                    f"{self.target_label}面板上下文漂移：{panel_ver.reason}",
+                    claimed_made_progress=claimed_now > 0,
+                    action_evidences=tuple(action_evidences),
+                    event=_make_event(suffix="上下文异常"),
+                )
+
+            tv = probe_recruit_tv(ctx, cur_frame)
+            if tv.claimed_count is not None:
+                observed_claimed_today = max(observed_claimed_today, tv.claimed_count)
+
+            if tv.state == "absent":
+                tv_absent_verified = True
+                observed_claimed_today = RECRUIT_DAILY_CAP
+                break
+
+            if tv.state == "unknown":
+                if claimed_now == 0:
+                    return TaskExecutionDraft.degraded(
+                        f"{self.target_label}左侧小电视状态无法分类(icon={tv.icon_present}, ocr={tv.ocr_text!r})，禁止误标当日完结",
+                        claimed_made_progress=False,
+                        action_evidences=tuple(action_evidences),
+                    )
+                break
+
+            # 点击左侧小电视安全点 (88.0, 490.0) -> 共享播放器闭环
+            safe_click(
+                ctx,
+                RECRUIT_TV_SAFE_CLICK_PT[0],
+                RECRUIT_TV_SAFE_CLICK_PT[1],
+                label=f"{self._module_id}:click_tv",
+                safe_radius_px=4.0,
+                settle_s=wait_s,
+            )
+            ad_result: RewardedAdResult = player.watch_rewarded_ad(
+                settlement_mode="modal",
+                interrupt_check=interrupt_fn,
+                raise_on_external_jump=True,
+            )
+            now_ms = ctx.now_ms()
+
+            if ad_result.status is RewardedAdStatus.EXTERNAL_JUMP_DETECTED:
+                if ledger is not None:
+                    ledger.record_outcome(
+                        self.descriptor.task_id,
+                        ad_result.status,
+                        now_ms=now_ms,
+                        desired_config=ctx.desired_config,
+                    )
+                raise AdExternalJumpError(
+                    ad_result.detail or f"{self.target_label}播放期检测到非人工外跳"
+                )
+
+            decision = (
+                ledger.record_outcome(
+                    self.descriptor.task_id,
+                    ad_result.status,
+                    now_ms=now_ms,
+                    desired_config=ctx.desired_config,
+                )
+                if ledger is not None
+                else None
+            )
+
+            if ad_result.status in (
+                RewardedAdStatus.REWARDED_COMPLETED,
+                RewardedAdStatus.AD_FREE_SHORTCUT,
+            ):
+                after_frame = capture_frame(ctx)
+                after_ver = verify_recruit_panel_context(
+                    ctx, after_frame, target=self.recruit_target
+                )
+                if not after_ver.verified:
+                    return TaskExecutionDraft.degraded(
+                        f"{self.target_label}完播返回后未停留在目标面板：{after_ver.reason}",
+                        claimed_made_progress=claimed_now > 0,
+                        action_evidences=tuple(action_evidences),
+                        event=_make_event(suffix="返回面板异常"),
+                    )
+                after_tv = probe_recruit_tv(ctx, after_frame)
+                cur_frame = after_frame
+
+                # 正交证据：(n/3) 递增 或 小电视彻底消失
+                count_advanced = (
+                    tv.claimed_count is not None
+                    and after_tv.claimed_count is not None
+                    and after_tv.claimed_count > tv.claimed_count
+                )
+                disappeared = after_tv.state == "absent"
+                if count_advanced or disappeared:
+                    claimed_now += 1
+                    if ad_result.status is RewardedAdStatus.AD_FREE_SHORTCUT:
+                        shortcut_now += 1
+                    if disappeared:
+                        observed_claimed_today = RECRUIT_DAILY_CAP
+                        tv_absent_verified = True
+                    elif after_tv.claimed_count is not None:
+                        observed_claimed_today = max(
+                            observed_claimed_today, after_tv.claimed_count
+                        )
+                    else:
+                        observed_claimed_today = min(
+                            RECRUIT_DAILY_CAP, observed_claimed_today + 1
+                        )
+                    action_evidences.append(
+                        ActionEvidence(
+                            kind=f"{self.recruit_target}_ad_recruit_claimed",
+                            summary=f"{self.target_label}完播领奖({ad_result.status.value})",
+                            before=tv.ocr_text or f"claimed={tv.claimed_count}",
+                            after="小电视消失" if disappeared else after_tv.ocr_text,
+                            delta=1,
+                            verified=True,
+                            frame_id=after_frame.frame_id,
+                            meta={"adStatus": ad_result.status.value},
+                        )
+                    )
+                else:
+                    no_change_attempts += 1
+
+                if ledger is not None:
+                    ledger.record_task_progress(
+                        self.descriptor.task_id,
+                        claimed_today=observed_claimed_today,
+                        daily_limit=RECRUIT_DAILY_CAP,
+                        exhausted_today=tv_absent_verified,
+                        status_text=(
+                            "今日已耗尽"
+                            if tv_absent_verified
+                            else f"进度 {observed_claimed_today}/{RECRUIT_DAILY_CAP}"
+                        ),
+                        now_ms=now_ms,
+                    )
+
+                if tv_absent_verified:
+                    break
+
+                # 安全检查点 1：单条完播并验真后检查内层软抢占
+                if ctx.should_preempt():
+                    return TaskExecutionDraft.preempted(
+                        claimed_made_progress=claimed_now > 0,
+                        action_evidences=tuple(action_evidences),
+                        resume_context={
+                            "claimedNow": claimed_now,
+                            "observedClaimedToday": observed_claimed_today,
+                        },
+                        event=_make_event(suffix="软抢占让权"),
+                    )
+                # 安全检查点 2：波次配额耗尽以 FinishScope.CYCLE 让出（绝不误标 DAILY）
+                if decision is not None and decision.budget_exhausted:
+                    return TaskExecutionDraft.completed(
+                        finish_scope=FinishScope.CYCLE,
+                        claimed_made_progress=claimed_now > 0,
+                        action_evidences=tuple(action_evidences),
+                        verified_noop=(claimed_now == 0),
+                        verified_noop_reason=(
+                            WAVE_AD_BUDGET_EXHAUSTED_REASON if claimed_now == 0 else ""
+                        ),
+                        event=_make_event(suffix="本波配额已满"),
+                    )
+                if no_change_attempts >= 2:
+                    break
+                continue
+
+            if ad_result.status is RewardedAdStatus.AD_UNAVAILABLE:
+                if decision is not None and decision.should_degrade:
+                    return TaskExecutionDraft.degraded(
+                        decision.degrade_reason,
+                        claimed_made_progress=claimed_now > 0,
+                        action_evidences=tuple(action_evidences),
+                        event=_make_event(suffix="连败降级"),
+                    )
+                wake_ms = (
+                    decision.effective_wake_at_ms
+                    if (decision is not None and decision.effective_wake_at_ms is not None)
+                    else now_ms + 15 * 60 * 1000
+                )
+                return TaskExecutionDraft.waiting_schedule(
+                    wake_ms,
+                    persistent=False,
+                    wait_summary=ad_result.detail or "暂无可用激励广告，退避等待",
+                    claimed_made_progress=claimed_now > 0,
+                    action_evidences=tuple(action_evidences),
+                    event=_make_event(suffix="暂无广告退避"),
+                )
+
+            if ad_result.status is RewardedAdStatus.FAILED_TIMEOUT:
+                return TaskExecutionDraft.degraded(
+                    ad_result.detail or f"{self.target_label}激励广告播放超时",
+                    claimed_made_progress=claimed_now > 0,
+                    action_evidences=tuple(action_evidences),
+                    event=_make_event(suffix="广告超时降级"),
+                )
+
+            if decision is not None and decision.should_degrade:
+                return TaskExecutionDraft.degraded(
+                    decision.degrade_reason,
+                    claimed_made_progress=claimed_now > 0,
+                    action_evidences=tuple(action_evidences),
+                    event=_make_event(suffix="连败降级"),
+                )
+            return TaskExecutionDraft.completed(
+                finish_scope=FinishScope.CYCLE,
+                claimed_made_progress=claimed_now > 0,
+                action_evidences=tuple(action_evidences),
+                unmet_goal_without_progress=(claimed_now == 0),
+                no_change_attempts=max(1, no_change_attempts),
+                event=_make_event(suffix="提前中止"),
+            )
+
+        end_now_ms = ctx.now_ms()
+        if ledger is not None:
+            ledger.record_task_progress(
+                self.descriptor.task_id,
+                claimed_today=observed_claimed_today,
+                daily_limit=RECRUIT_DAILY_CAP,
+                exhausted_today=tv_absent_verified,
+                status_text=(
+                    f"今日已领 {RECRUIT_DAILY_CAP}/{RECRUIT_DAILY_CAP}"
+                    if tv_absent_verified
+                    else f"进度 {observed_claimed_today}/{RECRUIT_DAILY_CAP}"
+                ),
+                now_ms=end_now_ms,
+            )
+
+        if tv_absent_verified:
+            daily_patch = {
+                "dailyCompleted": True,
+                "exhaustedToday": True,
+                "claimedCount": RECRUIT_DAILY_CAP,
+                "dailyLimit": RECRUIT_DAILY_CAP,
+            }
+
+            async def _commit_daily() -> None:
+                if ctx.sink is not None:
+                    await ctx.update_module_daily_state(self._module_id, daily_patch)
+                else:
+                    _sync_module_daily_state_mem(ctx, self._module_id, daily_patch)
+
+            return TaskExecutionDraft.completed(
+                finish_scope=FinishScope.DAILY,
+                claimed_made_progress=claimed_now > 0,
+                action_evidences=tuple(action_evidences),
+                daily_exhaustion=DailyExhaustionEvidence(
+                    kind=f"{self.recruit_target}_ad_recruit_tv_absent",
+                    observed_text=f"{self.target_label}面板正交验真通过且左侧小电视已彻底消失",
+                    current_count=RECRUIT_DAILY_CAP,
+                    daily_cap=RECRUIT_DAILY_CAP,
+                    remaining=0,
+                    verified_on_target=entry.verified,
+                    source="ui",
+                    frame_id=cur_frame.frame_id,
+                ),
+                verified_noop=(claimed_now == 0),
+                verified_noop_reason=(
+                    f"{self.target_label}面板已验真且小电视已消失" if claimed_now == 0 else ""
+                ),
+                event=_make_event(),
+                daily_commit_fn=_commit_daily,
+            )
+
+        return TaskExecutionDraft.completed(
+            finish_scope=FinishScope.CYCLE,
+            claimed_made_progress=claimed_now > 0,
+            action_evidences=tuple(action_evidences),
+            unmet_goal_without_progress=(claimed_now == 0 and no_change_attempts > 0),
+            no_change_attempts=no_change_attempts,
+            no_change_limit_hit=(no_change_attempts >= 2),
+            event=_make_event(),
+        )
+
+    async def withdraw(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        reason: WithdrawReason,
+        session: Any = None,
+    ) -> None:
+        _ = (reason, session)
+        if ctx.ports is None:
+            return
+        wait_s = _settle_s(ctx)
+        for step_idx in range(4):
+            raise_if_interrupted(ctx)
+            frame = capture_frame(ctx)
+            if _is_clean_hud(ctx, frame):
+                return
+            safe_click(
+                ctx,
+                RED_BACK_PT[0],
+                RED_BACK_PT[1],
+                label=f"{self._module_id}:withdraw_back_{step_idx}",
+                safe_radius_px=4.0,
+                settle_s=wait_s,
+            )
+
+
+# ---------------------------------------------------------------------------
+# 英雄 · 视频招募自治任务与独立薄宿主模块（hero.adRecruit）
+# ---------------------------------------------------------------------------
+
+
+class HeroAdRecruitClaimTask(_BaseAdRecruitClaimTask):
+    """英雄 · 视频招募自治任务单元（`hero.adRecruit:claim`，3 次/日）。"""
+
+    recruit_target: RecruitTarget = "hero"
+    config_subkey: Literal["heroRecruit", "antiqueRecruit"] = "heroRecruit"
+    target_label: str = "英雄视频招募"
+    tab_safe_pt: tuple[float, float] = HERO_TAB_SAFE_PT
+
+    descriptor = TaskDescriptor(
+        task_id="hero.adRecruit:claim",
+        display_name="英雄视频招募",
+        role=TaskRole.STANDALONE,
+        default_tier=PriorityTier.P3,
+        default_order=120,
+        finish_scope=FinishScope.DAILY,
+        preemptible=True,
+        leaves_clean_hud=True,
+        preempt_withdrawal_timeout_ms=90_000,
+        watched_config_paths=(
+            ("welfare", "rewardedAd"),
+            ("welfare", "rewardedAd", "enabled"),
+            ("welfare", "rewardedAd", "maxPerWake"),
+            ("welfare", "rewardedAd", "heroRecruit"),
+        ),
+    )
+
+    def __init__(
+        self,
+        *,
+        module_id: str = "hero.adRecruit",
+        player_factory: AdPlayerFactory | None = None,
+    ) -> None:
+        super().__init__(module_id=module_id, player_factory=player_factory)
+
+
+class HeroAdRecruitModule(BaseGameplayModule):
+    """英雄 · 视频招募独立薄宿主模块（原生投影至「福利」卡片，零污染「英雄」卡片）。"""
+
+    descriptor = ModuleDescriptor(
+        module_id="hero.adRecruit",
+        domain="hero",
+        target_card="福利",
+        priority=41,
+    )
+    tasks: tuple[TaskDescriptor, ...] = (HeroAdRecruitClaimTask.descriptor,)
+
+    def __init__(self, *, player_factory: AdPlayerFactory | None = None) -> None:
+        self._claim_unit = HeroAdRecruitClaimTask(
+            module_id=self.descriptor.module_id,
+            player_factory=player_factory,
+        )
+        self.units = (self._claim_unit,)
+
+    def task_units(self) -> tuple[AutonomousTaskUnit, ...]:
+        return self.units
+
+    def build_card(self, ctx: CycleContext) -> CardContribution:
+        return build_rewarded_ad_card_contribution(ctx, module_id=self.descriptor.module_id)
+
+
+__all__ = [
+    "ANTIQUE_PANEL_KEYWORDS",
+    "ANTIQUE_TAB_ROI",
+    "ANTIQUE_TAB_SAFE_PT",
+    "HERO_BOTTOM_TAB_PT",
+    "HERO_MAIN_RECRUIT_BTN_ROI",
+    "HERO_PANEL_KEYWORDS",
+    "HERO_RECRUIT_ENTER_SAFE_PT",
+    "HERO_TAB_ROI",
+    "HERO_TAB_SAFE_PT",
+    "HeroAdRecruitClaimTask",
+    "HeroAdRecruitModule",
+    "RECRUIT_CTA_BAND_ROI",
+    "RECRUIT_DAILY_CAP",
+    "RECRUIT_PITY_BAND_ROI",
+    "RECRUIT_TAB_ACTIVE_V_DELTA_MIN",
+    "RECRUIT_TV_COUNT_ROI",
+    "RECRUIT_TV_ICON_ROI",
+    "RECRUIT_TV_SAFE_CLICK_PT",
+    "RecruitPanelVerification",
+    "RecruitTarget",
+    "RecruitTvProbe",
+    "RecruitTvState",
+    "_BaseAdRecruitClaimTask",
+    "compute_recruit_tab_v_delta",
+    "detect_recruit_tv_icon",
+    "is_ad_recruit_enabled",
+    "probe_recruit_tv",
+    "verify_recruit_panel_context",
+]
