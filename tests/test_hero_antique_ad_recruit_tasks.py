@@ -452,3 +452,139 @@ def test_antique_ad_recruit_switches_to_right_tab_and_respects_budget_preempt_an
     assert rep_d.outcome.status is TaskOutcomeStatus.COMPLETED
     assert len(player_d.calls) == 0
     assert RECRUIT_TV_SAFE_CLICK_PT not in [(c.x, c.y) for c in bundle_d.raw_input.clicks]
+
+
+def test_recruit_tv_probe_parses_ocr_jitter_and_fullwidth_spacing() -> None:
+    """TDD 回归（实机问题 2）：兼容全角括号、空格及 Apple Vision 将细体 1 识为 I/l/| 的计数清洗。"""
+    a_avail = _make_recruit_frame(active="antique", has_tv=True)
+    cases = [
+        ("c_i", ["招募1次", "(I/3)"], 1, 3),
+        ("c_l", ["搜集1次", "l/3"], 1, 3),
+        ("c_pipe", ["招募1次", "(|/3)"], 1, 3),
+        ("c_space_fw", ["搜集1次", "（ 1 / 3 ）"], 1, 3),
+        ("c_zero", ["招募1次", "( 0 / 3 )"], 0, 3),
+    ]
+    bundle = build_offline_platform_ports(
+        frames=[(fid, a_avail) for fid, _, _, _ in cases],
+        jitter_scale=0.0,
+    )
+    for fid, texts, _, _ in cases:
+        _register_recruit_ocr(bundle.ocr, fid, target="antique", tv_texts=texts)
+
+    ctx = TaskExecutionContext.standalone(ports=bundle.ports)
+    for _, _, exp_claimed, exp_cap in cases:
+        f = bundle.ports.window.capture_frame()
+        tv = probe_recruit_tv(ctx, f)
+        assert tv.state == "available"
+        assert tv.claimed_count == exp_claimed
+        assert tv.daily_cap == exp_cap
+
+
+def test_antique_ad_recruit_post_ad_steady_recapture_and_residual_settlement_dismiss() -> None:
+    """TDD 回归（实机问题 2）：
+    1) 完播后第 1 帧仍在藏品结算尾帧（非目标面板且含「点击任意区域关闭」无广告顶栏）->
+       安全点 1 次 CONGRATS_SAFE_BLANK_PT 消解；
+    2) 第 2 帧回到藏品面板但仍显示 (0/3)，第 3 帧刷新为 OCR 抖动 (I/3) ->
+       稳态重抓成功捕获 ActionEvidence，maxPerWake=1 返回 made_progress=True。
+    """
+    from backend.vision.hud_gate import CONGRATS_SAFE_BLANK_PT
+
+    store = VisionTemplateStore()
+    clean = make_clean_hud_frame(store)
+    hero_main = _make_hero_main_frame()
+    h_avail = _make_recruit_frame(active="hero", has_tv=True)
+    a_avail = _make_recruit_frame(active="antique", has_tv=True)
+    settle_overlay = np.full((REF_WIN_H, REF_WIN_W, 3), 50, dtype=np.uint8)
+
+    frames = [
+        ("clean_0", clean),
+        ("hero_main", hero_main),
+        ("opened_hero_tab", h_avail),
+        ("switched_antique_0", a_avail),
+        ("after_residual_settlement", settle_overlay),  # 完播第 1 帧：残留藏品结算层
+        ("after_lagging_0of3", a_avail),  # 完播第 2 帧：面板恢复但仍滞后显示 (0/3)
+        ("after_settled_i_of_3", a_avail),  # 完播第 3 帧：计数刷新为 OCR 抖动 (I/3)
+        ("withdraw_clean", clean),
+        ("exit_clean", clean),
+    ]
+    bundle = build_offline_platform_ports(frames=frames, template_store=store, jitter_scale=0.0)
+    bundle.ocr.register("hero_main", "hero_main_recruit_btn", [OcrLine("英雄招募", 0.99, (100, 40, 350, 115))])
+    _register_recruit_ocr(bundle.ocr, "opened_hero_tab", target="hero", tv_texts=["招募1次", "(0/3)"])
+    _register_recruit_ocr(bundle.ocr, "switched_antique_0", target="antique", tv_texts=["招募1次", "(0/3)"])
+    bundle.ocr.register(
+        "after_residual_settlement",
+        "ad_settlement_footer",
+        [OcrLine("点击任意区域关闭", 0.99, (120, 40, 420, 80))],
+    )
+    _register_recruit_ocr(bundle.ocr, "after_lagging_0of3", target="antique", tv_texts=["招募1次", "(0/3)"])
+    _register_recruit_ocr(bundle.ocr, "after_settled_i_of_3", target="antique", tv_texts=["招募1次", "(I/3)"])
+
+    player = _ScriptedPlayer([RewardedAdResult(RewardedAdStatus.REWARDED_COMPLETED, 34.0, True, 1, "ok")])
+    ledger = RewardedAdSessionLedger(epoch="ep-antique-recapture")
+    ctx = TaskExecutionContext.standalone(
+        ports=bundle.ports,
+        desired_config=_make_ad_config(max_per_wake=1),
+        rewarded_ad_ledger=ledger,
+        now_ms=1_770_000_000_000,
+    )
+    rep = asyncio.run(
+        TaskPipelineExecutor().run_task_unit(AntiqueAdRecruitClaimTask(player_factory=lambda _c: player), ctx)
+    )
+    assert rep.outcome.status is TaskOutcomeStatus.COMPLETED
+    assert rep.outcome.finish_scope is FinishScope.CYCLE
+    assert rep.outcome.made_progress is True
+    assert len(rep.evidence.action_evidences) == 1
+    assert rep.evidence.action_evidences[0].verified is True
+    assert CONGRATS_SAFE_BLANK_PT in [(c.x, c.y) for c in bundle.raw_input.clicks]
+    bundle.raw_input.assert_no_forbidden_clicks(DEFAULT_CALIBRATION)
+
+
+def test_antique_ad_recruit_budget_exhausted_with_unverified_no_change_returns_degraded() -> None:
+    """TDD 回归（实机问题 2）：完播消耗了 maxPerWake=1 波次预算但连续重抓始终停在 (0/3) 时，
+    严禁被 wave_ad_budget_exhausted 掩盖为 verified_noop=True，必须诚实返回 DEGRADED。
+    """
+    store = VisionTemplateStore()
+    clean = make_clean_hud_frame(store)
+    hero_main = _make_hero_main_frame()
+    h_avail = _make_recruit_frame(active="hero", has_tv=True)
+    a_avail = _make_recruit_frame(active="antique", has_tv=True)
+
+    frames = [
+        ("clean_0", clean),
+        ("hero_main", hero_main),
+        ("opened_hero_tab", h_avail),
+        ("switched_antique_0", a_avail),
+        ("after_stuck_1", a_avail),
+        ("after_stuck_2", a_avail),
+        ("after_stuck_3", a_avail),
+        ("after_stuck_4", a_avail),
+        ("withdraw_clean", clean),
+        ("exit_clean", clean),
+    ]
+    bundle = build_offline_platform_ports(
+        frames=frames,
+        template_store=store,
+        jitter_scale=0.0,
+        repeat_last=True,
+    )
+    bundle.ocr.register("hero_main", "hero_main_recruit_btn", [OcrLine("英雄招募", 0.99, (100, 40, 350, 115))])
+    _register_recruit_ocr(bundle.ocr, "opened_hero_tab", target="hero", tv_texts=["招募1次", "(0/3)"])
+    for fid in ("switched_antique_0", "after_stuck_1", "after_stuck_2", "after_stuck_3", "after_stuck_4"):
+        _register_recruit_ocr(bundle.ocr, fid, target="antique", tv_texts=["招募1次", "(0/3)"])
+
+    player = _ScriptedPlayer([RewardedAdResult(RewardedAdStatus.REWARDED_COMPLETED, 34.0, True, 1, "ok")])
+    ledger = RewardedAdSessionLedger(epoch="ep-antique-no-change")
+    ctx = TaskExecutionContext.standalone(
+        ports=bundle.ports,
+        desired_config=_make_ad_config(max_per_wake=1),
+        rewarded_ad_ledger=ledger,
+        now_ms=1_770_000_000_000,
+    )
+    rep = asyncio.run(
+        TaskPipelineExecutor().run_task_unit(AntiqueAdRecruitClaimTask(player_factory=lambda _c: player), ctx)
+    )
+    assert rep.outcome.status is TaskOutcomeStatus.DEGRADED
+    assert rep.outcome.made_progress is False
+    assert "no_change_attempts=1" in rep.outcome.error_reason
+    assert ledger.wave_watched_count == 1
+    bundle.raw_input.assert_no_forbidden_clicks(DEFAULT_CALIBRATION)

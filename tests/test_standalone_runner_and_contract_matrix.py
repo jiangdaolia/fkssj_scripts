@@ -2125,3 +2125,142 @@ def test_antique_ad_recruit_passes_all_6_contract_matrix_invariants(case_id: str
     from tests.helpers.task_contract_matrix import run_contract_matrix_case
 
     run_contract_matrix_case(_build_antique_ad_recruit_scenario(), case_id)
+
+
+def test_auditing_input_proxy_tracks_humanized_drag_without_double_counting() -> None:
+    """TDD 回归（实机问题 3）：
+    1) HumanizedInputDriver.drag() 内部经 mouse_down/mouse_move/mouse_up 驱动底层驱动时，
+       _AuditingInputProxy 与 StandaloneTaskRunner.actionAudit 必须准确记录 dragCount == 1 及起终点坐标；
+    2) 微小位移 (<5px) 的 mouse_down -> mouse_move -> mouse_up 不误计为拖拽；
+    3) 直接调用 _AuditingInputProxy.drag()（即使底层 drag 内部调用 mouse_down/move/up）绝不重复计 2 次。
+    """
+    from backend.engine.core.context import TaskExecutionContext
+    from backend.engine.core.contracts import (
+        BaseAutonomousTask,
+        BaseGameplayModule,
+        EntryVerificationResult,
+        FinishScope,
+        ModuleDescriptor,
+        PriorityTier,
+        TaskDescriptor,
+        TaskExecutionDraft,
+        TaskRole,
+        WithdrawReason,
+    )
+    from backend.engine.core.registry import ModuleRegistry
+    from backend.engine.core.runner import StandaloneTaskRunner, _AuditingInputProxy
+    from backend.vision.humanized_input import HumanizedInputConfig, HumanizedInputDriver
+    from backend.vision.templates import VisionTemplateStore
+    from backend.vision.testing import RecordingInputDriver, VirtualClock, build_offline_platform_ports
+
+    # 1. HumanizedInputDriver.drag() 通过 mouse_down/move/up -> 精准记录 1 次拖拽且坐标吻合
+    raw = RecordingInputDriver()
+    proxy = _AuditingInputProxy(raw, stage_getter=lambda: "enter")
+    humanized = HumanizedInputDriver(
+        inner=proxy,  # type: ignore[arg-type]
+        clock=VirtualClock(),
+        config=HumanizedInputConfig(jitter_scale=0.0),
+    )
+    humanized.drag(680.0, 520.0, 180.0, 1040.0, duration_s=0.65, steps=24, label="drag_to_shop")
+    assert len(proxy.drags) == 1
+    d0 = proxy.drags[0]
+    assert d0["startX"] == 680.0 and d0["startY"] == 520.0
+    assert d0["endX"] == 180.0 and d0["endY"] == 1040.0
+    assert d0["stage"] == "enter"
+
+    # 2. 位移 < 5px 的按压微抖不计拖拽
+    proxy.mouse_down(300.0, 400.0)
+    proxy.mouse_move(302.0, 401.0)
+    proxy.mouse_up(302.0, 401.0)
+    assert len(proxy.drags) == 1
+
+    # 3. 直接调用 proxy.drag()（即使底层实现内部回触发 mouse_down/move/up）只计 1 次，绝不双记
+    class _CompositeInner(RecordingInputDriver):
+        def drag(
+            self,
+            start_x: float,
+            start_y: float,
+            end_x: float,
+            end_y: float,
+            *,
+            duration_s: float | None = None,
+            steps: int | None = None,
+            label: str = "",
+        ) -> None:
+            _ = (duration_s, steps, label)
+            proxy_direct.mouse_down(start_x, start_y)
+            proxy_direct.mouse_move(end_x, end_y)
+            proxy_direct.mouse_up(end_x, end_y)
+
+    proxy_direct = _AuditingInputProxy(_CompositeInner(), stage_getter=lambda: "execute")
+    proxy_direct.drag(680.0, 520.0, 180.0, 1040.0, duration_s=0.65, label="direct_drag")
+    assert len(proxy_direct.drags) == 1
+    assert proxy_direct.drags[0]["startX"] == 680.0
+    assert proxy_direct.drags[0]["endX"] == 180.0
+
+    # 4. 端到端 StandaloneTaskRunner 审计报告验证 actionAudit.dragCount == 1
+    class _DragTask(BaseAutonomousTask):
+        descriptor = TaskDescriptor(
+            task_id="demo.drag:nav",
+            display_name="拖拽审计任务",
+            role=TaskRole.STANDALONE,
+            default_tier=PriorityTier.P3,
+            leaves_clean_hud=True,
+        )
+
+        async def enter(
+            self, ctx: TaskExecutionContext, *, session: Any = None
+        ) -> EntryVerificationResult:
+            _ = session
+            assert ctx.ports is not None
+            ctx.ports.input_driver.drag(
+                680.0, 520.0, 180.0, 1040.0, duration_s=0.65, steps=24, label="drag_to_shop"
+            )
+            return EntryVerificationResult.ok(target_name="drag_done")
+
+        async def execute(
+            self,
+            ctx: TaskExecutionContext,
+            *,
+            entry: EntryVerificationResult,
+            session: Any = None,
+        ) -> TaskExecutionDraft:
+            _ = (ctx, entry, session)
+            return TaskExecutionDraft.completed(
+                finish_scope=FinishScope.CYCLE,
+                claimed_made_progress=False,
+                verified_noop=True,
+                verified_noop_reason="drag_audit_only",
+            )
+
+        async def withdraw(
+            self, ctx: TaskExecutionContext, *, reason: WithdrawReason, session: Any = None
+        ) -> None:
+            _ = (ctx, reason, session)
+
+    class _DragMod(BaseGameplayModule):
+        descriptor = ModuleDescriptor(module_id="demo.drag", target_card="福利")
+
+        def __init__(self) -> None:
+            self._units = (_DragTask(),)
+
+        def task_units(self):
+            return self._units
+
+    store = VisionTemplateStore()
+    f_hud = _make_clean_hud_frame(store)
+    bundle = build_offline_platform_ports(
+        frames=[("hud", f_hud)],
+        template_store=store,
+        jitter_scale=0.0,
+        repeat_last=True,
+    )
+    runner = StandaloneTaskRunner(registry=ModuleRegistry((_DragMod(),)))
+    ctx = TaskExecutionContext.standalone(ports=bundle.ports)
+    rep = asyncio.run(runner.run_task("demo.drag:nav", ctx))
+    assert rep.ok is True
+    assert rep.action_audit.drag_count == 1
+    assert rep.action_audit.drags[0]["startX"] == 680.0
+    assert rep.action_audit.drags[0]["startY"] == 520.0
+    assert rep.action_audit.drags[0]["endX"] == 180.0
+    assert rep.action_audit.drags[0]["endY"] == 1040.0

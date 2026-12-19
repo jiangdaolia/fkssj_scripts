@@ -65,9 +65,11 @@ from backend.engine.rewarded_ad_ledger import (
 from backend.vision.calibration import crop_ref
 from backend.vision.ports import CapturedFrame
 from backend.vision.rewarded_ad import (
+    CONGRATS_SAFE_BLANK_PT,
     RewardedAdPlayerService,
     RewardedAdResult,
     RewardedAdStatus,
+    probe_ad_frame,
 )
 
 # ---------------------------------------------------------------------------
@@ -108,8 +110,20 @@ ANTIQUE_PANEL_KEYWORDS: tuple[str, ...] = (
 )
 
 RECRUIT_DAILY_CAP: int = 3
-_TV_COUNT_RE = re.compile(r"[\(（]?\s*(\d)\s*/\s*(\d)\s*[\)）]?")
+# 兼容半角/全角括号、斜杠与空格，及 Apple Vision 对细体数字 1 偶发识作 I/l/| 的清洗
+_TV_COUNT_RE = re.compile(r"[\(（]?\s*([0-9Il|])\s*[/／]\s*([1-9])\s*[\)）]?")
 _TV_TRIGGER_KEYWORDS: tuple[str, ...] = ("招募1次", "搜集1次", "招募", "搜集")
+
+
+def _parse_tv_count(ocr_text: str) -> tuple[int | None, int]:
+    """解析小电视下方 `(n/3)` 计数（兼容全角括号、空格与细体 1 识成 I/l/| 的 OCR 抖动）。"""
+    m = _TV_COUNT_RE.search(str(ocr_text or ""))
+    if m is None:
+        return None, RECRUIT_DAILY_CAP
+    raw_claimed = m.group(1)
+    claimed = 1 if raw_claimed in ("I", "l", "|") else int(raw_claimed)
+    cap = max(1, int(m.group(2)))
+    return claimed, cap
 
 RecruitTarget = Literal["hero", "antique"]
 RecruitTvState = Literal["available", "absent", "unknown"]
@@ -255,12 +269,7 @@ def probe_recruit_tv(
     lines = ocr_roi(ctx, frame, RECRUIT_TV_COUNT_ROI, roi_name="recruit_tv_count")
     ocr_text = " ".join(ln.text.strip() for ln in lines if ln.text.strip())
 
-    claimed: int | None = None
-    cap: int = RECRUIT_DAILY_CAP
-    m = _TV_COUNT_RE.search(ocr_text)
-    if m is not None:
-        claimed = int(m.group(1))
-        cap = max(1, int(m.group(2)))
+    claimed, cap = _parse_tv_count(ocr_text)
 
     has_trigger_kw = any(kw in ocr_text for kw in _TV_TRIGGER_KEYWORDS)
 
@@ -449,6 +458,66 @@ class _BaseAdRecruitClaimTask(BaseAutonomousTask):
             meta={"vDelta": panel_ver.v_delta},
         )
 
+    def _verify_post_ad_transition(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        before_tv: RecruitTvProbe,
+        wait_s: float,
+        max_attempts: int = 4,
+    ) -> tuple[CapturedFrame, RecruitPanelVerification, RecruitTvProbe | None, bool, bool]:
+        """完播返回后的稳态重抓（最多 4 帧）：容忍抽卡开箱/结算尾帧与计数刷新滞后。"""
+        retry_delay_s = max(wait_s, 0.35) if wait_s > 0.0 else 0.0
+        attempts = max(1, int(max_attempts))
+        ports = require_ports(ctx)
+        settlement_dismissed = False
+
+        after_frame = capture_frame(ctx)
+        after_ver = verify_recruit_panel_context(ctx, after_frame, target=self.recruit_target)
+        after_tv: RecruitTvProbe | None = None
+        count_advanced = False
+        disappeared = False
+
+        for attempt in range(attempts):
+            if attempt > 0:
+                after_frame = capture_frame(ctx)
+                after_ver = verify_recruit_panel_context(
+                    ctx, after_frame, target=self.recruit_target
+                )
+            if after_ver.verified:
+                after_tv = probe_recruit_tv(ctx, after_frame)
+                count_advanced = (
+                    before_tv.claimed_count is not None
+                    and after_tv.claimed_count is not None
+                    and after_tv.claimed_count > before_tv.claimed_count
+                )
+                disappeared = after_tv.state == "absent"
+                if count_advanced or disappeared:
+                    break
+
+            if attempt + 1 >= attempts:
+                break
+
+            # 重抓期间若检测到残留结算层「点击任意区域关闭 / 恭喜获得」且无广告顶栏，安全点 1 次消解
+            if not settlement_dismissed:
+                ad_sig = probe_ad_frame(ports, after_frame, include_settlement=True)
+                if ad_sig.settlement_modal_detected and not ad_sig.has_ad_chrome:
+                    settlement_dismissed = True
+                    safe_click(
+                        ctx,
+                        CONGRATS_SAFE_BLANK_PT[0],
+                        CONGRATS_SAFE_BLANK_PT[1],
+                        label=f"{self._module_id}:dismiss_residual_settlement",
+                        safe_radius_px=4.0,
+                        settle_s=retry_delay_s,
+                    )
+                    continue
+
+            if retry_delay_s > 0.0:
+                sleep_interruptible(ctx, retry_delay_s)
+
+        return after_frame, after_ver, after_tv, count_advanced, disappeared
+
     async def execute(
         self,
         ctx: TaskExecutionContext,
@@ -547,13 +616,23 @@ class _BaseAdRecruitClaimTask(BaseAutonomousTask):
             # 点击左侧小电视安全点前先复核波次预算，防止同波次已满时超看
             if ledger is not None and ledger.is_wave_budget_exhausted(ctx.desired_config):
                 ledger.mark_yielded_for_budget(self.descriptor.task_id)
+                if claimed_now == 0 and no_change_attempts > 0:
+                    return TaskExecutionDraft.degraded(
+                        f"{self.target_label}已消耗本波配额但正交核验未观测到计数变化"
+                        f"（no_change_attempts={no_change_attempts}）",
+                        claimed_made_progress=False,
+                        action_evidences=tuple(action_evidences),
+                        event=_make_event(suffix="完播未验真"),
+                    )
                 return TaskExecutionDraft.completed(
                     finish_scope=FinishScope.CYCLE,
                     claimed_made_progress=claimed_now > 0,
                     action_evidences=tuple(action_evidences),
-                    verified_noop=(claimed_now == 0),
+                    verified_noop=(claimed_now == 0 and no_change_attempts == 0),
                     verified_noop_reason=(
-                        WAVE_AD_BUDGET_EXHAUSTED_REASON if claimed_now == 0 else ""
+                        WAVE_AD_BUDGET_EXHAUSTED_REASON
+                        if (claimed_now == 0 and no_change_attempts == 0)
+                        else ""
                     ),
                     event=_make_event(suffix="本波配额已满"),
                 )
@@ -583,27 +662,23 @@ class _BaseAdRecruitClaimTask(BaseAutonomousTask):
                 RewardedAdStatus.REWARDED_COMPLETED,
                 RewardedAdStatus.AD_FREE_SHORTCUT,
             ):
-                after_frame = capture_frame(ctx)
-                after_ver = verify_recruit_panel_context(
-                    ctx, after_frame, target=self.recruit_target
-                )
-                if not after_ver.verified:
+                (
+                    after_frame,
+                    after_ver,
+                    after_tv,
+                    count_advanced,
+                    disappeared,
+                ) = self._verify_post_ad_transition(ctx, before_tv=tv, wait_s=wait_s)
+                if not after_ver.verified or after_tv is None:
                     return TaskExecutionDraft.degraded(
                         f"{self.target_label}完播返回后未停留在目标面板：{after_ver.reason}",
                         claimed_made_progress=claimed_now > 0,
                         action_evidences=tuple(action_evidences),
                         event=_make_event(suffix="返回面板异常"),
                     )
-                after_tv = probe_recruit_tv(ctx, after_frame)
                 cur_frame = after_frame
 
                 # 正交证据：(n/3) 递增 或 小电视彻底消失
-                count_advanced = (
-                    tv.claimed_count is not None
-                    and after_tv.claimed_count is not None
-                    and after_tv.claimed_count > tv.claimed_count
-                )
-                disappeared = after_tv.state == "absent"
                 if count_advanced or disappeared:
                     claimed_now += 1
                     if ad_result.status is RewardedAdStatus.AD_FREE_SHORTCUT:
@@ -662,15 +737,26 @@ class _BaseAdRecruitClaimTask(BaseAutonomousTask):
                         },
                         event=_make_event(suffix="软抢占让权"),
                     )
-                # 安全检查点 2：波次配额耗尽以 FinishScope.CYCLE 让出（绝不误标 DAILY）
+                # 安全检查点 2：波次配额耗尽以 FinishScope.CYCLE 让出（绝不误标 DAILY）；
+                # 若本轮真实完播但正交核验未观测到面板计数变化（no_change_attempts > 0），严禁伪装成 verified_noop
                 if decision is not None and decision.budget_exhausted:
+                    if claimed_now == 0 and no_change_attempts > 0:
+                        return TaskExecutionDraft.degraded(
+                            f"{self.target_label}完播已消耗本波配额但连续重抓未观测到计数变化"
+                            f"（no_change_attempts={no_change_attempts}, before={tv.ocr_text!r}, after={after_tv.ocr_text!r}）",
+                            claimed_made_progress=False,
+                            action_evidences=tuple(action_evidences),
+                            event=_make_event(suffix="完播未验真"),
+                        )
                     return TaskExecutionDraft.completed(
                         finish_scope=FinishScope.CYCLE,
                         claimed_made_progress=claimed_now > 0,
                         action_evidences=tuple(action_evidences),
-                        verified_noop=(claimed_now == 0),
+                        verified_noop=(claimed_now == 0 and no_change_attempts == 0),
                         verified_noop_reason=(
-                            WAVE_AD_BUDGET_EXHAUSTED_REASON if claimed_now == 0 else ""
+                            WAVE_AD_BUDGET_EXHAUSTED_REASON
+                            if (claimed_now == 0 and no_change_attempts == 0)
+                            else ""
                         ),
                         event=_make_event(suffix="本波配额已满"),
                     )

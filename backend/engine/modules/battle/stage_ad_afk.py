@@ -64,6 +64,7 @@ from backend.engine.modules.island._vision_helpers import (
     raise_if_interrupted,
     require_ports,
     safe_click,
+    sleep_interruptible,
 )
 from backend.engine.rewarded_ad_ledger import (
     REWARDED_AD_DEFAULT_DAILY_LIMITS,
@@ -104,6 +105,8 @@ HANGUP_AD_2H_SAFE_CLICK_PT: tuple[float, float] = (712.0, 1295.0)
 HANGUP_AD_2H_SAFE_RADIUS_PX: float = 4.0
 
 HANGUP_TITLE_KEYWORD: str = "挂机奖励"
+# 兼容实机艺术字 Apple Vision OCR 抖动（如「挂机奖励」易识为「挂机头励」），同时严拒空串或无关弹窗标题
+HANGUP_TITLE_KEYWORDS: tuple[str, ...] = ("挂机奖励", "挂机头励", "挂机")
 HANGUP_AD_2H_KEYWORD: str = "2小时收益"
 HANGUP_CONGRATS_KEYWORDS: tuple[str, ...] = ("恭喜获得", "点击任意区域关闭", "点击空白")
 
@@ -151,6 +154,14 @@ def count_hangup_2h_purple_pixels(frame_bgr: np.ndarray) -> int:
     return count_hsv_purple_pixels(crop)
 
 
+def _is_hangup_title_verified(title_text: str) -> bool:
+    """挂机奖励弹窗标题验真：命中「挂机奖励 / 挂机头励 / 挂机」，严格拒绝空文案或无关弹窗。"""
+    compact = re.sub(r"\s+", "", str(title_text or ""))
+    if not compact:
+        return False
+    return any(kw in compact for kw in HANGUP_TITLE_KEYWORDS)
+
+
 def inspect_hangup_modal(
     frame_bgr: np.ndarray,
     *,
@@ -164,7 +175,7 @@ def inspect_hangup_modal(
     clean_timer = str(timer_text or "").strip()
     clean_bubble = str(bubble_text or "").strip()
 
-    title_matched = HANGUP_TITLE_KEYWORD in clean_title
+    title_matched = _is_hangup_title_verified(clean_title)
     context_verified = bool(title_matched and close_x_matched)
     elapsed_seconds = parse_hangup_timer_seconds(clean_timer)
     purple_px = count_hangup_2h_purple_pixels(frame_bgr)
@@ -255,6 +266,28 @@ class BattleStageAdAfkClaimTask(BaseAutonomousTask):
             close_x_matched=close_x_matched,
         )
 
+    def _wait_for_hangup_modal(
+        self,
+        ctx: TaskExecutionContext,
+        *,
+        max_attempts: int = 4,
+        retry_delay_s: float = 0.35,
+    ) -> tuple[CapturedFrame, StageAfkModalInspection]:
+        """稳态重抓挂机奖励弹窗：首次不额外 sleep，未验真时最多重抓 `max_attempts - 1` 次。"""
+        wait_s = post_click_settle_s(ctx)
+        eff_delay = max(wait_s, float(retry_delay_s)) if wait_s > 0.0 else 0.0
+        attempts = max(1, int(max_attempts))
+        modal_frame = capture_frame(ctx)
+        insp = self._inspect_live_modal(ctx, modal_frame)
+        for _ in range(1, attempts):
+            if insp.context_verified:
+                break
+            if eff_delay > 0.0:
+                sleep_interruptible(ctx, eff_delay)
+            modal_frame = capture_frame(ctx)
+            insp = self._inspect_live_modal(ctx, modal_frame)
+        return modal_frame, insp
+
     async def enter(
         self,
         ctx: TaskExecutionContext,
@@ -282,7 +315,7 @@ class BattleStageAdAfkClaimTask(BaseAutonomousTask):
                 frame_id=stage_frame.frame_id,
             )
 
-        # 2. 点击左下角挂机电视 (95, 1300) 打开「挂机奖励」弹窗
+        # 2. 点击左下角挂机电视 (95, 1300) 打开「挂机奖励」弹窗并稳态重抓等待弹出动画就位
         safe_click(
             ctx,
             STAGE_HANGUP_TV_PT[0],
@@ -291,8 +324,7 @@ class BattleStageAdAfkClaimTask(BaseAutonomousTask):
             safe_radius_px=4.0,
             settle_s=wait_s,
         )
-        modal_frame = capture_frame(ctx)
-        insp = self._inspect_live_modal(ctx, modal_frame)
+        modal_frame, insp = self._wait_for_hangup_modal(ctx)
         if not insp.context_verified:
             return EntryVerificationResult.failed(
                 f"挂机奖励弹窗单帧多锚点上下文验真失败（title={insp.title_text!r}, close_x={insp.close_x_matched}）",
@@ -414,8 +446,7 @@ class BattleStageAdAfkClaimTask(BaseAutonomousTask):
                     safe_radius_px=4.0,
                     settle_s=wait_s,
                 )
-                modal_frame = capture_frame(ctx)
-                insp = self._inspect_live_modal(ctx, modal_frame)
+                modal_frame, insp = self._wait_for_hangup_modal(ctx)
             else:
                 modal_frame = post_reset_frame
 
@@ -505,8 +536,7 @@ class BattleStageAdAfkClaimTask(BaseAutonomousTask):
                     safe_radius_px=4.0,
                     settle_s=wait_s,
                 )
-                after_frame = capture_frame(ctx)
-                after_insp = self._inspect_live_modal(ctx, after_frame)
+                after_frame, after_insp = self._wait_for_hangup_modal(ctx)
 
             if not (after_insp.context_verified and after_insp.bubble_absent_confirmed):
                 return TaskExecutionDraft.degraded(
@@ -607,11 +637,11 @@ class BattleStageAdAfkClaimTask(BaseAutonomousTask):
             if is_still_in_rewarded_ad(ctx, frame):
                 return
 
-            # 1. 若挂机奖励弹窗仍在，严格验真标题「挂机奖励」后经 VerifiedAnchorProof('hangup_close_x') 关闭
+            # 1. 若挂机奖励弹窗仍在，严格验真标题（复用 _is_hangup_title_verified）后经 VerifiedAnchorProof('hangup_close_x') 关闭
             if match_ui_anchor(ctx, frame, "hangup_close_x"):
                 title_lines = ocr_roi(ctx, frame, HANGUP_TITLE_ROI, roi_name="stage_afk_title")
                 title_text = " ".join(ln.text.strip() for ln in title_lines if ln.text.strip())
-                if HANGUP_TITLE_KEYWORD in title_text:
+                if _is_hangup_title_verified(title_text):
                     closed = click_verified_modal_control(
                         ctx,
                         frame,

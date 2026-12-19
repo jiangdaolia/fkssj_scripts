@@ -85,6 +85,9 @@ TRADE_PORT_SHORTCUT_PT: tuple[float, float] = (65.0, 1010.0)
 TRADE_CLOSE_X_PT: tuple[float, float] = (830.0, 255.0)
 SHOP_DRAG_FROM_PT: tuple[float, float] = (680.0, 520.0)
 SHOP_DRAG_TO_PT: tuple[float, float] = (180.0, 1040.0)
+SHOP_DRAG_DURATION_S: float = 0.65
+SHOP_DRAG_STEPS: int = 24
+SHOP_DRAG_POST_SETTLE_MIN_S: float = 0.35
 SHOP_PLATFORM_CLICK_PT: tuple[float, float] = (415.0, 895.0)
 
 TASK_CLIPBOARD_PT: tuple[float, float] = (62.0, 1390.0)
@@ -461,6 +464,24 @@ class WelfareAdShopClaimTask(BaseAutonomousTask):
             if not closed:
                 return False, trade_frame, None
 
+            # 关闭贸易港口后重抓最多 3 次确认已回到干净 HUD，再额外 settle 一小拍避开关窗尾动画
+            hud_ready = False
+            hud_frame: CapturedFrame = trade_frame
+            hud_retry_delay_s = max(wait_s, 0.25) if wait_s > 0.0 else 0.0
+            for attempt in range(3):
+                if attempt > 0 and hud_retry_delay_s > 0.0:
+                    sleep_interruptible(ctx, hud_retry_delay_s)
+                hud_frame = capture_frame(ctx)
+                if _is_clean_hud(ctx, hud_frame):
+                    hud_ready = True
+                    break
+            if not hud_ready:
+                return False, hud_frame, None
+            if wait_s > 0.0:
+                sleep_interruptible(ctx, min(0.25, max(wait_s, 0.15)))
+
+        drag_duration_s = SHOP_DRAG_DURATION_S if wait_s > 0.0 else 0.0
+        drag_settle_s = max(wait_s, SHOP_DRAG_POST_SETTLE_MIN_S) if wait_s > 0.0 else 0.0
         safe_drag(
             ctx,
             SHOP_DRAG_FROM_PT[0],
@@ -468,7 +489,9 @@ class WelfareAdShopClaimTask(BaseAutonomousTask):
             SHOP_DRAG_TO_PT[0],
             SHOP_DRAG_TO_PT[1],
             label="welfare:adShop:primary:drag_to_shop",
-            settle_s=wait_s,
+            duration_s=drag_duration_s,
+            steps=SHOP_DRAG_STEPS,
+            settle_s=drag_settle_s,
         )
         safe_click(
             ctx,

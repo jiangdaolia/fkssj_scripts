@@ -431,3 +431,267 @@ async def test_stage_afk_vip_modal_shortcut_unavailable_missing_anchor_and_exter
         await TaskPipelineExecutor().run_task_unit(mod_j.task_units()[0], ctx_j)
     assert exc_info.value.breaker is not None
     assert exc_info.value.breaker.fault_code is FaultCode.AD_EXTERNAL_JUMP
+
+
+@pytest.mark.asyncio
+async def test_stage_afk_enter_retries_popup_animation_and_accepts_ocr_jitter_title() -> None:
+    """TDD 回归（实机问题 1）：
+    1) enter() 点击挂机电视后第 1 帧仍在弹出动画（close_x=False, title='在化大ル'），
+       第 2 帧弹出就位且艺术字 OCR 读作 '挂机头励' + hangup_close_x 命中 ->
+       稳态重抓成功通过 enter()、正常执行 execute() 并通过 hangup_close_x 撤退；
+    2) 免费领奖清零后重开挂机弹窗遇到 1 帧弹出动画过渡也能通过稳态重抓正常续跑。
+    """
+    from backend.engine.modules.battle.stage_ad_afk import BattleStageAdAfkModule
+
+    store = VisionTemplateStore()
+    f_hud = synthesize_clean_hud_frame(store)
+    f_stage = synthesize_non_hud_frame(store, with_red_back=True, bg_color_bgr=(40, 70, 90))
+    f_anim = _make_hangup_modal_frame(store, with_2h_bubble=False, with_close_x=False)
+    f_modal_over = _make_hangup_modal_frame(store, with_2h_bubble=False, with_close_x=True)
+    f_modal_bubble = _make_hangup_modal_frame(store, with_2h_bubble=True, with_close_x=True)
+    f_modal_exhausted = _make_hangup_modal_frame(store, with_2h_bubble=False, with_close_x=True)
+    f_congrats = synthesize_non_hud_frame(store, with_red_back=False, bg_color_bgr=(70, 65, 55))
+    f_ad = synthesize_non_hud_frame(store, with_red_back=False, bg_color_bgr=(20, 20, 25))
+
+    state: dict[str, Any] = {
+        "screen": "hud",
+        "modal_open_polls": 0,
+        "timer_cleared": False,
+        "bubble_claimed": False,
+        "verified_clicks": [],
+    }
+    bundle = build_offline_platform_ports(
+        frames=[("hud", f_hud)],
+        template_store=store,
+        jitter_scale=0.0,
+        repeat_last=True,
+    )
+    orig_cap = bundle.window.capture_frame
+    orig_clk = bundle.ports.input_driver.click
+    orig_vclk = bundle.ports.input_driver.click_verified_anchor
+
+    def _cap():
+        base = orig_cap()
+        sc = state["screen"]
+        if sc == "hud":
+            return base
+        if sc == "stage":
+            return type(base)(
+                frame_bgr=f_stage,
+                timestamp_s=base.timestamp_s,
+                frame_id="stage_main",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+        if sc == "modal":
+            state["modal_open_polls"] += 1
+            if state["modal_open_polls"] == 1:
+                return type(base)(
+                    frame_bgr=f_anim,
+                    timestamp_s=base.timestamp_s,
+                    frame_id="modal_animating",
+                    geometry=base.geometry,
+                    sidebar_expanded=False,
+                )
+            if not state["timer_cleared"]:
+                img, fid = f_modal_over, "modal_over1min_jitter"
+            elif not state["bubble_claimed"]:
+                img, fid = f_modal_bubble, "modal_under1min_bubble_jitter"
+            else:
+                img, fid = f_modal_exhausted, "modal_under1min_exhausted_jitter"
+            return type(base)(
+                frame_bgr=img,
+                timestamp_s=base.timestamp_s,
+                frame_id=fid,
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+        if sc in ("free_congrats", "ad_settlement"):
+            return type(base)(
+                frame_bgr=f_congrats,
+                timestamp_s=base.timestamp_s,
+                frame_id=sc,
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+        return type(base)(
+            frame_bgr=f_ad,
+            timestamp_s=base.timestamp_s,
+            frame_id="ad_ready",
+            geometry=base.geometry,
+            sidebar_expanded=False,
+        )
+
+    def _clk(x: float, y: float, *, safe_radius_px: float | None = None, label: str = "") -> None:
+        orig_clk(x, y, safe_radius_px=safe_radius_px, label=label)
+        if "open_stage" in label:
+            state["screen"] = "stage"
+        elif "open_hangup_tv" in label:
+            state["modal_open_polls"] = 0
+            state["screen"] = "modal"
+        elif "free_claim_reset" in label:
+            state["timer_cleared"] = True
+            state["screen"] = "free_congrats"
+        elif "dismiss_free_congrats" in label:
+            state["screen"] = "stage"
+        elif "click_2h_ad_bubble" in label:
+            state["screen"] = "ad_ready"
+        elif "rewarded_ad:close" in label:
+            state["bubble_claimed"] = True
+            state["screen"] = "ad_settlement"
+        elif "rewarded_ad:dismiss" in label:
+            state["modal_open_polls"] = 2
+            state["screen"] = "modal"
+        elif ":exit" in label:
+            state["screen"] = "hud"
+
+    def _vclk(proof: Any, *, safe_radius_px: float | None = None, label: str = "") -> Any:
+        state["verified_clicks"].append((label, proof.anchor_name))
+        res = orig_vclk(proof, safe_radius_px=safe_radius_px, label=label)
+        if proof.anchor_name == "hangup_close_x":
+            state["screen"] = "stage"
+        return res
+
+    def _ocr(_roi: Any, frame_id: str | None, roi_name: str | None, _bb: Any) -> list[OcrLine]:
+        fid = frame_id or ""
+        if fid == "modal_animating":
+            if roi_name == "stage_afk_title":
+                return [OcrLine("在化大ル", 0.52, (30, 14, 180, 60))]
+            return []
+        if fid.endswith("_jitter"):
+            if roi_name == "stage_afk_title":
+                return [OcrLine("挂机头励", 0.88, (30, 14, 218, 67))]
+            if roi_name == "stage_afk_timer":
+                if "over1min" in fid:
+                    return [OcrLine("挂机时间:00:10 24(最多9小时)", 0.85, (18, 10, 550, 57))]
+                return [OcrLine("挂机时间:00:00:05(最多9小时)", 0.9, (18, 14, 550, 55))]
+            if roi_name == "stage_afk_2h_bubble" and "bubble" in fid:
+                return [OcrLine("2小时收益", 0.99, (40, 45, 156, 74))]
+            return []
+        if fid == "free_congrats" and roi_name == "stage_afk_congrats_overlay":
+            return [OcrLine("恭喜获得 点击任意区域关闭", 0.99, (100, 40, 420, 80))]
+        if fid == "ad_ready":
+            if roi_name == "ad_left_pill_mask":
+                return [OcrLine("广告 | 已获得奖励", 0.99, (20, 12, 260, 44))]
+            if roi_name == "ad_right_pill_mask":
+                return [OcrLine("关闭", 0.99, (30, 12, 90, 44))]
+        if fid == "ad_settlement" and roi_name == "ad_settlement_footer":
+            return [OcrLine("点击任意区域关闭", 0.99, (160, 40, 420, 80))]
+        return []
+
+    bundle.window.capture_frame = _cap  # type: ignore[method-assign]
+    bundle.ports.input_driver.click = _clk  # type: ignore[method-assign]
+    bundle.ports.input_driver.click_verified_anchor = _vclk  # type: ignore[method-assign]
+    bundle.ocr._resolver = _ocr
+
+    ctx = TaskExecutionContext.standalone(
+        ports=bundle.ports,
+        desired_config={
+            "welfare": {
+                "rewardedAd": {
+                    "enabled": True,
+                    "maxPerWake": 0,
+                    "stageAfkBonus": {"enabled": True},
+                }
+            }
+        },
+        rewarded_ad_ledger=RewardedAdSessionLedger(epoch="ep-stage-anim-jitter"),
+    )
+    report = await TaskPipelineExecutor().run_task_unit(BattleStageAdAfkModule().task_units()[0], ctx)
+    assert report.entry_result is not None
+    assert report.entry_result.verified is True
+    assert report.outcome.status is TaskOutcomeStatus.COMPLETED
+    assert report.outcome.finish_scope is FinishScope.DAILY
+    assert report.outcome.made_progress is True
+    assert any(anchor == "hangup_close_x" for _, anchor in state["verified_clicks"])
+    bundle.raw_input.assert_no_forbidden_clicks(DEFAULT_CALIBRATION)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_title", ["", "充值礼包"])
+async def test_stage_afk_rejects_empty_or_unrelated_modal_on_enter_and_withdraw(
+    bad_title: str,
+) -> None:
+    """TDD 回归（实机问题 1 负向双锚点防线）：标题为空或无关弹窗（如 '充值礼包'）时，
+    即使 hangup_close_x 模板命中，enter() 必须严格拒绝且 withdraw() 绝不点击 hangup_close_x。
+    """
+    from backend.engine.modules.battle.stage_ad_afk import (
+        HANGUP_CLOSE_X_PT,
+        BattleStageAdAfkClaimTask,
+    )
+    from backend.engine.core.contracts import WithdrawReason
+
+    store = VisionTemplateStore()
+    f_hud = synthesize_clean_hud_frame(store)
+    f_stage = synthesize_non_hud_frame(store, with_red_back=True, bg_color_bgr=(40, 70, 90))
+    f_unrelated = _make_hangup_modal_frame(store, with_2h_bubble=False, with_close_x=True)
+
+    st = {"screen": "hud"}
+    bundle = build_offline_platform_ports(
+        frames=[("hud", f_hud)],
+        template_store=store,
+        jitter_scale=0.0,
+        repeat_last=True,
+    )
+    orig_cap = bundle.window.capture_frame
+    orig_clk = bundle.ports.input_driver.click
+    orig_vclk = bundle.ports.input_driver.click_verified_anchor
+    verified_anchors: list[str] = []
+
+    def _cap():
+        base = orig_cap()
+        if st["screen"] == "hud":
+            return base
+        if st["screen"] == "stage":
+            return type(base)(
+                frame_bgr=f_stage,
+                timestamp_s=base.timestamp_s,
+                frame_id="stage_main",
+                geometry=base.geometry,
+                sidebar_expanded=False,
+            )
+        return type(base)(
+            frame_bgr=f_unrelated,
+            timestamp_s=base.timestamp_s,
+            frame_id="unrelated_modal",
+            geometry=base.geometry,
+            sidebar_expanded=False,
+        )
+
+    def _clk(x: float, y: float, *, safe_radius_px: float | None = None, label: str = "") -> None:
+        orig_clk(x, y, safe_radius_px=safe_radius_px, label=label)
+        if "open_stage" in label:
+            st["screen"] = "stage"
+        elif "open_hangup_tv" in label:
+            st["screen"] = "unrelated"
+        elif ":exit" in label:
+            st["screen"] = "hud"
+
+    def _vclk(proof: Any, *, safe_radius_px: float | None = None, label: str = "") -> Any:
+        verified_anchors.append(str(proof.anchor_name))
+        return orig_vclk(proof, safe_radius_px=safe_radius_px, label=label)
+
+    def _ocr(_roi: Any, frame_id: str | None, roi_name: str | None, _bb: Any) -> list[OcrLine]:
+        if frame_id == "unrelated_modal" and roi_name == "stage_afk_title" and bad_title:
+            return [OcrLine(bad_title, 0.99, (30, 14, 218, 67))]
+        return []
+
+    bundle.window.capture_frame = _cap  # type: ignore[method-assign]
+    bundle.ports.input_driver.click = _clk  # type: ignore[method-assign]
+    bundle.ports.input_driver.click_verified_anchor = _vclk  # type: ignore[method-assign]
+    bundle.ocr._resolver = _ocr
+
+    ctx = TaskExecutionContext.standalone(ports=bundle.ports)
+    ctx.post_click_settle_s = 0.0
+    unit = BattleStageAdAfkClaimTask()
+    entry = await unit.enter(ctx)
+    assert entry.verified is False
+
+    # 停留在无关弹窗上调用 withdraw()，绝不点击 hangup_close_x
+    st["screen"] = "unrelated"
+    await unit.withdraw(ctx, reason=WithdrawReason.RECOVERABLE_ERROR)
+    assert "hangup_close_x" not in verified_anchors
+    assert all(
+        not (abs(c.x - HANGUP_CLOSE_X_PT[0]) < 20.0 and abs(c.y - HANGUP_CLOSE_X_PT[1]) < 20.0)
+        for c in bundle.raw_input.clicks
+    )

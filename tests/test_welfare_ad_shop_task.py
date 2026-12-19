@@ -329,6 +329,7 @@ def test_ad_shop_primary_nav_claim_shortcut_and_daily_completion() -> None:
     frames = [
         ("clean_0", clean),
         ("trade_open", trade),
+        ("clean_after_trade_close", clean),
         ("shop_opened", shop_disc),
         ("ad_init", ad_shop),
         ("ad_after_1", ad_shop),
@@ -410,6 +411,7 @@ def test_ad_shop_fallback_taskboard_nav_when_primary_misses() -> None:
     frames = [
         ("clean_0", clean),  # entry_gate
         ("trade_open", trade),  # primary: open trade
+        ("clean_after_trade_close", clean),  # primary: confirmed clean HUD after trade_close_x
         ("primary_still_clean", clean),  # primary: after drag+click still clean -> fallback!
         ("taskboard_open", taskboard),  # fallback: clipboard opened
         ("shop_opened_fb", ad_shop),  # fallback: after goto+platform
@@ -457,6 +459,7 @@ def test_ad_shop_preempt_and_wave_budget_yield_never_mark_daily() -> None:
     frames_a = [
         ("clean_0", clean),
         ("trade_open", trade),
+        ("clean_after_trade_close", clean),
         ("shop_open", ad_shop),
         ("ad_init", ad_shop),
         ("ad_after_1", ad_shop),
@@ -524,6 +527,7 @@ def test_ad_shop_three_tier_error_governance_and_dry_run() -> None:
         frames = [
             ("clean_0", clean),
             ("trade_open", trade),
+            ("clean_after_trade_close", clean),
             ("shop_open", ad_shop),
             ("ad_init", ad_shop),
             ("withdraw_in_shop", ad_shop),
@@ -627,3 +631,77 @@ def test_ad_shop_card_contribution_projects_to_welfare_card_only() -> None:
     assert st == "unknown"
     assert isinstance(AdExternalJumpError("test"), RuntimeError)
     assert AD_SHOP_FOOTER_ROI == (130, 1545, 770, 1620)
+
+
+def test_ad_shop_primary_nav_waits_for_clean_hud_before_smooth_drag() -> None:
+    """TDD 回归（实机问题 3）：
+    关闭 trade_close_x 后若第 1 帧仍在关窗过渡（非干净 HUD），须重抓直到确认回到干净 HUD
+    再执行平滑防甩尾拖拽（duration_s=0.65, steps=24），且拖完后等待地图相机停稳再点击 SHOP 地台。
+    """
+    store = VisionTemplateStore()
+    clean = make_clean_hud_frame(store)
+    trade = _make_trade_port_frame(store)
+    closing_anim = np.full((REF_WIN_H, REF_WIN_W, 3), 150, dtype=np.uint8)
+    ad_shop = _make_shop_frame(tab2_active=True)
+
+    frames = [
+        ("trade_open", trade),
+        ("trade_closing_anim", closing_anim),  # 关窗后第 1 帧仍在动画过渡，未回干净 HUD
+        ("clean_after_close", clean),  # 关窗后第 2 帧确认回到干净 HUD
+        ("shop_opened", ad_shop),
+        ("ad_tab_verified", ad_shop),
+    ]
+    bundle = build_offline_platform_ports(frames=frames, template_store=store, jitter_scale=0.0)
+    _register_ad_shop_ocr(bundle.ocr, "ad_tab_verified")
+
+    events: list[tuple[str, Any]] = []
+    orig_cap = bundle.window.capture_frame
+    orig_drag = bundle.ports.input_driver.drag
+
+    def _spy_cap():
+        frame = orig_cap()
+        events.append(("capture", frame.frame_id))
+        return frame
+
+    def _spy_drag(
+        sx: float,
+        sy: float,
+        ex: float,
+        ey: float,
+        *,
+        duration_s: float | None = None,
+        steps: int | None = None,
+        label: str = "",
+    ) -> None:
+        events.append(
+            (
+                "drag",
+                {
+                    "from": (sx, sy),
+                    "to": (ex, ey),
+                    "duration_s": duration_s,
+                    "steps": steps,
+                    "label": label,
+                },
+            )
+        )
+        orig_drag(sx, sy, ex, ey, duration_s=duration_s, steps=steps, label=label)
+
+    bundle.window.capture_frame = _spy_cap  # type: ignore[method-assign]
+    bundle.ports.input_driver.drag = _spy_drag  # type: ignore[method-assign]
+
+    ctx = TaskExecutionContext.standalone(ports=bundle.ports, desired_config=_make_ad_config())
+    entry = asyncio.run(WelfareAdShopClaimTask().enter(ctx))
+    assert entry.verified is True
+    assert entry.meta.get("navPath") == "primary_trade_drag"
+
+    # 必须先观测到 clean_after_close，之后才发起拖拽
+    cap_clean_idx = events.index(("capture", "clean_after_close"))
+    drag_entries = [(idx, payload) for idx, (kind, payload) in enumerate(events) if kind == "drag"]
+    assert len(drag_entries) == 1
+    drag_idx, drag_payload = drag_entries[0]
+    assert drag_idx > cap_clean_idx, f"拖拽发生在确认回到干净 HUD 之前: {events}"
+    assert drag_payload["from"] == SHOP_DRAG_FROM_PT
+    assert drag_payload["to"] == SHOP_DRAG_TO_PT
+    assert drag_payload["duration_s"] == pytest.approx(0.65)
+    assert drag_payload["steps"] == 24
