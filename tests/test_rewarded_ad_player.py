@@ -656,3 +656,63 @@ def test_hard_interrupt_propagates_operation_interrupted_error_within_50ms_and_z
     assert bundle.raw_input.clicks == ()
     # 50ms 可中断切片在触发点附近即时退出，绝不拖延到整秒
     assert bundle.clock.monotonic() <= 0.20
+
+
+def test_shifted_top_pill_wechat_shop_endcard_triggers_relaxed_left_scan_and_avoids_false_jump() -> None:
+    """两阶段微信小店结束卡顶栏上移贴近 y=118 时：右胶囊命中「关闭」触发左胶囊放宽补扫，正确识别完播且不误报外跳。"""
+    from backend.vision.rewarded_ad import LEFT_PILL_RELAXED_ROI, RIGHT_PILL_ROI, RewardedAdPlayerService
+    from backend.vision.rewarded_ad.vision import detect_unknown_ad_landing_page_for_ports
+
+    bundle = build_offline_platform_ports(frames=[("f_endcard", _make_blank_frame())], jitter_scale=0.0)
+    # 紧致 LEFT_PILL_ROI (y1=118) 漏识为空，但右胶囊命中「关闭」、放宽左 ROI (y1=100) 命中「广告~|已获得奖励」
+    bundle.ocr.register(
+        "f_endcard",
+        "ad_right_pill_mask",
+        [_roi_line("关闭", RIGHT_PILL_ROI, (807, 124, 856, 148))],
+    )
+    bundle.ocr.register(
+        "f_endcard",
+        "ad_left_pill_relaxed_raw",
+        [_roi_line("广告~|已获得奖励", LEFT_PILL_RELAXED_ROI, (40, 118, 280, 148))],
+    )
+    # 卡片正文含「微信小店」（两阶段广告内嵌商品卡，非脱离顶栏外跳）
+    bundle.ocr.register(
+        "f_endcard",
+        "ad_landing_scan",
+        [OcrLine(text="微信小店·零食商城", confidence=0.95, bbox=(120, 1200, 500, 1250))],
+    )
+
+    frame = bundle.ports.window.capture_frame()
+    player = RewardedAdPlayerService(bundle.ports)
+    sig = player.probe_frame(frame)
+
+    assert sig.has_ad_chrome is True
+    assert sig.reward_ready is True
+    assert sig.close_button_pt is not None
+    assert detect_unknown_ad_landing_page_for_ports(bundle.ports, frame, signal=sig) is None
+
+
+def test_relaxed_left_scan_not_triggered_when_right_close_absent() -> None:
+    """右上胶囊未命中「关闭」时，严禁触发放宽左胶囊补扫，避免无顶栏真实外跳或常规界面产生假阳性。"""
+    from backend.vision.rewarded_ad import LEFT_PILL_RELAXED_ROI, RewardedAdPlayerService
+    from backend.vision.rewarded_ad.vision import detect_unknown_ad_landing_page_for_ports
+
+    bundle = build_offline_platform_ports(frames=[("f_jump", _make_blank_frame())], jitter_scale=0.0)
+    # 即便放宽左 ROI 有疑似文字，因右胶囊未命中「关闭」，仍不得触发补扫
+    bundle.ocr.register(
+        "f_jump",
+        "ad_left_pill_relaxed_raw",
+        [_roi_line("广告~|已获得奖励", LEFT_PILL_RELAXED_ROI, (40, 118, 280, 148))],
+    )
+    bundle.ocr.register(
+        "f_jump",
+        "ad_landing_scan",
+        [OcrLine(text="微信小店", confidence=0.95, bbox=(120, 1200, 500, 1250))],
+    )
+
+    frame = bundle.ports.window.capture_frame()
+    player = RewardedAdPlayerService(bundle.ports)
+    sig = player.probe_frame(frame)
+
+    assert sig.has_ad_chrome is False
+    assert detect_unknown_ad_landing_page_for_ports(bundle.ports, frame, signal=sig) is not None

@@ -26,6 +26,7 @@ from backend.vision.rewarded_ad.models import (
     AD_MODAL_ROI,
     DEFAULT_CLOSE_FALLBACK_PT,
     LANDING_PAGE_SCAN_ROI,
+    LEFT_PILL_RELAXED_ROI,
     LEFT_PILL_ROI,
     RETENTION_BUTTON_FENCE_RECT,
     RIGHT_PILL_ROI,
@@ -405,7 +406,7 @@ def probe_ad_frame(
     footer_hits = _offset_ocr_lines(footer_lines, SETTLEMENT_FOOTER_ROI, channel="raw")
     header_hits = _offset_ocr_lines(header_lines, SETTLEMENT_HEADER_ROI, channel="raw")
 
-    return analyze_ad_frame_signal(
+    signal = analyze_ad_frame_signal(
         frame_id=frame.frame_id,
         left_pill_hits=left_hits,
         right_pill_hits=right_hits,
@@ -413,6 +414,36 @@ def probe_ad_frame(
         settlement_footer_hits=footer_hits,
         settlement_header_hits=header_hits,
     )
+    # 兼容两阶段微信小店结束卡顶栏胶囊上移贴近 y=118：
+    # 仅在右胶囊已正向命中「关闭」而左胶囊未命中时，用上沿放宽至 y=100 的 ROI 补扫一次。
+    if not signal.has_ad_chrome and signal.close_button_pt is not None:
+        relaxed_mask = run_roi_ocr(
+            ports,
+            frame,
+            LEFT_PILL_RELAXED_ROI,
+            roi_name="ad_left_pill_relaxed_mask",
+            use_white_text_mask=True,
+        )
+        relaxed_raw = run_roi_ocr(
+            ports,
+            frame,
+            LEFT_PILL_RELAXED_ROI,
+            roi_name="ad_left_pill_relaxed_raw",
+            use_white_text_mask=False,
+        )
+        relaxed_hits = _offset_ocr_lines(
+            relaxed_mask, LEFT_PILL_RELAXED_ROI, channel="mask"
+        ) + _offset_ocr_lines(relaxed_raw, LEFT_PILL_RELAXED_ROI, channel="raw")
+        if relaxed_hits:
+            signal = analyze_ad_frame_signal(
+                frame_id=frame.frame_id,
+                left_pill_hits=left_hits + relaxed_hits,
+                right_pill_hits=right_hits,
+                modal_hits=modal_hits,
+                settlement_footer_hits=footer_hits,
+                settlement_header_hits=header_hits,
+            )
+    return signal
 
 
 def detect_unknown_ad_landing_page_for_ports(
