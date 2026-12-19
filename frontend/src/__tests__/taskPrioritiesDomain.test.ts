@@ -42,9 +42,10 @@ describe('全局调度优先级 (basic.taskPriorities) 纯域逻辑与双向联�
     expect(hits.some((h) => h.field.path === 'basic.taskPriorities')).toBe(true)
   })
 
-  it('默认 19 项可排档分组（含 5 项 P3 末尾激励广告任务、贸易 3 泊位折叠、P0 留空、4 项 bootstrap 绝不入表）并支持跨档/档内调序与一键恢复默认', () => {
+  it('默认 20 项可排档分组（含博物馆探宝派遣与 5 项 P3 末尾激励广告任务、贸易 3 泊位折叠、P0 留空、4 项 bootstrap 绝不入表）并支持跨档/档内调序与一键恢复默认', () => {
     expect(TASK_PRIORITY_TIERS).toEqual(['P0', 'P1', 'P2', 'P3'])
-    expect(DEFAULT_TASK_PRIORITY_GROUPS).toHaveLength(19)
+    expect(DEFAULT_TASK_PRIORITY_GROUPS).toHaveLength(20)
+    expect(DEFAULT_TASK_PRIORITY_GROUPS.some((g) => g.id === 'island.museum:explore')).toBe(true)
     expect(BOOTSTRAP_TASK_IDS).toEqual(
       new Set([
         'island.basic:calibration',
@@ -67,7 +68,8 @@ describe('全局调度优先级 (basic.taskPriorities) 纯域逻辑与双向联�
     expect(defaultView.tiers.P2.map((x) => x.id)).toEqual([
       'island.factory:produce',
     ])
-    expect(defaultView.tiers.P3).toHaveLength(15)
+    expect(defaultView.tiers.P3).toHaveLength(16)
+    expect(defaultView.tiers.P3.some((x) => x.id === 'island.museum:explore')).toBe(true)
     expect(defaultView.tiers.P3.slice(-5).map((x) => x.id)).toEqual([
       'welfare.adShop:claim',
       'hero.adRecruit:claim',

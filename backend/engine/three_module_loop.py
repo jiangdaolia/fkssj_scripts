@@ -221,6 +221,57 @@ def resolve_earliest_farm_mature_ms(
     return min(candidates)
 
 
+def resolve_earliest_museum_due_ms(
+    ctx: CycleContext | None,
+    *,
+    runtime_state: Mapping[str, Any] | None = None,
+    desired_config: Mapping[str, Any] | None = None,
+    now_ms: int | None = None,
+) -> int | None:
+    """读取博物馆探宝下一次计划唤醒时间戳（含缺料 5 分钟重试与 4 小时返航到期；仅在开关开启时生效）。"""
+    cfg = desired_config
+    if cfg is None and ctx is not None and isinstance(ctx.desired_config, Mapping):
+        cfg = ctx.desired_config
+    if isinstance(cfg, Mapping):
+        island_cfg = cfg.get("island")
+        museum_cfg = island_cfg.get("museum") if isinstance(island_cfg, Mapping) else None
+        if not (isinstance(museum_cfg, Mapping) and bool(museum_cfg.get("enabled", False))):
+            return None
+
+    candidates: list[int] = []
+    if ctx is not None:
+        raw_out = ctx.get_module_output("island.museum:explore")
+        due_out = _extract_positive_int(getattr(raw_out, "next_due_at_ms", None))
+        if due_out is not None:
+            candidates.append(due_out)
+
+    rt_map = runtime_state
+    if rt_map is None and ctx is not None and isinstance(ctx.runtime_state, Mapping):
+        rt_map = ctx.runtime_state
+    if isinstance(rt_map, Mapping):
+        flat_cds = rt_map.get("cooldowns")
+        if isinstance(flat_cds, Mapping):
+            cd_ts = _extract_positive_int(flat_cds.get("island.museum:explore_next_due_at"))
+            if cd_ts is not None:
+                candidates.append(cd_ts)
+        mod_cds = rt_map.get("moduleCooldowns")
+        if isinstance(mod_cds, Mapping):
+            m_cd = mod_cds.get("island.museum")
+            if isinstance(m_cd, Mapping):
+                cd_ts = _extract_positive_int(m_cd.get("explore_next_due_at"))
+                if cd_ts is not None:
+                    candidates.append(cd_ts)
+
+    if not candidates:
+        return None
+    if now_ms is not None:
+        future = [ts for ts in candidates if ts > int(now_ms)]
+        if future:
+            return min(future)
+        return None
+    return min(candidates)
+
+
 def compute_shortest_production_wake_at_ms(
     *,
     now_ms: int,
@@ -231,6 +282,7 @@ def compute_shortest_production_wake_at_ms(
     farm_stage_completed_at_ms: int | None = None,
     farm_wakeup_delay_s: float = DEFAULT_FARM_WAKEUP_DELAY_S,
     factory_min_next_visit_at_ms: int | None = None,
+    earliest_museum_ms: int | None = None,
 ) -> tuple[int, str]:
     """根据工厂最短剩余生成时间（含最低 5 分钟循环底线）、农田独立成熟唤醒（第 1 波成熟 + 2 分钟）与保底时长计算下次循环唤醒时刻。
 
@@ -277,6 +329,11 @@ def compute_shortest_production_wake_at_ms(
         ):
             candidates.append((now_i, "farm_due_now"))
 
+    if earliest_museum_ms is not None and not isinstance(earliest_museum_ms, bool):
+        museum_target_ms = int(earliest_museum_ms)
+        if museum_target_ms > now_i:
+            candidates.append((museum_target_ms, "museum_due"))
+
     if not candidates:
         return fallback_ms, "fallback_5m"
 
@@ -297,4 +354,5 @@ __all__ = [
     "compute_shortest_production_wake_at_ms",
     "resolve_earliest_factory_claim_ms",
     "resolve_earliest_farm_mature_ms",
+    "resolve_earliest_museum_due_ms",
 ]

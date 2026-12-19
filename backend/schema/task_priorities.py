@@ -74,6 +74,12 @@ _FALLBACK_DEFAULT_GROUPS: tuple[dict[str, Any], ...] = (
         "defaultOrder": 50,
     },
     {
+        "id": "island.museum:explore",
+        "label": "博物馆探宝派遣",
+        "defaultTier": "P3",
+        "defaultOrder": 55,
+    },
+    {
         "id": "island.floater:scan",
         "label": "漂浮物打捞",
         "defaultTier": "P3",

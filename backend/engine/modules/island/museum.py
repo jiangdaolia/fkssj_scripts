@@ -669,6 +669,7 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
 
         claimed_count = 0
         dispatched_count = 0
+        has_unmet_order = False
         preempted = False
         action_evidences: list[ActionEvidence] = []
         extra_remaining_s: list[int] = []
@@ -725,6 +726,8 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
                     dispatch_budget -= 1
                     action_evidences.append(ev)
                 elif reason:
+                    if reason.startswith("supply_shortage") or reason == "shortage_skipped":
+                        has_unmet_order = True
                     notes.append(f"map_{map_node.map_index}:{reason}")
 
         if preempted:
@@ -760,11 +763,17 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
 
         now_ms = live_now_ms(ctx)
         next_due_ms: int | None = None
-        if dispatched_count > 0 or exploring_count > 0 or min_rem_s is not None:
+        if (
+            has_unmet_order
+            or dispatched_count > 0
+            or exploring_count > 0
+            or min_rem_s is not None
+        ):
             next_due_ms = compute_next_museum_due_ms(
                 now_ms,
                 min_remaining_s=min_rem_s,
                 dispatched_count=dispatched_count,
+                has_unmet_order=has_unmet_order,
             )
             await _persist_museum_cooldown(
                 ctx,
@@ -785,13 +794,18 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
             next_due_at_ms=next_due_ms,
             teams=teams,
             maps=maps,
+            has_unmet_order=has_unmet_order,
             skipped_reason=(
                 ""
                 if made_progress
                 else (
-                    "all_teams_exploring"
-                    if exploring_count > 0
-                    else (notes[0] if notes else "no_actionable_team")
+                    "unmet_order_retry_5m"
+                    if has_unmet_order
+                    else (
+                        "all_teams_exploring"
+                        if exploring_count > 0
+                        else (notes[0] if notes else "no_actionable_team")
+                    )
                 )
             ),
             notes=tuple(notes),
@@ -804,14 +818,36 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
                 module=MUSEUM_CARD_NAME,
                 title=f"博物馆探宝：领奖 {claimed_count} 队，委派 {dispatched_count} 队",
                 desc=(
-                    f"探索中 {exploring_count} 队，将在约 {max(1, (min_rem_s or 14400) // 60)} 分钟后再次巡检"
+                    "仍有订单物资不足，将于 5 分钟后再次唤醒检查"
+                    if has_unmet_order
+                    else f"探索中 {exploring_count} 队，将在约 {max(1, (min_rem_s or 14400) // 60)} 分钟后再次巡检"
                 ),
                 status="success",
                 meta={
                     "claimedCount": claimed_count,
                     "dispatchedCount": dispatched_count,
                     "exploringCount": exploring_count,
+                    "hasUnmetOrder": has_unmet_order,
                 },
+            )
+
+        if (made_progress or has_unmet_order) and next_due_ms is not None and next_due_ms > now_ms:
+            wait_summary = (
+                "探宝订单物资不足，将于 5 分钟后重试"
+                if has_unmet_order
+                else (
+                    f"探索中 {exploring_count} 队，预计约 {max(1, (min_rem_s or 14400) // 60)} 分钟后返航"
+                    if exploring_count > 0
+                    else "等待下一轮 4 小时探宝巡检"
+                )
+            )
+            return TaskExecutionDraft.waiting_schedule(
+                int(next_due_ms),
+                persistent=True,
+                wait_summary=wait_summary,
+                claimed_made_progress=made_progress,
+                action_evidences=tuple(action_evidences),
+                event=event,
             )
 
         return TaskExecutionDraft.completed(
@@ -820,9 +856,13 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
             action_evidences=tuple(action_evidences),
             verified_noop=(not made_progress),
             verified_noop_reason=(
-                "探宝队伍均在探索中，已按实测倒计时刷新冷却"
-                if (not made_progress and exploring_count > 0)
-                else ("博物馆探宝界面已验真，当前无待领奖或可派遣队伍" if not made_progress else "")
+                "探宝订单物资不足，已设定 5 分钟后再次唤醒"
+                if (not made_progress and has_unmet_order)
+                else (
+                    "探宝队伍均在探索中，已按实测倒计时刷新冷却"
+                    if (not made_progress and exploring_count > 0)
+                    else ("博物馆探宝界面已验真，当前无待领奖或可派遣队伍" if not made_progress else "")
+                )
             ),
             event=event,
         )

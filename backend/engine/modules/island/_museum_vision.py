@@ -101,8 +101,9 @@ MUSEUM_DETAIL_PRIMARY_BTN_PT: tuple[float, float] = MUSEUM_FORM_TEAM_BTN_PT
 MUSEUM_DISPATCH_AUTO_FILL_PT: tuple[float, float] = MUSEUM_FORM_TEAM_BTN_PT
 MUSEUM_DISPATCH_CONFIRM_PT: tuple[float, float] = MUSEUM_START_EXPLORE_BTN_PT
 
-# 默认 4 小时循环冷却（毫秒）与读取实机倒计时后的微小安全缓冲
+# 默认 4 小时循环冷却、缺料（订单不满足）5 分钟重试冷却与实测返航缓冲
 MUSEUM_DEFAULT_CYCLE_MS: int = 4 * 3600 * 1000
+MUSEUM_SHORTAGE_RETRY_MS: int = 5 * 60 * 1000
 MUSEUM_RETURN_BUFFER_MS: int = 15_000
 MUSEUM_MIN_COOLDOWN_MS: int = 30_000
 MUSEUM_COOLDOWN_KEY: str = "explore_next_due_at"
@@ -164,6 +165,7 @@ class MuseumExploreResult:
     next_due_at_ms: int | None = None
     teams: tuple[MuseumTeamSlotState, ...] = ()
     maps: tuple[MuseumMapNodeState, ...] = ()
+    has_unmet_order: bool = False
     skipped_reason: str = ""
     notes: tuple[str, ...] = field(default_factory=tuple)
 
@@ -195,13 +197,31 @@ def compute_next_museum_due_ms(
     *,
     min_remaining_s: int | None,
     dispatched_count: int = 0,
+    has_unmet_order: bool = False,
     cycle_ms: int = MUSEUM_DEFAULT_CYCLE_MS,
+    shortage_retry_ms: int = MUSEUM_SHORTAGE_RETRY_MS,
     buffer_ms: int = MUSEUM_RETURN_BUFFER_MS,
 ) -> int:
-    """计算下一次博物馆探宝检查时间戳：优先遵循实测最短返航倒计时，兜底 4 小时整周期。"""
+    """计算下一次博物馆探宝检查时间戳。
+
+    规则：
+    - 若存在探险物资/订单不满足（`has_unmet_order=True`），每 5 分钟唤醒一次；
+      若同时有其他队伍在途且返航早于 5 分钟，则取两者更早者；
+    - 否则优先遵循实测最短返航倒计时（+15s 缓冲），无精确倒计时兜底 4 小时整周期。
+    """
+    exploring_due: int | None = None
     if min_remaining_s is not None and min_remaining_s > 0:
         delta_ms = max(MUSEUM_MIN_COOLDOWN_MS, int(min_remaining_s) * 1000 + int(buffer_ms))
-        return int(now_ms) + delta_ms
+        exploring_due = int(now_ms) + delta_ms
+
+    if has_unmet_order:
+        retry_due = int(now_ms) + max(MUSEUM_MIN_COOLDOWN_MS, int(shortage_retry_ms))
+        if exploring_due is not None and exploring_due < retry_due:
+            return exploring_due
+        return retry_due
+
+    if exploring_due is not None:
+        return exploring_due
     if dispatched_count > 0:
         return int(now_ms) + int(cycle_ms)
     return int(now_ms) + int(cycle_ms)
@@ -519,6 +539,7 @@ __all__ = [
     "MUSEUM_PAN_END_PT",
     "MUSEUM_PAN_START_PT",
     "MUSEUM_RETURN_BUFFER_MS",
+    "MUSEUM_SHORTAGE_RETRY_MS",
     "MUSEUM_START_EXPLORE_BTN_PT",
     "MUSEUM_TEAM_SLOT_CENTERS",
     "MUSEUM_TEAM_SLOT_ROIS",

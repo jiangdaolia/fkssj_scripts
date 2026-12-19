@@ -126,9 +126,21 @@ def build_museum_card(
         status = "success"
         title = f"博物馆探宝：领奖 {result.claimed_count} 队，派遣 {result.dispatched_count} 队"
         desc = (
-            f"探索中 {result.exploring_count} 队 · 下次检查 {_format_hhmmss(next_due_ms)}"
+            f"存在物资不足订单，将于 {_format_hhmmss(next_due_ms)}（5 分钟后）再次巡检"
+            if result.has_unmet_order and next_due_ms
+            else (
+                f"探索中 {result.exploring_count} 队 · 下次检查 {_format_hhmmss(next_due_ms)}"
+                if next_due_ms
+                else f"探索中 {result.exploring_count} 队"
+            )
+        )
+    elif result.has_unmet_order:
+        status = "waiting"
+        title = "探险物资不足，每 5 分钟唤醒重试"
+        desc = (
+            f"下次检查 {_format_hhmmss(next_due_ms)}"
             if next_due_ms
-            else f"探索中 {result.exploring_count} 队"
+            else (result.skipped_reason or "等待 5 分钟后重试")
         )
     else:
         status = "info"

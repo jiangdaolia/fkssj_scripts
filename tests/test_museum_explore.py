@@ -24,6 +24,7 @@ from backend.engine.modules.island._museum_vision import (
     MUSEUM_FORM_TEAM_BTN_PT,
     MUSEUM_MAP_DETAIL_ACTION_ROI,
     MUSEUM_RETURN_BUFFER_MS,
+    MUSEUM_SHORTAGE_RETRY_MS,
     MUSEUM_START_EXPLORE_BTN_PT,
     MuseumExploreResult,
     MuseumTeamSlotState,
@@ -46,6 +47,8 @@ from backend.engine.three_module_loop import (
     MUSEUM_ALLOWED_MODULE_IDS,
     REWARDED_AD_ALLOWED_MODULE_IDS,
     THREE_MODULE_ALLOWED_MODULE_IDS,
+    compute_shortest_production_wake_at_ms,
+    resolve_earliest_museum_due_ms,
 )
 from backend.store.database import StateStore
 from backend.vision.ports import CapturedFrame, OcrLine
@@ -80,6 +83,16 @@ def test_parse_countdown_seconds_and_4h_cooldown_math() -> None:
     # 无精确倒计时但已完成派遣 -> 兜底 4 小时整周期
     due_fallback = compute_next_museum_due_ms(now_ms, min_remaining_s=None, dispatched_count=1)
     assert due_fallback == now_ms + MUSEUM_DEFAULT_CYCLE_MS
+    # 订单物资不满足 -> 每 5 分钟唤醒一次（即便另一支队还有 3 小时返航也不被拖延）
+    due_unmet = compute_next_museum_due_ms(
+        now_ms, min_remaining_s=3 * 3600, dispatched_count=0, has_unmet_order=True
+    )
+    assert due_unmet == now_ms + MUSEUM_SHORTAGE_RETRY_MS
+    # 订单物资不满足但另一支队 2 分钟后返航 -> 取更早者
+    due_sooner = compute_next_museum_due_ms(
+        now_ms, min_remaining_s=120, dispatched_count=0, has_unmet_order=True
+    )
+    assert due_sooner == now_ms + 120 * 1000 + MUSEUM_RETURN_BUFFER_MS
 
 
 def test_find_ocr_button_center_never_selects_forbidden_paid_actions() -> None:
@@ -439,8 +452,7 @@ def _build_museum_explore_scenario() -> TaskContractScenario:
             unit=unit,
             harness=h,
             registry=reg,
-            expected_outcome_status=TaskOutcomeStatus.COMPLETED,
-            expected_finish_scope=FinishScope.CYCLE,
+            expected_outcome_status=TaskOutcomeStatus.WAITING_SCHEDULE,
             expect_made_progress=True,
         )
 
@@ -533,8 +545,10 @@ async def test_museum_explore_persists_4h_cooldown_and_skips_until_due(tmp_path:
     )
 
     report = await harness.runner.run_task_unit(unit, harness.ctx)
-    assert report.pipeline_report.outcome.status is TaskOutcomeStatus.COMPLETED
+    assert report.pipeline_report.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
     assert report.pipeline_report.outcome.made_progress is True
+    assert report.pipeline_report.outcome.persistent_schedule is True
+    assert report.pipeline_report.outcome.wake_at_ms is not None
 
     # 校验持久化冷却已写入 SQLite（以执行结束时刻 + 03:59:50 + 15s 缓冲落盘）
     persisted = store.get_module_cooldowns(account_id, MUSEUM_MODULE_ID)
@@ -573,14 +587,98 @@ async def test_museum_explore_persists_4h_cooldown_and_skips_until_due(tmp_path:
 
 
 @pytest.mark.asyncio
-async def test_museum_explore_shortage_never_clicks_paid_and_exits_cleanly() -> None:
-    """派遣遭遇材料不足弹窗时安全关闭并退回干净 HUD，绝不触碰任何付费按钮。"""
-    unit, _reg, harness, state = _build_museum_harness(mode="shortage_skip")
+async def test_museum_explore_shortage_never_clicks_paid_and_exits_cleanly(tmp_path: Path) -> None:
+    """派遣遭遇材料不足时：安全关闭退回干净 HUD、写入 5 分钟重试冷却并驱动主循环每 5 分钟唤醒一次。"""
+    cfg: dict[str, Any] = {"island": {"museum": {"enabled": True, "maps": []}}}
+    store = StateStore(tmp_path / "museum_shortage_5m.db")
+    acc = store.create_account(
+        nickname="博物馆缺料5分钟测试号",
+        channel="wechat",
+        server_name="1区",
+        server_no="1",
+        account_code="museum-shortage-5m",
+        sort_order=1,
+        engine_binding={"engineType": "wechat_vision", "windowTitle": "疯狂水世界"},
+        default_desired_config=cfg,
+        default_card_prefs={},
+    )
+    sink = EngineSink(store)
+    account_id = int(acc["id"])
+    now_ms = 1_781_500_000_000
+
+    unit, _reg, harness, state = _build_museum_harness(
+        mode="shortage_skip",
+        now_ms=now_ms,
+        account_id=account_id,
+        sink=sink,
+    )
 
     report = await harness.runner.run_task_unit(unit, harness.ctx)
-    assert report.pipeline_report.outcome.status is TaskOutcomeStatus.COMPLETED
+    assert report.pipeline_report.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
     assert report.pipeline_report.outcome.made_progress is False
+    assert report.pipeline_report.outcome.persistent_schedule is True
     assert state["screen"] == "hud"
+
+    out = harness.ctx.get_module_output("island.museum:explore")
+    assert isinstance(out, MuseumExploreResult)
+    assert out.has_unmet_order is True
+    assert out.next_due_at_ms is not None
+
+    # 验证 5 分钟（300_000ms）重试冷却已持久化到 SQLite
+    persisted = store.get_module_cooldowns(account_id, MUSEUM_MODULE_ID)
+    due_ms = persisted[MUSEUM_COOLDOWN_KEY]
+    assert due_ms == out.next_due_at_ms
+    assert now_ms + MUSEUM_SHORTAGE_RETRY_MS <= due_ms <= harness.bundle.clock.now_ms() + MUSEUM_SHORTAGE_RETRY_MS
+
+    # 验证卡片状态文案
+    snap_ctx = CycleContext.for_snapshot(
+        account_id=account_id,
+        epoch="ep-museum-shortage",
+        desired_config=cfg,
+        projection=project_scheduling_config(cfg),
+        sink=None,  # type: ignore[arg-type]
+        now_ms=harness.bundle.clock.now_ms(),
+        daily_ledger={},
+        runtime_state=store.get_real_engine_runtime_state(account_id),
+    )
+    card = build_museum_card(
+        snap_ctx,
+        module_id=MUSEUM_MODULE_ID,
+        result=out,
+        enabled=True,
+        now_ms=harness.bundle.clock.now_ms(),
+    )
+    assert card.latest["status"] == "waiting"
+    assert "5 分钟" in card.latest["title"]
+
+    # 验证主循环在工厂 30 分钟 / 农田 20 分钟才到期时，优先按博物馆 5 分钟重试时刻唤醒
+    resolved_due = resolve_earliest_museum_due_ms(
+        snap_ctx,
+        runtime_state=store.get_real_engine_runtime_state(account_id),
+        desired_config=cfg,
+        now_ms=harness.bundle.clock.now_ms(),
+    )
+    assert resolved_due == due_ms
+    wake_at, source = compute_shortest_production_wake_at_ms(
+        now_ms=harness.bundle.clock.now_ms(),
+        earliest_production_ms=harness.bundle.clock.now_ms() + 30 * 60_000,
+        earliest_farm_ms=harness.bundle.clock.now_ms() + 20 * 60_000,
+        earliest_museum_ms=resolved_due,
+    )
+    assert wake_at == due_ms
+    assert source == "museum_due"
+
+    # 开关关闭时不参与主循环唤醒
+    cfg_off = {"island": {"museum": {"enabled": False}}}
+    assert (
+        resolve_earliest_museum_due_ms(
+            None,
+            runtime_state=store.get_real_engine_runtime_state(account_id),
+            desired_config=cfg_off,
+            now_ms=harness.bundle.clock.now_ms(),
+        )
+        is None
+    )
 
 
 @pytest.mark.asyncio
@@ -745,7 +843,7 @@ async def test_museum_explore_live_two_step_complete_overlay_and_form_team_flow(
 
     report = await harness.runner.run_task_unit(unit, harness.ctx)
     assert report.ok is True
-    assert report.pipeline_report.outcome.status is TaskOutcomeStatus.COMPLETED
+    assert report.pipeline_report.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
     assert report.pipeline_report.outcome.made_progress is True
     assert st["screen"] == "hud"
     out = harness.ctx.get_module_output("island.museum:explore")
@@ -757,3 +855,232 @@ async def test_museum_explore_live_two_step_complete_overlay_and_form_team_flow(
     for _x, y, lbl in st["clicks"]:
         if any(k in lbl for k in ("click_complete_claim_btn", "_form_team", "_confirm_dispatch")):
             assert y > 1350.0, f"{lbl} clicked inside forbidden band y={y}"
+
+
+@pytest.mark.asyncio
+async def test_independent_module_loops_preempt_by_priority_on_collision() -> None:
+    """各模块独立循环，撞车同时到期时按 `basic.taskPriorities` 优先级顺位插队（未定制时保持默认序）。"""
+    from backend.engine.core.contracts import (
+        BaseAutonomousTask,
+        BaseGameplayModule,
+        FactRequirement,
+        ModuleDescriptor,
+        PriorityTier,
+        TaskDescriptor,
+        TaskEligibility,
+        TaskExecutionDraft,
+        TaskRole,
+    )
+    from backend.engine.core.scheduler import TaskScheduler
+    from backend.engine.three_module_loop import (
+        MUSEUM_ALLOWED_MODULE_IDS,
+        REWARDED_AD_ALLOWED_MODULE_IDS,
+        build_three_module_loop_policy,
+    )
+
+    log: list[str] = []
+
+    class _StubTask(BaseAutonomousTask):
+        def __init__(
+            self,
+            *,
+            task_id: str,
+            role: TaskRole = TaskRole.STANDALONE,
+            default_tier: PriorityTier | None = PriorityTier.P3,
+            default_order: int = 100,
+            provides_facts: tuple[str, ...] = (),
+            requires_facts: tuple[FactRequirement, ...] = (),
+            supplies_categories: tuple[str, ...] = (),
+            wake_after_ms: int | None = None,
+        ) -> None:
+            from backend.engine.core.contracts import FactProvision, FactScope
+
+            self.descriptor = TaskDescriptor(
+                task_id=task_id,
+                display_name=task_id,
+                role=role,
+                default_tier=default_tier,
+                default_order=default_order,
+                finish_scope=FinishScope.CYCLE,
+                supplies_categories=supplies_categories,
+                provides_facts=tuple(
+                    FactProvision(fact_key=fk, scope=FactScope.WAVE) for fk in provides_facts
+                ),
+                requires_facts=requires_facts,
+                leaves_clean_hud=False,
+            )
+            self._wake_after_ms = wake_after_ms
+
+        def evaluate_eligibility(self, _view: Any) -> TaskEligibility:
+            return TaskEligibility.runnable()
+
+        async def execute(
+            self,
+            ctx: Any,
+            *,
+            entry: Any,
+            session: Any = None,
+        ) -> TaskExecutionDraft:
+            _ = (entry, session)
+            log.append(self.descriptor.task_id)
+            for prov in self.descriptor.provides_facts:
+                if ctx.fact_store is not None:
+                    ctx.fact_store.set_fact(
+                        prov.fact_key,
+                        {"ok": True},
+                        scope=prov.scope,
+                        producer_task_id=self.descriptor.task_id,
+                        observed_at_ms=ctx.now_ms(),
+                        day_key=ctx.day_key,
+                        epoch=ctx.epoch,
+                    )
+            if self._wake_after_ms is not None:
+                return TaskExecutionDraft.waiting_schedule(
+                    ctx.now_ms() + self._wake_after_ms,
+                    persistent=True,
+                    wait_summary="独立循环冷却中",
+                )
+            return TaskExecutionDraft.completed(
+                finish_scope=FinishScope.CYCLE,
+                claimed_made_progress=False,
+                verified_noop=True,
+                verified_noop_reason="stub",
+            )
+
+    class _StubMod(BaseGameplayModule):
+        def __init__(self, mod_id: str, units: tuple[BaseAutonomousTask, ...]) -> None:
+            self.descriptor = ModuleDescriptor(module_id=mod_id, target_card=mod_id)
+            self._units = units
+
+        @property
+        def units(self) -> tuple[BaseAutonomousTask, ...]:
+            return self._units
+
+    farm_harvest = _StubTask(
+        task_id="island.farm:harvest",
+        role=TaskRole.BOOTSTRAP,
+        default_tier=None,
+        default_order=10,
+        provides_facts=("island.farm:plots",),
+    )
+    farm_replant = _StubTask(
+        task_id="island.farm:replant",
+        role=TaskRole.PRODUCER,
+        default_tier=PriorityTier.P3,
+        default_order=100,
+        supplies_categories=("crop",),
+        requires_facts=(FactRequirement(fact_key="island.farm:plots", hard=True),),
+    )
+    factory_collect = _StubTask(
+        task_id="island.factory:collect",
+        role=TaskRole.BOOTSTRAP,
+        default_tier=None,
+        default_order=20,
+        provides_facts=("island.factory:snapshot",),
+    )
+    factory_produce = _StubTask(
+        task_id="island.factory:produce",
+        role=TaskRole.PRODUCER,
+        default_tier=PriorityTier.P2,
+        default_order=20,
+        supplies_categories=("crafted",),
+        requires_facts=(
+            FactRequirement(fact_key="island.factory:snapshot", hard=True),
+            FactRequirement(fact_key="island.farm:plots", hard=False),
+        ),
+    )
+    museum_explore = _StubTask(
+        task_id="island.museum:explore",
+        role=TaskRole.STANDALONE,
+        default_tier=PriorityTier.P3,
+        default_order=55,
+        wake_after_ms=300_000,  # 5 分钟缺料重试周期
+    )
+    ad_shop = _StubTask(
+        task_id="welfare.adShop:claim",
+        role=TaskRole.STANDALONE,
+        default_tier=PriorityTier.P3,
+        default_order=110,
+    )
+
+    reg = ModuleRegistry(
+        (
+            _StubMod("island.farm", (farm_harvest, farm_replant)),
+            _StubMod("island.factory", (factory_collect, factory_produce)),
+            _StubMod("island.museum", (museum_explore,)),
+            _StubMod("welfare.adShop", (ad_shop,)),
+        )
+    )
+    policy = build_three_module_loop_policy(
+        extra_allowed_module_ids=(*REWARDED_AD_ALLOWED_MODULE_IDS, *MUSEUM_ALLOWED_MODULE_IDS),
+    )
+
+    now_box = [1_781_500_000_000]
+
+    # 场景 1：未定制 basic.taskPriorities ({})，撞车时走默认序，且博物馆(55)排在激励广告(110)之前
+    sched_default = TaskScheduler(registry=reg, clock_fn=lambda: now_box[0], cycle_loop_policy=policy)
+    cfg_default: dict[str, Any] = {"basic": {"taskPriorities": {}}}
+    ctx_default = CycleContext.for_snapshot(
+        account_id=1,
+        epoch="ep-collision-default",
+        desired_config=cfg_default,
+        projection=project_scheduling_config(cfg_default),
+        sink=None,  # type: ignore[arg-type]
+        now_ms=now_box[0],
+        daily_ledger={},
+        runtime_state={},
+        clock_fn=lambda: now_box[0],
+    )
+    await sched_default.hydrate(ctx_default)
+    await sched_default.drain_until_quiescent(ctx_default)
+    assert log == [
+        "island.farm:harvest",
+        "island.farm:replant",
+        "island.factory:collect",
+        "island.factory:produce",
+        "island.museum:explore",
+        "welfare.adShop:claim",
+    ]
+    # 博物馆刚挂入 5 分钟 WAITING_SCHEDULE：2 分钟后常规唤醒时，博物馆零点击跳过不执行
+    log.clear()
+    now_box[0] += 120_000
+    sched_default.on_wake_tick(now_ms=now_box[0], is_regular_wake=True, ctx=ctx_default)
+    await sched_default.drain_until_quiescent(ctx_default)
+    assert "island.museum:explore" not in log
+
+    # 场景 2：用户定制优先级（博物馆 P0、工厂 P1、农田 P3），多模块撞车时严格按优先级插队且跨模块软依赖不反插队
+    log.clear()
+    sched_custom = TaskScheduler(registry=reg, clock_fn=lambda: now_box[0], cycle_loop_policy=policy)
+    cfg_custom: dict[str, Any] = {
+        "basic": {
+            "taskPriorities": {
+                "P0": ["island.museum:explore"],
+                "P1": ["island.factory:produce"],
+                "P2": [],
+                "P3": ["island.farm:replant", "welfare.adShop:claim"],
+            }
+        }
+    }
+    ctx_custom = CycleContext.for_snapshot(
+        account_id=1,
+        epoch="ep-collision-custom",
+        desired_config=cfg_custom,
+        projection=project_scheduling_config(cfg_custom),
+        sink=None,  # type: ignore[arg-type]
+        now_ms=now_box[0],
+        daily_ledger={},
+        runtime_state={},
+        clock_fn=lambda: now_box[0],
+    )
+    await sched_custom.hydrate(ctx_custom)
+    await sched_custom.drain_until_quiescent(ctx_custom)
+    assert log == [
+        "island.museum:explore",
+        "island.factory:collect",
+        "island.factory:produce",
+        "island.farm:harvest",
+        "island.farm:replant",
+        "welfare.adShop:claim",
+    ]
+    # 且 P0 定时等待槽位可直接暴露给休眠唤醒截断（earliest_p0_schedule_wake_ms == now + 5m）
+    assert sched_custom.earliest_p0_schedule_wake_ms(now_ms=now_box[0]) == now_box[0] + 300_000

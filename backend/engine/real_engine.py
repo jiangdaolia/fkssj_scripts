@@ -96,6 +96,7 @@ from backend.engine.three_module_loop import (
     compute_shortest_production_wake_at_ms,
     resolve_earliest_factory_claim_ms as resolve_three_module_factory_claim_ms,
     resolve_earliest_farm_mature_ms,
+    resolve_earliest_museum_due_ms,
 )
 from backend.store.database import EngineWindowConflictError
 from backend.vision.artifacts import (
@@ -859,6 +860,25 @@ class RealExecutionEngine:
             now_ms=now_ms,
         )
 
+    def _resolve_museum_earliest_due_ms(
+        self, session: _RealAccountSession, *, now_ms: int
+    ) -> int | None:
+        policy = self._scheduler_config.cycle_loop_policy
+        if policy is not None and not policy.is_module_allowed("island.museum"):
+            return None
+        ctx = session.modular_ctx
+        rt_state = (
+            ctx.runtime_state
+            if ctx is not None and isinstance(ctx.runtime_state, Mapping)
+            else None
+        )
+        return resolve_earliest_museum_due_ms(
+            ctx,
+            runtime_state=rt_state,
+            desired_config=session.desired_config,
+            now_ms=now_ms,
+        )
+
     def _compute_quiescent_cooldown_window(
         self, session: _RealAccountSession, *, now_ms: int
     ) -> tuple[str, int, int, int, int, str]:
@@ -908,6 +928,9 @@ class RealExecutionEngine:
                 earliest_farm_ms = self._resolve_farm_earliest_mature_ms(
                     session, now_ms=session.farm_stage_completed_at_ms
                 )
+            earliest_museum_ms = self._resolve_museum_earliest_due_ms(
+                session, now_ms=now_ms
+            )
             next_wake_at, _source = compute_shortest_production_wake_at_ms(
                 now_ms=now_ms,
                 earliest_production_ms=earliest_factory_ms,
@@ -916,14 +939,25 @@ class RealExecutionEngine:
                 earliest_farm_ms=earliest_farm_ms,
                 farm_stage_completed_at_ms=session.farm_stage_completed_at_ms,
                 factory_min_next_visit_at_ms=factory_min_next_visit_ms,
+                earliest_museum_ms=earliest_museum_ms,
             )
+            t_regular = next_wake_at
+            wake_kind = "regular"
+            p0_due = (
+                session.scheduler.earliest_p0_schedule_wake_ms(now_ms=now_ms)
+                if session.scheduler is not None
+                else None
+            )
+            if p0_due is not None and p0_due < t_regular:
+                next_wake_at = max(now_ms, int(p0_due))
+                wake_kind = "p0_schedule"
             return (
                 "quiescent",
+                t_regular,
+                t_regular,
+                t_regular,
                 next_wake_at,
-                next_wake_at,
-                next_wake_at,
-                next_wake_at,
-                "regular",
+                wake_kind,
             )
 
         factory_due = self._resolve_factory_earliest_claim_ms(session, now_ms=now_ms)
@@ -934,8 +968,9 @@ class RealExecutionEngine:
             if (farm_wake_raw is not None and int(farm_wake_raw) > int(now_ms))
             else None
         )
+        museum_due = self._resolve_museum_earliest_due_ms(session, now_ms=now_ms)
         production_candidates = [
-            int(ts) for ts in (factory_due, farm_due) if ts is not None
+            int(ts) for ts in (factory_due, farm_due, museum_due) if ts is not None
         ]
         earliest_production_due = min(production_candidates) if production_candidates else None
         if earliest_production_due is not None:

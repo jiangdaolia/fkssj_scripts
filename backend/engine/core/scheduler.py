@@ -563,41 +563,50 @@ class TaskScheduler:
             return 2
         return 3
 
+    def _has_custom_task_priorities(self) -> bool:
+        """判定 `basic.taskPriorities` 是否存在用户显式配置的非空档位列表。"""
+        cfg = self._last_desired_config
+        if not isinstance(cfg, Mapping):
+            return False
+        basic = cfg.get("basic")
+        raw_tp = basic.get("taskPriorities") if isinstance(basic, Mapping) else None
+        if not isinstance(raw_tp, Mapping):
+            return False
+        for tier_name in _TIER_KEYS:
+            entries = raw_tp.get(tier_name)
+            if isinstance(entries, (list, tuple)) and any(str(x or "").strip() for x in entries):
+                return True
+        return False
+
+    def _should_use_stage_order(self) -> bool:
+        """仅当策略声明了阶段顺序且用户未定制 `basic.taskPriorities` 时沿用默认阶段序；定制后撞车严格按优先级插队。"""
+        policy = self._cycle_loop_policy
+        return (
+            policy is not None
+            and policy.has_stage_order()
+            and not self._has_custom_task_priorities()
+        )
+
+    def _module_highest_priority_rank(self, module_id: str) -> int | None:
+        """返回指定模块下所有非 BOOTSTRAP 活跃任务的最高生效优先级 rank（数值越小优先级越高）。"""
+        best_rank: int | None = None
+        for slot in self._slots.values():
+            tdesc = slot.descriptor
+            if tdesc.role is TaskRole.BOOTSTRAP:
+                continue
+            mod = self._registry.module_for_task(tdesc.task_id)
+            if mod is None or mod.descriptor.module_id != module_id:
+                continue
+            _, eff_tier, _, _ = self._effective_priority_info(slot)
+            if eff_tier is None:
+                continue
+            if best_rank is None or eff_tier.rank < best_rank:
+                best_rank = eff_tier.rank
+        return best_rank
+
     def _dispatch_sort_key(self, slot: _TaskSlot) -> tuple[Any, ...]:
         tdesc = slot.descriptor
         preempt_flag = 0 if slot.preempted else 1
-        policy = self._cycle_loop_policy
-        if policy is not None and policy.has_stage_order():
-            pos = policy.task_stage_position(tdesc.task_id)
-            if pos is not None:
-                stage_idx, intra_idx = pos
-            else:
-                stage_idx = len(policy.ordered_task_stages)
-                ad_ledger = self._rewarded_ad_ledger
-                if (
-                    ad_ledger is not None
-                    and hasattr(ad_ledger, "task_order")
-                    and tdesc.task_id in ad_ledger.task_order
-                    and (
-                        getattr(ad_ledger, "rotation_offset", 0) > 0
-                        or getattr(ad_ledger, "has_rotation_yield", False)
-                    )
-                    and (
-                        not hasattr(ad_ledger, "effective_max_per_wake")
-                        or ad_ledger.effective_max_per_wake(self._last_desired_config) > 0
-                    )
-                ):
-                    intra_idx = int(ad_ledger.rotation_rank(tdesc.task_id))
-                else:
-                    intra_idx = slot.reg_order
-            return (
-                stage_idx,
-                intra_idx,
-                preempt_flag,
-                slot.ready_since_ms,
-                tdesc.task_id,
-            )
-
         cfg_prio = self._configured_priorities.get(tdesc.task_id)
         intra_cfg = (
             cfg_prio.intra_tier_order
@@ -606,6 +615,70 @@ class TaskScheduler:
         )
         cfg_tier, eff_tier, inherited_from, source_rank = self._effective_priority_info(slot)
         assert eff_tier is not None and cfg_tier is not None
+
+        if self._should_use_stage_order():
+            policy = self._cycle_loop_policy
+            assert policy is not None
+            pos = policy.task_stage_position(tdesc.task_id)
+            if pos is not None:
+                stage_idx, intra_idx = pos
+                return (
+                    1,
+                    stage_idx,
+                    (0, intra_idx, 0),
+                    preempt_flag,
+                    slot.ready_since_ms,
+                    tdesc.task_id,
+                )
+
+            # 非三模块默认阶段任务：若生效优先级为 P0/P1 则直接插队至三模块前；否则在阶段后按优先级（含激励广告波次轮转）排序
+            if eff_tier.rank <= PriorityTier.P1.rank:
+                return (
+                    0,
+                    eff_tier.rank,
+                    intra_cfg,
+                    preempt_flag,
+                    slot.ready_since_ms,
+                    tdesc.task_id,
+                )
+
+            stage_idx = len(policy.ordered_task_stages)
+            ad_ledger = self._rewarded_ad_ledger
+            if (
+                ad_ledger is not None
+                and hasattr(ad_ledger, "task_order")
+                and tdesc.task_id in ad_ledger.task_order
+                and (
+                    getattr(ad_ledger, "rotation_offset", 0) > 0
+                    or getattr(ad_ledger, "has_rotation_yield", False)
+                )
+                and (
+                    not hasattr(ad_ledger, "effective_max_per_wake")
+                    or ad_ledger.effective_max_per_wake(self._last_desired_config) > 0
+                )
+            ):
+                stage_tie: tuple[Any, ...] = (
+                    eff_tier.rank,
+                    intra_cfg[0],
+                    int(ad_ledger.rotation_rank(tdesc.task_id)),
+                    slot.reg_order,
+                )
+            else:
+                stage_tie = (
+                    eff_tier.rank,
+                    intra_cfg[0],
+                    intra_cfg[1],
+                    intra_cfg[2],
+                    slot.reg_order,
+                )
+            return (
+                1,
+                stage_idx,
+                stage_tie,
+                preempt_flag,
+                slot.ready_since_ms,
+                tdesc.task_id,
+            )
 
         ad_ledger = self._rewarded_ad_ledger
         if (
@@ -816,12 +889,28 @@ class TaskScheduler:
                 ):
                     slot_pos = self._cycle_loop_policy.task_stage_position(tdesc.task_id)
                     prov_pos = self._cycle_loop_policy.task_stage_position(p_desc.task_id)
-                    if (
-                        slot_pos is not None
-                        and prov_pos is not None
-                        and prov_pos[0] > slot_pos[0]
-                    ):
-                        continue
+                    if slot_pos is not None and prov_pos is not None:
+                        if self._should_use_stage_order():
+                            if prov_pos[0] > slot_pos[0]:
+                                continue
+                        else:
+                            slot_mod = self._registry.module_for_task(tdesc.task_id)
+                            prov_mod = self._registry.module_for_task(p_desc.task_id)
+                            if (
+                                slot_mod is not None
+                                and prov_mod is not None
+                                and slot_mod.descriptor.module_id != prov_mod.descriptor.module_id
+                            ):
+                                _, slot_eff, _, _ = self._effective_priority_info(slot)
+                                prov_rank = self._module_highest_priority_rank(
+                                    prov_mod.descriptor.module_id
+                                )
+                                if (
+                                    slot_eff is not None
+                                    and prov_rank is not None
+                                    and prov_rank > slot_eff.rank
+                                ):
+                                    continue
                 if p_desc.task_id in seen:
                     continue
                 p_slot = self._slots.get(p_desc.task_id)
@@ -1728,8 +1817,9 @@ class TaskScheduler:
         if best.descriptor.task_id == tdesc.task_id:
             return False
 
-        policy = self._cycle_loop_policy
-        if policy is not None and policy.has_stage_order():
+        if self._should_use_stage_order():
+            policy = self._cycle_loop_policy
+            assert policy is not None
             run_pos = policy.task_stage_position(tdesc.task_id)
             best_pos = policy.task_stage_position(best.descriptor.task_id)
             run_stage = run_pos[0] if run_pos is not None else len(policy.ordered_task_stages)

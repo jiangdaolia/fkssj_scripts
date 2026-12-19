@@ -692,6 +692,13 @@
           "description": "自动领取控制台登记的未兑游戏兑换码"
         },
         {
+          "id": "island.museum:explore",
+          "label": "博物馆探宝派遣",
+          "defaultTier": "P3",
+          "defaultOrder": 55,
+          "description": "按 4 小时探宝返航或缺料 5 分钟独立定时唤醒收奖并重新委派空闲英雄"
+        },
+        {
           "id": "island.floater:scan",
           "label": "漂浮物打捞",
           "defaultTier": "P3",
@@ -789,6 +796,7 @@
           "welfare.daily:idle_chest",
           "island.building:facility_bubbles",
           "welfare.daily:redeem_codes",
+          "island.museum:explore",
           "island.floater:scan",
           "island.gather.salvage:collect",
           "island.gather.fishing:collect",
