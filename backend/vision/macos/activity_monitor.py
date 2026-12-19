@@ -221,27 +221,70 @@ class MacOSHumanActivityMonitor:
             if self._latest_event is not None and self._latest_event.kind != "emergency_stop":
                 self._latest_event = None
 
-    def poll_interrupt(self) -> ActivityEvent | None:
+    def _is_foreground_for_geometry(self, geom: WindowGeometry | None) -> bool:
+        if geom is None or geom.z_occluded_by:
+            return False
+        front_name, front_pid = self._frontmost_app_info()
+        if front_pid is not None and front_pid == geom.pid:
+            return True
+        if front_name is not None and any(tok in front_name for tok in self._target_owners):
+            return True
+        return False
+
+    def poll_interrupt_snapshot(
+        self,
+    ) -> tuple[ActivityEvent | None, bool, bool, bool, WindowGeometry | None]:
+        """单次 OS 窗口采样返回 `(event, screen_locked, window_present, fg_active, geom)`。
+
+        避免 `SafetyRuntime._check_interrupt` 在同一 50ms 切片内重复 6 次调用
+        `CGWindowListCopyWindowInfo` 与 2 次 `resolve_frontmost_app`。
+        """
         with self._lock:
             if self._emergency_stopped and self._latest_event is not None:
-                return self._latest_event
+                return self._latest_event, False, True, self._last_foreground_active, None
             ev = self._latest_event
             if ev is not None and ev.kind == "human_input":
-                return ev
+                return ev, False, True, self._last_foreground_active, None
+
         if self.is_screen_locked():
-            return ActivityEvent(kind="screen_locked", timestamp_s=self._now(), detail="screen_locked")
-        if not self.is_window_present():
-            return ActivityEvent(kind="window_closed", timestamp_s=self._now(), detail="window_closed")
-        fg_now = self.is_foreground_active()
+            return (
+                ActivityEvent(kind="screen_locked", timestamp_s=self._now(), detail="screen_locked"),
+                True,
+                True,
+                False,
+                None,
+            )
+
+        geom = self._window_locator()
+        if geom is None:
+            return (
+                ActivityEvent(kind="window_closed", timestamp_s=self._now(), detail="window_closed"),
+                False,
+                False,
+                False,
+                None,
+            )
+
+        fg_now = self._is_foreground_for_geometry(geom)
         with self._lock:
             prev_fg = self._last_foreground_active
             self._last_foreground_active = fg_now
+            latest = self._latest_event
         if prev_fg and not fg_now:
-            return ActivityEvent(
-                kind="foreground_lost", timestamp_s=self._now(), detail="focus_changed"
+            return (
+                ActivityEvent(
+                    kind="foreground_lost", timestamp_s=self._now(), detail="focus_changed"
+                ),
+                False,
+                True,
+                False,
+                geom,
             )
-        with self._lock:
-            return self._latest_event
+        return latest, False, True, fg_now, geom
+
+    def poll_interrupt(self) -> ActivityEvent | None:
+        ev, _locked, _present, _fg, _geom = self.poll_interrupt_snapshot()
+        return ev
 
     def is_emergency_stopped(self) -> bool:
         with self._lock:
@@ -265,15 +308,7 @@ class MacOSHumanActivityMonitor:
         return front_name
 
     def is_foreground_active(self) -> bool:
-        geom = self._window_locator()
-        if geom is None or geom.z_occluded_by:
-            return False
-        front_name, front_pid = self._frontmost_app_info()
-        if front_pid is not None and front_pid == geom.pid:
-            return True
-        if front_name is not None and any(tok in front_name for tok in self._target_owners):
-            return True
-        return False
+        return self._is_foreground_for_geometry(self._window_locator())
 
     def is_screen_locked(self) -> bool:
         q = self._fw("Quartz")

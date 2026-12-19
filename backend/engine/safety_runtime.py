@@ -687,6 +687,44 @@ class SafetyRuntime:
         monitor = self.ports.activity_monitor
         if monitor.is_emergency_stopped():
             return "emergency_stop"
+
+        poll_snapshot_fn = getattr(monitor, "poll_interrupt_snapshot", None)
+        if callable(poll_snapshot_fn):
+            ev, screen_locked, window_present, fg_now, geom = poll_snapshot_fn()
+            if ev is not None and ev.kind == "emergency_stop":
+                return "emergency_stop"
+            if self._paused or (ev is not None and ev.kind == "manual_pause"):
+                return "manual_pause"
+            if screen_locked or (
+                ev is not None
+                and ev.kind == "screen_locked"
+                and ev.timestamp_s > self._acknowledged_event_ts
+            ):
+                return "screen_locked"
+            if geom is not None:
+                if geom.w_pt <= 0.0 or geom.h_pt <= 0.0:
+                    return "screen_locked"
+            elif not window_present:
+                is_minimized = getattr(self.ports.window, "is_window_minimized", None)
+                if callable(is_minimized) and is_minimized():
+                    return "screen_locked"
+                return "window_closed"
+            if not executing:
+                return None
+            if self._stop_cycle_check is not None and self._stop_cycle_check():
+                return "hosting_window_closed"
+            if self._user_takeover_pending:
+                return "takeover_pending"
+            if ev is not None and ev.timestamp_s > self._acknowledged_event_ts:
+                if ev.kind in ("human_input", "foreground_lost"):
+                    return ev.kind
+            if self._last_observed_foreground and not fg_now:
+                self._last_observed_foreground = False
+                return "foreground_lost"
+            if fg_now:
+                self._last_observed_foreground = True
+            return None
+
         ev = monitor.poll_interrupt()
         if ev is not None and ev.kind == "emergency_stop":
             return "emergency_stop"
@@ -699,10 +737,17 @@ class SafetyRuntime:
         ):
             return "screen_locked"
 
-        if self._is_window_minimized():
-            return "screen_locked"
+        geom = self.ports.window.locate_window()
+        if geom is not None:
+            if geom.w_pt <= 0.0 or geom.h_pt <= 0.0:
+                return "screen_locked"
+        else:
+            is_minimized = getattr(self.ports.window, "is_window_minimized", None)
+            if callable(is_minimized) and is_minimized():
+                return "screen_locked"
+            return "window_closed"
 
-        if (not monitor.is_window_present()) or (self.ports.window.locate_window() is None):
+        if not monitor.is_window_present():
             return "window_closed"
 
         if not executing:

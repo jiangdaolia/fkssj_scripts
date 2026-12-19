@@ -261,12 +261,7 @@ def scan_factory_green_cells_with_badge_digits(
     tenth_unlocked = False
     first_screen1_cell: tuple[int, int, RecipeNode] | None = None
 
-    # 1. 零点击先读当前帧默认选中格详情卡（获取 bldg_stock_cap；选种厂顺手零点击读绿洲原种）
-    default_detail_lines = read_detail_roi_lines(ctx, frame)
-    bldg_stock_cap = _merge_stock_cap(
-        bldg_stock_cap, fac.parse_detail_stock_cap(default_detail_lines)
-    )
-
+    # 1. 选种厂首帧先零点击读 1 次 `FACTORY_INGREDIENTS_ROI` 获取「绿洲原种」
     if official_name == "选种厂" and ordered_recipes:
         default_ing_lines = ocr_roi(
             ctx,
@@ -296,13 +291,28 @@ def scan_factory_green_cells_with_badge_digits(
             label=f"{label_prefix}:inspect_recipe:{official_name}:{rec_node.item}",
         )
         latest_frame = capture_frame(ctx)  # type: ignore[arg-type]
-        obs_stock, obs_ings, live_cap = read_detail_card_truth(
-            ctx,
-            latest_frame,
-            rec_node,
-            state=state,
-            raw_inventory=raw_inventory,
-        )
+        if official_name == "选种厂" and oasis_seed_observed is not None:
+            # 选种厂全部种子共用「绿洲原种」，首帧已读出时免去逐格重复 OCR 原料区
+            det_lines = read_detail_roi_lines(ctx, latest_frame)
+            obs_stock = fac.parse_detail_stock_quantity(det_lines)
+            live_cap = fac.parse_detail_stock_cap(det_lines)
+            obs_ings: dict[str, int] = {}
+            sync_detail_card_truth(
+                ctx,
+                state,
+                rec_node,
+                obs_stock=obs_stock,
+                obs_ings=None,
+                raw_inventory=raw_inventory,
+            )
+        else:
+            obs_stock, obs_ings, live_cap = read_detail_card_truth(
+                ctx,
+                latest_frame,
+                rec_node,
+                state=state,
+                raw_inventory=raw_inventory,
+            )
         if obs_stock is not None:
             bldg_stock[rec_node.item] = max(0, int(obs_stock))
         bldg_stock_cap = _merge_stock_cap(bldg_stock_cap, live_cap)
@@ -412,8 +422,13 @@ def scan_factory_green_cells_with_badge_digits(
         )
         latest_frame = capture_frame(ctx)  # type: ignore[arg-type]
 
-    # 4. 边界兜底：全屏 0 点击命中但首帧详情卡未读出 bldg_stock_cap，
-    #    或选种厂未能零点击读出绿洲原种时，补点 1 下第 0 个已解锁绿格读详情卡兜底
+    # 4. 边界兜底：若整屏扫描后仍未拿到 bldg_stock_cap，先零点击读首帧默认详情卡，
+    #    仍缺失或选种厂仍未读出绿洲原种时，再补点 1 下第 0 个已解锁绿格读详情卡兜底
+    if bldg_stock_cap is None:
+        default_detail_lines = read_detail_roi_lines(ctx, frame)
+        bldg_stock_cap = _merge_stock_cap(
+            bldg_stock_cap, fac.parse_detail_stock_cap(default_detail_lines)
+        )
     need_cap_fallback = bldg_stock_cap is None
     need_oasis_fallback = official_name == "选种厂" and oasis_seed_observed is None
     if (need_cap_fallback or need_oasis_fallback) and first_screen1_cell is not None:
@@ -432,12 +447,115 @@ def scan_factory_green_cells_with_badge_digits(
     )
 
 
+def refresh_building_stock_after_claim(
+    ctx: TaskExecutionContext,
+    frame: CapturedFrame,
+    *,
+    official_name: str,
+    ordered_recipes: Sequence[RecipeNode],
+    level: int | None,
+    state: AccountFactoryProgressState,
+    raw_inventory: dict[str, int],
+    label_prefix: str,
+    bldg_stock: dict[str, int] | None = None,
+    badge_reader: Callable[..., Mapping[tuple[int, int], BadgeDigitReadResult]]
+    | None = None,
+    pre_inspected_items: Collection[str] = (),
+    allow_detail_fallback: bool | None = None,
+) -> tuple[CapturedFrame, dict[str, int], int | None]:
+    """每次点击「可领取」收取后立即对该厂做一次库存 OCR/字模刷新并回写原始总库存、动态账本与共享账本。
+
+    - 若画面存在已解锁绿格：
+      - 当 `allow_detail_fallback=True`（或真机模式且未显式关闭）时，直接复用
+        `scan_factory_green_cells_with_badge_digits` 完成全屏字模识别与低置信详情卡 OCR 兜底；
+      - 当 `allow_detail_fallback=False`（或离线纯色合成帧默认保护零额外点击）时，执行零点击
+        一屏字模识别全部绿格 + 零点击左下角详情卡 OCR 刷新当前选中格库存；
+    - 无绿格时零点击读取左下角 `FACTORY_DETAIL_ROI` OCR 同步已知品名库存。
+
+    返回 `(latest_frame, refreshed_bldg_stock, observed_stock_cap)`。
+    """
+    fac = _fac_module()
+    latest_frame = frame
+    refreshed: dict[str, int] = dict(bldg_stock) if bldg_stock is not None else {}
+    observed_cap: int | None = None
+    green_cells = fac.detect_unlocked_green_recipe_cells(frame.frame_bgr)
+
+    if allow_detail_fallback is None:
+        eff_fallback = bool(fac._is_live_rhythm_fac(ctx))
+    else:
+        eff_fallback = bool(allow_detail_fallback)
+
+    if green_cells and ordered_recipes:
+        if eff_fallback:
+            scan_res = scan_factory_green_cells_with_badge_digits(
+                ctx,
+                frame,
+                official_name=official_name,
+                ordered_recipes=ordered_recipes,
+                green_cells=green_cells,
+                level=level,
+                state=state,
+                raw_inventory=raw_inventory,
+                label_prefix=f"{label_prefix}_post_claim",
+                badge_reader=badge_reader,
+                pre_inspected_items=pre_inspected_items,
+                initial_stock=refreshed,
+            )
+            latest_frame = scan_res.latest_frame
+            refreshed.update(scan_res.bldg_stock)
+            observed_cap = _merge_stock_cap(observed_cap, scan_res.bldg_stock_cap)
+        else:
+            reader = badge_reader or read_factory_badge_stocks
+            badge_results = reader(
+                frame.frame_bgr,
+                green_cells,
+                col_x1s=fac.FACTORY_RECIPE_COL_X1S,
+                col_x2s=fac.FACTORY_RECIPE_COL_X2S,
+                row_y1s=fac.FACTORY_RECIPE_ROW_Y1S,
+                row_y2s=fac.FACTORY_RECIPE_ROW_Y2S,
+            )
+            pre_set = frozenset(pre_inspected_items)
+            row_slot_bases = {0: 0, 1: 5}
+            for r, c, _gr in green_cells:
+                slot_base = row_slot_bases.get(r)
+                if slot_base is None:
+                    continue
+                slot_idx = slot_base + c
+                if slot_idx >= len(ordered_recipes):
+                    continue
+                rec_node = ordered_recipes[slot_idx]
+                if rec_node.item in pre_set and rec_node.item in refreshed:
+                    continue
+                badge_res = badge_results.get((r, c))
+                if badge_res is not None and badge_res.value is not None:
+                    clean_qty = _sync_live_raw_stock(
+                        ctx, state, raw_inventory, rec_node.item, badge_res.value
+                    )
+                    refreshed[rec_node.item] = clean_qty
+
+    detail_lines = read_detail_roi_lines(ctx, latest_frame)
+    observed_cap = _merge_stock_cap(
+        observed_cap, fac.parse_detail_stock_cap(detail_lines)
+    )
+    detail_named = fac.parse_factory_detail_stock(detail_lines)
+    for item_name, qty in detail_named.items():
+        clean_qty = _sync_live_raw_stock(
+            ctx, state, raw_inventory, item_name, qty
+        )
+        refreshed[item_name] = clean_qty
+
+    if bldg_stock is not None:
+        bldg_stock.update(refreshed)
+    return latest_frame, refreshed, observed_cap
+
+
 __all__ = [
     "FactoryGreenCellScanResult",
     "extract_green_cell_templates",
     "read_detail_card_snapshot",
     "read_detail_card_truth",
     "read_detail_roi_lines",
+    "refresh_building_stock_after_claim",
     "scan_factory_green_cells_with_badge_digits",
     "sync_detail_card_truth",
 ]

@@ -18,8 +18,11 @@ from typing import Any
 
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.core.contracts import ActionEvidence
+from backend.engine.factory_progress_bridge import resolve_factory_progress_state
+from backend.engine.modules.island._factory_stock_scan import (
+    scan_factory_green_cells_with_badge_digits,
+)
 from backend.engine.modules.island._supply_helpers import (
-    capture_frame,
     ocr_roi,
     parse_named_counts,
     raise_if_interrupted,
@@ -29,23 +32,16 @@ from backend.engine.modules.island.factory import (
     FACTORY_DETAIL_ROI,
     FACTORY_INGREDIENTS_ROI,
     FACTORY_QUEUE_ROI,
-    FACTORY_RECIPE_COL_X1S,
-    FACTORY_RECIPE_COL_X2S,
-    FACTORY_RECIPE_ROW_Y1S,
-    FACTORY_RECIPE_ROW_Y2S,
     FACTORY_TITLE_ROI,
     build_seed_factory_three_tier_plan,
     claim_factory_claimable_bubble,
-    click_factory_recipe_slot,
     detect_unlocked_green_recipe_cells,
     enter_factory_ring_to_building,
     execute_seed_factory_three_tier_plan,
-    extract_degreened_recipe_template,
     extract_free_working_stock,
     identify_queue_slots_self_referenced,
     ordered_recipes_for_building,
     parse_detail_stock_cap,
-    parse_detail_stock_quantity,
     parse_factory_detail_stock,
     parse_factory_title,
     parse_recipe_ingredient_stocks,
@@ -150,51 +146,32 @@ async def _scan_seed_factory_panel(
     ordered = ordered_recipes_for_building(ctx.recipes, SEED_FACTORY_OFFICIAL_NAME)
 
     if green_cells and ordered:
-        last_detail_frame = frame
-        for r, c, _gr in green_cells:
-            slot_idx = r * 5 + c
-            if slot_idx >= len(ordered):
-                continue
-            node = ordered[slot_idx]
-            if node.item not in unlocked:
+        # 一屏字模/OCR 一次性读取全部已解锁种子库存、绿洲原种与动态上限（仅低置信格详情卡兜底）
+        state = resolve_factory_progress_state(ctx)
+        raw_inv_scratch: dict[str, int] = dict(state.dynamic.stock)
+        scan_res = scan_factory_green_cells_with_badge_digits(
+            ctx,
+            frame,
+            official_name=SEED_FACTORY_OFFICIAL_NAME,
+            ordered_recipes=ordered,
+            green_cells=green_cells,
+            level=level,
+            state=state,
+            raw_inventory=raw_inv_scratch,
+            label_prefix="task_seed_factory",
+        )
+        frame = scan_res.latest_frame
+        seed_stock.update(scan_res.bldg_stock)
+        templates.extend(scan_res.templates)
+        if scan_res.bldg_stock_cap is not None:
+            stock_cap = scan_res.bldg_stock_cap
+        if scan_res.oasis_seed_observed is not None:
+            oasis_owned = scan_res.oasis_seed_observed
+        for node in ordered:
+            if node.item in scan_res.bldg_unlocked and node.item not in unlocked:
                 unlocked.append(node.item)
-            click_factory_recipe_slot(
-                ctx,
-                c,
-                r,
-                label=f"task_seed_factory:inspect_recipe:{node.item}",
-            )
-            last_selected_item = node.item
-            detail_frame = capture_frame(ctx)
-            last_detail_frame = detail_frame
-            d_lines = ocr_roi(
-                ctx, detail_frame, FACTORY_DETAIL_ROI, roi_name="factory_detail"
-            )
-            qty = parse_detail_stock_quantity(d_lines)
-            if qty is not None:
-                seed_stock[node.item] = max(0, qty)
-            live_cap = parse_detail_stock_cap(d_lines)
-            if live_cap is not None and (stock_cap is None or live_cap > stock_cap):
-                stock_cap = live_cap
-            # 绿洲原种为全选种厂共享原料，首格读出即停，避免后续每格重复 OCR 原料区
-            if oasis_owned is None:
-                ing_lines = ocr_roi(
-                    ctx,
-                    detail_frame,
-                    FACTORY_INGREDIENTS_ROI,
-                    roi_name="factory_recipe_ingredients",
-                )
-                observed_ing = parse_recipe_ingredient_stocks(ing_lines, node)
-                if "绿洲原种" in observed_ing:
-                    oasis_owned = observed_ing["绿洲原种"]
-            cell_img = frame.frame_bgr[
-                FACTORY_RECIPE_ROW_Y1S[r] : FACTORY_RECIPE_ROW_Y2S[r],
-                FACTORY_RECIPE_COL_X1S[c] : FACTORY_RECIPE_COL_X2S[c],
-            ]
-            extracted = extract_degreened_recipe_template(cell_img)
-            if extracted is not None:
-                templates.append((node.item, extracted[0], extracted[1]))
-        frame = last_detail_frame
+        if scan_res.detail_fallback_items:
+            last_selected_item = scan_res.detail_fallback_items[-1]
     else:
         # 绿格未识别（离线 OCR 夹具等）时回退为等级放行 + 账本库存口径
         for node in ordered:

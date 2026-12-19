@@ -850,6 +850,8 @@ async def _navigate_for_unit_entry(
     ):
         return None, "点击安全行「获取」后未识别到「获取途径」或「前往」锚点"
 
+    is_live_clock = not bool(getattr(ports.clock, "is_virtual", False))
+
     # Step 3: 点击第 1 行蓝色「前往」左中安全点 (715, 768) 居中目标设施（显式豁免白色引导手）
     _click_with_tuning(
         ctx,
@@ -858,6 +860,9 @@ async def _navigate_for_unit_entry(
         label=f"gather:{spec.config_key}:click_go_get",
         safe_radius_px=4.0,
     )
+    if is_live_clock:
+        # 真机镜头从农田/工厂平滑飞往海湾设施需 0.6~1.0s，等待居中到位避免点击空气
+        sleep_interruptible(ctx, 0.85)  # type: ignore[arg-type]
     centered_frame = capture_frame(ctx)  # type: ignore[arg-type]
     if ctx.safety is not None:
         tutorial_reason = ctx.safety.hud_gate.detect_forced_tutorial(
@@ -874,6 +879,8 @@ async def _navigate_for_unit_entry(
         label=f"gather:{spec.config_key}:click_centered_facility",
         safe_radius_px=4.0,
     )
+    if is_live_clock:
+        sleep_interruptible(ctx, 0.45)  # type: ignore[arg-type]
     _click_with_tuning(
         ctx,
         spec.facility_action_pt[0],
@@ -885,6 +892,14 @@ async def _navigate_for_unit_entry(
     entry_frame = capture_frame(ctx)  # type: ignore[arg-type]
     hud_check = ports.vision.check_clean_hud(entry_frame.frame_bgr)
     if hud_check.is_clean_hud or not verify_entry(ctx, entry_frame):
+        if is_live_clock:
+            # 潜水等子场景点击右圆钮后会先播放 2~4s 的 "LOADING..." 过场幕布，轮询等待至多 ~5.5s
+            for _retry_wait in range(10):
+                sleep_interruptible(ctx, 0.55)  # type: ignore[arg-type]
+                entry_frame = capture_frame(ctx)  # type: ignore[arg-type]
+                hud_check = ports.vision.check_clean_hud(entry_frame.frame_bgr)
+                if not hud_check.is_clean_hud and verify_entry(ctx, entry_frame):
+                    return entry_frame, ""
         return None, "点击居中设施右圆钮后未命中子场景正交进场锚点"
 
     return entry_frame, ""

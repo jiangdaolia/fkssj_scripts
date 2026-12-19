@@ -386,6 +386,20 @@ class SystemRuntimeClock:
             if reason is not None:
                 raise OperationInterruptedError(reason, signal_kind=reason)
 
+        if self._sleep_fn is time.sleep and self._monotonic_fn is time.monotonic:
+            # 真机墙钟按目标截止时刻收口，避免每 50ms 切片内 interrupt_check() 开销把 0.6s 叠加膨胀成 1.5~3s
+            deadline = start + remaining
+            while True:
+                left = deadline - self.monotonic()
+                if left <= 1e-9:
+                    break
+                self._sleep_fn(min(step, left))
+                if interrupt_check is not None:
+                    reason = interrupt_check()
+                    if reason is not None:
+                        raise OperationInterruptedError(reason, signal_kind=reason)
+            return max(0.0, self.monotonic() - start)
+
         while remaining > 1e-9:
             dt = min(step, remaining)
             self._sleep_fn(dt)
@@ -421,6 +435,19 @@ class SystemRuntimeClock:
             reason = interrupt_check()
             if reason is not None:
                 raise OperationInterruptedError(reason, signal_kind=reason)
+
+        if self._monotonic_fn is time.monotonic:
+            deadline = start + remaining
+            while True:
+                left = deadline - self.monotonic()
+                if left <= 1e-9:
+                    break
+                await asyncio.sleep(min(step, left))
+                if interrupt_check is not None:
+                    reason = interrupt_check()
+                    if reason is not None:
+                        raise OperationInterruptedError(reason, signal_kind=reason)
+            return max(0.0, self.monotonic() - start)
 
         while remaining > 1e-9:
             dt = min(step, remaining)

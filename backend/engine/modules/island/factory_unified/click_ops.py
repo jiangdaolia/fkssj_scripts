@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -110,6 +110,8 @@ class _FactoryRingNavigator:
         loop_direction: str,
         proj: SchedulingProjection,
         ring_order: Sequence[str] = (),
+        on_after_claim: Callable[["_FactoryRingNavigator"], None] | None = None,
+        on_pass_building: Callable[["_FactoryRingNavigator"], None] | None = None,
     ) -> None:
         self.ctx = ctx
         self.frame: CapturedFrame = initial_frame
@@ -120,6 +122,9 @@ class _FactoryRingNavigator:
         self.proj = proj
         self.ring_order: list[str] = list(ring_order)
         self.preempted: bool = False
+        self._on_after_claim = on_after_claim
+        self._on_pass_building = on_pass_building
+        self._in_pass_callback: bool = False
 
     def set_ring_order(self, ring_order: Sequence[str]) -> None:
         """更新沿 `self.loop_direction` 步进观测到的最新工厂环顺序。"""
@@ -135,19 +140,39 @@ class _FactoryRingNavigator:
             return bool(policy.collect_enabled)
         return bool(self.proj.factory.gain_enabled)
 
-    def claim_visible_bubble(self) -> None:
+    def claim_visible_bubble(self) -> bool:
         fac = _fac_module()
         if self.building is None:
-            return
+            return False
+        prev_frame = self.frame
         updated = fac._claim_visible_bubble_before_leave_fac(
             self.ctx,
-            self.frame,
+            prev_frame,
             official_name=self.building,
             collect_allowed=self._collect_allowed_for(self.building),
             label_prefix="task_produce",
         )
-        if updated is not None:
+        if updated is not None and updated is not prev_frame:
             self.frame = updated
+            if self._on_after_claim is not None:
+                bubble_still_present = False
+                if getattr(self.ctx, "ports", None) is not None:
+                    post_claim_text = "".join(
+                        line.text
+                        for line in ocr_roi(
+                            self.ctx,
+                            updated,
+                            fac.FACTORY_CLAIMABLE_ROI,
+                            roi_name="factory_claimable",  # type: ignore[arg-type]
+                        )
+                    )
+                    bubble_still_present = (
+                        "可领取" in post_claim_text or "领取" in post_claim_text
+                    )
+                if not bubble_still_present:
+                    self._on_after_claim(self)
+            return True
+        return False
 
     def step_once(
         self,
@@ -232,6 +257,18 @@ class _FactoryRingNavigator:
                     return False
             if self.building == target_building:
                 return True
+            if (
+                self.building is not None
+                and self._on_pass_building is not None
+                and not self._in_pass_callback
+            ):
+                self._in_pass_callback = True
+                try:
+                    self._on_pass_building(self)
+                finally:
+                    self._in_pass_callback = False
+                if self.preempted:
+                    return False
         return self.building == target_building
 
 

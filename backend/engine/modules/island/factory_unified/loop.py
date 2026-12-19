@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -32,6 +32,9 @@ from backend.engine.factory_progress_ledger import (
     decay_slot1_remaining_s,
     estimate_queue_known_remaining_s,
     project_building_progress,
+)
+from backend.engine.modules.island._factory_stock_scan import (
+    refresh_building_stock_after_claim,
 )
 from backend.engine.modules.island._supply_helpers import (
     capture_frame,
@@ -177,6 +180,24 @@ def _run_step1_ring_pass(
                 if bubble_cleared or stock_delta > 0:
                     claimed_freed = True
                     runtime.any_claimed_freed = True
+                    bldg_recipes_claim = fac.ordered_recipes_for_building(
+                        runtime.ctx.recipes, official_name
+                    )
+                    refreshed_frame, _refreshed_map, _refreshed_cap = (
+                        refresh_building_stock_after_claim(
+                            runtime.ctx,
+                            post_claim_frame,
+                            official_name=official_name,
+                            ordered_recipes=bldg_recipes_claim,
+                            level=parsed_level,
+                            state=runtime.state,
+                            raw_inventory=runtime.raw_inventory,
+                            label_prefix="task_produce",
+                        )
+                    )
+                    navigator.frame = refreshed_frame
+                    frame = refreshed_frame
+                    persist_factory_progress_state(runtime.ctx, runtime.state)
                     runtime.action_evidences.append(
                         ActionEvidence(
                             kind="factory_produce_claim_freed",
@@ -599,16 +620,20 @@ def _project_non_empty_queue_at(
 
 def _collect_short_non_empty_buildings(
     runtime: UnifiedProduceRuntime,
+    *,
+    exclude_buildings: Collection[str] = (),
 ) -> list[str]:
-    """筛出剩余已知总时长严格 < 5 分钟、不含未知槽且仍有空槽的非空常规厂（按巡检序）。"""
+    """筛出剩余已知总时长 <= 5 分钟、不含未知槽且仍有空槽的非空常规厂（按巡检序）。"""
     now_ms = runtime.ctx.now_ms()
+    excluded = set(exclude_buildings)
     order_hint = list(runtime.visited_order) + [
         b for b in sorted(runtime.non_empty_buildings) if b not in runtime.visited_order
     ]
     out: list[str] = []
     for bldg in order_hint:
         if (
-            bldg not in runtime.non_empty_buildings
+            bldg in excluded
+            or bldg not in runtime.non_empty_buildings
             or bldg in runtime.empty_buildings
             or bldg in EXCLUDED_REGULAR_FACTORY_BUILDINGS
             or bldg in runtime.disabled_set
@@ -616,9 +641,13 @@ def _collect_short_non_empty_buildings(
         ):
             continue
         snap = _project_non_empty_queue_at(runtime, bldg, now_ms)
-        if snap is None or len(snap.remaining_slots) >= DEFAULT_QUEUE_CAPACITY:
+        if (
+            snap is None
+            or not snap.remaining_slots
+            or len(snap.remaining_slots) >= DEFAULT_QUEUE_CAPACITY
+        ):
             continue
-        if snap.has_unknown_slot or snap.known_remaining_s >= DEFAULT_MIN_BATCH_DURATION_S:
+        if snap.has_unknown_slot or snap.known_remaining_s > DEFAULT_MIN_BATCH_DURATION_S:
             continue
         out.append(bldg)
     return out
@@ -629,21 +658,27 @@ def _run_step3_building_production_cycles(
     navigator: _FactoryRingNavigator,
     *,
     short_non_empty_buildings: Sequence[str] | None = None,
+    include_empty: bool = True,
+    exhausted_short_out: set[str] | None = None,
 ) -> None:
-    """第 3 步：短剩余（< 5 分钟）非空厂优先续排，随后空厂动态选品循环（>5 分钟 / 已知 0 等待 / 首次等 5s / 按消耗门控回补）。"""
+    """第 3 步：短剩余（<= 5 分钟）非空厂优先续排，随后空厂动态选品循环（>5 分钟 / 已知 0 等待 / 首次等 5s / 按消耗门控回补）。"""
     fac = _fac_module()
     short_non_empty = (
         list(short_non_empty_buildings)
         if short_non_empty_buildings is not None
         else _collect_short_non_empty_buildings(runtime)
     )
-    candidate_empty = [
-        b
-        for b in runtime.empty_buildings
-        if b not in EXCLUDED_REGULAR_FACTORY_BUILDINGS
-        and b not in runtime.disabled_set
-        and not runtime.ctx.degradation.is_building_degraded(b)
-    ]
+    candidate_empty = (
+        [
+            b
+            for b in runtime.empty_buildings
+            if b not in EXCLUDED_REGULAR_FACTORY_BUILDINGS
+            and b not in runtime.disabled_set
+            and not runtime.ctx.degradation.is_building_degraded(b)
+        ]
+        if include_empty
+        else []
+    )
     ordered_empty = order_empty_buildings_for_production(
         candidate_empty,
         recipes=runtime.ctx.recipes,
@@ -714,6 +749,8 @@ def _run_step3_building_production_cycles(
             daily_known_durations_s=known_durs_pre,
         )
         if pre_decision is None:
+            if not is_empty_target and exhausted_short_out is not None:
+                exhausted_short_out.add(bldg)
             continue
 
         if not navigator.navigate_to(
@@ -737,9 +774,10 @@ def _run_step3_building_production_cycles(
             enter_snap = _project_non_empty_queue_at(runtime, bldg, now_enter_ms)
             if (
                 enter_snap is None
+                or not enter_snap.remaining_slots
                 or enter_snap.has_unknown_slot
                 or len(enter_snap.remaining_slots) >= DEFAULT_QUEUE_CAPACITY
-                or enter_snap.known_remaining_s >= DEFAULT_MIN_BATCH_DURATION_S
+                or enter_snap.known_remaining_s > DEFAULT_MIN_BATCH_DURATION_S
             ):
                 continue
             queued_slots_this_bldg = list(enter_snap.remaining_slots)
@@ -1071,6 +1109,9 @@ def _run_step3_building_production_cycles(
                 break
 
         # ── 本厂排完收尾 ─────────────────────────────────────────────
+        if not is_empty_target and occupied_slots <= initial_occupied_slots:
+            if exhausted_short_out is not None:
+                exhausted_short_out.add(bldg)
         if occupied_slots > initial_occupied_slots:
             now_end_ms = runtime.ctx.now_ms()
             if slot1_anchor_ms is not None and slot1_rem_this_bldg is not None:
@@ -1217,6 +1258,67 @@ async def execute_unified_factory_produce(
         if isinstance(snap_fact_val, Mapping)
         else ()
     )
+    def _handle_after_claim(nav: _FactoryRingNavigator) -> None:
+        bldg_name = nav.building
+        if not bldg_name:
+            return
+        bldg_recipes = fac.ordered_recipes_for_building(runtime.ctx.recipes, bldg_name)
+        refreshed_frame, _refreshed_map, _refreshed_cap = (
+            refresh_building_stock_after_claim(
+                runtime.ctx,
+                nav.frame,
+                official_name=bldg_name,
+                ordered_recipes=bldg_recipes,
+                level=nav.level,
+                state=runtime.state,
+                raw_inventory=runtime.raw_inventory,
+                label_prefix="task_produce",
+            )
+        )
+        nav.frame = refreshed_frame
+        persist_factory_progress_state(runtime.ctx, runtime.state)
+
+    def _handle_pass_building(nav: _FactoryRingNavigator) -> None:
+        cur_bldg = nav.building
+        if (
+            not cur_bldg
+            or cur_bldg in EXCLUDED_REGULAR_FACTORY_BUILDINGS
+            or cur_bldg in runtime.disabled_set
+            or cur_bldg in runtime.slot1_blocked_buildings
+            or runtime.ctx.degradation.is_building_degraded(cur_bldg)
+            or runtime.preempted_now
+            or runtime.no_change_limit_hit
+        ):
+            return
+        policy = runtime.fac_proj.get_building(cur_bldg)
+        produce_allowed = (
+            policy.produce_enabled
+            if policy is not None
+            else runtime.fac_proj.produce_enabled
+        )
+        if not produce_allowed:
+            return
+        # 路过时先顺手收取可见气泡（收起后自动触发 _handle_after_claim 更新该厂库存）
+        claimed_bubble = nav.claim_visible_bubble()
+        # 已知非空厂若未实际收掉气泡，绝不因队列 OCR 瞬时漏读误改成空厂
+        if cur_bldg in runtime.non_empty_buildings and not claimed_bubble:
+            return
+        if fac._observed_queue_occupied_fac(runtime.ctx, nav.frame) != 0:
+            return
+        if cur_bldg not in runtime.empty_buildings:
+            runtime.empty_buildings.append(cur_bldg)
+        runtime.non_empty_buildings.discard(cur_bldg)
+        runtime.free_slots_by_building[cur_bldg] = DEFAULT_QUEUE_CAPACITY
+        crafted_n, pass_consumed, _pass_prod, _pass_blocked = (
+            top_up_empty_building_instants(runtime, cur_bldg, nav)
+        )
+        if crafted_n > 0:
+            runtime.enqueue_consumed_other_empty_refills(
+                pass_consumed, current_building=cur_bldg
+            )
+        if cur_bldg in runtime.pending_refill_empty_buildings:
+            runtime.pending_refill_empty_buildings.remove(cur_bldg)
+
     navigator = _FactoryRingNavigator(
         ctx,
         initial_frame=initial_entry_p[0],
@@ -1226,6 +1328,8 @@ async def execute_unified_factory_produce(
         loop_direction=fac._factory_loop_direction(ctx),
         proj=proj,
         ring_order=initial_ring_order,
+        on_after_claim=_handle_after_claim,
+        on_pass_building=_handle_pass_building,
     )
 
     # 第 1 步：一圈遍历（收成品 + 非空厂接管 + 空厂初始秒产补满 + 选种/兵工厂）
@@ -1244,14 +1348,33 @@ async def execute_unified_factory_produce(
     ):
         drain_consumed_empty_instant_refills(runtime, navigator)
 
-    # 第 3 步：短剩余（< 5 分钟）非空厂优先续排 + 空厂动态选品循环（>5 分钟 / 已知 0 等待 / 首次等 5s / 按消耗门控回补）
+    # 第 3 步：短剩余（<= 5 分钟）非空厂优先续排 + 空厂动态选品循环（>5 分钟 / 已知 0 等待 / 首次等 5s / 按消耗门控回补）
     if not runtime.preempted_now and not runtime.no_change_limit_hit:
+        exhausted_short: set[str] = set()
         short_non_empty_buildings = _collect_short_non_empty_buildings(runtime)
         if runtime.empty_buildings or short_non_empty_buildings:
             _run_step3_building_production_cycles(
                 runtime,
                 navigator,
                 short_non_empty_buildings=short_non_empty_buildings,
+                include_empty=True,
+                exhausted_short_out=exhausted_short,
+            )
+        # 退出前尾轮复检：把排产流逝期间新跌入 <= 5 分钟且仍有空槽的非空厂补产至超过 5 分钟，保障唤醒时间 > 5 分钟
+        for _tail_round in range(2):
+            if runtime.preempted_now or runtime.no_change_limit_hit:
+                break
+            tail_short = _collect_short_non_empty_buildings(
+                runtime, exclude_buildings=exhausted_short
+            )
+            if not tail_short:
+                break
+            _run_step3_building_production_cycles(
+                runtime,
+                navigator,
+                short_non_empty_buildings=tail_short,
+                include_empty=False,
+                exhausted_short_out=exhausted_short,
             )
 
     # 第 4 步：收工退出与定点唤醒

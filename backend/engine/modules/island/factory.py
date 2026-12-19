@@ -80,6 +80,7 @@ from backend.engine.modules.island._factory_slot1_drain import (
     probe_and_drain_non_empty_slot1,
 )
 from backend.engine.modules.island._factory_stock_scan import (
+    refresh_building_stock_after_claim,
     scan_factory_green_cells_with_badge_digits,
 )
 from backend.engine.modules.island._supply_helpers import (
@@ -2517,6 +2518,24 @@ class FactoryCollectTask(BaseAutonomousTask):
             slot1_remaining_s: float | None = None
             slot_items: list[str | None] | None = None
             bldg_in_progress: dict[str, int] = {}
+            post_claim_refreshed_items: set[str] = set()
+            post_claim_stock_cap: int | None = None
+            if claimed_finished:
+                frame, refreshed_map, post_claim_stock_cap = (
+                    refresh_building_stock_after_claim(
+                        ctx,
+                        frame,
+                        official_name=official_name,
+                        ordered_recipes=ordered_bldg_recipes,
+                        level=level,
+                        state=state,
+                        raw_inventory=stock_accum,
+                        label_prefix="task_collect",
+                        bldg_stock=bldg_stock,
+                    )
+                )
+                post_claim_refreshed_items.update(refreshed_map.keys())
+                green_cells = detect_unlocked_green_recipe_cells(frame.frame_bgr)
 
             from backend.engine.modules.island.factory_unified.collect_instant_ops import (
                 probe_collect_pre_queue_and_top_up_empty,
@@ -2548,10 +2567,14 @@ class FactoryCollectTask(BaseAutonomousTask):
             )
             frame = pre_probe.frame
             latest_panel_frame = pre_probe.frame
-            bldg_stock_cap: int | None = pre_probe.observed_stock_cap
+            bldg_stock_cap: int | None = (
+                pre_probe.observed_stock_cap
+                if pre_probe.observed_stock_cap is not None
+                else post_claim_stock_cap
+            )
             pre_templates = pre_probe.pre_templates
             pre_unlocked_from_green = pre_probe.pre_unlocked_from_green
-            instant_inspected_items = pre_probe.instant_inspected_items
+            instant_inspected_items = set(pre_probe.instant_inspected_items) | post_claim_refreshed_items
             c_inst_did = pre_probe.did_instant_topup
             no_change_attempts += pre_probe.no_change_count
             if pre_probe.preempted:
@@ -4539,6 +4562,7 @@ def _batch_instant_craft_in_place_fac(
         )
         obs_ings_merged: dict[str, int] = dict(obs_ings_first)
 
+        claimed_any_this_round = bool(claimed_once)
         round_expected_stock = min(desired_stock, cur_stock + sent_clicks * yield_per)
         # 若复核未达到本轮应达库存且可领取气泡仍有晚落地成品，先再领 1 次并复读真值（避免白多点生产）
         if (
@@ -4562,6 +4586,7 @@ def _batch_instant_craft_in_place_fac(
                     settle_s=claim_settle_s,
                 )
                 if claimed_again:
+                    claimed_any_this_round = True
                     latest_frame = recheck_frame
                     stock_recheck, obs_ings_recheck, obs_cap_recheck = (
                         read_detail_card_snapshot(ctx, recheck_frame, node)
@@ -4612,7 +4637,30 @@ def _batch_instant_craft_in_place_fac(
             obs_ings=obs_ings_merged,
             raw_inventory=working_inventory,
         )
-        if round_delta > 0 and state is not None:
+        if claimed_any_this_round and state is not None:
+            latest_frame, _refreshed_after_claim, post_cap = (
+                refresh_building_stock_after_claim(
+                    ctx,
+                    latest_frame,
+                    official_name=official_name,
+                    ordered_recipes=ordered_recipes_for_building(
+                        ctx.recipes, official_name
+                    ),
+                    level=None,
+                    state=state,
+                    raw_inventory=working_inventory,
+                    label_prefix=label_prefix,
+                    pre_inspected_items=(node.item,),
+                    allow_detail_fallback=False,
+                )
+            )
+            if observed_stock_cap_ref is not None and post_cap is not None:
+                if (
+                    observed_stock_cap_ref[0] is None
+                    or post_cap > observed_stock_cap_ref[0]
+                ):
+                    observed_stock_cap_ref[0] = post_cap
+        if (round_delta > 0 or claimed_any_this_round) and state is not None:
             persist_factory_progress_state(ctx, state)
 
         cur_stock = (
