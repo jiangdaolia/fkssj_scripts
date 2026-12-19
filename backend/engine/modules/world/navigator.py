@@ -283,6 +283,18 @@ class WorldNavigator:
             _io.click(ctx, pt, label=label)
             clicks.append(label)
             steps.append(f"{frame_id}->{key}")
+            if key == "world_to_base" and _io.settle_s(ctx) > 0.0:
+                # 实机世界大地图切回主城基地过场动画约 0.8~1.5s，先只读轮询确认切回再决定是否重击
+                for _ in range(3):
+                    probe = _io.capture(ctx)
+                    if _io.is_clean_hud(ctx, probe):
+                        return WithdrawReport(
+                            clean=True,
+                            clicks=tuple(clicks),
+                            last_frame_id=probe.frame_id,
+                            steps=tuple(steps),
+                        )
+                    _io.sleep_hard_interruptible(ctx, max(_io.settle_s(ctx), 0.4))
         return WithdrawReport(
             clean=False,
             clicks=tuple(clicks),

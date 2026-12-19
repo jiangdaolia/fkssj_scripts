@@ -576,7 +576,16 @@ class WorldFleetService:
         _io.click(ctx, verified.depart_pt, label=label)
         clicks.append(label)
         after = _io.capture(ctx)
-        if self.read_fleet_select(ctx, after, refresh_cache=False) is not None:
+        still_open = self.read_fleet_select(ctx, after, refresh_cache=False) is not None
+        if still_open and _io.settle_s(ctx) > 0.0:
+            # 实机选队弹窗关闭动画耗时 ~0.5~0.8s，最多稳态重抓 3 拍确认跃迁，避免已扣油出征被误判未关窗
+            for _ in range(3):
+                _io.sleep_hard_interruptible(ctx, max(_io.settle_s(ctx), 0.35))
+                after = _io.capture(ctx)
+                still_open = self.read_fleet_select(ctx, after, refresh_cache=False) is not None
+                if not still_open:
+                    break
+        if still_open:
             return DispatchOutcome(
                 dispatched=False,
                 reason="点击出征后选择舰队弹窗仍在，未观测到状态跃迁",

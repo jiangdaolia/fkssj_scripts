@@ -392,3 +392,27 @@ def test_dispatch_retries_fleet_select_open_when_dialog_animates_late() -> None:
     rig.ctx.tuning = replace(rig.ctx.tuning, post_click_settle_s=0.05)
     outcome = WorldFleetService().dispatch(rig.ctx, DispatchMission(kind=DispatchKind.NON_COMBAT))
     assert outcome.dispatched is True
+
+
+def test_dispatch_polls_until_fleet_select_closes_after_depart_click() -> None:
+    """实机回归：点击「出征」后选队弹窗关闭动画慢半拍（首帧仍见选队窗、第 2 帧才关闭回大地图），
+    须稳态重抓确认跃迁并回报 `dispatched=True`，绝不误判失败。"""
+    from dataclasses import replace
+
+    rig = _rig({"fs": ((C, U), ROWS_TWO_IDLE, "788182/500")}, start="fs")
+    orig_cap = rig.bundle.window.capture_frame
+    post_depart = {"n": 0}
+
+    def _lagging_close_cap():
+        if _depart_clicked(rig):
+            post_depart["n"] += 1
+            if post_depart["n"] >= 2 and rig.screen is not None:
+                rig.screen.jump_to(WORLD_FRAME)
+        return orig_cap()
+
+    rig.bundle.window.capture_frame = _lagging_close_cap  # type: ignore[method-assign]
+    rig.ctx.tuning = replace(rig.ctx.tuning, post_click_settle_s=0.05)
+    outcome = WorldFleetService().dispatch(rig.ctx, DispatchMission(kind=DispatchKind.NON_COMBAT))
+    assert outcome.dispatched is True
+    assert outcome.evidence is not None
+    assert outcome.evidence.meta["gasolineBefore"] == 788_182

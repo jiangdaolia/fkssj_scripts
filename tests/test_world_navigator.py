@@ -171,3 +171,26 @@ def test_enter_fails_only_after_two_consecutive_unverified_attempts_on_base() ->
     assert entry.origin == "base"
     assert rig.clicks == [RADAR_SHORTCUT_PT, RADAR_SHORTCUT_PT]
     assert entry.result.meta.get("attempts") == 2
+
+
+def test_withdraw_waits_for_world_to_base_transition_before_reclicking() -> None:
+    """实机回归：点击 `world_to_base` 后切回主城过场动画耗时 ~1s（首帧仍在世界、第 2 拍才出现干净 HUD），
+    须稳态轮询收敛，仅点一次回基地按钮即 clean=True，不连点误触发 `exit_gate` 降级。"""
+    from dataclasses import replace
+
+    rig = build_world_rig(frames=FRAMES, start="world")
+    orig_cap = rig.bundle.window.capture_frame
+    post_click = {"n": 0}
+
+    def _delayed_hud_cap():
+        if rig.clicks:
+            post_click["n"] += 1
+            if post_click["n"] >= 2 and rig.screen is not None:
+                rig.screen.jump_to("base")
+        return orig_cap()
+
+    rig.bundle.window.capture_frame = _delayed_hud_cap  # type: ignore[method-assign]
+    rig.ctx.tuning = replace(rig.ctx.tuning, post_click_settle_s=0.05)
+    report = WorldNavigator().withdraw(rig.ctx)
+    assert report.clean is True
+    assert report.clicks == ("world_nav:withdraw:world_to_base",)
