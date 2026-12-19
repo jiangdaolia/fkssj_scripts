@@ -55,8 +55,14 @@ const val = computed({
   },
 })
 
+const lockedSwitchValue = computed(() => Boolean(props.field.lockedValue ?? true))
+
 const switchChecked = computed(() =>
-  isLockedSwitch.value ? Boolean(props.field.lockedValue ?? true) : Boolean(val.value)
+  isLockedSwitch.value ? lockedSwitchValue.value : Boolean(val.value)
+)
+
+const lockedBadgeText = computed(() =>
+  lockedSwitchValue.value ? '已锁定开启' : '已锁定关闭'
 )
 
 function handleSwitchChange(nextVal: any) {
@@ -627,7 +633,7 @@ const currentTrialScore = computed(() => {
           :un-checked-children="props.field.uncheckedLabel"
           @change="handleSwitchChange"
         />
-        <span v-if="isLockedSwitch" class="cf-locked-badge">已锁定开启</span>
+        <span v-if="isLockedSwitch" class="cf-locked-badge">{{ lockedBadgeText }}</span>
       </div>
 
       <!-- 2. interval (ms <-> 分钟) -->

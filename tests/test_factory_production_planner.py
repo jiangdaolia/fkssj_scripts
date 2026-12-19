@@ -729,7 +729,6 @@ def test_non_empty_under_5min_cycle_caps_at_or_under_5min_and_blocks_unknown_or_
         daily_known_durations_s={"长绳": 600.0, "隔热棉": 90.0},
         initial_occupied_slots=1,
         initial_accumulated_s=120.0,
-        cap_total_under_min_batch=True,
     )
     assert [s.item for s in plan.steps] == ["隔热棉", "隔热棉"]
     assert plan.estimated_claim_duration_s == 300.0
@@ -1339,6 +1338,112 @@ def test_plan_wave2_edge_cases_daily_calibration_dedup_and_non_empty_skip() -> N
     assert [s.item for s in plans[2].cycle_plan.steps] == ["超长货"]
     assert plans[2].planned_total_s == 1800.0
     assert plans[2].sort_bucket == 2
+
+
+def test_wave2_sort_bucket_enum_and_no_noop_cap_param() -> None:
+    """PR #184 Standards #4 & #5: Wave2SortBucket IntEnum 导出与清理无操作参数 cap_total_under_min_batch。"""
+    import inspect
+    from enum import IntEnum
+
+    from backend.engine.factory_production_planner import Wave2SortBucket
+
+    assert issubclass(Wave2SortBucket, IntEnum)
+    assert Wave2SortBucket.KNOWN_WITHIN_CAP == 0
+    assert Wave2SortBucket.UNKNOWN_NO_REFERENCE == 1
+    assert Wave2SortBucket.KNOWN_OVER_CAP == 2
+    assert "cap_total_under_min_batch" not in inspect.signature(
+        plan_empty_building_cycle
+    ).parameters
+
+    custom_recipes = {
+        "原木": RecipeNode(item="原木", category="gatherable", gather_method="拾荒"),
+        "短件": RecipeNode(
+            item="短件",
+            category="crafted",
+            building_official="材料厂",
+            duration_seconds=120,
+            ingredients=(("原木", 1),),
+            slot=1,
+        ),
+        "未知无参": RecipeNode(
+            item="未知无参",
+            category="crafted",
+            building_official="金属厂",
+            duration_seconds=None,
+            ingredients=(("原木", 1),),
+            slot=1,
+        ),
+        "长件": RecipeNode(
+            item="长件",
+            category="crafted",
+            building_official="建材厂",
+            duration_seconds=600,
+            ingredients=(("原木", 1),),
+            slot=1,
+        ),
+    }
+    plans = plan_wave2_buildings(
+        [
+            Wave2BuildingSnapshot("材料厂", is_empty=True),
+            Wave2BuildingSnapshot("金属厂", is_empty=True),
+            Wave2BuildingSnapshot("建材厂", is_empty=True),
+        ],
+        recipes=custom_recipes,
+        keep_stock=10,
+        raw_inventory={"原木": 100},
+        daily_known_durations_s={"短件": 120.0, "长件": 600.0},
+    )
+    by_bldg = {p.building: p for p in plans}
+    assert by_bldg["材料厂"].sort_bucket is Wave2SortBucket.KNOWN_WITHIN_CAP
+    assert by_bldg["金属厂"].sort_bucket is Wave2SortBucket.UNKNOWN_NO_REFERENCE
+    assert by_bldg["建材厂"].sort_bucket is Wave2SortBucket.KNOWN_OVER_CAP
+
+
+def test_plan_wave2_preserves_greedy_deduction_causal_order_when_shared_raw_truncates_later_factory() -> None:
+    """PR #184 Spec #6: 共享固定原料耗尽截短后选厂时，返回顺序必须与贪心扣料因果顺序完全一致（绝不事后重排倒挂）。"""
+    # 反例：共享固定原料 原木=10
+    # - 厂 A（材料厂）：每件 60s、耗 原木=2、缺口 4 件 -> 轮1 排 4 件（240s，耗 8 原木，剩 2 原木），环距 0
+    # - 厂 B（建材厂）：每件 120s、耗 原木=2、缺口 5 件 -> 轮1 若先排会排 2 件（240s），环距 1 > 0
+    # 贪心轮1 必先选厂 A（240s, dist=0），扣掉 8 原木后仅剩 2 原木；
+    # 贪心轮2 厂 B 因余料仅剩 2 原木被截短为 1 件（120s）。
+    # 若事后按 planned_total_s 重排，会把 120s 的厂 B 翻到 240s 的厂 A 之前，造成实机因果倒挂！
+    custom_recipes = {
+        "原木": RecipeNode(item="原木", category="gatherable", gather_method="拾荒"),
+        "品A": RecipeNode(
+            item="品A",
+            category="crafted",
+            building_official="材料厂",
+            duration_seconds=60,
+            ingredients=(("原木", 2),),
+            slot=1,
+        ),
+        "品B": RecipeNode(
+            item="品B",
+            category="crafted",
+            building_official="建材厂",
+            duration_seconds=120,
+            ingredients=(("原木", 2),),
+            slot=1,
+        ),
+    }
+    plans = plan_wave2_buildings(
+        [
+            Wave2BuildingSnapshot("材料厂", is_empty=True),
+            Wave2BuildingSnapshot("建材厂", is_empty=True),
+        ],
+        recipes=custom_recipes,
+        keep_stock=10,
+        raw_inventory={"原木": 10, "品A": 6, "品B": 5},
+        daily_known_durations_s={"品A": 60.0, "品B": 120.0},
+        ring_order=["材料厂", "建材厂"],
+        current_building="材料厂",
+    )
+    assert [p.building for p in plans] == ["材料厂", "建材厂"]
+    assert len(plans[0].cycle_plan.steps) == 4
+    assert plans[0].planned_total_s == 240.0
+    assert len(plans[1].cycle_plan.steps) == 1
+    assert plans[1].planned_total_s == 120.0
+
 
 
 

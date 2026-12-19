@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from collections.abc import Collection
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from backend.engine.factory_production_planner import (
     DEFAULT_QUEUE_CAPACITY,
@@ -30,7 +30,6 @@ from backend.engine.factory_progress_ledger import (
     DEFAULT_ENTRY_EMPTY_THRESHOLD_S,
     DEFAULT_MIN_BATCH_DURATION_S,
     DEFAULT_MISSING_COUNTDOWN_FALLBACK_S,
-    classify_entry_queue_snapshot,
     compute_queue_next_claim_at_ms,
     estimate_queue_known_remaining_s,
     project_building_progress,
@@ -48,15 +47,12 @@ from backend.engine.modules.island.factory_unified.click_ops import (
     _click_queue_single_no_probe,
     _expand_queue_slots,
     _observe_building_panel_queue,
+    resolve_entry_queue_under_5s,
 )
 from backend.engine.modules.island.factory_unified.instant_ops import (
     top_up_empty_building_instants,
 )
 from backend.engine.modules.island.factory_unified.runtime import UnifiedProduceRuntime
-from backend.engine.modules.island.factory_unified.wave1 import (
-    _credit_dequeued_items,
-    _poll_wait_queue_drain_5s,
-)
 
 _DURATION_EPSILON_S: float = 1e-9
 
@@ -239,16 +235,119 @@ def _pop_next_wave2_plan(
     ring_order: list[str],
     current_building: str | None,
 ) -> Wave2BuildingPlan:
-    """严格按 `(sort_bucket, sort_duration_s)` 从短到长取下一座厂，同档同长按当前实时双向环距破平。"""
+    """严守离线规划因果序：仅在队首连续同档同长平局组内按实时双向环距破平，绝不越序倒挂扣料因果。"""
+    head = remaining[0]
+    head_tier = (head.sort_bucket, round(head.sort_duration_s, 6))
     best_idx = 0
-    best_key: tuple[int, float, int, str] | None = None
+    best_key: tuple[int, str] | None = None
     for idx, plan in enumerate(remaining):
+        if (plan.sort_bucket, round(plan.sort_duration_s, 6)) != head_tier:
+            break
         dist = compute_ring_shortest_distance(ring_order, current_building, plan.building)
-        key = (plan.sort_bucket, round(plan.sort_duration_s, 6), dist, plan.building)
+        key = (dist, plan.building)
         if best_key is None or key < best_key:
             best_key = key
             best_idx = idx
     return remaining.pop(best_idx)
+
+
+def _dispatch_wave2_click_outcome(
+    runtime: UnifiedProduceRuntime,
+    navigator: _FactoryRingNavigator,
+    *,
+    bldg: str,
+    decision: Any,
+    node: Any,
+    bldg_scroll: dict[str, bool],
+    bldg_skipped_items: set[str],
+    outcome: str,
+    ev: Any,
+    post_frame: Any,
+) -> tuple[Literal["continue", "continue_reset_sel", "break", "return", "queued"], int]:
+    """统一分发 Wave 2 分支 A（未知第 1 槽探测）与分支 B（已知非秒产直排）的点击 outcome。
+
+    集中处理抢占、预留礼让、缺料/满仓动态回退、队满、无变化及 `crafted_instant` 晋升后原地补秒产；
+    补秒产后同步校验 `slot1_blocked_buildings` / `empty_buildings`，若他项触发自愈降级塞住队首则
+    立即返回 `"return"` 退出空厂续排，保留动态账本槽 1。
+    """
+    fac = _fac_module()
+    navigator.frame = post_frame
+
+    if outcome == "preempted":
+        runtime.preempted_now = True
+        return "break", 0
+    if outcome == "reserved_yield":
+        bldg_skipped_items.add(decision.item)
+        return "continue", 0
+    if outcome in (
+        "stock_cap",
+        "shortage_modal",
+        "shortage",
+        "already_satisfied",
+    ):
+        if outcome == "stock_cap":
+            runtime.stock_capped_hit.add(decision.item)
+        elif outcome == "shortage_modal":
+            runtime.shortage_items_hit.add(decision.item)
+            runtime.shortage_modal_items_hit.add(decision.item)
+        elif outcome == "shortage":
+            runtime.shortage_items_hit.add(decision.item)
+        # 保障 #1：绝不放弃整厂，跳过该品动态回退挑选下一个可造非秒产
+        bldg_skipped_items.add(decision.item)
+        return "continue", 0
+    if outcome == "queue_full":
+        runtime.free_slots_by_building[bldg] = 0
+        return "break", 0
+    if outcome == "no_change":
+        if runtime.record_no_change():
+            return "break", 0
+        return "continue", 0
+
+    runtime.consecutive_no_change = 0
+    if ev is not None:
+        runtime.action_evidences.append(ev)
+    fac._deduct_ingredients_fac(node, runtime.raw_inventory)
+    produced = max(1, node.yield_per_batch)
+
+    if outcome == "crafted_instant":
+        runtime.raw_inventory[decision.item] = (
+            runtime.raw_inventory.get(decision.item, 0) + produced
+        )
+        runtime.record_instant_production(bldg, decision.item, produced)
+        runtime.effective_instant_items.add(decision.item)
+        runtime.effective_instant_items.update(
+            runtime.state.permanent.permanent_instant_items
+        )
+        if decision.item not in runtime.prior_observed:
+            runtime.newly_observed_instant.add(decision.item)
+            b_res_cur = runtime.ensure_building_result(bldg)
+            if decision.item not in b_res_cur.newly_observed_instant_items:
+                runtime.update_building_result(
+                    bldg,
+                    newly_observed_instant_items=(
+                        *b_res_cur.newly_observed_instant_items,
+                        decision.item,
+                    ),
+                )
+        # 保障 #2：晋升永久秒产后原地补满本厂秒产（0 气泡、0 跨厂回头）
+        top_up_empty_building_instants(
+            runtime,
+            bldg,
+            navigator,
+            scroll_state=bldg_scroll,
+            already_selected_item=decision.item,
+        )
+        # 若补秒产期间他项触发自愈降级或阻塞队首，立即按非空/受阻态退出，保留账本槽 1（不以 occupied_slots=0 续排）
+        if (
+            runtime.preempted_now
+            or runtime.no_change_limit_hit
+            or bldg in runtime.slot1_blocked_buildings
+            or bldg not in runtime.empty_buildings
+        ):
+            return "return", produced
+        return "continue_reset_sel", produced
+
+    return "queued", produced
 
 
 def _execute_single_wave2_building(
@@ -309,34 +408,21 @@ def _execute_single_wave2_building(
         runtime.record_building_stock_snapshot(bldg, obs_bldg_stock, obs_bldg_cap)
 
     if obs_occ > 0:
-        raw_obs_slots = _expand_queue_slots(
-            obs_slot_items, obs_in_progress, queue_occupied=obs_occ
-        )
-        cls_slots = [None if s == "__unknown__" else s for s in raw_obs_slots]
-        live_cls = classify_entry_queue_snapshot(
+        live_res = resolve_entry_queue_under_5s(
+            runtime,
+            navigator,
+            templates=templates,
+            slot_items=obs_slot_items,
+            bldg_in_progress=obs_in_progress,
             queue_occupied=obs_occ,
-            queue_slots=cls_slots,
             slot1_remaining_s=obs_slot1_rem_s,
-            daily=runtime.state.daily,
-            permanent_instant_items=runtime.effective_instant_items,
         )
-        if live_cls.classification == "empty":
-            pre_in_prog = dict(obs_in_progress)
-            preempted_w, obs_occ, obs_slot_items, obs_in_progress, obs_slot1_rem_s = (
-                _poll_wait_queue_drain_5s(
-                    runtime,
-                    navigator,
-                    templates=templates,
-                    initial_slot_items=obs_slot_items,
-                    initial_bldg_in_progress=obs_in_progress,
-                    initial_queue_occupied=obs_occ,
-                    initial_slot1_remaining_s=obs_slot1_rem_s,
-                )
-            )
-            if preempted_w:
-                runtime.preempted_now = True
-                return
-            _credit_dequeued_items(runtime, pre_in_prog, obs_in_progress)
+        if live_res.preempted:
+            return
+        obs_occ = live_res.queue_occupied
+        obs_slot_items = live_res.slot_items
+        obs_in_progress = live_res.bldg_in_progress
+        obs_slot1_rem_s = live_res.slot1_remaining_s
 
     if obs_occ == 0:
         # 现场确认为空厂（包括原短剩余非空厂自然完工清空 -> 自动转空厂逻辑！）
@@ -522,74 +608,27 @@ def _execute_single_wave2_building(
                 reserved_inventory=runtime.reserved_inventory,
                 live_calibrated_items=runtime.live_calibrated_items,
             )
-            navigator.frame = post_f
             last_selected_item = decision.item
-
-            if outcome == "preempted":
-                runtime.preempted_now = True
+            directive, produced = _dispatch_wave2_click_outcome(
+                runtime,
+                navigator,
+                bldg=bldg,
+                decision=decision,
+                node=node,
+                bldg_scroll=bldg_scroll,
+                bldg_skipped_items=bldg_skipped_items,
+                outcome=outcome,
+                ev=ev,
+                post_frame=post_f,
+            )
+            if directive == "return":
+                return
+            if directive == "break":
                 break
-            if outcome == "reserved_yield":
-                bldg_skipped_items.add(decision.item)
-                continue
-            if outcome in (
-                "stock_cap",
-                "shortage_modal",
-                "shortage",
-                "already_satisfied",
-            ):
-                if outcome == "stock_cap":
-                    runtime.stock_capped_hit.add(decision.item)
-                elif outcome == "shortage_modal":
-                    runtime.shortage_items_hit.add(decision.item)
-                    runtime.shortage_modal_items_hit.add(decision.item)
-                elif outcome == "shortage":
-                    runtime.shortage_items_hit.add(decision.item)
-                # 保障 #1：绝不放弃整厂，跳过该品动态回退挑选下一个可造非秒产
-                bldg_skipped_items.add(decision.item)
-                continue
-            if outcome == "queue_full":
-                runtime.free_slots_by_building[bldg] = 0
-                break
-            if outcome == "no_change":
-                if runtime.record_no_change():
-                    break
-                continue
-
-            runtime.consecutive_no_change = 0
-            if ev is not None:
-                runtime.action_evidences.append(ev)
-            fac._deduct_ingredients_fac(node, runtime.raw_inventory)
-            produced = max(1, node.yield_per_batch)
-
-            if outcome == "crafted_instant":
-                runtime.raw_inventory[decision.item] = (
-                    runtime.raw_inventory.get(decision.item, 0) + produced
-                )
-                runtime.record_instant_production(bldg, decision.item, produced)
-                runtime.effective_instant_items.add(decision.item)
-                runtime.effective_instant_items.update(
-                    runtime.state.permanent.permanent_instant_items
-                )
-                if decision.item not in runtime.prior_observed:
-                    runtime.newly_observed_instant.add(decision.item)
-                    b_res_cur = runtime.ensure_building_result(bldg)
-                    if decision.item not in b_res_cur.newly_observed_instant_items:
-                        runtime.update_building_result(
-                            bldg,
-                            newly_observed_instant_items=(
-                                *b_res_cur.newly_observed_instant_items,
-                                decision.item,
-                            ),
-                        )
-                # 保障 #2：晋升永久秒产后原地补满本厂秒产（0 气泡、0 跨厂回头），随后 continue 继续挑选非秒产！
-                top_up_empty_building_instants(
-                    runtime,
-                    bldg,
-                    navigator,
-                    scroll_state=bldg_scroll,
-                    already_selected_item=decision.item,
-                )
+            if directive == "continue_reset_sel":
                 last_selected_item = None
+                continue
+            if directive == "continue":
                 continue
 
             eff_dur = (
@@ -631,73 +670,27 @@ def _execute_single_wave2_building(
             live_calibrated_items=runtime.live_calibrated_items,
             allow_instant_promotion=(occupied_slots == 0),
         )
-        navigator.frame = post_f
         last_selected_item = decision.item
-
-        if outcome == "preempted":
-            runtime.preempted_now = True
+        directive, produced = _dispatch_wave2_click_outcome(
+            runtime,
+            navigator,
+            bldg=bldg,
+            decision=decision,
+            node=node,
+            bldg_scroll=bldg_scroll,
+            bldg_skipped_items=bldg_skipped_items,
+            outcome=outcome,
+            ev=ev,
+            post_frame=post_f,
+        )
+        if directive == "return":
+            return
+        if directive == "break":
             break
-        if outcome == "reserved_yield":
-            bldg_skipped_items.add(decision.item)
-            continue
-        if outcome in (
-            "stock_cap",
-            "shortage_modal",
-            "shortage",
-            "already_satisfied",
-        ):
-            if outcome == "stock_cap":
-                runtime.stock_capped_hit.add(decision.item)
-            elif outcome == "shortage_modal":
-                runtime.shortage_items_hit.add(decision.item)
-                runtime.shortage_modal_items_hit.add(decision.item)
-            elif outcome == "shortage":
-                runtime.shortage_items_hit.add(decision.item)
-            # 保障 #1：原地跳过失败项并按同一优先级动态回退挑选本厂下一个可造非秒产
-            bldg_skipped_items.add(decision.item)
-            continue
-        if outcome == "queue_full":
-            runtime.free_slots_by_building[bldg] = 0
-            break
-        if outcome == "no_change":
-            if runtime.record_no_change():
-                break
-            continue
-
-        runtime.consecutive_no_change = 0
-        if ev is not None:
-            runtime.action_evidences.append(ev)
-        fac._deduct_ingredients_fac(node, runtime.raw_inventory)
-        produced = max(1, node.yield_per_batch)
-
-        if outcome == "crafted_instant":
-            runtime.raw_inventory[decision.item] = (
-                runtime.raw_inventory.get(decision.item, 0) + produced
-            )
-            runtime.record_instant_production(bldg, decision.item, produced)
-            runtime.effective_instant_items.add(decision.item)
-            runtime.effective_instant_items.update(
-                runtime.state.permanent.permanent_instant_items
-            )
-            if decision.item not in runtime.prior_observed:
-                runtime.newly_observed_instant.add(decision.item)
-                b_res_cur2 = runtime.ensure_building_result(bldg)
-                if decision.item not in b_res_cur2.newly_observed_instant_items:
-                    runtime.update_building_result(
-                        bldg,
-                        newly_observed_instant_items=(
-                            *b_res_cur2.newly_observed_instant_items,
-                            decision.item,
-                        ),
-                    )
-            top_up_empty_building_instants(
-                runtime,
-                bldg,
-                navigator,
-                scroll_state=bldg_scroll,
-                already_selected_item=decision.item,
-            )
+        if directive == "continue_reset_sel":
             last_selected_item = None
+            continue
+        if directive == "continue":
             continue
 
         occupied_slots += 1

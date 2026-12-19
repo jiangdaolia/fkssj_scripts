@@ -10,7 +10,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 import math
 from typing import Any
 
@@ -18,14 +18,11 @@ from backend.engine.core.contracts import ActionEvidence
 from backend.engine.factory_production_planner import (
     DEFAULT_QUEUE_CAPACITY,
     plan_empty_building_instant_topups,
-    plan_non_empty_building_instant_slot_fill,
 )
 from backend.engine.factory_progress_bridge import persist_factory_progress_state
 from backend.engine.factory_progress_ledger import (
     BuildingQueueState,
-    classify_entry_queue_snapshot,
     compute_queue_next_claim_at_ms,
-    decay_slot1_remaining_s,
 )
 from backend.engine.modules.island._factory_stock_scan import (
     read_detail_card_truth,
@@ -33,14 +30,16 @@ from backend.engine.modules.island._factory_stock_scan import (
 )
 from backend.engine.modules.island._supply_helpers import (
     capture_frame,
+    ocr_roi,
+    parse_named_counts,
     raise_if_interrupted,
 )
 from backend.engine.modules.island._vision_helpers import sleep_preemptible
 from backend.engine.modules.island.factory_unified.click_ops import (
     _FactoryRingNavigator,
-    _click_queue_single_no_probe,
     _expand_queue_slots,
     _observe_building_panel_queue,
+    resolve_entry_queue_under_5s,
 )
 from backend.engine.modules.island.factory_unified.runtime import UnifiedProduceRuntime
 from backend.engine.recipe_dag import RecipeNode
@@ -428,12 +427,30 @@ def top_up_empty_building_instants(
                             official_name, DEFAULT_QUEUE_CAPACITY - 1
                         ),
                     )
+                    obs_q_map_blk: dict[str, int] = {}
                     if b_frame is not None:
                         obs_occ_blk = max(
                             obs_occ_blk,
                             fac._observed_queue_occupied_fac(runtime.ctx, b_frame),
                         )
-                    blk_slots = tuple([node.item] * min(DEFAULT_QUEUE_CAPACITY, obs_occ_blk))
+                        obs_q_map_blk = parse_named_counts(
+                            ocr_roi(
+                                runtime.ctx,
+                                b_frame,
+                                fac.FACTORY_QUEUE_ROI,
+                                roi_name="factory_queue",  # type: ignore[arg-type]
+                            )
+                        )
+                    if obs_q_map_blk:
+                        blk_slots = _expand_queue_slots(
+                            None,
+                            obs_q_map_blk,
+                            queue_occupied=max(obs_occ_blk, sum(obs_q_map_blk.values())),
+                        )
+                    else:
+                        blk_slots = tuple(
+                            [node.item] * min(DEFAULT_QUEUE_CAPACITY, obs_occ_blk)
+                        )
                     runtime.queue_slots_by_building[official_name] = list(blk_slots)
                     runtime.free_slots_by_building[official_name] = max(
                         0, DEFAULT_QUEUE_CAPACITY - len(blk_slots)
@@ -590,6 +607,29 @@ def top_up_empty_building_instants(
                         )
                         runtime.empty_buildings.discard(official_name)
                         runtime.non_empty_buildings.add(official_name)
+                        runtime.slot1_blocked_buildings.add(official_name)
+                        blk_slots_s = tuple(q_list[:DEFAULT_QUEUE_CAPACITY])
+                        now_blk_s_ms = runtime.ctx.now_ms()
+                        blk_next_claim_s = compute_queue_next_claim_at_ms(
+                            now_ms=now_blk_s_ms,
+                            queue_slots=blk_slots_s,
+                            slot1_remaining_s=None,
+                            daily=runtime.state.daily,
+                            permanent_instant_items=runtime.effective_instant_items,
+                            recipes=runtime.ctx.recipes,
+                        )
+                        runtime.state.dynamic.buildings[official_name] = (
+                            BuildingQueueState(
+                                official_name=official_name,
+                                queue_slots=blk_slots_s,
+                                slot1_remaining_s=None,
+                                recorded_at_ms=now_blk_s_ms,
+                                queue_capacity=DEFAULT_QUEUE_CAPACITY,
+                                level=runtime.building_levels.get(official_name),
+                                next_claim_at_ms=blk_next_claim_s,
+                            )
+                        )
+                        persist_factory_progress_state(runtime.ctx, runtime.state)
                         runtime.record_long_queue(
                             official_name, node.item, produced, is_order=False
                         )
@@ -629,6 +669,7 @@ def top_up_empty_building_instants(
         for item_name in round_clicked_items:
             reported = round_reported_delta.get(item_name, 0)
             before_q = round_before_stock.get(item_name, 0)
+            ocr_verified = item_name in verified_stock
             after_q = verified_stock.get(
                 item_name, runtime.raw_inventory.get(item_name, before_q)
             )
@@ -657,7 +698,9 @@ def top_up_empty_building_instants(
                         frame_id=navigator.frame.frame_id,
                     )
                 )
-            round_actual_growth += max(reported, gross_observed)
+            # 当 OCR 复核已读到该品真实库存（ocr_verified=True）时，严格以真实观测增长 gross_observed
+            # 判定是否 0 增长，禁止用乐观 reported 掩盖真实 0 增长导致空跑满 3 轮。
+            round_actual_growth += gross_observed if ocr_verified else reported
 
         persist_factory_progress_state(runtime.ctx, runtime.state)
 
@@ -682,161 +725,6 @@ def top_up_empty_building_instants(
         runtime.record_building_stock_snapshot(official_name, bldg_snap_stock)
 
     return total_crafted, consumed_total, produced_total, had_unrecoverable_shortage
-
-
-def fill_non_empty_building_instant_slots(
-    runtime: UnifiedProduceRuntime,
-    official_name: str,
-    navigator: _FactoryRingNavigator,
-    *,
-    scroll_state: dict[str, bool] | None = None,
-    allowed_items: Collection[str] | None = None,
-) -> dict[str, int]:
-    """历史兼容辅助：非空厂利用剩余空位补排本厂已知秒产（ADR-0024 主流程已不再调用）。"""
-    fac = _fac_module()
-    cur_slots = runtime.queue_slots_by_building.setdefault(official_name, [])
-    occupied = len(cur_slots)
-    if occupied <= 0 or occupied >= DEFAULT_QUEUE_CAPACITY:
-        return {}
-
-    regular_targets = runtime.current_regular_targets()
-    fill_actions = plan_non_empty_building_instant_slot_fill(
-        official_name,
-        occupied_slots=occupied,
-        recipes=runtime.ctx.recipes,
-        targets=regular_targets,
-        raw_inventory=runtime.raw_inventory,
-        reserved_inventory=runtime.reserved_inventory,
-        in_progress_by_item=runtime.in_progress_by_item,
-        permanent_instant_items=runtime.effective_instant_items,
-        unlocked_items_by_building=runtime.current_unlocked_map() or None,
-        disabled_factories=runtime.disabled_factories,
-        allowed_items=allowed_items,
-        queue_capacity=DEFAULT_QUEUE_CAPACITY,
-        stock_cap=runtime.proj.native_stock_cap,
-    )
-    if not fill_actions:
-        return {}
-
-    bldg_ordered = fac.ordered_recipes_for_building(runtime.ctx.recipes, official_name)
-    local_scroll = scroll_state if scroll_state is not None else {"row3": False}
-    consumed: dict[str, int] = {}
-
-    for action in fill_actions:
-        if (
-            runtime.preempted_now
-            or runtime.no_change_limit_hit
-            or len(cur_slots) >= DEFAULT_QUEUE_CAPACITY
-        ):
-            break
-        node = runtime.ctx.recipes.get(action.item)
-        if node is None:
-            continue
-        slot_idx = fac.resolve_recipe_slot_index(
-            node, ordered_recipes=bldg_ordered, fallback_idx=0
-        )
-        already_sel = False
-        for _ in range(action.quantity):
-            if (
-                runtime.preempted_now
-                or runtime.no_change_limit_hit
-                or len(cur_slots) >= DEFAULT_QUEUE_CAPACITY
-            ):
-                break
-            if runtime.ctx.should_preempt():
-                runtime.preempted_now = True
-                break
-            outcome, _rem_s, ev, post_f = _click_queue_single_no_probe(
-                runtime.ctx,
-                runtime.state,
-                official_name=official_name,
-                node=node,
-                slot_fallback_idx=slot_idx,
-                ordered_recipes=bldg_ordered,
-                scroll_state=local_scroll,
-                already_selected=already_sel,
-                raw_inventory=runtime.raw_inventory,
-                reserved_inventory=runtime.reserved_inventory,
-                live_calibrated_items=runtime.live_calibrated_items,
-                allow_instant_promotion=False,
-            )
-            navigator.frame = post_f
-            already_sel = True
-            if outcome == "preempted":
-                runtime.preempted_now = True
-                break
-            if outcome == "queue_full":
-                runtime.free_slots_by_building[official_name] = 0
-                break
-            if outcome == "reserved_yield":
-                break
-            if outcome in (
-                "stock_cap",
-                "shortage_modal",
-                "shortage",
-                "already_satisfied",
-            ):
-                if outcome == "stock_cap":
-                    runtime.stock_capped_hit.add(node.item)
-                elif outcome == "shortage_modal":
-                    runtime.shortage_items_hit.add(node.item)
-                    runtime.shortage_modal_items_hit.add(node.item)
-                elif outcome == "shortage":
-                    runtime.shortage_items_hit.add(node.item)
-                break
-            if outcome == "no_change":
-                if runtime.record_no_change():
-                    break
-                continue
-
-            runtime.consecutive_no_change = 0
-            if ev is not None:
-                runtime.action_evidences.append(ev)
-            fac._deduct_ingredients_fac(node, runtime.raw_inventory)
-            for ing_name, req_qty in node.ingredients:
-                if req_qty > 0:
-                    consumed[ing_name] = consumed.get(ing_name, 0) + int(req_qty)
-            produced = max(1, node.yield_per_batch)
-            runtime.in_progress_by_item[node.item] = (
-                runtime.in_progress_by_item.get(node.item, 0) + produced
-            )
-            cur_slots.append(node.item)
-            runtime.free_slots_by_building[official_name] = max(
-                0, DEFAULT_QUEUE_CAPACITY - len(cur_slots)
-            )
-            runtime.record_long_queue(official_name, node.item, produced, is_order=False)
-
-    now_fill_ms = runtime.ctx.now_ms()
-    prev_b = runtime.state.dynamic.buildings.get(official_name)
-    slot1_rem = decay_slot1_remaining_s(prev_b, now_fill_ms)
-    prev_next_claim = prev_b.next_claim_at_ms if prev_b is not None else None
-    recomputed_claim = (
-        prev_next_claim
-        if prev_next_claim is not None
-        else compute_queue_next_claim_at_ms(
-            now_ms=now_fill_ms,
-            queue_slots=tuple(cur_slots),
-            slot1_remaining_s=slot1_rem,
-            daily=runtime.state.daily,
-            permanent_instant_items=runtime.effective_instant_items,
-            recipes=runtime.ctx.recipes,
-        )
-    )
-    runtime.state.dynamic.buildings[official_name] = BuildingQueueState(
-        official_name=official_name,
-        queue_slots=tuple(cur_slots),
-        slot1_remaining_s=slot1_rem,
-        recorded_at_ms=now_fill_ms,
-        queue_capacity=DEFAULT_QUEUE_CAPACITY,
-        level=runtime.building_levels.get(official_name),
-        next_claim_at_ms=recomputed_claim,
-    )
-    persist_factory_progress_state(runtime.ctx, runtime.state)
-    runtime.update_building_result(
-        official_name,
-        free_slots_after=runtime.free_slots_by_building.get(official_name, 0),
-    )
-    return consumed
 
 
 def drain_consumed_empty_instant_refills(
@@ -926,7 +814,7 @@ def drain_consumed_empty_instant_refills(
         bldg_ordered = fac.ordered_recipes_for_building(runtime.ctx.recipes, target_bldg)
         (
             obs_frame,
-            _templates,
+            templates,
             _bldg_unlocked,
             slot_items,
             bldg_in_progress,
@@ -946,29 +834,19 @@ def drain_consumed_empty_instant_refills(
         )
         navigator.frame = obs_frame
         if obs_occ > 0:
-            raw_slots = _expand_queue_slots(
-                slot_items, bldg_in_progress, queue_occupied=obs_occ
-            )
-            cls_slots = [None if s == "__unknown__" else s for s in raw_slots]
-            entry_cls = classify_entry_queue_snapshot(
+            entry_res = resolve_entry_queue_under_5s(
+                runtime,
+                navigator,
+                templates=templates,
+                slot_items=slot_items,
+                bldg_in_progress=bldg_in_progress,
                 queue_occupied=obs_occ,
-                queue_slots=cls_slots,
                 slot1_remaining_s=slot1_rem_s,
-                daily=runtime.state.daily,
-                permanent_instant_items=runtime.effective_instant_items,
             )
-            if entry_cls.classification == "empty":
-                if not _wait_queue_empty_no_claim(runtime, navigator, max_polls=12, poll_s=0.5):
-                    if runtime.preempted_now:
-                        break
-                    runtime.empty_buildings.discard(target_bldg)
-                    runtime.non_empty_buildings.add(target_bldg)
-                    runtime.slot1_blocked_buildings.add(target_bldg)
-                    runtime.free_slots_by_building[target_bldg] = max(
-                        0, DEFAULT_QUEUE_CAPACITY - obs_occ
-                    )
-                    continue
-            else:
+            if entry_res.preempted:
+                break
+            obs_occ = entry_res.queue_occupied
+            if obs_occ > 0:
                 runtime.empty_buildings.discard(target_bldg)
                 runtime.non_empty_buildings.add(target_bldg)
                 runtime.slot1_blocked_buildings.add(target_bldg)

@@ -193,4 +193,64 @@ describe('ConfigFieldControl 工厂锁定开关渲染与防关闭拦截 (ADR-002
     expect(getChangeCount()).toBe(1)
     expect(cfg.island.factory.enabled).toBe(true)
   })
+
+  it('lockedValue 为 false 时渲染未选中禁用开关并展示「已锁定关闭」徽标且拦截开启事件', async () => {
+    const cfg = cloneDefaultDesiredConfig()
+    cfg.island.factory.enabled = true
+    const lockedOffField = {
+      ...FIELD_BY_PATH.get('island.factory.gain')!,
+      path: 'island.factory.enabled',
+      locked: true,
+      lockedValue: false,
+    }
+    const root = createMemoryNode('root')
+    let changeCount = 0
+    const app = memoryRenderer.createApp({
+      render: () =>
+        h(ConfigFieldControl, {
+          field: lockedOffField,
+          config: cfg,
+          catalog: DEFAULT_SEED_CATALOG,
+          onChange: () => {
+            changeCount += 1
+          },
+        }),
+    })
+    app.component('ASwitch', StubSwitch)
+    app.component('ATooltip', StubTooltip)
+    for (const tag of [
+      'AModal',
+      'AButton',
+      'AInput',
+      'AInputNumber',
+      'ASelect',
+      'ARadioGroup',
+      'ARadioButton',
+      'ARadio',
+      'ACheckbox',
+      'ACheckboxGroup',
+      'ATag',
+      'AAlert',
+    ]) {
+      app.component(tag, () => null)
+    }
+    app.mount(root)
+    mounted = app
+    await nextTick()
+
+    const switchNode = collectNodes(root).find((n) => n.tag === 'stub-switch')
+    expect(switchNode).toBeTruthy()
+    expect(switchNode!.props.checked).toBe(false)
+    expect(switchNode!.props.disabled).toBe(true)
+
+    const text = collectText(root)
+    expect(text).toContain('已锁定关闭')
+    expect(text).not.toContain('已锁定开启')
+
+    const triggerChange = switchNode!.props.onTriggerChange as (v: boolean) => void
+    triggerChange(true)
+    await nextTick()
+    expect(changeCount).toBe(0)
+    expect(cfg.island.factory.enabled).toBe(true)
+  })
 })

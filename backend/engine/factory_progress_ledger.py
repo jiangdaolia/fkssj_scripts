@@ -566,6 +566,7 @@ def classify_entry_queue_snapshot(
     - 队列占用为 0 且无非空槽名 -> `empty`（`0.0s`）；
     - 第 1 槽倒计时不可读（`None` 或 `< 0`）：
       - 若全部占用槽均已知为永久秒产或当日实测 `0.0s` 秒产 -> `empty`（`0.0s`）；
+      - 若后续已知槽耗时之和已达阈值（`>= empty_threshold_s`）-> 整队剩余下界已达阈值，直接判 `non_empty`（0 等待）；
       - 否则 -> `fallback_probe_5s`（需 5 秒兜底复截）；
     - 第 1 槽倒计时可读（`>= 0`）：
       - 累加 `slot1_remaining_s` 与第 2..N 槽的已知正耗时（永久/0s 秒产记 `0.0`，未识别名或未实测槽标 `has_unknown_slot=True`）；
@@ -620,6 +621,13 @@ def classify_entry_queue_snapshot(
             observed = daily.observed_effective_durations_s.get(slot_name)
             if observed is not None and float(observed) > 0.0:
                 known_tail_s += float(observed)
+        if known_tail_s >= threshold_s:
+            return EntryQueueClassification(
+                classification="non_empty",
+                known_total_remaining_s=known_tail_s,
+                has_unknown_slot=True,
+                reason="known_tail_at_or_over_5s",
+            )
         return EntryQueueClassification(
             classification="fallback_probe_5s",
             known_total_remaining_s=max(0.0, known_tail_s),

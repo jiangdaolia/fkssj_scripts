@@ -16,24 +16,14 @@ from backend.engine.factory_progress_ledger import (
     classify_entry_queue_snapshot,
     compute_queue_next_claim_at_ms,
     decay_slot1_remaining_s,
+    project_building_progress,
 )
-from backend.engine.modules.island._factory_slot1_drain import (
-    DEFAULT_SLOT1_NON_INSTANT_PROBE_S,
-    DEFAULT_SLOT1_PROBE_POLL_S,
-)
-from backend.engine.modules.island._supply_helpers import (
-    capture_frame,
-    ocr_roi,
-    parse_duration_seconds,
-    parse_named_counts,
-    raise_if_interrupted,
-)
-from backend.engine.modules.island._vision_helpers import sleep_preemptible
+from backend.engine.modules.island._supply_helpers import raise_if_interrupted
 from backend.engine.modules.island.factory_unified.click_ops import (
     _FactoryRingNavigator,
     _expand_queue_slots,
     _observe_building_panel_queue,
-    _read_monotonic_s,
+    resolve_entry_queue_under_5s,
 )
 from backend.engine.modules.island.factory_unified.instant_ops import (
     drain_consumed_empty_instant_refills,
@@ -45,7 +35,6 @@ from backend.engine.modules.island.factory_unified.special_buildings import (
 )
 from backend.engine.pipeline_types import FactoryPass2BuildingResult
 from backend.engine.recipe_dag import (
-    DEFAULT_INSTANT_CRAFT_THRESHOLD_SECONDS,
     RecipeNode,
     normalize_factory_to_short,
 )
@@ -56,121 +45,6 @@ def _fac_module() -> Any:
     from backend.engine.modules.island import factory as fac
 
     return fac
-
-
-def _credit_dequeued_items(
-    runtime: UnifiedProduceRuntime,
-    before_in_progress: dict[str, int],
-    after_in_progress: dict[str, int],
-) -> None:
-    """将等待期间自然出队完工的物品安全计入原始库存与动态进度账本。"""
-    for pre_it, pre_cnt in before_in_progress.items():
-        after_cnt = after_in_progress.get(pre_it, 0)
-        dequeued_n = max(0, int(pre_cnt) - int(after_cnt))
-        if dequeued_n <= 0:
-            continue
-        node_d = runtime.ctx.recipes.get(pre_it)
-        cap_d = (
-            node_d.stock_cap
-            if (node_d is not None and node_d.stock_cap > 0)
-            else runtime.proj.native_stock_cap
-        )
-        new_qty = min(cap_d, runtime.raw_inventory.get(pre_it, 0) + dequeued_n)
-        runtime.raw_inventory[pre_it] = new_qty
-        runtime.state.dynamic.stock[pre_it] = new_qty
-        if runtime.ctx.ledger is not None:
-            runtime.ctx.observe_live_stock(pre_it, new_qty)
-
-
-def _poll_wait_queue_drain_5s(
-    runtime: UnifiedProduceRuntime,
-    navigator: _FactoryRingNavigator,
-    *,
-    templates: Sequence[tuple[str, Any, Any]],
-    initial_slot_items: list[str | None] | None,
-    initial_bldg_in_progress: dict[str, int],
-    initial_queue_occupied: int,
-    initial_slot1_remaining_s: float | None,
-    timeout_s: float = DEFAULT_SLOT1_NON_INSTANT_PROBE_S,
-    poll_s: float = DEFAULT_SLOT1_PROBE_POLL_S,
-) -> tuple[bool, int, list[str | None] | None, dict[str, int], float | None]:
-    """受控等待最多 5 秒复截（用于 `< 5s` 判空等待出队，或已标非秒产但倒计时不可读的 5s 兜底）。
-
-    返回 `(preempted, queue_occupied, slot_items, bldg_in_progress, slot1_remaining_s)`。
-    """
-    fac = _fac_module()
-    timeout = max(0.0, float(timeout_s))
-    step_poll = max(0.1, float(poll_s))
-    start_mono = _read_monotonic_s(runtime.ctx)
-    slept_acc = 0.0
-
-    cur_occ = initial_queue_occupied
-    cur_slot_items = initial_slot_items
-    cur_in_prog = dict(initial_bldg_in_progress)
-    cur_rem_s = initial_slot1_remaining_s
-
-    while cur_occ > 0:
-        now_mono = _read_monotonic_s(runtime.ctx) if start_mono is not None else None
-        real_elapsed = (
-            max(0.0, now_mono - start_mono)
-            if (start_mono is not None and now_mono is not None)
-            else 0.0
-        )
-        effective_elapsed = max(real_elapsed, slept_acc)
-        remaining_wait = timeout - effective_elapsed
-        if remaining_wait <= 1e-6:
-            break
-        step_s = min(step_poll, remaining_wait)
-        if sleep_preemptible(runtime.ctx, step_s):
-            return True, cur_occ, cur_slot_items, cur_in_prog, cur_rem_s
-        slept_acc += step_s
-
-        poll_frame = capture_frame(runtime.ctx)  # type: ignore[arg-type]
-        navigator.frame = poll_frame
-        new_slot_items: list[str | None] | None = None
-        new_in_prog: dict[str, int] = {}
-        if templates:
-            new_slot_items = fac.identify_queue_slots_self_referenced(
-                poll_frame.frame_bgr, templates
-            )
-            for s_it in new_slot_items:
-                if s_it is not None:
-                    new_in_prog[s_it] = new_in_prog.get(s_it, 0) + 1
-        else:
-            q_lines = ocr_roi(
-                runtime.ctx,
-                poll_frame,
-                fac.FACTORY_QUEUE_ROI,
-                roi_name="factory_queue",  # type: ignore[arg-type]
-            )
-            new_in_prog = parse_named_counts(q_lines)
-
-        matched_cnt = sum(new_in_prog.values())
-        new_occ = min(
-            DEFAULT_QUEUE_CAPACITY,
-            max(matched_cnt, fac._observed_queue_occupied_fac(runtime.ctx, poll_frame)),
-        )
-        new_rem_s: float | None = None
-        if new_occ > 0:
-            cd_text = " ".join(
-                line.text.strip()
-                for line in ocr_roi(
-                    runtime.ctx,
-                    poll_frame,
-                    fac.FACTORY_SLOT1_COUNTDOWN_ROI,
-                    roi_name="factory_slot1_countdown",  # type: ignore[arg-type]
-                )
-            )
-            cd_raw = parse_duration_seconds(cd_text) if cd_text.strip() else 0
-            if cd_raw > 0:
-                new_rem_s = float(cd_raw)
-
-        cur_occ = new_occ
-        cur_slot_items = new_slot_items
-        cur_in_prog = new_in_prog
-        cur_rem_s = new_rem_s
-
-    return False, cur_occ, cur_slot_items, cur_in_prog, cur_rem_s
 
 
 def _service_special_building_wave1(
@@ -375,10 +249,12 @@ async def run_wave1_ring_and_instant_convergence(
         frame = navigator.frame
 
         if official_name is None:
-            bad_label = navigator.raw_title or f"未知生产建筑#{step_idx + 1}"
-            if runtime.ctx.safety is not None:
+            raw_clean = str(navigator.raw_title or "").strip()
+            # CODING_STANDARDS #1：仅当 OCR 读出非空未收录标题时上报降级留证；
+            # 面板过渡帧空标题仅按当步跳过，严禁构造「未知生产建筑#N」污染降级记录。
+            if raw_clean and runtime.ctx.safety is not None:
                 await runtime.ctx.safety.report_building_degraded(
-                    bad_label,
+                    raw_clean,
                     module_card="工厂",
                     reason=(
                         f"生产建筑 < / > 遍历第 {step_idx + 1} 步未能识别合法常驻工厂标题"
@@ -535,8 +411,20 @@ async def run_wave1_ring_and_instant_convergence(
             and not templates
             and snap1.in_progress
         ):
-            bldg_in_progress = dict(snap1.in_progress)
-            queue_occupied = min(DEFAULT_QUEUE_CAPACITY, snap1.queue_occupied)
+            snap1_expired = False
+            if prev_dyn_bldg is not None:
+                prev_proj = project_building_progress(
+                    prev_dyn_bldg,
+                    runtime.state.daily,
+                    now_ms=runtime.ctx.now_ms(),
+                    recipes=runtime.ctx.recipes,
+                    observed_instant_items=runtime.effective_instant_items,
+                    permanent_instant_items=runtime.state.permanent.permanent_instant_items,
+                )
+                snap1_expired = not prev_proj.predicted_remaining_slots
+            if not snap1_expired:
+                bldg_in_progress = dict(snap1.in_progress)
+                queue_occupied = min(DEFAULT_QUEUE_CAPACITY, snap1.queue_occupied)
 
         if (
             runtime.state.dynamic.calibrated
@@ -606,111 +494,23 @@ async def run_wave1_ring_and_instant_convergence(
             )
             continue
 
-        # (1.3) 进厂截图 `< 5 秒` 判空契约（ADR-0024 / #181 `classify_entry_queue_snapshot`）
+        # (1.3) 进厂截图 `< 5 秒` 判空与 5s 兜底复截（统一复用 click_ops.resolve_entry_queue_under_5s）
         if queue_occupied > 0:
-            raw_slots_for_cls = _expand_queue_slots(
-                slot_items, bldg_in_progress, queue_occupied=queue_occupied
-            )
-            cls_slots = [None if s == "__unknown__" else s for s in raw_slots_for_cls]
-            entry_cls = classify_entry_queue_snapshot(
+            entry_res = resolve_entry_queue_under_5s(
+                runtime,
+                navigator,
+                templates=templates,
+                slot_items=slot_items,
+                bldg_in_progress=bldg_in_progress,
                 queue_occupied=queue_occupied,
-                queue_slots=cls_slots,
                 slot1_remaining_s=slot1_remaining_s,
-                daily=runtime.state.daily,
-                permanent_instant_items=runtime.effective_instant_items,
             )
-            if entry_cls.classification == "empty":
-                # 整队已知剩余 < 5s 且无未知后槽：等最多 5s 出队清空后按空厂处理
-                pre_wait_in_prog = dict(bldg_in_progress)
-                preempted_wait, queue_occupied, slot_items, bldg_in_progress, slot1_remaining_s = (
-                    _poll_wait_queue_drain_5s(
-                        runtime,
-                        navigator,
-                        templates=templates,
-                        initial_slot_items=slot_items,
-                        initial_bldg_in_progress=bldg_in_progress,
-                        initial_queue_occupied=queue_occupied,
-                        initial_slot1_remaining_s=slot1_remaining_s,
-                    )
-                )
-                if preempted_wait:
-                    runtime.preempted_now = True
-                    break
-                _credit_dequeued_items(runtime, pre_wait_in_prog, bldg_in_progress)
-            elif entry_cls.classification == "fallback_probe_5s" and fac._is_instant_probe_enabled_fac(
-                runtime.ctx
-            ):
-                # 仅非空且倒计时不可读，或已知总时长 < 5s 含未知后槽时，兜底等 5s 复截判定
-                slot1_item = (
-                    slot_items[0]
-                    if (slot_items and slot_items[0] is not None)
-                    else next(iter(bldg_in_progress.keys()), "")
-                )
-                slot1_known_non_instant = bool(slot1_item) and (
-                    slot1_item in runtime.state.daily.daily_non_instant_items
-                )
-                pre_wait_in_prog = dict(bldg_in_progress)
-                if not slot1_known_non_instant:
-                    drain_res = fac._probe_and_drain_non_empty_slot1_fac(
-                        runtime.ctx,
-                        runtime.state,
-                        frame=obs_frame,
-                        templates=templates,
-                        initial_slot1_item=slot1_item or "",
-                        initial_queue_occupied=queue_occupied,
-                        initial_slot_items=slot_items,
-                        initial_bldg_in_progress=bldg_in_progress,
-                        initial_slot1_remaining_s=slot1_remaining_s,
-                        effective_instant_items=runtime.effective_instant_items,
-                        prior_observed=runtime.prior_observed,
-                        newly_observed_instant=runtime.newly_observed_instant,
-                    )
-                    navigator.frame = drain_res.latest_frame
-                    if drain_res.preempted:
-                        runtime.preempted_now = True
-                        break
-                    if drain_res.queue_changed:
-                        _credit_dequeued_items(
-                            runtime, pre_wait_in_prog, drain_res.bldg_in_progress
-                        )
-                    queue_occupied = drain_res.queue_occupied
-                    slot_items = drain_res.slot_items
-                    bldg_in_progress = dict(drain_res.bldg_in_progress)
-                    slot1_remaining_s = drain_res.slot1_remaining_s
-                else:
-                    preempted_wait, queue_occupied, slot_items, bldg_in_progress, slot1_remaining_s = (
-                        _poll_wait_queue_drain_5s(
-                            runtime,
-                            navigator,
-                            templates=templates,
-                            initial_slot_items=slot_items,
-                            initial_bldg_in_progress=bldg_in_progress,
-                            initial_queue_occupied=queue_occupied,
-                            initial_slot1_remaining_s=slot1_remaining_s,
-                        )
-                    )
-                    if preempted_wait:
-                        runtime.preempted_now = True
-                        break
-                    _credit_dequeued_items(runtime, pre_wait_in_prog, bldg_in_progress)
-            else:
-                # entry_cls.classification == "non_empty" -> 0 等待直接判为非空厂！
-                # 若第 1 槽自身实测倒计时严格 > 5s，顺手 0 等待确认该品为当日非秒产（含误标永久秒产自愈降级）
-                if (
-                    slot1_remaining_s is not None
-                    and float(slot1_remaining_s)
-                    > DEFAULT_INSTANT_CRAFT_THRESHOLD_SECONDS
-                ):
-                    slot1_head = (
-                        slot_items[0]
-                        if (slot_items and slot_items[0] is not None)
-                        else next(iter(bldg_in_progress.keys()), "")
-                    )
-                    if slot1_head and slot1_head != "__unknown__":
-                        fac._confirm_long_non_instant_fac(
-                            runtime.ctx, runtime.state, slot1_head, None
-                        )
-                        runtime.effective_instant_items.discard(slot1_head)
+            if entry_res.preempted:
+                break
+            queue_occupied = entry_res.queue_occupied
+            slot_items = entry_res.slot_items
+            bldg_in_progress = entry_res.bldg_in_progress
+            slot1_remaining_s = entry_res.slot1_remaining_s
 
         # (1.4) 依据最终判空结果分流：非空厂记账 vs 空厂秒产 OCR 复核闭环
         for r_node in bldg_ordered:
