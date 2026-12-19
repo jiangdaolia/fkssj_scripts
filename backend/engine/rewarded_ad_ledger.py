@@ -124,6 +124,40 @@ def is_ad_external_jump_exception(exc: BaseException) -> bool:
     return normalize_ad_status(raw_fc) == AD_EXTERNAL_JUMP_FAULT_CODE
 
 
+AD_EXTERNAL_JUMP_BREAKER_TITLE: str = "检测到激励广告异常外跳，已触发安全熔断"
+
+
+@dataclass(frozen=True)
+class ExternalJumpFaultInfo:
+    """跨执行器 / 调度器 / 安全运行态复用的激励广告外跳熔断载荷。"""
+
+    fault_code: FaultCode | str
+    reason: str
+    frame: Any = None
+    frame_bgr: Any = None
+    title: str = AD_EXTERNAL_JUMP_BREAKER_TITLE
+
+
+def extract_external_jump_fault(
+    exc: BaseException,
+    *,
+    default_reason: str = "检测到非人工激励广告外跳，已触发安全熔断",
+) -> ExternalJumpFaultInfo | None:
+    """统一提取 `AD_EXTERNAL_JUMP` 异常的标准熔断信息（非外跳异常返回 `None`）。"""
+    if not is_ad_external_jump_exception(exc):
+        return None
+    exc_frame = getattr(exc, "frame", None)
+    exc_bgr = getattr(exc, "frame_bgr", None)
+    if exc_bgr is None and exc_frame is not None:
+        exc_bgr = getattr(exc_frame, "frame_bgr", None)
+    return ExternalJumpFaultInfo(
+        fault_code=resolve_ad_external_jump_fault_code(),
+        reason=str(exc) or default_reason,
+        frame=exc_frame,
+        frame_bgr=exc_bgr,
+    )
+
+
 def extract_rewarded_ad_config(desired_config: Mapping[str, Any] | None) -> dict[str, Any]:
     """只读提取 `welfare.rewardedAd` 配置块（缺失时安全回退默认关闭）。"""
     if not isinstance(desired_config, Mapping):
@@ -212,6 +246,7 @@ class RewardedAdSessionLedger:
         self._wave_watched_count: int = 0
         self._wave_watched_by_task: dict[str, int] = {}
         self._rotation_offset: int = 0
+        self._has_rotation_yield: bool = False
         self._wave_yield_anchor_locked: bool = False
         self._wave_yielded_tasks: list[str] = []
 
@@ -259,6 +294,10 @@ class RewardedAdSessionLedger:
     def rotation_offset(self) -> int:
         return self._rotation_offset
 
+    @property
+    def has_rotation_yield(self) -> bool:
+        return self._has_rotation_yield
+
     def task_failure_streak(self, task_id: str) -> int:
         return self._task_failure_streaks.get(str(task_id or "").strip(), 0)
 
@@ -278,6 +317,7 @@ class RewardedAdSessionLedger:
         self._wave_watched_count = 0
         self._wave_watched_by_task.clear()
         self._rotation_offset = 0
+        self._has_rotation_yield = False
         self._wave_yield_anchor_locked = False
         self._wave_yielded_tasks.clear()
         self._task_progress.clear()
@@ -297,6 +337,7 @@ class RewardedAdSessionLedger:
         self._wave_watched_count = 0
         self._wave_watched_by_task.clear()
         self._rotation_offset = 0
+        self._has_rotation_yield = False
         self._wave_yield_anchor_locked = False
         self._wave_yielded_tasks.clear()
         self._task_progress.clear()
@@ -403,6 +444,7 @@ class RewardedAdSessionLedger:
             return
         if clean not in self._wave_yielded_tasks:
             self._wave_yielded_tasks.append(clean)
+        self._has_rotation_yield = True
         if self._wave_yield_anchor_locked:
             return
         idx = self._task_order.index(clean)
@@ -917,6 +959,7 @@ def build_rewarded_ad_card_contribution(
 
 
 __all__ = [
+    "AD_EXTERNAL_JUMP_BREAKER_TITLE",
     "AD_EXTERNAL_JUMP_FAULT_CODE",
     "AD_POOL_COOLDOWN_MS",
     "AD_POOL_COOLDOWN_REASON",
@@ -927,6 +970,7 @@ __all__ = [
     "AD_UNAVAILABLE_COOLDOWN_REASON",
     "AD_UNAVAILABLE_TASK_COOLDOWN_MS",
     "AdOutcomeDecision",
+    "ExternalJumpFaultInfo",
     "REWARDED_AD_DEFAULT_DAILY_LIMITS",
     "REWARDED_AD_MODULE_IDS",
     "REWARDED_AD_MODULE_TO_TASK",
@@ -944,6 +988,7 @@ __all__ = [
     "WAVE_AD_BUDGET_EXHAUSTED_REASON",
     "build_rewarded_ad_card_contribution",
     "build_rewarded_ad_card_section",
+    "extract_external_jump_fault",
     "extract_rewarded_ad_config",
     "is_ad_external_jump_exception",
     "normalize_ad_status",

@@ -274,8 +274,9 @@ def withdraw_from_trial_panel(
     ctx: TaskExecutionContext,
     *,
     label_prefix: str,
+    guard_rewarded_ad: bool = False,
 ) -> None:
-    """幂等规范撤退：先消解残留恭喜获得浮层，再点左下红返回退回干净 HUD。"""
+    """幂等规范撤退：可选先探测残留广告零点击让权，再消解残留恭喜获得浮层并点左下红返回回干净 HUD。"""
     if ctx.ports is None:
         return
     wait_s = post_click_settle_s(ctx)
@@ -284,6 +285,11 @@ def withdraw_from_trial_panel(
         frame = capture_frame(ctx)
         if is_clean_hud_frame(ctx, frame):
             return
+        if guard_rewarded_ad:
+            from backend.engine.modules._rewarded_ad_common import is_still_in_rewarded_ad
+
+            if is_still_in_rewarded_ad(ctx, frame):
+                return
         congrats_lines = ocr_roi(
             ctx, frame, TRIAL_CONGRATS_ROI, roi_name="trial_congrats_overlay"
         )

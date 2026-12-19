@@ -19,10 +19,7 @@ from backend.engine.protocol import (
     filter_circuit_breaker_extra_meta,
     merge_circuit_breaker_meta,
 )
-from backend.engine.rewarded_ad_ledger import (
-    is_ad_external_jump_exception,
-    resolve_ad_external_jump_fault_code,
-)
+from backend.engine.rewarded_ad_ledger import extract_external_jump_fault
 from backend.vision.artifacts import RollingJsonlTrajectoryLogger, SanitizedSnapshotStore
 from backend.vision.humanized_input import HumanizedInputDriver
 from backend.vision.hud_gate import FaultCode, HudGate, HudGateConfig
@@ -2409,19 +2406,19 @@ class SafetyRuntime:
                     )
                 continue
             except Exception as exc:
-                if not is_ad_external_jump_exception(exc):
+                jump_fault = extract_external_jump_fault(
+                    exc,
+                    default_reason="检测到非人工激励广告外跳，已触发安全熔断",
+                )
+                if jump_fault is None:
                     raise
-                jump_frame = getattr(exc, "frame", None)
-                jump_bgr = getattr(exc, "frame_bgr", None)
-                if jump_bgr is None and jump_frame is not None:
-                    jump_bgr = getattr(jump_frame, "frame_bgr", None)
                 breaker = await self.trigger_circuit_breaker(
-                    fault_code=resolve_ad_external_jump_fault_code(),
-                    reason=str(exc) or "检测到非人工激励广告外跳，已触发安全熔断",
+                    fault_code=jump_fault.fault_code,
+                    reason=jump_fault.reason,
                     stage="round_execution",
-                    frame_bgr=jump_bgr,
+                    frame_bgr=jump_fault.frame_bgr,
                     module="福利",
-                    title="检测到激励广告异常外跳，已触发安全熔断",
+                    title=jump_fault.title,
                 )
                 return GuardedCycleOutcome(
                     status="circuit_breaker",

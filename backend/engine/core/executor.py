@@ -35,10 +35,7 @@ from backend.engine.core.contracts import (
     TaskPipelineReport,
     WithdrawReason,
 )
-from backend.engine.rewarded_ad_ledger import (
-    is_ad_external_jump_exception,
-    resolve_ad_external_jump_fault_code,
-)
+from backend.engine.rewarded_ad_ledger import extract_external_jump_fault
 from backend.engine.safety_runtime import (
     CircuitBreakerReport,
     CircuitBreakerTrippedError,
@@ -397,19 +394,21 @@ class TaskPipelineExecutor:
         module_card: str = "",
     ) -> None:
         """若异常携带 `AD_EXTERNAL_JUMP` 熔断码，零点击直接触发全局安全熔断并穿透。"""
-        if not is_ad_external_jump_exception(exc):
+        jump_fault = extract_external_jump_fault(
+            exc,
+            default_reason=f"任务 {task_id} 检测到非人工激励广告外跳",
+        )
+        if jump_fault is None:
             return
-        exc_frame = getattr(exc, "frame", None)
-        exc_bgr = getattr(exc, "frame_bgr", None)
         await self.trip_circuit_breaker(
             ctx,
-            fault_code=resolve_ad_external_jump_fault_code(),
-            reason=str(exc) or f"任务 {task_id} 检测到非人工激励广告外跳",
+            fault_code=jump_fault.fault_code,
+            reason=jump_fault.reason,
             stage=f"{stage}:{task_id}",
-            frame=exc_frame if isinstance(exc_frame, CapturedFrame) else None,
-            frame_bgr=exc_bgr,
+            frame=jump_fault.frame if isinstance(jump_fault.frame, CapturedFrame) else None,
+            frame_bgr=jump_fault.frame_bgr,
             module=module_card or "福利",
-            title="检测到激励广告异常外跳，已触发安全熔断",
+            title=jump_fault.title,
         )
 
     async def _record_degraded(

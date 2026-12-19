@@ -40,6 +40,14 @@ from backend.engine.core.contracts import (
     TaskRole,
     WithdrawReason,
 )
+from backend.engine.modules._rewarded_ad_common import (
+    build_guarded_rewarded_ad_card,
+    build_non_success_ad_draft,
+    evaluate_rewarded_ad_eligibility,
+    is_still_in_rewarded_ad,
+    resolve_ad_player_outcome,
+    sync_module_daily_state_mem,
+)
 from backend.engine.modules.island._vision_helpers import (
     RED_BACK_PT,
     capture_frame,
@@ -52,18 +60,17 @@ from backend.engine.modules.island._vision_helpers import (
     require_ports,
     safe_click,
     safe_drag,
+    sleep_interruptible,
 )
 from backend.engine.rewarded_ad_ledger import (
     AD_SHOP_ITEM_KEYS,
     WAVE_AD_BUDGET_EXHAUSTED_REASON,
     RewardedAdSessionLedger,
-    build_rewarded_ad_card_contribution,
     extract_rewarded_ad_config,
 )
 from backend.vision.calibration import crop_ref
 from backend.vision.ports import CapturedFrame
 from backend.vision.rewarded_ad import (
-    AdExternalJumpError,
     RewardedAdPlayerService,
     RewardedAdResult,
     RewardedAdStatus,
@@ -339,23 +346,6 @@ def locate_taskboard_discount_shop_goto(
     return (TASKBOARD_DISCOUNT_SHOP_GOTO_PT[0], max(600.0, min(1320.0, est_y)))
 
 
-def _sync_module_daily_state_mem(
-    ctx: TaskExecutionContext,
-    module_id: str,
-    patch: Mapping[str, Any],
-) -> None:
-    updated = dict(ctx.daily_ledger)
-    mod_states = dict(updated.get("moduleStates") or {})
-    cur = dict(mod_states.get(module_id) or {})
-    cur.update(dict(patch))
-    mod_states[module_id] = cur
-    updated["moduleStates"] = mod_states
-    ctx.daily_ledger = updated
-    legacy = ctx.as_legacy_cycle_context() if hasattr(ctx, "as_legacy_cycle_context") else None
-    if legacy is not None:
-        legacy.daily_ledger = dict(updated)
-
-
 # ---------------------------------------------------------------------------
 # 一等自治调度任务单元：welfare.adShop:claim
 # ---------------------------------------------------------------------------
@@ -416,40 +406,11 @@ class WelfareAdShopClaimTask(BaseAutonomousTask):
             else:
                 return TaskEligibility.finished_daily("今日广告商店已领完")
 
-        # 多等待源合并（账本池/单任务冷却与模块冷却；严格遵守 CODING_STANDARDS 第 5 条取 min）
-        wait_candidates: list[tuple[int, str, bool]] = []
-        ad_ledger = getattr(view, "rewarded_ad_ledger", None)
-        if isinstance(ad_ledger, RewardedAdSessionLedger):
-            ledger_elig = ad_ledger.check_task_eligibility(
-                self.descriptor.task_id,
-                now_ms=view.now_ms,
-                desired_config=view.desired_config,
-            )
-            if ledger_elig is not None:
-                if ledger_elig.wake_at_ms is not None:
-                    wait_candidates.append(
-                        (
-                            int(ledger_elig.wake_at_ms),
-                            ledger_elig.reason,
-                            ledger_elig.persistent_schedule,
-                        )
-                    )
-                else:
-                    return ledger_elig
-
-        ready_mod_cd, mod_due_ms = view.is_cooldown_ready(self._module_id)
-        if not ready_mod_cd and mod_due_ms is not None:
-            wait_candidates.append((int(mod_due_ms), "module_cooldown_active", False))
-
-        if wait_candidates:
-            earliest_ms, earliest_reason, persistent = min(wait_candidates, key=lambda x: x[0])
-            return TaskEligibility.waiting_schedule(
-                earliest_ms,
-                reason=earliest_reason,
-                persistent=persistent,
-            )
-
-        return TaskEligibility.runnable()
+        return evaluate_rewarded_ad_eligibility(
+            view,
+            task_id=self.descriptor.task_id,
+            module_id=self._module_id,
+        )
 
     def _switch_to_ad_shop_and_verify(
         self,
@@ -674,6 +635,7 @@ class WelfareAdShopClaimTask(BaseAutonomousTask):
         claimed_now = 0
         shortcut_now = 0
         no_change_attempts = 0
+        unknown_debounced = False
 
         def _make_event(*, suffix: str = "") -> TaskEventContribution | None:
             if claimed_now <= 0:
@@ -711,12 +673,34 @@ class WelfareAdShopClaimTask(BaseAutonomousTask):
                 )
 
             slot_state, before_text = classify_ad_shop_slot(ctx, cur_frame, spec)
+            if slot_state == "unknown" and claimed_now == 0 and not unknown_debounced:
+                unknown_debounced = True
+                sleep_interruptible(ctx, wait_s)
+                retry_frame = capture_frame(ctx)
+                retry_proof = verify_ad_shop_context(ctx, retry_frame)
+                if retry_proof.verified:
+                    cur_frame = retry_frame
+                    slot_state, before_text = classify_ad_shop_slot(ctx, cur_frame, spec)
             if slot_state == "sold_out":
                 sold_out_keys.add(item_key)
                 continue
             if slot_state == "unknown":
                 unknown_keys.append(item_key)
                 continue
+
+            # 命中可领商品 -> 点击零黑名单安全点前先复核波次预算，防止同波次已满时超看
+            if ledger is not None and ledger.is_wave_budget_exhausted(ctx.desired_config):
+                ledger.mark_yielded_for_budget(self.descriptor.task_id)
+                return TaskExecutionDraft.completed(
+                    finish_scope=FinishScope.CYCLE,
+                    claimed_made_progress=claimed_now > 0,
+                    action_evidences=tuple(action_evidences),
+                    verified_noop=(claimed_now == 0),
+                    verified_noop_reason=(
+                        WAVE_AD_BUDGET_EXHAUSTED_REASON if claimed_now == 0 else ""
+                    ),
+                    event=_make_event(suffix="本波配额已满"),
+                )
 
             # 命中可领商品 -> 点击零黑名单安全点并交由共享激励广告播放器闭环
             safe_click(
@@ -732,29 +716,11 @@ class WelfareAdShopClaimTask(BaseAutonomousTask):
                 interrupt_check=interrupt_fn,
                 raise_on_external_jump=True,
             )
-            now_ms = ctx.now_ms()
-
-            if ad_result.status is RewardedAdStatus.EXTERNAL_JUMP_DETECTED:
-                if ledger is not None:
-                    ledger.record_outcome(
-                        self.descriptor.task_id,
-                        ad_result.status,
-                        now_ms=now_ms,
-                        desired_config=ctx.desired_config,
-                    )
-                raise AdExternalJumpError(
-                    ad_result.detail or f"广告商店({spec.label})播放期检测到非人工外跳"
-                )
-
-            decision = (
-                ledger.record_outcome(
-                    self.descriptor.task_id,
-                    ad_result.status,
-                    now_ms=now_ms,
-                    desired_config=ctx.desired_config,
-                )
-                if ledger is not None
-                else None
+            decision, now_ms = resolve_ad_player_outcome(
+                ctx,
+                task_id=self.descriptor.task_id,
+                ad_result=ad_result,
+                external_jump_fallback_detail=f"广告商店({spec.label})播放期检测到非人工外跳",
             )
 
             if ad_result.status in (
@@ -835,51 +801,15 @@ class WelfareAdShopClaimTask(BaseAutonomousTask):
                         )
                 continue
 
-            if ad_result.status is RewardedAdStatus.AD_UNAVAILABLE:
-                if decision is not None and decision.should_degrade:
-                    return TaskExecutionDraft.degraded(
-                        decision.degrade_reason,
-                        claimed_made_progress=claimed_now > 0,
-                        action_evidences=tuple(action_evidences),
-                        event=_make_event(suffix="连败降级"),
-                    )
-                wake_ms = (
-                    decision.effective_wake_at_ms
-                    if (decision is not None and decision.effective_wake_at_ms is not None)
-                    else now_ms + 15 * 60 * 1000
-                )
-                return TaskExecutionDraft.waiting_schedule(
-                    wake_ms,
-                    persistent=False,
-                    wait_summary=ad_result.detail or "暂无可用激励广告，退避等待",
-                    claimed_made_progress=claimed_now > 0,
-                    action_evidences=tuple(action_evidences),
-                    event=_make_event(suffix="暂无广告退避"),
-                )
-
-            if ad_result.status is RewardedAdStatus.FAILED_TIMEOUT:
-                return TaskExecutionDraft.degraded(
-                    ad_result.detail or f"广告商店({spec.label})激励广告播放超时",
-                    claimed_made_progress=claimed_now > 0,
-                    action_evidences=tuple(action_evidences),
-                    event=_make_event(suffix="广告超时降级"),
-                )
-
-            # ABORTED_EARLY 或其他非成功态：若连续失败达 3 次转任务降级，否则以 CYCLE 安全退出
-            if decision is not None and decision.should_degrade:
-                return TaskExecutionDraft.degraded(
-                    decision.degrade_reason,
-                    claimed_made_progress=claimed_now > 0,
-                    action_evidences=tuple(action_evidences),
-                    event=_make_event(suffix="连败降级"),
-                )
-            return TaskExecutionDraft.completed(
-                finish_scope=FinishScope.CYCLE,
+            return build_non_success_ad_draft(
+                ad_result,
+                decision=decision,
+                now_ms=now_ms,
+                timeout_fallback_reason=f"广告商店({spec.label})激励广告播放超时",
                 claimed_made_progress=claimed_now > 0,
-                action_evidences=tuple(action_evidences),
-                unmet_goal_without_progress=(claimed_now == 0),
-                no_change_attempts=max(1, no_change_attempts),
-                event=_make_event(suffix="提前中止"),
+                action_evidences=action_evidences,
+                no_change_attempts=no_change_attempts,
+                event_builder=lambda suffix: _make_event(suffix=suffix),
             )
 
         # 循环完成：同步账本进度
@@ -916,7 +846,7 @@ class WelfareAdShopClaimTask(BaseAutonomousTask):
                 if ctx.sink is not None:
                     await ctx.update_module_daily_state(self._module_id, daily_patch)
                 else:
-                    _sync_module_daily_state_mem(ctx, self._module_id, daily_patch)
+                    sync_module_daily_state_mem(ctx, self._module_id, daily_patch)
 
             return TaskExecutionDraft.completed(
                 finish_scope=FinishScope.DAILY,
@@ -974,6 +904,9 @@ class WelfareAdShopClaimTask(BaseAutonomousTask):
             frame = capture_frame(ctx)
             if _is_clean_hud(ctx, frame):
                 return
+            # 严禁在广告顶栏/原生挽留弹窗在场时盲点 RED_BACK_PT(75, 1565)，零点击交由 HudGate 收敛
+            if is_still_in_rewarded_ad(ctx, frame):
+                return
             # 若撤退时恰好停留在贸易港口复位面板，先通过 VerifiedAnchorProof("trade_close_x") 关窗
             if _match_anchor(ctx, frame, "trade_close_x"):
                 closed = click_verified_modal_control(
@@ -1019,8 +952,12 @@ class WelfareAdShopModule(BaseGameplayModule):
     def task_units(self) -> tuple[AutonomousTaskUnit, ...]:
         return self.units
 
-    def build_card(self, ctx: CycleContext) -> CardContribution:
-        return build_rewarded_ad_card_contribution(ctx, module_id=self.descriptor.module_id)
+    def build_card(self, ctx: CycleContext) -> CardContribution | None:
+        return build_guarded_rewarded_ad_card(
+            ctx,
+            module_id=self.descriptor.module_id,
+            task_id=self._claim_unit.descriptor.task_id,
+        )
 
 
 __all__ = [

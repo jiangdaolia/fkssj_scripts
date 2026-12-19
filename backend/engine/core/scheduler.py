@@ -40,10 +40,7 @@ from backend.engine.core.fact_store import (
 from backend.engine.core.ledger import LedgerFreshness
 from backend.engine.core.registry import ModuleRegistry
 from backend.engine.mock_engine import format_shanghai_day
-from backend.engine.rewarded_ad_ledger import (
-    is_ad_external_jump_exception,
-    resolve_ad_external_jump_fault_code,
-)
+from backend.engine.rewarded_ad_ledger import extract_external_jump_fault
 from backend.engine.safety_runtime import (
     CircuitBreakerReport,
     CircuitBreakerTrippedError,
@@ -325,6 +322,7 @@ class TaskScheduler:
         self._slots: dict[str, _TaskSlot] = {}
         self._paused_targets: set[str] = set()
         self._configured_priorities: dict[str, ConfiguredTaskPriority] = {}
+        self._last_desired_config: Mapping[str, Any] | None = None
         self._ready_counter: int = 0
         self._current_day_key: str = ""
         self._standalone_freshness: LedgerFreshness = LedgerFreshness.STALE
@@ -589,23 +587,50 @@ class TaskScheduler:
             if cfg_prio is not None
             else (1, tdesc.default_order, 0)
         )
-        if (
-            self._rewarded_ad_ledger is not None
-            and intra_cfg[0] != 0
-            and hasattr(self._rewarded_ad_ledger, "task_order")
-            and tdesc.task_id in self._rewarded_ad_ledger.task_order
-            and getattr(self._rewarded_ad_ledger, "rotation_offset", 0) > 0
-        ):
-            ad_orders = [
-                s.descriptor.default_order
-                for s in self._slots.values()
-                if s.descriptor.task_id in self._rewarded_ad_ledger.task_order
-            ]
-            base_order = min(ad_orders) if ad_orders else tdesc.default_order
-            rot_rank = int(self._rewarded_ad_ledger.rotation_rank(tdesc.task_id))
-            intra_cfg = (intra_cfg[0], base_order + rot_rank, intra_cfg[2])
         cfg_tier, eff_tier, inherited_from, source_rank = self._effective_priority_info(slot)
         assert eff_tier is not None and cfg_tier is not None
+
+        ad_ledger = self._rewarded_ad_ledger
+        if (
+            ad_ledger is not None
+            and hasattr(ad_ledger, "task_order")
+            and tdesc.task_id in ad_ledger.task_order
+            and (
+                getattr(ad_ledger, "rotation_offset", 0) > 0
+                or getattr(ad_ledger, "has_rotation_yield", False)
+            )
+            and (
+                not hasattr(ad_ledger, "effective_max_per_wake")
+                or ad_ledger.effective_max_per_wake(self._last_desired_config) > 0
+            )
+        ):
+            # 同档内跨波次公平轮转（兼容稀疏与非稀疏 basic.taskPriorities，绝不破坏用户跨档调优）
+            same_tier_peers: list[tuple[str, tuple[int, int, int]]] = []
+            for peer_slot in self._slots.values():
+                peer_tid = peer_slot.descriptor.task_id
+                if peer_tid not in ad_ledger.task_order:
+                    continue
+                peer_prio = self._configured_priorities.get(peer_tid)
+                peer_tier = (
+                    peer_prio.configured_tier
+                    if peer_prio is not None
+                    else (peer_slot.descriptor.default_tier or PriorityTier.P3)
+                )
+                if peer_tier is not cfg_tier:
+                    continue
+                peer_intra = (
+                    peer_prio.intra_tier_order
+                    if peer_prio is not None
+                    else (1, peer_slot.descriptor.default_order, 0)
+                )
+                same_tier_peers.append((peer_tid, peer_intra))
+            if len(same_tier_peers) > 1:
+                ordered_slot_keys = sorted(p_intra for _, p_intra in same_tier_peers)
+                rotated_ids = sorted(
+                    (p_tid for p_tid, _ in same_tier_peers),
+                    key=lambda tid: int(ad_ledger.rotation_rank(tid)),
+                )
+                intra_cfg = ordered_slot_keys[rotated_ids.index(tdesc.task_id)]
 
         if eff_tier is PriorityTier.P1:
             is_inherited_supply = (
@@ -833,6 +858,7 @@ class TaskScheduler:
         elif ctx.rewarded_ad_ledger is not None:
             self._rewarded_ad_ledger = ctx.rewarded_ad_ledger
 
+        self._last_desired_config = ctx.desired_config
         self._configured_priorities = resolve_configured_task_priorities(
             self._registry,
             ctx.desired_config,
@@ -854,6 +880,7 @@ class TaskScheduler:
             self._apply_cross_day_reset(day_key, now_ms=now_ms, ctx=ctx)
         self._current_day_key = day_key
 
+        self._last_desired_config = ctx.desired_config
         self._configured_priorities = resolve_configured_task_priorities(
             self._registry,
             ctx.desired_config,
@@ -2189,37 +2216,35 @@ class TaskScheduler:
             ctx.bind_task_execution_hooks(task_id=None)
             raise
         except Exception as exc:
-            if is_ad_external_jump_exception(exc):
+            jump_fault = extract_external_jump_fault(
+                exc,
+                default_reason=f"任务 {tdesc.task_id} 检测到非人工激励广告外跳",
+            )
+            if jump_fault is not None:
                 target_slot.is_running = False
                 target_slot.running_started_at_ms = None
                 target_slot.dwell_started_at_ms = None
                 target_slot.preempt_requested_at_ms = None
                 ctx.bind_task_execution_hooks(task_id=None)
-                fc = resolve_ad_external_jump_fault_code()
-                reason_txt = str(exc) or f"任务 {tdesc.task_id} 检测到非人工激励广告外跳"
                 if ctx.safety is not None:
-                    exc_frame = getattr(exc, "frame", None)
-                    exc_bgr = getattr(exc, "frame_bgr", None)
-                    if exc_bgr is None and exc_frame is not None:
-                        exc_bgr = getattr(exc_frame, "frame_bgr", None)
                     breaker = await ctx.safety.trigger_circuit_breaker(
-                        fault_code=fc,
-                        reason=reason_txt,
+                        fault_code=jump_fault.fault_code,
+                        reason=jump_fault.reason,
                         stage=f"task_execution:{tdesc.task_id}",
-                        frame_bgr=exc_bgr,
+                        frame_bgr=jump_fault.frame_bgr,
                         module=module.descriptor.target_card or "福利",
-                        title="检测到激励广告异常外跳，已触发安全熔断",
+                        title=jump_fault.title,
                     )
                 else:
                     breaker = CircuitBreakerReport(
-                        fault_code=fc,
-                        reason=reason_txt,
+                        fault_code=jump_fault.fault_code,
+                        reason=jump_fault.reason,
                         stage=f"task_execution:{tdesc.task_id}",
                         snapshot_path=None,
                         tripped_at_ms=self._now_ms(ctx),
                         notified=False,
                     )
-                raise CircuitBreakerTrippedError(breaker, reason_txt) from exc
+                raise CircuitBreakerTrippedError(breaker, jump_fault.reason) from exc
             logger.warning(
                 "Task execution degraded (task_id=%s account_id=%s): %s",
                 tdesc.task_id,

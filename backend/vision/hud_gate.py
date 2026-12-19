@@ -622,14 +622,15 @@ class HudGate:
 
             # 1. 非 前往获取 上下文先查升级强制引导（NPC 对白 / 白手指）-> 零点击立即熔断
             #    若画面携带微信激励广告正交双胶囊顶栏，则属于试玩广告而非游戏升级引导，交由残留广告收敛处理
+            #    （同帧缓存 ad_sig，避免重复调用两次 probe_frame）
+            ad_player = self._get_rewarded_ad_player()
+            ad_sig = None
             tutorial_reason = self.detect_forced_tutorial(
                 frame, in_go_get_context=in_go_get_context
             )
             if tutorial_reason is not None:
-                ad_probe_sig = self._get_rewarded_ad_player().probe_frame(
-                    frame, include_settlement=False
-                )
-                if not ad_probe_sig.has_ad_chrome and not ad_probe_sig.retention_modal_detected:
+                ad_sig = ad_player.probe_frame(frame, include_settlement=False)
+                if not ad_sig.has_ad_chrome and not ad_sig.retention_modal_detected:
                     self._log_trajectory(
                         account_id=account_id,
                         epoch=epoch,
@@ -710,68 +711,69 @@ class HudGate:
                     hud_check=hud_check,
                 )
 
-            # 3b. 独立原子残留广告收敛委托（以正交双胶囊顶栏 / 原生挽留弹窗锁定，不消耗 max_unchanged_steps=2）
-            ad_player = self._get_rewarded_ad_player()
-            ad_sig = ad_player.probe_frame(frame, include_settlement=False)
-            if ad_sig.has_ad_chrome or ad_sig.retention_modal_detected:
-                residual_ad_attempts += 1
-                try:
-                    conv = ad_player.converge_residual_ad(
-                        frame,
-                        initial_signal=ad_sig,
-                        interrupt_check=self._explicit_interrupt_check,
+            # 3b. 独立原子残留广告收敛委托（P0 缺货模态绝不被抢占；同帧复用 ad_sig 避免重复探测；不消耗 max_unchanged_steps=2）
+            if not shortage_now:
+                if ad_sig is None:
+                    ad_sig = ad_player.probe_frame(frame, include_settlement=False)
+                if ad_sig.has_ad_chrome or ad_sig.retention_modal_detected:
+                    residual_ad_attempts += 1
+                    try:
+                        conv = ad_player.converge_residual_ad(
+                            frame,
+                            initial_signal=ad_sig,
+                            interrupt_check=self._explicit_interrupt_check,
+                        )
+                    except AdExternalJumpError as jump_err:
+                        return self._ad_external_jump_breaker(
+                            frame=frame,
+                            actions=actions,
+                            reason=str(jump_err),
+                            account_id=account_id,
+                            epoch=epoch,
+                            stage=stage,
+                            hud_check=hud_check,
+                        )
+
+                    record = GateResolutionAction(
+                        step=len(actions) + 1,
+                        priority="P1",
+                        action=conv.action_name,
+                        coords=conv.coords,
+                        frame_id=frame.frame_id,
+                        detail=conv.detail,
                     )
-                except AdExternalJumpError as jump_err:
-                    return self._ad_external_jump_breaker(
-                        frame=frame,
-                        actions=actions,
-                        reason=str(jump_err),
+                    actions.append(record)
+                    self._log_trajectory(
                         account_id=account_id,
                         epoch=epoch,
                         stage=stage,
-                        hud_check=hud_check,
+                        action=f"AD:{conv.action_name}",
+                        outcome="converged" if conv.converged else "circuit_breaker",
+                        detail=conv.detail,
+                        meta={
+                            "step": record.step,
+                            "coords": list(conv.coords),
+                            "frameId": frame.frame_id,
+                            "closeClicks": conv.close_clicks,
+                        },
                     )
-
-                record = GateResolutionAction(
-                    step=len(actions) + 1,
-                    priority="P1",
-                    action=conv.action_name,
-                    coords=conv.coords,
-                    frame_id=frame.frame_id,
-                    detail=conv.detail,
-                )
-                actions.append(record)
-                self._log_trajectory(
-                    account_id=account_id,
-                    epoch=epoch,
-                    stage=stage,
-                    action=f"AD:{conv.action_name}",
-                    outcome="converged" if conv.converged else "circuit_breaker",
-                    detail=conv.detail,
-                    meta={
-                        "step": record.step,
-                        "coords": list(conv.coords),
-                        "frameId": frame.frame_id,
-                        "closeClicks": conv.close_clicks,
-                    },
-                )
-                if not conv.converged or residual_ad_attempts > max_residual_ad_attempts:
-                    return HudGateResult(
-                        passed=False,
-                        steps_taken=len(actions),
-                        actions=tuple(actions),
-                        requires_circuit_breaker=True,
-                        fault_code=FaultCode.UNKNOWN_BLOCKING_MODAL,
-                        reason=conv.detail or "残留激励广告未能安全收敛退出",
-                        last_frame=conv.last_frame or frame,
-                        hud_check=hud_check,
-                    )
-                # 独立原子委托不消耗普通连续无变化预算；仅当收敛内部已捕获点击后的新帧时直接交由下轮 P1b/P3 收口
-                prev_frame = None
-                consecutive_unchanged = 0
-                if conv.reuse_last_frame and conv.last_frame is not None:
-                    pending_frame = conv.last_frame
-                continue
+                    if not conv.converged or residual_ad_attempts > max_residual_ad_attempts:
+                        return HudGateResult(
+                            passed=False,
+                            steps_taken=len(actions),
+                            actions=tuple(actions),
+                            requires_circuit_breaker=True,
+                            fault_code=FaultCode.UNKNOWN_BLOCKING_MODAL,
+                            reason=conv.detail or "残留激励广告未能安全收敛退出",
+                            last_frame=conv.last_frame or frame,
+                            hud_check=hud_check,
+                        )
+                    # 独立原子委托不消耗普通连续无变化预算；仅当收敛内部已捕获点击后的新帧时直接交由下轮 P1b/P3 收口
+                    prev_frame = None
+                    consecutive_unchanged = 0
+                    if conv.reuse_last_frame and conv.last_frame is not None:
+                        pending_frame = conv.last_frame
+                    continue
 
             # 4. 达到 6 步消解上限仍未回到干净 HUD -> 严禁第 7 次点击，立即触发安全熔断
             if normal_steps >= self.config.max_steps:
@@ -812,6 +814,7 @@ class HudGate:
                 self._sleep_interruptible(self.config.debounce_delay_s)
                 recheck_frame = self.ports.window.capture_frame()
 
+                recheck_ad_sig = None
                 tutorial_recheck = self.detect_forced_tutorial(
                     recheck_frame, in_go_get_context=in_go_get_context
                 )
@@ -857,7 +860,10 @@ class HudGate:
                     )
                 if plan is None:
                     # 仅在 P0–P3 全部未命中后复核未知非微信广告落地页 / H5 / 小程序外跳（严守防劫持顺序）
-                    landing_reason = ad_player.detect_unknown_ad_landing_page(frame)
+                    landing_reason = ad_player.detect_unknown_ad_landing_page(
+                        frame,
+                        signal=recheck_ad_sig,
+                    )
                     if landing_reason is not None:
                         return self._ad_external_jump_breaker(
                             frame=frame,

@@ -552,8 +552,13 @@ async def test_trial_ad_sweep_never_usurps_free_green_sweep_and_never_marks_dail
     unit = mod.task_units()[0]
     report = await TaskPipelineExecutor().run_task_unit(unit, ctx)
 
-    assert report.outcome.status is TaskOutcomeStatus.COMPLETED
-    assert report.outcome.finish_scope is FinishScope.CYCLE
+    if free_trial_enabled:
+        assert report.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+        assert report.outcome.persistent_schedule is False
+        assert report.outcome.wake_at_ms is not None
+    else:
+        assert report.outcome.status is TaskOutcomeStatus.COMPLETED
+        assert report.outcome.finish_scope is FinishScope.CYCLE
     # 严禁点击免费扫荡点 (670, 650)
     assert all((x, y) != (670.0, 650.0) for _, x, y, _ in state["clicked_labels"])
     # forge 的广告应已正常领取，但 heroExp 仍为第 1 档 -> 绝不标当日耗尽

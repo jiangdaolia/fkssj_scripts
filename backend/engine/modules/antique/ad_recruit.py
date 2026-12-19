@@ -19,13 +19,13 @@ from backend.engine.core.contracts import (
     TaskDescriptor,
     TaskRole,
 )
+from backend.engine.modules._rewarded_ad_common import build_guarded_rewarded_ad_card
 from backend.engine.modules.hero.ad_recruit import (
     ANTIQUE_TAB_SAFE_PT,
     AdPlayerFactory,
     RecruitTarget,
     _BaseAdRecruitClaimTask,
 )
-from backend.engine.rewarded_ad_ledger import build_rewarded_ad_card_contribution
 
 
 class AntiqueAdRecruitClaimTask(_BaseAdRecruitClaimTask):
@@ -84,8 +84,12 @@ class AntiqueAdRecruitModule(BaseGameplayModule):
     def task_units(self) -> tuple[AutonomousTaskUnit, ...]:
         return self.units
 
-    def build_card(self, ctx: CycleContext) -> CardContribution:
-        return build_rewarded_ad_card_contribution(ctx, module_id=self.descriptor.module_id)
+    def build_card(self, ctx: CycleContext) -> CardContribution | None:
+        return build_guarded_rewarded_ad_card(
+            ctx,
+            module_id=self.descriptor.module_id,
+            task_id=self._claim_unit.descriptor.task_id,
+        )
 
 
 __all__ = [

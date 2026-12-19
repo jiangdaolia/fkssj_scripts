@@ -84,6 +84,9 @@ EXPECTED_13_MODULE_IDS: frozenset[str] = frozenset(
         "guild.order",
         "island.resident",
         "welfare.daily",
+        "welfare.adShop",
+        "hero.adRecruit",
+        "antique.adRecruit",
         "battle.trial",
         "battle.trial.adSweep",
         "battle.stage.adAfk",
@@ -112,6 +115,9 @@ EXPECTED_20_TASK_IDS: frozenset[str] = frozenset(
         "welfare.daily:evening_tasks",
         "welfare.daily:idle_chest",
         "welfare.daily:redeem_codes",
+        "welfare.adShop:claim",
+        "hero.adRecruit:claim",
+        "antique.adRecruit:claim",
         "battle.trial:sweep",
         "battle.trial.adSweep:claim",
         "battle.stage.adAfk:claim",
@@ -237,16 +243,8 @@ def _iter_non_docstring_string_literals(tree: ast.AST) -> list[tuple[int, str]]:
 def test_all_13_modules_20_tasks_implement_native_autonomous_contract() -> None:
     """校验默认注册表全部 19 模块 / 26 任务 100% 实现原生 AutonomousTaskUnit 契约，零兼容桥、零缺失。"""
     reg = build_default_module_registry()
-    expected_default_modules = EXPECTED_13_MODULE_IDS | {
-        "welfare.adShop",
-        "hero.adRecruit",
-        "antique.adRecruit",
-    }
-    expected_default_tasks = EXPECTED_20_TASK_IDS | {
-        "welfare.adShop:claim",
-        "hero.adRecruit:claim",
-        "antique.adRecruit:claim",
-    }
+    expected_default_modules = EXPECTED_13_MODULE_IDS
+    expected_default_tasks = EXPECTED_20_TASK_IDS
     assert len(expected_default_modules) == 19
     assert len(expected_default_tasks) == 26
     assert frozenset(reg.module_ids) == expected_default_modules
@@ -319,7 +317,10 @@ def test_all_20_tasks_covered_by_offline_6_item_contract_matrix_zero_skips() -> 
         batch_c._make_cargo_berth_scenario(3),
         batch_c._make_guild_scenario(),
         batch_c._make_resident_scenario(),
-        # Battle Rewarded Ad Tasks (Issue #177)
+        # Rewarded Ad Tasks (Spec #173 / Issues #176-#177)
+        standalone_matrix._build_welfare_ad_shop_scenario(),
+        standalone_matrix._build_hero_ad_recruit_scenario(),
+        standalone_matrix._build_antique_ad_recruit_scenario(),
         standalone_matrix._build_battle_trial_ad_sweep_scenario(),
         standalone_matrix._build_battle_stage_ad_afk_scenario(),
         # World (Spec #101 / Issue #105)
@@ -328,6 +329,7 @@ def test_all_20_tasks_covered_by_offline_6_item_contract_matrix_zero_skips() -> 
 
     assert len(CONTRACT_MATRIX_CASE_IDS) == 6
     covered_ids = {sc.task_id for sc in scenarios}
+    assert len(scenarios) == 26
     assert len(scenarios) == len(EXPECTED_20_TASK_IDS)
     assert covered_ids == EXPECTED_20_TASK_IDS
 

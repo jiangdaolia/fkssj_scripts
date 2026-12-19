@@ -7,7 +7,7 @@
   1. 零 `FactStore` 硬依赖、不读取 `battle.trial:sweep` 台账，支持 `cli.py run-task battle.trial.adSweep:claim` 独立运行；
   2. 逐副本实拍三档正交态判定：
      - 第 2 档（紫色气泡待看态 `AD_PURPLE_READY`）：点击安全点 `(600.0, 600.0)`（距 `trial_sweep_diamond_btn` 净余量 75px）→ 交由共享 `RewardedAdPlayerService.watch_rewarded_ad(..., settlement_mode="toast_only", shortcut_probe=...)` 观看 → 回到试炼面板核验进入第 3 档（正交证据）；
-     - 第 1 档（未耗尽纯免费态 `FREE_GREEN`）：严禁越权代点免费扫荡；若 `battle.trial.enabled == True` 则挂起让权（非 `DAILY`），否则跳过该副本且绝不误标该副本当日耗尽；
+     - 第 1 档（未耗尽纯免费态 `FREE_GREEN`）：严禁越权代点纯免费扫荡；若 `battle.trial.enabled == True` 则以非持久 `WAITING_SCHEDULE` 短退避让权（绝不标 `DAILY`），否则跳过该副本且绝不误标该副本当日耗尽；
      - 仅当全部 3 个副本均正向验真处于第 3 档（`DIAMOND_EXHAUSTED`）时，才写入 `FinishScope.DAILY`；
   3. 完整接入 `ctx.rewarded_ad_ledger`（广告池冷却、单任务 15m 冷却、3 连败降级、`maxPerWake` 波次限流与公平轮转）及 `AdExternalJumpError` 零点击熔断透传；
   4. 全部点击点 0 命中 10 类付费硬黑名单，绝不申请 `StrongContextProof` 黑名单豁免。
@@ -38,6 +38,12 @@ from backend.engine.core.contracts import (
     TaskRole,
     WithdrawReason,
 )
+from backend.engine.modules._rewarded_ad_common import (
+    build_guarded_rewarded_ad_card,
+    evaluate_rewarded_ad_eligibility,
+    read_rewarded_ad_module_daily_state,
+    resolve_ad_player_outcome,
+)
 from backend.engine.modules.battle._trial_layout import (
     TRIAL_AD_PURPLE_BUBBLE_PT,
     TRIAL_AD_PURPLE_BUBBLE_SAFE_RADIUS_PX,
@@ -65,12 +71,10 @@ from backend.engine.rewarded_ad_ledger import (
     REWARDED_AD_DEFAULT_DAILY_LIMITS,
     WAVE_AD_BUDGET_EXHAUSTED_REASON,
     RewardedAdSessionLedger,
-    build_rewarded_ad_card_contribution,
     extract_rewarded_ad_config,
 )
 from backend.vision.ports import CapturedFrame
 from backend.vision.rewarded_ad import (
-    AdExternalJumpError,
     RewardedAdPlayerService,
     RewardedAdStatus,
 )
@@ -78,6 +82,7 @@ from backend.vision.rewarded_ad import (
 MODULE_ID = "battle.trial.adSweep"
 TASK_ID = "battle.trial.adSweep:claim"
 DAILY_LIMIT = REWARDED_AD_DEFAULT_DAILY_LIMITS[TASK_ID]  # 3
+TRIAL_FREE_SWEEP_YIELD_BACKOFF_MS: int = 30_000
 _LABEL_PREFIX = "rewarded_ad:trial_sweep"
 
 
@@ -100,13 +105,7 @@ def _is_free_trial_enabled(desired_config: Mapping[str, Any] | None) -> bool:
 
 
 def _read_ad_trial_daily_state(daily_ledger: Mapping[str, Any] | None) -> dict[str, Any]:
-    if not isinstance(daily_ledger, Mapping):
-        return {}
-    mod_states = daily_ledger.get("moduleStates")
-    if not isinstance(mod_states, Mapping):
-        return {}
-    raw = mod_states.get(MODULE_ID)
-    return dict(raw) if isinstance(raw, Mapping) else {}
+    return read_rewarded_ad_module_daily_state(daily_ledger, MODULE_ID)
 
 
 def _read_exhausted_dungeons(daily_state: Mapping[str, Any]) -> dict[str, bool]:
@@ -152,17 +151,11 @@ class BattleTrialAdSweepTask(BaseAutonomousTask):
         ):
             return TaskEligibility.finished_daily("今日三本试炼激励广告扫荡均已耗尽")
 
-        ad_ledger = view.rewarded_ad_ledger
-        if isinstance(ad_ledger, RewardedAdSessionLedger):
-            blocked = ad_ledger.check_task_eligibility(
-                TASK_ID,
-                now_ms=view.now_ms,
-                desired_config=view.desired_config,
-            )
-            if blocked is not None:
-                return blocked
-
-        return TaskEligibility.runnable()
+        return evaluate_rewarded_ad_eligibility(
+            view,
+            task_id=TASK_ID,
+            module_id=self._module_id,
+        )
 
     async def enter(
         self,
@@ -287,7 +280,7 @@ class BattleTrialAdSweepTask(BaseAutonomousTask):
                 positive_exhausted_notes.append(f"{label}:第3档钻石态")
                 continue
 
-            # 第 1 档：未耗尽纯免费态 -> 严禁越权代点免费扫荡，礼让或跳过，绝不标该副本耗尽
+            # 第 1 档：未耗尽纯免费态 -> 严禁越权代点纯免费扫荡，礼让或跳过，绝不标该副本耗尽
             if cls_before.state is TrialTopRowState.FREE_GREEN:
                 skipped_free_green_labels.append(label)
                 continue
@@ -320,18 +313,11 @@ class BattleTrialAdSweepTask(BaseAutonomousTask):
                 interrupt_check=interrupt_fn,
                 raise_on_external_jump=True,
             )
-            if ad_res.status is RewardedAdStatus.EXTERNAL_JUMP_DETECTED:
-                raise AdExternalJumpError(ad_res.detail or "激励广告播放期检测到外跳")
-
-            decision = (
-                ad_ledger.record_outcome(
-                    TASK_ID,
-                    ad_res.status,
-                    now_ms=ctx.now_ms(),
-                    desired_config=ctx.desired_config,
-                )
-                if ad_ledger is not None
-                else None
+            decision, _now_ms = resolve_ad_player_outcome(
+                ctx,
+                task_id=TASK_ID,
+                ad_result=ad_res,
+                external_jump_fallback_detail="激励广告播放期检测到外跳",
             )
 
             if ad_res.status in (
@@ -509,11 +495,18 @@ class BattleTrialAdSweepTask(BaseAutonomousTask):
 
         if skipped_free_green_labels:
             joined = "、".join(skipped_free_green_labels)
-            reason = (
-                f"试炼 {joined} 仍为未耗尽纯免费态，礼让免费扫荡任务先行"
-                if free_trial_enabled
-                else f"试炼 {joined} 仍为未耗尽纯免费态（免费扫荡未开启），跳过且不标当日耗尽"
-            )
+            if free_trial_enabled:
+                reason = f"试炼 {joined} 仍为未耗尽纯免费态，短退避礼让经验收取纯免费扫荡先行"
+                await _persist_progress(exhausted_all=False, status_text=reason)
+                return TaskExecutionDraft.waiting_schedule(
+                    ctx.now_ms() + TRIAL_FREE_SWEEP_YIELD_BACKOFF_MS,
+                    persistent=False,
+                    wait_summary=reason,
+                    claimed_made_progress=claimed_this_run > 0,
+                    action_evidences=tuple(action_evidences),
+                    event=ev,
+                )
+            reason = f"试炼 {joined} 仍为未耗尽纯免费态（经验收取纯免费扫荡未开启），跳过且不标当日耗尽"
             await _persist_progress(exhausted_all=False, status_text=reason)
             return TaskExecutionDraft.completed(
                 finish_scope=FinishScope.CYCLE,
@@ -546,7 +539,7 @@ class BattleTrialAdSweepTask(BaseAutonomousTask):
         session: Any = None,
     ) -> None:
         _ = (reason, session)
-        withdraw_from_trial_panel(ctx, label_prefix=_LABEL_PREFIX)
+        withdraw_from_trial_panel(ctx, label_prefix=_LABEL_PREFIX, guard_rewarded_ad=True)
 
 
 class BattleTrialAdSweepModule(BaseGameplayModule):
@@ -569,23 +562,10 @@ class BattleTrialAdSweepModule(BaseGameplayModule):
         return (self._claim_unit,)
 
     def build_card(self, ctx: CycleContext) -> CardContribution | None:
-        ad_cfg = extract_rewarded_ad_config(ctx.desired_config)
-        has_state = bool(_read_ad_trial_daily_state(ctx.daily_ledger))
-        has_output = ctx.get_module_output(self.descriptor.module_id) is not None
-        has_degradation = ctx.degradation.is_task_degraded(TASK_ID) or ctx.degradation.is_module_degraded(
-            self.descriptor.module_id
-        )
-        if not (
-            bool(ad_cfg.get("enabled", False))
-            or ctx.rewarded_ad_ledger is not None
-            or has_state
-            or has_output
-            or has_degradation
-        ):
-            return None
-        return build_rewarded_ad_card_contribution(
+        return build_guarded_rewarded_ad_card(
             ctx,
             module_id=self.descriptor.module_id,
+            task_id=TASK_ID,
         )
 
 
@@ -595,4 +575,5 @@ __all__ = [
     "DAILY_LIMIT",
     "MODULE_ID",
     "TASK_ID",
+    "TRIAL_FREE_SWEEP_YIELD_BACKOFF_MS",
 ]

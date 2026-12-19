@@ -43,22 +43,25 @@ def _roi_line(
 
 
 def test_rewarded_ad_module_has_zero_engine_or_pyobjc_imports() -> None:
-    """backend/vision/rewarded_ad.py 绝不导入任何 backend.engine.* 或 PyObjC 框架。"""
-    mod_path = Path(__file__).resolve().parents[1] / "backend" / "vision" / "rewarded_ad.py"
-    assert mod_path.is_file(), f"Missing module: {mod_path}"
-    tree = ast.parse(mod_path.read_text(encoding="utf-8"), filename=str(mod_path))
+    """backend/vision/rewarded_ad/ 包内全部 .py 文件绝不导入任何 backend.engine.* 或 PyObjC 框架。"""
+    pkg_dir = Path(__file__).resolve().parents[1] / "backend" / "vision" / "rewarded_ad"
+    assert pkg_dir.is_dir(), f"Missing package directory: {pkg_dir}"
+    py_files = sorted(pkg_dir.glob("*.py"))
+    assert len(py_files) >= 4, f"Expected split package files under {pkg_dir}"
     forbidden_prefixes = ("backend.engine", "Quartz", "Vision", "AppKit", "Foundation", "objc")
     found: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name.startswith(forbidden_prefixes):
-                    found.append(alias.name)
-        elif isinstance(node, ast.ImportFrom):
-            mod = node.module or ""
-            if mod.startswith(forbidden_prefixes):
-                found.append(mod)
-    assert found == [], f"Forbidden imports detected in rewarded_ad.py: {found}"
+    for mod_path in py_files:
+        tree = ast.parse(mod_path.read_text(encoding="utf-8"), filename=str(mod_path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name.startswith(forbidden_prefixes):
+                        found.append(f"{mod_path.name}:{alias.name}")
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                if mod.startswith(forbidden_prefixes):
+                    found.append(f"{mod_path.name}:{mod}")
+    assert found == [], f"Forbidden imports detected in backend/vision/rewarded_ad/: {found}"
 
 
 # ---------------------------------------------------------------------------

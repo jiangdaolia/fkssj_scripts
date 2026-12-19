@@ -43,6 +43,14 @@ from backend.engine.core.contracts import (
     TaskRole,
     WithdrawReason,
 )
+from backend.engine.modules._rewarded_ad_common import (
+    build_guarded_rewarded_ad_card,
+    build_non_success_ad_draft,
+    evaluate_rewarded_ad_eligibility,
+    is_still_in_rewarded_ad,
+    read_rewarded_ad_module_daily_state,
+    resolve_ad_player_outcome,
+)
 from backend.engine.modules.battle._trial_layout import count_hsv_purple_pixels
 from backend.engine.modules.island._vision_helpers import (
     RED_BACK_PT,
@@ -58,17 +66,14 @@ from backend.engine.modules.island._vision_helpers import (
     safe_click,
 )
 from backend.engine.rewarded_ad_ledger import (
-    AD_UNAVAILABLE_TASK_COOLDOWN_MS,
     REWARDED_AD_DEFAULT_DAILY_LIMITS,
     WAVE_AD_BUDGET_EXHAUSTED_REASON,
     RewardedAdSessionLedger,
-    build_rewarded_ad_card_contribution,
     extract_rewarded_ad_config,
 )
 from backend.vision.calibration import crop_ref
 from backend.vision.ports import CapturedFrame
 from backend.vision.rewarded_ad import (
-    AdExternalJumpError,
     RewardedAdPlayerService,
     RewardedAdStatus,
 )
@@ -193,13 +198,7 @@ def _is_stage_ad_afk_enabled(desired_config: Mapping[str, Any] | None) -> bool:
 
 
 def _read_stage_ad_afk_daily_state(daily_ledger: Mapping[str, Any] | None) -> dict[str, Any]:
-    if not isinstance(daily_ledger, Mapping):
-        return {}
-    mod_states = daily_ledger.get("moduleStates")
-    if not isinstance(mod_states, Mapping):
-        return {}
-    raw = mod_states.get(MODULE_ID)
-    return dict(raw) if isinstance(raw, Mapping) else {}
+    return read_rewarded_ad_module_daily_state(daily_ledger, MODULE_ID)
 
 
 class BattleStageAdAfkClaimTask(BaseAutonomousTask):
@@ -232,17 +231,11 @@ class BattleStageAdAfkClaimTask(BaseAutonomousTask):
         if bool(daily_st.get("exhaustedToday")) or int(daily_st.get("claimedCount", 0) or 0) >= DAILY_LIMIT:
             return TaskEligibility.finished_daily("今日闯关挂机 2 小时收益激励广告已领取")
 
-        ad_ledger = view.rewarded_ad_ledger
-        if isinstance(ad_ledger, RewardedAdSessionLedger):
-            blocked = ad_ledger.check_task_eligibility(
-                TASK_ID,
-                now_ms=view.now_ms,
-                desired_config=view.desired_config,
-            )
-            if blocked is not None:
-                return blocked
-
-        return TaskEligibility.runnable()
+        return evaluate_rewarded_ad_eligibility(
+            view,
+            task_id=TASK_ID,
+            module_id=self._module_id,
+        )
 
     def _inspect_live_modal(
         self, ctx: TaskExecutionContext, frame: CapturedFrame
@@ -488,18 +481,11 @@ class BattleStageAdAfkClaimTask(BaseAutonomousTask):
             interrupt_check=interrupt_fn,
             raise_on_external_jump=True,
         )
-        if ad_res.status is RewardedAdStatus.EXTERNAL_JUMP_DETECTED:
-            raise AdExternalJumpError(ad_res.detail or "闯关挂机 2 小时收益广告期间检测到外跳")
-
-        decision = (
-            ad_ledger.record_outcome(
-                TASK_ID,
-                ad_res.status,
-                now_ms=ctx.now_ms(),
-                desired_config=ctx.desired_config,
-            )
-            if ad_ledger is not None
-            else None
+        decision, now_ms = resolve_ad_player_outcome(
+            ctx,
+            task_id=TASK_ID,
+            ad_result=ad_res,
+            external_jump_fallback_detail="闯关挂机 2 小时收益广告期间检测到外跳",
         )
 
         if ad_res.status in (
@@ -588,39 +574,17 @@ class BattleStageAdAfkClaimTask(BaseAutonomousTask):
                 daily_commit_fn=_commit_claimed,
             )
 
-        if ad_res.status is RewardedAdStatus.AD_UNAVAILABLE:
-            if decision is not None and decision.should_degrade:
-                reason = decision.degrade_reason or f"闯关挂机 2 小时广告连续无可用降级：{ad_res.detail}"
-                await _persist_state(claimed=0, exhausted=False, status_text=reason)
-                return TaskExecutionDraft.degraded(reason)
-            wake_ms = (
-                decision.effective_wake_at_ms
-                if (decision is not None and decision.effective_wake_at_ms is not None)
-                else (ctx.now_ms() + AD_UNAVAILABLE_TASK_COOLDOWN_MS)
-            )
-            reason = ad_res.detail or "当前无可用激励广告，退避等待"
-            await _persist_state(claimed=0, exhausted=False, status_text=reason)
-            return TaskExecutionDraft.waiting_schedule(
-                wake_ms,
-                persistent=False,
-                wait_summary=reason,
-            )
-
-        if ad_res.status is RewardedAdStatus.FAILED_TIMEOUT:
-            reason = f"闯关挂机 2 小时收益激励广告超时：{ad_res.detail}"
-            await _persist_state(claimed=0, exhausted=False, status_text=reason)
-            return TaskExecutionDraft.degraded(reason)
-
-        # ABORTED_EARLY
-        if decision is not None and decision.should_degrade:
-            reason = decision.degrade_reason or "闯关挂机 2 小时广告连续提前中止转降级"
-            await _persist_state(claimed=0, exhausted=False, status_text=reason)
-            return TaskExecutionDraft.degraded(reason)
-        return TaskExecutionDraft.completed(
-            finish_scope=FinishScope.CYCLE,
+        draft_non_success = build_non_success_ad_draft(
+            ad_res,
+            decision=decision,
+            now_ms=now_ms,
+            timeout_fallback_reason="闯关挂机 2 小时收益激励广告超时",
             claimed_made_progress=False,
-            unmet_goal_without_progress=True,
         )
+        status_note = draft_non_success.error_reason or draft_non_success.wait_summary
+        if status_note:
+            await _persist_state(claimed=0, exhausted=False, status_text=status_note)
+        return draft_non_success
 
     async def withdraw(
         self,
@@ -639,23 +603,27 @@ class BattleStageAdAfkClaimTask(BaseAutonomousTask):
             frame = capture_frame(ctx)
             if is_clean_hud_frame(ctx, frame):
                 return
+            # 严禁在广告顶栏/原生挽留弹窗在场时盲点挂机关闭钮或 RED_BACK_PT(75, 1565)，零点击交由 HudGate 收敛
+            if is_still_in_rewarded_ad(ctx, frame):
+                return
 
-            # 1. 若挂机奖励弹窗仍在，经 VerifiedAnchorProof('hangup_close_x') 合法关闭
+            # 1. 若挂机奖励弹窗仍在，严格验真标题「挂机奖励」后经 VerifiedAnchorProof('hangup_close_x') 关闭
             if match_ui_anchor(ctx, frame, "hangup_close_x"):
                 title_lines = ocr_roi(ctx, frame, HANGUP_TITLE_ROI, roi_name="stage_afk_title")
                 title_text = " ".join(ln.text.strip() for ln in title_lines if ln.text.strip())
-                closed = click_verified_modal_control(
-                    ctx,
-                    frame,
-                    anchor_name="hangup_close_x",
-                    expected_pt=HANGUP_CLOSE_X_PT,
-                    panel_verified=(HANGUP_TITLE_KEYWORD in title_text) or True,
-                    label=f"{_LABEL_PREFIX}:withdraw_close_hangup_{step_idx}",
-                    safe_radius_px=4.0,
-                    settle_s=wait_s,
-                )
-                if closed:
-                    continue
+                if HANGUP_TITLE_KEYWORD in title_text:
+                    closed = click_verified_modal_control(
+                        ctx,
+                        frame,
+                        anchor_name="hangup_close_x",
+                        expected_pt=HANGUP_CLOSE_X_PT,
+                        panel_verified=True,
+                        label=f"{_LABEL_PREFIX}:withdraw_close_hangup_{step_idx}",
+                        safe_radius_px=4.0,
+                        settle_s=wait_s,
+                    )
+                    if closed:
+                        continue
 
             # 2. 若残留恭喜获得结算层，点击安全空白处消解
             ov_lines = ocr_roi(
@@ -706,23 +674,10 @@ class BattleStageAdAfkModule(BaseGameplayModule):
         return (self._claim_unit,)
 
     def build_card(self, ctx: CycleContext) -> CardContribution | None:
-        ad_cfg = extract_rewarded_ad_config(ctx.desired_config)
-        has_state = bool(_read_stage_ad_afk_daily_state(ctx.daily_ledger))
-        has_output = ctx.get_module_output(self.descriptor.module_id) is not None
-        has_degradation = ctx.degradation.is_task_degraded(TASK_ID) or ctx.degradation.is_module_degraded(
-            self.descriptor.module_id
-        )
-        if not (
-            bool(ad_cfg.get("enabled", False))
-            or ctx.rewarded_ad_ledger is not None
-            or has_state
-            or has_output
-            or has_degradation
-        ):
-            return None
-        return build_rewarded_ad_card_contribution(
+        return build_guarded_rewarded_ad_card(
             ctx,
             module_id=self.descriptor.module_id,
+            task_id=TASK_ID,
         )
 
 
