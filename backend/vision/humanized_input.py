@@ -25,6 +25,7 @@ from backend.vision.calibration import (
     REF_WIN_W,
     SHADOWABLE_BACKGROUND_ZONE,
     ContextProofRejectedError,
+    ForbiddenClickZone,
     LayerAHazardBoard,
     StrongContextProof,
     VerifiedAnchorProof,
@@ -215,6 +216,36 @@ class HumanizedInputDriver:
                 hit, x, y, original_x=original_x, original_y=original_y, stage=stage, label=label
             )
 
+    def _find_context_point_violation(
+        self,
+        x: float,
+        y: float,
+        *,
+        proof: StrongContextProof,
+    ) -> tuple[ForbiddenClickZone | None, str | None]:
+        """单一事实来源：校验强上下文点击落点的 Layer A/B/C 禁区与海图有效区约束。"""
+        hit = self._live_hazard_hit(x, y) or self.calibration.check_forbidden_click_under_context(
+            x, y, exempted_zones=proof.exempted_zones
+        )
+        if hit is not None:
+            return (hit, None)
+        if proof.context_kind == "radar_fullscreen_map":
+            lo, hi = RADAR_PIN_ZONE_Y_RANGE
+            if not (lo <= y <= hi):
+                return (None, f"点击落点 y={y:.1f} 超出海图图钉有效区 [{lo:.0f}, {hi:.0f}]")
+        return (None, None)
+
+    def _is_context_point_safe(
+        self,
+        x: float,
+        y: float,
+        *,
+        proof: StrongContextProof,
+    ) -> bool:
+        """无副作用判定单点是否满足强上下文证明约束（复用单一违规判定供抖动安全重采样）。"""
+        hit, bounds_err = self._find_context_point_violation(x, y, proof=proof)
+        return hit is None and bounds_err is None
+
     def _guard_context_point(
         self,
         x: float,
@@ -227,21 +258,17 @@ class HumanizedInputDriver:
         label: str,
     ) -> None:
         """强上下文点击专用防线：Layer A（静态 + 在场实时）永不豁免，仅放行证明登记的 Layer B/C 禁区。"""
-        hit = self._live_hazard_hit(x, y) or self.calibration.check_forbidden_click_under_context(
-            x, y, exempted_zones=proof.exempted_zones
-        )
+        hit, bounds_err = self._find_context_point_violation(x, y, proof=proof)
         if hit is not None:
             self._block(
                 hit, x, y, original_x=original_x, original_y=original_y, stage=stage, label=label
             )
-        if proof.context_kind == "radar_fullscreen_map":
-            lo, hi = RADAR_PIN_ZONE_Y_RANGE
-            if not (lo <= y <= hi):
-                raise ContextProofRejectedError(
-                    f"点击落点 y={y:.1f} 超出海图图钉有效区 [{lo:.0f}, {hi:.0f}]",
-                    context_kind=proof.context_kind,
-                    frame_id=proof.frame_id,
-                )
+        if bounds_err is not None:
+            raise ContextProofRejectedError(
+                bounds_err,
+                context_kind=proof.context_kind,
+                frame_id=proof.frame_id,
+            )
 
     def _sample_truncated_gaussian_offset(self, max_radius: float) -> tuple[float, float]:
         """采样截断二维高斯偏移 (dx, dy)，严格满足 hypot(dx, dy) <= max_radius。"""
@@ -413,14 +440,19 @@ class HumanizedInputDriver:
                 if safe_radius_px is None
                 else max(0.0, float(safe_radius_px))
             )
-            # 抖动后落点仍严格收敛在证明锚点 16px 容差圆内
+            # 抖动后落点仍严格收敛在证明锚点 16px 容差圆内；若随机抖动碰擦相邻未豁免禁区边界则安全重采样，绝不误越界
             eff_radius = min(
                 base_radius * self.config.jitter_scale,
                 max(0.0, float(proof.max_offset_px) - offset),
             )
-            dx, dy = self._sample_truncated_gaussian_offset(eff_radius)
-            tx = max(0.0, min(float(REF_WIN_W), ox + dx))
-            ty = max(0.0, min(float(REF_WIN_H), oy + dy))
+            tx, ty = ox, oy
+            for _ in range(8):
+                dx, dy = self._sample_truncated_gaussian_offset(eff_radius)
+                cand_x = max(0.0, min(float(REF_WIN_W), ox + dx))
+                cand_y = max(0.0, min(float(REF_WIN_H), oy + dy))
+                if self._is_context_point_safe(cand_x, cand_y, proof=proof):
+                    tx, ty = cand_x, cand_y
+                    break
         self._guard_context_point(
             tx, ty, proof=proof, original_x=ox, original_y=oy, stage="post_jitter", label=encoded_label
         )
