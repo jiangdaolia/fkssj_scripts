@@ -431,9 +431,51 @@ def locate_buoy_salvage_button(
     return best_center
 
 
+def find_open_sea_blank_point(
+    frame_ref: np.ndarray,
+    *,
+    calibration: VisionCalibration = DEFAULT_CALIBRATION,
+    search_roi: tuple[int, int, int, int] = (240, 480, 640, 1150),
+    min_clearance_px: float = 24.0,
+) -> tuple[float, float] | None:
+    """在避开 HUD 与 10 类付费黑名单的中央海域内寻找距所有建筑/船只/漂浮物最远的纯海水空白中心点。
+
+    用于误触「拾荒船」或基地建筑弹出世界内选择气泡时 1 步安全消隐；蒙暗全屏弹窗下无纯海水区域自然返回 None。
+    """
+    if frame_ref.shape[:2] != (REF_WIN_H, REF_WIN_W):
+        return None
+    x1, y1, x2, y2 = (
+        max(0, int(search_roi[0])),
+        max(0, int(search_roi[1])),
+        min(REF_WIN_W, int(search_roi[2])),
+        min(REF_WIN_H, int(search_roi[3])),
+    )
+    if x2 - x1 < 64 or y2 - y1 < 64:
+        return None
+
+    patch_hsv = cv2.cvtColor(frame_ref[y1:y2, x1:x2], cv2.COLOR_BGR2HSV)
+    h_ch, s_ch, v_ch = cv2.split(patch_hsv)
+    sea_u8 = _compute_sea_mask(h_ch, s_ch, v_ch).astype(np.uint8) * 255
+    # 置零 1px 边界，确保 distanceTransform 选出最大连通纯海水区的内部几何中心而非 ROI 边缘点
+    sea_u8[0, :] = 0
+    sea_u8[-1, :] = 0
+    sea_u8[:, 0] = 0
+    sea_u8[:, -1] = 0
+    dist = cv2.distanceTransform(sea_u8, cv2.DIST_L2, 5)
+    _, max_val, _, max_loc = cv2.minMaxLoc(dist)
+    if float(max_val) < float(min_clearance_px):
+        return None
+    px = float(x1 + int(max_loc[0]))
+    py = float(y1 + int(max_loc[1]))
+    if calibration.check_forbidden_click(px, py) is not None:
+        return None
+    return (px, py)
+
+
 __all__ = [
     "build_full_sea_playfield_mask",
     "detect_full_sea_floaters",
+    "find_open_sea_blank_point",
     "has_green_checkmark_near",
     "locate_buoy_salvage_button",
 ]

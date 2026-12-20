@@ -236,3 +236,40 @@ def test_macos_window_session_logs_and_exposes_stream_callback_error(
         session._record_stream_callback_error(RuntimeError("decode_stride_err"))
     assert session.last_stream_callback_error == "RuntimeError: decode_stride_err"
     assert any("decode_stride_err" in rec.message for rec in caplog.records)
+
+
+def test_inworld_scavenger_bubble_retreats_via_open_sea_blank_point(tmp_path: Path) -> None:
+    """Issue #242 回归：误触拾荒船等世界内气泡仅遮挡左侧快捷栏时，优先点击纯海水最大空白中心安全消隐。"""
+    from backend.vision.calibration import check_forbidden_click
+    from backend.vision.floater_vision import find_open_sea_blank_point
+
+    tpl_store = VisionTemplateStore()
+    f_clean = _make_sea_hud(tpl_store)
+    # 模拟拾荒船气泡遮盖左侧 equip 快捷栏，并在中央偏左画一块建筑障碍物，测试能自动绕开障碍选纯海空白中心
+    f_bubble = f_clean.copy()
+    cv2.rectangle(f_bubble, (0, 820), (140, 1020), (35, 45, 70), -1)
+    cv2.rectangle(f_bubble, (240, 480), (420, 900), (60, 120, 190), -1)
+
+    pt = find_open_sea_blank_point(f_bubble)
+    assert pt is not None
+    assert 240.0 <= pt[0] <= 640.0 and 480.0 <= pt[1] <= 1150.0
+    assert check_forbidden_click(pt[0], pt[1]) is None
+    # 绝不能落在建筑障碍物矩形内
+    assert not (240.0 <= pt[0] <= 420.0 and 480.0 <= pt[1] <= 900.0)
+
+    # 蒙暗全屏弹窗无纯海水区域 -> 返回 None，继续回退 SAFE_MODAL_DISMISS_PT
+    f_dimmed = synthesize_non_hud_frame(tpl_store, with_red_back=False, bg_color_bgr=(40, 45, 55))
+    assert find_open_sea_blank_point(f_dimmed) is None
+
+    # 端到端退回：仅缺失 hud_shortcut_equip 时点击纯海空白（非聊天栏 y=1480）并 1 步恢复干净 HUD
+    ctx, bundle = _make_ctx(tmp_path, frames=[("clean_1", f_clean)])
+    ok, final = _safe_retreat_to_clean_hud(
+        ctx,
+        CapturedFrame(frame_bgr=f_bubble, timestamp_s=1.0, frame_id="bubble_0"),
+        settle_s=0.0,
+    )
+    assert ok is True
+    assert final.frame_id == "clean_1"
+    assert len(bundle.raw_input.clicks) == 1
+    assert "retreat_sea_blank" in bundle.raw_input.clicks[0].label
+    assert 480.0 <= float(bundle.raw_input.clicks[0].y) <= 1150.0
