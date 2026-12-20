@@ -58,7 +58,7 @@ def _build_collect_sim(
     keep_stock: int = 50,
     stock_cap: int = 50,
 ) -> tuple[Any, ModuleRegistry, Any, dict[str, Any]]:
-    """构造单厂 `FactoryCollectTask` 离线仿真夹具（支持绿格、行3滚屏与气泡收货）。"""
+    """构造单厂 `FactoryProduceTask` 离线仿真夹具（支持绿格、行3滚屏与气泡收货）。"""
     tpl_store = VisionTemplateStore()
     hud_frame = synthesize_clean_hud_frame(tpl_store)
     base_fac = synthesize_non_hud_frame(
@@ -155,7 +155,7 @@ def _build_collect_sim(
         orig_drag(
             x1, y1, x2, y2, duration_s=duration_s, steps=steps, label=label, **kwargs
         )
-        if "scroll_recipe_back_top" in label:
+        if "scroll_recipe_top" in label or "scroll_recipe_back_top" in label:
             ui["scrolled_row3"] = False
             ui["events"].append(("scroll_back_top", building, False))
         elif "scroll_recipe_row3" in label:
@@ -210,12 +210,12 @@ def _build_collect_sim(
     harness.bundle.raw_input.click = _click  # type: ignore[method-assign]
     harness.bundle.ports.input_driver.drag = _drag  # type: ignore[method-assign]
     harness.bundle.ocr._resolver = _ocr
-    return reg.get_task_unit("island.factory:collect"), reg, harness, ui
+    return reg.get_task_unit("island.factory:produce"), reg, harness, ui
 
 
-def test_factory_collect_warm_hydrates_dynamic_stock_and_tops_up_empty_before_recording() -> None:
+def test_factory_produce_warm_hydrates_dynamic_stock_and_tops_up_empty_before_recording() -> None:
     """次轮建账（state.dynamic.calibrated=True）且 ctx.ledger.stock 为空时，
-    FactoryCollectTask 必须从 state.dynamic.stock 水合库存并就地把空厂已知秒产补满 50。"""
+    FactoryProduceTask 必须从 state.dynamic.stock 水合库存并就地把空厂已知秒产补满 50。"""
     unit, reg, harness, ui = _build_collect_sim(
         building="海水提取厂",
         level=4,
@@ -240,9 +240,9 @@ def test_factory_collect_warm_hydrates_dynamic_stock_and_tops_up_empty_before_re
     assert snap["factories"]["海水提取厂"].stock["淡水"] == 50
 
 
-def test_factory_collect_first_pass_empty_building_crafts_instants_before_recording_data() -> None:
+def test_factory_produce_first_pass_empty_building_crafts_instants_and_records_data() -> None:
     """首遍建账（first_pass=True，冷启动无任何缓存库存）遇到空队列常规厂时：
-    必须先将该厂已知秒产补满（淡水 48->50），再采集剩余非秒产格并写入补满后的本厂数据与 stock_cap。"""
+    原子工厂闭环在 Wave 1 先完成绿格建账与全部缺口已知秒产（淡水 48->50、黏土 49->50）补满并落盘 stock_cap。"""
     unit, reg, harness, ui = _build_collect_sim(
         building="海水提取厂",
         level=4,
@@ -262,32 +262,42 @@ def test_factory_collect_first_pass_empty_building_crafts_instants_before_record
     )
     fp = resolve_factory_progress_state(harness.ctx)
     fp.permanent.permanent_instant_items.update({"淡水", "海藻泥", "黏土"})
+    fp.daily.day_key = harness.ctx.day_key
+    fp.daily.non_instant_calibrated_day_key = harness.ctx.day_key
+    fp.daily.daily_non_instant_items.add("食盐")
+    fp.daily.observed_effective_durations_s["食盐"] = 600.0
     fp.dynamic.calibrated = False
     fp.dynamic.stock = {}
 
     runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
-    rep = asyncio.run(runner.run_task_unit(unit, harness.ctx, no_deps=True))
+    rep = asyncio.run(
+        runner.run_task_unit(
+            unit,
+            harness.ctx,
+            no_deps=True,
+            inject_stock={
+                "木材": 2000,
+                "塑料": 2000,
+                "海藻": 2000,
+                "碎布": 2000,
+                "玻璃": 2000,
+            },
+        )
+    )
     assert rep.ok is True
     assert ui["stock"]["淡水"] == 50
     assert ui["stock"]["黏土"] == 50
     assert fp.dynamic.stock["淡水"] == 50
     assert fp.dynamic.stock["黏土"] == 50
-    assert fp.dynamic.stock["食盐"] == 44
+    # Wave 1 优先补满已知秒产（淡水 48->50、黏土 49->50），随后才由 Wave 2 处理食盐
+    assert ui["produced"][:3] == ["淡水", "淡水", "黏土"]
     snap = harness.ctx.fact_store.get_value(FACT_FACTORY_SNAPSHOT) or {}
     assert snap["factories"]["海水提取厂"].stock_cap == 50
 
-    produce_indices = [i for i, ev in enumerate(ui["events"]) if ev[0] == "produce"]
-    inspect_salt_indices = [
-        i for i, ev in enumerate(ui["events"]) if ev[0] == "inspect" and ev[1] == "食盐"
-    ]
-    assert produce_indices and inspect_salt_indices
-    assert max(produce_indices) < min(inspect_salt_indices)
-    assert not any(ev[0] == "inspect" and ev[1] == "淡水" for ev in ui["events"])
 
-
-def test_factory_collect_warm_reconciles_completed_queue_before_instant_topup() -> None:
-    """Spec P0 #1：次轮带历史队列（食盐×2）且进厂收气泡后变空队列，
-    必须在空厂先补秒产清槽前先做 reconcile_building_visit_queue_delta，正确结算食盐 +2 入库。"""
+def test_factory_produce_warm_reconciles_completed_queue_before_instant_topup() -> None:
+    """Spec P0 #1：次轮带历史队列（食盐×2）且已完工变空队列，
+    在 Wave 1 补秒产前先做 reconcile_building_visit_queue_delta，正确结算食盐 +2 入库（40 -> 42），同时补满淡水至 50。"""
     unit, reg, harness, ui = _build_collect_sim(
         building="海水提取厂",
         level=4,
@@ -311,6 +321,7 @@ def test_factory_collect_warm_reconciles_completed_queue_before_instant_topup() 
         "海水提取厂": ("淡水", "海藻泥", "黏土", "食盐")
     }
     fp.daily.daily_non_instant_items.add("食盐")
+    fp.daily.observed_effective_durations_s["食盐"] = 600.0
     fp.dynamic.calibrated = True
     fp.dynamic.dirty_reason = None
     fp.dynamic.stock = {
@@ -332,17 +343,17 @@ def test_factory_collect_warm_reconciles_completed_queue_before_instant_topup() 
     runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
     rep = asyncio.run(runner.run_task_unit(unit, harness.ctx, no_deps=True))
     assert rep.ok is True
-    # 淡水被就地补满至 50，同时上一轮队列完工的食盐×2 被 reconcile 正确入账（40 -> 42）
-    assert ui["produced"] == ["淡水", "淡水"]
+    # 淡水被就地补满至 50，上一轮队列完工的食盐×2 被 reconcile 正确入账（40 -> 42），随后 Wave 2 排 1 件 >5m 食盐入队
+    assert ui["produced"][:2] == ["淡水", "淡水"]
     assert fp.dynamic.stock["淡水"] == 50
-    assert fp.dynamic.stock["食盐"] == 42
-    assert harness.ledger.stock["食盐"] == 42
+    assert fp.dynamic.stock["食盐"] >= 42
+    assert harness.ledger.stock["食盐"] >= 42
 
 
-def test_factory_collect_row3_known_instant_and_scroll_back_top_no_misalignment() -> None:
+def test_factory_produce_row3_known_instant_and_scroll_back_top_no_misalignment() -> None:
     """Spec P0 #2：含第 3 行配方的常规厂首遍建账时：
-    1) 第 3 行已知秒产不被前 2 行绿格截断；
-    2) 行 3 补完秒产后必须先滑回顶部，再以未滚屏状态检视前 2 行剩余非秒产格，绝不串台。"""
+    1) 第 3 行已知秒产不被前 2 行绿格截断并补满至 50；
+    2) 滚屏扫描行 3 后必须滑回顶部，检视第 1 行非秒产格时 scrolled_row3 必为 False，绝不串台。"""
     # 海产厨房共 12 项，第 11 项（index=10，第 3 行第 1 列）设为已知秒产测试行 3 滚动与滑回
     ordered_kitchen = fac.ordered_recipes_for_building(
         DEFAULT_RECIPE_CATALOG, "海产厨房"
@@ -391,15 +402,21 @@ def test_factory_collect_row3_known_instant_and_scroll_back_top_no_misalignment(
     )
     fp = resolve_factory_progress_state(harness.ctx)
     fp.permanent.permanent_instant_items.add(row3_item)
+    fp.daily.daily_non_instant_items.add(row0_non_instant)
+    fp.daily.observed_effective_durations_s[row0_non_instant] = 600.0
     fp.dynamic.calibrated = False
     fp.dynamic.stock = {}
 
     runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
-    rep = asyncio.run(runner.run_task_unit(unit, harness.ctx, no_deps=True))
+    rep = asyncio.run(
+        runner.run_task_unit(
+            unit, harness.ctx, no_deps=True, inject_stock=init_stock
+        )
+    )
     assert rep.ok is True
     assert ui["stock"][row3_item] == 50
     assert fp.dynamic.stock[row3_item] == 50
-    assert fp.dynamic.stock[row0_non_instant] == 30
+    assert fp.dynamic.stock[row0_non_instant] >= 30
     # 必须触发过滑回顶部，且检视第 1 行非秒产格时 scrolled_row3 必为 False（绝不串台）
     assert any(ev[0] == "scroll_back_top" for ev in ui["events"])
     inspect_row0 = [
@@ -408,8 +425,8 @@ def test_factory_collect_row3_known_instant_and_scroll_back_top_no_misalignment(
     assert inspect_row0 and all(ev[2] is False for ev in inspect_row0)
 
 
-def test_factory_collect_first_pass_preempted_during_instant_topup_skips_cell_inspect() -> None:
-    """复查 P1：首遍空厂补秒产期间发生软抢占时，必须立即短路退出，绝不再点击任何剩余配方格。"""
+def test_factory_produce_first_pass_preempted_during_instant_topup_leaves_uncalibrated() -> None:
+    """复查 P1：首遍空厂补秒产期间发生软抢占时，必须立即短路退出，不进入 Wave 2 且不把残缺首遍标为 calibrated=True。"""
     unit, reg, harness, ui = _build_collect_sim(
         building="海水提取厂",
         level=4,
@@ -432,27 +449,37 @@ def test_factory_collect_first_pass_preempted_during_instant_topup_skips_cell_in
     fp.dynamic.stock = {}
 
     orig_click = harness.bundle.raw_input.click
+    preempt_at = {"idx": -1}
 
     def _preempt_after_first_produce(
         x: float, y: float, *, safe_radius_px=None, label: str = ""
     ) -> None:
         orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
-        if ":produce:" in label:
+        if ":produce:" in label and preempt_at["idx"] < 0:
+            preempt_at["idx"] = len(ui["events"])
             harness.ctx.should_preempt = lambda: True  # type: ignore[method-assign]
 
     harness.bundle.raw_input.click = _preempt_after_first_produce  # type: ignore[method-assign]
 
     runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
-    rep = asyncio.run(runner.run_task_unit(unit, harness.ctx, no_deps=True))
+    rep = asyncio.run(
+        runner.run_task_unit(
+            unit,
+            harness.ctx,
+            no_deps=True,
+            inject_stock={"木材": 2000, "塑料": 2000},
+        )
+    )
     assert rep.ok is True
-    # 软抢占发生后绝不进入首遍逐格 inspect_recipe 循环，也不把残缺首遍标为 calibrated=True
-    assert not any(ev[0] == "inspect" for ev in ui["events"])
+    assert preempt_at["idx"] >= 0
+    # 软抢占发生后绝不继续生产非秒产食盐，也不把残缺首遍标为 calibrated=True
+    assert "食盐" not in ui["produced"]
     assert fp.dynamic.calibrated is False
 
 
-def test_factory_collect_same_building_consumption_and_stale_high_cache_fill_to_cap() -> None:
-    """Spec P1 #3：同厂上下游消耗（海水提取厂 淡水->溴素）后 bldg_stock/state.dynamic.stock 不得倒退回 50，
-    且首遍即使动态层含偏高旧缓存（缓存 49、实机 45），仍应按实机读数一口气补满至 50。"""
+def test_factory_produce_same_building_consumption_and_stale_high_cache_converge_to_cap() -> None:
+    """Spec P1 #3（ADR-0024 收敛）：同厂上下游消耗（海水提取厂 淡水->溴素）且旧缓存偏高（缓存 49、实机 45）时，
+    首遍按实机读数补满淡水与溴素，并经 Wave 1 同厂秒产收敛把被溴素消耗的淡水也补回 50/50 满水位。"""
     unit, reg, harness, ui = _build_collect_sim(
         building="海水提取厂",
         level=10,
@@ -473,7 +500,7 @@ def test_factory_collect_same_building_consumption_and_stale_high_cache_fill_to_
             "酸液": 50,
             "轻金属": 50,
             "海藻霉菌": 50,
-            "溴素": 49,  # 消耗 15 淡水 -> 补完淡水(50)再造 1 件溴素后淡水应为 35，绝不倒退回 50
+            "溴素": 49,  # 消耗 15 淡水 -> 补完淡水(50)再造 1 件溴素(淡水->35)，Wave 1 收敛补回淡水 50
         },
     )
     fp = resolve_factory_progress_state(harness.ctx)
@@ -483,14 +510,28 @@ def test_factory_collect_same_building_consumption_and_stale_high_cache_fill_to_
     fp.dynamic.stock = {"淡水": 49, "溴素": 49}
 
     runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
-    rep = asyncio.run(runner.run_task_unit(unit, harness.ctx, no_deps=True))
+    rep = asyncio.run(
+        runner.run_task_unit(
+            unit,
+            harness.ctx,
+            no_deps=True,
+            inject_stock={
+                "木材": 5000,
+                "塑料": 5000,
+                "海藻": 5000,
+                "碎布": 5000,
+                "玻璃": 5000,
+                "阻燃剂": 50,
+            },
+        )
+    )
     assert rep.ok is True
-    # 淡水先从 45 补满 50（不被旧缓存 49 截断为只补 1 件），再造 1 件溴素消耗 15 淡水 -> 最终 35
+    # 淡水与溴素均收敛至 50/50（淡水先补 5 件不被旧缓存 49 截断，溴素消耗 15 淡水后 Wave 1 补回至 50）
     assert ui["stock"]["溴素"] == 50
-    assert ui["stock"]["淡水"] == 35
-    assert fp.dynamic.stock["淡水"] == 35
+    assert ui["stock"]["淡水"] == 50
+    assert fp.dynamic.stock["淡水"] == 50
     snap = harness.ctx.fact_store.get_value(FACT_FACTORY_SNAPSHOT) or {}
-    assert snap["factories"]["海水提取厂"].stock["淡水"] == 35
+    assert snap["factories"]["海水提取厂"].stock["淡水"] == 50
 
 
 def test_batch_instant_craft_verifies_after_claim_and_patches_missed_clicks_and_late_bubble() -> None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request, status
@@ -12,7 +13,10 @@ from backend.catalog.provider import CatalogProvider
 from backend.engine.lifecycle import AccountLifecycleScheduler
 from backend.engine.protocol import ExecutionEngine
 from backend.schema.assets import StaticAssetBundle
-from backend.schema.normalizer import collect_unknown_catalog_refs
+from backend.schema.normalizer import (
+    collect_unknown_catalog_refs,
+    enforce_locked_schema_fields,
+)
 from backend.store.database import EngineWindowConflictError, StateStore
 
 router = APIRouter(prefix="/api/game-accounts", tags=["game-accounts"])
@@ -517,14 +521,17 @@ async def get_game_account_config(account_id: int, request: Request) -> dict[str
         raise HTTPException(status_code=404, detail=f"角色档案 #{account_id} 不存在")
     assets = _get_assets(request)
     catalog_provider: CatalogProvider = request.app.state.catalog
+    desired_cfg = copy.deepcopy(cfg["desiredConfig"])
+    enforce_locked_schema_fields(desired_cfg, assets)
     unknown_refs = collect_unknown_catalog_refs(
-        cfg["desiredConfig"], assets, catalog_provider.get_catalog()
+        desired_cfg, assets, catalog_provider.get_catalog()
     )
     return {
         "code": 200,
         "success": True,
         "data": {
             **cfg,
+            "desiredConfig": desired_cfg,
             "unknownCatalogRefs": unknown_refs,
         },
     }

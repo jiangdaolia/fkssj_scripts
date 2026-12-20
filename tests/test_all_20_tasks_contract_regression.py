@@ -101,7 +101,6 @@ EXPECTED_20_TASK_IDS: frozenset[str] = frozenset(
         "island.building:facility_bubbles",
         "island.farm:harvest",
         "island.farm:replant",
-        "island.factory:collect",
         "island.factory:produce",
         "island.gather.salvage:collect",
         "island.gather.fishing:collect",
@@ -241,17 +240,17 @@ def _iter_non_docstring_string_literals(tree: ast.AST) -> list[tuple[int, str]]:
 
 
 def test_all_13_modules_20_tasks_implement_native_autonomous_contract() -> None:
-    """校验默认注册表全部 19 模块 / 26 任务 100% 实现原生 AutonomousTaskUnit 契约，零兼容桥、零缺失。"""
+    """校验默认注册表全部 19 模块 / 25 任务 100% 实现原生 AutonomousTaskUnit 契约，零兼容桥、零缺失。"""
     reg = build_default_module_registry()
     expected_default_modules = EXPECTED_13_MODULE_IDS
     expected_default_tasks = EXPECTED_20_TASK_IDS
     assert len(expected_default_modules) == 19
-    assert len(expected_default_tasks) == 26
+    assert len(expected_default_tasks) == 25
     assert frozenset(reg.module_ids) == expected_default_modules
     all_descs = reg.all_tasks()
     all_units = reg.all_task_units()
-    assert len(all_descs) == 26
-    assert len(all_units) == 26
+    assert len(all_descs) == 25
+    assert len(all_units) == 25
     assert {t.task_id for t in all_descs} == expected_default_tasks
     assert {u.descriptor.task_id for u in all_units} == expected_default_tasks
 
@@ -302,10 +301,9 @@ def test_all_20_tasks_covered_by_offline_6_item_contract_matrix_zero_skips() -> 
         batch_a._build_gather_scenario("salvage"),
         batch_a._build_gather_scenario("fishing"),
         batch_a._build_gather_scenario("diving"),
-        # Batch B (4，原 idle_restock 已合并进统一 island.factory:produce)
+        # Batch B (3，原 factory:collect 与 idle_restock 已合并进单一原子 island.factory:produce)
         batch_b._build_farm_harvest_scenario(),
         batch_b._build_farm_replant_scenario(),
-        batch_b._build_factory_collect_scenario(),
         batch_b._build_factory_produce_scenario(),
         # Batch C (9)
         batch_c._make_trial_scenario(),
@@ -329,7 +327,7 @@ def test_all_20_tasks_covered_by_offline_6_item_contract_matrix_zero_skips() -> 
 
     assert len(CONTRACT_MATRIX_CASE_IDS) == 6
     covered_ids = {sc.task_id for sc in scenarios}
-    assert len(scenarios) == 26
+    assert len(scenarios) == 25
     assert len(scenarios) == len(EXPECTED_20_TASK_IDS)
     assert covered_ids == EXPECTED_20_TASK_IDS
 

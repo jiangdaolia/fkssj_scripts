@@ -1019,7 +1019,7 @@ def test_farm_replant_missing_seed_submits_unified_resource_request_and_auto_wak
 
 
 # ===========================================================================
-# Slice 3: island.factory:collect 自治契约与 6 项离线矩阵
+# Slice 3: island.factory:produce 单一原子工厂闭环自治契约、6 项矩阵与跨模块双向依赖回归
 # ===========================================================================
 
 
@@ -1028,428 +1028,8 @@ def _make_factory_panel_frame(store: VisionTemplateStore, color: tuple[int, int,
     return synthesize_non_hud_frame(store, with_red_back=True, bg_color_bgr=color)
 
 
-def test_factory_collect_unit_contract_metadata_and_readonly_eligibility() -> None:
-    """Slice 3a: island.factory:collect 声明一等自治任务单元、关注配置路径、WAVE 事实产出与纯只读资格评估。"""
-    from backend.engine.modules.island.factory import (
-        FACT_FACTORY_SNAPSHOT,
-        IslandFactoryModule,
-    )
-
-    mod = IslandFactoryModule()
-    reg = ModuleRegistry([mod])
-    unit = reg.get_task_unit("island.factory:collect")
-    assert unit is not None
-    assert not getattr(unit, "is_legacy_adapter", False)
-    assert isinstance(unit, AutonomousTaskUnit)
-
-    desc = unit.descriptor
-    assert desc.task_id == "island.factory:collect"
-    assert desc.leaves_clean_hud is True
-    assert desc.preemptible is True
-    assert ("island", "factory", "enabled") in desc.watched_config_paths
-    assert ("island", "factory", "gain") in desc.watched_config_paths
-    assert any(
-        p.fact_key == FACT_FACTORY_SNAPSHOT and p.scope is FactScope.WAVE
-        for p in desc.provides_facts
-    )
-
-    cfg_off = _default_cfg()
-    cfg_off["island"]["factory"]["enabled"] = False
-    view_off = EligibilityView(
-        account_id=1,
-        day_key="2025-12-16",
-        now_ms=1_765_800_000_000,
-        desired_config=cfg_off,
-    )
-    assert unit.evaluate_eligibility(view_off).status is TaskEligibilityStatus.DISABLED
-
-    cfg_on = _default_cfg()
-    cfg_on["island"]["factory"]["enabled"] = True
-    view_on = EligibilityView(
-        account_id=1,
-        day_key="2025-12-16",
-        now_ms=1_765_800_000_000,
-        desired_config=cfg_on,
-    )
-    assert unit.evaluate_eligibility(view_on).status is TaskEligibilityStatus.RUNNABLE
-
-
-def _build_factory_collect_scenario() -> TaskContractScenario:
-    from backend.engine.modules.island.factory import (
-        FACT_FACTORY_SNAPSHOT,
-        IslandFactoryModule,
-    )
-
-    tpl_store = VisionTemplateStore()
-    hud_frame = synthesize_clean_hud_frame(tpl_store)
-    fac_frame = _make_factory_panel_frame(tpl_store)
-    dirty_red_frame = synthesize_non_hud_frame(tpl_store, with_red_back=True, bg_color_bgr=(75, 55, 65))
-    dirty_unknown_frame = synthesize_non_hud_frame(tpl_store, with_red_back=False, bg_color_bgr=(45, 45, 55))
-
-    def _base_cfg() -> dict[str, Any]:
-        cfg = _default_cfg()
-        cfg["island"]["factory"]["enabled"] = True
-        cfg["island"]["factory"]["gain"] = True
-        return cfg
-
-    def _normal_flow() -> ContractCaseSetup:
-        mod = IslandFactoryModule()
-        reg = ModuleRegistry([mod])
-        unit = reg.get_task_unit("island.factory:collect")
-        assert unit is not None
-
-        ring = ["金属厂 2级", "材料厂 3级"]
-        ui = {"screen": "hud", "step": 0, "claimed_metal": False}
-        harness = build_contract_offline_context(
-            frames=[("hud", hud_frame)],
-            registry=reg,
-            template_store=tpl_store,
-            desired_config=_base_cfg(),
-        )
-        orig_cap = harness.bundle.window.capture_frame
-        orig_click = harness.bundle.raw_input.click
-
-        def _cap():
-            base = orig_cap()
-            img = fac_frame if ui["screen"] == "factory" else hud_frame
-            return type(base)(
-                frame_bgr=img,
-                timestamp_s=base.timestamp_s,
-                frame_id=f"fac_{ui['step']}_{'c' if ui['claimed_metal'] else 'u'}" if ui["screen"] == "factory" else "hud",
-                geometry=base.geometry,
-                sidebar_expanded=False,
-            )
-
-        def _click(x: float, y: float, *, safe_radius_px: float | None = None, label: str = "") -> None:
-            orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
-            if "open_start_factory" in label:
-                ui["screen"] = "factory"
-                ui["step"] = 0
-            elif "close_factory_panel" in label:
-                ui["screen"] = "hud"
-            elif "factory_prev_arrow" in label or "factory_next_arrow" in label:
-                ui["step"] += 1
-            elif "claim_factory:" in label:
-                ui["claimed_metal"] = True
-
-        def _ocr(_roi: Any, _fid: str | None, roi_name: str | None, _bbox: Any) -> list[OcrLine]:
-            if ui["screen"] != "factory":
-                return []
-            title = ring[ui["step"] % len(ring)]
-            if roi_name == "factory_title":
-                return [OcrLine(title, 0.99)]
-            if roi_name == "factory_claimable":
-                if "金属厂" in title and not ui["claimed_metal"]:
-                    return [OcrLine("可领取", 0.99)]
-                return []
-            if roi_name == "factory_detail":
-                if "金属厂" in title:
-                    qty = 15 if ui["claimed_metal"] else 14
-                    return [OcrLine("粗铁", 0.99), OcrLine(f"库存: {qty}/50", 0.99)]
-                return [OcrLine("布匹", 0.99), OcrLine("库存: 8/50", 0.99)]
-            if roi_name == "factory_queue":
-                return [OcrLine("粗铁 x1", 0.99)] if "金属厂" in title else []
-            return []
-
-        harness.bundle.window.capture_frame = _cap  # type: ignore[method-assign]
-        harness.bundle.raw_input.click = _click  # type: ignore[method-assign]
-        harness.bundle.ocr._resolver = _ocr
-
-        def _check(h, _r) -> bool:
-            fact = h.fact_store.get_value(FACT_FACTORY_SNAPSHOT)
-            return (
-                isinstance(fact, dict)
-                and "金属厂" in fact["factories"]
-                and fact["factories"]["金属厂"].claimed_finished is True
-                and h.ledger.stock.get("粗铁") == 15
-            )
-
-        return ContractCaseSetup(
-            unit=unit,
-            harness=harness,
-            registry=reg,
-            expected_outcome_status=TaskOutcomeStatus.COMPLETED,
-            expected_finish_scope=FinishScope.CYCLE,
-            expect_made_progress=True,
-            expected_post_withdraw_check=_check,
-        )
-
-    def _verified_noop() -> ContractCaseSetup:
-        mod = IslandFactoryModule()
-        reg = ModuleRegistry([mod])
-        unit = reg.get_task_unit("island.factory:collect")
-        assert unit is not None
-
-        ui = {"screen": "hud", "step": 0}
-        harness = build_contract_offline_context(
-            frames=[("hud", hud_frame)],
-            registry=reg,
-            template_store=tpl_store,
-            desired_config=_base_cfg(),
-        )
-        orig_cap = harness.bundle.window.capture_frame
-        orig_click = harness.bundle.raw_input.click
-
-        def _cap():
-            base = orig_cap()
-            img = fac_frame if ui["screen"] == "factory" else hud_frame
-            return type(base)(
-                frame_bgr=img,
-                timestamp_s=base.timestamp_s,
-                frame_id=f"fac_{ui['step']}" if ui["screen"] == "factory" else "hud",
-                geometry=base.geometry,
-                sidebar_expanded=False,
-            )
-
-        def _click(x: float, y: float, *, safe_radius_px: float | None = None, label: str = "") -> None:
-            orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
-            if "open_start_factory" in label:
-                ui["screen"] = "factory"
-                ui["step"] = 0
-            elif "close_factory_panel" in label:
-                ui["screen"] = "hud"
-            elif "factory_prev_arrow" in label or "factory_next_arrow" in label:
-                ui["step"] += 1
-
-        def _ocr(_roi: Any, _fid: str | None, roi_name: str | None, _bbox: Any) -> list[OcrLine]:
-            if ui["screen"] != "factory":
-                return []
-            if roi_name == "factory_title":
-                return [OcrLine("金属厂 2级", 0.99)]
-            if roi_name == "factory_detail":
-                return [OcrLine("粗铁", 0.99), OcrLine("库存: 14/50", 0.99)]
-            return []
-
-        harness.bundle.window.capture_frame = _cap  # type: ignore[method-assign]
-        harness.bundle.raw_input.click = _click  # type: ignore[method-assign]
-        harness.bundle.ocr._resolver = _ocr
-        return ContractCaseSetup(
-            unit=unit,
-            harness=harness,
-            registry=reg,
-            expected_outcome_status=TaskOutcomeStatus.COMPLETED,
-            expect_made_progress=False,
-        )
-
-    def _false_positive() -> ContractCaseSetup:
-        """点击 factory_claimable 后气泡仍残留且库存无任何增量：绝不虚报 claimed_finished / made_progress=True！"""
-        mod = IslandFactoryModule()
-        reg = ModuleRegistry([mod])
-        unit = reg.get_task_unit("island.factory:collect")
-        assert unit is not None
-
-        ui = {"screen": "hud", "step": 0}
-        harness = build_contract_offline_context(
-            frames=[("hud", hud_frame)],
-            registry=reg,
-            template_store=tpl_store,
-            desired_config=_base_cfg(),
-        )
-        orig_cap = harness.bundle.window.capture_frame
-        orig_click = harness.bundle.raw_input.click
-
-        def _cap():
-            base = orig_cap()
-            img = fac_frame if ui["screen"] == "factory" else hud_frame
-            return type(base)(
-                frame_bgr=img,
-                timestamp_s=base.timestamp_s,
-                frame_id=f"fac_{ui['step']}" if ui["screen"] == "factory" else "hud",
-                geometry=base.geometry,
-                sidebar_expanded=False,
-            )
-
-        def _click(x: float, y: float, *, safe_radius_px: float | None = None, label: str = "") -> None:
-            orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
-            if "open_start_factory" in label:
-                ui["screen"] = "factory"
-                ui["step"] = 0
-            elif "close_factory_panel" in label:
-                ui["screen"] = "hud"
-            elif "factory_prev_arrow" in label or "factory_next_arrow" in label:
-                ui["step"] += 1
-
-        def _ocr(_roi: Any, _fid: str | None, roi_name: str | None, _bbox: Any) -> list[OcrLine]:
-            if ui["screen"] != "factory":
-                return []
-            if roi_name == "factory_title":
-                return [OcrLine("金属厂 2级", 0.99)]
-            if roi_name == "factory_claimable":
-                # 点击前后气泡完全不变
-                return [OcrLine("可领取", 0.99)]
-            if roi_name == "factory_detail":
-                # 库存毫无增量
-                return [OcrLine("粗铁", 0.99), OcrLine("库存: 14/50", 0.99)]
-            return []
-
-        harness.bundle.window.capture_frame = _cap  # type: ignore[method-assign]
-        harness.bundle.raw_input.click = _click  # type: ignore[method-assign]
-        harness.bundle.ocr._resolver = _ocr
-        return ContractCaseSetup(
-            unit=unit,
-            harness=harness,
-            registry=reg,
-            expect_degraded_on_false_positive=False,
-        )
-
-    def _soft_preempt() -> ContractCaseSetup:
-        mod = IslandFactoryModule()
-        reg = ModuleRegistry([mod])
-        unit = reg.get_task_unit("island.factory:collect")
-        assert unit is not None
-
-        ring = ["金属厂 2级", "材料厂 3级"]
-        ui = {"screen": "hud", "step": 0, "claimed": False, "preempt": False}
-        harness = build_contract_offline_context(
-            frames=[("hud", hud_frame)],
-            registry=reg,
-            template_store=tpl_store,
-            desired_config=_base_cfg(),
-            preempt_check_fn=lambda: bool(ui["preempt"]),
-        )
-        orig_cap = harness.bundle.window.capture_frame
-        orig_click = harness.bundle.raw_input.click
-
-        def _cap():
-            base = orig_cap()
-            img = fac_frame if ui["screen"] == "factory" else hud_frame
-            return type(base)(
-                frame_bgr=img,
-                timestamp_s=base.timestamp_s,
-                frame_id=f"fac_{ui['step']}_{'c' if ui['claimed'] else 'u'}" if ui["screen"] == "factory" else "hud",
-                geometry=base.geometry,
-                sidebar_expanded=False,
-            )
-
-        def _click(x: float, y: float, *, safe_radius_px: float | None = None, label: str = "") -> None:
-            orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
-            if "open_start_factory" in label:
-                ui["screen"] = "factory"
-                ui["step"] = 0
-            elif "close_factory_panel" in label:
-                ui["screen"] = "hud"
-            elif "claim_factory:" in label:
-                ui["claimed"] = True
-                ui["preempt"] = True
-
-        def _ocr(_roi: Any, _fid: str | None, roi_name: str | None, _bbox: Any) -> list[OcrLine]:
-            if ui["screen"] != "factory":
-                return []
-            title = ring[ui["step"] % len(ring)]
-            if roi_name == "factory_title":
-                return [OcrLine(title, 0.99)]
-            if roi_name == "factory_claimable":
-                return [OcrLine("可领取", 0.99)] if not ui["claimed"] else []
-            if roi_name == "factory_detail":
-                qty = 15 if ui["claimed"] else 14
-                return [OcrLine("粗铁", 0.99), OcrLine(f"库存: {qty}/50", 0.99)]
-            return []
-
-        harness.bundle.window.capture_frame = _cap  # type: ignore[method-assign]
-        harness.bundle.raw_input.click = _click  # type: ignore[method-assign]
-        harness.bundle.ocr._resolver = _ocr
-        return ContractCaseSetup(
-            unit=unit,
-            harness=harness,
-            registry=reg,
-            expected_outcome_status=TaskOutcomeStatus.PREEMPTED,
-            expected_post_withdraw_check=lambda h, _r: h.ledger.stock.get("粗铁") == 15,
-        )
-
-    def _dirty_exit_degraded() -> ContractCaseSetup:
-        setup = _verified_noop()
-        orig_cap = setup.harness.bundle.window.capture_frame
-        orig_click = setup.harness.bundle.raw_input.click
-        flag = {"dirty": False}
-
-        def _cap():
-            base = orig_cap()
-            if flag["dirty"]:
-                return type(base)(
-                    frame_bgr=dirty_red_frame,
-                    timestamp_s=base.timestamp_s,
-                    frame_id="dirty_red",
-                    geometry=base.geometry,
-                    sidebar_expanded=False,
-                )
-            return base
-
-        def _click(x: float, y: float, *, safe_radius_px: float | None = None, label: str = "") -> None:
-            orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
-            if "close_factory_panel" in label:
-                flag["dirty"] = True
-            elif "hud_gate" in label or (x <= 120 and y >= 1500 and flag["dirty"]):
-                flag["dirty"] = False
-
-        setup.harness.bundle.window.capture_frame = _cap  # type: ignore[method-assign]
-        setup.harness.bundle.raw_input.click = _click  # type: ignore[method-assign]
-        return setup
-
-    def _dirty_exit_breaker() -> ContractCaseSetup:
-        setup = _verified_noop()
-        orig_cap = setup.harness.bundle.window.capture_frame
-        orig_click = setup.harness.bundle.raw_input.click
-        flag = {"stuck": False}
-
-        def _cap():
-            base = orig_cap()
-            if flag["stuck"]:
-                return type(base)(
-                    frame_bgr=dirty_unknown_frame,
-                    timestamp_s=base.timestamp_s,
-                    frame_id="stuck_unknown",
-                    geometry=base.geometry,
-                    sidebar_expanded=False,
-                )
-            return base
-
-        def _click(x: float, y: float, *, safe_radius_px: float | None = None, label: str = "") -> None:
-            orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
-            if "close_factory_panel" in label:
-                flag["stuck"] = True
-
-        setup.harness.bundle.window.capture_frame = _cap  # type: ignore[method-assign]
-        setup.harness.bundle.raw_input.click = _click  # type: ignore[method-assign]
-        return setup
-
-    def _hard_interrupt() -> ContractCaseSetup:
-        setup = _normal_flow()
-        setup.harness.ctx.set_module_output("_island_stage1_camera_reset_done", True)
-
-        def _trigger(h) -> None:
-            h.bundle.clock.set_slice_hook(
-                lambda: h.bundle.activity_monitor.trigger_human_input("mouse_move")
-            )
-
-        setup.trigger_hard_interrupt = _trigger
-        return setup
-
-    return TaskContractScenario(
-        task_id="island.factory:collect",
-        normal_flow=_normal_flow,
-        verified_noop=_verified_noop,
-        false_positive=_false_positive,
-        soft_preempt_and_recovery=_soft_preempt,
-        hard_interrupt=_hard_interrupt,
-        missing_facts=None,
-        dirty_exit_escalation_degraded=_dirty_exit_degraded,
-        dirty_exit_escalation_breaker=_dirty_exit_breaker,
-    )
-
-
-@pytest.mark.parametrize("case_id", CONTRACT_MATRIX_CASE_IDS)
-def test_factory_collect_contract_matrix(case_id: str) -> None:
-    """Slice 3b: island.factory:collect 全量通过 6 项强制离线契约测试矩阵。"""
-    run_contract_matrix_case(_build_factory_collect_scenario(), case_id)
-
-
-# ===========================================================================
-# Slice 4: island.factory:produce 自治契约、6 项矩阵与三项跨模块双向依赖回归
-# ===========================================================================
-
-
 def test_factory_produce_unit_contract_metadata_readonly_eligibility_and_zero_scheduler_backdoor() -> None:
-    """Slice 4a: island.factory:produce 声明一等自治任务单元、硬依赖 snapshot + 软依赖 fixed_reduction、纯只读资格，且零 _scheduler 私有后门。"""
+    """Slice 3a: island.factory:produce 声明单一原子自治任务单元、产出 WAVE 级 snapshot、软依赖 fixed_reduction、纯只读资格，且零 _scheduler 私有后门。"""
     import ast
     from pathlib import Path
 
@@ -1463,6 +1043,7 @@ def test_factory_produce_unit_contract_metadata_readonly_eligibility_and_zero_sc
 
     mod = IslandFactoryModule()
     reg = ModuleRegistry([mod])
+    assert reg.get_task_unit("island.factory:collect") is None
     unit = reg.get_task_unit("island.factory:produce")
     assert unit is not None
     assert not getattr(unit, "is_legacy_adapter", False)
@@ -1473,10 +1054,14 @@ def test_factory_produce_unit_contract_metadata_readonly_eligibility_and_zero_sc
     assert desc.leaves_clean_hud is True
     assert desc.preemptible is True
     assert ("island", "factory", "enabled") in desc.watched_config_paths
+    assert ("island", "factory", "gain") in desc.watched_config_paths
     assert ("island", "factory", "produce") in desc.watched_config_paths
     assert any(
-        r.fact_key == FACT_FACTORY_SNAPSHOT and r.hard is True
-        for r in desc.requires_facts
+        p.fact_key == FACT_FACTORY_SNAPSHOT and p.scope is FactScope.WAVE
+        for p in desc.provides_facts
+    )
+    assert not any(
+        r.fact_key == FACT_FACTORY_SNAPSHOT for r in desc.requires_facts
     )
     assert any(
         r.fact_key == FACT_BASIC_FIXED_REDUCTION and r.hard is False
@@ -1484,8 +1069,7 @@ def test_factory_produce_unit_contract_metadata_readonly_eligibility_and_zero_sc
     )
 
     cfg_off = _default_cfg()
-    cfg_off["island"]["factory"]["enabled"] = True
-    cfg_off["island"]["factory"]["produce"] = False
+    cfg_off["island"]["factory"]["enabled"] = False
     view_off = EligibilityView(
         account_id=1,
         day_key="2025-12-16",
@@ -1493,6 +1077,18 @@ def test_factory_produce_unit_contract_metadata_readonly_eligibility_and_zero_sc
         desired_config=cfg_off,
     )
     assert unit.evaluate_eligibility(view_off).status is TaskEligibilityStatus.DISABLED
+
+    # ADR-0024：凡工厂总开关开启，即使旧档案残留 produce=False 也强锁定为 RUNNABLE
+    cfg_legacy_false = _default_cfg()
+    cfg_legacy_false["island"]["factory"]["enabled"] = True
+    cfg_legacy_false["island"]["factory"]["produce"] = False
+    view_legacy_false = EligibilityView(
+        account_id=1,
+        day_key="2025-12-16",
+        now_ms=1_765_800_000_000,
+        desired_config=cfg_legacy_false,
+    )
+    assert unit.evaluate_eligibility(view_legacy_false).status is TaskEligibilityStatus.RUNNABLE
 
     cfg_on = _default_cfg()
     cfg_on["island"]["factory"]["enabled"] = True
@@ -1721,69 +1317,6 @@ def _build_factory_produce_scenario() -> TaskContractScenario:
             expect_degraded_on_false_positive=False,
         )
 
-    def _missing_facts() -> ContractCaseSetup:
-        mod = IslandFactoryModule()
-        reg = ModuleRegistry([mod])
-        unit = reg.get_task_unit("island.factory:produce")
-        assert unit is not None
-
-        ui = {"screen": "hud", "phase": "collect", "step": 0}
-        harness = build_contract_offline_context(
-            frames=[("hud", hud_frame)],
-            registry=reg,
-            template_store=tpl_store,
-            desired_config=_base_cfg(),
-        )
-        orig_cap = harness.bundle.window.capture_frame
-        orig_click = harness.bundle.raw_input.click
-
-        def _cap():
-            base = orig_cap()
-            img = fac_frame if ui["screen"] == "factory" else hud_frame
-            return type(base)(
-                frame_bgr=img,
-                timestamp_s=base.timestamp_s,
-                frame_id=f"fac_{ui['phase']}_{ui['step']}" if ui["screen"] == "factory" else "hud",
-                geometry=base.geometry,
-                sidebar_expanded=False,
-            )
-
-        def _click(x: float, y: float, *, safe_radius_px: float | None = None, label: str = "") -> None:
-            orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
-            if "open_start_factory" in label:
-                ui["screen"] = "factory"
-                ui["phase"] = "collect" if "collect" in label else "produce"
-                ui["step"] = 0
-            elif "close_factory_panel" in label:
-                ui["screen"] = "hud"
-            elif "factory_prev_arrow" in label or "factory_next_arrow" in label:
-                ui["step"] += 1
-
-        def _ocr(_roi: Any, _fid: str | None, roi_name: str | None, _bbox: Any) -> list[OcrLine]:
-            if ui["screen"] != "factory":
-                return []
-            if roi_name == "factory_title":
-                return [OcrLine("材料厂 4级", 0.99)]
-            if roi_name == "factory_detail" and ui["phase"] == "collect":
-                return [OcrLine("布匹", 0.99), OcrLine("库存: 0/50", 0.99)]
-            if roi_name == "factory_slot1_countdown" and ui["phase"] == "produce":
-                return [OcrLine("00:05:00", 0.99)]
-            return []
-
-        harness.bundle.window.capture_frame = _cap  # type: ignore[method-assign]
-        harness.bundle.raw_input.click = _click  # type: ignore[method-assign]
-        harness.bundle.ocr._resolver = _ocr
-
-        return ContractCaseSetup(
-            unit=unit,
-            harness=harness,
-            registry=reg,
-            inject_stock={"碎布": 500, "布匹": 0},
-            inject_demands={"布匹": 1},
-            expected_missing_facts=(FACT_FACTORY_SNAPSHOT,),
-            expected_auto_ran_deps=("island.factory:collect",),
-        )
-
     def _soft_preempt() -> ContractCaseSetup:
         mod = IslandFactoryModule()
         reg = ModuleRegistry([mod])
@@ -1819,7 +1352,7 @@ def _build_factory_produce_scenario() -> TaskContractScenario:
                 ui["step"] = 0
             elif "close_factory_panel" in label:
                 ui["screen"] = "hud"
-            elif "instant_claim:" in label:
+            elif ":produce:" in label:
                 ui["preempt"] = True
 
         def _ocr(_roi: Any, _fid: str | None, roi_name: str | None, _bbox: Any) -> list[OcrLine]:
@@ -1928,7 +1461,7 @@ def _build_factory_produce_scenario() -> TaskContractScenario:
         false_positive=_false_positive,
         soft_preempt_and_recovery=_soft_preempt,
         hard_interrupt=_hard_interrupt,
-        missing_facts=_missing_facts,
+        missing_facts=None,
         dirty_exit_escalation_degraded=_dirty_exit_degraded,
         dirty_exit_escalation_breaker=_dirty_exit_breaker,
     )
@@ -2050,7 +1583,7 @@ async def test_bidirectional_farm_seed_shortage_triggers_seed_factory_and_auto_w
             ui["screen"] = "hud"
         elif "factory_prev_arrow" in label or "factory_next_arrow" in label:
             ui["step"] += 1
-        elif "instant_claim:" in label and "玉米种子" in label:
+        elif ":produce:" in label and "玉米种子" in label:
             ui["seeds"] += 1
 
     def _drag(sx: float, sy: float, ex: float, ey: float, **kwargs: Any) -> None:
@@ -2145,8 +1678,10 @@ async def test_bidirectional_farm_seed_shortage_triggers_seed_factory_and_auto_w
     ids = [s.task_id for s in steps]
 
     # 农田补种先因缺种子发资源请求入 waiting_resource -> 选种厂秒产补齐玉米种子(+2) -> 账本自动唤醒农田补种第 2 次种下 2 块玉米！
+    # 注：_StubCornTask 声明了对 island.factory:snapshot 的 hard=True 依赖，故 island.factory:produce 先前置建账 1 次，
+    # 随后在农田缺种发资源请求后被账本自动重激活执行第 2 次补种（共 2 次，取代旧 collect+produce 分拆）。
     assert ids.count("island.farm:replant") == 2
-    assert ids.count("island.factory:produce") == 1
+    assert ids.count("island.factory:produce") == 2
     first_replant = next(s for s in steps if s.task_id == "island.farm:replant")
     assert first_replant.state_after is TaskState.WAITING
     assert first_replant.reason_after == "waiting_resource"

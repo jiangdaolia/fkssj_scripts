@@ -368,7 +368,7 @@ def is_demand_source_switch_enabled(
         return bool(resident.get("enabled", False))
     if source == "factory":
         factory = _safe_dict(island.get("factory"))
-        return bool(factory.get("enabled", False)) and bool(factory.get("produce", True))
+        return bool(factory.get("enabled", False))
     if source == "museum":
         museum = _safe_dict(island.get("museum"))
         return bool(museum.get("enabled", False))
@@ -541,11 +541,11 @@ def project_scheduling_config(
     for k, v in farm_dropped.items():
         merged_dropped.setdefault(k, v)
 
-    # 2. 工厂基础开关与 15 类禁用工厂双向归一
+    # 2. 工厂基础开关与 15 类禁用工厂双向归一（ADR-0024：凡工厂总开关开启，自动领取与自动生产恒定生效）
     factory_connected = str(resolved_caps.get("island.factory", "unimplemented")) == "connected"
     factory_enabled = factory_connected and bool(factory_cfg.get("enabled", False))
-    factory_gain = factory_enabled and bool(factory_cfg.get("gain", True))
-    factory_produce = factory_enabled and bool(factory_cfg.get("produce", True))
+    factory_gain = factory_enabled
+    factory_produce = factory_enabled
     factory_demand_produce = factory_produce and bool(factory_cfg.get("demandProduce", False))
     configured_keep_stock = max(0, _safe_int(factory_cfg.get("keepStock", 80), 80))
     effective_keep_stock = min(configured_keep_stock, cap_ceiling)

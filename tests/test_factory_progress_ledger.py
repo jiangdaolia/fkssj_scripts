@@ -4,18 +4,21 @@
 import json
 
 from backend.engine.factory_progress_ledger import (
+    DEFAULT_ENTRY_EMPTY_THRESHOLD_S,
     DEFAULT_MIN_BATCH_DURATION_S,
     DEFAULT_MISSING_COUNTDOWN_FALLBACK_S,
     DEFAULT_NON_INSTANT_REFRESH_DAYS,
     AccountFactoryProgressState,
     BuildingProgressProjection,
     BuildingQueueState,
+    EntryQueueClassification,
     FactoryDailyCalibration,
     FactoryDynamicProgress,
     FactoryPermanentCalibration,
     FactoryProgressStore,
     apply_detail_card_truth_sync,
     apply_external_consumption,
+    classify_entry_queue_snapshot,
     compute_effective_item_duration_s,
     compute_queue_next_claim_at_ms,
     decay_slot1_remaining_s,
@@ -1122,6 +1125,28 @@ def test_estimate_queue_known_remaining_s_and_top_up_short_non_empty_skip_gate()
     assert dec_short.should_skip is False
     assert dec_short.buildings_needing_visit == ("材料厂",)
 
+    # 1b) 剩余 180s + 短品 120s 恰好等于 300s（<= 5 分钟含等号）-> 必须放行续排
+    state.dynamic.buildings["材料厂"] = BuildingQueueState(
+        official_name="材料厂",
+        queue_slots=("短品",),
+        slot1_remaining_s=180.0,
+        recorded_at_ms=now_ms,
+        queue_capacity=6,
+        level=3,
+        next_claim_at_ms=now_ms + 180_000,
+    )
+    dec_exact_fit_300 = should_skip_factory_visit(
+        state,
+        now_ms=now_ms,
+        target_items_by_building={"材料厂": ("淡水", "短品", "长品")},
+        stock_targets={"淡水": 50, "短品": 50, "长品": 50},
+        recipes=recipes,
+        fill_non_empty_instant_slots=False,
+        top_up_short_non_empty=True,
+    )
+    assert dec_exact_fit_300.should_skip is False
+    assert dec_exact_fit_300.buildings_needing_visit == ("材料厂",)
+
     # 2) 恰好剩余 300s（不严格小于 300s）-> 0 点击跳过
     state.dynamic.buildings["材料厂"] = BuildingQueueState(
         official_name="材料厂",
@@ -1480,6 +1505,239 @@ def test_invalidate_non_instant_calibration_and_store_clear(tmp_path):
 
     reloaded = store.load(12, current_day_key="2026-12-05")
     assert reloaded == cleared
+
+
+def test_classify_entry_queue_snapshot_empty_non_empty_and_fallback_probe():
+    """进厂截图 < 5s 判空原语完整覆盖 empty / non_empty / fallback_probe_5s 三态。"""
+    assert DEFAULT_ENTRY_EMPTY_THRESHOLD_S == 5.0
+
+    daily = FactoryDailyCalibration(
+        day_key="2026-12-19",
+        observed_effective_durations_s={
+            "零秒产": 0.0,
+            "微短品": 4.0,
+            "短品": 120.0,
+        },
+    )
+    permanent = {"淡水"}
+
+    # 1. 空队列（0 槽）-> empty
+    res_zero = classify_entry_queue_snapshot(
+        queue_occupied=0,
+        queue_slots=(),
+        slot1_remaining_s=None,
+        daily=daily,
+        permanent_instant_items=permanent,
+    )
+    assert isinstance(res_zero, EntryQueueClassification)
+    assert res_zero.classification == "empty"
+    assert res_zero.known_total_remaining_s == 0.0
+    assert res_zero.has_unknown_slot is False
+
+    # 2. 单槽剩余 4.9s < 5s 且无未知后槽 -> empty
+    res_single_under = classify_entry_queue_snapshot(
+        queue_occupied=1,
+        queue_slots=("短品",),
+        slot1_remaining_s=4.9,
+        daily=daily,
+        permanent_instant_items=permanent,
+    )
+    assert res_single_under.classification == "empty"
+    assert res_single_under.known_total_remaining_s == 4.9
+    assert res_single_under.has_unknown_slot is False
+
+    # 3. 多槽：第 1 槽 3.0s + 后续均为已知秒产（永久秒产 & 0s 实测秒产）-> 总计 3.0s < 5s -> empty
+    res_instant_tail = classify_entry_queue_snapshot(
+        queue_occupied=3,
+        queue_slots=("短品", "淡水", "零秒产"),
+        slot1_remaining_s=3.0,
+        daily=daily,
+        permanent_instant_items=permanent,
+    )
+    assert res_instant_tail.classification == "empty"
+    assert res_instant_tail.known_total_remaining_s == 3.0
+    assert res_instant_tail.has_unknown_slot is False
+
+    # 4. 第 1 槽倒计时不可读，但全部占用槽均已知为永久/0s 秒产 -> empty
+    res_all_instants = classify_entry_queue_snapshot(
+        queue_occupied=2,
+        queue_slots=("淡水", "零秒产"),
+        slot1_remaining_s=None,
+        daily=daily,
+        permanent_instant_items=permanent,
+    )
+    assert res_all_instants.classification == "empty"
+    assert res_all_instants.known_total_remaining_s == 0.0
+    assert res_all_instants.has_unknown_slot is False
+
+    # 5. 单槽恰好 5.0s (>= 5.0s) -> non_empty（0 等待）
+    res_eq_5 = classify_entry_queue_snapshot(
+        queue_occupied=1,
+        queue_slots=("短品",),
+        slot1_remaining_s=5.0,
+        daily=daily,
+        permanent_instant_items=permanent,
+    )
+    assert res_eq_5.classification == "non_empty"
+    assert res_eq_5.known_total_remaining_s == 5.0
+    assert res_eq_5.has_unknown_slot is False
+
+    # 6. 第 1 槽 2.0s < 5s，但第 2 槽已知 4.0s，累加 6.0s >= 5s -> non_empty（0 等待）
+    res_sum_over_5 = classify_entry_queue_snapshot(
+        queue_occupied=2,
+        queue_slots=("短品", "微短品"),
+        slot1_remaining_s=2.0,
+        daily=daily,
+        permanent_instant_items=permanent,
+    )
+    assert res_sum_over_5.classification == "non_empty"
+    assert res_sum_over_5.known_total_remaining_s == 6.0
+    assert res_sum_over_5.has_unknown_slot is False
+
+    # 7. 第 1 槽 2.0s + 第 2 槽 4.0s + 第 3 槽未知 -> 已知下界 6.0s >= 5s 仍直接判 non_empty（0 等待）
+    res_lower_bound_over_5 = classify_entry_queue_snapshot(
+        queue_occupied=3,
+        queue_slots=("短品", "微短品", "未知品"),
+        slot1_remaining_s=2.0,
+        daily=daily,
+        permanent_instant_items=permanent,
+    )
+    assert res_lower_bound_over_5.classification == "non_empty"
+    assert res_lower_bound_over_5.known_total_remaining_s == 6.0
+    assert res_lower_bound_over_5.has_unknown_slot is True
+
+    # 8. 队列非空且第 1 槽倒计时不可读（None 或负数），且非全已知秒产 -> fallback_probe_5s
+    res_unreadable_none = classify_entry_queue_snapshot(
+        queue_occupied=1,
+        queue_slots=("短品",),
+        slot1_remaining_s=None,
+        daily=daily,
+        permanent_instant_items=permanent,
+    )
+    assert res_unreadable_none.classification == "fallback_probe_5s"
+    assert res_unreadable_none.has_unknown_slot is True
+
+    res_unreadable_neg = classify_entry_queue_snapshot(
+        queue_occupied=2,
+        queue_slots=("淡水", "未知品"),
+        slot1_remaining_s=-1.0,
+        daily=daily,
+        permanent_instant_items=permanent,
+    )
+    assert res_unreadable_neg.classification == "fallback_probe_5s"
+    assert res_unreadable_neg.has_unknown_slot is True
+
+    # 9. 已知总计 < 5s 但存在未知后槽（未实测品名 或 占位 None 或 识别槽数少于占用槽数）-> fallback_probe_5s
+    res_unknown_item = classify_entry_queue_snapshot(
+        queue_occupied=2,
+        queue_slots=("短品", "未知品"),
+        slot1_remaining_s=2.0,
+        daily=daily,
+        permanent_instant_items=permanent,
+    )
+    assert res_unknown_item.classification == "fallback_probe_5s"
+    assert res_unknown_item.known_total_remaining_s == 2.0
+    assert res_unknown_item.has_unknown_slot is True
+
+    res_missing_slot_name = classify_entry_queue_snapshot(
+        queue_occupied=2,
+        queue_slots=("短品",),
+        slot1_remaining_s=2.0,
+        daily=daily,
+        permanent_instant_items=permanent,
+    )
+    assert res_missing_slot_name.classification == "fallback_probe_5s"
+    assert res_missing_slot_name.known_total_remaining_s == 2.0
+    assert res_missing_slot_name.has_unknown_slot is True
+
+    res_none_slot = classify_entry_queue_snapshot(
+        queue_occupied=2,
+        queue_slots=("短品", None),
+        slot1_remaining_s=2.0,
+        daily=daily,
+        permanent_instant_items=permanent,
+    )
+    assert res_none_slot.classification == "fallback_probe_5s"
+    assert res_none_slot.has_unknown_slot is True
+
+    # 10. 单槽无名但倒计时已读出 < 5s（无后槽），以及尾部固定长度 None 填充槽 -> empty
+    res_single_unnamed = classify_entry_queue_snapshot(
+        queue_occupied=1,
+        queue_slots=(),
+        slot1_remaining_s=3.5,
+        daily=daily,
+        permanent_instant_items=permanent,
+    )
+    assert res_single_unnamed.classification == "empty"
+    assert res_single_unnamed.known_total_remaining_s == 3.5
+    assert res_single_unnamed.has_unknown_slot is False
+
+    res_padded_none = classify_entry_queue_snapshot(
+        queue_occupied=1,
+        queue_slots=("短品", None, None),
+        slot1_remaining_s=2.5,
+        daily=daily,
+        permanent_instant_items=permanent,
+    )
+    assert res_padded_none.classification == "empty"
+    assert res_padded_none.has_unknown_slot is False
+
+    # 11. 视觉占用数漏读为 0 但槽名列表非空且倒计时 >= 5s -> 不得误判为空厂
+    res_mismatch_occ = classify_entry_queue_snapshot(
+        queue_occupied=0,
+        queue_slots=("短品",),
+        slot1_remaining_s=10.0,
+        daily=daily,
+        permanent_instant_items=permanent,
+    )
+    assert res_mismatch_occ.classification == "non_empty"
+    assert res_mismatch_occ.known_total_remaining_s == 10.0
+
+    # 12. 倒计时不可读（None 或 < 0），但后续已知槽耗时之和 >= 5.0s -> 下界已达阈值，直接判 non_empty（0 等待）
+    res_unreadable_tail_ge_5 = classify_entry_queue_snapshot(
+        queue_occupied=2,
+        queue_slots=("短品", "短品"),
+        slot1_remaining_s=None,
+        daily=daily,
+        permanent_instant_items=permanent,
+    )
+    assert res_unreadable_tail_ge_5.classification == "non_empty"
+    assert res_unreadable_tail_ge_5.known_total_remaining_s == 120.0
+    assert res_unreadable_tail_ge_5.has_unknown_slot is True
+
+    res_unreadable_tail_exact_5 = classify_entry_queue_snapshot(
+        queue_occupied=3,
+        queue_slots=("未知第1槽", "微短品", "微短品"),
+        slot1_remaining_s=None,
+        daily=daily,
+        permanent_instant_items=permanent,
+    )
+    assert res_unreadable_tail_exact_5.classification == "non_empty"
+    assert res_unreadable_tail_exact_5.known_total_remaining_s == 8.0
+
+    # 13. 倒计时可读且恰好为 0.0s（如 00:00）-> 单槽直接判 empty，若后槽 >= 5s 则判 non_empty
+    res_zero_cd_single = classify_entry_queue_snapshot(
+        queue_occupied=1,
+        queue_slots=("短品",),
+        slot1_remaining_s=0.0,
+        daily=daily,
+        permanent_instant_items=permanent,
+    )
+    assert res_zero_cd_single.classification == "empty"
+    assert res_zero_cd_single.known_total_remaining_s == 0.0
+    assert res_zero_cd_single.has_unknown_slot is False
+
+    res_zero_cd_with_long_tail = classify_entry_queue_snapshot(
+        queue_occupied=2,
+        queue_slots=("短品", "短品"),
+        slot1_remaining_s=0.0,
+        daily=daily,
+        permanent_instant_items=permanent,
+    )
+    assert res_zero_cd_with_long_tail.classification == "non_empty"
+    assert res_zero_cd_with_long_tail.known_total_remaining_s == 120.0
+
+
 
 
 

@@ -485,10 +485,6 @@ def test_slice1_native_10_module_projection_role_card_degradation_alert_and_even
     ctx.set_module_output("island.farm:harvest", s1.farm)
     ctx.set_module_output("island.farm:replant", s4.farm)
     ctx.set_module_output(
-        "island.factory:collect",
-        {"factories": dict(s1.factories), "visited_buildings": s1.visited_buildings},
-    )
-    ctx.set_module_output(
         "island.factory:produce",
         {
             "pass2_short_circuited": False,
@@ -496,6 +492,7 @@ def test_slice1_native_10_module_projection_role_card_degradation_alert_and_even
             "long_queued": dict(s4.long_queued_totals),
             "pending_unmet_gaps": dict(s4.pending_unmet_gaps),
             "buildings": dict(s4.buildings),
+            "visited_buildings": list(s1.visited_buildings),
         },
     )
     ctx.set_module_output("island.gather:_scene_runs", s3.scene_runs)

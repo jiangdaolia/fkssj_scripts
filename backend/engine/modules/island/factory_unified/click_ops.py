@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.core.contracts import ActionEvidence
@@ -13,6 +13,7 @@ from backend.engine.factory_progress_bridge import persist_factory_progress_stat
 from backend.engine.factory_progress_ledger import (
     AccountFactoryProgressState,
     DEFAULT_MISSING_COUNTDOWN_FALLBACK_S,
+    classify_entry_queue_snapshot,
     record_building_action_mutation,
 )
 from backend.engine.modules.island._factory_slot1_drain import (
@@ -28,6 +29,7 @@ from backend.engine.modules.island._supply_helpers import (
     capture_frame,
     ocr_roi,
     parse_duration_seconds,
+    parse_duration_seconds_optional,
     parse_named_counts,
     raise_if_interrupted,
     sleep_interruptible,
@@ -39,6 +41,11 @@ from backend.engine.recipe_dag import (
 )
 from backend.engine.scheduling_projector import SchedulingProjection
 from backend.vision.ports import CapturedFrame
+
+if TYPE_CHECKING:
+    from backend.engine.modules.island.factory_unified.runtime import (
+        UnifiedProduceRuntime,
+    )
 
 ClickOutcome = Literal[
     "crafted_instant",
@@ -232,13 +239,17 @@ class _FactoryRingNavigator:
         max_steps = max(fac.MAX_FACTORY_LOOP_STEPS, max(1, ring_size_hint) + 2)
         remaining_steps = max_steps
         fell_back = False
+        first_hop = True
         while remaining_steps > 0:
             remaining_steps -= 1
+            # 离厂单次收气泡铁律（ADR-0024）：仅离开当前停留建筑的第 1 步收取气泡，
+            # 途经中间建筑跳步时绝不多余点击气泡。
             stepped = self.step_once(
                 stage_prefix=stage_prefix,
-                claim_before_leave=True,
+                claim_before_leave=first_hop,
                 direction=chosen_dir,
             )
+            first_hop = False
             if not stepped:
                 if self.preempted:
                     return False
@@ -338,11 +349,6 @@ def _observe_building_panel_queue(
                 frame.frame_bgr, green_cells, ordered_recipes
             )
     else:
-        for rec_node in ordered_recipes:
-            if rec_node.unlock_level is None or (
-                level is not None and rec_node.unlock_level <= level
-            ):
-                bldg_unlocked.add(rec_node.item)
         detail_lines = ocr_roi(
             ctx, latest_frame, fac.FACTORY_DETAIL_ROI, roi_name="factory_detail"  # type: ignore[arg-type]
         )
@@ -357,6 +363,21 @@ def _observe_building_panel_queue(
         obs_cap = fac.parse_detail_stock_cap(detail_lines)
         if obs_cap is not None:
             bldg_stock_cap = obs_cap
+        if official_name == "选种厂" and ordered_recipes:
+            inferred_seed_unlocked = {
+                item
+                for item in bldg_stock
+                if item in ctx.recipes
+                and ctx.recipes[item].building_official == "选种厂"
+            }
+            if inferred_seed_unlocked:
+                bldg_unlocked.update(inferred_seed_unlocked)
+        if not bldg_unlocked:
+            for rec_node in ordered_recipes:
+                if rec_node.unlock_level is None or (
+                    level is not None and rec_node.unlock_level <= level
+                ):
+                    bldg_unlocked.add(rec_node.item)
 
     slot_items: list[str | None] | None = None
     bldg_in_progress: dict[str, int] = {}
@@ -390,8 +411,8 @@ def _observe_building_panel_queue(
                 roi_name="factory_slot1_countdown",  # type: ignore[arg-type]
             )
         )
-        cd_raw = parse_duration_seconds(cd_text) if cd_text.strip() else 0
-        if cd_raw > 0:
+        cd_raw = parse_duration_seconds_optional(cd_text)
+        if cd_raw is not None and cd_raw >= 0:
             slot1_remaining_s = float(cd_raw)
 
     return (
@@ -691,19 +712,9 @@ def _click_and_probe_slot1_unknown(
     ]:
         if short_rem > 0 and not has_claim and not post_stock_increased:
             sleep_interruptible(ctx, float(short_rem))  # type: ignore[arg-type]
+        # 离厂单次收气泡铁律（ADR-0024）：第 1 槽探测确认秒产后绝不在途中点击「可领取」气泡，
+        # 统一留待离开当前生产建筑前由单一离厂边界钩子收口。
         final_f = ev_frame
-        if has_claim:
-            fac._click_verified_fac(
-                ctx,
-                ev_frame,
-                anchor_name="factory_claimable",
-                expected_pt=fac.FACTORY_CLAIMABLE_PT,
-                panel_verified=True,
-                label=f"stage4:instant_claim:{official_name}:{node.item}",
-                safe_radius_px=4.0,
-                settle_s=0.0,
-            )
-            final_f = capture_frame(ctx)  # type: ignore[arg-type]
         produced = max(1, node.yield_per_batch)
         fac._confirm_instant_permanent_fac(ctx, state, node.item)
         record_building_action_mutation(
@@ -954,3 +965,314 @@ def _click_queue_single_no_probe(
         )
 
     return "no_change", None, None, post_frame
+
+
+@dataclass(frozen=True)
+class EntryQueueResolution:
+    """进厂 `< 5s` 判空分类、受控 5s 等待清空及 5s 兜底复截统一结果。"""
+
+    preempted: bool
+    queue_occupied: int
+    slot_items: list[str | None] | None
+    bldg_in_progress: dict[str, int]
+    slot1_remaining_s: float | None
+
+
+def _credit_dequeued_items(
+    runtime: UnifiedProduceRuntime,
+    before_in_progress: Mapping[str, int],
+    after_in_progress: Mapping[str, int],
+) -> None:
+    """将等待期间自然出队完工的物品安全计入原始库存与动态进度账本。"""
+    for pre_it, pre_cnt in before_in_progress.items():
+        after_cnt = after_in_progress.get(pre_it, 0)
+        dequeued_n = max(0, int(pre_cnt) - int(after_cnt))
+        if dequeued_n <= 0:
+            continue
+        node_d = runtime.ctx.recipes.get(pre_it)
+        cap_d = (
+            node_d.stock_cap
+            if (node_d is not None and node_d.stock_cap > 0)
+            else runtime.proj.native_stock_cap
+        )
+        new_qty = min(cap_d, runtime.raw_inventory.get(pre_it, 0) + dequeued_n)
+        runtime.raw_inventory[pre_it] = new_qty
+        runtime.state.dynamic.stock[pre_it] = new_qty
+        if runtime.ctx.ledger is not None:
+            runtime.ctx.observe_live_stock(pre_it, new_qty)
+
+
+def _poll_wait_queue_drain_5s(
+    runtime: UnifiedProduceRuntime,
+    navigator: _FactoryRingNavigator,
+    *,
+    templates: Sequence[tuple[str, Any, Any]],
+    initial_slot_items: list[str | None] | None,
+    initial_bldg_in_progress: Mapping[str, int],
+    initial_queue_occupied: int,
+    initial_slot1_remaining_s: float | None,
+    timeout_s: float = DEFAULT_SLOT1_NON_INSTANT_PROBE_S,
+    poll_s: float = DEFAULT_SLOT1_PROBE_POLL_S,
+) -> tuple[bool, int, list[str | None] | None, dict[str, int], float | None]:
+    """受控等待最多 5 秒复截（用于 `< 5s` 判空等待出队，或已标非秒产但倒计时不可读的 5s 兜底）。
+
+    返回 `(preempted, queue_occupied, slot_items, bldg_in_progress, slot1_remaining_s)`。
+    """
+    fac = _fac_module()
+    timeout = max(0.0, float(timeout_s))
+    step_poll = max(0.1, float(poll_s))
+    start_mono = _read_monotonic_s(runtime.ctx)
+    slept_acc = 0.0
+
+    cur_occ = initial_queue_occupied
+    cur_slot_items = initial_slot_items
+    cur_in_prog = dict(initial_bldg_in_progress)
+    cur_rem_s = initial_slot1_remaining_s
+
+    while cur_occ > 0:
+        now_mono = _read_monotonic_s(runtime.ctx) if start_mono is not None else None
+        real_elapsed = (
+            max(0.0, now_mono - start_mono)
+            if (start_mono is not None and now_mono is not None)
+            else 0.0
+        )
+        effective_elapsed = max(real_elapsed, slept_acc)
+        remaining_wait = timeout - effective_elapsed
+        if remaining_wait <= 1e-6:
+            break
+        step_s = min(step_poll, remaining_wait)
+        if sleep_preemptible(runtime.ctx, step_s):
+            return True, cur_occ, cur_slot_items, cur_in_prog, cur_rem_s
+        slept_acc += step_s
+
+        poll_frame = capture_frame(runtime.ctx)  # type: ignore[arg-type]
+        navigator.frame = poll_frame
+        new_slot_items: list[str | None] | None = None
+        new_in_prog: dict[str, int] = {}
+        if templates:
+            new_slot_items = fac.identify_queue_slots_self_referenced(
+                poll_frame.frame_bgr, templates
+            )
+            for s_it in new_slot_items:
+                if s_it is not None:
+                    new_in_prog[s_it] = new_in_prog.get(s_it, 0) + 1
+        else:
+            q_lines = ocr_roi(
+                runtime.ctx,
+                poll_frame,
+                fac.FACTORY_QUEUE_ROI,
+                roi_name="factory_queue",  # type: ignore[arg-type]
+            )
+            new_in_prog = parse_named_counts(q_lines)
+
+        matched_cnt = sum(new_in_prog.values())
+        new_occ = min(
+            DEFAULT_QUEUE_CAPACITY,
+            max(matched_cnt, fac._observed_queue_occupied_fac(runtime.ctx, poll_frame)),
+        )
+        new_rem_s: float | None = None
+        if new_occ > 0:
+            cd_text = " ".join(
+                line.text.strip()
+                for line in ocr_roi(
+                    runtime.ctx,
+                    poll_frame,
+                    fac.FACTORY_SLOT1_COUNTDOWN_ROI,
+                    roi_name="factory_slot1_countdown",  # type: ignore[arg-type]
+                )
+            )
+            cd_raw = parse_duration_seconds_optional(cd_text)
+            if cd_raw is not None and cd_raw >= 0:
+                new_rem_s = float(cd_raw)
+
+        cur_occ = new_occ
+        cur_slot_items = new_slot_items
+        cur_in_prog = new_in_prog
+        cur_rem_s = new_rem_s
+
+    return False, cur_occ, cur_slot_items, cur_in_prog, cur_rem_s
+
+
+def resolve_entry_queue_under_5s(
+    runtime: UnifiedProduceRuntime,
+    navigator: _FactoryRingNavigator,
+    *,
+    templates: Sequence[tuple[str, Any, Any]],
+    slot_items: list[str | None] | None,
+    bldg_in_progress: Mapping[str, int],
+    queue_occupied: int,
+    slot1_remaining_s: float | None,
+) -> EntryQueueResolution:
+    """单一共享进厂 `< 5s` 队列分类、5s 受控等待清空与 `fallback_probe_5s` 复截 helper（CODING_STANDARDS #3）。
+
+    由 Wave 1 首圈、Wave 2 现场复查与 Wave 1 跨厂秒产收敛三处共同复用，彻底消除漂移：
+    - `empty`（整队已知剩余 `< 5s` 且无未知后槽）：统一最多等 5s 出队清空，并补记自然出队库存；
+    - `fallback_probe_5s`（非空且倒计时不可读或含未知后槽且已知总长 `< 5s`）：统一执行 5s 兜底复截
+      （未定性第 1 槽走 `_probe_and_drain_non_empty_slot1_fac`，已知非秒产第 1 槽走 5s 轮询），并补记出队库存；
+    - `non_empty`（已知剩余下界 `>= 5s`）：0 等待直接返回，若第 1 槽倒计时 `> 5s` 顺手确认当日非秒产。
+    """
+    cur_in_prog = dict(bldg_in_progress)
+    if queue_occupied <= 0:
+        return EntryQueueResolution(
+            preempted=False,
+            queue_occupied=0,
+            slot_items=slot_items,
+            bldg_in_progress=cur_in_prog,
+            slot1_remaining_s=None,
+        )
+
+    fac = _fac_module()
+    raw_slots_for_cls = _expand_queue_slots(
+        slot_items, cur_in_prog, queue_occupied=queue_occupied
+    )
+    cls_slots = [None if s == "__unknown__" else s for s in raw_slots_for_cls]
+    entry_cls = classify_entry_queue_snapshot(
+        queue_occupied=queue_occupied,
+        queue_slots=cls_slots,
+        slot1_remaining_s=slot1_remaining_s,
+        daily=runtime.state.daily,
+        permanent_instant_items=runtime.effective_instant_items,
+    )
+
+    if entry_cls.classification == "empty":
+        pre_wait_in_prog = dict(cur_in_prog)
+        (
+            preempted_wait,
+            queue_occupied,
+            slot_items,
+            cur_in_prog,
+            slot1_remaining_s,
+        ) = _poll_wait_queue_drain_5s(
+            runtime,
+            navigator,
+            templates=templates,
+            initial_slot_items=slot_items,
+            initial_bldg_in_progress=cur_in_prog,
+            initial_queue_occupied=queue_occupied,
+            initial_slot1_remaining_s=slot1_remaining_s,
+        )
+        if preempted_wait:
+            runtime.preempted_now = True
+            return EntryQueueResolution(
+                preempted=True,
+                queue_occupied=queue_occupied,
+                slot_items=slot_items,
+                bldg_in_progress=cur_in_prog,
+                slot1_remaining_s=slot1_remaining_s,
+            )
+        _credit_dequeued_items(runtime, pre_wait_in_prog, cur_in_prog)
+        return EntryQueueResolution(
+            preempted=False,
+            queue_occupied=queue_occupied,
+            slot_items=slot_items,
+            bldg_in_progress=cur_in_prog,
+            slot1_remaining_s=slot1_remaining_s,
+        )
+
+    if (
+        entry_cls.classification == "fallback_probe_5s"
+        and fac._is_instant_probe_enabled_fac(runtime.ctx)
+    ):
+        slot1_item = (
+            slot_items[0]
+            if (slot_items and slot_items[0] is not None)
+            else next(iter(cur_in_prog.keys()), "")
+        )
+        slot1_known_non_instant = bool(slot1_item) and (
+            slot1_item in runtime.state.daily.daily_non_instant_items
+        )
+        pre_wait_in_prog = dict(cur_in_prog)
+        if not slot1_known_non_instant:
+            drain_res = fac._probe_and_drain_non_empty_slot1_fac(
+                runtime.ctx,
+                runtime.state,
+                frame=navigator.frame,
+                templates=templates,
+                initial_slot1_item=slot1_item or "",
+                initial_queue_occupied=queue_occupied,
+                initial_slot_items=slot_items,
+                initial_bldg_in_progress=cur_in_prog,
+                initial_slot1_remaining_s=slot1_remaining_s,
+                effective_instant_items=runtime.effective_instant_items,
+                prior_observed=runtime.prior_observed,
+                newly_observed_instant=runtime.newly_observed_instant,
+            )
+            navigator.frame = drain_res.latest_frame
+            if drain_res.preempted:
+                runtime.preempted_now = True
+                return EntryQueueResolution(
+                    preempted=True,
+                    queue_occupied=drain_res.queue_occupied,
+                    slot_items=drain_res.slot_items,
+                    bldg_in_progress=dict(drain_res.bldg_in_progress),
+                    slot1_remaining_s=drain_res.slot1_remaining_s,
+                )
+            if drain_res.queue_changed:
+                _credit_dequeued_items(
+                    runtime, pre_wait_in_prog, drain_res.bldg_in_progress
+                )
+            return EntryQueueResolution(
+                preempted=False,
+                queue_occupied=drain_res.queue_occupied,
+                slot_items=drain_res.slot_items,
+                bldg_in_progress=dict(drain_res.bldg_in_progress),
+                slot1_remaining_s=drain_res.slot1_remaining_s,
+            )
+
+        (
+            preempted_wait,
+            queue_occupied,
+            slot_items,
+            cur_in_prog,
+            slot1_remaining_s,
+        ) = _poll_wait_queue_drain_5s(
+            runtime,
+            navigator,
+            templates=templates,
+            initial_slot_items=slot_items,
+            initial_bldg_in_progress=cur_in_prog,
+            initial_queue_occupied=queue_occupied,
+            initial_slot1_remaining_s=slot1_remaining_s,
+        )
+        if preempted_wait:
+            runtime.preempted_now = True
+            return EntryQueueResolution(
+                preempted=True,
+                queue_occupied=queue_occupied,
+                slot_items=slot_items,
+                bldg_in_progress=cur_in_prog,
+                slot1_remaining_s=slot1_remaining_s,
+            )
+        _credit_dequeued_items(runtime, pre_wait_in_prog, cur_in_prog)
+        return EntryQueueResolution(
+            preempted=False,
+            queue_occupied=queue_occupied,
+            slot_items=slot_items,
+            bldg_in_progress=cur_in_prog,
+            slot1_remaining_s=slot1_remaining_s,
+        )
+
+    # non_empty（或未开启探测的兜底态）-> 0 等待直判非空；
+    # 若第 1 槽自身实测倒计时严格 > 5s，顺手 0 等待确认该品为当日非秒产（含误标永久秒产自愈降级）
+    if (
+        slot1_remaining_s is not None
+        and float(slot1_remaining_s) > DEFAULT_INSTANT_CRAFT_THRESHOLD_SECONDS
+    ):
+        slot1_head = (
+            slot_items[0]
+            if (slot_items and slot_items[0] is not None)
+            else next(iter(cur_in_prog.keys()), "")
+        )
+        if slot1_head and slot1_head != "__unknown__":
+            fac._confirm_long_non_instant_fac(
+                runtime.ctx, runtime.state, slot1_head, None
+            )
+            runtime.effective_instant_items.discard(slot1_head)
+
+    return EntryQueueResolution(
+        preempted=False,
+        queue_occupied=queue_occupied,
+        slot_items=slot_items,
+        bldg_in_progress=cur_in_prog,
+        slot1_remaining_s=slot1_remaining_s,
+    )

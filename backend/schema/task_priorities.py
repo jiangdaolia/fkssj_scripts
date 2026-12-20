@@ -134,7 +134,6 @@ _FALLBACK_BOOTSTRAP_IDS: frozenset[str] = frozenset(
         "island.basic:calibration",
         "island.building:collector",
         "island.farm:harvest",
-        "island.factory:collect",
     }
 )
 

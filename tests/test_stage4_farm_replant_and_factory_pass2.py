@@ -246,7 +246,7 @@ async def _run_modular_stage4(
             "free_slots_by_building": dict(s02.stage1.free_slots_by_building),
         },
         scope=FactScope.WAVE,
-        producer_task_id="island.factory:collect",
+        producer_task_id="island.factory:produce",
         observed_at_ms=bundle.clock.now_ms(),
         day_key=s02.day_key,
     )
@@ -545,8 +545,9 @@ async def test_stage4_instant_craft_mandatory_gap_idle_cap_10_and_dynamic_5s_sel
         if "factory_prev_arrow" in label or "factory_next_arrow" in label:
             call_state["factory_idx"] += 1
             call_state["produced_ready"] = False
-        elif "claim_freed:" in label:
+        elif "claim_freed:" in label or "claim_before_leave:" in label:
             call_state["freed_claimed"] = True
+            call_state["produced_ready"] = False
         elif "stage4:produce:" in label:
             call_state["produced_ready"] = True
         elif "stage4:instant_claim:" in label:

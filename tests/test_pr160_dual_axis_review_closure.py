@@ -114,7 +114,7 @@ def test_spec1_warm_known_blocked_deducts_elapsed_and_never_pushes_back_next_cla
             "free_slots_by_building": {"材料厂": 5, "建材厂": 6},
         },
         scope=FactScope.WAVE,
-        producer_task_id="island.factory:collect",
+        producer_task_id="island.factory:produce",
         observed_at_ms=harness.ctx.now_ms(),
         day_key=harness.ctx.day_key,
         epoch=harness.ctx.epoch,
@@ -188,18 +188,17 @@ def test_spec2a_reconcile_preserves_or_recomputes_next_claim_at_ms() -> None:
     assert state.dynamic.buildings["海水提取厂"].next_claim_at_ms is None
 
 
-def test_spec2a_collect_zero_click_skip_and_preserves_next_claim() -> None:
-    """Spec #2A：动态层干净、全厂未到期且无可造工作时，`FactoryCollectTask` 0 点击跳过并保留 next_claim_at_ms。"""
+def test_spec2a_produce_zero_click_skip_and_preserves_next_claim() -> None:
+    """Spec #2A：动态层干净、全厂未到期且无可造工作时，`FactoryProduceTask` 0 点击跳过并保留 next_claim_at_ms。"""
     ring = [("材料厂", 2)]
     init_stock = {"碎布": 2000, "海藻": 2000, "布匹": 50, "长绳": 10}
-    _prod_unit, reg, harness, _sim = _build_unified_produce_sim(
+    prod_unit, reg, harness, _sim = _build_unified_produce_sim(
         ring=ring,
         initial_stock=init_stock,
         item_real_durations_s={"布匹": 0.0, "长绳": 600.0},
         keep_stock=50,
     )
-    collect_unit = reg.get_task_unit("island.factory:collect")
-    assert collect_unit is not None
+    assert prod_unit is not None
 
     t0_ms = harness.ctx.now_ms()
     fp = resolve_factory_progress_state(harness.ctx)
@@ -222,7 +221,7 @@ def test_spec2a_collect_zero_click_skip_and_preserves_next_claim() -> None:
 
     runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
     rep = asyncio.run(
-        runner.run_task_unit(collect_unit, harness.ctx, no_deps=True, inject_stock=init_stock)
+        runner.run_task_unit(prod_unit, harness.ctx, no_deps=True, inject_stock=init_stock)
     )
     assert rep.ok is True
     assert len(harness.bundle.raw_input.clicks) == 0
@@ -459,8 +458,9 @@ def test_spec4_step3_same_building_instant_fill_gated_by_consumption() -> None:
 
 
 def test_spec5_collect_pingpong_removed_and_produce_writes_wakeup_cooldown() -> None:
-    """Spec #5：清理 FactoryCollectTask 旧乒乓常量/循环，且 produce 第 4 步收工同步 nextClaimAt 唤醒点。"""
+    """Spec #5：清理旧乒乓常量与独立收货任务，且 produce 第 4 步收工同步 nextClaimAt 唤醒点。"""
     assert not hasattr(factory_mod, "MAX_IDLE_INSTANT_PINGPONG_ROUNDS")
+    assert not hasattr(factory_mod, "FactoryCollectTask")
 
     ring = [("材料厂", 2)]
     init_stock = {"碎布": 2000, "海藻": 2000, "布匹": 50, "长绳": 10}

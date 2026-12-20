@@ -57,7 +57,7 @@ def _inject_min_factory_snapshot(
             "free_slots_by_building": {b: free_slots for b, _ in ring},
         },
         scope=FactScope.WAVE,
-        producer_task_id="island.factory:collect",
+        producer_task_id="island.factory:produce",
         observed_at_ms=harness.ctx.now_ms(),
         day_key=harness.ctx.day_key,
         epoch=harness.ctx.epoch,
@@ -531,8 +531,8 @@ def test_produce_first_pass_calibrates_then_second_pass_zero_click_reconciles() 
     assert click_stats["arrows"] <= len(ring)
 
 
-def test_factory_collect_second_pass_zero_click_shares_progress_ledger() -> None:
-    """首遍由 FactoryCollectTask 建账后，FactoryProduceTask 次轮巡检 0 次 inspect_recipe。"""
+def test_factory_produce_second_pass_zero_click_shares_progress_ledger() -> None:
+    """首遍由单一原子 FactoryProduceTask 建账后，次轮巡检 0 次 inspect_recipe。"""
     ring = [("材料厂", 1), ("海水提取厂", 1)]
     reg, harness, ui, click_stats = _build_progress_ledger_factory_harness(
         ring=ring,
@@ -540,17 +540,22 @@ def test_factory_collect_second_pass_zero_click_shares_progress_ledger() -> None
         stock_by_recipe={"碎布": 2000, "木材": 2000, "塑料": 2000, "布匹": 5, "淡水": 10},
         instant_items={"布匹", "淡水"},
     )
-    collect_unit = reg.get_task_unit("island.factory:collect")
     produce_unit = reg.get_task_unit("island.factory:produce")
-    assert collect_unit is not None and produce_unit is not None
+    assert produce_unit is not None
     runner = StandaloneTaskRunner(registry=reg, executor=harness.executor)
 
     rep1 = asyncio.run(
         runner.run_task_unit(
-            collect_unit,
+            produce_unit,
             harness.ctx,
             no_deps=True,
             inject_stock={"碎布": 2000, "木材": 2000, "塑料": 2000, "布匹": 5, "淡水": 10},
+            inject_facts={
+                factory_mod.FACT_BASIC_FIXED_REDUCTION: {
+                    "value": {"predicted_instant_items": ["布匹", "淡水"]},
+                    "scope": "daily",
+                },
+            },
         )
     )
     assert rep1.ok is True
@@ -700,11 +705,8 @@ def test_factory_enter_and_withdraw_guards_invalidate_dynamic_on_hard_yield() ->
 
 
 def test_factory_task_enter_and_withdraw_are_guarded() -> None:
-    """工厂双任务（collect / produce）的 enter/withdraw 均已挂载人工退让硬中断守卫装饰器。"""
-    for task_cls in (
-        factory_mod.FactoryCollectTask,
-        factory_mod.FactoryProduceTask,
-    ):
+    """单一原子工厂任务（produce）的 enter/withdraw 均已挂载人工退让硬中断守卫装饰器。"""
+    for task_cls in (factory_mod.FactoryProduceTask,):
         assert getattr(task_cls.enter, "__wrapped__", None) is not None
         assert getattr(task_cls.withdraw, "__wrapped__", None) is not None
 
@@ -792,7 +794,7 @@ def test_produce_unified_steady_state_convergence_loop_first_and_second_pass(
     fp_state = resolve_factory_progress_state(harness.ctx)
     fp_state.permanent.permanent_instant_items.update({"淡水", "粗铁"})
     fp_state.daily.daily_non_instant_items.update({"食盐", "铜锭"})
-    fp_state.daily.observed_effective_durations_s["铜锭"] = 600.0
+    fp_state.daily.observed_effective_durations_s["铜锭"] = 500.0
     fp_state.daily.observed_effective_durations_s["食盐"] = 600.0
     if second_pass:
         fp_state.daily.unlocked_items_by_building = {
