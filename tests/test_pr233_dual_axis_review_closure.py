@@ -261,7 +261,7 @@ def test_inworld_scavenger_bubble_retreats_via_open_sea_blank_point(tmp_path: Pa
     f_dimmed = synthesize_non_hud_frame(tpl_store, with_red_back=False, bg_color_bgr=(40, 45, 55))
     assert find_open_sea_blank_point(f_dimmed) is None
 
-    # 端到端退回：仅缺失 hud_shortcut_equip 时点击纯海空白（非聊天栏 y=1480）并 1 步恢复干净 HUD
+    # 端到端退回 1：仅缺失 hud_shortcut_equip 时点击纯海空白（非聊天栏 y=1480）并 1 步恢复干净 HUD
     ctx, bundle = _make_ctx(tmp_path, frames=[("clean_1", f_clean)])
     ok, final = _safe_retreat_to_clean_hud(
         ctx,
@@ -273,3 +273,39 @@ def test_inworld_scavenger_bubble_retreats_via_open_sea_blank_point(tmp_path: Pa
     assert len(bundle.raw_input.clicks) == 1
     assert "retreat_sea_blank" in bundle.raw_input.clicks[0].label
     assert 480.0 <= float(bundle.raw_input.clicks[0].y) <= 1150.0
+
+    # 端到端退回 2：首步纯海空白点击未关闭时，次步回退 SAFE_MODAL_DISMISS_PT (447, 1480)
+    sub2 = tmp_path / "fallback_step1"
+    sub2.mkdir(parents=True, exist_ok=True)
+    ctx2, bundle2 = _make_ctx(sub2, frames=[("bubble_again", f_bubble), ("clean_2", f_clean)])
+    ok2, final2 = _safe_retreat_to_clean_hud(
+        ctx2,
+        CapturedFrame(frame_bgr=f_bubble, timestamp_s=1.0, frame_id="bubble_0"),
+        settle_s=0.0,
+    )
+    assert ok2 is True and final2.frame_id == "clean_2"
+    assert len(bundle2.raw_input.clicks) == 2
+    assert bundle2.raw_input.clicks[0].label == "floater:retreat_sea_blank_0"
+    assert bundle2.raw_input.clicks[1].label == "floater:retreat_blank_1"
+    assert float(bundle2.raw_input.clicks[1].y) == pytest.approx(1480.0, abs=1.0)
+
+    # 端到端退回 3：蒙暗全屏弹窗首步即走 SAFE_MODAL_DISMISS_PT（绝不误走纯海空白）
+    sub3 = tmp_path / "dimmed_modal"
+    sub3.mkdir(parents=True, exist_ok=True)
+    ctx3, bundle3 = _make_ctx(sub3, frames=[("clean_3", f_clean)])
+    ok3, final3 = _safe_retreat_to_clean_hud(
+        ctx3,
+        CapturedFrame(frame_bgr=f_dimmed, timestamp_s=1.0, frame_id="dimmed_0"),
+        settle_s=0.0,
+    )
+    assert ok3 is True and final3.frame_id == "clean_3"
+    assert len(bundle3.raw_input.clicks) == 1
+    assert bundle3.raw_input.clicks[0].label == "floater:retreat_blank_0"
+    assert float(bundle3.raw_input.clicks[0].x) == pytest.approx(447.0, abs=1.0)
+    assert float(bundle3.raw_input.clicks[0].y) == pytest.approx(1480.0, abs=1.0)
+
+    # 边界保护：仅左上 HUD 禁区 (0,0,340,520) 内为海水、其余区域均被建筑占满时必须返回 None
+    f_hud_only_sea = f_clean.copy()
+    f_hud_only_sea[520:1150, 240:640] = (60, 120, 190)
+    f_hud_only_sea[480:520, 340:640] = (60, 120, 190)
+    assert find_open_sea_blank_point(f_hud_only_sea) is None

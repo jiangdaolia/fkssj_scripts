@@ -456,6 +456,14 @@ def find_open_sea_blank_point(
     patch_hsv = cv2.cvtColor(frame_ref[y1:y2, x1:x2], cv2.COLOR_BGR2HSV)
     h_ch, s_ch, v_ch = cv2.split(patch_hsv)
     sea_u8 = _compute_sea_mask(h_ch, s_ch, v_ch).astype(np.uint8) * 255
+    # 在距离变换前严格扣除全部 HUD 禁区与 10 类付费硬黑名单，确保返回点距任一禁区均留足 min_clearance_px 余量
+    for rect in (*calibration.hud_exclusion_rects, *calibration.forbidden_zones):
+        rx1 = max(x1, int(rect.x1)) - x1
+        ry1 = max(y1, int(rect.y1)) - y1
+        rx2 = min(x2, int(rect.x2)) - x1
+        ry2 = min(y2, int(rect.y2)) - y1
+        if rx2 > rx1 and ry2 > ry1:
+            sea_u8[ry1:ry2, rx1:rx2] = 0
     # 置零 1px 边界，确保 distanceTransform 选出最大连通纯海水区的内部几何中心而非 ROI 边缘点
     sea_u8[0, :] = 0
     sea_u8[-1, :] = 0
