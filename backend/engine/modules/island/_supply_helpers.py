@@ -281,51 +281,144 @@ def _edit_distance_le_one(a: str, b: str) -> bool:
     return True
 
 
+_FACTORY_TITLE_TRAD_TO_SIMP: dict[int, int | str | None] = str.maketrans(
+    {
+        "級": "级",
+        "廠": "厂",
+        "選": "选",
+        "種": "种",
+        "農": "农",
+        "廚": "厨",
+        "屬": "属",
+        "魚": "鱼",
+        "漁": "鱼",
+        "產": "产",
+        "裝": "装",
+        "傢": "家",
+        "飾": "饰",
+        "藥": "药",
+        "軍": "军",
+    }
+)
+_FACTORY_TITLE_NOISE_RE = re.compile(
+    r"[/\\」『「』·•・|_~`^!！?？,，.。:：;；'\"“”‘’()（）\[\]【】<>《》\-—–+]+"
+)
+_FACTORY_TITLE_LEVEL_RE = re.compile(
+    r"(?:LV\.?\s*(\d+)|(\d+)\s*级)", flags=re.IGNORECASE
+)
+_TOAST_QTY_RE = re.compile(r"[xX×]\s*\d+")
+
+
+def _build_unambiguous_factory_2char_prefixes() -> dict[str, str]:
+    """基于 `FACTORY_OFFICIAL_TO_SHORT`（含正式名与简称）静态派生无歧义 2 字前缀映射表。
+
+    任何对应多座生产建筑的 2 字前缀（如 `食品` 同时对应 `农作物厨房` 与 `海产厨房`）一律排除。
+    """
+    buckets: dict[str, set[str]] = {}
+    for official, short in FACTORY_OFFICIAL_TO_SHORT.items():
+        for name in (official, short):
+            cleaned = str(name or "").strip()
+            if len(cleaned) >= 2:
+                buckets.setdefault(cleaned[:2], set()).add(official)
+    return {
+        prefix: next(iter(officials))
+        for prefix, officials in buckets.items()
+        if len(officials) == 1
+    }
+
+
+_UNAMBIGUOUS_FACTORY_2CHAR_PREFIXES: dict[str, str] = (
+    _build_unambiguous_factory_2char_prefixes()
+)
+
+
+def _clean_factory_title_noise(text: str) -> str:
+    """清洗工厂标题与尾词中常见的 OCR 噪声标点符号（保留空格以便按词切分）。"""
+    return _FACTORY_TITLE_NOISE_RE.sub("", text).strip()
+
+
+def _match_factory_title_token(clean_tok: str) -> str | None:
+    """按精确正式/简称 -> 无歧义 2 字前缀精确命中 -> 3+ 字编辑距离 <= 1 唯一容错顺序匹配单个已清洗词。"""
+    if len(clean_tok) < 2:
+        return None
+    tok_official = normalize_factory_to_official(clean_tok)
+    if tok_official in FACTORY_OFFICIAL_TO_SHORT:
+        return tok_official
+    prefix_hit = _UNAMBIGUOUS_FACTORY_2CHAR_PREFIXES.get(clean_tok)
+    if prefix_hit is not None:
+        return prefix_hit
+    if len(clean_tok) >= 3:
+        tok_cands = [
+            cand
+            for cand in FACTORY_OFFICIAL_TO_SHORT
+            if _edit_distance_le_one(clean_tok, cand)
+        ]
+        if len(tok_cands) == 1:
+            return tok_cands[0]
+    return None
+
+
+def _match_factory_title_segment(segment: str) -> str | None:
+    """在已识别等级的标题片段中优先剥离浮字数量前缀并逆序匹配尾词。"""
+    cleaned_seg = _clean_factory_title_noise(segment)
+    if not cleaned_seg:
+        return None
+    whole_hit = _match_factory_title_token(cleaned_seg)
+    if whole_hit is not None:
+        return whole_hit
+    compact_seg = re.sub(r"\s+", "", cleaned_seg)
+    sub_matches = [
+        cand for cand in FACTORY_OFFICIAL_TO_SHORT if cand in compact_seg
+    ]
+    if len(sub_matches) == 1:
+        return sub_matches[0]
+    qty_matches = list(_TOAST_QTY_RE.finditer(segment))
+    if qty_matches:
+        after_qty = segment[qty_matches[-1].end() :].strip()
+        if after_qty:
+            for tail_tok in reversed(after_qty.split()):
+                hit = _match_factory_title_token(_clean_factory_title_noise(tail_tok))
+                if hit is not None:
+                    return hit
+            compact_after = re.sub(r"\s+", "", _clean_factory_title_noise(after_qty))
+            hit = _match_factory_title_token(compact_after)
+            if hit is not None:
+                return hit
+        return None
+    for token in reversed(segment.split()):
+        hit = _match_factory_title_token(_clean_factory_title_noise(token))
+        if hit is not None:
+            return hit
+    return None
+
+
 def parse_factory_title(lines: list[OcrLine]) -> tuple[str | None, int | None, str]:
     """解析生产建筑面板标题（如 `玩具厂 1级` / `军工厂 1级`），返回 `(official_name | None, level, raw_text)`。"""
     raw = " ".join(line.text.strip() for line in lines if line.text.strip()).strip()
     if not raw:
         return None, None, ""
+    norm_raw = raw.translate(_FACTORY_TITLE_TRAD_TO_SIMP)
     level: int | None = None
-    lv_m = re.search(r"(?:LV\.?\s*(\d+)|(\d+)\s*级)", raw, flags=re.IGNORECASE)
+    lv_m = _FACTORY_TITLE_LEVEL_RE.search(norm_raw)
     if lv_m:
         level = int(lv_m.group(1) or lv_m.group(2))
-    name_part = re.sub(
-        r"(?:LV\.?\s*\d+|\d+\s*级)", "", raw, flags=re.IGNORECASE
-    ).strip()
+    name_part = _FACTORY_TITLE_LEVEL_RE.sub("", norm_raw).strip()
     official = normalize_factory_to_official(name_part)
     if official in FACTORY_OFFICIAL_TO_SHORT:
         return official, level, raw
-    # 浮窗收获提示重叠标题区容错（如 `粗纸 x1 家具作坊 4级`、`可深几ス 玩具厂3级`、`日海藻汁X7 建材/3级`）：
-    # 仅在显式匹配到等级时，依次尝试唯一官方子串命中与按空格切分尾词的单字编辑距离 <= 1 容错
-    if level is not None and len(name_part) >= 3:
-        sub_matches = [
-            cand for cand in FACTORY_OFFICIAL_TO_SHORT if cand in name_part
-        ]
-        if len(sub_matches) == 1:
-            return sub_matches[0], level, raw
-        candidates = [
-            cand
-            for cand in FACTORY_OFFICIAL_TO_SHORT
-            if _edit_distance_le_one(name_part, cand)
-        ]
-        if len(candidates) == 1:
-            return candidates[0], level, raw
-        for token in reversed(name_part.split()):
-            clean_tok = token.strip()
-            if len(clean_tok) < 2:
-                continue
-            tok_official = normalize_factory_to_official(clean_tok)
-            if tok_official in FACTORY_OFFICIAL_TO_SHORT:
-                return tok_official, level, raw
-            if len(clean_tok) >= 3:
-                tok_cands = [
-                    cand
-                    for cand in FACTORY_OFFICIAL_TO_SHORT
-                    if _edit_distance_le_one(clean_tok, cand)
-                ]
-                if len(tok_cands) == 1:
-                    return tok_cands[0], level, raw
+    # 浮窗收获提示重叠标题区容错（如 `中急救包×1 切鱼5级`、`日海藻汁X7 建材/3级`、`海藻泥x3 选种」 5级`、`相纸X1 家具作坊 4級`）：
+    # 仅在显式匹配到等级的前提下启用噪声清洗、无歧义 2 字前缀精确命中与 3+ 字编辑距离 <= 1 唯一容错
+    if level is not None and lv_m is not None and name_part:
+        before_level = norm_raw[: lv_m.start()].strip()
+        if before_level:
+            hit = _match_factory_title_segment(before_level)
+            if hit is not None:
+                return hit, level, raw
+        after_level = norm_raw[lv_m.end() :].strip()
+        if after_level:
+            hit = _match_factory_title_segment(after_level)
+            if hit is not None:
+                return hit, level, raw
     return None, level, raw
 
 
