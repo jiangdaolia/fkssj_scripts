@@ -201,6 +201,13 @@ def _get_frame_ocr_cache(
     ocr_backend = getattr(vision, "ocr_backend", None)
     if ocr_backend is not None and getattr(ocr_backend, "_resolver", None) is not None:
         return None
+    pipeline_getter = getattr(vision, "get_frame_ocr_cache", None)
+    if callable(pipeline_getter):
+        return pipeline_getter(
+            frame.frame_bgr,
+            frame_id=frame.frame_id,
+            max_frames=_FRAME_OCR_CACHE_MAX_FRAMES,
+        )
     store = getattr(vision, "_recent_frame_ocr_cache", None)
     if store is None:
         store = []

@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from backend.engine.core.executor import DEFAULT_MAX_CONSECUTIVE_NO_CHANGE
 from backend.engine.factory_production_planner import DEFAULT_QUEUE_CAPACITY
 from backend.engine.factory_progress_ledger import (
     BuildingQueueState,
+    DEFAULT_ENTRY_EMPTY_THRESHOLD_S,
+    DEFAULT_MIN_BATCH_DURATION_S,
     compute_queue_next_claim_at_ms,
+    estimate_queue_known_remaining_s,
 )
 from backend.engine.modules.island._supply_helpers import ocr_roi
 from backend.engine.modules.island.factory_unified.click_ops import _FactoryRingNavigator
@@ -55,6 +59,70 @@ def sync_free_stock_delta_to_raw(
         ):
             # 若详情卡刚校真了某项总库存（但因 raw <= reserved 导致 free 维持 0），直接同步总库存真值
             raw_inventory[key] = max(0, int(ledger_stock[key]))
+
+
+@dataclass(frozen=True)
+class SeedFactoryQueueAssessment:
+    """选种厂当前队列占用与已知剩余时长统一评估结果（供第 0 步跳过门禁与原地排产复用）。"""
+
+    occupied_slots: int
+    free_slots: int
+    remaining_s: float
+    has_unknown_slot: bool
+    is_queue_empty: bool
+
+
+def assess_seed_factory_queue(
+    *,
+    existing_queue_slots: Sequence[str],
+    slot1_remaining_s: float | None,
+    free_slots: int,
+    daily: Any,
+    permanent_instant_items: Collection[str],
+    recipes: Mapping[str, Any],
+    queue_capacity: int = DEFAULT_QUEUE_CAPACITY,
+    treat_under_5s_as_empty: bool = False,
+) -> SeedFactoryQueueAssessment:
+    """单源评估选种厂队列状态与剩余时长；可选按 Wave 1 `< 5s` 阈值判空对齐。"""
+    cap = max(1, int(queue_capacity))
+    eff_free = max(0, int(free_slots))
+    existing_occ = len(existing_queue_slots)
+    if existing_occ == 0 and eff_free < cap:
+        existing_occ = cap - eff_free
+        rem_s, has_unknown = 0.0, True
+    elif existing_occ > 0:
+        rem_s, has_unknown = estimate_queue_known_remaining_s(
+            queue_slots=tuple(existing_queue_slots),
+            slot1_remaining_s=slot1_remaining_s,
+            daily=daily,
+            permanent_instant_items=permanent_instant_items,
+            recipes=recipes,
+        )
+    else:
+        rem_s, has_unknown = 0.0, False
+
+    if (
+        treat_under_5s_as_empty
+        and existing_occ > 0
+        and not has_unknown
+        and rem_s < DEFAULT_ENTRY_EMPTY_THRESHOLD_S
+    ):
+        return SeedFactoryQueueAssessment(
+            occupied_slots=0,
+            free_slots=cap,
+            remaining_s=0.0,
+            has_unknown_slot=False,
+            is_queue_empty=True,
+        )
+
+    is_empty = existing_occ == 0 and eff_free >= cap
+    return SeedFactoryQueueAssessment(
+        occupied_slots=existing_occ,
+        free_slots=eff_free,
+        remaining_s=rem_s,
+        has_unknown_slot=has_unknown,
+        is_queue_empty=is_empty,
+    )
 
 
 def _record_special_building_dynamic_state(
@@ -152,105 +220,159 @@ def service_special_building(
             runtime.state.daily.unlocked_items_by_building["选种厂"] = tuple(
                 sorted(unlocked_seeds)
             )
-        seed_order_gaps = {
-            k: v
-            for k, v in runtime.order_demands.items()
-            if v > 0
-            and ctx.recipes.get(k) is not None
-            and ctx.recipes[k].building_official == "选种厂"
-        }
-        seed_plan = fac.build_seed_factory_three_tier_plan(
-            ctx,
-            seed_stock=free_working_stock,
-            seed_in_production=runtime.in_progress_by_item,
-            farm_seed_demands=runtime.farm_seed_demands,
-            factory_seed_gaps=seed_order_gaps,
-            unlocked_seeds=unlocked_seeds,
-            stock_cap=runtime.building_stock_cap.get("选种厂"),
-        )
-        runtime.seed_factory_plan_out = seed_plan.to_dict()
-        bldg_inst_seed_gaps = {
-            k: v
-            for k, v in seed_order_gaps.items()
-            if k in runtime.effective_instant_items
-        }
-        bldg_long_seed_gaps = {
-            k: v
-            for k, v in seed_order_gaps.items()
-            if k not in runtime.effective_instant_items
-        }
-        before_free = dict(free_working_stock)
-        before_cal = set(runtime.live_calibrated_items)
-        sf_exec = fac.execute_seed_factory_three_tier_plan(
-            ctx,
-            plan=seed_plan,
-            free_slots=free_slots,
-            working_stock=free_working_stock,
-            working_in_progress=runtime.in_progress_by_item,
-            action_evidences=runtime.action_evidences,
-            allow_idle=True,
-            effective_instant_items=runtime.effective_instant_items,
-            prior_observed_instant=runtime.prior_observed,
-            live_calibrated_items=runtime.live_calibrated_items,
-            remaining_long_gaps=bldg_long_seed_gaps,
-            remaining_instant_gaps=bldg_inst_seed_gaps,
-            ordered_recipes=bldg_ordered,
-            scroll_state=bldg_scroll,
-            consecutive_no_change=runtime.consecutive_no_change,
-            max_consecutive_no_change=DEFAULT_MAX_CONSECUTIVE_NO_CHANGE,
-            claim_bubble_on_instant=False,
-        )
-        sync_free_stock_delta_to_raw(
-            before_free,
-            free_working_stock,
-            runtime.raw_inventory,
-            newly_calibrated_items=(runtime.live_calibrated_items - before_cal),
-            ledger_stock=(ctx.ledger.stock if ctx.ledger is not None else None),
-        )
-        free_slots = sf_exec.free_slots_after
-        runtime.free_slots_by_building[official_name] = free_slots
-        runtime.consecutive_no_change = sf_exec.consecutive_no_change
-        runtime.no_change_attempts += sf_exec.no_change_attempts
-        if sf_exec.no_change_limit_hit:
-            runtime.no_change_limit_hit = True
-        if sf_exec.preempted:
-            runtime.preempted_now = True
-        shortage_dismissed += sf_exec.shortage_modal_dismissed
-        runtime.stock_capped_hit.update(sf_exec.stock_capped_items)
-        runtime.long_queued_items_hit.update(sf_exec.long_queued_items)
-        for s_k, s_v in sf_exec.instant_mandatory_crafted.items():
-            runtime.order_demands[s_k] = max(0, runtime.order_demands.get(s_k, 0) - s_v)
-            runtime.instant_crafted_this_run[s_k] = (
-                runtime.instant_crafted_this_run.get(s_k, 0) + s_v
+        sf_inst_mandatory: dict[str, int] = {}
+        sf_inst_idle: dict[str, int] = {}
+        sf_long_mandatory: dict[str, int] = {}
+        sf_long_idle: dict[str, int] = {}
+        sf_newly_obs: list[str] = []
+        sf_queued_seq: list[str] = []
+        sf_queue_full_hit = False
+        sf_last_selected: str | None = None
+
+        # 空队列执行若动态观测晋升了新秒产（且队列仍全空），原地重算并补满该新秒产及续排长耗时（最多 3 轮有界防死循环）
+        for _sf_pass in range(3):
+            seed_order_gaps = {
+                k: v
+                for k, v in runtime.order_demands.items()
+                if v > 0
+                and ctx.recipes.get(k) is not None
+                and ctx.recipes[k].building_official == "选种厂"
+            }
+            q_state = assess_seed_factory_queue(
+                existing_queue_slots=existing_queue_slots,
+                slot1_remaining_s=slot1_remaining_s,
+                free_slots=free_slots,
+                daily=runtime.state.daily,
+                permanent_instant_items=runtime.effective_instant_items,
+                recipes=ctx.recipes,
+                queue_capacity=DEFAULT_QUEUE_CAPACITY,
+                treat_under_5s_as_empty=False,
             )
-        for s_k, s_v in sf_exec.instant_idle_crafted.items():
-            runtime.instant_crafted_this_run[s_k] = (
-                runtime.instant_crafted_this_run.get(s_k, 0) + s_v
+
+            seed_plan = fac.build_seed_factory_three_tier_plan(
+                ctx,
+                seed_stock=free_working_stock,
+                seed_in_production=runtime.in_progress_by_item,
+                farm_seed_demands=runtime.farm_seed_demands,
+                factory_seed_gaps=seed_order_gaps,
+                unlocked_seeds=unlocked_seeds,
+                stock_cap=runtime.building_stock_cap.get("选种厂"),
+                max_queue_slots=q_state.free_slots,
+                instant_seeds=runtime.effective_instant_items,
+                is_queue_empty=q_state.is_queue_empty,
+                available_oasis=free_working_stock.get("绿洲原种"),
+                max_batch_seconds=DEFAULT_MIN_BATCH_DURATION_S,
+                initial_occupied_slots=q_state.occupied_slots,
+                initial_accumulated_s=q_state.remaining_s,
+                initial_has_unknown_slot=q_state.has_unknown_slot,
             )
-            runtime.instant_restocked_this_run[s_k] = (
-                runtime.instant_restocked_this_run.get(s_k, 0) + s_v
+            if _sf_pass == 0 or seed_plan.entries:
+                runtime.seed_factory_plan_out = seed_plan.to_dict()
+            if not seed_plan.entries:
+                break
+
+            bldg_inst_seed_gaps = {
+                k: v
+                for k, v in seed_order_gaps.items()
+                if k in runtime.effective_instant_items
+            }
+            bldg_long_seed_gaps = {
+                k: v
+                for k, v in seed_order_gaps.items()
+                if k not in runtime.effective_instant_items
+            }
+            sf_exec = fac.execute_seed_factory_three_tier_plan(
+                ctx,
+                plan=seed_plan,
+                free_slots=free_slots,
+                working_stock=free_working_stock,
+                working_in_progress=runtime.in_progress_by_item,
+                action_evidences=runtime.action_evidences,
+                allow_idle=True,
+                effective_instant_items=runtime.effective_instant_items,
+                prior_observed_instant=runtime.prior_observed,
+                live_calibrated_items=runtime.live_calibrated_items,
+                remaining_long_gaps=bldg_long_seed_gaps,
+                remaining_instant_gaps=bldg_inst_seed_gaps,
+                ordered_recipes=bldg_ordered,
+                scroll_state=bldg_scroll,
+                consecutive_no_change=runtime.consecutive_no_change,
+                max_consecutive_no_change=DEFAULT_MAX_CONSECUTIVE_NO_CHANGE,
+                initial_selected_item=sf_last_selected,
+                claim_bubble_on_instant=False,
+                raw_inventory=runtime.raw_inventory,
+                reserved_inventory=runtime.reserved_inventory,
+                progress_state=runtime.state,
+                free_slots_by_building=runtime.free_slots_by_building,
+                slot1_blocked_buildings=runtime.slot1_blocked_buildings,
+                navigator=navigator,
             )
-        for s_k, s_v in sf_exec.long_mandatory_queued.items():
-            runtime.order_demands[s_k] = max(0, runtime.order_demands.get(s_k, 0) - s_v)
-            runtime.long_queued_this_run[s_k] = (
-                runtime.long_queued_this_run.get(s_k, 0) + s_v
-            )
-        for s_k, s_v in sf_exec.long_idle_queued.items():
-            runtime.long_queued_this_run[s_k] = (
-                runtime.long_queued_this_run.get(s_k, 0) + s_v
-            )
-            runtime.long_restocked_this_run[s_k] = (
-                runtime.long_restocked_this_run.get(s_k, 0) + s_v
-            )
-        for s_k, s_v in sf_exec.queued_total.items():
-            runtime.seed_factory_queued_out[s_k] = (
-                runtime.seed_factory_queued_out.get(s_k, 0) + s_v
-            )
-        runtime.newly_observed_instant.update(sf_exec.newly_observed_instant_items)
+            sf_last_selected = sf_exec.last_selected_item
+            free_slots = sf_exec.free_slots_after
+            runtime.free_slots_by_building[official_name] = free_slots
+            runtime.consecutive_no_change = sf_exec.consecutive_no_change
+            runtime.no_change_attempts += sf_exec.no_change_attempts
+            if sf_exec.no_change_limit_hit:
+                runtime.no_change_limit_hit = True
+            if sf_exec.preempted:
+                runtime.preempted_now = True
+            if sf_exec.queue_full_hit:
+                sf_queue_full_hit = True
+            shortage_dismissed += sf_exec.shortage_modal_dismissed
+            runtime.stock_capped_hit.update(sf_exec.stock_capped_items)
+            runtime.long_queued_items_hit.update(sf_exec.long_queued_items)
+            for s_k, s_v in sf_exec.instant_mandatory_crafted.items():
+                runtime.order_demands[s_k] = max(0, runtime.order_demands.get(s_k, 0) - s_v)
+                runtime.instant_crafted_this_run[s_k] = (
+                    runtime.instant_crafted_this_run.get(s_k, 0) + s_v
+                )
+                sf_inst_mandatory[s_k] = sf_inst_mandatory.get(s_k, 0) + s_v
+            for s_k, s_v in sf_exec.instant_idle_crafted.items():
+                runtime.instant_crafted_this_run[s_k] = (
+                    runtime.instant_crafted_this_run.get(s_k, 0) + s_v
+                )
+                runtime.instant_restocked_this_run[s_k] = (
+                    runtime.instant_restocked_this_run.get(s_k, 0) + s_v
+                )
+                sf_inst_idle[s_k] = sf_inst_idle.get(s_k, 0) + s_v
+            for s_k, s_v in sf_exec.long_mandatory_queued.items():
+                runtime.order_demands[s_k] = max(0, runtime.order_demands.get(s_k, 0) - s_v)
+                runtime.long_queued_this_run[s_k] = (
+                    runtime.long_queued_this_run.get(s_k, 0) + s_v
+                )
+                sf_long_mandatory[s_k] = sf_long_mandatory.get(s_k, 0) + s_v
+            for s_k, s_v in sf_exec.long_idle_queued.items():
+                runtime.long_queued_this_run[s_k] = (
+                    runtime.long_queued_this_run.get(s_k, 0) + s_v
+                )
+                runtime.long_restocked_this_run[s_k] = (
+                    runtime.long_restocked_this_run.get(s_k, 0) + s_v
+                )
+                sf_long_idle[s_k] = sf_long_idle.get(s_k, 0) + s_v
+            for s_k, s_v in sf_exec.queued_total.items():
+                runtime.seed_factory_queued_out[s_k] = (
+                    runtime.seed_factory_queued_out.get(s_k, 0) + s_v
+                )
+            for obs_it in sf_exec.newly_observed_instant_items:
+                if obs_it not in sf_newly_obs:
+                    sf_newly_obs.append(obs_it)
+            runtime.newly_observed_instant.update(sf_exec.newly_observed_instant_items)
+            sf_queued_seq.extend(sf_exec.queued_slot_sequence)
+
+            # 仅当本轮刚动态发现新秒产且队列仍全空时原地重算补满剩余缺口与续排长耗时
+            if (
+                not sf_exec.newly_observed_instant_items
+                or free_slots < DEFAULT_QUEUE_CAPACITY
+                or runtime.preempted_now
+                or runtime.no_change_limit_hit
+                or sf_queue_full_hit
+            ):
+                break
+
         final_sf_slots = (
-            tuple(existing_queue_slots) + tuple(sf_exec.queued_slot_sequence)
+            tuple(existing_queue_slots) + tuple(sf_queued_seq)
         )[:DEFAULT_QUEUE_CAPACITY]
-        if sf_exec.queue_full_hit and len(final_sf_slots) < DEFAULT_QUEUE_CAPACITY:
+        if sf_queue_full_hit and len(final_sf_slots) < DEFAULT_QUEUE_CAPACITY:
             final_sf_slots = tuple(
                 list(final_sf_slots)
                 + ["__unknown__"] * (DEFAULT_QUEUE_CAPACITY - len(final_sf_slots))
@@ -262,17 +384,17 @@ def service_special_building(
             slot1_remaining_s=slot1_remaining_s if existing_queue_slots else None,
             preserved_next_claim_at_ms=preserved_next_claim_at_ms,
             level=level,
-            mutated_queue=bool(sf_exec.queued_slot_sequence or sf_exec.queue_full_hit or claimed_freed),
+            mutated_queue=bool(sf_queued_seq or sf_queue_full_hit or claimed_freed),
         )
         runtime.buildings_out[official_name] = FactoryPass2BuildingResult(
             official_name=official_name,
             short_name=normalize_factory_to_short(official_name),
             claimed_freed_storage=claimed_freed,
-            instant_mandatory_crafted=dict(sf_exec.instant_mandatory_crafted),
-            instant_idle_crafted=dict(sf_exec.instant_idle_crafted),
-            long_mandatory_queued=dict(sf_exec.long_mandatory_queued),
-            long_idle_queued=dict(sf_exec.long_idle_queued),
-            newly_observed_instant_items=tuple(sf_exec.newly_observed_instant_items),
+            instant_mandatory_crafted=sf_inst_mandatory,
+            instant_idle_crafted=sf_inst_idle,
+            long_mandatory_queued=sf_long_mandatory,
+            long_idle_queued=sf_long_idle,
+            newly_observed_instant_items=tuple(sf_newly_obs),
             free_slots_after=free_slots,
             shortage_modal_dismissed=shortage_dismissed,
         )

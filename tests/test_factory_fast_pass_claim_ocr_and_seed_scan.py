@@ -51,9 +51,11 @@ def _make_green_cells_frame(cells: list[tuple[int, int]]) -> np.ndarray:
 
 
 def test_instant_paced_interval_preserved_and_real_clock_no_drift() -> None:
-    """保留原 0.45s~0.75s 秒产节拍与 2.5s 喘息，并验证真实墙钟 sleep_interruptible 不因 interrupt_check 耗时叠加膨胀。"""
-    assert fac.DEFAULT_INSTANT_PACED_INTERVAL_S == (0.45, 0.75)
-    assert fac.DEFAULT_INSTANT_PACED_QUEUE_BREATHER_S == 2.5
+    """验证 ADR-0026 秒产节拍 (0.22, 0.36)、满槽喘息 5.0s、工厂切厂 0.10s / 离厂收气泡 0.18s 契约及墙钟防膨胀。"""
+    assert fac.DEFAULT_FACTORY_POST_CLICK_SETTLE_S == pytest.approx(0.10)
+    assert fac.DEFAULT_FACTORY_CLAIM_BUBBLE_SETTLE_S == pytest.approx(0.18)
+    assert fac.DEFAULT_INSTANT_PACED_INTERVAL_S == (0.22, 0.36)
+    assert fac.DEFAULT_INSTANT_PACED_QUEUE_BREATHER_S == 5.0
 
     clock = SystemRuntimeClock()
     checks = {"n": 0}
@@ -70,6 +72,99 @@ def test_instant_paced_interval_preserved_and_real_clock_no_drift() -> None:
     # 若旧版 remaining -= dt 未扣减 interrupt_check 耗时，5 次检查会把 0.20s 膨胀到 0.325s+；
     # 墙钟截止收口后应紧贴 0.20s（放宽到 0.27s 容忍 CI 抖动）
     assert 0.18 <= elapsed <= 0.27
+
+
+def test_factory_pacing_settle_tightened_without_affecting_non_factory_modules(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """工厂默认切厂/选格收紧至 0.10s、离厂收气泡收紧至 0.18s、jitter_scale=0 确定性中值 0.29s，非工厂默认保持 0.20s。"""
+    from backend.engine.modules.island import _vision_helpers
+    from backend.engine.modules.island.factory_unified import collect_instant_ops
+    from backend.engine.real_engine import RealSchedulerConfig
+    from backend.vision.humanized_input import HumanizedInputConfig
+
+    # 非工厂全局默认值保持 0.20s 不受影响
+    assert RealSchedulerConfig().post_click_settle_s == pytest.approx(0.20)
+    proj = project_scheduling_config({})
+    default_ctx = CycleContext(
+        account_id=1,
+        epoch="ep_pacing",
+        day_key="2026-12-20",
+        desired_config={},
+        projection=proj,
+        sink=None,
+    )
+    assert default_ctx.post_click_settle_s == pytest.approx(0.20)
+    assert _vision_helpers.post_click_settle_s(default_ctx) == pytest.approx(0.20)
+
+    # 工厂上下文默认 0.20s 自动收紧至 0.10s；离线 0.0 仍保持 0.0
+    assert fac._post_click_settle_s_fac(default_ctx) == pytest.approx(0.10)
+    offline_ctx = CycleContext(
+        account_id=1,
+        epoch="ep_pacing",
+        day_key="2026-12-20",
+        desired_config={},
+        projection=proj,
+        sink=None,
+        post_click_settle_s=0.0,
+    )
+    assert fac._post_click_settle_s_fac(offline_ctx) == 0.0
+    smaller_ctx = CycleContext(
+        account_id=1,
+        epoch="ep_pacing",
+        day_key="2026-12-20",
+        desired_config={},
+        projection=proj,
+        sink=None,
+        post_click_settle_s=0.06,
+    )
+    assert fac._post_click_settle_s_fac(smaller_ctx) == pytest.approx(0.06)
+
+    # 离厂收气泡在真机节奏下传 0.18s，离线节奏下保持 0.0s
+    recorded_settles: list[float | None] = []
+
+    def _fake_claim_once(
+        _ctx: Any,
+        frame: CapturedFrame,
+        *,
+        anchor_label: str,
+        settle_s: float | None = None,
+    ) -> tuple[CapturedFrame, bool]:
+        _ = anchor_label
+        recorded_settles.append(settle_s)
+        return frame, True
+
+    monkeypatch.setattr(collect_instant_ops, "claim_visible_bubble_once", _fake_claim_once)
+    live_ctx = SimpleNamespace(
+        post_click_settle_s=0.20,
+        ports=SimpleNamespace(
+            window=SimpleNamespace(),
+            input_driver=SimpleNamespace(config=HumanizedInputConfig(jitter_scale=0.0)),
+        ),
+    )
+    frame = CapturedFrame(
+        frame_bgr=np.zeros((REF_WIN_H, REF_WIN_W, 3), dtype=np.uint8),
+        timestamp_s=1.0,
+        frame_id="f_leave",
+    )
+    fac._claim_visible_bubble_before_leave_fac(
+        live_ctx,  # type: ignore[arg-type]
+        frame,
+        official_name="金属厂",
+    )
+    assert recorded_settles == [pytest.approx(0.18)]
+
+    # jitter_scale=0 离线确定性直通返回新区间中值 0.29s
+    assert fac._sample_instant_paced_interval_s_fac(live_ctx) == pytest.approx(0.29)  # type: ignore[arg-type]
+
+    # 离线模式（post_click_settle_s=0.0）收气泡仍为 0.0s
+    recorded_settles.clear()
+    fac._claim_visible_bubble_before_leave_fac(
+        offline_ctx,
+        frame,
+        official_name="金属厂",
+    )
+    assert recorded_settles == [0.0]
 
 
 def test_safety_check_interrupt_deduplicates_locate_window() -> None:

@@ -2345,6 +2345,205 @@ def test_macos_window_session_layer2_falls_back_to_osascript_when_open_fails_or_
     assert layer2_2["method"] == "osascript_bundle_id"
 
 
+def test_query_lsappinfo_frontmost_app_ttl_cache_hit_expire_clear_and_isolation() -> None:
+    """250ms TTL 内多次查询仅调 1 次 lsappinfo，超 TTL 自动刷新，clear 立即失效，自定义 runner 默认不串味。"""
+    from backend.vision.macos.runtime import (
+        DEFAULT_FRONTMOST_CACHE_TTL_S,
+        clear_frontmost_app_cache,
+        query_lsappinfo_frontmost_app,
+    )
+
+    assert DEFAULT_FRONTMOST_CACHE_TTL_S == pytest.approx(0.25)
+    clear_frontmost_app_cache()
+
+    now_box = {"t": 100.0}
+    app_state = {"name": "微信", "pid": 2779, "fail": False}
+    front_calls = {"n": 0}
+
+    def _runner(cmd: list[str], _timeout_s: float) -> SimpleNamespace:
+        if app_state["fail"]:
+            return SimpleNamespace(returncode=1, stdout="")
+        if cmd == ["lsappinfo", "front"]:
+            front_calls["n"] += 1
+            return SimpleNamespace(returncode=0, stdout="ASN:0x0-0x56056:\n")
+        if cmd[:3] == ["lsappinfo", "info", "-only"]:
+            return SimpleNamespace(
+                returncode=0,
+                stdout=f'"{app_state["name"]}" ASN:0x0-0x56056: (in front)\n    pid = {app_state["pid"]} !cgsConnection\n',
+            )
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    try:
+        # 1. t=100.0 首次探测 -> 调 1 次 lsappinfo front+info
+        res1 = query_lsappinfo_frontmost_app(
+            runner=_runner, use_cache=True, clock_fn=lambda: now_box["t"]
+        )
+        assert res1 == ("微信", 2779)
+        assert front_calls["n"] == 1
+
+        # 2. 250ms TTL 内（t=100.10 / t=100.24）多次查询直接命中缓存，不新增子进程
+        app_state["name"] = "Google Chrome"
+        app_state["pid"] = 888
+        now_box["t"] = 100.10
+        assert (
+            query_lsappinfo_frontmost_app(
+                runner=_runner, use_cache=True, clock_fn=lambda: now_box["t"]
+            )
+            == ("微信", 2779)
+        )
+        now_box["t"] = 100.24
+        assert (
+            query_lsappinfo_frontmost_app(
+                runner=_runner, use_cache=True, clock_fn=lambda: now_box["t"]
+            )
+            == ("微信", 2779)
+        )
+        assert front_calls["n"] == 1
+
+        # 3. 到达/超过 250ms TTL（t=100.25）自动刷新
+        now_box["t"] = 100.25
+        assert (
+            query_lsappinfo_frontmost_app(
+                runner=_runner, use_cache=True, clock_fn=lambda: now_box["t"]
+            )
+            == ("Google Chrome", 888)
+        )
+        assert front_calls["n"] == 2
+
+        # 4. clear_frontmost_app_cache() 立即失效，TTL 内也强制重查
+        app_state["name"] = "WeChat"
+        app_state["pid"] = 4321
+        now_box["t"] = 100.30
+        clear_frontmost_app_cache()
+        assert (
+            query_lsappinfo_frontmost_app(
+                runner=_runner, use_cache=True, clock_fn=lambda: now_box["t"]
+            )
+            == ("WeChat", 4321)
+        )
+        assert front_calls["n"] == 3
+
+        # 5. 自定义 runner 未显式传 use_cache=True 时默认不跨用例串味（直接绕过缓存）
+        app_state["name"] = "Safari"
+        app_state["pid"] = 5555
+        assert query_lsappinfo_frontmost_app(runner=_runner) == ("Safari", 5555)
+        assert front_calls["n"] == 4
+
+        # 6. 失败结果 (None, None) 不被写入缓存，下次立刻可重试恢复
+        clear_frontmost_app_cache()
+        app_state["fail"] = True
+        assert (
+            query_lsappinfo_frontmost_app(
+                runner=_runner, use_cache=True, clock_fn=lambda: now_box["t"]
+            )
+            == (None, None)
+        )
+        app_state["fail"] = False
+        app_state["name"] = "微信"
+        app_state["pid"] = 7777
+        assert (
+            query_lsappinfo_frontmost_app(
+                runner=_runner, use_cache=True, clock_fn=lambda: now_box["t"]
+            )
+            == ("微信", 7777)
+        )
+        assert front_calls["n"] == 5
+    finally:
+        clear_frontmost_app_cache()
+
+
+def test_window_session_raise_clears_frontmost_cache_and_cgevent_stays_zero_ms(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """窗口主动前置时刷新前台缓存防陈旧误判；CGEventTap 急停与键鼠活动维持 0ms 实时触发。"""
+    import backend.vision.macos.runtime as macos_runtime
+    import backend.vision.macos.window_session as ws_mod
+    from backend.vision.macos.activity_monitor import KEYCODE_F12, MacOSHumanActivityMonitor
+
+    clear_calls = {"n": 0}
+    orig_clear = macos_runtime.clear_frontmost_app_cache
+
+    def _spy_clear() -> None:
+        clear_calls["n"] += 1
+        orig_clear()
+
+    monkeypatch.setattr(ws_mod, "clear_frontmost_app_cache", _spy_clear)
+
+    clock = VirtualClock(start_monotonic_s=500.0)
+    frameworks, state, _ = _build_raise_escalation_harness(
+        front_pid=9999,
+        front_name="Google Chrome",
+        game_pid=4321,
+    )
+    # 模拟 Layer 1 AX 激活后立即切换至 WeChat 前台
+    orig_activate = frameworks["Cocoa"].NSRunningApplication.runningApplicationWithProcessIdentifier_
+
+    def _activate_and_switch(pid: int) -> object:
+        app = orig_activate(pid)
+        orig_act_opts = app.activateWithOptions_
+
+        def _opts(flags: int) -> bool:
+            state["front_pid"] = 4321
+            state["front_name"] = "WeChat"
+            return bool(orig_act_opts(flags))
+
+        app.activateWithOptions_ = _opts
+        return app
+
+    frameworks["Cocoa"].NSRunningApplication.runningApplicationWithProcessIdentifier_ = _activate_and_switch
+    session = MacOSWindowSession(clock=clock, frameworks=frameworks)
+    assert session.raise_window() is True
+    assert clear_calls["n"] >= 1
+
+    # 验证 CGEventTap 急停与人类输入保持 0ms 实时返回（不依赖 resolve_frontmost_app）
+    q = SimpleNamespace(
+        kCGEventKeyDown=10,
+        kCGEventLeftMouseDown=1,
+        kCGEventRightMouseDown=3,
+        kCGEventOtherMouseDown=25,
+        kCGEventMouseMoved=5,
+        kCGEventLeftMouseDragged=6,
+        kCGEventScrollWheel=22,
+        kCGEventTapDisabledByTimeout=0xFFFFFFFE,
+        kCGEventTapDisabledByUserInput=0xFFFFFFFF,
+        kCGEventSourceUserData=42,
+        kCGKeyboardEventKeycode=9,
+        kCGEventFlagMaskControl=1 << 18,
+        kCGEventFlagMaskShift=1 << 17,
+        CGEventGetIntegerValueField=lambda ev, field: ev.get(field, 0),
+        CGEventGetFlags=lambda ev: ev.get("flags", 0),
+        CGSessionCopyCurrentDictionary=lambda: {"CGSSessionScreenIsLocked": False},
+    )
+    probe_calls = {"n": 0}
+
+    def _count_probe() -> tuple[str | None, int | None]:
+        probe_calls["n"] += 1
+        return ("WeChat", 4321)
+
+    monitor = MacOSHumanActivityMonitor(
+        window_locator=lambda: WindowGeometry(
+            window_id=1, pid=4321, owner="WeChat", title="疯狂水世界",
+            x_pt=0, y_pt=0, w_pt=500, h_pt=900,
+        ),
+        clock=clock,
+        frameworks={"Quartz": q},
+        frontmost_probe=_count_probe,
+    )
+    mouse_ev = {q.kCGEventSourceUserData: 0, "flags": 0}
+    monitor.process_cg_event(q.kCGEventLeftMouseDown, mouse_ev)
+    ev, _locked, _present, _fg, _geom = monitor.poll_interrupt_snapshot()
+    assert ev is not None and ev.kind == "human_input"
+    assert probe_calls["n"] == 0
+
+    monitor.clear_interrupts()
+    f12_ev = {q.kCGKeyboardEventKeycode: KEYCODE_F12, q.kCGEventSourceUserData: 0, "flags": 0}
+    assert monitor.process_cg_event(q.kCGEventKeyDown, f12_ev) is None
+    ev2, _locked2, _present2, _fg2, _geom2 = monitor.poll_interrupt_snapshot()
+    assert ev2 is not None and ev2.kind == "emergency_stop"
+    assert probe_calls["n"] == 0
+
+
+
 
 
 

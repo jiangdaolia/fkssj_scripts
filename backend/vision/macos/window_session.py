@@ -24,6 +24,7 @@ from backend.vision.calibration import (
 )
 from backend.vision.macos.runtime import (
     SCRIPT_EVENT_USER_DATA_TAG,
+    clear_frontmost_app_cache,
     load_macos_framework,
     resolve_frontmost_app,
 )
@@ -465,8 +466,13 @@ class MacOSWindowSession:
         return geom
 
     def _probe_foreground(
-        self, geometry: WindowGeometry | None = None
+        self,
+        geometry: WindowGeometry | None = None,
+        *,
+        fresh_frontmost: bool = False,
     ) -> _ForegroundProbe:
+        if fresh_frontmost:
+            clear_frontmost_app_cache()
         keyword = self.title_keyword
         cg_windows = tuple(self._list_on_screen_cg_windows())
         fresh_geom = select_game_window_from_cg_list(cg_windows, title_keyword=keyword)
@@ -526,7 +532,7 @@ class MacOSWindowSession:
         elapsed = 0.0
 
         aborted = self._check_interrupt()
-        probe = self._probe_foreground(geometry)
+        probe = self._probe_foreground(geometry, fresh_frontmost=True)
         if aborted is not None:
             return replace(probe, ready=False, elapsed_s=elapsed, aborted_by=aborted)
         if probe.ready:
@@ -555,10 +561,10 @@ class MacOSWindowSession:
                         return replace(probe, ready=False, elapsed_s=elapsed, aborted_by=aborted)
             except OperationInterruptedError as exc:
                 reason = exc.signal_kind or exc.reason
-                probe = self._probe_foreground(geometry)
+                probe = self._probe_foreground(geometry, fresh_frontmost=True)
                 return replace(probe, ready=False, elapsed_s=elapsed, aborted_by=reason)
 
-            probe = self._probe_foreground(geometry)
+            probe = self._probe_foreground(geometry, fresh_frontmost=True)
             if probe.ready:
                 return replace(probe, elapsed_s=elapsed, aborted_by=None)
 

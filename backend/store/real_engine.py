@@ -547,11 +547,21 @@ class RealEngineRepository:
         return normalized
 
     @staticmethod
-    def _normalize_paused_tasks(raw: Iterable[Any] | None) -> list[str]:
+    def _normalize_unique_str_list(raw: Iterable[Any] | None) -> list[str]:
         if raw is None or isinstance(raw, (str, bytes)):
             return []
         cleaned = {str(item or "").strip() for item in raw if str(item or "").strip()}
         return sorted(cleaned)
+
+    @classmethod
+    def _normalize_paused_tasks(cls, raw: Iterable[Any] | None) -> list[str]:
+        return cls._normalize_unique_str_list(raw)
+
+    @classmethod
+    def _normalize_verified_auto_gather_scenes(
+        cls, raw: Iterable[Any] | None
+    ) -> list[str]:
+        return cls._normalize_unique_str_list(raw)
 
     @classmethod
     def _serialize_runtime_state_row(
@@ -576,6 +586,7 @@ class RealEngineRepository:
                 "farmPlots": {},
                 "cooldowns": {},
                 "pausedTasks": [],
+                "verifiedAutoGatherScenes": [],
                 "updatedAt": None,
             }
         try:
@@ -600,6 +611,20 @@ class RealEngineRepository:
             )
         except Exception:
             paused_tasks = []
+        try:
+            raw_verified_json = (
+                row["verified_auto_gather_scenes_json"]
+                if "verified_auto_gather_scenes_json" in row.keys()
+                else "[]"
+            )
+            raw_verified = json.loads(raw_verified_json or "[]")
+            verified_auto_gather_scenes = (
+                cls._normalize_verified_auto_gather_scenes(raw_verified)
+                if isinstance(raw_verified, list)
+                else []
+            )
+        except Exception:
+            verified_auto_gather_scenes = []
         return {
             "accountId": int(row["account_id"]),
             "exists": True,
@@ -646,6 +671,7 @@ class RealEngineRepository:
             "farmPlots": farm_plots,
             "cooldowns": cooldowns,
             "pausedTasks": paused_tasks,
+            "verifiedAutoGatherScenes": verified_auto_gather_scenes,
             "updatedAt": int(row["updated_at"]),
         }
 
@@ -658,7 +684,8 @@ class RealEngineRepository:
                        training_bubble_last_claimed_at, training_bubble_next_due_at,
                        floater_last_scanned_at, floater_next_due_at, last_cooldown_tier,
                        next_wake_min_at, next_wake_max_at, next_wake_at,
-                       farm_plots_json, cooldowns_json, paused_tasks_json, updated_at
+                       farm_plots_json, cooldowns_json, paused_tasks_json,
+                       verified_auto_gather_scenes_json, updated_at
                 FROM real_engine_runtime_state
                 WHERE account_id = ?;
                 """,
@@ -686,6 +713,8 @@ class RealEngineRepository:
         farm_plots_remove: Iterable[int | str] | None = None,
         cooldowns_patch: Mapping[str, int | None] | None = None,
         paused_tasks: Iterable[str] | None = None,
+        verified_auto_gather_scenes: Iterable[str] | None = None,
+        add_verified_auto_gather_scenes: Iterable[str] | None = None,
     ) -> dict[str, Any]:
         ts_ms = int(now_ms) if now_ms is not None else self._session.now_ms()
         aid = int(account_id)
@@ -702,7 +731,8 @@ class RealEngineRepository:
                        training_bubble_last_claimed_at, training_bubble_next_due_at,
                        floater_last_scanned_at, floater_next_due_at, last_cooldown_tier,
                        next_wake_min_at, next_wake_max_at, next_wake_at,
-                       farm_plots_json, cooldowns_json, paused_tasks_json, updated_at
+                       farm_plots_json, cooldowns_json, paused_tasks_json,
+                       verified_auto_gather_scenes_json, updated_at
                 FROM real_engine_runtime_state
                 WHERE account_id = ?;
                 """,
@@ -755,6 +785,19 @@ class RealEngineRepository:
                 if paused_tasks is not None
                 else list(cur["pausedTasks"])
             )
+            if verified_auto_gather_scenes is not None:
+                next_verified_auto_scenes = self._normalize_verified_auto_gather_scenes(
+                    verified_auto_gather_scenes
+                )
+            else:
+                merged_verified = set(cur["verifiedAutoGatherScenes"])
+                if add_verified_auto_gather_scenes is not None:
+                    merged_verified.update(
+                        self._normalize_verified_auto_gather_scenes(
+                            add_verified_auto_gather_scenes
+                        )
+                    )
+                next_verified_auto_scenes = sorted(merged_verified)
 
             conn.execute(
                 """
@@ -763,8 +806,9 @@ class RealEngineRepository:
                     training_bubble_last_claimed_at, training_bubble_next_due_at,
                     floater_last_scanned_at, floater_next_due_at, last_cooldown_tier,
                     next_wake_min_at, next_wake_max_at, next_wake_at,
-                    farm_plots_json, cooldowns_json, paused_tasks_json, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    farm_plots_json, cooldowns_json, paused_tasks_json,
+                    verified_auto_gather_scenes_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(account_id) DO UPDATE SET
                     idle_chest_last_claimed_at = excluded.idle_chest_last_claimed_at,
                     idle_chest_next_due_at = excluded.idle_chest_next_due_at,
@@ -779,6 +823,7 @@ class RealEngineRepository:
                     farm_plots_json = excluded.farm_plots_json,
                     cooldowns_json = excluded.cooldowns_json,
                     paused_tasks_json = excluded.paused_tasks_json,
+                    verified_auto_gather_scenes_json = excluded.verified_auto_gather_scenes_json,
                     updated_at = excluded.updated_at;
                 """,
                 (
@@ -796,6 +841,7 @@ class RealEngineRepository:
                     json.dumps(next_plots, ensure_ascii=False),
                     json.dumps(next_cooldowns, ensure_ascii=False),
                     json.dumps(next_paused_tasks, ensure_ascii=False),
+                    json.dumps(next_verified_auto_scenes, ensure_ascii=False),
                     ts_ms,
                 ),
             )
@@ -805,7 +851,8 @@ class RealEngineRepository:
                        training_bubble_last_claimed_at, training_bubble_next_due_at,
                        floater_last_scanned_at, floater_next_due_at, last_cooldown_tier,
                        next_wake_min_at, next_wake_max_at, next_wake_at,
-                       farm_plots_json, cooldowns_json, paused_tasks_json, updated_at
+                       farm_plots_json, cooldowns_json, paused_tasks_json,
+                       verified_auto_gather_scenes_json, updated_at
                 FROM real_engine_runtime_state
                 WHERE account_id = ?;
                 """,
@@ -868,7 +915,8 @@ class RealEngineRepository:
                        training_bubble_last_claimed_at, training_bubble_next_due_at,
                        floater_last_scanned_at, floater_next_due_at, last_cooldown_tier,
                        next_wake_min_at, next_wake_max_at, next_wake_at,
-                       farm_plots_json, cooldowns_json, paused_tasks_json, updated_at
+                       farm_plots_json, cooldowns_json, paused_tasks_json,
+                       verified_auto_gather_scenes_json, updated_at
                 FROM real_engine_runtime_state
                 WHERE account_id = ?;
                 """,
@@ -896,8 +944,9 @@ class RealEngineRepository:
                     training_bubble_last_claimed_at, training_bubble_next_due_at,
                     floater_last_scanned_at, floater_next_due_at, last_cooldown_tier,
                     next_wake_min_at, next_wake_max_at, next_wake_at,
-                    farm_plots_json, cooldowns_json, paused_tasks_json, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    farm_plots_json, cooldowns_json, paused_tasks_json,
+                    verified_auto_gather_scenes_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(account_id) DO UPDATE SET
                     cooldowns_json = excluded.cooldowns_json,
                     updated_at = excluded.updated_at;
@@ -917,6 +966,7 @@ class RealEngineRepository:
                     json.dumps(cur["farmPlots"], ensure_ascii=False),
                     json.dumps(next_cooldowns, ensure_ascii=False),
                     json.dumps(cur["pausedTasks"], ensure_ascii=False),
+                    json.dumps(cur["verifiedAutoGatherScenes"], ensure_ascii=False),
                     ts_ms,
                 ),
             )
@@ -926,7 +976,8 @@ class RealEngineRepository:
                        training_bubble_last_claimed_at, training_bubble_next_due_at,
                        floater_last_scanned_at, floater_next_due_at, last_cooldown_tier,
                        next_wake_min_at, next_wake_max_at, next_wake_at,
-                       farm_plots_json, cooldowns_json, paused_tasks_json, updated_at
+                       farm_plots_json, cooldowns_json, paused_tasks_json,
+                       verified_auto_gather_scenes_json, updated_at
                 FROM real_engine_runtime_state
                 WHERE account_id = ?;
                 """,

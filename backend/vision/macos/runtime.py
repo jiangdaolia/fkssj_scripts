@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import math
 import re
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping
@@ -180,6 +182,22 @@ _LSAPPINFO_UNQUOTED_NAME_RE = re.compile(r"^\s*([^\s\"][^\r\n]*?)\s+ASN:", re.MU
 _LSAPPINFO_DISPLAY_NAME_RE = re.compile(r'^\s*"?LSDisplayName"?\s*=\s*"([^"]+)"', re.MULTILINE)
 _LSAPPINFO_PID_RE = re.compile(r"\bpid\s*=\s*(\d+)\b")
 
+DEFAULT_FRONTMOST_CACHE_TTL_S: float = 0.25
+
+_FRONTMOST_CACHE_LOCK = threading.Lock()
+_FRONTMOST_CACHE_VALUE: tuple[str | None, int | None] | None = None
+_FRONTMOST_CACHE_EXPIRES_AT: float = -math.inf
+_FRONTMOST_CACHE_GENERATION: int = 0
+
+
+def clear_frontmost_app_cache() -> None:
+    """立即清空 `lsappinfo` 前台应用 TTL 缓存（供窗口主动前置后立即刷新与单测隔离）。"""
+    global _FRONTMOST_CACHE_VALUE, _FRONTMOST_CACHE_EXPIRES_AT, _FRONTMOST_CACHE_GENERATION
+    with _FRONTMOST_CACHE_LOCK:
+        _FRONTMOST_CACHE_VALUE = None
+        _FRONTMOST_CACHE_EXPIRES_AT = -math.inf
+        _FRONTMOST_CACHE_GENERATION += 1
+
 
 def parse_lsappinfo_frontmost_output(text: str) -> tuple[str | None, int | None]:
     """解析 `lsappinfo info -only pid -only name <asn>` 的文本输出，返回 `(app_name, pid)`。"""
@@ -253,8 +271,30 @@ def query_lsappinfo_frontmost_app(
     *,
     runner: Callable[[list[str], float], Any] | None = None,
     timeout_s: float = 1.0,
+    ttl_s: float = DEFAULT_FRONTMOST_CACHE_TTL_S,
+    use_cache: bool | None = None,
+    clock_fn: Callable[[], float] | None = None,
 ) -> tuple[str | None, int | None]:
-    """通过 `lsappinfo` 无缓存、跨线程实时查询 macOS 当前系统前台应用的 `(name, pid)`。"""
+    """通过 `lsappinfo` 跨线程查询 macOS 当前系统前台应用的 `(name, pid)`，带 250ms 线程安全 TTL 缓存。
+
+    - 真实运行态（`runner is None` 且未显式禁用缓存）默认启用 `ttl_s=0.25s` 短 TTL 缓存，
+      大幅消除 50ms 轮询切片内重复 fork 子进程开销，同时保持 `<= 250ms` 切窗感知；
+    - 显式传入自定义 `runner` 时默认关闭全局缓存（`use_cache is None` -> `False`）防测试串味，
+      传 `use_cache=True` 可配合 `clock_fn` / `ttl_s` 精确验证缓存命中与失效。
+    """
+    global _FRONTMOST_CACHE_VALUE, _FRONTMOST_CACHE_EXPIRES_AT
+    eff_ttl = max(0.0, float(ttl_s))
+    eff_use_cache = (runner is None) if use_cache is None else bool(use_cache)
+    now_fn = time.monotonic if clock_fn is None else clock_fn
+    cache_gen = -1
+
+    if eff_use_cache and eff_ttl > 0.0:
+        now = float(now_fn())
+        with _FRONTMOST_CACHE_LOCK:
+            if _FRONTMOST_CACHE_VALUE is not None and now < _FRONTMOST_CACHE_EXPIRES_AT:
+                return _FRONTMOST_CACHE_VALUE
+            cache_gen = _FRONTMOST_CACHE_GENERATION
+
     timeout = max(0.05, float(timeout_s))
     front_res = _run_lsappinfo_command(
         ["lsappinfo", "front"],
@@ -286,7 +326,18 @@ def query_lsappinfo_frontmost_app(
     info_rc, info_stdout = info_res
     if info_rc != 0:
         return (None, None)
-    return parse_lsappinfo_frontmost_output(info_stdout)
+    parsed = parse_lsappinfo_frontmost_output(info_stdout)
+    if (
+        eff_use_cache
+        and eff_ttl > 0.0
+        and (parsed[0] is not None or parsed[1] is not None)
+    ):
+        expires_at = float(now_fn()) + eff_ttl
+        with _FRONTMOST_CACHE_LOCK:
+            if _FRONTMOST_CACHE_GENERATION == cache_gen:
+                _FRONTMOST_CACHE_VALUE = parsed
+                _FRONTMOST_CACHE_EXPIRES_AT = expires_at
+    return parsed
 
 
 def _read_frontmost_from_workspace(ws_mod: Any) -> tuple[str | None, int | None]:
@@ -310,11 +361,14 @@ def resolve_frontmost_app(
     *,
     framework_loader: Callable[[str], Any],
     frontmost_probe: Callable[[], tuple[str | None, int | None]] | None = None,
+    ttl_s: float | None = None,
+    use_cache: bool | None = None,
+    clock_fn: Callable[[], float] | None = None,
 ) -> tuple[str | None, int | None]:
     """统一解析系统前台应用 `(name, pid)`：
-    1. 显式注入 `frontmost_probe` 时优先调用；
-    2. 测试通过 `frameworks` 显式注入 `AppKit` 或 `Cocoa` 时直接读注入的 `NSWorkspace`（零子进程）；
-    3. 真实 macOS 运行态优先走 `query_lsappinfo_frontmost_app()` 规避 AppKit 主 RunLoop 缓存，
+    1. 显式注入 `frontmost_probe` 时优先调用（不走全局缓存）；
+    2. 测试通过 `frameworks` 显式注入 `AppKit` 或 `Cocoa` 时直接读注入的 `NSWorkspace`（零子进程、不走全局缓存）；
+    3. 真实 macOS 运行态优先走 `query_lsappinfo_frontmost_app()`（默认 250ms TTL 缓存）规避 AppKit 主 RunLoop 缓存，
        仅当返回 `(None, None)` 时回退 `NSWorkspace.sharedWorkspace().frontmostApplication()`。
     """
     if frontmost_probe is not None:
@@ -334,7 +388,17 @@ def resolve_frontmost_app(
             ws_mod = frameworks_injected["Cocoa"]
         return _read_frontmost_from_workspace(ws_mod)
 
-    live_name, live_pid = query_lsappinfo_frontmost_app()
+    if ttl_s is None and use_cache is None and clock_fn is None:
+        live_name, live_pid = query_lsappinfo_frontmost_app()
+    else:
+        query_kwargs: dict[str, Any] = {}
+        if ttl_s is not None:
+            query_kwargs["ttl_s"] = ttl_s
+        if use_cache is not None:
+            query_kwargs["use_cache"] = use_cache
+        if clock_fn is not None:
+            query_kwargs["clock_fn"] = clock_fn
+        live_name, live_pid = query_lsappinfo_frontmost_app(**query_kwargs)
     if live_name is not None or live_pid is not None:
         return (live_name, live_pid)
 

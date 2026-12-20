@@ -245,7 +245,8 @@ def test_spec4_produce_seed_factory_tier2_uses_live_seed_stock_cap_60() -> None:
     assert rep.ok is True
     out = harness.ctx.get_module_output("island.factory:produce")
     assert out["seed_factory_plan"]["targetCap"] == 60
-    assert out["seed_factory_queued"].get("小麦种子", 0) == 6
+    # 遵循 ADR-0024 <= 5 分钟封顶：小麦种子单件 30 分钟 (> 5 分钟) 空厂仅排 1 槽即停，且玉米(300 已达动态上限)不入队
+    assert out["seed_factory_queued"].get("小麦种子", 0) == 1
     assert out["seed_factory_queued"].get("玉米种子", 0) == 0
 
 
@@ -744,8 +745,10 @@ def test_standards2_factory_produce_deducts_remaining_long_gaps_for_seed_factory
     )
     assert rep.ok is True
     out = harness.ctx.get_module_output("island.factory:produce")
-    assert out["seed_factory_queued"].get("番茄种子", 0) == 2
-    assert out["pending_unmet_gaps"].get("番茄种子", 0) == 0
+    # 遵循 ADR-0024 <= 5 分钟封顶：番茄种子单件 40 分钟 (> 5 分钟) 空厂仅排 1 槽，
+    # 且同步精准扣减 remaining_long_gaps（原缺 2 - 本轮入队 1 = 剩 1）
+    assert out["seed_factory_queued"].get("番茄种子", 0) == 1
+    assert out["pending_unmet_gaps"].get("番茄种子", 0) == 1
 
 
 def test_standards2_seed_factory_produce_honors_no_change_limit_hit() -> None:

@@ -48,3 +48,4 @@
   - [ADR-0022](./0022-trade-port-two-phase-load-all-and-net-deficit-baseline.md)：**贸易订单**与农田对 `island.factory:snapshot` 的软依赖与零阻塞直跑语义保持 100% 不变。
 - **领域词典同步**：仓库根目录 [GLOSSARY.md](../../GLOSSARY.md) 已同步更新**秒产**与**队首阻塞**定义，保持纯领域语言无实现细节泄露。
 - **配置向后兼容与数据迁移**：旧**角色档案**、旧版 `fkssj1.` **配置分享码**或批量补丁若携带 `island.factory.gain = false` 或 `island.factory.produce = false`，在**托管控制台**草稿加载、API 读写归一化、分享码/补丁导入导出及引擎调度投影层均自动矫正为开启（仅当总开关关闭时整体停用），玩家无需手工修复历史配置。
+- **后续演进修订（Spec #186 / [ADR-0026](./0026-gather-auto-resilience-relative-restock-and-factory-pacing.md)）**：完整保留本 ADR 的单次进出原子循环、`<= 5 分钟` 封顶、Wave 2 从短到长排序与「非满库存必在产」不变量，仅将第 3 档**闲时补库**排序键演进为精确有理数相对水位 `Fraction(current_total, target + ds_need)` 升序。

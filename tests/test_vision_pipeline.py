@@ -345,3 +345,116 @@ def test_fast_badge_masked_ccoeff_matches_opencv_reference_and_uniform_roi(tmp_p
     assert set(cat2.keys()) == {"木材", "鱼"}
 
 
+def test_detect_shortage_modal_reuses_same_frame_ocr_cache_and_skips_when_resolver_present() -> None:
+    """同帧重复 detect_shortage_modal 仅调 1 次底层 OCR；跨帧或 _resolver 存在时正常重算。"""
+    from backend.engine.core.context import CycleContext
+    from backend.engine.modules.island._vision_helpers import (
+        dismiss_shortage_modal_if_present,
+        ocr_roi,
+    )
+    from backend.engine.modules.island.factory import _dismiss_shortage_modal_fac
+    from backend.vision.pipeline import SHORTAGE_MODAL_TITLE_ROI, OpenCVVisionPipeline
+    from backend.vision.ports import CapturedFrame, OcrLine
+    from backend.vision.templates import VisionTemplateStore
+    from backend.vision.testing import FixtureOcrBackend, build_offline_platform_ports
+
+    class CountingOcr:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str | None, str | None]] = []
+
+        def recognize(
+            self,
+            roi_bgr: np.ndarray,
+            *,
+            frame_id: str | None = None,
+            roi_name: str | None = None,
+            roi_bbox: tuple[int, int, int, int] | None = None,
+        ) -> list[OcrLine]:
+            _ = (roi_bgr, roi_bbox)
+            self.calls.append((frame_id, roi_name))
+            if frame_id == "shortage_f":
+                return [OcrLine(text="所需产品不足", confidence=0.99, bbox=(10, 10, 200, 50))]
+            return [OcrLine(text="正常标题", confidence=0.98, bbox=(10, 10, 120, 40))]
+
+    store = VisionTemplateStore()
+    counting_ocr = CountingOcr()
+    pipeline = OpenCVVisionPipeline(template_store=store, ocr_backend=counting_ocr)
+
+    bundle = build_offline_platform_ports(frames=[], start_wall_ms=1_766_000_000_000)
+    # 替换 bundle.ports.vision 为带无状态 CountingOcr 的管线
+    from dataclasses import replace
+
+    ports = replace(bundle.ports, vision=pipeline)
+    from backend.engine.scheduling_projector import project_scheduling_config
+
+    ctx = CycleContext(
+        account_id=1,
+        epoch="ep_shortage_cache",
+        day_key="2026-12-20",
+        desired_config={},
+        projection=project_scheduling_config({}),
+        sink=None,
+        ports=ports,
+    )
+
+    img1 = np.full((1674, 894, 3), (80, 90, 100), dtype=np.uint8)
+    img2 = np.full((1674, 894, 3), (80, 90, 100), dtype=np.uint8)
+    frame1 = CapturedFrame(frame_bgr=img1, timestamp_s=1.0, frame_id="normal_f")
+    frame2 = CapturedFrame(frame_bgr=img2, timestamp_s=2.0, frame_id="shortage_f")
+
+    # 1. 同帧依次经 pipeline.detect_shortage_modal / dismiss_shortage_modal_if_present /
+    #    _dismiss_shortage_modal_fac / _vision_helpers.ocr_roi 调用，仅触发 1 次底层 OCR
+    assert pipeline.detect_shortage_modal(frame1.frame_bgr, frame_id=frame1.frame_id) == (
+        False,
+        "正常标题",
+    )
+    assert dismiss_shortage_modal_if_present(ctx, frame1) is False
+    assert _dismiss_shortage_modal_fac(ctx, frame1) is False
+    cached_lines = ocr_roi(
+        ctx, frame1, SHORTAGE_MODAL_TITLE_ROI, roi_name="shortage_modal_title"
+    )
+    assert [line.text for line in cached_lines] == ["正常标题"]
+    assert len(counting_ocr.calls) == 1
+
+    # 2. 跨帧（新 frame_id 或新 ndarray）正常重算
+    assert pipeline.detect_shortage_modal(frame2.frame_bgr, frame_id=frame2.frame_id) == (
+        True,
+        "所需产品不足",
+    )
+    assert len(counting_ocr.calls) == 2
+    # 同 ndarray 不同 frame_id 亦严格隔离重算
+    assert pipeline.detect_shortage_modal(frame1.frame_bgr, frame_id="shortage_f") == (
+        True,
+        "所需产品不足",
+    )
+    assert len(counting_ocr.calls) == 3
+
+    # 3. 底层 ocr_backend 带 _resolver 回调时严格跳过缓存，每次都正常重算
+    resolver_calls = {"n": 0}
+
+    def _resolver(
+        _roi_bgr: np.ndarray,
+        _fid: str | None,
+        _roi_name: str | None,
+        _bbox: tuple[int, int, int, int] | None,
+    ) -> list[OcrLine]:
+        resolver_calls["n"] += 1
+        return (
+            [OcrLine(text="所需产品不足", confidence=0.99)]
+            if resolver_calls["n"] >= 2
+            else []
+        )
+
+    resolver_pipeline = OpenCVVisionPipeline(
+        template_store=store,
+        ocr_backend=FixtureOcrBackend(resolver=_resolver),
+    )
+    assert resolver_pipeline.detect_shortage_modal(img1, frame_id="same_id") == (False, "")
+    assert resolver_pipeline.detect_shortage_modal(img1, frame_id="same_id") == (
+        True,
+        "所需产品不足",
+    )
+    assert resolver_calls["n"] == 2
+
+
+
