@@ -69,6 +69,12 @@ def parse_hangup_timer_seconds(ocr_text: str) -> int | None:
     return hours * 3600 + minutes * 60 + seconds
 
 
+def strip_hangup_timer_text(ocr_text: str) -> str:
+    """剔除挂机时间 `HH:MM:SS`（含实机 OCR `HH:MM SS`）走秒数字并归一化空白，避免自然走表造成假阳性文本变化。"""
+    stripped = _TIMER_HMS_RE.sub("", str(ocr_text or ""))
+    return re.sub(r"\s+", " ", stripped).strip()
+
+
 def is_hangup_title_verified(title_text: str) -> bool:
     """挂机奖励弹窗标题验真：命中「挂机奖励 / 挂机头励 / 挂机」，严格拒绝空文案或无关弹窗。"""
     compact = re.sub(r"\s+", "", str(title_text or ""))
@@ -196,6 +202,7 @@ __all__ = [
     "STAGE_HANGUP_TV_PT",
     "is_hangup_title_verified",
     "parse_hangup_timer_seconds",
+    "strip_hangup_timer_text",
     "wait_for_hangup_modal",
     "withdraw_from_stage_hangup_modal",
 ]

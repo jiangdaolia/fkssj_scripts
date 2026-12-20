@@ -55,6 +55,7 @@ from backend.engine.modules.battle._stage_afk_common import (
     STAGE_HANGUP_TV_PT as IDLE_CHEST_TV_PT,
     is_hangup_title_verified as _is_hangup_title_verified,
     parse_hangup_timer_seconds as _parse_hangup_timer_seconds,
+    strip_hangup_timer_text as _strip_hangup_timer_text,
     wait_for_hangup_modal as _wait_for_hangup_modal,
     withdraw_from_stage_hangup_modal as _withdraw_from_stage_hangup_modal,
 )
@@ -715,6 +716,16 @@ class WelfareEveningTasksTask(BaseAutonomousTask):
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class _IdleChestModalObservation:
+    """挂机宝箱弹窗单帧验真观测结果。"""
+
+    still_hud: bool
+    matched_anchors: tuple[str, ...]
+    modal_text: str
+    modal_ready: bool
+
+
 class WelfareIdleChestTask(BaseAutonomousTask):
     """主界面挂机宝箱领取一等自治任务单元（<3s 原子短动作，验真弹窗+领奖前后变化+实时帧关窗）。"""
 
@@ -750,9 +761,14 @@ class WelfareIdleChestTask(BaseAutonomousTask):
 
     def _inspect_idle_modal(
         self, ctx: TaskExecutionContext, frame: CapturedFrame
-    ) -> tuple[bool, tuple[str, ...], str, bool]:
+    ) -> _IdleChestModalObservation:
         if _is_clean_hud(ctx, frame):
-            return True, (), "", False
+            return _IdleChestModalObservation(
+                still_hud=True,
+                matched_anchors=(),
+                modal_text="",
+                modal_ready=False,
+            )
         matched_anchors: list[str] = []
         if _match_anchor(ctx, frame, "hangup_close_x"):
             matched_anchors.append("hangup_close_x")
@@ -761,7 +777,12 @@ class WelfareIdleChestTask(BaseAutonomousTask):
         ocr_matched = _is_hangup_title_verified(modal_text) or any(
             kw in modal_text for kw in ("挂机", "奖励", "领取", "时间", "收益", ":")
         )
-        return False, tuple(matched_anchors), modal_text, bool(matched_anchors or ocr_matched)
+        return _IdleChestModalObservation(
+            still_hud=False,
+            matched_anchors=tuple(matched_anchors),
+            modal_text=modal_text,
+            modal_ready=bool(matched_anchors or ocr_matched),
+        )
 
     async def enter(
         self,
@@ -788,29 +809,29 @@ class WelfareIdleChestTask(BaseAutonomousTask):
             safe_radius_px=4.0,
             settle_s=wait_s,
         )
-        modal_frame, (still_hud, matched_anchors, modal_text, modal_ready) = _wait_for_hangup_modal(
+        modal_frame, obs = _wait_for_hangup_modal(
             ctx,
             inspect_fn=lambda f: self._inspect_idle_modal(ctx, f),
-            is_ready_fn=lambda res: (not res[0]) and bool(res[3]),
+            is_ready_fn=lambda res: (not res.still_hud) and res.modal_ready,
             max_attempts=4,
         )
 
-        if still_hud:
+        if obs.still_hud:
             return EntryVerificationResult.failed(
                 "挂机宝箱弹窗未打开（仍停留在主界面）",
                 target_name="挂机宝箱弹窗",
                 frame_id=modal_frame.frame_id,
             )
 
-        if not modal_ready:
+        if not obs.modal_ready:
             return EntryVerificationResult.failed(
                 "挂机宝箱弹窗未命中 hangup_close_x 锚点或有效文案，正交验真失败",
                 target_name="挂机宝箱弹窗",
-                ocr_summary=modal_text,
+                ocr_summary=obs.modal_text,
                 frame_id=modal_frame.frame_id,
             )
 
-        before_elapsed_s = _parse_hangup_timer_seconds(modal_text)
+        before_elapsed_s = _parse_hangup_timer_seconds(obs.modal_text)
         if before_elapsed_s is None:
             timer_lines = ocr_roi(
                 ctx, modal_frame, IDLE_CHEST_TIMER_ROI, roi_name="stage_afk_timer"
@@ -820,12 +841,12 @@ class WelfareIdleChestTask(BaseAutonomousTask):
 
         return EntryVerificationResult.ok(
             target_name="挂机宝箱弹窗",
-            matched_anchors=matched_anchors,
-            ocr_summary=modal_text,
+            matched_anchors=obs.matched_anchors,
+            ocr_summary=obs.modal_text,
             frame_id=modal_frame.frame_id,
             panel_session={
                 "modal_frame": modal_frame,
-                "modal_text": modal_text,
+                "modal_text": obs.modal_text,
                 "before_elapsed_seconds": before_elapsed_s,
             },
         )
@@ -851,20 +872,29 @@ class WelfareIdleChestTask(BaseAutonomousTask):
         if before_elapsed_s is None and before_text:
             before_elapsed_s = _parse_hangup_timer_seconds(before_text)
 
-        async def _defer_empty_to_next_5h(*, reason_tag: str, detail: str) -> TaskExecutionDraft:
-            now_ts = ctx.now_ms()
-            next_due = now_ts + _sample_5h_cooldown_ms(ctx)
+        async def _persist_idle_chest_schedule(
+            *, now_ts: int, next_due: int, claimed_at: int | None = None
+        ) -> None:
             if ctx.sink is not None:
-                updated_rt = await ctx.sink.update_runtime_state(
-                    ctx.account_id,
-                    now_ms=now_ts,
-                    idle_chest_next_due_at=next_due,
-                )
+                kwargs: dict[str, Any] = {
+                    "now_ms": now_ts,
+                    "idle_chest_next_due_at": next_due,
+                }
+                if claimed_at is not None:
+                    kwargs["idle_chest_last_claimed_at"] = claimed_at
+                updated_rt = await ctx.sink.update_runtime_state(ctx.account_id, **kwargs)
                 _sync_runtime_state(ctx, updated_rt)
             else:
                 updated_rt = dict(ctx.runtime_state)
+                if claimed_at is not None:
+                    updated_rt["idleChestLastClaimedAt"] = claimed_at
                 updated_rt["idleChestNextDueAt"] = next_due
                 _sync_runtime_state(ctx, updated_rt)
+
+        async def _defer_empty_to_next_5h(*, reason_tag: str) -> TaskExecutionDraft:
+            now_ts = ctx.now_ms()
+            next_due = now_ts + _sample_5h_cooldown_ms(ctx)
+            await _persist_idle_chest_schedule(now_ts=now_ts, next_due=next_due)
 
             res_empty = IdleChestResult(
                 enabled=True,
@@ -903,13 +933,7 @@ class WelfareIdleChestTask(BaseAutonomousTask):
             before_elapsed_s is not None
             and 0 <= int(before_elapsed_s) < IDLE_CHEST_MIN_CLAIMABLE_SECONDS
         ):
-            return await _defer_empty_to_next_5h(
-                reason_tag="under_1min_already_claimed",
-                detail=(
-                    f"挂机时间仅 {int(before_elapsed_s)}s（不足 1 分钟，疑似已手动收取），"
-                    "跳过本次领奖并顺延 5h±20% 冷却"
-                ),
-            )
+            return await _defer_empty_to_next_5h(reason_tag="under_1min_already_claimed")
 
         # 仅点击右下免费「领取奖励」按钮 (628, 1353)，绝不点击左下「升1级」或底部「开战」
         safe_click(
@@ -927,10 +951,7 @@ class WelfareIdleChestTask(BaseAutonomousTask):
         congrats_text = " ".join(line.text.strip() for line in congrats_lines if line.text.strip())
         # 先判无奖/时间不足提示，避免任何包含「奖励」字样的无奖提示或原弹窗文案造成假阳性
         if any(kw in congrats_text for kw in _IDLE_CHEST_NO_REWARD_TOAST_KEYWORDS):
-            return await _defer_empty_to_next_5h(
-                reason_tag="no_reward_toast_already_claimed",
-                detail=f"点击领奖后提示当前无可领（{congrats_text}），顺延 5h±20% 冷却",
-            )
+            return await _defer_empty_to_next_5h(reason_tag="no_reward_toast_already_claimed")
         congrats_matched = any(
             kw in congrats_text for kw in (*_CONGRATS_KEYWORDS, *_STAGE_AFK_CONGRATS_KEYWORDS)
         )
@@ -968,7 +989,9 @@ class WelfareIdleChestTask(BaseAutonomousTask):
         after_text = " ".join(line.text.strip() for line in after_lines if line.text.strip())
         after_elapsed_s = _parse_hangup_timer_seconds(after_text)
         post_mad = _frame_mad(modal_frame.frame_bgr, post_dismiss_frame.frame_bgr)
-        text_changed = bool(before_text and after_text and after_text != before_text)
+        before_norm = _strip_hangup_timer_text(before_text)
+        after_norm = _strip_hangup_timer_text(after_text)
+        text_changed = bool(before_norm and after_norm and after_norm != before_norm)
         timer_reset = bool(
             before_elapsed_s is not None
             and after_elapsed_s is not None
@@ -997,19 +1020,11 @@ class WelfareIdleChestTask(BaseAutonomousTask):
 
         claimed_at = ctx.now_ms()
         new_next_due = claimed_at + _sample_5h_cooldown_ms(ctx)
-        if ctx.sink is not None:
-            updated_rt = await ctx.sink.update_runtime_state(
-                ctx.account_id,
-                now_ms=claimed_at,
-                idle_chest_last_claimed_at=claimed_at,
-                idle_chest_next_due_at=new_next_due,
-            )
-            _sync_runtime_state(ctx, updated_rt)
-        else:
-            updated_rt = dict(ctx.runtime_state)
-            updated_rt["idleChestLastClaimedAt"] = claimed_at
-            updated_rt["idleChestNextDueAt"] = new_next_due
-            _sync_runtime_state(ctx, updated_rt)
+        await _persist_idle_chest_schedule(
+            now_ts=claimed_at,
+            next_due=new_next_due,
+            claimed_at=claimed_at,
+        )
 
         res = IdleChestResult(enabled=True, claimed=True, next_due_at_ms=new_next_due)
         _merge_welfare_output(ctx, module_id=self._module_id, idle_chest=res)

@@ -423,7 +423,7 @@ def test_idle_chest_due_resolution_and_quiescent_wakeup_min_and_pause_guard(
     assert t_reg == due_30m
     assert next_wake == due_30m
 
-    # 任务被手动暂停 -> 不参与唤醒，保持 due_2h
+    # 任务暂停（task pause）-> 不参与唤醒，保持 due_2h
     sess_paused = _StubSession(
         {"idleChestNextDueAt": due_30m, "pausedTasks": ["welfare.daily:idle_chest"]}
     )
@@ -774,3 +774,188 @@ async def test_idle_chest_live_calibration_frame_16_manual_empty_replay(tmp_path
     persisted = store_db.get_real_engine_runtime_state(acc_id)
     assert persisted["idleChestLastClaimedAt"] is None
     assert persisted["idleChestNextDueAt"] is not None
+
+
+@requires_rewarded_ad_fixtures
+@pytest.mark.asyncio
+async def test_idle_chest_live_calibration_frame_15_under1min_2h_bubble_replay(
+    tmp_path: Path,
+) -> None:
+    """实机高清截图 `15_stage_afk_under1min_2h_bubble`（00:00:05 + 紫色 2h 气泡）：不点免费领奖也不误触广告气泡，直接顺延 5h±20%。"""
+    cal_frames = load_rewarded_ad_calibration_frames()
+    f_bubble_real = cal_frames["15_stage_afk_under1min_2h_bubble"]
+
+    tpl_store = VisionTemplateStore()
+    f_hud = synthesize_clean_hud_frame(tpl_store)
+    f_stage = synthesize_non_hud_frame(tpl_store, with_red_back=True, bg_color_bgr=(55, 65, 78))
+
+    store_db = StateStore(tmp_path / "live_15_bubble.db")
+    sink = EngineSink(store_db)
+    acc_id = store_db.create_account(
+        nickname="实机15帧气泡号",
+        account_code="afk_live_15_01",
+        channel="微信小游戏",
+        server_name="110服",
+        server_no="110",
+        sort_order=1,
+        default_desired_config={},
+        default_card_prefs={"version": 1, "order": [], "hidden": []},
+        engine_binding={"engineType": "wechat_vision"},
+    )["id"]
+
+    mod = WelfareDailyModule()
+    unit = next(u for u in mod.task_units() if u.descriptor.task_id == "welfare.daily:idle_chest")
+    reg = ModuleRegistry([mod])
+    now_ms = 1_781_850_000_000
+    cfg = {"battle": {"stage": {"afk": {"enabled": True}}}}
+    harness = build_contract_offline_context(
+        frames=[("hud", f_hud)],
+        registry=reg,
+        template_store=tpl_store,
+        desired_config=cfg,
+        sink=sink,
+        account_id=acc_id,
+    )
+    harness.ctx.now_ms = lambda: now_ms  # type: ignore[method-assign]
+
+    st: dict[str, Any] = {"screen": "hud", "labels": []}
+    smap = {
+        "hud": f_hud,
+        "stage": f_stage,
+        "15_stage_afk_under1min_2h_bubble": f_bubble_real,
+    }
+    orig_cap = harness.bundle.window.capture_frame
+    orig_click = harness.bundle.raw_input.click
+
+    def _cap() -> Any:
+        base = orig_cap()
+        sc = st["screen"]
+        return type(base)(
+            frame_bgr=smap[sc],
+            timestamp_s=base.timestamp_s,
+            frame_id=sc,
+            geometry=base.geometry,
+            sidebar_expanded=False,
+        )
+
+    def _clk(x: float, y: float, *, safe_radius_px: float | None = None, label: str = "") -> None:
+        orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
+        st["labels"].append(label)
+        if label == "stage6:idle_chest:open_stage":
+            st["screen"] = "stage"
+        elif label == "stage6:idle_chest:open_modal":
+            st["screen"] = "15_stage_afk_under1min_2h_bubble"
+        elif "stage6:idle_chest:close_modal" in label:
+            st["screen"] = "stage"
+        elif "stage6:idle_chest:return_base" in label:
+            st["screen"] = "hud"
+
+    def _ocr(_roi: Any, frame_id: str | None, roi_name: str | None, _bb: Any) -> list[OcrLine]:
+        if frame_id == "15_stage_afk_under1min_2h_bubble" and roi_name in (
+            "idle_chest_modal",
+            "stage_afk_timer",
+        ):
+            return [OcrLine("挂机奖励 挂机时间:00:00:05(最多9小时) 2小时收益 领取奖励", 0.99)]
+        return []
+
+    harness.bundle.window.capture_frame = _cap  # type: ignore[method-assign]
+    harness.bundle.raw_input.click = _clk  # type: ignore[method-assign]
+    harness.bundle.ocr._resolver = _ocr
+
+    report = await harness.executor.run_task_unit(unit, harness.ctx)
+    assert report.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert report.outcome.made_progress is False
+    assert report.entry_result is not None
+    assert "hangup_close_x" in report.entry_result.matched_anchors
+    assert "stage6:idle_chest:claim_reward" not in st["labels"]
+    assert st["screen"] == "hud"
+    persisted = store_db.get_real_engine_runtime_state(acc_id)
+    assert persisted["idleChestLastClaimedAt"] is None
+    assert persisted["idleChestNextDueAt"] is not None
+
+
+@pytest.mark.asyncio
+async def test_idle_chest_timer_tick_increment_never_triggers_false_positive_claim(
+    tmp_path: Path,
+) -> None:
+    """领奖点击后画面无变化且挂机时间仅自然走表 +1 秒（05:20:00 -> 05:20:01）时，严禁假阳性判定成功或写 5h 冷却。"""
+    tpl_store = VisionTemplateStore()
+    f_hud = synthesize_clean_hud_frame(tpl_store)
+    f_stage = synthesize_non_hud_frame(tpl_store, with_red_back=True, bg_color_bgr=(60, 72, 85))
+    f_modal = synthesize_non_hud_frame(tpl_store, with_red_back=False, bg_color_bgr=(50, 56, 68))
+    _paste_anchor(f_modal, tpl_store, "hangup_close_x")
+
+    store_db = StateStore(tmp_path / "timer_tick_fp.db")
+    sink = EngineSink(store_db)
+    acc_id = store_db.create_account(
+        nickname="走秒防误判号",
+        account_code="afk_tick_fp",
+        channel="微信小游戏",
+        server_name="110服",
+        server_no="110",
+        sort_order=1,
+        default_desired_config={},
+        default_card_prefs={"version": 1, "order": [], "hidden": []},
+        engine_binding={"engineType": "wechat_vision"},
+    )["id"]
+
+    mod = WelfareDailyModule()
+    unit = next(u for u in mod.task_units() if u.descriptor.task_id == "welfare.daily:idle_chest")
+    reg = ModuleRegistry([mod])
+    now_ms = 1_781_900_000_000
+    cfg = {"battle": {"stage": {"afk": {"enabled": True}}}}
+    harness = build_contract_offline_context(
+        frames=[("hud", f_hud)],
+        registry=reg,
+        template_store=tpl_store,
+        desired_config=cfg,
+        sink=sink,
+        account_id=acc_id,
+    )
+    harness.ctx.now_ms = lambda: now_ms  # type: ignore[method-assign]
+
+    st: dict[str, Any] = {"screen": "hud", "claimed_clicked": False}
+    fmap = {"hud": f_hud, "stage": f_stage, "modal": f_modal}
+    orig_cap = harness.bundle.window.capture_frame
+    orig_click = harness.bundle.raw_input.click
+
+    def _cap() -> Any:
+        base = orig_cap()
+        sc = st["screen"]
+        return type(base)(
+            frame_bgr=fmap[sc],
+            timestamp_s=base.timestamp_s,
+            frame_id=sc,
+            geometry=base.geometry,
+            sidebar_expanded=False,
+        )
+
+    def _clk(x: float, y: float, *, safe_radius_px: float | None = None, label: str = "") -> None:
+        orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
+        if label == "stage6:idle_chest:open_stage":
+            st["screen"] = "stage"
+        elif label == "stage6:idle_chest:open_modal":
+            st["screen"] = "modal"
+        elif label == "stage6:idle_chest:claim_reward":
+            st["claimed_clicked"] = True
+        elif "stage6:idle_chest:close_modal" in label:
+            st["screen"] = "stage"
+        elif "stage6:idle_chest:return_base" in label:
+            st["screen"] = "hud"
+
+    def _ocr(_roi: Any, frame_id: str | None, roi_name: str | None, _bb: Any) -> list[OcrLine]:
+        if frame_id == "modal" and roi_name == "idle_chest_modal":
+            if st["claimed_clicked"]:
+                return [OcrLine("挂机奖励 挂机时间:05:20:01(最多9小时) 领取奖励", 0.99)]
+            return [OcrLine("挂机奖励 挂机时间:05:20:00(最多9小时) 领取奖励", 0.99)]
+        return []
+
+    harness.bundle.window.capture_frame = _cap  # type: ignore[method-assign]
+    harness.bundle.raw_input.click = _clk  # type: ignore[method-assign]
+    harness.bundle.ocr._resolver = _ocr
+
+    report = await harness.executor.run_task_unit(unit, harness.ctx)
+    assert report.outcome.made_progress is False
+    persisted = store_db.get_real_engine_runtime_state(acc_id)
+    assert persisted["idleChestLastClaimedAt"] is None
+    assert persisted["idleChestNextDueAt"] is None
