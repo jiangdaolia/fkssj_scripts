@@ -1,0 +1,362 @@
+"""联盟情报（`world.radar`）海图内短等返航与连续领奖/续派闭环回归测试。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from backend.engine.core.contracts import TaskOutcomeStatus
+from backend.engine.modules.world.fleet_state import FleetSlot, FleetState, WorldFleetStatus
+from backend.engine.modules.world.radar import WORLD_RADAR_TASK_ID
+from backend.engine.modules.world.radar_vision import RadarPinState, RadarQuality
+from backend.engine.modules.world.radar_wait import (
+    IN_MAP_MAX_SINGLE_WAIT_S,
+    MARCH_WAKE_BUFFER_S,
+    MarchTimerTracker,
+)
+from tests.test_world_radar_e2e import (
+    STORE,
+    SimFleet,
+    SimPin,
+    _mount_sim,
+    _RadarWorldSimulator,
+)
+
+
+def _make_world_status(slots: list[tuple[int, FleetState, int | None]]) -> WorldFleetStatus:
+    return WorldFleetStatus(
+        frame_id="ws_0",
+        coarse_gasoline=300_000,
+        slots=tuple(
+            FleetSlot(
+                index=idx,
+                state=state,
+                march_remaining_s=rem,
+            )
+            for idx, state, rem in slots
+        ),
+    )
+
+
+def test_march_timer_tracker_decouples_raw_eta_and_excludes_claimed_fleets() -> None:
+    tracker = MarchTimerTracker()
+    t0 = 1_765_872_000_000
+    tracker.bind_dispatched_slot("100,500", (2,))
+    tracker.bind_dispatched_slot("200,500", (1,))
+    progressed = tracker.record_world_status(
+        _make_world_status(
+            [
+                (0, FleetState.IDLE, None),
+                (1, FleetState.MARCHING, 12),
+                (2, FleetState.MARCHING, 4),
+            ]
+        ),
+        t0,
+    )
+    assert progressed is True
+    assert tracker.earliest_raw_done_ms(t0) == t0 + 4_000
+    assert tracker.earliest_wake_ms(t0) == t0 + (4 + MARCH_WAKE_BUFFER_S) * 1000
+
+    # 刚刚过期 0.6s 的计时仍视为即将到点（适配实机回海图瞬间首队刚抵终点）
+    assert tracker.earliest_raw_done_ms(t0 + 4_600) == t0 + 4_000
+
+    # 领走 slot "100,500" 后：按领奖口径应跳过舰队 2 的旧计时，改盯舰队 1（t0+12s）
+    tracker.mark_slot_claimed("100,500")
+    assert tracker.earliest_raw_done_ms(t0 + 5_000, exclude_claimed_fleets=True) == t0 + 12_000
+    # 但按返航口径仍可见舰队 2 的返航计时，直到它被观测为空闲
+    assert tracker.earliest_raw_done_ms(t0 + 5_000, exclude_claimed_fleets=False) == t0 + 4_000
+
+    # 舰队复用回归：若舰队 1 返航后被立刻续派到新图钉 "300,500"，再补领旧图钉 "200,500" 绝不可误屏蔽新图钉计时
+    tracker.bind_dispatched_slot("300,500", (1,))
+    tracker.record_world_status(_make_world_status([(1, FleetState.MARCHING, 9)]), t0 + 15_000)
+    tracker.mark_slot_claimed("200,500")
+    assert tracker.earliest_raw_done_ms(t0 + 15_000, exclude_claimed_fleets=True) == t0 + 24_000
+
+
+def test_march_timer_tracker_respects_max_wait_and_budget_bounds() -> None:
+    tracker = MarchTimerTracker()
+    t0 = 1_765_872_000_000
+    tracker.record_world_status(_make_world_status([(0, FleetState.MARCHING, int(IN_MAP_MAX_SINGLE_WAIT_S) + 15)]), t0)
+
+    # 超过单次海图内最大短等阈值 -> 放弃原地等待，转 WAITING_SCHEDULE 让权
+    plan_far = tracker.plan_in_map_wait(
+        now_ms=t0,
+        has_pending_dispatch=True,
+        has_in_progress_pins=True,
+        no_idle_fleets=True,
+        has_marching_fleet=True,
+        remaining_wait_budget_s=120.0,
+        empty_wait_streak=0,
+        max_empty_wait_streak=1,
+        pure_claim_mode=False,
+        gasoline_exhausted=False,
+        claim_cap_hit=False,
+        dispatch_cap_hit=False,
+        empty_map=False,
+    )
+    assert plan_far.should_wait is False
+
+    # 短行军但总预算耗尽或缺油 -> 不等待
+    tracker.record_world_status(_make_world_status([(0, FleetState.MARCHING, 8)]), t0)
+    plan_budget = tracker.plan_in_map_wait(
+        now_ms=t0,
+        has_pending_dispatch=True,
+        has_in_progress_pins=True,
+        no_idle_fleets=True,
+        has_marching_fleet=True,
+        remaining_wait_budget_s=0.0,
+        empty_wait_streak=0,
+        max_empty_wait_streak=1,
+        pure_claim_mode=False,
+        gasoline_exhausted=False,
+        claim_cap_hit=False,
+        dispatch_cap_hit=False,
+        empty_map=False,
+    )
+    assert plan_budget.should_wait is False
+
+    plan_gas = tracker.plan_in_map_wait(
+        now_ms=t0,
+        has_pending_dispatch=True,
+        has_in_progress_pins=True,
+        no_idle_fleets=True,
+        has_marching_fleet=True,
+        remaining_wait_budget_s=120.0,
+        empty_wait_streak=0,
+        max_empty_wait_streak=1,
+        pure_claim_mode=False,
+        gasoline_exhausted=True,
+        claim_cap_hit=False,
+        dispatch_cap_hit=False,
+        empty_map=False,
+    )
+    assert plan_gas.should_wait is False
+
+
+class _RealtimeMarchSim(_RadarWorldSimulator):
+    """基于 FakeClock 自动推进舰队行军与任务完成的仿真器。
+
+    每支舰队出征后：
+    - 经过 `outbound_s` 秒到达目标：对应图钉变为 `CLAIMABLE`（亮绿勾）；
+    - 经过 `outbound_s + return_s` 秒返航回港：对应舰队恢复 `空闲中`。
+    """
+
+    def __init__(
+        self,
+        *args: Any,
+        outbound_s: int = 5,
+        return_s: int = 0,
+        dispatch_time_cost_s: float = 1.5,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self.outbound_s = int(outbound_s)
+        self.return_s = int(return_s)
+        self.dispatch_time_cost_s = float(dispatch_time_cost_s)
+        # fleet_idx -> (pin, arrive_ms, home_ms)
+        self._active_trips: dict[int, tuple[SimPin, int, int]] = {}
+        self.withdraw_clicks = 0
+
+    def _sync_clock(self) -> None:
+        if self._clock is None:
+            return
+        now = int(self._clock.now_ms())
+        done_fleets: list[int] = []
+        for idx, (pin, arrive_ms, home_ms) in self._active_trips.items():
+            if now >= arrive_ms and pin.state is RadarPinState.IN_PROGRESS:
+                pin.state = RadarPinState.CLAIMABLE
+            if now >= home_ms:
+                self.fleets[idx].state = "空闲中"
+                done_fleets.append(idx)
+            else:
+                target_ms = arrive_ms if now < arrive_ms else home_ms
+                rem_s = max(1, int((target_ms - now + 999) // 1000))
+                self.fleets[idx].state = f"00:{rem_s:02d}"
+        for idx in done_fleets:
+            self._active_trips.pop(idx, None)
+
+    def render_frame(self) -> tuple[str, Any]:
+        self._sync_clock()
+        return super().render_frame()
+
+    def ocr(self, _roi: Any, _fid: str | None, roi_name: str | None, _bbox: Any) -> list[Any]:
+        self._sync_clock()
+        return super().ocr(_roi, _fid, roi_name, _bbox)
+
+    def on_click(self, x: float, y: float, label: str) -> None:
+        self._sync_clock()
+        if "withdraw:" in label:
+            self.withdraw_clicks += 1
+        was_fs = self.screen == "fleet_select"
+        active_pin = self.active_popup_pin
+        checked_indices = [i for i, fl in enumerate(self.fleets) if fl.checked and fl.state == "空闲中"]
+        prev_dispatches = len(self.dispatch_order)
+        super().on_click(x, y, label)
+        if was_fs and len(self.dispatch_order) > prev_dispatches and active_pin is not None:
+            if self._clock is not None and self.dispatch_time_cost_s > 0.0:
+                self._clock.advance(self.dispatch_time_cost_s)
+            now = int(self._clock.now_ms()) if self._clock is not None else 0
+            arrive_ms = now + self.outbound_s * 1000
+            home_ms = arrive_ms + self.return_s * 1000
+            for idx in checked_indices:
+                self._active_trips[idx] = (active_pin, arrive_ms, home_ms)
+            self._sync_clock()
+
+
+@pytest.mark.asyncio
+async def test_e2e_continuous_dispatch_waits_in_map_and_drains_all_six_tasks_in_one_run(tmp_path: Path) -> None:
+    """用户核心场景：3 支舰队面对 6 个任务，前 3 个刚派满时首队仅剩几秒返航；
+    必须留在海图内短等返航、边领奖边连续派出第 4/5/6 个任务，单次运行全部清光后再退回基地。"""
+    sim = _RealtimeMarchSim(
+        pins=[
+            SimPin(220, 520, RadarQuality.ORANGE, "tools", RadarPinState.IDLE, "征收科技点", cta_word="征收"),
+            SimPin(420, 520, RadarQuality.PURPLE, "tools", RadarPinState.IDLE, "征收种子", cta_word="征收"),
+            SimPin(620, 520, RadarQuality.BLUE, "tools", RadarPinState.IDLE, "征收金属", cta_word="征收"),
+            SimPin(220, 760, RadarQuality.ORANGE, "flag", RadarPinState.IDLE, "占领橙宝", cta_word="占领"),
+            SimPin(420, 760, RadarQuality.PURPLE, "box", RadarPinState.IDLE, "打捞紫箱", cta_word="打捞"),
+            SimPin(620, 760, RadarQuality.BLUE, "box", RadarPinState.IDLE, "打捞蓝箱", cta_word="打捞"),
+        ],
+        fleets=[
+            SimFleet("舰队一", "220.00万", "空闲中"),
+            SimFleet("舰队二", "180.00万", "空闲中"),
+            SimFleet("舰队三", "150.00万", "空闲中"),
+        ],
+        outbound_s=5,
+        return_s=0,
+        dispatch_time_cost_s=1.0,
+        gasoline=300_000,
+        refresh_text="下次刷新时间 02:00:00",
+    )
+    _, runner, ctx, bundle, _ = _mount_sim(tmp_path, sim)
+    rep = await runner.run_task(WORLD_RADAR_TASK_ID, ctx)
+    assert rep.ok is True and rep.pipeline_report is not None
+    # 全部 6 个任务必须在单次运行内连续派完并全部领奖
+    assert len(sim.dispatch_order) == 6
+    assert len(sim.claim_order) == 6
+    assert len(sim.pins) == 0
+    # 全部清空后走持久化下次刷新唤醒，而非中途退回基地
+    out = rep.pipeline_report.outcome
+    assert out.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert out.persistent_schedule is True
+    assert sim.screen == "hud"
+    bundle.raw_input.assert_no_forbidden_clicks(STORE.calibration)
+
+
+@pytest.mark.asyncio
+async def test_e2e_two_leg_mission_waits_for_return_leg_after_claim_and_dispatches_fourth(tmp_path: Path) -> None:
+    """两段行程场景：第 1 队出征 4s 到达后图钉先亮绿勾并被领走，但舰队仍需 5s 返航回港；
+    必须感知返航倒计时、海图内短等返航完成并立刻派出第 4 个任务，且不残留虚假「无空闲舰队」告警。"""
+    sim = _RealtimeMarchSim(
+        pins=[
+            SimPin(220, 520, RadarQuality.ORANGE, "tools", RadarPinState.IDLE, "征收科技点", cta_word="征收"),
+            SimPin(420, 520, RadarQuality.PURPLE, "tools", RadarPinState.IDLE, "征收种子", cta_word="征收"),
+            SimPin(620, 520, RadarQuality.BLUE, "tools", RadarPinState.IDLE, "征收金属", cta_word="征收"),
+            SimPin(420, 780, RadarQuality.ORANGE, "box", RadarPinState.IDLE, "打捞第四单", cta_word="打捞"),
+        ],
+        fleets=[
+            SimFleet("舰队一", "220.00万", "空闲中"),
+            SimFleet("舰队二", "180.00万", "空闲中"),
+            SimFleet("舰队三", "150.00万", "空闲中"),
+        ],
+        outbound_s=4,
+        return_s=5,
+        dispatch_time_cost_s=1.0,
+        gasoline=300_000,
+        refresh_text="下次刷新时间 02:00:00",
+    )
+    _, runner, ctx, bundle, _ = _mount_sim(tmp_path, sim)
+    rep = await runner.run_task(WORLD_RADAR_TASK_ID, ctx)
+    assert rep.ok is True and rep.pipeline_report is not None
+    assert len(sim.dispatch_order) == 4
+    assert any("打捞第四单" in d for d in sim.dispatch_order)
+    assert len(sim.claim_order) == 4
+    assert len(sim.pins) == 0
+    assert not rep.warnings
+    bundle.raw_input.assert_no_forbidden_clicks(STORE.calibration)
+
+
+@pytest.mark.asyncio
+async def test_e2e_all_visible_in_progress_waits_for_claim_refill_and_continues_without_stale_timer_cutoff(
+    tmp_path: Path,
+) -> None:
+    """全可见图钉在途场景：先派完可见的 2 个任务（第 1 个 4s 完、第 2 个 12s 完），领第 1 个奖时从储存池补出第 3 个任务；
+    必须原地等完领奖、续派补位任务，且领走第 1 个后不被旧计时误截断第 2 个任务的等待。"""
+    refill_pin = SimPin(620, 760, RadarQuality.ORANGE, "box", RadarPinState.IDLE, "储存池补位", cta_word="打捞")
+
+    class _StaggeredSim(_RealtimeMarchSim):
+        def on_click(self, x: float, y: float, label: str) -> None:
+            was_fs = self.screen == "fleet_select"
+            prev_n = len(self.dispatch_order)
+            # 第 1 个任务 4s，第 2 个任务 12s，补位第 3 个任务 4s
+            self.outbound_s = 12 if prev_n == 1 else 4
+            super().on_click(x, y, label)
+            _ = was_fs
+
+    sim = _StaggeredSim(
+        pins=[
+            SimPin(
+                220, 520, RadarQuality.ORANGE, "tools", RadarPinState.IDLE,
+                "先完成任务", cta_word="征收", refill_on_claim=(refill_pin,),
+            ),
+            SimPin(420, 520, RadarQuality.PURPLE, "flag", RadarPinState.IDLE, "后完成任务", cta_word="占领"),
+        ],
+        fleets=[
+            SimFleet("舰队一", "220.00万", "空闲中"),
+            SimFleet("舰队二", "180.00万", "空闲中"),
+        ],
+        outbound_s=4,
+        return_s=0,
+        dispatch_time_cost_s=0.5,
+        gasoline=300_000,
+        refresh_text="下次刷新时间 02:00:00",
+    )
+    _, runner, ctx, bundle, _ = _mount_sim(tmp_path, sim)
+    rep = await runner.run_task(WORLD_RADAR_TASK_ID, ctx)
+    assert rep.ok is True and rep.pipeline_report is not None
+    assert sim.dispatch_order == [
+        "先完成任务(orange,k=1)",
+        "后完成任务(purple,k=1)",
+        "储存池补位(orange,k=1)",
+    ]
+    assert set(sim.claim_order) == {"先完成任务", "后完成任务", "储存池补位"}
+    assert len(sim.pins) == 0
+    assert rep.pipeline_report.outcome.persistent_schedule is True
+    bundle.raw_input.assert_no_forbidden_clicks(STORE.calibration)
+
+
+@pytest.mark.asyncio
+async def test_e2e_in_map_wait_honors_soft_preemption_and_withdraws_cleanly(tmp_path: Path) -> None:
+    """安全检查点回归：海图内短等返航期间收到高优任务软抢占信号时，须立即退出等待并规范撤退回基地。"""
+    sim = _RealtimeMarchSim(
+        pins=[
+            SimPin(220, 520, RadarQuality.ORANGE, "tools", RadarPinState.IDLE, "征收科技点", cta_word="征收"),
+            SimPin(420, 520, RadarQuality.PURPLE, "box", RadarPinState.IDLE, "打捞宝箱", cta_word="打捞"),
+        ],
+        fleets=[SimFleet("舰队一", "220.00万", "空闲中")],
+        outbound_s=30,
+        return_s=0,
+        dispatch_time_cost_s=0.5,
+        gasoline=300_000,
+        refresh_text="下次刷新时间 02:00:00",
+    )
+    _, runner, ctx, bundle, _ = _mount_sim(tmp_path, sim)
+    preempt_calls = {"n": 0}
+
+    def _preempt_after_dispatch() -> bool:
+        if len(sim.dispatch_order) >= 1:
+            preempt_calls["n"] += 1
+            # 刚进入海图内短等轮询第 2 次检查即触发软抢占
+            return preempt_calls["n"] >= 2
+        return False
+
+    ctx._preempt_check_fn = _preempt_after_dispatch
+    start_ms = bundle.clock.now_ms()
+    rep = await runner.run_task(WORLD_RADAR_TASK_ID, ctx)
+    assert rep.ok is True and rep.pipeline_report is not None
+    assert rep.pipeline_report.outcome.status is TaskOutcomeStatus.PREEMPTED
+    assert sim.screen == "hud"
+    # 绝未傻等满 30s，立即响应软抢占退出
+    assert (bundle.clock.now_ms() - start_ms) < 10_000
+    bundle.raw_input.assert_no_forbidden_clicks(STORE.calibration)

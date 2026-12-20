@@ -215,6 +215,29 @@ class HumanizedInputDriver:
                 hit, x, y, original_x=original_x, original_y=original_y, stage=stage, label=label
             )
 
+    def _is_context_point_safe(
+        self,
+        x: float,
+        y: float,
+        *,
+        proof: StrongContextProof,
+    ) -> bool:
+        """无副作用判定单点是否满足强上下文证明下的禁区与海图有效区约束（供抖动安全重采样使用）。"""
+        if self._live_hazard_hit(x, y) is not None:
+            return False
+        if (
+            self.calibration.check_forbidden_click_under_context(
+                x, y, exempted_zones=proof.exempted_zones
+            )
+            is not None
+        ):
+            return False
+        if proof.context_kind == "radar_fullscreen_map":
+            lo, hi = RADAR_PIN_ZONE_Y_RANGE
+            if not (lo <= y <= hi):
+                return False
+        return True
+
     def _guard_context_point(
         self,
         x: float,
@@ -413,14 +436,19 @@ class HumanizedInputDriver:
                 if safe_radius_px is None
                 else max(0.0, float(safe_radius_px))
             )
-            # 抖动后落点仍严格收敛在证明锚点 16px 容差圆内
+            # 抖动后落点仍严格收敛在证明锚点 16px 容差圆内；若随机抖动碰擦相邻未豁免禁区边界则安全重采样，绝不误越界
             eff_radius = min(
                 base_radius * self.config.jitter_scale,
                 max(0.0, float(proof.max_offset_px) - offset),
             )
-            dx, dy = self._sample_truncated_gaussian_offset(eff_radius)
-            tx = max(0.0, min(float(REF_WIN_W), ox + dx))
-            ty = max(0.0, min(float(REF_WIN_H), oy + dy))
+            tx, ty = ox, oy
+            for _ in range(8):
+                dx, dy = self._sample_truncated_gaussian_offset(eff_radius)
+                cand_x = max(0.0, min(float(REF_WIN_W), ox + dx))
+                cand_y = max(0.0, min(float(REF_WIN_H), oy + dy))
+                if self._is_context_point_safe(cand_x, cand_y, proof=proof):
+                    tx, ty = cand_x, cand_y
+                    break
         self._guard_context_point(
             tx, ty, proof=proof, original_x=ox, original_y=oy, stage="post_jitter", label=encoded_label
         )
