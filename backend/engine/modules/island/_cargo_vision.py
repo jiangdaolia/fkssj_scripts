@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import hashlib
 import math
-import re
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Mapping
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -14,24 +12,27 @@ import cv2
 import numpy as np
 
 from backend.engine.core.context import CycleContext, TaskExecutionContext
+from backend.engine.modules.island._shortage_modal import (
+    CONGRATS_DISMISS_PT as TRADE_CONGRATS_DISMISS_PT,
+    CONGRATS_HINT_ROI as TRADE_CONGRATS_HINT_ROI,
+    CONGRATS_TITLE_ROI as TRADE_CONGRATS_TITLE_ROI,
+    SHORTAGE_LIST_ROI as TRADE_SHORTAGE_LIST_ROI,
+    close_shortage_modal_verified as _shared_close_shortage_modal_verified,
+    dismiss_congrats_modal_if_present as _shared_dismiss_congrats_modal_if_present,
+    is_congrats_modal as _shared_is_congrats_modal,
+    is_shortage_modal_open as _is_shortage_modal_open,
+    parse_shortage_modal_deficits,
+    save_unknown_item_crop_best_effort as _save_unknown_item_crop_best_effort,
+)
 from backend.engine.modules.island._supply_helpers import parse_duration_seconds
 from backend.engine.modules.island._vision_helpers import (
-    SHORTAGE_MODAL_CLOSE_X_PT,
-    capture_frame,
-    click_verified_modal_control,
     dismiss_shortage_modal_if_present,
-    is_clean_hud_frame as _is_clean_hud,
-    match_ui_anchor as _match_anchor,
     ocr_roi,
     post_click_settle_s as _settle_s,
-    raise_if_interrupted,
-    require_ports,
-    safe_click,
 )
-from backend.engine.recipe_dag import DEFAULT_RECIPE_CATALOG
 from backend.vision.calibration import crop_ref
 from backend.vision.pipeline import green_pixel_ratio, parse_fraction
-from backend.vision.ports import CapturedFrame, OcrLine
+from backend.vision.ports import CapturedFrame
 
 # ---------------------------------------------------------------------------
 # 贸易港口专属 ROI 与安全点击坐标（基准 894×1674，100% 规避 10 类付费硬黑名单）
@@ -42,14 +43,6 @@ TRADE_PORT_GO_BADGE_ROI: tuple[int, int, int, int] = (75, 955, 120, 1005)
 TRADE_PORT_GO_BADGE_GREEN_THRESHOLD: float = 0.08
 TRADE_CLOSE_X_PT: tuple[float, float] = (830.0, 255.0)
 TRADE_PORT_TITLE_ROI: tuple[int, int, int, int] = (220, 195, 680, 290)
-
-# 「恭喜获得」领奖全屏遮罩判定与安全空白关闭位（规避 factory_auto_produce_vip y=1515..1620）
-TRADE_CONGRATS_TITLE_ROI: tuple[int, int, int, int] = (200, 220, 700, 420)
-TRADE_CONGRATS_HINT_ROI: tuple[int, int, int, int] = (260, 1470, 640, 1580)
-TRADE_CONGRATS_DISMISS_PT: tuple[float, float] = (447.0, 1000.0)
-
-# 「所需产品不足」缺口清单解析区（严格位于底部黄色购买按钮 y1=1215 上方）
-TRADE_SHORTAGE_LIST_ROI: tuple[int, int, int, int] = (80, 460, 820, 1180)
 
 # 高优预留回退单箱详情卡安全坐标（装货按钮取上半区 y=1185，与 shortage_modal_buy_diamond 留 30px 净空）
 TRADE_CRATE_LOAD_BTN_PT: tuple[float, float] = (454.0, 1185.0)
@@ -84,16 +77,10 @@ _CRATE_CHECKED_TEMPLATE_PATH: Path = (
     / "ui_anchors"
     / "trade_crate_checked.png"
 )
-_UNKNOWN_ITEM_ARTIFACT_DIR: Path = Path("data/runtime-artifacts/unknown-items")
-
-_SHORTAGE_INLINE_RE = re.compile(r"^([^\d:：]+?)\s*还需\s*[:：]?\s*(\d+)\s*$")
-_SHORTAGE_HEADER_RE = re.compile(r"^([^\d:：]+?)\s*还需\s*[:：]?\s*$")
-_SHORTAGE_INT_RE = re.compile(r"^(\d+)$")
-_SHORTAGE_NOISE_TOKENS: frozenset[str] = frozenset({"所需产品不足", "获取", "购买"})
 
 
 # ---------------------------------------------------------------------------
-# 标准化大绿勾双判、主界面 GO! 绿勾检测与缺口弹窗 179 词典解析
+# 标准化大绿勾双判与主界面 GO! 绿勾检测
 # ---------------------------------------------------------------------------
 
 
@@ -162,100 +149,6 @@ def has_trade_port_go_badge(hud_frame_bgr: np.ndarray) -> bool:
     return green_pixel_ratio(roi) >= TRADE_PORT_GO_BADGE_GREEN_THRESHOLD
 
 
-def parse_shortage_modal_deficits(
-    lines: Sequence[OcrLine],
-    *,
-    valid_items: Collection[str] | None = None,
-) -> tuple[dict[str, int], list[str]]:
-    """解析「所需产品不足」弹窗内所有 `<物品名>还需: <净缺口>` 并严格校验 179 项官方词典。
-
-    兼容实机同行（`面包还需: 2`）与换行（`面包还需:` + 下一行 `2`）两种版式；
-    非法/非官方物品名绝不写入账本，仅汇总至 `invalid_entries` 供脱敏留证。
-    """
-    catalog = valid_items if valid_items is not None else DEFAULT_RECIPE_CATALOG.keys()
-    ordered = sorted(
-        (
-            (
-                int(line.bbox[1]) if line.bbox is not None else idx * 100,
-                int(line.bbox[0]) if line.bbox is not None else 0,
-                idx,
-                line.text.strip(),
-            )
-            for idx, line in enumerate(lines)
-            if line.text and line.text.strip()
-        ),
-        key=lambda row: (row[0], row[1], row[2]),
-    )
-
-    deficits: dict[str, int] = {}
-    invalid_entries: list[str] = []
-    pending_name: str | None = None
-    pending_y: int | None = None
-
-    def _commit(raw_name: str, qty: int, raw_text: str) -> None:
-        clean_name = re.sub(r"[\s:：]+", "", raw_name)
-        if clean_name in catalog and qty > 0:
-            deficits[clean_name] = deficits.get(clean_name, 0) + qty
-        else:
-            invalid_entries.append(raw_text)
-
-    for y_pos, _x_pos, _idx, txt in ordered:
-        if txt in _SHORTAGE_NOISE_TOKENS or "💎" in txt or "购买" in txt:
-            continue
-        m_inline = _SHORTAGE_INLINE_RE.match(txt)
-        if m_inline:
-            if pending_name is not None:
-                invalid_entries.append(f"{pending_name}还需:<缺失数字>")
-                pending_name = None
-                pending_y = None
-            _commit(m_inline.group(1), int(m_inline.group(2)), txt)
-            continue
-
-        m_header = _SHORTAGE_HEADER_RE.match(txt)
-        if m_header:
-            if pending_name is not None:
-                invalid_entries.append(f"{pending_name}还需:<缺失数字>")
-            pending_name = m_header.group(1)
-            pending_y = y_pos
-            continue
-
-        m_int = _SHORTAGE_INT_RE.match(txt)
-        if m_int and pending_name is not None:
-            # 同一条目内名称与下方红字数量垂直间距约 50~90px，放宽至 160px 防轻微缩放漂移
-            if pending_y is None or abs(y_pos - pending_y) <= 160:
-                _commit(pending_name, int(m_int.group(1)), f"{pending_name}还需:{m_int.group(1)}")
-                pending_name = None
-                pending_y = None
-                continue
-        if "还需" in txt:
-            invalid_entries.append(txt)
-
-    if pending_name is not None:
-        invalid_entries.append(f"{pending_name}还需:<缺失数字>")
-
-    return deficits, invalid_entries
-
-
-def _save_unknown_item_crop_best_effort(
-    frame_bgr: np.ndarray,
-    roi: tuple[int, int, int, int],
-    *,
-    tag: str,
-) -> None:
-    """对未知/异常缺口行或详情卡局部裁图做去重脱敏留存（不含聊天栏/ID，失败静默忽略）。"""
-    try:
-        crop = crop_ref(frame_bgr, *roi)
-        if crop is None or crop.size == 0:
-            return
-        digest = hashlib.sha256(crop.tobytes()).hexdigest()[:12]
-        _UNKNOWN_ITEM_ARTIFACT_DIR.mkdir(parents=True, exist_ok=True)
-        out_path = _UNKNOWN_ITEM_ARTIFACT_DIR / f"{tag}_{digest}.png"
-        if not out_path.exists():
-            cv2.imwrite(str(out_path), crop)
-    except Exception:
-        return
-
-
 def _ship_depart_settle_s(ctx: TaskExecutionContext | CycleContext) -> float:
     tuning = getattr(ctx, "tuning", None)
     if tuning is not None:
@@ -271,35 +164,13 @@ def _load_all_settle_s(ctx: TaskExecutionContext | CycleContext) -> float:
     return max(wait_s, 1.2)
 
 
-def _is_shortage_modal_open(
-    ctx: TaskExecutionContext | CycleContext, frame: CapturedFrame
-) -> bool:
-    ports = require_ports(ctx)
-    try:
-        triggered, _ = ports.vision.detect_shortage_modal(
-            frame.frame_bgr, frame_id=frame.frame_id
-        )
-        return bool(triggered)
-    except RuntimeError:
-        return False
-
-
 def _close_shortage_modal_verified(
     ctx: TaskExecutionContext | CycleContext,
     frame: CapturedFrame,
     *,
     label: str = "task:trade:shortage_modal_close",
 ) -> bool:
-    return click_verified_modal_control(
-        ctx,
-        frame,
-        anchor_name="shortage_modal_close_x",
-        expected_pt=SHORTAGE_MODAL_CLOSE_X_PT,
-        panel_verified=True,
-        label=label,
-        safe_radius_px=4.0,
-        settle_s=_settle_s(ctx),
-    )
+    return _shared_close_shortage_modal_verified(ctx, frame, label=label)
 
 
 def _dismiss_shortage_modal(
@@ -316,13 +187,12 @@ def _is_congrats_modal(
     frame: CapturedFrame,
 ) -> bool:
     """检测「恭喜获得」全屏领奖遮罩（标题或底部「点击空白区域关闭」命中即成立）。"""
-    title_lines = ocr_roi(ctx, frame, TRADE_CONGRATS_TITLE_ROI, roi_name="trade_congrats_title")
-    title_text = "".join(line.text.strip() for line in title_lines)
-    if "恭喜" in title_text or "获得" in title_text:
-        return True
-    hint_lines = ocr_roi(ctx, frame, TRADE_CONGRATS_HINT_ROI, roi_name="trade_congrats_hint")
-    hint_text = "".join(line.text.strip() for line in hint_lines)
-    return "空白区域关闭" in hint_text or "点击空白" in hint_text
+    return _shared_is_congrats_modal(
+        ctx,
+        frame,
+        title_roi_name="trade_congrats_title",
+        hint_roi_name="trade_congrats_hint",
+    )
 
 
 def _dismiss_congrats_modal_if_present(
@@ -332,31 +202,14 @@ def _dismiss_congrats_modal_if_present(
     label_prefix: str = "task:trade:dismiss_congrats",
 ) -> tuple[bool, CapturedFrame]:
     """若处于「恭喜获得」全屏遮罩，则经安全空白位 `(447, 1000)` 幂等关闭并返回最新港口帧。"""
-    wait_s = _settle_s(ctx)
-    cur = frame
-    dismissed = False
-    for attempt in range(2):
-        raise_if_interrupted(ctx)
-        # 既检查「恭喜获得」显式文案，也检查收货后遮罩导致港口关闭 X 临时被盖住（且非干净主界面）
-        congrats_hit = _is_congrats_modal(ctx, cur)
-        if not congrats_hit:
-            if attempt == 0 and not _is_clean_hud(ctx, cur) and not _match_anchor(ctx, cur, "trade_close_x"):
-                congrats_hit = True
-            else:
-                break
-        safe_click(
-            ctx,
-            TRADE_CONGRATS_DISMISS_PT[0],
-            TRADE_CONGRATS_DISMISS_PT[1],
-            label=f"{label_prefix}_{attempt}" if attempt > 0 else label_prefix,
-            safe_radius_px=8.0,
-            settle_s=wait_s,
-        )
-        dismissed = True
-        cur = capture_frame(ctx)
-        if _match_anchor(ctx, cur, "trade_close_x") or _is_clean_hud(ctx, cur):
-            break
-    return dismissed, cur
+    return _shared_dismiss_congrats_modal_if_present(
+        ctx,
+        frame,
+        return_anchor_name="trade_close_x",
+        label_prefix=label_prefix,
+        title_roi_name="trade_congrats_title",
+        hint_roi_name="trade_congrats_hint",
+    )
 
 
 def _is_trade_enabled(view_or_ctx: Any) -> bool:
@@ -450,3 +303,39 @@ def _classify_berth_state(
     if any(kw in combined for kw in ("解锁", "开启", "未解锁")):
         return "locked", combined, 0
     return "unknown", combined, 0
+
+
+__all__ = [
+    "TRADE_BERTH_BAND_ROIS",
+    "TRADE_BERTH_SPECS",
+    "TRADE_CLOSE_X_PT",
+    "TRADE_CONGRATS_DISMISS_PT",
+    "TRADE_CONGRATS_HINT_ROI",
+    "TRADE_CONGRATS_TITLE_ROI",
+    "TRADE_CRATE_CARD_DISMISS_PT",
+    "TRADE_CRATE_DETAIL_ROI",
+    "TRADE_CRATE_LOAD_BTN_PT",
+    "TRADE_CRATE_XS",
+    "TRADE_PORT_GO_BADGE_GREEN_THRESHOLD",
+    "TRADE_PORT_GO_BADGE_ROI",
+    "TRADE_PORT_SHORTCUT_PT",
+    "TRADE_PORT_TITLE_ROI",
+    "TRADE_SHORTAGE_LIST_ROI",
+    "_classify_berth_state",
+    "_close_shortage_modal_verified",
+    "_dismiss_congrats_modal_if_present",
+    "_dismiss_shortage_modal",
+    "_is_congrats_modal",
+    "_is_shortage_modal_open",
+    "_is_trade_enabled",
+    "_load_all_settle_s",
+    "_parse_berth_idx",
+    "_parse_trade_crate_card",
+    "_resolve_daily_load_limit",
+    "_save_unknown_item_crop_best_effort",
+    "_ship_depart_settle_s",
+    "count_checked_crates",
+    "has_trade_port_go_badge",
+    "is_trade_crate_checked",
+    "parse_shortage_modal_deficits",
+]

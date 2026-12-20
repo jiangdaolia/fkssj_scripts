@@ -175,6 +175,7 @@ async def test_core_economy_5_modules_register_8_task_descriptors_and_evaluate_e
     cfg["guild"]["order"] = True
     cfg["guild"]["orderDailyLimit"] = 5
     cfg["island"]["resident"]["enabled"] = True
+    cfg["island"]["resident"]["dailyCap"] = 40
 
     proj = project_scheduling_config(cfg, module_registry=reg)
     ctx = CycleContext.for_snapshot(
@@ -942,14 +943,14 @@ async def test_guild_and_resident_progress_driven_multi_round_instant_loop_caps_
     for fid in ("r_v1_t1", "r_v1_t3", "r_v2_t1", "r_v2_t3", "r_v3_t1", "r_v3_t3", "r_v4_t1", "r_v4_t3"):
         bundle_r.ocr.register(fid, "resident_slot_0", [OcrLine("0/2", 0.99)])
     bundle_r.ocr.register("r_v1_t2", "resident_slot_0", [OcrLine("0/2", 0.99)])
-    bundle_r.ocr.register("r_v2_t2_ok", "resident_slot_0", [OcrLine("3/2", 0.99)])
+    bundle_r.ocr.register("r_v2_t2_ok", "resident_slot_0", [OcrLine("4/2", 0.99)])
     bundle_r.ocr.register("r_v2_t2_next", "resident_slot_0", [OcrLine("0/2", 0.99)])
-    bundle_r.ocr.register("r_v3_t2_ok", "resident_slot_0", [OcrLine("3/2", 0.99)])
+    bundle_r.ocr.register("r_v3_t2_ok", "resident_slot_0", [OcrLine("4/2", 0.99)])
     bundle_r.ocr.register("r_v3_t2_next", "resident_slot_0", [OcrLine("1/3", 0.99)])
-    bundle_r.ocr.register("r_v4_t2_ok", "resident_slot_0", [OcrLine("4/3", 0.99)])
+    bundle_r.ocr.register("r_v4_t2_ok", "resident_slot_0", [OcrLine("5/3", 0.99)])
     bundle_r.ocr.register("r_v4_t2_modal", "shortage_modal_title", [OcrLine("所需产品不足", 0.99)])
 
-    stub_fac_r = _InstantCraftStubFactoryModule(extra_per_item=1)
+    stub_fac_r = _InstantCraftStubFactoryModule(extra_per_item=2)
     reg_r = ModuleRegistry([IslandCargoModule(), IslandResidentModule(), stub_fac_r])
     cfg_r = _clone_default_desired_config()
     cfg_r["island"]["cargo"] = True
@@ -1010,7 +1011,7 @@ async def test_guild_and_resident_progress_driven_multi_round_instant_loop_caps_
     assert ctx_r.demand_table is not None
     assert ctx_r.demand_table.get_demands("island.cargo:berth_1") == {"小麦种子": 6}
     # 2. 连续 2 轮独立循环补货交单成功落账（2 单，且衣服扣除后仍保留 stockThreshold=1！），第 3 轮遇意外缺料框安全关闭并写表挂冷却
-    assert ledger_r.stock["衣服"] == 1
+    assert ledger_r.stock["衣服"] == 2
     assert store.get_real_engine_daily_ledger(account_id, now_ms=bundle_r.clock.now_ms())["residentOrdersCompleted"] == 2
     res_view_r = sched_r.get_task_view("island.resident:deliver", now_ms=bundle_r.clock.now_ms())
     assert res_view_r.state is TaskState.WAITING and res_view_r.reason == "waiting_schedule"
@@ -2102,6 +2103,7 @@ async def test_medium_duration_tasks_soft_preemption_checkpoints_safe_exit_and_a
     cfg_rest["guild"]["orderDailyLimit"] = 2
     cfg_rest["island"]["resident"]["enabled"] = True
     cfg_rest["island"]["resident"]["dailyCap"] = 2
+    cfg_rest["island"]["resident"]["stockThreshold"] = 0
     cfg_rest["island"]["factory"]["enabled"] = True
     cfg_rest["island"]["factory"]["gain"] = True
     cfg_rest["island"]["factory"]["produce"] = True

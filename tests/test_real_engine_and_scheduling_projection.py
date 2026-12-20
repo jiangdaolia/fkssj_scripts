@@ -109,6 +109,7 @@ def test_read_only_12_demand_priority_pruning_zero_ghost_reservations_and_topolo
     # 同时开启 museum / guildShip 等 unimplemented 模块的开关，验证仍必须被彻底剔除！
     cfg["island"]["cargo"] = True
     cfg["island"]["resident"]["enabled"] = True
+    cfg["island"]["resident"]["stockThreshold"] = 0
     cfg["guild"]["enabled"] = False
     cfg["guild"]["order"] = True
     cfg["island"]["museum"]["enabled"] = True
@@ -380,6 +381,7 @@ def test_guild_recruitment_daily_limit_circuit_breaker_and_aid_no_factory_decomp
     cfg_zero["island"]["factory"]["produce"] = True
     cfg_zero["island"]["factory"]["demandProduce"] = True
     cfg_zero["island"]["resident"]["enabled"] = True
+    cfg_zero["island"]["resident"]["stockThreshold"] = 0
     cfg_zero["island"]["resident"]["skipProductionRequiredOrders"] = True
     proj_zero = project_scheduling_config(cfg_zero)
 
@@ -510,6 +512,7 @@ def test_demand_produce_and_farm_mode_gate_topological_gaps_while_preserving_hig
     cfg["guild"]["enabled"] = True
     cfg["guild"]["order"] = True
     cfg["island"]["resident"]["enabled"] = True
+    cfg["island"]["resident"]["stockThreshold"] = 0
     cfg["island"]["factory"]["enabled"] = True
     cfg["island"]["factory"]["produce"] = True
     # 关键：关闭工厂「按需优先生产」开关

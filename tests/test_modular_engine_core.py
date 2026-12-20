@@ -51,6 +51,7 @@ def test_recipe_dag_pure_core_and_dynamic_demand_source_projection_zero_ghost_re
     cfg["guild"]["order"] = True
     cfg["guild"]["merchant"]["enabled"] = True
     cfg["island"]["resident"]["enabled"] = True
+    cfg["island"]["resident"]["stockThreshold"] = 0
 
     before_snapshot = copy.deepcopy(cfg)
 

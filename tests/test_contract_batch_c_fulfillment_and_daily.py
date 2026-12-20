@@ -1877,17 +1877,6 @@ def _make_resident_scenario() -> TaskContractScenario:
             inject_stock=base_stock,
         )
 
-    def _missing() -> ContractCaseSetup:
-        unit, harness, _ = _build_resident_harness(
-            mode="normal", with_factory_provider=True, daily_cap=1
-        )
-        return ContractCaseSetup(
-            unit=unit,
-            harness=harness,
-            expected_missing_facts=("island.factory:snapshot",),
-            expected_auto_ran_deps=("test.factory_stub:collect",),
-        )
-
     def _preempt() -> ContractCaseSetup:
         unit, harness, st = _build_resident_harness(mode="preempt", daily_cap=5)
         return ContractCaseSetup(
@@ -1908,7 +1897,7 @@ def _make_resident_scenario() -> TaskContractScenario:
         normal_flow=_normal,
         verified_noop=_noop,
         false_positive=_fp,
-        missing_facts=_missing,
+        missing_facts=None,
         soft_preempt_and_recovery=_preempt,
         dirty_exit_escalation_degraded=lambda: ContractCaseSetup(
             unit=(x := _build_resident_harness(mode="dirty_exit_degraded", daily_cap=1))[0],

@@ -1924,6 +1924,7 @@ async def test_real_execution_engine_with_three_fulfillment_modules_e2e_snapshot
             cfg["guild"]["order"] = True
             cfg["guild"]["orderDailyLimit"] = 5
             cfg["island"]["resident"]["enabled"] = True
+            cfg["island"]["resident"]["stockThreshold"] = 0
             cfg["island"]["factory"]["enabled"] = True
             cfg["island"]["factory"]["produce"] = True
             cfg["island"]["factory"]["demandProduce"] = True
