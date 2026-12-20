@@ -11,9 +11,18 @@ from backend.engine.mock_engine import SHANGHAI_TZ
 from backend.engine.modules.island._museum_vision import (
     MUSEUM_COOLDOWN_KEY,
     MuseumExploreResult,
+    read_museum_retry_interval_ms,
 )
 
 MUSEUM_CARD_NAME = "博物馆探宝"
+
+
+def _format_retry_desc(
+    next_due_ms: int | None, *, fallback_reason: str, wait_minutes: int
+) -> str:
+    if next_due_ms:
+        return f"下次检查 {_format_hhmmss(next_due_ms)}"
+    return fallback_reason or f"等待 {wait_minutes} 分钟后重试"
 
 
 def _format_hhmmss(ts_ms: int | None) -> str:
@@ -117,6 +126,16 @@ def build_museum_card(
             overview_kind="museum",
         )
 
+    retry_interval_ms = read_museum_retry_interval_ms(ctx)
+    retry_minutes = max(1, round(retry_interval_ms / 60_000))
+    effective_wait_minutes = (
+        max(1, round((next_due_ms - now_ms) / 60_000))
+        if (next_due_ms is not None and next_due_ms > now_ms)
+        else retry_minutes
+    )
+    truncated_by_return = bool(
+        next_due_ms is not None and next_due_ms > now_ms and next_due_ms < now_ms + retry_interval_ms
+    )
     made_progress = (result.claimed_count > 0) or (result.dispatched_count > 0)
     if not result.verified:
         status = "warning"
@@ -126,7 +145,11 @@ def build_museum_card(
         status = "success"
         title = f"博物馆探宝：领奖 {result.claimed_count} 队，派遣 {result.dispatched_count} 队"
         desc = (
-            f"存在物资不足订单，将于 {_format_hhmmss(next_due_ms)}（5 分钟后）再次巡检"
+            (
+                f"存在物资不足订单，按最早返航将于 {_format_hhmmss(next_due_ms)}（约 {effective_wait_minutes} 分钟后）再次巡检"
+                if truncated_by_return
+                else f"存在物资不足订单，将于 {_format_hhmmss(next_due_ms)}（{effective_wait_minutes} 分钟后）再次巡检"
+            )
             if result.has_unmet_order and next_due_ms
             else (
                 f"探索中 {result.exploring_count} 队 · 下次检查 {_format_hhmmss(next_due_ms)}"
@@ -136,11 +159,23 @@ def build_museum_card(
         )
     elif result.has_unmet_order:
         status = "waiting"
-        title = "探险物资不足，每 5 分钟唤醒重试"
-        desc = (
-            f"下次检查 {_format_hhmmss(next_due_ms)}"
-            if next_due_ms
-            else (result.skipped_reason or "等待 5 分钟后重试")
+        title = (
+            f"探险物资不足，约 {effective_wait_minutes} 分钟后（按最早返航）重试"
+            if truncated_by_return
+            else f"探险物资不足，每 {retry_minutes} 分钟唤醒重试"
+        )
+        desc = _format_retry_desc(
+            next_due_ms,
+            fallback_reason=result.skipped_reason,
+            wait_minutes=effective_wait_minutes,
+        )
+    elif result.slots_unrecognized:
+        status = "warning"
+        title = f"探险小队槽位状态未识别，{effective_wait_minutes} 分钟后重检"
+        desc = _format_retry_desc(
+            next_due_ms,
+            fallback_reason=result.skipped_reason,
+            wait_minutes=effective_wait_minutes,
         )
     else:
         status = "info"

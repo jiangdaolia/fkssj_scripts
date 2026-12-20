@@ -69,6 +69,7 @@ from backend.engine.modules.island._museum_vision import (
     pan_to_museum_building,
     parse_countdown_seconds,
     parse_form_team_supplies_sufficient,
+    read_museum_retry_interval_ms,
 )
 from backend.engine.modules.island._supply_helpers import (
     live_now_ms,
@@ -195,6 +196,7 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
         watched_config_paths=(
             ("island", "museum", "enabled"),
             ("island", "museum", "maps"),
+            ("basic", "reconnectInterval"),
         ),
     )
 
@@ -675,17 +677,14 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
         extra_remaining_s: list[int] = []
         notes: list[str] = []
 
-        # 阶段 1：先收一遍所有待领奖的队伍槽位与地图节点
-        claim_targets: list[tuple[tuple[float, float], str]] = []
-        for slot in teams:
-            if slot.status == "claimable":
-                claim_targets.append((slot.center_pt, f"museum:slot_{slot.slot_index}"))
-        if not claim_targets:
-            for node in maps:
-                if node.claimable:
-                    claim_targets.append((node.center_pt, f"museum:map_{node.map_index}"))
-
-        for pt, prefix in claim_targets:
+        # 阶段 1a：先收左下探险小队托盘识别出的所有待领奖槽位
+        slot_claim_targets: list[tuple[tuple[float, float], str]] = [
+            (slot.center_pt, f"museum:slot_{slot.slot_index}")
+            for slot in teams
+            if slot.status == "claimable"
+        ]
+        slot_claimed = 0
+        for pt, prefix in slot_claim_targets:
             raise_if_interrupted(ctx)
             if ctx.should_preempt():
                 preempted = True
@@ -696,9 +695,36 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
             )
             if ok and ev is not None:
                 claimed_count += 1
+                slot_claimed += 1
                 action_evidences.append(ev)
 
-        if claimed_count > 0 and not preempted:
+        if slot_claimed > 0 and not preempted:
+            teams = observe_team_slots(ctx, cur_frame)
+            maps = observe_map_nodes(ctx, cur_frame, preferred_map_names=preferred_maps)
+
+        # 阶段 1b：正交补扫大地图节点可领奖绿勾（多队完成且某槽 OCR 漏识时绝不短路漏领）
+        map_claimed = 0
+        if not preempted:
+            map_claim_targets: list[tuple[tuple[float, float], str]] = [
+                (node.center_pt, f"museum:map_{node.map_index}")
+                for node in maps
+                if node.claimable
+            ]
+            for pt, prefix in map_claim_targets:
+                raise_if_interrupted(ctx)
+                if ctx.should_preempt():
+                    preempted = True
+                    notes.append("preempted_during_claim")
+                    break
+                ok, ev, cur_frame = self._try_claim_single_target(
+                    ctx, target_pt=pt, label_prefix=prefix, wait_s=wait_s
+                )
+                if ok and ev is not None:
+                    claimed_count += 1
+                    map_claimed += 1
+                    action_evidences.append(ev)
+
+        if map_claimed > 0 and not preempted:
             teams = observe_team_slots(ctx, cur_frame)
             maps = observe_map_nodes(ctx, cur_frame, preferred_map_names=preferred_maps)
 
@@ -758,13 +784,30 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
         exploring_count = sum(1 for s in teams if s.status == "exploring")
         if exploring_count == 0:
             exploring_count = sum(1 for m in maps if m.exploring)
+        claimable_count = sum(1 for s in teams if s.status == "claimable")
+        if claimable_count == 0:
+            claimable_count = sum(1 for m in maps if m.claimable)
         idle_count = sum(1 for s in teams if s.status == "idle")
+        unknown_count = sum(1 for s in teams if s.status == "unknown")
         min_rem_s = _extract_min_remaining_s(teams, maps, extra_remaining_s)
 
+        made_progress = (claimed_count > 0) or (dispatched_count > 0)
+        slots_unrecognized = (
+            not made_progress
+            and not has_unmet_order
+            and claimable_count == 0
+            and exploring_count == 0
+            and idle_count == 0
+            and unknown_count > 0
+        )
+
         now_ms = live_now_ms(ctx)
+        retry_interval_ms = read_museum_retry_interval_ms(ctx)
+        retry_minutes = max(1, round(retry_interval_ms / 60_000))
         next_due_ms: int | None = None
         if (
             has_unmet_order
+            or slots_unrecognized
             or dispatched_count > 0
             or exploring_count > 0
             or min_rem_s is not None
@@ -773,7 +816,8 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
                 now_ms,
                 min_remaining_s=min_rem_s,
                 dispatched_count=dispatched_count,
-                has_unmet_order=has_unmet_order,
+                use_short_retry=(has_unmet_order or slots_unrecognized),
+                retry_interval_ms=retry_interval_ms,
             )
             await _persist_museum_cooldown(
                 ctx,
@@ -782,7 +826,15 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
                 now_ms=now_ms,
             )
 
-        made_progress = (claimed_count > 0) or (dispatched_count > 0)
+        effective_wait_minutes = (
+            max(1, round((next_due_ms - now_ms) / 60_000))
+            if (next_due_ms is not None and next_due_ms > now_ms)
+            else retry_minutes
+        )
+        truncated_by_return = bool(
+            next_due_ms is not None and next_due_ms < now_ms + retry_interval_ms
+        )
+
         result = MuseumExploreResult(
             enabled=True,
             verified=True,
@@ -795,16 +847,21 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
             teams=teams,
             maps=maps,
             has_unmet_order=has_unmet_order,
+            slots_unrecognized=slots_unrecognized,
             skipped_reason=(
                 ""
                 if made_progress
                 else (
-                    "unmet_order_retry_5m"
+                    "unmet_order_retry"
                     if has_unmet_order
                     else (
-                        "all_teams_exploring"
-                        if exploring_count > 0
-                        else (notes[0] if notes else "no_actionable_team")
+                        "slots_unrecognized_retry"
+                        if slots_unrecognized
+                        else (
+                            "all_teams_exploring"
+                            if exploring_count > 0
+                            else (notes[0] if notes else "no_actionable_team")
+                        )
                     )
                 )
             ),
@@ -814,14 +871,20 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
 
         event: TaskEventContribution | None = None
         if made_progress:
+            if has_unmet_order:
+                event_desc = (
+                    f"仍有探宝物资不足，按最早返航将于约 {effective_wait_minutes} 分钟后再次唤醒检查"
+                    if truncated_by_return
+                    else f"仍有探宝物资不足，将于 {effective_wait_minutes} 分钟后再次唤醒检查"
+                )
+            else:
+                event_desc = (
+                    f"探索中 {exploring_count} 队，将在约 {max(1, (min_rem_s or 14400) // 60)} 分钟后再次巡检"
+                )
             event = TaskEventContribution(
                 module=MUSEUM_CARD_NAME,
                 title=f"博物馆探宝：领奖 {claimed_count} 队，委派 {dispatched_count} 队",
-                desc=(
-                    "仍有订单物资不足，将于 5 分钟后再次唤醒检查"
-                    if has_unmet_order
-                    else f"探索中 {exploring_count} 队，将在约 {max(1, (min_rem_s or 14400) // 60)} 分钟后再次巡检"
-                ),
+                desc=event_desc,
                 status="success",
                 meta={
                     "claimedCount": claimed_count,
@@ -830,17 +893,37 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
                     "hasUnmetOrder": has_unmet_order,
                 },
             )
-
-        if (made_progress or has_unmet_order) and next_due_ms is not None and next_due_ms > now_ms:
-            wait_summary = (
-                "探宝订单物资不足，将于 5 分钟后重试"
-                if has_unmet_order
-                else (
-                    f"探索中 {exploring_count} 队，预计约 {max(1, (min_rem_s or 14400) // 60)} 分钟后返航"
-                    if exploring_count > 0
-                    else "等待下一轮 4 小时探宝巡检"
-                )
+        elif slots_unrecognized:
+            event = TaskEventContribution(
+                module=MUSEUM_CARD_NAME,
+                title="博物馆探宝：槽位状态未识别，待重检",
+                desc=f"探险寻宝面板已验真但未识别出有效小队状态，将于 {effective_wait_minutes} 分钟后重试",
+                status="warning",
+                meta={
+                    "unknownSlots": unknown_count,
+                    "retryIntervalMs": retry_interval_ms,
+                },
             )
+
+        if (
+            (made_progress or has_unmet_order or slots_unrecognized)
+            and next_due_ms is not None
+            and next_due_ms > now_ms
+        ):
+            if has_unmet_order:
+                wait_summary = (
+                    f"探宝订单物资不足，按最早返航将于约 {effective_wait_minutes} 分钟后重试"
+                    if truncated_by_return
+                    else f"探宝订单物资不足，将于 {effective_wait_minutes} 分钟后重试"
+                )
+            elif slots_unrecognized:
+                wait_summary = f"探险小队槽位状态未识别，将于 {effective_wait_minutes} 分钟后重试"
+            elif exploring_count > 0:
+                wait_summary = (
+                    f"探索中 {exploring_count} 队，预计约 {max(1, (min_rem_s or 14400) // 60)} 分钟后返航"
+                )
+            else:
+                wait_summary = "等待下一轮 4 小时探宝巡检"
             return TaskExecutionDraft.waiting_schedule(
                 int(next_due_ms),
                 persistent=True,
@@ -856,7 +939,7 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
             action_evidences=tuple(action_evidences),
             verified_noop=(not made_progress),
             verified_noop_reason=(
-                "探宝订单物资不足，已设定 5 分钟后再次唤醒"
+                f"探宝订单物资不足，已设定 {effective_wait_minutes} 分钟后再次唤醒"
                 if (not made_progress and has_unmet_order)
                 else (
                     "探宝队伍均在探索中，已按实测倒计时刷新冷却"
