@@ -1,10 +1,10 @@
 """家园工坊确定性五级进场导航、每级正交验真与幂等规范撤退（ADR-0032，Issue #215）。
 
 进场链路（基地干净主界面 → 家园工坊）：
-1. 居民需求复位视口：点击左侧居民需求快捷入口 `(65, 1125)` → 验真进入居民广场 → 点红返回 `(75, 1565)` 回干净主界面；
-2. 左下拖移定位指挥中心：安全区向右上拖动 `(240, 1060) → (620, 640)` → OCR 验真检出「指挥中心」；
-3. 点击指挥中心 → OCR 验真出现「庇护所」气泡 → 点击安全气泡点 `(360, 1200)` 进入庇护所；
-4. 庇护所正交验真（左侧「家装图鉴」/「英雄入住」+ 红返回/「工坊」）→ 点击右下「工坊」安全点 `(860, 1565)`；
+1. 居民需求复位视口：点击左侧居民需求快捷入口 `(65, 1125)` → 验真进入居民广场（`RESIDENT_TITLE_ROI` + 红返回兜底）→ 点红返回 `(75, 1565)` 回干净主界面；
+2. 右上→左下拖移视口：安全区从 `(650, 500)` 拖至 `(250, 1000)`，将位于东北/右上方的指挥中心拉入视口中偏左下区域；
+3. 点击指挥中心主体 → 验真「庇护所」气泡：基地建筑未点击前不显示文字标签，依次尝试点击指挥中心安全落点（首选 `(430, 1020)`，备选 `(350, 1040)`；若某场景拖移后已显「指挥中心」标题则优先点其下方建筑；误触其他建筑面板/气泡时先安全恢复至干净基地界面）→ OCR 验真出现「庇护所」气泡 → 点击气泡上半安全点（严格 `y <= 1200`）进入庇护所；
+4. 庇护所正交验真（左侧「家装图鉴」/「家裝图鉴」/「英雄入住」+ 红返回/「工坊」）→ 点击右下「工坊」安全点 `(860, 1565)`；
 5. 工坊双锚点正交验真（左下「仓库」+ 右下「庇护所」且无模态遮挡）并同步发布工坊 Layer A 禁区公告板。
 
 规范撤退（幂等，外层硬中断零点击穿透）：
@@ -44,16 +44,22 @@ from backend.vision.world_safety import normalize_ocr_text
 # 实机标定 ROI 与零黑名单导航坐标（894×1674 基准）
 # ---------------------------------------------------------------------------
 
-RESIDENT_TITLE_ROI: tuple[int, int, int, int] = (200, 140, 700, 260)
-COMMAND_CENTER_SCAN_ROI: tuple[int, int, int, int] = (120, 720, 640, 1280)
-COMMAND_CENTER_BUBBLE_ROI: tuple[int, int, int, int] = (110, 1130, 560, 1360)
+RESIDENT_TITLE_ROI: tuple[int, int, int, int] = (95, 650, 445, 755)
+COMMAND_CENTER_SCAN_ROI: tuple[int, int, int, int] = (120, 620, 640, 1280)
+COMMAND_CENTER_BUBBLE_ROI: tuple[int, int, int, int] = (110, 960, 620, 1400)
 SHELTER_LEFT_ANCHORS_ROI: tuple[int, int, int, int] = (20, 380, 190, 630)
 SHELTER_WORKSHOP_BTN_ROI: tuple[int, int, int, int] = (710, 1500, 885, 1640)
 
-# 向右上拖拽屏幕以令镜头向左下/西南移动露出指挥中心（起终点严格远离 10 类黑名单）
-PAN_TO_COMMAND_CENTER_START: tuple[float, float] = (240.0, 1060.0)
-PAN_TO_COMMAND_CENTER_END: tuple[float, float] = (620.0, 640.0)
-COMMAND_CENTER_DEFAULT_PT: tuple[float, float] = (350.0, 1040.0)
+# 手指从右上拖向左下，将位于东北/右上方的指挥中心拉入视口中部安全区（dy=+320 使「庇护所」气泡落在 y<1200 上方且起终点零黑名单）
+PAN_TO_COMMAND_CENTER_START: tuple[float, float] = (650.0, 520.0)
+PAN_TO_COMMAND_CENTER_END: tuple[float, float] = (260.0, 840.0)
+COMMAND_CENTER_DEFAULT_PT: tuple[float, float] = (430.0, 880.0)
+# 指挥中心建筑主体候选零黑名单安全落点（覆盖拖移惯性偏高/偏低两档落位）
+COMMAND_CENTER_CANDIDATE_PTS: tuple[tuple[float, float], ...] = (
+    COMMAND_CENTER_DEFAULT_PT,
+    (430.0, 1020.0),
+    (350.0, 940.0),
+)
 # 指挥中心「庇护所」气泡上半安全圆心（y=1200 < shortage_modal_buy_diamond y1=1215，零黑名单）
 COMMAND_CENTER_SHELTER_BUBBLE_PT: tuple[float, float] = (360.0, 1200.0)
 # 庇护所右下「工坊」按钮右侧零黑名单安全点（按钮 x=[715..878], y=[1508..1622]；resident_active_refresh x2=845）
@@ -64,7 +70,7 @@ HOMELAND_WORKSHOP_EXIT_SAFE_PT: tuple[float, float] = (860.0, 1565.0)
 # 基地非模态气泡收起安全点
 BASE_SAFE_DISMISS_PT: tuple[float, float] = (447.0, 320.0)
 
-_SHELTER_LEFT_KEYWORDS: tuple[str, ...] = ("家装图鉴", "英雄入住")
+_SHELTER_LEFT_KEYWORDS: tuple[str, ...] = ("家装图鉴", "家裝图鉴", "英雄入住")
 _RESIDENT_KEYWORDS: tuple[str, ...] = ("居民需求", "居民广场", "满足")
 _MAX_PAN_ATTEMPTS: int = 2
 _MAX_WITHDRAW_STEPS: int = 6
@@ -132,6 +138,8 @@ def _reset_camera_via_resident(
 ) -> tuple[bool, str, CapturedFrame]:
     """Step 1：经左侧居民需求快捷入口复位基地中心视口并验真回到干净主界面。"""
     raise_if_interrupted(ctx)
+    ports = getattr(ctx, "ports", None)
+    is_live_settle = wait_s > 0.0 and ports is not None and not hasattr(ports.window, "_frames")
     safe_click(
         ctx,
         RESIDENT_SHORTCUT_PT[0],
@@ -141,6 +149,17 @@ def _reset_camera_via_resident(
         settle_s=max(0.8, wait_s) if wait_s > 0.0 else 0.0,
     )
     res_frame = capture_frame(ctx)
+    if is_clean_hud_frame(ctx, res_frame) and is_live_settle:
+        # 实机首击偶发被未聚焦微信窗口吞掉：同 reset_stage1_equip_camera 补点一次
+        safe_click(
+            ctx,
+            RESIDENT_SHORTCUT_PT[0],
+            RESIDENT_SHORTCUT_PT[1],
+            label="homeland:nav:resident_reset_open_retry",
+            safe_radius_px=6.0,
+            settle_s=max(0.9, wait_s),
+        )
+        res_frame = capture_frame(ctx)
     if is_clean_hud_frame(ctx, res_frame):
         return False, "点击居民需求后仍停留在干净主界面，视口复位未生效", res_frame
 
@@ -165,12 +184,63 @@ def _reset_camera_via_resident(
     return True, "", hud_frame
 
 
-def _pan_and_locate_command_center(
+def _collect_command_center_candidates(
+    ctx: CycleContext,
+    frame: CapturedFrame,
+) -> tuple[list[tuple[float, float]], str]:
+    """收集指挥中心建筑主体候选点击点；若画面已直接显露「指挥中心」标题则优先点击其下方建筑。"""
+    lines = ocr_roi(ctx, frame, COMMAND_CENTER_SCAN_ROI, roi_name="homeland_command_center")
+    hit, scan_text = _ocr_has_keyword(lines, ("指挥中心",))
+    candidates: list[tuple[float, float]] = []
+    if hit:
+        center = _find_line_center_abs(lines, COMMAND_CENTER_SCAN_ROI, "指挥中心")
+        if center is not None:
+            # 文字标签在建筑顶部，向下偏移 110px 落于指挥中心主体安全区（x>=240 避开 factory_slot1_speedup x2=225）
+            cx = max(240.0, min(520.0, center[0] + 40.0))
+            cy = max(920.0, min(1160.0, center[1] + 110.0))
+            candidates.append((cx, cy))
+    for pt in COMMAND_CENTER_CANDIDATE_PTS:
+        if all(abs(pt[0] - existing[0]) > 12.0 or abs(pt[1] - existing[1]) > 12.0 for existing in candidates):
+            candidates.append(pt)
+    return candidates, scan_text
+
+
+def _recover_misclick_to_clean_base(
+    ctx: CycleContext,
+    frame: CapturedFrame,
+    *,
+    wait_s: float,
+    label_prefix: str,
+) -> CapturedFrame:
+    """误触非指挥中心建筑面板或无关气泡后，安全退回基地干净主界面以继续尝试备选落点。"""
+    raise_if_interrupted(ctx)
+    if not is_clean_hud_frame(ctx, frame) and _has_red_back(ctx, frame):
+        safe_click(
+            ctx,
+            RED_BACK_PT[0],
+            RED_BACK_PT[1],
+            label=f"{label_prefix}:red_back",
+            safe_radius_px=6.0,
+            settle_s=max(0.6, wait_s) if wait_s > 0.0 else 0.0,
+        )
+        return capture_frame(ctx)
+    safe_click(
+        ctx,
+        BASE_SAFE_DISMISS_PT[0],
+        BASE_SAFE_DISMISS_PT[1],
+        label=f"{label_prefix}:dismiss",
+        safe_radius_px=6.0,
+        settle_s=max(0.45, wait_s) if wait_s > 0.0 else 0.0,
+    )
+    return capture_frame(ctx)
+
+
+def _pan_and_open_command_center_bubble(
     ctx: CycleContext,
     *,
     wait_s: float,
-) -> tuple[tuple[float, float] | None, str, CapturedFrame]:
-    """Step 2：安全区向右上拖动定位指挥中心并经 OCR 正交验真返回安全点击坐标。"""
+) -> tuple[list[OcrLine] | None, str, CapturedFrame]:
+    """Step 2 & 3a：右上→左下拖移视口并按候选安全落点点击指挥中心主体，直至检出「庇护所」气泡。"""
     last_frame = capture_frame(ctx)
     last_text = ""
     for attempt in range(_MAX_PAN_ATTEMPTS):
@@ -186,54 +256,96 @@ def _pan_and_locate_command_center(
             steps=10,
             settle_s=max(0.5, wait_s) if wait_s > 0.0 else 0.0,
         )
-        last_frame = capture_frame(ctx)
-        lines = ocr_roi(
-            ctx, last_frame, COMMAND_CENTER_SCAN_ROI, roi_name="homeland_command_center"
-        )
-        hit, last_text = _ocr_has_keyword(lines, ("指挥中心",))
-        if hit:
-            center = _find_line_center_abs(lines, COMMAND_CENTER_SCAN_ROI, "指挥中心")
-            if center is not None:
-                # 文字标签在建筑顶部，向下偏移 110px 落于指挥中心建筑主体安全区
-                cx = max(230.0, min(520.0, center[0] + 40.0))
-                cy = max(920.0, min(1160.0, center[1] + 110.0))
-                return (cx, cy), last_text, last_frame
-            return COMMAND_CENTER_DEFAULT_PT, last_text, last_frame
+        pan_frame = capture_frame(ctx)
+        last_frame = pan_frame
+
+        # 若拖移后指挥中心气泡已处于展开态，直接短路返回
+        if is_clean_hud_frame(ctx, pan_frame):
+            pre_bubble_lines = ocr_roi(
+                ctx, pan_frame, COMMAND_CENTER_BUBBLE_ROI, roi_name="homeland_command_bubble"
+            )
+            pre_has_shelter, pre_bubble_text = _ocr_has_keyword(pre_bubble_lines, ("庇护所",))
+            if pre_has_shelter:
+                return pre_bubble_lines, pre_bubble_text, pan_frame
+
+        candidates, scan_text = _collect_command_center_candidates(ctx, pan_frame)
+        if scan_text:
+            last_text = scan_text
+
+        for cand_idx, cand_pt in enumerate(candidates):
+            raise_if_interrupted(ctx)
+            safe_click(
+                ctx,
+                cand_pt[0],
+                cand_pt[1],
+                label=f"homeland:nav:click_command_center_{attempt + 1}_{cand_idx + 1}",
+                safe_radius_px=6.0,
+                settle_s=max(0.6, wait_s) if wait_s > 0.0 else 0.0,
+            )
+            bubble_frame = capture_frame(ctx)
+            last_frame = bubble_frame
+            if not is_clean_hud_frame(ctx, bubble_frame):
+                last_frame = _recover_misclick_to_clean_base(
+                    ctx,
+                    bubble_frame,
+                    wait_s=wait_s,
+                    label_prefix=f"homeland:nav:recover_panel_{attempt + 1}_{cand_idx + 1}",
+                )
+                continue
+
+            bubble_lines = ocr_roi(
+                ctx, bubble_frame, COMMAND_CENTER_BUBBLE_ROI, roi_name="homeland_command_bubble"
+            )
+            has_shelter, bubble_text = _ocr_has_keyword(bubble_lines, ("庇护所",))
+            if has_shelter:
+                return bubble_lines, bubble_text, bubble_frame
+
+            if bubble_text:
+                last_text = bubble_text
+                last_frame = _recover_misclick_to_clean_base(
+                    ctx,
+                    bubble_frame,
+                    wait_s=wait_s,
+                    label_prefix=f"homeland:nav:dismiss_non_shelter_{attempt + 1}_{cand_idx + 1}",
+                )
     return None, last_text, last_frame
 
 
-def _open_shelter_from_command_center(
+def _resolve_shelter_bubble_click_pt(
+    shelter_center: tuple[float, float] | None,
+) -> tuple[float, float]:
+    """依据「庇护所」文字中心推算圆形图标安全点击点（严避 shortage_modal_buy_diamond x=[315..585], y=[1215..1350]）。
+
+    实机几何标定：「庇护所」圆形按钮位于文字中心正上方约 68px、半径约 46px（即 y ∈ [sy-114, sy-22]）。
+    - 当按钮圆心位于 y <= 1205 时，直接点击圆心；
+    - 当按钮上半缘仍在 y <= 1205 内（sy <= 1315）时，点击按钮上半安全区 (sx, 1200)；
+    - 当拖移惯性使按钮落于更低位（如实机 sy=1340、圆心 y=1272），且按钮左侧内域可避开 x1=315 禁区
+      （sx - 35 <= 308），点击按钮左内侧安全点 (max(160, min(306, sx - 32)), sy - 68)，绝不盲目钳制到按钮上方空点。
+    """
+    if shelter_center is None:
+        return COMMAND_CENTER_SHELTER_BUBBLE_PT
+    sx = max(160.0, min(600.0, shelter_center[0]))
+    sy = shelter_center[1]
+    icon_cy = sy - 68.0
+    if icon_cy <= 1205.0:
+        return (sx, max(900.0, icon_cy))
+    if sy <= 1315.0:
+        return (sx, 1200.0)
+    if sx - 35.0 <= 308.0:
+        return (max(160.0, min(306.0, sx - 32.0)), min(1335.0, icon_cy))
+    return (sx, 1200.0)
+
+
+def _click_shelter_bubble_and_verify(
     ctx: CycleContext,
     *,
-    cmd_pt: tuple[float, float],
+    bubble_lines: list[OcrLine],
     wait_s: float,
 ) -> tuple[bool, str, CapturedFrame]:
-    """Step 3：点击指挥中心 → 验真出现「庇护所」气泡 → 点击安全气泡点进入庇护所。"""
+    """Step 3b：点击「庇护所」圆形气泡安全区并正交验真庇护所主界面。"""
     raise_if_interrupted(ctx)
-    safe_click(
-        ctx,
-        cmd_pt[0],
-        cmd_pt[1],
-        label="homeland:nav:click_command_center",
-        safe_radius_px=6.0,
-        settle_s=max(0.6, wait_s) if wait_s > 0.0 else 0.0,
-    )
-    bubble_frame = capture_frame(ctx)
-    bubble_lines = ocr_roi(
-        ctx, bubble_frame, COMMAND_CENTER_BUBBLE_ROI, roi_name="homeland_command_bubble"
-    )
-    has_shelter, bubble_text = _ocr_has_keyword(bubble_lines, ("庇护所",))
-    if not has_shelter:
-        return False, f"点击指挥中心后未检出庇护所气泡（OCR={bubble_text!r}）", bubble_frame
-
     shelter_center = _find_line_center_abs(bubble_lines, COMMAND_CENTER_BUBBLE_ROI, "庇护所")
-    if shelter_center is not None:
-        # 严格将点击 Y 钳制在 <= 1200 以避开 shortage_modal_buy_diamond (y1=1215)
-        bx = max(315.0, min(420.0, shelter_center[0]))
-        by = max(1165.0, min(1200.0, shelter_center[1] - 95.0))
-        bubble_pt = (bx, by)
-    else:
-        bubble_pt = COMMAND_CENTER_SHELTER_BUBBLE_PT
+    bubble_pt = _resolve_shelter_bubble_click_pt(shelter_center)
 
     safe_click(
         ctx,
@@ -279,19 +391,21 @@ def enter_homeland_workshop(ctx: CycleContext) -> EntryVerificationResult:
                 frame_id=reset_frame.frame_id,
             )
 
-        # Step 2：左下拖移定位指挥中心
-        cmd_pt, cmd_text, pan_frame = _pan_and_locate_command_center(ctx, wait_s=wait_s)
-        if cmd_pt is None:
+        # Step 2 & 3a：右上→左下拖移视口并点击指挥中心主体弹出「庇护所」气泡
+        bubble_lines, bubble_text, bubble_frame = _pan_and_open_command_center_bubble(
+            ctx, wait_s=wait_s
+        )
+        if bubble_lines is None:
             return EntryVerificationResult.failed(
-                f"拖移基地视口后未定位到指挥中心（OCR={cmd_text!r}）",
+                f"拖移视口并点击指挥中心后未检出庇护所气泡（OCR={bubble_text!r}）",
                 target_name="指挥中心",
-                ocr_summary=cmd_text,
-                frame_id=pan_frame.frame_id,
+                ocr_summary=bubble_text,
+                frame_id=bubble_frame.frame_id,
             )
 
-        # Step 3：点击指挥中心 → 验真庇护所气泡 → 进入庇护所
-        shelter_ok, shelter_err, shelter_frame = _open_shelter_from_command_center(
-            ctx, cmd_pt=cmd_pt, wait_s=wait_s
+        # Step 3b：点击「庇护所」气泡上半安全区并正交验真庇护所主界面
+        shelter_ok, shelter_err, shelter_frame = _click_shelter_bubble_and_verify(
+            ctx, bubble_lines=bubble_lines, wait_s=wait_s
         )
         if not shelter_ok:
             return EntryVerificationResult.failed(
@@ -439,6 +553,7 @@ def withdraw_from_homeland_workshop(ctx: CycleContext) -> None:
 __all__ = [
     "BASE_SAFE_DISMISS_PT",
     "COMMAND_CENTER_BUBBLE_ROI",
+    "COMMAND_CENTER_CANDIDATE_PTS",
     "COMMAND_CENTER_DEFAULT_PT",
     "COMMAND_CENTER_SCAN_ROI",
     "COMMAND_CENTER_SHELTER_BUBBLE_PT",
