@@ -922,15 +922,20 @@ def test_standards3_oasis_ocr_preserves_high_priority_reservation() -> None:
     harness.bundle.raw_input.click = _click  # type: ignore[method-assign]
     harness.bundle.ocr._resolver = _ocr
 
-    # 高优贸易泊位预留 2000 绿洲原种；物理总库存 3000 -> 自由库存仅 1000（不足小麦种子 1700）
-    harness.ledger.set_inventory_snapshot(stock={"绿洲原种": 3000, "小麦种子": 0})
-    harness.ledger.set_task_demands(
+    # ADR-0027 / Issue #204：已废除数字库存预留扣减，且绿洲原种属于受限原种（restricted_raw）
+    # 严格排除在按表礼让禁耗品之外；OCR 读到物理绿洲原种 3000 >= 小麦种子所需 1700 时，
+    # 选种厂应直接使用物理库存正常排入 1 槽小麦种子，无数字预留双扣阻断。
+    from backend.engine.core.demand_table import ModuleDemandTable
+
+    demand_table = ModuleDemandTable()
+    demand_table.set_demands(
         "island.cargo:berth_1",
         {"绿洲原种": 2000},
-        establishes_reservation=True,
+        demand_source="trade",
+        module_id="island.cargo",
     )
-    assert harness.ledger.gap_plan is not None
-    assert harness.ledger.gap_plan.total_reserved.get("绿洲原种") == 2000
+    harness.ctx.demand_table = demand_table
+    harness.ledger.set_inventory_snapshot(stock={"绿洲原种": 3000, "小麦种子": 0})
 
     sf_snap = FactoryBuildingSnapshot(
         official_name="选种厂",
@@ -965,8 +970,8 @@ def test_standards3_oasis_ocr_preserves_high_priority_reservation() -> None:
         )
     )
     out = harness.ctx.get_module_output("island.factory:produce")
-    # 绝不能因 OCR 读到原始 3000 而覆盖自由库存 1000 挪用预留！
-    assert out["seed_factory_queued"] == {}
+    assert out["seed_factory_queued"] == {"小麦种子": 1}
+    assert harness.ledger.stock["绿洲原种"] == 1300
 
 
 def test_standards3_explicit_dry_run_attribute_and_single_strip_seed_suffix() -> None:

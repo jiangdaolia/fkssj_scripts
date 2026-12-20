@@ -1342,3 +1342,115 @@ def test_step3_project_non_empty_queue_advances_completed_slot1_without_ghost_sl
     assert 104.0 <= snap.slot1_remaining_s <= 106.0
     assert 104.0 <= snap.known_remaining_s <= 106.0
     assert snap.has_unknown_slot is False
+
+
+def test_unified_demand_table_multi_priority_deduction_yielding_instant_exemption_and_non_blocking() -> None:
+    """场景 18（ADR-0027 / Issue #204）：工厂统一闭环端到端消费 ModuleDemandTable：
+    1. 同品多优先级抵扣：木板库存 3，高优需 5、低优需 3 -> 准确排入 5 件；合计达 8 停产；
+    2. 非秒产闲时补库按表礼让：金属厂铜锭（非秒产）需消耗高优表内「淡水」-> 主动礼让不消耗、绝不伪造缺料弹窗；
+    3. 空厂秒产原地补满严格豁免礼让：金属厂粗铁（已知秒产）虽消耗「淡水」仍原地补满至目标水位；
+    4. 缺原料收尾绝不反向 submit_resource_request、绝不返回 WAITING_RESOURCE，正常 COMPLETED 并写入 5 分钟下界。
+    """
+    from backend.engine.core.demand_table import ModuleDemandTable
+
+    # 1) 多优先级叠加抵扣：木板库存 3，高优 trade 需 5、低优 resident 需 3 -> 需排 5 块（50s/块，5*50=250s <= 300s）
+    ring_deduct = [("建材厂", 1)]
+    init_deduct = {
+        "木材": 5000,
+        "废金属": 5000,
+        "塑料": 5000,
+        "木板": 3,
+    }
+    unit_d, reg_d, harness_d, sim_d = _build_unified_produce_sim(
+        ring=ring_deduct,
+        initial_stock=init_deduct,
+        item_real_durations_s={"木板": 50.0},
+        keep_stock=0,
+    )
+    fp_d = resolve_factory_progress_state(harness_d.ctx)
+    fp_d.daily.daily_non_instant_items.add("木板")
+    fp_d.daily.observed_effective_durations_s["木板"] = 50.0
+    fp_d.daily.unlocked_items_by_building["建材厂"] = ("木板",)
+
+    dt_d = ModuleDemandTable()
+    dt_d.set_demands("island.cargo:berth_1", {"木板": 5}, demand_source="trade", module_id="island.cargo")
+    dt_d.set_demands("island.resident:orders", {"木板": 3}, demand_source="resident", module_id="island.resident")
+    harness_d.ctx.demand_table = dt_d
+
+    runner_d = StandaloneTaskRunner(registry=reg_d, executor=harness_d.executor)
+    rep_d = asyncio.run(
+        runner_d.run_task_unit(unit_d, harness_d.ctx, no_deps=True, inject_stock=init_deduct)
+    )
+    assert rep_d.ok is True
+    assert rep_d.pipeline_report is not None
+    assert rep_d.pipeline_report.outcome.status is TaskOutcomeStatus.COMPLETED
+    assert [it for _, it, _ in sim_d["produce_events"]] == ["木板"] * 5
+    out_d = harness_d.ctx.get_module_output("island.factory:produce") or {}
+    assert out_d.get("pending_unmet_gaps", {}).get("木板", 0) == 0
+
+    # 2) 按表品名级礼让 + 空厂秒产原地补满豁免：
+    #    高优 trade 在需求表中需要 淡水×20；
+    #    金属厂：粗铁（已知秒产，需 淡水×4）严格豁免礼让并补满至 keep_stock=5；
+    #            铜锭（非秒产，需 淡水×7）因闲时补库命中高优禁耗品「淡水」，主动礼让跳过绝不点产！
+    ring_yield = [("金属厂", 2)]
+    init_yield = {
+        "废金属": 5000,
+        "玻璃": 5000,
+        "淡水": 50,
+        "粗铁": 2,
+        "铜锭": 0,
+    }
+    unit_y, reg_y, harness_y, sim_y = _build_unified_produce_sim(
+        ring=ring_yield,
+        initial_stock=init_yield,
+        item_real_durations_s={"粗铁": 0.0, "铜锭": 600.0},
+        keep_stock=5,
+    )
+    fp_y = resolve_factory_progress_state(harness_y.ctx)
+    fp_y.permanent.permanent_instant_items.add("粗铁")
+    fp_y.daily.daily_non_instant_items.add("铜锭")
+    fp_y.daily.observed_effective_durations_s["铜锭"] = 600.0
+    fp_y.daily.unlocked_items_by_building["金属厂"] = ("粗铁", "铜锭")
+
+    dt_y = ModuleDemandTable()
+    dt_y.set_demands("island.cargo:berth_1", {"淡水": 20}, demand_source="trade", module_id="island.cargo")
+    harness_y.ctx.demand_table = dt_y
+
+    runner_y = StandaloneTaskRunner(registry=reg_y, executor=harness_y.executor)
+    rep_y = asyncio.run(
+        runner_y.run_task_unit(unit_y, harness_y.ctx, no_deps=True, inject_stock=init_yield)
+    )
+    assert rep_y.ok is True
+    assert rep_y.pipeline_report is not None
+    assert rep_y.pipeline_report.outcome.status is TaskOutcomeStatus.COMPLETED
+    produced_items_y = [it for _, it, _ in sim_y["produce_events"]]
+    # 粗铁秒产原地补满 3 件（2 -> 5），铜锭非秒产被按表礼让零点击跳过！
+    assert produced_items_y == ["粗铁", "粗铁", "粗铁"]
+    assert sim_y["stock"]["粗铁"] == 5
+    assert sim_y["stock"]["铜锭"] == 0
+
+    # 3) 工厂缺原料收尾不阻塞：高优需要 布匹×2 但物理碎布=0 -> 不发 submit_resource_request、不进 WAITING_RESOURCE
+    ring_short = [("材料厂", 1)]
+    init_short = {"碎布": 0, "布匹": 0}
+    unit_s, reg_s, harness_s, _sim_s = _build_unified_produce_sim(
+        ring=ring_short,
+        initial_stock=init_short,
+        item_real_durations_s={"布匹": 600.0},
+        keep_stock=0,
+    )
+    dt_s = ModuleDemandTable()
+    dt_s.set_demands("island.cargo:berth_1", {"布匹": 2}, demand_source="trade", module_id="island.cargo")
+    harness_s.ctx.demand_table = dt_s
+
+    t0_s = harness_s.ctx.now_ms()
+    runner_s = StandaloneTaskRunner(registry=reg_s, executor=harness_s.executor)
+    rep_s = asyncio.run(
+        runner_s.run_task_unit(unit_s, harness_s.ctx, no_deps=True, inject_stock=init_short)
+    )
+    assert rep_s.ok is True
+    assert rep_s.pipeline_report is not None
+    assert rep_s.pipeline_report.outcome.status is TaskOutcomeStatus.COMPLETED
+    assert harness_s.ledger.has_active_declaration("island.factory:produce") is False
+    fp_s = resolve_factory_progress_state(harness_s.ctx)
+    assert fp_s.dynamic.min_next_visit_at_ms is not None
+    assert fp_s.dynamic.min_next_visit_at_ms >= t0_s + 300_000

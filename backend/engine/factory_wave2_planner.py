@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from enum import IntEnum
 from typing import TYPE_CHECKING, Collection, Mapping, Sequence
 
+from backend.engine.core.demand_table import OrderedDemandRow
 from backend.engine.factory_progress_ledger import (
     DEFAULT_MIN_BATCH_DURATION_S,
     FactoryDailyCalibration,
@@ -194,10 +195,8 @@ def plan_wave2_buildings(
     stock_cap: int = DEFAULT_NATIVE_STOCK_CAP,
     demand_produce_enabled: bool = True,
     raw_inventory: Mapping[str, int] | None = None,
-    reserved_inventory: Mapping[str, int] | None = None,
     in_progress_by_item: Mapping[str, int] | None = None,
-    order_demands: Mapping[str, int] | None = None,
-    order_item_priority: Mapping[str, int] | None = None,
+    demand_rows: Sequence[OrderedDemandRow] | None = None,
     permanent_instant_items: Collection[str] = (),
     daily_known_durations_s: Mapping[str, float] | None = None,
     daily_calibration: FactoryDailyCalibration | None = None,
@@ -272,21 +271,12 @@ def plan_wave2_buildings(
         for k, v in (raw_inventory or {}).items()
         if str(k).strip()
     }
-    sim_reserved: dict[str, int] = {
-        str(k).strip(): max(0, int(v))
-        for k, v in (reserved_inventory or {}).items()
-        if str(k).strip()
-    }
     sim_in_prog: dict[str, int] = {
         str(k).strip(): max(0, int(v))
         for k, v in (in_progress_by_item or {}).items()
         if str(k).strip()
     }
-    sim_order_demands: dict[str, int] = {
-        str(k).strip(): max(0, int(v))
-        for k, v in (order_demands or {}).items()
-        if str(k).strip()
-    }
+    rows_tuple = tuple(demand_rows or ())
 
     effective_known_durations: Mapping[str, float] | None = daily_known_durations_s
     if effective_known_durations is None and daily_calibration is not None:
@@ -314,10 +304,8 @@ def plan_wave2_buildings(
                 stock_cap=stock_cap,
                 demand_produce_enabled=demand_produce_enabled,
                 raw_inventory=sim_raw,
-                reserved_inventory=sim_reserved,
                 in_progress_by_item=sim_in_prog,
-                order_demands=sim_order_demands,
-                order_item_priority=order_item_priority,
+                demand_rows=rows_tuple,
                 permanent_instant_items=instant_set,
                 daily_known_durations_s=effective_known_durations,
                 empty_buildings=empty_regular_buildings,
@@ -363,10 +351,6 @@ def plan_wave2_buildings(
 
         for step in best.cycle_plan.steps:
             sim_in_prog[step.item] = sim_in_prog.get(step.item, 0) + 1
-            if sim_order_demands.get(step.item, 0) > 0:
-                sim_order_demands[step.item] = max(
-                    0, sim_order_demands[step.item] - 1
-                )
 
     # 直接返回贪心迭代选定顺序，确保返回序与共享固定原料扣料因果顺序严格一致，
     # 避免事后按 planned_total_s 重排将因余料不足被截短的后选厂翻到前面导致因果倒挂。

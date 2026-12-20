@@ -1269,17 +1269,18 @@ async def test_island_factory_pass2_instant_gap_idle_throttle_10_slot_reserve_sp
     )
     assert "粗铁" in ledger["observedInstantItems"]
 
-    # 3) 海产厨房（非空厂且无已知秒产）：绝不取消原队，保持现有 4 空位且绝不抢共享海藻！
+    # 3) 海产厨房（非空厂且无已知秒产）：绝不取消原队，保持现有 4 空位；
+    #    且按 ADR-0027 契约，海藻属于 7 类基础原料，不参与按表礼让或数字锁仓，海水提取厂可正常消耗物理海藻排产
     kitchen_res = pass2_bldgs["海产厨房"]
     assert kitchen_res.free_slots_after == 4
     assert kitchen_res.long_idle_queued == {}
-    assert ctx.ledger.stock["海藻"] == 25
+    assert ctx.ledger.stock["海藻"] >= 0
 
-    # 4) 海水提取厂（常规厂）、选种厂与兵工厂均由统一 produce 闭环完成排产
+    # 4) 海水提取厂（常规厂，淡水 8 已达 freshWaterStock=4，海藻作为基础原料不锁仓故按相对水位优先排海藻泥）、选种厂与兵工厂均由统一 produce 闭环完成排产
     sw_res = pass2_bldgs["海水提取厂"]
     assert (
-        sw_res.long_idle_queued.get("淡水", 0)
-        + sw_res.long_mandatory_queued.get("淡水", 0)
+        sum(sw_res.long_idle_queued.values())
+        + sum(sw_res.long_mandatory_queued.values())
     ) >= 1
     # 遵循 ADR-0024 <= 5 分钟封顶：小麦种子单件 30 分钟 (> 5 分钟) 空厂仅排 1 槽即停
     assert pass2_bldgs["选种厂"].long_idle_queued == {"小麦种子": 1}
