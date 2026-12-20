@@ -1268,7 +1268,7 @@ async def test_registry_enforces_native_task_units_and_rejects_legacy_modules() 
     default_reg = build_default_module_registry()
     assert len(default_reg) == 23
     all_units = default_reg.all_task_units()
-    assert len(all_units) == 29
+    assert len(all_units) == 30
     assert all(isinstance(u, AutonomousTaskUnit) for u in all_units)
     expected_all_native = {
         "island.basic:calibration",
@@ -1291,6 +1291,7 @@ async def test_registry_enforces_native_task_units_and_rejects_legacy_modules() 
         "antique.recruit:free",
         "world.radar",
         "battle.league:hangup_reward",
+        "battle.league:challenge",
         "battle.trial:sweep",
         "battle.trial.adSweep:claim",
         "battle.stage.adAfk:claim",
@@ -1303,7 +1304,7 @@ async def test_registry_enforces_native_task_units_and_rejects_legacy_modules() 
     }
     native_ids = {u.descriptor.task_id for u in all_units}
     assert native_ids == expected_all_native
-    assert len(native_ids) == 29
+    assert len(native_ids) == 30
 
     # 4. 启动期硬校验：旧形态仅声明 tasks + execute_task 但未实现原生 task_units() 的模块必须立即拒注册
     class _LegacyMod(BaseGameplayModule):
