@@ -44,6 +44,7 @@ from backend.engine.modules.island._vision_helpers import (
     sleep_interruptible,
 )
 from backend.vision.calibration import REF_WIN_H, REF_WIN_W, check_forbidden_click, crop_ref
+from backend.vision.floater_vision import find_open_sea_blank_point
 from backend.vision.hud_gate import CONGRATS_SAFE_BLANK_PT
 from backend.vision.ports import CapturedFrame, FloaterDetection
 from backend.vision.rewarded_ad import RewardedAdPlayerService, RewardedAdStatus
@@ -344,13 +345,29 @@ def _safe_retreat_to_clean_hud(
                 settle_s=settle_s,
             )
             if not closed:
-                safe_click(
-                    ctx,
-                    SAFE_MODAL_DISMISS_PT[0],
-                    SAFE_MODAL_DISMISS_PT[1],
-                    label=f"floater:retreat_blank_{step_idx}",
-                    settle_s=settle_s,
+                # 若仅遮挡局部 HUD（例如误触拾荒船/建筑弹出的世界内选择气泡，其余锚点仍可见），
+                # 优先点击纯海水最大空白中心消隐气泡，避免点击底部聊天栏无效或误点其他建筑
+                sea_blank_pt = (
+                    find_open_sea_blank_point(cur.frame_bgr)
+                    if len(hud.missing_anchors) <= 2 and step_idx == 0
+                    else None
                 )
+                if sea_blank_pt is not None:
+                    safe_click(
+                        ctx,
+                        sea_blank_pt[0],
+                        sea_blank_pt[1],
+                        label=f"floater:retreat_sea_blank_{step_idx}",
+                        settle_s=settle_s,
+                    )
+                else:
+                    safe_click(
+                        ctx,
+                        SAFE_MODAL_DISMISS_PT[0],
+                        SAFE_MODAL_DISMISS_PT[1],
+                        label=f"floater:retreat_blank_{step_idx}",
+                        settle_s=settle_s,
+                    )
         nxt = _grab_stable_frame(ctx, prefer_stream=False, stream_timeout_s=0.3)
         if nxt is None:
             return False, cur
