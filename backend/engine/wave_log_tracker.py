@@ -51,6 +51,59 @@ def _extract_raw_event_fields(
     return {}
 
 
+def _extract_positive_count_items(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, Mapping):
+        return []
+    pairs: list[tuple[str, int]] = []
+    for k, v in raw.items():
+        name = str(k or "").strip()
+        if not name or isinstance(v, bool):
+            continue
+        try:
+            cnt = int(v)
+        except (TypeError, ValueError):
+            continue
+        if cnt > 0:
+            pairs.append((name, cnt))
+    pairs.sort(key=lambda item: (-item[1], item[0]))
+    return [{"name": name, "count": cnt} for name, cnt in pairs]
+
+
+def _extract_detail_groups_from_meta(meta: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+    """从玩法模块事件 meta 中提炼可读的物资/作物/采补明细分组（按数量降序）。"""
+    if not isinstance(meta, Mapping):
+        return []
+    groups: list[dict[str, Any]] = []
+
+    instant_items = _extract_positive_count_items(meta.get("instantCrafted"))
+    if instant_items:
+        groups.append({"label": "秒产", "items": instant_items})
+
+    queued_items = _extract_positive_count_items(meta.get("longQueued"))
+    if queued_items:
+        groups.append({"label": "入队", "items": queued_items})
+
+    planted_items = _extract_positive_count_items(meta.get("plantedByCrop"))
+    if planted_items:
+        groups.append({"label": "补种", "items": planted_items})
+
+    gained_raw = (
+        meta.get("gained")
+        or meta.get("fishingGained")
+        or meta.get("salvageGained")
+        or meta.get("divingGained")
+    )
+    gained_items = _extract_positive_count_items(gained_raw)
+    if gained_items:
+        groups.append({"label": "采集", "items": gained_items})
+
+    collector_items = _extract_positive_count_items(meta.get("stockDeltas"))
+    if collector_items:
+        groups.append({"label": "收取", "items": collector_items})
+
+    return groups
+
+
 def _resolve_interrupt_label(kind: str, raw_reason: str = "") -> tuple[str, str]:
     clean_reason = str(raw_reason or "").strip()
     if kind == "yield":
@@ -184,7 +237,7 @@ class WaveLogTracker:
             "stage": str(stage or ""),
             "reason": norm_reason,
             "waitDurationMs": wait_ms,
-            "roundIndex": max(1, self._current_round_index) if self._current_round_index > 0 else 1,
+            "roundIndex": self._current_round_index if self._current_round_index > 0 else 0,
         }
         task_label = str(
             interrupted_task_name
@@ -490,6 +543,17 @@ class WaveLogTracker:
                 snapshot_path=snapshot_path,
             )
 
+        detail_groups = _extract_detail_groups_from_meta(ev_meta)
+        polls_executed = ev_meta.get("pollsExecuted") if isinstance(ev_meta, Mapping) else None
+        if (
+            isinstance(polls_executed, int)
+            and not isinstance(polls_executed, bool)
+            and polls_executed > 0
+            and summary
+            and "轮询" not in summary
+        ):
+            summary = f"{summary}（轮询 {polls_executed} 次）"
+
         task_item: dict[str, Any] = {
             "taskId": task_id,
             "displayName": resolved_name,
@@ -503,6 +567,8 @@ class WaveLogTracker:
             "title": title,
             "summary": summary,
         }
+        if detail_groups:
+            task_item["detailGroups"] = detail_groups
         if wait_summary:
             task_item["waitSummary"] = wait_summary
         if error_reason:
@@ -676,7 +742,7 @@ class WaveLogTracker:
 def build_incident_wave_kwargs(
     *,
     epoch: str,
-    wave_no: int,
+    wave_no: int = 0,
     ts_ms: int,
     module: str,
     title: str,
@@ -684,7 +750,7 @@ def build_incident_wave_kwargs(
     fault_code: str = "",
     snapshot_path: str | None = None,
 ) -> dict[str, Any]:
-    """构造波次外突发熔断/权限失败的独立异常记录，确保在波次视图顶部立即可见。"""
+    """构造波次外突发熔断/权限失败的独立异常记录（不占用正常按日波次编号）。"""
     clean_mod = str(module or "登录与连接").strip() or "登录与连接"
     issue: dict[str, Any] = {
         "ts": int(ts_ms),
@@ -693,7 +759,7 @@ def build_incident_wave_kwargs(
         "module": clean_mod,
         "title": str(title or "触发安全熔断，已保护性停机"),
         "detail": str(detail or ""),
-        "roundIndex": 1,
+        "roundIndex": 0,
     }
     if fault_code:
         issue["faultCode"] = str(fault_code)
@@ -701,9 +767,9 @@ def build_incident_wave_kwargs(
         issue["snapshotPath"] = str(snapshot_path)
 
     return {
-        "wave_id": f"{epoch}:incident-{wave_no}-{int(ts_ms)}",
+        "wave_id": f"{epoch}:incident-{int(ts_ms)}-{max(0, int(wave_no))}",
         "epoch": str(epoch),
-        "wave_no": max(1, int(wave_no)),
+        "wave_no": 0,
         "wake_kind": "incident",
         "status": "circuit_breaker",
         "started_at": int(ts_ms),

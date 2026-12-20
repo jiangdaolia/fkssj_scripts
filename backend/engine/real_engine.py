@@ -2081,7 +2081,6 @@ class RealExecutionEngine:
                         account_id,
                         **build_incident_wave_kwargs(
                             epoch=epoch,
-                            wave_no=1,
                             ts_ms=now_ms,
                             module="登录与连接",
                             title="缺少 macOS 权限，已安全停机" if is_perm else "macOS 视觉适配层不可用，已安全停机",
@@ -2863,12 +2862,10 @@ class RealExecutionEngine:
                 stage="scheduler",
                 title="已触发全局急停，保护性停机",
             )
-            session.wave_seq += 1
             await self._sink.upsert_wave_log(
                 account_id,
                 **build_incident_wave_kwargs(
                     epoch=session.epoch,
-                    wave_no=session.wave_seq,
                     ts_ms=self._now_ms(),
                     module="登录与连接",
                     title="已触发全局急停，保护性停机",
@@ -2887,12 +2884,10 @@ class RealExecutionEngine:
                 stage="scheduler",
                 title="已触发全局急停，保护性停机",
             )
-            session.wave_seq += 1
             await self._sink.upsert_wave_log(
                 account_id,
                 **build_incident_wave_kwargs(
                     epoch=session.epoch,
-                    wave_no=session.wave_seq,
                     ts_ms=self._now_ms(),
                     module="登录与连接",
                     title="已触发全局急停，保护性停机",
@@ -3193,13 +3188,17 @@ class RealExecutionEngine:
 
         wave_start_ms = self._now_ms()
         session.wave_seq += 1
+        daily_wave_no = await self._sink.next_daily_wave_no(
+            account_id, started_at_ms=wave_start_ms
+        )
         tracker = WaveLogTracker(
             account_id=account_id,
             epoch=session.epoch,
-            wave_no=session.wave_seq,
+            wave_no=daily_wave_no,
             wake_kind=wake_kind,
             started_at_ms=wave_start_ms,
         )
+        tracker.wave_id = f"{session.epoch}:w{session.wave_seq}"
         session.active_wave_tracker = tracker
         session.safety.set_wave_observer(tracker)
         await self._persist_wave_tracker(session, tracker, now_ms=wave_start_ms)

@@ -1,19 +1,23 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import { message } from 'ant-design-vue'
 import { buildRuntimeSnapshotArtifactUrl } from '../../api/runtimeLogsApi'
 import { normalizeModuleCategory } from '../../engine/logDrawerDomain'
 import {
   formatBufferedWavesBannerText,
+  formatDetailGroupInline,
   formatDurationMs,
   formatInterruptEntryText,
   formatIssueCategoryLabel,
   formatWakeKindLabel,
+  formatWaveDiagnosticText,
   formatWaveNextStateHint,
   formatWaveStatusBadge,
+  groupWaveByRounds,
   partitionWaveTasks,
   resolveWaveDisplayDurations,
 } from '../../engine/waveLogDomain'
-import type { WaveStreamState } from '../../types/logDrawer'
+import type { WaveLogItem, WaveStreamState, WaveTaskDetailGroup } from '../../types/logDrawer'
 
 const props = defineProps<{
   waveStream: WaveStreamState
@@ -33,8 +37,9 @@ const emit = defineEmits<{
 }>()
 
 const containerRef = ref<HTMLElement | null>(null)
-const expandedNoopWaves = ref<Record<string, boolean>>({})
+const expandedNoopKeys = ref<Record<string, boolean>>({})
 const expandedSnapshotKeys = ref<Record<string, boolean>>({})
+const expandedDetailKeys = ref<Record<string, boolean>>({})
 
 const bufferedBannerText = computed(() =>
   formatBufferedWavesBannerText(props.waveStream.bufferedWaves.length)
@@ -44,23 +49,30 @@ const activeFilterModule = computed<string | null>(() =>
   props.selectedCategory === '全部' ? null : normalizeModuleCategory(props.selectedCategory)
 )
 
-const renderedWaves = computed(() =>
-  props.waveStream.waves.map((wave) => {
+const renderedWaves = computed(() => {
+  const list = props.waveStream.waves
+  return list.map((wave, idx) => {
     const partitioned = partitionWaveTasks(wave)
+    const grouped = groupWaveByRounds(wave)
     const durations = resolveWaveDisplayDurations(wave, props.nowMs)
     const statusBadge = formatWaveStatusBadge(wave.status)
     const wakeLabel = formatWakeKindLabel(wave.wakeKind)
     const nextHint = formatWaveNextStateHint(wave)
+    const nextWave = idx + 1 < list.length ? list[idx + 1] : null
+    // 列表按时间倒序排列：当下一条（更早的波次）epoch 不同时，在当前波次下方插入轻量会话分隔线
+    const showSessionDividerAfter = Boolean(nextWave && wave.epoch && nextWave.epoch && wave.epoch !== nextWave.epoch)
     return {
       wave,
       partitioned,
+      grouped,
       durations,
       statusBadge,
       wakeLabel,
       nextHint,
+      showSessionDividerAfter,
     }
   })
-)
+})
 
 function formatWaveTime(ts?: number | null): string {
   if (!ts || !Number.isFinite(ts) || ts <= 0) return '--'
@@ -78,15 +90,30 @@ function formatWaveTime(ts?: number | null): string {
   return `${mm}-${dd} ${d.toLocaleTimeString('zh-CN', { hour12: false })}`
 }
 
-function isNoopExpanded(waveId: string): boolean {
-  return Boolean(expandedNoopWaves.value[waveId])
+function isNoopExpanded(key: string): boolean {
+  return Boolean(expandedNoopKeys.value[key])
 }
 
-function toggleNoopExpanded(waveId: string): void {
-  expandedNoopWaves.value = {
-    ...expandedNoopWaves.value,
-    [waveId]: !expandedNoopWaves.value[waveId],
+function toggleNoopExpanded(key: string): void {
+  expandedNoopKeys.value = {
+    ...expandedNoopKeys.value,
+    [key]: !expandedNoopKeys.value[key],
   }
+}
+
+function isDetailExpanded(key: string): boolean {
+  return Boolean(expandedDetailKeys.value[key])
+}
+
+function toggleDetailExpanded(key: string): void {
+  expandedDetailKeys.value = {
+    ...expandedDetailKeys.value,
+    [key]: !expandedDetailKeys.value[key],
+  }
+}
+
+function renderDetailGroup(group: WaveTaskDetailGroup, key: string) {
+  return formatDetailGroupInline(group, isDetailExpanded(key))
 }
 
 function resolveSnapshotUrl(snapshotPath: unknown): string | null {
@@ -103,6 +130,28 @@ function toggleSnapshotPreview(key: string): void {
 function isModuleHighlighted(modName: string): boolean {
   if (!activeFilterModule.value) return false
   return normalizeModuleCategory(modName) === activeFilterModule.value
+}
+
+async function handleCopyDiagnostic(wave: WaveLogItem): Promise<void> {
+  const text = formatWaveDiagnosticText(wave)
+  const label = wave.wakeKind === 'incident' ? '突发异常' : `第 ${wave.waveNo} 波`
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+    } else if (typeof document !== 'undefined') {
+      const ta = document.createElement('textarea')
+      ta.value = text
+      ta.style.position = 'fixed'
+      ta.style.opacity = '0'
+      document.body.appendChild(ta)
+      ta.select()
+      document.execCommand('copy')
+      document.body.removeChild(ta)
+    }
+    message.success(`已复制${label}完整诊断摘要`)
+  } catch {
+    message.error('复制诊断摘要失败，请检查浏览器剪贴板权限')
+  }
 }
 
 function handleScroll(e: Event): void {
@@ -192,210 +241,429 @@ defineExpose({
     </div>
 
     <div ref="containerRef" class="wave-scroll-list" @scroll="handleScroll">
-      <article
-        v-for="item in renderedWaves"
-        :key="item.wave.waveId"
-        class="wave-card"
-        :class="`tone-${item.statusBadge.tone}`"
-      >
-        <!-- 波次顶栏：波次编号 + 状态 + 唤醒来源 | 开始时间 + 耗时 -->
-        <header class="wc-header">
-          <div class="wc-head-left">
-            <span class="wc-no">
-              {{ item.wave.wakeKind === 'incident' ? '突发异常' : `第 ${item.wave.waveNo} 波` }}
-            </span>
-            <span class="wc-status-pill" :class="`tone-${item.statusBadge.tone}`">
-              {{ item.statusBadge.label }}
-            </span>
-            <span v-if="item.wakeLabel && item.wave.wakeKind !== 'incident'" class="wc-wake-pill">
-              {{ item.wakeLabel }}
-            </span>
-          </div>
-
-          <div class="wc-head-right">
-            <span class="wc-time">{{ formatWaveTime(item.wave.startedAt) }}</span>
-            <span class="wc-dur-pill" :title="`实际执行耗时 ${formatDurationMs(item.durations.activeMs)}`">
-              {{ item.durations.showWaitSpan ? '执行 ' : '耗时 ' }}{{ formatDurationMs(item.durations.activeMs) }}
-            </span>
-            <span
-              v-if="item.durations.showWaitSpan"
-              class="wc-wait-dur-pill"
-              :title="`包含人工退让/暂停等待的总跨度 ${formatDurationMs(item.durations.totalMs)}`"
-            >
-              含等待 {{ formatDurationMs(item.durations.totalMs) }}
-            </span>
-          </div>
-        </header>
-
-        <!-- 1. 出现了什么问题（置顶高亮，含脱敏截图预览） -->
-        <section v-if="item.wave.issues.length > 0" class="wc-issues-box">
-          <div
-            v-for="(iss, iIdx) in item.wave.issues"
-            :key="`${item.wave.waveId}-iss-${iIdx}`"
-            class="wc-issue-item"
-            :class="{
-              'sev-error': iss.severity === 'error',
-              highlighted: isModuleHighlighted(iss.module),
-            }"
-          >
-            <div class="wc-issue-top">
-              <span class="wc-issue-tag" :class="iss.severity === 'error' ? 'err' : 'warn'">
-                {{ formatIssueCategoryLabel(iss.category) }}
+      <template v-for="item in renderedWaves" :key="item.wave.waveId">
+        <article class="wave-card" :class="`tone-${item.statusBadge.tone}`">
+          <!-- 波次顶栏：波次编号 + 状态 + 唤醒来源 | 开始时间 + 耗时 + 复制诊断 -->
+          <header class="wc-header">
+            <div class="wc-head-left">
+              <span class="wc-no">
+                {{ item.wave.wakeKind === 'incident' ? '突发异常' : `第 ${item.wave.waveNo} 波` }}
               </span>
-              <span class="wc-mod-label">[{{ iss.module }}]</span>
+              <span class="wc-status-pill" :class="`tone-${item.statusBadge.tone}`">
+                {{ item.statusBadge.label }}
+              </span>
+              <span v-if="item.wakeLabel && item.wave.wakeKind !== 'incident'" class="wc-wake-pill">
+                {{ item.wakeLabel }}
+              </span>
+            </div>
+
+            <div class="wc-head-right">
+              <span class="wc-time">{{ formatWaveTime(item.wave.startedAt) }}</span>
               <span
-                v-if="iss.taskId && item.partitioned.taskDurationById[iss.taskId]"
-                class="wc-task-dur"
+                class="wc-dur-pill"
+                :title="`实际执行耗时 ${formatDurationMs(item.durations.activeMs)}`"
               >
-                {{ formatDurationMs(item.partitioned.taskDurationById[iss.taskId]) }}
+                {{ item.durations.showWaitSpan ? '执行 ' : '耗时 '
+                }}{{ formatDurationMs(item.durations.activeMs) }}
               </span>
-            </div>
-            <div class="wc-issue-title">{{ iss.title }}</div>
-            <div v-if="iss.detail" class="wc-issue-detail">{{ iss.detail }}</div>
-
-            <div v-if="resolveSnapshotUrl(iss.snapshotPath)" class="wc-snapshot-box">
-              <div class="wc-snapshot-actions">
-                <button
-                  type="button"
-                  class="wc-snapshot-toggle"
-                  @click="toggleSnapshotPreview(`${item.wave.waveId}-iss-${iIdx}`)"
-                >
-                  {{
-                    expandedSnapshotKeys[`${item.wave.waveId}-iss-${iIdx}`]
-                      ? '收起脱敏现场截图'
-                      : '查看脱敏现场截图'
-                  }}
-                </button>
-                <a
-                  :href="resolveSnapshotUrl(iss.snapshotPath)!"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  class="wc-snapshot-link"
-                >
-                  新窗口打开
-                </a>
-              </div>
-              <img
-                v-if="expandedSnapshotKeys[`${item.wave.waveId}-iss-${iIdx}`]"
-                :src="resolveSnapshotUrl(iss.snapshotPath)!"
-                :alt="`${iss.title} 脱敏现场截图`"
-                class="wc-snapshot-img"
-                loading="lazy"
-              />
-            </div>
-          </div>
-        </section>
-
-        <!-- 2. 退让/暂停重开记录 -->
-        <section v-if="item.wave.interrupts.length > 0" class="wc-interrupts-box">
-          <div
-            v-for="(intr, rIdx) in item.wave.interrupts"
-            :key="`${item.wave.waveId}-intr-${rIdx}`"
-            class="wc-interrupt-row"
-          >
-            ↻ {{ formatInterruptEntryText(intr) }}
-          </div>
-        </section>
-
-        <!-- 3. 干了什么：实质动作清单 -->
-        <section class="wc-actions-box">
-          <div
-            v-for="(task, tIdx) in item.partitioned.actionTasks"
-            :key="`${item.wave.waveId}-act-${tIdx}`"
-            class="wc-task-item"
-            :class="{ highlighted: isModuleHighlighted(task.module) }"
-          >
-            <div class="wc-task-top">
-              <div class="wc-task-title-line">
-                <span class="wc-mod-label">[{{ task.module }}]</span>
-                <strong class="wc-task-name">{{ task.displayName }}</strong>
-              </div>
-              <span class="wc-task-dur">{{ formatDurationMs(task.durationMs) }}</span>
-            </div>
-            <div class="wc-task-summary">
-              {{ task.summary || task.title }}
-            </div>
-            <div v-if="(task.gains || []).length > 0" class="wc-chips">
-              <span v-for="(g, gIdx) in task.gains" :key="gIdx" class="wc-gain">
-                +{{ g.name }}×{{ g.count }}
+              <span
+                v-if="item.durations.showWaitSpan"
+                class="wc-wait-dur-pill"
+                :title="`包含人工退让/暂停等待的总跨度 ${formatDurationMs(item.durations.totalMs)}`"
+              >
+                含等待 {{ formatDurationMs(item.durations.totalMs) }}
               </span>
+              <button
+                type="button"
+                class="wc-copy-btn"
+                title="复制本波完整诊断摘要（含全量物资明细、各任务耗时与异常截图名）"
+                @click="handleCopyDiagnostic(item.wave)"
+              >
+                复制诊断
+              </button>
             </div>
-            <div v-if="(task.kv || []).length > 0" class="wc-chips">
-              <span v-for="(kv, kIdx) in task.kv" :key="kIdx" class="wc-kv">
-                {{ kv.label }}: {{ kv.value }}
-              </span>
-            </div>
-          </div>
+          </header>
 
-          <div
-            v-if="
-              item.partitioned.actionTasks.length === 0 &&
-              item.wave.issues.length === 0 &&
-              item.wave.wakeKind !== 'incident'
-            "
-            class="wc-no-action-hint"
-          >
-            {{
-              item.wave.status === 'running'
-                ? '本波正在执行巡检中…'
-                : '本波未触发实质操作（全部检查无事）'
-            }}
-          </div>
-        </section>
-
-        <!-- 4. 无事可做的检视任务（默认折叠汇总，展开看明细和耗时） -->
-        <section
-          v-if="item.partitioned.noopTasks.length > 0 || item.wave.hudGateDurationMs >= 500"
-          class="wc-noop-section"
-        >
-          <button
-            type="button"
-            class="wc-noop-toggle"
-            @click="toggleNoopExpanded(item.wave.waveId)"
-          >
-            <span>
-              {{ isNoopExpanded(item.wave.waveId) ? '▾' : '▸' }}
-              <template v-if="item.partitioned.noopTasks.length > 0">
-                其余 {{ item.partitioned.noopTasks.length }} 项检视无事（共 {{ formatDurationMs(item.partitioned.noopTotalDurationMs) }}）
-              </template>
-              <template v-else>
-                查看门禁耗时明细
-              </template>
-              <template v-if="item.wave.hudGateDurationMs >= 500">
-                · 门禁 {{ formatDurationMs(item.wave.hudGateDurationMs) }}
-              </template>
-            </span>
-          </button>
-
-          <div v-if="isNoopExpanded(item.wave.waveId)" class="wc-noop-list">
-            <div v-if="item.wave.hudGateDurationMs > 0" class="wc-noop-row hud">
-              <span class="wc-noop-main">
-                <span class="wc-mod-label">[门禁]</span>
-                <span>干净主界面校验（{{ item.wave.hudGateRuns || 1 }} 次）</span>
-              </span>
-              <span class="wc-task-dur">{{ formatDurationMs(item.wave.hudGateDurationMs) }}</span>
-            </div>
-
+          <!-- 唤醒/门禁阶段前置退让等待条（发生在第 1 轮开跑前） -->
+          <section v-if="item.grouped.preRoundInterrupts.length > 0" class="wc-interrupts-box">
             <div
-              v-for="(nt, nIdx) in item.partitioned.noopTasks"
-              :key="`${item.wave.waveId}-noop-${nIdx}`"
-              class="wc-noop-row"
-              :class="{ highlighted: isModuleHighlighted(nt.module) }"
+              v-for="(intr, pIdx) in item.grouped.preRoundInterrupts"
+              :key="`${item.wave.waveId}-pre-intr-${pIdx}`"
+              class="wc-interrupt-row"
             >
-              <div class="wc-noop-main">
-                <span class="wc-mod-label">[{{ nt.module }}]</span>
-                <span class="wc-noop-name">{{ nt.displayName }}</span>
-                <span v-if="nt.summary" class="wc-noop-desc">— {{ nt.summary }}</span>
-              </div>
-              <span class="wc-task-dur">{{ formatDurationMs(nt.durationMs) }}</span>
+              ↻ 唤醒前 · {{ formatInterruptEntryText(intr) }}
             </div>
-          </div>
-        </section>
+          </section>
 
-        <footer v-if="item.nextHint" class="wc-footer">
-          → {{ item.nextHint }}
-        </footer>
-      </article>
+          <!-- 全局/单轮波次置顶异常问题 -->
+          <section v-if="item.grouped.unassignedIssues.length > 0" class="wc-issues-box">
+            <div
+              v-for="(iss, iIdx) in item.grouped.unassignedIssues"
+              :key="`${item.wave.waveId}-iss-${iIdx}`"
+              class="wc-issue-item"
+              :class="{
+                'sev-error': iss.severity === 'error',
+                highlighted: isModuleHighlighted(iss.module),
+              }"
+            >
+              <div class="wc-issue-top">
+                <span class="wc-issue-tag" :class="iss.severity === 'error' ? 'err' : 'warn'">
+                  {{ formatIssueCategoryLabel(iss.category) }}
+                </span>
+                <span class="wc-mod-label">[{{ iss.module }}]</span>
+                <span
+                  v-if="iss.taskId && item.grouped.taskDurationById[iss.taskId]"
+                  class="wc-task-dur"
+                >
+                  {{ formatDurationMs(item.grouped.taskDurationById[iss.taskId]) }}
+                </span>
+              </div>
+              <div class="wc-issue-title">{{ iss.title }}</div>
+              <div v-if="iss.detail" class="wc-issue-detail">{{ iss.detail }}</div>
+
+              <div v-if="resolveSnapshotUrl(iss.snapshotPath)" class="wc-snapshot-box">
+                <div class="wc-snapshot-actions">
+                  <button
+                    type="button"
+                    class="wc-snapshot-toggle"
+                    @click="toggleSnapshotPreview(`${item.wave.waveId}-iss-${iIdx}`)"
+                  >
+                    {{
+                      expandedSnapshotKeys[`${item.wave.waveId}-iss-${iIdx}`]
+                        ? '收起脱敏现场截图'
+                        : '查看脱敏现场截图'
+                    }}
+                  </button>
+                  <a
+                    :href="resolveSnapshotUrl(iss.snapshotPath)!"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="wc-snapshot-link"
+                  >
+                    新窗口打开
+                  </a>
+                </div>
+                <img
+                  v-if="expandedSnapshotKeys[`${item.wave.waveId}-iss-${iIdx}`]"
+                  :src="resolveSnapshotUrl(iss.snapshotPath)!"
+                  :alt="`${iss.title} 脱敏现场截图`"
+                  class="wc-snapshot-img"
+                  loading="lazy"
+                />
+              </div>
+            </div>
+          </section>
+
+          <!-- 多轮重开波次：按轮次分段展示，轮间嵌入退让/暂停等待条，每轮独立折叠无事检视 -->
+          <template v-if="item.grouped.isMultiRound">
+            <template v-for="seg in item.grouped.rounds" :key="`${item.wave.waveId}-r-${seg.roundIndex}`">
+              <div class="wc-round-block">
+                <div class="wc-round-head">
+                  <span class="wc-round-title">第 {{ seg.roundIndex }} 轮</span>
+                  <span class="wc-round-status">{{ seg.statusLabel }}</span>
+                  <span v-if="seg.roundDurationMs > 0" class="wc-task-dur">
+                    {{ formatDurationMs(seg.roundDurationMs) }}
+                  </span>
+                </div>
+
+                <!-- 本轮异常 -->
+                <div v-if="seg.issues.length > 0" class="wc-issues-box">
+                  <div
+                    v-for="(iss, riIdx) in seg.issues"
+                    :key="`${item.wave.waveId}-r${seg.roundIndex}-iss-${riIdx}`"
+                    class="wc-issue-item"
+                    :class="{
+                      'sev-error': iss.severity === 'error',
+                      highlighted: isModuleHighlighted(iss.module),
+                    }"
+                  >
+                    <div class="wc-issue-top">
+                      <span class="wc-issue-tag" :class="iss.severity === 'error' ? 'err' : 'warn'">
+                        {{ formatIssueCategoryLabel(iss.category) }}
+                      </span>
+                      <span class="wc-mod-label">[{{ iss.module }}]</span>
+                    </div>
+                    <div class="wc-issue-title">{{ iss.title }}</div>
+                    <div v-if="iss.detail" class="wc-issue-detail">{{ iss.detail }}</div>
+                    <div v-if="resolveSnapshotUrl(iss.snapshotPath)" class="wc-snapshot-box">
+                      <div class="wc-snapshot-actions">
+                        <button
+                          type="button"
+                          class="wc-snapshot-toggle"
+                          @click="toggleSnapshotPreview(`${item.wave.waveId}-r${seg.roundIndex}-iss-${riIdx}`)"
+                        >
+                          {{
+                            expandedSnapshotKeys[`${item.wave.waveId}-r${seg.roundIndex}-iss-${riIdx}`]
+                              ? '收起脱敏现场截图'
+                              : '查看脱敏现场截图'
+                          }}
+                        </button>
+                        <a
+                          :href="resolveSnapshotUrl(iss.snapshotPath)!"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          class="wc-snapshot-link"
+                        >
+                          新窗口打开
+                        </a>
+                      </div>
+                      <img
+                        v-if="expandedSnapshotKeys[`${item.wave.waveId}-r${seg.roundIndex}-iss-${riIdx}`]"
+                        :src="resolveSnapshotUrl(iss.snapshotPath)!"
+                        :alt="`${iss.title} 脱敏现场截图`"
+                        class="wc-snapshot-img"
+                        loading="lazy"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <!-- 本轮实质动作 -->
+                <div v-if="seg.actionTasks.length > 0" class="wc-actions-box">
+                  <div
+                    v-for="(task, tIdx) in seg.actionTasks"
+                    :key="`${item.wave.waveId}-r${seg.roundIndex}-act-${tIdx}`"
+                    class="wc-task-item"
+                    :class="{ highlighted: isModuleHighlighted(task.module) }"
+                  >
+                    <div class="wc-task-top">
+                      <div class="wc-task-title-line">
+                        <span class="wc-mod-label">[{{ task.module }}]</span>
+                        <strong class="wc-task-name">{{ task.displayName }}</strong>
+                      </div>
+                      <span class="wc-task-dur">{{ formatDurationMs(task.durationMs) }}</span>
+                    </div>
+                    <div class="wc-task-summary">{{ task.summary || task.title }}</div>
+                    <div v-if="(task.detailGroups || []).length > 0" class="wc-detail-groups">
+                      <div
+                        v-for="(grp, gIdx) in task.detailGroups"
+                        :key="gIdx"
+                        class="wc-detail-group-line"
+                      >
+                        <span>
+                          {{
+                            renderDetailGroup(
+                              grp,
+                              `${item.wave.waveId}-r${seg.roundIndex}-act-${tIdx}-g-${gIdx}`
+                            ).text
+                          }}
+                        </span>
+                        <button
+                          v-if="grp.items.length > 5"
+                          type="button"
+                          class="wc-detail-toggle"
+                          @click="
+                            toggleDetailExpanded(
+                              `${item.wave.waveId}-r${seg.roundIndex}-act-${tIdx}-g-${gIdx}`
+                            )
+                          "
+                        >
+                          {{
+                            isDetailExpanded(
+                              `${item.wave.waveId}-r${seg.roundIndex}-act-${tIdx}-g-${gIdx}`
+                            )
+                              ? '收起'
+                              : '展开全部'
+                          }}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div
+                  v-else-if="seg.issues.length === 0 && seg.noopTasks.length === 0"
+                  class="wc-no-action-hint"
+                >
+                  本轮未完成任何任务即中断
+                </div>
+
+                <!-- 本轮无事检视任务（独立折叠） -->
+                <div v-if="seg.noopTasks.length > 0" class="wc-noop-section">
+                  <button
+                    type="button"
+                    class="wc-noop-toggle"
+                    @click="toggleNoopExpanded(`${item.wave.waveId}-r${seg.roundIndex}`)"
+                  >
+                    {{ isNoopExpanded(`${item.wave.waveId}-r${seg.roundIndex}`) ? '▾' : '▸' }}
+                    本轮其余 {{ seg.noopTasks.length }} 项检视无事（共
+                    {{ formatDurationMs(seg.noopTotalDurationMs) }}）
+                  </button>
+                  <div
+                    v-if="isNoopExpanded(`${item.wave.waveId}-r${seg.roundIndex}`)"
+                    class="wc-noop-list"
+                  >
+                    <div
+                      v-for="(nt, nIdx) in seg.noopTasks"
+                      :key="`${item.wave.waveId}-r${seg.roundIndex}-noop-${nIdx}`"
+                      class="wc-noop-row"
+                      :class="{ highlighted: isModuleHighlighted(nt.module) }"
+                    >
+                      <div class="wc-noop-main">
+                        <span class="wc-mod-label">[{{ nt.module }}]</span>
+                        <span class="wc-noop-name">{{ nt.displayName }}</span>
+                        <span v-if="nt.summary" class="wc-noop-desc">— {{ nt.summary }}</span>
+                      </div>
+                      <span class="wc-task-dur">{{ formatDurationMs(nt.durationMs) }}</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- 轮间嵌入退让/暂停等待条 -->
+              <section v-if="seg.trailingInterrupts.length > 0" class="wc-interrupts-box">
+                <div
+                  v-for="(intr, rIdx) in seg.trailingInterrupts"
+                  :key="`${item.wave.waveId}-r${seg.roundIndex}-intr-${rIdx}`"
+                  class="wc-interrupt-row"
+                >
+                  ↻ {{ formatInterruptEntryText(intr) }}
+                </div>
+              </section>
+            </template>
+          </template>
+
+          <!-- 单轮普通波次：保持简洁单层结构 -->
+          <template v-else>
+            <section
+              v-if="item.grouped.rounds[0]?.trailingInterrupts.length"
+              class="wc-interrupts-box"
+            >
+              <div
+                v-for="(intr, rIdx) in item.grouped.rounds[0].trailingInterrupts"
+                :key="`${item.wave.waveId}-intr-${rIdx}`"
+                class="wc-interrupt-row"
+              >
+                ↻ {{ formatInterruptEntryText(intr) }}
+              </div>
+            </section>
+
+            <section class="wc-actions-box">
+              <div
+                v-for="(task, tIdx) in item.partitioned.actionTasks"
+                :key="`${item.wave.waveId}-act-${tIdx}`"
+                class="wc-task-item"
+                :class="{ highlighted: isModuleHighlighted(task.module) }"
+              >
+                <div class="wc-task-top">
+                  <div class="wc-task-title-line">
+                    <span class="wc-mod-label">[{{ task.module }}]</span>
+                    <strong class="wc-task-name">{{ task.displayName }}</strong>
+                  </div>
+                  <span class="wc-task-dur">{{ formatDurationMs(task.durationMs) }}</span>
+                </div>
+                <div class="wc-task-summary">
+                  {{ task.summary || task.title }}
+                </div>
+
+                <div v-if="(task.detailGroups || []).length > 0" class="wc-detail-groups">
+                  <div
+                    v-for="(grp, gIdx) in task.detailGroups"
+                    :key="gIdx"
+                    class="wc-detail-group-line"
+                  >
+                    <span>
+                      {{ renderDetailGroup(grp, `${item.wave.waveId}-act-${tIdx}-g-${gIdx}`).text }}
+                    </span>
+                    <button
+                      v-if="grp.items.length > 5"
+                      type="button"
+                      class="wc-detail-toggle"
+                      @click="toggleDetailExpanded(`${item.wave.waveId}-act-${tIdx}-g-${gIdx}`)"
+                    >
+                      {{
+                        isDetailExpanded(`${item.wave.waveId}-act-${tIdx}-g-${gIdx}`)
+                          ? '收起'
+                          : '展开全部'
+                      }}
+                    </button>
+                  </div>
+                </div>
+
+                <div v-if="(task.gains || []).length > 0" class="wc-chips">
+                  <span v-for="(g, gIdx) in task.gains" :key="gIdx" class="wc-gain">
+                    +{{ g.name }}×{{ g.count }}
+                  </span>
+                </div>
+                <div v-if="(task.kv || []).length > 0" class="wc-chips">
+                  <span v-for="(kv, kIdx) in task.kv" :key="kIdx" class="wc-kv">
+                    {{ kv.label }}: {{ kv.value }}
+                  </span>
+                </div>
+              </div>
+
+              <div
+                v-if="
+                  item.partitioned.actionTasks.length === 0 &&
+                  item.wave.issues.length === 0 &&
+                  item.wave.wakeKind !== 'incident'
+                "
+                class="wc-no-action-hint"
+              >
+                {{
+                  item.wave.status === 'running'
+                    ? '本波正在执行巡检中…'
+                    : '本波未触发实质操作（全部检查无事）'
+                }}
+              </div>
+            </section>
+
+            <section
+              v-if="item.partitioned.noopTasks.length > 0 || item.wave.hudGateDurationMs >= 500"
+              class="wc-noop-section"
+            >
+              <button
+                type="button"
+                class="wc-noop-toggle"
+                @click="toggleNoopExpanded(item.wave.waveId)"
+              >
+                <span>
+                  {{ isNoopExpanded(item.wave.waveId) ? '▾' : '▸' }}
+                  <template v-if="item.partitioned.noopTasks.length > 0">
+                    其余 {{ item.partitioned.noopTasks.length }} 项检视无事（共
+                    {{ formatDurationMs(item.partitioned.noopTotalDurationMs) }}）
+                  </template>
+                  <template v-else>查看门禁耗时明细</template>
+                  <template v-if="item.wave.hudGateDurationMs >= 500">
+                    · 门禁 {{ formatDurationMs(item.wave.hudGateDurationMs) }}
+                  </template>
+                </span>
+              </button>
+
+              <div v-if="isNoopExpanded(item.wave.waveId)" class="wc-noop-list">
+                <div v-if="item.wave.hudGateDurationMs > 0" class="wc-noop-row hud">
+                  <span class="wc-noop-main">
+                    <span class="wc-mod-label">[门禁]</span>
+                    <span>干净主界面校验（{{ item.wave.hudGateRuns || 1 }} 次）</span>
+                  </span>
+                  <span class="wc-task-dur">{{ formatDurationMs(item.wave.hudGateDurationMs) }}</span>
+                </div>
+
+                <div
+                  v-for="(nt, nIdx) in item.partitioned.noopTasks"
+                  :key="`${item.wave.waveId}-noop-${nIdx}`"
+                  class="wc-noop-row"
+                  :class="{ highlighted: isModuleHighlighted(nt.module) }"
+                >
+                  <div class="wc-noop-main">
+                    <span class="wc-mod-label">[{{ nt.module }}]</span>
+                    <span class="wc-noop-name">{{ nt.displayName }}</span>
+                    <span v-if="nt.summary" class="wc-noop-desc">— {{ nt.summary }}</span>
+                  </div>
+                  <span class="wc-task-dur">{{ formatDurationMs(nt.durationMs) }}</span>
+                </div>
+              </div>
+            </section>
+          </template>
+
+          <footer v-if="item.nextHint" class="wc-footer">→ {{ item.nextHint }}</footer>
+        </article>
+
+        <!-- 跨会话换代轻量分隔线（仅在相邻波次 epoch 变化时展示） -->
+        <div v-if="item.showSessionDividerAfter" class="wave-session-divider">
+          <span>{{ formatWaveTime(item.wave.startedAt) }} 新会话启动</span>
+        </div>
+      </template>
 
       <div v-if="renderedWaves.length === 0 && !props.loadingInitial" class="wave-empty">
         <template v-if="props.waveStream.issuesOnly">
@@ -514,6 +782,22 @@ defineExpose({
   padding-right: 2px;
 }
 
+.wave-session-divider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #7b93a5;
+  font-size: 11px;
+  padding: 2px 4px;
+}
+
+.wave-session-divider::before,
+.wave-session-divider::after {
+  content: '';
+  flex: 1;
+  border-top: 1px dashed #c8dce8;
+}
+
 .wave-card {
   background: #f9fcfe;
   border: 1px solid #dce9f2;
@@ -533,6 +817,10 @@ defineExpose({
 
 .wave-card.tone-success {
   border-left-color: #36b37e;
+}
+
+.wave-card.tone-info {
+  border-left-color: #3b82f6;
 }
 
 .wave-card.tone-warning {
@@ -587,6 +875,11 @@ defineExpose({
   color: #166534;
 }
 
+.wc-status-pill.tone-info {
+  background: #e0f2fe;
+  color: #0369a1;
+}
+
 .wc-status-pill.tone-warning {
   background: #fef3c7;
   color: #92400e;
@@ -632,6 +925,51 @@ defineExpose({
   border: 1px solid #f7dba7;
   padding: 1px 6px;
   border-radius: 6px;
+}
+
+.wc-copy-btn {
+  border: 1px solid #cfe0ec;
+  background: #ffffff;
+  color: #3d637d;
+  border-radius: 6px;
+  padding: 1px 6px;
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.wc-copy-btn:hover {
+  background: #edf6fc;
+  color: #1c4e73;
+}
+
+.wc-round-block {
+  border: 1px solid #dfebf3;
+  background: #f5fafe;
+  border-radius: 8px;
+  padding: 6px 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.wc-round-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+}
+
+.wc-round-title {
+  font-weight: 700;
+  color: #214e70;
+}
+
+.wc-round-status {
+  font-size: 10.5px;
+  color: #4a6b82;
+  background: #e6f1f8;
+  padding: 0 6px;
+  border-radius: 999px;
 }
 
 .wc-issues-box {
@@ -772,6 +1110,36 @@ defineExpose({
   font-size: 11.5px;
   margin-top: 2px;
   word-break: break-word;
+}
+
+.wc-detail-groups {
+  margin-top: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 6px;
+  border-radius: 5px;
+  background: #f3f9fc;
+  font-size: 11px;
+  color: #32556d;
+}
+
+.wc-detail-group-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  line-height: 1.45;
+}
+
+.wc-detail-toggle {
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: #287eae;
+  font-size: 11px;
+  cursor: pointer;
+  text-decoration: underline;
 }
 
 .wc-chips {

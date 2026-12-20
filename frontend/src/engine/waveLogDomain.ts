@@ -1,14 +1,18 @@
 import { normalizeModuleCategory } from './logDrawerDomain'
 import type {
   WaveInterruptItem,
+  WaveIssueItem,
   WaveLogItem,
   WaveLogsResponse,
   WaveLogSummaryStats,
   WaveStatus,
   WaveStreamState,
+  WaveTaskDetailGroup,
   WaveTaskItem,
   WaveWakeKind,
 } from '../types/logDrawer'
+
+export const DETAIL_GROUP_INLINE_LIMIT = 5
 
 export function createEmptyWaveSummary(): WaveLogSummaryStats {
   return {
@@ -218,7 +222,7 @@ export function formatDurationMs(rawMs: number | null | undefined): string {
 
 export interface WaveStatusBadge {
   label: string
-  tone: 'running' | 'success' | 'warning' | 'error' | 'muted'
+  tone: 'running' | 'success' | 'info' | 'warning' | 'error' | 'muted'
 }
 
 export function formatWaveStatusBadge(status: WaveStatus): WaveStatusBadge {
@@ -230,7 +234,7 @@ export function formatWaveStatusBadge(status: WaveStatus): WaveStatusBadge {
     case 'completed_with_issues':
       return { label: '完成（有异常）', tone: 'warning' }
     case 'restarted_completed':
-      return { label: '重开完成', tone: 'warning' }
+      return { label: '重开完成', tone: 'info' }
     case 'interrupted_stopped':
       return { label: '中途停止', tone: 'muted' }
     case 'circuit_breaker':
@@ -402,4 +406,235 @@ export function formatWaveNextStateHint(wave: WaveLogItem): string {
     return '已停止托管'
   }
   return ''
+}
+
+export interface FormattedDetailGroup {
+  label: string
+  text: string
+  totalItems: number
+  truncated: boolean
+}
+
+export function formatDetailGroupInline(
+  group: WaveTaskDetailGroup,
+  expanded: boolean,
+  limit: number = DETAIL_GROUP_INLINE_LIMIT
+): FormattedDetailGroup {
+  const items = Array.isArray(group.items) ? group.items : []
+  const maxItems = Math.max(1, limit)
+  const truncated = !expanded && items.length > maxItems
+  const visible = truncated ? items.slice(0, maxItems) : items
+  const body = visible.map((it) => `${it.name}×${it.count}`).join('、')
+  const suffix = truncated ? ` 等共 ${items.length} 项` : ''
+  return {
+    label: group.label,
+    text: `${group.label} ${body}${suffix}`,
+    totalItems: items.length,
+    truncated,
+  }
+}
+
+export interface WaveRoundSegment {
+  roundIndex: number
+  statusLabel: string
+  actionTasks: WaveTaskItem[]
+  issueTasks: WaveTaskItem[]
+  issues: WaveIssueItem[]
+  noopTasks: WaveTaskItem[]
+  noopTotalDurationMs: number
+  roundDurationMs: number
+  trailingInterrupts: WaveInterruptItem[]
+}
+
+export interface GroupedWaveRounds {
+  isMultiRound: boolean
+  preRoundInterrupts: WaveInterruptItem[]
+  unassignedIssues: WaveIssueItem[]
+  rounds: WaveRoundSegment[]
+  taskDurationById: Record<string, number>
+}
+
+export function groupWaveByRounds(wave: WaveLogItem): GroupedWaveRounds {
+  const taskDurationById: Record<string, number> = {}
+  const maxTaskRound = (wave.tasks ?? []).reduce(
+    (acc, t) => Math.max(acc, Number(t.roundIndex) || 1),
+    0
+  )
+  const maxRound = Math.max(Number(wave.roundsStarted) || 0, maxTaskRound)
+  const isMultiRound = maxRound > 1
+
+  const preRoundInterrupts: WaveInterruptItem[] = []
+  const interruptsByRound = new Map<number, WaveInterruptItem[]>()
+  for (const intr of wave.interrupts ?? []) {
+    const rIdx = Number(intr.roundIndex) || 0
+    if (rIdx <= 0 || intr.stage === 'pre_cycle') {
+      preRoundInterrupts.push(intr)
+    } else {
+      const list = interruptsByRound.get(rIdx) ?? []
+      list.push(intr)
+      interruptsByRound.set(rIdx, list)
+    }
+  }
+
+  const unassignedIssues: WaveIssueItem[] = []
+  const issuesByRound = new Map<number, WaveIssueItem[]>()
+  for (const iss of wave.issues ?? []) {
+    const rIdx = Number(iss.roundIndex) || 0
+    if (rIdx <= 0 || !isMultiRound) {
+      unassignedIssues.push(iss)
+    } else {
+      const list = issuesByRound.get(rIdx) ?? []
+      list.push(iss)
+      issuesByRound.set(rIdx, list)
+    }
+  }
+
+  const rounds: WaveRoundSegment[] = []
+  const roundCount = Math.max(1, maxRound)
+  for (let r = 1; r <= roundCount; r += 1) {
+    const roundTasks = (wave.tasks ?? []).filter((t) => (Number(t.roundIndex) || 1) === r)
+    const actionTasks: WaveTaskItem[] = []
+    const issueTasks: WaveTaskItem[] = []
+    const noopTasks: WaveTaskItem[] = []
+    let noopTotalDurationMs = 0
+    let roundDurationMs = 0
+
+    for (const t of roundTasks) {
+      const dur = Math.max(0, Number(t.durationMs) || 0)
+      roundDurationMs += dur
+      if (t.taskId) {
+        taskDurationById[t.taskId] = (taskDurationById[t.taskId] ?? 0) + dur
+      }
+      if (t.kind === 'action') {
+        actionTasks.push(t)
+      } else if (t.kind === 'issue') {
+        issueTasks.push(t)
+      } else {
+        noopTasks.push(t)
+        noopTotalDurationMs += dur
+      }
+    }
+
+    const trailingInterrupts = interruptsByRound.get(r) ?? []
+    const roundIssues = isMultiRound ? issuesByRound.get(r) ?? [] : []
+    const isLastRound = r === roundCount
+    let statusLabel = '完成'
+    if (trailingInterrupts.length > 0) {
+      const firstKind = trailingInterrupts[0].kind
+      statusLabel =
+        firstKind === 'yield'
+          ? '退让中断'
+          : firstKind === 'pause'
+            ? '暂停中断'
+            : '中途中断'
+    } else if (isLastRound && wave.status === 'running') {
+      statusLabel = '执行中'
+    } else if (roundIssues.length > 0 || (isLastRound && wave.status === 'circuit_breaker')) {
+      statusLabel = '有异常'
+    } else if (r > 1) {
+      statusLabel = '重开完成'
+    }
+
+    rounds.push({
+      roundIndex: r,
+      statusLabel,
+      actionTasks,
+      issueTasks,
+      issues: roundIssues,
+      noopTasks,
+      noopTotalDurationMs,
+      roundDurationMs,
+      trailingInterrupts,
+    })
+  }
+
+  return {
+    isMultiRound,
+    preRoundInterrupts,
+    unassignedIssues,
+    rounds,
+    taskDurationById,
+  }
+}
+
+export function formatWaveDiagnosticText(wave: WaveLogItem): string {
+  const lines: string[] = []
+  const statusBadge = formatWaveStatusBadge(wave.status)
+  const wakeLabel = formatWakeKindLabel(wave.wakeKind)
+  const startedStr =
+    wave.startedAt > 0
+      ? new Date(wave.startedAt).toLocaleString('zh-CN', { hour12: false })
+      : '--'
+  const waveTitle = wave.wakeKind === 'incident' ? '突发异常' : `第 ${wave.waveNo} 波`
+  lines.push(
+    `【${waveTitle}】${startedStr} | ${statusBadge.label}${wakeLabel ? ` | ${wakeLabel}` : ''} | 会话 ${wave.epoch}`
+  )
+
+  const dur = resolveWaveDisplayDurations(wave, wave.endedAt ?? wave.updatedAt ?? Date.now())
+  const durParts = [`实际执行 ${formatDurationMs(dur.activeMs)}`]
+  if (dur.showWaitSpan) {
+    durParts.push(`含等待总跨度 ${formatDurationMs(dur.totalMs)}`)
+    durParts.push(`等待 ${formatDurationMs(dur.waitMs)}`)
+  }
+  if (wave.hudGateDurationMs > 0) {
+    durParts.push(`门禁 ${formatDurationMs(wave.hudGateDurationMs)}（${wave.hudGateRuns || 1}次）`)
+  }
+  lines.push(`耗时：${durParts.join(' · ')}`)
+
+  if ((wave.issues ?? []).length > 0) {
+    lines.push(`异常问题（${wave.issues.length}）：`)
+    for (const iss of wave.issues) {
+      const cat = formatIssueCategoryLabel(iss.category)
+      const snap = iss.snapshotPath ? ` [截图: ${iss.snapshotPath}]` : ''
+      const fc = iss.faultCode ? ` (${iss.faultCode})` : ''
+      lines.push(`- [${cat}][${iss.module}] ${iss.title}${fc}${iss.detail ? `：${iss.detail}` : ''}${snap}`)
+    }
+  } else {
+    lines.push('异常问题：无')
+  }
+
+  if ((wave.interrupts ?? []).length > 0) {
+    lines.push(`中断与重开（${wave.interrupts.length}）：`)
+    for (const intr of wave.interrupts) {
+      lines.push(`- ${formatInterruptEntryText(intr)}`)
+    }
+  }
+
+  const grouped = groupWaveByRounds(wave)
+  const formatTaskLine = (t: WaveTaskItem): string => {
+    const detailTexts = (t.detailGroups ?? []).map((g) => formatDetailGroupInline(g, true).text)
+    const bodyParts = [t.summary || t.title, ...detailTexts].filter(Boolean)
+    return `- [${t.module}] ${t.displayName} (${formatDurationMs(t.durationMs)})：${bodyParts.join('；')}`
+  }
+
+  if (grouped.isMultiRound) {
+    for (const r of grouped.rounds) {
+      lines.push(`第 ${r.roundIndex} 轮（${r.statusLabel} · ${formatDurationMs(r.roundDurationMs)}）：`)
+      for (const t of [...r.actionTasks, ...r.issueTasks, ...r.noopTasks]) {
+        lines.push(`  ${formatTaskLine(t)}`)
+      }
+    }
+  } else {
+    const part = partitionWaveTasks(wave)
+    if (part.actionTasks.length > 0) {
+      lines.push(`实质动作（${part.actionTasks.length}）：`)
+      for (const t of part.actionTasks) {
+        lines.push(formatTaskLine(t))
+      }
+    }
+    if (part.noopTasks.length > 0) {
+      lines.push(
+        `无事检视（${part.noopTasks.length} 项，共 ${formatDurationMs(part.noopTotalDurationMs)}）：`
+      )
+      for (const t of part.noopTasks) {
+        lines.push(formatTaskLine(t))
+      }
+    }
+  }
+
+  const nextHint = formatWaveNextStateHint(wave)
+  if (nextHint) {
+    lines.push(`后续状态：${nextHint}`)
+  }
+  return lines.join('\n')
 }

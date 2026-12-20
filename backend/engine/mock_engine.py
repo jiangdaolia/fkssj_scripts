@@ -2738,11 +2738,14 @@ class MockEngine:
                     ev for ev in queued_events if str(ev.get("module") or "") != "登录与连接"
                 ]
                 if gameplay_evts:
-                    wave_no = int(session.get("waveSeq", 0)) + 1
-                    session["waveSeq"] = wave_no
+                    wave_seq = int(session.get("waveSeq", 0)) + 1
+                    session["waveSeq"] = wave_seq
                     recent_slice = gameplay_evts[-8:]
                     started_at = int(recent_slice[0].get("ts") or 0)
                     ended_at = int(recent_slice[-1].get("ts") or started_at)
+                    daily_wave_no = await self._sink.next_daily_wave_no(
+                        account_id, started_at_ms=started_at
+                    )
                     active_ms = max(1_200, min(180_000, ended_at - started_at + 1_200))
                     wave_tasks: list[dict[str, Any]] = []
                     wave_issues: list[dict[str, Any]] = []
@@ -2790,10 +2793,10 @@ class MockEngine:
                             )
                     await self._sink.upsert_wave_log(
                         account_id,
-                        wave_id=f"{epoch}:mock-w{wave_no}",
+                        wave_id=f"{epoch}:mock-w{wave_seq}",
                         epoch=epoch,
-                        wave_no=wave_no,
-                        wake_kind="regular" if wave_no > 1 else "cold_start",
+                        wave_no=daily_wave_no,
+                        wake_kind="regular" if wave_seq > 1 else "cold_start",
                         status="completed_with_issues" if wave_issues else "completed",
                         started_at=started_at,
                         ended_at=max(started_at + active_ms, ended_at),

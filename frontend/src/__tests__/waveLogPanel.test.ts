@@ -13,7 +13,11 @@ import {
   applyRefreshedWaveHeadPage,
   createInitialWaveStreamState,
   flushBufferedWavesToTop,
+  formatDetailGroupInline,
   formatDurationMs,
+  formatWaveDiagnosticText,
+  formatWaveStatusBadge,
+  groupWaveByRounds,
   partitionWaveTasks,
   resolveWaveDisplayDurations,
 } from '../engine/waveLogDomain'
@@ -148,6 +152,19 @@ function makeSampleWave(overrides: Partial<WaveLogItem> = {}): WaveLogItem {
         kind: 'action',
         title: '生产建筑排产完成',
         summary: '原地连搓秒产 17 件 · 长耗时入队 4 槽',
+        detailGroups: [
+          {
+            label: '秒产',
+            items: [
+              { name: '木板', count: 12 },
+              { name: '绳子', count: 5 },
+              { name: '布料', count: 4 },
+              { name: '玻璃', count: 3 },
+              { name: '铁钉', count: 2 },
+              { name: '齿轮', count: 1 },
+            ],
+          },
+        ],
       },
       {
         taskId: 'island.farm:replant',
@@ -306,6 +323,36 @@ describe('波次执行日志纯领域逻辑与 API 契约 (waveLogDomain)', () =
     expect(dur.showWaitSpan).toBe(true)
   })
 
+  it('detailGroups 默认截断前 5 项、重开状态徽标为非告警 info，且复制诊断输出完整全量明细', () => {
+    const wave = makeSampleWave()
+    const grp = wave.tasks[0].detailGroups![0]
+    const collapsed = formatDetailGroupInline(grp, false)
+    expect(collapsed.truncated).toBe(true)
+    expect(collapsed.text).toContain('木板×12')
+    expect(collapsed.text).toContain('铁钉×2')
+    expect(collapsed.text).not.toContain('齿轮×1')
+    expect(collapsed.text).toContain('等共 6 项')
+
+    const expanded = formatDetailGroupInline(grp, true)
+    expect(expanded.truncated).toBe(false)
+    expect(expanded.text).toContain('齿轮×1')
+
+    expect(formatWaveStatusBadge('restarted_completed').tone).toBe('info')
+
+    const grouped = groupWaveByRounds(wave)
+    expect(grouped.isMultiRound).toBe(true)
+    expect(grouped.rounds).toHaveLength(2)
+    expect(grouped.rounds[0].statusLabel).toBe('退让中断')
+    expect(grouped.rounds[1].noopTasks).toHaveLength(2)
+
+    const diag = formatWaveDiagnosticText(wave)
+    expect(diag).toContain('第 5 波')
+    expect(diag).toContain('实际执行 42秒')
+    expect(diag).toContain('含等待总跨度 3分')
+    expect(diag).toContain('齿轮×1')
+    expect(diag).toContain('snap_museum_1.png')
+  })
+
   it('fetchWaveLogsWithGoneFallback 遇到 410 Gone 时剥离失效游标自动重置头页', async () => {
     const calls: string[] = []
     const fakeFetch = vi.fn(async (input: RequestInfo | URL) => {
@@ -356,18 +403,37 @@ describe('波次执行日志纯领域逻辑与 API 契约 (waveLogDomain)', () =
 describe('WaveLogPanel 与 LogDrawer 波次视图交互渲染', () => {
   it('WaveLogPanel 展示每波干了什么、执行与含等待耗时、问题与截图预览，并支持展开折叠的无事检视明细', async () => {
     const wave = makeSampleWave()
+    const prevEpochWave = makeSampleWave({
+      waveId: 'ep-0:w4',
+      seq: 4,
+      epoch: 'ep-0',
+      waveNo: 4,
+      status: 'completed',
+      roundsStarted: 1,
+      yieldCount: 0,
+      waitDurationMs: 0,
+      totalDurationMs: 12_000,
+      activeDurationMs: 12_000,
+      startedAt: 1_790_099_000_000,
+      endedAt: 1_790_099_012_000,
+      updatedAt: 1_790_099_012_000,
+      issues: [],
+      issueCount: 0,
+      interrupts: [],
+      tasks: [],
+    })
     const waveStream = applyInitialOrResetWavePage(
       createInitialWaveStreamState(),
       {
         success: true,
         protocol: 2,
         epoch: 'ep-1',
-        waves: [wave],
+        waves: [wave, prevEpochWave],
         nextCursor: null,
         liveCursor: 'w2:ep-1:1790100000000:5',
         hasMore: false,
-        availableFrom: wave.startedAt,
-        summary: { totalWaves: 1, issueWaves: 1, runningWaves: 0, avgActiveDurationMs: 42_000 },
+        availableFrom: prevEpochWave.startedAt,
+        summary: { totalWaves: 2, issueWaves: 1, runningWaves: 0, avgActiveDurationMs: 27_000 },
         modules: [{ module: '工厂', count: 1 }],
       },
       null,
@@ -401,15 +467,31 @@ describe('WaveLogPanel 与 LogDrawer 波次视图交互渲染', () => {
     expect(textBefore).toContain('第 5 波')
     expect(textBefore).toContain('执行 42秒')
     expect(textBefore).toContain('含等待 3分')
+    expect(textBefore).toContain('第 1 轮')
+    expect(textBefore).toContain('退让中断')
+    expect(textBefore).toContain('第 2 轮')
+    expect(textBefore).toContain('新会话启动')
     expect(textBefore).toContain('任务「博物馆探宝派遣」局部降级')
     expect(textBefore).toContain('人工退让 · 中断「生产建筑排产」 · 检测到键鼠活动')
     expect(textBefore).toContain('生产建筑排产')
-    expect(textBefore).toContain('原地连搓秒产 17 件 · 长耗时入队 4 槽')
-    expect(textBefore).toContain('其余 2 项检视无事（共 2.7秒）')
+    expect(textBefore).toContain('木板×12')
+    expect(textBefore).toContain('等共 6 项')
+    expect(textBefore).not.toContain('齿轮×1')
+    expect(textBefore).toContain('本轮其余 2 项检视无事（共 2.7秒）')
     // 折叠态下不直接展开无事检视任务详情
     expect(textBefore).not.toContain('暂无成熟地块与空地')
 
-    // 点击展开无事检视明细
+    // 点击「展开全部」查看超出 5 项的明细
+    const detailBtn = findElements(
+      root,
+      (el) => el.tag === 'button' && String(el.props.class || '').includes('wc-detail-toggle')
+    )[0]
+    expect(detailBtn).toBeDefined()
+    detailBtn.props.onClick()
+    await nextTick()
+    expect(collectText(root)).toContain('齿轮×1')
+
+    // 点击展开本轮无事检视明细
     const noopBtn = findElements(
       root,
       (el) => el.tag === 'button' && String(el.props.class || '').includes('wc-noop-toggle')
@@ -421,7 +503,6 @@ describe('WaveLogPanel 与 LogDrawer 波次视图交互渲染', () => {
     const textAfterExpand = collectText(root)
     expect(textAfterExpand).toContain('暂无成熟地块与空地')
     expect(textAfterExpand).toContain('距离下次领取还有 2 小时')
-    expect(textAfterExpand).toContain('干净主界面校验')
 
     // 点击「查看脱敏现场截图」渲染带安全 URL 的 img
     const snapBtn = findElements(

@@ -403,6 +403,16 @@ export type WaveStatus =
 
 export type WaveTaskKind = 'action' | 'noop' | 'issue'
 
+export interface WaveTaskDetailItem {
+  name: string
+  count: number
+}
+
+export interface WaveTaskDetailGroup {
+  label: string
+  items: WaveTaskDetailItem[]
+}
+
 export interface WaveTaskItem {
   taskId: string
   displayName: string
@@ -415,6 +425,7 @@ export interface WaveTaskItem {
   kind: WaveTaskKind
   title: string
   summary: string
+  detailGroups?: WaveTaskDetailGroup[]
   waitSummary?: string
   errorReason?: string
   gains?: GainItem[]
@@ -450,6 +461,7 @@ export interface WaveLogItem {
   waveId: string
   seq: number
   epoch: string
+  dayKey?: string
   waveNo: number
   wakeKind: WaveWakeKind
   status: WaveStatus

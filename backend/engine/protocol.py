@@ -232,6 +232,9 @@ class EngineSink:
     ) -> list[int]:
         return self._store.insert_events_batch(account_id, events)
 
+    async def next_daily_wave_no(self, account_id: int, *, started_at_ms: int) -> int:
+        return self._store.next_daily_wave_no(account_id, started_at_ms=started_at_ms)
+
     async def upsert_wave_log(
         self,
         account_id: int,

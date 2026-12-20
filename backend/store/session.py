@@ -164,6 +164,7 @@ CREATE TABLE IF NOT EXISTS wave_logs (
     wave_id TEXT NOT NULL,
     account_id INTEGER NOT NULL REFERENCES game_accounts(id) ON DELETE CASCADE,
     epoch TEXT NOT NULL,
+    day_key TEXT NOT NULL DEFAULT '',
     wave_no INTEGER NOT NULL DEFAULT 1,
     wake_kind TEXT NOT NULL DEFAULT 'regular',
     status TEXT NOT NULL DEFAULT 'running',
@@ -187,6 +188,9 @@ CREATE TABLE IF NOT EXISTS wave_logs (
 
 CREATE INDEX IF NOT EXISTS idx_wave_logs_account_started_seq
     ON wave_logs(account_id, started_at DESC, seq DESC);
+
+CREATE INDEX IF NOT EXISTS idx_wave_logs_account_day_no
+    ON wave_logs(account_id, day_key, wave_no DESC);
 
 CREATE TABLE IF NOT EXISTS redeem_codes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -640,6 +644,21 @@ class DatabaseSession:
                 if "module_states_json" not in daily_ledger_cols:
                     conn.execute(
                         "ALTER TABLE real_engine_daily_ledgers ADD COLUMN module_states_json TEXT NOT NULL DEFAULT '{}';"
+                    )
+
+                wave_cols = {
+                    str(r["name"])
+                    for r in conn.execute("PRAGMA table_info(wave_logs);").fetchall()
+                }
+                if "day_key" not in wave_cols:
+                    conn.execute(
+                        "ALTER TABLE wave_logs ADD COLUMN day_key TEXT NOT NULL DEFAULT '';"
+                    )
+                    conn.execute(
+                        """
+                        CREATE INDEX IF NOT EXISTS idx_wave_logs_account_day_no
+                            ON wave_logs(account_id, day_key, wave_no DESC);
+                        """
                     )
 
                 runtime_state_cols = {

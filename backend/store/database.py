@@ -366,6 +366,9 @@ class StateStore:
     ) -> list[int]:
         return self.runtime_events.insert_events_batch(account_id, events)
 
+    def next_daily_wave_no(self, account_id: int, *, started_at_ms: int) -> int:
+        return self.wave_logs.next_daily_wave_no(account_id, started_at_ms=started_at_ms)
+
     def upsert_wave_log(
         self,
         account_id: int,

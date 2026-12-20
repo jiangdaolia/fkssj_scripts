@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from datetime import datetime
 from typing import Any, Mapping, Sequence
 
-from backend.store.session import DatabaseSession, verify_or_bind_epoch_in_tx
+from backend.store.session import SHANGHAI_TZ, DatabaseSession, verify_or_bind_epoch_in_tx
 
 WAVE_LOG_RETENTION_MS = 72 * 3600 * 1000
 WAVE_LOG_DISPLAY_WINDOW_MS = 24 * 3600 * 1000
 WAVE_LOG_MAX_RETAINED_ROWS = 2000
+
+
+def _shanghai_day_key(ts_ms: int) -> str:
+    return datetime.fromtimestamp(int(ts_ms) / 1000.0, tz=SHANGHAI_TZ).strftime("%Y-%m-%d")
 
 
 def _normalize_modules(modules: Sequence[str] | None) -> list[str]:
@@ -40,14 +45,18 @@ def _row_to_wave_dict(row: sqlite3.Row) -> dict[str, Any]:
         payload = {}
 
     ended_raw = row["ended_at"]
+    started_val = int(row["started_at"])
+    raw_day_key = row["day_key"] if "day_key" in row.keys() else ""
+    day_key = str(raw_day_key or "").strip() or _shanghai_day_key(started_val)
     return {
         "waveId": str(row["wave_id"]),
         "seq": int(row["seq"]),
         "epoch": str(row["epoch"]),
+        "dayKey": day_key,
         "waveNo": int(row["wave_no"]),
         "wakeKind": str(row["wake_kind"]),
         "status": str(row["status"]),
-        "startedAt": int(row["started_at"]),
+        "startedAt": started_val,
         "endedAt": int(ended_raw) if ended_raw is not None else None,
         "updatedAt": int(row["updated_at"]),
         "activeDurationMs": int(row["active_duration_ms"]),
@@ -115,6 +124,23 @@ class WaveLogRepository:
                 (account_id, b_ts, b_ts, b_seq),
             )
 
+    def next_daily_wave_no(self, account_id: int, *, started_at_ms: int) -> int:
+        """按 Asia/Shanghai 自然日（锚定开始时刻）为单个角色档案分配连续波次编号；突发异常不占号。"""
+        day_key = _shanghai_day_key(int(started_at_ms))
+        with self._session.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT COALESCE(MAX(wave_no), 0) AS max_no
+                FROM wave_logs
+                WHERE account_id = ?
+                  AND day_key = ?
+                  AND wake_kind != 'incident';
+                """,
+                (account_id, day_key),
+            ).fetchone()
+        max_no = int(row["max_no"]) if row is not None and row["max_no"] is not None else 0
+        return max_no + 1
+
     def upsert_wave_log(
         self,
         account_id: int,
@@ -140,6 +166,7 @@ class WaveLogRepository:
         modules: Sequence[str] | None = None,
         payload: Mapping[str, Any] | None = None,
         allow_bind_epoch: bool = False,
+        day_key: str | None = None,
     ) -> int:
         clean_wave_id = str(wave_id or "").strip()
         if not clean_wave_id:
@@ -148,6 +175,9 @@ class WaveLogRepository:
         norm_modules = _normalize_modules(modules)
         modules_json = json.dumps(norm_modules, ensure_ascii=False)
         payload_json = json.dumps(dict(payload or {}), ensure_ascii=False)
+        resolved_wake = str(wake_kind or "regular")
+        resolved_wave_no = 0 if resolved_wake == "incident" else max(1, int(wave_no))
+        resolved_day_key = str(day_key or "").strip() or _shanghai_day_key(int(started_at))
 
         with self._session.transaction() as conn:
             if not verify_or_bind_epoch_in_tx(
@@ -157,15 +187,16 @@ class WaveLogRepository:
             conn.execute(
                 """
                 INSERT INTO wave_logs (
-                    wave_id, account_id, epoch, wave_no, wake_kind, status,
+                    wave_id, account_id, epoch, day_key, wave_no, wake_kind, status,
                     started_at, ended_at, updated_at,
                     active_duration_ms, total_duration_ms, wait_duration_ms, hud_gate_duration_ms,
                     rounds_started, yield_count, pause_count,
                     action_count, noop_count, issue_count,
                     modules_json, payload_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(account_id, wave_id) DO UPDATE SET
                     epoch = excluded.epoch,
+                    day_key = excluded.day_key,
                     wave_no = excluded.wave_no,
                     wake_kind = excluded.wake_kind,
                     status = excluded.status,
@@ -189,8 +220,9 @@ class WaveLogRepository:
                     clean_wave_id,
                     account_id,
                     str(epoch),
-                    max(1, int(wave_no)),
-                    str(wake_kind or "regular"),
+                    resolved_day_key,
+                    resolved_wave_no,
+                    resolved_wake,
                     str(status or "running"),
                     int(started_at),
                     int(ended_at) if ended_at is not None else None,

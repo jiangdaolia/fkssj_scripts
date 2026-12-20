@@ -161,6 +161,10 @@ class _ActionTaskUnit(AutonomousTaskUnit):
                 status="success",
                 title="生产建筑排产完成",
                 desc="原地连搓秒产 5 件 · 长耗时入队 2 槽",
+                meta={
+                    "instantCrafted": {"木板": 3, "绳子": 2},
+                    "longQueued": {"布料": 2},
+                },
             ),
         )
 
@@ -457,6 +461,10 @@ async def test_real_engine_wave_log_records_actions_noops_issues_and_durations(
     assert tasks_by_id["island.factory:produce"]["kind"] == "action"
     assert tasks_by_id["island.factory:produce"]["durationMs"] == 10_000
     assert "秒产 5 件" in tasks_by_id["island.factory:produce"]["summary"]
+    assert tasks_by_id["island.factory:produce"]["detailGroups"] == [
+        {"label": "秒产", "items": [{"name": "木板", "count": 3}, {"name": "绳子", "count": 2}]},
+        {"label": "入队", "items": [{"name": "布料", "count": 2}]},
+    ]
 
     assert tasks_by_id["island.farm:replant"]["kind"] == "noop"
     assert tasks_by_id["island.farm:replant"]["durationMs"] == 2_000
@@ -546,7 +554,75 @@ async def test_real_engine_wave_log_merges_human_yield_restart_and_separates_wai
     assert wave["waitDurationMs"] >= 15_000
     assert wave["totalDurationMs"] >= wave["activeDurationMs"] + 15_000
 
+    # Q8：纯人工退让重开且 0 故障完成的波次不计入异常波次，也不出现在 issues_only 筛选中
+    assert wave_resp["summary"]["issueWaves"] == 0
+    iss_only = store.query_wave_logs(aid, issues_only=True)
+    assert iss_only is not None
+    assert iss_only["waves"] == []
+
     await engine.stop(aid)
+
+
+def test_wave_logs_daily_continuous_numbering_cross_midnight_and_incident_non_consuming(
+    tmp_path: Path,
+) -> None:
+    """Q5 & Q9：同日跨 epoch 连续编号、跨 Asia/Shanghai 午夜归 1、突发异常不占号。"""
+    # 2026-12-20 23:59:40 +08:00 = 1797782380000 ms
+    ts_day1_a = 1_797_782_000_000  # 23:53:20 +08:00
+    ts_day1_b = 1_797_782_380_000  # 23:59:40 +08:00 (跨午夜波次开始于 Day 1)
+    ts_day2_a = 1_797_782_410_000  # 00:00:10 +08:00 (次日 Day 2)
+
+    store = StateStore(tmp_path / "daily_no.db", clock=lambda: ts_day2_a)
+    aid = _create_account(store)
+    store.activate_account_epoch(aid, "ep-1")
+
+    no1 = store.next_daily_wave_no(aid, started_at_ms=ts_day1_a)
+    assert no1 == 1
+    store.upsert_wave_log(
+        aid,
+        wave_id="ep-1:w1",
+        epoch="ep-1",
+        wave_no=no1,
+        wake_kind="cold_start",
+        status="completed",
+        started_at=ts_day1_a,
+        ended_at=ts_day1_a + 10_000,
+        updated_at=ts_day1_a + 10_000,
+    )
+
+    # 突发异常（wake_kind=incident）不占用波次编号
+    store.upsert_wave_log(
+        aid,
+        wave_id="ep-1:incident-1",
+        epoch="ep-1",
+        wave_no=99,
+        wake_kind="incident",
+        status="circuit_breaker",
+        started_at=ts_day1_a + 20_000,
+        ended_at=ts_day1_a + 20_000,
+        updated_at=ts_day1_a + 20_000,
+        issue_count=1,
+    )
+
+    # 同日重启进入新 epoch：继续编为第 2 波，不回退为第 1 波
+    store.activate_account_epoch(aid, "ep-2")
+    no2 = store.next_daily_wave_no(aid, started_at_ms=ts_day1_b)
+    assert no2 == 2
+    store.upsert_wave_log(
+        aid,
+        wave_id="ep-2:w1",
+        epoch="ep-2",
+        wave_no=no2,
+        wake_kind="cold_start",
+        status="completed",
+        started_at=ts_day1_b,
+        ended_at=ts_day2_a - 5_000,  # 跨午夜结束，仍按开始时刻归 Day 1
+        updated_at=ts_day2_a - 5_000,
+    )
+
+    # 次日 00:00:10 开始的新波次重新从第 1 波起算
+    no_day2 = store.next_daily_wave_no(aid, started_at_ms=ts_day2_a)
+    assert no_day2 == 1
 
 
 def test_wave_log_tracker_deduplicates_task_degradation_preserving_snapshot() -> None:
