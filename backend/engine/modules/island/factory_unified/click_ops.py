@@ -212,6 +212,17 @@ class _FactoryRingNavigator:
             self.ctx, nxt_frame, fac.FACTORY_TITLE_ROI, roi_name="factory_title"  # type: ignore[arg-type]
         )
         official_name, level, raw_title = fac.parse_factory_title(title_lines)
+        if official_name is None:
+            nxt_frame, official_name, level, raw_title = (
+                fac._recapture_factory_title_once_if_needed_fac(
+                    self.ctx,
+                    nxt_frame,
+                    official_name,
+                    level,
+                    raw_title,
+                    shortage_label="stage3_6_shortage_modal_close",
+                )
+            )
         self.frame = nxt_frame
         self.building = official_name
         self.level = level

@@ -1834,6 +1834,43 @@ def _step_factory_ring_common(
     return stepped
 
 
+FACTORY_TITLE_RECAPTURE_DELAY_S: float = 0.5
+
+
+def _is_live_title_recapture_allowed_fac(
+    ctx: TaskExecutionContext | CycleContext,
+) -> bool:
+    """仅在实机活跃时钟且非离线固定 `_frames` 夹具时启用标题首帧失败后的 0.5s 复拍兜底。"""
+    ports = getattr(ctx, "ports", None)
+    if ports is None:
+        return False
+    if hasattr(ports.window, "_frames"):
+        return False
+    return not bool(getattr(ports.clock, "is_virtual", False))
+
+
+def _recapture_factory_title_once_if_needed_fac(
+    ctx: TaskExecutionContext | CycleContext,
+    frame: CapturedFrame,
+    official_name: str | None,
+    level: int | None,
+    raw_title: str,
+    *,
+    shortage_label: str = "stage_shortage_modal_close",
+) -> tuple[CapturedFrame, str | None, int | None, str]:
+    """标题首帧识别失败且处于实机活跃时钟时，短等 0.5s 待收获浮字飘散并复拍 1 帧。"""
+    if official_name is not None or not _is_live_title_recapture_allowed_fac(ctx):
+        return frame, official_name, level, raw_title
+    sleep_interruptible(ctx, FACTORY_TITLE_RECAPTURE_DELAY_S)  # type: ignore[arg-type]
+    retry_frame = capture_frame(ctx)  # type: ignore[arg-type]
+    _dismiss_shortage_modal_fac(ctx, retry_frame, label=shortage_label)
+    retry_lines = ocr_roi(
+        ctx, retry_frame, FACTORY_TITLE_ROI, roi_name="factory_title"  # type: ignore[arg-type]
+    )
+    retry_official, retry_level, retry_raw = parse_factory_title(retry_lines)
+    return retry_frame, retry_official, retry_level, retry_raw
+
+
 def _open_start_factory_common(
     ctx: TaskExecutionContext | CycleContext,
     *,
@@ -1880,6 +1917,11 @@ def _open_start_factory_common(
             official_name, level, raw_title = parse_factory_title(title_lines)
             if official_name is not None or raw_title:
                 break
+
+    if official_name is None:
+        frame, official_name, level, raw_title = _recapture_factory_title_once_if_needed_fac(
+            ctx, frame, official_name, level, raw_title
+        )
 
     return frame, official_name, level, raw_title
 
@@ -2024,6 +2066,10 @@ def enter_factory_ring_to_building(
         _dismiss_shortage_modal_fac(ctx, frame)
         title_lines = ocr_roi(ctx, frame, FACTORY_TITLE_ROI, roi_name="factory_title")  # type: ignore[arg-type]
         official_name, level, raw_title = parse_factory_title(title_lines)
+        if official_name is None:
+            frame, official_name, level, raw_title = _recapture_factory_title_once_if_needed_fac(
+                ctx, frame, official_name, level, raw_title
+            )
         if official_name == target_official_name:
             return frame, level, raw_title, ""
         if official_name is None and not raw_title:
