@@ -204,7 +204,7 @@
         "orderReward": false,
         "blockedMaterials": [],
         "skipMetalOrders": false,
-        "stockThreshold": 0,
+        "stockThreshold": 10,
         "skipCropOrders": false,
         "skipProductionRequiredOrders": false,
         "minExp": 0,
@@ -3807,7 +3807,7 @@
               "min": 0,
               "max": 500,
               "precision": 0,
-              "tooltip": "提交前，每种所需材料的库存都必须严格大于此值，并足够支付订单；等于或低于阈值时跳过订单。0 表示不额外限制。比较的是提交前库存，不是提交后剩余；与原有条件同时检查，被过滤订单不再触发生产备料或求助。",
+              "tooltip": "提交后，每种所需材料的剩余库存都必须严格大于此值（例如默认 10 表示提交后至少剩余 11）；等于或低于阈值时留待手动提交且不触发排产备料。0 表示不额外限制（够交即提交）。",
               "ordinal": 76,
               "storage": "desiredConfig",
               "visibility": {
@@ -3818,11 +3818,11 @@
                   }
                 ]
               },
-              "default": 0,
+              "default": 10,
               "search": {
                 "label": "库存阈值",
                 "breadcrumb": "基地 › 居民需求",
-                "text": "库存阈值 基地 › 居民需求 提交前,每种所需材料的库存都必须严格大于此值,并足够支付订单;等于或低于阈值时跳过订单。0 表示不额外限制。比较的是提交前库存,不是提交后剩余;与原有条件同时检查,被过滤订单不再触发生产备料或求助。 island.resident.stockthreshold"
+                "text": "库存阈值 基地 › 居民需求 提交后,每种所需材料的剩余库存都必须严格大于此值(例如默认 10 表示提交后至少剩余 11);等于或低于阈值时留待手动提交且不触发排产备料。0 表示不额外限制(够交即提交)。 island.resident.stockthreshold"
               }
             },
             {
