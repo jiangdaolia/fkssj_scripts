@@ -64,6 +64,12 @@ REWARDED_AD_ALLOWED_MODULE_IDS: tuple[str, ...] = (
 # 博物馆 4 小时循环探宝派遣模块：受 `island.museum.enabled` 与 4h/返航倒计时持久化冷却门控
 MUSEUM_ALLOWED_MODULE_IDS: tuple[str, ...] = ("island.museum",)
 
+# 英雄 & 藏品纯免费倒计时领取模块：受各自纯免费开关与实测倒计时持久化冷却门控（Issue #196）
+FREE_RECRUIT_ALLOWED_MODULE_IDS: tuple[str, ...] = (
+    "hero.recruit",
+    "antique.recruit",
+)
+
 # 主线闯关免费挂机奖励（5h±20% 固定周期冷却）：精准按任务级白名单放行，绝不顺带放开晚间任务或兑换码
 STAGE_AFK_ALLOWED_TASK_IDS: tuple[str, ...] = ("welfare.daily:idle_chest",)
 
@@ -332,6 +338,72 @@ def resolve_earliest_museum_due_ms(
     return min(candidates)
 
 
+def resolve_earliest_free_recruit_due_ms(
+    ctx: CycleContext | None,
+    *,
+    runtime_state: Mapping[str, Any] | None = None,
+    desired_config: Mapping[str, Any] | None = None,
+    now_ms: int | None = None,
+    allowed_module_ids: Sequence[str] | None = None,
+) -> int | None:
+    """读取英雄/藏品纯免费倒计时下一次最早计划唤醒时间戳（仅计入已启用且被白名单放行的模块）。"""
+    from backend.engine.modules.antique.free_recruit import (
+        ANTIQUE_FREE_RECRUIT_MODULE_ID,
+        ANTIQUE_FREE_RECRUIT_TASK_ID,
+        is_antique_free_recruit_enabled,
+    )
+    from backend.engine.modules.hero.free_recruit import (
+        HERO_FREE_RECRUIT_MODULE_ID,
+        HERO_FREE_RECRUIT_TASK_ID,
+        is_hero_free_recruit_enabled,
+        read_free_recruit_next_due_ms,
+    )
+
+    cfg = desired_config
+    if cfg is None and ctx is not None and isinstance(ctx.desired_config, Mapping):
+        cfg = ctx.desired_config
+    rt_map = runtime_state
+    if rt_map is None and ctx is not None and isinstance(ctx.runtime_state, Mapping):
+        rt_map = ctx.runtime_state
+
+    allowed_set = (
+        {str(m).strip() for m in allowed_module_ids if str(m).strip()}
+        if allowed_module_ids is not None
+        else None
+    )
+
+    module_specs = (
+        (HERO_FREE_RECRUIT_MODULE_ID, HERO_FREE_RECRUIT_TASK_ID, is_hero_free_recruit_enabled),
+        (ANTIQUE_FREE_RECRUIT_MODULE_ID, ANTIQUE_FREE_RECRUIT_TASK_ID, is_antique_free_recruit_enabled),
+    )
+    candidates: list[int] = []
+
+    for mod_id, task_id, is_enabled_fn in module_specs:
+        if allowed_set is not None and mod_id not in allowed_set:
+            continue
+        if isinstance(cfg, Mapping) and not is_enabled_fn(cfg):
+            continue
+
+        if ctx is not None:
+            raw_out = ctx.get_module_output(task_id)
+            due_out = _extract_positive_int(getattr(raw_out, "next_due_at_ms", None))
+            if due_out is not None:
+                candidates.append(due_out)
+
+        stored_due = read_free_recruit_next_due_ms(rt_map, mod_id)
+        if stored_due is not None:
+            candidates.append(stored_due)
+
+    if not candidates:
+        return None
+    if now_ms is not None:
+        future = [ts for ts in candidates if ts > int(now_ms)]
+        if future:
+            return min(future)
+        return None
+    return min(candidates)
+
+
 def resolve_earliest_idle_chest_due_ms(
     ctx: CycleContext | None,
     *,
@@ -390,6 +462,7 @@ def compute_shortest_production_wake_at_ms(
     farm_wakeup_delay_s: float = DEFAULT_FARM_WAKEUP_DELAY_S,
     factory_min_next_visit_at_ms: int | None = None,
     earliest_museum_ms: int | None = None,
+    earliest_free_recruit_ms: int | None = None,
     earliest_idle_chest_ms: int | None = None,
 ) -> tuple[int, str]:
     """根据工厂最短剩余生成时间（含最低 5 分钟循环底线）、农田独立成熟唤醒（第 1 波成熟 + 2 分钟）与保底时长计算下次循环唤醒时刻。
@@ -441,6 +514,11 @@ def compute_shortest_production_wake_at_ms(
         museum_target_ms = int(earliest_museum_ms)
         if museum_target_ms > now_i:
             candidates.append((museum_target_ms, "museum_due"))
+
+    if earliest_free_recruit_ms is not None and not isinstance(earliest_free_recruit_ms, bool):
+        recruit_target_ms = int(earliest_free_recruit_ms)
+        if recruit_target_ms > now_i:
+            candidates.append((recruit_target_ms, "free_recruit_due"))
 
     if earliest_idle_chest_ms is not None and not isinstance(earliest_idle_chest_ms, bool):
         idle_target_ms = int(earliest_idle_chest_ms)
@@ -550,6 +628,7 @@ __all__ = [
     "FACTORY_LOOP_GROUP_ID",
     "FACTORY_POST_COMPLETION_TRIGGERS",
     "FARM_LOOP_GROUP_ID",
+    "FREE_RECRUIT_ALLOWED_MODULE_IDS",
     "MUSEUM_ALLOWED_MODULE_IDS",
     "REWARDED_AD_ALLOWED_MODULE_IDS",
     "SINGLE_MODULE_LOOP_GROUPS",
@@ -566,6 +645,7 @@ __all__ = [
     "resolve_default_independent_group_wake_ms",
     "resolve_earliest_factory_claim_ms",
     "resolve_earliest_farm_mature_ms",
+    "resolve_earliest_free_recruit_due_ms",
     "resolve_earliest_idle_chest_due_ms",
     "resolve_earliest_museum_due_ms",
 ]
