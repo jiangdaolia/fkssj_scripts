@@ -2377,6 +2377,71 @@ def test_homeland_batch_max_iterations_cap_returns_incomplete_and_does_not_advan
     assert HomelandBatchResult is HomelandPhaseOutcome
 
 
+def test_homeland_batch_static_blue_board_flying_coins_false_positive_does_not_spin_80_iters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """回归：静态蓝棋子/家园币触发 flying_coins_active 假阳性时，经帧间静止校验与有界上限立即放行，绝不空转 80 轮零操作。"""
+    from backend.engine.modules.island import _homeland_vision
+    from backend.engine.modules.island._homeland_batch import HomelandBatchTimings
+
+    monkeypatch.setattr(_homeland_vision, "detect_flying_coins_animation", lambda _img: True)
+    icon_store = HomelandIconStore()
+    sim = HomelandE2ESimulator(
+        icon_store=icon_store,
+        board={
+            (4, 3): SimCell(kind="PRODUCER", name="咸鱼风干机", level=5, spawn_chain="fish_main"),
+        },
+        orders=[SimOrder(tray_index=0, items=[("生鱼片", 2)], reward=20)],
+        stamina=10,
+        coins=100,
+    )
+
+    tpl_store = VisionTemplateStore()
+    harness = build_contract_offline_context(
+        frames=[("init", synthesize_clean_hud_frame(tpl_store))],
+        registry=ModuleRegistry([]),
+        template_store=tpl_store,
+    )
+    harness.ctx.desired_config = {
+        "island": {
+            "homeland": {
+                "enabled": True,
+                "workshop": {
+                    "enabled": True,
+                    "autoCompose": True,
+                    "submitOrders": True,
+                    "staminaReserve": 0,
+                    "buyFree": False,
+                    "useCoins": False,
+                    "useStaminaBottles": False,
+                },
+            }
+        }
+    }
+    harness.ctx.post_click_settle_s = 0.0
+    sim.attach(harness)
+
+    task = IslandHomelandWorkshopTask(
+        icon_store=icon_store,
+        batch_timings=HomelandBatchTimings(
+            burst_tap_interval_s=0.0,
+            burst_settle_s=0.0,
+            drag_duration_s=0.0,
+            drag_gap_s=0.0,
+            merge_wave_settle_s=0.0,
+            order_submit_settle_s=0.0,
+            flying_coins_retry_s=0.0,
+            max_iterations=20,
+        ),
+    )
+    mod = IslandHomelandModule(workshop_task=task)
+    runner = StandaloneTaskRunner(registry=ModuleRegistry([mod]))
+    rep = asyncio.run(runner.run_task_unit(task, harness.ctx))
+    assert rep.ok is True
+    assert sim.orders_submitted_count >= 1, "静态蓝盘面误触发飞币检测不应阻断批量连点、合并与交单"
+    assert sim.coins >= 120
+
+
 def test_homeland_e2e_test_module_has_zero_skip_or_xfail_markers() -> None:
     """AST 守护：工坊端到端离线回放与契约测试文件严禁使用 skip / skipif / xfail 豁免。"""
     import ast

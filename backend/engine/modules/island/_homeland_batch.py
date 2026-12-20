@@ -111,6 +111,7 @@ class HomelandBatchTimings:
     max_iterations: int = 80
     max_no_progress_rounds: int = 3
     max_unknown_learns_per_round: int = 8
+    max_flying_coin_waits: int = 4
 
 
 HomelandBatchResult = HomelandPhaseOutcome
@@ -128,6 +129,7 @@ class _BatchRunState:
     learned_order_attempted: set[tuple[int, int, int]] = field(default_factory=set)
     evidences: list[ActionEvidence] = field(default_factory=list)
     no_progress_rounds: int = 0
+    consecutive_flying_coin_waits: int = 0
     latest_stamina: int | None = None
     latest_coins: int | None = None
     empty_cells: int = 0
@@ -1239,12 +1241,27 @@ async def run_homeland_workshop_batch_phase(
                 stop_reason="lost_workshop_anchors",
             )
 
-        # 4. 蓝色飞币粒子动画残留期等待后再稳定扫描
-        if snap.flying_coins_active:
+        # 4. 蓝色飞币粒子动画残留期等待后再稳定扫描（带连续等待上限 + 帧间静止放行，防静态蓝色家园币/棋子无限空转）
+        if snap.flying_coins_active and state.consecutive_flying_coin_waits < eff_timings.max_flying_coin_waits:
+            prev_bgr = state.cur_frame.frame_bgr
             if sleep_preemptible(ctx, eff_timings.flying_coins_retry_s):
                 return state.make_result(preempted=True, completed_cleanly=False, stop_reason="preempted")
-            state.cur_frame = capture_frame(ctx)
+            next_frame = capture_frame(ctx)
+            state.cur_frame = next_frame
+            frame_static = False
+            if prev_bgr.shape == next_frame.frame_bgr.shape and prev_bgr.shape[0] >= 1100 and prev_bgr.shape[1] >= 833:
+                roi_prev = prev_bgr[145:1100, 61:833]
+                roi_next = next_frame.frame_bgr[145:1100, 61:833]
+                mean_diff = float(np.abs(roi_prev.astype(np.int16) - roi_next.astype(np.int16)).mean())
+                frame_static = mean_diff < 2.0
+            if frame_static:
+                # 连续两帧飞行道与棋盘静止无粒子位移：判定为静态蓝色棋子/家园币，立即停止等待并正常执行
+                state.consecutive_flying_coin_waits = eff_timings.max_flying_coin_waits
+            else:
+                state.consecutive_flying_coin_waits += 1
             continue
+        if not snap.flying_coins_active:
+            state.consecutive_flying_coin_waits = 0
 
         # 5. 更新空位计数与网状格解锁记录
         if snap.board is not None:
@@ -1315,6 +1332,8 @@ async def run_homeland_workshop_batch_phase(
             cobweb_cache=eff_cache,
             timings=eff_timings,
         )
+        if plan.kind == "submit_order":
+            state.consecutive_flying_coin_waits = 0
         if preempted:
             return state.make_result(preempted=True, completed_cleanly=False, stop_reason="preempted")
 
