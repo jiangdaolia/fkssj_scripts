@@ -14,13 +14,23 @@ from backend.engine.core.contracts import (
     EligibilityView,
     EntryVerificationResult,
     TaskEligibilityStatus,
+    TaskOutcomeStatus,
 )
 from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS, FactStore
 from backend.engine.core.ledger import SharedResourceLedger
 from backend.engine.core.registry import ModuleRegistry
 from backend.engine.modules.island._floater_patrol import (
+    PATROL_EDGE_MAD_THRESHOLD,
+    PATROL_MAX_ROWS,
+    PATROL_STEP_H_PX,
+    PATROL_STEP_V_PX,
     SAFE_CENTER_PT,
+    SAFE_DRAG_X_MAX,
+    SAFE_DRAG_X_MIN,
+    SAFE_DRAG_Y_MAX,
+    SAFE_DRAG_Y_MIN,
     compute_micro_pan_drag,
+    compute_playfield_mad,
     needs_micro_pan_for_target,
 )
 from backend.engine.modules.island._supply_helpers import _STAGE1_CAMERA_RESET_KEY
@@ -305,11 +315,19 @@ def test_micro_pan_helpers_enforce_forbidden_and_buoy_button_margin() -> None:
     drag = compute_micro_pan_drag(440.0, 1270.0)
     assert drag is not None
     x1, y1, x2, y2 = drag
-    assert 220.0 <= x1 <= 660.0 and 220.0 <= x2 <= 660.0
-    assert 480.0 <= y1 <= 1160.0 and 480.0 <= y2 <= 1160.0
-    # 目标在下方 y=1270，拉向中心 y=720 时手指须向上拖 (y2 < y1)
-    assert y2 < y1
+    assert SAFE_DRAG_X_MIN <= x1 <= SAFE_DRAG_X_MAX and SAFE_DRAG_X_MIN <= x2 <= SAFE_DRAG_X_MAX
+    assert SAFE_DRAG_Y_MIN <= y1 <= SAFE_DRAG_Y_MAX and SAFE_DRAG_Y_MIN <= y2 <= SAFE_DRAG_Y_MAX
+    # 单轴正交拖拽防贴墙跨轴截断耦合：垂直优先时 x1 == x2 且手指向上拖 (y2 < y1)
+    assert x1 == x2 and y2 < y1
     assert compute_micro_pan_drag(SAFE_CENTER_PT[0], SAFE_CENTER_PT[1]) is None
+
+    # 安全拖拽盒边界严格与全部 10 类付费硬黑名单零交集
+    from backend.vision.calibration import DEFAULT_FORBIDDEN_CLICK_ZONES
+
+    for zone in DEFAULT_FORBIDDEN_CLICK_ZONES:
+        x_overlap = not (SAFE_DRAG_X_MAX < zone.x1 or SAFE_DRAG_X_MIN > zone.x2)
+        y_overlap = not (SAFE_DRAG_Y_MAX < zone.y1 or SAFE_DRAG_Y_MIN > zone.y2)
+        assert not (x_overlap and y_overlap), f"SAFE_DRAG box overlaps forbidden zone {zone.name}"
 
 
 def test_unconditional_15m_eligibility_ignores_full_warehouse() -> None:
@@ -353,22 +371,26 @@ async def test_full_pan_patrol_salvages_normal_buoy_forbidden_micro_pan_and_ad(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """端到端离线虚拟海域验证：装备厂复位、环海平移、微平移避黑名单、浮标两段点、激励广告领奖与离场清标。"""
+    """端到端离线虚拟海域验证：西北角归位、左上到右下小步幅S型全覆盖（含中腹内湾与四角）、微平移避黑名单回正、浮标两段点与激励广告。"""
     tpl_store = VisionTemplateStore()
     world = _VirtualPanSeaWorld(
         tpl_store,
         world_objects=[
-            # 1. 装备厂锚点内湾普通漂浮物（直接安全可点）
-            {"wx": 420.0, "wy": 680.0, "kind": "normal", "bgr": (40, 215, 240)},
-            # 2. 初始落入 shortage_modal_buy_diamond 投影区的漂浮物 -> 必须先微平移入中心再点击！
+            # 1. 西北角（左上角）普通漂浮物
+            {"wx": -20.0, "wy": 120.0, "kind": "normal", "bgr": (40, 215, 240)},
+            # 2. 东北角（右上角）白杆球形浮标 -> 首次点弹 👋 打捞，二次点圆钮后冒绿勾 ✔
+            {"wx": 920.0, "wy": 140.0, "kind": "buoy", "bgr": (235, 235, 245)},
+            # 3. 地图正中腹内湾普通漂浮物（旧版空心环海会漏扫，S型全覆盖必扫到）
+            {"wx": 440.0, "wy": 700.0, "kind": "normal", "bgr": (45, 130, 210)},
+            # 4. 初始落入 shortage_modal_buy_diamond 投影区的漂浮物 -> 必须先微平移入中心点击并自动回正！
             {"wx": 445.0, "wy": 1275.0, "kind": "normal", "bgr": (50, 80, 225)},
-            # 3. 东海白杆球形浮标 -> 首次点弹 👋 打捞，二次点圆钮后冒绿勾 ✔
-            {"wx": 880.0, "wy": 180.0, "kind": "buoy", "bgr": (235, 235, 245)},
-            # 4. 西海激励广告特殊漂浮物 -> 弹出看广告弹窗，经 RewardedAdPlayerService 看完自动领奖
-            {"wx": -80.0, "wy": 150.0, "kind": "ad_floater", "bgr": (60, 190, 250)},
+            # 5. 西南侧激励广告特殊漂浮物 -> 弹出看广告弹窗，经 RewardedAdPlayerService 看完自动领奖
+            {"wx": -40.0, "wy": 1250.0, "kind": "ad_floater", "bgr": (60, 190, 250)},
+            # 6. 东南角（右下角）普通漂浮物
+            {"wx": 930.0, "wy": 1310.0, "kind": "normal", "bgr": (220, 120, 40)},
         ],
         bounds_x=(-500.0, 500.0),
-        bounds_y=(-650.0, 650.0),
+        bounds_y=(-600.0, 600.0),
     )
     ctx, bundle, store = _build_ctx_with_world(tmp_path, world)
 
@@ -403,10 +425,29 @@ async def test_full_pan_patrol_salvages_normal_buoy_forbidden_micro_pan_and_ad(
     assert len(ad_watch_calls) == 1
     assert all(obj.get("checked") is True for obj in world.world_objects)
 
-    # 严格零滚轮、必须发生过微平移与环海拖拽、绝未裸点黑名单区 (445, 1275)
-    assert any("micro_pan" in d[4] for d in world.drag_log)
-    assert any("patrol_" in d[4] for d in world.drag_log)
+    # 校验 S 型拓扑：先归位西北角 -> 多行东/西往复 + 向下换行 -> 严守小步幅上限与微平移回正
+    labels = [d[4] for d in world.drag_log]
+    assert any("patrol_home_north_" in lbl for lbl in labels)
+    assert any("patrol_home_west_" in lbl for lbl in labels)
+    assert any("patrol_r0_east_" in lbl for lbl in labels)
+    assert any("patrol_r1_west_" in lbl for lbl in labels)
+    assert any("_down_" in lbl for lbl in labels)
+    assert any("micro_pan_to_safe_center" in lbl for lbl in labels)
+    assert any("micro_pan_restore_" in lbl for lbl in labels)
     assert not any(315.0 <= x <= 585.0 and 1215.0 <= y <= 1350.0 for x, y, _ in world.click_log)
+
+    # 所有 S 型巡航单步拖拽幅度均不超过小步幅阈值（防止跳过四边 HUD 图标遮挡区）
+    for x1, y1, x2, y2, lbl in world.drag_log:
+        if "patrol_r" in lbl and ("_east_" in lbl or "_west_" in lbl):
+            assert abs(x2 - x1) <= PATROL_STEP_H_PX + 1e-6
+            assert abs(y2 - y1) <= 1e-6
+        elif "patrol_r" in lbl and "_down_" in lbl:
+            assert abs(y2 - y1) <= PATROL_STEP_V_PX + 1e-6
+            assert abs(x2 - x1) <= 1e-6
+
+    # 事件元数据须包含 S 型行数统计（>= 3 行覆盖全高）
+    assert draft.event is not None
+    assert int(draft.event.meta.get("rowsSwept", 0)) >= 3
 
     # 校验正交证据涵盖普通、浮标两段点与激励广告三类
     kinds = {ev.kind for ev in draft.action_evidences}
@@ -419,6 +460,144 @@ async def test_full_pan_patrol_salvages_normal_buoy_forbidden_micro_pan_and_ad(
     assert ctx.get_module_output(_STAGE1_CAMERA_RESET_KEY) is False
     rt = store.get_real_engine_runtime_state(ctx.account_id)
     assert rt["floaterNextDueAt"] == draft.wake_at_ms
+
+
+def test_playfield_mad_suppresses_small_wave_shimmer_and_detects_real_pan() -> None:
+    """低通高斯平滑后，静止海面细浪闪烁保持在撞边阈值以下，真实平移显著高于阈值。"""
+    tpl_store = VisionTemplateStore()
+    world = _VirtualPanSeaWorld(
+        tpl_store,
+        world_objects=[],
+        bounds_x=(-500.0, 500.0),
+        bounds_y=(-500.0, 500.0),
+    )
+    frame_a = world.render().frame_bgr
+    # 模拟静止撞墙帧上的随机细白海浪闪烁（若干 18x3 白色短横线）
+    frame_shimmer = frame_a.copy()
+    for lx, ly in ((220, 420), (360, 560), (540, 700), (410, 920), (620, 1140), (280, 1220)):
+        cv2.line(frame_shimmer, (lx, ly), (lx + 18, ly), (240, 240, 240), 2)
+    assert compute_playfield_mad(frame_a, frame_shimmer) < PATROL_EDGE_MAD_THRESHOLD
+
+    # 模拟真实单步水平平移 280px
+    world.handle_drag(590.0, 820.0, 310.0, 820.0, label="test_pan")
+    frame_moved = world.render().frame_bgr
+    assert compute_playfield_mad(frame_a, frame_moved) >= PATROL_EDGE_MAD_THRESHOLD
+
+    # 异常极小帧不抛 cv2.error，安全返回 0.0
+    tiny = np.zeros((100, 100, 3), dtype=np.uint8)
+    assert compute_playfield_mad(tiny, tiny) == 0.0
+
+
+@pytest.mark.asyncio
+async def test_wall_micro_pan_prevents_south_oscillation_and_salvages_corner_safe_target(
+    tmp_path: Path,
+) -> None:
+    """PR #241 双轴审查回归：
+    1. 贴北墙非禁区角落目标在微平移撞墙后不跳过，安全直点打捞且不引入北墙南偏；
+    2. 贴南墙且落入付费黑名单投影区的目标微平移撞墙后不累加伪垂直回正，绝不触发南墙多行振荡。
+    """
+    tpl_store = VisionTemplateStore()
+    world = _VirtualPanSeaWorld(
+        tpl_store,
+        world_objects=[
+            # 贴北墙非禁区目标：cam_y=-200 时 sy=255（<= _SAFE_TOP_LIMIT_Y=260，会先试向北微平移并撞北墙）
+            {"wx": 450.0, "wy": 55.0, "kind": "normal", "bgr": (40, 215, 240)},
+            # 贴南墙付费黑名单目标：cam_y=+200 时 sy=1275（且 bounds_x=(-40,40) 下全程落入 shortage_modal_buy_diamond x∈[315,585]）
+            {"wx": 450.0, "wy": 1475.0, "kind": "normal", "bgr": (50, 80, 225)},
+        ],
+        bounds_x=(-40.0, 40.0),
+        bounds_y=(-200.0, 200.0),
+    )
+    ctx, _bundle, _store = _build_ctx_with_world(tmp_path, world)
+    unit = IslandFloaterModule().task_units()[0]
+    draft = await unit.execute(
+        ctx,
+        entry=EntryVerificationResult(
+            verified=True, target_name="island.floater:scan", skipped_in_place=True
+        ),
+    )
+    # 1. 北墙贴边非禁区目标必须安全直点打捞成功；南墙付费黑名单目标绝不被裸点
+    assert world.world_objects[0].get("checked") is True
+    assert world.world_objects[1].get("checked") is not True
+    assert not any(315.0 <= x <= 585.0 and 1215.0 <= y <= 1350.0 for x, y, _ in world.click_log)
+
+    # 2. 南墙撞墙后绝不反向回正拉离南墙引发振荡：总行数远小于 PATROL_MAX_ROWS
+    assert draft.event is not None
+    rows_swept = int(draft.event.meta.get("rowsSwept", 0))
+    assert 2 <= rows_swept < PATROL_MAX_ROWS
+    assert not any("micro_pan_restore_y_" in d[4] for d in world.drag_log)
+
+
+@pytest.mark.asyncio
+async def test_homing_abort_never_reports_verified_noop_or_writes_cooldown(
+    tmp_path: Path,
+) -> None:
+    """PR #241 双轴审查回归：Phase 1 归位阶段采帧中断或退回失败时，0 视口扫描严禁误报 no_floater_detected 或写入 15m 冷却。"""
+    tpl_store = VisionTemplateStore()
+    world = _VirtualPanSeaWorld(
+        tpl_store,
+        world_objects=[],
+        bounds_x=(-300.0, 300.0),
+        bounds_y=(-300.0, 300.0),
+    )
+    ctx, bundle, store = _build_ctx_with_world(tmp_path, world)
+
+    # 装备厂复位 + 初始 anchor_frame 正常，进入 Phase 1 home_north 首次采帧即抛出异常
+    call_count = {"n": 0}
+    orig_render = world.render
+
+    def _fail_in_homing() -> CapturedFrame:
+        call_count["n"] += 1
+        # reset_stage1_equip_camera 需 2 帧 + anchor_frame 1 帧，第 4 帧进入 home_north 时失帧
+        if call_count["n"] >= 4:
+            raise RuntimeError("capture_lost_during_homing")
+        return orig_render()
+
+    bundle.window.capture_frame = _fail_in_homing  # type: ignore[method-assign]
+
+    unit = IslandFloaterModule().task_units()[0]
+    draft = await unit.execute(
+        ctx,
+        entry=EntryVerificationResult(
+            verified=True, target_name="island.floater:scan", skipped_in_place=True
+        ),
+    )
+    assert draft.verified_noop is False
+    assert draft.unmet_goal_without_progress is True
+    assert draft.wake_at_ms is None
+    res = ctx.get_module_output("island.floater")
+    assert res is not None and res.skipped_reason == "frame_capture_lost"
+    rt = store.get_real_engine_runtime_state(ctx.account_id)
+    assert rt.get("floaterNextDueAt") is None
+
+
+@pytest.mark.asyncio
+async def test_preempt_during_homing_exits_cleanly_and_invalidates_camera(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR #241 双轴审查回归：Phase 1 归位途中触发软抢占应立即退出、停流并清理视口复位标记。"""
+    tpl_store = VisionTemplateStore()
+    world = _VirtualPanSeaWorld(
+        tpl_store,
+        world_objects=[],
+        bounds_x=(-500.0, 500.0),
+        bounds_y=(-500.0, 500.0),
+    )
+    ctx, bundle, _store = _build_ctx_with_world(tmp_path, world)
+    monkeypatch.setattr(ctx, "should_preempt", lambda: len(world.drag_log) >= 1)
+
+    unit = IslandFloaterModule().task_units()[0]
+    draft = await unit.execute(
+        ctx,
+        entry=EntryVerificationResult(
+            verified=True, target_name="island.floater:scan", skipped_in_place=True
+        ),
+    )
+    assert draft.status is TaskOutcomeStatus.PREEMPTED
+    assert len(world.drag_log) == 1
+    assert bundle.window.is_streaming() is False
+    assert ctx.get_module_output(_STAGE1_CAMERA_RESET_KEY) is False
 
 
 @pytest.mark.asyncio

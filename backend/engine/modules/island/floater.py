@@ -4,8 +4,9 @@
 - 归属九大玩法域 `island`，以自身一等能力键 `island.floater` 参与 `island:采集` 与「资源」复合能力聚合；
 - 作为扁平调度自治任务单元 `island.floater:scan`（`P3`, `preemptible=True`, `leaves_clean_hud=False`），
   开启 `gather.floater` 后每 15 分钟冷却到期即无条件执行全外海巡航打捞（不再因基础原料满仓跳过，避免遗漏宝箱/浮标/广告浮物）；
-- 实机经装备厂确定性复位后沿北 → 东 → 南 → 西顺时针外海环线分步安全拖拽平移（严禁滚轮缩放），
-  并结合全海面孤立漂浮物检测、微平移避 10 类付费硬黑名单与四态打捞闭环（绿勾、白杆浮标两段点、免费/激励广告领奖、误触退回）；
+- 实机经装备厂确定性复位后先快速归位至西北角（左上角），随后沿左上到右下小步幅 S 型（蛇形往复行）
+  全图覆盖平移（严禁滚轮缩放，针对四边 HUD 图标遮挡保留高重叠率，每步滑完截一帧即判别），
+  并结合全海面孤立漂浮物检测、微平移避 10 类付费硬黑名单（打捞后自动回正防行漂移）与四态打捞闭环；
 - 严禁在 `frames_processed == 0` 时误报 `verified_noop_reason="no_floater_detected"`，
   任何退出路径必停流并在镜头平移后调用 `invalidate_stage1_camera_reset`。
 """
@@ -237,26 +238,38 @@ class IslandFloaterScanTask(BaseAutonomousTask):
                 resume_context={
                     "framesProcessed": patrol.frames_processed,
                     "viewportsVisited": patrol.viewports_visited,
+                    "rowsSwept": patrol.rows_swept,
                     "floatersClicked": patrol.floaters_clicked,
                 },
             )
 
-        # ADR-0033：0 帧采集严禁伪装为 no_floater_detected，必须诚实拦截暴露故障
-        if patrol.frames_processed == 0:
+        # ADR-0033：0 帧采集、0 视口扫描或归位/巡航中途异常中止严禁伪装为 no_floater_detected 或写入 15m 冷却
+        if patrol.frames_processed == 0 or patrol.viewports_visited == 0 or bool(patrol.aborted_reason):
+            skip_reason = (
+                "no_frames_captured"
+                if patrol.frames_processed == 0
+                else (patrol.aborted_reason or "patrol_aborted_no_viewport")
+            )
             res = FloaterScanResult(
                 enabled=True,
-                scanned=False,
-                frames_processed=0,
-                floaters_detected=0,
-                floaters_clicked=0,
-                skipped_reason="no_frames_captured",
+                scanned=patrol.viewports_visited > 0,
+                frames_processed=patrol.frames_processed,
+                floaters_detected=patrol.floaters_detected,
+                floaters_clicked=patrol.floaters_clicked,
+                skipped_reason=skip_reason,
             )
             self._record_result(ctx, res)
+            if patrol.floaters_clicked > 0:
+                return TaskExecutionDraft.completed(
+                    finish_scope=FinishScope.CYCLE,
+                    claimed_made_progress=True,
+                    action_evidences=patrol.evidences,
+                )
             return TaskExecutionDraft.completed(
                 finish_scope=FinishScope.CYCLE,
                 claimed_made_progress=False,
                 unmet_goal_without_progress=True,
-                no_change_attempts=1,
+                no_change_attempts=max(1, patrol.no_change_attempts),
             )
 
         # 检测到目标并尝试点击但全部无变化 -> 假阳性拦截，不写 15m 冷却，不标 made_progress=True
@@ -320,7 +333,9 @@ class IslandFloaterScanTask(BaseAutonomousTask):
             detail_parts.append(f"含浮标 {patrol.buoys_salvaged} 个")
         if patrol.ad_floaters_claimed > 0:
             detail_parts.append(f"含激励广告 {patrol.ad_floaters_claimed} 次")
-        if patrol.viewports_visited > 1:
+        if patrol.rows_swept > 0:
+            detail_parts.append(f"S型覆盖 {patrol.rows_swept} 行 / {patrol.viewports_visited} 视口")
+        elif patrol.viewports_visited > 1:
             detail_parts.append(f"巡航 {patrol.viewports_visited} 个海面视口")
 
         return TaskExecutionDraft.waiting_schedule(
@@ -341,6 +356,7 @@ class IslandFloaterScanTask(BaseAutonomousTask):
                     "floatersDetected": patrol.floaters_detected,
                     "buoysSalvaged": patrol.buoys_salvaged,
                     "adFloatersClaimed": patrol.ad_floaters_claimed,
+                    "rowsSwept": patrol.rows_swept,
                     "viewportsVisited": patrol.viewports_visited,
                     "framesProcessed": patrol.frames_processed,
                 },
