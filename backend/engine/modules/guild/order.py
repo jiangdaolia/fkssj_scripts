@@ -40,10 +40,10 @@ from backend.engine.core.contracts import (
 )
 from backend.engine.modules.island._fulfillment_helpers import (
     RED_BACK_PT,
+    build_demand_recheck_waiting_draft,
     clear_consumer_demands,
     compute_consumer_forbidden_items,
     record_consumer_stock_spent,
-    resolve_demand_recheck_cooldown_ms,
     set_consumer_demands,
 )
 from backend.engine.modules.island._supply_helpers import live_now_ms
@@ -663,19 +663,12 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
             )
 
         if pending_needed_totals:
-            cooldown_ms = resolve_demand_recheck_cooldown_ms(ctx.desired_config)
-            wake_at_ms = live_now_ms(ctx) + cooldown_ms
-            cooldown_min = max(1, (cooldown_ms + 59_999) // 60_000)
-            return TaskExecutionDraft.waiting_schedule(
-                wake_at_ms,
-                persistent=False,
-                wait_summary=(
-                    f"高优需求按表礼让，约 {cooldown_min} 分钟后重检"
-                    if yielded_stop
-                    else f"物资不足已登记模块需求表，约 {cooldown_min} 分钟后重检"
-                ),
+            return build_demand_recheck_waiting_draft(
+                ctx,
+                yielded=yielded_stop,
+                wrote_demand_table=bool(gr["decompose_shortage_to_factory"]),
                 claimed_made_progress=made_progress,
-                action_evidences=tuple(action_evidences),
+                action_evidences=action_evidences,
                 event=task_event,
             )
 
@@ -775,7 +768,11 @@ class GuildOrderModule(BaseGameplayModule):
         elif guild is not None and guild.skipped_reason:
             sec_status = f"本轮跳过：{guild.skipped_reason}"
         elif guild is not None and guild.unmet_demands:
-            sec_status = "已登记模块需求表，等待定时重检"
+            sec_status = (
+                "物资不足（未启用需求写表），等待定时重检"
+                if guild.shortage_blocked_by_aid
+                else "已登记模块需求表，等待定时重检"
+            )
         else:
             sec_status = "待实机同步推荐城市募兵槽位"
 

@@ -159,15 +159,6 @@ def ensure_stage1_camera_reset(ctx: CycleContext) -> None:
     ctx.set_module_output(_FARM_CAMERA_PAN_DONE_KEY, False)
 
 
-def extract_free_working_stock(ctx: TaskExecutionContext | CycleContext) -> dict[str, int]:
-    """从 `SharedResourceLedger` 提取物理工作库存拷贝（ADR-0027 已废除数字库存预留）。"""
-    ledger = getattr(ctx, "ledger", None)
-    if ledger is None:
-        return {}
-    stock_map = getattr(ledger, "stock", {}) or {}
-    return {str(k): max(0, int(v)) for k, v in stock_map.items()}
-
-
 def sync_working_stock_to_context(
     ctx: TaskExecutionContext | CycleContext,
     free_stock: Mapping[str, int],
@@ -427,7 +418,6 @@ __all__ = [
     "click_verified_modal_control",
     "dismiss_shortage_modal_if_present",
     "ensure_stage1_camera_reset",
-    "extract_free_working_stock",
     "format_shanghai_hhmmss",
     "live_now_ms",
     "ocr_roi",

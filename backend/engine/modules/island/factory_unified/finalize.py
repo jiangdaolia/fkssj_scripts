@@ -554,11 +554,6 @@ async def finalize_step4(
                     synced_in_progress[q_it] = (
                         synced_in_progress.get(q_it, 0) + int(q_cnt)
                     )
-        if runtime.instant_crafted_this_run:
-            runtime.ctx.ledger.record_stock_delta(
-                runtime.instant_crafted_this_run,
-                notify_factory_progress=False,
-            )
         runtime.ctx.ledger.set_inventory_snapshot(
             stock=runtime.raw_inventory,
             in_progress=synced_in_progress,

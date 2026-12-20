@@ -81,6 +81,7 @@ from backend.engine.modules.island._cargo_vision import (
     parse_shortage_modal_deficits,
 )
 from backend.engine.modules.island._fulfillment_helpers import (
+    build_demand_recheck_waiting_draft,
     clear_consumer_demands,
     compute_consumer_forbidden_items,
     record_consumer_stock_spent,
@@ -111,6 +112,7 @@ from backend.vision.ports import CapturedFrame
 
 FACT_FACTORY_SNAPSHOT: str = "island.factory:snapshot"
 _PORT_CALIBRATED_OUTPUT_KEY: str = "_trade_port_baseline_calibrated"
+_PORT_CALIBRATED_DAY_KEY_OUTPUT_KEY: str = "_trade_port_baseline_day_key"
 
 
 def _build_trade_modal_table_demands(
@@ -255,6 +257,12 @@ class IslandCargoBerthTask(BaseAutonomousTask):
         """稳态下根据主界面 `GO!` 绿勾判断是否可直接 0 点击短路跳过进港（ADR-0022）。"""
         if hud_frame is None or not bool(ctx.get_output(_PORT_CALIBRATED_OUTPUT_KEY)):
             return False, ""
+        current_day_key = str(getattr(ctx, "day_key", "") or "").strip()
+        calibrated_day_key = str(
+            ctx.get_output(_PORT_CALIBRATED_DAY_KEY_OUTPUT_KEY) or ""
+        ).strip()
+        if current_day_key and calibrated_day_key and calibrated_day_key != current_day_key:
+            return False, ""
         prev_trade: TradeFulfillmentResult | None = ctx.get_module_output(self._module_id)
         if prev_trade is None or not prev_trade.berths:
             return False, ""
@@ -262,6 +270,13 @@ class IslandCargoBerthTask(BaseAutonomousTask):
         now_ms = live_now_ms(ctx)
 
         demand_table = resolve_demand_table(ctx)
+        if (
+            demand_table is not None
+            and current_day_key
+            and demand_table.day_key
+            and demand_table.day_key != current_day_key
+        ):
+            return False, ""
         stock_map = ctx.ledger.stock if ctx.ledger is not None else {}
         for idx in target_berths:
             berth = prev_by_idx.get(idx)
@@ -277,6 +292,9 @@ class IslandCargoBerthTask(BaseAutonomousTask):
                 recorded_demands = (
                     demand_table.get_demands(btid) if demand_table is not None else {}
                 )
+                if berth.net_deficits and (demand_table is None or not recorded_demands):
+                    # 缓存记录该泊位此前缺货，但需求表已被跨 0 点/暂停/降级清空：强制进港实机重建需求表
+                    return False, ""
                 if recorded_demands:
                     forbidden_items = compute_consumer_forbidden_items(
                         ctx,
@@ -562,9 +580,6 @@ class IslandCargoBerthTask(BaseAutonomousTask):
                     table_demands,
                     demand_source="trade",
                 )
-                cooldown_ms = resolve_demand_recheck_cooldown_ms(ctx.desired_config)
-                wake_at_ms = live_now_ms(ctx) + cooldown_ms
-                cooldown_min = max(1, (cooldown_ms + 59_999) // 60_000)
                 snap = TradeBerthSnapshot(
                     berth_index=berth_idx,
                     state="docked",
@@ -572,12 +587,12 @@ class IslandCargoBerthTask(BaseAutonomousTask):
                     claimed_reward=claimed_reward_now,
                     net_deficits=dict(deficits),
                 )
-                draft = TaskExecutionDraft.waiting_schedule(
-                    wake_at_ms,
-                    persistent=False,
-                    wait_summary=f"{berth_idx}号泊位货箱缺货已登记模块需求表，约 {cooldown_min} 分钟后重检",
+                draft = build_demand_recheck_waiting_draft(
+                    ctx,
+                    subject_prefix=f"{berth_idx}号泊位",
+                    wrote_demand_table=True,
                     claimed_made_progress=claimed_reward_now,
-                    action_evidences=tuple(evidences),
+                    action_evidences=evidences,
                 )
                 return snap, draft, 0, 0, daily_loads_used, shortage_dismissed, latest_frame
 
@@ -800,9 +815,6 @@ class IslandCargoBerthTask(BaseAutonomousTask):
                 table_demands,
                 demand_source="trade",
             )
-            cooldown_ms = resolve_demand_recheck_cooldown_ms(ctx.desired_config)
-            wake_at_ms = live_now_ms(ctx) + cooldown_ms
-            cooldown_min = max(1, (cooldown_ms + 59_999) // 60_000)
             snap = TradeBerthSnapshot(
                 berth_index=berth_idx,
                 state="docked",
@@ -811,12 +823,11 @@ class IslandCargoBerthTask(BaseAutonomousTask):
                 claimed_reward=claimed_reward_now,
                 net_deficits=dict(deficits),
             )
-            draft = TaskExecutionDraft.waiting_schedule(
-                wake_at_ms,
-                persistent=False,
-                wait_summary=f"{berth_idx}号泊位局部装船后仍缺货，约 {cooldown_min} 分钟后重检",
+            draft = build_demand_recheck_waiting_draft(
+                ctx,
+                wait_summary_template=f"{berth_idx}号泊位局部装船后仍缺货，约 {{cooldown_min}} 分钟后重检",
                 claimed_made_progress=True,
-                action_evidences=tuple(evidences),
+                action_evidences=evidences,
                 event=load_event,
             )
             return snap, draft, newly_loaded, 1, daily_loads_used, shortage_dismissed, latest_frame
@@ -888,23 +899,10 @@ class IslandCargoBerthTask(BaseAutonomousTask):
                 elif (
                     prev_b is not None
                     and prev_b.state == "docked"
-                    and (
-                        bool(prev_b.net_deficits)
-                        or (demand_table is not None and demand_table.has_source(btid))
-                    )
+                    and demand_table is not None
+                    and demand_table.has_source(btid)
                     and (daily_limit == 0 or daily_loads_used < daily_limit)
                 ):
-                    if (
-                        prev_b.net_deficits
-                        and demand_table is not None
-                        and not demand_table.has_source(btid)
-                    ):
-                        set_consumer_demands(
-                            ctx,
-                            btid,
-                            _build_trade_modal_table_demands(ctx, prev_b.net_deficits),
-                            demand_source="trade",
-                        )
                     wake_ms = now_ms + cooldown_ms
                     if earliest_ret is not None:
                         wake_ms = min(earliest_ret, wake_ms)
@@ -1274,9 +1272,13 @@ class IslandCargoBerthTask(BaseAutonomousTask):
                 batch_loads_now=prev_batches + batch_loads_this_visit,
             ),
         )
-        # 仅当目标泊位全部建账完毕（无抢占中断）后才置位稳态零点击短路基线标记
+        # 仅当目标泊位全部建账完毕（无抢占中断）后才置位稳态零点击短路基线标记与当日键
         if not preempted_now and all(idx in berth_results for idx in target_berths):
             ctx.set_output(_PORT_CALIBRATED_OUTPUT_KEY, True)
+            ctx.set_output(
+                _PORT_CALIBRATED_DAY_KEY_OUTPUT_KEY,
+                str(getattr(ctx, "day_key", "") or "").strip(),
+            )
 
         primary_tid = self.descriptor.task_id
         peer_drafts = {tid: d for tid, d in berth_drafts.items() if tid != primary_tid}
@@ -1430,6 +1432,7 @@ class IslandCargoModule(BaseGameplayModule):
         if not clear_ephemeral_schedules:
             return
         ctx.set_output(_PORT_CALIBRATED_OUTPUT_KEY, False)
+        ctx.set_output(_PORT_CALIBRATED_DAY_KEY_OUTPUT_KEY, "")
         prev_trade = ctx.get_module_output(self.descriptor.module_id)
         if not isinstance(prev_trade, TradeFulfillmentResult) or not prev_trade.berths:
             return

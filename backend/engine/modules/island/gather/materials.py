@@ -862,8 +862,6 @@ def build_basic_material_grid_items(
         }
         if st.is_full:
             item["badge"] = "已满仓"
-        elif st.gap_demand > 0:
-            item["badge"] = f"缺口 {st.gap_demand}"
         if st.owned is not None and st.cap is not None and st.cap > 0:
             item["progress"] = {
                 "current": st.owned,

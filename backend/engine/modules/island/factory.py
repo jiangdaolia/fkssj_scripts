@@ -788,42 +788,6 @@ def _is_frame_clean_hud_fac(
         return False
 
 
-def _extract_free_working_stock_fac(
-    ctx: TaskExecutionContext | CycleContext,
-) -> dict[str, int]:
-    if ctx.ledger is not None:
-        return {
-            str(k): max(0, int(v))
-            for k, v in ctx.ledger.stock.items()
-            if str(k).strip()
-        }
-    return {}
-
-
-def extract_free_working_stock(
-    ctx: TaskExecutionContext | CycleContext,
-) -> dict[str, int]:
-    """提取工厂当前物理工作库存口径（ADR-0027 已废除数字库存预留扣减）。"""
-    return _extract_free_working_stock_fac(ctx)
-
-
-def sync_live_free_working_stock(
-    ctx: TaskExecutionContext | CycleContext,
-    item: str,
-    owned_qty: int,
-    working_stock: dict[str, int],
-) -> int:
-    """将实机 OCR 原始总库存经 `observe_live_stock` 回写账本并同步写入工作库存。"""
-    clean_item = str(item or "").strip()
-    clean_qty = max(0, int(owned_qty))
-    if not clean_item:
-        return 0
-    if hasattr(ctx, "observe_live_stock"):
-        ctx.observe_live_stock(clean_item, clean_qty)
-    working_stock[clean_item] = clean_qty
-    return clean_qty
-
-
 def _resolve_effective_instant_items(
     ctx: TaskExecutionContext | CycleContext,
 ) -> tuple[set[str], set[str], set[str]]:
@@ -1581,7 +1545,7 @@ def check_recipe_detail_precondition(
     mandatory_gap_ref: dict[str, int] | None = None,
     working_stock_is_raw: bool = False,
 ) -> Literal["ok", "stock_cap", "shortage", "already_satisfied"]:
-    """排产前详情卡实时 OCR 双重准入校验（ADR-0001 / ADR-0012）：实时覆写实机 owned 库存真值，库存达上限、刚性缺口已由实机库存满足或原料不足时绝不盲点生产。"""
+    """排产前详情卡实时 OCR 双重准入校验（ADR-0001 / ADR-0027）：实时覆写实机物理 owned 库存真值，库存达上限、刚性缺口已由实机库存满足或原料不足时绝不盲点生产。"""
     detail_lines = ocr_roi(
         ctx, frame, FACTORY_DETAIL_ROI, roi_name="factory_recipe_detail"  # type: ignore[arg-type]
     )
@@ -2544,7 +2508,7 @@ def execute_seed_factory_three_tier_plan(
     1. 空队列已知秒产优先原地全补满（复用常规厂定拍稳点 + 有界 OCR 复核闭环，0 途中气泡点击；
        无详情卡或轻量离线单测安全回退单次点击），严格预留刚性长耗时种子绿洲原种预算；
     2. 高耗品种绿洲原种不足时仅跳过当前品种（`continue`），绝不 `break` 整条计划错杀后续低耗品种；
-    3. 统一启用 `no_change_limit_hit` 防空转保护，并严守物理总库存与自由库存隔离口径；
+    3. 统一启用 `no_change_limit_hit` 防空转保护，并统一采用物理总库存与按模块需求表品名级礼让口径；
     4. 同步扣减 `remaining_instant_gaps` / `remaining_long_gaps` 使 `pending_unmet_gaps` 准确无失真。
     """
     from backend.engine.modules.island.factory_unified.collect_instant_ops import (
@@ -4753,7 +4717,6 @@ __all__ = [
     "enter_factory_ring_to_building",
     "execute_seed_factory_three_tier_plan",
     "extract_degreened_recipe_template",
-    "extract_free_working_stock",
     "identify_queue_slots_self_referenced",
     "ordered_recipes_for_building",
     "parse_detail_stock_cap",
@@ -4764,6 +4727,5 @@ __all__ = [
     "parse_produce_button_duration_seconds",
     "recipe_slot_point",
     "resolve_recipe_slot_index",
-    "sync_live_free_working_stock",
     "withdraw_factory_panel",
 ]

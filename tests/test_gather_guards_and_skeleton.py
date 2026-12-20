@@ -499,7 +499,7 @@ async def test_shared_material_lazy_load_epoch_cap_cache_and_zero_click_return_r
     assert len(bundle.ocr.calls) == ocr_calls_after_first
     assert len(bundle.raw_input.clicks) == clicks_after_first
 
-    # 「资源」卡片基础水位 3 列网格构建 helper（带缺口 150 展示）
+    # 「资源」卡片基础水位 3 列网格构建 helper（ADR-0027：仅展示物理水位与已满仓标记，不再展示旧式缺口 badge）
     st1_with_gap = dict(st1)
     st1_with_gap["木材"] = type(st1["木材"])(
         material=st1["木材"].material,
@@ -516,7 +516,7 @@ async def test_shared_material_lazy_load_epoch_cap_cache_and_zero_click_return_r
     assert len(grid["items"]) == 7
     wood_item = next(it for it in grid["items"] if it["id"] == "raw_木材")
     assert wood_item["value"] == "1000/3800"
-    assert wood_item["badge"] == "缺口 150"
+    assert "badge" not in wood_item
     assert wood_item["progress"] == {"current": 1000, "total": 3800, "label": "原料仓"}
 
     # 返基地干净 HUD 后零点击复用干净帧重采 7 行真实库存并按 入库后 - 进场前 回写

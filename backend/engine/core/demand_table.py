@@ -37,6 +37,34 @@ if TYPE_CHECKING:
 
 FARM_DEMAND_SOURCE = "farm"
 FACTORY_DEMAND_SOURCE = "factory"
+SCHEDULER_PAUSED_TASK_IDS_OUTPUT_KEY = "_scheduler_paused_task_ids"
+_SEED_FACTORY_OFFICIAL_NAME = "选种厂"
+
+
+def _disabled_demand_sources_from_projection(
+    projection: SchedulingProjection,
+) -> set[str]:
+    """从 `SchedulingProjection` 统一解析所有开关关闭的需求源（含已移出 `demandPriority` 后关闭开关的来源）。"""
+    disabled: set[str] = set()
+    for ds, reason in projection.dropped_demand_sources:
+        if reason == "switch_disabled":
+            clean_ds = str(ds or "").strip()
+            if clean_ds:
+                disabled.add(clean_ds)
+    connected = set(projection.connected_modules)
+    if (not connected or "island.cargo" in connected) and not projection.trade.enabled:
+        disabled.add("trade")
+    if (not connected or "island.resident" in connected) and not projection.resident.enabled:
+        disabled.add("resident")
+    if (not connected or "guild.order" in connected) and not projection.guild_recruitment.enabled:
+        disabled.add("guild")
+    if (not connected or "island.farm" in connected) and not (
+        projection.farm.enabled and projection.farm.planting_enabled
+    ):
+        disabled.add(FARM_DEMAND_SOURCE)
+    if (not connected or "island.factory" in connected) and not projection.factory.enabled:
+        disabled.add(FACTORY_DEMAND_SOURCE)
+    return disabled
 
 
 def _clean_positive_demands(raw: Mapping[str, int] | None) -> dict[str, int]:
@@ -325,13 +353,8 @@ class ModuleDemandTable:
         if projection is None:
             return ()
         removed: list[str] = []
-        for ds, reason in projection.dropped_demand_sources:
-            if reason == "switch_disabled":
-                removed.extend(self.clear_demand_source(ds))
-        if not (projection.farm.enabled and projection.farm.planting_enabled):
-            removed.extend(self.clear_demand_source(FARM_DEMAND_SOURCE))
-        if not projection.factory.enabled:
-            removed.extend(self.clear_demand_source(FACTORY_DEMAND_SOURCE))
+        for ds in sorted(_disabled_demand_sources_from_projection(projection)):
+            removed.extend(self.clear_demand_source(ds))
         return tuple(sorted(set(removed)))
 
     def rank_for_source(
@@ -359,6 +382,7 @@ class ModuleDemandTable:
         enabled_module_ids: Collection[str] | None = None,
         disabled_demand_sources: Collection[str] = (),
         paused_task_ids: Collection[str] = (),
+        degraded_task_ids: Collection[str] = (),
         degradation: EpochDegradationRegistry | None = None,
         registry: ModuleRegistry | None = None,
     ) -> tuple[OrderedDemandRow, ...]:
@@ -383,15 +407,10 @@ class ModuleDemandTable:
         )
         disabled_ds = {str(s).strip() for s in disabled_demand_sources if str(s).strip()}
         if projection is not None:
-            for ds, reason in projection.dropped_demand_sources:
-                if reason == "switch_disabled":
-                    disabled_ds.add(str(ds).strip())
-            if not (projection.farm.enabled and projection.farm.planting_enabled):
-                disabled_ds.add(FARM_DEMAND_SOURCE)
-            if not projection.factory.enabled:
-                disabled_ds.add(FACTORY_DEMAND_SOURCE)
+            disabled_ds.update(_disabled_demand_sources_from_projection(projection))
 
         paused_set = {str(p).strip() for p in paused_task_ids if str(p).strip()}
+        degraded_set = {str(d).strip() for d in degraded_task_ids if str(d).strip()}
         eff_registry = registry if registry is not None else self._registry
 
         rows: list[OrderedDemandRow] = []
@@ -408,10 +427,13 @@ class ModuleDemandTable:
                 continue
             if entry.source_id in paused_set or entry.module_id in paused_set:
                 continue
-            if eff_registry is not None and paused_set:
+            if entry.source_id in degraded_set or entry.module_id in degraded_set:
+                continue
+            if eff_registry is not None and (paused_set or degraded_set):
                 tdesc = eff_registry.get_task(entry.source_id)
-                if tdesc is not None and tdesc.priority_group and tdesc.priority_group in paused_set:
-                    continue
+                if tdesc is not None and tdesc.priority_group:
+                    if tdesc.priority_group in paused_set or tdesc.priority_group in degraded_set:
+                        continue
             if degradation is not None and (
                 degradation.is_task_degraded(entry.source_id)
                 or degradation.is_module_degraded(entry.module_id)
@@ -442,6 +464,7 @@ class ModuleDemandTable:
         enabled_module_ids: Collection[str] | None = None,
         disabled_demand_sources: Collection[str] = (),
         paused_task_ids: Collection[str] = (),
+        degraded_task_ids: Collection[str] = (),
         degradation: EpochDegradationRegistry | None = None,
         registry: ModuleRegistry | None = None,
     ) -> list[dict[str, Any]]:
@@ -453,6 +476,7 @@ class ModuleDemandTable:
             enabled_module_ids=enabled_module_ids,
             disabled_demand_sources=disabled_demand_sources,
             paused_task_ids=paused_task_ids,
+            degraded_task_ids=degraded_task_ids,
             degradation=degradation,
             registry=registry,
         )
@@ -818,16 +842,394 @@ def compute_priority_deducted_demands(
     )
 
 
+class HigherPriorityForbiddenCache:
+    """按 `caller_rank` 惰性缓存严格更高优先级按表礼让禁耗品集合（彻底消除 `dict.setdefault` 急切求值失效）。"""
+
+    def __init__(
+        self,
+        ordered_rows: Sequence[OrderedDemandRow],
+        *,
+        caller_source_id: str | None = None,
+        recipes: Mapping[str, RecipeNode] = DEFAULT_RECIPE_CATALOG,
+    ) -> None:
+        self._rows: tuple[OrderedDemandRow, ...] = tuple(ordered_rows)
+        self._caller_source_id = caller_source_id
+        self._recipes = recipes
+        self._cache: dict[int, frozenset[str]] = {}
+        self._restock_rank: int | None = (
+            max(int(r.priority_rank) for r in self._rows) + 1
+            if self._rows
+            else None
+        )
+
+    def for_rank(self, caller_rank: int) -> frozenset[str]:
+        if not self._rows:
+            return frozenset()
+        rank = int(caller_rank)
+        cached = self._cache.get(rank)
+        if cached is None:
+            cached = compute_higher_priority_forbidden_items(
+                self._rows,
+                rank,
+                caller_source_id=self._caller_source_id,
+                recipes=self._recipes,
+            )
+            self._cache[rank] = cached
+        return cached
+
+    def for_restock(self) -> frozenset[str]:
+        if self._restock_rank is None:
+            return frozenset()
+        return self.for_rank(self._restock_rank)
+
+
+def compute_factory_deducted_demands(
+    ordered_rows: Sequence[OrderedDemandRow],
+    *,
+    stock: Mapping[str, int] | None = None,
+    in_progress: Mapping[str, int] | None = None,
+    recipes: Mapping[str, RecipeNode] = DEFAULT_RECIPE_CATALOG,
+    crop_yield_per_plot: int | None = None,
+) -> PriorityDeductedDemandPlan:
+    """工厂专用单源需求抵扣规划：杜绝外部订单 `crop -> seed` 展开与独立 `farm` 种子行双重线性累加。
+
+    不变量：
+    1. 先剥离全部选种厂种子条目（区分 `farm` 独立种子行与直接点名种子的非 `farm` 行），
+       对其余所有行运行 `compute_priority_deducted_demands(..., expand_crop_to_seed=False)`，
+       算出常规厂/兵工厂制作材料净需与外部订单展开的 `crop_plots_needed`；
+    2. 对每种选种厂作物种子，合并总毛需量为：
+       `direct_non_farm_seed_gross + max(farm_seed_gross, crop_derived_seed_gross)`；
+    3. 在统一可用池 `stock + in_progress` 上一次性抵扣该合并总需量，得出选种厂真实净需量并同步
+       归因与上游原料统计（如 `绿洲原种`）。
+    """
+    sorted_rows = tuple(sorted(ordered_rows, key=lambda r: (r.priority_rank, r.source_id)))
+
+    def _is_seed_factory_item(item_name: str) -> bool:
+        node = recipes.get(item_name)
+        return (
+            node is not None
+            and node.category == "crafted"
+            and node.building_official == _SEED_FACTORY_OFFICIAL_NAME
+        )
+
+    farm_seed_gross: dict[str, int] = {}
+    farm_seed_best_rank: dict[str, int] = {}
+    farm_seed_sources: dict[str, list[str]] = {}
+
+    direct_non_farm_seed_gross: dict[str, int] = {}
+    direct_non_farm_seed_best_rank: dict[str, int] = {}
+    direct_non_farm_seed_sources: dict[str, list[str]] = {}
+
+    sanitized_rows: list[OrderedDemandRow] = []
+
+    def _record_seed_meta(
+        rank_map: dict[str, int],
+        src_map: dict[str, list[str]],
+        seed_name: str,
+        rank: int,
+        source_id: str,
+    ) -> None:
+        prev = rank_map.get(seed_name)
+        if prev is None or rank < prev:
+            rank_map[seed_name] = rank
+        srcs = src_map.setdefault(seed_name, [])
+        if source_id not in srcs:
+            srcs.append(source_id)
+
+    for row in sorted_rows:
+        kept_demands: dict[str, int] = {}
+        is_farm_row = row.demand_source == FARM_DEMAND_SOURCE
+        for raw_item, raw_qty in row.demands.items():
+            item_name = str(raw_item or "").strip()
+            qty = int(raw_qty)
+            if not item_name or qty <= 0:
+                continue
+            if _is_seed_factory_item(item_name):
+                if is_farm_row:
+                    farm_seed_gross[item_name] = farm_seed_gross.get(item_name, 0) + qty
+                    _record_seed_meta(
+                        farm_seed_best_rank,
+                        farm_seed_sources,
+                        item_name,
+                        row.priority_rank,
+                        row.source_id,
+                    )
+                else:
+                    direct_non_farm_seed_gross[item_name] = (
+                        direct_non_farm_seed_gross.get(item_name, 0) + qty
+                    )
+                    _record_seed_meta(
+                        direct_non_farm_seed_best_rank,
+                        direct_non_farm_seed_sources,
+                        item_name,
+                        row.priority_rank,
+                        row.source_id,
+                    )
+            else:
+                kept_demands[item_name] = qty
+        if kept_demands:
+            sanitized_rows.append(
+                OrderedDemandRow(
+                    source_id=row.source_id,
+                    demand_source=row.demand_source,
+                    module_id=row.module_id,
+                    priority_rank=row.priority_rank,
+                    demands=kept_demands,
+                )
+            )
+
+    base_plan = compute_priority_deducted_demands(
+        sanitized_rows,
+        stock=stock,
+        in_progress=in_progress,
+        recipes=recipes,
+        expand_recipes=True,
+        expand_crop_to_seed=False,
+        crop_yield_per_plot=crop_yield_per_plot,
+    )
+
+    crop_derived_seed_gross: dict[str, int] = {}
+    crop_derived_seed_best_rank: dict[str, int] = {}
+    crop_derived_seed_sources: dict[str, list[str]] = {}
+
+    for crop_name, plots_needed in base_plan.crop_plots_needed.items():
+        if int(plots_needed) <= 0:
+            continue
+        crop_node = recipes.get(crop_name)
+        if crop_node is None:
+            continue
+        crop_rank = base_plan.item_best_priority_rank.get(crop_name)
+        crop_srcs = base_plan.item_sources.get(crop_name, ())
+        for ing_name, req_qty in crop_node.ingredients:
+            if int(req_qty) <= 0 or not _is_seed_factory_item(ing_name):
+                continue
+            need_qty = int(plots_needed) * int(req_qty)
+            crop_derived_seed_gross[ing_name] = crop_derived_seed_gross.get(ing_name, 0) + need_qty
+            if crop_rank is not None:
+                prev_r = crop_derived_seed_best_rank.get(ing_name)
+                if prev_r is None or crop_rank < prev_r:
+                    crop_derived_seed_best_rank[ing_name] = crop_rank
+            if crop_srcs:
+                s_list = crop_derived_seed_sources.setdefault(ing_name, [])
+                for sid in crop_srcs:
+                    if sid not in s_list:
+                        s_list.append(sid)
+
+    all_seeds = sorted(
+        set(farm_seed_gross) | set(crop_derived_seed_gross) | set(direct_non_farm_seed_gross)
+    )
+    if not all_seeds:
+        return base_plan
+
+    total_direct_net = dict(base_plan.direct_net_demands)
+    total_crafted_net = dict(base_plan.crafted_net_demands)
+    total_crafted_by_building: dict[str, dict[str, int]] = {
+        bldg: dict(items) for bldg, items in base_plan.crafted_by_building.items()
+    }
+    item_best_rank = dict(base_plan.item_best_priority_rank)
+    item_sources_acc: dict[str, list[str]] = {
+        k: list(v) for k, v in base_plan.item_sources.items()
+    }
+    remaining_avail = dict(base_plan.remaining_available)
+    total_gatherable = dict(base_plan.gatherable_needed)
+    total_restricted_raw = dict(base_plan.restricted_raw_needed)
+
+    for seed_name in all_seeds:
+        direct_non_farm = direct_non_farm_seed_gross.get(seed_name, 0)
+        farm_gross = farm_seed_gross.get(seed_name, 0)
+        crop_gross = crop_derived_seed_gross.get(seed_name, 0)
+        merged_gross = direct_non_farm + max(farm_gross, crop_gross)
+        if merged_gross <= 0:
+            continue
+
+        avail = remaining_avail.get(seed_name, 0)
+        take = min(avail, merged_gross)
+        new_avail = avail - take
+        if new_avail > 0:
+            remaining_avail[seed_name] = new_avail
+        else:
+            remaining_avail.pop(seed_name, None)
+
+        net_need = merged_gross - take
+        if net_need <= 0:
+            continue
+
+        total_crafted_net[seed_name] = total_crafted_net.get(seed_name, 0) + net_need
+        sf_bucket = total_crafted_by_building.setdefault(_SEED_FACTORY_OFFICIAL_NAME, {})
+        sf_bucket[seed_name] = sf_bucket.get(seed_name, 0) + net_need
+
+        direct_gross_total = direct_non_farm + farm_gross
+        if direct_gross_total > 0:
+            direct_net = max(0, min(net_need, direct_gross_total - min(avail, direct_gross_total)))
+            if direct_net > 0:
+                total_direct_net[seed_name] = total_direct_net.get(seed_name, 0) + direct_net
+
+        candidate_ranks: list[int] = []
+        if direct_non_farm > 0 and seed_name in direct_non_farm_seed_best_rank:
+            candidate_ranks.append(direct_non_farm_seed_best_rank[seed_name])
+        if farm_gross > 0 and seed_name in farm_seed_best_rank:
+            candidate_ranks.append(farm_seed_best_rank[seed_name])
+        if crop_gross > 0 and seed_name in crop_derived_seed_best_rank:
+            candidate_ranks.append(crop_derived_seed_best_rank[seed_name])
+        if candidate_ranks:
+            best_r = min(candidate_ranks)
+            prev_r = item_best_rank.get(seed_name)
+            if prev_r is None or best_r < prev_r:
+                item_best_rank[seed_name] = best_r
+
+        srcs_out = item_sources_acc.setdefault(seed_name, [])
+        for src_map in (
+            direct_non_farm_seed_sources,
+            crop_derived_seed_sources,
+            farm_seed_sources,
+        ):
+            for sid in src_map.get(seed_name, ()):
+                if sid not in srcs_out:
+                    srcs_out.append(sid)
+
+        seed_node = recipes.get(seed_name)
+        if seed_node is not None and seed_node.ingredients:
+            batch_yield = max(1, int(seed_node.yield_per_batch))
+            batches = math.ceil(net_need / batch_yield)
+            for child_name, per_batch_qty in seed_node.ingredients:
+                child_gross = batches * int(per_batch_qty)
+                if child_gross <= 0:
+                    continue
+                child_avail = remaining_avail.get(child_name, 0)
+                child_take = min(child_avail, child_gross)
+                child_new_avail = child_avail - child_take
+                if child_new_avail > 0:
+                    remaining_avail[child_name] = child_new_avail
+                else:
+                    remaining_avail.pop(child_name, None)
+                child_net = child_gross - child_take
+                if child_net <= 0:
+                    continue
+                child_node = recipes.get(child_name)
+                if child_node is not None and child_node.category == "gatherable":
+                    total_gatherable[child_name] = total_gatherable.get(child_name, 0) + child_net
+                elif child_node is not None and child_node.category == "restricted_raw":
+                    total_restricted_raw[child_name] = (
+                        total_restricted_raw.get(child_name, 0) + child_net
+                    )
+
+    return PriorityDeductedDemandPlan(
+        ordered_rows=sorted_rows,
+        row_results=base_plan.row_results,
+        direct_net_demands=total_direct_net,
+        crafted_net_demands=total_crafted_net,
+        crafted_by_building=total_crafted_by_building,
+        crop_net_demands=base_plan.crop_net_demands,
+        crop_plots_needed=base_plan.crop_plots_needed,
+        item_best_priority_rank=item_best_rank,
+        item_sources={k: tuple(v) for k, v in item_sources_acc.items()},
+        remaining_available=remaining_avail,
+        gatherable_needed=total_gatherable,
+        restricted_raw_needed=total_restricted_raw,
+    )
+
+
+def resolve_demand_table(ctx: Any) -> ModuleDemandTable | None:
+    """统一解析当前会话的纯被动 `ModuleDemandTable`（兼容 `TaskExecutionContext` 与 `CycleContext`）。"""
+    if ctx is None:
+        return None
+    table = getattr(ctx, "demand_table", None)
+    if table is not None:
+        return table
+    as_legacy = getattr(ctx, "as_legacy_cycle_context", None)
+    if callable(as_legacy):
+        legacy = as_legacy()
+        if legacy is not None:
+            return getattr(legacy, "demand_table", None)
+    return None
+
+
+def resolve_paused_task_ids(ctx: Any) -> tuple[str, ...]:
+    """从上下文 `runtime_state['pausedTasks']` 与调度器注入输出中提取去重暂停任务/分组集合。"""
+    if ctx is None:
+        return ()
+    found: set[str] = set()
+
+    def _collect(source_ctx: Any) -> None:
+        rt = getattr(source_ctx, "runtime_state", None)
+        if isinstance(rt, Mapping):
+            raw_paused = rt.get("pausedTasks")
+            if isinstance(raw_paused, (list, tuple, set, frozenset)):
+                for item in raw_paused:
+                    clean = str(item or "").strip()
+                    if clean:
+                        found.add(clean)
+        get_out = getattr(source_ctx, "get_output", None)
+        if callable(get_out):
+            sched_paused = get_out(SCHEDULER_PAUSED_TASK_IDS_OUTPUT_KEY)
+            if isinstance(sched_paused, (list, tuple, set, frozenset)):
+                for item in sched_paused:
+                    clean = str(item or "").strip()
+                    if clean:
+                        found.add(clean)
+
+    _collect(ctx)
+    as_legacy = getattr(ctx, "as_legacy_cycle_context", None)
+    if callable(as_legacy):
+        legacy = as_legacy()
+        if legacy is not None and legacy is not ctx:
+            _collect(legacy)
+    return tuple(sorted(found))
+
+
+def resolve_active_demand_rows(
+    ctx: Any,
+    *,
+    demand_priority: Sequence[str] | None = None,
+    projection: SchedulingProjection | None = None,
+    disabled_module_ids: Collection[str] = (),
+    enabled_module_ids: Collection[str] | None = None,
+    disabled_demand_sources: Collection[str] = (),
+    paused_task_ids: Collection[str] = (),
+    degraded_task_ids: Collection[str] = (),
+    degradation: EpochDegradationRegistry | None = None,
+    registry: ModuleRegistry | None = None,
+) -> tuple[OrderedDemandRow, ...]:
+    """统一读取活跃需求表视图，自动透传 `paused_task_ids`（来自 `runtime_state['pausedTasks']` 与调度器）与 `degradation`。"""
+    table = resolve_demand_table(ctx)
+    if table is None:
+        return ()
+    eff_proj = projection if projection is not None else getattr(ctx, "projection", None)
+    eff_deg = degradation if degradation is not None else getattr(ctx, "degradation", None)
+    merged_paused = set(resolve_paused_task_ids(ctx))
+    for item in paused_task_ids:
+        clean = str(item or "").strip()
+        if clean:
+            merged_paused.add(clean)
+    return table.active_rows(
+        demand_priority=demand_priority,
+        projection=eff_proj,
+        disabled_module_ids=disabled_module_ids,
+        enabled_module_ids=enabled_module_ids,
+        disabled_demand_sources=disabled_demand_sources,
+        paused_task_ids=merged_paused,
+        degraded_task_ids=degraded_task_ids,
+        degradation=eff_deg,
+        registry=registry,
+    )
+
+
 __all__ = [
     "DemandTableEntry",
     "FACTORY_DEMAND_SOURCE",
     "FARM_DEMAND_SOURCE",
+    "HigherPriorityForbiddenCache",
     "ModuleDemandTable",
     "OrderedDemandRow",
     "PriorityDeductedDemandPlan",
     "RowDeductedDemand",
+    "SCHEDULER_PAUSED_TASK_IDS_OUTPUT_KEY",
+    "compute_factory_deducted_demands",
     "compute_higher_priority_forbidden_items",
     "compute_priority_deducted_demands",
+    "resolve_active_demand_rows",
     "resolve_demand_source_rank",
+    "resolve_demand_table",
     "resolve_effective_demand_priority",
+    "resolve_paused_task_ids",
 ]

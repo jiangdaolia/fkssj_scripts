@@ -720,14 +720,14 @@ async def test_short_circuit_re_registers_docked_net_deficits_after_new_wave_cle
     assert harness.ctx.demand_table is not None
     assert harness.ctx.demand_table.get_demands("island.cargo:berth_1") == {"面包": 2}
 
-    # 模拟模块需求表被清空，但主界面 GO! 依然无绿勾
+    # 模拟模块需求表被跨 0 点 / 暂停 / 降级清空，主界面 GO! 依然无绿勾
     harness.ctx.demand_table.clear_all()
     assert harness.ctx.demand_table.has_source("island.cargo:berth_1") is False
     clicks_before = len(harness.bundle.raw_input.clicks)
 
-    # Wave 2：稳态 0 点击短路，但必须自动重登模块需求表并返回 WAITING_SCHEDULE（绝不蒸发需求）
+    # Wave 2（ADR-0027 / PR #209 Must Fix #2）：严禁 0 点击短路复活过期 net_deficits，必须进港实机巡检重建需求表
     rep2 = await executor.run_task_unit(mod.task_units()[0], harness.ctx)
-    assert len(harness.bundle.raw_input.clicks) == clicks_before
+    assert len(harness.bundle.raw_input.clicks) > clicks_before
     assert rep2.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
     assert rep2.outcome.persistent_schedule is False
     assert harness.ctx.demand_table.has_source("island.cargo:berth_1") is True

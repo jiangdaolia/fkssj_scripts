@@ -11,6 +11,7 @@ from backend.engine.core.demand_table import (
     FARM_DEMAND_SOURCE,
     OrderedDemandRow,
     PriorityDeductedDemandPlan,
+    resolve_active_demand_rows as resolve_active_demand_rows_core,
 )
 from backend.engine.factory_production_planner import (
     DEFAULT_QUEUE_CAPACITY,
@@ -119,33 +120,15 @@ def resolve_regular_targets_from_projection(
     )
 
 
-def _resolve_demand_table_fac(
-    ctx: TaskExecutionContext | CycleContext,
-) -> Any:
-    table = getattr(ctx, "demand_table", None)
-    if table is not None:
-        return table
-    as_legacy = getattr(ctx, "as_legacy_cycle_context", None)
-    if callable(as_legacy):
-        legacy = as_legacy()
-        if legacy is not None:
-            return getattr(legacy, "demand_table", None)
-    return None
-
-
 def resolve_active_demand_rows(
     ctx: TaskExecutionContext | CycleContext,
     *,
     proj: SchedulingProjection | None = None,
 ) -> tuple[OrderedDemandRow, ...]:
-    """从唯一纯被动 `ModuleDemandTable` 读取按 `demandPriority` 排序的活跃需求行。"""
+    """从唯一纯被动 `ModuleDemandTable` 读取按 `demandPriority` 排序的活跃需求行（自动透传暂停与降级过滤）。"""
     fac = _fac_module()
     eff_proj = proj if proj is not None else fac._resolve_projection_fac(ctx)
-    degradation = getattr(ctx, "degradation", None)
-    table = _resolve_demand_table_fac(ctx)
-    if table is None:
-        return ()
-    return table.active_rows(projection=eff_proj, degradation=degradation)
+    return resolve_active_demand_rows_core(ctx, projection=eff_proj)
 
 
 def extract_farm_seed_demands(
@@ -502,9 +485,14 @@ def evaluate_produce_skip_decision(
             ):
                 target_items_by_building[bldg_name] = []
 
+        has_unmet_farm_seeds = any(
+            int(qty) > (raw_inv.get(seed_name, 0) + in_prog.get(seed_name, 0))
+            for seed_name, qty in farm_seed_demands.items()
+            if int(qty) > 0
+        )
         has_rigid_demands = (
             (proj.factory.demand_produce_enabled and bool(order_demands))
-            or bool(farm_seed_demands)
+            or has_unmet_farm_seeds
         )
         decision = should_skip_factory_visit(
             state,

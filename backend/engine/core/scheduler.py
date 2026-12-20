@@ -31,7 +31,10 @@ from backend.engine.core.contracts import (
     TaskState,
     WaitingReason,
 )
-from backend.engine.core.demand_table import ModuleDemandTable
+from backend.engine.core.demand_table import (
+    SCHEDULER_PAUSED_TASK_IDS_OUTPUT_KEY,
+    ModuleDemandTable,
+)
 from backend.engine.core.executor import TaskPipelineConfig, TaskPipelineExecutor
 from backend.engine.core.fact_store import (
     FACT_HUD_BASIC_MATERIALS,
@@ -372,6 +375,10 @@ class TaskScheduler:
             self._demand_table = dt
         if ctx.demand_table is None:
             ctx.demand_table = dt
+        ctx.set_output(
+            SCHEDULER_PAUSED_TASK_IDS_OUTPUT_KEY,
+            tuple(sorted(self._paused_targets)),
+        )
         return dt
 
     @property
@@ -1325,7 +1332,7 @@ class TaskScheduler:
         *,
         now_ms: int | None = None,
     ) -> tuple[str, ...]:
-        """单任务/折叠分组暂停与恢复（禁止暂停 bootstrap；进入暂停立即撤销账本预留与缺口）。"""
+        """单任务/折叠分组暂停与恢复（禁止暂停 bootstrap；进入暂停立即清空对应模块需求表行）。"""
         clean_target = str(target_id or "").strip()
         if not clean_target:
             raise ValueError("target_id 不能为空")
@@ -1415,7 +1422,7 @@ class TaskScheduler:
         stage: str = "task_execution",
         exception_type: str = "",
     ) -> None:
-        """将单个子任务（按 task_id 隔离）标记为任务降级并立即释放其共享账本预留与缺口。"""
+        """将单个子任务（按 task_id 隔离）标记为任务降级并立即清空对应模块需求表行。"""
         clean_id = str(task_id or "").strip()
         tdesc = self._registry.get_task(clean_id)
         if tdesc is None:
@@ -2190,6 +2197,9 @@ class TaskScheduler:
         if slot.manual_paused or slot.degraded:
             slot.preempted = False
             slot.resume_context.clear()
+            demand_table = self._resolve_demand_table(ctx)
+            if demand_table is not None:
+                demand_table.clear_source(tdesc.task_id)
             return
 
         if outcome.status is TaskOutcomeStatus.PREEMPTED:
@@ -2467,6 +2477,10 @@ class TaskScheduler:
             other = self._slots.get(str(req_tid))
             return copy.deepcopy(other.resume_context) if other is not None else {}
 
+        ctx.set_output(
+            SCHEDULER_PAUSED_TASK_IDS_OUTPUT_KEY,
+            tuple(sorted(self._paused_targets)),
+        )
         ctx.bind_task_execution_hooks(
             task_id=tdesc.task_id,
             preempt_check_fn=lambda: self.should_preempt_running(now_ms=self._now_ms(ctx)),

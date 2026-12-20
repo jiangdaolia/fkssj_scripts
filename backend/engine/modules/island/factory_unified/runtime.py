@@ -84,10 +84,6 @@ class UnifiedProduceRuntime:
         )
         init_plan = self.current_demand_plan()
         self.order_demands: dict[str, int] = dict(init_plan.crafted_net_demands)
-        self.order_item_priority: dict[str, int] = dict(init_plan.item_best_priority_rank)
-        self.farm_seed_demands: dict[str, int] = extract_farm_seed_demands(
-            self.demand_rows, init_plan, ctx.recipes
-        )
         self.disabled_factories = resolve_disabled_regular_factories(
             proj, degradation=ctx.degradation
         )

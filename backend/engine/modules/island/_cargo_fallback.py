@@ -29,9 +29,9 @@ from backend.engine.modules.island._cargo_vision import (
     is_trade_crate_checked,
 )
 from backend.engine.modules.island._fulfillment_helpers import (
+    build_demand_recheck_waiting_draft,
     clear_consumer_demands,
     record_consumer_stock_spent,
-    resolve_demand_recheck_cooldown_ms,
     set_consumer_demands,
 )
 from backend.engine.modules.island._supply_helpers import live_now_ms
@@ -378,19 +378,13 @@ async def execute_single_crate_fallback(
             still_unloaded_needs,
             demand_source="trade",
         )
-        cooldown_ms = resolve_demand_recheck_cooldown_ms(ctx.desired_config)
-        wake_at_ms = live_now_ms(ctx) + cooldown_ms
-        cooldown_min = max(1, (cooldown_ms + 59_999) // 60_000)
-        draft = TaskExecutionDraft.waiting_schedule(
-            wake_at_ms,
-            persistent=False,
-            wait_summary=(
-                f"{berth_idx}号泊位高优需求按表礼让，约 {cooldown_min} 分钟后重检"
-                if yielded_any
-                else f"{berth_idx}号泊位货箱缺货已登记模块需求表，约 {cooldown_min} 分钟后重检"
-            ),
+        draft = build_demand_recheck_waiting_draft(
+            ctx,
+            subject_prefix=f"{berth_idx}号泊位",
+            yielded=yielded_any,
+            wrote_demand_table=True,
             claimed_made_progress=made_any,
-            action_evidences=tuple(berth_evidences),
+            action_evidences=berth_evidences,
             event=berth_event,
         )
     else:

@@ -298,6 +298,7 @@ def build_static_scheduler_snapshot(
         demand_table.to_snapshot(
             projection=resolved_projection,
             paused_task_ids=paused_set,
+            degraded_task_ids=deg_map.keys(),
             registry=eff_reg,
         )
         if demand_table is not None

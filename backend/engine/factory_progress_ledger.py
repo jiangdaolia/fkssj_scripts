@@ -11,9 +11,9 @@ from pathlib import Path
 from typing import Any, Collection, Literal, Mapping, Sequence
 
 from backend.engine.core.demand_table import (
+    HigherPriorityForbiddenCache,
     OrderedDemandRow,
-    compute_higher_priority_forbidden_items,
-    compute_priority_deducted_demands,
+    compute_factory_deducted_demands,
 )
 from backend.engine.recipe_dag import (
     DEFAULT_INSTANT_CRAFT_THRESHOLD_SECONDS,
@@ -836,8 +836,8 @@ def should_skip_factory_visit(
     # 开启原料可达性过滤时，先推演空厂畅通秒产在当前物理库存下可即刻提供的虚拟库存，避免误跳过级联可造项
     virtual_raw: dict[str, int] = dict(inventory)
     rows_tuple = tuple(demand_rows or ())
+    forbidden_cache = HigherPriorityForbiddenCache(rows_tuple, recipes=catalog)
     forbidden_for_restock: frozenset[str] = frozenset()
-    forbidden_by_rank: dict[int, frozenset[str]] = {}
     demand_plan = None
     if check_ingredients:
         empty_unblocked_buildings: set[str] = set()
@@ -906,12 +906,7 @@ def should_skip_factory_visit(
                     break
 
         if rows_tuple:
-            restock_rank = max(int(r.priority_rank) for r in rows_tuple) + 1
-            forbidden_for_restock = compute_higher_priority_forbidden_items(
-                rows_tuple,
-                restock_rank,
-                recipes=catalog,
-            )
+            forbidden_for_restock = forbidden_cache.for_restock()
             if demand_produce_enabled:
                 all_in_prog: dict[str, int] = {}
                 for b_state in state.dynamic.buildings.values():
@@ -927,13 +922,11 @@ def should_skip_factory_visit(
                         all_in_prog[it_k] = all_in_prog.get(it_k, 0) + int(cnt_v)
                     for it_k in b_proj_all.predicted_remaining_slots:
                         all_in_prog[it_k] = all_in_prog.get(it_k, 0) + 1
-                demand_plan = compute_priority_deducted_demands(
+                demand_plan = compute_factory_deducted_demands(
                     rows_tuple,
                     stock=inventory,
                     in_progress=all_in_prog,
                     recipes=catalog,
-                    expand_recipes=True,
-                    expand_crop_to_seed=True,
                 )
 
     projections = {}
@@ -1014,12 +1007,7 @@ def should_skip_factory_visit(
                         )
                         if order_net > 0 and demand_plan is not None:
                             rank = demand_plan.item_best_priority_rank.get(item, 999_999)
-                            forbidden = forbidden_by_rank.setdefault(
-                                rank,
-                                compute_higher_priority_forbidden_items(
-                                    rows_tuple, rank, recipes=catalog
-                                ),
-                            )
+                            forbidden = forbidden_cache.for_rank(rank)
                         else:
                             forbidden = forbidden_for_restock
                         if any(

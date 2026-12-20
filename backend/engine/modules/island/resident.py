@@ -39,10 +39,10 @@ from backend.engine.core.contracts import (
 )
 from backend.engine.modules.island._fulfillment_helpers import (
     RED_BACK_PT,
+    build_demand_recheck_waiting_draft,
     clear_consumer_demands,
     compute_consumer_forbidden_items,
     record_consumer_stock_spent,
-    resolve_demand_recheck_cooldown_ms,
     set_consumer_demands,
 )
 from backend.engine.modules.island._supply_helpers import live_now_ms
@@ -207,7 +207,7 @@ def _order_signature(
 
 
 class IslandResidentDeliverTask(BaseAutonomousTask):
-    """居民订单自由库存零冷却连交一等自治任务单元（严禁建立高优库存预留）。"""
+    """居民订单按模块需求表品名级礼让连交一等自治任务单元（ADR-0027）。"""
 
     descriptor = TaskDescriptor(
         task_id="island.resident:deliver",
@@ -726,19 +726,12 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
             )
 
         if gross_pending_demands:
-            cooldown_ms = resolve_demand_recheck_cooldown_ms(ctx.desired_config)
-            wake_at_ms = live_now_ms(ctx) + cooldown_ms
-            cooldown_min = max(1, (cooldown_ms + 59_999) // 60_000)
-            return TaskExecutionDraft.waiting_schedule(
-                wake_at_ms,
-                persistent=False,
-                wait_summary=(
-                    f"高优需求按表礼让，约 {cooldown_min} 分钟后重检"
-                    if yielded_any
-                    else f"物资不足已登记模块需求表，约 {cooldown_min} 分钟后重检"
-                ),
+            return build_demand_recheck_waiting_draft(
+                ctx,
+                yielded=yielded_any,
+                wrote_demand_table=not res_cfg["skip_production_required_orders"],
                 claimed_made_progress=made_progress,
-                action_evidences=tuple(action_evidences),
+                action_evidences=action_evidences,
                 event=task_event,
             )
 
@@ -792,7 +785,7 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
 
 
 class IslandResidentModule(BaseGameplayModule):
-    """居民订单自由库存零冷却连交薄宿主模块（严禁建立高优库存预留）。"""
+    """居民订单按模块需求表品名级礼让连交薄宿主模块（ADR-0027）。"""
 
     descriptor = ModuleDescriptor(
         module_id="island.resident",

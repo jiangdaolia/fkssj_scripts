@@ -22,8 +22,10 @@ from types import MappingProxyType
 from typing import Collection, Literal, Mapping, Sequence
 
 from backend.engine.core.demand_table import (
+    HigherPriorityForbiddenCache as HigherPriorityForbiddenCache,
     OrderedDemandRow as OrderedDemandRow,
     PriorityDeductedDemandPlan as PriorityDeductedDemandPlan,
+    compute_factory_deducted_demands as compute_factory_deducted_demands,
     compute_higher_priority_forbidden_items as compute_higher_priority_forbidden_items,
     compute_priority_deducted_demands as compute_priority_deducted_demands,
 )
@@ -246,14 +248,12 @@ def compute_factory_demand_plan(
     in_progress_by_item: Mapping[str, int] | None = None,
     recipes: Mapping[str, RecipeNode] = DEFAULT_RECIPE_CATALOG,
 ) -> PriorityDeductedDemandPlan:
-    """基于物理总库存、在产与模块需求表活跃行，自顶向下展开配方并按优先级逐行抵扣。"""
-    return compute_priority_deducted_demands(
+    """基于物理总库存、在产与模块需求表活跃行，自顶向下展开配方并合并选种厂种子需求后统一抵扣。"""
+    return compute_factory_deducted_demands(
         tuple(demand_rows or ()),
         stock=raw_inventory,
         in_progress=in_progress_by_item,
         recipes=recipes,
-        expand_recipes=True,
-        expand_crop_to_seed=True,
     )
 
 
@@ -767,8 +767,8 @@ def plan_non_empty_building_instant_slot_fill(
     work_in_prog = _normalize_item_int_map(in_progress_by_item)
     depths = compute_crafted_depths(recipes)
     rows_tuple = tuple(demand_rows or ())
-    forbidden_for_restock = compute_restock_forbidden_items(rows_tuple, recipes=recipes)
-    forbidden_by_rank: dict[int, frozenset[str]] = {}
+    forbidden_cache = HigherPriorityForbiddenCache(rows_tuple, recipes=recipes)
+    forbidden_for_restock = forbidden_cache.for_restock()
 
     allowed_set = _normalize_item_set(allowed_items) if allowed_items is not None else None
     building_instants = [
@@ -835,12 +835,7 @@ def plan_non_empty_building_instant_slot_fill(
                 )
                 if order_net > 0 and demand_plan is not None:
                     rank = demand_plan.item_best_priority_rank.get(item, 999_999)
-                    forbidden = forbidden_by_rank.setdefault(
-                        rank,
-                        compute_higher_priority_forbidden_items(
-                            rows_tuple, rank, recipes=recipes
-                        ),
-                    )
+                    forbidden = forbidden_cache.for_rank(rank)
                 else:
                     forbidden = forbidden_for_restock
                 if has_forbidden_ingredient(node, forbidden):
@@ -1162,8 +1157,8 @@ def select_next_item_for_empty_building(
         eff_order_gaps = demand_plan.crafted_net_demands
         eff_order_prios = demand_plan.item_best_priority_rank
 
-    forbidden_by_rank: dict[int, frozenset[str]] = {}
-    forbidden_for_restock = compute_restock_forbidden_items(rows_tuple, recipes=recipes)
+    forbidden_cache = HigherPriorityForbiddenCache(rows_tuple, recipes=recipes)
+    forbidden_for_restock = forbidden_cache.for_restock()
 
     # 2 & 3. 备货水位级联需求（keep_stock == 0 时不触发普通备货水位，仅保留模块需求表与淡水）
     eff_keep = max(0, int(keep_stock))
@@ -1222,12 +1217,7 @@ def select_next_item_for_empty_building(
         if order_gap > 0:
             target_rank = int(eff_order_prios.get(item, 999_999))
             if rows_tuple:
-                forbidden = forbidden_by_rank.setdefault(
-                    target_rank,
-                    compute_higher_priority_forbidden_items(
-                        rows_tuple, target_rank, recipes=recipes
-                    ),
-                )
+                forbidden = forbidden_cache.for_rank(target_rank)
                 if has_forbidden_ingredient(node, forbidden):
                     continue
             tier = "order"

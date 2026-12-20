@@ -10,15 +10,22 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import math
 from typing import Any
 
 from backend.engine.core.context import CycleContext, TaskExecutionContext
-from backend.engine.core.demand_table import (
-    ModuleDemandTable,
-    compute_higher_priority_forbidden_items,
+from backend.engine.core.contracts import (
+    ActionEvidence,
+    TaskEventContribution,
+    TaskExecutionDraft,
 )
+from backend.engine.core.demand_table import (
+    compute_higher_priority_forbidden_items,
+    resolve_active_demand_rows,
+    resolve_demand_table,
+)
+from backend.engine.modules.island._supply_helpers import live_now_ms
 from backend.engine.modules.island._vision_helpers import (
     RED_BACK_PT,
     SHORTAGE_MODAL_CLOSE_X_PT,
@@ -73,21 +80,46 @@ def resolve_demand_recheck_cooldown_ms(
     return max(MIN_DEMAND_RECHECK_COOLDOWN_MS, min(MAX_DEMAND_RECHECK_COOLDOWN_MS, ms_int))
 
 
-def resolve_demand_table(
+def build_demand_recheck_waiting_draft(
     ctx: TaskExecutionContext | CycleContext,
-) -> ModuleDemandTable | None:
-    """解析当前会话的纯被动模块需求表（唯一源 `ctx.demand_table`，兼容旧投影上下文）。"""
-    table = getattr(ctx, "demand_table", None)
-    if isinstance(table, ModuleDemandTable):
-        return table
-    if table is not None:
-        return table
-    as_legacy = getattr(ctx, "as_legacy_cycle_context", None)
-    if callable(as_legacy):
-        legacy = as_legacy()
-        if legacy is not None:
-            return getattr(legacy, "demand_table", None)
-    return None
+    *,
+    subject_prefix: str = "",
+    yielded: bool = False,
+    wrote_demand_table: bool = True,
+    wait_summary_template: str | None = None,
+    earliest_wake_at_ms: int | None = None,
+    claimed_made_progress: bool = False,
+    action_evidences: Sequence[ActionEvidence] = (),
+    event: TaskEventContribution | None = None,
+) -> TaskExecutionDraft:
+    """统一构建消费模块缺货/按表礼让后的非持久化 `waiting_schedule` 冷却重检草稿（复用 `basic.reconnectInterval`）。"""
+    cooldown_ms = resolve_demand_recheck_cooldown_ms(ctx.desired_config)
+    now_ms = live_now_ms(ctx)
+    wake_at_ms = now_ms + cooldown_ms
+    if earliest_wake_at_ms is not None:
+        wake_at_ms = min(int(earliest_wake_at_ms), wake_at_ms)
+    cooldown_min = max(1, (cooldown_ms + 59_999) // 60_000)
+
+    if wait_summary_template is not None:
+        wait_summary = wait_summary_template.format(cooldown_min=cooldown_min)
+    elif yielded:
+        wait_summary = f"{subject_prefix}高优需求按表礼让，约 {cooldown_min} 分钟后重检"
+    elif wrote_demand_table:
+        if subject_prefix:
+            wait_summary = f"{subject_prefix}货箱缺货已登记模块需求表，约 {cooldown_min} 分钟后重检"
+        else:
+            wait_summary = f"物资不足已登记模块需求表，约 {cooldown_min} 分钟后重检"
+    else:
+        wait_summary = f"{subject_prefix}物资不足（未启用需求写表），约 {cooldown_min} 分钟后重检"
+
+    return TaskExecutionDraft.waiting_schedule(
+        wake_at_ms,
+        persistent=False,
+        wait_summary=wait_summary,
+        claimed_made_progress=claimed_made_progress,
+        action_evidences=tuple(action_evidences),
+        event=event,
+    )
 
 
 def _resolve_consumer_demand_priority(
@@ -135,7 +167,8 @@ def compute_consumer_forbidden_items(
     proj = getattr(ctx, "projection", None)
     degradation = getattr(ctx, "degradation", None)
     demand_priority = _resolve_consumer_demand_priority(ctx)
-    active_rows = demand_table.active_rows(
+    active_rows = resolve_active_demand_rows(
+        ctx,
         demand_priority=demand_priority,
         projection=proj,
         degradation=degradation,
@@ -216,6 +249,7 @@ __all__ = [
     "RED_BACK_PT",
     "SHORTAGE_MODAL_CLOSE_EXPECTED_PT",
     "SHORTAGE_MODAL_CLOSE_X_PT",
+    "build_demand_recheck_waiting_draft",
     "capture_frame",
     "clear_consumer_demands",
     "click_point",
