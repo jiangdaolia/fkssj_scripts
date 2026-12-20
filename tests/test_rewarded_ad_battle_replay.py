@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 
 from backend.engine.core.context import TaskExecutionContext
-from backend.engine.core.contracts import FinishScope, TaskOutcomeStatus
+from backend.engine.core.contracts import TaskOutcomeStatus
 from backend.engine.core.executor import TaskPipelineExecutor
 from backend.engine.modules.battle._trial_layout import (
     TRIAL_AD_PURPLE_BUBBLE_PT,
@@ -255,8 +255,9 @@ async def test_end_to_end_real_frames_12_13_trial_ad_sweep_and_14_15_16_stage_af
         rewarded_ad_ledger=RewardedAdSessionLedger(epoch="ep-replay-trial"),
     )
     rep_t = await TaskPipelineExecutor().run_task_unit(BattleTrialAdSweepModule().task_units()[0], ctx_t)
-    assert rep_t.outcome.status is TaskOutcomeStatus.COMPLETED
-    assert rep_t.outcome.finish_scope is FinishScope.DAILY
+    assert rep_t.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert rep_t.outcome.persistent_schedule is True
+    assert rep_t.outcome.wake_at_ms is not None
     assert rep_t.outcome.made_progress is True
     b_trial.raw_input.assert_no_forbidden_clicks(DEFAULT_CALIBRATION)
 
@@ -358,7 +359,8 @@ async def test_end_to_end_real_frames_12_13_trial_ad_sweep_and_14_15_16_stage_af
         rewarded_ad_ledger=RewardedAdSessionLedger(epoch="ep-replay-stage"),
     )
     rep_s = await TaskPipelineExecutor().run_task_unit(BattleStageAdAfkModule().task_units()[0], ctx_s)
-    assert rep_s.outcome.status is TaskOutcomeStatus.COMPLETED
-    assert rep_s.outcome.finish_scope is FinishScope.DAILY
+    assert rep_s.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert rep_s.outcome.persistent_schedule is True
+    assert rep_s.outcome.wake_at_ms is not None
     assert rep_s.outcome.made_progress is True
     b_stage.raw_input.assert_no_forbidden_clicks(DEFAULT_CALIBRATION)

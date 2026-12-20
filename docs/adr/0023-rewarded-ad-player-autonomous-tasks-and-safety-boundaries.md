@@ -54,3 +54,11 @@
   - [ADR-0013](./0013-world-safety-context-proofs-and-shared-fleet-foundation.md)：10 类付费硬黑名单保持零放宽，新增广告期三区域正向白名单围栏与非人工外跳零点击熔断护栏。
   - [ADR-0014](./0014-autonomous-gameplay-task-contract-and-evidence-gates.md)：5 个激励广告任务全量遵守六阶段门禁、三档**正交证据**与幂等**规范撤退**契约；`battle.trial:sweep` 仅做实机坐标漂移与绿色按钮同帧验真修复，严守零钻石/零广告红线。
 - **领域词典与离线夹具基线**：同步在 [GLOSSARY.md](../../GLOSSARY.md) 沉淀 **激励广告**、**激励广告播放器** 与 **免广短路** 3 项规范领域术语；离线回放基线涵盖 `prototype/rewarded-ad-player`（12 帧播放器实机帧）与 `samples/rewarded-ad-ui-calibration`（16 帧 4 域 UI 标定帧）共 28 帧脱敏夹具，遵循 `.gitignore` 主仓夹具目录 + 录制 Apple Vision 转录 JSON 双轨回归约定。
+
+## 2026-12-20 局部演进：12 小时持久化循环复检与招募首帧 `absent` 防抖
+
+- **背景**：实机运行发现在 `Asia/Shanghai 00:00` 刚跨日不久（如 `00:15`）巡检时，部分激励广告入口（如英雄招募、藏品搜集、闯关挂机 2 小时收益）可能尚未随客户端完成新一周期刷新或仍停留在前一周期已耗尽态；若沿用自然日一次性 `FinishScope.DAILY` 锁死整天，会导致当天后续时段完全漏看。
+- **演进边界**：
+  1. 全部 5 个常驻激励广告任务（`welfare.adShop:claim`、`hero.adRecruit:claim`、`antique.adRecruit:claim`、`battle.trial.adSweep:claim`、`battle.stage.adAfk:claim`）将 `TaskDescriptor.finish_scope` 演进为 `FinishScope.CYCLE`：正向验真本周期耗尽（并经 `withdraw + exit_gate` 完整通过后）不再锁死整个自然日，而是将 `ad_recheck_next_due_at = now_ms + 12h`（`AD_EXHAUSTED_RECHECK_COOLDOWN_MS = 12 * 3600 * 1000`，叠加 `P3` 轮间冷却自然约 12 小时）持久化写入 `real_engine_runtime_state.cooldowns_json` 并返回 `WAITING_SCHEDULE(persistent=True)`；
+  2. 冷却到期后自动恢复 `READY` 重新巡检（其中 `battle.trial.adSweep` 重置上一周期 `dungeonsExhausted` 重扫全部 3 本试炼页签，`welfare.adShop` 保留玩家新增勾选商品可突破冷却立即重检的既有能力）；福利卡片在冷却期内展示「冷却复检 · 下次复检 HH:MM」，到期后回归「待巡检」；
+  3. `hero.adRecruit:claim` 与 `antique.adRecruit:claim` 将进场首帧防抖由仅 `unknown` 扩展至 `unknown / absent`，首帧未见小电视时延迟重拍 1 帧复核，避免切页动画淡入竞态误判耗尽，且 0 次观看直接确认无小电视时不再将 `claimedCount` 虚报为 `3`。

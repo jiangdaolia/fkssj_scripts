@@ -1305,7 +1305,11 @@ class TaskExecutionDraft:
         wait_summary: str = "",
         claimed_made_progress: bool = False,
         action_evidences: Iterable[ActionEvidence] = (),
+        daily_exhaustion: DailyExhaustionEvidence | None = None,
+        verified_noop: bool = False,
+        verified_noop_reason: str = "",
         event: TaskEventContribution | Mapping[str, Any] | None = None,
+        daily_commit_fn: DailyCommitCallback | None = None,
         peer_drafts: Mapping[str, TaskExecutionDraft] | None = None,
     ) -> TaskExecutionDraft:
         return cls(
@@ -1315,7 +1319,11 @@ class TaskExecutionDraft:
             wait_summary=str(wait_summary or ""),
             claimed_made_progress=claimed_made_progress,
             action_evidences=tuple(action_evidences),
+            daily_exhaustion=daily_exhaustion,
+            verified_noop=verified_noop,
+            verified_noop_reason=str(verified_noop_reason or ""),
             event=event,
+            daily_commit_fn=daily_commit_fn,
             peer_drafts=dict(peer_drafts or {}),
         )
 

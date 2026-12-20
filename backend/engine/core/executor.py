@@ -165,9 +165,40 @@ def judge_task_draft(
             final_scope = None
             final_error = "; ".join(notes)
 
+    elif (
+        final_status is TaskOutcomeStatus.WAITING_SCHEDULE
+        and draft.persistent_schedule
+        and draft.daily_commit_fn is not None
+    ):
+        daily_ev = draft.daily_exhaustion
+        if daily_ev is not None:
+            ledger_trusted = daily_ev.source == "daily_ledger"
+            entry_ok = entry.verified or ledger_trusted
+            if not entry_ok:
+                judge_rejected_daily = True
+                notes.append("目标界面未通过正交进场验真，拒绝写入持久化耗尽冷却并转任务降级")
+            elif daily_ev.ocr_empty:
+                judge_rejected_daily = True
+                notes.append("OCR 空读严禁写入持久化耗尽冷却，已转任务降级")
+            elif daily_ev.unclassified_text:
+                judge_rejected_daily = True
+                notes.append("文案无法分类严禁写入持久化耗尽冷却，已转任务降级")
+            elif not daily_ev.is_positive_evidence:
+                judge_rejected_daily = True
+                notes.append("耗尽证据不满足正向判定标准，拒绝写入持久化耗尽冷却并转任务降级")
+            else:
+                should_commit_daily = True
+
+            if judge_rejected_daily:
+                final_status = TaskOutcomeStatus.DEGRADED
+                final_scope = None
+                final_error = "; ".join(notes)
+        else:
+            should_commit_daily = True
+
     # 规则 3：区分「已验真无事可做」静默完结与「有目标无净增量」no_progress 收敛
     if (
-        final_status is TaskOutcomeStatus.COMPLETED
+        final_status in (TaskOutcomeStatus.COMPLETED, TaskOutcomeStatus.WAITING_SCHEDULE)
         and not final_made_progress
         and draft.verified_noop
         and entry.verified
@@ -1199,12 +1230,19 @@ class TaskPipelineExecutor:
                         degraded_reason_to_report = outcome.error_reason or "退场复采证据裁决降级"
                         degraded_stage_to_report = "post_withdraw_sync"
 
-            # 仅在 withdraw + exit_gate 完整通过、未发生硬中断/熔断/兜底降级且最终仍为 DAILY 时落盘当日台账
+            # 仅在 withdraw + exit_gate 完整通过、未发生硬中断/熔断/兜底降级且最终仍为 DAILY 或持久化长冷却时落盘台账
             if not dry_run and not exit_gate_fallback_used:
                 self._raise_if_hard_interrupted(task_ctx)
+                can_commit_primary = (
+                    outcome.finish_scope is FinishScope.DAILY
+                    or (
+                        outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+                        and outcome.persistent_schedule
+                    )
+                )
                 if (
                     pending_daily_commit is not None
-                    and outcome.finish_scope is FinishScope.DAILY
+                    and can_commit_primary
                     and outcome.status is not TaskOutcomeStatus.DEGRADED
                 ):
                     maybe_commit = pending_daily_commit()
@@ -1212,9 +1250,16 @@ class TaskPipelineExecutor:
                         await maybe_commit
                 for pid, p_commit_fn in pending_peer_daily_commits:
                     p_out = peer_outcomes.get(pid)
+                    can_commit_peer = p_out is not None and (
+                        p_out.finish_scope is FinishScope.DAILY
+                        or (
+                            p_out.status is TaskOutcomeStatus.WAITING_SCHEDULE
+                            and p_out.persistent_schedule
+                        )
+                    )
                     if (
-                        p_out is not None
-                        and p_out.finish_scope is FinishScope.DAILY
+                        can_commit_peer
+                        and p_out is not None
                         and p_out.status is not TaskOutcomeStatus.DEGRADED
                     ):
                         maybe_p_commit = p_commit_fn()

@@ -42,7 +42,7 @@ class AntiqueAdRecruitClaimTask(_BaseAdRecruitClaimTask):
         role=TaskRole.STANDALONE,
         default_tier=PriorityTier.P3,
         default_order=130,
-        finish_scope=FinishScope.DAILY,
+        finish_scope=FinishScope.CYCLE,
         preemptible=True,
         leaves_clean_hud=True,
         preempt_withdrawal_timeout_ms=90_000,

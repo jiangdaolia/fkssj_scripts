@@ -897,8 +897,9 @@ async def test_standards_transient_unknown_ocr_debounce_retry_in_ad_shop_and_her
         panel_session={"ad_shop_frame": blurry_frame},
     )
     draft_s = await WelfareAdShopModule().task_units()[0].execute(ctx_s, entry=entry_s)
-    assert draft_s.status is TaskOutcomeStatus.COMPLETED
-    assert draft_s.finish_scope is FinishScope.DAILY
+    assert draft_s.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert draft_s.persistent_schedule is True
+    assert draft_s.wake_at_ms is not None
 
     # 2. hero.adRecruit: 第 1 帧小电视图标在但 OCR 空(unknown)，防抖重拍第 2 帧小电视消失(absent) -> 正常 DAILY 而非误降级
     rec_img_icon = np.full((REF_WIN_H, REF_WIN_W, 3), 120, dtype=np.uint8)
@@ -932,8 +933,9 @@ async def test_standards_transient_unknown_ocr_debounce_retry_in_ad_shop_and_her
         panel_session={"recruit_frame": blurry_h},
     )
     draft_h = await HeroAdRecruitModule().task_units()[0].execute(ctx_h, entry=entry_h)
-    assert draft_h.status is TaskOutcomeStatus.COMPLETED
-    assert draft_h.finish_scope is FinishScope.DAILY
+    assert draft_h.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert draft_h.persistent_schedule is True
+    assert draft_h.wake_at_ms is not None
 
 
 def test_standards6_hud_gate_strict_ad_chrome_p0_priority_and_single_probe_per_frame() -> None:

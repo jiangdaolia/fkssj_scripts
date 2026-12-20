@@ -11,7 +11,6 @@ import pytest
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.core.contracts import (
     EligibilityView,
-    FinishScope,
     PriorityTier,
     TaskEligibilityStatus,
     TaskOutcomeStatus,
@@ -329,8 +328,9 @@ async def test_stage_afk_over_1min_resets_free_claim_then_watches_2h_ad_and_veri
     )
     report = await TaskPipelineExecutor().run_task_unit(mod.task_units()[0], ctx)
 
-    assert report.outcome.status is TaskOutcomeStatus.COMPLETED
-    assert report.outcome.finish_scope is FinishScope.DAILY
+    assert report.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert report.outcome.persistent_schedule is True
+    assert report.outcome.wake_at_ms is not None
     assert report.outcome.made_progress is True
     assert state["free_claim_clicks"] == 1
     assert ledger.wave_watched_count == 1
@@ -354,8 +354,9 @@ async def test_stage_afk_under_1min_already_exhausted_marks_daily_noop() -> None
     )
     report = await TaskPipelineExecutor().run_task_unit(mod.task_units()[0], ctx)
 
-    assert report.outcome.status is TaskOutcomeStatus.COMPLETED
-    assert report.outcome.finish_scope is FinishScope.DAILY
+    assert report.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert report.outcome.persistent_schedule is True
+    assert report.outcome.wake_at_ms is not None
     assert report.outcome.made_progress is False
     assert state["free_claim_clicks"] == 0
     assert ledger.wave_watched_count == 0
@@ -382,8 +383,9 @@ async def test_stage_afk_vip_modal_shortcut_unavailable_missing_anchor_and_exter
         },
     )
     rep_vip = await TaskPipelineExecutor().run_task_unit(mod_vip.task_units()[0], ctx_vip)
-    assert rep_vip.outcome.status is TaskOutcomeStatus.COMPLETED
-    assert rep_vip.outcome.finish_scope is FinishScope.DAILY
+    assert rep_vip.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert rep_vip.outcome.persistent_schedule is True
+    assert rep_vip.outcome.wake_at_ms is not None
     assert rep_vip.outcome.made_progress is True
     assert ledger_vip.wave_watched_count == 0
     bundle_vip.raw_input.assert_no_forbidden_clicks(DEFAULT_CALIBRATION)
@@ -600,8 +602,9 @@ async def test_stage_afk_enter_retries_popup_animation_and_accepts_ocr_jitter_ti
     report = await TaskPipelineExecutor().run_task_unit(BattleStageAdAfkModule().task_units()[0], ctx)
     assert report.entry_result is not None
     assert report.entry_result.verified is True
-    assert report.outcome.status is TaskOutcomeStatus.COMPLETED
-    assert report.outcome.finish_scope is FinishScope.DAILY
+    assert report.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert report.outcome.persistent_schedule is True
+    assert report.outcome.wake_at_ms is not None
     assert report.outcome.made_progress is True
     assert any(anchor == "hangup_close_x" for _, anchor in state["verified_clicks"])
     bundle.raw_input.assert_no_forbidden_clicks(DEFAULT_CALIBRATION)

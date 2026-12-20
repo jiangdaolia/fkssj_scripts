@@ -347,8 +347,8 @@ def assert_contract_2_verified_noop(setup_fn: CaseSetupFactory) -> StandaloneRun
     assert report.ok is True, f"不变量②失败：已验真无事可做不应报降级或失败 ({report.error})"
     assert report.pipeline_report is not None
     pipe = report.pipeline_report
-    assert pipe.outcome.status is TaskOutcomeStatus.COMPLETED, (
-        f"不变量②失败：期望合法静默 COMPLETED，实际 {pipe.outcome.status}"
+    assert pipe.outcome.status is setup.expected_outcome_status, (
+        f"不变量②失败：期望合法静默 {setup.expected_outcome_status}，实际 {pipe.outcome.status}"
     )
     assert pipe.outcome.made_progress is False, "不变量②失败：静默完结严禁虚报 made_progress=True"
     assert pipe.evidence.entry_verified is True, "不变量②失败：静默完结必须基于已验真的目标界面"
