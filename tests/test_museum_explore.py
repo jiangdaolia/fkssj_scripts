@@ -410,13 +410,18 @@ def _install_museum_screen_driver(
 def _build_museum_harness(
     *,
     mode: str = "claim_and_dispatch",
+    desired_config: Mapping[str, Any] | None = None,
     runtime_state: Mapping[str, Any] | None = None,
     now_ms: int = 1_781_500_000_000,
     account_id: int = 1,
     sink: Any | None = None,
     preempt_after_claim: bool = False,
 ) -> tuple[IslandMuseumExploreTask, ModuleRegistry, ContractTestHarness, dict[str, Any]]:
-    cfg: dict[str, Any] = {"island": {"museum": {"enabled": True, "maps": []}}}
+    cfg: dict[str, Any] = (
+        dict(desired_config)
+        if desired_config is not None
+        else {"island": {"museum": {"enabled": True, "maps": []}}}
+    )
     mod = IslandMuseumModule()
     unit = mod.units[0]
     assert isinstance(unit, IslandMuseumExploreTask)
@@ -1081,3 +1086,449 @@ async def test_independent_module_loops_preempt_by_priority_on_collision() -> No
     ]
     # 且 P0 定时等待槽位可直接暴露给休眠唤醒截断（earliest_p0_schedule_wake_ms == now + 5m）
     assert sched_custom.earliest_p0_schedule_wake_ms(now_ms=now_box[0]) == now_box[0] + 300_000
+
+def test_museum_dual_source_vision_status_pill_fallback_badge_and_padlock() -> None:
+    """双源视觉观测：整槽 1x OCR 为空时回退底部胶囊 OCR、紧缩卡槽白锁识锁、地图右上绿勾与中央暗化锁头正交判定。"""
+    import cv2
+
+    from backend.engine.modules.island._museum_vision import (
+        MUSEUM_MAP_CARD_BOUNDS,
+        MUSEUM_TEAM_SLOT_BOX_ROIS,
+        observe_map_nodes,
+        observe_team_slots,
+    )
+
+    frame_bgr = np.full((1674, 894, 3), (120, 95, 70), dtype=np.uint8)
+    # 给槽位 1 绘制非纯色内容（触发紧缩底部胶囊 OCR 回退）
+    cv2.rectangle(frame_bgr, (25, 1320), (180, 1420), (210, 170, 90), -1)
+    cv2.rectangle(frame_bgr, (25, 1422), (180, 1468), (25, 25, 25), -1)
+    cv2.rectangle(frame_bgr, (60, 1432), (140, 1456), (40, 220, 60), -1)
+
+    # 给槽位 2/3 绘制灰底 + 中央白色锁身（紧缩卡槽内白锁特征）
+    for slot_roi in MUSEUM_TEAM_SLOT_BOX_ROIS[1:]:
+        x1, y1, x2, y2 = slot_roi
+        cv2.rectangle(frame_bgr, (x1, y1), (x2, y2), (110, 108, 112), -1)
+        cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+        cv2.rectangle(frame_bgr, (cx - 24, cy - 26), (cx + 24, cy + 28), (235, 232, 236), -1)
+
+    # 给地图 1 绘制彩色风景 + 右上角白底绿色对勾完成徽章
+    m1_x1, m1_y1, m1_x2, m1_y2 = MUSEUM_MAP_CARD_BOUNDS[1]
+    cv2.rectangle(frame_bgr, (m1_x1 + 6, m1_y1 + 6), (m1_x2 - 6, m1_y2 - 20), (220, 160, 40), -1)
+    cv2.circle(frame_bgr, (m1_x2 - 8, m1_y1 + 10), 22, (250, 250, 250), -1)
+    cv2.line(frame_bgr, (m1_x2 - 19, m1_y1 + 10), (m1_x2 - 10, m1_y1 + 20), (30, 210, 45), 6)
+    cv2.line(frame_bgr, (m1_x2 - 10, m1_y1 + 20), (m1_x2 + 6, m1_y1 + 1), (30, 210, 45), 6)
+
+    # 给地图 2..8 绘制暗化遮罩 + 中央白紫锁身（三维正交锁头特征）
+    for mid in range(2, 9):
+        mx1, my1, mx2, my2 = MUSEUM_MAP_CARD_BOUNDS[mid]
+        cv2.rectangle(frame_bgr, (mx1 + 4, my1 + 4), (mx2 - 4, my2 - 4), (48, 42, 46), -1)
+        icx = (mx1 + mx2) // 2
+        icy = (my1 + min(my1 + 104, my2)) // 2
+        cv2.rectangle(frame_bgr, (icx - 20, icy - 20), (icx + 20, icy + 22), (236, 224, 228), -1)
+
+    frame = CapturedFrame(frame_bgr=frame_bgr, timestamp_s=0.0, frame_id="dual_vision_test")
+    seen_rois: list[str] = []
+
+    class _MockVision:
+        def ocr_roi(
+            self,
+            _img: np.ndarray,
+            _roi: tuple[int, int, int, int],
+            *,
+            roi_name: str = "",
+            **_kw: Any,
+        ) -> list[OcrLine]:
+            seen_rois.append(roi_name)
+            # 模拟实机现象：整槽 1x 返回空，底部紧缩状态胶囊 1x 准确出字「已完成」
+            if roi_name == "museum_team_slot_1_status":
+                return [OcrLine("已完成", 0.99, (45, 15, 125, 42))]
+            return []
+
+    class _MockPorts:
+        vision = _MockVision()
+
+    class _MockCtx:
+        ports = _MockPorts()
+
+    teams = observe_team_slots(_MockCtx(), frame)  # type: ignore[arg-type]
+    assert "museum_team_slot_1_status" in seen_rois
+    assert [t.status for t in teams] == ["claimable", "locked", "locked"]
+    assert teams[0].raw_text == "已完成"
+
+    maps = observe_map_nodes(_MockCtx(), frame)  # type: ignore[arg-type]
+    by_idx = {m.map_index: m for m in maps}
+    assert by_idx[1].unlocked is True
+    assert by_idx[1].claimable is True
+    for locked_idx in range(2, 9):
+        assert by_idx[locked_idx].unlocked is False
+        assert by_idx[locked_idx].claimable is False
+
+
+def test_museum_map_node_sorting_prefers_highest_unlocked_or_configured_maps() -> None:
+    """未配置 maps 时按编号降序优先高图；配置数字 ID 或中文名时按配置顺序优先。"""
+    from backend.engine.modules.island._museum_vision import observe_map_nodes
+
+    frame = CapturedFrame(
+        frame_bgr=np.full((1674, 894, 3), (85, 95, 110), dtype=np.uint8),
+        timestamp_s=0.0,
+        frame_id="sort_test",
+    )
+
+    class _MockVision:
+        def ocr_roi(
+            self,
+            _img: np.ndarray,
+            _roi: tuple[int, int, int, int],
+            *,
+            roi_name: str = "",
+            **_kw: Any,
+        ) -> list[OcrLine]:
+            # 仅解锁地图 1、3、5，其余返回未解锁
+            if roi_name in ("museum_map_node_1", "museum_map_node_3", "museum_map_node_5"):
+                return []
+            return [OcrLine("未解锁", 0.95, (10, 10, 60, 35))]
+
+    class _MockPorts:
+        vision = _MockVision()
+
+    class _MockCtx:
+        ports = _MockPorts()
+
+    default_nodes = observe_map_nodes(_MockCtx(), frame)  # type: ignore[arg-type]
+    unlocked_default = [n.map_index for n in default_nodes if n.unlocked]
+    assert unlocked_default == [5, 3, 1]
+
+    # 支持数字 ID 与带序号/纯中文名混合配置
+    pref_nodes = observe_map_nodes(
+        _MockCtx(),  # type: ignore[arg-type]
+        frame,
+        preferred_map_names=("1", "3.羽蛇神祭坛"),
+    )
+    unlocked_pref = [n.map_index for n in pref_nodes if n.unlocked]
+    assert unlocked_pref == [1, 3, 5]
+
+
+@pytest.mark.asyncio
+async def test_museum_shortage_uses_basic_reconnect_interval_from_config(tmp_path: Path) -> None:
+    """缺料重试冷却遵循 ADR-0027 复用 `basic.reconnectInterval`（如 10 分钟 = 600_000ms），不硬编码 5 分钟。"""
+    custom_interval_ms = 600_000
+    cfg: dict[str, Any] = {
+        "basic": {"reconnectInterval": custom_interval_ms},
+        "island": {"museum": {"enabled": True, "maps": []}},
+    }
+    store = StateStore(tmp_path / "museum_reconnect_10m.db")
+    acc = store.create_account(
+        nickname="博物馆10分钟重检测试号",
+        channel="wechat",
+        server_name="1区",
+        server_no="1",
+        account_code="museum-reconnect-10m",
+        sort_order=1,
+        engine_binding={"engineType": "wechat_vision", "windowTitle": "疯狂水世界"},
+        default_desired_config=cfg,
+        default_card_prefs={},
+    )
+    sink = EngineSink(store)
+    account_id = int(acc["id"])
+    now_ms = 1_781_500_000_000
+
+    unit, _reg, harness, _state = _build_museum_harness(
+        mode="shortage_skip",
+        desired_config=cfg,
+        now_ms=now_ms,
+        account_id=account_id,
+        sink=sink,
+    )
+    report = await harness.runner.run_task_unit(unit, harness.ctx)
+    assert report.pipeline_report.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    persisted = store.get_module_cooldowns(account_id, MUSEUM_MODULE_ID)
+    due_ms = persisted[MUSEUM_COOLDOWN_KEY]
+    assert now_ms + custom_interval_ms <= due_ms <= harness.bundle.clock.now_ms() + custom_interval_ms
+
+
+@pytest.mark.asyncio
+async def test_museum_all_unknown_slots_backs_off_with_reconnect_interval_and_warning(
+    tmp_path: Path,
+) -> None:
+    """探险寻宝面板验真通过但有效槽位全为 unknown 时，按 `basic.reconnectInterval` 退避重检并输出告警卡片与事件。"""
+    retry_ms = 420_000  # 7 分钟
+    cfg: dict[str, Any] = {
+        "basic": {"reconnectInterval": retry_ms},
+        "island": {"museum": {"enabled": True, "maps": []}},
+    }
+    store = StateStore(tmp_path / "museum_unknown_slots.db")
+    acc = store.create_account(
+        nickname="博物馆全盲退避测试号",
+        channel="wechat",
+        server_name="1区",
+        server_no="1",
+        account_code="museum-unknown-slots",
+        sort_order=1,
+        engine_binding={"engineType": "wechat_vision", "windowTitle": "疯狂水世界"},
+        default_desired_config=cfg,
+        default_card_prefs={},
+    )
+    sink = EngineSink(store)
+    account_id = int(acc["id"])
+    now_ms = 1_781_500_000_000
+
+    unit, _reg, harness, state = _build_museum_harness(
+        mode="all_exploring",
+        desired_config=cfg,
+        now_ms=now_ms,
+        account_id=account_id,
+        sink=sink,
+    )
+    # 覆写 OCR：主面板标题/托盘字样可验真，但 3 个槽位与地图全部返回空字符串（全 unknown）
+    orig_ocr = harness.bundle.ports.vision.ocr_roi
+
+    def _blind_slots_ocr(
+        img: np.ndarray, roi: tuple[int, int, int, int], *, roi_name: str = "", **kw: Any
+    ) -> list[OcrLine]:
+        if roi_name.startswith("museum_team_slot_") or roi_name.startswith("museum_map_node_"):
+            return []
+        return orig_ocr(img, roi, roi_name=roi_name, **kw)
+
+    harness.bundle.ports.vision.ocr_roi = _blind_slots_ocr  # type: ignore[method-assign]
+
+    report = await harness.runner.run_task_unit(unit, harness.ctx)
+    assert report.ok is True
+    assert report.pipeline_report.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert report.pipeline_report.outcome.persistent_schedule is True
+    assert report.pipeline_report.outcome.made_progress is False
+    assert state["screen"] == "hud"
+
+    out = harness.ctx.get_module_output("island.museum:explore")
+    assert isinstance(out, MuseumExploreResult)
+    assert out.slots_unrecognized is True
+    assert out.skipped_reason == "slots_unrecognized_retry"
+    persisted = store.get_module_cooldowns(account_id, MUSEUM_MODULE_ID)
+    assert now_ms + retry_ms <= persisted[MUSEUM_COOLDOWN_KEY] <= harness.bundle.clock.now_ms() + retry_ms
+
+    snap_ctx = CycleContext.for_snapshot(
+        account_id=account_id,
+        epoch="ep-museum-unknown",
+        desired_config=cfg,
+        projection=project_scheduling_config(cfg),
+        sink=None,  # type: ignore[arg-type]
+        now_ms=harness.bundle.clock.now_ms(),
+        daily_ledger={},
+        runtime_state=store.get_real_engine_runtime_state(account_id),
+    )
+    card = build_museum_card(
+        snap_ctx,
+        module_id=MUSEUM_MODULE_ID,
+        result=out,
+        enabled=True,
+        now_ms=harness.bundle.clock.now_ms(),
+    )
+    assert card.latest["status"] == "warning"
+    assert "槽位状态未识别" in card.latest["title"]
+    assert "7 分钟" in card.latest["title"]
+
+
+def test_museum_team_slot_noise_ocr_falls_back_to_status_pill_and_padlock() -> None:
+    """整槽 1x OCR 返回无意义噪点（如 '快仏'）时不得短路，须回退底部胶囊识别「已完成」且不屏蔽锁头判定。"""
+    import cv2
+
+    from backend.engine.modules.island._museum_vision import (
+        MUSEUM_TEAM_SLOT_BOX_ROIS,
+        observe_team_slots,
+    )
+
+    frame_bgr = np.full((1674, 894, 3), (120, 95, 70), dtype=np.uint8)
+    # 槽位 1 绘制非纯色内容
+    cv2.rectangle(frame_bgr, (25, 1320), (180, 1420), (210, 170, 90), -1)
+    cv2.rectangle(frame_bgr, (25, 1422), (180, 1468), (25, 25, 25), -1)
+    # 槽位 2/3 绘制灰底 + 中央白色锁身
+    for slot_roi in MUSEUM_TEAM_SLOT_BOX_ROIS[1:]:
+        x1, y1, x2, y2 = slot_roi
+        cv2.rectangle(frame_bgr, (x1, y1), (x2, y2), (110, 108, 112), -1)
+        cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+        cv2.rectangle(frame_bgr, (cx - 24, cy - 26), (cx + 24, cy + 28), (235, 232, 236), -1)
+
+    frame = CapturedFrame(frame_bgr=frame_bgr, timestamp_s=0.0, frame_id="noise_fallback_test")
+
+    class _NoisyVision:
+        def ocr_roi(
+            self,
+            _img: np.ndarray,
+            _roi: tuple[int, int, int, int],
+            *,
+            roi_name: str = "",
+            **_kw: Any,
+        ) -> list[OcrLine]:
+            # 整槽 1x 对 1/2/3 号槽都返回背景误识噪点
+            if roi_name in ("museum_team_slot_1", "museum_team_slot_2", "museum_team_slot_3"):
+                return [OcrLine("快仏", 0.42, (20, 20, 60, 45))]
+            # 底部胶囊 1x 准确读出槽位 1 的「已完成」
+            if roi_name == "museum_team_slot_1_status":
+                return [OcrLine("已完成", 0.99, (45, 15, 125, 42))]
+            return []
+
+    class _MockPorts:
+        vision = _NoisyVision()
+
+    class _MockCtx:
+        ports = _MockPorts()
+
+    teams = observe_team_slots(_MockCtx(), frame)  # type: ignore[arg-type]
+    assert [t.status for t in teams] == ["claimable", "locked", "locked"]
+    assert teams[0].raw_text == "已完成"
+
+
+@pytest.mark.asyncio
+async def test_museum_multi_team_claim_falls_back_to_remaining_map_badge_after_slot_claim() -> None:
+    """多队完成时：托盘槽位 1 领完后，阶段 1b 须补扫地图 2 残余可领奖绿勾节点，不短路漏领。"""
+    unit, _reg, harness, state = _build_museum_harness(mode="claim_and_dispatch")
+    multi_st = {"map2_claimable": True}
+
+    orig_ocr = harness.bundle.ports.vision.ocr_roi
+    orig_click = harness.bundle.ports.input_driver.click
+
+    def _ocr_multi(
+        img: np.ndarray, roi: tuple[int, int, int, int], *, roi_name: str = "", **kw: Any
+    ) -> list[OcrLine]:
+        # 模拟槽位 2 OCR 漏识（返回空），但地图 2 处于可领奖态
+        if roi_name == "museum_team_slot_2" and state["screen"] == "explore":
+            return []
+        if roi_name == "museum_map_node_2" and state["screen"] == "explore":
+            if multi_st["map2_claimable"]:
+                return [OcrLine("可领取", 0.97, (580, 500, 660, 535))]
+            return [OcrLine("未解锁", 0.95, (10, 10, 60, 35))]
+        return orig_ocr(img, roi, roi_name=roi_name, **kw)
+
+    def _click_multi(x: float, y: float, **kwargs: Any) -> Any:
+        label = str(kwargs.get("label") or "")
+        res = orig_click(x, y, **kwargs)
+        if label == "museum:map_2:open_claim":
+            multi_st["map2_claimable"] = False
+            state["screen"] = "congrats"
+        return res
+
+    harness.bundle.ports.vision.ocr_roi = _ocr_multi  # type: ignore[method-assign]
+    harness.bundle.ports.input_driver.click = _click_multi  # type: ignore[method-assign]
+
+    report = await harness.runner.run_task_unit(unit, harness.ctx)
+    assert report.ok is True
+    out = harness.ctx.get_module_output("island.museum:explore")
+    assert isinstance(out, MuseumExploreResult)
+    assert out.claimed_count == 2
+    labels = [lbl for _x, _y, lbl in state["clicks"]]
+    assert "museum:slot_1:open_claim" in labels
+    assert "museum:map_2:open_claim" in labels
+
+
+@pytest.mark.asyncio
+async def test_museum_shortage_with_earlier_exploring_team_uses_min_wake_and_matching_text(
+    tmp_path: Path,
+) -> None:
+    """缺料（reconnectInterval=10m）且存在 3 分钟后返航的在途队伍时，唤醒时间取 min 且文案与实际冷却一致。"""
+    retry_ms = 600_000  # 10 分钟
+    cfg: dict[str, Any] = {
+        "basic": {"reconnectInterval": retry_ms},
+        "island": {"museum": {"enabled": True, "maps": []}},
+    }
+    store = StateStore(tmp_path / "museum_shortage_min_return.db")
+    acc = store.create_account(
+        nickname="博物馆缺料取min测试号",
+        channel="wechat",
+        server_name="1区",
+        server_no="1",
+        account_code="museum-shortage-min",
+        sort_order=1,
+        engine_binding={"engineType": "wechat_vision", "windowTitle": "疯狂水世界"},
+        default_desired_config=cfg,
+        default_card_prefs={},
+    )
+    sink = EngineSink(store)
+    account_id = int(acc["id"])
+    now_ms = 1_781_500_000_000
+
+    unit, _reg, harness, _state = _build_museum_harness(
+        mode="shortage_skip",
+        desired_config=cfg,
+        now_ms=now_ms,
+        account_id=account_id,
+        sink=sink,
+    )
+    orig_ocr = harness.bundle.ports.vision.ocr_roi
+
+    def _ocr_with_slot2_returning(
+        img: np.ndarray, roi: tuple[int, int, int, int], *, roi_name: str = "", **kw: Any
+    ) -> list[OcrLine]:
+        # 槽位 2 正在探索，仅剩 00:03:00（180s < 10m）
+        if roi_name == "museum_team_slot_2":
+            return [OcrLine("00:03:00", 0.98, (215, 1430, 320, 1460))]
+        return orig_ocr(img, roi, roi_name=roi_name, **kw)
+
+    harness.bundle.ports.vision.ocr_roi = _ocr_with_slot2_returning  # type: ignore[method-assign]
+
+    report = await harness.runner.run_task_unit(unit, harness.ctx)
+    assert report.ok is True
+    assert report.pipeline_report.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    # 冷却应按最早返航 180s + 15s = 195s 计算，而非 10 分钟（600s）
+    expected_delta_ms = 180 * 1000 + 15_000
+    persisted = store.get_module_cooldowns(account_id, MUSEUM_MODULE_ID)
+    due_ms = persisted[MUSEUM_COOLDOWN_KEY]
+    assert now_ms + expected_delta_ms <= due_ms <= harness.bundle.clock.now_ms() + expected_delta_ms
+    assert "3 分钟" in report.pipeline_report.outcome.wait_summary
+    assert "10 分钟" not in report.pipeline_report.outcome.wait_summary
+
+    out = harness.ctx.get_module_output("island.museum:explore")
+    assert isinstance(out, MuseumExploreResult)
+    snap_ctx = CycleContext.for_snapshot(
+        account_id=account_id,
+        epoch="ep-museum-min-return",
+        desired_config=cfg,
+        projection=project_scheduling_config(cfg),
+        sink=None,  # type: ignore[arg-type]
+        now_ms=harness.bundle.clock.now_ms(),
+        daily_ledger={},
+        runtime_state=store.get_real_engine_runtime_state(account_id),
+    )
+    card = build_museum_card(
+        snap_ctx,
+        module_id=MUSEUM_MODULE_ID,
+        result=out,
+        enabled=True,
+        now_ms=harness.bundle.clock.now_ms(),
+    )
+    assert "3 分钟" in card.latest["title"]
+    assert "10 分钟" not in card.latest["title"]
+
+
+@pytest.mark.asyncio
+async def test_museum_failed_claim_does_not_misclassify_as_slots_unrecognized() -> None:
+    """存在 claimable 槽位但领奖未成功时，不得误判为 slots_unrecognized（槽位全盲）。"""
+    unit, _reg, harness, state = _build_museum_harness(mode="claim_and_dispatch")
+    orig_ocr = harness.bundle.ports.vision.ocr_roi
+    orig_click = harness.bundle.ports.input_driver.click
+
+    def _ocr_with_unknown_slot2(
+        img: np.ndarray, roi: tuple[int, int, int, int], *, roi_name: str = "", **kw: Any
+    ) -> list[OcrLine]:
+        # 槽位 1 仍为 claimable，槽位 2 识别为空（unknown）
+        if roi_name == "museum_team_slot_2" and state["screen"] == "explore":
+            return []
+        if roi_name == "museum_map_node_1" and state["screen"] == "explore":
+            return []
+        return orig_ocr(img, roi, roi_name=roi_name, **kw)
+
+    def _click_claim_no_effect(x: float, y: float, **kwargs: Any) -> Any:
+        label = str(kwargs.get("label") or "")
+        # 拦截 open_claim 使其停留在 explore 且状态不变（模拟领奖失败）
+        if label.endswith(":open_claim"):
+            state["clicks"].append((round(x, 1), round(y, 1), label))
+            return None
+        return orig_click(x, y, **kwargs)
+
+    harness.bundle.ports.vision.ocr_roi = _ocr_with_unknown_slot2  # type: ignore[method-assign]
+    harness.bundle.ports.input_driver.click = _click_claim_no_effect  # type: ignore[method-assign]
+
+    report = await harness.runner.run_task_unit(unit, harness.ctx)
+    assert report.ok is True
+    out = harness.ctx.get_module_output("island.museum:explore")
+    assert isinstance(out, MuseumExploreResult)
+    assert out.claimed_count == 0
+    assert out.slots_unrecognized is False
