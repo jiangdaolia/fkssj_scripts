@@ -1,4 +1,4 @@
-"""纯领域统一工厂生产规划器（ADR-0020 / ADR-0024 / Issue #155 / #157 / #181）。
+"""纯领域统一工厂生产规划器（ADR-0020 / ADR-0024 / ADR-0026 / Issue #155 / #157 / #181 / #188）。
 
 职责边界：
 - 零视觉、零 IO、零 asyncio、零调度器耦合；全部对外接口为纯函数与不可变 dataclass。
@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from fractions import Fraction
 from types import MappingProxyType
 from typing import Collection, Literal, Mapping, Sequence
 
@@ -1086,8 +1087,10 @@ def select_next_item_for_empty_building(
     1. 订单刚性缺口（`demand_produce_enabled=True` 且存在直接或级联订单缺口）：
        按 `order_item_priority` 升序 → 拓扑深度升序 → 净缺口降序；
     2. 淡水优先补仓水位（`fresh_water_stock > 0` 且 `淡水` 低于水位）；
-    3. 备货水位缺口（`keep_stock > 0`，按 `downstream_need > 0` 优先 → 拓扑深度升序 →
-       `owned + in_progress` 升序 → 缺口降序）。
+    3. 闲时补库水位缺口（`keep_stock > 0`，ADR-0026）：
+       按精确有理数相对水位 `Fraction(current_total, max(1, target + downstream_need))` 升序 →
+       `downstream_need > 0` 优先 → `current_total`（`owned + in_progress`）升序 →
+       拓扑深度 `depth` 升序 → 总缺口/下游需求/自身缺口降序 → 槽位升序。
 
     所有候选均须满足：不属于 `permanent_instant_items`、当前自由可用原料充足
     （`free = max(0, raw - reserved)`，严禁双扣）、且 `owned + in_progress < cap`。
@@ -1142,6 +1145,7 @@ def select_next_item_for_empty_building(
     # 2 & 3. 备货水位级联需求（keep_stock == 0 时不触发普通备货水位，仅保留订单与淡水）
     eff_keep = max(0, int(keep_stock))
     eff_fw = max(0, int(fresh_water_stock))
+    targets: dict[str, int] = {}
     restock_cascade: dict[str, tuple[int, int, int]] = {}
     if eff_keep > 0:
         targets = resolve_regular_factory_targets(
@@ -1202,11 +1206,14 @@ def select_next_item_for_empty_building(
             sort_key = (1, 0, depth, -fw_gap, slot_key, item)
         elif eff_keep > 0 and total_restock_need > 0:
             tier = "restock"
+            item_target = targets.get(item, 0)
+            relative_level = Fraction(current_total, max(1, item_target + ds_need))
             sort_key = (
                 2,
+                relative_level,
                 0 if ds_need > 0 else 1,
-                depth,
                 current_total,
+                depth,
                 -total_restock_need,
                 -ds_need,
                 -self_gap,
