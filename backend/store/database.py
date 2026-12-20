@@ -583,6 +583,8 @@ class StateStore:
         farm_plots_remove: Iterable[int | str] | None = None,
         cooldowns_patch: Mapping[str, int | None] | None = None,
         paused_tasks: Iterable[str] | None = None,
+        verified_auto_gather_scenes: Iterable[str] | None = None,
+        add_verified_auto_gather_scenes: Iterable[str] | None = None,
     ) -> dict[str, Any]:
         return self.real_engine.update_real_engine_runtime_state(
             account_id,
@@ -602,6 +604,8 @@ class StateStore:
             farm_plots_remove=farm_plots_remove,
             cooldowns_patch=cooldowns_patch,
             paused_tasks=paused_tasks,
+            verified_auto_gather_scenes=verified_auto_gather_scenes,
+            add_verified_auto_gather_scenes=add_verified_auto_gather_scenes,
         )
 
     def get_paused_tasks(self, account_id: int) -> list[str]:

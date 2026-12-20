@@ -87,8 +87,11 @@ CENTERED_FACILITY_PT: tuple[float, float] = (447.0, 865.0)
 
 GATHER_AUTO_GEAR_ROI: tuple[int, int, int, int] = (730, 1455, 850, 1545)
 GATHER_AUTO_TOGGLE_PT: tuple[float, float] = (792.0, 1495.0)
+DEFAULT_GATHER_ENTRY_STABILIZE_S: float = 0.4
 GATHER_GEAR_SAMPLE_INTERVAL_S: float = 0.25
 GATHER_GEAR_SPIN_MAD_THRESHOLD: float = 3.0
+GATHER_VERIFIED_AUTO_MAX_CONSECUTIVE_FAILURES: int = 3
+GATHER_AUTO_CONSECUTIVE_FAILURES_KEY: str = "island.gather:_auto_consecutive_failures"
 
 GATHER_SUBSCENE_RED_BACK_PT: tuple[float, float] = (65.0, 1515.0)
 GATHER_SETTLEMENT_DISMISS_PT: tuple[float, float] = CONGRATS_SAFE_BLANK_PT  # (560.0, 1545.0)
@@ -102,6 +105,7 @@ DEFAULT_GATHER_STOP_REASON_LABELS: dict[str, str] = {
     "oxygen_depleted": "耗氧撤回",
     "max_dwell_reached": "达驻留上限撤回",
     "preempted": "让权撤回",
+    "auto_transient_retry": "自动偶发未就绪撤回",
 }
 
 GATHER_SETTLEMENT_KEYWORDS: tuple[str, ...] = (
@@ -174,6 +178,9 @@ class AutoToggleOutcome:
     recheck_mad: float | None = None
     immediate_stop_reason: str | None = None
     last_frame: CapturedFrame | None = None
+    confirm_mad: float | None = None
+    recovery_reclicked: bool = False
+    click_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -538,6 +545,101 @@ async def navigate_to_gather_subscene(
     return entry_frame
 
 
+def _get_verified_auto_gather_scenes(
+    ctx: TaskExecutionContext | CycleContext,
+) -> set[str]:
+    """读取当前角色已验证具备内置自动的子场景集合（优先读内存态，缺失键且有 store 时懒补水）。"""
+    rt = getattr(ctx, "runtime_state", None)
+    raw_scenes: Any = None
+    has_key = isinstance(rt, Mapping) and "verifiedAutoGatherScenes" in rt
+    if has_key:
+        raw_scenes = rt.get("verifiedAutoGatherScenes")
+    else:
+        sink = getattr(ctx, "sink", None)
+        store = getattr(sink, "store", None) if sink is not None else None
+        if store is not None and hasattr(store, "get_real_engine_runtime_state"):
+            loaded = store.get_real_engine_runtime_state(ctx.account_id)
+            raw_scenes = loaded.get("verifiedAutoGatherScenes", ())
+            rt_copy = dict(rt) if isinstance(rt, Mapping) else {}
+            rt_copy["verifiedAutoGatherScenes"] = list(raw_scenes or ())
+            ctx.runtime_state = rt_copy
+            legacy = (
+                ctx.as_legacy_cycle_context()
+                if hasattr(ctx, "as_legacy_cycle_context")
+                else None
+            )
+            if legacy is not None:
+                legacy.runtime_state = dict(rt_copy)
+    if raw_scenes is None or isinstance(raw_scenes, (str, bytes)):
+        return set()
+    return {str(item or "").strip() for item in raw_scenes if str(item or "").strip()}
+
+
+async def _mark_scene_auto_verified(
+    ctx: TaskExecutionContext | CycleContext,
+    config_key: str,
+) -> list[str]:
+    """幂等将已确认齿轮运转的子场景写入 SQLite 与会话运行态 `verifiedAutoGatherScenes`。"""
+    clean_key = str(config_key or "").strip()
+    if not clean_key:
+        return []
+    existing = _get_verified_auto_gather_scenes(ctx)
+    if clean_key in existing:
+        return sorted(existing)
+    sink = getattr(ctx, "sink", None)
+    if sink is not None and hasattr(sink, "update_runtime_state"):
+        saved_rt = await sink.update_runtime_state(
+            ctx.account_id,
+            now_ms=ctx.now_ms(),
+            add_verified_auto_gather_scenes=(clean_key,),
+        )
+        ctx.runtime_state = dict(saved_rt)
+    else:
+        rt_copy = dict(ctx.runtime_state or {})
+        rt_copy["verifiedAutoGatherScenes"] = sorted({*existing, clean_key})
+        ctx.runtime_state = rt_copy
+    legacy = (
+        ctx.as_legacy_cycle_context()
+        if hasattr(ctx, "as_legacy_cycle_context")
+        else None
+    )
+    if legacy is not None:
+        legacy.runtime_state = dict(ctx.runtime_state)
+    return list(ctx.runtime_state.get("verifiedAutoGatherScenes") or ())
+
+
+def _get_scene_auto_failures_map(
+    ctx: TaskExecutionContext | CycleContext,
+) -> dict[str, int]:
+    raw = ctx.get_output(GATHER_AUTO_CONSECUTIVE_FAILURES_KEY)
+    if isinstance(raw, dict):
+        return raw
+    fresh: dict[str, int] = {}
+    ctx.set_output(GATHER_AUTO_CONSECUTIVE_FAILURES_KEY, fresh)
+    return fresh
+
+
+def _increment_scene_auto_failures(
+    ctx: TaskExecutionContext | CycleContext,
+    config_key: str,
+) -> int:
+    clean_key = str(config_key or "").strip()
+    failures_map = _get_scene_auto_failures_map(ctx)
+    next_val = int(failures_map.get(clean_key, 0)) + 1
+    failures_map[clean_key] = next_val
+    return next_val
+
+
+def _reset_scene_auto_failures(
+    ctx: TaskExecutionContext | CycleContext,
+    config_key: str,
+) -> None:
+    clean_key = str(config_key or "").strip()
+    raw = ctx.get_output(GATHER_AUTO_CONSECUTIVE_FAILURES_KEY)
+    if isinstance(raw, dict):
+        raw[clean_key] = 0
+
+
 def ensure_subscene_auto_enabled(
     ctx: TaskExecutionContext | CycleContext,
     spec: GatherSubsceneNavSpec,
@@ -546,8 +648,16 @@ def ensure_subscene_auto_enabled(
     post_retry_full_check: FullCheckCallback | None = None,
     mad_threshold: float = GATHER_GEAR_SPIN_MAD_THRESHOLD,
     sample_interval_s: float = GATHER_GEAR_SAMPLE_INTERVAL_S,
+    confirm_double_window: bool | None = None,
+    allow_recovery_reclick: bool = False,
 ) -> AutoToggleOutcome:
-    """第 0 秒 250 ms MAD 双帧齿轮判别：MAD >= 3.0 禁止盲点；MAD < 3.0 仅安全点一次复测。"""
+    """第 0 秒 250 ms MAD 双帧齿轮判别：MAD >= 3.0 禁止盲点；双窗确认静止后点一次复测，已验证自动场景允许补点 1 次防留在关闭态。"""
+    ports = require_ports(ctx)  # type: ignore[arg-type]
+    is_live_clock = not bool(getattr(ports.clock, "is_virtual", False))
+    use_double_window = (
+        is_live_clock if confirm_double_window is None else bool(confirm_double_window)
+    )
+
     mad1, _f1, f2 = measure_auto_gear_mad(
         ctx,  # type: ignore[arg-type]
         first_frame=entry_frame,
@@ -560,7 +670,26 @@ def ensure_subscene_auto_enabled(
             initial_mad=mad1,
             recheck_mad=None,
             last_frame=f2,
+            click_count=0,
         )
+
+    confirm_mad: float | None = None
+    if use_double_window:
+        confirm_mad, _fc1, fc2 = measure_auto_gear_mad(
+            ctx,  # type: ignore[arg-type]
+            first_frame=f2,
+            interval_s=sample_interval_s,
+        )
+        if confirm_mad >= mad_threshold:
+            return AutoToggleOutcome(
+                enabled=True,
+                clicked=False,
+                initial_mad=mad1,
+                recheck_mad=None,
+                last_frame=fc2,
+                confirm_mad=confirm_mad,
+                click_count=0,
+            )
 
     _click_with_tuning(
         ctx,
@@ -581,6 +710,8 @@ def ensure_subscene_auto_enabled(
             initial_mad=mad1,
             recheck_mad=mad2,
             last_frame=f4,
+            confirm_mad=confirm_mad,
+            click_count=1,
         )
 
     if post_retry_full_check is not None:
@@ -593,7 +724,59 @@ def ensure_subscene_auto_enabled(
                 recheck_mad=mad2,
                 immediate_stop_reason=stop_reason,
                 last_frame=f4,
+                confirm_mad=confirm_mad,
+                click_count=1,
             )
+
+    if allow_recovery_reclick:
+        _click_with_tuning(
+            ctx,
+            GATHER_AUTO_TOGGLE_PT[0],
+            GATHER_AUTO_TOGGLE_PT[1],
+            label=f"gather:{spec.config_key}:enable_auto_recovery",
+            safe_radius_px=4.0,
+        )
+        mad3, _f5, f6 = measure_auto_gear_mad(
+            ctx,  # type: ignore[arg-type]
+            first_frame=None,
+            interval_s=sample_interval_s,
+        )
+        if mad3 >= mad_threshold:
+            return AutoToggleOutcome(
+                enabled=True,
+                clicked=True,
+                initial_mad=mad1,
+                recheck_mad=mad3,
+                last_frame=f6,
+                confirm_mad=confirm_mad,
+                recovery_reclicked=True,
+                click_count=2,
+            )
+        if post_retry_full_check is not None:
+            stop_reason_after_recovery = post_retry_full_check(ctx, f6)
+            if stop_reason_after_recovery:
+                return AutoToggleOutcome(
+                    enabled=False,
+                    clicked=True,
+                    initial_mad=mad1,
+                    recheck_mad=mad3,
+                    immediate_stop_reason=stop_reason_after_recovery,
+                    last_frame=f6,
+                    confirm_mad=confirm_mad,
+                    recovery_reclicked=True,
+                    click_count=2,
+                )
+        return AutoToggleOutcome(
+            enabled=False,
+            clicked=True,
+            initial_mad=mad1,
+            recheck_mad=mad3,
+            immediate_stop_reason=None,
+            last_frame=f6,
+            confirm_mad=confirm_mad,
+            recovery_reclicked=True,
+            click_count=2,
+        )
 
     return AutoToggleOutcome(
         enabled=False,
@@ -602,6 +785,8 @@ def ensure_subscene_auto_enabled(
         recheck_mad=mad2,
         immediate_stop_reason=None,
         last_frame=f4,
+        confirm_mad=confirm_mad,
+        click_count=1,
     )
 
 
@@ -778,12 +963,17 @@ async def run_gather_subscene(
         if immediate_reason:
             stop_reason = immediate_reason
 
-    # 3. 第 0 秒 250 ms MAD 双帧齿轮旋转判别
+    # 3. 第 0 秒 250 ms MAD 双帧齿轮旋转判别（实机活跃时钟先稳定 0.4s 并重截首帧，ADR-0026）
     if not stop_reason:
+        is_live_clock = not bool(getattr(ports.clock, "is_virtual", False))
+        auto_entry_frame = entry_frame
+        if is_live_clock and DEFAULT_GATHER_ENTRY_STABILIZE_S > 0.0:
+            sleep_interruptible(ctx, DEFAULT_GATHER_ENTRY_STABILIZE_S)
+            auto_entry_frame = capture_frame(ctx)
         auto_outcome = ensure_subscene_auto_enabled(
             ctx,
             spec,
-            entry_frame=entry_frame,
+            entry_frame=auto_entry_frame,
             post_retry_full_check=post_retry_full_check,
         )
         if auto_outcome.immediate_stop_reason:
@@ -1295,13 +1485,21 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
                 stop_reason = immediate_reason
                 immediate_noop = True
 
-        # 2. 第 0 秒 250 ms MAD 双帧齿轮旋转判别（严格保留 ADR-0011 逻辑）
+        # 2. 第 0 秒 250 ms MAD 双帧齿轮旋转判别（实机活跃时钟先稳定 0.4s 并重截首帧 + 已验证自动补点与连败门控，ADR-0026）
         if not stop_reason:
+            is_live_clock = not bool(getattr(ports.clock, "is_virtual", False))
+            auto_entry_frame = entry_frame
+            if is_live_clock and DEFAULT_GATHER_ENTRY_STABILIZE_S > 0.0:
+                sleep_interruptible(ctx, DEFAULT_GATHER_ENTRY_STABILIZE_S)  # type: ignore[arg-type]
+                auto_entry_frame = capture_frame(ctx)  # type: ignore[arg-type]
+                self._run_state["entry_frame"] = auto_entry_frame
+            is_verified_auto = self.nav_spec.config_key in _get_verified_auto_gather_scenes(ctx)
             auto_outcome = ensure_subscene_auto_enabled(
                 ctx,
                 self.nav_spec,
-                entry_frame=entry_frame,
+                entry_frame=auto_entry_frame,
                 post_retry_full_check=callbacks.post_retry_full_check,
+                allow_recovery_reclick=is_verified_auto,
             )
             if auto_outcome.immediate_stop_reason:
                 stop_reason = auto_outcome.immediate_stop_reason
@@ -1312,12 +1510,53 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
                     if auto_outcome.recheck_mad is not None
                     else auto_outcome.initial_mad
                 )
+                if is_verified_auto:
+                    failures = _increment_scene_auto_failures(ctx, self.nav_spec.config_key)
+                    max_failures = GATHER_VERIFIED_AUTO_MAX_CONSECUTIVE_FAILURES
+                    if failures < max_failures:
+                        self._run_state["stop_reason"] = "auto_transient_retry"
+                        self._run_state["immediate_noop"] = True
+                        warn_ev = TaskEventContribution(
+                            module="资源",
+                            status="warning",
+                            title=f"{self.nav_spec.scene}自动偶发未就绪（连续失败 {failures}/{max_failures} 次）",
+                            desc=(
+                                f"已验证自动场景（{self.nav_spec.scene}）偶发未检测到齿轮运转"
+                                f"（连续失败 {failures}/{max_failures} 次，"
+                                f"复测 MAD={recheck_val:.2f} < {GATHER_GEAR_SPIN_MAD_THRESHOLD:.1f}），"
+                                "本轮安全撤回待下轮重试"
+                            ),
+                            meta={
+                                "scene": self.nav_spec.scene,
+                                "configKey": self.nav_spec.config_key,
+                                "moduleId": self.nav_spec.module_id,
+                                "consecutiveFailures": failures,
+                                "maxConsecutiveFailures": max_failures,
+                                "recheckMad": round(float(recheck_val), 3),
+                                "recoveryReclicked": bool(auto_outcome.recovery_reclicked),
+                            },
+                        )
+                        return TaskExecutionDraft.completed(
+                            finish_scope=FinishScope.CYCLE,
+                            claimed_made_progress=False,
+                            verified_noop=True,
+                            verified_noop_reason="auto_transient_retry",
+                            event=warn_ev,
+                        )
+                    self._run_state["stop_reason"] = "auto_unavailable"
+                    return TaskExecutionDraft.degraded(
+                        f"{self.nav_spec.scene} 已验证自动场景连续 {failures}/{max_failures} "
+                        f"次未检测到内置自动齿轮运转（复测 MAD={recheck_val:.2f} < "
+                        f"{GATHER_GEAR_SPIN_MAD_THRESHOLD:.1f}），退回干净 HUD 并本会话局部降级"
+                    )
                 self._run_state["stop_reason"] = "auto_unavailable"
                 return TaskExecutionDraft.degraded(
                     f"{self.nav_spec.scene} 未检测到内置自动齿轮运转（复测 MAD={recheck_val:.2f} < "
                     f"{GATHER_GEAR_SPIN_MAD_THRESHOLD:.1f}），退回干净 HUD 并本会话局部降级"
                 )
             else:
+                await _mark_scene_auto_verified(ctx, self.nav_spec.config_key)
+                _reset_scene_auto_failures(ctx, self.nav_spec.config_key)
                 auto_enabled = True
                 ctx.mark_dwell_started()
 
@@ -1500,7 +1739,7 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
             scenes_list.append(self.nav_spec.scene)
         ctx.set_output("island.gather:_scenes_entered", tuple(scenes_list))
 
-        if stop_reason == "auto_unavailable":
+        if stop_reason in ("auto_unavailable", "auto_transient_retry"):
             return None
 
         total_gained = sum(max(0, int(v)) for v in real_gained.values())
@@ -1759,6 +1998,7 @@ __all__ = [
     "AutoToggleOutcome",
     "BaseActiveGatherModule",
     "CENTERED_FACILITY_PT",
+    "DEFAULT_GATHER_ENTRY_STABILIZE_S",
     "DEFAULT_GATHER_EXIT_SETTLE_S",
     "DEFAULT_GATHER_STOP_REASON_LABELS",
     "DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD",
@@ -1766,6 +2006,7 @@ __all__ = [
     "EntryVerifier",
     "FISHING_NAV_SPEC",
     "FullCheckCallback",
+    "GATHER_AUTO_CONSECUTIVE_FAILURES_KEY",
     "GATHER_AUTO_GEAR_ROI",
     "GATHER_AUTO_TOGGLE_PT",
     "GATHER_GEAR_SAMPLE_INTERVAL_S",
@@ -1773,6 +2014,7 @@ __all__ = [
     "GATHER_SETTLEMENT_DISMISS_PT",
     "GATHER_SETTLEMENT_KEYWORDS",
     "GATHER_SUBSCENE_RED_BACK_PT",
+    "GATHER_VERIFIED_AUTO_MAX_CONSECUTIVE_FAILURES",
     "GO_GET_BTN_ROI",
     "GO_GET_FIRST_ROW_PT",
     "GO_GET_TITLE_ROI",
