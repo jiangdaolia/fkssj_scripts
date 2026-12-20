@@ -14,6 +14,7 @@ from backend.engine.modules.world.radar_vision import RadarPinState, RadarQualit
 from backend.engine.modules.world.radar_wait import (
     IN_MAP_MAX_SINGLE_WAIT_S,
     MARCH_WAKE_BUFFER_S,
+    InMapWaitContext,
     MarchTimerTracker,
 )
 from tests.test_world_radar_e2e import (
@@ -40,24 +41,38 @@ def _make_world_status(slots: list[tuple[int, FleetState, int | None]]) -> World
     )
 
 
+def _make_wait_ctx(now_ms: int, **overrides: Any) -> InMapWaitContext:
+    base: dict[str, Any] = {
+        "now_ms": now_ms,
+        "has_pending_dispatch": True,
+        "has_in_progress_pins": True,
+        "no_idle_fleets": True,
+        "has_marching_fleet": True,
+        "remaining_wait_budget_s": 120.0,
+        "empty_wait_streak": 0,
+        "max_empty_wait_streak": 1,
+    }
+    base.update(overrides)
+    return InMapWaitContext(**base)
+
+
 def test_march_timer_tracker_decouples_raw_eta_and_excludes_claimed_fleets() -> None:
     tracker = MarchTimerTracker()
     t0 = 1_765_872_000_000
     tracker.bind_dispatched_slot("100,500", (2,))
     tracker.bind_dispatched_slot("200,500", (1,))
-    progressed = tracker.record_world_status(
-        _make_world_status(
-            [
-                (0, FleetState.IDLE, None),
-                (1, FleetState.MARCHING, 12),
-                (2, FleetState.MARCHING, 4),
-            ]
-        ),
-        t0,
+    ws = _make_world_status(
+        [
+            (0, FleetState.IDLE, None),
+            (1, FleetState.MARCHING, 12),
+            (2, FleetState.MARCHING, 4),
+        ]
     )
+    progressed = tracker.record_world_status(ws, t0)
     assert progressed is True
     assert tracker.earliest_raw_done_ms(t0) == t0 + 4_000
     assert tracker.earliest_wake_ms(t0) == t0 + (4 + MARCH_WAKE_BUFFER_S) * 1000
+    assert tracker.has_unclaimed_marching_fleet(ws) is True
 
     # 刚刚过期 0.6s 的计时仍视为即将到点（适配实机回海图瞬间首队刚抵终点）
     assert tracker.earliest_raw_done_ms(t0 + 4_600) == t0 + 4_000
@@ -65,6 +80,7 @@ def test_march_timer_tracker_decouples_raw_eta_and_excludes_claimed_fleets() -> 
     # 领走 slot "100,500" 后：按领奖口径应跳过舰队 2 的旧计时，改盯舰队 1（t0+12s）
     tracker.mark_slot_claimed("100,500")
     assert tracker.earliest_raw_done_ms(t0 + 5_000, exclude_claimed_fleets=True) == t0 + 12_000
+    assert tracker.earliest_wake_ms(t0 + 5_000, exclude_claimed_fleets=True) == t0 + (12 + MARCH_WAKE_BUFFER_S) * 1000
     # 但按返航口径仍可见舰队 2 的返航计时，直到它被观测为空闲
     assert tracker.earliest_raw_done_ms(t0 + 5_000, exclude_claimed_fleets=False) == t0 + 4_000
 
@@ -74,6 +90,10 @@ def test_march_timer_tracker_decouples_raw_eta_and_excludes_claimed_fleets() -> 
     tracker.mark_slot_claimed("200,500")
     assert tracker.earliest_raw_done_ms(t0 + 15_000, exclude_claimed_fleets=True) == t0 + 24_000
 
+    # 全部已派图钉领奖完毕后，旧 world_status 残留的 MARCHING 舰队不再误判为未领奖在途
+    tracker.mark_slot_claimed("300,500")
+    assert tracker.has_unclaimed_marching_fleet(ws) is False
+
 
 def test_march_timer_tracker_respects_max_wait_and_budget_bounds() -> None:
     tracker = MarchTimerTracker()
@@ -81,58 +101,29 @@ def test_march_timer_tracker_respects_max_wait_and_budget_bounds() -> None:
     tracker.record_world_status(_make_world_status([(0, FleetState.MARCHING, int(IN_MAP_MAX_SINGLE_WAIT_S) + 15)]), t0)
 
     # 超过单次海图内最大短等阈值 -> 放弃原地等待，转 WAITING_SCHEDULE 让权
-    plan_far = tracker.plan_in_map_wait(
-        now_ms=t0,
-        has_pending_dispatch=True,
-        has_in_progress_pins=True,
-        no_idle_fleets=True,
-        has_marching_fleet=True,
-        remaining_wait_budget_s=120.0,
-        empty_wait_streak=0,
-        max_empty_wait_streak=1,
-        pure_claim_mode=False,
-        gasoline_exhausted=False,
-        claim_cap_hit=False,
-        dispatch_cap_hit=False,
-        empty_map=False,
-    )
+    plan_far = tracker.plan_in_map_wait(_make_wait_ctx(t0))
     assert plan_far.should_wait is False
+    assert plan_far.reason == "none"
 
-    # 短行军但总预算耗尽或缺油 -> 不等待
+    # 短行军且有待派 -> 触发 fleet_return；总预算耗尽或缺油 -> 不等待
     tracker.record_world_status(_make_world_status([(0, FleetState.MARCHING, 8)]), t0)
-    plan_budget = tracker.plan_in_map_wait(
-        now_ms=t0,
-        has_pending_dispatch=True,
-        has_in_progress_pins=True,
-        no_idle_fleets=True,
-        has_marching_fleet=True,
-        remaining_wait_budget_s=0.0,
-        empty_wait_streak=0,
-        max_empty_wait_streak=1,
-        pure_claim_mode=False,
-        gasoline_exhausted=False,
-        claim_cap_hit=False,
-        dispatch_cap_hit=False,
-        empty_map=False,
-    )
+    plan_ok = tracker.plan_in_map_wait(_make_wait_ctx(t0))
+    assert plan_ok.should_wait is True
+    assert plan_ok.reason == "fleet_return"
+
+    plan_budget = tracker.plan_in_map_wait(_make_wait_ctx(t0, remaining_wait_budget_s=0.0))
     assert plan_budget.should_wait is False
 
-    plan_gas = tracker.plan_in_map_wait(
-        now_ms=t0,
-        has_pending_dispatch=True,
-        has_in_progress_pins=True,
-        no_idle_fleets=True,
-        has_marching_fleet=True,
-        remaining_wait_budget_s=120.0,
-        empty_wait_streak=0,
-        max_empty_wait_streak=1,
-        pure_claim_mode=False,
-        gasoline_exhausted=True,
-        claim_cap_hit=False,
-        dispatch_cap_hit=False,
-        empty_map=False,
-    )
+    plan_gas = tracker.plan_in_map_wait(_make_wait_ctx(t0, gasoline_exhausted=True))
     assert plan_gas.should_wait is False
+
+    # 弱队空闲但强队在途 -> 同样允许短等返航续派
+    plan_stronger = tracker.plan_in_map_wait(
+        _make_wait_ctx(t0, no_idle_fleets=False, waiting_for_stronger_fleet=True)
+    )
+    assert plan_stronger.should_wait is True
+    assert plan_stronger.reason == "fleet_return"
+    assert plan_stronger.retry_dispatch_on_timeout is True
 
 
 class _RealtimeMarchSim(_RadarWorldSimulator):
@@ -157,7 +148,6 @@ class _RealtimeMarchSim(_RadarWorldSimulator):
         self.dispatch_time_cost_s = float(dispatch_time_cost_s)
         # fleet_idx -> (pin, arrive_ms, home_ms)
         self._active_trips: dict[int, tuple[SimPin, int, int]] = {}
-        self.withdraw_clicks = 0
 
     def _sync_clock(self) -> None:
         if self._clock is None:
@@ -187,8 +177,6 @@ class _RealtimeMarchSim(_RadarWorldSimulator):
 
     def on_click(self, x: float, y: float, label: str) -> None:
         self._sync_clock()
-        if "withdraw:" in label:
-            self.withdraw_clicks += 1
         was_fs = self.screen == "fleet_select"
         active_pin = self.active_popup_pin
         checked_indices = [i for i, fl in enumerate(self.fleets) if fl.checked and fl.state == "空闲中"]
@@ -287,12 +275,10 @@ async def test_e2e_all_visible_in_progress_waits_for_claim_refill_and_continues_
 
     class _StaggeredSim(_RealtimeMarchSim):
         def on_click(self, x: float, y: float, label: str) -> None:
-            was_fs = self.screen == "fleet_select"
             prev_n = len(self.dispatch_order)
             # 第 1 个任务 4s，第 2 个任务 12s，补位第 3 个任务 4s
             self.outbound_s = 12 if prev_n == 1 else 4
             super().on_click(x, y, label)
-            _ = was_fs
 
     sim = _StaggeredSim(
         pins=[
@@ -321,6 +307,42 @@ async def test_e2e_all_visible_in_progress_waits_for_claim_refill_and_continues_
         "储存池补位(orange,k=1)",
     ]
     assert set(sim.claim_order) == {"先完成任务", "后完成任务", "储存池补位"}
+    assert len(sim.pins) == 0
+    assert rep.pipeline_report.outcome.persistent_schedule is True
+    bundle.raw_input.assert_no_forbidden_clicks(STORE.calibration)
+
+
+@pytest.mark.asyncio
+async def test_e2e_weak_fleet_idle_waits_for_stronger_marching_fleet_to_clear_combat_pin(tmp_path: Path) -> None:
+    """审查回归：弱队空闲但强队正在执行其他任务导致高战海盗暂未达战力门槛时，
+    不得将海盗永久写入黑名单，须短等强队返航后再派出并清空。"""
+    sim = _RealtimeMarchSim(
+        pins=[
+            SimPin(
+                220, 520, RadarQuality.ORANGE, "swords", RadarPinState.IDLE,
+                "击退海盗", cta_word="攻击", recommended_power_text="300.00万",
+            ),
+            SimPin(
+                420, 520, RadarQuality.PURPLE, "swords", RadarPinState.IDLE,
+                "击退海盗", cta_word="攻击", recommended_power_text="300.00万",
+            ),
+        ],
+        fleets=[
+            SimFleet("舰队一", "400.00万", "空闲中"),
+            SimFleet("舰队二", "100.00万", "空闲中"),
+        ],
+        outbound_s=4,
+        return_s=0,
+        dispatch_time_cost_s=0.5,
+        gasoline=300_000,
+        refresh_text="下次刷新时间 02:00:00",
+    )
+    _, runner, ctx, bundle, _ = _mount_sim(tmp_path, sim)
+    rep = await runner.run_task(WORLD_RADAR_TASK_ID, ctx)
+    assert rep.ok is True and rep.pipeline_report is not None
+    # 第 1 个海盗由强队 400 万派出；第 2 个海盗当时仅弱队 100 万空闲，须短等强队返航后再派出
+    assert len(sim.dispatch_order) == 2
+    assert len(sim.claim_order) == 2
     assert len(sim.pins) == 0
     assert rep.pipeline_report.outcome.persistent_schedule is True
     bundle.raw_input.assert_no_forbidden_clicks(STORE.calibration)
@@ -359,4 +381,44 @@ async def test_e2e_in_map_wait_honors_soft_preemption_and_withdraws_cleanly(tmp_
     assert sim.screen == "hud"
     # 绝未傻等满 30s，立即响应软抢占退出
     assert (bundle.clock.now_ms() - start_ms) < 10_000
+    bundle.raw_input.assert_no_forbidden_clicks(STORE.calibration)
+
+
+@pytest.mark.asyncio
+async def test_e2e_leaving_radar_map_during_in_map_wait_degrades_honestly(tmp_path: Path) -> None:
+    """审查回归（ADR-0014）：海图内短等轮询期间若意外离开海图（非合法海图帧），须诚实返回 DEGRADED 而非伪装正常退出。"""
+
+    class _DriftOffMapSim(_RealtimeMarchSim):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._drifted = False
+
+        def render_frame(self) -> tuple[str, Any]:
+            if len(self.dispatch_order) >= 1 and self.screen == "radar" and self._clock is not None:
+                # 确认已回到海图并进入短等轮询后（距到达 < 28s），模拟被外部弹窗挤离海图（切回世界大地图）
+                if not self._drifted and self._active_trips:
+                    arrive_ms = next(iter(self._active_trips.values()))[1]
+                    if arrive_ms - int(self._clock.now_ms()) < 28_000:
+                        self._drifted = True
+                        self.screen = "world"
+            return super().render_frame()
+
+    sim = _DriftOffMapSim(
+        pins=[
+            SimPin(220, 520, RadarQuality.ORANGE, "tools", RadarPinState.IDLE, "征收科技点", cta_word="征收"),
+            SimPin(420, 520, RadarQuality.PURPLE, "box", RadarPinState.IDLE, "打捞宝箱", cta_word="打捞"),
+        ],
+        fleets=[SimFleet("舰队一", "220.00万", "空闲中")],
+        outbound_s=30,
+        return_s=0,
+        dispatch_time_cost_s=0.0,
+        gasoline=300_000,
+        refresh_text="下次刷新时间 02:00:00",
+    )
+    _, runner, ctx, bundle, _ = _mount_sim(tmp_path, sim)
+    rep = await runner.run_task(WORLD_RADAR_TASK_ID, ctx)
+    assert rep.pipeline_report is not None
+    assert rep.pipeline_report.outcome.status is TaskOutcomeStatus.DEGRADED
+    assert "意外离开联盟情报海图" in rep.pipeline_report.outcome.error_reason
+    assert sim.screen == "hud"
     bundle.raw_input.assert_no_forbidden_clicks(STORE.calibration)
