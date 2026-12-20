@@ -424,6 +424,7 @@ __all__ = [
     "click_verified_modal_control",
     "dismiss_shortage_modal_if_present",
     "ensure_stage1_camera_reset",
+    "invalidate_stage1_camera_reset",
     "format_shanghai_hhmmss",
     "invalidate_stage1_camera_reset",
     "live_now_ms",

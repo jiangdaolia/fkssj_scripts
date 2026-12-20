@@ -1,0 +1,942 @@
+"""基地大地图零缩放环海平移巡航、微平移避黑名单与四态漂浮物打捞闭环（ADR-0033）。
+
+职责边界：
+- 零 PyObjC 依赖，全部视觉感知与输入操作均经 `TaskExecutionContext` 与 `PlatformPorts` 路由；
+- 严禁发送任何滚轮缩放事件；起点由共享装备厂快捷栏复位锚定，随后沿北 → 东 → 南 → 西顺时针外海环线
+  分步安全拖拽平移（边界 MAD 收敛自动拐弯），退出时必调用 `invalidate_stage1_camera_reset`；
+- 绝不放开全局 10 类付费硬黑名单：命中黑名单投影区（或浮标下方 `👋 打捞` 圆钮会撞黑名单/底栏）的目标，
+  一律先执行安全微平移将其拖入屏幕中央零冲突安全区再重新检出并点击；
+- 覆盖四态点击闭环：
+  1. 普通漂浮物点击后冒出绿色圆圈对勾 `✔`（或局部像素/原料变化）；
+  2. 白杆球形浮标首次点击弹出深蓝圆钮 `👋 打捞`，二次安全点击后冒出 `✔` 或进入领奖/广告弹窗；
+  3. 特殊漂浮物弹出免费奖励或激励广告弹窗（严格拦截钻石付费按钮，广告接入 `RewardedAdPlayerService` 自动看完领奖）；
+  4. 误触非预期建筑/皮肤/扩建面板时立即安全关闭退回干净 HUD。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+import cv2
+import numpy as np
+
+from backend.engine.core.context import TaskExecutionContext
+from backend.engine.core.contracts import ActionEvidence
+from backend.engine.modules.island._supply_helpers import (
+    invalidate_stage1_camera_reset,
+    reset_stage1_equip_camera,
+)
+from backend.engine.modules.island._vision_helpers import (
+    RED_BACK_PT,
+    SAFE_MODAL_DISMISS_PT,
+    capture_frame,
+    click_verified_modal_control,
+    is_clean_hud_frame,
+    ocr_roi,
+    post_click_settle_s,
+    raise_if_interrupted,
+    require_ports,
+    safe_click,
+    safe_drag,
+    sleep_interruptible,
+)
+from backend.vision.calibration import REF_WIN_H, REF_WIN_W, check_forbidden_click, crop_ref
+from backend.vision.hud_gate import CONGRATS_SAFE_BLANK_PT
+from backend.vision.ports import CapturedFrame, FloaterDetection
+from backend.vision.rewarded_ad import RewardedAdPlayerService, RewardedAdStatus
+
+# ---------------------------------------------------------------------------
+# 零缩放环海平移巡航与安全点击几何常量（894×1674 基准坐标系）
+# ---------------------------------------------------------------------------
+
+# 屏幕中央绝对零冲突安全点击中心（距全部 10 类付费硬黑名单与 HUD 均留足余量）
+SAFE_CENTER_PT: tuple[float, float] = (447.0, 720.0)
+# 拖拽起终点安全盒（完全避开 HUD 与 10 类付费硬黑名单）
+SAFE_DRAG_X_MIN = 220.0
+SAFE_DRAG_X_MAX = 660.0
+SAFE_DRAG_Y_MIN = 480.0
+SAFE_DRAG_Y_MAX = 1160.0
+
+# 预判浮标下方 `👋 打捞` 圆钮偏移量（实测 dy ≈ +65..+80px）
+_BUOY_BTN_PREDICTED_DY = 72.0
+_BUOY_BTN_BOTTOM_LIMIT_Y = 1440.0
+_SAFE_RIGHT_LIMIT_X = 685.0
+_SAFE_LEFT_LIMIT_X = 145.0
+_SAFE_TOP_LIMIT_Y = 260.0
+
+# 微平移单步最大幅度（防止惯性过大把目标拖出屏外）
+_MICRO_PAN_MAX_STEP_X = 280.0
+_MICRO_PAN_MAX_STEP_Y = 340.0
+_MICRO_PAN_MIN_SHIFT_PX = 35.0
+_MAX_TARGETS_PER_VIEWPORT = 12
+_MAX_MICRO_PANS_PER_VIEWPORT = 4
+
+# 顺时针环海平移路点（手指滑动方向与镜头移动方向相反）：
+# (leg_name, (x1, y1, x2, y2), max_steps)
+SEA_PATROL_LEGS: tuple[tuple[str, tuple[float, float, float, float], int], ...] = (
+    ("to_north", (450.0, 500.0, 450.0, 1140.0), 4),
+    ("north_east", (660.0, 820.0, 220.0, 820.0), 5),
+    ("east_south", (450.0, 1140.0, 450.0, 500.0), 7),
+    ("south_west", (220.0, 820.0, 660.0, 820.0), 8),
+    ("west_north", (450.0, 500.0, 450.0, 1140.0), 7),
+    ("north_close", (660.0, 820.0, 220.0, 820.0), 4),
+)
+
+PATROL_DRAG_DURATION_S = 0.32
+PATROL_DRAG_STEPS = 12
+PATROL_PAN_SETTLE_S = 0.45
+PATROL_EDGE_MAD_THRESHOLD = 2.6
+PATROL_EDGE_CONFIRM_STEPS = 2
+
+_FLOATER_VERIFY_PATCH_HALF_PX = 45
+_FLOATER_CHANGE_MAD_THRESHOLD = 3.0
+_FLOATER_CLICK_POST_SETTLE_S = 0.55
+_BUOY_CLICK_POST_SETTLE_S = 0.65
+
+# 弹窗语义分类关键字（严守付费硬拦截优先，含通用钻石/货币/购买词防复合按钮穿透）
+_PAID_HAZARD_KEYWORDS: tuple[str, ...] = (
+    "所需产品不足",
+    "购买钻石",
+    "钻石购买",
+    "消耗钻石",
+    "钻石",
+    "花费",
+    "购买",
+    "充值",
+    "首充",
+    "特权卡",
+    "月卡",
+    "VIP",
+    "¥",
+    "￥",
+    "建筑皮肤",
+    "扩建",
+)
+_REWARD_CONGRATS_KEYWORDS: tuple[str, ...] = (
+    "恭喜获得",
+    "点击空白区域关闭",
+    "点击空白处关闭",
+    "获得奖励",
+)
+_FREE_CLAIM_KEYWORDS: tuple[str, ...] = (
+    "免费领取",
+    "直接领取",
+    "立即领取",
+    "领取奖励",
+    "收下",
+)
+_AD_TRIGGER_KEYWORDS: tuple[str, ...] = (
+    "看广告",
+    "观看广告",
+    "看视频",
+    "广告领取",
+    "免费翻倍",
+    "双倍领取",
+)
+_MODAL_BODY_OCR_ROI: tuple[int, int, int, int] = (90, 260, 804, 1450)
+
+
+@dataclass(frozen=True)
+class _PatrolClickConfig:
+    """巡航单次点击验真的共享只读上下文（消除多参数簇透传）。"""
+
+    sample_owned_fn: Callable[[TaskExecutionContext, CapturedFrame | None], dict[str, int]]
+    prefer_stream: bool
+    stream_timeout_s: float
+    click_settle_s: float
+
+
+@dataclass
+class SeaPatrolOutcome:
+    """单轮基地全海面漂浮物平移打捞汇总。"""
+
+    frames_processed: int = 0
+    viewports_visited: int = 0
+    floaters_detected: int = 0
+    floaters_clicked: int = 0
+    buoys_salvaged: int = 0
+    ad_floaters_claimed: int = 0
+    no_change_attempts: int = 0
+    preempted: bool = False
+    camera_moved: bool = False
+    evidences: list[ActionEvidence] = field(default_factory=list)
+
+
+def compute_local_patch_mad(
+    frame_a_bgr: np.ndarray,
+    frame_b_bgr: np.ndarray,
+    cx: float,
+    cy: float,
+    half_px: int = _FLOATER_VERIFY_PATCH_HALF_PX,
+) -> float:
+    """计算落点周围局部海域 patch 的平均绝对像素差（MAD）。"""
+    x1 = max(0, int(round(cx)) - half_px)
+    y1 = max(0, int(round(cy)) - half_px)
+    x2 = min(REF_WIN_W, int(round(cx)) + half_px)
+    y2 = min(REF_WIN_H, int(round(cy)) + half_px)
+    if x2 <= x1 or y2 <= y1:
+        return 0.0
+    patch_a = crop_ref(frame_a_bgr, x1, y1, x2, y2)
+    patch_b = crop_ref(frame_b_bgr, x1, y1, x2, y2)
+    if patch_a.size == 0 or patch_b.size == 0 or patch_a.shape != patch_b.shape:
+        return 0.0
+    return float(np.mean(np.abs(patch_a.astype(np.int16) - patch_b.astype(np.int16))))
+
+
+def compute_playfield_mad(frame_a_bgr: np.ndarray, frame_b_bgr: np.ndarray) -> float:
+    """计算去除四边 HUD 后的中央海面作业区灰度 MAD，用于判定平移是否到达地图边界。"""
+    ga = cv2.cvtColor(frame_a_bgr[260:1360, 150:740], cv2.COLOR_BGR2GRAY).astype(np.float32)
+    gb = cv2.cvtColor(frame_b_bgr[260:1360, 150:740], cv2.COLOR_BGR2GRAY).astype(np.float32)
+    if ga.size == 0 or ga.shape != gb.shape:
+        return 0.0
+    return float(np.mean(np.abs(ga - gb)))
+
+
+def needs_micro_pan_for_target(
+    cx: float,
+    cy: float,
+    *,
+    forbidden_zone: str | None = None,
+) -> bool:
+    """判断该目标是否应先微平移至屏幕中央安全区再点击（零放松 10 类付费硬黑名单）。"""
+    if forbidden_zone is not None:
+        return True
+    if check_forbidden_click(cx, cy) is not None:
+        return True
+    # 预判若为白杆浮标，其下方弹出的 `👋 打捞` 圆钮亦不得命中黑名单或掉出安全区
+    if check_forbidden_click(cx, cy + _BUOY_BTN_PREDICTED_DY) is not None:
+        return True
+    if cy + 115.0 >= _BUOY_BTN_BOTTOM_LIMIT_Y:
+        return True
+    if cx >= _SAFE_RIGHT_LIMIT_X or cx <= _SAFE_LEFT_LIMIT_X or cy <= _SAFE_TOP_LIMIT_Y:
+        return True
+    return False
+
+
+def compute_micro_pan_drag(
+    cx: float,
+    cy: float,
+    *,
+    target_center: tuple[float, float] = SAFE_CENTER_PT,
+) -> tuple[float, float, float, float] | None:
+    """计算将画面目标 `(cx, cy)` 拖向屏幕中央安全区 `(tx, ty)` 的安全起终点拖拽坐标。"""
+    dx = max(-_MICRO_PAN_MAX_STEP_X, min(_MICRO_PAN_MAX_STEP_X, float(target_center[0]) - float(cx)))
+    dy = max(-_MICRO_PAN_MAX_STEP_Y, min(_MICRO_PAN_MAX_STEP_Y, float(target_center[1]) - float(cy)))
+    if abs(dx) < _MICRO_PAN_MIN_SHIFT_PX and abs(dy) < _MICRO_PAN_MIN_SHIFT_PX:
+        return None
+
+    mid_x = 0.5 * (SAFE_DRAG_X_MIN + SAFE_DRAG_X_MAX)
+    mid_y = 0.5 * (SAFE_DRAG_Y_MIN + SAFE_DRAG_Y_MAX)
+    x1 = max(SAFE_DRAG_X_MIN, min(SAFE_DRAG_X_MAX, mid_x - 0.5 * dx))
+    y1 = max(SAFE_DRAG_Y_MIN, min(SAFE_DRAG_Y_MAX, mid_y - 0.5 * dy))
+    x2 = max(SAFE_DRAG_X_MIN, min(SAFE_DRAG_X_MAX, x1 + dx))
+    y2 = max(SAFE_DRAG_Y_MIN, min(SAFE_DRAG_Y_MAX, y1 + dy))
+    if abs(x2 - x1) < 20.0 and abs(y2 - y1) < 20.0:
+        return None
+    return (round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1))
+
+
+def _is_static_frame_window(ports: Any) -> bool:
+    """统一判断窗口端口是否为离线固定帧序列测试替身（收敛私有属性探查至单一入口）。"""
+    return hasattr(ports.window, "_frames")
+
+
+def _is_live_clock(ctx: TaskExecutionContext) -> bool:
+    return not _is_static_frame_window(require_ports(ctx))
+
+
+def _supports_pan_patrol(ctx: TaskExecutionContext) -> bool:
+    """判断当前端口是否启用全环海平移巡航（真机默认开启，离线静态序列夹具按需显式开启）。"""
+    ports = require_ports(ctx)
+    explicit = getattr(ports.window, "supports_sea_patrol", None)
+    if explicit is not None:
+        return bool(explicit)
+    return not _is_static_frame_window(ports)
+
+
+def _grab_stable_frame(
+    ctx: TaskExecutionContext,
+    *,
+    prefer_stream: bool,
+    stream_timeout_s: float,
+) -> CapturedFrame | None:
+    """从活跃流或单帧端口稳态抓取一帧；流超时时在真机/支持单帧捕获的端口上安全回退 `capture_frame`。"""
+    raise_if_interrupted(ctx)
+    ports = require_ports(ctx)
+    if prefer_stream and ports.window.is_streaming():
+        frame = ports.window.next_stream_frame(timeout_s=stream_timeout_s)
+        if frame is not None:
+            return frame
+        # 离线静态序列夹具中 stream 返回 None 表示序列已耗尽，遵循既有契约直接停止
+        if _is_static_frame_window(ports) and not getattr(ports.window, "supports_sea_patrol", False):
+            return None
+    try:
+        return capture_frame(ctx)
+    except Exception:
+        return None
+
+
+def _safe_retreat_to_clean_hud(
+    ctx: TaskExecutionContext,
+    frame: CapturedFrame,
+    *,
+    settle_s: float,
+    max_steps: int = 3,
+) -> tuple[bool, CapturedFrame]:
+    """误触非预期面板或关闭奖励弹窗后，最多 3 步安全退回干净主界面（严禁盲点付费黑名单）。"""
+    ports = require_ports(ctx)
+    cur = frame
+    for step_idx in range(max_steps):
+        raise_if_interrupted(ctx)
+        hud = ports.vision.check_clean_hud(cur.frame_bgr)
+        if hud.is_clean_hud:
+            return True, cur
+        if hud.has_red_back_button:
+            safe_click(
+                ctx,
+                RED_BACK_PT[0],
+                RED_BACK_PT[1],
+                label=f"floater:retreat_red_back_{step_idx}",
+                settle_s=settle_s,
+            )
+        else:
+            # 仅允许实时帧模板正向命中 `modal_close_x` 时才验签点击（panel_verified=False 严禁盲点右侧商城列）
+            closed = click_verified_modal_control(
+                ctx,
+                cur,
+                anchor_name="modal_close_x",
+                expected_pt=None,
+                panel_verified=False,
+                label=f"floater:retreat_modal_x_{step_idx}",
+                settle_s=settle_s,
+            )
+            if not closed:
+                safe_click(
+                    ctx,
+                    SAFE_MODAL_DISMISS_PT[0],
+                    SAFE_MODAL_DISMISS_PT[1],
+                    label=f"floater:retreat_blank_{step_idx}",
+                    settle_s=settle_s,
+                )
+        nxt = _grab_stable_frame(ctx, prefer_stream=False, stream_timeout_s=0.3)
+        if nxt is None:
+            return False, cur
+        cur = nxt
+    return is_clean_hud_frame(ctx, cur), cur
+
+
+def _find_safe_ocr_button(
+    lines: list[Any],
+    roi: tuple[int, int, int, int],
+    keywords: tuple[str, ...],
+) -> tuple[float, float, str] | None:
+    """在 OCR 行中查找命中关键词且绝对不命中 10 类付费硬黑名单的按钮中心坐标。"""
+    ox, oy = float(roi[0]), float(roi[1])
+    for line in lines:
+        text = str(getattr(line, "text", "") or "").strip()
+        if not text:
+            continue
+        if any(bad in text for bad in _PAID_HAZARD_KEYWORDS):
+            continue
+        matched_kw = next((kw for kw in keywords if kw in text), None)
+        if matched_kw is None:
+            continue
+        bbox = getattr(line, "bbox", None)
+        if not isinstance(bbox, (tuple, list)) or len(bbox) != 4:
+            continue
+        cx = ox + 0.5 * (float(bbox[0]) + float(bbox[2]))
+        cy = oy + 0.5 * (float(bbox[1]) + float(bbox[3]))
+        if check_forbidden_click(cx, cy) is not None:
+            continue
+        return (cx, cy, matched_kw)
+    return None
+
+
+def _handle_non_hud_overlay_after_click(
+    ctx: TaskExecutionContext,
+    overlay_frame: CapturedFrame,
+    *,
+    click_pt: tuple[float, float],
+    settle_s: float,
+) -> tuple[str, ActionEvidence | None, CapturedFrame]:
+    """处理点击漂浮物/浮标后离开干净 HUD 的弹窗或广告态。
+
+    返回 `(kind, evidence, final_frame)`：
+    - `kind` 取值：`"reward"`, `"ad"`, `"dismissed_unknown"`, `"paid_hazard_aborted"`。
+    """
+    ports = require_ports(ctx)
+
+    # 1. 先检查是否直接进入了激励广告播放器界面
+    ad_player = RewardedAdPlayerService(ports)
+    ad_sig = ad_player.probe_frame(overlay_frame, include_settlement=True)
+    if ad_sig.has_ad_chrome:
+        return _play_rewarded_ad_for_floater(
+            ctx,
+            ad_player,
+            overlay_frame,
+            click_pt=click_pt,
+            settle_s=settle_s,
+            trigger_desc="direct_ad_entry",
+        )
+
+    # 2. OCR 读取弹窗文本，先严格执行付费/高危/无关面板拦截
+    lines = ocr_roi(ctx, overlay_frame, _MODAL_BODY_OCR_ROI, roi_name="floater_overlay_body")
+    joined = "".join(str(line.text or "") for line in lines)
+    if any(kw in joined for kw in _PAID_HAZARD_KEYWORDS):
+        _ok, final_frame = _safe_retreat_to_clean_hud(ctx, overlay_frame, settle_s=settle_s)
+        return ("paid_hazard_aborted", None, final_frame)
+
+    # 3. 「恭喜获得」奖励结算层 -> 点安全空白点收下并回干净 HUD
+    if ad_sig.settlement_modal_detected or any(kw in joined for kw in _REWARD_CONGRATS_KEYWORDS):
+        safe_click(
+            ctx,
+            CONGRATS_SAFE_BLANK_PT[0],
+            CONGRATS_SAFE_BLANK_PT[1],
+            label="floater:dismiss_congrats_reward",
+            settle_s=settle_s,
+        )
+        nxt = _grab_stable_frame(ctx, prefer_stream=False, stream_timeout_s=0.3) or overlay_frame
+        _ok, final_frame = _safe_retreat_to_clean_hud(ctx, nxt, settle_s=settle_s)
+        ev = ActionEvidence(
+            kind="floater_reward_claimed",
+            summary=f"pt=({click_pt[0]:.1f},{click_pt[1]:.1f}), reward_overlay_claimed",
+            before={"cx": round(click_pt[0], 1), "cy": round(click_pt[1], 1)},
+            after={"overlay": "congrats_claimed"},
+            delta=1,
+            verified=True,
+            frame_id=final_frame.frame_id,
+        )
+        return ("reward", ev, final_frame)
+
+    # 4. 免费领取按钮（非付费、零钻石）-> 安全点击领奖并退回干净 HUD
+    free_btn = _find_safe_ocr_button(lines, _MODAL_BODY_OCR_ROI, _FREE_CLAIM_KEYWORDS)
+    if free_btn is not None:
+        fx, fy, fkw = free_btn
+        safe_click(ctx, fx, fy, label="floater:claim_free_modal", settle_s=settle_s)
+        nxt = _grab_stable_frame(ctx, prefer_stream=False, stream_timeout_s=0.3) or overlay_frame
+        _ok, final_frame = _safe_retreat_to_clean_hud(ctx, nxt, settle_s=settle_s)
+        ev = ActionEvidence(
+            kind="floater_reward_claimed",
+            summary=f"pt=({click_pt[0]:.1f},{click_pt[1]:.1f}), free_btn={fkw}",
+            before={"cx": round(click_pt[0], 1), "cy": round(click_pt[1], 1)},
+            after={"freeBtn": fkw},
+            delta=1,
+            verified=True,
+            frame_id=final_frame.frame_id,
+        )
+        return ("reward", ev, final_frame)
+
+    # 5. 激励广告漂浮物弹窗 -> 点击安全「看广告」按钮后交由共享 RewardedAdPlayerService 自动播放领奖
+    ad_btn = _find_safe_ocr_button(lines, _MODAL_BODY_OCR_ROI, _AD_TRIGGER_KEYWORDS)
+    if ad_btn is not None:
+        ax, ay, akw = ad_btn
+        ledger = getattr(ctx, "rewarded_ad_ledger", None)
+        if ledger is not None and ledger.is_wave_budget_exhausted(ctx.desired_config):
+            _ok, final_frame = _safe_retreat_to_clean_hud(ctx, overlay_frame, settle_s=settle_s)
+            return ("dismissed_unknown", None, final_frame)
+        safe_click(ctx, ax, ay, label="floater:trigger_rewarded_ad", settle_s=max(0.8, settle_s))
+        after_trigger = _grab_stable_frame(ctx, prefer_stream=False, stream_timeout_s=0.5) or overlay_frame
+        return _play_rewarded_ad_for_floater(
+            ctx,
+            ad_player,
+            after_trigger,
+            click_pt=click_pt,
+            settle_s=settle_s,
+            trigger_desc=akw,
+        )
+
+    # 6. 其他未知/误触面板 -> 立即安全关闭退回干净 HUD，严禁误操作
+    _ok, final_frame = _safe_retreat_to_clean_hud(ctx, overlay_frame, settle_s=settle_s)
+    return ("dismissed_unknown", None, final_frame)
+
+
+def _play_rewarded_ad_for_floater(
+    ctx: TaskExecutionContext,
+    ad_player: RewardedAdPlayerService,
+    entry_frame: CapturedFrame,
+    *,
+    click_pt: tuple[float, float],
+    settle_s: float,
+    trigger_desc: str,
+) -> tuple[str, ActionEvidence | None, CapturedFrame]:
+    """交由共享 `RewardedAdPlayerService` 播完激励广告并收敛回干净 HUD。"""
+    ledger = getattr(ctx, "rewarded_ad_ledger", None)
+    if ledger is not None and ledger.is_wave_budget_exhausted(ctx.desired_config):
+        _ok, final_frame = _safe_retreat_to_clean_hud(ctx, entry_frame, settle_s=settle_s)
+        return ("dismissed_unknown", None, final_frame)
+
+    interrupt_fn = ctx.safety.check_interrupt if ctx.safety is not None else (lambda: None)
+    res = ad_player.watch_rewarded_ad(
+        settlement_mode="modal",
+        interrupt_check=interrupt_fn,
+    )
+    if ledger is not None:
+        ledger.record_outcome(
+            "island.floater:scan",
+            res.status,
+            now_ms=ctx.now_ms(),
+            desired_config=ctx.desired_config,
+        )
+
+    after_ad = _grab_stable_frame(ctx, prefer_stream=False, stream_timeout_s=0.3) or entry_frame
+    _ok, final_frame = _safe_retreat_to_clean_hud(ctx, after_ad, settle_s=settle_s)
+    if res.status in (
+        RewardedAdStatus.REWARDED_COMPLETED,
+        RewardedAdStatus.AD_FREE_SHORTCUT,
+    ):
+        ev = ActionEvidence(
+            kind="floater_ad_claimed",
+            summary=f"pt=({click_pt[0]:.1f},{click_pt[1]:.1f}), ad_trigger={trigger_desc}, ad_status={res.status.value}",
+            before={"cx": round(click_pt[0], 1), "cy": round(click_pt[1], 1)},
+            after={"adStatus": res.status.value, "trigger": trigger_desc},
+            delta=1,
+            verified=True,
+            frame_id=final_frame.frame_id,
+        )
+        return ("ad", ev, final_frame)
+    return ("dismissed_unknown", None, final_frame)
+
+
+def _resolve_non_hud_click_outcome(
+    ctx: TaskExecutionContext,
+    overlay_frame: CapturedFrame,
+    *,
+    click_pt: tuple[float, float],
+    before_owned: dict[str, int],
+) -> tuple[bool, str, ActionEvidence | None, CapturedFrame, dict[str, int]]:
+    """统一收敛普通点击与浮标二段点离开 HUD 后的弹窗/广告结果，消除重复分支。"""
+    overlay_kind, ev, final_frame = _handle_non_hud_overlay_after_click(
+        ctx,
+        overlay_frame,
+        click_pt=click_pt,
+        settle_s=max(0.35, post_click_settle_s(ctx)) if _is_live_clock(ctx) else 0.0,
+    )
+    if ev is not None:
+        return (True, overlay_kind, ev, final_frame, before_owned)
+    return (False, overlay_kind, None, final_frame, before_owned)
+
+
+def _record_click_outcome(
+    outcome: SeaPatrolOutcome,
+    *,
+    ok: bool,
+    kind: str,
+    ev: ActionEvidence | None,
+) -> None:
+    """统一累加单次点击结果计数与正交证据（供环海平移与流式兼容两路径共享）。"""
+    if ok and ev is not None:
+        outcome.floaters_clicked += 1
+        if kind == "buoy":
+            outcome.buoys_salvaged += 1
+        elif kind == "ad":
+            outcome.ad_floaters_claimed += 1
+        outcome.evidences.append(ev)
+    else:
+        outcome.no_change_attempts += 1
+
+
+def _attempt_single_target_click(
+    ctx: TaskExecutionContext,
+    before_frame: CapturedFrame,
+    det: FloaterDetection,
+    *,
+    before_owned: dict[str, int],
+    click_cfg: _PatrolClickConfig,
+) -> tuple[bool, str, ActionEvidence | None, CapturedFrame, dict[str, int]]:
+    """对单个安全坐标漂浮物执行四态闭环点击与正交验真。"""
+    ports = require_ports(ctx)
+    tx, ty = float(det.cx), float(det.cy)
+    if check_forbidden_click(tx, ty) is not None:
+        return (False, "forbidden_blocked", None, before_frame, before_owned)
+
+    ports.input_driver.click(tx, ty, safe_radius_px=4.0, label="stage6:floater_collect")
+    sleep_interruptible(ctx, click_cfg.click_settle_s)
+    ports.vision.record_floater_clicked(tx, ty)
+
+    after_frame = _grab_stable_frame(
+        ctx, prefer_stream=click_cfg.prefer_stream, stream_timeout_s=click_cfg.stream_timeout_s
+    )
+    if after_frame is None:
+        return (False, "no_after_frame", None, before_frame, before_owned)
+
+    # 态 3/4：离开干净 HUD -> 进入奖励/广告/非预期面板闭环处理
+    if not is_clean_hud_frame(ctx, after_frame):
+        return _resolve_non_hud_click_outcome(
+            ctx, after_frame, click_pt=(tx, ty), before_owned=before_owned
+        )
+
+    # 态 2：白杆球形浮标 -> 检出正下方深蓝圆钮 `👋 打捞` 后二段点击（被拦或无后帧必提前返回，严禁穿透态 1）
+    buoy_btn = ports.vision.detect_buoy_salvage_button(
+        after_frame.frame_bgr, tx, ty, frame_id=after_frame.frame_id
+    )
+    if buoy_btn is not None:
+        bx, by = float(buoy_btn[0]), float(buoy_btn[1])
+        if check_forbidden_click(bx, by) is not None:
+            return (False, "buoy_btn_forbidden", None, after_frame, before_owned)
+        ports.input_driver.click(bx, by, safe_radius_px=4.0, label="stage6:floater_buoy_salvage")
+        sleep_interruptible(
+            ctx,
+            _BUOY_CLICK_POST_SETTLE_S if _is_live_clock(ctx) else click_cfg.click_settle_s,
+        )
+        buoy_after = _grab_stable_frame(
+            ctx, prefer_stream=click_cfg.prefer_stream, stream_timeout_s=click_cfg.stream_timeout_s
+        )
+        if buoy_after is None:
+            return (False, "buoy_no_after_frame", None, after_frame, before_owned)
+        if not is_clean_hud_frame(ctx, buoy_after):
+            return _resolve_non_hud_click_outcome(
+                ctx, buoy_after, click_pt=(bx, by), before_owned=before_owned
+            )
+        buoy_checked = ports.vision.has_floater_green_check(buoy_after.frame_bgr, tx, ty)
+        buoy_mad = compute_local_patch_mad(after_frame.frame_bgr, buoy_after.frame_bgr, bx, by)
+        if buoy_checked or buoy_mad >= _FLOATER_CHANGE_MAD_THRESHOLD:
+            ev = ActionEvidence(
+                kind="floater_buoy_salvaged",
+                summary=f"buoy=({tx:.1f},{ty:.1f}), btn=({bx:.1f},{by:.1f}), green_check={buoy_checked}, mad={buoy_mad:.2f}",
+                before={"cx": round(tx, 1), "cy": round(ty, 1)},
+                after={
+                    "btn": [round(bx, 1), round(by, 1)],
+                    "greenCheck": buoy_checked,
+                    "patchMad": round(buoy_mad, 2),
+                },
+                delta=1,
+                verified=True,
+                frame_id=buoy_after.frame_id,
+            )
+            return (True, "buoy", ev, buoy_after, before_owned)
+        return (False, "buoy_no_change", None, buoy_after, before_owned)
+
+    # 态 1：普通漂浮物 -> 冒出绿色圆圈对勾 ✔ 或局部海域 MAD / 原料库存净增
+    green_checked = ports.vision.has_floater_green_check(after_frame.frame_bgr, tx, ty)
+    patch_mad = compute_local_patch_mad(before_frame.frame_bgr, after_frame.frame_bgr, tx, ty)
+    after_owned = click_cfg.sample_owned_fn(ctx, after_frame)
+    stock_deltas = {
+        mat: after_owned[mat] - before_owned[mat]
+        for mat in after_owned
+        if mat in before_owned and after_owned[mat] > before_owned[mat]
+    }
+    if green_checked or patch_mad >= _FLOATER_CHANGE_MAD_THRESHOLD or bool(stock_deltas):
+        new_owned = dict(before_owned)
+        if stock_deltas:
+            new_owned = dict(after_owned)
+            if ctx.ledger is not None:
+                for mat_name, qty_after in after_owned.items():
+                    if mat_name in stock_deltas:
+                        ctx.observe_live_stock(mat_name, qty_after)
+        ev = ActionEvidence(
+            kind="floater_collected",
+            summary=(
+                f"pt=({tx:.1f},{ty:.1f}), green_check={green_checked}, "
+                f"patch_mad={patch_mad:.2f}, stock_deltas={stock_deltas}"
+            ),
+            before={"cx": round(tx, 1), "cy": round(ty, 1)},
+            after={
+                "greenCheck": green_checked,
+                "patchMad": round(patch_mad, 2),
+                "stockDeltas": stock_deltas,
+            },
+            delta=sum(stock_deltas.values()) if stock_deltas else 1,
+            verified=True,
+            frame_id=after_frame.frame_id,
+        )
+        return (True, "normal", ev, after_frame, new_owned)
+
+    return (False, "no_change", None, after_frame, before_owned)
+
+
+def _scan_and_salvage_viewport(
+    ctx: TaskExecutionContext,
+    frame: CapturedFrame,
+    outcome: SeaPatrolOutcome,
+    *,
+    before_owned: dict[str, int],
+    allow_micro_pan: bool,
+    click_cfg: _PatrolClickConfig,
+) -> tuple[CapturedFrame, dict[str, int]]:
+    """在当前停靠视口内清空全部可打捞海面漂浮物与白杆浮标（含微平移避 10 类付费黑名单）。"""
+    ports = require_ports(ctx)
+    cur_frame = frame
+    cur_owned = before_owned
+    attempted_pts: list[tuple[float, float]] = []
+    micro_pans_used = 0
+
+    for _round_idx in range(_MAX_TARGETS_PER_VIEWPORT):
+        raise_if_interrupted(ctx)
+        if ctx.should_preempt():
+            outcome.preempted = True
+            return cur_frame, cur_owned
+
+        detections = ports.vision.detect_floaters(
+            cur_frame.frame_bgr,
+            anchor="full_sea",
+            apply_cooldown=True,
+            include_forbidden_candidates=allow_micro_pan,
+        )
+        # 过滤本停靠视口内已经点击过的近似坐标（避免无变化目标死循环）
+        fresh = [
+            d
+            for d in detections
+            if not any(
+                (float(d.cx) - px) ** 2 + (float(d.cy) - py) ** 2 <= 42.0**2
+                for px, py in attempted_pts
+            )
+        ]
+        if not fresh:
+            break
+        outcome.floaters_detected += len(fresh)
+
+        # 优先挑直接安全可点目标；否则若允许微平移则把首个命中黑名单投影区的目标拖向中央安全区
+        direct_target = next(
+            (
+                d
+                for d in fresh
+                if not needs_micro_pan_for_target(
+                    float(d.cx), float(d.cy), forbidden_zone=d.forbidden_zone
+                )
+            ),
+            None,
+        )
+        if direct_target is None:
+            if not allow_micro_pan or micro_pans_used >= _MAX_MICRO_PANS_PER_VIEWPORT:
+                fallback_safe = next(
+                    (
+                        d
+                        for d in fresh
+                        if d.forbidden_zone is None
+                        and check_forbidden_click(float(d.cx), float(d.cy)) is None
+                    ),
+                    None,
+                )
+                if fallback_safe is None:
+                    break
+                direct_target = fallback_safe
+            else:
+                cand = fresh[0]
+                drag_vec = compute_micro_pan_drag(float(cand.cx), float(cand.cy))
+                if drag_vec is None:
+                    attempted_pts.append((float(cand.cx), float(cand.cy)))
+                    continue
+                micro_pans_used += 1
+                x1, y1, x2, y2 = drag_vec
+                safe_drag(
+                    ctx,
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    label="floater:micro_pan_to_safe_center",
+                    duration_s=PATROL_DRAG_DURATION_S if _is_live_clock(ctx) else 0.0,
+                    steps=PATROL_DRAG_STEPS if _is_live_clock(ctx) else 2,
+                    settle_s=PATROL_PAN_SETTLE_S if _is_live_clock(ctx) else 0.0,
+                )
+                outcome.camera_moved = True
+                reset_cd = getattr(ports.vision, "reset_floater_cooldown", None)
+                if callable(reset_cd):
+                    reset_cd()
+                panned_frame = _grab_stable_frame(
+                    ctx, prefer_stream=False, stream_timeout_s=click_cfg.stream_timeout_s
+                )
+                if panned_frame is None:
+                    break
+                outcome.frames_processed += 1
+                pan_mad = compute_playfield_mad(cur_frame.frame_bgr, panned_frame.frame_bgr)
+                cur_frame = panned_frame
+                if pan_mad < PATROL_EDGE_MAD_THRESHOLD:
+                    attempted_pts.append((float(cand.cx), float(cand.cy)))
+                else:
+                    attempted_pts.clear()
+                continue
+
+        attempted_pts.append((float(direct_target.cx), float(direct_target.cy)))
+        ok, kind, ev, next_frame, cur_owned = _attempt_single_target_click(
+            ctx,
+            cur_frame,
+            direct_target,
+            before_owned=cur_owned,
+            click_cfg=click_cfg,
+        )
+        cur_frame = next_frame
+        _record_click_outcome(outcome, ok=ok, kind=kind, ev=ev)
+
+        if ctx.should_preempt():
+            outcome.preempted = True
+            return cur_frame, cur_owned
+
+    return cur_frame, cur_owned
+
+
+def run_sea_patrol_salvage(
+    ctx: TaskExecutionContext,
+    *,
+    before_owned: dict[str, int],
+    sample_owned_fn: Callable[[TaskExecutionContext, CapturedFrame | None], dict[str, int]],
+    stream_fps: float = 6.0,
+    stream_timeout_s: float = 0.5,
+    click_settle_s: float = 0.05,
+) -> SeaPatrolOutcome:
+    """执行基地海面漂浮物巡航打捞（真机走零缩放环海平移；离线静态序列夹具保持流式短扫兼容）。"""
+    ports = require_ports(ctx)
+    outcome = SeaPatrolOutcome()
+    pan_enabled = _supports_pan_patrol(ctx)
+    live_mode = _is_live_clock(ctx)
+    effective_click_settle = _FLOATER_CLICK_POST_SETTLE_S if live_mode else click_settle_s
+    cur_owned = dict(before_owned)
+
+    ports.window.start_stream(fps=stream_fps)
+    try:
+        if not pan_enabled:
+            stream_cfg = _PatrolClickConfig(
+                sample_owned_fn=sample_owned_fn,
+                prefer_stream=True,
+                stream_timeout_s=stream_timeout_s,
+                click_settle_s=effective_click_settle,
+            )
+            max_frames = max(1, int(ctx.tuning.floater_scan_frames))
+            for frame_idx in range(max_frames):
+                raise_if_interrupted(ctx)
+                if frame_idx > 0 and ctx.should_preempt():
+                    outcome.preempted = True
+                    break
+                frame = _grab_stable_frame(
+                    ctx, prefer_stream=True, stream_timeout_s=stream_timeout_s
+                )
+                if frame is None:
+                    break
+                outcome.frames_processed += 1
+                outcome.viewports_visited = 1
+                detections = ports.vision.detect_floaters(
+                    frame.frame_bgr,
+                    anchor="full_sea",
+                    apply_cooldown=True,
+                    include_forbidden_candidates=False,
+                )
+                outcome.floaters_detected += len(detections)
+                for det in detections:
+                    raise_if_interrupted(ctx)
+                    if check_forbidden_click(det.cx, det.cy) is not None:
+                        continue
+                    ok, kind, ev, _after, cur_owned = _attempt_single_target_click(
+                        ctx,
+                        frame,
+                        det,
+                        before_owned=cur_owned,
+                        click_cfg=stream_cfg,
+                    )
+                    _record_click_outcome(outcome, ok=ok, kind=kind, ev=ev)
+                    if ctx.should_preempt():
+                        outcome.preempted = True
+                        break
+                if outcome.preempted:
+                    break
+            return outcome
+
+        # --- 真机 / 可平移模拟海域：确定性装备厂复位 + 顺时针零缩放环海平移巡航 ---
+        patrol_cfg = _PatrolClickConfig(
+            sample_owned_fn=sample_owned_fn,
+            prefer_stream=False,
+            stream_timeout_s=stream_timeout_s,
+            click_settle_s=effective_click_settle,
+        )
+        base_settle = max(0.35, post_click_settle_s(ctx)) if live_mode else 0.0
+        reset_stage1_equip_camera(
+            ctx,
+            click_fn=safe_click,
+            base_settle=base_settle,
+        )
+        outcome.camera_moved = True
+
+        anchor_frame = _grab_stable_frame(
+            ctx, prefer_stream=False, stream_timeout_s=stream_timeout_s
+        )
+        if anchor_frame is None:
+            return outcome
+        outcome.frames_processed += 1
+        outcome.viewports_visited += 1
+
+        cur_frame, cur_owned = _scan_and_salvage_viewport(
+            ctx,
+            anchor_frame,
+            outcome,
+            before_owned=cur_owned,
+            allow_micro_pan=True,
+            click_cfg=patrol_cfg,
+        )
+        if outcome.preempted:
+            return outcome
+
+        for leg_name, (x1, y1, x2, y2), max_steps in SEA_PATROL_LEGS:
+            stale_edge_steps = 0
+            for step_idx in range(max_steps):
+                raise_if_interrupted(ctx)
+                if ctx.should_preempt():
+                    outcome.preempted = True
+                    return outcome
+
+                safe_drag(
+                    ctx,
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    label=f"floater:patrol_{leg_name}_{step_idx}",
+                    duration_s=PATROL_DRAG_DURATION_S if live_mode else 0.0,
+                    steps=PATROL_DRAG_STEPS if live_mode else 2,
+                    settle_s=PATROL_PAN_SETTLE_S if live_mode else 0.0,
+                )
+                outcome.camera_moved = True
+                reset_cd = getattr(ports.vision, "reset_floater_cooldown", None)
+                if callable(reset_cd):
+                    reset_cd()
+
+                nxt_frame = _grab_stable_frame(
+                    ctx, prefer_stream=False, stream_timeout_s=stream_timeout_s
+                )
+                if nxt_frame is None:
+                    return outcome
+                outcome.frames_processed += 1
+                outcome.viewports_visited += 1
+
+                if not is_clean_hud_frame(ctx, nxt_frame):
+                    ok_retreat, nxt_frame = _safe_retreat_to_clean_hud(
+                        ctx, nxt_frame, settle_s=base_settle
+                    )
+                    if not ok_retreat:
+                        return outcome
+
+                step_mad = compute_playfield_mad(cur_frame.frame_bgr, nxt_frame.frame_bgr)
+                cur_frame, cur_owned = _scan_and_salvage_viewport(
+                    ctx,
+                    nxt_frame,
+                    outcome,
+                    before_owned=cur_owned,
+                    allow_micro_pan=True,
+                    click_cfg=patrol_cfg,
+                )
+                if outcome.preempted:
+                    return outcome
+                if step_mad < PATROL_EDGE_MAD_THRESHOLD:
+                    stale_edge_steps += 1
+                    if stale_edge_steps >= PATROL_EDGE_CONFIRM_STEPS:
+                        break
+                else:
+                    stale_edge_steps = 0
+
+        return outcome
+    finally:
+        ports.window.stop_stream()
+        if outcome.camera_moved:
+            invalidate_stage1_camera_reset(ctx)
+
+
+__all__ = [
+    "PATROL_EDGE_MAD_THRESHOLD",
+    "SAFE_CENTER_PT",
+    "SEA_PATROL_LEGS",
+    "SeaPatrolOutcome",
+    "compute_local_patch_mad",
+    "compute_micro_pan_drag",
+    "compute_playfield_mad",
+    "needs_micro_pan_for_target",
+    "run_sea_patrol_salvage",
+]

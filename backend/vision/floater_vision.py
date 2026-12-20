@@ -1,0 +1,439 @@
+"""基地大地图全海面漂浮物、绿勾标记与白杆浮标「打捞」圆钮视觉感知模块（ADR-0033）。
+
+职责边界：
+- 零 PyObjC、零 `backend.engine.*` 依赖，纯 OpenCV/NumPy 离线可测；
+- 面向基地大地图「零缩放 + 环海平移」巡航场景，替代旧版写死右下角窄带 `open_sea` 多边形；
+- 通过 HUD 禁区剔除、顶部系统跑马灯横幅自动遮蔽、全画布大块基地建筑/浮桥/海兽池连通域隔离、
+  目标外圈纯蓝海水环绕度（`sea_ring_ratio`）与已标记绿色圆圈对勾 `✔` 过滤，实现零误点建筑且高召回检出；
+- 保留对 10 类付费硬黑名单的只读标注（`forbidden_zone`），使上层巡航器在不放松任何付费黑名单的前提下
+  通过微平移将落入黑名单投影区的漂浮物拉入屏幕中央安全区后再点击；
+- 提供点击白杆球形浮标后正下方深蓝大圆钮 `👋 打捞` 的视觉+OCR 双重定位接口。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+
+import cv2
+import numpy as np
+
+from backend.vision.calibration import (
+    DEFAULT_CALIBRATION,
+    REF_WIN_H,
+    REF_WIN_W,
+    VisionCalibration,
+)
+from backend.vision.ports import FloaterDetection, OcrLine
+
+# 屏幕左右极边缘预留宽度：贴边截断半截的漂浮物交给相邻平移停靠点处理
+_CANVAS_EDGE_MARGIN_PX = 22
+
+# 顶部系统跑马灯深蓝灰横幅探测带（894×1674 基准坐标系）
+_MARQUEE_BAND_Y1 = 290
+_MARQUEE_BAND_Y2 = 415
+_MARQUEE_BAND_X1 = 140
+_MARQUEE_BAND_X2 = 750
+_MARQUEE_DARK_ROW_THRESHOLD = 0.55
+
+# 基地建筑/浮桥/待扩建地块/海兽池大块连通域隔离门槛
+_STRUCTURE_CLOSE_KSIZE = 11
+_STRUCTURE_MIN_SOLID_PX = 24000
+_STRUCTURE_MIN_SPAN_PX = 340
+_STRUCTURE_DILATE_KSIZE = 29
+
+
+@dataclass(frozen=True)
+class _FloaterCandidate:
+    """NMS 前的单条海面漂浮物候选元数据。"""
+
+    cx: int
+    cy: int
+    area: int
+    ripple_ratio: float
+    sat_p90: float
+    sea_ring_ratio: float
+    forbidden_zone: str | None
+
+# 全海面候选漂浮物过滤门槛（经 42 帧实机基地四周外海样本标定）
+_MIN_CAND_AREA = 280
+_MAX_CAND_AREA = 22000
+_MIN_CAND_DIM = 20
+_MAX_CAND_W = 280
+_MAX_CAND_H = 240
+_MAX_ASPECT_RATIO = 4.0
+_MIN_SEA_RING_RATIO = 0.45
+_MIN_RING_VALID_PX = 100
+_MIN_GREEN_CHECK_PX = 85
+
+
+def _compute_sea_mask(h_ch: np.ndarray, s_ch: np.ndarray, v_ch: np.ndarray) -> np.ndarray:
+    """识别基地大地图纯蓝海水与水下冷蓝建筑/沉船/汽车暗影（保留卡通描边与漂浮物本体）。"""
+    return (
+        (h_ch >= 98)
+        & (h_ch <= 116)
+        & (s_ch >= 52)
+        & (s_ch <= 178)
+        & (v_ch >= 84)
+        & (v_ch <= 222)
+    )
+
+
+def _compute_green_check_mask(h_ch: np.ndarray, s_ch: np.ndarray, v_ch: np.ndarray) -> np.ndarray:
+    """识别已派基地打捞员前往收集的鲜绿色圆圈对勾 `✔` 像素。"""
+    return (h_ch >= 34) & (h_ch <= 72) & (s_ch >= 135) & (v_ch >= 150)
+
+
+def build_full_sea_playfield_mask(
+    calibration: VisionCalibration = DEFAULT_CALIBRATION,
+    *,
+    edge_margin_px: int = _CANVAS_EDGE_MARGIN_PX,
+) -> np.ndarray:
+    """构建全海面可见作业区掩码（剔除全部 HUD 禁区与画布左右极窄边缘，保留中间海域供检出与微平移）。"""
+    mask = np.full((REF_WIN_H, REF_WIN_W), 255, dtype=np.uint8)
+    for rect in calibration.hud_exclusion_rects:
+        mask[rect.y1 : rect.y2, rect.x1 : rect.x2] = 0
+    margin = max(0, int(edge_margin_px))
+    if margin > 0:
+        mask[:, :margin] = 0
+        mask[:, max(0, REF_WIN_W - margin) :] = 0
+    return mask
+
+
+def _exclude_system_marquee(
+    play_mask: np.ndarray,
+    h_ch: np.ndarray,
+    v_ch: np.ndarray,
+) -> np.ndarray:
+    """动态遮蔽顶部飘过的深蓝灰系统跑马灯横幅，防止横幅文字被误检为漂浮物。"""
+    band_h = h_ch[_MARQUEE_BAND_Y1:_MARQUEE_BAND_Y2, _MARQUEE_BAND_X1:_MARQUEE_BAND_X2]
+    band_v = v_ch[_MARQUEE_BAND_Y1:_MARQUEE_BAND_Y2, _MARQUEE_BAND_X1:_MARQUEE_BAND_X2]
+    dark_band = (band_h >= 96) & (band_h <= 128) & (band_v <= 110)
+    row_ratio = dark_band.mean(axis=1)
+    if not bool(np.any(row_ratio > _MARQUEE_DARK_ROW_THRESHOLD)):
+        return play_mask
+    out = play_mask.copy()
+    ys = np.where(row_ratio > _MARQUEE_DARK_ROW_THRESHOLD)[0]
+    y_top = max(0, _MARQUEE_BAND_Y1 + int(ys[0]) - 8)
+    y_bot = min(REF_WIN_H, _MARQUEE_BAND_Y1 + int(ys[-1]) + 10)
+    out[y_top:y_bot, :] = 0
+    return out
+
+
+def _build_island_structure_exclusion_mask(sea_mask: np.ndarray) -> np.ndarray:
+    """隔离大块基地建筑群、浮桥、待扩建地块与海兽培育池，同时完整保留紧密成群的漂浮物。"""
+    fg_all = (~sea_mask).astype(np.uint8) * 255
+    fg_all = cv2.morphologyEx(
+        fg_all, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    )
+    merged = cv2.morphologyEx(
+        fg_all,
+        cv2.MORPH_CLOSE,
+        cv2.getStructuringElement(
+            cv2.MORPH_ELLIPSE, (_STRUCTURE_CLOSE_KSIZE, _STRUCTURE_CLOSE_KSIZE)
+        ),
+    )
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(merged, connectivity=8)
+    struct_mask = np.zeros((REF_WIN_H, REF_WIN_W), dtype=np.uint8)
+    for idx in range(1, num_labels):
+        area = int(stats[idx, cv2.CC_STAT_AREA])
+        w = int(stats[idx, cv2.CC_STAT_WIDTH])
+        hh = int(stats[idx, cv2.CC_STAT_HEIGHT])
+        if area < _STRUCTURE_MIN_SOLID_PX and not (
+            w > _STRUCTURE_MIN_SPAN_PX and hh > _STRUCTURE_MIN_SPAN_PX
+        ):
+            continue
+        solid = int(np.sum((labels == idx) & (fg_all > 0)))
+        if solid > _STRUCTURE_MIN_SOLID_PX or (
+            w > _STRUCTURE_MIN_SPAN_PX and hh > _STRUCTURE_MIN_SPAN_PX
+        ):
+            struct_mask[labels == idx] = 255
+    if bool(np.any(struct_mask)):
+        struct_mask = cv2.dilate(
+            struct_mask,
+            cv2.getStructuringElement(
+                cv2.MORPH_ELLIPSE, (_STRUCTURE_DILATE_KSIZE, _STRUCTURE_DILATE_KSIZE)
+            ),
+        )
+    return struct_mask
+
+
+def has_green_checkmark_near(
+    frame_ref: np.ndarray,
+    cx: float,
+    cy: float,
+    *,
+    search_radius_x: int = 44,
+    search_up: int = 72,
+    search_down: int = 28,
+    min_green_px: int = _MIN_GREEN_CHECK_PX,
+) -> bool:
+    """判定指定海面目标正上方及周边是否已出现绿色圆圈对勾 `✔`（已派人打捞标记）。"""
+    if frame_ref.shape[:2] != (REF_WIN_H, REF_WIN_W):
+        raise ValueError(
+            f"Expected normalized {REF_WIN_W}x{REF_WIN_H} frame, got {frame_ref.shape[:2]}"
+        )
+    x1 = max(0, int(round(cx)) - int(search_radius_x))
+    y1 = max(0, int(round(cy)) - int(search_up))
+    x2 = min(REF_WIN_W, int(round(cx)) + int(search_radius_x))
+    y2 = min(REF_WIN_H, int(round(cy)) + int(search_down))
+    if x2 <= x1 or y2 <= y1:
+        return False
+    patch_hsv = cv2.cvtColor(frame_ref[y1:y2, x1:x2], cv2.COLOR_BGR2HSV)
+    h_ch, s_ch, v_ch = cv2.split(patch_hsv)
+    green_px = _compute_green_check_mask(h_ch, s_ch, v_ch)
+    return int(np.sum(green_px)) >= int(min_green_px)
+
+
+def detect_full_sea_floaters(
+    frame_ref: np.ndarray,
+    *,
+    calibration: VisionCalibration = DEFAULT_CALIBRATION,
+    include_forbidden_candidates: bool = True,
+) -> tuple[list[FloaterDetection], int]:
+    """在全海面作业区内检出孤立未标记漂浮物与白杆浮标。
+
+    返回 `(detections, skipped_green_checked_count)`：
+    - 严禁返回任何落入 `hud_exclusion_rects`、系统跑马灯、大块基地建筑/海兽池或已有绿勾 `✔` 的目标；
+    - 当 `include_forbidden_candidates=True` 时，落入全局 10 类付费黑名单投影区的海面目标仍会返回并标注
+      `forbidden_zone=<zone_name>`，由上层巡航器先微平移入安全中心区后再点击；
+    - 当 `include_forbidden_candidates=False` 时，直接过滤掉命中付费黑名单的候选。
+    """
+    if frame_ref.shape[:2] != (REF_WIN_H, REF_WIN_W):
+        raise ValueError(
+            f"detect_full_sea_floaters requires normalized {REF_WIN_W}x{REF_WIN_H} frame, "
+            f"got {frame_ref.shape[:2]}"
+        )
+
+    hsv = cv2.cvtColor(frame_ref, cv2.COLOR_BGR2HSV)
+    h_ch, s_ch, v_ch = cv2.split(hsv)
+
+    sea = _compute_sea_mask(h_ch, s_ch, v_ch)
+    base_play_mask = build_full_sea_playfield_mask(calibration)
+    play_mask = _exclude_system_marquee(base_play_mask, h_ch, v_ch)
+    # 质心距 HUD 禁区边缘至少内缩 20px，避免右侧商城列/左侧栏边缘半截露出的建筑碎片或烟云误报
+    safe_center_mask = cv2.erode(
+        play_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (41, 41))
+    )
+    struct_mask = _build_island_structure_exclusion_mask(sea)
+    green_px = _compute_green_check_mask(h_ch, s_ch, v_ch) & (play_mask > 0)
+
+    fg_play = ((~sea) & (play_mask > 0)).astype(np.uint8) * 255
+    fg_play = cv2.morphologyEx(
+        fg_play, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    )
+    cand_u8 = cv2.morphologyEx(
+        fg_play & (~struct_mask),
+        cv2.MORPH_CLOSE,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)),
+    )
+
+    num_labels, _, stats, centroids = cv2.connectedComponentsWithStats(cand_u8, connectivity=8)
+
+    boxes: list[list[int]] = []
+    scores: list[float] = []
+    candidates: list[_FloaterCandidate] = []
+    skipped_green = 0
+
+    for idx in range(1, num_labels):
+        x = int(stats[idx, cv2.CC_STAT_LEFT])
+        y = int(stats[idx, cv2.CC_STAT_TOP])
+        w = int(stats[idx, cv2.CC_STAT_WIDTH])
+        hh = int(stats[idx, cv2.CC_STAT_HEIGHT])
+        area = int(stats[idx, cv2.CC_STAT_AREA])
+        cx = int(round(centroids[idx][0]))
+        cy = int(round(centroids[idx][1]))
+
+        if area < _MIN_CAND_AREA or area > _MAX_CAND_AREA:
+            continue
+        if w < _MIN_CAND_DIM or hh < _MIN_CAND_DIM or w > _MAX_CAND_W or hh > _MAX_CAND_H:
+            continue
+        if max(w / max(1, hh), hh / max(1, w)) > _MAX_ASPECT_RATIO:
+            continue
+        if not (0 <= cy < REF_WIN_H and 0 <= cx < REF_WIN_W):
+            continue
+        if safe_center_mask[cy, cx] == 0:
+            continue
+
+        # 跳过正上方已出现绿色对勾 ✔ 的已标记漂浮物
+        gx1, gy1 = max(0, cx - 36), max(0, y - 58)
+        gx2, gy2 = min(REF_WIN_W, cx + 36), min(REF_WIN_H, y + 26)
+        if int(np.sum(green_px[gy1:gy2, gx1:gx2])) >= _MIN_GREEN_CHECK_PX:
+            skipped_green += 1
+            continue
+
+        tx1, ty1 = max(0, x - 2), max(0, y - 2)
+        tx2, ty2 = min(REF_WIN_W, x + w + 2), min(REF_WIN_H, y + hh + 2)
+        th = h_ch[ty1:ty2, tx1:tx2]
+        ts = s_ch[ty1:ty2, tx1:tx2]
+        tv = v_ch[ty1:ty2, tx1:tx2]
+
+        # 跳过绿勾圆圈本体连通域
+        if float(np.mean(green_px[ty1:ty2, tx1:tx2])) > 0.18:
+            skipped_green += 1
+            continue
+
+        outline_r = float(np.mean(tv < 145))
+        non_sea = (((th < 96) | (th > 118)) & (ts > 35) & (tv > 70)) | ((ts > 180) & (tv > 75))
+        color_r = float(np.mean(non_sea))
+        bright_body_r = float(np.mean((ts < 52) & (tv > 185)))
+        sat_p90 = float(np.percentile(ts, 90))
+
+        rx1, ry1 = max(0, x - 14), max(0, y - 14)
+        rx2, ry2 = min(REF_WIN_W, x + w + 14), min(REF_WIN_H, y + hh + 14)
+        ripple_r = float(np.mean((s_ch[ry1:ry2, rx1:rx2] < 65) & (v_ch[ry1:ry2, rx1:rx2] > 200)))
+
+        # 外扩海水环带占比：要求漂浮物孤立处于海面之中，彻底隔离贴岸建筑碎片
+        ox1, oy1 = max(0, x - 28), max(0, y - 28)
+        ox2, oy2 = min(REF_WIN_W, x + w + 28), min(REF_WIN_H, y + hh + 28)
+        ring_mask = np.ones((oy2 - oy1, ox2 - ox1), dtype=bool)
+        ix1, iy1 = max(0, x - 4) - ox1, max(0, y - 4) - oy1
+        ix2, iy2 = min(REF_WIN_W, x + w + 4) - ox1, min(REF_WIN_H, y + hh + 4) - oy1
+        ring_mask[iy1:iy2, ix1:ix2] = False
+        valid_ring = ring_mask & (play_mask[oy1:oy2, ox1:ox2] > 0)
+        valid_ring_px = int(np.sum(valid_ring))
+        if valid_ring_px < _MIN_RING_VALID_PX:
+            continue
+        sea_ring_r = float(np.sum(sea[oy1:oy2, ox1:ox2] & valid_ring)) / float(valid_ring_px)
+
+        # 纯白孤立浪花：无深色描边且无异色本体
+        if outline_r < 0.015 and color_r < 0.05:
+            continue
+        # 水下冷蓝鱼影：无异色本体、无浅白波纹环、无亮色漂浮体
+        if color_r < 0.025 and ripple_r < 0.045 and bright_body_r < 0.06:
+            continue
+        if sea_ring_r < _MIN_SEA_RING_RATIO:
+            continue
+
+        forbidden = calibration.check_forbidden_click(cx, cy)
+        if forbidden is not None and not include_forbidden_candidates:
+            continue
+
+        score = min(
+            1.0,
+            outline_r * 2.5 + color_r * 2.2 + ripple_r * 1.8 + bright_body_r * 1.4 + sea_ring_r * 0.25,
+        )
+        boxes.append([x, y, w, hh])
+        scores.append(float(score))
+        candidates.append(
+            _FloaterCandidate(
+                cx=cx,
+                cy=cy,
+                area=area,
+                ripple_ratio=ripple_r,
+                sat_p90=sat_p90,
+                sea_ring_ratio=sea_ring_r,
+                forbidden_zone=forbidden,
+            )
+        )
+
+    detections: list[FloaterDetection] = []
+    if boxes:
+        keep = cv2.dnn.NMSBoxes(boxes, scores, score_threshold=0.18, nms_threshold=0.35)
+        if len(keep) > 0:
+            for k in np.array(keep).flatten():
+                idx_k = int(k)
+                x, y, w, hh = boxes[idx_k]
+                cand = candidates[idx_k]
+                detections.append(
+                    FloaterDetection(
+                        cx=cand.cx,
+                        cy=cand.cy,
+                        bbox=(x, y, x + w, y + hh),
+                        area=cand.area,
+                        score=round(scores[idx_k], 3),
+                        ripple_ratio=round(cand.ripple_ratio, 3),
+                        sat_p90=round(cand.sat_p90, 1),
+                        forbidden_zone=cand.forbidden_zone,
+                        sea_ring_ratio=round(cand.sea_ring_ratio, 3),
+                    )
+                )
+
+    # 优先排序：直接安全可点目标在前，需微平移目标在后；同组按高分优先
+    detections.sort(key=lambda d: (d.forbidden_zone is not None, -d.score))
+    return detections, skipped_green
+
+
+def locate_buoy_salvage_button(
+    frame_ref: np.ndarray,
+    anchor_cx: float,
+    anchor_cy: float,
+    *,
+    ocr_fn: Callable[[np.ndarray, tuple[int, int, int, int]], Sequence[OcrLine]] | None = None,
+) -> tuple[float, float] | None:
+    """检测点击白杆球形浮标后在下方弹出的深蓝圆钮 `👋 打捞`，返回圆钮中心基准坐标。
+
+    实机几何：圆钮直径约 100~116px，位于浮标点击点下方 `dy ∈ [+15, +145]`、`dx ∈ [-85, +85]`，
+    特征为深蓝暗圆底 + 中部肉色手掌图标 + 底部白字 `打捞`。
+    若传入 `ocr_fn`，必须经局部 ROI OCR 正向确认含 `打捞`（或 `打`/`捞` 高置信单字）才放行。
+    """
+    if frame_ref.shape[:2] != (REF_WIN_H, REF_WIN_W):
+        raise ValueError(
+            f"Expected normalized {REF_WIN_W}x{REF_WIN_H} frame, got {frame_ref.shape[:2]}"
+        )
+    rx1 = max(0, int(round(anchor_cx)) - 95)
+    ry1 = max(0, int(round(anchor_cy)) + 5)
+    rx2 = min(REF_WIN_W, int(round(anchor_cx)) + 95)
+    ry2 = min(REF_WIN_H, int(round(anchor_cy)) + 155)
+    if rx2 - rx1 < 60 or ry2 - ry1 < 60:
+        return None
+
+    patch_hsv = cv2.cvtColor(frame_ref[ry1:ry2, rx1:rx2], cv2.COLOR_BGR2HSV)
+    h_ch, s_ch, v_ch = cv2.split(patch_hsv)
+
+    # 深蓝暗圆底 + 中部肉色手掌合并为实心圆钮主体（避免手掌将暗蓝底切分为环状）
+    dark_blue = (h_ch >= 96) & (h_ch <= 135) & (s_ch >= 25) & (v_ch <= 115)
+    skin_hand = (h_ch >= 6) & (h_ch <= 28) & (s_ch >= 45) & (s_ch <= 195) & (v_ch >= 145)
+    disc = (dark_blue | skin_hand).astype(np.uint8) * 255
+    disc = cv2.morphologyEx(
+        disc, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+    )
+    num_labels, _, stats, centroids = cv2.connectedComponentsWithStats(disc, connectivity=8)
+
+    best_center: tuple[float, float] | None = None
+    best_score = 0.0
+    for idx in range(1, num_labels):
+        w = int(stats[idx, cv2.CC_STAT_WIDTH])
+        hh = int(stats[idx, cv2.CC_STAT_HEIGHT])
+        area = int(stats[idx, cv2.CC_STAT_AREA])
+        if w < 65 or hh < 65 or w > 165 or hh > 165 or area < 3200:
+            continue
+        aspect = max(w / max(1, hh), hh / max(1, w))
+        if aspect > 1.5:
+            continue
+        lx = int(stats[idx, cv2.CC_STAT_LEFT])
+        ly = int(stats[idx, cv2.CC_STAT_TOP])
+        dark_px = int(np.sum(dark_blue[ly : ly + hh, lx : lx + w]))
+        skin_px = int(np.sum(skin_hand[ly : ly + hh, lx : lx + w]))
+        if dark_px < 1200 or skin_px < 180:
+            continue
+        cand_score = float(dark_px) + float(skin_px) * 2.0
+        if cand_score > best_score:
+            best_score = cand_score
+            best_center = (float(rx1) + float(centroids[idx][0]), float(ry1) + float(centroids[idx][1]))
+
+    if best_center is None:
+        return None
+
+    if ocr_fn is not None:
+        bx, by = best_center
+        ocr_roi = (
+            max(0, int(round(bx)) - 68),
+            max(0, int(round(by)) - 15),
+            min(REF_WIN_W, int(round(bx)) + 68),
+            min(REF_WIN_H, int(round(by)) + 72),
+        )
+        lines = ocr_fn(frame_ref, ocr_roi)
+        joined = "".join(str(line.text or "") for line in lines)
+        if "打捞" not in joined:
+            return None
+
+    return best_center
+
+
+__all__ = [
+    "build_full_sea_playfield_mask",
+    "detect_full_sea_floaters",
+    "has_green_checkmark_near",
+    "locate_buoy_salvage_button",
+]

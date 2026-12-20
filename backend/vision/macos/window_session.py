@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import logging
 import subprocess
 import threading
 import time
@@ -290,47 +291,89 @@ def find_point_occluders_in_cg_list(
 
 
 _STREAM_OUTPUT_CLS_LOCK = threading.Lock()
-_STREAM_OUTPUT_CLS_BY_BASE: dict[int, type] = {}
+_STREAM_OUTPUT_CLS_BY_BASE: dict[tuple[int, int], type] = {}
+_LOGGER = logging.getLogger(__name__)
 
 
-def _get_or_create_stream_output_class(ns_object_cls: type) -> type:
+def _read_pixel_buffer_bytes(base: Any, byte_count: int) -> bytes:
+    """兼容 PyObjC `objc.varlist`（提供 `as_buffer`）与测试替身 `bytes`/`memoryview` 读取像素缓冲区。"""
+    if byte_count <= 0:
+        return b""
+    as_buffer = getattr(base, "as_buffer", None)
+    if callable(as_buffer):
+        return bytes(as_buffer(int(byte_count)))
+    return bytes(base[: int(byte_count)])
+
+
+def _resolve_sc_stream_output_protocol(objc_mod: Any) -> Any | None:
+    """在真实 PyObjC 环境中解析 `SCStreamOutput` 协议对象；伪框架环境平滑返回 `None`。"""
+    if objc_mod is None:
+        return None
+    protocol_named = getattr(objc_mod, "protocolNamed", None)
+    if not callable(protocol_named):
+        return None
+    try:
+        return protocol_named("SCStreamOutput")
+    except Exception:
+        return None
+
+
+def _get_or_create_stream_output_class(
+    ns_object_cls: type,
+    *,
+    objc_mod: Any | None = None,
+) -> type:
     """模块级惰性缓存 SCStreamOutput 的 NSObject 子类，避免二次启流触发 PyObjC 同名类重复注册错误。"""
-    key = id(ns_object_cls)
+    proto = _resolve_sc_stream_output_protocol(objc_mod)
+    key = (id(ns_object_cls), id(proto) if proto is not None else 0)
     with _STREAM_OUTPUT_CLS_LOCK:
         cached = _STREAM_OUTPUT_CLS_BY_BASE.get(key)
         if cached is not None:
             return cached
 
-        class _FKSSJStreamOutput(ns_object_cls):  # type: ignore[misc,valid-type]
-            def stream_didOutputSampleBuffer_ofType_(
-                self, _stream: Any, sample_buffer: Any, output_type: int
-            ) -> None:
-                session_ref = getattr(self, "session_ref", None)
-                core_media = getattr(self, "_core_media", None)
-                quartz = getattr(self, "_quartz", None)
-                if session_ref is None or core_media is None or quartz is None:
+        def _stream_did_output(
+            self: Any, _stream: Any, sample_buffer: Any, output_type: int
+        ) -> None:
+            _ = output_type
+            session_ref = getattr(self, "session_ref", None)
+            core_media = getattr(self, "_core_media", None)
+            quartz = getattr(self, "_quartz", None)
+            if session_ref is None or core_media is None or quartz is None:
+                return
+            try:
+                image_buf = core_media.CMSampleBufferGetImageBuffer(sample_buffer)
+                if image_buf is None:
                     return
+                quartz.CVPixelBufferLockBaseAddress(image_buf, 1)
                 try:
-                    image_buf = core_media.CMSampleBufferGetImageBuffer(sample_buffer)
-                    if image_buf is None:
+                    w = int(quartz.CVPixelBufferGetWidth(image_buf))
+                    h = int(quartz.CVPixelBufferGetHeight(image_buf))
+                    bpr = int(quartz.CVPixelBufferGetBytesPerRow(image_buf))
+                    base = quartz.CVPixelBufferGetBaseAddress(image_buf)
+                    if base is None:
                         return
-                    quartz.CVPixelBufferLockBaseAddress(image_buf, 1)
-                    try:
-                        w = int(quartz.CVPixelBufferGetWidth(image_buf))
-                        h = int(quartz.CVPixelBufferGetHeight(image_buf))
-                        bpr = int(quartz.CVPixelBufferGetBytesPerRow(image_buf))
-                        base = quartz.CVPixelBufferGetBaseAddress(image_buf)
-                        if base is None:
-                            return
-                        raw = bytes(base[: h * bpr])
-                        bgr = decode_bgra_buffer_with_stride(
-                            raw, width=w, height=h, bytes_per_row=bpr
-                        )
-                    finally:
-                        quartz.CVPixelBufferUnlockBaseAddress(image_buf, 1)
-                    session_ref.push_stream_frame_bgr(bgr)
-                except Exception:
-                    return
+                    raw = _read_pixel_buffer_bytes(base, h * bpr)
+                    bgr = decode_bgra_buffer_with_stride(
+                        raw, width=w, height=h, bytes_per_row=bpr
+                    )
+                finally:
+                    quartz.CVPixelBufferUnlockBaseAddress(image_buf, 1)
+                session_ref.push_stream_frame_bgr(bgr)
+            except Exception as exc:
+                recorder = getattr(session_ref, "_record_stream_callback_error", None)
+                if callable(recorder):
+                    recorder(exc)
+                return
+
+        if proto is not None:
+
+            class _FKSSJStreamOutput(ns_object_cls, protocols=[proto]):  # type: ignore[misc,valid-type,call-arg]
+                stream_didOutputSampleBuffer_ofType_ = _stream_did_output
+
+        else:
+
+            class _FKSSJStreamOutput(ns_object_cls):  # type: ignore[misc,valid-type]
+                stream_didOutputSampleBuffer_ofType_ = _stream_did_output
 
         _STREAM_OUTPUT_CLS_BY_BASE[key] = _FKSSJStreamOutput
         return _FKSSJStreamOutput
@@ -399,6 +442,7 @@ class MacOSWindowSession:
         self._stream_size_pt: tuple[float, float] | None = None
         self._stream_geometry: WindowGeometry | None = None
         self._stream_error: WindowGeometryInvalidError | None = None
+        self._last_stream_callback_error: str | None = None
 
     def set_script_input_window_marker(
         self, marker: Callable[[float], None] | None
@@ -1209,6 +1253,19 @@ class MacOSWindowSession:
             self._stream_cond.notify_all()
             return captured
 
+    @property
+    def last_stream_callback_error(self) -> str | None:
+        """返回最近一次 SCStream 输出回调解码异常摘要（供诊断与测试观测）。"""
+        with self._stream_cond:
+            return self._last_stream_callback_error
+
+    def _record_stream_callback_error(self, exc: Exception) -> None:
+        """记录 SCStream 输出回调中的非几何解码错误并输出 warning 日志，避免静默吞错导致 0 帧无从排查。"""
+        summary = f"{type(exc).__name__}: {exc}"
+        with self._stream_cond:
+            self._last_stream_callback_error = summary
+        _LOGGER.warning("SCStream 输出回调帧解码失败：%s", summary)
+
     def _create_stream_output_handler(self) -> Any:
         """延迟构造 SCStreamOutput 回调对象；复用模块级惰性缓存的 NSObject 子类并通过实例属性注入 session_ref。"""
         cocoa = self._fw("Cocoa")
@@ -1216,10 +1273,10 @@ class MacOSWindowSession:
         if ns_object_cls is None:
             # 轻量注入伪框架环境（未提供 NSObject）直接返回轻量 Python 处理对象
             return self
-        _ = self._fw("objc")
+        objc_mod = self._fw("objc")
         core_media = self._fw("CoreMedia")
         quartz = self._fw("Quartz")
-        output_cls = _get_or_create_stream_output_class(ns_object_cls)
+        output_cls = _get_or_create_stream_output_class(ns_object_cls, objc_mod=objc_mod)
         handler = output_cls.alloc().init()
         handler.session_ref = self
         handler._core_media = core_media
@@ -1271,6 +1328,7 @@ class MacOSWindowSession:
             self._stream_size_pt = (float(geom.w_pt), float(geom.h_pt))
             self._stream_geometry = replace(geom)
             self._stream_error = None
+            self._last_stream_callback_error = None
             self._streaming = True
             self._latest_stream_frame = None
 
