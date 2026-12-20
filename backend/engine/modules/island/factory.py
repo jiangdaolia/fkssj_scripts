@@ -1820,12 +1820,13 @@ def _step_factory_ring_common(
 
 
 FACTORY_TITLE_RECAPTURE_DELAY_S: float = 0.5
+FACTORY_TITLE_RECAPTURE_MAX_ATTEMPTS: int = 5
 
 
 def _is_live_title_recapture_allowed_fac(
     ctx: TaskExecutionContext | CycleContext,
 ) -> bool:
-    """仅在实机活跃时钟且非离线固定 `_frames` 夹具时启用标题首帧失败后的 0.5s 复拍兜底。"""
+    """仅在实机活跃时钟且非离线固定 `_frames` 夹具时启用标题首帧失败后的复拍兜底。"""
     ports = getattr(ctx, "ports", None)
     if ports is None:
         return False
@@ -1843,17 +1844,38 @@ def _recapture_factory_title_once_if_needed_fac(
     *,
     shortage_label: str = "stage_shortage_modal_close",
 ) -> tuple[CapturedFrame, str | None, int | None, str]:
-    """标题首帧识别失败且处于实机活跃时钟时，短等 0.5s 待收获浮字飘散并复拍 1 帧。"""
+    """标题首帧识别失败且处于实机活跃时钟时，短等复拍待收获浮字飘散。
+
+    - 若读出非空污染文本（典型为上一座工厂收气泡弹出的多条收获横幅叠在标题栏上），
+      按 `FACTORY_TITLE_RECAPTURE_DELAY_S`（0.5s）最多轮询 `FACTORY_TITLE_RECAPTURE_MAX_ATTEMPTS`（5）次，
+      一旦横幅飘散识别出合法工厂标题即立刻返回；
+    - 若首帧标题为空且第 1 次复拍后仍为空（多为面板未打开而非浮字遮挡），仅复拍 1 次即提前返回。
+    """
     if official_name is not None or not _is_live_title_recapture_allowed_fac(ctx):
         return frame, official_name, level, raw_title
-    sleep_interruptible(ctx, FACTORY_TITLE_RECAPTURE_DELAY_S)  # type: ignore[arg-type]
-    retry_frame = capture_frame(ctx)  # type: ignore[arg-type]
-    _dismiss_shortage_modal_fac(ctx, retry_frame, label=shortage_label)
-    retry_lines = ocr_roi(
-        ctx, retry_frame, FACTORY_TITLE_ROI, roi_name="factory_title"  # type: ignore[arg-type]
-    )
-    retry_official, retry_level, retry_raw = parse_factory_title(retry_lines)
-    return retry_frame, retry_official, retry_level, retry_raw
+
+    cur_frame = frame
+    cur_official = official_name
+    cur_level = level
+    cur_raw = raw_title
+    had_contaminated_text = bool(str(cur_raw or "").strip())
+
+    for attempt_idx in range(FACTORY_TITLE_RECAPTURE_MAX_ATTEMPTS):
+        sleep_interruptible(ctx, FACTORY_TITLE_RECAPTURE_DELAY_S)  # type: ignore[arg-type]
+        cur_frame = capture_frame(ctx)  # type: ignore[arg-type]
+        _dismiss_shortage_modal_fac(ctx, cur_frame, label=shortage_label)
+        retry_lines = ocr_roi(
+            ctx, cur_frame, FACTORY_TITLE_ROI, roi_name="factory_title"  # type: ignore[arg-type]
+        )
+        cur_official, cur_level, cur_raw = parse_factory_title(retry_lines)
+        if cur_official is not None:
+            return cur_frame, cur_official, cur_level, cur_raw
+        if str(cur_raw or "").strip():
+            had_contaminated_text = True
+        elif attempt_idx == 0 and not had_contaminated_text:
+            break
+
+    return cur_frame, cur_official, cur_level, cur_raw
 
 
 def _open_start_factory_common(
@@ -3573,10 +3595,23 @@ class FactoryProduceTask(BaseAutonomousTask):
             except RuntimeError:
                 pass
 
+        camera_reset_was_cached = bool(ctx.get_module_output(_STAGE1_CAMERA_RESET_KEY))
         _ensure_stage1_camera_reset_fac(ctx)
         frame, official_name, level, raw_title = _open_start_factory_common(
             ctx, stage_prefix="task_produce"
         )
+        # 镜头缓存漂移兜底：若本次跳过了装备厂镜头复位且点空（未打开任何工厂面板），
+        # 强制清空复位缓存补做一次装备厂视口复位后重进起点厂，避免偶发视口偏移直接降级。
+        if (
+            official_name is None
+            and not str(raw_title or "").strip()
+            and camera_reset_was_cached
+        ):
+            ctx.set_module_output(_STAGE1_CAMERA_RESET_KEY, False)
+            _ensure_stage1_camera_reset_fac(ctx)
+            frame, official_name, level, raw_title = _open_start_factory_common(
+                ctx, stage_prefix="task_produce_after_reset"
+            )
         if official_name is None:
             raw_clean = str(raw_title or "").strip()
             reason = (
