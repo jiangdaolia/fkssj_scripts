@@ -581,6 +581,14 @@ class CardAssembler:
         else:
             cargo_text = "--"
 
+        arena_out = ctx.get_module_output("battle.arena")
+        arena_rank_raw = (
+            str(getattr(arena_out, "rank_text", "") or "").strip()
+            if arena_out is not None
+            else ""
+        )
+        arena_rank: int | str = int(arena_rank_raw) if arena_rank_raw.isdigit() else "--"
+
         league_out = ctx.get_module_output("battle.league")
         league_rank_text = (
             str(getattr(league_out, "rank_text", "") or "").strip() or "--"
@@ -604,7 +612,7 @@ class CardAssembler:
             "diamondText": (tb.diamond_text if (tb and tb.diamond_text) else "--"),
             "goldText": (tb.gold_text if (tb and tb.gold_text) else "--"),
             "guildName": "--",
-            "arenaRank": "--",
+            "arenaRank": arena_rank,
             "leagueRankText": league_rank_text,
             "leagueScoreText": league_score_text,
             "leagueDanText": league_dan_text,
