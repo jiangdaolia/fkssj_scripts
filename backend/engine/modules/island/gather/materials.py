@@ -143,7 +143,8 @@ def _has_red_full_progress_bar(
         sy2 = min(rh, int(by2) + 10)
         sx2 = min(rw, max(int(bx2) + 24, 86))
     else:
-        est_by2 = 26 + int(row_idx) * 40
+        base_est_by2 = 36 if int(bar_roi[1]) <= 228 else 26
+        est_by2 = base_est_by2 + int(row_idx) * 40
         sy1 = max(0, est_by2 - 1)
         sy2 = min(rh, est_by2 + 10)
         sx2 = min(rw, 86)
@@ -308,16 +309,15 @@ def parse_basic_material_bar(
                 unnamed_numeric_lines.append((idx, line, cleaned))
 
     if not parsed and unnamed_numeric_lines:
-        # 仅保留左栏数字区（排除宽 ROI 下混入右侧 VIP/地图杂字）
-        left_col_lines = [
+        # 仅保留左栏数字区（严格丢弃宽 ROI 下右侧 VIP/地图杂字，左栏全空时绝不回退采信右侧噪声）
+        unnamed_numeric_lines = [
             item
             for item in unnamed_numeric_lines
             if item[1].bbox == (0, 0, 0, 0)
             or int(item[1].bbox[0]) <= RAW_MATERIAL_BAR_MAX_LOCAL_X1
         ]
-        if left_col_lines:
-            unnamed_numeric_lines = left_col_lines
 
+    if not parsed and unnamed_numeric_lines:
         unnamed_numeric_lines.sort(
             key=lambda item: (
                 item[1].bbox[1] if item[1].bbox != (0, 0, 0, 0) else item[0] * 40,
@@ -326,6 +326,7 @@ def parse_basic_material_bar(
         )
 
         # 缺行时若含真实 bbox 且检测到顶部偏移或行间跨槽，按 40px 固定行高对齐真实槽位防整表串行
+        base_y0 = 18.0 if int(bar_roi[1]) <= 228 else 8.0
         all_have_bbox = all(
             item[1].bbox != (0, 0, 0, 0) for item in unnamed_numeric_lines
         )
@@ -335,7 +336,6 @@ def parse_basic_material_bar(
             and 0 < len(unnamed_numeric_lines) < len(LIVE_BASIC_MATERIAL_ORDER)
         ):
             y1_list = [int(item[1].bbox[1]) for item in unnamed_numeric_lines]
-            base_y0 = 18.0 if int(bar_roi[1]) <= 228 else 8.0
             has_top_skip = y1_list[0] > base_y0 + 24.0
             has_mid_gap = any(
                 (y1_list[i + 1] - y1_list[i]) > (RAW_MATERIAL_BAR_ROW_PITCH_PX * 1.45)
@@ -345,7 +345,6 @@ def parse_basic_material_bar(
 
         assigned_rows: list[tuple[int, OcrLine, str]] = []
         if use_y_slot_alignment:
-            base_y0 = 18.0 if int(bar_roi[1]) <= 228 else 8.0
             used_slots: set[int] = set()
             for _orig_idx, line, cleaned_txt in unnamed_numeric_lines:
                 est = int(
@@ -517,6 +516,37 @@ def get_gatherable_net_gaps(
     return {}
 
 
+def _build_modal_material_status(
+    mat_name: str,
+    *,
+    scene: str,
+    owned: int,
+    cap: int,
+    fallback_cap: int | None = None,
+    fallback_ratio: float | None = None,
+    fallback_full: bool = False,
+    gap_demand: int = 0,
+) -> BasicMaterialStatus:
+    """由「资源储量」弹窗清晰 `(owned, cap)` 构造单条 `BasicMaterialStatus`（唯一判满真源）。"""
+    clean_owned = max(0, int(owned))
+    clean_cap = int(cap) if int(cap) > 0 else fallback_cap
+    if clean_cap is not None and clean_cap > 0:
+        ratio: float | None = min(1.0, clean_owned / clean_cap)
+        is_full = clean_owned >= clean_cap
+    else:
+        ratio = fallback_ratio
+        is_full = fallback_full
+    return BasicMaterialStatus(
+        material=mat_name,
+        scene=scene,
+        owned=clean_owned,
+        cap=clean_cap,
+        ratio=ratio,
+        is_full=is_full,
+        gap_demand=max(0, int(gap_demand)),
+    )
+
+
 def read_and_sync_resource_storage_modal(
     ctx: TaskExecutionContext | CycleContext,
     modal_frame: CapturedFrame,
@@ -561,27 +591,15 @@ def read_and_sync_resource_storage_modal(
         )
         if mat_name in modal_rows:
             owned, cap = modal_rows[mat_name]
-            clean_owned = max(0, int(owned))
-            clean_cap = int(cap) if int(cap) > 0 else None
-            ratio = (
-                min(1.0, clean_owned / clean_cap)
-                if (clean_cap is not None and clean_cap > 0)
-                else None
-            )
-            is_full = bool(
-                clean_cap is not None and clean_cap > 0 and clean_owned >= clean_cap
-            )
-            updated_statuses[mat_name] = BasicMaterialStatus(
-                material=mat_name,
+            updated_statuses[mat_name] = _build_modal_material_status(
+                mat_name,
                 scene=scene,
-                owned=clean_owned,
-                cap=clean_cap,
-                ratio=ratio,
-                is_full=is_full,
+                owned=owned,
+                cap=cap,
                 gap_demand=gap_val,
             )
             rsv = max(0, int(reserved.get(mat_name, 0)))
-            working_stock[mat_name] = max(0, clean_owned - rsv)
+            working_stock[mat_name] = max(0, max(0, int(owned)) - rsv)
         elif prev_st is not None:
             updated_statuses[mat_name] = prev_st
         else:
@@ -756,26 +774,16 @@ def ensure_basic_material_statuses(
     for mat_name, (m_own, m_cap) in probed_modal_rows.items():
         if mat_name not in statuses:
             continue
-        clean_owned = max(0, int(m_own))
-        clean_cap = int(m_cap) if int(m_cap) > 0 else statuses[mat_name].cap
-        ratio = (
-            min(1.0, clean_owned / clean_cap)
-            if (clean_cap is not None and clean_cap > 0)
-            else statuses[mat_name].ratio
-        )
-        is_full = (
-            bool(clean_owned >= clean_cap)
-            if (clean_cap is not None and clean_cap > 0)
-            else statuses[mat_name].is_full
-        )
-        statuses[mat_name] = BasicMaterialStatus(
-            material=mat_name,
-            scene=statuses[mat_name].scene,
-            owned=clean_owned,
-            cap=clean_cap,
-            ratio=ratio,
-            is_full=is_full,
-            gap_demand=statuses[mat_name].gap_demand,
+        prev = statuses[mat_name]
+        statuses[mat_name] = _build_modal_material_status(
+            mat_name,
+            scene=prev.scene,
+            owned=m_own,
+            cap=m_cap,
+            fallback_cap=prev.cap,
+            fallback_ratio=prev.ratio,
+            fallback_full=prev.is_full,
+            gap_demand=prev.gap_demand,
         )
     for mat_name, st in statuses.items():
         if st.owned is not None:
@@ -1014,6 +1022,7 @@ __all__ = [
     "parse_basic_material_bar",
     "parse_resource_storage_modal",
     "probe_session_material_caps_if_needed",
+    "read_and_sync_resource_storage_modal",
     "refresh_basic_material_statuses_after_return",
     "set_basic_material_statuses",
 ]

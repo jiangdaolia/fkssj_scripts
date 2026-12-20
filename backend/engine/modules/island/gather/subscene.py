@@ -1180,7 +1180,7 @@ async def _navigate_for_unit_entry(
             trigger_ratio_threshold=trigger_ratio_threshold,
         )
         if not should_enter_now:
-            _click_verified_with_tuning(
+            closed_ok = _click_verified_with_tuning(
                 ctx,
                 storage_frame,
                 anchor_name="resource_storage_close_x",
@@ -1189,6 +1189,8 @@ async def _navigate_for_unit_entry(
                 label=f"gather:{spec.config_key}:close_storage_verified_skip",
                 safe_radius_px=4.0,
             )
+            if not closed_ok:
+                return None, "资源储量弹窗复核达标但关闭右上角 × 验签失败", ""
             return None, "", modal_skip_reason
 
     # Step 2: 点击指定零冲突安全行「获取」打开「获取途径」弹窗
@@ -1398,6 +1400,23 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
         )
         return should_run
 
+    def _build_skip_entry_result(
+        self,
+        ctx: TaskExecutionContext,
+        skip_reason: str,
+        *,
+        anchor_prefix: str,
+    ) -> EntryVerificationResult:
+        self._record_skipped_run(ctx, skip_reason)
+        if skip_reason == "warehouse_full" and ctx.ledger is not None:
+            for m in self.nav_spec.materials:
+                ctx.ledger.mark_stock_capped(m, is_raw_full=True)
+        return EntryVerificationResult.ok(
+            target_name=f"{self.nav_spec.scene}:{skip_reason}",
+            matched_anchors=(f"{anchor_prefix}_{skip_reason}",),
+            meta={"alreadyFull": True, "skipReason": skip_reason},
+        )
+
     async def enter(
         self,
         ctx: TaskExecutionContext,
@@ -1440,14 +1459,8 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
             trigger_ratio_threshold=threshold,
         )
         if not should_run:
-            self._record_skipped_run(ctx, skip_reason)
-            if skip_reason == "warehouse_full" and ctx.ledger is not None:
-                for m in self.nav_spec.materials:
-                    ctx.ledger.mark_stock_capped(m, is_raw_full=True)
-            return EntryVerificationResult.ok(
-                target_name=f"{self.nav_spec.scene}:{skip_reason}",
-                matched_anchors=(f"hud_basic_materials_{skip_reason}",),
-                meta={"alreadyFull": True, "skipReason": skip_reason},
+            return self._build_skip_entry_result(
+                ctx, skip_reason, anchor_prefix="hud_basic_materials"
             )
 
         before_owned: dict[str, int | None] = {
@@ -1468,14 +1481,8 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
             verified_statuses_out=verified_modal_statuses,
         )
         if modal_skip_reason:
-            self._record_skipped_run(ctx, modal_skip_reason)
-            if modal_skip_reason == "warehouse_full" and ctx.ledger is not None:
-                for m in self.nav_spec.materials:
-                    ctx.ledger.mark_stock_capped(m, is_raw_full=True)
-            return EntryVerificationResult.ok(
-                target_name=f"{self.nav_spec.scene}:{modal_skip_reason}",
-                matched_anchors=(f"resource_storage_{modal_skip_reason}",),
-                meta={"alreadyFull": True, "skipReason": modal_skip_reason},
+            return self._build_skip_entry_result(
+                ctx, modal_skip_reason, anchor_prefix="resource_storage"
             )
         if entry_frame is None:
             return EntryVerificationResult.failed(

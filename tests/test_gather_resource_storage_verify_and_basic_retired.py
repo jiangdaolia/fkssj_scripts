@@ -75,6 +75,11 @@ def test_193_raw_material_bar_roi_narrowed_and_filters_right_noise_and_missing_r
     assert parsed_missing["玻璃"].owned == 4194
     assert parsed_missing["海藻"].owned == 4200
 
+    # 3. 左栏全空、仅出现右侧 VIP 2 杂字（x1 > 95）时绝不回退污染「鱼」库存
+    only_right_noise = [OcrLine("2", 0.99, bbox=(120, 28, 138, 52))]
+    parsed_noise = parse_basic_material_bar(only_right_noise, cached_caps=caps)
+    assert all(st.owned is None for st in parsed_noise.values())
+
 
 def test_193_first_cap_probe_preserves_crisp_modal_owned_over_garbled_outer_bar() -> None:
     """首次打开「资源储量」探测上限时直接采信弹窗清晰 owned/cap，不被外侧左栏丢首字覆盖。"""

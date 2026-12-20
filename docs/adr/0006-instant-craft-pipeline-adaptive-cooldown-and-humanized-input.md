@@ -13,3 +13,4 @@
 - 本地 SQLite 需为真实**执行引擎**扩展轻量跨轮次运行台账表（按 `account_id + Asia/Shanghai 日期键` 持久化当日**联盟募兵**次数、试炼耗尽标记、晚间任务已领标记、当日耗时缩减档案及当日实测**秒产**清单，外加农田播种地块台账）；局部降级建筑集合与当轮库存快照则严格限定于当前 `epoch` 内存。
 - 参考站样本 `backend/assets/evt-state.sanitized.json` 的 `layout.overview.factories` 已包含全游戏 15 座常驻工厂共 158 项产品的精确原料与解锁等级，后续落地真实引擎时可直接批量水合补全 `backend/assets/recipes.yaml`，并与每日实机减时校准协同判断**秒产**集合。
 - **后续演进修订（Spec #186 / [ADR-0026](./0026-gather-auto-resilience-relative-restock-and-factory-pacing.md)）**：macOS 前台应用 `lsappinfo` 探测引入 `250 ms` TTL 缓存（`CGEventTap` 键鼠与急停仍为 `0 ms` 实时触发），并收紧工厂切厂/收气泡/**秒产**定拍等待（满槽 `≥ 5` 喘息设为 `5.0 s`）。
+- **后续演进修订（Issue #193 / PR #194）**：停用阶段 0 每日指挥中心/藏品固定减时校准任务（`island.basic:calibration` 默认返回 `DISABLED`），生产建筑改由永久**秒产**表与 7 天实测有效耗时独立驱动；保留只读顶栏观测与「登录与连接」卡片投影。
