@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from backend.catalog.provider import CatalogProvider
-from backend.engine.capabilities import resolve_account_capabilities
+from backend.engine.capabilities import (
+    extract_engine_implemented_config_paths,
+    resolve_account_capabilities,
+)
 from backend.engine.lifecycle import notify_account_config_updated_if_started
 from backend.engine.scheduling_projector import project_scheduling_config
 from backend.schema.assets import StaticAssetBundle
@@ -85,7 +89,16 @@ async def get_game_account_capabilities(
 
     engine_type = str(account["engineBinding"].get("engineType", "mock"))
     raw_caps = store.get_engine_capabilities(engine_type)
-    resolved = resolve_account_capabilities(assets, raw_caps, engine_type)
+    implemented_paths: frozenset[str] | None = None
+    engines = getattr(request.app.state, "engines", None)
+    if engine_type != "mock" and isinstance(engines, Mapping):
+        implemented_paths = extract_engine_implemented_config_paths(engines.get(engine_type))
+    resolved = resolve_account_capabilities(
+        assets,
+        raw_caps,
+        engine_type,
+        implemented_config_paths=implemented_paths,
+    )
     return {
         "code": 200,
         "success": True,

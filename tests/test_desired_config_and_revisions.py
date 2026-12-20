@@ -90,9 +90,8 @@ async def test_schema_options_and_account_capabilities_expose_zero_hiding_metada
             mock_cap = mock_cap_resp.json()["data"]
             assert mock_cap["engineType"] == "mock"
             assert len(mock_cap["sections"]) == 68
-            assert all(v == "mock" for v in mock_cap["sections"].values())
+            assert all(v == "mock" for v in mock_cap["logCards"].values())
             assert len(mock_cap["demandSources"]) == 12
-            assert all(v == "mock" for v in mock_cap["demandSources"].values())
 
             real_cap_resp = await client.get(
                 f"/api/game-accounts/{real_role['id']}/capabilities"
@@ -101,13 +100,21 @@ async def test_schema_options_and_account_capabilities_expose_zero_hiding_metada
             real_cap = real_cap_resp.json()["data"]
             assert real_cap["engineType"] == "wechat_vision"
             assert len(real_cap["sections"]) == 68
-            # 基地已实现分组与尚未实现分组并存
-            assert real_cap["sections"]["island:工厂"] == "connected"
-            assert real_cap["sections"]["island:农田"] == "connected"
+            # mock 角色的配置项/分组/页签/需求源均按真实执行引擎实现状态反映
+            assert mock_cap["fields"] == real_cap["fields"]
+            assert mock_cap["sectionProgress"] == real_cap["sectionProgress"]
+            assert mock_cap["sections"] == real_cap["sections"]
+            assert mock_cap["tabs"] == real_cap["tabs"]
+            assert mock_cap["demandSources"] == real_cap["demandSources"]
+            # 基地已实现分组、部分实现分组与尚未实现分组并存（消除旧模块级假绿）
+            assert real_cap["sections"]["island:基础设置"] == "connected"
+            assert real_cap["sections"]["island:贸易港口"] == "connected"
+            assert real_cap["sections"]["island:工厂"] == "partial"
+            assert real_cap["sections"]["island:农田"] == "partial"
             assert real_cap["sections"]["island:博物馆"] == "partial"
             assert real_cap["sections"]["island:家园"] == "partial"
             assert real_cap["sections"]["world:搁浅的货轮"] == "unimplemented"
-            assert real_cap["sections"]["welfare:福利"] == "connected"
+            assert real_cap["sections"]["welfare:福利"] == "partial"
             # 12 类需求源中 4 类已实现、1 类部分实现（museum 仅探宝派遣，不含工厂需求源）、7 类尚未实现
             connected_demands = {
                 k for k, v in real_cap["demandSources"].items() if v == "connected"
@@ -126,13 +133,13 @@ async def test_schema_options_and_account_capabilities_expose_zero_hiding_metada
                 "petAdvance",
                 "petFeed",
             }
-            # 页签顶栏聚合实现进度涵盖规范文案（福利页签含「福利」与「激励广告」2 分组，全量 6 模块均已实现）
+            # 页签顶栏聚合实现进度涵盖规范文案（福利页签含「福利」6/18 与「激励广告」8/8）
             assert real_cap["sections"]["welfare:激励广告"] == "connected"
-            assert real_cap["logCards"]["福利"] == "connected"
-            assert real_cap["tabs"]["welfare"]["status"] == "connected"
-            assert real_cap["tabs"]["welfare"]["label"] == "已实现"
+            assert real_cap["logCards"]["福利"] == "partial"
+            assert real_cap["tabs"]["welfare"]["status"] == "partial"
+            assert real_cap["tabs"]["welfare"]["label"] == "部分实现 2/2"
             assert real_cap["tabs"]["island"]["label"] == "部分实现 9/17"
-            assert real_cap["tabs"]["world"]["label"] == "部分实现 1/14"
+            assert real_cap["tabs"]["world"]["label"] == "部分实现 2/14"
             assert real_cap["tabs"]["activity"]["label"] == "尚未实现"
 
 

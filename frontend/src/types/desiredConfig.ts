@@ -113,12 +113,22 @@ export interface TabCapabilitySummary {
   totalCount: number
 }
 
+export interface SectionCapabilityProgress {
+  status: CapabilityStatus
+  implementedCount: number
+  totalCount: number
+  label: string
+}
+
 export interface AccountCapabilitiesPayload {
   engineType: EngineType
   modules: Record<string, CapabilityStatus>
+  fields?: Record<string, CapabilityStatus>
+  sectionProgress?: Record<string, SectionCapabilityProgress>
   sections: Record<string, CapabilityStatus>
   demandSources: Record<string, CapabilityStatus>
   logCards: Record<string, CapabilityStatus>
+  capabilities?: Record<string, CapabilityStatus>
   tabs: Record<string, TabCapabilitySummary>
 }
 

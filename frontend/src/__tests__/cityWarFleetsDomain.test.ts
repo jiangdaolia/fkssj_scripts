@@ -16,7 +16,16 @@ import {
 describe('子编辑器 4：城战三舰队战术指令编排、空指令显式不派兵、旧档升级与 S1/S2 切图冲突处理 (cityWarFleetsDomain)', () => {
   it('严格锁定角色与目标模式规范枚举，明确区分缺失 orders 键的历史存档与 orders: [] 显式不自动派兵', () => {
     expect(CITY_WAR_ROLES.map((r) => r.value)).toEqual(['attack', 'defend', 'assemble'])
+    expect(CITY_WAR_ROLES.map((r) => r.label)).toEqual(['进攻', '驻防', '跟随集结'])
     expect(CITY_WAR_TARGET_MODES.map((m) => m.value)).toEqual(['conditions', 'cities', 'follow'])
+    expect(CITY_WAR_TARGET_MODES.map((m) => m.label)).toEqual([
+      '按条件选城',
+      '指定城池',
+      '跟随玩家',
+    ])
+    for (const item of [...CITY_WAR_ROLES, ...CITY_WAR_TARGET_MODES]) {
+      expect(item.label).not.toMatch(/\([a-zA-Z]+\)/)
+    }
 
     const draft = cloneDefaultDesiredConfig()
     const fleet0 = draft.world.cityWar.fleets[0]

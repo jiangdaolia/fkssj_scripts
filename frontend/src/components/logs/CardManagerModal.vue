@@ -41,7 +41,8 @@ const hiddenSet = computed(() => new Set(draftPrefs.value.hidden))
 
 function getCapStatus(mod: string): CapabilityStatus {
   if (props.isMockEngine) return 'mock'
-  return props.capabilities[mod] === 'connected' ? 'connected' : 'unimplemented'
+  const declared = props.capabilities[mod]
+  return declared === 'connected' || declared === 'partial' ? declared : 'unimplemented'
 }
 
 function handleMove(idx: number, delta: -1 | 1) {
@@ -240,6 +241,12 @@ function handleSave() {
   background: #e6f7ef;
   color: #1f6f4a;
   border-color: #b7e3cc;
+}
+
+.cm-cap-tag.partial {
+  background: #e6f2fa;
+  color: #1f6492;
+  border-color: #bcd9ee;
 }
 
 .cm-cap-tag.mock {

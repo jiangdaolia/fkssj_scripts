@@ -1612,6 +1612,10 @@ _FARM_HARVEST_DESCRIPTOR = TaskDescriptor(
         ("island", "farm", "enabled"),
         ("island", "farm", "harvest"),
     ),
+    implemented_config_paths=(
+        "island.farm.enabled",
+        "island.farm.harvest",
+    ),
     provides_facts=(
         FactProvision(
             fact_key=FACT_FARM_PLOTS,
@@ -1638,6 +1642,14 @@ _FARM_REPLANT_DESCRIPTOR = TaskDescriptor(
         ("island", "farm", "seedFactory"),
         ("island", "farm", "cropSettings"),
         ("island", "farm", "demandPriority"),
+    ),
+    implemented_config_paths=(
+        "island.farm.enabled",
+        "island.farm.plantingEnabled",
+        "island.farm.plantMode",
+        "island.farm.demandPriority",
+        "island.farm.cropSettings",
+        "island.farm.seedFactory",
     ),
     requires_facts=(
         FactRequirement(

@@ -943,6 +943,11 @@ class HeroAdRecruitClaimTask(_BaseAdRecruitClaimTask):
             ("welfare", "rewardedAd", "maxPerWake"),
             ("welfare", "rewardedAd", "heroRecruit"),
         ),
+        implemented_config_paths=(
+            "welfare.rewardedAd.enabled",
+            "welfare.rewardedAd.maxPerWake",
+            "welfare.rewardedAd.heroRecruit.enabled",
+        ),
     )
 
     def __init__(

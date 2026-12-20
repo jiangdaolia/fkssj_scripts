@@ -212,6 +212,12 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
             ("guild", "orderSlotLimit"),
             ("basic", "reconnectInterval"),
         ),
+        implemented_config_paths=(
+            "guild.enabled",
+            "guild.order",
+            "guild.orderDailyLimit",
+            "guild.orderShortage",
+        ),
         requires_facts=(
             FactRequirement(
                 fact_key=FACT_FACTORY_SNAPSHOT,

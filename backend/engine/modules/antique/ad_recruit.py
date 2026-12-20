@@ -52,6 +52,11 @@ class AntiqueAdRecruitClaimTask(_BaseAdRecruitClaimTask):
             ("welfare", "rewardedAd", "maxPerWake"),
             ("welfare", "rewardedAd", "antiqueRecruit"),
         ),
+        implemented_config_paths=(
+            "welfare.rewardedAd.enabled",
+            "welfare.rewardedAd.maxPerWake",
+            "welfare.rewardedAd.antiqueRecruit.enabled",
+        ),
     )
 
     def __init__(

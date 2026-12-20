@@ -321,6 +321,16 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
         preemptible=True,
         leaves_clean_hud=True,
         watched_config_paths=(("island", "resident"), ("basic", "reconnectInterval")),
+        implemented_config_paths=(
+            "island.resident.enabled",
+            "island.resident.skipCropOrders",
+            "island.resident.skipProductionRequiredOrders",
+            "island.resident.skipMetalOrders",
+            "island.resident.stockThreshold",
+            "island.resident.blockedMaterials",
+            "island.resident.dailyCap",
+            "island.resident.orderReward",
+        ),
         requires_facts=(
             FactRequirement(
                 fact_key=FACT_FACTORY_SNAPSHOT,

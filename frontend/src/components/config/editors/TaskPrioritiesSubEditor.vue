@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import { formatDemandSourceLabel } from '../../../engine/configDisplayDomain'
 import { getByPath, setByPath } from '../../../engine/schemaEngine'
 import {
   TASK_PRIORITY_TIERS,
@@ -42,7 +43,7 @@ const TIER_META: Record<
   },
   P2: {
     title: 'P2 · 常规生产建筑排产',
-    subtitle: '生产建筑按模块需求表优先级读表排产与闲时补库（移出 demandPriority 的活跃消费源亦落入此档末尾）',
+    subtitle: '生产建筑按模块需求表优先级读表排产与闲时补库（移出需求优先级的活跃消费源亦落入此档末尾）',
     emptyHint: '当前无 P2 任务',
     badgeClass: 'tier-p2',
   },
@@ -133,10 +134,10 @@ function onDropOnItem(targetTier: PriorityTierKey, targetIdx: number, event: Dra
     <div class="tp-header-bar">
       <div class="tp-status-info">
         <span class="tp-status-pill" :class="view.isDefault ? 'is-default' : 'is-custom'">
-          {{ view.isDefault ? '默认档位（稀疏空对象 {}）' : '已自定义 4 档有序映射' }}
+          {{ view.isDefault ? '默认调度顺序' : '已自定义调度顺序' }}
         </span>
         <span class="tp-sync-note">
-          与「工厂 / 农田需求优先级（demandPriority）」实时双向同步，共同决定模块需求表读表与按表礼让顺位 · 贸易 3 泊位折叠为一项 · 3 项前置建账任务不入表
+          与「工厂 / 农田需求优先级」实时双向同步，共同决定模块需求表读表与按表礼让顺位 · 贸易 3 泊位折叠为一项 · 3 项前置建账任务不入表
         </span>
       </div>
       <a-button
@@ -180,19 +181,20 @@ function onDropOnItem(targetTier: PriorityTierKey, targetIdx: number, event: Dra
               'is-custom-tier': item.isCustomTier,
               'is-dragging': draggingTaskId === item.id,
             }"
+            :data-task-id="item.id"
             draggable="true"
             @dragstart="onDragStart(item, $event)"
             @dragover.prevent
             @drop="onDropOnItem(tier, idx, $event)"
             @dragend="onDragEnd"
           >
+            <!-- 内部任务标识仅通过 data-task-id 保留供诊断与测试定位，不向用户界面暴露 -->
             <div class="tp-item-main">
               <span class="tp-drag-handle" title="拖拽跨档或档内排序">⋮⋮</span>
               <span class="tp-item-rank">#{{ idx + 1 }}</span>
-              <span class="tp-item-label" :title="item.description || item.id">
+              <span class="tp-item-label" :title="item.description || item.label">
                 {{ item.label }}
               </span>
-              <code class="tp-item-id">{{ item.id }}</code>
 
               <span v-if="item.isCustomTier" class="tp-tag tp-tag-custom">
                 默认 {{ item.defaultTier }} → {{ item.tier }}
@@ -201,10 +203,10 @@ function onDropOnItem(targetTier: PriorityTierKey, targetIdx: number, event: Dra
                 新模块默认补位
               </span>
               <span v-if="item.demandSource && !item.removedFromDemandPriority" class="tp-tag tp-tag-sync">
-                同步 demandPriority: {{ item.demandSource }}
+                联动需求优先级：{{ formatDemandSourceLabel(item.demandSource, props.catalog) }}
               </span>
               <span v-else-if="item.removedFromDemandPriority" class="tp-tag tp-tag-demoted">
-                已移出 demandPriority · 仅按表礼让消费
+                已移出需求优先级 · 仅按表礼让消费
               </span>
             </div>
 
@@ -430,14 +432,6 @@ function onDropOnItem(targetTier: PriorityTierKey, targetIdx: number, event: Dra
   font-size: 13px;
   font-weight: 500;
   color: #1f3645;
-}
-
-.tp-item-id {
-  font-size: 11px;
-  color: #687f8f;
-  background: #eef4f8;
-  padding: 1px 5px;
-  border-radius: 4px;
 }
 
 .tp-tag {

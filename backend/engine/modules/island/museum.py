@@ -196,6 +196,10 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
             ("island", "museum", "enabled"),
             ("island", "museum", "maps"),
         ),
+        implemented_config_paths=(
+            "island.museum.enabled",
+            "island.museum.maps",
+        ),
     )
 
     def __init__(self, *, module_id: str = MUSEUM_MODULE_ID) -> None:

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, reactive } from 'vue'
-import { formatCatalogKeyLabel } from '../../engine/catalogOverridesDomain'
+import { formatHumanCatalogKeyLabel } from '../../engine/configDisplayDomain'
 import {
   desiredConfigStore,
   quickRegisterUnknownCatalogRef,
@@ -54,7 +54,7 @@ async function submitQuickRegister(r: UnknownCatalogRef) {
   <div v-if="uniqueRefs.length > 0" class="unknown-pills-wrap" :class="{ compact: props.compact }">
     <div v-for="item in uniqueRefs" :key="refKey(item)" class="unknown-ref-pill">
       <span class="urp-text">⚠️ 未收录 ({{ item.value }})</span>
-      <span v-if="!props.compact" class="urp-cat">[{{ formatCatalogKeyLabel(item.catalogKey) }}]</span>
+      <span v-if="!props.compact" class="urp-cat">[{{ formatHumanCatalogKeyLabel(item.catalogKey) }}]</span>
 
       <a-popover
         :open="Boolean(popOpen[refKey(item)])"
@@ -65,15 +65,15 @@ async function submitQuickRegister(r: UnknownCatalogRef) {
         <template #content>
           <div style="width: 260px; display: flex; flex-direction: column; gap: 8px">
             <div style="font-size: 12.5px; font-weight: 600; color: #263d4b">
-              登记到本地候选词典 · {{ formatCatalogKeyLabel(item.catalogKey) }}
+              登记到本地候选词典 · {{ formatHumanCatalogKeyLabel(item.catalogKey) }}
             </div>
             <div style="font-size: 11.5px; color: #64748b">
-              原始实体 ID：<code>{{ item.value }}</code>（不触发角色配置修订回滚环）
+              实体编号：<code>{{ item.value }}</code>（仅更新本地候选词典，不影响角色配置修订记录）
             </div>
             <a-input
               v-model:value="labelDraft[refKey(item)]"
               size="small"
-              placeholder="输入游戏内展示名称（默认使用原始ID）"
+              placeholder="输入游戏内展示名称（默认使用实体编号）"
               @press-enter="submitQuickRegister(item)"
             />
             <div style="display: flex; justify-content: flex-end; gap: 6px">

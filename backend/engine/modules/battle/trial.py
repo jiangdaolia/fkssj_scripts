@@ -138,6 +138,7 @@ class BattleTrialSweepTask(BaseAutonomousTask):
         preemptible=True,
         leaves_clean_hud=True,
         watched_config_paths=(("battle", "trial"),),
+        implemented_config_paths=("battle.trial.enabled",),
     )
 
     def __init__(self, module_id: str = "battle.trial") -> None:

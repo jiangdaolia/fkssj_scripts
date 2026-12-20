@@ -373,6 +373,12 @@ class WelfareAdShopClaimTask(BaseAutonomousTask):
             ("welfare", "rewardedAd", "maxPerWake"),
             ("welfare", "rewardedAd", "adShop"),
         ),
+        implemented_config_paths=(
+            "welfare.rewardedAd.enabled",
+            "welfare.rewardedAd.maxPerWake",
+            "welfare.rewardedAd.adShop.enabled",
+            "welfare.rewardedAd.adShop.items",
+        ),
     )
 
     def __init__(

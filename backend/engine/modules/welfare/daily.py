@@ -303,6 +303,12 @@ class WelfareEveningTasksTask(BaseAutonomousTask):
             ("welfare", "weeklyActivity"),
             ("welfare", "mainTask"),
         ),
+        implemented_config_paths=(
+            "welfare.mainTask",
+            "welfare.dailyTask",
+            "welfare.dailyActivity",
+            "welfare.weeklyActivity",
+        ),
     )
 
     def __init__(
@@ -742,6 +748,10 @@ class WelfareIdleChestTask(BaseAutonomousTask):
             ("battle", "stage", "afk"),
             ("welfare", "otherRewards"),
         ),
+        implemented_config_paths=(
+            "welfare.otherRewards",
+            "battle.stage.afk.enabled",
+        ),
     )
 
     def __init__(self, *, module_id: str = "welfare.daily") -> None:
@@ -1099,6 +1109,7 @@ class WelfareRedeemCodesTask(BaseAutonomousTask):
         preemptible=True,
         leaves_clean_hud=True,
         watched_config_paths=(("welfare", "redeemCode"),),
+        implemented_config_paths=("welfare.redeemCode",),
     )
 
     def __init__(self, *, module_id: str = "welfare.daily") -> None:

@@ -174,6 +174,7 @@ class IslandSalvageModule(BaseActiveGatherModule):
             min_dwell_s=15.0,
             idle_fill_before_quiescence=True,
             watched_config_paths=(("gather", "salvage"),),
+            implemented_config_paths=("gather.salvage",),
             requires_facts=(
                 FactRequirement(
                     fact_key=FACT_HUD_BASIC_MATERIALS,

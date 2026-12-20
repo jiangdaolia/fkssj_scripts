@@ -68,6 +68,10 @@ class AntiqueFreeRecruitTask(_BaseFreeRecruitTask):
             ("antique", "enabled"),
             ("antique", "recruit", "enabled"),
         ),
+        implemented_config_paths=(
+            "antique.enabled",
+            "antique.recruit.enabled",
+        ),
     )
 
     def __init__(self, *, module_id: str = ANTIQUE_FREE_RECRUIT_MODULE_ID) -> None:

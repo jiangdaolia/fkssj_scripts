@@ -251,6 +251,18 @@ class IslandHomelandWorkshopTask(BaseAutonomousTask):
             ("island", "homeland", "enabled"),
             ("island", "homeland", "workshop"),
         ),
+        implemented_config_paths=(
+            "island.homeland.enabled",
+            "island.homeland.workshop.enabled",
+            "island.homeland.workshop.autoCompose",
+            "island.homeland.workshop.staminaReserve",
+            "island.homeland.workshop.submitOrders",
+            "island.homeland.workshop.useStaminaBottles",
+            "island.homeland.workshop.bottleLevel",
+            "island.homeland.workshop.useCoins",
+            "island.homeland.workshop.coinLevel",
+            "island.homeland.workshop.buyFree",
+        ),
     )
 
     def __init__(

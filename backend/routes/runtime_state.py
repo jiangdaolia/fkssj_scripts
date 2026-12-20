@@ -10,7 +10,10 @@ from typing import Any, Literal, Mapping
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 
-from backend.engine.capabilities import resolve_account_card_capabilities
+from backend.engine.capabilities import (
+    extract_engine_implemented_config_paths,
+    resolve_account_card_capabilities,
+)
 from backend.engine.core.task_control import build_static_scheduler_snapshot
 from backend.store.database import StateStore
 
@@ -38,14 +41,21 @@ def _resolve_capabilities_for_account(
     acc: Mapping[str, Any],
     *,
     capabilities_asset: Mapping[str, Any] | None = None,
+    schema_asset: Mapping[str, Any] | None = None,
+    engines: Mapping[str, Any] | None = None,
 ) -> dict[str, str]:
     engine_type = str(acc.get("engineBinding", {}).get("engineType", "mock"))
     raw_caps = store.get_engine_capabilities(engine_type)
+    implemented_paths: frozenset[str] | None = None
+    if engine_type != "mock" and isinstance(engines, Mapping):
+        implemented_paths = extract_engine_implemented_config_paths(engines.get(engine_type))
     return dict(
         resolve_account_card_capabilities(
             engine_type,
             raw_caps,
             capabilities_asset=capabilities_asset,
+            schema_asset=schema_asset,
+            implemented_config_paths=implemented_paths,
         )
     )
 
@@ -159,10 +169,13 @@ async def get_account_evt_state(
 
     active_epoch = str(snap["epoch"])
     assets = getattr(request.app.state, "assets", None)
+    engines = getattr(request.app.state, "engines", None)
     capabilities = _resolve_capabilities_for_account(
         store,
         acc,
         capabilities_asset=getattr(assets, "capabilities", None),
+        schema_asset=getattr(assets, "schema", None),
+        engines=engines if isinstance(engines, Mapping) else None,
     )
     chat_payload, chat_changed = _build_chat_projection(
         snap["chatState"],
