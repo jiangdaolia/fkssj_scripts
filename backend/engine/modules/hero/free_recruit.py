@@ -89,7 +89,17 @@ COOLING_BTN_GREEN_PX_MAX: float = 3000.0
 FREE_RECRUIT_COOLDOWN_BUFFER_MS: int = 5_000
 FREE_RECRUIT_FALLBACK_RECHECK_S: int = 300
 
-_PAID_COST_KEYWORDS: tuple[str, ...] = ("招募1次", "搜集1次", "ROTH")
+# 耗券/非免费态排斥词（对去空格后的按钮 OCR 执行子串拦截）：
+# - "招募1次"/"搜集1次"/"1次"：蓝按钮耗券文案；
+# - "ROTH"：英雄抽卡券图标正面英文标识（实机 Apple Vision 稳定识作 "ROTH 1"）；
+# - "后免费"：防止左按钮 ROI 上沿与上方倒计时条 ROI 纵向重叠(y=1180..1205)时将 "HH:MM:SS后免费" 误判为 "免费"。
+_PAID_OR_COUNTDOWN_BTN_KEYWORDS: tuple[str, ...] = (
+    "招募1次",
+    "搜集1次",
+    "1次",
+    "ROTH",
+    "后免费",
+)
 _HMS_COUNTDOWN_RE = re.compile(
     r"([0-9Il|Oo]{1,3})\s*[:：]\s*([0-9Il|Oo]{2})\s*[:：]\s*([0-9Il|Oo]{2})"
 )
@@ -217,8 +227,12 @@ def probe_free_recruit_state(
     btn_text = " ".join(ln.text.strip() for ln in btn_lines if ln.text.strip())
 
     countdown_s = parse_free_recruit_countdown_s(cd_text)
-    has_free_kw = "免费" in btn_text
-    has_paid_kw = any(kw in btn_text for kw in _PAID_COST_KEYWORDS)
+    btn_countdown_s = parse_free_recruit_countdown_s(btn_text)
+    if countdown_s is None and btn_countdown_s is not None:
+        countdown_s = btn_countdown_s
+    btn_compact = re.sub(r"\s+", "", btn_text)
+    has_free_kw = "免费" in btn_compact
+    has_paid_or_cd_kw = any(kw in btn_compact for kw in _PAID_OR_COUNTDOWN_BTN_KEYWORDS)
 
     is_strong_green = (
         green_px >= FREE_BTN_GREEN_PX_MIN
@@ -242,8 +256,8 @@ def probe_free_recruit_state(
             btn_ocr=btn_text,
         )
 
-    # 2. 强绿按钮 + OCR 含「免费」+ 无倒计时 + 无耗券关键词 -> 确凿免费就绪
-    if is_strong_green and has_free_kw and not has_paid_kw and countdown_s is None:
+    # 2. 强绿按钮 + OCR 含「免费」+ 无倒计时 + 无耗券/倒计时后缀词 -> 确凿免费就绪
+    if is_strong_green and has_free_kw and not has_paid_or_cd_kw and countdown_s is None:
         return FreeRecruitProbe(
             state="ready",
             green_px_ref=green_px,
@@ -265,7 +279,11 @@ def probe_free_recruit_state(
 
 def is_hero_free_recruit_enabled(cfg_or_view: Any) -> bool:
     """校验「英雄 › 免费招募」纯免费开关 `hero.recruit.enabled`。"""
-    desired = getattr(cfg_or_view, "desired_config", None)
+    desired = (
+        cfg_or_view
+        if isinstance(cfg_or_view, Mapping)
+        else getattr(cfg_or_view, "desired_config", None)
+    )
     if not isinstance(desired, Mapping):
         return False
     hero_cfg = desired.get("hero")
@@ -275,16 +293,15 @@ def is_hero_free_recruit_enabled(cfg_or_view: Any) -> bool:
     return isinstance(recruit_cfg, Mapping) and bool(recruit_cfg.get("enabled", False))
 
 
-def is_antique_free_recruit_enabled(cfg_or_view: Any) -> bool:
-    """校验「藏品 › 自动搜集」纯免费开关（须同时开启 `antique.enabled` 与 `antique.recruit.enabled`）。"""
-    desired = getattr(cfg_or_view, "desired_config", None)
-    if not isinstance(desired, Mapping):
-        return False
-    antique_cfg = desired.get("antique")
-    if not isinstance(antique_cfg, Mapping) or not bool(antique_cfg.get("enabled", False)):
-        return False
-    recruit_cfg = antique_cfg.get("recruit")
-    return isinstance(recruit_cfg, Mapping) and bool(recruit_cfg.get("enabled", False))
+def compute_free_recruit_next_due_ms(
+    now_ms: int,
+    countdown_s: int | None,
+) -> tuple[int, bool]:
+    """计算纯免费下次唤醒毫秒时间戳；返回 `(next_due_at_ms, is_fallback_recheck)`。"""
+    fallback_recheck = countdown_s is None
+    effective_s = countdown_s if countdown_s is not None else FREE_RECRUIT_FALLBACK_RECHECK_S
+    buffer_ms = 0 if fallback_recheck else FREE_RECRUIT_COOLDOWN_BUFFER_MS
+    return int(now_ms) + int(effective_s) * 1000 + buffer_ms, fallback_recheck
 
 
 def read_free_recruit_next_due_ms(
@@ -561,14 +578,16 @@ class _BaseFreeRecruitTask(BaseAutonomousTask):
         poll_delay_s = max(wait_s, 0.7) if wait_s > 0.0 else 0.0
         dismiss_settle_s = max(wait_s, 0.5) if wait_s > 0.0 else 0.0
         settlement_dismissed = False
+        dismissed_last_step = False
         non_panel_frames = 0
 
-        last_frame = capture_frame(ctx)
+        last_frame: CapturedFrame | None = None
         last_verified = False
         last_probe: FreeRecruitProbe | None = None
 
         for attempt in range(max(1, int(max_attempts))):
             raise_if_interrupted(ctx)
+            dismissed_last_step = False
             if attempt == 0 and poll_delay_s > 0.0:
                 sleep_interruptible(ctx, poll_delay_s)
             last_frame = capture_frame(ctx)
@@ -596,6 +615,7 @@ class _BaseFreeRecruitTask(BaseAutonomousTask):
                 )
                 if should_dismiss:
                     settlement_dismissed = True
+                    dismissed_last_step = True
                     safe_click(
                         ctx,
                         CONGRATS_SAFE_BLANK_PT[0],
@@ -608,6 +628,14 @@ class _BaseFreeRecruitTask(BaseAutonomousTask):
 
             if attempt + 1 < max_attempts and poll_delay_s > 0.0:
                 sleep_interruptible(ctx, poll_delay_s)
+
+        # 若末次迭代刚执行了弹窗消解，补抓 1 帧复核目标面板与新倒计时，防止误降级并漏写冷却
+        if dismissed_last_step or last_frame is None:
+            raise_if_interrupted(ctx)
+            last_frame = capture_frame(ctx)
+            panel_ver = verify_recruit_panel_context(ctx, last_frame, target=self.recruit_target)
+            last_verified = panel_ver.verified
+            last_probe = probe_free_recruit_state(ctx, last_frame) if last_verified else None
 
         return last_frame, last_verified, last_probe, settlement_dismissed
 
@@ -660,10 +688,7 @@ class _BaseFreeRecruitTask(BaseAutonomousTask):
                         probe = retry_probe
 
             now_ms = ctx.now_ms()
-            fallback_recheck = countdown_s is None
-            effective_s = countdown_s if countdown_s is not None else FREE_RECRUIT_FALLBACK_RECHECK_S
-            buffer_ms = 0 if fallback_recheck else FREE_RECRUIT_COOLDOWN_BUFFER_MS
-            next_due_ms = now_ms + effective_s * 1000 + buffer_ms
+            next_due_ms, fallback_recheck = compute_free_recruit_next_due_ms(now_ms, countdown_s)
 
             await persist_free_recruit_cooldown(
                 ctx,
@@ -777,10 +802,7 @@ class _BaseFreeRecruitTask(BaseAutonomousTask):
 
         now_ms = ctx.now_ms()
         countdown_s = after_probe.countdown_s
-        fallback_recheck = countdown_s is None
-        effective_s = countdown_s if countdown_s is not None else FREE_RECRUIT_FALLBACK_RECHECK_S
-        buffer_ms = 0 if fallback_recheck else FREE_RECRUIT_COOLDOWN_BUFFER_MS
-        next_due_ms = now_ms + effective_s * 1000 + buffer_ms
+        next_due_ms, fallback_recheck = compute_free_recruit_next_due_ms(now_ms, countdown_s)
 
         await persist_free_recruit_cooldown(
             ctx,
@@ -940,7 +962,7 @@ __all__ = [
     "RECRUIT_LEFT_BTN_ROI",
     "_BaseFreeRecruitTask",
     "build_free_recruit_card",
-    "is_antique_free_recruit_enabled",
+    "compute_free_recruit_next_due_ms",
     "is_hero_free_recruit_enabled",
     "measure_recruit_left_btn_colors",
     "parse_free_recruit_countdown_s",

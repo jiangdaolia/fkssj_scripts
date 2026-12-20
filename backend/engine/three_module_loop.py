@@ -334,6 +334,18 @@ def resolve_earliest_free_recruit_due_ms(
     allowed_module_ids: Sequence[str] | None = None,
 ) -> int | None:
     """读取英雄/藏品纯免费倒计时下一次最早计划唤醒时间戳（仅计入已启用且被白名单放行的模块）。"""
+    from backend.engine.modules.antique.free_recruit import (
+        ANTIQUE_FREE_RECRUIT_MODULE_ID,
+        ANTIQUE_FREE_RECRUIT_TASK_ID,
+        is_antique_free_recruit_enabled,
+    )
+    from backend.engine.modules.hero.free_recruit import (
+        HERO_FREE_RECRUIT_MODULE_ID,
+        HERO_FREE_RECRUIT_TASK_ID,
+        is_hero_free_recruit_enabled,
+        read_free_recruit_next_due_ms,
+    )
+
     cfg = desired_config
     if cfg is None and ctx is not None and isinstance(ctx.desired_config, Mapping):
         cfg = ctx.desired_config
@@ -347,31 +359,17 @@ def resolve_earliest_free_recruit_due_ms(
         else None
     )
 
-    module_specs: tuple[tuple[str, str], ...] = (
-        ("hero.recruit", "hero.recruit:free"),
-        ("antique.recruit", "antique.recruit:free"),
+    module_specs = (
+        (HERO_FREE_RECRUIT_MODULE_ID, HERO_FREE_RECRUIT_TASK_ID, is_hero_free_recruit_enabled),
+        (ANTIQUE_FREE_RECRUIT_MODULE_ID, ANTIQUE_FREE_RECRUIT_TASK_ID, is_antique_free_recruit_enabled),
     )
     candidates: list[int] = []
 
-    for mod_id, task_id in module_specs:
+    for mod_id, task_id, is_enabled_fn in module_specs:
         if allowed_set is not None and mod_id not in allowed_set:
             continue
-        if isinstance(cfg, Mapping):
-            if mod_id == "hero.recruit":
-                hero_cfg = cfg.get("hero")
-                rec_cfg = hero_cfg.get("recruit") if isinstance(hero_cfg, Mapping) else None
-                if not (isinstance(rec_cfg, Mapping) and bool(rec_cfg.get("enabled", False))):
-                    continue
-            elif mod_id == "antique.recruit":
-                ant_cfg = cfg.get("antique")
-                rec_cfg = ant_cfg.get("recruit") if isinstance(ant_cfg, Mapping) else None
-                if not (
-                    isinstance(ant_cfg, Mapping)
-                    and bool(ant_cfg.get("enabled", False))
-                    and isinstance(rec_cfg, Mapping)
-                    and bool(rec_cfg.get("enabled", False))
-                ):
-                    continue
+        if isinstance(cfg, Mapping) and not is_enabled_fn(cfg):
+            continue
 
         if ctx is not None:
             raw_out = ctx.get_module_output(task_id)
@@ -379,19 +377,9 @@ def resolve_earliest_free_recruit_due_ms(
             if due_out is not None:
                 candidates.append(due_out)
 
-        if isinstance(rt_map, Mapping):
-            flat_cds = rt_map.get("cooldowns")
-            if isinstance(flat_cds, Mapping):
-                cd_ts = _extract_positive_int(flat_cds.get(f"{mod_id}:free_next_due_at"))
-                if cd_ts is not None:
-                    candidates.append(cd_ts)
-            mod_cds = rt_map.get("moduleCooldowns")
-            if isinstance(mod_cds, Mapping):
-                m_cd = mod_cds.get(mod_id)
-                if isinstance(m_cd, Mapping):
-                    cd_ts = _extract_positive_int(m_cd.get("free_next_due_at"))
-                    if cd_ts is not None:
-                        candidates.append(cd_ts)
+        stored_due = read_free_recruit_next_due_ms(rt_map, mod_id)
+        if stored_due is not None:
+            candidates.append(stored_due)
 
     if not candidates:
         return None

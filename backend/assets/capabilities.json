@@ -132,8 +132,6 @@
     "英雄": ["hero.recruit", "hero.growth", "hero"],
     "藏品": ["antique.recruit", "antique.core", "antique"],
     "试炼副本": ["battle.trial", "trial"],
-    "英雄": ["hero.recruit", "hero.growth"],
-    "藏品": ["antique.recruit", "antique.core"],
     "福利": ["welfare.daily", "welfare.free", "welfare.redeemCode", "welfare"],
     "钻石统计": ["island.diamond", "diamond"],
     "竞技场": ["battle.arena", "arena"],

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,8 @@ from backend.engine.modules.antique.free_recruit import (
 from backend.engine.modules.hero.ad_recruit import (
     ANTIQUE_TAB_ROI,
     HERO_TAB_ROI,
+    RECRUIT_TAB_ACTIVE_V_DELTA_MIN,
+    compute_recruit_tab_v_delta,
 )
 from backend.engine.modules.hero.free_recruit import (
     FREE_RECRUIT_COOLDOWN_BUFFER_MS,
@@ -240,7 +243,15 @@ def test_probe_free_recruit_state_strictly_guards_against_paid_clicks() -> None:
     assert b2 < 500
 
     harness = build_contract_offline_context(
-        frames=[("g_ok", f_green), ("b_cd", f_blue), ("b_fake_free", f_blue), ("g_paid_ocr", f_green), ("gray", f_gray)],
+        frames=[
+            ("g_ok", f_green),
+            ("b_cd", f_blue),
+            ("b_fake_free", f_blue),
+            ("g_paid_ocr", f_green),
+            ("g_spaced_paid", f_green),
+            ("g_cd_leak", f_green),
+            ("gray", f_gray),
+        ],
         template_store=store,
         desired_config=_make_config(),
     )
@@ -249,8 +260,10 @@ def test_probe_free_recruit_state_strictly_guards_against_paid_clicks() -> None:
     _register_panel_ocr(bundle.ocr, "b_cd", target="hero", btn_texts=["招募1次", "ROTH 1"], countdown_texts=["05:24:51后免费"])
     # 极端保护：按钮是蓝色，哪怕 OCR 误吐“免费”，仍强制判 cooling 绝不误耗券
     _register_panel_ocr(bundle.ocr, "b_fake_free", target="hero", btn_texts=["免费"], countdown_texts=[])
-    # 极端保护：按钮是绿色，但 OCR 出现耗券关键词 -> 判 unknown 拒绝点击
+    # 极端保护：按钮是绿色，但 OCR 出现耗券关键词（含空格变体）或重叠区渗入“后免费” -> 绝不判 ready
     _register_panel_ocr(bundle.ocr, "g_paid_ocr", target="hero", btn_texts=["招募1次"], countdown_texts=[])
+    _register_panel_ocr(bundle.ocr, "g_spaced_paid", target="hero", btn_texts=["招募 1 次"], countdown_texts=[])
+    _register_panel_ocr(bundle.ocr, "g_cd_leak", target="hero", btn_texts=["00:12:34后免费"], countdown_texts=[])
     _register_panel_ocr(bundle.ocr, "gray", target="hero", btn_texts=["免费"], countdown_texts=[])
 
     ctx = harness.ctx
@@ -271,6 +284,12 @@ def test_probe_free_recruit_state_strictly_guards_against_paid_clicks() -> None:
 
     p_green_paid_guard = probe_free_recruit_state(ctx, _mk("g_paid_ocr", f_green))
     assert p_green_paid_guard.state == "unknown"
+
+    p_spaced_paid_guard = probe_free_recruit_state(ctx, _mk("g_spaced_paid", f_green))
+    assert p_spaced_paid_guard.state == "unknown"
+
+    p_cd_leak_guard = probe_free_recruit_state(ctx, _mk("g_cd_leak", f_green))
+    assert p_cd_leak_guard.state != "ready"
 
     p_gray = probe_free_recruit_state(ctx, _mk("gray", f_gray))
     assert p_gray.state == "unknown"
@@ -387,12 +406,12 @@ def _build_free_recruit_harness(
     )
     harness.bundle.ocr.register(
         "congrats",
-        "ad_settlement_congrats",
+        "ad_settlement_header",
         [OcrLine("恭喜获得", 0.99, (120, 60, 420, 120))],
     )
     harness.bundle.ocr.register(
         "congrats",
-        "ad_settlement_close_hint",
+        "ad_settlement_footer",
         [OcrLine("点击任意区域关闭", 0.99, (120, 20, 420, 60))],
     )
 
@@ -578,6 +597,38 @@ async def test_free_recruit_click_with_no_state_transition_degrades() -> None:
     assert state["screen"] == "hud"
 
 
+@pytest.mark.asyncio
+async def test_free_recruit_last_attempt_settlement_dismiss_rechecks_panel() -> None:
+    """若结算弹窗恰好在第 6 次末次尝试才出现并被消解，仍须补抓回面板帧完成验真与冷却落盘。"""
+    now_ms = 1_782_000_000_000
+    _mod, unit, _reg, harness, state = _build_free_recruit_harness(
+        target="antique",
+        mode="ready_claim",
+        now_ms=now_ms,
+    )
+    # 覆写 _cap：点击免费后前 5 帧仍在播放过渡动画（rec_ready），第 6 帧弹出恭喜获得弹窗
+    orig_cap = harness.bundle.window.capture_frame
+    state["post_click_polls"] = 0
+
+    def _delayed_cap() -> CapturedFrame:
+        if state["free_clicks"] > 0 and state["dismiss_clicks"] == 0 and state["screen"] == "congrats":
+            state["post_click_polls"] += 1
+            if state["post_click_polls"] <= 5:
+                state["screen"] = "rec_ready"
+                frame = orig_cap()
+                state["screen"] = "congrats"
+                return frame
+        return orig_cap()
+
+    harness.bundle.window.capture_frame = _delayed_cap  # type: ignore[method-assign]
+    report = await harness.runner.run_task_unit(unit, harness.ctx)
+    outcome = report.pipeline_report.outcome
+    assert outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert outcome.made_progress is True
+    assert state["dismiss_clicks"] == 1
+    assert state["screen"] == "hud"
+
+
 # ---------------------------------------------------------------------------
 # 3. 强制 6 项离线契约测试矩阵（英雄 & 藏品）
 # ---------------------------------------------------------------------------
@@ -681,6 +732,22 @@ def test_registry_capabilities_and_scheduler_wakeup_integration() -> None:
     assert card_caps["英雄"] == "partial"
     assert card_caps["藏品"] == "partial"
 
+    # 校验 capabilities.json 无重复键且保留 hero / antique 历史别名
+    cap_path = REPO_ROOT / "backend" / "assets" / "capabilities.json"
+
+    def _reject_dup_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            assert k not in out, f"capabilities.json 存在重复键: {k}"
+            out[k] = v
+        return out
+
+    parsed_caps = json.loads(cap_path.read_text(encoding="utf-8"), object_pairs_hook=_reject_dup_keys)
+    assert "hero" in parsed_caps["cardAliases"]["英雄"]
+    assert "hero.recruit" in parsed_caps["cardAliases"]["英雄"]
+    assert "antique" in parsed_caps["cardAliases"]["藏品"]
+    assert "antique.recruit" in parsed_caps["cardAliases"]["藏品"]
+
     # 默认单模块循环配置放行开关
     sched_cfg = RealSchedulerConfig.for_single_module_loop(include_free_recruit=True)
     assert sched_cfg.cycle_loop_policy is not None
@@ -742,16 +809,28 @@ def test_sanitized_live_fixtures_color_and_countdown_replay() -> None:
 
     img_hero_cool = cv2.imread(str(fixture_dir / "01_hero_recruit_cooling.png"))
     img_ant_ready = cv2.imread(str(fixture_dir / "02_antique_recruit_free_ready.png"))
+    img_congrats = cv2.imread(str(fixture_dir / "03_antique_recruit_congrats_modal.png"))
     img_ant_post = cv2.imread(str(fixture_dir / "04_antique_recruit_post_claim_cooling.png"))
     assert img_hero_cool is not None
     assert img_ant_ready is not None
+    assert img_congrats is not None
     assert img_ant_post is not None
 
     g_hero, b_hero = measure_recruit_left_btn_colors(img_hero_cool)
     assert b_hero >= 20000.0 and g_hero <= 500.0
+    hv_hero, av_hero = compute_recruit_tab_v_delta(img_hero_cool)
+    assert hv_hero - av_hero >= RECRUIT_TAB_ACTIVE_V_DELTA_MIN
 
     g_ant, b_ant = measure_recruit_left_btn_colors(img_ant_ready)
     assert g_ant >= 20000.0 and b_ant <= 2000.0
+    hv_ant, av_ant = compute_recruit_tab_v_delta(img_ant_ready)
+    assert av_ant - hv_ant >= RECRUIT_TAB_ACTIVE_V_DELTA_MIN
+
+    # 03 结算层（深蓝放射背景）：不应命中任一招募页签高亮亮度差锚点，也不应呈现绿色免费按钮
+    hv_cg, av_cg = compute_recruit_tab_v_delta(img_congrats)
+    assert abs(hv_cg - av_cg) < RECRUIT_TAB_ACTIVE_V_DELTA_MIN
+    g_cg, _b_cg = measure_recruit_left_btn_colors(img_congrats)
+    assert g_cg < 500.0
 
     g_post, b_post = measure_recruit_left_btn_colors(img_ant_post)
     assert b_post >= 20000.0 and g_post <= 500.0

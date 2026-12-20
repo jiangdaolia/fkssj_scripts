@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 from backend.engine.core.context import CycleContext
@@ -23,11 +24,26 @@ from backend.engine.modules.hero.ad_recruit import ANTIQUE_TAB_SAFE_PT, RecruitT
 from backend.engine.modules.hero.free_recruit import (
     _BaseFreeRecruitTask,
     build_free_recruit_card,
-    is_antique_free_recruit_enabled,
 )
 
 ANTIQUE_FREE_RECRUIT_MODULE_ID: str = "antique.recruit"
 ANTIQUE_FREE_RECRUIT_TASK_ID: str = "antique.recruit:free"
+
+
+def is_antique_free_recruit_enabled(cfg_or_view: Any) -> bool:
+    """校验「藏品 › 自动搜集」纯免费开关（须同时开启 `antique.enabled` 与 `antique.recruit.enabled`）。"""
+    desired = (
+        cfg_or_view
+        if isinstance(cfg_or_view, Mapping)
+        else getattr(cfg_or_view, "desired_config", None)
+    )
+    if not isinstance(desired, Mapping):
+        return False
+    antique_cfg = desired.get("antique")
+    if not isinstance(antique_cfg, Mapping) or not bool(antique_cfg.get("enabled", False)):
+        return False
+    recruit_cfg = antique_cfg.get("recruit")
+    return isinstance(recruit_cfg, Mapping) and bool(recruit_cfg.get("enabled", False))
 
 
 class AntiqueFreeRecruitTask(_BaseFreeRecruitTask):
@@ -96,4 +112,5 @@ __all__ = [
     "ANTIQUE_FREE_RECRUIT_TASK_ID",
     "AntiqueFreeRecruitModule",
     "AntiqueFreeRecruitTask",
+    "is_antique_free_recruit_enabled",
 ]

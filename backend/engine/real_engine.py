@@ -1147,8 +1147,11 @@ class RealExecutionEngine:
             else None
         )
         museum_due = self._resolve_museum_earliest_due_ms(session, now_ms=now_ms)
+        free_recruit_due = self._resolve_free_recruit_earliest_due_ms(session, now_ms=now_ms)
         production_candidates = [
-            int(ts) for ts in (factory_due, farm_due, museum_due) if ts is not None
+            int(ts)
+            for ts in (factory_due, farm_due, museum_due, free_recruit_due)
+            if ts is not None
         ]
         earliest_production_due = min(production_candidates) if production_candidates else None
         if earliest_production_due is not None:
