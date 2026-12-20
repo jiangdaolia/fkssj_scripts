@@ -1,0 +1,574 @@
+{
+  "schemaVersion": 1,
+  "woodTileFile": "_wood_tile.png",
+  "items": {
+    "1级体力瓶_Lv1_board_clean": {
+      "name": "1级体力瓶",
+      "level": 1,
+      "variant": "board_clean",
+      "file": "1级体力瓶_Lv1_board_clean.png",
+      "width": 75,
+      "height": 73
+    },
+    "4级体力瓶_Lv4_board_clean": {
+      "name": "4级体力瓶",
+      "level": 4,
+      "variant": "board_clean",
+      "file": "4级体力瓶_Lv4_board_clean.png",
+      "width": 74,
+      "height": 74
+    },
+    "一叠家园币_Lv4_board_clean": {
+      "name": "一叠家园币",
+      "level": 4,
+      "variant": "board_clean",
+      "file": "一叠家园币_Lv4_board_clean.png",
+      "width": 74,
+      "height": 73
+    },
+    "什锦鸡尾酒_Lv9_board_clean": {
+      "name": "什锦鸡尾酒",
+      "level": 9,
+      "variant": "board_clean",
+      "file": "什锦鸡尾酒_Lv9_board_clean.png",
+      "width": 74,
+      "height": 74
+    },
+    "仰望星空_Lv11_board_clean": {
+      "name": "仰望星空",
+      "level": 11,
+      "variant": "board_clean",
+      "file": "仰望星空_Lv11_board_clean.png",
+      "width": 74,
+      "height": 74
+    },
+    "净化水_Lv3_board_clean": {
+      "name": "净化水",
+      "level": 3,
+      "variant": "board_clean",
+      "file": "净化水_Lv3_board_clean.png",
+      "width": 75,
+      "height": 73
+    },
+    "净化水_Lv3_order_clean": {
+      "name": "净化水",
+      "level": 3,
+      "variant": "order_clean",
+      "file": "净化水_Lv3_order_clean.png",
+      "width": 64,
+      "height": 64
+    },
+    "卷纸_Lv2_board_clean": {
+      "name": "卷纸",
+      "level": 2,
+      "variant": "board_clean",
+      "file": "卷纸_Lv2_board_clean.png",
+      "width": 74,
+      "height": 74
+    },
+    "咸鱼风干机_Lv5_board_clean": {
+      "name": "咸鱼风干机",
+      "level": 5,
+      "variant": "board_clean",
+      "file": "咸鱼风干机_Lv5_board_clean.png",
+      "width": 74,
+      "height": 73
+    },
+    "少量家园币_Lv2_board_clean": {
+      "name": "少量家园币",
+      "level": 2,
+      "variant": "board_clean",
+      "file": "少量家园币_Lv2_board_clean.png",
+      "width": 74,
+      "height": 73
+    },
+    "尿液过滤器_Lv3_board_clean": {
+      "name": "尿液过滤器",
+      "level": 3,
+      "variant": "board_clean",
+      "file": "尿液过滤器_Lv3_board_clean.png",
+      "width": 74,
+      "height": 74
+    },
+    "布匹_Lv3_board_checked": {
+      "name": "布匹",
+      "level": 3,
+      "variant": "board_checked",
+      "file": "布匹_Lv3_board_checked.png",
+      "width": 74,
+      "height": 73
+    },
+    "布匹_Lv3_board_clean": {
+      "name": "布匹",
+      "level": 3,
+      "variant": "board_clean",
+      "file": "布匹_Lv3_board_clean.png",
+      "width": 74,
+      "height": 73
+    },
+    "布匹_Lv3_order_clean": {
+      "name": "布匹",
+      "level": 3,
+      "variant": "order_clean",
+      "file": "布匹_Lv3_order_clean.png",
+      "width": 64,
+      "height": 64
+    },
+    "救生衣_Lv6_board_clean": {
+      "name": "救生衣",
+      "level": 6,
+      "variant": "board_clean",
+      "file": "救生衣_Lv6_board_clean.png",
+      "width": 74,
+      "height": 74
+    },
+    "海水提取器_Lv4_board_clean": {
+      "name": "海水提取器",
+      "level": 4,
+      "variant": "board_clean",
+      "file": "海水提取器_Lv4_board_clean.png",
+      "width": 74,
+      "height": 73
+    },
+    "海水混合物_Lv1_board_clean": {
+      "name": "海水混合物",
+      "level": 1,
+      "variant": "board_clean",
+      "file": "海水混合物_Lv1_board_clean.png",
+      "width": 74,
+      "height": 73
+    },
+    "海水过滤器_Lv5_board_clean": {
+      "name": "海水过滤器",
+      "level": 5,
+      "variant": "board_clean",
+      "file": "海水过滤器_Lv5_board_clean.png",
+      "width": 74,
+      "height": 73
+    },
+    "海藻水_Lv5_board_clean": {
+      "name": "海藻水",
+      "level": 5,
+      "variant": "board_clean",
+      "file": "海藻水_Lv5_board_clean.png",
+      "width": 74,
+      "height": 73
+    },
+    "海藻水_Lv5_order_clean": {
+      "name": "海藻水",
+      "level": 5,
+      "variant": "order_clean",
+      "file": "海藻水_Lv5_order_clean.png",
+      "width": 64,
+      "height": 64
+    },
+    "海藻汁_Lv6_board_clean": {
+      "name": "海藻汁",
+      "level": 6,
+      "variant": "board_clean",
+      "file": "海藻汁_Lv6_board_clean.png",
+      "width": 74,
+      "height": 74
+    },
+    "海藻能量饮料_Lv10_board_clean": {
+      "name": "海藻能量饮料",
+      "level": 10,
+      "variant": "board_clean",
+      "file": "海藻能量饮料_Lv10_board_clean.png",
+      "width": 74,
+      "height": 74
+    },
+    "海藻酒_Lv7_board_clean": {
+      "name": "海藻酒",
+      "level": 7,
+      "variant": "board_clean",
+      "file": "海藻酒_Lv7_board_clean.png",
+      "width": 74,
+      "height": 74
+    },
+    "海藻酒_Lv7_order_clean": {
+      "name": "海藻酒",
+      "level": 7,
+      "variant": "order_clean",
+      "file": "海藻酒_Lv7_order_clean.png",
+      "width": 64,
+      "height": 64
+    },
+    "海藻鸡尾酒_Lv8_board_clean": {
+      "name": "海藻鸡尾酒",
+      "level": 8,
+      "variant": "board_clean",
+      "file": "海藻鸡尾酒_Lv8_board_clean.png",
+      "width": 74,
+      "height": 74
+    },
+    "海鲜披萨_Lv10_board_clean": {
+      "name": "海鲜披萨",
+      "level": 10,
+      "variant": "board_clean",
+      "file": "海鲜披萨_Lv10_board_clean.png",
+      "width": 74,
+      "height": 74
+    },
+    "淡水_Lv2_board_clean": {
+      "name": "淡水",
+      "level": 2,
+      "variant": "board_clean",
+      "file": "淡水_Lv2_board_clean.png",
+      "width": 74,
+      "height": 74
+    },
+    "渔夫帽_Lv7_board_clean": {
+      "name": "渔夫帽",
+      "level": 7,
+      "variant": "board_clean",
+      "file": "渔夫帽_Lv7_board_clean.png",
+      "width": 74,
+      "height": 74
+    },
+    "烤鱼_Lv6_board_clean": {
+      "name": "烤鱼",
+      "level": 6,
+      "variant": "board_clean",
+      "file": "烤鱼_Lv6_board_clean.png",
+      "width": 74,
+      "height": 74
+    },
+    "烤鱼_Lv6_order_clean": {
+      "name": "烤鱼",
+      "level": 6,
+      "variant": "order_clean",
+      "file": "烤鱼_Lv6_order_clean.png",
+      "width": 64,
+      "height": 64
+    },
+    "烤鱼丸_Lv5_board_checked": {
+      "name": "烤鱼丸",
+      "level": 5,
+      "variant": "board_checked",
+      "file": "烤鱼丸_Lv5_board_checked.png",
+      "width": 74,
+      "height": 73
+    },
+    "烤鱼丸_Lv5_board_clean": {
+      "name": "烤鱼丸",
+      "level": 5,
+      "variant": "board_clean",
+      "file": "烤鱼丸_Lv5_board_clean.png",
+      "width": 74,
+      "height": 74
+    },
+    "烤鱼丸_Lv5_order_checked": {
+      "name": "烤鱼丸",
+      "level": 5,
+      "variant": "order_checked",
+      "file": "烤鱼丸_Lv5_order_checked.png",
+      "width": 64,
+      "height": 64
+    },
+    "烤鱼丸_Lv5_order_clean": {
+      "name": "烤鱼丸",
+      "level": 5,
+      "variant": "order_clean",
+      "file": "烤鱼丸_Lv5_order_clean.png",
+      "width": 64,
+      "height": 64
+    },
+    "玻璃_Lv1_board_clean": {
+      "name": "玻璃",
+      "level": 1,
+      "variant": "board_clean",
+      "file": "玻璃_Lv1_board_clean.png",
+      "width": 74,
+      "height": 73
+    },
+    "生鱼片_Lv2_board_clean": {
+      "name": "生鱼片",
+      "level": 2,
+      "variant": "board_clean",
+      "file": "生鱼片_Lv2_board_clean.png",
+      "width": 74,
+      "height": 74
+    },
+    "睡袋_Lv8_board_clean": {
+      "name": "睡袋",
+      "level": 8,
+      "variant": "board_clean",
+      "file": "睡袋_Lv8_board_clean.png",
+      "width": 74,
+      "height": 74
+    },
+    "碎布_Lv1_board_clean": {
+      "name": "碎布",
+      "level": 1,
+      "variant": "board_clean",
+      "file": "碎布_Lv1_board_clean.png",
+      "width": 74,
+      "height": 74
+    },
+    "简易打捞网_Lv5_board_clean": {
+      "name": "简易打捞网",
+      "level": 5,
+      "variant": "board_clean",
+      "file": "简易打捞网_Lv5_board_clean.png",
+      "width": 75,
+      "height": 73
+    },
+    "粗纸_Lv1_board_clean": {
+      "name": "粗纸",
+      "level": 1,
+      "variant": "board_clean",
+      "file": "粗纸_Lv1_board_clean.png",
+      "width": 75,
+      "height": 73
+    },
+    "纸袋_Lv3_board_clean": {
+      "name": "纸袋",
+      "level": 3,
+      "variant": "board_clean",
+      "file": "纸袋_Lv3_board_clean.png",
+      "width": 74,
+      "height": 73
+    },
+    "线团_Lv5_board_clean": {
+      "name": "线团",
+      "level": 5,
+      "variant": "board_clean",
+      "file": "线团_Lv5_board_clean.png",
+      "width": 74,
+      "height": 73
+    },
+    "苏打水_Lv4_board_clean": {
+      "name": "苏打水",
+      "level": 4,
+      "variant": "board_clean",
+      "file": "苏打水_Lv4_board_clean.png",
+      "width": 74,
+      "height": 73
+    },
+    "衣服_Lv5_board_checked": {
+      "name": "衣服",
+      "level": 5,
+      "variant": "board_checked",
+      "file": "衣服_Lv5_board_checked.png",
+      "width": 75,
+      "height": 73
+    },
+    "衣服_Lv5_board_clean": {
+      "name": "衣服",
+      "level": 5,
+      "variant": "board_clean",
+      "file": "衣服_Lv5_board_clean.png",
+      "width": 75,
+      "height": 73
+    },
+    "衣服_Lv5_order_checked": {
+      "name": "衣服",
+      "level": 5,
+      "variant": "order_checked",
+      "file": "衣服_Lv5_order_checked.png",
+      "width": 64,
+      "height": 64
+    },
+    "衣服_Lv5_order_clean": {
+      "name": "衣服",
+      "level": 5,
+      "variant": "order_clean",
+      "file": "衣服_Lv5_order_clean.png",
+      "width": 64,
+      "height": 64
+    },
+    "过滤漏斗_Lv2_board_clean": {
+      "name": "过滤漏斗",
+      "level": 2,
+      "variant": "board_clean",
+      "file": "过滤漏斗_Lv2_board_clean.png",
+      "width": 74,
+      "height": 73
+    },
+    "连衣裙_Lv9_board_clean": {
+      "name": "连衣裙",
+      "level": 9,
+      "variant": "board_clean",
+      "file": "连衣裙_Lv9_board_clean.png",
+      "width": 74,
+      "height": 74
+    },
+    "长绳_Lv2_board_clean": {
+      "name": "长绳",
+      "level": 2,
+      "variant": "board_clean",
+      "file": "长绳_Lv2_board_clean.png",
+      "width": 75,
+      "height": 73
+    },
+    "长裤_Lv10_board_clean": {
+      "name": "长裤",
+      "level": 10,
+      "variant": "board_clean",
+      "file": "长裤_Lv10_board_clean.png",
+      "width": 74,
+      "height": 73
+    },
+    "隔热棉_Lv4_board_checked": {
+      "name": "隔热棉",
+      "level": 4,
+      "variant": "board_checked",
+      "file": "隔热棉_Lv4_board_checked.png",
+      "width": 74,
+      "height": 73
+    },
+    "隔热棉_Lv4_board_clean": {
+      "name": "隔热棉",
+      "level": 4,
+      "variant": "board_clean",
+      "file": "隔热棉_Lv4_board_clean.png",
+      "width": 74,
+      "height": 74
+    },
+    "隔热棉_Lv4_order_checked": {
+      "name": "隔热棉",
+      "level": 4,
+      "variant": "order_checked",
+      "file": "隔热棉_Lv4_order_checked.png",
+      "width": 64,
+      "height": 64
+    },
+    "隔热棉_Lv4_order_clean": {
+      "name": "隔热棉",
+      "level": 4,
+      "variant": "order_clean",
+      "file": "隔热棉_Lv4_order_clean.png",
+      "width": 64,
+      "height": 64
+    },
+    "香煎鱼排_Lv7_board_clean": {
+      "name": "香煎鱼排",
+      "level": 7,
+      "variant": "board_clean",
+      "file": "香煎鱼排_Lv7_board_clean.png",
+      "width": 74,
+      "height": 74
+    },
+    "鱼_Lv1_board_clean": {
+      "name": "鱼",
+      "level": 1,
+      "variant": "board_clean",
+      "file": "鱼_Lv1_board_clean.png",
+      "width": 75,
+      "height": 73
+    },
+    "鱼丸_Lv4_board_checked": {
+      "name": "鱼丸",
+      "level": 4,
+      "variant": "board_checked",
+      "file": "鱼丸_Lv4_board_checked.png",
+      "width": 74,
+      "height": 73
+    },
+    "鱼丸_Lv4_board_clean": {
+      "name": "鱼丸",
+      "level": 4,
+      "variant": "board_clean",
+      "file": "鱼丸_Lv4_board_clean.png",
+      "width": 74,
+      "height": 74
+    },
+    "鱼子酱_Lv9_board_clean": {
+      "name": "鱼子酱",
+      "level": 9,
+      "variant": "board_clean",
+      "file": "鱼子酱_Lv9_board_clean.png",
+      "width": 74,
+      "height": 73
+    },
+    "鱼油_Lv3_board_clean": {
+      "name": "鱼油",
+      "level": 3,
+      "variant": "board_clean",
+      "file": "鱼油_Lv3_board_clean.png",
+      "width": 74,
+      "height": 73
+    },
+    "鱼油胶囊_Lv7_board_clean": {
+      "name": "鱼油胶囊",
+      "level": 7,
+      "variant": "board_clean",
+      "file": "鱼油胶囊_Lv7_board_clean.png",
+      "width": 74,
+      "height": 74
+    },
+    "鱼油胶囊_Lv7_order_clean": {
+      "name": "鱼油胶囊",
+      "level": 7,
+      "variant": "order_clean",
+      "file": "鱼油胶囊_Lv7_order_clean.png",
+      "width": 64,
+      "height": 64
+    },
+    "鱼皮_Lv1_board_clean": {
+      "name": "鱼皮",
+      "level": 1,
+      "variant": "board_clean",
+      "file": "鱼皮_Lv1_board_clean.png",
+      "width": 75,
+      "height": 73
+    },
+    "鱼皮睡袋_Lv10_board_clean": {
+      "name": "鱼皮睡袋",
+      "level": 10,
+      "variant": "board_clean",
+      "file": "鱼皮睡袋_Lv10_board_clean.png",
+      "width": 74,
+      "height": 74
+    },
+    "鱼胶_Lv4_board_clean": {
+      "name": "鱼胶",
+      "level": 4,
+      "variant": "board_clean",
+      "file": "鱼胶_Lv4_board_clean.png",
+      "width": 75,
+      "height": 74
+    },
+    "鱼胶汤_Lv5_board_clean": {
+      "name": "鱼胶汤",
+      "level": 5,
+      "variant": "board_clean",
+      "file": "鱼胶汤_Lv5_board_clean.png",
+      "width": 74,
+      "height": 73
+    },
+    "鱼蛋白_Lv6_board_clean": {
+      "name": "鱼蛋白",
+      "level": 6,
+      "variant": "board_clean",
+      "file": "鱼蛋白_Lv6_board_clean.png",
+      "width": 74,
+      "height": 73
+    },
+    "鱼露_Lv2_board_clean": {
+      "name": "鱼露",
+      "level": 2,
+      "variant": "board_clean",
+      "file": "鱼露_Lv2_board_clean.png",
+      "width": 75,
+      "height": 74
+    },
+    "鱼饼_Lv3_board_clean": {
+      "name": "鱼饼",
+      "level": 3,
+      "variant": "board_clean",
+      "file": "鱼饼_Lv3_board_clean.png",
+      "width": 74,
+      "height": 74
+    },
+    "鱼饼汉堡_Lv8_board_clean": {
+      "name": "鱼饼汉堡",
+      "level": 8,
+      "variant": "board_clean",
+      "file": "鱼饼汉堡_Lv8_board_clean.png",
+      "width": 74,
+      "height": 74
+    }
+  }
+}
