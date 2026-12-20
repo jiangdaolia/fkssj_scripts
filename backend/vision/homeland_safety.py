@@ -394,8 +394,22 @@ class HomelandSafetyContextMixin:
         if modal_open and modal_kind not in allowed_set:
             reasons.append(f"modal_occluded:{modal_kind}")
 
+        # 实机暗化模态（商店/购买体力/仓库）下左下「仓库」常被暗化漏读，
+        # 若已验明允许的具名模态标题且保留至少一侧底栏锚点，构成双正交锚点并照常发布 Layer A 禁区。
+        modal_verified_anchor = (
+            modal_open
+            and modal_kind in allowed_set
+            and modal_kind in ("shop", "buy_stamina", "warehouse")
+            and (warehouse_ok or shelter_ok)
+        )
+        if modal_verified_anchor:
+            reasons = [
+                r for r in reasons if r not in ("warehouse_anchor_missing", "shelter_anchor_missing")
+            ]
+            scores[f"modal_title:{modal_kind}"] = 1.0
+
         hazards: tuple[LiveLayerAHazard, ...] = ()
-        if warehouse_ok and shelter_ok and not hud.is_clean_hud:
+        if ((warehouse_ok and shelter_ok) or modal_verified_anchor) and not hud.is_clean_hud:
             hazards = self.publish_homeland_layer_a_hazards(
                 frame_ref,
                 frame_id=fid,

@@ -39,6 +39,7 @@ from backend.engine.core.contracts import (
     WithdrawReason,
 )
 from backend.engine.mock_engine import SHANGHAI_TZ
+from backend.engine.modules.island._homeland_daily_free import run_homeland_daily_free_phase
 from backend.engine.modules.island._homeland_nav import (
     enter_homeland_workshop,
     withdraw_from_homeland_workshop,
@@ -299,14 +300,25 @@ class IslandHomelandWorkshopTask(BaseAutonomousTask):
         settings: HomelandWorkshopSettings,
         session: Mapping[str, Any],
     ) -> HomelandPhaseOutcome:
-        """`#218` 每日免费双账本与工坊奖励区取出生命周期钩子（本骨架默认空操作直通）。"""
+        """`#218` 每日免费双账本（商店免费宝箱与购买体力免费 100 体力）及工坊奖励区取出阶段。"""
         raise_if_interrupted(ctx)
         if self._daily_free_hook is not None:
             return await self._daily_free_hook(ctx, frame, settings, session)
+        res = await run_homeland_daily_free_phase(
+            ctx,
+            frame=frame,
+            buy_free=settings.buy_free,
+            module_id=self._module_id,
+        )
         return HomelandPhaseOutcome(
-            made_progress=False,
-            completed_cleanly=True,
-            latest_frame=frame,
+            made_progress=res.made_progress,
+            evidences=res.evidences,
+            preempted=res.preempted,
+            degraded_reason=res.degraded_reason,
+            completed_cleanly=res.completed_cleanly,
+            summary=res.summary,
+            latest_frame=res.latest_frame,
+            metrics=res.metrics,
         )
 
     async def run_workshop_batch_phase(
