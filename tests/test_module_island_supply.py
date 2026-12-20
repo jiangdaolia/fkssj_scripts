@@ -1448,7 +1448,7 @@ async def test_island_gather_7_row_watermark_gap_triggers_oxygen_exit_return_hud
     assert tuple(ctx_a.get_output("island.gather:_scenes_entered") or ()) == ()
     assert len(bundle_a.raw_input.clicks) == 0
     floater_a = ctx_a.get_module_output("island.floater")
-    assert floater_a is not None and floater_a.skipped_reason == "warehouse_full"
+    assert floater_a is not None and floater_a.scanned is True and floater_a.floaters_clicked == 0
 
     cards_a = CardAssembler(reg_a).assemble_cards(ctx_a)
     res_card_a = cards_a["资源"]
@@ -1458,7 +1458,7 @@ async def test_island_gather_7_row_watermark_gap_triggers_oxygen_exit_return_hud
     header_map_a = {h["label"]: h["value"] for h in res_card_a["layout"]["headerStats"]}
     assert header_map_a["战力"] == "210万"
     assert header_map_a["收集器"] == "已收取"
-    assert header_map_a["漂浮物"] == "已跳过(warehouse_full)"
+    assert header_map_a["漂浮物"] == "已打捞 0 个"
     assert len(res_card_a["layout"]["grid"]["items"]) == 7
 
     # --- 场景 B：未满仓采集至满仓（拾荒/钓鱼）与潜水氧气耗尽安全撤回 ---

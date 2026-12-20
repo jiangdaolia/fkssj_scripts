@@ -416,10 +416,11 @@ async def test_gather_and_floater_resource_card_dedup_across_all_checkpoints_and
 
     await engine.start(acc_id, cfg, config_revision=1)
 
-    # 执行完整 7 阶段：满仓应触发 all_raw_full 短路，island.floater 不开启 SCStream
+    # 执行完整周期：满仓时主动补采（拾荒/钓鱼/潜水）短路，而 island.floater 按 ADR-0033 每 15 分钟无条件巡海扫描
     step_res = await engine.step_duty_cycle(acc_id)
     assert step_res == "cycled"
-    assert bundle.window.stream_start_count == 0
+    assert bundle.window.stream_start_count == 1
+    assert bundle.window.stream_stop_count == 1
 
     # 双边界与静止刷盘全量校验：「资源」复合卡片固定顺序、零重复 headerStats / kvList / grid.items
     assert len(pushed_snapshots) >= 3
