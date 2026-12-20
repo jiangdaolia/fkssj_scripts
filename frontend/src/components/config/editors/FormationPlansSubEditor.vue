@@ -95,6 +95,21 @@ const petSelectOptions = computed(() => {
   return base
 })
 
+const petNameMap = computed(() => {
+  const m = new Map<string, string>()
+  for (const p of ctx.value.petOptions) {
+    m.set(String(p.uid), p.name)
+  }
+  return m
+})
+
+function formatPetLabel(petUid: string | undefined): string {
+  if (!petUid || petUid === '0') return '不上阵'
+  if (petNameMap.value.has(petUid)) return petNameMap.value.get(petUid)!
+  if (petUid.startsWith('species:')) return petUid.slice('species:'.length)
+  return petUid
+}
+
 const fieldUnknownRefs = computed(() =>
   getUnknownRefsForFieldPath(props.unknownCatalogRefs || [], 'battle.formationPlans')
 )
@@ -333,7 +348,7 @@ async function handleRefreshSnapshot() {
         <a-tab-pane key="current" :tab="`当前队伍 (${ctx.currentTeams.length})`">
           <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px">
             <span style="font-size: 12.5px; color: #497b96">
-              读取当前角色运行快照中的 <code>roleEntities.currentTeams</code>，支持一键复制导入为自定义阵容方案：
+              读取当前角色运行快照中的现有阵容，支持一键复制导入为自定义阵容方案：
             </span>
             <a-button size="small" :loading="refreshingSnap" @click="handleRefreshSnapshot">
               刷新运行快照
@@ -350,7 +365,7 @@ async function handleRefreshSnapshot() {
               <div>
                 <strong>{{ team.name }}</strong>
                 <div style="font-size: 12px; color: #64748b; margin-top: 4px">
-                  预设 #{{ team.presetId }} · 海兽：{{ team.petUid === '0' ? '不上阵' : team.petUid }} ·
+                  预设 #{{ team.presetId }} · 海兽：{{ formatPetLabel(team.petUid) }} ·
                   上阵英雄：{{
                     team.heroPositions
                       .map((hp) => `${heroNameMap.get(hp.heroId) || hp.heroId}(${hp.pos.x},${hp.pos.y})`)
@@ -464,7 +479,7 @@ async function handleRefreshSnapshot() {
             <div class="fm-board-and-slots">
               <div class="fm-board-panel">
                 <div style="font-size: 12px; color: #497b96; margin-bottom: 6px">
-                  <b>6 × 7 阵型站位棋盘</b>（x: 0..5, y: 0..6；点击已上阵英雄格后再点另一格可直接互换/移位）：
+                  <b>6 × 7 阵型站位棋盘</b>（6 列 × 7 行；点击已上阵英雄格后再点另一格可直接互换或移位）：
                 </div>
                 <div class="fm-grid-6x7">
                   <template v-for="y in BOARD_Y" :key="`row-${y}`">
