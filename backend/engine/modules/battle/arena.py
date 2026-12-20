@@ -213,21 +213,25 @@ def parse_arena_self_rank(text: str) -> str | None:
 
 
 def parse_arena_daily_reward_progress(text: str) -> str | None:
-    """解析扫荡成功飘字中的「今日奖励次数: 10/10」。"""
+    """解析扫荡成功飘字中的今日奖励次数（兼容实机 OCR `10/10成` 排在 `今日奖励次数:` 前的换行错序）。"""
     cleaned = str(text or "").strip()
     if not cleaned:
         return None
     m = _DAILY_REWARD_COUNT_RE.search(cleaned)
-    if not m:
-        return None
-    return re.sub(r"\s+", "", m.group(1))
+    if m:
+        return re.sub(r"\s+", "", m.group(1))
+    if "今日奖励次数" in cleaned:
+        ratio_m = _TICKETS_RATIO_RE.search(cleaned)
+        if ratio_m:
+            return f"{int(ratio_m.group(1))}/{int(ratio_m.group(2))}"
+    return None
 
 
 def classify_arena_sweep_button(
     frame_bgr: np.ndarray,
     btn_bbox: tuple[int, int, int, int],
 ) -> tuple[ArenaSweepButtonState, int, int]:
-    """基于 HSV 红色/灰色像素统计判断「扫荡」按钮为激活红、禁用灰或未知（兼容合成测试帧）。"""
+    """基于 HSV 红色/灰色像素统计判断「扫荡」按钮为激活红、禁用灰或未知。"""
     crop = crop_ref(frame_bgr, *btn_bbox)
     if crop is None or crop.size == 0:
         return ArenaSweepButtonState.UNKNOWN, 0, 0
@@ -724,6 +728,45 @@ class BattleArenaSweepTask(BaseAutonomousTask):
                 claimed_made_progress=False,
             )
 
+        def _sample_post_sweep(
+            btn_bbox: tuple[int, int, int, int],
+        ) -> tuple[
+            CapturedFrame,
+            tuple[int, int] | None,
+            str,
+            bool,
+            ArenaSweepButtonState,
+        ]:
+            frame_s = capture_frame(ctx)
+            tickets_s = self._read_tickets(ctx, frame_s, roi_name="arena_tickets")
+            toast_lines_s = ocr_roi(
+                ctx, frame_s, ARENA_SWEEP_TOAST_ROI, roi_name="arena_sweep_toast"
+            )
+            toast_text_s = " ".join(
+                ln.text.strip() for ln in toast_lines_s if ln.text.strip()
+            )
+            toast_ok_s = any(kw in toast_text_s for kw in ARENA_SWEEP_TOAST_KEYWORDS)
+            btn_state_s, _, _ = classify_arena_sweep_button(frame_s.frame_bgr, btn_bbox)
+            return frame_s, tickets_s, toast_text_s, toast_ok_s, btn_state_s
+
+        def _is_verified_transition(
+            *,
+            before_tickets: int,
+            before_btn_state: ArenaSweepButtonState,
+            tickets_s: tuple[int, int] | None,
+            btn_state_s: ArenaSweepButtonState,
+        ) -> tuple[bool, bool, bool]:
+            # 票数可读时仅以票数严格递减为权威依据，绝不被上一票残留飘字掩盖未扣票；
+            # 票数 OCR 暂空读时仅在最后一票（before==1）且观测到按钮红转灰正交跃迁时放行。
+            t_dec = bool(tickets_s is not None and tickets_s[0] < before_tickets)
+            b_grey = bool(
+                before_btn_state is ArenaSweepButtonState.ACTIVE_RED
+                and btn_state_s is ArenaSweepButtonState.DISABLED_GREY
+            )
+            if tickets_s is not None:
+                return t_dec, t_dec, b_grey
+            return bool(b_grey and before_tickets == 1), False, b_grey
+
         while sweeps_done < MAX_ARENA_SWEEPS_PER_RUN and cur_tickets > keep_tickets:
             raise_if_interrupted(ctx)
             if _is_clean_hud(ctx, cur_frame):
@@ -743,13 +786,14 @@ class BattleArenaSweepTask(BaseAutonomousTask):
             active_cands = [
                 c
                 for c in candidates
-                if c.visual_state is not ArenaSweepButtonState.DISABLED_GREY
+                if c.visual_state is ArenaSweepButtonState.ACTIVE_RED
             ]
             if not active_cands:
-                # 视觉与 OCR 矛盾（实机按钮已呈灰色禁用态）：严禁点击（避免误弹钻石买票弹窗）
+                # 严格 HSV 激活红态守卫：按钮呈灰色禁用或被遮挡/错位呈未知态时严禁点击（防误弹买票或盲点）
+                seen_states = ",".join(c.visual_state.value for c in candidates)
                 fatal_error = (
-                    f"竞技场扫荡按钮呈灰色禁用态而 OCR 读数 {cur_tickets}/{tickets_max}，"
-                    "为防触发买票弹窗已中止并禁止写入冷却"
+                    f"竞技场扫荡按钮未通过 HSV 激活红态守卫（states={seen_states}, "
+                    f"OCR={cur_tickets}/{tickets_max}），已中止并禁止写入冷却"
                 )
                 break
 
@@ -763,45 +807,40 @@ class BattleArenaSweepTask(BaseAutonomousTask):
                 settle_s=sweep_settle_s,
             )
 
-            after_frame = capture_frame(ctx)
-            after_tickets = self._read_tickets(ctx, after_frame, roi_name="arena_tickets")
-            toast_lines = ocr_roi(
-                ctx, after_frame, ARENA_SWEEP_TOAST_ROI, roi_name="arena_sweep_toast"
-            )
-            toast_text = " ".join(ln.text.strip() for ln in toast_lines if ln.text.strip())
-            toast_matched = any(kw in toast_text for kw in ARENA_SWEEP_TOAST_KEYWORDS)
-            after_btn_state, _, _ = classify_arena_sweep_button(
-                after_frame.frame_bgr, chosen.btn_bbox
+            (
+                after_frame,
+                after_tickets,
+                toast_text,
+                toast_matched,
+                after_btn_state,
+            ) = _sample_post_sweep(chosen.btn_bbox)
+            transition_verified, ticket_decreased, button_turned_grey = _is_verified_transition(
+                before_tickets=cur_tickets,
+                before_btn_state=chosen.visual_state,
+                tickets_s=after_tickets,
+                btn_state_s=after_btn_state,
             )
 
-            # 若实机网络略慢（550ms 未刷新票数也无飘字），补采一次稳态帧再裁决
-            if (
-                wait_s > 0.0
-                and not toast_matched
-                and (after_tickets is None or after_tickets[0] >= cur_tickets)
-                and not (
-                    chosen.visual_state is ArenaSweepButtonState.ACTIVE_RED
-                    and after_btn_state is ArenaSweepButtonState.DISABLED_GREY
-                )
-            ):
+            # 若实机网络略慢（550ms 尚未刷新票数也未发生红转灰），补采一次稳态帧再裁决
+            if wait_s > 0.0 and not transition_verified:
                 sleep_interruptible(ctx, min(0.4, wait_s))
-                after_frame = capture_frame(ctx)
-                after_tickets = self._read_tickets(ctx, after_frame, roi_name="arena_tickets")
-                toast_lines = ocr_roi(
-                    ctx, after_frame, ARENA_SWEEP_TOAST_ROI, roi_name="arena_sweep_toast"
+                (
+                    after_frame,
+                    after_tickets,
+                    toast_text,
+                    toast_matched,
+                    after_btn_state,
+                ) = _sample_post_sweep(chosen.btn_bbox)
+                (
+                    transition_verified,
+                    ticket_decreased,
+                    button_turned_grey,
+                ) = _is_verified_transition(
+                    before_tickets=cur_tickets,
+                    before_btn_state=chosen.visual_state,
+                    tickets_s=after_tickets,
+                    btn_state_s=after_btn_state,
                 )
-                toast_text = " ".join(ln.text.strip() for ln in toast_lines if ln.text.strip())
-                toast_matched = any(kw in toast_text for kw in ARENA_SWEEP_TOAST_KEYWORDS)
-                after_btn_state, _, _ = classify_arena_sweep_button(
-                    after_frame.frame_bgr, chosen.btn_bbox
-                )
-
-            ticket_decreased = bool(after_tickets is not None and after_tickets[0] < cur_tickets)
-            button_turned_grey = bool(
-                chosen.visual_state is ArenaSweepButtonState.ACTIVE_RED
-                and after_btn_state is ArenaSweepButtonState.DISABLED_GREY
-            )
-            transition_verified = bool(ticket_decreased or toast_matched or button_turned_grey)
 
             if not transition_verified:
                 no_change_attempts += 1
@@ -817,10 +856,9 @@ class BattleArenaSweepTask(BaseAutonomousTask):
             if after_tickets is not None:
                 cur_tickets = after_tickets[0]
                 tickets_max = after_tickets[1]
-            elif button_turned_grey and cur_tickets == 1:
-                cur_tickets = 0
             else:
-                cur_tickets = max(0, cur_tickets - 1)
+                # 仅在 cur_tickets == 1 且观测到红转灰时抵达此分支
+                cur_tickets = 0
 
             sweeps_done += 1
             parsed_daily = parse_arena_daily_reward_progress(toast_text)
@@ -857,33 +895,33 @@ class BattleArenaSweepTask(BaseAutonomousTask):
                 was_preempted = True
                 break
 
-        ev = (
-            TaskEventContribution(
-                module=ARENA_CARD_NAME,
-                title=(
-                    "竞技场扫荡让权撤回"
-                    if was_preempted
-                    else "竞技场挑战券扫荡完成"
-                ),
-                desc=(
-                    f"扫荡 {sweeps_done} 次（余票 {tickets_before}→{cur_tickets}/{tickets_max}）"
-                    + (f" · 排名 #{rank_text}" if rank_text else "")
-                ),
-                status="success",
-                meta={
-                    "sweepsDone": sweeps_done,
-                    "ticketsBefore": tickets_before,
-                    "ticketsAfter": cur_tickets,
-                    "ticketsMax": tickets_max,
-                    "keepTickets": keep_tickets,
-                    "rankText": rank_text,
-                    "dailyRewardProgress": daily_reward_progress,
-                    "preempted": was_preempted,
-                },
+        def _build_sweep_event(*, next_due_at_ms: int | None = None) -> TaskEventContribution | None:
+            if sweeps_done <= 0:
+                return None
+            desc = (
+                f"扫荡 {sweeps_done} 次（余票 {tickets_before}→{cur_tickets}/{tickets_max}）"
+                + (f" · 排名 #{rank_text}" if rank_text else "")
             )
-            if sweeps_done > 0
-            else None
-        )
+            meta: dict[str, Any] = {
+                "sweepsDone": sweeps_done,
+                "ticketsBefore": tickets_before,
+                "ticketsAfter": cur_tickets,
+                "ticketsMax": tickets_max,
+                "keepTickets": keep_tickets,
+                "rankText": rank_text,
+                "dailyRewardProgress": daily_reward_progress,
+                "preempted": was_preempted,
+            }
+            if next_due_at_ms is not None:
+                desc += f" · 下次扫荡 {_format_shanghai_hhmmss(next_due_at_ms)}"
+                meta["nextDueAt"] = next_due_at_ms
+            return TaskEventContribution(
+                module=ARENA_CARD_NAME,
+                title=("竞技场扫荡让权撤回" if was_preempted else "竞技场挑战券扫荡完成"),
+                desc=desc,
+                status="success",
+                meta=meta,
+            )
 
         # 异常降级：绝不写入 9 小时冷却
         if fatal_error:
@@ -904,7 +942,7 @@ class BattleArenaSweepTask(BaseAutonomousTask):
                 claimed_made_progress=sweeps_done > 0,
                 action_evidences=tuple(action_evidences),
                 error_reason=fatal_error,
-                event=ev,
+                event=_build_sweep_event(),
             )
 
         # 软抢占撤回（余票尚未扫完）：严禁写入 9 小时冷却，待高优任务完成后继续扫完剩余票
@@ -928,7 +966,7 @@ class BattleArenaSweepTask(BaseAutonomousTask):
                     "sweepsDone": sweeps_done,
                     "ticketsRemaining": cur_tickets,
                 },
-                event=ev,
+                event=_build_sweep_event(),
             )
 
         # 目标达成（已扫完至留票线）：持久化写入下一轮 9 小时冷却
@@ -954,30 +992,6 @@ class BattleArenaSweepTask(BaseAutonomousTask):
                 next_due_at_ms=next_due,
             )
             ctx.set_module_output(self._module_id, res_ok)
-            ev_with_due = (
-                TaskEventContribution(
-                    module=ARENA_CARD_NAME,
-                    title="竞技场挑战券扫荡完成",
-                    desc=(
-                        f"扫荡 {sweeps_done} 次（余票 {tickets_before}→{cur_tickets}/{tickets_max}）"
-                        + (f" · 排名 #{rank_text}" if rank_text else "")
-                        + f" · 下次扫荡 {_format_shanghai_hhmmss(next_due)}"
-                    ),
-                    status="success",
-                    meta={
-                        "sweepsDone": sweeps_done,
-                        "ticketsBefore": tickets_before,
-                        "ticketsAfter": cur_tickets,
-                        "ticketsMax": tickets_max,
-                        "keepTickets": keep_tickets,
-                        "rankText": rank_text,
-                        "dailyRewardProgress": daily_reward_progress,
-                        "nextDueAt": next_due,
-                    },
-                )
-                if sweeps_done > 0
-                else None
-            )
             return TaskExecutionDraft.waiting_schedule(
                 next_due,
                 persistent=True,
@@ -987,7 +1001,7 @@ class BattleArenaSweepTask(BaseAutonomousTask):
                 ),
                 claimed_made_progress=sweeps_done > 0,
                 action_evidences=tuple(action_evidences),
-                event=ev_with_due,
+                event=_build_sweep_event(next_due_at_ms=next_due),
             )
 
         # 未扫完（例如连续无变化或触及单轮安全上限）：严禁写入 9 小时冷却
@@ -1014,7 +1028,7 @@ class BattleArenaSweepTask(BaseAutonomousTask):
             unmet_goal_without_progress=(sweeps_done == 0 and no_change_attempts > 0),
             no_change_attempts=no_change_attempts,
             no_change_limit_hit=(no_change_attempts >= ARENA_NO_CHANGE_LIMIT),
-            event=ev,
+            event=_build_sweep_event(),
         )
 
     async def withdraw(

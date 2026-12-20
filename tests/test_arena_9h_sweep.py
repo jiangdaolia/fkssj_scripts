@@ -163,13 +163,19 @@ def _attach_arena_state_machine(
     max_tickets: int = 10,
     frame_map: Mapping[str, np.ndarray] | None = None,
 ) -> dict[str, Any]:
-    """为离线测试束注入竞技场状态机，覆盖多票扫荡、0 票顺延、结算静默、无扫荡行、无变化与软抢占。"""
+    """为离线测试束注入竞技场状态机，覆盖多票扫荡、0 票顺延、结算静默、无扫荡行、无变化、残留飘字与软抢占。"""
     store = harness.template_store
+    arena_ready_bgr = synthesize_non_hud_frame(store, with_red_back=True, bg_color_bgr=(70, 55, 45))
+    arena_ready_bgr[1198:1289, ARENA_BTN_X1:ARENA_BTN_X2] = (50, 50, 210)  # 激活态红按钮
+    arena_toast_bgr = synthesize_non_hud_frame(store, with_red_back=True, bg_color_bgr=(65, 50, 42))
+    arena_toast_bgr[1198:1289, ARENA_BTN_X1:ARENA_BTN_X2] = (110, 110, 110)  # 扫完 0 票禁用态灰按钮
+    arena_zero_bgr = synthesize_non_hud_frame(store, with_red_back=True, bg_color_bgr=(80, 62, 52))
+    arena_zero_bgr[1198:1289, ARENA_BTN_X1:ARENA_BTN_X2] = (110, 110, 110)  # 0 票禁用态灰按钮
     frames: dict[str, np.ndarray] = {
         "hud": synthesize_clean_hud_frame(store),
-        "arena_ready": synthesize_non_hud_frame(store, with_red_back=True, bg_color_bgr=(70, 55, 45)),
-        "arena_toast": synthesize_non_hud_frame(store, with_red_back=True, bg_color_bgr=(65, 50, 42)),
-        "arena_zero": synthesize_non_hud_frame(store, with_red_back=True, bg_color_bgr=(80, 62, 52)),
+        "arena_ready": arena_ready_bgr,
+        "arena_toast": arena_toast_bgr,
+        "arena_zero": arena_zero_bgr,
     }
     if frame_map:
         frames.update(frame_map)
@@ -180,6 +186,7 @@ def _attach_arena_state_machine(
         "max_tickets": int(max_tickets),
         "seq": 0,
         "sweeps": 0,
+        "sweep_clicks": 0,
         "clicks": [],
         "raise_once": mode == "recoverable_error",
     }
@@ -213,6 +220,8 @@ def _attach_arena_state_machine(
         if roi_name == "arena_tickets":
             if mode == "ocr_empty_tickets":
                 return []
+            if mode == "lingering_toast_empty_after_tickets" and state["sweep_clicks"] > 0:
+                return []
             return [OcrLine(f"{state['tickets']}/{state['max_tickets']}", 1.0, (71, 16, 128, 41))]
         if roi_name == "arena_self_footer":
             return [OcrLine("我的排名:58 318.04万", 0.99, (32, 16, 231, 60))]
@@ -228,9 +237,14 @@ def _attach_arena_state_machine(
                 OcrLine("扫荡", 1.0, (84, 861, 141, 893)),
             ]
         if roi_name == "arena_sweep_toast":
-            if scr == "arena_toast":
+            if scr == "arena_toast" or mode in (
+                "lingering_toast_no_decrement",
+                "lingering_toast_empty_after_tickets",
+            ):
+                # 还原实机 Apple Vision 原始两行错序输出（05a_after_sweep_500ms_ocr.json）
                 return [
-                    OcrLine("扫荡成功,今日奖励次数: 10/10", 0.98, (53, 41, 636, 91)),
+                    OcrLine("10/10成", 0.96, (501, 37, 636, 86)),
+                    OcrLine("扫荡成功,今日奖励次数:", 0.98, (53, 41, 491, 91)),
                     OcrLine("竞技币x150", 0.99, (256, 126, 422, 158)),
                 ]
             return []
@@ -250,10 +264,15 @@ def _attach_arena_state_machine(
             else:
                 state["screen"] = "arena_ready"
         elif label.startswith("battle:arena:sweep_"):
+            state["sweep_clicks"] += 1
             if state["raise_once"]:
                 state["raise_once"] = False
                 raise RuntimeError("transient_arena_capture_error")
-            if mode == "no_change":
+            if mode in (
+                "no_change",
+                "lingering_toast_no_decrement",
+                "lingering_toast_empty_after_tickets",
+            ):
                 state["screen"] = "arena_ready"
             else:
                 state["sweeps"] += 1
@@ -352,6 +371,7 @@ def test_arena_pure_parsers_and_9h_cooldown_math() -> None:
     assert parse_arena_self_rank("") is None
 
     assert parse_arena_daily_reward_progress("扫荡成功,今日奖励次数: 10/10") == "10/10"
+    assert parse_arena_daily_reward_progress("10/10成 扫荡成功,今日奖励次数: 竞技币x150") == "10/10"
     assert parse_arena_daily_reward_progress("扫荡成功") is None
 
     now_ms = 1_781_600_000_000
@@ -662,7 +682,41 @@ async def test_arena_anti_false_positive_guards_never_write_cooldown() -> None:
     assert read_arena_sweep_next_due_ms(h3.ctx.runtime_state) is None
     assert st3["sweeps"] == 0
 
-    # 4. 进场仍停主界面 -> 进场验真失败，不写冷却
+    # 4. 按钮视觉为 UNKNOWN 态（例如弹窗遮挡/蓝色未知元素落入 ROI）-> 严格拒绝盲点，DEGRADED 且无冷却
+    unknown_frame = synthesize_non_hud_frame(VisionTemplateStore(), with_red_back=True)
+    unknown_frame[1198:1289, ARENA_BTN_X1:ARENA_BTN_X2] = (200, 120, 30)  # 蓝色未知遮挡
+    u_unk, _r_unk, h_unk, st_unk = _build_arena_harness(
+        mode="sweep_all",
+        initial_tickets=2,
+        frame_map={"arena_ready": unknown_frame},
+    )
+    rep_unk = await h_unk.runner.run_task_unit(u_unk, h_unk.ctx)
+    assert rep_unk.pipeline_report is not None
+    assert rep_unk.pipeline_report.outcome.status is TaskOutcomeStatus.DEGRADED
+    assert read_arena_sweep_next_due_ms(h_unk.ctx.runtime_state) is None
+    assert st_unk["sweep_clicks"] == 0
+
+    # 5. 上一票残留飘字存在但本次票数未递减 -> 严禁假阳性计步或写入 9 小时冷却
+    u_lt1, _r_lt1, h_lt1, _st_lt1 = _build_arena_harness(
+        mode="lingering_toast_no_decrement",
+        initial_tickets=2,
+    )
+    rep_lt1 = await h_lt1.runner.run_task_unit(u_lt1, h_lt1.ctx)
+    assert rep_lt1.pipeline_report is not None
+    assert rep_lt1.pipeline_report.outcome.made_progress is False
+    assert read_arena_sweep_next_due_ms(h_lt1.ctx.runtime_state) is None
+
+    # 6. 上一票残留飘字存在且本次票数 OCR 空读（按钮仍红未转灰）-> 严禁凭飘字自减并误写 9 小时冷却
+    u_lt2, _r_lt2, h_lt2, _st_lt2 = _build_arena_harness(
+        mode="lingering_toast_empty_after_tickets",
+        initial_tickets=1,
+    )
+    rep_lt2 = await h_lt2.runner.run_task_unit(u_lt2, h_lt2.ctx)
+    assert rep_lt2.pipeline_report is not None
+    assert rep_lt2.pipeline_report.outcome.made_progress is False
+    assert read_arena_sweep_next_due_ms(h_lt2.ctx.runtime_state) is None
+
+    # 7. 进场仍停主界面 -> 进场验真失败，不写冷却
     u4, _r4, h4, _st4 = _build_arena_harness(mode="entry_failed_hud", initial_tickets=3)
     rep4 = await h4.runner.run_task_unit(u4, h4.ctx)
     assert rep4.pipeline_report is not None
