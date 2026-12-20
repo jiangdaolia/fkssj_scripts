@@ -270,6 +270,16 @@ CREATE TABLE IF NOT EXISTS real_engine_runtime_state (
     verified_auto_gather_scenes_json TEXT NOT NULL DEFAULT '[]',
     updated_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS homeland_cobweb_cache (
+    account_id INTEGER NOT NULL REFERENCES game_accounts(id) ON DELETE CASCADE,
+    row_idx INTEGER NOT NULL,
+    col_idx INTEGER NOT NULL,
+    item_name TEXT NOT NULL,
+    item_level INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (account_id, row_idx, col_idx)
+);
 """
 
 

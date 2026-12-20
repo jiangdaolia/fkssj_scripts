@@ -260,8 +260,10 @@ def forbidden_zone_layer(name: str) -> ForbiddenZoneLayer:
 # 强上下文证明（radar_fullscreen_map / world_target_cta）与单帧单次消费签发机构
 # ---------------------------------------------------------------------------
 
-ContextKind = Literal["radar_fullscreen_map", "world_target_cta"]
-STRONG_CONTEXT_KINDS: frozenset[str] = frozenset({"radar_fullscreen_map", "world_target_cta"})
+ContextKind = Literal["radar_fullscreen_map", "world_target_cta", "homeland_workshop"]
+STRONG_CONTEXT_KINDS: frozenset[str] = frozenset(
+    {"radar_fullscreen_map", "world_target_cta", "homeland_workshop"}
+)
 CONTEXT_PROOF_MAX_OFFSET_PX: float = 16.0
 # 全屏海图有效图钉区（含右侧禁区图钉如 (792, 520) 与他屏局部禁区重叠位如 (668, 955)）
 RADAR_PIN_ZONE_Y_RANGE: tuple[float, float] = (300.0, 1320.0)
@@ -303,6 +305,8 @@ class StrongContextProof:
     nonce: str
     action_word: str = ""
     max_offset_px: float = CONTEXT_PROOF_MAX_OFFSET_PX
+    end_x: float | None = None
+    end_y: float | None = None
     _issuer_token: object = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -336,6 +340,18 @@ class StrongContextProof:
     def matches_point(self, x: float, y: float) -> bool:
         return math.hypot(float(x) - float(self.x), float(y) - float(self.y)) <= float(self.max_offset_px)
 
+    def matches_drag(
+        self, start_x: float, start_y: float, end_x: float, end_y: float
+    ) -> bool:
+        if self.end_x is None or self.end_y is None:
+            return False
+        return (
+            math.hypot(float(start_x) - float(self.x), float(start_y) - float(self.y))
+            <= float(self.max_offset_px)
+            and math.hypot(float(end_x) - float(self.end_x), float(end_y) - float(self.end_y))
+            <= float(self.max_offset_px)
+        )
+
 
 def _proof_payload(proof: StrongContextProof) -> tuple:
     return (
@@ -343,6 +359,8 @@ def _proof_payload(proof: StrongContextProof) -> tuple:
         proof.frame_id,
         float(proof.x),
         float(proof.y),
+        None if proof.end_x is None else float(proof.end_x),
+        None if proof.end_y is None else float(proof.end_y),
         tuple(sorted(proof.exempted_zones)),
         tuple(sorted(proof.anchor_scores.items())),
         proof.action_word,
@@ -370,6 +388,8 @@ class _StrongContextProofAuthority:
         anchor_scores: Mapping[str, float],
         exempted_zones: frozenset[str],
         action_word: str = "",
+        end_x: float | None = None,
+        end_y: float | None = None,
     ) -> StrongContextProof:
         with self._lock:
             if frame_id != self._current_frame_id:
@@ -387,6 +407,8 @@ class _StrongContextProofAuthority:
                 nonce=nonce,
                 action_word=action_word,
                 max_offset_px=CONTEXT_PROOF_MAX_OFFSET_PX,
+                end_x=None if end_x is None else float(end_x),
+                end_y=None if end_y is None else float(end_y),
                 _issuer_token=_CONTEXT_PROOF_ISSUER_TOKEN,
             )
             self._outstanding[nonce] = (proof, _proof_payload(proof))
@@ -441,6 +463,8 @@ def _issue_strong_context_proof(
     anchor_scores: Mapping[str, float],
     exempted_zones: frozenset[str],
     action_word: str = "",
+    end_x: float | None = None,
+    end_y: float | None = None,
 ) -> StrongContextProof:
     """内部受信任工厂：仅限 OpenCVVisionPipeline 在完成当前帧多锚点正向验真后调用。"""
     return _CONTEXT_PROOF_AUTHORITY.issue(
@@ -451,6 +475,8 @@ def _issue_strong_context_proof(
         anchor_scores=anchor_scores,
         exempted_zones=exempted_zones,
         action_word=action_word,
+        end_x=end_x,
+        end_y=end_y,
     )
 
 
@@ -473,6 +499,14 @@ LAYER_A_SCENE_HAZARD_KINDS: tuple[str, ...] = (
     "fleet_select_repair_speedup",  # `选择舰队` 右侧 `维修` / `>>` 加速列
     "march_ring_speedup",  # 行军圆环 `加速`
     "fleet_repair_button",  # `远征舰队详情` 等面板内 `维修` 按钮
+    "homeland_top_diamond_bar",  # 家园工坊顶栏钻石区
+    "homeland_bottom_sell_delete",  # 家园工坊底部卖出/红色删除按钮
+    "homeland_vip_auto_merge",  # 家园工坊左下自动合成 VIP 按钮
+    "homeland_shop_diamond_zone",  # 家园工坊商店钻石特惠/热卖区
+    "homeland_stamina_diamond_row",  # 家园工坊购买体力 100 钻行
+    "homeland_stamina_cash_pack",  # 家园工坊购买体力 3 元现金礼包横幅
+    "homeland_warehouse_expand_diamond",  # 家园工坊仓库 500 钻扩格按钮
+    "homeland_diamond_bubble",  # 家园工坊棋盘或弹窗中的钻石泡泡
 )
 
 

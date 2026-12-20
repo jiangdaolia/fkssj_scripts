@@ -718,3 +718,47 @@ class StateStore:
             now_ms=now_ms,
             replace=replace,
         )
+
+    def get_homeland_cobweb_cache(
+        self,
+        account_id: int,
+    ) -> dict[tuple[int, int], tuple[str, int]]:
+        return self.real_engine.get_homeland_cobweb_cache(account_id)
+
+    def upsert_homeland_cobweb_cell(
+        self,
+        account_id: int,
+        row: int,
+        col: int,
+        name: str,
+        level: int,
+        *,
+        now_ms: int | None = None,
+    ) -> None:
+        self.real_engine.upsert_homeland_cobweb_cell(
+            account_id,
+            row,
+            col,
+            name,
+            level,
+            now_ms=now_ms,
+        )
+
+    def upsert_homeland_cobweb_cells(
+        self,
+        account_id: int,
+        entries: Mapping[tuple[int, int], tuple[str, int]],
+        *,
+        now_ms: int | None = None,
+    ) -> int:
+        return self.real_engine.upsert_homeland_cobweb_cells(
+            account_id,
+            entries,
+            now_ms=now_ms,
+        )
+
+    def delete_homeland_cobweb_cell(self, account_id: int, row: int, col: int) -> bool:
+        return self.real_engine.delete_homeland_cobweb_cell(account_id, row, col)
+
+    def clear_homeland_cobweb_cache(self, account_id: int) -> int:
+        return self.real_engine.clear_homeland_cobweb_cache(account_id)

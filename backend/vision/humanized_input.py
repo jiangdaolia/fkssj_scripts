@@ -562,29 +562,19 @@ class HumanizedInputDriver:
         self._mark_script_input()
         self.inner.mouse_up(float(x), float(y))
 
-    def drag(
+    def _execute_bezier_drag(
         self,
-        start_x: float,
-        start_y: float,
-        end_x: float,
-        end_y: float,
+        sx: float,
+        sy: float,
+        ex: float,
+        ey: float,
         *,
         duration_s: float | None = None,
         steps: int | None = None,
-        label: str = "",
+        context_proof: StrongContextProof | None = None,
+        encoded_label: str = "",
     ) -> None:
-        self._raise_if_interrupted()
-        sx, sy = float(start_x), float(start_y)
-        ex, ey = float(end_x), float(end_y)
-
-        # 起终点均须避开 9 类付费硬黑名单
-        self._guard_forbidden_point(
-            sx, sy, original_x=sx, original_y=sy, stage="pre_jitter", label=f"{label}:start"
-        )
-        self._guard_forbidden_point(
-            ex, ey, original_x=ex, original_y=ey, stage="pre_jitter", label=f"{label}:end"
-        )
-
+        """执行二次贝塞尔变速拖拽，并在 finally 中 100% 补发 mouse_up 回收按压态。"""
         n_steps = self.config.drag_steps if steps is None else max(1, int(steps))
         if self.config.jitter_scale == 0.0:
             eff_duration = 0.0
@@ -606,7 +596,6 @@ class HumanizedInputDriver:
             else:
                 cx, cy = sx, sy
 
-        # 构造二次贝塞尔曲线 + ease-in-out 变速点列
         waypoints: list[tuple[float, float]] = []
         for idx in range(1, n_steps + 1):
             t = idx / n_steps
@@ -624,7 +613,15 @@ class HumanizedInputDriver:
         step_delay = (eff_duration / n_steps) if eff_duration > 0.0 else 0.0
         last_x, last_y = sx, sy
         self._mark_script_input()
-        self.inner.mouse_down(sx, sy)
+        record_ctx_down = (
+            getattr(self.inner, "record_context_mouse_down", None)
+            if context_proof is not None
+            else None
+        )
+        if callable(record_ctx_down):
+            record_ctx_down(sx, sy, proof=context_proof, label=encoded_label)
+        else:
+            self.inner.mouse_down(sx, sy)
         try:
             for px, py in waypoints:
                 self._raise_if_interrupted()
@@ -644,6 +641,133 @@ class HumanizedInputDriver:
             # 无论正常完成还是收到急停/暂停/人工退让中断，均 100% 自动补发 mouse_up 回收按压态
             self._mark_script_input()
             self.inner.mouse_up(last_x, last_y)
+
+    def drag(
+        self,
+        start_x: float,
+        start_y: float,
+        end_x: float,
+        end_y: float,
+        *,
+        duration_s: float | None = None,
+        steps: int | None = None,
+        label: str = "",
+    ) -> None:
+        self._raise_if_interrupted()
+        sx, sy = float(start_x), float(start_y)
+        ex, ey = float(end_x), float(end_y)
+
+        # 起终点均须避开 10 类付费硬黑名单与实时 Layer A 公告板
+        self._guard_forbidden_point(
+            sx, sy, original_x=sx, original_y=sy, stage="pre_jitter", label=f"{label}:start"
+        )
+        self._guard_forbidden_point(
+            ex, ey, original_x=ex, original_y=ey, stage="pre_jitter", label=f"{label}:end"
+        )
+        self._execute_bezier_drag(sx, sy, ex, ey, duration_s=duration_s, steps=steps)
+
+    def drag_with_context_proof(
+        self,
+        proof: StrongContextProof,
+        *,
+        start_x: float | None = None,
+        start_y: float | None = None,
+        end_x: float | None = None,
+        end_y: float | None = None,
+        duration_s: float | None = None,
+        steps: int | None = None,
+        label: str = "",
+    ) -> None:
+        """凭 OpenCVVisionPipeline 签发的强上下文证明执行单帧单次贝塞尔拖拽（可越过 Layer B/C，永不越过 Layer A）。
+
+        顺序不变量：类型与双端证明校验 -> 签发机构核销（伪造/重放/跨帧/篡改即拒）-> 起终点容差 <= 16px
+        -> 强制审计接收端存在 -> 起终点双重 Layer A/B/C 校验 -> 先写 JSONL 审计、后下发拖拽并 100% 补发 mouse_up。
+        """
+        self._raise_if_interrupted()
+        if not isinstance(proof, StrongContextProof):
+            raise TypeError(
+                "drag_with_context_proof 必须传入 OpenCVVisionPipeline 签发的 StrongContextProof"
+            )
+        if proof.end_x is None or proof.end_y is None:
+            raise ContextProofRejectedError(
+                "该强上下文证明未绑定拖拽终点，禁止用于 drag_with_context_proof",
+                context_kind=proof.context_kind,
+                frame_id=proof.frame_id,
+            )
+        redeem_strong_context_proof(proof)
+
+        sx = float(proof.x) if start_x is None else float(start_x)
+        sy = float(proof.y) if start_y is None else float(start_y)
+        ex = float(proof.end_x) if end_x is None else float(end_x)
+        ey = float(proof.end_y) if end_y is None else float(end_y)
+        if not proof.matches_drag(sx, sy, ex, ey):
+            raise ContextProofRejectedError(
+                f"拖拽起终点偏离证明锚点超过 {proof.max_offset_px:.0f}px 容差",
+                context_kind=proof.context_kind,
+                frame_id=proof.frame_id,
+            )
+        sink = self._context_audit_sink
+        if sink is None:
+            raise ContextProofRejectedError(
+                "未绑定 JSONL 轨迹审计接收端，强上下文拖拽一律拒绝",
+                context_kind=proof.context_kind,
+                frame_id=proof.frame_id,
+            )
+
+        encoded_label = f"context_proof_drag:{proof.context_kind}:{proof.frame_id}"
+        if label:
+            encoded_label = f"{encoded_label}|{label}"
+        self._guard_context_point(
+            sx,
+            sy,
+            proof=proof,
+            original_x=sx,
+            original_y=sy,
+            stage="pre_jitter",
+            label=f"{encoded_label}:start",
+        )
+        self._guard_context_point(
+            ex,
+            ey,
+            proof=proof,
+            original_x=ex,
+            original_y=ey,
+            stage="pre_jitter",
+            label=f"{encoded_label}:end",
+        )
+
+        crossed = sorted(
+            (
+                set(self.calibration.zones_containing(sx, sy))
+                | set(self.calibration.zones_containing(ex, ey))
+            )
+            & set(proof.exempted_zones)
+        )
+        sink.record_context_click(
+            {
+                "event": "context_proof_drag",
+                "ts_ms": int(self.clock.now_ms()),
+                "context_kind": proof.context_kind,
+                "frame_id": proof.frame_id,
+                "proof_nonce": proof.nonce,
+                "action_word": proof.action_word,
+                "anchor_scores": dict(proof.anchor_scores),
+                "start": {"x": sx, "y": sy},
+                "end": {"x": ex, "y": ey},
+                "exempted_zones": crossed,
+                "label": label,
+            }
+        )
+        self._execute_bezier_drag(
+            sx,
+            sy,
+            ex,
+            ey,
+            duration_s=duration_s,
+            steps=steps,
+            context_proof=proof,
+            encoded_label=encoded_label,
+        )
 
     def type_text(self, text: str) -> None:
         self._raise_if_interrupted()

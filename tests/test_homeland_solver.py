@@ -1,0 +1,884 @@
+"""家园工坊五大体系合成链字典与目标导向批量合成求解器行为单测（#217）。"""
+
+from __future__ import annotations
+
+import copy
+import json
+
+import pytest
+
+from backend.engine.modules.island._homeland_chains import (
+    DEFAULT_HOMELAND_CHAINS_PATH,
+    HomelandChainsAssetError,
+    get_default_homeland_chains,
+    load_homeland_chains,
+    validate_homeland_chains_asset,
+)
+from backend.engine.modules.island._homeland_solver import (
+    BoardCell,
+    OrderItem,
+    WorkshopBoardState,
+    WorkshopOrder,
+    WorkshopSolverConfig,
+    estimate_lv1_deficit,
+    plan_burst_tap,
+    plan_consumable_use,
+    plan_disjoint_merge_wave,
+    plan_next_action,
+)
+
+
+def _board(*cells: BoardCell, empty_count: int = 0) -> dict[tuple[int, int], BoardCell]:
+    grid: dict[tuple[int, int], BoardCell] = {(cell.row, cell.col): cell for cell in cells}
+    added = 0
+    for r in range(9):
+        for c in range(7):
+            if added >= empty_count:
+                break
+            if (r, c) not in grid:
+                grid[(r, c)] = BoardCell(r, c, "EMPTY")
+                added += 1
+        if added >= empty_count:
+            break
+    return grid
+
+
+class TestHomelandChainsCatalog:
+    def test_default_asset_covers_all_five_systems_and_consumables(self) -> None:
+        catalog = load_homeland_chains()
+        assert catalog is get_default_homeland_chains()
+
+        # 五大工坊体系齐全：捕鱼、打捞与净水、缝纫、木工与家具、珊瑚与珠宝
+        assert set(catalog.systems.keys()) == {
+            "fishing",
+            "salvage",
+            "sewing",
+            "woodworking",
+            "coral",
+        }
+
+        expected_chains = {
+            "fish_main": ("fishing", False, 5, 11),
+            "fish_sub": ("fishing", True, 3, 7),
+            "filter": ("salvage", False, 5, 5),
+            "water": ("salvage", False, 3, 10),
+            "cloth_main": ("sewing", False, 5, 10),
+            "paper_sub": ("sewing", True, 3, 7),
+            "wood_main": ("woodworking", False, 5, 10),
+            "toy_sub": ("woodworking", True, 3, 8),
+            "coral_main": ("coral", False, 5, 10),
+            "stamina_bottle": ("consumable", False, 5, 5),
+            "coin": ("consumable", False, 5, 5),
+        }
+        for chain_id, (system, is_byproduct, safety_cap, length) in expected_chains.items():
+            chain = catalog.get_chain(chain_id)
+            assert chain is not None, f"missing chain {chain_id}"
+            assert chain.system == system
+            assert chain.is_byproduct is is_byproduct
+            assert chain.safety_cap_level == safety_cap
+            assert len(chain.items) == length
+
+        # 核验代表性跨体系棋子查询与升级结果
+        assert catalog.lookup_item("衣服") is not None
+        assert catalog.lookup_item("衣服").chain_id == "cloth_main"
+        assert catalog.lookup_item("衣服").level == 5
+        assert catalog.next_item("衣服") == ("救生衣", 6)
+        assert catalog.next_item("仰望星空") is None
+        assert catalog.is_max_level("仰望星空") is True
+        assert catalog.is_max_level("衣服") is False
+
+        # 核验繁体 / 别名归一
+        paper_alias = catalog.lookup_item("紙袋")
+        assert paper_alias is not None
+        assert (paper_alias.chain_id, paper_alias.level, paper_alias.canonical_name) == (
+            "paper_sub",
+            3,
+            "纸袋",
+        )
+        pants_alias = catalog.lookup_item("长裤")
+        assert pants_alias is not None
+        assert (pants_alias.chain_id, pants_alias.level) == ("cloth_main", 10)
+
+        # 核验木工家具 + 副产玩具、珊瑚珠宝以及消耗品 1-5 级
+        assert catalog.lookup_item("螺丝").chain_id == "wood_main"
+        assert catalog.lookup_item("吊灯").level == 4
+        assert catalog.lookup_item("躺椅").level == 7
+        assert catalog.lookup_item("胶水").chain_id == "toy_sub"
+        assert catalog.lookup_item("小海螺").chain_id == "coral_main"
+        assert catalog.lookup_item("1级体力瓶").level == 1
+        assert catalog.lookup_item("5级体力瓶").level == 5
+        assert catalog.lookup_item("少量家园币").level == 2
+        assert catalog.lookup_item("一叠家园币").level == 4
+        assert catalog.lookup_item("5级家园币").level == 5
+
+    def test_producer_mappings_and_consumable_seawater_filter_metadata(self) -> None:
+        catalog = get_default_homeland_chains()
+
+        assert catalog.producer_matches_chain("咸鱼风干机", "fish_main") is True
+        assert catalog.producer_matches_chain("咸鱼风干机", "fish_sub") is True
+        assert catalog.producer_matches_chain("简易打捞网", "filter") is True
+        assert catalog.producer_matches_chain("海水过滤器", "water") is True
+        assert catalog.producer_matches_chain("线团", "cloth_main") is True
+        assert catalog.producer_matches_chain("线团", "paper_sub") is True
+        assert catalog.producer_matches_chain("扳手", "wood_main") is True
+        assert catalog.producer_matches_chain("工具箱", "toy_sub") is True
+        assert catalog.producer_matches_chain("珊瑚礁", "coral_main") is True
+
+        # 消耗型 5 级海水过滤器次级生成器元数据与保守连点上限
+        sec = catalog.secondary_producer_for_chain("water")
+        assert sec is not None
+        assert sec.chain_id == "filter"
+        assert sec.item_name == "海水过滤器"
+        assert sec.level == 5
+        assert sec.max_on_board == 1
+        assert sec.conservative_max_burst == 10
+        assert catalog.is_consumable_producer_name("海水过滤器") is True
+        assert catalog.is_consumable_producer_name("咸鱼风干机") is False
+        assert catalog.max_burst_for_producer("海水过滤器", "water") == 10
+        assert catalog.max_burst_for_producer("咸鱼风干机", "fish_main") == 18
+
+    def test_validate_asset_rejects_duplicate_items_and_broken_secondary_ref(self) -> None:
+        raw = json.loads(DEFAULT_HOMELAND_CHAINS_PATH.read_text(encoding="utf-8"))
+
+        dup = copy.deepcopy(raw)
+        dup["chains"]["fish_sub"]["items"][0] = "鱼"
+        with pytest.raises(HomelandChainsAssetError, match="重复"):
+            validate_homeland_chains_asset(dup)
+
+        broken_sec = copy.deepcopy(raw)
+        broken_sec["chains"]["water"]["requiresSecondaryProducer"]["chainId"] = "nonexistent"
+        with pytest.raises(HomelandChainsAssetError, match="次级生成器"):
+            validate_homeland_chains_asset(broken_sec)
+
+        bad_version = copy.deepcopy(raw)
+        bad_version["schemaVersion"] = 999
+        with pytest.raises(HomelandChainsAssetError, match="schemaVersion"):
+            validate_homeland_chains_asset(bad_version)
+
+
+class TestEstimateLv1Deficit:
+    def test_exact_piece_present_returns_zero_and_lower_pieces_subtract_units(self) -> None:
+        # 衣服(Lv5) = 16 个 1 级碎布
+        assert estimate_lv1_deficit("衣服", 5, _board()) == 16
+
+        # 盘面已有 1 件 衣服(Lv5) -> 缺口为 0
+        board_done = _board(BoardCell(0, 0, "NORMAL", "衣服", 5))
+        assert estimate_lv1_deficit("衣服", 5, board_done) == 0
+
+        # 盘面有 1 隔热棉(Lv4=8) + 1 布匹(Lv3=4) + 1 碎布(Lv1=1) -> 缺口 16 - 13 = 3
+        board_partial = _board(
+            BoardCell(0, 0, "NORMAL", "隔热棉", 4),
+            BoardCell(0, 1, "NORMAL", "布匹", 3),
+            BoardCell(0, 2, "NORMAL", "碎布", 1),
+            # 更高阶救生衣(Lv6) 不可拆解，不计入材料
+            BoardCell(0, 3, "NORMAL", "救生衣", 6),
+        )
+        assert estimate_lv1_deficit("衣服", 5, board_partial) == 3
+
+    def test_excludes_green_checked_pieces_and_counts_target_minus_one_cobweb(self) -> None:
+        # 衣服(Lv5) 需要 16；已有 1 件打绿勾的隔热棉(Lv4) 受保护不可拆解，不计入；
+        # 网状格里恰好有 1 件隔热棉(Lv4) 可折半工作量（贡献 8）-> 剩余缺口 8
+        board = _board(
+            BoardCell(0, 0, "NORMAL", "隔热棉", 4, has_check=True),
+            BoardCell(1, 0, "COBWEB", "隔热棉", 4),
+        )
+        assert estimate_lv1_deficit("衣服", 5, board) == 8
+
+        # 盘面已存在满级 5 级海水过滤器生成器 -> 缺口为 0
+        board_with_filter = _board(
+            BoardCell(2, 2, "PRODUCER", "海水过滤器", 5, has_lightning=True),
+        )
+        assert estimate_lv1_deficit("海水过滤器", 5, board_with_filter) == 0
+
+
+class TestPlanDisjointMergeWave:
+    def test_regression_two_lv5_clothes_never_merge_into_unneeded_lv6_life_jacket(self) -> None:
+        """显式回归：两件 5 级衣服绝不合出无需求的 6 级救生衣（涵盖订单需求、无需求宽裕盘面及紧缩盘面）。"""
+        cfg = WorkshopSolverConfig(auto_compose=True)
+
+        # 场景 A：订单要 5 级衣服（一件带绿勾、一件不带），无 6 级以上需求
+        state_with_order = WorkshopBoardState(
+            cells=_board(
+                BoardCell(0, 0, "NORMAL", "衣服", 5, has_check=True),
+                BoardCell(0, 1, "NORMAL", "衣服", 5, has_check=False),
+                empty_count=10,
+            ),
+            orders=(WorkshopOrder(tray_index=0, items=(OrderItem("衣服", 5, checked=False),)),),
+        )
+        assert plan_disjoint_merge_wave(state_with_order, cfg) == ()
+
+        # 场景 B：无任何缝纫订单，盘面宽裕（10 空位）
+        state_no_order_spacious = WorkshopBoardState(
+            cells=_board(
+                BoardCell(0, 0, "NORMAL", "衣服", 5),
+                BoardCell(0, 1, "NORMAL", "衣服", 5),
+                empty_count=10,
+            ),
+            orders=(),
+        )
+        assert plan_disjoint_merge_wave(state_no_order_spacious, cfg) == ()
+
+        # 场景 C：无任何缝纫订单，即使盘面紧张（空位 <= 4），主产安全封顶 5 级也绝不合出 6 级救生衣
+        state_no_order_tight = WorkshopBoardState(
+            cells=_board(
+                BoardCell(0, 0, "NORMAL", "衣服", 5),
+                BoardCell(0, 1, "NORMAL", "衣服", 5),
+                empty_count=3,
+            ),
+            orders=(),
+        )
+        assert plan_disjoint_merge_wave(state_no_order_tight, cfg) == ()
+
+    def test_protects_green_checked_finished_piece_even_when_higher_order_exists(self) -> None:
+        cfg = WorkshopSolverConfig(auto_compose=True)
+        orders = (
+            WorkshopOrder(tray_index=0, items=(OrderItem("衣服", 5, checked=True),)),
+            WorkshopOrder(tray_index=1, items=(OrderItem("救生衣", 6, checked=False),)),
+        )
+
+        # 只有 2 件 5 级衣服（其中 1 件已被订单 0 锁定）-> 绝不拆散订单 0 成品
+        state_two = WorkshopBoardState(
+            cells=_board(
+                BoardCell(0, 0, "NORMAL", "衣服", 5, has_check=True),
+                BoardCell(0, 1, "NORMAL", "衣服", 5, has_check=False),
+                empty_count=10,
+            ),
+            orders=orders,
+        )
+        assert plan_disjoint_merge_wave(state_two, cfg) == ()
+
+        # 有 3 件 5 级衣服（1 件绿勾留给订单 0，2 件未勾富余）-> 保留绿勾件，仅合并 2 件富余出救生衣(Lv6)
+        state_three = WorkshopBoardState(
+            cells=_board(
+                BoardCell(0, 0, "NORMAL", "衣服", 5, has_check=True),
+                BoardCell(0, 1, "NORMAL", "衣服", 5, has_check=False),
+                BoardCell(0, 2, "NORMAL", "衣服", 5, has_check=False),
+                empty_count=10,
+            ),
+            orders=orders,
+        )
+        wave = plan_disjoint_merge_wave(state_three, cfg)
+        assert len(wave) == 1
+        assert wave[0].src == (0, 1)
+        assert wave[0].dst == (0, 2)
+        assert (wave[0].result_name, wave[0].result_level) == ("救生衣", 6)
+
+    def test_ignores_fourth_offscreen_order_and_never_merges_above_target_level(self) -> None:
+        cfg = WorkshopSolverConfig(auto_compose=True)
+        # 前 3 条可见订单只要求布匹(Lv3)；第 4 条（tray_index=3）不可见订单才要救生衣(Lv6)
+        state = WorkshopBoardState(
+            cells=_board(
+                BoardCell(0, 0, "NORMAL", "布匹", 3),
+                BoardCell(0, 1, "NORMAL", "布匹", 3),
+                BoardCell(1, 0, "NORMAL", "衣服", 5),
+                BoardCell(1, 1, "NORMAL", "衣服", 5),
+                empty_count=10,
+            ),
+            orders=(
+                WorkshopOrder(tray_index=0, items=(OrderItem("布匹", 3, checked=False),)),
+                WorkshopOrder(tray_index=1, items=(OrderItem("鱼丸", 4, checked=False),)),
+                WorkshopOrder(tray_index=2, items=(OrderItem("淡水", 2, checked=False),)),
+                WorkshopOrder(tray_index=3, items=(OrderItem("救生衣", 6, checked=False),)),
+            ),
+        )
+        # 布匹已达 Lv3 且不可超过目标等级；第 4 条订单不可见 -> 衣服也不得合出 6 级
+        assert plan_disjoint_merge_wave(state, cfg) == ()
+
+    def test_byproduct_and_non_target_keep_two_policy_and_safety_caps(self) -> None:
+        cfg = WorkshopSolverConfig(auto_compose=True)
+
+        # 1. 非目标副产/水/主产数量 <= 2 且空位 > 4 -> 原样保留不合
+        state_keep = WorkshopBoardState(
+            cells=_board(
+                BoardCell(0, 0, "NORMAL", "鱼皮", 1),
+                BoardCell(0, 1, "NORMAL", "鱼皮", 1),
+                BoardCell(1, 0, "NORMAL", "粗纸", 1),
+                BoardCell(1, 1, "NORMAL", "粗纸", 1),
+                BoardCell(2, 0, "NORMAL", "海水混合物", 1),
+                BoardCell(2, 1, "NORMAL", "海水混合物", 1),
+                BoardCell(3, 0, "NORMAL", "鱼", 1),
+                BoardCell(3, 1, "NORMAL", "鱼", 1),
+                empty_count=8,
+            ),
+            orders=(),
+        )
+        assert plan_disjoint_merge_wave(state_keep, cfg) == ()
+
+        # 2. 同条副产链路超过 2 个（3 个鱼皮 + 2 个鱼露 = 5）且空位宽裕 -> 仅按最低阶两两归并至剩余 <= 2
+        state_over_two = WorkshopBoardState(
+            cells=_board(
+                BoardCell(0, 0, "NORMAL", "鱼皮", 1),
+                BoardCell(0, 1, "NORMAL", "鱼皮", 1),
+                BoardCell(0, 2, "NORMAL", "鱼皮", 1),
+                empty_count=8,
+            ),
+            orders=(),
+        )
+        wave_over = plan_disjoint_merge_wave(state_over_two, cfg)
+        assert len(wave_over) == 1
+        assert (wave_over[0].item_name, wave_over[0].result_name, wave_over[0].result_level) == (
+            "鱼皮",
+            "鱼露",
+            2,
+        )
+
+        # 3. 盘面空位 <= 4 格时，数量 <= 2 也允许低阶归并腾格，但严守副产/水 <= 3 级、主产 <= 5 级安全封顶
+        state_tight_caps = WorkshopBoardState(
+            cells=_board(
+                # 允许归并（< 3 级）
+                BoardCell(0, 0, "NORMAL", "鱼皮", 1),
+                BoardCell(0, 1, "NORMAL", "鱼皮", 1),
+                # 禁止越过安全封顶（副产 3 级、水系 3 级、主产 5 级）
+                BoardCell(1, 0, "NORMAL", "鱼油", 3),
+                BoardCell(1, 1, "NORMAL", "鱼油", 3),
+                BoardCell(2, 0, "NORMAL", "净化水", 3),
+                BoardCell(2, 1, "NORMAL", "净化水", 3),
+                BoardCell(3, 0, "NORMAL", "烤鱼丸", 5),
+                BoardCell(3, 1, "NORMAL", "烤鱼丸", 5),
+                empty_count=4,
+            ),
+            orders=(),
+        )
+        wave_tight = plan_disjoint_merge_wave(state_tight_caps, cfg)
+        assert len(wave_tight) == 1
+        assert wave_tight[0].item_name == "鱼皮"
+        assert wave_tight[0].result_name == "鱼露"
+
+    def test_max_one_lv5_seawater_filter_cap_even_within_single_wave(self) -> None:
+        cfg = WorkshopSolverConfig(auto_compose=True)
+
+        # 盘面 0 个 5 级海水过滤器，但有 4 个 4 级海水提取器 -> 单波也最多合出 1 个 5 级过滤器
+        state_four_lv4 = WorkshopBoardState(
+            cells=_board(
+                BoardCell(0, 0, "NORMAL", "海水提取器", 4),
+                BoardCell(0, 1, "NORMAL", "海水提取器", 4),
+                BoardCell(0, 2, "NORMAL", "海水提取器", 4),
+                BoardCell(0, 3, "NORMAL", "海水提取器", 4),
+                empty_count=10,
+            ),
+            orders=(WorkshopOrder(tray_index=0, items=(OrderItem("海藻水", 5, checked=False),)),),
+        )
+        wave = plan_disjoint_merge_wave(state_four_lv4, cfg)
+        assert len(wave) == 1
+        assert wave[0].result_name == "海水过滤器"
+        assert wave[0].result_level == 5
+
+        # 盘面已有 1 个 5 级海水过滤器 -> 禁止再把两个 4 级海水提取器合成第二个
+        state_already_one = WorkshopBoardState(
+            cells=_board(
+                BoardCell(4, 4, "PRODUCER", "海水过滤器", 5, has_lightning=True),
+                BoardCell(0, 0, "NORMAL", "海水提取器", 4),
+                BoardCell(0, 1, "NORMAL", "海水提取器", 4),
+                empty_count=3,
+            ),
+            orders=(WorkshopOrder(tray_index=0, items=(OrderItem("海藻水", 5, checked=False),)),),
+        )
+        assert plan_disjoint_merge_wave(state_already_one, cfg) == ()
+
+    def test_cobweb_unlock_priority_disjoint_coords_and_blacklist_exclusion(self) -> None:
+        cfg = WorkshopSolverConfig(auto_compose=True, use_coins=True, coin_level=5)
+
+        state = WorkshopBoardState(
+            cells=_board(
+                # 可直接解锁网状格（布匹 Lv3），但 (0,0)->(2,0) 已在失败黑名单，需自动改用 (0,1)->(2,0)
+                BoardCell(0, 0, "NORMAL", "布匹", 3),
+                BoardCell(0, 1, "NORMAL", "布匹", 3),
+                BoardCell(2, 0, "COBWEB", "布匹", 3),
+                # 3 个 1 级鱼用于鱼丸(Lv4)目标，且 (1,0)-(1,1) 黑名单 -> 应配对 (1,0)-(1,2)
+                BoardCell(1, 0, "NORMAL", "鱼", 1),
+                BoardCell(1, 1, "NORMAL", "鱼", 1),
+                BoardCell(1, 2, "NORMAL", "鱼", 1),
+                # 2 个 4 级家园币可合到 5 级，2 个 5 级家园币绝不合并
+                BoardCell(3, 0, "CONSUMABLE", "一叠家园币", 4),
+                BoardCell(3, 1, "CONSUMABLE", "一叠家园币", 4),
+                BoardCell(4, 0, "CONSUMABLE", "5级家园币", 5),
+                BoardCell(4, 1, "CONSUMABLE", "5级家园币", 5),
+                empty_count=10,
+            ),
+            orders=(WorkshopOrder(tray_index=0, items=(OrderItem("鱼丸", 4, checked=False),)),),
+            failed_merges=frozenset({((0, 0), (2, 0)), ((1, 0), (1, 1))}),
+        )
+        wave = plan_disjoint_merge_wave(state, cfg)
+
+        # 校验所有坐标严格互不重叠
+        touched: list[tuple[int, int]] = []
+        for step in wave:
+            touched.append(step.src)
+            touched.append(step.dst)
+            assert (step.src, step.dst) not in state.failed_merges
+        assert len(touched) == len(set(touched))
+
+        # 首个动作必须是网状格解锁，且绕开黑名单对 (0,0)->(2,0)
+        assert wave[0].unlocks_cobweb is True
+        assert (wave[0].src, wave[0].dst) == ((0, 1), (2, 0))
+
+        # 鱼系合并绕开黑名单对 (1,0)-(1,1)，配对 (1,0)-(1,2)
+        fish_steps = [s for s in wave if s.item_name == "鱼"]
+        assert len(fish_steps) == 1
+        assert {fish_steps[0].src, fish_steps[0].dst} == {(1, 0), (1, 2)}
+
+        # 4 级家园币合出 5 级家园币，5 级家园币不被合并
+        coin_steps = [s for s in wave if "家园币" in s.item_name]
+        assert len(coin_steps) == 1
+        assert (coin_steps[0].level, coin_steps[0].result_level) == (4, 5)
+
+
+class TestPlanBurstTap:
+    def test_burst_count_bounded_by_deficit_empty_spendable_stamina_and_cap(self) -> None:
+        # 目标 烤鱼(Lv6) 缺口 32，常规生成器单批上限 18
+        base_cells = _board(
+            BoardCell(0, 0, "PRODUCER", "咸鱼风干机", 5, has_lightning=True),
+            empty_count=30,
+        )
+        order = (WorkshopOrder(tray_index=0, items=(OrderItem("烤鱼", 6, checked=False),)),)
+
+        # 1. 受单批常规上限 18 约束
+        act_cap = plan_burst_tap(
+            WorkshopBoardState(cells=base_cells, orders=order, stamina=100),
+            WorkshopSolverConfig(auto_compose=True, stamina_reserve=0),
+        )
+        assert act_cap is not None
+        assert act_cap.taps == 18
+        assert act_cap.producer_coord == (0, 0)
+        assert act_cap.is_consumable_producer is False
+
+        # 2. 受盘面空位数 5 约束
+        few_empty = _board(
+            BoardCell(0, 0, "PRODUCER", "咸鱼风干机", 5, has_lightning=True),
+            empty_count=5,
+        )
+        act_empty = plan_burst_tap(
+            WorkshopBoardState(cells=few_empty, orders=order, stamina=100),
+            WorkshopSolverConfig(auto_compose=True, stamina_reserve=0),
+        )
+        assert act_empty is not None
+        assert act_empty.taps == 5
+
+        # 3. 受距离 staminaReserve 的可消耗体力余额约束（200 - 199 = 1）
+        act_reserve_one = plan_burst_tap(
+            WorkshopBoardState(cells=base_cells, orders=order, stamina=200),
+            WorkshopSolverConfig(auto_compose=True, stamina_reserve=199),
+        )
+        assert act_reserve_one is not None
+        assert act_reserve_one.taps == 1
+
+        # 4. 体力已降至 staminaReserve -> 阻断耗体产出
+        assert (
+            plan_burst_tap(
+                WorkshopBoardState(cells=base_cells, orders=order, stamina=50),
+                WorkshopSolverConfig(auto_compose=True, stamina_reserve=50),
+            )
+            is None
+        )
+
+        # 5. 受目标 1 级缺口约束（鱼饼 Lv3 缺口 4，已有 1 个 鱼 Lv1 -> 缺口 3）
+        small_deficit_cells = _board(
+            BoardCell(0, 0, "PRODUCER", "咸鱼风干机", 5, has_lightning=True),
+            BoardCell(0, 1, "NORMAL", "鱼", 1),
+            empty_count=20,
+        )
+        act_def = plan_burst_tap(
+            WorkshopBoardState(
+                cells=small_deficit_cells,
+                orders=(WorkshopOrder(tray_index=0, items=(OrderItem("鱼饼", 3, checked=False),)),),
+                stamina=100,
+            ),
+            WorkshopSolverConfig(auto_compose=True),
+        )
+        assert act_def is not None
+        assert act_def.taps == 3
+
+    def test_water_order_auto_rebuilds_lv5_filter_then_taps_consumable_filter_conservatively(
+        self,
+    ) -> None:
+        order = (WorkshopOrder(tray_index=0, items=(OrderItem("海藻水", 5, checked=False),)),)
+        cfg = WorkshopSolverConfig(auto_compose=True)
+
+        # 无 5 级海水过滤器 -> 自动切换点击简易打捞网补造 1 个 5 级海水过滤器（缺口 16）
+        state_no_filter = WorkshopBoardState(
+            cells=_board(
+                BoardCell(0, 0, "PRODUCER", "简易打捞网", 5, has_lightning=True),
+                empty_count=25,
+            ),
+            orders=order,
+            stamina=100,
+        )
+        act_build = plan_burst_tap(state_no_filter, cfg)
+        assert act_build is not None
+        assert act_build.producer_name == "简易打捞网"
+        assert act_build.target_chain == "filter"
+        assert act_build.target_item == "海水过滤器"
+        assert act_build.target_level == 5
+        assert act_build.taps == 16
+        assert act_build.is_consumable_producer is False
+
+        # 已有 5 级海水过滤器 -> 点击海水过滤器产水，且受消耗型次级生成器保守上限 10 约束
+        state_with_filter = WorkshopBoardState(
+            cells=_board(
+                BoardCell(0, 0, "PRODUCER", "简易打捞网", 5, has_lightning=True),
+                BoardCell(1, 0, "PRODUCER", "海水过滤器", 5, has_lightning=True),
+                empty_count=25,
+            ),
+            orders=order,
+            stamina=100,
+        )
+        act_water = plan_burst_tap(state_with_filter, cfg)
+        assert act_water is not None
+        assert act_water.producer_name == "海水过滤器"
+        assert act_water.target_chain == "water"
+        assert act_water.taps == 10
+        assert act_water.is_consumable_producer is True
+
+    def test_never_spends_stamina_for_byproducts_or_offscreen_orders_and_skips_cooldown_producers(
+        self,
+    ) -> None:
+        cfg = WorkshopSolverConfig(auto_compose=True)
+
+        # 仅有副产物订单（鱼油胶囊 Lv7）时绝不主动消耗体力刷副产物
+        state_byproduct_only = WorkshopBoardState(
+            cells=_board(
+                BoardCell(0, 0, "PRODUCER", "咸鱼风干机", 5, has_lightning=True),
+                empty_count=15,
+            ),
+            orders=(WorkshopOrder(tray_index=0, items=(OrderItem("鱼油胶囊", 7, checked=False),)),),
+            stamina=100,
+        )
+        assert plan_burst_tap(state_byproduct_only, cfg) is None
+
+        # 第 1 个生成器冷却中，自动切换到第 2 个未冷却的同系生成器，并优先按最小缺口选择订单目标
+        state_multi = WorkshopBoardState(
+            cells=_board(
+                BoardCell(0, 0, "PRODUCER", "咸鱼风干机", 5, has_lightning=True, on_cooldown=True),
+                BoardCell(0, 1, "PRODUCER", "鱼桶", 4, has_lightning=True, on_cooldown=False),
+                BoardCell(1, 0, "PRODUCER", "线团", 5, has_lightning=True, on_cooldown=False),
+                empty_count=20,
+            ),
+            orders=(
+                WorkshopOrder(tray_index=0, items=(OrderItem("衣服", 5, checked=False),)),  # 缺口 16
+                WorkshopOrder(tray_index=1, items=(OrderItem("鱼饼", 3, checked=False),)),  # 缺口 4
+                WorkshopOrder(tray_index=2, items=(OrderItem("生鱼片", 2, checked=True),)),  # 已满足
+                WorkshopOrder(tray_index=3, items=(OrderItem("碎布", 1, checked=False),)),  # 第4条不可见
+            ),
+            stamina=100,
+        )
+        act = plan_burst_tap(state_multi, cfg)
+        assert act is not None
+        assert act.producer_coord == (0, 1)
+        assert act.producer_name == "鱼桶"
+        assert act.target_item == "鱼饼"
+        assert act.taps == 4
+
+        # 无任何订单但有已露出可解锁的非副产网状格（如 木板 Lv3 缺口 4）-> 为网状格产出
+        state_cobweb_goal = WorkshopBoardState(
+            cells=_board(
+                BoardCell(0, 0, "PRODUCER", "扳手", 5, has_lightning=True),
+                BoardCell(2, 2, "COBWEB", "木板", 3),
+                empty_count=10,
+            ),
+            orders=(),
+            stamina=50,
+        )
+        act_web = plan_burst_tap(state_cobweb_goal, cfg)
+        assert act_web is not None
+        assert act_web.producer_name == "扳手"
+        assert act_web.target_chain == "wood_main"
+        assert act_web.target_item == "木板"
+        assert act_web.taps == 4
+
+
+class TestPlanNextActionAndConsumables:
+    def test_submit_order_priority_and_independence_from_auto_compose_and_stamina_reserve(
+        self,
+    ) -> None:
+        state = WorkshopBoardState(
+            cells=_board(
+                BoardCell(0, 0, "NORMAL", "鱼", 1),
+                BoardCell(0, 1, "NORMAL", "鱼", 1),
+                empty_count=0,
+            ),
+            orders=(
+                WorkshopOrder(tray_index=0, items=(OrderItem("鱼", 1, checked=True),), reward=30, ready=True),
+                WorkshopOrder(tray_index=3, items=(OrderItem("生鱼片", 2, checked=True),), reward=99, ready=True),
+            ),
+            stamina=0,
+        )
+
+        # 即使 autoCompose=False、体力=0、空位=0，只要 submitOrders=True 仍优先交单
+        plan = plan_next_action(
+            state,
+            WorkshopSolverConfig(auto_compose=False, submit_orders=True, stamina_reserve=50),
+        )
+        assert plan.kind == "submit_order"
+        assert plan.submit_order is not None
+        assert plan.submit_order.tray_index == 0
+        assert plan.submit_order.reward == 30
+
+        # submitOrders=False 时绝不交单；仅第 4 条（tray=3）就绪时也绝不交单
+        plan_no_submit = plan_next_action(
+            state,
+            WorkshopSolverConfig(auto_compose=False, submit_orders=False),
+        )
+        assert plan_no_submit.kind == "noop"
+
+        only_offscreen = WorkshopBoardState(
+            cells=_board(empty_count=5),
+            orders=(
+                WorkshopOrder(tray_index=0, items=(OrderItem("鱼", 1, checked=False),), ready=False),
+                WorkshopOrder(tray_index=1, items=(OrderItem("淡水", 2, checked=False),), ready=False),
+                WorkshopOrder(tray_index=2, items=(OrderItem("碎布", 1, checked=False),), ready=False),
+                WorkshopOrder(tray_index=3, items=(OrderItem("烤鱼", 6, checked=True),), reward=88, ready=True),
+            ),
+            stamina=0,
+        )
+        assert (
+            plan_next_action(
+                only_offscreen,
+                WorkshopSolverConfig(auto_compose=False, submit_orders=True),
+            ).kind
+            == "noop"
+        )
+
+    def test_stamina_reserve_blocks_spawning_but_still_runs_zero_stamina_merges(self) -> None:
+        cfg = WorkshopSolverConfig(auto_compose=True, submit_orders=True, stamina_reserve=50)
+
+        # 体力 40 <= staminaReserve(50)，但盘面有 0 体力目标合并（鱼+鱼->生鱼片）-> 正常执行合并
+        state_can_merge = WorkshopBoardState(
+            cells=_board(
+                BoardCell(0, 0, "PRODUCER", "咸鱼风干机", 5, has_lightning=True),
+                BoardCell(0, 1, "NORMAL", "鱼", 1),
+                BoardCell(0, 2, "NORMAL", "鱼", 1),
+                empty_count=10,
+            ),
+            orders=(WorkshopOrder(tray_index=0, items=(OrderItem("生鱼片", 2, checked=False),)),),
+            stamina=40,
+        )
+        plan_merge = plan_next_action(state_can_merge, cfg)
+        assert plan_merge.kind == "merge_wave"
+        assert plan_merge.merge_wave is not None
+        assert len(plan_merge.merge_wave.steps) == 1
+
+        # 合并完毕无可合对且体力 40 <= 50 -> 阻断耗体产出，安全 noop(stamina_reserved=True)
+        state_after_merge = WorkshopBoardState(
+            cells=_board(
+                BoardCell(0, 0, "PRODUCER", "咸鱼风干机", 5, has_lightning=True),
+                BoardCell(0, 1, "NORMAL", "生鱼片", 2),
+                empty_count=11,
+            ),
+            orders=(WorkshopOrder(tray_index=0, items=(OrderItem("鱼饼", 3, checked=False),)),),
+            stamina=40,
+        )
+        plan_reserved = plan_next_action(state_after_merge, cfg)
+        assert plan_reserved.kind == "noop"
+        assert plan_reserved.noop is not None
+        assert plan_reserved.noop.stamina_reserved is True
+
+    def test_use_coins_and_use_stamina_bottles_thresholds_and_one_by_one_semantics(self) -> None:
+        # 1. useCoins=True, coinLevel=4 -> 仅使用 >= 4 级的家园币，3 级不使用
+        state_coins = WorkshopBoardState(
+            cells=_board(
+                BoardCell(0, 0, "CONSUMABLE", "3级家园币", 3),
+                BoardCell(0, 1, "CONSUMABLE", "一叠家园币", 4),
+                empty_count=10,
+            ),
+            stamina=150,
+        )
+        assert (
+            plan_consumable_use(
+                state_coins, WorkshopSolverConfig(use_coins=False, coin_level=4)
+            )
+            is None
+        )
+        use_coin = plan_consumable_use(
+            state_coins, WorkshopSolverConfig(use_coins=True, coin_level=4)
+        )
+        assert use_coin is not None
+        assert (use_coin.consumable_kind, use_coin.coord, use_coin.level) == ("coin", (0, 1), 4)
+
+        # 2. useStaminaBottles=True, bottleLevel=5 -> 仅体力 < 200 才触发，且每次仅返回 1 瓶
+        bottles_cells = _board(
+            BoardCell(1, 0, "CONSUMABLE", "5级体力瓶", 5),
+            BoardCell(1, 1, "CONSUMABLE", "5级体力瓶", 5),
+            BoardCell(1, 2, "CONSUMABLE", "4级体力瓶", 4),
+            empty_count=10,
+        )
+        cfg_bottle = WorkshopSolverConfig(
+            auto_compose=True, use_stamina_bottles=True, bottle_level=5
+        )
+        # 体力 199 < 200 -> 逐瓶使用 1 瓶
+        plan_199 = plan_next_action(
+            WorkshopBoardState(cells=bottles_cells, stamina=199), cfg_bottle
+        )
+        assert plan_199.kind == "use_consumable"
+        assert plan_199.use_consumable is not None
+        assert plan_199.use_consumable.consumable_kind == "stamina_bottle"
+        assert plan_199.use_consumable.level == 5
+
+        # 体力 200 / 240 / None -> 绝不使用体力瓶
+        assert (
+            plan_consumable_use(
+                WorkshopBoardState(cells=bottles_cells, stamina=200), cfg_bottle
+            )
+            is None
+        )
+        assert (
+            plan_consumable_use(
+                WorkshopBoardState(cells=bottles_cells, stamina=240), cfg_bottle
+            )
+            is None
+        )
+        assert (
+            plan_consumable_use(
+                WorkshopBoardState(cells=bottles_cells, stamina=None), cfg_bottle
+            )
+            is None
+        )
+        # 开关关闭 -> 即使体力 10 也绝不使用
+        assert (
+            plan_consumable_use(
+                WorkshopBoardState(cells=bottles_cells, stamina=10),
+                WorkshopSolverConfig(use_stamina_bottles=False, bottle_level=1),
+            )
+            is None
+        )
+
+    def test_full_board_deadlock_with_zero_empty_cells_never_emits_sell_or_delete(self) -> None:
+        cfg = WorkshopSolverConfig(
+            auto_compose=True,
+            submit_orders=True,
+            use_coins=True,
+            coin_level=5,
+            use_stamina_bottles=True,
+            bottle_level=5,
+        )
+
+        # 0 空位，有 2 件 5 级衣服（受安全封顶保护禁合）与 2 件 3 级鱼油（副产封顶禁合）、无就绪订单、无达标道具 -> 判定满盘死锁
+        deadlock_state = WorkshopBoardState(
+            cells=_board(
+                BoardCell(0, 0, "PRODUCER", "咸鱼风干机", 5, has_lightning=True),
+                BoardCell(0, 1, "NORMAL", "衣服", 5),
+                BoardCell(0, 2, "NORMAL", "衣服", 5),
+                BoardCell(0, 3, "NORMAL", "鱼油", 3),
+                BoardCell(0, 4, "NORMAL", "鱼油", 3),
+                BoardCell(0, 5, "CONSUMABLE", "一叠家园币", 4),
+                BoardCell(0, 6, "BUBBLE", "时间泡泡", 1),
+                empty_count=0,
+            ),
+            orders=(WorkshopOrder(tray_index=0, items=(OrderItem("烤鱼", 6, checked=False),)),),
+            stamina=100,
+        )
+        plan = plan_next_action(deadlock_state, cfg)
+        assert plan.kind == "deadlock"
+        assert plan.deadlock is not None
+        assert plan.deadlock.empty_cells == 0
+
+        # 同样 0 空位，但存在 1 个达标 5 级家园币 -> 先使用道具腾格，不误判死锁
+        recoverable_state = WorkshopBoardState(
+            cells=_board(
+                BoardCell(0, 0, "PRODUCER", "咸鱼风干机", 5, has_lightning=True),
+                BoardCell(0, 1, "NORMAL", "衣服", 5),
+                BoardCell(0, 2, "NORMAL", "衣服", 5),
+                BoardCell(0, 3, "CONSUMABLE", "5级家园币", 5),
+                empty_count=0,
+            ),
+            orders=(),
+            stamina=100,
+        )
+        plan_rec = plan_next_action(recoverable_state, cfg)
+        assert plan_rec.kind == "use_consumable"
+        assert plan_rec.use_consumable is not None
+        assert plan_rec.use_consumable.coord == (0, 3)
+
+    def test_all_producers_on_cooldown_reports_temporary_noop_and_config_parses_desired_config(
+        self,
+    ) -> None:
+        cfg = WorkshopSolverConfig.from_desired_config(
+            {
+                "island": {
+                    "homeland": {
+                        "enabled": True,
+                        "workshop": {
+                            "enabled": True,
+                            "autoCompose": True,
+                            "staminaReserve": 25,
+                            "submitOrders": True,
+                            "useStaminaBottles": True,
+                            "bottleLevel": 4,
+                            "useCoins": True,
+                            "coinLevel": 3,
+                        },
+                    }
+                }
+            }
+        )
+        assert cfg.auto_compose is True
+        assert cfg.stamina_reserve == 25
+        assert cfg.submit_orders is True
+        assert cfg.use_stamina_bottles is True
+        assert cfg.bottle_level == 4
+        assert cfg.use_coins is True
+        assert cfg.coin_level == 3
+
+        state_cd = WorkshopBoardState(
+            cells=_board(
+                BoardCell(0, 0, "PRODUCER", "咸鱼风干机", 5, has_lightning=True, on_cooldown=True),
+                empty_count=10,
+            ),
+            orders=(WorkshopOrder(tray_index=0, items=(OrderItem("鱼丸", 4, checked=False),)),),
+            stamina=80,
+        )
+        plan_cd = plan_next_action(state_cd, cfg)
+        assert plan_cd.kind == "noop"
+        assert plan_cd.noop is not None
+        assert plan_cd.noop.all_producers_on_cooldown is True
+
+    def test_surplus_pieces_at_satisfied_order_level_never_over_merge_and_wood_coral_work_end_to_end(
+        self,
+    ) -> None:
+        cfg = WorkshopSolverConfig(auto_compose=True)
+
+        # 订单 0 要布匹(Lv3)，即使盘面有 3 个布匹(Lv3) 且空位 <= 4，也不得把富余布匹合到高于目标的 Lv4 隔热棉
+        state_surplus = WorkshopBoardState(
+            cells=_board(
+                BoardCell(0, 0, "NORMAL", "布匹", 3, has_check=True),
+                BoardCell(0, 1, "NORMAL", "布匹", 3),
+                BoardCell(0, 2, "NORMAL", "布匹", 3),
+                empty_count=3,
+            ),
+            orders=(WorkshopOrder(tray_index=0, items=(OrderItem("布匹", 3, checked=True),)),),
+        )
+        assert plan_disjoint_merge_wave(state_surplus, cfg) == ()
+
+        # 珊瑚与珠宝体系：1 级小海螺网状格可经珊瑚礁连点 1 次产出
+        state_coral = WorkshopBoardState(
+            cells=_board(
+                BoardCell(0, 0, "PRODUCER", "珊瑚礁", 5, has_lightning=True),
+                BoardCell(7, 4, "COBWEB", "小海螺", 1),
+                empty_count=10,
+            ),
+            orders=(),
+            stamina=30,
+        )
+        plan_coral = plan_next_action(state_coral, cfg)
+        assert plan_coral.kind == "burst_tap"
+        assert plan_coral.burst_tap is not None
+        assert (
+            plan_coral.burst_tap.producer_name,
+            plan_coral.burst_tap.target_chain,
+            plan_coral.burst_tap.taps,
+        ) == ("珊瑚礁", "coral_main", 1)
+
+        # 木工副产玩具链：严格受 <= 3 级封顶（2 个 3 级鱼皮风筝即使空位 <= 4 也不合出 4 级海洋球）
+        state_toy = WorkshopBoardState(
+            cells=_board(
+                BoardCell(0, 0, "NORMAL", "鱼皮风筝", 3),
+                BoardCell(0, 1, "NORMAL", "鱼皮风筝", 3),
+                empty_count=2,
+            ),
+            orders=(),
+        )
+        assert plan_disjoint_merge_wave(state_toy, cfg) == ()
+
+
+
+
+

@@ -31,6 +31,7 @@ from backend.vision.calibration import (
     _issue_verified_anchor_proof,
     crop_ref,
 )
+from backend.vision.homeland_safety import HomelandSafetyContextMixin
 from backend.vision.ports import (
     FloaterDetection,
     HudAnchorCheckResult,
@@ -427,8 +428,8 @@ class FloaterDetector:
 # ---------------------------------------------------------------------------
 
 
-class OpenCVVisionPipeline(WorldSafetyContextMixin):
-    """实现 VisionPipeline Protocol 的零 PyObjC 混合 OpenCV 视觉识别管线（含世界/海图强上下文证明签发）。"""
+class OpenCVVisionPipeline(WorldSafetyContextMixin, HomelandSafetyContextMixin):
+    """实现 VisionPipeline Protocol 的零 PyObjC 混合 OpenCV 视觉识别管线（含世界/海图与家园工坊强上下文证明签发）。"""
 
     def __init__(
         self,

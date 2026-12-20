@@ -84,6 +84,7 @@ def test_default_module_registry_and_dynamic_capabilities_without_mvp_constant()
         "guild.order",
         "island.resident",
         "island.museum",
+        "island.homeland",
         "hero.recruit",
         "antique.recruit",
         "welfare.daily",
@@ -132,6 +133,7 @@ def test_default_module_registry_and_dynamic_capabilities_without_mvp_constant()
     assert {k for k, v in caps.items() if v == "connected"} == expected_connected
     assert {k for k, v in caps.items() if v == "partial"} == {
         "island.museum",
+        "island.homeland",
         "battle.arena",
         "battle.league",
     }
@@ -139,7 +141,7 @@ def test_default_module_registry_and_dynamic_capabilities_without_mvp_constant()
         v == "unimplemented"
         for k, v in caps.items()
         if k not in expected_connected
-        and k not in {"island.museum", "battle.arena", "battle.league"}
+        and k not in {"island.museum", "island.homeland", "battle.arena", "battle.league"}
     )
 
     # build_default_capabilities("wechat_vision") 也与注册表完全一致
