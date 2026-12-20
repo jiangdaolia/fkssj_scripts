@@ -617,9 +617,9 @@ async def test_real_engine_zero_mock_pollution_on_rebind_capabilities_and_card_p
             assert len(caps) == 25
             assert caps["登录与连接"] == "connected"
             assert caps["资源"] == "connected"
-            assert caps["工厂"] == "connected"
-            assert caps["农田"] == "connected"
-            assert caps["福利"] == "connected"
+            assert caps["工厂"] == "partial"
+            assert caps["农田"] == "partial"
+            assert caps["福利"] == "partial"
             assert caps["世界"] == "unimplemented"
             assert caps["聊天"] == "unimplemented"
             assert caps["英雄"] == "unimplemented"

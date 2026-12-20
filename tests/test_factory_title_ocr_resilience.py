@@ -384,3 +384,114 @@ def test_open_start_factory_common_recaptures_live_toast_and_preserves_offline_r
     ]
     assert window_off.capture_count == 2
     assert clock_off.total_slept_s == pytest.approx(0.0)
+
+
+def test_step_once_recaptures_across_multiple_frames_for_persistent_loot_banner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """实机连续多条收获横幅遮挡标题（如 `农作董膏文 4级` 滞留 1.5~2s）时，多轮 0.5s 复拍等待飘散后成功识别。"""
+    bgr = _blank_ref_bgr()
+    ctx, proj, clock, window = _build_nav_ctx(
+        live_clock=True,
+        use_offline_frames_window=False,
+        frame_seq=[
+            ("f_banner_1", bgr),
+            ("f_banner_2", bgr),
+            ("f_banner_3", bgr),
+            ("f_clear", bgr),
+        ],
+        ocr_by_frame={
+            "f_banner_1": [OcrLine("农作董膏文 4级", 0.85)],
+            "f_banner_2": [OcrLine("魚骨x1", 0.88)],
+            "f_banner_3": [OcrLine("农作董膏文 4级", 0.85)],
+            "f_clear": [OcrLine("农作物厨房 4级", 0.96)],
+        },
+    )
+    monkeypatch.setattr(fac, "_step_factory_ring_common", lambda *_a, **_kw: True)
+    monkeypatch.setattr(fac, "_dismiss_shortage_modal_fac", lambda *_a, **_kw: False)
+
+    init_frame = CapturedFrame(frame_bgr=bgr, timestamp_s=0.0, frame_id="f_init")
+    nav = _FactoryRingNavigator(
+        ctx,
+        initial_frame=init_frame,
+        initial_building="切鱼厂",
+        initial_level=5,
+        initial_raw_title="切鱼厂 5级",
+        loop_direction="prev",
+        proj=proj,
+    )
+
+    assert nav.step_once(claim_before_leave=False) is True
+    assert nav.building == "农作物厨房"
+    assert nav.level == 4
+    assert nav.raw_title == "农作物厨房 4级"
+    assert nav.frame.frame_id == "f_clear"
+    assert window.capture_count == 4
+    assert clock.total_slept_s == pytest.approx(1.5)
+
+
+@pytest.mark.asyncio
+async def test_factory_produce_enter_retries_with_forced_camera_reset_when_cached_reset_misses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """当 `_STAGE1_CAMERA_RESET_KEY` 缓存为 True 导致首次进厂点空（OCR=''）时，
+    FactoryProduceTask.enter 必须强制清零缓存、补做装备厂镜头复位并成功二次进场，避免误降级。"""
+    bgr = _blank_ref_bgr()
+    cfg = {
+        "island": {
+            "factory": {
+                "enabled": True,
+                "gain": True,
+                "produce": True,
+                "disabledFactories": [],
+            }
+        }
+    }
+    bundle = build_offline_platform_ports(
+        frames=[("f_hud", bgr)],
+        template_store=VisionTemplateStore(),
+        start_wall_ms=1_766_000_000_000,
+    )
+    proj = project_scheduling_config(cfg)
+    ctx = CycleContext.for_snapshot(
+        account_id=1,
+        epoch="ep_cam_retry",
+        desired_config=cfg,
+        projection=proj,
+        sink=None,  # type: ignore[arg-type]
+        now_ms=1_766_000_000_000,
+        daily_ledger={},
+        runtime_state={},
+        ports=bundle.ports,
+    ).to_task_context(module_id="island.factory")
+    ctx.set_module_output(fac._STAGE1_CAMERA_RESET_KEY, True)
+
+    reset_calls: list[str] = []
+    open_calls: list[str] = []
+
+    def _fake_reset(c: Any) -> None:
+        if c.get_module_output(fac._STAGE1_CAMERA_RESET_KEY):
+            return
+        reset_calls.append("forced_reset")
+        c.set_module_output(fac._STAGE1_CAMERA_RESET_KEY, True)
+
+    def _fake_open(_c: Any, *, stage_prefix: str) -> tuple[CapturedFrame, str | None, int | None, str]:
+        open_calls.append(stage_prefix)
+        if len(open_calls) == 1:
+            return CapturedFrame(frame_bgr=bgr, timestamp_s=0.0, frame_id="f_miss"), None, None, ""
+        return (
+            CapturedFrame(frame_bgr=bgr, timestamp_s=1.0, frame_id="f_hit"),
+            "金属厂",
+            5,
+            "金属厂 5级",
+        )
+
+    monkeypatch.setattr(fac, "_ensure_stage1_camera_reset_fac", _fake_reset)
+    monkeypatch.setattr(fac, "_open_start_factory_common", _fake_open)
+
+    task = fac.FactoryProduceTask()
+    entry = await task.enter(ctx)
+    assert entry.verified is True
+    assert entry.target_name == "金属厂"
+    assert reset_calls == ["forced_reset"]
+    assert open_calls == ["task_produce", "task_produce_after_reset"]

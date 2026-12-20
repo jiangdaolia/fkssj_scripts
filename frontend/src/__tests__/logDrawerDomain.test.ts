@@ -170,6 +170,8 @@ describe('日志监控抽屉纯领域引擎与 protocol:2 双路接口契约 (lo
 
     const mockFallback = buildFallbackAccountCapabilities('mock')
     expect(Object.values(mockFallback.modules).every((v) => v === 'mock')).toBe(true)
+    expect(Object.values(mockFallback.logCards).every((v) => v === 'mock')).toBe(true)
+    expect(Object.values(mockFallback.sections).every((v) => v === 'unimplemented')).toBe(true)
 
     // 模拟运行角色：25 类全部标注「尚未实现（当前为模拟数据）」，且准确派生海商王/联盟商船独立激活状态
     const mockSnapshot = createEmptyRuntimeProjectionState()

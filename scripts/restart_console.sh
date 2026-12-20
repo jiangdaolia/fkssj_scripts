@@ -5,6 +5,13 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-8000}"
 LOG_FILE="${LOG_FILE:-$ROOT/.local/console.log}"
+CUSTOM_VENV_DIR="${VENV_DIR:-}"
+VENV_DIR="${VENV_DIR:-$ROOT/.venv}"
+if [[ "$HOST" == "0.0.0.0" || "$HOST" == "::" ]]; then
+  HEALTH_HOST="127.0.0.1"
+else
+  HEALTH_HOST="$HOST"
+fi
 
 CHECK_ONLY=0
 if [[ "${1:-}" == "--check-only" ]]; then
@@ -14,14 +21,17 @@ elif [[ -n "${1:-}" ]]; then
   exit 2
 fi
 
-if [[ -x "$ROOT/.venv/bin/python" ]]; then
-  PYTHON_BIN="$ROOT/.venv/bin/python"
+if [[ -x "$VENV_DIR/bin/python" ]]; then
+  PYTHON_BIN="$VENV_DIR/bin/python"
+elif [[ -n "$CUSTOM_VENV_DIR" ]]; then
+  echo "错误: 指定的 VENV_DIR 不包含可执行 python：$VENV_DIR/bin/python" >&2
+  exit 1
 else
   PYTHON_BIN="python3"
 fi
 
-if [[ -x "$ROOT/.venv/bin/uvicorn" ]]; then
-  UVICORN_CMD=("$ROOT/.venv/bin/uvicorn")
+if [[ -x "$VENV_DIR/bin/uvicorn" ]]; then
+  UVICORN_CMD=("$VENV_DIR/bin/uvicorn")
 else
   UVICORN_CMD=("$PYTHON_BIN" -m uvicorn)
 fi
@@ -46,10 +56,10 @@ if (( CHECK_ONLY )); then
       echo "  - PID $pid: ${cmd:-<已退出>}"
     done
   fi
-  if health_json="$(curl -fsS "http://$HOST:$PORT/api/health" 2>/dev/null)"; then
+  if health_json="$(curl -fsS "http://$HEALTH_HOST:$PORT/api/health" 2>/dev/null)"; then
     echo "健康检查: $health_json"
   else
-    echo "健康检查: http://$HOST:$PORT/api/health 不可达"
+    echo "健康检查: http://$HEALTH_HOST:$PORT/api/health 不可达"
   fi
   exit 0
 fi
@@ -128,7 +138,7 @@ for _ in $(seq 1 15); do
     exit 1
   fi
 
-  health_json="$(curl -fsS "http://$HOST:$PORT/api/health" 2>/dev/null || true)"
+  health_json="$(curl -fsS "http://$HEALTH_HOST:$PORT/api/health" 2>/dev/null || true)"
   if [[ -n "$health_json" ]]; then
     if printf '%s' "$health_json" | "$PYTHON_BIN" -c '
 import json
@@ -148,6 +158,6 @@ sys.exit(0 if runtime.get("stale") is False else 1)
   sleep 1
 done
 
-echo "错误: 等待 http://$HOST:$PORT/api/health 返回 stale=false 超时，最近日志如下：" >&2
+echo "错误: 等待 http://$HEALTH_HOST:$PORT/api/health 返回 stale=false 超时，最近日志如下：" >&2
 tail -n 60 "$LOG_FILE" >&2 || true
 exit 1

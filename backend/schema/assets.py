@@ -180,6 +180,12 @@ def load_capabilities_asset(assets_dir: Path | None = None) -> dict[str, Any]:
     return validate_capabilities_asset(_read_json_file(target_dir, "capabilities.json"))
 
 
+def load_schema_asset(assets_dir: Path | None = None) -> dict[str, Any]:
+    """独立加载只读 schema.json（供能力解析模块在未显式传入 StaticAssetBundle 时使用）。"""
+    target_dir = Path(assets_dir) if assets_dir is not None else DEFAULT_ASSETS_DIR
+    return _read_json_file(target_dir, "schema.json")
+
+
 def load_static_asset_bundle(assets_dir: Path | None = None) -> StaticAssetBundle:
     target_dir = Path(assets_dir) if assets_dir is not None else DEFAULT_ASSETS_DIR
     loaded = {name: _read_json_file(target_dir, name) for name in REQUIRED_ASSET_FILES}

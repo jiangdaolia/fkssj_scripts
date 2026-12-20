@@ -136,6 +136,10 @@ class IslandFloaterScanTask(BaseAutonomousTask):
             ("gather", "floater"),
             ("gather", "floaterCollectWhenFull"),
         ),
+        implemented_config_paths=(
+            "gather.floater",
+            "gather.floaterCollectWhenFull",
+        ),
         requires_facts=(
             FactRequirement(
                 fact_key=FACT_HUD_BASIC_MATERIALS,

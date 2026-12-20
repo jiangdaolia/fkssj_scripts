@@ -732,6 +732,54 @@ def test_rewarded_ad_welfare_card_section_and_composite_assembly(tmp_path: Path)
     assert "layout" in cards["福利"] and "alert" in welfare_layout
 
 
+def test_welfare_card_shows_12h_recheck_cooldown_and_clears_when_expired() -> None:
+    """福利卡片在 12 小时复检冷却期内展示「冷却复检 · 下次复检 HH:MM」，到期后回归「待巡检」。"""
+    from backend.engine.rewarded_ad_ledger import (
+        AD_EXHAUSTED_RECHECK_COOLDOWN_KEY,
+        AD_EXHAUSTED_RECHECK_COOLDOWN_MS,
+        build_rewarded_ad_card_section,
+    )
+
+    t0 = 1_797_700_000_000
+    due_ms = t0 + AD_EXHAUSTED_RECHECK_COOLDOWN_MS
+    cfg = {"welfare": {"rewardedAd": {"enabled": True}}}
+    daily_ledger = {
+        "moduleStates": {
+            "hero.adRecruit": {
+                "dailyCompleted": True,
+                "exhaustedToday": True,
+                "claimedCount": 0,
+                "dailyLimit": 3,
+                "recheckDueAtMs": due_ms,
+            }
+        }
+    }
+    rt_state = {"cooldowns": {f"hero.adRecruit:{AD_EXHAUSTED_RECHECK_COOLDOWN_KEY}": due_ms}}
+
+    sec_cooling = build_rewarded_ad_card_section(
+        None,
+        now_ms=t0 + 60_000,
+        desired_config=cfg,
+        daily_ledger=daily_ledger,
+        runtime_state=rt_state,
+    )
+    hero_cooling = next(r for r in sec_cooling["rows"] if r["taskId"] == "hero.adRecruit:claim")
+    assert hero_cooling["state"] == "冷却复检"
+    assert "下次复检" in hero_cooling["detail"]
+    assert hero_cooling["exhausted"] is True
+
+    sec_expired = build_rewarded_ad_card_section(
+        None,
+        now_ms=due_ms + 1_000,
+        desired_config=cfg,
+        daily_ledger=daily_ledger,
+        runtime_state=rt_state,
+    )
+    hero_expired = next(r for r in sec_expired["rows"] if r["taskId"] == "hero.adRecruit:claim")
+    assert hero_expired["state"] == "待巡检"
+    assert hero_expired["exhausted"] is False
+
+
 # ---------------------------------------------------------------------------
 # Slice C: AD_EXTERNAL_JUMP 零点击熔断透传、RealEngine 会话账本与 CLI --max-ads
 # ---------------------------------------------------------------------------

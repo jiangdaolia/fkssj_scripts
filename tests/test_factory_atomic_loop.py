@@ -811,7 +811,7 @@ def test_non_empty_invariants_all_four_execution_guarantees() -> None:
             "躺椅": 10,  # 家具作坊未知耗时，探测耗时 5s，令时钟流逝 5s+ 使材料厂 6s 队列自然清空
         },
         item_real_durations_s={"布匹": 0.0, "长绳": 600.0, "躺椅": 120.0},
-        initial_queues={"材料厂": [("长绳", 6.0)]},
+        initial_queues={"材料厂": [("长绳", 8.0)]},
         probe_enabled=True,
     )
     fp3 = resolve_factory_progress_state(harness3.ctx)
@@ -825,9 +825,11 @@ def test_non_empty_invariants_all_four_execution_guarantees() -> None:
 
     rep3 = _run_produce_unit(harness3, unit3, inject_stock=dict(sim3["stock"]))
     assert rep3.outcome.status is TaskOutcomeStatus.COMPLETED
-    # 材料厂在 Wave 2 到达时原队列已自然清空 -> 自动转空厂逻辑：先补满 4 件秒产布匹(46->50)，再按空厂规则排入 600s 长绳！
+    # 材料厂 Wave 1 剩余 >5s 记为非空；家具作坊先排 2 件躺椅(耗 4 布匹: 46->42)并流逝 5s+；
+    # 轮到材料厂时原队列自然清空 -> 转空厂先补满全部 8 件秒产布匹(42->50)，再排入 600s 长绳！
     mat_events = [it for b, it, _ in sim3["produce_events"] if b == "材料厂"]
-    assert mat_events == ["布匹", "布匹", "布匹", "布匹", "长绳"]
+    assert mat_events == ["布匹"] * 8 + ["长绳"]
+    assert sim3["stock"]["布匹"] == 50
     assert [it for it, _ in sim3["queues"]["材料厂"]] == ["长绳"]
     assert len(sim3["queues"]["家具作坊"]) >= 1
 

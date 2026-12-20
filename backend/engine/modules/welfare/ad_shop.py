@@ -41,10 +41,13 @@ from backend.engine.core.contracts import (
     WithdrawReason,
 )
 from backend.engine.modules._rewarded_ad_common import (
+    AD_EXHAUSTED_RECHECK_COOLDOWN_MS,
     build_guarded_rewarded_ad_card,
     build_non_success_ad_draft,
     evaluate_rewarded_ad_eligibility,
     is_still_in_rewarded_ad,
+    persist_ad_recheck_due_at_ms,
+    read_ad_recheck_due_at_ms,
     resolve_ad_player_outcome,
     sync_module_daily_state_mem,
 )
@@ -363,7 +366,7 @@ class WelfareAdShopClaimTask(BaseAutonomousTask):
         role=TaskRole.STANDALONE,
         default_tier=PriorityTier.P3,
         default_order=110,
-        finish_scope=FinishScope.DAILY,
+        finish_scope=FinishScope.CYCLE,
         preemptible=True,
         leaves_clean_hud=True,
         preempt_withdrawal_timeout_ms=90_000,
@@ -372,6 +375,12 @@ class WelfareAdShopClaimTask(BaseAutonomousTask):
             ("welfare", "rewardedAd", "enabled"),
             ("welfare", "rewardedAd", "maxPerWake"),
             ("welfare", "rewardedAd", "adShop"),
+        ),
+        implemented_config_paths=(
+            "welfare.rewardedAd.enabled",
+            "welfare.rewardedAd.maxPerWake",
+            "welfare.rewardedAd.adShop.enabled",
+            "welfare.rewardedAd.adShop.items",
         ),
     )
 
@@ -400,19 +409,20 @@ class WelfareAdShopClaimTask(BaseAutonomousTask):
 
         selected = resolve_ad_shop_selected_items(view)
         daily_state = view.get_module_daily_state(self._module_id)
-        if daily_state.get("dailyCompleted") or daily_state.get("exhaustedToday"):
+        recheck_due = read_ad_recheck_due_at_ms(view.runtime_state, self._module_id)
+        respect_recheck = True
+        if recheck_due is not None and int(view.now_ms) < recheck_due:
             sold_out_items = daily_state.get("soldOutItems")
             if isinstance(sold_out_items, list):
                 sold_set = {str(k).strip() for k in sold_out_items}
-                if all(k in sold_set for k in selected):
-                    return TaskEligibility.finished_daily("今日已勾选广告商店商品均已售完")
-            else:
-                return TaskEligibility.finished_daily("今日广告商店已领完")
+                if not all(k in sold_set for k in selected):
+                    respect_recheck = False
 
         return evaluate_rewarded_ad_eligibility(
             view,
             task_id=self.descriptor.task_id,
             module_id=self._module_id,
+            respect_recheck_cooldown=respect_recheck,
         )
 
     def _switch_to_ad_shop_and_verify(
@@ -854,25 +864,34 @@ class WelfareAdShopClaimTask(BaseAutonomousTask):
                 now_ms=end_now_ms,
             )
 
-        # 仅当全部已勾选商品正向验真为「已售完」时写入 FinishScope.DAILY
+        # 仅当全部已勾选商品正向验真为「已售完」时进入 12 小时持久化复检冷却
         if all_selected_sold_out:
             sold_snapshot = sorted(sold_out_keys)
+            next_recheck_ms = end_now_ms + AD_EXHAUSTED_RECHECK_COOLDOWN_MS
             daily_patch = {
                 "dailyCompleted": True,
                 "exhaustedToday": True,
                 "claimedCount": len(sold_snapshot),
                 "dailyLimit": len(selected_keys),
                 "soldOutItems": sold_snapshot,
+                "recheckDueAtMs": next_recheck_ms,
             }
 
-            async def _commit_daily() -> None:
+            async def _commit_recheck() -> None:
+                await persist_ad_recheck_due_at_ms(
+                    ctx,
+                    module_id=self._module_id,
+                    next_due_at_ms=next_recheck_ms,
+                )
                 if ctx.sink is not None:
                     await ctx.update_module_daily_state(self._module_id, daily_patch)
                 else:
                     sync_module_daily_state_mem(ctx, self._module_id, daily_patch)
 
-            return TaskExecutionDraft.completed(
-                finish_scope=FinishScope.DAILY,
+            return TaskExecutionDraft.waiting_schedule(
+                next_recheck_ms,
+                persistent=True,
+                wait_summary="广告商店已勾选商品本周期已售完，约 12 小时后复检",
                 claimed_made_progress=claimed_now > 0,
                 action_evidences=tuple(action_evidences),
                 daily_exhaustion=DailyExhaustionEvidence(
@@ -890,7 +909,7 @@ class WelfareAdShopClaimTask(BaseAutonomousTask):
                     "广告商店已勾选商品全部正向验真为已售完" if claimed_now == 0 else ""
                 ),
                 event=_make_event(),
-                daily_commit_fn=_commit_daily,
+                daily_commit_fn=_commit_recheck,
             )
 
         # 存在无法判类的格子且本轮无任何进展 -> 防 DAILY 假阳性，转任务降级

@@ -39,8 +39,10 @@ from backend.engine.core.contracts import (
     WithdrawReason,
 )
 from backend.engine.modules._rewarded_ad_common import (
+    AD_EXHAUSTED_RECHECK_COOLDOWN_MS,
     build_guarded_rewarded_ad_card,
     evaluate_rewarded_ad_eligibility,
+    persist_ad_recheck_due_at_ms,
     read_rewarded_ad_module_daily_state,
     resolve_ad_player_outcome,
 )
@@ -126,7 +128,7 @@ class BattleTrialAdSweepTask(BaseAutonomousTask):
         role=TaskRole.STANDALONE,
         default_tier=PriorityTier.P3,
         default_order=140,
-        finish_scope=FinishScope.DAILY,
+        finish_scope=FinishScope.CYCLE,
         preemptible=True,
         preempt_withdrawal_timeout_ms=90_000,
         leaves_clean_hud=True,
@@ -134,6 +136,11 @@ class BattleTrialAdSweepTask(BaseAutonomousTask):
             ("welfare", "rewardedAd"),
             ("welfare", "rewardedAd", "trialSweep"),
             ("battle", "trial"),
+        ),
+        implemented_config_paths=(
+            "welfare.rewardedAd.enabled",
+            "welfare.rewardedAd.maxPerWake",
+            "welfare.rewardedAd.trialSweep.enabled",
         ),
     )
 
@@ -143,13 +150,6 @@ class BattleTrialAdSweepTask(BaseAutonomousTask):
     def evaluate_eligibility(self, view: EligibilityView) -> TaskEligibility:
         if not _is_trial_ad_sweep_enabled(view.desired_config):
             return TaskEligibility.disabled("网页配置未开启试炼副本激励广告扫荡")
-
-        daily_st = _read_ad_trial_daily_state(view.daily_ledger)
-        dungeons_ex = _read_exhausted_dungeons(daily_st)
-        if bool(daily_st.get("exhaustedToday")) or all(
-            bool(dungeons_ex.get(tk, False)) for tk, _, _ in TRIAL_TAB_SPECS
-        ):
-            return TaskEligibility.finished_daily("今日三本试炼激励广告扫荡均已耗尽")
 
         return evaluate_rewarded_ad_eligibility(
             view,
@@ -213,6 +213,11 @@ class BattleTrialAdSweepTask(BaseAutonomousTask):
 
         persisted_state = ctx.get_module_daily_state(self._module_id)
         dungeons_exhausted: dict[str, bool] = _read_exhausted_dungeons(persisted_state)
+        # 若上一周期已全量耗尽（现因 12 小时复检到期重新唤醒），须重扫全部 3 本试炼页签，严禁盲信旧状态跳过
+        if bool(persisted_state.get("exhaustedToday")) or all(
+            bool(dungeons_exhausted.get(tk, False)) for tk, _, _ in TRIAL_TAB_SPECS
+        ):
+            dungeons_exhausted = {tk: False for tk, _, _ in TRIAL_TAB_SPECS}
         prior_claimed = int(persisted_state.get("claimedCount", 0) or 0)
 
         claimed_this_run = 0
@@ -228,16 +233,24 @@ class BattleTrialAdSweepTask(BaseAutonomousTask):
         unavailable_reason = ""
         aborted_early = False
 
-        async def _persist_progress(*, exhausted_all: bool, status_text: str) -> None:
+        async def _persist_progress(
+            *,
+            exhausted_all: bool,
+            status_text: str,
+            recheck_due_at_ms: int | None = None,
+        ) -> None:
             total_claimed = min(DAILY_LIMIT, prior_claimed + claimed_this_run)
+            patch: dict[str, Any] = {
+                "dungeonsExhausted": dict(dungeons_exhausted),
+                "claimedCount": total_claimed,
+                "dailyLimit": DAILY_LIMIT,
+                "exhaustedToday": exhausted_all,
+            }
+            if recheck_due_at_ms is not None:
+                patch["recheckDueAtMs"] = int(recheck_due_at_ms)
             await ctx.update_module_daily_state(
                 self._module_id,
-                {
-                    "dungeonsExhausted": dict(dungeons_exhausted),
-                    "claimedCount": total_claimed,
-                    "dailyLimit": DAILY_LIMIT,
-                    "exhaustedToday": exhausted_all,
-                },
+                patch,
             )
             if ad_ledger is not None:
                 ad_ledger.record_task_progress(
@@ -457,11 +470,24 @@ class BattleTrialAdSweepTask(BaseAutonomousTask):
             )
 
         if all_three_exhausted:
-            async def _commit_daily() -> None:
-                await _persist_progress(exhausted_all=True, status_text="今日 3/3 已耗尽")
+            next_recheck_ms = ctx.now_ms() + AD_EXHAUSTED_RECHECK_COOLDOWN_MS
 
-            return TaskExecutionDraft.completed(
-                finish_scope=FinishScope.DAILY,
+            async def _commit_recheck() -> None:
+                await persist_ad_recheck_due_at_ms(
+                    ctx,
+                    module_id=self._module_id,
+                    next_due_at_ms=next_recheck_ms,
+                )
+                await _persist_progress(
+                    exhausted_all=True,
+                    status_text="本周期 3/3 已耗尽，约 12 小时后复检",
+                    recheck_due_at_ms=next_recheck_ms,
+                )
+
+            return TaskExecutionDraft.waiting_schedule(
+                next_recheck_ms,
+                persistent=True,
+                wait_summary="三本试炼激励广告本周期已耗尽，约 12 小时后复检",
                 claimed_made_progress=claimed_this_run > 0,
                 action_evidences=tuple(action_evidences),
                 daily_exhaustion=DailyExhaustionEvidence(
@@ -476,7 +502,7 @@ class BattleTrialAdSweepTask(BaseAutonomousTask):
                     "三本试炼均已正向确认无紫色广告气泡" if claimed_this_run == 0 else ""
                 ),
                 event=ev,
-                daily_commit_fn=_commit_daily,
+                daily_commit_fn=_commit_recheck,
             )
 
         if budget_yielded:

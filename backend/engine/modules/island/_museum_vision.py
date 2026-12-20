@@ -6,13 +6,15 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Literal, Sequence
+from typing import Any, Literal, Sequence
 
 import cv2
 import numpy as np
 
 from backend.engine.core.context import TaskExecutionContext
+from backend.engine.modules.island._supply_helpers import invalidate_stage1_camera_reset
 from backend.engine.modules.island._vision_helpers import (
     RED_BACK_PT,
     capture_frame,
@@ -51,30 +53,84 @@ MUSEUM_HALL_EXPLORE_BTN_PT: tuple[float, float] = (680.0, 1555.0)
 MUSEUM_EXPLORE_TITLE_ROI: tuple[int, int, int, int] = (0, 88, 360, 210)
 MUSEUM_EXPLORE_TRAY_LABEL_ROI: tuple[int, int, int, int] = (480, 1310, 620, 1465)
 
-# 左下「探险小队」3 个槽位（2026-12-19 23:14 实测校准：y=1215..1475 完整覆盖居中「空闲」与底部「已完成 / HH:MM:SS」）
-MUSEUM_TEAM_SLOT_ROIS: tuple[tuple[int, int, int, int], ...] = (
-    (15, 1215, 190, 1475),
-    (190, 1215, 360, 1475),
-    (360, 1215, 535, 1475),
-)
-# 槽位 1/2 位于 x<315 安全区；槽位 3 (x=445) 取下半部 y=1368 严格避开 shortage_modal_buy_diamond (y2=1350)
-MUSEUM_TEAM_SLOT_CENTERS: tuple[tuple[float, float], ...] = (
-    (105.0, 1310.0),
-    (275.0, 1310.0),
-    (445.0, 1368.0),
+@dataclass(frozen=True)
+class TeamSlotSpec:
+    """左下「探险小队」单个槽位的几何与点击规范（单一真值源，消除平行元组漂移）。"""
+
+    slot_index: int
+    full_roi: tuple[int, int, int, int]
+    box_roi: tuple[int, int, int, int]
+    status_roi: tuple[int, int, int, int]
+    center_pt: tuple[float, float]
+
+
+@dataclass(frozen=True)
+class MapNodeSpec:
+    """「探险寻宝」大地图单个节点的点击点、倒计时 OCR 区与卡片视觉外框规范。"""
+
+    map_index: int
+    name: str
+    center_pt: tuple[float, float]
+    ocr_roi: tuple[int, int, int, int]
+    card_bounds: tuple[int, int, int, int]
+
+
+# 左下「探险小队」3 个槽位（2026-12-20 实机校准：卡槽真实纵区 y=1312..1478；点击点 y=1385 避开黑名单）
+MUSEUM_TEAM_SLOT_SPECS: tuple[TeamSlotSpec, ...] = (
+    TeamSlotSpec(
+        slot_index=1,
+        full_roi=(15, 1312, 190, 1478),
+        box_roi=(23, 1315, 182, 1468),
+        status_roi=(15, 1415, 188, 1478),
+        center_pt=(105.0, 1385.0),
+    ),
+    TeamSlotSpec(
+        slot_index=2,
+        full_roi=(190, 1312, 360, 1478),
+        box_roi=(198, 1315, 352, 1468),
+        status_roi=(190, 1415, 360, 1478),
+        center_pt=(275.0, 1385.0),
+    ),
+    TeamSlotSpec(
+        slot_index=3,
+        full_roi=(360, 1312, 535, 1478),
+        box_roi=(368, 1315, 527, 1468),
+        status_roi=(360, 1415, 535, 1478),
+        center_pt=(445.0, 1385.0),
+    ),
 )
 
-# 8 张探险地图在「探险寻宝」大地图上的实测卡片中心点与倒计时完整 ROI（全量严格避开 10 类付费黑名单）
-MUSEUM_MAP_NODES: tuple[tuple[int, str, tuple[float, float], tuple[int, int, int, int]], ...] = (
-    (1, "旧灯塔瞭望台", (330.0, 385.0), (230, 290, 430, 565)),
-    (2, "地图2", (630.0, 495.0), (535, 400, 725, 675)),
-    (3, "地图3", (432.0, 690.0), (340, 595, 525, 865)),
-    (4, "地图4", (195.0, 855.0), (105, 760, 290, 1030)),
-    (5, "地图5", (698.0, 905.0), (605, 810, 790, 1080)),
-    (6, "地图6", (412.0, 1020.0), (320, 925, 505, 1195)),
-    (7, "地图7", (205.0, 1265.0), (115, 1185, 300, 1395)),
-    (8, "地图8", (602.0, 1265.0), (465, 1185, 645, 1395)),
+# 8 张探险地图规范（点击点严格避开 10 类付费黑名单，card_bounds 专用于绿勾与锁头正交判定）
+MUSEUM_MAP_NODE_SPECS: tuple[MapNodeSpec, ...] = (
+    MapNodeSpec(1, "旧灯塔瞭望台", (330.0, 385.0), (230, 290, 430, 565), (270, 372, 390, 514)),
+    MapNodeSpec(2, "图书馆残址", (630.0, 495.0), (535, 400, 725, 675), (574, 486, 688, 624)),
+    MapNodeSpec(3, "羽蛇神祭坛", (432.0, 690.0), (340, 595, 525, 865), (374, 671, 489, 819)),
+    MapNodeSpec(4, "冬宫残影", (195.0, 855.0), (105, 760, 290, 1030), (139, 816, 253, 974)),
+    MapNodeSpec(5, "法老之墓", (698.0, 905.0), (605, 810, 790, 1080), (642, 870, 757, 1029)),
+    MapNodeSpec(6, "十字军锚地", (412.0, 1020.0), (320, 925, 505, 1195), (355, 977, 468, 1137)),
+    MapNodeSpec(7, "月亮金字塔", (205.0, 1265.0), (115, 1185, 300, 1395), (149, 1257, 263, 1370)),
+    MapNodeSpec(8, "沙漠绿洲", (602.0, 1265.0), (465, 1185, 645, 1395), (487, 1240, 602, 1355)),
 )
+
+# 向后兼容派生投影（全部由上方权威 Spec 元组纯派生，零平行维护）
+MUSEUM_TEAM_SLOT_ROIS: tuple[tuple[int, int, int, int], ...] = tuple(
+    s.full_roi for s in MUSEUM_TEAM_SLOT_SPECS
+)
+MUSEUM_TEAM_SLOT_BOX_ROIS: tuple[tuple[int, int, int, int], ...] = tuple(
+    s.box_roi for s in MUSEUM_TEAM_SLOT_SPECS
+)
+MUSEUM_TEAM_SLOT_STATUS_ROIS: tuple[tuple[int, int, int, int], ...] = tuple(
+    s.status_roi for s in MUSEUM_TEAM_SLOT_SPECS
+)
+MUSEUM_TEAM_SLOT_CENTERS: tuple[tuple[float, float], ...] = tuple(
+    s.center_pt for s in MUSEUM_TEAM_SLOT_SPECS
+)
+MUSEUM_MAP_NODES: tuple[tuple[int, str, tuple[float, float], tuple[int, int, int, int]], ...] = tuple(
+    (m.map_index, m.name, m.center_pt, m.ocr_roi) for m in MUSEUM_MAP_NODE_SPECS
+)
+MUSEUM_MAP_CARD_BOUNDS: dict[int, tuple[int, int, int, int]] = {
+    m.map_index: m.card_bounds for m in MUSEUM_MAP_NODE_SPECS
+}
 
 # 地图详情弹窗 ROI 与安全关闭空白点（零重叠 factory_auto_produce_vip / right_shop_and_packs_col）
 MUSEUM_MAP_DETAIL_TITLE_ROI: tuple[int, int, int, int] = (140, 210, 740, 325)
@@ -104,9 +160,13 @@ MUSEUM_DISPATCH_CONFIRM_PT: tuple[float, float] = MUSEUM_START_EXPLORE_BTN_PT
 # 默认 4 小时循环冷却、缺料（订单不满足）5 分钟重试冷却与实测返航缓冲
 MUSEUM_DEFAULT_CYCLE_MS: int = 4 * 3600 * 1000
 MUSEUM_SHORTAGE_RETRY_MS: int = 5 * 60 * 1000
+MUSEUM_RECONNECT_INTERVAL_MIN_MS: int = 60_000
+MUSEUM_RECONNECT_INTERVAL_MAX_MS: int = 59_940_000
 MUSEUM_RETURN_BUFFER_MS: int = 15_000
 MUSEUM_MIN_COOLDOWN_MS: int = 30_000
 MUSEUM_COOLDOWN_KEY: str = "explore_next_due_at"
+
+_IDLE_SLOT_KEYWORDS: tuple[str, ...] = ("空闲", "派遣", "可派遣", "待命", "+")
 
 _COUNTDOWN_RE = re.compile(r"(\d{1,2})\s*[:：]\s*(\d{2})\s*[:：]\s*(\d{2})")
 _CN_DURATION_RE = re.compile(r"(?:(\d+)\s*[小时时hH])?\s*(?:(\d+)\s*[分钟分mM])?")
@@ -166,6 +226,7 @@ class MuseumExploreResult:
     teams: tuple[MuseumTeamSlotState, ...] = ()
     maps: tuple[MuseumMapNodeState, ...] = ()
     has_unmet_order: bool = False
+    slots_unrecognized: bool = False
     skipped_reason: str = ""
     notes: tuple[str, ...] = field(default_factory=tuple)
 
@@ -192,11 +253,28 @@ def parse_countdown_seconds(text: str) -> int | None:
     return None
 
 
+def read_museum_retry_interval_ms(cfg_source: Any) -> int:
+    """统一读取 `basic.reconnectInterval`（毫秒，1–999 分钟），缺省回退 5 分钟（ADR-0027）。"""
+    basic_cfg = cfg_source.get_config_slice("basic")
+    if isinstance(basic_cfg, Mapping):
+        raw = basic_cfg.get("reconnectInterval")
+        if raw is not None and not isinstance(raw, bool):
+            try:
+                val = int(raw)
+            except (TypeError, ValueError):
+                val = MUSEUM_SHORTAGE_RETRY_MS
+            if MUSEUM_RECONNECT_INTERVAL_MIN_MS <= val <= MUSEUM_RECONNECT_INTERVAL_MAX_MS:
+                return val
+    return MUSEUM_SHORTAGE_RETRY_MS
+
+
 def compute_next_museum_due_ms(
     now_ms: int,
     *,
     min_remaining_s: int | None,
     dispatched_count: int = 0,
+    use_short_retry: bool | None = None,
+    retry_interval_ms: int | None = None,
     has_unmet_order: bool = False,
     cycle_ms: int = MUSEUM_DEFAULT_CYCLE_MS,
     shortage_retry_ms: int = MUSEUM_SHORTAGE_RETRY_MS,
@@ -205,8 +283,9 @@ def compute_next_museum_due_ms(
     """计算下一次博物馆探宝检查时间戳。
 
     规则：
-    - 若存在探险物资/订单不满足（`has_unmet_order=True`），每 5 分钟唤醒一次；
-      若同时有其他队伍在途且返航早于 5 分钟，则取两者更早者；
+    - 若需要短退避重检（缺料或槽位状态未识别，`use_short_retry=True` 或兼容参数 `has_unmet_order=True`），
+      按 `retry_interval_ms`（默认 `basic.reconnectInterval` = 5 分钟）唤醒；
+      若同时有其他队伍在途且返航早于该退避间隔，则取两者更早者；
     - 否则优先遵循实测最短返航倒计时（+15s 缓冲），无精确倒计时兜底 4 小时整周期。
     """
     exploring_due: int | None = None
@@ -214,8 +293,11 @@ def compute_next_museum_due_ms(
         delta_ms = max(MUSEUM_MIN_COOLDOWN_MS, int(min_remaining_s) * 1000 + int(buffer_ms))
         exploring_due = int(now_ms) + delta_ms
 
-    if has_unmet_order:
-        retry_due = int(now_ms) + max(MUSEUM_MIN_COOLDOWN_MS, int(shortage_retry_ms))
+    effective_short_retry = bool(has_unmet_order if use_short_retry is None else use_short_retry)
+    effective_retry_ms = int(shortage_retry_ms if retry_interval_ms is None else retry_interval_ms)
+
+    if effective_short_retry:
+        retry_due = int(now_ms) + max(MUSEUM_MIN_COOLDOWN_MS, effective_retry_ms)
         if exploring_due is not None and exploring_due < retry_due:
             return exploring_due
         return retry_due
@@ -323,9 +405,16 @@ def clamp_safe_lower_button_point(
     return (cx, cy)
 
 
-def _has_padlock_signature(roi_bgr: np.ndarray) -> bool:
-    """基于实机灰色背景+白色锁头特征检测槽位/地图节点是否处于锁定态（离线单色合成帧默认不误判锁住）。"""
+def _is_uniform_synthetic_patch(roi_bgr: np.ndarray) -> bool:
+    """判定裁剪区域是否为极低方差纯色合成测试帧，避免离线单色夹具触发实机放大/徽章误判。"""
     if roi_bgr is None or roi_bgr.size == 0:
+        return True
+    return float(np.std(roi_bgr)) < 3.0
+
+
+def _has_padlock_signature(roi_bgr: np.ndarray) -> bool:
+    """基于实机灰色背景+白色锁头特征检测槽位是否处于锁定态（离线单色合成帧默认不误判锁住）。"""
+    if roi_bgr is None or roi_bgr.size == 0 or _is_uniform_synthetic_patch(roi_bgr):
         return False
     h, w = roi_bgr.shape[:2]
     if h < 40 or w < 40:
@@ -335,47 +424,187 @@ def _has_padlock_signature(roi_bgr: np.ndarray) -> bool:
     cx1, cx2 = int(w * 0.30), int(w * 0.70)
     center = roi_bgr[cy1:cy2, cx1:cx2]
     hsv_center = cv2.cvtColor(center, cv2.COLOR_BGR2HSV)
-    # 锁体白灰区域（低饱和 S<45，高亮 V>180）与紫蓝锁孔边框（低彩度中暗区）
+    # 锁体白灰区域（低饱和 S<45，高亮 V>180）与低彩度背景
     white_ratio = float(np.mean((hsv_center[:, :, 1] < 45) & (hsv_center[:, :, 2] > 180)))
     hsv_all = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2HSV)
     colorful_ratio = float(np.mean((hsv_all[:, :, 1] > 95) & (hsv_all[:, :, 2] > 80)))
     return white_ratio > 0.14 and colorful_ratio < 0.08
 
 
+def _has_map_card_padlock(
+    frame_bgr: np.ndarray, card_bounds: tuple[int, int, int, int]
+) -> bool:
+    """基于地图卡片内框三维正交特征（暗化遮罩 + 中央白紫锁身 + 低亮彩）判定地图锁定态。"""
+    x1, y1, x2, y2 = card_bounds
+    h_img, w_img = frame_bgr.shape[:2]
+    ix1, iy1 = max(0, x1 + 8), max(0, y1 + 8)
+    ix2, iy2 = min(w_img, x2 - 8), min(h_img, min(y1 + 104, y2 - 8))
+    if ix2 - ix1 < 36 or iy2 - iy1 < 36:
+        return False
+    interior = frame_bgr[iy1:iy2, ix1:ix2]
+    if _is_uniform_synthetic_patch(interior):
+        return False
+    hsv_int = cv2.cvtColor(interior, cv2.COLOR_BGR2HSV)
+    dark_ratio = float(np.mean(hsv_int[:, :, 2] < 115))
+    vivid_ratio = float(np.mean((hsv_int[:, :, 1] > 100) & (hsv_int[:, :, 2] > 150)))
+
+    # 卡片画面中央锁身区（约 48×52）
+    cx = (ix1 + ix2) // 2
+    cy = (iy1 + iy2) // 2
+    lx1, ly1 = max(0, cx - 24), max(0, cy - 26)
+    lx2, ly2 = min(w_img, cx + 24), min(h_img, cy + 26)
+    lock_win = frame_bgr[ly1:ly2, lx1:lx2]
+    hsv_lock = cv2.cvtColor(lock_win, cv2.COLOR_BGR2HSV)
+    pale_lock_ratio = float(np.mean((hsv_lock[:, :, 1] < 65) & (hsv_lock[:, :, 2] > 175)))
+    return dark_ratio >= 0.50 and pale_lock_ratio >= 0.20 and vivid_ratio < 0.10
+
+
+def _has_map_claimable_check_badge(
+    frame_bgr: np.ndarray, card_bounds: tuple[int, int, int, int]
+) -> bool:
+    """检测地图卡片右上角白底绿色对勾完成徽章（实机探险完成态无文字，以绿勾徽章正交补齐）。"""
+    x1, y1, x2, _y2 = card_bounds
+    h_img, w_img = frame_bgr.shape[:2]
+    bx1, by1 = max(0, x2 - 42), max(0, y1 - 18)
+    bx2, by2 = min(w_img, x2 + 24), min(h_img, y1 + 42)
+    if bx2 - bx1 < 24 or by2 - by1 < 24:
+        return False
+    badge_bgr = frame_bgr[by1:by2, bx1:bx2]
+    if _is_uniform_synthetic_patch(badge_bgr):
+        return False
+    hsv = cv2.cvtColor(badge_bgr, cv2.COLOR_BGR2HSV)
+    green_mask = (
+        (hsv[:, :, 0] >= 35)
+        & (hsv[:, :, 0] <= 85)
+        & (hsv[:, :, 1] >= 120)
+        & (hsv[:, :, 2] >= 120)
+    )
+    green_px = int(np.sum(green_mask))
+    green_ratio = float(np.mean(green_mask))
+    white_ratio = float(np.mean((hsv[:, :, 1] < 45) & (hsv[:, :, 2] > 215)))
+    return green_px >= 80 and 0.02 <= green_ratio <= 0.45 and white_ratio >= 0.12
+
+
+def _ocr_upscaled_patch(
+    ctx: TaskExecutionContext,
+    frame: CapturedFrame,
+    roi: tuple[int, int, int, int],
+    *,
+    roi_name: str,
+    scale: float = 2.0,
+) -> str:
+    """对低对比小字 ROI 执行 2x 双三次放大后二次 OCR（仅在 1x 未出字且非纯色合成帧时触发）。"""
+    patch = crop_ref(frame.frame_bgr, *roi)
+    if _is_uniform_synthetic_patch(patch):
+        return ""
+    up = cv2.resize(patch, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+    up_frame = CapturedFrame(
+        frame_bgr=up,
+        timestamp_s=frame.timestamp_s,
+        frame_id=f"{frame.frame_id}_{roi_name}",
+        geometry=frame.geometry,
+        sidebar_expanded=frame.sidebar_expanded,
+    )
+    lines = ocr_roi(ctx, up_frame, (0, 0, up.shape[1], up.shape[0]), roi_name=roi_name)
+    return _join_ocr_text(lines)
+
+
+def _has_recognized_slot_signal(text: str) -> bool:
+    """判定 OCR 文本是否命中任何有效探险小队状态语义（过滤背景/头像误识噪点）。"""
+    if not text:
+        return False
+    if any(kw in text for kw in _CLAIM_KEYWORDS):
+        return True
+    rem = parse_countdown_seconds(text)
+    if rem is not None and rem > 0:
+        return True
+    if any(kw in text for kw in _LOCKED_KEYWORDS):
+        return True
+    return any(kw in text for kw in _IDLE_SLOT_KEYWORDS)
+
+
+def _ocr_team_slot_text(
+    ctx: TaskExecutionContext,
+    frame: CapturedFrame,
+    *,
+    spec: TeamSlotSpec,
+) -> str:
+    """分层 OCR 读取探险小队槽位文字：仅命中已知状态语义才短路，防止 1x 噪点屏蔽底部胶囊回退。"""
+    slot_idx = spec.slot_index
+    full_text = _join_ocr_text(
+        ocr_roi(ctx, frame, spec.full_roi, roi_name=f"museum_team_slot_{slot_idx}")
+    )
+    if _has_recognized_slot_signal(full_text):
+        return full_text
+    full_patch = crop_ref(frame.frame_bgr, *spec.full_roi)
+    if _is_uniform_synthetic_patch(full_patch):
+        return full_text
+
+    # 底部黑底状态胶囊（「已完成 / HH:MM:SS」）紧缩裁剪，实机 1x 即可稳定出字
+    status_text = _join_ocr_text(
+        ocr_roi(ctx, frame, spec.status_roi, roi_name=f"museum_team_slot_{slot_idx}_status")
+    )
+    if _has_recognized_slot_signal(status_text):
+        return status_text
+
+    # 小字或低分窗口回退：2x 放大底部胶囊与整槽（覆盖居中「空闲」文案）
+    status_2x = _ocr_upscaled_patch(
+        ctx, frame, spec.status_roi, roi_name=f"museum_team_slot_{slot_idx}_status_2x"
+    )
+    if _has_recognized_slot_signal(status_2x):
+        return status_2x
+
+    full_2x = _ocr_upscaled_patch(
+        ctx, frame, spec.full_roi, roi_name=f"museum_team_slot_{slot_idx}_2x"
+    )
+    if _has_recognized_slot_signal(full_2x):
+        return full_2x
+
+    return full_text or status_text or status_2x or full_2x
+
+
 def observe_team_slots(
     ctx: TaskExecutionContext, frame: CapturedFrame
 ) -> tuple[MuseumTeamSlotState, ...]:
-    """读取「探险寻宝」左下 3 个探险小队槽位的状态与倒计时。"""
+    """读取「探险寻宝」左下 3 个探险小队槽位的状态与倒计时（主真值源）。"""
     slots: list[MuseumTeamSlotState] = []
-    for idx, (roi, center) in enumerate(
-        zip(MUSEUM_TEAM_SLOT_ROIS, MUSEUM_TEAM_SLOT_CENTERS, strict=True), start=1
-    ):
-        lines = ocr_roi(ctx, frame, roi, roi_name=f"museum_team_slot_{idx}")
-        text = _join_ocr_text(lines)
+    for spec in MUSEUM_TEAM_SLOT_SPECS:
+        text = _ocr_team_slot_text(ctx, frame, spec=spec)
         remaining_s = parse_countdown_seconds(text)
-        roi_bgr = crop_ref(frame.frame_bgr, *roi)
+        box_bgr = crop_ref(frame.frame_bgr, *spec.box_roi)
         if any(kw in text for kw in _CLAIM_KEYWORDS):
             status: TeamSlotStatus = "claimable"
         elif remaining_s is not None and remaining_s > 0:
             status = "exploring"
-        elif any(kw in text for kw in _LOCKED_KEYWORDS) or (
-            not text and _has_padlock_signature(roi_bgr)
-        ):
-            status = "locked"
-        elif any(kw in text for kw in ("空闲", "派遣", "可派遣", "待命", "+")):
+        elif any(kw in text for kw in _IDLE_SLOT_KEYWORDS):
             status = "idle"
+        elif any(kw in text for kw in _LOCKED_KEYWORDS) or _has_padlock_signature(box_bgr):
+            status = "locked"
         else:
             status = "unknown"
         slots.append(
             MuseumTeamSlotState(
-                slot_index=idx,
+                slot_index=spec.slot_index,
                 status=status,
                 remaining_s=remaining_s,
                 raw_text=text,
-                center_pt=center,
+                center_pt=spec.center_pt,
             )
         )
     return tuple(slots)
+
+
+def _match_preferred_map_rank(
+    node: MuseumMapNodeState, preferred_entries: Sequence[str]
+) -> tuple[int, int, int]:
+    """计算地图节点排序键：命中用户指定名单者按名单顺序排前，其余按编号降序（高图优先）。"""
+    if preferred_entries:
+        idx_str = str(node.map_index)
+        prefixed_name = f"{node.map_index}.{node.name}"
+        for rank, raw in enumerate(preferred_entries):
+            if raw == idx_str or raw == node.name or raw == prefixed_name or node.name in raw:
+                return (0, rank, -node.map_index)
+    return (1, 0, -node.map_index)
 
 
 def observe_map_nodes(
@@ -384,37 +613,37 @@ def observe_map_nodes(
     *,
     preferred_map_names: Sequence[str] = (),
 ) -> tuple[MuseumMapNodeState, ...]:
-    """扫描总地图上各节点的状态（已解锁 / 探索中倒计时 / 可领奖 / 锁定）。"""
+    """扫描总地图上各节点的状态（已解锁 / 探索中倒计时 / 绿勾可领奖 / 锁头锁定），作为正交校核源。"""
     nodes: list[MuseumMapNodeState] = []
-    for map_idx, default_name, center, roi in MUSEUM_MAP_NODES:
-        lines = ocr_roi(ctx, frame, roi, roi_name=f"museum_map_node_{map_idx}")
+    for spec in MUSEUM_MAP_NODE_SPECS:
+        lines = ocr_roi(ctx, frame, spec.ocr_roi, roi_name=f"museum_map_node_{spec.map_index}")
         text = _join_ocr_text(lines)
         remaining_s = parse_countdown_seconds(text)
-        roi_bgr = crop_ref(frame.frame_bgr, *roi)
-        claimable = any(kw in text for kw in _CLAIM_KEYWORDS)
+        badge_claimable = _has_map_claimable_check_badge(frame.frame_bgr, spec.card_bounds)
+        claimable = any(kw in text for kw in _CLAIM_KEYWORDS) or badge_claimable
         exploring = (remaining_s is not None and remaining_s > 0) or any(
             kw in text for kw in _EXPLORING_KEYWORDS
         )
+        visual_locked = _has_map_card_padlock(frame.frame_bgr, spec.card_bounds)
         locked = (
             not claimable
             and not exploring
-            and (any(kw in text for kw in _LOCKED_KEYWORDS) or _has_padlock_signature(roi_bgr))
+            and (any(kw in text for kw in _LOCKED_KEYWORDS) or visual_locked)
         )
         nodes.append(
             MuseumMapNodeState(
-                map_index=map_idx,
-                name=default_name,
+                map_index=spec.map_index,
+                name=spec.name,
                 unlocked=not locked,
                 exploring=exploring,
                 claimable=claimable,
                 remaining_s=remaining_s,
-                center_pt=center,
+                center_pt=spec.center_pt,
                 raw_text=text,
             )
         )
-    if preferred_map_names:
-        pref_set = {str(n).strip() for n in preferred_map_names if str(n).strip()}
-        nodes.sort(key=lambda n: (0 if n.name in pref_set else 1, n.map_index))
+    pref_entries = [str(n).strip() for n in preferred_map_names if str(n).strip()]
+    nodes.sort(key=lambda n: _match_preferred_map_rank(n, pref_entries))
     return tuple(nodes)
 
 
@@ -448,19 +677,23 @@ def find_ocr_button_center(
 
 def pan_to_museum_building(ctx: TaskExecutionContext, *, settle_s: float) -> CapturedFrame:
     """从装备厂中心视口向南偏东平移两次，将博物馆建筑置于屏幕中央安全区。"""
-    for idx in range(MUSEUM_PAN_DRAG_COUNT):
-        raise_if_interrupted(ctx)
-        safe_drag(
-            ctx,
-            MUSEUM_PAN_START_PT[0],
-            MUSEUM_PAN_START_PT[1],
-            MUSEUM_PAN_END_PT[0],
-            MUSEUM_PAN_END_PT[1],
-            label=f"museum:pan_to_building_{idx + 1}",
-            duration_s=0.45 if settle_s > 0.0 else 0.0,
-            steps=10 if settle_s > 0.0 else 1,
-            settle_s=max(0.35, settle_s) if settle_s > 0.0 else 0.0,
-        )
+    try:
+        for idx in range(MUSEUM_PAN_DRAG_COUNT):
+            raise_if_interrupted(ctx)
+            safe_drag(
+                ctx,
+                MUSEUM_PAN_START_PT[0],
+                MUSEUM_PAN_START_PT[1],
+                MUSEUM_PAN_END_PT[0],
+                MUSEUM_PAN_END_PT[1],
+                label=f"museum:pan_to_building_{idx + 1}",
+                duration_s=0.45 if settle_s > 0.0 else 0.0,
+                steps=10 if settle_s > 0.0 else 1,
+                settle_s=max(0.35, settle_s) if settle_s > 0.0 else 0.0,
+            )
+    finally:
+        # 地图视口已从装备厂基准位拖向博物馆，必须清零镜头复位标记（即使中途抢占/中断也不留脏缓存）
+        invalidate_stage1_camera_reset(ctx)
     return capture_frame(ctx)
 
 
@@ -530,22 +763,31 @@ __all__ = [
     "MUSEUM_FORM_TEAM_TITLE_ROI",
     "MUSEUM_HALL_EXPLORE_BTN_PT",
     "MUSEUM_HALL_FOOTER_ROI",
+    "MUSEUM_MAP_CARD_BOUNDS",
     "MUSEUM_MAP_DETAIL_ACTION_ROI",
     "MUSEUM_MAP_DETAIL_TITLE_ROI",
     "MUSEUM_MAP_NODES",
+    "MUSEUM_MAP_NODE_SPECS",
     "MUSEUM_MIN_COOLDOWN_MS",
     "MUSEUM_MODAL_SAFE_DISMISS_PT",
     "MUSEUM_PAN_DRAG_COUNT",
     "MUSEUM_PAN_END_PT",
     "MUSEUM_PAN_START_PT",
+    "MUSEUM_RECONNECT_INTERVAL_MAX_MS",
+    "MUSEUM_RECONNECT_INTERVAL_MIN_MS",
     "MUSEUM_RETURN_BUFFER_MS",
     "MUSEUM_SHORTAGE_RETRY_MS",
     "MUSEUM_START_EXPLORE_BTN_PT",
+    "MUSEUM_TEAM_SLOT_BOX_ROIS",
     "MUSEUM_TEAM_SLOT_CENTERS",
     "MUSEUM_TEAM_SLOT_ROIS",
+    "MUSEUM_TEAM_SLOT_SPECS",
+    "MUSEUM_TEAM_SLOT_STATUS_ROIS",
+    "MapNodeSpec",
     "MuseumExploreResult",
     "MuseumMapNodeState",
     "MuseumTeamSlotState",
+    "TeamSlotSpec",
     "TeamSlotStatus",
     "clamp_safe_lower_button_point",
     "click_museum_red_back",
@@ -562,4 +804,5 @@ __all__ = [
     "pan_to_museum_building",
     "parse_countdown_seconds",
     "parse_form_team_supplies_sufficient",
+    "read_museum_retry_interval_ms",
 ]

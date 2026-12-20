@@ -465,6 +465,9 @@ class RealExecutionEngine:
     def get_capabilities(self) -> Mapping[str, CapabilityStatus]:
         return dict(self._capabilities)
 
+    def get_implemented_config_paths(self) -> frozenset[str]:
+        return self._module_registry.derive_implemented_config_paths()
+
     def get_scheduling_projection(self, account_id: int) -> SchedulingProjection | None:
         session = self._sessions.get(account_id)
         return session.projection if session is not None else None

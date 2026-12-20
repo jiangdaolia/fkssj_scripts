@@ -153,7 +153,7 @@ async function confirmDelete() {
     <a-alert
       type="info"
       show-icon
-      :message="`本地免登录角色档案：执行引擎绑定信息（engine_binding）物理存储在期望配置树之外，新建角色自动初始化全部 ${schemaFieldCount} 项标准默认期望配置（修订号 #v1）。`"
+      :message="`本地免登录角色档案：运行引擎绑定信息独立保存，不影响角色的九大玩法期望配置；新建角色自动初始化全部 ${schemaFieldCount} 项默认配置（修订号 #v1）。`"
       style="margin-bottom: 16px"
     />
 
@@ -197,13 +197,13 @@ async function confirmDelete() {
         </a-col>
       </a-row>
 
-      <a-form-item label="执行引擎绑定（物理独立于期望配置之外）">
+      <a-form-item label="运行引擎绑定（独立于玩法期望配置）">
         <a-radio-group
           v-model:value="form.engineType"
           style="display: flex; flex-direction: column; gap: 10px"
         >
           <a-radio value="mock">
-            <strong>内置模拟运行（MockEngine）</strong>
+            <strong>内置模拟运行（演示模式）</strong>
             <div style="font-size: 12px; color: #64748b; margin-left: 24px">
               确定性驱动全量 25 类状态卡片与事件流；未开发真实脚本模块标注「尚未实现（当前为模拟数据）」。
             </div>
@@ -256,8 +256,8 @@ async function confirmDelete() {
       show-icon
       :message="
         deleteGuard.requiresCountdown
-          ? `该角色当前处于运行/待命态，须等待 ${deleteGuard.remainingSeconds} 秒安全倒计时结束后方可提交；后端将先同步停止执行引擎，再在单次数据库事务内级联清理全部关联记录。`
-          : '确认后将在单个 SQLite 事务内级联清理该角色的期望配置（含历史修订）、运行快照、事件历史与兑换台账，不留孤儿数据。'
+          ? `该角色当前处于运行/待命态，须等待 ${deleteGuard.remainingSeconds} 秒安全倒计时结束后方可提交；系统将先同步停止执行引擎，再一并清理全部关联记录。`
+          : '确认后将一并清理该角色的期望配置（含历史修订）、运行快照、事件历史与兑换台账，不会留下残留数据。'
       "
     />
     <template #footer>

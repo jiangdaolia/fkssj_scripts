@@ -129,7 +129,7 @@ async function handleRetrySingleAccount(codeId: number, accountId: number, nickn
   busyKey.value = `retry-${codeId}-${accountId}`
   try {
     await retrySingleRoleRedeem(codeId, accountId)
-    message.success(`已将角色「${nickname}」独立重置回待领取 (pending)`)
+    message.success(`已将角色「${nickname}」独立重置回待领取`)
   } catch (err) {
     message.error(err instanceof Error ? err.message : '单角色重试失败')
   } finally {
@@ -206,7 +206,7 @@ async function handleDeleteCode(entry: RedeemCodeEntry) {
       v-if="consoleStore.ineligibleRedeemAccounts.length > 0"
       style="font-size: 12px; color: #64748b; margin-bottom: 12px"
     >
-      未开启自动兑奖（<code>welfare.redeemCode = false</code>）的角色暂不纳入台账：
+      未开启「兑换码领取」开关的角色暂不纳入台账：
       {{ consoleStore.ineligibleRedeemAccounts.map((a) => a.nickname).join('、') }}
     </div>
 

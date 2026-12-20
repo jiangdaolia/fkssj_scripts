@@ -470,8 +470,9 @@ async def test_trial_ad_sweep_three_dungeons_full_watch_and_daily_exhaustion() -
     unit = mod.task_units()[0]
     report = await TaskPipelineExecutor().run_task_unit(unit, ctx)
 
-    assert report.outcome.status is TaskOutcomeStatus.COMPLETED
-    assert report.outcome.finish_scope is FinishScope.DAILY
+    assert report.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert report.outcome.persistent_schedule is True
+    assert report.outcome.wake_at_ms is not None
     assert report.outcome.made_progress is True
     assert state["claims_completed"] == 3
     assert ledger.wave_watched_count == 3
@@ -516,8 +517,9 @@ async def test_trial_ad_sweep_vip_toast_shortcut_does_not_consume_wave_budget() 
     unit = mod.task_units()[0]
     report = await TaskPipelineExecutor().run_task_unit(unit, ctx)
 
-    assert report.outcome.status is TaskOutcomeStatus.COMPLETED
-    assert report.outcome.finish_scope is FinishScope.DAILY
+    assert report.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert report.outcome.persistent_schedule is True
+    assert report.outcome.wake_at_ms is not None
     assert report.outcome.made_progress is True
     # 免广短路绝不扣减波次预算
     assert ledger.wave_watched_count == 0
@@ -658,3 +660,76 @@ async def test_trial_ad_sweep_wave_budget_soft_preempt_unavailable_and_external_
         await TaskPipelineExecutor().run_task_unit(mod_j.task_units()[0], ctx_j)
     assert exc_info.value.breaker is not None
     assert exc_info.value.breaker.fault_code is FaultCode.AD_EXTERNAL_JUMP
+
+
+@pytest.mark.asyncio
+async def test_trial_ad_sweep_12h_recheck_resets_prior_exhausted_dungeons_and_rescans() -> None:
+    """12 小时复检到期重新唤醒时，即使当日台账留有上一周期 3 本均耗尽记录，仍须重扫全部 3 本试炼页签。"""
+    from backend.engine.core.contracts import EligibilityView, TaskEligibilityStatus
+    from backend.engine.rewarded_ad_ledger import (
+        AD_EXHAUSTED_RECHECK_COOLDOWN_KEY,
+        AD_EXHAUSTED_RECHECK_COOLDOWN_MS,
+    )
+
+    t0 = 1_770_000_000_000
+    mod, (bundle, ctx, _ledger), state = _build_trial_ad_env(
+        tab_states={
+            "heroExp": "ad_purple_ready",
+            "forge": "ad_purple_ready",
+            "petExp": "ad_purple_ready",
+        },
+        start_wall_ms=t0 + AD_EXHAUSTED_RECHECK_COOLDOWN_MS,
+    )
+    unit = mod.task_units()[0]
+    # 模拟上一周期已将三本试炼标记为已耗尽且写入了 12h 复检冷却
+    await ctx.update_module_daily_state(
+        "battle.trial.adSweep",
+        {
+            "dungeonsExhausted": {"heroExp": True, "forge": True, "petExp": True},
+            "claimedCount": 0,
+            "dailyLimit": 3,
+            "exhaustedToday": True,
+            "recheckDueAtMs": t0 + AD_EXHAUSTED_RECHECK_COOLDOWN_MS,
+        },
+    )
+    ctx.runtime_state = {
+        "cooldowns": {
+            f"battle.trial.adSweep:{AD_EXHAUSTED_RECHECK_COOLDOWN_KEY}": (
+                t0 + AD_EXHAUSTED_RECHECK_COOLDOWN_MS
+            )
+        }
+    }
+
+    # 到期前处于持久化冷却
+    elig_before = unit.evaluate_eligibility(
+        EligibilityView(
+            account_id=1,
+            day_key="2026-12-20",
+            now_ms=t0 + AD_EXHAUSTED_RECHECK_COOLDOWN_MS - 1_000,
+            desired_config=ctx.desired_config,
+            daily_ledger=ctx.daily_ledger,
+            runtime_state=ctx.runtime_state,
+        )
+    )
+    assert elig_before.status is TaskEligibilityStatus.WAITING_SCHEDULE
+    assert elig_before.persistent_schedule is True
+
+    # 12 小时到期后可运行，且执行时重新扫描全部 3 个副本并完成扫荡
+    elig_due = unit.evaluate_eligibility(
+        EligibilityView(
+            account_id=1,
+            day_key="2026-12-20",
+            now_ms=t0 + AD_EXHAUSTED_RECHECK_COOLDOWN_MS,
+            desired_config=ctx.desired_config,
+            daily_ledger=ctx.daily_ledger,
+            runtime_state=ctx.runtime_state,
+        )
+    )
+    assert elig_due.status is TaskEligibilityStatus.RUNNABLE
+
+    report = await TaskPipelineExecutor().run_task_unit(unit, ctx)
+    assert report.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert report.outcome.persistent_schedule is True
+    assert report.outcome.made_progress is True
+    assert state["claims_completed"] == 3
+    bundle.raw_input.assert_no_forbidden_clicks(DEFAULT_CALIBRATION)

@@ -540,11 +540,12 @@ async def test_harvest_non_auto_return_merges_post_parsed_seed_tray_into_snapsho
 async def test_replant_live_tray_probe_clears_stale_red_bar_full_flag_after_order_consumption() -> None:
     """Spec Q8 边界：harvest 时某作物红条满仓，随后同波次高优订单消耗使其不再满仓；replant 实探空地读到红条消退后必须清除旧 True 标记并正常补种。"""
     plots_state = {1: "growing", 2: "mature", 3: "growing", 4: "growing"}
-    # 初始：小麦/玉米/番茄满仓(250)，土豆也带红条（full_indices={2}）
+    # 初始：小麦/番茄满仓(250)、土豆带红条满仓（full_indices={2}），另保留未满玉米(200)但无玉米种子，
+    # 确保 harvest 不因全品种满仓在第 1 块田早停，正常收割 #2 留出 1 块空地供后续 replant 补探。
     harness, _sim, _clicks, _drags = _make_lattice_sim_harness(
         desired_config=_farm_cfg(factory_enabled=False, seed_factory=False),
         plots_state=plots_state,
-        crop_counts={"小麦": 250, "玉米": 250, "土豆": 120, "番茄": 250},
+        crop_counts={"小麦": 250, "玉米": 200, "土豆": 120, "番茄": 250},
         tray_lines_fn=lambda _p, _kw: [_tray_badge_line(2, "6")],
         full_crop_indices={2},
     )

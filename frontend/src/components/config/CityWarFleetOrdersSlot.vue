@@ -1,6 +1,10 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { getByPath, setByPath } from '../../engine/schemaEngine'
+import {
+  CITY_WAR_ROLES,
+  CITY_WAR_TARGET_MODES,
+} from '../../engine/subEditors/cityWarFleetsDomain'
 import type {
   AccountCapabilitiesPayload,
   CatalogPayload,
@@ -42,18 +46,6 @@ const cityOptions = computed(() => {
     label: `${c.name} (#${c.id})`,
   }))
 })
-
-const ROLE_OPTIONS = [
-  { value: 'attack', label: '进攻 (attack)' },
-  { value: 'defend', label: '驻防 (defend)' },
-  { value: 'assemble', label: '跟随集结 (assemble)' },
-]
-
-const TARGET_MODE_OPTIONS = [
-  { value: 'conditions', label: '按条件选城' },
-  { value: 'cities', label: '指定城池' },
-  { value: 'follow', label: '跟随玩家' },
-]
 
 function createDefaultOrder() {
   return {
@@ -152,7 +144,7 @@ function removeOrder(idx: number) {
 
     <div v-if="!hasOrdersKey" class="cw-legacy-banner">
       <span>
-        当前存档尚未启用新版 `orders` 指令列表（沿用旧版定点/角色兼容字段）。
+        当前存档尚未启用新版有序战术指令列表（沿用旧版定点与职责配置）。
       </span>
       <a-button size="small" type="primary" @click="upgradeLegacyToOrders">
         一键升级为新版指令列表
@@ -160,7 +152,7 @@ function removeOrder(idx: number) {
     </div>
 
     <div v-else-if="ordersList.length === 0" class="cw-empty-orders">
-      本舰队当前无城市指令（<code>orders: []</code>，显式代表本舰队不自动派兵，不回退旧版字段）。
+      本舰队当前未配置城市指令，执行引擎不会自动派遣本舰队，也不会回退到旧版配置。
     </div>
 
     <div v-else class="cw-order-cards">
@@ -172,14 +164,14 @@ function removeOrder(idx: number) {
               :value="ord.role"
               size="small"
               style="width: 148px"
-              :options="ROLE_OPTIONS"
+              :options="CITY_WAR_ROLES"
               @change="(v: any) => updateOrderField(idx, 'role', v)"
             />
             <a-select
               :value="ord.targetMode"
               size="small"
               style="width: 128px"
-              :options="TARGET_MODE_OPTIONS"
+              :options="CITY_WAR_TARGET_MODES"
               @change="(v: any) => updateOrderField(idx, 'targetMode', v)"
             />
           </div>

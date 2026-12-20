@@ -89,6 +89,19 @@ const cardStatusTag = computed(() =>
 )
 const cardAlert = computed(() => normalizeCardAlert(props.card.layout?.alert ?? null))
 
+const cardCapabilityTooltip = computed(() => {
+  if (props.card.capability === 'connected') {
+    return '真实执行引擎已接入该模块全部可见配置项'
+  }
+  if (props.card.capability === 'partial') {
+    return '真实执行引擎已接入该模块部分配置项，其余子开关尚未实现'
+  }
+  if (props.card.capability === 'mock') {
+    return '当前角色使用内置模拟运行，此卡片展示模拟快照数据'
+  }
+  return '真实执行引擎尚未接入该模块'
+})
+
 const allTables = computed<TablePayload[]>(() => {
   const out: TablePayload[] = []
   if (props.card.layout?.table) out.push(props.card.layout.table)
@@ -132,7 +145,11 @@ function countByChannel(ch: ChatChannel): number {
         <span class="ec-drag-handle" title="拖拽调整卡片顺序">⋮⋮</span>
         <strong class="ec-title">[{{ props.card.module }}]</strong>
 
-        <span class="ec-cap-badge" :class="props.card.capability">
+        <span
+          class="ec-cap-badge"
+          :class="props.card.capability"
+          :title="cardCapabilityTooltip"
+        >
           {{ props.card.badgeText }}
         </span>
 
@@ -582,7 +599,11 @@ function countByChannel(ch: ChatChannel): number {
         "
         class="ec-subtle-empty"
       >
-        当前模块已接入执行，等待执行引擎上报首份运行快照…
+        {{
+          props.card.capability === 'partial'
+            ? '当前模块已部分接入执行，等待执行引擎上报首份运行快照…'
+            : '当前模块已接入执行，等待执行引擎上报首份运行快照…'
+        }}
       </div>
 
       <!-- 卡片底部最近本模块历史事件折叠预览 -->

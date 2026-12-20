@@ -421,7 +421,8 @@ def test_unified_slot2_unknown_stops_immediately_and_keeps_next_claim_at_known_p
     fp = resolve_factory_progress_state(harness.ctx)
     fp.permanent.permanent_instant_items.add("布匹")
     fp.daily.observed_effective_durations_s["长绳"] = 120.0
-    fp.daily.daily_non_instant_items.add("长绳")
+    # 粗纸已知非秒产但当日未测出精确有效耗时 -> 第 1 槽不抢占探测，第 2 槽统一跳过未知耗时项
+    fp.daily.daily_non_instant_items.update({"长绳", "粗纸"})
 
     t0 = harness.bundle.clock.monotonic()
     now_start_ms = harness.ctx.now_ms()
@@ -505,9 +506,9 @@ def test_unified_precise_consumed_instant_refill_same_bldg_and_zero_extra_hops()
         )
     )
     assert rep_a.ok is True
-    # 1) ADR-0024 零跨厂折返：海水提取厂仅含秒产淡水（无非秒产），Wave 2 不折返海水提取厂（金属厂耗 7 淡水后余 43）
-    assert sim_a["stock"]["淡水"] == 43
-    assert not any(b == "海水提取厂" and it == "淡水" for b, it, _ in sim_a["produce_events"])
+    # 1) ADR-0030 波尾空厂秒产补回：海水提取厂虽无非秒产可排，但淡水被金属厂耗掉 7 件后在波尾顺路补满回 50
+    assert sim_a["stock"]["淡水"] == 50
+    assert sum(1 for b, it, _ in sim_a["produce_events"] if b == "海水提取厂" and it == "淡水") == 7
     # 2) 建材厂排防水地板后非空队尾不再补本厂秒产木板（仅占第 1 槽）
     bldg_slots = fp_a.dynamic.buildings["建材厂"].queue_slots
     assert bldg_slots == ("防水地板",)

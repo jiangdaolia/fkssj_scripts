@@ -77,9 +77,11 @@ AD_SHOP_ITEM_LABELS: dict[str, str] = {
     "blueprint": "蓝图",
 }
 
-# 三层异常治理数值契约（ADR-0023）
+# 三层异常治理与周期复检数值契约（ADR-0023 局部演进）
 AD_UNAVAILABLE_TASK_COOLDOWN_MS: int = 15 * 60 * 1000  # 15 分钟
 AD_POOL_COOLDOWN_MS: int = 30 * 60 * 1000  # 30 分钟
+AD_EXHAUSTED_RECHECK_COOLDOWN_MS: int = 12 * 60 * 60 * 1000  # 12 小时循环复检
+AD_EXHAUSTED_RECHECK_COOLDOWN_KEY: str = "ad_recheck_next_due_at"
 AD_POOL_FAILURE_THRESHOLD: int = 3
 AD_TASK_DEGRADE_THRESHOLD: int = 3
 
@@ -87,6 +89,7 @@ AD_TASK_DEGRADE_THRESHOLD: int = 3
 WAVE_AD_BUDGET_EXHAUSTED_REASON: str = "wave_ad_budget_exhausted"
 AD_POOL_COOLDOWN_REASON: str = "ad_pool_cooldown"
 AD_UNAVAILABLE_COOLDOWN_REASON: str = "ad_unavailable_cooldown"
+AD_EXHAUSTED_RECHECK_REASON: str = "ad_exhausted_recheck_cooldown"
 AD_EXTERNAL_JUMP_FAULT_CODE: str = "AD_EXTERNAL_JUMP"
 
 # 激励广告播放器 6 态规范字符串常量（兼容 Enum 与 str，零反向依赖）
@@ -722,12 +725,39 @@ def _is_subtask_enabled_in_config(
     return bool(sub.get("enabled", True)) if isinstance(sub, Mapping) else True
 
 
+def _read_recheck_due_from_runtime_state(
+    runtime_state: Mapping[str, Any] | None,
+    module_id: str,
+) -> int | None:
+    """只读读取 `runtime_state` 中的激励广告 12 小时复检到期时间戳。"""
+    if not isinstance(runtime_state, Mapping):
+        return None
+    raw: Any = None
+    cooldowns = runtime_state.get("cooldowns")
+    if isinstance(cooldowns, Mapping):
+        raw = cooldowns.get(f"{module_id}:{AD_EXHAUSTED_RECHECK_COOLDOWN_KEY}")
+    if raw is None:
+        mod_cds = runtime_state.get("moduleCooldowns")
+        if isinstance(mod_cds, Mapping):
+            mod_map = mod_cds.get(module_id)
+            if isinstance(mod_map, Mapping):
+                raw = mod_map.get(AD_EXHAUSTED_RECHECK_COOLDOWN_KEY)
+    if isinstance(raw, bool) or raw is None:
+        return None
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if val > 0 else None
+
+
 def build_rewarded_ad_card_section(
     ledger: RewardedAdSessionLedger | None,
     *,
     now_ms: int,
     desired_config: Mapping[str, Any] | None = None,
     daily_ledger: Mapping[str, Any] | None = None,
+    runtime_state: Mapping[str, Any] | None = None,
     degradation: Any = None,
 ) -> dict[str, Any]:
     """构建符合「福利」日志卡片聚合契约的「激励广告」section（含总计、池/波次状态与 5 任务明细行）。"""
@@ -771,12 +801,31 @@ def build_rewarded_ad_card_section(
             if (prog is not None and prog.daily_limit > 0)
             else int(persisted.get("dailyLimit", default_limit) or default_limit)
         )
-        exhausted_today = bool(
-            (prog is not None and prog.exhausted_today)
-            or persisted.get("exhaustedToday")
-            or persisted.get("dailyCompleted")
-            or (daily_limit > 0 and claimed_today >= daily_limit)
-        )
+        recheck_due_ms = _read_recheck_due_from_runtime_state(runtime_state, mod_id)
+        if recheck_due_ms is None:
+            raw_persisted_due = persisted.get("recheckDueAtMs")
+            if not isinstance(raw_persisted_due, bool) and raw_persisted_due is not None:
+                try:
+                    parsed_due = int(raw_persisted_due)
+                    if parsed_due > 0:
+                        recheck_due_ms = parsed_due
+                except (TypeError, ValueError):
+                    pass
+
+        recheck_cooling = bool(recheck_due_ms is not None and recheck_due_ms > int(now_ms))
+        recheck_expired = bool(recheck_due_ms is not None and recheck_due_ms <= int(now_ms))
+
+        if recheck_cooling:
+            exhausted_today = True
+        elif recheck_expired:
+            exhausted_today = False
+        else:
+            exhausted_today = bool(
+                (prog is not None and prog.exhausted_today)
+                or persisted.get("exhaustedToday")
+                or persisted.get("dailyCompleted")
+                or (daily_limit > 0 and claimed_today >= daily_limit)
+            )
 
         is_degraded = bool(
             degradation is not None
@@ -804,8 +853,21 @@ def build_rewarded_ad_card_section(
             detail_text = "配置开关已关闭"
         elif exhausted_today:
             exhausted_count += 1
-            state_label = "今日已耗尽"
-            detail_text = f"今日已领 {claimed_today}/{daily_limit}" if daily_limit > 0 else f"今日已领 {claimed_today}"
+            if recheck_cooling and recheck_due_ms is not None:
+                state_label = "冷却复检"
+                base_claim = (
+                    f"今日已领 {claimed_today}/{daily_limit}"
+                    if daily_limit > 0
+                    else f"今日已领 {claimed_today}"
+                )
+                detail_text = f"{base_claim} · 下次复检 {_format_shanghai_hhmm(recheck_due_ms)}"
+            else:
+                state_label = "今日已耗尽"
+                detail_text = (
+                    f"今日已领 {claimed_today}/{daily_limit}"
+                    if daily_limit > 0
+                    else f"今日已领 {claimed_today}"
+                )
         elif pool_until is not None:
             state_label = "广告池冷却"
             detail_text = f"共享广告池冷却至 {_format_shanghai_hhmm(pool_until)}"
@@ -879,6 +941,7 @@ def build_rewarded_ad_card_contribution(
     ad_ledger = getattr(ctx, "rewarded_ad_ledger", None)
     desired_cfg = getattr(ctx, "desired_config", None)
     daily_ledger = getattr(ctx, "daily_ledger", None)
+    runtime_state = getattr(ctx, "runtime_state", None)
     degradation = getattr(ctx, "degradation", None)
 
     section = build_rewarded_ad_card_section(
@@ -886,6 +949,7 @@ def build_rewarded_ad_card_contribution(
         now_ms=now_ms,
         desired_config=desired_cfg,
         daily_ledger=daily_ledger,
+        runtime_state=runtime_state,
         degradation=degradation,
     )
 
@@ -959,6 +1023,9 @@ def build_rewarded_ad_card_contribution(
 
 
 __all__ = [
+    "AD_EXHAUSTED_RECHECK_COOLDOWN_KEY",
+    "AD_EXHAUSTED_RECHECK_COOLDOWN_MS",
+    "AD_EXHAUSTED_RECHECK_REASON",
     "AD_EXTERNAL_JUMP_BREAKER_TITLE",
     "AD_EXTERNAL_JUMP_FAULT_CODE",
     "AD_POOL_COOLDOWN_MS",

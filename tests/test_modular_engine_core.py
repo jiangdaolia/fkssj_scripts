@@ -1438,7 +1438,7 @@ async def test_real_execution_engine_e2e_custom_module_registry_http_lifecycle_a
             assert caps_resp_1["demandSources"]["museum"] == "connected"
             assert caps_resp_1["demandSources"]["trade"] == "unimplemented"
             assert caps_resp_1["logCards"]["海兽"] == "partial"
-            assert caps_resp_1["logCards"]["博物馆探宝"] == "connected"
+            assert caps_resp_1["logCards"]["博物馆探宝"] == "partial"
             assert caps_resp_1["logCards"]["贸易港口"] == "unimplemented"
 
             real_engine.register_module(FakePetCombatModule())

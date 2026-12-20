@@ -15,7 +15,6 @@ import pytest
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.core.contracts import (
     EntryVerificationResult,
-    FinishScope,
     TaskOutcomeStatus,
 )
 from backend.engine.modules.antique.ad_recruit import AntiqueAdRecruitClaimTask
@@ -245,8 +244,9 @@ def test_real_exhausted_frames_05_and_09_execute_zero_clicks_and_mark_daily() ->
         panel_session={"ad_shop_frame": f_shop},
     )
     draft_shop = asyncio.run(WelfareAdShopClaimTask().execute(ctx_shop, entry=entry_shop))
-    assert draft_shop.status is TaskOutcomeStatus.COMPLETED
-    assert draft_shop.finish_scope is FinishScope.DAILY
+    assert draft_shop.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert draft_shop.persistent_schedule is True
+    assert draft_shop.wake_at_ms is not None
     assert draft_shop.daily_exhaustion is not None
     assert draft_shop.daily_exhaustion.is_positive_evidence is True
     assert draft_shop.verified_noop is True
@@ -274,8 +274,9 @@ def test_real_exhausted_frames_05_and_09_execute_zero_clicks_and_mark_daily() ->
         panel_session={"recruit_frame": f_ant},
     )
     draft_ant = asyncio.run(AntiqueAdRecruitClaimTask().execute(ctx_ant, entry=entry_ant))
-    assert draft_ant.status is TaskOutcomeStatus.COMPLETED
-    assert draft_ant.finish_scope is FinishScope.DAILY
+    assert draft_ant.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert draft_ant.persistent_schedule is True
+    assert draft_ant.wake_at_ms is not None
     assert draft_ant.daily_exhaustion is not None
     assert draft_ant.daily_exhaustion.is_positive_evidence is True
     assert draft_ant.verified_noop is True
@@ -319,8 +320,9 @@ def test_real_player_service_e2e_replay_for_ad_shop_and_antique_recruit() -> Non
         panel_session={"ad_shop_frame": f_shop0},
     )
     draft_s = asyncio.run(WelfareAdShopClaimTask().execute(ctx_s, entry=entry_s))
-    assert draft_s.status is TaskOutcomeStatus.COMPLETED
-    assert draft_s.finish_scope is FinishScope.DAILY
+    assert draft_s.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert draft_s.persistent_schedule is True
+    assert draft_s.wake_at_ms is not None
     assert draft_s.claimed_made_progress is True
     assert len(draft_s.action_evidences) == 1
     assert ledger_s.wave_watched_count == 1
@@ -358,8 +360,9 @@ def test_real_player_service_e2e_replay_for_ad_shop_and_antique_recruit() -> Non
         panel_session={"recruit_frame": f_ant0},
     )
     draft_a = asyncio.run(AntiqueAdRecruitClaimTask().execute(ctx_a, entry=entry_a))
-    assert draft_a.status is TaskOutcomeStatus.COMPLETED
-    assert draft_a.finish_scope is FinishScope.DAILY
+    assert draft_a.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert draft_a.persistent_schedule is True
+    assert draft_a.wake_at_ms is not None
     assert draft_a.claimed_made_progress is True
     assert len(draft_a.action_evidences) == 1
     assert ledger_a.wave_watched_count == 1

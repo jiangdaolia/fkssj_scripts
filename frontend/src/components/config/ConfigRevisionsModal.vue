@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { Modal } from 'ant-design-vue'
 import { desiredConfigApi, formatRevisionSourceLabel } from '../../api/desiredConfigApi'
+import { summarizeDesiredConfigSnapshot } from '../../engine/configDisplayDomain'
 import {
   currentConfigRole,
   desiredConfigStore,
@@ -21,12 +22,18 @@ const emit = defineEmits<{
 
 const previewDetail = ref<ConfigRevisionDetailResponse | null>(null)
 const previewLoading = ref(false)
+const showRawJson = ref(false)
+
+const previewSummary = computed(() =>
+  summarizeDesiredConfigSnapshot(previewDetail.value?.desiredConfig, desiredConfigStore.catalog)
+)
 
 watch(
   () => props.open,
   (isOpen) => {
     if (isOpen) {
       previewDetail.value = null
+      showRawJson.value = false
       void loadAccountRevisions()
     }
   }
@@ -42,8 +49,10 @@ async function handleInspectRevision(revision: number) {
   if (aid === null) return
   if (previewDetail.value?.revision === revision) {
     previewDetail.value = null
+    showRawJson.value = false
     return
   }
+  showRawJson.value = false
   previewLoading.value = true
   try {
     previewDetail.value = await desiredConfigApi.getConfigRevisionDetail(aid, revision)
@@ -139,7 +148,63 @@ function handleRollback(targetRevision: number) {
 
           <div v-if="previewDetail?.revision === rev.revision" class="rev-preview">
             <a-spin :spinning="previewLoading">
-              <pre>{{ JSON.stringify(previewDetail.desiredConfig, null, 2) }}</pre>
+              <div class="rev-summary-box">
+                <div class="rev-summary-meta">
+                  <span>修订版本：<strong>#v{{ previewDetail.revision }}</strong></span>
+                  <span>来源：{{ formatRevisionSourceLabel(previewDetail.source) }}</span>
+                  <span>保存时间：{{ formatTimestamp(previewDetail.createdAt) }}</span>
+                </div>
+                <div v-if="previewDetail.note" class="rev-summary-note">
+                  备注：{{ previewDetail.note }}
+                </div>
+
+                <div class="rev-summary-stats">
+                  <span v-if="previewSummary.totalVisibleCustomized > 0">
+                    已调整配置项：<strong>{{ previewSummary.totalVisibleCustomized }}</strong> 项
+                  </span>
+                  <span v-else>当前为标准默认配置，无自定义修改</span>
+                  <span v-if="previewSummary.compatCustomizedCount > 0">
+                    · 底层兼容配置变更（共 {{ previewSummary.compatCustomizedCount }} 项）
+                  </span>
+                </div>
+
+                <div v-if="previewSummary.enabledModules.length > 0" class="rev-summary-modules">
+                  已启用玩法模块：{{ previewSummary.enabledModules.slice(0, 10).join('、')
+                  }}{{
+                    previewSummary.enabledModules.length > 10
+                      ? ` 等 ${previewSummary.enabledModules.length} 个模块`
+                      : ''
+                  }}
+                </div>
+
+                <div v-if="previewSummary.highlights.length > 0" class="rev-summary-highlights">
+                  <div class="rev-highlights-title">主要自定义摘要：</div>
+                  <div
+                    v-for="hl in previewSummary.highlights"
+                    :key="hl.path"
+                    class="rev-highlight-row"
+                    :data-field-path="hl.path"
+                  >
+                    <span>{{ hl.breadcrumb }}</span>
+                    <span class="rev-highlight-val">{{ hl.valueText }}</span>
+                  </div>
+                </div>
+
+                <div class="rev-raw-toggle">
+                  <a-button
+                    size="small"
+                    type="link"
+                    style="padding: 0"
+                    @click="showRawJson = !showRawJson"
+                  >
+                    {{ showRawJson ? '收起原始数据（高级 JSON）' : '查看原始数据（高级 JSON）' }}
+                  </a-button>
+                </div>
+
+                <div v-if="showRawJson" class="rev-raw-json">
+                  <pre>{{ JSON.stringify(previewDetail.desiredConfig, null, 2) }}</pre>
+                </div>
+              </div>
             </a-spin>
           </div>
         </div>
@@ -179,6 +244,74 @@ function handleRollback(targetRevision: number) {
 
 .rev-preview {
   margin-top: 8px;
+}
+
+.rev-summary-box {
+  background: #f8fbfd;
+  border: 1px solid #d5e4ef;
+  border-radius: 8px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12.5px;
+  color: #263d4b;
+}
+
+.rev-summary-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  color: #3d5667;
+}
+
+.rev-summary-note,
+.rev-summary-modules {
+  color: #4b6578;
+}
+
+.rev-summary-stats {
+  color: #1f5378;
+}
+
+.rev-summary-highlights {
+  background: #ffffff;
+  border: 1px solid #e2edf4;
+  border-radius: 6px;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.rev-highlights-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: #497b96;
+}
+
+.rev-highlight-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.rev-highlight-val {
+  color: #166534;
+  background: #ecfdf5;
+  padding: 1px 6px;
+  border-radius: 4px;
+}
+
+.rev-raw-toggle {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 2px;
+}
+
+.rev-raw-json {
   background: #0f172a;
   color: #e2e8f0;
   border-radius: 8px;
@@ -188,7 +321,7 @@ function handleRollback(targetRevision: number) {
   font-size: 11.5px;
 }
 
-.rev-preview pre {
+.rev-raw-json pre {
   margin: 0;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }

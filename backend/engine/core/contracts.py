@@ -170,6 +170,44 @@ class SuspendedReason(str, Enum):
     DEGRADED = "degraded"
 
 
+def _normalize_implemented_config_paths(
+    raw_paths: Any, *, owner: str
+) -> tuple[str, ...]:
+    """归一化精确叶子配置路径声明（ADR-0029），严格解耦于热重载 watched_config_paths。"""
+    if raw_paths is None:
+        return ()
+    if isinstance(raw_paths, (str, bytes)):
+        items: Iterable[Any] = (raw_paths,)
+    elif isinstance(raw_paths, Iterable):
+        items = raw_paths
+    else:
+        raise TypeError(
+            f"{owner}.implemented_config_paths 必须为字符串或字符串可迭代对象: {raw_paths!r}"
+        )
+    normalized: list[str] = []
+    for entry in items:
+        if not isinstance(entry, str):
+            raise TypeError(
+                f"{owner}.implemented_config_paths 仅允许精确点分字符串路径（禁止元组前缀）: {entry!r}"
+            )
+        clean = entry.strip()
+        if not clean or any(ch.isspace() for ch in clean):
+            raise ValueError(
+                f"{owner}.implemented_config_paths 不允许空字符串或空白字符: {entry!r}"
+            )
+        if clean.startswith("@"):
+            raise ValueError(
+                f"{owner}.implemented_config_paths 禁止直接声明虚拟折叠开关 {clean!r}（由解析器自动聚合）"
+            )
+        if clean.startswith(".") or clean.endswith(".") or ".." in clean:
+            raise ValueError(
+                f"{owner}.implemented_config_paths 包含非法点分路径: {entry!r}"
+            )
+        if clean not in normalized:
+            normalized.append(clean)
+    return tuple(normalized)
+
+
 @dataclass(frozen=True)
 class TaskDescriptor:
     """单个调度任务的静态声明式元数据契约（1 模块可声明 1..N 个任务）。"""
@@ -193,6 +231,7 @@ class TaskDescriptor:
     idle_fill_before_quiescence: bool = False
     tail_in_tier: bool = False
     watched_config_paths: tuple[tuple[str, ...], ...] = ()
+    implemented_config_paths: tuple[str, ...] = ()
     requires_facts: tuple[FactRequirement, ...] = ()
     provides_facts: tuple[FactProvision, ...] = ()
     panel_group: str = ""
@@ -356,6 +395,15 @@ class TaskDescriptor:
             if parts not in norm_paths:
                 norm_paths.append(parts)
         object.__setattr__(self, "watched_config_paths", tuple(norm_paths))
+
+        object.__setattr__(
+            self,
+            "implemented_config_paths",
+            _normalize_implemented_config_paths(
+                self.implemented_config_paths,
+                owner=f"TaskDescriptor({clean_id})",
+            ),
+        )
 
         # 归一化前置事实依赖与产出
         norm_reqs: list[FactRequirement] = []
@@ -640,6 +688,7 @@ class ModuleDescriptor:
     is_demand_enabled: DemandSwitchResolver | None = None
     capability_id: str | None = None
     capability_status: CapabilityStatus = "connected"
+    implemented_config_paths: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         clean_id = str(self.module_id or "").strip()
@@ -659,6 +708,14 @@ class ModuleDescriptor:
             clean_id, eff_cap
         )
         object.__setattr__(self, "target_card", clean_card)
+        object.__setattr__(
+            self,
+            "implemented_config_paths",
+            _normalize_implemented_config_paths(
+                self.implemented_config_paths,
+                owner=f"ModuleDescriptor({clean_id})",
+            ),
+        )
 
     @property
     def effective_capability_id(self) -> str:
@@ -1248,7 +1305,11 @@ class TaskExecutionDraft:
         wait_summary: str = "",
         claimed_made_progress: bool = False,
         action_evidences: Iterable[ActionEvidence] = (),
+        daily_exhaustion: DailyExhaustionEvidence | None = None,
+        verified_noop: bool = False,
+        verified_noop_reason: str = "",
         event: TaskEventContribution | Mapping[str, Any] | None = None,
+        daily_commit_fn: DailyCommitCallback | None = None,
         peer_drafts: Mapping[str, TaskExecutionDraft] | None = None,
     ) -> TaskExecutionDraft:
         return cls(
@@ -1258,7 +1319,11 @@ class TaskExecutionDraft:
             wait_summary=str(wait_summary or ""),
             claimed_made_progress=claimed_made_progress,
             action_evidences=tuple(action_evidences),
+            daily_exhaustion=daily_exhaustion,
+            verified_noop=verified_noop,
+            verified_noop_reason=str(verified_noop_reason or ""),
             event=event,
+            daily_commit_fn=daily_commit_fn,
             peer_drafts=dict(peer_drafts or {}),
         )
 

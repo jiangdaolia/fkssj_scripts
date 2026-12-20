@@ -3760,8 +3760,8 @@ def test_adr0019_inline_probe_discovers_new_instant_crafts_full_and_immediately_
     assert rep.ok is True
     assert "粗铁" in fp_state.permanent.permanent_instant_items
     assert state["stock"]["粗铁"] == 50
-    # ADR-0024 零跨厂折返：海水提取厂仅含秒产淡水（无非秒产），Wave 2 不折返海水提取厂（消耗 40 淡水后余 10）
-    assert state["stock"]["淡水"] == 10
+    # ADR-0030 波尾空厂秒产补回：海水提取厂虽无非秒产计划，但淡水被金属厂消耗至 10，波尾顺路补满回 50
+    assert state["stock"]["淡水"] == 50
 
 
 def test_adr0019_consumer_building_fill_immediately_refills_consumed_instant_before_next_consumer() -> None:
@@ -3877,9 +3877,13 @@ def test_adr0019_consumer_building_fill_immediately_refills_consumed_instant_bef
 
     assert len(iron_indices) == 1
     assert len(clothes_indices) == 1
-    # ADR-0024 零跨厂折返：纯秒产厂（海水提取厂/材料厂）Wave 2 无非秒产可排，零折返访问
-    assert len(water_indices) == 0
-    assert len(cloth_indices) == 0
+    # ADR-0030 波尾空厂秒产补回：消费厂全部排完后，波尾顺路把被消耗的纯秒产空厂（海水提取厂/材料厂）补满至 50
+    assert len(water_indices) == 4
+    assert len(cloth_indices) == 1
+    assert min(water_indices) > max(iron_indices)
+    assert min(cloth_indices) > max(clothes_indices)
+    assert state["stock"]["淡水"] == 50
+    assert state["stock"]["布匹"] == 50
     assert state["queue_by_bldg"]["金属厂"].get("粗铁", 0) == 1
     assert state["queue_by_bldg"]["服装作坊"].get("衣服", 0) == 1
 

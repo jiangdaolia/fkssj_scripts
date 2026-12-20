@@ -151,7 +151,12 @@ class CardAssembler:
 
     def active_card_capabilities(self) -> dict[str, CapabilityStatus]:
         raw_caps = self._registry.derive_capabilities()
-        all_cards = resolve_account_card_capabilities(self._engine_type, raw_caps)
+        derived_paths = self._registry.derive_implemented_config_paths()
+        all_cards = resolve_account_card_capabilities(
+            self._engine_type,
+            raw_caps,
+            implemented_config_paths=derived_paths or None,
+        )
         return {
             card: st
             for card, st in all_cards.items()

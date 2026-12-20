@@ -362,3 +362,53 @@ def test_restart_console_refuses_to_kill_same_repo_non_uvicorn_listener(tmp_path
             except subprocess.TimeoutExpired:
                 dummy_proc.kill()
                 dummy_proc.wait(timeout=5)
+
+
+def test_restart_console_rejects_missing_custom_venv_dir(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    script_path = repo_root / "scripts" / "restart_console.sh"
+    missing_venv = tmp_path / "nonexistent-venv"
+
+    completed = subprocess.run(
+        ["bash", str(script_path), "--check-only"],
+        cwd=repo_root,
+        env={
+            **os.environ,
+            "VENV_DIR": str(missing_venv),
+        },
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+
+    assert completed.returncode == 1
+    assert "指定的 VENV_DIR 不包含可执行 python" in completed.stderr
+
+
+def test_restart_console_check_only_probes_loopback_for_wildcard_host() -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    script_path = repo_root / "scripts" / "restart_console.sh"
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        unused_port = sock.getsockname()[1]
+
+    completed = subprocess.run(
+        ["bash", str(script_path), "--check-only"],
+        cwd=repo_root,
+        env={
+            **os.environ,
+            "HOST": "0.0.0.0",
+            "PORT": str(unused_port),
+        },
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+
+    assert completed.returncode == 0
+    assert f"http://127.0.0.1:{unused_port}/api/health" in completed.stdout

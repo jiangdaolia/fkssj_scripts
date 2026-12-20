@@ -165,6 +165,10 @@ describe('ConfigFieldControl 工厂锁定开关渲染与防关闭拦截 (ADR-002
       const text = collectText(root)
       expect(text).toContain('已锁定开启')
       expect(text).toContain('原子工厂')
+      expect(text).not.toContain(path)
+      expect(
+        collectNodes(root).some((n) => n.props['data-field-path'] === path)
+      ).toBe(true)
 
       // 即使强行触发 switch change(false)，也必须被拦截，绝不写入或触发 change
       const triggerChange = switchNode!.props.onTriggerChange as (v: boolean) => void

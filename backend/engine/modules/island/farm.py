@@ -28,7 +28,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 import math
 import re
 from typing import Any, Literal
@@ -159,6 +159,7 @@ from backend.engine.recipe_dag import (
     CANONICAL_CROP_ORDER,
     DEFAULT_CROP_YIELD_PER_PLOT,
     DEFAULT_NATIVE_STOCK_CAP,
+    strip_seed_suffix,
 )
 from backend.engine.safety_runtime import DegradedBuildingRecord
 from backend.engine.scheduling_projector import (
@@ -1514,6 +1515,47 @@ def _enter_farm_panel_common(
     }
 
 
+def _are_all_unlocked_crops_physically_full(
+    crop_stock: Mapping[str, int],
+    crop_full_flags: Mapping[str, bool],
+    *,
+    dynamic_crop_cap: int,
+    unlocked_seeds: Collection[str] | None = None,
+) -> bool:
+    """判定全部已解锁农作物是否均已物理满仓（红条满仓 或 物理库存 >= 动态满仓上限）。
+
+    - 必须先观测到非空的左上角作物栏（`crop_stock` 或 `crop_full_flags` 非空）；
+    - 若已知选种厂 `unlocked_seeds` 清单，则清单中全部已解锁品种均须被左上角作物栏覆盖且满仓，
+      防止 OCR 漏读单一未满仓品种时误早停；
+    - 若 `unlocked_seeds` 未知，则要求左上角实测到的全部品种均已物理满仓。
+    """
+    observed_crops: set[str] = {
+        str(k).strip() for k in crop_stock.keys() if str(k).strip()
+    } | {str(k).strip() for k in crop_full_flags.keys() if str(k).strip()}
+    if not observed_crops:
+        return False
+
+    if unlocked_seeds:
+        unlocked_crops = {
+            strip_seed_suffix(s) for s in unlocked_seeds if str(s).strip()
+        }
+        if unlocked_crops and not unlocked_crops.issubset(observed_crops):
+            return False
+        check_crops = unlocked_crops | observed_crops
+    else:
+        check_crops = observed_crops
+
+    return bool(check_crops) and all(
+        judge_crop_full(
+            crop_name,
+            crop_owned=int(crop_stock.get(crop_name, 0)),
+            red_bar_full=crop_full_flags,
+            crop_cap=dynamic_crop_cap,
+        )
+        for crop_name in check_crops
+    )
+
+
 def _any_crop_full_blocking_harvest(
     crop_stock: Mapping[str, int],
     crop_full_flags: Mapping[str, bool],
@@ -1612,6 +1654,10 @@ _FARM_HARVEST_DESCRIPTOR = TaskDescriptor(
         ("island", "farm", "enabled"),
         ("island", "farm", "harvest"),
     ),
+    implemented_config_paths=(
+        "island.farm.enabled",
+        "island.farm.harvest",
+    ),
     provides_facts=(
         FactProvision(
             fact_key=FACT_FARM_PLOTS,
@@ -1638,6 +1684,14 @@ _FARM_REPLANT_DESCRIPTOR = TaskDescriptor(
         ("island", "farm", "seedFactory"),
         ("island", "farm", "cropSettings"),
         ("island", "farm", "demandPriority"),
+    ),
+    implemented_config_paths=(
+        "island.farm.enabled",
+        "island.farm.plantingEnabled",
+        "island.farm.plantMode",
+        "island.farm.demandPriority",
+        "island.farm.cropSettings",
+        "island.farm.seedFactory",
     ),
     requires_facts=(
         FactRequirement(
@@ -2289,6 +2343,7 @@ class FarmHarvestTask(BaseAutonomousTask):
         action_evidences: list[ActionEvidence] = []
         no_change_attempts = 0
         mature_full_blocked_count = 0
+        all_crops_full_early_stop = False
         reached_end = False
         crop_bar_fresh = False
         seed_tray_fresh = bool(fact_seed_stock)
@@ -2649,6 +2704,41 @@ class FarmHarvestTask(BaseAutonomousTask):
                     elif state == "empty" and parsed.get("is_live_plant_prompt"):
                         seed_tray_attempts += 1
 
+                # 检查第 1 块农田时，若左上角已确认全部已解锁作物物理满仓（红条满仓或物理库存 >= 上限），
+                # 后续地块既无法收割入仓也无需补种，立即退出巡检，不再继续检查后续农田。
+                if (
+                    col == 0
+                    and row_in_col == 0
+                    and _are_all_unlocked_crops_physically_full(
+                        crop_stock,
+                        crop_full_flags,
+                        dynamic_crop_cap=dynamic_crop_cap,
+                        unlocked_seeds=unlocked_seeds,
+                    )
+                ):
+                    _sync_full_flags_from_parsed(parsed)
+                    if state == "mature":
+                        rec.status = "mature_full_blocked"
+                        mature_full_blocked_count += 1
+                    elif state == "growing" and parsed is not None:
+                        crop_name, rem_s = _parse_growing_plot_info(
+                            str(parsed.get("header_text") or "")
+                        )
+                        obs_ms = live_now_ms(ctx)  # type: ignore[arg-type]
+                        rec.status = "growing"
+                        if crop_name:
+                            rec.crop_name = crop_name
+                        rec.remaining_s = rem_s
+                        rec.observed_at_ms = obs_ms
+                        rec.mature_at_ms = (
+                            obs_ms + int(rem_s) * 1000 if rem_s > 0 else None
+                        )
+                    elif state == "empty":
+                        rec.status = "empty"
+                    all_crops_full_early_stop = True
+                    reached_end = True
+                    break
+
                 if state == "mature" and frame is not None and parsed is not None:
                     if farm_cfg.harvest_enabled:
                         pre_crop_total = sum(
@@ -2906,6 +2996,7 @@ class FarmHarvestTask(BaseAutonomousTask):
         all_plots_known_growing = bool(
             unlocked_now
             and not preempted_mid_harvest
+            and not all_crops_full_early_stop
             and total_empty_after == 0
             and mature_full_blocked_count == 0
             and next_mature_at_ms is not None
@@ -2967,6 +3058,7 @@ class FarmHarvestTask(BaseAutonomousTask):
                     "fullCrops": sorted(k for k, v in crop_full_flags.items() if v),
                     "lockedPlotsSkipped": locked_plots_skipped,
                     "seedTrayObserved": seed_tray_observed,
+                    "allCropsFullEarlyStop": all_crops_full_early_stop,
                 },
             )
 
@@ -2996,6 +3088,7 @@ class FarmHarvestTask(BaseAutonomousTask):
                 "pass1_persisted_farm_plots": persisted_plots_map,
                 "next_mature_at_ms": next_mature_at_ms,
                 "all_plots_known_growing": all_plots_known_growing,
+                "all_crops_full_early_stop": all_crops_full_early_stop,
             },
         )
         if planted_records_pass1:
@@ -3040,7 +3133,10 @@ class FarmHarvestTask(BaseAutonomousTask):
         verified_noop = False
         verified_noop_reason = ""
         if not made_progress_pass1:
-            if not farm_cfg.harvest_enabled:
+            if all_crops_full_early_stop:
+                verified_noop = True
+                verified_noop_reason = "检查第1块农田时确认全部已解锁农作物均已满仓，停止巡检后续农田"
+            elif not farm_cfg.harvest_enabled:
                 verified_noop = True
                 verified_noop_reason = "农田自动收割开关未开启"
             elif mature_full_blocked_count > 0:

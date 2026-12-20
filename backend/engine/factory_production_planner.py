@@ -40,6 +40,7 @@ from backend.engine.factory_wave2_planner import (
     Wave2BuildingSnapshot as Wave2BuildingSnapshot,
     Wave2SortBucket as Wave2SortBucket,
     compute_ring_shortest_distance as compute_ring_shortest_distance,
+    list_unfulfilled_building_instant_items as list_unfulfilled_building_instant_items,
     plan_wave2_buildings as plan_wave2_buildings,
 )
 from backend.engine.recipe_dag import (
@@ -1092,6 +1093,7 @@ def select_next_item_for_empty_building(
     demand_rows: Sequence[OrderedDemandRow] | None = None,
     permanent_instant_items: Collection[str] = (),
     daily_known_durations_s: Mapping[str, float] | None = None,
+    daily_non_instant_items: Collection[str] | None = None,
     strict_max_known_duration_s: float | None = None,
     max_known_duration_s: float | None = None,
 ) -> NextItemDecision | None:
@@ -1141,6 +1143,16 @@ def select_next_item_for_empty_building(
     in_prog = _normalize_item_int_map(in_progress_by_item)
     instant_set = _normalize_item_set(permanent_instant_items)
     known_durations = _normalize_known_durations(daily_known_durations_s)
+    non_instant_set = (
+        _normalize_item_set(daily_non_instant_items)
+        if daily_non_instant_items is not None
+        else None
+    )
+    prioritize_unprobed = (
+        non_instant_set is not None
+        and max_known_duration_s is None
+        and strict_max_known_duration_s is None
+    )
     depths = compute_crafted_depths(recipes)
     rows_tuple = tuple(demand_rows or ())
 
@@ -1233,20 +1245,25 @@ def select_next_item_for_empty_building(
             if has_forbidden_ingredient(node, forbidden_for_restock):
                 continue
             tier = "restock"
-            item_target = targets.get(item, 0)
-            relative_level = Fraction(current_total, max(1, item_target + ds_need))
-            sort_key = (
-                2,
-                relative_level,
-                0 if ds_need > 0 else 1,
-                current_total,
-                depth,
-                -total_restock_need,
-                -ds_need,
-                -self_gap,
-                slot_key,
-                item,
-            )
+            known_dur_check = known_durations.get(item)
+            if (
+                prioritize_unprobed
+                and known_dur_check is None
+                and non_instant_set is not None
+                and item not in non_instant_set
+            ):
+                base_dur_key = (
+                    node.duration_seconds if node.duration_seconds is not None else 999_999
+                )
+                sort_key = (2, 0, depth, base_dur_key, slot_key, item)
+            else:
+                relative_level = Fraction(
+                    current_total, max(1, targets.get(item, 0) + ds_need)
+                )
+                sort_key = (
+                    2, 1, relative_level, 0 if ds_need > 0 else 1, current_total,
+                    depth, -total_restock_need, -ds_need, -self_gap, slot_key, item,
+                )
 
         if tier is None or sort_key is None:
             continue
@@ -1296,6 +1313,7 @@ def plan_empty_building_cycle(
     demand_rows: Sequence[OrderedDemandRow] | None = None,
     permanent_instant_items: Collection[str] = (),
     daily_known_durations_s: Mapping[str, float] | None = None,
+    daily_non_instant_items: Collection[str] | None = None,
     empty_buildings: Collection[str] = (),
     min_batch_seconds: float = DEFAULT_MIN_BATCH_DURATION_S,
     queue_capacity: int = DEFAULT_QUEUE_CAPACITY,
@@ -1384,6 +1402,7 @@ def plan_empty_building_cycle(
             demand_rows=rows_tuple,
             permanent_instant_items=permanent_instant_items,
             daily_known_durations_s=daily_known_durations_s,
+            daily_non_instant_items=daily_non_instant_items,
             max_known_duration_s=slot_budget_s,
         )
         if decision is None:
