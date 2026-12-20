@@ -51,6 +51,7 @@ def test_recipe_dag_pure_core_and_dynamic_demand_source_projection_zero_ghost_re
     cfg["guild"]["order"] = True
     cfg["guild"]["merchant"]["enabled"] = True
     cfg["island"]["resident"]["enabled"] = True
+    cfg["island"]["resident"]["stockThreshold"] = 0
 
     before_snapshot = copy.deepcopy(cfg)
 
@@ -455,22 +456,26 @@ async def test_task_scheduler_priority_eligibility_recoverable_degradation_and_f
         )
 
     def _exec_resident(ctx: CycleContext) -> TaskExecutionOutcome:
-        from backend.engine.modules.island._fulfillment_helpers import (
-            available_stock_for_task,
-            consume_task_stock,
-        )
+        from backend.engine.core.demand_table import compute_higher_priority_forbidden_items
 
         task_id = "island.resident:deliver"
         execution_trace.append(task_id)
         assert ctx.ledger is not None
-        avail = available_stock_for_task(ctx, task_id, "resident", "布匹")
-        used = min(3, avail)
-        if used > 0:
-            consume_task_stock(ctx, task_id, "resident", "布匹", used)
-        if used < 3:
-            ctx.ledger.set_task_demands(task_id, {"布匹": 3 - used})
-            ctx.ledger.recompute()
-            return TaskExecutionOutcome.waiting_resource(wait_summary=f"缺布匹×{3 - used}")
+        assert ctx.demand_table is not None
+        rows = ctx.demand_table.active_rows(projection=ctx.projection, registry=registry)
+        caller_rank = ctx.demand_table.rank_for_source("resident", projection=ctx.projection)
+        forbidden = compute_higher_priority_forbidden_items(
+            rows, caller_rank, caller_source_id=task_id
+        )
+        # 按表礼让：布匹已被更高顺位的 museum 登记在模块需求表中，居民必须礼让布匹
+        if "布匹" in forbidden:
+            ctx.set_output("_yielded_items_by_source", {"resident": sorted(forbidden)})
+            ctx.demand_table.set_demands(task_id, {"布匹": 3})
+            return TaskExecutionOutcome.waiting_schedule(
+                ctx.now_ms() + 300_000,
+                persistent=False,
+                wait_summary="按表礼让布匹并独立冷却",
+            )
         return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
 
     class FakeResidentModule(BaseGameplayModule):
@@ -502,10 +507,13 @@ async def test_task_scheduler_priority_eligibility_recoverable_degradation_and_f
     def _exec_museum(ctx: CycleContext) -> TaskExecutionOutcome:
         task_id = "island.museum:exhibit"
         execution_trace.append(task_id)
-        assert ctx.ledger is not None
-        ctx.ledger.set_task_demands(task_id, {"布匹": 2, "海藻酒": 1})
-        ctx.ledger.recompute()
-        return TaskExecutionOutcome.waiting_resource(wait_summary="缺海藻酒×1")
+        assert ctx.demand_table is not None
+        ctx.demand_table.set_demands(task_id, {"布匹": 2, "海藻酒": 1})
+        return TaskExecutionOutcome.waiting_schedule(
+            ctx.now_ms() + 300_000,
+            persistent=False,
+            wait_summary="缺海藻酒×1",
+        )
 
     class FakeMuseumModule(BaseGameplayModule):
         descriptor = ModuleDescriptor(
@@ -670,13 +678,11 @@ async def test_task_scheduler_priority_eligibility_recoverable_degradation_and_f
         epoch="ep-sched-1",
         sink=sink,
     )
-    ledger = SharedResourceLedger(
-        registry=registry,
-        projection=projection,
-        desired_config=cfg,
-        degradation=safety.degradation,
-    )
-    scheduler = TaskScheduler(registry=registry, ledger=ledger)
+    from backend.engine.core import ModuleDemandTable
+
+    ledger = SharedResourceLedger()
+    demand_table = ModuleDemandTable(registry=registry)
+    scheduler = TaskScheduler(registry=registry, ledger=ledger, demand_table=demand_table)
     ctx_run = CycleContext.for_snapshot(
         account_id=account_id,
         epoch="ep-sched-1",
@@ -689,6 +695,7 @@ async def test_task_scheduler_priority_eligibility_recoverable_degradation_and_f
         registered_module_ids=registry.module_ids,
     )
     ctx_run.ledger = ledger
+    ctx_run.demand_table = demand_table
 
     async def _round_fn(_attempt: int) -> CycleContext:
         await scheduler.hydrate(ctx_run)
@@ -706,10 +713,10 @@ async def test_task_scheduler_priority_eligibility_recoverable_degradation_and_f
         "activity.seaKing:trade:attempt",
         "welfare.daily:idle_chest:done",
     ]
-    assert ledger.gap_plan is not None
-    assert ledger.gap_plan.reservations_by_source["island.museum:exhibit"] == {"布匹": 2}
-    assert (ctx_done.get_output("_consumed_inventory_by_source") or {}).get("resident") == {"布匹": 1}
-    assert ledger.gap_plan.factory_net_gaps["海藻酒"] == 1
+    assert demand_table.get_demands("island.museum:exhibit") == {"布匹": 2, "海藻酒": 1}
+    yielded_res = set((ctx_done.get_output("_yielded_items_by_source") or {}).get("resident") or ())
+    assert {"布匹", "海藻酒"}.issubset(yielded_res)
+    assert demand_table.get_demands("island.resident:deliver") == {"布匹": 3}
 
     assert safety.degradation.is_task_degraded("activity.seaKing:trade") is True
     assert safety.degradation.is_task_degraded("welfare.daily:idle_chest") is False
@@ -755,9 +762,7 @@ async def test_task_scheduler_priority_eligibility_recoverable_degradation_and_f
         )
 
     fatal_reg = ModuleRegistry([FakeForbiddenClickModule()])
-    fatal_ledger = SharedResourceLedger(
-        registry=fatal_reg, projection=projection, desired_config=cfg, degradation=safety.degradation
-    )
+    fatal_ledger = SharedResourceLedger()
     fatal_sched = TaskScheduler(registry=fatal_reg, ledger=fatal_ledger)
     fatal_ctx = CycleContext.for_snapshot(
         account_id=account_id,
@@ -812,9 +817,7 @@ async def test_task_scheduler_priority_eligibility_recoverable_degradation_and_f
         )
 
     cb_reg = ModuleRegistry([FakeCircuitBreakerModule()])
-    cb_ledger = SharedResourceLedger(
-        registry=cb_reg, projection=projection, desired_config=cfg, degradation=safety.degradation
-    )
+    cb_ledger = SharedResourceLedger()
     cb_sched = TaskScheduler(registry=cb_reg, ledger=cb_ledger)
     cb_ctx = CycleContext.for_snapshot(
         account_id=account_id,
@@ -1026,7 +1029,11 @@ async def test_real_execution_engine_e2e_custom_module_registry_http_lifecycle_a
         )
 
         def build_card(self, ctx: CycleContext) -> CardContribution:
-            gap_plan = ctx.ledger.gap_plan if ctx.ledger is not None else None
+            sea_wine_need = (
+                ctx.demand_table.get_demands("island.museum:exhibit").get("海藻酒", 0)
+                if ctx.demand_table is not None
+                else 0
+            )
             return CardContribution(
                 card_name="工厂",
                 header_stats=[
@@ -1039,7 +1046,7 @@ async def test_real_execution_engine_e2e_custom_module_registry_http_lifecycle_a
                     "ts": ctx.now_ms(),
                     "status": "info",
                     "title": "工厂库存已同步",
-                    "desc": f"海藻酒净缺口={gap_plan.factory_net_gaps.get('海藻酒', 0) if gap_plan else 0}",
+                    "desc": f"海藻酒表内需求={sea_wine_need}",
                 },
             )
 
@@ -1047,17 +1054,18 @@ async def test_real_execution_engine_e2e_custom_module_registry_http_lifecycle_a
         task_id = "island.museum:exhibit"
         round_events_log.append(task_id)
         assert ctx.get_config_slice("island", "museum", "enabled") is True
-        assert ctx.ledger is not None
-        ctx.ledger.set_task_demands(task_id, {"布匹": 3, "海藻酒": 2})
-        ctx.ledger.recompute()
-        return TaskExecutionOutcome.waiting_resource(
-            wait_summary="锁定布匹×3、海藻酒×1",
+        assert ctx.demand_table is not None
+        ctx.demand_table.set_demands(task_id, {"布匹": 3, "海藻酒": 2})
+        return TaskExecutionOutcome.waiting_schedule(
+            ctx.now_ms() + 300_000,
+            persistent=False,
+            wait_summary="登记布匹×3、海藻酒×2",
             made_progress=True,
             event=TaskEventContribution(
                 module="博物馆探宝",
                 status="success",
-                title="博物馆展品需求预留完成",
-                desc="锁定布匹×3、海藻酒×1",
+                title="博物馆展品需求已写表",
+                desc="写入布匹×3、海藻酒×2",
             ),
         )
 
@@ -1091,40 +1099,38 @@ async def test_real_execution_engine_e2e_custom_module_registry_http_lifecycle_a
         )
 
         def build_card(self, ctx: CycleContext) -> CardContribution:
-            reserved = (
-                ctx.ledger.gap_plan.reservations_by_source.get("island.museum:exhibit", {})
-                if (ctx.ledger is not None and ctx.ledger.gap_plan is not None)
+            demands = (
+                ctx.demand_table.get_demands("island.museum:exhibit")
+                if ctx.demand_table is not None
                 else {}
             )
             return CardContribution(
                 card_name="博物馆探宝",
-                header_stats=[{"label": "预留布匹", "value": str(reserved.get("布匹", 0))}],
+                header_stats=[{"label": "需求布匹", "value": str(demands.get("布匹", 0))}],
                 latest={
                     "ts": ctx.now_ms(),
                     "status": "success",
-                    "title": "博物馆需求已锁定库存预留",
-                    "desc": f"预留：{reserved}",
+                    "title": "博物馆需求已登记需求表",
+                    "desc": f"需求：{demands}",
                 },
             )
 
     def _exec_resident_c(ctx: CycleContext) -> TaskExecutionOutcome:
-        from backend.engine.modules.island._fulfillment_helpers import (
-            available_stock_for_task,
-            consume_task_stock,
-        )
+        from backend.engine.core.demand_table import compute_higher_priority_forbidden_items
 
         task_id = "island.resident:deliver"
         round_events_log.append(task_id)
         assert ctx.ledger is not None
-        avail = available_stock_for_task(ctx, task_id, "resident", "布匹")
-        used = min(3, avail)
-        if used > 0:
-            consume_task_stock(ctx, task_id, "resident", "布匹", used)
-        if used < 3:
-            ctx.ledger.set_task_demands(task_id, {"布匹": 3 - used})
-            ctx.ledger.recompute()
-            return TaskExecutionOutcome.waiting_resource(wait_summary=f"缺布匹×{3 - used}")
-        return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
+        assert ctx.demand_table is not None
+        rows = ctx.demand_table.active_rows(projection=ctx.projection, registry=custom_registry)
+        caller_rank = ctx.demand_table.rank_for_source("resident", projection=ctx.projection)
+        forbidden = compute_higher_priority_forbidden_items(
+            rows, caller_rank, caller_source_id=task_id
+        )
+        # 按表礼让：布匹在更高顺位 museum 需求表中，居民消费未受限的自由物资（例如 1 份普通订单）
+        assert "布匹" in forbidden
+        ctx.set_output("_consumed_inventory_by_source", {"resident": {"自由订单": 1}})
+        return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE, made_progress=True)
 
     class FakeResidentConsumerModule(BaseGameplayModule):
         descriptor = ModuleDescriptor(
@@ -1159,12 +1165,12 @@ async def test_real_execution_engine_e2e_custom_module_registry_http_lifecycle_a
             consumed = (ctx.get_output("_consumed_inventory_by_source") or {}).get("resident", {})
             return CardContribution(
                 card_name="居民需求",
-                header_stats=[{"label": "自由交付布匹", "value": str(consumed.get("布匹", 0))}],
+                header_stats=[{"label": "自由交付订单", "value": str(consumed.get("自由订单", 0))}],
                 latest={
                     "ts": ctx.now_ms(),
                     "status": "info",
-                    "title": "居民自由库存履约完成",
-                    "desc": f"仅消费自由库存：{consumed}",
+                    "title": "居民按表礼让履约完成",
+                    "desc": f"仅消费自由物资：{consumed}",
                 },
             )
 
@@ -1910,12 +1916,7 @@ async def test_module_execution_and_card_projection_degradation_log_warning_with
         [ExplodingExecModule(), ExplodingCardModule(), HealthySiblingModule()]
     )
     projection = project_scheduling_config(cfg, module_registry=registry)
-    ledger = SharedResourceLedger(
-        registry=registry,
-        projection=projection,
-        desired_config=cfg,
-        degradation=safety.degradation,
-    )
+    ledger = SharedResourceLedger()
     scheduler = TaskScheduler(registry=registry, ledger=ledger)
     assembler = CardAssembler(registry)
     ctx = CycleContext.for_snapshot(

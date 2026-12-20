@@ -2,9 +2,12 @@ import { createRenderer, h, nextTick, type App } from 'vue'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { gameAccountsApi } from '../api/gameAccountsApi'
 import { runtimeLogsApi } from '../api/runtimeLogsApi'
+import TaskPrioritiesSubEditor from '../components/config/editors/TaskPrioritiesSubEditor.vue'
 import LogDrawer from '../components/logs/LogDrawer.vue'
+import SchedulerOverviewPanel from '../components/logs/SchedulerOverviewPanel.vue'
 import HomeView from '../views/HomeView.vue'
 import { reconcileRolesWithPlayerRecords } from '../engine/roleLifecycleDomain'
+import { cloneDefaultDesiredConfig } from '../engine/schemaEngine'
 import { consoleStore } from '../stores/consoleStore'
 import type { PlayerRecordItem, RoleProfile } from '../types/console'
 import type { EvtHistoryResponse, EvtStatePayload } from '../types/logDrawer'
@@ -159,8 +162,9 @@ describe('日志抽屉调度总览、单任务控制与首页简报集成验证'
     vi.restoreAllMocks()
   })
 
-  it('LogDrawer 顶部总览区展示运行任务、前置建账、继承来源与唤醒倒计时，触发单任务暂停/解除降级即时刷新且保持卡片降级横幅联动', async () => {
+  it('LogDrawer 顶部总览区展示模块需求表快照、waiting_fact/waiting_schedule 独立唤醒倒计时且彻底移除废弃徽标与继承文案', async () => {
     const nowMs = 1_700_000_000_000
+    vi.spyOn(Date, 'now').mockReturnValue(nowMs)
     const initialEvtState: EvtStatePayload = {
       success: true,
       protocol: 2,
@@ -188,9 +192,24 @@ describe('日志抽屉调度总览、单任务控制与首页简报集成验证'
         queueState: 'draining',
         runningTaskId: 'island.factory:produce',
         runningDisplayName: '工厂排产',
-        ledgerFreshness: 'fresh',
         nextWakeAtMs: nowMs + 360_000,
         nextWakeKind: 'regular',
+        moduleDemandTable: [
+          {
+            sourceId: 'guild.order:recruit',
+            demandSource: 'guild',
+            moduleId: 'guild.order',
+            priorityRank: 1,
+            demands: { 衣服: 3 },
+          },
+          {
+            sourceId: 'island.cargo:berth_1',
+            demandSource: 'trade',
+            moduleId: 'island.cargo',
+            priorityRank: 0,
+            demands: { 木板: 5, 面包: 2 },
+          },
+        ],
         bootstrapTasks: [
           {
             taskId: 'island.farm:harvest',
@@ -208,9 +227,33 @@ describe('日志抽屉调度总览、单任务控制与首页简报集成验证'
             displayName: '工厂排产',
             state: 'running',
             configuredTier: 'P2',
+            effectiveTier: 'P2',
+            waitSummary: '按模块需求表排产木板×5',
+            canPause: true,
+            canClearDegraded: false,
+          },
+          {
+            taskId: 'island.cargo:berth_1',
+            groupId: 'island.cargo',
+            displayName: '贸易订单 · 1号泊位',
+            state: 'waiting',
+            reason: 'waiting_schedule',
+            configuredTier: 'P1',
             effectiveTier: 'P1',
-            inheritedFrom: '贸易订单',
-            waitSummary: '正在补产木板×4',
+            waitSummary: '缺料已登记模块需求表，等待冷却重检',
+            wakeAtMs: nowMs + 300_000,
+            canPause: true,
+            canClearDegraded: false,
+          },
+          {
+            taskId: 'guild.order:recruit',
+            groupId: 'guild.order:recruit',
+            displayName: '联盟募兵',
+            state: 'waiting',
+            reason: 'waiting_fact',
+            configuredTier: 'P1',
+            effectiveTier: 'P1',
+            waitSummary: '等待前置事实：hud.top_bar（提供者等待中）',
             canPause: true,
             canClearDegraded: false,
           },
@@ -265,6 +308,12 @@ describe('日志抽屉调度总览、单任务控制与首页简报集成验证'
             ...initialEvtState.scheduler!.tasks![1],
             state: 'suspended',
             reason: 'manual_paused',
+          },
+          initialEvtState.scheduler!.tasks![2],
+          {
+            ...initialEvtState.scheduler!.tasks![3],
+            state: 'suspended',
+            reason: 'manual_paused',
             canClearDegraded: true,
           },
         ],
@@ -282,8 +331,10 @@ describe('日志抽屉调度总览、单任务控制与首页简报集成验证'
         ...initialEvtState.scheduler!,
         tasks: [
           initialEvtState.scheduler!.tasks![0],
+          initialEvtState.scheduler!.tasks![1],
+          initialEvtState.scheduler!.tasks![2],
           {
-            ...initialEvtState.scheduler!.tasks![1],
+            ...initialEvtState.scheduler!.tasks![3],
             state: 'ready',
             reason: '',
             waitSummary: '',
@@ -308,12 +359,27 @@ describe('日志抽屉调度总览、单任务控制与首页简报集成验证'
     const fullText = collectText(root)
     expect(fullText).toContain('任务调度')
     expect(fullText).toContain('排空执行中')
-    expect(fullText).toContain('账本已同步')
+    expect(fullText).toContain('模块需求表')
+    expect(fullText).toContain('模块需求 2 项')
+    expect(fullText).toContain('木板 ×5')
+    expect(fullText).toContain('面包 ×2')
+    expect(fullText).toContain('衣服 ×3')
+    // 优先级顺位：贸易订单（priorityRank=0）严格排在联盟募兵（priorityRank=1）之前
+    expect(fullText.indexOf('木板 ×5')).toBeLessThan(fullText.indexOf('衣服 ×3'))
+    expect(fullText).toContain('定时等待')
+    expect(fullText).toContain('独立唤醒：05:00')
+    expect(fullText).toContain('等待前置事实')
     expect(fullText).toContain('工厂排产')
-    expect(fullText).toContain('继承自：贸易订单')
     expect(fullText).toContain('前置建账')
     expect(fullText).toContain('农田收割')
     expect(fullText).toContain('自适应刷新 · 4秒（活跃排空，后台暂停）')
+
+    // 彻底不含废弃徽标与旧联动文案
+    expect(fullText).not.toContain('账本已同步')
+    expect(fullText).not.toContain('待建账同步')
+    expect(fullText).not.toContain('继承自：')
+    expect(fullText).not.toContain('等待物资')
+    expect(fullText).not.toContain('P2 → P1')
 
     // 前置建账区不应包含暂停按钮；点击贸易订单「暂停整组」应传递 targetId='island.cargo'
     const buttons = collectNodes(root).filter((n) => n.tag === 'button')
@@ -408,5 +474,93 @@ describe('日志抽屉调度总览、单任务控制与首页简报集成验证'
     const text = collectText(root)
     expect(text).toContain('轮间冷却 · 约 6 分钟后唤醒')
     expect(text).toContain('上次调度 · 贸易订单 · 1号泊位 · 1 项暂停')
+  })
+
+  it('SchedulerOverviewPanel 在 moduleDemandTable 为空表时优雅展示「当前无挂起模块需求」提示', async () => {
+    const nowMs = 1_700_000_000_000
+    const root = createMemoryNode('root')
+    const app = memoryRenderer.createApp({
+      render: () =>
+        h(SchedulerOverviewPanel, {
+          scheduler: {
+            queueState: 'quiescent',
+            runningTaskId: null,
+            runningDisplayName: null,
+            nextWakeAtMs: nowMs + 180_000,
+            nextWakeKind: 'regular',
+            moduleDemandTable: [],
+            bootstrapTasks: [],
+            tasks: [
+              {
+                taskId: 'island.factory:produce',
+                groupId: 'island.factory:produce',
+                displayName: '工厂排产',
+                state: 'waiting',
+                reason: 'waiting_schedule',
+                configuredTier: 'P2',
+                effectiveTier: 'P2',
+                wakeAtMs: nowMs + 180_000,
+                canPause: true,
+                canClearDegraded: false,
+              },
+            ],
+          },
+          nowMs,
+          snapshotUpdatedAtMs: nowMs,
+          isStarted: true,
+          online: true,
+          runStatus: 'cooling',
+        }),
+    })
+    registerAntStubs(app)
+    app.mount(root)
+    mounted = app
+    await flushMicrotasks()
+
+    const text = collectText(root)
+    expect(text).toContain('模块需求表')
+    expect(text).toContain('当前无挂起模块需求')
+    expect(text).toContain('独立唤醒：03:00')
+    expect(text).not.toContain('模块需求 0 项')
+    expect(text).not.toContain('账本已同步')
+    expect(text).not.toContain('待建账同步')
+    expect(text).not.toContain('等待物资')
+    expect(text).not.toContain('继承自：')
+  })
+
+  it('TaskPrioritiesSubEditor 渲染对齐 GLOSSARY 的模块独立循环与模块需求表按表礼让文案且无旧联动措辞残留', async () => {
+    const draft = cloneDefaultDesiredConfig()
+    const root = createMemoryNode('root')
+    const app = memoryRenderer.createApp({
+      render: () =>
+        h(TaskPrioritiesSubEditor, {
+          config: draft,
+          catalog: {} as any,
+        }),
+    })
+    registerAntStubs(app)
+    app.mount(root)
+    mounted = app
+    await flushMicrotasks()
+
+    const text = collectText(root)
+    expect(text).toContain('模块独立循环')
+    expect(text).toContain('模块需求表')
+    expect(text).toContain('按表礼让')
+    expect(text).toContain('闲时补库')
+    expect(text).toContain('低水位补采')
+
+    // 严禁出现旧联动文案
+    for (const legacyPhrase of [
+      '刚性库存预留',
+      '库存预留',
+      '优先级继承',
+      '最高继承至此档',
+      '资源请求',
+      '需求缺口',
+      '空闲囤货',
+    ]) {
+      expect(text).not.toContain(legacyPhrase)
+    }
   })
 })

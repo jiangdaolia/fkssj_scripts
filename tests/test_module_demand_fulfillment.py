@@ -144,12 +144,7 @@ async def _run_flat_guarded_cycle(
 ):
     """通过 `SafetyRuntime.run_guarded_cycle` + `TaskScheduler.drain_until_quiescent` 驱动完整平铺调度波次。"""
     projection = project_scheduling_config(desired_config, module_registry=registry)
-    ledger = SharedResourceLedger(
-        registry=registry,
-        projection=projection,
-        desired_config=desired_config,
-        degradation=safety.degradation,
-    )
+    ledger = SharedResourceLedger()
     scheduler = TaskScheduler(
         registry=registry,
         ledger=ledger,
@@ -299,7 +294,6 @@ class _StockSeedObservationModule(BaseGameplayModule):
                 in_progress=self._in_progress,
                 effective_instant_items=self._instant_items,
             )
-            ctx.ledger.mark_fresh()
         if ctx.fact_store is not None:
             ctx.fact_store.set_fact(
                 "island.factory:snapshot",
@@ -452,16 +446,21 @@ async def test_island_cargo_module_fulfillment_berth_order_reservation_shortage_
     # 满箱发船必须等待 ship_depart_settle_s (1.5s = 1500ms)
     assert bundle.clock.now_ms() - t_before >= 1500
 
-    # 2. 高优预留与拓扑净缺口（酒精需 3，预留现有 1，净缺口 2 拆入秒产缺口；未知秒装不标脏清空工厂动态层）
+    # 2. 模块需求表登记与多级配方净需（贸易运行时尚无前置库存快照，过渡口径写入弹窗净缺额 酒精×2；零数字预留）
+    from backend.engine.core.demand_table import compute_priority_deducted_demands
+
     trade_out_s1 = ctx_done.get_module_output("island.cargo")
     assert trade_out_s1 is not None and trade_out_s1.crates_loaded_now == 2
-    assert ledger_obj.gap_plan is not None
-    assert ledger_obj.gap_plan.reservations_by_source.get("island.cargo:berth_1") == {"酒精": 1}
-    assert ledger_obj.gap_plan.total_reserved == {"酒精": 1}
-    assert ledger_obj.gap_plan.remaining_free_inventory["酒精"] == 0
+    assert trade_out_s1.reserved_inventory == {}
+    assert ctx_done.demand_table is not None
+    assert ctx_done.demand_table.get_demands("island.cargo:berth_1") == {"酒精": 2}
+    assert not ctx_done.demand_table.has_source("museum")
     assert ledger_obj.stock["酒精"] == 1
-    assert ledger_obj.gap_plan.factory_net_gaps["酒精"] == 2
-    assert "museum" not in ledger_obj.gap_plan.reservations_by_source
+    plan_s1 = compute_priority_deducted_demands(
+        ctx_done.demand_table.active_rows(projection=ctx_done.projection),
+        stock={"酒精": 0},
+    )
+    assert plan_s1.crafted_net_demands["酒精"] == 2
 
     ledger = store.get_real_engine_daily_ledger(account_id, now_ms=bundle.clock.now_ms())
     assert ledger["cargoLoadsCompleted"] == 2
@@ -639,8 +638,8 @@ async def test_guild_order_module_guards_aid_block_priority_reorder_and_partial_
     g_res_a = ctx_a.get_module_output("guild.order")
     assert g_res_a.has_recommended_city is False
     assert g_res_a.skipped_reason == "guild_no_recommended_city"
-    assert ledger_a.gap_plan is not None and ledger_a.gap_plan.total_reserved == {}
-    assert ledger_a.gap_plan.factory_net_gaps == {}
+    assert ctx_a.demand_table is not None and not ctx_a.demand_table.has_source("guild.order:recruit")
+    assert not hasattr(ledger_a, "gap_plan")
     bundle_a.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
     # B. 单槽需求量 > 10（12 > 10）自动熔断停手且不拆解
@@ -680,8 +679,8 @@ async def test_guild_order_module_guards_aid_block_priority_reorder_and_partial_
     ctx_b, _ = out_b.result
     g_res_b = ctx_b.get_module_output("guild.order")
     assert g_res_b.skipped_reason == "guild_slot_quantity_circuit_breaker"
-    assert ledger_b.gap_plan is not None and ledger_b.gap_plan.total_reserved == {}
-    assert ledger_b.gap_plan.factory_net_gaps == {}
+    assert ctx_b.demand_table is not None and not ctx_b.demand_table.has_source("guild.order:recruit")
+    assert not hasattr(ledger_b, "gap_plan")
     bundle_b.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
     # C. orderShortage == "aid" 且 guild.aidAndTech 未实现时：已齐备槽建立预留，但缺口阻断向下拆解
@@ -722,9 +721,9 @@ async def test_guild_order_module_guards_aid_block_priority_reorder_and_partial_
     ctx_c, _ = out_c.result
     g_res_c = ctx_c.get_module_output("guild.order")
     assert g_res_c.shortage_blocked_by_aid is True
-    assert ledger_c.gap_plan is not None
-    assert ledger_c.gap_plan.reservations_by_source.get("guild.order:recruit") == {"衣服": 2, "酒精": 2}
-    assert ledger_c.gap_plan.factory_net_gaps == {}
+    assert ctx_c.demand_table is not None
+    assert not ctx_c.demand_table.has_source("guild.order:recruit")
+    assert g_res_c.unmet_demands == {"海藻酒": 3, "衣服": 2, "酒精": 2}
     bundle_c.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
     # D. 动态调整优先级为 guild > trade 时，募兵抢先整单提交并落盘台账，剩余库存由 trade 预留；
@@ -799,8 +798,9 @@ async def test_guild_order_module_guards_aid_block_priority_reorder_and_partial_
     g_res_d = ctx_d.get_module_output("guild.order")
     assert g_res_d.submitted_now is True
     assert g_res_d.orders_completed_today == 1
-    assert ledger_d_obj.gap_plan is not None
-    assert ledger_d_obj.gap_plan.reservations_by_source.get("island.cargo:berth_1") == {"衣服": 2}
+    assert ctx_d.demand_table is not None
+    assert not ctx_d.demand_table.has_source("guild.order:recruit")
+    assert ctx_d.demand_table.get_demands("island.cargo:berth_1") == {"衣服": 3}
 
     ledger_d = store.get_real_engine_daily_ledger(account_id, now_ms=bundle_d.clock.now_ms())
     assert ledger_d["guildOrdersCompleted"] == 1
@@ -953,7 +953,7 @@ async def test_cross_priority_trade_guild_resident_reservations_rescan_filters_a
 
     store, sink, account_id = _create_account_and_sink(tmp_path, db_name="slice3_resident.db")
     tpl_store = _build_template_store_with_extra_items(
-        tmp_path, ("小麦", "粗铁", "布匹", "长绳")
+        tmp_path, ("小麦", "粗铁", "布匹", "长绳", "烤鱼")
     )
     f_hud = _make_clean_hud_frame(tpl_store)
 
@@ -1009,13 +1009,13 @@ async def test_cross_priority_trade_guild_resident_reservations_rescan_filters_a
     #    - 槽位 3：粗铁 x2（skipMetalOrders=True -> skip_metal_order；另外换屏蔽材料也验证）
     f_res_s0 = _make_resident_panel_frame(tpl_store, [("海藻酒", False)], green_submit_btn=True)
     f_res_s1_first = _make_resident_panel_frame(
-        tpl_store, [("小麦种子", False)], green_submit_btn=True
+        tpl_store, [("烤鱼", False)], green_submit_btn=True
     )
     f_res_s1_second = _make_resident_panel_frame(
-        tpl_store, [("小麦种子", False)], green_submit_btn=True
+        tpl_store, [("烤鱼", False)], green_submit_btn=True
     )
     f_res_s1_third = _make_resident_panel_frame(
-        tpl_store, [("小麦种子", False)], green_submit_btn=True
+        tpl_store, [("烤鱼", False)], green_submit_btn=True
     )
     f_res_s2_crop = _make_resident_panel_frame(
         tpl_store, [("小麦", False)], green_submit_btn=True
@@ -1185,36 +1185,40 @@ async def test_cross_priority_trade_guild_resident_reservations_rescan_filters_a
         "guild.order:recruit",
         "island.resident:deliver",
     ]
-    assert ledger_s3.gap_plan is not None
-    assert "museum" not in ledger_s3.gap_plan.reservations_by_source
-    assert "guildShip" not in ledger_s3.gap_plan.reservations_by_source
-    assert "island.resident:deliver" not in ledger_s3.gap_plan.reservations_by_source
+    from backend.engine.core.demand_table import compute_priority_deducted_demands
 
-    # 2. 跨优先级库存预留与居民自由库存零冷却连交重扫结果
-    assert ledger_s3.gap_plan.reservations_by_source.get("island.cargo:berth_1") == {"酒精": 1}
-    assert ledger_s3.gap_plan.reservations_by_source.get("guild.order:recruit") == {
+    assert ctx_done.demand_table is not None
+    assert not ctx_done.demand_table.has_source("museum")
+    assert not ctx_done.demand_table.has_source("guildShip")
+    assert not ctx_done.demand_table.has_source("island.resident:deliver")
+
+    # 2. 模块需求表登记与按表品名级礼让 + 居民零冷却连交重扫结果
+    assert ctx_done.demand_table.get_demands("island.cargo:berth_1") == {"酒精": 2}
+    assert ctx_done.demand_table.get_demands("guild.order:recruit") == {
         "海藻酒": 3,
         "衣服": 2,
+        "酒精": 1,
     }
-    assert ledger_s3.gap_plan.total_reserved == {"酒精": 1, "海藻酒": 3, "衣服": 2}
 
     res_out = ctx_done.get_module_output("island.resident")
     assert res_out.submitted_count == 2
-    assert res_out.consumed_inventory == {"小麦种子": 5}
+    assert res_out.consumed_inventory == {"烤鱼": 5}
     assert "海藻酒" not in res_out.consumed_inventory
     reasons = [r.skipped_reason for r in res_out.records if not r.submitted]
-    assert "reserved_for_higher_priority" in reasons
+    assert "priority_yield" in reasons
     assert "below_stock_threshold" in reasons
     assert "skip_crop_order" in reasons
     assert "skip_metal_order" in reasons
 
-    # 3. 四层配方 DAG 拓扑净缺口拆解：
-    #    Trade 缺酒精 2 (3-1)，Guild 缺酒精 1 (1-0) -> 合计酒精净缺口 3 -> 需要小麦 9 - 自由库存 6 = 净缺口 3（1 块地），玻璃 60，木材 60
-    assert ledger_s3.gap_plan.factory_net_gaps["酒精"] == 3
-    assert ledger_s3.gap_plan.farm_crop_gaps["小麦"].net_gap == 3
-    assert ledger_s3.gap_plan.farm_crop_gaps["小麦"].plots_needed == 1
-    assert ledger_s3.gap_plan.gatherable_net_gaps["玻璃"] == 60
-    assert ledger_s3.gap_plan.gatherable_net_gaps["木材"] == 60
+    # 3. 四层配方 DAG 拓扑净需拆解（按 ModuleDemandTable 优先级抵扣）：
+    #    Trade 记酒精 2，Guild 记酒精 1（库存酒精 1 -> 净需 2，需小麦 6 / 玻璃 40 / 木材 40）
+    plan_s3 = compute_priority_deducted_demands(
+        ctx_done.demand_table.active_rows(projection=ctx_done.projection),
+        stock=ledger_s3.stock,
+    )
+    assert plan_s3.crafted_net_demands["酒精"] == 2
+    assert plan_s3.gatherable_needed["玻璃"] == 40
+    assert plan_s3.gatherable_needed["木材"] == 40
 
     ledger = store.get_real_engine_daily_ledger(account_id, now_ms=bundle.clock.now_ms())
     assert ledger["cargoLoadsCompleted"] == 2
@@ -1308,9 +1312,13 @@ async def test_cross_priority_trade_guild_resident_reservations_rescan_filters_a
     ctx_b, _ = out_b.result
     res_b = ctx_b.get_module_output("island.resident")
     assert res_b.records[0].skipped_reason == "blocked_material"
-    assert ledger_b_s3.gap_plan is not None
-    assert "island.resident:deliver" not in ledger_b_s3.gap_plan.reservations_by_source
-    assert ledger_b_s3.gap_plan.factory_net_gaps["长绳"] == 3
+    assert ctx_b.demand_table is not None
+    assert ctx_b.demand_table.get_demands("island.resident:deliver") == {"长绳": 3}
+    plan_b = compute_priority_deducted_demands(
+        ctx_b.demand_table.active_rows(projection=ctx_b.projection),
+        stock=ledger_b_s3.stock,
+    )
+    assert plan_b.crafted_net_demands["长绳"] == 3
 
     # 6. 零点击居民/募兵物品图标 + 100% 零命中 9 类付费硬黑名单
     for act in (*bundle.raw_input.clicks, *bundle_b.raw_input.clicks):
@@ -1367,22 +1375,26 @@ class _InstantCraftProductionStubModule(BaseGameplayModule):
         )
 
     async def _exec_produce(self, ctx: CycleContext) -> TaskExecutionOutcome:
+        if ctx.fact_store is not None:
+            cur_stock = (
+                dict(ctx.ledger.stock)
+                if ctx.ledger is not None and ctx.ledger.stock
+                else dict(self._initial_stock)
+            )
+            ctx.fact_store.set_fact(
+                "island.factory:snapshot",
+                {"stock": cur_stock},
+                scope=FactScope.WAVE,
+                producer_task_id="island.factory:produce",
+                observed_at_ms=ctx.now_ms(),
+                day_key=ctx.day_key,
+            )
         if not self._snapshot_published:
             self._snapshot_published = True
             if ctx.ledger is not None:
                 ctx.ledger.set_inventory_snapshot(
                     stock=self._initial_stock,
                     effective_instant_items=self._instant_items,
-                )
-                ctx.ledger.mark_fresh()
-            if ctx.fact_store is not None:
-                ctx.fact_store.set_fact(
-                    "island.factory:snapshot",
-                    {"stock": dict(self._initial_stock)},
-                    scope=FactScope.WAVE,
-                    producer_task_id="island.factory:produce",
-                    observed_at_ms=ctx.now_ms(),
-                    day_key=ctx.day_key,
                 )
             return TaskExecutionOutcome.preempted(made_progress=False)
         if self._produced_once:
@@ -1514,7 +1526,7 @@ async def test_flat_scheduler_wakeup_triggers_once_for_whole_ship_and_guild_and_
         ]
     )
 
-    outcome, _, _ = await _run_flat_guarded_cycle(
+    outcome, sched_bt, _ = await _run_flat_guarded_cycle(
         registry=registry,
         bundle=bundle,
         safety=SafetyRuntime(
@@ -1531,9 +1543,27 @@ async def test_flat_scheduler_wakeup_triggers_once_for_whole_ship_and_guild_and_
 
     assert outcome.status == "completed"
     ctx_done, steps_done = outcome.result
-    # 验证秒产唤醒后贸易泊位 1 与联盟募兵均二次执行并提交成功
+    # Wave 1 贸易与联盟写模块需求表并挂 5 分钟独立定时冷却，工厂秒产补出布匹
+    assert ctx_done.executed_tasks.count("island.cargo:berth_1") == 1
+    assert ctx_done.executed_tasks.count("guild.order:recruit") == 1
+    assert sched_bt.get_task_view("island.cargo:berth_1", now_ms=bundle.clock.now_ms()).reason == "waiting_schedule"
+    assert sched_bt.get_task_view("guild.order:recruit", now_ms=bundle.clock.now_ms()).reason == "waiting_schedule"
+
+    # Wave 2：推进独立冷却 5 分钟（basic.reconnectInterval），两个消费任务到期唤醒并顺利发船/募兵清空需求表行
+    bundle.clock.advance(300.0)
+    sched_bt.on_wake_tick(now_ms=bundle.clock.now_ms(), is_regular_wake=False, ctx=ctx_done)
+    steps_w2 = await sched_bt.drain_until_quiescent(ctx_done)
+    steps_done = [*steps_done, *steps_w2]
     assert ctx_done.executed_tasks.count("island.cargo:berth_1") == 2
     assert ctx_done.executed_tasks.count("guild.order:recruit") == 2
+    assert ctx_done.demand_table is not None
+    assert not ctx_done.demand_table.has_source("island.cargo:berth_1")
+    # 联盟募兵交完第 1 单后原地刷新出第 2 单缺货，覆写新单总需量到模块需求表
+    assert ctx_done.demand_table.get_demands("guild.order:recruit") == {
+        "布匹": 1,
+        "鱼肠线": 2,
+        "淡水": 2,
+    }
 
     # 验证每日台账同时记入装船与募兵提交
     ledger = store.get_real_engine_daily_ledger(account_id, now_ms=bundle.clock.now_ms())
@@ -1657,11 +1687,11 @@ async def test_flat_scheduler_does_not_wake_when_whole_order_incomplete_without_
 
     assert outcome.status == "completed"
     ctx_done, _ = outcome.result
-    # 两个任务仅在 Wave 1 各执行一次，秒产后整船/整单仍缺海藻酒 -> 严格保持 waiting_resource 零二次唤醒
+    # 两个任务在 Wave 1 各执行一次，缺货写表后挂入非持久化 waiting_schedule（复用 basic.reconnectInterval），零跨模块即时唤醒
     assert ctx_done.executed_tasks.count("island.cargo:berth_1") == 1
     assert ctx_done.executed_tasks.count("guild.order:recruit") == 1
-    assert sched_skip.get_task_view("island.cargo:berth_1", now_ms=bundle.clock.now_ms()).reason == "waiting_resource"
-    assert sched_skip.get_task_view("guild.order:recruit", now_ms=bundle.clock.now_ms()).reason == "waiting_resource"
+    assert sched_skip.get_task_view("island.cargo:berth_1", now_ms=bundle.clock.now_ms()).reason == "waiting_schedule"
+    assert sched_skip.get_task_view("guild.order:recruit", now_ms=bundle.clock.now_ms()).reason == "waiting_schedule"
 
     assembler = CardAssembler(registry, engine_type="wechat_vision")
     cards = assembler.assemble_cards(ctx_done)
@@ -1894,6 +1924,7 @@ async def test_real_execution_engine_with_three_fulfillment_modules_e2e_snapshot
             cfg["guild"]["order"] = True
             cfg["guild"]["orderDailyLimit"] = 5
             cfg["island"]["resident"]["enabled"] = True
+            cfg["island"]["resident"]["stockThreshold"] = 0
             cfg["island"]["factory"]["enabled"] = True
             cfg["island"]["factory"]["produce"] = True
             cfg["island"]["factory"]["demandProduce"] = True
@@ -1901,6 +1932,10 @@ async def test_real_execution_engine_with_three_fulfillment_modules_e2e_snapshot
             await client.put(f"/api/game-accounts/{aid}/config", json={"desiredConfig": cfg})
 
             await client.post(f"/api/game-accounts/{aid}/start", json={})
+            # Wave 1：贸易/联盟写模块需求表并挂 5 分钟独立冷却，居民交 1 单，工厂秒产补出布匹
+            assert await real_engine.step_duty_cycle(aid) == "cycled"
+            # Wave 2：越过休眠冷却窗口，贸易与联盟到期唤醒装船发船与募兵提交
+            bundle.clock.advance(420.0)
             assert await real_engine.step_duty_cycle(aid) == "cycled"
 
             snap = (await client.get(f"/api/game-accounts/evt-state?id={aid}")).json()["data"]

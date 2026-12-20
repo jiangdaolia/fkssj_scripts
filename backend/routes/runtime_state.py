@@ -306,6 +306,40 @@ async def get_account_evt_history(
     }
 
 
+@router.get("/wave-logs")
+async def get_account_wave_logs(
+    request: Request,
+    id: int = Query(..., gt=0, description="角色档案正整数 ID"),
+    direction: Literal["older", "newer"] = Query(default="older"),
+    limit: int = Query(default=50, ge=1, le=200),
+    cursor: str | None = Query(default=None),
+    module: str | None = Query(default=None),
+    issuesOnly: bool = Query(default=False),
+) -> dict[str, Any]:
+    store = _get_store(request)
+    try:
+        result = store.query_wave_logs(
+            id,
+            direction=direction,
+            limit=limit,
+            cursor=cursor,
+            module=module,
+            issues_only=issuesOnly,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=410, detail=str(exc)) from exc
+
+    if result is None:
+        raise HTTPException(status_code=404, detail=f"角色档案 #{id} 不存在")
+
+    return {
+        "code": 200,
+        "msg": "ok",
+        "success": True,
+        "data": result,
+    }
+
+
 @artifacts_router.get("/snapshots/{account_id}/{filename:path}")
 async def get_runtime_snapshot_artifact(
     account_id: int,

@@ -1,10 +1,12 @@
-"""联盟募兵玩法模块 `guild.order`（ADR-0002 / ADR-0006 / ADR-0007 / ADR-0009 / ADR-0014）。
+"""联盟募兵玩法模块 `guild.order`（ADR-0006 / ADR-0007 / ADR-0009 / ADR-0014 / ADR-0027）。
 
 职责：
 - 暴露一等自治任务单元 `guild.order:recruit`（`demand_source="guild"`, `establishes_reservation=True`,
   `preemptible=True`, `finish_scope=FinishScope.DAILY`, `requires_facts=("island.factory:snapshot",)`）；
 - 联盟大厅 / 城市列表 / 推荐城市募兵弹窗正交进场验真、提交前后库存扣减/订单变化正交证据、缺料弹窗拦截、
   单次提交后软抢占检查点、仅命中正向当日上限计数证据时方判 `FinishScope.DAILY`（单槽熔断绝不误标 `DAILY`）；
+- 基于 `ModuleDemandTable` 执行按表品名级礼让与单向总需量写表，缺货或礼让后复用 `basic.reconnectInterval`
+  进入非持久化 `waiting_schedule` 独立定时冷却重检；
 - 多层弹窗自内向外幂等规范撤退（缺货弹窗 → 城市/募兵弹窗 → 联盟大厅回主界面）；
 - 向「联盟」复合卡片仅贡献「联盟募兵」独立 section。
 """
@@ -38,8 +40,11 @@ from backend.engine.core.contracts import (
 )
 from backend.engine.modules.island._fulfillment_helpers import (
     RED_BACK_PT,
-    available_stock_for_task,
-    consume_task_stock,
+    build_demand_recheck_waiting_draft,
+    clear_consumer_demands,
+    compute_consumer_forbidden_items,
+    record_consumer_stock_spent,
+    set_consumer_demands,
 )
 from backend.engine.modules.island._supply_helpers import live_now_ms
 from backend.engine.modules.island._vision_helpers import (
@@ -205,6 +210,7 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
             ("guild", "orderShortage"),
             ("guild", "orderRecommendedOnly"),
             ("guild", "orderSlotLimit"),
+            ("basic", "reconnectInterval"),
         ),
         implemented_config_paths=(
             "guild.enabled",
@@ -216,7 +222,7 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
             FactRequirement(
                 fact_key=FACT_FACTORY_SNAPSHOT,
                 hard=True,
-                description="需要工厂库存快照以建立高优库存预留与缺口拆解",
+                description="需要工厂库存快照以同步最新实机库存基线",
             ),
             FactRequirement(
                 fact_key="island.farm:plots",
@@ -310,9 +316,6 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
                 frame_id=cities_frame.frame_id,
             )
 
-        if ctx.ledger is not None:
-            ctx.ledger.update_guild_context(has_recommended_city=has_recommended)
-
         if not has_recommended and gr["require_recommended_city"]:
             return EntryVerificationResult.ok(
                 target_name="联盟城市列表（无推荐城）",
@@ -389,8 +392,6 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
             persisted_ledger = await ctx.sink.get_daily_ledger(ctx.account_id, now_ms=now_ms)
             _sync_daily_ledger(ctx, persisted_ledger)
         completed_today = int(ctx.daily_ledger.get("guildOrdersCompleted", 0) or 0)
-        if ctx.ledger is not None:
-            ctx.ledger.update_guild_context(orders_completed_today=completed_today)
 
         if completed_today >= gr["effective_daily_limit"]:
             res_limit = GuildFulfillmentResult(
@@ -400,8 +401,7 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
                 effective_daily_limit=gr["effective_daily_limit"],
             )
             ctx.set_module_output(self._module_id, res_limit)
-            if ctx.ledger is not None:
-                ctx.ledger.revoke_task_demands(task_id)
+            clear_consumer_demands(ctx, task_id)
             return TaskExecutionDraft.completed(
                 finish_scope=FinishScope.DAILY,
                 claimed_made_progress=False,
@@ -427,8 +427,7 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
                 effective_daily_limit=gr["effective_daily_limit"],
             )
             ctx.set_module_output(self._module_id, res_no_rec)
-            if ctx.ledger is not None:
-                ctx.ledger.revoke_task_demands(task_id)
+            clear_consumer_demands(ctx, task_id)
             return TaskExecutionDraft.completed(
                 finish_scope=FinishScope.CYCLE,
                 claimed_made_progress=False,
@@ -454,10 +453,16 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
         action_evidences: list[ActionEvidence] = []
         hit_slot_breaker = False
         hit_daily_limit = False
-        hit_shortage_modal = False
         unidentified_stop = False
+        yielded_stop = False
         preempted_now = False
         no_change_attempts = 0
+
+        forbidden_items = compute_consumer_forbidden_items(
+            ctx,
+            demand_source="guild",
+            source_id=task_id,
+        )
 
         max_in_panel_rounds = max(1, gr["effective_daily_limit"] - completed_today + 1)
         for _round_idx in range(max_in_panel_rounds):
@@ -488,12 +493,13 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
                 break
 
             all_physically_ok = all(s.sufficient for s in slots)
-            free_inv_ok = all(
-                available_stock_for_task(ctx, task_id, "guild", it) >= qty
-                for it, qty in needed_totals.items()
-            )
+            yielded_by_higher_priority = any(it in forbidden_items for it in needed_totals)
 
-            if all_physically_ok and free_inv_ok and completed_today < gr["effective_daily_limit"]:
+            if (
+                all_physically_ok
+                and not yielded_by_higher_priority
+                and completed_today < gr["effective_daily_limit"]
+            ):
                 before_sig = _slots_signature(slots)
                 before_frame = current_frame
                 safe_click(
@@ -508,7 +514,6 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
                 current_frame = post_frame
                 if _dismiss_shortage_modal(ctx, post_frame):
                     shortage_dismissed += 1
-                    hit_shortage_modal = True
                     pending_needed_totals = dict(needed_totals)
                     break
 
@@ -526,7 +531,7 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
                     continue
 
                 for it, qty in needed_totals.items():
-                    consume_task_stock(ctx, task_id, "guild", it, qty)
+                    record_consumer_stock_spent(ctx, "guild", it, qty)
                 completed_today += 1
                 submitted_in_visit += 1
                 if ctx.sink is not None:
@@ -538,8 +543,6 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
                 updated_dl = dict(ctx.daily_ledger)
                 updated_dl["guildOrdersCompleted"] = completed_today
                 _sync_daily_ledger(ctx, updated_dl)
-                if ctx.ledger is not None:
-                    ctx.ledger.update_guild_context(orders_completed_today=completed_today)
 
                 action_evidences.append(
                     ActionEvidence(
@@ -567,6 +570,8 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
                 cached_slots = after_slots
                 continue
 
+            if yielded_by_higher_priority:
+                yielded_stop = True
             pending_needed_totals = dict(needed_totals)
             break
 
@@ -581,23 +586,20 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
             or unidentified_stop
             or not pending_needed_totals
         ):
-            if not preempted_now and ctx.ledger is not None:
-                ctx.ledger.revoke_task_demands(task_id)
+            if not preempted_now:
+                clear_consumer_demands(ctx, task_id)
         else:
+            unmet_demands = dict(pending_needed_totals)
             if not gr["decompose_shortage_to_factory"]:
                 shortage_blocked_by_aid = True
-            if ctx.ledger is not None:
-                plan = ctx.ledger.set_task_demands(
+                clear_consumer_demands(ctx, task_id)
+            else:
+                set_consumer_demands(
+                    ctx,
                     task_id,
                     pending_needed_totals,
-                    establishes_reservation=True,
-                    require_full_completion=True,
+                    demand_source="guild",
                 )
-                reserved_inventory = dict(plan.reservations_by_source.get(task_id, {}))
-                unmet_demands = dict(plan.unmet_by_source.get(task_id, {}))
-                if hit_shortage_modal:
-                    for it in pending_needed_totals:
-                        ctx.report_shortage_modal(it, task_id=task_id)
 
         skipped_reason = ""
         if hit_slot_breaker:
@@ -666,12 +668,13 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
                 event=task_event,
             )
 
-        if pending_needed_totals and ctx.ledger is not None:
-            return TaskExecutionDraft.waiting_resource(
+        if pending_needed_totals:
+            return build_demand_recheck_waiting_draft(
+                ctx,
+                yielded=yielded_stop,
+                wrote_demand_table=bool(gr["decompose_shortage_to_factory"]),
                 claimed_made_progress=made_progress,
-                action_evidences=tuple(action_evidences),
-                unmet_goal_without_progress=(not made_progress and no_change_attempts > 0),
-                no_change_attempts=no_change_attempts,
+                action_evidences=action_evidences,
                 event=task_event,
             )
 
@@ -771,7 +774,11 @@ class GuildOrderModule(BaseGameplayModule):
         elif guild is not None and guild.skipped_reason:
             sec_status = f"本轮跳过：{guild.skipped_reason}"
         elif guild is not None and guild.unmet_demands:
-            sec_status = "已建立库存预留，等待缺口补产"
+            sec_status = (
+                "物资不足（未启用需求写表），等待定时重检"
+                if guild.shortage_blocked_by_aid
+                else "已登记模块需求表，等待定时重检"
+            )
         else:
             sec_status = "待实机同步推荐城市募兵槽位"
 

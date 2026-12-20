@@ -8,6 +8,7 @@ import sqlite3
 import threading
 import time
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 from zoneinfo import ZoneInfo
@@ -159,6 +160,39 @@ CREATE INDEX IF NOT EXISTS idx_evt_history_account_ts_seq
 CREATE INDEX IF NOT EXISTS idx_evt_history_account_module_ts_seq
     ON evt_history(account_id, module, ts DESC, seq DESC);
 
+CREATE TABLE IF NOT EXISTS wave_logs (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    wave_id TEXT NOT NULL,
+    account_id INTEGER NOT NULL REFERENCES game_accounts(id) ON DELETE CASCADE,
+    epoch TEXT NOT NULL,
+    day_key TEXT NOT NULL DEFAULT '',
+    wave_no INTEGER NOT NULL DEFAULT 1,
+    wake_kind TEXT NOT NULL DEFAULT 'regular',
+    status TEXT NOT NULL DEFAULT 'running',
+    started_at INTEGER NOT NULL,
+    ended_at INTEGER,
+    updated_at INTEGER NOT NULL,
+    active_duration_ms INTEGER NOT NULL DEFAULT 0,
+    total_duration_ms INTEGER NOT NULL DEFAULT 0,
+    wait_duration_ms INTEGER NOT NULL DEFAULT 0,
+    hud_gate_duration_ms INTEGER NOT NULL DEFAULT 0,
+    rounds_started INTEGER NOT NULL DEFAULT 0,
+    yield_count INTEGER NOT NULL DEFAULT 0,
+    pause_count INTEGER NOT NULL DEFAULT 0,
+    action_count INTEGER NOT NULL DEFAULT 0,
+    noop_count INTEGER NOT NULL DEFAULT 0,
+    issue_count INTEGER NOT NULL DEFAULT 0,
+    modules_json TEXT NOT NULL DEFAULT '[]',
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    UNIQUE(account_id, wave_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_wave_logs_account_started_seq
+    ON wave_logs(account_id, started_at DESC, seq DESC);
+
+CREATE INDEX IF NOT EXISTS idx_wave_logs_account_day_no
+    ON wave_logs(account_id, day_key, wave_no DESC);
+
 CREATE TABLE IF NOT EXISTS redeem_codes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     code TEXT NOT NULL,
@@ -235,6 +269,16 @@ CREATE TABLE IF NOT EXISTS real_engine_runtime_state (
     paused_tasks_json TEXT NOT NULL DEFAULT '[]',
     verified_auto_gather_scenes_json TEXT NOT NULL DEFAULT '[]',
     updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS homeland_cobweb_cache (
+    account_id INTEGER NOT NULL REFERENCES game_accounts(id) ON DELETE CASCADE,
+    row_idx INTEGER NOT NULL,
+    col_idx INTEGER NOT NULL,
+    item_name TEXT NOT NULL,
+    item_level INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (account_id, row_idx, col_idx)
 );
 """
 
@@ -611,6 +655,37 @@ class DatabaseSession:
                 if "module_states_json" not in daily_ledger_cols:
                     conn.execute(
                         "ALTER TABLE real_engine_daily_ledgers ADD COLUMN module_states_json TEXT NOT NULL DEFAULT '{}';"
+                    )
+
+                wave_cols = {
+                    str(r["name"])
+                    for r in conn.execute("PRAGMA table_info(wave_logs);").fetchall()
+                }
+                if "day_key" not in wave_cols:
+                    conn.execute(
+                        "ALTER TABLE wave_logs ADD COLUMN day_key TEXT NOT NULL DEFAULT '';"
+                    )
+                    conn.execute(
+                        """
+                        CREATE INDEX IF NOT EXISTS idx_wave_logs_account_day_no
+                            ON wave_logs(account_id, day_key, wave_no DESC);
+                        """
+                    )
+                missing_day_rows = conn.execute(
+                    "SELECT seq, started_at FROM wave_logs WHERE day_key = '';"
+                ).fetchall()
+                if missing_day_rows:
+                    conn.executemany(
+                        "UPDATE wave_logs SET day_key = ? WHERE seq = ?;",
+                        [
+                            (
+                                datetime.fromtimestamp(
+                                    int(r["started_at"]) / 1000.0, tz=SHANGHAI_TZ
+                                ).strftime("%Y-%m-%d"),
+                                int(r["seq"]),
+                            )
+                            for r in missing_day_rows
+                        ],
                     )
 
                 runtime_state_cols = {

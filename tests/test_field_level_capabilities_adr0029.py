@@ -31,7 +31,7 @@ from backend.schema.assets import load_static_asset_bundle
 from backend.store.database import StateStore
 from backend.vision.testing import build_offline_platform_ports
 
-# 全部 24 个已注册真实玩法模块经代码实证的精确非 hidden 配置路径集合（95 项，含 53 项开关）
+# 全部 25 个已注册真实玩法模块经代码实证的精确非 hidden 配置路径集合（106 项，含 61 项开关）
 EXPECTED_IMPLEMENTED_CONFIG_PATHS: frozenset[str] = frozenset(
     {
         # island.basic (3)
@@ -85,7 +85,7 @@ EXPECTED_IMPLEMENTED_CONFIG_PATHS: frozenset[str] = frozenset(
         "gather.diving",
         "gather.floater",
         "gather.floaterCollectWhenFull",
-        # island.resident (7)
+        # island.resident (8，含 ADR-0031 外卖袋领奖 orderReward)
         "island.resident.enabled",
         "island.resident.skipCropOrders",
         "island.resident.skipProductionRequiredOrders",
@@ -93,12 +93,24 @@ EXPECTED_IMPLEMENTED_CONFIG_PATHS: frozenset[str] = frozenset(
         "island.resident.stockThreshold",
         "island.resident.blockedMaterials",
         "island.resident.dailyCap",
+        "island.resident.orderReward",
         # island.cargo (2)
         "island.cargo",
         "island.cargoDailyLoadLimit",
         # island.museum (2)
         "island.museum.enabled",
         "island.museum.maps",
+        # island.homeland (10，ADR-0032 家园工坊无钻闭环)
+        "island.homeland.enabled",
+        "island.homeland.workshop.enabled",
+        "island.homeland.workshop.autoCompose",
+        "island.homeland.workshop.staminaReserve",
+        "island.homeland.workshop.submitOrders",
+        "island.homeland.workshop.useStaminaBottles",
+        "island.homeland.workshop.bottleLevel",
+        "island.homeland.workshop.useCoins",
+        "island.homeland.workshop.coinLevel",
+        "island.homeland.workshop.buyFree",
         # hero.recruit (1)
         "hero.recruit.enabled",
         # antique.recruit (2)
@@ -165,7 +177,7 @@ def test_all_registered_modules_implemented_config_paths_match_visible_schema() 
                     visible_regular_fields[fpath] = fld
 
     reg = build_default_module_registry()
-    assert len(reg) == 24
+    assert len(reg) == 25
 
     for mod in reg:
         mod_id = mod.descriptor.module_id
@@ -179,11 +191,11 @@ def test_all_registered_modules_implemented_config_paths_match_visible_schema() 
     derived = reg.derive_implemented_config_paths()
     assert derived == EXPECTED_IMPLEMENTED_CONFIG_PATHS
 
-    # 精确校验开关数量（53 个真实生效开关，含 battle.arena 2 项 + battle.league.challenge 1 项）
+    # 精确校验开关数量（61 个真实生效开关，含 battle.arena 2 项 + battle.league.challenge 1 项 + resident.orderReward 1 项 + homeland 7 项）
     implemented_switches = {
         p for p in derived if visible_regular_fields[p].get("kind") == "switch"
     }
-    assert len(implemented_switches) == 53
+    assert len(implemented_switches) == 61
 
     # 契约反例校验：禁止元组前缀、虚拟开关与非法空白/点分路径
     with pytest.raises(TypeError):
@@ -277,7 +289,8 @@ def test_field_level_capabilities_zero_false_greens_and_bottom_up_aggregation() 
         "island.farm.demandSpeedUp",
         "island.resident.minExp",
         "island.resident.minGold",
-        "island.resident.orderReward",
+        "island.homeland.workshop.buyDiamonds",
+        "island.homeland.upgrade",
         "battle.trial.samePowerRetryCount",
         "battle.trial.heroExp.challenge",
         "battle.trial.heroExp.rubySweep",
@@ -312,9 +325,15 @@ def test_field_level_capabilities_zero_false_greens_and_bottom_up_aggregation() 
     }
     assert section_progress["island:居民需求"] == {
         "status": "partial",
-        "implementedCount": 7,
+        "implementedCount": 8,
         "totalCount": 10,
-        "label": "部分实现 7/10",
+        "label": "部分实现 8/10",
+    }
+    assert section_progress["island:家园"] == {
+        "status": "partial",
+        "implementedCount": 10,
+        "totalCount": 23,
+        "label": "部分实现 10/23",
     }
     assert section_progress["welfare:福利"] == {
         "status": "partial",

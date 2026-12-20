@@ -37,19 +37,19 @@ const TIER_META: Record<
   },
   P1: {
     title: 'P1 · 核心消费与订单',
-    subtitle: '订单履约与刚性库存预留优先档（上游产供承接缺口时最高继承至此档）',
+    subtitle: '订单与消费模块优先档（模块独立循环运行，缺料时覆盖登记模块需求表并按表礼让，不再跨模块提权）',
     emptyHint: '当前无 P1 任务',
     badgeClass: 'tier-p1',
   },
   P2: {
-    title: 'P2 · 常规生产与补种',
-    subtitle: '常规排产与农田补种（移出需求优先级的活跃消费源亦落入此档末尾）',
+    title: 'P2 · 常规生产建筑排产',
+    subtitle: '生产建筑按模块需求表优先级读表排产与闲时补库（移出需求优先级的活跃消费源亦落入此档末尾）',
     emptyHint: '当前无 P2 任务',
     badgeClass: 'tier-p2',
   },
   P3: {
-    title: 'P3 · 周期外围与空闲兜底（最低）',
-    subtitle: '低频领奖、扫荡、漂浮物与临近队列静止前的三大主动补采兜底补满',
+    title: 'P3 · 农田、周期外围与低水位补采（最低）',
+    subtitle: '农田补种、低频领奖、扫荡、漂浮物与工厂后置低水位补采（各模块独立循环，同窗撞车按此序执行）',
     emptyHint: '当前无 P3 任务',
     badgeClass: 'tier-p3',
   },
@@ -137,7 +137,7 @@ function onDropOnItem(targetTier: PriorityTierKey, targetIdx: number, event: Dra
           {{ view.isDefault ? '默认调度顺序' : '已自定义调度顺序' }}
         </span>
         <span class="tp-sync-note">
-          与「工厂 / 农田需求优先级」实时双向同步 · 贸易 3 泊位折叠为一项 · 4 项前置建账任务不入表
+          与「工厂 / 农田需求优先级」实时双向同步，共同决定模块需求表读表与按表礼让顺位 · 贸易 3 泊位折叠为一项 · 3 项前置建账任务不入表
         </span>
       </div>
       <a-button
@@ -206,7 +206,7 @@ function onDropOnItem(targetTier: PriorityTierKey, targetIdx: number, event: Dra
                 联动需求优先级：{{ formatDemandSourceLabel(item.demandSource, props.catalog) }}
               </span>
               <span v-else-if="item.removedFromDemandPriority" class="tp-tag tp-tag-demoted">
-                已移出需求优先级 · 机会性消费
+                已移出需求优先级 · 仅按表礼让消费
               </span>
             </div>
 

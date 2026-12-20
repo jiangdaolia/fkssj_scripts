@@ -1,0 +1,1163 @@
+"""家园工坊骨架、强上下文证明/禁区、确定性进出场与 10 小时持久化周期回归测试（Issue #215 / ADR-0032）。"""
+
+from __future__ import annotations
+
+import copy
+import dataclasses
+from typing import Any
+
+import numpy as np
+import pytest
+
+from backend.vision.calibration import (
+    DEFAULT_FORBIDDEN_CLICK_ZONES,
+    REF_WIN_H,
+    REF_WIN_W,
+    STRONG_CONTEXT_KINDS,
+    ContextProofRejectedError,
+    StrongContextProof,
+)
+from backend.vision.homeland_safety import (
+    HOMELAND_BOTTOM_SELL_DELETE_RECT,
+    HOMELAND_SHOP_DAILY_DIAMOND_RECT,
+    HOMELAND_SHOP_HOT_SALE_RECT,
+    HOMELAND_STAMINA_CASH_PACK_RECT,
+    HOMELAND_STAMINA_DIAMOND_ROW_RECT,
+    HOMELAND_TOP_DIAMOND_RECT,
+    HOMELAND_VIP_AUTO_MERGE_RECT,
+    HOMELAND_WAREHOUSE_EXPAND_DIAMOND_RECT,
+)
+from backend.vision.ports import ForbiddenClickError, OcrLine, OperationInterruptedError
+from backend.vision.templates import VisionTemplateStore
+from backend.vision.testing import build_offline_platform_ports
+
+
+class _InMemoryContextAuditSink:
+    def __init__(self) -> None:
+        self.records: list[dict[str, Any]] = []
+
+    def record_context_click(self, record: dict[str, Any]) -> None:
+        self.records.append(dict(record))
+
+
+def _make_workshop_frame(
+    *,
+    modal_dim: bool = False,
+) -> np.ndarray:
+    """构造 894×1674 合成工坊帧（非 clean_hud；默认明亮无模态遮挡，modal_dim=True 时背景暗化）。"""
+    frame = np.full((REF_WIN_H, REF_WIN_W, 3), (185, 168, 145), dtype=np.uint8)
+    if modal_dim:
+        # 满足 detect_homeland_modal 的暗化特征：top_v < 90 / bot_v < 120
+        frame[150:220, 30:120] = (45, 45, 45)
+        frame[1510:1565, 250:590] = (55, 55, 55)
+    return frame
+
+
+def _bind_workshop_ocr(
+    ocr: Any,
+    *,
+    frame_id: str = "ws_1",
+    warehouse: bool = True,
+    shelter: bool = True,
+    modal_title: str = "",
+    board_lines: tuple[OcrLine, ...] = (),
+) -> None:
+    if warehouse:
+        ocr.register(
+            frame_id,
+            "homeland_warehouse_anchor",
+            [OcrLine(text="仓库", confidence=0.98, bbox=(26, 39, 82, 73))],
+        )
+    if shelter:
+        ocr.register(
+            frame_id,
+            "homeland_shelter_anchor",
+            [OcrLine(text="庇护所", confidence=0.98, bbox=(28, 39, 108, 70))],
+        )
+    if modal_title:
+        ocr.register(
+            frame_id,
+            "homeland_modal_title",
+            [OcrLine(text=modal_title, confidence=0.98, bbox=(190, 20, 320, 75))],
+        )
+    if board_lines:
+        ocr.register(
+            frame_id,
+            "homeland_board_scan",
+            list(board_lines),
+        )
+
+
+# ---------------------------------------------------------------------------
+# 切片 1：homeland_workshop 强上下文证明、drag_with_context_proof 与工坊专属 Layer A 禁区
+# ---------------------------------------------------------------------------
+
+
+def test_homeland_workshop_context_proof_allows_safe_board_click_and_drag_and_audits() -> None:
+    """工坊双锚点正交验真后，允许经强上下文证明点击/拖拽重叠 Layer B/C 的棋盘格并记录审计。"""
+    assert "homeland_workshop" in STRONG_CONTEXT_KINDS
+
+    store = VisionTemplateStore()
+    ws_frame = _make_workshop_frame(modal_dim=False)
+    audit = _InMemoryContextAuditSink()
+    bundle = build_offline_platform_ports(
+        frames=[("ws_1", ws_frame)],
+        template_store=store,
+        context_audit_sink=audit,
+    )
+    _bind_workshop_ocr(bundle.ocr, frame_id="ws_1")
+
+    ver = bundle.vision.verify_homeland_workshop(ws_frame, frame_id="ws_1")
+    assert ver.verified is True
+    assert ver.warehouse_anchor_ok is True
+    assert ver.shelter_anchor_ok is True
+    assert ver.modal_open is False
+
+    # 1. 普通点击第 6 列棋盘格 (778, 719) 仍被 Layer B/C 黑名单严格拦截（零豁免）
+    with pytest.raises(ForbiddenClickError):
+        bundle.humanized_input.click(778.0, 719.0, label="raw_board_col6")
+
+    # 2. 凭视觉管线签发的 homeland_workshop 强上下文证明可安全点击第 6 列棋盘格并写入审计
+    click_proof = bundle.vision.issue_homeland_workshop_click_proof(
+        ws_frame, frame_id="ws_1", target=(778.0, 719.0)
+    )
+    assert isinstance(click_proof, StrongContextProof)
+    assert click_proof.context_kind == "homeland_workshop"
+    bundle.humanized_input.click_with_context_proof(click_proof, label="tap_col6_cell")
+    assert len(audit.records) == 1
+    assert audit.records[-1]["event"] == "context_proof_click"
+    assert audit.records[-1]["context_kind"] == "homeland_workshop"
+
+    # 重放同一证明必须被拒绝
+    with pytest.raises(ContextProofRejectedError):
+        bundle.humanized_input.click_with_context_proof(click_proof, label="replay")
+
+    # 3. 凭拖拽证明把第 6 列 (778, 937) 拖至第 4 行第 0 列 (160, 937)（双端分别重叠 Layer B/C）
+    drag_proof = bundle.vision.issue_homeland_workshop_drag_proof(
+        ws_frame, frame_id="ws_1", start=(778.0, 937.0), end=(160.0, 937.0)
+    )
+    assert drag_proof is not None
+    assert drag_proof.end_x == pytest.approx(160.0)
+    assert drag_proof.end_y == pytest.approx(937.0)
+    bundle.humanized_input.drag_with_context_proof(drag_proof, label="merge_pair")
+    assert len(audit.records) == 2
+    assert audit.records[-1]["event"] == "context_proof_drag"
+    assert bundle.raw_input.is_mouse_pressed is False
+    bundle.raw_input.assert_no_forbidden_clicks()
+
+    # 重放/伪造/篡改/超容差拖拽证明一律拒绝
+    with pytest.raises(ContextProofRejectedError):
+        bundle.humanized_input.drag_with_context_proof(drag_proof, label="replay_drag")
+    fresh_drag = bundle.vision.issue_homeland_workshop_drag_proof(
+        ws_frame, frame_id="ws_1", start=(778.0, 937.0), end=(160.0, 937.0)
+    )
+    assert fresh_drag is not None
+    with pytest.raises(ContextProofRejectedError):
+        bundle.humanized_input.drag_with_context_proof(
+            copy.copy(fresh_drag), label="copied_drag"
+        )
+    with pytest.raises(ContextProofRejectedError):
+        bundle.humanized_input.drag_with_context_proof(
+            dataclasses.replace(fresh_drag, end_y=1550.0), label="tampered_drag"
+        )
+    with pytest.raises(ContextProofRejectedError):
+        bundle.humanized_input.drag_with_context_proof(
+            fresh_drag,
+            start_x=778.0,
+            start_y=937.0,
+            end_x=160.0 + 25.0,
+            end_y=937.0,
+            label="out_of_tolerance_drag",
+        )
+
+
+def test_homeland_workshop_permanently_blocks_all_layer_a_hazards() -> None:
+    """工坊上下文内永久拒绝底部卖出/删除、顶栏钻石、VIP、商店钻石区、购体100钻与3元礼包、仓库500钻扩格及钻石泡泡。"""
+    store = VisionTemplateStore()
+    audit = _InMemoryContextAuditSink()
+
+    # A. 干净工坊棋盘：顶栏钻石 / 底部卖出删除 / VIP 自动合成 / 实时钻石泡泡均不可签发且公告板硬阻断
+    ws_frame = _make_workshop_frame(modal_dim=False)
+    bundle = build_offline_platform_ports(
+        frames=[("ws_clean", ws_frame)],
+        template_store=store,
+        context_audit_sink=audit,
+    )
+    _bind_workshop_ocr(
+        bundle.ocr,
+        frame_id="ws_clean",
+        board_lines=(
+            OcrLine(text="💎30", confidence=0.95, bbox=(280, 360, 360, 410)),
+        ),
+    )
+
+    def _rect_center(r: tuple[int, int, int, int]) -> tuple[float, float]:
+        return ((r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0)
+
+    # 顶栏钻石、底部卖出/删除、左下 VIP 均拒签发且公告板拦截
+    for hazard_rect in (
+        HOMELAND_TOP_DIAMOND_RECT,
+        HOMELAND_BOTTOM_SELL_DELETE_RECT,
+        HOMELAND_VIP_AUTO_MERGE_RECT,
+    ):
+        pt = _rect_center(hazard_rect)
+        assert (
+            bundle.vision.issue_homeland_workshop_click_proof(
+                ws_frame, frame_id="ws_clean", target=pt
+            )
+            is None
+        )
+        assert (
+            bundle.vision.issue_homeland_workshop_drag_proof(
+                ws_frame, frame_id="ws_clean", start=(226.5, 609.8), end=pt
+            )
+            is None
+        )
+        with pytest.raises(ForbiddenClickError):
+            bundle.humanized_input.click(pt[0], pt[1], label="try_hazard")
+
+    # 钻石泡泡位置 (50 + 320 = 370, 430 + 385 = 815) 也进入 Layer A 公告板并拒签发
+    bubble_pt = (370.0, 815.0)
+    assert (
+        bundle.vision.issue_homeland_workshop_click_proof(
+            ws_frame, frame_id="ws_clean", target=bubble_pt
+        )
+        is None
+    )
+    with pytest.raises(ForbiddenClickError):
+        bundle.humanized_input.click(bubble_pt[0], bubble_pt[1], label="try_diamond_bubble")
+
+    # B. 商店模态：放行右上免费宝箱 (700, 713)，永久拦截每日特惠左/中钻石列与热卖区
+    shop_frame = _make_workshop_frame(modal_dim=True)
+    _bind_workshop_ocr(bundle.ocr, frame_id="ws_shop", modal_title="商店")
+    assert (
+        bundle.vision.issue_homeland_workshop_click_proof(
+            shop_frame,
+            frame_id="ws_shop",
+            target=_rect_center(HOMELAND_SHOP_DAILY_DIAMOND_RECT),
+            allow_modal_kinds=("shop",),
+        )
+        is None
+    )
+    assert (
+        bundle.vision.issue_homeland_workshop_click_proof(
+            shop_frame,
+            frame_id="ws_shop",
+            target=_rect_center(HOMELAND_SHOP_HOT_SALE_RECT),
+            allow_modal_kinds=("shop",),
+        )
+        is None
+    )
+    free_chest_proof = bundle.vision.issue_homeland_workshop_click_proof(
+        shop_frame,
+        frame_id="ws_shop",
+        target=(700.0, 713.0),
+        allow_modal_kinds=("shop",),
+    )
+    assert free_chest_proof is not None
+    bundle.humanized_input.click_with_context_proof(free_chest_proof, label="shop_free_chest")
+
+    # C. 购买体力模态：放行上方免费 +100 (657, 812)，永久拦截 100 钻行与 3 元现金礼包横幅
+    stamina_frame = _make_workshop_frame(modal_dim=True)
+    _bind_workshop_ocr(bundle.ocr, frame_id="ws_stamina", modal_title="购买体力")
+    for forbidden_rect in (HOMELAND_STAMINA_DIAMOND_ROW_RECT, HOMELAND_STAMINA_CASH_PACK_RECT):
+        fpt = _rect_center(forbidden_rect)
+        assert (
+            bundle.vision.issue_homeland_workshop_click_proof(
+                stamina_frame,
+                frame_id="ws_stamina",
+                target=fpt,
+                allow_modal_kinds=("buy_stamina",),
+            )
+            is None
+        )
+        with pytest.raises(ForbiddenClickError):
+            bundle.humanized_input.click(fpt[0], fpt[1], label="try_stamina_paid")
+    free_stamina_proof = bundle.vision.issue_homeland_workshop_click_proof(
+        stamina_frame,
+        frame_id="ws_stamina",
+        target=(657.0, 812.0),
+        allow_modal_kinds=("buy_stamina",),
+    )
+    assert free_stamina_proof is not None
+    bundle.humanized_input.click_with_context_proof(free_stamina_proof, label="free_stamina_100")
+
+    # D. 仓库模态：永久拦截 500 钻扩格区
+    wh_frame = _make_workshop_frame(modal_dim=True)
+    _bind_workshop_ocr(bundle.ocr, frame_id="ws_wh", modal_title="仓库")
+    wh_pt = _rect_center(HOMELAND_WAREHOUSE_EXPAND_DIAMOND_RECT)
+    assert (
+        bundle.vision.issue_homeland_workshop_click_proof(
+            wh_frame,
+            frame_id="ws_wh",
+            target=wh_pt,
+            allow_modal_kinds=("warehouse",),
+        )
+        is None
+    )
+    with pytest.raises(ForbiddenClickError):
+        bundle.humanized_input.click(wh_pt[0], wh_pt[1], label="try_warehouse_500_diamond")
+
+
+def test_drag_with_context_proof_releases_mouse_up_on_mid_drag_interrupt() -> None:
+    """拖拽中途收到急停/人工退让中断时，必须 100% 自动补发 mouse_up 并穿透 OperationInterruptedError。"""
+    store = VisionTemplateStore()
+    ws_frame = _make_workshop_frame(modal_dim=False)
+    audit = _InMemoryContextAuditSink()
+    bundle = build_offline_platform_ports(
+        frames=[("ws_int", ws_frame)],
+        template_store=store,
+        jitter_scale=1.0,
+        context_audit_sink=audit,
+    )
+    _bind_workshop_ocr(bundle.ocr, frame_id="ws_int")
+    proof = bundle.vision.issue_homeland_workshop_drag_proof(
+        ws_frame, frame_id="ws_int", start=(778.0, 937.0), end=(226.5, 937.0)
+    )
+    assert proof is not None
+
+    moves_seen = 0
+    orig_move = bundle.raw_input.mouse_move
+
+    def _interrupt_on_second_move(x: float, y: float) -> None:
+        nonlocal moves_seen
+        orig_move(x, y)
+        moves_seen += 1
+        if moves_seen >= 2:
+            bundle.activity_monitor.trigger_emergency_stop()
+
+    bundle.raw_input.mouse_move = _interrupt_on_second_move  # type: ignore[method-assign]
+    with pytest.raises(OperationInterruptedError):
+        bundle.humanized_input.drag_with_context_proof(
+            proof, duration_s=0.1, steps=6, label="interrupted_drag"
+        )
+
+    assert bundle.raw_input.is_mouse_pressed is False
+    assert any(a.kind == "mouse_up" for a in bundle.raw_input.actions)
+    assert DEFAULT_FORBIDDEN_CLICK_ZONES  # 保持标定引用完整
+
+
+# ---------------------------------------------------------------------------
+# 切片 2：确定性进出场导航、每级正交验真与幂等规范撤退
+# ---------------------------------------------------------------------------
+
+
+def _make_red_back_frame(base_bgr: tuple[int, int, int] = (140, 150, 165)) -> np.ndarray:
+    """构造含左下角红色返回箭头像素的非 clean_hud 子界面合成帧。"""
+    frame = np.full((REF_WIN_H, REF_WIN_W, 3), base_bgr, dtype=np.uint8)
+    # 在 RED_BACK_BUTTON_ROI (20, 1515, 130, 1615) 内绘制高饱和红色方块使 has_red_back_btn=True
+    frame[1530:1600, 35:115] = (20, 20, 235)
+    return frame
+
+
+def _build_homeland_nav_simulator(
+    *,
+    fail_stage: str | None = None,
+    initial_screen: str = "hud",
+    workshop_modal_on_enter: bool = False,
+) -> tuple[Any, dict[str, Any]]:
+    """构造多阶段家园工坊导航离线状态机仿真器（居民复位 -> 拖移 -> 指挥中心 -> 庇护所 -> 工坊）。"""
+    from backend.engine.core.registry import ModuleRegistry
+    from backend.engine.modules.island._homeland_nav import (
+        HOMELAND_MODAL_OUTSIDE_SAFE_PT,
+        HOMELAND_SHELTER_EXIT_PT,
+        HOMELAND_WORKSHOP_EXIT_SAFE_PT,
+        SHELTER_ENTER_WORKSHOP_PT,
+    )
+    from backend.engine.modules.island._vision_helpers import RED_BACK_PT
+    from backend.engine.modules.island.resident import RESIDENT_SHORTCUT_PT
+    from tests.helpers.task_contract_matrix import (
+        build_contract_offline_context,
+        synthesize_clean_hud_frame,
+    )
+
+    store = VisionTemplateStore()
+    clean_hud = synthesize_clean_hud_frame(store)
+    resident_frame = _make_red_back_frame((150, 160, 170))
+    cmd_pan_frame = synthesize_clean_hud_frame(store)
+    cmd_bubble_frame = synthesize_clean_hud_frame(store)
+    shelter_frame = _make_red_back_frame((165, 155, 145))
+    workshop_clean = _make_workshop_frame(modal_dim=False)
+    workshop_modal = _make_workshop_frame(modal_dim=True)
+
+    state: dict[str, Any] = {
+        "screen": initial_screen,
+        "panned": False,
+        "frame_seq": 0,
+        "transitions": [],
+    }
+
+    harness = build_contract_offline_context(
+        frames=[("hud_0", clean_hud)],
+        registry=ModuleRegistry([]),
+        template_store=store,
+    )
+    audit = _InMemoryContextAuditSink()
+    harness.bundle.ports.input_driver.set_context_click_audit_sink(audit)
+    state["audit"] = audit
+
+    def _ocr_resolver(
+        _roi_bgr: np.ndarray,
+        frame_id: str | None,
+        roi_name: str | None,
+        _roi_bbox: tuple[int, int, int, int] | None,
+    ) -> list[OcrLine]:
+        scr = state["screen"]
+        if scr == "resident" and roi_name == "homeland_resident_title":
+            return [OcrLine(text="居民需求", confidence=0.98, bbox=(120, 20, 280, 60))]
+        if scr == "hud_panned" and roi_name == "homeland_command_center":
+            if fail_stage == "pan_missing_cmd":
+                return []
+            return [OcrLine(text="指挥中心", confidence=0.98, bbox=(80, 180, 240, 235))]
+        if scr == "cmd_bubble" and roi_name == "homeland_command_bubble":
+            if fail_stage == "bubble_missing_shelter":
+                return [OcrLine(text="委任", confidence=0.97, bbox=(60, 140, 140, 190))]
+            return [
+                OcrLine(text="委任", confidence=0.97, bbox=(60, 140, 140, 190)),
+                OcrLine(text="庇护所", confidence=0.98, bbox=(194, 143, 308, 191)),
+            ]
+        if scr == "shelter":
+            if fail_stage == "shelter_unverified":
+                return []
+            if roi_name == "homeland_shelter_left_anchors":
+                return [
+                    OcrLine(text="家装图鉴", confidence=0.98, bbox=(14, 21, 131, 56)),
+                    OcrLine(text="英雄入住", confidence=0.98, bbox=(11, 177, 133, 212)),
+                ]
+            if roi_name == "homeland_shelter_workshop_btn":
+                return [OcrLine(text="工坊", confidence=0.98, bbox=(40, 40, 110, 80))]
+        if scr in ("workshop", "workshop_modal"):
+            if fail_stage == "workshop_missing_anchor" and roi_name == "homeland_shelter_anchor":
+                return []
+            if roi_name == "homeland_warehouse_anchor":
+                return [OcrLine(text="仓库", confidence=0.98, bbox=(26, 39, 82, 73))]
+            if roi_name == "homeland_shelter_anchor":
+                return [OcrLine(text="庇护所", confidence=0.98, bbox=(28, 39, 108, 70))]
+            if scr == "workshop_modal" and roi_name == "homeland_modal_title":
+                return [OcrLine(text="商店", confidence=0.98, bbox=(190, 20, 320, 75))]
+        return []
+
+    harness.bundle.ocr._resolver = _ocr_resolver
+
+    orig_cap = harness.bundle.window.capture_frame
+    orig_clk = harness.bundle.raw_input.click
+    orig_up = harness.bundle.raw_input.mouse_up
+    drag_start: list[tuple[float, float]] = []
+    orig_down = harness.bundle.raw_input.mouse_down
+
+    def _cap() -> Any:
+        base = orig_cap()
+        state["frame_seq"] += 1
+        scr = state["screen"]
+        fid = f"{scr}_{state['frame_seq']}"
+        mapping = {
+            "hud": clean_hud,
+            "resident": resident_frame,
+            "hud_panned": cmd_pan_frame,
+            "cmd_bubble": cmd_bubble_frame,
+            "shelter": shelter_frame,
+            "workshop": workshop_clean,
+            "workshop_modal": workshop_modal,
+        }
+        img = mapping[scr].copy()
+        return type(base)(
+            frame_bgr=img,
+            timestamp_s=base.timestamp_s,
+            frame_id=fid,
+            geometry=base.geometry,
+            sidebar_expanded=False,
+        )
+
+    def _down(x: float, y: float) -> None:
+        orig_down(x, y)
+        drag_start.clear()
+        drag_start.append((x, y))
+
+    def _up(x: float, y: float) -> None:
+        orig_up(x, y)
+        if state["screen"] == "hud" and drag_start:
+            sx, sy = drag_start[0]
+            if (x - sx) > 150.0 and (sy - y) > 150.0:
+                state["screen"] = "hud_panned"
+                state["panned"] = True
+                state["transitions"].append("pan_to_cmd")
+
+    def _clk(x: float, y: float, *, safe_radius_px: float | None = None, label: str = "") -> None:
+        orig_clk(x, y, safe_radius_px=safe_radius_px, label=label)
+        scr = state["screen"]
+        if scr == "hud" and abs(x - RESIDENT_SHORTCUT_PT[0]) <= 30 and abs(y - RESIDENT_SHORTCUT_PT[1]) <= 30:
+            if fail_stage != "resident_open_fail":
+                state["screen"] = "resident"
+                state["transitions"].append("open_resident")
+            return
+        if scr == "resident" and abs(x - RED_BACK_PT[0]) <= 35 and abs(y - RED_BACK_PT[1]) <= 35:
+            state["screen"] = "hud"
+            state["transitions"].append("resident_reset_back")
+            return
+        if scr == "hud_panned" and 200.0 <= x <= 520.0 and 880.0 <= y <= 1180.0:
+            state["screen"] = "cmd_bubble"
+            state["transitions"].append("open_cmd_bubble")
+            return
+        if scr == "cmd_bubble":
+            if 280.0 <= x <= 440.0 and 1140.0 <= y <= 1220.0:
+                state["screen"] = "shelter"
+                state["transitions"].append("enter_shelter")
+                return
+            if abs(x - 447.0) <= 60.0 and abs(y - 320.0) <= 60.0:
+                state["screen"] = "hud"
+                state["transitions"].append("dismiss_cmd_bubble")
+                return
+        if scr == "shelter":
+            if abs(x - SHELTER_ENTER_WORKSHOP_PT[0]) <= 60 and abs(y - SHELTER_ENTER_WORKSHOP_PT[1]) <= 40:
+                state["screen"] = "workshop_modal" if workshop_modal_on_enter else "workshop"
+                state["transitions"].append("enter_workshop")
+                return
+            if abs(x - RED_BACK_PT[0]) <= 35 and abs(y - RED_BACK_PT[1]) <= 35:
+                state["screen"] = "hud"
+                state["transitions"].append("shelter_back_hud")
+                return
+        if scr == "workshop_modal":
+            if (
+                abs(x - HOMELAND_MODAL_OUTSIDE_SAFE_PT[0]) <= 50
+                and abs(y - HOMELAND_MODAL_OUTSIDE_SAFE_PT[1]) <= 50
+            ):
+                if fail_stage != "workshop_modal_stuck":
+                    state["screen"] = "workshop"
+                    state["transitions"].append("close_workshop_modal")
+                return
+        if scr == "workshop":
+            if (
+                (abs(x - HOMELAND_SHELTER_EXIT_PT[0]) <= 75 and abs(y - HOMELAND_SHELTER_EXIT_PT[1]) <= 45)
+                or (abs(x - HOMELAND_WORKSHOP_EXIT_SAFE_PT[0]) <= 45 and abs(y - HOMELAND_WORKSHOP_EXIT_SAFE_PT[1]) <= 45)
+            ):
+                state["screen"] = "shelter"
+                state["transitions"].append("workshop_to_shelter")
+                return
+
+    harness.bundle.window.capture_frame = _cap  # type: ignore[method-assign]
+    harness.bundle.raw_input.click = _clk  # type: ignore[method-assign]
+    harness.bundle.raw_input.mouse_down = _down  # type: ignore[method-assign]
+    harness.bundle.raw_input.mouse_up = _up  # type: ignore[method-assign]
+
+    return (harness, harness.ctx), state
+
+
+def test_homeland_deterministic_entry_and_idempotent_withdrawal() -> None:
+    """验证确定性五级进场链、工坊双锚点验真、规范撤退回干净 HUD 以及在干净 HUD 上撤退零点击。"""
+    from backend.engine.modules.island._homeland_nav import (
+        enter_homeland_workshop,
+        withdraw_from_homeland_workshop,
+    )
+
+    (harness, ctx), state = _build_homeland_nav_simulator()
+    entry = enter_homeland_workshop(ctx)
+    assert entry.verified is True
+    assert state["screen"] == "workshop"
+    assert state["transitions"] == [
+        "open_resident",
+        "resident_reset_back",
+        "pan_to_cmd",
+        "open_cmd_bubble",
+        "enter_shelter",
+        "enter_workshop",
+    ]
+    assert len(harness.bundle.hazard_board.snapshot()) >= 3
+
+    # 撤退回基地干净主界面，并自动清理工坊专属 Layer A 公告板
+    withdraw_from_homeland_workshop(ctx)
+    assert state["screen"] == "hud"
+    assert state["transitions"][-2:] == ["workshop_to_shelter", "shelter_back_hud"]
+    assert not any(
+        h.kind.startswith("homeland_") for h in harness.bundle.hazard_board.snapshot()
+    )
+    harness.bundle.raw_input.assert_no_forbidden_clicks()
+
+    # 幂等性：已在基地干净主界面时再次调用撤退严格零点击
+    clicks_before = len(harness.bundle.raw_input.clicks)
+    withdraw_from_homeland_workshop(ctx)
+    assert len(harness.bundle.raw_input.clicks) == clicks_before
+
+
+@pytest.mark.parametrize(
+    "fail_stage",
+    [
+        "resident_open_fail",
+        "pan_missing_cmd",
+        "bubble_missing_shelter",
+        "shelter_unverified",
+        "workshop_missing_anchor",
+    ],
+)
+def test_homeland_entry_fails_safely_at_any_stage_and_withdraws_cleanly(
+    fail_stage: str,
+) -> None:
+    """任意一级跃迁未通过正交验真时必须返回失败并能幂等撤退回干净主界面且零黑名单命中。"""
+    from backend.engine.modules.island._homeland_nav import (
+        enter_homeland_workshop,
+        withdraw_from_homeland_workshop,
+    )
+
+    (harness, ctx), state = _build_homeland_nav_simulator(fail_stage=fail_stage)
+    entry = enter_homeland_workshop(ctx)
+    assert entry.verified is False
+    withdraw_from_homeland_workshop(ctx)
+    if fail_stage == "shelter_unverified":
+        # 即使庇护所 OCR 失配，红返回仍能带回干净主界面
+        assert state["screen"] == "hud"
+    else:
+        assert state["screen"] in ("hud", "hud_panned")
+    harness.bundle.raw_input.assert_no_forbidden_clicks()
+
+
+def test_homeland_withdraw_closes_modal_then_returns_clean_hud() -> None:
+    """工坊内若存在模态遮挡，规范撤退先关模态再退庇护所并回干净主界面。"""
+    from backend.engine.modules.island._homeland_nav import withdraw_from_homeland_workshop
+
+    (harness, ctx), state = _build_homeland_nav_simulator(initial_screen="workshop_modal")
+    withdraw_from_homeland_workshop(ctx)
+    assert state["screen"] == "hud"
+    assert state["transitions"] == [
+        "close_workshop_modal",
+        "workshop_to_shelter",
+        "shelter_back_hud",
+    ]
+    harness.bundle.raw_input.assert_no_forbidden_clicks()
+
+
+# ---------------------------------------------------------------------------
+# 切片 3：IslandHomelandModule、10 小时持久化周期（SQLite 跨重启/退让保留）与生命周期钩子
+# ---------------------------------------------------------------------------
+
+
+def _make_homeland_desired_config(
+    *,
+    enabled: bool = True,
+    workshop_enabled: bool = True,
+    auto_compose: bool = True,
+    submit_orders: bool = True,
+    buy_free: bool = True,
+    buy_diamonds: bool = False,
+    stamina_reserve: int = 10,
+) -> dict[str, Any]:
+    return {
+        "island": {
+            "homeland": {
+                "enabled": enabled,
+                "workshop": {
+                    "enabled": workshop_enabled,
+                    "autoCompose": auto_compose,
+                    "staminaReserve": stamina_reserve,
+                    "submitOrders": submit_orders,
+                    "useStaminaBottles": False,
+                    "bottleLevel": 5,
+                    "useCoins": False,
+                    "coinLevel": 5,
+                    "buyFree": buy_free,
+                    "buyDiamonds": buy_diamonds,
+                },
+            }
+        }
+    }
+
+
+def test_homeland_module_descriptor_config_gate_and_card_projection() -> None:
+    """校验 island.homeland 模块元数据（partial、无 demand_source、复用既有建筑卡片）与配置门禁。"""
+    from backend.engine.core.contracts import EligibilityView, TaskEligibilityStatus, TaskRole
+    from backend.engine.modules.island.homeland import (
+        HOMELAND_MODULE_ID,
+        HOMELAND_TARGET_CARD,
+        HOMELAND_WORKSHOP_TASK_ID,
+        IslandHomelandModule,
+        resolve_homeland_workshop_settings,
+    )
+
+    mod = IslandHomelandModule()
+    assert mod.descriptor.module_id == HOMELAND_MODULE_ID
+    assert mod.descriptor.capability_status == "partial"
+    assert mod.descriptor.demand_source is None
+    assert mod.descriptor.establishes_reservation is False
+    assert mod.descriptor.target_card == HOMELAND_TARGET_CARD == "建筑"
+
+    assert len(mod.units) == 1
+    task = mod.units[0]
+    assert task.descriptor.task_id == HOMELAND_WORKSHOP_TASK_ID
+    assert task.descriptor.role is TaskRole.STANDALONE
+    assert task.descriptor.leaves_clean_hud is True
+    assert task.descriptor.preemptible is True
+
+    # 期望配置解析（严禁消费 buyDiamonds）
+    cfg_on = _make_homeland_desired_config(buy_diamonds=True, stamina_reserve=25)
+    settings = resolve_homeland_workshop_settings(cfg_on)
+    assert settings.enabled is True
+    assert settings.stamina_reserve == 25
+    assert settings.auto_compose is True
+    assert settings.buy_free is True
+
+    # 开关关闭 -> DISABLED
+    for cfg in (
+        _make_homeland_desired_config(enabled=False, workshop_enabled=True),
+        _make_homeland_desired_config(enabled=True, workshop_enabled=False),
+    ):
+        view = EligibilityView(
+            account_id=1,
+            day_key="2026-12-20",
+            now_ms=1_766_200_000_000,
+            desired_config=cfg,
+        )
+        elig = task.evaluate_eligibility(view)
+        assert elig.status is TaskEligibilityStatus.DISABLED
+
+    # 首次运行（无冷却记录）-> RUNNABLE
+    view_first = EligibilityView(
+        account_id=1,
+        day_key="2026-12-20",
+        now_ms=1_766_200_000_000,
+        desired_config=cfg_on,
+    )
+    assert task.evaluate_eligibility(view_first).status is TaskEligibilityStatus.RUNNABLE
+
+
+def test_homeland_10h_persistent_cooldown_survives_restart_yield_and_blocks_partial_interrupt(
+    tmp_path: Any,
+) -> None:
+    """10 小时固定周期持久化至 SQLite cooldowns_json，跨重启/退让保留，中途打断绝不提前计时。"""
+    import asyncio
+
+    from backend.engine.core.contracts import (
+        ActionEvidence,
+        EligibilityView,
+        TaskEligibilityStatus,
+        TaskOutcomeStatus,
+    )
+    from backend.engine.core.registry import ModuleRegistry
+    from backend.engine.core.runner import StandaloneTaskRunner
+    from backend.engine.modules.island.homeland import (
+        HOMELAND_MODULE_ID,
+        HOMELAND_WORKSHOP_COOLDOWN_KEY,
+        HOMELAND_WORKSHOP_INTERVAL_MS,
+        HomelandPhaseOutcome,
+        IslandHomelandModule,
+        IslandHomelandWorkshopTask,
+    )
+    from backend.engine.protocol import EngineSink
+    from backend.store.database import StateStore
+
+    db_path = tmp_path / "homeland_cycle.db"
+    store_db = StateStore(db_path)
+    cfg = _make_homeland_desired_config()
+    acct = store_db.create_account(
+        nickname="工坊测试角色",
+        channel="wechat",
+        server_name="S1",
+        server_no="1",
+        account_code="homeland-test-1",
+        sort_order=1,
+        engine_binding={"type": "wechat_vision"},
+        default_desired_config=cfg,
+        default_card_prefs={},
+    )
+    aid = int(acct["id"])
+    sink = EngineSink(store_db)
+
+    # 场景 A：中途被软抢占（未完整收尾）-> 严禁写入 10 小时冷却
+    async def _preempting_batch_hook(*_args: Any, **_kwargs: Any) -> HomelandPhaseOutcome:
+        return HomelandPhaseOutcome(
+            made_progress=True,
+            evidences=(
+                ActionEvidence(
+                    kind="homeland_merge_batch",
+                    summary="中途合成 1 对后遭遇软抢占",
+                    before="2_items",
+                    after="1_merged",
+                    delta=1,
+                    frame_id="ws_partial",
+                ),
+            ),
+            preempted=True,
+            completed_cleanly=False,
+        )
+
+    (harness_preempt, _), _state_p = _build_homeland_nav_simulator()
+    harness_preempt.ctx.account_id = aid
+    harness_preempt.ctx.sink = sink
+    harness_preempt.ctx.desired_config = cfg
+    task_preempt = IslandHomelandWorkshopTask(workshop_batch_hook=_preempting_batch_hook)
+    mod_preempt = IslandHomelandModule(workshop_task=task_preempt)
+    runner_p = StandaloneTaskRunner(registry=ModuleRegistry([mod_preempt]))
+    rep_p = asyncio.run(runner_p.run_task_unit(task_preempt, harness_preempt.ctx))
+    assert rep_p.pipeline_report is not None
+    assert rep_p.pipeline_report.outcome.status is TaskOutcomeStatus.PREEMPTED
+    assert store_db.get_module_cooldowns(aid, HOMELAND_MODULE_ID) == {}
+
+    # 场景 B：完整收尾 -> 写入 completed_at + 10h 到 SQLite cooldowns_json
+    async def _completing_batch_hook(*_args: Any, **_kwargs: Any) -> HomelandPhaseOutcome:
+        return HomelandPhaseOutcome(
+            made_progress=True,
+            evidences=(
+                ActionEvidence(
+                    kind="homeland_workshop_cycle",
+                    summary="工坊本轮合成并交付完成",
+                    before="stamina_150",
+                    after="stamina_10",
+                    delta=140,
+                    frame_id="ws_done",
+                ),
+            ),
+            completed_cleanly=True,
+            summary="本轮完整收尾",
+        )
+
+    (harness_done, _), _state_d = _build_homeland_nav_simulator()
+    harness_done.ctx.account_id = aid
+    harness_done.ctx.sink = sink
+    harness_done.ctx.desired_config = cfg
+    start_ms = harness_done.bundle.clock.now_ms()
+    task_done = IslandHomelandWorkshopTask(workshop_batch_hook=_completing_batch_hook)
+    mod_done = IslandHomelandModule(workshop_task=task_done)
+    runner_d = StandaloneTaskRunner(registry=ModuleRegistry([mod_done]))
+    rep_d = asyncio.run(runner_d.run_task_unit(task_done, harness_done.ctx))
+    assert rep_d.ok is True
+    assert rep_d.pipeline_report is not None
+    assert rep_d.pipeline_report.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+
+    # 模拟进程重启：重新打开 SQLite StateStore 并加载持久化运行时状态
+    reopened_store = StateStore(db_path)
+    persisted_cds = reopened_store.get_module_cooldowns(aid, HOMELAND_MODULE_ID)
+    assert HOMELAND_WORKSHOP_COOLDOWN_KEY in persisted_cds
+    expected_due = int(persisted_cds[HOMELAND_WORKSHOP_COOLDOWN_KEY])
+    assert expected_due >= start_ms + HOMELAND_WORKSHOP_INTERVAL_MS
+    assert expected_due <= harness_done.bundle.clock.now_ms() + HOMELAND_WORKSHOP_INTERVAL_MS
+
+    # 重启 / 人工退让 / 手动暂停恢复后未满 10 小时 -> WAITING_SCHEDULE(persistent=True) 静默等待
+    rt_state_after_restart = {
+        "cooldowns": {
+            f"{HOMELAND_MODULE_ID}:{HOMELAND_WORKSHOP_COOLDOWN_KEY}": expected_due,
+        }
+    }
+    view_before_10h = EligibilityView(
+        account_id=aid,
+        day_key="2026-12-20",
+        now_ms=expected_due - 60_000,
+        desired_config=cfg,
+        runtime_state=rt_state_after_restart,
+    )
+    elig_wait = task_done.evaluate_eligibility(view_before_10h)
+    assert elig_wait.status is TaskEligibilityStatus.WAITING_SCHEDULE
+    assert elig_wait.persistent_schedule is True
+    assert elig_wait.wake_at_ms == expected_due
+
+    # 满 10 小时 -> 立即 RUNNABLE
+    view_at_10h = EligibilityView(
+        account_id=aid,
+        day_key="2026-12-20",
+        now_ms=expected_due,
+        desired_config=cfg,
+        runtime_state=rt_state_after_restart,
+    )
+    assert task_done.evaluate_eligibility(view_at_10h).status is TaskEligibilityStatus.RUNNABLE
+
+    # 通用卡片投影验证
+    card = mod_done.build_card(harness_done.ctx)
+    assert card is not None
+    assert card.card_name == "建筑"
+    assert any("家园工坊" in str(sec) for sec in card.sections)
+
+
+# ---------------------------------------------------------------------------
+# 切片 4：默认注册表、单模块独立循环白名单、能力自动投影 partial 与唤醒汇聚 min(...)
+# ---------------------------------------------------------------------------
+
+
+def test_homeland_registry_capability_projection_app_whitelist_and_wakeup_min(
+    tmp_path: Any,
+) -> None:
+    """验证默认注册表显式注册、island.homeland 自动投影 partial、app 默认白名单与唤醒 min(...) 汇聚。"""
+    from backend.app import create_app
+    from backend.engine.capabilities import resolve_account_capabilities
+    from backend.engine.core.registry import build_default_module_registry
+    from backend.engine.real_engine import RealSchedulerConfig
+    from backend.engine.three_module_loop import (
+        HOMELAND_ALLOWED_MODULE_IDS,
+        compute_shortest_production_wake_at_ms,
+        resolve_earliest_homeland_workshop_due_ms,
+    )
+    from backend.schema.assets import load_static_asset_bundle
+
+    reg = build_default_module_registry()
+    assert "island.homeland" in reg.module_ids
+    assert {t.task_id for t in reg.all_tasks()} >= {"island.homeland:workshop"}
+
+    caps = reg.derive_capabilities()
+    assert caps["island.homeland"] == "partial"
+    assets = load_static_asset_bundle()
+    resolved = resolve_account_capabilities(assets, caps, "wechat_vision")
+    assert resolved["sections"]["island:家园"] == "partial"
+    # 严守 25 卡与 681 字段硬约束
+    assert assets.health_summary["schema"]["fieldCount"] == 681
+    assert len(resolved["logCards"]) == 25
+
+    # 单模块独立循环策略与 create_app 默认装配放行 island.homeland
+    sched_cfg = RealSchedulerConfig.for_single_module_loop(include_homeland=True)
+    assert sched_cfg.cycle_loop_policy is not None
+    assert "island.homeland" in sched_cfg.cycle_loop_policy.allowed_module_ids
+    assert HOMELAND_ALLOWED_MODULE_IDS == ("island.homeland",)
+
+    app = create_app(db_path=tmp_path / "app.db", enable_mock_background_loop=False)
+    real_engine = app.state.engines["wechat_vision"]
+    assert "island.homeland" in real_engine._scheduler_config.cycle_loop_policy.allowed_module_ids
+
+    # 唤醒汇聚 min(...)：若工坊冷却到期早于工厂/博物馆，必须取更早的 homeland_workshop_due
+    now_ms = 1_766_200_000_000
+    homeland_due = now_ms + 300_000
+    rt_state = {"cooldowns": {"island.homeland:workshop_next_due_at": homeland_due}}
+    cfg_on = _make_homeland_desired_config(enabled=True, workshop_enabled=True)
+    cfg_off = _make_homeland_desired_config(enabled=True, workshop_enabled=False)
+
+    assert (
+        resolve_earliest_homeland_workshop_due_ms(
+            None, runtime_state=rt_state, desired_config=cfg_on, now_ms=now_ms
+        )
+        == homeland_due
+    )
+    assert (
+        resolve_earliest_homeland_workshop_due_ms(
+            None, runtime_state=rt_state, desired_config=cfg_off, now_ms=now_ms
+        )
+        is None
+    )
+
+    wake_ms, source = compute_shortest_production_wake_at_ms(
+        now_ms=now_ms,
+        earliest_production_ms=now_ms + 1_200_000,
+        earliest_museum_ms=now_ms + 2_400_000,
+        earliest_homeland_workshop_ms=homeland_due,
+    )
+    assert wake_ms == homeland_due
+    assert source == "homeland_workshop_due"
+
+
+# ---------------------------------------------------------------------------
+# 切片 5：ADR-0014 全部 6 项自治任务离线契约测试矩阵与可恢复异常局部降级
+# ---------------------------------------------------------------------------
+
+
+def _build_homeland_contract_harness(
+    *,
+    mode: str,
+) -> tuple[Any, Any, Any, dict[str, Any]]:
+    """按契约模式构造 `island.homeland:workshop` 离线回放夹具（零 skip / 零真机）。"""
+    from backend.engine.core.contracts import ActionEvidence
+    from backend.engine.core.registry import ModuleRegistry
+    from backend.engine.modules.island._homeland_safety import (
+        homeland_context_click,
+        homeland_context_drag,
+    )
+    from backend.engine.modules.island.homeland import (
+        HomelandPhaseOutcome,
+        IslandHomelandModule,
+        IslandHomelandWorkshopTask,
+    )
+
+    fail_stage = "workshop_missing_anchor" if mode == "false_positive_unverified" else None
+    (harness, _), state = _build_homeland_nav_simulator(fail_stage=fail_stage)
+    harness.ctx.desired_config = _make_homeland_desired_config()
+
+    async def _normal_batch_hook(
+        ctx: Any,
+        frame: Any,
+        _settings: Any,
+        _session: Any,
+    ) -> HomelandPhaseOutcome:
+        # 实测使用强上下文点击/拖拽重叠 Layer B/C 的棋盘格，验证端到端安全放行与零黑名单命中
+        clicked = homeland_context_click(
+            ctx,
+            frame,
+            778.0,
+            719.0,
+            label="homeland:contract:tap_generator",
+        )
+        dragged = homeland_context_drag(
+            ctx,
+            frame,
+            778.0,
+            937.0,
+            160.0,
+            937.0,
+            label="homeland:contract:merge_pair",
+        )
+        assert clicked is True and dragged is True
+        return HomelandPhaseOutcome(
+            made_progress=True,
+            evidences=(
+                ActionEvidence(
+                    kind="homeland_workshop_batch",
+                    summary="工坊强上下文连点生成器并拖拽合并 1 对",
+                    before="board_2_lv1",
+                    after="board_1_lv2",
+                    delta=1,
+                    frame_id=frame.frame_id,
+                ),
+            ),
+            completed_cleanly=True,
+            summary="本轮合成并交付完成",
+            latest_frame=frame,
+        )
+
+    async def _preempt_batch_hook(
+        ctx: Any,
+        frame: Any,
+        _settings: Any,
+        _session: Any,
+    ) -> HomelandPhaseOutcome:
+        return HomelandPhaseOutcome(
+            made_progress=True,
+            evidences=(
+                ActionEvidence(
+                    kind="homeland_partial_merge",
+                    summary="软抢占前已完成 1 次安全合并",
+                    before="2_items",
+                    after="1_merged",
+                    delta=1,
+                    frame_id=frame.frame_id,
+                ),
+            ),
+            preempted=True,
+            completed_cleanly=False,
+            latest_frame=frame,
+        )
+
+    async def _degraded_batch_hook(
+        ctx: Any,
+        frame: Any,
+        _settings: Any,
+        _session: Any,
+    ) -> HomelandPhaseOutcome:
+        return HomelandPhaseOutcome(
+            made_progress=False,
+            degraded_reason="棋盘满盘死锁且无合法可合对（严禁卖出/删除，已触发局部任务降级）",
+            completed_cleanly=False,
+            latest_frame=frame,
+        )
+
+    if mode == "normal":
+        batch_hook = _normal_batch_hook
+    elif mode == "preempt":
+        batch_hook = _preempt_batch_hook
+    elif mode == "degraded":
+        batch_hook = _degraded_batch_hook
+    else:
+        batch_hook = None
+
+    task = IslandHomelandWorkshopTask(workshop_batch_hook=batch_hook)
+    mod = IslandHomelandModule(workshop_task=task)
+    reg = ModuleRegistry([mod])
+    return task, reg, harness, state
+
+
+def _build_homeland_workshop_scenario() -> Any:
+    """构造 `island.homeland:workshop` 的 ADR-0014 6 项离线契约测试矩阵场景。"""
+    from backend.engine.core.contracts import TaskOutcomeStatus
+    from backend.engine.modules.island.homeland import HOMELAND_WORKSHOP_TASK_ID
+    from tests.helpers.task_contract_matrix import ContractCaseSetup, TaskContractScenario
+
+    def _normal_flow() -> ContractCaseSetup:
+        unit, reg, h, _state = _build_homeland_contract_harness(mode="normal")
+        return ContractCaseSetup(
+            unit=unit,
+            harness=h,
+            registry=reg,
+            expected_outcome_status=TaskOutcomeStatus.WAITING_SCHEDULE,
+            expect_made_progress=True,
+        )
+
+    def _verified_noop() -> ContractCaseSetup:
+        unit, reg, h, _state = _build_homeland_contract_harness(mode="noop")
+        return ContractCaseSetup(
+            unit=unit,
+            harness=h,
+            registry=reg,
+            expected_outcome_status=TaskOutcomeStatus.COMPLETED,
+            expect_made_progress=False,
+        )
+
+    def _false_positive() -> ContractCaseSetup:
+        unit, reg, h, _state = _build_homeland_contract_harness(mode="false_positive_unverified")
+        return ContractCaseSetup(
+            unit=unit,
+            harness=h,
+            registry=reg,
+            expect_degraded_on_false_positive=True,
+        )
+
+    def _soft_preempt() -> ContractCaseSetup:
+        unit, reg, h, _state = _build_homeland_contract_harness(mode="preempt")
+        return ContractCaseSetup(
+            unit=unit,
+            harness=h,
+            registry=reg,
+            expected_outcome_status=TaskOutcomeStatus.PREEMPTED,
+            expected_post_withdraw_check=lambda harness_arg, _rep: (
+                "island.homeland:workshop_next_due_at"
+                not in (harness_arg.ctx.runtime_state.get("cooldowns") or {})
+            ),
+        )
+
+    def _hard_interrupt() -> ContractCaseSetup:
+        unit, reg, h, _state = _build_homeland_contract_harness(mode="normal")
+        return ContractCaseSetup(
+            unit=unit,
+            harness=h,
+            registry=reg,
+        )
+
+    return TaskContractScenario(
+        task_id=HOMELAND_WORKSHOP_TASK_ID,
+        normal_flow=_normal_flow,
+        verified_noop=_verified_noop,
+        false_positive=_false_positive,
+        soft_preempt_and_recovery=_soft_preempt,
+        hard_interrupt=_hard_interrupt,
+    )
+
+
+@pytest.mark.parametrize(
+    "case_id",
+    (
+        "1_normal_flow",
+        "2_verified_noop",
+        "3_false_positive",
+        "4_missing_facts",
+        "5_soft_preempt_and_recovery",
+        "6_hard_interrupt",
+    ),
+)
+def test_homeland_workshop_6_item_contract_matrix(case_id: str) -> None:
+    """`island.homeland:workshop` 完整通过 ADR-0014 全部 6 项离线契约测试矩阵。"""
+    from tests.helpers.task_contract_matrix import run_contract_matrix_case
+
+    scenario = _build_homeland_workshop_scenario()
+    run_contract_matrix_case(scenario, case_id)
+
+
+def test_homeland_workshop_recoverable_anomaly_degrades_locally_without_advancing_10h() -> None:
+    """可恢复异常触发局部任务降级、卡片投射告警、幂等退场且绝不提前推进 10 小时冷却。"""
+    import asyncio
+
+    from backend.engine.core.contracts import TaskOutcomeStatus
+    from backend.engine.core.runner import StandaloneTaskRunner
+
+    unit, reg, harness, state = _build_homeland_contract_harness(mode="degraded")
+    runner = StandaloneTaskRunner(registry=reg)
+    report = asyncio.run(runner.run_task_unit(unit, harness.ctx))
+    assert report.pipeline_report is not None
+    assert report.pipeline_report.outcome.status is TaskOutcomeStatus.DEGRADED
+    assert report.pipeline_report.outcome.made_progress is False
+    assert state["screen"] == "hud"
+    assert (
+        "island.homeland:workshop_next_due_at"
+        not in (harness.ctx.runtime_state.get("cooldowns") or {})
+    )
+    mod = reg.get("island.homeland")
+    card = mod.build_card(harness.ctx)
+    assert card is not None and card.alert is not None
+    assert "死锁" in card.alert["text"]

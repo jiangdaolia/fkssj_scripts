@@ -250,6 +250,35 @@ def test_context_proof_click_jitter_stays_inside_16px_and_never_leaves_exempted_
     bundle.raw_input.assert_no_forbidden_clicks(store.calibration)
 
 
+def test_context_proof_jitter_near_unexempted_zone_boundary_resamples_safely(tmp_path: Path) -> None:
+    """实机事故回归：图钉 (670, 656) 紧邻他屏禁区 trial_sweep_diamond_btn 左边界 (x=675)，
+    随机抖动不得将其推入未豁免禁区触发误熔断，须安全重采样并保持落点合法。"""
+    from backend.vision.artifacts import JsonlContextClickAuditLog
+
+    store = VisionTemplateStore()
+    frame = make_radar_map_frame(store)
+    bundle = build_offline_platform_ports(
+        frames=[("edge_jitter", frame)],
+        template_store=store,
+        jitter_scale=1.0,
+        context_audit_sink=JsonlContextClickAuditLog(tmp_path / "context_clicks.jsonl"),
+    )
+    bundle.ocr.register(None, "radar_title", [OcrLine("联盟情报9级", 0.99)])
+    bundle.ocr.register(None, "radar_refresh_top", [OcrLine("下次刷新时间 00:40:30", 0.99)])
+    for idx in range(50):
+        proof = bundle.vision.issue_radar_fullscreen_map_proof(
+            frame, frame_id=f"edge_jitter_{idx}", target=(670.0, 656.0)
+        )
+        assert proof is not None
+        assert proof.exempted_zones == frozenset()
+        bundle.humanized_input.click_with_context_proof(proof, safe_radius_px=16.0, label="edge_pin")
+    assert len(bundle.raw_input.clicks) == 50
+    for click in bundle.raw_input.clicks:
+        assert ((click.x - 670.0) ** 2 + (click.y - 656.0) ** 2) ** 0.5 <= 16.0
+        assert click.x < 675.0
+    bundle.raw_input.assert_no_forbidden_clicks(store.calibration)
+
+
 @pytest.mark.parametrize(
     ("case", "target"),
     [

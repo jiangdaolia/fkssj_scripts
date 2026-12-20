@@ -2,13 +2,13 @@
 
 职责边界：
 - 声明扁平调度主动补采任务 `island.gather.fishing:collect`，负责鱼类基础原料；
-- 遵循“按需缺料跟随生产优先级 + 临近队列静止 P3 末尾空闲补满”双档触发，单趟统一补满；
+- 遵循 ADR-0025 / ADR-0027 工厂后置 80% 低水位补采机制（彻底脱离模块需求表与旧库存预留），单趟统一补满；
 - 经 4 步零冲突导航固定走「资源储量」第 1 行鱼左中安全点 `(720, 444)` 与居中钓鱼椅右圆钮 `(520, 1008)` 进入子场景；
 - 以底部 ROI `(420, 1450, 860, 1600)` 同时命中 `图鉴` 与 `自动` 且干净 HUD 四锚点未命中作为 `entered=True` 硬门槛（顶部无标题）；
 - 第 0 秒满仓短路 + `250 ms MAD` 齿轮旋转判别：若单次点击 `自动` 后复测仍 `MAD < 3.0` 且中央常驻 `甩杆`
   （进场瞬间被动产出满仓），判定正常 `stop_reason="full"` 撤回而不触发局部降级；
 - 每 10 秒截帧读取左上角纯数字区 ROI `(88, 132, 205, 182)`（避开鱼头图标误识）追踪单调累计鱼获，
-  满足预计满仓、达标（`>= 80%` 且补齐 `gap_demand`）、或「齿轮停转（`250 ms MAD < 1.5`）+ 中央 ROI
+  满足预计满仓、或「齿轮停转（`250 ms MAD < 1.5`）+ 中央 ROI
   `(340, 1200, 540, 1315)` 常驻 `甩杆`」或 300 秒驻留上限时，统一走左下红返回 `(65, 1515)` 撤回
   （一步直退且兼容门禁兜底），并在干净 HUD 门禁通过后零点击复采真实库存差额回写。
 """
@@ -30,10 +30,9 @@ from backend.engine.modules.island._supply_helpers import (
     require_ports,
 )
 from backend.engine.modules.island.gather.materials import (
-    _build_working_and_physical_fallback,
+    _build_physical_stock_fallback,
     extract_clean_integer_token,
     get_basic_material_statuses,
-    get_reserved_inventory_map,
 )
 from backend.engine.modules.island.gather.subscene import (
     FISHING_NAV_SPEC,
@@ -140,12 +139,11 @@ class IslandFishingModule(BaseActiveGatherModule):
         ctx: TaskExecutionContext | CycleContext,
     ) -> GatherSubsceneCallbacks:
         fish_status: BasicMaterialStatus | None = get_basic_material_statuses(ctx).get("鱼")
-        working_stock, _physical = _build_working_and_physical_fallback(ctx)
-        rsv_fish = max(0, int(get_reserved_inventory_map(ctx).get("鱼", 0)))
+        physical_stock = _build_physical_stock_fallback(ctx)
         if fish_status is not None and fish_status.owned is not None:
             base_owned: int | None = fish_status.owned
-        elif "鱼" in working_stock:
-            base_owned = working_stock["鱼"] + rsv_fish
+        elif "鱼" in physical_stock:
+            base_owned = physical_stock["鱼"]
         else:
             base_owned = None
 

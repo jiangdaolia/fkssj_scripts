@@ -1383,7 +1383,7 @@ async def test_island_cargo_panel_batch_vs_standalone_single_berth_isolation(
     )
     ctx.post_click_settle_s = 0.0
     ctx.ship_depart_settle_s = 0.0
-    ledger = SharedResourceLedger(registry=reg, projection=proj, desired_config=cfg)
+    ledger = SharedResourceLedger()
     sched = TaskScheduler(registry=reg, ledger=ledger, clock_fn=harness.bundle.clock.now_ms)
     await sched.hydrate(ctx)
     steps = await sched.drain_until_quiescent(ctx)
@@ -1877,17 +1877,6 @@ def _make_resident_scenario() -> TaskContractScenario:
             inject_stock=base_stock,
         )
 
-    def _missing() -> ContractCaseSetup:
-        unit, harness, _ = _build_resident_harness(
-            mode="normal", with_factory_provider=True, daily_cap=1
-        )
-        return ContractCaseSetup(
-            unit=unit,
-            harness=harness,
-            expected_missing_facts=("island.factory:snapshot",),
-            expected_auto_ran_deps=("test.factory_stub:collect",),
-        )
-
     def _preempt() -> ContractCaseSetup:
         unit, harness, st = _build_resident_harness(mode="preempt", daily_cap=5)
         return ContractCaseSetup(
@@ -1908,7 +1897,7 @@ def _make_resident_scenario() -> TaskContractScenario:
         normal_flow=_normal,
         verified_noop=_noop,
         false_positive=_fp,
-        missing_facts=_missing,
+        missing_facts=None,
         soft_preempt_and_recovery=_preempt,
         dirty_exit_escalation_degraded=lambda: ContractCaseSetup(
             unit=(x := _build_resident_harness(mode="dirty_exit_degraded", daily_cap=1))[0],
@@ -2091,7 +2080,6 @@ async def test_panel_group_batch_emits_peer_berth_progress_event_when_primary_be
         clock_fn=cycle_ctx.now_ms,
     )
     await scheduler.hydrate(cycle_ctx)
-    scheduler.mark_ledger_fresh()
     step = await scheduler.step_once(cycle_ctx)
     assert step is not None
     assert step.task_id == "island.cargo:berth_1"

@@ -467,11 +467,7 @@ async def test_shared_material_lazy_load_epoch_cap_cache_and_zero_click_return_r
     projection = project_scheduling_config({}, module_registry=ModuleRegistry())
     safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-1", sink=sink)
 
-    from tests.helpers.autonomous_stubs import DemandSeedModule
-
     def _make_ctx() -> CycleContext:
-        seed_mod = DemandSeedModule()
-        seed_reg = ModuleRegistry([seed_mod])
         ctx = CycleContext(
             account_id=account_id,
             epoch=safety.epoch,
@@ -482,14 +478,8 @@ async def test_shared_material_lazy_load_epoch_cap_cache_and_zero_click_return_r
             ports=bundle.ports,
             safety=safety,
         )
-        ledger = SharedResourceLedger(
-            registry=seed_reg,
-            projection=projection,
-            desired_config={},
-            degradation=safety.degradation,
-        )
+        ledger = SharedResourceLedger()
         ledger.set_inventory_snapshot(stock={"木材": 1000})
-        seed_mod.seed(ledger, {"木材": 200}, hold_reservation=True)
         ctx.ledger = ledger
         return ctx
 
@@ -499,7 +489,6 @@ async def test_shared_material_lazy_load_epoch_cap_cache_and_zero_click_return_r
     assert st1["木材"].owned == 1000 and st1["木材"].cap == 3800
     assert ctx1.ledger is not None
     assert ctx1.ledger.stock["木材"] == 1000
-    assert ctx1.ledger.stock["木材"] - ctx1.ledger.gap_plan.total_reserved.get("木材", 0) == 800  # 1000 - 200 reserved
     captures_after_first = bundle.window.capture_count
     ocr_calls_after_first = len(bundle.ocr.calls)
     clicks_after_first = len(bundle.raw_input.clicks)
@@ -510,7 +499,7 @@ async def test_shared_material_lazy_load_epoch_cap_cache_and_zero_click_return_r
     assert len(bundle.ocr.calls) == ocr_calls_after_first
     assert len(bundle.raw_input.clicks) == clicks_after_first
 
-    # 「资源」卡片基础水位 3 列网格构建 helper（带缺口 150 展示）
+    # 「资源」卡片基础水位 3 列网格构建 helper（ADR-0027：仅展示物理水位与已满仓标记，不再展示旧式缺口 badge）
     st1_with_gap = dict(st1)
     st1_with_gap["木材"] = type(st1["木材"])(
         material=st1["木材"].material,
@@ -527,7 +516,7 @@ async def test_shared_material_lazy_load_epoch_cap_cache_and_zero_click_return_r
     assert len(grid["items"]) == 7
     wood_item = next(it for it in grid["items"] if it["id"] == "raw_木材")
     assert wood_item["value"] == "1000/3800"
-    assert wood_item["badge"] == "缺口 150"
+    assert "badge" not in wood_item
     assert wood_item["progress"] == {"current": 1000, "total": 3800, "label": "原料仓"}
 
     # 返基地干净 HUD 后零点击复用干净帧重采 7 行真实库存并按 入库后 - 进场前 回写
@@ -546,7 +535,7 @@ async def test_shared_material_lazy_load_epoch_cap_cache_and_zero_click_return_r
     assert updated_st["木材"].owned == 1450
     assert updated_st["木材"].gap_demand == 0
     assert ctx1.ledger.stock["木材"] == 1450
-    assert ctx1.ledger.stock["木材"] - ctx1.ledger.gap_plan.total_reserved.get("木材", 0) == 1250  # 1450 - 200 reserved
+    assert ctx1.ledger.stock["木材"] == 1450
     assert ctx1.get_output("island.gather:_gained_materials")["木材"] == 450
 
     # 第 2 轮（同 epoch="ep-1"，新 CycleContext）：命中会话级上限缓存，零点击打开资源储量！
@@ -738,16 +727,7 @@ async def test_subscene_4step_nav_white_hand_exempt_memory_mad_and_real_delta_re
         gather_poll_interval_s=60.0,
         gather_max_dwell_s=300.0,
     )
-    from tests.helpers.autonomous_stubs import DemandSeedModule
-
-    seed_mod = DemandSeedModule()
-    ledger = SharedResourceLedger(
-        registry=ModuleRegistry([seed_mod]),
-        projection=projection,
-        desired_config={},
-        degradation=safety.degradation,
-    )
-    seed_mod.seed(ledger, {"木材": 300}, hold_reservation=True)
+    ledger = SharedResourceLedger()
     ctx.ledger = ledger
     ensure_basic_material_statuses(ctx)
     assert get_basic_material_statuses(ctx)["木材"].owned == 1000
@@ -777,7 +757,7 @@ async def test_subscene_4step_nav_white_hand_exempt_memory_mad_and_real_delta_re
     assert cur_statuses["木材"].owned == 3800
     assert cur_statuses["木材"].is_full is True
     assert ctx.ledger.stock["木材"] == 3800
-    assert ctx.ledger.stock["木材"] - ctx.ledger.gap_plan.total_reserved.get("木材", 0) == 3500  # 3800 - 300 reserved
+    assert ctx.ledger.stock["木材"] == 3800
     assert ctx.get_output("island.gather:_gained_materials")["木材"] == 2800
 
     # 虚拟时钟推进约 0.25s (双帧齿轮) + 60.0s (一次低频轮询)，零真实等待
@@ -1028,9 +1008,7 @@ async def test_subscene_fault_isolation_degradation_vs_full_shortcut_vs_circuit_
 
     async def _run_guarded_scheduler(reg: ModuleRegistry, bundle_obj, safety_obj):
         proj = project_scheduling_config({}, module_registry=reg)
-        ledger = SharedResourceLedger(
-            registry=reg, projection=proj, desired_config={}, degradation=safety_obj.degradation
-        )
+        ledger = SharedResourceLedger()
         sched = TaskScheduler(registry=reg, ledger=ledger)
         ctx = CycleContext.for_snapshot(
             account_id=account_id,
@@ -1292,9 +1270,7 @@ async def test_subscene_fault_isolation_degradation_vs_full_shortcut_vs_circuit_
         repeat_last=True,
     )
     safety5 = SafetyRuntime(ports=bundle5.ports, account_id=account_id, epoch="ep-cb-2", sink=sink)
-    ledger5 = SharedResourceLedger(
-        registry=reg4, projection=proj4, desired_config={}, degradation=safety5.degradation
-    )
+    ledger5 = SharedResourceLedger()
     sched5 = TaskScheduler(registry=reg4, ledger=ledger5)
     ctx5 = CycleContext(
         account_id=account_id,

@@ -64,6 +64,9 @@ REWARDED_AD_ALLOWED_MODULE_IDS: tuple[str, ...] = (
 # 博物馆 4 小时循环探宝派遣模块：受 `island.museum.enabled` 与 4h/返航倒计时持久化冷却门控
 MUSEUM_ALLOWED_MODULE_IDS: tuple[str, ...] = ("island.museum",)
 
+# 家园工坊 10 小时固定持久化周期模块（ADR-0032）：受 `island.homeland.enabled && workshop.enabled` 与 10h 持久化冷却门控
+HOMELAND_ALLOWED_MODULE_IDS: tuple[str, ...] = ("island.homeland",)
+
 # 英雄 & 藏品纯免费倒计时领取模块：受各自纯免费开关与实测倒计时持久化冷却门控（Issue #196）
 FREE_RECRUIT_ALLOWED_MODULE_IDS: tuple[str, ...] = (
     "hero.recruit",
@@ -591,6 +594,39 @@ def resolve_earliest_arena_sweep_due_ms(
     )
 
 
+def resolve_earliest_homeland_workshop_due_ms(
+    ctx: CycleContext | None,
+    *,
+    runtime_state: Mapping[str, Any] | None = None,
+    desired_config: Mapping[str, Any] | None = None,
+    now_ms: int | None = None,
+) -> int | None:
+    """读取家园工坊（`island.homeland:workshop`，10 小时固定持久化周期）下一次计划唤醒时间戳；仅在总开关与工坊开关均开启时生效。"""
+    cfg = desired_config
+    if cfg is None and ctx is not None and isinstance(ctx.desired_config, Mapping):
+        cfg = ctx.desired_config
+    if isinstance(cfg, Mapping):
+        island_cfg = cfg.get("island")
+        homeland_cfg = island_cfg.get("homeland") if isinstance(island_cfg, Mapping) else None
+        workshop_cfg = homeland_cfg.get("workshop") if isinstance(homeland_cfg, Mapping) else None
+        if not (
+            isinstance(homeland_cfg, Mapping)
+            and bool(homeland_cfg.get("enabled", False))
+            and isinstance(workshop_cfg, Mapping)
+            and bool(workshop_cfg.get("enabled", False))
+        ):
+            return None
+
+    return _resolve_module_cooldown_due_ms(
+        ctx,
+        module_id="island.homeland",
+        output_key="island.homeland:workshop",
+        cooldown_key="workshop_next_due_at",
+        runtime_state=runtime_state,
+        now_ms=now_ms,
+    )
+
+
 def compute_shortest_production_wake_at_ms(
     *,
     now_ms: int,
@@ -607,6 +643,7 @@ def compute_shortest_production_wake_at_ms(
     earliest_league_hangup_ms: int | None = None,
     earliest_league_challenge_ms: int | None = None,
     earliest_arena_sweep_ms: int | None = None,
+    earliest_homeland_workshop_ms: int | None = None,
 ) -> tuple[int, str]:
     """根据工厂最短剩余生成时间（含最低 5 分钟循环底线）、农田独立成熟唤醒（第 1 波成熟 + 2 分钟）与保底时长计算下次循环唤醒时刻。
 
@@ -684,6 +721,13 @@ def compute_shortest_production_wake_at_ms(
         arena_target_ms = int(earliest_arena_sweep_ms)
         if arena_target_ms > now_i:
             candidates.append((arena_target_ms, "arena_sweep_due"))
+
+    if earliest_homeland_workshop_ms is not None and not isinstance(
+        earliest_homeland_workshop_ms, bool
+    ):
+        homeland_target_ms = int(earliest_homeland_workshop_ms)
+        if homeland_target_ms > now_i:
+            candidates.append((homeland_target_ms, "homeland_workshop_due"))
 
     if not candidates:
         return fallback_ms, "fallback_5m"
@@ -790,6 +834,7 @@ __all__ = [
     "FACTORY_POST_COMPLETION_TRIGGERS",
     "FARM_LOOP_GROUP_ID",
     "FREE_RECRUIT_ALLOWED_MODULE_IDS",
+    "HOMELAND_ALLOWED_MODULE_IDS",
     "LEAGUE_ALLOWED_MODULE_IDS",
     "MUSEUM_ALLOWED_MODULE_IDS",
     "REWARDED_AD_ALLOWED_MODULE_IDS",
@@ -809,6 +854,7 @@ __all__ = [
     "resolve_earliest_factory_claim_ms",
     "resolve_earliest_farm_mature_ms",
     "resolve_earliest_free_recruit_due_ms",
+    "resolve_earliest_homeland_workshop_due_ms",
     "resolve_earliest_idle_chest_due_ms",
     "resolve_earliest_league_challenge_due_ms",
     "resolve_earliest_league_hangup_due_ms",

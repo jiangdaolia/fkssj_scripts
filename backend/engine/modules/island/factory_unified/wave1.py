@@ -720,9 +720,8 @@ async def run_wave1_ring_and_instant_convergence(
             disabled_factories=runtime.disabled_factories,
             is_building_empty=True,
             stock_cap=runtime.proj.native_stock_cap,
-            order_demands=(
-                runtime.order_demands if runtime.fac_proj.demand_produce_enabled else None
-            ),
+            demand_rows=runtime.demand_rows,
+            demand_produce_enabled=runtime.fac_proj.demand_produce_enabled,
         )
         if any(
             a.item not in runtime.instant_shortage_items_this_run

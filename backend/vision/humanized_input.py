@@ -25,6 +25,7 @@ from backend.vision.calibration import (
     REF_WIN_W,
     SHADOWABLE_BACKGROUND_ZONE,
     ContextProofRejectedError,
+    ForbiddenClickZone,
     LayerAHazardBoard,
     StrongContextProof,
     VerifiedAnchorProof,
@@ -215,6 +216,36 @@ class HumanizedInputDriver:
                 hit, x, y, original_x=original_x, original_y=original_y, stage=stage, label=label
             )
 
+    def _find_context_point_violation(
+        self,
+        x: float,
+        y: float,
+        *,
+        proof: StrongContextProof,
+    ) -> tuple[ForbiddenClickZone | None, str | None]:
+        """单一事实来源：校验强上下文点击落点的 Layer A/B/C 禁区与海图有效区约束。"""
+        hit = self._live_hazard_hit(x, y) or self.calibration.check_forbidden_click_under_context(
+            x, y, exempted_zones=proof.exempted_zones
+        )
+        if hit is not None:
+            return (hit, None)
+        if proof.context_kind == "radar_fullscreen_map":
+            lo, hi = RADAR_PIN_ZONE_Y_RANGE
+            if not (lo <= y <= hi):
+                return (None, f"点击落点 y={y:.1f} 超出海图图钉有效区 [{lo:.0f}, {hi:.0f}]")
+        return (None, None)
+
+    def _is_context_point_safe(
+        self,
+        x: float,
+        y: float,
+        *,
+        proof: StrongContextProof,
+    ) -> bool:
+        """无副作用判定单点是否满足强上下文证明约束（复用单一违规判定供抖动安全重采样）。"""
+        hit, bounds_err = self._find_context_point_violation(x, y, proof=proof)
+        return hit is None and bounds_err is None
+
     def _guard_context_point(
         self,
         x: float,
@@ -227,21 +258,17 @@ class HumanizedInputDriver:
         label: str,
     ) -> None:
         """强上下文点击专用防线：Layer A（静态 + 在场实时）永不豁免，仅放行证明登记的 Layer B/C 禁区。"""
-        hit = self._live_hazard_hit(x, y) or self.calibration.check_forbidden_click_under_context(
-            x, y, exempted_zones=proof.exempted_zones
-        )
+        hit, bounds_err = self._find_context_point_violation(x, y, proof=proof)
         if hit is not None:
             self._block(
                 hit, x, y, original_x=original_x, original_y=original_y, stage=stage, label=label
             )
-        if proof.context_kind == "radar_fullscreen_map":
-            lo, hi = RADAR_PIN_ZONE_Y_RANGE
-            if not (lo <= y <= hi):
-                raise ContextProofRejectedError(
-                    f"点击落点 y={y:.1f} 超出海图图钉有效区 [{lo:.0f}, {hi:.0f}]",
-                    context_kind=proof.context_kind,
-                    frame_id=proof.frame_id,
-                )
+        if bounds_err is not None:
+            raise ContextProofRejectedError(
+                bounds_err,
+                context_kind=proof.context_kind,
+                frame_id=proof.frame_id,
+            )
 
     def _sample_truncated_gaussian_offset(self, max_radius: float) -> tuple[float, float]:
         """采样截断二维高斯偏移 (dx, dy)，严格满足 hypot(dx, dy) <= max_radius。"""
@@ -413,14 +440,19 @@ class HumanizedInputDriver:
                 if safe_radius_px is None
                 else max(0.0, float(safe_radius_px))
             )
-            # 抖动后落点仍严格收敛在证明锚点 16px 容差圆内
+            # 抖动后落点仍严格收敛在证明锚点 16px 容差圆内；若随机抖动碰擦相邻未豁免禁区边界则安全重采样，绝不误越界
             eff_radius = min(
                 base_radius * self.config.jitter_scale,
                 max(0.0, float(proof.max_offset_px) - offset),
             )
-            dx, dy = self._sample_truncated_gaussian_offset(eff_radius)
-            tx = max(0.0, min(float(REF_WIN_W), ox + dx))
-            ty = max(0.0, min(float(REF_WIN_H), oy + dy))
+            tx, ty = ox, oy
+            for _ in range(8):
+                dx, dy = self._sample_truncated_gaussian_offset(eff_radius)
+                cand_x = max(0.0, min(float(REF_WIN_W), ox + dx))
+                cand_y = max(0.0, min(float(REF_WIN_H), oy + dy))
+                if self._is_context_point_safe(cand_x, cand_y, proof=proof):
+                    tx, ty = cand_x, cand_y
+                    break
         self._guard_context_point(
             tx, ty, proof=proof, original_x=ox, original_y=oy, stage="post_jitter", label=encoded_label
         )
@@ -530,29 +562,19 @@ class HumanizedInputDriver:
         self._mark_script_input()
         self.inner.mouse_up(float(x), float(y))
 
-    def drag(
+    def _execute_bezier_drag(
         self,
-        start_x: float,
-        start_y: float,
-        end_x: float,
-        end_y: float,
+        sx: float,
+        sy: float,
+        ex: float,
+        ey: float,
         *,
         duration_s: float | None = None,
         steps: int | None = None,
-        label: str = "",
+        context_proof: StrongContextProof | None = None,
+        encoded_label: str = "",
     ) -> None:
-        self._raise_if_interrupted()
-        sx, sy = float(start_x), float(start_y)
-        ex, ey = float(end_x), float(end_y)
-
-        # 起终点均须避开 9 类付费硬黑名单
-        self._guard_forbidden_point(
-            sx, sy, original_x=sx, original_y=sy, stage="pre_jitter", label=f"{label}:start"
-        )
-        self._guard_forbidden_point(
-            ex, ey, original_x=ex, original_y=ey, stage="pre_jitter", label=f"{label}:end"
-        )
-
+        """执行二次贝塞尔变速拖拽，并在 finally 中 100% 补发 mouse_up 回收按压态。"""
         n_steps = self.config.drag_steps if steps is None else max(1, int(steps))
         if self.config.jitter_scale == 0.0:
             eff_duration = 0.0
@@ -574,7 +596,6 @@ class HumanizedInputDriver:
             else:
                 cx, cy = sx, sy
 
-        # 构造二次贝塞尔曲线 + ease-in-out 变速点列
         waypoints: list[tuple[float, float]] = []
         for idx in range(1, n_steps + 1):
             t = idx / n_steps
@@ -592,7 +613,15 @@ class HumanizedInputDriver:
         step_delay = (eff_duration / n_steps) if eff_duration > 0.0 else 0.0
         last_x, last_y = sx, sy
         self._mark_script_input()
-        self.inner.mouse_down(sx, sy)
+        record_ctx_down = (
+            getattr(self.inner, "record_context_mouse_down", None)
+            if context_proof is not None
+            else None
+        )
+        if callable(record_ctx_down):
+            record_ctx_down(sx, sy, proof=context_proof, label=encoded_label)
+        else:
+            self.inner.mouse_down(sx, sy)
         try:
             for px, py in waypoints:
                 self._raise_if_interrupted()
@@ -612,6 +641,133 @@ class HumanizedInputDriver:
             # 无论正常完成还是收到急停/暂停/人工退让中断，均 100% 自动补发 mouse_up 回收按压态
             self._mark_script_input()
             self.inner.mouse_up(last_x, last_y)
+
+    def drag(
+        self,
+        start_x: float,
+        start_y: float,
+        end_x: float,
+        end_y: float,
+        *,
+        duration_s: float | None = None,
+        steps: int | None = None,
+        label: str = "",
+    ) -> None:
+        self._raise_if_interrupted()
+        sx, sy = float(start_x), float(start_y)
+        ex, ey = float(end_x), float(end_y)
+
+        # 起终点均须避开 10 类付费硬黑名单与实时 Layer A 公告板
+        self._guard_forbidden_point(
+            sx, sy, original_x=sx, original_y=sy, stage="pre_jitter", label=f"{label}:start"
+        )
+        self._guard_forbidden_point(
+            ex, ey, original_x=ex, original_y=ey, stage="pre_jitter", label=f"{label}:end"
+        )
+        self._execute_bezier_drag(sx, sy, ex, ey, duration_s=duration_s, steps=steps)
+
+    def drag_with_context_proof(
+        self,
+        proof: StrongContextProof,
+        *,
+        start_x: float | None = None,
+        start_y: float | None = None,
+        end_x: float | None = None,
+        end_y: float | None = None,
+        duration_s: float | None = None,
+        steps: int | None = None,
+        label: str = "",
+    ) -> None:
+        """凭 OpenCVVisionPipeline 签发的强上下文证明执行单帧单次贝塞尔拖拽（可越过 Layer B/C，永不越过 Layer A）。
+
+        顺序不变量：类型与双端证明校验 -> 签发机构核销（伪造/重放/跨帧/篡改即拒）-> 起终点容差 <= 16px
+        -> 强制审计接收端存在 -> 起终点双重 Layer A/B/C 校验 -> 先写 JSONL 审计、后下发拖拽并 100% 补发 mouse_up。
+        """
+        self._raise_if_interrupted()
+        if not isinstance(proof, StrongContextProof):
+            raise TypeError(
+                "drag_with_context_proof 必须传入 OpenCVVisionPipeline 签发的 StrongContextProof"
+            )
+        if proof.end_x is None or proof.end_y is None:
+            raise ContextProofRejectedError(
+                "该强上下文证明未绑定拖拽终点，禁止用于 drag_with_context_proof",
+                context_kind=proof.context_kind,
+                frame_id=proof.frame_id,
+            )
+        redeem_strong_context_proof(proof)
+
+        sx = float(proof.x) if start_x is None else float(start_x)
+        sy = float(proof.y) if start_y is None else float(start_y)
+        ex = float(proof.end_x) if end_x is None else float(end_x)
+        ey = float(proof.end_y) if end_y is None else float(end_y)
+        if not proof.matches_drag(sx, sy, ex, ey):
+            raise ContextProofRejectedError(
+                f"拖拽起终点偏离证明锚点超过 {proof.max_offset_px:.0f}px 容差",
+                context_kind=proof.context_kind,
+                frame_id=proof.frame_id,
+            )
+        sink = self._context_audit_sink
+        if sink is None:
+            raise ContextProofRejectedError(
+                "未绑定 JSONL 轨迹审计接收端，强上下文拖拽一律拒绝",
+                context_kind=proof.context_kind,
+                frame_id=proof.frame_id,
+            )
+
+        encoded_label = f"context_proof_drag:{proof.context_kind}:{proof.frame_id}"
+        if label:
+            encoded_label = f"{encoded_label}|{label}"
+        self._guard_context_point(
+            sx,
+            sy,
+            proof=proof,
+            original_x=sx,
+            original_y=sy,
+            stage="pre_jitter",
+            label=f"{encoded_label}:start",
+        )
+        self._guard_context_point(
+            ex,
+            ey,
+            proof=proof,
+            original_x=ex,
+            original_y=ey,
+            stage="pre_jitter",
+            label=f"{encoded_label}:end",
+        )
+
+        crossed = sorted(
+            (
+                set(self.calibration.zones_containing(sx, sy))
+                | set(self.calibration.zones_containing(ex, ey))
+            )
+            & set(proof.exempted_zones)
+        )
+        sink.record_context_click(
+            {
+                "event": "context_proof_drag",
+                "ts_ms": int(self.clock.now_ms()),
+                "context_kind": proof.context_kind,
+                "frame_id": proof.frame_id,
+                "proof_nonce": proof.nonce,
+                "action_word": proof.action_word,
+                "anchor_scores": dict(proof.anchor_scores),
+                "start": {"x": sx, "y": sy},
+                "end": {"x": ex, "y": ey},
+                "exempted_zones": crossed,
+                "label": label,
+            }
+        )
+        self._execute_bezier_drag(
+            sx,
+            sy,
+            ex,
+            ey,
+            duration_s=duration_s,
+            steps=steps,
+            context_proof=proof,
+            encoded_label=encoded_label,
+        )
 
     def type_text(self, text: str) -> None:
         self._raise_if_interrupted()

@@ -257,13 +257,11 @@ async def _run_stage3_with_modules(
         effective_modules.append(DemandSeedModule())
     registry = ModuleRegistry(effective_modules)
     projection = project_scheduling_config(desired_config, module_registry=registry)
-    ledger = SharedResourceLedger(
-        registry=registry,
-        projection=projection,
-        desired_config=desired_config,
-        degradation=safety.degradation,
-    )
-    scheduler = TaskScheduler(registry=registry, ledger=ledger)
+    from backend.engine.core.demand_table import ModuleDemandTable
+
+    ledger = SharedResourceLedger()
+    demand_table = ModuleDemandTable(registry=registry, epoch=safety.epoch)
+    scheduler = TaskScheduler(registry=registry, ledger=ledger, demand_table=demand_table)
     ctx = CycleContext(
         account_id=account_id,
         epoch=safety.epoch,
@@ -279,14 +277,15 @@ async def _run_stage3_with_modules(
         registered_module_ids=frozenset(registry.module_ids),
     )
     ctx.ledger = ledger
+    ctx.demand_table = demand_table
     await ctx.hydrate_persisted_state()
     if stock:
         ledger.set_inventory_snapshot(stock=dict(stock))
     if gatherable_net_gaps:
-        ledger.submit_resource_request(
+        demand_table.set_demands(
             "test.demand_seed:consumer",
             dict(gatherable_net_gaps),
-            establishes_reservation=True,
+            demand_source="trade",
         )
     await scheduler.hydrate(ctx)
     steps = await scheduler.drain_until_quiescent(ctx)

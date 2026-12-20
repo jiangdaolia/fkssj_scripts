@@ -4,6 +4,7 @@ import type {
   EvtHistoryDirection,
   EvtHistoryResponse,
   EvtStatePayload,
+  WaveLogsResponse,
 } from '../types/logDrawer'
 import { CursorExpiredError, parseJsonOrThrow } from './httpClient'
 
@@ -21,6 +22,15 @@ export interface GetEvtHistoryParams {
   limit?: number
   cursor?: string | null
   module?: string | null
+}
+
+export interface GetWaveLogsParams {
+  id: number
+  direction?: EvtHistoryDirection
+  limit?: number
+  cursor?: string | null
+  module?: string | null
+  issuesOnly?: boolean
 }
 
 export interface AccountCapabilitiesPayload {
@@ -64,6 +74,30 @@ export function createRuntimeLogsApi(fetcher: typeof fetch = globalThis.fetch) {
         headers: { Accept: 'application/json' },
       })
       return parseJsonOrThrow<EvtHistoryResponse>(resp, {
+        treatGoneAsCursorExpired: Boolean(params.cursor),
+      })
+    },
+
+    async getWaveLogs(params: GetWaveLogsParams): Promise<WaveLogsResponse> {
+      const qs = new URLSearchParams({
+        id: String(params.id),
+        direction: params.direction ?? 'older',
+        limit: String(params.limit ?? 50),
+      })
+      if (params.cursor) {
+        qs.set('cursor', params.cursor)
+      }
+      if (params.module) {
+        qs.set('module', params.module)
+      }
+      if (params.issuesOnly) {
+        qs.set('issuesOnly', 'true')
+      }
+      const resp = await fetcher(`/api/game-accounts/wave-logs?${qs.toString()}`, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+      })
+      return parseJsonOrThrow<WaveLogsResponse>(resp, {
         treatGoneAsCursorExpired: Boolean(params.cursor),
       })
     },
@@ -122,6 +156,28 @@ export async function fetchEvtHistoryWithGoneFallback(
         direction: 'older',
         limit: params.limit ?? 200,
         module: params.module ?? null,
+      })
+      return { response: freshResponse, resetByGone: true }
+    }
+    throw err
+  }
+}
+
+export async function fetchWaveLogsWithGoneFallback(
+  api: Pick<RuntimeLogsApi, 'getWaveLogs'>,
+  params: GetWaveLogsParams
+): Promise<{ response: WaveLogsResponse; resetByGone: boolean }> {
+  try {
+    const response = await api.getWaveLogs(params)
+    return { response, resetByGone: false }
+  } catch (err) {
+    if (err instanceof CursorExpiredError && params.cursor) {
+      const freshResponse = await api.getWaveLogs({
+        id: params.id,
+        direction: 'older',
+        limit: params.limit ?? 50,
+        module: params.module ?? null,
+        issuesOnly: params.issuesOnly ?? false,
       })
       return { response: freshResponse, resetByGone: true }
     }

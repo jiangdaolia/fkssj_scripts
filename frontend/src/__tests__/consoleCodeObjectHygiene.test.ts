@@ -452,7 +452,7 @@ describe('控制台前端代码对象清理与高级 JSON 默认折叠回归 (#2
     expect(text).toContain('P3')
     expect(text).toContain('联动需求优先级：贸易港口/货船')
     expect(text).toContain('联动需求优先级：联盟募兵')
-    expect(text).toContain('已移出需求优先级 · 机会性消费')
+    expect(text).toContain('已移出需求优先级 · 仅按表礼让消费')
 
     for (const forbidden of [
       'cf-path-tag',

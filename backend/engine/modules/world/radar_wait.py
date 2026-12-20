@@ -1,0 +1,240 @@
+"""联盟情报海图内短等轮询与行军计时追踪纯领域模块（无 I/O、零副作用）。
+
+职责：
+1. 将舰队原始行军完成时刻（raw ETA）与调度器唤醒缓冲（`+ MARCH_WAKE_BUFFER_S`）解耦；
+2. 维护在途图钉与派出舰队的绑定关系，支持舰队复用后补领旧图钉不误屏蔽新计时，并隔离已领奖舰队的过期计时；
+3. 在三船全忙（或强队在途导致战斗门槛暂不足）但仍有待派图钉、或全图在途待领奖/补位且最早返航足够短时，
+   计算有界海图内轮询计划（`InMapWaitPlan`）。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Sequence
+
+from backend.engine.modules.world.fleet_state import FleetState, WorldFleetStatus
+
+MARCH_WAKE_BUFFER_S: int = 10
+DEFAULT_IN_PROGRESS_ESTIMATE_S: int = 20
+IN_MAP_POLL_INTERVAL_S: float = 1.5
+IN_MAP_MAX_SINGLE_WAIT_S: float = 45.0
+IN_MAP_TOTAL_WAIT_BUDGET_S: float = 180.0
+IN_MAP_ARRIVAL_GRACE_S: float = 2.0
+IN_MAP_OVERDUE_WINDOW_S: float = 5.0
+
+
+@dataclass(frozen=True)
+class InMapWaitContext:
+    """波间海图内短等决策的只读上下文输入。"""
+
+    now_ms: int
+    has_pending_dispatch: bool
+    has_in_progress_pins: bool
+    no_idle_fleets: bool
+    has_marching_fleet: bool
+    remaining_wait_budget_s: float
+    empty_wait_streak: int
+    max_empty_wait_streak: int
+    pure_claim_mode: bool = False
+    gasoline_exhausted: bool = False
+    claim_cap_hit: bool = False
+    dispatch_cap_hit: bool = False
+    empty_map: bool = False
+    waiting_for_stronger_fleet: bool = False
+    max_single_wait_s: float = IN_MAP_MAX_SINGLE_WAIT_S
+    poll_interval_s: float = IN_MAP_POLL_INTERVAL_S
+    arrival_grace_s: float = IN_MAP_ARRIVAL_GRACE_S
+
+
+@dataclass(frozen=True)
+class InMapWaitPlan:
+    """波间海图内短等轮询决策结果。"""
+
+    should_wait: bool
+    wait_seconds: float = 0.0
+    reason: str = "none"
+    retry_dispatch_on_timeout: bool = False
+
+
+class MarchTimerTracker:
+    """追踪各舰队原始行军完成时刻，并统一产出海图内短等计划与 `WAITING_SCHEDULE` 唤醒时刻。"""
+
+    def __init__(self) -> None:
+        self._raw_done_ms: dict[int, int] = {}
+        self._last_remaining_s: dict[int, int] = {}
+        self._slot_fleets: dict[str, tuple[int, ...]] = {}
+        self._claimed_fleets: set[int] = set()
+
+    def bind_dispatched_slot(self, slot_key: str, fleet_indices: Sequence[int]) -> None:
+        """记录在途图钉所派出的舰队索引，供领奖后剥离已领奖舰队的过期计时。"""
+        indices = tuple(int(i) for i in fleet_indices)
+        self._slot_fleets[slot_key] = indices
+        for idx in indices:
+            self._claimed_fleets.discard(idx)
+
+    def mark_slot_claimed(self, slot_key: str) -> None:
+        """图钉已成功领奖：仅当对应舰队已无其他未领奖在途图钉时，才剥离其领奖等待计时（保留返航计时）。"""
+        indices = self._slot_fleets.pop(slot_key, ())
+        still_active_fleets = {idx for fleets in self._slot_fleets.values() for idx in fleets}
+        for idx in indices:
+            if idx not in still_active_fleets:
+                self._claimed_fleets.add(idx)
+
+    def _update_fleet_slot(
+        self,
+        index: int,
+        state: FleetState,
+        march_remaining_s: int | None,
+        observed_ms: int,
+    ) -> bool:
+        """更新单支舰队行军计时；返回是否观测到倒计时变化或返程空闲。"""
+        if state is FleetState.MARCHING and march_remaining_s is not None:
+            rem_int = int(march_remaining_s)
+            prev_rem = self._last_remaining_s.get(index)
+            progressed = prev_rem is None or rem_int != prev_rem
+            self._last_remaining_s[index] = rem_int
+            self._raw_done_ms[index] = int(observed_ms) + rem_int * 1000
+            return progressed
+        if state is FleetState.IDLE:
+            progressed = index in self._raw_done_ms
+            self._raw_done_ms.pop(index, None)
+            self._last_remaining_s.pop(index, None)
+            self._claimed_fleets.discard(index)
+            return progressed
+        return False
+
+    def record_world_status(self, ws: WorldFleetStatus, observed_ms: int) -> bool:
+        """同步大地图左下舰队条计时；返回是否观测到真实倒计时推进或新舰队返程空闲。"""
+        progressed = False
+        for slot in ws.slots:
+            if self._update_fleet_slot(slot.index, slot.state, slot.march_remaining_s, observed_ms):
+                progressed = True
+        return progressed
+
+    def record_fleet_select_snapshot(self, snapshot: Any, observed_ms: int) -> None:
+        """同步「选择舰队」弹窗内的舰队行军倒计时。"""
+        for row in getattr(snapshot, "rows", ()):
+            self._update_fleet_slot(row.index, row.state, row.march_remaining_s, observed_ms)
+
+    def has_unclaimed_marching_fleet(self, ws: WorldFleetStatus | None) -> bool:
+        """判断大地图观测中是否存在尚未领奖的在途行军舰队。"""
+        if ws is None:
+            return False
+        return any(
+            slot.state is FleetState.MARCHING and slot.index not in self._claimed_fleets
+            for slot in ws.slots
+        )
+
+    def earliest_wake_ms(
+        self,
+        now_ms: int,
+        *,
+        buffer_s: int = MARCH_WAKE_BUFFER_S,
+        exclude_claimed_fleets: bool = False,
+    ) -> int | None:
+        """返回最早仍在未来的「原始完成时刻 + 缓冲」唤醒点（用于 WAITING_SCHEDULE）。"""
+        buf_ms = int(buffer_s) * 1000
+        future = [
+            raw_ms + buf_ms
+            for idx, raw_ms in self._raw_done_ms.items()
+            if (raw_ms + buf_ms) > now_ms and (not exclude_claimed_fleets or idx not in self._claimed_fleets)
+        ]
+        return min(future) if future else None
+
+    def earliest_raw_done_ms(
+        self,
+        now_ms: int,
+        *,
+        include_overdue_s: float = IN_MAP_OVERDUE_WINDOW_S,
+        exclude_claimed_fleets: bool = False,
+    ) -> int | None:
+        """返回最早的原始行军完成时刻（包含刚刚在近 `include_overdue_s` 秒内到点的计时）。"""
+        floor_ms = int(now_ms) - int(max(0.0, include_overdue_s) * 1000)
+        candidates = [
+            raw_ms
+            for idx, raw_ms in self._raw_done_ms.items()
+            if raw_ms >= floor_ms and (not exclude_claimed_fleets or idx not in self._claimed_fleets)
+        ]
+        return min(candidates) if candidates else None
+
+    @staticmethod
+    def _clamp_wait_seconds(rem_s: float, ctx: InMapWaitContext) -> float:
+        return min(
+            max(ctx.poll_interval_s, rem_s + ctx.arrival_grace_s),
+            ctx.max_single_wait_s,
+            ctx.remaining_wait_budget_s,
+        )
+
+    def plan_in_map_wait(self, ctx: InMapWaitContext) -> InMapWaitPlan:
+        """决定是否留在海图内短等舰队返航或任务完成，而不提前退回基地。"""
+        if (
+            ctx.pure_claim_mode
+            or ctx.gasoline_exhausted
+            or ctx.claim_cap_hit
+            or ctx.empty_map
+            or ctx.remaining_wait_budget_s <= 0.0
+            or ctx.empty_wait_streak >= ctx.max_empty_wait_streak
+            or (not ctx.has_in_progress_pins and not ctx.has_marching_fleet)
+        ):
+            return InMapWaitPlan(should_wait=False)
+
+        raw_eta = self.earliest_raw_done_ms(ctx.now_ms)
+
+        # 场景 1：海图仍有待派图钉且当前无可用空闲队（三船全忙，或弱队空闲但强队在途）-> 短等返航续派
+        if (
+            ctx.has_pending_dispatch
+            and (ctx.no_idle_fleets or ctx.waiting_for_stronger_fleet)
+            and not ctx.dispatch_cap_hit
+        ):
+            if raw_eta is not None:
+                rem_s = max(0.0, (raw_eta - ctx.now_ms) / 1000.0)
+                if rem_s > ctx.max_single_wait_s:
+                    return InMapWaitPlan(should_wait=False)
+                return InMapWaitPlan(
+                    should_wait=True,
+                    wait_seconds=self._clamp_wait_seconds(rem_s, ctx),
+                    reason="fleet_return",
+                    retry_dispatch_on_timeout=True,
+                )
+            if ctx.has_marching_fleet:
+                wait_s = min(
+                    float(DEFAULT_IN_PROGRESS_ESTIMATE_S),
+                    ctx.max_single_wait_s,
+                    ctx.remaining_wait_budget_s,
+                )
+                return InMapWaitPlan(
+                    should_wait=True,
+                    wait_seconds=wait_s,
+                    reason="fleet_return",
+                    retry_dispatch_on_timeout=True,
+                )
+            return InMapWaitPlan(should_wait=False)
+
+        # 场景 2：可见图钉全在途（可能正待收割以从储存池补出新任务）且最早未领奖行军很短 -> 被动等绿勾
+        if (not ctx.has_pending_dispatch) and ctx.has_in_progress_pins:
+            claim_eta = self.earliest_raw_done_ms(ctx.now_ms, exclude_claimed_fleets=True)
+            if claim_eta is not None:
+                rem_s = max(0.0, (claim_eta - ctx.now_ms) / 1000.0)
+                if rem_s <= ctx.max_single_wait_s:
+                    return InMapWaitPlan(
+                        should_wait=True,
+                        wait_seconds=self._clamp_wait_seconds(rem_s, ctx),
+                        reason="in_progress_claim",
+                        retry_dispatch_on_timeout=False,
+                    )
+
+        return InMapWaitPlan(should_wait=False)
+
+
+__all__ = [
+    "DEFAULT_IN_PROGRESS_ESTIMATE_S",
+    "IN_MAP_ARRIVAL_GRACE_S",
+    "IN_MAP_MAX_SINGLE_WAIT_S",
+    "IN_MAP_OVERDUE_WINDOW_S",
+    "IN_MAP_POLL_INTERVAL_S",
+    "IN_MAP_TOTAL_WAIT_BUDGET_S",
+    "InMapWaitContext",
+    "InMapWaitPlan",
+    "MARCH_WAKE_BUFFER_S",
+    "MarchTimerTracker",
+]

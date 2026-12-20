@@ -566,9 +566,9 @@ def test_standards2_subpackage_structure_single_source_constant_and_immutable_pl
 
 
 def test_standards3_reserved_yield_never_calls_report_shortage_modal() -> None:
-    """Standards #3（规范 #1）：预留礼让导致的自由库存不足严禁调用 ctx.report_shortage_modal 伪造缺料弹窗。"""
+    """Standards #3（规范 #1 / ADR-0027）：按表品名级礼让返回独立状态 priority_yield，绝不调用 ctx.report_shortage_modal 伪造缺料弹窗。"""
     ring = [("金属厂", 2)]
-    # 铜锭需 废金属 80 + 玻璃 60 + 淡水 7；物理淡水=10（游戏不缺料），但高优订单预留 淡水=8 -> free=2 < 7 应走预留礼让
+    # 铜锭需 废金属 80 + 玻璃 60 + 淡水 7；物理淡水=10（游戏不缺料），但高优模块在需求表中需要淡水 -> 命中按表品名级礼让
     init_stock = {"废金属": 500, "玻璃": 500, "淡水": 10, "粗铁": 50, "铜锭": 0}
     unit, reg, harness, _sim = _build_unified_produce_sim(
         ring=ring,
@@ -581,15 +581,8 @@ def test_standards3_reserved_yield_never_calls_report_shortage_modal() -> None:
     fp.daily.daily_non_instant_items.add("铜锭")
     fp.daily.observed_effective_durations_s["铜锭"] = 600.0
 
-    # 验证预留礼让返回独立状态 reserved_yield，绝不调用 ctx.report_shortage_modal 伪造缺料弹窗
-    shortage_modal_calls: list[str | None] = []
-    orig_report = harness.ctx.report_shortage_modal
-
-    def _spy_report(item: str | None = None, *, task_id: str | None = None) -> None:
-        shortage_modal_calls.append(item)
-        orig_report(item, task_id=task_id)
-
-    harness.ctx.report_shortage_modal = _spy_report  # type: ignore[method-assign]
+    # 验证按表礼让返回独立状态 priority_yield，且 ctx 不再暴露旧 report_shortage_modal
+    assert not hasattr(harness.ctx, "report_shortage_modal")
 
     from backend.engine.modules.island.factory_unified.click_ops import (
         _click_queue_single_no_probe,
@@ -609,12 +602,11 @@ def test_standards3_reserved_yield_never_calls_report_shortage_modal() -> None:
         scroll_state={"row3": False},
         already_selected=False,
         raw_inventory=dict(init_stock),
-        reserved_inventory={"淡水": 8},
+        forbidden_ingredients=frozenset({"淡水"}),
         live_calibrated_items=set(),
         allow_instant_promotion=False,
     )
-    assert outcome == "reserved_yield"
-    assert shortage_modal_calls == []
+    assert outcome == "priority_yield"
 
 
 def test_standards3_refill_stalled_buildings_distinguishes_transient_vs_unrecoverable() -> None:

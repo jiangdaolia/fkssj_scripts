@@ -300,8 +300,9 @@ class RuntimeSnapshotEventRepository:
                 """,
                 (new_epoch, next_retired, now_ms, account_id),
             )
-            # 清理旧引擎残留事件与活动排产投影，避免切换引擎后混入旧会话残留数据
+            # 清理旧引擎残留事件、波次日志与活动排产投影，避免切换引擎后混入旧会话残留数据
             conn.execute("DELETE FROM evt_history WHERE account_id = ?;", (account_id,))
+            conn.execute("DELETE FROM wave_logs WHERE account_id = ?;", (account_id,))
             conn.execute(
                 "DELETE FROM scheduling_projections WHERE account_id = ?;", (account_id,)
             )

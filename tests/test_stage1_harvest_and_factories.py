@@ -251,12 +251,7 @@ async def test_stage1_dynamic_factory_loop_closes_on_start_building_for_13_and_1
     bldg_mod = IslandBuildingModule()
     registry = ModuleRegistry([farm_mod, factory_mod, bldg_mod])
     projection = project_scheduling_config(cfg, module_registry=registry)
-    ledger = SharedResourceLedger(
-        registry=registry,
-        projection=projection,
-        desired_config=cfg,
-        degradation=safety.degradation,
-    )
+    ledger = SharedResourceLedger()
     ctx = CycleContext(
         account_id=account_id,
         epoch=safety.epoch,
@@ -386,12 +381,7 @@ async def test_stage1_degrades_displaced_building_locally_and_continues_remainin
     bldg_mod = IslandBuildingModule()
     registry = ModuleRegistry([farm_mod, factory_mod, bldg_mod])
     projection = project_scheduling_config(cfg, module_registry=registry)
-    ledger = SharedResourceLedger(
-        registry=registry,
-        projection=projection,
-        desired_config=cfg,
-        degradation=safety.degradation,
-    )
+    ledger = SharedResourceLedger()
     ctx = CycleContext(
         account_id=account_id,
         epoch=safety.epoch,

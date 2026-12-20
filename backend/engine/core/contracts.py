@@ -1,4 +1,4 @@
-"""真实执行引擎模块化注册内核统一协议、扁平任务描述符、自治任务单元与正交证据契约（ADR-0009 / ADR-0012 / ADR-0014）。"""
+"""真实执行引擎模块化注册内核统一协议、扁平任务描述符、自治任务单元与正交证据契约（ADR-0009 / ADR-0014 / ADR-0027）。"""
 
 from __future__ import annotations
 
@@ -111,7 +111,7 @@ class FactRecord:
 
 
 class TaskRole(str, Enum):
-    """单核扁平调度器任务角色分类（ADR-0012）。"""
+    """单核扁平调度器任务角色分类。"""
 
     BOOTSTRAP = "bootstrap"
     CONSUMER = "consumer"
@@ -121,7 +121,7 @@ class TaskRole(str, Enum):
 
 
 class PriorityTier(str, Enum):
-    """全局 4 档可配置与可继承调度优先档位（P0 最高 -> P3 最低）。"""
+    """全局 4 档静态调度优先档位（P0 最高 -> P3 最低）。"""
 
     P0 = "P0"
     P1 = "P1"
@@ -159,8 +159,8 @@ class TaskState(str, Enum):
 class WaitingReason(str, Enum):
     """阻塞等待（waiting）强类型细分原因。"""
 
-    WAITING_RESOURCE = "waiting_resource"
     WAITING_SCHEDULE = "waiting_schedule"
+    WAITING_FACT = "waiting_fact"
 
 
 class SuspendedReason(str, Enum):
@@ -539,8 +539,8 @@ class TaskOutcomeStatus(str, Enum):
     """任务单元经六阶段门禁执行完毕退回干净 HUD 后的状态回执枚举。"""
 
     COMPLETED = "completed"
-    WAITING_RESOURCE = "waiting_resource"
     WAITING_SCHEDULE = "waiting_schedule"
+    WAITING_FACT = "waiting_fact"
     PREEMPTED = "preempted"
     DEGRADED = "degraded"
 
@@ -592,7 +592,7 @@ class TaskExecutionOutcome:
         )
 
     @classmethod
-    def waiting_resource(
+    def waiting_fact(
         cls,
         *,
         wait_summary: str = "",
@@ -601,7 +601,7 @@ class TaskExecutionOutcome:
         peer_outcomes: Mapping[str, TaskExecutionOutcome] | None = None,
     ) -> TaskExecutionOutcome:
         return cls(
-            status=TaskOutcomeStatus.WAITING_RESOURCE,
+            status=TaskOutcomeStatus.WAITING_FACT,
             wait_summary=str(wait_summary or ""),
             made_progress=bool(made_progress),
             event=event,
@@ -972,7 +972,6 @@ class WithdrawReason(str, Enum):
     PREEMPTED = "preempted"
     TASK_PAUSED = "task_paused"
     CONFIG_DISABLED = "config_disabled"
-    WAITING_RESOURCE = "waiting_resource"
     WAITING_SCHEDULE = "waiting_schedule"
     RECOVERABLE_ERROR = "recoverable_error"
 
@@ -1294,31 +1293,6 @@ class TaskExecutionDraft:
             no_change_limit_hit=no_change_limit_hit,
             event=event,
             daily_commit_fn=daily_commit_fn,
-            peer_drafts=dict(peer_drafts or {}),
-        )
-
-    @classmethod
-    def waiting_resource(
-        cls,
-        *,
-        wait_summary: str = "",
-        claimed_made_progress: bool = False,
-        action_evidences: Iterable[ActionEvidence] = (),
-        unmet_goal_without_progress: bool = False,
-        no_change_attempts: int = 0,
-        no_change_limit_hit: bool = False,
-        event: TaskEventContribution | Mapping[str, Any] | None = None,
-        peer_drafts: Mapping[str, TaskExecutionDraft] | None = None,
-    ) -> TaskExecutionDraft:
-        return cls(
-            status=TaskOutcomeStatus.WAITING_RESOURCE,
-            wait_summary=str(wait_summary or ""),
-            claimed_made_progress=claimed_made_progress,
-            action_evidences=tuple(action_evidences),
-            unmet_goal_without_progress=unmet_goal_without_progress,
-            no_change_attempts=no_change_attempts,
-            no_change_limit_hit=no_change_limit_hit,
-            event=event,
             peer_drafts=dict(peer_drafts or {}),
         )
 

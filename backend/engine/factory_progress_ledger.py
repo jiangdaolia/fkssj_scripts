@@ -10,6 +10,11 @@ from datetime import date
 from pathlib import Path
 from typing import Any, Collection, Literal, Mapping, Sequence
 
+from backend.engine.core.demand_table import (
+    HigherPriorityForbiddenCache,
+    OrderedDemandRow,
+    compute_factory_deducted_demands,
+)
 from backend.engine.recipe_dag import (
     DEFAULT_INSTANT_CRAFT_THRESHOLD_SECONDS,
     DEFAULT_NATIVE_STOCK_CAP,
@@ -773,7 +778,8 @@ def should_skip_factory_visit(
     fill_non_empty_instant_slots: bool = False,
     top_up_short_non_empty: bool = False,
     check_ingredients: bool = False,
-    reserved_inventory: Mapping[str, int] | None = None,
+    demand_rows: Sequence[OrderedDemandRow] | None = None,
+    demand_produce_enabled: bool = True,
     respect_min_next_visit: bool = True,
 ) -> FactoryVisitSkipDecision:
     if not state.dynamic.calibrated or state.dynamic.dirty_reason:
@@ -827,9 +833,12 @@ def should_skip_factory_visit(
     permanent = set(state.permanent.permanent_instant_items)
     catalog = recipes if recipes is not None else DEFAULT_RECIPE_CATALOG
 
-    # 开启原料可达性过滤时，先推演空厂畅通秒产在当前原料下可即刻提供的虚拟库存，避免误跳过级联可造项
+    # 开启原料可达性过滤时，先推演空厂畅通秒产在当前物理库存下可即刻提供的虚拟库存，避免误跳过级联可造项
     virtual_raw: dict[str, int] = dict(inventory)
-    virtual_free: dict[str, int] = dict(inventory)
+    rows_tuple = tuple(demand_rows or ())
+    forbidden_cache = HigherPriorityForbiddenCache(rows_tuple, recipes=catalog)
+    forbidden_for_restock: frozenset[str] = frozenset()
+    demand_plan = None
     if check_ingredients:
         empty_unblocked_buildings: set[str] = set()
         for b_name, b_state in state.dynamic.buildings.items():
@@ -896,13 +905,29 @@ def should_skip_factory_visit(
                 if not changed:
                     break
 
-        reserved_inv_map = {
-            str(k): max(0, int(v)) for k, v in (reserved_inventory or {}).items()
-        }
-        virtual_free = {
-            k: max(0, virtual_raw.get(k, 0) - reserved_inv_map.get(k, 0))
-            for k in (set(virtual_raw.keys()) | set(reserved_inv_map.keys()))
-        }
+        if rows_tuple:
+            forbidden_for_restock = forbidden_cache.for_restock()
+            if demand_produce_enabled:
+                all_in_prog: dict[str, int] = {}
+                for b_state in state.dynamic.buildings.values():
+                    b_proj_all = project_building_progress(
+                        b_state,
+                        state.daily,
+                        now_ms=now_ms,
+                        recipes=recipes,
+                        observed_instant_items=observed_instant_items,
+                        permanent_instant_items=permanent,
+                    )
+                    for it_k, cnt_v in b_proj_all.predicted_completed.items():
+                        all_in_prog[it_k] = all_in_prog.get(it_k, 0) + int(cnt_v)
+                    for it_k in b_proj_all.predicted_remaining_slots:
+                        all_in_prog[it_k] = all_in_prog.get(it_k, 0) + 1
+                demand_plan = compute_factory_deducted_demands(
+                    rows_tuple,
+                    stock=inventory,
+                    in_progress=all_in_prog,
+                    recipes=catalog,
+                )
 
     projections = {}
     needed = []
@@ -966,17 +991,31 @@ def should_skip_factory_visit(
             if check_ingredients:
                 node = catalog.get(item)
                 if node is not None and node.ingredients:
-                    avail_for_item = (
-                        virtual_raw
-                        if (item_is_instant and not non_empty_waiting)
-                        else virtual_free
-                    )
                     if any(
-                        avail_for_item.get(ing_name, 0) < int(req_qty)
+                        virtual_raw.get(ing_name, 0) < int(req_qty)
                         for ing_name, req_qty in node.ingredients
                         if req_qty > 0
                     ):
                         continue
+                    # 空厂秒产原地补满严格豁免按表礼让；非秒产与非空厂排队须遵守按表礼让
+                    is_empty_instant = item_is_instant and not non_empty_waiting
+                    if not is_empty_instant and rows_tuple:
+                        order_net = (
+                            demand_plan.crafted_net_demands.get(item, 0)
+                            if demand_plan is not None
+                            else 0
+                        )
+                        if order_net > 0 and demand_plan is not None:
+                            rank = demand_plan.item_best_priority_rank.get(item, 999_999)
+                            forbidden = forbidden_cache.for_rank(rank)
+                        else:
+                            forbidden = forbidden_for_restock
+                        if any(
+                            ing_name in forbidden
+                            for ing_name, req_qty in node.ingredients
+                            if req_qty > 0
+                        ):
+                            continue
             if item_is_instant:
                 has_instant_gap = True
             else:

@@ -148,12 +148,7 @@ async def _run_modular_stage6(
         ]
     )
     projection = project_scheduling_config(desired_config, module_registry=registry)
-    ledger = SharedResourceLedger(
-        registry=registry,
-        projection=projection,
-        desired_config=desired_config,
-        degradation=safety.degradation,
-    )
+    ledger = SharedResourceLedger()
     scheduler = TaskScheduler(
         registry=registry,
         ledger=ledger,
