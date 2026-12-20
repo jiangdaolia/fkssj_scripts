@@ -65,30 +65,24 @@ for (const [secKey, mods] of Object.entries(COMPOSITE_SECTION_MODULES)) {
 
 export const ONLY_IMPLEMENTED_STORAGE_KEY = 'fkssj.config.onlyImplemented'
 
+// 零钻石/零付费红线精确路径：仅保留无法由下方简洁模式规则（.rubySweep / .buyTickets / diamond）覆盖的必要项
 const ZERO_DIAMOND_REDLINE_EXACT_PATHS = new Set<string>([
-  'basic.diamondThreshold',
-  'basic.diamondDailyLimit',
-  'island.homeland.workshop.buyDiamonds',
+  // 基地：每日买金、折扣商店
   'island.dailyGold.enabled',
   'island.dailyGold.times',
   'island.discountShop.enabled',
   'island.discountShop.discounts',
   'island.discountShop.products',
   'island.discountShop.dailyTaskOnly',
-  'battle.arena.buyTickets.enabled',
-  'battle.arena.buyTickets.weekdays',
-  'battle.arena.buyTickets.quantity',
-  'battle.trial.heroExp.rubySweep',
-  'battle.trial.forge.rubySweep',
-  'battle.trial.petExp.rubySweep',
+  // 世界：周订单补买、贸易加速道具购买
   'world.weekOrder.buyMissing',
   'world.trade.buySpeedItem',
+  // 活动：走江踏浪购买能量饮料及上限
   'activity.riverWaves.buyEnergyDrinks',
   'activity.riverWaves.buyDailyLimit',
-  'activity.cardGame.pvpDiamondDailyLimit',
+  // 福利：周转盘与专属转盘付费抽奖
   'welfare.weekLottery.prize',
   'welfare.uniqueLottery.prize',
-  'welfare.uniqueLottery.buyTickets',
 ])
 
 function normalizeRealDeclaredStatus(rawVal: string | undefined): CapabilityStatus {
@@ -130,9 +124,7 @@ export function isZeroDiamondRedlineField(fieldPath: string): boolean {
   return (
     fieldPath.endsWith('.rubySweep') ||
     fieldPath.includes('.buyTickets') ||
-    fieldPath.includes('.buyDiamonds') ||
-    fieldPath.includes('diamond') ||
-    fieldPath.includes('Diamond')
+    /diamond/i.test(fieldPath)
   )
 }
 

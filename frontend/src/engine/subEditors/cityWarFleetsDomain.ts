@@ -9,16 +9,25 @@ export type FleetOrdersLifecycleState =
   | 'active_orders'
 
 export const CITY_WAR_ROLES: Array<{ value: CityWarOrderRole; label: string }> = [
-  { value: 'attack', label: '进攻 (attack)' },
-  { value: 'defend', label: '驻防 (defend)' },
-  { value: 'assemble', label: '跟随集结 (assemble)' },
+  { value: 'attack', label: '进攻' },
+  { value: 'defend', label: '驻防' },
+  { value: 'assemble', label: '跟随集结' },
 ]
 
 export const CITY_WAR_TARGET_MODES: Array<{ value: CityWarTargetMode; label: string }> = [
-  { value: 'conditions', label: '按条件选城 (conditions)' },
-  { value: 'cities', label: '指定城池 (cities)' },
-  { value: 'follow', label: '跟随玩家 (follow)' },
+  { value: 'conditions', label: '按条件选城' },
+  { value: 'cities', label: '指定城池' },
+  { value: 'follow', label: '跟随玩家' },
 ]
+
+const CITY_WAR_ROLE_LABEL_MAP: Readonly<Record<string, string>> = {
+  ...Object.fromEntries(CITY_WAR_ROLES.map((item) => [item.value, item.label])),
+  goto: '定点前往',
+}
+
+export function formatCityWarRoleLabel(role: string): string {
+  return CITY_WAR_ROLE_LABEL_MAP[role] || role
+}
 
 export interface CityWarOrderItem {
   role: CityWarOrderRole

@@ -5,7 +5,12 @@ import {
   getByPath,
 } from './schemaEngine'
 import type { ShareDiffChange, ShareDiffGroup } from './shareDomain'
-import type { CatalogPayload, SchemaField } from '../types/desiredConfig'
+import type {
+  CatalogOptionItem,
+  CatalogPayload,
+  SchemaField,
+  UnmetPrerequisite,
+} from '../types/desiredConfig'
 
 export interface TranslatedFieldPath {
   isVisible: boolean
@@ -128,7 +133,8 @@ for (const [path, entry] of Object.entries(DEDICATED_VISIBLE_DIFF_PATHS)) {
   }
 }
 
-const HUMAN_CATALOG_KEY_LABELS: Record<string, string> = {
+// 全部下拉候选词典的纯中文名称单一真值源（禁止携带英文键名后缀，避免与本地词典抽屉漂移）
+export const CATALOG_KEY_LABELS: Readonly<Record<string, string>> = {
   heroes: '英雄名录',
   petSpecies: '海兽品种',
   supplyAttributes: '英雄补给属性',
@@ -190,13 +196,47 @@ export function formatDemandSourceLabel(
 
 export function formatHumanCatalogKeyLabel(catalogKey: string): string {
   if (!catalogKey) return '未分类词典'
-  if (HUMAN_CATALOG_KEY_LABELS[catalogKey]) {
-    return HUMAN_CATALOG_KEY_LABELS[catalogKey]
+  if (CATALOG_KEY_LABELS[catalogKey]) {
+    return CATALOG_KEY_LABELS[catalogKey]
   }
   if (OPTION_GROUP_FALLBACK_LABEL.has(catalogKey)) {
     return OPTION_GROUP_FALLBACK_LABEL.get(catalogKey)!
   }
   return '扩展词典项'
+}
+
+export function formatExpectedPrerequisiteValues(
+  fieldPath: string,
+  expectedValues: readonly string[],
+  catalogOptions: Record<string, CatalogOptionItem[]> = DEFAULT_SEED_CATALOG.options
+): string[] {
+  const field = FIELD_INDEX_BY_PATH.get(fieldPath)?.field
+  const options =
+    Array.isArray(field?.staticOptions) && field.staticOptions.length > 0
+      ? field.staticOptions
+      : field?.options
+        ? catalogOptions?.[field.options] || DEFAULT_SEED_CATALOG.options?.[field.options] || []
+        : []
+  const labelByValue = new Map<string, string>(
+    options.map((opt) => [String(opt.value), String(opt.label)])
+  )
+  return expectedValues.map((val) => labelByValue.get(String(val)) || String(val))
+}
+
+export function formatUnmetPrerequisiteText(
+  unmet: UnmetPrerequisite,
+  catalogOptions: Record<string, CatalogOptionItem[]> = DEFAULT_SEED_CATALOG.options
+): string {
+  if (unmet.expectedValues && unmet.expectedValues.length > 0) {
+    const labels = formatExpectedPrerequisiteValues(
+      unmet.path,
+      unmet.expectedValues,
+      catalogOptions
+    )
+    const joined = labels.join('/')
+    return unmet.invert ? `${unmet.label} ≠ ${joined}` : `${unmet.label} = ${joined}`
+  }
+  return unmet.invert ? `关闭 ${unmet.label}` : unmet.label
 }
 
 export function formatSubCatalogLabel(subKey: string): string {

@@ -5,6 +5,7 @@ import {
   getFieldCapabilityTooltip,
   isFieldImplementedOrPartial,
 } from '../../engine/capabilities'
+import { formatUnmetPrerequisiteText } from '../../engine/configDisplayDomain'
 import {
   VISIBLE_SCHEMA_FIELD_COUNT,
   satisfyPrerequisites,
@@ -146,13 +147,7 @@ function handleUnlockAndSelect(hit: SearchHit) {
             <b>
               {{
                 hit.unmet
-                  .map((u) =>
-                    u.expectedValues
-                      ? `${u.label} = ${u.expectedValues.join('/')}`
-                      : u.invert
-                        ? `关闭 ${u.label}`
-                        : u.label
-                  )
+                  .map((u) => formatUnmetPrerequisiteText(u, props.catalog.options))
                   .join('、')
               }}
             </b>

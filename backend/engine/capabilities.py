@@ -179,6 +179,24 @@ def _resolve_base_module_map(
     return base_modules
 
 
+def extract_engine_implemented_config_paths(engine: Any) -> frozenset[str] | None:
+    """从引擎实例提取显式声明的精确已实现配置路径集合。
+
+    - 若对象为 None / Mapping、未提供可调用的 `get_implemented_config_paths`，或方法返回 `None`，返回 `None`；
+    - 若方法显式返回空集合（如 `frozenset()` / `set()` / `()`），原样返回 `frozenset()`，
+      绝不使用真值判断吞掉显式空集而误回退到默认全量注册表。
+    """
+    if engine is None or isinstance(engine, Mapping):
+        return None
+    get_paths_fn = getattr(engine, "get_implemented_config_paths", None)
+    if not callable(get_paths_fn):
+        return None
+    raw_paths = get_paths_fn()
+    if raw_paths is None:
+        return None
+    return frozenset(str(p).strip() for p in raw_paths if str(p).strip())
+
+
 def _resolve_effective_implemented_paths(
     engine_type: str,
     engine_or_capabilities: ExecutionEngine | Mapping[str, str] | None,
@@ -210,13 +228,9 @@ def _resolve_effective_implemented_paths(
             default_real_caps,
         )
 
-    if engine_or_capabilities is not None and not isinstance(engine_or_capabilities, Mapping):
-        get_paths_fn = getattr(engine_or_capabilities, "get_implemented_config_paths", None)
-        if callable(get_paths_fn):
-            engine_paths = frozenset(
-                str(p).strip() for p in get_paths_fn() if str(p).strip()
-            )
-            return engine_paths, default_registered_ids, default_real_caps
+    engine_paths = extract_engine_implemented_config_paths(engine_or_capabilities)
+    if engine_paths is not None:
+        return engine_paths, default_registered_ids, default_real_caps
 
     paths_by_cap = get_default_implemented_config_paths_by_capability()
     collected: set[str] = set()
@@ -643,6 +657,7 @@ __all__ = [
     "SECTION_TO_CAPABILITY_MODULE",
     "WORLD_9_SECTION_KEYS",
     "build_default_capabilities",
+    "extract_engine_implemented_config_paths",
     "format_capability_badge_label",
     "resolve_account_capabilities",
     "resolve_account_card_capabilities",

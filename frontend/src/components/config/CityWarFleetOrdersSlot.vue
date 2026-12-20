@@ -1,6 +1,10 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { getByPath, setByPath } from '../../engine/schemaEngine'
+import {
+  CITY_WAR_ROLES,
+  CITY_WAR_TARGET_MODES,
+} from '../../engine/subEditors/cityWarFleetsDomain'
 import type {
   AccountCapabilitiesPayload,
   CatalogPayload,
@@ -42,18 +46,6 @@ const cityOptions = computed(() => {
     label: `${c.name} (#${c.id})`,
   }))
 })
-
-const ROLE_OPTIONS = [
-  { value: 'attack', label: '进攻' },
-  { value: 'defend', label: '驻防' },
-  { value: 'assemble', label: '跟随集结' },
-]
-
-const TARGET_MODE_OPTIONS = [
-  { value: 'conditions', label: '按条件选城' },
-  { value: 'cities', label: '指定城池' },
-  { value: 'follow', label: '跟随玩家' },
-]
 
 function createDefaultOrder() {
   return {
@@ -172,14 +164,14 @@ function removeOrder(idx: number) {
               :value="ord.role"
               size="small"
               style="width: 148px"
-              :options="ROLE_OPTIONS"
+              :options="CITY_WAR_ROLES"
               @change="(v: any) => updateOrderField(idx, 'role', v)"
             />
             <a-select
               :value="ord.targetMode"
               size="small"
               style="width: 128px"
-              :options="TARGET_MODE_OPTIONS"
+              :options="CITY_WAR_TARGET_MODES"
               @change="(v: any) => updateOrderField(idx, 'targetMode', v)"
             />
           </div>

@@ -7,6 +7,7 @@ import {
   CITY_WAR_TARGET_MODES,
   type CityWarOrderItem,
   createDefaultCityWarOrder,
+  formatCityWarRoleLabel,
   getCityOptionsForScenario,
   inspectFleetOrdersState,
   sanitizeCityWarOrder,
@@ -43,33 +44,10 @@ const scenarioId = computed<number>(() =>
 const baseCityOptions = computed(() => getCityOptionsForScenario(props.catalog, scenarioId.value))
 const knownCityIdSet = computed(() => new Set(baseCityOptions.value.map((c) => c.value)))
 
-const ROLE_DISPLAY_LABELS: Record<string, string> = {
-  attack: '进攻',
-  defend: '驻防',
-  assemble: '跟随集结',
-  goto: '定点前往',
-}
-
-const TARGET_MODE_DISPLAY_LABELS: Record<string, string> = {
-  conditions: '按条件选城',
-  cities: '指定城池',
-  follow: '跟随玩家',
-}
-
-const roleSelectOptions = CITY_WAR_ROLES.map((item) => ({
-  value: item.value,
-  label: ROLE_DISPLAY_LABELS[item.value] || item.label,
-}))
-
-const targetModeSelectOptions = CITY_WAR_TARGET_MODES.map((item) => ({
-  value: item.value,
-  label: TARGET_MODE_DISPLAY_LABELS[item.value] || item.label,
-}))
-
 const legacyRolesText = computed(() => {
   const rawRoles = Array.isArray(fleetObj.value.roles) ? fleetObj.value.roles : []
   if (rawRoles.length === 0) return '无'
-  return rawRoles.map((r: unknown) => ROLE_DISPLAY_LABELS[String(r)] || String(r)).join('、')
+  return rawRoles.map((r: unknown) => formatCityWarRoleLabel(String(r))).join('、')
 })
 
 const customCityInput = reactive<Record<string, number | null>>({})
@@ -212,14 +190,14 @@ function handleRemoveOrder(idx: number) {
               :value="ord.role"
               size="small"
               style="width: 170px"
-              :options="roleSelectOptions"
+              :options="CITY_WAR_ROLES"
               @change="(v: any) => handlePatchOrder(idx, { role: v })"
             />
             <a-select
               :value="ord.targetMode"
               size="small"
               style="width: 176px"
-              :options="targetModeSelectOptions"
+              :options="CITY_WAR_TARGET_MODES"
               @change="(v: any) => handlePatchOrder(idx, { targetMode: v })"
             />
           </div>

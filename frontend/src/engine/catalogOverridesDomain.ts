@@ -6,7 +6,14 @@ import type {
   CatalogPayload,
   UnknownCatalogRef,
 } from '../types/desiredConfig'
+import {
+  CATALOG_KEY_LABELS,
+  formatHumanCatalogKeyLabel,
+} from './configDisplayDomain'
 import { ALL_SCHEMA_FIELDS, SCHEMA_DEFAULTS, getByPath } from './schemaEngine'
+
+export { CATALOG_KEY_LABELS }
+export const formatCatalogKeyLabel = formatHumanCatalogKeyLabel
 
 export const OPEN_ENTITY_OPTION_GROUPS = new Set<string>([
   'heroes',
@@ -40,41 +47,6 @@ export const OPEN_ENTITY_OPTION_GROUPS = new Set<string>([
   'avoidGuilds',
   'targetGuilds',
 ])
-
-export const CATALOG_KEY_LABELS: Record<string, string> = {
-  heroes: '英雄名录 (heroes)',
-  petSpecies: '海兽品种 (petSpecies)',
-  supplyAttributes: '英雄补给属性 (supplyAttributes)',
-  supplyBags: '英雄补给材料袋 (supplyBags)',
-  materials: '工厂/通用物资 (materials)',
-  orderMaterials: '订单物资 (orderMaterials)',
-  residentMaterials: '居民订单物资 (residentMaterials)',
-  fortificationMaterials: '联盟工事物资 (fortificationMaterials)',
-  merchantMaterials: '商船物资 (merchantMaterials)',
-  merchantRewardItems: '商船筛选奖励 (merchantRewardItems)',
-  guildItems: '联盟互助物资 (guildItems)',
-  seedStockItems: '作物种子库存 (seedStockItems)',
-  buildingTypes: '基地建筑类型 (buildingTypes)',
-  antiqueSuits: '藏品套装 (antiqueSuits)',
-  cargoRewards: '搁浅货轮奖励 (cargoRewards)',
-  cities: '城战赛季城池 (cities)',
-  ultraTrialAffixes: '极限试炼词条星级 (ultraTrialAffixes)',
-  ultraTrialGroups: '极限试炼词条组 (ultraTrialGroups)',
-  pirates: '世界海盗类型 (pirates)',
-  techs: '联盟科技条目 (techs)',
-  equipTypes: '装备类型 (equipTypes)',
-  homelandProducts: '家园工坊产物 (homelandProducts)',
-  discountShopProducts: '折扣商店商品 (discountShopProducts)',
-  uniqueLotteryRewards: '福利转盘奖励 (uniqueLotteryRewards)',
-  riverWavesItems: '乘风破浪道具 (riverWavesItems)',
-  maps: '博物馆探宝地图 (maps)',
-  targetGuilds: '目标联盟标识 (targetGuilds)',
-  avoidGuilds: '避战联盟标识 (avoidGuilds)',
-}
-
-export function formatCatalogKeyLabel(catalogKey: string): string {
-  return CATALOG_KEY_LABELS[catalogKey] || catalogKey
-}
 
 const SUB_CATALOG_PRIMARY_KEYS = [
   'id',

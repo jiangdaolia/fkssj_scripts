@@ -10,7 +10,10 @@ from typing import Any, Literal, Mapping
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 
-from backend.engine.capabilities import resolve_account_card_capabilities
+from backend.engine.capabilities import (
+    extract_engine_implemented_config_paths,
+    resolve_account_card_capabilities,
+)
 from backend.engine.core.task_control import build_static_scheduler_snapshot
 from backend.store.database import StateStore
 
@@ -45,12 +48,7 @@ def _resolve_capabilities_for_account(
     raw_caps = store.get_engine_capabilities(engine_type)
     implemented_paths: frozenset[str] | None = None
     if engine_type != "mock" and isinstance(engines, Mapping):
-        bound_engine = engines.get(engine_type)
-        get_paths_fn = getattr(bound_engine, "get_implemented_config_paths", None)
-        if callable(get_paths_fn):
-            candidate_paths = frozenset(get_paths_fn())
-            if candidate_paths:
-                implemented_paths = candidate_paths
+        implemented_paths = extract_engine_implemented_config_paths(engines.get(engine_type))
     return dict(
         resolve_account_card_capabilities(
             engine_type,
