@@ -1561,6 +1561,7 @@ class CycleLoopPolicy:
     """通用受控循环调度策略：声明允许运行的模块白名单、单模块独立循环分组、后置条件触发与轮间唤醒策略。"""
 
     allowed_module_ids: tuple[str, ...] = ()
+    allowed_task_ids: tuple[str, ...] = ()
     ordered_task_stages: tuple[tuple[str, ...], ...] = ()
     fallback_cooldown_s: float = 300.0
     use_shortest_production_wakeup: bool = False
@@ -1574,9 +1575,18 @@ class CycleLoopPolicy:
     gather_trigger_ratio_threshold: float | None = None
 
     def is_module_allowed(self, module_id: str) -> bool:
-        if not self.allowed_module_ids:
+        if not self.allowed_module_ids and not self.allowed_task_ids:
             return True
         return str(module_id or "").strip() in self.allowed_module_ids
+
+    def is_task_allowed(self, module_id: str, task_id: str) -> bool:
+        if not self.allowed_module_ids and not self.allowed_task_ids:
+            return True
+        if self.allowed_module_ids and str(module_id or "").strip() in self.allowed_module_ids:
+            return True
+        if self.allowed_task_ids and str(task_id or "").strip() in self.allowed_task_ids:
+            return True
+        return False
 
     def has_stage_order(self) -> bool:
         return bool(self.ordered_task_stages)
