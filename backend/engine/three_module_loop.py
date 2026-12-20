@@ -64,6 +64,12 @@ REWARDED_AD_ALLOWED_MODULE_IDS: tuple[str, ...] = (
 # 博物馆 4 小时循环探宝派遣模块：受 `island.museum.enabled` 与 4h/返航倒计时持久化冷却门控
 MUSEUM_ALLOWED_MODULE_IDS: tuple[str, ...] = ("island.museum",)
 
+# 英雄 & 藏品纯免费倒计时领取模块：受各自纯免费开关与实测倒计时持久化冷却门控（Issue #196）
+FREE_RECRUIT_ALLOWED_MODULE_IDS: tuple[str, ...] = (
+    "hero.recruit",
+    "antique.recruit",
+)
+
 THREE_MODULE_WITH_REWARDED_AD_ALLOWED_MODULE_IDS: tuple[str, ...] = (
     *THREE_MODULE_ALLOWED_MODULE_IDS,
     *REWARDED_AD_ALLOWED_MODULE_IDS,
@@ -319,6 +325,84 @@ def resolve_earliest_museum_due_ms(
     return min(candidates)
 
 
+def resolve_earliest_free_recruit_due_ms(
+    ctx: CycleContext | None,
+    *,
+    runtime_state: Mapping[str, Any] | None = None,
+    desired_config: Mapping[str, Any] | None = None,
+    now_ms: int | None = None,
+    allowed_module_ids: Sequence[str] | None = None,
+) -> int | None:
+    """读取英雄/藏品纯免费倒计时下一次最早计划唤醒时间戳（仅计入已启用且被白名单放行的模块）。"""
+    cfg = desired_config
+    if cfg is None and ctx is not None and isinstance(ctx.desired_config, Mapping):
+        cfg = ctx.desired_config
+    rt_map = runtime_state
+    if rt_map is None and ctx is not None and isinstance(ctx.runtime_state, Mapping):
+        rt_map = ctx.runtime_state
+
+    allowed_set = (
+        {str(m).strip() for m in allowed_module_ids if str(m).strip()}
+        if allowed_module_ids is not None
+        else None
+    )
+
+    module_specs: tuple[tuple[str, str], ...] = (
+        ("hero.recruit", "hero.recruit:free"),
+        ("antique.recruit", "antique.recruit:free"),
+    )
+    candidates: list[int] = []
+
+    for mod_id, task_id in module_specs:
+        if allowed_set is not None and mod_id not in allowed_set:
+            continue
+        if isinstance(cfg, Mapping):
+            if mod_id == "hero.recruit":
+                hero_cfg = cfg.get("hero")
+                rec_cfg = hero_cfg.get("recruit") if isinstance(hero_cfg, Mapping) else None
+                if not (isinstance(rec_cfg, Mapping) and bool(rec_cfg.get("enabled", False))):
+                    continue
+            elif mod_id == "antique.recruit":
+                ant_cfg = cfg.get("antique")
+                rec_cfg = ant_cfg.get("recruit") if isinstance(ant_cfg, Mapping) else None
+                if not (
+                    isinstance(ant_cfg, Mapping)
+                    and bool(ant_cfg.get("enabled", False))
+                    and isinstance(rec_cfg, Mapping)
+                    and bool(rec_cfg.get("enabled", False))
+                ):
+                    continue
+
+        if ctx is not None:
+            raw_out = ctx.get_module_output(task_id)
+            due_out = _extract_positive_int(getattr(raw_out, "next_due_at_ms", None))
+            if due_out is not None:
+                candidates.append(due_out)
+
+        if isinstance(rt_map, Mapping):
+            flat_cds = rt_map.get("cooldowns")
+            if isinstance(flat_cds, Mapping):
+                cd_ts = _extract_positive_int(flat_cds.get(f"{mod_id}:free_next_due_at"))
+                if cd_ts is not None:
+                    candidates.append(cd_ts)
+            mod_cds = rt_map.get("moduleCooldowns")
+            if isinstance(mod_cds, Mapping):
+                m_cd = mod_cds.get(mod_id)
+                if isinstance(m_cd, Mapping):
+                    cd_ts = _extract_positive_int(m_cd.get("free_next_due_at"))
+                    if cd_ts is not None:
+                        candidates.append(cd_ts)
+
+    if not candidates:
+        return None
+    if now_ms is not None:
+        future = [ts for ts in candidates if ts > int(now_ms)]
+        if future:
+            return min(future)
+        return None
+    return min(candidates)
+
+
 def compute_shortest_production_wake_at_ms(
     *,
     now_ms: int,
@@ -330,6 +414,7 @@ def compute_shortest_production_wake_at_ms(
     farm_wakeup_delay_s: float = DEFAULT_FARM_WAKEUP_DELAY_S,
     factory_min_next_visit_at_ms: int | None = None,
     earliest_museum_ms: int | None = None,
+    earliest_free_recruit_ms: int | None = None,
 ) -> tuple[int, str]:
     """根据工厂最短剩余生成时间（含最低 5 分钟循环底线）、农田独立成熟唤醒（第 1 波成熟 + 2 分钟）与保底时长计算下次循环唤醒时刻。
 
@@ -380,6 +465,11 @@ def compute_shortest_production_wake_at_ms(
         museum_target_ms = int(earliest_museum_ms)
         if museum_target_ms > now_i:
             candidates.append((museum_target_ms, "museum_due"))
+
+    if earliest_free_recruit_ms is not None and not isinstance(earliest_free_recruit_ms, bool):
+        recruit_target_ms = int(earliest_free_recruit_ms)
+        if recruit_target_ms > now_i:
+            candidates.append((recruit_target_ms, "free_recruit_due"))
 
     if not candidates:
         return fallback_ms, "fallback_5m"
@@ -484,6 +574,7 @@ __all__ = [
     "FACTORY_LOOP_GROUP_ID",
     "FACTORY_POST_COMPLETION_TRIGGERS",
     "FARM_LOOP_GROUP_ID",
+    "FREE_RECRUIT_ALLOWED_MODULE_IDS",
     "MUSEUM_ALLOWED_MODULE_IDS",
     "REWARDED_AD_ALLOWED_MODULE_IDS",
     "SINGLE_MODULE_LOOP_GROUPS",
@@ -499,5 +590,6 @@ __all__ = [
     "resolve_default_independent_group_wake_ms",
     "resolve_earliest_factory_claim_ms",
     "resolve_earliest_farm_mature_ms",
+    "resolve_earliest_free_recruit_due_ms",
     "resolve_earliest_museum_due_ms",
 ]

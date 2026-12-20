@@ -94,6 +94,7 @@ def create_app(
         else RealSchedulerConfig.for_single_module_loop(
             include_rewarded_ad=True,
             include_museum=True,
+            include_free_recruit=True,
         )
     )
     default_real_engine = RealExecutionEngine(

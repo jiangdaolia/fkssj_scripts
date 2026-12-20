@@ -320,6 +320,146 @@ def probe_recruit_tv(
     )
 
 
+def enter_recruit_panel(
+    ctx: TaskExecutionContext,
+    *,
+    target: RecruitTarget,
+    tab_safe_pt: tuple[float, float],
+    module_id: str,
+    target_label: str,
+) -> EntryVerificationResult:
+    """英雄招募 / 藏品搜集共享进场导航与双锚点（亮度差 ΔV>=+40 + 正交文案）验真。"""
+    raise_if_interrupted(ctx)
+    wait_s = _settle_s(ctx)
+
+    # 1. 底栏「英雄」(220.0, 1610.0)
+    safe_click(
+        ctx,
+        HERO_BOTTOM_TAB_PT[0],
+        HERO_BOTTOM_TAB_PT[1],
+        label=f"{module_id}:open_hero_tab",
+        safe_radius_px=4.0,
+        settle_s=wait_s,
+    )
+    hero_main_frame = capture_frame(ctx)
+    if _is_clean_hud(ctx, hero_main_frame):
+        return EntryVerificationResult.failed(
+            f"点击英雄底栏后仍停留在主界面，无法进入{target_label}",
+            target_name=target_label,
+            frame_id=hero_main_frame.frame_id,
+        )
+
+    # 2. 若已在招募子页则跳过大按钮，否则确认「英雄招募」入口并点击右半区安全点 (560.0, 1558.0)
+    pre_check = verify_recruit_panel_context(ctx, hero_main_frame, target=target)
+    if pre_check.verified:
+        recruit_frame = hero_main_frame
+        panel_ver = pre_check
+    else:
+        btn_lines = ocr_roi(
+            ctx, hero_main_frame, HERO_MAIN_RECRUIT_BTN_ROI, roi_name="hero_main_recruit_btn"
+        )
+        btn_text = " ".join(ln.text.strip() for ln in btn_lines if ln.text.strip())
+        other_target: RecruitTarget = "antique" if target == "hero" else "hero"
+        already_in_other_tab = verify_recruit_panel_context(
+            ctx, hero_main_frame, target=other_target
+        ).verified
+        if not already_in_other_tab:
+            if btn_text and ("招募" not in btn_text and "搜集" not in btn_text):
+                return EntryVerificationResult.failed(
+                    f"英雄主界面未命中「英雄招募」入口(ocr={btn_text!r})",
+                    target_name=target_label,
+                    ocr_summary=btn_text,
+                    frame_id=hero_main_frame.frame_id,
+                )
+            safe_click(
+                ctx,
+                HERO_RECRUIT_ENTER_SAFE_PT[0],
+                HERO_RECRUIT_ENTER_SAFE_PT[1],
+                label=f"{module_id}:enter_recruit",
+                safe_radius_px=4.0,
+                settle_s=wait_s,
+            )
+            recruit_frame = capture_frame(ctx)
+        else:
+            recruit_frame = hero_main_frame
+
+        panel_ver = verify_recruit_panel_context(ctx, recruit_frame, target=target)
+        if not panel_ver.verified:
+            # 切换至目标底部标签（英雄 (515,1555) / 藏品 (640,1555)）并复核双锚点
+            safe_click(
+                ctx,
+                tab_safe_pt[0],
+                tab_safe_pt[1],
+                label=f"{module_id}:select_{target}_tab",
+                safe_radius_px=4.0,
+                settle_s=wait_s,
+            )
+            recruit_frame = capture_frame(ctx)
+            panel_ver = verify_recruit_panel_context(ctx, recruit_frame, target=target)
+
+    if not panel_ver.verified:
+        return EntryVerificationResult.failed(
+            f"{target_label}面板双锚点正交验真失败：{panel_ver.reason}",
+            target_name=target_label,
+            ocr_summary=panel_ver.ocr_text,
+            frame_id=recruit_frame.frame_id,
+            meta={"vDelta": panel_ver.v_delta},
+        )
+
+    return EntryVerificationResult.ok(
+        target_name=target_label,
+        matched_anchors=(f"{target}_tab_v_delta", *panel_ver.matched_keywords),
+        ocr_summary=panel_ver.ocr_text,
+        frame_id=recruit_frame.frame_id,
+        panel_session={
+            "recruit_frame": recruit_frame,
+            "panel_verification": panel_ver,
+        },
+        meta={"vDelta": panel_ver.v_delta},
+    )
+
+
+def withdraw_recruit_panel(
+    ctx: TaskExecutionContext,
+    *,
+    module_id: str,
+    check_ad_overlay: bool = False,
+    dismiss_settlement_modal: bool = False,
+) -> None:
+    """英雄招募 / 藏品搜集共享规范撤退至干净主界面（可选保护激励广告与结算浮层）。"""
+    if ctx.ports is None:
+        return
+    wait_s = _settle_s(ctx)
+    ports = require_ports(ctx)
+    for step_idx in range(4):
+        raise_if_interrupted(ctx)
+        frame = capture_frame(ctx)
+        if _is_clean_hud(ctx, frame):
+            return
+        if check_ad_overlay and is_still_in_rewarded_ad(ctx, frame):
+            return
+        if dismiss_settlement_modal:
+            ad_sig = probe_ad_frame(ports, frame, include_settlement=True)
+            if ad_sig.settlement_modal_detected and not ad_sig.has_ad_chrome:
+                safe_click(
+                    ctx,
+                    CONGRATS_SAFE_BLANK_PT[0],
+                    CONGRATS_SAFE_BLANK_PT[1],
+                    label=f"{module_id}:withdraw_dismiss_settlement_{step_idx}",
+                    safe_radius_px=4.0,
+                    settle_s=wait_s,
+                )
+                continue
+        safe_click(
+            ctx,
+            RED_BACK_PT[0],
+            RED_BACK_PT[1],
+            label=f"{module_id}:withdraw_back_{step_idx}",
+            safe_radius_px=4.0,
+            settle_s=wait_s,
+        )
+
+
 # ---------------------------------------------------------------------------
 # 英雄 & 藏品共享自治任务基类（独立模块复用，严守零跨模块 panel_group）
 # ---------------------------------------------------------------------------
@@ -373,95 +513,12 @@ class _BaseAdRecruitClaimTask(BaseAutonomousTask):
         session: Any = None,
     ) -> EntryVerificationResult:
         _ = session
-        raise_if_interrupted(ctx)
-        wait_s = _settle_s(ctx)
-
-        # 1. 底栏「英雄」(220.0, 1610.0)
-        safe_click(
+        return enter_recruit_panel(
             ctx,
-            HERO_BOTTOM_TAB_PT[0],
-            HERO_BOTTOM_TAB_PT[1],
-            label=f"{self._module_id}:open_hero_tab",
-            safe_radius_px=4.0,
-            settle_s=wait_s,
-        )
-        hero_main_frame = capture_frame(ctx)
-        if _is_clean_hud(ctx, hero_main_frame):
-            return EntryVerificationResult.failed(
-                f"点击英雄底栏后仍停留在主界面，无法进入{self.target_label}",
-                target_name=self.target_label,
-                frame_id=hero_main_frame.frame_id,
-            )
-
-        # 2. 若已在招募子页则跳过大按钮，否则确认「英雄招募」入口并点击右半区安全点 (560.0, 1558.0)
-        pre_check = verify_recruit_panel_context(ctx, hero_main_frame, target=self.recruit_target)
-        if pre_check.verified:
-            recruit_frame = hero_main_frame
-            panel_ver = pre_check
-        else:
-            btn_lines = ocr_roi(
-                ctx, hero_main_frame, HERO_MAIN_RECRUIT_BTN_ROI, roi_name="hero_main_recruit_btn"
-            )
-            btn_text = " ".join(ln.text.strip() for ln in btn_lines if ln.text.strip())
-            other_target: RecruitTarget = "antique" if self.recruit_target == "hero" else "hero"
-            already_in_other_tab = verify_recruit_panel_context(
-                ctx, hero_main_frame, target=other_target
-            ).verified
-            if not already_in_other_tab:
-                if btn_text and ("招募" not in btn_text and "搜集" not in btn_text):
-                    return EntryVerificationResult.failed(
-                        f"英雄主界面未命中「英雄招募」入口(ocr={btn_text!r})",
-                        target_name=self.target_label,
-                        ocr_summary=btn_text,
-                        frame_id=hero_main_frame.frame_id,
-                    )
-                safe_click(
-                    ctx,
-                    HERO_RECRUIT_ENTER_SAFE_PT[0],
-                    HERO_RECRUIT_ENTER_SAFE_PT[1],
-                    label=f"{self._module_id}:enter_recruit",
-                    safe_radius_px=4.0,
-                    settle_s=wait_s,
-                )
-                recruit_frame = capture_frame(ctx)
-            else:
-                recruit_frame = hero_main_frame
-
-            panel_ver = verify_recruit_panel_context(ctx, recruit_frame, target=self.recruit_target)
-            if not panel_ver.verified:
-                # 切换至目标底部标签（英雄 (515,1555) / 藏品 (640,1555)）并复核双锚点
-                safe_click(
-                    ctx,
-                    self.tab_safe_pt[0],
-                    self.tab_safe_pt[1],
-                    label=f"{self._module_id}:select_{self.recruit_target}_tab",
-                    safe_radius_px=4.0,
-                    settle_s=wait_s,
-                )
-                recruit_frame = capture_frame(ctx)
-                panel_ver = verify_recruit_panel_context(
-                    ctx, recruit_frame, target=self.recruit_target
-                )
-
-        if not panel_ver.verified:
-            return EntryVerificationResult.failed(
-                f"{self.target_label}面板双锚点正交验真失败：{panel_ver.reason}",
-                target_name=self.target_label,
-                ocr_summary=panel_ver.ocr_text,
-                frame_id=recruit_frame.frame_id,
-                meta={"vDelta": panel_ver.v_delta},
-            )
-
-        return EntryVerificationResult.ok(
-            target_name=self.target_label,
-            matched_anchors=(f"{self.recruit_target}_tab_v_delta", *panel_ver.matched_keywords),
-            ocr_summary=panel_ver.ocr_text,
-            frame_id=recruit_frame.frame_id,
-            panel_session={
-                "recruit_frame": recruit_frame,
-                "panel_verification": panel_ver,
-            },
-            meta={"vDelta": panel_ver.v_delta},
+            target=self.recruit_target,
+            tab_safe_pt=self.tab_safe_pt,
+            module_id=self._module_id,
+            target_label=self.target_label,
         )
 
     def _verify_post_ad_transition(
@@ -850,25 +907,11 @@ class _BaseAdRecruitClaimTask(BaseAutonomousTask):
         session: Any = None,
     ) -> None:
         _ = (reason, session)
-        if ctx.ports is None:
-            return
-        wait_s = _settle_s(ctx)
-        for step_idx in range(4):
-            raise_if_interrupted(ctx)
-            frame = capture_frame(ctx)
-            if _is_clean_hud(ctx, frame):
-                return
-            # 严禁在广告顶栏/原生挽留弹窗在场时盲点 RED_BACK_PT(75, 1565)，零点击交由 HudGate 收敛
-            if is_still_in_rewarded_ad(ctx, frame):
-                return
-            safe_click(
-                ctx,
-                RED_BACK_PT[0],
-                RED_BACK_PT[1],
-                label=f"{self._module_id}:withdraw_back_{step_idx}",
-                safe_radius_px=4.0,
-                settle_s=wait_s,
-            )
+        withdraw_recruit_panel(
+            ctx,
+            module_id=self._module_id,
+            check_ad_overlay=True,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -966,7 +1009,9 @@ __all__ = [
     "_BaseAdRecruitClaimTask",
     "compute_recruit_tab_v_delta",
     "detect_recruit_tv_icon",
+    "enter_recruit_panel",
     "is_ad_recruit_enabled",
     "probe_recruit_tv",
     "verify_recruit_panel_context",
+    "withdraw_recruit_panel",
 ]
