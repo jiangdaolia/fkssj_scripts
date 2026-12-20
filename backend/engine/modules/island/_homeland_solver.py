@@ -59,6 +59,7 @@ class WorkshopOrder:
     items: tuple[OrderItem, ...] = ()
     reward: int = 0
     ready: bool = False
+    unmatched_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -680,6 +681,10 @@ class _SpawnGoal:
     reason: str
 
 
+# 未识别订单槽位或库外未知链物品的整单成本保守高位惩罚，防止误排在可完整算清的低成本订单之前
+_UNKNOWN_ORDER_ITEM_COST_PENALTY: int = 10_000
+
+
 def _append_spawn_goal(
     goals: list[_SpawnGoal],
     *,
@@ -695,6 +700,7 @@ def _append_spawn_goal(
     deficit: int,
     direct_reason: str,
     rebuild_reason: str,
+    sort_cost_override: int | None = None,
 ) -> None:
     """按是否需要重建次级生成器（如 5 级海水过滤器）统一构造并追加 `_SpawnGoal`。"""
     sec = catalog.secondary_producer_for_chain(chain_id)
@@ -713,7 +719,7 @@ def _append_spawn_goal(
         goals.append(
             _SpawnGoal(
                 priority_group=priority_group,
-                sort_cost=deficit + fdef,
+                sort_cost=sort_cost_override if sort_cost_override is not None else (deficit + fdef),
                 secondary_tie=secondary_tie,
                 spawn_chain=sec.chain_id,
                 target_item=sec.item_name,
@@ -726,7 +732,7 @@ def _append_spawn_goal(
         goals.append(
             _SpawnGoal(
                 priority_group=priority_group,
-                sort_cost=deficit,
+                sort_cost=sort_cost_override if sort_cost_override is not None else deficit,
                 secondary_tie=secondary_tie,
                 spawn_chain=chain_id,
                 target_item=canonical_name,
@@ -747,23 +753,27 @@ def _collect_spawn_goals(
     lv5_filters = _count_lv5_secondary_filters(state.cells, catalog)
     goals: list[_SpawnGoal] = []
 
-    # 1. 前 3 条可见订单未满足项（跳过副产物链路：严禁主动为副产物消耗工坊体力）
+    # 1. 前 3 条可见订单未满足项：按「整单总合成成本」排序（必须完成订单内全部未满足项才能交单变现）
+    #    - 未打勾副产物净缺口计入整单成本，但严禁主动为副产物消耗体力产出；
+    #    - 订单内需重建次级生成器（如 5 级海水过滤器）时，将重建缺口计入整单成本一次；
+    #    - 订单存在未识别槽位（unmatched_count）或库外未知链物品时，附加保守高位惩罚。
     for order in visible_orders:
+        order_total_cost = max(0, int(order.unmatched_count)) * _UNKNOWN_ORDER_ITEM_COST_PENALTY
+        needed_secondary_rebuilds: dict[tuple[str, int], int] = {}
+        counted_cost_keys: set[tuple[str, int]] = set()
+        spawnable_items: list[tuple[str, str, int, int, int]] = []
+
         for item in order.items:
             if item.checked:
                 continue
             ch, lv, canonical = _resolve_chain_level(
                 item.name, item.level, catalog, explicit_chain_id=item.chain_id
             )
-            if ch == "unknown" or lv <= 0:
+            chain_def = catalog.get_chain(ch) if ch != "unknown" and lv > 0 else None
+            if ch == "unknown" or lv <= 0 or chain_def is None:
+                order_total_cost += _UNKNOWN_ORDER_ITEM_COST_PENALTY
                 continue
-            chain_def = catalog.get_chain(ch)
-            if (
-                chain_def is None
-                or chain_def.is_byproduct
-                or chain_def.role in ("consumable_stamina", "consumable_coin")
-            ):
-                continue
+
             req_count = max(1, order_exact_demand.get((ch, lv), 1))
             deficit = estimate_lv1_deficit(
                 canonical,
@@ -773,9 +783,40 @@ def _collect_spawn_goals(
                 required_count=req_count,
                 reserved_by_level=order_exact_demand,
             )
-            if deficit <= 0:
+            cost_key = (ch, lv)
+            if cost_key not in counted_cost_keys:
+                counted_cost_keys.add(cost_key)
+                order_total_cost += deficit
+
+            if (
+                chain_def.is_byproduct
+                or chain_def.role in ("consumable_stamina", "consumable_coin")
+                or deficit <= 0
+            ):
                 continue
 
+            sec = catalog.secondary_producer_for_chain(ch)
+            item_eff_cost = deficit
+            if sec is not None and lv5_filters < 1:
+                sec_key = (sec.chain_id, sec.level)
+                if sec_key not in needed_secondary_rebuilds:
+                    needed_secondary_rebuilds[sec_key] = max(
+                        1,
+                        estimate_lv1_deficit(
+                            sec.item_name,
+                            sec.level,
+                            state.cells,
+                            catalog=catalog,
+                            required_count=1,
+                            reserved_by_level=order_exact_demand,
+                        ),
+                    )
+                item_eff_cost += needed_secondary_rebuilds[sec_key]
+            spawnable_items.append((ch, canonical, lv, deficit, item_eff_cost))
+
+        order_total_cost += sum(needed_secondary_rebuilds.values())
+
+        for ch, canonical, lv, deficit, item_eff_cost in spawnable_items:
             _append_spawn_goal(
                 goals,
                 state=state,
@@ -783,13 +824,14 @@ def _collect_spawn_goals(
                 order_exact_demand=order_exact_demand,
                 lv5_filters=lv5_filters,
                 priority_group=0,
-                secondary_tie=(order.tray_index, lv),
+                secondary_tie=(item_eff_cost, order.tray_index, lv),
                 chain_id=ch,
                 canonical_name=canonical,
                 level=lv,
                 deficit=deficit,
                 direct_reason=f"order_tray{order.tray_index}_{canonical}_lv{lv}",
                 rebuild_reason=f"rebuild_secondary_producer_for_{canonical}_lv{lv}",
+                sort_cost_override=order_total_cost,
             )
 
     # 2. 已露出可解锁的非副产网状格（优先级次于可见订单）

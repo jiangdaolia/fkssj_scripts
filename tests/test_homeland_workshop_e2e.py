@@ -2772,6 +2772,83 @@ def test_homeland_task_default_icon_store_binds_to_vision_template_store_overrid
     assert not (custom_override_root / "homeland_items" / "显式珊瑚_Lv3_board_clean.png").exists()
 
 
+def test_homeland_batch_refreshes_board_and_empty_count_after_learning_before_planning_burst_tap(
+    tmp_path: Path,
+) -> None:
+    """回归：学习阶段点击更新实时帧后若最后 1 个空位被填满，进入求解器前必须用最新帧重扫并同步 0 空位，绝不拿学习前陈旧快照继续连点生成器。"""
+    from backend.engine.modules.island._homeland_batch import (
+        HomelandBatchTimings,
+        run_homeland_workshop_batch_phase,
+    )
+    from backend.engine.modules.island.homeland import HomelandWorkshopSettings
+
+    override_dir = tmp_path / "post_learn_refresh_overrides" / "homeland_items"
+    icon_store = HomelandIconStore(override_dir=override_dir)
+    # 62 格已占满，仅留 (0,0) 1 个空位；(2,2) 为未知新图标，(6,3) 为线团生成器
+    board: dict[tuple[int, int], SimCell] = {
+        (r, c): SimCell(kind="WOOD")
+        for r in range(ROWS)
+        for c in range(COLS)
+        if (r, c) != (0, 0)
+    }
+    board[(6, 3)] = SimCell(kind="PRODUCER", name="线团", level=5, spawn_chain="cloth_main")
+    board[(2, 2)] = SimCell(kind="NORMAL", name="鱼胶汤", level=5, unknown_visual=True)
+
+    sim = HomelandE2ESimulator(
+        icon_store=icon_store,
+        board=board,
+        orders=[SimOrder(tray_index=0, items=[("布匹", 3)], reward=30)],
+        stamina=50,
+        coins=100,
+    )
+    sim.screen = "workshop"
+    orig_handle_tap = sim._handle_board_tap
+
+    def _tap_fills_last_empty(rc: tuple[int, int]) -> None:
+        orig_handle_tap(rc)
+        # 模拟点击学习期间最后 1 个空位 (0,0) 被占满（0 空位），验证本轮绝不拿学习前旧快照继续连点生成器
+        if rc == (2, 2) and (0, 0) not in sim.board:
+            sim.board[(0, 0)] = SimCell(kind="WOOD")
+
+    sim._handle_board_tap = _tap_fills_last_empty  # type: ignore[method-assign]
+
+    tpl_store = VisionTemplateStore(override_dir=tmp_path / "post_learn_refresh_overrides")
+    harness = build_contract_offline_context(
+        frames=[("init", synthesize_clean_hud_frame(tpl_store))],
+        registry=ModuleRegistry([]),
+        template_store=tpl_store,
+    )
+    harness.ctx.post_click_settle_s = 0.0
+    sim.attach(harness)
+
+    initial_frame = harness.bundle.ports.window.capture_frame()
+    res = asyncio.run(
+        run_homeland_workshop_batch_phase(
+            harness.ctx,
+            frame=initial_frame,
+            settings=HomelandWorkshopSettings(
+                enabled=True,
+                auto_compose=True,
+                submit_orders=True,
+                stamina_reserve=0,
+            ),
+            icon_store=icon_store,
+            timings=HomelandBatchTimings(
+                burst_tap_interval_s=0.0,
+                burst_settle_s=0.0,
+                learn_tap_settle_s=0.0,
+                max_iterations=5,
+            ),
+        )
+    )
+
+    assert res.metrics["deadlock"] is True
+    assert int(res.metrics["emptyCells"]) == 0
+    assert int(res.metrics["burstTapsTotal"]) == 0
+    assert (6, 3) not in sim.taps_on_board
+    assert sim.taps_on_board == [(2, 2)]
+
+
 def test_homeland_e2e_test_module_has_zero_skip_or_xfail_markers() -> None:
     """AST 守护：工坊端到端离线回放与契约测试文件严禁使用 skip / skipif / xfail 豁免。"""
     import ast

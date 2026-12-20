@@ -71,6 +71,7 @@ from backend.engine.modules.island._homeland_vision import (
     read_coins,
     read_detail_bar,
     read_stamina,
+    recognize_board,
     rematch_unknown_board_cells,
 )
 from backend.engine.modules.island._homeland_web_cache import HomelandCobwebCache
@@ -353,6 +354,7 @@ def _build_solver_state(
                 items=items,
                 reward=order.reward,
                 ready=(ready_tray_idx is not None and order.tray_index == ready_tray_idx),
+                unmatched_count=len(order.unmatched_slots),
             )
         )
     if ready_tray_idx is not None and ready_tray_idx not in seen_trays:
@@ -1080,13 +1082,14 @@ def _execute_burst_tap(
     timings: HomelandBatchTimings,
 ) -> tuple[bool, bool]:
     """按规划快速连点生成器 K 下，等待落位动画，并处理耗尽消失、意外弹窗与冷却避让。"""
+    prev_empty_cells = state.empty_cells
     live_empty_cells = count_empty_board_cells(state.cur_frame.frame_bgr)
-    if state.empty_cells <= 0 or live_empty_cells <= 0:
-        state.empty_cells = live_empty_cells
+    state.empty_cells = live_empty_cells
+    if prev_empty_cells <= 0 or live_empty_cells <= 0:
         return False, False
 
-    planned_taps = min(int(action.taps), live_empty_cells, state.empty_cells)
-    if planned_taps <= 0:
+    effective_taps = min(int(action.taps), live_empty_cells)
+    if effective_taps <= 0:
         return False, False
 
     pr, pc = action.producer_coord
@@ -1100,7 +1103,7 @@ def _execute_burst_tap(
     )
 
     taps_sent = 0
-    for tap_idx in range(planned_taps):
+    for tap_idx in range(effective_taps):
         raise_if_interrupted(ctx)
         if ctx.should_preempt():
             return False, True
@@ -1369,6 +1372,7 @@ async def run_homeland_workshop_batch_phase(
 
         # 5. 更新空位计数与网状格解锁记录
         learned_this_round = 0
+        board_frame = state.cur_frame
         if snap.board is not None:
             state.empty_cells = sum(
                 1 for cell in snap.board.cells.values() if cell.kind == "EMPTY"
@@ -1407,6 +1411,26 @@ async def run_homeland_workshop_batch_phase(
             if preempted:
                 return state.make_result(preempted=True, completed_cleanly=False, stop_reason="preempted")
             snap.orders = updated_orders
+
+        # 6.5 若学习阶段点击更新了实时帧，进入求解器前以最新帧重扫盘面与实测空地数，杜绝拿陈旧快照下发 burst_tap
+        if snap.board is not None and state.cur_frame is not board_frame:
+            refreshed_board = recognize_board(
+                state.cur_frame.frame_bgr,
+                icon_store=eff_store,
+                cobweb_cache=eff_cache,
+                prev_board=snap.board.cells,
+            )
+            if state.bubble_coords:
+                refreshed_board.unknown_coords = [
+                    rc for rc in refreshed_board.unknown_coords if rc not in state.bubble_coords
+                ]
+                refreshed_board.stats.unknown_count = len(refreshed_board.unknown_coords)
+            snap.board = refreshed_board
+            state.empty_cells = sum(
+                1 for cell in refreshed_board.cells.values() if cell.kind == "EMPTY"
+            )
+            state.cobwebs_unlocked += len(refreshed_board.unlocked_cobweb_coords)
+            state.prev_board = dict(refreshed_board.cells)
 
         # 7. 纯领域求解下一步动作
         board_state = _build_solver_state(snap, state)
