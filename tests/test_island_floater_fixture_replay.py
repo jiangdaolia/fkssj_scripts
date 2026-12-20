@@ -148,8 +148,13 @@ def test_island_floater_live_or_synthetic_fixture_replay() -> None:
     assert abs(btn_pt[1] - 735.0) <= 25.0
     assert has_green_checkmark_near(frames["buoy_green_checked"], 599, 669) is True
 
-    # 5. 本地 14 帧实机夹具额外核验四周外海高召回与珊瑚绿勾跳过
+    # 5. 本地 14 帧实机夹具额外核验民居负样本 0 误报、四周外海高召回与珊瑚绿勾跳过
     if is_live_fixture:
+        dets_houses, _ = detect_full_sea_floaters(
+            frames["buildings_houses_neg"], calibration=DEFAULT_CALIBRATION
+        )
+        assert len(dets_houses) == 0, f"buildings_houses_neg false positives: {dets_houses}"
+
         for key, min_expected in [
             ("north_bottles_7", 5),
             ("se_cardoors_7", 4),

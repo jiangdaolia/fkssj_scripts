@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import logging
 import subprocess
 import threading
 import time
@@ -291,6 +292,7 @@ def find_point_occluders_in_cg_list(
 
 _STREAM_OUTPUT_CLS_LOCK = threading.Lock()
 _STREAM_OUTPUT_CLS_BY_BASE: dict[tuple[int, int], type] = {}
+_LOGGER = logging.getLogger(__name__)
 
 
 def _read_pixel_buffer_bytes(base: Any, byte_count: int) -> bytes:
@@ -300,8 +302,6 @@ def _read_pixel_buffer_bytes(base: Any, byte_count: int) -> bytes:
     as_buffer = getattr(base, "as_buffer", None)
     if callable(as_buffer):
         return bytes(as_buffer(int(byte_count)))
-    if isinstance(base, (bytes, bytearray, memoryview)):
-        return bytes(base[: int(byte_count)])
     return bytes(base[: int(byte_count)])
 
 
@@ -1253,10 +1253,18 @@ class MacOSWindowSession:
             self._stream_cond.notify_all()
             return captured
 
-    def _record_stream_callback_error(self, exc: Exception) -> None:
-        """记录 SCStream 输出回调中的非几何解码错误供诊断，避免静默吞错导致 0 帧无从排查。"""
+    @property
+    def last_stream_callback_error(self) -> str | None:
+        """返回最近一次 SCStream 输出回调解码异常摘要（供诊断与测试观测）。"""
         with self._stream_cond:
-            self._last_stream_callback_error = f"{type(exc).__name__}: {exc}"
+            return self._last_stream_callback_error
+
+    def _record_stream_callback_error(self, exc: Exception) -> None:
+        """记录 SCStream 输出回调中的非几何解码错误并输出 warning 日志，避免静默吞错导致 0 帧无从排查。"""
+        summary = f"{type(exc).__name__}: {exc}"
+        with self._stream_cond:
+            self._last_stream_callback_error = summary
+        _LOGGER.warning("SCStream 输出回调帧解码失败：%s", summary)
 
     def _create_stream_output_handler(self) -> Any:
         """延迟构造 SCStreamOutput 回调对象；复用模块级惰性缓存的 NSObject 子类并通过实例属性注入 session_ref。"""
@@ -1320,6 +1328,7 @@ class MacOSWindowSession:
             self._stream_size_pt = (float(geom.w_pt), float(geom.h_pt))
             self._stream_geometry = replace(geom)
             self._stream_error = None
+            self._last_stream_callback_error = None
             self._streaming = True
             self._latest_stream_frame = None
 

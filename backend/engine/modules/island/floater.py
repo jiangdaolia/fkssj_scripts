@@ -36,10 +36,7 @@ from backend.engine.core.contracts import (
 )
 from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS
 from backend.engine.mock_engine import SHANGHAI_TZ
-from backend.engine.modules.island._floater_patrol import (
-    compute_local_patch_mad,
-    run_sea_patrol_salvage,
-)
+from backend.engine.modules.island._floater_patrol import run_sea_patrol_salvage
 from backend.engine.modules.island._supply_helpers import (
     ocr_roi,
     raise_if_interrupted,
@@ -64,10 +61,6 @@ FLOATER_STREAM_TIMEOUT_S = 0.5
 FLOATER_CLICK_SETTLE_S = 0.05
 FLOATER_SEA_ANCHOR = "full_sea"
 BASIC_RAW_MATERIAL_COUNT = 7
-_FLOATER_VERIFY_PATCH_HALF_PX = 45
-_FLOATER_CHANGE_MAD_THRESHOLD = 3.0
-
-_compute_local_patch_mad = compute_local_patch_mad
 
 
 def _format_shanghai_hhmmss(ts_ms: int | None) -> str:

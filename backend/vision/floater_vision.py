@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 
 import cv2
 import numpy as np
@@ -39,7 +40,20 @@ _MARQUEE_DARK_ROW_THRESHOLD = 0.55
 _STRUCTURE_CLOSE_KSIZE = 11
 _STRUCTURE_MIN_SOLID_PX = 24000
 _STRUCTURE_MIN_SPAN_PX = 340
-_STRUCTURE_DILATE_KSIZE = 23
+_STRUCTURE_DILATE_KSIZE = 29
+
+
+@dataclass(frozen=True)
+class _FloaterCandidate:
+    """NMS 前的单条海面漂浮物候选元数据。"""
+
+    cx: int
+    cy: int
+    area: int
+    ripple_ratio: float
+    sat_p90: float
+    sea_ring_ratio: float
+    forbidden_zone: str | None
 
 # 全海面候选漂浮物过滤门槛（经 42 帧实机基地四周外海样本标定）
 _MIN_CAND_AREA = 280
@@ -197,6 +211,10 @@ def detect_full_sea_floaters(
     sea = _compute_sea_mask(h_ch, s_ch, v_ch)
     base_play_mask = build_full_sea_playfield_mask(calibration)
     play_mask = _exclude_system_marquee(base_play_mask, h_ch, v_ch)
+    # 质心距 HUD 禁区边缘至少内缩 20px，避免右侧商城列/左侧栏边缘半截露出的建筑碎片或烟云误报
+    safe_center_mask = cv2.erode(
+        play_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (41, 41))
+    )
     struct_mask = _build_island_structure_exclusion_mask(sea)
     green_px = _compute_green_check_mask(h_ch, s_ch, v_ch) & (play_mask > 0)
 
@@ -214,7 +232,7 @@ def detect_full_sea_floaters(
 
     boxes: list[list[int]] = []
     scores: list[float] = []
-    meta: list[tuple[int, int, int, float, float, float, str | None]] = []
+    candidates: list[_FloaterCandidate] = []
     skipped_green = 0
 
     for idx in range(1, num_labels):
@@ -234,7 +252,7 @@ def detect_full_sea_floaters(
             continue
         if not (0 <= cy < REF_WIN_H and 0 <= cx < REF_WIN_W):
             continue
-        if play_mask[cy, cx] == 0:
+        if safe_center_mask[cy, cx] == 0:
             continue
 
         # 跳过正上方已出现绿色对勾 ✔ 的已标记漂浮物
@@ -297,7 +315,17 @@ def detect_full_sea_floaters(
         )
         boxes.append([x, y, w, hh])
         scores.append(float(score))
-        meta.append((cx, cy, area, ripple_r, sat_p90, sea_ring_r, forbidden))
+        candidates.append(
+            _FloaterCandidate(
+                cx=cx,
+                cy=cy,
+                area=area,
+                ripple_ratio=ripple_r,
+                sat_p90=sat_p90,
+                sea_ring_ratio=sea_ring_r,
+                forbidden_zone=forbidden,
+            )
+        )
 
     detections: list[FloaterDetection] = []
     if boxes:
@@ -306,18 +334,18 @@ def detect_full_sea_floaters(
             for k in np.array(keep).flatten():
                 idx_k = int(k)
                 x, y, w, hh = boxes[idx_k]
-                cx, cy, area, ripple_r, sat_p90, sea_ring_r, forbidden = meta[idx_k]
+                cand = candidates[idx_k]
                 detections.append(
                     FloaterDetection(
-                        cx=cx,
-                        cy=cy,
+                        cx=cand.cx,
+                        cy=cand.cy,
                         bbox=(x, y, x + w, y + hh),
-                        area=area,
+                        area=cand.area,
                         score=round(scores[idx_k], 3),
-                        ripple_ratio=round(ripple_r, 3),
-                        sat_p90=round(sat_p90, 1),
-                        forbidden_zone=forbidden,
-                        sea_ring_ratio=round(sea_ring_r, 3),
+                        ripple_ratio=round(cand.ripple_ratio, 3),
+                        sat_p90=round(cand.sat_p90, 1),
+                        forbidden_zone=cand.forbidden_zone,
+                        sea_ring_ratio=round(cand.sea_ring_ratio, 3),
                     )
                 )
 
