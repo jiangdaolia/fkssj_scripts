@@ -952,6 +952,40 @@ def recognize_orders(
                     )
                 )
 
+        # 单商品居中托盘纠偏：宽图标贴于 mid_x 时可能同时擦亮 left_x/right_x 边缘，
+        # 若按双槽位未完整命中（< 2 项）且 mid_x 滑窗直接高置信命中，则归位为单商品居中订单。
+        if (
+            candidate_xs == (spec.left_x, spec.right_x)
+            and len(items_found) < 2
+            and _order_slot_has_icon(frame_bgr, spec.mid_x)
+        ):
+            mid_px = spec.mid_x
+            mid_checked = _order_slot_has_green_check(frame_bgr, mid_px)
+            mid_roi = frame_bgr[298:382, max(0, mid_px - 42) : min(REF_WIN_W, mid_px + 42)]
+            mid_var = "order_checked" if mid_checked else "order_clean"
+            mid_match = icon_store.match_variants(
+                mid_roi,
+                preferred_variants=(mid_var, "order_clean", "order_checked", "board_clean"),
+                core_size=44,
+                min_score=0.78,
+                fallback_upper_variants=("board_clean", "order_clean") if mid_checked else (),
+                fallback_min_score=0.76,
+            )
+            best_existing = max((it.match_score for it in items_found), default=0.0)
+            if mid_match is not None and mid_match.score > best_existing:
+                items_found = [
+                    WorkshopOrderItem(
+                        name=mid_match.name,
+                        level=mid_match.level,
+                        checked=mid_checked,
+                        slot_x=mid_px,
+                        slot_y=cy,
+                        match_score=mid_match.score,
+                        via=f"{mid_match.variant}({mid_match.score:.2f})",
+                    )
+                ]
+                unmatched = []
+
         orders.append(
             WorkshopOrder(
                 tray_index=spec.tray_index,

@@ -1,0 +1,1270 @@
+"""家园工坊纯图形批量执行闭环（批量连点、分层无冲突拖拽、自动交单与满盘死锁，ADR-0028 / Issue #219）。
+
+职责边界：
+- 装配 `#215`（强上下文证明与 Layer A 禁区）、`#216`（单帧纯图形识别、四变体热覆盖模板库与网状格坐标缓存）、
+  `#217`（五大体系合成链字典与目标导向批量合成求解器）为完整的工坊批量执行闭环；
+- 严格遵守独立开关语义（`autoCompose`、`submitOrders`、`staminaReserve`、`useCoins`/`coinLevel`、
+  `useStaminaBottles`/`bottleLevel`），严禁任何卖出/删除或花钻解锁；
+- 区分当圈可恢复跳过（意外模态弹窗、飞币动画过渡）与本轮跨步黑名单（源格未清空拖拽失败对、
+  冷却生成器避让、时间泡泡跳过）；
+- 所有等待统一经 `sleep_preemptible`（支持虚拟时钟注入、50ms 硬中断穿透与软抢占安全让出）。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from typing import Any
+
+import numpy as np
+
+from backend.engine.core.context import TaskExecutionContext
+from backend.engine.core.contracts import ActionEvidence
+from backend.engine.modules.island._homeland_chains import (
+    HomelandChainCatalog,
+    get_default_homeland_chains,
+)
+from backend.engine.modules.island._homeland_daily_free import (
+    _close_homeland_modal,
+    count_empty_board_cells,
+)
+from backend.engine.modules.island._homeland_nav import HOMELAND_MODAL_OUTSIDE_SAFE_PT
+from backend.engine.modules.island._homeland_safety import (
+    ALL_HOMELAND_MODAL_KINDS,
+    HomelandModalKind,
+    homeland_context_click,
+    homeland_context_drag,
+    verify_workshop_frame,
+)
+from backend.engine.modules.island._homeland_solver import (
+    BoardCell as SolverBoardCell,
+    BurstTapAction,
+    Coord,
+    MergeWaveAction,
+    OrderItem as SolverOrderItem,
+    SubmitOrderAction,
+    UseConsumableAction,
+    WorkshopBoardState,
+    WorkshopOrder as SolverWorkshopOrder,
+    WorkshopPlan,
+    WorkshopSolverConfig,
+    plan_next_action,
+)
+from backend.engine.modules.island._homeland_templates import HomelandIconStore
+from backend.engine.modules.island._homeland_vision import (
+    ORDER_TRAY_SPECS,
+    BoardCell as VisionBoardCell,
+    OcrRoiCallable,
+    WorkshopFrameSnapshot,
+    WorkshopOrder as VisionWorkshopOrder,
+    cell_center,
+    detect_modal,
+    detect_ready_order_button,
+    has_cobweb_visual,
+    has_lightning_bolt,
+    inspect_workshop_frame,
+    is_empty_cell,
+    learn_order_slot_once,
+    learn_unknown_cell_once,
+    read_coins,
+    read_detail_bar,
+    read_stamina,
+)
+from backend.engine.modules.island._homeland_web_cache import HomelandCobwebCache
+from backend.engine.modules.island._vision_helpers import (
+    capture_frame,
+    ocr_roi,
+    raise_if_interrupted,
+    sleep_preemptible,
+)
+from backend.vision.ports import CapturedFrame, ForbiddenClickError, OcrLine
+
+# 生成器冷却详情栏识别关键词
+_COOLDOWN_DETAIL_KEYWORDS: tuple[str, ...] = (
+    "冷却",
+    "充能",
+    "恢复",
+    "稍后",
+    "等待",
+    "倒计时",
+    "已用完",
+    "暂时无法",
+)
+
+
+@dataclass(frozen=True)
+class HomelandBatchTimings:
+    """工坊批量闭环实机标定动画等待与循环上限参数（全量经虚拟时钟注入可控）。"""
+
+    burst_tap_interval_s: float = 0.04
+    burst_settle_s: float = 0.50
+    drag_duration_s: float = 0.14
+    drag_steps: int = 8
+    drag_gap_s: float = 0.06
+    merge_wave_settle_s: float = 0.28
+    order_submit_settle_s: float = 1.25
+    flying_coins_retry_s: float = 0.35
+    consumable_settle_s: float = 0.30
+    learn_tap_settle_s: float = 0.20
+    modal_close_settle_s: float = 0.40
+    max_iterations: int = 80
+    max_no_progress_rounds: int = 3
+    max_unknown_learns_per_round: int = 8
+
+
+@dataclass(frozen=True)
+class HomelandBatchResult:
+    """工坊批量闭环阶段结构化产出（供 `homeland.py` 统一收尾与卡片投影消费）。"""
+
+    made_progress: bool = False
+    evidences: tuple[ActionEvidence, ...] = ()
+    preempted: bool = False
+    degraded_reason: str = ""
+    completed_cleanly: bool = True
+    summary: str = ""
+    latest_frame: CapturedFrame | None = None
+    metrics: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class _BatchRunState:
+    cur_frame: CapturedFrame
+    prev_board: dict[Coord, VisionBoardCell] = field(default_factory=dict)
+    last_selected: Coord | None = None
+    failed_merges: set[tuple[Coord, Coord]] = field(default_factory=set)
+    cooldown_generators: set[Coord] = field(default_factory=set)
+    bubble_coords: set[Coord] = field(default_factory=set)
+    learned_unknown_attempted: set[Coord] = field(default_factory=set)
+    learned_order_attempted: set[tuple[int, int, int]] = field(default_factory=set)
+    evidences: list[ActionEvidence] = field(default_factory=list)
+    no_progress_rounds: int = 0
+    latest_stamina: int | None = None
+    latest_coins: int | None = None
+    empty_cells: int = 0
+    orders_submitted: int = 0
+    coins_gained: int = 0
+    merges_completed: int = 0
+    cobwebs_unlocked: int = 0
+    burst_taps_total: int = 0
+    consumables_used_coins: int = 0
+    consumables_used_bottles: int = 0
+    secondary_producers_depleted: int = 0
+    cooldown_generators_avoided: int = 0
+    modals_recovered: int = 0
+    bubbles_skipped: int = 0
+    unknown_cells_learned: int = 0
+    deadlock: bool = False
+    stop_reason: str = ""
+
+    @property
+    def made_progress(self) -> bool:
+        return bool(self.evidences)
+
+    def to_metrics(self) -> dict[str, Any]:
+        return {
+            "latestStamina": self.latest_stamina,
+            "latestCoins": self.latest_coins,
+            "emptyCells": self.empty_cells,
+            "ordersSubmitted": self.orders_submitted,
+            "coinsGained": self.coins_gained,
+            "mergesCompleted": self.merges_completed,
+            "cobwebsUnlocked": self.cobwebs_unlocked,
+            "burstTapsTotal": self.burst_taps_total,
+            "consumablesUsedCoins": self.consumables_used_coins,
+            "consumablesUsedBottles": self.consumables_used_bottles,
+            "secondaryProducersDepleted": self.secondary_producers_depleted,
+            "cooldownGeneratorsAvoided": self.cooldown_generators_avoided,
+            "modalsRecovered": self.modals_recovered,
+            "bubblesSkipped": self.bubbles_skipped,
+            "unknownCellsLearned": self.unknown_cells_learned,
+            "deadlock": self.deadlock,
+            "stopReason": self.stop_reason,
+        }
+
+    def make_result(
+        self,
+        *,
+        preempted: bool = False,
+        degraded_reason: str = "",
+        completed_cleanly: bool = True,
+        stop_reason: str = "",
+    ) -> HomelandBatchResult:
+        if stop_reason:
+            self.stop_reason = stop_reason
+        return HomelandBatchResult(
+            made_progress=self.made_progress,
+            evidences=tuple(self.evidences),
+            preempted=preempted,
+            degraded_reason=degraded_reason,
+            completed_cleanly=completed_cleanly,
+            summary=self.build_summary(),
+            latest_frame=self.cur_frame,
+            metrics=self.to_metrics(),
+        )
+
+    def build_summary(self) -> str:
+        parts: list[str] = []
+        if self.orders_submitted > 0:
+            coin_txt = f"（+{self.coins_gained} 家园币）" if self.coins_gained > 0 else ""
+            parts.append(f"交单 {self.orders_submitted} 单{coin_txt}")
+        if self.merges_completed > 0:
+            parts.append(f"合成 {self.merges_completed} 对")
+        if self.cobwebs_unlocked > 0:
+            parts.append(f"解格 {self.cobwebs_unlocked} 处")
+        if self.burst_taps_total > 0:
+            parts.append(f"连点 {self.burst_taps_total} 下")
+        if self.consumables_used_coins > 0:
+            parts.append(f"收币道具 {self.consumables_used_coins} 个")
+        if self.consumables_used_bottles > 0:
+            parts.append(f"用体力瓶 {self.consumables_used_bottles} 瓶")
+        st_txt = "--" if self.latest_stamina is None else str(self.latest_stamina)
+        cn_txt = "--" if self.latest_coins is None else str(self.latest_coins)
+        tail = f"体力 {st_txt} / 家园币 {cn_txt} / 空位 {self.empty_cells}"
+        if parts:
+            return f"{'、'.join(parts)}（{tail}）"
+        if self.deadlock:
+            return f"棋盘满盘死锁安全撤退（{tail}）"
+        return f"工坊巡检收尾（{tail}）"
+
+
+def _make_ctx_ocr_fn(ctx: TaskExecutionContext, frame: CapturedFrame) -> OcrRoiCallable:
+    def _ocr(_img: np.ndarray, roi: tuple[int, int, int, int], roi_name: str = "") -> list[OcrLine]:
+        return ocr_roi(ctx, frame, roi, roi_name=roi_name)
+
+    return _ocr
+
+
+def _resolve_cobweb_cache(
+    ctx: TaskExecutionContext,
+    provided: HomelandCobwebCache | None,
+) -> HomelandCobwebCache:
+    if provided is not None:
+        return provided
+    sink = getattr(ctx, "sink", None)
+    store = getattr(sink, "store", None) if sink is not None else None
+    account_id = getattr(ctx, "account_id", None)
+    if (
+        store is not None
+        and account_id is not None
+        and callable(getattr(store, "get_homeland_cobweb_cache", None))
+    ):
+        return HomelandCobwebCache(store=store, account_id=int(account_id))
+    return HomelandCobwebCache()
+
+
+def _map_vision_modal_to_safety_kind(kind: str) -> HomelandModalKind:
+    mapping: dict[str, HomelandModalKind] = {
+        "shop": "shop",
+        "stamina": "buy_stamina",
+        "warehouse": "warehouse",
+        "recipe_tree": "order_tree",
+        "help": "help_info",
+    }
+    return mapping.get(kind, "unknown_modal")
+
+
+def _ready_tray_index_from_button(ready_btn: tuple[float, float] | None) -> int | None:
+    if ready_btn is None:
+        return None
+    bx = ready_btn[0]
+    for spec in ORDER_TRAY_SPECS:
+        if spec.x1 - 15 <= bx <= spec.x2 + 15:
+            return spec.tray_index
+    best = min(ORDER_TRAY_SPECS, key=lambda s: abs(bx - (s.x1 + s.x2) / 2.0))
+    return best.tray_index
+
+
+def _mark_diamond_bubble_cells(
+    hazards: tuple[Any, ...],
+    state: _BatchRunState,
+) -> None:
+    for hz in hazards:
+        if getattr(hz, "zone_name", "") != "homeland_diamond_bubble":
+            continue
+        for r in range(9):
+            for c in range(7):
+                cx, cy = cell_center(r, c)
+                if hz.x1 <= cx <= hz.x2 and hz.y1 <= cy <= hz.y2:
+                    if (r, c) not in state.bubble_coords:
+                        state.bubble_coords.add((r, c))
+                        state.bubbles_skipped += 1
+
+
+def _build_solver_state(
+    snap: WorkshopFrameSnapshot,
+    state: _BatchRunState,
+) -> WorkshopBoardState:
+    solver_cells: dict[Coord, SolverBoardCell] = {}
+    if snap.board is not None:
+        for rc, vcell in snap.board.cells.items():
+            if rc in state.bubble_coords or vcell.kind == "BUBBLE":
+                solver_cells[rc] = SolverBoardCell(
+                    row=vcell.row,
+                    col=vcell.col,
+                    kind="BUBBLE",
+                    name=vcell.name,
+                    level=vcell.level,
+                )
+            else:
+                solver_cells[rc] = SolverBoardCell(
+                    row=vcell.row,
+                    col=vcell.col,
+                    kind=vcell.kind,
+                    name=vcell.name,
+                    level=vcell.level,
+                    has_check=vcell.has_check,
+                    has_lightning=vcell.has_lightning,
+                    on_cooldown=(rc in state.cooldown_generators),
+                )
+
+    ready_tray_idx = _ready_tray_index_from_button(snap.ready_order_button)
+    solver_orders: list[SolverWorkshopOrder] = []
+    seen_trays: set[int] = set()
+    for order in snap.orders:
+        seen_trays.add(order.tray_index)
+        items = tuple(
+            SolverOrderItem(name=it.name, level=it.level, checked=it.checked)
+            for it in order.items
+        )
+        solver_orders.append(
+            SolverWorkshopOrder(
+                tray_index=order.tray_index,
+                items=items,
+                reward=order.reward,
+                ready=(ready_tray_idx is not None and order.tray_index == ready_tray_idx),
+            )
+        )
+    if ready_tray_idx is not None and ready_tray_idx not in seen_trays:
+        solver_orders.append(
+            SolverWorkshopOrder(tray_index=ready_tray_idx, items=(), reward=0, ready=True)
+        )
+
+    return WorkshopBoardState(
+        cells=solver_cells,
+        orders=tuple(solver_orders),
+        stamina=snap.stamina,
+        failed_merges=frozenset(state.failed_merges),
+    )
+
+
+def _recover_unexpected_modal(
+    ctx: TaskExecutionContext,
+    state: _BatchRunState,
+    snap: WorkshopFrameSnapshot,
+    *,
+    label_prefix: str,
+) -> tuple[bool, bool]:
+    """安全关闭工坊内意外模态弹窗。返回 `(recovered_to_workshop, preempted)`。"""
+    raise_if_interrupted(ctx)
+    if ctx.should_preempt():
+        return False, True
+
+    safety_kind = _map_vision_modal_to_safety_kind(snap.modal.kind)
+    closed_frame = _close_homeland_modal(
+        ctx,
+        state.cur_frame,
+        modal_kind=safety_kind,
+        close_pt=snap.modal.close_pt,
+        label_prefix=label_prefix,
+    )
+    state.cur_frame = closed_frame
+    state.last_selected = None
+    post_ver = verify_workshop_frame(ctx, closed_frame)
+    post_modal = detect_modal(
+        closed_frame.frame_bgr, ocr_roi_fn=_make_ctx_ocr_fn(ctx, closed_frame)
+    )
+    if post_ver.verified and not post_modal.is_open:
+        state.modals_recovered += 1
+        return True, False
+    return False, False
+
+
+def _learn_single_unknown_cell(
+    ctx: TaskExecutionContext,
+    board_cells: dict[Coord, VisionBoardCell],
+    rc: Coord,
+    state: _BatchRunState,
+    *,
+    icon_store: HomelandIconStore,
+    cobweb_cache: HomelandCobwebCache,
+    timings: HomelandBatchTimings,
+) -> bool:
+    """对单个未知棋盘格或未知网状格执行防双击单点学习。返回是否学习并落盘了新条目。"""
+    frame_holder: list[CapturedFrame] = [state.cur_frame]
+    blocked_as_bubble = False
+
+    def _click_cell(r: int, c: int) -> None:
+        nonlocal blocked_as_bubble
+        cx, cy = cell_center(r, c)
+        try:
+            ok = homeland_context_click(
+                ctx,
+                frame_holder[0],
+                cx,
+                cy,
+                label=f"homeland:batch:learn_cell_{r}_{c}",
+                safe_radius_px=4.0,
+                settle_s=timings.learn_tap_settle_s,
+                action_word="查看棋子",
+            )
+            if not ok:
+                blocked_as_bubble = True
+        except ForbiddenClickError:
+            # 恰好命中钻石泡泡等 Layer A 硬禁区：记作时间/钻石泡泡直接跳过，永不花钻
+            blocked_as_bubble = True
+
+    def _capture_after() -> np.ndarray:
+        nxt = capture_frame(ctx)
+        frame_holder[0] = nxt
+        return nxt.frame_bgr
+
+    def _ocr_latest(
+        _img: np.ndarray,
+        roi: tuple[int, int, int, int],
+        roi_name: str = "",
+    ) -> list[OcrLine]:
+        return ocr_roi(ctx, frame_holder[0], roi, roi_name=roi_name)
+
+    res = learn_unknown_cell_once(
+        state.cur_frame.frame_bgr,
+        board_cells,
+        rc,
+        icon_store=icon_store,
+        cobweb_cache=cobweb_cache,
+        last_selected=state.last_selected,
+        click_cell_fn=_click_cell,
+        capture_frame_fn=_capture_after,
+        ocr_roi_fn=_ocr_latest,
+    )
+    state.cur_frame = frame_holder[0]
+    state.last_selected = res.last_selected
+
+    if blocked_as_bubble or res.cell.kind == "BUBBLE":
+        if rc not in state.bubble_coords:
+            state.bubble_coords.add(rc)
+            state.bubbles_skipped += 1
+        board_cells[rc] = VisionBoardCell(
+            row=rc[0],
+            col=rc[1],
+            kind="BUBBLE",
+            name=res.cell.name,
+            level=res.cell.level,
+            via="bubble_skipped",
+        )
+        return False
+
+    if res.persisted_cobweb or res.persisted_icon_path is not None:
+        state.unknown_cells_learned += 1
+        return True
+    return False
+
+
+def _learn_unknown_cells_if_needed(
+    ctx: TaskExecutionContext,
+    snap: WorkshopFrameSnapshot,
+    state: _BatchRunState,
+    *,
+    icon_store: HomelandIconStore,
+    cobweb_cache: HomelandCobwebCache,
+    timings: HomelandBatchTimings,
+) -> bool:
+    """对单帧未命中的未知网状格与库外图标执行防双击单点学习。返回是否遭遇软抢占。"""
+    if snap.board is None or not snap.board.unknown_coords:
+        return False
+
+    learned_this_round = 0
+    for rc in list(snap.board.unknown_coords):
+        if learned_this_round >= timings.max_unknown_learns_per_round:
+            break
+        if rc in state.bubble_coords or rc in state.learned_unknown_attempted:
+            continue
+        raise_if_interrupted(ctx)
+        if ctx.should_preempt():
+            return True
+
+        state.learned_unknown_attempted.add(rc)
+        if _learn_single_unknown_cell(
+            ctx,
+            snap.board.cells,
+            rc,
+            state,
+            icon_store=icon_store,
+            cobweb_cache=cobweb_cache,
+            timings=timings,
+        ):
+            learned_this_round += 1
+
+    return False
+
+
+def _learn_single_order_slot(
+    ctx: TaskExecutionContext,
+    slot: Any,
+    state: _BatchRunState,
+    *,
+    icon_store: HomelandIconStore,
+    timings: HomelandBatchTimings,
+) -> Any:
+    """单点学习单个未命中订单槽位并关闭合成树弹窗。"""
+    frame_holder: list[CapturedFrame] = [state.cur_frame]
+
+    def _click_pt(x: float, y: float) -> None:
+        allow_modals = (
+            ALL_HOMELAND_MODAL_KINDS
+            if (x, y) == HOMELAND_MODAL_OUTSIDE_SAFE_PT
+            else ()
+        )
+        homeland_context_click(
+            ctx,
+            frame_holder[0],
+            x,
+            y,
+            label=f"homeland:batch:learn_order_{slot.tray_index}",
+            allow_modal_kinds=allow_modals,
+            safe_radius_px=4.0,
+            settle_s=timings.learn_tap_settle_s,
+            action_word="查看订单",
+        )
+
+    def _cap_bgr() -> np.ndarray:
+        nxt = capture_frame(ctx)
+        frame_holder[0] = nxt
+        return nxt.frame_bgr
+
+    def _ocr_latest(
+        _img: np.ndarray,
+        roi: tuple[int, int, int, int],
+        roi_name: str = "",
+    ) -> list[OcrLine]:
+        return ocr_roi(ctx, frame_holder[0], roi, roi_name=roi_name)
+
+    learned = learn_order_slot_once(
+        state.cur_frame.frame_bgr,
+        slot,
+        icon_store=icon_store,
+        click_pt_fn=_click_pt,
+        capture_frame_fn=_cap_bgr,
+        ocr_roi_fn=_ocr_latest,
+    )
+    state.cur_frame = capture_frame(ctx)
+    state.last_selected = None
+    return learned
+
+
+def _learn_unmatched_orders_if_needed(
+    ctx: TaskExecutionContext,
+    snap: WorkshopFrameSnapshot,
+    state: _BatchRunState,
+    *,
+    icon_store: HomelandIconStore,
+    timings: HomelandBatchTimings,
+) -> tuple[tuple[VisionWorkshopOrder, ...], bool]:
+    """按需单点学习库外未知订单槽位并落盘热覆盖变体。返回 `(updated_orders, preempted)`。"""
+    if snap.ready_order_button is not None:
+        return snap.orders, False
+
+    updated_orders: list[VisionWorkshopOrder] = []
+    for order in snap.orders:
+        if not order.unmatched_slots:
+            updated_orders.append(order)
+            continue
+        new_items = list(order.items)
+        rem_unmatched = []
+        for slot in order.unmatched_slots:
+            slot_key = (slot.tray_index, slot.slot_x, slot.slot_y)
+            if slot_key in state.learned_order_attempted:
+                rem_unmatched.append(slot)
+                continue
+            raise_if_interrupted(ctx)
+            if ctx.should_preempt():
+                return tuple(updated_orders), True
+            state.learned_order_attempted.add(slot_key)
+            learned = _learn_single_order_slot(
+                ctx,
+                slot,
+                state,
+                icon_store=icon_store,
+                timings=timings,
+            )
+            if learned is not None:
+                new_items.append(learned)
+            else:
+                rem_unmatched.append(slot)
+        updated_orders.append(
+            VisionWorkshopOrder(
+                tray_index=order.tray_index,
+                reward=order.reward,
+                items=tuple(new_items),
+                unmatched_slots=tuple(rem_unmatched),
+            )
+        )
+    return tuple(updated_orders), False
+
+
+def _execute_submit_order(
+    ctx: TaskExecutionContext,
+    snap: WorkshopFrameSnapshot,
+    action: SubmitOrderAction,
+    state: _BatchRunState,
+    *,
+    timings: HomelandBatchTimings,
+) -> tuple[bool, bool]:
+    """点击绿色「完成」交单，等待飞币动画散去并正交验真家园币增长。返回 `(progressed, preempted)`。"""
+    btn = snap.ready_order_button
+    if btn is None:
+        return False, False
+
+    coins_before = snap.coins
+    clicked = homeland_context_click(
+        ctx,
+        state.cur_frame,
+        btn[0],
+        btn[1],
+        label=f"homeland:batch:submit_order_tray{action.tray_index}",
+        safe_radius_px=6.0,
+        settle_s=0.0,
+        action_word="完成",
+    )
+    if not clicked:
+        return False, False
+
+    if sleep_preemptible(ctx, timings.order_submit_settle_s):
+        return False, True
+
+    after_frame = capture_frame(ctx)
+    after_ocr = _make_ctx_ocr_fn(ctx, after_frame)
+    coins_after = read_coins(after_frame.frame_bgr, ocr_roi_fn=after_ocr)
+    ready_after = detect_ready_order_button(after_frame.frame_bgr, ocr_roi_fn=after_ocr)
+
+    # 若交单后家园币尚未跳涨且按钮仍在，给一次飞币补稳窗口
+    if (
+        coins_before is not None
+        and coins_after is not None
+        and coins_after <= coins_before
+        and ready_after is not None
+    ):
+        if sleep_preemptible(ctx, timings.flying_coins_retry_s):
+            return False, True
+        after_frame = capture_frame(ctx)
+        after_ocr = _make_ctx_ocr_fn(ctx, after_frame)
+        coins_after = read_coins(after_frame.frame_bgr, ocr_roi_fn=after_ocr)
+        ready_after = detect_ready_order_button(after_frame.frame_bgr, ocr_roi_fn=after_ocr)
+
+    state.cur_frame = after_frame
+    state.last_selected = None
+    state.prev_board = {}
+
+    if coins_after is not None:
+        state.latest_coins = coins_after
+
+    coin_delta = 0
+    coins_increased = False
+    if coins_before is not None and coins_after is not None:
+        coin_delta = max(0, coins_after - coins_before)
+        coins_increased = coins_after > coins_before
+
+    btn_cleared = ready_after is None or (
+        abs(ready_after[0] - btn[0]) > 40.0 or abs(ready_after[1] - btn[1]) > 30.0
+    )
+    verified = coins_increased or (coins_before is None and btn_cleared)
+    if not verified:
+        return False, False
+
+    state.orders_submitted += 1
+    state.coins_gained += coin_delta
+    state.evidences.append(
+        ActionEvidence(
+            kind="homeland_order_submit",
+            summary=f"提交工坊订单槽位 {action.tray_index}（家园币 {coins_before} -> {coins_after}）",
+            before=str(coins_before),
+            after=str(coins_after),
+            delta=max(1, coin_delta),
+            frame_id=after_frame.frame_id,
+        )
+    )
+    return True, False
+
+
+def _execute_use_consumable(
+    ctx: TaskExecutionContext,
+    snap: WorkshopFrameSnapshot,
+    action: UseConsumableAction,
+    state: _BatchRunState,
+    *,
+    solver_cfg: WorkshopSolverConfig,
+    timings: HomelandBatchTimings,
+) -> tuple[bool, bool]:
+    """合规收集家园币或体力瓶（体力瓶严守当前体力 < 200 逐瓶点击并复核）。"""
+    if action.consumable_kind == "stamina_bottle":
+        if (
+            not solver_cfg.use_stamina_bottles
+            or action.level < solver_cfg.bottle_level
+            or snap.stamina is None
+            or snap.stamina >= solver_cfg.stamina_use_threshold
+        ):
+            return False, False
+    elif action.consumable_kind == "coin":
+        if not solver_cfg.use_coins or action.level < solver_cfg.coin_level:
+            return False, False
+
+    r, c = action.coord
+    cx, cy = cell_center(r, c)
+    coins_before = snap.coins
+    stamina_before = snap.stamina
+
+    # 兼容“单击即收集”与“未选中首点选中→二点收集”两种实机行为，绝不多点空位
+    after_frame = state.cur_frame
+    verified = False
+    coins_after = coins_before
+    stamina_after = stamina_before
+
+    for tap_try in range(2):
+        raise_if_interrupted(ctx)
+        if ctx.should_preempt():
+            return False, True
+        if tap_try == 1 and action.consumable_kind == "stamina_bottle":
+            if stamina_after is not None and stamina_after >= solver_cfg.stamina_use_threshold:
+                break
+
+        clicked = homeland_context_click(
+            ctx,
+            after_frame,
+            cx,
+            cy,
+            label=f"homeland:batch:use_{action.consumable_kind}_{r}_{c}_{tap_try + 1}",
+            safe_radius_px=6.0,
+            settle_s=0.0,
+            action_word="收集道具",
+        )
+        if not clicked:
+            break
+        if sleep_preemptible(ctx, timings.consumable_settle_s):
+            return False, True
+
+        after_frame = capture_frame(ctx)
+        after_ocr = _make_ctx_ocr_fn(ctx, after_frame)
+        cell_emptied = is_empty_cell(after_frame.frame_bgr, r, c)
+        coins_after = read_coins(after_frame.frame_bgr, ocr_roi_fn=after_ocr)
+        stamina_after = read_stamina(after_frame.frame_bgr, ocr_roi_fn=after_ocr)
+        if action.consumable_kind == "coin":
+            verified = (
+                coins_before is not None and coins_after is not None and coins_after > coins_before
+            ) or cell_emptied
+        else:
+            verified = (
+                stamina_before is not None
+                and stamina_after is not None
+                and stamina_after > stamina_before
+            ) or cell_emptied
+        if verified:
+            break
+
+    state.cur_frame = after_frame
+    state.last_selected = None if verified else action.coord
+    if coins_after is not None:
+        state.latest_coins = coins_after
+    if stamina_after is not None:
+        state.latest_stamina = stamina_after
+
+    if not verified:
+        return False, False
+
+    if action.consumable_kind == "coin":
+        gain = (
+            max(0, coins_after - coins_before)
+            if coins_before is not None and coins_after is not None
+            else 0
+        )
+        state.consumables_used_coins += 1
+        state.coins_gained += gain
+        state.evidences.append(
+            ActionEvidence(
+                kind="homeland_use_coin",
+                summary=f"收集 {action.name}(Lv{action.level})，家园币 {coins_before} -> {coins_after}",
+                before=str(coins_before),
+                after=str(coins_after),
+                delta=max(1, gain),
+                frame_id=after_frame.frame_id,
+            )
+        )
+    else:
+        gain = (
+            max(0, stamina_after - stamina_before)
+            if stamina_before is not None and stamina_after is not None
+            else 0
+        )
+        state.consumables_used_bottles += 1
+        state.evidences.append(
+            ActionEvidence(
+                kind="homeland_use_stamina_bottle",
+                summary=f"使用 {action.name}(Lv{action.level})，工坊体力 {stamina_before} -> {stamina_after}",
+                before=str(stamina_before),
+                after=str(stamina_after),
+                delta=max(1, gain),
+                frame_id=after_frame.frame_id,
+            )
+        )
+    state.prev_board.pop(action.coord, None)
+    return True, False
+
+
+def _execute_merge_wave(
+    ctx: TaskExecutionContext,
+    action: MergeWaveAction,
+    state: _BatchRunState,
+    *,
+    cobweb_cache: HomelandCobwebCache,
+    timings: HomelandBatchTimings,
+) -> tuple[bool, bool]:
+    """执行单波次严格互不重叠高速拖拽，并正交验真每个源格清空（未清空失败对拉入本轮黑名单）。"""
+    executed_steps = []
+    for step in action.steps:
+        raise_if_interrupted(ctx)
+        if ctx.should_preempt():
+            return False, True
+        sx, sy = cell_center(*step.src)
+        dx, dy = cell_center(*step.dst)
+        try:
+            dragged = homeland_context_drag(
+                ctx,
+                state.cur_frame,
+                sx,
+                sy,
+                dx,
+                dy,
+                label=f"homeland:batch:merge_{step.src[0]}_{step.src[1]}_to_{step.dst[0]}_{step.dst[1]}",
+                duration_s=timings.drag_duration_s,
+                steps=timings.drag_steps,
+                settle_s=timings.drag_gap_s,
+                action_word="drag_merge",
+            )
+        except ForbiddenClickError:
+            dragged = False
+        if dragged:
+            executed_steps.append(step)
+        else:
+            state.failed_merges.add((step.src, step.dst))
+            if not step.unlocks_cobweb:
+                state.failed_merges.add((step.dst, step.src))
+
+    if not executed_steps:
+        return False, False
+
+    if sleep_preemptible(ctx, timings.merge_wave_settle_s):
+        return False, True
+
+    after_frame = capture_frame(ctx)
+    state.cur_frame = after_frame
+    state.last_selected = None
+
+    ok_merges = 0
+    ok_unlocks = 0
+    for step in executed_steps:
+        src_emptied = is_empty_cell(after_frame.frame_bgr, step.src[0], step.src[1])
+        if src_emptied:
+            ok_merges += 1
+            state.prev_board.pop(step.src, None)
+            state.prev_board.pop(step.dst, None)
+            if step.unlocks_cobweb or (
+                step.dst in cobweb_cache
+                and not has_cobweb_visual(after_frame.frame_bgr, step.dst[0], step.dst[1])
+            ):
+                if step.unlocks_cobweb:
+                    ok_unlocks += 1
+                cobweb_cache.remove(*step.dst)
+        else:
+            # 源格未清空 -> 合并失败，拉入本轮失败黑名单避免无限重复拖拽
+            state.failed_merges.add((step.src, step.dst))
+            if not step.unlocks_cobweb:
+                state.failed_merges.add((step.dst, step.src))
+
+    if ok_merges <= 0:
+        return False, False
+
+    state.merges_completed += ok_merges
+    state.cobwebs_unlocked += ok_unlocks
+    state.evidences.append(
+        ActionEvidence(
+            kind="homeland_merge_wave",
+            summary=f"分层无冲突拖拽合并 {ok_merges}/{len(executed_steps)} 对（解锁网状格 {ok_unlocks} 处）",
+            before=f"wave_size={len(executed_steps)}",
+            after=f"merged={ok_merges},unlocked={ok_unlocks}",
+            delta=ok_merges,
+            frame_id=after_frame.frame_id,
+        )
+    )
+    return True, False
+
+
+def _detect_generator_cooldown_after_dry_burst(
+    ctx: TaskExecutionContext,
+    after_frame: CapturedFrame,
+    producer_coord: Coord,
+    *,
+    timings: HomelandBatchTimings,
+) -> tuple[bool, CapturedFrame]:
+    """连点既未耗体又未产出时，读取或单点复核底部详情栏以判定生成器是否处于冷却态。"""
+    pr, pc = producer_coord
+    detail = read_detail_bar(
+        after_frame.frame_bgr, ocr_roi_fn=_make_ctx_ocr_fn(ctx, after_frame)
+    )
+    check_frame = after_frame
+    if not detail.name and not detail.description:
+        px, py = cell_center(pr, pc)
+        clicked = homeland_context_click(
+            ctx,
+            after_frame,
+            px,
+            py,
+            label=f"homeland:batch:inspect_cooldown_{pr}_{pc}",
+            safe_radius_px=4.0,
+            settle_s=timings.learn_tap_settle_s,
+            action_word="查看冷却",
+        )
+        if clicked:
+            check_frame = capture_frame(ctx)
+            detail = read_detail_bar(
+                check_frame.frame_bgr, ocr_roi_fn=_make_ctx_ocr_fn(ctx, check_frame)
+            )
+
+    text_blob = f"{detail.raw_title} {detail.description}"
+    has_cd_kw = any(kw in text_blob for kw in _COOLDOWN_DETAIL_KEYWORDS)
+    no_lightning = not has_lightning_bolt(check_frame.frame_bgr, pr, pc)
+    return (has_cd_kw or no_lightning), check_frame
+
+
+def _execute_burst_tap(
+    ctx: TaskExecutionContext,
+    snap: WorkshopFrameSnapshot,
+    action: BurstTapAction,
+    state: _BatchRunState,
+    *,
+    timings: HomelandBatchTimings,
+) -> tuple[bool, bool]:
+    """按规划快速连点生成器 K 下，等待落位动画，并处理耗尽消失、意外弹窗与冷却避让。"""
+    pr, pc = action.producer_coord
+    px, py = cell_center(pr, pc)
+    stamina_before = snap.stamina
+    empty_before = state.empty_cells
+
+    taps_sent = 0
+    for tap_idx in range(action.taps):
+        raise_if_interrupted(ctx)
+        if ctx.should_preempt():
+            return False, True
+        try:
+            clicked = homeland_context_click(
+                ctx,
+                state.cur_frame,
+                px,
+                py,
+                label=f"homeland:batch:burst_{pr}_{pc}_{tap_idx + 1}",
+                safe_radius_px=6.0,
+                settle_s=timings.burst_tap_interval_s,
+                action_word="产出",
+            )
+        except ForbiddenClickError:
+            state.cooldown_generators.add((pr, pc))
+            break
+        if not clicked:
+            break
+        taps_sent += 1
+
+    if taps_sent <= 0:
+        return False, False
+
+    if sleep_preemptible(ctx, timings.burst_settle_s):
+        return False, True
+
+    after_frame = capture_frame(ctx)
+    state.cur_frame = after_frame
+
+    # 连点期间若弹出意外模态弹窗（体力不足/系统提示等），先安全关窗再重读状态
+    modal_interrupted = False
+    post_modal = detect_modal(
+        after_frame.frame_bgr, ocr_roi_fn=_make_ctx_ocr_fn(ctx, after_frame)
+    )
+    if post_modal.is_open:
+        modal_interrupted = True
+        modal_snap = WorkshopFrameSnapshot(
+            in_workshop=True,
+            has_warehouse_anchor=True,
+            has_shelter_anchor=True,
+            stamina=stamina_before,
+            coins=state.latest_coins,
+            ready_order_button=None,
+            flying_coins_active=False,
+            modal=post_modal,
+            board=None,
+            orders=(),
+        )
+        recovered, preempted = _recover_unexpected_modal(
+            ctx,
+            state,
+            modal_snap,
+            label_prefix="homeland:batch:burst_modal_recover",
+        )
+        if preempted:
+            return False, True
+        if recovered:
+            after_frame = state.cur_frame
+
+    after_ocr = _make_ctx_ocr_fn(ctx, after_frame)
+    stamina_after = read_stamina(after_frame.frame_bgr, ocr_roi_fn=after_ocr)
+    empty_after = count_empty_board_cells(after_frame.frame_bgr)
+    producer_emptied = is_empty_cell(after_frame.frame_bgr, pr, pc)
+
+    if stamina_after is not None:
+        state.latest_stamina = stamina_after
+    state.empty_cells = empty_after
+
+    stamina_spent = (
+        max(0, stamina_before - stamina_after)
+        if stamina_before is not None and stamina_after is not None
+        else 0
+    )
+    cells_filled = max(0, empty_before - empty_after)
+
+    if producer_emptied:
+        # 次级生成器（如 5 级海水过滤器）耗尽消失：立即移除盘面记录以便求解器切换打捞网补造
+        state.prev_board.pop((pr, pc), None)
+        state.secondary_producers_depleted += 1
+        state.last_selected = None
+    else:
+        state.last_selected = (pr, pc)
+
+    if stamina_spent > 0 or cells_filled > 0 or producer_emptied:
+        state.burst_taps_total += taps_sent
+        state.evidences.append(
+            ActionEvidence(
+                kind="homeland_burst_tap",
+                summary=(
+                    f"批量连点 {action.producer_name} {taps_sent} 下"
+                    f"（耗体 {stamina_spent}，产出 {cells_filled} 格"
+                    f"{'，生成器耗尽消失' if producer_emptied else ''}）"
+                ),
+                before=f"stamina={stamina_before},empty={empty_before}",
+                after=f"stamina={stamina_after},empty={empty_after}",
+                delta=max(1, cells_filled, stamina_spent),
+                frame_id=after_frame.frame_id,
+            )
+        )
+        return True, False
+
+    # 连点期间若被意外模态弹窗遮挡，仅当圈关闭恢复重试，严禁误把生成器拉入本轮冷却集合
+    if modal_interrupted:
+        return True, False
+
+    # 连点既未耗体又未产出 -> 读详情栏判定生成器冷却并临时加入本轮 cooldown_generators 避让
+    is_cd, check_frame = _detect_generator_cooldown_after_dry_burst(
+        ctx, after_frame, (pr, pc), timings=timings
+    )
+    state.cur_frame = check_frame
+    if is_cd:
+        if (pr, pc) not in state.cooldown_generators:
+            state.cooldown_generators.add((pr, pc))
+            state.cooldown_generators_avoided += 1
+        return True, False  # 已识别冷却避让，不算无进展卡死，允许下轮立刻切换其他生成器
+
+    return False, False
+
+
+def _build_solver_config(settings: Any) -> WorkshopSolverConfig:
+    return WorkshopSolverConfig(
+        auto_compose=bool(getattr(settings, "auto_compose", False)),
+        stamina_reserve=int(getattr(settings, "stamina_reserve", 0)),
+        submit_orders=bool(getattr(settings, "submit_orders", False)),
+        use_stamina_bottles=bool(getattr(settings, "use_stamina_bottles", False)),
+        bottle_level=int(getattr(settings, "bottle_level", 5)),
+        use_coins=bool(getattr(settings, "use_coins", False)),
+        coin_level=int(getattr(settings, "coin_level", 5)),
+    )
+
+
+def _dispatch_plan(
+    ctx: TaskExecutionContext,
+    snap: WorkshopFrameSnapshot,
+    plan: WorkshopPlan,
+    state: _BatchRunState,
+    *,
+    solver_cfg: WorkshopSolverConfig,
+    cobweb_cache: HomelandCobwebCache,
+    timings: HomelandBatchTimings,
+) -> tuple[bool, bool]:
+    if plan.kind == "submit_order" and plan.submit_order is not None:
+        return _execute_submit_order(ctx, snap, plan.submit_order, state, timings=timings)
+    if plan.kind == "use_consumable" and plan.use_consumable is not None:
+        return _execute_use_consumable(
+            ctx,
+            snap,
+            plan.use_consumable,
+            state,
+            solver_cfg=solver_cfg,
+            timings=timings,
+        )
+    if plan.kind == "merge_wave" and plan.merge_wave is not None:
+        return _execute_merge_wave(
+            ctx,
+            plan.merge_wave,
+            state,
+            cobweb_cache=cobweb_cache,
+            timings=timings,
+        )
+    if plan.kind == "burst_tap" and plan.burst_tap is not None:
+        return _execute_burst_tap(ctx, snap, plan.burst_tap, state, timings=timings)
+    return False, False
+
+
+async def run_homeland_workshop_batch_phase(
+    ctx: TaskExecutionContext,
+    *,
+    frame: CapturedFrame,
+    settings: Any,
+    icon_store: HomelandIconStore | None = None,
+    cobweb_cache: HomelandCobwebCache | None = None,
+    catalog: HomelandChainCatalog | None = None,
+    timings: HomelandBatchTimings | None = None,
+) -> HomelandBatchResult:
+    """运行家园工坊纯图形批量执行全闭环，返回结构化结果与运行摘要指标。"""
+    raise_if_interrupted(ctx)
+    if ctx.should_preempt():
+        return HomelandBatchResult(preempted=True, completed_cleanly=False, latest_frame=frame)
+
+    eff_store = icon_store if icon_store is not None else HomelandIconStore()
+    eff_cache = _resolve_cobweb_cache(ctx, cobweb_cache)
+    eff_catalog = catalog if catalog is not None else get_default_homeland_chains()
+    eff_timings = timings if timings is not None else HomelandBatchTimings()
+    solver_cfg = _build_solver_config(settings)
+
+    state = _BatchRunState(cur_frame=frame)
+
+    for _iter_idx in range(eff_timings.max_iterations):
+        raise_if_interrupted(ctx)
+        if ctx.should_preempt():
+            return state.make_result(preempted=True, completed_cleanly=False, stop_reason="preempted")
+
+        # 1. 刷新工坊双锚点 + Layer A 公告板 + 单帧纯图形快照
+        ver = verify_workshop_frame(
+            ctx, state.cur_frame, allow_modal_kinds=ALL_HOMELAND_MODAL_KINDS
+        )
+        _mark_diamond_bubble_cells(ver.hazards, state)
+
+        snap = inspect_workshop_frame(
+            state.cur_frame.frame_bgr,
+            icon_store=eff_store,
+            ocr_roi_fn=_make_ctx_ocr_fn(ctx, state.cur_frame),
+            cobweb_cache=eff_cache,
+            prev_board=state.prev_board,
+            include_board=True,
+            include_orders=True,
+        )
+        if snap.stamina is not None:
+            state.latest_stamina = snap.stamina
+        if snap.coins is not None:
+            state.latest_coins = snap.coins
+
+        # 2. 意外模态弹窗恢复（安全关闭并重读体力与门禁）
+        if snap.modal.is_open or ver.modal_open:
+            recovered, preempted = _recover_unexpected_modal(
+                ctx, state, snap, label_prefix="homeland:batch:unexpected_modal"
+            )
+            if preempted:
+                return state.make_result(preempted=True, completed_cleanly=False, stop_reason="preempted")
+            if recovered:
+                continue
+            return state.make_result(
+                degraded_reason="家园工坊意外模态弹窗无法关闭（已终止本轮操作等待规范撤退）",
+                completed_cleanly=False,
+                stop_reason="modal_stuck",
+            )
+
+        # 3. 意外离场检查（未通过双锚点验真）
+        if not ver.verified:
+            return state.make_result(
+                degraded_reason=f"家园工坊双锚点失配（reasons={','.join(ver.reasons)}）",
+                completed_cleanly=False,
+                stop_reason="lost_workshop_anchors",
+            )
+
+        # 4. 蓝色飞币粒子动画残留期等待后再稳定扫描
+        if snap.flying_coins_active:
+            if sleep_preemptible(ctx, eff_timings.flying_coins_retry_s):
+                return state.make_result(preempted=True, completed_cleanly=False, stop_reason="preempted")
+            state.cur_frame = capture_frame(ctx)
+            continue
+
+        # 5. 更新空位计数与网状格解锁记录
+        if snap.board is not None:
+            state.empty_cells = sum(
+                1 for cell in snap.board.cells.values() if cell.kind == "EMPTY"
+            )
+            state.cobwebs_unlocked += len(snap.board.unlocked_cobweb_coords)
+            if not (solver_cfg.submit_orders and snap.ready_order_button is not None):
+                if _learn_unknown_cells_if_needed(
+                    ctx,
+                    snap,
+                    state,
+                    icon_store=eff_store,
+                    cobweb_cache=eff_cache,
+                    timings=eff_timings,
+                ):
+                    return state.make_result(preempted=True, completed_cleanly=False, stop_reason="preempted")
+            state.prev_board = dict(snap.board.cells)
+
+        # 6. 按需学习未命中订单槽位
+        if solver_cfg.auto_compose and any(o.unmatched_slots for o in snap.orders):
+            updated_orders, preempted = _learn_unmatched_orders_if_needed(
+                ctx, snap, state, icon_store=eff_store, timings=eff_timings
+            )
+            if preempted:
+                return state.make_result(preempted=True, completed_cleanly=False, stop_reason="preempted")
+            snap.orders = updated_orders
+
+        # 7. 纯领域求解下一步动作
+        board_state = _build_solver_state(snap, state)
+        plan = plan_next_action(board_state, solver_cfg, catalog=eff_catalog)
+
+        if plan.kind == "deadlock":
+            state.deadlock = True
+            return state.make_result(
+                degraded_reason=(
+                    "家园工坊满盘死锁（0 空位且无可合对、无可交单、无合规可用道具；"
+                    "严禁卖出/删除任何棋子，已规范撤退并局部降级）"
+                ),
+                completed_cleanly=True,
+                stop_reason="deadlock",
+            )
+
+        if plan.kind == "noop":
+            return state.make_result(
+                completed_cleanly=True,
+                stop_reason=(plan.noop.reason if plan.noop is not None else "noop"),
+            )
+
+        progressed, preempted = _dispatch_plan(
+            ctx,
+            snap,
+            plan,
+            state,
+            solver_cfg=solver_cfg,
+            cobweb_cache=eff_cache,
+            timings=eff_timings,
+        )
+        if preempted:
+            return state.make_result(preempted=True, completed_cleanly=False, stop_reason="preempted")
+
+        if progressed:
+            state.no_progress_rounds = 0
+        else:
+            state.no_progress_rounds += 1
+            if state.no_progress_rounds >= eff_timings.max_no_progress_rounds:
+                return state.make_result(completed_cleanly=True, stop_reason="no_progress_cap")
+
+    return state.make_result(completed_cleanly=True, stop_reason="max_iterations_reached")
+
+
+__all__ = [
+    "HomelandBatchResult",
+    "HomelandBatchTimings",
+    "run_homeland_workshop_batch_phase",
+]
