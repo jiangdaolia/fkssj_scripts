@@ -39,12 +39,18 @@ from backend.engine.core.contracts import (
     WithdrawReason,
 )
 from backend.engine.mock_engine import SHANGHAI_TZ
+from backend.engine.modules.island._homeland_batch import (
+    HomelandBatchTimings,
+    run_homeland_workshop_batch_phase,
+)
 from backend.engine.modules.island._homeland_daily_free import run_homeland_daily_free_phase
 from backend.engine.modules.island._homeland_nav import (
     enter_homeland_workshop,
     withdraw_from_homeland_workshop,
 )
 from backend.engine.modules.island._homeland_safety import verify_workshop_frame
+from backend.engine.modules.island._homeland_templates import HomelandIconStore
+from backend.engine.modules.island._homeland_web_cache import HomelandCobwebCache
 from backend.engine.modules.island._supply_helpers import live_now_ms
 from backend.engine.modules.island._vision_helpers import capture_frame, raise_if_interrupted
 from backend.vision.ports import CapturedFrame
@@ -264,10 +270,16 @@ class IslandHomelandWorkshopTask(BaseAutonomousTask):
         module_id: str = HOMELAND_MODULE_ID,
         daily_free_hook: HomelandPhaseHook | None = None,
         workshop_batch_hook: HomelandPhaseHook | None = None,
+        icon_store: HomelandIconStore | None = None,
+        cobweb_cache: HomelandCobwebCache | None = None,
+        batch_timings: HomelandBatchTimings | None = None,
     ) -> None:
         self._module_id = module_id
         self._daily_free_hook = daily_free_hook
         self._workshop_batch_hook = workshop_batch_hook
+        self._icon_store = icon_store
+        self._cobweb_cache = cobweb_cache
+        self._batch_timings = batch_timings
 
     def evaluate_eligibility(self, view: EligibilityView) -> TaskEligibility:
         if not is_homeland_workshop_enabled(view):
@@ -329,15 +341,29 @@ class IslandHomelandWorkshopTask(BaseAutonomousTask):
         settings: HomelandWorkshopSettings,
         session: Mapping[str, Any],
     ) -> HomelandPhaseOutcome:
-        """`#219` 批量连点、分层无冲突拖拽、自动交单与满盘死锁处理生命周期钩子（本骨架默认安全巡检）。"""
+        """`#219` 批量连点、分层无冲突拖拽、自动交单与满盘死锁处理全闭环阶段。"""
         raise_if_interrupted(ctx)
         if self._workshop_batch_hook is not None:
             return await self._workshop_batch_hook(ctx, frame, settings, session)
+        if self._icon_store is None:
+            self._icon_store = HomelandIconStore()
+        res = await run_homeland_workshop_batch_phase(
+            ctx,
+            frame=frame,
+            settings=settings,
+            icon_store=self._icon_store,
+            cobweb_cache=self._cobweb_cache,
+            timings=self._batch_timings,
+        )
         return HomelandPhaseOutcome(
-            made_progress=False,
-            completed_cleanly=True,
-            latest_frame=frame,
-            summary="家园工坊已验真就绪，当前无可执行的批量合成或交单动作",
+            made_progress=res.made_progress,
+            evidences=res.evidences,
+            preempted=res.preempted,
+            degraded_reason=res.degraded_reason,
+            completed_cleanly=res.completed_cleanly,
+            summary=res.summary,
+            latest_frame=res.latest_frame,
+            metrics=res.metrics,
         )
 
     async def execute(
@@ -399,13 +425,14 @@ class IslandHomelandWorkshopTask(BaseAutonomousTask):
                 made_progress=daily_out.made_progress,
             )
         if daily_out.degraded_reason:
-            return self._build_degraded_draft(
+            return await self._build_degraded_draft(
                 ctx,
                 settings=settings,
                 reason=daily_out.degraded_reason,
                 evidences=evidences,
                 metrics=merged_metrics,
                 made_progress=daily_out.made_progress,
+                completed_cleanly=False,
             )
 
         # 阶段 2：工坊批量连点、分层无冲突拖拽与自动交单（#219 钩子）
@@ -427,13 +454,16 @@ class IslandHomelandWorkshopTask(BaseAutonomousTask):
                 made_progress=made_progress,
             )
         if batch_out.degraded_reason:
-            return self._build_degraded_draft(
+            return await self._build_degraded_draft(
                 ctx,
                 settings=settings,
                 reason=batch_out.degraded_reason,
                 evidences=evidences,
                 metrics=merged_metrics,
                 made_progress=made_progress,
+                completed_cleanly=bool(
+                    daily_out.completed_cleanly and batch_out.completed_cleanly
+                ),
             )
 
         completed_cleanly = bool(daily_out.completed_cleanly and batch_out.completed_cleanly)
@@ -474,7 +504,7 @@ class IslandHomelandWorkshopTask(BaseAutonomousTask):
             action_evidences=tuple(evidences),
         )
 
-    def _build_degraded_draft(
+    async def _build_degraded_draft(
         self,
         ctx: TaskExecutionContext,
         *,
@@ -483,24 +513,55 @@ class IslandHomelandWorkshopTask(BaseAutonomousTask):
         evidences: list[ActionEvidence],
         metrics: Mapping[str, Any],
         made_progress: bool = False,
+        completed_cleanly: bool = False,
     ) -> TaskExecutionDraft:
-        # 发生可恢复异常导致局部任务降级：不推进 10 小时冷却，投射卡片告警
+        # 满盘死锁合法退出（completed_cleanly=True）须写入 completed_at + 10h 并上报摘要告警；
+        # 中途可恢复异常（completed_cleanly=False）严禁提前推进 10 小时周期。
+        now_ms = live_now_ms(ctx)
+        next_due_ms: int | None = None
+        if completed_cleanly:
+            next_due_ms = compute_homeland_workshop_next_due_ms(now_ms)
+            await persist_homeland_workshop_cooldown(
+                ctx,
+                module_id=self._module_id,
+                next_due_at_ms=next_due_ms,
+            )
+
         ctx.set_module_output(
             HOMELAND_OUTPUT_KEY,
             HomelandWorkshopResult(
                 enabled=settings.enabled,
                 verified=True,
                 made_progress=made_progress,
-                completed_cleanly=False,
+                completed_cleanly=completed_cleanly,
                 degraded_reason=reason,
+                next_due_at_ms=next_due_ms,
+                completed_at_ms=now_ms if completed_cleanly else None,
                 summary=reason,
                 metrics=dict(metrics),
             ),
         )
+        event: TaskEventContribution | None = None
+        if completed_cleanly:
+            event = TaskEventContribution(
+                module="家园工坊",
+                title="家园工坊满盘死锁安全撤退",
+                desc=(
+                    f"{reason}（下次唤醒 {_format_shanghai_time(next_due_ms)}）"
+                    if next_due_ms
+                    else reason
+                ),
+                status="warning",
+                meta={
+                    "nextDueAtMs": next_due_ms,
+                    **dict(metrics),
+                },
+            )
         return TaskExecutionDraft.degraded(
             reason,
             claimed_made_progress=made_progress,
             action_evidences=tuple(evidences),
+            event=event,
         )
 
     async def finalize_workshop_cycle(
@@ -659,11 +720,45 @@ class IslandHomelandModule(BaseGameplayModule):
             )
             alert = None
 
+        metrics = dict(result.metrics) if result is not None else {}
         kv_items = [
-            {"label": "家园工坊", "value": "休眠冷却" if in_cooldown else ("局部降级" if alert else "就绪")},
+            {"label": "家园工坊", "value": "局部降级" if alert else ("休眠冷却" if in_cooldown else "就绪")},
             {"label": "固定周期", "value": f"{HOMELAND_WORKSHOP_INTERVAL_HOURS} 小时持久化"},
             {"label": "下次唤醒", "value": _format_shanghai_time(next_due_ms)},
         ]
+        if "latestStamina" in metrics or "latestCoins" in metrics:
+            st_val = metrics.get("latestStamina")
+            cn_val = metrics.get("latestCoins")
+            kv_items.append(
+                {
+                    "label": "工坊体力",
+                    "value": "--" if st_val is None else str(st_val),
+                }
+            )
+            kv_items.append(
+                {
+                    "label": "家园币",
+                    "value": "--" if cn_val is None else str(cn_val),
+                }
+            )
+        if "ordersSubmitted" in metrics or "mergesCompleted" in metrics or "cobwebsUnlocked" in metrics:
+            kv_items.append(
+                {
+                    "label": "本轮统计",
+                    "value": (
+                        f"交单 {int(metrics.get('ordersSubmitted', 0))} / "
+                        f"合成 {int(metrics.get('mergesCompleted', 0))} / "
+                        f"解格 {int(metrics.get('cobwebsUnlocked', 0))}"
+                    ),
+                }
+            )
+        if "emptyCells" in metrics:
+            kv_items.append(
+                {
+                    "label": "盘面空位",
+                    "value": f"{int(metrics.get('emptyCells', 0))} 格",
+                }
+            )
         return CardContribution(
             card_name=HOMELAND_TARGET_CARD,
             module_id=self.descriptor.module_id,
