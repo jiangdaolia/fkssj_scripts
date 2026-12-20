@@ -314,11 +314,10 @@ async def test_slice1_basic_calibration_zero_click_baseline_and_building_subtask
     )
     await scheduler.hydrate(ctx)
 
-    # 第一波次排空：依次执行 calibration (bootstrap) -> collector (bootstrap) -> consumer -> facility_bubbles (P3)
+    # 第一波次排空：#193 停用 calibration 后，依次执行 collector (bootstrap) -> consumer -> facility_bubbles (P3)
     steps = await scheduler.drain_until_quiescent(ctx)
     step_ids = [s.task_id for s in steps]
     assert step_ids == [
-        "island.basic:calibration",
         "island.building:collector",
         "test.consumer:order",
         "island.building:facility_bubbles",
@@ -326,18 +325,16 @@ async def test_slice1_basic_calibration_zero_click_baseline_and_building_subtask
     assert scheduler.ledger_freshness == "fresh"
     assert scheduler.earliest_p0_schedule_wake_ms() is None
 
-    # 校验零点击前置观测已写入顶栏 + 7 类基础原料水位 + 共享账本
+    # 校验零点击前置观测已写入顶栏 + 7 类基础原料水位 + 共享账本（calibration 保持 disabled）
     top_bar_fact = scheduler.fact_store.get_fact(FACT_HUD_TOP_BAR)
-    cal_fact = scheduler.fact_store.get_fact("island.basic:fixed_reduction")
     mat_statuses = get_basic_material_statuses(ctx)
     assert top_bar_fact is not None and top_bar_fact.value.level == 28
-    assert cal_fact is not None and cal_fact.value.total_fixed_reduction_secs == 720
     assert mat_statuses["碎布"].owned == 200
     assert mat_statuses["塑料"].is_full is True
     assert ledger.stock["碎布"] == 200
     assert ledger.stock["鱼"] == 400
-    assert scheduler.get_task_view("island.basic:calibration").state is TaskState.FINISHED
-    assert scheduler.get_task_view("island.basic:calibration").reason == "daily"
+    with pytest.raises(KeyError):
+        scheduler.get_task_view("island.basic:calibration")
 
     # facility_bubbles 进入 waiting_schedule(5h±20%)
     bub_view = scheduler.get_task_view("island.building:facility_bubbles")
@@ -348,13 +345,14 @@ async def test_slice1_basic_calibration_zero_click_baseline_and_building_subtask
     delta_ms = rt["trainingBubbleNextDueAt"] - rt["trainingBubbleLastClaimedAt"]
     assert 4 * 3600 * 1000 <= delta_ms <= 6 * 3600 * 1000
 
-    # 第二波次（同日 15 分钟后常规唤醒）：calibration 保持 finished(daily) 不再重复进指挥中心/藏品，
+    # 第二波次（同日 15 分钟后常规唤醒）：calibration 保持 disabled 不进指挥中心/藏品，
     # 且零点击前置观测依然将新波次账本从 stale 刷至 fresh
     clicks_before_wave2 = len(bundle.raw_input.clicks)
     bundle.clock.advance(15 * 60.0)
     scheduler.on_wake_tick(now_ms=bundle.clock.now_ms(), is_regular_wake=True, ctx=ctx)
     assert scheduler.ledger_freshness == "stale"
-    assert scheduler.get_task_view("island.basic:calibration").state is TaskState.FINISHED
+    with pytest.raises(KeyError):
+        scheduler.get_task_view("island.basic:calibration")
 
     # 模拟 collector 子任务在第二波遭遇可恢复异常，验证子任务粒隔离且不影响同模块 facility_bubbles 与卡片告警聚合
     orig_match = bundle.ports.vision.match_bubble
@@ -390,11 +388,12 @@ async def test_slice1_basic_calibration_zero_click_baseline_and_building_subtask
     assert "island.building:collector" in cards["建筑"]["layout"]["alert"]["message"]
     assert "登录与连接" in cards
 
-    # 跨日 00:00 后不注册任何定时闹钟，仅在下次常规唤醒需要建账时顺带重新校准一次
+    # 跨日 00:00 后不注册任何定时闹钟，且已停用的 calibration 仍不入活跃队列
     bundle.clock.advance(14 * 3600.0)  # 次日 00:15
     scheduler.on_wake_tick(now_ms=bundle.clock.now_ms(), is_regular_wake=True, ctx=ctx)
     assert scheduler.earliest_p0_schedule_wake_ms() is None
-    assert scheduler.get_task_view("island.basic:calibration").state is TaskState.READY
+    with pytest.raises(KeyError):
+        scheduler.get_task_view("island.basic:calibration")
     assert scheduler.get_task_view("island.building:collector").state is TaskState.READY
 
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)

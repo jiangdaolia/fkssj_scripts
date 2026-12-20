@@ -63,6 +63,7 @@ from backend.engine.modules.island.gather.materials import (
     build_resource_card_base_header_stats,
     ensure_basic_material_statuses,
     get_basic_material_statuses,
+    read_and_sync_resource_storage_modal,
     refresh_basic_material_statuses_after_return,
     set_basic_material_statuses,
 )
@@ -1089,8 +1090,14 @@ async def _navigate_for_unit_entry(
     spec: GatherSubsceneNavSpec,
     *,
     verify_entry: EntryVerifier,
-) -> tuple[CapturedFrame | None, str]:
-    """ADR-0011 4 步零冲突导航 + 正交进场验真（不内部消化异常，失败直接返回原因供执行器直转 withdraw + 降级）。"""
+    trigger_ratio_threshold: float | None = None,
+    verified_statuses_out: dict[str, BasicMaterialStatus] | None = None,
+) -> tuple[CapturedFrame | None, str, str]:
+    """ADR-0011 4 步零冲突导航 + 正交进场验真（不内部消化异常，失败直接返回原因供执行器直转 withdraw + 降级）。
+
+    Step 1 验真「资源储量」标题后零额外点击顺手读取弹窗内 7 行清晰 `owned/cap` 同步全局水位并复核触发门槛；
+    若高清真值确认全部 `>= threshold` 或满仓，直接关闭弹窗返回 `(None, "", skip_reason)`，避免误进子场景。
+    """
     raise_if_interrupted(ctx)  # type: ignore[arg-type]
     ports = require_ports(ctx)  # type: ignore[arg-type]
 
@@ -1155,7 +1162,34 @@ async def _navigate_for_unit_entry(
                     break
                 sleep_interruptible(ctx, 0.25)  # type: ignore[arg-type]
     if "资源储量" not in storage_title_text:
-        return None, "点击原料栏后未识别到「资源储量」标题"
+        return None, "点击原料栏后未识别到「资源储量」标题", ""
+
+    # Step 1.5（零额外点击）：复用已打开的「资源储量」弹窗帧读取 7 行清晰 `owned/cap`，
+    # 同步全局水位真值并复核 80% 门槛；若外侧半透明左栏误读丢首字而实际达标，直接关闭弹窗跳过进场。
+    modal_statuses, modal_rows = read_and_sync_resource_storage_modal(
+        ctx,
+        storage_frame,
+        producer_task_id=f"gather:{spec.config_key}:storage_verify",
+    )
+    if modal_rows and any(m in modal_rows for m in spec.materials):
+        if verified_statuses_out is not None:
+            verified_statuses_out.update(modal_statuses)
+        should_enter_now, modal_skip_reason = should_trigger_gather_for_spec(
+            spec,
+            modal_statuses,
+            trigger_ratio_threshold=trigger_ratio_threshold,
+        )
+        if not should_enter_now:
+            _click_verified_with_tuning(
+                ctx,
+                storage_frame,
+                anchor_name="resource_storage_close_x",
+                expected_pt=RESOURCE_STORAGE_CLOSE_X_PT,
+                panel_verified=True,
+                label=f"gather:{spec.config_key}:close_storage_verified_skip",
+                safe_radius_px=4.0,
+            )
+            return None, "", modal_skip_reason
 
     # Step 2: 点击指定零冲突安全行「获取」打开「获取途径」弹窗
     _click_with_tuning(
@@ -1210,7 +1244,7 @@ async def _navigate_for_unit_entry(
         and ("前往" not in go_get_btn_text)
         and ("前往" not in go_get_title)
     ):
-        return None, "点击安全行「获取」后未识别到「获取途径」或「前往」锚点"
+        return None, "点击安全行「获取」后未识别到「获取途径」或「前往」锚点", ""
 
     # Step 3: 点击第 1 行蓝色「前往」左中安全点 (715, 768) 居中目标设施（显式豁免白色引导手）
     _click_with_tuning(
@@ -1229,7 +1263,7 @@ async def _navigate_for_unit_entry(
             centered_frame, in_go_get_context=True
         )
         if tutorial_reason is not None:
-            return None, f"前往居中后检测到未豁免强制引导：{tutorial_reason}"
+            return None, f"前往居中后检测到未豁免强制引导：{tutorial_reason}", ""
 
     # Step 4: 点居中设施 (447, 865) 弹双圆钮，再仅点右圆钮进入子场景（严禁触碰左圆钮「升级」）
     _click_with_tuning(
@@ -1259,10 +1293,10 @@ async def _navigate_for_unit_entry(
                 entry_frame = capture_frame(ctx)  # type: ignore[arg-type]
                 hud_check = ports.vision.check_clean_hud(entry_frame.frame_bgr)
                 if not hud_check.is_clean_hud and verify_entry(ctx, entry_frame):
-                    return entry_frame, ""
-        return None, "点击居中设施右圆钮后未命中子场景正交进场锚点"
+                    return entry_frame, "", ""
+        return None, "点击居中设施右圆钮后未命中子场景正交进场锚点", ""
 
-    return entry_frame, ""
+    return entry_frame, "", ""
 
 
 class ActiveGatherTaskUnit(BaseAutonomousTask):
@@ -1425,14 +1459,34 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
                 before_owned[mat_name] = int(ledger.stock[mat_name])
 
         callbacks = self._callbacks_factory(ctx)
-        entry_frame, fail_reason = await _navigate_for_unit_entry(
-            ctx, self.nav_spec, verify_entry=callbacks.verify_entry
+        verified_modal_statuses: dict[str, BasicMaterialStatus] = {}
+        entry_frame, fail_reason, modal_skip_reason = await _navigate_for_unit_entry(
+            ctx,
+            self.nav_spec,
+            verify_entry=callbacks.verify_entry,
+            trigger_ratio_threshold=threshold,
+            verified_statuses_out=verified_modal_statuses,
         )
+        if modal_skip_reason:
+            self._record_skipped_run(ctx, modal_skip_reason)
+            if modal_skip_reason == "warehouse_full" and ctx.ledger is not None:
+                for m in self.nav_spec.materials:
+                    ctx.ledger.mark_stock_capped(m, is_raw_full=True)
+            return EntryVerificationResult.ok(
+                target_name=f"{self.nav_spec.scene}:{modal_skip_reason}",
+                matched_anchors=(f"resource_storage_{modal_skip_reason}",),
+                meta={"alreadyFull": True, "skipReason": modal_skip_reason},
+            )
         if entry_frame is None:
             return EntryVerificationResult.failed(
                 fail_reason or f"{self.nav_spec.scene} 进场正交验真失败",
                 target_name=self.nav_spec.scene,
             )
+
+        if verified_modal_statuses:
+            for mat_name, st in verified_modal_statuses.items():
+                if st.owned is not None:
+                    before_owned[mat_name] = st.owned
 
         self._run_state = {
             "entered": True,
