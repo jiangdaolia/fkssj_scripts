@@ -157,7 +157,7 @@ def test_ad_shop_descriptor_contract_and_forbidden_zone_safety() -> None:
     td = units[0].descriptor
     assert td.task_id == "welfare.adShop:claim"
     assert td.default_tier is PriorityTier.P3
-    assert td.finish_scope is FinishScope.DAILY
+    assert td.finish_scope is FinishScope.CYCLE
     assert td.preemptible is True
     assert td.leaves_clean_hud is True
     assert td.preempt_withdrawal_timeout_ms == 90_000
@@ -240,29 +240,55 @@ def test_ad_shop_evaluate_eligibility_switches_cooldowns_budget_and_daily_state(
     assert elig_budget.status is TaskEligibilityStatus.FINISHED_CYCLE
     assert elig_budget.reason == WAVE_AD_BUDGET_EXHAUSTED_REASON
 
-    # 7. 当日已勾选商品全部售完 -> FINISHED_DAILY；若玩家新增未售完勾选商品 -> RUNNABLE
+    # 7. 12 小时复检冷却期内且已勾选商品均售完 -> WAITING_SCHEDULE(persistent=True)；
+    # 若玩家新增未售完勾选商品 或 12 小时已到期 -> RUNNABLE（旧库仅有 dailyCompleted 无冷却时亦自动放行复检）
+    from backend.engine.rewarded_ad_ledger import (
+        AD_EXHAUSTED_RECHECK_COOLDOWN_KEY,
+        AD_EXHAUSTED_RECHECK_COOLDOWN_MS,
+        AD_EXHAUSTED_RECHECK_REASON,
+    )
+
     daily_done_state = {
         "dailyCompleted": True,
         "exhaustedToday": True,
         "soldOutItems": ["legendHeroShard", "heroExp"],
     }
+    cooling_rt = {"cooldowns": {f"welfare.adShop:{AD_EXHAUSTED_RECHECK_COOLDOWN_KEY}": t0 + AD_EXHAUSTED_RECHECK_COOLDOWN_MS}}
     view_done = EligibilityView(
         account_id=1,
         day_key="2026-12-19",
         now_ms=t0,
         desired_config=_make_ad_config(items=["legendHeroShard", "heroExp"]),
         module_daily_states={"welfare.adShop": daily_done_state},
+        runtime_state=cooling_rt,
     )
-    assert task.evaluate_eligibility(view_done).status is TaskEligibilityStatus.FINISHED_DAILY
+    elig_done = task.evaluate_eligibility(view_done)
+    assert elig_done.status is TaskEligibilityStatus.WAITING_SCHEDULE
+    assert elig_done.persistent_schedule is True
+    assert elig_done.reason == AD_EXHAUSTED_RECHECK_REASON
+    assert elig_done.wake_at_ms == t0 + AD_EXHAUSTED_RECHECK_COOLDOWN_MS
 
+    # 冷却期内新增未售完勾选商品 -> 突破冷却立即可运行
     view_added = EligibilityView(
         account_id=1,
         day_key="2026-12-19",
         now_ms=t0,
         desired_config=_make_ad_config(items=["legendHeroShard", "heroExp", "blueprint"]),
         module_daily_states={"welfare.adShop": daily_done_state},
+        runtime_state=cooling_rt,
     )
     assert task.evaluate_eligibility(view_added).status is TaskEligibilityStatus.RUNNABLE
+
+    # 12 小时到期 -> 自动恢复 RUNNABLE
+    view_expired = EligibilityView(
+        account_id=1,
+        day_key="2026-12-19",
+        now_ms=t0 + AD_EXHAUSTED_RECHECK_COOLDOWN_MS,
+        desired_config=_make_ad_config(items=["legendHeroShard", "heroExp"]),
+        module_daily_states={"welfare.adShop": daily_done_state},
+        runtime_state=cooling_rt,
+    )
+    assert task.evaluate_eligibility(view_expired).status is TaskEligibilityStatus.RUNNABLE
 
 
 def test_ad_shop_context_proof_rejects_discount_and_missing_anchors() -> None:
@@ -374,8 +400,10 @@ def test_ad_shop_primary_nav_claim_shortcut_and_daily_completion() -> None:
     executor = TaskPipelineExecutor(config=TaskPipelineConfig(enforce_hud_gates=True))
     report = asyncio.run(executor.run_task_unit(task, ctx))
 
-    assert report.outcome.status is TaskOutcomeStatus.COMPLETED
-    assert report.outcome.finish_scope is FinishScope.DAILY
+    assert report.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert report.outcome.persistent_schedule is True
+    assert report.outcome.wake_at_ms is not None
+    assert abs(report.outcome.wake_at_ms - (ctx.now_ms() + 12 * 60 * 60 * 1000)) <= 60_000
     assert report.outcome.made_progress is True
     assert len(report.evidence.action_evidences) == 2
     assert report.evidence.daily_exhaustion is not None
@@ -439,8 +467,10 @@ def test_ad_shop_fallback_taskboard_nav_when_primary_misses() -> None:
     ctx = TaskExecutionContext.standalone(ports=bundle.ports, desired_config=cfg, now_ms=1_770_000_000_000)
 
     report = asyncio.run(TaskPipelineExecutor().run_task_unit(task, ctx))
-    assert report.outcome.status is TaskOutcomeStatus.COMPLETED
-    assert report.outcome.finish_scope is FinishScope.DAILY
+    assert report.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert report.outcome.persistent_schedule is True
+    assert report.outcome.wake_at_ms is not None
+    assert abs(report.outcome.wake_at_ms - (ctx.now_ms() + 12 * 60 * 60 * 1000)) <= 60_000
     assert report.entry_result is not None
     assert report.entry_result.verified is True
     click_coords = [(c.x, c.y) for c in bundle.raw_input.clicks]

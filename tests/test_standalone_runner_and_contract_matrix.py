@@ -1003,7 +1003,7 @@ def _build_battle_trial_ad_sweep_scenario():
     import cv2
     import numpy as np
 
-    from backend.engine.core.contracts import FinishScope, TaskOutcomeStatus
+    from backend.engine.core.contracts import TaskOutcomeStatus
     from backend.engine.core.registry import ModuleRegistry
     from backend.engine.modules.battle.trial_ad_sweep import BattleTrialAdSweepModule
     from backend.engine.rewarded_ad_ledger import RewardedAdSessionLedger
@@ -1162,8 +1162,8 @@ def _build_battle_trial_ad_sweep_scenario():
                 unit=unit,
                 harness=harness,
                 registry=reg,
-                expected_outcome_status=TaskOutcomeStatus.COMPLETED,
-                expected_finish_scope=FinishScope.DAILY,
+                expected_outcome_status=TaskOutcomeStatus.WAITING_SCHEDULE,
+                expected_finish_scope=None,
                 expect_made_progress=True,
                 expected_post_withdraw_check=lambda h, _r: (
                     h.bundle.raw_input.assert_no_forbidden_clicks(DEFAULT_CALIBRATION) is None
@@ -1174,8 +1174,8 @@ def _build_battle_trial_ad_sweep_scenario():
                 unit=unit,
                 harness=harness,
                 registry=reg,
-                expected_outcome_status=TaskOutcomeStatus.COMPLETED,
-                expected_finish_scope=FinishScope.DAILY,
+                expected_outcome_status=TaskOutcomeStatus.WAITING_SCHEDULE,
+                expected_finish_scope=None,
                 expect_made_progress=False,
             )
         if mode == "false_positive":
@@ -1223,7 +1223,7 @@ def _build_battle_stage_ad_afk_scenario():
     import cv2
     import numpy as np
 
-    from backend.engine.core.contracts import FinishScope, TaskOutcomeStatus
+    from backend.engine.core.contracts import TaskOutcomeStatus
     from backend.engine.core.registry import ModuleRegistry
     from backend.engine.modules.battle.stage_ad_afk import BattleStageAdAfkModule
     from backend.engine.rewarded_ad_ledger import RewardedAdSessionLedger
@@ -1408,8 +1408,8 @@ def _build_battle_stage_ad_afk_scenario():
                 unit=unit,
                 harness=harness,
                 registry=reg,
-                expected_outcome_status=TaskOutcomeStatus.COMPLETED,
-                expected_finish_scope=FinishScope.DAILY,
+                expected_outcome_status=TaskOutcomeStatus.WAITING_SCHEDULE,
+                expected_finish_scope=None,
                 expect_made_progress=True,
                 expected_post_withdraw_check=lambda h, _r: (
                     h.bundle.raw_input.assert_no_forbidden_clicks(DEFAULT_CALIBRATION) is None
@@ -1420,8 +1420,8 @@ def _build_battle_stage_ad_afk_scenario():
                 unit=unit,
                 harness=harness,
                 registry=reg,
-                expected_outcome_status=TaskOutcomeStatus.COMPLETED,
-                expected_finish_scope=FinishScope.DAILY,
+                expected_outcome_status=TaskOutcomeStatus.WAITING_SCHEDULE,
+                expected_finish_scope=None,
                 expect_made_progress=False,
             )
         if mode == "false_positive":
@@ -1510,7 +1510,7 @@ def _build_welfare_ad_shop_scenario():
     import cv2
     import numpy as np
 
-    from backend.engine.core.contracts import FinishScope, TaskOutcomeStatus
+    from backend.engine.core.contracts import TaskOutcomeStatus
     from backend.engine.core.registry import ModuleRegistry
     from backend.engine.modules.welfare.ad_shop import (
         SHOP_TAB1_ROI,
@@ -1739,8 +1739,8 @@ def _build_welfare_ad_shop_scenario():
                 unit=unit,
                 harness=harness,
                 registry=reg,
-                expected_outcome_status=TaskOutcomeStatus.COMPLETED,
-                expected_finish_scope=FinishScope.DAILY,
+                expected_outcome_status=TaskOutcomeStatus.WAITING_SCHEDULE,
+                expected_finish_scope=None,
                 expect_made_progress=True,
                 expected_post_withdraw_check=lambda h, _r: (
                     h.bundle.raw_input.assert_no_forbidden_clicks(DEFAULT_CALIBRATION) is None
@@ -1751,8 +1751,8 @@ def _build_welfare_ad_shop_scenario():
                 unit=unit,
                 harness=harness,
                 registry=reg,
-                expected_outcome_status=TaskOutcomeStatus.COMPLETED,
-                expected_finish_scope=FinishScope.DAILY,
+                expected_outcome_status=TaskOutcomeStatus.WAITING_SCHEDULE,
+                expected_finish_scope=None,
                 expect_made_progress=False,
             )
         if mode == "false_positive":
@@ -1800,7 +1800,7 @@ def _build_ad_recruit_scenario(target: str):
     import cv2
     import numpy as np
 
-    from backend.engine.core.contracts import FinishScope, TaskOutcomeStatus
+    from backend.engine.core.contracts import TaskOutcomeStatus
     from backend.engine.core.registry import ModuleRegistry
     from backend.engine.modules.antique.ad_recruit import AntiqueAdRecruitModule
     from backend.engine.modules.hero.ad_recruit import (
@@ -2009,8 +2009,8 @@ def _build_ad_recruit_scenario(target: str):
                 unit=unit,
                 harness=harness,
                 registry=reg,
-                expected_outcome_status=TaskOutcomeStatus.COMPLETED,
-                expected_finish_scope=FinishScope.DAILY,
+                expected_outcome_status=TaskOutcomeStatus.WAITING_SCHEDULE,
+                expected_finish_scope=None,
                 expect_made_progress=True,
                 expected_post_withdraw_check=lambda h, _r: (
                     h.bundle.raw_input.assert_no_forbidden_clicks(DEFAULT_CALIBRATION) is None
@@ -2021,8 +2021,8 @@ def _build_ad_recruit_scenario(target: str):
                 unit=unit,
                 harness=harness,
                 registry=reg,
-                expected_outcome_status=TaskOutcomeStatus.COMPLETED,
-                expected_finish_scope=FinishScope.DAILY,
+                expected_outcome_status=TaskOutcomeStatus.WAITING_SCHEDULE,
+                expected_finish_scope=None,
                 expect_made_progress=False,
             )
         if mode == "false_positive":

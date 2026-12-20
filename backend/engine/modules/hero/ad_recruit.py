@@ -39,10 +39,12 @@ from backend.engine.core.contracts import (
     WithdrawReason,
 )
 from backend.engine.modules._rewarded_ad_common import (
+    AD_EXHAUSTED_RECHECK_COOLDOWN_MS,
     build_guarded_rewarded_ad_card,
     build_non_success_ad_draft,
     evaluate_rewarded_ad_eligibility,
     is_still_in_rewarded_ad,
+    persist_ad_recheck_due_at_ms,
     resolve_ad_player_outcome,
     sync_module_daily_state_mem,
 )
@@ -496,10 +498,6 @@ class _BaseAdRecruitClaimTask(BaseAutonomousTask):
         if not enabled:
             return TaskEligibility.disabled(reason)
 
-        daily_state = view.get_module_daily_state(self._module_id)
-        if daily_state.get("dailyCompleted") or daily_state.get("exhaustedToday"):
-            return TaskEligibility.finished_daily(f"今日{self.target_label}激励广告已耗尽")
-
         return evaluate_rewarded_ad_eligibility(
             view,
             task_id=self.descriptor.task_id,
@@ -610,12 +608,16 @@ class _BaseAdRecruitClaimTask(BaseAutonomousTask):
         interrupt_fn = ctx.safety.check_interrupt if ctx.safety is not None else None
 
         action_evidences: list[ActionEvidence] = []
+        prior_daily = ctx.get_module_daily_state(self._module_id)
+        prior_claimed_today = int(
+            prior_daily.get("claimedCount", prior_daily.get("claimedToday", 0)) or 0
+        )
         claimed_now = 0
         shortcut_now = 0
         observed_claimed_today = 0
         no_change_attempts = 0
         tv_absent_verified = False
-        unknown_debounced = False
+        entry_debounced = False
 
         def _make_event(*, suffix: str = "") -> TaskEventContribution | None:
             if claimed_now <= 0:
@@ -649,9 +651,11 @@ class _BaseAdRecruitClaimTask(BaseAutonomousTask):
                 )
 
             tv = probe_recruit_tv(ctx, cur_frame)
-            if tv.state == "unknown" and claimed_now == 0 and not unknown_debounced:
-                unknown_debounced = True
-                sleep_interruptible(ctx, wait_s)
+            if tv.state in ("unknown", "absent") and claimed_now == 0 and not entry_debounced:
+                entry_debounced = True
+                debounce_wait_s = max(wait_s, 0.35) if wait_s > 0.0 else 0.0
+                if debounce_wait_s > 0.0:
+                    sleep_interruptible(ctx, debounce_wait_s)
                 retry_frame = capture_frame(ctx)
                 retry_ver = verify_recruit_panel_context(
                     ctx, retry_frame, target=self.recruit_target
@@ -659,12 +663,13 @@ class _BaseAdRecruitClaimTask(BaseAutonomousTask):
                 if retry_ver.verified:
                     cur_frame = retry_frame
                     tv = probe_recruit_tv(ctx, cur_frame)
-            if tv.claimed_count is not None:
+            if tv.claimed_count is not None and tv.state != "absent":
                 observed_claimed_today = max(observed_claimed_today, tv.claimed_count)
 
             if tv.state == "absent":
                 tv_absent_verified = True
-                observed_claimed_today = RECRUIT_DAILY_CAP
+                if claimed_now > 0:
+                    observed_claimed_today = RECRUIT_DAILY_CAP
                 break
 
             if tv.state == "unknown":
@@ -839,42 +844,56 @@ class _BaseAdRecruitClaimTask(BaseAutonomousTask):
             )
 
         end_now_ms = ctx.now_ms()
+        reported_claimed_today = (
+            max(prior_claimed_today, observed_claimed_today)
+            if claimed_now > 0
+            else prior_claimed_today
+        )
         if ledger is not None:
             ledger.record_task_progress(
                 self.descriptor.task_id,
-                claimed_today=observed_claimed_today,
+                claimed_today=reported_claimed_today,
                 daily_limit=RECRUIT_DAILY_CAP,
                 exhausted_today=tv_absent_verified,
                 status_text=(
-                    f"今日已领 {RECRUIT_DAILY_CAP}/{RECRUIT_DAILY_CAP}"
+                    "本周期已耗尽，12小时后复检"
                     if tv_absent_verified
-                    else f"进度 {observed_claimed_today}/{RECRUIT_DAILY_CAP}"
+                    else f"进度 {reported_claimed_today}/{RECRUIT_DAILY_CAP}"
                 ),
                 now_ms=end_now_ms,
             )
 
         if tv_absent_verified:
+            next_recheck_ms = end_now_ms + AD_EXHAUSTED_RECHECK_COOLDOWN_MS
             daily_patch = {
                 "dailyCompleted": True,
                 "exhaustedToday": True,
-                "claimedCount": RECRUIT_DAILY_CAP,
+                "claimedCount": reported_claimed_today,
                 "dailyLimit": RECRUIT_DAILY_CAP,
+                "recheckDueAtMs": next_recheck_ms,
             }
 
-            async def _commit_daily() -> None:
+            async def _commit_recheck() -> None:
+                await persist_ad_recheck_due_at_ms(
+                    ctx,
+                    module_id=self._module_id,
+                    next_due_at_ms=next_recheck_ms,
+                )
                 if ctx.sink is not None:
                     await ctx.update_module_daily_state(self._module_id, daily_patch)
                 else:
                     sync_module_daily_state_mem(ctx, self._module_id, daily_patch)
 
-            return TaskExecutionDraft.completed(
-                finish_scope=FinishScope.DAILY,
+            return TaskExecutionDraft.waiting_schedule(
+                next_recheck_ms,
+                persistent=True,
+                wait_summary=f"{self.target_label}本周期已耗尽，约 12 小时后复检",
                 claimed_made_progress=claimed_now > 0,
                 action_evidences=tuple(action_evidences),
                 daily_exhaustion=DailyExhaustionEvidence(
                     kind=f"{self.recruit_target}_ad_recruit_tv_absent",
                     observed_text=f"{self.target_label}面板正交验真通过且左侧小电视已彻底消失",
-                    current_count=RECRUIT_DAILY_CAP,
+                    current_count=reported_claimed_today,
                     daily_cap=RECRUIT_DAILY_CAP,
                     remaining=0,
                     verified_on_target=entry.verified,
@@ -886,7 +905,7 @@ class _BaseAdRecruitClaimTask(BaseAutonomousTask):
                     f"{self.target_label}面板已验真且小电视已消失" if claimed_now == 0 else ""
                 ),
                 event=_make_event(),
-                daily_commit_fn=_commit_daily,
+                daily_commit_fn=_commit_recheck,
             )
 
         return TaskExecutionDraft.completed(
@@ -933,7 +952,7 @@ class HeroAdRecruitClaimTask(_BaseAdRecruitClaimTask):
         role=TaskRole.STANDALONE,
         default_tier=PriorityTier.P3,
         default_order=120,
-        finish_scope=FinishScope.DAILY,
+        finish_scope=FinishScope.CYCLE,
         preemptible=True,
         leaves_clean_hud=True,
         preempt_withdrawal_timeout_ms=90_000,

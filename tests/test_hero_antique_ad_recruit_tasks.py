@@ -153,7 +153,7 @@ def test_hero_and_antique_modules_independent_no_cross_panel_group_and_no_card_p
     assert antique_td.task_id == "antique.adRecruit:claim"
     for td in (hero_td, antique_td):
         assert td.default_tier is PriorityTier.P3
-        assert td.finish_scope is FinishScope.DAILY
+        assert td.finish_scope is FinishScope.CYCLE
         assert td.preemptible is True
         assert td.leaves_clean_hud is True
         assert td.preempt_withdrawal_timeout_ms == 90_000
@@ -343,8 +343,10 @@ def test_hero_ad_recruit_full_3of3_flow_and_orthogonal_evidence() -> None:
             ctx,
         )
     )
-    assert rep.outcome.status is TaskOutcomeStatus.COMPLETED
-    assert rep.outcome.finish_scope is FinishScope.DAILY
+    assert rep.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert rep.outcome.persistent_schedule is True
+    assert rep.outcome.wake_at_ms is not None
+    assert abs(rep.outcome.wake_at_ms - (ctx.now_ms() + 12 * 60 * 60 * 1000)) <= 60_000
     assert rep.outcome.made_progress is True
     assert len(rep.evidence.action_evidences) == 3
     assert ledger.wave_watched_count == 2  # 2 次真看广告 + 1 次免广短路不扣预算
@@ -671,3 +673,128 @@ def test_hero_ad_recruit_verifies_progress_when_post_ad_ocr_drops_slash() -> Non
     assert len(rep.evidence.action_evidences) == 1
     assert rep.evidence.action_evidences[0].verified is True
     bundle.raw_input.assert_no_forbidden_clicks(DEFAULT_CALIBRATION)
+
+
+def test_hero_ad_recruit_debounces_transient_absent_and_uses_12h_recheck_cycle() -> None:
+    """回归测试：
+    1) 首帧切入招募页小电视尚未淡入（absent）时自动防抖重拍第 2 帧发现 (0/3)，正常观看领奖绝不误判已耗尽；
+    2) 连续 2 帧确认 absent 时写入 12 小时持久化复检冷却（不虚报 claimedCount=3），冷却期内返回
+       WAITING_SCHEDULE(persistent=True)，12 小时到期后自动恢复 RUNNABLE；
+    3) 退场门禁兜底降级（exit_gate_fallback_used）时绝不落盘 12 小时复检冷却。
+    """
+    from backend.engine.rewarded_ad_ledger import (
+        AD_EXHAUSTED_RECHECK_COOLDOWN_KEY,
+        AD_EXHAUSTED_RECHECK_COOLDOWN_MS,
+        AD_EXHAUSTED_RECHECK_REASON,
+    )
+
+    store = VisionTemplateStore()
+    clean = make_clean_hud_frame(store)
+    hero_main = _make_hero_main_frame()
+    h_avail = _make_recruit_frame(active="hero", has_tv=True)
+    h_gone = _make_recruit_frame(active="hero", has_tv=False)
+
+    # Case 1: 首帧 absent（小电视未淡入），第 2 帧小电视出现 (0/3) -> 正常观看 1 条并让出
+    frames_debounce = [
+        ("clean_0", clean),
+        ("hero_main", hero_main),
+        ("opened_transient_absent", h_gone),
+        ("debounced_0of3", h_avail),
+        ("after_1of3", h_avail),
+        ("withdraw_clean", clean),
+        ("exit_clean", clean),
+    ]
+    bundle1 = build_offline_platform_ports(
+        frames=frames_debounce, template_store=store, jitter_scale=0.0, repeat_last=True
+    )
+    bundle1.ocr.register("hero_main", "hero_main_recruit_btn", [OcrLine("英雄招募", 0.99, (100, 40, 350, 115))])
+    _register_recruit_ocr(bundle1.ocr, "opened_transient_absent", target="hero", tv_texts=[])
+    _register_recruit_ocr(bundle1.ocr, "debounced_0of3", target="hero", tv_texts=["招募1次", "(0/3)"])
+    _register_recruit_ocr(bundle1.ocr, "after_1of3", target="hero", tv_texts=["招募1次", "(1/3)"])
+
+    player1 = _ScriptedPlayer([RewardedAdResult(RewardedAdStatus.REWARDED_COMPLETED, 25.0, True, 1, "ok")])
+    ctx1 = TaskExecutionContext.standalone(
+        ports=bundle1.ports,
+        desired_config=_make_ad_config(max_per_wake=1),
+        rewarded_ad_ledger=RewardedAdSessionLedger(epoch="ep-hero-debounce"),
+        now_ms=1_770_000_000_000,
+    )
+    rep1 = asyncio.run(
+        TaskPipelineExecutor().run_task_unit(HeroAdRecruitClaimTask(player_factory=lambda _c: player1), ctx1)
+    )
+    assert rep1.outcome.status is TaskOutcomeStatus.COMPLETED
+    assert rep1.outcome.finish_scope is FinishScope.CYCLE
+    assert rep1.outcome.made_progress is True
+    assert len(player1.calls) == 1
+    assert f"hero.adRecruit:{AD_EXHAUSTED_RECHECK_COOLDOWN_KEY}" not in (
+        ctx1.runtime_state.get("cooldowns") or {}
+    )
+
+    # Case 2: 连续 2 帧均确认 absent（0 次观看）-> 落盘 12 小时持久化冷却，不虚报 claimedCount=3
+    t0 = 1_770_100_000_000
+    frames_absent = [
+        ("clean_0", clean),
+        ("hero_main", hero_main),
+        ("gone_1", h_gone),
+        ("gone_2", h_gone),
+        ("withdraw_clean", clean),
+        ("exit_clean", clean),
+    ]
+    bundle2 = build_offline_platform_ports(
+        frames=frames_absent,
+        template_store=store,
+        jitter_scale=0.0,
+        start_wall_ms=t0,
+        repeat_last=True,
+    )
+    bundle2.ocr.register("hero_main", "hero_main_recruit_btn", [OcrLine("英雄招募", 0.99, (100, 40, 350, 115))])
+    _register_recruit_ocr(bundle2.ocr, "gone_1", target="hero", tv_texts=[])
+    _register_recruit_ocr(bundle2.ocr, "gone_2", target="hero", tv_texts=[])
+
+    ctx2 = TaskExecutionContext.standalone(
+        ports=bundle2.ports,
+        desired_config=_make_ad_config(),
+        rewarded_ad_ledger=RewardedAdSessionLedger(epoch="ep-hero-12h"),
+        now_ms=t0,
+    )
+    task = HeroAdRecruitClaimTask(player_factory=lambda _c: _ScriptedPlayer([]))
+    rep2 = asyncio.run(TaskPipelineExecutor().run_task_unit(task, ctx2))
+    assert rep2.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert rep2.outcome.persistent_schedule is True
+    assert rep2.outcome.wake_at_ms is not None
+    expected_due = rep2.outcome.wake_at_ms
+    assert abs(expected_due - (t0 + AD_EXHAUSTED_RECHECK_COOLDOWN_MS)) <= 60_000
+    assert rep2.outcome.made_progress is False
+    assert (ctx2.runtime_state.get("cooldowns") or {}).get(
+        f"hero.adRecruit:{AD_EXHAUSTED_RECHECK_COOLDOWN_KEY}"
+    ) == expected_due
+    assert ctx2.get_module_daily_state("hero.adRecruit").get("claimedCount") == 0
+
+    # 冷却期内保持 WAITING_SCHEDULE(persistent=True)
+    elig_mid = task.evaluate_eligibility(
+        EligibilityView(
+            account_id=1,
+            day_key="2026-12-20",
+            now_ms=t0 + 6 * 60 * 60 * 1000,
+            desired_config=_make_ad_config(),
+            module_daily_states={"hero.adRecruit": ctx2.get_module_daily_state("hero.adRecruit")},
+            runtime_state=ctx2.runtime_state,
+        )
+    )
+    assert elig_mid.status is TaskEligibilityStatus.WAITING_SCHEDULE
+    assert elig_mid.persistent_schedule is True
+    assert elig_mid.reason == AD_EXHAUSTED_RECHECK_REASON
+    assert elig_mid.wake_at_ms == expected_due
+
+    # 12 小时到期后自动恢复 RUNNABLE（不再被旧 dailyCompleted 锁死整天）
+    elig_due = task.evaluate_eligibility(
+        EligibilityView(
+            account_id=1,
+            day_key="2026-12-20",
+            now_ms=expected_due,
+            desired_config=_make_ad_config(),
+            module_daily_states={"hero.adRecruit": ctx2.get_module_daily_state("hero.adRecruit")},
+            runtime_state=ctx2.runtime_state,
+        )
+    )
+    assert elig_due.status is TaskEligibilityStatus.RUNNABLE

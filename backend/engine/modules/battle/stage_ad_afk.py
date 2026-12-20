@@ -44,9 +44,11 @@ from backend.engine.core.contracts import (
     WithdrawReason,
 )
 from backend.engine.modules._rewarded_ad_common import (
+    AD_EXHAUSTED_RECHECK_COOLDOWN_MS,
     build_guarded_rewarded_ad_card,
     build_non_success_ad_draft,
     evaluate_rewarded_ad_eligibility,
+    persist_ad_recheck_due_at_ms,
     read_rewarded_ad_module_daily_state,
     resolve_ad_player_outcome,
 )
@@ -194,7 +196,7 @@ class BattleStageAdAfkClaimTask(BaseAutonomousTask):
         role=TaskRole.STANDALONE,
         default_tier=PriorityTier.P3,
         default_order=150,
-        finish_scope=FinishScope.DAILY,
+        finish_scope=FinishScope.CYCLE,
         preemptible=True,
         preempt_withdrawal_timeout_ms=90_000,
         leaves_clean_hud=True,
@@ -215,10 +217,6 @@ class BattleStageAdAfkClaimTask(BaseAutonomousTask):
     def evaluate_eligibility(self, view: EligibilityView) -> TaskEligibility:
         if not _is_stage_ad_afk_enabled(view.desired_config):
             return TaskEligibility.disabled("网页配置未开启闯关挂机 2 小时收益激励广告")
-
-        daily_st = _read_stage_ad_afk_daily_state(view.daily_ledger)
-        if bool(daily_st.get("exhaustedToday")) or int(daily_st.get("claimedCount", 0) or 0) >= DAILY_LIMIT:
-            return TaskEligibility.finished_daily("今日闯关挂机 2 小时收益激励广告已领取")
 
         return evaluate_rewarded_ad_eligibility(
             view,
@@ -340,14 +338,23 @@ class BattleStageAdAfkClaimTask(BaseAutonomousTask):
                 verified_noop_reason=WAVE_AD_BUDGET_EXHAUSTED_REASON,
             )
 
-        async def _persist_state(*, claimed: int, exhausted: bool, status_text: str) -> None:
+        async def _persist_state(
+            *,
+            claimed: int,
+            exhausted: bool,
+            status_text: str,
+            recheck_due_at_ms: int | None = None,
+        ) -> None:
+            patch: dict[str, Any] = {
+                "claimedCount": claimed,
+                "dailyLimit": DAILY_LIMIT,
+                "exhaustedToday": exhausted,
+            }
+            if recheck_due_at_ms is not None:
+                patch["recheckDueAtMs"] = int(recheck_due_at_ms)
             await ctx.update_module_daily_state(
                 self._module_id,
-                {
-                    "claimedCount": claimed,
-                    "dailyLimit": DAILY_LIMIT,
-                    "exhaustedToday": exhausted,
-                },
+                patch,
             )
             if ad_ledger is not None:
                 ad_ledger.record_task_progress(
@@ -431,18 +438,31 @@ class BattleStageAdAfkClaimTask(BaseAutonomousTask):
                     f"免费领奖清零后挂机时间未降至 1 分钟内（timer={insp.timer_text!r}）"
                 )
 
-        # 3. 已确认 < 00:01:00：正向确认紫色气泡 [📺 2小时收益] 不存在 -> 当日已耗尽
+        # 3. 已确认 < 00:01:00：正向确认紫色气泡 [📺 2小时收益] 不存在 -> 进入 12 小时持久化复检冷却
         if insp.bubble_absent_confirmed:
+            next_recheck_ms = ctx.now_ms() + AD_EXHAUSTED_RECHECK_COOLDOWN_MS
             ctx.set_module_output(
                 self._module_id,
                 {"claimedThisRun": 0, "exhaustedToday": True, "freeClaimReset": free_claim_reset_done},
             )
 
             async def _commit_already_exhausted() -> None:
-                await _persist_state(claimed=0, exhausted=True, status_text="今日 2 小时收益已耗尽")
+                await persist_ad_recheck_due_at_ms(
+                    ctx,
+                    module_id=self._module_id,
+                    next_due_at_ms=next_recheck_ms,
+                )
+                await _persist_state(
+                    claimed=0,
+                    exhausted=True,
+                    status_text="本周期 2 小时收益已耗尽，约 12 小时后复检",
+                    recheck_due_at_ms=next_recheck_ms,
+                )
 
-            return TaskExecutionDraft.completed(
-                finish_scope=FinishScope.DAILY,
+            return TaskExecutionDraft.waiting_schedule(
+                next_recheck_ms,
+                persistent=True,
+                wait_summary="闯关挂机 2 小时收益本周期已耗尽，约 12 小时后复检",
                 claimed_made_progress=False,
                 daily_exhaustion=DailyExhaustionEvidence(
                     kind="stage_afk_2h_bubble_absent",
@@ -541,11 +561,25 @@ class BattleStageAdAfkClaimTask(BaseAutonomousTask):
                 },
             )
 
-            async def _commit_claimed() -> None:
-                await _persist_state(claimed=1, exhausted=True, status_text="今日 1/1 已领取")
+            next_recheck_ms = ctx.now_ms() + AD_EXHAUSTED_RECHECK_COOLDOWN_MS
 
-            return TaskExecutionDraft.completed(
-                finish_scope=FinishScope.DAILY,
+            async def _commit_claimed() -> None:
+                await persist_ad_recheck_due_at_ms(
+                    ctx,
+                    module_id=self._module_id,
+                    next_due_at_ms=next_recheck_ms,
+                )
+                await _persist_state(
+                    claimed=1,
+                    exhausted=True,
+                    status_text="本周期 1/1 已领取，约 12 小时后复检",
+                    recheck_due_at_ms=next_recheck_ms,
+                )
+
+            return TaskExecutionDraft.waiting_schedule(
+                next_recheck_ms,
+                persistent=True,
+                wait_summary="闯关挂机 2 小时收益已领取，约 12 小时后复检",
                 claimed_made_progress=True,
                 action_evidences=(
                     ActionEvidence(

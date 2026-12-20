@@ -24,6 +24,9 @@ from backend.engine.core.contracts import (
     TaskExecutionDraft,
 )
 from backend.engine.rewarded_ad_ledger import (
+    AD_EXHAUSTED_RECHECK_COOLDOWN_KEY,
+    AD_EXHAUSTED_RECHECK_COOLDOWN_MS,
+    AD_EXHAUSTED_RECHECK_REASON,
     AD_UNAVAILABLE_TASK_COOLDOWN_MS,
     AdOutcomeDecision,
     RewardedAdSessionLedger,
@@ -85,13 +88,74 @@ def read_rewarded_ad_module_daily_state(
     return dict(raw) if isinstance(raw, Mapping) else {}
 
 
+def read_ad_recheck_due_at_ms(
+    runtime_state: Mapping[str, Any] | None,
+    module_id: str,
+) -> int | None:
+    """只读读取激励广告模块的 12 小时周期复检到期时间戳（`cooldowns_json` 持久化）。"""
+    if not isinstance(runtime_state, Mapping):
+        return None
+    raw: Any = None
+    cooldowns = runtime_state.get("cooldowns")
+    if isinstance(cooldowns, Mapping):
+        raw = cooldowns.get(f"{module_id}:{AD_EXHAUSTED_RECHECK_COOLDOWN_KEY}")
+    if raw is None:
+        mod_cds = runtime_state.get("moduleCooldowns")
+        if isinstance(mod_cds, Mapping):
+            mod_map = mod_cds.get(module_id)
+            if isinstance(mod_map, Mapping):
+                raw = mod_map.get(AD_EXHAUSTED_RECHECK_COOLDOWN_KEY)
+    if isinstance(raw, bool) or raw is None:
+        return None
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if val > 0 else None
+
+
+async def persist_ad_recheck_due_at_ms(
+    ctx: TaskExecutionContext,
+    *,
+    module_id: str,
+    next_due_at_ms: int,
+) -> None:
+    """将激励广告下次 12 小时复检时间戳持久化写入 `real_engine_runtime_state.cooldowns_json` 并同步内存。"""
+    namespaced_key = f"{module_id}:{AD_EXHAUSTED_RECHECK_COOLDOWN_KEY}"
+    cooldowns = dict(ctx.runtime_state.get("cooldowns") or {})
+    cooldowns[namespaced_key] = int(next_due_at_ms)
+    updated_rt = dict(ctx.runtime_state)
+    updated_rt["cooldowns"] = cooldowns
+    ctx.runtime_state = updated_rt
+    legacy = ctx.as_legacy_cycle_context() if hasattr(ctx, "as_legacy_cycle_context") else None
+    if legacy is not None:
+        legacy.runtime_state = dict(updated_rt)
+
+    if hasattr(ctx, "update_module_cooldowns"):
+        if ctx.sink is None or hasattr(ctx.sink, "update_module_cooldowns"):
+            await ctx.update_module_cooldowns(
+                module_id,
+                {AD_EXHAUSTED_RECHECK_COOLDOWN_KEY: int(next_due_at_ms)},
+            )
+
+
 def evaluate_rewarded_ad_eligibility(
     view: EligibilityView,
     *,
     task_id: str,
     module_id: str,
+    respect_recheck_cooldown: bool = True,
 ) -> TaskEligibility:
-    """合并激励广告账本等待源与模块冷却等待源，严格遵守 CODING_STANDARDS #5 取最早唤醒点 `min(...)`。"""
+    """合并激励广告 12 小时复检冷却、账本等待源与模块冷却等待源。"""
+    if respect_recheck_cooldown:
+        recheck_due = read_ad_recheck_due_at_ms(view.runtime_state, module_id)
+        if recheck_due is not None and int(view.now_ms) < recheck_due:
+            return TaskEligibility.waiting_schedule(
+                recheck_due,
+                reason=AD_EXHAUSTED_RECHECK_REASON,
+                persistent=True,
+            )
+
     wait_candidates: list[tuple[int, str, bool]] = []
     ad_ledger = getattr(view, "rewarded_ad_ledger", None)
     if isinstance(ad_ledger, RewardedAdSessionLedger):
@@ -260,10 +324,15 @@ def build_guarded_rewarded_ad_card(
 
 
 __all__ = [
+    "AD_EXHAUSTED_RECHECK_COOLDOWN_KEY",
+    "AD_EXHAUSTED_RECHECK_COOLDOWN_MS",
+    "AD_EXHAUSTED_RECHECK_REASON",
     "build_guarded_rewarded_ad_card",
     "build_non_success_ad_draft",
     "evaluate_rewarded_ad_eligibility",
     "is_still_in_rewarded_ad",
+    "persist_ad_recheck_due_at_ms",
+    "read_ad_recheck_due_at_ms",
     "read_rewarded_ad_module_daily_state",
     "resolve_ad_player_outcome",
     "sync_module_daily_state_mem",
