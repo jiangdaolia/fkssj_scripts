@@ -46,6 +46,7 @@ from backend.engine.scheduling_projector import project_scheduling_config
 from backend.engine.three_module_loop import (
     ARENA_ALLOWED_MODULE_IDS,
     FREE_RECRUIT_ALLOWED_MODULE_IDS,
+    HOMELAND_ALLOWED_MODULE_IDS,
     LEAGUE_ALLOWED_MODULE_IDS,
     MUSEUM_ALLOWED_MODULE_IDS,
     REWARDED_AD_ALLOWED_MODULE_IDS,
@@ -701,6 +702,7 @@ async def test_museum_explore_runs_after_three_module_loop_and_respects_cooldown
         *FREE_RECRUIT_ALLOWED_MODULE_IDS,
         *LEAGUE_ALLOWED_MODULE_IDS,
         *ARENA_ALLOWED_MODULE_IDS,
+        *HOMELAND_ALLOWED_MODULE_IDS,
     )
 
     # 默认注册表与能力投影已点亮 island.museum（partial：实现自动探宝派遣，不含工厂需求源）

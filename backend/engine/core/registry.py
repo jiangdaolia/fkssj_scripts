@@ -481,7 +481,7 @@ def build_default_module_registry(
     *,
     extra_modules: Iterable[GameplayModule] = (),
 ) -> ModuleRegistry:
-    """构造显式集中玩法模块注册表：默认装配全部 24 类已实现一等玩法模块（含英雄/藏品纯免费倒计时、博物馆探宝、竞技场定时扫荡、积分赛挂机领奖与 5 个跨模块激励广告自治任务）。"""
+    """构造显式集中玩法模块注册表：默认装配全部 25 类已实现一等玩法模块（含家园工坊、英雄/藏品纯免费倒计时、博物馆探宝、竞技场定时扫荡、积分赛挂机领奖与 5 个跨模块激励广告自治任务）。"""
     if modules is not None:
         reg = ModuleRegistry(modules)
     else:
@@ -506,6 +506,7 @@ def build_default_module_registry(
             IslandFishingModule,
             IslandSalvageModule,
         )
+        from backend.engine.modules.island.homeland import IslandHomelandModule
         from backend.engine.modules.island.museum import IslandMuseumModule
         from backend.engine.modules.island.resident import IslandResidentModule
         from backend.engine.modules.welfare.ad_shop import WelfareAdShopModule
@@ -526,6 +527,7 @@ def build_default_module_registry(
                 GuildOrderModule(),
                 IslandResidentModule(),
                 IslandMuseumModule(),
+                IslandHomelandModule(),
                 HeroFreeRecruitModule(),
                 AntiqueFreeRecruitModule(),
                 WelfareDailyModule(),
