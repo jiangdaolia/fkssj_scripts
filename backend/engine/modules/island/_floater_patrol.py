@@ -1,11 +1,13 @@
-"""基地大地图零缩放环海平移巡航、微平移避黑名单与四态漂浮物打捞闭环（ADR-0033）。
+"""基地大地图零缩放左上到右下 S 型全覆盖巡航、微平移避黑名单与四态漂浮物打捞闭环（ADR-0033）。
 
 职责边界：
 - 零 PyObjC 依赖，全部视觉感知与输入操作均经 `TaskExecutionContext` 与 `PlatformPorts` 路由；
-- 严禁发送任何滚轮缩放事件；起点由共享装备厂快捷栏复位锚定，随后沿北 → 东 → 南 → 西顺时针外海环线
-  分步安全拖拽平移（边界 MAD 收敛自动拐弯），退出时必调用 `invalidate_stage1_camera_reset`；
+- 严禁发送任何滚轮缩放事件；起点由共享装备厂快捷栏复位锚定，先快速归位至西北角（左上角），
+  随后按小步幅 S 型（蛇形往复行）从左上到右下全覆盖平移巡航：每滑一步截一帧判别是否有目标，
+  针对窗口四边常驻 HUD 图标遮挡保留高重叠率（宁可重复覆盖、绝不少覆盖），退出时必调用
+  `invalidate_stage1_camera_reset`；
 - 绝不放开全局 10 类付费硬黑名单：命中黑名单投影区（或浮标下方 `👋 打捞` 圆钮会撞黑名单/底栏）的目标，
-  一律先执行安全微平移将其拖入屏幕中央零冲突安全区再重新检出并点击；
+  一律先执行安全微平移将其拖入屏幕中央零冲突安全区再重新检出并点击，本视口清空后按净位移反向回正防行漂移；
 - 覆盖四态点击闭环：
   1. 普通漂浮物点击后冒出绿色圆圈对勾 `✔`（或局部像素/原料变化）；
   2. 白杆球形浮标首次点击弹出深蓝圆钮 `👋 打捞`，二次安全点击后冒出 `✔` 或进入领奖/广告弹窗；
@@ -72,22 +74,33 @@ _MICRO_PAN_MIN_SHIFT_PX = 35.0
 _MAX_TARGETS_PER_VIEWPORT = 12
 _MAX_MICRO_PANS_PER_VIEWPORT = 4
 
-# 顺时针环海平移路点（手指滑动方向与镜头移动方向相反）：
-# (leg_name, (x1, y1, x2, y2), max_steps)
-SEA_PATROL_LEGS: tuple[tuple[str, tuple[float, float, float, float], int], ...] = (
-    ("to_north", (450.0, 500.0, 450.0, 1140.0), 4),
-    ("north_east", (660.0, 820.0, 220.0, 820.0), 5),
-    ("east_south", (450.0, 1140.0, 450.0, 500.0), 7),
-    ("south_west", (220.0, 820.0, 660.0, 820.0), 8),
-    ("west_north", (450.0, 500.0, 450.0, 1140.0), 7),
-    ("north_close", (660.0, 820.0, 220.0, 820.0), 4),
-)
+# 左上到右下小步幅 S 型（蛇形）全图覆盖参数（针对四边 HUD 图标遮挡保留高重叠率，宁可重复绝不遗漏）：
+# 手指滑动方向与镜头移动方向相反：
+# - 水平小步 280px（实机镜头位移 ~170..240px，相对无遮挡中窗 410..560px 保有 >=45~60% 重叠）
+# - 垂直小步 380px（实机镜头位移 ~245..320px，相对无遮挡中窗 880..1070px 保有 >=65% 重叠）
+PATROL_STEP_H_PX = 280.0
+PATROL_STEP_V_PX = 380.0
+PATROL_DRAG_RIGHT: tuple[float, float, float, float] = (590.0, 820.0, 310.0, 820.0)
+PATROL_DRAG_LEFT: tuple[float, float, float, float] = (310.0, 820.0, 590.0, 820.0)
+PATROL_DRAG_DOWN: tuple[float, float, float, float] = (450.0, 1010.0, 450.0, 630.0)
 
-PATROL_DRAG_DURATION_S = 0.32
-PATROL_DRAG_STEPS = 12
-PATROL_PAN_SETTLE_S = 0.45
-PATROL_EDGE_MAD_THRESHOLD = 2.6
+# Phase 1 西北角（左上角）快速归位拖拽（归位完成后即由 Phase 2 从左上角启动 100% 全图 S 型扫描）
+PATROL_HOME_NORTH_DRAG: tuple[float, float, float, float] = (450.0, 580.0, 450.0, 980.0)
+PATROL_HOME_WEST_DRAG: tuple[float, float, float, float] = (280.0, 820.0, 620.0, 820.0)
+PATROL_HOME_MAX_STEPS = 16
+PATROL_MAX_COLS = 24
+PATROL_MAX_ROWS = 20
+
+# 快速利落单步滑动 + 每步截一帧判别（smoothstep 慢停 + drag_end_dwell 抑制惯性过冲）
+PATROL_DRAG_DURATION_S = 0.18
+PATROL_DRAG_STEPS = 8
+PATROL_PAN_SETTLE_S = 0.20
+PATROL_HOME_SETTLE_S = 0.18
+
+# 经 60 帧实机网格标定：(21, 21) 高斯平滑后真实平移 blur_mad >= 2.64，真实撞边 <= 2.28
+PATROL_EDGE_MAD_THRESHOLD = 2.45
 PATROL_EDGE_CONFIRM_STEPS = 2
+_PLAYFIELD_BLUR_KSIZE = 21
 
 _FLOATER_VERIFY_PATCH_HALF_PX = 45
 _FLOATER_CHANGE_MAD_THRESHOLD = 3.0
@@ -149,10 +162,11 @@ class _PatrolClickConfig:
 
 @dataclass
 class SeaPatrolOutcome:
-    """单轮基地全海面漂浮物平移打捞汇总。"""
+    """单轮基地全海面漂浮物 S 型全覆盖平移打捞汇总。"""
 
     frames_processed: int = 0
     viewports_visited: int = 0
+    rows_swept: int = 0
     floaters_detected: int = 0
     floaters_clicked: int = 0
     buoys_salvaged: int = 0
@@ -185,11 +199,14 @@ def compute_local_patch_mad(
 
 
 def compute_playfield_mad(frame_a_bgr: np.ndarray, frame_b_bgr: np.ndarray) -> float:
-    """计算去除四边 HUD 后的中央海面作业区灰度 MAD，用于判定平移是否到达地图边界。"""
+    """计算去除四边 HUD 并经低通高斯平滑抑制海浪闪烁后的中央海面灰度 MAD，用于判定是否撞边。"""
     ga = cv2.cvtColor(frame_a_bgr[260:1360, 150:740], cv2.COLOR_BGR2GRAY).astype(np.float32)
     gb = cv2.cvtColor(frame_b_bgr[260:1360, 150:740], cv2.COLOR_BGR2GRAY).astype(np.float32)
     if ga.size == 0 or ga.shape != gb.shape:
         return 0.0
+    if ga.shape[0] >= _PLAYFIELD_BLUR_KSIZE and ga.shape[1] >= _PLAYFIELD_BLUR_KSIZE:
+        ga = cv2.GaussianBlur(ga, (_PLAYFIELD_BLUR_KSIZE, _PLAYFIELD_BLUR_KSIZE), 0)
+        gb = cv2.GaussianBlur(gb, (_PLAYFIELD_BLUR_KSIZE, _PLAYFIELD_BLUR_KSIZE), 0)
     return float(np.mean(np.abs(ga - gb)))
 
 
@@ -214,6 +231,23 @@ def needs_micro_pan_for_target(
     return False
 
 
+def _build_safe_drag_for_delta(dx: float, dy: float) -> tuple[float, float, float, float] | None:
+    """将期望手指位移 `(dx, dy)` 裁剪并居中映射到安全拖拽盒内（零冲突 10 类付费黑名单）。"""
+    cdx = max(-_MICRO_PAN_MAX_STEP_X, min(_MICRO_PAN_MAX_STEP_X, float(dx)))
+    cdy = max(-_MICRO_PAN_MAX_STEP_Y, min(_MICRO_PAN_MAX_STEP_Y, float(dy)))
+    if abs(cdx) < 20.0 and abs(cdy) < 20.0:
+        return None
+    mid_x = 0.5 * (SAFE_DRAG_X_MIN + SAFE_DRAG_X_MAX)
+    mid_y = 0.5 * (SAFE_DRAG_Y_MIN + SAFE_DRAG_Y_MAX)
+    x1 = max(SAFE_DRAG_X_MIN, min(SAFE_DRAG_X_MAX, mid_x - 0.5 * cdx))
+    y1 = max(SAFE_DRAG_Y_MIN, min(SAFE_DRAG_Y_MAX, mid_y - 0.5 * cdy))
+    x2 = max(SAFE_DRAG_X_MIN, min(SAFE_DRAG_X_MAX, x1 + cdx))
+    y2 = max(SAFE_DRAG_Y_MIN, min(SAFE_DRAG_Y_MAX, y1 + cdy))
+    if abs(x2 - x1) < 20.0 and abs(y2 - y1) < 20.0:
+        return None
+    return (round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1))
+
+
 def compute_micro_pan_drag(
     cx: float,
     cy: float,
@@ -225,16 +259,7 @@ def compute_micro_pan_drag(
     dy = max(-_MICRO_PAN_MAX_STEP_Y, min(_MICRO_PAN_MAX_STEP_Y, float(target_center[1]) - float(cy)))
     if abs(dx) < _MICRO_PAN_MIN_SHIFT_PX and abs(dy) < _MICRO_PAN_MIN_SHIFT_PX:
         return None
-
-    mid_x = 0.5 * (SAFE_DRAG_X_MIN + SAFE_DRAG_X_MAX)
-    mid_y = 0.5 * (SAFE_DRAG_Y_MIN + SAFE_DRAG_Y_MAX)
-    x1 = max(SAFE_DRAG_X_MIN, min(SAFE_DRAG_X_MAX, mid_x - 0.5 * dx))
-    y1 = max(SAFE_DRAG_Y_MIN, min(SAFE_DRAG_Y_MAX, mid_y - 0.5 * dy))
-    x2 = max(SAFE_DRAG_X_MIN, min(SAFE_DRAG_X_MAX, x1 + dx))
-    y2 = max(SAFE_DRAG_Y_MIN, min(SAFE_DRAG_Y_MAX, y1 + dy))
-    if abs(x2 - x1) < 20.0 and abs(y2 - y1) < 20.0:
-        return None
-    return (round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1))
+    return _build_safe_drag_for_delta(dx, dy)
 
 
 def _is_static_frame_window(ports: Any) -> bool:
@@ -645,6 +670,99 @@ def _attempt_single_target_click(
     return (False, "no_change", None, after_frame, before_owned)
 
 
+def _execute_patrol_drag_step(
+    ctx: TaskExecutionContext,
+    prev_frame: CapturedFrame,
+    drag_vec: tuple[float, float, float, float],
+    outcome: SeaPatrolOutcome,
+    *,
+    label: str,
+    live_mode: bool,
+    settle_s: float,
+    base_settle: float,
+    stream_timeout_s: float,
+) -> tuple[bool, CapturedFrame | None, float]:
+    """执行单步安全平移、重置漂浮物冷却、截一帧并确保回到干净 HUD，返回 `(ok, nxt_frame, step_mad)`。"""
+    ports = require_ports(ctx)
+    x1, y1, x2, y2 = drag_vec
+    safe_drag(
+        ctx,
+        x1,
+        y1,
+        x2,
+        y2,
+        label=label,
+        duration_s=PATROL_DRAG_DURATION_S if live_mode else 0.0,
+        steps=PATROL_DRAG_STEPS if live_mode else 2,
+        settle_s=settle_s if live_mode else 0.0,
+    )
+    outcome.camera_moved = True
+    reset_cd = getattr(ports.vision, "reset_floater_cooldown", None)
+    if callable(reset_cd):
+        reset_cd()
+
+    nxt_frame = _grab_stable_frame(ctx, prefer_stream=False, stream_timeout_s=stream_timeout_s)
+    if nxt_frame is None:
+        return (False, None, 0.0)
+    outcome.frames_processed += 1
+
+    if not is_clean_hud_frame(ctx, nxt_frame):
+        ok_retreat, nxt_frame = _safe_retreat_to_clean_hud(
+            ctx, nxt_frame, settle_s=base_settle
+        )
+        if not ok_retreat:
+            return (False, nxt_frame, 0.0)
+
+    step_mad = compute_playfield_mad(prev_frame.frame_bgr, nxt_frame.frame_bgr)
+    return (True, nxt_frame, step_mad)
+
+
+def _restore_micro_pan_offset(
+    ctx: TaskExecutionContext,
+    cur_frame: CapturedFrame,
+    net_micro_dx: float,
+    net_micro_dy: float,
+    outcome: SeaPatrolOutcome,
+    *,
+    live_mode: bool,
+    base_settle: float,
+    stream_timeout_s: float,
+) -> CapturedFrame:
+    """微平移避黑名单清空目标后，按净位移反向回正，保证 S 型巡航行轨不偏移漏扫。"""
+    rem_dx = -float(net_micro_dx)
+    rem_dy = -float(net_micro_dy)
+    frame = cur_frame
+    for step_idx in range(_MAX_MICRO_PANS_PER_VIEWPORT):
+        if abs(rem_dx) < _MICRO_PAN_MIN_SHIFT_PX and abs(rem_dy) < _MICRO_PAN_MIN_SHIFT_PX:
+            break
+        raise_if_interrupted(ctx)
+        if ctx.should_preempt():
+            outcome.preempted = True
+            return frame
+        drag_vec = _build_safe_drag_for_delta(rem_dx, rem_dy)
+        if drag_vec is None:
+            break
+        ok, nxt_frame, restore_mad = _execute_patrol_drag_step(
+            ctx,
+            frame,
+            drag_vec,
+            outcome,
+            label=f"floater:micro_pan_restore_{step_idx}",
+            live_mode=live_mode,
+            settle_s=PATROL_PAN_SETTLE_S,
+            base_settle=base_settle,
+            stream_timeout_s=stream_timeout_s,
+        )
+        if not ok or nxt_frame is None:
+            break
+        frame = nxt_frame
+        rem_dx -= drag_vec[2] - drag_vec[0]
+        rem_dy -= drag_vec[3] - drag_vec[1]
+        if restore_mad < PATROL_EDGE_MAD_THRESHOLD:
+            break
+    return frame
+
+
 def _scan_and_salvage_viewport(
     ctx: TaskExecutionContext,
     frame: CapturedFrame,
@@ -653,13 +771,18 @@ def _scan_and_salvage_viewport(
     before_owned: dict[str, int],
     allow_micro_pan: bool,
     click_cfg: _PatrolClickConfig,
+    restore_micro_pan: bool = True,
 ) -> tuple[CapturedFrame, dict[str, int]]:
-    """在当前停靠视口内清空全部可打捞海面漂浮物与白杆浮标（含微平移避 10 类付费黑名单）。"""
+    """在当前停靠视口内清空全部可打捞海面漂浮物与白杆浮标（含微平移避 10 类付费黑名单及回正）。"""
     ports = require_ports(ctx)
+    live_mode = _is_live_clock(ctx)
+    base_settle = max(0.35, post_click_settle_s(ctx)) if live_mode else 0.0
     cur_frame = frame
     cur_owned = before_owned
     attempted_pts: list[tuple[float, float]] = []
     micro_pans_used = 0
+    net_micro_dx = 0.0
+    net_micro_dy = 0.0
 
     for _round_idx in range(_MAX_TARGETS_PER_VIEWPORT):
         raise_if_interrupted(ctx)
@@ -718,33 +841,25 @@ def _scan_and_salvage_viewport(
                     attempted_pts.append((float(cand.cx), float(cand.cy)))
                     continue
                 micro_pans_used += 1
-                x1, y1, x2, y2 = drag_vec
-                safe_drag(
+                ok_pan, panned_frame, pan_mad = _execute_patrol_drag_step(
                     ctx,
-                    x1,
-                    y1,
-                    x2,
-                    y2,
+                    cur_frame,
+                    drag_vec,
+                    outcome,
                     label="floater:micro_pan_to_safe_center",
-                    duration_s=PATROL_DRAG_DURATION_S if _is_live_clock(ctx) else 0.0,
-                    steps=PATROL_DRAG_STEPS if _is_live_clock(ctx) else 2,
-                    settle_s=PATROL_PAN_SETTLE_S if _is_live_clock(ctx) else 0.0,
+                    live_mode=live_mode,
+                    settle_s=PATROL_PAN_SETTLE_S,
+                    base_settle=base_settle,
+                    stream_timeout_s=click_cfg.stream_timeout_s,
                 )
-                outcome.camera_moved = True
-                reset_cd = getattr(ports.vision, "reset_floater_cooldown", None)
-                if callable(reset_cd):
-                    reset_cd()
-                panned_frame = _grab_stable_frame(
-                    ctx, prefer_stream=False, stream_timeout_s=click_cfg.stream_timeout_s
-                )
-                if panned_frame is None:
+                if not ok_pan or panned_frame is None:
                     break
-                outcome.frames_processed += 1
-                pan_mad = compute_playfield_mad(cur_frame.frame_bgr, panned_frame.frame_bgr)
                 cur_frame = panned_frame
                 if pan_mad < PATROL_EDGE_MAD_THRESHOLD:
                     attempted_pts.append((float(cand.cx), float(cand.cy)))
                 else:
+                    net_micro_dx += drag_vec[2] - drag_vec[0]
+                    net_micro_dy += drag_vec[3] - drag_vec[1]
                     attempted_pts.clear()
                 continue
 
@@ -763,6 +878,185 @@ def _scan_and_salvage_viewport(
             outcome.preempted = True
             return cur_frame, cur_owned
 
+    if restore_micro_pan and (
+        abs(net_micro_dx) >= _MICRO_PAN_MIN_SHIFT_PX
+        or abs(net_micro_dy) >= _MICRO_PAN_MIN_SHIFT_PX
+    ):
+        cur_frame = _restore_micro_pan_offset(
+            ctx,
+            cur_frame,
+            net_micro_dx,
+            net_micro_dy,
+            outcome,
+            live_mode=live_mode,
+            base_settle=base_settle,
+            stream_timeout_s=click_cfg.stream_timeout_s,
+        )
+
+    return cur_frame, cur_owned
+
+
+def _home_to_top_left_corner(
+    ctx: TaskExecutionContext,
+    anchor_frame: CapturedFrame,
+    outcome: SeaPatrolOutcome,
+    *,
+    live_mode: bool,
+    base_settle: float,
+    stream_timeout_s: float,
+) -> CapturedFrame | None:
+    """Phase 1：从装备厂锚点快速归位至基地大地图西北角（左上角：先抵北墙，再抵西墙）。"""
+    cur_frame = anchor_frame
+    for leg_name, drag_vec in (
+        ("home_north", PATROL_HOME_NORTH_DRAG),
+        ("home_west", PATROL_HOME_WEST_DRAG),
+    ):
+        stale_edge_steps = 0
+        for step_idx in range(PATROL_HOME_MAX_STEPS):
+            raise_if_interrupted(ctx)
+            if ctx.should_preempt():
+                outcome.preempted = True
+                return cur_frame
+            ok, nxt_frame, step_mad = _execute_patrol_drag_step(
+                ctx,
+                cur_frame,
+                drag_vec,
+                outcome,
+                label=f"floater:patrol_{leg_name}_{step_idx}",
+                live_mode=live_mode,
+                settle_s=PATROL_HOME_SETTLE_S,
+                base_settle=base_settle,
+                stream_timeout_s=stream_timeout_s,
+            )
+            if not ok or nxt_frame is None:
+                return None
+            cur_frame = nxt_frame
+            if step_mad < PATROL_EDGE_MAD_THRESHOLD:
+                stale_edge_steps += 1
+                if stale_edge_steps >= PATROL_EDGE_CONFIRM_STEPS:
+                    break
+            else:
+                stale_edge_steps = 0
+    return cur_frame
+
+
+def _run_serpentine_full_map_sweep(
+    ctx: TaskExecutionContext,
+    nw_frame: CapturedFrame,
+    outcome: SeaPatrolOutcome,
+    *,
+    before_owned: dict[str, int],
+    click_cfg: _PatrolClickConfig,
+    live_mode: bool,
+    base_settle: float,
+    stream_timeout_s: float,
+) -> tuple[CapturedFrame, dict[str, int]]:
+    """Phase 2：自左上角（西北角）出发执行小步幅 S 型往复行全图覆盖，直至确认抵达南边墙。"""
+    cur_frame = nw_frame
+    cur_owned = before_owned
+
+    # 首站：西北角起点视口先截帧判别与打捞
+    outcome.viewports_visited += 1
+    cur_frame, cur_owned = _scan_and_salvage_viewport(
+        ctx,
+        cur_frame,
+        outcome,
+        before_owned=cur_owned,
+        allow_micro_pan=True,
+        click_cfg=click_cfg,
+    )
+    if outcome.preempted:
+        return cur_frame, cur_owned
+
+    going_right = True
+    for row_idx in range(PATROL_MAX_ROWS):
+        outcome.rows_swept += 1
+        row_drag = PATROL_DRAG_RIGHT if going_right else PATROL_DRAG_LEFT
+        dir_tag = "east" if going_right else "west"
+        stale_edge_steps = 0
+
+        for col_idx in range(PATROL_MAX_COLS):
+            raise_if_interrupted(ctx)
+            if ctx.should_preempt():
+                outcome.preempted = True
+                return cur_frame, cur_owned
+
+            ok, nxt_frame, step_mad = _execute_patrol_drag_step(
+                ctx,
+                cur_frame,
+                row_drag,
+                outcome,
+                label=f"floater:patrol_r{row_idx}_{dir_tag}_{col_idx}",
+                live_mode=live_mode,
+                settle_s=PATROL_PAN_SETTLE_S,
+                base_settle=base_settle,
+                stream_timeout_s=stream_timeout_s,
+            )
+            if not ok or nxt_frame is None:
+                return cur_frame, cur_owned
+
+            if step_mad < PATROL_EDGE_MAD_THRESHOLD:
+                stale_edge_steps += 1
+                if stale_edge_steps >= PATROL_EDGE_CONFIRM_STEPS:
+                    cur_frame = nxt_frame
+                    break
+            else:
+                stale_edge_steps = 0
+
+            outcome.viewports_visited += 1
+            cur_frame, cur_owned = _scan_and_salvage_viewport(
+                ctx,
+                nxt_frame,
+                outcome,
+                before_owned=cur_owned,
+                allow_micro_pan=True,
+                click_cfg=click_cfg,
+            )
+            if outcome.preempted:
+                return cur_frame, cur_owned
+
+        # 当前行抵达东/西墙 -> 小步向下换行（连续 2 步无位移则确认抵达南墙，底行已全扫完毕）
+        moved_down = False
+        for down_try in range(PATROL_EDGE_CONFIRM_STEPS):
+            raise_if_interrupted(ctx)
+            if ctx.should_preempt():
+                outcome.preempted = True
+                return cur_frame, cur_owned
+
+            ok_down, down_frame, down_mad = _execute_patrol_drag_step(
+                ctx,
+                cur_frame,
+                PATROL_DRAG_DOWN,
+                outcome,
+                label=f"floater:patrol_r{row_idx}_down_{down_try}",
+                live_mode=live_mode,
+                settle_s=PATROL_PAN_SETTLE_S,
+                base_settle=base_settle,
+                stream_timeout_s=stream_timeout_s,
+            )
+            if not ok_down or down_frame is None:
+                return cur_frame, cur_owned
+            cur_frame = down_frame
+            if down_mad >= PATROL_EDGE_MAD_THRESHOLD:
+                moved_down = True
+                break
+
+        if not moved_down:
+            break
+
+        going_right = not going_right
+        outcome.viewports_visited += 1
+        cur_frame, cur_owned = _scan_and_salvage_viewport(
+            ctx,
+            cur_frame,
+            outcome,
+            before_owned=cur_owned,
+            allow_micro_pan=True,
+            click_cfg=click_cfg,
+        )
+        if outcome.preempted:
+            return cur_frame, cur_owned
+
     return cur_frame, cur_owned
 
 
@@ -775,7 +1069,7 @@ def run_sea_patrol_salvage(
     stream_timeout_s: float = 0.5,
     click_settle_s: float = 0.05,
 ) -> SeaPatrolOutcome:
-    """执行基地海面漂浮物巡航打捞（真机走零缩放环海平移；离线静态序列夹具保持流式短扫兼容）。"""
+    """执行基地海面漂浮物巡航打捞（真机走零缩放左上到右下 S 型全覆盖；离线静态夹具保持流式短扫兼容）。"""
     ports = require_ports(ctx)
     outcome = SeaPatrolOutcome()
     pan_enabled = _supports_pan_patrol(ctx)
@@ -831,7 +1125,7 @@ def run_sea_patrol_salvage(
                     break
             return outcome
 
-        # --- 真机 / 可平移模拟海域：确定性装备厂复位 + 顺时针零缩放环海平移巡航 ---
+        # --- 真机 / 可平移模拟海域：装备厂复位 -> 西北角归位 -> 左上到右下小步幅 S 型全图覆盖 ---
         patrol_cfg = _PatrolClickConfig(
             sample_owned_fn=sample_owned_fn,
             prefer_stream=False,
@@ -852,76 +1146,28 @@ def run_sea_patrol_salvage(
         if anchor_frame is None:
             return outcome
         outcome.frames_processed += 1
-        outcome.viewports_visited += 1
 
-        cur_frame, cur_owned = _scan_and_salvage_viewport(
+        nw_frame = _home_to_top_left_corner(
             ctx,
             anchor_frame,
             outcome,
-            before_owned=cur_owned,
-            allow_micro_pan=True,
-            click_cfg=patrol_cfg,
+            live_mode=live_mode,
+            base_settle=base_settle,
+            stream_timeout_s=stream_timeout_s,
         )
-        if outcome.preempted:
+        if nw_frame is None or outcome.preempted:
             return outcome
 
-        for leg_name, (x1, y1, x2, y2), max_steps in SEA_PATROL_LEGS:
-            stale_edge_steps = 0
-            for step_idx in range(max_steps):
-                raise_if_interrupted(ctx)
-                if ctx.should_preempt():
-                    outcome.preempted = True
-                    return outcome
-
-                safe_drag(
-                    ctx,
-                    x1,
-                    y1,
-                    x2,
-                    y2,
-                    label=f"floater:patrol_{leg_name}_{step_idx}",
-                    duration_s=PATROL_DRAG_DURATION_S if live_mode else 0.0,
-                    steps=PATROL_DRAG_STEPS if live_mode else 2,
-                    settle_s=PATROL_PAN_SETTLE_S if live_mode else 0.0,
-                )
-                outcome.camera_moved = True
-                reset_cd = getattr(ports.vision, "reset_floater_cooldown", None)
-                if callable(reset_cd):
-                    reset_cd()
-
-                nxt_frame = _grab_stable_frame(
-                    ctx, prefer_stream=False, stream_timeout_s=stream_timeout_s
-                )
-                if nxt_frame is None:
-                    return outcome
-                outcome.frames_processed += 1
-                outcome.viewports_visited += 1
-
-                if not is_clean_hud_frame(ctx, nxt_frame):
-                    ok_retreat, nxt_frame = _safe_retreat_to_clean_hud(
-                        ctx, nxt_frame, settle_s=base_settle
-                    )
-                    if not ok_retreat:
-                        return outcome
-
-                step_mad = compute_playfield_mad(cur_frame.frame_bgr, nxt_frame.frame_bgr)
-                cur_frame, cur_owned = _scan_and_salvage_viewport(
-                    ctx,
-                    nxt_frame,
-                    outcome,
-                    before_owned=cur_owned,
-                    allow_micro_pan=True,
-                    click_cfg=patrol_cfg,
-                )
-                if outcome.preempted:
-                    return outcome
-                if step_mad < PATROL_EDGE_MAD_THRESHOLD:
-                    stale_edge_steps += 1
-                    if stale_edge_steps >= PATROL_EDGE_CONFIRM_STEPS:
-                        break
-                else:
-                    stale_edge_steps = 0
-
+        _run_serpentine_full_map_sweep(
+            ctx,
+            nw_frame,
+            outcome,
+            before_owned=cur_owned,
+            click_cfg=patrol_cfg,
+            live_mode=live_mode,
+            base_settle=base_settle,
+            stream_timeout_s=stream_timeout_s,
+        )
         return outcome
     finally:
         ports.window.stop_stream()
@@ -930,9 +1176,18 @@ def run_sea_patrol_salvage(
 
 
 __all__ = [
+    "PATROL_DRAG_DOWN",
+    "PATROL_DRAG_DURATION_S",
+    "PATROL_DRAG_LEFT",
+    "PATROL_DRAG_RIGHT",
+    "PATROL_DRAG_STEPS",
     "PATROL_EDGE_MAD_THRESHOLD",
+    "PATROL_HOME_NORTH_DRAG",
+    "PATROL_HOME_WEST_DRAG",
+    "PATROL_PAN_SETTLE_S",
+    "PATROL_STEP_H_PX",
+    "PATROL_STEP_V_PX",
     "SAFE_CENTER_PT",
-    "SEA_PATROL_LEGS",
     "SeaPatrolOutcome",
     "compute_local_patch_mad",
     "compute_micro_pan_drag",
