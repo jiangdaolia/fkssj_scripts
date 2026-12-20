@@ -29,6 +29,7 @@ from backend.engine.core.contracts import (
     TaskOutcomeStatus,
     TaskPipelineReport,
 )
+from backend.engine.core.demand_table import ModuleDemandTable
 from backend.engine.core.executor import TaskPipelineConfig, TaskPipelineExecutor
 from backend.engine.core.fact_store import FactStore
 from backend.engine.core.ledger import SharedResourceLedger
@@ -111,6 +112,7 @@ class ContractTestHarness:
     runner: StandaloneTaskRunner
     registry: ModuleRegistry
     template_store: VisionTemplateStore
+    demand_table: ModuleDemandTable | None = None
 
 
 def _wrap_single_unit_registry(unit: AutonomousTaskUnit) -> ModuleRegistry:
@@ -172,12 +174,11 @@ def build_contract_offline_context(
         epoch=epoch,
         clock_fn=lambda: int(bundle.clock.now_ms()),
     )
-    ledger = SharedResourceLedger(
+    demand_table = ModuleDemandTable(
         registry=eff_registry,
-        projection=projection,
-        desired_config=cfg,
-        degradation=safety.degradation,
+        epoch=epoch,
     )
+    ledger = SharedResourceLedger()
     ctx = TaskExecutionContext.standalone(
         account_id=account_id,
         epoch=epoch,
@@ -188,6 +189,7 @@ def build_contract_offline_context(
         safety=safety,
         fact_store=fact_store,
         ledger=ledger,
+        demand_table=demand_table,
         daily_ledger=daily_ledger,
         runtime_state=runtime_state,
         clock_fn=lambda: int(bundle.clock.now_ms()),
@@ -210,6 +212,7 @@ def build_contract_offline_context(
         runner=runner,
         registry=eff_registry,
         template_store=store,
+        demand_table=demand_table,
     )
 
 

@@ -41,6 +41,7 @@ from backend.engine.protocol import EngineSink
 from backend.engine.real_engine import RealExecutionEngine, RealSchedulerConfig
 from backend.engine.scheduling_projector import project_scheduling_config
 from backend.engine.three_module_loop import (
+    ARENA_ALLOWED_MODULE_IDS,
     FREE_RECRUIT_ALLOWED_MODULE_IDS,
     LEAGUE_ALLOWED_MODULE_IDS,
     MUSEUM_ALLOWED_MODULE_IDS,
@@ -110,6 +111,7 @@ def test_app_default_single_module_policy_allows_only_idle_chest_task_from_welfa
         *MUSEUM_ALLOWED_MODULE_IDS,
         *FREE_RECRUIT_ALLOWED_MODULE_IDS,
         *LEAGUE_ALLOWED_MODULE_IDS,
+        *ARENA_ALLOWED_MODULE_IDS,
     )
     assert "welfare.daily" not in policy.allowed_module_ids
     assert policy.allowed_task_ids == STAGE_AFK_ALLOWED_TASK_IDS == ("welfare.daily:idle_chest",)
@@ -161,7 +163,7 @@ async def test_scheduler_task_whitelist_isolates_idle_chest_and_excludes_evening
     )
     scheduler = TaskScheduler(
         registry=reg,
-        ledger=SharedResourceLedger(registry=reg, projection=projection),
+        ledger=SharedResourceLedger(),
         fact_store=FactStore(day_key="2026-06-15", epoch="ep-whitelist-1"),
         clock_fn=lambda: now_ms,
         cycle_loop_policy=policy,

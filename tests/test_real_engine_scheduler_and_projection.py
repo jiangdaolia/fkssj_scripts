@@ -70,6 +70,7 @@ EXPECTED_10_CONNECTED_CARDS = frozenset(
         "藏品",
         "联盟",
         "试炼副本",
+        "竞技场",
         "积分赛",
         "福利",
         "世界",
@@ -474,7 +475,7 @@ def test_slice1_native_10_module_projection_role_card_degradation_alert_and_even
         observed_at_ms=now_ms,
     )
     fact_store.set_fact(FACT_HUD_BASIC_MATERIALS, dict(s3.material_statuses), scope=FactScope.WAVE, observed_at_ms=now_ms)
-    ledger = SharedResourceLedger(registry=registry, projection=proj, desired_config=cfg)
+    ledger = SharedResourceLedger()
     ledger.set_inventory_snapshot(
         stock=dict(s1.stock),
         in_progress=dict(s1.in_progress),
@@ -525,11 +526,11 @@ def test_slice1_native_10_module_projection_role_card_degradation_alert_and_even
 
     modules = assembler.assemble_cards(ctx)
 
-    # 1. 严格仅含 15 张已实现/部分实现卡片，绝不含任何其余 10 张 unimplemented 卡片
+    # 1. 严格仅含 16 张已实现/部分实现卡片，绝不含任何其余 9 张 unimplemented 卡片
     active_cards = set(assembler.active_card_capabilities().keys())
     assert set(modules.keys()) == EXPECTED_10_CONNECTED_CARDS == active_cards
     unimplemented_cards = set(DEFAULT_25_CARD_MODULES) - EXPECTED_10_CONNECTED_CARDS
-    assert len(unimplemented_cards) == 10
+    assert len(unimplemented_cards) == 9
     for u in unimplemented_cards:
         assert u not in modules
 
@@ -1929,12 +1930,7 @@ async def test_foreground_retry_human_priority_wake_breaker_and_zero_redundant_r
                 proj_basic = project_scheduling_config(
                     session.desired_config, module_registry=reg_basic
                 )
-                ledger_basic = SharedResourceLedger(
-                    registry=reg_basic,
-                    projection=proj_basic,
-                    desired_config=session.desired_config,
-                    degradation=session.safety.degradation,
-                )
+                ledger_basic = SharedResourceLedger()
                 sched_basic = TaskScheduler(registry=reg_basic, ledger=ledger_basic)
 
                 async def _run_basic_guarded(_attempt: int) -> CycleContext:

@@ -77,6 +77,59 @@ describe('shareDomain 纯逻辑接缝', () => {
     expect(applied.unknownCatalogRefs).toHaveLength(1)
   })
 
+  it('配置分享码预览合并保持 basic.reconnectInterval、basic.taskPriorities 与 demandPriority 路径向后兼容', () => {
+    const originalDraft = {
+      basic: {
+        reconnectInterval: 300000,
+        taskPriorities: {},
+      },
+      island: {
+        factory: { demandPriority: ['trade', 'guild', 'resident', 'factory'] },
+        farm: { demandPriority: ['trade', 'guild', 'resident', 'factory'] },
+      },
+    }
+    const preview = {
+      format: 'fkssj1' as const,
+      schemaVersion: 1,
+      tabs: ['island'],
+      changeCount: 3,
+      groups: [],
+      strippedPaths: [],
+      ignoredPaths: [],
+      expandedPaths: [],
+      unknownCatalogRefs: [],
+      mergedConfig: {
+        basic: {
+          reconnectInterval: 420000,
+          taskPriorities: { P0: ['guild.order:recruit'], P1: ['island.cargo', 'island.resident:deliver'] },
+        },
+        island: {
+          factory: { demandPriority: ['guild', 'trade', 'resident', 'factory'] },
+          farm: { demandPriority: ['guild', 'trade', 'resident', 'factory'] },
+        },
+      },
+    }
+
+    const applied = applySharePreviewToDraft(originalDraft, preview)
+    expect(applied.nextDraft.basic.reconnectInterval).toBe(420000)
+    expect(applied.nextDraft.basic.taskPriorities).toEqual({
+      P0: ['guild.order:recruit'],
+      P1: ['island.cargo', 'island.resident:deliver'],
+    })
+    expect(applied.nextDraft.island.factory.demandPriority).toEqual([
+      'guild',
+      'trade',
+      'resident',
+      'factory',
+    ])
+    expect(applied.nextDraft.island.farm.demandPriority).toEqual([
+      'guild',
+      'trade',
+      'resident',
+      'factory',
+    ])
+  })
+
   it('准确汇总批量预检与批量隔离执行结果并提取失败重试角色 ID 列表', () => {
     const previewSummary = summarizeBatchPreview({
       format: 'json',

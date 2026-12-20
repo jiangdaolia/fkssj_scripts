@@ -236,12 +236,7 @@ async def test_instant_craft_completion_wakes_whole_trade_ship_and_guild_order_o
     registry = ModuleRegistry([IslandCargoModule(), GuildOrderModule()])
     projection = project_scheduling_config(cfg, module_registry=registry)
     safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-s5-ok", sink=sink)
-    ledger = SharedResourceLedger(
-        registry=registry,
-        projection=projection,
-        desired_config=cfg,
-        degradation=safety.degradation,
-    )
+    ledger = SharedResourceLedger()
     scheduler = TaskScheduler(registry=registry, ledger=ledger, clock_fn=bundle.ports.clock.now_ms)
 
     ctx = CycleContext(
@@ -259,10 +254,8 @@ async def test_instant_craft_completion_wakes_whole_trade_ship_and_guild_order_o
     ctx.ledger = ledger
     await ctx.hydrate_persisted_state()
 
-    # Wave 1：库存衣服=1（被贸易泊位 1 预留 1、仍缺 2；联盟缺衣服 1 -> 双双进入 waiting_resource）
+    # Wave 1：库存衣服=1 -> 贸易泊位 1 与联盟募兵写模块需求表并双双挂入非持久化 waiting_schedule（复用 basic.reconnectInterval）
     ledger.set_inventory_snapshot(stock={"衣服": 1, "酒精": 2, "海藻酒": 3})
-    ledger.mark_fresh()
-    ledger.recompute()
     await scheduler.hydrate(ctx)
     scheduler.fact_store.set_fact(
         "island.factory:snapshot",
@@ -276,19 +269,34 @@ async def test_instant_craft_completion_wakes_whole_trade_ship_and_guild_order_o
     v_b1 = scheduler.get_task_view("island.cargo:berth_1", now_ms=bundle.clock.now_ms())
     v_guild = scheduler.get_task_view("guild.order:recruit", now_ms=bundle.clock.now_ms())
     assert v_b1.state is TaskState.WAITING
-    assert v_b1.reason == WaitingReason.WAITING_RESOURCE.value
+    assert v_b1.reason == WaitingReason.WAITING_SCHEDULE.value
     assert v_guild.state is TaskState.WAITING
-    assert v_guild.reason == WaitingReason.WAITING_RESOURCE.value
+    assert v_guild.reason == WaitingReason.WAITING_SCHEDULE.value
+    assert ctx.demand_table is not None
+    assert ctx.demand_table.get_demands("island.cargo:berth_1") == {"衣服": 3}
+    assert ctx.demand_table.get_demands("guild.order:recruit") == {
+        "衣服": 1,
+        "酒精": 2,
+        "海藻酒": 2,
+    }
 
-    # Wave 2：模拟工厂秒产补齐衣服 +3 -> 总库存衣服=4，触发共享账本二次唤醒
+    # Wave 2：模拟工厂秒产补齐衣服 +3 -> 总库存衣服=4，且独立冷却 5 分钟到期后唤醒交货并清空表行
     ledger.observe_live_stock("衣服", 4)
-    ledger.recompute()
+    bundle.clock.advance(300.0)
+    scheduler.on_wake_tick(now_ms=bundle.clock.now_ms(), is_regular_wake=False, ctx=ctx)
     await scheduler.drain_until_quiescent(ctx)
 
     trade_out = ctx.get_module_output("island.cargo")
     guild_out = ctx.get_module_output("guild.order")
     assert trade_out is not None and trade_out.crates_loaded_now == 1
     assert guild_out is not None and guild_out.submitted_now is True
+    assert not ctx.demand_table.has_source("island.cargo:berth_1")
+    # 联盟募兵交完第 1 单后原地刷出第 2 单缺货，覆写新单总需量到模块需求表
+    assert ctx.demand_table.get_demands("guild.order:recruit") == {
+        "衣服": 1,
+        "酒精": 2,
+        "海藻酒": 2,
+    }
 
     daily = store.get_real_engine_daily_ledger(account_id, now_ms=bundle.clock.now_ms())
     assert daily["cargoLoadsCompleted"] == 1
@@ -364,12 +372,7 @@ async def test_partial_instant_craft_never_wakes_incomplete_trade_ship_or_guild_
     registry = ModuleRegistry([IslandCargoModule(), GuildOrderModule()])
     projection = project_scheduling_config(cfg, module_registry=registry)
     safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-s5-skip", sink=sink)
-    ledger = SharedResourceLedger(
-        registry=registry,
-        projection=projection,
-        desired_config=cfg,
-        degradation=safety.degradation,
-    )
+    ledger = SharedResourceLedger()
     scheduler = TaskScheduler(registry=registry, ledger=ledger, clock_fn=bundle.ports.clock.now_ms)
     ctx = CycleContext(
         account_id=account_id,
@@ -386,8 +389,6 @@ async def test_partial_instant_craft_never_wakes_incomplete_trade_ship_or_guild_
     await ctx.hydrate_persisted_state()
 
     ledger.set_inventory_snapshot(stock={"衣服": 0, "海藻酒": 0, "酒精": 2}, in_progress={"海藻酒": 2})
-    ledger.mark_fresh()
-    ledger.recompute()
     await scheduler.hydrate(ctx)
     scheduler.fact_store.set_fact(
         "island.factory:snapshot",
@@ -402,7 +403,6 @@ async def test_partial_instant_craft_never_wakes_incomplete_trade_ship_or_guild_
 
     # 仅衣服补齐（4 个），海藻酒仍为 0 -> 整船与整单均未凑齐，绝不唤醒，零二次点击
     ledger.observe_live_stock("衣服", 4)
-    ledger.recompute()
     steps_w2 = await scheduler.drain_until_quiescent(ctx)
     assert steps_w2 == []
     assert len(bundle.raw_input.clicks) == clicks_after_w1

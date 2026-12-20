@@ -98,13 +98,11 @@ async def _run_modular_stage3(
         ]
     )
     projection = project_scheduling_config(desired_config, module_registry=registry)
-    ledger = SharedResourceLedger(
-        registry=registry,
-        projection=projection,
-        desired_config=desired_config,
-        degradation=safety.degradation,
-    )
-    scheduler = TaskScheduler(registry=registry, ledger=ledger)
+    from backend.engine.core.demand_table import ModuleDemandTable
+
+    ledger = SharedResourceLedger()
+    demand_table = ModuleDemandTable(registry=registry, epoch=safety.epoch)
+    scheduler = TaskScheduler(registry=registry, ledger=ledger, demand_table=demand_table)
     ctx = CycleContext(
         account_id=account_id,
         epoch=safety.epoch,
@@ -118,11 +116,11 @@ async def _run_modular_stage3(
         registered_module_ids=frozenset(registry.module_ids),
     )
     ctx.ledger = ledger
+    ctx.demand_table = demand_table
     await ctx.hydrate_persisted_state()
     stock_map = dict(stock or {})
     if stock_map:
         ledger.set_inventory_snapshot(stock=stock_map)
-        ledger.mark_fresh()
     if gatherable_net_gaps:
         seed_demands = {
             mat: int(stock_map.get(mat, 0)) + int(gap)
@@ -130,8 +128,7 @@ async def _run_modular_stage3(
             if int(gap) > 0
         }
         if seed_demands:
-            seed_mod.seed(ledger, seed_demands)
-            ledger.recompute()
+            seed_mod.seed(demand_table, seed_demands)
     await scheduler.hydrate(ctx)
     await scheduler.drain_until_quiescent(ctx)
     return ctx

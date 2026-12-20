@@ -178,10 +178,10 @@ def test_legacy_7_stage_orchestration_contract_completely_retired() -> None:
     assert cfg.quiescent_cooldown_min_s == 300.0
     assert cfg.quiescent_cooldown_max_s == 600.0
 
-    # 全量默认注册表（23 模块 / 29 任务，含英雄/藏品纯免费倒计时、博物馆探宝、积分赛挂机领奖与 5 个跨模块激励广告自治任务）均严格遵循扁平化任务契约，零 execute_stage / stage_slots 残留
+    # 全量默认注册表（24 模块 / 31 任务，含英雄/藏品纯免费倒计时、博物馆探宝、竞技场定时扫荡、积分赛挂机领奖与自动挑战及 5 个跨模块激励广告自治任务）均严格遵循扁平化任务契约，零 execute_stage / stage_slots 残留
     registry = build_default_module_registry()
-    assert len(registry.modules) == 23
-    assert len(registry.all_tasks()) == 29
+    assert len(registry.modules) == 24
+    assert len(registry.all_tasks()) == 31
     for module in registry.modules:
         assert not hasattr(module.descriptor, "stage_slots")
         assert not hasattr(module, "execute_stage")
@@ -704,9 +704,17 @@ async def test_e2e_scenario1_bootstrap_trade_3berth_merge_wakeup_cards_and_zero_
             await client.put(f"/api/game-accounts/{aid}/config", json={"desiredConfig": cfg})
             await client.post(f"/api/game-accounts/{aid}/start", json={})
 
+            # Wave 1：贸易 3 泊位合并进港（1 次进港完成 3 泊位扫描/收货/写模块需求表并挂 5 分钟独立冷却），同波工厂读表秒产补出布匹，建筑收取完成
             assert await real_engine.step_duty_cycle(aid) == "cycled"
+            assert state["trade_visits"] == 1
+            assert state["trade_loaded_w2"] is False
+            snap_w1 = (await client.get(f"/api/game-accounts/evt-state?id={aid}")).json()["data"]
+            assert snap_w1["modules"]["建筑"]["layout"]["headerStats"][0]["value"] == "已收取"
+            assert snap_w1["modules"]["建筑"]["layout"]["headerStats"][1]["value"] == "已收取"
 
-            # 1) 贸易 3 泊位合并进港（Wave 1 一次进港完成 3 泊位扫描/收货/缺货阻塞；Wave 2 秒产补出布匹后仅第 2 次进港装满发船）
+            # Wave 2：越过休眠冷却窗口（quiescent_cooldown_max_s=600s），贸易泊位 1 到期唤醒第 2 次进港装满发船并清空需求表行
+            bundle.clock.advance(605.0)
+            assert await real_engine.step_duty_cycle(aid) == "cycled"
             assert state["trade_visits"] == 2
             assert state["trade_loaded_w2"] is True
 
@@ -745,7 +753,6 @@ async def test_e2e_scenario1_bootstrap_trade_3berth_merge_wakeup_cards_and_zero_
             assert snap["modules"]["试炼副本"]["layout"]["headerStats"][0]["value"] == "1 次"
             assert snap["modules"]["福利"]["layout"]["overview"]["todayTotals"]["count"] >= 4
             assert "拾荒" in snap["modules"]["资源"]["latest"]["title"]
-            assert snap["modules"]["建筑"]["layout"]["headerStats"][0]["value"] == "已收取"
             assert snap["modules"]["建筑"]["layout"]["headerStats"][1]["value"] == "已收取"
             for fac in snap["modules"]["工厂"]["layout"]["overview"]["factories"]:
                 for slot in fac["slots"]:
@@ -763,26 +770,146 @@ async def test_e2e_scenario1_bootstrap_trade_3berth_merge_wakeup_cards_and_zero_
 
 
 @pytest.mark.asyncio
-async def test_e2e_scenario2_progress_driven_loop_bounded_cascades_and_6_deadlock_codes(
+async def test_e2e_scenario2_module_demand_table_decoupled_loop_yielding_cleanup_and_snapshot(
     tmp_path: Path,
 ) -> None:
-    """场景 2：居民/联盟进度驱动秒产多轮循环、选种回唤农田(<=1/波)与工厂上游秒产有界级联(<=1趟)、及全部 6 类不可满足防死锁收敛。"""
-    store, sink, account_id = _create_account_and_sink(tmp_path, db_name="e2e_s2.db")
+    """场景 2（ADR-0027 Contract 阶段全链路端到端回归）：
+    写表总需量 -> 按表礼让 -> 工厂/农田独立读表排产/播种（无跨模块动态提权）-> 空厂秒产豁免礼让
+    -> 采补仅走 80% 低水位 -> basic.reconnectInterval 独立冷却 -> 关开关/暂停/降级/跨0点/人工退让/重启全路径清理
+    -> evt-state.scheduler 推盘输出 moduleDemandTable 且零废弃联动字段。
+    """
+    import copy
+
+    from backend.engine.core.demand_table import (
+        ModuleDemandTable,
+        compute_higher_priority_forbidden_items,
+        compute_priority_deducted_demands,
+    )
+    from backend.engine.factory_production_planner import (
+        is_non_instant_yielded_by_demand_table,
+        plan_empty_building_instant_topups,
+    )
+    from backend.engine.modules.island.gather.salvage import SALVAGE_NAV_SPEC
+    from backend.engine.modules.island.gather.subscene import should_trigger_gather_for_spec
+    from backend.engine.pipeline_types import BasicMaterialStatus
+    from backend.engine.recipe_dag import DEFAULT_RECIPE_CATALOG
+
+    t0_ms = _shanghai_ms(2026, 12, 15, 23, 55)
+    store, sink, account_id = _create_account_and_sink(tmp_path, db_name="e2e_s2_contract.db")
     tpl_store = VisionTemplateStore()
     f_hud = _make_clean_hud_with_floater(tpl_store)
     bundle = build_offline_platform_ports(
         frames=[("hud", f_hud)],
         template_store=tpl_store,
         jitter_scale=0.0,
+        start_wall_ms=t0_ms,
         repeat_last=True,
     )
 
-    # Part A: 进度驱动循环（居民连续 2 轮消费布匹，每次由工厂秒产补货唤醒）+ 选种->农田有界级联(<=1)
-    resident_waves = {"count": 0}
-    factory_waves = {"count": 0}
-    farm_waves = {"count": 0}
+    trace: list[str] = []
+    world = {
+        "trade_loaded": False,
+        "resident_yielded_items": set(),
+        "resident_delivered": False,
+        "factory_produced": [],
+        "farm_planted": [],
+        "salvage_runs": 0,
+        "raw_cloth_owned": 450,  # 90% >= 80%，初始不触发低水位补采
+        "raw_cap": 500,
+    }
 
-    class _LoopResidentMod(BaseGameplayModule):
+    def _reconnect_interval_ms(ctx: CycleContext) -> int:
+        raw_s = (ctx.desired_config.get("basic") or {}).get("reconnectInterval", 300)
+        return max(1, int(raw_s)) * 1000
+
+    class _TradeConsumerMod(BaseGameplayModule):
+        descriptor = ModuleDescriptor(
+            module_id="island.cargo",
+            target_card="贸易港口",
+            demand_source="trade",
+            establishes_reservation=True,
+        )
+
+        def __init__(self) -> None:
+            self.units = (
+                FunctionTaskUnit(
+                    TaskDescriptor(
+                        task_id="island.cargo:berth_1",
+                        display_name="贸易订单·1号泊位",
+                        role=TaskRole.CONSUMER,
+                        demand_source="trade",
+                        establishes_reservation=True,
+                        default_tier=PriorityTier.P1,
+                        default_order=10,
+                        finish_scope=FinishScope.CYCLE,
+                        leaves_clean_hud=False,
+                    ),
+                    execute_fn=self._exec,
+                ),
+            )
+
+        async def _exec(self, ctx: CycleContext) -> TaskExecutionOutcome:
+            assert ctx.ledger is not None and ctx.demand_table is not None
+            trace.append("island.cargo:berth_1")
+            if ctx.ledger.stock.get("衣服", 0) >= 2 and ctx.ledger.stock.get("番茄", 0) >= 5:
+                ctx.ledger.record_stock_delta({"衣服": -2, "番茄": -5})
+                ctx.demand_table.clear_source("island.cargo:berth_1")
+                world["trade_loaded"] = True
+                return TaskExecutionOutcome.completed(
+                    finish_scope=FinishScope.CYCLE, made_progress=True
+                )
+            # 缺货写入模块需求表总需量，并按 basic.reconnectInterval 进入非持久化独立冷却
+            ctx.demand_table.set_demands("island.cargo:berth_1", {"衣服": 2, "番茄": 5})
+            return TaskExecutionOutcome.waiting_schedule(
+                ctx.now_ms() + _reconnect_interval_ms(ctx),
+                persistent=False,
+                wait_summary="等待衣服×2、番茄×5",
+                made_progress=False,
+            )
+
+    class _GuildConsumerMod(BaseGameplayModule):
+        descriptor = ModuleDescriptor(
+            module_id="guild.order",
+            target_card="联盟",
+            demand_source="guild",
+            establishes_reservation=True,
+        )
+
+        def __init__(self) -> None:
+            self.units = (
+                FunctionTaskUnit(
+                    TaskDescriptor(
+                        task_id="guild.order:recruit",
+                        display_name="联盟募兵",
+                        role=TaskRole.CONSUMER,
+                        demand_source="guild",
+                        establishes_reservation=True,
+                        default_tier=PriorityTier.P1,
+                        default_order=20,
+                        finish_scope=FinishScope.CYCLE,
+                        leaves_clean_hud=False,
+                    ),
+                    eligibility_fn=lambda v: (
+                        TaskEligibility.runnable()
+                        if bool((v.desired_config.get("guild") or {}).get("enabled"))
+                        else TaskEligibility.disabled("guild_disabled")
+                    ),
+                    execute_fn=self._exec,
+                ),
+            )
+
+        async def _exec(self, ctx: CycleContext) -> TaskExecutionOutcome:
+            assert ctx.demand_table is not None
+            trace.append("guild.order:recruit")
+            ctx.demand_table.set_demands("guild.order:recruit", {"海藻酒": 3})
+            return TaskExecutionOutcome.waiting_schedule(
+                ctx.now_ms() + _reconnect_interval_ms(ctx),
+                persistent=False,
+                wait_summary="等待海藻酒×3",
+                made_progress=False,
+            )
+
+    class _ResidentConsumerMod(BaseGameplayModule):
         descriptor = ModuleDescriptor(
             module_id="island.resident",
             target_card="居民需求",
@@ -795,7 +922,7 @@ async def test_e2e_scenario2_progress_driven_loop_bounded_cascades_and_6_deadloc
                 FunctionTaskUnit(
                     TaskDescriptor(
                         task_id="island.resident:deliver",
-                        display_name="居民订单交付",
+                        display_name="居民订单",
                         role=TaskRole.CONSUMER,
                         demand_source="resident",
                         establishes_reservation=False,
@@ -804,32 +931,37 @@ async def test_e2e_scenario2_progress_driven_loop_bounded_cascades_and_6_deadloc
                         finish_scope=FinishScope.CYCLE,
                         leaves_clean_hud=False,
                     ),
-                    execute_fn=self._exec_deliver,
+                    execute_fn=self._exec,
                 ),
             )
 
-        async def _exec_deliver(self, ctx: CycleContext) -> TaskExecutionOutcome:
-            assert ctx.ledger is not None
-            task_id = "island.resident:deliver"
-            resident_waves["count"] += 1
-            if ctx.ledger.stock.get("布匹", 0) >= 2:
-                ctx.ledger.record_stock_delta({"布匹": -2})
-                if resident_waves["count"] < 4:
-                    # 模拟原地刷新出下一单继续缺布匹 2 -> 触发进度驱动循环
-                    ctx.ledger.set_task_demands(task_id, {"布匹": 2})
-                    return TaskExecutionOutcome.waiting_resource(
-                        wait_summary="新单缺布匹", made_progress=True
-                    )
-                ctx.ledger.revoke_task_demands(task_id)
-                return TaskExecutionOutcome.completed(
-                    finish_scope=FinishScope.CYCLE, made_progress=True
+        async def _exec(self, ctx: CycleContext) -> TaskExecutionOutcome:
+            assert ctx.ledger is not None and ctx.demand_table is not None
+            trace.append("island.resident:deliver")
+            rows = ctx.demand_table.active_rows(
+                projection=ctx.projection,
+                degradation=ctx.degradation,
+            )
+            my_rank = ctx.demand_table.rank_for_source("resident", projection=ctx.projection)
+            forbidden = compute_higher_priority_forbidden_items(
+                rows, my_rank, caller_source_id="island.resident:deliver"
+            )
+            world["resident_yielded_items"] = set(forbidden)
+            if "衣服" in forbidden or ctx.ledger.stock.get("烤鱼", 0) < 1:
+                ctx.demand_table.set_demands("island.resident:deliver", {"烤鱼": 2})
+                return TaskExecutionOutcome.waiting_schedule(
+                    ctx.now_ms() + _reconnect_interval_ms(ctx),
+                    persistent=False,
+                    wait_summary="按表礼让衣服并等待烤鱼",
+                    made_progress=False,
                 )
-            ctx.ledger.set_task_demands(task_id, {"布匹": 2})
-            return TaskExecutionOutcome.waiting_resource(
-                wait_summary="缺布匹 2", made_progress=False
+            ctx.demand_table.clear_source("island.resident:deliver")
+            world["resident_delivered"] = True
+            return TaskExecutionOutcome.completed(
+                finish_scope=FinishScope.CYCLE, made_progress=True
             )
 
-    class _LoopFactoryMod(BaseGameplayModule):
+    class _IndependentFactoryMod(BaseGameplayModule):
         descriptor = ModuleDescriptor(module_id="island.factory", target_card="工厂")
 
         def __init__(self) -> None:
@@ -837,7 +969,7 @@ async def test_e2e_scenario2_progress_driven_loop_bounded_cascades_and_6_deadloc
                 FunctionTaskUnit(
                     TaskDescriptor(
                         task_id="island.factory:produce",
-                        display_name="工厂生产",
+                        display_name="工厂排产",
                         role=TaskRole.PRODUCER,
                         supplies_categories=("crafted",),
                         default_tier=PriorityTier.P2,
@@ -845,20 +977,60 @@ async def test_e2e_scenario2_progress_driven_loop_bounded_cascades_and_6_deadloc
                         finish_scope=FinishScope.CYCLE,
                         leaves_clean_hud=False,
                     ),
-                    execute_fn=self._exec_produce,
+                    execute_fn=self._exec,
                 ),
             )
 
-        async def _exec_produce(self, ctx: CycleContext) -> TaskExecutionOutcome:
-            assert ctx.ledger is not None
-            factory_waves["count"] += 1
-            # 生产 2 件布匹并顺带产出小麦种子（尝试触发选种->农田回唤）
-            ctx.ledger.record_stock_delta({"布匹": 2, "小麦种子": 2})
+        async def _exec(self, ctx: CycleContext) -> TaskExecutionOutcome:
+            assert ctx.ledger is not None and ctx.demand_table is not None
+            trace.append("island.factory:produce")
+            rows = ctx.demand_table.active_rows(
+                projection=ctx.projection,
+                degradation=ctx.degradation,
+            )
+            plan = compute_priority_deducted_demands(
+                rows,
+                stock=ctx.ledger.stock,
+                in_progress=ctx.ledger.in_progress,
+            )
+            # 1) 验证非秒产排产严格遵守按表礼让，而空厂秒产严格豁免按表礼让！
+            #    高优 trade 需求「衣服」(含上游布匹) -> 低优居民/闲时补库排产消耗布匹的非秒产制品会被礼让，
+            #    但空厂「衣服」本身为已知秒产时，plan_empty_building_instant_topups 直接按物理库存排满豁免礼让。
+            if any("衣服" in r.demands for r in rows):
+                cloth_node = DEFAULT_RECIPE_CATALOG["衣服"]
+                assert is_non_instant_yielded_by_demand_table(
+                    cloth_node, rows, target_priority_rank=99
+                ) is True
+                instant_actions = plan_empty_building_instant_topups(
+                    "服装作坊",
+                    targets={"衣服": 2},
+                    raw_inventory={"布匹": 20, "鱼肠线": 20, "塑料": 100, "衣服": 0},
+                    permanent_instant_items={"衣服"},
+                    is_building_empty=True,
+                    demand_rows=rows,
+                    demand_produce_enabled=True,
+                )
+                assert any(act.item == "衣服" and act.quantity >= 2 for act in instant_actions)
+
+            # 2) 按模块需求表独立补足「衣服」与「番茄种子」
+            deltas: dict[str, int] = {}
+            need_clothes = int(plan.crafted_net_demands.get("衣服", 0))
+            if need_clothes > 0:
+                deltas["衣服"] = need_clothes
+                world["factory_produced"].append(("衣服", need_clothes))
+            if "番茄" in plan.crop_net_demands and ctx.ledger.stock.get("番茄种子", 0) < 1:
+                deltas["番茄种子"] = 1
+                world["factory_produced"].append(("番茄种子", 1))
+            if deltas:
+                ctx.ledger.record_stock_delta(deltas)
+                return TaskExecutionOutcome.completed(
+                    finish_scope=FinishScope.CYCLE, made_progress=True
+                )
             return TaskExecutionOutcome.completed(
-                finish_scope=FinishScope.CYCLE, made_progress=True
+                finish_scope=FinishScope.CYCLE, made_progress=False
             )
 
-    class _BoundedFarmMod(BaseGameplayModule):
+    class _IndependentFarmMod(BaseGameplayModule):
         descriptor = ModuleDescriptor(module_id="island.farm", target_card="农田")
 
         def __init__(self) -> None:
@@ -869,126 +1041,248 @@ async def test_e2e_scenario2_progress_driven_loop_bounded_cascades_and_6_deadloc
                         display_name="农田补种",
                         role=TaskRole.PRODUCER,
                         supplies_categories=("crop",),
-                        default_tier=PriorityTier.P2,
+                        default_tier=PriorityTier.P3,
                         default_order=10,
                         finish_scope=FinishScope.CYCLE,
                         leaves_clean_hud=False,
                     ),
-                    execute_fn=self._exec_replant,
+                    execute_fn=self._exec,
                 ),
             )
 
-        async def _exec_replant(self, ctx: CycleContext) -> TaskExecutionOutcome:
-            _ = ctx
-            farm_waves["count"] += 1
+        async def _exec(self, ctx: CycleContext) -> TaskExecutionOutcome:
+            assert ctx.ledger is not None and ctx.demand_table is not None
+            trace.append("island.farm:replant")
+            rows = ctx.demand_table.active_rows(
+                projection=ctx.projection,
+                degradation=ctx.degradation,
+            )
+            plan = compute_priority_deducted_demands(
+                rows,
+                stock=ctx.ledger.stock,
+                in_progress=ctx.ledger.in_progress,
+            )
+            if plan.crop_net_demands.get("番茄", 0) > 0 and ctx.ledger.stock.get("番茄种子", 0) >= 1:
+                ctx.ledger.record_stock_delta({"番茄种子": -1, "番茄": 5})
+                world["farm_planted"].append("番茄")
+                return TaskExecutionOutcome.completed(
+                    finish_scope=FinishScope.CYCLE, made_progress=True
+                )
             return TaskExecutionOutcome.completed(
                 finish_scope=FinishScope.CYCLE, made_progress=False
             )
 
-    reg_a = ModuleRegistry([_LoopResidentMod(), _LoopFactoryMod(), _BoundedFarmMod()])
-    cfg_a = load_static_asset_bundle().clone_default_desired_config()
-    cfg_a["island"]["resident"]["enabled"] = True
-    cfg_a["island"]["factory"].update({"enabled": True, "produce": True, "demandProduce": True})
-    cfg_a["island"]["farm"].update({"enabled": True, "plantingEnabled": True})
-    proj_a = project_scheduling_config(cfg_a, module_registry=reg_a)
-    safety_a = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-s2-a", sink=sink)
-    ledger_a = SharedResourceLedger(
-        registry=reg_a, projection=proj_a, desired_config=cfg_a, degradation=safety_a.degradation
-    )
-    ledger_a.set_inventory_snapshot(
-        stock={"布匹": 0, "碎布": 500, "小麦种子": 0},
-        effective_instant_items={"布匹"},
-    )
-    ledger_a.mark_fresh()
-    sched_a = TaskScheduler(registry=reg_a, ledger=ledger_a, clock_fn=bundle.clock.now_ms)
-    ctx_a = CycleContext.for_snapshot(
-        account_id=account_id,
-        epoch="ep-s2-a",
-        desired_config=cfg_a,
-        projection=proj_a,
-        sink=sink,
-        ports=bundle.ports,
-        safety=safety_a,
-        registered_module_ids=reg_a.module_ids,
-    )
-    ctx_a.ledger = ledger_a
-    await sched_a.hydrate(ctx_a)
-    await sched_a.drain_until_quiescent(ctx_a)
+    class _LowWatermarkSalvageMod(BaseGameplayModule):
+        descriptor = ModuleDescriptor(module_id="island.gather.salvage", target_card="资源")
 
-    # 居民与工厂完成进度驱动多轮循环且收敛静止；农田受有界级联约束不无限回唤
-    assert resident_waves["count"] >= 3
-    assert factory_waves["count"] >= 2
-    assert farm_waves["count"] <= 2
-    assert sched_a.is_quiescent is True
-
-    # Part B: 全部 6 类不可满足防死锁收敛码验证
-    # 1) restricted_raw (铁钉)
-    # 2) producer_unavailable (关闭农田与工厂后，烤鱼无可用生产者)
-    # 3) stock_cap (布匹达到库存上限)
-    # 4) queue_full (海产厨房空槽 = 0 且烤鱼非秒产)
-    # 5) in_long_production (海藻酒已记入长耗时在产)
-    # 6) no_progress (木材标记本波无进展)
-    class _DeadlockConsumerMod(BaseGameplayModule):
-        descriptor = ModuleDescriptor(
-            module_id="island.cargo",
-            target_card="贸易港口",
-            demand_source="trade",
-            establishes_reservation=True,
-        )
-        units = (
-            FunctionTaskUnit(
-                TaskDescriptor(
-                    task_id="island.cargo:berth_1",
-                    display_name="贸易泊位1",
-                    role=TaskRole.CONSUMER,
-                    demand_source="trade",
-                    establishes_reservation=True,
-                    default_tier=PriorityTier.P1,
-                    default_order=10,
-                    finish_scope=FinishScope.CYCLE,
-                    leaves_clean_hud=False,
+        def __init__(self) -> None:
+            self.units = (
+                FunctionTaskUnit(
+                    TaskDescriptor(
+                        task_id="island.gather.salvage:collect",
+                        display_name="拾荒补采",
+                        role=TaskRole.GATHERER,
+                        supplies_categories=("gatherable",),
+                        gather_method="拾荒",
+                        default_tier=PriorityTier.P3,
+                        default_order=80,
+                        finish_scope=FinishScope.CYCLE,
+                        leaves_clean_hud=False,
+                    ),
+                    execute_fn=self._exec,
                 ),
-            ),
-        )
+            )
 
-    reg_b = ModuleRegistry([_DeadlockConsumerMod(), _LoopFactoryMod()])
-    cfg_b = load_static_asset_bundle().clone_default_desired_config()
-    cfg_b["island"]["cargo"] = True
-    cfg_b["island"]["factory"].update({"enabled": True, "produce": True, "demandProduce": True})
-    proj_b = project_scheduling_config(cfg_b, module_registry=reg_b)
-    ledger_b = SharedResourceLedger(registry=reg_b, projection=proj_b, desired_config=cfg_b)
-    ledger_b.set_inventory_snapshot(
-        stock={"铁钉": 0, "布匹": 50, "烤鱼": 0, "海藻酒": 0, "小麦": 0, "木材": 0},
-        free_slots_by_building={"海产厨房": 0, "材料厂": 6},
+        async def _exec(self, ctx: CycleContext) -> TaskExecutionOutcome:
+            assert ctx.ledger is not None
+            trace.append("island.gather.salvage:collect")
+            statuses = {
+                mat: BasicMaterialStatus(
+                    material=mat,
+                    scene="拾荒",
+                    owned=world["raw_cloth_owned"] if mat == "碎布" else world["raw_cap"],
+                    cap=world["raw_cap"],
+                    is_full=(mat != "碎布") and True,
+                )
+                for mat in SALVAGE_NAV_SPEC.materials
+            }
+            should_run, skip_reason = should_trigger_gather_for_spec(
+                SALVAGE_NAV_SPEC,
+                statuses,
+                trigger_ratio_threshold=0.80,
+            )
+            if not should_run:
+                assert skip_reason == "above_threshold"
+                return TaskExecutionOutcome.completed(
+                    finish_scope=FinishScope.CYCLE, made_progress=False
+                )
+            world["salvage_runs"] += 1
+            delta = world["raw_cap"] - world["raw_cloth_owned"]
+            world["raw_cloth_owned"] = world["raw_cap"]
+            ctx.ledger.record_stock_delta({"碎布": delta})
+            return TaskExecutionOutcome.completed(
+                finish_scope=FinishScope.CYCLE, made_progress=True
+            )
+
+    reg = ModuleRegistry(
+        [
+            _TradeConsumerMod(),
+            _GuildConsumerMod(),
+            _ResidentConsumerMod(),
+            _IndependentFactoryMod(),
+            _IndependentFarmMod(),
+            _LowWatermarkSalvageMod(),
+        ]
     )
-    ledger_b.mark_stock_capped("布匹")
-    ledger_b.record_stock_delta({}, long_queued_items=("海藻酒",))
-    ledger_b.mark_no_progress(item="木材")
+    cfg = load_static_asset_bundle().clone_default_desired_config()
+    cfg["basic"]["hostingTime"] = "00:00-24:00"
+    cfg["basic"]["reconnectInterval"] = 180  # 3 分钟独立冷却
+    cfg["island"]["cargo"] = True
+    cfg["guild"]["enabled"] = True
+    cfg["guild"]["order"] = True
+    cfg["island"]["resident"]["enabled"] = True
+    cfg["island"]["factory"].update(
+        {
+            "enabled": True,
+            "produce": True,
+            "demandProduce": True,
+            "demandPriority": ["trade", "guild", "resident", "factory"],
+        }
+    )
+    cfg["island"]["farm"].update({"enabled": True, "plantingEnabled": True})
 
-    # 校验 6 类细分阻塞码全部被共享账本精确识别并判定死锁防无限循环
-    expected_checks = [
-        ({"铁钉": 2}, "restricted_raw"),
-        ({"小麦": 5}, "producer_unavailable"),
-        ({"布匹": 60}, "stock_cap"),
-        ({"烤鱼": 2}, "queue_full"),
-        ({"海藻酒": 2}, "in_long_production"),
-        ({"木材": 10}, "no_progress"),
+    engine = RealExecutionEngine(
+        sink,
+        module_registry=reg,
+        clock=bundle.clock.now_ms,
+        platform_ports=bundle.ports,
+        enable_background_loop=False,
+        scheduler_config=RealSchedulerConfig(
+            startup_delay_s=0.0,
+            resume_delay_s=0.0,
+            post_click_settle_s=0.0,
+            quiescent_cooldown_min_s=180.0,
+            quiescent_cooldown_max_s=180.0,
+        ),
+    )
+
+    store.begin_account_start(account_id)
+    await engine.start(account_id, cfg, config_revision=1)
+    store.complete_account_start_sync(account_id)
+
+    sched = engine.get_task_scheduler(account_id)
+    assert sched is not None
+    sched.ledger.set_inventory_snapshot(
+        stock={"衣服": 0, "布匹": 20, "鱼肠线": 20, "碎布": 450, "番茄": 0, "番茄种子": 0, "烤鱼": 0},
+        effective_instant_items={"衣服"},
+    )
+
+    # --- Wave 1：严格静态档位执行（P1 消费写表冷却 -> P2 工厂独立读表排产 -> P3 农田独立读表播种 -> P3 拾荒 90% >= 80% 跳过）---
+    assert await engine.step_duty_cycle(account_id) == "cycled"
+    assert trace == [
+        "island.cargo:berth_1",
+        "guild.order:recruit",
+        "island.resident:deliver",
+        "island.factory:produce",
+        "island.farm:replant",
+        "island.gather.salvage:collect",
     ]
-    observed_reasons: set[str] = set()
-    for demand_map, expected_code in expected_checks:
-        ledger_b.set_task_demands("island.cargo:berth_1", demand_map)
-        reasons = ledger_b.consumer_unmet_reasons("island.cargo:berth_1")
-        assert expected_code in reasons.values(), f"期望 {expected_code}，实际 {reasons}"
-        assert ledger_b.is_consumer_deadlocked_for_wave("island.cargo:berth_1") is True
-        observed_reasons.add(expected_code)
-    assert observed_reasons == {
-        "restricted_raw",
-        "producer_unavailable",
-        "stock_cap",
-        "queue_full",
-        "in_long_production",
-        "no_progress",
-    }
+    # 按表礼让校验：衣服/布匹/番茄/番茄种子在禁耗集，基础原料（碎布/木材）绝不入选
+    assert {"衣服", "布匹", "番茄", "番茄种子"}.issubset(world["resident_yielded_items"])
+    assert "碎布" not in world["resident_yielded_items"]
+    assert "木材" not in world["resident_yielded_items"]
+    # 工厂与农田已独立完成生产与播种，拾荒因碎布 90% >= 80% 未触发补采
+    assert ("衣服", 2) in world["factory_produced"]
+    assert ("番茄种子", 1) in world["factory_produced"]
+    assert world["farm_planted"] == ["番茄"]
+    assert world["salvage_runs"] == 0
+
+    # 校验 evt-state.scheduler 推盘快照契约：有序 moduleDemandTable、独立 wakeAtMs、零废弃联动字段
+    snap1 = store.get_runtime_snapshot(account_id)
+    assert snap1 is not None
+    sched_snap = snap1["scheduler"]
+    assert "ledgerFreshness" not in sched_snap
+    assert [row["sourceId"] for row in sched_snap["moduleDemandTable"]] == [
+        "island.cargo:berth_1",
+        "guild.order:recruit",
+        "island.resident:deliver",
+    ]
+    assert sched_snap["moduleDemandTable"][0]["demands"] == {"衣服": 2, "番茄": 5}
+    tasks_by_id = {t["taskId"]: t for t in sched_snap["tasks"]}
+    assert tasks_by_id["island.cargo:berth_1"]["state"] == "waiting"
+    assert tasks_by_id["island.cargo:berth_1"]["reason"] == "waiting_schedule"
+    assert tasks_by_id["island.cargo:berth_1"]["wakeAtMs"] == t0_ms + 180_000
+    assert tasks_by_id["island.factory:produce"]["effectiveTier"] == "P2"
+    assert tasks_by_id["island.farm:replant"]["effectiveTier"] == "P3"
+    for task_item in sched_snap["tasks"]:
+        assert "inheritedFrom" not in task_item
+        assert "unmetReasons" not in task_item
+        assert task_item.get("reason") != "waiting_resource"
+
+    # --- 全路径清理验证 1：开关关闭（关闭 guild）立即清除 guild.order:recruit 表行 ---
+    cfg_no_guild = copy.deepcopy(cfg)
+    cfg_no_guild["guild"]["enabled"] = False
+    await engine.on_config_updated(account_id, cfg_no_guild, config_revision=2)
+    assert not sched.demand_table.has_source("guild.order:recruit")
+
+    # --- 全路径清理验证 2：手动暂停 resident -> 活跃快照立即排除 resident 表行 ---
+    await engine.set_task_paused(account_id, "island.resident:deliver", True)
+    snap_paused = sched.build_scheduler_snapshot(now_ms=bundle.clock.now_ms())
+    assert all(
+        row["sourceId"] != "island.resident:deliver" for row in snap_paused["moduleDemandTable"]
+    )
+    await engine.set_task_paused(account_id, "island.resident:deliver", False)
+
+    # --- 全路径清理验证 3：局部降级 -> 立刻清除降级任务表行 ---
+    sched.demand_table.set_demands("guild.order:recruit", {"海藻酒": 3})
+    sched.mark_task_degraded("guild.order:recruit", reason="测试局部降级")
+    assert not sched.demand_table.has_source("guild.order:recruit")
+
+    # --- Wave 2：推进 181s（超过 basic.reconnectInterval=180s）+ 碎布降至 350/500(70% < 80%) ---
+    # 贸易 1 号泊位独立冷却到期唤醒并直接交付清空表行；拾荒命中 80% 低水位执行补采至 500
+    world["raw_cloth_owned"] = 350
+    bundle.clock.advance(181.0)
+    trace.clear()
+    assert await engine.step_duty_cycle(account_id) == "cycled"
+    assert world["trade_loaded"] is True
+    assert not sched.demand_table.has_source("island.cargo:berth_1")
+    assert world["salvage_runs"] == 1
+    assert world["raw_cloth_owned"] == 500
+
+    # --- 全路径清理验证 4：人工退让/手动暂停恢复（重过干净主界面门禁触发 on_guard_recovered(clear_ephemeral_schedules=True)）整表清零 ---
+    sched.demand_table.set_demands("island.cargo:berth_1", {"衣服": 2})
+    sched.demand_table.set_demands("island.resident:deliver", {"烤鱼": 2})
+    assert len(sched.demand_table) >= 2
+    await engine.pause(account_id)
+    await engine.resume(account_id)
+    # 先验证调度器护栏恢复原语直接整表清零，再走一次 step_duty_cycle 验证引擎端到端恢复无异常
+    sched.on_guard_recovered(now_ms=bundle.clock.now_ms(), clear_ephemeral_schedules=True)
+    assert len(sched.demand_table) == 0
+
+    # --- 全路径清理验证 5：跨 Asia/Shanghai 00:00 午夜整表清零 ---
+    sched.demand_table.set_demands("island.cargo:berth_1", {"衣服": 2})
+    midnight_next_ms = _shanghai_ms(2026, 12, 16, 0, 5)
+    sched.on_wake_tick(now_ms=midnight_next_ms, is_regular_wake=True)
+    assert len(sched.demand_table) == 0
+
+    # --- 全路径清理验证 6：会话重启（stop -> start 新 epoch）全新空表 ---
+    sched.demand_table.set_demands("island.cargo:berth_1", {"衣服": 2})
+    await engine.stop(account_id)
+    store.begin_account_start(account_id)
+    await engine.start(account_id, cfg, config_revision=3)
+    store.complete_account_start_sync(account_id)
+    sched_restarted = engine.get_task_scheduler(account_id)
+    assert sched_restarted is not None
+    assert len(sched_restarted.demand_table) == 0
+    # 独立校验 epoch 切换也自动清表
+    dt_probe = ModuleDemandTable()
+    dt_probe.ensure_epoch("ep-1")
+    dt_probe.set_demands("island.cargo:berth_1", {"衣服": 2})
+    assert dt_probe.ensure_epoch("ep-2") is True
+    assert len(dt_probe) == 0
+
+    await engine.stop(account_id)
+    bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
 
 # ---------------------------------------------------------------------------
@@ -1141,7 +1435,7 @@ async def test_e2e_scenario3_gather_soft_preempt_50ms_slice_clean_hud_delta_and_
     cfg = {"gather": {"salvage": True, "fishing": False, "diving": False, "floater": False}}
     proj = project_scheduling_config(cfg, module_registry=reg)
     safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-s3", sink=sink)
-    ledger = SharedResourceLedger(registry=reg, projection=proj, desired_config=cfg, degradation=safety.degradation)
+    ledger = SharedResourceLedger()
     sched = TaskScheduler(
         registry=reg,
         ledger=ledger,

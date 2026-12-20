@@ -158,10 +158,11 @@ class _ContractTradeBerthsModule(BaseGameplayModule):
         task_id = "island.cargo:berth_1"
         self.execution_log.append(task_id)
         assert ctx.ledger is not None
+        assert ctx.demand_table is not None
         cloth_qty = ctx.ledger.stock.get("布匹", 0)
         if cloth_qty >= 2:
             ctx.ledger.record_stock_delta({"布匹": -2})
-            ctx.ledger.revoke_task_demands(task_id)
+            ctx.demand_table.clear_source(task_id)
             return TaskExecutionOutcome.completed(
                 finish_scope=FinishScope.CYCLE,
                 made_progress=True,
@@ -172,13 +173,10 @@ class _ContractTradeBerthsModule(BaseGameplayModule):
                     desc="装船布匹×2 并发船",
                 ),
             )
-        ctx.ledger.set_task_demands(
-            task_id,
-            {"布匹": 2},
-            establishes_reservation=True,
-            require_full_completion=True,
-        )
-        return TaskExecutionOutcome.waiting_resource(
+        ctx.demand_table.set_demands(task_id, {"布匹": 2})
+        return TaskExecutionOutcome.waiting_schedule(
+            ctx.now_ms() + 300_000,
+            persistent=False,
             wait_summary="等待布匹×2",
             made_progress=False,
         )
@@ -243,10 +241,11 @@ class _ContractResidentFishConsumerModule(BaseGameplayModule):
         task_id = "island.resident:deliver"
         self.runs += 1
         assert ctx.ledger is not None
+        assert ctx.demand_table is not None
         if ctx.ledger.stock.get("鱼", 0) >= 400:
             self._world_stock["鱼"] = max(0, self._world_stock["鱼"] - 100)
             ctx.ledger.record_stock_delta({"鱼": -100})
-            ctx.ledger.revoke_task_demands(task_id)
+            ctx.demand_table.clear_source(task_id)
             self.delivered = True
             return TaskExecutionOutcome.completed(
                 finish_scope=FinishScope.DAILY,
@@ -258,15 +257,11 @@ class _ContractResidentFishConsumerModule(BaseGameplayModule):
                     desc="交付鲜鱼订单 1 笔",
                 ),
             )
-        ctx.ledger.set_task_demands(
-            task_id,
-            {"鱼": 400},
-            establishes_reservation=False,
-            require_full_completion=False,
-            wake_bundles=({"鱼": 400},),
-        )
-        return TaskExecutionOutcome.waiting_resource(
-            wait_summary="等待自由库存：鱼×400",
+        ctx.demand_table.set_demands(task_id, {"鱼": 400})
+        return TaskExecutionOutcome.waiting_schedule(
+            ctx.now_ms() + 300_000,
+            persistent=False,
+            wait_summary="等待鱼×400",
             made_progress=False,
         )
 
@@ -314,10 +309,19 @@ class _ContractClothFactoryModule(BaseGameplayModule):
         return TaskEligibility.runnable()
 
     async def _exec_produce(self, ctx: CycleContext) -> TaskExecutionOutcome:
+        from backend.engine.core.demand_table import compute_priority_deducted_demands
+
         self.runs += 1
         assert ctx.ledger is not None
-        plan = ctx.ledger.gap_plan
-        need_cloth = plan.factory_net_gaps.get("布匹", 0) if plan is not None else 0
+        assert ctx.demand_table is not None
+        rows = ctx.demand_table.active_rows(projection=ctx.projection, degradation=ctx.degradation)
+        plan = compute_priority_deducted_demands(
+            rows,
+            stock=ctx.ledger.stock,
+            in_progress=ctx.ledger.in_progress,
+            expand_recipes=False,
+        )
+        need_cloth = int(plan.crafted_net_demands.get("布匹", 0))
         if need_cloth > 0 and ctx.ledger.stock.get("碎布", 0) >= 60:
             self._world_stock["碎布"] = max(0, self._world_stock["碎布"] - 60)
             ctx.ledger.record_stock_delta({"碎布": -60, "布匹": 2})
@@ -554,15 +558,15 @@ async def test_slice1_quiescence_idle_fill_recheck_wake_downstream_and_unified_5
     res = await engine.step_duty_cycle(aid)
     assert res == "cycled"
 
-    # 1. 验证排空与静止前空闲补满兜底复检完整闭环：
-    # - 贸易1号船先缺布匹阻塞 -> 拾荒第1次(P1继承)补满碎布 -> 工厂秒产消耗60碎布产出2布匹 -> 贸易1号船二次唤醒发船；
-    # - 钓鱼第1次(P3空闲补满)把鱼补到500 -> 唤醒阻塞中的居民订单交单（消耗100鱼，剩400）；
-    # - 临近静止前空闲补满兜底复检：发现碎布(440/500)与鱼(400/500)被后续任务消耗未满仓，重激活拾荒(第2次)与钓鱼(第2次)兜底补回 500/500！
-    assert trade_mod.execution_log.count("island.cargo:berth_1") == 2
-    assert resident_mod.delivered is True
-    assert resident_mod.runs == 2
-    assert world["salvage_entries"] == 2
-    assert world["fishing_entries"] == 2
+    # 1. 验证 ADR-0027 模块独立循环闭环（零跨模块动态优先级继承、零同波次即时强唤）：
+    # - Wave 1：贸易1号船缺布匹写模块需求表并独立冷却；居民缺鱼写表并独立冷却；
+    #   拾荒/钓鱼按 80% 低水位独立补采至 500；工厂本波碎布仍不足(先于 P3 拾荒执行)；
+    # - 队列达成静止后进入统一 5~10 分钟轮间冷却，且 evt-state.scheduler 输出 moduleDemandTable 且无废弃联动字段。
+    assert trade_mod.execution_log.count("island.cargo:berth_1") == 1
+    assert resident_mod.runs == 1
+    assert resident_mod.delivered is False
+    assert world["salvage_entries"] == 1
+    assert world["fishing_entries"] == 1
     assert world["stock"]["碎布"] == 500
     assert world["stock"]["鱼"] == 500
 
@@ -584,6 +588,13 @@ async def test_slice1_quiescence_idle_fill_recheck_wake_downstream_and_unified_5
     assert snap_cool["scheduler"]["queueState"] == "quiescent"
     assert snap_cool["scheduler"]["nextWakeAtMs"] == rt["nextWakeAt"]
     assert snap_cool["scheduler"]["nextWakeKind"] == "regular"
+    assert "ledgerFreshness" not in snap_cool["scheduler"]
+    assert isinstance(snap_cool["scheduler"].get("moduleDemandTable"), list)
+    table_sources = {row["sourceId"] for row in snap_cool["scheduler"]["moduleDemandTable"]}
+    assert {"island.cargo:berth_1", "island.resident:deliver"}.issubset(table_sources)
+    for t_view in snap_cool["scheduler"]["tasks"]:
+        assert "inheritedFrom" not in t_view
+        assert "unmetReasons" not in t_view
 
     # 3. 休眠期内：
     # (a) 推进 130s -> P1 贸易2号船返航定时(120s)已到期，但 P1~P3 定时绝不截断休眠！
@@ -1582,12 +1593,12 @@ async def test_slice5_guard_recovery_state_preservation_cargo_timer_clear_and_ci
     # - arena.daily:challenge -> finished(daily) (当日)
     # - welfare.chest_stub:idle_5h -> waiting_schedule(persistent=True, +5h)
     # - island.cargo:berth_2 -> waiting_schedule(persistent=False, +20m 货船返航内存倒计时)
-    # - island.cargo:berth_1 -> waiting_resource (登记了布匹×2 账本预留需求)
+    # - island.cargo:berth_1 -> waiting_schedule(persistent=False, +5m 冷却，模块需求表登记布匹×2)
     # - island.farm:replant -> finished(cycle)
     assert await engine.step_duty_cycle(aid) == "cycled"
     sched = engine.get_task_scheduler(aid)
     assert sched is not None
-    assert sched.ledger.has_active_declaration("island.cargo:berth_1") is True
+    assert sched.demand_table.has_source("island.cargo:berth_1") is True
     assert paused_mod.runs == 0
     assert deg_mod.runs == 1
     assert daily_mod.runs == 1
@@ -1614,8 +1625,8 @@ async def test_slice5_guard_recovery_state_preservation_cargo_timer_clear_and_ci
     )
 
     # 2. 非人工护栏（托管休息 resting）恢复：
-    # 重过干净主界面门禁后，waiting_resource(berth_1) 与 finished(cycle)(farm) 回 ready 重跑；
-    # 严格保留 manual_paused、当日 degraded、当日 finished(daily)、持久化 5h 宝箱 以及未到期的非人工中断内存返航定时(berth_2)！
+    # 重过干净主界面门禁后，finished(cycle)(farm) 回 ready 重跑；
+    # 严格保留 manual_paused、当日 degraded、当日 finished(daily)、持久化 5h 宝箱、未到期的内存定时(berth_1/berth_2)及模块需求表行！
     cfg_out = copy.deepcopy(cfg)
     cfg_out["basic"]["hostingTime"] = "22:00-23:00"
     await engine.on_config_updated(aid, cfg_out, config_revision=2)
@@ -1629,18 +1640,21 @@ async def test_slice5_guard_recovery_state_preservation_cargo_timer_clear_and_ci
     assert daily_mod.runs == 1
     assert chest_mod.runs == 1
     assert farm_mod.runs == 2
-    assert trade_mod.execution_log.count("island.cargo:berth_1") == 2
+    assert trade_mod.execution_log.count("island.cargo:berth_1") == 1  # resting 恢复保留未到期冷却与表行
+    assert sched.demand_table.has_source("island.cargo:berth_1") is True
     assert trade_mod.execution_log.count("island.cargo:berth_2") == 1  # resting 恢复不提前清内存返航倒计时
 
     # 3. 人工中断护栏（手动暂停 paused -> resume）恢复并重过干净主界面门禁：
-    # 除重置 waiting_resource / finished(cycle) 与标脏账本外，额外清除贸易船内存返航倒计时（berth_2 重回 ready 复检，且卡片 arrival_at_ms 清空），
+    # 除重置 finished(cycle) 与清空模块需求表外，额外清除贸易船内存返航倒计时与非持久化冷却（berth_1/berth_2 重回 ready 复检，且卡片 arrival_at_ms 清空），
     # 同时依然严格保留 manual_paused、未跨日 degraded、未跨日 finished(daily) 与 5h 持久化宝箱！
-    observed_stale_before_first_dispatch: list[str] = []
+    observed_demand_cleared_before_dispatch: list[bool] = []
     orig_farm_exec = farm_mod.units[0]._execute_fn
 
     async def _spy_farm_exec(ctx: CycleContext) -> TaskExecutionOutcome:
-        assert ctx.ledger is not None
-        observed_stale_before_first_dispatch.append(str(ctx.ledger.freshness.value))
+        assert ctx.demand_table is not None
+        observed_demand_cleared_before_dispatch.append(
+            not ctx.demand_table.has_source("island.cargo:berth_1")
+        )
         assert orig_farm_exec is not None
         return await orig_farm_exec(ctx)
 
@@ -1656,7 +1670,7 @@ async def test_slice5_guard_recovery_state_preservation_cargo_timer_clear_and_ci
     assert daily_mod.runs == 1  # 未跨日 finished(daily) 严格保留
     assert chest_mod.runs == 1  # 持久化 5h waiting_schedule 严格保留
     assert farm_mod.runs == 3  # finished(cycle) 已重置重跑
-    assert trade_mod.execution_log.count("island.cargo:berth_1") == 3  # waiting_resource 已重置重跑
+    assert trade_mod.execution_log.count("island.cargo:berth_1") == 2  # 人工暂停恢复已清非持久化冷却与表行并重跑
     assert trade_mod.execution_log.count("island.cargo:berth_2") == 2  # 人工暂停恢复已清除贸易船内存倒计时并重跑！
 
     cleaned_trade_out = sess.modular_ctx.get_module_output("island.cargo")

@@ -222,12 +222,7 @@ async def test_stage2_topological_net_gap_deducts_in_progress_and_farm_ledger_an
     )
     projection = project_scheduling_config(cfg, module_registry=registry)
     safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-gap", sink=sink)
-    ledger = SharedResourceLedger(
-        registry=registry,
-        projection=projection,
-        desired_config=cfg,
-        degradation=safety.degradation,
-    )
+    ledger = SharedResourceLedger()
 
     # 在产队列：海藻酒 x1, 酒精 x1；农田台账：有 1 块小麦 (yield=5) vs 冷启动 0
     in_prog = {"海藻酒": 1, "酒精": 1}
@@ -246,6 +241,16 @@ async def test_stage2_topological_net_gap_deducts_in_progress_and_farm_ledger_an
         predicted_instant_items=predicted_instant,
     )
 
+    from backend.engine.core.demand_table import (
+        ModuleDemandTable,
+        compute_priority_deducted_demands,
+    )
+
+    demand_table = ModuleDemandTable(
+        registry=registry,
+        epoch=safety.epoch,
+        day_key="2025-12-13",
+    )
     ctx = CycleContext(
         account_id=account_id,
         epoch=safety.epoch,
@@ -256,6 +261,7 @@ async def test_stage2_topological_net_gap_deducts_in_progress_and_farm_ledger_an
         ports=bundle.ports,
         safety=safety,
         registered_module_ids=frozenset(registry.module_ids),
+        demand_table=demand_table,
     )
     ctx.ledger = ledger
     fact_store = FactStore.with_builtin_providers(
@@ -298,44 +304,47 @@ async def test_stage2_topological_net_gap_deducts_in_progress_and_farm_ledger_an
         free_slots_by_building={"海产厨房": 5, "农作物厨房": 5},
         effective_instant_items=predicted_instant,
     )
-    ledger.mark_fresh()
-    ledger.recompute()
     cargo_mod = registry.get("island.cargo")
     assert cargo_mod is not None
     await run_module_task_unit(
         cargo_mod, "island.cargo:berth_1", ctx, enforce_hud_gates=True
     )
-    ledger.recompute()
-    assert ledger.gap_plan is not None
-    plan = ledger.gap_plan
+    # 贸易 1 号泊位按过渡口径写入模块需求表（海藻酒 现1+缺3=总需4，衣服 现0+缺2=总需2）
+    assert demand_table.get_demands("island.cargo:berth_1") == {"海藻酒": 4, "衣服": 2}
+    active_rows = demand_table.active_rows(projection=projection, degradation=safety.degradation)
+    plan = compute_priority_deducted_demands(
+        active_rows,
+        stock={"海藻酒": 1, "衣服": 0},
+        in_progress=in_prog,
+    )
     instant_craft_gaps = {
-        k: v for k, v in plan.factory_net_gaps.items() if k in predicted_instant
+        k: v for k, v in plan.crafted_net_demands.items() if k in predicted_instant
     }
     long_craft_gaps = {
-        k: v for k, v in plan.factory_net_gaps.items() if k not in predicted_instant
+        k: v for k, v in plan.crafted_net_demands.items() if k not in predicted_instant
     }
     instant_craft_gaps_by_building = {
         b: {k: v for k, v in m.items() if k in predicted_instant}
-        for b, m in plan.factory_gaps_by_building.items()
+        for b, m in plan.crafted_by_building.items()
     }
     instant_craft_gaps_by_building = {
         b: m for b, m in instant_craft_gaps_by_building.items() if m
     }
 
-    # 海藻酒：未满足 3 - 在产 1 = 净缺口 2；酒精：2*1 - 在产 1 = 净缺口 1；衣服：未满足 2 = 净缺口 2
+    # 海藻酒：总需 4 - 库存 1 - 在产 1 = 净需 2；酒精：2*1 - 在产 1 = 净需 1；衣服：总需 2 = 净需 2
     assert long_craft_gaps["海藻酒"] == 2
     assert long_craft_gaps["酒精"] == 1
     assert long_craft_gaps["衣服"] == 2
 
-    # 衣服净缺口 2 -> 展开 布匹 x2 与 鱼肠线 x2 -> 均命中当日秒产清单，必须分流到 instant_craft_gaps！
+    # 衣服净需 2 -> 展开 布匹 x2 与 鱼肠线 x2 -> 均命中当日秒产清单，必须分流到 instant_craft_gaps！
     assert instant_craft_gaps == {"布匹": 2, "鱼肠线": 2}
     assert instant_craft_gaps_by_building == {
         "材料厂": {"布匹": 2},
         "切鱼厂": {"鱼肠线": 2},
     }
 
-    # 基础原料净缺口：海藻(2*6=12), 玻璃(1*20=20), 木材(1*20=20), 塑料(2*10=20), 碎布(2*20=40), 鱼(2*20=40)
-    assert plan.gatherable_net_gaps == {
+    # 基础原料需求：海藻(2*6=12), 玻璃(1*20=20), 木材(1*20=20), 塑料(2*10=20), 碎布(2*20=40), 鱼(2*20=40)
+    assert dict(plan.gatherable_needed) == {
         "海藻": 12,
         "玻璃": 20,
         "木材": 20,
@@ -345,16 +354,16 @@ async def test_stage2_topological_net_gap_deducts_in_progress_and_farm_ledger_an
     }
 
     if with_farm_ledger_wheat:
-        # 农田台账 1 块小麦产额 5 覆盖酒精所需 3 小麦 -> 农田净缺口为 0，不触发小麦种子/绿洲原种需求
-        assert plan.farm_crop_gaps == {}
+        # 农田台账 1 块小麦产额 5 覆盖酒精所需 3 小麦 -> 农田净需为 0，不触发小麦种子/绿洲原种需求
+        assert dict(plan.crop_net_demands) == {}
         assert "小麦种子" not in long_craft_gaps
-        assert plan.restricted_raw_needs == {}
+        assert dict(plan.restricted_raw_needed) == {}
     else:
-        # 冷启动未知云朵保守按 0 -> 小麦净缺口 3 -> 需 1 块地 -> 触发 1 个小麦种子 -> 需 1700 绿洲原种
-        assert plan.farm_crop_gaps["小麦"].net_gap == 3
-        assert plan.farm_crop_gaps["小麦"].plots_needed == 1
+        # 冷启动未知云朵保守按 0 -> 小麦净需 3 -> 需 1 块地 -> 触发 1 个小麦种子 -> 需 1700 绿洲原种
+        assert plan.crop_net_demands["小麦"] == 3
+        assert plan.crop_plots_needed["小麦"] == 1
         assert long_craft_gaps["小麦种子"] == 1
-        assert plan.restricted_raw_needs == {"绿洲原种": 1700}
+        assert dict(plan.restricted_raw_needed) == {"绿洲原种": 1700}
 
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
@@ -440,12 +449,7 @@ async def test_stage2_resident_filters_and_trade_daily_load_limit(tmp_path: Path
     )
     safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-flt", sink=sink)
     projection = project_scheduling_config(cfg, module_registry=registry)
-    ledger = SharedResourceLedger(
-        registry=registry,
-        projection=projection,
-        desired_config=cfg,
-        degradation=safety.degradation,
-    )
+    ledger = SharedResourceLedger()
     ctx = CycleContext(
         account_id=account_id,
         epoch=safety.epoch,
@@ -473,8 +477,6 @@ async def test_stage2_resident_filters_and_trade_daily_load_limit(tmp_path: Path
     ctx.fact_store = fact_store_flt
     await ctx.hydrate_persisted_state()
     ledger.set_inventory_snapshot(stock={"酒精": 5, "小麦种子": 6, "衣服": 5, "海藻酒": 5})
-    ledger.mark_fresh()
-    ledger.recompute()
     cargo_mod = registry.get("island.cargo")
     res_mod = registry.get("island.resident")
     assert cargo_mod is not None and res_mod is not None
@@ -484,7 +486,6 @@ async def test_stage2_resident_filters_and_trade_daily_load_limit(tmp_path: Path
     await run_module_task_unit(
         res_mod, "island.resident:deliver", ctx, enforce_hud_gates=True
     )
-    ledger.recompute()
     trade_res = ctx.get_module_output("island.cargo")
     resident_res = ctx.get_module_output("island.resident")
 
@@ -614,12 +615,7 @@ async def test_stages_0_to_2_guarded_cycle_restarts_from_clean_hud_after_human_y
     projection = project_scheduling_config(cfg, module_registry=registry)
 
     async def _run_s0_to_s2(_round_idx: int) -> CycleContext:
-        ledger_r = SharedResourceLedger(
-            registry=registry,
-            projection=projection,
-            desired_config=cfg,
-            degradation=safety.degradation,
-        )
+        ledger_r = SharedResourceLedger()
         sched_r = TaskScheduler(
             registry=registry,
             ledger=ledger_r,

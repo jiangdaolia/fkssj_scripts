@@ -1,6 +1,6 @@
 # 共享激励广告播放器、跨模块独立自治广告任务群与安全边界
 
-面向 macOS `WeChat.app`（`894×1674` 基准窗口）《疯狂水世界》全游戏常驻**激励广告**自动领取能力，经全九大玩法实机盘点（确认 4 大玩法域共 12 个常驻领取点，均无次间冷却、每日 `Asia/Shanghai 00:00` 重置）、13 轮真实激励视频播放器压测（升级后 8/8 100% 通过、0 钻石/0 弹窗/0 外跳）及 4 大玩法域 22 个零黑名单点击点实机标定，确立衔接 [ADR-0005](./0005-non-intrusive-fault-recovery-human-yield-and-floating-pause-pill.md)、[ADR-0006](./0006-instant-craft-pipeline-adaptive-cooldown-and-humanized-input.md)、[ADR-0009](./0009-modular-gameplay-engine-registry-and-shared-capabilities.md)、[ADR-0012](./0012-flat-task-scheduler-resource-ledger-and-quiescent-cooldown.md)、[ADR-0013](./0013-world-safety-context-proofs-and-shared-fleet-foundation.md) 与 [ADR-0014](./0014-autonomous-gameplay-task-contract-and-evidence-gates.md) 的五项核心架构契约：
+面向 macOS `WeChat.app`（`894×1674` 基准窗口）《疯狂水世界》全游戏常驻**激励广告**自动领取能力，经全九大玩法实机盘点（确认 4 大玩法域共 12 个常驻领取点，均无次间冷却、每日 `Asia/Shanghai 00:00` 重置）、13 轮真实激励视频播放器压测（升级后 8/8 100% 通过、0 钻石/0 弹窗/0 外跳）及 4 大玩法域 22 个零黑名单点击点实机标定，确立衔接 [ADR-0005](./0005-non-intrusive-fault-recovery-human-yield-and-floating-pause-pill.md)、[ADR-0006](./0006-instant-craft-pipeline-adaptive-cooldown-and-humanized-input.md)、[ADR-0009](./0009-modular-gameplay-engine-registry-and-shared-capabilities.md)、ADR-0012、[ADR-0013](./0013-world-safety-context-proofs-and-shared-fleet-foundation.md) 与 [ADR-0014](./0014-autonomous-gameplay-task-contract-and-evidence-gates.md) 的五项核心架构契约：
 
 1. **视觉安全层共享激励广告播放器契约与免广短路**：
    - 将纯 `PlatformPorts` + OpenCV/HSV/OCR 驱动的**激励广告播放器**沉淀于视觉安全层（`backend/vision/rewarded_ad.py`，零 `backend/engine/` 反向依赖），供主界面门禁（`HudGate`）与全部跨玩法广告任务复用；会话级广告池连败冷却与波次预算账本归属引擎运行会话（epoch）侧。
@@ -50,7 +50,7 @@
 - **对既有 ADR 的局部演进与协同边界（历史 ADR 保留原文件）**：
   - [ADR-0005](./0005-non-intrusive-fault-recovery-human-yield-and-floating-pause-pill.md)：`HudGate` 新增独立原子残留广告收敛步骤（不消耗 `max_unchanged_steps = 2`），`FaultCode` 新增 `AD_EXTERNAL_JUMP`。
   - [ADR-0009](./0009-modular-gameplay-engine-registry-and-shared-capabilities.md)：默认注册表由 14 模块 / 21 任务扩展至 19 模块 / 26 任务；`capabilities.json` 新增 5 个细粒度广告模块并统一挂载 `compositeLogCards["福利"]`。
-  - [ADR-0012](./0012-flat-task-scheduler-resource-ledger-and-quiescent-cooldown.md)：`TaskDescriptor` 新增可选 `preempt_withdrawal_timeout_ms` 覆盖；运行会话新增广告池连败冷却与 `maxPerWake` 跨波次公平轮转账本，严格绑定 `on_wake_tick(is_regular_wake=True)` 复位。
+  - ADR-0012：`TaskDescriptor` 新增可选 `preempt_withdrawal_timeout_ms` 覆盖；运行会话新增广告池连败冷却与 `maxPerWake` 跨波次公平轮转账本，严格绑定 `on_wake_tick(is_regular_wake=True)` 复位。
   - [ADR-0013](./0013-world-safety-context-proofs-and-shared-fleet-foundation.md)：10 类付费硬黑名单保持零放宽，新增广告期三区域正向白名单围栏与非人工外跳零点击熔断护栏。
   - [ADR-0014](./0014-autonomous-gameplay-task-contract-and-evidence-gates.md)：5 个激励广告任务全量遵守六阶段门禁、三档**正交证据**与幂等**规范撤退**契约；`battle.trial:sweep` 仅做实机坐标漂移与绿色按钮同帧验真修复，严守零钻石/零广告红线。
 - **领域词典与离线夹具基线**：同步在 [GLOSSARY.md](../../GLOSSARY.md) 沉淀 **激励广告**、**激励广告播放器** 与 **免广短路** 3 项规范领域术语；离线回放基线涵盖 `prototype/rewarded-ad-player`（12 帧播放器实机帧）与 `samples/rewarded-ad-ui-calibration`（16 帧 4 域 UI 标定帧）共 28 帧脱敏夹具，遵循 `.gitignore` 主仓夹具目录 + 录制 Apple Vision 转录 JSON 双轨回归约定。

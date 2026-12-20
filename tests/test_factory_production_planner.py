@@ -5,6 +5,10 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+from backend.engine.core.demand_table import (
+    ModuleDemandTable,
+    OrderedDemandRow,
+)
 from backend.engine.factory_production_planner import (
     DEFAULT_ENTRY_EMPTY_THRESHOLD_S,
     DEFAULT_MIN_BATCH_DURATION_S,
@@ -17,6 +21,8 @@ from backend.engine.factory_production_planner import (
     classify_entry_queue_snapshot,
     collect_consumed_instant_refills,
     compute_crafted_depths,
+    compute_factory_demand_plan,
+    compute_restock_forbidden_items,
     compute_ring_shortest_distance,
     order_empty_buildings_for_production,
     plan_empty_building_cycle,
@@ -35,6 +41,24 @@ from backend.engine.recipe_dag import (
     GATHERABLE_RAW_MATERIALS,
     RecipeNode,
 )
+
+
+def _demand_row(
+    source_id: str,
+    demands: dict[str, int],
+    *,
+    rank: int = 0,
+    demand_source: str | None = None,
+) -> OrderedDemandRow:
+    ds = demand_source or source_id.split(":", 1)[0]
+    mod_id = source_id.split(":", 1)[0]
+    return OrderedDemandRow(
+        source_id=source_id,
+        demand_source=ds,
+        module_id=mod_id,
+        priority_rank=rank,
+        demands=demands,
+    )
 
 
 def _abundant_external_inventory(amount: int = 100_000) -> dict[str, int]:
@@ -319,19 +343,32 @@ def test_non_empty_building_instant_slot_fill_respects_player_queue_and_free_slo
     assert [(a.item, a.quantity) for a in fills_with_in_prog] == [("生鱼片", 2)]
 
 
-def test_non_empty_building_instant_slot_fill_respects_reserved_inventory() -> None:
-    # 生鱼片消耗 6 鱼；原始库存 20 鱼，高优预留 10 鱼 -> 自由库存仅 10 鱼 -> 仅够排 1 槽（而非 3 槽）
-    fills = plan_non_empty_building_instant_slot_fill(
+def test_non_empty_building_instant_slot_fill_respects_demand_table_yielding() -> None:
+    # 1. 基础原料（鱼）严格排除在按表礼让禁耗品之外：即使高优需求表登记了鱼，切鱼厂非空队列仍按物理库存正常补满 3 槽生鱼片 (20 // 6 = 3)
+    fills_raw = plan_non_empty_building_instant_slot_fill(
         "切鱼厂",
         occupied_slots=2,
         recipes=DEFAULT_RECIPE_CATALOG,
         targets={"生鱼片": 50},
         raw_inventory={"鱼": 20, "生鱼片": 40},
-        reserved_inventory={"鱼": 10},
+        demand_rows=(_demand_row("island.cargo:berth_1", {"鱼": 10}, rank=0),),
         permanent_instant_items={"生鱼片"},
         unlocked_items_by_building={"切鱼厂": ["生鱼片"]},
     )
-    assert [(a.item, a.quantity) for a in fills] == [("生鱼片", 1)]
+    assert [(a.item, a.quantity) for a in fills_raw] == [("生鱼片", 3)]
+
+    # 2. 高优需求表需要次级制作材料（淡水）：金属厂非空队列（队首阻塞，不享有空厂秒产豁免）闲时排队补粗铁（消耗淡水）须按表礼让跳过！
+    fills_yielded = plan_non_empty_building_instant_slot_fill(
+        "金属厂",
+        occupied_slots=2,
+        recipes=DEFAULT_RECIPE_CATALOG,
+        targets={"粗铁": 50},
+        raw_inventory={"废金属": 500, "淡水": 40, "粗铁": 0},
+        demand_rows=(_demand_row("island.cargo:berth_1", {"淡水": 10}, rank=0),),
+        permanent_instant_items={"粗铁"},
+        unlocked_items_by_building={"金属厂": ["粗铁"]},
+    )
+    assert fills_yielded == ()
 
 
 # ==================== 6. order_empty_buildings_for_production ====================
@@ -420,7 +457,7 @@ def test_select_next_item_priority_order_fresh_water_and_restock() -> None:
     inv["黏土"] = 5
     inv["预制板"] = 0
 
-    # 1. 订单刚性（海藻泥）优先于淡水优先水位与备货水位
+    # 1. 模块需求表（海藻泥）优先于淡水优先水位与备货水位
     dec_order = select_next_item_for_empty_building(
         "海水提取厂",
         recipes=DEFAULT_RECIPE_CATALOG,
@@ -429,8 +466,7 @@ def test_select_next_item_priority_order_fresh_water_and_restock() -> None:
         fresh_water_stock=40,
         demand_produce_enabled=True,
         raw_inventory=inv,
-        order_demands={"海藻泥": 2},
-        order_item_priority={"海藻泥": 0},
+        demand_rows=(_demand_row("island.cargo:berth_1", {"海藻泥": 2}, rank=0),),
         daily_known_durations_s={"淡水": 60.0, "海藻泥": 400.0, "黏土": 600.0},
     )
     assert dec_order is not None
@@ -449,7 +485,7 @@ def test_select_next_item_priority_order_fresh_water_and_restock() -> None:
         fresh_water_stock=40,
         demand_produce_enabled=False,
         raw_inventory=inv,
-        order_demands={"海藻泥": 2},
+        demand_rows=(_demand_row("island.cargo:berth_1", {"海藻泥": 2}, rank=0),),
         daily_known_durations_s={"淡水": 60.0, "海藻泥": 400.0, "黏土": 600.0},
     )
     assert dec_fw is not None
@@ -513,29 +549,33 @@ def test_select_next_item_order_priority_rank_and_same_building_order_cascade() 
 
     unlocked = {"建材厂": ["木板", "墙纸", "防水地板"]}
 
-    # 1. 两个直接订单：按 order_item_priority 升序选（墙纸 rank=0 优先于 木板 rank=1）
+    # 1. 两个直接需求行：按 priority_rank 升序选（墙纸 rank=0 优先于 木板 rank=1）
     dec = select_next_item_for_empty_building(
         "建材厂",
         recipes=DEFAULT_RECIPE_CATALOG,
         unlocked_items_by_building=unlocked,
         keep_stock=0,
         raw_inventory=inv,
-        order_demands={"木板": 5, "墙纸": 1},
-        order_item_priority={"墙纸": 0, "木板": 1},
+        demand_rows=(
+            _demand_row("island.cargo:berth_1", {"墙纸": 1}, rank=0),
+            _demand_row("guild.order:recruit", {"木板": 5}, rank=1),
+        ),
     )
     assert dec is not None
     assert dec.item == "墙纸"
     assert dec.order_priority_rank == 0
 
-    # 2. 同厂订单级联：订单要 防水地板(rank=0)，但缺本厂上游 木板 -> 自动以 rank=0 选中 木板
+    # 2. 同厂订单级联：高优行要 防水地板(rank=0)，缺本厂上游 木板 -> 自动以 rank=0 选中 木板
     dec_cascade = select_next_item_for_empty_building(
         "建材厂",
         recipes=DEFAULT_RECIPE_CATALOG,
         unlocked_items_by_building=unlocked,
         keep_stock=0,
         raw_inventory=inv,
-        order_demands={"防水地板": 1, "墙纸": 1},
-        order_item_priority={"防水地板": 0, "墙纸": 1},
+        demand_rows=(
+            _demand_row("island.cargo:berth_1", {"防水地板": 1}, rank=0),
+            _demand_row("guild.order:recruit", {"墙纸": 1}, rank=1),
+        ),
     )
     assert dec_cascade is not None
     assert dec_cascade.item == "木板"
@@ -557,7 +597,7 @@ def test_cycle_order_single_item_over_5min_stops_after_one_item() -> None:
         unlocked_items_by_building=unlocked,
         keep_stock=20,
         raw_inventory=inv,
-        order_demands={"长绳": 3},
+        demand_rows=(_demand_row("island.cargo:berth_1", {"长绳": 3}, rank=0),),
         daily_known_durations_s={"布匹": 120.0, "长绳": 420.0},
     )
     assert [s.item for s in plan.steps] == ["长绳"]
@@ -599,7 +639,7 @@ def test_cycle_short_durations_recompute_each_step_mixed_and_same_item() -> None
         unlocked_items_by_building=unlocked,
         keep_stock=10,
         raw_inventory=inv,
-        order_demands={"布匹": 5},
+        demand_rows=(_demand_row("island.cargo:berth_1", {"布匹": 5}, rank=0),),
         daily_known_durations_s={"布匹": 120.0, "长绳": 180.0},
     )
     assert [s.item for s in same_plan.steps] == ["布匹", "布匹"]
@@ -661,7 +701,7 @@ def test_cycle_unknown_duration_at_slot1_returns_probe_and_slot2_skips_unknown_o
         unlocked_items_by_building=unlocked,
         keep_stock=10,
         raw_inventory=inv,
-        order_demands={"粗纸": 3},
+        demand_rows=(_demand_row("island.cargo:berth_1", {"粗纸": 3}, rank=0),),
         daily_known_durations_s={"布匹": 180.0, "粗纸": 200.0, "隔热棉": 100.0},
         initial_occupied_slots=1,
         initial_accumulated_s=180.0,
@@ -739,8 +779,7 @@ def test_non_empty_under_5min_cycle_caps_at_or_under_5min_and_blocks_unknown_or_
         unlocked_items_by_building=unlocked,
         keep_stock=50,
         raw_inventory=inv,
-        order_demands={"长绳": 5},
-        order_item_priority={"长绳": 1},
+        demand_rows=(_demand_row("guild.order:recruit", {"长绳": 5}, rank=1),),
         permanent_instant_items={"布匹"},
         daily_known_durations_s={"长绳": 600.0, "隔热棉": 90.0},
         initial_occupied_slots=1,
@@ -811,34 +850,63 @@ def test_non_empty_under_5min_cycle_caps_at_or_under_5min_and_blocks_unknown_or_
     assert dec_strict is None
 
 
-def test_cycle_isolates_raw_and_reserved_inventory_without_double_deduction() -> None:
-    # 粗铁每次消耗 废金属 40 + 淡水 4；原始淡水 16，高优预留 8 -> 自由淡水恰好 8 -> 只能排 2 件粗铁！
-    # 若错误二次扣减预留，排完第 1 件 (raw=12) 后会误算 free=12-8-8=-4 导致第 2 件排不出。
-    raw_inv = {"废金属": 1_000, "淡水": 16}
-    reserved_inv = {"淡水": 8}
-    raw_snapshot = dict(raw_inv)
-    reserved_snapshot = dict(reserved_inv)
+def test_cycle_multi_priority_deduction_math_and_no_reserved_inventory_parameter() -> None:
+    """核心数学边界（Issue #204）：实有木板 3、在产 0，高优需 5、低优需 3 -> 需造 5；合计达 8 停产，且无数字预留参数。"""
+    import inspect
 
-    plan = plan_empty_building_cycle(
-        "金属厂",
-        recipes=DEFAULT_RECIPE_CATALOG,
-        unlocked_items_by_building={"金属厂": ["粗铁"]},
-        keep_stock=10,
-        raw_inventory=raw_inv,
-        reserved_inventory=reserved_inv,
-        daily_known_durations_s={"粗铁": 100.0},  # 2 件共 200s <= 300s，受自由库存精确截断在 2 件
+    for fn in (
+        plan_empty_building_instant_topups,
+        plan_non_empty_building_instant_slot_fill,
+        select_next_item_for_empty_building,
+        plan_empty_building_cycle,
+        plan_wave2_buildings,
+    ):
+        assert "reserved_inventory" not in inspect.signature(fn).parameters
+
+    rows = (
+        _demand_row("island.cargo:berth_1", {"木板": 5}, rank=0, demand_source="trade"),
+        _demand_row("island.resident:orders", {"木板": 3}, rank=1, demand_source="resident"),
     )
+    raw_inv = _abundant_external_inventory()
+    raw_inv["木板"] = 3
+    raw_snapshot = dict(raw_inv)
 
-    # 输入字典未被原地篡改
+    # 1. 纯需求抵扣数学：高优净需 2、低优净需 3、总计需造 5
+    dplan = compute_factory_demand_plan(rows, raw_inventory=raw_inv, in_progress_by_item={})
+    assert dplan.row_results[0].crafted_net_demands == {"木板": 2}
+    assert dplan.row_results[1].crafted_net_demands == {"木板": 3}
+    assert dplan.crafted_net_demands == {"木板": 5}
+    assert dplan.item_best_priority_rank["木板"] == 0
+
+    # 2. 单厂循环按 50s/件连排 5 件恰好覆盖全部 5 件净需后停止（第 6 件不再重复造）
+    plan = plan_empty_building_cycle(
+        "建材厂",
+        recipes=DEFAULT_RECIPE_CATALOG,
+        unlocked_items_by_building={"建材厂": ["木板"]},
+        keep_stock=0,
+        raw_inventory=raw_inv,
+        demand_rows=rows,
+        daily_known_durations_s={"木板": 50.0},
+    )
     assert raw_inv == raw_snapshot
-    assert reserved_inv == reserved_snapshot
-
-    assert [s.item for s in plan.steps] == ["粗铁", "粗铁"]
+    assert [s.item for s in plan.steps] == ["木板"] * 5
+    assert all(s.is_order_demand for s in plan.steps)
     assert plan.stop_reason == "no_more_candidates"
-    assert plan.estimated_claim_duration_s == 200.0
-    assert plan.consumed_ingredients["淡水"] == 8
-    # 原始库存 16 扣去消耗 8 后恰好剩余 8，完整守住高优预留额度 8
-    assert plan.projected_raw_inventory["淡水"] == 8
+    assert plan.projected_in_progress["木板"] == 5
+
+    # 3. 当库存 + 在产合计达 8 块时，需造量为 0
+    done_plan = plan_empty_building_cycle(
+        "建材厂",
+        recipes=DEFAULT_RECIPE_CATALOG,
+        unlocked_items_by_building={"建材厂": ["木板"]},
+        keep_stock=0,
+        raw_inventory=raw_inv,
+        in_progress_by_item={"木板": 5},
+        demand_rows=rows,
+        daily_known_durations_s={"木板": 50.0},
+    )
+    assert done_plan.steps == ()
+    assert done_plan.stop_reason == "no_more_candidates"
 
 
 def test_compute_crafted_depths_matches_dag_layers() -> None:
@@ -886,7 +954,7 @@ def test_cycle_resumes_after_slot1_probe_and_handles_same_building_order_cascade
         unlocked_items_by_building={"建材厂": ["木板", "防水地板"]},
         keep_stock=0,
         raw_inventory=inv_cascade,
-        order_demands={"防水地板": 1},
+        demand_rows=(_demand_row("island.cargo:berth_1", {"防水地板": 1}, rank=0),),
         daily_known_durations_s={"木板": 120.0, "防水地板": 400.0},
     )
     assert [s.item for s in cascade_plan.steps] == ["木板", "木板"]
@@ -900,7 +968,7 @@ def test_cycle_respects_stock_cap_and_excluded_or_disabled_buildings() -> None:
     inv = _abundant_external_inventory()
     inv["布匹"] = 49
 
-    # 已有 49 件布匹、上限 50，订单缺口 5 件 -> 仅排 1 件达到 50 上限后停止
+    # 已有 49 件布匹、上限 50，需求总需 54 件（净需 5 件）-> 仅排 1 件达到 50 上限后停止
     cap_plan = plan_empty_building_cycle(
         "材料厂",
         recipes=DEFAULT_RECIPE_CATALOG,
@@ -908,7 +976,7 @@ def test_cycle_respects_stock_cap_and_excluded_or_disabled_buildings() -> None:
         keep_stock=50,
         stock_cap=50,
         raw_inventory=inv,
-        order_demands={"布匹": 5},
+        demand_rows=(_demand_row("island.cargo:berth_1", {"布匹": 54}, rank=0),),
         daily_known_durations_s={"布匹": 60.0},
     )
     assert [s.item for s in cap_plan.steps] == ["布匹"]
@@ -1184,8 +1252,6 @@ def test_plan_wave2_separates_fixed_raw_from_regenerable_empty_instants_and_neve
     # - 海水提取厂剩 1 木材刚好够造 1 件「海藻泥」(600s > 5m 排 1 件)，同样纳入第 2 波！
     raw_inv = {"木材": 21, "玻璃": 50, "淡水": 20}
     raw_copy = dict(raw_inv)
-    reserved_inv = {"玻璃": 10}
-    reserved_copy = dict(reserved_inv)
 
     plans = plan_wave2_buildings(
         [
@@ -1196,8 +1262,6 @@ def test_plan_wave2_separates_fixed_raw_from_regenerable_empty_instants_and_neve
         recipes=custom_recipes,
         keep_stock=10,
         raw_inventory=raw_inv,
-        reserved_inventory=reserved_inv,
-        order_demands={"木板": 2},
         permanent_instant_items={"淡水"},
         daily_known_durations_s={
             "布匹": 120.0,
@@ -1211,7 +1275,6 @@ def test_plan_wave2_separates_fixed_raw_from_regenerable_empty_instants_and_neve
 
     # 输入字典未被修改
     assert raw_inv == raw_copy
-    assert reserved_inv == reserved_copy
 
     by_bldg = {p.building: p for p in plans}
     assert set(by_bldg.keys()) == {"材料厂", "建材厂", "海水提取厂"}
@@ -1812,7 +1875,7 @@ def test_order_and_fresh_water_tiers_unaffected_by_lower_relative_restock_level(
     inv.update({"淡水": 35, "海藻泥": 0, "黏土": 40})
     unlocked = {"海水提取厂": ["淡水", "海藻泥", "黏土"]}
 
-    # 1. 第 1 档订单刚性缺口（黏土=40/50=80%）严格压过第 2 档淡水 (35/40) 与第 3 档海藻泥 (0/50=0%)
+    # 1. 第 1 档模块需求表（黏土=40/50=80%，需求 41 -> 净需 1）严格压过第 2 档淡水 (35/40) 与第 3 档海藻泥 (0/50=0%)
     dec_order = select_next_item_for_empty_building(
         "海水提取厂",
         recipes=DEFAULT_RECIPE_CATALOG,
@@ -1821,8 +1884,7 @@ def test_order_and_fresh_water_tiers_unaffected_by_lower_relative_restock_level(
         fresh_water_stock=40,
         demand_produce_enabled=True,
         raw_inventory=inv,
-        order_demands={"黏土": 1},
-        order_item_priority={"黏土": 0},
+        demand_rows=(_demand_row("island.cargo:berth_1", {"黏土": 41}, rank=0),),
     )
     assert dec_order is not None
     assert dec_order.item == "黏土"
@@ -1855,6 +1917,157 @@ def test_order_and_fresh_water_tiers_unaffected_by_lower_relative_restock_level(
     assert dec_restock is not None
     assert dec_restock.item == "海藻泥"
     assert dec_restock.priority_tier == "restock"
+
+
+# ==================== 11. ADR-0027 / Issue #204 按表礼让与空厂秒产豁免 ====================
+
+
+def test_demand_table_priority_yielding_for_low_priority_and_restock_excludes_raw_materials() -> None:
+    """非秒产低优排产与闲时补库命中更高优禁耗品（制作材料与农作物）时主动礼让；基础原料与同/更高优正常放行。"""
+    inv = _abundant_external_inventory()
+    inv.update({"淡水": 50, "木板": 50, "防水漆": 50, "橡胶": 50, "小麦": 50, "小麦种子": 50})
+
+    # 1. 高优（trade, rank=0）需要 粗铁（上游制作材料含 淡水，基础原料含 废金属）
+    #    低优（resident, rank=1）需要 铜锭（消耗 淡水 + 废金属 + 玻璃）
+    table = ModuleDemandTable()
+    table.set_demands("island.cargo:berth_1", {"粗铁": 2}, demand_source="trade")
+    table.set_demands("island.resident:orders", {"铜锭": 2}, demand_source="resident")
+    rows = table.active_rows(demand_priority=["trade", "resident"])
+
+    # 金属厂：库存 粗铁=2（高优已凑齐，但高优仍在表内未清表），仅剩低优 铜锭 净需 2 ->
+    # 铜锭消耗高优上游制作材料「淡水」-> 命中禁耗品礼让跳过！
+    dec_yield_low = select_next_item_for_empty_building(
+        "金属厂",
+        recipes=DEFAULT_RECIPE_CATALOG,
+        unlocked_items_by_building={"金属厂": ["铜锭"]},
+        keep_stock=50,
+        raw_inventory=dict(inv, 粗铁=2, 铜锭=0),
+        demand_rows=rows,
+    )
+    assert dec_yield_low is None
+
+    # 若高优（rank=0）直接也需要 铜锭（或同优 rank=0）-> 允许正常消耗淡水排产铜锭！
+    rows_same_prio = (
+        _demand_row("island.cargo:berth_1", {"淡水": 10}, rank=0, demand_source="trade"),
+        _demand_row("island.cargo:berth_2", {"铜锭": 2}, rank=0, demand_source="trade"),
+    )
+    dec_same_prio = select_next_item_for_empty_building(
+        "金属厂",
+        recipes=DEFAULT_RECIPE_CATALOG,
+        unlocked_items_by_building={"金属厂": ["铜锭"]},
+        keep_stock=0,
+        raw_inventory=dict(inv, 铜锭=0),
+        demand_rows=rows_same_prio,
+    )
+    assert dec_same_prio is not None
+    assert dec_same_prio.item == "铜锭"
+    assert dec_same_prio.order_priority_rank == 0
+
+    # 2. 闲时补库命中高优农作物（高优需要 面包 -> 递归展开禁耗农作物 小麦），
+    #    低优或闲时补库若消耗 小麦 则礼让跳过；仅消耗 7 类基础原料（如 碎布/木材）的闲时补库不受阻断！
+    rows_crop = (_demand_row("island.cargo:berth_1", {"面包": 2}, rank=0, demand_source="trade"),)
+    assert "小麦" in compute_restock_forbidden_items(rows_crop)
+    assert "木材" not in compute_restock_forbidden_items(rows_crop)
+    assert "碎布" not in compute_restock_forbidden_items(rows_crop)
+
+    dec_crop_yield = select_next_item_for_empty_building(
+        "农作物厨房",
+        recipes=DEFAULT_RECIPE_CATALOG,
+        unlocked_items_by_building={"农作物厨房": ["面包"]},
+        keep_stock=50,
+        raw_inventory=dict(inv, 面包=2),  # 高优 2 件已满足，仅剩闲时补库缺口
+        demand_rows=rows_crop,
+    )
+    # 闲时补库造面包需要消耗高优禁耗农作物 小麦 -> 主动礼让跳过！
+    assert dec_crop_yield is None
+
+    # 高优直接登记基础原料 碎布/木材：非秒产低优与闲时补库消耗 碎布/木材 仍正常放行（严格排除 7 类基础原料）
+    rows_raw_only = (
+        _demand_row("island.cargo:berth_1", {"碎布": 500, "木材": 500}, rank=0, demand_source="trade"),
+    )
+    dec_raw_ok = select_next_item_for_empty_building(
+        "材料厂",
+        recipes=DEFAULT_RECIPE_CATALOG,
+        unlocked_items_by_building={"材料厂": ["布匹"]},
+        keep_stock=20,
+        raw_inventory=dict(inv, 布匹=0),
+        demand_rows=rows_raw_only,
+    )
+    assert dec_raw_ok is not None
+    assert dec_raw_ok.item == "布匹"
+    assert dec_raw_ok.priority_tier == "restock"
+
+
+def test_empty_building_instant_topup_strictly_exempt_from_demand_table_yielding() -> None:
+    """空厂秒产原地补满水位严格豁免按表礼让，即使高优需求表正需要其上游制作材料或农作物也直接补满。"""
+    inv = _abundant_external_inventory()
+    inv.update({"淡水": 40, "粗铁": 2, "小麦": 50, "面包": 1})
+
+    # 高优需求表需要 淡水（粗铁的制作原料）与 小麦（面包的农作物原料）
+    high_rows = (
+        _demand_row("island.cargo:berth_1", {"淡水": 20, "小麦": 20}, rank=0, demand_source="trade"),
+    )
+
+    # 1. 金属厂为空厂，粗铁为已知秒产 -> 严格豁免礼让，直接消耗淡水将粗铁原地补满至水位 10（净补 8 件）！
+    metal_actions = plan_empty_building_instant_topups(
+        "金属厂",
+        recipes=DEFAULT_RECIPE_CATALOG,
+        targets={"粗铁": 10},
+        raw_inventory=inv,
+        permanent_instant_items={"粗铁"},
+        unlocked_items_by_building={"金属厂": ["粗铁"]},
+        is_building_empty=True,
+        demand_rows=high_rows,
+    )
+    assert [(a.item, a.quantity) for a in metal_actions] == [("粗铁", 8)]
+
+    # 2. 农作物厨房为空厂，面包为已知秒产 -> 严格豁免礼让，直接消耗小麦将面包原地补满至水位 5（净补 4 件）！
+    kitchen_actions = plan_empty_building_instant_topups(
+        "农作物厨房",
+        recipes=DEFAULT_RECIPE_CATALOG,
+        targets={"面包": 5},
+        raw_inventory=inv,
+        permanent_instant_items={"面包"},
+        unlocked_items_by_building={"农作物厨房": ["面包"]},
+        is_building_empty=True,
+        demand_rows=high_rows,
+    )
+    assert [(a.item, a.quantity) for a in kitchen_actions] == [("面包", 4)]
+
+    # 3. 对照：若金属厂非秒产（粗铁不在 permanent_instant_items），闲时补库严格受按表礼让阻断！
+    dec_non_instant = select_next_item_for_empty_building(
+        "金属厂",
+        recipes=DEFAULT_RECIPE_CATALOG,
+        unlocked_items_by_building={"金属厂": ["粗铁"]},
+        keep_stock=10,
+        raw_inventory=inv,
+        demand_rows=high_rows,
+    )
+    assert dec_non_instant is None
+
+
+def test_cycle_stepwise_priority_demotion_yields_once_high_priority_satisfied() -> None:
+    """逐步排产同品多优先级降级：高优 2 件铜锭先允许消耗淡水入队，高优覆盖后低优剩余 3 件自动礼让淡水！"""
+    inv = _abundant_external_inventory()
+    inv.update({"淡水": 100, "铜锭": 0})
+    # 高优(rank=0) 同时需要 铜锭×2 与 淡水×10；低优(rank=1) 也需要 铜锭×3
+    rows = (
+        _demand_row("island.cargo:berth_1", {"铜锭": 2, "淡水": 10}, rank=0, demand_source="trade"),
+        _demand_row("island.resident:orders", {"铜锭": 3}, rank=1, demand_source="resident"),
+    )
+    plan = plan_empty_building_cycle(
+        "金属厂",
+        recipes=DEFAULT_RECIPE_CATALOG,
+        unlocked_items_by_building={"金属厂": ["铜锭"]},
+        keep_stock=0,
+        raw_inventory=inv,
+        demand_rows=rows,
+        daily_known_durations_s={"铜锭": 50.0},
+    )
+    # 前 2 件归属高优(rank=0) 允许消耗淡水正常入队；第 3 件起归属低优(rank=1) 命中高优禁耗品「淡水」自动礼让停手！
+    assert [s.item for s in plan.steps] == ["铜锭", "铜锭"]
+    assert plan.projected_in_progress["铜锭"] == 2
+    assert plan.stop_reason == "no_more_candidates"
 
 
 

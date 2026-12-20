@@ -154,10 +154,6 @@ class HudBaselineFactProvider:
 
         ledger = getattr(ctx, "ledger", None)
         fallback_stock: dict[str, int] = dict(ledger.stock) if ledger is not None else {}
-        gap_plan = getattr(ledger, "gap_plan", None) if ledger is not None else None
-        gatherable_gaps: dict[str, int] = (
-            dict(gap_plan.gatherable_net_gaps) if gap_plan is not None else {}
-        )
 
         bar_lines = ocr_roi(
             ctx, active_frame, RAW_MATERIAL_BAR_ROI, roi_name="basic_materials_bar"
@@ -171,7 +167,7 @@ class HudBaselineFactProvider:
         statuses = parse_basic_material_bar(
             bar_lines,
             fallback_stock=fallback_stock,
-            gatherable_gaps=gatherable_gaps,
+            gatherable_gaps={},
             frame_bgr=active_frame.frame_bgr,
             cached_caps=cached_caps,
         )

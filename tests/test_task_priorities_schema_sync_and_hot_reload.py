@@ -714,10 +714,17 @@ async def test_active_drain_hot_reload_via_real_engine_and_scheduler(tmp_path: P
     await engine.start(aid, base_cfg, config_revision=1)
     proj = engine.get_scheduling_projection(aid)
     assert proj is not None
-    ledger = SharedResourceLedger(registry=reg, projection=proj, desired_config=base_cfg)
-    ledger.mark_fresh()
+    from backend.engine.core.demand_table import ModuleDemandTable
+
+    ledger = SharedResourceLedger()
     ledger.set_inventory_snapshot(stock={"木板": 10})
-    scheduler = TaskScheduler(registry=reg, ledger=ledger, clock_fn=lambda: now_ms[0])
+    demand_table = ModuleDemandTable(registry=reg, epoch="ep-hot-reload-1")
+    scheduler = TaskScheduler(
+        registry=reg,
+        ledger=ledger,
+        demand_table=demand_table,
+        clock_fn=lambda: now_ms[0],
+    )
     ctx = CycleContext(
         account_id=aid,
         epoch="ep-hot-reload-1",
@@ -726,6 +733,8 @@ async def test_active_drain_hot_reload_via_real_engine_and_scheduler(tmp_path: P
         projection=proj,
         sink=sink,
         clock_fn=lambda: now_ms[0],
+        ledger=ledger,
+        demand_table=demand_table,
     )
     await scheduler.hydrate(ctx)
     engine.bind_active_scheduler(aid, scheduler, ctx)
@@ -736,12 +745,10 @@ async def test_active_drain_hot_reload_via_real_engine_and_scheduler(tmp_path: P
     assert scheduler.get_task_view("guild.order:recruit").state is TaskState.FINISHED
     assert scheduler.get_task_view("guild.order:recruit").reason == "daily"
 
-    # 先让 island.cargo:berth_1 登记木板预留，并让 farm / factory 完结本波次 finished(cycle)
-    ledger.set_task_demands("island.cargo:berth_1", {"木板": 10})
-    assert ledger.gap_plan is not None
-    assert ledger.gap_plan.reservations_by_source.get("island.cargo:berth_1", {}).get("木板") == 10
+    # 先让 island.cargo:berth_1 在模块需求表登记木板需求，并让 cargo / farm / factory 完结本波次 finished(cycle)
+    demand_table.set_demands("island.cargo:berth_1", {"木板": 10}, demand_source="trade")
+    assert demand_table.get_demands("island.cargo:berth_1") == {"木板": 10}
     await scheduler.step_once(ctx)  # island.cargo:berth_1 -> completed(cycle)
-    # 重新登记等待资源模拟待履约预留，同时跑完 farm 与 factory -> finished(cycle)
     await scheduler.step_once(ctx)  # island.farm:replant -> finished(cycle)
     await scheduler.step_once(ctx)  # island.factory:produce -> finished(cycle)
     assert scheduler.get_task_view("island.farm:replant").state is TaskState.FINISHED
@@ -759,7 +766,7 @@ async def test_active_drain_hot_reload_via_real_engine_and_scheduler(tmp_path: P
     assert scheduler.get_task_view("island.factory:produce").state is TaskState.READY
     assert scheduler.get_task_view("island.farm:replant").state is TaskState.FINISHED
 
-    # 3. 验证调整 P0~P3 / demandPriority 立即重算预留并触发跨档软抢占（突破 15s 防抖窗）
+    # 3. 验证调整 P0~P3 / demandPriority 立即生效于模块需求表排序，并触发跨档软抢占（突破 15s 防抖窗）
     # 先清空其他高优就绪任务使 P3 拾荒进入 running
     await scheduler.step_once(ctx)  # guild.order:recruit -> daily
     await scheduler.step_once(ctx)  # island.factory:produce -> cycle
@@ -772,14 +779,10 @@ async def test_active_drain_hot_reload_via_real_engine_and_scheduler(tmp_path: P
         "P3": ["island.gather.salvage:collect", "battle.trial:sweep"],
     }
     await engine.on_config_updated(aid, cfg_v3, config_revision=3)
-    # 登记 cargo & guild 竞争 4 块木板（各自需 8 块且木板在长产中，8 <= 联盟单格默认阈值，使两者留在 waiting_resource）
-    ledger.set_inventory_snapshot(stock={"木板": 4}, in_progress={"木板": 20})
-    ledger.set_task_demands("island.cargo:berth_1", {"木板": 8}, require_full_completion=True)
-    ledger.set_task_demands("guild.order:recruit", {"木板": 8}, require_full_completion=True)
-    # 确认两者都处于非 ready 状态（cargo waiting_resource，guild finished_daily），确保下一步派发 P3 拾荒
-    assert ledger.gap_plan is not None
-    assert ledger.gap_plan.reservations_by_source.get("island.cargo:berth_1", {}).get("木板") == 4
-    assert ledger.gap_plan.reservations_by_source.get("guild.order:recruit", {}).get("木板", 0) == 0
+    demand_table.set_demands("island.cargo:berth_1", {"木板": 8}, demand_source="trade")
+    demand_table.set_demands("guild.order:recruit", {"木板": 8}, demand_source="guild")
+    rows_v3 = demand_table.active_rows(projection=ctx.projection)
+    assert [r.source_id for r in rows_v3] == ["island.cargo:berth_1", "guild.order:recruit"]
 
     step_task = asyncio.create_task(scheduler.step_once(ctx))
     await asyncio.wait_for(gather_started.wait(), timeout=2.0)
@@ -799,10 +802,9 @@ async def test_active_drain_hot_reload_via_real_engine_and_scheduler(tmp_path: P
     cfg_v4["island"]["farm"]["demandPriority"] = ["guild", "trade", "resident", "factory"]
     await engine.on_config_updated(aid, cfg_v4, config_revision=4)
 
-    # 账本立即重算预留归属 guild，且运行中的 P3 拾荒立刻收到跨档 P0 软抢占信号（豁免 15s 防抖）
-    assert ledger.gap_plan is not None
-    assert ledger.gap_plan.reservations_by_source.get("guild.order:recruit", {}).get("木板") == 4
-    assert ledger.gap_plan.reservations_by_source.get("island.cargo:berth_1", {}).get("木板", 0) == 0
+    # 模块需求表活跃顺位立即按新 demandPriority 重排，且运行中的 P3 拾荒立刻收到跨档 P0 软抢占信号（豁免 15s 防抖）
+    rows_v4 = demand_table.active_rows(projection=ctx.projection)
+    assert [r.source_id for r in rows_v4] == ["guild.order:recruit", "island.cargo:berth_1"]
     assert scheduler.should_preempt_running(now_ms=now_ms[0]) is True
 
     preempt_gate.set()
@@ -843,9 +845,8 @@ async def test_active_drain_hot_reload_via_real_engine_and_scheduler(tmp_path: P
         scheduler.get_task_view("guild.order:recruit")
     with pytest.raises(KeyError):
         scheduler.get_task_view("island.gather.salvage:collect")
-    assert ledger.gap_plan is not None
-    assert "guild.order:recruit" not in ledger.gap_plan.reservations_by_source
-    assert "island.cargo:berth_1" not in ledger.gap_plan.reservations_by_source
+    assert demand_table.has_source("guild.order:recruit") is False
+    assert demand_table.has_source("island.cargo:berth_1") is False
 
     await engine.stop(aid)
 

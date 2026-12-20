@@ -37,6 +37,7 @@ from backend.engine.core import (
     CycleLoopPolicy,
     FactStore,
     GameplayModule,
+    ModuleDemandTable,
     ModuleRegistry,
     SharedResourceLedger,
     TaskDescriptor,
@@ -88,6 +89,7 @@ from backend.engine.scheduling_projector import (
     project_scheduling_config,
 )
 from backend.engine.three_module_loop import (
+    ARENA_ALLOWED_MODULE_IDS,
     DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD,
     DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S,
     FACTORY_LOOP_GROUP_ID,
@@ -103,10 +105,12 @@ from backend.engine.three_module_loop import (
     compute_farm_wakeup_at_ms,
     compute_shortest_production_wake_at_ms,
     resolve_default_independent_group_wake_ms,
+    resolve_earliest_arena_sweep_due_ms,
     resolve_earliest_factory_claim_ms as resolve_three_module_factory_claim_ms,
     resolve_earliest_farm_mature_ms,
     resolve_earliest_free_recruit_due_ms,
     resolve_earliest_idle_chest_due_ms,
+    resolve_earliest_league_challenge_due_ms,
     resolve_earliest_league_hangup_due_ms,
     resolve_earliest_museum_due_ms,
 )
@@ -177,6 +181,7 @@ class RealSchedulerConfig:
         include_free_recruit: bool = False,
         include_stage_afk: bool = False,
         include_league: bool = False,
+        include_arena: bool = False,
         gather_trigger_ratio_threshold: float | None = DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD,
         independent_module_loops: bool = True,
         **kwargs: Any,
@@ -189,7 +194,8 @@ class RealSchedulerConfig:
         当 `include_free_recruit=True` 时，额外放行英雄/藏品纯免费倒计时模块（受各自纯免费开关与实测倒计时冷却门控）；
         当 `include_stage_afk=True` 时，按任务级白名单精准放行 `welfare.daily:idle_chest`（主线闯关 5h±20% 免费挂机奖励，
         绝不连带放开晚间任务或兑换码）；
-        当 `include_league=True` 时，额外放行跨服积分赛 5h±20% 挂机奖励模块（受 `battle.league.enabled && hangupReward` 门控）。
+        当 `include_league=True` 时，额外放行跨服积分赛 5h±20% 挂机奖励模块（受 `battle.league.enabled && hangupReward` 门控）；
+        当 `include_arena=True` 时，额外放行竞技场每 9 小时定时扫荡模块（受 `battle.arena.enabled && sweep` 门控）。
         """
         extra_allowed: list[str] = []
         if include_rewarded_ad:
@@ -200,6 +206,8 @@ class RealSchedulerConfig:
             extra_allowed.extend(FREE_RECRUIT_ALLOWED_MODULE_IDS)
         if include_league:
             extra_allowed.extend(LEAGUE_ALLOWED_MODULE_IDS)
+        if include_arena:
+            extra_allowed.extend(ARENA_ALLOWED_MODULE_IDS)
         extra_tasks: list[str] = []
         if include_stage_afk:
             extra_tasks.extend(STAGE_AFK_ALLOWED_TASK_IDS)
@@ -226,6 +234,7 @@ class RealSchedulerConfig:
         include_free_recruit: bool = False,
         include_stage_afk: bool = False,
         include_league: bool = False,
+        include_arena: bool = False,
         gather_trigger_ratio_threshold: float | None = DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD,
         independent_module_loops: bool = True,
         **kwargs: Any,
@@ -239,6 +248,7 @@ class RealSchedulerConfig:
             include_free_recruit=include_free_recruit,
             include_stage_afk=include_stage_afk,
             include_league=include_league,
+            include_arena=include_arena,
             gather_trigger_ratio_threshold=gather_trigger_ratio_threshold,
             independent_module_loops=independent_module_loops,
             **kwargs,
@@ -284,6 +294,7 @@ class _RealAccountSession:
     modular_ctx: CycleContext | None = None
     scheduler: TaskScheduler | None = None
     ledger: SharedResourceLedger | None = None
+    demand_table: ModuleDemandTable | None = None
     fact_store: FactStore | None = None
     rewarded_ad_ledger: RewardedAdSessionLedger | None = None
     factory_progress_store: FactoryProgressStore | None = None
@@ -483,6 +494,10 @@ class RealExecutionEngine:
         session = self._sessions.get(account_id)
         return session.scheduler if session is not None else None
 
+    def get_demand_table(self, account_id: int) -> ModuleDemandTable | None:
+        session = self._sessions.get(account_id)
+        return session.demand_table if session is not None else None
+
     def get_rewarded_ad_ledger(self, account_id: int) -> RewardedAdSessionLedger | None:
         session = self._sessions.get(account_id)
         return session.rewarded_ad_ledger if session is not None else None
@@ -531,6 +546,11 @@ class RealExecutionEngine:
                 queue_state=resolved_q,
                 next_wake_at_ms=wake_at,
                 next_wake_kind=wake_kind,
+                projection=session.projection,
+                degradation=(
+                    session.safety.degradation if session.safety is not None else None
+                ),
+                demand_table=session.demand_table,
             )
             if resolved_q == "idle":
                 snap["runningTaskId"] = None
@@ -555,6 +575,7 @@ class RealExecutionEngine:
             pending_redeem_codes=pending_codes,
             next_wake_at_ms=wake_at,
             next_wake_kind=wake_kind,
+            demand_table=session.demand_table,
         )
 
     @property
@@ -1038,6 +1059,40 @@ class RealExecutionEngine:
             now_ms=now_ms,
         )
 
+    def _resolve_league_challenge_earliest_due_ms(
+        self, session: _RealAccountSession, *, now_ms: int
+    ) -> int | None:
+        allowed, rt_state = self._check_task_wakeup_gate(
+            session,
+            module_id="battle.league",
+            task_id="battle.league:challenge",
+        )
+        if not allowed:
+            return None
+        return resolve_earliest_league_challenge_due_ms(
+            session.modular_ctx,
+            runtime_state=rt_state,
+            desired_config=session.desired_config,
+            now_ms=now_ms,
+        )
+
+    def _resolve_arena_sweep_earliest_due_ms(
+        self, session: _RealAccountSession, *, now_ms: int
+    ) -> int | None:
+        allowed, rt_state = self._check_task_wakeup_gate(
+            session,
+            module_id="battle.arena",
+            task_id="battle.arena:sweep",
+        )
+        if not allowed:
+            return None
+        return resolve_earliest_arena_sweep_due_ms(
+            session.modular_ctx,
+            runtime_state=rt_state,
+            desired_config=session.desired_config,
+            now_ms=now_ms,
+        )
+
     def _resolve_independent_group_wake_ms(
         self,
         session: _RealAccountSession,
@@ -1142,6 +1197,22 @@ class RealExecutionEngine:
                 and int(earliest_league_hangup_ms) > now_ms
             ):
                 candidates.append(int(earliest_league_hangup_ms))
+            earliest_league_challenge_ms = self._resolve_league_challenge_earliest_due_ms(
+                session, now_ms=now_ms
+            )
+            if (
+                earliest_league_challenge_ms is not None
+                and int(earliest_league_challenge_ms) > now_ms
+            ):
+                candidates.append(int(earliest_league_challenge_ms))
+            earliest_arena_sweep_ms = self._resolve_arena_sweep_earliest_due_ms(
+                session, now_ms=now_ms
+            )
+            if (
+                earliest_arena_sweep_ms is not None
+                and int(earliest_arena_sweep_ms) > now_ms
+            ):
+                candidates.append(int(earliest_arena_sweep_ms))
             if candidates:
                 t_regular = min(candidates)
             else:
@@ -1218,6 +1289,12 @@ class RealExecutionEngine:
             earliest_league_hangup_ms = self._resolve_league_hangup_earliest_due_ms(
                 session, now_ms=now_ms
             )
+            earliest_league_challenge_ms = self._resolve_league_challenge_earliest_due_ms(
+                session, now_ms=now_ms
+            )
+            earliest_arena_sweep_ms = self._resolve_arena_sweep_earliest_due_ms(
+                session, now_ms=now_ms
+            )
             next_wake_at, _source = compute_shortest_production_wake_at_ms(
                 now_ms=now_ms,
                 earliest_production_ms=earliest_factory_ms,
@@ -1230,6 +1307,8 @@ class RealExecutionEngine:
                 earliest_free_recruit_ms=earliest_free_recruit_ms,
                 earliest_idle_chest_ms=earliest_idle_chest_ms,
                 earliest_league_hangup_ms=earliest_league_hangup_ms,
+                earliest_league_challenge_ms=earliest_league_challenge_ms,
+                earliest_arena_sweep_ms=earliest_arena_sweep_ms,
             )
             t_regular = next_wake_at
             wake_kind = "regular"
@@ -1261,9 +1340,21 @@ class RealExecutionEngine:
         museum_due = self._resolve_museum_earliest_due_ms(session, now_ms=now_ms)
         free_recruit_due = self._resolve_free_recruit_earliest_due_ms(session, now_ms=now_ms)
         league_due = self._resolve_league_hangup_earliest_due_ms(session, now_ms=now_ms)
+        league_challenge_due = self._resolve_league_challenge_earliest_due_ms(
+            session, now_ms=now_ms
+        )
+        arena_due = self._resolve_arena_sweep_earliest_due_ms(session, now_ms=now_ms)
         production_candidates = [
             int(ts)
-            for ts in (factory_due, farm_due, museum_due, free_recruit_due, league_due)
+            for ts in (
+                factory_due,
+                farm_due,
+                museum_due,
+                free_recruit_due,
+                league_due,
+                league_challenge_due,
+                arena_due,
+            )
             if ts is not None
         ]
         earliest_production_due = min(production_candidates) if production_candidates else None
@@ -1308,6 +1399,17 @@ class RealExecutionEngine:
             wake_kind = "regular"
         return "quiescent", wake_min, wake_max, t_regular, next_wake_at, wake_kind
 
+    def _bind_demand_table_to_degradation(self, session: _RealAccountSession) -> None:
+        """将当前会话的 `demand_table` 绑定至 `EpochDegradationRegistry`，确保任意路径降级或切代际即时清理。"""
+        if session.demand_table is None or session.safety is None:
+            return
+        table = session.demand_table
+        session.safety.degradation.add_degradation_listeners(
+            on_task_degraded=table.clear_source,
+            on_module_degraded=table.clear_module,
+            on_epoch_reset=table.ensure_epoch,
+        )
+
     def _apply_execution_config_to_ctx(
         self, session: _RealAccountSession, ctx: CycleContext
     ) -> None:
@@ -1326,8 +1428,9 @@ class RealExecutionEngine:
             ctx.factory_progress_store = session.factory_progress_store
         if session.ledger is not None:
             ctx.ledger = session.ledger
-            if session.safety is not None:
-                session.ledger.bind_degradation(session.safety.degradation)
+        if session.demand_table is not None:
+            ctx.demand_table = session.demand_table
+            self._bind_demand_table_to_degradation(session)
 
     def _build_factory_progress_store(self) -> FactoryProgressStore | None:
         """按持久化隔离边界创建工厂进度账本磁盘存储。
@@ -1402,6 +1505,7 @@ class RealExecutionEngine:
                 registered_module_ids=self._module_registry.module_ids,
                 clock_fn=self._now_ms,
                 ledger=session.ledger,
+                demand_table=session.demand_table,
                 fact_store=session.fact_store,
                 rewarded_ad_ledger=session.rewarded_ad_ledger,
             )
@@ -1412,6 +1516,10 @@ class RealExecutionEngine:
                 ctx.fact_store = session.fact_store
             if ctx.ledger is None and session.ledger is not None:
                 ctx.ledger = session.ledger
+            if session.demand_table is not None:
+                session.demand_table.ensure_epoch(session.epoch)
+                session.demand_table.ensure_day_key(format_shanghai_day(now_ms))
+                ctx.demand_table = session.demand_table
             if session.rewarded_ad_ledger is not None:
                 session.rewarded_ad_ledger.ensure_epoch(session.epoch)
                 ctx.rewarded_ad_ledger = session.rewarded_ad_ledger
@@ -1654,6 +1762,8 @@ class RealExecutionEngine:
             elif new_status == "yielding":
                 sess.requires_clean_hud_restart = True
                 sess.pending_guard_recovery = "human"
+                if sess.demand_table is not None:
+                    sess.demand_table.clear_all()
                 if sess.modular_ctx is not None:
                     if (
                         sess.modular_ctx.factory_progress_store is None
@@ -2006,6 +2116,9 @@ class RealExecutionEngine:
             )
             session.scheduler = None
             session.ledger = None
+            if session.demand_table is not None:
+                session.demand_table.clear_all()
+            session.demand_table = None
             session.rewarded_ad_ledger = None
             session.modular_ctx = None
             session.cached_module_cards.clear()
@@ -2179,14 +2292,13 @@ class RealExecutionEngine:
                 account_id,
                 include_failed=True,
             )
-            session.ledger = SharedResourceLedger(
+            session.demand_table = ModuleDemandTable(
                 registry=eff_task_reg,
-                projection=projection,
-                desired_config=cfg_copy,
-                degradation=(
-                    session.safety.degradation if session.safety is not None else None
-                ),
+                epoch=epoch,
+                day_key=format_shanghai_day(now_ms),
             )
+            self._bind_demand_table_to_degradation(session)
+            session.ledger = SharedResourceLedger()
             session.fact_store = FactStore.with_builtin_providers(
                 day_key=format_shanghai_day(now_ms),
                 epoch=epoch,
@@ -2196,6 +2308,7 @@ class RealExecutionEngine:
             session.scheduler = TaskScheduler(
                 registry=eff_task_reg,
                 ledger=session.ledger,
+                demand_table=session.demand_table,
                 fact_store=session.fact_store,
                 clock_fn=self._now_ms,
                 observe_hud_on_ledger_fresh=True,
@@ -2231,6 +2344,7 @@ class RealExecutionEngine:
                 registered_module_ids=self._module_registry.module_ids,
                 clock_fn=self._now_ms,
                 ledger=session.ledger,
+                demand_table=session.demand_table,
                 fact_store=session.fact_store,
                 rewarded_ad_ledger=session.rewarded_ad_ledger,
             )
@@ -2331,6 +2445,8 @@ class RealExecutionEngine:
             if session is not None:
                 session.stopped = True
                 session.startup_grace_waiting = False
+                if session.demand_table is not None:
+                    session.demand_table.clear_all()
                 if session.safety is not None:
                     session.safety.request_stop()
                 session.wake_event.set()
@@ -2455,10 +2571,21 @@ class RealExecutionEngine:
             return
         session.scheduler = scheduler
         session.ledger = scheduler.ledger if scheduler is not None else None
+        if scheduler is not None and scheduler.demand_table is not None:
+            session.demand_table = scheduler.demand_table
+        elif ctx is not None and ctx.demand_table is not None:
+            session.demand_table = ctx.demand_table
+            if scheduler is not None:
+                scheduler.bind_demand_table(session.demand_table)
+        elif scheduler is not None and session.demand_table is not None:
+            scheduler.bind_demand_table(session.demand_table)
         if ctx is not None:
             session.modular_ctx = ctx
         if session.modular_ctx is not None and session.ledger is not None:
             session.modular_ctx.ledger = session.ledger
+        if session.modular_ctx is not None and session.demand_table is not None:
+            session.modular_ctx.demand_table = session.demand_table
+        self._bind_demand_table_to_degradation(session)
 
     async def on_config_updated(
         self, account_id: int, desired_config: dict[str, Any], config_revision: int
@@ -2539,6 +2666,8 @@ class RealExecutionEngine:
                 projection=session.projection,
                 changed_task_ids=changed_targets,
             )
+        elif session.demand_table is not None:
+            session.demand_table.prune_for_projection(session.projection)
 
         if not session.paused and session.run_status != "paused":
             self._sync_overlay_state(
@@ -2607,6 +2736,9 @@ class RealExecutionEngine:
         if session is not None:
             if session.modular_ctx is not None:
                 session.modular_ctx.runtime_state["pausedTasks"] = list(persisted_paused)
+            if paused and session.demand_table is not None:
+                session.demand_table.clear_source(canonical_key)
+                session.demand_table.clear_sources(affected_ids)
             if session.scheduler is not None:
                 session.scheduler.set_task_paused(
                     canonical_key,
@@ -2894,12 +3026,17 @@ class RealExecutionEngine:
         ctx, _ = self._refresh_context_for_snapshot(session, now_ms=now_ms)
         if session.scheduler is None:
             eff_task_reg = self._effective_task_registry()
-            session.ledger = SharedResourceLedger(
-                registry=eff_task_reg,
-                projection=session.projection,
-                desired_config=session.desired_config,
-                degradation=session.safety.degradation,
-            )
+            if session.demand_table is None:
+                session.demand_table = ModuleDemandTable(
+                    registry=eff_task_reg,
+                    epoch=session.epoch,
+                    day_key=format_shanghai_day(now_ms),
+                )
+            else:
+                session.demand_table.ensure_epoch(session.epoch)
+                session.demand_table.ensure_day_key(format_shanghai_day(now_ms))
+            self._bind_demand_table_to_degradation(session)
+            session.ledger = SharedResourceLedger()
             session.fact_store = FactStore.with_builtin_providers(
                 day_key=format_shanghai_day(now_ms),
                 epoch=session.epoch,
@@ -2912,6 +3049,7 @@ class RealExecutionEngine:
             session.scheduler = TaskScheduler(
                 registry=eff_task_reg,
                 ledger=session.ledger,
+                demand_table=session.demand_table,
                 fact_store=session.fact_store,
                 clock_fn=self._now_ms,
                 observe_hud_on_ledger_fresh=True,
@@ -2924,6 +3062,7 @@ class RealExecutionEngine:
                 ),
             )
             ctx.fact_store = session.fact_store
+            ctx.demand_table = session.demand_table
             ctx.rewarded_ad_ledger = session.rewarded_ad_ledger
             self._apply_execution_config_to_ctx(session, ctx)
             self._bind_factory_progress_ledger(session, ctx)
@@ -3062,6 +3201,8 @@ class RealExecutionEngine:
                 ctx.factory_progress_store = session.factory_progress_store
             invalidate_factory_progress_on_human_yield(ctx, reason="human_yield")
             invalidate_farm_progress_on_human_yield(ctx, reason="human_yield")
+            if session.demand_table is not None:
+                session.demand_table.clear_all()
         session.scheduler.on_guard_recovered(
             now_ms=now_ms,
             clear_ephemeral_schedules=human_interrupted,

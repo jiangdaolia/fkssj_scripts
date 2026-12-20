@@ -2493,7 +2493,6 @@ class MockEngine:
             queue_state=q_state,
             pending_redeem_codes=pending_codes,
             degraded_reasons=degraded_tasks,
-            ledger_freshness="fresh" if (online and run_status == "running") else "stale",
         )
 
     async def set_task_paused(

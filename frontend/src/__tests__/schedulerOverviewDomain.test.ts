@@ -10,10 +10,9 @@ import {
   applySchedulerControlResult,
   deriveSchedulerSummaryFromSnapshot,
   findDegradedTasksForModuleCard,
+  formatDemandItemText,
   formatHomeSchedulerBrief,
-  formatLedgerFreshnessBadge,
   formatNextWakeDisplay,
-  formatPriorityInheritanceTag,
   formatQueueStateBadge,
   formatTaskStateBadge,
   formatTaskWaitDisplay,
@@ -35,9 +34,32 @@ describe('扁平任务调度总览、单任务控制与自适应轮询纯域引�
       queueState: 'draining',
       runningTaskId: 'island.cargo:berth_1',
       runningDisplayName: '贸易订单 · 1号泊位',
-      ledgerFreshness: 'fresh',
+      ledgerFreshness: 'fresh', // 历史废弃字段应被静默忽略
       nextWakeAtMs: 1_800_000_000_000,
       nextWakeKind: 'regular',
+      moduleDemandTable: [
+        {
+          sourceId: 'guild.order:recruit',
+          demandSource: 'guild',
+          moduleId: 'guild.order',
+          priorityRank: 2,
+          demands: { 衣服: 3, 无效零数: 0 },
+        },
+        {
+          sourceId: 'island.cargo:berth_1',
+          demandSource: 'trade',
+          moduleId: 'island.cargo',
+          priorityRank: 0,
+          demands: { 木板: 5, 面包: 2 },
+        },
+        {
+          sourceId: 'island.resident:deliver',
+          demandSource: 'resident',
+          moduleId: 'island.resident',
+          priorityRank: 3,
+          demands: { 空项: 0 },
+        },
+      ],
       bootstrapTasks: [
         {
           taskId: 'island.farm:harvest',
@@ -65,7 +87,8 @@ describe('扁平任务调度总览、单任务控制与自适应轮询纯域引�
           state: 'running',
           configuredTier: 'P1',
           effectiveTier: 'P1',
-          inheritedFrom: null,
+          inheritedFrom: '贸易订单', // 历史废弃字段应被静默忽略
+          unmetReasons: ['deprecated'], // 历史废弃字段应被静默忽略
           waitSummary: '',
           wakeAtMs: null,
           canPause: true,
@@ -83,7 +106,7 @@ describe('扁平任务调度总览、单任务控制与自适应轮询纯域引�
 
     expect(parsed).not.toBeNull()
     expect(parsed!.queueState).toBe('draining')
-    expect(parsed!.ledgerFreshness).toBe('fresh')
+    expect('ledgerFreshness' in parsed!).toBe(false)
     expect(parsed!.runningDisplayName).toBe('贸易订单 · 1号泊位')
     expect(parsed!.bootstrapTasks).toHaveLength(2)
     expect(parsed!.bootstrapTasks.every((t) => t.canPause === false)).toBe(true)
@@ -91,26 +114,56 @@ describe('扁平任务调度总览、单任务控制与自适应轮询纯域引�
     expect(parsed!.tasks).toHaveLength(1)
     expect(parsed!.tasks[0].taskId).toBe('island.cargo:berth_1')
     expect(parsed!.tasks[0].groupId).toBe('island.cargo')
+    expect('inheritedFrom' in parsed!.tasks[0]).toBe(false)
+    expect('unmetReasons' in parsed!.tasks[0]).toBe(false)
+
+    // moduleDemandTable 按 priorityRank 升序排列、过滤无正数需求的空行，并优先匹配活跃任务 displayName
+    expect(parsed!.moduleDemandTable).toHaveLength(2)
+    expect(parsed!.moduleDemandTable[0]).toMatchObject({
+      sourceId: 'island.cargo:berth_1',
+      demandSource: 'trade',
+      priorityRank: 0,
+      displayName: '贸易订单 · 1号泊位',
+      sourceLabel: '贸易订单',
+      demands: { 木板: 5, 面包: 2 },
+    })
+    expect(parsed!.moduleDemandTable[0].items).toEqual([
+      { item: '木板', quantity: 5 },
+      { item: '面包', quantity: 2 },
+    ])
+    expect(parsed!.moduleDemandTable[1]).toMatchObject({
+      sourceId: 'guild.order:recruit',
+      demandSource: 'guild',
+      priorityRank: 2,
+      displayName: '联盟募兵',
+      sourceLabel: '联盟募兵',
+      demands: { 衣服: 3 },
+    })
   })
 
-  it('五态徽标、队列态、账本新鲜度、优先级继承来源、waitSummary/wakeAtMs 与唤醒类型格式化准确', () => {
+  it('五态徽标（含 waiting_fact/waiting_schedule 且退役 waiting_resource）、模块需求格式化、waitSummary/wakeAtMs 与唤醒类型格式化准确', () => {
     expect(formatQueueStateBadge('draining')).toMatchObject({ label: '排空执行中' })
     expect(formatQueueStateBadge('quiescent')).toMatchObject({ label: '队列静止' })
     expect(formatQueueStateBadge('idle')).toMatchObject({ label: '空闲待机' })
 
-    expect(formatLedgerFreshnessBadge('fresh')).toMatchObject({ label: '账本已同步' })
-    expect(formatLedgerFreshnessBadge('stale')).toMatchObject({ label: '待建账同步' })
+    expect(formatDemandItemText('木板', 5)).toBe('木板 ×5')
+    expect(formatDemandItemText(' 番茄种子 ', 3)).toBe('番茄种子 ×3')
 
     expect(formatTaskStateBadge('running', '')).toMatchObject({ label: '运行中', color: 'processing' })
     expect(formatTaskStateBadge('ready', '')).toMatchObject({ label: '就绪', color: 'blue' })
-    expect(formatTaskStateBadge('waiting', 'waiting_resource')).toMatchObject({
-      label: '等待物资',
-      color: 'gold',
-    })
     expect(formatTaskStateBadge('waiting', 'waiting_schedule')).toMatchObject({
       label: '定时等待',
       color: 'cyan',
     })
+    expect(formatTaskStateBadge('waiting', 'waiting_fact')).toMatchObject({
+      label: '等待前置事实',
+      color: 'gold',
+    })
+    // 历史废弃 waiting_resource 不再渲染「等待物资」
+    const legacyWaitBadge = formatTaskStateBadge('waiting', 'waiting_resource')
+    expect(legacyWaitBadge.label).toBe('阻塞等待')
+    expect(legacyWaitBadge.label).not.toContain('等待物资')
+
     expect(formatTaskStateBadge('suspended', 'manual_paused')).toMatchObject({
       label: '任务暂停',
       color: 'orange',
@@ -128,19 +181,15 @@ describe('扁平任务调度总览、单任务控制与自适应轮询纯域引�
       color: 'default',
     })
 
-    expect(formatPriorityInheritanceTag('贸易订单')).toBe('继承自：贸易订单')
-    expect(formatPriorityInheritanceTag('继承自：联盟募兵')).toBe('继承自：联盟募兵')
-    expect(formatPriorityInheritanceTag(null)).toBeNull()
-
     const waitLive = formatTaskWaitDisplay({
-      waitSummary: '缺木板×3（生产中）',
+      waitSummary: '缺料登记模块需求表，等待 5 分钟冷却后重检',
       wakeAtMs: 1_000_000 + 95_000,
       nowMs: 1_000_000,
       snapshotUpdatedAtMs: 1_000_000,
       online: true,
       runStatus: 'running',
     })
-    expect(waitLive.summary).toBe('缺木板×3（生产中）')
+    expect(waitLive.summary).toBe('缺料登记模块需求表，等待 5 分钟冷却后重检')
     expect(waitLive.countdownText).toBe('01:35')
     expect(waitLive.frozen).toBe(false)
 
@@ -508,9 +557,17 @@ describe('扁平任务调度总览、单任务控制与自适应轮询纯域引�
         queueState: 'draining',
         runningTaskId: 'island.factory:produce',
         runningDisplayName: '工厂排产',
-        ledgerFreshness: 'fresh',
         nextWakeAtMs: null,
         nextWakeKind: null,
+        moduleDemandTable: [
+          {
+            sourceId: 'island.cargo:berth_1',
+            demandSource: 'trade',
+            moduleId: 'island.cargo',
+            priorityRank: 0,
+            demands: { 木板: 5 },
+          },
+        ],
         tasks: [
           {
             taskId: 'island.factory:produce',
@@ -518,8 +575,7 @@ describe('扁平任务调度总览、单任务控制与自适应轮询纯域引�
             displayName: '工厂排产',
             state: 'running',
             configuredTier: 'P2',
-            effectiveTier: 'P1',
-            inheritedFrom: '贸易订单',
+            effectiveTier: 'P2',
             canPause: true,
             canClearDegraded: false,
           },

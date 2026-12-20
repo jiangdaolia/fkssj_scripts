@@ -90,6 +90,7 @@ EXPECTED_13_MODULE_IDS: frozenset[str] = frozenset(
         "welfare.adShop",
         "hero.adRecruit",
         "antique.adRecruit",
+        "battle.arena",
         "battle.league",
         "battle.trial",
         "battle.trial.adSweep",
@@ -124,7 +125,9 @@ EXPECTED_20_TASK_IDS: frozenset[str] = frozenset(
         "welfare.adShop:claim",
         "hero.adRecruit:claim",
         "antique.adRecruit:claim",
+        "battle.arena:sweep",
         "battle.league:hangup_reward",
+        "battle.league:challenge",
         "battle.trial:sweep",
         "battle.trial.adSweep:claim",
         "battle.stage.adAfk:claim",
@@ -248,17 +251,17 @@ def _iter_non_docstring_string_literals(tree: ast.AST) -> list[tuple[int, str]]:
 
 
 def test_all_13_modules_20_tasks_implement_native_autonomous_contract() -> None:
-    """校验默认注册表全部 23 模块 / 29 任务 100% 实现原生 AutonomousTaskUnit 契约，零兼容桥、零缺失。"""
+    """校验默认注册表全部 24 模块 / 30 任务 100% 实现原生 AutonomousTaskUnit 契约，零兼容桥、零缺失。"""
     reg = build_default_module_registry()
     expected_default_modules = EXPECTED_13_MODULE_IDS
     expected_default_tasks = EXPECTED_20_TASK_IDS
-    assert len(expected_default_modules) == 23
-    assert len(expected_default_tasks) == 29
+    assert len(expected_default_modules) == 24
+    assert len(expected_default_tasks) == 31
     assert frozenset(reg.module_ids) == expected_default_modules
     all_descs = reg.all_tasks()
     all_units = reg.all_task_units()
-    assert len(all_descs) == 29
-    assert len(all_units) == 29
+    assert len(all_descs) == 31
+    assert len(all_units) == 31
     assert {t.task_id for t in all_descs} == expected_default_tasks
     assert {u.descriptor.task_id for u in all_units} == expected_default_tasks
 
@@ -293,10 +296,12 @@ def test_all_13_modules_20_tasks_implement_native_autonomous_contract() -> None:
 def test_all_20_tasks_covered_by_offline_6_item_contract_matrix_zero_skips() -> None:
     """校验全部 20 个真实调度任务均已纳入批次 A/B/C 离线 6 项契约测试矩阵，零遗漏、零跳过、零豁免。"""
     from tests import (
+        test_arena_9h_sweep as arena_contract,
         test_contract_batch_a_gather_and_basic as batch_a,
         test_contract_batch_b_farm_and_factory as batch_b,
         test_contract_batch_c_fulfillment_and_daily as batch_c,
         test_hero_antique_free_recruit_tasks as free_recruit_contract,
+        test_league_challenge_9h_drain as league_challenge_contract,
         test_league_hangup_5h_claim as league_contract,
         test_museum_explore as museum_contract,
         test_standalone_runner_and_contract_matrix as standalone_matrix,
@@ -332,8 +337,11 @@ def test_all_20_tasks_covered_by_offline_6_item_contract_matrix_zero_skips() -> 
         standalone_matrix._build_antique_ad_recruit_scenario(),
         standalone_matrix._build_battle_trial_ad_sweep_scenario(),
         standalone_matrix._build_battle_stage_ad_afk_scenario(),
-        # League (5h hangup reward, Issue #199)
+        # Arena (9h sweep, Issue #210)
+        arena_contract._build_arena_sweep_scenario(),
+        # League (5h hangup reward #199 + 9h/pre-23 auto challenge #200)
         league_contract._build_league_hangup_scenario(),
+        league_challenge_contract._build_league_challenge_scenario(),
         # Museum (4h hero dispatch)
         museum_contract._build_museum_explore_scenario(),
         # Hero & Antique Free Recruit Countdown (Issue #196)
@@ -345,16 +353,18 @@ def test_all_20_tasks_covered_by_offline_6_item_contract_matrix_zero_skips() -> 
 
     assert len(CONTRACT_MATRIX_CASE_IDS) == 6
     covered_ids = {sc.task_id for sc in scenarios}
-    assert len(scenarios) == 29
+    assert len(scenarios) == 31
     assert len(scenarios) == len(EXPECTED_20_TASK_IDS)
     assert covered_ids == EXPECTED_20_TASK_IDS
 
     # 校验全部契约矩阵测试文件本身无 skip / skipif / xfail 豁免标记
     for mod in (
+        arena_contract,
         batch_a,
         batch_b,
         batch_c,
         free_recruit_contract,
+        league_challenge_contract,
         league_contract,
         museum_contract,
         standalone_matrix,
@@ -568,17 +578,20 @@ class _CustomExpeditionExploreTask(BaseAutonomousTask):
         if ctx.ledger is not None and need_cloth > 0:
             cur_cloth = int(ctx.ledger.stock.get("布匹", 0))
             if cur_cloth < need_cloth:
-                ctx.ledger.submit_resource_request(
-                    self.descriptor.task_id,
-                    {"布匹": need_cloth},
-                    establishes_reservation=True,
-                    require_full_completion=True,
-                )
-                return TaskExecutionDraft.waiting_resource(
-                    wait_summary=f"等待远征补给布匹×{need_cloth}",
+                if ctx.demand_table is not None:
+                    ctx.demand_table.set_demands(
+                        self.descriptor.task_id,
+                        {"布匹": need_cloth},
+                        demand_source="custom_expedition",
+                    )
+                return TaskExecutionDraft.waiting_schedule(
+                    wake_at_ms=ctx.now_ms() + 300_000,
+                    persistent=False,
+                    wait_summary=f"缺布匹×{need_cloth}，已登记模块需求表等待下轮重检",
                 )
             ctx.ledger.record_stock_delta({"布匹": -need_cloth})
-            ctx.ledger.revoke_resource_request(self.descriptor.task_id)
+            if ctx.demand_table is not None:
+                ctx.demand_table.clear_source(self.descriptor.task_id)
 
         ctx.set_output("custom.expedition:explore", {"explored": True, "cost": need_cloth})
         return TaskExecutionDraft.completed(
@@ -628,10 +641,10 @@ class _CustomClothSupplierTask(BaseAutonomousTask):
     ) -> TaskExecutionDraft:
         _ = (entry, session)
         self._runs_log.append("supply_cloth")
-        if ctx.ledger is not None:
+        if ctx.ledger is not None and ctx.demand_table is not None:
             needed = sum(
-                int(req.demands.get("布匹", 0))
-                for req in ctx.ledger.active_resource_requests()
+                int(row.demands.get("布匹", 0))
+                for row in ctx.demand_table.active_rows()
             )
             owned = int(ctx.ledger.stock.get("布匹", 0))
             gap = max(0, needed - owned)
@@ -738,19 +751,19 @@ def test_14th_custom_gameplay_module_zero_kernel_edits_e2e(
     )
     acc_id = int(acc["id"])
 
+    from backend.engine.core.demand_table import ModuleDemandTable
+
     isolated_reg = ModuleRegistry([custom_mod])
     proj = project_scheduling_config(enabled_cfg, module_registry=isolated_reg)
-    ledger = SharedResourceLedger(
-        registry=isolated_reg,
-        projection=proj,
-        desired_config=enabled_cfg,
-    )
+    ledger = SharedResourceLedger()
     ledger.set_inventory_snapshot(stock={"布匹": 0, "碎布": 500})
-    ledger.mark_fresh()
+    demand_table = ModuleDemandTable(registry=isolated_reg, epoch="ep-ext-14")
+    now_box = [1_765_872_000_000]
     scheduler = TaskScheduler(
         registry=isolated_reg,
         ledger=ledger,
-        clock_fn=lambda: 1_765_872_000_000,
+        demand_table=demand_table,
+        clock_fn=lambda: now_box[0],
     )
     ctx = CycleContext.for_snapshot(
         account_id=acc_id,
@@ -758,29 +771,40 @@ def test_14th_custom_gameplay_module_zero_kernel_edits_e2e(
         desired_config=enabled_cfg,
         projection=proj,
         sink=sink,
-        now_ms=1_765_872_000_000,
+        now_ms=now_box[0],
+        clock_fn=lambda: now_box[0],
         registered_module_ids=isolated_reg.module_ids,
+        ledger=ledger,
+        demand_table=demand_table,
     )
-    ctx.ledger = ledger
 
     tpl_store = VisionTemplateStore()
     clean_hud = synthesize_clean_hud_frame(tpl_store)
 
     async def _run_scheduler_and_standalone() -> None:
         await scheduler.hydrate(ctx)
-        steps = await scheduler.drain_until_quiescent(ctx)
+        steps_w1 = await scheduler.drain_until_quiescent(ctx)
 
-        assert [s.task_id for s in steps] == [
+        # 第 1 轮：scout 建账 -> explore 缺布写模块需求表并挂起独立冷却 -> supply_cloth 按表产布
+        assert [s.task_id for s in steps_w1] == [
             "custom.expedition:scout",
             "custom.expedition:explore",
             "custom.expedition:supply_cloth",
-            "custom.expedition:explore",
         ]
+        assert demand_table.get_demands("custom.expedition:explore") == {"布匹": 2}
+        assert ledger.stock["布匹"] == 2
+
+        # 冷却到期唤醒第 2 轮：explore 消费布匹、清空模块需求表并完结
+        now_box[0] += 300_000
+        scheduler.on_wake_tick(now_ms=now_box[0], is_regular_wake=False, ctx=ctx)
+        steps_w2 = await scheduler.drain_until_quiescent(ctx)
+        assert [s.task_id for s in steps_w2] == ["custom.expedition:explore"]
         assert runs_log == ["scout", "explore", "supply_cloth", "explore"]
         assert (
             scheduler.get_task_view("custom.expedition:explore").state
             is TaskState.FINISHED
         )
+        assert demand_table.has_source("custom.expedition:explore") is False
         assert ledger.stock["布匹"] == 0
 
         # 运行态调度快照同样自动投影新玩法任务（含 bootstrapTasks 与 tasks 状态）

@@ -185,8 +185,8 @@ def judge_task_draft(
             made_progress=final_made_progress,
             event=draft.event,
         )
-    elif final_status is TaskOutcomeStatus.WAITING_RESOURCE:
-        outcome = TaskExecutionOutcome.waiting_resource(
+    elif final_status is TaskOutcomeStatus.WAITING_FACT:
+        outcome = TaskExecutionOutcome.waiting_fact(
             wait_summary=draft.wait_summary,
             made_progress=final_made_progress,
             event=draft.event,
@@ -469,8 +469,6 @@ class TaskPipelineExecutor:
         if draft is not None:
             if draft.status is TaskOutcomeStatus.PREEMPTED:
                 return WithdrawReason.PREEMPTED
-            if draft.status is TaskOutcomeStatus.WAITING_RESOURCE:
-                return WithdrawReason.WAITING_RESOURCE
             if draft.status is TaskOutcomeStatus.WAITING_SCHEDULE:
                 return WithdrawReason.WAITING_SCHEDULE
             if draft.status is TaskOutcomeStatus.DEGRADED:
@@ -640,7 +638,7 @@ class TaskPipelineExecutor:
                             )
                             return TaskPipelineReport(
                                 task_id=task_id,
-                                outcome=TaskExecutionOutcome.waiting_resource(
+                                outcome=TaskExecutionOutcome.waiting_fact(
                                     made_progress=False,
                                     wait_summary=f"缺失必需硬前置事实: {', '.join(missing_hard_facts)}",
                                 ),
@@ -911,11 +909,6 @@ class TaskPipelineExecutor:
                     # 严格延后至 Stage 6 withdraw + exit_gate 完整通过且未降级/熔断后才落盘
                     pending_daily_commit = draft.daily_commit_fn
 
-                if evidence_report.unmet_goal_without_progress and task_ctx.ledger is not None:
-                    mark_np = getattr(task_ctx.ledger, "mark_no_progress", None)
-                    if callable(mark_np):
-                        mark_np(task_id=task_id)
-
                 if outcome.status is TaskOutcomeStatus.DEGRADED:
                     degraded_reason_to_report = outcome.error_reason or "证据裁决降级"
                     degraded_stage_to_report = "judge"
@@ -934,10 +927,6 @@ class TaskPipelineExecutor:
                     )
                     if p_commit and peer_draft.daily_commit_fn is not None and not dry_run:
                         pending_peer_daily_commits.append((pid, peer_draft.daily_commit_fn))
-                    if p_evidence.unmet_goal_without_progress and task_ctx.ledger is not None:
-                        mark_np = getattr(task_ctx.ledger, "mark_no_progress", None)
-                        if callable(mark_np):
-                            mark_np(task_id=pid)
                     if p_outcome.status is TaskOutcomeStatus.DEGRADED:
                         await self._record_degraded(
                             task_ctx,
@@ -1205,16 +1194,6 @@ class TaskPipelineExecutor:
                         pending_daily_commit = post_sync_result.daily_commit_fn
                     elif not post_should_commit_daily:
                         pending_daily_commit = None
-
-                    if evidence_report.unmet_goal_without_progress and task_ctx.ledger is not None:
-                        mark_np = getattr(task_ctx.ledger, "mark_no_progress", None)
-                        if callable(mark_np):
-                            mark_np(task_id=task_id)
-                        mark_supply_np = getattr(
-                            task_ctx.ledger, "mark_supply_task_no_progress", None
-                        )
-                        if callable(mark_supply_np):
-                            mark_supply_np(desc)
 
                     if outcome.status is TaskOutcomeStatus.DEGRADED:
                         degraded_reason_to_report = outcome.error_reason or "退场复采证据裁决降级"

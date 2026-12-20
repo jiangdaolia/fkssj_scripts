@@ -1492,10 +1492,11 @@ def test_factory_produce_tops_up_empty_building_known_instant_before_queuing_ord
         free_slots_by_building={"材料厂": 6},
         effective_instant_items={"布匹"},
     )
-    harness.ledger.set_task_demands(
+    assert harness.demand_table is not None
+    harness.demand_table.set_demands(
         "island.cargo:berth_1",
         {"长绳": 1},
-        establishes_reservation=True,
+        demand_source="trade",
     )
 
     ui: dict[str, Any] = {

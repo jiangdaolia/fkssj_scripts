@@ -6,7 +6,6 @@ from pathlib import Path
 
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.core.ledger import SharedResourceLedger
-from backend.engine.core.registry import ModuleRegistry
 from backend.engine.factory_progress_bridge import (
     apply_factory_progress_external_consumption,
     build_factory_progress_consumer,
@@ -27,8 +26,6 @@ from backend.engine.modules.island.factory import (
     _sync_factory_daily_calibration_fac,
     parse_produce_button_duration_seconds,
 )
-from backend.engine.scheduling_projector import project_scheduling_config
-from backend.schema.assets import load_static_asset_bundle
 from backend.vision.cli import build_parser
 from backend.vision.ports import OcrLine
 
@@ -178,10 +175,7 @@ def test_ledger_negative_delta_syncs_factory_progress_consumption() -> None:
     state.dynamic.calibrated = True
     state.dynamic.stock = {"布匹": 10, "淡水": 5}
 
-    cfg = load_static_asset_bundle().clone_default_desired_config()
-    registry = ModuleRegistry()
-    projection = project_scheduling_config(cfg, module_registry=registry)
-    ledger = SharedResourceLedger(registry=registry, projection=projection)
+    ledger = SharedResourceLedger()
     ledger.set_inventory_snapshot(stock={"布匹": 10, "淡水": 5})
     ledger.bind_factory_progress_consumer(build_factory_progress_consumer(ctx))
 
@@ -206,10 +200,7 @@ def test_ledger_notify_factory_progress_false_prevents_double_deduction_while_de
     state.dynamic.calibrated = True
     state.dynamic.stock = {"淡水": 50, "布匹": 10}
 
-    cfg = load_static_asset_bundle().clone_default_desired_config()
-    registry = ModuleRegistry()
-    projection = project_scheduling_config(cfg, module_registry=registry)
-    ledger = SharedResourceLedger(registry=registry, projection=projection)
+    ledger = SharedResourceLedger()
     ledger.set_inventory_snapshot(stock={"淡水": 50, "布匹": 10})
     ledger.bind_factory_progress_consumer(build_factory_progress_consumer(ctx))
 

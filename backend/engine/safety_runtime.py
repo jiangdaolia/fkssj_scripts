@@ -166,6 +166,27 @@ class EpochDegradationRegistry:
         self._records: dict[str, DegradedBuildingRecord] = {}
         self._module_records: dict[str, DegradedModuleRecord] = {}
         self._task_records: dict[str, DegradedTaskRecord] = {}
+        self._task_degraded_listeners: list[Callable[[str], None]] = []
+        self._module_degraded_listeners: list[Callable[[str], None]] = []
+        self._epoch_reset_listeners: list[Callable[[str], None]] = []
+
+    def add_degradation_listeners(
+        self,
+        *,
+        on_task_degraded: Callable[[str], None] | None = None,
+        on_module_degraded: Callable[[str], None] | None = None,
+        on_epoch_reset: Callable[[str], None] | None = None,
+    ) -> None:
+        """注册降级/代际切换只读通知钩子（用于模块需求表等防饿死自动清理，幂等去重）。"""
+        if on_task_degraded is not None and on_task_degraded not in self._task_degraded_listeners:
+            self._task_degraded_listeners.append(on_task_degraded)
+        if (
+            on_module_degraded is not None
+            and on_module_degraded not in self._module_degraded_listeners
+        ):
+            self._module_degraded_listeners.append(on_module_degraded)
+        if on_epoch_reset is not None and on_epoch_reset not in self._epoch_reset_listeners:
+            self._epoch_reset_listeners.append(on_epoch_reset)
 
     @property
     def epoch(self) -> str:
@@ -178,6 +199,8 @@ class EpochDegradationRegistry:
             self._records.clear()
             self._module_records.clear()
             self._task_records.clear()
+            for cb in list(self._epoch_reset_listeners):
+                cb(clean)
 
     def reset_for_day(self, new_day_key: str) -> tuple[str, ...]:
         """跨 Asia/Shanghai 00:00 自然日时自动清除前一日已记录的子任务降级状态以便新日复检。"""
@@ -234,6 +257,8 @@ class EpochDegradationRegistry:
                 snapshot_path=snapshot_path,
             )
         self._task_records[record.task_id] = record
+        for cb in list(self._task_degraded_listeners):
+            cb(record.task_id)
         return record
 
     def is_task_degraded(self, task_id: str) -> bool:
@@ -287,6 +312,8 @@ class EpochDegradationRegistry:
                 snapshot_path=snapshot_path,
             )
         self._module_records[record.module_id] = record
+        for cb in list(self._module_degraded_listeners):
+            cb(record.module_id)
         return record
 
     def is_module_degraded(self, module_id: str) -> bool:
