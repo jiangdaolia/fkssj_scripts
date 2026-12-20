@@ -237,4 +237,55 @@ describe('全局调度优先级 (basic.taskPriorities) 纯域逻辑与双向联�
       'factory',
     ])
   })
+
+  it('所有任务分组描述全面对齐 GLOSSARY 最新术语且 basic.reconnectInterval 与 demandPriority 路径向后兼容', () => {
+    const forbiddenLegacyPhrases = [
+      '优先级继承',
+      '库存预留',
+      '资源请求',
+      '需求缺口',
+      '空闲囤货',
+      '刚性',
+    ]
+    for (const group of DEFAULT_TASK_PRIORITY_GROUPS) {
+      const desc = group.description || ''
+      for (const phrase of forbiddenLegacyPhrases) {
+        expect(desc, `${group.id} 描述不应包含废弃术语「${phrase}」`).not.toContain(phrase)
+      }
+    }
+
+    const factoryGroup = DEFAULT_TASK_PRIORITY_GROUPS.find((g) => g.id === 'island.factory:produce')
+    const farmGroup = DEFAULT_TASK_PRIORITY_GROUPS.find((g) => g.id === 'island.farm:replant')
+    const residentGroup = DEFAULT_TASK_PRIORITY_GROUPS.find((g) => g.id === 'island.resident:deliver')
+    expect(factoryGroup?.description).toContain('模块需求表')
+    expect(factoryGroup?.description).toContain('闲时补库')
+    expect(farmGroup?.description).toContain('模块需求表')
+    expect(residentGroup?.description).toContain('按表礼让')
+
+    // 验证 basic.reconnectInterval 与 demandPriority 配置路径及旧存档草稿归一化 100% 兼容
+    const reconnectField = FIELD_BY_PATH.get('basic.reconnectInterval')
+    expect(reconnectField?.default).toBe(300000)
+    expect(reconnectField?.min).toBe(60000)
+    expect(reconnectField?.max).toBe(59940000)
+
+    const legacyNormalized = migrateAndNormalizeDraftConfig({
+      basic: { reconnectInterval: 180000 },
+      island: {
+        factory: { demandPriority: ['guild', 'trade', 'resident', 'factory'] },
+      },
+    })
+    expect(legacyNormalized.basic.reconnectInterval).toBe(180000)
+    expect(legacyNormalized.island.factory.demandPriority).toEqual([
+      'guild',
+      'trade',
+      'resident',
+      'factory',
+    ])
+    expect(legacyNormalized.island.farm.demandPriority).toEqual([
+      'guild',
+      'trade',
+      'resident',
+      'factory',
+    ])
+  })
 })

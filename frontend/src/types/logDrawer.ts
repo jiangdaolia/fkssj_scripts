@@ -11,7 +11,13 @@ export type SchedulerTaskState = 'ready' | 'running' | 'waiting' | 'suspended' |
 
 export type SchedulerPriorityTier = 'P0' | 'P1' | 'P2' | 'P3'
 
-export type SchedulerLedgerFreshness = 'stale' | 'fresh'
+export interface SchedulerDemandTableRowPayload {
+  sourceId: string
+  demandSource: string
+  moduleId: string
+  priorityRank: number
+  demands: Record<string, number>
+}
 
 export interface SchedulerBootstrapTaskPayload {
   taskId: string
@@ -31,7 +37,6 @@ export interface SchedulerTaskPayload {
   reason?: string
   configuredTier?: SchedulerPriorityTier | string | null
   effectiveTier?: SchedulerPriorityTier | string | null
-  inheritedFrom?: string | null
   waitSummary?: string
   wakeAtMs?: number | null
   canPause?: boolean
@@ -42,9 +47,9 @@ export interface SchedulerSnapshotPayload {
   queueState: SchedulerQueueState | string
   runningTaskId?: string | null
   runningDisplayName?: string | null
-  ledgerFreshness?: SchedulerLedgerFreshness | string
   nextWakeAtMs?: number | null
   nextWakeKind?: SchedulerNextWakeKind
+  moduleDemandTable?: SchedulerDemandTableRowPayload[]
   tasks?: SchedulerTaskPayload[]
   bootstrapTasks?: SchedulerBootstrapTaskPayload[]
 }

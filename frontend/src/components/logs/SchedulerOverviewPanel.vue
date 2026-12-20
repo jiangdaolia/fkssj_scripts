@@ -1,9 +1,8 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import {
-  formatLedgerFreshnessBadge,
+  formatDemandItemText,
   formatNextWakeDisplay,
-  formatPriorityInheritanceTag,
   formatQueueStateBadge,
   formatTaskStateBadge,
   formatTaskWaitDisplay,
@@ -12,6 +11,7 @@ import {
   resolveTaskPauseControl,
   shouldShowPreserveSleepHint,
   type NormalizedBootstrapTask,
+  type NormalizedDemandTableRow,
   type NormalizedSchedulerTask,
 } from '../../engine/schedulerOverviewDomain'
 import type { SchedulerSnapshotPayload } from '../../types/logDrawer'
@@ -50,8 +50,8 @@ const queueBadge = computed(() =>
   formatQueueStateBadge(normalized.value?.queueState ?? 'idle')
 )
 
-const ledgerBadge = computed(() =>
-  formatLedgerFreshnessBadge(normalized.value?.ledgerFreshness ?? 'stale')
+const demandTableRows = computed<NormalizedDemandTableRow[]>(
+  () => normalized.value?.moduleDemandTable ?? []
 )
 
 const nextWake = computed(() =>
@@ -85,7 +85,6 @@ const degradedCount = computed(() => {
 const taskRows = computed(() =>
   (normalized.value?.tasks ?? []).map((task: NormalizedSchedulerTask, index: number) => {
     const stateBadge = formatTaskStateBadge(task.state, task.reason)
-    const inheritanceTag = formatPriorityInheritanceTag(task.inheritedFrom)
     const wait = formatTaskWaitDisplay({
       waitSummary: task.waitSummary,
       wakeAtMs: task.wakeAtMs,
@@ -96,17 +95,13 @@ const taskRows = computed(() =>
     })
     const pauseCtrl = resolveTaskPauseControl(task, controlContext.value)
     const clearCtrl = resolveTaskClearDegradedControl(task)
-    const tierChanged =
-      Boolean(task.configuredTier) &&
-      Boolean(task.effectiveTier) &&
-      task.configuredTier !== task.effectiveTier
+    const displayTier = task.configuredTier || task.effectiveTier
 
     return {
       index: index + 1,
       task,
       stateBadge,
-      inheritanceTag,
-      tierChanged,
+      displayTier,
       wait,
       pauseCtrl,
       clearCtrl,
@@ -133,7 +128,6 @@ function isTargetBusy(targetId: string): boolean {
       <div class="sched-head-left">
         <strong class="sched-title">任务调度</strong>
         <a-tag :color="queueBadge.color">{{ queueBadge.label }}</a-tag>
-        <a-tag v-if="normalized" :color="ledgerBadge.color">{{ ledgerBadge.label }}</a-tag>
 
         <span v-if="normalized?.runningDisplayName" class="sched-running-pill">
           运行中：<b>{{ normalized.runningDisplayName }}</b>
@@ -142,6 +136,10 @@ function isTargetBusy(targetId: string): boolean {
 
         <span v-if="nextWake.visible" class="sched-wake-pill">
           {{ nextWake.kindLabel }}：<b>{{ nextWake.countdownText }}</b>
+        </span>
+
+        <span v-if="demandTableRows.length > 0" class="sched-demand-pill">
+          模块需求 {{ demandTableRows.length }} 项
         </span>
 
         <span v-if="degradedCount > 0" class="sched-warn-pill is-degraded">
@@ -209,10 +207,49 @@ function isTargetBusy(targetId: string): boolean {
           </div>
         </div>
 
+        <!-- 模块需求表（只读快照）：按优先级顺序列出当前活跃模块/任务及其物资总需量 -->
+        <div class="sched-demand-section" aria-label="模块需求表">
+          <div class="sched-sub-label">
+            模块需求表（按优先级顺位只读快照 · 生产建筑与农田按表排产，低优模块主动礼让）
+          </div>
+
+          <div v-if="demandTableRows.length === 0" class="sched-demand-empty">
+            当前无挂起模块需求
+          </div>
+
+          <div v-else class="sched-demand-list">
+            <div
+              v-for="(dRow, dIdx) in demandTableRows"
+              :key="dRow.sourceId"
+              class="sched-demand-row"
+            >
+              <div class="sched-demand-source-meta">
+                <span class="sched-rank">#{{ dIdx + 1 }}</span>
+                <strong class="sched-demand-name">{{ dRow.displayName }}</strong>
+                <span
+                  v-if="dRow.sourceLabel && dRow.sourceLabel !== dRow.displayName"
+                  class="sched-demand-source-tag"
+                >
+                  {{ dRow.sourceLabel }}
+                </span>
+              </div>
+              <div class="sched-demand-items">
+                <span
+                  v-for="entry in dRow.items"
+                  :key="`${dRow.sourceId}:${entry.item}`"
+                  class="sched-demand-chip"
+                >
+                  {{ formatDemandItemText(entry.item, entry.quantity) }}
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <!-- 按当前调度顺位排列的活跃任务列表（绝不展示已关闭玩法） -->
         <div class="sched-list-section">
           <div class="sched-sub-label">
-            活跃调度队列（按当前生效顺位排列 · 仅展示已开启玩法，单任务控制不修改期望配置）
+            活跃调度队列（按当前配置顺位排列 · 各模块独立循环，仅展示已开启玩法，单任务控制不修改期望配置）
           </div>
 
           <div v-if="taskRows.length === 0" class="sched-empty">
@@ -237,25 +274,11 @@ function isTargetBusy(targetId: string): boolean {
                 <a-tag :color="row.stateBadge.color">{{ row.stateBadge.label }}</a-tag>
 
                 <span
-                  v-if="row.task.configuredTier || row.task.effectiveTier"
+                  v-if="row.displayTier"
                   class="sched-tier-pill"
-                  :class="{ inherited: row.tierChanged || Boolean(row.inheritanceTag) }"
-                  :title="
-                    row.tierChanged
-                      ? `基础档位 ${row.task.configuredTier}，当前生效档位 ${row.task.effectiveTier}`
-                      : `调度档位 ${row.task.effectiveTier || row.task.configuredTier}`
-                  "
+                  :title="`调度档位 ${row.displayTier}`"
                 >
-                  <template v-if="row.tierChanged">
-                    {{ row.task.configuredTier }} → {{ row.task.effectiveTier }}
-                  </template>
-                  <template v-else>
-                    {{ row.task.effectiveTier || row.task.configuredTier }}
-                  </template>
-                </span>
-
-                <span v-if="row.inheritanceTag" class="sched-inherit-pill">
-                  {{ row.inheritanceTag }}
+                  {{ row.displayTier }}
                 </span>
 
                 <span v-if="row.wait.summary" class="sched-wait-summary">
@@ -263,7 +286,7 @@ function isTargetBusy(targetId: string): boolean {
                 </span>
 
                 <span v-if="row.wait.countdownText" class="sched-wait-cd">
-                  唤醒：<b>{{ row.wait.countdownText }}</b>
+                  独立唤醒：<b>{{ row.wait.countdownText }}</b>
                 </span>
               </div>
 
@@ -370,6 +393,16 @@ function isTargetBusy(targetId: string): boolean {
   padding: 2px 10px;
 }
 
+.sched-demand-pill {
+  font-size: 11.5px;
+  color: #1f5f53;
+  background: #eaf7f3;
+  border: 1px solid #bce2d7;
+  border-radius: 999px;
+  padding: 2px 9px;
+  font-weight: 500;
+}
+
 .sched-warn-pill {
   font-size: 11.5px;
   border-radius: 999px;
@@ -464,6 +497,75 @@ function isTargetBusy(targetId: string): boolean {
   font-size: 11.5px;
 }
 
+.sched-demand-section {
+  background: #f6fbfe;
+  border: 1px solid #dceaf3;
+  border-radius: 10px;
+  padding: 8px 10px;
+}
+
+.sched-demand-empty {
+  font-size: 12px;
+  color: #7b909f;
+  padding: 4px 2px 2px;
+}
+
+.sched-demand-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sched-demand-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 8px;
+  background: #ffffff;
+  border: 1px solid #e1edf5;
+  border-radius: 8px;
+}
+
+.sched-demand-source-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.sched-demand-name {
+  font-size: 12.5px;
+  color: #1f3c4e;
+}
+
+.sched-demand-source-tag {
+  font-size: 11px;
+  color: #2b6d61;
+  background: #eaf6f3;
+  border: 1px solid #c4e4dc;
+  border-radius: 999px;
+  padding: 0 7px;
+}
+
+.sched-demand-items {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.sched-demand-chip {
+  font-size: 12px;
+  font-weight: 500;
+  color: #1c4d6e;
+  background: #edf6fc;
+  border: 1px solid #c7e0f2;
+  border-radius: 6px;
+  padding: 1px 7px;
+}
+
 .sched-task-list {
   display: flex;
   flex-direction: column;
@@ -525,21 +627,6 @@ function isTargetBusy(targetId: string): boolean {
   border: 1px solid #cfe0ec;
   border-radius: 6px;
   padding: 1px 6px;
-}
-
-.sched-tier-pill.inherited {
-  background: #eef2ff;
-  border-color: #c7d2fe;
-  color: #3730a3;
-}
-
-.sched-inherit-pill {
-  font-size: 11.5px;
-  color: #4338ca;
-  background: #eef2ff;
-  border: 1px solid #c7d2fe;
-  border-radius: 999px;
-  padding: 1px 8px;
 }
 
 .sched-wait-summary {
