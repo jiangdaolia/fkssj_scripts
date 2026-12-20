@@ -13,6 +13,7 @@
 
 - **对既有 ADR 的演进边界（历史 ADR 保留原文件作为上下文）**：
   - [ADR-0011](./0011-split-gather-modules-conflict-free-navigation-and-mad-auto-detection.md)：局部演进第 (3) 条双帧 MAD 自动判别与单模块降级契约，新增实机 `0.4 s` 进场稳定、双窗口确认、**拾荒** `post_retry_full_check`、已验证自动持久化与防反关停补点及「已验证自动连败 `3` 次才触发**任务降级**」门控；4 步零冲突导航与返基地零点击差额复采契约不变。
+  - [ADR-0017](./0017-farm-p3-dual-track-replant-and-seed-factory-three-tier-allocation.md)：将选种厂对齐常规**生产建筑**的**秒产**全补满与排产封顶契约——空队列（含 `< 5 秒` 判空）时已知**秒产**种子不受 `6` 槽截断，经统一批量定拍稳点 + 有界 OCR 复核闭环一次性原地补满（仍优先保护刚性长耗时种子的**绿洲原种**预算）；长耗时种子对齐 ADR-0024 的 `<= 5 分钟` 封顶（单件 `> 5 分钟` 仅排 `1` 槽即停，不再一次塞满 6/6 槽堵住后续**秒产**）；第 3 层闲时囤种按精确有理数相对水位 `Fraction(current_total, target)` 升序拉齐；继续完整保留 `disabledFactories` 留禁按 `seedStock` 限流与移出禁用按 `50/50` 补满的**绿洲原种**保护配置语义。
   - [ADR-0020](./0020-unified-factory-production-algorithm-and-duration-guided-queuing.md) 与 [ADR-0024](./0024-atomic-single-entry-factory-loop-and-capped-queuing.md)：仅演进统一优先级第 3 档**闲时补库**排序键为精确有理数相对水位 `Fraction(current_total, target + ds_need)` 升序；第 1 档订单刚性**需求缺口**、第 2 档淡水优先水位、单次 HUD 原子进出、`<= 5 分钟` 封顶、Wave 2 从短到长排序及「非满库存必在产」不变量均保持不变。
   - [ADR-0006](./0006-instant-craft-pipeline-adaptive-cooldown-and-humanized-input.md)：演进工厂点击节拍与平台中断感知实现边界，保留高斯安全半径抖动、离线 `jitter_scale=0` 确定性直通、付费硬黑名单与 `0 ms` 急停/键鼠退让。
 - **持久化向后兼容**：SQLite `real_engine_runtime_state` 表新增 `verified_auto_gather_scenes_json` 列（默认 `'[]'`）并通过幂等启动迁移向后兼容旧库，不影响**配置分享码**与前端表单 Schema。
