@@ -25,7 +25,9 @@ import {
   deriveAccountCapabilitiesFromModules,
   formatCapabilityBadgeText,
   getDemandSourceCapability,
+  getFieldCapability,
   getSectionCapability,
+  getSectionProgress,
   getTabCapabilitySummary,
 } from '../engine/capabilities'
 
@@ -295,9 +297,11 @@ describe('Schema 声明式引擎、双向同步、@派生、NFKC 搜索与最小
       'battle.trial': 'connected',
     })
 
+    // ADR-0029：mock 角色配置分组/字段/页签不再强制盖成 mock，仅日志卡片保留 mock 模拟数据标识
     expect(formatCapabilityBadgeText(getSectionCapability(mockCaps, 'island', '博物馆'))).toBe(
-      '尚未实现（当前为模拟数据）'
+      '尚未实现'
     )
+    expect(getFieldCapability(mockCaps, 'island.building.build', 'mock')).toBe('unimplemented')
     expect(formatCapabilityBadgeText(getSectionCapability(realCaps, 'island', '工厂'))).toBe(
       '已实现'
     )
@@ -305,6 +309,7 @@ describe('Schema 声明式引擎、双向同步、@派生、NFKC 搜索与最小
     expect(formatCapabilityBadgeText(getSectionCapability(realCaps, 'island', '采集'))).toBe(
       '部分实现'
     )
+    expect(getSectionProgress(realCaps, 'island', '采集').status).toBe('partial')
     expect(formatCapabilityBadgeText(getSectionCapability(realCaps, 'guild', '联盟'))).toBe(
       '部分实现'
     )
@@ -325,11 +330,12 @@ describe('Schema 声明式引擎、双向同步、@派生、NFKC 搜索与最小
     expect(getTabCapabilitySummary(realCaps, guildTab).label).toBe('部分实现 1/3')
     expect(getTabCapabilitySummary(realCaps, welfareTab).label).toBe('部分实现 1/2')
     expect(getTabCapabilitySummary(realCaps, worldTab).label).toBe('尚未实现')
-    expect(getTabCapabilitySummary(mockCaps, worldTab).label).toBe('尚未实现（当前为模拟数据）')
+    expect(getTabCapabilitySummary(mockCaps, worldTab).label).toBe('尚未实现')
 
-    // 全量 25 类日志卡片能力映射零遗漏（真实引擎 8 已实现 + 2 部分实现[联盟/福利] + 15 尚未实现；模拟引擎全量 mock）
+    // 全量 25 类日志卡片能力映射零遗漏（真实引擎「资源」因 island:采集 含未实现 extras 子模块与配置分组同口径为 partial；模拟引擎全量 mock）
     expect(Object.keys(realCaps.logCards)).toHaveLength(25)
-    expect(Object.values(realCaps.logCards).filter((s) => s === 'connected')).toHaveLength(8)
+    expect(Object.values(realCaps.logCards).filter((s) => s === 'connected')).toHaveLength(7)
+    expect(realCaps.logCards['资源']).toBe('partial')
     expect(realCaps.logCards['联盟']).toBe('partial')
     expect(realCaps.logCards['福利']).toBe('partial')
     expect(Object.values(realCaps.logCards).filter((s) => s === 'unimplemented')).toHaveLength(15)
@@ -447,7 +453,7 @@ describe('Schema 声明式引擎、双向同步、@派生、NFKC 搜索与最小
       'island.floater': 'connected',
     })
     expect(fourGatherCaps.sections['island:采集']).toBe('partial')
-    expect(fourGatherCaps.logCards['资源']).toBe('connected')
+    expect(fourGatherCaps.logCards['资源']).toBe('partial')
 
     const legacyGatherAliasCaps = deriveAccountCapabilitiesFromModules('wechat_vision', {
       'island.gather': 'connected',

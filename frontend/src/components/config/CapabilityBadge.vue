@@ -7,6 +7,7 @@ import { formatCapabilityBadgeText } from '../../engine/capabilities'
 const props = defineProps<{
   status: CapabilityStatus | TabCapabilityAggregateStatus
   customLabel?: string
+  tooltip?: string
   compact?: boolean
 }>()
 
@@ -21,7 +22,7 @@ const displayLabel = computed(() => {
   <span
     class="ss-cap-badge"
     :class="[`is-${props.status}`, { 'is-compact': props.compact }]"
-    :title="displayLabel"
+    :title="props.tooltip || displayLabel"
   >
     {{ displayLabel }}
   </span>

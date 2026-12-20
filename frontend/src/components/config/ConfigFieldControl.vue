@@ -4,6 +4,8 @@ import { message } from 'ant-design-vue'
 import {
   formatCapabilityBadgeText,
   getDemandSourceCapability,
+  getFieldCapability,
+  getFieldCapabilityTooltip,
 } from '../../engine/capabilities'
 import { getUnknownRefsForFieldPath } from '../../engine/catalogOverridesDomain'
 import {
@@ -45,6 +47,14 @@ const emit = defineEmits<{
 const isLockedSwitch = computed(
   () => props.field.kind === 'switch' && Boolean(props.field.locked)
 )
+
+const fieldCapability = computed(() =>
+  getFieldCapability(props.capabilities, props.field.path)
+)
+const fieldCapabilityTooltip = computed(() =>
+  getFieldCapabilityTooltip(props.field.path, fieldCapability.value)
+)
+const isUnimplementedField = computed(() => fieldCapability.value === 'unimplemented')
 
 const val = computed({
   get: () => getByPath(props.config, props.field.path),
@@ -592,19 +602,30 @@ const currentTrialScore = computed(() => {
 </script>
 
 <template>
+  <!-- data-field-path 仅供开发排障与自动化测试定位使用，前端界面严禁展示内部代码路径 -->
   <div
     :id="`field-${props.field.path.replace(/[^a-zA-Z0-9_-]/g, '_')}`"
+    :data-field-path="props.field.path"
     class="config-field-row"
-    :class="{ 'wide-row': isWideField, 'is-highlighted': props.highlighted }"
+    :class="{
+      'wide-row': isWideField,
+      'is-highlighted': props.highlighted,
+      'is-unimplemented': isUnimplementedField,
+    }"
   >
-    <!-- 左侧标签列 -->
+    <!-- 左侧标签列：字段名称右侧同行紧贴小号实现状态徽标，零代码路径暴露 -->
     <div class="cf-label">
-      <span>{{ displayLabel }}</span>
+      <span class="cf-label-text">{{ displayLabel }}</span>
       <a-tooltip v-if="props.field.tooltip" :title="props.field.tooltip">
         <span class="cf-help-icon">?</span>
       </a-tooltip>
+      <CapabilityBadge
+        class="cf-cap-badge"
+        :status="fieldCapability"
+        :tooltip="fieldCapabilityTooltip"
+        compact
+      />
       <span class="cf-colon">：</span>
-      <div class="cf-path-tag">{{ props.field.path }}</div>
     </div>
 
     <!-- 右侧控件列（优先检查 #24 可插拔专用子编辑器注册表） -->
@@ -1360,12 +1381,34 @@ const currentTrialScore = computed(() => {
   gap: 6px;
 }
 
+.config-field-row.is-unimplemented {
+  background-color: rgba(244, 248, 251, 0.55);
+}
+
+.config-field-row.is-unimplemented .cf-label {
+  color: #6b7f8e;
+}
+
+.config-field-row.is-unimplemented .cf-control {
+  opacity: 0.78;
+}
+
+.config-field-row.is-unimplemented:hover .cf-control,
+.config-field-row.is-unimplemented:focus-within .cf-control {
+  opacity: 1;
+}
+
 .config-field-row.is-highlighted {
   background-color: #fff6d9;
   box-shadow: 0 0 0 2px #f59e0b;
 }
 
 .cf-label {
+  display: flex;
+  align-items: center;
+  align-content: flex-start;
+  flex-wrap: wrap;
+  gap: 4px;
   font-size: 14px;
   color: #263d4b;
   line-height: 1.5;
@@ -1382,14 +1425,11 @@ const currentTrialScore = computed(() => {
   border: 1px solid #94a3b8;
   color: #64748b;
   font-size: 10.5px;
-  margin-left: 4px;
   cursor: help;
 }
 
-.cf-path-tag {
-  font-size: 11px;
-  color: #94a3b8;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+.cf-cap-badge {
+  margin-left: 2px;
 }
 
 .cf-hint {

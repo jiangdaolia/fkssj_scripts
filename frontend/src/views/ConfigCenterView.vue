@@ -10,8 +10,12 @@ import ConfigShareModal from '../components/config/ConfigShareModal.vue'
 import UnknownCatalogRefPills from '../components/config/UnknownCatalogRefPills.vue'
 import { registerAllDedicatedSubEditors } from '../components/config/editors/registerDedicatedSubEditors'
 import {
-  getSectionCapability,
+  getFieldCapability,
+  getSectionProgress,
   getTabCapabilitySummary,
+  isFieldImplementedOrPartial,
+  loadOnlyImplementedFilter,
+  saveOnlyImplementedFilter,
 } from '../engine/capabilities'
 import {
   SCHEMA_TABS,
@@ -30,18 +34,34 @@ import {
   openConfigCenterForAccount,
   saveCurrentDesiredConfig,
 } from '../stores/desiredConfigStore'
-import type { SearchHit } from '../types/desiredConfig'
+import type { SchemaGroup, SearchHit } from '../types/desiredConfig'
 
 registerAllDedicatedSubEditors()
 
 const searchModalOpen = ref(false)
 const revisionsModalOpen = ref(false)
 const shareModalOpen = ref(false)
+const onlyImplemented = ref<boolean>(loadOnlyImplementedFilter())
 const collapsedGroups = ref<Set<string>>(new Set())
 const expandedCollapseSubGroups = ref<Set<string>>(new Set())
 
 const totalGroupCount = SCHEMA_TABS.reduce((acc, tab) => acc + tab.groups.length, 0)
 const engineType = computed(() => currentConfigRole.value?.engineBinding.engineType || 'mock')
+
+function setOnlyImplemented(next: boolean) {
+  onlyImplemented.value = next
+  saveOnlyImplementedFilter(next)
+}
+
+function groupHasImplementedFields(group: SchemaGroup): boolean {
+  return group.fields.some(
+    (f) =>
+      !f.hidden &&
+      isFieldImplementedOrPartial(
+        getFieldCapability(desiredConfigStore.capabilities, f.path, engineType.value)
+      )
+  )
+}
 
 const activeTab = computed(
   () => SCHEMA_TABS.find((t) => t.key === desiredConfigStore.activeTabKey) || SCHEMA_TABS[0]
@@ -51,6 +71,7 @@ const allQuickJumpGroups = computed(() => {
   const list: Array<{ value: string; label: string }> = []
   for (const tab of SCHEMA_TABS) {
     for (const grp of tab.groups) {
+      if (onlyImplemented.value && !groupHasImplementedFields(grp)) continue
       list.push({
         value: `${tab.key}::${grp.label}`,
         label: `${tab.label} › ${grp.label}`,
@@ -64,29 +85,35 @@ const renderedGroups = computed(() => {
   // 订阅草稿变更计数以实时响应 when 条件联动
   void desiredConfigStore.dirtyTick
   const tab = activeTab.value
-  return tab.groups.map((group) => {
-    const cap = getSectionCapability(
-      desiredConfigStore.capabilities,
-      tab.key,
-      group.label,
-      engineType.value
-    )
-    const visibleFields = group.fields.filter((f) =>
-      isFieldVisible(f, desiredConfigStore.configDraft)
-    )
-    const nonHiddenTotal = group.fields.filter((f) => !f.hidden).length
-    const hiddenTotal = group.fields.filter((f) => Boolean(f.hidden)).length
-    const sectionNote = group.fields.find((f) => f.sectionNote)?.sectionNote || ''
-    return {
-      label: group.label,
-      key: `${tab.key}::${group.label}`,
-      capability: cap,
-      sectionNote,
-      visibleFields,
-      nonHiddenTotal,
-      hiddenTotal,
-    }
-  })
+  return tab.groups
+    .filter((group) => !onlyImplemented.value || groupHasImplementedFields(group))
+    .map((group) => {
+      const progress = getSectionProgress(
+        desiredConfigStore.capabilities,
+        tab.key,
+        group.label,
+        engineType.value
+      )
+      const visibleFields = group.fields.filter((f) => {
+        if (!isFieldVisible(f, desiredConfigStore.configDraft)) return false
+        if (!onlyImplemented.value) return true
+        return isFieldImplementedOrPartial(
+          getFieldCapability(desiredConfigStore.capabilities, f.path, engineType.value)
+        )
+      })
+      const nonHiddenTotal = group.fields.filter((f) => !f.hidden).length
+      const hiddenTotal = group.fields.filter((f) => Boolean(f.hidden)).length
+      const sectionNote = group.fields.find((f) => f.sectionNote)?.sectionNote || ''
+      return {
+        label: group.label,
+        key: `${tab.key}::${group.label}`,
+        progress,
+        sectionNote,
+        visibleFields,
+        nonHiddenTotal,
+        hiddenTotal,
+      }
+    })
 })
 
 function confirmDiscardIfDirty(actionTitle: string, onProceed: () => void) {
@@ -182,6 +209,15 @@ async function handleQuickModuleJump(groupKey: string) {
 }
 
 async function jumpToSearchHit(hit: SearchHit) {
+  const hitStatus = getFieldCapability(
+    desiredConfigStore.capabilities,
+    hit.field.path,
+    engineType.value
+  )
+  if (onlyImplemented.value && !isFieldImplementedOrPartial(hitStatus)) {
+    setOnlyImplemented(false)
+  }
+
   desiredConfigStore.activeTabKey = hit.tabKey
   const gKey = `${hit.tabKey}::${hit.sectionLabel}`
   const nextCollapsed = new Set(collapsedGroups.value)
@@ -271,6 +307,9 @@ onUnmounted(() => {
         >
           {{ engineType === 'wechat_vision' ? '真实执行引擎' : '内置模拟运行' }}
         </span>
+        <span v-if="engineType === 'mock'" class="ct-mock-hint">
+          下方实现徽标按真实执行引擎进度显示
+        </span>
       </div>
 
       <div class="config-center-title">九大玩法期望配置中心</div>
@@ -348,22 +387,51 @@ onUnmounted(() => {
           />
 
           <div class="config-toolbar-actions">
-            <div style="display: flex; gap: 8px; flex-wrap: wrap">
+            <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
               <a-button size="small" @click="expandAllGroups">全部展开</a-button>
               <a-button size="small" @click="collapseAllGroups">全部收起</a-button>
               <a-button size="small" type="dashed" @click="searchModalOpen = true">
                 🔍 跨页签关键词检索 (⌘K / Ctrl+K)
               </a-button>
+              <label class="only-impl-toggle">
+                <a-switch
+                  :checked="onlyImplemented"
+                  size="small"
+                  @change="(checked: any) => setOnlyImplemented(Boolean(checked))"
+                />
+                <span>仅看已实现</span>
+              </label>
             </div>
             <span style="font-size: 12.5px; color: #5b7083">
-              当前「{{ activeTab.label }}」页签共 {{ activeTab.groups.length }} 个分组 ·
-              {{ activeTab.fieldCount - activeTab.hiddenCount }} 项可见配置（全量功能零隐藏）
+              <template v-if="onlyImplemented">
+                已开启「仅看已实现」：当前「{{ activeTab.label }}」显示
+                {{ renderedGroups.length }} / {{ activeTab.groups.length }} 个分组
+              </template>
+              <template v-else>
+                当前「{{ activeTab.label }}」页签共 {{ activeTab.groups.length }} 个分组 ·
+                {{ activeTab.fieldCount - activeTab.hiddenCount }} 项可见配置（全量功能零隐藏）
+              </template>
             </span>
           </div>
         </div>
 
-        <!-- 全量分组卡片渲染（严禁因后端未实现或内部隐藏存储而隐藏任何分组） -->
+        <!-- 分组卡片渲染（默认全量零隐藏；开启「仅看已实现」时仅显示含已实现/部分实现项的分组，空页签提供一键切回全量按钮） -->
         <div class="config-sections-container">
+          <div
+            v-if="onlyImplemented && renderedGroups.length === 0"
+            class="only-impl-empty"
+          >
+            <div class="only-impl-empty-title">
+              当前「{{ activeTab.label }}」页签暂无已实现配置项
+            </div>
+            <div class="only-impl-empty-desc">
+              真实执行引擎尚未接入该页签下的自动化开关；您仍可切回全量配置提前编辑并保存（兼容配置分享码）。
+            </div>
+            <a-button type="primary" ghost size="small" @click="setOnlyImplemented(false)">
+              显示全部配置
+            </a-button>
+          </div>
+
           <section
             v-for="group in renderedGroups"
             :key="group.key"
@@ -377,7 +445,11 @@ onUnmounted(() => {
                 <span v-if="group.sectionNote" class="cs-unlock-note">
                   {{ group.sectionNote }}
                 </span>
-                <CapabilityBadge :status="group.capability" compact />
+                <CapabilityBadge
+                  :status="group.progress.status"
+                  :custom-label="group.progress.label"
+                  compact
+                />
               </div>
 
               <span class="cs-count">
@@ -491,6 +563,7 @@ onUnmounted(() => {
       :catalog="desiredConfigStore.catalog"
       :capabilities="desiredConfigStore.capabilities"
       :dirty-tick="desiredConfigStore.dirtyTick"
+      :only-implemented="onlyImplemented"
       @jump="jumpToSearchHit"
       @unlock-and-jump="handleUnlockAndJump"
     />
@@ -617,6 +690,50 @@ onUnmounted(() => {
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
+}
+
+.ct-mock-hint {
+  font-size: 12px;
+  color: #6b7f8c;
+}
+
+.only-impl-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: #263d4b;
+  cursor: pointer;
+  user-select: none;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid #d5e3ed;
+  background: #fff;
+}
+
+.only-impl-empty {
+  background: var(--ss-card);
+  border: 1px dashed #c6dae8;
+  border-radius: 12px;
+  padding: 28px 20px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.only-impl-empty-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: #263d4b;
+}
+
+.only-impl-empty-desc {
+  font-size: 13px;
+  color: #64748b;
+  max-width: 520px;
+  line-height: 1.5;
 }
 
 .config-sections-container {
