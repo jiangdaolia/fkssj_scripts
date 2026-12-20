@@ -2535,6 +2535,18 @@ class RealExecutionEngine:
                 "revision": int(snap["revision"]) if snap is not None else 0,
             }
 
+        # 手工解除主动补采子任务降级时，同步清零该子场景本会话内的自动偶发连败计数
+        if session.modular_ctx is not None:
+            gather_failures = session.modular_ctx.get_output(
+                "island.gather:_auto_consecutive_failures"
+            )
+            if isinstance(gather_failures, dict):
+                for cleared_tid in cleared_list:
+                    if cleared_tid.startswith("island.gather.") and ":" in cleared_tid:
+                        scene_key = cleared_tid.split(":", 1)[0].rsplit(".", 1)[-1].strip()
+                        if scene_key in gather_failures:
+                            gather_failures[scene_key] = 0
+
         # 刷新完整会话快照（同步更新 evt-state.scheduler 与业务卡片 layout.alert，绝不打破当前休眠/暂停态）
         await self._push_session_snapshot(session, now_ms=now_ms)
         snap_after = self._sink.store.get_runtime_snapshot(account_id)

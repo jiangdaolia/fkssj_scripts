@@ -233,6 +233,7 @@ CREATE TABLE IF NOT EXISTS real_engine_runtime_state (
     farm_plots_json TEXT NOT NULL DEFAULT '{}',
     cooldowns_json TEXT NOT NULL DEFAULT '{}',
     paused_tasks_json TEXT NOT NULL DEFAULT '[]',
+    verified_auto_gather_scenes_json TEXT NOT NULL DEFAULT '[]',
     updated_at INTEGER NOT NULL
 );
 """
@@ -621,6 +622,10 @@ class DatabaseSession:
                 if "paused_tasks_json" not in runtime_state_cols:
                     conn.execute(
                         "ALTER TABLE real_engine_runtime_state ADD COLUMN paused_tasks_json TEXT NOT NULL DEFAULT '[]';"
+                    )
+                if "verified_auto_gather_scenes_json" not in runtime_state_cols:
+                    conn.execute(
+                        "ALTER TABLE real_engine_runtime_state ADD COLUMN verified_auto_gather_scenes_json TEXT NOT NULL DEFAULT '[]';"
                     )
                 conn.commit()
 

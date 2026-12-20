@@ -272,6 +272,7 @@ class IslandSalvageModule(BaseActiveGatherModule):
             verify_entry=verify_salvage_entry,
             poll_evaluator=_poll_evaluator,
             initial_full_check=_initial_full_check,
+            post_retry_full_check=_initial_full_check,
         )
 
 
