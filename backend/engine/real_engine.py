@@ -93,6 +93,7 @@ from backend.engine.three_module_loop import (
     FACTORY_LOOP_GROUP_ID,
     FARM_LOOP_GROUP_ID,
     FREE_RECRUIT_ALLOWED_MODULE_IDS,
+    LEAGUE_ALLOWED_MODULE_IDS,
     MUSEUM_ALLOWED_MODULE_IDS,
     REWARDED_AD_ALLOWED_MODULE_IDS,
     STAGE_AFK_ALLOWED_TASK_IDS,
@@ -106,6 +107,7 @@ from backend.engine.three_module_loop import (
     resolve_earliest_farm_mature_ms,
     resolve_earliest_free_recruit_due_ms,
     resolve_earliest_idle_chest_due_ms,
+    resolve_earliest_league_hangup_due_ms,
     resolve_earliest_museum_due_ms,
 )
 from backend.store.database import EngineWindowConflictError
@@ -170,6 +172,7 @@ class RealSchedulerConfig:
         include_museum: bool = False,
         include_free_recruit: bool = False,
         include_stage_afk: bool = False,
+        include_league: bool = False,
         gather_trigger_ratio_threshold: float | None = DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD,
         independent_module_loops: bool = True,
         **kwargs: Any,
@@ -181,7 +184,8 @@ class RealSchedulerConfig:
         当 `include_museum=True` 时，额外放行博物馆 4 小时探宝派遣模块（受 `island.museum.enabled` 与冷却门控）；
         当 `include_free_recruit=True` 时，额外放行英雄/藏品纯免费倒计时模块（受各自纯免费开关与实测倒计时冷却门控）；
         当 `include_stage_afk=True` 时，按任务级白名单精准放行 `welfare.daily:idle_chest`（主线闯关 5h±20% 免费挂机奖励，
-        绝不连带放开晚间任务或兑换码）。
+        绝不连带放开晚间任务或兑换码）；
+        当 `include_league=True` 时，额外放行跨服积分赛 5h±20% 挂机奖励模块（受 `battle.league.enabled && hangupReward` 门控）。
         """
         extra_allowed: list[str] = []
         if include_rewarded_ad:
@@ -190,6 +194,8 @@ class RealSchedulerConfig:
             extra_allowed.extend(MUSEUM_ALLOWED_MODULE_IDS)
         if include_free_recruit:
             extra_allowed.extend(FREE_RECRUIT_ALLOWED_MODULE_IDS)
+        if include_league:
+            extra_allowed.extend(LEAGUE_ALLOWED_MODULE_IDS)
         extra_tasks: list[str] = []
         if include_stage_afk:
             extra_tasks.extend(STAGE_AFK_ALLOWED_TASK_IDS)
@@ -215,6 +221,7 @@ class RealSchedulerConfig:
         include_museum: bool = False,
         include_free_recruit: bool = False,
         include_stage_afk: bool = False,
+        include_league: bool = False,
         gather_trigger_ratio_threshold: float | None = DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD,
         independent_module_loops: bool = True,
         **kwargs: Any,
@@ -227,6 +234,7 @@ class RealSchedulerConfig:
             include_museum=include_museum,
             include_free_recruit=include_free_recruit,
             include_stage_afk=include_stage_afk,
+            include_league=include_league,
             gather_trigger_ratio_threshold=gather_trigger_ratio_threshold,
             independent_module_loops=independent_module_loops,
             **kwargs,
@@ -958,14 +966,17 @@ class RealExecutionEngine:
             allowed_module_ids=allowed,
         )
 
-    def _resolve_idle_chest_earliest_due_ms(
-        self, session: _RealAccountSession, *, now_ms: int
-    ) -> int | None:
+    def _check_task_wakeup_gate(
+        self,
+        session: _RealAccountSession,
+        *,
+        module_id: str,
+        task_id: str,
+    ) -> tuple[bool, Mapping[str, Any] | None]:
+        """校验单任务是否通过策略白名单、暂停表与降级门禁，返回 `(allowed, runtime_state)`。"""
         policy = self._scheduler_config.cycle_loop_policy
-        if policy is not None and not policy.is_task_allowed(
-            "welfare.daily", "welfare.daily:idle_chest"
-        ):
-            return None
+        if policy is not None and not policy.is_task_allowed(module_id, task_id):
+            return False, None
         ctx = session.modular_ctx
         rt_state = (
             ctx.runtime_state
@@ -978,15 +989,44 @@ class RealExecutionEngine:
                 for x in (rt_state.get("pausedTasks") or [])
                 if str(x).strip()
             }
-            if "welfare.daily:idle_chest" in paused:
-                return None
+            if task_id in paused:
+                return False, None
         if (
             session.safety is not None
-            and session.safety.degradation.is_task_degraded("welfare.daily:idle_chest")
+            and session.safety.degradation.is_task_degraded(task_id)
         ):
+            return False, None
+        return True, rt_state
+
+    def _resolve_idle_chest_earliest_due_ms(
+        self, session: _RealAccountSession, *, now_ms: int
+    ) -> int | None:
+        allowed, rt_state = self._check_task_wakeup_gate(
+            session,
+            module_id="welfare.daily",
+            task_id="welfare.daily:idle_chest",
+        )
+        if not allowed:
             return None
         return resolve_earliest_idle_chest_due_ms(
-            ctx,
+            session.modular_ctx,
+            runtime_state=rt_state,
+            desired_config=session.desired_config,
+            now_ms=now_ms,
+        )
+
+    def _resolve_league_hangup_earliest_due_ms(
+        self, session: _RealAccountSession, *, now_ms: int
+    ) -> int | None:
+        allowed, rt_state = self._check_task_wakeup_gate(
+            session,
+            module_id="battle.league",
+            task_id="battle.league:hangup_reward",
+        )
+        if not allowed:
+            return None
+        return resolve_earliest_league_hangup_due_ms(
+            session.modular_ctx,
             runtime_state=rt_state,
             desired_config=session.desired_config,
             now_ms=now_ms,
@@ -1088,6 +1128,14 @@ class RealExecutionEngine:
             )
             if earliest_idle_chest_ms is not None and int(earliest_idle_chest_ms) > now_ms:
                 candidates.append(int(earliest_idle_chest_ms))
+            earliest_league_hangup_ms = self._resolve_league_hangup_earliest_due_ms(
+                session, now_ms=now_ms
+            )
+            if (
+                earliest_league_hangup_ms is not None
+                and int(earliest_league_hangup_ms) > now_ms
+            ):
+                candidates.append(int(earliest_league_hangup_ms))
             if candidates:
                 t_regular = min(candidates)
             else:
@@ -1161,6 +1209,9 @@ class RealExecutionEngine:
             earliest_idle_chest_ms = self._resolve_idle_chest_earliest_due_ms(
                 session, now_ms=now_ms
             )
+            earliest_league_hangup_ms = self._resolve_league_hangup_earliest_due_ms(
+                session, now_ms=now_ms
+            )
             next_wake_at, _source = compute_shortest_production_wake_at_ms(
                 now_ms=now_ms,
                 earliest_production_ms=earliest_factory_ms,
@@ -1172,6 +1223,7 @@ class RealExecutionEngine:
                 earliest_museum_ms=earliest_museum_ms,
                 earliest_free_recruit_ms=earliest_free_recruit_ms,
                 earliest_idle_chest_ms=earliest_idle_chest_ms,
+                earliest_league_hangup_ms=earliest_league_hangup_ms,
             )
             t_regular = next_wake_at
             wake_kind = "regular"
@@ -1202,9 +1254,10 @@ class RealExecutionEngine:
         )
         museum_due = self._resolve_museum_earliest_due_ms(session, now_ms=now_ms)
         free_recruit_due = self._resolve_free_recruit_earliest_due_ms(session, now_ms=now_ms)
+        league_due = self._resolve_league_hangup_earliest_due_ms(session, now_ms=now_ms)
         production_candidates = [
             int(ts)
-            for ts in (factory_due, farm_due, museum_due, free_recruit_due)
+            for ts in (factory_due, farm_due, museum_due, free_recruit_due, league_due)
             if ts is not None
         ]
         earliest_production_due = min(production_candidates) if production_candidates else None

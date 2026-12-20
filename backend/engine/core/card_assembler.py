@@ -581,6 +581,23 @@ class CardAssembler:
         else:
             cargo_text = "--"
 
+        league_out = ctx.get_module_output("battle.league")
+        league_rank_text = (
+            str(getattr(league_out, "rank_text", "") or "").strip() or "--"
+            if league_out is not None
+            else "--"
+        )
+        league_score_text = (
+            str(getattr(league_out, "score_text", "") or "").strip() or "--"
+            if league_out is not None
+            else "--"
+        )
+        league_dan_text = (
+            str(getattr(league_out, "dan_text", "") or "").strip() or "--"
+            if league_out is not None
+            else "--"
+        )
+
         return {
             "level": int(tb.level) if (tb is not None and tb.level is not None) else 0,
             "powerText": (tb.power_text if (tb and tb.power_text) else "--"),
@@ -588,9 +605,9 @@ class CardAssembler:
             "goldText": (tb.gold_text if (tb and tb.gold_text) else "--"),
             "guildName": "--",
             "arenaRank": "--",
-            "leagueRankText": "--",
-            "leagueScoreText": "--",
-            "leagueDanText": "--",
+            "leagueRankText": league_rank_text,
+            "leagueScoreText": league_score_text,
+            "leagueDanText": league_dan_text,
             "cargoRemainingText": cargo_text,
             "worldBossText": "--",
             "guildAidTimes": 0,

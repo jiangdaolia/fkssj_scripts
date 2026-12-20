@@ -90,6 +90,7 @@ def test_default_module_registry_and_dynamic_capabilities_without_mvp_constant()
         "welfare.adShop",
         "hero.adRecruit",
         "antique.adRecruit",
+        "battle.league",
         "battle.trial",
         "battle.trial.adSweep",
         "battle.stage.adAfk",
@@ -128,11 +129,11 @@ def test_default_module_registry_and_dynamic_capabilities_without_mvp_constant()
         "world.radar",
     }
     assert {k for k, v in caps.items() if v == "connected"} == expected_connected
-    assert {k for k, v in caps.items() if v == "partial"} == {"island.museum"}
+    assert {k for k, v in caps.items() if v == "partial"} == {"island.museum", "battle.league"}
     assert all(
         v == "unimplemented"
         for k, v in caps.items()
-        if k not in expected_connected and k != "island.museum"
+        if k not in expected_connected and k not in {"island.museum", "battle.league"}
     )
 
     # build_default_capabilities("wechat_vision") 也与注册表完全一致
@@ -452,6 +453,7 @@ async def test_gather_and_floater_resource_card_dedup_across_all_checkpoints_and
         "藏品",
         "联盟",
         "试炼副本",
+        "积分赛",
         "福利",
         "世界",
     }

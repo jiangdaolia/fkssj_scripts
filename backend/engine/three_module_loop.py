@@ -70,6 +70,9 @@ FREE_RECRUIT_ALLOWED_MODULE_IDS: tuple[str, ...] = (
     "antique.recruit",
 )
 
+# 跨服积分赛挂机奖励（5h±20% 固定周期冷却）：受 `battle.league.enabled && battle.league.hangupReward` 门控
+LEAGUE_ALLOWED_MODULE_IDS: tuple[str, ...] = ("battle.league",)
+
 # 主线闯关免费挂机奖励（5h±20% 固定周期冷却）：精准按任务级白名单放行，绝不顺带放开晚间任务或兑换码
 STAGE_AFK_ALLOWED_TASK_IDS: tuple[str, ...] = ("welfare.daily:idle_chest",)
 
@@ -287,6 +290,54 @@ def resolve_earliest_farm_mature_ms(
     return min(candidates)
 
 
+def _resolve_module_cooldown_due_ms(
+    ctx: CycleContext | None,
+    *,
+    module_id: str,
+    output_key: str,
+    cooldown_key: str,
+    runtime_state: Mapping[str, Any] | None = None,
+    now_ms: int | None = None,
+) -> int | None:
+    """读取单模块单一冷却键的最新到期时间戳（合并模块输出与 `cooldowns`/`moduleCooldowns` 双源）。"""
+    candidates: list[int] = []
+    if ctx is not None:
+        raw_out = ctx.get_module_output(output_key)
+        due_out = _extract_positive_int(getattr(raw_out, "next_due_at_ms", None))
+        if due_out is not None:
+            candidates.append(due_out)
+
+    rt_map = runtime_state
+    if rt_map is None and ctx is not None and isinstance(ctx.runtime_state, Mapping):
+        rt_map = ctx.runtime_state
+    if isinstance(rt_map, Mapping):
+        rt_candidates: list[int] = []
+        flat_cds = rt_map.get("cooldowns")
+        if isinstance(flat_cds, Mapping):
+            cd_ts = _extract_positive_int(flat_cds.get(f"{module_id}:{cooldown_key}"))
+            if cd_ts is not None:
+                rt_candidates.append(cd_ts)
+        mod_cds = rt_map.get("moduleCooldowns")
+        if isinstance(mod_cds, Mapping):
+            m_cd = mod_cds.get(module_id)
+            if isinstance(m_cd, Mapping):
+                cd_ts = _extract_positive_int(m_cd.get(cooldown_key))
+                if cd_ts is not None:
+                    rt_candidates.append(cd_ts)
+        if rt_candidates:
+            # 同冷却键在扁平/嵌套双源并存时取最新值 max，避免滞留旧值覆盖新冷却
+            candidates.append(max(rt_candidates))
+
+    if not candidates:
+        return None
+    if now_ms is not None:
+        future = [ts for ts in candidates if ts > int(now_ms)]
+        if future:
+            return min(future)
+        return None
+    return min(candidates)
+
+
 def resolve_earliest_museum_due_ms(
     ctx: CycleContext | None,
     *,
@@ -304,38 +355,14 @@ def resolve_earliest_museum_due_ms(
         if not (isinstance(museum_cfg, Mapping) and bool(museum_cfg.get("enabled", False))):
             return None
 
-    candidates: list[int] = []
-    if ctx is not None:
-        raw_out = ctx.get_module_output("island.museum:explore")
-        due_out = _extract_positive_int(getattr(raw_out, "next_due_at_ms", None))
-        if due_out is not None:
-            candidates.append(due_out)
-
-    rt_map = runtime_state
-    if rt_map is None and ctx is not None and isinstance(ctx.runtime_state, Mapping):
-        rt_map = ctx.runtime_state
-    if isinstance(rt_map, Mapping):
-        flat_cds = rt_map.get("cooldowns")
-        if isinstance(flat_cds, Mapping):
-            cd_ts = _extract_positive_int(flat_cds.get("island.museum:explore_next_due_at"))
-            if cd_ts is not None:
-                candidates.append(cd_ts)
-        mod_cds = rt_map.get("moduleCooldowns")
-        if isinstance(mod_cds, Mapping):
-            m_cd = mod_cds.get("island.museum")
-            if isinstance(m_cd, Mapping):
-                cd_ts = _extract_positive_int(m_cd.get("explore_next_due_at"))
-                if cd_ts is not None:
-                    candidates.append(cd_ts)
-
-    if not candidates:
-        return None
-    if now_ms is not None:
-        future = [ts for ts in candidates if ts > int(now_ms)]
-        if future:
-            return min(future)
-        return None
-    return min(candidates)
+    return _resolve_module_cooldown_due_ms(
+        ctx,
+        module_id="island.museum",
+        output_key="island.museum:explore",
+        cooldown_key="explore_next_due_at",
+        runtime_state=runtime_state,
+        now_ms=now_ms,
+    )
 
 
 def resolve_earliest_free_recruit_due_ms(
@@ -451,6 +478,37 @@ def resolve_earliest_idle_chest_due_ms(
     return min(candidates)
 
 
+def resolve_earliest_league_hangup_due_ms(
+    ctx: CycleContext | None,
+    *,
+    runtime_state: Mapping[str, Any] | None = None,
+    desired_config: Mapping[str, Any] | None = None,
+    now_ms: int | None = None,
+) -> int | None:
+    """读取跨服积分赛挂机奖励（`battle.league:hangup_reward`，5h±20% 冷却）下一次计划唤醒时间戳；仅在开关开启时生效。"""
+    cfg = desired_config
+    if cfg is None and ctx is not None and isinstance(ctx.desired_config, Mapping):
+        cfg = ctx.desired_config
+    if isinstance(cfg, Mapping):
+        battle_cfg = cfg.get("battle")
+        league_cfg = battle_cfg.get("league") if isinstance(battle_cfg, Mapping) else None
+        if not (
+            isinstance(league_cfg, Mapping)
+            and bool(league_cfg.get("enabled", False))
+            and bool(league_cfg.get("hangupReward", True))
+        ):
+            return None
+
+    return _resolve_module_cooldown_due_ms(
+        ctx,
+        module_id="battle.league",
+        output_key="battle.league",
+        cooldown_key="hangup_next_due_at",
+        runtime_state=runtime_state,
+        now_ms=now_ms,
+    )
+
+
 def compute_shortest_production_wake_at_ms(
     *,
     now_ms: int,
@@ -464,6 +522,7 @@ def compute_shortest_production_wake_at_ms(
     earliest_museum_ms: int | None = None,
     earliest_free_recruit_ms: int | None = None,
     earliest_idle_chest_ms: int | None = None,
+    earliest_league_hangup_ms: int | None = None,
 ) -> tuple[int, str]:
     """根据工厂最短剩余生成时间（含最低 5 分钟循环底线）、农田独立成熟唤醒（第 1 波成熟 + 2 分钟）与保底时长计算下次循环唤醒时刻。
 
@@ -524,6 +583,11 @@ def compute_shortest_production_wake_at_ms(
         idle_target_ms = int(earliest_idle_chest_ms)
         if idle_target_ms > now_i:
             candidates.append((idle_target_ms, "idle_chest_due"))
+
+    if earliest_league_hangup_ms is not None and not isinstance(earliest_league_hangup_ms, bool):
+        league_target_ms = int(earliest_league_hangup_ms)
+        if league_target_ms > now_i:
+            candidates.append((league_target_ms, "league_hangup_due"))
 
     if not candidates:
         return fallback_ms, "fallback_5m"
@@ -629,6 +693,7 @@ __all__ = [
     "FACTORY_POST_COMPLETION_TRIGGERS",
     "FARM_LOOP_GROUP_ID",
     "FREE_RECRUIT_ALLOWED_MODULE_IDS",
+    "LEAGUE_ALLOWED_MODULE_IDS",
     "MUSEUM_ALLOWED_MODULE_IDS",
     "REWARDED_AD_ALLOWED_MODULE_IDS",
     "SINGLE_MODULE_LOOP_GROUPS",
@@ -647,5 +712,6 @@ __all__ = [
     "resolve_earliest_farm_mature_ms",
     "resolve_earliest_free_recruit_due_ms",
     "resolve_earliest_idle_chest_due_ms",
+    "resolve_earliest_league_hangup_due_ms",
     "resolve_earliest_museum_due_ms",
 ]
