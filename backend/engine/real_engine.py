@@ -110,6 +110,10 @@ from backend.engine.three_module_loop import (
     resolve_earliest_league_hangup_due_ms,
     resolve_earliest_museum_due_ms,
 )
+from backend.engine.wave_log_tracker import (
+    WaveLogTracker,
+    build_incident_wave_kwargs,
+)
 from backend.store.database import EngineWindowConflictError
 from backend.vision.artifacts import (
     RollingJsonlTrajectoryLogger,
@@ -260,6 +264,8 @@ class _RealAccountSession:
     startup_grace_waiting: bool = False
     pending_window_open_jitter_until_ms: int | None = None
     completed_cycles: int = 0
+    wave_seq: int = 0
+    active_wave_tracker: WaveLogTracker | None = None
     last_cooldown_tier: str = ""
     next_wake_min_at: int | None = None
     next_wake_max_at: int | None = None
@@ -2071,6 +2077,18 @@ class RealExecutionEngine:
                         title="缺少 macOS 权限，已安全停机" if is_perm else "macOS 视觉适配层不可用，已安全停机",
                         ts=now_ms,
                     )
+                    await self._sink.upsert_wave_log(
+                        account_id,
+                        **build_incident_wave_kwargs(
+                            epoch=epoch,
+                            wave_no=1,
+                            ts_ms=now_ms,
+                            module="登录与连接",
+                            title="缺少 macOS 权限，已安全停机" if is_perm else "macOS 视觉适配层不可用，已安全停机",
+                            detail=str(exc),
+                            fault_code="PERMISSION_DENIED" if is_perm else "PLATFORM_UNAVAILABLE",
+                        ),
+                    )
                     return
 
             projection = self._project_for_config(cfg_copy)
@@ -2345,6 +2363,15 @@ class RealExecutionEngine:
             else:
                 await self._sink.freeze_snapshot(account_id)
             if session is not None:
+                tracker = session.active_wave_tracker
+                if tracker is not None and tracker.ended_at_ms is None:
+                    tracker.finalize(
+                        ended_at_ms=now_ms,
+                        outcome_status="stopped",
+                        next_state="stopped",
+                    )
+                    await self._persist_wave_tracker(session, tracker, now_ms=now_ms)
+                    session.active_wave_tracker = None
                 await self._sink.append_event(
                     account_id,
                     epoch=session.epoch,
@@ -2830,21 +2857,49 @@ class RealExecutionEngine:
 
         # 1. 全局急停最高优先级（即使在冷却或休息期立即响应）
         if ports.activity_monitor.is_emergency_stopped():
-            await session.safety.trigger_circuit_breaker(
+            breaker = await session.safety.trigger_circuit_breaker(
                 fault_code=FaultCode.EMERGENCY_STOP,
                 reason="检测到全局急停热键（Ctrl+Shift+Q），已保护性停机",
                 stage="scheduler",
                 title="已触发全局急停，保护性停机",
             )
+            session.wave_seq += 1
+            await self._sink.upsert_wave_log(
+                account_id,
+                **build_incident_wave_kwargs(
+                    epoch=session.epoch,
+                    wave_no=session.wave_seq,
+                    ts_ms=self._now_ms(),
+                    module="登录与连接",
+                    title="已触发全局急停，保护性停机",
+                    detail="检测到全局急停热键（Ctrl+Shift+Q），已保护性停机",
+                    fault_code=FaultCode.EMERGENCY_STOP.value,
+                    snapshot_path=breaker.snapshot_path,
+                ),
+            )
             await self._cleanup_after_circuit_breaker(account_id)
             return "circuit_breaker"
         ev_poll = ports.activity_monitor.poll_interrupt()
         if ev_poll is not None and ev_poll.kind == "emergency_stop":
-            await session.safety.trigger_circuit_breaker(
+            breaker = await session.safety.trigger_circuit_breaker(
                 fault_code=FaultCode.EMERGENCY_STOP,
                 reason="检测到全局急停热键（Ctrl+Shift+Q），已保护性停机",
                 stage="scheduler",
                 title="已触发全局急停，保护性停机",
+            )
+            session.wave_seq += 1
+            await self._sink.upsert_wave_log(
+                account_id,
+                **build_incident_wave_kwargs(
+                    epoch=session.epoch,
+                    wave_no=session.wave_seq,
+                    ts_ms=self._now_ms(),
+                    module="登录与连接",
+                    title="已触发全局急停，保护性停机",
+                    detail="检测到全局急停热键（Ctrl+Shift+Q），已保护性停机",
+                    fault_code=FaultCode.EMERGENCY_STOP.value,
+                    snapshot_path=breaker.snapshot_path,
+                ),
             )
             await self._cleanup_after_circuit_breaker(account_id)
             return "circuit_breaker"
@@ -2936,6 +2991,7 @@ class RealExecutionEngine:
         # 5. 轮间冷却休眠等待与唤醒纯内存预处理（冷却期零窗口探测、零截屏、零抢焦）
         initial_drain_mode: Literal["full", "p0_lightweight"] = "full"
         original_t_regular: int | None = None
+        wake_kind = "cold_start" if session.completed_cycles == 0 else "guard_recovery"
         if session.run_status == "cooling":
             wake_at = session.next_wake_at
             if wake_at is not None and now_ms < wake_at:
@@ -2966,6 +3022,7 @@ class RealExecutionEngine:
                 return "cooling_wait"
 
             initial_drain_mode = "full" if is_regular_wake else "p0_lightweight"
+            wake_kind = "regular" if is_regular_wake else "p0_schedule"
             original_t_regular = None if is_regular_wake else session.regular_wake_at_ms
             session.set_wake_window(
                 cooldown_tier="",
@@ -3026,6 +3083,7 @@ class RealExecutionEngine:
             account_id=account_id,
             initial_drain_mode=initial_drain_mode,
             original_t_regular=original_t_regular,
+            wake_kind=wake_kind,
         )
 
     async def _apply_guard_recovery_cleanup(
@@ -3106,6 +3164,18 @@ class RealExecutionEngine:
         if increment_cycle:
             self._signal_event_threadsafe(session.cycle_event)
 
+    async def _persist_wave_tracker(
+        self,
+        session: _RealAccountSession,
+        tracker: WaveLogTracker,
+        *,
+        now_ms: int,
+    ) -> None:
+        await self._sink.upsert_wave_log(
+            session.account_id,
+            **tracker.to_store_kwargs(now_ms=now_ms),
+        )
+
     async def _run_flat_scheduler_duty_step(
         self,
         *,
@@ -3114,11 +3184,25 @@ class RealExecutionEngine:
         account_id: int,
         initial_drain_mode: Literal["full", "p0_lightweight"] = "full",
         original_t_regular: int | None = None,
+        wake_kind: str = "regular",
     ) -> str:
         """通过扁平 `TaskScheduler` 在 `SafetyRuntime` 安全护栏内排空任务至队列静止。"""
         assert session.safety is not None
         assert session.scheduler is not None
         scheduler = session.scheduler
+
+        wave_start_ms = self._now_ms()
+        session.wave_seq += 1
+        tracker = WaveLogTracker(
+            account_id=account_id,
+            epoch=session.epoch,
+            wave_no=session.wave_seq,
+            wake_kind=wake_kind,
+            started_at_ms=wave_start_ms,
+        )
+        session.active_wave_tracker = tracker
+        session.safety.set_wave_observer(tracker)
+        await self._persist_wave_tracker(session, tracker, now_ms=wave_start_ms)
 
         state_box: dict[str, Any] = {
             "drain_mode": initial_drain_mode,
@@ -3149,6 +3233,7 @@ class RealExecutionEngine:
                 state_box["idle_fill_rechecked"].clear()
 
         async def _on_task_running(tdesc: TaskDescriptor, _ctx: CycleContext) -> None:
+            tracker.set_running_task(tdesc.display_name)
             await self._push_task_running_metadata(
                 session,
                 tdesc,
@@ -3189,20 +3274,27 @@ class RealExecutionEngine:
                     on_task_running=_on_task_running,
                 )
                 if rec is not None:
+                    step_end_ms = self._now_ms()
                     if anchor_task_ids and rec.task_id in anchor_task_ids:
-                        session.anchor_stage_completed_at_ms = self._now_ms()
+                        session.anchor_stage_completed_at_ms = step_end_ms
                     if rec.task_id in (_FARM_HARVEST_TASK_ID, _FARM_REPLANT_TASK_ID):
-                        session.farm_stage_completed_at_ms = self._now_ms()
+                        session.farm_stage_completed_at_ms = step_end_ms
                     if state_box["drain_mode"] == "p0_lightweight":
                         state_box["executed_lightweight"].add(rec.task_id)
                         for peer_tid in rec.outcome.peer_outcomes:
                             state_box["executed_lightweight"].add(str(peer_tid).strip())
                     session.last_checkpoint = f"task:{rec.task_id}"
+                    tracker.record_task_step(
+                        rec,
+                        registry=self._effective_task_registry(),
+                        now_ms=step_end_ms,
+                    )
                     await self._push_task_exit_incremental_snapshot(
                         session,
                         rec,
-                        now_ms=self._now_ms(),
+                        now_ms=step_end_ms,
                     )
+                    await self._persist_wave_tracker(session, tracker, now_ms=step_end_ms)
                     continue
 
                 if (
@@ -3233,13 +3325,31 @@ class RealExecutionEngine:
                 on_clean_hud_ready=_on_clean_hud_ready,
             )
 
-        if getattr(ports.clock, "is_virtual", False):
-            outcome = await _execute_guarded()
-        else:
-            outcome = await asyncio.to_thread(lambda: asyncio.run(_execute_guarded()))
+        try:
+            if getattr(ports.clock, "is_virtual", False):
+                outcome = await _execute_guarded()
+            else:
+                outcome = await asyncio.to_thread(lambda: asyncio.run(_execute_guarded()))
+        finally:
+            if session.safety is not None:
+                session.safety.set_wave_observer(None)
         session.hud_gate_runs_total += outcome.hud_gate_runs
 
         if outcome.status == "circuit_breaker":
+            end_ms = self._now_ms()
+            tracker.finalize(
+                ended_at_ms=end_ms,
+                outcome_status="circuit_breaker",
+                rounds_started=outcome.rounds_started,
+                hud_gate_runs=outcome.hud_gate_runs,
+                yield_count=outcome.yield_count,
+                pause_count=outcome.pause_count,
+                reconnect_count=outcome.reconnect_count,
+                breaker=outcome.breaker,
+                next_state="error",
+            )
+            await self._persist_wave_tracker(session, tracker, now_ms=end_ms)
+            session.active_wave_tracker = None
             await self._cleanup_after_circuit_breaker(account_id)
             return "circuit_breaker"
 
@@ -3248,15 +3358,30 @@ class RealExecutionEngine:
             or account_id not in self._sessions
             or self._sessions[account_id].epoch != session.epoch
         ):
+            end_ms = self._now_ms()
+            next_st = "stopped"
             if account_id in self._sessions and self._sessions[account_id].epoch == session.epoch:
-                end_ms = self._now_ms()
                 ht = self._extract_hosting_time(session.desired_config)
                 if not is_within_hosting_window(ht, end_ms):
                     await self._enter_resting_if_needed(
                         session, hosting_time=ht, now_ms=end_ms
                     )
-                    return "resting_wait"
-            return "stopped"
+                    next_st = "resting"
+            tracker.finalize(
+                ended_at_ms=end_ms,
+                outcome_status="stopped",
+                rounds_started=outcome.rounds_started,
+                hud_gate_runs=outcome.hud_gate_runs,
+                yield_count=outcome.yield_count,
+                pause_count=outcome.pause_count,
+                reconnect_count=outcome.reconnect_count,
+                next_state=next_st,
+                next_wake_at=session.next_wake_at if next_st == "resting" else None,
+                next_wake_kind=session.next_wake_kind if next_st == "resting" else None,
+            )
+            await self._persist_wave_tracker(session, tracker, now_ms=end_ms)
+            session.active_wave_tracker = None
+            return "resting_wait" if next_st == "resting" else "stopped"
 
         if ports.window.is_streaming():
             ports.window.stop_stream()
@@ -3270,6 +3395,20 @@ class RealExecutionEngine:
                 hosting_time=ht_after,
                 now_ms=end_ms,
             )
+            tracker.finalize(
+                ended_at_ms=end_ms,
+                outcome_status=outcome.status,
+                rounds_started=outcome.rounds_started,
+                hud_gate_runs=outcome.hud_gate_runs,
+                yield_count=outcome.yield_count,
+                pause_count=outcome.pause_count,
+                reconnect_count=outcome.reconnect_count,
+                next_state="resting",
+                next_wake_at=session.next_wake_at,
+                next_wake_kind=session.next_wake_kind,
+            )
+            await self._persist_wave_tracker(session, tracker, now_ms=end_ms)
+            session.active_wave_tracker = None
             self._signal_event_threadsafe(session.cycle_event)
             return "cycled"
 
@@ -3278,6 +3417,20 @@ class RealExecutionEngine:
             now_ms=end_ms,
             increment_cycle=True,
         )
+        tracker.finalize(
+            ended_at_ms=end_ms,
+            outcome_status=outcome.status,
+            rounds_started=outcome.rounds_started,
+            hud_gate_runs=outcome.hud_gate_runs,
+            yield_count=outcome.yield_count,
+            pause_count=outcome.pause_count,
+            reconnect_count=outcome.reconnect_count,
+            next_state="cooling",
+            next_wake_at=session.next_wake_at,
+            next_wake_kind=session.next_wake_kind,
+        )
+        await self._persist_wave_tracker(session, tracker, now_ms=end_ms)
+        session.active_wave_tracker = None
         return "cycled"
 
     async def _duty_loop(self, account_id: int, epoch: str) -> None:

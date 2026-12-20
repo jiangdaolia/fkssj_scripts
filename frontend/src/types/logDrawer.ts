@@ -383,3 +383,130 @@ export interface EventStreamState {
   availableFrom: number | null
   moduleCounts: Record<string, number>
 }
+
+export type WaveWakeKind =
+  | 'cold_start'
+  | 'regular'
+  | 'p0_schedule'
+  | 'guard_recovery'
+  | 'incident'
+  | string
+
+export type WaveStatus =
+  | 'running'
+  | 'completed'
+  | 'completed_with_issues'
+  | 'restarted_completed'
+  | 'interrupted_stopped'
+  | 'circuit_breaker'
+  | string
+
+export type WaveTaskKind = 'action' | 'noop' | 'issue'
+
+export interface WaveTaskItem {
+  taskId: string
+  displayName: string
+  module: string
+  roundIndex: number
+  startedAt: number
+  endedAt: number
+  durationMs: number
+  outcomeStatus: string
+  kind: WaveTaskKind
+  title: string
+  summary: string
+  waitSummary?: string
+  errorReason?: string
+  gains?: GainItem[]
+  kv?: KvItem[]
+  snapshotPath?: string | null
+  bundledPeer?: boolean
+}
+
+export interface WaveIssueItem {
+  ts: number
+  severity: 'warning' | 'error'
+  category: string
+  module: string
+  taskId?: string
+  title: string
+  detail: string
+  faultCode?: string
+  snapshotPath?: string | null
+  roundIndex?: number
+}
+
+export interface WaveInterruptItem {
+  ts: number
+  kind: string
+  stage: string
+  reason: string
+  waitDurationMs?: number
+  roundIndex?: number
+  interruptedTaskName?: string
+}
+
+export interface WaveLogItem {
+  waveId: string
+  seq: number
+  epoch: string
+  waveNo: number
+  wakeKind: WaveWakeKind
+  status: WaveStatus
+  startedAt: number
+  endedAt: number | null
+  updatedAt: number
+  activeDurationMs: number
+  totalDurationMs: number
+  waitDurationMs: number
+  hudGateDurationMs: number
+  roundsStarted: number
+  yieldCount: number
+  pauseCount: number
+  reconnectCount: number
+  hudGateRuns: number
+  actionCount: number
+  noopCount: number
+  issueCount: number
+  modules: string[]
+  tasks: WaveTaskItem[]
+  issues: WaveIssueItem[]
+  interrupts: WaveInterruptItem[]
+  nextState?: string
+  nextWakeAt?: number | null
+  nextWakeKind?: string | null
+}
+
+export interface WaveLogSummaryStats {
+  totalWaves: number
+  issueWaves: number
+  runningWaves: number
+  avgActiveDurationMs: number
+}
+
+export interface WaveLogsResponse {
+  success: boolean
+  protocol: number
+  epoch: string
+  waves: WaveLogItem[]
+  nextCursor: string | null
+  liveCursor: string | null
+  hasMore: boolean
+  availableFrom: number | null
+  summary: WaveLogSummaryStats
+  modules: ModuleEventCount[]
+}
+
+export interface WaveStreamState {
+  activeModule: string | null
+  issuesOnly: boolean
+  epoch: string | null
+  waves: WaveLogItem[]
+  bufferedWaves: WaveLogItem[]
+  nextOlderCursor: string | null
+  liveCursor: string | null
+  hasMore: boolean
+  availableFrom: number | null
+  summary: WaveLogSummaryStats
+  moduleCounts: Record<string, number>
+}

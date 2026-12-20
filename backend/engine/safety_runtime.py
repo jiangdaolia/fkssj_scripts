@@ -483,6 +483,8 @@ class SafetyRuntime:
         self._last_foreground_failure: _ForegroundFailureContext | None = None
         self._last_geometry_failure: WindowGeometryValidation | None = None
         self.yield_metadata: dict[str, Any] = {}
+        self._last_yield_reason: str = ""
+        self._wave_observer: Any = None
         self.startup_grace_waiting: bool = False
 
         self.disconnect_attempts: int = 0
@@ -516,6 +518,10 @@ class SafetyRuntime:
         """请求立即停止当前会话的阻塞等待与值守巡检。"""
         self._stopped = True
         self.yield_metadata = {}
+
+    def set_wave_observer(self, observer: Any | None) -> None:
+        """绑定/解绑当前波次日志追踪观察者（用于汇总降级、熔断、门禁与退让耗时）。"""
+        self._wave_observer = observer
 
     def _is_virtual_clock(self) -> bool:
         return bool(getattr(self.ports.clock, "is_virtual", False))
@@ -1312,6 +1318,7 @@ class SafetyRuntime:
         self._requires_clean_hud_restart = True
         metadata = self._describe_yield(source, stage)
         self.yield_metadata = metadata
+        self._last_yield_reason = str(metadata.get("yieldReason") or "")
         await self._publish_substate_if_connected("yielding")
         self.ports.overlay_bar.update(
             OverlayState(
@@ -1614,6 +1621,18 @@ class SafetyRuntime:
                 meta=meta,
             )
 
+        if self._wave_observer is not None:
+            self._wave_observer.record_issue(
+                ts=now_ms,
+                severity="warning",
+                category="building_degraded",
+                module=module_card or "建筑",
+                title=f"建筑「{building_name}」定位失败，已局部降级跳过",
+                detail=reason,
+                fault_code=FaultCode.BUILDING_LOCATION_DEGRADED.value,
+                snapshot_path=snapshot_path,
+            )
+
         return record
 
     async def report_module_degraded(
@@ -1689,6 +1708,18 @@ class SafetyRuntime:
                 desc=reason,
                 error_reason=reason,
                 meta=meta,
+            )
+
+        if self._wave_observer is not None:
+            self._wave_observer.record_issue(
+                ts=now_ms,
+                severity="warning",
+                category="module_degraded",
+                module=module_card or "登录与连接",
+                title=f"子模块「{module_id}」局部降级",
+                detail=reason,
+                fault_code="MODULE_RECOVERABLE_DEGRADED",
+                snapshot_path=snapshot_path,
             )
 
         return record
@@ -1781,6 +1812,20 @@ class SafetyRuntime:
                 meta=meta,
             )
 
+        if self._wave_observer is not None:
+            label = display_name or clean_tid
+            self._wave_observer.record_issue(
+                ts=now_ms,
+                severity="warning",
+                category="task_degraded",
+                module=module_card or "登录与连接",
+                task_id=clean_tid,
+                title=f"任务「{label}」局部降级",
+                detail=reason,
+                fault_code="TASK_RECOVERABLE_DEGRADED",
+                snapshot_path=snapshot_path,
+            )
+
         return record
 
     async def trigger_circuit_breaker(
@@ -1860,6 +1905,18 @@ class SafetyRuntime:
                 account_id=self.account_id,
             )
         )
+        if self._wave_observer is not None:
+            self._wave_observer.record_issue(
+                ts=now_ms,
+                severity="error",
+                category="circuit_breaker",
+                module=module or "登录与连接",
+                title=title,
+                detail=reason,
+                fault_code=fc_str,
+                snapshot_path=snapshot_path,
+            )
+
         return CircuitBreakerReport(
             fault_code=fault_code,
             reason=reason,
@@ -2226,11 +2283,34 @@ class SafetyRuntime:
         pending_guard_recovered = False
         pending_human_interrupted = False
 
+        obs = self._wave_observer
+
+        async def _handle_and_track_interrupt(
+            signal_kind: str, *, stage: str
+        ) -> tuple[Literal["restart", "circuit_breaker", "stopped"], CircuitBreakerReport | None, str]:
+            self._last_yield_reason = ""
+            if obs is not None:
+                obs.on_interrupt_start(self.ports.clock.now_ms())
+            act, brk_res, ckind = await self._handle_interrupt_signal(
+                signal_kind, stage=stage
+            )
+            if obs is not None:
+                reason_text = self._last_yield_reason if ckind == "yield" else ""
+                if not reason_text and brk_res is not None:
+                    reason_text = brk_res.reason
+                obs.on_interrupt_end(
+                    kind=ckind or signal_kind,
+                    stage=stage,
+                    reason=reason_text,
+                    ts_ms=self.ports.clock.now_ms(),
+                )
+            return act, brk_res, ckind
+
         for _ in range(max_restarts + 1):
             # 1. 进入本轮前先检查是否已有待处理中断（急停 / 暂停 / 锁屏 / 窗口消失 / 人工退让）
             pending = await self._prepare_takeover()
             if pending is not None:
-                action, breaker, counter_kind = await self._handle_interrupt_signal(
+                action, breaker, counter_kind = await _handle_and_track_interrupt(
                     pending, stage="pre_cycle"
                 )
                 if counter_kind == "yield":
@@ -2272,12 +2352,16 @@ class SafetyRuntime:
                 )
 
             # 2. 已获得接管授权，检查连通性并执行干净 HUD 门禁。
+            if obs is not None:
+                obs.on_hud_gate_start(self.ports.clock.now_ms())
             try:
                 hud_gate_runs += 1
                 passed, breaker = await self.resolve_connectivity_and_hud(
                     desired_config=desired_config, stage="hud_gate"
                 )
             except WindowGeometryInvalidError as exc:
+                if obs is not None:
+                    obs.on_hud_gate_end(self.ports.clock.now_ms())
                 return await self._build_geometry_invalid_outcome(
                     exc.validation,
                     stage="hud_gate",
@@ -2288,7 +2372,7 @@ class SafetyRuntime:
                     reconnect_count=reconnect_count,
                 )
             except OperationInterruptedError as exc:
-                action, brk, counter_kind = await self._handle_interrupt_signal(
+                action, brk, counter_kind = await _handle_and_track_interrupt(
                     exc.signal_kind, stage="hud_gate"
                 )
                 if counter_kind == "yield":
@@ -2318,6 +2402,8 @@ class SafetyRuntime:
                         breaker=brk,
                     )
                 continue
+            if obs is not None:
+                obs.on_hud_gate_end(self.ports.clock.now_ms())
 
             if not passed:
                 return GuardedCycleOutcome(
@@ -2341,6 +2427,8 @@ class SafetyRuntime:
                 )
             )
             rounds_started += 1
+            if obs is not None:
+                obs.on_round_start(rounds_started, self.ports.clock.now_ms())
             if on_clean_hud_ready is not None:
                 maybe_hook = on_clean_hud_ready(
                     rounds_started,
@@ -2355,6 +2443,8 @@ class SafetyRuntime:
                 maybe_coro = round_fn(rounds_started)
                 result = await maybe_coro if inspect.isawaitable(maybe_coro) else maybe_coro
             except WindowGeometryInvalidError as exc:
+                if obs is not None:
+                    obs.on_round_end(self.ports.clock.now_ms())
                 return await self._build_geometry_invalid_outcome(
                     exc.validation,
                     stage="round_execution",
@@ -2365,6 +2455,8 @@ class SafetyRuntime:
                     reconnect_count=reconnect_count,
                 )
             except CircuitBreakerTrippedError as exc:
+                if obs is not None:
+                    obs.on_round_end(self.ports.clock.now_ms())
                 return GuardedCycleOutcome(
                     status="circuit_breaker",
                     rounds_started=rounds_started,
@@ -2375,7 +2467,7 @@ class SafetyRuntime:
                     breaker=exc.breaker,
                 )
             except OperationInterruptedError as exc:
-                action, brk, counter_kind = await self._handle_interrupt_signal(
+                action, brk, counter_kind = await _handle_and_track_interrupt(
                     exc.signal_kind, stage="round_execution"
                 )
                 if counter_kind == "yield":
@@ -2406,6 +2498,8 @@ class SafetyRuntime:
                     )
                 continue
             except Exception as exc:
+                if obs is not None:
+                    obs.on_round_end(self.ports.clock.now_ms())
                 jump_fault = extract_external_jump_fault(
                     exc,
                     default_reason="检测到非人工激励广告外跳，已触发安全熔断",
@@ -2430,6 +2524,8 @@ class SafetyRuntime:
                     breaker=breaker,
                 )
 
+            if obs is not None:
+                obs.on_round_end(self.ports.clock.now_ms())
             status: Literal["completed", "restarted_and_completed"] = (
                 "restarted_and_completed" if rounds_started > 1 else "completed"
             )
@@ -2443,6 +2539,15 @@ class SafetyRuntime:
                 result=result,
             )
 
+        if obs is not None:
+            obs.record_issue(
+                ts=self.ports.clock.now_ms(),
+                severity="warning",
+                category="interrupt_limit",
+                module="登录与连接",
+                title="本波中断重开次数达到上限，已提前终止",
+                detail=f"连续中断重开超过上限（{max_restarts} 次），本波提前结束并等待后续调度",
+            )
         return GuardedCycleOutcome(
             status="stopped",
             rounds_started=rounds_started,

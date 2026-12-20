@@ -159,6 +159,35 @@ CREATE INDEX IF NOT EXISTS idx_evt_history_account_ts_seq
 CREATE INDEX IF NOT EXISTS idx_evt_history_account_module_ts_seq
     ON evt_history(account_id, module, ts DESC, seq DESC);
 
+CREATE TABLE IF NOT EXISTS wave_logs (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    wave_id TEXT NOT NULL,
+    account_id INTEGER NOT NULL REFERENCES game_accounts(id) ON DELETE CASCADE,
+    epoch TEXT NOT NULL,
+    wave_no INTEGER NOT NULL DEFAULT 1,
+    wake_kind TEXT NOT NULL DEFAULT 'regular',
+    status TEXT NOT NULL DEFAULT 'running',
+    started_at INTEGER NOT NULL,
+    ended_at INTEGER,
+    updated_at INTEGER NOT NULL,
+    active_duration_ms INTEGER NOT NULL DEFAULT 0,
+    total_duration_ms INTEGER NOT NULL DEFAULT 0,
+    wait_duration_ms INTEGER NOT NULL DEFAULT 0,
+    hud_gate_duration_ms INTEGER NOT NULL DEFAULT 0,
+    rounds_started INTEGER NOT NULL DEFAULT 0,
+    yield_count INTEGER NOT NULL DEFAULT 0,
+    pause_count INTEGER NOT NULL DEFAULT 0,
+    action_count INTEGER NOT NULL DEFAULT 0,
+    noop_count INTEGER NOT NULL DEFAULT 0,
+    issue_count INTEGER NOT NULL DEFAULT 0,
+    modules_json TEXT NOT NULL DEFAULT '[]',
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    UNIQUE(account_id, wave_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_wave_logs_account_started_seq
+    ON wave_logs(account_id, started_at DESC, seq DESC);
+
 CREATE TABLE IF NOT EXISTS redeem_codes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     code TEXT NOT NULL,

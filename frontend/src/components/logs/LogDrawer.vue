@@ -3,8 +3,8 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { message } from 'ant-design-vue'
 import { gameAccountsApi } from '../../api/gameAccountsApi'
 import {
-  buildRuntimeSnapshotArtifactUrl,
   fetchEvtHistoryWithGoneFallback,
+  fetchWaveLogsWithGoneFallback,
   runtimeLogsApi,
 } from '../../api/runtimeLogsApi'
 import { getServerClockOffsetMs } from '../../engine/roleLifecycleDomain'
@@ -24,13 +24,10 @@ import {
   applyEvtStateUpdate,
   applyInitialOrResetHistoryPage,
   applyNewerHistoryPage,
-  applyOlderHistoryPage,
   createEmptyRuntimeProjectionState,
   createInitialEventStreamState,
   createVisibilityAwarePoller,
   deriveOfflineBannerState,
-  flushBufferedEventsToTop,
-  formatBufferedEventsBannerText,
   loadCardPrefsFromLocalCache,
   normalizeModuleCategory,
   projectModuleCards,
@@ -38,6 +35,13 @@ import {
   sanitizeCardPreferences,
   writeCardPrefsToLocalCache,
 } from '../../engine/logDrawerDomain'
+import {
+  applyInitialOrResetWavePage,
+  applyOlderWavePage,
+  applyRefreshedWaveHeadPage,
+  createInitialWaveStreamState,
+  flushBufferedWavesToTop,
+} from '../../engine/waveLogDomain'
 import {
   applySchedulerControlResult,
   findDegradedTasksForModuleCard,
@@ -53,10 +57,12 @@ import type {
   EvtHistoryItem,
   EvtStatePayload,
   RuntimeProjectionState,
+  WaveStreamState,
 } from '../../types/logDrawer'
 import CardManagerModal from './CardManagerModal.vue'
 import LogModuleCard from './LogModuleCard.vue'
 import SchedulerOverviewPanel from './SchedulerOverviewPanel.vue'
+import WaveLogPanel from './WaveLogPanel.vue'
 
 const props = defineProps<{
   open: boolean
@@ -74,17 +80,18 @@ const selectedCategory = ref<string>('全部')
 const showHiddenPreview = ref(false)
 const cardManagerOpen = ref(false)
 const loadingInitial = ref(false)
-const loadingOlder = ref(false)
+const loadingOlderWaves = ref(false)
 const draggingCardModule = ref<string | null>(null)
-const expandedSnapshotEventIds = ref<Record<string, boolean>>({})
 const busyTaskTargetId = ref<string | null>(null)
+const issuesOnlyFilter = ref(false)
 
 const cardPrefs = ref<CardPreferences>(sanitizeCardPreferences(null))
 const projectionState = ref<RuntimeProjectionState>(createEmptyRuntimeProjectionState())
 const eventStream = ref<EventStreamState>(createInitialEventStreamState())
+const waveStream = ref<WaveStreamState>(createInitialWaveStreamState())
 
-const isTimelineAtTop = ref(true)
-const timelineContainerRef = ref<HTMLElement | null>(null)
+const isWaveListAtTop = ref(true)
+const wavePanelRef = ref<InstanceType<typeof WaveLogPanel> | null>(null)
 const nowTickMs = ref(Date.now())
 const snapshotClockOffsetMs = ref(0)
 
@@ -263,17 +270,6 @@ async function handleDrawerPauseOrResume(action: 'pause' | 'resume'): Promise<vo
   }
 }
 
-function resolveEventSnapshotUrl(ev: EvtHistoryItem): string | null {
-  return buildRuntimeSnapshotArtifactUrl(activeRole.value?.id, ev.meta?.snapshotPath)
-}
-
-function toggleEventSnapshotPreview(eventId: string): void {
-  expandedSnapshotEventIds.value = {
-    ...expandedSnapshotEventIds.value,
-    [eventId]: !expandedSnapshotEventIds.value[eventId],
-  }
-}
-
 const bannerState = computed(() =>
   deriveOfflineBannerState({
     nickname: activeRole.value?.nickname ?? '当前角色',
@@ -295,10 +291,6 @@ function applySnapshot(payload: EvtStatePayload, receivedAtMs: number) {
     syncRoleSchedulerSummary(activeRole.value.id, projectionState.value.scheduler)
   }
 }
-
-const bufferedBannerText = computed(() =>
-  formatBufferedEventsBannerText(eventStream.value.bufferedEvents.length)
-)
 
 const eventsByModule = computed<Record<string, EvtHistoryItem[]>>(() => {
   const grouped: Record<string, EvtHistoryItem[]> = {}
@@ -332,20 +324,41 @@ async function loadFullRoleSnapshotAndHeadHistory(accountId: number): Promise<vo
 
   projectionState.value = createEmptyRuntimeProjectionState(effectiveEngineType.value)
   eventStream.value = createInitialEventStreamState()
-  expandedSnapshotEventIds.value = {}
+  waveStream.value = createInitialWaveStreamState()
   busyTaskTargetId.value = null
-  isTimelineAtTop.value = true
+  isWaveListAtTop.value = true
 
   try {
+    const modParam = resolveHistoryModuleParam()
+    const wavePromise = runtimeLogsApi
+      .getWaveLogs({
+        id: accountId,
+        direction: 'older',
+        limit: 50,
+        module: modParam,
+        issuesOnly: issuesOnlyFilter.value,
+      })
+      .then((wavePayload) => {
+        if (token !== activeLoadToken) return
+        waveStream.value = applyInitialOrResetWavePage(
+          waveStream.value,
+          wavePayload,
+          modParam,
+          issuesOnlyFilter.value
+        )
+      })
+      .catch(() => null)
+
     const [{ statePayload, receivedAtMs }, historyPayload, serverPrefs] = await Promise.all([
       runtimeLogsApi.getEvtState({ id: accountId }).then((statePayload) => ({
-        statePayload, receivedAtMs: Date.now(),
+        statePayload,
+        receivedAtMs: Date.now(),
       })),
       runtimeLogsApi.getEvtHistory({
         id: accountId,
         direction: 'older',
         limit: 200,
-        module: resolveHistoryModuleParam(),
+        module: modParam,
       }),
       runtimeLogsApi.getCardPrefs(accountId).catch(() => null),
     ])
@@ -356,7 +369,7 @@ async function loadFullRoleSnapshotAndHeadHistory(accountId: number): Promise<vo
     eventStream.value = applyInitialOrResetHistoryPage(
       eventStream.value,
       historyPayload,
-      resolveHistoryModuleParam()
+      modParam
     )
 
     const authoritativePrefs = serverPrefs ?? statePayload.cardPrefs
@@ -364,6 +377,7 @@ async function loadFullRoleSnapshotAndHeadHistory(accountId: number): Promise<vo
       cardPrefs.value = sanitizeCardPreferences(authoritativePrefs)
       writeCardPrefsToLocalCache(accountId, cardPrefs.value)
     }
+    void wavePromise
   } catch (err) {
     if (token === activeLoadToken) {
       message.error(err instanceof Error ? err.message : '加载角色运行快照与日志失败')
@@ -394,98 +408,154 @@ async function pollDualChannelsIncremental(): Promise<void> {
     applySnapshot(statePayload, Date.now())
 
     const modFilter = resolveHistoryModuleParam()
-    if (epochReset || !eventStream.value.liveCursor) {
-      const freshHist = await runtimeLogsApi.getEvtHistory({
+    const waveRefreshPromise = runtimeLogsApi
+      .getWaveLogs({
         id: accountId,
         direction: 'older',
-        limit: 200,
+        limit: 50,
         module: modFilter,
+        issuesOnly: issuesOnlyFilter.value,
       })
+      .catch(() => null)
+
+    if (epochReset || !eventStream.value.liveCursor) {
+      const [freshHist, freshWaves] = await Promise.all([
+        runtimeLogsApi.getEvtHistory({
+          id: accountId,
+          direction: 'older',
+          limit: 200,
+          module: modFilter,
+        }),
+        waveRefreshPromise,
+      ])
       if (token !== activeLoadToken) return
       eventStream.value = applyInitialOrResetHistoryPage(eventStream.value, freshHist, modFilter)
+      if (freshWaves) {
+        waveStream.value = applyInitialOrResetWavePage(
+          waveStream.value,
+          freshWaves,
+          modFilter,
+          issuesOnlyFilter.value
+        )
+      }
       return
     }
 
-    const { response, resetByGone } = await fetchEvtHistoryWithGoneFallback(runtimeLogsApi, {
-      id: accountId,
-      direction: 'newer',
-      limit: 200,
-      cursor: eventStream.value.liveCursor,
-      module: modFilter,
-    })
+    const [{ response, resetByGone }, freshWaves] = await Promise.all([
+      fetchEvtHistoryWithGoneFallback(runtimeLogsApi, {
+        id: accountId,
+        direction: 'newer',
+        limit: 200,
+        cursor: eventStream.value.liveCursor,
+        module: modFilter,
+      }),
+      waveRefreshPromise,
+    ])
     if (token !== activeLoadToken) return
 
     if (resetByGone) {
       eventStream.value = applyInitialOrResetHistoryPage(eventStream.value, response, modFilter)
     } else {
-      eventStream.value = applyNewerHistoryPage(
-        eventStream.value,
-        response,
-        isTimelineAtTop.value
-      )
+      eventStream.value = applyNewerHistoryPage(eventStream.value, response, true)
+    }
+    if (freshWaves) {
+      waveStream.value =
+        waveStream.value.epoch && freshWaves.epoch && waveStream.value.epoch !== freshWaves.epoch
+          ? applyInitialOrResetWavePage(
+              waveStream.value,
+              freshWaves,
+              modFilter,
+              issuesOnlyFilter.value
+            )
+          : applyRefreshedWaveHeadPage(waveStream.value, freshWaves, isWaveListAtTop.value)
     }
   } catch {
-    // 容忍后台瞬时抖动，下一轮 60s 或切回前台自动重试
+    // 容忍后台瞬时抖动，下一轮或切回前台自动重试
   }
 }
 
-async function loadOlderEventsPage(): Promise<void> {
+async function loadOlderWavesPage(): Promise<void> {
   const role = activeRole.value
-  if (!role || loadingOlder.value || !eventStream.value.hasMore || !eventStream.value.nextOlderCursor) {
+  if (
+    !role ||
+    loadingOlderWaves.value ||
+    !waveStream.value.hasMore ||
+    !waveStream.value.nextOlderCursor
+  ) {
     return
   }
-  loadingOlder.value = true
+  loadingOlderWaves.value = true
   const token = activeLoadToken
   const modFilter = resolveHistoryModuleParam()
 
   try {
-    const { response, resetByGone } = await fetchEvtHistoryWithGoneFallback(runtimeLogsApi, {
+    const { response, resetByGone } = await fetchWaveLogsWithGoneFallback(runtimeLogsApi, {
       id: role.id,
       direction: 'older',
-      limit: 200,
-      cursor: eventStream.value.nextOlderCursor,
+      limit: 50,
+      cursor: waveStream.value.nextOlderCursor,
       module: modFilter,
+      issuesOnly: issuesOnlyFilter.value,
     })
     if (token !== activeLoadToken) return
 
     if (resetByGone) {
-      eventStream.value = applyInitialOrResetHistoryPage(eventStream.value, response, modFilter)
-      if (timelineContainerRef.value) {
-        timelineContainerRef.value.scrollTop = 0
-      }
-      isTimelineAtTop.value = true
-      message.info('事件游标已跨会话或过期，已自动重置为最新事件页')
+      waveStream.value = applyInitialOrResetWavePage(
+        waveStream.value,
+        response,
+        modFilter,
+        issuesOnlyFilter.value
+      )
+      wavePanelRef.value?.scrollToTop()
+      isWaveListAtTop.value = true
+      message.info('波次游标已跨会话或过期，已自动重置为最新波次')
     } else {
-      eventStream.value = applyOlderHistoryPage(eventStream.value, response)
+      waveStream.value = applyOlderWavePage(waveStream.value, response)
     }
   } catch (err) {
-    message.error(err instanceof Error ? err.message : '回翻历史事件失败')
+    message.error(err instanceof Error ? err.message : '回翻更早波次失败')
   } finally {
     if (token === activeLoadToken) {
-      loadingOlder.value = false
+      loadingOlderWaves.value = false
     }
   }
 }
 
-function handleTimelineScroll(e: Event) {
-  const el = e.target as HTMLElement | null
-  if (!el) return
-  isTimelineAtTop.value = el.scrollTop <= 24
-  if (isTimelineAtTop.value && eventStream.value.bufferedEvents.length > 0) {
-    eventStream.value = flushBufferedEventsToTop(eventStream.value)
-  }
-  const distanceToBottom = el.scrollHeight - el.scrollTop - el.clientHeight
-  if (distanceToBottom < 72 && eventStream.value.hasMore && !loadingOlder.value) {
-    void loadOlderEventsPage()
+function handleFlushBufferedWavesClick() {
+  waveStream.value = flushBufferedWavesToTop(waveStream.value)
+  wavePanelRef.value?.scrollToTop()
+  isWaveListAtTop.value = true
+}
+
+async function reloadWaveLogsForFilter(modParam: string | null, issuesOnly: boolean) {
+  const role = activeRole.value
+  if (!role) return
+  const token = activeLoadToken
+  const waveResp = await runtimeLogsApi
+    .getWaveLogs({
+      id: role.id,
+      direction: 'older',
+      limit: 50,
+      module: modParam,
+      issuesOnly,
+    })
+    .catch(() => null)
+  if (token !== activeLoadToken) return
+  if (waveResp) {
+    waveStream.value = applyInitialOrResetWavePage(waveStream.value, waveResp, modParam, issuesOnly)
+    wavePanelRef.value?.scrollToTop()
+    isWaveListAtTop.value = true
   }
 }
 
-function handleFlushBufferedClick() {
-  eventStream.value = flushBufferedEventsToTop(eventStream.value)
-  if (timelineContainerRef.value) {
-    timelineContainerRef.value.scrollTop = 0
+async function handleToggleIssuesOnly(nextIssuesOnly: boolean) {
+  if (issuesOnlyFilter.value === nextIssuesOnly) return
+  issuesOnlyFilter.value = nextIssuesOnly
+  try {
+    await reloadWaveLogsForFilter(resolveHistoryModuleParam(), nextIssuesOnly)
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : '切换异常波次筛选失败')
   }
-  isTimelineAtTop.value = true
 }
 
 async function handleSelectCategory(cat: string) {
@@ -498,20 +568,37 @@ async function handleSelectCategory(cat: string) {
   const token = activeLoadToken
   try {
     const modParam = nextCat === '全部' ? null : nextCat
-    const hist = await runtimeLogsApi.getEvtHistory({
-      id: role.id,
-      direction: 'older',
-      limit: 200,
-      module: modParam,
-    })
+    const [hist, waveResp] = await Promise.all([
+      runtimeLogsApi.getEvtHistory({
+        id: role.id,
+        direction: 'older',
+        limit: 200,
+        module: modParam,
+      }),
+      runtimeLogsApi
+        .getWaveLogs({
+          id: role.id,
+          direction: 'older',
+          limit: 50,
+          module: modParam,
+          issuesOnly: issuesOnlyFilter.value,
+        })
+        .catch(() => null),
+    ])
     if (token !== activeLoadToken) return
     eventStream.value = applyInitialOrResetHistoryPage(eventStream.value, hist, modParam)
-    if (timelineContainerRef.value) {
-      timelineContainerRef.value.scrollTop = 0
+    if (waveResp) {
+      waveStream.value = applyInitialOrResetWavePage(
+        waveStream.value,
+        waveResp,
+        modParam,
+        issuesOnlyFilter.value
+      )
     }
-    isTimelineAtTop.value = true
+    wavePanelRef.value?.scrollToTop()
+    isWaveListAtTop.value = true
   } catch (err) {
-    message.error(err instanceof Error ? err.message : '筛选模块事件失败')
+    message.error(err instanceof Error ? err.message : '筛选模块日志失败')
   }
 }
 
@@ -547,15 +634,16 @@ function handleInlineCardDrop(targetModule: string) {
 
 function handleSwitchRole(nextRoleId: number) {
   selectedCategory.value = '全部'
+  issuesOnlyFilter.value = false
   emit('update:roleId', Number(nextRoleId))
 }
 
 async function handleManualRefresh() {
   await pollDualChannelsIncremental()
-  if (isTimelineAtTop.value && eventStream.value.bufferedEvents.length > 0) {
-    eventStream.value = flushBufferedEventsToTop(eventStream.value)
+  if (isWaveListAtTop.value && waveStream.value.bufferedWaves.length > 0) {
+    waveStream.value = flushBufferedWavesToTop(waveStream.value)
   }
-  message.success('已完成运行快照与事件历史双路刷新')
+  message.success('已完成运行快照与波次日志刷新')
 }
 
 const poller = createVisibilityAwarePoller({
@@ -804,127 +892,21 @@ onBeforeUnmount(() => {
               </div>
             </section>
 
-            <!-- 右列：结构化事件历史流（复合游标回翻 + 离开顶端待读缓冲区 + 410 自动恢复） -->
-            <aside class="timeline-column">
-              <div class="tl-head">
-                <div>
-                  <strong>
-                    事件历史流水（{{ selectedCategory === '全部' ? '全模块' : selectedCategory }}）
-                  </strong>
-                  <div class="tl-sub">
-                    已加载 {{ eventStream.events.length }} 条
-                    <span v-if="eventStream.availableFrom">
-                      · 最早记录 {{ formatTs(eventStream.availableFrom) }}
-                    </span>
-                  </div>
-                </div>
-                <a-button
-                  v-if="selectedCategory !== '全部'"
-                  size="small"
-                  type="link"
-                  @click="handleSelectCategory('全部')"
-                >
-                  清除筛选
-                </a-button>
-              </div>
-
-              <!-- 离开顶端查阅旧日志时的新事件待读缓冲提示条 -->
-              <div
-                v-if="bufferedBannerText"
-                class="new-events-banner"
-                role="button"
-                tabindex="0"
-                @click="handleFlushBufferedClick"
-              >
-                ↑ {{ bufferedBannerText }}
-              </div>
-
-              <div
-                ref="timelineContainerRef"
-                class="tl-scroll-list"
-                @scroll="handleTimelineScroll"
-              >
-                <div
-                  v-for="ev in eventStream.events"
-                  :key="ev.id"
-                  class="tl-item"
-                  :class="`st-${ev.status}`"
-                >
-                  <div class="tl-item-top">
-                    <span class="tl-mod-pill">[{{ ev.module }}]</span>
-                    <span class="tl-time">{{ formatTs(ev.ts) }}</span>
-                  </div>
-                  <div class="tl-title">{{ ev.title }}</div>
-                  <div v-if="ev.desc" class="tl-desc">{{ ev.desc }}</div>
-
-                  <div v-if="ev.waitReason" class="tl-reason wait">
-                    等待原因：{{ ev.waitReason }}
-                  </div>
-                  <div v-if="ev.errorReason" class="tl-reason err">
-                    异常原因：{{ ev.errorReason }}
-                  </div>
-
-                  <div v-if="(ev.gains || []).length > 0" class="tl-chips">
-                    <span v-for="(g, gIdx) in ev.gains" :key="gIdx" class="tl-gain">
-                      +{{ g.name }}×{{ g.count }}
-                    </span>
-                  </div>
-
-                  <div v-if="(ev.kv || []).length > 0" class="tl-chips">
-                    <span v-for="(kv, kIdx) in ev.kv" :key="kIdx" class="tl-kv">
-                      {{ kv.label }}: {{ kv.value }}
-                    </span>
-                  </div>
-
-                  <div v-if="resolveEventSnapshotUrl(ev)" class="tl-snapshot-box">
-                    <div class="tl-snapshot-actions">
-                      <button
-                        type="button"
-                        class="tl-snapshot-toggle"
-                        @click="toggleEventSnapshotPreview(ev.id)"
-                      >
-                        {{
-                          expandedSnapshotEventIds[ev.id]
-                            ? '收起脱敏现场截图'
-                            : '查看脱敏现场截图'
-                        }}
-                      </button>
-                      <a
-                        :href="resolveEventSnapshotUrl(ev)!"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        class="tl-snapshot-link"
-                      >
-                        新窗口打开
-                      </a>
-                    </div>
-                    <img
-                      v-if="expandedSnapshotEventIds[ev.id]"
-                      :src="resolveEventSnapshotUrl(ev)!"
-                      :alt="`${ev.title} 脱敏现场截图`"
-                      class="tl-snapshot-img"
-                      loading="lazy"
-                    />
-                  </div>
-                </div>
-
-                <div v-if="eventStream.events.length === 0 && !loadingInitial" class="tl-empty">
-                  当前筛选条件下暂无事件记录
-                </div>
-
-                <div v-if="eventStream.hasMore" style="padding-top: 6px">
-                  <a-button
-                    size="small"
-                    type="dashed"
-                    block
-                    :loading="loadingOlder"
-                    @click="loadOlderEventsPage"
-                  >
-                    向下加载更早历史事件
-                  </a-button>
-                </div>
-              </div>
-            </aside>
+            <!-- 右列：按波次组织的执行日志（干了什么 / 耗时 / 异常问题） -->
+            <WaveLogPanel
+              ref="wavePanelRef"
+              :wave-stream="waveStream"
+              :selected-category="selectedCategory"
+              :account-id="activeRole?.id ?? null"
+              :now-ms="effectiveNowMs"
+              :loading-initial="loadingInitial"
+              :loading-older="loadingOlderWaves"
+              @clear-category="handleSelectCategory('全部')"
+              @toggle-issues-only="handleToggleIssuesOnly"
+              @flush-buffered="handleFlushBufferedWavesClick"
+              @load-older="loadOlderWavesPage"
+              @scroll-top-change="(atTop) => (isWaveListAtTop = atTop)"
+            />
           </div>
         </a-spin>
       </main>
@@ -1036,7 +1018,7 @@ onBeforeUnmount(() => {
 
 .logs-split-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 370px;
+  grid-template-columns: minmax(0, 1fr) 430px;
   gap: 16px;
   align-items: start;
 }
@@ -1058,200 +1040,9 @@ onBeforeUnmount(() => {
   gap: 12px;
 }
 
-.timeline-column {
-  position: sticky;
-  top: 104px;
-  background: var(--ss-card, #fcfeff);
-  border: 1px solid var(--ss-border, #d3e3ed);
-  border-radius: 14px;
-  padding: 12px 13px;
-  box-shadow: 0 2px 10px rgba(35, 78, 104, 0.05);
-}
-
-.tl-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  margin-bottom: 8px;
-}
-
-.tl-sub {
-  font-size: 11.5px;
-  color: #6b8192;
-  margin-top: 2px;
-}
-
-.new-events-banner {
-  background: #287eae;
-  color: #fff;
-  padding: 7px 12px;
-  border-radius: 8px;
-  font-size: 12.5px;
-  font-weight: 500;
-  margin-bottom: 8px;
-  cursor: pointer;
-  text-align: center;
-  box-shadow: 0 4px 12px rgba(40, 126, 174, 0.24);
-}
-
-.tl-scroll-list {
-  max-height: calc(100dvh - 195px);
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding-right: 2px;
-}
-
-.tl-item {
-  background: #f9fcfe;
-  border: 1px solid #e1ecf3;
-  border-left: 3px solid #7faac7;
-  border-radius: 8px;
-  padding: 8px 10px;
-  font-size: 12.5px;
-}
-
-.tl-item.st-success {
-  border-left-color: #36b37e;
-}
-
-.tl-item.st-warning,
-.tl-item.st-waiting {
-  border-left-color: #f59e0b;
-}
-
-.tl-item.st-failed {
-  border-left-color: #ef4444;
-}
-
-.tl-item-top {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  font-size: 11.5px;
-}
-
-.tl-mod-pill {
-  color: #1f567c;
-  font-weight: 600;
-}
-
-.tl-time {
-  color: #778d9e;
-}
-
-.tl-title {
-  font-weight: 600;
-  color: #263d4b;
-  margin-top: 3px;
-}
-
-.tl-desc {
-  color: #556c7d;
-  font-size: 12px;
-  margin-top: 2px;
-}
-
-.tl-reason {
-  margin-top: 4px;
-  font-size: 11.5px;
-  padding: 2px 6px;
-  border-radius: 5px;
-}
-
-.tl-reason.wait {
-  background: #fff8eb;
-  color: #9c6008;
-}
-
-.tl-reason.err {
-  background: #fef2f2;
-  color: #b91c1c;
-}
-
-.tl-chips {
-  margin-top: 5px;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
-}
-
-.tl-gain {
-  font-size: 11px;
-  background: #eaf8f0;
-  color: #1f6f4a;
-  padding: 1px 6px;
-  border-radius: 5px;
-}
-
-.tl-kv {
-  font-size: 11px;
-  background: #eef4f8;
-  color: #466075;
-  padding: 1px 6px;
-  border-radius: 5px;
-}
-
-.tl-snapshot-box {
-  margin-top: 6px;
-  padding-top: 5px;
-  border-top: 1px dashed #d5e3ed;
-}
-
-.tl-snapshot-actions {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.tl-snapshot-toggle {
-  border: 1px solid #c5dae8;
-  background: #f0f7fc;
-  color: #1f668c;
-  border-radius: 6px;
-  padding: 2px 8px;
-  font-size: 11.5px;
-  cursor: pointer;
-}
-
-.tl-snapshot-toggle:hover {
-  background: #e2f1fa;
-}
-
-.tl-snapshot-link {
-  font-size: 11.5px;
-  color: #497b96;
-  text-decoration: underline;
-}
-
-.tl-snapshot-img {
-  display: block;
-  margin-top: 6px;
-  max-width: 100%;
-  max-height: 320px;
-  border-radius: 6px;
-  border: 1px solid #d5e3ed;
-  background: #f8fbfd;
-  object-fit: contain;
-}
-
-.tl-empty {
-  text-align: center;
-  padding: 24px 10px;
-  color: #8296a6;
-  font-size: 12.5px;
-}
-
 @media (max-width: 1080px) {
   .logs-split-grid {
     grid-template-columns: 1fr;
-  }
-  .timeline-column {
-    position: static;
-  }
-  .tl-scroll-list {
-    max-height: 460px;
   }
 }
 </style>
