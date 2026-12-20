@@ -229,52 +229,82 @@ class IslandMuseumExploreTask(BaseAutonomousTask):
         raise_if_interrupted(ctx)
         wait_s = post_click_settle_s(ctx)
 
-        # 1. 复归基地标准中心视口（复用装备厂复位安全逻辑，自动消解装备厂绿勾结算层）
-        reset_stage1_equip_camera(
-            ctx,
-            click_fn=safe_click,
-            base_settle=wait_s,
-        )
-
-        # 2. 对角向南偏东平移两次，将博物馆主体稳稳居中于屏幕安全区
-        map_frame = pan_to_museum_building(ctx, settle_s=wait_s)
-        building_pt = locate_museum_building_click_point(ctx, map_frame)
-
-        # 3. 点击博物馆建筑进展厅（首击命中建筑主体；若遇气泡或拖拽偏移，依次补点左右抗漂移备选点）
+        # 1–3. 复归装备厂标准视口（与家园工坊居民需求入口严格隔离）→ 东南平移定位博物馆 → 点建筑进展厅
+        # 实机若遇拖移惯性漂移或误触气泡，先清理异常面板并在首轮未进馆时自动重新复位重拖 1 次。
         hall_frame: CapturedFrame | None = None
         hall_verified = False
         hall_text = ""
-        candidate_pts: tuple[tuple[float, float], ...] = (
-            building_pt,
-            *MUSEUM_BUILDING_FALLBACK_PTS,
-        )
-        for attempt, click_pt in enumerate(candidate_pts):
+        max_pan_rounds = 2 if wait_s > 0.0 else 1
+        for pan_round in range(max_pan_rounds):
             raise_if_interrupted(ctx)
-            safe_click(
+            reset_stage1_equip_camera(
                 ctx,
-                click_pt[0],
-                click_pt[1],
-                label=(
-                    "museum:open_building"
-                    if attempt == 0
-                    else f"museum:open_building_retry_{attempt}"
-                ),
-                safe_radius_px=8.0,
-                settle_s=max(0.8, wait_s) if wait_s > 0.0 else 0.0,
+                click_fn=safe_click,
+                base_settle=wait_s,
             )
-            hall_frame = capture_frame(ctx)
-            hall_verified, hall_text = is_museum_hall_frame(ctx, hall_frame)
+            map_frame = pan_to_museum_building(ctx, settle_s=wait_s)
+            building_pt = locate_museum_building_click_point(ctx, map_frame)
+
+            candidate_pts: list[tuple[float, float]] = [building_pt]
+            for fb_pt in MUSEUM_BUILDING_FALLBACK_PTS:
+                if all(
+                    abs(fb_pt[0] - ex[0]) > 14.0 or abs(fb_pt[1] - ex[1]) > 14.0
+                    for ex in candidate_pts
+                ):
+                    candidate_pts.append(fb_pt)
+
+            for attempt, click_pt in enumerate(candidate_pts):
+                raise_if_interrupted(ctx)
+                safe_click(
+                    ctx,
+                    click_pt[0],
+                    click_pt[1],
+                    label=(
+                        "museum:open_building"
+                        if (pan_round == 0 and attempt == 0)
+                        else f"museum:open_building_retry_{pan_round}_{attempt}"
+                    ),
+                    safe_radius_px=8.0,
+                    settle_s=max(0.8, wait_s) if wait_s > 0.0 else 0.0,
+                )
+                hall_frame = capture_frame(ctx)
+                hall_verified, hall_text = is_museum_hall_frame(ctx, hall_frame)
+                if hall_verified:
+                    break
+                # 若已直达探险寻宝面板，直接短路
+                direct_ok, direct_text = is_museum_explore_panel_frame(ctx, hall_frame)
+                if direct_ok:
+                    return EntryVerificationResult.ok(
+                        target_name="博物馆探险寻宝",
+                        ocr_summary=direct_text,
+                        frame_id=hall_frame.frame_id,
+                        panel_session={"explore_frame": hall_frame},
+                    )
+                # 误触其他无关面板/浮层时先安全退回基地，再试下一个备选点
+                if wait_s > 0.0 and not is_clean_hud_frame(ctx, hall_frame):
+                    ports = ctx.ports
+                    has_red_back = False
+                    if ports is not None:
+                        try:
+                            has_red_back = bool(
+                                ports.vision.check_clean_hud(hall_frame.frame_bgr).has_red_back_button
+                            )
+                        except RuntimeError:
+                            has_red_back = False
+                    if has_red_back:
+                        click_museum_red_back(
+                            ctx,
+                            label=f"museum:recover_misclick_back_{pan_round}_{attempt}",
+                            settle_s=max(0.55, wait_s),
+                        )
+                    else:
+                        dismiss_museum_modal_if_open(
+                            ctx,
+                            label=f"museum:recover_misclick_dismiss_{pan_round}_{attempt}",
+                            settle_s=max(0.45, wait_s),
+                        )
             if hall_verified:
                 break
-            # 若已直达探险寻宝面板，直接短路
-            direct_ok, direct_text = is_museum_explore_panel_frame(ctx, hall_frame)
-            if direct_ok:
-                return EntryVerificationResult.ok(
-                    target_name="博物馆探险寻宝",
-                    ocr_summary=direct_text,
-                    frame_id=hall_frame.frame_id,
-                    panel_session={"explore_frame": hall_frame},
-                )
 
         if not hall_verified or hall_frame is None:
             return EntryVerificationResult.failed(
