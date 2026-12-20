@@ -3,6 +3,10 @@ import { computed, ref, watch } from 'vue'
 import { message } from 'ant-design-vue'
 import { configShareApi } from '../../api/configShareApi'
 import {
+  buildHumanReadableShareDiff,
+  formatHumanCatalogKeyLabel,
+} from '../../engine/configDisplayDomain'
+import {
   ALL_SHARE_TAB_KEYS,
   SHARE_SECTION_DEFINITIONS,
   buildFriendlyShareCopyText,
@@ -12,6 +16,7 @@ import {
   summarizeBatchExecute,
   summarizeBatchPreview,
   type BatchPatchExecuteResponse,
+  type BatchPatchPreviewItem,
   type BatchPatchPreviewResponse,
   type ShareExportResponse,
   type SharePreviewResponse,
@@ -88,12 +93,20 @@ const selectableBatchTargets = computed(() => {
 const importInputKind = computed(() => detectShareInputKind(importText.value))
 const batchInputKind = computed(() => detectShareInputKind(batchShareText.value))
 
+const singlePreviewDiffView = computed(() =>
+  buildHumanReadableShareDiff(singlePreview.value?.groups)
+)
+
 const batchPreviewSummary = computed(() =>
   batchPreview.value ? summarizeBatchPreview(batchPreview.value) : null
 )
 const batchExecSummary = computed(() =>
   batchExecResult.value ? summarizeBatchExecute(batchExecResult.value) : null
 )
+
+function getBatchItemDiffView(item: BatchPatchPreviewItem) {
+  return buildHumanReadableShareDiff(item.groups)
+}
 
 watch(
   () => props.open,
@@ -388,7 +401,7 @@ function toggleBatchAccountExpand(accountId: number) {
               : `配置分享码 (fkssj1.) · JSON 导入导出 · 跨角色批量同步`
           }}
         </span>
-        <a-tag color="blue">纯离线永久不过期 · 强制剥离 proxy 与引擎绑定</a-tag>
+        <a-tag color="blue">纯离线永久不过期 · 自动剔除私有代理与引擎绑定</a-tag>
       </div>
     </template>
 
@@ -399,7 +412,7 @@ function toggleBatchAccountExpand(accountId: number) {
           <a-alert
             type="info"
             show-icon
-            message="支持勾选 1~9 个玩法页签生成紧凑 fkssj1. 稀疏差异配置分享码或可读 JSON 文件，导出时自动物理剥离角色私有 proxy 字段与本机 engine_binding。"
+            message="支持勾选 1~9 个玩法页签生成紧凑 fkssj1. 配置分享码或可读 JSON 文件，导出时自动剔除角色私有代理配置与本机运行引擎绑定。"
           />
 
           <div class="share-card">
@@ -481,9 +494,10 @@ function toggleBatchAccountExpand(accountId: number) {
 
             <div
               v-if="exportResult.strippedPaths.length > 0"
+              :data-stripped-paths="exportResult.strippedPaths.join(',')"
               style="margin-top: 8px; font-size: 12px; color: #64748b"
             >
-              已自动物理剥离私有/敏感路径：{{ exportResult.strippedPaths.join('、') }}
+              已自动剔除 {{ exportResult.strippedPaths.length }} 项私有代理或本机引擎绑定配置
             </div>
           </div>
         </div>
@@ -600,15 +614,15 @@ function toggleBatchAccountExpand(accountId: number) {
               type="info"
               show-icon
               style="margin-bottom: 8px"
-              :message="`已自动剥离 ${singlePreview.strippedPaths.length} 项私有/敏感路径（保留本角色原私有配置）：${singlePreview.strippedPaths.join('、')}`"
+              :message="`已自动剔除 ${singlePreview.strippedPaths.length} 项私有代理或本机引擎绑定配置（保留本角色原有设置）`"
             />
             <a-alert
               v-if="singlePreview.unknownCatalogRefs.length > 0"
               type="warning"
               show-icon
               style="margin-bottom: 8px"
-              :message="`检测到 ${singlePreview.unknownCatalogRefs.length} 项本地候选词典未收录实体 ID（已原样无损保留）：${singlePreview.unknownCatalogRefs
-                .map((r) => `${r.value} (${r.catalogKey})`)
+              :message="`检测到 ${singlePreview.unknownCatalogRefs.length} 项本地候选词典未收录实体编号（已原样无损保留）：${singlePreview.unknownCatalogRefs
+                .map((r) => `${r.value}（${formatHumanCatalogKeyLabel(r.catalogKey)}）`)
                 .join('、')}`"
             />
             <a-alert
@@ -616,9 +630,7 @@ function toggleBatchAccountExpand(accountId: number) {
               type="warning"
               show-icon
               style="margin-bottom: 8px"
-              :message="`已忽略 ${singlePreview.ignoredPaths.length} 项范围外或非白名单路径：${singlePreview.ignoredPaths.slice(0, 8).join('、')}${
-                singlePreview.ignoredPaths.length > 8 ? ' 等' : ''
-              }`"
+              :message="`已自动忽略 ${singlePreview.ignoredPaths.length} 项不在本次导入范围或不受支持的底层配置`"
             />
 
             <div
@@ -630,17 +642,21 @@ function toggleBatchAccountExpand(accountId: number) {
 
             <div v-else class="diff-groups-scroll">
               <div
-                v-for="grp in singlePreview.groups"
+                v-for="grp in singlePreviewDiffView.visibleGroups"
                 :key="`${grp.tabKey}::${grp.sectionLabel}`"
                 class="diff-group-box"
               >
                 <div class="diff-group-title">
                   {{ grp.tabLabel }} › {{ grp.sectionLabel }}（{{ grp.changes.length }} 项）
                 </div>
-                <div v-for="ch in grp.changes" :key="ch.path" class="diff-row">
+                <div
+                  v-for="ch in grp.changes"
+                  :key="ch.path"
+                  class="diff-row"
+                  :data-field-path="ch.path"
+                >
                   <div class="diff-label">
-                    <span>{{ ch.label }}</span>
-                    <code class="diff-path">{{ ch.path }}</code>
+                    <span>{{ ch.breadcrumb }}</span>
                     <a-tag v-if="ch.isResetToDefault" color="cyan" style="margin: 0">
                       复位默认
                     </a-tag>
@@ -650,6 +666,21 @@ function toggleBatchAccountExpand(accountId: number) {
                     <span class="diff-arrow">→</span>
                     <span class="diff-new">{{ ch.newText }}</span>
                   </div>
+                </div>
+              </div>
+
+              <div
+                v-if="singlePreviewDiffView.compatChangeCount > 0"
+                class="diff-group-box diff-compat-box"
+                :data-compat-count="singlePreviewDiffView.compatChangeCount"
+              >
+                <div class="diff-row">
+                  <div class="diff-label">
+                    <strong>
+                      底层兼容配置变更（共 {{ singlePreviewDiffView.compatChangeCount }} 项）
+                    </strong>
+                  </div>
+                  <span class="diff-compat-note">由系统自动同步维护，无需手动调整</span>
                 </div>
               </div>
             </div>
@@ -732,7 +763,7 @@ function toggleBatchAccountExpand(accountId: number) {
                   <a-tag v-else color="default">待输入</a-tag>
                 </span>
                 <span style="font-size: 12px; color: #64748b">
-                  合并语义：先将所选页签重置为标准默认树，再叠加差异（未选页签保持原样）
+                  合并规则：先将所选页签重置为默认配置，再叠加导入差异（未选页签保持原样）
                 </span>
               </div>
             </template>
@@ -867,18 +898,37 @@ function toggleBatchAccountExpand(accountId: number) {
                   style="margin-top: 8px; max-height: 180px"
                 >
                   <div
-                    v-for="grp in item.groups"
+                    v-for="grp in getBatchItemDiffView(item).visibleGroups"
                     :key="`${item.accountId}-${grp.tabKey}-${grp.sectionLabel}`"
                     class="diff-group-box"
                   >
                     <div class="diff-group-title">{{ grp.tabLabel }} › {{ grp.sectionLabel }}</div>
-                    <div v-for="ch in grp.changes" :key="ch.path" class="diff-row">
-                      <span class="diff-label">{{ ch.label }}</span>
+                    <div
+                      v-for="ch in grp.changes"
+                      :key="ch.path"
+                      class="diff-row"
+                      :data-field-path="ch.path"
+                    >
+                      <span class="diff-label">{{ ch.breadcrumb }}</span>
                       <div class="diff-values">
                         <span class="diff-old">{{ ch.oldText }}</span>
                         <span class="diff-arrow">→</span>
                         <span class="diff-new">{{ ch.newText }}</span>
                       </div>
+                    </div>
+                  </div>
+                  <div
+                    v-if="getBatchItemDiffView(item).compatChangeCount > 0"
+                    class="diff-group-box diff-compat-box"
+                    :data-compat-count="getBatchItemDiffView(item).compatChangeCount"
+                  >
+                    <div class="diff-row">
+                      <span class="diff-label">
+                        <strong>
+                          底层兼容配置变更（共 {{ getBatchItemDiffView(item).compatChangeCount }} 项）
+                        </strong>
+                      </span>
+                      <span class="diff-compat-note">由系统自动同步维护，无需手动调整</span>
                     </div>
                   </div>
                 </div>
@@ -1025,12 +1075,14 @@ function toggleBatchAccountExpand(accountId: number) {
   flex-wrap: wrap;
 }
 
-.diff-path {
-  font-size: 11px;
+.diff-compat-box {
+  background: #f8fafc;
+  border-style: dashed;
+}
+
+.diff-compat-note {
+  font-size: 12px;
   color: #64748b;
-  background: #f1f5f9;
-  padding: 1px 5px;
-  border-radius: 4px;
 }
 
 .diff-values {

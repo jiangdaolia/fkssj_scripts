@@ -44,9 +44,9 @@ const cityOptions = computed(() => {
 })
 
 const ROLE_OPTIONS = [
-  { value: 'attack', label: '进攻 (attack)' },
-  { value: 'defend', label: '驻防 (defend)' },
-  { value: 'assemble', label: '跟随集结 (assemble)' },
+  { value: 'attack', label: '进攻' },
+  { value: 'defend', label: '驻防' },
+  { value: 'assemble', label: '跟随集结' },
 ]
 
 const TARGET_MODE_OPTIONS = [
@@ -152,7 +152,7 @@ function removeOrder(idx: number) {
 
     <div v-if="!hasOrdersKey" class="cw-legacy-banner">
       <span>
-        当前存档尚未启用新版 `orders` 指令列表（沿用旧版定点/角色兼容字段）。
+        当前存档尚未启用新版有序战术指令列表（沿用旧版定点与职责配置）。
       </span>
       <a-button size="small" type="primary" @click="upgradeLegacyToOrders">
         一键升级为新版指令列表
@@ -160,7 +160,7 @@ function removeOrder(idx: number) {
     </div>
 
     <div v-else-if="ordersList.length === 0" class="cw-empty-orders">
-      本舰队当前无城市指令（<code>orders: []</code>，显式代表本舰队不自动派兵，不回退旧版字段）。
+      本舰队当前未配置城市指令，执行引擎不会自动派遣本舰队，也不会回退到旧版配置。
     </div>
 
     <div v-else class="cw-order-cards">

@@ -188,7 +188,7 @@ function handleThresholdChange(heroIdx: number, attrId: number, val: number | nu
       </span>
     </div>
 
-    <!-- 实时 @supplyRetained 派生展示与 null 扩权高危警示 -->
+    <!-- 实时保留属性摘要与全属性保留警示 -->
     <div
       class="sp-retained-banner"
       :class="{ 'is-warning': retainedState.isExpandAllWarning }"
@@ -196,12 +196,12 @@ function handleThresholdChange(heroIdx: number, attrId: number, val: number | nu
       <template v-if="retainedState.isExpandAllWarning">
         <strong>⚠️ 自动合成将保留全部属性</strong>
         <span style="font-size: 12px">
-          （派生值 <code>@supplyRetained = null</code>：当前英雄名单为空，或存在未限定任何属性的英雄）
+          （当前英雄名单为空，或存在未限定任何属性的英雄，自动合成将保留全部属性）
         </span>
       </template>
       <template v-else>
         <span style="font-size: 12px; font-weight: 600; color: #155e75">
-          实时派生保留属性并集 (@supplyRetained，共 {{ retainedState.retainedItems.length }} 项)：
+          自动合成将保留的属性（共 {{ retainedState.retainedItems.length }} 项）：
         </span>
         <a-tag
           v-for="item in retainedState.retainedItems"

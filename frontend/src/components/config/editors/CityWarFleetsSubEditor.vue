@@ -43,6 +43,35 @@ const scenarioId = computed<number>(() =>
 const baseCityOptions = computed(() => getCityOptionsForScenario(props.catalog, scenarioId.value))
 const knownCityIdSet = computed(() => new Set(baseCityOptions.value.map((c) => c.value)))
 
+const ROLE_DISPLAY_LABELS: Record<string, string> = {
+  attack: '进攻',
+  defend: '驻防',
+  assemble: '跟随集结',
+  goto: '定点前往',
+}
+
+const TARGET_MODE_DISPLAY_LABELS: Record<string, string> = {
+  conditions: '按条件选城',
+  cities: '指定城池',
+  follow: '跟随玩家',
+}
+
+const roleSelectOptions = CITY_WAR_ROLES.map((item) => ({
+  value: item.value,
+  label: ROLE_DISPLAY_LABELS[item.value] || item.label,
+}))
+
+const targetModeSelectOptions = CITY_WAR_TARGET_MODES.map((item) => ({
+  value: item.value,
+  label: TARGET_MODE_DISPLAY_LABELS[item.value] || item.label,
+}))
+
+const legacyRolesText = computed(() => {
+  const rawRoles = Array.isArray(fleetObj.value.roles) ? fleetObj.value.roles : []
+  if (rawRoles.length === 0) return '无'
+  return rawRoles.map((r: unknown) => ROLE_DISPLAY_LABELS[String(r)] || String(r)).join('、')
+})
+
 const customCityInput = reactive<Record<string, number | null>>({})
 
 const fleetUnknownRefs = computed(() =>
@@ -150,13 +179,13 @@ function handleRemoveOrder(idx: number) {
       </div>
     </div>
 
-    <!-- 状态 1：历史存档缺失 orders 键，提供一键升级按钮 -->
+    <!-- 状态 1：历史存档缺失新版指令列表，提供一键升级按钮 -->
     <div v-if="lifecycleState === 'legacy_missing_orders'" class="cw-legacy-alert">
       <div>
-        <strong>⚠️ 检测到历史存档尚未启用新版 `orders` 指令列表</strong>
+        <strong>⚠️ 检测到历史存档尚未启用新版有序指令列表</strong>
         <div style="font-size: 12px; margin-top: 2px">
-          当前兼容读取旧字段（角色：{{ (fleetObj.roles || []).join(',') || '无' }}，定点城池 ID：{{
-            fleetObj.gotoCityId || 0
+          当前仍沿用旧版舰队配置（职责：{{ legacyRolesText }}，定点城池编号：{{
+            fleetObj.gotoCityId || '未指定'
           }}）。点击右侧按钮可一键无损升级为新版有序指令卡。
         </div>
       </div>
@@ -165,12 +194,11 @@ function handleRemoveOrder(idx: number) {
       </a-button>
     </div>
 
-    <!-- 状态 2：显式 orders: [] 空数组，绝不静默回退旧字段 -->
+    <!-- 状态 2：显式空指令列表，不自动派兵且不回退旧版配置 -->
     <div v-else-if="lifecycleState === 'explicit_no_dispatch'" class="cw-no-dispatch-box">
       <strong>🛑 本舰队不自动派兵</strong>
       <span style="font-size: 12px; color: #497b96">
-        （当前已显式设定 <code>orders: []</code> 空指令列表，执行引擎不会自动派遣本舰队，且绝不回退旧版
-        <code>roles / gotoCityId</code> 字段。）
+        （本舰队当前未配置城市指令，执行引擎不会自动派遣本舰队，也不会回退到旧版配置。）
       </span>
     </div>
 
@@ -184,14 +212,14 @@ function handleRemoveOrder(idx: number) {
               :value="ord.role"
               size="small"
               style="width: 170px"
-              :options="CITY_WAR_ROLES"
+              :options="roleSelectOptions"
               @change="(v: any) => handlePatchOrder(idx, { role: v })"
             />
             <a-select
               :value="ord.targetMode"
               size="small"
               style="width: 176px"
-              :options="CITY_WAR_TARGET_MODES"
+              :options="targetModeSelectOptions"
               @change="(v: any) => handlePatchOrder(idx, { targetMode: v })"
             />
           </div>
