@@ -776,11 +776,13 @@ async def test_factory_prev_arrow_default_bubble_retry_green_grid_ledger_row3_sc
     row_y2s = [1086, 1234]
     queue_xs = [46, 184, 322, 460, 598, 736]
 
-    def _build_synthetic_seed_factory_frame(*, scrolled: bool) -> np.ndarray:
+    def _build_synthetic_seed_factory_frame(
+        *, scrolled: bool, empty_queue: bool = False
+    ) -> np.ndarray:
         frame = np.full((REF_WIN_H, REF_WIN_W, 3), (75, 40, 35), dtype=np.uint8)
         _paste_ui_anchor(frame, tpl_store, "red_back_btn")
-        # 6 个队列槽（浅灰蓝底色）：前 3 槽在产 [slot_idx=3 番茄种子, slot_idx=2 土豆种子, slot_idx=2 土豆种子]，后 3 槽空闲
-        queued_slots = [3, 2, 2, None, None, None]
+        # 6 个队列槽（浅灰蓝底色）：阶段 1 前 3 槽在产 [番茄种子, 土豆种子, 土豆种子]；阶段 4 队列已到期清空
+        queued_slots = [None] * 6 if empty_queue else [3, 2, 2, None, None, None]
         for q_i, sx in enumerate(queue_xs):
             slot_box = np.full((104, 108, 3), (238, 230, 228), dtype=np.uint8)
             if queued_slots[q_i] is not None:
@@ -819,6 +821,12 @@ async def test_factory_prev_arrow_default_bubble_retry_green_grid_ledger_row3_sc
 
     seed_panel_top = _build_synthetic_seed_factory_frame(scrolled=False)
     seed_panel_scrolled = _build_synthetic_seed_factory_frame(scrolled=True)
+    seed_panel_top_empty = _build_synthetic_seed_factory_frame(
+        scrolled=False, empty_queue=True
+    )
+    seed_panel_scrolled_empty = _build_synthetic_seed_factory_frame(
+        scrolled=True, empty_queue=True
+    )
 
     # 模拟：
     # - 阶段 1 首击金属厂 (680,1220) 第 1 下收气泡停在主界面（标题为空），第 2 下仍空 -> 自动切选种厂备选入口成功进入「选种厂 11级」；
@@ -847,7 +855,12 @@ async def test_factory_prev_arrow_default_bubble_retry_green_grid_ledger_row3_sc
         base = orig_capture()
         if not ui["in_panel"]:
             return base
-        panel_img = seed_panel_scrolled if ui["scrolled"] else seed_panel_top
+        if ui["phase"] == "s4":
+            panel_img = (
+                seed_panel_scrolled_empty if ui["scrolled"] else seed_panel_top_empty
+            )
+        else:
+            panel_img = seed_panel_scrolled if ui["scrolled"] else seed_panel_top
         return type(base)(
             frame_bgr=panel_img,
             timestamp_s=base.timestamp_s,
@@ -999,7 +1012,10 @@ async def test_factory_prev_arrow_default_bubble_retry_green_grid_ledger_row3_sc
     assert any("factory_prev_arrow" in lbl for lbl in s1_labels)
     assert not any("factory_next_arrow" in lbl for lbl in s1_labels)
 
-    # --- 第 2 趟（含刚性种子缺口）：首击收气泡自动补点第 2 下进入面板 + 排产 slot 11 (花菜种子) 先上滑再点选生产 ---
+    # --- 第 2 趟（含刚性种子缺口）：推进时钟待第 1 趟队列到期清空（新一波刷新波次快照） -> 首击收气泡自动补点第 2 下进入面板 + 排产 slot 11 (花菜种子) 先上滑再点选生产 ---
+    bundle.clock.advance(7200.0)
+    ctx.fact_store.invalidate_fact(FACT_FACTORY_SNAPSHOT)
+    ctx.set_module_output("island.factory:produce", None)
     ui["phase"] = "s4"
     ledger.observe_live_stock("绿洲原种", 50_000)
     seed_mod.seed(ledger, {"花菜种子": seed_snap.stock["花菜种子"] + 1})

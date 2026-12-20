@@ -1330,7 +1330,8 @@ async def test_island_factory_pass2_instant_gap_idle_throttle_10_slot_reserve_sp
         sw_res.long_idle_queued.get("淡水", 0)
         + sw_res.long_mandatory_queued.get("淡水", 0)
     ) >= 1
-    assert pass2_bldgs["选种厂"].long_idle_queued == {"小麦种子": 2}
+    # 遵循 ADR-0024 <= 5 分钟封顶：小麦种子单件 30 分钟 (> 5 分钟) 空厂仅排 1 槽即停
+    assert pass2_bldgs["选种厂"].long_idle_queued == {"小麦种子": 1}
     assert set(pass2_bldgs["兵工厂"].long_idle_queued.keys()) <= {"耐火砖"}
 
     # 5) 「工厂」卡片投影：严禁伪造 endsAt，包含净需求缺口表与当日实测秒产清单表

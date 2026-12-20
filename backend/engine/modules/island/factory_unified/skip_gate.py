@@ -13,6 +13,9 @@ from backend.engine.factory_production_planner import (
 )
 from backend.engine.factory_progress_ledger import (
     AccountFactoryProgressState,
+    DEFAULT_MIN_BATCH_DURATION_S,
+    decay_slot1_remaining_s,
+    estimate_queue_known_remaining_s,
     should_skip_factory_visit,
 )
 from backend.engine.pipeline_types import FactoryBuildingSnapshot
@@ -211,6 +214,34 @@ def _has_special_building_pending_work(
                 and ctx.recipes.get(k) is not None
                 and ctx.recipes[k].building_official == "选种厂"
             }
+            _, _, eff_inst_sf = fac._resolve_effective_instant_items(ctx)
+            fac._enrich_instant_items_from_daily_fac(ctx, state, eff_inst_sf)
+            sf_existing_slots: tuple[str, ...] = ()
+            sf_slot1_rem_s: float | None = None
+            if bldg_dyn is not None and bldg_dyn.queue_slots:
+                sf_existing_slots = tuple(bldg_dyn.queue_slots)
+                sf_slot1_rem_s = decay_slot1_remaining_s(bldg_dyn, now_ms)
+            elif bldg_snap is not None and (bldg_snap.in_progress or bldg_snap.queue_occupied > 0):
+                expanded_sf: list[str] = []
+                for it_k, cnt_v in bldg_snap.in_progress.items():
+                    expanded_sf.extend([str(it_k)] * max(0, int(cnt_v)))
+                while len(expanded_sf) < max(0, int(bldg_snap.queue_occupied)):
+                    expanded_sf.append("__unknown__")
+                sf_existing_slots = tuple(expanded_sf)
+            sf_occ = len(sf_existing_slots)
+            if sf_occ > 0:
+                sf_rem_s, sf_has_unknown = estimate_queue_known_remaining_s(
+                    queue_slots=sf_existing_slots,
+                    slot1_remaining_s=sf_slot1_rem_s,
+                    daily=state.daily,
+                    permanent_instant_items=eff_inst_sf,
+                    recipes=ctx.recipes,
+                )
+            else:
+                sf_rem_s, sf_has_unknown = 0.0, False
+            sf_queue_empty = sf_occ == 0 and free_slots >= (
+                bldg_dyn.queue_capacity if bldg_dyn is not None else 6
+            )
             seed_plan = fac.build_seed_factory_three_tier_plan(
                 ctx,
                 seed_stock=free_inv,
@@ -218,6 +249,14 @@ def _has_special_building_pending_work(
                 farm_seed_demands=farm_seed_demands,
                 factory_seed_gaps=seed_gaps,
                 unlocked_seeds=unlocked_seeds,
+                max_queue_slots=free_slots,
+                instant_seeds=eff_inst_sf,
+                is_queue_empty=sf_queue_empty,
+                available_oasis=free_inv.get("绿洲原种"),
+                max_batch_seconds=DEFAULT_MIN_BATCH_DURATION_S,
+                initial_occupied_slots=sf_occ,
+                initial_accumulated_s=sf_rem_s,
+                initial_has_unknown_slot=sf_has_unknown,
             )
             if any(entry.quantity > 0 for entry in seed_plan.entries):
                 # 若已观测到绿洲原种库存，进一步过滤全计划均缺绿洲原种的场景，防止 0 点击门禁被无法生产的缺料计划阻断

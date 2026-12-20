@@ -911,8 +911,8 @@ async def test_e2e_path_a_console_managed_idle_fill_to_dual_full_quiescence(
             # 玉米（240 差 10=2 块）与番茄（240 差 10=2 块）在 4 块空地上均衡精准混种（各 2 块，绝不超播！）
             assert sim.planted_history.count("玉米") == 2
             assert sim.planted_history.count("番茄") == 2
-            # 选种厂第一波 6 槽优先第二层喂饱缺种的土豆（土豆种子=0，待播 3 块），随后第三层补满其余种子
-            assert sim.seed_queued_history[:3] == ["土豆种子", "土豆种子", "土豆种子"]
+            # 选种厂遵循 ADR-0024 <= 5 分钟封顶：土豆种子(30 分钟 > 5 分钟)在第二层优先喂田，单波空厂仅排 1 槽即停
+            assert sim.seed_queued_history == ["土豆种子"]
             # 「工厂」卡片完整投射选种厂模式与三层排产明细表
             fac_card_w1 = snap1["modules"]["工厂"]
             assert any(
@@ -929,7 +929,7 @@ async def test_e2e_path_a_console_managed_idle_fill_to_dual_full_quiescence(
             # --- 持续多波次自然滚满（零加速）至「农作物全部满仓 + 全部已解锁种子 50/50」双满仓稳态 ---
             # 先把其余种子调至即将满仓的尾部，加速多波滚满收敛测试
             sim.seed_stock["土豆种子"] = 47
-            for _wave in range(6):
+            for _wave in range(20):
                 sim.advance_growth_and_seed_queue(advance_ms=3_600_000)
                 assert await real_engine.step_duty_cycle(aid) == "cycled"
                 all_crops_full = all(
@@ -1118,10 +1118,10 @@ async def test_e2e_path_b_sudden_order_p1_inheritance_preemption_and_fallback_to
             assert produce_p1_snaps, "缺种突发贸易订单未将 island.factory:produce 抬升至 P1 继承态"
             assert "贸易" in str(replant_p1_snaps[0]["inheritedFrom"])
             assert "贸易" in str(produce_p1_snaps[0]["inheritedFrom"])
-            # 选种厂第一层刚性请求把番茄种子排在最先制种
-            assert sim.seed_queued_history[:2] == ["番茄种子", "番茄种子"]
+            # 选种厂第一层刚性请求把番茄种子排在最先制种（遵循 ADR-0024 <= 5 分钟封顶：40 分钟种子单波仅排 1 槽）
+            assert sim.seed_queued_history == ["番茄种子"]
 
-            # Wave 2：自然生长/制种完成（领取番茄种子×2），即使玉米也未满仓，农田按 P1 刚性请求把番茄排最先播种！
+            # Wave 1b：第 1 颗番茄种子成熟领取后再排第 2 颗番茄种子，确保两波内积齐 2 颗种子
             sim.advance_growth_and_seed_queue(advance_ms=3_600_000)
             # 先收回已成熟的玉米确保本轮有充足空地观察混种先后顺序
             sim.empty_plots = 4
@@ -1132,7 +1132,8 @@ async def test_e2e_path_b_sudden_order_p1_inheritance_preemption_and_fallback_to
             observed_scheduler_snaps.clear()
             assert await real_engine.step_duty_cycle(aid) == "cycled"
             w2_planted = sim.planted_history[planted_before_w2:]
-            assert w2_planted[:2] == ["番茄", "番茄"], f"刚性请求作物番茄未排最先：{w2_planted}"
+            # 本波领出第 1 颗番茄种子后立即播下番茄，同时选种厂继续按 P1 排第 2 颗番茄种子
+            assert "番茄" in w2_planted, f"刚性请求作物番茄未在领种后立即播种：{w2_planted}"
             # 仍在等待番茄交付前，Wave 2 中同样经 evt-state.scheduler 记录到 P1 继承
             assert any(
                 t.get("taskId") == "island.farm:replant"
@@ -1141,6 +1142,10 @@ async def test_e2e_path_b_sudden_order_p1_inheritance_preemption_and_fallback_to
                 for snap in observed_scheduler_snaps
                 for t in snap.get("tasks", [])
             )
+
+            # Wave 2b：第 2 颗番茄种子成熟并播下（+5 -> 合计成熟 10 颗番茄）
+            sim.advance_growth_and_seed_queue(advance_ms=3_600_000)
+            assert await real_engine.step_duty_cycle(aid) == "cycled"
 
             # Wave 3：番茄成熟收割 (+10) -> 贸易泊位 1 立即装满发船并清零外部缺口 -> farm:replant 自动回落 P3！
             sim.advance_growth_and_seed_queue(advance_ms=3_600_000)
@@ -1162,7 +1167,7 @@ async def test_e2e_path_b_sudden_order_p1_inheritance_preemption_and_fallback_to
             # 继续多波次自然滚满（在 P3 重新补回番茄与全部种子至双满仓静默稳态）
             sim.crop_stock["番茄"] = 245
             sim.seed_stock["番茄种子"] = 48
-            for _ in range(5):
+            for _ in range(12):
                 sim.advance_growth_and_seed_queue(advance_ms=3_600_000)
                 assert await real_engine.step_duty_cycle(aid) == "cycled"
                 if (
@@ -1507,8 +1512,8 @@ async def test_e2e_path_d_dual_state_fault_tolerance_preemption_and_global_safet
             await client.post(f"/api/game-accounts/{aid}/start", json={})
 
             assert await real_engine.step_duty_cycle(aid) == "cycled"
-            # 保护绿洲原种：只补小麦种子 6-4=2 颗，绝不补玉米种子，也绝不盲补至 50/60
-            assert sim_dual.seed_queued_history == ["小麦种子", "小麦种子"]
+            # 保护绿洲原种 + ADR-0024 <= 5 分钟封顶：单波仅排 1 颗小麦种子（30 分钟 > 5 分钟），绝不补玉米种子，也绝不盲补至 50/60
+            assert sim_dual.seed_queued_history == ["小麦种子"]
             snap_prot = (await client.get(f"/api/game-accounts/evt-state?id={aid}")).json()["data"]
             assert any(
                 kv["label"] == "选种厂模式" and kv["value"] == "dual_track_protected"
@@ -1529,10 +1534,21 @@ async def test_e2e_path_d_dual_state_fault_tolerance_preemption_and_global_safet
                 keep_stock=80,
             )
             await client.put(f"/api/game-accounts/{aid}/config", json={"desiredConfig": cfg_open})
-            assert await real_engine.step_duty_cycle(aid) == "cycled"
-            # 实测动态上限 60：玉米 57->60 (+3)，小麦 58->60 (+2)，共入队 5 槽（超过默认 50！）
-            assert sim_dual.seed_queued_history.count("玉米种子") == 3
-            assert sim_dual.seed_queued_history.count("小麦种子") == 2
+            for _ in range(10):
+                assert await real_engine.step_duty_cycle(aid) == "cycled"
+                sim_dual.advance_growth_and_seed_queue(advance_ms=3_600_000)
+                if (
+                    sim_dual.seed_stock["玉米种子"] >= 60
+                    and sim_dual.seed_stock["小麦种子"] >= 60
+                    and not sim_dual.seed_queue
+                    and not sim_dual.claimable_seeds
+                ):
+                    break
+            # 实测动态上限 60：玉米 57->60、小麦 58->60，多波自然滚满至 60/60（突破默认 50 上限！）
+            assert sim_dual.seed_stock["玉米种子"] == 60
+            assert sim_dual.seed_stock["小麦种子"] == 60
+            assert sim_dual.seed_queued_history.count("玉米种子") >= 3
+            assert sim_dual.seed_queued_history.count("小麦种子") >= 2
             snap_open = (await client.get(f"/api/game-accounts/evt-state?id={aid}")).json()["data"]
             assert any(
                 kv["label"] == "选种厂模式" and kv["value"] == "regular_restock"
