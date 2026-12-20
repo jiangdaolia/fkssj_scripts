@@ -10,6 +10,7 @@ import pytest
 from backend.app import create_app
 from backend.engine.capabilities import (
     DEFAULT_25_CARD_MODULES,
+    extract_engine_implemented_config_paths,
     resolve_account_capabilities,
 )
 from backend.engine.core.contracts import (
@@ -523,3 +524,114 @@ def test_subset_engine_and_raw_caps_dict_never_produce_false_greens(tmp_path: Pa
     assert by_dict["fields"]["island.building.build"] == "unimplemented"
     assert by_dict["sections"]["island:建筑"] == "partial"
     assert by_dict["logCards"]["建筑"] == "partial"
+
+
+def test_extract_engine_implemented_config_paths_preserves_explicit_empty_set() -> None:
+    """单一 helper 必须严格区分无方法/返回 None 与显式空集 frozenset()/set()/()，绝不把显式空集吞成 None。"""
+
+    class _NoMethodEngine:
+        pass
+
+    class _NoneEngine:
+        def get_implemented_config_paths(self):
+            return None
+
+    class _EmptyFrozenSetEngine:
+        def get_implemented_config_paths(self) -> frozenset[str]:
+            return frozenset()
+
+    class _EmptyTupleEngine:
+        def get_implemented_config_paths(self) -> tuple[str, ...]:
+            return ()
+
+    class _CustomPathsEngine:
+        def get_implemented_config_paths(self) -> list[str]:
+            return [" island.building.collect ", "", "basic.hostingTime"]
+
+    assert extract_engine_implemented_config_paths(None) is None
+    assert extract_engine_implemented_config_paths({"island.building": "connected"}) is None
+    assert extract_engine_implemented_config_paths(_NoMethodEngine()) is None
+    assert extract_engine_implemented_config_paths(_NoneEngine()) is None
+
+    empty_fs = extract_engine_implemented_config_paths(_EmptyFrozenSetEngine())
+    assert empty_fs == frozenset()
+    assert empty_fs is not None
+
+    empty_tp = extract_engine_implemented_config_paths(_EmptyTupleEngine())
+    assert empty_tp == frozenset()
+    assert empty_tp is not None
+
+    assert extract_engine_implemented_config_paths(_CustomPathsEngine()) == frozenset(
+        {"island.building.collect", "basic.hostingTime"}
+    )
+
+
+@pytest.mark.asyncio
+async def test_explicit_empty_implemented_config_paths_returns_zero_connected_fields(
+    tmp_path: Path,
+) -> None:
+    """当自定义引擎显式返回 frozenset() 时，解析器与 HTTP 能力接口必须准确返回 0 项已实现字段（绝不回退默认 95 项）。"""
+    assets = load_static_asset_bundle()
+
+    # 1. 直接调用 resolve_account_capabilities 显式传入 frozenset()（即使传入默认 24 个已注册真实模块能力字典）
+    default_reg = build_default_module_registry()
+    resolved_empty = resolve_account_capabilities(
+        assets,
+        default_reg.derive_capabilities(),
+        "wechat_vision",
+        implemented_config_paths=frozenset(),
+    )
+    connected_fields = [p for p, st in resolved_empty["fields"].items() if st == "connected"]
+    partial_fields = [p for p, st in resolved_empty["fields"].items() if st == "partial"]
+    assert connected_fields == []
+    assert partial_fields == []
+    assert all(st == "unimplemented" for st in resolved_empty["fields"].values())
+    assert all(st == "unimplemented" for st in resolved_empty["sections"].values())
+
+    # 2. HTTP 路由层：自定义引擎显式返回 frozenset() 时，/capabilities 必须返回 0 项已实现字段，evt-state 保持同口径
+    class _EmptyImplementedEngine:
+        def get_capabilities(self) -> dict[str, str]:
+            return {"island.building": "connected", "island.cargo": "connected"}
+
+        def get_implemented_config_paths(self) -> frozenset[str]:
+            return frozenset()
+
+    app = create_app(
+        db_path=tmp_path / "data" / "empty_engine.db",
+        enable_mock_background_loop=False,
+    )
+    async with app.router.lifespan_context(app):
+        app.state.engines["wechat_vision"] = _EmptyImplementedEngine()
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client:
+            real_role = (
+                await client.post(
+                    "/api/game-accounts",
+                    json={
+                        "nickname": "零实现自定义引擎号",
+                        "channel": "微信小游戏",
+                        "serverName": "9服",
+                        "engineBinding": {"engineType": "wechat_vision"},
+                    },
+                )
+            ).json()["data"]
+
+            cap_data = (
+                await client.get(f"/api/game-accounts/{real_role['id']}/capabilities")
+            ).json()["data"]
+            evt_data = (
+                await client.get(f"/api/game-accounts/evt-state?id={real_role['id']}")
+            ).json()["data"]
+
+            non_virtual_connected = [
+                p
+                for p, st in cap_data["fields"].items()
+                if not p.startswith("@") and st == "connected"
+            ]
+            assert non_virtual_connected == []
+            assert all(st == "unimplemented" for st in cap_data["fields"].values())
+            assert cap_data["logCards"] == evt_data["capabilities"]
+            assert cap_data["logCards"]["贸易港口"] == "partial"
+            assert cap_data["logCards"]["建筑"] == "partial"

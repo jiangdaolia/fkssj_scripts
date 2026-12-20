@@ -394,13 +394,31 @@ describe('字段级能力工具与本地筛选持久化 (ADR-0029 / #222)', () =
 
   it('红线开关中文提示准确覆盖零钻石/零付费说明，且本地筛选容错无 localStorage 环境', () => {
     for (const redlinePath of [
-      'battle.trial.heroExp.rubySweep',
+      'basic.diamondThreshold',
+      'basic.diamondDailyLimit',
+      'island.homeland.workshop.buyDiamonds',
+      'island.dailyGold.enabled',
+      'island.dailyGold.times',
+      'island.discountShop.enabled',
+      'island.discountShop.discounts',
+      'island.discountShop.products',
+      'island.discountShop.dailyTaskOnly',
       'battle.arena.buyTickets.enabled',
+      'battle.arena.buyTickets.weekdays',
+      'battle.arena.buyTickets.quantity',
+      'battle.trial.heroExp.rubySweep',
+      'battle.trial.forge.rubySweep',
+      'battle.trial.petExp.rubySweep',
+      'world.weekOrder.buyMissing',
+      'world.trade.buySpeedItem',
+      'activity.riverWaves.buyEnergyDrinks',
+      'activity.riverWaves.buyDailyLimit',
+      'activity.cardGame.pvpDiamondDailyLimit',
       'welfare.weekLottery.prize',
       'welfare.uniqueLottery.prize',
-      'basic.diamondThreshold',
+      'welfare.uniqueLottery.buyTickets',
     ]) {
-      expect(isZeroDiamondRedlineField(redlinePath)).toBe(true)
+      expect(isZeroDiamondRedlineField(redlinePath), `红线路径 ${redlinePath} 必须被识别`).toBe(true)
       const tip = getFieldCapabilityTooltip(redlinePath, 'unimplemented')
       expect(tip).toContain('本项目严守零钻石/零付费红线')
     }
@@ -703,6 +721,48 @@ describe('ConfigSearchModal 去路径、字段级徽标与折叠已实现项搜�
     expect(cfg.island.farm.enabled).toBe(true)
     expect(unlockedHits).toHaveLength(1)
     expect(unlockedHits[0]?.field.path).toBe('island.farm.harvest')
+  })
+
+  it('缺失前置条件中的枚举值全部转译为中文选项标签，绝不暴露 demand / custom 等原始代码值', async () => {
+    const caps = buildSampleCapabilities('wechat_vision')
+    const cfg = cloneDefaultDesiredConfig()
+    cfg.island.farm.enabled = true
+    cfg.island.farm.plantingEnabled = true
+    // 自动种植模式下：农田需求优先级（需 demand）与种子自动加工（需 demand|custom）均因前置未满足被折叠
+    cfg.island.farm.plantMode = 'automatic'
+
+    const { root } = await mountComponent(ConfigSearchModal, {
+      open: true,
+      config: cfg,
+      catalog: DEFAULT_SEED_CATALOG,
+      capabilities: caps,
+    })
+
+    const searchInput = collectNodes(root).find((n) => n.tag === 'input')!
+    const setInput = searchInput.props.onSetInput as (val: string) => void
+
+    // 1. 单值前置：农田需求优先级（island.farm.plantMode:demand）
+    setInput('农田需求优先级')
+    await nextTick()
+    const demandPriorityHit = collectNodes(root).find(
+      (n) => n.props['data-field-path'] === 'island.farm.demandPriority'
+    )!
+    expect(demandPriorityHit).toBeTruthy()
+    const demandText = collectText(demandPriorityHit)
+    expect(demandText).toContain('按需求优先级种植')
+    expect(demandText).not.toContain('demand')
+
+    // 2. 多值前置：缺种子时启用选种厂（island.farm.plantMode:demand|custom）
+    setInput('选种厂')
+    await nextTick()
+    const seedFactoryHit = collectNodes(root).find(
+      (n) => n.props['data-field-path'] === 'island.farm.seedFactory'
+    )!
+    expect(seedFactoryHit).toBeTruthy()
+    const seedText = collectText(seedFactoryHit)
+    expect(seedText).toContain('按需求优先级种植/自定义种植')
+    expect(seedText).not.toContain('demand')
+    expect(seedText).not.toContain('custom')
   })
 })
 

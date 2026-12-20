@@ -63,7 +63,7 @@ const previewStageOptions = computed(() => [
   },
   ...stageCtx.value.stages.map((s) => ({
     value: s.raidId,
-    label: `${s.name} (raidId #${s.raidId})`,
+    label: `${s.name} (关卡 #${s.raidId})`,
   })),
 ])
 
@@ -121,9 +121,9 @@ function handleResetStarsKeepOrder() {
           </a-radio-button>
         </a-radio-group>
 
-        <!-- 在线按快照 raidId 锁关 vs 离线非持久化 13 关卡预览下拉框 -->
+        <!-- 在线按快照关卡锁关 vs 离线非持久化 13 关卡预览下拉框 -->
         <span v-if="stageCtx.isLockedBySnapshot" class="ut-lock-pill">
-          🔒 在线快照已自动锁关：raidId #{{ stageCtx.effectiveRaidId }}
+          🔒 在线快照已自动锁关：关卡 #{{ stageCtx.effectiveRaidId }}
         </span>
         <div v-else style="display: inline-flex; align-items: center; gap: 4px">
           <span style="font-size: 12px; color: #497b96">离线预览关卡：</span>
@@ -139,7 +139,7 @@ function handleResetStarsKeepOrder() {
           :checked="activePlan.incremental"
           @change="(e: any) => handleToggleIncremental(e.target.checked)"
         >
-          <span style="font-size: 12px">渐进尝试 (incremental)</span>
+          <span style="font-size: 12px">渐进尝试</span>
         </a-checkbox>
 
         <a-button size="small" @click="handleResetStarsKeepOrder">
@@ -229,7 +229,7 @@ function handleResetStarsKeepOrder() {
           <a-tooltip
             v-for="lv in row.group.levels"
             :key="lv.id"
-            :title="`${lv.effect || row.group.name} (词条ID #${lv.id})`"
+            :title="`${lv.effect || row.group.name} (词条编号 #${lv.id})`"
           >
             <button
               type="button"

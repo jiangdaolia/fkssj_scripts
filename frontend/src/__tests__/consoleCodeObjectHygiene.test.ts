@@ -11,13 +11,20 @@ import CityWarFleetsSubEditor from '../components/config/editors/CityWarFleetsSu
 import FormationPlansSubEditor from '../components/config/editors/FormationPlansSubEditor.vue'
 import HeroSupplyPuzzleSubEditor from '../components/config/editors/HeroSupplyPuzzleSubEditor.vue'
 import TaskPrioritiesSubEditor from '../components/config/editors/TaskPrioritiesSubEditor.vue'
+import UltraTrialSubEditor from '../components/config/editors/UltraTrialSubEditor.vue'
 import { configShareApi } from '../api/configShareApi'
 import { desiredConfigApi } from '../api/desiredConfigApi'
 import {
+  CATALOG_KEY_LABELS as OVERRIDES_CATALOG_KEY_LABELS,
+  formatCatalogKeyLabel,
+} from '../engine/catalogOverridesDomain'
+import {
+  CATALOG_KEY_LABELS,
   buildHumanReadableShareDiff,
   formatDemandSourceLabel,
   formatHumanCatalogKeyLabel,
   formatSubCatalogLabel,
+  formatUnmetPrerequisiteText,
   summarizeDesiredConfigSnapshot,
   translateConfigFieldPath,
 } from '../engine/configDisplayDomain'
@@ -282,6 +289,7 @@ function registerAntStubs(app: App<RenderNode>): void {
     ['ARow', 'div'],
     ['ACol', 'div'],
     ['AAutoComplete', 'input'],
+    ['ATooltip', 'span'],
   ] as const) {
     app.component(name, passThrough(name, tag))
   }
@@ -317,10 +325,47 @@ describe('configDisplayDomain 纯展示翻译与兼容折叠', () => {
     expect(formatHumanCatalogKeyLabel('heroes')).toBe('英雄名录')
     expect(formatHumanCatalogKeyLabel('cities')).toBe('城战赛季城池')
     expect(formatHumanCatalogKeyLabel('heroes')).not.toContain('heroes')
+    expect(formatHumanCatalogKeyLabel('riverWavesItems')).toBe('走江踏浪道具')
+
+    // 词典标签单一真值源：catalogOverridesDomain 与 configDisplayDomain 共用同一份纯中文表，无英文后缀且无分叉
+    expect(OVERRIDES_CATALOG_KEY_LABELS).toBe(CATALOG_KEY_LABELS)
+    expect(formatCatalogKeyLabel('riverWavesItems')).toBe('走江踏浪道具')
+    expect(formatCatalogKeyLabel('materials')).toBe('工厂与通用物资')
+    expect(formatCatalogKeyLabel('merchantMaterials')).toBe('联盟商船物资')
+    for (const [key, label] of Object.entries(CATALOG_KEY_LABELS)) {
+      expect(label, `词典键 ${key} 不应包含英文括号后缀`).not.toContain(`(${key})`)
+      expect(label, `词典键 ${key} 应为纯中文标签`).not.toMatch(/[A-Za-z]/)
+    }
 
     expect(formatSubCatalogLabel('cityWar')).toBe('城战地图')
     expect(formatSubCatalogLabel('ultraTrial')).toBe('极限试炼')
     expect(formatSubCatalogLabel('formationAndEntities')).toBe('阵型与实体名录')
+
+    // 缺失前置条件值转译：查得选项时显示中文标签，缺失选项时安全兜底
+    expect(
+      formatUnmetPrerequisiteText(
+        {
+          clause: 'island.farm.plantMode:demand|custom',
+          path: 'island.farm.plantMode',
+          label: '农田 › 种植模式',
+          expectedValues: ['demand', 'custom'],
+          invert: false,
+        },
+        DEFAULT_SEED_CATALOG.options
+      )
+    ).toBe('农田 › 种植模式 = 按需求优先级种植/自定义种植')
+    expect(
+      formatUnmetPrerequisiteText(
+        {
+          clause: 'island.farm.plantMode:unknownMode',
+          path: 'island.farm.plantMode',
+          label: '农田 › 种植模式',
+          expectedValues: ['unknownMode'],
+          invert: false,
+        },
+        DEFAULT_SEED_CATALOG.options
+      )
+    ).toBe('农田 › 种植模式 = unknownMode')
   })
 
   it('将可见 schema 路径翻译为中文面包屑，并将 hidden 与未知路径合并折叠为底层兼容配置变更', () => {
@@ -743,5 +788,50 @@ describe('控制台前端代码对象清理与高级 JSON 默认折叠回归 (#2
     )
     expect(expandedTextarea).toBeTruthy()
     expect(collectText(root)).not.toContain('dynamicSubCatalogs')
+  })
+
+  it('UltraTrialSubEditor 在线锁关与离线预览均使用纯中文关卡与渐进尝试文案，不暴露 raidId/incremental 等代码变量名', async () => {
+    const cfg = cloneDefaultDesiredConfig()
+
+    // 1. 离线预览态：下拉选项显示「关卡 #」，复选框显示纯中文「渐进尝试」
+    desiredConfigStore.runtimeSnapshotContext = {
+      online: false,
+      roleEntities: null,
+      onlineUltraTrialRaidId: null,
+    }
+    const { root: offlineRoot } = await mountComponent(UltraTrialSubEditor, {
+      config: cfg,
+      catalog: DEFAULT_SEED_CATALOG,
+    })
+    const offlineText = collectText(offlineRoot)
+    expect(offlineText).toContain('渐进尝试')
+    for (const forbidden of ['raidId', 'incremental', 'affixIds', 'groupIds']) {
+      expect(offlineText).not.toContain(forbidden)
+    }
+
+    const previewSelect = collectNodes(offlineRoot).find((n) => n.tag === 'select')
+    expect(previewSelect).toBeTruthy()
+    const selectOptions = (previewSelect!.props.options as Array<{ label: string }>) || []
+    expect(selectOptions.length).toBeGreaterThan(1)
+    for (const opt of selectOptions) {
+      expect(opt.label).not.toContain('raidId')
+    }
+    expect(selectOptions.slice(1).some((opt) => opt.label.includes('关卡 #'))).toBe(true)
+
+    // 2. 在线快照锁关态：锁关徽标显示「关卡 #1001」，绝不出现 raidId
+    desiredConfigStore.runtimeSnapshotContext = {
+      online: true,
+      roleEntities: null,
+      onlineUltraTrialRaidId: 1001,
+    }
+    const { root: onlineRoot } = await mountComponent(UltraTrialSubEditor, {
+      config: cfg,
+      catalog: DEFAULT_SEED_CATALOG,
+    })
+    const onlineText = collectText(onlineRoot)
+    expect(onlineText).toContain('在线快照已自动锁关：关卡 #1001')
+    for (const forbidden of ['raidId', 'incremental', 'affixIds', 'groupIds']) {
+      expect(onlineText).not.toContain(forbidden)
+    }
   })
 })
