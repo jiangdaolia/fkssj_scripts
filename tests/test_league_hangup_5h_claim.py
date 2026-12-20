@@ -526,6 +526,22 @@ def test_league_hangup_eligibility_waits_while_cooldown_active() -> None:
     assert elig.persistent_schedule is True
     assert read_league_hangup_next_due_ms(rt_state) == due_ms
 
+    # 同冷却键在扁平/嵌套双源存在旧值滞留时必须取最新值 max，避免误判提前到期
+    stale_rt = {
+        "cooldowns": {LEAGUE_HANGUP_COOLDOWN_FULL_KEY: now_ms - 1000},
+        "moduleCooldowns": {LEAGUE_MODULE_ID: {LEAGUE_HANGUP_COOLDOWN_KEY: due_ms}},
+    }
+    assert read_league_hangup_next_due_ms(stale_rt) == due_ms
+    assert (
+        resolve_earliest_league_hangup_due_ms(
+            None,
+            runtime_state=stale_rt,
+            desired_config=cfg,
+            now_ms=now_ms,
+        )
+        == due_ms
+    )
+
 
 # ---------------------------------------------------------------------------
 # 4. 完整闭环测试：SQLite 持久化 / 0 收益顺延 / 规则浮层 / 进场失败与无变化
@@ -605,6 +621,29 @@ async def test_league_hangup_claim_success_persists_5h_cooldown_and_updates_card
     assert card is not None
     assert card.card_name == LEAGUE_CARD_NAME
     assert "+502" in card.latest["title"]
+    kv_by_label = {item["label"]: item["value"] for item in card.kv_list}
+    assert kv_by_label["累积收益"] == "0/15000"
+    assert kv_by_label["收益速率"] == "502/小时"
+
+    # verified_noop（no_reward_available）渲染为 info 而非 warning
+    cycle_ctx.set_module_output(
+        LEAGUE_MODULE_ID,
+        LeagueHangupResult(
+            enabled=True,
+            claimed=False,
+            accumulated_before=0,
+            accumulated_cap=15000,
+            hourly_rate=502,
+            dan_text="咸鱼",
+            skipped_reason="no_reward_available",
+        ),
+    )
+    noop_card = mod.build_card(cycle_ctx)
+    assert noop_card is not None
+    assert noop_card.latest["status"] == "info"
+    assert "暂无可领" in noop_card.latest["title"]
+    # 恢复正常输出供后续 role_card 校验
+    cycle_ctx.set_module_output(LEAGUE_MODULE_ID, out)
 
     assembler = CardAssembler(registry=reg)
     cards = assembler.assemble_cards(cycle_ctx)

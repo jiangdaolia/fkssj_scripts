@@ -282,7 +282,10 @@ def read_league_hangup_next_due_ms(
             val = _extract_positive_int(league_cd.get(LEAGUE_HANGUP_COOLDOWN_KEY))
             if val is not None:
                 candidates.append(val)
-    return min(candidates) if candidates else None
+    if not candidates:
+        return None
+    # 同键双源（cooldowns / moduleCooldowns）并存时取最新值 max，避免一侧残留过期旧值误判提前到期
+    return max(candidates)
 
 
 def _sample_5h_cooldown_ms(ctx: TaskExecutionContext | CycleContext) -> int:
@@ -868,6 +871,17 @@ def _build_league_card(
     rank_label = (f"#{result.rank_text}" if result and result.rank_text else "--")
     score_label = (result.score_text if result and result.score_text else "--")
     rate_label = (f"{result.hourly_rate}/小时" if result and result.hourly_rate is not None else "--")
+    acc_val = (
+        result.accumulated_after
+        if (result is not None and result.accumulated_after is not None)
+        else (result.accumulated_before if result is not None else None)
+    )
+    if acc_val is not None and result is not None and result.accumulated_cap is not None:
+        accumulated_label = f"{acc_val}/{result.accumulated_cap}"
+    elif acc_val is not None:
+        accumulated_label = str(acc_val)
+    else:
+        accumulated_label = "--"
 
     if result is None:
         return CardContribution(
@@ -912,6 +926,13 @@ def _build_league_card(
             "title": f"当前无可领积分币，顺延至 {_format_shanghai_hhmmss(next_due)}",
             "desc": f"段位 {dan_label} · 收益速率 {rate_label}",
         }
+    elif result.skipped_reason == "no_reward_available":
+        latest = {
+            "ts": now_ms,
+            "status": "info",
+            "title": "当前暂无可领积分赛挂机奖励",
+            "desc": f"段位 {dan_label} · 收益速率 {rate_label}",
+        }
     else:
         latest = {
             "ts": now_ms,
@@ -934,6 +955,7 @@ def _build_league_card(
         {"label": "当前排名", "value": rank_label},
         {"label": "当前积分", "value": score_label},
         {"label": "收益速率", "value": rate_label},
+        {"label": "累积收益", "value": accumulated_label},
         {"label": "下次领奖", "value": _format_shanghai_hhmmss(next_due)},
     ]
     return CardContribution(

@@ -931,14 +931,17 @@ class RealExecutionEngine:
             now_ms=now_ms,
         )
 
-    def _resolve_idle_chest_earliest_due_ms(
-        self, session: _RealAccountSession, *, now_ms: int
-    ) -> int | None:
+    def _check_task_wakeup_gate(
+        self,
+        session: _RealAccountSession,
+        *,
+        module_id: str,
+        task_id: str,
+    ) -> tuple[bool, Mapping[str, Any] | None]:
+        """校验单任务是否通过策略白名单、暂停表与降级门禁，返回 `(allowed, runtime_state)`。"""
         policy = self._scheduler_config.cycle_loop_policy
-        if policy is not None and not policy.is_task_allowed(
-            "welfare.daily", "welfare.daily:idle_chest"
-        ):
-            return None
+        if policy is not None and not policy.is_task_allowed(module_id, task_id):
+            return False, None
         ctx = session.modular_ctx
         rt_state = (
             ctx.runtime_state
@@ -951,15 +954,27 @@ class RealExecutionEngine:
                 for x in (rt_state.get("pausedTasks") or [])
                 if str(x).strip()
             }
-            if "welfare.daily:idle_chest" in paused:
-                return None
+            if task_id in paused:
+                return False, None
         if (
             session.safety is not None
-            and session.safety.degradation.is_task_degraded("welfare.daily:idle_chest")
+            and session.safety.degradation.is_task_degraded(task_id)
         ):
+            return False, None
+        return True, rt_state
+
+    def _resolve_idle_chest_earliest_due_ms(
+        self, session: _RealAccountSession, *, now_ms: int
+    ) -> int | None:
+        allowed, rt_state = self._check_task_wakeup_gate(
+            session,
+            module_id="welfare.daily",
+            task_id="welfare.daily:idle_chest",
+        )
+        if not allowed:
             return None
         return resolve_earliest_idle_chest_due_ms(
-            ctx,
+            session.modular_ctx,
             runtime_state=rt_state,
             desired_config=session.desired_config,
             now_ms=now_ms,
@@ -968,34 +983,15 @@ class RealExecutionEngine:
     def _resolve_league_hangup_earliest_due_ms(
         self, session: _RealAccountSession, *, now_ms: int
     ) -> int | None:
-        policy = self._scheduler_config.cycle_loop_policy
-        if policy is not None and not policy.is_task_allowed(
-            "battle.league", "battle.league:hangup_reward"
-        ):
-            return None
-        ctx = session.modular_ctx
-        rt_state = (
-            ctx.runtime_state
-            if ctx is not None and isinstance(ctx.runtime_state, Mapping)
-            else None
+        allowed, rt_state = self._check_task_wakeup_gate(
+            session,
+            module_id="battle.league",
+            task_id="battle.league:hangup_reward",
         )
-        if isinstance(rt_state, Mapping):
-            paused = {
-                str(x).strip()
-                for x in (rt_state.get("pausedTasks") or [])
-                if str(x).strip()
-            }
-            if "battle.league:hangup_reward" in paused:
-                return None
-        if (
-            session.safety is not None
-            and session.safety.degradation.is_task_degraded(
-                "battle.league:hangup_reward"
-            )
-        ):
+        if not allowed:
             return None
         return resolve_earliest_league_hangup_due_ms(
-            ctx,
+            session.modular_ctx,
             runtime_state=rt_state,
             desired_config=session.desired_config,
             now_ms=now_ms,
