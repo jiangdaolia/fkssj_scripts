@@ -7,9 +7,10 @@
    - ① 精确上限（`cap > 0`）唯一判满：`is_full` 严格由 `owned >= cap` 决定，禁止被遮阳棚/竹棚背景透色红条覆盖；
    - ② 未知上限兜底真红阈值收紧：`R > 185, (R - G) > 85, (R - B) > 85`（占比 `>= 0.08`）；
    - ③ 主界面 7 行纯数字解析前清洗首尾非数字噪点并过滤含 `+` / `小时` / `:` 的干扰行；
-3. 提供返基地干净 HUD 后零点击复用干净帧重采 7 行真实库存并按 `入库后 - 进场前` 回写上下文与自由库存的
+3. 提供返基地干净 HUD 后零点击复用干净帧重采 7 行真实库存并按 `入库后 - 进场前` 回写物理库存观测的
    `refresh_basic_material_statuses_after_return(ctx, hud_frame)`；
-4. 提供「资源」卡片基础水位 3 列网格、顶栏摘要与子场景触发判定 helper，供拾荒 / 钓鱼 / 潜水 / 漂浮物共享复用。
+4. 彻底脱离模块需求表与旧库存预留（ADR-0025 / ADR-0027），仅提供纯物理水位观测与「资源」卡片网格构建，
+   供拾荒 / 钓鱼 / 潜水 / 漂浮物按 80% 低水位补采共享复用。
 """
 
 from __future__ import annotations
@@ -29,7 +30,6 @@ from backend.engine.modules.island._supply_helpers import (
     ocr_roi,
     raise_if_interrupted,
     safe_click,
-    sync_working_stock_to_context,
 )
 from backend.engine.pipeline_types import (
     BasicMaterialStatus,
@@ -496,26 +496,6 @@ def set_basic_material_statuses(
                 ledger.mark_stock_capped(mat_name, is_raw_full=True)
 
 
-def get_reserved_inventory_map(
-    ctx: TaskExecutionContext | CycleContext,
-) -> dict[str, int]:
-    ledger = getattr(ctx, "ledger", None)
-    plan = getattr(ledger, "gap_plan", None) if ledger is not None else None
-    if plan is not None and getattr(plan, "total_reserved", None):
-        return {str(k): max(0, int(v)) for k, v in plan.total_reserved.items()}
-    return {}
-
-
-def get_gatherable_net_gaps(
-    ctx: TaskExecutionContext | CycleContext,
-) -> dict[str, int]:
-    ledger = getattr(ctx, "ledger", None)
-    plan = getattr(ledger, "gap_plan", None) if ledger is not None else None
-    if plan is not None and getattr(plan, "gatherable_net_gaps", None):
-        return {str(k): max(0, int(v)) for k, v in plan.gatherable_net_gaps.items()}
-    return {}
-
-
 def _build_modal_material_status(
     mat_name: str,
     *,
@@ -575,20 +555,13 @@ def read_and_sync_resource_storage_modal(
         ctx.material_cap_cache.set_caps(probed_caps, epoch=ctx.epoch)
 
     existing = get_basic_material_statuses(ctx)
-    working_stock, physical_fallback = _build_working_and_physical_fallback(ctx)
-    reserved = get_reserved_inventory_map(ctx)
-    gaps = get_gatherable_net_gaps(ctx)
+    physical_fallback = _build_physical_stock_fallback(ctx)
     caps_cache = ctx.material_cap_cache.get_caps(epoch=ctx.epoch)
 
     updated_statuses: dict[str, BasicMaterialStatus] = {}
     for mat_name in LIVE_BASIC_MATERIAL_ORDER:
         scene = GATHERABLE_RAW_MATERIALS[mat_name]
         prev_st = existing.get(mat_name)
-        gap_val = (
-            prev_st.gap_demand
-            if prev_st is not None
-            else max(0, int(gaps.get(mat_name, 0)))
-        )
         if mat_name in modal_rows:
             owned, cap = modal_rows[mat_name]
             updated_statuses[mat_name] = _build_modal_material_status(
@@ -596,10 +569,8 @@ def read_and_sync_resource_storage_modal(
                 scene=scene,
                 owned=owned,
                 cap=cap,
-                gap_demand=gap_val,
+                gap_demand=0,
             )
-            rsv = max(0, int(reserved.get(mat_name, 0)))
-            working_stock[mat_name] = max(0, max(0, int(owned)) - rsv)
         elif prev_st is not None:
             updated_statuses[mat_name] = prev_st
         else:
@@ -627,10 +598,9 @@ def read_and_sync_resource_storage_modal(
                 is_full=bool(
                     owned_fb is not None and cap_fb is not None and owned_fb >= cap_fb
                 ),
-                gap_demand=gap_val,
+                gap_demand=0,
             )
 
-    sync_working_stock_to_context(ctx, working_stock)
     set_basic_material_statuses(
         ctx, updated_statuses, producer_task_id=producer_task_id
     )
@@ -694,18 +664,18 @@ def probe_session_material_caps_if_needed(
     return cached_caps
 
 
-def _build_working_and_physical_fallback(
+def _build_physical_stock_fallback(
     ctx: TaskExecutionContext | CycleContext,
-) -> tuple[dict[str, int], dict[str, int]]:
-    """从 `SharedResourceLedger` 构造当前自由工作库存与物理库存映射。"""
-    reserved = get_reserved_inventory_map(ctx)
+) -> dict[str, int]:
+    """提取基础原料已知物理总库存（ADR-0027：彻底脱离需求表与旧库存预留）。"""
     ledger = getattr(ctx, "ledger", None)
-    physical_fallback = dict(ledger.stock) if ledger is not None else {}
-    working_stock = {
-        str(k): max(0, int(v) - max(0, int(reserved.get(str(k), 0))))
-        for k, v in physical_fallback.items()
+    if ledger is None or not getattr(ledger, "stock", None):
+        return {}
+    return {
+        str(k): max(0, int(v))
+        for k, v in ledger.stock.items()
+        if str(k).strip()
     }
-    return working_stock, physical_fallback
 
 
 def ensure_basic_material_statuses(
@@ -727,9 +697,7 @@ def ensure_basic_material_statuses(
             return existing
 
     raise_if_interrupted(ctx)  # type: ignore[arg-type]
-    working_stock, physical_fallback = _build_working_and_physical_fallback(ctx)
-    reserved = get_reserved_inventory_map(ctx)
-    gaps = get_gatherable_net_gaps(ctx)
+    physical_fallback = _build_physical_stock_fallback(ctx)
 
     if hud_frame is not None:
         active_frame = hud_frame
@@ -766,7 +734,7 @@ def ensure_basic_material_statuses(
     statuses = parse_basic_material_bar(
         bar_lines,
         fallback_stock=physical_fallback,
-        gatherable_gaps=gaps,
+        gatherable_gaps=None,
         frame_bgr=active_frame.frame_bgr,
         cached_caps=cached_caps,
     )
@@ -783,14 +751,9 @@ def ensure_basic_material_statuses(
             fallback_cap=prev.cap,
             fallback_ratio=prev.ratio,
             fallback_full=prev.is_full,
-            gap_demand=prev.gap_demand,
+            gap_demand=0,
         )
-    for mat_name, st in statuses.items():
-        if st.owned is not None:
-            rsv = max(0, int(reserved.get(mat_name, 0)))
-            working_stock[mat_name] = max(0, int(st.owned) - rsv)
 
-    sync_working_stock_to_context(ctx, working_stock)
     set_basic_material_statuses(ctx, statuses, producer_task_id=label_prefix)
     if hasattr(ctx, "set_output"):
         ctx.set_output(
@@ -810,9 +773,7 @@ def refresh_basic_material_statuses_after_return(
     """退回基地干净 HUD 后零点击复用干净帧重采 7 行真实库存，按 `入库后 - 进场前` 回写上下文与共享账本。"""
     raise_if_interrupted(ctx)  # type: ignore[arg-type]
     prev_statuses = get_basic_material_statuses(ctx)
-    working_stock, physical_fallback = _build_working_and_physical_fallback(ctx)
-    reserved = get_reserved_inventory_map(ctx)
-    gaps = get_gatherable_net_gaps(ctx)
+    physical_fallback = _build_physical_stock_fallback(ctx)
 
     bar_lines = ocr_roi(
         ctx,  # type: ignore[arg-type]
@@ -824,7 +785,7 @@ def refresh_basic_material_statuses_after_return(
     raw_statuses = parse_basic_material_bar(
         bar_lines,
         fallback_stock=physical_fallback,
-        gatherable_gaps=gaps,
+        gatherable_gaps=None,
         frame_bgr=hud_frame.frame_bgr,
         cached_caps=cached_caps,
     )
@@ -854,11 +815,6 @@ def refresh_basic_material_statuses_after_return(
             if delta > 0:
                 real_gained[mat_name] = delta
 
-        prev_gap = (
-            prev_st.gap_demand
-            if prev_st is not None
-            else max(0, int(gaps.get(mat_name, 0)))
-        )
         updated_statuses[mat_name] = BasicMaterialStatus(
             material=st.material,
             scene=st.scene,
@@ -866,13 +822,9 @@ def refresh_basic_material_statuses_after_return(
             cap=st.cap,
             ratio=st.ratio,
             is_full=st.is_full,
-            gap_demand=max(0, prev_gap - delta),
+            gap_demand=0,
         )
-        if st.owned is not None:
-            rsv = max(0, int(reserved.get(mat_name, 0)))
-            working_stock[mat_name] = max(0, int(st.owned) - rsv)
 
-    sync_working_stock_to_context(ctx, working_stock)
     gained_acc = ctx.get_output("island.gather:_gained_materials") if hasattr(ctx, "get_output") else None
     if not isinstance(gained_acc, dict):
         gained_acc = {}
@@ -1016,8 +968,6 @@ __all__ = [
     "ensure_basic_material_statuses",
     "extract_clean_integer_token",
     "get_basic_material_statuses",
-    "get_gatherable_net_gaps",
-    "get_reserved_inventory_map",
     "has_unbounded_pure_digit_material_lines",
     "parse_basic_material_bar",
     "parse_resource_storage_modal",

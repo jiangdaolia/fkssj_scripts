@@ -983,7 +983,7 @@ def test_standards3_explicit_dry_run_attribute_and_single_strip_seed_suffix() ->
 
 
 def test_spec6_farm_replant_idle_shortage_defers_to_factory_tier2_without_entering_seed_factory() -> None:
-    """农田遇空闲缺种时绝不把空闲缺种升格为刚性资源请求，且绝不跨界进出选种厂；交由工厂模块选种厂第二层均衡喂田。"""
+    """农田遇空闲缺种时绝不向旧账本发资源请求、绝不进入 waiting_resource、绝不跨界进出选种厂，而是写入模块需求表独立 farm 行（排在 factory 之前）。"""
     cfg = _base_cfg()
     cfg["island"]["factory"]["enabled"] = True
     cfg["island"]["factory"]["produce"] = True
@@ -1025,8 +1025,13 @@ def test_spec6_farm_replant_idle_shortage_defers_to_factory_tier2_without_enteri
     assert rep.ok is True
     out = harness.ctx.get_module_output("island.farm:replant")
     assert out.seed_factory_queued == {}
-    assert out.skipped_reason == "idle_seed_shortage_deferred_to_tier2"
+    assert out.skipped_reason == "seed_demand_recorded"
     assert harness.ledger.has_active_declaration("island.farm:replant") is False
+    assert harness.demand_table is not None
+    farm_entry = harness.demand_table.get_entry("island.farm:replant")
+    assert farm_entry is not None
+    assert farm_entry.demand_source == "farm"
+    assert farm_entry.demands == {"玉米种子": 1, "小麦种子": 1}
     assert not harness.bundle.raw_input.clicks
 
 

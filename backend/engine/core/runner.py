@@ -30,6 +30,7 @@ from backend.engine.core.contracts import (
     TaskPipelineReport,
     TaskRole,
 )
+from backend.engine.core.demand_table import ModuleDemandTable
 from backend.engine.core.executor import (
     TaskPipelineConfig,
     TaskPipelineExecutor,
@@ -336,17 +337,35 @@ class StandaloneTaskRunner:
             if legacy is not None:
                 legacy.projection = proj
 
+        if task_ctx.demand_table is None:
+            dt = (
+                task_ctx.ledger.demand_table
+                if (task_ctx.ledger is not None and task_ctx.ledger.demand_table is not None)
+                else ModuleDemandTable(
+                    registry=self._registry,
+                    epoch=task_ctx.epoch,
+                    day_key=task_ctx.day_key,
+                )
+            )
+            task_ctx.demand_table = dt
+            legacy = task_ctx.as_legacy_cycle_context()
+            if legacy is not None:
+                legacy.demand_table = dt
+
         if task_ctx.ledger is None:
             ledger = SharedResourceLedger(
                 registry=self._registry,
                 projection=task_ctx.projection,
                 desired_config=task_ctx.desired_config,
                 degradation=task_ctx.degradation,
+                demand_table=task_ctx.demand_table,
             )
             task_ctx.ledger = ledger
             legacy = task_ctx.as_legacy_cycle_context()
             if legacy is not None:
                 legacy.ledger = ledger
+        elif task_ctx.ledger.demand_table is None:
+            task_ctx.ledger.bind_demand_table(task_ctx.demand_table)
 
         if task_ctx.rewarded_ad_ledger is None:
             ad_ledger = RewardedAdSessionLedger(

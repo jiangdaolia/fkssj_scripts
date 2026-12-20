@@ -1219,6 +1219,9 @@ async def test_farm_and_factory_bootstrap_bounded_cascades_ocr_override_and_five
     cfg["island"]["factory"]["demandPriority"] = ["trade", "guild", "resident"]
     proj = project_scheduling_config(cfg, module_registry=reg)
 
+    from backend.engine.core.demand_table import ModuleDemandTable
+
+    demand_table = ModuleDemandTable(registry=reg, epoch="ep-77-s4")
     ctx = CycleContext.for_snapshot(
         account_id=account_id,
         epoch="ep-77-s4",
@@ -1226,11 +1229,16 @@ async def test_farm_and_factory_bootstrap_bounded_cascades_ocr_override_and_five
         projection=proj,
         sink=sink,
         ports=bundle.ports,
+        demand_table=demand_table,
     )
     ctx.post_click_settle_s = 0.0
 
     ledger = SharedResourceLedger(
-        registry=reg, projection=proj, desired_config=cfg, degradation=ctx.degradation
+        registry=reg,
+        projection=proj,
+        desired_config=cfg,
+        degradation=ctx.degradation,
+        demand_table=demand_table,
     )
     # 绿洲原种 3600 恰好够选种厂秒产 2 颗玉米种子（第 3 颗受限于 restricted_raw=0）
     ledger.set_inventory_snapshot(
@@ -1245,6 +1253,7 @@ async def test_farm_and_factory_bootstrap_bounded_cascades_ocr_override_and_five
     scheduler = TaskScheduler(
         registry=reg,
         ledger=ledger,
+        demand_table=demand_table,
         clock_fn=bundle.clock.now_ms,
     )
     scheduler.fact_store.set_fact(

@@ -193,16 +193,24 @@ async def _run_modular_stage4(
     s02: Stage0To2Result,
     s3: Stage3Result,
 ) -> CycleContext:
+    from backend.engine.core.demand_table import ModuleDemandTable
+
     farm_mod = IslandFarmModule()
     factory_mod = IslandFactoryModule()
     seed_mod = DemandSeedModule()
     registry = ModuleRegistry([farm_mod, factory_mod, seed_mod])
     projection = project_scheduling_config(cfg, module_registry=registry)
+    demand_table = ModuleDemandTable(
+        registry=registry,
+        epoch=safety.epoch,
+        day_key=s02.day_key,
+    )
     ledger = SharedResourceLedger(
         registry=registry,
         projection=projection,
         desired_config=cfg,
         degradation=safety.degradation,
+        demand_table=demand_table,
     )
     ctx = CycleContext(
         account_id=account_id,
@@ -216,6 +224,7 @@ async def _run_modular_stage4(
         registered_module_ids=frozenset(registry.module_ids),
     )
     ctx.ledger = ledger
+    ctx.demand_table = demand_table
     fact_store = FactStore.with_builtin_providers(
         day_key=s02.day_key,
         epoch=safety.epoch,

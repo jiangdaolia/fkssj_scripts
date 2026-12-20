@@ -958,8 +958,9 @@ def test_farm_replant_contract_matrix(case_id: str) -> None:
     run_contract_matrix_case(_build_farm_replant_scenario(), case_id)
 
 
-def test_farm_replant_missing_seed_submits_unified_resource_request_and_auto_wakes() -> None:
-    """Slice 2c: 农田补种刚性外部请求缺作物种子时提交非锁仓统一资源请求进入 waiting_resource，库存增量回写后经账本自动唤醒。"""
+def test_farm_replant_missing_seed_writes_farm_demand_row_without_blocking() -> None:
+    """Slice 2c (ADR-0027 / #205): 农田补种缺作物种子时写独立 farm 行（排在 factory 之前）且不阻塞返回 COMPLETED，满足后自动清空。"""
+    from backend.engine.core.demand_table import FACTORY_DEMAND_SOURCE, FARM_DEMAND_SOURCE
     from backend.engine.modules.island.factory import IslandFactoryModule
     from backend.engine.pipeline_types import FarmHarvestSnapshot
 
@@ -972,12 +973,15 @@ def test_farm_replant_missing_seed_submits_unified_resource_request_and_auto_wak
     assert unit is not None
 
     cfg = _default_cfg()
+    cfg["island"]["cargo"] = True
     cfg["island"]["factory"]["enabled"] = True
     cfg["island"]["factory"]["produce"] = True
+    cfg["island"]["factory"]["demandPriority"] = ["trade", "factory"]
     cfg["island"]["farm"]["enabled"] = True
     cfg["island"]["farm"]["plantingEnabled"] = True
     cfg["island"]["farm"]["plantMode"] = "custom"
     cfg["island"]["farm"]["seedFactory"] = True
+    cfg["island"]["farm"]["demandPriority"] = ["trade"]
     cfg["island"]["farm"]["cropSettings"] = [{"itemId": "玉米", "priority": 1, "stock": 15}]
 
     harness = build_contract_offline_context(
@@ -985,6 +989,13 @@ def test_farm_replant_missing_seed_submits_unified_resource_request_and_auto_wak
         registry=reg,
         template_store=tpl_store,
         desired_config=cfg,
+    )
+    assert harness.demand_table is not None
+    harness.demand_table.set_demands(
+        "island.cargo:berth_1",
+        {"玉米": 10},
+        demand_source="trade",
+        module_id="island.cargo",
     )
     fact_snap = FarmHarvestSnapshot(
         enabled=True,
@@ -999,23 +1010,52 @@ def test_farm_replant_missing_seed_submits_unified_resource_request_and_auto_wak
             unit,
             harness.ctx,
             inject_stock={"玉米": 0, "玉米种子": 0, "绿洲原种": 5000},
-            inject_demands={"玉米": 10},
             inject_facts={FACT_FARM_PLOTS: fact_snap},
         )
     )
     assert rep.pipeline_report is not None
-    assert rep.pipeline_report.outcome.status is TaskOutcomeStatus.WAITING_RESOURCE
+    assert rep.pipeline_report.outcome.status is TaskOutcomeStatus.COMPLETED
+    assert rep.pipeline_report.outcome.finish_scope is FinishScope.CYCLE
     assert rep.pipeline_report.outcome.made_progress is False
-    # 验证登记了非锁仓统一资源请求
-    reqs = {r.task_id: r for r in harness.ledger.active_resource_requests()}
-    assert "island.farm:replant" in reqs
-    assert reqs["island.farm:replant"].demands.get("玉米种子", 0) >= 2
-    assert reqs["island.farm:replant"].establishes_reservation is False
-    assert harness.ledger.should_wake_requester("island.farm:replant") is False
+    # 彻底去阻塞化：绝不向旧 ledger 提交资源请求
+    assert harness.ledger.has_active_declaration("island.farm:replant") is False
 
-    # 选种厂补产 1 颗玉米种子并回写库存增量 -> 账本自动唤醒农田补种
-    harness.ledger.record_stock_delta({"玉米种子": 1})
-    assert harness.ledger.should_wake_requester("island.farm:replant") is True
+    # 验证独立 farm 行写入所需作物种子总需量，且默认顺位排在 factory 之前
+    farm_entry = harness.demand_table.get_entry("island.farm:replant")
+    assert farm_entry is not None
+    assert farm_entry.demand_source == FARM_DEMAND_SOURCE
+    assert farm_entry.demands == {"玉米种子": 2}
+    harness.demand_table.set_demands(
+        "island.factory:produce",
+        {"木板": 5},
+        demand_source=FACTORY_DEMAND_SOURCE,
+        module_id="island.factory",
+    )
+    ordered = harness.demand_table.active_rows(
+        demand_priority=["trade", "factory"],
+        projection=harness.ctx.projection,
+    )
+    rank_by_ds = {row.demand_source: row.priority_rank for row in ordered}
+    assert rank_by_ds["trade"] < rank_by_ds[FARM_DEMAND_SOURCE] < rank_by_ds[FACTORY_DEMAND_SOURCE]
+
+    # 空地清零（已种满或不再缺种）再次执行 -> 自动清空 farm 行
+    full_snap = FarmHarvestSnapshot(
+        enabled=True,
+        harvested_plots=0,
+        empty_plots=0,
+        crop_stock={"玉米": 0},
+        seed_stock={"玉米种子": 2},
+    )
+    rep2 = asyncio.run(
+        harness.runner.run_task_unit(
+            unit,
+            harness.ctx,
+            inject_facts={FACT_FARM_PLOTS: full_snap},
+        )
+    )
+    assert rep2.pipeline_report is not None
+    assert rep2.pipeline_report.outcome.status is TaskOutcomeStatus.COMPLETED
+    assert harness.demand_table.has_source("island.farm:replant") is False
 
 
 # ===========================================================================
@@ -1474,8 +1514,8 @@ def test_factory_produce_contract_matrix(case_id: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_bidirectional_farm_seed_shortage_triggers_seed_factory_and_auto_wakes_replant(tmp_path) -> None:
-    """额外回归 ①: 农田缺种子 -> 统一资源请求(waiting_resource) -> 选种厂秒产回写增量 -> 账本自动唤醒农田补种（零 _scheduler 私有属性访问）。"""
+async def test_farm_seed_shortage_writes_farm_row_and_completes_on_next_independent_loop(tmp_path) -> None:
+    """额外回归 ① (ADR-0027 / #205): 农田缺种子写独立 farm 行并正常 COMPLETED（不进入 waiting_resource），选种厂制种后农田于下轮独立循环完成播种并清空 farm 行。"""
     from backend.engine.core.context import CycleContext
     from backend.engine.core.contracts import (
         BaseAutonomousTask,
@@ -1489,6 +1529,7 @@ async def test_bidirectional_farm_seed_shortage_triggers_seed_factory_and_auto_w
         TaskRole,
         TaskState,
     )
+    from backend.engine.core.demand_table import FARM_DEMAND_SOURCE, ModuleDemandTable
     from backend.engine.core.fact_store import FactStore
     from backend.engine.core.ledger import SharedResourceLedger
     from backend.engine.core.scheduler import TaskScheduler
@@ -1636,7 +1677,13 @@ async def test_bidirectional_farm_seed_shortage_triggers_seed_factory_and_auto_w
     reg = ModuleRegistry([IslandFarmModule(), IslandFactoryModule(), _StubCornConsumer()])
     proj = project_scheduling_config(cfg, module_registry=reg)
     fact_store = FactStore.with_builtin_providers(clock_fn=bundle.clock.now_ms)
-    ledger = SharedResourceLedger(registry=reg, projection=proj, desired_config=cfg)
+    demand_table = ModuleDemandTable(registry=reg, epoch="ep-bidir-seed")
+    ledger = SharedResourceLedger(
+        registry=reg,
+        projection=proj,
+        desired_config=cfg,
+        demand_table=demand_table,
+    )
 
     ledger.set_inventory_snapshot(
         stock={"绿洲原种": 3600},
@@ -1646,11 +1693,12 @@ async def test_bidirectional_farm_seed_shortage_triggers_seed_factory_and_auto_w
         registry=reg,
         ledger=ledger,
         fact_store=fact_store,
+        demand_table=demand_table,
         clock_fn=bundle.clock.now_ms,
     )
     store = StateStore(tmp_path / "bidir_seed.db")
     account = store.create_account(
-        nickname="双向种子唤醒测试号",
+        nickname="独立循环种子协作测试号",
         channel="wechat",
         server_name="1区",
         server_no="1",
@@ -1668,6 +1716,7 @@ async def test_bidirectional_farm_seed_shortage_triggers_seed_factory_and_auto_w
         projection=proj,
         sink=sink,
         ports=bundle.ports,
+        demand_table=demand_table,
     )
     ctx.post_click_settle_s = 0.0
     ctx.fact_store = fact_store
@@ -1677,16 +1726,27 @@ async def test_bidirectional_farm_seed_shortage_triggers_seed_factory_and_auto_w
     steps = await sched.drain_until_quiescent(ctx, max_steps=20)
     ids = [s.task_id for s in steps]
 
-    # 农田补种先因缺种子发资源请求入 waiting_resource -> 选种厂秒产补齐玉米种子(+2) -> 账本自动唤醒农田补种第 2 次种下 2 块玉米！
-    # 注：_StubCornTask 声明了对 island.factory:snapshot 的 hard=True 依赖，故 island.factory:produce 先前置建账 1 次，
-    # 随后在农田缺种发资源请求后被账本自动重激活执行第 2 次补种（共 2 次，取代旧 collect+produce 分拆）。
-    assert ids.count("island.farm:replant") == 2
-    assert ids.count("island.factory:produce") == 2
+    # 第 1 轮：农田缺玉米种子时写独立 farm 行并正常结束本轮（不进入 waiting_resource、不提交旧资源请求），
+    # 选种厂产下 2 颗玉米种子。
+    assert ids.count("island.farm:replant") == 1
     first_replant = next(s for s in steps if s.task_id == "island.farm:replant")
-    assert first_replant.state_after is TaskState.WAITING
-    assert first_replant.reason_after == "waiting_resource"
+    assert first_replant.state_after is TaskState.FINISHED
+    assert first_replant.reason_after != "waiting_resource"
+    assert ledger.has_active_declaration("island.farm:replant") is False
+    farm_entry = demand_table.get_entry("island.farm:replant")
+    assert farm_entry is not None
+    assert farm_entry.demand_source == FARM_DEMAND_SOURCE
+    assert farm_entry.demands == {"玉米种子": 2}
+    assert ledger.stock.get("玉米种子") == 2
+    assert sched.is_quiescent is True
+
+    # 第 2 轮：农田独立循环再次唤醒，直接消费选种厂备好的 2 颗玉米种子完成 2 块玉米播种并自动清空 farm 行。
+    sched.on_wake_tick(now_ms=bundle.clock.now_ms(), is_regular_wake=True, ctx=ctx)
+    steps_round2 = await sched.drain_until_quiescent(ctx, max_steps=20)
+    assert any(s.task_id == "island.farm:replant" for s in steps_round2)
     assert ledger.stock.get("玉米种子") == 0
     assert ledger.in_progress.get("玉米") == 10
+    assert demand_table.has_source("island.farm:replant") is False
     assert sched.is_quiescent is True
 
 

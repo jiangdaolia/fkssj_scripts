@@ -153,7 +153,14 @@ async def _run_flat_guarded_round(
 ):
     """通过 `SafetyRuntime.run_guarded_cycle` + `TaskScheduler.drain_until_quiescent` 驱动一轮完整平铺调度。"""
     _ = use_base_observation
+    from backend.engine.core.demand_table import ModuleDemandTable
+
     projection = project_scheduling_config(desired_config, module_registry=registry)
+    demand_table = (
+        scheduler.demand_table
+        if (scheduler is not None and scheduler.demand_table is not None)
+        else ModuleDemandTable(registry=registry, epoch=safety.epoch)
+    )
     ledger = (
         scheduler.ledger
         if scheduler is not None
@@ -162,13 +169,19 @@ async def _run_flat_guarded_round(
             projection=projection,
             desired_config=desired_config,
             degradation=safety.degradation,
+            demand_table=demand_table,
         )
     )
+    if ledger.demand_table is None:
+        ledger.bind_demand_table(demand_table)
     sched = scheduler or TaskScheduler(
         registry=registry,
         ledger=ledger,
+        demand_table=demand_table,
         clock_fn=lambda: int(bundle.clock.now_ms()),
     )
+    if sched.demand_table is None:
+        sched.bind_demand_table(demand_table)
 
     async def _round_body(_attempt: int):
         now_ms = int(bundle.clock.now_ms())
@@ -189,6 +202,7 @@ async def _run_flat_guarded_round(
         )
         ctx.post_click_settle_s = post_click_settle_s
         ctx.ledger = ledger
+        ctx.demand_table = demand_table
         if scheduler is not None:
             sched.on_wake_tick(now_ms=now_ms, is_regular_wake=True, ctx=ctx)
         else:
