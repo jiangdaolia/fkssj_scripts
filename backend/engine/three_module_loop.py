@@ -70,6 +70,9 @@ FREE_RECRUIT_ALLOWED_MODULE_IDS: tuple[str, ...] = (
     "antique.recruit",
 )
 
+# 竞技场定时扫荡（每 9 小时扫荡完所有挑战券）：受 `battle.arena.enabled && battle.arena.sweep` 门控
+ARENA_ALLOWED_MODULE_IDS: tuple[str, ...] = ("battle.arena",)
+
 # 跨服积分赛挂机奖励（5h±20% 固定周期冷却）：受 `battle.league.enabled && battle.league.hangupReward` 门控
 LEAGUE_ALLOWED_MODULE_IDS: tuple[str, ...] = ("battle.league",)
 
@@ -509,6 +512,37 @@ def resolve_earliest_league_hangup_due_ms(
     )
 
 
+def resolve_earliest_arena_sweep_due_ms(
+    ctx: CycleContext | None,
+    *,
+    runtime_state: Mapping[str, Any] | None = None,
+    desired_config: Mapping[str, Any] | None = None,
+    now_ms: int | None = None,
+) -> int | None:
+    """读取竞技场定时扫荡（`battle.arena:sweep`，每 9 小时冷却）下一次计划唤醒时间戳；仅在开关开启时生效。"""
+    cfg = desired_config
+    if cfg is None and ctx is not None and isinstance(ctx.desired_config, Mapping):
+        cfg = ctx.desired_config
+    if isinstance(cfg, Mapping):
+        battle_cfg = cfg.get("battle")
+        arena_cfg = battle_cfg.get("arena") if isinstance(battle_cfg, Mapping) else None
+        if not (
+            isinstance(arena_cfg, Mapping)
+            and bool(arena_cfg.get("enabled", False))
+            and bool(arena_cfg.get("sweep", False))
+        ):
+            return None
+
+    return _resolve_module_cooldown_due_ms(
+        ctx,
+        module_id="battle.arena",
+        output_key="battle.arena",
+        cooldown_key="sweep_next_due_at",
+        runtime_state=runtime_state,
+        now_ms=now_ms,
+    )
+
+
 def compute_shortest_production_wake_at_ms(
     *,
     now_ms: int,
@@ -523,6 +557,7 @@ def compute_shortest_production_wake_at_ms(
     earliest_free_recruit_ms: int | None = None,
     earliest_idle_chest_ms: int | None = None,
     earliest_league_hangup_ms: int | None = None,
+    earliest_arena_sweep_ms: int | None = None,
 ) -> tuple[int, str]:
     """根据工厂最短剩余生成时间（含最低 5 分钟循环底线）、农田独立成熟唤醒（第 1 波成熟 + 2 分钟）与保底时长计算下次循环唤醒时刻。
 
@@ -588,6 +623,11 @@ def compute_shortest_production_wake_at_ms(
         league_target_ms = int(earliest_league_hangup_ms)
         if league_target_ms > now_i:
             candidates.append((league_target_ms, "league_hangup_due"))
+
+    if earliest_arena_sweep_ms is not None and not isinstance(earliest_arena_sweep_ms, bool):
+        arena_target_ms = int(earliest_arena_sweep_ms)
+        if arena_target_ms > now_i:
+            candidates.append((arena_target_ms, "arena_sweep_due"))
 
     if not candidates:
         return fallback_ms, "fallback_5m"
@@ -685,6 +725,7 @@ def resolve_default_independent_group_wake_ms(
 
 
 __all__ = [
+    "ARENA_ALLOWED_MODULE_IDS",
     "DEFAULT_FARM_WAKEUP_DELAY_S",
     "DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD",
     "DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S",
@@ -708,6 +749,7 @@ __all__ = [
     "compute_farm_wakeup_at_ms",
     "compute_shortest_production_wake_at_ms",
     "resolve_default_independent_group_wake_ms",
+    "resolve_earliest_arena_sweep_due_ms",
     "resolve_earliest_factory_claim_ms",
     "resolve_earliest_farm_mature_ms",
     "resolve_earliest_free_recruit_due_ms",

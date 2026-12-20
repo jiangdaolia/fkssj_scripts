@@ -97,6 +97,7 @@ def create_app(
             include_free_recruit=True,
             include_stage_afk=True,
             include_league=True,
+            include_arena=True,
         )
     )
     default_real_engine = RealExecutionEngine(

@@ -88,6 +88,7 @@ from backend.engine.scheduling_projector import (
     project_scheduling_config,
 )
 from backend.engine.three_module_loop import (
+    ARENA_ALLOWED_MODULE_IDS,
     DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD,
     DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S,
     FACTORY_LOOP_GROUP_ID,
@@ -103,6 +104,7 @@ from backend.engine.three_module_loop import (
     compute_farm_wakeup_at_ms,
     compute_shortest_production_wake_at_ms,
     resolve_default_independent_group_wake_ms,
+    resolve_earliest_arena_sweep_due_ms,
     resolve_earliest_factory_claim_ms as resolve_three_module_factory_claim_ms,
     resolve_earliest_farm_mature_ms,
     resolve_earliest_free_recruit_due_ms,
@@ -173,6 +175,7 @@ class RealSchedulerConfig:
         include_free_recruit: bool = False,
         include_stage_afk: bool = False,
         include_league: bool = False,
+        include_arena: bool = False,
         gather_trigger_ratio_threshold: float | None = DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD,
         independent_module_loops: bool = True,
         **kwargs: Any,
@@ -185,7 +188,8 @@ class RealSchedulerConfig:
         当 `include_free_recruit=True` 时，额外放行英雄/藏品纯免费倒计时模块（受各自纯免费开关与实测倒计时冷却门控）；
         当 `include_stage_afk=True` 时，按任务级白名单精准放行 `welfare.daily:idle_chest`（主线闯关 5h±20% 免费挂机奖励，
         绝不连带放开晚间任务或兑换码）；
-        当 `include_league=True` 时，额外放行跨服积分赛 5h±20% 挂机奖励模块（受 `battle.league.enabled && hangupReward` 门控）。
+        当 `include_league=True` 时，额外放行跨服积分赛 5h±20% 挂机奖励模块（受 `battle.league.enabled && hangupReward` 门控）；
+        当 `include_arena=True` 时，额外放行竞技场每 9 小时定时扫荡模块（受 `battle.arena.enabled && sweep` 门控）。
         """
         extra_allowed: list[str] = []
         if include_rewarded_ad:
@@ -196,6 +200,8 @@ class RealSchedulerConfig:
             extra_allowed.extend(FREE_RECRUIT_ALLOWED_MODULE_IDS)
         if include_league:
             extra_allowed.extend(LEAGUE_ALLOWED_MODULE_IDS)
+        if include_arena:
+            extra_allowed.extend(ARENA_ALLOWED_MODULE_IDS)
         extra_tasks: list[str] = []
         if include_stage_afk:
             extra_tasks.extend(STAGE_AFK_ALLOWED_TASK_IDS)
@@ -222,6 +228,7 @@ class RealSchedulerConfig:
         include_free_recruit: bool = False,
         include_stage_afk: bool = False,
         include_league: bool = False,
+        include_arena: bool = False,
         gather_trigger_ratio_threshold: float | None = DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD,
         independent_module_loops: bool = True,
         **kwargs: Any,
@@ -235,6 +242,7 @@ class RealSchedulerConfig:
             include_free_recruit=include_free_recruit,
             include_stage_afk=include_stage_afk,
             include_league=include_league,
+            include_arena=include_arena,
             gather_trigger_ratio_threshold=gather_trigger_ratio_threshold,
             independent_module_loops=independent_module_loops,
             **kwargs,
@@ -1032,6 +1040,23 @@ class RealExecutionEngine:
             now_ms=now_ms,
         )
 
+    def _resolve_arena_sweep_earliest_due_ms(
+        self, session: _RealAccountSession, *, now_ms: int
+    ) -> int | None:
+        allowed, rt_state = self._check_task_wakeup_gate(
+            session,
+            module_id="battle.arena",
+            task_id="battle.arena:sweep",
+        )
+        if not allowed:
+            return None
+        return resolve_earliest_arena_sweep_due_ms(
+            session.modular_ctx,
+            runtime_state=rt_state,
+            desired_config=session.desired_config,
+            now_ms=now_ms,
+        )
+
     def _resolve_independent_group_wake_ms(
         self,
         session: _RealAccountSession,
@@ -1136,6 +1161,14 @@ class RealExecutionEngine:
                 and int(earliest_league_hangup_ms) > now_ms
             ):
                 candidates.append(int(earliest_league_hangup_ms))
+            earliest_arena_sweep_ms = self._resolve_arena_sweep_earliest_due_ms(
+                session, now_ms=now_ms
+            )
+            if (
+                earliest_arena_sweep_ms is not None
+                and int(earliest_arena_sweep_ms) > now_ms
+            ):
+                candidates.append(int(earliest_arena_sweep_ms))
             if candidates:
                 t_regular = min(candidates)
             else:
@@ -1212,6 +1245,9 @@ class RealExecutionEngine:
             earliest_league_hangup_ms = self._resolve_league_hangup_earliest_due_ms(
                 session, now_ms=now_ms
             )
+            earliest_arena_sweep_ms = self._resolve_arena_sweep_earliest_due_ms(
+                session, now_ms=now_ms
+            )
             next_wake_at, _source = compute_shortest_production_wake_at_ms(
                 now_ms=now_ms,
                 earliest_production_ms=earliest_factory_ms,
@@ -1224,6 +1260,7 @@ class RealExecutionEngine:
                 earliest_free_recruit_ms=earliest_free_recruit_ms,
                 earliest_idle_chest_ms=earliest_idle_chest_ms,
                 earliest_league_hangup_ms=earliest_league_hangup_ms,
+                earliest_arena_sweep_ms=earliest_arena_sweep_ms,
             )
             t_regular = next_wake_at
             wake_kind = "regular"
@@ -1255,9 +1292,10 @@ class RealExecutionEngine:
         museum_due = self._resolve_museum_earliest_due_ms(session, now_ms=now_ms)
         free_recruit_due = self._resolve_free_recruit_earliest_due_ms(session, now_ms=now_ms)
         league_due = self._resolve_league_hangup_earliest_due_ms(session, now_ms=now_ms)
+        arena_due = self._resolve_arena_sweep_earliest_due_ms(session, now_ms=now_ms)
         production_candidates = [
             int(ts)
-            for ts in (factory_due, farm_due, museum_due, free_recruit_due, league_due)
+            for ts in (factory_due, farm_due, museum_due, free_recruit_due, league_due, arena_due)
             if ts is not None
         ]
         earliest_production_due = min(production_candidates) if production_candidates else None
