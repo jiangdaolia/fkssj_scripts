@@ -516,9 +516,9 @@ async def test_real_engine_three_module_loop_tracks_factory_shortest_and_fallbac
     assert sleep_guard.is_active is True
     assert sleep_guard.acquire_count == 1
 
-    # 第 1 轮：严格顺序执行 3 模块，进入 90 秒工厂最短时间等待
+    # 第 1 轮（首轮建账）：农场（无在田 -> 保底 300s）+ 工厂（最短 90s）+ 后置采补，取 min(300s, 90s) = 90s
     assert await engine.step_duty_cycle(aid) == "cycled"
-    expected_single_round = [
+    expected_first_round = [
         "island.farm:harvest",
         "island.farm:replant",
         "island.factory:collect",
@@ -527,7 +527,18 @@ async def test_real_engine_three_module_loop_tracks_factory_shortest_and_fallbac
         "island.gather.fishing:collect",
         "island.gather.diving:collect",
     ]
-    assert log == expected_single_round
+    expected_factory_round = [
+        "island.factory:collect",
+        "island.factory:produce",
+        "island.gather.salvage:collect",
+        "island.gather.fishing:collect",
+        "island.gather.diving:collect",
+    ]
+    expected_farm_round = [
+        "island.farm:harvest",
+        "island.farm:replant",
+    ]
+    assert log == expected_first_round
     rt1 = store.get_real_engine_runtime_state(aid)
     assert rt1["nextWakeAt"] - rt1["updatedAt"] == 90_000
     assert sleep_guard.is_active is True
@@ -537,19 +548,32 @@ async def test_real_engine_three_module_loop_tracks_factory_shortest_and_fallbac
     assert await engine.step_duty_cycle(aid) == "cooling_wait"
     assert sleep_guard.is_active is True
 
-    # 再推进 30 秒达到 90 秒 -> 第 2 轮启动，跑完后工厂无在产 -> 保底 5 分钟（300 秒）
+    # 再推进 30 秒达到 90 秒 -> 仅工厂到期（农场还剩 210s），只跑工厂+后置采补；工厂无在产保底 300s -> 下次由农场 210s 先唤醒
     bundle.clock.advance(30.0)
     assert await engine.step_duty_cycle(aid) == "cycled"
-    assert log == expected_single_round * 2
+    assert log == expected_first_round + expected_factory_round
     rt2 = store.get_real_engine_runtime_state(aid)
-    assert rt2["nextWakeAt"] - rt2["updatedAt"] == 300_000
+    assert rt2["nextWakeAt"] - rt2["updatedAt"] == 210_000
 
-    # 推进 5 分钟 -> 第 3 轮启动，工厂最短 12 分钟（720 秒） -> 精准等待 12 分钟
-    bundle.clock.advance(300.0)
+    # 推进 210 秒达到 t=300s -> 仅农场到期（工厂还剩 90s），只跑农场，不跑工厂也不触发采补
+    bundle.clock.advance(210.0)
     assert await engine.step_duty_cycle(aid) == "cycled"
-    assert log == expected_single_round * 3
+    assert log == expected_first_round + expected_factory_round + expected_farm_round
     rt3 = store.get_real_engine_runtime_state(aid)
-    assert rt3["nextWakeAt"] - rt3["updatedAt"] == 720_000
+    assert rt3["nextWakeAt"] - rt3["updatedAt"] == 90_000
+
+    # 再推进 90 秒达到 t=390s -> 工厂到期，跑完排 12 分钟（720s），此时农场剩余 210s 先到期
+    bundle.clock.advance(90.0)
+    assert await engine.step_duty_cycle(aid) == "cycled"
+    assert (
+        log
+        == expected_first_round
+        + expected_factory_round
+        + expected_farm_round
+        + expected_factory_round
+    )
+    rt4 = store.get_real_engine_runtime_state(aid)
+    assert rt4["nextWakeAt"] - rt4["updatedAt"] == 210_000
 
     # 停止托管后立刻释放防熄屏守护
     await engine.stop(aid)
@@ -720,6 +744,8 @@ def test_create_app_defaults_to_three_module_loop_while_preserving_full_capabili
     assert policy.ordered_task_stages == THREE_MODULE_ORDERED_STAGES
     assert policy.fallback_cooldown_s == DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S
     assert policy.use_shortest_production_wakeup is True
+    assert policy.independent_module_loops is True
+    assert policy.gather_trigger_ratio_threshold == 0.80
     assert real_eng._scheduler_config.prevent_display_sleep is True
 
     # 纯净三模块工厂默认仍严格保持 5 个基地经济模块不变

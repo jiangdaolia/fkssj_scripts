@@ -805,6 +805,7 @@ class EligibilityView:
     facts: Mapping[str, FactRecord] = field(default_factory=dict)
     epoch: str = ""
     rewarded_ad_ledger: Any = None
+    gather_trigger_ratio_threshold: float | None = None
 
     def get_config_slice(self, *keys: str, default: Any = None) -> Any:
         cur: Any = self.desired_config
@@ -901,6 +902,7 @@ class EligibilityView:
             facts=facts_map,
             epoch=str(getattr(ctx, "epoch", "")),
             rewarded_ad_ledger=getattr(ctx, "rewarded_ad_ledger", None),
+            gather_trigger_ratio_threshold=getattr(ctx, "gather_trigger_ratio_threshold", None),
         )
 
 
@@ -1556,7 +1558,7 @@ class BaseGameplayModule:
 
 @dataclass(frozen=True)
 class CycleLoopPolicy:
-    """通用受控循环调度策略：声明允许运行的模块白名单、严格阶段顺序及轮间唤醒策略。"""
+    """通用受控循环调度策略：声明允许运行的模块白名单、单模块独立循环分组、后置条件触发与轮间唤醒策略。"""
 
     allowed_module_ids: tuple[str, ...] = ()
     ordered_task_stages: tuple[tuple[str, ...], ...] = ()
@@ -1565,6 +1567,11 @@ class CycleLoopPolicy:
     wakeup_anchor_stage_index: int | None = None
     strict_stage_soft_facts: bool = True
     allow_idle_fill_recheck: bool = False
+    independent_module_loops: bool = False
+    independent_loop_groups: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    post_completion_triggers: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    post_completion_invalidate_facts: tuple[str, ...] = ()
+    gather_trigger_ratio_threshold: float | None = None
 
     def is_module_allowed(self, module_id: str) -> bool:
         if not self.allowed_module_ids:
@@ -1588,6 +1595,45 @@ class CycleLoopPolicy:
         if stage_index < 0 or stage_index >= len(self.ordered_task_stages):
             return ()
         return self.ordered_task_stages[stage_index]
+
+    def group_for_task(self, task_id: str) -> str | None:
+        clean_id = str(task_id or "").strip()
+        if not clean_id or not self.independent_loop_groups:
+            return None
+        for group_id, members in self.independent_loop_groups:
+            if clean_id in members:
+                return group_id
+        return None
+
+    def group_task_ids(self, group_id: str) -> tuple[str, ...]:
+        clean_gid = str(group_id or "").strip()
+        if not clean_gid or not self.independent_loop_groups:
+            return ()
+        for gid, members in self.independent_loop_groups:
+            if gid == clean_gid:
+                return members
+        return ()
+
+    def is_post_triggered_task(self, task_id: str) -> bool:
+        clean_id = str(task_id or "").strip()
+        if not clean_id or not self.post_completion_triggers:
+            return False
+        for _source_id, targets in self.post_completion_triggers:
+            if clean_id in targets:
+                return True
+        return False
+
+    def post_triggers_for_group(self, group_id: str) -> tuple[str, ...]:
+        clean_gid = str(group_id or "").strip()
+        if not clean_gid or not self.post_completion_triggers:
+            return ()
+        out: list[str] = []
+        for source_id, targets in self.post_completion_triggers:
+            if source_id == clean_gid:
+                for tid in targets:
+                    if tid not in out:
+                        out.append(tid)
+        return tuple(out)
 
 
 __all__ = [

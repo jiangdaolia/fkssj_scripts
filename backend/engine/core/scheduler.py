@@ -298,10 +298,12 @@ class TaskScheduler:
         observe_hud_on_ledger_fresh: bool = False,
         cycle_loop_policy: CycleLoopPolicy | None = None,
         rewarded_ad_ledger: Any = None,
+        group_wakeup_resolver: Callable[[str, CycleContext, int], tuple[int, str] | None] | None = None,
     ) -> None:
         self._registry = registry
         self._ledger: Any = None
         self._rewarded_ad_ledger: Any = rewarded_ad_ledger
+        self._group_wakeup_resolver = group_wakeup_resolver
         self._fact_store: FactStore = (
             fact_store
             if fact_store is not None
@@ -327,6 +329,10 @@ class TaskScheduler:
         self._current_day_key: str = ""
         self._standalone_freshness: LedgerFreshness = LedgerFreshness.STALE
         self._preemption_timeouts: list[dict[str, Any]] = []
+        self._armed_post_triggers: set[str] = set()
+        self._completed_groups_this_wave: set[str] = set()
+        self._group_had_completed_this_wave: set[str] = set()
+        self._group_had_degraded_this_wave: set[str] = set()
         if ledger is not None:
             self.bind_ledger(ledger)
 
@@ -356,6 +362,43 @@ class TaskScheduler:
 
     def bind_rewarded_ad_ledger(self, rewarded_ad_ledger: Any) -> None:
         self._rewarded_ad_ledger = rewarded_ad_ledger
+
+    def bind_group_wakeup_resolver(
+        self,
+        resolver: Callable[[str, CycleContext, int], tuple[int, str] | None] | None,
+    ) -> None:
+        self._group_wakeup_resolver = resolver
+
+    def begin_wave(self) -> None:
+        """新波次排空开始前重置本波次独立循环组完成记录。"""
+        self._completed_groups_this_wave.clear()
+        self._group_had_completed_this_wave.clear()
+        self._group_had_degraded_this_wave.clear()
+
+    def _is_independent_loop_mode(self) -> bool:
+        return bool(
+            self._cycle_loop_policy is not None
+            and self._cycle_loop_policy.independent_module_loops
+        )
+
+    def _is_unarmed_post_trigger(self, task_id: str) -> bool:
+        return bool(
+            self._cycle_loop_policy is not None
+            and self._cycle_loop_policy.is_post_triggered_task(task_id)
+            and task_id not in self._armed_post_triggers
+        )
+
+    def _is_group_completed_this_wave(self, task_id: str) -> bool:
+        if not self._is_independent_loop_mode() or not self._completed_groups_this_wave:
+            return False
+        assert self._cycle_loop_policy is not None
+        gid = self._cycle_loop_policy.group_for_task(task_id)
+        return gid is not None and gid in self._completed_groups_this_wave
+
+    def _sync_policy_to_context(self, ctx: CycleContext) -> None:
+        policy = self._cycle_loop_policy
+        if policy is not None and hasattr(ctx, "gather_trigger_ratio_threshold"):
+            ctx.gather_trigger_ratio_threshold = policy.gather_trigger_ratio_threshold
 
     def bind_fact_store(self, fact_store: FactStore) -> None:
         self._fact_store = fact_store
@@ -405,7 +448,10 @@ class TaskScheduler:
             return TaskState.SUSPENDED, SuspendedReason.DEGRADED.value
         if slot.finish_scope is FinishScope.DAILY:
             return TaskState.FINISHED, FinishScope.DAILY.value
-        if slot.wake_at_ms is not None and slot.wake_at_ms > now_ms:
+        if slot.wake_at_ms is not None and (
+            slot.wake_at_ms > now_ms
+            or self._is_group_completed_this_wave(slot.descriptor.task_id)
+        ):
             return TaskState.WAITING, WaitingReason.WAITING_SCHEDULE.value
         if slot.waiting_resource or slot.waiting_fact_blocked:
             return TaskState.WAITING, WaitingReason.WAITING_RESOURCE.value
@@ -415,9 +461,17 @@ class TaskScheduler:
 
     def _activate_due_schedules(self, now_ms: int) -> None:
         for slot in self._slots.values():
+            if self._is_group_completed_this_wave(slot.descriptor.task_id):
+                continue
             if slot.wake_at_ms is not None and slot.wake_at_ms <= now_ms:
                 slot.wake_at_ms = None
                 slot.persistent_schedule = True
+                slot.wait_summary = ""
+                if slot.finish_scope is FinishScope.CYCLE:
+                    slot.finish_scope = None
+                for prov in slot.descriptor.provides_facts:
+                    if prov.scope is FactScope.WAVE:
+                        self._fact_store.invalidate_fact(prov.fact_key)
                 st, _ = self._derive_slot_state(slot, now_ms)
                 if st is TaskState.READY:
                     slot.ready_since_ms = now_ms
@@ -495,6 +549,7 @@ class TaskScheduler:
                 and running_slot is None
                 and slot.finish_scope is FinishScope.CYCLE
                 and not slot.is_running
+                and not self._is_unarmed_post_trigger(task_id)
                 and self._ledger.has_satisfiable_supply_work_for_task(tdesc)
             ):
                 slot.finish_scope = None
@@ -965,6 +1020,7 @@ class TaskScheduler:
             self._rewarded_ad_ledger = ctx.rewarded_ad_ledger
 
         self._last_desired_config = ctx.desired_config
+        self._sync_policy_to_context(ctx)
         self._configured_priorities = resolve_configured_task_priorities(
             self._registry,
             ctx.desired_config,
@@ -987,6 +1043,7 @@ class TaskScheduler:
         self._current_day_key = day_key
 
         self._last_desired_config = ctx.desired_config
+        self._sync_policy_to_context(ctx)
         self._configured_priorities = resolve_configured_task_priorities(
             self._registry,
             ctx.desired_config,
@@ -1043,6 +1100,8 @@ class TaskScheduler:
                     slot.finished_day_key = day_key
                 elif elig.status is TaskEligibilityStatus.FINISHED_CYCLE:
                     slot.finish_scope = FinishScope.CYCLE
+                elif self._is_unarmed_post_trigger(tdesc.task_id):
+                    slot.finish_scope = FinishScope.CYCLE
                 elif (
                     elig.status is TaskEligibilityStatus.WAITING_SCHEDULE
                     and elig.wake_at_ms is not None
@@ -1054,7 +1113,11 @@ class TaskScheduler:
             else:
                 existing.manual_paused = self._is_target_paused(tdesc)
                 existing.degraded = ctx.degradation.is_task_degraded(tdesc.task_id)
-                if elig.status is TaskEligibilityStatus.RUNNABLE:
+                if self._is_unarmed_post_trigger(tdesc.task_id):
+                    if existing.finish_scope is not FinishScope.DAILY:
+                        existing.finish_scope = FinishScope.CYCLE
+                        existing.wake_at_ms = None
+                elif elig.status is TaskEligibilityStatus.RUNNABLE:
                     # 调大当日上限、新增兑换码或 watched_config_paths 变更使原本 finished/waiting_schedule 任务重新就绪
                     if existing.finish_scope is FinishScope.DAILY:
                         existing.finish_scope = None
@@ -1163,11 +1226,14 @@ class TaskScheduler:
         is_regular_wake: bool,
         ctx: CycleContext | None = None,
     ) -> None:
-        """休眠唤醒纯内存预处理：跨日 00:00 复位 ->（常规唤醒时）复位 cycle/waiting_resource 并标脏账本 -> 激活到期定时任务。"""
-        day_key = format_shanghai_day(int(now_ms))
+        """休眠唤醒纯内存预处理：跨日 00:00 复位 ->（常规唤醒时）复位可唤醒槽位并标脏账本 -> 激活到期定时任务。"""
+        ts = int(now_ms)
+        day_key = format_shanghai_day(ts)
         if self._current_day_key and day_key != self._current_day_key:
-            self._apply_cross_day_reset(day_key, now_ms=int(now_ms), ctx=ctx)
+            self._apply_cross_day_reset(day_key, now_ms=ts, ctx=ctx)
         self._current_day_key = day_key
+        self.begin_wave()
+        self._armed_post_triggers.clear()
 
         if is_regular_wake:
             self.mark_ledger_stale(clear_demands=True)
@@ -1177,7 +1243,20 @@ class TaskScheduler:
             )
             if ad_ledger is not None and callable(getattr(ad_ledger, "reset_wave_budget", None)):
                 ad_ledger.reset_wave_budget()
+            independent = self._is_independent_loop_mode()
             for slot in self._slots.values():
+                tid = slot.descriptor.task_id
+                if independent and self._cycle_loop_policy is not None:
+                    if self._cycle_loop_policy.is_post_triggered_task(tid):
+                        if slot.finish_scope is not FinishScope.DAILY:
+                            slot.finish_scope = FinishScope.CYCLE
+                        slot.wake_at_ms = None
+                        slot.waiting_resource = False
+                        slot.waiting_fact_blocked = False
+                        continue
+                    if slot.wake_at_ms is not None and slot.wake_at_ms > ts:
+                        # 单模块独立循环：未到期的单模块保持 WAITING_SCHEDULE，绝不越权复位
+                        continue
                 was_reset = False
                 if slot.finish_scope is FinishScope.CYCLE:
                     slot.finish_scope = None
@@ -1193,13 +1272,13 @@ class TaskScheduler:
                     slot.fact_block_reasons.clear()
                     was_reset = True
                 if was_reset:
-                    st, _ = self._derive_slot_state(slot, int(now_ms))
+                    st, _ = self._derive_slot_state(slot, ts)
                     if st is TaskState.READY:
-                        slot.ready_since_ms = int(now_ms)
+                        slot.ready_since_ms = ts
                         slot.ready_seq = self._next_ready_seq()
 
-        self._activate_due_schedules(int(now_ms))
-        self._sync_fact_dependencies(int(now_ms))
+        self._activate_due_schedules(ts)
+        self._sync_fact_dependencies(ts)
 
     def upgrade_lightweight_wake_to_regular(
         self,
@@ -1208,7 +1287,7 @@ class TaskScheduler:
         executed_task_ids: Iterable[str] = (),
         ctx: CycleContext | None = None,
     ) -> None:
-        """P0 提前唤醒执行耗时越过原定 T_regular 时自动升级为全量排空：复位上一波遗留的 cycle/waiting_resource 并标脏账本。"""
+        """P0 提前唤醒执行耗时越过原定 T_regular 时自动升级为常规排空：复位非独立定时任务并激活到期单模块。"""
         ts = int(now_ms)
         day_key = format_shanghai_day(ts)
         if self._current_day_key and day_key != self._current_day_key:
@@ -1223,9 +1302,20 @@ class TaskScheduler:
         )
         if ad_ledger is not None and callable(getattr(ad_ledger, "reset_wave_budget", None)):
             ad_ledger.reset_wave_budget()
+        independent = self._is_independent_loop_mode()
         for task_id, slot in self._slots.items():
             if task_id in excluded:
                 continue
+            if independent and self._cycle_loop_policy is not None:
+                if (
+                    self._cycle_loop_policy.is_post_triggered_task(task_id)
+                    and task_id not in self._armed_post_triggers
+                ):
+                    if slot.finish_scope is not FinishScope.DAILY:
+                        slot.finish_scope = FinishScope.CYCLE
+                    continue
+                if slot.wake_at_ms is not None and slot.wake_at_ms > ts:
+                    continue
             was_reset = False
             if slot.finish_scope is FinishScope.CYCLE:
                 slot.finish_scope = None
@@ -1267,10 +1357,14 @@ class TaskScheduler:
         if self._current_day_key and day_key != self._current_day_key:
             self._apply_cross_day_reset(day_key, now_ms=ts, ctx=ctx)
         self._current_day_key = day_key
+        self.begin_wave()
+        self._armed_post_triggers.clear()
 
         self.mark_ledger_stale(clear_demands=True)
         self._fact_store.invalidate_scope(FactScope.WAVE)
+        independent = self._is_independent_loop_mode()
         for slot in self._slots.values():
+            tid = slot.descriptor.task_id
             slot.is_running = False
             slot.running_started_at_ms = None
             slot.dwell_started_at_ms = None
@@ -1282,12 +1376,26 @@ class TaskScheduler:
             slot.waiting_fact_blocked = False
             slot.fact_wait_summary = ""
             slot.fact_block_reasons.clear()
-            if not (slot.wake_at_ms is not None and (not clear_ephemeral_schedules or slot.persistent_schedule)):
+            clear_this_ephemeral = bool(
+                (clear_ephemeral_schedules or independent) and not slot.persistent_schedule
+            )
+            if not (slot.wake_at_ms is not None and not clear_this_ephemeral):
                 slot.wait_summary = ""
             slot.unmet_reasons.clear()
+            if (
+                independent
+                and self._cycle_loop_policy is not None
+                and self._cycle_loop_policy.is_post_triggered_task(tid)
+            ):
+                if slot.finish_scope is not FinishScope.DAILY:
+                    slot.finish_scope = FinishScope.CYCLE
+                slot.wake_at_ms = None
+                slot.persistent_schedule = True
+                slot.wait_summary = ""
+                continue
             if slot.finish_scope is FinishScope.CYCLE:
                 slot.finish_scope = None
-            if clear_ephemeral_schedules and not slot.persistent_schedule:
+            if clear_this_ephemeral:
                 slot.wake_at_ms = None
                 slot.persistent_schedule = True
                 slot.wait_summary = ""
@@ -1563,8 +1671,15 @@ class TaskScheduler:
         ts = int(now_ms)
         day_key = format_shanghai_day(ts)
         cross_day = bool(self._current_day_key and day_key != self._current_day_key)
+        independent = self._is_independent_loop_mode()
         for slot in self._slots.values():
             if slot.descriptor.role is TaskRole.BOOTSTRAP:
+                continue
+            if (
+                independent
+                and self._cycle_loop_policy is not None
+                and self._cycle_loop_policy.is_post_triggered_task(slot.descriptor.task_id)
+            ):
                 continue
             if slot.manual_paused:
                 continue
@@ -1577,7 +1692,7 @@ class TaskScheduler:
             if (
                 slot.wake_at_ms is not None
                 and slot.wake_at_ms > ts
-                and (not clear_ephemeral_schedules or slot.persistent_schedule)
+                and not ((clear_ephemeral_schedules or independent) and not slot.persistent_schedule)
             ):
                 continue
             return True
@@ -1595,6 +1710,8 @@ class TaskScheduler:
         cross_day = bool(self._current_day_key and day_key != self._current_day_key)
         for slot in self._slots.values():
             if slot.descriptor.role is TaskRole.BOOTSTRAP:
+                continue
+            if self._is_unarmed_post_trigger(slot.descriptor.task_id):
                 continue
             if slot.manual_paused:
                 continue
@@ -1770,6 +1887,173 @@ class TaskScheduler:
             lambda _slot, eff_tier: eff_tier is PriorityTier.P0,
             now_ms=now_ms,
         )
+
+    def earliest_any_schedule_wake_ms(
+        self,
+        *,
+        now_ms: int | None = None,
+        include_due: bool = False,
+    ) -> int | None:
+        """返回全部活跃非 BOOTSTRAP `waiting_schedule` 槽位（含单模块独立循环与定时冷却）的最早唤醒时刻。"""
+        ts = self._now_ms() if now_ms is None else int(now_ms)
+        earliest: int | None = None
+        for slot in self._slots.values():
+            if slot.descriptor.role is TaskRole.BOOTSTRAP:
+                continue
+            if slot.manual_paused or slot.degraded or slot.is_running:
+                continue
+            if slot.finish_scope is FinishScope.DAILY:
+                continue
+            if slot.wake_at_ms is None:
+                continue
+            if not include_due and slot.wake_at_ms <= ts:
+                continue
+            cand = max(ts, int(slot.wake_at_ms)) if include_due else int(slot.wake_at_ms)
+            if earliest is None or cand < earliest:
+                earliest = cand
+        return earliest
+
+    def schedule_independent_loop_group(
+        self,
+        group_id: str,
+        *,
+        wake_at_ms: int,
+        wait_summary: str = "",
+        now_ms: int | None = None,
+    ) -> tuple[str, ...]:
+        """将指定单模块独立循环组内活跃槽位统一挂起至独立下次唤醒时刻（非持久化，护栏恢复可重建账）。"""
+        _ = now_ms
+        policy = self._cycle_loop_policy
+        if policy is None:
+            return ()
+        members = policy.group_task_ids(group_id)
+        if not members:
+            return ()
+        scheduled: list[str] = []
+        target_wake = int(wake_at_ms)
+        for tid in members:
+            slot = self._slots.get(tid)
+            if slot is None or slot.manual_paused or slot.degraded or slot.is_running:
+                continue
+            if slot.finish_scope is FinishScope.DAILY:
+                continue
+            slot.wake_at_ms = target_wake
+            slot.persistent_schedule = False
+            slot.finish_scope = None
+            slot.waiting_resource = False
+            slot.waiting_fact_blocked = False
+            slot.wait_summary = wait_summary
+            scheduled.append(tid)
+        return tuple(scheduled)
+
+    def arm_post_completion_triggers(
+        self,
+        group_id: str,
+        *,
+        ctx: CycleContext | None = None,
+        now_ms: int | None = None,
+    ) -> tuple[str, ...]:
+        """在触发源循环组正常收尾后，失效声明前置事实并武装对应的后置条件任务。"""
+        policy = self._cycle_loop_policy
+        if policy is None:
+            return ()
+        targets = policy.post_triggers_for_group(group_id)
+        if not targets:
+            return ()
+        ts = self._now_ms(ctx) if now_ms is None else int(now_ms)
+        for fact_key in policy.post_completion_invalidate_facts:
+            self._fact_store.invalidate_fact(fact_key)
+
+        armed: list[str] = []
+        for tid in targets:
+            slot = self._slots.get(tid)
+            if slot is None or slot.manual_paused or slot.degraded or slot.is_running:
+                continue
+            if slot.finish_scope is FinishScope.DAILY:
+                continue
+            self._armed_post_triggers.add(tid)
+            slot.finish_scope = None
+            slot.wake_at_ms = None
+            slot.waiting_resource = False
+            slot.waiting_fact_blocked = False
+            slot.wait_summary = ""
+            slot.unmet_reasons.clear()
+            slot.ready_since_ms = ts
+            slot.ready_seq = self._next_ready_seq()
+            armed.append(tid)
+        self._sync_fact_dependencies(ts)
+        return tuple(armed)
+
+    def _finalize_independent_group_if_complete(
+        self,
+        task_id: str,
+        outcome: TaskExecutionOutcome,
+        *,
+        ctx: CycleContext,
+        now_ms: int,
+    ) -> None:
+        """单模块独立循环组内所有活跃常态任务执行完毕后，写入独立唤醒时刻并按条件武装后置任务。"""
+        if not self._is_independent_loop_mode() or self._cycle_loop_policy is None:
+            return
+        policy = self._cycle_loop_policy
+        group_id = policy.group_for_task(task_id)
+        if not group_id:
+            return
+        if outcome.status is TaskOutcomeStatus.COMPLETED:
+            self._group_had_completed_this_wave.add(group_id)
+        elif outcome.status is TaskOutcomeStatus.DEGRADED:
+            self._group_had_degraded_this_wave.add(group_id)
+
+        if group_id in self._completed_groups_this_wave:
+            return
+
+        members = policy.group_task_ids(group_id)
+        has_pending_member = False
+        has_any_degraded_or_paused = group_id in self._group_had_degraded_this_wave
+        for mid in members:
+            mslot = self._slots.get(mid)
+            if mslot is None:
+                continue
+            if mslot.degraded or mslot.manual_paused:
+                has_any_degraded_or_paused = True
+                continue
+            if mslot.is_running or mslot.preempted:
+                has_pending_member = True
+                break
+            st, _ = self._derive_slot_state(mslot, now_ms)
+            if st is TaskState.READY:
+                has_pending_member = True
+                break
+        if has_pending_member:
+            return
+
+        self._completed_groups_this_wave.add(group_id)
+
+        wake_at_ms: int | None = None
+        wait_summary = ""
+        if self._group_wakeup_resolver is not None:
+            resolved = self._group_wakeup_resolver(group_id, ctx, now_ms)
+            if resolved is not None:
+                wake_at_ms, wait_summary = int(resolved[0]), str(resolved[1] or "")
+        if wake_at_ms is None:
+            wake_at_ms = int(now_ms) + int(
+                round(max(1.0, float(policy.fallback_cooldown_s)) * 1000.0)
+            )
+            wait_summary = "fallback_5m"
+
+        self.schedule_independent_loop_group(
+            group_id,
+            wake_at_ms=wake_at_ms,
+            wait_summary=wait_summary,
+            now_ms=now_ms,
+        )
+
+        if (
+            policy.post_triggers_for_group(group_id)
+            and group_id in self._group_had_completed_this_wave
+            and not has_any_degraded_or_paused
+        ):
+            self.arm_post_completion_triggers(group_id, ctx=ctx, now_ms=now_ms)
 
     def earliest_higher_priority_schedule_wake_ms(
         self,
@@ -2206,6 +2490,7 @@ class TaskScheduler:
             ctx.fact_store = self._fact_store
         if self._rewarded_ad_ledger is not None and ctx.rewarded_ad_ledger is None:
             ctx.rewarded_ad_ledger = self._rewarded_ad_ledger
+        self._sync_policy_to_context(ctx)
 
         now_ms = self._now_ms(ctx)
         self._probe_clean_hud_wakeups_if_needed(ctx, now_ms)
@@ -2454,6 +2739,20 @@ class TaskScheduler:
             if await self._finalize_bootstrap_if_ready(ctx, end_ms):
                 baseline_observed = True
 
+        if (
+            self._cycle_loop_policy is not None
+            and self._cycle_loop_policy.is_post_triggered_task(tdesc.task_id)
+            and outcome.status is not TaskOutcomeStatus.PREEMPTED
+        ):
+            self._armed_post_triggers.discard(tdesc.task_id)
+
+        self._finalize_independent_group_if_complete(
+            tdesc.task_id,
+            outcome,
+            ctx=ctx,
+            now_ms=end_ms,
+        )
+
         exclude_reactivate = (
             tdesc.task_id if outcome.status is TaskOutcomeStatus.COMPLETED else None
         )
@@ -2518,6 +2817,7 @@ class TaskScheduler:
         max_steps: int = 256,
     ) -> list[TaskStepRecord]:
         """连续排空所有可执行任务直至达成队列静止（无 running 且无 ready）。"""
+        self.begin_wave()
         records: list[TaskStepRecord] = []
         for _ in range(max(1, int(max_steps))):
             rec = await self.step_once(ctx)

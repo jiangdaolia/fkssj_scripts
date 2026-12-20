@@ -203,6 +203,8 @@ class CycleContext:
     factory_progress_state: Any = None
     # 会话级激励广告池与波次限流账本（ADR-0023）
     rewarded_ad_ledger: Any = None
+    # 基础原料低水位补采占比阈值（ADR-0024；None 表示不施加占比门槛）
+    gather_trigger_ratio_threshold: float | None = None
     _preempt_check_fn: Callable[[], bool] | None = field(default=None, repr=False)
     _dwell_start_fn: Callable[[int | None], None] | None = field(default=None, repr=False)
     _resume_ctx_fn: Callable[[str | None], dict[str, Any]] | None = field(
@@ -622,6 +624,8 @@ class TaskExecutionContext:
     factory_progress_state: Any = None
     # 会话级激励广告池与波次限流账本（ADR-0023）
     rewarded_ad_ledger: Any = None
+    # 基础原料低水位补采占比阈值（ADR-0024；None 表示不施加占比门槛）
+    gather_trigger_ratio_threshold: float | None = None
 
     # 当前任务与只读协作调度钩子
     current_task_id: str | None = None
@@ -740,6 +744,7 @@ class TaskExecutionContext:
             factory_progress_store=cycle_ctx.factory_progress_store,
             factory_progress_state=cycle_ctx.factory_progress_state,
             rewarded_ad_ledger=cycle_ctx.rewarded_ad_ledger,
+            gather_trigger_ratio_threshold=cycle_ctx.gather_trigger_ratio_threshold,
             current_task_id=cycle_ctx.current_task_id,
             _preempt_check_fn=cycle_ctx._preempt_check_fn,
             _dwell_start_fn=cycle_ctx._dwell_start_fn,

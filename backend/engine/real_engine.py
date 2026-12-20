@@ -88,12 +88,18 @@ from backend.engine.scheduling_projector import (
     project_scheduling_config,
 )
 from backend.engine.three_module_loop import (
+    DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD,
     DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S,
+    FACTORY_LOOP_GROUP_ID,
+    FARM_LOOP_GROUP_ID,
     MUSEUM_ALLOWED_MODULE_IDS,
     REWARDED_AD_ALLOWED_MODULE_IDS,
-    build_three_module_loop_policy,
+    build_single_module_loop_policy,
+    compute_factory_independent_wake_at_ms,
+    compute_farm_independent_wake_at_ms,
     compute_farm_wakeup_at_ms,
     compute_shortest_production_wake_at_ms,
+    resolve_default_independent_group_wake_ms,
     resolve_earliest_factory_claim_ms as resolve_three_module_factory_claim_ms,
     resolve_earliest_farm_mature_ms,
     resolve_earliest_museum_due_ms,
@@ -151,18 +157,20 @@ class RealSchedulerConfig:
     prevent_display_sleep: bool = True
 
     @classmethod
-    def for_three_module_loop(
+    def for_single_module_loop(
         cls,
         *,
         fallback_cooldown_s: float = DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S,
         prevent_display_sleep: bool = True,
         include_rewarded_ad: bool = False,
         include_museum: bool = False,
+        gather_trigger_ratio_threshold: float | None = DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD,
+        independent_module_loops: bool = True,
         **kwargs: Any,
     ) -> "RealSchedulerConfig":
-        """构造「农作物 -> 工厂 -> 基础原料采补」三模块循环 + 工厂最短生成时间唤醒配置。
+        """构造单模块独立循环配置（农场独立循环 + 工厂独立循环 + 工厂后置 `< 80%` 低水位补采，ADR-0024）。
 
-        当 `include_rewarded_ad=True`（控制台默认模式）时，在三模块阶段之后额外放行 5 个常驻激励广告模块，
+        当 `include_rewarded_ad=True`（控制台默认模式）时，额外放行 5 个常驻激励广告模块，
         其执行受控制台开关 `welfare.rewardedAd.enabled` 与每日 `FinishScope.DAILY` 持久化门控；
         当 `include_museum=True` 时，额外放行博物馆 4 小时探宝派遣模块（受 `island.museum.enabled` 与冷却门控）。
         """
@@ -172,11 +180,36 @@ class RealSchedulerConfig:
         if include_museum:
             extra_allowed.extend(MUSEUM_ALLOWED_MODULE_IDS)
         return cls(
-            cycle_loop_policy=build_three_module_loop_policy(
+            cycle_loop_policy=build_single_module_loop_policy(
                 fallback_cooldown_s=fallback_cooldown_s,
                 extra_allowed_module_ids=tuple(extra_allowed),
+                gather_trigger_ratio_threshold=gather_trigger_ratio_threshold,
+                independent_module_loops=independent_module_loops,
             ),
             prevent_display_sleep=prevent_display_sleep,
+            **kwargs,
+        )
+
+    @classmethod
+    def for_three_module_loop(
+        cls,
+        *,
+        fallback_cooldown_s: float = DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S,
+        prevent_display_sleep: bool = True,
+        include_rewarded_ad: bool = False,
+        include_museum: bool = False,
+        gather_trigger_ratio_threshold: float | None = DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD,
+        independent_module_loops: bool = True,
+        **kwargs: Any,
+    ) -> "RealSchedulerConfig":
+        """兼容旧构造入口，默认委托 `for_single_module_loop`（ADR-0024）。"""
+        return cls.for_single_module_loop(
+            fallback_cooldown_s=fallback_cooldown_s,
+            prevent_display_sleep=prevent_display_sleep,
+            include_rewarded_ad=include_rewarded_ad,
+            include_museum=include_museum,
+            gather_trigger_ratio_threshold=gather_trigger_ratio_threshold,
+            independent_module_loops=independent_module_loops,
             **kwargs,
         )
 
@@ -879,12 +912,110 @@ class RealExecutionEngine:
             now_ms=now_ms,
         )
 
+    def _resolve_independent_group_wake_ms(
+        self,
+        session: _RealAccountSession,
+        group_id: str,
+        ctx: CycleContext,
+        now_ms: int,
+    ) -> tuple[int, str]:
+        """解析单模块独立循环组完成后的独立下次唤醒时刻（校验启停/暂停/降级门禁与 5 分钟保底）。"""
+        policy = self._scheduler_config.cycle_loop_policy
+        fallback_s = (
+            policy.fallback_cooldown_s
+            if policy is not None
+            else DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S
+        )
+        clean_gid = str(group_id or "").strip()
+        if clean_gid == FARM_LOOP_GROUP_ID:
+            earliest_farm_ms = self._resolve_farm_earliest_mature_ms(
+                session, now_ms=now_ms
+            )
+            return compute_farm_independent_wake_at_ms(
+                now_ms=now_ms,
+                earliest_farm_ms=earliest_farm_ms,
+                fallback_cooldown_s=fallback_s,
+            )
+        if clean_gid == FACTORY_LOOP_GROUP_ID:
+            earliest_factory_ms = self._resolve_factory_earliest_claim_ms(
+                session, now_ms=now_ms
+            )
+            if earliest_factory_ms is None:
+                rt_state = (
+                    ctx.runtime_state if isinstance(ctx.runtime_state, Mapping) else None
+                )
+                earliest_factory_ms = resolve_three_module_factory_claim_ms(
+                    ctx,
+                    runtime_state=rt_state,
+                )
+            factory_min_next_visit_ms: int | None = None
+            f_state = getattr(ctx, "factory_progress_state", None)
+            f_dyn = getattr(f_state, "dynamic", None) if f_state is not None else None
+            if (
+                f_dyn is not None
+                and getattr(f_dyn, "calibrated", False) is True
+                and not getattr(f_dyn, "dirty_reason", None)
+            ):
+                raw_min_v = getattr(f_dyn, "min_next_visit_at_ms", None)
+                if raw_min_v is not None and not isinstance(raw_min_v, bool):
+                    factory_min_next_visit_ms = int(raw_min_v)
+            return compute_factory_independent_wake_at_ms(
+                now_ms=now_ms,
+                earliest_production_ms=earliest_factory_ms,
+                fallback_cooldown_s=fallback_s,
+                factory_min_next_visit_at_ms=factory_min_next_visit_ms,
+            )
+        return resolve_default_independent_group_wake_ms(
+            clean_gid,
+            ctx,
+            now_ms=now_ms,
+            fallback_cooldown_s=fallback_s,
+        )
+
     def _compute_quiescent_cooldown_window(
         self, session: _RealAccountSession, *, now_ms: int
     ) -> tuple[str, int, int, int, int, str]:
-        """计算队列静止轮间冷却窗口：受控三模块循环取工厂与农田最早到期时间（保底 5 分钟），否则走工厂/农田到期与 5~10 分钟策略。"""
+        """计算队列静止轮间冷却窗口：单模块独立循环取所有已启用单模块的最早独立唤醒时刻，否则走既有最短唤醒或 5~10 分钟策略。"""
         cfg = self._scheduler_config
         policy = cfg.cycle_loop_policy
+        if (
+            policy is not None
+            and policy.independent_module_loops
+            and session.scheduler is not None
+        ):
+            candidates: list[int] = []
+            sched_wake = session.scheduler.earliest_any_schedule_wake_ms(
+                now_ms=now_ms,
+                include_due=True,
+            )
+            if sched_wake is not None:
+                candidates.append(int(sched_wake))
+            earliest_museum_ms = self._resolve_museum_earliest_due_ms(
+                session, now_ms=now_ms
+            )
+            if earliest_museum_ms is not None and int(earliest_museum_ms) > now_ms:
+                candidates.append(int(earliest_museum_ms))
+            if candidates:
+                t_regular = min(candidates)
+            else:
+                t_regular = now_ms + int(
+                    round(max(1.0, float(policy.fallback_cooldown_s)) * 1000.0)
+                )
+            next_wake_at = t_regular
+            wake_kind = "regular"
+            p0_due = session.scheduler.earliest_p0_schedule_wake_ms(now_ms=now_ms)
+            if p0_due is not None and p0_due < t_regular:
+                next_wake_at = max(now_ms, int(p0_due))
+                wake_kind = "p0_schedule"
+            return (
+                "quiescent",
+                t_regular,
+                t_regular,
+                t_regular,
+                next_wake_at,
+                wake_kind,
+            )
+
         if policy is not None and policy.use_shortest_production_wakeup:
             earliest_factory_ms = self._resolve_factory_earliest_claim_ms(
                 session, now_ms=now_ms
@@ -1896,6 +2027,11 @@ class RealExecutionEngine:
                 observe_hud_on_ledger_fresh=True,
                 cycle_loop_policy=self._scheduler_config.cycle_loop_policy,
                 rewarded_ad_ledger=session.rewarded_ad_ledger,
+                group_wakeup_resolver=(
+                    lambda gid, c, ts, _s=session: self._resolve_independent_group_wake_ms(
+                        _s, gid, c, ts
+                    )
+                ),
             )
             session.modular_ctx = CycleContext.for_snapshot(
                 account_id=account_id,
@@ -2595,6 +2731,11 @@ class RealExecutionEngine:
                 observe_hud_on_ledger_fresh=True,
                 cycle_loop_policy=self._scheduler_config.cycle_loop_policy,
                 rewarded_ad_ledger=session.rewarded_ad_ledger,
+                group_wakeup_resolver=(
+                    lambda gid, c, ts, _s=session: self._resolve_independent_group_wake_ms(
+                        _s, gid, c, ts
+                    )
+                ),
             )
             ctx.fact_store = session.fact_store
             ctx.rewarded_ad_ledger = session.rewarded_ad_ledger
@@ -2843,6 +2984,7 @@ class RealExecutionEngine:
 
         async def _drain_wave_on_clean_hud(_round_idx: int) -> CycleContext:
             ctx, _ = self._refresh_context_for_snapshot(session, now_ms=self._now_ms())
+            scheduler.begin_wave()
             session.anchor_stage_completed_at_ms = None
             session.farm_stage_completed_at_ms = None
             policy = self._scheduler_config.cycle_loop_policy

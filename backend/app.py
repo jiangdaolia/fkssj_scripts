@@ -91,7 +91,7 @@ def create_app(
     resolved_real_scheduler_config = (
         real_scheduler_config
         if real_scheduler_config is not None
-        else RealSchedulerConfig.for_three_module_loop(
+        else RealSchedulerConfig.for_single_module_loop(
             include_rewarded_ad=True,
             include_museum=True,
         )

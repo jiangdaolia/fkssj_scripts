@@ -23,6 +23,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
+from fractions import Fraction
 from typing import Any, Literal
 
 import numpy as np
@@ -93,6 +94,7 @@ GATHER_SUBSCENE_RED_BACK_PT: tuple[float, float] = (65.0, 1515.0)
 GATHER_SETTLEMENT_DISMISS_PT: tuple[float, float] = CONGRATS_SAFE_BLANK_PT  # (560.0, 1545.0)
 DEFAULT_GATHER_EXIT_SETTLE_S: float = 0.5
 MAX_GATHER_SETTLEMENT_DISMISS_CLICKS: int = 3
+DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD: float = 0.80  # 工厂后置低水位补采占比门槛（严格 < 80%）
 
 DEFAULT_GATHER_STOP_REASON_LABELS: dict[str, str] = {
     "full": "满仓撤回",
@@ -288,6 +290,46 @@ def _are_spec_materials_full(
 ) -> bool:
     mat_statuses = [statuses[m] for m in spec.materials if m in statuses]
     return len(mat_statuses) == len(spec.materials) and all(st.is_full for st in mat_statuses)
+
+
+def should_trigger_gather_for_spec(
+    spec: GatherSubsceneNavSpec,
+    statuses: Mapping[str, BasicMaterialStatus],
+    *,
+    trigger_ratio_threshold: float | None = None,
+) -> tuple[bool, str]:
+    """按子场景独立判定是否应进场补采，返回 `(should_run, skip_reason)`（ADR-0024）。
+
+    规则：
+    1. 负责的基础原料全部满仓 -> `(False, "warehouse_full")`；
+    2. `trigger_ratio_threshold is None`（未开启占比门槛）-> 未全满仓即触发 `(True, "")`；
+    3. 开启占比门槛（如 `0.80`）时，仅当负责的任一基础原料满足精确有理数比值 `owned / cap < threshold`
+       才触发进场；若某原料上限 `cap` 与 `ratio` 均未知且未见满仓红条，则保守允许进场由子场景满仓短路兜底；
+       全部负责原料均 `>= threshold`（或满仓）时返回 `(False, "above_threshold")`。
+    """
+    if _are_spec_materials_full(spec, statuses):
+        return False, "warehouse_full"
+    if trigger_ratio_threshold is None or float(trigger_ratio_threshold) <= 0.0:
+        return True, ""
+
+    threshold_frac = Fraction(str(float(trigger_ratio_threshold)))
+    for mat in spec.materials:
+        st = statuses.get(mat)
+        if st is None:
+            return True, ""
+        if st.is_full:
+            continue
+        if st.owned is not None and st.cap is not None and st.cap > 0:
+            if Fraction(int(st.owned), int(st.cap)) < threshold_frac:
+                return True, ""
+            continue
+        if st.ratio is not None:
+            if Fraction(str(round(float(st.ratio), 6))) < threshold_frac:
+                return True, ""
+            continue
+        # 未知精确上限且未命中满仓红条：保守允许进场，由子场景第 0 秒满仓短路兜底
+        return True, ""
+    return False, "above_threshold"
 
 
 @dataclass(frozen=True)
@@ -1044,13 +1086,21 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
         callbacks_factory: Callable[[TaskExecutionContext], GatherSubsceneCallbacks],
         exit_settle_s: float = DEFAULT_GATHER_EXIT_SETTLE_S,
         stop_reason_labels: Mapping[str, str] = DEFAULT_GATHER_STOP_REASON_LABELS,
+        trigger_ratio_threshold: float | None = None,
     ) -> None:
         self.descriptor = descriptor
         self.nav_spec = nav_spec
         self._callbacks_factory = callbacks_factory
         self._exit_settle_s = max(0.0, float(exit_settle_s))
         self._stop_reason_labels = dict(stop_reason_labels)
+        self._trigger_ratio_threshold = trigger_ratio_threshold
         self._run_state: dict[str, Any] = {}
+
+    def _resolve_trigger_ratio_threshold(self, source: Any) -> float | None:
+        ctx_val = getattr(source, "gather_trigger_ratio_threshold", None)
+        if ctx_val is not None:
+            return float(ctx_val)
+        return self._trigger_ratio_threshold
 
     @staticmethod
     def _is_enabled_in_config(config_key: str, desired_config: Mapping[str, Any] | None) -> bool:
@@ -1088,8 +1138,14 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
             return TaskEligibility.disabled("switch_disabled")
         fact = view.get_fact(FACT_HUD_BASIC_MATERIALS)
         if fact is not None and isinstance(fact.value, Mapping):
-            if _are_spec_materials_full(self.nav_spec, fact.value):
-                return TaskEligibility.finished_cycle("warehouse_full")
+            threshold = self._resolve_trigger_ratio_threshold(view)
+            should_run, skip_reason = should_trigger_gather_for_spec(
+                self.nav_spec,
+                fact.value,
+                trigger_ratio_threshold=threshold,
+            )
+            if not should_run:
+                return TaskEligibility.finished_cycle(skip_reason)
         return TaskEligibility.runnable()
 
     def has_idle_work(self, ctx: TaskExecutionContext) -> bool:
@@ -1100,7 +1156,7 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
         if not isinstance(raw_out, GatherSceneRun):
             raw_out = ctx.get_output(self.nav_spec.module_id)
         if isinstance(raw_out, GatherSceneRun):
-            if raw_out.skipped_reason == "warehouse_full":
+            if raw_out.skipped_reason in ("warehouse_full", "above_threshold"):
                 return False
             if raw_out.stop_reason in ("oxygen_depleted", "max_dwell_reached", "no_progress"):
                 return False
@@ -1110,7 +1166,13 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
         statuses = _sync_statuses_with_ledger(ctx, get_basic_material_statuses(ctx))
         if not statuses:
             return True
-        return not _are_spec_materials_full(self.nav_spec, statuses)
+        threshold = self._resolve_trigger_ratio_threshold(ctx)
+        should_run, _reason = should_trigger_gather_for_spec(
+            self.nav_spec,
+            statuses,
+            trigger_ratio_threshold=threshold,
+        )
+        return should_run
 
     async def enter(
         self,
@@ -1122,22 +1184,46 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
         raise_if_interrupted(ctx)  # type: ignore[arg-type]
         self._run_state = {}
 
+        fact_store = getattr(ctx, "fact_store", None)
+        force_refresh = bool(
+            fact_store is not None
+            and not fact_store.is_fresh(
+                FACT_HUD_BASIC_MATERIALS,
+                now_ms=ctx.now_ms(),
+                day_key=ctx.day_key,
+            )
+        )
+        hud_for_sample = ctx.last_clean_hud_frame
+        if force_refresh and hud_for_sample is not None:
+            last_fid = ctx.get_output("island.gather:_last_sampled_hud_frame_id")
+            cur_fid = getattr(hud_for_sample, "frame_id", None)
+            if last_fid is not None and cur_fid == last_fid:
+                hud_for_sample = None
+
         statuses = ensure_basic_material_statuses(
             ctx,
-            hud_frame=ctx.last_clean_hud_frame,
+            hud_frame=hud_for_sample,
+            force=force_refresh,
             label_prefix=f"gather:{self.nav_spec.config_key}",
         )
-        statuses = _sync_statuses_with_ledger(ctx, statuses)
+        if not force_refresh:
+            statuses = _sync_statuses_with_ledger(ctx, statuses)
 
-        if _are_spec_materials_full(self.nav_spec, statuses):
-            self._record_skipped_run(ctx, "warehouse_full")
-            if ctx.ledger is not None:
+        threshold = self._resolve_trigger_ratio_threshold(ctx)
+        should_run, skip_reason = should_trigger_gather_for_spec(
+            self.nav_spec,
+            statuses,
+            trigger_ratio_threshold=threshold,
+        )
+        if not should_run:
+            self._record_skipped_run(ctx, skip_reason)
+            if skip_reason == "warehouse_full" and ctx.ledger is not None:
                 for m in self.nav_spec.materials:
                     ctx.ledger.mark_stock_capped(m, is_raw_full=True)
             return EntryVerificationResult.ok(
-                target_name=f"{self.nav_spec.scene}:warehouse_full",
-                matched_anchors=("hud_basic_materials_full",),
-                meta={"alreadyFull": True},
+                target_name=f"{self.nav_spec.scene}:{skip_reason}",
+                matched_anchors=(f"hud_basic_materials_{skip_reason}",),
+                meta={"alreadyFull": True, "skipReason": skip_reason},
             )
 
         before_owned: dict[str, int | None] = {
@@ -1185,11 +1271,12 @@ class ActiveGatherTaskUnit(BaseAutonomousTask):
         raise_if_interrupted(ctx)  # type: ignore[arg-type]
 
         if entry.meta.get("alreadyFull"):
+            skip_reason = str(entry.meta.get("skipReason") or "warehouse_full")
             return TaskExecutionDraft.completed(
                 finish_scope=FinishScope.CYCLE,
                 claimed_made_progress=False,
                 verified_noop=True,
-                verified_noop_reason="warehouse_full",
+                verified_noop_reason=skip_reason,
             )
 
         ports = require_ports(ctx)  # type: ignore[arg-type]
@@ -1539,6 +1626,7 @@ class BaseActiveGatherModule(BaseGameplayModule):
         labels = {
             "switch_disabled": "开关未开启",
             "warehouse_full": f"{mat_names}已满仓",
+            "above_threshold": f"{mat_names}库存均≥80%",
         }
         return labels.get(reason, reason)
 
@@ -1673,6 +1761,7 @@ __all__ = [
     "CENTERED_FACILITY_PT",
     "DEFAULT_GATHER_EXIT_SETTLE_S",
     "DEFAULT_GATHER_STOP_REASON_LABELS",
+    "DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD",
     "DIVING_NAV_SPEC",
     "EntryVerifier",
     "FISHING_NAV_SPEC",
@@ -1700,4 +1789,5 @@ __all__ = [
     "measure_auto_gear_mad",
     "navigate_to_gather_subscene",
     "run_gather_subscene",
+    "should_trigger_gather_for_spec",
 ]

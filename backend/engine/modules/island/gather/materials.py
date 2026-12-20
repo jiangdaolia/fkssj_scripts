@@ -606,6 +606,11 @@ def ensure_basic_material_statuses(
 
     sync_working_stock_to_context(ctx, working_stock)
     set_basic_material_statuses(ctx, statuses, producer_task_id=label_prefix)
+    if hasattr(ctx, "set_output"):
+        ctx.set_output(
+            "island.gather:_last_sampled_hud_frame_id",
+            getattr(active_frame, "frame_id", None),
+        )
     return statuses
 
 

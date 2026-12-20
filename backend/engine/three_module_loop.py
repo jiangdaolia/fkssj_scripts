@@ -1,14 +1,15 @@
-"""三模块受控循环编排策略与工厂/农田联合最短生成时间唤醒计算。
+"""单模块独立循环编排策略、工厂后置 80% 低水位补采绑定与独立最短生成时间唤醒计算（ADR-0024）。
 
 核心契约：
-- 仅运行三大基地经济循环模块，并按严格阶段顺序执行：
-  1. 农作物模块：`island.farm:harvest` -> `island.farm:replant`
-  2. 工厂模块：`island.factory:collect` -> `island.factory:produce`
-  3. 基础原料采补模块（主动补采三件套）：`island.gather.salvage:collect` ->
-     `island.gather.fishing:collect` -> `island.gather.diving:collect`
-- 每轮排空进入轮间冷却后，下次唤醒时刻取工厂在产最短剩余生成时间（`min(next_claim_at_ms)`）
-  与农田在田作物最早成熟时间（`min(mature_at_ms)`）中的更早者；仅当两者均无有效在产/生长
-  完工时刻时，回退至保底 5 分钟（300 秒）。
+- 核心基地经济模块按「模块独立循环」运行，各单模块维护独立到期时刻、到点仅唤醒自身，撞车时按优先级依次执行：
+  1. 农作物独立循环（`island.farm`）：`island.farm:harvest` -> `island.farm:replant`，
+     下次唤醒 = 第 1 波作物最早成熟时间 + 2 分钟（无在田作物保底 5 分钟）；
+  2. 生产建筑独立循环（`island.factory`）：`island.factory:collect` -> `island.factory:produce`，
+     下次唤醒 = `max(全厂最早在产完工时间, 5 分钟最低循环底线)`（无在产队列保底 5 分钟）；
+  3. 工厂后置低水位补采（`island.gather.salvage:collect` -> `island.gather.fishing:collect` ->
+     `island.gather.diving:collect`）：仅在工厂循环正常结束后激活，强制重采工厂消耗后的 7 行基础原料实时水位，
+     按子场景独立判定任一负责基础原料占比严格 `< 80%` 才进场补满。
+- 博物馆探宝（`island.museum`）与 5 个每日激励广告继续作为各自独立的定时/每日单模块保留在控制台默认白名单中。
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from typing import Any
 
 from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import CycleLoopPolicy
+from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS
 from backend.engine.factory_progress_bridge import resolve_factory_progress_state
 from backend.engine.modules.island._supply_helpers import FARM_WAVE_STATE_KEY
 from backend.engine.modules.island.factory_unified.skip_gate import (
@@ -26,6 +28,7 @@ from backend.engine.modules.island.factory_unified.skip_gate import (
 
 DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S: float = 300.0
 DEFAULT_FARM_WAKEUP_DELAY_S: float = 120.0  # 农田第 1 波成熟后再延迟 2 分钟启动
+DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD: float = 0.80  # 工厂后置基础原料采补占比触发门槛（严格 < 80%）
 
 
 def compute_farm_wakeup_at_ms(
@@ -76,18 +79,39 @@ THREE_MODULE_ORDERED_STAGES: tuple[tuple[str, ...], ...] = (
     ),
 )
 
+FARM_LOOP_GROUP_ID: str = "island.farm"
+FACTORY_LOOP_GROUP_ID: str = "island.factory"
+
+SINGLE_MODULE_LOOP_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (FARM_LOOP_GROUP_ID, ("island.farm:harvest", "island.farm:replant")),
+    (FACTORY_LOOP_GROUP_ID, ("island.factory:collect", "island.factory:produce")),
+)
+
+FACTORY_POST_COMPLETION_TRIGGERS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        FACTORY_LOOP_GROUP_ID,
+        (
+            "island.gather.salvage:collect",
+            "island.gather.fishing:collect",
+            "island.gather.diving:collect",
+        ),
+    ),
+)
+
 FACTORY_ANCHOR_STAGE_INDEX: int = 1
 
 
-def build_three_module_loop_policy(
+def build_single_module_loop_policy(
     *,
     fallback_cooldown_s: float = DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S,
     extra_allowed_module_ids: Sequence[str] = (),
+    gather_trigger_ratio_threshold: float | None = DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD,
+    independent_module_loops: bool = True,
 ) -> CycleLoopPolicy:
-    """构造「农作物 -> 工厂 -> 基础原料采补（拾荒/钓鱼/潜水）」三模块循环策略。
+    """构造单模块独立循环策略（农场独立循环 + 工厂独立循环 + 工厂后置 `< 80%` 低水位补采，ADR-0024）。
 
-    `extra_allowed_module_ids` 为空时严格保持纯净三模块白名单；若显式传入附加模块（例如
-    `REWARDED_AD_ALLOWED_MODULE_IDS`），这些模块自动排在三模块阶段之后执行，不影响原有阶段顺序与唤醒机制。
+    `extra_allowed_module_ids` 为空时严格保持基础经济模块白名单；若显式传入附加模块（例如
+    `REWARDED_AD_ALLOWED_MODULE_IDS`、`MUSEUM_ALLOWED_MODULE_IDS`），这些模块同样作为各自独立的定时/每日单模块运行。
     """
     allowed: list[str] = list(THREE_MODULE_ALLOWED_MODULE_IDS)
     for raw_id in extra_allowed_module_ids:
@@ -102,6 +126,29 @@ def build_three_module_loop_policy(
         wakeup_anchor_stage_index=FACTORY_ANCHOR_STAGE_INDEX,
         strict_stage_soft_facts=True,
         allow_idle_fill_recheck=False,
+        independent_module_loops=bool(independent_module_loops),
+        independent_loop_groups=SINGLE_MODULE_LOOP_GROUPS if independent_module_loops else (),
+        post_completion_triggers=FACTORY_POST_COMPLETION_TRIGGERS if independent_module_loops else (),
+        post_completion_invalidate_facts=(
+            (FACT_HUD_BASIC_MATERIALS,) if independent_module_loops else ()
+        ),
+        gather_trigger_ratio_threshold=gather_trigger_ratio_threshold,
+    )
+
+
+def build_three_module_loop_policy(
+    *,
+    fallback_cooldown_s: float = DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S,
+    extra_allowed_module_ids: Sequence[str] = (),
+    gather_trigger_ratio_threshold: float | None = DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD,
+    independent_module_loops: bool = True,
+) -> CycleLoopPolicy:
+    """兼容旧入口名，默认构造单模块独立循环 + 工厂后置 `< 80%` 低水位补采策略（ADR-0024）。"""
+    return build_single_module_loop_policy(
+        fallback_cooldown_s=fallback_cooldown_s,
+        extra_allowed_module_ids=extra_allowed_module_ids,
+        gather_trigger_ratio_threshold=gather_trigger_ratio_threshold,
+        independent_module_loops=independent_module_loops,
     )
 
 
@@ -340,18 +387,116 @@ def compute_shortest_production_wake_at_ms(
     return min(candidates, key=lambda item: item[0])
 
 
+def compute_farm_independent_wake_at_ms(
+    *,
+    now_ms: int,
+    earliest_farm_ms: int | None,
+    fallback_cooldown_s: float = DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S,
+    farm_wakeup_delay_s: float = DEFAULT_FARM_WAKEUP_DELAY_S,
+) -> tuple[int, str]:
+    """计算农作物单模块独立下次唤醒时刻：第 1 波成熟 + 2 分钟，无在田作物或已过期回退保底 5 分钟。"""
+    now_i = int(now_ms)
+    fallback_ms = now_i + int(round(max(1.0, float(fallback_cooldown_s)) * 1000.0))
+    farm_target_ms = compute_farm_wakeup_at_ms(
+        earliest_farm_ms, delay_s=farm_wakeup_delay_s
+    )
+    if farm_target_ms is not None and farm_target_ms > now_i:
+        return farm_target_ms, "farm_shortest"
+    return fallback_ms, "farm_fallback_5m"
+
+
+def compute_factory_independent_wake_at_ms(
+    *,
+    now_ms: int,
+    earliest_production_ms: int | None,
+    fallback_cooldown_s: float = DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S,
+    factory_min_next_visit_at_ms: int | None = None,
+) -> tuple[int, str]:
+    """计算工厂单模块独立下次唤醒时刻：`max(全厂最早在产完工, 5 分钟底线)`，无在产或已过期回退保底 5 分钟。"""
+    now_i = int(now_ms)
+    fallback_ms = now_i + int(round(max(1.0, float(fallback_cooldown_s)) * 1000.0))
+    if earliest_production_ms is not None and not isinstance(earliest_production_ms, bool):
+        fac_target_ms = int(earliest_production_ms)
+        if (
+            factory_min_next_visit_at_ms is not None
+            and not isinstance(factory_min_next_visit_at_ms, bool)
+        ):
+            fac_target_ms = max(fac_target_ms, int(factory_min_next_visit_at_ms))
+        if fac_target_ms > now_i:
+            return fac_target_ms, "factory_shortest"
+    return fallback_ms, "factory_fallback_5m"
+
+
+def resolve_default_independent_group_wake_ms(
+    group_id: str,
+    ctx: CycleContext | None,
+    *,
+    now_ms: int,
+    fallback_cooldown_s: float = DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S,
+) -> tuple[int, str]:
+    """默认独立循环组下一次唤醒时间解析器（供独立 TaskScheduler 场景直接复用）。"""
+    clean_gid = str(group_id or "").strip()
+    rt_state = (
+        ctx.runtime_state
+        if ctx is not None and isinstance(ctx.runtime_state, Mapping)
+        else None
+    )
+    if clean_gid == FARM_LOOP_GROUP_ID:
+        earliest_farm_ms = resolve_earliest_farm_mature_ms(
+            ctx, runtime_state=rt_state, now_ms=now_ms
+        )
+        return compute_farm_independent_wake_at_ms(
+            now_ms=now_ms,
+            earliest_farm_ms=earliest_farm_ms,
+            fallback_cooldown_s=fallback_cooldown_s,
+        )
+    if clean_gid == FACTORY_LOOP_GROUP_ID:
+        earliest_factory_ms = resolve_earliest_factory_claim_ms(
+            ctx, runtime_state=rt_state
+        )
+        factory_min_next_visit_ms: int | None = None
+        if ctx is not None:
+            f_state = getattr(ctx, "factory_progress_state", None)
+            f_dyn = getattr(f_state, "dynamic", None) if f_state is not None else None
+            if (
+                f_dyn is not None
+                and getattr(f_dyn, "calibrated", False) is True
+                and not getattr(f_dyn, "dirty_reason", None)
+            ):
+                raw_min_v = getattr(f_dyn, "min_next_visit_at_ms", None)
+                if raw_min_v is not None and not isinstance(raw_min_v, bool):
+                    factory_min_next_visit_ms = int(raw_min_v)
+        return compute_factory_independent_wake_at_ms(
+            now_ms=now_ms,
+            earliest_production_ms=earliest_factory_ms,
+            fallback_cooldown_s=fallback_cooldown_s,
+            factory_min_next_visit_at_ms=factory_min_next_visit_ms,
+        )
+    fallback_ms = int(now_ms) + int(round(max(1.0, float(fallback_cooldown_s)) * 1000.0))
+    return fallback_ms, "fallback_5m"
+
+
 __all__ = [
     "DEFAULT_FARM_WAKEUP_DELAY_S",
+    "DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD",
     "DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S",
     "FACTORY_ANCHOR_STAGE_INDEX",
+    "FACTORY_LOOP_GROUP_ID",
+    "FACTORY_POST_COMPLETION_TRIGGERS",
+    "FARM_LOOP_GROUP_ID",
     "MUSEUM_ALLOWED_MODULE_IDS",
     "REWARDED_AD_ALLOWED_MODULE_IDS",
+    "SINGLE_MODULE_LOOP_GROUPS",
     "THREE_MODULE_ALLOWED_MODULE_IDS",
     "THREE_MODULE_ORDERED_STAGES",
     "THREE_MODULE_WITH_REWARDED_AD_ALLOWED_MODULE_IDS",
+    "build_single_module_loop_policy",
     "build_three_module_loop_policy",
+    "compute_factory_independent_wake_at_ms",
+    "compute_farm_independent_wake_at_ms",
     "compute_farm_wakeup_at_ms",
     "compute_shortest_production_wake_at_ms",
+    "resolve_default_independent_group_wake_ms",
     "resolve_earliest_factory_claim_ms",
     "resolve_earliest_farm_mature_ms",
     "resolve_earliest_museum_due_ms",
