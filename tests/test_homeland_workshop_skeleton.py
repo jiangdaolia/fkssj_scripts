@@ -406,8 +406,9 @@ def _build_homeland_nav_simulator(
         if scr == "resident" and roi_name == "homeland_resident_title":
             return [OcrLine(text="居民需求", confidence=0.98, bbox=(120, 20, 280, 60))]
         if scr == "hud_panned" and roi_name == "homeland_command_center":
-            if fail_stage == "pan_missing_cmd":
-                return []
+            # 实机基地建筑未点击前不显示「指挥中心」文字标签
+            return []
+        if scr == "cmd_bubble" and roi_name == "homeland_command_center":
             return [OcrLine(text="指挥中心", confidence=0.98, bbox=(80, 180, 240, 235))]
         if scr == "cmd_bubble" and roi_name == "homeland_command_bubble":
             if fail_stage == "bubble_missing_shelter":
@@ -477,10 +478,11 @@ def _build_homeland_nav_simulator(
         orig_up(x, y)
         if state["screen"] == "hud" and drag_start:
             sx, sy = drag_start[0]
-            if (x - sx) > 150.0 and (sy - y) > 150.0:
-                state["screen"] = "hud_panned"
-                state["panned"] = True
-                state["transitions"].append("pan_to_cmd")
+            if (sx - x) > 150.0 and (y - sy) > 150.0:
+                if fail_stage != "pan_missing_cmd":
+                    state["screen"] = "hud_panned"
+                    state["panned"] = True
+                    state["transitions"].append("pan_to_cmd")
 
     def _clk(x: float, y: float, *, safe_radius_px: float | None = None, label: str = "") -> None:
         orig_clk(x, y, safe_radius_px=safe_radius_px, label=label)
@@ -620,6 +622,356 @@ def test_homeland_withdraw_closes_modal_then_returns_clean_hud() -> None:
         "close_workshop_modal",
         "workshop_to_shelter",
         "shelter_back_hud",
+    ]
+    harness.bundle.raw_input.assert_no_forbidden_clicks()
+
+
+def test_homeland_nav_real_semantics_pan_sw_no_preclick_label_traditional_shelter() -> None:
+    """实机语义回归：右上→左下拖移、拖移后无「指挥中心」字样先点主体 (430,1020)、繁体「家裝图鉴」与零黑名单。"""
+    from backend.engine.core.registry import ModuleRegistry
+    from backend.engine.modules.island._homeland_nav import (
+        BASE_SAFE_DISMISS_PT,
+        COMMAND_CENTER_BUBBLE_ROI,
+        COMMAND_CENTER_DEFAULT_PT,
+        COMMAND_CENTER_SHELTER_BUBBLE_PT,
+        PAN_TO_COMMAND_CENTER_END,
+        PAN_TO_COMMAND_CENTER_START,
+        RESIDENT_TITLE_ROI,
+        SHELTER_ENTER_WORKSHOP_PT,
+        enter_homeland_workshop,
+        withdraw_from_homeland_workshop,
+    )
+    from backend.engine.modules.island._vision_helpers import RED_BACK_PT
+    from backend.engine.modules.island.resident import RESIDENT_SHORTCUT_PT
+    from backend.vision.calibration import VisionCalibration
+    from tests.helpers.homeland_fixtures import (
+        load_homeland_live_fixtures,
+        resolve_homeland_live_fixture_dir,
+    )
+    from tests.helpers.task_contract_matrix import (
+        build_contract_offline_context,
+        synthesize_clean_hud_frame,
+    )
+
+    # 1. 静态坐标必须符合真实拖移向量（右上 -> 左下）且零黑名单命中，RESIDENT_TITLE_ROI 覆盖实机「今日满足需求:」
+    assert PAN_TO_COMMAND_CENTER_START[0] > PAN_TO_COMMAND_CENTER_END[0]
+    assert PAN_TO_COMMAND_CENTER_START[1] < PAN_TO_COMMAND_CENTER_END[1]
+    assert COMMAND_CENTER_DEFAULT_PT == (430.0, 1020.0)
+    rx1, ry1, rx2, ry2 = RESIDENT_TITLE_ROI
+    assert rx1 <= 111 and ry1 <= 670 and rx2 >= 321 and ry2 >= 711
+    cal = VisionCalibration()
+    for pt_x, pt_y in (
+        PAN_TO_COMMAND_CENTER_START,
+        PAN_TO_COMMAND_CENTER_END,
+        COMMAND_CENTER_DEFAULT_PT,
+        COMMAND_CENTER_SHELTER_BUBBLE_PT,
+        SHELTER_ENTER_WORKSHOP_PT,
+        BASE_SAFE_DISMISS_PT,
+    ):
+        assert cal.zones_containing(pt_x, pt_y) == ()
+
+    # 2. 本地存在脱敏夹具时直接复用实机帧，CI 无夹具时无缝回退同构合成帧（零 skip）
+    store = VisionTemplateStore()
+    if resolve_homeland_live_fixture_dir() is not None:
+        live_frames, _ = load_homeland_live_fixtures()
+        clean_hud = live_frames["base_resident_exit"]
+        cmd_pan_frame = live_frames["base_resident_exit"]
+        cmd_bubble_frame = live_frames["base_command_center"]
+        shelter_frame = live_frames.get("shelter_entry_alt", live_frames["shelter_home"])
+        workshop_clean = live_frames.get("workshop_clean_52", live_frames["workshop_clean_19"])
+    else:
+        clean_hud = synthesize_clean_hud_frame(store)
+        cmd_pan_frame = synthesize_clean_hud_frame(store)
+        cmd_bubble_frame = synthesize_clean_hud_frame(store)
+        shelter_frame = _make_red_back_frame((165, 155, 145))
+        workshop_clean = _make_workshop_frame(modal_dim=False)
+    resident_frame = _make_red_back_frame((150, 160, 170))
+    museum_frame = synthesize_clean_hud_frame(store)
+
+    state: dict[str, Any] = {
+        "screen": "hud",
+        "frame_seq": 0,
+        "drags": [],
+        "shelter_bubble_clicks": [],
+        "transitions": [],
+    }
+    harness = build_contract_offline_context(
+        frames=[("hud_0", clean_hud)],
+        registry=ModuleRegistry([]),
+        template_store=store,
+    )
+    audit = _InMemoryContextAuditSink()
+    harness.bundle.ports.input_driver.set_context_click_audit_sink(audit)
+
+    def _ocr_resolver(
+        _roi_bgr: np.ndarray,
+        _frame_id: str | None,
+        roi_name: str | None,
+        _roi_bbox: tuple[int, int, int, int] | None,
+    ) -> list[OcrLine]:
+        scr = state["screen"]
+        if scr == "resident" and roi_name == "homeland_resident_title":
+            return [OcrLine(text="今日满足需求:", confidence=0.95, bbox=(16, 20, 226, 61))]
+        if scr == "museum" and roi_name in ("homeland_command_center", "homeland_command_bubble"):
+            return [OcrLine(text="UFEN musen", confidence=0.65, bbox=(80, 100, 260, 145))]
+        if scr == "hud_panned" and roi_name == "homeland_command_center":
+            # 实机 16_pan_bl / 49_pan：未点击指挥中心前仅有船舷涂装 SIATEN，绝对没有「指挥中心」字样
+            return [OcrLine(text="SIATEN", confidence=0.30, bbox=(325, 421, 368, 441))]
+        if scr == "cmd_bubble":
+            if roi_name == "homeland_command_center":
+                return [OcrLine(text="指挥中心", confidence=1.0, bbox=(94, 195, 242, 237))]
+            if roi_name == "homeland_command_bubble":
+                bx1, by1, _, _ = COMMAND_CENTER_BUBBLE_ROI
+                return [
+                    OcrLine(text="委任", confidence=1.0, bbox=(187 - bx1, 1287 - by1, 258 - bx1, 1324 - by1)),
+                    OcrLine(text="庇护所", confidence=0.95, bbox=(306 - bx1, 1287 - by1, 418 - bx1, 1321 - by1)),
+                ]
+        if scr == "shelter" and roi_name == "homeland_shelter_left_anchors":
+            # 实机 51_shelter_ocr.json：Apple Vision 将「家装图鉴」识别为繁体「家裝图鉴」
+            return [OcrLine(text="家裝图鉴", confidence=0.35, bbox=(14, 21, 131, 56))]
+        if scr == "workshop":
+            if roi_name == "homeland_warehouse_anchor":
+                return [OcrLine(text="仓库", confidence=0.95, bbox=(26, 39, 82, 73))]
+            if roi_name == "homeland_shelter_anchor":
+                return [OcrLine(text="庇护所", confidence=1.0, bbox=(28, 39, 108, 70))]
+        return []
+
+    harness.bundle.ocr._resolver = _ocr_resolver
+    orig_cap = harness.bundle.window.capture_frame
+    orig_clk = harness.bundle.raw_input.click
+    orig_down = harness.bundle.raw_input.mouse_down
+    orig_up = harness.bundle.raw_input.mouse_up
+    drag_start: list[tuple[float, float]] = []
+
+    def _cap() -> Any:
+        base = orig_cap()
+        state["frame_seq"] += 1
+        scr = state["screen"]
+        mapping = {
+            "hud": clean_hud,
+            "resident": resident_frame,
+            "museum": museum_frame,
+            "hud_panned": cmd_pan_frame,
+            "cmd_bubble": cmd_bubble_frame,
+            "shelter": shelter_frame,
+            "workshop": workshop_clean,
+        }
+        return type(base)(
+            frame_bgr=mapping[scr].copy(),
+            timestamp_s=base.timestamp_s,
+            frame_id=f"real_{scr}_{state['frame_seq']}",
+            geometry=base.geometry,
+            sidebar_expanded=False,
+        )
+
+    def _down(x: float, y: float) -> None:
+        orig_down(x, y)
+        drag_start.clear()
+        drag_start.append((x, y))
+
+    def _up(x: float, y: float) -> None:
+        orig_up(x, y)
+        if state["screen"] == "hud" and drag_start:
+            sx, sy = drag_start[0]
+            state["drags"].append(((sx, sy), (x, y)))
+            if (sx - x) > 200.0 and (y - sy) > 200.0:
+                state["screen"] = "hud_panned"
+                state["transitions"].append("pan_sw_to_cmd")
+            elif (x - sx) > 150.0 and (sy - y) > 150.0:
+                state["screen"] = "museum"
+                state["transitions"].append("pan_wrong_to_museum")
+
+    def _clk(x: float, y: float, *, safe_radius_px: float | None = None, label: str = "") -> None:
+        orig_clk(x, y, safe_radius_px=safe_radius_px, label=label)
+        scr = state["screen"]
+        if scr == "hud" and abs(x - RESIDENT_SHORTCUT_PT[0]) <= 30 and abs(y - RESIDENT_SHORTCUT_PT[1]) <= 30:
+            state["screen"] = "resident"
+            state["transitions"].append("open_resident")
+        elif scr == "resident" and abs(x - RED_BACK_PT[0]) <= 35 and abs(y - RED_BACK_PT[1]) <= 35:
+            state["screen"] = "hud"
+            state["transitions"].append("resident_reset_back")
+        elif scr == "hud_panned" and abs(x - 430.0) <= 35.0 and abs(y - 1020.0) <= 35.0:
+            state["screen"] = "cmd_bubble"
+            state["transitions"].append("tap_cmd_body")
+        elif scr == "cmd_bubble" and 300.0 <= x <= 425.0 and 1140.0 <= y <= 1205.0:
+            state["shelter_bubble_clicks"].append((x, y))
+            state["screen"] = "shelter"
+            state["transitions"].append("enter_shelter")
+        elif scr == "shelter":
+            if abs(x - SHELTER_ENTER_WORKSHOP_PT[0]) <= 30 and abs(y - SHELTER_ENTER_WORKSHOP_PT[1]) <= 35:
+                state["screen"] = "workshop"
+                state["transitions"].append("enter_workshop")
+            elif abs(x - RED_BACK_PT[0]) <= 35 and abs(y - RED_BACK_PT[1]) <= 35:
+                state["screen"] = "hud"
+                state["transitions"].append("shelter_back_hud")
+        elif scr == "workshop" and (abs(x - 798.0) <= 75 and abs(y - 1565.0) <= 45):
+            state["screen"] = "shelter"
+            state["transitions"].append("workshop_to_shelter")
+
+    harness.bundle.window.capture_frame = _cap  # type: ignore[method-assign]
+    harness.bundle.raw_input.click = _clk  # type: ignore[method-assign]
+    harness.bundle.raw_input.mouse_down = _down  # type: ignore[method-assign]
+    harness.bundle.raw_input.mouse_up = _up  # type: ignore[method-assign]
+
+    entry = enter_homeland_workshop(harness.ctx)
+    assert entry.verified is True, f"期望实机语义进场成功，实际失败：{entry.reason}"
+    assert state["screen"] == "workshop"
+    assert state["transitions"] == [
+        "open_resident",
+        "resident_reset_back",
+        "pan_sw_to_cmd",
+        "tap_cmd_body",
+        "enter_shelter",
+        "enter_workshop",
+    ]
+    assert len(state["shelter_bubble_clicks"]) == 1
+    assert state["shelter_bubble_clicks"][0][1] <= 1200.0
+    withdraw_from_homeland_workshop(harness.ctx)
+    assert state["screen"] == "hud"
+    harness.bundle.raw_input.assert_no_forbidden_clicks()
+
+
+def test_homeland_nav_fallback_candidate_recovers_from_misclick_other_building() -> None:
+    """首个指挥中心候选点误触其他建筑面板/气泡时，安全退回干净基地后再点备选点 (350,1040) 成功进场。"""
+    from backend.engine.core.registry import ModuleRegistry
+    from backend.engine.modules.island._homeland_nav import (
+        BASE_SAFE_DISMISS_PT,
+        COMMAND_CENTER_BUBBLE_ROI,
+        SHELTER_ENTER_WORKSHOP_PT,
+        enter_homeland_workshop,
+    )
+    from backend.engine.modules.island._vision_helpers import RED_BACK_PT
+    from backend.engine.modules.island.resident import RESIDENT_SHORTCUT_PT
+    from tests.helpers.task_contract_matrix import (
+        build_contract_offline_context,
+        synthesize_clean_hud_frame,
+    )
+
+    store = VisionTemplateStore()
+    clean_hud = synthesize_clean_hud_frame(store)
+    resident_frame = _make_red_back_frame((150, 160, 170))
+    other_panel_frame = _make_red_back_frame((130, 140, 155))
+    shelter_frame = _make_red_back_frame((165, 155, 145))
+    workshop_clean = _make_workshop_frame(modal_dim=False)
+
+    state: dict[str, Any] = {"screen": "hud", "frame_seq": 0, "transitions": []}
+    harness = build_contract_offline_context(
+        frames=[("hud_0", clean_hud)],
+        registry=ModuleRegistry([]),
+        template_store=store,
+    )
+
+    def _ocr_resolver(
+        _roi_bgr: np.ndarray,
+        _frame_id: str | None,
+        roi_name: str | None,
+        _roi_bbox: tuple[int, int, int, int] | None,
+    ) -> list[OcrLine]:
+        scr = state["screen"]
+        if scr == "resident" and roi_name == "homeland_resident_title":
+            return [OcrLine(text="今日满足需求:", confidence=0.95, bbox=(16, 20, 226, 61))]
+        if scr == "cmd_bubble" and roi_name == "homeland_command_bubble":
+            bx1, by1, _, _ = COMMAND_CENTER_BUBBLE_ROI
+            return [
+                OcrLine(text="委任", confidence=0.98, bbox=(187 - bx1, 1287 - by1, 258 - bx1, 1324 - by1)),
+                OcrLine(text="庇护所", confidence=0.98, bbox=(306 - bx1, 1287 - by1, 418 - bx1, 1321 - by1)),
+            ]
+        if scr == "shelter" and roi_name == "homeland_shelter_left_anchors":
+            return [OcrLine(text="家裝图鉴", confidence=0.90, bbox=(14, 21, 131, 56))]
+        if scr == "workshop":
+            if roi_name == "homeland_warehouse_anchor":
+                return [OcrLine(text="仓库", confidence=0.98, bbox=(26, 39, 82, 73))]
+            if roi_name == "homeland_shelter_anchor":
+                return [OcrLine(text="庇护所", confidence=0.98, bbox=(28, 39, 108, 70))]
+        return []
+
+    harness.bundle.ocr._resolver = _ocr_resolver
+    orig_cap = harness.bundle.window.capture_frame
+    orig_clk = harness.bundle.raw_input.click
+    orig_down = harness.bundle.raw_input.mouse_down
+    orig_up = harness.bundle.raw_input.mouse_up
+    drag_start: list[tuple[float, float]] = []
+
+    def _cap() -> Any:
+        base = orig_cap()
+        state["frame_seq"] += 1
+        scr = state["screen"]
+        mapping = {
+            "hud": clean_hud,
+            "resident": resident_frame,
+            "hud_panned": clean_hud,
+            "other_panel": other_panel_frame,
+            "cmd_bubble": clean_hud,
+            "shelter": shelter_frame,
+            "workshop": workshop_clean,
+        }
+        return type(base)(
+            frame_bgr=mapping[scr].copy(),
+            timestamp_s=base.timestamp_s,
+            frame_id=f"fb_{scr}_{state['frame_seq']}",
+            geometry=base.geometry,
+            sidebar_expanded=False,
+        )
+
+    def _down(x: float, y: float) -> None:
+        orig_down(x, y)
+        drag_start.clear()
+        drag_start.append((x, y))
+
+    def _up(x: float, y: float) -> None:
+        orig_up(x, y)
+        if state["screen"] == "hud" and drag_start:
+            sx, sy = drag_start[0]
+            if (sx - x) > 200.0 and (y - sy) > 200.0:
+                state["screen"] = "hud_panned"
+                state["transitions"].append("pan_sw_to_cmd")
+
+    def _clk(x: float, y: float, *, safe_radius_px: float | None = None, label: str = "") -> None:
+        orig_clk(x, y, safe_radius_px=safe_radius_px, label=label)
+        scr = state["screen"]
+        if scr == "hud" and abs(x - RESIDENT_SHORTCUT_PT[0]) <= 30 and abs(y - RESIDENT_SHORTCUT_PT[1]) <= 30:
+            state["screen"] = "resident"
+            state["transitions"].append("open_resident")
+        elif scr == "resident" and abs(x - RED_BACK_PT[0]) <= 35 and abs(y - RED_BACK_PT[1]) <= 35:
+            state["screen"] = "hud"
+            state["transitions"].append("resident_reset_back")
+        elif scr == "hud_panned":
+            if abs(x - 430.0) <= 30.0 and abs(y - 1020.0) <= 30.0:
+                # 模拟首选点误触其他建筑面板
+                state["screen"] = "other_panel"
+                state["transitions"].append("misclick_other_panel")
+            elif abs(x - 350.0) <= 30.0 and abs(y - 1040.0) <= 30.0:
+                state["screen"] = "cmd_bubble"
+                state["transitions"].append("tap_fallback_cmd")
+        elif scr == "other_panel":
+            if (abs(x - RED_BACK_PT[0]) <= 35 and abs(y - RED_BACK_PT[1]) <= 35) or (
+                abs(x - BASE_SAFE_DISMISS_PT[0]) <= 60 and abs(y - BASE_SAFE_DISMISS_PT[1]) <= 60
+            ):
+                state["screen"] = "hud_panned"
+                state["transitions"].append("recover_from_other_panel")
+        elif scr == "cmd_bubble" and 300.0 <= x <= 425.0 and 1140.0 <= y <= 1205.0:
+            state["screen"] = "shelter"
+            state["transitions"].append("enter_shelter")
+        elif scr == "shelter" and abs(x - SHELTER_ENTER_WORKSHOP_PT[0]) <= 30 and abs(y - SHELTER_ENTER_WORKSHOP_PT[1]) <= 35:
+            state["screen"] = "workshop"
+            state["transitions"].append("enter_workshop")
+
+    harness.bundle.window.capture_frame = _cap  # type: ignore[method-assign]
+    harness.bundle.raw_input.click = _clk  # type: ignore[method-assign]
+    harness.bundle.raw_input.mouse_down = _down  # type: ignore[method-assign]
+    harness.bundle.raw_input.mouse_up = _up  # type: ignore[method-assign]
+
+    entry = enter_homeland_workshop(harness.ctx)
+    assert entry.verified is True, f"期望备选落点兜底进场成功，实际失败：{entry.reason}"
+    assert state["transitions"] == [
+        "open_resident",
+        "resident_reset_back",
+        "pan_sw_to_cmd",
+        "misclick_other_panel",
+        "recover_from_other_panel",
+        "tap_fallback_cmd",
+        "enter_shelter",
+        "enter_workshop",
     ]
     harness.bundle.raw_input.assert_no_forbidden_clicks()
 

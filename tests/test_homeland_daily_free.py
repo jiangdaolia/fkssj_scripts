@@ -522,7 +522,7 @@ def _build_daily_free_e2e_harness(
         if scr == "resident" and roi_name == "homeland_resident_title":
             return [OcrLine("居民需求", 0.98, (120, 20, 280, 60))]
         if scr == "hud_panned" and roi_name == "homeland_command_center":
-            return [OcrLine("指挥中心", 0.98, (80, 180, 240, 235))]
+            return []
         if scr == "cmd_bubble" and roi_name == "homeland_command_bubble":
             return [
                 OcrLine("委任", 0.97, (60, 140, 140, 190)),
@@ -630,7 +630,7 @@ def _build_daily_free_e2e_harness(
         orig_up(x, y)
         if state["screen"] == "hud" and drag_start:
             sx, sy = drag_start[0]
-            if (x - sx) > 150.0 and (sy - y) > 150.0:
+            if (sx - x) > 150.0 and (y - sy) > 150.0:
                 state["screen"] = "hud_panned"
 
     def _clk(x: float, y: float, *, safe_radius_px: float | None = None, label: str = "") -> None:

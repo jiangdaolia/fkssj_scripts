@@ -487,7 +487,7 @@ class HomelandE2ESimulator:
             if scr == "resident" and roi_name == "homeland_resident_title":
                 return [OcrLine(text="居民需求", confidence=0.98, bbox=(120, 20, 320, 70))]
             if scr == "hud_panned" and roi_name == "homeland_command_center":
-                return [OcrLine(text="指挥中心", confidence=0.98, bbox=(110, 180, 260, 235))]
+                return []
             if scr == "cmd_bubble" and roi_name == "homeland_command_bubble":
                 return [
                     OcrLine(text="委任", confidence=0.98, bbox=(62, 145, 148, 194)),
@@ -648,7 +648,7 @@ class HomelandE2ESimulator:
                 return
             sx, sy = self._drag_start
             self._drag_start = None
-            if self.screen == "hud" and (x - sx) > 200.0 and (sy - y) > 200.0:
+            if self.screen == "hud" and (sx - x) > 200.0 and (y - sy) > 200.0:
                 self.screen = "hud_panned"
                 self.transitions.append("pan_to_cmd")
                 return
