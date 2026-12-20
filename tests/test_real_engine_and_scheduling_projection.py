@@ -730,9 +730,9 @@ async def test_real_execution_engine_explicit_capabilities_cross_engine_rebind_z
             assert len(cap_data["demandSources"]) == 12
             assert len(cap_data["logCards"]) == 25
             assert set(cap_data["logCards"].keys()) == set(DEFAULT_25_CARD_MODULES)
-            assert cap_data["tabs"]["welfare"]["status"] == "connected"
+            assert cap_data["tabs"]["welfare"]["status"] == "partial"
             assert cap_data["sections"]["welfare:激励广告"] == "connected"
-            assert cap_data["logCards"]["福利"] == "connected"
+            assert cap_data["logCards"]["福利"] == "partial"
             assert cap_data["logCards"]["英雄"] == "partial"
             assert cap_data["logCards"]["藏品"] == "partial"
             assert cap_data["logCards"]["闯关"] == "unimplemented"
@@ -744,12 +744,12 @@ async def test_real_execution_engine_explicit_capabilities_cross_engine_rebind_z
             assert cap_data["sections"]["hero:英雄"] == "partial"
             assert cap_data["sections"]["antique:藏品"] == "partial"
             assert cap_data["logCards"]["联盟"] == "partial"
-            assert cap_data["logCards"]["资源"] == "connected"
+            assert cap_data["logCards"]["资源"] == "partial"
             assert cap_data["logCards"]["世界"] == "partial"
             assert cap_data["tabs"]["world"]["status"] == "partial"
 
             # 所有 unimplemented 日志卡片严格不含任何模块数据（零 Mock 模拟污染）；
-            # connected (9 张) 与 partial (联盟 / 世界 / 博物馆探宝 / 英雄 / 藏品 / 竞技场 / 积分赛 7 张) 共 16 张卡片由真实引擎投射
+            # connected (登录与连接 / 贸易港口 2 张) 与 partial (14 张) 共 16 张卡片由真实引擎投射
             unimplemented_cards = {
                 card for card, st in cap_data["logCards"].items() if st == "unimplemented"
             }

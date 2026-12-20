@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -85,7 +86,21 @@ async def get_game_account_capabilities(
 
     engine_type = str(account["engineBinding"].get("engineType", "mock"))
     raw_caps = store.get_engine_capabilities(engine_type)
-    resolved = resolve_account_capabilities(assets, raw_caps, engine_type)
+    implemented_paths: frozenset[str] | None = None
+    engines = getattr(request.app.state, "engines", None)
+    if engine_type != "mock" and isinstance(engines, Mapping):
+        bound_engine = engines.get(engine_type)
+        get_paths_fn = getattr(bound_engine, "get_implemented_config_paths", None)
+        if callable(get_paths_fn):
+            candidate_paths = frozenset(get_paths_fn())
+            if candidate_paths:
+                implemented_paths = candidate_paths
+    resolved = resolve_account_capabilities(
+        assets,
+        raw_caps,
+        engine_type,
+        implemented_config_paths=implemented_paths,
+    )
     return {
         "code": 200,
         "success": True,

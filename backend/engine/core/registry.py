@@ -5,10 +5,12 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import Iterable, Iterator
 
 from backend.engine.capabilities import (
     ALL_CAPABILITY_MODULE_IDS,
+    CAPABILITY_ALIAS_TO_CANONICAL,
     COMPOSITE_LOG_CARD_CAPABILITY_MODULES,
     DEFAULT_25_CARD_MODULES,
     CapabilityStatus,
@@ -433,6 +435,48 @@ class ModuleRegistry:
             caps[cap_id] = mod.descriptor.capability_status
         return caps
 
+    def implemented_config_paths_for_module(
+        self, module_or_capability_id: str
+    ) -> frozenset[str]:
+        """按 module_id 或 capability_id 查询对应已注册模块及其任务声明的精确配置路径集合。"""
+        clean_id = str(module_or_capability_id or "").strip()
+        if not clean_id:
+            return frozenset()
+        canonical_id = CAPABILITY_ALIAS_TO_CANONICAL.get(clean_id, clean_id)
+        collected: set[str] = set()
+        for mod_id, mod in self._modules.items():
+            eff_cap = mod.descriptor.effective_capability_id
+            if (
+                mod_id in (clean_id, canonical_id)
+                or (eff_cap and eff_cap in (clean_id, canonical_id))
+            ):
+                collected.update(mod.descriptor.implemented_config_paths)
+                for tdesc in self._module_tasks.get(mod_id, ()):
+                    collected.update(tdesc.implemented_config_paths)
+        return frozenset(collected)
+
+    def derive_implemented_config_paths(self) -> frozenset[str]:
+        """汇总全部已注册模块及其任务声明的精确配置路径集合（ADR-0029 真值源）。"""
+        collected: set[str] = set()
+        for mod_id, mod in self._modules.items():
+            collected.update(mod.descriptor.implemented_config_paths)
+            for tdesc in self._module_tasks.get(mod_id, ()):
+                collected.update(tdesc.implemented_config_paths)
+        return frozenset(collected)
+
+    def derive_implemented_config_paths_by_capability(self) -> dict[str, frozenset[str]]:
+        """返回按 module_id 与 effective_capability_id 索引的精确配置路径映射。"""
+        buckets: dict[str, set[str]] = {}
+        for mod_id, mod in self._modules.items():
+            paths: set[str] = set(mod.descriptor.implemented_config_paths)
+            for tdesc in self._module_tasks.get(mod_id, ()):
+                paths.update(tdesc.implemented_config_paths)
+            buckets.setdefault(mod_id, set()).update(paths)
+            eff_cap = mod.descriptor.effective_capability_id
+            if eff_cap:
+                buckets.setdefault(eff_cap, set()).update(paths)
+        return {k: frozenset(v) for k, v in buckets.items()}
+
     def demand_source_to_module_id(self) -> dict[str, str]:
         """返回已注册消费模块/任务声明的 `demand_source -> effective_capability_id` 动态映射。"""
         mapping: dict[str, str] = {}
@@ -545,7 +589,46 @@ def build_default_module_registry(
     return reg
 
 
+@lru_cache(maxsize=1)
+def _default_registry_capability_snapshot() -> tuple[
+    dict[str, CapabilityStatus],
+    frozenset[str],
+    dict[str, frozenset[str]],
+    frozenset[str],
+]:
+    reg = build_default_module_registry()
+    caps = reg.derive_capabilities()
+    all_paths = reg.derive_implemented_config_paths()
+    by_cap = reg.derive_implemented_config_paths_by_capability()
+    registered_ids = frozenset(by_cap.keys())
+    return caps, all_paths, by_cap, registered_ids
+
+
+def get_default_implemented_config_paths() -> frozenset[str]:
+    """返回默认真实玩法注册表汇总的全部已实现精确配置路径（不可变缓存）。"""
+    return _default_registry_capability_snapshot()[1]
+
+
+def get_default_implemented_config_paths_by_capability() -> dict[str, frozenset[str]]:
+    """返回默认真实玩法注册表按 module_id / capability_id 索引的精确配置路径映射。"""
+    return dict(_default_registry_capability_snapshot()[2])
+
+
+def get_default_registered_capability_ids() -> frozenset[str]:
+    """返回默认真实玩法注册表已注册的 module_id 与 effective_capability_id 集合。"""
+    return _default_registry_capability_snapshot()[3]
+
+
+def get_default_real_capabilities() -> dict[str, CapabilityStatus]:
+    """返回默认真实玩法注册表推导的模块级能力映射拷贝。"""
+    return dict(_default_registry_capability_snapshot()[0])
+
+
 __all__ = [
     "ModuleRegistry",
     "build_default_module_registry",
+    "get_default_implemented_config_paths",
+    "get_default_implemented_config_paths_by_capability",
+    "get_default_real_capabilities",
+    "get_default_registered_capability_ids",
 ]

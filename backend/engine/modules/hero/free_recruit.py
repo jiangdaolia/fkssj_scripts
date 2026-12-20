@@ -903,6 +903,7 @@ class HeroFreeRecruitTask(_BaseFreeRecruitTask):
         preemptible=True,
         leaves_clean_hud=True,
         watched_config_paths=(("hero", "recruit", "enabled"),),
+        implemented_config_paths=("hero.recruit.enabled",),
     )
 
     def __init__(self, *, module_id: str = HERO_FREE_RECRUIT_MODULE_ID) -> None:

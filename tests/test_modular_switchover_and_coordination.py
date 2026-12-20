@@ -145,11 +145,11 @@ def test_default_module_registry_and_dynamic_capabilities_without_mvp_constant()
     # build_default_capabilities("wechat_vision") 也与注册表完全一致
     assert cap_mod.build_default_capabilities("wechat_vision") == caps
 
-    # 方案 6A 复合聚合校验：全量四采集注册时 island:采集=partial、资源=connected；子集注册时两者均为 partial
+    # 复合聚合校验（ADR-0029 字段级真相口径）：island:采集 5/12 为 partial，资源卡片与配置分组同口径均为 partial
     assets = load_static_asset_bundle()
     resolved_full = resolve_account_capabilities(assets, caps, "wechat_vision")
     assert resolved_full["sections"]["island:采集"] == "partial"
-    assert resolved_full["logCards"]["资源"] == "connected"
+    assert resolved_full["logCards"]["资源"] == "partial"
 
     from backend.engine.modules.island.basic import IslandBasicModule
     from backend.engine.modules.island.floater import IslandFloaterModule

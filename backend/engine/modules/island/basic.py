@@ -367,6 +367,7 @@ class IslandBasicCalibrationTask(BaseAutonomousTask):
         finish_scope=FinishScope.DAILY,
         preemptible=False,
         watched_config_paths=(("basic", "hostingTime"),),
+        implemented_config_paths=("basic.hostingTime",),
         requires_facts=(
             FactRequirement(
                 fact_key=FACT_HUD_TOP_BAR,
@@ -775,6 +776,11 @@ class IslandBasicModule(BaseGameplayModule):
         target_card="登录与连接",
         domain="island",
         priority=10,
+        implemented_config_paths=(
+            "basic.reconnectInterval",
+            "basic.hostingTime",
+            "basic.taskPriorities",
+        ),
     )
 
     def __init__(self) -> None:

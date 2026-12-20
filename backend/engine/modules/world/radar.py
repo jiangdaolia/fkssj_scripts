@@ -225,6 +225,16 @@ class WorldRadarTask(BaseAutonomousTask):
             ("world", "radar", "refugee"),
             ("world", "fleet", "powerMarginPct"),
         ),
+        implemented_config_paths=(
+            "world.radar.enabled",
+            "world.radar.pirate",
+            "world.radar.collectRes",
+            "world.radar.citySpy",
+            "world.radar.other",
+            "world.radar.fixed",
+            "world.radar.refugee",
+            "world.fleet.powerMarginPct",
+        ),
     )
 
     def __init__(

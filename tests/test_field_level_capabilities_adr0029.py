@@ -1,0 +1,525 @@
+"""ADR-0029 精确字段级能力真值源、自底向上聚合与防漂移测试。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import httpx
+import pytest
+
+from backend.app import create_app
+from backend.engine.capabilities import (
+    DEFAULT_25_CARD_MODULES,
+    resolve_account_capabilities,
+)
+from backend.engine.core.contracts import (
+    ModuleDescriptor,
+    PriorityTier,
+    TaskDescriptor,
+    TaskRole,
+)
+from backend.engine.core.registry import (
+    ModuleRegistry,
+    build_default_module_registry,
+)
+from backend.engine.modules.battle.trial import BattleTrialModule
+from backend.engine.modules.island.building import IslandBuildingModule
+from backend.engine.protocol import EngineSink
+from backend.engine.real_engine import RealExecutionEngine
+from backend.schema.assets import load_static_asset_bundle
+from backend.store.database import StateStore
+from backend.vision.testing import build_offline_platform_ports
+
+# 全部 24 个已注册真实玩法模块经代码实证的精确非 hidden 配置路径集合（95 项，含 53 项开关）
+EXPECTED_IMPLEMENTED_CONFIG_PATHS: frozenset[str] = frozenset(
+    {
+        # island.basic (3)
+        "basic.reconnectInterval",
+        "basic.hostingTime",
+        "basic.taskPriorities",
+        # island.building (2)
+        "island.building.enabled",
+        "island.building.collect",
+        # island.factory (29)
+        "island.factory.enabled",
+        "island.factory.gain",
+        "island.factory.produce",
+        "island.factory.disabledFactories",
+        "island.factory.seedStockMin",
+        "island.factory.keepStock",
+        "island.factory.arsenalStock.耐火砖",
+        "island.factory.arsenalStock.高温合金",
+        "island.factory.arsenalStock.炮弹",
+        "island.factory.arsenalStock.压电陶瓷",
+        "island.factory.arsenalStock.碳纤维",
+        "island.factory.arsenalStock.液态金属",
+        "island.factory.seedRestock",
+        "island.factory.seedStock.小麦种子",
+        "island.factory.seedStock.玉米种子",
+        "island.factory.seedStock.土豆种子",
+        "island.factory.seedStock.番茄种子",
+        "island.factory.seedStock.胡萝卜种子",
+        "island.factory.seedStock.卷心菜种子",
+        "island.factory.seedStock.大豆种子",
+        "island.factory.seedStock.南瓜种子",
+        "island.factory.seedStock.辣椒种子",
+        "island.factory.seedStock.茄子种子",
+        "island.factory.seedStock.花菜种子",
+        "island.factory.seedStock.可可豆种子",
+        "island.factory.seedStock.橡胶种子",
+        "island.factory.demandProduce",
+        "island.factory.demandPriority",
+        "island.factory.freshWaterStock",
+        # island.farm (7)
+        "island.farm.enabled",
+        "island.farm.harvest",
+        "island.farm.plantingEnabled",
+        "island.farm.plantMode",
+        "island.farm.demandPriority",
+        "island.farm.cropSettings",
+        "island.farm.seedFactory",
+        # island.gather.* & island.floater (5)
+        "gather.salvage",
+        "gather.fishing",
+        "gather.diving",
+        "gather.floater",
+        "gather.floaterCollectWhenFull",
+        # island.resident (7)
+        "island.resident.enabled",
+        "island.resident.skipCropOrders",
+        "island.resident.skipProductionRequiredOrders",
+        "island.resident.skipMetalOrders",
+        "island.resident.stockThreshold",
+        "island.resident.blockedMaterials",
+        "island.resident.dailyCap",
+        # island.cargo (2)
+        "island.cargo",
+        "island.cargoDailyLoadLimit",
+        # island.museum (2)
+        "island.museum.enabled",
+        "island.museum.maps",
+        # hero.recruit (1)
+        "hero.recruit.enabled",
+        # antique.recruit (2)
+        "antique.enabled",
+        "antique.recruit.enabled",
+        # battle.arena (3)
+        "battle.arena.enabled",
+        "battle.arena.sweep",
+        "battle.arena.keepTickets",
+        # battle.trial (1)
+        "battle.trial.enabled",
+        # battle.league (4)
+        "battle.league.enabled",
+        "battle.league.hangupReward",
+        "battle.league.challenge",
+        "battle.league.keepTickets",
+        # world.radar (8)
+        "world.radar.enabled",
+        "world.radar.pirate",
+        "world.radar.collectRes",
+        "world.radar.citySpy",
+        "world.radar.other",
+        "world.radar.fixed",
+        "world.radar.refugee",
+        "world.fleet.powerMarginPct",
+        # guild.order (4)
+        "guild.enabled",
+        "guild.order",
+        "guild.orderDailyLimit",
+        "guild.orderShortage",
+        # welfare.daily (7)
+        "welfare.otherRewards",
+        "welfare.mainTask",
+        "welfare.dailyTask",
+        "welfare.dailyActivity",
+        "welfare.weeklyActivity",
+        "welfare.redeemCode",
+        "battle.stage.afk.enabled",
+        # 5 rewarded-ad modules (8)
+        "welfare.rewardedAd.enabled",
+        "welfare.rewardedAd.maxPerWake",
+        "welfare.rewardedAd.adShop.enabled",
+        "welfare.rewardedAd.adShop.items",
+        "welfare.rewardedAd.heroRecruit.enabled",
+        "welfare.rewardedAd.antiqueRecruit.enabled",
+        "welfare.rewardedAd.trialSweep.enabled",
+        "welfare.rewardedAd.stageAfkBonus.enabled",
+    }
+)
+
+
+def test_all_registered_modules_implemented_config_paths_match_visible_schema() -> None:
+    """防漂移守卫：全部已注册真实模块声明的 implemented_config_paths 必须 100% 精确存在于 schema.json 非 hidden 字段中。"""
+    assets = load_static_asset_bundle()
+    visible_regular_fields: dict[str, dict] = {}
+    hidden_fields: set[str] = set()
+    for tab in assets.schema["tabs"]:
+        for grp in tab["groups"]:
+            for fld in grp["fields"]:
+                fpath = str(fld["path"])
+                if fld.get("hidden"):
+                    hidden_fields.add(fpath)
+                elif not fpath.startswith("@"):
+                    visible_regular_fields[fpath] = fld
+
+    reg = build_default_module_registry()
+    assert len(reg) == 24
+
+    for mod in reg:
+        mod_id = mod.descriptor.module_id
+        mod_paths = reg.implemented_config_paths_for_module(mod_id)
+        assert mod_paths, f"模块 {mod_id} 必须声明非空的精确 implemented_config_paths"
+        invalid = mod_paths - set(visible_regular_fields)
+        assert not invalid, f"模块 {mod_id} 声明了不存在或非可见精确字段的路径: {sorted(invalid)}"
+        leaked_hidden = mod_paths & hidden_fields
+        assert not leaked_hidden, f"模块 {mod_id} 禁止声明 hidden 字段: {sorted(leaked_hidden)}"
+
+    derived = reg.derive_implemented_config_paths()
+    assert derived == EXPECTED_IMPLEMENTED_CONFIG_PATHS
+
+    # 精确校验开关数量（53 个真实生效开关，含 battle.arena 2 项 + battle.league.challenge 1 项）
+    implemented_switches = {
+        p for p in derived if visible_regular_fields[p].get("kind") == "switch"
+    }
+    assert len(implemented_switches) == 53
+
+    # 契约反例校验：禁止元组前缀、虚拟开关与非法空白/点分路径
+    with pytest.raises(TypeError):
+        ModuleDescriptor(
+            module_id="test.bad_tuple",
+            implemented_config_paths=(("island", "building"),),  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError):
+        ModuleDescriptor(
+            module_id="test.bad_virtual",
+            implemented_config_paths=("@recruit",),
+        )
+    with pytest.raises(ValueError):
+        TaskDescriptor(
+            task_id="test.bad_path:run",
+            display_name="非法路径任务",
+            role=TaskRole.STANDALONE,
+            default_tier=PriorityTier.P3,
+            implemented_config_paths=("island..building",),
+        )
+
+
+def test_field_level_capabilities_zero_false_greens_and_bottom_up_aggregation() -> None:
+    """精确校验字段级状态、虚拟开关聚合、跨模块点亮、消除全部假绿分组及页签汇总。"""
+    assets = load_static_asset_bundle()
+    reg = build_default_module_registry()
+    resolved = resolve_account_capabilities(
+        assets,
+        reg.derive_capabilities(),
+        "wechat_vision",
+        implemented_config_paths=reg.derive_implemented_config_paths(),
+    )
+
+    fields = resolved["fields"]
+    section_progress = resolved["sectionProgress"]
+    sections = resolved["sections"]
+    tabs = resolved["tabs"]
+
+    # 1. 所有非 hidden 字段全覆盖，无 hidden 字段混入
+    expected_visible_paths: set[str] = set()
+    for tab in assets.schema["tabs"]:
+        for grp in tab["groups"]:
+            for fld in grp["fields"]:
+                if not fld.get("hidden"):
+                    expected_visible_paths.add(str(fld["path"]))
+    assert set(fields.keys()) == expected_visible_paths
+
+    # 2. 精确普通字段二态校验
+    for p in EXPECTED_IMPLEMENTED_CONFIG_PATHS:
+        assert fields[p] == "connected", f"已实现字段 {p} 必须为 connected"
+    for p, st in fields.items():
+        if not p.startswith("@") and p not in EXPECTED_IMPLEMENTED_CONFIG_PATHS:
+            assert st == "unimplemented", f"未实现字段 {p} 严禁假绿（实际={st}）"
+
+    # 3. 虚拟折叠父开关聚合校验
+    assert fields["@recruit"] == "partial"
+    assert fields["@guildAid"] == "unimplemented"
+    assert fields["@supplyRetained"] == "unimplemented"
+
+    # 4. 跨模块消费字段自动点亮对应分组
+    assert fields["battle.stage.afk.enabled"] == "connected"
+    assert section_progress["battle:主线闯关"] == {
+        "status": "partial",
+        "implementedCount": 1,
+        "totalCount": 7,
+        "label": "部分实现 1/7",
+    }
+    assert sections["battle:主线闯关"] == "partial"
+
+    assert fields["world.fleet.powerMarginPct"] == "connected"
+    assert section_progress["world:舰队设置"] == {
+        "status": "partial",
+        "implementedCount": 1,
+        "totalCount": 6,
+        "label": "部分实现 1/6",
+    }
+    assert sections["world:舰队设置"] == "partial"
+
+    # 5. 全部原“假绿”分组已彻底修正为 partial 或 unimplemented
+    for unimpl_path in (
+        "island.building.build",
+        "island.building.upgrade",
+        "island.building.finish",
+        "island.building.speedUp",
+        "island.building.disabledBuildings",
+        "island.building.keepBlueprints",
+        "island.factory.autoMaterialMode",
+        "island.factory.rushQueuedDemand",
+        "island.factory.freshWaterRush",
+        "island.factory.freshWaterRushMinRemainSecs",
+        "island.farm.demandSpeedUp",
+        "island.resident.minExp",
+        "island.resident.minGold",
+        "island.resident.orderReward",
+        "battle.trial.samePowerRetryCount",
+        "battle.trial.heroExp.challenge",
+        "battle.trial.heroExp.rubySweep",
+        "battle.trial.forge.challenge",
+        "battle.trial.forge.rubySweep",
+        "battle.trial.petExp.challenge",
+        "battle.trial.petExp.rubySweep",
+        "welfare.claim",
+        "welfare.monthCard",
+        "welfare.seasonCard",
+        "welfare.email",
+    ):
+        assert fields[unimpl_path] == "unimplemented"
+
+    assert section_progress["island:建筑"] == {
+        "status": "partial",
+        "implementedCount": 2,
+        "totalCount": 8,
+        "label": "部分实现 2/8",
+    }
+    assert section_progress["island:工厂"] == {
+        "status": "partial",
+        "implementedCount": 29,
+        "totalCount": 33,
+        "label": "部分实现 29/33",
+    }
+    assert section_progress["island:农田"] == {
+        "status": "partial",
+        "implementedCount": 7,
+        "totalCount": 8,
+        "label": "部分实现 7/8",
+    }
+    assert section_progress["island:居民需求"] == {
+        "status": "partial",
+        "implementedCount": 7,
+        "totalCount": 10,
+        "label": "部分实现 7/10",
+    }
+    assert section_progress["welfare:福利"] == {
+        "status": "partial",
+        "implementedCount": 6,
+        "totalCount": 18,
+        "label": "部分实现 6/18",
+    }
+    assert section_progress["battle:试炼副本"] == {
+        "status": "partial",
+        "implementedCount": 1,
+        "totalCount": 2,
+        "label": "部分实现 1/2",
+    }
+    for trial_sub in ("battle:英雄经验副本", "battle:强化石副本", "battle:海兽经验副本"):
+        assert section_progress[trial_sub] == {
+            "status": "unimplemented",
+            "implementedCount": 0,
+            "totalCount": 2,
+            "label": "尚未实现",
+        }
+        assert sections[trial_sub] == "unimplemented"
+
+    # 6. 全量实现分组准确标为 connected
+    for full_sec, cnt in (
+        ("island:基础设置", 3),
+        ("island:贸易港口", 2),
+        ("world:联盟情报", 7),
+        ("welfare:激励广告", 8),
+    ):
+        assert section_progress[full_sec] == {
+            "status": "connected",
+            "implementedCount": cnt,
+            "totalCount": cnt,
+            "label": "已实现",
+        }
+        assert sections[full_sec] == "connected"
+
+    # 7. 全隐藏兼容分组安全回退
+    assert section_progress["activity:机械蛞蝓入侵"] == {
+        "status": "unimplemented",
+        "implementedCount": 0,
+        "totalCount": 0,
+        "label": "尚未实现",
+    }
+
+    # 8. sections 与 sectionProgress 100% 对齐，tabs 向上聚合
+    assert {k: v["status"] for k, v in section_progress.items()} == sections
+    assert tabs["welfare"] == {
+        "status": "partial",
+        "label": "部分实现 2/2",
+        "connectedCount": 2,
+        "totalCount": 2,
+    }
+    assert tabs["world"]["label"] == "部分实现 2/14"
+    assert tabs["battle"]["label"] == "部分实现 4/9"
+    assert tabs["activity"]["status"] == "unimplemented"
+    assert tabs["cityWar"]["status"] == "unimplemented"
+
+
+@pytest.mark.asyncio
+async def test_mock_and_real_capabilities_http_api_truth_source_and_log_cards_alignment(
+    tmp_path: Path,
+) -> None:
+    """验证 HTTP 接口下 mock 与 real 角色均暴露真实字段进度，mock 保留 logCards=mock，real 日志卡片与配置分组同口径。"""
+    app = create_app(
+        db_path=tmp_path / "data" / "console.db",
+        enable_mock_background_loop=False,
+    )
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client:
+            mock_role = (
+                await client.post(
+                    "/api/game-accounts",
+                    json={
+                        "nickname": "模拟能力校验号",
+                        "channel": "微信小游戏",
+                        "serverName": "1服",
+                        "engineBinding": {"engineType": "mock"},
+                    },
+                )
+            ).json()["data"]
+            real_role = (
+                await client.post(
+                    "/api/game-accounts",
+                    json={
+                        "nickname": "真实能力校验号",
+                        "channel": "微信小游戏",
+                        "serverName": "2服",
+                        "engineBinding": {"engineType": "wechat_vision"},
+                    },
+                )
+            ).json()["data"]
+
+            mock_cap = (
+                await client.get(f"/api/game-accounts/{mock_role['id']}/capabilities")
+            ).json()["data"]
+            real_cap = (
+                await client.get(f"/api/game-accounts/{real_role['id']}/capabilities")
+            ).json()["data"]
+            mock_evt = (
+                await client.get(f"/api/game-accounts/evt-state?id={mock_role['id']}")
+            ).json()["data"]
+            real_evt = (
+                await client.get(f"/api/game-accounts/evt-state?id={real_role['id']}")
+            ).json()["data"]
+
+            # 1. mock 角色：engineType=mock、logCards 全 mock，但 fields/sectionProgress/sections/tabs/demandSources 与真实引擎一致
+            assert mock_cap["engineType"] == "mock"
+            assert set(mock_cap["logCards"].keys()) == set(DEFAULT_25_CARD_MODULES)
+            assert all(v == "mock" for v in mock_cap["logCards"].values())
+            assert all(v == "mock" for v in mock_cap["capabilities"].values())
+            assert all(v == "mock" for v in mock_evt["capabilities"].values())
+
+            assert mock_cap["fields"] == real_cap["fields"]
+            assert mock_cap["sectionProgress"] == real_cap["sectionProgress"]
+            assert mock_cap["sections"] == real_cap["sections"]
+            assert mock_cap["tabs"] == real_cap["tabs"]
+            assert mock_cap["demandSources"] == real_cap["demandSources"]
+            assert "mock" not in set(mock_cap["fields"].values())
+            assert "mock" not in set(mock_cap["sections"].values())
+
+            # 2. real 角色：logCards 与对应配置分组保持同一真相口径，且与 evt-state.capabilities 完全一致
+            assert real_cap["engineType"] == "wechat_vision"
+            assert real_cap["logCards"] == real_cap["capabilities"] == real_evt["capabilities"]
+
+            assert real_cap["logCards"]["登录与连接"] == "connected"
+            assert real_cap["logCards"]["贸易港口"] == "connected"
+            for partial_card in (
+                "建筑",
+                "工厂",
+                "农田",
+                "居民需求",
+                "资源",
+                "福利",
+                "试炼副本",
+                "博物馆探宝",
+                "联盟",
+                "世界",
+                "英雄",
+                "藏品",
+                "竞技场",
+                "积分赛",
+            ):
+                assert real_cap["logCards"][partial_card] == "partial", (
+                    f"真实引擎下卡片「{partial_card}」存在未实现字段，必须为 partial"
+                )
+            for unimpl_card in (
+                "聊天",
+                "活动",
+                "海商王",
+                "联盟商船",
+                "闯关",
+                "装备厂",
+                "海兽",
+                "钻石统计",
+                "远征副本",
+            ):
+                assert real_cap["logCards"][unimpl_card] == "unimplemented"
+
+
+def test_subset_engine_and_raw_caps_dict_never_produce_false_greens(tmp_path: Path) -> None:
+    """验证 RealExecutionEngine 子集对象与 raw_caps dict 两种输入途径均严格遵守精确字段清单。"""
+    assets = load_static_asset_bundle()
+    store = StateStore(tmp_path / "subset.db")
+    sink = EngineSink(store)
+    subset_reg = ModuleRegistry((IslandBuildingModule(), BattleTrialModule()))
+    subset_engine = RealExecutionEngine(
+        sink,
+        module_registry=subset_reg,
+        platform_ports=build_offline_platform_ports(frames=[]).ports,
+        enable_background_loop=False,
+    )
+
+    assert subset_engine.get_implemented_config_paths() == frozenset(
+        {
+            "island.building.enabled",
+            "island.building.collect",
+            "battle.trial.enabled",
+        }
+    )
+
+    by_engine = resolve_account_capabilities(assets, subset_engine, "wechat_vision")
+    assert by_engine["fields"]["island.building.enabled"] == "connected"
+    assert by_engine["fields"]["island.building.collect"] == "connected"
+    assert by_engine["fields"]["island.building.build"] == "unimplemented"
+    assert by_engine["fields"]["battle.trial.enabled"] == "connected"
+    assert by_engine["fields"]["battle.trial.samePowerRetryCount"] == "unimplemented"
+    assert by_engine["fields"]["island.factory.enabled"] == "unimplemented"
+    assert by_engine["sections"]["island:建筑"] == "partial"
+    assert by_engine["sections"]["battle:试炼副本"] == "partial"
+    assert by_engine["sections"]["battle:英雄经验副本"] == "unimplemented"
+    assert by_engine["logCards"]["建筑"] == "partial"
+    assert by_engine["logCards"]["试炼副本"] == "partial"
+    assert by_engine["logCards"]["工厂"] == "unimplemented"
+
+    # 仅传入 raw_caps dict 时同样严格使用精确字段清单，绝不产生整组假绿
+    by_dict = resolve_account_capabilities(
+        assets,
+        {"island.building": "connected"},
+        "wechat_vision",
+    )
+    assert by_dict["fields"]["island.building.enabled"] == "connected"
+    assert by_dict["fields"]["island.building.collect"] == "connected"
+    assert by_dict["fields"]["island.building.build"] == "unimplemented"
+    assert by_dict["sections"]["island:建筑"] == "partial"
+    assert by_dict["logCards"]["建筑"] == "partial"

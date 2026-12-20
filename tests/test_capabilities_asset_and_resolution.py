@@ -228,9 +228,9 @@ def test_composite_sections_and_cards_aggregate_unimplemented_partial_connected_
     assert full_resolved["logCards"]["联盟"] == "connected"
     assert full_resolved["logCards"]["海兽"] == "connected"
 
-    # 4. mock 引擎 -> 全量 mock
+    # 4. mock 引擎 -> 配置分组基于真实默认注册表推导，日志卡片保持全量 mock
     mock_resolved = resolve_account_capabilities(bundle, {}, "mock")
-    assert mock_resolved["sections"]["guild:联盟"] == "mock"
+    assert mock_resolved["sections"]["guild:联盟"] == "partial"
     assert mock_resolved["logCards"]["联盟"] == "mock"
     assert mock_resolved["logCards"]["海兽"] == "mock"
 
@@ -249,8 +249,8 @@ def test_capability_aliases_normalize_to_canonical_modules_and_support_group_ali
     )
 
     assert resolved["modules"]["welfare.daily"] == "connected"
-    assert resolved["sections"]["welfare:福利"] == "connected"
-    assert resolved["logCards"]["福利"] == "connected"
+    assert resolved["sections"]["welfare:福利"] == "partial"
+    assert resolved["logCards"]["福利"] == "partial"
 
     assert resolved["modules"]["island.cargo"] == "connected"
     assert resolved["sections"]["island:贸易港口"] == "connected"
@@ -288,7 +288,7 @@ def test_gather_composite_section_resource_card_and_alias_short_circuit_guard() 
     assert subset_resolved["sections"]["island:采集"] == "partial"
     assert subset_resolved["logCards"]["资源"] == "partial"
 
-    # 3. 四大采集模块全齐 -> island:采集 仍诚实为 partial（enhance/extra 未实现），「资源」卡片自动升格为 connected
+    # 3. 四大采集模块全齐 -> island:采集 诚实为 partial（5/12，含未实现的钥匙开箱/采集升级/资源包），「资源」卡片与配置分组同口径保持 partial
     four_gather_resolved = resolve_account_capabilities(
         bundle,
         {
@@ -301,7 +301,7 @@ def test_gather_composite_section_resource_card_and_alias_short_circuit_guard() 
         "wechat_vision",
     )
     assert four_gather_resolved["sections"]["island:采集"] == "partial"
-    assert four_gather_resolved["logCards"]["资源"] == "connected"
+    assert four_gather_resolved["logCards"]["资源"] == "partial"
 
     # 4. 全部 6 项采集细粒度模块实现时，island:采集 才升格为 connected
     all_six_resolved = resolve_account_capabilities(
