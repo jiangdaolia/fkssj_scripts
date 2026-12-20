@@ -90,6 +90,7 @@ EXPECTED_13_MODULE_IDS: frozenset[str] = frozenset(
         "welfare.adShop",
         "hero.adRecruit",
         "antique.adRecruit",
+        "battle.arena",
         "battle.league",
         "battle.trial",
         "battle.trial.adSweep",
@@ -124,6 +125,7 @@ EXPECTED_20_TASK_IDS: frozenset[str] = frozenset(
         "welfare.adShop:claim",
         "hero.adRecruit:claim",
         "antique.adRecruit:claim",
+        "battle.arena:sweep",
         "battle.league:hangup_reward",
         "battle.league:challenge",
         "battle.trial:sweep",
@@ -249,17 +251,17 @@ def _iter_non_docstring_string_literals(tree: ast.AST) -> list[tuple[int, str]]:
 
 
 def test_all_13_modules_20_tasks_implement_native_autonomous_contract() -> None:
-    """校验默认注册表全部 23 模块 / 29 任务 100% 实现原生 AutonomousTaskUnit 契约，零兼容桥、零缺失。"""
+    """校验默认注册表全部 24 模块 / 30 任务 100% 实现原生 AutonomousTaskUnit 契约，零兼容桥、零缺失。"""
     reg = build_default_module_registry()
     expected_default_modules = EXPECTED_13_MODULE_IDS
     expected_default_tasks = EXPECTED_20_TASK_IDS
-    assert len(expected_default_modules) == 23
-    assert len(expected_default_tasks) == 30
+    assert len(expected_default_modules) == 24
+    assert len(expected_default_tasks) == 31
     assert frozenset(reg.module_ids) == expected_default_modules
     all_descs = reg.all_tasks()
     all_units = reg.all_task_units()
-    assert len(all_descs) == 30
-    assert len(all_units) == 30
+    assert len(all_descs) == 31
+    assert len(all_units) == 31
     assert {t.task_id for t in all_descs} == expected_default_tasks
     assert {u.descriptor.task_id for u in all_units} == expected_default_tasks
 
@@ -294,6 +296,7 @@ def test_all_13_modules_20_tasks_implement_native_autonomous_contract() -> None:
 def test_all_20_tasks_covered_by_offline_6_item_contract_matrix_zero_skips() -> None:
     """校验全部 20 个真实调度任务均已纳入批次 A/B/C 离线 6 项契约测试矩阵，零遗漏、零跳过、零豁免。"""
     from tests import (
+        test_arena_9h_sweep as arena_contract,
         test_contract_batch_a_gather_and_basic as batch_a,
         test_contract_batch_b_farm_and_factory as batch_b,
         test_contract_batch_c_fulfillment_and_daily as batch_c,
@@ -334,6 +337,8 @@ def test_all_20_tasks_covered_by_offline_6_item_contract_matrix_zero_skips() -> 
         standalone_matrix._build_antique_ad_recruit_scenario(),
         standalone_matrix._build_battle_trial_ad_sweep_scenario(),
         standalone_matrix._build_battle_stage_ad_afk_scenario(),
+        # Arena (9h sweep, Issue #210)
+        arena_contract._build_arena_sweep_scenario(),
         # League (5h hangup reward #199 + 9h/pre-23 auto challenge #200)
         league_contract._build_league_hangup_scenario(),
         league_challenge_contract._build_league_challenge_scenario(),
@@ -348,12 +353,13 @@ def test_all_20_tasks_covered_by_offline_6_item_contract_matrix_zero_skips() -> 
 
     assert len(CONTRACT_MATRIX_CASE_IDS) == 6
     covered_ids = {sc.task_id for sc in scenarios}
-    assert len(scenarios) == 30
+    assert len(scenarios) == 31
     assert len(scenarios) == len(EXPECTED_20_TASK_IDS)
     assert covered_ids == EXPECTED_20_TASK_IDS
 
     # 校验全部契约矩阵测试文件本身无 skip / skipif / xfail 豁免标记
     for mod in (
+        arena_contract,
         batch_a,
         batch_b,
         batch_c,
