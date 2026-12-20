@@ -751,3 +751,114 @@ def test_wave_log_tracker_deduplicates_task_degradation_preserving_snapshot() ->
     assert tracker.issues[0]["snapshotPath"] == "snap_factory.png"
     assert tracker.issues[0]["faultCode"] == "TASK_RECOVERABLE_DEGRADED"
     assert FaultCode.BUILDING_LOCATION_DEGRADED.value == "BUILDING_LOCATION_DEGRADED"
+
+
+@pytest.mark.asyncio
+async def test_real_engine_persists_wave_before_pushing_snapshot_on_task_exit_and_wave_finish(
+    tmp_path: Path,
+) -> None:
+    """单任务完成与波次结束进入冷却时，波次日志必须先落盘 SQLite，随后再推进快照 revision。"""
+    tpl_store = VisionTemplateStore()
+    clean_frame = _make_clean_hud_frame(tpl_store)
+    bundle = build_offline_platform_ports(
+        frames=[("clean", clean_frame)],
+        template_store=tpl_store,
+        jitter_scale=0.0,
+        start_wall_ms=1_790_300_000_000,
+    )
+    store = StateStore(tmp_path / "real_wave_order.db", clock=bundle.clock.now_ms)
+    aid = _create_account(store)
+
+    factory_unit = _ActionTaskUnit(
+        task_id="island.factory:produce",
+        display_name="生产建筑排产",
+        module_card="工厂",
+        duration_s=6.0,
+        bundle=bundle,
+        sample_frame=clean_frame,
+        default_tier=PriorityTier.P1,
+    )
+    farm_unit = _ActionTaskUnit(
+        task_id="island.farm:replant",
+        display_name="农田补种",
+        module_card="农田",
+        duration_s=2.0,
+        noop=True,
+        bundle=bundle,
+        sample_frame=clean_frame,
+        default_tier=PriorityTier.P2,
+    )
+    registry = ModuleRegistry()
+    registry.register(_SimpleModule("island.factory", "工厂", (factory_unit,)))
+    registry.register(_SimpleModule("island.farm", "农田", (farm_unit,)))
+
+    sink = EngineSink(store)
+    observed_at_push: list[dict[str, Any]] = []
+    orig_push_snapshot = sink.push_snapshot
+    orig_freeze_snapshot = sink.freeze_snapshot
+
+    async def _spy_push_snapshot(account_id: int, **kwargs: Any) -> int:
+        # 校验推送快照前（即将递增 revision 时），SQLite 中波次步骤与终态已落盘可读
+        q = store.query_wave_logs(account_id)
+        latest_wave = q["waves"][0] if (q and q["waves"]) else None
+        observed_at_push.append(
+            {
+                "kind": "push_snapshot",
+                "run_status": kwargs.get("run_status"),
+                "wave_status": latest_wave["status"] if latest_wave else None,
+                "task_ids": [t["taskId"] for t in latest_wave["tasks"]] if latest_wave else [],
+            }
+        )
+        return await orig_push_snapshot(account_id, **kwargs)
+
+    async def _spy_freeze_snapshot(account_id: int, **kwargs: Any) -> int | None:
+        q = store.query_wave_logs(account_id)
+        latest_wave = q["waves"][0] if (q and q["waves"]) else None
+        observed_at_push.append(
+            {
+                "kind": "freeze_snapshot",
+                "wave_status": latest_wave["status"] if latest_wave else None,
+                "task_ids": [t["taskId"] for t in latest_wave["tasks"]] if latest_wave else [],
+            }
+        )
+        return await orig_freeze_snapshot(account_id, **kwargs)
+
+    sink.push_snapshot = _spy_push_snapshot  # type: ignore[method-assign]
+    sink.freeze_snapshot = _spy_freeze_snapshot  # type: ignore[method-assign]
+
+    engine = RealExecutionEngine(
+        sink,
+        module_registry=registry,
+        clock=bundle.clock.now_ms,
+        platform_ports=bundle.ports,
+        enable_background_loop=False,
+        runtime_artifacts_dir=tmp_path / "artifacts",
+        scheduler_config=RealSchedulerConfig(
+            startup_delay_s=0.0,
+            resume_delay_s=0.0,
+            prevent_display_sleep=False,
+            safety_config=SafetyRuntimeConfig(poll_slice_s=0.01),
+        ),
+    )
+
+    await engine.start(aid, {"basic": {"hostingTime": ""}}, config_revision=1)
+    observed_at_push.clear()
+
+    step_res = await engine.step_duty_cycle(aid)
+    assert step_res == "cycled"
+
+    # 第 1 次 push_snapshot（工厂任务退出增量刷盘）时，SQLite 中必须已落盘工厂步骤
+    running_pushes = [p for p in observed_at_push if p["run_status"] == "running"]
+    assert len(running_pushes) >= 2
+    assert "island.factory:produce" in running_pushes[0]["task_ids"]
+    assert set(running_pushes[1]["task_ids"]) >= {
+        "island.factory:produce",
+        "island.farm:replant",
+    }
+
+    # 进入 cooling 推送终态快照时，SQLite 中该波次必须已经封账为 completed
+    cooling_pushes = [p for p in observed_at_push if p["run_status"] == "cooling"]
+    assert len(cooling_pushes) == 1
+    assert cooling_pushes[0]["wave_status"] == "completed"
+
+    await engine.stop(aid)

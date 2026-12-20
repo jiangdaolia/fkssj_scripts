@@ -27,7 +27,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Literal, Mapping
+from typing import Any, Awaitable, Callable, Literal, Mapping
 
 from backend.engine.capabilities import CapabilityStatus
 from backend.engine.core import (
@@ -2510,14 +2510,6 @@ class RealExecutionEngine:
                 self._release_window_mutex()
             if session is not None and not self._sessions:
                 self._release_platform_resources(hide_overlay=True)
-            await self._sink.clear_scheduling_projection(account_id)
-            if session is not None:
-                idle_scheduler = self._build_session_scheduler_snapshot(
-                    session, now_ms=now_ms, queue_state_override="idle"
-                )
-                await self._sink.freeze_snapshot(account_id, scheduler=idle_scheduler)
-            else:
-                await self._sink.freeze_snapshot(account_id)
             if session is not None:
                 tracker = session.active_wave_tracker
                 if tracker is not None and not tracker.is_finalized:
@@ -2528,6 +2520,15 @@ class RealExecutionEngine:
                         outcome_status="stopped",
                         next_state="stopped",
                     )
+            await self._sink.clear_scheduling_projection(account_id)
+            if session is not None:
+                idle_scheduler = self._build_session_scheduler_snapshot(
+                    session, now_ms=now_ms, queue_state_override="idle"
+                )
+                await self._sink.freeze_snapshot(account_id, scheduler=idle_scheduler)
+            else:
+                await self._sink.freeze_snapshot(account_id)
+            if session is not None:
                 await self._sink.append_event(
                     account_id,
                     epoch=session.epoch,
@@ -2925,7 +2926,12 @@ class RealExecutionEngine:
     # ------------------------------------------------------------------
 
     async def _enter_resting_if_needed(
-        self, session: _RealAccountSession, *, hosting_time: str, now_ms: int
+        self,
+        session: _RealAccountSession,
+        *,
+        hosting_time: str,
+        now_ms: int,
+        before_push_snapshot: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         ports = self._platform_ports
         if ports is not None and ports.window.is_streaming():
@@ -2986,6 +2992,8 @@ class RealExecutionEngine:
             now_ms=now_ms,
             session=session,
         )
+        if before_push_snapshot is not None:
+            await before_push_snapshot()
         if not was_resting:
             await self._push_session_snapshot(session, now_ms=now_ms)
             await self._sink.append_event(
@@ -3258,6 +3266,7 @@ class RealExecutionEngine:
         *,
         now_ms: int,
         increment_cycle: bool,
+        before_push_snapshot: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         ports = self._platform_ports
         if ports is not None and ports.window.is_streaming():
@@ -3300,6 +3309,8 @@ class RealExecutionEngine:
             now_ms=now_ms,
             session=session,
         )
+        if before_push_snapshot is not None:
+            await before_push_snapshot()
         await self._push_session_snapshot(session, now_ms=now_ms)
         if increment_cycle:
             self._signal_event_threadsafe(session.cycle_event)
@@ -3493,12 +3504,12 @@ class RealExecutionEngine:
                         registry=self._effective_task_registry(),
                         now_ms=step_end_ms,
                     )
+                    await self._persist_wave_tracker(session, tracker, now_ms=step_end_ms)
                     await self._push_task_exit_incremental_snapshot(
                         session,
                         rec,
                         now_ms=step_end_ms,
                     )
-                    await self._persist_wave_tracker(session, tracker, now_ms=step_end_ms)
                     continue
 
                 if (
@@ -3561,20 +3572,37 @@ class RealExecutionEngine:
             if account_id in self._sessions and self._sessions[account_id].epoch == session.epoch:
                 ht = self._extract_hosting_time(session.desired_config)
                 if not is_within_hosting_window(ht, end_ms):
-                    await self._enter_resting_if_needed(
-                        session, hosting_time=ht, now_ms=end_ms
-                    )
                     next_st = "resting"
-            await self._finalize_and_persist_wave(
-                session,
-                tracker,
-                ended_at_ms=end_ms,
-                outcome_status="stopped",
-                outcome=outcome,
-                next_state=next_st,
-                next_wake_at=session.next_wake_at if next_st == "resting" else None,
-                next_wake_kind=session.next_wake_kind if next_st == "resting" else None,
-            )
+
+                    async def _finalize_stopped_resting_wave() -> None:
+                        await self._finalize_and_persist_wave(
+                            session,
+                            tracker,
+                            ended_at_ms=end_ms,
+                            outcome_status="stopped",
+                            outcome=outcome,
+                            next_state="resting",
+                            next_wake_at=session.next_wake_at,
+                            next_wake_kind=session.next_wake_kind,
+                        )
+
+                    await self._enter_resting_if_needed(
+                        session,
+                        hosting_time=ht,
+                        now_ms=end_ms,
+                        before_push_snapshot=_finalize_stopped_resting_wave,
+                    )
+            if not tracker.is_finalized:
+                await self._finalize_and_persist_wave(
+                    session,
+                    tracker,
+                    ended_at_ms=end_ms,
+                    outcome_status="stopped",
+                    outcome=outcome,
+                    next_state=next_st,
+                    next_wake_at=session.next_wake_at if next_st == "resting" else None,
+                    next_wake_kind=session.next_wake_kind if next_st == "resting" else None,
+                )
             return "resting_wait" if next_st == "resting" else "stopped"
 
         if ports.window.is_streaming():
@@ -3584,38 +3612,47 @@ class RealExecutionEngine:
         ht_after = self._extract_hosting_time(session.desired_config)
         if not is_within_hosting_window(ht_after, end_ms):
             session.completed_cycles += 1
+
+            async def _finalize_resting_wave() -> None:
+                await self._finalize_and_persist_wave(
+                    session,
+                    tracker,
+                    ended_at_ms=end_ms,
+                    outcome_status=outcome.status,
+                    outcome=outcome,
+                    next_state="resting",
+                    next_wake_at=session.next_wake_at,
+                    next_wake_kind=session.next_wake_kind,
+                )
+
             await self._enter_resting_if_needed(
                 session,
                 hosting_time=ht_after,
                 now_ms=end_ms,
+                before_push_snapshot=_finalize_resting_wave,
             )
+            if not tracker.is_finalized:
+                await _finalize_resting_wave()
+            self._signal_event_threadsafe(session.cycle_event)
+            return "cycled"
+
+        async def _finalize_cooling_wave() -> None:
             await self._finalize_and_persist_wave(
                 session,
                 tracker,
                 ended_at_ms=end_ms,
                 outcome_status=outcome.status,
                 outcome=outcome,
-                next_state="resting",
+                next_state="cooling",
                 next_wake_at=session.next_wake_at,
                 next_wake_kind=session.next_wake_kind,
             )
-            self._signal_event_threadsafe(session.cycle_event)
-            return "cycled"
 
         await self._enter_quiescent_cooling(
             session,
             now_ms=end_ms,
             increment_cycle=True,
-        )
-        await self._finalize_and_persist_wave(
-            session,
-            tracker,
-            ended_at_ms=end_ms,
-            outcome_status=outcome.status,
-            outcome=outcome,
-            next_state="cooling",
-            next_wake_at=session.next_wake_at,
-            next_wake_kind=session.next_wake_kind,
+            before_push_snapshot=_finalize_cooling_wave,
         )
         return "cycled"
 
