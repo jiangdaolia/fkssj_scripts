@@ -365,6 +365,24 @@ class TaskScheduler:
             return getattr(self._ledger, "demand_table", None)
         return None
 
+    def _sync_demand_table_to_context(self, ctx: CycleContext) -> ModuleDemandTable:
+        dt = self._resolve_demand_table(ctx)
+        if dt is None:
+            dt = ModuleDemandTable(
+                registry=self._registry,
+                epoch=ctx.epoch,
+                day_key=ctx.day_key,
+            )
+        if self._demand_table is None:
+            self._demand_table = dt
+        if ctx.demand_table is None:
+            ctx.demand_table = dt
+        if self._ledger is not None and getattr(self._ledger, "demand_table", None) is None:
+            bind_fn = getattr(self._ledger, "bind_demand_table", None)
+            if callable(bind_fn):
+                bind_fn(dt)
+        return dt
+
     @property
     def fact_store(self) -> FactStore:
         return self._fact_store
@@ -1043,6 +1061,7 @@ class TaskScheduler:
             ctx.rewarded_ad_ledger = self._rewarded_ad_ledger
         elif ctx.rewarded_ad_ledger is not None:
             self._rewarded_ad_ledger = ctx.rewarded_ad_ledger
+        self._sync_demand_table_to_context(ctx)
 
         self._last_desired_config = ctx.desired_config
         self._sync_policy_to_context(ctx)
@@ -2593,6 +2612,7 @@ class TaskScheduler:
             ctx.fact_store = self._fact_store
         if self._rewarded_ad_ledger is not None and ctx.rewarded_ad_ledger is None:
             ctx.rewarded_ad_ledger = self._rewarded_ad_ledger
+        self._sync_demand_table_to_context(ctx)
         self._sync_policy_to_context(ctx)
 
         now_ms = self._now_ms(ctx)

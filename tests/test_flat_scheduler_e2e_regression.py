@@ -704,9 +704,17 @@ async def test_e2e_scenario1_bootstrap_trade_3berth_merge_wakeup_cards_and_zero_
             await client.put(f"/api/game-accounts/{aid}/config", json={"desiredConfig": cfg})
             await client.post(f"/api/game-accounts/{aid}/start", json={})
 
+            # Wave 1：贸易 3 泊位合并进港（1 次进港完成 3 泊位扫描/收货/写模块需求表并挂 5 分钟独立冷却），同波工厂读表秒产补出布匹，建筑收取完成
             assert await real_engine.step_duty_cycle(aid) == "cycled"
+            assert state["trade_visits"] == 1
+            assert state["trade_loaded_w2"] is False
+            snap_w1 = (await client.get(f"/api/game-accounts/evt-state?id={aid}")).json()["data"]
+            assert snap_w1["modules"]["建筑"]["layout"]["headerStats"][0]["value"] == "已收取"
+            assert snap_w1["modules"]["建筑"]["layout"]["headerStats"][1]["value"] == "已收取"
 
-            # 1) 贸易 3 泊位合并进港（Wave 1 一次进港完成 3 泊位扫描/收货/缺货阻塞；Wave 2 秒产补出布匹后仅第 2 次进港装满发船）
+            # Wave 2：越过休眠冷却窗口（quiescent_cooldown_max_s=600s），贸易泊位 1 到期唤醒第 2 次进港装满发船并清空需求表行
+            bundle.clock.advance(605.0)
+            assert await real_engine.step_duty_cycle(aid) == "cycled"
             assert state["trade_visits"] == 2
             assert state["trade_loaded_w2"] is True
 
@@ -745,7 +753,6 @@ async def test_e2e_scenario1_bootstrap_trade_3berth_merge_wakeup_cards_and_zero_
             assert snap["modules"]["试炼副本"]["layout"]["headerStats"][0]["value"] == "1 次"
             assert snap["modules"]["福利"]["layout"]["overview"]["todayTotals"]["count"] >= 4
             assert "拾荒" in snap["modules"]["资源"]["latest"]["title"]
-            assert snap["modules"]["建筑"]["layout"]["headerStats"][0]["value"] == "已收取"
             assert snap["modules"]["建筑"]["layout"]["headerStats"][1]["value"] == "已收取"
             for fac in snap["modules"]["工厂"]["layout"]["overview"]["factories"]:
                 for slot in fac["slots"]:

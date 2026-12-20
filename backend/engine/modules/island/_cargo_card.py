@@ -1,4 +1,4 @@
-"""贸易港口卡片投射与三泊位账本汇总纯领域模块（ADR-0022）。"""
+"""贸易港口卡片投射与三泊位模块需求表汇总纯领域模块（ADR-0022 / ADR-0027）。"""
 
 from __future__ import annotations
 
@@ -6,27 +6,28 @@ from typing import Any
 
 from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import CardContribution
+from backend.engine.modules.island._fulfillment_helpers import resolve_demand_table
 from backend.engine.pipeline_types import TradeFulfillmentResult
 
 
 def aggregate_cargo_ledger_totals(
-    ledger: Any,
+    ledger: Any = None,
     *,
+    demand_table: Any = None,
     fallback_reserved: dict[str, int] | None = None,
     fallback_unmet: dict[str, int] | None = None,
 ) -> tuple[dict[str, int], dict[str, int]]:
-    """汇总 1~3 号贸易泊位在共享账本中的实时库存预留与未满足缺口。"""
-    if ledger is not None and getattr(ledger, "gap_plan", None) is not None:
-        plan = ledger.gap_plan
-        agg_reserved: dict[str, int] = {}
-        agg_unmet: dict[str, int] = {}
+    """汇总 1~3 号贸易泊位在 `ModuleDemandTable` 中的实时登记总需量（废除数字库存预留）。"""
+    eff_table = demand_table
+    if eff_table is None and ledger is not None:
+        eff_table = getattr(ledger, "demand_table", None)
+    if eff_table is not None:
+        agg_demands: dict[str, int] = {}
         for idx in (1, 2, 3):
             btid = f"island.cargo:berth_{idx}"
-            for it, q in plan.reservations_by_source.get(btid, {}).items():
-                agg_reserved[it] = agg_reserved.get(it, 0) + int(q)
-            for it, q in plan.unmet_by_source.get(btid, {}).items():
-                agg_unmet[it] = agg_unmet.get(it, 0) + int(q)
-        return agg_reserved, agg_unmet
+            for it, q in eff_table.get_demands(btid).items():
+                agg_demands[it] = agg_demands.get(it, 0) + int(q)
+        return {}, agg_demands
     return dict(fallback_reserved or {}), dict(fallback_unmet or {})
 
 
@@ -95,12 +96,12 @@ def build_trade_port_card(ctx: CycleContext, *, module_id: str) -> CardContribut
                 }
             )
 
-    live_reserved, live_unmet = aggregate_cargo_ledger_totals(
+    _live_reserved, live_unmet = aggregate_cargo_ledger_totals(
         ctx.ledger,
+        demand_table=resolve_demand_table(ctx),
         fallback_reserved=trade.reserved_inventory if trade is not None else None,
         fallback_unmet=trade.unmet_demands if trade is not None else None,
     )
-    reserved_text = "、".join(f"{k}×{v}" for k, v in live_reserved.items()) or "无"
     unmet_text = "、".join(f"{k}×{v}" for k, v in live_unmet.items()) or "无"
     kv_list = [
         {
@@ -111,8 +112,7 @@ def build_trade_port_card(ctx: CycleContext, *, module_id: str) -> CardContribut
                 else f"{daily_used} 次（不限）"
             ),
         },
-        {"label": "当前库存预留", "value": reserved_text},
-        {"label": "待补产货箱缺口", "value": unmet_text},
+        {"label": "模块需求表登记", "value": unmet_text},
     ]
 
     departed_any = trade is not None and any(b.ship_departed for b in trade.berths)
@@ -133,7 +133,7 @@ def build_trade_port_card(ctx: CycleContext, *, module_id: str) -> CardContribut
                 else ("贸易订单已接入" if ctx.projection.trade.enabled else "贸易订单未开启")
             ),
             "desc": (
-                f"已锁定库存预留：{reserved_text} · 缺口：{unmet_text}"
+                f"模块需求表登记：{unmet_text}"
                 if trade is not None
                 else (
                     f"每日装货上限：{daily_limit} 次"

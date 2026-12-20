@@ -32,7 +32,6 @@ from backend.engine.core import (
     TaskRole,
     TaskScheduler,
     TaskState,
-    UnsatisfiableReason,
     build_default_module_registry,
 )
 from backend.engine.modules.guild.order import GuildOrderModule
@@ -397,16 +396,17 @@ async def test_cargo_three_berths_merged_port_visit_whole_ship_wake_and_single_b
     open_port_clicks = [c for c in bundle.raw_input.clicks if "open_port" in c.label]
     assert len(open_port_clicks) == 1
 
-    # 弹窗读出「酒精还需: 2」+ 账本已观测库存 1 -> 自动折算总需求 3 并锁定酒精×1 预留！
+    # 弹窗读出「酒精还需: 2」+ 已知物理库存 1 -> 按过渡口径折算总需 3 写入模块需求表（海藻酒 0+2=2）
     assert ledger.stock["酒精"] == 1
-    assert ledger.gap_plan is not None
-    assert ledger.gap_plan.reservations_by_source["island.cargo:berth_1"] == {"酒精": 1}
+    assert ctx.demand_table is not None
+    assert ctx.demand_table.get_demands("island.cargo:berth_1") == {"酒精": 3, "海藻酒": 2}
 
-    # 3 泊位各自独立五态：berth_1 缺货等待、berth_2 装满发船本波完结、berth_3 解析出 15m 返航倒计时定时等待
+    # 3 泊位各自独立五态：berth_1 缺货写表挂非持久化 waiting_schedule（冷却 5m < berth_3 返航 15m）、berth_2 装满发船本波完结、berth_3 解析出 15m 返航倒计时定时等待
     v_b1 = scheduler.get_task_view("island.cargo:berth_1", now_ms=bundle.clock.now_ms())
     v_b2 = scheduler.get_task_view("island.cargo:berth_2", now_ms=bundle.clock.now_ms())
     v_b3 = scheduler.get_task_view("island.cargo:berth_3", now_ms=bundle.clock.now_ms())
-    assert v_b1.state is TaskState.WAITING and v_b1.reason == "waiting_resource"
+    assert v_b1.state is TaskState.WAITING and v_b1.reason == "waiting_schedule"
+    assert v_b1.wake_at_ms == min(v_b3.wake_at_ms, bundle.clock.now_ms() + 300_000)
     assert v_b2.state is TaskState.FINISHED and v_b2.reason == "cycle"
     assert v_b3.state is TaskState.WAITING and v_b3.reason == "waiting_schedule"
     assert v_b3.wake_at_ms is not None and v_b3.wake_at_ms >= start_ms + 900_000
@@ -421,18 +421,20 @@ async def test_cargo_three_berths_merged_port_visit_whole_ship_wake_and_single_b
     assert ships_v1["berth_3"]["state"] == "returning"
     assert ships_v1["berth_3"]["arrivalAt"] == v_b3.wake_at_ms
 
-    # 2. 仅补齐半船（补出酒精 +2 使酒精达 3/3，但海藻酒仍 0/2）-> 绝不唤醒 berth_1！
-    ledger.record_stock_delta({"酒精": 2})
+    # 2. 工厂产出物资但尚未到独立冷却时间 -> 绝不跨模块提前唤醒 berth_1！
+    ledger.record_stock_delta({"酒精": 2, "海藻酒": 2})
     assert scheduler.get_task_view("island.cargo:berth_1", now_ms=bundle.clock.now_ms()).state is TaskState.WAITING
     assert scheduler.is_quiescent is True
 
-    # 3. 补齐剩余海藻酒 +2 使整船全部缺箱齐备 -> 立即二次唤醒 berth_1 装满发船，且顺手刷新 berth_3 返航倒计时！
-    ledger.record_stock_delta({"海藻酒": 2})
+    # 3. 推进独立冷却 5 分钟（basic.reconnectInterval）到期唤醒 berth_1 装满发船，并严禁越权改写仍返航中的 berth_3！
+    bundle.clock.advance(300.0)
+    scheduler.on_wake_tick(now_ms=bundle.clock.now_ms(), is_regular_wake=False, ctx=ctx)
     assert scheduler.get_task_view("island.cargo:berth_1", now_ms=bundle.clock.now_ms()).state is TaskState.READY
 
     step2 = await scheduler.step_once(ctx)
     assert step2 is not None and step2.task_id == "island.cargo:berth_1"
     assert scheduler.get_task_view("island.cargo:berth_1", now_ms=bundle.clock.now_ms()).state is TaskState.FINISHED
+    assert not ctx.demand_table.has_source("island.cargo:berth_1")
     assert ledger.stock["酒精"] == 0 and ledger.stock["海藻酒"] == 0
     # ADR-0014 PanelBatchSession 严格隔离：Visit 2 仅 berth_1 就绪，严禁越权改写仍处于定时等待的兄弟泊位 berth_3
     v_b3_refreshed = scheduler.get_task_view("island.cargo:berth_3", now_ms=bundle.clock.now_ms())
@@ -524,15 +526,15 @@ async def test_cargo_three_berths_merged_port_visit_whole_ship_wake_and_single_b
 
     await sched_iso.step_once(ctx_iso)
 
-    # 2 号泊位（更紧迫）先被访问并抛异常 -> 仅 2 号泊位局部降级；1 号泊位正常拿到酒精×1 预留进入 waiting_resource，3 号泊位正常收货完结！
+    # 2 号泊位（更紧迫）先被访问并抛异常 -> 仅 2 号泊位局部降级并清行；1 号泊位正常写模块需求表进入 waiting_schedule，3 号泊位正常收货完结！
     assert sched_iso.get_task_view("island.cargo:berth_2", now_ms=bundle_iso.clock.now_ms()).state is TaskState.SUSPENDED
     assert sched_iso.get_task_view("island.cargo:berth_2", now_ms=bundle_iso.clock.now_ms()).reason == "degraded"
     assert sched_iso.get_task_view("island.cargo:berth_1", now_ms=bundle_iso.clock.now_ms()).state is TaskState.WAITING
-    assert sched_iso.get_task_view("island.cargo:berth_1", now_ms=bundle_iso.clock.now_ms()).reason == "waiting_resource"
+    assert sched_iso.get_task_view("island.cargo:berth_1", now_ms=bundle_iso.clock.now_ms()).reason == "waiting_schedule"
     assert sched_iso.get_task_view("island.cargo:berth_3", now_ms=bundle_iso.clock.now_ms()).state is TaskState.FINISHED
-    assert ledger_iso.gap_plan is not None
-    assert ledger_iso.gap_plan.reservations_by_source.get("island.cargo:berth_1") == {"酒精": 1}
-    assert "island.cargo:berth_2" not in ledger_iso.gap_plan.reservations_by_source
+    assert ctx_iso.demand_table is not None
+    assert ctx_iso.demand_table.get_demands("island.cargo:berth_1") == {"酒精": 2}
+    assert not ctx_iso.demand_table.has_source("island.cargo:berth_2")
 
     cards_iso = CardAssembler(reg_iso, engine_type="wechat_vision").assemble_cards(ctx_iso)
     alert_iso = cards_iso["贸易港口"]["layout"]["alert"]
@@ -643,13 +645,29 @@ async def test_guild_and_resident_progress_driven_multi_round_instant_loop_caps_
             )
 
         async def _exec_produce(self, ctx: CycleContext) -> TaskExecutionOutcome:
-            plan = ctx.ledger.gap_plan if ctx.ledger is not None else None
-            if plan is None or not plan.factory_net_gaps:
+            from backend.engine.core.demand_table import compute_priority_deducted_demands
+
+            if ctx.demand_table is None or ctx.ledger is None:
                 return TaskExecutionOutcome.completed(made_progress=False)
+            rows = ctx.demand_table.active_rows(
+                projection=ctx.projection,
+                degradation=ctx.degradation,
+            )
+            if not rows:
+                return TaskExecutionOutcome.completed(made_progress=False)
+            plan = compute_priority_deducted_demands(
+                rows,
+                stock=ctx.ledger.stock,
+                in_progress=ctx.ledger.in_progress,
+                expand_recipes=False,
+            )
+            stock_capped = getattr(ctx.ledger, "_stock_capped_items", frozenset())
             deltas = {
                 it: int(qty) + self._extra
-                for it, qty in plan.factory_net_gaps.items()
-                if int(qty) > 0 and it not in ctx.ledger.item_block_reasons
+                for it, qty in plan.crafted_net_demands.items()
+                if int(qty) > 0
+                and it not in ctx.ledger.item_block_reasons
+                and it not in stock_capped
             }
             if not deltas:
                 return TaskExecutionOutcome.completed(made_progress=False)
@@ -801,14 +819,26 @@ async def test_guild_and_resident_progress_driven_multi_round_instant_loop_caps_
         observed_at_ms=bundle_g.clock.now_ms(),
     )
 
+    # Wave 2: 连续 2 轮「写表冷却 -> 工厂读表补货 -> 冷却到期交单」，直至第 3 单命中单槽 >10 保护转 finished(cycle)并清空表行
     await sched_g.drain_until_quiescent(ctx_g)
+    for _ in range(2):
+        bundle_g.clock.advance(300.0)
+        sched_g.on_wake_tick(now_ms=bundle_g.clock.now_ms(), is_regular_wake=True, ctx=ctx_g)
+        sched_g.fact_store.set_fact(
+            "island.factory:snapshot",
+            {"stock": dict(ledger_g.stock)},
+            scope=FactScope.WAVE,
+            producer_task_id="island.factory:produce",
+            observed_at_ms=bundle_g.clock.now_ms(),
+        )
+        await sched_g.drain_until_quiescent(ctx_g)
     assert stub_fac_g.rounds_executed == 2
     v_g_w2 = sched_g.get_task_view("guild.order:recruit", now_ms=bundle_g.clock.now_ms())
     assert v_g_w2.state is TaskState.FINISHED and v_g_w2.reason == "cycle"
     guild_out = ctx_g.get_module_output("guild.order")
     assert guild_out is not None and guild_out.skipped_reason == "guild_slot_quantity_circuit_breaker"
     assert store.get_real_engine_daily_ledger(account_id, now_ms=bundle_g.clock.now_ms())["guildOrdersCompleted"] == 2
-    assert "guild.order:recruit" not in (ledger_g.gap_plan.reservations_by_source if ledger_g.gap_plan else {})
+    assert ctx_g.demand_table is not None and not ctx_g.demand_table.has_source("guild.order:recruit")
     for act in bundle_g.raw_input.clicks:
         if "guild" in act.label:
             assert act.y is not None and not (960 <= act.y <= 1080)
@@ -861,7 +891,10 @@ async def test_guild_and_resident_progress_driven_multi_round_instant_loop_caps_
             ("r_v1_hud_exit", f_hud_s3),
             ("r_f1_hud_in", f_hud_s3),
             ("r_f1_hud_exit", f_hud_s3),
-            # Resident Visit 2 (第 1 轮秒产补出海藻酒后): Tab0 -> Tab1 -> Tab2(交海藻酒 -> 原地刷出衣服缺货) -> Tab3
+            # Resident Visit 2 (第 1 轮秒产补出海藻酒后): berth_1 0 点击短路(3 hud 帧) + 居民 Tab0..Tab3
+            ("r_sc2_hud_0", f_hud_s3),
+            ("r_sc2_hud_1", f_hud_s3),
+            ("r_sc2_hud_2", f_hud_s3),
             ("r_v2_hud_in", f_hud_s3),
             ("r_v2_t0", f_res_seed_reserved),
             ("r_v2_t1", f_res_blocked_skip),
@@ -873,7 +906,10 @@ async def test_guild_and_resident_progress_driven_multi_round_instant_loop_caps_
             ("r_v2_hud_exit", f_hud_s3),
             ("r_f2_hud_in", f_hud_s3),
             ("r_f2_hud_exit", f_hud_s3),
-            # Resident Visit 3 (第 2 轮秒产补出衣服后): Tab0 -> Tab1 -> Tab2(交衣服 -> 原地刷出海藻酒×3缺货) -> Tab3
+            # Resident Visit 3 (第 2 轮秒产补出衣服后): berth_1 0 点击短路(3 hud 帧) + 居民 Tab0..Tab3
+            ("r_sc3_hud_0", f_hud_s3),
+            ("r_sc3_hud_1", f_hud_s3),
+            ("r_sc3_hud_2", f_hud_s3),
             ("r_v3_hud_in", f_hud_s3),
             ("r_v3_t0", f_res_seed_reserved),
             ("r_v3_t1", f_res_blocked_skip),
@@ -885,7 +921,10 @@ async def test_guild_and_resident_progress_driven_multi_round_instant_loop_caps_
             ("r_v3_hud_exit", f_hud_s3),
             ("r_f3_hud_in", f_hud_s3),
             ("r_f3_hud_exit", f_hud_s3),
-            # Resident Visit 4 (第 3 轮秒产补出海藻酒后): Tab0 -> Tab1 -> Tab2(点提交意外弹缺料框 -> 安全点 ✕ 并标 no_progress) -> Tab3
+            # Resident Visit 4 (第 3 轮秒产补出海藻酒后): berth_1 0 点击短路(3 hud 帧) + 居民 Tab0..Tab3
+            ("r_sc4_hud_0", f_hud_s3),
+            ("r_sc4_hud_1", f_hud_s3),
+            ("r_sc4_hud_2", f_hud_s3),
             ("r_v4_hud_in", f_hud_s3),
             ("r_v4_t0", f_res_seed_reserved),
             ("r_v4_t1", f_res_blocked_skip),
@@ -960,21 +999,31 @@ async def test_guild_and_resident_progress_driven_multi_round_instant_loop_caps_
     )
 
     steps_r = await sched_r.drain_until_quiescent(ctx_r, max_steps=30)
-    assert len(steps_r) < 20
+    for _ in range(3):
+        bundle_r.clock.advance(300.0)
+        sched_r.on_wake_tick(now_ms=bundle_r.clock.now_ms(), is_regular_wake=True, ctx=ctx_r)
+        sched_r.fact_store.set_fact(
+            "island.factory:snapshot",
+            {"stock": dict(ledger_r.stock)},
+            scope=FactScope.WAVE,
+            producer_task_id="island.factory:produce",
+            observed_at_ms=bundle_r.clock.now_ms(),
+        )
+        steps_r.extend(await sched_r.drain_until_quiescent(ctx_r, max_steps=30))
+    assert len(steps_r) < 30
     assert sched_r.is_quiescent is True
     assert stub_fac_r.rounds_executed == 3
 
-    # 1. 贸易预留的 4 件小麦种子毫发无损（总库存仍为 4），且居民绝不建立库存预留！
+    # 1. 贸易需求表已登记小麦种子×6（高优），居民按表礼让不消耗，小麦种子库存 4 毫发无损！
     assert ledger_r.stock["小麦种子"] == 4
-    assert ledger_r.gap_plan is not None
-    assert ledger_r.gap_plan.reservations_by_source["island.cargo:berth_1"] == {"小麦种子": 4}
-    assert "island.resident:deliver" not in ledger_r.gap_plan.reservations_by_source
-    # 2. 连续 2 轮秒产交单成功落账（2 单，且衣服扣除后仍保留 stockThreshold=1！），第 3 轮遇意外缺料框安全点 ✕ 并以 no_progress 收敛在 waiting_resource！
+    assert ctx_r.demand_table is not None
+    assert ctx_r.demand_table.get_demands("island.cargo:berth_1") == {"小麦种子": 6}
+    # 2. 连续 2 轮独立循环补货交单成功落账（2 单，且衣服扣除后仍保留 stockThreshold=1！），第 3 轮遇意外缺料框安全关闭并写表挂冷却
     assert ledger_r.stock["衣服"] == 1
     assert store.get_real_engine_daily_ledger(account_id, now_ms=bundle_r.clock.now_ms())["residentOrdersCompleted"] == 2
     res_view_r = sched_r.get_task_view("island.resident:deliver", now_ms=bundle_r.clock.now_ms())
-    assert res_view_r.state is TaskState.WAITING and res_view_r.reason == "waiting_resource"
-    assert res_view_r.unmet_reasons.get("海藻酒") == UnsatisfiableReason.NO_PROGRESS.value
+    assert res_view_r.state is TaskState.WAITING and res_view_r.reason == "waiting_schedule"
+    assert ctx_r.demand_table.get_demands("island.resident:deliver").get("海藻酒") == 3
     bundle_r.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
 
@@ -1305,11 +1354,11 @@ async def test_farm_and_factory_bootstrap_bounded_cascades_ocr_override_and_five
     planted_corn_plots = [p for p in persisted_plots.values() if p.get("crop") == "玉米"]
     assert len(planted_corn_plots) == 2
 
-    # 4. 贸易 1 号泊位已锁定衣服×2 预留，剩余玉米因在田生长 + 绿洲原种耗尽(restricted_raw)静默停留在 waiting_resource
+    # 4. 贸易 1 号泊位写入模块需求表（衣服 0+2=2，玉米 5+10=15）并挂入非持久化 waiting_schedule 独立冷却
     v_b1 = scheduler.get_task_view("island.cargo:berth_1", now_ms=bundle.clock.now_ms())
-    assert v_b1.state is TaskState.WAITING and v_b1.reason == "waiting_resource"
-    assert ledger.gap_plan is not None
-    assert ledger.gap_plan.reservations_by_source["island.cargo:berth_1"] == {"衣服": 2}
+    assert v_b1.state is TaskState.WAITING and v_b1.reason == "waiting_schedule"
+    assert ctx.demand_table is not None
+    assert ctx.demand_table.get_demands("island.cargo:berth_1") == {"衣服": 2, "玉米": 15}
 
     # 5. CardAssembler 正常合成全部 5 张基地经济业务日志卡片且零废弃 layout.metrics
     assembler = CardAssembler(reg, engine_type="wechat_vision")
@@ -1672,14 +1721,23 @@ async def test_bounded_three_tier_factory_cascade_and_live_ocr_stock_override_co
     assert executed_ids.count("island.farm:replant") == 1
 
     # 3. 详情卡实时 OCR 真值覆写：
-    #    - 木板低估覆写为 2，零点击建材厂木板生产按钮，并成功唤醒 1 号泊位完成第 2 次进港装船（1箱->0）！
+    #    - 木板低估覆写为 2，零点击建材厂木板生产按钮；推进独立冷却 5 分钟后 1 号泊位到期进港完成装船（1箱->0）！
     assert not any("建材厂:木板" in lbl for lbl in ui_state["produce_clicks"])
+    bundle.clock.advance(300.0)
+    scheduler.on_wake_tick(now_ms=bundle.clock.now_ms(), is_regular_wake=False, ctx=ctx)
+    await scheduler.drain_until_quiescent(ctx, max_steps=10)
     assert store.get_real_engine_daily_ledger(account_id, now_ms=bundle.clock.now_ms())["cargoLoadsCompleted"] == 1
-    #    - 碎布高估被实时覆写为 5，布匹收敛为 no_progress，2 号泊位静默停留在 waiting_resource
+    #    - 碎布高估被实时覆写为 5，2 号泊位保持模块需求表登记并静默停留在 waiting_schedule
     assert ledger.stock["碎布"] == 5
     v_b2 = scheduler.get_task_view("island.cargo:berth_2", now_ms=bundle.clock.now_ms())
-    assert v_b2.state is TaskState.WAITING and v_b2.reason == "waiting_resource"
-    assert v_b2.unmet_reasons.get("布匹") == "no_progress"
+    assert v_b2.state is TaskState.WAITING and v_b2.reason == "waiting_schedule"
+    assert ctx.demand_table is not None
+    assert not ctx.demand_table.has_source("island.cargo:berth_1")
+    assert ctx.demand_table.get_demands("island.cargo:berth_2") == {
+        "防风门窗": 2,
+        "玉米": 5,
+        "布匹": 1,
+    }
     assert scheduler.is_quiescent is True
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 

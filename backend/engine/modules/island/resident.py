@@ -1,11 +1,12 @@
-"""居民订单玩法模块 `island.resident`（ADR-0002 / ADR-0006 / ADR-0007 / ADR-0009 / ADR-0014）。
+"""居民订单玩法模块 `island.resident`（ADR-0006 / ADR-0007 / ADR-0009 / ADR-0014 / ADR-0027）。
 
 职责：
 - 暴露一等自治任务单元 `island.resident:deliver`（`demand_source="resident"`, `establishes_reservation=False`,
   `preemptible=True`, `finish_scope=FinishScope.DAILY`, `requires_facts=("island.factory:snapshot",)`）；
 - 居民广场正交进场验真、提交前后订单/库存/按钮状态跃迁证据、缺料弹窗拦截、单笔落账后软抢占检查点、
   满 40 单正向计数/台账证据判 `FinishScope.DAILY` 与自内向外幂等规范撤退；
-- 严格仅动用扣除高优库存预留与 `stockThreshold` 保留线后的自由库存（绝不锁仓）；
+- 基于 `ModuleDemandTable` 执行按表品名级礼让与单向总需量写表，缺货或礼让后复用 `basic.reconnectInterval`
+  进入非持久化 `waiting_schedule` 独立定时冷却重检；
 - 自报「居民需求」原生 `CardContribution`（严禁伪造 `refreshAt`）。
 """
 
@@ -38,8 +39,11 @@ from backend.engine.core.contracts import (
 )
 from backend.engine.modules.island._fulfillment_helpers import (
     RED_BACK_PT,
-    available_stock_for_task,
-    consume_task_stock,
+    clear_consumer_demands,
+    compute_consumer_forbidden_items,
+    record_consumer_stock_spent,
+    resolve_demand_recheck_cooldown_ms,
+    set_consumer_demands,
 )
 from backend.engine.modules.island._supply_helpers import live_now_ms
 from backend.engine.modules.island._vision_helpers import (
@@ -101,13 +105,6 @@ def _dismiss_shortage_modal(
     label: str = "task:resident:shortage_modal_close",
 ) -> bool:
     return dismiss_shortage_modal_if_present(ctx, frame, label=label)
-
-
-def _reserved_qty_for_item(ctx: TaskExecutionContext | CycleContext, item_name: str) -> int:
-    ledger = getattr(ctx, "ledger", None)
-    if ledger is not None and getattr(ledger, "gap_plan", None) is not None:
-        return max(0, int(ledger.gap_plan.total_reserved.get(item_name, 0) or 0))
-    return 0
 
 
 def _resolve_resident_settings(view_or_ctx: Any) -> dict[str, Any]:
@@ -223,12 +220,12 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
         establishes_reservation=False,
         preemptible=True,
         leaves_clean_hud=True,
-        watched_config_paths=(("island", "resident"),),
+        watched_config_paths=(("island", "resident"), ("basic", "reconnectInterval")),
         requires_facts=(
             FactRequirement(
                 fact_key=FACT_FACTORY_SNAPSHOT,
                 hard=True,
-                description="需要工厂库存快照以准确核算自由库存并保护高优预留",
+                description="需要工厂库存快照以同步最新实机库存基线",
             ),
             FactRequirement(
                 fact_key="island.farm:plots",
@@ -354,8 +351,7 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
                     daily_cap=daily_cap,
                 ),
             )
-            if ctx.ledger is not None:
-                ctx.ledger.revoke_task_demands(task_id)
+            clear_consumer_demands(ctx, task_id)
             return TaskExecutionDraft.completed(
                 finish_scope=FinishScope.DAILY,
                 claimed_made_progress=False,
@@ -388,13 +384,19 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
         records: list[ResidentOrderRecord] = []
         action_evidences: list[ActionEvidence] = []
         shortage_dismissed = 0
-        pending_bundles: list[dict[str, int]] = []
         gross_pending_demands: dict[str, int] = {}
         shortage_modal_items: set[str] = set()
         shortage_modal_hit = False
+        yielded_any = False
         preempted_now = False
         no_change_attempts = 0
         last_tab_idx = 0
+
+        forbidden_items = compute_consumer_forbidden_items(
+            ctx,
+            demand_source="resident",
+            source_id=task_id,
+        )
 
         for tab_idx, (tx, ty) in enumerate(RESIDENT_TAB_PTS):
             last_tab_idx = tab_idx
@@ -472,6 +474,7 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
 
                 # 2. 物理齐备性与未知物品检查
                 order_needs: dict[str, int] = {}
+                order_owned: dict[str, int] = {}
                 all_identified = True
                 physically_ready = green_btn
                 has_physical_shortage = False
@@ -481,6 +484,7 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
                         physically_ready = False
                         continue
                     order_needs[item_name] = order_needs.get(item_name, 0) + need
+                    order_owned[item_name] = owned
                     if red or owned < need:
                         physically_ready = False
                         has_physical_shortage = True
@@ -496,32 +500,26 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
                     )
                     break
 
-                # 3. 严格保护高优预留与 stockThreshold：严禁建立预留，仅消费自由库存
-                free_shortage_reason = ""
-                for item_name, qty in order_needs.items():
-                    avail_after_threshold = available_stock_for_task(
-                        ctx,
-                        task_id,
-                        "resident",
-                        item_name,
-                        stock_threshold=res_cfg["stock_threshold"],
-                    )
-                    if avail_after_threshold < qty:
-                        if _reserved_qty_for_item(ctx, item_name) > 0:
-                            free_shortage_reason = "reserved_for_higher_priority"
-                        elif (
-                            res_cfg["stock_threshold"] > 0
-                            and available_stock_for_task(
-                                ctx, task_id, "resident", item_name, stock_threshold=0
-                            )
-                            >= qty
-                        ):
-                            free_shortage_reason = "below_stock_threshold"
-                        else:
-                            free_shortage_reason = "shortage"
-                        break
+                # 3. 按表品名级礼让与自身保留线（stockThreshold）检查
+                yielded_by_higher_priority = any(
+                    item_name in forbidden_items for item_name in order_needs
+                )
+                threshold_blocked = False
+                stock_threshold = res_cfg["stock_threshold"]
+                if not yielded_by_higher_priority and not has_physical_shortage and stock_threshold > 0:
+                    for item_name, qty in order_needs.items():
+                        if order_owned.get(item_name, 0) - stock_threshold < qty:
+                            threshold_blocked = True
+                            break
 
-                if physically_ready and not free_shortage_reason:
+                can_submit = (
+                    physically_ready
+                    and not yielded_by_higher_priority
+                    and not has_physical_shortage
+                    and not threshold_blocked
+                )
+
+                if can_submit:
                     before_sig = _order_signature(items, green_btn)
                     before_frame = current_frame
                     safe_click(
@@ -539,7 +537,6 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
                         for it, qty in order_needs.items():
                             shortage_modal_items.add(it)
                             gross_pending_demands[it] = gross_pending_demands.get(it, 0) + qty
-                        pending_bundles.append(dict(order_needs))
                         records.append(
                             ResidentOrderRecord(
                                 slot_index=tab_idx,
@@ -569,13 +566,11 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
                         break
 
                     for item_name, qty in order_needs.items():
-                        actual = consume_task_stock(
+                        actual = record_consumer_stock_spent(
                             ctx,
-                            task_id,
                             "resident",
                             item_name,
                             qty,
-                            stock_threshold=res_cfg["stock_threshold"],
                         )
                         if actual > 0:
                             consumed_inventory[item_name] = (
@@ -624,7 +619,15 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
                     cached_read = (after_items, after_green)
                     continue
 
-                skip_reason = free_shortage_reason or "shortage"
+                if yielded_by_higher_priority:
+                    skip_reason = "priority_yield"
+                    yielded_any = True
+                elif has_physical_shortage:
+                    skip_reason = "shortage"
+                elif threshold_blocked:
+                    skip_reason = "below_stock_threshold"
+                else:
+                    skip_reason = "shortage"
                 records.append(
                     ResidentOrderRecord(
                         slot_index=tab_idx,
@@ -633,8 +636,7 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
                         skipped_reason=skip_reason,
                     )
                 )
-                if free_shortage_reason or has_physical_shortage:
-                    pending_bundles.append(dict(order_needs))
+                if yielded_by_higher_priority or has_physical_shortage or threshold_blocked:
                     for it, qty in order_needs.items():
                         gross_pending_demands[it] = gross_pending_demands.get(it, 0) + qty
                 break
@@ -683,27 +685,26 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
                 event=task_event,
             )
 
-        unmet_out: dict[str, int] = {}
         if completed_today >= daily_cap:
-            if ctx.ledger is not None:
-                ctx.ledger.revoke_task_demands(task_id)
-        elif gross_pending_demands and ctx.ledger is not None:
-            plan = ctx.ledger.set_task_demands(
-                task_id,
-                gross_pending_demands,
-                establishes_reservation=False,
-                require_full_completion=False,
-                wake_bundles=pending_bundles,
-            )
-            unmet_out = dict(plan.unmet_by_source.get(task_id, {}))
+            clear_consumer_demands(ctx, task_id)
+        elif gross_pending_demands:
+            if res_cfg["skip_production_required_orders"]:
+                clear_consumer_demands(ctx, task_id)
+            else:
+                set_consumer_demands(
+                    ctx,
+                    task_id,
+                    gross_pending_demands,
+                    demand_source="resident",
+                )
             if shortage_modal_hit:
                 if shortage_modal_items:
                     for it in shortage_modal_items:
                         ctx.report_shortage_modal(it, task_id=task_id)
                 else:
                     ctx.report_shortage_modal(task_id=task_id)
-        elif ctx.ledger is not None:
-            ctx.ledger.revoke_task_demands(task_id)
+        else:
+            clear_consumer_demands(ctx, task_id)
 
         ctx.set_module_output(
             self._module_id,
@@ -713,7 +714,7 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
                 orders_completed_today=completed_today,
                 daily_cap=daily_cap,
                 consumed_inventory=consumed_inventory,
-                unmet_demands=unmet_out or dict(gross_pending_demands),
+                unmet_demands=dict(gross_pending_demands),
                 records=tuple(records),
                 shortage_modal_dismissed=shortage_dismissed,
             ),
@@ -735,12 +736,20 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
                 event=task_event,
             )
 
-        if gross_pending_demands and ctx.ledger is not None:
-            return TaskExecutionDraft.waiting_resource(
+        if gross_pending_demands:
+            cooldown_ms = resolve_demand_recheck_cooldown_ms(ctx.desired_config)
+            wake_at_ms = live_now_ms(ctx) + cooldown_ms
+            cooldown_min = max(1, (cooldown_ms + 59_999) // 60_000)
+            return TaskExecutionDraft.waiting_schedule(
+                wake_at_ms,
+                persistent=False,
+                wait_summary=(
+                    f"高优需求按表礼让，约 {cooldown_min} 分钟后重检"
+                    if yielded_any
+                    else f"物资不足已登记模块需求表，约 {cooldown_min} 分钟后重检"
+                ),
                 claimed_made_progress=made_progress,
                 action_evidences=tuple(action_evidences),
-                unmet_goal_without_progress=(not made_progress and no_change_attempts > 0),
-                no_change_attempts=no_change_attempts,
                 event=task_event,
             )
 
@@ -839,9 +848,9 @@ class IslandResidentModule(BaseGameplayModule):
                         "stateName": "本轮已交付" if rec.submitted else "已跳过/待补料",
                         "ready": bool(rec.submitted),
                         "reason": (
-                            "已按自由库存交付（未侵占高优预留）"
+                            "已按模块需求表礼让规则安全交付"
                             if rec.submitted
-                            else (rec.skipped_reason or "可用自由库存不足")
+                            else (rec.skipped_reason or "物资不足或高优礼让")
                         ),
                         "exp": 0,
                         "gold": 0,
@@ -858,13 +867,13 @@ class IslandResidentModule(BaseGameplayModule):
             or "无"
         )
         strategy_text = (
-            "仅消耗扣除高优预留后的自由库存"
+            "仅交付现有库存（不写模块需求表排产）"
             if res_cfg.skip_production_required_orders
-            else "允许按优先级排产补缺"
+            else "按模块需求表礼让并按优先级排产补缺"
         )
         kv_list = [
             {"label": "库存保护策略", "value": strategy_text},
-            {"label": "未满足物资缺口", "value": unmet_text},
+            {"label": "模块需求表登记", "value": unmet_text},
         ]
 
         return CardContribution(

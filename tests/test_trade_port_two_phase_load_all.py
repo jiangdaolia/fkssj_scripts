@@ -327,28 +327,35 @@ async def test_trade_port_claim_congrats_in_place_new_ship_and_two_phase_load_al
         projection=harness.ctx.projection,
         sink=sink,
         ports=harness.bundle.ports,
+        demand_table=harness.ctx.demand_table,
     )
     cycle_ctx.post_click_settle_s = 0.0
     cycle_ctx.ship_depart_settle_s = 0.0
-    scheduler = TaskScheduler(registry=reg, ledger=harness.ledger, clock_fn=harness.bundle.clock.now_ms)
+    scheduler = TaskScheduler(
+        registry=reg,
+        ledger=harness.ledger,
+        demand_table=harness.ctx.demand_table,
+        clock_fn=harness.bundle.clock.now_ms,
+    )
     await scheduler.hydrate(cycle_ctx)
     step = await scheduler.step_once(cycle_ctx)
     assert step is not None and step.task_id == "island.cargo:berth_1"
 
-    # 1 号返航挂起（通过 band_roi 居中倒计时识别，非 btn_roi）、2 号未解锁静默跳过、3 号收货+装3箱+缺面包2转等待
+    # 1 号返航挂起（通过 band_roi 居中倒计时识别，非 btn_roi）、2 号未解锁静默跳过、3 号收货+装3箱+缺面包2写表并转独立定时冷却
     v1 = scheduler.get_task_view("island.cargo:berth_1", now_ms=harness.bundle.clock.now_ms())
     v2 = scheduler.get_task_view("island.cargo:berth_2", now_ms=harness.bundle.clock.now_ms())
     v3 = scheduler.get_task_view("island.cargo:berth_3", now_ms=harness.bundle.clock.now_ms())
     assert v1.state is TaskState.WAITING and v1.reason == "waiting_schedule"
     assert v1.wake_at_ms == start_ms + (2 * 3600 + 24 * 60 + 22) * 1000
     assert v2.state is TaskState.FINISHED and v2.reason == "cycle"
-    assert v3.state is TaskState.WAITING and v3.reason == "waiting_resource"
+    assert v3.state is TaskState.WAITING and v3.reason == "waiting_schedule"
+    assert v3.wake_at_ms == min(v1.wake_at_ms, harness.bundle.clock.now_ms() + 300_000)
 
-    # 3 号批量装货计 1 次（非 3 次），且账本未观测净缺口=2
+    # 3 号批量装货计 1 次（非 3 次），且模块需求表精准登记 面包×2
     daily = db.get_real_engine_daily_ledger(acc_id, now_ms=harness.bundle.clock.now_ms())
     assert daily["cargoLoadsCompleted"] == 1
-    assert harness.ledger.gap_plan is not None
-    assert harness.ledger.gap_plan.unmet_by_source["island.cargo:berth_3"] == {"面包": 2}
+    assert harness.ctx.demand_table is not None
+    assert harness.ctx.demand_table.get_demands("island.cargo:berth_3") == {"面包": 2}
 
     # 恭喜获得安全点 (447, 1000) 被点击，且零黑名单误触
     congrats_clicks = [c for c in harness.bundle.raw_input.clicks if "dismiss_congrats" in c.label]
@@ -497,12 +504,12 @@ async def test_higher_priority_reservation_falls_back_to_single_crate_safe_mode(
         template_store=store_tpl,
         desired_config=cfg,
     )
-    # 更高优联盟募兵已锁定 3 个面包库存预留（背包共 3 个面包，贸易 1 号泊位第 4 格也要 2 个面包）
+    # 更高优联盟募兵已在模块需求表登记 面包×3（背包共 3 个面包，贸易 1 号泊位第 4 格也要 2 个面包）
     harness.ledger.set_inventory_snapshot(stock={"面包": 3})
-    harness.ledger.set_task_demands(
-        "guild.order:recruit", {"面包": 3}, establishes_reservation=True
+    assert harness.ctx.demand_table is not None
+    harness.ctx.demand_table.set_demands(
+        "guild.order:recruit", {"面包": 3}, demand_source="guild"
     )
-    assert harness.ledger.has_higher_priority_reservation("island.cargo:berth_1", demand_source="trade") is True
 
     state: dict[str, Any] = {"screen": "hud"}
 
@@ -547,11 +554,13 @@ async def test_higher_priority_reservation_falls_back_to_single_crate_safe_mode(
 
     executor = TaskPipelineExecutor()
     rep = await executor.run_task_unit(cargo_mod.task_units()[0], harness.ctx)
-    # 严禁点击全部交货，且因为 3 个面包已被更高优 guild 锁定，单箱也不能偷吃！
+    # 严禁点击全部交货，且因为面包命中高优 guild 按表禁耗品，单箱也礼让不装并写自身完整总需量
     assert not any("load_all" in c.label for c in harness.bundle.raw_input.clicks)
     assert not any("load_crate" in c.label for c in harness.bundle.raw_input.clicks)
     assert any("open_crate_b1_c3" in c.label for c in harness.bundle.raw_input.clicks)
-    assert rep.outcome.status is TaskOutcomeStatus.WAITING_RESOURCE
+    assert rep.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert rep.outcome.persistent_schedule is False
+    assert harness.ctx.demand_table.get_demands("island.cargo:berth_1") == {"面包": 2}
     assert harness.ledger.stock["面包"] == 3
 
 
@@ -855,24 +864,25 @@ async def test_short_circuit_re_registers_docked_net_deficits_after_new_wave_cle
     harness.bundle.raw_input.click = _clk  # type: ignore[method-assign]
 
     executor = TaskPipelineExecutor()
-    # Wave 1：冷启动建账 -> 发现缺 2 个面包
+    # Wave 1：冷启动建账 -> 发现缺 2 个面包，写模块需求表并挂独立定时冷却
     rep1 = await executor.run_task_unit(mod.task_units()[0], harness.ctx)
-    assert rep1.outcome.status is TaskOutcomeStatus.WAITING_RESOURCE
-    assert harness.ledger.gap_plan is not None
-    assert harness.ledger.gap_plan.unmet_by_source.get("island.cargo:berth_1") == {"面包": 2}
+    assert rep1.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert rep1.outcome.persistent_schedule is False
+    assert harness.ctx.demand_table is not None
+    assert harness.ctx.demand_table.get_demands("island.cargo:berth_1") == {"面包": 2}
 
-    # 模拟新波次清空账本声明，但主界面 GO! 依然无绿勾
-    harness.ledger.mark_stale(clear_demands=True)
-    assert harness.ledger.has_active_declaration("island.cargo:berth_1") is False
+    # 模拟模块需求表被清空，但主界面 GO! 依然无绿勾
+    harness.ctx.demand_table.clear_all()
+    assert harness.ctx.demand_table.has_source("island.cargo:berth_1") is False
     clicks_before = len(harness.bundle.raw_input.clicks)
 
-    # Wave 2：稳态 0 点击短路，但必须自动重登净缺口并返回 WAITING_RESOURCE（绝不蒸发缺口）
+    # Wave 2：稳态 0 点击短路，但必须自动重登模块需求表并返回 WAITING_SCHEDULE（绝不蒸发需求）
     rep2 = await executor.run_task_unit(mod.task_units()[0], harness.ctx)
     assert len(harness.bundle.raw_input.clicks) == clicks_before
-    assert rep2.outcome.status is TaskOutcomeStatus.WAITING_RESOURCE
-    assert harness.ledger.has_active_declaration("island.cargo:berth_1") is True
-    assert harness.ledger.gap_plan is not None
-    assert harness.ledger.gap_plan.unmet_by_source.get("island.cargo:berth_1") == {"面包": 2}
+    assert rep2.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert rep2.outcome.persistent_schedule is False
+    assert harness.ctx.demand_table.has_source("island.cargo:berth_1") is True
+    assert harness.ctx.demand_table.get_demands("island.cargo:berth_1") == {"面包": 2}
 
 
 @pytest.mark.asyncio
@@ -972,11 +982,11 @@ async def test_partial_load_all_consumes_satisfied_known_deficit_items(tmp_path:
     harness.ledger.bind_factory_progress_consumer(lambda items: consumed_factory_events.append(dict(items)))
     harness.ledger.observe_live_stock("面包", 2)
     harness.ledger.observe_live_stock("烤鱼", 0)
-    harness.ledger.set_task_demands(
+    assert harness.ctx.demand_table is not None
+    harness.ctx.demand_table.set_demands(
         "island.cargo:berth_1",
         {"面包": 2, "烤鱼": 3},
-        establishes_reservation=True,
-        require_full_completion=True,
+        demand_source="trade",
     )
 
     state: dict[str, Any] = {"screen": "hud"}
@@ -1029,12 +1039,12 @@ async def test_partial_load_all_consumes_satisfied_known_deficit_items(tmp_path:
 
     executor = TaskPipelineExecutor()
     rep = await executor.run_task_unit(mod.task_units()[0], harness.ctx)
-    assert rep.outcome.status is TaskOutcomeStatus.WAITING_RESOURCE
+    assert rep.outcome.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert rep.outcome.persistent_schedule is False
     assert rep.outcome.made_progress is True
-    # 已装走的面包×2 必须精准从共享账本与工厂进度账本扣减；仍缺的烤鱼×3 保持在账本等待补产
+    # 已装走的面包×2 必须精准从物理库存与工厂进度账本扣减；仍缺的烤鱼×3 保持在模块需求表等待重检
     assert harness.ledger.stock["面包"] == 0
     assert any(ev.get("面包") == 2 for ev in consumed_factory_events)
-    assert harness.ledger.gap_plan is not None
-    assert harness.ledger.gap_plan.unmet_by_source.get("island.cargo:berth_1") == {"烤鱼": 3}
+    assert harness.ctx.demand_table.get_demands("island.cargo:berth_1") == {"烤鱼": 3}
 
 

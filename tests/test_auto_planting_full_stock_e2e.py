@@ -1093,32 +1093,21 @@ async def test_e2e_path_b_sudden_order_p1_inheritance_preemption_and_fallback_to
             sim.trade_loaded = False
             observed_scheduler_snaps.clear()
 
-            # Wave 1：越过泊位 1 的 1 小时返航倒计时 -> 贸易泊位 1 发现番茄 0/10 缺口 -> 触发 P1 优先级继承 -> 选种厂第一层刚性制种番茄种子×2
+            # Wave 1：越过泊位 1 的 1 小时返航倒计时 -> 贸易泊位 1 发现番茄 0/10 写模块需求表 -> 选种厂读表优先制种番茄种子×2（无跨模块优先级继承）
             sim.bundle.clock.advance(3700.0)
             assert await real_engine.step_duty_cycle(aid) == "cycled"
 
-            # 1) 严格校验 evt-state.scheduler 载荷确实出现过 island.farm:replant 与 island.factory:produce 抬升至 P1 + inheritedFrom
-            replant_p1_snaps = [
-                t
+            # 1) 校验模块需求表已登记贸易番茄需求，且遵循 ADR-0027 零跨模块优先级继承（farm:replant / factory:produce 保持本档不提权）
+            dt_live = real_engine.get_demand_table(aid)
+            assert dt_live is not None
+            assert dt_live.get_demands("island.cargo:berth_1") == {"番茄": 10}
+            assert all(
+                t.get("inheritedFrom") is None
                 for snap in observed_scheduler_snaps
                 for t in snap.get("tasks", [])
-                if t.get("taskId") == "island.farm:replant"
-                and t.get("effectiveTier") == "P1"
-                and t.get("inheritedFrom")
-            ]
-            produce_p1_snaps = [
-                t
-                for snap in observed_scheduler_snaps
-                for t in snap.get("tasks", [])
-                if t.get("taskId") == "island.factory:produce"
-                and t.get("effectiveTier") == "P1"
-                and t.get("inheritedFrom")
-            ]
-            assert replant_p1_snaps, "突发贸易订单未将 island.farm:replant 抬升至 P1 继承态"
-            assert produce_p1_snaps, "缺种突发贸易订单未将 island.factory:produce 抬升至 P1 继承态"
-            assert "贸易" in str(replant_p1_snaps[0]["inheritedFrom"])
-            assert "贸易" in str(produce_p1_snaps[0]["inheritedFrom"])
-            # 选种厂第一层刚性请求把番茄种子排在最先制种（遵循 ADR-0024 <= 5 分钟封顶：40 分钟种子单波仅排 1 槽）
+                if t.get("taskId") in ("island.farm:replant", "island.factory:produce")
+            )
+            # 选种厂从模块需求表读取番茄需求，把番茄种子排在最先制种（遵循 ADR-0024 <= 5 分钟封顶：40 分钟种子单波仅排 1 槽）
             assert sim.seed_queued_history == ["番茄种子"]
 
             # Wave 1b：第 1 颗番茄种子成熟领取后再排第 2 颗番茄种子，确保两波内积齐 2 颗种子
@@ -1132,25 +1121,20 @@ async def test_e2e_path_b_sudden_order_p1_inheritance_preemption_and_fallback_to
             observed_scheduler_snaps.clear()
             assert await real_engine.step_duty_cycle(aid) == "cycled"
             w2_planted = sim.planted_history[planted_before_w2:]
-            # 本波领出第 1 颗番茄种子后立即播下番茄，同时选种厂继续按 P1 排第 2 颗番茄种子
-            assert "番茄" in w2_planted, f"刚性请求作物番茄未在领种后立即播种：{w2_planted}"
-            # 仍在等待番茄交付前，Wave 2 中同样经 evt-state.scheduler 记录到 P1 继承
-            assert any(
-                t.get("taskId") == "island.farm:replant"
-                and t.get("effectiveTier") == "P1"
-                and t.get("inheritedFrom")
-                for snap in observed_scheduler_snaps
-                for t in snap.get("tasks", [])
-            )
+            # 本波领出第 1 颗番茄种子后立即播下番茄，同时选种厂继续按模块需求表排第 2 颗番茄种子
+            assert "番茄" in w2_planted, f"模块需求表作物番茄未在领种后立即播种：{w2_planted}"
+            # 仍在等待番茄交付前，模块需求表持续保留贸易番茄需求行，且不触发优先级继承
+            assert dt_live.get_demands("island.cargo:berth_1") == {"番茄": 10}
 
             # Wave 2b：第 2 颗番茄种子成熟并播下（+5 -> 合计成熟 10 颗番茄）
             sim.advance_growth_and_seed_queue(advance_ms=3_600_000)
             assert await real_engine.step_duty_cycle(aid) == "cycled"
 
-            # Wave 3：番茄成熟收割 (+10) -> 贸易泊位 1 立即装满发船并清零外部缺口 -> farm:replant 自动回落 P3！
+            # Wave 3：番茄成熟收割 (+10) -> 贸易泊位 1 冷却到期进港装满发船并清空模块需求表行
             sim.advance_growth_and_seed_queue(advance_ms=3_600_000)
             assert await real_engine.step_duty_cycle(aid) == "cycled"
             assert sim.trade_loaded is True
+            assert not dt_live.has_source("island.cargo:berth_1")
 
             snap_after_deliver = (
                 await client.get(f"/api/game-accounts/evt-state?id={aid}")

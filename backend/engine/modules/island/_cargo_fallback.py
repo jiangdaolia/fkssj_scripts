@@ -1,7 +1,9 @@
-"""贸易港口高优预留单箱安全回退装货路径（ADR-0022）。
+"""贸易港口高优按表礼让单箱安全回退装货路径（ADR-0022 / ADR-0027）。
 
-当共享账本存在生效的更高优先级任务库存预留时，禁止贸然点击一键「全部交货」抢占高优预留库存；
-自动退回标准化大绿勾双判 + 单箱详情卡逐箱核验自由库存（`available_stock_for_task`）后安全单箱装货。
+当 `ModuleDemandTable` 中存在严格高于 `"trade"` 优先级的有效需求行（禁耗品集合非空）时，
+禁止贸然点击一键「全部交货」消耗高优模块所需物资（含配方上游制作材料与农作物，排除 7 类基础原料）；
+自动退回标准化大绿勾双判 + 单箱详情卡逐箱核验，跳过命中禁耗品的货箱，并将未装缺货或礼让箱的
+完整总需量写入 `ModuleDemandTable` 后按 `basic.reconnectInterval` 挂入独立定时冷却。
 """
 
 from __future__ import annotations
@@ -27,8 +29,10 @@ from backend.engine.modules.island._cargo_vision import (
     is_trade_crate_checked,
 )
 from backend.engine.modules.island._fulfillment_helpers import (
-    available_stock_for_task,
-    consume_task_stock,
+    clear_consumer_demands,
+    record_consumer_stock_spent,
+    resolve_demand_recheck_cooldown_ms,
+    set_consumer_demands,
 )
 from backend.engine.modules.island._supply_helpers import live_now_ms
 from backend.engine.modules.island._vision_helpers import (
@@ -57,6 +61,7 @@ async def execute_single_crate_fallback(
     daily_loads_used: int,
     prior_evidences: list[ActionEvidence],
     claimed_reward_now: bool,
+    forbidden_items: frozenset[str] = frozenset(),
     increment_daily_batch_load: Callable[[TaskExecutionContext, int], Awaitable[int]],
     read_departed_return_countdown: Callable[
         [
@@ -68,10 +73,11 @@ async def execute_single_crate_fallback(
         tuple[int, CapturedFrame],
     ],
 ) -> tuple[TradeBerthSnapshot, TaskExecutionDraft, int, int, int, int, bool, CapturedFrame]:
-    """高优预留回退路径：标准化大绿勾判已装 + 逐箱详情卡直读 `owned/need` 扣预留安全单箱装货。
+    """高优按表礼让回退路径：标准化大绿勾判已装 + 逐箱详情卡直读 `owned/need` 跳过禁耗品安全单箱装货。
 
     返回 `(berth_snap, draft, crates_loaded, batch_loads_delta, daily_loads_used, shortage_dismissed, preempted_now, latest_frame)`。
     """
+    _ = urgency_secs
     icon_cy = spec[1]
     click_y = spec[2]
     wait_s = _settle_s(ctx)
@@ -82,6 +88,7 @@ async def execute_single_crate_fallback(
     loaded_in_berth = 0
     no_change_in_berth = 0
     still_unloaded_needs: dict[str, int] = {}
+    yielded_any = False
     preempted_now = False
     berth_preempted_midway = False
 
@@ -91,8 +98,7 @@ async def execute_single_crate_fallback(
     remaining_missing = len(unloaded_indices)
 
     if daily_limit > 0 and daily_loads_used >= daily_limit:
-        if ctx.ledger is not None:
-            ctx.ledger.revoke_task_demands(berth_tid)
+        clear_consumer_demands(ctx, berth_tid)
         snap = TradeBerthSnapshot(
             berth_index=berth_idx,
             state="docked",
@@ -143,18 +149,16 @@ async def execute_single_crate_fallback(
         if valid_name and owned is not None:
             ctx.observe_live_stock(item_name, owned)
 
-        avail = (
-            available_stock_for_task(ctx, berth_tid, "trade", item_name)
-            if valid_name
-            else 0
-        )
+        yielded_by_higher_priority = valid_name and item_name in forbidden_items
+        if yielded_by_higher_priority:
+            yielded_any = True
         can_load = (
             valid_name
+            and not yielded_by_higher_priority
             and owned is not None
             and need is not None
             and need > 0
             and owned >= need
-            and avail >= need
         )
 
         if can_load:
@@ -222,7 +226,7 @@ async def execute_single_crate_fallback(
                 continue
 
             panel_state["card_open"] = False
-            consume_task_stock(ctx, berth_tid, "trade", item_name, need)
+            record_consumer_stock_spent(ctx, "trade", item_name, need)
             loaded_in_berth += 1
             remaining_missing = max(0, remaining_missing - 1)
             berth_evidences.append(
@@ -346,8 +350,7 @@ async def execute_single_crate_fallback(
         )
 
     if remaining_missing == 0:
-        if ctx.ledger is not None:
-            ctx.ledger.revoke_task_demands(berth_tid)
+        clear_consumer_demands(ctx, berth_tid)
         if ship_departed_berth and arr_ms is not None:
             draft = TaskExecutionDraft.waiting_schedule(
                 arr_ms,
@@ -370,28 +373,30 @@ async def execute_single_crate_fallback(
                 ),
                 event=berth_event,
             )
-    elif (
-        still_unloaded_needs
-        and (daily_limit == 0 or daily_loads_used < daily_limit)
-        and ctx.ledger is not None
-    ):
-        ctx.ledger.set_task_demands(
+    elif still_unloaded_needs and (daily_limit == 0 or daily_loads_used < daily_limit):
+        set_consumer_demands(
+            ctx,
             berth_tid,
             still_unloaded_needs,
-            establishes_reservation=True,
-            require_full_completion=True,
-            reservation_rank_key=(remaining_missing, urgency_secs, berth_idx),
+            demand_source="trade",
         )
-        draft = TaskExecutionDraft.waiting_resource(
+        cooldown_ms = resolve_demand_recheck_cooldown_ms(ctx.desired_config)
+        wake_at_ms = live_now_ms(ctx) + cooldown_ms
+        cooldown_min = max(1, (cooldown_ms + 59_999) // 60_000)
+        draft = TaskExecutionDraft.waiting_schedule(
+            wake_at_ms,
+            persistent=False,
+            wait_summary=(
+                f"{berth_idx}号泊位高优需求按表礼让，约 {cooldown_min} 分钟后重检"
+                if yielded_any
+                else f"{berth_idx}号泊位货箱缺货已登记模块需求表，约 {cooldown_min} 分钟后重检"
+            ),
             claimed_made_progress=made_any,
             action_evidences=tuple(berth_evidences),
-            unmet_goal_without_progress=(not made_any and no_change_in_berth > 0),
-            no_change_attempts=no_change_in_berth,
             event=berth_event,
         )
     else:
-        if ctx.ledger is not None:
-            ctx.ledger.revoke_task_demands(berth_tid)
+        clear_consumer_demands(ctx, berth_tid)
         draft = TaskExecutionDraft.completed(
             finish_scope=FinishScope.CYCLE,
             claimed_made_progress=made_any,
