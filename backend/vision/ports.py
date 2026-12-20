@@ -691,6 +691,8 @@ class VisionPipeline(Protocol):
         vy: float = 0.0,
     ) -> None: ...
 
+    def reset_floater_cooldown(self) -> None: ...
+
 
 @runtime_checkable
 class RuntimeClock(Protocol):

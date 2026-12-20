@@ -946,3 +946,7 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin, HomelandSafetyContextMixin):
         vy: float = 0.0,
     ) -> None:
         self._floater_cooldown.record(cx, cy, vx=vx, vy=vy)
+
+    def reset_floater_cooldown(self) -> None:
+        """视口平移换屏后清空屏幕坐标点击冷却，避免跨海域同屏坐标被误屏蔽。"""
+        self._floater_cooldown.clear()
