@@ -542,11 +542,11 @@ def test_standards2_subpackage_structure_single_source_constant_and_immutable_pl
         is ledger_mod.DEFAULT_MIN_BATCH_DURATION_S
     )
 
-    # 死参数 daily_non_instant_items 已清理
-    assert "daily_non_instant_items" not in inspect.signature(
+    # ADR-0030：daily_non_instant_items 作为未探测新品优先于闲时补库的真实生效参数（非死参数）
+    assert "daily_non_instant_items" in inspect.signature(
         select_next_item_for_empty_building
     ).parameters
-    assert "daily_non_instant_items" not in inspect.signature(
+    assert "daily_non_instant_items" in inspect.signature(
         plan_empty_building_cycle
     ).parameters
 

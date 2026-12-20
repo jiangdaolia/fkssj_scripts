@@ -3684,6 +3684,10 @@ def _merge_hud_basic_materials_into_inventory_fac(
             raw_qty = entry.get("owned")
             if raw_qty is None:
                 raw_qty = entry.get("current")
+            if raw_qty is None and bool(entry.get("is_full") or entry.get("isFull")):
+                raw_cap = entry.get("cap")
+                if raw_cap is not None:
+                    raw_qty = raw_cap
             if raw_qty is not None:
                 try:
                     qty = int(raw_qty)
@@ -3693,6 +3697,10 @@ def _merge_hud_basic_materials_into_inventory_fac(
             raw_qty = getattr(entry, "owned", None)
             if raw_qty is None:
                 raw_qty = getattr(entry, "current", None)
+            if raw_qty is None and bool(getattr(entry, "is_full", False)):
+                raw_cap = getattr(entry, "cap", None)
+                if raw_cap is not None:
+                    raw_qty = raw_cap
             if raw_qty is not None:
                 try:
                     qty = int(raw_qty)

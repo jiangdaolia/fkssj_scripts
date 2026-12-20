@@ -15,7 +15,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import IntEnum
 from typing import TYPE_CHECKING, Collection, Mapping, Sequence
 
@@ -68,6 +68,7 @@ class Wave2BuildingPlan:
     sort_bucket: Wave2SortBucket
     sort_duration_s: float
     ring_distance: int
+    dependency_rank: int = 0
 
 
 def compute_ring_shortest_distance(
@@ -175,13 +176,227 @@ def _resolve_wave2_sort_metrics(
     return 0.0, Wave2SortBucket.KNOWN_WITHIN_CAP, 0.0
 
 
-def _wave2_plan_sort_key(plan: Wave2BuildingPlan) -> tuple[int, float, int, str]:
+def _wave2_plan_sort_key(plan: Wave2BuildingPlan) -> tuple[int, int, float, int, str]:
     return (
+        plan.dependency_rank,
         plan.sort_bucket,
         plan.sort_duration_s,
         plan.ring_distance,
         plan.building,
     )
+
+
+def list_unfulfilled_building_instant_items(
+    building: str,
+    *,
+    recipes: Mapping[str, RecipeNode] = DEFAULT_RECIPE_CATALOG,
+    targets: Mapping[str, int],
+    raw_inventory: Mapping[str, int],
+    in_progress_by_item: Mapping[str, int] | None = None,
+    permanent_instant_items: Collection[str] = (),
+    unlocked_items_by_building: Mapping[str, Collection[str]] | None = None,
+    disabled_factories: Collection[str] = (),
+    stock_cap: int = DEFAULT_NATIVE_STOCK_CAP,
+    demand_rows: Sequence[OrderedDemandRow] | None = None,
+    demand_produce_enabled: bool = True,
+) -> tuple[str, ...]:
+    """列出常规生产建筑中当前库存+在产低于生效目标水位的全部已知秒产（不按内存原料预过滤，供详情卡校真）。"""
+    from backend.engine.factory_production_planner import (
+        EXCLUDED_REGULAR_FACTORY_BUILDINGS,
+        _item_effective_cap,
+        _normalize_building_set,
+        _normalize_item_int_map,
+        _normalize_item_set,
+        _resolve_eligible_regular_nodes,
+        _slot_sort_key,
+        compute_crafted_depths,
+        compute_factory_demand_plan,
+    )
+
+    norm_bldg = normalize_factory_to_official(building)
+    disabled_set = _normalize_building_set(disabled_factories)
+    if (
+        not norm_bldg
+        or norm_bldg in EXCLUDED_REGULAR_FACTORY_BUILDINGS
+        or norm_bldg in disabled_set
+    ):
+        return ()
+
+    eligible = _resolve_eligible_regular_nodes(
+        recipes,
+        unlocked_items_by_building=unlocked_items_by_building,
+        disabled_factories=disabled_factories,
+    )
+    instant_set = _normalize_item_set(permanent_instant_items)
+    work_raw = _normalize_item_int_map(raw_inventory)
+    in_prog = _normalize_item_int_map(in_progress_by_item)
+    demand_net_map: Mapping[str, int] = (
+        compute_factory_demand_plan(
+            demand_rows,
+            raw_inventory=work_raw,
+            in_progress_by_item=in_prog,
+            recipes=recipes,
+        ).crafted_net_demands
+        if (demand_produce_enabled and demand_rows)
+        else {}
+    )
+    depths = compute_crafted_depths(recipes)
+
+    building_instants = [
+        (item, node)
+        for item, node in eligible.items()
+        if normalize_factory_to_official(node.building_official) == norm_bldg
+        and item in instant_set
+    ]
+    if not building_instants:
+        return ()
+
+    building_instants.sort(
+        key=lambda pair: (
+            depths.get(pair[0], 0),
+            pair[1].duration_seconds if pair[1].duration_seconds is not None else 999_999,
+            _slot_sort_key(pair[1]),
+            pair[0],
+        )
+    )
+
+    unfulfilled: list[str] = []
+    for item, node in building_instants:
+        item_cap = _item_effective_cap(node, stock_cap)
+        current_total = work_raw.get(item, 0) + in_prog.get(item, 0)
+        base_target = min(max(0, int(targets.get(item, 0))), item_cap)
+        net_need = int(demand_net_map.get(item, 0))
+        order_need_target = (
+            min(current_total + net_need, item_cap)
+            if net_need > 0
+            else 0
+        )
+        eff_target = max(base_target, order_need_target)
+        if current_total < eff_target:
+            unfulfilled.append(item)
+    return tuple(unfulfilled)
+
+
+def _compute_potential_instant_consumers(
+    normalized_snaps: Sequence[Wave2BuildingSnapshot],
+    *,
+    recipes: Mapping[str, RecipeNode],
+    unlocked_items_by_building: Mapping[str, Collection[str]] | None,
+    disabled_factories: Collection[str],
+    keep_stock: int,
+    fresh_water_stock: int,
+    stock_cap: int,
+    demand_produce_enabled: bool,
+    raw_inventory: Mapping[str, int],
+    in_progress_by_item: Mapping[str, int],
+    demand_net_map: Mapping[str, int],
+    instant_set: frozenset[str],
+) -> dict[str, set[str]]:
+    """计算潜在依赖安全图：`directed_consumers[u]` = 未满目标水位的非秒产可能消费空厂 `u` 秒产的其余厂。"""
+    from backend.engine.factory_production_planner import (
+        FRESH_WATER_ITEM,
+        _item_consumes_instant_via_chain,
+        _resolve_eligible_regular_nodes,
+        resolve_regular_factory_targets,
+    )
+
+    if not instant_set or len(normalized_snaps) <= 1:
+        return {}
+
+    eligible = _resolve_eligible_regular_nodes(
+        recipes,
+        unlocked_items_by_building=unlocked_items_by_building,
+        disabled_factories=disabled_factories,
+    )
+    targets = resolve_regular_factory_targets(
+        recipes,
+        unlocked_items_by_building=unlocked_items_by_building,
+        disabled_factories=disabled_factories,
+        keep_stock=keep_stock,
+        fresh_water_stock=fresh_water_stock,
+        stock_cap=stock_cap,
+    )
+
+    empty_bldgs = [s.building for s in normalized_snaps if s.is_empty]
+    all_bldgs = [s.building for s in normalized_snaps]
+    instants_by_empty_bldg: dict[str, frozenset[str]] = {}
+    for bldg in empty_bldgs:
+        b_inst = frozenset(
+            item
+            for item, node in eligible.items()
+            if normalize_factory_to_official(node.building_official) == bldg
+            and item in instant_set
+        )
+        if b_inst:
+            instants_by_empty_bldg[bldg] = b_inst
+
+    if not instants_by_empty_bldg:
+        return {}
+
+    potentials_by_bldg: dict[str, tuple[str, ...]] = {}
+    for bldg in all_bldgs:
+        cands: list[str] = []
+        for item, node in eligible.items():
+            if normalize_factory_to_official(node.building_official) != bldg:
+                continue
+            if item in instant_set:
+                continue
+            cur_total = raw_inventory.get(item, 0) + in_progress_by_item.get(item, 0)
+            has_order = demand_produce_enabled and demand_net_map.get(item, 0) > 0
+            target = targets.get(item, 0)
+            has_fw = item == FRESH_WATER_ITEM and fresh_water_stock > cur_total
+            if has_order or has_fw or (keep_stock > 0 and cur_total < target):
+                cands.append(item)
+        potentials_by_bldg[bldg] = tuple(cands)
+
+    directed_consumers: dict[str, set[str]] = {b: set() for b in all_bldgs}
+    for u, u_instants in instants_by_empty_bldg.items():
+        memo: dict[str, bool] = {}
+        for v in all_bldgs:
+            if v == u:
+                continue
+            for item in potentials_by_bldg.get(v, ()):
+                if _item_consumes_instant_via_chain(
+                    item, u_instants, recipes, instant_set, memo
+                ):
+                    directed_consumers[u].add(v)
+                    break
+
+    return directed_consumers
+
+
+def _compute_dependency_layers(
+    active_buildings: Collection[str],
+    directed_consumers: Mapping[str, set[str]],
+) -> dict[str, int]:
+    """基于消费关系计算每座活跃厂的依赖层级（0=无活跃下游消费厂，层级越大越靠后排）。"""
+    active_set = set(active_buildings)
+    if not active_set:
+        return {}
+    layers: dict[str, int] = {}
+    remaining = set(active_set)
+    layer_idx = 0
+    while remaining:
+        unconstrained = [
+            b
+            for b in remaining
+            if not (directed_consumers.get(b, set()) & remaining)
+        ]
+        if not unconstrained:
+            # 极端自定义有环配方兜底：按剩余活跃消费者数最少破环
+            min_deg = min(
+                len(directed_consumers.get(b, set()) & remaining) for b in remaining
+            )
+            unconstrained = [
+                b
+                for b in remaining
+                if len(directed_consumers.get(b, set()) & remaining) == min_deg
+            ]
+        for b in unconstrained:
+            layers[b] = layer_idx
+            remaining.remove(b)
+        layer_idx += 1
+    return layers
 
 
 def plan_wave2_buildings(
@@ -199,6 +414,7 @@ def plan_wave2_buildings(
     demand_rows: Sequence[OrderedDemandRow] | None = None,
     permanent_instant_items: Collection[str] = (),
     daily_known_durations_s: Mapping[str, float] | None = None,
+    daily_non_instant_items: Collection[str] | None = None,
     daily_calibration: FactoryDailyCalibration | None = None,
     ring_order: Sequence[str] = (),
     current_building: str | None = None,
@@ -208,6 +424,7 @@ def plan_wave2_buildings(
     """纯内存第 2 波多厂离线规划与按预计总队列时长从短到长排序。"""
     from backend.engine.factory_production_planner import (
         EXCLUDED_REGULAR_FACTORY_BUILDINGS,
+        compute_factory_demand_plan,
         plan_empty_building_cycle,
     )
 
@@ -286,13 +503,40 @@ def plan_wave2_buildings(
             if v is not None and float(v) > 0.0
         }
 
+    initial_demand_net_map: Mapping[str, int] = (
+        compute_factory_demand_plan(
+            rows_tuple,
+            raw_inventory=sim_raw,
+            in_progress_by_item=sim_in_prog,
+            recipes=recipes,
+        ).crafted_net_demands
+        if (demand_produce_enabled and rows_tuple)
+        else {}
+    )
+    directed_consumers = _compute_potential_instant_consumers(
+        normalized_snaps,
+        recipes=recipes,
+        unlocked_items_by_building=unlocked_items_by_building,
+        disabled_factories=disabled_factories,
+        keep_stock=keep_stock,
+        fresh_water_stock=fresh_water_stock,
+        stock_cap=stock_cap,
+        demand_produce_enabled=demand_produce_enabled,
+        raw_inventory=sim_raw,
+        in_progress_by_item=sim_in_prog,
+        demand_net_map=initial_demand_net_map,
+        instant_set=instant_set,
+    )
+
     pending_snaps: list[Wave2BuildingSnapshot] = list(normalized_snaps)
     planned_results: list[Wave2BuildingPlan] = []
     cap_seconds = max(0.0, float(max_batch_seconds))
     cap_slots = max(0, int(queue_capacity))
 
     while pending_snaps:
-        round_candidates: list[Wave2BuildingPlan] = []
+        raw_candidates: list[
+            tuple[Wave2BuildingSnapshot, EmptyBuildingCyclePlan, float | None, Wave2SortBucket, float]
+        ] = []
         for snap in pending_snaps:
             cycle_plan = plan_empty_building_cycle(
                 snap.building,
@@ -308,6 +552,7 @@ def plan_wave2_buildings(
                 demand_rows=rows_tuple,
                 permanent_instant_items=instant_set,
                 daily_known_durations_s=effective_known_durations,
+                daily_non_instant_items=daily_non_instant_items,
                 empty_buildings=empty_regular_buildings,
                 min_batch_seconds=cap_seconds,
                 queue_capacity=cap_slots,
@@ -324,20 +569,28 @@ def plan_wave2_buildings(
                 daily_calibration=daily_calibration,
                 max_batch_seconds=cap_seconds,
             )
-            round_candidates.append(
-                Wave2BuildingPlan(
-                    building=snap.building,
-                    is_empty=snap.is_empty,
-                    cycle_plan=cycle_plan,
-                    planned_total_s=planned_total_s,
-                    sort_bucket=sort_bucket,
-                    sort_duration_s=sort_duration_s,
-                    ring_distance=ring_distances[snap.building],
-                )
+            raw_candidates.append(
+                (snap, cycle_plan, planned_total_s, sort_bucket, sort_duration_s)
             )
 
-        if not round_candidates:
+        if not raw_candidates:
             break
+
+        active_buildings = [item[0].building for item in raw_candidates]
+        dep_layers = _compute_dependency_layers(active_buildings, directed_consumers)
+        round_candidates = [
+            Wave2BuildingPlan(
+                building=snap.building,
+                is_empty=snap.is_empty,
+                cycle_plan=cycle_plan,
+                planned_total_s=planned_total_s,
+                sort_bucket=sort_bucket,
+                sort_duration_s=sort_duration_s,
+                ring_distance=ring_distances[snap.building],
+                dependency_rank=dep_layers.get(snap.building, 0),
+            )
+            for snap, cycle_plan, planned_total_s, sort_bucket, sort_duration_s in raw_candidates
+        ]
 
         best = min(round_candidates, key=_wave2_plan_sort_key)
         planned_results.append(best)
@@ -352,6 +605,11 @@ def plan_wave2_buildings(
         for step in best.cycle_plan.steps:
             sim_in_prog[step.item] = sim_in_prog.get(step.item, 0) + 1
 
-    # 直接返回贪心迭代选定顺序，确保返回序与共享固定原料扣料因果顺序严格一致，
-    # 避免事后按 planned_total_s 重排将因余料不足被截短的后选厂翻到前面导致因果倒挂。
-    return tuple(planned_results)
+    # 用最终入选建筑集合重算稳定依赖层级，确保执行期平局破平绝不越过上游依赖边
+    final_layers = _compute_dependency_layers(
+        [p.building for p in planned_results], directed_consumers
+    )
+    return tuple(
+        replace(p, dependency_rank=final_layers.get(p.building, 0))
+        for p in planned_results
+    )
