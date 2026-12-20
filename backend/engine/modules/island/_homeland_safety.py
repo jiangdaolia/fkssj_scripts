@@ -10,18 +10,27 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any
 
-from backend.engine.core.context import CycleContext
+import numpy as np
+
+from backend.engine.core.context import CycleContext, TaskExecutionContext
+from backend.engine.core.contracts import ActionEvidence
 from backend.engine.modules.island._vision_helpers import (
+    capture_frame,
+    ocr_roi,
     post_click_settle_s,
     raise_if_interrupted,
     require_ports,
+    safe_click,
     sleep_interruptible,
 )
 from backend.vision.homeland_safety import (
     HOMELAND_BOARD_SCAN_ROI,
     HOMELAND_BOTTOM_SELL_DELETE_RECT,
+    HOMELAND_MODAL_OUTSIDE_SAFE_PT,
     HOMELAND_MODAL_TITLE_ROI,
     HOMELAND_SHELTER_ANCHOR_ROI,
     HOMELAND_SHOP_DAILY_DIAMOND_RECT,
@@ -34,9 +43,10 @@ from backend.vision.homeland_safety import (
     HOMELAND_WAREHOUSE_EXPAND_DIAMOND_RECT,
     HomelandModalKind,
     HomelandWorkshopVerification,
+    detect_homeland_modal_from_ocr,
 )
 from backend.vision.humanized_input import HumanizedInputDriver
-from backend.vision.ports import CapturedFrame, ForbiddenClickError
+from backend.vision.ports import CapturedFrame, ForbiddenClickError, OcrLine
 
 ALL_HOMELAND_MODAL_KINDS: tuple[HomelandModalKind, ...] = (
     "shop",
@@ -46,6 +56,32 @@ ALL_HOMELAND_MODAL_KINDS: tuple[HomelandModalKind, ...] = (
     "help_info",
     "unknown_modal",
 )
+
+
+@dataclass(frozen=True)
+class HomelandPhaseOutcome:
+    """家园工坊单阶段（每日免费双账本 / 批量合成交单）共享结构化执行产出。"""
+
+    made_progress: bool = False
+    evidences: tuple[ActionEvidence, ...] = ()
+    preempted: bool = False
+    degraded_reason: str = ""
+    completed_cleanly: bool = True
+    summary: str = ""
+    latest_frame: CapturedFrame | None = None
+    metrics: Mapping[str, Any] = field(default_factory=dict)
+
+
+def make_ctx_ocr_fn(
+    ctx: TaskExecutionContext | CycleContext,
+    frame: CapturedFrame,
+) -> Callable[[np.ndarray, tuple[int, int, int, int], str], list[OcrLine]]:
+    """构造绑定当前执行上下文与实时帧的 ROI OCR 回调（供工坊视觉感知与模态关闭共用）。"""
+
+    def _ocr(_img: np.ndarray, roi: tuple[int, int, int, int], roi_name: str = "") -> list[OcrLine]:
+        return ocr_roi(ctx, frame, roi, roi_name=roi_name)
+
+    return _ocr
 
 
 def verify_workshop_frame(
@@ -240,10 +276,57 @@ def homeland_context_drag(
     return True
 
 
+def close_homeland_modal(
+    ctx: TaskExecutionContext | CycleContext,
+    modal_frame: CapturedFrame,
+    *,
+    modal_kind: HomelandModalKind,
+    close_pt: tuple[float, float],
+    label_prefix: str,
+) -> CapturedFrame:
+    """安全关闭工坊内模态弹窗并复核回到无遮挡工坊界面（每日免费与批量闭环共享 helper）。"""
+    raise_if_interrupted(ctx)
+    wait_s = post_click_settle_s(ctx)
+    cur = modal_frame
+    for attempt in range(2):
+        raise_if_interrupted(ctx)
+        closed_clicked = False
+        if attempt == 0 and close_pt != HOMELAND_MODAL_OUTSIDE_SAFE_PT:
+            closed_clicked = homeland_context_click(
+                ctx,
+                cur,
+                close_pt[0],
+                close_pt[1],
+                label=f"{label_prefix}:close_x",
+                allow_modal_kinds=(modal_kind,),
+                safe_radius_px=4.0,
+                settle_s=max(0.45, wait_s) if wait_s > 0.0 else 0.0,
+                action_word="关闭",
+            )
+        if not closed_clicked:
+            safe_click(
+                ctx,
+                HOMELAND_MODAL_OUTSIDE_SAFE_PT[0],
+                HOMELAND_MODAL_OUTSIDE_SAFE_PT[1],
+                label=f"{label_prefix}:close_outside_{attempt}",
+                safe_radius_px=4.0,
+                settle_s=max(0.45, wait_s) if wait_s > 0.0 else 0.0,
+            )
+        cur = capture_frame(ctx)
+        is_open, _kind, _summary, _tv, _bv = detect_homeland_modal_from_ocr(
+            cur.frame_bgr,
+            ocr_roi_fn=make_ctx_ocr_fn(ctx, cur),
+        )
+        if not is_open:
+            return cur
+    return cur
+
+
 __all__ = [
     "ALL_HOMELAND_MODAL_KINDS",
     "HOMELAND_BOARD_SCAN_ROI",
     "HOMELAND_BOTTOM_SELL_DELETE_RECT",
+    "HOMELAND_MODAL_OUTSIDE_SAFE_PT",
     "HOMELAND_MODAL_TITLE_ROI",
     "HOMELAND_SHELTER_ANCHOR_ROI",
     "HOMELAND_SHOP_DAILY_DIAMOND_RECT",
@@ -255,9 +338,12 @@ __all__ = [
     "HOMELAND_WAREHOUSE_ANCHOR_ROI",
     "HOMELAND_WAREHOUSE_EXPAND_DIAMOND_RECT",
     "HomelandModalKind",
+    "HomelandPhaseOutcome",
     "HomelandWorkshopVerification",
     "clear_homeland_hazards",
+    "close_homeland_modal",
     "homeland_context_click",
     "homeland_context_drag",
+    "make_ctx_ocr_fn",
     "verify_workshop_frame",
 ]

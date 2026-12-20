@@ -1,11 +1,11 @@
-"""家园工坊每日免费双账本（商店免费宝箱 + 购买体力免费 100 体力）与工坊奖励区取出（ADR-0028，工单 #218）。
+"""家园工坊每日免费双账本（商店免费宝箱 + 购买体力免费 100 工坊体力）与工坊奖励区取出（ADR-0028，工单 #218）。
 
 持久化契约：
 - 直接复用既有 SQLite 跨日台账表 `real_engine_daily_ledgers.module_states_json["island.homeland"]`
   （按角色档案 + `Asia/Shanghai` 自然日 `day_key` 自动跨 0 点复位、随删除角色档案外键级联清理）；
 - 双账本独立字段：
   - `homeland_free_chest_claimed`: 商店每日免费宝箱当日是否已领（含脚本领取或观测玩家已手动领过）
-  - `homeland_free_stamina_claimed`: 购买体力界面每日免费 100 体力当日是否已领（含脚本领取或观测玩家已手动领过）
+  - `homeland_free_stamina_claimed`: 购买体力界面每日免费 100 工坊体力当日是否已领（含脚本领取或观测玩家已手动领过）
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ from __future__ import annotations
 import copy
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 import cv2
@@ -22,15 +22,15 @@ import numpy as np
 from backend.engine.core.context import CycleContext, TaskExecutionContext
 from backend.engine.core.contracts import ActionEvidence
 from backend.engine.mock_engine import format_shanghai_day
-from backend.engine.modules.island._homeland_nav import HOMELAND_MODAL_OUTSIDE_SAFE_PT
 from backend.engine.modules.island._homeland_safety import (
-    HomelandModalKind,
+    HOMELAND_MODAL_OUTSIDE_SAFE_PT,
+    HomelandPhaseOutcome,
+    close_homeland_modal,
     homeland_context_click,
+    make_ctx_ocr_fn,
     verify_workshop_frame,
 )
 from backend.engine.modules.island._homeland_vision import (
-    COLS,
-    ROWS,
     SHOP_FREE_CHEST_BTN_RECT,
     SHOP_PAID_DAILY_HAZARD_RECT,
     SHOP_PAID_HOT_HAZARD_RECT,
@@ -40,21 +40,19 @@ from backend.engine.modules.island._homeland_vision import (
     WORKSHOP_DIAMOND_HAZARD_RECT,
     WORKSHOP_REWARD_ZONE_ROI,
     OcrRoiCallable,
+    count_empty_board_cells,
     detect_modal,
-    is_empty_cell,
     read_stamina,
 )
 from backend.engine.modules.island._supply_helpers import live_now_ms
 from backend.engine.modules.island._vision_helpers import (
     capture_frame,
     frame_mad,
-    ocr_roi,
     post_click_settle_s,
     raise_if_interrupted,
-    safe_click,
     sync_daily_ledger_to_ctx,
 )
-from backend.vision.ports import CapturedFrame, OcrLine
+from backend.vision.ports import CapturedFrame
 
 HOMELAND_DAILY_MODULE_ID: str = "island.homeland"
 
@@ -99,18 +97,7 @@ class RewardZoneState:
     white_arrow_ratio: float = 0.0
 
 
-@dataclass(frozen=True)
-class DailyFreePhaseResult:
-    """每日免费双账本与工坊奖励区取出阶段的结构化执行产出。"""
-
-    made_progress: bool = False
-    evidences: tuple[ActionEvidence, ...] = ()
-    preempted: bool = False
-    degraded_reason: str = ""
-    completed_cleanly: bool = True
-    summary: str = ""
-    latest_frame: CapturedFrame | None = None
-    metrics: Mapping[str, Any] = field(default_factory=dict)
+DailyFreePhaseResult = HomelandPhaseOutcome
 
 
 @dataclass(frozen=True)
@@ -204,18 +191,8 @@ async def persist_homeland_daily_free_patch(
 
 
 # ---------------------------------------------------------------------------
-# 工坊奖励区感知、棋盘空位计数与通用安全弹窗关闭
+# 工坊奖励区感知与安全目标校验
 # ---------------------------------------------------------------------------
-
-
-def count_empty_board_cells(frame_bgr: np.ndarray) -> int:
-    """快速统计 7×9 共 63 格工坊棋盘当前空位数量。"""
-    empty = 0
-    for r in range(ROWS):
-        for c in range(COLS):
-            if is_empty_cell(frame_bgr, r, c):
-                empty += 1
-    return empty
 
 
 def detect_reward_zone(
@@ -271,13 +248,6 @@ def detect_reward_zone(
     )
 
 
-def _make_ctx_ocr_fn(ctx: TaskExecutionContext | CycleContext, frame: CapturedFrame) -> OcrRoiCallable:
-    def _ocr(_img: np.ndarray, roi: tuple[int, int, int, int], roi_name: str = "") -> list[OcrLine]:
-        return ocr_roi(ctx, frame, roi, roi_name=roi_name)
-
-    return _ocr
-
-
 def _point_in_rect(pt: tuple[float, float], rect: tuple[int, int, int, int]) -> bool:
     return rect[0] <= pt[0] <= rect[2] and rect[1] <= pt[1] <= rect[3]
 
@@ -291,49 +261,6 @@ def _is_safe_free_target(
     if not _point_in_rect(pt, allowed_rect):
         return False
     return not any(_point_in_rect(pt, rect) for rect in forbidden_rects)
-
-
-def _close_homeland_modal(
-    ctx: TaskExecutionContext | CycleContext,
-    modal_frame: CapturedFrame,
-    *,
-    modal_kind: HomelandModalKind,
-    close_pt: tuple[float, float],
-    label_prefix: str,
-) -> CapturedFrame:
-    """安全关闭工坊内模态弹窗并复核回到无遮挡工坊界面（共享去重 helper）。"""
-    raise_if_interrupted(ctx)
-    wait_s = post_click_settle_s(ctx)
-    cur = modal_frame
-    for attempt in range(2):
-        raise_if_interrupted(ctx)
-        closed_clicked = False
-        if attempt == 0 and close_pt != HOMELAND_MODAL_OUTSIDE_SAFE_PT:
-            closed_clicked = homeland_context_click(
-                ctx,
-                cur,
-                close_pt[0],
-                close_pt[1],
-                label=f"{label_prefix}:close_x",
-                allow_modal_kinds=(modal_kind,),
-                safe_radius_px=4.0,
-                settle_s=max(0.45, wait_s) if wait_s > 0.0 else 0.0,
-                action_word="关闭",
-            )
-        if not closed_clicked:
-            safe_click(
-                ctx,
-                HOMELAND_MODAL_OUTSIDE_SAFE_PT[0],
-                HOMELAND_MODAL_OUTSIDE_SAFE_PT[1],
-                label=f"{label_prefix}:close_outside_{attempt}",
-                safe_radius_px=4.0,
-                settle_s=max(0.45, wait_s) if wait_s > 0.0 else 0.0,
-            )
-        cur = capture_frame(ctx)
-        post_modal = detect_modal(cur.frame_bgr, ocr_roi_fn=_make_ctx_ocr_fn(ctx, cur))
-        if not post_modal.is_open:
-            return cur
-    return cur
 
 
 # ---------------------------------------------------------------------------
@@ -376,7 +303,7 @@ async def _claim_verified_shop_free_chest(
             SHOP_PAID_HOT_HAZARD_RECT,
         ),
     ):
-        closed = _close_homeland_modal(
+        closed = close_homeland_modal(
             ctx,
             shop_frame,
             modal_kind="shop",
@@ -403,7 +330,7 @@ async def _claim_verified_shop_free_chest(
         action_word="免费",
     )
     if not clicked:
-        closed = _close_homeland_modal(
+        closed = close_homeland_modal(
             ctx,
             shop_frame,
             modal_kind="shop",
@@ -413,7 +340,7 @@ async def _claim_verified_shop_free_chest(
         return _StepResult(frame=closed, opened_modal=True, status="skipped")
 
     after_frame = capture_frame(ctx)
-    after_modal = detect_modal(after_frame.frame_bgr, ocr_roi_fn=_make_ctx_ocr_fn(ctx, after_frame))
+    after_modal = detect_modal(after_frame.frame_bgr, ocr_roi_fn=make_ctx_ocr_fn(ctx, after_frame))
     after_btn_crop = after_frame.frame_bgr[by1:by2, bx1:bx2]
     claim_verified = False
     if not after_modal.is_open:
@@ -425,14 +352,14 @@ async def _claim_verified_shop_free_chest(
         )
     elif after_modal.is_open and after_modal.kind != "shop":
         claim_verified = True
-        after_frame = _close_homeland_modal(
+        after_frame = close_homeland_modal(
             ctx,
             after_frame,
             modal_kind="unknown_modal",
             close_pt=HOMELAND_MODAL_OUTSIDE_SAFE_PT,
             label_prefix="homeland:daily_free:shop_congrats",
         )
-        after_modal = detect_modal(after_frame.frame_bgr, ocr_roi_fn=_make_ctx_ocr_fn(ctx, after_frame))
+        after_modal = detect_modal(after_frame.frame_bgr, ocr_roi_fn=make_ctx_ocr_fn(ctx, after_frame))
 
     evidences: tuple[ActionEvidence, ...] = ()
     if claim_verified:
@@ -461,7 +388,7 @@ async def _claim_verified_shop_free_chest(
         )
 
     final_frame = (
-        _close_homeland_modal(
+        close_homeland_modal(
             ctx,
             after_frame,
             modal_kind="shop" if after_modal.kind == "shop" else "unknown_modal",
@@ -508,11 +435,11 @@ async def _run_shop_free_chest_step(
 
     shop_frame = capture_frame(ctx)
     verify_workshop_frame(ctx, shop_frame, allow_modal_kinds=("shop",))
-    modal = detect_modal(shop_frame.frame_bgr, ocr_roi_fn=_make_ctx_ocr_fn(ctx, shop_frame))
+    modal = detect_modal(shop_frame.frame_bgr, ocr_roi_fn=make_ctx_ocr_fn(ctx, shop_frame))
     if not modal.is_open:
         return _StepResult(frame=shop_frame, status="skipped")
     if modal.kind != "shop" or modal.shop_free_chest is None:
-        closed = _close_homeland_modal(
+        closed = close_homeland_modal(
             ctx,
             shop_frame,
             modal_kind="unknown_modal",
@@ -534,7 +461,7 @@ async def _run_shop_free_chest_step(
 
     if chest.already_claimed:
         await _record_chest_claimed(ctx, module_id=module_id, source="observed_already_claimed")
-        closed = _close_homeland_modal(
+        closed = close_homeland_modal(
             ctx,
             shop_frame,
             modal_kind="shop",
@@ -549,7 +476,7 @@ async def _run_shop_free_chest_step(
             summary="商店每日免费宝箱当日已领（已记账）",
         )
 
-    closed = _close_homeland_modal(
+    closed = close_homeland_modal(
         ctx,
         shop_frame,
         modal_kind="shop",
@@ -585,7 +512,7 @@ def _run_reward_zone_extract_step(
                 summary=f"已从工坊奖励区取出 {extracted} 件物品" if extracted > 0 else "",
             )
 
-        rz_before = detect_reward_zone(cur.frame_bgr, ocr_roi_fn=_make_ctx_ocr_fn(ctx, cur))
+        rz_before = detect_reward_zone(cur.frame_bgr, ocr_roi_fn=make_ctx_ocr_fn(ctx, cur))
         if not rz_before.has_reward:
             break
         empty_before = count_empty_board_cells(cur.frame_bgr)
@@ -607,7 +534,7 @@ def _run_reward_zone_extract_step(
 
         nxt = capture_frame(ctx)
         empty_after = count_empty_board_cells(nxt.frame_bgr)
-        rz_after = detect_reward_zone(nxt.frame_bgr, ocr_roi_fn=_make_ctx_ocr_fn(ctx, nxt))
+        rz_after = detect_reward_zone(nxt.frame_bgr, ocr_roi_fn=make_ctx_ocr_fn(ctx, nxt))
         badge_decreased = (
             rz_before.badge_count is not None
             and rz_after.badge_count is not None
@@ -681,7 +608,7 @@ async def _claim_verified_free_stamina(
             STAMINA_PAID_CASH_HAZARD_RECT,
         ),
     ):
-        closed = _close_homeland_modal(
+        closed = close_homeland_modal(
             ctx,
             modal_frame,
             modal_kind="buy_stamina",
@@ -706,7 +633,7 @@ async def _claim_verified_free_stamina(
         action_word="免费+100",
     )
     if not clicked:
-        closed = _close_homeland_modal(
+        closed = close_homeland_modal(
             ctx,
             modal_frame,
             modal_kind="buy_stamina",
@@ -717,16 +644,16 @@ async def _claim_verified_free_stamina(
 
     after_claim_frame = capture_frame(ctx)
     after_modal = detect_modal(
-        after_claim_frame.frame_bgr, ocr_roi_fn=_make_ctx_ocr_fn(ctx, after_claim_frame)
+        after_claim_frame.frame_bgr, ocr_roi_fn=make_ctx_ocr_fn(ctx, after_claim_frame)
     )
     stamina_on_modal = read_stamina(
-        after_claim_frame.frame_bgr, ocr_roi_fn=_make_ctx_ocr_fn(ctx, after_claim_frame)
+        after_claim_frame.frame_bgr, ocr_roi_fn=make_ctx_ocr_fn(ctx, after_claim_frame)
     )
     post_frame = (
-        _close_homeland_modal(
+        close_homeland_modal(
             ctx,
             after_claim_frame,
-            modal_kind="buy_stamina" if after_modal.kind == "stamina" else "unknown_modal",
+            modal_kind="buy_stamina" if after_modal.kind == "buy_stamina" else "unknown_modal",
             close_pt=after_modal.close_pt,
             label_prefix="homeland:daily_free:stamina_after_claim",
         )
@@ -734,7 +661,7 @@ async def _claim_verified_free_stamina(
         else after_claim_frame
     )
     stamina_after_ws = read_stamina(
-        post_frame.frame_bgr, ocr_roi_fn=_make_ctx_ocr_fn(ctx, post_frame)
+        post_frame.frame_bgr, ocr_roi_fn=make_ctx_ocr_fn(ctx, post_frame)
     )
     stamina_after = stamina_after_ws if stamina_after_ws is not None else stamina_on_modal
 
@@ -743,7 +670,7 @@ async def _claim_verified_free_stamina(
         delta = (stamina_after - stamina_before) if stamina_increased and stamina_after is not None else 0
     else:
         modal_marked = (
-            after_modal.kind == "stamina"
+            after_modal.kind == "buy_stamina"
             and after_modal.stamina_free_row is not None
             and not after_modal.stamina_free_row.available
         )
@@ -785,7 +712,7 @@ async def _run_free_stamina_step(
         return _StepResult(frame=frame, preempted=True)
 
     wait_s = post_click_settle_s(ctx)
-    stamina_before = read_stamina(frame.frame_bgr, ocr_roi_fn=_make_ctx_ocr_fn(ctx, frame))
+    stamina_before = read_stamina(frame.frame_bgr, ocr_roi_fn=make_ctx_ocr_fn(ctx, frame))
 
     opened = homeland_context_click(
         ctx,
@@ -802,11 +729,11 @@ async def _run_free_stamina_step(
 
     modal_frame = capture_frame(ctx)
     verify_workshop_frame(ctx, modal_frame, allow_modal_kinds=("buy_stamina",))
-    modal = detect_modal(modal_frame.frame_bgr, ocr_roi_fn=_make_ctx_ocr_fn(ctx, modal_frame))
+    modal = detect_modal(modal_frame.frame_bgr, ocr_roi_fn=make_ctx_ocr_fn(ctx, modal_frame))
     if not modal.is_open:
         return _StepResult(frame=modal_frame, status="skipped")
-    if modal.kind != "stamina" or modal.stamina_free_row is None:
-        closed = _close_homeland_modal(
+    if modal.kind != "buy_stamina" or modal.stamina_free_row is None:
+        closed = close_homeland_modal(
             ctx,
             modal_frame,
             modal_kind="unknown_modal",
@@ -833,7 +760,7 @@ async def _run_free_stamina_step(
     )
     if observed_claimed:
         await _record_stamina_claimed(ctx, module_id=module_id, source="observed_already_claimed")
-        closed = _close_homeland_modal(
+        closed = close_homeland_modal(
             ctx,
             modal_frame,
             modal_kind="buy_stamina",
@@ -848,7 +775,7 @@ async def _run_free_stamina_step(
             summary="每日免费 100 工坊体力当日已领（已记账）",
         )
 
-    closed = _close_homeland_modal(
+    closed = close_homeland_modal(
         ctx,
         modal_frame,
         modal_kind="buy_stamina",

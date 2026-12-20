@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, Mapping, Sequence
 
@@ -42,7 +43,9 @@ if TYPE_CHECKING:  # pragma: no cover - 仅类型提示
 
 HOMELAND_WAREHOUSE_ANCHOR_ROI: tuple[int, int, int, int] = (15, 1550, 130, 1645)
 HOMELAND_SHELTER_ANCHOR_ROI: tuple[int, int, int, int] = (730, 1550, 870, 1645)
-HOMELAND_MODAL_TITLE_ROI: tuple[int, int, int, int] = (200, 260, 700, 480)
+HOMELAND_MODAL_TITLE_ROI: tuple[int, int, int, int] = (250, 260, 650, 480)
+HOMELAND_MODAL_BODY_ROI: tuple[int, int, int, int] = (50, 220, 855, 1440)
+HOMELAND_MODAL_OUTSIDE_SAFE_PT: tuple[float, float] = (100.0, 180.0)
 HOMELAND_BOARD_SCAN_ROI: tuple[int, int, int, int] = (50, 430, 845, 1445)
 
 # 背景暗化采样区（实测：正常工坊 top_v/bot_v 高亮，弹窗遮挡时 top_v < 90 或 bot_v < 120）
@@ -105,22 +108,63 @@ def _mean_v_value(frame_ref: np.ndarray, roi: tuple[int, int, int, int]) -> floa
     return float(hsv[:, :, 2].mean())
 
 
+def measure_homeland_modal_dimming(frame_ref: np.ndarray) -> tuple[bool, float, float]:
+    """基于顶/底背景暗化正交结构锚点判定工坊是否存在模态遮挡，返回 `(dimmed, top_v, bot_v)`。"""
+    top_v = _mean_v_value(frame_ref, HOMELAND_MODAL_DIM_TOP_ROI)
+    bot_v = _mean_v_value(frame_ref, HOMELAND_MODAL_DIM_BOT_ROI)
+    dimmed = (top_v < HOMELAND_MODAL_TOP_V_THRESHOLD) or (bot_v < HOMELAND_MODAL_BOT_V_THRESHOLD)
+    return dimmed, top_v, bot_v
+
+
 def classify_homeland_modal_title(title_text: str) -> HomelandModalKind:
-    """根据模态标题区 OCR 文本归类工坊弹窗类型。"""
+    """根据模态标题/正文区 OCR 文本归类工坊弹窗类型（仅在暗化结构锚点成立后调用）。"""
     norm = normalize_ocr_text(title_text)
     if not norm:
         return "none"
-    if "购买体力" in norm or ("体力" in norm and "购买" in norm):
+    if "购买体力" in norm or "超值工坊体力礼包" in norm or ("体力" in norm and "购买" in norm):
         return "buy_stamina"
     if "商店" in norm or "每日特惠" in norm or "热卖中" in norm:
         return "shop"
-    if "仓库" in norm and ("增加格子" in norm or len(norm) <= 8):
+    if "仓库" in norm and ("增加格子" in norm or "500" in norm or len(norm) <= 8):
         return "warehouse"
-    if "合成" in norm or "来源" in norm or "产出" in norm:
+    if "合成" in norm or "来源" in norm or "产出" in norm or "产自" in norm or "等级" in norm:
         return "order_tree"
     if "操作说明" in norm or "玩法说明" in norm or "规则" in norm:
         return "help_info"
     return "unknown_modal"
+
+
+def detect_homeland_modal_from_ocr(
+    frame_ref: np.ndarray,
+    *,
+    ocr_roi_fn: Callable[[np.ndarray, tuple[int, int, int, int], str], Sequence[OcrLine]] | None = None,
+) -> tuple[bool, HomelandModalKind, str, float, float]:
+    """工坊模态检测单一真相源：严格先检背景暗化结构锚点（未暗化直接短路），再 OCR 分类。
+
+    返回 `(is_open, modal_kind, summary_text, top_v, bot_v)`。
+    """
+    dimmed, top_v, bot_v = measure_homeland_modal_dimming(frame_ref)
+    if not dimmed:
+        return False, "none", "", top_v, bot_v
+
+    title_text = ""
+    title_kind: HomelandModalKind = "none"
+    if ocr_roi_fn is not None:
+        title_lines = ocr_roi_fn(frame_ref, HOMELAND_MODAL_TITLE_ROI, "homeland_modal_title")
+        title_text = " ".join(ln.text.strip() for ln in title_lines if ln.text.strip())
+        title_kind = classify_homeland_modal_title(title_text)
+        if title_kind not in ("none", "unknown_modal"):
+            return True, title_kind, title_text, top_v, bot_v
+
+        body_lines = ocr_roi_fn(frame_ref, HOMELAND_MODAL_BODY_ROI, "homeland_modal_body")
+        body_text = " | ".join(ln.text.strip() for ln in list(body_lines)[:16] if ln.text.strip())
+        body_kind = classify_homeland_modal_title(body_text)
+        if body_kind not in ("none", "unknown_modal"):
+            return True, body_kind, body_text, top_v, bot_v
+        summary = body_text or title_text
+        return True, "unknown_modal", summary, top_v, bot_v
+
+    return True, "unknown_modal", "", top_v, bot_v
 
 
 def build_static_homeland_hazards(
@@ -251,23 +295,20 @@ class HomelandSafetyContextMixin:
         *,
         frame_id: str,
     ) -> tuple[bool, HomelandModalKind, str]:
-        """检测工坊界面是否存在模态遮挡及弹窗类型（背景暗化 + 标题区 OCR 正交判定）。"""
-        top_v = _mean_v_value(frame_ref, HOMELAND_MODAL_DIM_TOP_ROI)
-        bot_v = _mean_v_value(frame_ref, HOMELAND_MODAL_DIM_BOT_ROI)
-        dimmed = (top_v < HOMELAND_MODAL_TOP_V_THRESHOLD) or (bot_v < HOMELAND_MODAL_BOT_V_THRESHOLD)
-        title_lines = self._safe_homeland_ocr(
+        """检测工坊界面是否存在模态遮挡及弹窗类型（先背景暗化结构锚点短路，再标题/正文 OCR 分类）。"""
+
+        def _ocr(
+            img: np.ndarray,
+            roi: tuple[int, int, int, int],
+            roi_name: str,
+        ) -> list[OcrLine]:
+            return self._safe_homeland_ocr(img, roi, frame_id=frame_id, roi_name=roi_name)
+
+        is_open, modal_kind, summary, _top_v, _bot_v = detect_homeland_modal_from_ocr(
             frame_ref,
-            HOMELAND_MODAL_TITLE_ROI,
-            frame_id=frame_id,
-            roi_name="homeland_modal_title",
+            ocr_roi_fn=_ocr,
         )
-        title_text = " ".join(ln.text.strip() for ln in title_lines if ln.text.strip())
-        modal_kind = classify_homeland_modal_title(title_text)
-        if modal_kind != "none":
-            return True, modal_kind, title_text
-        if dimmed:
-            return True, "unknown_modal", title_text
-        return False, "none", title_text
+        return is_open, modal_kind, summary
 
     def _detect_board_diamond_bubble_hazards(
         self,
@@ -394,12 +435,12 @@ class HomelandSafetyContextMixin:
         if modal_open and modal_kind not in allowed_set:
             reasons.append(f"modal_occluded:{modal_kind}")
 
-        # 实机暗化模态（商店/购买体力/仓库）下左下「仓库」常被暗化漏读，
+        # 实机暗化模态（商店/购买体力/仓库/订单合成树）下左下「仓库」常被暗化漏读，
         # 若已验明允许的具名模态标题且保留至少一侧底栏锚点，构成双正交锚点并照常发布 Layer A 禁区。
         modal_verified_anchor = (
             modal_open
             and modal_kind in allowed_set
-            and modal_kind in ("shop", "buy_stamina", "warehouse")
+            and modal_kind in ("shop", "buy_stamina", "warehouse", "order_tree")
             and (warehouse_ok or shelter_ok)
         )
         if modal_verified_anchor:
@@ -527,9 +568,11 @@ class HomelandSafetyContextMixin:
 __all__ = [
     "HOMELAND_BOARD_SCAN_ROI",
     "HOMELAND_BOTTOM_SELL_DELETE_RECT",
+    "HOMELAND_MODAL_BODY_ROI",
     "HOMELAND_MODAL_BOT_V_THRESHOLD",
     "HOMELAND_MODAL_DIM_BOT_ROI",
     "HOMELAND_MODAL_DIM_TOP_ROI",
+    "HOMELAND_MODAL_OUTSIDE_SAFE_PT",
     "HOMELAND_MODAL_TITLE_ROI",
     "HOMELAND_MODAL_TOP_V_THRESHOLD",
     "HOMELAND_SHELTER_ANCHOR_ROI",
@@ -546,4 +589,6 @@ __all__ = [
     "HomelandWorkshopVerification",
     "build_static_homeland_hazards",
     "classify_homeland_modal_title",
+    "detect_homeland_modal_from_ocr",
+    "measure_homeland_modal_dimming",
 ]

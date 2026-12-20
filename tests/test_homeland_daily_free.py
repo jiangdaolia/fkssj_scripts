@@ -564,7 +564,6 @@ def _build_daily_free_e2e_harness(
                         ]
                     if shop_claimed_style == "gray_button":
                         return [
-                            OcrLine("日限购1/1", 1.0, (40, 12, 145, 38)),
                             OcrLine("免费", 1.0, (56, 63, 117, 95)),
                         ]
                     if shop_claimed_style == "sold_out":
@@ -1139,6 +1138,112 @@ def test_e2e_stamina_claim_without_observed_increase_does_not_mark_ledger_false_
     _assert_zero_paid_zone_clicks(state, harness)
 
 
+def test_shop_free_chest_fade_in_limit_1_of_1_never_marks_already_claimed_or_pollutes_ledger(
+    tmp_path: Path,
+) -> None:
+    """商店弹窗渐入期绿占比低或 OCR 漏读「免费」但仍见「日限购1/1」时，绝不误判 already_claimed=True 或污染当日账本。"""
+    from backend.engine.modules.island._homeland_daily_free import (
+        FREE_CHEST_CLAIMED_KEY,
+        run_homeland_daily_free_phase,
+    )
+    from backend.engine.modules.island._homeland_templates import HomelandIconStore
+    from backend.engine.modules.island._homeland_vision import (
+        SHOP_FREE_CHEST_BTN_RECT,
+        detect_modal,
+    )
+    from backend.engine.modules.island.homeland import HOMELAND_MODULE_ID
+    from tests.helpers.homeland_fixtures import build_synthetic_workshop_frame
+
+    icons = HomelandIconStore(override_dir=tmp_path / "shop_fade_overrides")
+
+    # 场景 A：日限购1/1 + 按钮渐入低绿占比（无绿填充，仅淡暗底）
+    fade_img = build_synthetic_workshop_frame(icons, darkened_modal=True, modal_kind="")
+    x1, y1, x2, y2 = SHOP_FREE_CHEST_BTN_RECT
+    fade_img[y1:y2, x1:x2] = (55, 65, 55)  # 渐入期暗底，绿占比=0，非灰置按钮
+
+    def _ocr_fade_in(_img: np.ndarray, _roi: tuple[int, int, int, int], roi_name: str = "") -> list[OcrLine]:
+        if roi_name == "homeland_modal_body":
+            return [
+                OcrLine("商店", 1.0, (344, 60, 443, 110)),
+                OcrLine("每日特惠", 1.0, (329, 153, 460, 191)),
+            ]
+        if roi_name == "homeland_shop_free_chest":
+            return [
+                OcrLine("日限购1/1", 1.0, (40, 12, 145, 38)),
+                OcrLine("免费", 1.0, (56, 63, 117, 95)),
+            ]
+        return []
+
+    modal_fade = detect_modal(fade_img, ocr_roi_fn=_ocr_fade_in)
+    assert modal_fade.is_open is True
+    assert modal_fade.kind == "shop"
+    assert modal_fade.shop_free_chest is not None
+    assert modal_fade.shop_free_chest.available is False
+    assert modal_fade.shop_free_chest.already_claimed is False
+
+    # 场景 B：绿按钮已亮但 OCR 漏读「免费」，仅读到「日限购1/1」
+    green_img = build_synthetic_workshop_frame(icons, darkened_modal=True, modal_kind="shop")
+
+    def _ocr_missing_free(_img: np.ndarray, _roi: tuple[int, int, int, int], roi_name: str = "") -> list[OcrLine]:
+        if roi_name == "homeland_modal_body":
+            return [
+                OcrLine("商店", 1.0, (344, 60, 443, 110)),
+                OcrLine("每日特惠", 1.0, (329, 153, 460, 191)),
+            ]
+        if roi_name == "homeland_shop_free_chest":
+            return [OcrLine("日限购1/1", 1.0, (40, 12, 145, 38))]
+        return []
+
+    modal_missing_free = detect_modal(green_img, ocr_roi_fn=_ocr_missing_free)
+    assert modal_missing_free.shop_free_chest is not None
+    assert modal_missing_free.shop_free_chest.available is False
+    assert modal_missing_free.shop_free_chest.already_claimed is False
+
+    # 场景 C：完整运行每日免费阶段，遭遇「日限购1/1」但渐入未亮绿的商店帧 -> 不得落盘污染当日账本
+    db = StateStore(tmp_path / "shop_fade_e2e.db")
+    aid = _create_account(db, "商店渐入角色", 1)
+    now_box = [_ts_shanghai_ms(2026, 12, 20, 10, 0, 0)]
+    _task, harness, state = _build_daily_free_e2e_harness(
+        db=db,
+        account_id=aid,
+        now_box=now_box,
+        shop_free_available=False,
+        shop_claimed_style="fade_in_1_of_1",
+        stamina_free_available=False,
+        stamina_claimed_style="claimed_text",
+        initial_stamina=90,
+    )
+    state["screen"] = "workshop"
+    orig_resolver = harness.bundle.ocr._resolver
+
+    def _fade_ocr(
+        roi_bgr: np.ndarray,
+        frame_id: str | None,
+        roi_name: str | None,
+        roi_bbox: tuple[int, int, int, int] | None,
+    ) -> list[OcrLine]:
+        if state["screen"] == "shop_modal" and roi_name == "homeland_shop_free_chest":
+            return [OcrLine("日限购1/1", 1.0, (40, 12, 145, 38))]
+        return orig_resolver(roi_bgr, frame_id, roi_name, roi_bbox)
+
+    harness.bundle.ocr._resolver = _fade_ocr
+    init_frame = harness.bundle.ports.window.capture_frame()
+    res = asyncio.run(
+        run_homeland_daily_free_phase(
+            harness.ctx,
+            frame=init_frame,
+            buy_free=True,
+            module_id=HOMELAND_MODULE_ID,
+        )
+    )
+    assert res.metrics["freeChestClaimed"] is False
+    assert res.metrics["freeChestStatus"] == "skipped"
+    persisted = db.get_module_daily_state(
+        aid, HOMELAND_MODULE_ID, day_key="2026-12-20", now_ms=now_box[0]
+    )
+    assert not persisted.get(FREE_CHEST_CLAIMED_KEY)
+
+
 def test_real_live_modal_fixtures_or_ci_parity_block_all_paid_rows_and_allow_free_buttons() -> None:
     """实机脱敏商店/购买体力夹具（CI 无夹具时切同构合成帧，0 skipped）硬断言免费放行、100 钻/3 元/商店钻石全禁。"""
     from backend.engine.modules.island._homeland_templates import (
@@ -1202,7 +1307,7 @@ def test_real_live_modal_fixtures_or_ci_parity_block_all_paid_rows_and_allow_fre
     assert shop_modal.shop_free_chest is not None and shop_modal.shop_free_chest.available is True
 
     stam_modal = detect_modal(stamina_img, ocr_roi_fn=stam_tr)
-    assert stam_modal.is_open and stam_modal.kind == "stamina"
+    assert stam_modal.is_open and stam_modal.kind == "buy_stamina"
     assert stam_modal.stamina_free_row is not None and stam_modal.stamina_free_row.available is True
 
     bundle = build_offline_platform_ports(
