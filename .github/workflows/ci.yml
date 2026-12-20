@@ -60,7 +60,8 @@ jobs:
 
       - name: Build production static frontend
         if: steps.frontend-dist-cache.outputs.cache-hit != 'true'
-        run: npm --prefix frontend exec -- vite build
+        working-directory: frontend
+        run: ./node_modules/.bin/vite build
 
       - name: Setup uv and Python 3.12
         uses: astral-sh/setup-uv@v5
