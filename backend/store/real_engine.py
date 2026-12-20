@@ -547,18 +547,21 @@ class RealEngineRepository:
         return normalized
 
     @staticmethod
-    def _normalize_paused_tasks(raw: Iterable[Any] | None) -> list[str]:
+    def _normalize_unique_str_list(raw: Iterable[Any] | None) -> list[str]:
         if raw is None or isinstance(raw, (str, bytes)):
             return []
         cleaned = {str(item or "").strip() for item in raw if str(item or "").strip()}
         return sorted(cleaned)
 
-    @staticmethod
-    def _normalize_verified_auto_gather_scenes(raw: Iterable[Any] | None) -> list[str]:
-        if raw is None or isinstance(raw, (str, bytes)):
-            return []
-        cleaned = {str(item or "").strip() for item in raw if str(item or "").strip()}
-        return sorted(cleaned)
+    @classmethod
+    def _normalize_paused_tasks(cls, raw: Iterable[Any] | None) -> list[str]:
+        return cls._normalize_unique_str_list(raw)
+
+    @classmethod
+    def _normalize_verified_auto_gather_scenes(
+        cls, raw: Iterable[Any] | None
+    ) -> list[str]:
+        return cls._normalize_unique_str_list(raw)
 
     @classmethod
     def _serialize_runtime_state_row(

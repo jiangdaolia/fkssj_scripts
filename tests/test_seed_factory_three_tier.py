@@ -1300,3 +1300,201 @@ def test_191_execute_seed_factory_batch_instant_recovers_dropped_clicks_via_boun
     assert raw_inv["小麦种子"] == 50
     assert sim["raw_clicks"] == 12  # 第 1 轮 10 下（吞 2 下涨 8）+ 第 2 轮复核补 2 下涨满
     assert sim["claim_clicks"] == 0
+
+
+def test_191_execute_seed_factory_batch_instant_respects_target_stock_when_ledger_lags() -> None:
+    """账本库存滞后于面板实测库存时，批量秒产严格以生效目标水位（含留禁 seedStock）封顶，绝不超额补满。"""
+    from backend.engine.modules.island.factory import (
+        build_seed_factory_three_tier_plan,
+        execute_seed_factory_three_tier_plan,
+    )
+
+    tpl_store = VisionTemplateStore()
+    hud_frame = synthesize_clean_hud_frame(tpl_store)
+    fac_frame = _make_factory_panel_frame(tpl_store)
+    cfg = _enable_factory(_cfg())
+    # 留禁种子厂，小麦种子 seedStock=20，面板上限 50
+    cfg["island"]["factory"]["disabledFactories"] = ["种子厂"]
+    cfg["island"]["factory"]["seedRestock"] = True
+    cfg["island"]["factory"]["seedStock"] = {"小麦种子": 20}
+    cfg["island"]["factory"]["keepStock"] = 50
+    reg = ModuleRegistry([IslandFactoryModule()])
+    harness = build_contract_offline_context(
+        frames=[("hud", hud_frame)],
+        registry=reg,
+        template_store=tpl_store,
+        desired_config=cfg,
+    )
+
+    # 账本误记小麦种子=0，但面板实测已有 18 颗（仅差 2 颗即达 seedStock=20）
+    sim = {"wheat_stock": 18, "oasis": 100_000, "raw_clicks": 0}
+    orig_cap = harness.bundle.window.capture_frame
+    orig_click = harness.bundle.raw_input.click
+
+    def _cap():
+        base = orig_cap()
+        return type(base)(
+            frame_bgr=fac_frame,
+            timestamp_s=base.timestamp_s,
+            frame_id=f"sf_lag_{sim['raw_clicks']}_{sim['wheat_stock']}",
+            geometry=base.geometry,
+            sidebar_expanded=False,
+        )
+
+    def _click(x: float, y: float, *, safe_radius_px=None, label: str = "") -> None:
+        orig_click(x, y, safe_radius_px=safe_radius_px, label=label)
+        if ":produce:" in label and "小麦种子" in label:
+            sim["raw_clicks"] += 1
+            if sim["wheat_stock"] < 50 and sim["oasis"] >= 1700:
+                sim["wheat_stock"] += 1
+                sim["oasis"] -= 1700
+
+    def _ocr(_roi: Any, _fid: str | None, roi_name: str | None, _bbox: Any) -> list[OcrLine]:
+        if roi_name in ("factory_recipe_detail", "factory_detail"):
+            return [
+                OcrLine(f"小麦种子 库存: {sim['wheat_stock']}/50", 0.99),
+                OcrLine(f"绿洲原种 {sim['oasis']}/1700", 0.99),
+            ]
+        if roi_name == "factory_recipe_ingredients":
+            return [OcrLine(f"绿洲原种 {sim['oasis']}/1700", 0.99)]
+        return []
+
+    harness.bundle.window.capture_frame = _cap  # type: ignore[method-assign]
+    harness.bundle.raw_input.click = _click  # type: ignore[method-assign]
+    harness.bundle.ocr._resolver = _ocr
+
+    raw_inv = {"小麦种子": 0, "绿洲原种": 100_000}
+    free_inv = dict(raw_inv)
+    plan = build_seed_factory_three_tier_plan(
+        harness.ctx,
+        seed_stock=free_inv,
+        seed_in_production={},
+        farm_seed_demands={},
+        factory_seed_gaps={},
+        unlocked_seeds=("小麦种子",),
+        stock_cap=50,
+        max_queue_slots=6,
+        instant_seeds={"小麦种子"},
+        is_queue_empty=True,
+        available_oasis=100_000,
+    )
+    assert len(plan.entries) == 1
+    assert plan.entries[0].quantity == 20
+    assert plan.entries[0].target_stock == 20
+
+    res = execute_seed_factory_three_tier_plan(
+        harness.ctx,
+        plan=plan,
+        free_slots=6,
+        working_stock=free_inv,
+        working_in_progress={},
+        action_evidences=[],
+        effective_instant_items={"小麦种子"},
+        initial_selected_item="小麦种子",
+        claim_bubble_on_instant=False,
+        raw_inventory=raw_inv,
+        reserved_inventory={},
+    )
+    # 严守 seedStock=20 限流：仅补 2 颗至 20，绝不按 18+20=38 超额消耗绿洲原种
+    assert res.instant_idle_crafted == {"小麦种子": 2}
+    assert sim["raw_clicks"] == 2
+    assert sim["wheat_stock"] == 20
+    assert raw_inv["小麦种子"] == 20
+
+    # 若面板实测已超 seedStock=20（如 22 颗），0 点击直接同步真值
+    sim["wheat_stock"] = 22
+    sim["raw_clicks"] = 0
+    raw_inv["小麦种子"] = 0
+    free_inv["小麦种子"] = 0
+    res2 = execute_seed_factory_three_tier_plan(
+        harness.ctx,
+        plan=plan,
+        free_slots=6,
+        working_stock=free_inv,
+        working_in_progress={},
+        action_evidences=[],
+        effective_instant_items={"小麦种子"},
+        initial_selected_item="小麦种子",
+        claim_bubble_on_instant=False,
+        raw_inventory=raw_inv,
+        reserved_inventory={},
+    )
+    assert res2.instant_idle_crafted == {}
+    assert sim["raw_clicks"] == 0
+    assert raw_inv["小麦种子"] == 22
+    assert free_inv["小麦种子"] == 22
+
+
+def test_191_skip_gate_treats_seed_factory_under_5s_as_empty_for_instant_work() -> None:
+    """第 0 步跳过门禁与 Wave 1 `< 5s` 判空对齐：选种厂剩余 `< 5s` 且仅缺已知秒产时放行进厂。"""
+    from backend.engine.factory_progress_bridge import resolve_factory_progress_state
+    from backend.engine.factory_progress_ledger import BuildingQueueState
+    from backend.engine.modules.island.factory_unified.skip_gate import (
+        _has_special_building_pending_work,
+    )
+
+    tpl_store = VisionTemplateStore()
+    hud_frame = synthesize_clean_hud_frame(tpl_store)
+    cfg = _enable_factory(_cfg())
+    cfg["island"]["factory"]["disabledFactories"] = ["种子厂"]
+    cfg["island"]["factory"]["seedRestock"] = True
+    cfg["island"]["factory"]["seedStock"] = {"小麦种子": 20}
+    reg = ModuleRegistry([IslandFactoryModule()])
+    harness = build_contract_offline_context(
+        frames=[("hud", hud_frame)],
+        registry=reg,
+        template_store=tpl_store,
+        desired_config=cfg,
+    )
+
+    now_ms = 1_000_000
+    state = resolve_factory_progress_state(harness.ctx)
+    state.permanent.permanent_instant_items.add("小麦种子")
+    state.daily.unlocked_items_by_building["选种厂"] = ("小麦种子", "玉米种子")
+    state.daily.observed_effective_durations_s["玉米种子"] = 600.0
+    # 选种厂仅 1 槽玉米种子且仅剩 3.0s（未到 next_claim_at_ms，但 < 5s 判空阈值）
+    state.dynamic.buildings["选种厂"] = BuildingQueueState(
+        official_name="选种厂",
+        queue_capacity=6,
+        queue_slots=("玉米种子",),
+        slot1_remaining_s=3.0,
+        recorded_at_ms=now_ms,
+        next_claim_at_ms=now_ms + 3_000,
+    )
+
+    has_work = _has_special_building_pending_work(
+        harness.ctx,
+        state,
+        proj=harness.ctx.projection,
+        stage1_factories={},
+        raw_inventory={"小麦种子": 0, "玉米种子": 20, "绿洲原种": 100_000},
+        reserved_inventory={},
+        in_progress_by_item={"玉米种子": 1},
+        order_demands={},
+        farm_seed_demands={},
+        now_ms=now_ms,
+    )
+    assert has_work is True
+
+    # 对照组：剩余 60s（>= 5s）且只有已知秒产缺口（非空队列绝不排秒产）时应返回 False
+    state.dynamic.buildings["选种厂"] = BuildingQueueState(
+        official_name="选种厂",
+        queue_capacity=6,
+        queue_slots=("玉米种子",),
+        slot1_remaining_s=60.0,
+        recorded_at_ms=now_ms,
+        next_claim_at_ms=now_ms + 60_000,
+    )
+    has_work_60s = _has_special_building_pending_work(
+        harness.ctx,
+        state,
+        proj=harness.ctx.projection,
+        stage1_factories={},
+        raw_inventory={"小麦种子": 0, "玉米种子": 20, "绿洲原种": 100_000},
+        reserved_inventory={},
+        in_progress_by_item={"玉米种子": 1},
+        order_demands={},
+        farm_seed_demands={},
+        now_ms=now_ms,
+    )
+    assert has_work_60s is False

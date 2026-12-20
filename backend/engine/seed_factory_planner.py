@@ -58,6 +58,7 @@ class SeedFactoryPlanEntry:
     tier: SeedFactoryTier
     reason: str = ""
     is_instant: bool = False
+    target_stock: int | None = None
 
     @property
     def tier_label(self) -> str:
@@ -255,6 +256,7 @@ def plan_seed_factory_three_tier(
     # ------------------------------------------------------------------
     rigid_inst_order: list[str] = []
     rigid_inst_qty: dict[str, int] = {}
+    rigid_inst_target: dict[str, int] = {}
 
     if queue_is_empty and seed_on_demand_enabled and instant_set:
         for seed in ordered_rigid:
@@ -279,6 +281,7 @@ def plan_seed_factory_three_tier(
             rigid_inst_qty[seed] = rigid_inst_qty.get(seed, 0) + need
             planned[seed] = planned.get(seed, 0) + need
             rigid_planned[seed] = rigid_planned.get(seed, 0) + need
+            rigid_inst_target[seed] = _current_total(seed)
 
     # ------------------------------------------------------------------
     # 阶段 2：长耗时队列排产（按三层顺位逐槽分配，开启封顶时严守 <= 5 分钟）
@@ -286,6 +289,7 @@ def plan_seed_factory_three_tier(
     queued_order: list[tuple[str, SeedFactoryTier]] = []
     queued_qty: dict[tuple[str, SeedFactoryTier], int] = {}
     queued_reason: dict[tuple[str, SeedFactoryTier], str] = {}
+    queued_target: dict[tuple[str, SeedFactoryTier], int] = {}
     long_planned_slots = 0
 
     def _add_queued(seed: str, tier: SeedFactoryTier, reason: str) -> None:
@@ -296,6 +300,7 @@ def plan_seed_factory_three_tier(
             queued_reason[key] = reason
         queued_qty[key] = queued_qty.get(key, 0) + 1
         planned[seed] = planned.get(seed, 0) + 1
+        queued_target[key] = _current_total(seed)
         if tier == "rigid":
             rigid_planned[seed] = rigid_planned.get(seed, 0) + 1
         long_planned_slots += 1
@@ -425,6 +430,7 @@ def plan_seed_factory_three_tier(
     idle_inst_order: list[tuple[str, SeedFactoryTier]] = []
     idle_inst_qty: dict[tuple[str, SeedFactoryTier], int] = {}
     idle_inst_reason: dict[tuple[str, SeedFactoryTier], str] = {}
+    idle_inst_target: dict[tuple[str, SeedFactoryTier], int] = {}
 
     def _add_idle_inst(seed: str, qty: int, tier: SeedFactoryTier, reason: str) -> None:
         if qty <= 0:
@@ -435,6 +441,7 @@ def plan_seed_factory_three_tier(
             idle_inst_reason[key] = reason
         idle_inst_qty[key] = idle_inst_qty.get(key, 0) + qty
         planned[seed] = planned.get(seed, 0) + qty
+        idle_inst_target[key] = _current_total(seed)
 
     if queue_is_empty and instant_set:
         rigid_long_oasis = sum(
@@ -530,6 +537,7 @@ def plan_seed_factory_three_tier(
                 tier="rigid",
                 reason="外部消费请求刚性缺口秒产种子",
                 is_instant=True,
+                target_stock=rigid_inst_target.get(seed),
             )
         )
     for key in idle_inst_order:
@@ -541,6 +549,7 @@ def plan_seed_factory_three_tier(
                 tier=tier,
                 reason=idle_inst_reason[key],
                 is_instant=True,
+                target_stock=idle_inst_target.get(key),
             )
         )
     for key in queued_order:
@@ -552,6 +561,7 @@ def plan_seed_factory_three_tier(
                 tier=tier,
                 reason=queued_reason[key],
                 is_instant=False,
+                target_stock=queued_target.get(key),
             )
         )
 

@@ -2699,7 +2699,34 @@ def execute_seed_factory_three_tier_plan(
                     if node.stock_cap > 0
                     else plan.target_cap
                 )
-                entry_target_cap = min(item_cap, max(0, int(obs_stock)) + entry.quantity)
+                obs_raw = max(0, int(obs_stock))
+                seed_reserved = (
+                    reserved_inv_map.get(entry.seed, 0)
+                    if raw_inventory is not None
+                    else 0
+                )
+                entry_target_stock = getattr(entry, "target_stock", None)
+                if entry_target_stock is not None:
+                    # 按规划器生效目标水位（叠加高优预留后转回物理总库存口径）重算实机净缺口，
+                    # 防止账本滞后于面板实测库存时按 obs_stock + entry.quantity 超额击穿 seedStock 限流。
+                    entry_target_cap = min(
+                        item_cap,
+                        max(0, int(entry_target_stock)) + seed_reserved,
+                    )
+                    live_target_need = max(0, entry_target_cap - obs_raw)
+                else:
+                    entry_target_cap = min(item_cap, obs_raw + entry.quantity)
+                    live_target_need = min(
+                        entry.quantity,
+                        max(0, entry_target_cap - obs_raw),
+                    )
+                if live_target_need <= 0:
+                    batch_inv[entry.seed] = obs_raw
+                    local_cal_set.add(entry.seed)
+                    _sync_free_from_raw({entry.seed})
+                    if obs_raw >= item_cap:
+                        stock_capped.add(entry.seed)
+                    continue
                 state_for_batch = (
                     progress_state
                     if progress_state is not None
@@ -2723,7 +2750,7 @@ def execute_seed_factory_three_tier_plan(
                     official_name="选种厂",
                     node=node,
                     cap=entry_target_cap,
-                    target_need=entry.quantity,
+                    target_need=live_target_need,
                     act_idx=slot_idx,
                     already_selected=True,
                     ordered_recipes=bldg_ordered,

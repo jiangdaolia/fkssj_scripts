@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from backend.engine.core.executor import DEFAULT_MAX_CONSECUTIVE_NO_CHANGE
 from backend.engine.factory_production_planner import DEFAULT_QUEUE_CAPACITY
 from backend.engine.factory_progress_ledger import (
     BuildingQueueState,
+    DEFAULT_ENTRY_EMPTY_THRESHOLD_S,
     DEFAULT_MIN_BATCH_DURATION_S,
     compute_queue_next_claim_at_ms,
     estimate_queue_known_remaining_s,
@@ -57,6 +59,70 @@ def sync_free_stock_delta_to_raw(
         ):
             # 若详情卡刚校真了某项总库存（但因 raw <= reserved 导致 free 维持 0），直接同步总库存真值
             raw_inventory[key] = max(0, int(ledger_stock[key]))
+
+
+@dataclass(frozen=True)
+class SeedFactoryQueueAssessment:
+    """选种厂当前队列占用与已知剩余时长统一评估结果（供第 0 步跳过门禁与原地排产复用）。"""
+
+    occupied_slots: int
+    free_slots: int
+    remaining_s: float
+    has_unknown_slot: bool
+    is_queue_empty: bool
+
+
+def assess_seed_factory_queue(
+    *,
+    existing_queue_slots: Sequence[str],
+    slot1_remaining_s: float | None,
+    free_slots: int,
+    daily: Any,
+    permanent_instant_items: Collection[str],
+    recipes: Mapping[str, Any],
+    queue_capacity: int = DEFAULT_QUEUE_CAPACITY,
+    treat_under_5s_as_empty: bool = False,
+) -> SeedFactoryQueueAssessment:
+    """单源评估选种厂队列状态与剩余时长；可选按 Wave 1 `< 5s` 阈值判空对齐。"""
+    cap = max(1, int(queue_capacity))
+    eff_free = max(0, int(free_slots))
+    existing_occ = len(existing_queue_slots)
+    if existing_occ == 0 and eff_free < cap:
+        existing_occ = cap - eff_free
+        rem_s, has_unknown = 0.0, True
+    elif existing_occ > 0:
+        rem_s, has_unknown = estimate_queue_known_remaining_s(
+            queue_slots=tuple(existing_queue_slots),
+            slot1_remaining_s=slot1_remaining_s,
+            daily=daily,
+            permanent_instant_items=permanent_instant_items,
+            recipes=recipes,
+        )
+    else:
+        rem_s, has_unknown = 0.0, False
+
+    if (
+        treat_under_5s_as_empty
+        and existing_occ > 0
+        and not has_unknown
+        and rem_s < DEFAULT_ENTRY_EMPTY_THRESHOLD_S
+    ):
+        return SeedFactoryQueueAssessment(
+            occupied_slots=0,
+            free_slots=cap,
+            remaining_s=0.0,
+            has_unknown_slot=False,
+            is_queue_empty=True,
+        )
+
+    is_empty = existing_occ == 0 and eff_free >= cap
+    return SeedFactoryQueueAssessment(
+        occupied_slots=existing_occ,
+        free_slots=eff_free,
+        remaining_s=rem_s,
+        has_unknown_slot=has_unknown,
+        is_queue_empty=is_empty,
+    )
 
 
 def _record_special_building_dynamic_state(
@@ -172,21 +238,16 @@ def service_special_building(
                 and ctx.recipes.get(k) is not None
                 and ctx.recipes[k].building_official == "选种厂"
             }
-            existing_occ = len(existing_queue_slots)
-            if existing_occ == 0 and free_slots < DEFAULT_QUEUE_CAPACITY:
-                existing_occ = DEFAULT_QUEUE_CAPACITY - max(0, int(free_slots))
-                existing_rem_s, existing_has_unknown = 0.0, True
-            elif existing_occ > 0:
-                existing_rem_s, existing_has_unknown = estimate_queue_known_remaining_s(
-                    queue_slots=existing_queue_slots,
-                    slot1_remaining_s=slot1_remaining_s,
-                    daily=runtime.state.daily,
-                    permanent_instant_items=runtime.effective_instant_items,
-                    recipes=ctx.recipes,
-                )
-            else:
-                existing_rem_s, existing_has_unknown = 0.0, False
-            seed_queue_is_empty = existing_occ == 0 and free_slots >= DEFAULT_QUEUE_CAPACITY
+            q_state = assess_seed_factory_queue(
+                existing_queue_slots=existing_queue_slots,
+                slot1_remaining_s=slot1_remaining_s,
+                free_slots=free_slots,
+                daily=runtime.state.daily,
+                permanent_instant_items=runtime.effective_instant_items,
+                recipes=ctx.recipes,
+                queue_capacity=DEFAULT_QUEUE_CAPACITY,
+                treat_under_5s_as_empty=False,
+            )
 
             seed_plan = fac.build_seed_factory_three_tier_plan(
                 ctx,
@@ -196,14 +257,14 @@ def service_special_building(
                 factory_seed_gaps=seed_order_gaps,
                 unlocked_seeds=unlocked_seeds,
                 stock_cap=runtime.building_stock_cap.get("选种厂"),
-                max_queue_slots=free_slots,
+                max_queue_slots=q_state.free_slots,
                 instant_seeds=runtime.effective_instant_items,
-                is_queue_empty=seed_queue_is_empty,
+                is_queue_empty=q_state.is_queue_empty,
                 available_oasis=free_working_stock.get("绿洲原种"),
                 max_batch_seconds=DEFAULT_MIN_BATCH_DURATION_S,
-                initial_occupied_slots=existing_occ,
-                initial_accumulated_s=existing_rem_s,
-                initial_has_unknown_slot=existing_has_unknown,
+                initial_occupied_slots=q_state.occupied_slots,
+                initial_accumulated_s=q_state.remaining_s,
+                initial_has_unknown_slot=q_state.has_unknown_slot,
             )
             if _sf_pass == 0 or seed_plan.entries:
                 runtime.seed_factory_plan_out = seed_plan.to_dict()
