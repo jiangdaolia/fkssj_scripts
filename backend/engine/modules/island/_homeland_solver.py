@@ -680,6 +680,63 @@ class _SpawnGoal:
     reason: str
 
 
+def _append_spawn_goal(
+    goals: list[_SpawnGoal],
+    *,
+    state: WorkshopBoardState,
+    catalog: HomelandChainCatalog,
+    order_exact_demand: Mapping[tuple[str, int], int],
+    lv5_filters: int,
+    priority_group: int,
+    secondary_tie: tuple[int, ...],
+    chain_id: str,
+    canonical_name: str,
+    level: int,
+    deficit: int,
+    direct_reason: str,
+    rebuild_reason: str,
+) -> None:
+    """按是否需要重建次级生成器（如 5 级海水过滤器）统一构造并追加 `_SpawnGoal`。"""
+    sec = catalog.secondary_producer_for_chain(chain_id)
+    if sec is not None and lv5_filters < 1:
+        fdef = max(
+            1,
+            estimate_lv1_deficit(
+                sec.item_name,
+                sec.level,
+                state.cells,
+                catalog=catalog,
+                required_count=1,
+                reserved_by_level=order_exact_demand,
+            ),
+        )
+        goals.append(
+            _SpawnGoal(
+                priority_group=priority_group,
+                sort_cost=deficit + fdef,
+                secondary_tie=secondary_tie,
+                spawn_chain=sec.chain_id,
+                target_item=sec.item_name,
+                target_level=sec.level,
+                deficit=fdef,
+                reason=rebuild_reason,
+            )
+        )
+    else:
+        goals.append(
+            _SpawnGoal(
+                priority_group=priority_group,
+                sort_cost=deficit,
+                secondary_tie=secondary_tie,
+                spawn_chain=chain_id,
+                target_item=canonical_name,
+                target_level=level,
+                deficit=deficit,
+                reason=direct_reason,
+            )
+        )
+
+
 def _collect_spawn_goals(
     state: WorkshopBoardState,
     config: WorkshopSolverConfig,
@@ -690,7 +747,7 @@ def _collect_spawn_goals(
     lv5_filters = _count_lv5_secondary_filters(state.cells, catalog)
     goals: list[_SpawnGoal] = []
 
-    # 1. 前 3 条可见订单未满足项（跳过副产物链路：严禁主动为副产物消耗体力）
+    # 1. 前 3 条可见订单未满足项（跳过副产物链路：严禁主动为副产物消耗工坊体力）
     for order in visible_orders:
         for item in order.items:
             if item.checked:
@@ -719,44 +776,21 @@ def _collect_spawn_goals(
             if deficit <= 0:
                 continue
 
-            sec = catalog.secondary_producer_for_chain(ch)
-            if sec is not None and lv5_filters < 1:
-                fdef = max(
-                    1,
-                    estimate_lv1_deficit(
-                        sec.item_name,
-                        sec.level,
-                        state.cells,
-                        catalog=catalog,
-                        required_count=1,
-                        reserved_by_level=order_exact_demand,
-                    ),
-                )
-                goals.append(
-                    _SpawnGoal(
-                        priority_group=0,
-                        sort_cost=deficit + fdef,
-                        secondary_tie=(order.tray_index, lv),
-                        spawn_chain=sec.chain_id,
-                        target_item=sec.item_name,
-                        target_level=sec.level,
-                        deficit=fdef,
-                        reason=f"rebuild_secondary_producer_for_{canonical}_lv{lv}",
-                    )
-                )
-            else:
-                goals.append(
-                    _SpawnGoal(
-                        priority_group=0,
-                        sort_cost=deficit,
-                        secondary_tie=(order.tray_index, lv),
-                        spawn_chain=ch,
-                        target_item=canonical,
-                        target_level=lv,
-                        deficit=deficit,
-                        reason=f"order_tray{order.tray_index}_{canonical}_lv{lv}",
-                    )
-                )
+            _append_spawn_goal(
+                goals,
+                state=state,
+                catalog=catalog,
+                order_exact_demand=order_exact_demand,
+                lv5_filters=lv5_filters,
+                priority_group=0,
+                secondary_tie=(order.tray_index, lv),
+                chain_id=ch,
+                canonical_name=canonical,
+                level=lv,
+                deficit=deficit,
+                direct_reason=f"order_tray{order.tray_index}_{canonical}_lv{lv}",
+                rebuild_reason=f"rebuild_secondary_producer_for_{canonical}_lv{lv}",
+            )
 
     # 2. 已露出可解锁的非副产网状格（优先级次于可见订单）
     for cell in sorted(
@@ -785,44 +819,21 @@ def _collect_spawn_goals(
         if deficit <= 0:
             continue
 
-        sec = catalog.secondary_producer_for_chain(ch)
-        if sec is not None and lv5_filters < 1:
-            fdef = max(
-                1,
-                estimate_lv1_deficit(
-                    sec.item_name,
-                    sec.level,
-                    state.cells,
-                    catalog=catalog,
-                    required_count=1,
-                    reserved_by_level=order_exact_demand,
-                ),
-            )
-            goals.append(
-                _SpawnGoal(
-                    priority_group=1,
-                    sort_cost=deficit + fdef,
-                    secondary_tie=(lv, cell.row, cell.col),
-                    spawn_chain=sec.chain_id,
-                    target_item=sec.item_name,
-                    target_level=sec.level,
-                    deficit=fdef,
-                    reason=f"rebuild_secondary_producer_for_cobweb_{canonical}_lv{lv}",
-                )
-            )
-        else:
-            goals.append(
-                _SpawnGoal(
-                    priority_group=1,
-                    sort_cost=deficit,
-                    secondary_tie=(lv, cell.row, cell.col),
-                    spawn_chain=ch,
-                    target_item=canonical,
-                    target_level=lv,
-                    deficit=deficit,
-                    reason=f"cobweb_{cell.row}_{cell.col}_{canonical}_lv{lv}",
-                )
-            )
+        _append_spawn_goal(
+            goals,
+            state=state,
+            catalog=catalog,
+            order_exact_demand=order_exact_demand,
+            lv5_filters=lv5_filters,
+            priority_group=1,
+            secondary_tie=(lv, cell.row, cell.col),
+            chain_id=ch,
+            canonical_name=canonical,
+            level=lv,
+            deficit=deficit,
+            direct_reason=f"cobweb_{cell.row}_{cell.col}_{canonical}_lv{lv}",
+            rebuild_reason=f"rebuild_secondary_producer_for_cobweb_{canonical}_lv{lv}",
+        )
 
     goals.sort(key=lambda g: (g.priority_group, g.sort_cost, g.secondary_tie))
     return goals
@@ -834,7 +845,7 @@ def plan_burst_tap(
     *,
     catalog: HomelandChainCatalog | None = None,
 ) -> BurstTapAction | None:
-    """结合目标 1 级缺口、空位数、可用体力余额与单批上限，规划一次性批量连点生成器动作。"""
+    """结合目标 1 级缺口、空位数、可用工坊体力余额与单批上限，规划一次性批量连点生成器动作。"""
     if not config.auto_compose:
         return None
     if state.stamina is None:
@@ -894,54 +905,66 @@ def plan_burst_tap(
     return None
 
 
+def _pick_highest_consumable(
+    state: WorkshopBoardState,
+    catalog: HomelandChainCatalog,
+    *,
+    chain_id: str,
+    min_level: int,
+    consumable_kind: Literal["coin", "stamina_bottle"],
+) -> UseConsumableAction | None:
+    """按指定消耗品链路与最低等级阈值筛选最高等级棋子（同级按行列稳定排序）。"""
+    candidates: list[tuple[int, Coord, str]] = []
+    for cell in state.cells.values():
+        if cell.kind not in ("CONSUMABLE", "NORMAL") or not cell.name or cell.level <= 0:
+            continue
+        ch, lv, canonical = _resolve_chain_level(cell.name, cell.level, catalog)
+        if ch == chain_id and lv >= min_level:
+            candidates.append((lv, cell.coord, canonical))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (-item[0], item[1]))
+    lv, coord, canonical = candidates[0]
+    return UseConsumableAction(
+        coord=coord,
+        name=canonical,
+        level=lv,
+        consumable_kind=consumable_kind,
+    )
+
+
 def plan_consumable_use(
     state: WorkshopBoardState,
     config: WorkshopSolverConfig,
     *,
     catalog: HomelandChainCatalog | None = None,
 ) -> UseConsumableAction | None:
-    """规划单次合规道具收集动作：达标家园币直接收集，达标体力瓶在体力 < 200 时逐瓶使用。"""
+    """规划单次合规道具收集动作：达标家园币直接收集，达标体力瓶在工坊体力 < 200 时逐瓶使用。"""
     cat = catalog or get_default_homeland_chains()
 
     if config.use_coins:
-        coin_candidates: list[tuple[int, Coord, str]] = []
-        for cell in state.cells.values():
-            if cell.kind not in ("CONSUMABLE", "NORMAL") or not cell.name or cell.level <= 0:
-                continue
-            ch, lv, canonical = _resolve_chain_level(cell.name, cell.level, cat)
-            if ch == "coin" and lv >= config.coin_level:
-                coin_candidates.append((lv, cell.coord, canonical))
-        if coin_candidates:
-            coin_candidates.sort(key=lambda item: (-item[0], item[1]))
-            lv, coord, canonical = coin_candidates[0]
-            return UseConsumableAction(
-                coord=coord,
-                name=canonical,
-                level=lv,
-                consumable_kind="coin",
-            )
+        coin_action = _pick_highest_consumable(
+            state,
+            cat,
+            chain_id="coin",
+            min_level=config.coin_level,
+            consumable_kind="coin",
+        )
+        if coin_action is not None:
+            return coin_action
 
     if (
         config.use_stamina_bottles
         and state.stamina is not None
         and state.stamina < config.stamina_use_threshold
     ):
-        bottle_candidates: list[tuple[int, Coord, str]] = []
-        for cell in state.cells.values():
-            if cell.kind not in ("CONSUMABLE", "NORMAL") or not cell.name or cell.level <= 0:
-                continue
-            ch, lv, canonical = _resolve_chain_level(cell.name, cell.level, cat)
-            if ch == "stamina_bottle" and lv >= config.bottle_level:
-                bottle_candidates.append((lv, cell.coord, canonical))
-        if bottle_candidates:
-            bottle_candidates.sort(key=lambda item: (-item[0], item[1]))
-            lv, coord, canonical = bottle_candidates[0]
-            return UseConsumableAction(
-                coord=coord,
-                name=canonical,
-                level=lv,
-                consumable_kind="stamina_bottle",
-            )
+        return _pick_highest_consumable(
+            state,
+            cat,
+            chain_id="stamina_bottle",
+            min_level=config.bottle_level,
+            consumable_kind="stamina_bottle",
+        )
 
     return None
 

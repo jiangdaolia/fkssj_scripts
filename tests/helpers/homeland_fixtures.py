@@ -10,7 +10,6 @@
 from __future__ import annotations
 
 import json
-import subprocess
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable
@@ -22,9 +21,12 @@ from backend.engine.modules.island._homeland_templates import HomelandIconStore
 from backend.vision.artifacts import DEFAULT_REDACTION_COLOR_BGR
 from backend.vision.calibration import REF_TITLE_H, REF_WIN_H, REF_WIN_W
 from backend.vision.ports import OcrLine
+from tests.helpers.world_radar_fixtures import (
+    FIXTURE_RELATIVE_DIR,
+    REPO_ROOT,
+    _git_common_dir_fixture_root,
+)
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-FIXTURE_RELATIVE_DIR = Path("data") / "runtime-artifacts" / "fixtures"
 HOMELAND_FIXTURE_NAME = "homeland_workshop_live"
 OCR_TRANSCRIPT_PATH = REPO_ROOT / "tests" / "fixtures" / "homeland_workshop_ocr_transcripts.json"
 EXPECTED_LIVE_FRAME_COUNT = 24
@@ -45,27 +47,6 @@ LIVE_PROBE_INITIAL_COBWEBS: dict[tuple[int, int], tuple[str, int]] = {
     (7, 4): ("小海螺", 1),
     (7, 6): ("吊床", 6),
 }
-
-
-def _git_common_dir_fixture_root() -> Path | None:
-    try:
-        proc = subprocess.run(
-            ["git", "rev-parse", "--git-common-dir"],
-            cwd=REPO_ROOT,
-            capture_output=True,
-            text=True,
-            timeout=10,
-            stdin=subprocess.DEVNULL,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    raw = proc.stdout.strip()
-    if proc.returncode != 0 or not raw:
-        return None
-    common = Path(raw)
-    if not common.is_absolute():
-        common = (REPO_ROOT / common).resolve()
-    return common.parent / FIXTURE_RELATIVE_DIR
 
 
 @lru_cache(maxsize=1)
@@ -285,7 +266,7 @@ def build_synthetic_workshop_frame(
         if modal_kind == "shop":
             x1, y1, x2, y2 = SHOP_FREE_CHEST_BTN_RECT
             cv2.rectangle(frame, (x1 + 8, y1 + 8), (x2 - 8, y2 - 8), (55, 210, 65), -1)
-        elif modal_kind == "stamina":
+        elif modal_kind in ("buy_stamina", "stamina"):
             x1, y1, x2, y2 = STAMINA_FREE_BTN_RECT
             cv2.rectangle(frame, (x1 + 8, y1 + 8), (x2 - 8, y2 - 8), (55, 210, 65), -1)
 

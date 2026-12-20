@@ -13,16 +13,33 @@ from typing import Callable, Literal, Mapping, Sequence
 import cv2
 import numpy as np
 
+from backend.engine.modules.island._homeland_chains import get_default_homeland_chains
 from backend.engine.modules.island._homeland_templates import (
     HomelandIconStore,
     normalize_homeland_item_name,
 )
 from backend.engine.modules.island._homeland_web_cache import HomelandCobwebCache
 from backend.vision.calibration import REF_WIN_W
+from backend.vision.homeland_safety import (
+    HOMELAND_BOTTOM_SELL_DELETE_RECT,
+    HOMELAND_MODAL_BODY_ROI,
+    HOMELAND_MODAL_OUTSIDE_SAFE_PT,
+    HOMELAND_SHELTER_ANCHOR_ROI,
+    HOMELAND_SHOP_DAILY_DIAMOND_RECT,
+    HOMELAND_SHOP_HOT_SALE_RECT,
+    HOMELAND_STAMINA_CASH_PACK_RECT,
+    HOMELAND_STAMINA_DIAMOND_ROW_RECT,
+    HOMELAND_TOP_DIAMOND_RECT,
+    HOMELAND_VIP_AUTO_MERGE_RECT,
+    HOMELAND_WAREHOUSE_ANCHOR_ROI,
+    HOMELAND_WAREHOUSE_EXPAND_DIAMOND_RECT,
+    HomelandModalKind,
+    detect_homeland_modal_from_ocr,
+)
 from backend.vision.ports import OcrLine
 
 # ---------------------------------------------------------------------------
-# 894×1674 基准几何与关键 ROI 常量
+# 894×1674 基准几何与关键 ROI 常量（锚点/模态/Layer A 禁区统一引用 homeland_safety 单一真相源）
 # ---------------------------------------------------------------------------
 
 BOARD_X0: float = 61.0
@@ -33,17 +50,17 @@ ROWS: int = 9
 COLS: int = 7
 
 # 顶栏与工坊双锚点 ROI
-WORKSHOP_ANCHOR_WAREHOUSE_ROI: tuple[int, int, int, int] = (15, 1550, 130, 1645)
-WORKSHOP_ANCHOR_SHELTER_ROI: tuple[int, int, int, int] = (730, 1550, 870, 1645)
+WORKSHOP_ANCHOR_WAREHOUSE_ROI: tuple[int, int, int, int] = HOMELAND_WAREHOUSE_ANCHOR_ROI
+WORKSHOP_ANCHOR_SHELTER_ROI: tuple[int, int, int, int] = HOMELAND_SHELTER_ANCHOR_ROI
 WORKSHOP_STAMINA_ROI: tuple[int, int, int, int] = (118, 108, 228, 148)
 WORKSHOP_COINS_ROI: tuple[int, int, int, int] = (285, 108, 395, 148)
-WORKSHOP_DIAMOND_HAZARD_RECT: tuple[int, int, int, int] = (385, 95, 540, 175)
+WORKSHOP_DIAMOND_HAZARD_RECT: tuple[int, int, int, int] = HOMELAND_TOP_DIAMOND_RECT
 WORKSHOP_READY_ORDER_ROI: tuple[int, int, int, int] = (30, 265, 860, 355)
 WORKSHOP_REWARD_ZONE_ROI: tuple[int, int, int, int] = (20, 265, 120, 380)
 WORKSHOP_DETAIL_BAR_ROI: tuple[int, int, int, int] = (130, 1480, 575, 1615)
-WORKSHOP_SELL_HAZARD_RECT: tuple[int, int, int, int] = (580, 1490, 710, 1620)
-WORKSHOP_AUTO_VIP_HAZARD_RECT: tuple[int, int, int, int] = (10, 1405, 100, 1500)
-WORKSHOP_MODAL_BODY_ROI: tuple[int, int, int, int] = (50, 220, 855, 1440)
+WORKSHOP_SELL_HAZARD_RECT: tuple[int, int, int, int] = HOMELAND_BOTTOM_SELL_DELETE_RECT
+WORKSHOP_AUTO_VIP_HAZARD_RECT: tuple[int, int, int, int] = HOMELAND_VIP_AUTO_MERGE_RECT
+WORKSHOP_MODAL_BODY_ROI: tuple[int, int, int, int] = HOMELAND_MODAL_BODY_ROI
 WORKSHOP_RECIPE_TITLE_ROI: tuple[int, int, int, int] = (200, 260, 700, 430)
 
 # 商店免费宝箱 vs 钻石/热卖付费禁区
@@ -51,19 +68,19 @@ SHOP_CLOSE_X_PT: tuple[float, float] = (823.0, 304.0)
 SHOP_FREE_CHEST_ROI: tuple[int, int, int, int] = (615, 635, 790, 760)
 SHOP_FREE_CHEST_BTN_RECT: tuple[int, int, int, int] = (625, 680, 780, 748)
 SHOP_FREE_CHEST_BTN_PT: tuple[float, float] = (700.0, 713.0)
-SHOP_PAID_DAILY_HAZARD_RECT: tuple[int, int, int, int] = (95, 440, 540, 760)
-SHOP_PAID_HOT_HAZARD_RECT: tuple[int, int, int, int] = (50, 855, 850, 1470)
+SHOP_PAID_DAILY_HAZARD_RECT: tuple[int, int, int, int] = HOMELAND_SHOP_DAILY_DIAMOND_RECT
+SHOP_PAID_HOT_HAZARD_RECT: tuple[int, int, int, int] = HOMELAND_SHOP_HOT_SALE_RECT
 
 # 购买体力弹窗：上方免费 +100 行 vs 中间 100 钻与底部 3 元付费禁区
 STAMINA_MODAL_CLOSE_X_PT: tuple[float, float] = (823.0, 445.0)
 STAMINA_FREE_ROW_ROI: tuple[int, int, int, int] = (540, 680, 795, 860)
 STAMINA_FREE_BTN_RECT: tuple[int, int, int, int] = (570, 775, 750, 850)
 STAMINA_FREE_BTN_PT: tuple[float, float] = (657.0, 812.0)
-STAMINA_PAID_DIAMOND_HAZARD_RECT: tuple[int, int, int, int] = (515, 885, 805, 1095)
-STAMINA_PAID_CASH_HAZARD_RECT: tuple[int, int, int, int] = (40, 1190, 855, 1425)
+STAMINA_PAID_DIAMOND_HAZARD_RECT: tuple[int, int, int, int] = HOMELAND_STAMINA_DIAMOND_ROW_RECT
+STAMINA_PAID_CASH_HAZARD_RECT: tuple[int, int, int, int] = HOMELAND_STAMINA_CASH_PACK_RECT
 
 # 仓库 500 钻扩格付费禁区
-WAREHOUSE_EXPAND_HAZARD_RECT: tuple[int, int, int, int] = (270, 620, 440, 730)
+WAREHOUSE_EXPAND_HAZARD_RECT: tuple[int, int, int, int] = HOMELAND_WAREHOUSE_EXPAND_DIAMOND_RECT
 
 # 前 3 条可见工坊订单槽位几何
 ORDER_ITEM_CENTER_Y: int = 340
@@ -96,25 +113,7 @@ ORDER_TRAY_SPECS: tuple[OrderTraySpec, ...] = (
     OrderTraySpec(2, 585, 835, (740, 272, 838, 312), "homeland_order_reward_2"),
 )
 
-# 已知生成器关键词与消耗品名称（用于视觉感知层直接归类 PRODUCER / CONSUMABLE）
-_PRODUCER_NAME_KEYWORDS: tuple[str, ...] = (
-    "简易打捞网",
-    "打捞网",
-    "塑料篮",
-    "打捞工具箱",
-    "氧气瓶",
-    "咸鱼风干机",
-    "鱼桶",
-    "渔网",
-    "捕鱼",
-    "线团",
-    "手轮",
-    "针线包",
-    "纺锤",
-    "织布机",
-    "缝纫机",
-    "海水过滤器",
-)
+# 消耗品关键词（生成器权威 28 项词表统一从 get_default_homeland_chains().producer_names 读取）
 _CONSUMABLE_NAME_KEYWORDS: tuple[str, ...] = ("体力瓶", "家园币")
 
 CellKind = Literal[
@@ -196,6 +195,16 @@ def is_empty_cell(img: np.ndarray, row: int, col: int) -> bool:
     patch = cell_crop(img, row, col, pad=22)
     gray = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
     return float(np.std(gray)) < 14.0 or float(cv2.Laplacian(gray, cv2.CV_64F).var()) < 30.0
+
+
+def count_empty_board_cells(frame_bgr: np.ndarray) -> int:
+    """快速统计 7×9 共 63 格工坊棋盘当前空位数量。"""
+    empty = 0
+    for r in range(ROWS):
+        for c in range(COLS):
+            if is_empty_cell(frame_bgr, r, c):
+                empty += 1
+    return empty
 
 
 def _cell_corner_bmr(img: np.ndarray, row: int, col: int) -> tuple[float, float, float]:
@@ -301,7 +310,17 @@ def detect_flying_coins_animation(img: np.ndarray) -> bool:
 
 def _classify_piece_kind(name: str, *, has_lightning: bool) -> CellKind:
     clean = normalize_homeland_item_name(name)
-    if has_lightning or any(kw in clean for kw in _PRODUCER_NAME_KEYWORDS):
+    if has_lightning:
+        return "PRODUCER"
+    catalog = get_default_homeland_chains()
+    lookup = catalog.lookup_item(clean)
+    if lookup is not None:
+        if lookup.role in ("consumable_stamina", "consumable_coin"):
+            return "CONSUMABLE"
+        if catalog.is_consumable_producer_name(clean):
+            return "PRODUCER"
+        return "NORMAL"
+    if catalog.is_known_producer_name(clean):
         return "PRODUCER"
     if any(kw in clean for kw in _CONSUMABLE_NAME_KEYWORDS):
         return "CONSUMABLE"
@@ -496,7 +515,7 @@ _DETAIL_TITLE_RE = re.compile(r"(.+?)[(（]\s*等级\s*(\d+)\s*[)）]")
 _INT_RE = re.compile(r"\+?\s*(\d+)")
 _SHOP_LIMIT_RE = re.compile(r"日限购\s*(\d+)\s*/\s*(\d+)")
 
-ModalKind = Literal["none", "shop", "stamina", "warehouse", "recipe_tree", "help", "unknown"]
+ModalKind = HomelandModalKind
 
 
 @dataclass(frozen=True)
@@ -718,6 +737,16 @@ def detect_ready_order_button(
     return None
 
 
+def _gray_button_ratio(img: np.ndarray, rect: tuple[int, int, int, int]) -> float:
+    x1, y1, x2, y2 = rect
+    crop = img[max(0, y1) : min(img.shape[0], y2), max(0, x1) : min(img.shape[1], x2)]
+    if crop.size == 0:
+        return 0.0
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    mask = (hsv[:, :, 1] <= 30) & (hsv[:, :, 2] >= 75) & (hsv[:, :, 2] <= 185)
+    return float(mask.mean())
+
+
 def _parse_shop_free_chest(
     img: np.ndarray,
     *,
@@ -726,15 +755,21 @@ def _parse_shop_free_chest(
     lines = _run_ocr(ocr_roi_fn, img, SHOP_FREE_CHEST_ROI, "homeland_shop_free_chest")
     joined = " ".join(ln.text for ln in lines)
     green_ratio = _green_button_ratio(img, SHOP_FREE_CHEST_BTN_RECT)
+    gray_ratio = _gray_button_ratio(img, SHOP_FREE_CHEST_BTN_RECT)
     limit_m = _SHOP_LIMIT_RE.search(joined)
     limit_text = f"日限购{limit_m.group(1)}/{limit_m.group(2)}" if limit_m else ""
     rem_zero = bool(limit_m and int(limit_m.group(1)) == 0)
-    already_claimed = ("已售" in joined) or ("已领" in joined) or rem_zero
+    rem_positive = bool(limit_m and int(limit_m.group(1)) > 0)
+    claimed_kw = any(kw in joined for kw in ("已售", "已领", "已领取", "已领完", "已售罄", "明日"))
     has_free_text = "免费" in joined
-    available = has_free_text and not already_claimed and green_ratio > 0.20
+    available = has_free_text and not (rem_zero or claimed_kw) and green_ratio > 0.20
+    explicit_gray_disabled = (
+        not rem_positive and green_ratio <= 0.05 and gray_ratio >= 0.45 and bool(joined)
+    )
+    already_claimed = (rem_zero or claimed_kw or explicit_gray_disabled) and not available
     return ShopFreeChestState(
         available=available,
-        already_claimed=already_claimed or (not available and bool(limit_text or joined)),
+        already_claimed=already_claimed,
         button_center=SHOP_FREE_CHEST_BTN_PT,
         button_rect=SHOP_FREE_CHEST_BTN_RECT,
         limit_text=limit_text,
@@ -783,23 +818,22 @@ def detect_modal(
     *,
     ocr_roi_fn: OcrRoiCallable | None = None,
 ) -> WorkshopModalState:
-    """检测工坊内模态暗化态并解析商店免费宝箱、购买体力免费 +100 与付费禁区。"""
-    top_v = float(cv2.cvtColor(img[155:210, 40:110], cv2.COLOR_BGR2HSV)[:, :, 2].mean())
-    bot_v = float(cv2.cvtColor(img[1515:1555, 260:580], cv2.COLOR_BGR2HSV)[:, :, 2].mean())
-    if bot_v >= 120.0 and top_v >= 90.0:
+    """检测工坊内模态暗化态并解析商店免费宝箱、购买体力免费 +100 与付费禁区（复用 homeland_safety 单一真相源）。"""
+    is_open, modal_kind, summary, top_v, bot_v = detect_homeland_modal_from_ocr(
+        img,
+        ocr_roi_fn=ocr_roi_fn,
+    )
+    if not is_open:
         return WorkshopModalState(is_open=False, kind="none", top_v=top_v, bot_v=bot_v)
 
-    body_lines = _run_ocr(ocr_roi_fn, img, WORKSHOP_MODAL_BODY_ROI, "homeland_modal_body")
-    joined = " | ".join(ln.text for ln in body_lines[:16])
-
-    if "购买体力" in joined or ("超值工坊体力礼包" in joined):
+    if modal_kind == "buy_stamina":
         stamina_state = _parse_stamina_free_row(img, ocr_roi_fn=ocr_roi_fn)
         return WorkshopModalState(
             is_open=True,
-            kind="stamina",
+            kind="buy_stamina",
             top_v=top_v,
             bot_v=bot_v,
-            summary_text=joined,
+            summary_text=summary,
             close_pt=STAMINA_MODAL_CLOSE_X_PT,
             paid_hazard_rects=(
                 WORKSHOP_DIAMOND_HAZARD_RECT,
@@ -809,14 +843,14 @@ def detect_modal(
             stamina_free_row=stamina_state,
         )
 
-    if "商店" in joined and ("每日特惠" in joined or "热卖中" in joined):
+    if modal_kind == "shop":
         shop_state = _parse_shop_free_chest(img, ocr_roi_fn=ocr_roi_fn)
         return WorkshopModalState(
             is_open=True,
             kind="shop",
             top_v=top_v,
             bot_v=bot_v,
-            summary_text=joined,
+            summary_text=summary,
             close_pt=SHOP_CLOSE_X_PT,
             paid_hazard_rects=(
                 WORKSHOP_DIAMOND_HAZARD_RECT,
@@ -826,35 +860,24 @@ def detect_modal(
             shop_free_chest=shop_state,
         )
 
-    if "仓库" in joined and ("增加格子" in joined or "500" in joined):
+    if modal_kind == "warehouse":
         return WorkshopModalState(
             is_open=True,
             kind="warehouse",
             top_v=top_v,
             bot_v=bot_v,
-            summary_text=joined,
+            summary_text=summary,
             close_pt=SHOP_CLOSE_X_PT,
             paid_hazard_rects=(WORKSHOP_DIAMOND_HAZARD_RECT, WAREHOUSE_EXPAND_HAZARD_RECT),
         )
 
-    if "等级" in joined or "合成" in joined:
-        return WorkshopModalState(
-            is_open=True,
-            kind="recipe_tree",
-            top_v=top_v,
-            bot_v=bot_v,
-            summary_text=joined,
-            close_pt=(100.0, 180.0),
-            paid_hazard_rects=(WORKSHOP_DIAMOND_HAZARD_RECT,),
-        )
-
     return WorkshopModalState(
         is_open=True,
-        kind="unknown",
+        kind=modal_kind,
         top_v=top_v,
         bot_v=bot_v,
-        summary_text=joined,
-        close_pt=(100.0, 180.0),
+        summary_text=summary,
+        close_pt=HOMELAND_MODAL_OUTSIDE_SAFE_PT,
         paid_hazard_rects=(WORKSHOP_DIAMOND_HAZARD_RECT,),
     )
 
@@ -1007,7 +1030,7 @@ def inspect_workshop_frame(
     include_board: bool = True,
     include_orders: bool = True,
 ) -> WorkshopFrameSnapshot:
-    """单帧全量感知工坊双锚点、体力、家园币、完成按钮、飞币动画、模态弹窗、棋盘与前 3 订单。"""
+    """单帧全量感知工坊双锚点、工坊体力、家园币、完成按钮、飞币动画、模态弹窗、棋盘与前 3 订单。"""
     has_wh, has_sh = check_workshop_anchors(frame_bgr, ocr_roi_fn=ocr_roi_fn)
     in_workshop = has_wh and has_sh
     stamina = read_stamina(frame_bgr, ocr_roi_fn=ocr_roi_fn)

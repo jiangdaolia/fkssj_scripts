@@ -48,7 +48,10 @@ from backend.engine.modules.island._homeland_nav import (
     enter_homeland_workshop,
     withdraw_from_homeland_workshop,
 )
-from backend.engine.modules.island._homeland_safety import verify_workshop_frame
+from backend.engine.modules.island._homeland_safety import (
+    HomelandPhaseOutcome,
+    verify_workshop_frame,
+)
 from backend.engine.modules.island._homeland_templates import HomelandIconStore
 from backend.engine.modules.island._homeland_web_cache import HomelandCobwebCache
 from backend.engine.modules.island._supply_helpers import live_now_ms
@@ -79,20 +82,6 @@ class HomelandWorkshopSettings:
     use_coins: bool = False
     coin_level: int = 5
     buy_free: bool = True
-
-
-@dataclass(frozen=True)
-class HomelandPhaseOutcome:
-    """工坊单阶段（`#218` 每日免费 / `#219` 批量合成交单）结构化执行结果。"""
-
-    made_progress: bool = False
-    evidences: tuple[ActionEvidence, ...] = ()
-    preempted: bool = False
-    degraded_reason: str = ""
-    completed_cleanly: bool = True
-    summary: str = ""
-    latest_frame: CapturedFrame | None = None
-    metrics: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -312,25 +301,15 @@ class IslandHomelandWorkshopTask(BaseAutonomousTask):
         settings: HomelandWorkshopSettings,
         session: Mapping[str, Any],
     ) -> HomelandPhaseOutcome:
-        """`#218` 每日免费双账本（商店免费宝箱与购买体力免费 100 体力）及工坊奖励区取出阶段。"""
+        """`#218` 每日免费双账本（商店免费宝箱与购买体力免费 100 工坊体力）及工坊奖励区取出阶段。"""
         raise_if_interrupted(ctx)
         if self._daily_free_hook is not None:
             return await self._daily_free_hook(ctx, frame, settings, session)
-        res = await run_homeland_daily_free_phase(
+        return await run_homeland_daily_free_phase(
             ctx,
             frame=frame,
             buy_free=settings.buy_free,
             module_id=self._module_id,
-        )
-        return HomelandPhaseOutcome(
-            made_progress=res.made_progress,
-            evidences=res.evidences,
-            preempted=res.preempted,
-            degraded_reason=res.degraded_reason,
-            completed_cleanly=res.completed_cleanly,
-            summary=res.summary,
-            latest_frame=res.latest_frame,
-            metrics=res.metrics,
         )
 
     async def run_workshop_batch_phase(
@@ -347,23 +326,13 @@ class IslandHomelandWorkshopTask(BaseAutonomousTask):
             return await self._workshop_batch_hook(ctx, frame, settings, session)
         if self._icon_store is None:
             self._icon_store = HomelandIconStore()
-        res = await run_homeland_workshop_batch_phase(
+        return await run_homeland_workshop_batch_phase(
             ctx,
             frame=frame,
             settings=settings,
             icon_store=self._icon_store,
             cobweb_cache=self._cobweb_cache,
             timings=self._batch_timings,
-        )
-        return HomelandPhaseOutcome(
-            made_progress=res.made_progress,
-            evidences=res.evidences,
-            preempted=res.preempted,
-            degraded_reason=res.degraded_reason,
-            completed_cleanly=res.completed_cleanly,
-            summary=res.summary,
-            latest_frame=res.latest_frame,
-            metrics=res.metrics,
         )
 
     async def execute(
@@ -587,9 +556,13 @@ class IslandHomelandWorkshopTask(BaseAutonomousTask):
             )
 
         effective_summary = summary or (
-            "家园工坊本轮已完成，已进入 10 小时休眠周期"
-            if made_progress
-            else "家园工坊界面已验真，当前无可执行动作，已进入 10 小时休眠周期"
+            "家园工坊本轮未完整收尾（未提前推进 10 小时周期）"
+            if not completed_cleanly
+            else (
+                "家园工坊本轮已完成，已进入 10 小时休眠周期"
+                if made_progress
+                else "家园工坊界面已验真，当前无可执行动作，已进入 10 小时休眠周期"
+            )
         )
         ctx.set_module_output(
             HOMELAND_OUTPUT_KEY,

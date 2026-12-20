@@ -419,7 +419,7 @@ def test_recognize_orders_with_tray_shift_and_workshop_modal_free_vs_paid_separa
         ocr_roi_fn=lambda _i, _r, n="": stamina_ocr.get(n, []),
     )
     assert stamina_snap.modal.is_open is True
-    assert stamina_snap.modal.kind == "stamina"
+    assert stamina_snap.modal.kind == "buy_stamina"
     assert stamina_snap.modal.stamina_free_row is not None
     assert stamina_snap.modal.stamina_free_row.available is True
     assert stamina_snap.modal.stamina_free_row.amount == 100
@@ -702,7 +702,7 @@ def test_real_opencv_sanitized_live_fixture_replay_or_ci_synthetic_parity(
             ocr_roi_fn=make_transcript_ocr_fn("workshop_modal_stamina"),
         )
         assert snap_stam.modal.is_open is True
-        assert snap_stam.modal.kind == "stamina"
+        assert snap_stam.modal.kind == "buy_stamina"
         assert snap_stam.modal.stamina_free_row is not None
         assert snap_stam.modal.stamina_free_row.available is True
         assert snap_stam.modal.stamina_free_row.amount == 100
@@ -743,6 +743,38 @@ def test_real_opencv_sanitized_live_fixture_replay_or_ci_synthetic_parity(
     r2 = recognize_board(flying_frame, icon_store=icon_store, prev_board=r1.cells)
     assert r2.flying_coins_active is True
     assert r2.unknown_coords == []
+
+
+def test_classify_piece_kind_uses_authoritative_chains_catalog_for_all_five_systems() -> None:
+    """五体系全部 28 项生成器（含木工、珊瑚、鱼钩）无闪电冷却态均须归类 PRODUCER，且普通成品珊瑚手串不被误判。"""
+    from backend.engine.modules.island._homeland_chains import get_default_homeland_chains
+    from backend.engine.modules.island._homeland_vision import _classify_piece_kind
+
+    catalog = get_default_homeland_chains()
+    assert len(catalog.producer_names) >= 28
+
+    for producer_name in (
+        "扳手",
+        "工具箱",
+        "电钻",
+        "木工台",
+        "锯子",
+        "锤子",
+        "珊瑚礁",
+        "贝壳",
+        "珠宝盒",
+        "珍珠贝",
+        "鱼钩",
+        "海水过滤器",
+    ):
+        assert _classify_piece_kind(producer_name, has_lightning=False) == "PRODUCER", (
+            f"生成器 {producer_name!r} 无闪电冷却时不得被误归类为 NORMAL"
+        )
+
+    # 防御子串碰撞：普通成品「珊瑚手串」虽含「珊瑚」二字，无闪电时必须保持 NORMAL
+    assert _classify_piece_kind("珊瑚手串", has_lightning=False) == "NORMAL"
+    assert _classify_piece_kind("1级体力瓶", has_lightning=False) == "CONSUMABLE"
+    assert _classify_piece_kind("5级家园币", has_lightning=False) == "CONSUMABLE"
 
 
 def test_ci_fallback_path_runs_with_zero_skips_when_live_fixtures_absent(

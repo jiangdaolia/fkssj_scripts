@@ -20,6 +20,7 @@ from backend.engine.core.context import CycleContext
 from backend.engine.core.contracts import EntryVerificationResult
 from backend.engine.modules.island._homeland_safety import (
     ALL_HOMELAND_MODAL_KINDS,
+    HOMELAND_MODAL_OUTSIDE_SAFE_PT,
     clear_homeland_hazards,
     homeland_context_click,
     verify_workshop_frame,
@@ -60,8 +61,6 @@ SHELTER_ENTER_WORKSHOP_PT: tuple[float, float] = (860.0, 1565.0)
 # 工坊右下「庇护所」按钮中心（经强上下文证明点击）及右侧零黑名单回退安全点
 HOMELAND_SHELTER_EXIT_PT: tuple[float, float] = (798.0, 1565.0)
 HOMELAND_WORKSHOP_EXIT_SAFE_PT: tuple[float, float] = (860.0, 1565.0)
-# 工坊模态外安全暗区点击点（避开全部 10 类黑名单与工坊 Layer A 禁区）
-HOMELAND_MODAL_OUTSIDE_SAFE_PT: tuple[float, float] = (100.0, 180.0)
 # 基地非模态气泡收起安全点
 BASE_SAFE_DISMISS_PT: tuple[float, float] = (447.0, 320.0)
 
