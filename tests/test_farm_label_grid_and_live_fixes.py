@@ -54,6 +54,8 @@ from backend.engine.modules.island.farm import (
     FarmHarvestTask,
     FarmReplantTask,
     IslandFarmModule,
+    _FARM_SKIP_GATE_KEY,
+    _are_all_unlocked_crops_physically_full,
     _ensure_farm_camera_pan,
     _ensure_stage1_camera_reset_farm,
 )
@@ -693,3 +695,237 @@ def test_live_bug_regressions_manifest_camera_invalidation_and_factory_guards() 
     assert "test_direct:direct_pivot_dismiss" in direct_labels
     assert "test_direct:open_direct_building" in direct_labels
     assert not any("factory_prev_arrow" in lbl for lbl in direct_labels)
+
+
+# ---------------------------------------------------------------------------
+# 4. 第 1 块农田检测到全部已解锁作物物理满仓时立即停止巡检
+# ---------------------------------------------------------------------------
+
+
+def test_are_all_unlocked_crops_physically_full_boundaries() -> None:
+    """校验全品种物理满仓判定的正反例与 OCR 漏读防误停守卫。"""
+    assert (
+        _are_all_unlocked_crops_physically_full({}, {}, dynamic_crop_cap=250)
+        is False
+    )
+    # 全部达到动态上限
+    assert (
+        _are_all_unlocked_crops_physically_full(
+            {"小麦": 250, "玉米": 255},
+            {"小麦": False, "玉米": True},
+            dynamic_crop_cap=250,
+        )
+        is True
+    )
+    # 任一品种未满仓（物理 < 250 且无红条）
+    assert (
+        _are_all_unlocked_crops_physically_full(
+            {"小麦": 240, "玉米": 255},
+            {"小麦": False, "玉米": True},
+            dynamic_crop_cap=250,
+        )
+        is False
+    )
+    # 物理数低于上限但全部命中左上角红条满仓
+    assert (
+        _are_all_unlocked_crops_physically_full(
+            {"小麦": 200, "玉米": 200},
+            {"小麦": True, "玉米": True},
+            dynamic_crop_cap=250,
+        )
+        is True
+    )
+    # 已知选种厂解锁清单中存在 OCR 漏读品种时保守不早停
+    assert (
+        _are_all_unlocked_crops_physically_full(
+            {"小麦": 250, "玉米": 255},
+            {"小麦": True, "玉米": True},
+            dynamic_crop_cap=250,
+            unlocked_seeds=("小麦种子", "玉米种子", "土豆种子"),
+        )
+        is False
+    )
+    # 全部已解锁品种都被覆盖且满仓
+    assert (
+        _are_all_unlocked_crops_physically_full(
+            {"小麦": 250, "玉米": 255, "土豆": 251},
+            {"小麦": False, "玉米": True, "土豆": True},
+            dynamic_crop_cap=250,
+            unlocked_seeds=("小麦种子", "玉米种子", "土豆种子"),
+        )
+        is True
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("plot1_state", ["empty", "mature", "growing"])
+async def test_lattice_harvest_stops_at_plot1_when_all_unlocked_crops_full(
+    plot1_state: str,
+) -> None:
+    """检查第 1 块农田（空地/熟田/生长中）时若全部已解锁作物物理满仓，
+    必须立即关闭面板并停止巡检，不再点击 2 号及后续农田，也不误标全田生长门控；
+    同波次后续 replant 零点击短路。"""
+    tpl_store = VisionTemplateStore()
+    hud_img = synthesize_clean_hud_frame(tpl_store)
+    panel_img = np.full((1674, 894, 3), 235, dtype=np.uint8)
+    reg = ModuleRegistry([IslandFarmModule(), IslandFactoryModule()])
+    harness = build_contract_offline_context(
+        frames=[("hud", hud_img)],
+        registry=reg,
+        template_store=tpl_store,
+        desired_config=_auto_farm_cfg(),
+    )
+    harness.ctx.set_module_output("_farm_force_lattice_walk", True)
+
+    fac_snap = {
+        "factories": {
+            "选种厂": {
+                "stock": {"小麦种子": 20, "玉米种子": 20},
+                "stock_cap": 50,
+            }
+        },
+        "stock_cap_by_building": {"选种厂": 50},
+        "unlocked_items_by_building": {
+            "选种厂": ("小麦种子", "玉米种子"),
+        },
+    }
+    harness.ctx.fact_store.set_fact(
+        FACT_FACTORY_SNAPSHOT,
+        fac_snap,
+        scope=FactScope.WAVE,
+        producer_task_id="island.factory:produce",
+        observed_at_ms=1000,
+        day_key=harness.ctx.day_key,
+        epoch=harness.ctx.epoch,
+    )
+
+    sim: dict[str, Any] = {"screen": "hud", "centered_plot": 0}
+    recorded_clicks: list[tuple[float, float, str]] = []
+    recorded_drags: list[tuple[tuple[float, float], tuple[float, float], str]] = []
+    cap_seq = {"n": 0}
+    orig_click = harness.bundle.ports.input_driver.click
+    orig_drag = harness.bundle.ports.input_driver.drag
+
+    def _sim_click(x: float, y: float, *, label: str = "", **kw: Any) -> None:
+        recorded_clicks.append((x, y, label))
+        orig_click(x, y, label=label, **kw)
+        if "equip_camera_reset" in label or "equip_reset_back" in label:
+            sim["screen"] = "hud"
+            sim["centered_plot"] = 0
+        elif (
+            abs(x - FARM_PLOT1_ANCHOR_PT[0]) <= 2.0
+            and abs(y - FARM_PLOT1_ANCHOR_PT[1]) <= 2.0
+        ):
+            sim["centered_plot"] = 1
+            sim["screen"] = "plot_panel"
+        elif (
+            abs(x - FARM_NEIGHBOR_SW_PT[0]) <= 2.0
+            and abs(y - FARM_NEIGHBOR_SW_PT[1]) <= 2.0
+        ):
+            sim["centered_plot"] += 1
+            sim["screen"] = "plot_panel"
+        elif (
+            abs(x - FARM_NEIGHBOR_NW_PT[0]) <= 2.0
+            and abs(y - FARM_NEIGHBOR_NW_PT[1]) <= 2.0
+        ):
+            sim["centered_plot"] += FARM_PLOTS_PER_COLUMN
+            sim["screen"] = "plot_panel"
+        elif "close" in label or "dismiss" in label:
+            sim["screen"] = "hud"
+
+    def _sim_drag(
+        sx: float, sy: float, ex: float, ey: float, *, label: str = "", **kw: Any
+    ) -> None:
+        recorded_drags.append(((sx, sy), (ex, ey), label))
+        orig_drag(sx, sy, ex, ey, label=label, **kw)
+
+    def _sim_capture() -> Any:
+        cap_seq["n"] += 1
+        base = harness.bundle.window._frames[0]
+        img = hud_img if sim["screen"] == "hud" else panel_img
+        return type(base)(
+            frame_bgr=img,
+            timestamp_s=float(cap_seq["n"]),
+            frame_id=f"full_stop_{cap_seq['n']}_{sim['screen']}_p{sim['centered_plot']}",
+            geometry=base.geometry,
+            sidebar_expanded=False,
+        )
+
+    def _sim_ocr_roi(
+        _frame_bgr: np.ndarray, roi: tuple[int, int, int, int], **_kw: Any
+    ) -> list[OcrLine]:
+        if sim["screen"] == "hud":
+            return []
+        if roi == (40, 225, 160, 520):  # FARM_TOPLEFT_CROP_BAR_ROI
+            return [
+                OcrLine(text="250", bbox=(18, 12, 56, 30), confidence=0.98),
+                OcrLine(text="255", bbox=(18, 52, 56, 70), confidence=0.98),
+            ]
+        if roi == (180, 1200, 720, 1275):  # FARM_PROMPT_ROI
+            if plot1_state == "mature":
+                return [
+                    OcrLine(
+                        text="收割:拖动镰刀到选中的农田",
+                        bbox=(80, 15, 420, 48),
+                        confidence=0.98,
+                    )
+                ]
+            return [
+                OcrLine(
+                    text="种植:拖动种子到选中的农田",
+                    bbox=(80, 15, 420, 48),
+                    confidence=0.98,
+                )
+            ]
+        if roi == FARM_HEADER_ROI and plot1_state == "growing":
+            return [
+                OcrLine(text="小麦", bbox=(200, 10, 320, 50), confidence=0.98),
+                OcrLine(text="15分00秒", bbox=(200, 60, 320, 90), confidence=0.98),
+                OcrLine(text="加速", bbox=(200, 260, 300, 300), confidence=0.98),
+            ]
+        return []
+
+    harness.bundle.ports.input_driver.click = _sim_click  # type: ignore[method-assign]
+    harness.bundle.ports.input_driver.drag = _sim_drag  # type: ignore[method-assign]
+    harness.bundle.ports.window.capture_frame = _sim_capture  # type: ignore[method-assign]
+    harness.bundle.ports.vision.ocr_roi = _sim_ocr_roi  # type: ignore[method-assign]
+
+    harvest_task = FarmHarvestTask()
+    h_entry = await harvest_task.enter(harness.ctx)
+    assert h_entry.verified is True
+    assert h_entry.ocr_summary == f"farm_lattice_plot1:{plot1_state}"
+
+    h_draft = await harvest_task.execute(harness.ctx, entry=h_entry)
+    assert h_draft.verified_noop is True
+    assert h_draft.claimed_made_progress is False
+    assert "第1块农田" in h_draft.verified_noop_reason and "满仓" in h_draft.verified_noop_reason
+
+    # 绝不步进到 2 号及后续农田，绝不换排，绝不白拖镰刀或种子
+    click_labels = [lbl for _, _, lbl in recorded_clicks]
+    assert "task:farm_harvest:col0:plot_1" in click_labels
+    assert not any("plot_2" in lbl or "col1" in lbl or "nw_" in lbl for lbl in click_labels)
+    assert recorded_drags == []
+    assert sim["screen"] == "hud"
+
+    # 前置事实与账本正常写入最新作物库存，且不误标全田生长跳过门控
+    fact_rec = harness.ctx.fact_store.get_fact(FACT_FARM_PLOTS)
+    snap = harness.ctx.fact_store.get_value(FACT_FARM_PLOTS)
+    assert fact_rec is not None and snap is not None
+    assert fact_rec.meta["allCropsFullEarlyStop"] is True
+    assert fact_rec.meta["discoveredUnlockedPlots"] == 1
+    assert snap.crop_stock == {"小麦": 250, "玉米": 255}
+    skip_gate = harness.ctx.get_module_output(_FARM_SKIP_GATE_KEY)
+    assert isinstance(skip_gate, dict)
+    assert skip_gate["all_plots_known_growing"] is False
+
+    # 同波次 replant 零点击短路，绝不二次进场补探托盘
+    recorded_clicks.clear()
+    recorded_drags.clear()
+    replant_task = FarmReplantTask()
+    r_entry = await replant_task.enter(harness.ctx)
+    assert r_entry.verified is True
+    assert r_entry.ocr_summary == "farm_replant_short_circuit"
+    r_draft = await replant_task.execute(harness.ctx, entry=r_entry)
+    assert r_draft.verified_noop is True
+    assert recorded_clicks == []
+    assert recorded_drags == []

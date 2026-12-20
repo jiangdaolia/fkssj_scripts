@@ -31,8 +31,13 @@ from backend.engine.modules.island._museum_vision import (
     clamp_safe_lower_button_point,
     compute_next_museum_due_ms,
     find_ocr_button_center,
+    pan_to_museum_building,
     parse_countdown_seconds,
     parse_form_team_supplies_sufficient,
+)
+from backend.engine.modules.island._supply_helpers import (
+    _FARM_CAMERA_PAN_DONE_KEY,
+    _STAGE1_CAMERA_RESET_KEY,
 )
 from backend.engine.modules.island.museum import (
     MUSEUM_EXPLORE_TASK_ID,
@@ -1532,3 +1537,28 @@ async def test_museum_failed_claim_does_not_misclassify_as_slots_unrecognized() 
     assert isinstance(out, MuseumExploreResult)
     assert out.claimed_count == 0
     assert out.slots_unrecognized is False
+
+
+def test_pan_to_museum_building_invalidates_stage1_camera_reset_cache() -> None:
+    """博物馆平移偏离装备厂视口后（含中途异常中断），必须清零阶段 1 镜头复位与农田平移缓存标记。"""
+    _unit, _reg, harness, _state = _build_museum_harness(mode="all_exploring")
+    harness.ctx.set_module_output(_STAGE1_CAMERA_RESET_KEY, True)
+    harness.ctx.set_module_output(_FARM_CAMERA_PAN_DONE_KEY, True)
+
+    pan_to_museum_building(harness.ctx, settle_s=0.0)
+    assert harness.ctx.get_module_output(_STAGE1_CAMERA_RESET_KEY) is False
+    assert harness.ctx.get_module_output(_FARM_CAMERA_PAN_DONE_KEY) is False
+
+    # 中途拖拽抛异常时 finally 仍必须清零缓存，防止遗留脏复位状态
+    harness.ctx.set_module_output(_STAGE1_CAMERA_RESET_KEY, True)
+    harness.ctx.set_module_output(_FARM_CAMERA_PAN_DONE_KEY, True)
+
+    def _boom_drag(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("interrupted mid pan")
+
+    harness.bundle.ports.input_driver.drag = _boom_drag  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="interrupted mid pan"):
+        pan_to_museum_building(harness.ctx, settle_s=0.0)
+    assert harness.ctx.get_module_output(_STAGE1_CAMERA_RESET_KEY) is False
+    assert harness.ctx.get_module_output(_FARM_CAMERA_PAN_DONE_KEY) is False
+

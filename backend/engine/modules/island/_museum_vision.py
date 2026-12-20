@@ -14,6 +14,7 @@ import cv2
 import numpy as np
 
 from backend.engine.core.context import TaskExecutionContext
+from backend.engine.modules.island._supply_helpers import invalidate_stage1_camera_reset
 from backend.engine.modules.island._vision_helpers import (
     RED_BACK_PT,
     capture_frame,
@@ -676,19 +677,23 @@ def find_ocr_button_center(
 
 def pan_to_museum_building(ctx: TaskExecutionContext, *, settle_s: float) -> CapturedFrame:
     """从装备厂中心视口向南偏东平移两次，将博物馆建筑置于屏幕中央安全区。"""
-    for idx in range(MUSEUM_PAN_DRAG_COUNT):
-        raise_if_interrupted(ctx)
-        safe_drag(
-            ctx,
-            MUSEUM_PAN_START_PT[0],
-            MUSEUM_PAN_START_PT[1],
-            MUSEUM_PAN_END_PT[0],
-            MUSEUM_PAN_END_PT[1],
-            label=f"museum:pan_to_building_{idx + 1}",
-            duration_s=0.45 if settle_s > 0.0 else 0.0,
-            steps=10 if settle_s > 0.0 else 1,
-            settle_s=max(0.35, settle_s) if settle_s > 0.0 else 0.0,
-        )
+    try:
+        for idx in range(MUSEUM_PAN_DRAG_COUNT):
+            raise_if_interrupted(ctx)
+            safe_drag(
+                ctx,
+                MUSEUM_PAN_START_PT[0],
+                MUSEUM_PAN_START_PT[1],
+                MUSEUM_PAN_END_PT[0],
+                MUSEUM_PAN_END_PT[1],
+                label=f"museum:pan_to_building_{idx + 1}",
+                duration_s=0.45 if settle_s > 0.0 else 0.0,
+                steps=10 if settle_s > 0.0 else 1,
+                settle_s=max(0.35, settle_s) if settle_s > 0.0 else 0.0,
+            )
+    finally:
+        # 地图视口已从装备厂基准位拖向博物馆，必须清零镜头复位标记（即使中途抢占/中断也不留脏缓存）
+        invalidate_stage1_camera_reset(ctx)
     return capture_frame(ctx)
 
 
