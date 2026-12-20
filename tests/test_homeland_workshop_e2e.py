@@ -1,4 +1,4 @@
-"""家园工坊端到端无钻闭环六端口离线回放与契约测试（Spec #214 / Issue #219 / ADR-0028）。
+"""家园工坊端到端无钻闭环六端口离线回放与契约测试（Spec #214 / Issue #219 / ADR-0032）。
 
 严格站在六端口（PlatformPorts）公共边界测试，不 mock 任何内部协作函数：
 - 全程走真实 `OpenCVVisionPipeline`、`HumanizedInputDriver`、`HomelandIconStore`、`recognize_board`、

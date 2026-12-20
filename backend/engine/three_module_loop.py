@@ -64,7 +64,7 @@ REWARDED_AD_ALLOWED_MODULE_IDS: tuple[str, ...] = (
 # 博物馆 4 小时循环探宝派遣模块：受 `island.museum.enabled` 与 4h/返航倒计时持久化冷却门控
 MUSEUM_ALLOWED_MODULE_IDS: tuple[str, ...] = ("island.museum",)
 
-# 家园工坊 10 小时固定持久化周期模块（ADR-0028）：受 `island.homeland.enabled && workshop.enabled` 与 10h 持久化冷却门控
+# 家园工坊 10 小时固定持久化周期模块（ADR-0032）：受 `island.homeland.enabled && workshop.enabled` 与 10h 持久化冷却门控
 HOMELAND_ALLOWED_MODULE_IDS: tuple[str, ...] = ("island.homeland",)
 
 # 英雄 & 藏品纯免费倒计时领取模块：受各自纯免费开关与实测倒计时持久化冷却门控（Issue #196）

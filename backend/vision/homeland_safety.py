@@ -1,4 +1,4 @@
-"""家园工坊强上下文视觉验真与专属 Layer A 硬禁区签发 Mixin（ADR-0013 / ADR-0028，Issue #215）。
+"""家园工坊强上下文视觉验真与专属 Layer A 硬禁区签发 Mixin（ADR-0013 / ADR-0032，Issue #215）。
 
 由 `OpenCVVisionPipeline` 以 mixin 形式承载，确保 `homeland_workshop` 强上下文证明
 **仅能**由视觉管线基于当前实时帧正交双锚点（左下「仓库」+ 右下「庇护所」且非基地 `clean_hud` / 非缺货弹窗）
@@ -38,7 +38,7 @@ if TYPE_CHECKING:  # pragma: no cover - 仅类型提示
     from backend.vision.ports import HudAnchorCheckResult, OcrLine
 
 # ---------------------------------------------------------------------------
-# 工坊正交锚点与模态检测 ROI（894×1674 基准，实测对齐 ADR-0028）
+# 工坊正交锚点与模态检测 ROI（894×1674 基准，实测对齐 ADR-0032）
 # ---------------------------------------------------------------------------
 
 HOMELAND_WAREHOUSE_ANCHOR_ROI: tuple[int, int, int, int] = (15, 1550, 130, 1645)

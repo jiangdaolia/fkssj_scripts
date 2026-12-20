@@ -1,4 +1,4 @@
-"""家园工坊自治调度模块骨架与 10 小时持久化周期（`island.homeland`，ADR-0028 / Issue #215）。
+"""家园工坊自治调度模块骨架与 10 小时持久化周期（`island.homeland`，ADR-0032 / Issue #215）。
 
 职责边界：
 - 注册薄宿主 `IslandHomelandModule(module_id="island.homeland", capability_status="partial", target_card="建筑")`，
