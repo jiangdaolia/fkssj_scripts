@@ -95,6 +95,7 @@ from backend.engine.three_module_loop import (
     FREE_RECRUIT_ALLOWED_MODULE_IDS,
     MUSEUM_ALLOWED_MODULE_IDS,
     REWARDED_AD_ALLOWED_MODULE_IDS,
+    STAGE_AFK_ALLOWED_TASK_IDS,
     build_single_module_loop_policy,
     compute_factory_independent_wake_at_ms,
     compute_farm_independent_wake_at_ms,
@@ -104,6 +105,7 @@ from backend.engine.three_module_loop import (
     resolve_earliest_factory_claim_ms as resolve_three_module_factory_claim_ms,
     resolve_earliest_farm_mature_ms,
     resolve_earliest_free_recruit_due_ms,
+    resolve_earliest_idle_chest_due_ms,
     resolve_earliest_museum_due_ms,
 )
 from backend.store.database import EngineWindowConflictError
@@ -167,16 +169,19 @@ class RealSchedulerConfig:
         include_rewarded_ad: bool = False,
         include_museum: bool = False,
         include_free_recruit: bool = False,
+        include_stage_afk: bool = False,
         gather_trigger_ratio_threshold: float | None = DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD,
         independent_module_loops: bool = True,
         **kwargs: Any,
     ) -> "RealSchedulerConfig":
-        """构造单模块独立循环配置（农场独立循环 + 工厂独立循环 + 工厂后置 `< 80%` 低水位补采，ADR-0024）。
+        """构造单模块独立循环配置（农场独立循环 + 工厂独立循环 + 工厂后置 `< 80%` 低水位补采，ADR-0024 / ADR-0025）。
 
         当 `include_rewarded_ad=True`（控制台默认模式）时，额外放行 5 个常驻激励广告模块，
         其执行受控制台开关 `welfare.rewardedAd.enabled` 与每日 `FinishScope.DAILY` 持久化门控；
         当 `include_museum=True` 时，额外放行博物馆 4 小时探宝派遣模块（受 `island.museum.enabled` 与冷却门控）；
-        当 `include_free_recruit=True` 时，额外放行英雄/藏品纯免费倒计时模块（受各自纯免费开关与实测倒计时冷却门控）。
+        当 `include_free_recruit=True` 时，额外放行英雄/藏品纯免费倒计时模块（受各自纯免费开关与实测倒计时冷却门控）；
+        当 `include_stage_afk=True` 时，按任务级白名单精准放行 `welfare.daily:idle_chest`（主线闯关 5h±20% 免费挂机奖励，
+        绝不连带放开晚间任务或兑换码）。
         """
         extra_allowed: list[str] = []
         if include_rewarded_ad:
@@ -185,10 +190,14 @@ class RealSchedulerConfig:
             extra_allowed.extend(MUSEUM_ALLOWED_MODULE_IDS)
         if include_free_recruit:
             extra_allowed.extend(FREE_RECRUIT_ALLOWED_MODULE_IDS)
+        extra_tasks: list[str] = []
+        if include_stage_afk:
+            extra_tasks.extend(STAGE_AFK_ALLOWED_TASK_IDS)
         return cls(
             cycle_loop_policy=build_single_module_loop_policy(
                 fallback_cooldown_s=fallback_cooldown_s,
                 extra_allowed_module_ids=tuple(extra_allowed),
+                extra_allowed_task_ids=tuple(extra_tasks),
                 gather_trigger_ratio_threshold=gather_trigger_ratio_threshold,
                 independent_module_loops=independent_module_loops,
             ),
@@ -205,6 +214,7 @@ class RealSchedulerConfig:
         include_rewarded_ad: bool = False,
         include_museum: bool = False,
         include_free_recruit: bool = False,
+        include_stage_afk: bool = False,
         gather_trigger_ratio_threshold: float | None = DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD,
         independent_module_loops: bool = True,
         **kwargs: Any,
@@ -216,6 +226,7 @@ class RealSchedulerConfig:
             include_rewarded_ad=include_rewarded_ad,
             include_museum=include_museum,
             include_free_recruit=include_free_recruit,
+            include_stage_afk=include_stage_afk,
             gather_trigger_ratio_threshold=gather_trigger_ratio_threshold,
             independent_module_loops=independent_module_loops,
             **kwargs,
@@ -947,6 +958,40 @@ class RealExecutionEngine:
             allowed_module_ids=allowed,
         )
 
+    def _resolve_idle_chest_earliest_due_ms(
+        self, session: _RealAccountSession, *, now_ms: int
+    ) -> int | None:
+        policy = self._scheduler_config.cycle_loop_policy
+        if policy is not None and not policy.is_task_allowed(
+            "welfare.daily", "welfare.daily:idle_chest"
+        ):
+            return None
+        ctx = session.modular_ctx
+        rt_state = (
+            ctx.runtime_state
+            if ctx is not None and isinstance(ctx.runtime_state, Mapping)
+            else None
+        )
+        if isinstance(rt_state, Mapping):
+            paused = {
+                str(x).strip()
+                for x in (rt_state.get("pausedTasks") or [])
+                if str(x).strip()
+            }
+            if "welfare.daily:idle_chest" in paused:
+                return None
+        if (
+            session.safety is not None
+            and session.safety.degradation.is_task_degraded("welfare.daily:idle_chest")
+        ):
+            return None
+        return resolve_earliest_idle_chest_due_ms(
+            ctx,
+            runtime_state=rt_state,
+            desired_config=session.desired_config,
+            now_ms=now_ms,
+        )
+
     def _resolve_independent_group_wake_ms(
         self,
         session: _RealAccountSession,
@@ -1038,6 +1083,11 @@ class RealExecutionEngine:
                 and int(earliest_free_recruit_ms) > now_ms
             ):
                 candidates.append(int(earliest_free_recruit_ms))
+            earliest_idle_chest_ms = self._resolve_idle_chest_earliest_due_ms(
+                session, now_ms=now_ms
+            )
+            if earliest_idle_chest_ms is not None and int(earliest_idle_chest_ms) > now_ms:
+                candidates.append(int(earliest_idle_chest_ms))
             if candidates:
                 t_regular = min(candidates)
             else:
@@ -1108,6 +1158,9 @@ class RealExecutionEngine:
             earliest_free_recruit_ms = self._resolve_free_recruit_earliest_due_ms(
                 session, now_ms=now_ms
             )
+            earliest_idle_chest_ms = self._resolve_idle_chest_earliest_due_ms(
+                session, now_ms=now_ms
+            )
             next_wake_at, _source = compute_shortest_production_wake_at_ms(
                 now_ms=now_ms,
                 earliest_production_ms=earliest_factory_ms,
@@ -1118,6 +1171,7 @@ class RealExecutionEngine:
                 factory_min_next_visit_at_ms=factory_min_next_visit_ms,
                 earliest_museum_ms=earliest_museum_ms,
                 earliest_free_recruit_ms=earliest_free_recruit_ms,
+                earliest_idle_chest_ms=earliest_idle_chest_ms,
             )
             t_regular = next_wake_at
             wake_kind = "regular"

@@ -70,6 +70,9 @@ FREE_RECRUIT_ALLOWED_MODULE_IDS: tuple[str, ...] = (
     "antique.recruit",
 )
 
+# 主线闯关免费挂机奖励（5h±20% 固定周期冷却）：精准按任务级白名单放行，绝不顺带放开晚间任务或兑换码
+STAGE_AFK_ALLOWED_TASK_IDS: tuple[str, ...] = ("welfare.daily:idle_chest",)
+
 THREE_MODULE_WITH_REWARDED_AD_ALLOWED_MODULE_IDS: tuple[str, ...] = (
     *THREE_MODULE_ALLOWED_MODULE_IDS,
     *REWARDED_AD_ALLOWED_MODULE_IDS,
@@ -111,21 +114,29 @@ def build_single_module_loop_policy(
     *,
     fallback_cooldown_s: float = DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S,
     extra_allowed_module_ids: Sequence[str] = (),
+    extra_allowed_task_ids: Sequence[str] = (),
     gather_trigger_ratio_threshold: float | None = DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD,
     independent_module_loops: bool = True,
 ) -> CycleLoopPolicy:
     """构造单模块独立循环策略（农场独立循环 + 工厂独立循环 + 工厂后置 `< 80%` 低水位补采，ADR-0024）。
 
-    `extra_allowed_module_ids` 为空时严格保持基础经济模块白名单；若显式传入附加模块（例如
-    `REWARDED_AD_ALLOWED_MODULE_IDS`、`MUSEUM_ALLOWED_MODULE_IDS`），这些模块同样作为各自独立的定时/每日单模块运行。
+    `extra_allowed_module_ids` / `extra_allowed_task_ids` 为空时严格保持基础经济模块白名单；若显式传入附加模块或任务
+    （例如 `REWARDED_AD_ALLOWED_MODULE_IDS`、`MUSEUM_ALLOWED_MODULE_IDS`、`STAGE_AFK_ALLOWED_TASK_IDS`），
+    这些单元同样作为各自独立的定时/每日任务运行。
     """
     allowed: list[str] = list(THREE_MODULE_ALLOWED_MODULE_IDS)
     for raw_id in extra_allowed_module_ids:
         clean_id = str(raw_id or "").strip()
         if clean_id and clean_id not in allowed:
             allowed.append(clean_id)
+    allowed_tasks: list[str] = []
+    for raw_tid in extra_allowed_task_ids:
+        clean_tid = str(raw_tid or "").strip()
+        if clean_tid and clean_tid not in allowed_tasks:
+            allowed_tasks.append(clean_tid)
     return CycleLoopPolicy(
         allowed_module_ids=tuple(allowed),
+        allowed_task_ids=tuple(allowed_tasks),
         ordered_task_stages=THREE_MODULE_ORDERED_STAGES,
         fallback_cooldown_s=max(1.0, float(fallback_cooldown_s)),
         use_shortest_production_wakeup=True,
@@ -146,6 +157,7 @@ def build_three_module_loop_policy(
     *,
     fallback_cooldown_s: float = DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S,
     extra_allowed_module_ids: Sequence[str] = (),
+    extra_allowed_task_ids: Sequence[str] = (),
     gather_trigger_ratio_threshold: float | None = DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD,
     independent_module_loops: bool = True,
 ) -> CycleLoopPolicy:
@@ -153,6 +165,7 @@ def build_three_module_loop_policy(
     return build_single_module_loop_policy(
         fallback_cooldown_s=fallback_cooldown_s,
         extra_allowed_module_ids=extra_allowed_module_ids,
+        extra_allowed_task_ids=extra_allowed_task_ids,
         gather_trigger_ratio_threshold=gather_trigger_ratio_threshold,
         independent_module_loops=independent_module_loops,
     )
@@ -391,6 +404,53 @@ def resolve_earliest_free_recruit_due_ms(
     return min(candidates)
 
 
+def resolve_earliest_idle_chest_due_ms(
+    ctx: CycleContext | None,
+    *,
+    runtime_state: Mapping[str, Any] | None = None,
+    desired_config: Mapping[str, Any] | None = None,
+    now_ms: int | None = None,
+) -> int | None:
+    """读取主线闯关挂机奖励（`welfare.daily:idle_chest`，5h±20% 冷却）下一次计划唤醒时间戳；仅在开关开启时生效。"""
+    cfg = desired_config
+    if cfg is None and ctx is not None and isinstance(ctx.desired_config, Mapping):
+        cfg = ctx.desired_config
+    if isinstance(cfg, Mapping):
+        battle_cfg = cfg.get("battle")
+        stage_cfg = battle_cfg.get("stage") if isinstance(battle_cfg, Mapping) else None
+        afk_cfg = stage_cfg.get("afk") if isinstance(stage_cfg, Mapping) else None
+        welfare_cfg = cfg.get("welfare")
+        afk_on = isinstance(afk_cfg, Mapping) and bool(afk_cfg.get("enabled", False))
+        other_on = isinstance(welfare_cfg, Mapping) and bool(welfare_cfg.get("otherRewards", False))
+        if not (afk_on or other_on):
+            return None
+
+    candidates: list[int] = []
+    if ctx is not None:
+        raw_out = ctx.get_module_output("welfare.daily")
+        idle_out = getattr(raw_out, "idle_chest", None)
+        due_out = _extract_positive_int(getattr(idle_out, "next_due_at_ms", None))
+        if due_out is not None:
+            candidates.append(due_out)
+
+    rt_map = runtime_state
+    if rt_map is None and ctx is not None and isinstance(ctx.runtime_state, Mapping):
+        rt_map = ctx.runtime_state
+    if isinstance(rt_map, Mapping):
+        rt_due = _extract_positive_int(rt_map.get("idleChestNextDueAt"))
+        if rt_due is not None:
+            candidates.append(rt_due)
+
+    if not candidates:
+        return None
+    if now_ms is not None:
+        future = [ts for ts in candidates if ts > int(now_ms)]
+        if future:
+            return min(future)
+        return None
+    return min(candidates)
+
+
 def compute_shortest_production_wake_at_ms(
     *,
     now_ms: int,
@@ -403,6 +463,7 @@ def compute_shortest_production_wake_at_ms(
     factory_min_next_visit_at_ms: int | None = None,
     earliest_museum_ms: int | None = None,
     earliest_free_recruit_ms: int | None = None,
+    earliest_idle_chest_ms: int | None = None,
 ) -> tuple[int, str]:
     """根据工厂最短剩余生成时间（含最低 5 分钟循环底线）、农田独立成熟唤醒（第 1 波成熟 + 2 分钟）与保底时长计算下次循环唤醒时刻。
 
@@ -458,6 +519,11 @@ def compute_shortest_production_wake_at_ms(
         recruit_target_ms = int(earliest_free_recruit_ms)
         if recruit_target_ms > now_i:
             candidates.append((recruit_target_ms, "free_recruit_due"))
+
+    if earliest_idle_chest_ms is not None and not isinstance(earliest_idle_chest_ms, bool):
+        idle_target_ms = int(earliest_idle_chest_ms)
+        if idle_target_ms > now_i:
+            candidates.append((idle_target_ms, "idle_chest_due"))
 
     if not candidates:
         return fallback_ms, "fallback_5m"
@@ -566,6 +632,7 @@ __all__ = [
     "MUSEUM_ALLOWED_MODULE_IDS",
     "REWARDED_AD_ALLOWED_MODULE_IDS",
     "SINGLE_MODULE_LOOP_GROUPS",
+    "STAGE_AFK_ALLOWED_TASK_IDS",
     "THREE_MODULE_ALLOWED_MODULE_IDS",
     "THREE_MODULE_ORDERED_STAGES",
     "THREE_MODULE_WITH_REWARDED_AD_ALLOWED_MODULE_IDS",
@@ -579,5 +646,6 @@ __all__ = [
     "resolve_earliest_factory_claim_ms",
     "resolve_earliest_farm_mature_ms",
     "resolve_earliest_free_recruit_due_ms",
+    "resolve_earliest_idle_chest_due_ms",
     "resolve_earliest_museum_due_ms",
 ]

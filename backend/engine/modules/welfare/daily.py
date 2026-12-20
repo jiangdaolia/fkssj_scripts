@@ -42,9 +42,25 @@ from backend.engine.core.contracts import (
     WithdrawReason,
 )
 from backend.engine.mock_engine import SHANGHAI_TZ, format_shanghai_day
+from backend.engine.modules.battle._stage_afk_common import (
+    HANGUP_CLOSE_X_PT,
+    HANGUP_CONGRATS_DISMISS_PT as CONGRATS_DISMISS_PT,
+    HANGUP_CONGRATS_KEYWORDS as _STAGE_AFK_CONGRATS_KEYWORDS,
+    HANGUP_CONGRATS_OVERLAY_ROI as IDLE_CHEST_CONGRATS_ROI,
+    HANGUP_FREE_CLAIM_BTN_PT as IDLE_CHEST_CLAIM_PT,
+    HANGUP_MODAL_FULL_ROI as IDLE_CHEST_MODAL_ROI,
+    HANGUP_TIMER_ROI as IDLE_CHEST_TIMER_ROI,
+    RED_BACK_PT,
+    STAGE_BOTTOM_TAB_PT,
+    STAGE_HANGUP_TV_PT as IDLE_CHEST_TV_PT,
+    is_hangup_title_verified as _is_hangup_title_verified,
+    parse_hangup_timer_seconds as _parse_hangup_timer_seconds,
+    strip_hangup_timer_text as _strip_hangup_timer_text,
+    wait_for_hangup_modal as _wait_for_hangup_modal,
+    withdraw_from_stage_hangup_modal as _withdraw_from_stage_hangup_modal,
+)
 from backend.engine.modules.island._vision_helpers import (
     capture_frame,
-    click_verified_modal_control,
     frame_mad as _frame_mad,
     is_clean_hud_frame as _is_clean_hud,
     match_ui_anchor as _match_anchor,
@@ -73,16 +89,7 @@ FIVE_HOUR_BASE_MS = 5 * 3600 * 1000
 FIVE_HOUR_JITTER_RATIO = 0.20
 EVENING_TASKS_HOUR_SHANGHAI = 21
 
-RED_BACK_PT: tuple[float, float] = (75.0, 1565.0)
-STAGE_BOTTOM_TAB_PT: tuple[float, float] = (85.0, 1610.0)
 BASE_BOTTOM_TAB_PT: tuple[float, float] = (220.0, 1610.0)
-IDLE_CHEST_TV_PT: tuple[float, float] = (90.0, 1280.0)
-IDLE_CHEST_MODAL_ROI: tuple[int, int, int, int] = (140, 380, 740, 1180)
-IDLE_CHEST_CONGRATS_ROI: tuple[int, int, int, int] = (160, 260, 740, 1280)
-IDLE_CHEST_CLAIM_PT: tuple[float, float] = (630.0, 1353.0)
-# 覆盖右侧商城列，必须通过 VerifiedAnchorProof("hangup_close_x") 验签点击，严禁裸点
-HANGUP_CLOSE_X_PT: tuple[float, float] = (822.0, 355.0)
-CONGRATS_DISMISS_PT: tuple[float, float] = (560.0, 1480.0)
 
 TASK_CLIPBOARD_PT: tuple[float, float] = (62.0, 1390.0)
 DAILY_TASK_TAB_PT: tuple[float, float] = (645.0, 1609.0)
@@ -123,14 +130,23 @@ _IDLE_CHEST_EMPTY_KEYWORDS: tuple[str, ...] = (
     "暂无奖励",
     "暂无可领",
     "已领取",
-    "00:00:00",
+)
+# 游戏规定主线挂机不满 1 分钟无可领奖励（如玩家刚手动收完或刚被 2h 广告清零）
+IDLE_CHEST_MIN_CLAIMABLE_SECONDS: int = 60
+_IDLE_CHEST_NO_REWARD_TOAST_KEYWORDS: tuple[str, ...] = (
+    "时间不足",
+    "不足1分钟",
+    "不足一分钟",
+    "暂无奖励",
+    "暂无可领",
+    "无可领",
 )
 
 _CONGRATS_KEYWORDS: tuple[str, ...] = (
     "恭喜",
     "获得",
-    "奖励",
     "点击空白",
+    "点击任意区域关闭",
 )
 
 
@@ -700,6 +716,16 @@ class WelfareEveningTasksTask(BaseAutonomousTask):
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class _IdleChestModalObservation:
+    """挂机宝箱弹窗单帧验真观测结果。"""
+
+    still_hud: bool
+    matched_anchors: tuple[str, ...]
+    modal_text: str
+    modal_ready: bool
+
+
 class WelfareIdleChestTask(BaseAutonomousTask):
     """主界面挂机宝箱领取一等自治任务单元（<3s 原子短动作，验真弹窗+领奖前后变化+实时帧关窗）。"""
 
@@ -733,6 +759,31 @@ class WelfareIdleChestTask(BaseAutonomousTask):
             )
         return TaskEligibility.runnable()
 
+    def _inspect_idle_modal(
+        self, ctx: TaskExecutionContext, frame: CapturedFrame
+    ) -> _IdleChestModalObservation:
+        if _is_clean_hud(ctx, frame):
+            return _IdleChestModalObservation(
+                still_hud=True,
+                matched_anchors=(),
+                modal_text="",
+                modal_ready=False,
+            )
+        matched_anchors: list[str] = []
+        if _match_anchor(ctx, frame, "hangup_close_x"):
+            matched_anchors.append("hangup_close_x")
+        modal_lines = ocr_roi(ctx, frame, IDLE_CHEST_MODAL_ROI, roi_name="idle_chest_modal")
+        modal_text = " ".join(line.text.strip() for line in modal_lines if line.text.strip())
+        ocr_matched = _is_hangup_title_verified(modal_text) or any(
+            kw in modal_text for kw in ("挂机", "奖励", "领取", "时间", "收益", ":")
+        )
+        return _IdleChestModalObservation(
+            still_hud=False,
+            matched_anchors=tuple(matched_anchors),
+            modal_text=modal_text,
+            modal_ready=bool(matched_anchors or ocr_matched),
+        )
+
     async def enter(
         self,
         ctx: TaskExecutionContext,
@@ -747,6 +798,7 @@ class WelfareIdleChestTask(BaseAutonomousTask):
             STAGE_BOTTOM_TAB_PT[0],
             STAGE_BOTTOM_TAB_PT[1],
             label="stage6:idle_chest:open_stage",
+            safe_radius_px=4.0,
             settle_s=wait_s,
         )
         safe_click(
@@ -754,41 +806,49 @@ class WelfareIdleChestTask(BaseAutonomousTask):
             IDLE_CHEST_TV_PT[0],
             IDLE_CHEST_TV_PT[1],
             label="stage6:idle_chest:open_modal",
+            safe_radius_px=4.0,
             settle_s=wait_s,
         )
-        modal_frame = capture_frame(ctx)
+        modal_frame, obs = _wait_for_hangup_modal(
+            ctx,
+            inspect_fn=lambda f: self._inspect_idle_modal(ctx, f),
+            is_ready_fn=lambda res: (not res.still_hud) and res.modal_ready,
+            max_attempts=4,
+        )
 
-        if _is_clean_hud(ctx, modal_frame):
+        if obs.still_hud:
             return EntryVerificationResult.failed(
                 "挂机宝箱弹窗未打开（仍停留在主界面）",
                 target_name="挂机宝箱弹窗",
                 frame_id=modal_frame.frame_id,
             )
 
-        matched_anchors: list[str] = []
-        if _match_anchor(ctx, modal_frame, "hangup_close_x"):
-            matched_anchors.append("hangup_close_x")
-
-        modal_lines = ocr_roi(ctx, modal_frame, IDLE_CHEST_MODAL_ROI, roi_name="idle_chest_modal")
-        modal_text = " ".join(line.text.strip() for line in modal_lines if line.text.strip())
-        ocr_matched = any(
-            kw in modal_text for kw in ("挂机", "奖励", "领取", "时间", "收益", ":")
-        )
-
-        if not matched_anchors and not ocr_matched:
+        if not obs.modal_ready:
             return EntryVerificationResult.failed(
                 "挂机宝箱弹窗未命中 hangup_close_x 锚点或有效文案，正交验真失败",
                 target_name="挂机宝箱弹窗",
-                ocr_summary=modal_text,
+                ocr_summary=obs.modal_text,
                 frame_id=modal_frame.frame_id,
             )
 
+        before_elapsed_s = _parse_hangup_timer_seconds(obs.modal_text)
+        if before_elapsed_s is None:
+            timer_lines = ocr_roi(
+                ctx, modal_frame, IDLE_CHEST_TIMER_ROI, roi_name="stage_afk_timer"
+            )
+            timer_text = " ".join(ln.text.strip() for ln in timer_lines if ln.text.strip())
+            before_elapsed_s = _parse_hangup_timer_seconds(timer_text)
+
         return EntryVerificationResult.ok(
             target_name="挂机宝箱弹窗",
-            matched_anchors=tuple(matched_anchors),
-            ocr_summary=modal_text,
+            matched_anchors=obs.matched_anchors,
+            ocr_summary=obs.modal_text,
             frame_id=modal_frame.frame_id,
-            panel_session={"modal_frame": modal_frame, "modal_text": modal_text},
+            panel_session={
+                "modal_frame": modal_frame,
+                "modal_text": obs.modal_text,
+                "before_elapsed_seconds": before_elapsed_s,
+            },
         )
 
     async def execute(
@@ -808,8 +868,49 @@ class WelfareIdleChestTask(BaseAutonomousTask):
             else capture_frame(ctx)
         )
         before_text = str(ps.get("modal_text") or "")
+        before_elapsed_s = ps.get("before_elapsed_seconds")
+        if before_elapsed_s is None and before_text:
+            before_elapsed_s = _parse_hangup_timer_seconds(before_text)
 
-        # 已验真弹窗打开但当前明确无奖励可领 -> 合法静默完结，不写 5h 冷却
+        async def _persist_idle_chest_schedule(
+            *, now_ts: int, next_due: int, claimed_at: int | None = None
+        ) -> None:
+            if ctx.sink is not None:
+                kwargs: dict[str, Any] = {
+                    "now_ms": now_ts,
+                    "idle_chest_next_due_at": next_due,
+                }
+                if claimed_at is not None:
+                    kwargs["idle_chest_last_claimed_at"] = claimed_at
+                updated_rt = await ctx.sink.update_runtime_state(ctx.account_id, **kwargs)
+                _sync_runtime_state(ctx, updated_rt)
+            else:
+                updated_rt = dict(ctx.runtime_state)
+                if claimed_at is not None:
+                    updated_rt["idleChestLastClaimedAt"] = claimed_at
+                updated_rt["idleChestNextDueAt"] = next_due
+                _sync_runtime_state(ctx, updated_rt)
+
+        async def _defer_empty_to_next_5h(*, reason_tag: str) -> TaskExecutionDraft:
+            now_ts = ctx.now_ms()
+            next_due = now_ts + _sample_5h_cooldown_ms(ctx)
+            await _persist_idle_chest_schedule(now_ts=now_ts, next_due=next_due)
+
+            res_empty = IdleChestResult(
+                enabled=True,
+                claimed=False,
+                next_due_at_ms=next_due,
+                skipped_reason=reason_tag,
+            )
+            _merge_welfare_output(ctx, module_id=self._module_id, idle_chest=res_empty)
+            return TaskExecutionDraft.waiting_schedule(
+                int(next_due),
+                persistent=True,
+                wait_summary=f"当前无可领，下次 {_format_shanghai_hhmmss(next_due)}",
+                claimed_made_progress=False,
+            )
+
+        # 已验真弹窗打开但文案显式声明无奖且无「领取奖励」按钮 -> 合法静默完结（保留既有契约）
         if (
             before_text
             and any(kw in before_text for kw in _IDLE_CHEST_EMPTY_KEYWORDS)
@@ -826,13 +927,21 @@ class WelfareIdleChestTask(BaseAutonomousTask):
                 verified_noop_reason="挂机宝箱弹窗已验真但当前无可领奖励",
             )
 
-        # 仅点击右下免费「领取奖励」按钮，绝不点击左下「升1级」或底部「开战」
+        # 玩家可能已手动收取（或 2h 广告刚清零）：挂机时长 < 1 分钟时游戏内无奖励可领，
+        # 不盲点领奖、不触发降级报错，直接顺延至下一次 5h±20% 冷却周期
+        if (
+            before_elapsed_s is not None
+            and 0 <= int(before_elapsed_s) < IDLE_CHEST_MIN_CLAIMABLE_SECONDS
+        ):
+            return await _defer_empty_to_next_5h(reason_tag="under_1min_already_claimed")
+
+        # 仅点击右下免费「领取奖励」按钮 (628, 1353)，绝不点击左下「升1级」或底部「开战」
         safe_click(
             ctx,
             IDLE_CHEST_CLAIM_PT[0],
             IDLE_CHEST_CLAIM_PT[1],
             label="stage6:idle_chest:claim_reward",
-            safe_radius_px=6.0,
+            safe_radius_px=4.0,
             settle_s=wait_s,
         )
         after_claim_frame = capture_frame(ctx)
@@ -840,7 +949,12 @@ class WelfareIdleChestTask(BaseAutonomousTask):
             ctx, after_claim_frame, IDLE_CHEST_CONGRATS_ROI, roi_name="idle_chest_congrats"
         )
         congrats_text = " ".join(line.text.strip() for line in congrats_lines if line.text.strip())
-        congrats_matched = any(kw in congrats_text for kw in _CONGRATS_KEYWORDS)
+        # 先判无奖/时间不足提示，避免任何包含「奖励」字样的无奖提示或原弹窗文案造成假阳性
+        if any(kw in congrats_text for kw in _IDLE_CHEST_NO_REWARD_TOAST_KEYWORDS):
+            return await _defer_empty_to_next_5h(reason_tag="no_reward_toast_already_claimed")
+        congrats_matched = any(
+            kw in congrats_text for kw in (*_CONGRATS_KEYWORDS, *_STAGE_AFK_CONGRATS_KEYWORDS)
+        )
         claim_mad = _frame_mad(modal_frame.frame_bgr, after_claim_frame.frame_bgr)
 
         safe_click(
@@ -848,19 +962,48 @@ class WelfareIdleChestTask(BaseAutonomousTask):
             CONGRATS_DISMISS_PT[0],
             CONGRATS_DISMISS_PT[1],
             label="stage6:idle_chest:dismiss_congrats",
-            safe_radius_px=6.0,
+            safe_radius_px=4.0,
             settle_s=wait_s,
         )
         post_dismiss_frame = capture_frame(ctx)
+        residual_congrats_lines = ocr_roi(
+            ctx, post_dismiss_frame, IDLE_CHEST_CONGRATS_ROI, roi_name="idle_chest_congrats"
+        )
+        residual_congrats_text = " ".join(
+            line.text.strip() for line in residual_congrats_lines if line.text.strip()
+        )
+        if any(kw in residual_congrats_text for kw in _STAGE_AFK_CONGRATS_KEYWORDS):
+            safe_click(
+                ctx,
+                CONGRATS_DISMISS_PT[0],
+                CONGRATS_DISMISS_PT[1],
+                label="stage6:idle_chest:dismiss_congrats_1",
+                safe_radius_px=4.0,
+                settle_s=wait_s,
+            )
+            post_dismiss_frame = capture_frame(ctx)
+
         after_lines = ocr_roi(
             ctx, post_dismiss_frame, IDLE_CHEST_MODAL_ROI, roi_name="idle_chest_modal"
         )
         after_text = " ".join(line.text.strip() for line in after_lines if line.text.strip())
+        after_elapsed_s = _parse_hangup_timer_seconds(after_text)
         post_mad = _frame_mad(modal_frame.frame_bgr, post_dismiss_frame.frame_bgr)
-        text_changed = bool(before_text and after_text and after_text != before_text)
+        before_norm = _strip_hangup_timer_text(before_text)
+        after_norm = _strip_hangup_timer_text(after_text)
+        text_changed = bool(before_norm and after_norm and after_norm != before_norm)
+        timer_reset = bool(
+            before_elapsed_s is not None
+            and after_elapsed_s is not None
+            and after_elapsed_s < before_elapsed_s
+        )
 
         transition_verified = bool(
-            congrats_matched or claim_mad >= 3.0 or post_mad >= 3.0 or text_changed
+            congrats_matched
+            or claim_mad >= 3.0
+            or post_mad >= 3.0
+            or text_changed
+            or timer_reset
         )
 
         if not transition_verified:
@@ -877,19 +1020,11 @@ class WelfareIdleChestTask(BaseAutonomousTask):
 
         claimed_at = ctx.now_ms()
         new_next_due = claimed_at + _sample_5h_cooldown_ms(ctx)
-        if ctx.sink is not None:
-            updated_rt = await ctx.sink.update_runtime_state(
-                ctx.account_id,
-                now_ms=claimed_at,
-                idle_chest_last_claimed_at=claimed_at,
-                idle_chest_next_due_at=new_next_due,
-            )
-            _sync_runtime_state(ctx, updated_rt)
-        else:
-            updated_rt = dict(ctx.runtime_state)
-            updated_rt["idleChestLastClaimedAt"] = claimed_at
-            updated_rt["idleChestNextDueAt"] = new_next_due
-            _sync_runtime_state(ctx, updated_rt)
+        await _persist_idle_chest_schedule(
+            now_ts=claimed_at,
+            next_due=new_next_due,
+            claimed_at=claimed_at,
+        )
 
         res = IdleChestResult(enabled=True, claimed=True, next_due_at_ms=new_next_due)
         _merge_welfare_output(ctx, module_id=self._module_id, idle_chest=res)
@@ -929,43 +1064,21 @@ class WelfareIdleChestTask(BaseAutonomousTask):
         session: Any = None,
     ) -> None:
         _ = (reason, session)
-        if ctx.ports is None:
-            return
-        wait_s = _settle_s(ctx)
-        # 始终使用实时帧签发 hangup_close_x，绝不复用领奖前旧帧
-        for step_idx in range(3):
-            raise_if_interrupted(ctx)
-            live_frame = capture_frame(ctx)
-            if _is_clean_hud(ctx, live_frame):
-                return
-            if _match_anchor(ctx, live_frame, "hangup_close_x"):
-                closed = click_verified_modal_control(
-                    ctx,
-                    live_frame,
-                    anchor_name="hangup_close_x",
-                    expected_pt=HANGUP_CLOSE_X_PT,
-                    panel_verified=True,
-                    label=(
-                        f"stage6:idle_chest:close_modal_{step_idx}"
-                        if step_idx > 0
-                        else "stage6:idle_chest:close_modal"
-                    ),
-                    safe_radius_px=4.0,
-                    settle_s=wait_s,
-                )
-                if closed:
-                    continue
-            safe_click(
-                ctx,
-                BASE_BOTTOM_TAB_PT[0],
-                BASE_BOTTOM_TAB_PT[1],
-                label=(
-                    f"stage6:idle_chest:return_base_{step_idx}"
-                    if step_idx > 0
-                    else "stage6:idle_chest:return_base"
-                ),
-                settle_s=wait_s,
-            )
+        # 始终复用共享挂机弹窗规范撤退：领奖后实时帧签发 hangup_close_x 关窗 + 消解残留恭喜获得 + 点左下红返回回基地
+        _withdraw_from_stage_hangup_modal(
+            ctx,
+            close_label_fn=lambda idx: (
+                f"stage6:idle_chest:close_modal_{idx}" if idx > 0 else "stage6:idle_chest:close_modal"
+            ),
+            dismiss_label_fn=lambda idx: f"stage6:idle_chest:withdraw_dismiss_congrats_{idx}",
+            exit_label_fn=lambda idx: (
+                f"stage6:idle_chest:return_base_{idx}" if idx > 0 else "stage6:idle_chest:return_base"
+            ),
+            congrats_roi_name="idle_chest_congrats",
+            require_title_for_close=False,
+            abort_if_in_rewarded_ad=False,
+            max_steps=4,
+        )
 
 
 # ---------------------------------------------------------------------------

@@ -1063,7 +1063,9 @@ class TaskScheduler:
                 continue
             if (
                 self._cycle_loop_policy is not None
-                and not self._cycle_loop_policy.is_module_allowed(mod.descriptor.module_id)
+                and not self._cycle_loop_policy.is_task_allowed(
+                    mod.descriptor.module_id, tdesc.task_id
+                )
             ):
                 elig = TaskEligibility.disabled("cycle_loop_policy_excluded")
             else:

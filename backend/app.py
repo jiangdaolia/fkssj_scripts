@@ -95,6 +95,7 @@ def create_app(
             include_rewarded_ad=True,
             include_museum=True,
             include_free_recruit=True,
+            include_stage_afk=True,
         )
     )
     default_real_engine = RealExecutionEngine(
