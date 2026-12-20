@@ -62,6 +62,12 @@ def resolve_factory_progress_state(
             FactoryDynamicProgress(),
         )
     ctx.factory_progress_state = state  # type: ignore[attr-defined]
+    parent_cycle = getattr(ctx, "_cycle_ctx", None)
+    if (
+        parent_cycle is not None
+        and getattr(parent_cycle, "factory_progress_state", None) is None
+    ):
+        parent_cycle.factory_progress_state = state
     return state
 
 

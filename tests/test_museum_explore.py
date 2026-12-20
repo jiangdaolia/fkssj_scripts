@@ -971,23 +971,14 @@ async def test_independent_module_loops_preempt_by_priority_on_collision() -> No
         supplies_categories=("crop",),
         requires_facts=(FactRequirement(fact_key="island.farm:plots", hard=True),),
     )
-    factory_collect = _StubTask(
-        task_id="island.factory:collect",
-        role=TaskRole.BOOTSTRAP,
-        default_tier=None,
-        default_order=20,
-        provides_facts=("island.factory:snapshot",),
-    )
     factory_produce = _StubTask(
         task_id="island.factory:produce",
         role=TaskRole.PRODUCER,
         default_tier=PriorityTier.P2,
         default_order=20,
         supplies_categories=("crafted",),
-        requires_facts=(
-            FactRequirement(fact_key="island.factory:snapshot", hard=True),
-            FactRequirement(fact_key="island.farm:plots", hard=False),
-        ),
+        provides_facts=("island.factory:snapshot",),
+        requires_facts=(FactRequirement(fact_key="island.farm:plots", hard=False),),
     )
     museum_explore = _StubTask(
         task_id="island.museum:explore",
@@ -1006,7 +997,7 @@ async def test_independent_module_loops_preempt_by_priority_on_collision() -> No
     reg = ModuleRegistry(
         (
             _StubMod("island.farm", (farm_harvest, farm_replant)),
-            _StubMod("island.factory", (factory_collect, factory_produce)),
+            _StubMod("island.factory", (factory_produce,)),
             _StubMod("island.museum", (museum_explore,)),
             _StubMod("welfare.adShop", (ad_shop,)),
         )
@@ -1036,7 +1027,6 @@ async def test_independent_module_loops_preempt_by_priority_on_collision() -> No
     assert log == [
         "island.farm:harvest",
         "island.farm:replant",
-        "island.factory:collect",
         "island.factory:produce",
         "island.museum:explore",
         "welfare.adShop:claim",
@@ -1076,7 +1066,6 @@ async def test_independent_module_loops_preempt_by_priority_on_collision() -> No
     await sched_custom.drain_until_quiescent(ctx_custom)
     assert log == [
         "island.museum:explore",
-        "island.factory:collect",
         "island.factory:produce",
         "island.farm:harvest",
         "island.farm:replant",

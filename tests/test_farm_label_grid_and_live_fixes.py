@@ -293,7 +293,7 @@ async def test_zero_drag_hud_reset_lattice_walk_7_plots_harvest_and_replant() ->
         FACT_FACTORY_SNAPSHOT,
         fac_snap,
         scope=FactScope.WAVE,
-        producer_task_id="island.factory:collect",
+        producer_task_id="island.factory:produce",
         observed_at_ms=1000,
         day_key=harness.ctx.day_key,
         epoch=harness.ctx.epoch,

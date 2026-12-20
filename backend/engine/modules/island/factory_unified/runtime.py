@@ -124,6 +124,14 @@ class UnifiedProduceRuntime:
             for b, s in self.stage1_factories.items()
             if s.level is not None
         }
+        self.building_stock_by_building: dict[str, dict[str, int]] = {
+            b: dict(s.stock) for b, s in self.stage1_factories.items() if s.stock
+        }
+        self.building_stock_cap: dict[str, int] = {
+            b: int(s.stock_cap)
+            for b, s in self.stage1_factories.items()
+            if s.stock_cap is not None and int(s.stock_cap) > 0
+        }
         self.unlocked_by_building: dict[str, set[str]] = {
             b: set(items)
             for b, items in fac._resolve_unlocked_items_by_building_fac(ctx).items()
@@ -133,8 +141,9 @@ class UnifiedProduceRuntime:
                 self.unlocked_by_building[b] = set(items)
 
         self.pending_refill_empty_buildings: set[str] = set()
-        # 仅记录因直接缺少不可产基础原料/农作物或连续无变化而本轮不可恢复的回补厂（CODING_STANDARDS #1）
+        # 仅记录因直接缺少不可产基础原料/农作物、实机缺料弹窗或连续无变化/复核上限而本轮不可恢复的回补厂（CODING_STANDARDS #1）
         self.refill_stalled_buildings: set[str] = set()
+        self.instant_shortage_items_this_run: set[str] = set()
 
         self.first_pass_uncalibrated = (not state.dynamic.calibrated) or (
             state.dynamic.dirty_reason is not None
@@ -175,6 +184,23 @@ class UnifiedProduceRuntime:
             unlocked_items_by_building=self.current_unlocked_map() or None,
             degradation=self.ctx.degradation,
         )
+
+    def record_building_stock_snapshot(
+        self,
+        bldg: str,
+        stock_map: Mapping[str, int] | None = None,
+        stock_cap: int | None = None,
+    ) -> None:
+        """记录单座生产建筑的最新观测库存与上限，供收工独立发布波次级 `FACT_FACTORY_SNAPSHOT`。"""
+        if stock_map:
+            bucket = self.building_stock_by_building.setdefault(bldg, {})
+            for item_name, qty in stock_map.items():
+                clean_q = max(0, int(qty))
+                bucket[str(item_name)] = clean_q
+        if stock_cap is not None and int(stock_cap) > 0:
+            prev = self.building_stock_cap.get(bldg)
+            if prev is None or int(stock_cap) > prev:
+                self.building_stock_cap[bldg] = int(stock_cap)
 
     def ensure_building_result(self, bldg: str) -> FactoryPass2BuildingResult:
         res = self.buildings_out.get(bldg)
@@ -305,6 +331,16 @@ class UnifiedProduceRuntime:
         produced_keys = {k for k, v in produced_items.items() if v > 0}
         if not produced_keys:
             return
+        # 若上游新产出了某项原料，解除本轮依赖该原料的秒产缺料跳过标记（CODING_STANDARDS #1）
+        for blocked_it in list(self.instant_shortage_items_this_run):
+            b_node = self.ctx.recipes.get(blocked_it)
+            if b_node is not None and any(
+                ing in produced_keys for ing, qty in b_node.ingredients if qty > 0
+            ):
+                self.instant_shortage_items_this_run.discard(blocked_it)
+                src_b = normalize_factory_to_official(b_node.building_official)
+                if src_b:
+                    self.refill_stalled_buildings.discard(src_b)
         regular_targets = self.current_regular_targets()
         unlocked_map = self.current_unlocked_map() or None
         for other_b in list(self.empty_buildings):

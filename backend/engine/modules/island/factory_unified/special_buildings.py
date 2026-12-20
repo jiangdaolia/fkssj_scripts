@@ -166,6 +166,7 @@ def service_special_building(
             farm_seed_demands=runtime.farm_seed_demands,
             factory_seed_gaps=seed_order_gaps,
             unlocked_seeds=unlocked_seeds,
+            stock_cap=runtime.building_stock_cap.get("选种厂"),
         )
         runtime.seed_factory_plan_out = seed_plan.to_dict()
         bldg_inst_seed_gaps = {
@@ -197,6 +198,7 @@ def service_special_building(
             scroll_state=bldg_scroll,
             consecutive_no_change=runtime.consecutive_no_change,
             max_consecutive_no_change=DEFAULT_MAX_CONSECUTIVE_NO_CHANGE,
+            claim_bubble_on_instant=False,
         )
         sync_free_stock_delta_to_raw(
             before_free,
@@ -332,6 +334,7 @@ def service_special_building(
                 live_calibrated_items=runtime.live_calibrated_items,
                 working_stock=free_working_stock,
                 already_selected=already_sel,
+                claim_bubble_on_instant=False,
             )
             sync_free_stock_delta_to_raw(
                 before_click_free,

@@ -268,7 +268,7 @@ async def test_instant_craft_completion_wakes_whole_trade_ship_and_guild_order_o
         "island.factory:snapshot",
         {"stock": {"衣服": 1, "酒精": 2, "海藻酒": 3}},
         scope=FactScope.WAVE,
-        producer_task_id="island.factory:collect",
+        producer_task_id="island.factory:produce",
         observed_at_ms=bundle.clock.now_ms(),
     )
     await scheduler.drain_until_quiescent(ctx)
@@ -393,7 +393,7 @@ async def test_partial_instant_craft_never_wakes_incomplete_trade_ship_or_guild_
         "island.factory:snapshot",
         {"stock": {"衣服": 0, "海藻酒": 0, "酒精": 2}},
         scope=FactScope.WAVE,
-        producer_task_id="island.factory:collect",
+        producer_task_id="island.factory:produce",
         observed_at_ms=bundle.clock.now_ms(),
     )
     await scheduler.drain_until_quiescent(ctx)

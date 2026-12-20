@@ -1,4 +1,4 @@
-"""纯领域统一工厂生产规划器（ADR-0020 / Issue #155 / #157）。
+"""纯领域统一工厂生产规划器（ADR-0020 / ADR-0024 / Issue #155 / #157 / #181）。
 
 职责边界：
 - 零视觉、零 IO、零 asyncio、零调度器耦合；全部对外接口为纯函数与不可变 dataclass。
@@ -6,8 +6,8 @@
   队列容量固定 6/6 全用（不预留空槽），选种厂与兵工厂保持专属规划器，绝不纳入常规厂统一盲补。
 - 严格隔离原始物理总库存（供空厂畅通秒产无节流补满）与扣除高优库存预留后的自由可用库存
   （供非秒产、未知项与非空厂排队补秒产礼让使用），禁止对同一库存值做二次预留扣减。
-- 支持按消耗精准触发秒产回补、非空厂（含玩家手排）零取消原队空位补秒产、
-  空厂依赖安全排序，以及「凑够 > 5 分钟」单厂动态重算排产循环。
+- 统一空厂与短剩余非空厂的「接近但不超过 5 分钟（空厂第 1 槽单件超 5 分钟除外）」封顶规则，
+  并重新导出 `< 5 秒` 进厂判空原语与第 2 波多厂离线规划/从短到长排序接口。
 """
 
 from __future__ import annotations
@@ -16,7 +16,19 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Collection, Literal, Mapping, Sequence
 
-from backend.engine.factory_progress_ledger import DEFAULT_MIN_BATCH_DURATION_S
+from backend.engine.factory_progress_ledger import (
+    DEFAULT_ENTRY_EMPTY_THRESHOLD_S as DEFAULT_ENTRY_EMPTY_THRESHOLD_S,
+    DEFAULT_MIN_BATCH_DURATION_S as DEFAULT_MIN_BATCH_DURATION_S,
+    EntryQueueClassification as EntryQueueClassification,
+    classify_entry_queue_snapshot as classify_entry_queue_snapshot,
+)
+from backend.engine.factory_wave2_planner import (
+    Wave2BuildingPlan as Wave2BuildingPlan,
+    Wave2BuildingSnapshot as Wave2BuildingSnapshot,
+    Wave2SortBucket as Wave2SortBucket,
+    compute_ring_shortest_distance as compute_ring_shortest_distance,
+    plan_wave2_buildings as plan_wave2_buildings,
+)
 from backend.engine.recipe_dag import (
     DEFAULT_NATIVE_STOCK_CAP,
     DEFAULT_RECIPE_CATALOG,
@@ -135,7 +147,7 @@ class PlannedQueueStep:
 
 @dataclass(frozen=True)
 class EmptyBuildingCyclePlan:
-    """单座空厂「凑够 > 5 分钟」动态重算循环的完整规划结果。"""
+    """单座常规生产建筑统一 `<= 5 分钟` 封顶排产循环的完整规划结果。"""
 
     building: str
     steps: tuple[PlannedQueueStep, ...]
@@ -1066,6 +1078,7 @@ def select_next_item_for_empty_building(
     permanent_instant_items: Collection[str] = (),
     daily_known_durations_s: Mapping[str, float] | None = None,
     strict_max_known_duration_s: float | None = None,
+    max_known_duration_s: float | None = None,
 ) -> NextItemDecision | None:
     """在单座生产建筑当前实时库存与在产状态下，按统一优先级选出最优先的 1 个可排非秒产或未知项。
 
@@ -1078,8 +1091,9 @@ def select_next_item_for_empty_building(
 
     所有候选均须满足：不属于 `permanent_instant_items`、当前自由可用原料充足
     （`free = max(0, raw - reserved)`，严禁双扣）、且 `owned + in_progress < cap`。
-    若传入 `strict_max_known_duration_s`（非空厂 `< 5 分钟` 续排预算），则仅保留
-    「当日已知正耗时且严格 `< strict_max_known_duration_s`」的候选（自动跳过未知耗时项与超时长件）。
+    - 若传入 `max_known_duration_s`（统一 `<= 5 分钟` 续排预算），仅保留当日已知正耗时且
+      `known_dur <= max_known_duration_s` 的候选（含等号，自动跳过未知耗时与超预算项）；
+    - 若传入 `strict_max_known_duration_s`（兼容既有调用方），额外要求严格 `< strict_max_known_duration_s`。
     """
     norm_bldg = normalize_factory_to_official(building)
     disabled_set = _normalize_building_set(disabled_factories)
@@ -1204,6 +1218,9 @@ def select_next_item_for_empty_building(
             continue
 
         known_dur = known_durations.get(item)
+        if max_known_duration_s is not None:
+            if known_dur is None or known_dur > float(max_known_duration_s) + 1e-9:
+                continue
         if strict_max_known_duration_s is not None:
             if known_dur is None or known_dur >= float(strict_max_known_duration_s):
                 continue
@@ -1252,21 +1269,20 @@ def plan_empty_building_cycle(
     queue_capacity: int = DEFAULT_QUEUE_CAPACITY,
     initial_occupied_slots: int = 0,
     initial_accumulated_s: float = 0.0,
-    cap_total_under_min_batch: bool = False,
+    initial_has_unknown_slot: bool = False,
 ) -> EmptyBuildingCyclePlan:
-    """完整规划/模拟单座常规厂的动态重算排产循环及跨厂空队列秒产回补。
+    """完整规划/模拟单座常规厂统一 `<= 5 分钟` 封顶排产循环及跨厂空队列秒产回补。
 
-    规则：
-    - 空厂模式（默认 `cap_total_under_min_batch=False`，含第 1 槽 5s 探测后续排）：
-      - 第 1 槽遇未知耗时 -> 立即停止并返回 `probe_slot1_item`（交由执行层探测 5 秒）；
-      - 已知非秒产 -> 排入 1 件并累加 `accumulated_s`，凑够 `accumulated_s > min_batch_seconds` 即停；
-      - 第 2~6 槽遇未知耗时 -> 排入 1 件后标记 `stopped_on_unknown_slot=True` 立刻停手。
-    - 非空厂续排模式（显式 `cap_total_under_min_batch=True`）：
-      - 绝不往队尾补秒产，仅按统一优先级挑选已知正耗时且 `accumulated_s + dur < min_batch_seconds`
-        的非秒产，保持整队总耗时严格 `< 5 分钟`，确保 5 分钟最低循环唤醒时该厂已自然完工清空；
-      - 遇无符合预算候选或满 `6/6` 即停。
-    - 收尾不再向本厂非空队尾填充秒产（`same_building_instant_fills=()`），但继续按消耗精准计算
-      `other_empty_buildings_to_refill` 触发其他空厂秒产定向回补。
+    规则（ADR-0024 统一空厂与短剩余非空厂封顶口径）：
+    - 已有队列 `>= min_batch_seconds`、含未知耗时槽（`initial_has_unknown_slot=True`）或满 `6/6`
+      的非空厂不补；
+    - 空厂第 1 槽（`occupied_slots == 0`）无时长上限，严格按统一优先级选品（保障「非满库存必在产」）：
+      - 耗时未知 -> 立即停止并返回 `probe_slot1_item`（交由执行层探测 5 秒）；
+      - 已知耗时 `> min_batch_seconds` -> 排入这 1 件即停；
+      - 已知耗时 `<= min_batch_seconds` -> 累加时长并进入后续槽位；
+    - 空厂第 2~6 槽及短剩余非空厂空槽（`occupied_slots > 0`）：
+      - 仅挑选已知正耗时且满足 `accumulated_s + dur <= min_batch_seconds`（含等号）的最高优候选，
+        自动跳过超预算长耗时项与未知耗时项，凑近但不超过 5 分钟，直至满 `6/6`、达封顶或无放得下的候选。
     """
     norm_bldg = normalize_factory_to_official(building)
     work_raw = _normalize_item_int_map(raw_inventory)
@@ -1279,7 +1295,7 @@ def plan_empty_building_cycle(
     occupied_slots = max(0, int(initial_occupied_slots))
     accumulated_s = max(0.0, float(initial_accumulated_s))
     threshold_s = max(0.0, float(min_batch_seconds))
-    under_cap_mode = bool(cap_total_under_min_batch)
+    has_initial_unknown = bool(initial_has_unknown_slot) and occupied_slots > 0
 
     if (
         not norm_bldg
@@ -1306,21 +1322,22 @@ def plan_empty_building_cycle(
     consumed_ingredients: dict[str, int] = {}
     probe_slot1_item: str | None = None
     probe_slot1_decision: NextItemDecision | None = None
-    stopped_on_unknown_slot = False
+    stopped_on_unknown_slot = has_initial_unknown
     stop_reason: CycleStopReason = "no_more_candidates"
 
     if occupied_slots >= cap_slots:
         stop_reason = "queue_full"
-    elif under_cap_mode and accumulated_s >= threshold_s:
-        stop_reason = "duration_threshold_reached"
-    elif (not under_cap_mode) and accumulated_s > threshold_s:
+    elif has_initial_unknown:
+        stop_reason = "stopped_on_unknown_slot"
+    elif occupied_slots > 0 and accumulated_s >= threshold_s - 1e-9:
         stop_reason = "duration_threshold_reached"
 
-    while occupied_slots < cap_slots and (
-        accumulated_s < threshold_s if under_cap_mode else accumulated_s <= threshold_s
-    ):
-        strict_budget = (
-            max(0.0, threshold_s - accumulated_s) if under_cap_mode else None
+    while occupied_slots < cap_slots and not stopped_on_unknown_slot:
+        if occupied_slots > 0 and accumulated_s >= threshold_s - 1e-9:
+            stop_reason = "duration_threshold_reached"
+            break
+        slot_budget_s = (
+            max(0.0, threshold_s - accumulated_s) if occupied_slots > 0 else None
         )
         decision = select_next_item_for_empty_building(
             norm_bldg,
@@ -1338,7 +1355,7 @@ def plan_empty_building_cycle(
             order_item_priority=order_item_priority,
             permanent_instant_items=permanent_instant_items,
             daily_known_durations_s=daily_known_durations_s,
-            strict_max_known_duration_s=strict_budget,
+            max_known_duration_s=slot_budget_s,
         )
         if decision is None:
             stop_reason = "no_more_candidates"
@@ -1378,14 +1395,13 @@ def plan_empty_building_cycle(
 
         if decision.is_known_duration and decision.known_duration_s is not None:
             accumulated_s += decision.known_duration_s
-            if (not under_cap_mode) and accumulated_s > threshold_s:
-                stop_reason = "duration_threshold_reached"
-                break
             if occupied_slots >= cap_slots:
                 stop_reason = "queue_full"
                 break
+            if accumulated_s >= threshold_s - 1e-9:
+                stop_reason = "duration_threshold_reached"
+                break
         else:
-            # 第 2~6 槽遇未知耗时：排入 1 件后立刻停手，不修改 accumulated_s
             stopped_on_unknown_slot = True
             stop_reason = "stopped_on_unknown_slot"
             break

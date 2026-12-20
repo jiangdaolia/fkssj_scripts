@@ -286,7 +286,7 @@ async def test_stage2_topological_net_gap_deducts_in_progress_and_farm_ledger_an
         "island.factory:snapshot",
         {"stock": {"海藻酒": 1, "衣服": 0}},
         scope=FactScope.WAVE,
-        producer_task_id="island.factory:collect",
+        producer_task_id="island.factory:produce",
         observed_at_ms=bundle.clock.now_ms(),
         day_key=ctx.day_key,
     )
@@ -467,7 +467,7 @@ async def test_stage2_resident_filters_and_trade_daily_load_limit(tmp_path: Path
         "island.factory:snapshot",
         {"stock": {"酒精": 5, "小麦种子": 6, "衣服": 5, "海藻酒": 5}},
         scope=FactScope.WAVE,
-        producer_task_id="island.factory:collect",
+        producer_task_id="island.factory:produce",
         observed_at_ms=bundle.clock.now_ms(),
     )
     ctx.fact_store = fact_store_flt
@@ -518,15 +518,9 @@ async def test_stages_0_to_2_guarded_cycle_restarts_from_clean_hud_after_human_y
     day_ms = int(datetime(2025, 12, 13, 14, 0, 0, tzinfo=SHANGHAI_TZ).timestamp() * 1000)
     bundle = build_offline_platform_ports(
         frames=[
-            # Round 1: safety HUD -> factory:collect (强前置 island.factory:snapshot 提权优先)
-            # -> basic:calibration (落盘 900s 校准台账) -> building:collector -> cargo:berth_1 (被人工输入打断!)
+            # Round 1: safety HUD -> basic:calibration (落盘 900s 校准台账) -> building:collector
+            # -> cargo:berth_1 (P1 零阻塞优先于 P2 factory:produce，被人工输入打断!)
             ("r1_hud", clean_hud),
-            ("r1_fac_entry", clean_hud),
-            ("r1_fac_0", fac_panel),
-            ("r1_fac_close", fac_panel),
-            ("r1_fac_after", fac_panel),
-            ("r1_fac_withdraw", fac_panel),
-            ("r1_fac_exit", clean_hud),
             ("r1_basic_entry", clean_hud),
             ("r1_cmd", cmd_panel),
             ("r1_coll", coll_panel),
@@ -538,14 +532,8 @@ async def test_stages_0_to_2_guarded_cycle_restarts_from_clean_hud_after_human_y
             ("r1_trade_entry", clean_hud),
             ("r1_trade_interrupted", trade_port),
             # Round 2 (退让空闲恢复): safety HUD (命中校准台账缓存!)
-            # -> factory:collect -> collector -> 贸易港口 (entry -> port -> withdraw -> exit)
+            # -> collector -> 贸易港口 (P1) -> factory:produce (P2 单次原子进出)
             ("r2_hud", clean_hud),
-            ("r2_fac_entry", clean_hud),
-            ("r2_fac_0", fac_panel),
-            ("r2_fac_close", fac_panel),
-            ("r2_fac_after", fac_panel),
-            ("r2_fac_withdraw", fac_panel),
-            ("r2_fac_exit", clean_hud),
             ("r2_collector_entry", clean_hud),
             ("r2_collector", clean_hud),
             ("r2_collector_exit", clean_hud),
@@ -554,6 +542,13 @@ async def test_stages_0_to_2_guarded_cycle_restarts_from_clean_hud_after_human_y
             ("r2_trade_wd0", trade_port),
             ("r2_trade_hud_wd", clean_hud),
             ("r2_trade_exit", clean_hud),
+            ("r2_fac_entry", clean_hud),
+            ("r2_fac_basic_hud", clean_hud),
+            ("r2_fac_0", fac_panel),
+            ("r2_fac_close", fac_panel),
+            ("r2_fac_after", fac_panel),
+            ("r2_fac_withdraw", fac_panel),
+            ("r2_fac_exit", clean_hud),
         ],
         template_store=tpl_store,
         jitter_scale=0.0,

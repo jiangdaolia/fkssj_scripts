@@ -1,10 +1,10 @@
-"""单模块独立循环编排策略、工厂后置 80% 低水位补采绑定与独立最短生成时间唤醒计算（ADR-0024）。
+"""单模块独立循环编排策略、工厂后置 80% 低水位补采绑定与独立最短生成时间唤醒计算（ADR-0024 / ADR-0025）。
 
 核心契约：
 - 核心基地经济模块按「模块独立循环」运行，各单模块维护独立到期时刻、到点仅唤醒自身，撞车时按优先级依次执行：
   1. 农作物独立循环（`island.farm`）：`island.farm:harvest` -> `island.farm:replant`，
      下次唤醒 = 第 1 波作物最早成熟时间 + 2 分钟（无在田作物保底 5 分钟）；
-  2. 生产建筑独立循环（`island.factory`）：`island.factory:collect` -> `island.factory:produce`，
+  2. 生产建筑独立循环（`island.factory`）：`island.factory:produce`（单一原子任务：单次 HUD 进出完成收货建账与排产闭环），
      下次唤醒 = `max(全厂最早在产完工时间, 5 分钟最低循环底线)`（无在产队列保底 5 分钟）；
   3. 工厂后置低水位补采（`island.gather.salvage:collect` -> `island.gather.fishing:collect` ->
      `island.gather.diving:collect`）：仅在工厂循环正常结束后激活，强制重采工厂消耗后的 7 行基础原料实时水位，
@@ -71,7 +71,7 @@ THREE_MODULE_WITH_REWARDED_AD_ALLOWED_MODULE_IDS: tuple[str, ...] = (
 
 THREE_MODULE_ORDERED_STAGES: tuple[tuple[str, ...], ...] = (
     ("island.farm:harvest", "island.farm:replant"),
-    ("island.factory:collect", "island.factory:produce"),
+    ("island.factory:produce",),
     (
         "island.gather.salvage:collect",
         "island.gather.fishing:collect",
@@ -84,7 +84,7 @@ FACTORY_LOOP_GROUP_ID: str = "island.factory"
 
 SINGLE_MODULE_LOOP_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     (FARM_LOOP_GROUP_ID, ("island.farm:harvest", "island.farm:replant")),
-    (FACTORY_LOOP_GROUP_ID, ("island.factory:collect", "island.factory:produce")),
+    (FACTORY_LOOP_GROUP_ID, ("island.factory:produce",)),
 )
 
 FACTORY_POST_COMPLETION_TRIGGERS: tuple[tuple[str, tuple[str, ...]], ...] = (

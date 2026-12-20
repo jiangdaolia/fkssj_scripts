@@ -260,12 +260,11 @@ async def test_http_task_pause_across_substates_restart_persistence_and_cold_sta
                 await client.get(f"/api/game-accounts/{aid}/config/revisions")
             ).json()["data"]["revisions"]
 
-            # 1. 停机态预设暂停：禁止暂停 4 项 bootstrap 任务
+            # 1. 停机态预设暂停：禁止暂停 3 项 bootstrap 任务
             for boot_id in (
                 "island.basic:calibration",
                 "island.building:collector",
                 "island.farm:harvest",
-                "island.factory:collect",
             ):
                 bad_resp = await client.post(
                     f"/api/game-accounts/{aid}/tasks/pause",

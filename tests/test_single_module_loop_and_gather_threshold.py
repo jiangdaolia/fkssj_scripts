@@ -222,18 +222,6 @@ def _build_single_loop_stub_registry(
         on_execute=on_execute,
         enabled_fn=lambda cfg: bool(((cfg.get("island") or {}).get("farm") or {}).get("enabled", True)),
     )
-    factory_collect = _StubUnit(
-        _StubSpec(
-            task_id="island.factory:collect",
-            role=TaskRole.BOOTSTRAP,
-            default_tier=None,
-            default_order=40,
-            provides_facts=(FactProvision("island.factory:snapshot", scope=FactScope.WAVE),),
-        ),
-        log,
-        on_execute=on_execute,
-        enabled_fn=lambda cfg: bool(((cfg.get("island") or {}).get("factory") or {}).get("enabled", True)),
-    )
     factory_produce = _StubUnit(
         _StubSpec(
             task_id="island.factory:produce",
@@ -241,10 +229,8 @@ def _build_single_loop_stub_registry(
             default_tier=PriorityTier.P2,
             default_order=20,
             supplies_categories=("crafted",),
-            requires_facts=(
-                FactRequirement("island.factory:snapshot", hard=True),
-                FactRequirement("island.farm:plots", hard=False),
-            ),
+            provides_facts=(FactProvision("island.factory:snapshot", scope=FactScope.WAVE),),
+            requires_facts=(FactRequirement("island.farm:plots", hard=False),),
         ),
         log,
         on_execute=on_execute,
@@ -287,7 +273,7 @@ def _build_single_loop_stub_registry(
     return ModuleRegistry(
         (
             _StubMod("island.farm", (farm_harvest, farm_replant), card="农作物"),
-            _StubMod("island.factory", (factory_collect, factory_produce), card="工厂"),
+            _StubMod("island.factory", (factory_produce,), card="工厂"),
             _StubMod("island.gather.salvage", (salvage,), card="资源"),
             _StubMod("island.gather.fishing", (fishing,), card="资源"),
             _StubMod("island.gather.diving", (diving,), card="资源"),
@@ -469,7 +455,6 @@ async def test_single_module_loop_decouples_farm_and_factory_and_never_runs_gath
     assert log == [
         "island.farm:harvest",
         "island.farm:replant",
-        "island.factory:collect",
         "island.factory:produce",
         "island.gather.salvage:collect",
         "island.gather.fishing:collect",
@@ -491,7 +476,6 @@ async def test_single_module_loop_decouples_farm_and_factory_and_never_runs_gath
     bundle.clock.advance(600.0)
     assert await engine.step_duty_cycle(aid) == "cycled"
     assert log == [
-        "island.factory:collect",
         "island.factory:produce",
         "island.gather.salvage:collect",
         "island.gather.fishing:collect",
@@ -681,7 +665,7 @@ async def test_guard_recovery_resets_ephemeral_loops_without_pre_arming_gather()
     )
     await sched.hydrate(ctx)
     await sched.drain_until_quiescent(ctx)
-    assert len(log) == 7
+    assert len(log) == 6
 
     # 模拟护栏恢复（clear_ephemeral_schedules=False 也应重置单模块非持久化定时以建账，且采补仍未武装）
     log.clear()
@@ -698,7 +682,6 @@ async def test_guard_recovery_resets_ephemeral_loops_without_pre_arming_gather()
     assert log == [
         "island.farm:harvest",
         "island.farm:replant",
-        "island.factory:collect",
         "island.factory:produce",
         "island.gather.salvage:collect",
         "island.gather.fishing:collect",
@@ -739,15 +722,13 @@ async def test_post_factory_gather_refreshes_hud_and_only_enters_subscenes_below
     f_hud_after_salvage = _make_clean_hud_frame(tpl_store)
 
     # 帧序列对齐：
-    # 1. SafetyRuntime + factory:collect (entry/exit) + factory:produce (entry): f_hud_pre_0..3（全 92%）
+    # 1. SafetyRuntime + factory:produce (entry): f_hud_pre_0..1（全 92%）
     # 2. factory:produce (withdraw/exit) + salvage entry_gate: f_hud_post_factory_0..2（木材跌至 76.3%）
     # 3. salvage 4 步导航 + MAD + 2 轮询 + 退场
     bundle = build_offline_platform_ports(
         frames=[
             ("f_hud_pre_0", f_hud_pre),
             ("f_hud_pre_1", f_hud_pre),
-            ("f_hud_pre_2", f_hud_pre),
-            ("f_hud_pre_3", f_hud_pre),
             ("f_hud_post_factory_0", f_hud_post_factory),
             ("f_hud_post_factory_1", f_hud_post_factory),
             ("f_hud_post_factory_2", f_hud_post_factory),
@@ -778,7 +759,7 @@ async def test_post_factory_gather_refreshes_hud_and_only_enters_subscenes_below
         OcrLine("玻璃: 3500/3800", 0.99),
         OcrLine("海藻: 3500/3800", 0.99),
     ]
-    for fid in ("f_hud_pre_0", "f_hud_pre_1", "f_hud_pre_2", "f_hud_pre_3"):
+    for fid in ("f_hud_pre_0", "f_hud_pre_1"):
         bundle.ocr.register(fid, "basic_materials_bar", pre_bar_lines)
     # 工厂后：木材被消耗到 2900/3800（76.3% < 80%），鱼 89.5% 与深海三料 84.2% 均 >= 80%
     post_factory_bar_lines = [
@@ -846,17 +827,6 @@ async def test_post_factory_gather_refreshes_hud_and_only_enters_subscenes_below
                 next_claim_at_ms=ctx.now_ms() + 600_000,
             )
 
-    factory_collect = _StubUnit(
-        _StubSpec(
-            task_id="island.factory:collect",
-            role=TaskRole.BOOTSTRAP,
-            default_tier=None,
-            default_order=40,
-            provides_facts=(FactProvision("island.factory:snapshot", scope=FactScope.WAVE),),
-            leaves_clean_hud=False,
-        ),
-        log,
-    )
     factory_produce = _StubUnit(
         _StubSpec(
             task_id="island.factory:produce",
@@ -864,7 +834,7 @@ async def test_post_factory_gather_refreshes_hud_and_only_enters_subscenes_below
             default_tier=PriorityTier.P2,
             default_order=20,
             supplies_categories=("crafted",),
-            requires_facts=(FactRequirement("island.factory:snapshot", hard=True),),
+            provides_facts=(FactProvision("island.factory:snapshot", scope=FactScope.WAVE),),
             leaves_clean_hud=True,
         ),
         log,
@@ -876,7 +846,7 @@ async def test_post_factory_gather_refreshes_hud_and_only_enters_subscenes_below
 
     reg = ModuleRegistry(
         (
-            _StubMod("island.factory", (factory_collect, factory_produce), card="工厂"),
+            _StubMod("island.factory", (factory_produce,), card="工厂"),
             salvage_mod,
             fishing_mod,
             diving_mod,

@@ -8,7 +8,7 @@ import tempfile
 from dataclasses import asdict, dataclass, field
 from datetime import date
 from pathlib import Path
-from typing import Any, Collection, Mapping, Sequence
+from typing import Any, Collection, Literal, Mapping, Sequence
 
 from backend.engine.recipe_dag import (
     DEFAULT_INSTANT_CRAFT_THRESHOLD_SECONDS,
@@ -19,8 +19,11 @@ from backend.engine.recipe_dag import (
 
 
 DEFAULT_MIN_BATCH_DURATION_S: float = 300.0
+DEFAULT_ENTRY_EMPTY_THRESHOLD_S: float = 5.0
 DEFAULT_MISSING_COUNTDOWN_FALLBACK_S: float = 300.0
 DEFAULT_NON_INSTANT_REFRESH_DAYS: int = 7
+
+EntryQueueStatus = Literal["empty", "non_empty", "fallback_probe_5s"]
 
 
 class _UnsetType:
@@ -116,6 +119,16 @@ class QueueDeltaReconciliation:
     credited_counts: dict[str, int]
     drift_detected: bool
     drift_reason: str | None
+
+
+@dataclass(frozen=True)
+class EntryQueueClassification:
+    """进厂首帧截图整队剩余时间 < 5 秒判空分类结果。"""
+
+    classification: EntryQueueStatus
+    known_total_remaining_s: float
+    has_unknown_slot: bool
+    reason: str
 
 
 @dataclass(frozen=True)
@@ -524,6 +537,140 @@ def decay_slot1_remaining_s(
     return max(0.0, float(bldg_state.slot1_remaining_s) - elapsed_s)
 
 
+def _is_known_zero_second_instant_slot(
+    item: str | None,
+    *,
+    daily: FactoryDailyCalibration,
+    permanent_set: set[str],
+) -> bool:
+    if not item:
+        return False
+    if item in permanent_set:
+        return True
+    observed = daily.observed_effective_durations_s.get(item)
+    return observed is not None and float(observed) == 0.0
+
+
+def classify_entry_queue_snapshot(
+    *,
+    queue_occupied: int,
+    queue_slots: Sequence[str | None],
+    slot1_remaining_s: float | None,
+    daily: FactoryDailyCalibration,
+    permanent_instant_items: Collection[str] = (),
+    empty_threshold_s: float = DEFAULT_ENTRY_EMPTY_THRESHOLD_S,
+) -> EntryQueueClassification:
+    """进厂首帧截图 `< 5 秒` 判空纯函数原语。
+
+    真值表：
+    - 队列占用为 0 且无非空槽名 -> `empty`（`0.0s`）；
+    - 第 1 槽倒计时不可读（`None` 或 `< 0`）：
+      - 若全部占用槽均已知为永久秒产或当日实测 `0.0s` 秒产 -> `empty`（`0.0s`）；
+      - 若后续已知槽耗时之和已达阈值（`>= empty_threshold_s`）-> 整队剩余下界已达阈值，直接判 `non_empty`（0 等待）；
+      - 否则 -> `fallback_probe_5s`（需 5 秒兜底复截）；
+    - 第 1 槽倒计时可读（`>= 0`）：
+      - 累加 `slot1_remaining_s` 与第 2..N 槽的已知正耗时（永久/0s 秒产记 `0.0`，未识别名或未实测槽标 `has_unknown_slot=True`）；
+      - 已知总剩余 `>= empty_threshold_s`（即使含未知后槽，已知下界已达阈值）-> `non_empty`（0 等待）；
+      - 已知总剩余 `< empty_threshold_s` 且无未知后槽 -> `empty`；
+      - 已知总剩余 `< empty_threshold_s` 且含未知后槽 -> `fallback_probe_5s`。
+    """
+    threshold_s = max(0.0, float(empty_threshold_s))
+    occ = max(0, int(queue_occupied))
+    permanent_set = {
+        str(name).strip() for name in permanent_instant_items if str(name).strip()
+    }
+    normalized_slots: list[str | None] = [
+        (str(slot).strip() if slot is not None and str(slot).strip() else None)
+        for slot in queue_slots
+    ]
+    non_empty_indices = [
+        idx for idx, name in enumerate(normalized_slots) if name is not None
+    ]
+    if occ <= 0 and not non_empty_indices:
+        return EntryQueueClassification(
+            classification="empty",
+            known_total_remaining_s=0.0,
+            has_unknown_slot=False,
+            reason="zero_occupied",
+        )
+
+    eff_occ = max(occ, (non_empty_indices[-1] + 1) if non_empty_indices else 0)
+    active_slots: list[str | None] = [
+        normalized_slots[idx] if idx < len(normalized_slots) else None
+        for idx in range(eff_occ)
+    ]
+
+    if slot1_remaining_s is None or float(slot1_remaining_s) < 0.0:
+        all_known_instant = bool(active_slots) and all(
+            _is_known_zero_second_instant_slot(
+                slot_name, daily=daily, permanent_set=permanent_set
+            )
+            for slot_name in active_slots
+        )
+        if all_known_instant and 0.0 < threshold_s:
+            return EntryQueueClassification(
+                classification="empty",
+                known_total_remaining_s=0.0,
+                has_unknown_slot=False,
+                reason="all_known_instant_slots",
+            )
+        known_tail_s = 0.0
+        for slot_name in active_slots[1:]:
+            if slot_name is None:
+                continue
+            observed = daily.observed_effective_durations_s.get(slot_name)
+            if observed is not None and float(observed) > 0.0:
+                known_tail_s += float(observed)
+        if known_tail_s >= threshold_s:
+            return EntryQueueClassification(
+                classification="non_empty",
+                known_total_remaining_s=known_tail_s,
+                has_unknown_slot=True,
+                reason="known_tail_at_or_over_5s",
+            )
+        return EntryQueueClassification(
+            classification="fallback_probe_5s",
+            known_total_remaining_s=max(0.0, known_tail_s),
+            has_unknown_slot=True,
+            reason="unreadable_slot1_countdown",
+        )
+
+    known_total_s = max(0.0, float(slot1_remaining_s))
+    has_unknown_slot = False
+    for slot_name in active_slots[1:]:
+        if _is_known_zero_second_instant_slot(
+            slot_name, daily=daily, permanent_set=permanent_set
+        ):
+            continue
+        if slot_name is not None:
+            observed = daily.observed_effective_durations_s.get(slot_name)
+            if observed is not None and float(observed) > 0.0:
+                known_total_s += float(observed)
+                continue
+        has_unknown_slot = True
+
+    if known_total_s >= threshold_s:
+        return EntryQueueClassification(
+            classification="non_empty",
+            known_total_remaining_s=known_total_s,
+            has_unknown_slot=has_unknown_slot,
+            reason="total_at_or_over_5s",
+        )
+    if not has_unknown_slot:
+        return EntryQueueClassification(
+            classification="empty",
+            known_total_remaining_s=known_total_s,
+            has_unknown_slot=False,
+            reason="total_under_5s",
+        )
+    return EntryQueueClassification(
+        classification="fallback_probe_5s",
+        known_total_remaining_s=known_total_s,
+        has_unknown_slot=True,
+        reason="unknown_trailing_slot_under_5s",
+    )
+
+
 def estimate_queue_known_remaining_s(
     *,
     queue_slots: Sequence[str],
@@ -840,8 +987,8 @@ def should_skip_factory_visit(
                 # 统一算法契约：非空厂在未到 next_claim_at_ms 前：
                 # 1) 仅在显式开启 fill_non_empty_instant_slots 时才允许空位补秒产进厂（默认关闭）；
                 # 2) 开启短队列续排且整队剩余已知总时长严格 < 5 分钟（不含未知槽）、有可用空槽，
-                #    且存在至少 1 项已知正耗时可排非秒产加上后总时长仍严格 < 5 分钟 -> 进厂续排；
-                # 否则（含 6/6 满槽、剩余 >= 5 分钟、含未知槽或塞不下任何 <5 分钟非秒产）0 点击跳过。
+                #    且存在至少 1 项已知正耗时可排非秒产加上后总时长 <= 5 分钟（含等号）-> 进厂续排；
+                # 否则（含 6/6 满槽、剩余 >= 5 分钟、含未知槽或塞不下任何 <=5 分钟非秒产）0 点击跳过。
                 if fill_non_empty_instant_slots and usable_free > 0 and has_instant_gap:
                     needed.append(building)
                 elif top_up_short_non_empty and usable_free > 0 and has_long_gap:
@@ -860,7 +1007,7 @@ def should_skip_factory_visit(
                     )
                     if (
                         not has_unknown_slot
-                        and rem_known_s < DEFAULT_MIN_BATCH_DURATION_S
+                        and rem_known_s < DEFAULT_MIN_BATCH_DURATION_S - 1e-9
                     ):
                         remaining_budget_s = DEFAULT_MIN_BATCH_DURATION_S - rem_known_s
                         can_fit_under_budget = any(
@@ -868,7 +1015,7 @@ def should_skip_factory_visit(
                                 (dur := state.daily.observed_effective_durations_s.get(cand))
                                 is not None
                                 and float(dur) > 0.0
-                                and float(dur) < remaining_budget_s
+                                and float(dur) <= remaining_budget_s + 1e-9
                             )
                             for cand in long_gap_items
                         )

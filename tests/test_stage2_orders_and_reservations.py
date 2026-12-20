@@ -286,7 +286,7 @@ async def _run_modular_stage2(
         "island.factory:snapshot",
         {"stock": dict(stage1.stock)},
         scope=FactScope.WAVE,
-        producer_task_id="island.factory:collect",
+        producer_task_id="island.factory:produce",
         observed_at_ms=bundle.clock.now_ms(),
         day_key=ctx.day_key,
     )
