@@ -857,8 +857,9 @@ async def test_stage4_special_buildings_fresh_water_priority_seed_dual_track_and
     pass2_buildings = produce_out["buildings"]
     # 1. 海水提取厂（常规厂）：Issue #158 合并后由统一 produce 闭环按淡水优先水位排产
     assert pass2_buildings["海水提取厂"].long_idle_queued.get("淡水", 0) >= 1
-    # 2. 选种厂：保留专属双轨护绿洲原种，仅补小麦种子到 3（缺 2），绝不冲常规 50 上限，也不乱造玉米种子
-    assert pass2_buildings["选种厂"].long_idle_queued == {"小麦种子": 2}
+    # 2. 选种厂：保留专属双轨护绿洲原种，遵循 ADR-0024 <= 5 分钟封顶（小麦种子 30 分钟 > 5 分钟仅排 1 槽即停），
+    #    绝不冲常规 50 上限，也不乱造玉米种子
+    assert pass2_buildings["选种厂"].long_idle_queued == {"小麦种子": 1}
     # 3. 兵工厂：保留专属 arsenalStock 水位，仅补耐火砖 2 个
     assert pass2_buildings["兵工厂"].long_idle_queued.get("耐火砖", 0) <= 2
     assert set(pass2_buildings["兵工厂"].long_idle_queued.keys()) <= {"耐火砖"}

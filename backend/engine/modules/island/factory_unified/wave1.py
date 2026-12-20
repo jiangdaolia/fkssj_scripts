@@ -18,7 +18,11 @@ from backend.engine.factory_progress_ledger import (
     decay_slot1_remaining_s,
     project_building_progress,
 )
-from backend.engine.modules.island._supply_helpers import raise_if_interrupted
+from backend.engine.modules.island._supply_helpers import (
+    ocr_roi,
+    parse_duration_seconds_optional,
+    raise_if_interrupted,
+)
 from backend.engine.modules.island.factory_unified.click_ops import (
     _FactoryRingNavigator,
     _expand_queue_slots,
@@ -66,6 +70,7 @@ def _service_special_building_wave1(
     obs_in_progress: dict[str, int] = {}
     obs_queue_occupied = 0
     obs_slot1_rem_s: float | None = None
+    sp_templates: list[tuple[str, Any, Any]] = []
     # 当尚无旧 collect 快照（单次原子进出）时，原地扫描特殊建筑面板自建账；
     # 若已有 snap1，保留其更精确的已解锁子集与槽位基线，避免无绿格纯色帧按等级推断覆写。
     if snap1 is None:
@@ -97,9 +102,21 @@ def _service_special_building_wave1(
         if bldg_unlocked and (
             sp_templates or official_name not in runtime.unlocked_by_building
         ):
-            runtime.unlocked_by_building[official_name] = set(bldg_unlocked)
+            if need_inspect_sp:
+                merged_sp_unlocked = set(bldg_unlocked)
+            else:
+                merged_sp_unlocked = (
+                    set(runtime.unlocked_by_building.get(official_name, ()))
+                    | set(
+                        runtime.state.daily.unlocked_items_by_building.get(
+                            official_name, ()
+                        )
+                    )
+                    | set(bldg_unlocked)
+                )
+            runtime.unlocked_by_building[official_name] = merged_sp_unlocked
             runtime.state.daily.unlocked_items_by_building[official_name] = tuple(
-                sorted(bldg_unlocked)
+                sorted(merged_sp_unlocked)
             )
         runtime.record_building_stock_snapshot(
             official_name, obs_bldg_stock, obs_bldg_cap
@@ -137,6 +154,61 @@ def _service_special_building_wave1(
         cur_free = max(0, int(snap1.free_slots))
     else:
         cur_free = DEFAULT_QUEUE_CAPACITY
+
+    # 选种厂进厂 `< 5 秒` 判空（ADR-0024 / 工单 #191）：整队已知剩余 < 5s 出队清空后按空队列执行秒产全补满
+    if official_name == "选种厂" and produce_allowed and existing_sp_slots:
+        if sp_slot1_rem_s is None and getattr(runtime.ctx, "ports", None) is not None:
+            cd_text_sp = " ".join(
+                line.text.strip()
+                for line in ocr_roi(
+                    runtime.ctx,
+                    navigator.frame,
+                    fac.FACTORY_SLOT1_COUNTDOWN_ROI,
+                    roi_name="factory_slot1_countdown",  # type: ignore[arg-type]
+                )
+            )
+            cd_raw_sp = parse_duration_seconds_optional(cd_text_sp)
+            if cd_raw_sp is not None and cd_raw_sp >= 0:
+                sp_slot1_rem_s = float(cd_raw_sp)
+
+        sp_in_prog_for_cls: dict[str, int] = {}
+        for s_it in existing_sp_slots:
+            if s_it != "__unknown__":
+                sp_in_prog_for_cls[s_it] = sp_in_prog_for_cls.get(s_it, 0) + 1
+        sp_slot_items_for_cls: list[str | None] | None = (
+            obs_slot_items
+            if obs_slot_items is not None
+            else [None if s == "__unknown__" else s for s in existing_sp_slots]
+        )
+        entry_res_sp = resolve_entry_queue_under_5s(
+            runtime,
+            navigator,
+            templates=sp_templates,
+            slot_items=sp_slot_items_for_cls,
+            bldg_in_progress=sp_in_prog_for_cls,
+            queue_occupied=len(existing_sp_slots),
+            slot1_remaining_s=sp_slot1_rem_s,
+        )
+        if entry_res_sp.preempted:
+            return
+        if entry_res_sp.queue_occupied <= 0:
+            existing_sp_slots = ()
+            sp_slot1_rem_s = None
+            preserved_sp_next_claim_ms = None
+            cur_free = DEFAULT_QUEUE_CAPACITY
+        else:
+            existing_sp_slots = _expand_queue_slots(
+                entry_res_sp.slot_items,
+                entry_res_sp.bldg_in_progress,
+                queue_occupied=entry_res_sp.queue_occupied,
+            )
+            sp_slot1_rem_s = entry_res_sp.slot1_remaining_s
+            cur_free = max(0, DEFAULT_QUEUE_CAPACITY - len(existing_sp_slots))
+            if (
+                prev_dyn_sp is not None
+                and existing_sp_slots != prev_dyn_sp.queue_slots
+            ):
+                preserved_sp_next_claim_ms = None
 
     # 用本建筑实时观测队列替换旧波次残留的 in_progress_by_item，防止已完工队列跨波次泄漏导致漏补产
     for r_node in bldg_ordered:
@@ -395,9 +467,21 @@ async def run_wave1_ring_and_instant_convergence(
         if bldg_unlocked and (
             templates or official_name not in runtime.unlocked_by_building
         ):
-            runtime.unlocked_by_building[official_name] = set(bldg_unlocked)
+            if need_inspect_cells:
+                merged_reg_unlocked = set(bldg_unlocked)
+            else:
+                merged_reg_unlocked = (
+                    set(runtime.unlocked_by_building.get(official_name, ()))
+                    | set(
+                        runtime.state.daily.unlocked_items_by_building.get(
+                            official_name, ()
+                        )
+                    )
+                    | set(bldg_unlocked)
+                )
+            runtime.unlocked_by_building[official_name] = merged_reg_unlocked
             runtime.state.daily.unlocked_items_by_building[official_name] = tuple(
-                sorted(bldg_unlocked)
+                sorted(merged_reg_unlocked)
             )
         _snapshot_regular_building_stock(
             runtime, official_name, bldg_ordered, bldg_stock_obs, bldg_stock_cap_obs
