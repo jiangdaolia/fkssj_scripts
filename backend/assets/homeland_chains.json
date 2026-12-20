@@ -1,0 +1,361 @@
+{
+  "schemaVersion": 1,
+  "systems": {
+    "fishing": {
+      "displayName": "捕鱼体系",
+      "mainChain": "fish_main",
+      "subChain": "fish_sub",
+      "secondaryComponentChain": null
+    },
+    "salvage": {
+      "displayName": "打捞与净水体系",
+      "mainChain": "water",
+      "subChain": null,
+      "secondaryComponentChain": "filter"
+    },
+    "sewing": {
+      "displayName": "缝纫体系",
+      "mainChain": "cloth_main",
+      "subChain": "paper_sub",
+      "secondaryComponentChain": null
+    },
+    "woodworking": {
+      "displayName": "木工与家具体系",
+      "mainChain": "wood_main",
+      "subChain": "toy_sub",
+      "secondaryComponentChain": null
+    },
+    "coral": {
+      "displayName": "珊瑚与珠宝体系",
+      "mainChain": "coral_main",
+      "subChain": null,
+      "secondaryComponentChain": null
+    }
+  },
+  "chains": {
+    "fish_main": {
+      "system": "fishing",
+      "role": "main",
+      "displayName": "捕鱼主产",
+      "items": [
+        "鱼",
+        "生鱼片",
+        "鱼饼",
+        "鱼丸",
+        "烤鱼丸",
+        "烤鱼",
+        "香煎鱼排",
+        "鱼饼汉堡",
+        "鱼子酱",
+        "海鲜披萨",
+        "仰望星空"
+      ],
+      "producerKeywords": [
+        "咸鱼风干机",
+        "鱼桶",
+        "渔网",
+        "捕鱼",
+        "鱼钩"
+      ],
+      "isByproduct": false,
+      "safetyCapLevel": 5,
+      "consumableProducer": false,
+      "maxBurstTaps": 18
+    },
+    "fish_sub": {
+      "system": "fishing",
+      "role": "sub",
+      "displayName": "捕鱼副产（鱼皮）",
+      "items": [
+        "鱼皮",
+        "鱼露",
+        "鱼油",
+        "鱼胶",
+        "鱼胶汤",
+        "鱼蛋白",
+        "鱼油胶囊"
+      ],
+      "producerKeywords": [
+        "咸鱼风干机",
+        "渔网",
+        "捕鱼"
+      ],
+      "isByproduct": true,
+      "safetyCapLevel": 3,
+      "consumableProducer": false,
+      "maxBurstTaps": 18
+    },
+    "filter": {
+      "system": "salvage",
+      "role": "secondary_producer_component",
+      "displayName": "打捞净水组件（海水过滤器）",
+      "items": [
+        "玻璃",
+        "过滤漏斗",
+        "尿液过滤器",
+        "海水提取器",
+        "海水过滤器"
+      ],
+      "producerKeywords": [
+        "简易打捞网",
+        "打捞网",
+        "塑料篮",
+        "打捞工具箱",
+        "氧气瓶"
+      ],
+      "isByproduct": false,
+      "safetyCapLevel": 5,
+      "consumableProducer": false,
+      "maxBurstTaps": 18
+    },
+    "water": {
+      "system": "salvage",
+      "role": "water",
+      "displayName": "水系产物",
+      "items": [
+        "海水混合物",
+        "淡水",
+        "净化水",
+        "苏打水",
+        "海藻水",
+        "海藻汁",
+        "海藻酒",
+        "海藻鸡尾酒",
+        "什锦鸡尾酒",
+        "海藻能量饮料"
+      ],
+      "producerKeywords": [
+        "海水过滤器"
+      ],
+      "isByproduct": false,
+      "safetyCapLevel": 3,
+      "consumableProducer": true,
+      "maxBurstTaps": 10,
+      "requiresSecondaryProducer": {
+        "chainId": "filter",
+        "itemName": "海水过滤器",
+        "level": 5,
+        "maxOnBoard": 1,
+        "estimatedUses": 12,
+        "conservativeMaxBurst": 10
+      }
+    },
+    "cloth_main": {
+      "system": "sewing",
+      "role": "main",
+      "displayName": "缝纫主产",
+      "items": [
+        "碎布",
+        "长绳",
+        "布匹",
+        "隔热棉",
+        "衣服",
+        "救生衣",
+        "渔夫帽",
+        "睡袋",
+        "连衣裙",
+        "鱼皮睡袋"
+      ],
+      "producerKeywords": [
+        "线团",
+        "手轮",
+        "针线包",
+        "纺锤",
+        "织布机",
+        "缝纫机"
+      ],
+      "isByproduct": false,
+      "safetyCapLevel": 5,
+      "consumableProducer": false,
+      "maxBurstTaps": 18
+    },
+    "paper_sub": {
+      "system": "sewing",
+      "role": "sub",
+      "displayName": "缝纫副产（粗纸）",
+      "items": [
+        "粗纸",
+        "卷纸",
+        "纸袋",
+        "礼品盒",
+        "风筝",
+        "报纸",
+        "扑克牌"
+      ],
+      "producerKeywords": [
+        "线团",
+        "针线包",
+        "纺锤",
+        "织布机",
+        "缝纫机"
+      ],
+      "isByproduct": true,
+      "safetyCapLevel": 3,
+      "consumableProducer": false,
+      "maxBurstTaps": 18
+    },
+    "wood_main": {
+      "system": "woodworking",
+      "role": "main",
+      "displayName": "木工家具主产",
+      "items": [
+        "螺丝",
+        "预制板",
+        "木板",
+        "吊灯",
+        "桌子",
+        "吊床",
+        "躺椅",
+        "橱柜",
+        "沙发",
+        "烤箱"
+      ],
+      "producerKeywords": [
+        "扳手",
+        "工具箱",
+        "电钻",
+        "木工台",
+        "锯子",
+        "锤子"
+      ],
+      "isByproduct": false,
+      "safetyCapLevel": 5,
+      "consumableProducer": false,
+      "maxBurstTaps": 18
+    },
+    "toy_sub": {
+      "system": "woodworking",
+      "role": "sub",
+      "displayName": "木工副产（玩具）",
+      "items": [
+        "胶水",
+        "漂流瓶",
+        "鱼皮风筝",
+        "海洋球",
+        "鱼骨象棋",
+        "彩陶黏土",
+        "冲浪板",
+        "牵线木偶"
+      ],
+      "producerKeywords": [
+        "工具箱",
+        "电钻",
+        "木工台"
+      ],
+      "isByproduct": true,
+      "safetyCapLevel": 3,
+      "consumableProducer": false,
+      "maxBurstTaps": 18
+    },
+    "coral_main": {
+      "system": "coral",
+      "role": "main",
+      "displayName": "珊瑚珠宝主产",
+      "items": [
+        "小海螺",
+        "珍珠",
+        "珊瑚手串",
+        "鱼骨挂坠",
+        "珍珠手环",
+        "水晶戒指",
+        "金鱼耳环",
+        "珍珠胸针",
+        "珍珠项链",
+        "金银挂坠"
+      ],
+      "producerKeywords": [
+        "珊瑚礁",
+        "珊瑚",
+        "贝壳",
+        "珠宝盒",
+        "珍珠贝"
+      ],
+      "isByproduct": false,
+      "safetyCapLevel": 5,
+      "consumableProducer": false,
+      "maxBurstTaps": 18
+    },
+    "stamina_bottle": {
+      "system": "consumable",
+      "role": "consumable_stamina",
+      "displayName": "工坊体力瓶",
+      "items": [
+        "1级体力瓶",
+        "2级体力瓶",
+        "3级体力瓶",
+        "4级体力瓶",
+        "5级体力瓶"
+      ],
+      "producerKeywords": [],
+      "isByproduct": false,
+      "safetyCapLevel": 5,
+      "consumableProducer": false,
+      "maxBurstTaps": 0
+    },
+    "coin": {
+      "system": "consumable",
+      "role": "consumable_coin",
+      "displayName": "家园币道具",
+      "items": [
+        "1级家园币",
+        "少量家园币",
+        "3级家园币",
+        "一叠家园币",
+        "5级家园币"
+      ],
+      "producerKeywords": [],
+      "isByproduct": false,
+      "safetyCapLevel": 5,
+      "consumableProducer": false,
+      "maxBurstTaps": 0
+    }
+  },
+  "aliases": {
+    "紙袋": {
+      "chainId": "paper_sub",
+      "level": 3
+    },
+    "长裤": {
+      "chainId": "cloth_main",
+      "level": 10
+    },
+    "2级家园币": {
+      "chainId": "coin",
+      "level": 2
+    },
+    "4级家园币": {
+      "chainId": "coin",
+      "level": 4
+    }
+  },
+  "producerNames": [
+    "咸鱼风干机",
+    "鱼桶",
+    "渔网",
+    "捕鱼",
+    "鱼钩",
+    "简易打捞网",
+    "打捞网",
+    "塑料篮",
+    "打捞工具箱",
+    "氧气瓶",
+    "海水过滤器",
+    "线团",
+    "手轮",
+    "针线包",
+    "纺锤",
+    "织布机",
+    "缝纫机",
+    "扳手",
+    "工具箱",
+    "电钻",
+    "木工台",
+    "锯子",
+    "锤子",
+    "珊瑚礁",
+    "珊瑚",
+    "贝壳",
+    "珠宝盒",
+    "珍珠贝"
+  ]
+}
