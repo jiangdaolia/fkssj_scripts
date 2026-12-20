@@ -24,7 +24,7 @@ uv sync --frozen --offline 2>/dev/null || uv sync --frozen
 echo "[gates] 4/5 ruff check (backend + tests)"
 uv run ruff check backend tests
 
-echo "[gates] 5/5 pytest (backend)"
-uv run pytest
+echo "[gates] 5/5 pytest (backend, parallel)"
+uv run pytest -n auto --dist loadscope
 
 echo "[gates] All frontend & backend gates passed."

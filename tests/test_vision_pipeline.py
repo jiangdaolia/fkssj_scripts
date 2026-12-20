@@ -284,3 +284,64 @@ def test_clean_hud_anchor_survives_top_right_status_badge_and_rejects_popup() ->
     assert blocked_res.matched is False
     assert blocked_res.score < anchor.threshold
 
+
+def test_fast_badge_masked_ccoeff_matches_opencv_reference_and_uniform_roi(tmp_path) -> None:
+    """快速 FFT+积分图角标遮罩匹配与 OpenCV 原生 mask 匹配数值等价，且配方缓存随文件变更立即失效。"""
+    from backend.engine.recipe_dag import load_and_validate_recipe_catalog
+    from backend.vision.pipeline import OpenCVVisionPipeline
+    from backend.vision.templates import VisionTemplateStore
+
+    store = VisionTemplateStore()
+    pipeline = OpenCVVisionPipeline(template_store=store)
+    rng = np.random.default_rng(2026)
+
+    for anchor_name in store.clean_hud_anchor_names:
+        anchor = store.get_ui_anchor(anchor_name)
+        th, tw = anchor.image_bgr.shape[:2]
+        roi = anchor.roi
+        roi_h = roi.y2 - roi.y1
+        roi_w = roi.x2 - roi.x1
+        badge_mask = np.full((th, tw), 255, dtype=np.uint8)
+        badge_mask[0 : int(th * 0.42), int(tw * 0.58) :] = 0
+
+        # 场景 1：噪声背景 + 嵌模板 + 右上角角标遮挡
+        roi_img = rng.integers(0, 256, size=(roi_h, roi_w, 3), dtype=np.uint8)
+        oy, ox = min(10, roi_h - th), min(12, roi_w - tw)
+        roi_img[oy : oy + th, ox : ox + tw] = anchor.image_bgr
+        roi_img[oy : oy + int(th * 0.42), ox + int(tw * 0.58) : ox + tw] = rng.integers(
+            0, 256, size=(int(th * 0.42), tw - int(tw * 0.58), 3), dtype=np.uint8
+        )
+        ref = cv2.matchTemplate(
+            roi_img, anchor.image_bgr, cv2.TM_CCOEFF_NORMED, mask=badge_mask
+        )
+        ref = np.clip(np.nan_to_num(ref, nan=0.0, posinf=0.0, neginf=0.0), -1.0, 1.0)
+        _, ref_val, _, ref_loc = cv2.minMaxLoc(ref)
+
+        fast_val, fast_loc = pipeline._match_badge_masked_ccoeff(roi_img, anchor.image_bgr)
+        assert abs(fast_val - float(ref_val)) < 1e-5
+        assert fast_loc == (int(ref_loc[0]), int(ref_loc[1]))
+
+        # 场景 2：纯色无方差帧（快速短路路径）
+        uniform_frame = np.full((1674, 894, 3), (18, 32, 46), dtype=np.uint8)
+        u_res = pipeline.match_ui_anchor(uniform_frame, anchor_name)
+        assert u_res.matched is False
+        assert u_res.score == 0.0
+
+    # 配方缓存元信息失效校验
+    recipe_file = tmp_path / "recipes.yaml"
+    recipe_file.write_text(
+        "schemaVersion: 1\nitems:\n  木材:\n    category: gatherable\n    gatherMethod: 拾荒\n",
+        encoding="utf-8",
+    )
+    cat1 = load_and_validate_recipe_catalog(recipe_file)
+    assert set(cat1.keys()) == {"木材"}
+
+    recipe_file.write_text(
+        "schemaVersion: 1\nitems:\n  木材:\n    category: gatherable\n    gatherMethod: 拾荒\n"
+        "  鱼:\n    category: gatherable\n    gatherMethod: 钓鱼\n",
+        encoding="utf-8",
+    )
+    cat2 = load_and_validate_recipe_catalog(recipe_file)
+    assert set(cat2.keys()) == {"木材", "鱼"}
+
+

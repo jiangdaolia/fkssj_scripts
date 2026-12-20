@@ -20,6 +20,10 @@ import yaml
 if TYPE_CHECKING:
     from backend.engine.scheduling_projector import SchedulingProjection
 
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_RECIPE_CATALOG_CACHE: dict[tuple[Path, int, int, int], dict[str, "RecipeNode"]] = {}
+_RECIPE_CATALOG_CACHE_MAX_ENTRIES = 16
+
 DEFAULT_NATIVE_STOCK_CAP = 50
 DEFAULT_CROP_YIELD_PER_PLOT = 5
 DEFAULT_INSTANT_CRAFT_THRESHOLD_SECONDS = 5
@@ -197,7 +201,13 @@ def load_and_validate_recipe_catalog(
     if not yaml_path.is_file():
         raise FileNotFoundError(f"缺少声明式四层配方资产文件: {yaml_path}")
 
-    raw_doc = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+    st = yaml_path.stat()
+    cache_key = (yaml_path.resolve(), st.st_ino, st.st_mtime_ns, st.st_size)
+    cached = _RECIPE_CATALOG_CACHE.get(cache_key)
+    if cached is not None:
+        return dict(cached)
+
+    raw_doc = yaml.load(yaml_path.read_text(encoding="utf-8"), Loader=_YAML_LOADER)
     if not isinstance(raw_doc, Mapping):
         raise ValueError(f"配方资产 {yaml_path.name} 顶层必须为 YAML 映射对象")
 
@@ -333,6 +343,9 @@ def load_and_validate_recipe_catalog(
         if color.get(item_name, 0) == 0:
             _dfs_check_acyclic(item_name, [])
 
+    if len(_RECIPE_CATALOG_CACHE) >= _RECIPE_CATALOG_CACHE_MAX_ENTRIES:
+        _RECIPE_CATALOG_CACHE.clear()
+    _RECIPE_CATALOG_CACHE[cache_key] = dict(nodes)
     return nodes
 
 

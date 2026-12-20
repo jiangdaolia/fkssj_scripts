@@ -51,6 +51,10 @@ from backend.vision.calibration import (
 
 TemplateSource = Literal["seed", "override"]
 
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_BGR_IMAGE_CACHE: dict[tuple[Path, int, int, int], np.ndarray] = {}
+_BGR_IMAGE_CACHE_MAX_ENTRIES = 512
+
 DEFAULT_SEED_DIR = Path(__file__).resolve().parents[1] / "assets" / "vision"
 DEFAULT_OVERRIDE_DIR = Path(__file__).resolve().parents[2] / "data" / "vision-overrides"
 
@@ -92,7 +96,7 @@ class BubbleTemplate:
 def _read_yaml_mapping(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {}
-    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    raw = yaml.load(path.read_text(encoding="utf-8"), Loader=_YAML_LOADER)
     if raw is None:
         return {}
     if not isinstance(raw, dict):
@@ -101,7 +105,13 @@ def _read_yaml_mapping(path: Path) -> dict[str, Any]:
 
 
 def _read_bgr_image(path: Path) -> np.ndarray:
-    """跨平台兼容中文路径的 BGR 图像读取。"""
+    """跨平台兼容中文路径的 BGR 图像读取（按文件元信息缓存只读解码结果并返回独立拷贝）。"""
+    st = path.stat()
+    cache_key = (path.resolve(), st.st_ino, st.st_mtime_ns, st.st_size)
+    cached = _BGR_IMAGE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached.copy()
+
     raw_bytes = path.read_bytes()
     if not raw_bytes:
         raise ValueError(f"Empty image file: {path}")
@@ -109,7 +119,10 @@ def _read_bgr_image(path: Path) -> np.ndarray:
     img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
     if img is None or img.ndim != 3 or img.shape[0] == 0 or img.shape[1] == 0:
         raise ValueError(f"Failed to decode 3-channel BGR image: {path}")
-    return img
+    if len(_BGR_IMAGE_CACHE) >= _BGR_IMAGE_CACHE_MAX_ENTRIES:
+        _BGR_IMAGE_CACHE.clear()
+    _BGR_IMAGE_CACHE[cache_key] = img
+    return img.copy()
 
 
 def _parse_rect(raw: Any, *, field_name: str) -> Rect:
