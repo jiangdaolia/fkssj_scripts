@@ -19,6 +19,7 @@ from backend.vision.macos.overlay_bar import (
     quartz_rect_to_appkit_rect,
 )
 from backend.vision.macos.runtime import (
+    DEFAULT_FRONTMOST_CACHE_TTL_S,
     MACOS_FRAMEWORK_MODULES,
     SCRIPT_EVENT_USER_DATA_TAG,
     MacOSPermissionError,
@@ -28,6 +29,7 @@ from backend.vision.macos.runtime import (
     SystemRuntimeClock,
     build_permission_guidance,
     check_macos_permissions,
+    clear_frontmost_app_cache,
     load_macos_framework,
     parse_lsappinfo_frontmost_output,
     probe_macos_framework_availability,
@@ -48,6 +50,7 @@ from backend.vision.macos.window_session import (
 
 __all__ = [
     "AppleVisionOcrBackend",
+    "DEFAULT_FRONTMOST_CACHE_TTL_S",
     "DEFAULT_OVERLAY_GAP_PT",
     "DEFAULT_OVERLAY_HEIGHT_PT",
     "DEFAULT_WINDOW_TITLE_KEYWORD",
@@ -74,6 +77,7 @@ __all__ = [
     "build_macos_platform_ports",
     "build_permission_guidance",
     "check_macos_permissions",
+    "clear_frontmost_app_cache",
     "compute_overlay_frame_quartz",
     "compute_safe_titlebar_click_point",
     "decode_bgra_buffer_with_stride",

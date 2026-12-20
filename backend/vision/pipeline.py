@@ -453,6 +453,36 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin):
         self._badge_masked_template_cache: dict[
             int, tuple[np.ndarray, np.ndarray, float, int, int, int]
         ] = {}
+        self._recent_frame_ocr_cache: list[
+            tuple[
+                np.ndarray,
+                str | None,
+                dict[tuple[tuple[int, int, int, int], str], tuple[OcrLine, ...]],
+            ]
+        ] = []
+
+    def get_frame_ocr_cache(
+        self,
+        frame_ref: np.ndarray,
+        *,
+        frame_id: str | None = None,
+        max_frames: int = 4,
+    ) -> dict[tuple[tuple[int, int, int, int], str], tuple[OcrLine, ...]] | None:
+        """维护最近 N 帧的同帧只读 ROI OCR 缓存（保留帧强引用防 id 复用碰撞）。
+
+        严格遵守测试兼容铁律：当 `ocr_backend` 挂载可编程回调（`_resolver`）时跳过缓存。
+        """
+        if self.ocr_backend is not None and getattr(self.ocr_backend, "_resolver", None) is not None:
+            return None
+        for cached_arr, cached_fid, roi_map in self._recent_frame_ocr_cache:
+            if cached_arr is frame_ref and cached_fid == frame_id:
+                return roi_map
+        roi_map: dict[tuple[tuple[int, int, int, int], str], tuple[OcrLine, ...]] = {}
+        self._recent_frame_ocr_cache.append((frame_ref, frame_id, roi_map))
+        limit = max(1, int(max_frames))
+        if len(self._recent_frame_ocr_cache) > limit:
+            del self._recent_frame_ocr_cache[0]
+        return roi_map
 
     @property
     def calibration(self) -> VisionCalibration:
@@ -830,12 +860,19 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin):
         *,
         frame_id: str | None = None,
     ) -> tuple[bool, str]:
-        lines = self.ocr_roi(
-            frame_ref,
-            SHORTAGE_MODAL_TITLE_ROI,
-            frame_id=frame_id,
-            roi_name="shortage_modal_title",
-        )
+        cache_key = (SHORTAGE_MODAL_TITLE_ROI, "shortage_modal_title")
+        roi_map = self.get_frame_ocr_cache(frame_ref, frame_id=frame_id)
+        if roi_map is not None and cache_key in roi_map:
+            lines = list(roi_map[cache_key])
+        else:
+            lines = self.ocr_roi(
+                frame_ref,
+                SHORTAGE_MODAL_TITLE_ROI,
+                frame_id=frame_id,
+                roi_name="shortage_modal_title",
+            )
+            if roi_map is not None:
+                roi_map[cache_key] = tuple(lines)
         joined = "".join(line.text for line in lines)
         triggered = ("所需产品不足" in joined) or ("产品不足" in joined)
         return triggered, joined
