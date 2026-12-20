@@ -1536,3 +1536,29 @@ def test_resolve_shelter_bubble_click_pt_avoids_shortage_diamond_across_heights(
             hits = [z.name for z in DEFAULT_FORBIDDEN_CLICK_ZONES if z.contains(bx + dx, by + dy)]
             assert not hits, f"{name}: ({bx + dx}, {by + dy}) hit forbidden {hits}"
 
+
+def test_homeland_nav_reads_shelter_bubble_even_when_clean_hud_anchor_dips_without_red_back() -> None:
+    """回归：点指挥中心弹出气泡且无红返回时，即使单锚点微降致 is_clean_hud=False 也先验真「庇护所」气泡而不误消。"""
+    from backend.engine.modules.island._homeland_nav import enter_homeland_workshop
+
+    (harness, ctx), state = _build_homeland_nav_simulator()
+    orig_check_hud = harness.bundle.vision.check_clean_hud
+
+    def _dip_hud_on_cmd_bubble(frame_bgr: np.ndarray) -> Any:
+        res = orig_check_hud(frame_bgr)
+        if state["screen"] == "cmd_bubble":
+            return type(res)(
+                is_clean_hud=False,
+                matched_anchors=res.matched_anchors[:-1],
+                missing_anchors=("hud_task_clipboard",),
+                has_red_back_button=False,
+                anchor_scores=res.anchor_scores,
+            )
+        return res
+
+    harness.bundle.vision.check_clean_hud = _dip_hud_on_cmd_bubble  # type: ignore[method-assign]
+    entry = enter_homeland_workshop(ctx)
+    assert entry.verified is True
+    assert state["screen"] == "workshop"
+
+
