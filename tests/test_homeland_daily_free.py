@@ -524,9 +524,12 @@ def _build_daily_free_e2e_harness(
         if scr == "hud_panned" and roi_name == "homeland_command_center":
             return []
         if scr == "cmd_bubble" and roi_name == "homeland_command_bubble":
+            from backend.engine.modules.island._homeland_nav import COMMAND_CENTER_BUBBLE_ROI
+
+            bx1, by1, _, _ = COMMAND_CENTER_BUBBLE_ROI
             return [
-                OcrLine("委任", 0.97, (60, 140, 140, 190)),
-                OcrLine("庇护所", 0.98, (194, 143, 308, 191)),
+                OcrLine("委任", 0.97, (187 - bx1, 1287 - by1, 258 - bx1, 1324 - by1)),
+                OcrLine("庇护所", 0.98, (306 - bx1, 1287 - by1, 418 - bx1, 1321 - by1)),
             ]
         if scr == "shelter":
             if roi_name == "homeland_shelter_left_anchors":

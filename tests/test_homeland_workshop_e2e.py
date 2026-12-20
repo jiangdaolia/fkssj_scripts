@@ -489,9 +489,12 @@ class HomelandE2ESimulator:
             if scr == "hud_panned" and roi_name == "homeland_command_center":
                 return []
             if scr == "cmd_bubble" and roi_name == "homeland_command_bubble":
+                from backend.engine.modules.island._homeland_nav import COMMAND_CENTER_BUBBLE_ROI
+
+                bx1, by1, _, _ = COMMAND_CENTER_BUBBLE_ROI
                 return [
-                    OcrLine(text="委任", confidence=0.98, bbox=(62, 145, 148, 194)),
-                    OcrLine(text="庇护所", confidence=0.98, bbox=(194, 143, 308, 191)),
+                    OcrLine(text="委任", confidence=0.98, bbox=(187 - bx1, 1287 - by1, 258 - bx1, 1324 - by1)),
+                    OcrLine(text="庇护所", confidence=0.98, bbox=(306 - bx1, 1287 - by1, 418 - bx1, 1321 - by1)),
                 ]
             if scr == "shelter":
                 if roi_name == "homeland_shelter_left_anchors":

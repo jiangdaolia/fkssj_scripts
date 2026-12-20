@@ -411,11 +411,14 @@ def _build_homeland_nav_simulator(
         if scr == "cmd_bubble" and roi_name == "homeland_command_center":
             return [OcrLine(text="指挥中心", confidence=0.98, bbox=(80, 180, 240, 235))]
         if scr == "cmd_bubble" and roi_name == "homeland_command_bubble":
+            from backend.engine.modules.island._homeland_nav import COMMAND_CENTER_BUBBLE_ROI
+
+            bx1, by1, _, _ = COMMAND_CENTER_BUBBLE_ROI
             if fail_stage == "bubble_missing_shelter":
-                return [OcrLine(text="委任", confidence=0.97, bbox=(60, 140, 140, 190))]
+                return [OcrLine(text="委任", confidence=0.97, bbox=(187 - bx1, 1287 - by1, 258 - bx1, 1324 - by1))]
             return [
-                OcrLine(text="委任", confidence=0.97, bbox=(60, 140, 140, 190)),
-                OcrLine(text="庇护所", confidence=0.98, bbox=(194, 143, 308, 191)),
+                OcrLine(text="委任", confidence=0.97, bbox=(187 - bx1, 1287 - by1, 258 - bx1, 1324 - by1)),
+                OcrLine(text="庇护所", confidence=0.98, bbox=(306 - bx1, 1287 - by1, 418 - bx1, 1321 - by1)),
             ]
         if scr == "shelter":
             if fail_stage == "shelter_unverified":
@@ -656,7 +659,7 @@ def test_homeland_nav_real_semantics_pan_sw_no_preclick_label_traditional_shelte
     # 1. 静态坐标必须符合真实拖移向量（右上 -> 左下）且零黑名单命中，RESIDENT_TITLE_ROI 覆盖实机「今日满足需求:」
     assert PAN_TO_COMMAND_CENTER_START[0] > PAN_TO_COMMAND_CENTER_END[0]
     assert PAN_TO_COMMAND_CENTER_START[1] < PAN_TO_COMMAND_CENTER_END[1]
-    assert COMMAND_CENTER_DEFAULT_PT == (430.0, 1020.0)
+    assert COMMAND_CENTER_DEFAULT_PT == (430.0, 880.0)
     rx1, ry1, rx2, ry2 = RESIDENT_TITLE_ROI
     assert rx1 <= 111 and ry1 <= 670 and rx2 >= 321 and ry2 >= 711
     cal = VisionCalibration()
@@ -790,7 +793,7 @@ def test_homeland_nav_real_semantics_pan_sw_no_preclick_label_traditional_shelte
         elif scr == "resident" and abs(x - RED_BACK_PT[0]) <= 35 and abs(y - RED_BACK_PT[1]) <= 35:
             state["screen"] = "hud"
             state["transitions"].append("resident_reset_back")
-        elif scr == "hud_panned" and abs(x - 430.0) <= 35.0 and abs(y - 1020.0) <= 35.0:
+        elif scr == "hud_panned" and abs(x - 430.0) <= 35.0 and abs(y - 880.0) <= 35.0:
             state["screen"] = "cmd_bubble"
             state["transitions"].append("tap_cmd_body")
         elif scr == "cmd_bubble" and 300.0 <= x <= 425.0 and 1140.0 <= y <= 1205.0:
@@ -936,11 +939,11 @@ def test_homeland_nav_fallback_candidate_recovers_from_misclick_other_building()
             state["screen"] = "hud"
             state["transitions"].append("resident_reset_back")
         elif scr == "hud_panned":
-            if abs(x - 430.0) <= 30.0 and abs(y - 1020.0) <= 30.0:
+            if abs(x - 430.0) <= 30.0 and abs(y - 880.0) <= 30.0:
                 # 模拟首选点误触其他建筑面板
                 state["screen"] = "other_panel"
                 state["transitions"].append("misclick_other_panel")
-            elif abs(x - 350.0) <= 30.0 and abs(y - 1040.0) <= 30.0:
+            elif abs(x - 430.0) <= 30.0 and abs(y - 1020.0) <= 30.0:
                 state["screen"] = "cmd_bubble"
                 state["transitions"].append("tap_fallback_cmd")
         elif scr == "other_panel":
@@ -1513,3 +1516,23 @@ def test_homeland_workshop_recoverable_anomaly_degrades_locally_without_advancin
     card = mod.build_card(harness.ctx)
     assert card is not None and card.alert is not None
     assert "死锁" in card.alert["text"]
+
+
+def test_resolve_shelter_bubble_click_pt_avoids_shortage_diamond_across_heights() -> None:
+    """实机标定回归：高/中/低三种庇护所气泡落位均命中黄色按钮内域且严格避开 shortage_modal_buy_diamond。"""
+    from backend.engine.modules.island._homeland_nav import _resolve_shelter_bubble_click_pt
+    from backend.vision.calibration import DEFAULT_FORBIDDEN_CLICK_ZONES
+
+    cases = [
+        ("high_landing", (350.0, 1180.0), (310.0, 390.0), (1080.0, 1150.0)),
+        ("mid_landing", (362.0, 1304.0), (320.0, 400.0), (1185.0, 1205.0)),
+        ("low_inertia_landing", (333.0, 1340.0), (288.0, 310.0), (1230.0, 1310.0)),
+    ]
+    for name, center, x_range, y_range in cases:
+        bx, by = _resolve_shelter_bubble_click_pt(center)
+        assert x_range[0] <= bx <= x_range[1], f"{name}: bx={bx} out of {x_range}"
+        assert y_range[0] <= by <= y_range[1], f"{name}: by={by} out of {y_range}"
+        for dx, dy in ((0.0, 0.0), (4.0, 4.0), (-4.0, -4.0), (4.0, -4.0), (-4.0, 4.0)):
+            hits = [z.name for z in DEFAULT_FORBIDDEN_CLICK_ZONES if z.contains(bx + dx, by + dy)]
+            assert not hits, f"{name}: ({bx + dx}, {by + dy}) hit forbidden {hits}"
+

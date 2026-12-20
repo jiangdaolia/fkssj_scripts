@@ -45,19 +45,20 @@ from backend.vision.world_safety import normalize_ocr_text
 # ---------------------------------------------------------------------------
 
 RESIDENT_TITLE_ROI: tuple[int, int, int, int] = (95, 650, 445, 755)
-COMMAND_CENTER_SCAN_ROI: tuple[int, int, int, int] = (120, 720, 640, 1280)
-COMMAND_CENTER_BUBBLE_ROI: tuple[int, int, int, int] = (110, 1130, 620, 1380)
+COMMAND_CENTER_SCAN_ROI: tuple[int, int, int, int] = (120, 620, 640, 1280)
+COMMAND_CENTER_BUBBLE_ROI: tuple[int, int, int, int] = (110, 960, 620, 1400)
 SHELTER_LEFT_ANCHORS_ROI: tuple[int, int, int, int] = (20, 380, 190, 630)
 SHELTER_WORKSHOP_BTN_ROI: tuple[int, int, int, int] = (710, 1500, 885, 1640)
 
-# 手指从右上拖向左下，将位于东北/右上方的指挥中心拉入视口中偏左下安全区（起终点零黑名单命中）
-PAN_TO_COMMAND_CENTER_START: tuple[float, float] = (650.0, 500.0)
-PAN_TO_COMMAND_CENTER_END: tuple[float, float] = (250.0, 1000.0)
-COMMAND_CENTER_DEFAULT_PT: tuple[float, float] = (430.0, 1020.0)
-# 指挥中心建筑主体候选零黑名单安全落点（首选中心甲板，次选偏左甲板兜底）
+# 手指从右上拖向左下，将位于东北/右上方的指挥中心拉入视口中部安全区（dy=+320 使「庇护所」气泡落在 y<1200 上方且起终点零黑名单）
+PAN_TO_COMMAND_CENTER_START: tuple[float, float] = (650.0, 520.0)
+PAN_TO_COMMAND_CENTER_END: tuple[float, float] = (260.0, 840.0)
+COMMAND_CENTER_DEFAULT_PT: tuple[float, float] = (430.0, 880.0)
+# 指挥中心建筑主体候选零黑名单安全落点（覆盖拖移惯性偏高/偏低两档落位）
 COMMAND_CENTER_CANDIDATE_PTS: tuple[tuple[float, float], ...] = (
     COMMAND_CENTER_DEFAULT_PT,
-    (350.0, 1040.0),
+    (430.0, 1020.0),
+    (350.0, 940.0),
 )
 # 指挥中心「庇护所」气泡上半安全圆心（y=1200 < shortage_modal_buy_diamond y1=1215，零黑名单）
 COMMAND_CENTER_SHELTER_BUBBLE_PT: tuple[float, float] = (360.0, 1200.0)
@@ -137,6 +138,8 @@ def _reset_camera_via_resident(
 ) -> tuple[bool, str, CapturedFrame]:
     """Step 1：经左侧居民需求快捷入口复位基地中心视口并验真回到干净主界面。"""
     raise_if_interrupted(ctx)
+    ports = getattr(ctx, "ports", None)
+    is_live_settle = wait_s > 0.0 and ports is not None and not hasattr(ports.window, "_frames")
     safe_click(
         ctx,
         RESIDENT_SHORTCUT_PT[0],
@@ -146,6 +149,17 @@ def _reset_camera_via_resident(
         settle_s=max(0.8, wait_s) if wait_s > 0.0 else 0.0,
     )
     res_frame = capture_frame(ctx)
+    if is_clean_hud_frame(ctx, res_frame) and is_live_settle:
+        # 实机首击偶发被未聚焦微信窗口吞掉：同 reset_stage1_equip_camera 补点一次
+        safe_click(
+            ctx,
+            RESIDENT_SHORTCUT_PT[0],
+            RESIDENT_SHORTCUT_PT[1],
+            label="homeland:nav:resident_reset_open_retry",
+            safe_radius_px=6.0,
+            settle_s=max(0.9, wait_s),
+        )
+        res_frame = capture_frame(ctx)
     if is_clean_hud_frame(ctx, res_frame):
         return False, "点击居民需求后仍停留在干净主界面，视口复位未生效", res_frame
 
@@ -297,22 +311,41 @@ def _pan_and_open_command_center_bubble(
     return None, last_text, last_frame
 
 
+def _resolve_shelter_bubble_click_pt(
+    shelter_center: tuple[float, float] | None,
+) -> tuple[float, float]:
+    """依据「庇护所」文字中心推算圆形图标安全点击点（严避 shortage_modal_buy_diamond x=[315..585], y=[1215..1350]）。
+
+    实机几何标定：「庇护所」圆形按钮位于文字中心正上方约 68px、半径约 46px（即 y ∈ [sy-114, sy-22]）。
+    - 当按钮圆心位于 y <= 1205 时，直接点击圆心；
+    - 当按钮上半缘仍在 y <= 1205 内（sy <= 1315）时，点击按钮上半安全区 (sx, 1200)；
+    - 当拖移惯性使按钮落于更低位（如实机 sy=1340、圆心 y=1272），且按钮左侧内域可避开 x1=315 禁区
+      （sx - 35 <= 308），点击按钮左内侧安全点 (max(160, min(306, sx - 32)), sy - 68)，绝不盲目钳制到按钮上方空点。
+    """
+    if shelter_center is None:
+        return COMMAND_CENTER_SHELTER_BUBBLE_PT
+    sx = max(160.0, min(600.0, shelter_center[0]))
+    sy = shelter_center[1]
+    icon_cy = sy - 68.0
+    if icon_cy <= 1205.0:
+        return (sx, max(900.0, icon_cy))
+    if sy <= 1315.0:
+        return (sx, 1200.0)
+    if sx - 35.0 <= 308.0:
+        return (max(160.0, min(306.0, sx - 32.0)), min(1335.0, icon_cy))
+    return (sx, 1200.0)
+
+
 def _click_shelter_bubble_and_verify(
     ctx: CycleContext,
     *,
     bubble_lines: list[OcrLine],
     wait_s: float,
 ) -> tuple[bool, str, CapturedFrame]:
-    """Step 3b：点击「庇护所」气泡上半安全区（y <= 1200）并正交验真庇护所主界面。"""
+    """Step 3b：点击「庇护所」圆形气泡安全区并正交验真庇护所主界面。"""
     raise_if_interrupted(ctx)
     shelter_center = _find_line_center_abs(bubble_lines, COMMAND_CENTER_BUBBLE_ROI, "庇护所")
-    if shelter_center is not None:
-        # 严格将点击 Y 钳制在 <= 1200 以避开 shortage_modal_buy_diamond (y1=1215)，X 避开右侧禁区
-        bx = max(160.0, min(600.0, shelter_center[0]))
-        by = max(1140.0, min(1200.0, shelter_center[1] - 95.0))
-        bubble_pt = (bx, by)
-    else:
-        bubble_pt = COMMAND_CENTER_SHELTER_BUBBLE_PT
+    bubble_pt = _resolve_shelter_bubble_click_pt(shelter_center)
 
     safe_click(
         ctx,
