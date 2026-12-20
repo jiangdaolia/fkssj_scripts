@@ -16,3 +16,4 @@
 - 本次决策未新增或修改业务领域词汇，`GLOSSARY.md` 保持纯净不变。
 - **后续演进修订（PR #143）**：为缩短基础原料满仓后的空等延迟，主动补采子场景默认满仓/耗氧轮询间隔 `gather_poll_interval_s` 由原 `60 s` 演进调整为 `10 s`，并收敛为单一真值常量 `DEFAULT_GATHER_POLL_INTERVAL_S`（由 `ExecutionTuningConfig`、`CycleContext` 与 `RealSchedulerConfig` 共享引用）；`50 ms` 可中断分片、`300 s` 单次驻留上限、左下红返回及返基地干净 HUD 零点击差额复采契约保持不变。
 - **后续演进修订（Spec #186 / [ADR-0026](./0026-gather-auto-resilience-relative-restock-and-factory-pacing.md)）**：进场验真后增加 `0.4 s` 稳定等待与双窗口 MAD 确认防反关停，为**拾荒**补齐 `post_retry_full_check`，并在 SQLite 按**角色档案**持久记录已验证具备内置自动的子场景集合；已验证子场景偶发失败补点复测且仅在会话内连续失败 `3` 次时升级为**任务降级**。
+- **后续演进修订（Issue #193 / PR #194）**：收窄主界面左栏 `RAW_MATERIAL_BAR_ROI` 至 `(40, 225, 130, 520)` 并增加左栏 X 过滤与缺行 Y 槽位对齐；首次上限探测不再丢弃「资源储量」弹窗清晰 `owned`，且 4 步导航 Step 1 验真「资源储量」标题后零额外点击顺手读取弹窗内 7 行 `owned/cap` 同步全局水位并复核 `< 80%` 门槛——达标则验签关闭右上角 `×` 跳过进场，真缺料则以弹窗高清 `owned` 为 `before_owned` 原地续入 Step 2。

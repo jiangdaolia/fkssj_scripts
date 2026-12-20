@@ -390,18 +390,9 @@ class IslandBasicCalibrationTask(BaseAutonomousTask):
         self._pending_ledger: dict[str, Any] = {}
 
     def evaluate_eligibility(self, view: EligibilityView) -> TaskEligibility:
-        day_key = view.day_key or format_shanghai_day(view.now_ms)
-        ledger_day = str(view.daily_ledger.get("dayKey") or "")
-        if (not ledger_day or ledger_day == day_key) and bool(
-            view.daily_ledger.get("fixedReductionCalibrated")
-        ):
-            return TaskEligibility.finished_daily("当日已完成固定减时校准")
-        fact = view.get_fact(FACT_BASIC_FIXED_REDUCTION)
-        if fact is not None and (not fact.day_key or fact.day_key == day_key):
-            cal_val = fact.value
-            if isinstance(cal_val, FixedReductionCalibration) and cal_val.calibrated:
-                return TaskEligibility.finished_daily("当日已完成固定减时校准")
-        return TaskEligibility.runnable()
+        _ = view
+        # 每日指挥中心/藏品固定减时校准已停用（#193）：工厂现由永久秒产表与 7 天实测耗时独立驱动
+        return TaskEligibility.disabled("daily_calibration_retired")
 
     async def enter(
         self,
@@ -836,12 +827,16 @@ class IslandBasicModule(BaseGameplayModule):
             out_cal = ctx.get_module_output("island.basic:calibration")
             if isinstance(out_cal, FixedReductionCalibration):
                 cal = out_cal
-        cal_chip = f"-{cal.total_fixed_reduction_secs}s" if (cal and cal.calibrated) else "待校准"
+        cal_chip = (
+            f"-{cal.total_fixed_reduction_secs}s"
+            if (cal and cal.calibrated)
+            else "已停用（实测驱动）"
+        )
         cal_detail = (
             f"指挥中心 {cal.command_center_secs}s + 藏品 {cal.collection_secs}s = "
             f"{cal.total_fixed_reduction_secs}s（秒产 {len(cal.effective_instant_items)} 项）"
             if (cal and cal.calibrated)
-            else "待阶段 0 每日一次校准"
+            else "已停用每日校准，工厂改由永久秒产表与实测耗时驱动"
         )
 
         degraded_buildings = ctx.degradation.list_degraded_buildings()

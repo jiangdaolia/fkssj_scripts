@@ -215,37 +215,23 @@ async def test_island_basic_top_bar_daily_calibration_and_five_substate_card_pro
     tpl_store = VisionTemplateStore()
 
     clean_day1 = _make_clean_hud_frame(tpl_store)
-    cmd_appoint = _make_panel_frame(tpl_store, (60, 75, 110))
-    coll_info = _make_panel_frame(tpl_store, (75, 65, 115))
     clean_day1_round2 = _make_clean_hud_frame(tpl_store)
 
     clean_day2 = _make_clean_hud_frame(tpl_store)
-    cmd_appoint_day2 = _make_panel_frame(tpl_store, (62, 77, 112))
-    coll_info_day2 = _make_panel_frame(tpl_store, (77, 67, 117))
 
     day1_ms = int(datetime(2025, 12, 13, 23, 55, 0, tzinfo=SHANGHAI_TZ).timestamp() * 1000)
     bundle = build_offline_platform_ports(
         frames=[
-            # Day 1 Round 1: safety HUD -> basic entry_gate -> cmd -> coll -> withdraw -> exit_gate -> probe(in/out)
+            # Day 1 Round 1: safety HUD -> probe(in/out)（#193 停用每日减时校准，零点击指挥中心/藏品）
             ("d1_hud", clean_day1),
-            ("d1_basic_entry", clean_day1),
-            ("d1_cmd", cmd_appoint),
-            ("d1_coll", coll_info),
-            ("d1_basic_after", clean_day1),
-            ("d1_basic_exit", clean_day1),
             ("d1_probe_in", clean_day1),
             ("d1_probe_out", clean_day1),
-            # Day 1 Round 2: safety HUD (cached daily ledger, 0 calibration clicks) -> probe(in/out)
+            # Day 1 Round 2: safety HUD -> probe(in/out)
             ("d1_r2_hud", clean_day1_round2),
             ("d1_r2_probe_in", clean_day1_round2),
             ("d1_r2_probe_out", clean_day1_round2),
-            # Day 2 Round 3: safety HUD -> basic entry_gate -> cmd -> coll -> withdraw -> exit_gate -> probe(in/out)
+            # Day 2 Round 3: safety HUD -> probe(in/out)
             ("d2_hud", clean_day2),
-            ("d2_basic_entry", clean_day2),
-            ("d2_cmd", cmd_appoint_day2),
-            ("d2_coll", coll_info_day2),
-            ("d2_basic_after", clean_day2),
-            ("d2_basic_exit", clean_day2),
             ("d2_probe_in", clean_day2),
             ("d2_probe_out", clean_day2),
         ],
@@ -254,7 +240,7 @@ async def test_island_basic_top_bar_daily_calibration_and_five_substate_card_pro
         start_wall_ms=day1_ms,
     )
 
-    for fid in ("d1_hud", "d1_basic_entry"):
+    for fid in ("d1_hud", "d1_basic_entry", "d1_probe_in"):
         bundle.ocr.register(
             fid,
             "top_bar",
@@ -285,7 +271,7 @@ async def test_island_basic_top_bar_daily_calibration_and_five_substate_card_pro
             OcrLine("金币 421.0万", 0.99),
         ],
     )
-    for fid in ("d2_hud", "d2_basic_entry"):
+    for fid in ("d2_hud", "d2_basic_entry", "d2_probe_in"):
         bundle.ocr.register(
             fid,
             "top_bar",
@@ -317,7 +303,7 @@ async def test_island_basic_top_bar_daily_calibration_and_five_substate_card_pro
     )
     assembler = CardAssembler(registry)
 
-    # --- Day 1 Round 1: 采样指挥中心委任与藏品固定减时并落盘 ---
+    # --- Day 1 Round 1: #193 停用每日固定减时校准后，仍零点击观测顶栏且绝不点击指挥中心/藏品 ---
     out1, sched1, _ = await _run_flat_guarded_round(
         registry=registry,
         bundle=bundle,
@@ -334,38 +320,16 @@ async def test_island_basic_top_bar_daily_calibration_and_five_substate_card_pro
     assert out1.status == "completed"
     ctx1, steps1 = out1.result
     tb1 = sched1.fact_store.get_fact(FACT_HUD_TOP_BAR)
-    cal1_f = sched1.fact_store.get_fact("island.basic:fixed_reduction")
     assert tb1 is not None and tb1.value is not None
     assert tb1.value.level == 23
     assert tb1.value.power_text == "185.2万"
     assert tb1.value.diamond_text == "16796"
     assert tb1.value.gold_text == "420.5万"
-    assert cal1_f is not None and cal1_f.value is not None
-    cal1 = cal1_f.value
-    assert cal1.day_key == "2025-12-13"
-    assert cal1.from_cache is False
-    assert cal1.command_center_secs == 720
-    assert cal1.collection_secs == 600
-    assert cal1.total_fixed_reduction_secs == 1320
-    assert {"淡水", "布匹", "粗铁"} <= cal1.predicted_instant_items
-    assert "酒精" not in cal1.predicted_instant_items
+    assert "island.basic:calibration" not in ctx1.executed_tasks
+    assert sched1.fact_store.get_fact("island.basic:fixed_reduction") is None
+    assert len(bundle.raw_input.clicks) == 0
 
-    cal_events_r1 = [
-        st.emitted_event
-        for st in steps1
-        if st.emitted_event is not None and st.emitted_event.get("module") == "登录与连接"
-    ]
-    assert len(cal_events_r1) == 1
-    assert "-1320s" in str(cal_events_r1[0]["title"])
-
-    ledger_d1 = db.get_real_engine_daily_ledger(account_id, day_key="2025-12-13")
-    assert ledger_d1["fixedReductionCalibrated"] is True
-    assert ledger_d1["fixedReductionSecs"] == 1320
-
-    clicks_after_r1 = len(bundle.raw_input.clicks)
-    assert clicks_after_r1 == 7
-
-    # --- Day 1 Round 2 (23:58 同日): 直接复用台账，零校准点击，不重复发射校准事件 ---
+    # --- Day 1 Round 2 & Day 2 Round 3: 跨日同样零点击，保持仅只读顶栏观测 ---
     bundle.clock.advance(180.0)
     out2, sched2, _ = await _run_flat_guarded_round(
         registry=registry,
@@ -381,18 +345,10 @@ async def test_island_basic_top_bar_daily_calibration_and_five_substate_card_pro
         use_base_observation=True,
     )
     assert out2.status == "completed"
-    ctx2, steps2 = out2.result
-    assert ctx2.daily_ledger["fixedReductionCalibrated"] is True
-    assert ctx2.daily_ledger["fixedReductionSecs"] == 1320
+    ctx2, _steps2 = out2.result
     assert "island.basic:calibration" not in ctx2.executed_tasks
-    assert sched2.get_task_view("island.basic:calibration", now_ms=bundle.clock.now_ms()).state == TaskState.FINISHED
-    assert len(bundle.raw_input.clicks) == clicks_after_r1
-    assert not any(
-        st.emitted_event is not None and st.emitted_event.get("module") == "登录与连接"
-        for st in steps2
-    )
+    assert len(bundle.raw_input.clicks) == 0
 
-    # --- Day 2 Round 3 (00:02 Asia/Shanghai 跨日): 自动重测并刷新 1800s 档案 ---
     bundle.clock.advance(240.0)
     out3, sched3, _ = await _run_flat_guarded_round(
         registry=registry,
@@ -410,14 +366,9 @@ async def test_island_basic_top_bar_daily_calibration_and_five_substate_card_pro
     assert out3.status == "completed"
     ctx3, _ = out3.result
     tb3 = sched3.fact_store.get_fact(FACT_HUD_TOP_BAR)
-    cal3_f = sched3.fact_store.get_fact("island.basic:fixed_reduction")
     assert tb3 is not None and tb3.value.level == 24
-    assert cal3_f is not None and cal3_f.value is not None
-    assert cal3_f.value.day_key == "2025-12-14"
-    assert cal3_f.value.from_cache is False
-    assert cal3_f.value.total_fixed_reduction_secs == 1800
-    assert "黏土" in cal3_f.value.predicted_instant_items
-    assert len(bundle.raw_input.clicks) > clicks_after_r1
+    assert "island.basic:calibration" not in ctx3.executed_tasks
+    assert len(bundle.raw_input.clicks) == 0
 
     # --- 验证「登录与连接」卡片覆盖五活跃子态、唤醒窗口、局部降级摘要与 role_card 投影 ---
     safety.degradation.mark_degraded(
@@ -459,7 +410,7 @@ async def test_island_basic_top_bar_daily_calibration_and_five_substate_card_pro
         kv_by_label = {item["label"]: item["value"] for item in layout["kvList"]}
         assert "金属厂" in kv_by_label["本会话局部降级建筑"]
         assert "activity.seaKing" in kv_by_label["本会话局部降级建筑"]
-        assert "1800s" in kv_by_label["当日固定减时档案"]
+        assert "已停用每日校准" in kv_by_label["当日固定减时档案"]
         if substate in ("cooling", "resting"):
             assert "忙碌追赶" in kv_by_label["预计下轮唤醒窗口"]
         elif substate == "paused":
@@ -2376,7 +2327,7 @@ async def test_all_five_upstream_supply_modules_4_checkpoints_blackboard_isolati
     assert cp_final["run_status"] == "cooling"
     assert cp_final["modules"]["登录与连接"]["layout"]["headerStats"][0]["value"] == "轮间冷却中"
     assert cp_final["modules"]["登录与连接"]["layout"]["headerStats"][2]["value"] == "1 轮"
-    assert cp_final["modules"]["登录与连接"]["layout"]["headerStats"][3]["value"] == "-1200s"
+    assert cp_final["modules"]["登录与连接"]["layout"]["headerStats"][3]["value"] == "已停用（实测驱动）"
     assert cp_final["modules"]["建筑"]["layout"]["headerStats"][0]["value"] == "已收取"
     assert cp_final["modules"]["建筑"]["layout"]["headerStats"][1]["value"] == "已收取"
     assert cp_final["modules"]["农田"]["layout"]["headerStats"][1]["value"] == "1 块"

@@ -443,8 +443,21 @@ async def test_shared_material_lazy_load_epoch_cap_cache_and_zero_click_return_r
             return [OcrLine("资源储量", 0.99)]
         if roi_name == "resource_storage_list":
             cap = ui_state["cap"]
+            modal_vals = {
+                "鱼": ui_state["fish"],
+                "塑料": 2000,
+                "木材": ui_state["wood"],
+                "碎布": 3000,
+                "废金属": 3100,
+                "玻璃": 3200,
+                "海藻": 3300,
+            }
             return [
-                OcrLine(f"{mat} 1000/{cap}", 0.99, bbox=(20, 20 + idx * 140, 580, 50 + idx * 140))
+                OcrLine(
+                    f"{mat} {modal_vals[mat]}/{cap}",
+                    0.99,
+                    bbox=(20, 20 + idx * 140, 580, 50 + idx * 140),
+                )
                 for idx, mat in enumerate(LIVE_BASIC_MATERIAL_ORDER)
             ]
         return []

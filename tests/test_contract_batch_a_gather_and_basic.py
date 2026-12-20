@@ -295,7 +295,7 @@ def test_basic_calibration_descriptor_and_pure_eligibility() -> None:
     )
     assert any(r.fact_key == FACT_HUD_TOP_BAR and r.hard is False for r in desc.requires_facts)
 
-    # 纯只读资格评估（零端口/零窗口）
+    # 纯只读资格评估（#193：每日固定减时校准已停用，不再主动进入指挥中心/藏品页）
     view_runnable = EligibilityView(
         account_id=1,
         day_key="2026-12-16",
@@ -303,7 +303,9 @@ def test_basic_calibration_descriptor_and_pure_eligibility() -> None:
         desired_config={},
         daily_ledger={},
     )
-    assert unit.evaluate_eligibility(view_runnable).status is TaskEligibilityStatus.RUNNABLE
+    elig_default = unit.evaluate_eligibility(view_runnable)
+    assert elig_default.status is TaskEligibilityStatus.DISABLED
+    assert elig_default.reason == "daily_calibration_retired"
 
     view_done = EligibilityView(
         account_id=1,
@@ -312,13 +314,24 @@ def test_basic_calibration_descriptor_and_pure_eligibility() -> None:
         desired_config={},
         daily_ledger={"dayKey": "2026-12-16", "fixedReductionCalibrated": True},
     )
-    assert unit.evaluate_eligibility(view_done).status is TaskEligibilityStatus.FINISHED_DAILY
+    assert unit.evaluate_eligibility(view_done).status is TaskEligibilityStatus.DISABLED
 
 
-@pytest.mark.parametrize("case_id", CONTRACT_MATRIX_CASE_IDS)
-def test_contract_matrix_island_basic_calibration(case_id: str) -> None:
+def test_contract_matrix_island_basic_calibration_retired() -> None:
+    """#193：island.basic:calibration 停用后，调度器永不执行且零点击指挥中心/藏品页。"""
+    import asyncio
+    from backend.engine.core.executor import TaskPipelineExecutor
+
     scenario = _build_basic_calibration_scenario()
-    run_contract_matrix_case(scenario, case_id)
+    setup = scenario.normal_flow()
+    res = asyncio.run(
+        TaskPipelineExecutor().run_task_unit(
+            setup.unit,
+            setup.harness.ctx,
+        )
+    )
+    assert res.outcome.status is TaskOutcomeStatus.COMPLETED
+    assert len(setup.harness.bundle.raw_input.clicks) == 0
 
 
 # ---------------------------------------------------------------------------

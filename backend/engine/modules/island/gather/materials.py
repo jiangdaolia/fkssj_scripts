@@ -42,7 +42,10 @@ from backend.engine.safety_runtime import EpochMaterialCapCache
 from backend.vision.ports import CapturedFrame, OcrLine
 
 # 基地主界面左侧 7 行基础原料栏与「资源储量」弹窗坐标/ROI（894×1674 基准坐标系）
-RAW_MATERIAL_BAR_ROI: tuple[int, int, int, int] = (40, 235, 340, 520)
+# 实机 7 行数字位于 x_ref ∈ [52, 105]、y_ref ∈ [235, 492]；收窄右界排除 VIP 2 与岛屿杂物，顶边留 10px 防切第 1 行
+RAW_MATERIAL_BAR_ROI: tuple[int, int, int, int] = (40, 225, 130, 520)
+RAW_MATERIAL_BAR_MAX_LOCAL_X1: int = 95
+RAW_MATERIAL_BAR_ROW_PITCH_PX: float = 40.0
 RESOURCE_STORAGE_OPEN_PT: tuple[float, float] = (95.0, 340.0)
 RESOURCE_STORAGE_CLOSE_X_PT: tuple[float, float] = (805.0, 298.0)
 RESOURCE_STORAGE_TITLE_ROI: tuple[int, int, int, int] = (300, 260, 600, 340)
@@ -140,7 +143,8 @@ def _has_red_full_progress_bar(
         sy2 = min(rh, int(by2) + 10)
         sx2 = min(rw, max(int(bx2) + 24, 86))
     else:
-        est_by2 = 26 + int(row_idx) * 40
+        base_est_by2 = 36 if int(bar_roi[1]) <= 228 else 26
+        est_by2 = base_est_by2 + int(row_idx) * 40
         sy1 = max(0, est_by2 - 1)
         sy2 = min(rh, est_by2 + 10)
         sx2 = min(rw, 86)
@@ -305,15 +309,61 @@ def parse_basic_material_bar(
                 unnamed_numeric_lines.append((idx, line, cleaned))
 
     if not parsed and unnamed_numeric_lines:
+        # 仅保留左栏数字区（严格丢弃宽 ROI 下右侧 VIP/地图杂字，左栏全空时绝不回退采信右侧噪声）
+        unnamed_numeric_lines = [
+            item
+            for item in unnamed_numeric_lines
+            if item[1].bbox == (0, 0, 0, 0)
+            or int(item[1].bbox[0]) <= RAW_MATERIAL_BAR_MAX_LOCAL_X1
+        ]
+
+    if not parsed and unnamed_numeric_lines:
         unnamed_numeric_lines.sort(
             key=lambda item: (
                 item[1].bbox[1] if item[1].bbox != (0, 0, 0, 0) else item[0] * 40,
                 item[0],
             )
         )
-        for row_idx, (_orig_idx, line, cleaned_txt) in enumerate(
-            unnamed_numeric_lines[: len(LIVE_BASIC_MATERIAL_ORDER)]
+
+        # 缺行时若含真实 bbox 且检测到顶部偏移或行间跨槽，按 40px 固定行高对齐真实槽位防整表串行
+        base_y0 = 18.0 if int(bar_roi[1]) <= 228 else 8.0
+        all_have_bbox = all(
+            item[1].bbox != (0, 0, 0, 0) for item in unnamed_numeric_lines
+        )
+        use_y_slot_alignment = False
+        if (
+            all_have_bbox
+            and 0 < len(unnamed_numeric_lines) < len(LIVE_BASIC_MATERIAL_ORDER)
         ):
+            y1_list = [int(item[1].bbox[1]) for item in unnamed_numeric_lines]
+            has_top_skip = y1_list[0] > base_y0 + 24.0
+            has_mid_gap = any(
+                (y1_list[i + 1] - y1_list[i]) > (RAW_MATERIAL_BAR_ROW_PITCH_PX * 1.45)
+                for i in range(len(y1_list) - 1)
+            )
+            use_y_slot_alignment = has_top_skip or has_mid_gap
+
+        assigned_rows: list[tuple[int, OcrLine, str]] = []
+        if use_y_slot_alignment:
+            used_slots: set[int] = set()
+            for _orig_idx, line, cleaned_txt in unnamed_numeric_lines:
+                est = int(
+                    round((float(line.bbox[1]) - base_y0) / RAW_MATERIAL_BAR_ROW_PITCH_PX)
+                )
+                slot = max(0, min(len(LIVE_BASIC_MATERIAL_ORDER) - 1, est))
+                while slot in used_slots and slot + 1 < len(LIVE_BASIC_MATERIAL_ORDER):
+                    slot += 1
+                if slot in used_slots:
+                    continue
+                used_slots.add(slot)
+                assigned_rows.append((slot, line, cleaned_txt))
+        else:
+            for row_idx, (_orig_idx, line, cleaned_txt) in enumerate(
+                unnamed_numeric_lines[: len(LIVE_BASIC_MATERIAL_ORDER)]
+            ):
+                assigned_rows.append((row_idx, line, cleaned_txt))
+
+        for row_idx, line, cleaned_txt in assigned_rows:
             mat_name = LIVE_BASIC_MATERIAL_ORDER[row_idx]
             scene = GATHERABLE_RAW_MATERIALS[mat_name]
             frac_m = re.match(r"^(\d+)\s*/\s*(\d+)$", cleaned_txt)
@@ -466,13 +516,135 @@ def get_gatherable_net_gaps(
     return {}
 
 
+def _build_modal_material_status(
+    mat_name: str,
+    *,
+    scene: str,
+    owned: int,
+    cap: int,
+    fallback_cap: int | None = None,
+    fallback_ratio: float | None = None,
+    fallback_full: bool = False,
+    gap_demand: int = 0,
+) -> BasicMaterialStatus:
+    """由「资源储量」弹窗清晰 `(owned, cap)` 构造单条 `BasicMaterialStatus`（唯一判满真源）。"""
+    clean_owned = max(0, int(owned))
+    clean_cap = int(cap) if int(cap) > 0 else fallback_cap
+    if clean_cap is not None and clean_cap > 0:
+        ratio: float | None = min(1.0, clean_owned / clean_cap)
+        is_full = clean_owned >= clean_cap
+    else:
+        ratio = fallback_ratio
+        is_full = fallback_full
+    return BasicMaterialStatus(
+        material=mat_name,
+        scene=scene,
+        owned=clean_owned,
+        cap=clean_cap,
+        ratio=ratio,
+        is_full=is_full,
+        gap_demand=max(0, int(gap_demand)),
+    )
+
+
+def read_and_sync_resource_storage_modal(
+    ctx: TaskExecutionContext | CycleContext,
+    modal_frame: CapturedFrame,
+    *,
+    producer_task_id: str = "island.gather.resource_storage",
+) -> tuple[dict[str, BasicMaterialStatus], dict[str, tuple[int, int]]]:
+    """从已打开的「资源储量」弹窗帧读取 7 行清晰 `owned/cap`，同步上限缓存、FactStore 与共享账本。
+
+    返回 `(updated_statuses, modal_rows)`；若弹窗列表未解析出有效行（如轻量离线单测未模拟列表 OCR），
+    返回 `({}, {})` 且不修改既有水位。
+    """
+    list_lines = ocr_roi(
+        ctx,  # type: ignore[arg-type]
+        modal_frame,
+        RESOURCE_STORAGE_LIST_ROI,
+        roi_name="resource_storage_list",
+    )
+    modal_rows = parse_resource_storage_modal(list_lines)
+    if not modal_rows:
+        return {}, {}
+
+    probed_caps = {
+        mat: cap for mat, (_own, cap) in modal_rows.items() if int(cap) > 0
+    }
+    if probed_caps:
+        ctx.material_cap_cache.set_caps(probed_caps, epoch=ctx.epoch)
+
+    existing = get_basic_material_statuses(ctx)
+    working_stock, physical_fallback = _build_working_and_physical_fallback(ctx)
+    reserved = get_reserved_inventory_map(ctx)
+    gaps = get_gatherable_net_gaps(ctx)
+    caps_cache = ctx.material_cap_cache.get_caps(epoch=ctx.epoch)
+
+    updated_statuses: dict[str, BasicMaterialStatus] = {}
+    for mat_name in LIVE_BASIC_MATERIAL_ORDER:
+        scene = GATHERABLE_RAW_MATERIALS[mat_name]
+        prev_st = existing.get(mat_name)
+        gap_val = (
+            prev_st.gap_demand
+            if prev_st is not None
+            else max(0, int(gaps.get(mat_name, 0)))
+        )
+        if mat_name in modal_rows:
+            owned, cap = modal_rows[mat_name]
+            updated_statuses[mat_name] = _build_modal_material_status(
+                mat_name,
+                scene=scene,
+                owned=owned,
+                cap=cap,
+                gap_demand=gap_val,
+            )
+            rsv = max(0, int(reserved.get(mat_name, 0)))
+            working_stock[mat_name] = max(0, max(0, int(owned)) - rsv)
+        elif prev_st is not None:
+            updated_statuses[mat_name] = prev_st
+        else:
+            owned_fb = (
+                max(0, int(physical_fallback[mat_name]))
+                if mat_name in physical_fallback
+                else None
+            )
+            cap_fb = (
+                int(caps_cache[mat_name])
+                if (mat_name in caps_cache and int(caps_cache[mat_name]) > 0)
+                else None
+            )
+            ratio_fb = (
+                min(1.0, owned_fb / cap_fb)
+                if (owned_fb is not None and cap_fb is not None and cap_fb > 0)
+                else None
+            )
+            updated_statuses[mat_name] = BasicMaterialStatus(
+                material=mat_name,
+                scene=scene,
+                owned=owned_fb,
+                cap=cap_fb,
+                ratio=ratio_fb,
+                is_full=bool(
+                    owned_fb is not None and cap_fb is not None and owned_fb >= cap_fb
+                ),
+                gap_demand=gap_val,
+            )
+
+    sync_working_stock_to_context(ctx, working_stock)
+    set_basic_material_statuses(
+        ctx, updated_statuses, producer_task_id=producer_task_id
+    )
+    return updated_statuses, modal_rows
+
+
 def probe_session_material_caps_if_needed(
     ctx: TaskExecutionContext | CycleContext,
     bar_lines: list[OcrLine],
     *,
     label_prefix: str = "gather",
+    modal_rows_out: dict[str, tuple[int, int]] | None = None,
 ) -> dict[str, int]:
-    """在会话 epoch 首次读到无上限纯数字行时，安全打开「资源储量」探测并缓存精确上限，关闭右上角 ×。"""
+    """在会话 epoch 首次读到无上限纯数字行时，安全打开「资源储量」探测并缓存精确上限与高清库存，关闭右上角 ×。"""
     cache = ctx.material_cap_cache
     cached_caps = cache.get_caps(epoch=ctx.epoch)
     if (
@@ -501,19 +673,14 @@ def probe_session_material_caps_if_needed(
     )
     title_text = "".join(line.text.strip() for line in title_lines)
     if "资源储量" in title_text:
-        list_lines = ocr_roi(
-            ctx,  # type: ignore[arg-type]
+        _modal_statuses, modal_rows = read_and_sync_resource_storage_modal(
+            ctx,
             modal_frame,
-            RESOURCE_STORAGE_LIST_ROI,
-            roi_name="resource_storage_list",
+            producer_task_id=f"{label_prefix}:cap_probe",
         )
-        modal_rows = parse_resource_storage_modal(list_lines)
-        probed_caps = {
-            mat: cap for mat, (_own, cap) in modal_rows.items() if cap > 0
-        }
-        if probed_caps:
-            cache.set_caps(probed_caps, epoch=ctx.epoch)
-            cached_caps = dict(probed_caps)
+        if modal_rows_out is not None and modal_rows:
+            modal_rows_out.update(modal_rows)
+        cached_caps = dict(ctx.material_cap_cache.get_caps(epoch=ctx.epoch))
         click_verified_modal_control(
             ctx,  # type: ignore[arg-type]
             modal_frame,
@@ -589,8 +756,12 @@ def ensure_basic_material_statuses(
     ):
         return existing
 
+    probed_modal_rows: dict[str, tuple[int, int]] = {}
     cached_caps = probe_session_material_caps_if_needed(
-        ctx, bar_lines, label_prefix=label_prefix
+        ctx,
+        bar_lines,
+        label_prefix=label_prefix,
+        modal_rows_out=probed_modal_rows,
     )
     statuses = parse_basic_material_bar(
         bar_lines,
@@ -599,6 +770,21 @@ def ensure_basic_material_statuses(
         frame_bgr=active_frame.frame_bgr,
         cached_caps=cached_caps,
     )
+    # 首次打开「资源储量」已拿到高清带名 owned/cap 时直接采信，防止外侧半透明左栏丢首字覆盖真值
+    for mat_name, (m_own, m_cap) in probed_modal_rows.items():
+        if mat_name not in statuses:
+            continue
+        prev = statuses[mat_name]
+        statuses[mat_name] = _build_modal_material_status(
+            mat_name,
+            scene=prev.scene,
+            owned=m_own,
+            cap=m_cap,
+            fallback_cap=prev.cap,
+            fallback_ratio=prev.ratio,
+            fallback_full=prev.is_full,
+            gap_demand=prev.gap_demand,
+        )
     for mat_name, st in statuses.items():
         if st.owned is not None:
             rsv = max(0, int(reserved.get(mat_name, 0)))
@@ -836,6 +1022,7 @@ __all__ = [
     "parse_basic_material_bar",
     "parse_resource_storage_modal",
     "probe_session_material_caps_if_needed",
+    "read_and_sync_resource_storage_modal",
     "refresh_basic_material_statuses_after_return",
     "set_basic_material_statuses",
 ]

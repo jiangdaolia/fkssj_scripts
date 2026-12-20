@@ -297,9 +297,10 @@ async def test_http_task_pause_across_substates_restart_persistence_and_cold_sta
                 assert task_map[bid]["state"] == "suspended"
                 assert task_map[bid]["reason"] == "manual_paused"
                 assert task_map[bid]["canPause"] is True
-            # 确认所有 bootstrap 项 canPause=False
+            # 确认所有活跃 bootstrap 项 canPause=False（已停用的 island.basic:calibration 不入表）
             boot_map = {b["taskId"]: b for b in pc_data["scheduler"]["bootstrapTasks"]}
-            assert "island.basic:calibration" in boot_map
+            assert "island.basic:calibration" not in boot_map
+            assert "island.building:collector" in boot_map
             assert all(b["canPause"] is False for b in pc_data["scheduler"]["bootstrapTasks"])
 
             # 停机预设绝对不修改期望配置、不递增 configRevision、不拉起账号
@@ -352,8 +353,7 @@ async def test_http_task_pause_across_substates_restart_persistence_and_cold_sta
             assert started_tasks["battle.trial:sweep"]["reason"] == "daily"
             assert started_tasks["welfare.daily:evening_tasks"]["state"] == "finished"
             assert started_tasks["welfare.daily:evening_tasks"]["reason"] == "daily"
-            assert started_boots["island.basic:calibration"]["state"] == "finished"
-            assert started_boots["island.basic:calibration"]["reason"] == "daily"
+            assert "island.basic:calibration" not in started_boots
             # 水合未到期长冷却 waiting_schedule
             assert started_tasks["welfare.daily:idle_chest"]["state"] == "waiting"
             assert started_tasks["welfare.daily:idle_chest"]["reason"] == "waiting_schedule"
@@ -584,8 +584,8 @@ async def test_http_clear_task_degradation_subtask_berth_bootstrap_and_running_p
                 now_ms=clock_now[0],
             )
             scheduler.mark_task_degraded(
-                "island.basic:calibration",
-                reason="藏品弹窗识别异常",
+                "island.building:collector",
+                reason="海湾收集器识别异常",
                 ctx=session.modular_ctx,
                 now_ms=clock_now[0],
             )
@@ -598,7 +598,7 @@ async def test_http_clear_task_degradation_subtask_berth_bootstrap_and_running_p
             bmap = {b["taskId"]: b for b in evt_deg["scheduler"]["bootstrapTasks"]}
             assert tmap["island.cargo:berth_1"]["canClearDegraded"] is True
             assert tmap["island.cargo:berth_2"]["canClearDegraded"] is True
-            assert bmap["island.basic:calibration"]["canClearDegraded"] is True
+            assert bmap["island.building:collector"]["canClearDegraded"] is True
             assert evt_deg["modules"]["贸易港口"]["layout"]["alert"] is not None
 
             # 1. 精确解除单个泊位 island.cargo:berth_1，不影响 berth_2
@@ -641,16 +641,16 @@ async def test_http_clear_task_degradation_subtask_berth_bootstrap_and_running_p
             # 4. 解除 bootstrap 任务降级
             c_boot = await client.post(
                 f"/api/game-accounts/{aid}/tasks/clear-degradation",
-                json={"taskId": "island.basic:calibration"},
+                json={"taskId": "island.building:collector"},
             )
             assert c_boot.status_code == 200
             assert c_boot.json()["data"]["cleared"] is True
-            assert c_boot.json()["data"]["clearedTaskIds"] == ["island.basic:calibration"]
+            assert c_boot.json()["data"]["clearedTaskIds"] == ["island.building:collector"]
             bmap_after = {
                 b["taskId"]: b for b in c_boot.json()["data"]["scheduler"]["bootstrapTasks"]
             }
-            assert bmap_after["island.basic:calibration"]["state"] == "ready"
-            assert bmap_after["island.basic:calibration"]["canClearDegraded"] is False
+            assert bmap_after["island.building:collector"]["state"] == "ready"
+            assert bmap_after["island.building:collector"]["canClearDegraded"] is False
 
             # 5. 运行中任务被暂停：立即触发软抢占信号并撤销共享资源账本预留
             slot_b1 = scheduler._slots["island.cargo:berth_1"]

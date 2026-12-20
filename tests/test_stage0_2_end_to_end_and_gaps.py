@@ -507,8 +507,6 @@ async def test_stages_0_to_2_guarded_cycle_restarts_from_clean_hud_after_human_y
     tpl_store = VisionTemplateStore()
 
     clean_hud = _make_clean_hud_frame(tpl_store)
-    cmd_panel = _make_panel_frame(tpl_store, (60, 75, 110))
-    coll_panel = _make_panel_frame(tpl_store, (75, 65, 115))
     fac_panel = _make_panel_frame(tpl_store, (65, 75, 110))
     trade_port = _make_trade_port_frame(
         tpl_store,
@@ -518,14 +516,9 @@ async def test_stages_0_to_2_guarded_cycle_restarts_from_clean_hud_after_human_y
     day_ms = int(datetime(2025, 12, 13, 14, 0, 0, tzinfo=SHANGHAI_TZ).timestamp() * 1000)
     bundle = build_offline_platform_ports(
         frames=[
-            # Round 1: safety HUD -> basic:calibration (落盘 900s 校准台账) -> building:collector
+            # Round 1: safety HUD -> building:collector（#193 停用 basic:calibration）
             # -> cargo:berth_1 (P1 零阻塞优先于 P2 factory:produce，被人工输入打断!)
             ("r1_hud", clean_hud),
-            ("r1_basic_entry", clean_hud),
-            ("r1_cmd", cmd_panel),
-            ("r1_coll", coll_panel),
-            ("r1_basic_after", clean_hud),
-            ("r1_basic_exit", clean_hud),
             ("r1_collector_entry", clean_hud),
             ("r1_collector", clean_hud),
             ("r1_collector_exit", clean_hud),
@@ -656,10 +649,8 @@ async def test_stages_0_to_2_guarded_cycle_restarts_from_clean_hud_after_human_y
     assert outcome.rounds_started == 2
     assert outcome.hud_gate_runs == 2
     assert outcome.result is not None
-    # 第 2 轮已命中第 1 轮落盘的当日台账（900s），不再重复访问指挥中心与藏品
+    # #193 停用每日固定减时校准：人工退让重启后同样不访问指挥中心与藏品，工厂照常完成排产建账
     assert "island.basic:calibration" not in outcome.result.executed_tasks
-    assert outcome.result.daily_ledger["fixedReductionCalibrated"] is True
-    assert outcome.result.daily_ledger["fixedReductionSecs"] == 900
     assert outcome.result.ledger is not None
     assert outcome.result.ledger.stock["粗铁"] == 12
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)

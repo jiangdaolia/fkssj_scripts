@@ -740,7 +740,7 @@ async def test_e2e_scenario1_bootstrap_trade_3berth_merge_wakeup_cards_and_zero_
             } <= set(snap["modules"].keys())
             for cname, card in snap["modules"].items():
                 assert "metrics" not in card["layout"], f"{cname} 残留废弃 layout.metrics"
-            assert snap["modules"]["登录与连接"]["layout"]["headerStats"][3]["value"] == "-1200s"
+            assert snap["modules"]["登录与连接"]["layout"]["headerStats"][3]["value"] == "已停用（实测驱动）"
             assert snap["modules"]["贸易港口"]["layout"]["headerStats"][2]["value"] == "已发船"
             assert snap["modules"]["试炼副本"]["layout"]["headerStats"][0]["value"] == "1 次"
             assert snap["modules"]["福利"]["layout"]["overview"]["todayTotals"]["count"] >= 4

@@ -88,14 +88,10 @@ async def test_stage0_calibrates_fixed_reduction_once_per_shanghai_day_and_recal
     tpl_store = VisionTemplateStore()
 
     clean_day1 = _make_clean_hud_frame(tpl_store)
-    cmd_appoint = _make_panel_frame(tpl_store, (60, 75, 110))
-    coll_info = _make_panel_frame(tpl_store, (75, 65, 115))
     clean_day1_after_coll = _make_clean_hud_frame(tpl_store)
     clean_day1_round2 = _make_clean_hud_frame(tpl_store)
 
     clean_day2 = _make_clean_hud_frame(tpl_store)
-    cmd_appoint_day2 = _make_panel_frame(tpl_store, (62, 77, 112))
-    coll_info_day2 = _make_panel_frame(tpl_store, (77, 67, 117))
     clean_day2_after_coll = _make_clean_hud_frame(tpl_store)
 
     # 2025-12-13 23:55:00+08:00
@@ -103,24 +99,14 @@ async def test_stage0_calibrates_fixed_reduction_once_per_shanghai_day_and_recal
 
     bundle = build_offline_platform_ports(
         frames=[
-            # Round 1 (Day 1): guard HUD -> entry_gate HUD -> Command Center -> Collection [i] -> withdraw/exit_gate HUD -> probe HUD
+            # Round 1 (Day 1): guard HUD -> probe HUD（#193 停用每日固定减时校准，零点击指挥中心/藏品）
             ("d1_hud_guard", clean_day1),
-            ("d1_hud", clean_day1),
-            ("d1_cmd", cmd_appoint),
-            ("d1_coll", coll_info),
-            ("d1_hud_after", clean_day1_after_coll),
-            ("d1_hud_exit", clean_day1_after_coll),
             ("d1_probe_hud", clean_day1_after_coll),
-            # Round 2 (same Day 1): guard HUD -> probe HUD (cached!)
+            # Round 2 (same Day 1): guard HUD -> probe HUD
             ("d1_r2_hud", clean_day1_round2),
             ("d1_r2_probe", clean_day1_round2),
-            # Round 3 (Day 2 after 00:00 Asia/Shanghai): recalibrate
+            # Round 3 (Day 2 after 00:00 Asia/Shanghai): 同样零点击
             ("d2_hud_guard", clean_day2),
-            ("d2_hud", clean_day2),
-            ("d2_cmd", cmd_appoint_day2),
-            ("d2_coll", coll_info_day2),
-            ("d2_hud_after", clean_day2_after_coll),
-            ("d2_hud_exit", clean_day2_after_coll),
             ("d2_probe_hud", clean_day2_after_coll),
         ],
         template_store=tpl_store,
@@ -258,61 +244,23 @@ async def test_stage0_calibrates_fixed_reduction_once_per_shanghai_day_and_recal
 
         return await safety.run_guarded_cycle(_body, desired_config={})
 
-    # --- Day 1 Round 1: must sample Command Center + Collection and persist ---
+    # --- Day 1 & Day 2: #193 停用每日固定减时校准，绝不点击指挥中心或藏品页，仅保留只读顶栏观测 ---
     out1 = await _run_basic_round()
     assert out1.status == "completed"
-    res1 = out1.result.get_module_output("island.basic")
-    assert res1 is not None
-    assert res1.hud_gate_passed is True
-    assert res1.window_raised is True
-    assert res1.top_bar.level == 23
-    assert res1.top_bar.diamond_text == "16796"
-    assert res1.top_bar.gold_text == "420.5万"
-    assert res1.calibration.day_key == "2025-12-13"
-    assert res1.calibration.from_cache is False
-    assert res1.calibration.command_center_secs == 720
-    assert res1.calibration.collection_secs == 600
-    assert res1.calibration.total_fixed_reduction_secs == 1320
-    assert "淡水" in res1.calibration.predicted_instant_items
-    assert "布匹" in res1.calibration.predicted_instant_items
-    assert "粗铁" in res1.calibration.predicted_instant_items
-    assert "酒精" not in res1.calibration.predicted_instant_items
+    assert "island.basic:calibration" not in out1.result.executed_tasks
+    assert len(bundle.raw_input.clicks) == 0
 
-    ledger_d1 = db.get_real_engine_daily_ledger(account_id, day_key="2025-12-13")
-    assert ledger_d1["fixedReductionCalibrated"] is True
-    assert ledger_d1["fixedReductionSecs"] == 1320
-    assert ledger_d1["reductionProfile"]["commandCenterSecs"] == 720
-    assert ledger_d1["reductionProfile"]["collectionSecs"] == 600
-
-    clicks_after_r1 = len(bundle.raw_input.clicks)
-    assert clicks_after_r1 >= 4
-
-    # --- Day 1 Round 2 (23:58, same Shanghai day): MUST reuse ledger with ZERO calibration clicks ---
     bundle.clock.advance(180.0)
     out2 = await _run_basic_round()
     assert out2.status == "completed"
     assert "island.basic:calibration" not in out2.result.executed_tasks
-    assert len(bundle.raw_input.clicks) == clicks_after_r1
-    assert out2.result.daily_ledger["fixedReductionCalibrated"] is True
-    assert out2.result.daily_ledger["fixedReductionSecs"] == 1320
+    assert len(bundle.raw_input.clicks) == 0
 
-    # --- Day 2 Round 3 (00:02 Asia/Shanghai): MUST recalibrate for new day_key ---
     bundle.clock.advance(240.0)
     out3 = await _run_basic_round()
     assert out3.status == "completed"
-    res3 = out3.result.get_module_output("island.basic")
-    assert res3 is not None
-    assert res3.hud_gate_passed is True
-    assert res3.top_bar.level == 24
-    assert res3.calibration.day_key == "2025-12-14"
-    assert res3.calibration.from_cache is False
-    assert res3.calibration.total_fixed_reduction_secs == 1800
-    assert "黏土" in res3.calibration.predicted_instant_items
-    assert len(bundle.raw_input.clicks) > clicks_after_r1
-
-    ledger_d2 = db.get_real_engine_daily_ledger(account_id, day_key="2025-12-14")
-    assert ledger_d2["fixedReductionCalibrated"] is True
-    assert ledger_d2["fixedReductionSecs"] == 1800
+    assert "island.basic:calibration" not in out3.result.executed_tasks
+    assert len(bundle.raw_input.clicks) == 0
 
     # 全程零命中 9 类付费硬黑名单
     bundle.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)

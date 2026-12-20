@@ -52,6 +52,7 @@ from .materials import (
     parse_basic_material_bar,
     parse_resource_storage_modal,
     probe_session_material_caps_if_needed,
+    read_and_sync_resource_storage_modal,
     refresh_basic_material_statuses_after_return,
 )
 from .salvage import (
@@ -186,6 +187,7 @@ __all__ = [
     "parse_resource_storage_modal",
     "parse_salvage_capsules",
     "probe_session_material_caps_if_needed",
+    "read_and_sync_resource_storage_modal",
     "refresh_basic_material_statuses_after_return",
     "run_gather_subscene",
     "verify_diving_entry",
