@@ -245,6 +245,12 @@ def _pan_and_open_command_center_bubble(
     last_text = ""
     for attempt in range(_MAX_PAN_ATTEMPTS):
         raise_if_interrupted(ctx)
+        if attempt > 0:
+            # 二次重试前先经居民需求重新复位视口，杜绝连续两次同向拖移把镜头拖过头进入东北居民帐篷区
+            reset_ok, _reset_err, reset_frame = _reset_camera_via_resident(ctx, wait_s=wait_s)
+            last_frame = reset_frame
+            if not reset_ok:
+                break
         safe_drag(
             ctx,
             PAN_TO_COMMAND_CENTER_START[0],
@@ -260,7 +266,7 @@ def _pan_and_open_command_center_bubble(
         last_frame = pan_frame
 
         # 若拖移后指挥中心气泡已处于展开态，直接短路返回
-        if is_clean_hud_frame(ctx, pan_frame):
+        if not _has_red_back(ctx, pan_frame):
             pre_bubble_lines = ocr_roi(
                 ctx, pan_frame, COMMAND_CENTER_BUBBLE_ROI, roi_name="homeland_command_bubble"
             )
@@ -284,7 +290,7 @@ def _pan_and_open_command_center_bubble(
             )
             bubble_frame = capture_frame(ctx)
             last_frame = bubble_frame
-            if not is_clean_hud_frame(ctx, bubble_frame):
+            if _has_red_back(ctx, bubble_frame):
                 last_frame = _recover_misclick_to_clean_base(
                     ctx,
                     bubble_frame,
@@ -293,12 +299,22 @@ def _pan_and_open_command_center_bubble(
                 )
                 continue
 
+            # 无红返回说明仍在基地主图：先读气泡区 OCR 验真「庇护所」，防止选中动效/浮窗造成 clean_hud 单锚微降误消气泡
             bubble_lines = ocr_roi(
                 ctx, bubble_frame, COMMAND_CENTER_BUBBLE_ROI, roi_name="homeland_command_bubble"
             )
             has_shelter, bubble_text = _ocr_has_keyword(bubble_lines, ("庇护所",))
             if has_shelter:
                 return bubble_lines, bubble_text, bubble_frame
+
+            if not is_clean_hud_frame(ctx, bubble_frame):
+                last_frame = _recover_misclick_to_clean_base(
+                    ctx,
+                    bubble_frame,
+                    wait_s=wait_s,
+                    label_prefix=f"homeland:nav:recover_panel_{attempt + 1}_{cand_idx + 1}",
+                )
+                continue
 
             if bubble_text:
                 last_text = bubble_text
