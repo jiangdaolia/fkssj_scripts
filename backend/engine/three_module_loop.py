@@ -517,18 +517,17 @@ def resolve_earliest_league_challenge_due_ms(
     now_ms: int | None = None,
 ) -> int | None:
     """读取跨服积分赛自动挑战（`battle.league:challenge`，9h±10% + 每日 23:00 前清票保底）下次唤醒时刻；仅在开关开启时生效。"""
+    from backend.engine.modules.battle.league_challenge import (
+        LEAGUE_CHALLENGE_TASK_ID,
+        compute_league_challenge_effective_due_ms,
+        is_league_challenge_enabled,
+    )
+
     cfg = desired_config
     if cfg is None and ctx is not None and isinstance(ctx.desired_config, Mapping):
         cfg = ctx.desired_config
-    if isinstance(cfg, Mapping):
-        battle_cfg = cfg.get("battle")
-        league_cfg = battle_cfg.get("league") if isinstance(battle_cfg, Mapping) else None
-        if not (
-            isinstance(league_cfg, Mapping)
-            and bool(league_cfg.get("enabled", False))
-            and bool(league_cfg.get("challenge", False))
-        ):
-            return None
+    if isinstance(cfg, Mapping) and not is_league_challenge_enabled(cfg):
+        return None
 
     rt_map = runtime_state
     if rt_map is None and ctx is not None and isinstance(ctx.runtime_state, Mapping):
@@ -538,16 +537,11 @@ def resolve_earliest_league_challenge_due_ms(
         return _resolve_module_cooldown_due_ms(
             ctx,
             module_id="battle.league",
-            output_key="battle.league:challenge",
+            output_key=LEAGUE_CHALLENGE_TASK_ID,
             cooldown_key="challenge_next_due_at",
             runtime_state=rt_map,
             now_ms=None,
         )
-
-    from backend.engine.modules.battle.league_challenge import (
-        LEAGUE_CHALLENGE_TASK_ID,
-        compute_league_challenge_effective_due_ms,
-    )
 
     candidates: list[int] = []
     if ctx is not None:

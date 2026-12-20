@@ -51,20 +51,18 @@ from backend.engine.modules.battle._league_common import (
     LEAGUE_BATTLE_RETURN_ROI,
     LEAGUE_CARD_NAME,
     LEAGUE_MODULE_ID,
-    LEAGUE_SELF_FOOTER_ROI,
-    LEAGUE_SELF_POWER_ROI,
-    LEAGUE_TICKET_ROI,
+    LeagueMainPanelFields,
     enter_league_main_panel,
     format_power_display,
     format_shanghai_day_int,
     format_shanghai_hhmmss,
     inspect_league_main_panel,
     parse_league_power,
-    parse_league_self_rank_and_score,
     parse_league_tickets,
     persist_league_cooldowns,
     read_league_cooldown_ms,
     read_league_cooldown_str,
+    read_league_main_panel_fields,
     withdraw_league_panel,
 )
 from backend.engine.modules.island._vision_helpers import (
@@ -201,6 +199,18 @@ LEAGUE_OPPONENT_ROWS: tuple[LeagueOpponentRowSpec, ...] = (
 )
 
 BattleOutcomeKind = Literal["win", "lose", "draw", "unknown"]
+ChallengeStopReason = Literal[
+    "tickets_drained",
+    "soft_preempted",
+    "match_modal_not_opened",
+    "no_selectable_opponent",
+    "lineup_modal_not_opened",
+    "battle_settlement_unverified",
+    "ticket_count_unchanged",
+]
+
+# 真实游戏按钮空间灰度标准差门槛（实机 0/10 灰按钮 ≈37、1/10 红按钮 ≈66，纯色合成测试帧=0.0）
+LEAGUE_BTN_TEXTURE_MIN_STD: float = 10.0
 
 
 @dataclass(frozen=True)
@@ -213,6 +223,17 @@ class LeagueOpponentSnapshot:
     click_pt: tuple[float, float]
     safe_radius_px: float
     red_px: int = 0
+    button_disabled: bool = False
+
+
+@dataclass(frozen=True)
+class _MatchModalObservation:
+    """跨服积分赛「挑战」4 人匹配弹窗观测快照。"""
+
+    modal_open: bool
+    tickets: tuple[int, int] | None
+    opponents: tuple[LeagueOpponentSnapshot, ...]
+    rematch_text: str
 
 
 @dataclass(frozen=True)
@@ -368,10 +389,13 @@ def compute_league_challenge_effective_due_ms(
     3. 否则在「顺延至开放窗的常规 9h 到期时刻」与「当日未完成的 22:45 保底时刻」间取 `min(...)`。
     """
     now_i = int(now_ms)
-    if not is_league_open_time(now_i):
-        return next_league_open_at_ms(now_i)
-
     stored_due = read_league_challenge_next_due_ms(runtime_state, module_id=module_id)
+    if not is_league_open_time(now_i):
+        next_open = next_league_open_at_ms(now_i)
+        if stored_due is not None and stored_due > now_i:
+            return max(next_open, clamp_to_league_open_window_ms(stored_due))
+        return next_open
+
     if stored_due is None or now_i >= stored_due:
         return None
 
@@ -410,13 +434,13 @@ def parse_opponent_score(text: str) -> int | None:
     return int(m.group(1)) if m else None
 
 
-def count_rematch_cost_strip_white_px(frame_bgr: np.ndarray | None) -> int:
-    """统计「重新匹配」按钮底部代价带 `(350, 1270, 545, 1290)` 白/青像素数（免费=0，💎100=485）。"""
+def count_rematch_cost_strip_white_px(frame_bgr: np.ndarray | None) -> int | None:
+    """统计「重新匹配」按钮底部代价带 `(350, 1270, 545, 1290)` 白/青像素数（免费=0，💎100=485；空帧返回 None fail-closed）。"""
     if frame_bgr is None or getattr(frame_bgr, "size", 0) == 0:
-        return 0
+        return None
     crop = crop_ref(frame_bgr, *LEAGUE_REMATCH_COST_STRIP_ROI)
     if crop is None or crop.size == 0:
-        return 0
+        return None
     hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
     mask = (hsv[:, :, 2] >= 180) & (hsv[:, :, 1] <= 120)
     return int(np.sum(mask))
@@ -440,15 +464,34 @@ def count_challenge_btn_red_px(
     return int(np.sum(red))
 
 
+def is_challenge_button_disabled(
+    frame_bgr: np.ndarray | None,
+    button_roi: tuple[int, int, int, int],
+    *,
+    red_px: int | None = None,
+) -> bool:
+    """判定真实游戏帧上对手行「挑战」按钮是否处于无票置灰态（灰度空间 std>=10 且 red_px<4000）。"""
+    if frame_bgr is None or getattr(frame_bgr, "size", 0) == 0:
+        return False
+    crop = crop_ref(frame_bgr, *button_roi)
+    if crop is None or crop.size == 0:
+        return False
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    if float(np.std(gray)) < LEAGUE_BTN_TEXTURE_MIN_STD:
+        return False
+    resolved_red = red_px if red_px is not None else count_challenge_btn_red_px(frame_bgr, button_roi)
+    return resolved_red < LEAGUE_ACTIVE_CHALLENGE_RED_MIN_PX
+
+
 def is_rematch_button_free(
     frame_bgr: np.ndarray | None,
     ocr_text: str,
 ) -> bool:
-    """双门禁正交判断「重新匹配」按钮是否为免费态（绝不放行 💎100 付费按钮）。
+    """双门禁正交判断「重新匹配」按钮是否为免费态（fail-closed，绝不放行空帧或 💎100 付费按钮）。
 
     必须同时满足：
     1. OCR 文本包含「重新匹配」且不含任何数字或付费关键词（钻/💎/元/购买/充值）；
-    2. 按钮底部代价带 `(350, 1270, 545, 1290)` 白/青像素数 <= 60。
+    2. 按钮底部代价带 `(350, 1270, 545, 1290)` 有效裁剪且白/青像素数 <= 60。
     """
     cleaned = str(ocr_text or "").strip()
     if "重新匹配" not in cleaned:
@@ -458,6 +501,8 @@ def is_rematch_button_free(
     if any(kw in cleaned for kw in LEAGUE_REMATCH_FORBIDDEN_KEYWORDS):
         return False
     cost_px = count_rematch_cost_strip_white_px(frame_bgr)
+    if cost_px is None:
+        return False
     return cost_px <= LEAGUE_REMATCH_FREE_COST_STRIP_MAX_PX
 
 
@@ -465,8 +510,8 @@ def should_try_free_rematch(
     opponents: Sequence[LeagueOpponentSnapshot],
     my_power: int | None,
 ) -> bool:
-    """仅当已识别自身战力且所有已读对手战力全部严格高于自身战力时，允许尝试免费重新匹配。"""
-    if my_power is None or my_power <= 0 or not opponents:
+    """仅当已识别自身战力、4 名对手全部识别完整且战力全部严格高于自身战力时，允许尝试免费重新匹配。"""
+    if my_power is None or my_power <= 0 or len(opponents) != len(LEAGUE_OPPONENT_ROWS):
         return False
     return all(opp.power > my_power for opp in opponents)
 
@@ -474,15 +519,17 @@ def should_try_free_rematch(
 def select_lowest_power_opponent(
     opponents: Sequence[LeagueOpponentSnapshot],
 ) -> LeagueOpponentSnapshot | None:
-    """选出战力最低的对手（同战力优先积分更高者，再按行号稳定打破）。"""
+    """选出战力最低的可点击对手（过滤无票置灰行；同战力优先积分更高者，再按行号稳定打破）。"""
     if not opponents:
         return None
-    # 若画面中存在真实红色可点按钮（>=4000px），过滤掉灰态不可点行；合成测试纯色帧全为 0 时保留全部行
-    max_red = max(opp.red_px for opp in opponents)
+    enabled_pool = [opp for opp in opponents if not opp.button_disabled]
+    if not enabled_pool:
+        return None
+    max_red = max(opp.red_px for opp in enabled_pool)
     pool = (
-        [opp for opp in opponents if opp.red_px >= LEAGUE_ACTIVE_CHALLENGE_RED_MIN_PX]
+        [opp for opp in enabled_pool if opp.red_px >= LEAGUE_ACTIVE_CHALLENGE_RED_MIN_PX]
         if max_red >= LEAGUE_ACTIVE_CHALLENGE_RED_MIN_PX
-        else list(opponents)
+        else enabled_pool
     )
     if not pool:
         return None
@@ -531,21 +578,20 @@ class BattleLeagueChallengeTask(BaseAutonomousTask):
     def evaluate_eligibility(self, view: EligibilityView) -> TaskEligibility:
         if not is_league_challenge_enabled(view):
             return TaskEligibility.disabled("switch_disabled")
-        if not is_league_open_time(view.now_ms):
-            return TaskEligibility.waiting_schedule(
-                next_league_open_at_ms(view.now_ms),
-                reason="league_closed_window",
-                persistent=True,
-            )
         next_due = compute_league_challenge_effective_due_ms(
             view.now_ms,
             view.runtime_state,
             module_id=self._module_id,
         )
         if next_due is not None and view.now_ms < next_due:
+            reason = (
+                "league_closed_window"
+                if not is_league_open_time(view.now_ms)
+                else "cooldown_active"
+            )
             return TaskEligibility.waiting_schedule(
                 next_due,
-                reason="cooldown_active",
+                reason=reason,
                 persistent=True,
             )
         return TaskEligibility.runnable()
@@ -567,7 +613,7 @@ class BattleLeagueChallengeTask(BaseAutonomousTask):
         self,
         ctx: TaskExecutionContext,
         frame: CapturedFrame,
-    ) -> tuple[bool, tuple[int, int] | None, list[LeagueOpponentSnapshot], str]:
+    ) -> _MatchModalObservation:
         title_lines = ocr_roi(
             ctx, frame, LEAGUE_MATCH_MODAL_TITLE_ROI, roi_name="league_match_modal_title"
         )
@@ -600,6 +646,7 @@ class BattleLeagueChallengeTask(BaseAutonomousTask):
                 " ".join(ln.text.strip() for ln in scr_lines if ln.text.strip())
             )
             red_px = count_challenge_btn_red_px(frame.frame_bgr, row.button_roi)
+            disabled = is_challenge_button_disabled(frame.frame_bgr, row.button_roi, red_px=red_px)
             opponents.append(
                 LeagueOpponentSnapshot(
                     row_index=row.row_index,
@@ -608,6 +655,7 @@ class BattleLeagueChallengeTask(BaseAutonomousTask):
                     click_pt=row.click_pt,
                     safe_radius_px=row.safe_radius_px,
                     red_px=red_px,
+                    button_disabled=disabled,
                 )
             )
 
@@ -616,7 +664,12 @@ class BattleLeagueChallengeTask(BaseAutonomousTask):
             or ("重新匹配" in rematch_text)
             or (len(opponents) >= 2)
         )
-        return modal_open, modal_tickets, opponents, rematch_text
+        return _MatchModalObservation(
+            modal_open=modal_open,
+            tickets=modal_tickets,
+            opponents=tuple(opponents),
+            rematch_text=rematch_text,
+        )
 
     def _observe_lineup_confirm_modal(
         self,
@@ -639,28 +692,12 @@ class BattleLeagueChallengeTask(BaseAutonomousTask):
         self,
         ctx: TaskExecutionContext,
         frame: CapturedFrame,
-    ) -> tuple[bool, int | None, int | None, int | None, str | None, str | None]:
-        obs = inspect_league_main_panel(ctx, frame)
-        ticket_lines = ocr_roi(ctx, frame, LEAGUE_TICKET_ROI, roi_name="league_tickets")
-        tickets = parse_league_tickets(
-            " ".join(ln.text.strip() for ln in ticket_lines if ln.text.strip())
-        )
-        footer_lines = ocr_roi(ctx, frame, LEAGUE_SELF_FOOTER_ROI, roi_name="league_self_footer")
-        footer_text = " ".join(ln.text.strip() for ln in footer_lines if ln.text.strip())
-        rank_text, score_text = parse_league_self_rank_and_score(footer_text)
-        power_lines = ocr_roi(ctx, frame, LEAGUE_SELF_POWER_ROI, roi_name="league_self_power")
-        my_power = parse_league_power(
-            " ".join(ln.text.strip() for ln in power_lines if ln.text.strip())
-        )
-        if my_power is None:
-            my_power = parse_league_power(footer_text)
-        return (
-            obs.panel_ready,
-            tickets[0] if tickets is not None else None,
-            tickets[1] if tickets is not None else None,
-            my_power,
-            rank_text,
-            score_text,
+    ) -> LeagueMainPanelFields:
+        return read_league_main_panel_fields(
+            ctx,
+            frame,
+            include_hangup_fields=False,
+            include_tickets_and_power=True,
         )
 
     async def _persist_next_schedule(
@@ -754,7 +791,7 @@ class BattleLeagueChallengeTask(BaseAutonomousTask):
                 persistent=True,
                 wait_summary=(
                     f"当前余票 {tickets_before}/{tickets_cap or 10}（保留 {keep_tickets}），"
-                    f"下次 {_format_or_dash(next_due)}"
+                    f"下次 {format_shanghai_hhmmss(next_due)}"
                 ),
                 claimed_made_progress=False,
             )
@@ -768,7 +805,7 @@ class BattleLeagueChallengeTask(BaseAutonomousTask):
         last_opponent_power: int | None = None
         last_frame: CapturedFrame = entry_frame
         evidences: list[ActionEvidence] = []
-        stop_reason: str | None = None
+        stop_reason: ChallengeStopReason | None = None
         preempted_mid_drain = False
 
         poll_sleep_s = min(0.8, max(0.0, wait_s * 2.5))
@@ -789,10 +826,12 @@ class BattleLeagueChallengeTask(BaseAutonomousTask):
 
             # 1. 点击主面板「开始匹配」并稳态验真「挑战」4 人弹窗
             modal_frame = ticket_start_frame
-            modal_open = False
-            modal_tickets: tuple[int, int] | None = None
-            opponents: list[LeagueOpponentSnapshot] = []
-            rematch_text = ""
+            modal_obs = _MatchModalObservation(
+                modal_open=False,
+                tickets=None,
+                opponents=(),
+                rematch_text="",
+            )
 
             for open_attempt in range(2):
                 safe_click(
@@ -804,37 +843,35 @@ class BattleLeagueChallengeTask(BaseAutonomousTask):
                     settle_s=wait_s,
                 )
                 modal_frame = capture_frame(ctx)
-                modal_open, modal_tickets, opponents, rematch_text = self._observe_match_modal(
-                    ctx, modal_frame
-                )
-                if modal_open and opponents:
+                modal_obs = self._observe_match_modal(ctx, modal_frame)
+                if modal_obs.modal_open and modal_obs.opponents:
                     break
                 if retry_sleep_s > 0.0:
                     sleep_interruptible(ctx, retry_sleep_s)
                     modal_frame = capture_frame(ctx)
-                    modal_open, modal_tickets, opponents, rematch_text = self._observe_match_modal(
-                        ctx, modal_frame
-                    )
-                    if modal_open and opponents:
+                    modal_obs = self._observe_match_modal(ctx, modal_frame)
+                    if modal_obs.modal_open and modal_obs.opponents:
                         break
 
-            if modal_tickets is not None:
-                tickets_cur = modal_tickets[0]
+            if modal_obs.tickets is not None:
+                tickets_cur = modal_obs.tickets[0]
                 if tickets_cap is None:
-                    tickets_cap = modal_tickets[1]
+                    tickets_cap = modal_obs.tickets[1]
                 if tickets_before is None:
-                    tickets_before = modal_tickets[0]
+                    tickets_before = modal_obs.tickets[0]
                 if tickets_cur <= keep_tickets:
                     stop_reason = "tickets_drained"
                     break
 
-            if not modal_open or not opponents:
+            if not modal_obs.modal_open or not modal_obs.opponents:
                 stop_reason = "match_modal_not_opened"
                 break
 
+            opponents = modal_obs.opponents
+
             # 2. 若 4 名对手战力全高于自身且「重新匹配」双门禁验真免费，先免费刷新一次再重读
             if should_try_free_rematch(opponents, my_power) and is_rematch_button_free(
-                modal_frame.frame_bgr, rematch_text
+                modal_frame.frame_bgr, modal_obs.rematch_text
             ):
                 safe_click(
                     ctx,
@@ -846,15 +883,13 @@ class BattleLeagueChallengeTask(BaseAutonomousTask):
                 )
                 rematches_used += 1
                 modal_frame = capture_frame(ctx)
-                _m_open2, modal_tickets2, opponents2, _rm2 = self._observe_match_modal(
-                    ctx, modal_frame
-                )
-                if modal_tickets2 is not None:
-                    tickets_cur = modal_tickets2[0]
-                if opponents2:
-                    opponents = opponents2
+                rematch_obs = self._observe_match_modal(ctx, modal_frame)
+                if rematch_obs.tickets is not None:
+                    tickets_cur = rematch_obs.tickets[0]
+                if rematch_obs.opponents:
+                    opponents = rematch_obs.opponents
 
-            # 3. 选取当前 4 人中战力最低的对手（同战力优先积分更高者）
+            # 3. 选取当前 4 人中战力最低的可点击对手（过滤置灰无票行；同战力优先积分更高者）
             target = select_lowest_power_opponent(opponents)
             if target is None:
                 stop_reason = "no_selectable_opponent"
@@ -933,6 +968,7 @@ class BattleLeagueChallengeTask(BaseAutonomousTask):
                     sleep_interruptible(ctx, poll_sleep_s)
                 post_battle_frame = capture_frame(ctx)
 
+            post_fields: LeagueMainPanelFields | None = None
             if return_btn_seen:
                 safe_click(
                     ctx,
@@ -944,44 +980,33 @@ class BattleLeagueChallengeTask(BaseAutonomousTask):
                 )
                 post_battle_frame = capture_frame(ctx)
                 for _back_try in range(2):
-                    main_ready, t_after, t_cap_after, pwr_after, rk_after, sc_after = (
-                        self._read_main_panel_snapshot(ctx, post_battle_frame)
-                    )
-                    if main_ready:
+                    snap = self._read_main_panel_snapshot(ctx, post_battle_frame)
+                    if snap.panel_ready:
                         returned_main = True
-                        if t_after is not None:
-                            tickets_cur = t_after
-                        if t_cap_after is not None:
-                            tickets_cap = t_cap_after
-                        if pwr_after is not None:
-                            my_power = pwr_after
-                        if rk_after is not None:
-                            rank_text = rk_after
-                        if sc_after is not None:
-                            score_text = sc_after
+                        post_fields = snap
                         break
                     if retry_sleep_s > 0.0:
                         sleep_interruptible(ctx, retry_sleep_s)
                     post_battle_frame = capture_frame(ctx)
             elif returned_main:
-                _mr, t_after, t_cap_after, pwr_after, rk_after, sc_after = (
-                    self._read_main_panel_snapshot(ctx, post_battle_frame)
-                )
-                if t_after is not None:
-                    tickets_cur = t_after
-                if t_cap_after is not None:
-                    tickets_cap = t_cap_after
-                if pwr_after is not None:
-                    my_power = pwr_after
-                if rk_after is not None:
-                    rank_text = rk_after
-                if sc_after is not None:
-                    score_text = sc_after
+                post_fields = self._read_main_panel_snapshot(ctx, post_battle_frame)
+
+            observed_tickets_after: int | None = None
+            if post_fields is not None:
+                observed_tickets_after = post_fields.tickets_cur
+                if post_fields.tickets_cap is not None:
+                    tickets_cap = post_fields.tickets_cap
+                if post_fields.my_power is not None:
+                    my_power = post_fields.my_power
+                if post_fields.rank_text is not None:
+                    rank_text = post_fields.rank_text
+                if post_fields.score_text is not None:
+                    score_text = post_fields.score_text
 
             tickets_decreased = bool(
                 ticket_start_before is not None
-                and tickets_cur is not None
-                and tickets_cur < ticket_start_before
+                and observed_tickets_after is not None
+                and observed_tickets_after < ticket_start_before
             )
             battle_verified = bool(
                 tickets_decreased
@@ -992,13 +1017,18 @@ class BattleLeagueChallengeTask(BaseAutonomousTask):
                 stop_reason = "battle_settlement_unverified"
                 break
 
-            # 若战斗已验真且回到主面板，但 OCR 未读出最新票数，则按消耗 1 票推算
-            if not tickets_decreased and ticket_start_before is not None and tickets_cur == ticket_start_before:
-                # 若主面板票数未减且未见任何胜负变化，防死循环直接中止
-                if battle_outcome == "unknown" and not return_btn_seen:
+            # 精确更新战后票数：优先采信实测 OCR 票数；OCR 漏读时按已验真消耗 1 票推算；
+            # 若回主面板后 OCR 明确读到票数未降且无胜负证据，则立即停手防死循环
+            if observed_tickets_after is not None:
+                if (
+                    ticket_start_before is not None
+                    and observed_tickets_after >= ticket_start_before
+                    and battle_outcome == "unknown"
+                ):
                     stop_reason = "ticket_count_unchanged"
                     break
-            elif tickets_cur is None and ticket_start_before is not None:
+                tickets_cur = observed_tickets_after
+            elif ticket_start_before is not None:
                 tickets_cur = max(0, ticket_start_before - 1)
 
             battles_completed += 1
@@ -1037,8 +1067,13 @@ class BattleLeagueChallengeTask(BaseAutonomousTask):
                 )
             )
 
+        tickets_fully_drained = bool(
+            stop_reason == "tickets_drained"
+            or (tickets_cur is not None and tickets_cur <= keep_tickets)
+        )
+
         # 未完成任何有效战斗且未达到余票清空 -> 严禁写 9h 冷却，按无进展收口
-        if battles_completed == 0 and stop_reason != "tickets_drained":
+        if battles_completed == 0 and not tickets_fully_drained:
             res_fail = LeagueChallengeResult(
                 enabled=True,
                 battles_completed=0,
@@ -1062,7 +1097,7 @@ class BattleLeagueChallengeTask(BaseAutonomousTask):
             )
 
         # 票间被高优任务软抢占且仍有余票 -> 不写 9h 冷却，留待让权返回后继续打完余票
-        if preempted_mid_drain and (tickets_cur is None or tickets_cur > keep_tickets):
+        if preempted_mid_drain and not tickets_fully_drained:
             res_partial = LeagueChallengeResult(
                 enabled=True,
                 battles_completed=battles_completed,
@@ -1083,6 +1118,33 @@ class BattleLeagueChallengeTask(BaseAutonomousTask):
             )
             ctx.set_module_output(LEAGUE_CHALLENGE_TASK_ID, res_partial)
             return TaskExecutionDraft.preempted(
+                claimed_made_progress=True,
+                action_evidences=tuple(evidences),
+            )
+
+        # 多票中途异常中断且仍有余票 -> 记录本轮真实进展但不写 9h 冷却与 pre23 标记，避免吞掉余票
+        if not tickets_fully_drained:
+            res_incomplete = LeagueChallengeResult(
+                enabled=True,
+                battles_completed=battles_completed,
+                wins=wins,
+                draws=draws,
+                losses=losses,
+                rematches_used=rematches_used,
+                tickets_before=tickets_before,
+                tickets_after=tickets_cur,
+                tickets_cap=tickets_cap,
+                keep_tickets=keep_tickets,
+                my_power=my_power,
+                last_opponent_power=last_opponent_power,
+                dan_text=dan_text,
+                rank_text=rank_text,
+                score_text=score_text,
+                skipped_reason=stop_reason or "partial_drain_interrupted",
+            )
+            ctx.set_module_output(LEAGUE_CHALLENGE_TASK_ID, res_incomplete)
+            return TaskExecutionDraft.completed(
+                finish_scope=FinishScope.CYCLE,
                 claimed_made_progress=True,
                 action_evidences=tuple(evidences),
             )
@@ -1116,7 +1178,7 @@ class BattleLeagueChallengeTask(BaseAutonomousTask):
                 persistent=True,
                 wait_summary=(
                     f"当前余票 {tickets_cur}/{tickets_cap or 10}（保留 {keep_tickets}），"
-                    f"下次 {_format_or_dash(next_due)}"
+                    f"下次 {format_shanghai_hhmmss(next_due)}"
                 ),
                 claimed_made_progress=False,
             )
@@ -1140,13 +1202,13 @@ class BattleLeagueChallengeTask(BaseAutonomousTask):
         ]
         if rematches_used > 0:
             desc_parts.append(f"免费重新匹配 {rematches_used} 次")
-        desc_parts.append(f"下次挑战 {_format_or_dash(next_due)}")
+        desc_parts.append(f"下次挑战 {format_shanghai_hhmmss(next_due)}")
 
         return TaskExecutionDraft.waiting_schedule(
             next_due,
             persistent=True,
             wait_summary=(
-                f"积分赛完成 {battles_completed} 场（{wdl_text}），下次 {_format_or_dash(next_due)}"
+                f"积分赛完成 {battles_completed} 场（{wdl_text}），下次 {format_shanghai_hhmmss(next_due)}"
             ),
             claimed_made_progress=True,
             action_evidences=tuple(evidences),
@@ -1185,21 +1247,19 @@ class BattleLeagueChallengeTask(BaseAutonomousTask):
         await withdraw_league_panel(
             ctx,
             label_prefix="battle:league:challenge",
-            max_steps=5,
+            max_steps=6,
             handle_battle_return=True,
         )
-
-
-def _format_or_dash(ts_ms: int | None) -> str:
-    return format_shanghai_hhmmss(ts_ms)
 
 
 __all__ = [
     "BattleLeagueChallengeTask",
     "BattleOutcomeKind",
+    "ChallengeStopReason",
     "LEAGUE_ACTIVE_CHALLENGE_RED_MIN_PX",
     "LEAGUE_BATTLE_POLL_MAX_ATTEMPTS",
     "LEAGUE_BATTLE_RESULT_HEADER_ROI",
+    "LEAGUE_BTN_TEXTURE_MIN_STD",
     "LEAGUE_CHALLENGE_COOLDOWN_FULL_KEY",
     "LEAGUE_CHALLENGE_COOLDOWN_KEY",
     "LEAGUE_CHALLENGE_PRE23_DAY_FULL_KEY",
@@ -1243,6 +1303,7 @@ __all__ = [
     "compute_pre23_drain_at_ms",
     "count_challenge_btn_red_px",
     "count_rematch_cost_strip_white_px",
+    "is_challenge_button_disabled",
     "is_in_pre23_satisfaction_window",
     "is_league_challenge_enabled",
     "is_league_open_time",

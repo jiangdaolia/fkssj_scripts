@@ -54,6 +54,7 @@ from backend.engine.modules.battle.league_challenge import (
     compute_pre23_drain_at_ms,
     count_challenge_btn_red_px,
     count_rematch_cost_strip_white_px,
+    is_challenge_button_disabled,
     is_in_pre23_satisfaction_window,
     is_league_open_time,
     is_rematch_button_free,
@@ -261,7 +262,7 @@ def _attach_challenge_state_machine(
                 return [OcrLine(outcome_txt, 0.99, (120, 20, 260, 90))]
             return []
         if sc == "lineup_modal":
-            if roi_name == "league_lineup_modal_title":
+            if roi_name in ("league_lineup_modal_title", "league_withdraw_modal_title"):
                 return [OcrLine("敌方阵容", 0.99, (40, 10, 200, 55))]
             if roi_name == "league_lineup_confirm_btn":
                 return [OcrLine("挑战 1/1", 0.99, (30, 10, 180, 70))]
@@ -285,6 +286,8 @@ def _attach_challenge_state_machine(
             if roi_name == "league_title":
                 return [OcrLine("跨服积分赛", 1.0, (60, 20, 340, 80))]
             if roi_name == "league_tickets":
+                if mode == "post_battle_ticket_ocr_missing" and state["battles_fought"] > 0:
+                    return []
                 return [OcrLine(f"{state['tickets']}/10", 1.0, (10, 10, 110, 40))]
             if roi_name == "league_coins":
                 return [OcrLine("68750", 1.0, (10, 10, 110, 40))]
@@ -318,8 +321,14 @@ def _attach_challenge_state_machine(
             if state["raise_once"]:
                 state["raise_once"] = False
                 raise RuntimeError("transient_match_modal_capture_error")
+            if mode == "fail_second_ticket_modal" and state["battles_fought"] >= 1:
+                return res
             if mode != "no_change":
                 state["screen"] = "match_modal"
+        elif label.startswith("battle:league:challenge:withdraw_modal_backdrop_") or label.startswith(
+            "battle:league:challenge:withdraw_modal_close_x_"
+        ):
+            state["screen"] = "league_main"
         elif label.startswith("battle:league:challenge:free_rematch_"):
             state["rematch_clicks"] += 1
             state["rematched"] = True
@@ -462,17 +471,34 @@ def test_league_challenge_parsers_and_lowest_power_selection() -> None:
     picked_tied = select_lowest_power_opponent(tied)
     assert picked_tied is not None and picked_tied.row_index == 1
 
-    # 4 人全高于自身战力才允许免费重新匹配
+    # 4 人全高于自身战力才允许免费重新匹配（且必须读满 4 人，缺行不触发）
     assert should_try_free_rematch(opps, 4_897_300) is False
     assert should_try_free_rematch(opps, 3_000_000) is True
+    assert should_try_free_rematch(opps[:3], 3_000_000) is False
     assert should_try_free_rematch(opps, None) is False
 
-    # 双门禁免费「重新匹配」校验：含数字或钻石关键词一律拦截
+    # 双门禁免费「重新匹配」校验：空帧 fail-closed，含数字或钻石关键词一律拦截
     blank = np.full((1674, 894, 3), 40, dtype=np.uint8)
+    assert is_rematch_button_free(None, "重新匹配") is False
+    assert is_rematch_button_free(np.empty((0, 0, 3), dtype=np.uint8), "重新匹配") is False
     assert is_rematch_button_free(blank, "重新匹配") is True
     assert is_rematch_button_free(blank, "重新匹配 100") is False
     assert is_rematch_button_free(blank, "重新匹配 💎100") is False
     assert is_rematch_button_free(blank, "刷新") is False
+
+    # 真实纹理灰态无票按钮（std>=5 且 red_px<4000）一律过滤，绝不点击
+    textured_grey = np.full((1674, 894, 3), 90, dtype=np.uint8)
+    textured_grey[603:695, 633:733] = 140
+    assert is_challenge_button_disabled(textured_grey, LEAGUE_OPPONENT_ROWS[0].button_roi) is True
+    disabled_opps = [
+        LeagueOpponentSnapshot(
+            0, 3_500_000, 1020, LEAGUE_OPPONENT_ROWS[0].click_pt, 4.0, red_px=120, button_disabled=True
+        ),
+        LeagueOpponentSnapshot(
+            1, 3_600_000, 1050, LEAGUE_OPPONENT_ROWS[1].click_pt, 4.0, red_px=130, button_disabled=True
+        ),
+    ]
+    assert select_lowest_power_opponent(disabled_opps) is None
 
 
 def test_league_challenge_schedule_open_window_and_pre23_drain_math() -> None:
@@ -521,6 +547,25 @@ def test_league_challenge_schedule_open_window_and_pre23_drain_math() -> None:
     assert is_in_pre23_satisfaction_window(_shanghai_ms(2026, 12, 20, 22, 35, 0)) is True
     assert is_in_pre23_satisfaction_window(_shanghai_ms(2026, 12, 20, 22, 10, 0)) is False
     assert compute_league_challenge_effective_due_ms(t_2250, rt_drained) == due_next_0746
+
+    # 6. 休赛期（次日 01:00）检查资格：更晚的 9h 冷却（07:46）不可被 06:01 覆盖导致提前空唤醒
+    t_next_0100 = _shanghai_ms(2026, 12, 21, 1, 0, 0)
+    assert compute_league_challenge_effective_due_ms(t_next_0100, rt_drained) == due_next_0746
+    unit = BattleLeagueChallengeTask()
+    cfg = _build_league_config(enabled=True, challenge=True)
+    elig_0100 = unit.evaluate_eligibility(
+        EligibilityView(
+            account_id=2,
+            day_key="2026-12-21",
+            now_ms=t_next_0100,
+            desired_config=cfg,
+            projection=project_scheduling_config(cfg),
+            runtime_state=rt_drained,
+        )
+    )
+    assert elig_0100.status is TaskEligibilityStatus.WAITING_SCHEDULE
+    assert elig_0100.wake_at_ms == due_next_0746
+    assert elig_0100.reason == "league_closed_window"
 
 
 # ---------------------------------------------------------------------------
@@ -786,6 +831,60 @@ async def test_league_challenge_soft_preempt_between_tickets_preserves_remaining
     assert read_league_challenge_next_due_ms(harness.ctx.runtime_state) is None
 
 
+@pytest.mark.asyncio
+async def test_league_challenge_partial_failure_does_not_persist_cooldown_or_swallow_tickets() -> None:
+    """多票中途第 2 票打开匹配窗失败时：回报真实进展但严禁写 9h 冷却与 pre23 标记，防止吞掉余票。"""
+    t_2245 = _shanghai_ms(2026, 12, 20, 22, 45, 0)
+    unit, _reg, harness, st = _make_challenge_harness(
+        mode="fail_second_ticket_modal",
+        initial_tickets=3,
+        now_ms=t_2245,
+    )
+    rep = await harness.runner.run_task_unit(unit, harness.ctx)
+    assert rep.pipeline_report is not None
+    out = rep.pipeline_report.outcome
+    assert out.status is TaskOutcomeStatus.COMPLETED
+    assert out.made_progress is True
+    assert st["battles_fought"] == 1
+    assert st["tickets"] == 2
+    assert read_league_challenge_next_due_ms(harness.ctx.runtime_state) is None
+    assert read_league_challenge_pre23_drained_day(harness.ctx.runtime_state) is None
+
+
+@pytest.mark.asyncio
+async def test_league_challenge_post_battle_ticket_ocr_missing_decrements_and_finishes() -> None:
+    """战后主面板 OCR 漏读余票时按已验真消耗 1 票推算（1 -> 0），正常收口并写下次唤醒。"""
+    t_1400 = _shanghai_ms(2026, 12, 20, 14, 0, 0)
+    unit, _reg, harness, st = _make_challenge_harness(
+        mode="post_battle_ticket_ocr_missing",
+        initial_tickets=1,
+        now_ms=t_1400,
+    )
+    rep = await harness.runner.run_task_unit(unit, harness.ctx)
+    assert rep.pipeline_report is not None
+    out = rep.pipeline_report.outcome
+    assert out.status is TaskOutcomeStatus.WAITING_SCHEDULE
+    assert out.made_progress is True
+    assert st["battles_fought"] == 1
+    mod_out = harness.ctx.get_module_output(LEAGUE_CHALLENGE_TASK_ID)
+    assert isinstance(mod_out, LeagueChallengeResult)
+    assert mod_out.tickets_after == 0
+
+
+@pytest.mark.asyncio
+async def test_league_challenge_withdraw_dismisses_lineup_modal_before_red_back() -> None:
+    """在「敌方阵容」二级弹窗中止撤退时，先点弹窗外安全区/关闭再走红返回退回干净主界面。"""
+    from backend.engine.core.contracts import WithdrawReason
+
+    unit, _reg, harness, st = _make_challenge_harness(mode="single_ticket_drain", initial_tickets=1)
+    st["screen"] = "lineup_modal"
+    await unit.withdraw(harness.ctx, reason=WithdrawReason.PREEMPTED)
+    assert st["screen"] == "hud"
+    labels = [lbl for _, _, lbl in st["clicks"]]
+    assert any("withdraw_modal_backdrop" in lbl or "withdraw_modal_close_x" in lbl for lbl in labels)
+    assert any(lbl.startswith("battle:league:challenge:exit") for lbl in labels)
+
+
 # ---------------------------------------------------------------------------
 # 4. 单模块独立循环唤醒 min(...) 与 RealExecutionEngine 门控隔离回归
 # ---------------------------------------------------------------------------
@@ -942,18 +1041,28 @@ async def test_league_challenge_live_fixture_replay_end_to_end() -> None:
         modal_free = _load_bgr(fixture_dir / "22_match_modal.png")
         modal_paid = _load_bgr(fixture_dir / "23_after_rematch.png")
         # 校验实机帧上「重新匹配」免费 vs 💎100 付费像素分离度与双门禁拦截
-        assert count_rematch_cost_strip_white_px(modal_free) <= LEAGUE_REMATCH_FREE_COST_STRIP_MAX_PX
-        assert count_rematch_cost_strip_white_px(modal_paid) > LEAGUE_REMATCH_FREE_COST_STRIP_MAX_PX
+        free_px = count_rematch_cost_strip_white_px(modal_free)
+        paid_px = count_rematch_cost_strip_white_px(modal_paid)
+        assert free_px is not None and free_px <= LEAGUE_REMATCH_FREE_COST_STRIP_MAX_PX
+        assert paid_px is not None and paid_px > LEAGUE_REMATCH_FREE_COST_STRIP_MAX_PX
         assert is_rematch_button_free(modal_free, "重新匹配") is True
         # 即使 OCR 漏读 100，像素门禁仍必须拦截付费「重新匹配 💎100」
         assert is_rematch_button_free(modal_paid, "重新匹配") is False
         assert is_rematch_button_free(modal_paid, "重新匹配 100") is False
-        # 校验有票红按钮像素远高于阈值
+        # 校验有票红按钮像素远高于阈值且未被判为置灰
         for row in LEAGUE_OPPONENT_ROWS:
             assert (
                 count_challenge_btn_red_px(modal_free, row.button_roi)
                 >= LEAGUE_ACTIVE_CHALLENGE_RED_MIN_PX
             )
+            assert is_challenge_button_disabled(modal_free, row.button_roi) is False
+
+        # 若同时存在 0/10 无票实机灰按钮夹具，校验 4 行全部判为置灰禁点
+        probe_zero = fixture_dir.parent / "league_challenge_probe" / "12_after_click_match.png"
+        if probe_zero.is_file():
+            zero_bgr = _load_bgr(probe_zero)
+            for row in LEAGUE_OPPONENT_ROWS:
+                assert is_challenge_button_disabled(zero_bgr, row.button_roi) is True
 
         frame_map = {
             "hud": _load_bgr(fixture_dir / "28_final_hud.png"),

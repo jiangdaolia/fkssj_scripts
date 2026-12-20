@@ -102,6 +102,23 @@ class LeaguePanelObservation:
     panel_ready: bool
 
 
+@dataclass(frozen=True)
+class LeagueMainPanelFields:
+    """跨服积分赛主面板底部与顶部通用字段观测快照（供进场与战后复检共享）。"""
+
+    panel_ready: bool
+    dan_text: str | None = None
+    rank_text: str | None = None
+    score_text: str | None = None
+    accumulated_cur: int | None = None
+    accumulated_cap: int | None = None
+    hourly_rate: int | None = None
+    coins: int | None = None
+    tickets_cur: int | None = None
+    tickets_cap: int | None = None
+    my_power: int | None = None
+
+
 def parse_league_accumulated(text: str) -> tuple[int, int] | None:
     """解析「累积收益: cur/cap」；忽略 `0/10` 挑战券等小分母比例。"""
     cleaned = str(text or "").replace(",", "").replace("，", "").strip()
@@ -414,6 +431,65 @@ def inspect_league_main_panel(
     )
 
 
+def read_league_main_panel_fields(
+    ctx: TaskExecutionContext,
+    frame: CapturedFrame,
+    *,
+    obs: LeaguePanelObservation | None = None,
+    include_hangup_fields: bool = False,
+    include_tickets_and_power: bool = False,
+) -> LeagueMainPanelFields:
+    """统一解析跨服积分赛主面板顶部/底部字段（消除进场与战后复检重复 OCR 链路）。"""
+    resolved_obs = obs if obs is not None else inspect_league_main_panel(ctx, frame)
+    accumulated = (
+        parse_league_accumulated(resolved_obs.banner_text) if include_hangup_fields else None
+    )
+    hourly_rate = (
+        parse_league_hourly_rate(resolved_obs.banner_text) if include_hangup_fields else None
+    )
+    dan_text = parse_league_dan(resolved_obs.banner_text)
+
+    coins: int | None = None
+    if include_hangup_fields:
+        coin_lines = ocr_roi(ctx, frame, LEAGUE_COIN_ROI, roi_name="league_coins")
+        coins = parse_league_coin_balance(
+            " ".join(ln.text.strip() for ln in coin_lines if ln.text.strip())
+        )
+
+    footer_lines = ocr_roi(ctx, frame, LEAGUE_SELF_FOOTER_ROI, roi_name="league_self_footer")
+    footer_text = " ".join(ln.text.strip() for ln in footer_lines if ln.text.strip())
+    rank_text, score_text = parse_league_self_rank_and_score(footer_text)
+
+    tickets_cur: int | None = None
+    tickets_cap: int | None = None
+    my_power: int | None = None
+    if include_tickets_and_power:
+        ticket_lines = ocr_roi(ctx, frame, LEAGUE_TICKET_ROI, roi_name="league_tickets")
+        ticket_text = " ".join(ln.text.strip() for ln in ticket_lines if ln.text.strip())
+        tickets = parse_league_tickets(ticket_text)
+        if tickets is not None:
+            tickets_cur, tickets_cap = tickets
+        power_lines = ocr_roi(ctx, frame, LEAGUE_SELF_POWER_ROI, roi_name="league_self_power")
+        power_text = " ".join(ln.text.strip() for ln in power_lines if ln.text.strip())
+        my_power = parse_league_power(power_text)
+        if my_power is None:
+            my_power = parse_league_power(footer_text)
+
+    return LeagueMainPanelFields(
+        panel_ready=resolved_obs.panel_ready,
+        dan_text=dan_text,
+        rank_text=rank_text,
+        score_text=score_text,
+        accumulated_cur=accumulated[0] if accumulated is not None else None,
+        accumulated_cap=accumulated[1] if accumulated is not None else None,
+        hourly_rate=hourly_rate,
+        coins=coins,
+        tickets_cur=tickets_cur,
+        tickets_cap=tickets_cap,
+        my_power=my_power,
+    )
+
+
 async def enter_league_main_panel(
     ctx: TaskExecutionContext,
     *,
@@ -468,42 +544,29 @@ async def enter_league_main_panel(
             frame_id=entry_frame.frame_id,
         )
 
-    accumulated = parse_league_accumulated(obs.banner_text)
-    hourly_rate = parse_league_hourly_rate(obs.banner_text)
-    dan_text = parse_league_dan(obs.banner_text)
-
-    coin_lines = ocr_roi(ctx, entry_frame, LEAGUE_COIN_ROI, roi_name="league_coins")
-    coins_before = parse_league_coin_balance(
-        " ".join(ln.text.strip() for ln in coin_lines if ln.text.strip())
+    fields = read_league_main_panel_fields(
+        ctx,
+        entry_frame,
+        obs=obs,
+        include_hangup_fields=True,
+        include_tickets_and_power=include_tickets_and_power,
     )
-    footer_lines = ocr_roi(ctx, entry_frame, LEAGUE_SELF_FOOTER_ROI, roi_name="league_self_footer")
-    footer_text = " ".join(ln.text.strip() for ln in footer_lines if ln.text.strip())
-    rank_text, score_text = parse_league_self_rank_and_score(footer_text)
 
     panel_session: dict[str, Any] = {
         "entry_frame": entry_frame,
         "banner_text": obs.banner_text,
-        "accumulated_before": accumulated[0] if accumulated is not None else None,
-        "accumulated_cap": accumulated[1] if accumulated is not None else None,
-        "hourly_rate": hourly_rate,
-        "coins_before": coins_before,
-        "dan_text": dan_text,
-        "rank_text": rank_text,
-        "score_text": score_text,
+        "accumulated_before": fields.accumulated_cur,
+        "accumulated_cap": fields.accumulated_cap,
+        "hourly_rate": fields.hourly_rate,
+        "coins_before": fields.coins,
+        "dan_text": fields.dan_text,
+        "rank_text": fields.rank_text,
+        "score_text": fields.score_text,
     }
-
     if include_tickets_and_power:
-        ticket_lines = ocr_roi(ctx, entry_frame, LEAGUE_TICKET_ROI, roi_name="league_tickets")
-        ticket_text = " ".join(ln.text.strip() for ln in ticket_lines if ln.text.strip())
-        tickets = parse_league_tickets(ticket_text)
-        power_lines = ocr_roi(ctx, entry_frame, LEAGUE_SELF_POWER_ROI, roi_name="league_self_power")
-        power_text = " ".join(ln.text.strip() for ln in power_lines if ln.text.strip())
-        my_power = parse_league_power(power_text)
-        if my_power is None:
-            my_power = parse_league_power(footer_text)
-        panel_session["tickets_before"] = tickets[0] if tickets is not None else None
-        panel_session["tickets_cap"] = tickets[1] if tickets is not None else None
-        panel_session["my_power"] = my_power
+        panel_session["tickets_before"] = fields.tickets_cur
+        panel_session["tickets_cap"] = fields.tickets_cap
+        panel_session["my_power"] = fields.my_power
 
     return EntryVerificationResult.ok(
         target_name="跨服积分赛面板",
@@ -518,13 +581,14 @@ async def withdraw_league_panel(
     ctx: TaskExecutionContext,
     *,
     label_prefix: str = "battle:league",
-    max_steps: int = 5,
+    max_steps: int = 6,
     handle_battle_return: bool = False,
 ) -> None:
-    """跨服积分赛统一幂等规范撤退：自内向外清理浮层/结算页并经左下红返回退回干净主界面。"""
+    """跨服积分赛统一幂等规范撤退：自内向外清理弹窗/结算页并经左下红返回退回干净主界面。"""
     if ctx.ports is None:
         return
     wait_s = _settle_s(ctx)
+    modal_dismissed = False
     for step_idx in range(max_steps):
         raise_if_interrupted(ctx)
         frame = capture_frame(ctx)
@@ -545,6 +609,41 @@ async def withdraw_league_panel(
                     settle_s=wait_s,
                 )
                 continue
+            if not modal_dismissed:
+                # 若中止于「敌方阵容」或「挑战」匹配二级弹窗：优先通过合法 VerifiedAnchorProof 点右上角 X，
+                # 无证明时先点弹窗外顶部安全暗区 (447, 300) 收起遮罩，随后再走左下红返回
+                modal_hdr_lines = ocr_roi(
+                    ctx, frame, (310, 385, 585, 480), roi_name="league_withdraw_modal_title"
+                )
+                modal_hdr = " ".join(ln.text.strip() for ln in modal_hdr_lines if ln.text.strip())
+                if any(kw in modal_hdr for kw in ("敌方阵容", "挑战")):
+                    modal_dismissed = True
+                    vision = getattr(ctx.ports, "vision", None)
+                    issuer = getattr(vision, "issue_verified_anchor_proof", None)
+                    proof = None
+                    if callable(issuer):
+                        try:
+                            proof = issuer(frame, "modal_close_x")
+                        except Exception:
+                            proof = None
+                    if proof is not None and hasattr(ctx.ports.input_driver, "click_verified_anchor"):
+                        ctx.ports.input_driver.click_verified_anchor(
+                            proof,
+                            safe_radius_px=4.0,
+                            label=f"{label_prefix}:withdraw_modal_close_x_{step_idx}",
+                        )
+                        if wait_s > 0.0:
+                            sleep_interruptible(ctx, wait_s)
+                        continue
+                    safe_click(
+                        ctx,
+                        LEAGUE_TOOLTIP_DISMISS_PT[0],
+                        LEAGUE_TOOLTIP_DISMISS_PT[1],
+                        label=f"{label_prefix}:withdraw_modal_backdrop_{step_idx}",
+                        safe_radius_px=4.0,
+                        settle_s=wait_s,
+                    )
+                    continue
         overlay_lines = ocr_roi(ctx, frame, LEAGUE_OVERLAY_ROI, roi_name="league_withdraw_overlay")
         overlay_text = " ".join(ln.text.strip() for ln in overlay_lines if ln.text.strip())
         if any(kw in overlay_text for kw in LEAGUE_RULE_TOOLTIP_KEYWORDS):
@@ -599,6 +698,7 @@ __all__ = [
     "LEAGUE_TITLE_KEYWORDS",
     "LEAGUE_TITLE_ROI",
     "LEAGUE_TOOLTIP_DISMISS_PT",
+    "LeagueMainPanelFields",
     "LeaguePanelObservation",
     "enter_league_main_panel",
     "extract_positive_int",
@@ -617,5 +717,6 @@ __all__ = [
     "persist_league_cooldowns",
     "read_league_cooldown_ms",
     "read_league_cooldown_str",
+    "read_league_main_panel_fields",
     "withdraw_league_panel",
 ]
