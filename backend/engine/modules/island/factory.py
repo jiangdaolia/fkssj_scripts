@@ -152,12 +152,14 @@ FACTORY_QUEUE_SLOT_Y2 = 902
 FACTORY_QUEUE_SLOT_W = 108
 
 FACTORY_PRODUCE_DURATION_ROI: tuple[int, int, int, int] = (560, 1455, 860, 1530)
+DEFAULT_FACTORY_POST_CLICK_SETTLE_S: float = 0.10
+DEFAULT_FACTORY_CLAIM_BUBBLE_SETTLE_S: float = 0.18
 DEFAULT_INSTANT_STAY_INTERVAL_S = 10.0
 DEFAULT_INSTANT_ANIMATION_PROBE_S: float = 3.0
-DEFAULT_INSTANT_PACED_INTERVAL_S: tuple[float, float] = (0.45, 0.75)
+DEFAULT_INSTANT_PACED_INTERVAL_S: tuple[float, float] = (0.22, 0.36)
 DEFAULT_INSTANT_PACED_CHECK_EVERY: int = 6
 DEFAULT_INSTANT_PACED_QUEUE_BREATHER_SLOTS: int = 5
-DEFAULT_INSTANT_PACED_QUEUE_BREATHER_S: float = 2.5
+DEFAULT_INSTANT_PACED_QUEUE_BREATHER_S: float = 5.0
 DEFAULT_INSTANT_VERIFY_MAX_ROUNDS: int = 3
 
 FACTORY_PRODUCE_BTN_PT: tuple[float, float] = (670.0, 1568.0)
@@ -624,12 +626,21 @@ def _legacy_ctx_fac(ctx: TaskExecutionContext | CycleContext) -> CycleContext | 
 
 
 def _post_click_settle_s_fac(ctx: TaskExecutionContext | CycleContext) -> float:
+    """工厂专属点击稳定等待：默认收紧至 `DEFAULT_FACTORY_POST_CLICK_SETTLE_S` (0.10s)，离线 0.0 仍保持 0.0。"""
+    if hasattr(ctx, "factory_post_click_settle_s"):
+        raw_fac = getattr(ctx, "factory_post_click_settle_s")
+        if raw_fac is not None:
+            return max(0.0, float(raw_fac))
+    raw = 0.0
     if hasattr(ctx, "post_click_settle_s"):
-        return max(0.0, float(getattr(ctx, "post_click_settle_s")))
-    tuning = getattr(ctx, "tuning", None)
-    if tuning is not None:
-        return max(0.0, float(getattr(tuning, "post_click_settle_s", 0.0)))
-    return 0.0
+        raw = max(0.0, float(getattr(ctx, "post_click_settle_s")))
+    else:
+        tuning = getattr(ctx, "tuning", None)
+        if tuning is not None:
+            raw = max(0.0, float(getattr(tuning, "post_click_settle_s", 0.0)))
+    if raw <= 0.0:
+        return 0.0
+    return min(raw, DEFAULT_FACTORY_POST_CLICK_SETTLE_S)
 
 
 def _factory_loop_direction(ctx: TaskExecutionContext | CycleContext) -> str:
@@ -1309,7 +1320,7 @@ def _is_live_instant_batch_enabled_fac(ctx: TaskExecutionContext | CycleContext)
 def _sample_instant_paced_interval_s_fac(
     ctx: TaskExecutionContext | CycleContext,
 ) -> float:
-    """定拍稳点秒产单次点击间隔：真机在 `DEFAULT_INSTANT_PACED_INTERVAL_S` 随机；离线/`jitter_scale==0` 固定中值 0.6s。"""
+    """定拍稳点秒产单次点击间隔：真机在 `DEFAULT_INSTANT_PACED_INTERVAL_S` 随机；离线/`jitter_scale==0` 固定中值 0.29s。"""
     low, high = DEFAULT_INSTANT_PACED_INTERVAL_S
     mid = (low + high) / 2.0
     ports = getattr(ctx, "ports", None)
@@ -1776,7 +1787,11 @@ def _claim_visible_bubble_before_leave_fac(
     )
 
     base_settle = _post_click_settle_s_fac(ctx)
-    settle_s = max(0.35, base_settle) if _is_live_rhythm_fac(ctx) else base_settle
+    settle_s = (
+        max(DEFAULT_FACTORY_CLAIM_BUBBLE_SETTLE_S, base_settle)
+        if _is_live_rhythm_fac(ctx)
+        else base_settle
+    )
     updated_frame, _clicked = claim_visible_bubble_once(
         ctx,  # type: ignore[arg-type]
         frame,
@@ -3328,7 +3343,7 @@ def _batch_instant_craft_in_place_fac(
 ) -> tuple[int, str, CapturedFrame | None, bool]:
     """全工厂单源定拍稳点秒产补满（供 `collect` / `produce` 共用）。
 
-    1 次选格 + 算准总次数 + 0.45s~0.75s 稳点 + 每 6 下 0 点击复核（占槽 ≥5 自动喘息 2.5s；
+    1 次选格 + 算准总次数 + 0.22s~0.36s 稳点 + 每 6 下 0 点击复核（占槽 ≥5 自动喘息 5.0s；
     0 增长且第 1 槽长倒计时自动自愈降级）+ 等队尾出队收气泡 + 印刷体 OCR 复核完工
     （晚落地气泡二次补领、吞点差 1~2 件有界补点复核，最多 3 轮且 0 增长即止）。
 
@@ -3463,7 +3478,11 @@ def _batch_instant_craft_in_place_fac(
     desired_stock = min(cap, eff_stock_before + need)
     yield_per = max(1, node.yield_per_batch)
     base_settle = _post_click_settle_s_fac(ctx)
-    claim_settle_s = max(0.35, base_settle) if _is_live_rhythm_fac(ctx) else 0.0
+    claim_settle_s = (
+        max(DEFAULT_FACTORY_CLAIM_BUBBLE_SETTLE_S, base_settle)
+        if _is_live_rhythm_fac(ctx)
+        else 0.0
+    )
 
     total_sent_clicks = 0
     total_delta = 0
@@ -3500,7 +3519,7 @@ def _batch_instant_craft_in_place_fac(
             stopped_by_shortage = True
             break
 
-        # (3) 隔 0.45s~0.75s 稳点（中间不点可领取、不做每下 OCR），每 6 下顺眼 0 点击复核（占槽 ≥5 自动喘息 2.5s）
+        # (3) 隔 0.22s~0.36s 稳点（中间不点可领取、不做每下 OCR），每 6 下顺眼 0 点击复核（占槽 ≥5 自动喘息 5.0s）
         sent_clicks = 0
         last_checked_stock = cur_stock
 
@@ -4289,8 +4308,14 @@ class IslandFactoryModule(BaseGameplayModule):
 
 
 __all__ = [
+    "DEFAULT_FACTORY_CLAIM_BUBBLE_SETTLE_S",
+    "DEFAULT_FACTORY_POST_CLICK_SETTLE_S",
     "DEFAULT_FACTORY_QUEUE_CAPACITY",
     "DEFAULT_INSTANT_ANIMATION_PROBE_S",
+    "DEFAULT_INSTANT_PACED_CHECK_EVERY",
+    "DEFAULT_INSTANT_PACED_INTERVAL_S",
+    "DEFAULT_INSTANT_PACED_QUEUE_BREATHER_S",
+    "DEFAULT_INSTANT_PACED_QUEUE_BREATHER_SLOTS",
     "DEFAULT_INSTANT_STAY_INTERVAL_S",
     "DEFAULT_SLOT1_NON_INSTANT_PROBE_S",
     "FACT_BASIC_FIXED_REDUCTION",

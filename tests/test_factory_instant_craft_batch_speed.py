@@ -822,10 +822,10 @@ def test_paced_instant_craft_fourteen_items_single_claim_no_double_deduction_and
         DEFAULT_INSTANT_PACED_QUEUE_BREATHER_SLOTS,
     )
 
-    assert DEFAULT_INSTANT_PACED_INTERVAL_S == (0.45, 0.75)
+    assert DEFAULT_INSTANT_PACED_INTERVAL_S == (0.22, 0.36)
     assert DEFAULT_INSTANT_PACED_CHECK_EVERY == 6
     assert DEFAULT_INSTANT_PACED_QUEUE_BREATHER_SLOTS == 5
-    assert DEFAULT_INSTANT_PACED_QUEUE_BREATHER_S == 2.5
+    assert DEFAULT_INSTANT_PACED_QUEUE_BREATHER_S == 5.0
 
     ring = [("金属厂", 1)]
     # 粗铁消耗 4 淡水 + 40 废金属：60 淡水 + 1000 废金属 -> 最多造 15 件；初始 36/50 -> 需造 14 件补满 50
@@ -917,11 +917,11 @@ def test_paced_instant_craft_fourteen_items_single_claim_no_double_deduction_and
     assert len(batch_claim_clicks) == 0
     assert len(leave_claim_clicks) >= 1
 
-    # 离线虚拟时钟下每次点击间隔确定性为 0.6s（落于 [0.45, 0.75]）
+    # 离线虚拟时钟下每次点击间隔确定性为 0.29s（落于 [0.22, 0.36]）
     assert len(produce_times) == 14
     for prev_t, next_t in zip(produce_times, produce_times[1:]):
-        assert 0.45 <= (next_t - prev_t) <= 0.75
-        assert (next_t - prev_t) == pytest.approx(0.6, abs=0.05)
+        assert 0.22 <= (next_t - prev_t) <= 0.36
+        assert (next_t - prev_t) == pytest.approx(0.29, abs=0.05)
 
     # 14 件粗铁耗 56 淡水：60 - 56 = 4，绝不双扣成 0！
     assert state["stock"]["粗铁"] == 50
@@ -1121,7 +1121,7 @@ def test_paced_instant_craft_soft_preempt_claims_bubble_while_human_yield_zero_c
 
 
 def test_paced_instant_craft_midcheck_breathes_when_queue_near_full() -> None:
-    """稳点秒产第 6 下复核检测到占槽 ≥5 时，自动插入 2.5s 可抢占喘息防慢秒产堵满 6 槽。"""
+    """稳点秒产第 6 下复核检测到占槽 ≥5 时，自动插入 5.0s 可抢占喘息防慢秒产堵满 6 槽。"""
     import pytest
 
     ring = [("材料厂", 1)]
@@ -1193,11 +1193,11 @@ def test_paced_instant_craft_midcheck_breathes_when_queue_near_full() -> None:
     )
     assert rep.ok is True
     assert len(produce_times) == 10
-    # 第 6 下到第 7 下之间包含 0.6s 常规间隔 + 2.5s 队列喘息 ≈ 3.10s
-    assert (produce_times[6] - produce_times[5]) == pytest.approx(3.10, abs=0.05)
-    # 其余相邻点击维持 0.6s 节奏
-    assert (produce_times[1] - produce_times[0]) == pytest.approx(0.6, abs=0.05)
-    assert (produce_times[8] - produce_times[7]) == pytest.approx(0.6, abs=0.05)
+    # 第 6 下到第 7 下之间包含 0.29s 常规间隔 + 5.0s 队列喘息 ≈ 5.29s
+    assert (produce_times[6] - produce_times[5]) == pytest.approx(5.29, abs=0.05)
+    # 其余相邻点击维持 0.29s 节奏
+    assert (produce_times[1] - produce_times[0]) == pytest.approx(0.29, abs=0.05)
+    assert (produce_times[8] - produce_times[7]) == pytest.approx(0.29, abs=0.05)
 
 
 # ===========================================================================
@@ -1307,7 +1307,8 @@ def test_empty_queue_stale_claimable_bubble_classifies_long_even_without_countdo
     assert outcome == "queued_long"
     assert obs_flag is False
     assert elapsed_s >= 3.0 - 1e-6
-    assert elapsed_s == pytest.approx(3.4, abs=0.15)
+    # 选格 0.10s + 点生产 0.10s + 3.0s 空槽探测 ≈ 3.20s（ADR-0026）
+    assert elapsed_s == pytest.approx(3.2, abs=0.15)
     assert "长绳" not in ctx.factory_progress_state.permanent.permanent_instant_items
     assert "长绳" in ctx.factory_progress_state.daily.daily_non_instant_items
     # 同厂更长（粗纸）与下游（吊床）同步完成向下/向长双传播
