@@ -788,21 +788,14 @@ def _is_frame_clean_hud_fac(
         return False
 
 
-def _reserved_inventory_fac(ctx: TaskExecutionContext | CycleContext) -> dict[str, int]:
-    if ctx.ledger is not None and ctx.ledger.gap_plan is not None:
-        return dict(ctx.ledger.gap_plan.total_reserved)
-    return {}
-
-
 def _extract_free_working_stock_fac(
     ctx: TaskExecutionContext | CycleContext,
 ) -> dict[str, int]:
     if ctx.ledger is not None:
-        stock_map = dict(ctx.ledger.stock)
-        reserved_map = _reserved_inventory_fac(ctx)
         return {
-            str(k): max(0, int(stock_map.get(k, 0)) - int(reserved_map.get(k, 0)))
-            for k in (set(stock_map.keys()) | set(reserved_map.keys()))
+            str(k): max(0, int(v))
+            for k, v in ctx.ledger.stock.items()
+            if str(k).strip()
         }
     return {}
 
@@ -810,7 +803,7 @@ def _extract_free_working_stock_fac(
 def extract_free_working_stock(
     ctx: TaskExecutionContext | CycleContext,
 ) -> dict[str, int]:
-    """提取扣除高优库存预留后的自由工作库存口径（供工厂与单座选种厂共用）。"""
+    """提取工厂当前物理工作库存口径（ADR-0027 已废除数字库存预留扣减）。"""
     return _extract_free_working_stock_fac(ctx)
 
 
@@ -820,17 +813,15 @@ def sync_live_free_working_stock(
     owned_qty: int,
     working_stock: dict[str, int],
 ) -> int:
-    """将实机 OCR 原始总库存经 `observe_live_stock` 回写账本，并扣除高优预留后写入自由工作库存。"""
+    """将实机 OCR 原始总库存经 `observe_live_stock` 回写账本并同步写入工作库存。"""
     clean_item = str(item or "").strip()
     clean_qty = max(0, int(owned_qty))
     if not clean_item:
         return 0
     if hasattr(ctx, "observe_live_stock"):
         ctx.observe_live_stock(clean_item, clean_qty)
-    reserved = _reserved_inventory_fac(ctx).get(clean_item, 0)
-    free_qty = max(0, clean_qty - max(0, int(reserved)))
-    working_stock[clean_item] = free_qty
-    return free_qty
+    working_stock[clean_item] = clean_qty
+    return clean_qty
 
 
 def _resolve_effective_instant_items(
@@ -1620,22 +1611,23 @@ def check_recipe_detail_precondition(
             if should_calibrate and node is not None:
                 if live_calibrated_items is not None:
                     live_calibrated_items.add(node.item)
-                if ctx.ledger is not None and ctx.observe_live_stock(node.item, cur_qty):
-                    if working_stock is not None and not working_stock_is_raw:
-                        res_inv = _reserved_inventory_fac(ctx)
-                        working_stock[node.item] = max(
-                            0, cur_qty - res_inv.get(node.item, 0)
-                        )
-                    if mandatory_gap_ref is not None and ctx.ledger.gap_plan is not None:
-                        new_net_gap = max(
-                            0,
-                            int(ctx.ledger.gap_plan.factory_net_gaps.get(node.item, 0)),
-                        )
-                        mandatory_gap_ref[node.item] = new_net_gap
-                        if new_net_gap <= 0:
-                            return "already_satisfied"
-                if working_stock is not None and working_stock_is_raw:
+                if working_stock is not None:
                     working_stock[node.item] = max(0, cur_qty)
+                if ctx.ledger is not None:
+                    ctx.observe_live_stock(node.item, cur_qty)
+                if mandatory_gap_ref is not None:
+                    from backend.engine.modules.island.factory_unified.skip_gate import (
+                        extract_order_demands_and_priorities,
+                    )
+
+                    live_demands, _, _ = extract_order_demands_and_priorities(
+                        ctx,
+                        raw_inventory=working_stock,
+                    )
+                    new_net_gap = max(0, int(live_demands.get(node.item, 0)))
+                    mandatory_gap_ref[node.item] = new_net_gap
+                    if new_net_gap <= 0:
+                        return "already_satisfied"
             if is_stock_capped:
                 return "stock_cap"
             continue
@@ -1661,14 +1653,10 @@ def check_recipe_detail_precondition(
                 if should_calibrate_ing:
                     if live_calibrated_items is not None:
                         live_calibrated_items.add(matched_ing)
-                    if ctx.ledger is not None and ctx.observe_live_stock(matched_ing, owned):
-                        if working_stock is not None and not working_stock_is_raw:
-                            res_inv = _reserved_inventory_fac(ctx)
-                            working_stock[matched_ing] = max(
-                                0, owned - res_inv.get(matched_ing, 0)
-                            )
-                    if working_stock is not None and working_stock_is_raw:
+                    if working_stock is not None:
                         working_stock[matched_ing] = max(0, owned)
+                    if ctx.ledger is not None:
+                        ctx.observe_live_stock(matched_ing, owned)
             if is_shortage:
                 return "shortage"
     return "ok"
@@ -2335,6 +2323,8 @@ def build_seed_factory_three_tier_plan(
     unlocked_seeds: Collection[str] | None,
     stock_cap: int | None = None,
     full_crops: Collection[str] | None = None,
+    item_best_source_rank: Mapping[str, int] | None = None,
+    demand_rows: Sequence[Any] | None = None,
     max_queue_slots: int = DEFAULT_SEED_FACTORY_QUEUE_CAPACITY,
     instant_seeds: Collection[str] | None = None,
     is_queue_empty: bool | None = None,
@@ -2347,7 +2337,7 @@ def build_seed_factory_three_tier_plan(
 ) -> SeedFactoryPlan:
     """公共单源选种厂三层规划入参构造（供 `island.factory:produce` 与 `skip_gate` 共用）。
 
-    自动同步实测动态 `seed_stock_cap` 至共享账本刷新 `idle_farm_crop_gaps`，
+    自动同步实测动态 `seed_stock_cap`、优先从模块需求表提取种子优先级顺位，
     合并同波次农田红条满仓品种，并接入空队列秒产全补满与 ADR-0024 `<= 5 分钟` 封顶契约。
     """
     proj = _resolve_projection_fac(ctx)
@@ -2377,26 +2367,46 @@ def build_seed_factory_three_tier_plan(
     if full_crops:
         full_crop_set.update(str(c).strip() for c in full_crops if str(c).strip())
 
-    item_rank: dict[str, int] = {}
+    item_rank: dict[str, int] = (
+        {str(k): int(v) for k, v in item_best_source_rank.items()}
+        if item_best_source_rank is not None
+        else {}
+    )
+    if not item_rank:
+        from backend.engine.modules.island.factory_unified.skip_gate import (
+            extract_order_demands_and_priorities,
+        )
+
+        _, derived_rank, _ = extract_order_demands_and_priorities(
+            ctx,
+            raw_inventory=seed_stock,
+            in_progress_by_item=seed_in_production,
+            demand_rows=demand_rows,
+        )
+        item_rank = derived_rank
+
     idle_gaps: dict[str, Any] = {}
-    if ctx.ledger is not None and ctx.ledger.gap_plan is not None:
-        item_rank = dict(ctx.ledger.gap_plan.item_best_source_rank)
-        idle_gaps = {
-            crop_name: gap
-            for crop_name, gap in ctx.ledger.gap_plan.idle_farm_crop_gaps.items()
-            if crop_name not in full_crop_set
-        }
-    elif proj.farm.enabled and proj.farm.planting_enabled:
-        fallback_idle = compute_idle_farm_crop_gaps(
+    if proj.farm.enabled and proj.farm.planting_enabled:
+        idle_stock: dict[str, int] = (
+            dict(ctx.ledger.stock) if ctx.ledger is not None else {}
+        )
+        for k, v in seed_stock.items():
+            idle_stock[str(k)] = max(0, int(v))
+        idle_in_prod: dict[str, int] = (
+            dict(ctx.ledger.in_progress) if ctx.ledger is not None else {}
+        )
+        for k, v in seed_in_production.items():
+            idle_in_prod[str(k)] = max(0, int(v))
+        computed_idle = compute_idle_farm_crop_gaps(
             proj,
             ctx.recipes,
-            {},
-            {},
+            idle_stock,
+            idle_in_prod,
             seed_stock_cap=effective_cap,
         )
         idle_gaps = {
             crop_name: gap
-            for crop_name, gap in fallback_idle.items()
+            for crop_name, gap in computed_idle.items()
             if crop_name not in full_crop_set
         }
 
@@ -2405,6 +2415,11 @@ def build_seed_factory_three_tier_plan(
         for crop in CANONICAL_CROP_ORDER:
             crop_total[crop] = (
                 ctx.ledger.stock.get(crop, 0) + ctx.ledger.in_progress.get(crop, 0)
+            )
+    else:
+        for crop in CANONICAL_CROP_ORDER:
+            crop_total[crop] = (
+                seed_stock.get(crop, 0) + seed_in_production.get(crop, 0)
             )
 
     prog_state = resolve_factory_progress_state(ctx)
@@ -2554,10 +2569,8 @@ def execute_seed_factory_three_tier_plan(
     rem_slots = max(0, int(free_slots))
     cur_no_change = max(0, int(consecutive_no_change))
     no_change_cap = max(1, int(max_consecutive_no_change))
-    reserved_inv_map = {
-        str(k): max(0, int(v)) for k, v in (reserved_inventory or {}).items()
-    }
-    reserved_oasis_base = reserved_inv_map.get("绿洲原种", 0)
+    # ADR-0027 已废除数字库存预留扣减；保留 `reserved_inventory` 可选入参仅作向后兼容签名
+    _ = reserved_inventory
     local_cal_set = live_calibrated_items if live_calibrated_items is not None else set()
 
     queued_total: dict[str, int] = {}
@@ -2599,9 +2612,7 @@ def execute_seed_factory_three_tier_plan(
             return
         for k in keys:
             if k in raw_inventory:
-                working_stock[k] = max(
-                    0, int(raw_inventory.get(k, 0)) - reserved_inv_map.get(k, 0)
-                )
+                working_stock[k] = max(0, int(raw_inventory.get(k, 0)))
 
     def _is_entry_instant(entry_obj: Any) -> bool:
         return bool(getattr(entry_obj, "is_instant", False)) or (
@@ -2653,13 +2664,8 @@ def execute_seed_factory_three_tier_plan(
             rigid_long_oasis if (is_now_instant and entry.tier != "rigid") else 0
         )
         batch_inv = raw_inventory if raw_inventory is not None else working_stock
-        batch_locked_oasis = (
-            (reserved_oasis_base + oasis_reserve_for_entry)
-            if raw_inventory is not None
-            else oasis_reserve_for_entry
-        )
         batch_locked_map: dict[str, int] = (
-            {"绿洲原种": batch_locked_oasis} if batch_locked_oasis > 0 else {}
+            {"绿洲原种": oasis_reserve_for_entry} if oasis_reserve_for_entry > 0 else {}
         )
 
         # 绿洲原种等原料不足（含预留刚性长耗时原种预算后不足）：跳过当前高耗品种，继续尝试后续低耗品种
@@ -2700,19 +2706,11 @@ def execute_seed_factory_three_tier_plan(
                     else plan.target_cap
                 )
                 obs_raw = max(0, int(obs_stock))
-                seed_reserved = (
-                    reserved_inv_map.get(entry.seed, 0)
-                    if raw_inventory is not None
-                    else 0
-                )
                 entry_target_stock = getattr(entry, "target_stock", None)
                 if entry_target_stock is not None:
-                    # 按规划器生效目标水位（叠加高优预留后转回物理总库存口径）重算实机净缺口，
+                    # 按规划器生效目标水位重算实机净缺口，
                     # 防止账本滞后于面板实测库存时按 obs_stock + entry.quantity 超额击穿 seedStock 限流。
-                    entry_target_cap = min(
-                        item_cap,
-                        max(0, int(entry_target_stock)) + seed_reserved,
-                    )
+                    entry_target_cap = min(item_cap, max(0, int(entry_target_stock)))
                     live_target_need = max(0, entry_target_cap - obs_raw)
                 else:
                     entry_target_cap = min(item_cap, obs_raw + entry.quantity)
@@ -2979,31 +2977,41 @@ def _extract_gap_maps_fac(
     dict[str, int],
     dict[str, int],
 ]:
-    """返回 `(instant_gaps_by_bldg, long_gaps_by_bldg, farm_seed_demands, all_long_gaps)`。"""
-    if ctx.ledger is not None and ctx.ledger.gap_plan is not None:
-        plan = ctx.ledger.gap_plan
-        _, _, instant_set = _resolve_effective_instant_items(ctx)
-        inst_by_bldg: dict[str, dict[str, int]] = {}
-        long_by_bldg: dict[str, dict[str, int]] = {}
-        all_long_gaps: dict[str, int] = {}
-        for bldg, bldg_gaps in plan.factory_gaps_by_building.items():
-            for item_name, qty in bldg_gaps.items():
-                if qty <= 0:
-                    continue
-                if item_name in instant_set:
-                    bmap = inst_by_bldg.setdefault(bldg, {})
-                    bmap[item_name] = bmap.get(item_name, 0) + qty
-                else:
-                    all_long_gaps[item_name] = all_long_gaps.get(item_name, 0) + qty
-                    bmap = long_by_bldg.setdefault(bldg, {})
-                    bmap[item_name] = bmap.get(item_name, 0) + qty
-        seed_demands: dict[str, int] = {
-            gap.seed_item: gap.plots_needed
-            for gap in plan.farm_crop_gaps.values()
-            if gap.plots_needed > 0 and gap.seed_item
-        }
-        return inst_by_bldg, long_by_bldg, seed_demands, all_long_gaps
-    return {}, {}, {}, {}
+    """从模块需求表返回 `(instant_gaps_by_bldg, long_gaps_by_bldg, farm_seed_demands, all_long_gaps)`。"""
+    from backend.engine.factory_production_planner import compute_factory_demand_plan
+    from backend.engine.modules.island.factory_unified.skip_gate import (
+        extract_farm_seed_demands,
+        resolve_active_demand_rows,
+    )
+
+    rows = resolve_active_demand_rows(ctx)
+    if not rows:
+        return {}, {}, {}, {}
+    stock_map = dict(ctx.ledger.stock) if ctx.ledger is not None else {}
+    in_prog_map = dict(ctx.ledger.in_progress) if ctx.ledger is not None else {}
+    plan = compute_factory_demand_plan(
+        rows,
+        raw_inventory=stock_map,
+        in_progress_by_item=in_prog_map,
+        recipes=ctx.recipes,
+    )
+    _, _, instant_set = _resolve_effective_instant_items(ctx)
+    inst_by_bldg: dict[str, dict[str, int]] = {}
+    long_by_bldg: dict[str, dict[str, int]] = {}
+    all_long_gaps: dict[str, int] = {}
+    for bldg, bldg_gaps in plan.crafted_by_building.items():
+        for item_name, qty in bldg_gaps.items():
+            if int(qty) <= 0:
+                continue
+            if item_name in instant_set:
+                bmap = inst_by_bldg.setdefault(bldg, {})
+                bmap[item_name] = bmap.get(item_name, 0) + int(qty)
+            else:
+                all_long_gaps[item_name] = all_long_gaps.get(item_name, 0) + int(qty)
+                bmap = long_by_bldg.setdefault(bldg, {})
+                bmap[item_name] = bmap.get(item_name, 0) + int(qty)
+    seed_demands = extract_farm_seed_demands(rows, plan, ctx.recipes)
+    return inst_by_bldg, long_by_bldg, seed_demands, all_long_gaps
 
 
 def _count_occupied_queue_slots_visual_fac(frame_bgr: np.ndarray | None) -> int:

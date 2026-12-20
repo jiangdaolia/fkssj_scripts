@@ -246,9 +246,8 @@ def top_up_empty_building_instants(
             disabled_factories=runtime.disabled_factories,
             is_building_empty=True,
             stock_cap=runtime.proj.native_stock_cap,
-            order_demands=(
-                runtime.order_demands if runtime.fac_proj.demand_produce_enabled else None
-            ),
+            demand_rows=runtime.demand_rows,
+            demand_produce_enabled=runtime.fac_proj.demand_produce_enabled,
         )
         round_actions = [
             a
@@ -319,25 +318,19 @@ def top_up_empty_building_instants(
             if obs_cap is not None:
                 runtime.record_building_stock_snapshot(official_name, None, obs_cap)
 
-            if runtime.ctx.ledger is not None and runtime.ctx.ledger.gap_plan is not None:
-                live_order_gap = max(
-                    0,
-                    int(runtime.ctx.ledger.gap_plan.factory_net_gaps.get(node.item, 0)),
-                )
-                if (
-                    node.item in runtime.order_demands
-                    and live_order_gap < runtime.order_demands[node.item]
-                ):
-                    runtime.order_demands[node.item] = live_order_gap
-
             cur_raw = runtime.raw_inventory.get(node.item, 0)
+            live_order_need = (
+                int(runtime.current_demand_plan().crafted_net_demands.get(node.item, 0))
+                if (runtime.fac_proj.demand_produce_enabled and runtime.demand_rows)
+                else 0
+            )
+            if node.item in runtime.order_demands or live_order_need > 0:
+                runtime.order_demands[node.item] = live_order_need
+
             base_t = min(max(0, int(regular_targets.get(node.item, 0))), cap)
             ord_t = (
-                min(cap, cur_raw + runtime.order_demands.get(node.item, 0))
-                if (
-                    runtime.fac_proj.demand_produce_enabled
-                    and runtime.order_demands.get(node.item, 0) > 0
-                )
+                min(cap, cur_raw + live_order_need)
+                if (runtime.fac_proj.demand_produce_enabled and live_order_need > 0)
                 else 0
             )
             target_cap = max(base_t, ord_t)
@@ -762,11 +755,8 @@ def drain_consumed_empty_instant_refills(
                 disabled_factories=runtime.disabled_factories,
                 is_building_empty=True,
                 stock_cap=runtime.proj.native_stock_cap,
-                order_demands=(
-                    runtime.order_demands
-                    if runtime.fac_proj.demand_produce_enabled
-                    else None
-                ),
+                demand_rows=runtime.demand_rows,
+                demand_produce_enabled=runtime.fac_proj.demand_produce_enabled,
             )
             if any(
                 a.item not in runtime.instant_shortage_items_this_run

@@ -7,7 +7,10 @@ from dataclasses import dataclass
 from typing import Any
 
 from backend.engine.core.executor import DEFAULT_MAX_CONSECUTIVE_NO_CHANGE
-from backend.engine.factory_production_planner import DEFAULT_QUEUE_CAPACITY
+from backend.engine.factory_production_planner import (
+    DEFAULT_QUEUE_CAPACITY,
+    is_non_instant_yielded_by_demand_table,
+)
 from backend.engine.factory_progress_ledger import (
     BuildingQueueState,
     DEFAULT_ENTRY_EMPTY_THRESHOLD_S,
@@ -191,16 +194,11 @@ def service_special_building(
 
     bldg_ordered = fac.ordered_recipes_for_building(ctx.recipes, official_name)
     bldg_scroll = {"row3": False}
-    free_working_stock = {
-        k: max(0, runtime.raw_inventory.get(k, 0) - runtime.reserved_inventory.get(k, 0))
-        for k in (
-            set(runtime.raw_inventory.keys()) | set(runtime.reserved_inventory.keys())
-        )
-    }
+    working_stock = dict(runtime.raw_inventory)
     shortage_dismissed = shortage_dismissed_init
 
     if official_name == "选种厂":
-        if "绿洲原种" not in free_working_stock and bldg_ordered:
+        if "绿洲原种" not in working_stock and bldg_ordered:
             ing_lines = ocr_roi(
                 ctx,
                 navigator.frame,
@@ -212,9 +210,9 @@ def service_special_building(
                 oasis_qty = max(0, int(obs_ing["绿洲原种"]))
                 runtime.raw_inventory["绿洲原种"] = oasis_qty
                 runtime.state.dynamic.stock["绿洲原种"] = oasis_qty
-                fac.sync_live_free_working_stock(
-                    ctx, "绿洲原种", oasis_qty, free_working_stock
-                )
+                working_stock["绿洲原种"] = oasis_qty
+                if hasattr(ctx, "observe_live_stock"):
+                    ctx.observe_live_stock("绿洲原种", oasis_qty)
         unlocked_seeds = runtime.unlocked_by_building.get("选种厂") or None
         if unlocked_seeds:
             runtime.state.daily.unlocked_items_by_building["选种厂"] = tuple(
@@ -231,13 +229,15 @@ def service_special_building(
 
         # 空队列执行若动态观测晋升了新秒产（且队列仍全空），原地重算并补满该新秒产及续排长耗时（最多 3 轮有界防死循环）
         for _sf_pass in range(3):
-            seed_order_gaps = {
-                k: v
-                for k, v in runtime.order_demands.items()
-                if v > 0
-                and ctx.recipes.get(k) is not None
-                and ctx.recipes[k].building_official == "选种厂"
-            }
+            demand_plan = runtime.current_demand_plan()
+            seed_order_gaps = (
+                dict(demand_plan.crafted_by_building.get("选种厂", {}))
+                if runtime.demand_rows
+                else {}
+            )
+            farm_seed_demands = runtime.current_farm_seed_demands()
+            item_rank = dict(demand_plan.item_best_priority_rank)
+            working_stock = dict(runtime.raw_inventory)
             q_state = assess_seed_factory_queue(
                 existing_queue_slots=existing_queue_slots,
                 slot1_remaining_s=slot1_remaining_s,
@@ -251,16 +251,18 @@ def service_special_building(
 
             seed_plan = fac.build_seed_factory_three_tier_plan(
                 ctx,
-                seed_stock=free_working_stock,
+                seed_stock=working_stock,
                 seed_in_production=runtime.in_progress_by_item,
-                farm_seed_demands=runtime.farm_seed_demands,
+                farm_seed_demands=farm_seed_demands,
                 factory_seed_gaps=seed_order_gaps,
                 unlocked_seeds=unlocked_seeds,
                 stock_cap=runtime.building_stock_cap.get("选种厂"),
+                item_best_source_rank=item_rank,
+                demand_rows=runtime.demand_rows,
                 max_queue_slots=q_state.free_slots,
                 instant_seeds=runtime.effective_instant_items,
                 is_queue_empty=q_state.is_queue_empty,
-                available_oasis=free_working_stock.get("绿洲原种"),
+                available_oasis=working_stock.get("绿洲原种"),
                 max_batch_seconds=DEFAULT_MIN_BATCH_DURATION_S,
                 initial_occupied_slots=q_state.occupied_slots,
                 initial_accumulated_s=q_state.remaining_s,
@@ -285,7 +287,7 @@ def service_special_building(
                 ctx,
                 plan=seed_plan,
                 free_slots=free_slots,
-                working_stock=free_working_stock,
+                working_stock=working_stock,
                 working_in_progress=runtime.in_progress_by_item,
                 action_evidences=runtime.action_evidences,
                 allow_idle=True,
@@ -301,7 +303,6 @@ def service_special_building(
                 initial_selected_item=sf_last_selected,
                 claim_bubble_on_instant=False,
                 raw_inventory=runtime.raw_inventory,
-                reserved_inventory=runtime.reserved_inventory,
                 progress_state=runtime.state,
                 free_slots_by_building=runtime.free_slots_by_building,
                 slot1_blocked_buildings=runtime.slot1_blocked_buildings,
@@ -400,7 +401,7 @@ def service_special_building(
         )
         return
 
-    # 兵工厂：订单刚性缺口 + 6 项专属军工水位保护
+    # 兵工厂：模块需求表刚性净需 + 6 项专属军工水位保护
     b_res = runtime.ensure_building_result(official_name)
     runtime.update_building_result(
         official_name,
@@ -408,31 +409,54 @@ def service_special_building(
     )
     queue_full_hit = free_slots <= 0
     arsenal_queued_seq: list[str] = []
+    arsenal_is_empty = (not existing_queue_slots) and (
+        free_slots >= DEFAULT_QUEUE_CAPACITY
+    )
 
-    arsenal_candidates: list[tuple[str, int, bool]] = []
+    arsenal_candidates: list[tuple[str, int, bool, int | None]] = []
+    arsenal_plan_demand = runtime.current_demand_plan()
     if fac_proj.demand_produce_enabled:
-        for item_name, need_qty in list(runtime.order_demands.items()):
-            if need_qty <= 0:
-                continue
-            node = ctx.recipes.get(item_name)
-            if node is not None and node.building_official == "兵工厂":
-                arsenal_candidates.append((item_name, need_qty, True))
+        arsenal_order_map = arsenal_plan_demand.crafted_by_building.get("兵工厂", {})
+        ordered_arsenal_items = sorted(
+            (
+                (item_name, int(need_qty))
+                for item_name, need_qty in arsenal_order_map.items()
+                if int(need_qty) > 0
+            ),
+            key=lambda pair: (
+                arsenal_plan_demand.item_best_priority_rank.get(pair[0], 999_999),
+                pair[0],
+            ),
+        )
+        for item_name, need_qty in ordered_arsenal_items:
+            rank = arsenal_plan_demand.item_best_priority_rank.get(item_name)
+            arsenal_candidates.append((item_name, need_qty, True, rank))
     planned_arsenal = plan_arsenal_factory_restock(
         proj,
-        inventory=free_working_stock,
+        inventory=runtime.raw_inventory,
         in_production=runtime.in_progress_by_item,
     )
     for item_name, need_qty in planned_arsenal.items():
         if need_qty > 0:
-            arsenal_candidates.append((item_name, need_qty, False))
+            arsenal_candidates.append((item_name, need_qty, False, None))
 
-    for idx_item, (item_name, need_qty, is_order) in enumerate(arsenal_candidates):
+    for idx_item, (item_name, need_qty, is_order, target_rank) in enumerate(
+        arsenal_candidates
+    ):
         if runtime.preempted_now or runtime.no_change_limit_hit or queue_full_hit:
             break
         node = ctx.recipes.get(item_name)
         if node is None:
             continue
         is_inst = item_name in runtime.effective_instant_items
+        # 空厂秒产豁免礼让；非秒产或非空厂排产须遵守按表品名级礼让
+        if not (is_inst and arsenal_is_empty) and is_non_instant_yielded_by_demand_table(
+            node,
+            runtime.demand_rows,
+            target_priority_rank=target_rank if is_order else None,
+            recipes=ctx.recipes,
+        ):
+            continue
         already_sel = False
         for _ in range(need_qty):
             if (
@@ -441,10 +465,8 @@ def service_special_building(
                 or runtime.no_change_limit_hit
             ):
                 break
-            if not fac._has_ingredients_fac(node, free_working_stock):
+            if not fac._has_ingredients_fac(node, runtime.raw_inventory):
                 break
-            before_click_free = dict(free_working_stock)
-            before_click_cal = set(runtime.live_calibrated_items)
             outcome, obs_flag, ev = fac._try_click_produce_once_fac(
                 ctx,
                 official_name=official_name,
@@ -454,16 +476,10 @@ def service_special_building(
                 ordered_recipes=bldg_ordered,
                 scroll_state=bldg_scroll,
                 live_calibrated_items=runtime.live_calibrated_items,
-                working_stock=free_working_stock,
+                working_stock=runtime.raw_inventory,
+                working_stock_is_raw=True,
                 already_selected=already_sel,
                 claim_bubble_on_instant=False,
-            )
-            sync_free_stock_delta_to_raw(
-                before_click_free,
-                free_working_stock,
-                runtime.raw_inventory,
-                newly_calibrated_items=(runtime.live_calibrated_items - before_click_cal),
-                ledger_stock=(ctx.ledger.stock if ctx.ledger is not None else None),
             )
             already_sel = True
             if outcome == "preempted":
@@ -490,13 +506,9 @@ def service_special_building(
             runtime.consecutive_no_change = 0
             if ev is not None:
                 runtime.action_evidences.append(ev)
-            fac._deduct_ingredients_fac(node, free_working_stock)
             fac._deduct_ingredients_fac(node, runtime.raw_inventory)
             produced = max(1, node.yield_per_batch)
             if outcome == "crafted_instant":
-                free_working_stock[item_name] = (
-                    free_working_stock.get(item_name, 0) + produced
-                )
                 runtime.raw_inventory[item_name] = (
                     runtime.raw_inventory.get(item_name, 0) + produced
                 )
@@ -509,6 +521,7 @@ def service_special_building(
                     runtime.in_progress_by_item.get(item_name, 0) + produced
                 )
                 free_slots = max(0, free_slots - 1)
+                arsenal_is_empty = False
                 arsenal_queued_seq.append(item_name)
                 runtime.record_long_queue(
                     official_name, item_name, produced, is_order=is_order

@@ -1468,9 +1468,10 @@ def test_191_skip_gate_treats_seed_factory_under_5s_as_empty_for_instant_work() 
         proj=harness.ctx.projection,
         stage1_factories={},
         raw_inventory={"小麦种子": 0, "玉米种子": 20, "绿洲原种": 100_000},
-        reserved_inventory={},
         in_progress_by_item={"玉米种子": 1},
+        demand_rows=(),
         order_demands={},
+        order_item_priority={},
         farm_seed_demands={},
         now_ms=now_ms,
     )
@@ -1491,10 +1492,81 @@ def test_191_skip_gate_treats_seed_factory_under_5s_as_empty_for_instant_work() 
         proj=harness.ctx.projection,
         stage1_factories={},
         raw_inventory={"小麦种子": 0, "玉米种子": 20, "绿洲原种": 100_000},
-        reserved_inventory={},
         in_progress_by_item={"玉米种子": 1},
+        demand_rows=(),
         order_demands={},
+        order_item_priority={},
         farm_seed_demands={},
         now_ms=now_ms,
     )
     assert has_work_60s is False
+
+
+def test_seed_factory_prioritizes_demand_table_high_order_and_farm_seed_rows() -> None:
+    """Issue #204：选种厂直接消费 ModuleDemandTable 中的高优订单展开种子与 farm 种子行，按 demandPriority 排序。"""
+    from backend.engine.core.demand_table import ModuleDemandTable
+    from backend.engine.modules.island.cargo import IslandCargoModule
+    from backend.engine.modules.island.farm import IslandFarmModule
+    from backend.engine.scheduling_projector import project_scheduling_config
+
+    cfg = _enable_factory(_cfg())
+    cfg["island"]["cargo"] = True
+    cfg["island"]["factory"]["demandProduce"] = True
+    cfg["island"]["factory"]["demandPriority"] = ["trade"]
+    cfg["island"]["factory"]["disabledFactories"] = ["种子厂"]  # 留禁护原种模式，仅靠 farm_on_demand_seed 触发
+    cfg["island"]["factory"]["keepStock"] = 50
+    cfg["island"]["farm"]["enabled"] = True
+    cfg["island"]["farm"]["plantingEnabled"] = True
+    cfg["island"]["farm"]["plantMode"] = "demand"
+    cfg["island"]["farm"]["seedFactory"] = True
+
+    factories = {
+        "选种厂": FactoryBuildingSnapshot(
+            official_name="选种厂",
+            short_name="种子厂",
+            level=4,
+            stock={"小麦种子": 0, "番茄种子": 0},
+            free_slots=6,
+        ),
+    }
+    harness, unit, runner, snap, init_stock = _produce_harness(
+        cfg,
+        factories=factories,
+        unlocked_by_building={"选种厂": ["小麦种子", "番茄种子"]},
+        init_stock={"小麦种子": 0, "番茄种子": 0, "绿洲原种": 100_000},
+    )
+    # 注入包含贸易与农田模块的配置投影，使 active_demand_priority = ("trade",)，
+    # 从而 trade 为 rank=0、farm 自动排在 trade 之后（rank=1）且开启缺种按需制种通道
+    full_reg = ModuleRegistry(
+        [IslandFactoryModule(), IslandCargoModule(), IslandFarmModule()]
+    )
+    harness.ctx.projection = project_scheduling_config(cfg, module_registry=full_reg)
+
+    dt = ModuleDemandTable()
+    # 高优 trade 需要 番茄×5（自动展开为 番茄种子×1，priority_rank=0）
+    dt.set_demands("island.cargo:berth_1", {"番茄": 5}, demand_source="trade", module_id="island.cargo")
+    # 独立 farm 行直接登记 小麦种子×2（自动排在 trade 之后、factory 之前，priority_rank=1）
+    dt.set_demands("island.farm:replant", {"小麦种子": 2}, demand_source="farm", module_id="island.farm")
+    harness.ctx.demand_table = dt
+
+    rep = asyncio.run(
+        runner.run_task_unit(
+            unit,
+            harness.ctx,
+            inject_stock=init_stock,
+            inject_facts={
+                FACT_FACTORY_SNAPSHOT: snap,
+                FACT_BASIC_FIXED_REDUCTION: {
+                    "value": {"total_fixed_reduction_secs": 0, "predicted_instant_items": []},
+                    "scope": "daily",
+                },
+            },
+        )
+    )
+    assert rep.ok is True
+    out = harness.ctx.get_module_output("island.factory:produce") or {}
+    seed_b = out["buildings"]["选种厂"]
+    # 高优 trade 展开的 番茄种子(rank=0) 严格优先于 farm 行的 小麦种子(rank=1)，单件 >5m 仅排 1 槽即停
+    assert seed_b.long_mandatory_queued == {"番茄种子": 1}
+    assert out["pending_unmet_gaps"].get("小麦种子") == 2
+    assert harness.ledger.has_active_declaration("island.factory:produce") is False

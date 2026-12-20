@@ -1564,9 +1564,13 @@ async def test_farm_seed_shortage_writes_farm_row_and_completes_on_next_independ
             self, ctx, *, entry: EntryVerificationResult, session=None
         ) -> TaskExecutionDraft:
             _ = (entry, session)
-            assert ctx.ledger is not None
-            ctx.ledger.set_task_demands(self.descriptor.task_id, {"玉米": 10})
-            return TaskExecutionDraft.waiting_resource(wait_summary="等待玉米")
+            assert ctx.demand_table is not None
+            ctx.demand_table.set_demands(
+                self.descriptor.task_id,
+                {"玉米": 10},
+                demand_source="trade",
+            )
+            return TaskExecutionDraft.completed(finish_scope=FinishScope.CYCLE)
 
     class _StubCornConsumer(BaseGameplayModule):
         descriptor = ModuleDescriptor(
@@ -1726,8 +1730,8 @@ async def test_farm_seed_shortage_writes_farm_row_and_completes_on_next_independ
     steps = await sched.drain_until_quiescent(ctx, max_steps=20)
     ids = [s.task_id for s in steps]
 
-    # 第 1 轮：农田缺玉米种子时写独立 farm 行并正常结束本轮（不进入 waiting_resource、不提交旧资源请求），
-    # 选种厂产下 2 颗玉米种子。
+    # 第 1 轮：工厂先建账，随后贸易写模块需求表「玉米: 10」，农田缺玉米种子时写独立 farm 行并正常结束本轮
+    # （不进入 waiting_resource、不提交旧资源请求、也不跨模块强行重激活工厂）。
     assert ids.count("island.farm:replant") == 1
     first_replant = next(s for s in steps if s.task_id == "island.farm:replant")
     assert first_replant.state_after is TaskState.FINISHED
@@ -1737,12 +1741,13 @@ async def test_farm_seed_shortage_writes_farm_row_and_completes_on_next_independ
     assert farm_entry is not None
     assert farm_entry.demand_source == FARM_DEMAND_SOURCE
     assert farm_entry.demands == {"玉米种子": 2}
-    assert ledger.stock.get("玉米种子") == 2
     assert sched.is_quiescent is True
 
-    # 第 2 轮：农田独立循环再次唤醒，直接消费选种厂备好的 2 颗玉米种子完成 2 块玉米播种并自动清空 farm 行。
+    # 第 2 轮：独立循环再次唤醒后，选种厂按模块需求表（含独立 farm 行）产下 2 颗玉米种子，
+    # 农田随即消费这 2 颗玉米种子完成 2 块玉米播种并自动清空 farm 行。
     sched.on_wake_tick(now_ms=bundle.clock.now_ms(), is_regular_wake=True, ctx=ctx)
     steps_round2 = await sched.drain_until_quiescent(ctx, max_steps=20)
+    assert any(s.task_id == "island.factory:produce" for s in steps_round2)
     assert any(s.task_id == "island.farm:replant" for s in steps_round2)
     assert ledger.stock.get("玉米种子") == 0
     assert ledger.in_progress.get("玉米") == 10
@@ -1963,13 +1968,21 @@ def test_factory_produce_shortage_submits_non_reserving_request_without_blocking
     harness.bundle.raw_input.click = _click  # type: ignore[method-assign]
     harness.bundle.ocr._resolver = _ocr
 
-    # 高优 P1 贸易泊位已锁定 20 份碎布预留，同时需要 1 件布匹（需 20 份自由碎布，当前自由碎布 = 0）
-    harness.ledger.set_inventory_snapshot(stock={"碎布": 20, "布匹": 0})
-    harness.ledger.set_task_demands(
+    # ADR-0027 / Issue #204：通过被动模块需求表登记高优贸易需要布匹×1，
+    # 但物理碎布库存仅 5（不足布匹所需 20）：工厂缺原料收尾时绝不向共享账本反向提交资源请求，
+    # 绝不返回 WAITING_RESOURCE 阻塞态，正常以 COMPLETED 结束本轮并按工厂独立循环挂入下次唤醒。
+    from backend.engine.core.demand_table import ModuleDemandTable
+    from backend.engine.factory_progress_bridge import resolve_factory_progress_state
+
+    demand_table = ModuleDemandTable()
+    demand_table.set_demands(
         "island.cargo:berth_1",
-        {"碎布": 20, "布匹": 1},
-        establishes_reservation=True,
+        {"布匹": 1},
+        demand_source="trade",
+        module_id="island.cargo",
     )
+    harness.ctx.demand_table = demand_table
+    harness.ledger.set_inventory_snapshot(stock={"碎布": 5, "布匹": 0})
 
     snap = {
         "factories": {
@@ -1989,6 +2002,7 @@ def test_factory_produce_shortage_submits_non_reserving_request_without_blocking
         "free_slots_by_building": {"材料厂": 6},
     }
 
+    t_before_ms = harness.ctx.now_ms()
     rep = asyncio.run(
         harness.runner.run_task_unit(
             unit,
@@ -1997,19 +2011,16 @@ def test_factory_produce_shortage_submits_non_reserving_request_without_blocking
         )
     )
     assert rep.pipeline_report is not None
-    assert rep.pipeline_report.outcome.status is TaskOutcomeStatus.WAITING_RESOURCE
+    assert rep.pipeline_report.outcome.status is TaskOutcomeStatus.COMPLETED
 
-    # 验证工厂排产发出非锁仓统一资源请求，绝不侵占高优贸易订单的 20 份碎布预留！
+    # 验证工厂绝不反向提交资源请求，也不在 ledger 中挂起自身声明
     reqs = {r.task_id: r for r in harness.ledger.active_resource_requests()}
-    assert "island.factory:produce" in reqs
-    assert reqs["island.factory:produce"].establishes_reservation is False
-    assert reqs["island.factory:produce"].demands.get("碎布", 0) >= 20
-    assert harness.ledger.gap_plan is not None
-    assert harness.ledger.gap_plan.reservations_by_source.get("island.cargo:berth_1") == {"碎布": 20}
-    assert "island.factory:produce" not in harness.ledger.gap_plan.reservations_by_source
-    assert harness.ledger.should_wake_requester("island.factory:produce") is False
+    assert "island.factory:produce" not in reqs
+    assert harness.ledger.has_active_declaration("island.factory:produce") is False
 
-    # 上游拾荒补齐 20 份碎布回写增量 -> 账本自动唤醒工厂排产，且高优贸易预留仍完好无损！
-    harness.ledger.record_stock_delta({"碎布": 20})
-    assert harness.ledger.should_wake_requester("island.factory:produce") is True
-    assert harness.ledger.gap_plan.reservations_by_source.get("island.cargo:berth_1") == {"碎布": 20}
+    # 验证未满足净缺口正确记入模块输出，且已写入工厂独立循环 5 分钟冷却下界
+    out = harness.ctx.get_module_output("island.factory:produce") or {}
+    assert out.get("pending_unmet_gaps", {}).get("布匹") == 1
+    fp_after = resolve_factory_progress_state(harness.ctx)
+    assert fp_after.dynamic.min_next_visit_at_ms is not None
+    assert fp_after.dynamic.min_next_visit_at_ms >= t_before_ms + 300_000

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
-import math
 from typing import Any
 
 from backend.engine.core.context import TaskExecutionContext
@@ -178,10 +177,6 @@ async def handle_step0_short_circuit(
     skipped_reason = str(ps.get("skipped_reason") or short_circuit_kind)
     _, prior_observed, eff_instant = fac._resolve_effective_instant_items(ctx)
     fac._enrich_instant_items_from_daily_fac(ctx, state, eff_instant)
-    order_demands, _, _ = extract_order_demands_and_priorities(ctx)
-    pending_long = {
-        k: v for k, v in order_demands.items() if v > 0 and k not in eff_instant
-    }
 
     stage1_factories = fac._resolve_factory_snapshots_fac(ctx)
     sc_stock = dict(state.dynamic.stock)
@@ -236,6 +231,15 @@ async def handle_step0_short_circuit(
             ),
             stock_cap=old_snap.stock_cap if old_snap else None,
         )
+
+    order_demands, _, _ = extract_order_demands_and_priorities(
+        ctx,
+        raw_inventory=sc_stock,
+        in_progress_by_item=sc_in_prog,
+    )
+    pending_long = {
+        k: v for k, v in order_demands.items() if v > 0 and k not in eff_instant
+    }
 
     if not sc_free_slots:
         for snap in ps.get("schedulable_snaps") or ():
@@ -348,12 +352,7 @@ async def finalize_step4(
     await sync_factory_next_claim_cooldown(runtime.ctx, next_wakeup_ms)
 
     final_pending_gaps: dict[str, int] = {
-        k: v for k, v in runtime.order_demands.items() if v > 0
-    }
-    res_inv_final = fac._reserved_inventory_fac(runtime.ctx)
-    free_working_final: dict[str, int] = {
-        k: max(0, runtime.raw_inventory.get(k, 0) - res_inv_final.get(k, 0))
-        for k in (set(runtime.raw_inventory.keys()) | set(res_inv_final.keys()))
+        k: v for k, v in runtime.current_order_demands().items() if v > 0
     }
 
     updated_free_slots: dict[str, int] = (
@@ -540,51 +539,6 @@ async def finalize_step4(
         },
     )
 
-    missing_ingredients: dict[str, int] = {}
-    wake_bundles: list[dict[str, int]] = []
-    if not runtime.preempted_now and not runtime.no_change_limit_hit:
-        for rem_item, rem_qty in final_pending_gaps.items():
-            if rem_qty <= 0 or rem_item in runtime.stock_capped_hit:
-                continue
-            node = runtime.ctx.recipes.get(rem_item)
-            if node is None or not node.ingredients:
-                continue
-            if (
-                fac._has_ingredients_fac(node, free_working_final)
-                and rem_item not in runtime.shortage_items_hit
-            ):
-                continue
-            batches = max(1, math.ceil(rem_qty / max(1, node.yield_per_batch)))
-            bundle: dict[str, int] = {}
-            has_restricted_blocker = False
-            for ing_name, per_batch in node.ingredients:
-                ing_node = runtime.ctx.recipes.get(ing_name)
-                if ing_node is not None and ing_node.category == "restricted_raw":
-                    if free_working_final.get(ing_name, 0) < per_batch:
-                        has_restricted_blocker = True
-                    continue
-                if runtime.ctx.ledger is not None and runtime.ctx.ledger.is_raw_item_full(
-                    ing_name
-                ):
-                    continue
-                avail = max(0, int(free_working_final.get(ing_name, 0)))
-                need_total = batches * int(per_batch)
-                shortfall = max(0, need_total - avail)
-                if shortfall > 0:
-                    missing_ingredients[ing_name] = (
-                        missing_ingredients.get(ing_name, 0) + shortfall
-                    )
-                elif rem_item in runtime.shortage_items_hit:
-                    missing_ingredients[ing_name] = (
-                        missing_ingredients.get(ing_name, 0) + int(per_batch)
-                    )
-                bundle[ing_name] = int(per_batch)
-            if bundle and not has_restricted_blocker:
-                wake_bundles.append(bundle)
-
-    enter_waiting_resource = False
-    wait_summary = ""
-
     if runtime.ctx.ledger is not None:
         # 以本轮最终各建筑快照为单源重建 crafted 在产映射（保留非 crafted 农作物在田产额），严防跨波次旧队列泄漏
         synced_in_progress: dict[str, int] = {
@@ -602,6 +556,11 @@ async def finalize_step4(
                     synced_in_progress[q_it] = (
                         synced_in_progress.get(q_it, 0) + int(q_cnt)
                     )
+        if runtime.instant_crafted_this_run:
+            runtime.ctx.ledger.record_stock_delta(
+                runtime.instant_crafted_this_run,
+                notify_factory_progress=False,
+            )
         runtime.ctx.ledger.set_inventory_snapshot(
             stock=runtime.raw_inventory,
             in_progress=synced_in_progress,
@@ -645,19 +604,9 @@ async def finalize_step4(
                 if not waiting_unblocked_upstream:
                     runtime.ctx.ledger.mark_no_progress(item=rem_item)
 
-            if missing_ingredients:
-                runtime.ctx.ledger.submit_resource_request(
-                    runtime.task_id,
-                    missing_ingredients,
-                    establishes_reservation=False,
-                    wake_bundles=wake_bundles or None,
-                )
-                if not runtime.ctx.ledger.should_wake_requester(runtime.task_id):
-                    enter_waiting_resource = True
-                    wait_summary = runtime.ctx.ledger.format_requester_wait_summary(
-                        runtime.task_id
-                    )
-            elif runtime.ctx.ledger.has_active_declaration(runtime.task_id):
+            # ADR-0027 / Issue #204：工厂本轮缺原料收尾时绝不向共享账本反向提交资源请求，
+            # 也不进入 waiting_resource 阻塞态，正常结束本轮并按工厂独立循环挂入下次唤醒。
+            if runtime.ctx.ledger.has_active_declaration(runtime.task_id):
                 runtime.ctx.ledger.revoke_resource_request(runtime.task_id)
 
     instant_total = sum(runtime.instant_crafted_this_run.values())
@@ -693,14 +642,6 @@ async def finalize_step4(
             claimed_made_progress=made_progress,
             action_evidences=runtime.action_evidences,
             resume_context={"visited_buildings": list(runtime.visited_order)},
-            event=event,
-        )
-
-    if enter_waiting_resource:
-        return TaskExecutionDraft.waiting_resource(
-            wait_summary=wait_summary or "等待工厂排产上游原料补齐",
-            claimed_made_progress=made_progress,
-            action_evidences=runtime.action_evidences,
             event=event,
         )
 
