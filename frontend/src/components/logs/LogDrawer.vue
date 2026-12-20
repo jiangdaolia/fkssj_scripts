@@ -459,15 +459,11 @@ async function pollDualChannelsIncremental(): Promise<void> {
       eventStream.value = applyNewerHistoryPage(eventStream.value, response, true)
     }
     if (freshWaves) {
-      waveStream.value =
-        waveStream.value.epoch && freshWaves.epoch && waveStream.value.epoch !== freshWaves.epoch
-          ? applyInitialOrResetWavePage(
-              waveStream.value,
-              freshWaves,
-              modFilter,
-              issuesOnlyFilter.value
-            )
-          : applyRefreshedWaveHeadPage(waveStream.value, freshWaves, isWaveListAtTop.value)
+      waveStream.value = applyRefreshedWaveHeadPage(
+        waveStream.value,
+        freshWaves,
+        isWaveListAtTop.value
+      )
     }
   } catch {
     // 容忍后台瞬时抖动，下一轮或切回前台自动重试
@@ -530,7 +526,7 @@ function handleFlushBufferedWavesClick() {
 async function reloadWaveLogsForFilter(modParam: string | null, issuesOnly: boolean) {
   const role = activeRole.value
   if (!role) return
-  const token = activeLoadToken
+  const token = ++activeLoadToken
   const waveResp = await runtimeLogsApi
     .getWaveLogs({
       id: role.id,
@@ -565,7 +561,7 @@ async function handleSelectCategory(cat: string) {
 
   const role = activeRole.value
   if (!role) return
-  const token = activeLoadToken
+  const token = ++activeLoadToken
   try {
     const modParam = nextCat === '全部' ? null : nextCat
     const [hist, waveResp] = await Promise.all([
@@ -610,7 +606,7 @@ async function persistCardPrefs(next: CardPreferences, toastMsg?: string): Promi
   writeCardPrefsToLocalCache(role.id, cleaned)
 
   if (selectedCategory.value !== '全部' && cleaned.hidden.includes(selectedCategory.value)) {
-    selectedCategory.value = '全部'
+    void handleSelectCategory('全部')
   }
 
   try {

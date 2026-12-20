@@ -351,6 +351,41 @@ describe('波次执行日志纯领域逻辑与 API 契约 (waveLogDomain)', () =
     expect(diag).toContain('含等待总跨度 3分')
     expect(diag).toContain('齿轮×1')
     expect(diag).toContain('snap_museum_1.png')
+
+    // PR #213 回归：轮间 pre_cycle 中断（roundIndex=1）留在第 1 轮后，不误置唤醒前；单轮诊断包含 issueTasks 与 gains/kv
+    const round2PreCycleWave = makeSampleWave({
+      interrupts: [
+        {
+          ts: 1_790_100_139_000,
+          kind: 'yield',
+          stage: 'pre_cycle',
+          reason: '检测到键鼠活动',
+          waitDurationMs: 60_000,
+          roundIndex: 1,
+        },
+      ],
+    })
+    const g2 = groupWaveByRounds(round2PreCycleWave)
+    expect(g2.preRoundInterrupts).toHaveLength(0)
+    expect(g2.rounds[0].trailingInterrupts).toHaveLength(1)
+
+    const singleWithIssue = makeSampleWave({
+      roundsStarted: 1,
+      interrupts: [],
+      tasks: [
+        {
+          ...wave.tasks[0],
+          roundIndex: 1,
+          gains: [{ name: '金币', count: 500 }],
+          kv: [{ label: '槽位', value: '4/4' }],
+        },
+        { ...wave.tasks[2], roundIndex: 1 },
+      ],
+    })
+    const singleDiag = formatWaveDiagnosticText(singleWithIssue)
+    expect(singleDiag).toContain('异常任务（1）')
+    expect(singleDiag).toContain('+金币×500')
+    expect(singleDiag).toContain('槽位:4/4')
   })
 
   it('fetchWaveLogsWithGoneFallback 遇到 410 Gone 时剥离失效游标自动重置头页', async () => {

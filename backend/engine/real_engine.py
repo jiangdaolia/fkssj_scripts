@@ -2363,14 +2363,14 @@ class RealExecutionEngine:
                 await self._sink.freeze_snapshot(account_id)
             if session is not None:
                 tracker = session.active_wave_tracker
-                if tracker is not None and tracker.ended_at_ms is None:
-                    tracker.finalize(
+                if tracker is not None and not tracker.is_finalized:
+                    await self._finalize_and_persist_wave(
+                        session,
+                        tracker,
                         ended_at_ms=now_ms,
                         outcome_status="stopped",
                         next_state="stopped",
                     )
-                    await self._persist_wave_tracker(session, tracker, now_ms=now_ms)
-                    session.active_wave_tracker = None
                 await self._sink.append_event(
                     account_id,
                     epoch=session.epoch,
@@ -2855,48 +2855,11 @@ class RealExecutionEngine:
             session.safety.run_status = session.run_status
 
         # 1. 全局急停最高优先级（即使在冷却或休息期立即响应）
-        if ports.activity_monitor.is_emergency_stopped():
-            breaker = await session.safety.trigger_circuit_breaker(
-                fault_code=FaultCode.EMERGENCY_STOP,
-                reason="检测到全局急停热键（Ctrl+Shift+Q），已保护性停机",
-                stage="scheduler",
-                title="已触发全局急停，保护性停机",
-            )
-            await self._sink.upsert_wave_log(
-                account_id,
-                **build_incident_wave_kwargs(
-                    epoch=session.epoch,
-                    ts_ms=self._now_ms(),
-                    module="登录与连接",
-                    title="已触发全局急停，保护性停机",
-                    detail="检测到全局急停热键（Ctrl+Shift+Q），已保护性停机",
-                    fault_code=FaultCode.EMERGENCY_STOP.value,
-                    snapshot_path=breaker.snapshot_path,
-                ),
-            )
-            await self._cleanup_after_circuit_breaker(account_id)
-            return "circuit_breaker"
         ev_poll = ports.activity_monitor.poll_interrupt()
-        if ev_poll is not None and ev_poll.kind == "emergency_stop":
-            breaker = await session.safety.trigger_circuit_breaker(
-                fault_code=FaultCode.EMERGENCY_STOP,
-                reason="检测到全局急停热键（Ctrl+Shift+Q），已保护性停机",
-                stage="scheduler",
-                title="已触发全局急停，保护性停机",
-            )
-            await self._sink.upsert_wave_log(
-                account_id,
-                **build_incident_wave_kwargs(
-                    epoch=session.epoch,
-                    ts_ms=self._now_ms(),
-                    module="登录与连接",
-                    title="已触发全局急停，保护性停机",
-                    detail="检测到全局急停热键（Ctrl+Shift+Q），已保护性停机",
-                    fault_code=FaultCode.EMERGENCY_STOP.value,
-                    snapshot_path=breaker.snapshot_path,
-                ),
-            )
-            await self._cleanup_after_circuit_breaker(account_id)
+        if ports.activity_monitor.is_emergency_stopped() or (
+            ev_poll is not None and ev_poll.kind == "emergency_stop"
+        ):
+            await self._handle_emergency_stop_incident(session, account_id)
             return "circuit_breaker"
 
         # 2. 手动暂停：零截屏、零抢焦，不随冷却或空闲自动恢复
@@ -3159,17 +3122,77 @@ class RealExecutionEngine:
         if increment_cycle:
             self._signal_event_threadsafe(session.cycle_event)
 
+    async def _handle_emergency_stop_incident(
+        self, session: _RealAccountSession, account_id: int
+    ) -> None:
+        assert session.safety is not None
+        breaker = await session.safety.trigger_circuit_breaker(
+            fault_code=FaultCode.EMERGENCY_STOP,
+            reason="检测到全局急停热键（Ctrl+Shift+Q），已保护性停机",
+            stage="scheduler",
+            title="已触发全局急停，保护性停机",
+        )
+        await self._sink.upsert_wave_log(
+            account_id,
+            **build_incident_wave_kwargs(
+                epoch=session.epoch,
+                ts_ms=self._now_ms(),
+                module="登录与连接",
+                title="已触发全局急停，保护性停机",
+                detail="检测到全局急停热键（Ctrl+Shift+Q），已保护性停机",
+                fault_code=FaultCode.EMERGENCY_STOP.value,
+                snapshot_path=breaker.snapshot_path,
+            ),
+        )
+        await self._cleanup_after_circuit_breaker(account_id)
+
     async def _persist_wave_tracker(
         self,
         session: _RealAccountSession,
         tracker: WaveLogTracker,
         *,
         now_ms: int,
+        allow_finalized: bool = False,
     ) -> None:
+        # 并发保护：stop() 已封账后，在途后台线程不得以旧 running 状态覆写已终态波次
+        if not allow_finalized and (session.stopped or tracker.is_finalized):
+            return
         await self._sink.upsert_wave_log(
             session.account_id,
             **tracker.to_store_kwargs(now_ms=now_ms),
         )
+
+    async def _finalize_and_persist_wave(
+        self,
+        session: _RealAccountSession,
+        tracker: WaveLogTracker,
+        *,
+        ended_at_ms: int,
+        outcome_status: str,
+        outcome: Any = None,
+        next_state: str = "",
+        next_wake_at: int | None = None,
+        next_wake_kind: str | None = None,
+    ) -> None:
+        changed = tracker.finalize(
+            ended_at_ms=ended_at_ms,
+            outcome_status=outcome_status,
+            rounds_started=(outcome.rounds_started if outcome is not None else None),
+            hud_gate_runs=(outcome.hud_gate_runs if outcome is not None else None),
+            yield_count=(outcome.yield_count if outcome is not None else None),
+            pause_count=(outcome.pause_count if outcome is not None else None),
+            reconnect_count=(outcome.reconnect_count if outcome is not None else None),
+            breaker=(outcome.breaker if outcome is not None else None),
+            next_state=next_state,
+            next_wake_at=next_wake_at,
+            next_wake_kind=next_wake_kind,
+        )
+        if changed:
+            await self._persist_wave_tracker(
+                session, tracker, now_ms=ended_at_ms, allow_finalized=True
+            )
+        if session.active_wave_tracker is tracker:
+            session.active_wave_tracker = None
 
     async def _run_flat_scheduler_duty_step(
         self,
@@ -3197,8 +3220,8 @@ class RealExecutionEngine:
             wave_no=daily_wave_no,
             wake_kind=wake_kind,
             started_at_ms=wave_start_ms,
+            wave_id=f"{session.epoch}:w{session.wave_seq}",
         )
-        tracker.wave_id = f"{session.epoch}:w{session.wave_seq}"
         session.active_wave_tracker = tracker
         session.safety.set_wave_observer(tracker)
         await self._persist_wave_tracker(session, tracker, now_ms=wave_start_ms)
@@ -3335,20 +3358,14 @@ class RealExecutionEngine:
         session.hud_gate_runs_total += outcome.hud_gate_runs
 
         if outcome.status == "circuit_breaker":
-            end_ms = self._now_ms()
-            tracker.finalize(
-                ended_at_ms=end_ms,
+            await self._finalize_and_persist_wave(
+                session,
+                tracker,
+                ended_at_ms=self._now_ms(),
                 outcome_status="circuit_breaker",
-                rounds_started=outcome.rounds_started,
-                hud_gate_runs=outcome.hud_gate_runs,
-                yield_count=outcome.yield_count,
-                pause_count=outcome.pause_count,
-                reconnect_count=outcome.reconnect_count,
-                breaker=outcome.breaker,
+                outcome=outcome,
                 next_state="error",
             )
-            await self._persist_wave_tracker(session, tracker, now_ms=end_ms)
-            session.active_wave_tracker = None
             await self._cleanup_after_circuit_breaker(account_id)
             return "circuit_breaker"
 
@@ -3366,20 +3383,16 @@ class RealExecutionEngine:
                         session, hosting_time=ht, now_ms=end_ms
                     )
                     next_st = "resting"
-            tracker.finalize(
+            await self._finalize_and_persist_wave(
+                session,
+                tracker,
                 ended_at_ms=end_ms,
                 outcome_status="stopped",
-                rounds_started=outcome.rounds_started,
-                hud_gate_runs=outcome.hud_gate_runs,
-                yield_count=outcome.yield_count,
-                pause_count=outcome.pause_count,
-                reconnect_count=outcome.reconnect_count,
+                outcome=outcome,
                 next_state=next_st,
                 next_wake_at=session.next_wake_at if next_st == "resting" else None,
                 next_wake_kind=session.next_wake_kind if next_st == "resting" else None,
             )
-            await self._persist_wave_tracker(session, tracker, now_ms=end_ms)
-            session.active_wave_tracker = None
             return "resting_wait" if next_st == "resting" else "stopped"
 
         if ports.window.is_streaming():
@@ -3394,20 +3407,16 @@ class RealExecutionEngine:
                 hosting_time=ht_after,
                 now_ms=end_ms,
             )
-            tracker.finalize(
+            await self._finalize_and_persist_wave(
+                session,
+                tracker,
                 ended_at_ms=end_ms,
                 outcome_status=outcome.status,
-                rounds_started=outcome.rounds_started,
-                hud_gate_runs=outcome.hud_gate_runs,
-                yield_count=outcome.yield_count,
-                pause_count=outcome.pause_count,
-                reconnect_count=outcome.reconnect_count,
+                outcome=outcome,
                 next_state="resting",
                 next_wake_at=session.next_wake_at,
                 next_wake_kind=session.next_wake_kind,
             )
-            await self._persist_wave_tracker(session, tracker, now_ms=end_ms)
-            session.active_wave_tracker = None
             self._signal_event_threadsafe(session.cycle_event)
             return "cycled"
 
@@ -3416,20 +3425,16 @@ class RealExecutionEngine:
             now_ms=end_ms,
             increment_cycle=True,
         )
-        tracker.finalize(
+        await self._finalize_and_persist_wave(
+            session,
+            tracker,
             ended_at_ms=end_ms,
             outcome_status=outcome.status,
-            rounds_started=outcome.rounds_started,
-            hud_gate_runs=outcome.hud_gate_runs,
-            yield_count=outcome.yield_count,
-            pause_count=outcome.pause_count,
-            reconnect_count=outcome.reconnect_count,
+            outcome=outcome,
             next_state="cooling",
             next_wake_at=session.next_wake_at,
             next_wake_kind=session.next_wake_kind,
         )
-        await self._persist_wave_tracker(session, tracker, now_ms=end_ms)
-        session.active_wave_tracker = None
         return "cycled"
 
     async def _duty_loop(self, account_id: int, epoch: str) -> None:

@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
-from typing import Any, Mapping
+import threading
+from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
 from backend.engine.core.contracts import (
     TaskEventContribution,
     TaskExecutionOutcome,
     TaskOutcomeStatus,
 )
-from backend.engine.core.registry import ModuleRegistry
-from backend.engine.core.scheduler import TaskStepRecord
+
+if TYPE_CHECKING:
+    from backend.engine.core.registry import ModuleRegistry
+    from backend.engine.core.scheduler import TaskStepRecord
 
 
 def _extract_raw_event_fields(
@@ -87,11 +90,12 @@ def _extract_detail_groups_from_meta(meta: Mapping[str, Any] | None) -> list[dic
     if planted_items:
         groups.append({"label": "补种", "items": planted_items})
 
+    # 优先读取单场景实测增量 (*Gained)，避免同波多采集子场景串显周期累计 gained
     gained_raw = (
-        meta.get("gained")
-        or meta.get("fishingGained")
+        meta.get("fishingGained")
         or meta.get("salvageGained")
         or meta.get("divingGained")
+        or meta.get("gained")
     )
     gained_items = _extract_positive_count_items(gained_raw)
     if gained_items:
@@ -132,11 +136,13 @@ class WaveLogTracker:
         wave_no: int,
         wake_kind: str,
         started_at_ms: int,
+        wave_id: str | None = None,
     ) -> None:
+        self._lock = threading.RLock()
         self.account_id = int(account_id)
         self.epoch = str(epoch)
         self.wave_no = max(1, int(wave_no))
-        self.wave_id = f"{self.epoch}:w{self.wave_no}"
+        self.wave_id = str(wave_id or "").strip() or f"{self.epoch}:w{self.wave_no}"
         self.wake_kind = str(wake_kind or "regular")
         self.started_at_ms = int(started_at_ms)
         self.ended_at_ms: int | None = None
@@ -164,6 +170,11 @@ class WaveLogTracker:
         self.next_state: str = ""
         self.next_wake_at: int | None = None
         self.next_wake_kind: str | None = None
+
+    @property
+    def is_finalized(self) -> bool:
+        with self._lock:
+            return self.ended_at_ms is not None
 
     # ------------------------------------------------------------------
     # Lifecycle & Phase Hooks
@@ -277,47 +288,51 @@ class WaveLogTracker:
         clean_snap = str(snapshot_path).strip() if snapshot_path else None
 
         # 同波次内去重合并：若 SafetyRuntime.report_task_degraded 与 TaskStepRecord 均触发，合并并保留脱敏截图
-        for existing in reversed(self.issues):
-            same_task_deg = (
-                clean_cat == "task_degraded"
-                and existing.get("category") == "task_degraded"
-                and clean_tid
-                and existing.get("taskId") == clean_tid
-                and existing.get("roundIndex") == max(1, self._current_round_index)
-            )
-            same_exact = (
-                existing.get("category") == clean_cat
-                and existing.get("module") == clean_mod
-                and existing.get("title") == clean_title
-                and existing.get("detail") == clean_detail
-            )
-            if same_task_deg or same_exact:
-                if clean_snap and not existing.get("snapshotPath"):
-                    existing["snapshotPath"] = clean_snap
-                if clean_fc and not existing.get("faultCode"):
-                    existing["faultCode"] = clean_fc
-                if clean_detail and not existing.get("detail"):
-                    existing["detail"] = clean_detail
-                if clean_sev == "error":
-                    existing["severity"] = "error"
+        cur_round = self._current_round_index
+        with self._lock:
+            if self.ended_at_ms is not None:
                 return
+            for existing in reversed(self.issues):
+                same_task_deg = (
+                    clean_cat == "task_degraded"
+                    and existing.get("category") == "task_degraded"
+                    and clean_tid
+                    and existing.get("taskId") == clean_tid
+                    and existing.get("roundIndex") == cur_round
+                )
+                same_exact = (
+                    existing.get("category") == clean_cat
+                    and existing.get("module") == clean_mod
+                    and existing.get("title") == clean_title
+                    and existing.get("detail") == clean_detail
+                )
+                if same_task_deg or same_exact:
+                    if clean_snap and not existing.get("snapshotPath"):
+                        existing["snapshotPath"] = clean_snap
+                    if clean_fc and not existing.get("faultCode"):
+                        existing["faultCode"] = clean_fc
+                    if clean_detail and not existing.get("detail"):
+                        existing["detail"] = clean_detail
+                    if clean_sev == "error":
+                        existing["severity"] = "error"
+                    return
 
-        item: dict[str, Any] = {
-            "ts": int(ts),
-            "severity": clean_sev,
-            "category": clean_cat,
-            "module": clean_mod,
-            "title": clean_title,
-            "detail": clean_detail,
-            "roundIndex": max(1, self._current_round_index),
-        }
-        if clean_tid:
-            item["taskId"] = clean_tid
-        if clean_fc:
-            item["faultCode"] = clean_fc
-        if clean_snap:
-            item["snapshotPath"] = clean_snap
-        self.issues.append(item)
+            item: dict[str, Any] = {
+                "ts": int(ts),
+                "severity": clean_sev,
+                "category": clean_cat,
+                "module": clean_mod,
+                "title": clean_title,
+                "detail": clean_detail,
+                "roundIndex": cur_round,
+            }
+            if clean_tid:
+                item["taskId"] = clean_tid
+            if clean_fc:
+                item["faultCode"] = clean_fc
+            if clean_snap:
+                item["snapshotPath"] = clean_snap
+            self.issues.append(item)
 
     # ------------------------------------------------------------------
     # Task Step Recording
@@ -581,7 +596,10 @@ class WaveLogTracker:
             task_item["snapshotPath"] = snapshot_path
         if bundled_peer:
             task_item["bundledPeer"] = True
-        self.tasks.append(task_item)
+        with self._lock:
+            if self.ended_at_ms is not None:
+                return
+            self.tasks.append(task_item)
 
     # ------------------------------------------------------------------
     # Finalization & Serialization
@@ -601,57 +619,61 @@ class WaveLogTracker:
         next_state: str = "",
         next_wake_at: int | None = None,
         next_wake_kind: str | None = None,
-    ) -> None:
-        end_ms = max(self.started_at_ms, int(ended_at_ms))
-        if self._active_hud_start_ms is not None:
-            self.on_hud_gate_end(end_ms)
-        if self._active_round_start_ms is not None:
-            self.on_round_end(end_ms)
-        if self._active_interrupt_start_ms is not None:
-            self._wait_duration_ms += max(0, end_ms - self._active_interrupt_start_ms)
-            self._active_interrupt_start_ms = None
+    ) -> bool:
+        with self._lock:
+            if self.ended_at_ms is not None:
+                return False
+            end_ms = max(self.started_at_ms, int(ended_at_ms))
+            if self._active_hud_start_ms is not None:
+                self.on_hud_gate_end(end_ms)
+            if self._active_round_start_ms is not None:
+                self.on_round_end(end_ms)
+            if self._active_interrupt_start_ms is not None:
+                self._wait_duration_ms += max(0, end_ms - self._active_interrupt_start_ms)
+                self._active_interrupt_start_ms = None
 
-        self.ended_at_ms = end_ms
-        if rounds_started is not None:
-            self.rounds_started = max(self.rounds_started, int(rounds_started))
-        if hud_gate_runs is not None:
-            self.hud_gate_runs = max(self.hud_gate_runs, int(hud_gate_runs))
-        if yield_count is not None:
-            self.yield_count = max(self.yield_count, int(yield_count))
-        if pause_count is not None:
-            self.pause_count = max(self.pause_count, int(pause_count))
-        if reconnect_count is not None:
-            self.reconnect_count = max(self.reconnect_count, int(reconnect_count))
+            if rounds_started is not None:
+                self.rounds_started = max(self.rounds_started, int(rounds_started))
+            if hud_gate_runs is not None:
+                self.hud_gate_runs = max(self.hud_gate_runs, int(hud_gate_runs))
+            if yield_count is not None:
+                self.yield_count = max(self.yield_count, int(yield_count))
+            if pause_count is not None:
+                self.pause_count = max(self.pause_count, int(pause_count))
+            if reconnect_count is not None:
+                self.reconnect_count = max(self.reconnect_count, int(reconnect_count))
 
-        self.next_state = str(next_state or "")
-        self.next_wake_at = int(next_wake_at) if next_wake_at is not None else None
-        self.next_wake_kind = str(next_wake_kind) if next_wake_kind else None
+            self.next_state = str(next_state or "")
+            self.next_wake_at = int(next_wake_at) if next_wake_at is not None else None
+            self.next_wake_kind = str(next_wake_kind) if next_wake_kind else None
 
-        if breaker is not None:
-            fc_val = str(getattr(breaker, "fault_code", "") or "")
-            if hasattr(getattr(breaker, "fault_code", None), "value"):
-                fc_val = str(breaker.fault_code.value)
-            self.record_issue(
-                ts=int(getattr(breaker, "tripped_at_ms", None) or end_ms),
-                severity="error",
-                category="circuit_breaker",
-                module="登录与连接",
-                title="触发安全熔断，已保护性停机",
-                detail=str(getattr(breaker, "reason", "") or "触发安全熔断保护性停机"),
-                fault_code=fc_val,
-                snapshot_path=getattr(breaker, "snapshot_path", None),
-            )
+            if breaker is not None:
+                fc_val = str(getattr(breaker, "fault_code", "") or "")
+                if hasattr(getattr(breaker, "fault_code", None), "value"):
+                    fc_val = str(breaker.fault_code.value)
+                self.record_issue(
+                    ts=int(getattr(breaker, "tripped_at_ms", None) or end_ms),
+                    severity="error",
+                    category="circuit_breaker",
+                    module="登录与连接",
+                    title="触发安全熔断，已保护性停机",
+                    detail=str(getattr(breaker, "reason", "") or "触发安全熔断保护性停机"),
+                    fault_code=fc_val,
+                    snapshot_path=getattr(breaker, "snapshot_path", None),
+                )
 
-        if outcome_status == "circuit_breaker":
-            self.status = "circuit_breaker"
-        elif outcome_status == "stopped":
-            self.status = "interrupted_stopped"
-        elif len(self.issues) > 0:
-            self.status = "completed_with_issues"
-        elif outcome_status == "restarted_and_completed" or self.yield_count > 0 or self.pause_count > 0:
-            self.status = "restarted_completed"
-        else:
-            self.status = "completed"
+            self.ended_at_ms = end_ms
+            if outcome_status == "circuit_breaker":
+                self.status = "circuit_breaker"
+            elif outcome_status == "stopped":
+                self.status = "interrupted_stopped"
+            elif len(self.issues) > 0:
+                self.status = "completed_with_issues"
+            elif outcome_status == "restarted_and_completed" or self.yield_count > 0 or self.pause_count > 0:
+                self.status = "restarted_completed"
+            else:
+                self.status = "completed"
+            return True
 
     def _compute_durations(self, now_ms: int) -> tuple[int, int, int, int]:
         ref_end = self.ended_at_ms if self.ended_at_ms is not None else max(self.started_at_ms, int(now_ms))
@@ -688,55 +710,56 @@ class WaveLogTracker:
         return active_ms, total_ms, wait_ms, min(active_ms, max(0, live_hud_ms))
 
     def to_store_kwargs(self, *, now_ms: int) -> dict[str, Any]:
-        active_ms, total_ms, wait_ms, hud_ms = self._compute_durations(now_ms)
-        action_count = sum(1 for t in self.tasks if t.get("kind") == "action")
-        noop_count = sum(1 for t in self.tasks if t.get("kind") == "noop")
-        issue_count = len(self.issues)
+        with self._lock:
+            active_ms, total_ms, wait_ms, hud_ms = self._compute_durations(now_ms)
+            action_count = sum(1 for t in self.tasks if t.get("kind") == "action")
+            noop_count = sum(1 for t in self.tasks if t.get("kind") == "noop")
+            issue_count = len(self.issues)
 
-        modules: list[str] = []
-        seen_mod: set[str] = set()
-        for item in self.tasks:
-            m = str(item.get("module") or "").strip()
-            if m and m not in seen_mod:
-                seen_mod.add(m)
-                modules.append(m)
-        for iss in self.issues:
-            m = str(iss.get("module") or "").strip()
-            if m and m not in seen_mod:
-                seen_mod.add(m)
-                modules.append(m)
+            modules: list[str] = []
+            seen_mod: set[str] = set()
+            for item in self.tasks:
+                m = str(item.get("module") or "").strip()
+                if m and m not in seen_mod:
+                    seen_mod.add(m)
+                    modules.append(m)
+            for iss in self.issues:
+                m = str(iss.get("module") or "").strip()
+                if m and m not in seen_mod:
+                    seen_mod.add(m)
+                    modules.append(m)
 
-        return {
-            "wave_id": self.wave_id,
-            "epoch": self.epoch,
-            "wave_no": self.wave_no,
-            "wake_kind": self.wake_kind,
-            "status": self.status,
-            "started_at": self.started_at_ms,
-            "ended_at": self.ended_at_ms,
-            "updated_at": int(now_ms),
-            "active_duration_ms": active_ms,
-            "total_duration_ms": total_ms,
-            "wait_duration_ms": wait_ms,
-            "hud_gate_duration_ms": hud_ms,
-            "rounds_started": self.rounds_started,
-            "yield_count": self.yield_count,
-            "pause_count": self.pause_count,
-            "action_count": action_count,
-            "noop_count": noop_count,
-            "issue_count": issue_count,
-            "modules": modules,
-            "payload": {
-                "reconnectCount": self.reconnect_count,
-                "hudGateRuns": self.hud_gate_runs,
-                "tasks": list(self.tasks),
-                "issues": list(self.issues),
-                "interrupts": list(self.interrupts),
-                "nextState": self.next_state,
-                "nextWakeAt": self.next_wake_at,
-                "nextWakeKind": self.next_wake_kind,
-            },
-        }
+            return {
+                "wave_id": self.wave_id,
+                "epoch": self.epoch,
+                "wave_no": self.wave_no,
+                "wake_kind": self.wake_kind,
+                "status": self.status,
+                "started_at": self.started_at_ms,
+                "ended_at": self.ended_at_ms,
+                "updated_at": int(now_ms),
+                "active_duration_ms": active_ms,
+                "total_duration_ms": total_ms,
+                "wait_duration_ms": wait_ms,
+                "hud_gate_duration_ms": hud_ms,
+                "rounds_started": self.rounds_started,
+                "yield_count": self.yield_count,
+                "pause_count": self.pause_count,
+                "action_count": action_count,
+                "noop_count": noop_count,
+                "issue_count": issue_count,
+                "modules": modules,
+                "payload": {
+                    "reconnectCount": self.reconnect_count,
+                    "hudGateRuns": self.hud_gate_runs,
+                    "tasks": list(self.tasks),
+                    "issues": list(self.issues),
+                    "interrupts": list(self.interrupts),
+                    "nextState": self.next_state,
+                    "nextWakeAt": self.next_wake_at,
+                    "nextWakeKind": self.next_wake_kind,
+                },
+            }
 
 
 def build_incident_wave_kwargs(
@@ -797,4 +820,97 @@ def build_incident_wave_kwargs(
             "nextWakeKind": None,
         },
         "allow_bind_epoch": True,
+    }
+
+
+def build_mock_wave_kwargs(
+    *,
+    epoch: str,
+    wave_seq: int,
+    daily_wave_no: int,
+    gameplay_events: Sequence[Mapping[str, Any]],
+    next_state: str,
+) -> dict[str, Any]:
+    """从 MockEngine 批量刷新事件构造轻量确定性波次日志载荷。"""
+    recent_slice = list(gameplay_events[-8:])
+    started_at = int(recent_slice[0].get("ts") or 0)
+    ended_at = int(recent_slice[-1].get("ts") or started_at)
+    active_ms = max(1_200, min(180_000, ended_at - started_at + 1_200))
+    wave_tasks: list[dict[str, Any]] = []
+    wave_issues: list[dict[str, Any]] = []
+    wave_modules: list[str] = []
+    per_task_ms = max(300, active_ms // max(1, len(recent_slice)))
+
+    for idx, ev in enumerate(recent_slice):
+        mod_name = str(ev.get("module") or "资源")
+        if mod_name not in wave_modules:
+            wave_modules.append(mod_name)
+        ev_st = str(ev.get("status") or "success").lower()
+        ev_payload = ev.get("payload") if isinstance(ev.get("payload"), Mapping) else {}
+        is_iss = ev_st in ("warning", "error", "failed")
+        t_ts = int(ev.get("ts") or ended_at)
+        task_item: dict[str, Any] = {
+            "taskId": f"mock:{mod_name}:{idx}",
+            "displayName": mod_name,
+            "module": mod_name,
+            "roundIndex": 1,
+            "startedAt": max(started_at, t_ts - per_task_ms),
+            "endedAt": t_ts,
+            "durationMs": per_task_ms,
+            "outcomeStatus": "degraded" if is_iss else "completed",
+            "kind": "issue" if is_iss else "action",
+            "title": str(ev.get("title") or f"{mod_name}执行完成"),
+            "summary": str(ev.get("desc") or ""),
+        }
+        if ev_payload.get("gains"):
+            task_item["gains"] = list(ev_payload["gains"])
+        if ev_payload.get("kv"):
+            task_item["kv"] = list(ev_payload["kv"])
+        if ev_payload.get("errorReason"):
+            task_item["errorReason"] = str(ev_payload["errorReason"])
+        wave_tasks.append(task_item)
+        if is_iss:
+            wave_issues.append(
+                {
+                    "ts": t_ts,
+                    "severity": "error" if ev_st in ("error", "failed") else "warning",
+                    "category": "task_degraded",
+                    "module": mod_name,
+                    "title": str(ev.get("title") or f"{mod_name}异常"),
+                    "detail": str(ev_payload.get("errorReason") or ev.get("desc") or ""),
+                    "roundIndex": 1,
+                }
+            )
+
+    end_ts = max(started_at + active_ms, ended_at)
+    return {
+        "wave_id": f"{epoch}:mock-w{wave_seq}",
+        "epoch": str(epoch),
+        "wave_no": max(1, int(daily_wave_no)),
+        "wake_kind": "regular" if wave_seq > 1 else "cold_start",
+        "status": "completed_with_issues" if wave_issues else "completed",
+        "started_at": started_at,
+        "ended_at": end_ts,
+        "updated_at": end_ts,
+        "active_duration_ms": active_ms,
+        "total_duration_ms": active_ms,
+        "wait_duration_ms": 0,
+        "hud_gate_duration_ms": 0,
+        "rounds_started": 1,
+        "yield_count": 0,
+        "pause_count": 0,
+        "action_count": sum(1 for t in wave_tasks if t["kind"] == "action"),
+        "noop_count": 0,
+        "issue_count": len(wave_issues),
+        "modules": wave_modules,
+        "payload": {
+            "reconnectCount": 0,
+            "hudGateRuns": 1,
+            "tasks": wave_tasks,
+            "issues": wave_issues,
+            "interrupts": [],
+            "nextState": str(next_state or "running"),
+            "nextWakeAt": None,
+            "nextWakeKind": None,
+        },
     }

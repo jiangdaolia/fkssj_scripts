@@ -318,16 +318,17 @@ export interface PartitionedWaveTasks {
   taskDurationById: Record<string, number>
 }
 
-export function partitionWaveTasks(wave: WaveLogItem): PartitionedWaveTasks {
+function bucketWaveTasks(tasks: ReadonlyArray<WaveTaskItem>): PartitionedWaveTasks {
   const actionTasks: WaveTaskItem[] = []
   const issueTasks: WaveTaskItem[] = []
   const noopTasks: WaveTaskItem[] = []
   const taskDurationById: Record<string, number> = {}
   let noopTotalDurationMs = 0
 
-  for (const t of wave.tasks ?? []) {
+  for (const t of tasks) {
+    const dur = Math.max(0, Number(t.durationMs) || 0)
     if (t.taskId) {
-      taskDurationById[t.taskId] = (taskDurationById[t.taskId] ?? 0) + Math.max(0, t.durationMs || 0)
+      taskDurationById[t.taskId] = (taskDurationById[t.taskId] ?? 0) + dur
     }
     if (t.kind === 'action') {
       actionTasks.push(t)
@@ -335,7 +336,7 @@ export function partitionWaveTasks(wave: WaveLogItem): PartitionedWaveTasks {
       issueTasks.push(t)
     } else {
       noopTasks.push(t)
-      noopTotalDurationMs += Math.max(0, t.durationMs || 0)
+      noopTotalDurationMs += dur
     }
   }
 
@@ -346,6 +347,10 @@ export function partitionWaveTasks(wave: WaveLogItem): PartitionedWaveTasks {
     noopTotalDurationMs,
     taskDurationById,
   }
+}
+
+export function partitionWaveTasks(wave: WaveLogItem): PartitionedWaveTasks {
+  return bucketWaveTasks(wave.tasks ?? [])
 }
 
 export function resolveWaveDisplayDurations(
@@ -467,7 +472,7 @@ export function groupWaveByRounds(wave: WaveLogItem): GroupedWaveRounds {
   const interruptsByRound = new Map<number, WaveInterruptItem[]>()
   for (const intr of wave.interrupts ?? []) {
     const rIdx = Number(intr.roundIndex) || 0
-    if (rIdx <= 0 || intr.stage === 'pre_cycle') {
+    if (rIdx <= 0) {
       preRoundInterrupts.push(intr)
     } else {
       const list = interruptsByRound.get(rIdx) ?? []
@@ -493,26 +498,13 @@ export function groupWaveByRounds(wave: WaveLogItem): GroupedWaveRounds {
   const roundCount = Math.max(1, maxRound)
   for (let r = 1; r <= roundCount; r += 1) {
     const roundTasks = (wave.tasks ?? []).filter((t) => (Number(t.roundIndex) || 1) === r)
-    const actionTasks: WaveTaskItem[] = []
-    const issueTasks: WaveTaskItem[] = []
-    const noopTasks: WaveTaskItem[] = []
-    let noopTotalDurationMs = 0
+    const bucketed = bucketWaveTasks(roundTasks)
     let roundDurationMs = 0
-
     for (const t of roundTasks) {
-      const dur = Math.max(0, Number(t.durationMs) || 0)
-      roundDurationMs += dur
-      if (t.taskId) {
-        taskDurationById[t.taskId] = (taskDurationById[t.taskId] ?? 0) + dur
-      }
-      if (t.kind === 'action') {
-        actionTasks.push(t)
-      } else if (t.kind === 'issue') {
-        issueTasks.push(t)
-      } else {
-        noopTasks.push(t)
-        noopTotalDurationMs += dur
-      }
+      roundDurationMs += Math.max(0, Number(t.durationMs) || 0)
+    }
+    for (const [tid, dur] of Object.entries(bucketed.taskDurationById)) {
+      taskDurationById[tid] = (taskDurationById[tid] ?? 0) + dur
     }
 
     const trailingInterrupts = interruptsByRound.get(r) ?? []
@@ -538,11 +530,11 @@ export function groupWaveByRounds(wave: WaveLogItem): GroupedWaveRounds {
     rounds.push({
       roundIndex: r,
       statusLabel,
-      actionTasks,
-      issueTasks,
+      actionTasks: bucketed.actionTasks,
+      issueTasks: bucketed.issueTasks,
       issues: roundIssues,
-      noopTasks,
-      noopTotalDurationMs,
+      noopTasks: bucketed.noopTasks,
+      noopTotalDurationMs: bucketed.noopTotalDurationMs,
       roundDurationMs,
       trailingInterrupts,
     })
@@ -603,7 +595,14 @@ export function formatWaveDiagnosticText(wave: WaveLogItem): string {
   const grouped = groupWaveByRounds(wave)
   const formatTaskLine = (t: WaveTaskItem): string => {
     const detailTexts = (t.detailGroups ?? []).map((g) => formatDetailGroupInline(g, true).text)
-    const bodyParts = [t.summary || t.title, ...detailTexts].filter(Boolean)
+    const gainTexts = (t.gains ?? []).map((g) => `+${g.name}×${g.count}`)
+    const kvTexts = (t.kv ?? []).map((kv) => `${kv.label}:${kv.value}`)
+    const extras = [
+      ...detailTexts,
+      ...(gainTexts.length > 0 ? [`产出 ${gainTexts.join('、')}`] : []),
+      ...(kvTexts.length > 0 ? [kvTexts.join(' · ')] : []),
+    ]
+    const bodyParts = [t.summary || t.title, ...extras].filter(Boolean)
     return `- [${t.module}] ${t.displayName} (${formatDurationMs(t.durationMs)})：${bodyParts.join('；')}`
   }
 
@@ -619,6 +618,12 @@ export function formatWaveDiagnosticText(wave: WaveLogItem): string {
     if (part.actionTasks.length > 0) {
       lines.push(`实质动作（${part.actionTasks.length}）：`)
       for (const t of part.actionTasks) {
+        lines.push(formatTaskLine(t))
+      }
+    }
+    if (part.issueTasks.length > 0) {
+      lines.push(`异常任务（${part.issueTasks.length}）：`)
+      for (const t of part.issueTasks) {
         lines.push(formatTaskLine(t))
       }
     }

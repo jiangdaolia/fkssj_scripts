@@ -166,7 +166,6 @@ class WaveLogRepository:
         modules: Sequence[str] | None = None,
         payload: Mapping[str, Any] | None = None,
         allow_bind_epoch: bool = False,
-        day_key: str | None = None,
     ) -> int:
         clean_wave_id = str(wave_id or "").strip()
         if not clean_wave_id:
@@ -177,7 +176,7 @@ class WaveLogRepository:
         payload_json = json.dumps(dict(payload or {}), ensure_ascii=False)
         resolved_wake = str(wake_kind or "regular")
         resolved_wave_no = 0 if resolved_wake == "incident" else max(1, int(wave_no))
-        resolved_day_key = str(day_key or "").strip() or _shanghai_day_key(int(started_at))
+        resolved_day_key = _shanghai_day_key(int(started_at))
 
         with self._session.transaction() as conn:
             if not verify_or_bind_epoch_in_tx(
@@ -361,7 +360,7 @@ class WaveLogRepository:
             # 读取近 24h 全量元信息以计算准确的 summary 与各模块波次计数
             window_meta_rows = conn.execute(
                 """
-                SELECT status, active_duration_ms, issue_count, modules_json
+                SELECT wake_kind, status, active_duration_ms, issue_count, modules_json
                 FROM wave_logs
                 WHERE account_id = ? AND started_at >= ?;
                 """,
@@ -399,7 +398,7 @@ class WaveLogRepository:
                     issue_waves_in_scope += 1
                 if str(mr["status"] or "") == "running":
                     running_waves_in_scope += 1
-                else:
+                elif str(mr["wake_kind"] or "") != "incident":
                     completed_duration_sum += max(0, int(mr["active_duration_ms"] or 0))
                     completed_duration_count += 1
 

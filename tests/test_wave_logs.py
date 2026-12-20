@@ -625,6 +625,96 @@ def test_wave_logs_daily_continuous_numbering_cross_midnight_and_incident_non_co
     assert no_day2 == 1
 
 
+def test_wave_logs_review_closure_regressions(tmp_path: Path) -> None:
+    """PR #213 双轴审查修复回归：incident 不拉低均耗时、单场景 *Gained 优先、唤醒前告警 roundIndex=0、终态防并发覆写、day_key 迁移回填。"""
+    ts_ms = 1_797_755_000_000
+    db_path = tmp_path / "review_closure.db"
+    store = StateStore(db_path, clock=lambda: ts_ms)
+    aid = _create_account(store)
+    store.activate_account_epoch(aid, "ep-1")
+
+    # 1. 正常波次 active=20s + 0ms incident -> avgActiveDurationMs 仍为 20s
+    store.upsert_wave_log(
+        aid,
+        wave_id="ep-1:w1",
+        epoch="ep-1",
+        wave_no=1,
+        wake_kind="regular",
+        status="completed",
+        started_at=ts_ms - 60_000,
+        ended_at=ts_ms - 40_000,
+        updated_at=ts_ms - 40_000,
+        active_duration_ms=20_000,
+        total_duration_ms=20_000,
+    )
+    store.upsert_wave_log(
+        aid,
+        wave_id="ep-1:incident-1",
+        epoch="ep-1",
+        wave_no=0,
+        wake_kind="incident",
+        status="circuit_breaker",
+        started_at=ts_ms - 10_000,
+        ended_at=ts_ms - 10_000,
+        updated_at=ts_ms - 10_000,
+        active_duration_ms=0,
+        total_duration_ms=0,
+        issue_count=1,
+    )
+    q = store.query_wave_logs(aid)
+    assert q is not None
+    assert q["summary"]["avgActiveDurationMs"] == 20_000
+
+    # 2. 模拟旧库空 day_key 行，重初始化 StateStore 后自动回填，当日继续编为第 2 波
+    with store.transaction() as conn:
+        conn.execute("UPDATE wave_logs SET day_key = '' WHERE wave_id = 'ep-1:w1';")
+    store_reopened = StateStore(db_path, clock=lambda: ts_ms)
+    assert store_reopened.next_daily_wave_no(aid, started_at_ms=ts_ms) == 2
+
+    # 3. WaveLogTracker：唤醒前告警 roundIndex=0、单场景 fishingGained 优先于累计 gained、finalize 后防并发覆写
+    from backend.engine.wave_log_tracker import _extract_detail_groups_from_meta
+
+    groups = _extract_detail_groups_from_meta(
+        {
+            "fishingGained": {"鱼": 8},
+            "gained": {"鱼": 8, "木材": 20},
+        }
+    )
+    assert groups == [{"label": "采集", "items": [{"name": "鱼", "count": 8}]}]
+
+    tracker = WaveLogTracker(
+        account_id=aid,
+        epoch="ep-1",
+        wave_no=2,
+        wake_kind="regular",
+        started_at_ms=ts_ms,
+        wave_id="ep-1:w2-custom",
+    )
+    assert tracker.wave_id == "ep-1:w2-custom"
+    tracker.record_issue(
+        ts=ts_ms + 100,
+        severity="warning",
+        category="hud_gate",
+        module="登录与连接",
+        title="门禁告警",
+        detail="未通过",
+    )
+    assert tracker.issues[0]["roundIndex"] == 0
+    assert tracker.finalize(ended_at_ms=ts_ms + 500, outcome_status="stopped", next_state="stopped") is True
+    assert tracker.is_finalized is True
+    # 终态后忽略晚到的写入与二次 finalize
+    tracker.record_issue(
+        ts=ts_ms + 600,
+        severity="error",
+        category="task_degraded",
+        module="工厂",
+        title="晚到异常",
+        detail="应被忽略",
+    )
+    assert len(tracker.issues) == 1
+    assert tracker.finalize(ended_at_ms=ts_ms + 900, outcome_status="completed") is False
+
+
 def test_wave_log_tracker_deduplicates_task_degradation_preserving_snapshot() -> None:
     """WaveLogTracker 合并同任务降级告警并保留脱敏截图与故障码。"""
     tracker = WaveLogTracker(

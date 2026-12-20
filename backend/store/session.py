@@ -8,6 +8,7 @@ import sqlite3
 import threading
 import time
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 from zoneinfo import ZoneInfo
@@ -659,6 +660,22 @@ class DatabaseSession:
                         CREATE INDEX IF NOT EXISTS idx_wave_logs_account_day_no
                             ON wave_logs(account_id, day_key, wave_no DESC);
                         """
+                    )
+                missing_day_rows = conn.execute(
+                    "SELECT seq, started_at FROM wave_logs WHERE day_key = '';"
+                ).fetchall()
+                if missing_day_rows:
+                    conn.executemany(
+                        "UPDATE wave_logs SET day_key = ? WHERE seq = ?;",
+                        [
+                            (
+                                datetime.fromtimestamp(
+                                    int(r["started_at"]) / 1000.0, tz=SHANGHAI_TZ
+                                ).strftime("%Y-%m-%d"),
+                                int(r["seq"]),
+                            )
+                            for r in missing_day_rows
+                        ],
                     )
 
                 runtime_state_cols = {

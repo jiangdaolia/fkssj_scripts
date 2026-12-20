@@ -20,6 +20,7 @@ from zoneinfo import ZoneInfo
 
 from backend.engine.card_prefs import DEFAULT_25_CARD_MODULES, WORLD_9_SECTION_KEYS
 from backend.engine.protocol import CapabilityStatus, EngineSink
+from backend.engine.wave_log_tracker import build_mock_wave_kwargs
 from backend.schema.assets import StaticAssetBundle, load_static_asset_bundle
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
@@ -2740,88 +2741,19 @@ class MockEngine:
                 if gameplay_evts:
                     wave_seq = int(session.get("waveSeq", 0)) + 1
                     session["waveSeq"] = wave_seq
-                    recent_slice = gameplay_evts[-8:]
-                    started_at = int(recent_slice[0].get("ts") or 0)
-                    ended_at = int(recent_slice[-1].get("ts") or started_at)
+                    started_at = int(gameplay_evts[-8:][0].get("ts") or 0)
                     daily_wave_no = await self._sink.next_daily_wave_no(
                         account_id, started_at_ms=started_at
                     )
-                    active_ms = max(1_200, min(180_000, ended_at - started_at + 1_200))
-                    wave_tasks: list[dict[str, Any]] = []
-                    wave_issues: list[dict[str, Any]] = []
-                    wave_modules: list[str] = []
-                    per_task_ms = max(300, active_ms // max(1, len(recent_slice)))
-                    for idx, ev in enumerate(recent_slice):
-                        mod_name = str(ev.get("module") or "资源")
-                        if mod_name not in wave_modules:
-                            wave_modules.append(mod_name)
-                        ev_st = str(ev.get("status") or "success").lower()
-                        ev_payload = ev.get("payload") if isinstance(ev.get("payload"), Mapping) else {}
-                        is_iss = ev_st in ("warning", "error", "failed")
-                        t_ts = int(ev.get("ts") or ended_at)
-                        task_item: dict[str, Any] = {
-                            "taskId": f"mock:{mod_name}:{idx}",
-                            "displayName": mod_name,
-                            "module": mod_name,
-                            "roundIndex": 1,
-                            "startedAt": max(started_at, t_ts - per_task_ms),
-                            "endedAt": t_ts,
-                            "durationMs": per_task_ms,
-                            "outcomeStatus": "degraded" if is_iss else "completed",
-                            "kind": "issue" if is_iss else "action",
-                            "title": str(ev.get("title") or f"{mod_name}执行完成"),
-                            "summary": str(ev.get("desc") or ""),
-                        }
-                        if ev_payload.get("gains"):
-                            task_item["gains"] = list(ev_payload["gains"])
-                        if ev_payload.get("kv"):
-                            task_item["kv"] = list(ev_payload["kv"])
-                        if ev_payload.get("errorReason"):
-                            task_item["errorReason"] = str(ev_payload["errorReason"])
-                        wave_tasks.append(task_item)
-                        if is_iss:
-                            wave_issues.append(
-                                {
-                                    "ts": t_ts,
-                                    "severity": "error" if ev_st in ("error", "failed") else "warning",
-                                    "category": "task_degraded",
-                                    "module": mod_name,
-                                    "title": str(ev.get("title") or f"{mod_name}异常"),
-                                    "detail": str(ev_payload.get("errorReason") or ev.get("desc") or ""),
-                                    "roundIndex": 1,
-                                }
-                            )
                     await self._sink.upsert_wave_log(
                         account_id,
-                        wave_id=f"{epoch}:mock-w{wave_seq}",
-                        epoch=epoch,
-                        wave_no=daily_wave_no,
-                        wake_kind="regular" if wave_seq > 1 else "cold_start",
-                        status="completed_with_issues" if wave_issues else "completed",
-                        started_at=started_at,
-                        ended_at=max(started_at + active_ms, ended_at),
-                        updated_at=max(started_at + active_ms, ended_at),
-                        active_duration_ms=active_ms,
-                        total_duration_ms=active_ms,
-                        wait_duration_ms=0,
-                        hud_gate_duration_ms=0,
-                        rounds_started=1,
-                        yield_count=0,
-                        pause_count=0,
-                        action_count=sum(1 for t in wave_tasks if t["kind"] == "action"),
-                        noop_count=0,
-                        issue_count=len(wave_issues),
-                        modules=wave_modules,
-                        payload={
-                            "reconnectCount": 0,
-                            "hudGateRuns": 1,
-                            "tasks": wave_tasks,
-                            "issues": wave_issues,
-                            "interrupts": [],
-                            "nextState": str(session.get("runStatus") or "running"),
-                            "nextWakeAt": None,
-                            "nextWakeKind": None,
-                        },
+                        **build_mock_wave_kwargs(
+                            epoch=epoch,
+                            wave_seq=wave_seq,
+                            daily_wave_no=daily_wave_no,
+                            gameplay_events=gameplay_evts,
+                            next_state=str(session.get("runStatus") or "running"),
+                        ),
                     )
 
             revision_delta = 0
