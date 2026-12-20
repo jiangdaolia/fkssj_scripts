@@ -34,6 +34,7 @@ import type {
   RoleFormDraft,
   RoleProfile,
   RoleRuntimeFields,
+  SchedulerSummaryPayload,
 } from '../types/console'
 
 export const consoleStore = reactive({
@@ -151,6 +152,22 @@ function applyRoleResponse(updated: RoleProfile) {
   if (index >= 0) consoleStore.roles[index] = updated
 }
 
+function isSameSchedulerSummary(
+  prev: SchedulerSummaryPayload | null | undefined,
+  next: SchedulerSummaryPayload
+): boolean {
+  if (!prev) return false
+  return (
+    prev.queueState === next.queueState &&
+    prev.runningTaskId === next.runningTaskId &&
+    prev.runningDisplayName === next.runningDisplayName &&
+    prev.nextWakeAtMs === next.nextWakeAtMs &&
+    prev.nextWakeKind === next.nextWakeKind &&
+    prev.pausedCount === next.pausedCount &&
+    prev.degradedCount === next.degradedCount
+  )
+}
+
 export function syncRoleSchedulerSummary(
   accountId: number,
   scheduler: SchedulerSnapshotPayload | null | undefined
@@ -158,11 +175,13 @@ export function syncRoleSchedulerSummary(
   const summary = deriveSchedulerSummaryFromSnapshot(scheduler)
   if (!summary) return
   const index = consoleStore.roles.findIndex((role) => role.id === accountId)
-  if (index >= 0) {
-    consoleStore.roles[index] = {
-      ...consoleStore.roles[index],
-      schedulerSummary: summary,
-    }
+  if (index < 0) return
+  if (isSameSchedulerSummary(consoleStore.roles[index].schedulerSummary, summary)) {
+    return
+  }
+  consoleStore.roles[index] = {
+    ...consoleStore.roles[index],
+    schedulerSummary: summary,
   }
 }
 

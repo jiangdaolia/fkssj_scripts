@@ -9,6 +9,8 @@ import {
 import LogDrawer from '../components/logs/LogDrawer.vue'
 import LogModuleCard from '../components/logs/LogModuleCard.vue'
 import { buildFallbackAccountCapabilities } from '../engine/capabilities'
+import { consoleStore, syncRoleSchedulerSummary } from '../stores/consoleStore'
+import { LOG_POLL_FAST_INTERVAL_MS } from '../engine/schedulerOverviewDomain'
 import {
   DEFAULT_LOG_CARD_MODULES,
   LOG_POLL_INTERVAL_MS,
@@ -35,7 +37,14 @@ import {
   toggleCardVisibility,
 } from '../engine/logDrawerDomain'
 import type { RoleProfile } from '../types/console'
-import type { EvtHistoryResponse, EvtStatePayload, ProjectedModuleCard } from '../types/logDrawer'
+import type {
+  EvtHistoryResponse,
+  EvtStatePayload,
+  ProjectedModuleCard,
+  SchedulerSnapshotPayload,
+  WaveLogItem,
+  WaveLogsResponse,
+} from '../types/logDrawer'
 
 vi.mock('ant-design-vue', () => ({
   message: { error: vi.fn(), info: vi.fn(), success: vi.fn() },
@@ -721,7 +730,10 @@ function registerAntStubs(app: App<RenderNode>): void {
       description: props.description,
     })
   )
-  for (const name of ['drawer', 'spin', 'button', 'checkbox']) {
+  app.component('a-button', (props: Record<string, unknown>, { slots }) =>
+    h('button', { class: 'a-button-stub', onClick: props.onClick }, slots.default?.())
+  )
+  for (const name of ['drawer', 'spin', 'checkbox']) {
     app.component(`a-${name}`, (_, { slots }) => h('div', slots.default?.()))
   }
   for (const name of ['select', 'modal', 'input', 'switch']) {
@@ -897,5 +909,340 @@ describe('LogModuleCard 与 LogDrawer 撤手顺延态透传', () => {
       .map((n) => collectText(n))
     expect(tagLabels.filter((label) => label === '启动缓冲 · 等待撤手')).toHaveLength(2)
     expect(tagLabels).not.toContain('在线同步')
+  })
+})
+
+function makeRunningSchedulerSnapshot(
+  overrides: Partial<SchedulerSnapshotPayload> = {}
+): SchedulerSnapshotPayload {
+  return {
+    queueState: 'draining',
+    runningTaskId: 'island.factory:produce',
+    runningDisplayName: '生产建筑排产',
+    nextWakeAtMs: null,
+    nextWakeKind: null,
+    moduleDemandTable: [],
+    tasks: [
+      {
+        taskId: 'island.factory:produce',
+        groupId: 'island.factory',
+        displayName: '生产建筑排产',
+        state: 'running',
+        reason: '',
+        configuredTier: 'P1',
+        effectiveTier: 'P1',
+        waitSummary: '',
+        wakeAtMs: null,
+        canPause: true,
+        canClearDegraded: false,
+      },
+    ],
+    bootstrapTasks: [],
+    ...overrides,
+  }
+}
+
+function makeWaveItem(overrides: Partial<WaveLogItem> = {}): WaveLogItem {
+  return {
+    waveId: 'vision-2:w1',
+    seq: 1,
+    epoch: 'vision-2',
+    waveNo: 1,
+    wakeKind: 'cold_start',
+    status: 'running',
+    startedAt: 30_000,
+    endedAt: null,
+    updatedAt: 32_000,
+    activeDurationMs: 2_000,
+    totalDurationMs: 2_000,
+    waitDurationMs: 0,
+    hudGateDurationMs: 0,
+    roundsStarted: 1,
+    yieldCount: 0,
+    pauseCount: 0,
+    reconnectCount: 0,
+    hudGateRuns: 1,
+    actionCount: 1,
+    noopCount: 0,
+    issueCount: 0,
+    modules: ['工厂'],
+    tasks: [
+      {
+        taskId: 'island.factory:produce',
+        displayName: '生产建筑排产',
+        module: '工厂',
+        roundIndex: 1,
+        startedAt: 30_000,
+        endedAt: 32_000,
+        durationMs: 2_000,
+        outcomeStatus: 'completed',
+        kind: 'action',
+        title: '生产建筑排产完成',
+        summary: '秒产 5 件',
+      },
+    ],
+    issues: [],
+    interrupts: [],
+    ...overrides,
+  }
+}
+
+function makeWaveLogsResp(waves: WaveLogItem[]): WaveLogsResponse {
+  return {
+    success: true,
+    protocol: 2,
+    epoch: 'vision-2',
+    waves,
+    nextCursor: waves.length > 0 ? 'w2:vision-2:30000:1' : null,
+    liveCursor: waves.length > 0 ? 'w2:vision-2:30000:1' : null,
+    hasMore: false,
+    availableFrom: 30_000,
+    summary: {
+      totalWaves: waves.length,
+      issueWaves: 0,
+      runningWaves: waves.filter((w) => w.status === 'running').length,
+      avgActiveDurationMs: 2_000,
+    },
+    modules: [{ module: '工厂', count: waves.length }],
+  }
+}
+
+describe('LogDrawer watcher 防无限重载与按状态推进刷新波次日志', () => {
+  let mounted: App<RenderNode> | undefined
+
+  afterEach(() => {
+    mounted?.unmount()
+    mounted = undefined
+    consoleStore.roles = []
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+  })
+
+  it('打开抽屉挂载响应式 consoleStore.roles 时不会触发 watcher 无限重载，且相同调度摘要不替换角色对象引用', async () => {
+    const scheduler = makeRunningSchedulerSnapshot()
+    const role = makeGraceRole({
+      id: 2,
+      startupGraceWaiting: false,
+      schedulerSummary: null,
+    })
+    consoleStore.roles = [role]
+
+    const evtState: EvtStatePayload = {
+      success: true,
+      protocol: 2,
+      revision: 5,
+      epoch: 'vision-2',
+      online: true,
+      limited: false,
+      stale: false,
+      runStatus: 'running',
+      updatedAt: 32_000,
+      unchanged: false,
+      engineType: 'wechat_vision',
+      capabilities: { 工厂: 'connected', 农田: 'connected' },
+      scheduler,
+      modules: {},
+      startupReadyAtMs: null,
+      startupGraceWaiting: false,
+      serverNowMs: 32_000,
+      yieldReason: null,
+      yieldSource: null,
+      yieldForegroundApp: null,
+    }
+    const historyResp: EvtHistoryResponse = {
+      success: true,
+      protocol: 2,
+      epoch: 'vision-2',
+      events: [],
+      nextCursor: 'v2:vision-2:32000:1',
+      liveCursor: 'v2:vision-2:32000:1',
+      hasMore: false,
+      availableFrom: 30_000,
+      modules: [],
+    }
+    const waveResp = makeWaveLogsResp([makeWaveItem()])
+
+    let evtStateCalls = 0
+    const getEvtStateSpy = vi.spyOn(runtimeLogsApi, 'getEvtState').mockImplementation(() => {
+      evtStateCalls += 1
+      // 防回归死循环演变为 microtask 饥饿卡死测试：超过 5 次即挂起，让断言明确报出调用次数 > 1
+      if (evtStateCalls > 5) {
+        return new Promise<EvtStatePayload>(() => {})
+      }
+      return Promise.resolve(evtState)
+    })
+    const getWaveLogsSpy = vi.spyOn(runtimeLogsApi, 'getWaveLogs').mockResolvedValue(waveResp)
+    const getEvtHistorySpy = vi.spyOn(runtimeLogsApi, 'getEvtHistory').mockResolvedValue(historyResp)
+    vi.spyOn(runtimeLogsApi, 'getCardPrefs').mockResolvedValue({
+      version: 1,
+      order: ['工厂', '农田'],
+      hidden: [],
+    })
+
+    const root = createMemoryNode('root')
+    const app = memoryRenderer.createApp({
+      render: () => h(LogDrawer, { open: true, roleId: 2, roles: consoleStore.roles }),
+    })
+    registerAntStubs(app)
+    app.mount(root)
+    mounted = app
+
+    // 等待多轮 microtask + macrotask，若存在单 getter 数组 watcher 死循环会在毫秒级连发多次重载
+    for (let i = 0; i < 6; i += 1) {
+      await nextTick()
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+
+    expect(getEvtStateSpy).toHaveBeenCalledTimes(1)
+    expect(getWaveLogsSpy).toHaveBeenCalledTimes(1)
+    expect(getEvtHistorySpy).toHaveBeenCalledTimes(1)
+    expect(collectText(root)).toContain('第 1 波')
+    expect(collectText(root)).toContain('生产建筑排产')
+
+    // 相同 scheduler 摘要再次同步时，不构造新对象替换 consoleStore.roles[0]
+    const roleRefAfterInit = consoleStore.roles[0]
+    syncRoleSchedulerSummary(2, makeRunningSchedulerSnapshot())
+    expect(consoleStore.roles[0]).toBe(roleRefAfterInit)
+  })
+
+  it('后续轮询 unchanged=true 时不冗余拉波次日志；revision 推进时原地刷新波次；手动刷新强制拉取波次', async () => {
+    vi.useFakeTimers()
+
+    const scheduler = makeRunningSchedulerSnapshot()
+    const role = makeGraceRole({
+      id: 2,
+      startupGraceWaiting: false,
+      schedulerSummary: null,
+    })
+    consoleStore.roles = [role]
+
+    const baseEvtState: EvtStatePayload = {
+      success: true,
+      protocol: 2,
+      revision: 5,
+      epoch: 'vision-2',
+      online: true,
+      limited: false,
+      stale: false,
+      runStatus: 'running',
+      updatedAt: 32_000,
+      unchanged: false,
+      engineType: 'wechat_vision',
+      capabilities: { 工厂: 'connected', 农田: 'connected' },
+      scheduler,
+      modules: {},
+      startupReadyAtMs: null,
+      startupGraceWaiting: false,
+      serverNowMs: 32_000,
+      yieldReason: null,
+      yieldSource: null,
+      yieldForegroundApp: null,
+    }
+    const historyResp: EvtHistoryResponse = {
+      success: true,
+      protocol: 2,
+      epoch: 'vision-2',
+      events: [],
+      nextCursor: 'v2:vision-2:32000:1',
+      liveCursor: 'v2:vision-2:32000:1',
+      hasMore: false,
+      availableFrom: 30_000,
+      modules: [],
+    }
+    const waveV1 = makeWaveItem()
+    const waveV2 = makeWaveItem({
+      updatedAt: 36_000,
+      activeDurationMs: 6_000,
+      totalDurationMs: 6_000,
+      actionCount: 2,
+      modules: ['工厂', '农田'],
+      tasks: [
+        ...waveV1.tasks,
+        {
+          taskId: 'island.farm:replant',
+          displayName: '农田补种',
+          module: '农田',
+          roundIndex: 1,
+          startedAt: 33_000,
+          endedAt: 36_000,
+          durationMs: 3_000,
+          outcomeStatus: 'completed',
+          kind: 'action',
+          title: '农田补种完成',
+          summary: '播种小麦 6 块',
+        },
+      ],
+    })
+
+    const getEvtStateSpy = vi
+      .spyOn(runtimeLogsApi, 'getEvtState')
+      .mockResolvedValueOnce(baseEvtState)
+      .mockResolvedValueOnce({ ...baseEvtState, revision: 5, unchanged: true, modules: {} })
+      .mockResolvedValueOnce({
+        ...baseEvtState,
+        revision: 6,
+        unchanged: false,
+        updatedAt: 36_000,
+        serverNowMs: 36_000,
+      })
+      .mockResolvedValueOnce({ ...baseEvtState, revision: 6, unchanged: true, modules: {} })
+
+    const getWaveLogsSpy = vi
+      .spyOn(runtimeLogsApi, 'getWaveLogs')
+      .mockResolvedValueOnce(makeWaveLogsResp([waveV1]))
+      .mockResolvedValueOnce(makeWaveLogsResp([waveV2]))
+      .mockResolvedValueOnce(makeWaveLogsResp([waveV2]))
+
+    const getEvtHistorySpy = vi.spyOn(runtimeLogsApi, 'getEvtHistory').mockResolvedValue(historyResp)
+    vi.spyOn(runtimeLogsApi, 'getCardPrefs').mockResolvedValue({
+      version: 1,
+      order: ['工厂', '农田'],
+      hidden: [],
+    })
+
+    const root = createMemoryNode('root')
+    const app = memoryRenderer.createApp({
+      render: () => h(LogDrawer, { open: true, roleId: 2, roles: consoleStore.roles }),
+    })
+    registerAntStubs(app)
+    app.mount(root)
+    mounted = app
+
+    // 1. 初始加载完成后：各调用 1 次，展示初始波次
+    await vi.advanceTimersByTimeAsync(0)
+    await nextTick()
+    expect(getEvtStateSpy).toHaveBeenCalledTimes(1)
+    expect(getWaveLogsSpy).toHaveBeenCalledTimes(1)
+    expect(getEvtHistorySpy).toHaveBeenCalledTimes(1)
+    expect(collectText(root)).toContain('第 1 波')
+
+    // 2. 下一轮自动轮询返回 unchanged=true：不冗余请求 getWaveLogs 与 getEvtHistory
+    await vi.advanceTimersByTimeAsync(LOG_POLL_FAST_INTERVAL_MS)
+    await nextTick()
+    expect(getEvtStateSpy).toHaveBeenCalledTimes(2)
+    expect(getWaveLogsSpy).toHaveBeenCalledTimes(1)
+    expect(getEvtHistorySpy).toHaveBeenCalledTimes(1)
+    expect(collectText(root)).toContain('第 1 波')
+
+    // 3. 下一轮自动轮询 revision 推进（unchanged=false，模块完成）：触发 1 次 getWaveLogs 原地刷新且不把波次数清零
+    await vi.advanceTimersByTimeAsync(LOG_POLL_FAST_INTERVAL_MS)
+    await nextTick()
+    expect(getEvtStateSpy).toHaveBeenCalledTimes(3)
+    expect(getWaveLogsSpy).toHaveBeenCalledTimes(2)
+    expect(getEvtHistorySpy).toHaveBeenCalledTimes(2)
+    expect(collectText(root)).toContain('第 1 波')
+    expect(collectText(root)).toContain('农田补种')
+
+    // 4. 点击「立即刷新」按钮：即使 evt-state 返回 unchanged=true，仍强制拉取一次波次日志
+    const refreshBtn = collectNodes(root).find(
+      (node) => node.props.class === 'a-button-stub' && collectText(node) === '立即刷新'
+    )
+    expect(refreshBtn).toBeDefined()
+    const onClick = refreshBtn!.props.onClick as (() => Promise<void> | void) | undefined
+    expect(typeof onClick).toBe('function')
+    await onClick!()
+    await nextTick()
+    expect(getEvtStateSpy).toHaveBeenCalledTimes(4)
+    expect(getWaveLogsSpy).toHaveBeenCalledTimes(3)
   })
 })

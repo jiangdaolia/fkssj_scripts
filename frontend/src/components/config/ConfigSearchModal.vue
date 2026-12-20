@@ -37,7 +37,7 @@ const keyword = ref('')
 const localOnlyImplemented = ref<boolean>(Boolean(props.onlyImplemented))
 
 watch(
-  () => [props.open, props.onlyImplemented] as const,
+  [() => props.open, () => props.onlyImplemented],
   ([isOpen, parentOnly]) => {
     if (isOpen || parentOnly !== undefined) {
       localOnlyImplemented.value = Boolean(parentOnly)

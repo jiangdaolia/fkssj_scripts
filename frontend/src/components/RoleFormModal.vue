@@ -105,10 +105,11 @@ function clearCountdownTimer() {
 }
 
 watch(
-  () => [props.deleteOpen, props.deletingRole] as const,
-  ([isOpen, role]) => {
+  [() => props.deleteOpen, () => props.deletingRole?.id],
+  ([isOpen, roleId]) => {
     clearCountdownTimer()
-    if (!isOpen || !role) return
+    const role = props.deletingRole
+    if (!isOpen || !roleId || !role) return
     deleteGuard.value = createDeleteGuardState(role)
     if (deleteGuard.value.requiresCountdown) {
       countdownTimer = window.setInterval(() => {

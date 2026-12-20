@@ -389,7 +389,9 @@ async function loadFullRoleSnapshotAndHeadHistory(accountId: number): Promise<vo
   }
 }
 
-async function pollDualChannelsIncremental(): Promise<void> {
+async function pollDualChannelsIncremental(options?: {
+  forceWaveRefresh?: boolean
+}): Promise<void> {
   const role = activeRole.value
   if (!props.open || !role) return
   const accountId = role.id
@@ -406,6 +408,15 @@ async function pollDualChannelsIncremental(): Promise<void> {
 
     const epochReset = Boolean(prevEpoch && statePayload.epoch && prevEpoch !== statePayload.epoch)
     applySnapshot(statePayload, Date.now())
+
+    if (
+      !options?.forceWaveRefresh &&
+      statePayload.unchanged &&
+      !epochReset &&
+      Boolean(eventStream.value.liveCursor)
+    ) {
+      return
+    }
 
     const modFilter = resolveHistoryModuleParam()
     const waveRefreshPromise = runtimeLogsApi
@@ -431,12 +442,15 @@ async function pollDualChannelsIncremental(): Promise<void> {
       if (token !== activeLoadToken) return
       eventStream.value = applyInitialOrResetHistoryPage(eventStream.value, freshHist, modFilter)
       if (freshWaves) {
-        waveStream.value = applyInitialOrResetWavePage(
-          waveStream.value,
-          freshWaves,
-          modFilter,
-          issuesOnlyFilter.value
-        )
+        waveStream.value =
+          epochReset || !waveStream.value.epoch
+            ? applyInitialOrResetWavePage(
+                waveStream.value,
+                freshWaves,
+                modFilter,
+                issuesOnlyFilter.value
+              )
+            : applyRefreshedWaveHeadPage(waveStream.value, freshWaves, isWaveListAtTop.value)
       }
       return
     }
@@ -635,7 +649,7 @@ function handleSwitchRole(nextRoleId: number) {
 }
 
 async function handleManualRefresh() {
-  await pollDualChannelsIncremental()
+  await pollDualChannelsIncremental({ forceWaveRefresh: true })
   if (isWaveListAtTop.value && waveStream.value.bufferedWaves.length > 0) {
     waveStream.value = flushBufferedWavesToTop(waveStream.value)
   }
@@ -685,7 +699,7 @@ function stopTimersAndListeners() {
 }
 
 watch(
-  () => [props.open, activeRole.value?.id] as const,
+  [() => props.open, () => activeRole.value?.id],
   ([isOpen, roleId]) => {
     if (!isOpen || !roleId) {
       stopTimersAndListeners()
