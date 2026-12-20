@@ -1562,3 +1562,73 @@ def test_pan_to_museum_building_invalidates_stage1_camera_reset_cache() -> None:
     assert harness.ctx.get_module_output(_STAGE1_CAMERA_RESET_KEY) is False
     assert harness.ctx.get_module_output(_FARM_CAMERA_PAN_DONE_KEY) is False
 
+
+def test_museum_building_anchor_uses_open_sign_offset_and_avoids_forbidden_zones() -> None:
+    """实机仅识出相邻黄船 OPEN 招牌时自动偏移锁定博物馆核心，且全部默认/备选/推导点击点零重叠 10 类黑名单。"""
+    from backend.engine.modules.island._museum_vision import (
+        MUSEUM_BUILDING_DEFAULT_PT,
+        MUSEUM_BUILDING_FALLBACK_PTS,
+        locate_museum_building_click_point,
+    )
+    from backend.vision.templates import VisionTemplateStore
+
+    zones = VisionTemplateStore().calibration.forbidden_zones
+
+    class _OpenOnlyVision:
+        def ocr_roi(
+            self,
+            _img: np.ndarray,
+            _roi: tuple[int, int, int, int],
+            *,
+            roi_name: str = "",
+            **_kw: Any,
+        ) -> list[OcrLine]:
+            if roi_name == "museum_building_sign":
+                # 模拟实机：手绘 MUSEUM 被误识为 Masne，黄船 OPEN 稳定检出（ROI 相对坐标）
+                return [
+                    OcrLine("OPEN", 0.99, (102, 78, 244, 146)),
+                    OcrLine("Masne", 0.50, (352, 498, 370, 570)),
+                ]
+            return []
+
+    class _Ports:
+        vision = _OpenOnlyVision()
+
+    class _Ctx:
+        ports = _Ports()
+
+    frame = CapturedFrame(
+        frame_bgr=np.zeros((1674, 894, 3), dtype=np.uint8),
+        timestamp_s=0.0,
+        frame_id="open_sign_test",
+    )
+    pt = locate_museum_building_click_point(_Ctx(), frame)  # type: ignore[arg-type]
+    # OPEN 绝对中心 = (120 + 173, 340 + 112) = (293, 452) -> + (272, 318) = (565, 770)
+    assert 550.0 <= pt[0] <= 580.0
+    assert 755.0 <= pt[1] <= 785.0
+
+    for cand in (MUSEUM_BUILDING_DEFAULT_PT, *MUSEUM_BUILDING_FALLBACK_PTS, pt):
+        for z in zones:
+            in_zone = z.x1 <= cand[0] <= z.x2 and z.y1 <= cand[1] <= z.y2
+            assert not in_zone, f"博物馆点击点 {cand} 落入黑名单 {z.name} ({z})"
+
+
+def test_museum_and_homeland_use_strictly_separate_entry_shortcuts() -> None:
+    """守卫契约：博物馆探宝与家园工坊必须使用各自独立的左侧快捷入口，绝不共用同一入口坐标。"""
+    from backend.engine.modules.island._homeland_nav import (
+        PAN_TO_COMMAND_CENTER_END,
+        PAN_TO_COMMAND_CENTER_START,
+    )
+    from backend.engine.modules.island._museum_vision import (
+        MUSEUM_PAN_END_PT,
+        MUSEUM_PAN_START_PT,
+    )
+    from backend.engine.modules.island._resident_vision import RESIDENT_SHORTCUT_PT
+    from backend.engine.modules.island._supply_helpers import EQUIP_SHORTCUT_PT
+
+    # 博物馆走装备厂复位 (65, 895)，家园工坊走居民需求复位 (65, 1125)，两入口纵向间距 > 200px
+    assert abs(EQUIP_SHORTCUT_PT[1] - RESIDENT_SHORTCUT_PT[1]) >= 200.0
+    # 博物馆向南偏东拖屏（dy < 0），家园工坊向东北拖屏（dy > 0），两模块平移方向相反、互不干扰
+    assert MUSEUM_PAN_END_PT[1] < MUSEUM_PAN_START_PT[1]
+    assert PAN_TO_COMMAND_CENTER_END[1] > PAN_TO_COMMAND_CENTER_START[1]
+
