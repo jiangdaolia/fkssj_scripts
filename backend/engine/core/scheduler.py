@@ -31,6 +31,7 @@ from backend.engine.core.contracts import (
     TaskState,
     WaitingReason,
 )
+from backend.engine.core.demand_table import ModuleDemandTable
 from backend.engine.core.executor import TaskPipelineConfig, TaskPipelineExecutor
 from backend.engine.core.fact_store import (
     FACT_HUD_BASIC_MATERIALS,
@@ -291,6 +292,7 @@ class TaskScheduler:
         *,
         registry: ModuleRegistry,
         ledger: Any = None,
+        demand_table: ModuleDemandTable | None = None,
         fact_store: FactStore | None = None,
         executor: TaskPipelineExecutor | None = None,
         clock_fn: Callable[[], int] | None = None,
@@ -302,6 +304,7 @@ class TaskScheduler:
     ) -> None:
         self._registry = registry
         self._ledger: Any = None
+        self._demand_table: ModuleDemandTable | None = demand_table
         self._rewarded_ad_ledger: Any = rewarded_ad_ledger
         self._group_wakeup_resolver = group_wakeup_resolver
         self._fact_store: FactStore = (
@@ -343,6 +346,24 @@ class TaskScheduler:
     @property
     def ledger(self) -> Any:
         return self._ledger
+
+    @property
+    def demand_table(self) -> ModuleDemandTable | None:
+        return self._demand_table
+
+    def bind_demand_table(self, demand_table: ModuleDemandTable | None) -> None:
+        self._demand_table = demand_table
+
+    def _resolve_demand_table(
+        self, ctx: CycleContext | None = None
+    ) -> ModuleDemandTable | None:
+        if self._demand_table is not None:
+            return self._demand_table
+        if ctx is not None and ctx.demand_table is not None:
+            return ctx.demand_table
+        if self._ledger is not None:
+            return getattr(self._ledger, "demand_table", None)
+        return None
 
     @property
     def fact_store(self) -> FactStore:
@@ -407,6 +428,10 @@ class TaskScheduler:
         self._ledger = ledger
         if self._ledger is not None and hasattr(self._ledger, "bind_scheduler"):
             self._ledger.bind_scheduler(self)
+        if self._demand_table is None and self._ledger is not None:
+            bound_dt = getattr(self._ledger, "demand_table", None)
+            if isinstance(bound_dt, ModuleDemandTable):
+                self._demand_table = bound_dt
 
     @property
     def ledger_freshness(self) -> str:
@@ -1056,15 +1081,18 @@ class TaskScheduler:
             )
 
         reactivate_set = {str(x).strip() for x in reactivate_cycle_ids if str(x).strip()}
+        demand_table = self._resolve_demand_table(ctx)
+        module_has_enabled: dict[str, bool] = {}
 
         for reg_idx, tdesc in enumerate(self._registry.all_tasks()):
             mod = self._registry.module_for_task(tdesc.task_id)
             if mod is None:
                 continue
+            mod_id = mod.descriptor.module_id
             if (
                 self._cycle_loop_policy is not None
                 and not self._cycle_loop_policy.is_task_allowed(
-                    mod.descriptor.module_id, tdesc.task_id
+                    mod_id, tdesc.task_id
                 )
             ):
                 elig = TaskEligibility.disabled("cycle_loop_policy_excluded")
@@ -1073,6 +1101,9 @@ class TaskScheduler:
             existing = self._slots.get(tdesc.task_id)
 
             if elig.status is TaskEligibilityStatus.DISABLED:
+                module_has_enabled.setdefault(mod_id, False)
+                if demand_table is not None:
+                    demand_table.clear_source(tdesc.task_id)
                 if existing is not None:
                     self._revoke_task_from_ledger(tdesc.task_id)
                     if existing.is_running:
@@ -1081,6 +1112,8 @@ class TaskScheduler:
                     else:
                         self._slots.pop(tdesc.task_id, None)
                 continue
+
+            module_has_enabled[mod_id] = True
 
             if existing is None:
                 slot = _TaskSlot(
@@ -1152,6 +1185,15 @@ class TaskScheduler:
                     existing.wake_at_ms = elig.wake_at_ms
                     existing.persistent_schedule = elig.persistent_schedule
 
+        if demand_table is not None:
+            for mod_id, has_enabled in module_has_enabled.items():
+                if not has_enabled:
+                    demand_table.clear_module(mod_id)
+            for slot in self._slots.values():
+                if slot.manual_paused or slot.degraded:
+                    demand_table.clear_source(slot.descriptor.task_id)
+            demand_table.prune_for_projection(ctx.projection)
+
         if self._ledger is not None:
             self._ledger.recompute()
         self.sync_waiting_state_from_ledger(now_ms)
@@ -1204,6 +1246,10 @@ class TaskScheduler:
             ad_ledger.reset_for_day(new_day_key)
         if ctx is not None:
             ctx.degradation.reset_for_day(new_day_key)
+        demand_table = self._resolve_demand_table(ctx)
+        if demand_table is not None:
+            demand_table.clear_all()
+            demand_table.ensure_day_key(new_day_key)
         for slot in self._slots.values():
             changed_to_ready = False
             if slot.finish_scope is FinishScope.DAILY and slot.finished_day_key != new_day_key:
@@ -1363,6 +1409,10 @@ class TaskScheduler:
         self._armed_post_triggers.clear()
 
         self.mark_ledger_stale(clear_demands=True)
+        if clear_ephemeral_schedules:
+            demand_table = self._resolve_demand_table(ctx)
+            if demand_table is not None:
+                demand_table.clear_all()
         self._fact_store.invalidate_scope(FactScope.WAVE)
         independent = self._is_independent_loop_mode()
         for slot in self._slots.values():
@@ -1485,9 +1535,14 @@ class TaskScheduler:
             for t in matched_descriptors:
                 self._paused_targets.discard(t.task_id)
 
+        demand_table = self._resolve_demand_table()
+        if pause_flag and demand_table is not None:
+            demand_table.clear_source(group_key)
         affected_ids: list[str] = []
         for t in matched_descriptors:
             affected_ids.append(t.task_id)
+            if pause_flag and demand_table is not None:
+                demand_table.clear_source(t.task_id)
             slot = self._slots.get(t.task_id)
             if slot is None:
                 continue
@@ -1568,6 +1623,9 @@ class TaskScheduler:
             if slot.is_running:
                 slot.force_exit_running = True
 
+        demand_table = self._resolve_demand_table(ctx)
+        if demand_table is not None:
+            demand_table.clear_source(clean_id)
         self._revoke_task_from_ledger(clean_id)
         self.sync_waiting_state_from_ledger(ts)
         self._sync_fact_dependencies(ts)

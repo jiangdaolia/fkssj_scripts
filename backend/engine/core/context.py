@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Mapping
 
 from backend.engine.core.contracts import EligibilityView
+from backend.engine.core.demand_table import ModuleDemandTable
 from backend.engine.mock_engine import format_shanghai_day
 from backend.engine.protocol import EngineSink
 from backend.engine.recipe_dag import DEFAULT_RECIPE_CATALOG, RecipeNode
@@ -197,6 +198,7 @@ class CycleContext:
     # 扁平化单核调度双通道账本与协作软抢占钩子
     current_task_id: str | None = None
     ledger: Any = None
+    demand_table: ModuleDemandTable | None = None
     fact_store: Any = None
     # 共享工厂进度账本（ADR-0016）：磁盘存储句柄与当前角色内存态
     factory_progress_store: Any = None
@@ -239,6 +241,7 @@ class CycleContext:
         registered_module_ids: Iterable[str] = (),
         clock_fn: Callable[[], int] | None = None,
         ledger: Any = None,
+        demand_table: ModuleDemandTable | None = None,
         fact_store: Any = None,
         factory_progress_store: Any = None,
         factory_progress_state: Any = None,
@@ -288,6 +291,7 @@ class CycleContext:
             next_wake_max_at=next_wake_max_at,
             next_wake_at=next_wake_at,
             ledger=ledger,
+            demand_table=demand_table,
             fact_store=fact_store,
             factory_progress_store=factory_progress_store,
             factory_progress_state=factory_progress_state,
@@ -625,6 +629,7 @@ class TaskExecutionContext:
     # 双通道共享状态与持久化缓存
     fact_store: Any = None
     ledger: Any = None
+    demand_table: ModuleDemandTable | None = None
     daily_ledger: dict[str, Any] = field(default_factory=dict)
     runtime_state: dict[str, Any] = field(default_factory=dict)
     pending_redeem_codes: tuple[dict[str, Any], ...] = ()
@@ -665,6 +670,7 @@ class TaskExecutionContext:
         safety: SafetyRuntime | None = None,
         fact_store: Any = None,
         ledger: Any = None,
+        demand_table: ModuleDemandTable | None = None,
         tuning: ExecutionTuningConfig | None = None,
         daily_ledger: Mapping[str, Any] | None = None,
         runtime_state: Mapping[str, Any] | None = None,
@@ -707,6 +713,7 @@ class TaskExecutionContext:
             now_ms_override=int(now_ms) if (now_ms is not None and ports is None and clock_fn is None) else None,
             fact_store=fact_store,
             ledger=ledger,
+            demand_table=demand_table,
             daily_ledger=dict(daily_ledger or {}),
             runtime_state=dict(runtime_state or {}),
             pending_redeem_codes=tuple(dict(c) for c in pending_redeem_codes),
@@ -748,6 +755,7 @@ class TaskExecutionContext:
             now_ms_override=cycle_ctx.now_ms_override,
             fact_store=cycle_ctx.fact_store,
             ledger=cycle_ctx.ledger,
+            demand_table=cycle_ctx.demand_table,
             daily_ledger=cycle_ctx.daily_ledger,
             runtime_state=cycle_ctx.runtime_state,
             pending_redeem_codes=cycle_ctx.pending_redeem_codes,

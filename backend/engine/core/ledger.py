@@ -7,6 +7,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, Sequence
 
 from backend.engine.core.contracts import PriorityTier, TaskDescriptor, TaskRole
+from backend.engine.core.demand_table import ModuleDemandTable
 from backend.engine.core.registry import ModuleRegistry
 from backend.engine.recipe_dag import (
     DEFAULT_RECIPE_CATALOG,
@@ -104,6 +105,7 @@ class SharedResourceLedger:
         desired_config: Mapping[str, Any] | None = None,
         recipes: Mapping[str, RecipeNode] | None = None,
         degradation: EpochDegradationRegistry | None = None,
+        demand_table: ModuleDemandTable | None = None,
     ) -> None:
         self._registry = registry
         self._projection = projection
@@ -112,6 +114,7 @@ class SharedResourceLedger:
             DEFAULT_RECIPE_CATALOG if recipes is None else recipes
         )
         self._degradation = degradation
+        self._demand_table: ModuleDemandTable | None = demand_table
         self._scheduler: TaskScheduler | None = None
         self._factory_progress_consumer: Callable[[Mapping[str, int]], None] | None = None
 
@@ -188,6 +191,26 @@ class SharedResourceLedger:
     def item_block_reasons(self) -> dict[str, str]:
         return {k: v.value for k, v in self._item_block_reasons.items()}
 
+    @property
+    def demand_table(self) -> ModuleDemandTable | None:
+        return self._demand_table
+
+    def bind_demand_table(self, demand_table: ModuleDemandTable | None) -> None:
+        """绑定过渡期被动模块需求表以启用单向镜像桥接（ADR-0027 Expand 阶段）。"""
+        self._demand_table = demand_table
+
+    def _mirror_declaration_to_demand_table(self, decl: _TaskDemandDeclaration) -> None:
+        if self._demand_table is None:
+            return
+        mod = self._registry.module_for_task(decl.task_id)
+        mod_id = mod.descriptor.module_id if mod is not None else None
+        self._demand_table.set_demands_from_mirror(
+            decl.task_id,
+            decl.demands,
+            demand_source=decl.demand_source,
+            module_id=mod_id,
+        )
+
     def bind_scheduler(self, scheduler: TaskScheduler | None) -> None:
         self._scheduler = scheduler
 
@@ -225,6 +248,8 @@ class SharedResourceLedger:
         self._long_queued_items.clear()
         if clear_demands:
             self._declarations.clear()
+            if self._demand_table is not None:
+                self._demand_table.clear_mirrored_entries()
         self.recompute()
 
     def is_stock_observed(self, item: str) -> bool:
@@ -243,6 +268,7 @@ class SharedResourceLedger:
             pos_delta = decl.unobserved_positive_deltas.pop(item, 0)
             initial_owned = max(0, safe_owned - max(0, int(pos_delta)))
             decl.demands[item] = initial_owned + deficit
+            self._mirror_declaration_to_demand_table(decl)
             calibrated = True
         return calibrated
 
@@ -575,7 +601,7 @@ class SharedResourceLedger:
 
         self._decl_counter += 1
         self._no_progress_tasks.discard(clean_tid)
-        self._declarations[clean_tid] = _TaskDemandDeclaration(
+        decl = _TaskDemandDeclaration(
             task_id=clean_tid,
             demand_source=tdesc.demand_source,
             demands=cleaned_demands,
@@ -589,6 +615,8 @@ class SharedResourceLedger:
             pending_baseline_deficits=dict(pending_baseline_deficits or {}),
             unobserved_positive_deltas={},
         )
+        self._declarations[clean_tid] = decl
+        self._mirror_declaration_to_demand_table(decl)
         return self.recompute()
 
     def set_task_demands(
@@ -715,6 +743,8 @@ class SharedResourceLedger:
         clean_tid = str(task_id or "").strip()
         self._no_progress_tasks.discard(clean_tid)
         self._declarations.pop(clean_tid, None)
+        if self._demand_table is not None:
+            self._demand_table.clear_source_from_mirror(clean_tid)
         return self.recompute()
 
     def _resolve_task_own_tier(
