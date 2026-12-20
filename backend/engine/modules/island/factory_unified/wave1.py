@@ -51,6 +51,30 @@ def _fac_module() -> Any:
     return fac
 
 
+def _merge_unlocked_building_items(
+    runtime: UnifiedProduceRuntime,
+    official_name: str,
+    observed_unlocked: Sequence[str] | set[str],
+    *,
+    replace_existing: bool,
+) -> None:
+    """同步建筑已解锁物品集合：全扫时覆盖刷新，仅首屏采样时与既有集合并集防丢第 3 行。"""
+    if replace_existing:
+        merged = set(observed_unlocked)
+    else:
+        merged = (
+            set(runtime.unlocked_by_building.get(official_name, ()))
+            | set(
+                runtime.state.daily.unlocked_items_by_building.get(official_name, ())
+            )
+            | set(observed_unlocked)
+        )
+    runtime.unlocked_by_building[official_name] = merged
+    runtime.state.daily.unlocked_items_by_building[official_name] = tuple(
+        sorted(merged)
+    )
+
+
 def _service_special_building_wave1(
     runtime: UnifiedProduceRuntime,
     navigator: _FactoryRingNavigator,
@@ -102,21 +126,11 @@ def _service_special_building_wave1(
         if bldg_unlocked and (
             sp_templates or official_name not in runtime.unlocked_by_building
         ):
-            if need_inspect_sp:
-                merged_sp_unlocked = set(bldg_unlocked)
-            else:
-                merged_sp_unlocked = (
-                    set(runtime.unlocked_by_building.get(official_name, ()))
-                    | set(
-                        runtime.state.daily.unlocked_items_by_building.get(
-                            official_name, ()
-                        )
-                    )
-                    | set(bldg_unlocked)
-                )
-            runtime.unlocked_by_building[official_name] = merged_sp_unlocked
-            runtime.state.daily.unlocked_items_by_building[official_name] = tuple(
-                sorted(merged_sp_unlocked)
+            _merge_unlocked_building_items(
+                runtime,
+                official_name,
+                bldg_unlocked,
+                replace_existing=need_inspect_sp,
             )
         runtime.record_building_stock_snapshot(
             official_name, obs_bldg_stock, obs_bldg_cap
@@ -467,21 +481,11 @@ async def run_wave1_ring_and_instant_convergence(
         if bldg_unlocked and (
             templates or official_name not in runtime.unlocked_by_building
         ):
-            if need_inspect_cells:
-                merged_reg_unlocked = set(bldg_unlocked)
-            else:
-                merged_reg_unlocked = (
-                    set(runtime.unlocked_by_building.get(official_name, ()))
-                    | set(
-                        runtime.state.daily.unlocked_items_by_building.get(
-                            official_name, ()
-                        )
-                    )
-                    | set(bldg_unlocked)
-                )
-            runtime.unlocked_by_building[official_name] = merged_reg_unlocked
-            runtime.state.daily.unlocked_items_by_building[official_name] = tuple(
-                sorted(merged_reg_unlocked)
+            _merge_unlocked_building_items(
+                runtime,
+                official_name,
+                bldg_unlocked,
+                replace_existing=need_inspect_cells,
             )
         _snapshot_regular_building_stock(
             runtime, official_name, bldg_ordered, bldg_stock_obs, bldg_stock_cap_obs

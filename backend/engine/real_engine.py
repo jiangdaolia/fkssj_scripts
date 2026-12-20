@@ -2537,8 +2537,12 @@ class RealExecutionEngine:
 
         # 手工解除主动补采子任务降级时，同步清零该子场景本会话内的自动偶发连败计数
         if session.modular_ctx is not None:
+            from backend.engine.modules.island.gather import (
+                GATHER_AUTO_CONSECUTIVE_FAILURES_KEY,
+            )
+
             gather_failures = session.modular_ctx.get_output(
-                "island.gather:_auto_consecutive_failures"
+                GATHER_AUTO_CONSECUTIVE_FAILURES_KEY
             )
             if isinstance(gather_failures, dict):
                 for cleared_tid in cleared_list:

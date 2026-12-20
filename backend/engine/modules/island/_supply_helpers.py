@@ -330,6 +330,11 @@ def _build_unambiguous_factory_2char_prefixes() -> dict[str, str]:
 _UNAMBIGUOUS_FACTORY_2CHAR_PREFIXES: dict[str, str] = (
     _build_unambiguous_factory_2char_prefixes()
 )
+# 实机 macOS Vision OCR 高频 2 字形近误识白名单（仅在显式识别到等级后生效，避免开放 2 字通配编辑距离误判）
+_FACTORY_TITLE_2CHAR_OCR_ALIASES: dict[str, str] = {
+    "选神": "选种厂",
+    "选钟": "选种厂",
+}
 
 
 def _clean_factory_title_noise(text: str) -> str:
@@ -338,7 +343,7 @@ def _clean_factory_title_noise(text: str) -> str:
 
 
 def _match_factory_title_token(clean_tok: str) -> str | None:
-    """按精确正式/简称 -> 无歧义 2 字前缀精确命中 -> 3+ 字编辑距离 <= 1 唯一容错顺序匹配单个已清洗词。"""
+    """按精确正式/简称 -> 无歧义 2 字前缀精确命中 -> 2 字实机形近白名单 -> 3+ 字编辑距离 <= 1 唯一容错顺序匹配。"""
     if len(clean_tok) < 2:
         return None
     tok_official = normalize_factory_to_official(clean_tok)
@@ -347,6 +352,9 @@ def _match_factory_title_token(clean_tok: str) -> str | None:
     prefix_hit = _UNAMBIGUOUS_FACTORY_2CHAR_PREFIXES.get(clean_tok)
     if prefix_hit is not None:
         return prefix_hit
+    alias_hit = _FACTORY_TITLE_2CHAR_OCR_ALIASES.get(clean_tok)
+    if alias_hit is not None:
+        return alias_hit
     if len(clean_tok) >= 3:
         tok_cands = [
             cand
