@@ -2849,6 +2849,327 @@ def test_homeland_batch_refreshes_board_and_empty_count_after_learning_before_pl
     assert sim.taps_on_board == [(2, 2)]
 
 
+def test_homeland_batch_retries_stamina_ocr_on_transient_none_and_completes_order(
+    tmp_path: Path,
+) -> None:
+    """场景 A：干净在场态下首帧体力 OCR 瞬时漏读返回 None，重试截帧 OCR 命中 70 后继续连点、合并与交单，绝不提前退出。"""
+    from backend.engine.modules.island._homeland_batch import (
+        HomelandBatchTimings,
+        run_homeland_workshop_batch_phase,
+    )
+    from backend.engine.modules.island.homeland import HomelandWorkshopSettings
+
+    assert HomelandBatchTimings().stamina_retry_delay_s == pytest.approx(0.25)
+
+    icon_store = HomelandIconStore(override_dir=tmp_path / "stamina_retry_a_overrides")
+    tpl_store = VisionTemplateStore(override_dir=tmp_path / "stamina_retry_a_tpl")
+    sim = HomelandE2ESimulator(
+        icon_store=icon_store,
+        board={
+            (4, 3): SimCell(kind="PRODUCER", name="咸鱼风干机", level=5, spawn_chain="fish_main"),
+        },
+        orders=[SimOrder(tray_index=0, items=[("生鱼片", 2)], reward=20)],
+        stamina=70,
+        coins=100,
+    )
+    sim.screen = "workshop"
+
+    harness = build_contract_offline_context(
+        frames=[("init", synthesize_clean_hud_frame(tpl_store))],
+        registry=ModuleRegistry([]),
+        template_store=tpl_store,
+    )
+    harness.ctx.post_click_settle_s = 0.0
+    sim.attach(harness)
+
+    orig_resolver = harness.bundle.ocr._resolver
+    stamina_calls: list[tuple[str | None, list[str]]] = []
+    coins_calls: list[tuple[str | None, list[str]]] = []
+
+    def _flaky_first_stamina_ocr(
+        roi_bgr: np.ndarray,
+        frame_id: str | None,
+        roi_name: str | None,
+        roi: tuple[int, int, int, int] | None,
+    ) -> list[OcrLine]:
+        if roi_name == "homeland_stamina":
+            if len(stamina_calls) == 0:
+                stamina_calls.append((frame_id, []))
+                return []
+            lines = orig_resolver(roi_bgr, frame_id, roi_name, roi)
+            stamina_calls.append((frame_id, [ln.text for ln in lines]))
+            return lines
+        if roi_name == "homeland_coins":
+            if len(coins_calls) == 0:
+                coins_calls.append((frame_id, []))
+                return []
+            lines = orig_resolver(roi_bgr, frame_id, roi_name, roi)
+            coins_calls.append((frame_id, [ln.text for ln in lines]))
+            return lines
+        return orig_resolver(roi_bgr, frame_id, roi_name, roi)
+
+    harness.bundle.ocr._resolver = _flaky_first_stamina_ocr
+
+    initial_frame = harness.bundle.ports.window.capture_frame()
+    res = asyncio.run(
+        run_homeland_workshop_batch_phase(
+            harness.ctx,
+            frame=initial_frame,
+            settings=HomelandWorkshopSettings(
+                enabled=True,
+                auto_compose=True,
+                submit_orders=True,
+                stamina_reserve=0,
+            ),
+            icon_store=icon_store,
+            timings=HomelandBatchTimings(
+                burst_tap_interval_s=0.0,
+                burst_settle_s=0.0,
+                drag_duration_s=0.0,
+                drag_gap_s=0.0,
+                merge_wave_settle_s=0.0,
+                order_submit_settle_s=0.0,
+                flying_coins_retry_s=0.0,
+                stamina_retry_delay_s=0.0,
+                max_iterations=15,
+            ),
+        )
+    )
+
+    assert len(stamina_calls) >= 2
+    assert stamina_calls[0][1] == []
+    assert stamina_calls[1][0] != stamina_calls[0][0], "重试 OCR 必须基于重新截帧的新画面"
+    assert stamina_calls[1][1] == ["70"]
+    assert len(coins_calls) >= 2 and coins_calls[1][0] == stamina_calls[1][0] and coins_calls[1][1] == ["100"]
+    assert res.completed_cleanly is True
+    assert sim.taps_on_board
+    assert sim.orders_submitted_count == 1
+    assert sim.coins == 120
+    assert int(res.metrics["ordersSubmitted"]) == 1
+
+
+def test_homeland_batch_falls_back_to_latest_stamina_when_retry_also_returns_none(
+    tmp_path: Path,
+) -> None:
+    """场景 B：前序帧已读出 stamina=70，随后某轮首次与重试 OCR 均返回 None 时回退使用 latest_stamina=70 不提前退出；从未读出过则保持 None。"""
+    from backend.engine.modules.island._homeland_batch import (
+        HomelandBatchTimings,
+        _BatchRunState,
+        _build_solver_state,
+        run_homeland_workshop_batch_phase,
+    )
+    from backend.engine.modules.island._homeland_vision import (
+        WorkshopFrameSnapshot,
+        WorkshopModalState,
+    )
+    from backend.engine.modules.island.homeland import HomelandWorkshopSettings
+
+    icon_store = HomelandIconStore(override_dir=tmp_path / "stamina_fallback_b_overrides")
+    tpl_store = VisionTemplateStore(override_dir=tmp_path / "stamina_fallback_b_tpl")
+    # 初始盘面已有 2 条「鱼」Lv1 + 咸鱼风干机，目标订单「鱼饼」Lv3（需 4 条鱼）：
+    # 第 1 轮读出体力 70 并合并 2 条鱼 -> 生鱼片 Lv2（不耗体、不触发连点后体力读数）；
+    # 第 2 轮首次与重试体力 OCR 均返回 None -> 应回退 latest_stamina=70 继续连点补足 2 条鱼并最终完成交单。
+    sim = HomelandE2ESimulator(
+        icon_store=icon_store,
+        board={
+            (4, 3): SimCell(kind="PRODUCER", name="咸鱼风干机", level=5, spawn_chain="fish_main"),
+            (1, 1): SimCell(kind="NORMAL", name="鱼", level=1),
+            (1, 2): SimCell(kind="NORMAL", name="鱼", level=1),
+        },
+        orders=[SimOrder(tray_index=0, items=[("鱼饼", 3)], reward=30)],
+        stamina=70,
+        coins=100,
+    )
+    sim.screen = "workshop"
+
+    harness = build_contract_offline_context(
+        frames=[("init", synthesize_clean_hud_frame(tpl_store))],
+        registry=ModuleRegistry([]),
+        template_store=tpl_store,
+    )
+    harness.ctx.post_click_settle_s = 0.0
+    sim.attach(harness)
+
+    # 先校验：当自始至终从未读出过体力（latest_stamina=None）时，_build_solver_state 仍保持 stamina=None
+    probe_frame = harness.bundle.ports.window.capture_frame()
+    empty_snap = WorkshopFrameSnapshot(
+        in_workshop=True,
+        has_warehouse_anchor=True,
+        has_shelter_anchor=True,
+        stamina=None,
+        coins=100,
+        ready_order_button=None,
+        flying_coins_active=False,
+        modal=WorkshopModalState(is_open=False, kind="none", top_v=200.0, bot_v=200.0),
+        board=None,
+        orders=(),
+    )
+    assert _build_solver_state(empty_snap, _BatchRunState(cur_frame=probe_frame)).stamina is None
+
+    orig_resolver = harness.bundle.ocr._resolver
+    stamina_calls: list[tuple[str | None, list[str]]] = []
+
+    def _double_blank_on_second_round(
+        roi_bgr: np.ndarray,
+        frame_id: str | None,
+        roi_name: str | None,
+        roi: tuple[int, int, int, int] | None,
+    ) -> list[OcrLine]:
+        if roi_name == "homeland_stamina":
+            idx = len(stamina_calls)
+            # idx==0: 第 1 轮读出 70；idx==1 和 idx==2: 第 2 轮首读与重试均漏读
+            if idx in (1, 2):
+                stamina_calls.append((frame_id, []))
+                return []
+            lines = orig_resolver(roi_bgr, frame_id, roi_name, roi)
+            stamina_calls.append((frame_id, [ln.text for ln in lines]))
+            return lines
+        return orig_resolver(roi_bgr, frame_id, roi_name, roi)
+
+    harness.bundle.ocr._resolver = _double_blank_on_second_round
+
+    initial_frame = harness.bundle.ports.window.capture_frame()
+    res = asyncio.run(
+        run_homeland_workshop_batch_phase(
+            harness.ctx,
+            frame=initial_frame,
+            settings=HomelandWorkshopSettings(
+                enabled=True,
+                auto_compose=True,
+                submit_orders=True,
+                stamina_reserve=0,
+            ),
+            icon_store=icon_store,
+            timings=HomelandBatchTimings(
+                burst_tap_interval_s=0.0,
+                burst_settle_s=0.0,
+                drag_duration_s=0.0,
+                drag_gap_s=0.0,
+                merge_wave_settle_s=0.0,
+                order_submit_settle_s=0.0,
+                flying_coins_retry_s=0.0,
+                stamina_retry_delay_s=0.0,
+                max_iterations=20,
+            ),
+        )
+    )
+
+    assert len(stamina_calls) >= 3
+    assert stamina_calls[0][1] == ["70"]
+    assert stamina_calls[1][1] == []
+    assert stamina_calls[2][1] == []
+    assert stamina_calls[2][0] != stamina_calls[1][0], "第 2 轮漏读应触发重新截帧重试 OCR"
+    assert res.completed_cleanly is True
+    assert sim.taps_on_board, "连续两帧漏读时应回退 latest_stamina=70 继续连点产出"
+    assert sim.orders_submitted_count == 1
+    assert sim.coins == 130
+    assert int(res.metrics["latestStamina"]) == 68
+
+
+def test_homeland_execute_burst_tap_retries_stamina_ocr_after_settle_and_updates_latest_stamina(
+    tmp_path: Path,
+) -> None:
+    """场景 C：_execute_burst_tap 落位后首次 read_stamina 返回 None，重试截帧 OCR 命中扣减后体力并同步更新 latest_stamina 与 cur_frame。"""
+    from backend.engine.modules.island._homeland_batch import (
+        HomelandBatchTimings,
+        _BatchRunState,
+        _execute_burst_tap,
+    )
+    from backend.engine.modules.island._homeland_solver import BurstTapAction
+    from backend.engine.modules.island._homeland_vision import (
+        WorkshopFrameSnapshot,
+        WorkshopModalState,
+    )
+
+    icon_store = HomelandIconStore(override_dir=tmp_path / "burst_stamina_retry_c_overrides")
+    tpl_store = VisionTemplateStore(override_dir=tmp_path / "burst_stamina_retry_c_tpl")
+    sim = HomelandE2ESimulator(
+        icon_store=icon_store,
+        board={
+            (4, 3): SimCell(kind="PRODUCER", name="咸鱼风干机", level=5, spawn_chain="fish_main"),
+        },
+        stamina=70,
+        coins=100,
+    )
+    sim.screen = "workshop"
+
+    harness = build_contract_offline_context(
+        frames=[("init", synthesize_clean_hud_frame(tpl_store))],
+        registry=ModuleRegistry([]),
+        template_store=tpl_store,
+    )
+    harness.ctx.post_click_settle_s = 0.0
+    sim.attach(harness)
+
+    cur_frame = harness.bundle.ports.window.capture_frame()
+    orig_resolver = harness.bundle.ocr._resolver
+    stamina_calls: list[tuple[str | None, list[str]]] = []
+
+    def _flaky_after_burst_stamina(
+        roi_bgr: np.ndarray,
+        frame_id: str | None,
+        roi_name: str | None,
+        roi: tuple[int, int, int, int] | None,
+    ) -> list[OcrLine]:
+        if roi_name == "homeland_stamina":
+            if len(stamina_calls) == 0:
+                stamina_calls.append((frame_id, []))
+                return []
+            lines = orig_resolver(roi_bgr, frame_id, roi_name, roi)
+            stamina_calls.append((frame_id, [ln.text for ln in lines]))
+            return lines
+        return orig_resolver(roi_bgr, frame_id, roi_name, roi)
+
+    harness.bundle.ocr._resolver = _flaky_after_burst_stamina
+
+    snap_stub = WorkshopFrameSnapshot(
+        in_workshop=True,
+        has_warehouse_anchor=True,
+        has_shelter_anchor=True,
+        stamina=70,
+        coins=100,
+        ready_order_button=None,
+        flying_coins_active=False,
+        modal=WorkshopModalState(is_open=False, kind="none", top_v=200.0, bot_v=200.0),
+        board=None,
+        orders=(),
+    )
+    action = BurstTapAction(
+        producer_coord=(4, 3),
+        producer_name="咸鱼风干机",
+        producer_level=5,
+        taps=2,
+        target_chain="fish_main",
+        target_item="生鱼片",
+        target_level=2,
+        deficit=2,
+        is_consumable_producer=False,
+    )
+    state = _BatchRunState(cur_frame=cur_frame, empty_cells=62, latest_stamina=70)
+    progressed, preempted = _execute_burst_tap(
+        harness.ctx,
+        snap_stub,
+        action,
+        state,
+        timings=HomelandBatchTimings(
+            burst_tap_interval_s=0.0,
+            burst_settle_s=0.0,
+            stamina_retry_delay_s=0.0,
+        ),
+    )
+
+    assert (progressed, preempted) == (True, False)
+    assert len(stamina_calls) == 2
+    assert stamina_calls[0][1] == []
+    assert stamina_calls[1][0] != stamina_calls[0][0], "连点落位后漏读体力必须重新截帧再 OCR"
+    assert stamina_calls[1][1] == ["68"]
+    assert state.latest_stamina == 68
+    assert state.cur_frame.frame_id == stamina_calls[1][0]
+    assert state.evidences
+    assert "stamina=68" in state.evidences[-1].after
+    assert state.evidences[-1].frame_id == stamina_calls[1][0]
+
+
 def test_homeland_e2e_test_module_has_zero_skip_or_xfail_markers() -> None:
     """AST 守护：工坊端到端离线回放与契约测试文件严禁使用 skip / skipif / xfail 豁免。"""
     import ast

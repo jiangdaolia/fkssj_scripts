@@ -108,6 +108,7 @@ class HomelandBatchTimings:
     merge_wave_settle_s: float = 0.28
     order_submit_settle_s: float = 1.25
     flying_coins_retry_s: float = 0.35
+    stamina_retry_delay_s: float = 0.25
     consumable_settle_s: float = 0.30
     learn_tap_settle_s: float = 0.20
     modal_close_settle_s: float = 0.40
@@ -365,9 +366,42 @@ def _build_solver_state(
     return WorkshopBoardState(
         cells=solver_cells,
         orders=tuple(solver_orders),
-        stamina=snap.stamina,
+        stamina=snap.stamina if snap.stamina is not None else state.latest_stamina,
         failed_merges=frozenset(state.failed_merges),
     )
+
+
+def _retry_stamina_ocr_once(
+    ctx: TaskExecutionContext,
+    state: _BatchRunState,
+    *,
+    timings: HomelandBatchTimings,
+    also_read_coins: bool = False,
+) -> tuple[int | None, int | None, CapturedFrame | None, bool]:
+    """工坊体力 OCR 瞬时漏读时等待后重新截帧再 OCR 一遍。
+
+    返回 `(retry_stamina, retry_coins, retry_frame, preempted)`。
+    """
+    raise_if_interrupted(ctx)
+    if ctx.should_preempt():
+        return None, None, None, True
+    if sleep_preemptible(ctx, timings.stamina_retry_delay_s):
+        return None, None, None, True
+
+    retry_frame = capture_frame(ctx)
+    retry_ocr = make_ctx_ocr_fn(ctx, retry_frame)
+    retry_stamina = read_stamina(retry_frame.frame_bgr, ocr_roi_fn=retry_ocr)
+    retry_coins = (
+        read_coins(retry_frame.frame_bgr, ocr_roi_fn=retry_ocr)
+        if also_read_coins
+        else None
+    )
+    if retry_stamina is not None:
+        state.latest_stamina = retry_stamina
+        state.cur_frame = retry_frame
+    if retry_coins is not None:
+        state.latest_coins = retry_coins
+    return retry_stamina, retry_coins, retry_frame, False
 
 
 def _recover_unexpected_modal(
@@ -835,12 +869,13 @@ def _execute_use_consumable(
     timings: HomelandBatchTimings,
 ) -> tuple[bool, bool]:
     """合规收集家园币或体力瓶（体力瓶严守当前工坊体力 < 200 逐瓶点击并复核）。"""
+    stamina_before = snap.stamina if snap.stamina is not None else state.latest_stamina
     if action.consumable_kind == "stamina_bottle":
         if (
             not solver_cfg.use_stamina_bottles
             or action.level < solver_cfg.bottle_level
-            or snap.stamina is None
-            or snap.stamina >= solver_cfg.stamina_use_threshold
+            or stamina_before is None
+            or stamina_before >= solver_cfg.stamina_use_threshold
         ):
             return False, False
     elif action.consumable_kind == "coin":
@@ -850,7 +885,6 @@ def _execute_use_consumable(
     r, c = action.coord
     cx, cy = cell_center(r, c)
     coins_before = snap.coins
-    stamina_before = snap.stamina
 
     # 兼容“单击即收集”与“未选中首点选中→二点收集”两种实机行为，绝不多点空位
     after_frame = state.cur_frame
@@ -1094,7 +1128,7 @@ def _execute_burst_tap(
 
     pr, pc = action.producer_coord
     px, py = cell_center(pr, pc)
-    stamina_before = snap.stamina
+    stamina_before = snap.stamina if snap.stamina is not None else state.latest_stamina
     empty_before = live_empty_cells
     empty_coords_before = (
         {rc for rc, c in snap.board.cells.items() if c.kind == "EMPTY"}
@@ -1136,6 +1170,7 @@ def _execute_burst_tap(
 
     # 连点期间若弹出意外模态弹窗（工坊体力不足/系统提示等），先安全关窗再重读状态
     modal_interrupted = False
+    modal_recovered = False
     post_modal = detect_modal(
         after_frame.frame_bgr, ocr_roi_fn=make_ctx_ocr_fn(ctx, after_frame)
     )
@@ -1161,11 +1196,23 @@ def _execute_burst_tap(
         )
         if preempted:
             return False, True
+        modal_recovered = recovered
         if recovered:
             after_frame = state.cur_frame
 
     after_ocr = make_ctx_ocr_fn(ctx, after_frame)
     stamina_after = read_stamina(after_frame.frame_bgr, ocr_roi_fn=after_ocr)
+    if stamina_after is None and (not modal_interrupted or modal_recovered):
+        retry_stamina, _, retry_frame, retry_preempted = _retry_stamina_ocr_once(
+            ctx,
+            state,
+            timings=timings,
+        )
+        if retry_preempted:
+            return False, True
+        if retry_stamina is not None and retry_frame is not None:
+            stamina_after = retry_stamina
+            after_frame = retry_frame
     empty_after = count_empty_board_cells(after_frame.frame_bgr)
     producer_emptied = is_empty_cell(after_frame.frame_bgr, pr, pc)
 
@@ -1369,6 +1416,21 @@ async def run_homeland_workshop_batch_phase(
             continue
         if not snap.flying_coins_active:
             state.consecutive_flying_coin_waits = 0
+
+        # 4.5 干净在场态下顶部工坊体力 OCR 瞬时漏读时，短等后重新截帧再 OCR 一遍（同步补读缺失家园币）
+        if snap.stamina is None:
+            retry_stamina, retry_coins, _, retry_preempted = _retry_stamina_ocr_once(
+                ctx,
+                state,
+                timings=eff_timings,
+                also_read_coins=(snap.coins is None),
+            )
+            if retry_preempted:
+                return state.make_result(preempted=True, completed_cleanly=False, stop_reason="preempted")
+            if retry_stamina is not None:
+                snap.stamina = retry_stamina
+            if snap.coins is None and retry_coins is not None:
+                snap.coins = retry_coins
 
         # 5. 更新空位计数与网状格解锁记录
         learned_this_round = 0
