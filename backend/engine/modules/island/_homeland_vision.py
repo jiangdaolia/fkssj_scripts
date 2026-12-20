@@ -15,6 +15,7 @@ import numpy as np
 
 from backend.engine.modules.island._homeland_chains import get_default_homeland_chains
 from backend.engine.modules.island._homeland_templates import (
+    HomelandIconMatch,
     HomelandIconStore,
     normalize_homeland_item_name,
 )
@@ -327,6 +328,99 @@ def _classify_piece_kind(name: str, *, has_lightning: bool) -> CellKind:
     return "NORMAL"
 
 
+def _match_board_cell_icon(
+    frame_bgr: np.ndarray,
+    row: int,
+    col: int,
+    *,
+    has_check: bool,
+    has_lightning: bool,
+    icon_store: HomelandIconStore,
+) -> HomelandIconMatch | None:
+    """对单格棋盘非网状棋子执行四变体滑窗中心核匹配。"""
+    search_roi = cell_crop(frame_bgr, row, col, pad=12)
+    if has_check:
+        return icon_store.match_variants(
+            search_roi,
+            preferred_variants=("board_checked", "board_clean"),
+            core_size=52,
+            min_score=0.72,
+            fallback_upper_variants=("board_clean",),
+            fallback_min_score=0.72,
+        )
+    if has_lightning:
+        return icon_store.match_variants(
+            search_roi,
+            preferred_variants=("board_clean",),
+            core_size=50,
+            min_score=0.58,
+        )
+    return icon_store.match_variants(
+        search_roi,
+        preferred_variants=("board_clean",),
+        core_size=52,
+        min_score=0.72,
+    )
+
+
+def rematch_unknown_board_cells(
+    frame_bgr: np.ndarray,
+    board: BoardRecognitionResult,
+    *,
+    icon_store: HomelandIconStore,
+) -> list[tuple[int, int]]:
+    """自学习新图标落盘后，立即用更新后的模板库重匹配盘面上其余未识别非网状格。"""
+    matched_coords: list[tuple[int, int]] = []
+    remaining_unknowns: list[tuple[int, int]] = []
+
+    for rc in board.unknown_coords:
+        cell = board.cells.get(rc)
+        if cell is None:
+            continue
+        if cell.kind == "COBWEB":
+            if not cell.name:
+                remaining_unknowns.append(rc)
+            continue
+        if cell.kind == "BUBBLE":
+            continue
+        if cell.kind != "UNKNOWN" and cell.name:
+            continue
+
+        r, c = rc
+        chk = cell.has_check
+        lgt = cell.has_lightning
+        match = _match_board_cell_icon(
+            frame_bgr,
+            r,
+            c,
+            has_check=chk,
+            has_lightning=lgt,
+            icon_store=icon_store,
+        )
+        if match is not None:
+            kind = _classify_piece_kind(match.name, has_lightning=lgt)
+            board.cells[rc] = BoardCell(
+                row=r,
+                col=c,
+                kind=kind,
+                name=match.name,
+                level=match.level,
+                has_check=chk,
+                has_lightning=lgt,
+                match_score=match.score,
+                via=f"rematch:{match.variant}({match.score:.2f})",
+                patch_sig=cell.patch_sig,
+            )
+            board.stats.graphic_hits += 1
+            matched_coords.append(rc)
+        else:
+            remaining_unknowns.append(rc)
+
+    board.unknown_coords = remaining_unknowns
+    board.stats.unknown_count = len(remaining_unknowns)
+    return matched_coords
+
+
 def recognize_board(
     frame_bgr: np.ndarray,
     *,
@@ -423,30 +517,14 @@ def recognize_board(
                 continue
 
             # 四变体滑窗中心核匹配
-            search_roi = cell_crop(frame_bgr, r, c, pad=12)
-            if chk:
-                match = icon_store.match_variants(
-                    search_roi,
-                    preferred_variants=("board_checked", "board_clean"),
-                    core_size=52,
-                    min_score=0.72,
-                    fallback_upper_variants=("board_clean",),
-                    fallback_min_score=0.72,
-                )
-            elif lgt:
-                match = icon_store.match_variants(
-                    search_roi,
-                    preferred_variants=("board_clean",),
-                    core_size=50,
-                    min_score=0.58,
-                )
-            else:
-                match = icon_store.match_variants(
-                    search_roi,
-                    preferred_variants=("board_clean",),
-                    core_size=52,
-                    min_score=0.72,
-                )
+            match = _match_board_cell_icon(
+                frame_bgr,
+                r,
+                c,
+                has_check=chk,
+                has_lightning=lgt,
+                icon_store=icon_store,
+            )
 
             if match is not None:
                 kind = _classify_piece_kind(match.name, has_lightning=lgt)
@@ -1174,7 +1252,9 @@ def learn_unknown_cell_once(
             kind = _classify_piece_kind(detail.name, has_lightning=False)
 
         variant = "board_checked" if chk else "board_clean"
-        saved_path = icon_store.persist_override(detail.name, detail.level, variant, crop)
+        saved_path = icon_store.persist_override(
+            detail.name, detail.level, variant, crop, overwrite=True
+        )
         cell = BoardCell(
             row=r,
             col=c,
@@ -1243,7 +1323,7 @@ def learn_order_slot_once(
     px = slot.slot_x
     crop = frame_bgr[cy - 32 : cy + 32, max(0, px - 32) : min(REF_WIN_W, px + 32)].copy()
     variant = "order_checked" if slot.checked else "order_clean"
-    icon_store.persist_override(item_name, item_level, variant, crop)
+    icon_store.persist_override(item_name, item_level, variant, crop, overwrite=True)
     return WorkshopOrderItem(
         name=item_name,
         level=item_level,

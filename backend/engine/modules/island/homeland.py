@@ -41,6 +41,8 @@ from backend.engine.core.contracts import (
 from backend.engine.mock_engine import SHANGHAI_TZ
 from backend.engine.modules.island._homeland_batch import (
     HomelandBatchTimings,
+    resolve_homeland_icon_store,
+    resolve_homeland_override_dir,
     run_homeland_workshop_batch_phase,
 )
 from backend.engine.modules.island._homeland_daily_free import run_homeland_daily_free_phase
@@ -279,6 +281,7 @@ class IslandHomelandWorkshopTask(BaseAutonomousTask):
         self._daily_free_hook = daily_free_hook
         self._workshop_batch_hook = workshop_batch_hook
         self._icon_store = icon_store
+        self._icon_store_explicit = icon_store is not None
         self._cobweb_cache = cobweb_cache
         self._batch_timings = batch_timings
 
@@ -336,13 +339,21 @@ class IslandHomelandWorkshopTask(BaseAutonomousTask):
         raise_if_interrupted(ctx)
         if self._workshop_batch_hook is not None:
             return await self._workshop_batch_hook(ctx, frame, settings, session)
-        if self._icon_store is None:
-            self._icon_store = HomelandIconStore()
+        if self._icon_store_explicit and self._icon_store is not None:
+            eff_icon_store = self._icon_store
+        else:
+            target_override_dir = resolve_homeland_override_dir(ctx)
+            if self._icon_store is None or (
+                target_override_dir is not None
+                and self._icon_store.override_dir != target_override_dir
+            ):
+                self._icon_store = resolve_homeland_icon_store(ctx, None)
+            eff_icon_store = self._icon_store
         return await run_homeland_workshop_batch_phase(
             ctx,
             frame=frame,
             settings=settings,
-            icon_store=self._icon_store,
+            icon_store=eff_icon_store,
             cobweb_cache=self._cobweb_cache,
             timings=self._batch_timings,
         )

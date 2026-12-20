@@ -33,6 +33,7 @@ from backend.engine.modules.island._homeland_vision import (
     read_detail_bar,
     recognize_board,
     recognize_orders,
+    rematch_unknown_board_cells,
 )
 from backend.engine.modules.island._homeland_web_cache import HomelandCobwebCache
 from backend.store.database import StateStore
@@ -124,12 +125,21 @@ def test_homeland_icon_store_seed_dedup_dual_layer_override_and_sliding_match(
     assert store.wood_tile_bgr is not None
     assert store.wood_tile_bgr.shape[0] > 40 and store.wood_tile_bgr.shape[1] > 40
 
-    # 清洗后的种子库必须包含 54 个唯一物品与 71 个四态变体，且不存在繁体重复项「紙袋」
+    # 清洗后的种子库必须包含 50 个唯一物品与 68 个四态变体（已清除 7 张锁态问号占位图与 1 张网状污染图，
+    # 并补齐 5 张实机真棋盘/订单原图），且不存在繁体重复项「紙袋」
     keys = store.keys()
-    assert len(keys) == 71
-    assert len({(nm, lv) for nm, lv, _ in keys}) == 54
+    assert len(keys) == 68
+    assert len({(nm, lv) for nm, lv, _ in keys}) == 50
     assert ("纸袋", 3, "board_clean") in keys
     assert ("紙袋", 3, "board_clean") not in keys
+    for added_key in (
+        ("2级体力瓶", 2, "board_clean"),
+        ("3级体力瓶", 3, "board_clean"),
+        ("一枚家园币", 1, "board_clean"),
+        ("大量家园币", 3, "board_clean"),
+        ("布匹", 3, "order_checked"),
+    ):
+        assert added_key in keys
     assert normalize_homeland_item_name("紙袋") == "纸袋"
 
     # 滑窗中心核匹配：将种子图标「烤鱼丸 Lv5 (order_clean)」粘贴到偏心 11px 的搜索窗口中，仍能零误差命中
@@ -670,7 +680,7 @@ def test_real_opencv_sanitized_live_fixture_replay_or_ci_synthetic_parity(
         assert snap_done1.board is not None
         assert snap_done1.board.unknown_coords == []
 
-        # 6. 体力耗尽与次级生成器耗尽消失校验
+        # 6. 体力耗尽与次级生成器耗尽消失校验（清洗后 碎布/救生衣/鱼饼/生鱼片/淡水 全部高分稳定命中，0 UNKNOWN）
         snap_zero = inspect_workshop_frame(
             frames["workshop_v2_stamina_zero"],
             icon_store=icon_store,
@@ -680,7 +690,22 @@ def test_real_opencv_sanitized_live_fixture_replay_or_ci_synthetic_parity(
         assert snap_zero.stamina == 0
         assert snap_zero.coins == 191
         assert snap_zero.board is not None
+        assert snap_zero.board.unknown_coords == []
         assert sum(1 for c in snap_zero.board.cells.values() if c.kind == "PRODUCER") == 3
+        for rc, exp_name, exp_lv in (
+            ((3, 5), "淡水", 2),
+            ((4, 1), "鱼饼", 3),
+            ((4, 6), "生鱼片", 2),
+            ((5, 5), "救生衣", 6),
+            ((5, 6), "碎布", 1),
+        ):
+            cell = snap_zero.board.cells[rc]
+            assert (cell.name, cell.level) == (exp_name, exp_lv), f"{rc} 误识别为 {cell}"
+            assert cell.match_score >= 0.90, f"{rc} {exp_name} 匹配分过低: {cell.match_score}"
+
+        assert snap_start.board is not None
+        assert snap_start.board.unknown_coords == []
+        assert snap_ready1.board.unknown_coords == []
 
         # 7. 商店每日免费宝箱、购买体力免费 +100 vs 100 钻/3 元禁区与仓库 500 钻禁区
         snap_shop = inspect_workshop_frame(
@@ -721,10 +746,18 @@ def test_real_opencv_sanitized_live_fixture_replay_or_ci_synthetic_parity(
         assert WAREHOUSE_EXPAND_HAZARD_RECT in snap_wh.modal.paid_hazard_rects
         return
 
-    # CI 无本地实机夹具目录时，以同构合成帧验证飞币粒子抗干扰与脱敏坐标契约（0 skipped）
+    # CI 无本地实机夹具目录时，以同构合成帧验证飞币粒子抗干扰、清洗后高频种子模板高分命中与脱敏坐标契约（0 skipped）
     base_frame = build_synthetic_workshop_frame(
         icon_store,
-        pieces={(2, 2): ("鱼", 1, "board_clean"), (4, 4): ("海水过滤器", 5, "board_clean")},
+        pieces={
+            (2, 2): ("鱼", 1, "board_clean"),
+            (3, 5): ("淡水", 2, "board_clean"),
+            (4, 1): ("鱼饼", 3, "board_clean"),
+            (4, 4): ("海水过滤器", 5, "board_clean"),
+            (4, 6): ("生鱼片", 2, "board_clean"),
+            (5, 5): ("救生衣", 6, "board_clean"),
+            (5, 6): ("碎布", 1, "board_clean"),
+        },
         producer_cells={(4, 4)},
         wood_cells={(8, 0)},
     )
@@ -732,6 +765,16 @@ def test_real_opencv_sanitized_live_fixture_replay_or_ci_synthetic_parity(
     _assert_rect_redacted(base_frame, (390, 100, 540, 155))
     r1 = recognize_board(base_frame, icon_store=icon_store)
     assert r1.flying_coins_active is False
+    assert r1.unknown_coords == []
+    for rc, exp_name, exp_lv in (
+        ((3, 5), "淡水", 2),
+        ((4, 1), "鱼饼", 3),
+        ((4, 6), "生鱼片", 2),
+        ((5, 5), "救生衣", 6),
+        ((5, 6), "碎布", 1),
+    ):
+        assert (r1.cells[rc].name, r1.cells[rc].level) == (exp_name, exp_lv)
+        assert r1.cells[rc].match_score >= 0.95
 
     flying_frame = build_synthetic_workshop_frame(
         icon_store,
@@ -775,6 +818,60 @@ def test_classify_piece_kind_uses_authoritative_chains_catalog_for_all_five_syst
     assert _classify_piece_kind("珊瑚手串", has_lightning=False) == "NORMAL"
     assert _classify_piece_kind("1级体力瓶", has_lightning=False) == "CONSUMABLE"
     assert _classify_piece_kind("5级家园币", has_lightning=False) == "CONSUMABLE"
+    # 实机家园币别名（一枚家园币 Lv1 / 大量家园币 Lv3）须精确映射至 coin 合成链并归类 CONSUMABLE
+    for coin_alias, exp_lv in (("一枚家园币", 1), ("大量家园币", 3)):
+        hit = catalog.lookup_item(coin_alias)
+        assert hit is not None
+        assert (hit.chain_id, hit.level) == ("coin", exp_lv)
+        assert _classify_piece_kind(coin_alias, has_lightning=False) == "CONSUMABLE"
+
+
+def test_learn_unknown_overwrites_stale_seed_and_rematches_identical_cells_immediately(
+    tmp_path: Path,
+) -> None:
+    """当只读种子模板失真未命中时，单点学习必须热覆盖写入 override_dir 并立刻重匹配盘面其余同款未知格。"""
+    override_dir = tmp_path / "vision-overrides" / "homeland_items"
+    icon_store = HomelandIconStore(
+        seed_dir=DEFAULT_HOMELAND_SEED_DIR,
+        override_dir=override_dir,
+    )
+    # 构造 4 个同款库外外观、但详情栏实为既有种子名「碎布(等级1)」的未知棋子
+    frame = build_synthetic_workshop_frame(
+        icon_store,
+        pieces={
+            (1, 1): ("__stale_rag_visual__", 1, "board_clean"),
+            (1, 2): ("__stale_rag_visual__", 1, "board_clean"),
+            (2, 1): ("__stale_rag_visual__", 1, "board_clean"),
+            (2, 2): ("__stale_rag_visual__", 1, "board_clean"),
+        },
+    )
+    board_res = recognize_board(frame, icon_store=icon_store)
+    assert set(board_res.unknown_coords) == {(1, 1), (1, 2), (2, 1), (2, 2)}
+
+    learned = learn_unknown_cell_once(
+        frame,
+        board_res.cells,
+        (1, 1),
+        icon_store=icon_store,
+        cobweb_cache=None,
+        last_selected=None,
+        click_cell_fn=lambda _r, _c: None,
+        capture_frame_fn=lambda: frame,
+        ocr_roi_fn=lambda _i, _r, n="": (
+            [OcrLine("碎布(等级1)", 0.99, (10, 12, 180, 44))]
+            if n == "homeland_detail_bar"
+            else []
+        ),
+    )
+    assert learned.persisted_icon_path is not None
+    assert learned.persisted_icon_path.resolve().is_relative_to(override_dir.resolve())
+    assert icon_store.source_of("碎布", 1, "board_clean") == "override"
+
+    rematched = rematch_unknown_board_cells(frame, board_res, icon_store=icon_store)
+    assert set(rematched) == {(1, 2), (2, 1), (2, 2)}
+    assert board_res.unknown_coords == []
+    for rc in ((1, 1), (1, 2), (2, 1), (2, 2)):
+        assert (board_res.cells[rc].name, board_res.cells[rc].level) == ("碎布", 1)
 
 
 def test_ci_fallback_path_runs_with_zero_skips_when_live_fixtures_absent(

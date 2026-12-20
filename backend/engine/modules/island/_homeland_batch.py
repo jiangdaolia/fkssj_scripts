@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
@@ -70,6 +71,7 @@ from backend.engine.modules.island._homeland_vision import (
     read_coins,
     read_detail_bar,
     read_stamina,
+    rematch_unknown_board_cells,
 )
 from backend.engine.modules.island._homeland_web_cache import HomelandCobwebCache
 from backend.engine.modules.island._vision_helpers import (
@@ -231,6 +233,30 @@ class _BatchRunState:
         if self.deadlock:
             return f"棋盘满盘死锁安全撤退（{tail}）"
         return f"工坊巡检收尾（{tail}）"
+
+
+def resolve_homeland_override_dir(ctx: TaskExecutionContext) -> Path | None:
+    """从运行端口的 `vision.template_store.override_dir` 解析工坊专属热覆盖目录。"""
+    ports = getattr(ctx, "ports", None)
+    vision = getattr(ports, "vision", None) if ports is not None else None
+    tpl_store = getattr(vision, "template_store", None) if vision is not None else None
+    base_override_dir = getattr(tpl_store, "override_dir", None) if tpl_store is not None else None
+    if base_override_dir is None:
+        return None
+    return Path(base_override_dir) / "homeland_items"
+
+
+def resolve_homeland_icon_store(
+    ctx: TaskExecutionContext,
+    provided: HomelandIconStore | None,
+) -> HomelandIconStore:
+    """解析工坊四变体图标库：显式注入优先，其次对齐 `template_store.override_dir / 'homeland_items'`。"""
+    if provided is not None:
+        return provided
+    override_dir = resolve_homeland_override_dir(ctx)
+    if override_dir is not None:
+        return HomelandIconStore(override_dir=override_dir)
+    return HomelandIconStore()
 
 
 def _resolve_cobweb_cache(
@@ -469,6 +495,55 @@ def _learn_single_unknown_cell(
     return "unparsed"
 
 
+def _unknown_learn_sort_key(
+    board_cells: dict[Coord, VisionBoardCell],
+    rc: Coord,
+) -> tuple[int, int, int]:
+    """待学习坐标排序键：非网状未知格优先于未知网状格，同类按行列顺序确定性排序。"""
+    cell = board_cells.get(rc)
+    is_cobweb = 1 if (cell is not None and cell.kind == "COBWEB") else 0
+    return (is_cobweb, rc[0], rc[1])
+
+
+def _is_coord_attempt_skipped(
+    rc: Coord,
+    cur_sig: np.ndarray | None,
+    state: _BatchRunState,
+) -> bool:
+    if rc not in state.learned_unknown_attempted:
+        return False
+    prev_sig = state.learned_unknown_attempted[rc]
+    if (
+        prev_sig is not None
+        and cur_sig is not None
+        and patch_diff_score(prev_sig, cur_sig) >= 12.0
+    ):
+        # 盘面该坐标视觉内容已发生变化：自动清除旧尝试记录允许重新学习
+        state.learned_unknown_attempted.pop(rc, None)
+        return False
+    return True
+
+
+def _has_learnable_non_cobweb_unknowns(
+    snap: WorkshopFrameSnapshot,
+    state: _BatchRunState,
+) -> bool:
+    """判定盘面是否仍有尚未学习且可继续单点识别的非网状未知棋子。"""
+    if snap.board is None:
+        return False
+    for rc in snap.board.unknown_coords:
+        if rc in state.bubble_coords:
+            continue
+        cell = snap.board.cells.get(rc)
+        if cell is None or cell.kind in ("COBWEB", "BUBBLE"):
+            continue
+        if cell.kind != "UNKNOWN" and cell.name:
+            continue
+        if not _is_coord_attempt_skipped(rc, cell.patch_sig, state):
+            return True
+    return False
+
+
 def _learn_unknown_cells_if_needed(
     ctx: TaskExecutionContext,
     snap: WorkshopFrameSnapshot,
@@ -477,33 +552,37 @@ def _learn_unknown_cells_if_needed(
     icon_store: HomelandIconStore,
     cobweb_cache: HomelandCobwebCache,
     timings: HomelandBatchTimings,
-) -> bool:
-    """对单帧未命中的未知网状格与库外图标执行防双击单点学习。返回是否遭遇软抢占。"""
+) -> tuple[bool, int]:
+    """对单帧未命中的非网状未知格（优先）与未知网状格执行防双击单点学习，并即时重匹配同款格。
+
+    返回 `(preempted, learned_this_round)`。
+    """
     if snap.board is None or not snap.board.unknown_coords:
-        return False
+        return False, 0
+
+    scan_frame_bgr = state.cur_frame.frame_bgr
+    ordered_unknowns = sorted(
+        snap.board.unknown_coords,
+        key=lambda rc: _unknown_learn_sort_key(snap.board.cells, rc),
+    )
 
     learned_this_round = 0
-    for rc in list(snap.board.unknown_coords):
+    for rc in ordered_unknowns:
         if learned_this_round >= timings.max_unknown_learns_per_round:
             break
         if rc in state.bubble_coords:
             continue
+        if rc not in snap.board.unknown_coords:
+            continue
         cur_cell = snap.board.cells.get(rc)
+        if cur_cell is not None and cur_cell.name and cur_cell.kind not in ("UNKNOWN",):
+            continue
         cur_sig = cur_cell.patch_sig if cur_cell is not None else None
-        if rc in state.learned_unknown_attempted:
-            prev_sig = state.learned_unknown_attempted[rc]
-            if (
-                prev_sig is not None
-                and cur_sig is not None
-                and patch_diff_score(prev_sig, cur_sig) >= 12.0
-            ):
-                # 盘面该坐标视觉内容已发生变化：自动清除旧尝试记录允许重新学习
-                state.learned_unknown_attempted.pop(rc, None)
-            else:
-                continue
+        if _is_coord_attempt_skipped(rc, cur_sig, state):
+            continue
         raise_if_interrupted(ctx)
         if ctx.should_preempt():
-            return True
+            return True, learned_this_round
 
         outcome = _learn_single_unknown_cell(
             ctx,
@@ -517,11 +596,27 @@ def _learn_unknown_cells_if_needed(
         if outcome == "learned":
             learned_this_round += 1
             state.learned_unknown_attempted.pop(rc, None)
+            if rc in snap.board.unknown_coords:
+                snap.board.unknown_coords.remove(rc)
+            learned_cell = snap.board.cells.get(rc)
+            if learned_cell is not None and learned_cell.kind != "COBWEB":
+                rematched = rematch_unknown_board_cells(
+                    scan_frame_bgr,
+                    snap.board,
+                    icon_store=icon_store,
+                )
+                for mrc in rematched:
+                    state.learned_unknown_attempted.pop(mrc, None)
+            snap.board.stats.unknown_count = len(snap.board.unknown_coords)
+        elif outcome == "bubble":
+            if rc in snap.board.unknown_coords:
+                snap.board.unknown_coords.remove(rc)
+                snap.board.stats.unknown_count = len(snap.board.unknown_coords)
         elif outcome == "unparsed":
             # 仅真实完成点击与截帧仍无法解析时按当前内容指纹暂记，不阻塞当圈跳过与内容变化后复检
             state.learned_unknown_attempted[rc] = cur_sig.copy() if cur_sig is not None else None
 
-    return False
+    return False, learned_this_round
 
 
 def _learn_single_order_slot(
@@ -985,10 +1080,19 @@ def _execute_burst_tap(
     timings: HomelandBatchTimings,
 ) -> tuple[bool, bool]:
     """按规划快速连点生成器 K 下，等待落位动画，并处理耗尽消失、意外弹窗与冷却避让。"""
+    live_empty_cells = count_empty_board_cells(state.cur_frame.frame_bgr)
+    if state.empty_cells <= 0 or live_empty_cells <= 0:
+        state.empty_cells = live_empty_cells
+        return False, False
+
+    planned_taps = min(int(action.taps), live_empty_cells, state.empty_cells)
+    if planned_taps <= 0:
+        return False, False
+
     pr, pc = action.producer_coord
     px, py = cell_center(pr, pc)
     stamina_before = snap.stamina
-    empty_before = state.empty_cells
+    empty_before = live_empty_cells
     empty_coords_before = (
         {rc for rc, c in snap.board.cells.items() if c.kind == "EMPTY"}
         if snap.board is not None
@@ -996,7 +1100,7 @@ def _execute_burst_tap(
     )
 
     taps_sent = 0
-    for tap_idx in range(action.taps):
+    for tap_idx in range(planned_taps):
         raise_if_interrupted(ctx)
         if ctx.should_preempt():
             return False, True
@@ -1185,7 +1289,7 @@ async def run_homeland_workshop_batch_phase(
     if ctx.should_preempt():
         return HomelandBatchResult(preempted=True, completed_cleanly=False, latest_frame=frame)
 
-    eff_store = icon_store if icon_store is not None else HomelandIconStore()
+    eff_store = resolve_homeland_icon_store(ctx, icon_store)
     eff_cache = _resolve_cobweb_cache(ctx, cobweb_cache)
     eff_catalog = catalog if catalog is not None else get_default_homeland_chains()
     eff_timings = timings if timings is not None else HomelandBatchTimings()
@@ -1264,6 +1368,7 @@ async def run_homeland_workshop_batch_phase(
             state.consecutive_flying_coin_waits = 0
 
         # 5. 更新空位计数与网状格解锁记录
+        learned_this_round = 0
         if snap.board is not None:
             state.empty_cells = sum(
                 1 for cell in snap.board.cells.values() if cell.kind == "EMPTY"
@@ -1277,14 +1382,15 @@ async def run_homeland_workshop_batch_phase(
             if needs_board_interaction and not (
                 solver_cfg.submit_orders and snap.ready_order_button is not None
             ):
-                if _learn_unknown_cells_if_needed(
+                learn_preempted, learned_this_round = _learn_unknown_cells_if_needed(
                     ctx,
                     snap,
                     state,
                     icon_store=eff_store,
                     cobweb_cache=eff_cache,
                     timings=eff_timings,
-                ):
+                )
+                if learn_preempted:
                     return state.make_result(preempted=True, completed_cleanly=False, stop_reason="preempted")
             state.prev_board = dict(snap.board.cells)
 
@@ -1323,6 +1429,14 @@ async def run_homeland_workshop_batch_phase(
                 stop_reason=(plan.noop.reason if plan.noop is not None else "noop"),
             )
 
+        # 当轮仍有未学完的新普通棋子且本轮已取得学习进展时，禁止拿残缺盘面继续盲目连点生成器
+        if (
+            plan.kind == "burst_tap"
+            and learned_this_round > 0
+            and _has_learnable_non_cobweb_unknowns(snap, state)
+        ):
+            continue
+
         progressed, preempted = _dispatch_plan(
             ctx,
             snap,
@@ -1352,5 +1466,7 @@ async def run_homeland_workshop_batch_phase(
 __all__ = [
     "HomelandBatchResult",
     "HomelandBatchTimings",
+    "resolve_homeland_icon_store",
+    "resolve_homeland_override_dir",
     "run_homeland_workshop_batch_phase",
 ]
