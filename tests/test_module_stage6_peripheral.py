@@ -995,8 +995,8 @@ async def test_island_floater_module_shared_capability_full_warehouse_short_circ
 
     cfg = {"gather": {"floater": True, "floaterCollectWhenFull": False}}
 
-    # Round 1: 7 行满仓且 floaterCollectWhenFull=False -> 执行前门控短路、不开流、零点击
-    out_full, sched_flt = await _run_flat_guarded_round(
+    # Round 1: ADR-0033：7 行满仓亦无条件执行 15 分钟巡海打捞（不因满仓跳过），退出必关流并落盘 15 分钟冷却
+    out_scan, sched_flt = await _run_flat_guarded_round(
         registry=registry,
         bundle=bundle,
         safety=safety,
@@ -1004,31 +1004,6 @@ async def test_island_floater_module_shared_capability_full_warehouse_short_circ
         account_id=acc_id,
         desired_config=cfg,
         floater_scan_frames=3,
-    )
-    assert out_full.status == "completed"
-    ctx_full, _ = out_full.result
-    flt_full = ctx_full.get_module_output("island.floater")
-    assert flt_full is not None
-    assert flt_full.scanned is False
-    assert flt_full.skipped_reason == "warehouse_full"
-    assert sched_flt.get_task_view("island.floater:scan", now_ms=bundle.clock.now_ms()).state == TaskState.FINISHED
-    assert bundle.window.stream_start_count == 0
-    cards_full = assembler.assemble_cards(ctx_full)
-    assert set(cards_full.keys()) == {"资源"}
-
-    # Round 2: 未满仓首次运行（常规波次唤醒复位 WAVE 事实与 CYCLE 完成态）-> 开启 6 FPS SCStream 打捞漂浮物，退出必关流并落盘 15 分钟冷却
-    full_state["is_full"] = False
-    bundle.window._cursor = 0
-    sched_flt.on_wake_tick(now_ms=bundle.clock.now_ms(), is_regular_wake=True)
-    out_scan, _ = await _run_flat_guarded_round(
-        registry=registry,
-        bundle=bundle,
-        safety=safety,
-        sink=sink,
-        account_id=acc_id,
-        desired_config=cfg,
-        floater_scan_frames=3,
-        scheduler=sched_flt,
     )
     assert out_scan.status == "completed"
     ctx_scan, steps_scan = out_scan.result
@@ -1048,6 +1023,7 @@ async def test_island_floater_module_shared_capability_full_warehouse_short_circ
     assert rt["floaterNextDueAt"] - rt["floaterLastScannedAt"] == 15 * 60 * 1000
 
     cards_scan = assembler.assemble_cards(ctx_scan)
+    assert set(cards_scan.keys()) == {"资源"}
     assert "metrics" not in cards_scan["资源"]["layout"]
     flt_events = [st.emitted_event for st in steps_scan if st.emitted_event is not None]
     assert len(flt_events) == 1
@@ -1518,17 +1494,13 @@ async def test_island_floater_lazy_samples_basic_materials_when_all_stage3_switc
     )
     assert out_full.status == "completed"
     ctx_full, _ = out_full.result
-    # 三个主动补采任务全关，漂浮物按需懒加载 7 类水位后准确满仓短路
-    full_statuses = get_basic_material_statuses(ctx_full)
-    assert len(full_statuses) == 7
-    assert all(st.is_full for st in full_statuses.values())
+    # ADR-0033：三个主动补采任务全关且 7 类全满仓时，漂浮物不再满仓短路，照常开流执行巡海打捞
     assert tuple(ctx_full.get_output("island.gather:_scenes_entered") or ()) == ()
     flt_full_lazy = ctx_full.get_module_output("island.floater")
     assert flt_full_lazy is not None
-    assert flt_full_lazy.scanned is False
-    assert flt_full_lazy.skipped_reason == "warehouse_full"
-    assert bundle_full.window.stream_start_count == 0
-    assert len(bundle_full.raw_input.clicks) == 0
+    assert flt_full_lazy.scanned is True
+    assert bundle_full.window.stream_start_count == 1
+    assert len(bundle_full.raw_input.clicks) >= 1
 
     # 未满仓场景：同样三主动开关全关，懒加载读到未满仓后正常开流打捞
     store.begin_account_stop(acc_full)

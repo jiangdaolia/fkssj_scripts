@@ -1,0 +1,466 @@
+"""子工单 #230 引擎层测试：零缩放环海平移巡航、微平移避黑名单与四态打捞闭环（ADR-0033）。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+import pytest
+
+from backend.engine.core.context import TaskExecutionContext
+from backend.engine.core.contracts import (
+    EligibilityView,
+    EntryVerificationResult,
+    TaskEligibilityStatus,
+)
+from backend.engine.core.fact_store import FACT_HUD_BASIC_MATERIALS, FactStore
+from backend.engine.core.ledger import SharedResourceLedger
+from backend.engine.core.registry import ModuleRegistry
+from backend.engine.modules.island._floater_patrol import (
+    SAFE_CENTER_PT,
+    compute_micro_pan_drag,
+    needs_micro_pan_for_target,
+)
+from backend.engine.modules.island._supply_helpers import _STAGE1_CAMERA_RESET_KEY
+from backend.engine.modules.island.floater import FLOATER_COOLDOWN_MS, IslandFloaterModule
+from backend.engine.pipeline_types import BasicMaterialStatus
+from backend.engine.protocol import EngineSink
+from backend.engine.rewarded_ad_ledger import RewardedAdSessionLedger
+from backend.engine.safety_runtime import SafetyRuntime
+from backend.engine.scheduling_projector import project_scheduling_config
+from backend.schema.assets import load_static_asset_bundle
+from backend.store.database import StateStore
+from backend.vision.calibration import REF_WIN_W
+from backend.vision.ports import CapturedFrame, OcrLine
+from backend.vision.rewarded_ad import RewardedAdResult, RewardedAdStatus
+from backend.vision.templates import VisionTemplateStore
+from backend.vision.testing import build_offline_platform_ports
+from tests.helpers.task_contract_matrix import synthesize_clean_hud_frame, synthesize_non_hud_frame
+
+_T0_MS = 1_765_605_600_000
+
+
+def _draw_floater(
+    frame: np.ndarray,
+    cx: int,
+    cy: int,
+    *,
+    body_bgr: tuple[int, int, int] = (40, 210, 240),
+) -> None:
+    cv2.ellipse(frame, (cx, cy + 4), (34, 24), 0, 0, 360, (245, 240, 230), 2)
+    cv2.ellipse(frame, (cx, cy), (24, 18), 0, 0, 360, body_bgr, -1)
+    cv2.ellipse(frame, (cx, cy), (24, 18), 0, 0, 360, (35, 35, 45), 3)
+
+
+def _draw_green_check(frame: np.ndarray, cx: int, cy: int) -> None:
+    cv2.circle(frame, (cx, cy), 18, (40, 225, 110), -1)
+    cv2.circle(frame, (cx, cy), 18, (30, 50, 35), 2)
+    cv2.line(frame, (cx - 8, cy), (cx - 2, cy + 6), (250, 250, 250), 3)
+    cv2.line(frame, (cx - 2, cy + 6), (cx + 9, cy - 6), (250, 250, 250), 3)
+
+
+def _draw_buoy_salvage_btn(frame: np.ndarray, bx: int, by: int) -> None:
+    cv2.circle(frame, (bx, by), 50, (92, 62, 42), -1)
+    cv2.circle(frame, (bx, by), 50, (28, 22, 18), 3)
+    cv2.ellipse(frame, (bx, by - 6), (22, 18), -20, 0, 360, (128, 178, 232), -1)
+    cv2.ellipse(frame, (bx, by - 6), (22, 18), -20, 0, 360, (30, 30, 35), 2)
+
+
+def _make_clean_sea_hud(tpl_store: VisionTemplateStore, *, tint_shift: int = 0) -> np.ndarray:
+    """构造干净基地 HUD + 纯蓝海水底图（保留全部四锚点）。"""
+    hsv_px = np.uint8([[[106, 130, max(145, min(205, 186 + tint_shift))]]])
+    bgr_px = cv2.cvtColor(hsv_px, cv2.COLOR_HSV2BGR)[0, 0]
+    sea_bgr = (int(bgr_px[0]), int(bgr_px[1]), int(bgr_px[2]))
+    return synthesize_clean_hud_frame(tpl_store, bg_color_bgr=sea_bgr)
+
+
+class _VirtualPanSeaWorld:
+    """可控虚拟基地海面模拟器：支持装备厂复位、拖拽平移、边界碰撞、浮标两段点、微平移与弹窗状态。"""
+
+    def __init__(
+        self,
+        tpl_store: VisionTemplateStore,
+        *,
+        world_objects: list[dict[str, Any]],
+        bounds_x: tuple[float, float] = (-500.0, 500.0),
+        bounds_y: tuple[float, float] = (-700.0, 700.0),
+    ) -> None:
+        self.tpl_store = tpl_store
+        self.world_objects = world_objects
+        self.bounds_x = bounds_x
+        self.bounds_y = bounds_y
+        self.cam_x = 0.0
+        self.cam_y = 0.0
+        self.overlay_mode: str | None = None  # None | "equip" | "ad_modal" | "paid_modal" | "congrats"
+        self.active_buoy_obj: dict[str, Any] | None = None
+        self.frame_seq = 0
+        self.click_log: list[tuple[float, float, str]] = []
+        self.drag_log: list[tuple[float, float, float, float, str]] = []
+        self.scroll_called = False
+
+    def render(self) -> CapturedFrame:
+        self.frame_seq += 1
+        if self.overlay_mode == "equip":
+            img = synthesize_non_hud_frame(self.tpl_store, with_red_back=True, bg_color_bgr=(60, 72, 92))
+            return CapturedFrame(frame_bgr=img, timestamp_s=float(self.frame_seq), frame_id=f"v_equip_{self.frame_seq}")
+        if self.overlay_mode in ("ad_modal", "paid_modal", "congrats"):
+            img = synthesize_non_hud_frame(self.tpl_store, with_red_back=False, bg_color_bgr=(50, 56, 70))
+            return CapturedFrame(frame_bgr=img, timestamp_s=float(self.frame_seq), frame_id=f"v_{self.overlay_mode}_{self.frame_seq}")
+
+        # 渲染连续非周期水下冷蓝光影底图（完全在 sea 范围 H=106,S=120,V∈[132,188]，平移必变、撞墙 MAD==0）
+        img = _make_clean_sea_hud(self.tpl_store)
+        yy, xx = np.mgrid[240:1450:4, 140:750:4].astype(np.float32)
+        wx_grid = xx + float(self.cam_x)
+        wy_grid = yy + float(self.cam_y)
+        wave = (
+            np.sin(wx_grid / 115.0) * np.cos(wy_grid / 130.0)
+            + 0.5 * np.sin((wx_grid + wy_grid) / 95.0)
+        )
+        v_small = np.clip(158.0 + 26.0 * wave, 128.0, 192.0).astype(np.uint8)
+        hsv_small = np.empty((v_small.shape[0], v_small.shape[1], 3), dtype=np.uint8)
+        hsv_small[:, :, 0] = 106
+        hsv_small[:, :, 1] = 122
+        hsv_small[:, :, 2] = v_small
+        bgr_patch = cv2.resize(
+            cv2.cvtColor(hsv_small, cv2.COLOR_HSV2BGR),
+            (750 - 140, 1450 - 240),
+            interpolation=cv2.INTER_LINEAR,
+        )
+        img[240:1450, 140:750] = bgr_patch
+
+        for obj in self.world_objects:
+            sx = int(round(obj["wx"] - self.cam_x))
+            sy = int(round(obj["wy"] - self.cam_y))
+            if not (40 <= sx <= REF_WIN_W - 40 and 250 <= sy <= 1430):
+                continue
+            _draw_floater(img, sx, sy, body_bgr=obj.get("bgr", (40, 210, 240)))
+            if obj.get("checked"):
+                _draw_green_check(img, sx, sy - 42)
+            if self.active_buoy_obj is obj:
+                _draw_buoy_salvage_btn(img, sx + 10, sy + 68)
+
+        return CapturedFrame(frame_bgr=img, timestamp_s=float(self.frame_seq), frame_id=f"v_sea_{self.frame_seq}")
+
+    def handle_click(self, x: float, y: float, label: str = "") -> None:
+        self.click_log.append((x, y, label))
+        if self.overlay_mode == "equip":
+            if x <= 140 and y >= 1450:
+                self.overlay_mode = None
+            return
+        if self.overlay_mode in ("ad_modal", "paid_modal", "congrats"):
+            if self.overlay_mode == "ad_modal" and "trigger_rewarded_ad" in label:
+                self.overlay_mode = None
+            elif self.overlay_mode == "congrats" or "retreat" in label or "dismiss" in label:
+                self.overlay_mode = None
+            return
+
+        # 装备厂快捷栏归位
+        if abs(x - 65.0) <= 30.0 and abs(y - 895.0) <= 30.0:
+            self.cam_x = 0.0
+            self.cam_y = 0.0
+            self.active_buoy_obj = None
+            self.overlay_mode = "equip"
+            return
+
+        # 若当前浮标 `👋 打捞` 圆钮打开，判断是否命中圆钮
+        if self.active_buoy_obj is not None:
+            bx = self.active_buoy_obj["wx"] - self.cam_x + 10.0
+            by = self.active_buoy_obj["wy"] - self.cam_y + 68.0
+            if (x - bx) ** 2 + (y - by) ** 2 <= 65.0**2:
+                self.active_buoy_obj["checked"] = True
+                self.active_buoy_obj = None
+                return
+            self.active_buoy_obj = None
+
+        for obj in self.world_objects:
+            if obj.get("checked"):
+                continue
+            sx = obj["wx"] - self.cam_x
+            sy = obj["wy"] - self.cam_y
+            if (x - sx) ** 2 + (y - sy) ** 2 <= 48.0**2:
+                kind = obj["kind"]
+                if kind == "normal":
+                    obj["checked"] = True
+                elif kind == "buoy":
+                    self.active_buoy_obj = obj
+                elif kind == "ad_floater":
+                    obj["checked"] = True
+                    self.overlay_mode = "ad_modal"
+                elif kind == "paid_trap":
+                    self.overlay_mode = "paid_modal"
+                return
+
+    def handle_drag(self, x1: float, y1: float, x2: float, y2: float, label: str = "") -> None:
+        self.drag_log.append((x1, y1, x2, y2, label))
+        self.active_buoy_obj = None
+        # 手指拖 (x2-x1, y2-y1) -> 镜头移动 -(x2-x1, y2-y1)
+        nx = self.cam_x - (x2 - x1)
+        ny = self.cam_y - (y2 - y1)
+        self.cam_x = max(self.bounds_x[0], min(self.bounds_x[1], nx))
+        self.cam_y = max(self.bounds_y[0], min(self.bounds_y[1], ny))
+
+
+def _build_ctx_with_world(
+    tmp_path: Path,
+    world: _VirtualPanSeaWorld,
+    *,
+    desired_config: dict[str, Any] | None = None,
+) -> tuple[TaskExecutionContext, Any, StateStore]:
+    store = StateStore(tmp_path / "floater_test.db")
+    assets = load_static_asset_bundle()
+    cfg = desired_config or {"gather": {"floater": True, "floaterCollectWhenFull": False}}
+    acc = store.create_account(
+        nickname="漂浮物测号",
+        channel="微信",
+        server_name="1服",
+        server_no="1",
+        account_code="flt-1",
+        sort_order=1,
+        engine_binding={"engineType": "wechat_vision"},
+        default_desired_config=cfg,
+        default_card_prefs=assets.default_card_preferences(),
+    )
+    acc_id = int(acc["id"])
+    store.begin_account_start(acc_id)
+    sink = EngineSink(store)
+    mod = IslandFloaterModule()
+    reg = ModuleRegistry([mod])
+    proj = project_scheduling_config(cfg, module_registry=reg)
+
+    bundle = build_offline_platform_ports(
+        frames=[("init", world.render().frame_bgr)],
+        template_store=world.tpl_store,
+        jitter_scale=0.0,
+        start_wall_ms=_T0_MS,
+        repeat_last=True,
+    )
+    bundle.window.supports_sea_patrol = True  # type: ignore[attr-defined]
+    bundle.window.capture_frame = world.render  # type: ignore[method-assign]
+    bundle.window.next_stream_frame = lambda timeout_s=1.0: world.render()  # type: ignore[method-assign]
+
+    orig_click = bundle.raw_input.click
+    orig_drag = bundle.ports.input_driver.drag
+
+    def _sim_click(x: float, y: float, **kw: Any) -> None:
+        orig_click(x, y, **kw)
+        world.handle_click(x, y, label=str(kw.get("label", "")))
+
+    def _sim_drag(x1: float, y1: float, x2: float, y2: float, **kw: Any) -> None:
+        orig_drag(x1, y1, x2, y2, **kw)
+        world.handle_drag(x1, y1, x2, y2, label=str(kw.get("label", "")))
+
+    bundle.raw_input.click = _sim_click  # type: ignore[method-assign]
+    bundle.ports.input_driver.drag = _sim_drag  # type: ignore[method-assign]
+
+    def _ocr_resolver(frame_id: str, roi_name: str, _roi: tuple[int, int, int, int]) -> list[OcrLine]:
+        if roi_name == "floater_buoy_salvage_btn" and world.active_buoy_obj is not None:
+            return [OcrLine("打捞", 0.99, (20, 40, 80, 68))]
+        if roi_name == "floater_overlay_body":
+            if world.overlay_mode == "ad_modal":
+                return [OcrLine("观看广告", 0.99, (250, 400, 470, 460))]
+            if world.overlay_mode == "paid_modal":
+                return [OcrLine("建筑皮肤", 0.99, (250, 20, 450, 60)), OcrLine("购买钻石", 0.99, (260, 500, 460, 560))]
+            if world.overlay_mode == "congrats":
+                return [OcrLine("恭喜获得", 0.99, (250, 80, 460, 140))]
+        return []
+
+    bundle.ocr._resolver = lambda _roi_bgr, frame_id, roi_name, roi_bbox: _ocr_resolver(
+        str(frame_id or ""), str(roi_name or ""), roi_bbox
+    )
+
+    safety = SafetyRuntime(ports=bundle.ports, account_id=acc_id, epoch="ep-flt-pan", sink=sink)
+    ledger = SharedResourceLedger()
+    fact_store = FactStore.with_builtin_providers(
+        day_key="2026-12-20",
+        epoch="ep-flt-pan",
+        clock_fn=bundle.clock.now_ms,
+    )
+    ctx = TaskExecutionContext.standalone(
+        account_id=acc_id,
+        epoch="ep-flt-pan",
+        desired_config=cfg,
+        projection=proj,
+        sink=sink,
+        ports=bundle.ports,
+        safety=safety,
+        fact_store=fact_store,
+        ledger=ledger,
+        daily_ledger={},
+        runtime_state={},
+        clock_fn=bundle.clock.now_ms,
+        rewarded_ad_ledger=RewardedAdSessionLedger(epoch="ep-flt-pan", exempt_wave_budget=True),
+    )
+    return ctx, bundle, store
+
+
+def test_micro_pan_helpers_enforce_forbidden_and_buoy_button_margin() -> None:
+    """命中付费黑名单或浮标下方按钮贴底的目标须触发微平移，拖拽向量严格落在安全拖拽盒内。"""
+    assert needs_micro_pan_for_target(447.0, 720.0, forbidden_zone=None) is False
+    assert needs_micro_pan_for_target(440.0, 1270.0, forbidden_zone="shortage_modal_buy_diamond") is True
+    # 自身未命中黑名单，但下方 +72px 落入 shortage_modal_buy_diamond (y=1215..1350) -> 也须微平移
+    assert needs_micro_pan_for_target(440.0, 1170.0, forbidden_zone=None) is True
+
+    drag = compute_micro_pan_drag(440.0, 1270.0)
+    assert drag is not None
+    x1, y1, x2, y2 = drag
+    assert 220.0 <= x1 <= 660.0 and 220.0 <= x2 <= 660.0
+    assert 480.0 <= y1 <= 1160.0 and 480.0 <= y2 <= 1160.0
+    # 目标在下方 y=1270，拉向中心 y=720 时手指须向上拖 (y2 < y1)
+    assert y2 < y1
+    assert compute_micro_pan_drag(SAFE_CENTER_PT[0], SAFE_CENTER_PT[1]) is None
+
+
+def test_unconditional_15m_eligibility_ignores_full_warehouse() -> None:
+    """ADR-0033：基础原料全满仓时，只要开启开关且 15 分钟冷却到期，资格评估仍返回 RUNNABLE。"""
+    unit = IslandFloaterModule().task_units()[0]
+    full_statuses = {
+        m: BasicMaterialStatus(material=m, scene="salvage", owned=4200, cap=4200, is_full=True)
+        for m in ("鱼", "塑料", "木材", "碎布", "废金属", "玻璃", "海藻")
+    }
+    fs = FactStore.with_builtin_providers(day_key="2026-12-20", epoch="ep-1", clock_fn=lambda: _T0_MS)
+    fs.set_fact(FACT_HUD_BASIC_MATERIALS, full_statuses)
+
+    fact_rec = fs.get_fact(FACT_HUD_BASIC_MATERIALS)
+    assert fact_rec is not None
+    facts_map = {FACT_HUD_BASIC_MATERIALS: fact_rec}
+
+    view = EligibilityView(
+        account_id=1,
+        day_key="2026-12-20",
+        now_ms=_T0_MS,
+        desired_config={"gather": {"floater": True, "floaterCollectWhenFull": False}},
+        runtime_state={},
+        facts=facts_map,
+    )
+    assert unit.evaluate_eligibility(view).status is TaskEligibilityStatus.RUNNABLE
+
+    # 15 分钟冷却期内依然 WAITING_SCHEDULE
+    view_cd = EligibilityView(
+        account_id=1,
+        day_key="2026-12-20",
+        now_ms=_T0_MS,
+        desired_config={"gather": {"floater": True, "floaterCollectWhenFull": False}},
+        runtime_state={"floaterNextDueAt": _T0_MS + FLOATER_COOLDOWN_MS},
+        facts=facts_map,
+    )
+    assert unit.evaluate_eligibility(view_cd).status is TaskEligibilityStatus.WAITING_SCHEDULE
+
+
+@pytest.mark.asyncio
+async def test_full_pan_patrol_salvages_normal_buoy_forbidden_micro_pan_and_ad(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """端到端离线虚拟海域验证：装备厂复位、环海平移、微平移避黑名单、浮标两段点、激励广告领奖与离场清标。"""
+    tpl_store = VisionTemplateStore()
+    world = _VirtualPanSeaWorld(
+        tpl_store,
+        world_objects=[
+            # 1. 装备厂锚点内湾普通漂浮物（直接安全可点）
+            {"wx": 420.0, "wy": 680.0, "kind": "normal", "bgr": (40, 215, 240)},
+            # 2. 初始落入 shortage_modal_buy_diamond 投影区的漂浮物 -> 必须先微平移入中心再点击！
+            {"wx": 445.0, "wy": 1275.0, "kind": "normal", "bgr": (50, 80, 225)},
+            # 3. 东海白杆球形浮标 -> 首次点弹 👋 打捞，二次点圆钮后冒绿勾 ✔
+            {"wx": 880.0, "wy": 180.0, "kind": "buoy", "bgr": (235, 235, 245)},
+            # 4. 西海激励广告特殊漂浮物 -> 弹出看广告弹窗，经 RewardedAdPlayerService 看完自动领奖
+            {"wx": -80.0, "wy": 150.0, "kind": "ad_floater", "bgr": (60, 190, 250)},
+        ],
+        bounds_x=(-500.0, 500.0),
+        bounds_y=(-650.0, 650.0),
+    )
+    ctx, bundle, store = _build_ctx_with_world(tmp_path, world)
+
+    ad_watch_calls: list[str] = []
+
+    def _fake_watch_ad(self: Any, *, settlement_mode: str = "modal", **_kw: Any) -> RewardedAdResult:
+        ad_watch_calls.append(settlement_mode)
+        world.overlay_mode = None
+        return RewardedAdResult(
+            status=RewardedAdStatus.REWARDED_COMPLETED,
+            ad_duration_s=15.0,
+            settlement_dismissed=True,
+            close_clicks=1,
+            detail="ok",
+        )
+
+    monkeypatch.setattr(
+        "backend.vision.rewarded_ad.RewardedAdPlayerService.watch_rewarded_ad",
+        _fake_watch_ad,
+    )
+
+    unit = IslandFloaterModule().task_units()[0]
+    draft = await unit.execute(
+        ctx,
+        entry=EntryVerificationResult(
+            verified=True, target_name="island.floater:scan", skipped_in_place=True
+        ),
+    )
+
+    assert draft.claimed_made_progress is True
+    assert draft.wake_at_ms is not None and draft.wake_at_ms >= _T0_MS + FLOATER_COOLDOWN_MS
+    assert len(ad_watch_calls) == 1
+    assert all(obj.get("checked") is True for obj in world.world_objects)
+
+    # 严格零滚轮、必须发生过微平移与环海拖拽、绝未裸点黑名单区 (445, 1275)
+    assert any("micro_pan" in d[4] for d in world.drag_log)
+    assert any("patrol_" in d[4] for d in world.drag_log)
+    assert not any(315.0 <= x <= 585.0 and 1215.0 <= y <= 1350.0 for x, y, _ in world.click_log)
+
+    # 校验正交证据涵盖普通、浮标两段点与激励广告三类
+    kinds = {ev.kind for ev in draft.action_evidences}
+    assert "floater_collected" in kinds
+    assert "floater_buoy_salvaged" in kinds
+    assert "floater_ad_claimed" in kinds
+
+    # 离场必停流且清空 stage1 视口复位缓存标记
+    assert bundle.window.is_streaming() is False
+    assert ctx.get_module_output(_STAGE1_CAMERA_RESET_KEY) is False
+    rt = store.get_real_engine_runtime_state(ctx.account_id)
+    assert rt["floaterNextDueAt"] == draft.wake_at_ms
+
+
+@pytest.mark.asyncio
+async def test_paid_hazard_popup_aborts_safely_and_zero_frames_never_reports_noop(
+    tmp_path: Path,
+) -> None:
+    """误触含付费/皮肤弹窗时严禁点业务按钮并安全退回；0 帧采集严禁误报 verified_noop=True。"""
+    tpl_store = VisionTemplateStore()
+    world = _VirtualPanSeaWorld(
+        tpl_store,
+        world_objects=[
+            {"wx": 430.0, "wy": 700.0, "kind": "paid_trap", "bgr": (60, 140, 230)},
+        ],
+        bounds_x=(-50.0, 50.0),
+        bounds_y=(-50.0, 50.0),
+    )
+    ctx, _bundle, _store = _build_ctx_with_world(tmp_path, world)
+    unit = IslandFloaterModule().task_units()[0]
+    draft = await unit.execute(
+        ctx,
+        entry=EntryVerificationResult(
+            verified=True, target_name="island.floater:scan", skipped_in_place=True
+        ),
+    )
+    assert world.overlay_mode is None  # 已安全关闭退回干净 HUD
+    assert draft.claimed_made_progress is False
+    assert draft.unmet_goal_without_progress is True
+
+    # 0 帧场景（流和 capture_frame 均返回 None）绝不能误报 verified_noop=no_floater_detected
+    sub_dir = tmp_path / "zero_frames"
+    sub_dir.mkdir(parents=True, exist_ok=True)
+    ctx0, bundle0, _ = _build_ctx_with_world(sub_dir, world)
+    bundle0.window.supports_sea_patrol = False  # type: ignore[attr-defined]
+    bundle0.window.next_stream_frame = lambda timeout_s=1.0: None  # type: ignore[method-assign]
+    bundle0.window.capture_frame = lambda: (_ for _ in ()).throw(RuntimeError("capture_failed"))  # type: ignore[method-assign]
+    draft0 = await unit.execute(
+        ctx0,
+        entry=EntryVerificationResult(
+            verified=True, target_name="island.floater:scan", skipped_in_place=True
+        ),
+    )
+    assert draft0.verified_noop is False
+    assert draft0.unmet_goal_without_progress is True
+    res0 = ctx0.get_module_output("island.floater")
+    assert res0 is not None and res0.skipped_reason == "no_frames_captured"

@@ -149,6 +149,12 @@ def reset_stage1_equip_camera(
     ctx.set_module_output(_FARM_CAMERA_PAN_DONE_KEY, False)
 
 
+def invalidate_stage1_camera_reset(ctx: TaskExecutionContext | CycleContext) -> None:
+    """基地地图镜头被平移偏离装备厂基准视口后，清零复位缓存标记，防止后续工厂或农田跳过复位盲点。"""
+    ctx.set_module_output(_STAGE1_CAMERA_RESET_KEY, False)
+    ctx.set_module_output(_FARM_CAMERA_PAN_DONE_KEY, False)
+
+
 def ensure_stage1_camera_reset(ctx: CycleContext) -> None:
     """在阶段 1 首次访问基地地面设施前，通过左侧快捷栏装备厂执行单次视口复位（同轮幂等）。"""
     if ctx.get_module_output(_STAGE1_CAMERA_RESET_KEY):
@@ -418,6 +424,7 @@ __all__ = [
     "click_verified_modal_control",
     "dismiss_shortage_modal_if_present",
     "ensure_stage1_camera_reset",
+    "invalidate_stage1_camera_reset",
     "format_shanghai_hhmmss",
     "live_now_ms",
     "ocr_roi",

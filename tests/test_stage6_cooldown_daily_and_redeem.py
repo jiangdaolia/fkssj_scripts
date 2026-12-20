@@ -217,27 +217,15 @@ async def test_stage6_floaters_6fps_stream_15min_cooldown_and_full_warehouse_ski
     }
     safety = SafetyRuntime(ports=bundle.ports, account_id=acc_id, epoch="ep-s6-flt", sink=sink)
 
-    # 1. 满仓时（all_raw_full=True）且 floaterCollectWhenFull=False -> 资格评估 finished_cycle，不开流、零点击
-    ctx_full = await _run_modular_stage6(
-        bundle=bundle,
-        safety=safety,
-        sink=sink,
-        account_id=acc_id,
-        desired_config=desired_config,
-        all_raw_full=True,
-        floater_scan_frames=3,
-    )
-    assert "island.floater:scan" not in ctx_full.executed_tasks
-    assert bundle.window.stream_start_count == 0
-
-    # 2. 未满仓首次运行 -> 开启 6 FPS SCStream，检测到安全带漂浮物并点击，退出时关闭流并落盘 15 分钟冷却
+    # 1. ADR-0033：满仓时（all_raw_full=True）也无条件每 15 分钟巡海打捞（不错过特殊漂浮物/浮标/广告浮物），
+    #    开启 6 FPS SCStream 检测到安全带漂浮物并点击，退出时关闭流并落盘 15 分钟冷却
     ctx_scan = await _run_modular_stage6(
         bundle=bundle,
         safety=safety,
         sink=sink,
         account_id=acc_id,
         desired_config=desired_config,
-        all_raw_full=False,
+        all_raw_full=True,
         floater_scan_frames=3,
     )
     floater_res = ctx_scan.get_module_output("island.floater")
