@@ -252,6 +252,11 @@ class TaskStepRecord:
     emitted_events: tuple[dict[str, Any], ...] = ()
     baseline_observed: bool = False
     pipeline_report: TaskPipelineReport | None = None
+    display_name: str = ""
+    module_card: str = ""
+    started_at_ms: int = 0
+    ended_at_ms: int = 0
+    duration_ms: int = 0
 
 
 @dataclass
@@ -2584,6 +2589,11 @@ class TaskScheduler:
                 state_after=st_after,
                 reason_after=rsn_after,
                 baseline_observed=baseline_observed,
+                display_name=tdesc.display_name,
+                module_card=module.descriptor.target_card or "登录与连接",
+                started_at_ms=now_ms,
+                ended_at_ms=end_ms,
+                duration_ms=max(0, end_ms - now_ms),
             )
 
         end_ms = self._now_ms(ctx)
@@ -2620,6 +2630,11 @@ class TaskScheduler:
                 preempt_timed_out=preempt_timed_out,
                 preempt_withdrawal_ms=withdrawal_ms,
                 pipeline_report=pipeline_report,
+                display_name=tdesc.display_name,
+                module_card=module.descriptor.target_card or "登录与连接",
+                started_at_ms=now_ms,
+                ended_at_ms=end_ms,
+                duration_ms=max(0, end_ms - now_ms),
             )
 
         self._apply_outcome_to_slot(
@@ -2699,6 +2714,11 @@ class TaskScheduler:
             emitted_events=tuple(all_emitted),
             baseline_observed=baseline_observed,
             pipeline_report=pipeline_report,
+            display_name=tdesc.display_name,
+            module_card=module.descriptor.target_card or "登录与连接",
+            started_at_ms=now_ms,
+            ended_at_ms=end_ms,
+            duration_ms=max(0, end_ms - now_ms),
         )
 
     async def drain_until_quiescent(
