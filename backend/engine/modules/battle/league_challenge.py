@@ -570,6 +570,11 @@ class BattleLeagueChallengeTask(BaseAutonomousTask):
         preemptible=True,
         leaves_clean_hud=True,
         watched_config_paths=(("battle", "league"),),
+        implemented_config_paths=(
+            "battle.league.enabled",
+            "battle.league.challenge",
+            "battle.league.keepTickets",
+        ),
     )
 
     def __init__(self, *, module_id: str = LEAGUE_MODULE_ID) -> None:

@@ -121,6 +121,10 @@ def _make_cargo_berth_descriptor(berth_idx: int) -> TaskDescriptor:
             ("island", "cargoDailyLoadLimit"),
             ("island", "trade"),
         ),
+        implemented_config_paths=(
+            "island.cargo",
+            "island.cargoDailyLoadLimit",
+        ),
         requires_facts=(
             FactRequirement(
                 fact_key=FACT_FACTORY_SNAPSHOT,

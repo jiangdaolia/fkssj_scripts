@@ -254,9 +254,9 @@ def test_capabilities_welfare_rewarded_ad_composite_and_zero_cross_card_pollutio
         assert mod_id in ALL_CAPABILITY_MODULE_IDS
         assert ModuleDescriptor(module_id=mod_id).target_card == "福利"
 
-    # 1. 仅注册 welfare.daily -> 「福利」卡片 partial，welfare:福利 connected，welfare:激励广告 unimplemented
+    # 1. 仅注册 welfare.daily -> 「福利」卡片 partial，welfare:福利 partial (6/18)，welfare:激励广告 unimplemented
     daily_only = resolve_account_capabilities(bundle, {"welfare.daily": "connected"}, "wechat_vision")
-    assert daily_only["sections"]["welfare:福利"] == "connected"
+    assert daily_only["sections"]["welfare:福利"] == "partial"
     assert daily_only["sections"]["welfare:激励广告"] == "unimplemented"
     assert daily_only["logCards"]["福利"] == "partial"
     assert daily_only["tabs"]["welfare"]["status"] == "partial"
@@ -279,7 +279,7 @@ def test_capabilities_welfare_rewarded_ad_composite_and_zero_cross_card_pollutio
     assert partial_ads["logCards"]["试炼副本"] == "unimplemented"
     assert partial_ads["logCards"]["闯关"] == "unimplemented"
 
-    # 3. 全部 5 个广告模块 + welfare.daily -> welfare:激励广告 connected，「福利」卡片 connected，
+    # 3. 全部 5 个广告模块 + welfare.daily -> welfare:激励广告 connected (8/8)，welfare:福利与「福利」卡片诚实保持 partial（VIP/月卡/邮件/转盘等未实现），
     #    且 hero.growth / antique.core / battle.stage 仍准确保持 unimplemented
     all_welfare = resolve_account_capabilities(
         bundle,
@@ -290,8 +290,8 @@ def test_capabilities_welfare_rewarded_ad_composite_and_zero_cross_card_pollutio
         "wechat_vision",
     )
     assert all_welfare["sections"]["welfare:激励广告"] == "connected"
-    assert all_welfare["logCards"]["福利"] == "connected"
-    assert all_welfare["tabs"]["welfare"]["status"] == "connected"
+    assert all_welfare["logCards"]["福利"] == "partial"
+    assert all_welfare["tabs"]["welfare"]["status"] == "partial"
     assert all_welfare["modules"]["hero.growth"] == "unimplemented"
     assert all_welfare["modules"]["antique.core"] == "unimplemented"
     assert all_welfare["modules"]["battle.stage"] == "unimplemented"
@@ -304,5 +304,5 @@ def test_capabilities_welfare_rewarded_ad_composite_and_zero_cross_card_pollutio
             "wechat_vision",
             {"welfare.daily": "connected", **{m: "connected" for m in REWARDED_AD_MODULE_IDS}},
         )["福利"]
-        == "connected"
+        == "partial"
     )

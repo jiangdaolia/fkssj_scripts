@@ -482,6 +482,11 @@ class BattleArenaSweepTask(BaseAutonomousTask):
             ("battle", "arena", "sweep"),
             ("battle", "arena", "keepTickets"),
         ),
+        implemented_config_paths=(
+            "battle.arena.enabled",
+            "battle.arena.sweep",
+            "battle.arena.keepTickets",
+        ),
     )
 
     def __init__(self, *, module_id: str = ARENA_MODULE_ID) -> None:

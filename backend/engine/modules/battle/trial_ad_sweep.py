@@ -135,6 +135,11 @@ class BattleTrialAdSweepTask(BaseAutonomousTask):
             ("welfare", "rewardedAd", "trialSweep"),
             ("battle", "trial"),
         ),
+        implemented_config_paths=(
+            "welfare.rewardedAd.enabled",
+            "welfare.rewardedAd.maxPerWake",
+            "welfare.rewardedAd.trialSweep.enabled",
+        ),
     )
 
     def __init__(self, module_id: str = MODULE_ID) -> None:

@@ -222,6 +222,10 @@ class IslandBuildingCollectorTask(BaseAutonomousTask):
         finish_scope=FinishScope.CYCLE,
         preemptible=False,
         watched_config_paths=(("island", "building"),),
+        implemented_config_paths=(
+            "island.building.enabled",
+            "island.building.collect",
+        ),
         requires_facts=(),
         provides_facts=(
             FactProvision(
@@ -352,6 +356,10 @@ class IslandBuildingFacilityBubblesTask(BaseAutonomousTask):
         finish_scope=FinishScope.CYCLE,
         preemptible=True,
         watched_config_paths=(("island", "building"),),
+        implemented_config_paths=(
+            "island.building.enabled",
+            "island.building.collect",
+        ),
         requires_facts=(),
         provides_facts=(),
         leaves_clean_hud=False,

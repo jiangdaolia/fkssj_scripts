@@ -183,6 +183,9 @@ class MockEngine:
     def get_capabilities(self) -> Mapping[str, CapabilityStatus]:
         return {name: "mock" for name in DEFAULT_25_CARD_MODULES}
 
+    def get_implemented_config_paths(self) -> frozenset[str]:
+        return frozenset()
+
     async def start_background_loop(self) -> None:
         if not self._enable_background_loop or self._bg_task is not None:
             return

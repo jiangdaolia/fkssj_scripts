@@ -122,6 +122,7 @@ class IslandFishingModule(BaseActiveGatherModule):
             min_dwell_s=15.0,
             idle_fill_before_quiescence=True,
             watched_config_paths=(("gather", "fishing"),),
+            implemented_config_paths=("gather.fishing",),
             requires_facts=(
                 FactRequirement(
                     fact_key=FACT_HUD_BASIC_MATERIALS,

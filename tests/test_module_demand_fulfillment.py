@@ -1883,7 +1883,7 @@ async def test_real_execution_engine_with_three_fulfillment_modules_e2e_snapshot
             assert caps["demandSources"]["resident"] == "connected"
             assert caps["demandSources"]["museum"] == "unimplemented"
             assert caps["logCards"]["贸易港口"] == "connected"
-            assert caps["logCards"]["居民需求"] == "connected"
+            assert caps["logCards"]["居民需求"] == "partial"
             assert caps["logCards"]["联盟"] == "partial"
 
             cfg = (await client.get(f"/api/game-accounts/{aid}/config")).json()["data"]["desiredConfig"]
