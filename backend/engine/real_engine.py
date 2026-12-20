@@ -92,6 +92,7 @@ from backend.engine.three_module_loop import (
     DEFAULT_THREE_MODULE_FALLBACK_COOLDOWN_S,
     FACTORY_LOOP_GROUP_ID,
     FARM_LOOP_GROUP_ID,
+    FREE_RECRUIT_ALLOWED_MODULE_IDS,
     LEAGUE_ALLOWED_MODULE_IDS,
     MUSEUM_ALLOWED_MODULE_IDS,
     REWARDED_AD_ALLOWED_MODULE_IDS,
@@ -104,6 +105,7 @@ from backend.engine.three_module_loop import (
     resolve_default_independent_group_wake_ms,
     resolve_earliest_factory_claim_ms as resolve_three_module_factory_claim_ms,
     resolve_earliest_farm_mature_ms,
+    resolve_earliest_free_recruit_due_ms,
     resolve_earliest_idle_chest_due_ms,
     resolve_earliest_league_hangup_due_ms,
     resolve_earliest_museum_due_ms,
@@ -168,6 +170,7 @@ class RealSchedulerConfig:
         prevent_display_sleep: bool = True,
         include_rewarded_ad: bool = False,
         include_museum: bool = False,
+        include_free_recruit: bool = False,
         include_stage_afk: bool = False,
         include_league: bool = False,
         gather_trigger_ratio_threshold: float | None = DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD,
@@ -179,6 +182,7 @@ class RealSchedulerConfig:
         当 `include_rewarded_ad=True`（控制台默认模式）时，额外放行 5 个常驻激励广告模块，
         其执行受控制台开关 `welfare.rewardedAd.enabled` 与每日 `FinishScope.DAILY` 持久化门控；
         当 `include_museum=True` 时，额外放行博物馆 4 小时探宝派遣模块（受 `island.museum.enabled` 与冷却门控）；
+        当 `include_free_recruit=True` 时，额外放行英雄/藏品纯免费倒计时模块（受各自纯免费开关与实测倒计时冷却门控）；
         当 `include_stage_afk=True` 时，按任务级白名单精准放行 `welfare.daily:idle_chest`（主线闯关 5h±20% 免费挂机奖励，
         绝不连带放开晚间任务或兑换码）；
         当 `include_league=True` 时，额外放行跨服积分赛 5h±20% 挂机奖励模块（受 `battle.league.enabled && hangupReward` 门控）。
@@ -188,6 +192,8 @@ class RealSchedulerConfig:
             extra_allowed.extend(REWARDED_AD_ALLOWED_MODULE_IDS)
         if include_museum:
             extra_allowed.extend(MUSEUM_ALLOWED_MODULE_IDS)
+        if include_free_recruit:
+            extra_allowed.extend(FREE_RECRUIT_ALLOWED_MODULE_IDS)
         if include_league:
             extra_allowed.extend(LEAGUE_ALLOWED_MODULE_IDS)
         extra_tasks: list[str] = []
@@ -213,6 +219,7 @@ class RealSchedulerConfig:
         prevent_display_sleep: bool = True,
         include_rewarded_ad: bool = False,
         include_museum: bool = False,
+        include_free_recruit: bool = False,
         include_stage_afk: bool = False,
         include_league: bool = False,
         gather_trigger_ratio_threshold: float | None = DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD,
@@ -225,6 +232,7 @@ class RealSchedulerConfig:
             prevent_display_sleep=prevent_display_sleep,
             include_rewarded_ad=include_rewarded_ad,
             include_museum=include_museum,
+            include_free_recruit=include_free_recruit,
             include_stage_afk=include_stage_afk,
             include_league=include_league,
             gather_trigger_ratio_threshold=gather_trigger_ratio_threshold,
@@ -931,6 +939,33 @@ class RealExecutionEngine:
             now_ms=now_ms,
         )
 
+    def _resolve_free_recruit_earliest_due_ms(
+        self, session: _RealAccountSession, *, now_ms: int
+    ) -> int | None:
+        policy = self._scheduler_config.cycle_loop_policy
+        allowed: list[str] | None = None
+        if policy is not None:
+            allowed = [
+                mod_id
+                for mod_id in FREE_RECRUIT_ALLOWED_MODULE_IDS
+                if policy.is_module_allowed(mod_id)
+            ]
+            if not allowed:
+                return None
+        ctx = session.modular_ctx
+        rt_state = (
+            ctx.runtime_state
+            if ctx is not None and isinstance(ctx.runtime_state, Mapping)
+            else None
+        )
+        return resolve_earliest_free_recruit_due_ms(
+            ctx,
+            runtime_state=rt_state,
+            desired_config=session.desired_config,
+            now_ms=now_ms,
+            allowed_module_ids=allowed,
+        )
+
     def _check_task_wakeup_gate(
         self,
         session: _RealAccountSession,
@@ -1080,6 +1115,14 @@ class RealExecutionEngine:
             )
             if earliest_museum_ms is not None and int(earliest_museum_ms) > now_ms:
                 candidates.append(int(earliest_museum_ms))
+            earliest_free_recruit_ms = self._resolve_free_recruit_earliest_due_ms(
+                session, now_ms=now_ms
+            )
+            if (
+                earliest_free_recruit_ms is not None
+                and int(earliest_free_recruit_ms) > now_ms
+            ):
+                candidates.append(int(earliest_free_recruit_ms))
             earliest_idle_chest_ms = self._resolve_idle_chest_earliest_due_ms(
                 session, now_ms=now_ms
             )
@@ -1160,6 +1203,9 @@ class RealExecutionEngine:
             earliest_museum_ms = self._resolve_museum_earliest_due_ms(
                 session, now_ms=now_ms
             )
+            earliest_free_recruit_ms = self._resolve_free_recruit_earliest_due_ms(
+                session, now_ms=now_ms
+            )
             earliest_idle_chest_ms = self._resolve_idle_chest_earliest_due_ms(
                 session, now_ms=now_ms
             )
@@ -1175,6 +1221,7 @@ class RealExecutionEngine:
                 farm_stage_completed_at_ms=session.farm_stage_completed_at_ms,
                 factory_min_next_visit_at_ms=factory_min_next_visit_ms,
                 earliest_museum_ms=earliest_museum_ms,
+                earliest_free_recruit_ms=earliest_free_recruit_ms,
                 earliest_idle_chest_ms=earliest_idle_chest_ms,
                 earliest_league_hangup_ms=earliest_league_hangup_ms,
             )
@@ -1206,10 +1253,11 @@ class RealExecutionEngine:
             else None
         )
         museum_due = self._resolve_museum_earliest_due_ms(session, now_ms=now_ms)
+        free_recruit_due = self._resolve_free_recruit_earliest_due_ms(session, now_ms=now_ms)
         league_due = self._resolve_league_hangup_earliest_due_ms(session, now_ms=now_ms)
         production_candidates = [
             int(ts)
-            for ts in (factory_due, farm_due, museum_due, league_due)
+            for ts in (factory_due, farm_due, museum_due, free_recruit_due, league_due)
             if ts is not None
         ]
         earliest_production_due = min(production_candidates) if production_candidates else None

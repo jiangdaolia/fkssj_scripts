@@ -699,6 +699,20 @@
           "description": "按 4 小时探宝返航或缺料 5 分钟独立定时唤醒收奖并重新委派空闲英雄"
         },
         {
+          "id": "hero.recruit:free",
+          "label": "英雄免费招募",
+          "defaultTier": "P3",
+          "defaultOrder": 56,
+          "description": "按英雄招募界面实测免费倒计时自动唤醒领取纯免费招募（绝不耗券或触发激励广告）"
+        },
+        {
+          "id": "antique.recruit:free",
+          "label": "藏品免费搜集",
+          "defaultTier": "P3",
+          "defaultOrder": 57,
+          "description": "按藏品搜集界面实测免费倒计时自动唤醒领取纯免费搜集（绝不耗券或触发激励广告）"
+        },
+        {
           "id": "island.floater:scan",
           "label": "漂浮物打捞",
           "defaultTier": "P3",
@@ -796,6 +810,8 @@
           "island.building:facility_bubbles",
           "welfare.daily:redeem_codes",
           "island.museum:explore",
+          "hero.recruit:free",
+          "antique.recruit:free",
           "island.floater:scan",
           "island.gather.salvage:collect",
           "island.gather.fishing:collect",

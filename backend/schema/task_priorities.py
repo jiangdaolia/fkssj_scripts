@@ -80,6 +80,18 @@ _FALLBACK_DEFAULT_GROUPS: tuple[dict[str, Any], ...] = (
         "defaultOrder": 55,
     },
     {
+        "id": "hero.recruit:free",
+        "label": "英雄免费招募",
+        "defaultTier": "P3",
+        "defaultOrder": 56,
+    },
+    {
+        "id": "antique.recruit:free",
+        "label": "藏品免费搜集",
+        "defaultTier": "P3",
+        "defaultOrder": 57,
+    },
+    {
         "id": "island.floater:scan",
         "label": "漂浮物打捞",
         "defaultTier": "P3",

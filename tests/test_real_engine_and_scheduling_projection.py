@@ -733,29 +733,31 @@ async def test_real_execution_engine_explicit_capabilities_cross_engine_rebind_z
             assert cap_data["tabs"]["welfare"]["status"] == "connected"
             assert cap_data["sections"]["welfare:激励广告"] == "connected"
             assert cap_data["logCards"]["福利"] == "connected"
-            assert cap_data["logCards"]["英雄"] == "unimplemented"
-            assert cap_data["logCards"]["藏品"] == "unimplemented"
+            assert cap_data["logCards"]["英雄"] == "partial"
+            assert cap_data["logCards"]["藏品"] == "partial"
             assert cap_data["logCards"]["闯关"] == "unimplemented"
             assert cap_data["tabs"]["island"]["status"] == "partial"
             assert cap_data["tabs"]["battle"]["status"] == "partial"
             assert cap_data["tabs"]["guild"]["status"] == "partial"
             assert cap_data["sections"]["guild:联盟"] == "partial"
             assert cap_data["sections"]["island:采集"] == "partial"
+            assert cap_data["sections"]["hero:英雄"] == "partial"
+            assert cap_data["sections"]["antique:藏品"] == "partial"
             assert cap_data["logCards"]["联盟"] == "partial"
             assert cap_data["logCards"]["资源"] == "connected"
             assert cap_data["logCards"]["世界"] == "partial"
             assert cap_data["tabs"]["world"]["status"] == "partial"
 
             # 所有 unimplemented 日志卡片严格不含任何模块数据（零 Mock 模拟污染）；
-            # connected (9 张) 与 partial (联盟 / 世界 / 博物馆探宝 / 积分赛 4 张) 共 13 张卡片由真实引擎投射
+            # connected (9 张) 与 partial (联盟 / 世界 / 博物馆探宝 / 英雄 / 藏品 / 积分赛 6 张) 共 15 张卡片由真实引擎投射
             unimplemented_cards = {
                 card for card, st in cap_data["logCards"].items() if st == "unimplemented"
             }
             active_real_cards = {
                 card for card, st in cap_data["logCards"].items() if st in ("connected", "partial")
             }
-            assert len(unimplemented_cards) == 12
-            assert len(active_real_cards) == 13
+            assert len(unimplemented_cards) == 10
+            assert len(active_real_cards) == 15
             for u_card in unimplemented_cards:
                 assert u_card not in real_state["modules"], f"未实现卡片 {u_card} 不应混入快照数据"
             for c_card in active_real_cards:
