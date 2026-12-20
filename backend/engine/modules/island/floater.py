@@ -243,22 +243,33 @@ class IslandFloaterScanTask(BaseAutonomousTask):
                 },
             )
 
-        # ADR-0033：0 帧采集严禁伪装为 no_floater_detected，必须诚实拦截暴露故障
-        if patrol.frames_processed == 0:
+        # ADR-0033：0 帧采集、0 视口扫描或归位/巡航中途异常中止严禁伪装为 no_floater_detected 或写入 15m 冷却
+        if patrol.frames_processed == 0 or patrol.viewports_visited == 0 or bool(patrol.aborted_reason):
+            skip_reason = (
+                "no_frames_captured"
+                if patrol.frames_processed == 0
+                else (patrol.aborted_reason or "patrol_aborted_no_viewport")
+            )
             res = FloaterScanResult(
                 enabled=True,
-                scanned=False,
-                frames_processed=0,
-                floaters_detected=0,
-                floaters_clicked=0,
-                skipped_reason="no_frames_captured",
+                scanned=patrol.viewports_visited > 0,
+                frames_processed=patrol.frames_processed,
+                floaters_detected=patrol.floaters_detected,
+                floaters_clicked=patrol.floaters_clicked,
+                skipped_reason=skip_reason,
             )
             self._record_result(ctx, res)
+            if patrol.floaters_clicked > 0:
+                return TaskExecutionDraft.completed(
+                    finish_scope=FinishScope.CYCLE,
+                    claimed_made_progress=True,
+                    action_evidences=patrol.evidences,
+                )
             return TaskExecutionDraft.completed(
                 finish_scope=FinishScope.CYCLE,
                 claimed_made_progress=False,
                 unmet_goal_without_progress=True,
-                no_change_attempts=1,
+                no_change_attempts=max(1, patrol.no_change_attempts),
             )
 
         # 检测到目标并尝试点击但全部无变化 -> 假阳性拦截，不写 15m 冷却，不标 made_progress=True
