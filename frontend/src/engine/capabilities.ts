@@ -2,7 +2,10 @@ import rawCapabilities from '@assets/capabilities.json'
 import type { CapabilityStatus, EngineType } from '../types/console'
 import type {
   AccountCapabilitiesPayload,
+  SchemaGroup,
   SchemaTab,
+  SectionCapabilityProgress,
+  TabCapabilityAggregateStatus,
   TabCapabilitySummary,
 } from '../types/desiredConfig'
 import { SCHEMA_TABS } from './schemaEngine'
@@ -39,6 +42,55 @@ const ALL_MODULE_IDS: readonly string[] = Array.from(
   ])
 ).sort()
 
+const SCHEMA_GROUP_BY_SEC_KEY = new Map<string, SchemaGroup>()
+for (const tab of SCHEMA_TABS) {
+  for (const grp of tab.groups) {
+    SCHEMA_GROUP_BY_SEC_KEY.set(`${tab.key}:${grp.label}`, grp)
+  }
+}
+
+const MODULE_TO_SECTIONS = new Map<string, string[]>()
+for (const [secKey, modId] of Object.entries(SECTION_TO_MODULE)) {
+  const bucket = MODULE_TO_SECTIONS.get(modId) ?? []
+  if (!bucket.includes(secKey)) bucket.push(secKey)
+  MODULE_TO_SECTIONS.set(modId, bucket)
+}
+for (const [secKey, mods] of Object.entries(COMPOSITE_SECTION_MODULES)) {
+  for (const modId of mods) {
+    const bucket = MODULE_TO_SECTIONS.get(modId) ?? []
+    if (!bucket.includes(secKey)) bucket.push(secKey)
+    MODULE_TO_SECTIONS.set(modId, bucket)
+  }
+}
+
+export const ONLY_IMPLEMENTED_STORAGE_KEY = 'fkssj.config.onlyImplemented'
+
+const ZERO_DIAMOND_REDLINE_EXACT_PATHS = new Set<string>([
+  'basic.diamondThreshold',
+  'basic.diamondDailyLimit',
+  'island.homeland.workshop.buyDiamonds',
+  'island.dailyGold.enabled',
+  'island.dailyGold.times',
+  'island.discountShop.enabled',
+  'island.discountShop.discounts',
+  'island.discountShop.products',
+  'island.discountShop.dailyTaskOnly',
+  'battle.arena.buyTickets.enabled',
+  'battle.arena.buyTickets.weekdays',
+  'battle.arena.buyTickets.quantity',
+  'battle.trial.heroExp.rubySweep',
+  'battle.trial.forge.rubySweep',
+  'battle.trial.petExp.rubySweep',
+  'world.weekOrder.buyMissing',
+  'world.trade.buySpeedItem',
+  'activity.riverWaves.buyEnergyDrinks',
+  'activity.riverWaves.buyDailyLimit',
+  'activity.cardGame.pvpDiamondDailyLimit',
+  'welfare.weekLottery.prize',
+  'welfare.uniqueLottery.prize',
+  'welfare.uniqueLottery.buyTickets',
+])
+
 function normalizeRealDeclaredStatus(rawVal: string | undefined): CapabilityStatus {
   if (rawVal === 'connected') return 'connected'
   if (rawVal === 'partial') return 'partial'
@@ -55,6 +107,11 @@ function aggregateCompositeStatus(statuses: readonly CapabilityStatus[]): Capabi
   return 'unimplemented'
 }
 
+function whenMatchesVirtualPath(whenClause: string, virtualPath: string): boolean {
+  const raw = String(whenClause || '').trim()
+  return raw === virtualPath || raw.startsWith(`${virtualPath}:`)
+}
+
 export function formatCapabilityBadgeText(status: CapabilityStatus): string {
   if (status === 'connected') return '已实现'
   if (status === 'partial') return '部分实现'
@@ -62,69 +119,232 @@ export function formatCapabilityBadgeText(status: CapabilityStatus): string {
   return '尚未实现'
 }
 
+export function isFieldImplementedOrPartial(
+  status: CapabilityStatus | TabCapabilityAggregateStatus
+): boolean {
+  return status === 'connected' || status === 'partial'
+}
+
+export function isZeroDiamondRedlineField(fieldPath: string): boolean {
+  if (ZERO_DIAMOND_REDLINE_EXACT_PATHS.has(fieldPath)) return true
+  return (
+    fieldPath.endsWith('.rubySweep') ||
+    fieldPath.includes('.buyTickets') ||
+    fieldPath.includes('.buyDiamonds') ||
+    fieldPath.includes('diamond') ||
+    fieldPath.includes('Diamond')
+  )
+}
+
+export function getFieldCapabilityTooltip(fieldPath: string, status: CapabilityStatus): string {
+  if (status === 'connected') {
+    return '真实执行引擎已接入该配置项'
+  }
+  if (status === 'partial') {
+    return '包含已实现与尚未实现的子开关，请展开查看每项状态'
+  }
+  const base = '真实执行引擎尚未接入该配置项，可提前配置并保存，暂不生效'
+  if (isZeroDiamondRedlineField(fieldPath)) {
+    return `${base}。本项目严守零钻石/零付费红线，暂不提供自动消费钻石或付费道具`
+  }
+  return base
+}
+
+export function loadOnlyImplementedFilter(
+  storage?: Pick<Storage, 'getItem'> | null
+): boolean {
+  const store =
+    storage !== undefined
+      ? storage
+      : typeof globalThis.localStorage !== 'undefined'
+        ? globalThis.localStorage
+        : null
+  if (!store) return false
+  try {
+    return store.getItem(ONLY_IMPLEMENTED_STORAGE_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+export function saveOnlyImplementedFilter(
+  enabled: boolean,
+  storage?: Pick<Storage, 'setItem'> | null
+): void {
+  const store =
+    storage !== undefined
+      ? storage
+      : typeof globalThis.localStorage !== 'undefined'
+        ? globalThis.localStorage
+        : null
+  if (!store) return
+  try {
+    store.setItem(ONLY_IMPLEMENTED_STORAGE_KEY, enabled ? '1' : '0')
+  } catch {
+    // 忽略测试环境或隐私模式存储限制
+  }
+}
+
 export function deriveAccountCapabilitiesFromModules(
   engineType: EngineType,
-  declaredModules?: Record<string, CapabilityStatus> | null
+  declaredModules?: Record<string, CapabilityStatus> | null,
+  implementedConfigPaths?: Iterable<string> | null
 ): AccountCapabilitiesPayload {
   const rawDeclared = declaredModules ?? {}
-  const fallback: CapabilityStatus = engineType === 'mock' ? 'mock' : 'unimplemented'
   const normalizedDeclared: Record<string, CapabilityStatus> = {}
 
-  if (engineType !== 'mock') {
-    for (const [key, rawVal] of Object.entries(rawDeclared)) {
-      if (key === 'default') continue
-      const st = normalizeRealDeclaredStatus(rawVal)
-      const canonical = ALIAS_TO_CANONICAL[key] ?? key
-      normalizedDeclared[canonical] = st
-      if (key !== canonical) {
-        normalizedDeclared[key] = st
-      }
+  for (const [key, rawVal] of Object.entries(rawDeclared)) {
+    if (key === 'default') continue
+    const st = normalizeRealDeclaredStatus(rawVal)
+    const canonical = ALIAS_TO_CANONICAL[key] ?? key
+    normalizedDeclared[canonical] = st
+    if (key !== canonical) {
+      normalizedDeclared[key] = st
     }
   }
 
-  const modules: Record<string, CapabilityStatus> = {}
   const defaultRealStatus: CapabilityStatus =
     rawDeclared.default === 'connected' ? 'connected' : 'unimplemented'
+
+  const realModules: Record<string, CapabilityStatus> = {}
+  const modules: Record<string, CapabilityStatus> = {}
   for (const modId of ALL_MODULE_IDS) {
-    if (engineType === 'mock') {
-      modules[modId] = 'mock'
-    } else {
-      modules[modId] = normalizedDeclared[modId] ?? defaultRealStatus
-    }
+    realModules[modId] = normalizedDeclared[modId] ?? defaultRealStatus
+    modules[modId] = engineType === 'mock' ? 'mock' : realModules[modId]
   }
 
-  const sections: Record<string, CapabilityStatus> = {}
-  const tabs: Record<string, TabCapabilitySummary> = {}
+  const explicitPathSet =
+    implementedConfigPaths != null
+      ? new Set(Array.from(implementedConfigPaths, (p) => String(p).trim()).filter(Boolean))
+      : null
+
+  // 1. 收集所有非 hidden 字段与虚拟父开关的子字段映射（口径与后端 capabilities.py 完全一致）
+  const visibleVirtualPaths: string[] = []
+  const virtualChildren: Record<string, string[]> = {}
+  const groupEntries: Array<{
+    tabKey: string
+    secKey: string
+    secModStatus: CapabilityStatus
+    visFields: SchemaGroup['fields']
+  }> = []
 
   for (const tab of SCHEMA_TABS) {
-    let connectedCount = 0
-    let partialCount = 0
-    let allMock = true
     for (const grp of tab.groups) {
       const secKey = `${tab.key}:${grp.label}`
       const compositeMods = COMPOSITE_SECTION_MODULES[secKey]
-      let st: CapabilityStatus
-      if (engineType !== 'mock' && compositeMods) {
-        st = aggregateCompositeStatus(compositeMods.map((m) => modules[m] || fallback))
-      } else {
-        const modId = SECTION_TO_MODULE[secKey] || ''
-        st = modules[modId] || fallback
+      const secModStatus = compositeMods
+        ? aggregateCompositeStatus(compositeMods.map((m) => realModules[m] ?? 'unimplemented'))
+        : realModules[SECTION_TO_MODULE[secKey] || ''] ?? 'unimplemented'
+      const visFields = grp.fields.filter((f) => !f.hidden)
+      groupEntries.push({ tabKey: tab.key, secKey, secModStatus, visFields })
+      for (const f of visFields) {
+        if (f.path.startsWith('@')) {
+          visibleVirtualPaths.push(f.path)
+          if (!virtualChildren[f.path]) virtualChildren[f.path] = []
+        }
       }
-      sections[secKey] = st
+    }
+  }
+
+  for (const entry of groupEntries) {
+    for (const f of entry.visFields) {
+      if (f.path.startsWith('@')) continue
+      const whenList = f.when ?? []
+      for (const vpath of visibleVirtualPaths) {
+        if (whenList.some((w) => whenMatchesVirtualPath(w, vpath))) {
+          if (!virtualChildren[vpath].includes(f.path)) {
+            virtualChildren[vpath].push(f.path)
+          }
+        }
+      }
+    }
+  }
+
+  // 2. 派生每个可见字段状态（绝不覆盖为 'mock'）
+  const fields: Record<string, CapabilityStatus> = {}
+  for (const entry of groupEntries) {
+    for (const f of entry.visFields) {
+      if (f.path.startsWith('@')) {
+        fields[f.path] = 'unimplemented'
+      } else if (explicitPathSet !== null) {
+        fields[f.path] = explicitPathSet.has(f.path) ? 'connected' : 'unimplemented'
+      } else {
+        fields[f.path] = entry.secModStatus === 'connected' ? 'connected' : 'unimplemented'
+      }
+    }
+  }
+
+  for (const vpath of visibleVirtualPaths) {
+    const children = virtualChildren[vpath] ?? []
+    if (children.length > 0) {
+      fields[vpath] = aggregateCompositeStatus(children.map((c) => fields[c] ?? 'unimplemented'))
+    } else if (explicitPathSet !== null) {
+      fields[vpath] = explicitPathSet.has(vpath) ? 'connected' : 'unimplemented'
+    } else {
+      fields[vpath] = 'unimplemented'
+    }
+  }
+
+  // 3. 自底向上统计各分组 sectionProgress 与 sections（绝不因 mock 角色覆盖为 'mock'）
+  const sectionProgress: Record<string, SectionCapabilityProgress> = {}
+  const sections: Record<string, CapabilityStatus> = {}
+
+  for (const entry of groupEntries) {
+    const totalCount = entry.visFields.length
+    if (totalCount === 0) {
+      const st = entry.secModStatus === 'mock' ? 'unimplemented' : entry.secModStatus
+      sectionProgress[entry.secKey] = {
+        status: st,
+        implementedCount: 0,
+        totalCount: 0,
+        label: formatCapabilityBadgeText(st),
+      }
+      sections[entry.secKey] = st
+      continue
+    }
+
+    const implementedCount = entry.visFields.filter((f) => fields[f.path] === 'connected').length
+    const hasPartial = entry.visFields.some((f) => fields[f.path] === 'partial')
+
+    let secStatus: CapabilityStatus
+    let secLabel: string
+    if (implementedCount === totalCount) {
+      secStatus = 'connected'
+      secLabel = '已实现'
+    } else if (implementedCount > 0 || hasPartial) {
+      secStatus = 'partial'
+      secLabel = `部分实现 ${implementedCount}/${totalCount}`
+    } else if (explicitPathSet === null && entry.secModStatus === 'partial') {
+      secStatus = 'partial'
+      secLabel = `部分实现 0/${totalCount}`
+    } else {
+      secStatus = 'unimplemented'
+      secLabel = '尚未实现'
+    }
+
+    sectionProgress[entry.secKey] = {
+      status: secStatus,
+      implementedCount,
+      totalCount,
+      label: secLabel,
+    }
+    sections[entry.secKey] = secStatus
+  }
+
+  // 4. 聚合九大页签进度摘要（与后端 resolve_account_capabilities 一致，绝不返回 'mock'）
+  const tabs: Record<string, TabCapabilitySummary> = {}
+  for (const tab of SCHEMA_TABS) {
+    let connectedCount = 0
+    let partialCount = 0
+    for (const grp of tab.groups) {
+      const secKey = `${tab.key}:${grp.label}`
+      const st = sections[secKey] ?? 'unimplemented'
       if (st === 'connected') connectedCount++
       else if (st === 'partial') partialCount++
-      if (st !== 'mock') allMock = false
     }
     const totalCount = tab.groups.length
     const activeGroupCount = connectedCount + partialCount
-    if (engineType === 'mock' && allMock) {
-      tabs[tab.key] = {
-        status: 'mock',
-        label: '尚未实现（当前为模拟数据）',
-        connectedCount: 0,
-        totalCount,
-      }
-    } else if (totalCount > 0 && connectedCount === totalCount && partialCount === 0) {
+    if (totalCount > 0 && connectedCount === totalCount && partialCount === 0) {
       tabs[tab.key] = {
         status: 'connected',
         label: '已实现',
@@ -148,60 +368,95 @@ export function deriveAccountCapabilitiesFromModules(
     }
   }
 
+  // 5. 需求优先级 12 类来源状态（同样反映真实执行引擎状态，绝不覆盖为 'mock'）
   const demandSources: Record<string, CapabilityStatus> = {}
   for (const [src, modId] of Object.entries(DEMAND_TO_MODULE)) {
-    demandSources[src] = modules[modId] || fallback
+    demandSources[src] = realModules[modId] ?? 'unimplemented'
   }
 
+  // 6. 日志抽屉 25 类卡片状态：mock 角色保留 'mock' 标识用于模拟数据提示；真实引擎与分组同口径
   const logCards: Record<string, CapabilityStatus> = {}
   for (const [cardName, modId] of Object.entries(LOG_CARD_TO_MODULE)) {
     if (engineType === 'mock') {
       logCards[cardName] = 'mock'
       continue
     }
+    let explicitOverride = false
+    let moduleStatus: CapabilityStatus
     if (Object.prototype.hasOwnProperty.call(rawDeclared, cardName)) {
-      logCards[cardName] = normalizeRealDeclaredStatus(rawDeclared[cardName])
+      moduleStatus = normalizeRealDeclaredStatus(rawDeclared[cardName])
+      explicitOverride = true
+    } else {
+      const compositeMods = COMPOSITE_LOG_CARD_MODULES[cardName]
+      if (compositeMods) {
+        const cardAliases = CARD_ALIASES[cardName] ?? []
+        const otherCardPrimaries = new Set(
+          Object.entries(LOG_CARD_TO_MODULE)
+            .filter(([otherCard]) => otherCard !== cardName)
+            .map(([, primaryMod]) => primaryMod)
+        )
+        const explicitGroupConnected = cardAliases.some(
+          (aliasId) =>
+            !compositeMods.includes(aliasId) &&
+            !otherCardPrimaries.has(aliasId) &&
+            rawDeclared[aliasId] === 'connected'
+        )
+        if (explicitGroupConnected) {
+          moduleStatus = 'connected'
+          explicitOverride = true
+        } else {
+          moduleStatus = aggregateCompositeStatus(
+            compositeMods.map((m) => realModules[m] ?? 'unimplemented')
+          )
+        }
+      } else {
+        let st = realModules[modId] ?? 'unimplemented'
+        if (st !== 'connected' && st !== 'partial') {
+          const cardAliases = CARD_ALIASES[cardName] ?? []
+          for (const aliasId of cardAliases) {
+            const aliasVal = rawDeclared[aliasId]
+            if (aliasVal === 'connected' || aliasVal === 'partial') {
+              st = aliasVal
+              break
+            }
+          }
+        }
+        moduleStatus = st === 'connected' || st === 'partial' ? st : 'unimplemented'
+      }
+    }
+
+    if (explicitOverride || moduleStatus === 'unimplemented') {
+      logCards[cardName] = moduleStatus
       continue
     }
-    const compositeMods = COMPOSITE_LOG_CARD_MODULES[cardName]
-    if (compositeMods) {
-      const cardAliases = CARD_ALIASES[cardName] ?? []
-      const otherCardPrimaries = new Set(
-        Object.entries(LOG_CARD_TO_MODULE)
-          .filter(([otherCard]) => otherCard !== cardName)
-          .map(([, primaryMod]) => primaryMod)
-      )
-      const explicitGroupConnected = cardAliases.some(
-        (aliasId) =>
-          !compositeMods.includes(aliasId) &&
-          !otherCardPrimaries.has(aliasId) &&
-          rawDeclared[aliasId] === 'connected'
-      )
-      logCards[cardName] = explicitGroupConnected
-        ? 'connected'
-        : aggregateCompositeStatus(compositeMods.map((m) => modules[m] || fallback))
-      continue
-    }
-    let st = modules[modId] || fallback
-    if (st !== 'connected' && st !== 'partial') {
-      const cardAliases = CARD_ALIASES[cardName] ?? []
-      for (const aliasId of cardAliases) {
-        const aliasVal = rawDeclared[aliasId]
-        if (aliasVal === 'connected' || aliasVal === 'partial') {
-          st = aliasVal
-          break
+
+    const cardMods = COMPOSITE_LOG_CARD_MODULES[cardName] ?? [modId]
+    const relatedSections: string[] = []
+    for (const cm of cardMods) {
+      for (const secKey of MODULE_TO_SECTIONS.get(cm) ?? []) {
+        if (sections[secKey] && !relatedSections.includes(secKey)) {
+          relatedSections.push(secKey)
         }
       }
     }
-    logCards[cardName] = st === 'connected' || st === 'partial' ? st : 'unimplemented'
+    if (relatedSections.length > 0) {
+      const secAgg = aggregateCompositeStatus(relatedSections.map((s) => sections[s]))
+      logCards[cardName] =
+        moduleStatus === 'connected' && secAgg !== 'connected' ? 'partial' : moduleStatus
+    } else {
+      logCards[cardName] = moduleStatus
+    }
   }
 
   return {
     engineType,
     modules,
+    fields,
+    sectionProgress,
     sections,
     demandSources,
     logCards,
+    capabilities: logCards,
     tabs,
   }
 }
@@ -212,6 +467,77 @@ export function buildFallbackAccountCapabilities(
   return deriveAccountCapabilitiesFromModules(engineType, null)
 }
 
+export function getFieldCapability(
+  capabilities: AccountCapabilitiesPayload | null | undefined,
+  fieldPath: string,
+  fallbackEngineType: EngineType = 'mock'
+): CapabilityStatus {
+  const resolved = capabilities || buildFallbackAccountCapabilities(fallbackEngineType)
+  const raw = resolved.fields?.[fieldPath]
+  if (raw === 'connected' || raw === 'partial') return raw
+  return 'unimplemented'
+}
+
+export function getSectionProgress(
+  capabilities: AccountCapabilitiesPayload | null | undefined,
+  tabKey: string,
+  sectionLabel: string,
+  fallbackEngineType: EngineType = 'mock'
+): SectionCapabilityProgress {
+  const resolved = capabilities || buildFallbackAccountCapabilities(fallbackEngineType)
+  const secKey = `${tabKey}:${sectionLabel}`
+  const explicit = resolved.sectionProgress?.[secKey]
+  if (explicit) {
+    const status: CapabilityStatus =
+      explicit.status === 'connected' || explicit.status === 'partial'
+        ? explicit.status
+        : 'unimplemented'
+    const label =
+      explicit.status === 'mock' ? '尚未实现' : explicit.label || formatCapabilityBadgeText(status)
+    return {
+      status,
+      implementedCount: Number(explicit.implementedCount) || 0,
+      totalCount: Number(explicit.totalCount) || 0,
+      label,
+    }
+  }
+
+  const group = SCHEMA_GROUP_BY_SEC_KEY.get(secKey)
+  const visFields = group ? group.fields.filter((f) => !f.hidden) : []
+  const totalCount = visFields.length
+
+  if (resolved.fields && Object.keys(resolved.fields).length > 0 && totalCount > 0) {
+    const implementedCount = visFields.filter((f) => resolved.fields?.[f.path] === 'connected').length
+    const hasPartial = visFields.some((f) => resolved.fields?.[f.path] === 'partial')
+    if (implementedCount === totalCount) {
+      return { status: 'connected', implementedCount, totalCount, label: '已实现' }
+    }
+    if (implementedCount > 0 || hasPartial) {
+      return {
+        status: 'partial',
+        implementedCount,
+        totalCount,
+        label: `部分实现 ${implementedCount}/${totalCount}`,
+      }
+    }
+    return { status: 'unimplemented', implementedCount: 0, totalCount, label: '尚未实现' }
+  }
+
+  const rawSec = resolved.sections[secKey]
+  if (rawSec === 'connected') {
+    return { status: 'connected', implementedCount: totalCount, totalCount, label: '已实现' }
+  }
+  if (rawSec === 'partial') {
+    return {
+      status: 'partial',
+      implementedCount: 0,
+      totalCount,
+      label: totalCount > 0 ? `部分实现 0/${totalCount}` : '部分实现',
+    }
+  }
+  return { status: 'unimplemented', implementedCount: 0, totalCount, label: '尚未实现' }
+}
+
 export function getSectionCapability(
   capabilities: AccountCapabilitiesPayload | null | undefined,
   tabKey: string,
@@ -220,8 +546,13 @@ export function getSectionCapability(
 ): CapabilityStatus {
   const resolved = capabilities || buildFallbackAccountCapabilities(fallbackEngineType)
   const secKey = `${tabKey}:${sectionLabel}`
-  if (resolved.sections[secKey]) return resolved.sections[secKey]
-  return resolved.engineType === 'mock' ? 'mock' : 'unimplemented'
+  const prog = resolved.sectionProgress?.[secKey]
+  if (prog) {
+    return prog.status === 'connected' || prog.status === 'partial' ? prog.status : 'unimplemented'
+  }
+  const raw = resolved.sections[secKey]
+  if (raw === 'connected' || raw === 'partial') return raw
+  return 'unimplemented'
 }
 
 export function getDemandSourceCapability(
@@ -230,8 +561,9 @@ export function getDemandSourceCapability(
   fallbackEngineType: EngineType = 'mock'
 ): CapabilityStatus {
   const resolved = capabilities || buildFallbackAccountCapabilities(fallbackEngineType)
-  if (resolved.demandSources[sourceKey]) return resolved.demandSources[sourceKey]
-  return resolved.engineType === 'mock' ? 'mock' : 'unimplemented'
+  const raw = resolved.demandSources[sourceKey]
+  if (raw === 'connected' || raw === 'partial') return raw
+  return 'unimplemented'
 }
 
 export function getTabCapabilitySummary(
@@ -240,10 +572,11 @@ export function getTabCapabilitySummary(
   fallbackEngineType: EngineType = 'mock'
 ): TabCapabilitySummary {
   const resolved = capabilities || buildFallbackAccountCapabilities(fallbackEngineType)
-  if (resolved.tabs[tab.key]) return resolved.tabs[tab.key]
+  const summary = resolved.tabs[tab.key]
+  if (summary && summary.status !== 'mock') return summary
   return {
-    status: resolved.engineType === 'mock' ? 'mock' : 'unimplemented',
-    label: resolved.engineType === 'mock' ? '尚未实现（当前为模拟数据）' : '尚未实现',
+    status: 'unimplemented',
+    label: '尚未实现',
     connectedCount: 0,
     totalCount: tab.groups.length,
   }

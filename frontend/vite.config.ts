@@ -44,6 +44,7 @@ export default defineConfig({
         path.resolve(__dirname, 'src/__tests__/worldOverviewSectionUi.test.ts'),
         path.resolve(__dirname, 'src/__tests__/configFieldControlLockedSwitch.test.ts'),
         path.resolve(__dirname, 'src/__tests__/consoleCodeObjectHygiene.test.ts'),
+        path.resolve(__dirname, 'src/__tests__/fieldCapabilitiesAndFilterUi.test.ts'),
       ],
     },
   },

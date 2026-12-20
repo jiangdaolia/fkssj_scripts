@@ -657,7 +657,7 @@ onBeforeUnmount(() => {
               {{
                 effectiveEngineType === 'wechat_vision'
                   ? '真实执行引擎 · 未实现模块零假数据污染'
-                  : '内置模拟运行 · 25 类模块确定性投影'
+                  : '内置模拟运行 · 25 类模块模拟快照演示'
               }}
             </span>
 
