@@ -652,18 +652,15 @@ async def test_http_clear_task_degradation_subtask_berth_bootstrap_and_running_p
             assert bmap_after["island.building:collector"]["state"] == "ready"
             assert bmap_after["island.building:collector"]["canClearDegraded"] is False
 
-            # 5. 运行中任务被暂停：立即触发软抢占信号并撤销共享资源账本预留
+            # 5. 运行中任务被暂停：立即触发软抢占信号并清空模块需求表对应行
             slot_b1 = scheduler._slots["island.cargo:berth_1"]
             slot_b1.is_running = True
             slot_b1.running_started_at_ms = clock_now[0]
-            if scheduler.ledger is not None:
-                scheduler.ledger.set_inventory_snapshot(stock={"布匹": 5}, in_progress={})
-                scheduler.ledger.set_task_demands(
-                    "island.cargo:berth_1", {"布匹": 3}, require_full_completion=True
+            if scheduler.demand_table is not None:
+                scheduler.demand_table.set_demands(
+                    "island.cargo:berth_1", {"布匹": 3}, demand_source="trade"
                 )
-                assert scheduler.ledger.gap_plan.reservations_by_source.get(
-                    "island.cargo:berth_1"
-                ) == {"布匹": 3}
+                assert scheduler.demand_table.get_demands("island.cargo:berth_1") == {"布匹": 3}
 
             pause_running = await client.post(
                 f"/api/game-accounts/{aid}/tasks/pause",
@@ -671,11 +668,12 @@ async def test_http_clear_task_degradation_subtask_berth_bootstrap_and_running_p
             )
             assert pause_running.status_code == 200
             assert scheduler.should_preempt_running(now_ms=clock_now[0]) is True
-            if scheduler.ledger is not None:
-                assert (
-                    "island.cargo:berth_1"
-                    not in scheduler.ledger.gap_plan.reservations_by_source
-                )
+            if scheduler.demand_table is not None:
+                assert scheduler.demand_table.has_source("island.cargo:berth_1") is False
+            pause_sched = pause_running.json()["data"]["scheduler"]
+            assert "moduleDemandTable" in pause_sched
+            assert "ledgerFreshness" not in pause_sched
+            assert all("inheritedFrom" not in t for t in pause_sched["tasks"])
             slot_b1.is_running = False
 
             # 未知 taskId 返回 422
@@ -1003,11 +1001,7 @@ async def test_task_control_and_task_priorities_hot_reload_unified_scheduler_syn
 
     # 验证 bind_active_scheduler 显式绑定后与 set_task_paused / clear_task_degradation / on_config_updated 共用同一实例
     eff_reg = eng._effective_task_registry()
-    bound_ledger = SharedResourceLedger(
-        registry=eff_reg,
-        projection=session.projection,
-        desired_config=cfg,
-    )
+    bound_ledger = SharedResourceLedger()
     bound_scheduler = TaskScheduler(
         registry=eff_reg,
         ledger=bound_ledger,

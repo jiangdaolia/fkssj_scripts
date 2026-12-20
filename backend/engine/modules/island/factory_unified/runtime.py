@@ -8,16 +8,22 @@ from typing import Any
 
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.core.contracts import ActionEvidence
+from backend.engine.core.demand_table import (
+    OrderedDemandRow,
+    PriorityDeductedDemandPlan,
+)
 from backend.engine.core.executor import DEFAULT_MAX_CONSECUTIVE_NO_CHANGE
 from backend.engine.factory_production_planner import (
     DEFAULT_QUEUE_CAPACITY,
     EXCLUDED_REGULAR_FACTORY_BUILDINGS,
     collect_consumed_instant_refills,
+    compute_factory_demand_plan,
     plan_empty_building_instant_topups,
 )
 from backend.engine.factory_progress_ledger import AccountFactoryProgressState
 from backend.engine.modules.island.factory_unified.skip_gate import (
-    extract_order_demands_and_priorities,
+    extract_farm_seed_demands,
+    resolve_active_demand_rows,
     resolve_disabled_regular_factories,
     resolve_regular_targets_from_projection,
 )
@@ -61,7 +67,6 @@ class UnifiedProduceRuntime:
         fac._enrich_instant_items_from_daily_fac(ctx, state, self.effective_instant_items)
         self.newly_observed_instant: set[str] = set()
 
-        self.reserved_inventory: dict[str, int] = fac._reserved_inventory_fac(ctx)
         self.raw_inventory: dict[str, int] = dict(state.dynamic.stock)
         for b_snap in self.stage1_factories.values():
             for it, qty in b_snap.stock.items():
@@ -74,9 +79,11 @@ class UnifiedProduceRuntime:
         self.in_progress_by_item: dict[str, int] = (
             dict(ctx.ledger.in_progress) if ctx.ledger is not None else {}
         )
-        self.order_demands, self.order_item_priority, self.farm_seed_demands = (
-            extract_order_demands_and_priorities(ctx)
+        self.demand_rows: tuple[OrderedDemandRow, ...] = resolve_active_demand_rows(
+            ctx, proj=proj
         )
+        init_plan = self.current_demand_plan()
+        self.order_demands: dict[str, int] = dict(init_plan.crafted_net_demands)
         self.disabled_factories = resolve_disabled_regular_factories(
             proj, degradation=ctx.degradation
         )
@@ -176,6 +183,27 @@ class UnifiedProduceRuntime:
                 ):
                     out[b] = frozenset()
         return out
+
+    def current_demand_plan(self) -> PriorityDeductedDemandPlan:
+        """基于当前实时物理库存与在产，按 `demandPriority` 逐行抵扣模块需求表。"""
+        return compute_factory_demand_plan(
+            self.demand_rows,
+            raw_inventory=self.raw_inventory,
+            in_progress_by_item=self.in_progress_by_item,
+            recipes=self.ctx.recipes,
+        )
+
+    def current_order_demands(self) -> dict[str, int]:
+        if not self.fac_proj.demand_produce_enabled or not self.demand_rows:
+            return {}
+        return dict(self.current_demand_plan().crafted_net_demands)
+
+    def current_farm_seed_demands(self) -> dict[str, int]:
+        if not self.demand_rows:
+            return {}
+        return extract_farm_seed_demands(
+            self.demand_rows, self.current_demand_plan(), self.ctx.recipes
+        )
 
     def current_regular_targets(self) -> dict[str, int]:
         return resolve_regular_targets_from_projection(
@@ -362,9 +390,8 @@ class UnifiedProduceRuntime:
                 disabled_factories=self.disabled_factories,
                 is_building_empty=True,
                 stock_cap=self.proj.native_stock_cap,
-                order_demands=(
-                    self.order_demands if self.fac_proj.demand_produce_enabled else None
-                ),
+                demand_rows=self.demand_rows,
+                demand_produce_enabled=self.fac_proj.demand_produce_enabled,
             )
             for act in acts:
                 node = self.ctx.recipes.get(act.item)

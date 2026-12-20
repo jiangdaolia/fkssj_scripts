@@ -139,12 +139,7 @@ async def _run_flat_guarded_round(
     ledger = (
         scheduler.ledger
         if scheduler is not None
-        else SharedResourceLedger(
-            registry=registry,
-            projection=projection,
-            desired_config=desired_config,
-            degradation=safety.degradation,
-        )
+        else SharedResourceLedger()
     )
     sched = scheduler or TaskScheduler(
         registry=registry,

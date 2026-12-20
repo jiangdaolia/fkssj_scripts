@@ -264,12 +264,7 @@ async def test_building_and_welfare_facility_bubbles_coordination_no_duplicate_c
         config=SafetyRuntimeConfig(),
     )
     projection = project_scheduling_config(cfg, module_registry=registry)
-    ledger = SharedResourceLedger(
-        registry=registry,
-        projection=projection,
-        desired_config=cfg,
-        degradation=safety.degradation,
-    )
+    ledger = SharedResourceLedger()
     scheduler = TaskScheduler(registry=registry, ledger=ledger)
     ctx = CycleContext.for_snapshot(
         account_id=acc_id,
@@ -556,12 +551,7 @@ async def test_resource_composite_card_single_module_degradation_alert_isolation
         config=SafetyRuntimeConfig(),
     )
     projection = project_scheduling_config(cfg, module_registry=registry)
-    ledger = SharedResourceLedger(
-        registry=registry,
-        projection=projection,
-        desired_config=cfg,
-        degradation=safety.degradation,
-    )
+    ledger = SharedResourceLedger()
     scheduler = TaskScheduler(registry=registry, ledger=ledger)
     ctx = CycleContext.for_snapshot(
         account_id=acc_id,

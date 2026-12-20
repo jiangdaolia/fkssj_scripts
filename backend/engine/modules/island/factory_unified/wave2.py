@@ -22,6 +22,8 @@ from typing import Any, Literal
 from backend.engine.factory_production_planner import (
     DEFAULT_QUEUE_CAPACITY,
     EXCLUDED_REGULAR_FACTORY_BUILDINGS,
+    compute_higher_priority_forbidden_items,
+    compute_restock_forbidden_items,
     select_next_item_for_empty_building,
 )
 from backend.engine.factory_progress_bridge import persist_factory_progress_state
@@ -276,7 +278,7 @@ def _dispatch_wave2_click_outcome(
     if outcome == "preempted":
         runtime.preempted_now = True
         return "break", 0
-    if outcome == "reserved_yield":
+    if outcome == "priority_yield":
         bldg_skipped_items.add(decision.item)
         return "continue", 0
     if outcome in (
@@ -571,12 +573,8 @@ def _execute_single_wave2_building(
             stock_cap=runtime.proj.native_stock_cap,
             demand_produce_enabled=runtime.fac_proj.demand_produce_enabled,
             raw_inventory=runtime.raw_inventory,
-            reserved_inventory=runtime.reserved_inventory,
             in_progress_by_item=runtime.in_progress_by_item,
-            order_demands=(
-                runtime.order_demands if runtime.fac_proj.demand_produce_enabled else None
-            ),
-            order_item_priority=runtime.order_item_priority,
+            demand_rows=runtime.demand_rows,
             permanent_instant_items=runtime.effective_instant_items,
             daily_known_durations_s=known_durs_now,
             max_known_duration_s=slot_budget_s,
@@ -592,6 +590,17 @@ def _execute_single_wave2_building(
             node, ordered_recipes=bldg_ordered, fallback_idx=0
         )
         already_sel = last_selected_item == decision.item
+        if decision.is_order_demand and decision.order_priority_rank is not None:
+            forbidden_ings = compute_higher_priority_forbidden_items(
+                runtime.demand_rows,
+                decision.order_priority_rank,
+                recipes=runtime.ctx.recipes,
+            )
+        else:
+            forbidden_ings = compute_restock_forbidden_items(
+                runtime.demand_rows,
+                recipes=runtime.ctx.recipes,
+            )
 
         # 分支 A：空厂第 1 槽且耗时未知 -> 点 1 件等 5 秒实机探测（0 气泡点击）
         if occupied_slots == 0 and not decision.is_known_duration:
@@ -605,7 +614,7 @@ def _execute_single_wave2_building(
                 scroll_state=bldg_scroll,
                 already_selected=already_sel,
                 raw_inventory=runtime.raw_inventory,
-                reserved_inventory=runtime.reserved_inventory,
+                forbidden_ingredients=forbidden_ings,
                 live_calibrated_items=runtime.live_calibrated_items,
             )
             last_selected_item = decision.item
@@ -666,7 +675,7 @@ def _execute_single_wave2_building(
             scroll_state=bldg_scroll,
             already_selected=already_sel,
             raw_inventory=runtime.raw_inventory,
-            reserved_inventory=runtime.reserved_inventory,
+            forbidden_ingredients=forbidden_ings,
             live_calibrated_items=runtime.live_calibrated_items,
             allow_instant_promotion=(occupied_slots == 0),
         )
@@ -829,14 +838,8 @@ def run_wave2_offline_plan_and_execute(
                 stock_cap=runtime.proj.native_stock_cap,
                 demand_produce_enabled=runtime.fac_proj.demand_produce_enabled,
                 raw_inventory=runtime.raw_inventory,
-                reserved_inventory=runtime.reserved_inventory,
                 in_progress_by_item=runtime.in_progress_by_item,
-                order_demands=(
-                    runtime.order_demands
-                    if runtime.fac_proj.demand_produce_enabled
-                    else None
-                ),
-                order_item_priority=runtime.order_item_priority,
+                demand_rows=runtime.demand_rows,
                 permanent_instant_items=runtime.effective_instant_items,
                 daily_known_durations_s=known_durs_map,
                 daily_calibration=runtime.state.daily,

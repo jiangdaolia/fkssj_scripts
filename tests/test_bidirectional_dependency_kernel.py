@@ -11,7 +11,7 @@ from backend.engine.core.contracts import (
     TaskDescriptor,
     TaskRole,
 )
-from backend.engine.core.ledger import SharedResourceLedger, UnsatisfiableReason
+from backend.engine.core.ledger import SharedResourceLedger
 from backend.engine.core.registry import ModuleRegistry
 from backend.engine.scheduling_projector import project_scheduling_config
 from backend.schema.assets import load_static_asset_bundle
@@ -34,171 +34,52 @@ def _build_economy_config() -> dict:
     return cfg
 
 
-def test_unified_resource_request_queue_priority_inheritance_and_non_reservation_protection() -> None:
-    """Slice 1: 非消费角色（产供/自定义）可提交资源请求；优先级继承严格封顶 P1 插队；默认不锁仓绝不阻塞高优订单自由库存；增量回写自动唤醒且 6 类原因码静默收敛。"""
-
-    from tests.helpers.autonomous_stubs import FunctionTaskUnit
-
-    class CargoMod(BaseGameplayModule):
-        descriptor = ModuleDescriptor(
-            module_id="island.cargo",
-            target_card="贸易港口",
-            demand_source="trade",
-            establishes_reservation=True,
-        )
-        units = (
-            FunctionTaskUnit(
-                TaskDescriptor(
-                    task_id="island.cargo:berth_1",
-                    display_name="贸易泊位1",
-                    role=TaskRole.CONSUMER,
-                    default_tier=PriorityTier.P1,
-                    default_order=11,
-                    priority_group="island.cargo",
-                    demand_source="trade",
-                    establishes_reservation=True,
-                    leaves_clean_hud=False,
-                ),
-            ),
-        )
-
-    class FarmMod(BaseGameplayModule):
-        descriptor = ModuleDescriptor(module_id="island.farm", target_card="农田")
-        units = (
-            FunctionTaskUnit(
-                TaskDescriptor(
-                    task_id="island.farm:replant",
-                    display_name="农田补种",
-                    role=TaskRole.PRODUCER,
-                    default_tier=PriorityTier.P2,
-                    default_order=20,
-                    supplies_categories=("crop",),
-                    leaves_clean_hud=False,
-                ),
-            ),
-        )
-
-    class FactoryMod(BaseGameplayModule):
-        descriptor = ModuleDescriptor(module_id="island.factory", target_card="工厂")
-        units = (
-            FunctionTaskUnit(
-                TaskDescriptor(
-                    task_id="island.factory:produce",
-                    display_name="工厂排产",
-                    role=TaskRole.PRODUCER,
-                    default_tier=PriorityTier.P2,
-                    default_order=30,
-                    supplies_categories=("crafted",),
-                    leaves_clean_hud=False,
-                ),
-            ),
-        )
-
-    class CustomUrgentP0Mod(BaseGameplayModule):
-        descriptor = ModuleDescriptor(module_id="custom.urgent", target_card="世界")
-        units = (
-            FunctionTaskUnit(
-                TaskDescriptor(
-                    task_id="custom.urgent:event",
-                    display_name="强时效事件备料",
-                    role=TaskRole.STANDALONE,
-                    default_tier=PriorityTier.P0,
-                    default_order=5,
-                    leaves_clean_hud=False,
-                ),
-            ),
-        )
-
-    class CustomLowMod(BaseGameplayModule):
-        descriptor = ModuleDescriptor(module_id="custom.low", target_card="世界")
-        units = (
-            FunctionTaskUnit(
-                TaskDescriptor(
-                    task_id="custom.low:sidequest",
-                    display_name="低优支线备料",
-                    role=TaskRole.STANDALONE,
-                    default_tier=PriorityTier.P2,
-                    default_order=1,  # default_order 更小，但无 P1 继承，应被继承至 P1 的农田补种插队
-                    leaves_clean_hud=False,
-                ),
-            ),
-        )
-
-    reg = ModuleRegistry([CargoMod(), FarmMod(), FactoryMod(), CustomUrgentP0Mod(), CustomLowMod()])
-    cfg = _build_economy_config()
-    # 将贸易泊位显式配置为 P0，验证农田补种经其继承的档位仍严格封顶 P1，绝不越过 P0 强时效事件
-    cfg["basic"]["taskPriorities"] = {
-        "P0": ["island.cargo", "custom.urgent:event"],
-        "P1": [],
-        "P2": ["custom.low:sidequest", "island.farm:replant", "island.factory:produce"],
-        "P3": [],
-    }
-    proj = project_scheduling_config(cfg, module_registry=reg)
-    ledger = SharedResourceLedger(registry=reg, projection=proj, desired_config=cfg)
-    ledger.set_inventory_snapshot(
-        stock={"木板": 2, "玉米种子": 2, "绿洲原种": 2000},
-        in_progress={},
+def test_contract_phase_retired_resource_request_and_inheritance_surfaces() -> None:
+    """Contract 阶段（#207）：确认旧统一资源请求队列、优先级继承与 6 类防死锁原因码已彻底退役，仅保留轻量物理库存观测与 ModuleDemandTable。"""
+    import backend.engine.core as core_pkg
+    from backend.engine.core.contracts import (
+        TaskExecutionDraft,
+        TaskExecutionOutcome,
+        TaskOutcomeStatus,
+        WaitingReason,
+        WithdrawReason,
     )
-    ledger.mark_fresh()
 
-    # 1. P0 消费订单需要 玉米(农田供给) + 木板(高优锁仓)
-    ledger.set_task_demands(
-        "island.cargo:berth_1",
-        {"玉米": 5, "木板": 2},
-        require_full_completion=True,
-    )
-    # 2. P0 自定义强时效任务需要 烤鱼（默认 establishes_reservation=False）
-    ledger.submit_resource_request("custom.urgent:event", {"烤鱼": 1})
-    # 3. P2 自定义低优任务（default_order=1 更靠前）也索要 玉米种子 与 木板（默认不锁仓）
-    ledger.submit_resource_request("custom.low:sidequest", {"玉米种子": 2, "木板": 2})
-    # 4. P2 产供任务 island.farm:replant（default_order=20 更靠后）因被 P0 贸易订单的 玉米 缺口驱动，
-    #    登记 玉米种子 请求（默认 establishes_reservation=False）
-    ledger.submit_resource_request("island.farm:replant", {"玉米种子": 2})
+    for retired_export in (
+        "LedgerFreshness",
+        "ResourceRequestView",
+        "SupplyInheritanceInfo",
+        "UnsatisfiableReason",
+        "UNSATISFIABLE_REASON_LABELS",
+    ):
+        assert not hasattr(core_pkg, retired_export), f"{retired_export} 应已从 core 彻底移除"
 
-    requests = ledger.active_resource_requests()
-    order_ids = [r.task_id for r in requests]
-    req_by_id = {r.task_id: r for r in requests}
+    assert not hasattr(WaitingReason, "WAITING_RESOURCE")
+    assert not hasattr(TaskOutcomeStatus, "WAITING_RESOURCE")
+    assert not hasattr(WithdrawReason, "WAITING_RESOURCE")
+    assert not hasattr(TaskExecutionDraft, "waiting_resource")
+    assert not hasattr(TaskExecutionOutcome, "waiting_resource")
+    assert WaitingReason.WAITING_FACT.value == "waiting_fact"
+    assert TaskOutcomeStatus.WAITING_FACT.value == "waiting_fact"
 
-    # 优先级插队验证：
-    # - P0 贸易订单 & P0 强时效事件稳居 P0（农田继承严格封顶 P1，绝不越过 custom.urgent:event）
-    # - 农田补种因承接贸易订单玉米缺口继承至 P1，自动插队至 P2 的 custom.low:sidequest 之前
-    assert req_by_id["island.cargo:berth_1"].effective_tier is PriorityTier.P0
-    assert req_by_id["custom.urgent:event"].effective_tier is PriorityTier.P0
-    assert req_by_id["island.farm:replant"].own_tier is PriorityTier.P2
-    assert req_by_id["island.farm:replant"].effective_tier is PriorityTier.P1
-    assert req_by_id["custom.low:sidequest"].effective_tier is PriorityTier.P2
-    assert order_ids.index("custom.urgent:event") < order_ids.index("island.farm:replant")
-    assert order_ids.index("island.farm:replant") < order_ids.index("custom.low:sidequest")
-
-    # 预留与自由库存保护验证：
-    # - 中游/低优请求默认 establishes_reservation=False，不写入 total_reserved
-    # - 高优贸易订单独占锁定 2 块木板，低优请求完全不阻塞高优订单自由库存
-    # - 插队后的农田补种优先分得 2 个玉米种子（可直接唤醒），低优支线玉米种子仍未满足
-    assert req_by_id["island.farm:replant"].establishes_reservation is False
-    assert req_by_id["custom.low:sidequest"].establishes_reservation is False
-    assert ledger.gap_plan is not None
-    assert ledger.gap_plan.reservations_by_source["island.cargo:berth_1"] == {"木板": 2}
-    assert "island.farm:replant" not in ledger.gap_plan.reservations_by_source
-    assert "custom.low:sidequest" not in ledger.gap_plan.reservations_by_source
-    assert ledger.should_wake_requester("island.farm:replant") is True
-    assert ledger.should_wake_requester("custom.low:sidequest") is False
-
-    # 5. 当库存耗尽且上游补产回写增量后，等待中的产供任务自动满足唤醒条件
-    ledger.set_inventory_snapshot(stock={"木板": 2, "玉米种子": 0, "绿洲原种": 2000})
-    assert ledger.should_wake_requester("island.farm:replant") is False
-    assert ledger.gap_plan is not None
-    assert ledger.gap_plan.factory_net_gaps.get("玉米种子", 0) >= 2
-    assert ledger.requester_unmet_reasons("island.farm:replant") == {"玉米种子": "awaiting_supply"}
-
-    ledger.record_stock_delta({"玉米种子": 2})
-    assert ledger.should_wake_requester("island.farm:replant") is True
-
-    # 6. 上游受限原料耗尽（绿洲原种=0）时落入 RESTRICTED_RAW 静默收敛
-    ledger.set_inventory_snapshot(stock={"木板": 2, "玉米种子": 0, "绿洲原种": 0})
-    assert ledger.requester_unmet_reasons("island.farm:replant") == {
-        "玉米种子": UnsatisfiableReason.RESTRICTED_RAW.value
-    }
-    assert ledger.is_requester_deadlocked_for_wave("island.farm:replant") is True
+    ledger = SharedResourceLedger()
+    for retired_attr in (
+        "submit_resource_request",
+        "revoke_resource_request",
+        "set_task_demands",
+        "set_task_net_deficits",
+        "revoke_task_demands",
+        "active_resource_requests",
+        "derive_supply_inheritance",
+        "gap_plan",
+        "mark_no_progress",
+        "mark_supply_task_no_progress",
+        "item_block_reasons",
+        "long_queued_items",
+        "mark_fresh",
+        "mark_stale",
+    ):
+        assert not hasattr(ledger, retired_attr), f"SharedResourceLedger.{retired_attr} 应已彻底移除"
 
 
 async def test_fact_store_scopes_builtin_zero_click_hud_provider_and_hard_soft_checks() -> None:
@@ -321,181 +202,6 @@ async def test_fact_store_scopes_builtin_zero_click_hud_provider_and_hard_soft_c
     assert soft_check.is_hard_blocked is False
     assert soft_check.can_proceed_now is True
     assert FACT_HUD_BASIC_MATERIALS in soft_check.missing_soft
-
-
-async def test_scheduler_wakes_non_consumer_resource_requester_and_converges_on_deadlock(
-    tmp_path,
-) -> None:
-    """Slice 3: 非消费任务（如农田补种）经统一资源请求进入 waiting_resource，上游工厂回写增量后自动唤醒（零 _scheduler 私调）；上游无进展时静默收敛防死循环。"""
-    from backend.engine.core.context import CycleContext
-    from backend.engine.core.contracts import (
-        TaskExecutionOutcome,
-        TaskState,
-    )
-    from backend.engine.core.scheduler import TaskScheduler
-    from backend.engine.protocol import EngineSink
-    from backend.store.database import StateStore
-
-    store = StateStore(tmp_path / "slice3.db")
-    sink = EngineSink(store)
-    cfg = _build_economy_config()
-    acc = store.create_account(
-        nickname="双向资源唤醒测试",
-        channel="wechat",
-        server_name="1区",
-        server_no="1",
-        account_code="slice-3",
-        sort_order=1,
-        engine_binding={"engineType": "wechat_vision", "windowTitle": "疯狂水世界"},
-        default_desired_config=cfg,
-        default_card_prefs={},
-    )
-
-    trace: list[str] = []
-
-    from tests.helpers.autonomous_stubs import FunctionTaskUnit
-
-    def _exec_cargo(ctx: CycleContext) -> TaskExecutionOutcome:
-        task_id = "island.cargo:berth_1"
-        trace.append(task_id)
-        if ctx.ledger.stock.get("玉米", 0) >= 5:
-            ctx.ledger.record_stock_delta({"玉米": -5})
-            return TaskExecutionOutcome.completed(made_progress=True)
-        ctx.ledger.set_task_demands(task_id, {"玉米": 5}, require_full_completion=True)
-        return TaskExecutionOutcome.waiting_resource()
-
-    def _exec_farm(ctx: CycleContext) -> TaskExecutionOutcome:
-        task_id = "island.farm:replant"
-        trace.append(task_id)
-        if ctx.ledger.stock.get("玉米种子", 0) < 2:
-            # 严禁偷调 ctx.ledger._scheduler，仅声明统一资源请求并转入 waiting_resource
-            ctx.ledger.submit_resource_request(task_id, {"玉米种子": 2})
-            return TaskExecutionOutcome.waiting_resource(wait_summary="缺玉米种子")
-        ctx.ledger.record_stock_delta({"玉米种子": -2, "玉米": 5})
-        return TaskExecutionOutcome.completed(made_progress=True)
-
-    factory_can_produce = {"ok": True}
-
-    def _exec_factory(ctx: CycleContext) -> TaskExecutionOutcome:
-        task_id = "island.factory:produce"
-        trace.append(task_id)
-        if factory_can_produce["ok"] and ctx.ledger.gap_plan.factory_net_gaps.get("玉米种子", 0) > 0:
-            ctx.ledger.record_stock_delta({"玉米种子": 2})
-            return TaskExecutionOutcome.completed(made_progress=True)
-        return TaskExecutionOutcome.completed(made_progress=False)
-
-    class CargoMod(BaseGameplayModule):
-        descriptor = ModuleDescriptor(
-            module_id="island.cargo",
-            target_card="贸易港口",
-            demand_source="trade",
-            establishes_reservation=True,
-        )
-        units = (
-            FunctionTaskUnit(
-                TaskDescriptor(
-                    task_id="island.cargo:berth_1",
-                    display_name="贸易泊位1",
-                    role=TaskRole.CONSUMER,
-                    default_tier=PriorityTier.P1,
-                    default_order=11,
-                    priority_group="island.cargo",
-                    demand_source="trade",
-                    establishes_reservation=True,
-                    leaves_clean_hud=False,
-                ),
-                execute_fn=_exec_cargo,
-            ),
-        )
-
-    class FarmMod(BaseGameplayModule):
-        descriptor = ModuleDescriptor(module_id="island.farm", target_card="农田")
-        units = (
-            FunctionTaskUnit(
-                TaskDescriptor(
-                    task_id="island.farm:replant",
-                    display_name="农田补种",
-                    role=TaskRole.PRODUCER,
-                    default_tier=PriorityTier.P2,
-                    default_order=20,
-                    supplies_categories=("crop",),
-                    leaves_clean_hud=False,
-                ),
-                execute_fn=_exec_farm,
-            ),
-        )
-
-    class FactoryMod(BaseGameplayModule):
-        descriptor = ModuleDescriptor(module_id="island.factory", target_card="工厂")
-        units = (
-            FunctionTaskUnit(
-                TaskDescriptor(
-                    task_id="island.factory:produce",
-                    display_name="工厂排产",
-                    role=TaskRole.PRODUCER,
-                    default_tier=PriorityTier.P2,
-                    default_order=30,
-                    supplies_categories=("crafted",),
-                    leaves_clean_hud=False,
-                ),
-                execute_fn=_exec_factory,
-            ),
-        )
-
-    reg = ModuleRegistry([CargoMod(), FarmMod(), FactoryMod()])
-    proj = project_scheduling_config(cfg, module_registry=reg)
-    ledger = SharedResourceLedger(registry=reg, projection=proj, desired_config=cfg)
-    ledger.set_inventory_snapshot(stock={"玉米": 0, "玉米种子": 0, "绿洲原种": 2000})
-    ledger.mark_fresh()
-    now_ms = 1_765_800_000_000
-    scheduler = TaskScheduler(registry=reg, ledger=ledger, clock_fn=lambda: now_ms)
-    ctx = CycleContext.for_snapshot(
-        account_id=acc["id"],
-        epoch="ep-slice3",
-        desired_config=cfg,
-        projection=proj,
-        sink=sink,
-        now_ms=now_ms,
-        ledger=ledger,
-    )
-    await scheduler.hydrate(ctx)
-
-    # Step 1: berth_1 缺玉米 -> waiting_resource
-    r1 = await scheduler.step_once(ctx)
-    assert r1 is not None and r1.task_id == "island.cargo:berth_1"
-    assert scheduler.get_task_view("island.cargo:berth_1").state is TaskState.WAITING
-
-    # Step 2: farm:replant 缺玉米种子 -> 提交统一资源请求 -> waiting_resource
-    r2 = await scheduler.step_once(ctx)
-    assert r2 is not None and r2.task_id == "island.farm:replant"
-    assert scheduler.get_task_view("island.farm:replant").state is TaskState.WAITING
-    assert scheduler.get_task_view("island.farm:replant").reason == "waiting_resource"
-
-    # Step 3: factory:produce 补产 2 玉米种子回写增量 -> 农田自动唤醒为 READY
-    r3 = await scheduler.step_once(ctx)
-    assert r3 is not None and r3.task_id == "island.factory:produce"
-    assert scheduler.get_task_view("island.farm:replant").state is TaskState.READY
-
-    # Step 4-5: farm:replant 补种产玉米 -> berth_1 唤醒履约 -> 队列静止
-    rest = await scheduler.drain_until_quiescent(ctx, max_steps=10)
-    assert [r.task_id for r in rest] == ["island.farm:replant", "island.cargo:berth_1"]
-    assert scheduler.is_quiescent is True
-    assert scheduler.get_task_view("island.farm:replant").state is TaskState.FINISHED
-    assert scheduler.get_task_view("island.cargo:berth_1").state is TaskState.FINISHED
-    assert ledger.has_active_declaration("island.farm:replant") is False
-
-    # Case B: 上游无进展时（factory 返回 made_progress=False）静默收敛不死循环
-    factory_can_produce["ok"] = False
-    trace.clear()
-    scheduler.on_wake_tick(now_ms=now_ms + 600_000, is_regular_wake=True, ctx=ctx)
-    ledger.set_inventory_snapshot(stock={"玉米": 0, "玉米种子": 0, "绿洲原种": 2000})
-    ledger.mark_fresh()
-    records = await scheduler.drain_until_quiescent(ctx, max_steps=20)
-    assert len(records) <= 4
-    assert scheduler.is_quiescent is True
-    farm_view = scheduler.get_task_view("island.farm:replant")
-    assert farm_view.state is TaskState.WAITING
-    assert farm_view.unmet_reasons.get("玉米种子") == UnsatisfiableReason.NO_PROGRESS.value
 
 
 async def test_scheduler_fact_gating_hard_soft_degradation_scope_invalidation_and_entry_frame_reuse(
@@ -861,11 +567,12 @@ async def test_scheduler_panel_group_merges_ready_siblings_and_judges_independen
                     daily_commit_fn=lambda: berth2_daily_committed.__setitem__("committed", True),
                 )
             if "island.cargo:berth_3" in session.peer_task_ids:
-                ctx.ledger.set_task_demands(
-                    "island.cargo:berth_3", {"木板": 4}, require_full_completion=True
-                )
-                peer_drafts["island.cargo:berth_3"] = TaskExecutionDraft.waiting_resource(
-                    wait_summary="缺木板×4"
+                assert ctx.demand_table is not None
+                ctx.demand_table.set_demands("island.cargo:berth_3", {"木板": 4})
+                peer_drafts["island.cargo:berth_3"] = TaskExecutionDraft.waiting_schedule(
+                    ctx.now_ms() + 300_000,
+                    persistent=False,
+                    wait_summary="缺木板×4",
                 )
             return TaskExecutionDraft.completed(
                 finish_scope=FinishScope.CYCLE,
@@ -897,9 +604,8 @@ async def test_scheduler_panel_group_merges_ready_siblings_and_judges_independen
 
     reg = ModuleRegistry([CargoPanelHost()])
     proj = project_scheduling_config(cfg, module_registry=reg)
-    ledger = SharedResourceLedger(registry=reg, projection=proj, desired_config=cfg)
+    ledger = SharedResourceLedger()
     ledger.set_inventory_snapshot(stock={"木板": 0})
-    ledger.mark_fresh()
     now_ms = 1_765_800_000_000
     scheduler = TaskScheduler(registry=reg, ledger=ledger, clock_fn=lambda: now_ms)
     ctx = CycleContext.for_snapshot(
@@ -910,6 +616,7 @@ async def test_scheduler_panel_group_merges_ready_siblings_and_judges_independen
         sink=sink,
         ports=bundle.ports,
         now_ms=now_ms,
+        clock_fn=lambda: now_ms,
         ledger=ledger,
     )
     await scheduler.hydrate(ctx, paused_targets=("island.cargo:berth_4",))
@@ -941,9 +648,10 @@ async def test_scheduler_panel_group_merges_ready_siblings_and_judges_independen
     assert scheduler.get_task_view("island.cargo:berth_2").state is TaskState.SUSPENDED
     assert scheduler.get_task_view("island.cargo:berth_2").reason == "degraded"
 
-    assert rec.outcome.peer_outcomes["island.cargo:berth_3"].status is TaskOutcomeStatus.WAITING_RESOURCE
+    assert rec.outcome.peer_outcomes["island.cargo:berth_3"].status is TaskOutcomeStatus.WAITING_SCHEDULE
     assert scheduler.get_task_view("island.cargo:berth_3").state is TaskState.WAITING
-    assert scheduler.get_task_view("island.cargo:berth_3").reason == "waiting_resource"
+    assert scheduler.get_task_view("island.cargo:berth_3").reason == "waiting_schedule"
+    assert scheduler.demand_table.get_demands("island.cargo:berth_3") == {"木板": 4}
 
     assert scheduler.get_task_view("island.cargo:berth_4").state is TaskState.SUSPENDED
     assert scheduler.get_task_view("island.cargo:berth_4").reason == "manual_paused"
@@ -1137,7 +845,7 @@ async def test_hard_fact_provider_disabled_and_degradation_recovery_plus_core_ex
         FactScope,
         FactStore,
         HudBaselineFactProvider,
-        ResourceRequestView,
+        ModuleDemandTable,
         TaskEligibility,
         TaskExecutionContext,
         TaskExecutionDraft,
@@ -1154,7 +862,7 @@ async def test_hard_fact_provider_disabled_and_degradation_recovery_plus_core_ex
     assert isinstance(HudBaselineFactProvider(), FactProvider)
     assert CallableFactProvider is not None
     assert FactCheckResult is not None
-    assert ResourceRequestView is not None
+    assert ModuleDemandTable is not None
 
     store_db = StateStore(tmp_path / "slice6_extra.db")
     sink = EngineSink(store_db)
@@ -1287,16 +995,17 @@ async def test_hard_fact_provider_disabled_and_degradation_recovery_plus_core_ex
     )
     await scheduler.hydrate(ctx)
 
-    # 1. 提供者被关闭：硬依赖阻塞（fact_provider_disabled），软依赖按默认继续
-    assert scheduler.get_task_view("custom.down:hard").state is TaskState.WAITING
-    assert scheduler.get_task_view("custom.down:hard").unmet_reasons == {
-        "custom.prov:data": "fact_provider_disabled"
-    }
+    # 1. 提供者被关闭：硬依赖阻塞（waiting_fact + fact_provider_disabled），软依赖按默认继续
+    hard_v1 = scheduler.get_task_view("custom.down:hard")
+    assert hard_v1.state is TaskState.WAITING
+    assert hard_v1.reason == "waiting_fact"
+    assert hard_v1.fact_block_reasons == {"custom.prov:data": "fact_provider_disabled"}
+    assert "unmetReasons" not in hard_v1.to_snapshot_dict()
     await scheduler.drain_until_quiescent(ctx)
     assert hard_ran["count"] == 0
     assert soft_vals == [{"ready": False}]
 
-    # 2. 开启提供者但先令其降级 -> 硬依赖阻塞（fact_provider_degraded）；手动解除降级后自动恢复并先跑提供者再跑硬下游
+    # 2. 开启提供者但先令其降级 -> 硬依赖阻塞（waiting_fact + fact_provider_degraded）；手动解除降级后自动恢复并先跑提供者再跑硬下游
     provider_enabled["on"] = True
     provider_fail["fail"] = True
     await scheduler.refresh_eligibility(ctx)
@@ -1304,10 +1013,10 @@ async def test_hard_fact_provider_disabled_and_degradation_recovery_plus_core_ex
     await scheduler.drain_until_quiescent(ctx)
     assert hard_ran["count"] == 0
     assert scheduler.get_task_view("custom.prov:run").state is TaskState.SUSPENDED
-    assert scheduler.get_task_view("custom.down:hard").state is TaskState.WAITING
-    assert scheduler.get_task_view("custom.down:hard").unmet_reasons == {
-        "custom.prov:data": "fact_provider_degraded"
-    }
+    hard_v2 = scheduler.get_task_view("custom.down:hard")
+    assert hard_v2.state is TaskState.WAITING
+    assert hard_v2.reason == "waiting_fact"
+    assert hard_v2.fact_block_reasons == {"custom.prov:data": "fact_provider_degraded"}
 
     provider_fail["fail"] = False
     scheduler.clear_task_degradation("custom.prov:run", ctx=ctx, now_ms=now_ms)

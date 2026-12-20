@@ -2,7 +2,7 @@
 
 职责边界：
 - 声明扁平调度主动补采任务 `island.gather.salvage:collect`，负责木材、塑料、碎布三类基础原料；
-- 遵循“按需缺料跟随生产优先级 + 临近队列静止 P3 末尾空闲补满”双档触发，单趟统一补满；
+- 遵循 ADR-0025 / ADR-0027 工厂后置 80% 低水位补采机制（彻底脱离模块需求表与旧库存预留），单趟统一补满；
 - 经 4 步零冲突导航固定走「资源储量」第 3 行木材左中安全点 `(720, 724)` 与居中拾荒船右圆钮 `(525, 1010)` 进入子场景；
 - 以正交锚点（顶部 ROI `(310, 190, 570, 275)` 命中 `拾荒收` 或底部同框 `升级` + `自动` 且无 `图鉴`，且干净 HUD 四锚点未命中）作为硬门槛；
 - 第 0 秒满仓短路 + `250 ms MAD` 记忆态双帧判别防反关停；每 10 秒截帧按横坐标分区解析顶部 `y ∈ [340, 400]`
@@ -28,10 +28,9 @@ from backend.engine.modules.island._supply_helpers import (
     require_ports,
 )
 from backend.engine.modules.island.gather.materials import (
-    _build_working_and_physical_fallback,
+    _build_physical_stock_fallback,
     extract_clean_integer_token,
     get_basic_material_statuses,
-    get_reserved_inventory_map,
 )
 from backend.engine.modules.island.gather.subscene import (
     SALVAGE_NAV_SPEC,
@@ -197,7 +196,7 @@ class IslandSalvageModule(BaseActiveGatherModule):
             for mat in SALVAGE_NAV_SPEC.materials
             if mat in all_statuses
         }
-        working_stock, _physical = _build_working_and_physical_fallback(ctx)
+        physical_stock = _build_physical_stock_fallback(ctx)
 
         def _evaluate_salvage_frame(
             c: TaskExecutionContext | CycleContext,
@@ -220,16 +219,14 @@ class IslandSalvageModule(BaseActiveGatherModule):
                     detail="all_three_capsules_full",
                 )
 
-            reserved_map = get_reserved_inventory_map(c)
             all_full = True
             for mat in SALVAGE_NAV_SPEC.materials:
                 st = before_statuses.get(mat)
                 gained_m = visible_gained.get(mat, 0)
-                rsv_m = max(0, int(reserved_map.get(mat, 0)))
                 if st is not None and st.owned is not None:
                     base_owned: int | None = st.owned
-                elif mat in working_stock:
-                    base_owned = working_stock[mat] + rsv_m
+                elif mat in physical_stock:
+                    base_owned = physical_stock[mat]
                 else:
                     base_owned = None
 

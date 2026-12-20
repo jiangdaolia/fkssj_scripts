@@ -150,7 +150,7 @@ def _build_scheduler_for_priority_tests(
     )
     desired_cfg: dict[str, Any] = {"basic": {"hostingTime": "00:00-24:00"}}
     proj = project_scheduling_config(desired_cfg, module_registry=reg)
-    ledger = SharedResourceLedger(registry=reg, projection=proj, desired_config=desired_cfg)
+    ledger = SharedResourceLedger()
     fact_store = FactStore.with_builtin_providers(clock_fn=lambda: now_ms)
     sched = TaskScheduler(
         registry=reg,
@@ -752,10 +752,10 @@ async def test_quiescent_cooldown_p1_wakes_early_when_factory_enabled_but_produc
 
 
 @pytest.mark.asyncio
-async def test_quiescent_cooldown_p1_wakes_early_even_when_factory_inherited_to_p1(
+async def test_quiescent_cooldown_p1_wakes_early_over_p2_factory_with_active_demands(
     tmp_path: Path,
 ) -> None:
-    """回归 2：island.factory:produce 因未满足订单临时继承到 P1 时，仍按 configured_tier=P2 比较，不吞掉其他 P1 定时唤醒。"""
+    """回归 2：ADR-0027 退役跨模块优先级继承后，即便模块需求表存在高优订单，island.factory:produce 始终保持静态 P2，不吞掉其他 P1 定时唤醒。"""
     now_ms = _shanghai_ms(2026, 12, 18, 10, 0)
     factory_due = now_ms + 45 * 60_000
     p1_berth2_due = now_ms + 12 * 60_000
@@ -765,21 +765,20 @@ async def test_quiescent_cooldown_p1_wakes_early_even_when_factory_inherited_to_
         now_ms=now_ms,
         demand_produce=True,
     )
-    assert session.ledger is not None
+    assert session.ledger is not None and session.demand_table is not None
     session.ledger.set_inventory_snapshot(
         stock={"木材": 100, "废金属": 100, "塑料": 100},
         in_progress={},
     )
-    session.scheduler.mark_ledger_fresh()
-    # 1 号泊位贸易订单声明制作材料缺口 -> 将 island.factory:produce 临时抬升至 effective_tier=P1
-    session.ledger.set_task_demands(
+    # 1 号泊位贸易订单写入模块需求表 -> 工厂保持静态配置 P2，绝不发生跨模块动态提权
+    session.demand_table.set_demands(
         "island.cargo:berth_1",
         {"木板": 1},
-        require_full_completion=True,
+        demand_source="trade",
     )
     produce_view = session.scheduler.get_task_view("island.factory:produce", now_ms=now_ms)
     assert produce_view.configured_tier is PriorityTier.P2
-    assert produce_view.effective_tier is PriorityTier.P1
+    assert produce_view.effective_tier is PriorityTier.P2
 
     session.modular_ctx.factory_progress_state = _make_factory_progress_state(
         account_id=aid,

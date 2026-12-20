@@ -387,7 +387,6 @@ async def test_second_wave_mail_seeds_detected_via_tray_and_zero_click_short_cir
     harness_a.ctx.ledger.set_inventory_snapshot(
         stock={"土豆种子": 0, "小麦种子": 0}, in_progress={}
     )
-    harness_a.ctx.ledger.mark_no_progress(item="土豆种子")
 
     harvest_a = FarmHarvestTask()
     h_entry_a = await harvest_a.enter(harness_a.ctx)

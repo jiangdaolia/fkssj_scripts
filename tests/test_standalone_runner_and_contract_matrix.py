@@ -221,7 +221,7 @@ def test_standalone_runner_panel_group_isolation_and_injections() -> None:
             observed["injected_fact"] = ctx.fact_store.get_value("demo.port:manifest")
             observed["injected_stock"] = dict(ctx.ledger.stock)
             observed["active_requests"] = [
-                (r.task_id, dict(r.demands)) for r in ctx.ledger.active_resource_requests()
+                (r.source_id, dict(r.demands)) for r in ctx.demand_table.active_rows()
             ]
             assert ctx.ports is not None
             ctx.ports.input_driver.click(420, 800)

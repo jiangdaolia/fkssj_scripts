@@ -696,17 +696,10 @@ async def test_executor_judge_accepts_positive_daily_and_enforces_transition_and
     assert rep3.evidence.verified_noop is True
     assert rep3.evidence.unmet_goal_without_progress is False
 
-    # 4. 第三档 B：有明确目标/需求缺口但无净增量 -> 归口 ledger.mark_no_progress 收敛防死循环
-    marked_no_progress: list[str | None] = []
-
-    class _StubLedger:
-        def mark_no_progress(self, *, item=None, task_id=None) -> None:
-            marked_no_progress.append(task_id)
-
+    # 4. 第三档 B：有明确目标/需求缺口但无净增量 -> 证据报告记录 unmet_goal_without_progress（不再触发旧账本 mark_no_progress）
     ctx4 = TaskExecutionContext.standalone(
         account_id=1,
         ports=bundle.ports,
-        ledger=_StubLedger(),
     )
 
     class _UnmetNoProgressTask(BaseAutonomousTask):
@@ -738,7 +731,7 @@ async def test_executor_judge_accepts_positive_daily_and_enforces_transition_and
     assert rep4.outcome.status is TaskOutcomeStatus.COMPLETED
     assert rep4.outcome.made_progress is False
     assert rep4.evidence.unmet_goal_without_progress is True
-    assert marked_no_progress == ["demo.factory:no_delta"]
+    assert rep4.evidence.verified_noop is False
 
 
 # ---------------------------------------------------------------------------
@@ -1675,7 +1668,7 @@ async def test_executor_preflight_blocks_missing_hard_required_facts_zero_captur
     assert stages_1 == ["preflight"]
     assert bundle1.window.capture_count == 0
     assert len(bundle1.raw_input.clicks) == 0
-    assert rep1.outcome.status is TaskOutcomeStatus.WAITING_RESOURCE
+    assert rep1.outcome.status is TaskOutcomeStatus.WAITING_FACT
     assert "demo:external_snapshot" in rep1.outcome.wait_summary
     assert rep1.stage_timings[-1].stage == "preflight"
     assert rep1.stage_timings[-1].status == "blocked"
@@ -1728,7 +1721,7 @@ async def test_executor_preflight_blocks_missing_hard_required_facts_zero_captur
     )
     assert stages_3 == ["preflight"]
     assert bundle3.window.capture_count == 0
-    assert rep3.outcome.status is TaskOutcomeStatus.WAITING_RESOURCE
+    assert rep3.outcome.status is TaskOutcomeStatus.WAITING_FACT
     assert FACT_HUD_BASIC_MATERIALS in rep3.outcome.wait_summary
 
     # 4. auto_fulfill_builtin_facts=True -> 放行至 Stage 2 自动补齐内置事实并执行成功

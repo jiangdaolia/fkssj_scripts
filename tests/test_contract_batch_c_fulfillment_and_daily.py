@@ -1383,7 +1383,7 @@ async def test_island_cargo_panel_batch_vs_standalone_single_berth_isolation(
     )
     ctx.post_click_settle_s = 0.0
     ctx.ship_depart_settle_s = 0.0
-    ledger = SharedResourceLedger(registry=reg, projection=proj, desired_config=cfg)
+    ledger = SharedResourceLedger()
     sched = TaskScheduler(registry=reg, ledger=ledger, clock_fn=harness.bundle.clock.now_ms)
     await sched.hydrate(ctx)
     steps = await sched.drain_until_quiescent(ctx)
@@ -2091,7 +2091,6 @@ async def test_panel_group_batch_emits_peer_berth_progress_event_when_primary_be
         clock_fn=cycle_ctx.now_ms,
     )
     await scheduler.hydrate(cycle_ctx)
-    scheduler.mark_ledger_fresh()
     step = await scheduler.step_once(cycle_ctx)
     assert step is not None
     assert step.task_id == "island.cargo:berth_1"

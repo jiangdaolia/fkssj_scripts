@@ -1,4 +1,4 @@
-"""单任务暂停/解除降级目标解析与纯只读静态调度快照构建（ADR-0012 / ADR-0014）。
+"""单任务暂停/解除降级目标解析与纯只读静态调度快照构建（ADR-0014 / ADR-0027）。
 
 彻底清零按具体玩法模块名/任务名硬编码的开关表、资格表与静态目录副本：
 所有停机态静态调度快照、模拟引擎与接口兜底均直接复用 `ModuleRegistry` 中各自治任务单元的
@@ -19,6 +19,7 @@ from backend.engine.core.contracts import (
     TaskState,
     WaitingReason,
 )
+from backend.engine.core.demand_table import ModuleDemandTable
 from backend.engine.core.registry import ModuleRegistry, build_default_module_registry
 from backend.engine.core.scheduler import resolve_configured_task_priorities
 from backend.engine.mock_engine import format_shanghai_day
@@ -143,7 +144,7 @@ def build_static_scheduler_snapshot(
     next_wake_kind: str | None = None,
     running_task_id: str | None = None,
     degraded_reasons: Mapping[str, str] | None = None,
-    ledger_freshness: str = "stale",
+    demand_table: ModuleDemandTable | None = None,
 ) -> dict[str, Any]:
     """纯只读同步构造 `evt-state.scheduler` 载荷（直接复用已注册自治任务的 `evaluate_eligibility`）。"""
     eff_reg = resolve_effective_task_registry(registry)
@@ -283,7 +284,6 @@ def build_static_scheduler_snapshot(
                 "reason": reason,
                 "configuredTier": cfg_tier.value,
                 "effectiveTier": cfg_tier.value,
-                "inheritedFrom": None,
                 "waitSummary": wait_summary,
                 "wakeAtMs": wake_at_ms,
                 "canPause": True,
@@ -294,13 +294,23 @@ def build_static_scheduler_snapshot(
     schedulable_entries.sort(key=lambda pair: pair[0])
     bootstrap_entries.sort(key=lambda pair: pair[0])
 
+    demand_table_snapshot = (
+        demand_table.to_snapshot(
+            projection=resolved_projection,
+            paused_task_ids=paused_set,
+            degraded_task_ids=deg_map.keys(),
+            registry=eff_reg,
+        )
+        if demand_table is not None
+        else []
+    )
     return {
         "queueState": queue_state,
         "runningTaskId": running_task_id if running_display_name is not None else None,
         "runningDisplayName": running_display_name,
-        "ledgerFreshness": ledger_freshness,
         "nextWakeAtMs": next_wake_at_ms,
         "nextWakeKind": next_wake_kind,
+        "moduleDemandTable": demand_table_snapshot,
         "tasks": [item for _, item in schedulable_entries],
         "bootstrapTasks": [item for _, item in bootstrap_entries],
     }
