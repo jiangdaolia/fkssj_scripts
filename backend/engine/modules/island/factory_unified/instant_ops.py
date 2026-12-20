@@ -11,12 +11,14 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import logging
 import math
 from typing import Any
 
 from backend.engine.core.contracts import ActionEvidence
 from backend.engine.factory_production_planner import (
     DEFAULT_QUEUE_CAPACITY,
+    list_unfulfilled_building_instant_items,
     plan_empty_building_instant_topups,
 )
 from backend.engine.factory_progress_bridge import persist_factory_progress_state
@@ -25,8 +27,10 @@ from backend.engine.factory_progress_ledger import (
     compute_queue_next_claim_at_ms,
 )
 from backend.engine.modules.island._factory_stock_scan import (
+    read_detail_card_snapshot,
     read_detail_card_truth,
     scan_factory_green_cells_with_badge_digits,
+    sync_detail_card_truth,
 )
 from backend.engine.modules.island._supply_helpers import (
     capture_frame,
@@ -45,6 +49,7 @@ from backend.engine.modules.island.factory_unified.runtime import UnifiedProduce
 from backend.engine.recipe_dag import RecipeNode
 
 DEFAULT_BUILDING_INSTANT_OCR_MAX_ROUNDS: int = 3
+logger = logging.getLogger(__name__)
 
 
 def _fac_module() -> Any:
@@ -235,6 +240,7 @@ def top_up_empty_building_instants(
             break
 
         regular_targets = runtime.current_regular_targets()
+        unlocked_map_arg = runtime.current_unlocked_map() or None
         actions = plan_empty_building_instant_topups(
             official_name,
             recipes=runtime.ctx.recipes,
@@ -242,13 +248,159 @@ def top_up_empty_building_instants(
             raw_inventory=runtime.raw_inventory,
             in_progress_by_item=runtime.in_progress_by_item,
             permanent_instant_items=runtime.effective_instant_items,
-            unlocked_items_by_building=runtime.current_unlocked_map() or None,
+            unlocked_items_by_building=unlocked_map_arg,
             disabled_factories=runtime.disabled_factories,
             is_building_empty=True,
             stock_cap=runtime.proj.native_stock_cap,
             demand_rows=runtime.demand_rows,
             demand_produce_enabled=runtime.fac_proj.demand_produce_enabled,
         )
+        planned_items = {a.item for a in actions if a.quantity > 0}
+        unfulfilled_instants = list_unfulfilled_building_instant_items(
+            official_name,
+            recipes=runtime.ctx.recipes,
+            targets=regular_targets,
+            raw_inventory=runtime.raw_inventory,
+            in_progress_by_item=runtime.in_progress_by_item,
+            permanent_instant_items=runtime.effective_instant_items,
+            unlocked_items_by_building=unlocked_map_arg,
+            disabled_factories=runtime.disabled_factories,
+            stock_cap=runtime.proj.native_stock_cap,
+            demand_rows=runtime.demand_rows,
+            demand_produce_enabled=runtime.fac_proj.demand_produce_enabled,
+        )
+        suspected_short_instants = [
+            it
+            for it in unfulfilled_instants
+            if it not in planned_items
+            and it not in bldg_blocked_items
+            and it not in runtime.instant_shortage_items_this_run
+        ]
+        # ADR-0030：空厂存在未满目标水位的已知秒产时，即便内存认为缺料也主动点击该格读详情卡真值；
+        # 若实测原料充足立即纳入本轮补满，若实测真缺料则写入本轮去重集合避免重复盲点。
+        if suspected_short_instants and getattr(runtime.ctx, "ports", None) is not None:
+            unlocked_by_detail = False
+            for cand_item in suspected_short_instants:
+                raise_if_interrupted(runtime.ctx)  # type: ignore[arg-type]
+                if (
+                    runtime.preempted_now
+                    or runtime.no_change_limit_hit
+                    or runtime.ctx.should_preempt()
+                ):
+                    if runtime.ctx.should_preempt():
+                        runtime.preempted_now = True
+                    break
+                cand_node = runtime.ctx.recipes.get(cand_item)
+                if cand_node is None:
+                    continue
+                if fac._compute_max_affordable_fac(cand_node, runtime.raw_inventory, {}) >= 1:
+                    unlocked_by_detail = True
+                    continue
+                cand_slot = fac.resolve_recipe_slot_index(
+                    cand_node, ordered_recipes=bldg_ordered, fallback_idx=0
+                )
+                fac._select_recipe_slot_fac(
+                    runtime.ctx,
+                    official_name=official_name,
+                    node=cand_node,
+                    slot_fallback_idx=cand_slot,
+                    is_instant_mode=True,
+                    ordered_recipes=bldg_ordered,
+                    scroll_state=local_scroll,
+                    already_selected=(cur_selected == cand_node.item),
+                )
+                cur_selected = cand_node.item
+                cand_frame = capture_frame(runtime.ctx)  # type: ignore[arg-type]
+                navigator.frame = cand_frame
+                cand_stock_obs, cand_ings_obs, cand_cap_obs = read_detail_card_snapshot(
+                    runtime.ctx, cand_frame, cand_node
+                )
+                # 仅向上或补缺失同步成品库存，避免进厂放行未领气泡时被详情卡旧数字回退；
+                # 配方原料真值（如满仓基础原料）始终无条件同步。
+                prev_cand_stock = runtime.raw_inventory.get(cand_node.item)
+                safe_cand_stock = (
+                    cand_stock_obs
+                    if (
+                        cand_stock_obs is not None
+                        and (
+                            prev_cand_stock is None
+                            or int(cand_stock_obs) >= int(prev_cand_stock)
+                        )
+                    )
+                    else None
+                )
+                sync_detail_card_truth(
+                    runtime.ctx,
+                    runtime.state,
+                    cand_node,
+                    obs_stock=safe_cand_stock,
+                    obs_ings=cand_ings_obs,
+                    raw_inventory=runtime.raw_inventory,
+                )
+                if cand_cap_obs is not None:
+                    runtime.record_building_stock_snapshot(
+                        official_name, None, cand_cap_obs
+                    )
+                cand_cap = (
+                    min(cand_node.stock_cap, runtime.proj.native_stock_cap)
+                    if cand_node.stock_cap > 0
+                    else runtime.proj.native_stock_cap
+                )
+                cand_raw = runtime.raw_inventory.get(cand_node.item, 0)
+                live_cand_order_need = (
+                    int(
+                        runtime.current_demand_plan().crafted_net_demands.get(
+                            cand_node.item, 0
+                        )
+                    )
+                    if (runtime.fac_proj.demand_produce_enabled and runtime.demand_rows)
+                    else 0
+                )
+                if cand_node.item in runtime.order_demands or live_cand_order_need > 0:
+                    runtime.order_demands[cand_node.item] = live_cand_order_need
+                cand_base_t = min(max(0, int(regular_targets.get(cand_node.item, 0))), cand_cap)
+                cand_ord_t = (
+                    min(cand_cap, cand_raw + live_cand_order_need)
+                    if (
+                        runtime.fac_proj.demand_produce_enabled
+                        and live_cand_order_need > 0
+                    )
+                    else 0
+                )
+                cand_need = max(0, max(cand_base_t, cand_ord_t) - cand_raw)
+                if cand_need <= 0:
+                    if cand_raw >= cand_cap:
+                        runtime.stock_capped_hit.add(cand_node.item)
+                    continue
+                if fac._compute_max_affordable_fac(cand_node, runtime.raw_inventory, {}) >= 1:
+                    unlocked_by_detail = True
+                else:
+                    runtime.shortage_items_hit.add(cand_node.item)
+                    bldg_blocked_items.add(cand_node.item)
+                    runtime.instant_shortage_items_this_run.add(cand_node.item)
+                    if _has_unrecoverable_base_shortage(
+                        cand_node, runtime.raw_inventory, runtime.ctx.recipes
+                    ):
+                        had_unrecoverable_shortage = True
+
+            if runtime.preempted_now or runtime.no_change_limit_hit:
+                break
+            if unlocked_by_detail:
+                actions = plan_empty_building_instant_topups(
+                    official_name,
+                    recipes=runtime.ctx.recipes,
+                    targets=regular_targets,
+                    raw_inventory=runtime.raw_inventory,
+                    in_progress_by_item=runtime.in_progress_by_item,
+                    permanent_instant_items=runtime.effective_instant_items,
+                    unlocked_items_by_building=unlocked_map_arg,
+                    disabled_factories=runtime.disabled_factories,
+                    is_building_empty=True,
+                    stock_cap=runtime.proj.native_stock_cap,
+                    demand_rows=runtime.demand_rows,
+                    demand_produce_enabled=runtime.fac_proj.demand_produce_enabled,
+                )
+
         round_actions = [
             a
             for a in actions
@@ -707,6 +859,31 @@ def top_up_empty_building_instants(
     if hit_verify_bound:
         runtime.refill_stalled_buildings.add(official_name)
         runtime.pending_refill_empty_buildings.discard(official_name)
+        remaining_after_bound = list_unfulfilled_building_instant_items(
+            official_name,
+            recipes=runtime.ctx.recipes,
+            targets=runtime.current_regular_targets(),
+            raw_inventory=runtime.raw_inventory,
+            in_progress_by_item=runtime.in_progress_by_item,
+            permanent_instant_items=runtime.effective_instant_items,
+            unlocked_items_by_building=runtime.current_unlocked_map() or None,
+            disabled_factories=runtime.disabled_factories,
+            stock_cap=runtime.proj.native_stock_cap,
+            demand_rows=runtime.demand_rows,
+            demand_produce_enabled=runtime.fac_proj.demand_produce_enabled,
+        )
+        remaining_unblocked = [
+            it
+            for it in remaining_after_bound
+            if it not in bldg_blocked_items
+            and it not in runtime.instant_shortage_items_this_run
+        ]
+        if remaining_unblocked:
+            logger.warning(
+                "factory.instant_topup_verify_bound_reached building=%s remaining=%s",
+                official_name,
+                remaining_unblocked,
+            )
 
     # 定格本厂当前已知库存到快照缓存
     bldg_snap_stock = {
@@ -720,11 +897,65 @@ def top_up_empty_building_instants(
     return total_crafted, consumed_total, produced_total, had_unrecoverable_shortage
 
 
+def empty_building_needs_instant_refill(
+    runtime: UnifiedProduceRuntime,
+    building: str,
+    *,
+    regular_targets: Mapping[str, int],
+    unlocked_map: Mapping[str, frozenset[str]] | None,
+) -> bool:
+    """判断空厂是否仍存在可补（或含未观测缺失原料待详情卡校真）的已知秒产缺口。"""
+    plan_acts = plan_empty_building_instant_topups(
+        building,
+        recipes=runtime.ctx.recipes,
+        targets=regular_targets,
+        raw_inventory=runtime.raw_inventory,
+        in_progress_by_item=runtime.in_progress_by_item,
+        permanent_instant_items=runtime.effective_instant_items,
+        unlocked_items_by_building=unlocked_map,
+        disabled_factories=runtime.disabled_factories,
+        is_building_empty=True,
+        stock_cap=runtime.proj.native_stock_cap,
+        demand_rows=runtime.demand_rows,
+        demand_produce_enabled=runtime.fac_proj.demand_produce_enabled,
+    )
+    if any(
+        a.item not in runtime.instant_shortage_items_this_run for a in plan_acts
+    ):
+        return True
+    if getattr(runtime.ctx, "ports", None) is None:
+        return False
+    unfulfilled = list_unfulfilled_building_instant_items(
+        building,
+        recipes=runtime.ctx.recipes,
+        targets=regular_targets,
+        raw_inventory=runtime.raw_inventory,
+        in_progress_by_item=runtime.in_progress_by_item,
+        permanent_instant_items=runtime.effective_instant_items,
+        unlocked_items_by_building=unlocked_map,
+        disabled_factories=runtime.disabled_factories,
+        stock_cap=runtime.proj.native_stock_cap,
+        demand_rows=runtime.demand_rows,
+        demand_produce_enabled=runtime.fac_proj.demand_produce_enabled,
+    )
+    for uf_item in unfulfilled:
+        if uf_item in runtime.instant_shortage_items_this_run:
+            continue
+        uf_node = runtime.ctx.recipes.get(uf_item)
+        if uf_node is not None and any(
+            ing not in runtime.raw_inventory
+            for ing, qty in uf_node.ingredients
+            if qty > 0
+        ):
+            return True
+    return False
+
+
 def drain_consumed_empty_instant_refills(
     runtime: UnifiedProduceRuntime,
     navigator: _FactoryRingNavigator,
 ) -> None:
-    """Wave 1 首圈后跨厂级联秒产收敛：沿双向最短路径定向补满全部受影响空厂已知秒产。"""
+    """跨厂级联秒产收敛与波尾空厂秒产补回：沿双向最短路径定向补满全部受影响空厂已知秒产。"""
     fac = _fac_module()
     max_refill_hops = max(12, 3 * max(1, len(runtime.visited_order)))
     for _ in range(max_refill_hops):
@@ -735,6 +966,7 @@ def drain_consumed_empty_instant_refills(
         ):
             break
         regular_targets = runtime.current_regular_targets()
+        unlocked_map = runtime.current_unlocked_map() or None
         eligible_refills: list[str] = []
         for cand_b in list(runtime.pending_refill_empty_buildings):
             if (
@@ -744,23 +976,11 @@ def drain_consumed_empty_instant_refills(
             ):
                 runtime.pending_refill_empty_buildings.discard(cand_b)
                 continue
-            plan_acts = plan_empty_building_instant_topups(
+            if empty_building_needs_instant_refill(
+                runtime,
                 cand_b,
-                recipes=runtime.ctx.recipes,
-                targets=regular_targets,
-                raw_inventory=runtime.raw_inventory,
-                in_progress_by_item=runtime.in_progress_by_item,
-                permanent_instant_items=runtime.effective_instant_items,
-                unlocked_items_by_building=runtime.current_unlocked_map() or None,
-                disabled_factories=runtime.disabled_factories,
-                is_building_empty=True,
-                stock_cap=runtime.proj.native_stock_cap,
-                demand_rows=runtime.demand_rows,
-                demand_produce_enabled=runtime.fac_proj.demand_produce_enabled,
-            )
-            if any(
-                a.item not in runtime.instant_shortage_items_this_run
-                for a in plan_acts
+                regular_targets=regular_targets,
+                unlocked_map=unlocked_map,
             ):
                 eligible_refills.append(cand_b)
             else:

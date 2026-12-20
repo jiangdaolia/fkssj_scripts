@@ -291,6 +291,8 @@ def parse_basic_material_bar(
                     )
                 if is_full and ratio is None:
                     ratio = 1.0
+                if is_full and owned is None and cap is not None and cap > 0:
+                    owned = cap
 
             parsed[mat_name] = BasicMaterialStatus(
                 material=mat_name,
@@ -307,6 +309,8 @@ def parse_basic_material_bar(
             cleaned = clean_numeric_material_token(txt)
             if cleaned is not None:
                 unnamed_numeric_lines.append((idx, line, cleaned))
+            elif ("已满仓" in txt) or ("满仓" in txt):
+                unnamed_numeric_lines.append((idx, line, "__FULL__"))
 
     if not parsed and unnamed_numeric_lines:
         # 仅保留左栏数字区（严格丢弃宽 ROI 下右侧 VIP/地图杂字，左栏全空时绝不回退采信右侧噪声）
@@ -366,6 +370,28 @@ def parse_basic_material_bar(
         for row_idx, line, cleaned_txt in assigned_rows:
             mat_name = LIVE_BASIC_MATERIAL_ORDER[row_idx]
             scene = GATHERABLE_RAW_MATERIALS[mat_name]
+            if cleaned_txt == "__FULL__":
+                cap = (
+                    int(caps_cache[mat_name])
+                    if (mat_name in caps_cache and int(caps_cache[mat_name]) > 0)
+                    else None
+                )
+                if cap is not None:
+                    owned = cap
+                elif mat_name in stock_fb:
+                    owned = max(0, int(stock_fb[mat_name]))
+                else:
+                    owned = None
+                parsed[mat_name] = BasicMaterialStatus(
+                    material=mat_name,
+                    scene=scene,
+                    owned=owned,
+                    cap=cap,
+                    ratio=1.0,
+                    is_full=True,
+                    gap_demand=max(0, int(gaps.get(mat_name, 0))),
+                )
+                continue
             frac_m = re.match(r"^(\d+)\s*/\s*(\d+)$", cleaned_txt)
             if frac_m:
                 owned = int(frac_m.group(1))

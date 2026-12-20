@@ -52,6 +52,8 @@ from backend.engine.modules.island.factory_unified.click_ops import (
     resolve_entry_queue_under_5s,
 )
 from backend.engine.modules.island.factory_unified.instant_ops import (
+    drain_consumed_empty_instant_refills,
+    empty_building_needs_instant_refill,
     top_up_empty_building_instants,
 )
 from backend.engine.modules.island.factory_unified.runtime import UnifiedProduceRuntime
@@ -237,13 +239,17 @@ def _pop_next_wave2_plan(
     ring_order: list[str],
     current_building: str | None,
 ) -> Wave2BuildingPlan:
-    """严守离线规划因果序：仅在队首连续同档同长平局组内按实时双向环距破平，绝不越序倒挂扣料因果。"""
+    """严守离线规划依赖层与因果序：仅在队首连续同依赖层同档同长平局组内按实时双向环距破平。"""
     head = remaining[0]
-    head_tier = (head.sort_bucket, round(head.sort_duration_s, 6))
+    head_tier = (head.dependency_rank, head.sort_bucket, round(head.sort_duration_s, 6))
     best_idx = 0
     best_key: tuple[int, str] | None = None
     for idx, plan in enumerate(remaining):
-        if (plan.sort_bucket, round(plan.sort_duration_s, 6)) != head_tier:
+        if (
+            plan.dependency_rank,
+            plan.sort_bucket,
+            round(plan.sort_duration_s, 6),
+        ) != head_tier:
             break
         dist = compute_ring_shortest_distance(ring_order, current_building, plan.building)
         key = (dist, plan.building)
@@ -332,12 +338,17 @@ def _dispatch_wave2_click_outcome(
                     ),
                 )
         # 保障 #2：晋升永久秒产后原地补满本厂秒产（0 气泡、0 跨厂回头）
-        top_up_empty_building_instants(
+        _p_cnt, _p_cons, p_prod, _p_unrec = top_up_empty_building_instants(
             runtime,
             bldg,
             navigator,
             scroll_state=bldg_scroll,
             already_selected_item=decision.item,
+        )
+        all_prod = dict(p_prod)
+        all_prod[decision.item] = all_prod.get(decision.item, 0) + produced
+        runtime.enqueue_unlocked_downstream_empty_instants(
+            all_prod, current_building=bldg
         )
         # 若补秒产期间他项触发自愈降级或阻塞队首，立即按非空/受阻态退出，保留账本槽 1（不以 occupied_slots=0 续排）
         if (
@@ -577,6 +588,7 @@ def _execute_single_wave2_building(
             demand_rows=runtime.demand_rows,
             permanent_instant_items=runtime.effective_instant_items,
             daily_known_durations_s=known_durs_now,
+            daily_non_instant_items=runtime.state.daily.daily_non_instant_items,
             max_known_duration_s=slot_budget_s,
         )
         if decision is None:
@@ -842,6 +854,7 @@ def run_wave2_offline_plan_and_execute(
                 demand_rows=runtime.demand_rows,
                 permanent_instant_items=runtime.effective_instant_items,
                 daily_known_durations_s=known_durs_map,
+                daily_non_instant_items=runtime.state.daily.daily_non_instant_items,
                 daily_calibration=runtime.state.daily,
                 ring_order=runtime.visited_order,
                 current_building=navigator.building,
@@ -876,3 +889,27 @@ def run_wave2_offline_plan_and_execute(
                 bldg=next_plan.building,
                 planned_is_empty=next_plan.is_empty,
             )
+
+    # ADR-0030 波尾补回：若存在本波未排非秒产（仍为空厂）但秒产被下游消费低于生效目标水位的空厂，
+    # 沿双向最短路径顺路补满（已确认真实缺料或本波已停滞的空厂自动跳过）。
+    if not runtime.preempted_now and not runtime.no_change_limit_hit:
+        regular_targets = runtime.current_regular_targets()
+        unlocked_map = runtime.current_unlocked_map() or None
+        for empty_b in list(runtime.empty_buildings):
+            if (
+                empty_b in runtime.disabled_set
+                or empty_b in EXCLUDED_REGULAR_FACTORY_BUILDINGS
+                or empty_b in runtime.refill_stalled_buildings
+                or runtime.ctx.degradation.is_building_degraded(empty_b)
+            ):
+                continue
+            if empty_building_needs_instant_refill(
+                runtime,
+                empty_b,
+                regular_targets=regular_targets,
+                unlocked_map=unlocked_map,
+            ):
+                runtime.pending_refill_empty_buildings.add(empty_b)
+
+        if runtime.pending_refill_empty_buildings:
+            drain_consumed_empty_instant_refills(runtime, navigator)
