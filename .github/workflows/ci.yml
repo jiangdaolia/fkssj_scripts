@@ -4,11 +4,21 @@ on:
   push:
     branches:
       - main
-      - "spec/**"
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+      - ".agents/**"
+      - ".gitignore"
   pull_request:
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+      - ".agents/**"
+      - ".gitignore"
+  workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -21,13 +31,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup uv and Python 3.12
-        uses: astral-sh/setup-uv@v5
+      - name: Restore verified frontend build cache
+        id: frontend-dist-cache
+        uses: actions/cache@v4
         with:
-          enable-cache: true
-          python-version: "3.12"
+          path: frontend/dist
+          key: frontend-dist-v1-${{ runner.os }}-${{ hashFiles('frontend/**', 'backend/assets/*.json') }}
 
       - name: Setup Node.js 22
+        if: steps.frontend-dist-cache.outputs.cache-hit != 'true'
         uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -35,16 +47,28 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
 
       - name: Install frontend dependencies
+        if: steps.frontend-dist-cache.outputs.cache-hit != 'true'
         run: npm --prefix frontend ci
 
       - name: Frontend strict TypeScript check (vue-tsc)
+        if: steps.frontend-dist-cache.outputs.cache-hit != 'true'
         run: npm --prefix frontend run typecheck
 
       - name: Frontend pure domain unit tests (vitest)
+        if: steps.frontend-dist-cache.outputs.cache-hit != 'true'
         run: npm --prefix frontend test
 
       - name: Build production static frontend
-        run: npm --prefix frontend run build
+        if: steps.frontend-dist-cache.outputs.cache-hit != 'true'
+        working-directory: frontend
+        run: ./node_modules/.bin/vite build
+
+      - name: Setup uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+          python-version: "3.12"
 
       - name: Sync backend dependencies
         run: uv sync --frozen
@@ -53,7 +77,10 @@ jobs:
         run: uv run ruff check backend tests
 
       - name: Backend contract & integration tests (pytest)
-        run: uv run pytest -v
+        env:
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+        run: uv run pytest -n auto --dist loadscope -q
 
       - name: Single-port FastAPI + Static SPA live smoke test
         run: |

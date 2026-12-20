@@ -450,10 +450,91 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin):
             clock=clock,
         )
         self._floater_detectors: dict[str, FloaterDetector] = {}
+        self._badge_masked_template_cache: dict[
+            int, tuple[np.ndarray, np.ndarray, float, int, int, int]
+        ] = {}
 
     @property
     def calibration(self) -> VisionCalibration:
         return self.template_store.calibration
+
+    def _get_badge_masked_template_stats(
+        self, tpl: np.ndarray
+    ) -> tuple[np.ndarray, float, int, int, int]:
+        th, tw = tpl.shape[:2]
+        key = id(tpl)
+        cached = self._badge_masked_template_cache.get(key)
+        if cached is not None and cached[0] is tpl:
+            return cached[1:]
+
+        bh = int(th * 0.42)
+        bx = int(tw * 0.58)
+        m_bool = np.ones((th, tw), dtype=bool)
+        m_bool[0:bh, bx:] = False
+        n_pix = int(m_bool.sum())
+        t_f = tpl.astype(np.float32)
+        t_zero = np.zeros_like(t_f)
+        if n_pix > 0:
+            for c in range(3):
+                ch = t_f[:, :, c]
+                mean_c = float(ch[m_bool].mean())
+                t_zero[:, :, c] = np.where(m_bool, ch - mean_c, 0.0)
+        t_norm_sq = float(np.sum(t_zero * t_zero))
+        self._badge_masked_template_cache[key] = (tpl, t_zero, t_norm_sq, bh, bx, n_pix)
+        return (t_zero, t_norm_sq, bh, bx, n_pix)
+
+    def _match_badge_masked_ccoeff(
+        self, roi_img: np.ndarray, tpl: np.ndarray
+    ) -> tuple[float, tuple[int, int]]:
+        """右上角 42%×42% 角标遮罩精确 TM_CCOEFF_NORMED（基于 FFT TM_CCORR + 积分图，与 OpenCV 数值等价）。"""
+        th, tw = tpl.shape[:2]
+        t_zero, t_norm_sq, bh, bx, n_pix = self._get_badge_masked_template_stats(tpl)
+        if bh <= 0 or bx >= tw or n_pix <= 0:
+            badge_mask = np.full((th, tw), 255, dtype=np.uint8)
+            badge_mask[0:bh, bx:] = 0
+            masked_res = cv2.matchTemplate(
+                roi_img, tpl, cv2.TM_CCOEFF_NORMED, mask=badge_mask
+            )
+            masked_res = np.nan_to_num(masked_res, nan=0.0, posinf=0.0, neginf=0.0)
+            masked_res = np.clip(masked_res, -1.0, 1.0)
+            _, masked_val, _, masked_loc = cv2.minMaxLoc(masked_res)
+            return float(masked_val), (int(masked_loc[0]), int(masked_loc[1]))
+
+        if t_norm_sq <= 1e-12:
+            return 0.0, (0, 0)
+
+        s, sq = cv2.integral2(roi_img)
+        oh = roi_img.shape[0] - th + 1
+        ow = roi_img.shape[1] - tw + 1
+        full_s = s[th:, tw:] - s[:oh, tw:] - s[th:, :ow] + s[:oh, :ow]
+        full_sq = sq[th:, tw:] - sq[:oh, tw:] - sq[th:, :ow] + sq[:oh, :ow]
+        cut_s = (
+            s[bh : bh + oh, tw:]
+            - s[:oh, tw:]
+            - s[bh : bh + oh, bx : bx + ow]
+            + s[:oh, bx : bx + ow]
+        )
+        cut_sq = (
+            sq[bh : bh + oh, tw:]
+            - sq[:oh, tw:]
+            - sq[bh : bh + oh, bx : bx + ow]
+            + sq[:oh, bx : bx + ow]
+        )
+        ms = (full_s - cut_s).astype(np.float64)
+        msq = (full_sq - cut_sq).astype(np.float64)
+        var_i = np.sum(msq - (ms * ms) / n_pix, axis=2)
+        if not np.any(var_i > 1e-12):
+            return 0.0, (0, 0)
+
+        num = cv2.matchTemplate(roi_img.astype(np.float32), t_zero, cv2.TM_CCORR)
+        denom = np.sqrt(np.maximum(var_i, 0.0) * t_norm_sq)
+        masked_res = np.zeros_like(num, dtype=np.float32)
+        valid = denom > 1e-12
+        masked_res[valid] = np.clip(num[valid] / denom[valid], -1.0, 1.0).astype(
+            np.float32
+        )
+        _, masked_val, _, masked_loc = cv2.minMaxLoc(masked_res)
+        return float(masked_val), (int(masked_loc[0]), int(masked_loc[1]))
 
     def match_ui_anchor(
         self,
@@ -481,24 +562,26 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin):
                 elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
             )
 
-        res = cv2.matchTemplate(roi_img, anchor.image_bgr, cv2.TM_CCOEFF_NORMED)
-        res = np.nan_to_num(res, nan=0.0, posinf=0.0, neginf=0.0)
-        _, max_val, _, max_loc = cv2.minMaxLoc(res)
-        score = float(max_val)
-        if score < eff_threshold and anchor_name in self.template_store.clean_hud_anchor_names:
-            # 干净 HUD 快捷入口（装备厂/任务剪贴板/联盟/世界）右上角常动态出现绿对勾/红感叹号角标，
-            # 未达阈值时遮罩右上角角标区（高 42% × 宽 42%）复核，兼顾角标抗干扰与弹窗低分拒放行。
-            badge_mask = np.full((th, tw), 255, dtype=np.uint8)
-            badge_mask[0 : int(th * 0.42), int(tw * 0.58) :] = 0
-            masked_res = cv2.matchTemplate(
-                roi_img, anchor.image_bgr, cv2.TM_CCOEFF_NORMED, mask=badge_mask
-            )
-            masked_res = np.nan_to_num(masked_res, nan=0.0, posinf=0.0, neginf=0.0)
-            masked_res = np.clip(masked_res, -1.0, 1.0)
-            _, masked_val, _, masked_loc = cv2.minMaxLoc(masked_res)
-            if float(masked_val) > score:
-                score = float(masked_val)
-                max_loc = masked_loc
+        if np.all(roi_img == roi_img[0, 0]):
+            score = 0.0
+            max_loc = (0, 0)
+        else:
+            res = cv2.matchTemplate(roi_img, anchor.image_bgr, cv2.TM_CCOEFF_NORMED)
+            res = np.nan_to_num(res, nan=0.0, posinf=0.0, neginf=0.0)
+            _, max_val, _, max_loc = cv2.minMaxLoc(res)
+            score = float(max_val)
+            if (
+                score < eff_threshold
+                and anchor_name in self.template_store.clean_hud_anchor_names
+            ):
+                # 干净 HUD 快捷入口（装备厂/任务剪贴板/联盟/世界）右上角常动态出现绿对勾/红感叹号角标，
+                # 未达阈值时遮罩右上角角标区（高 42% × 宽 42%）复核，兼顾角标抗干扰与弹窗低分拒放行。
+                masked_val, masked_loc = self._match_badge_masked_ccoeff(
+                    roi_img, anchor.image_bgr
+                )
+                if masked_val > score:
+                    score = masked_val
+                    max_loc = masked_loc
         bx1 = roi.x1 + int(max_loc[0])
         by1 = roi.y1 + int(max_loc[1])
         bx2 = bx1 + tw
