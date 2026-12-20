@@ -94,6 +94,7 @@ from backend.engine.three_module_loop import (
     FACTORY_LOOP_GROUP_ID,
     FARM_LOOP_GROUP_ID,
     FREE_RECRUIT_ALLOWED_MODULE_IDS,
+    HOMELAND_ALLOWED_MODULE_IDS,
     LEAGUE_ALLOWED_MODULE_IDS,
     MUSEUM_ALLOWED_MODULE_IDS,
     REWARDED_AD_ALLOWED_MODULE_IDS,
@@ -108,6 +109,7 @@ from backend.engine.three_module_loop import (
     resolve_earliest_factory_claim_ms as resolve_three_module_factory_claim_ms,
     resolve_earliest_farm_mature_ms,
     resolve_earliest_free_recruit_due_ms,
+    resolve_earliest_homeland_workshop_due_ms,
     resolve_earliest_idle_chest_due_ms,
     resolve_earliest_league_challenge_due_ms,
     resolve_earliest_league_hangup_due_ms,
@@ -177,6 +179,7 @@ class RealSchedulerConfig:
         include_stage_afk: bool = False,
         include_league: bool = False,
         include_arena: bool = False,
+        include_homeland: bool = False,
         gather_trigger_ratio_threshold: float | None = DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD,
         independent_module_loops: bool = True,
         **kwargs: Any,
@@ -203,6 +206,8 @@ class RealSchedulerConfig:
             extra_allowed.extend(LEAGUE_ALLOWED_MODULE_IDS)
         if include_arena:
             extra_allowed.extend(ARENA_ALLOWED_MODULE_IDS)
+        if include_homeland:
+            extra_allowed.extend(HOMELAND_ALLOWED_MODULE_IDS)
         extra_tasks: list[str] = []
         if include_stage_afk:
             extra_tasks.extend(STAGE_AFK_ALLOWED_TASK_IDS)
@@ -230,6 +235,7 @@ class RealSchedulerConfig:
         include_stage_afk: bool = False,
         include_league: bool = False,
         include_arena: bool = False,
+        include_homeland: bool = False,
         gather_trigger_ratio_threshold: float | None = DEFAULT_GATHER_TRIGGER_RATIO_THRESHOLD,
         independent_module_loops: bool = True,
         **kwargs: Any,
@@ -244,6 +250,7 @@ class RealSchedulerConfig:
             include_stage_afk=include_stage_afk,
             include_league=include_league,
             include_arena=include_arena,
+            include_homeland=include_homeland,
             gather_trigger_ratio_threshold=gather_trigger_ratio_threshold,
             independent_module_loops=independent_module_loops,
             **kwargs,
@@ -1075,6 +1082,23 @@ class RealExecutionEngine:
             now_ms=now_ms,
         )
 
+    def _resolve_homeland_workshop_earliest_due_ms(
+        self, session: _RealAccountSession, *, now_ms: int
+    ) -> int | None:
+        allowed, rt_state = self._check_task_wakeup_gate(
+            session,
+            module_id="island.homeland",
+            task_id="island.homeland:workshop",
+        )
+        if not allowed:
+            return None
+        return resolve_earliest_homeland_workshop_due_ms(
+            session.modular_ctx,
+            runtime_state=rt_state,
+            desired_config=session.desired_config,
+            now_ms=now_ms,
+        )
+
     def _resolve_independent_group_wake_ms(
         self,
         session: _RealAccountSession,
@@ -1195,6 +1219,14 @@ class RealExecutionEngine:
                 and int(earliest_arena_sweep_ms) > now_ms
             ):
                 candidates.append(int(earliest_arena_sweep_ms))
+            earliest_homeland_ms = self._resolve_homeland_workshop_earliest_due_ms(
+                session, now_ms=now_ms
+            )
+            if (
+                earliest_homeland_ms is not None
+                and int(earliest_homeland_ms) > now_ms
+            ):
+                candidates.append(int(earliest_homeland_ms))
             if candidates:
                 t_regular = min(candidates)
             else:
@@ -1277,6 +1309,9 @@ class RealExecutionEngine:
             earliest_arena_sweep_ms = self._resolve_arena_sweep_earliest_due_ms(
                 session, now_ms=now_ms
             )
+            earliest_homeland_ms = self._resolve_homeland_workshop_earliest_due_ms(
+                session, now_ms=now_ms
+            )
             next_wake_at, _source = compute_shortest_production_wake_at_ms(
                 now_ms=now_ms,
                 earliest_production_ms=earliest_factory_ms,
@@ -1291,6 +1326,7 @@ class RealExecutionEngine:
                 earliest_league_hangup_ms=earliest_league_hangup_ms,
                 earliest_league_challenge_ms=earliest_league_challenge_ms,
                 earliest_arena_sweep_ms=earliest_arena_sweep_ms,
+                earliest_homeland_workshop_ms=earliest_homeland_ms,
             )
             t_regular = next_wake_at
             wake_kind = "regular"
@@ -1326,6 +1362,7 @@ class RealExecutionEngine:
             session, now_ms=now_ms
         )
         arena_due = self._resolve_arena_sweep_earliest_due_ms(session, now_ms=now_ms)
+        homeland_due = self._resolve_homeland_workshop_earliest_due_ms(session, now_ms=now_ms)
         production_candidates = [
             int(ts)
             for ts in (
@@ -1336,6 +1373,7 @@ class RealExecutionEngine:
                 league_due,
                 league_challenge_due,
                 arena_due,
+                homeland_due,
             )
             if ts is not None
         ]

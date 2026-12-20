@@ -439,6 +439,20 @@ class RecordingInputDriver:
         if len(self.actions) > before_len and is_authentic_strong_context_proof(proof):
             self.actions[-1] = replace(self.actions[-1], context_proof=proof)
 
+    def record_context_mouse_down(
+        self,
+        x: float,
+        y: float,
+        *,
+        proof: StrongContextProof,
+        label: str = "",
+    ) -> None:
+        """记录携带强上下文拖拽证明的起始按压动作，供离线黑名单审计校验。"""
+        before_len = len(self.actions)
+        self.mouse_down(x, y)
+        if len(self.actions) > before_len and is_authentic_strong_context_proof(proof):
+            self.actions[-1] = replace(self.actions[-1], label=label, context_proof=proof)
+
     def mouse_down(self, x: float, y: float) -> None:
         self.is_mouse_pressed = True
         self.actions.append(
@@ -508,7 +522,7 @@ class RecordingInputDriver:
                 exempt = frozenset({SHADOWABLE_BACKGROUND_ZONE})
             if action.kind in ("click", "mouse_down", "drag") and action.x is not None and action.y is not None:
                 if (
-                    action.kind == "click"
+                    action.kind in ("click", "mouse_down")
                     and action.context_proof is not None
                     and is_authentic_strong_context_proof(action.context_proof)
                     and action.context_proof.matches_point(action.x, action.y)

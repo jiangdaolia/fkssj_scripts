@@ -98,6 +98,7 @@ def create_app(
             include_stage_afk=True,
             include_league=True,
             include_arena=True,
+            include_homeland=True,
         )
     )
     default_real_engine = RealExecutionEngine(
