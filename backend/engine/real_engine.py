@@ -109,6 +109,7 @@ from backend.engine.three_module_loop import (
     resolve_earliest_farm_mature_ms,
     resolve_earliest_free_recruit_due_ms,
     resolve_earliest_idle_chest_due_ms,
+    resolve_earliest_league_challenge_due_ms,
     resolve_earliest_league_hangup_due_ms,
     resolve_earliest_museum_due_ms,
 )
@@ -1040,6 +1041,23 @@ class RealExecutionEngine:
             now_ms=now_ms,
         )
 
+    def _resolve_league_challenge_earliest_due_ms(
+        self, session: _RealAccountSession, *, now_ms: int
+    ) -> int | None:
+        allowed, rt_state = self._check_task_wakeup_gate(
+            session,
+            module_id="battle.league",
+            task_id="battle.league:challenge",
+        )
+        if not allowed:
+            return None
+        return resolve_earliest_league_challenge_due_ms(
+            session.modular_ctx,
+            runtime_state=rt_state,
+            desired_config=session.desired_config,
+            now_ms=now_ms,
+        )
+
     def _resolve_arena_sweep_earliest_due_ms(
         self, session: _RealAccountSession, *, now_ms: int
     ) -> int | None:
@@ -1161,6 +1179,14 @@ class RealExecutionEngine:
                 and int(earliest_league_hangup_ms) > now_ms
             ):
                 candidates.append(int(earliest_league_hangup_ms))
+            earliest_league_challenge_ms = self._resolve_league_challenge_earliest_due_ms(
+                session, now_ms=now_ms
+            )
+            if (
+                earliest_league_challenge_ms is not None
+                and int(earliest_league_challenge_ms) > now_ms
+            ):
+                candidates.append(int(earliest_league_challenge_ms))
             earliest_arena_sweep_ms = self._resolve_arena_sweep_earliest_due_ms(
                 session, now_ms=now_ms
             )
@@ -1245,6 +1271,9 @@ class RealExecutionEngine:
             earliest_league_hangup_ms = self._resolve_league_hangup_earliest_due_ms(
                 session, now_ms=now_ms
             )
+            earliest_league_challenge_ms = self._resolve_league_challenge_earliest_due_ms(
+                session, now_ms=now_ms
+            )
             earliest_arena_sweep_ms = self._resolve_arena_sweep_earliest_due_ms(
                 session, now_ms=now_ms
             )
@@ -1260,6 +1289,7 @@ class RealExecutionEngine:
                 earliest_free_recruit_ms=earliest_free_recruit_ms,
                 earliest_idle_chest_ms=earliest_idle_chest_ms,
                 earliest_league_hangup_ms=earliest_league_hangup_ms,
+                earliest_league_challenge_ms=earliest_league_challenge_ms,
                 earliest_arena_sweep_ms=earliest_arena_sweep_ms,
             )
             t_regular = next_wake_at
@@ -1292,10 +1322,21 @@ class RealExecutionEngine:
         museum_due = self._resolve_museum_earliest_due_ms(session, now_ms=now_ms)
         free_recruit_due = self._resolve_free_recruit_earliest_due_ms(session, now_ms=now_ms)
         league_due = self._resolve_league_hangup_earliest_due_ms(session, now_ms=now_ms)
+        league_challenge_due = self._resolve_league_challenge_earliest_due_ms(
+            session, now_ms=now_ms
+        )
         arena_due = self._resolve_arena_sweep_earliest_due_ms(session, now_ms=now_ms)
         production_candidates = [
             int(ts)
-            for ts in (factory_due, farm_due, museum_due, free_recruit_due, league_due, arena_due)
+            for ts in (
+                factory_due,
+                farm_due,
+                museum_due,
+                free_recruit_due,
+                league_due,
+                league_challenge_due,
+                arena_due,
+            )
             if ts is not None
         ]
         earliest_production_due = min(production_candidates) if production_candidates else None

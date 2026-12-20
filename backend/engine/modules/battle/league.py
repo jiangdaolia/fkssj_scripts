@@ -1,31 +1,17 @@
-"""挑战 · 跨服积分赛挂机奖励 5h±20% 自动领取模块（`battle.league`，ADR-0009 / ADR-0014 / ADR-0025）。
+"""挑战 · 跨服积分赛玩法模块（`battle.league`，ADR-0009 / ADR-0014 / ADR-0025）。
 
-职责边界（当前聚焦每 5 小时左右挂机积分币领取核心闭环）：
-- 归属九大玩法域 `battle`，注册薄宿主 `BattleLeagueModule(module_id="battle.league", target_card="积分赛")`，
-  能力投影标记为 `capability_status="partial"`（仅覆盖 `hangupReward`，不含 `challenge`/`danReward`/`passReward`）；
-- 暴露一等自治任务单元 `battle.league:hangup_reward`（`P3` / `CYCLE` / `<3s` 短原子动作 `preemptible=False` /
-  `leaves_clean_hud=True`）；
-- 配置门禁：要求 `battle.league.enabled == True` 且 `battle.league.hangupReward == True`；
-- 持久化冷却：写入 `real_engine_runtime_state.cooldowns_json["battle.league:hangup_next_due_at"]`，
-  每次领取或确认当前 `累积收益 == 0` 后顺延 `5h ± 20%`（4~6 小时，重启保留）；
-- 实机标定安全链路（894×1674 基准，全部坐标 0 命中 10 类付费硬黑名单）：
-  1. `底栏挑战 (505, 1610)` → `抽屉积分赛 (590, 1430)` → 稳态重抓验真「跨服积分赛」标题 ROI 与收益横幅；
-  2. 解析当前段位、排名、积分、收益速率与「累积收益：`cur/cap`」：
-     - 若 `cur == 0`：不盲点、不降级报错，直接顺延下一次 `5h ± 20%` 持久化冷却；
-     - 若 `cur > 0`（或 OCR 仅识别到横幅未读出精确数字）：点击左侧蓝色挂机奖励箱 `(130, 545)`；
-       - 若弹出「【奖励规则】」提示浮层：说明实际无待领收益，点击上方安全区 `(447, 300)` 关闭浮层并顺延下一次 `5h ± 20%` 冷却；
-       - 若弹出「恭喜获得」或观测到累积收益下降/归零、顶部积分币增长或画面显著变化：消解「恭喜获得」并持久化写入下一次 `5h ± 20%` 冷却；
-       - 若点击后毫无变化：严禁写入 5h 冷却，按 `unmet_goal_without_progress` 收口；
-  3. 规范撤退：先关闭可能残留的规则浮层或「恭喜获得」，再点击左下角 `RED_BACK_PT (75, 1565)` 退回干净主界面；
-  4. 严守安全红线：绝不点击「开始匹配」「商店」「战令」「擂台之王」或任何钻石/付费按钮。
+职责边界（当前覆盖 `hangupReward` 挂机领奖与 `challenge` 自动挑战，不含 `danReward`/`passReward`，能力标记 `partial`）：
+- 归属九大玩法域 `battle`，注册薄宿主 `BattleLeagueModule(module_id="battle.league", target_card="积分赛")`；
+- 暴露两项一等自治任务单元（共享 `_league_common.py` 进出场门禁与规范撤退，遵循 `CODING_STANDARDS.md` #3）：
+  1. `battle.league:hangup_reward`（Issue #199）：5h±20% 自动领取跨服积分赛挂机积分币；
+  2. `battle.league:challenge`（Issue #200）：每 9h±10% + 每日 23:00 前保底清空可用挑战券，按战力最低选人，
+     4 人全高于自身战力时经双门禁验真免费后允许点击一次「重新匹配」，严守零钻石红线。
 """
 
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime
 from typing import Any
 
 from backend.engine.core.context import CycleContext, TaskExecutionContext
@@ -47,82 +33,73 @@ from backend.engine.core.contracts import (
     TaskRole,
     WithdrawReason,
 )
-from backend.engine.mock_engine import SHANGHAI_TZ
-from backend.engine.modules.battle._trial_layout import (
-    CHALLENGE_BOTTOM_TAB_PT,
-    RED_BACK_PT,
+from backend.engine.modules.battle._league_common import (
+    LEAGUE_ACCUMULATED_ROI,
+    LEAGUE_BANNER_KEYWORDS,
+    LEAGUE_BANNER_ROI,
+    LEAGUE_BATTLE_RETURN_PT,
+    LEAGUE_BATTLE_RETURN_ROI,
+    LEAGUE_CARD_NAME,
+    LEAGUE_COIN_ROI,
+    LEAGUE_CONGRATS_DISMISS_PT,
+    LEAGUE_CONGRATS_KEYWORDS,
+    LEAGUE_DRAWER_ENTRY_PT,
+    LEAGUE_EMPTY_EXPLICIT_KEYWORDS,
+    LEAGUE_HANGUP_CHEST_PT,
+    LEAGUE_MODULE_ID,
+    LEAGUE_OVERLAY_ROI,
+    LEAGUE_RULE_TOOLTIP_KEYWORDS,
+    LEAGUE_SELF_FOOTER_ROI,
+    LEAGUE_SELF_POWER_ROI,
+    LEAGUE_TICKET_ROI,
+    LEAGUE_TITLE_KEYWORDS,
+    LEAGUE_TITLE_ROI,
+    LEAGUE_TOOLTIP_DISMISS_PT,
+    enter_league_main_panel,
+    format_shanghai_hhmmss as _format_shanghai_hhmmss,
+    parse_league_accumulated,
+    parse_league_coin_balance,
+    parse_league_dan,
+    parse_league_hourly_rate,
+    parse_league_power,
+    parse_league_self_rank_and_score,
+    parse_league_tickets,
+    persist_league_cooldowns,
+    read_league_cooldown_ms,
+    withdraw_league_panel,
+)
+from backend.engine.modules.battle.league_challenge import (
+    LEAGUE_CHALLENGE_COOLDOWN_FULL_KEY,
+    LEAGUE_CHALLENGE_COOLDOWN_KEY,
+    LEAGUE_CHALLENGE_PRE23_DAY_FULL_KEY,
+    LEAGUE_CHALLENGE_PRE23_DAY_KEY,
+    LEAGUE_CHALLENGE_TASK_ID,
+    BattleLeagueChallengeTask,
+    LeagueChallengeResult,
+    compute_league_challenge_effective_due_ms,
+    is_league_challenge_enabled,
+    read_league_challenge_next_due_ms,
 )
 from backend.engine.modules.island._vision_helpers import (
-    SAFE_MODAL_DISMISS_PT,
     capture_frame,
     frame_mad as _frame_mad,
-    is_clean_hud_frame as _is_clean_hud,
-    match_ui_anchor as _match_anchor,
     ocr_roi,
     post_click_settle_s as _settle_s,
     raise_if_interrupted,
     safe_click,
-    sleep_interruptible,
 )
 from backend.vision.ports import CapturedFrame
 
 # ---------------------------------------------------------------------------
-# 模块标识、冷却常量与实机标定只读 ROI / 零黑名单安全坐标（894×1674 基准）
+# 挂机领奖专属标识与冷却常量
 # ---------------------------------------------------------------------------
 
-LEAGUE_MODULE_ID: str = "battle.league"
 LEAGUE_HANGUP_TASK_ID: str = "battle.league:hangup_reward"
-LEAGUE_CARD_NAME: str = "积分赛"
 LEAGUE_HANGUP_COOLDOWN_KEY: str = "hangup_next_due_at"
 LEAGUE_HANGUP_COOLDOWN_FULL_KEY: str = f"{LEAGUE_MODULE_ID}:{LEAGUE_HANGUP_COOLDOWN_KEY}"
 
 LEAGUE_FIVE_HOUR_BASE_MS: int = 5 * 3600 * 1000
 LEAGUE_FIVE_HOUR_JITTER_RATIO: float = 0.20
-
-LEAGUE_DRAWER_ENTRY_PT: tuple[float, float] = (590.0, 1430.0)
-LEAGUE_HANGUP_CHEST_PT: tuple[float, float] = (130.0, 545.0)
-LEAGUE_TOOLTIP_DISMISS_PT: tuple[float, float] = (447.0, 300.0)
-LEAGUE_CONGRATS_DISMISS_PT: tuple[float, float] = SAFE_MODAL_DISMISS_PT  # (447.0, 1480.0)
-
-LEAGUE_TITLE_ROI: tuple[int, int, int, int] = (240, 120, 660, 220)
-LEAGUE_COIN_ROI: tuple[int, int, int, int] = (40, 120, 190, 175)
-LEAGUE_BANNER_ROI: tuple[int, int, int, int] = (45, 355, 680, 585)
-LEAGUE_ACCUMULATED_ROI: tuple[int, int, int, int] = (180, 480, 620, 585)
-LEAGUE_SELF_FOOTER_ROI: tuple[int, int, int, int] = (160, 1310, 620, 1450)
-LEAGUE_OVERLAY_ROI: tuple[int, int, int, int] = (100, 220, 790, 1620)
-
-LEAGUE_TITLE_KEYWORDS: tuple[str, ...] = ("跨服积分赛", "积分赛")
-LEAGUE_BANNER_KEYWORDS: tuple[str, ...] = ("本组段位", "收益速率", "累积收益")
-LEAGUE_EMPTY_EXPLICIT_KEYWORDS: tuple[str, ...] = ("暂无可领", "暂无奖励", "未解锁", "暂未开启")
-LEAGUE_RULE_TOOLTIP_KEYWORDS: tuple[str, ...] = (
-    "奖励规则",
-    "每小时结算一次",
-    "积分币收益需要手动领取",
-)
-# 兼容实机艺术字「恭喜获得」因右上星芒遮挡被 Apple Vision 识为「燕喜获谈」，以及底部清晰白字「点击空白区域关闭」
-LEAGUE_CONGRATS_KEYWORDS: tuple[str, ...] = (
-    "恭喜获得",
-    "恭喜",
-    "喜获",
-    "点击空白区域关闭",
-    "点击任意区域关闭",
-    "点击空白",
-    "点击任意",
-    "获得积分币",
-)
-
-_ACCUMULATED_LABELED_RE = re.compile(r"累积收益\s*[:：]?\s*(\d+)\s*/\s*(\d+)")
-_ACCUMULATED_RATIO_RE = re.compile(r"(?<!\d)(\d+)\s*/\s*(\d{3,})(?!\d)")
-_HOURLY_RATE_RE = re.compile(r"(\d+)\s*/\s*小时")
-_COIN_INT_RE = re.compile(r"(?<!\d)(\d{1,9})(?!\d)")
-_DAN_RE = re.compile(r"本组段位\s*[:：]\s*([^\s:：/]+)")
-_SELF_RANK_RE = re.compile(r"我的排名\s*[:：]?\s*(\d+)")
-_SELF_SCORE_RE = re.compile(r"积分\s*[:：]?\s*(\d+)")
-
-
-# ---------------------------------------------------------------------------
-# 纯数据模型与 OCR 解析函数
-# ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -145,120 +122,11 @@ class LeagueHangupResult:
     skipped_reason: str | None = None
 
 
-@dataclass(frozen=True)
-class _LeaguePanelObservation:
-    """跨服积分赛主面板进场验真观测快照。"""
-
-    still_hud: bool
-    matched_anchors: tuple[str, ...]
-    title_text: str
-    banner_text: str
-    panel_ready: bool
-
-
-def parse_league_accumulated(text: str) -> tuple[int, int] | None:
-    """解析「累积收益: cur/cap」；忽略 `0/10` 挑战券等小分母比例。"""
-    cleaned = str(text or "").replace(",", "").replace("，", "").strip()
-    if not cleaned:
-        return None
-    m = _ACCUMULATED_LABELED_RE.search(cleaned)
-    if m:
-        cur, cap = int(m.group(1)), int(m.group(2))
-        if cap > 0:
-            return cur, cap
-    for m in _ACCUMULATED_RATIO_RE.finditer(cleaned):
-        cur, cap = int(m.group(1)), int(m.group(2))
-        if cap >= 100:
-            return cur, cap
-    return None
-
-
-def parse_league_hourly_rate(text: str) -> int | None:
-    """解析「收益速率: 502/小时」中的每小时产出数值。"""
-    cleaned = str(text or "").replace(",", "").replace("，", "").strip()
-    if not cleaned:
-        return None
-    m = _HOURLY_RATE_RE.search(cleaned)
-    return int(m.group(1)) if m else None
-
-
-def parse_league_coin_balance(text: str) -> int | None:
-    """解析左上角积分币余额（例如 `68248`）。"""
-    cleaned = str(text or "").replace(",", "").replace("，", "").strip()
-    if not cleaned:
-        return None
-    m = _COIN_INT_RE.search(cleaned)
-    return int(m.group(1)) if m else None
-
-
-def parse_league_dan(text: str) -> str | None:
-    """解析「本组段位: 咸鱼」中的段位名称。"""
-    cleaned = str(text or "").strip()
-    if not cleaned:
-        return None
-    forbidden_prefixes = ("保持", "收益", "累积", "每周", "排名", "结算")
-    m = _DAN_RE.search(cleaned)
-    if m:
-        val = m.group(1).strip()
-        if (
-            val
-            and len(val) <= 6
-            and not any(ch.isdigit() for ch in val)
-            and not val.startswith(forbidden_prefixes)
-        ):
-            return val
-    # 兼容 Apple Vision 将「咸鱼」和「本组段位:」分成前后两行的实机顺序
-    tokens = [tok.strip() for tok in cleaned.split() if tok.strip()]
-    for idx, tok in enumerate(tokens):
-        if "本组段位" in tok:
-            for cand_idx in (idx - 1, idx + 1):
-                if 0 <= cand_idx < len(tokens):
-                    cand = tokens[cand_idx].strip(":：")
-                    if (
-                        cand
-                        and len(cand) <= 6
-                        and not any(ch.isdigit() for ch in cand)
-                        and not cand.startswith(forbidden_prefixes)
-                    ):
-                        return cand
-    return None
-
-
-def parse_league_self_rank_and_score(text: str) -> tuple[str | None, str | None]:
-    """解析底部个人栏「我的排名: 10」与「积分 1255」。"""
-    cleaned = str(text or "").replace(",", "").replace("，", "").strip()
-    if not cleaned:
-        return None, None
-    rank_m = _SELF_RANK_RE.search(cleaned)
-    rank_text = rank_m.group(1) if rank_m else None
-    score_m = _SELF_SCORE_RE.search(cleaned)
-    score_text = score_m.group(1) if score_m else None
-    if score_text is None and "积分" in cleaned:
-        # 兼容实机 OCR 将「积分」与数字隔开（如「我的排名:10 积分 开始匹配 1255」）
-        tail = cleaned.split("积分", 1)[1]
-        for tok in re.findall(r"(?<!\d)(\d+)(?!\d|\.|万)", tail):
-            if rank_text is not None and tok == rank_text:
-                continue
-            score_text = tok
-            break
-    return rank_text, score_text
-
-
 def _is_league_hangup_enabled(cfg_source: Any) -> bool:
     league_cfg = cfg_source.get_config_slice("battle", "league")
     if not isinstance(league_cfg, Mapping):
         return False
     return bool(league_cfg.get("enabled", False)) and bool(league_cfg.get("hangupReward", True))
-
-
-def _extract_positive_int(raw: Any) -> int | None:
-    if isinstance(raw, bool) or raw is None:
-        return None
-    try:
-        val = int(raw)
-    except (TypeError, ValueError):
-        return None
-    return val if val > 0 else None
 
 
 def read_league_hangup_next_due_ms(
@@ -267,25 +135,11 @@ def read_league_hangup_next_due_ms(
     module_id: str = LEAGUE_MODULE_ID,
 ) -> int | None:
     """读取持久化或内存态中的积分赛挂机奖励下次到期时间戳（ms）。"""
-    if not isinstance(runtime_state, Mapping):
-        return None
-    candidates: list[int] = []
-    cooldowns = runtime_state.get("cooldowns")
-    if isinstance(cooldowns, Mapping):
-        val = _extract_positive_int(cooldowns.get(f"{module_id}:{LEAGUE_HANGUP_COOLDOWN_KEY}"))
-        if val is not None:
-            candidates.append(val)
-    mod_cds = runtime_state.get("moduleCooldowns")
-    if isinstance(mod_cds, Mapping):
-        league_cd = mod_cds.get(module_id)
-        if isinstance(league_cd, Mapping):
-            val = _extract_positive_int(league_cd.get(LEAGUE_HANGUP_COOLDOWN_KEY))
-            if val is not None:
-                candidates.append(val)
-    if not candidates:
-        return None
-    # 同键双源（cooldowns / moduleCooldowns）并存时取最新值 max，避免一侧残留过期旧值误判提前到期
-    return max(candidates)
+    return read_league_cooldown_ms(
+        runtime_state,
+        cooldown_key=LEAGUE_HANGUP_COOLDOWN_KEY,
+        module_id=module_id,
+    )
 
 
 def _sample_5h_cooldown_ms(ctx: TaskExecutionContext | CycleContext) -> int:
@@ -296,51 +150,17 @@ def _sample_5h_cooldown_ms(ctx: TaskExecutionContext | CycleContext) -> int:
     return int(round(LEAGUE_FIVE_HOUR_BASE_MS * factor))
 
 
-def _format_shanghai_hhmmss(ts_ms: int | None) -> str:
-    if not ts_ms or ts_ms <= 0:
-        return "--"
-    dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=SHANGHAI_TZ)
-    return dt.strftime("%H:%M:%S")
-
-
 async def _persist_league_hangup_cooldown(
     ctx: TaskExecutionContext,
     *,
     module_id: str,
     next_due_at_ms: int,
 ) -> None:
-    """将下次 5h±20% 积分赛挂机领奖时间戳持久化写入 `cooldowns_json` 并同步上下文。"""
-    namespaced_key = f"{module_id}:{LEAGUE_HANGUP_COOLDOWN_KEY}"
-    cooldowns = dict(ctx.runtime_state.get("cooldowns") or {})
-    cooldowns[namespaced_key] = int(next_due_at_ms)
-    mod_cds = dict(ctx.runtime_state.get("moduleCooldowns") or {})
-    league_cd = dict(mod_cds.get(module_id) or {})
-    league_cd[LEAGUE_HANGUP_COOLDOWN_KEY] = int(next_due_at_ms)
-    mod_cds[module_id] = league_cd
-
-    updated_rt = dict(ctx.runtime_state)
-    updated_rt["cooldowns"] = cooldowns
-    updated_rt["moduleCooldowns"] = mod_cds
-    ctx.runtime_state = updated_rt
-    legacy = ctx.as_legacy_cycle_context() if hasattr(ctx, "as_legacy_cycle_context") else None
-    if legacy is not None:
-        legacy.runtime_state = dict(updated_rt)
-
-    if hasattr(ctx, "update_module_cooldowns"):
-        if ctx.sink is None or hasattr(ctx.sink, "update_module_cooldowns"):
-            await ctx.update_module_cooldowns(
-                module_id,
-                {LEAGUE_HANGUP_COOLDOWN_KEY: int(next_due_at_ms)},
-            )
-            # 当 ctx.sink 为空时，context.update_module_cooldowns 仅写 moduleCooldowns，补齐扁平 cooldowns 键
-            if ctx.sink is None:
-                rt_after = dict(ctx.runtime_state)
-                flat_after = dict(rt_after.get("cooldowns") or {})
-                flat_after[namespaced_key] = int(next_due_at_ms)
-                rt_after["cooldowns"] = flat_after
-                ctx.runtime_state = rt_after
-                if legacy is not None:
-                    legacy.runtime_state = dict(rt_after)
+    await persist_league_cooldowns(
+        ctx,
+        module_id=module_id,
+        updates={LEAGUE_HANGUP_COOLDOWN_KEY: int(next_due_at_ms)},
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -379,37 +199,6 @@ class BattleLeagueHangupRewardTask(BaseAutonomousTask):
             )
         return TaskEligibility.runnable()
 
-    def _inspect_league_panel(
-        self, ctx: TaskExecutionContext, frame: CapturedFrame
-    ) -> _LeaguePanelObservation:
-        if _is_clean_hud(ctx, frame):
-            return _LeaguePanelObservation(
-                still_hud=True,
-                matched_anchors=(),
-                title_text="",
-                banner_text="",
-                panel_ready=False,
-            )
-        matched_anchors: list[str] = []
-        if _match_anchor(ctx, frame, "red_back_btn"):
-            matched_anchors.append("red_back_btn")
-
-        title_lines = ocr_roi(ctx, frame, LEAGUE_TITLE_ROI, roi_name="league_title")
-        title_text = " ".join(ln.text.strip() for ln in title_lines if ln.text.strip())
-        banner_lines = ocr_roi(ctx, frame, LEAGUE_BANNER_ROI, roi_name="league_banner")
-        banner_text = " ".join(ln.text.strip() for ln in banner_lines if ln.text.strip())
-
-        title_matched = any(kw in title_text for kw in LEAGUE_TITLE_KEYWORDS)
-        banner_matched = any(kw in banner_text for kw in LEAGUE_BANNER_KEYWORDS)
-        panel_ready = bool(title_matched or (banner_matched and matched_anchors))
-        return _LeaguePanelObservation(
-            still_hud=False,
-            matched_anchors=tuple(matched_anchors),
-            title_text=title_text,
-            banner_text=banner_text,
-            panel_ready=panel_ready,
-        )
-
     async def enter(
         self,
         ctx: TaskExecutionContext,
@@ -417,82 +206,10 @@ class BattleLeagueHangupRewardTask(BaseAutonomousTask):
         session: Any = None,
     ) -> EntryVerificationResult:
         _ = session
-        raise_if_interrupted(ctx)
-        wait_s = _settle_s(ctx)
-
-        safe_click(
+        return await enter_league_main_panel(
             ctx,
-            CHALLENGE_BOTTOM_TAB_PT[0],
-            CHALLENGE_BOTTOM_TAB_PT[1],
-            label="battle:league:open_challenge_drawer",
-            safe_radius_px=4.0,
-            settle_s=wait_s,
-        )
-        safe_click(
-            ctx,
-            LEAGUE_DRAWER_ENTRY_PT[0],
-            LEAGUE_DRAWER_ENTRY_PT[1],
-            label="battle:league:open_league_panel",
-            safe_radius_px=4.0,
-            settle_s=wait_s,
-        )
-
-        # 稳态重抓最多 4 次，规避子界面加载过渡帧
-        entry_frame = capture_frame(ctx)
-        obs = self._inspect_league_panel(ctx, entry_frame)
-        retry_sleep_s = min(0.25, max(0.0, wait_s))
-        for _attempt in range(1, 4):
-            if (not obs.still_hud) and obs.panel_ready:
-                break
-            raise_if_interrupted(ctx)
-            if retry_sleep_s > 0.0:
-                sleep_interruptible(ctx, retry_sleep_s)
-            entry_frame = capture_frame(ctx)
-            obs = self._inspect_league_panel(ctx, entry_frame)
-
-        if obs.still_hud:
-            return EntryVerificationResult.failed(
-                "跨服积分赛面板未打开（仍停留在主界面）",
-                target_name="跨服积分赛面板",
-                frame_id=entry_frame.frame_id,
-            )
-        if not obs.panel_ready:
-            return EntryVerificationResult.failed(
-                "未识别到「跨服积分赛」标题或挂机收益横幅，正交进场验真失败",
-                target_name="跨服积分赛面板",
-                ocr_summary=f"{obs.title_text} {obs.banner_text}".strip(),
-                frame_id=entry_frame.frame_id,
-            )
-
-        accumulated = parse_league_accumulated(obs.banner_text)
-        hourly_rate = parse_league_hourly_rate(obs.banner_text)
-        dan_text = parse_league_dan(obs.banner_text)
-
-        coin_lines = ocr_roi(ctx, entry_frame, LEAGUE_COIN_ROI, roi_name="league_coins")
-        coins_before = parse_league_coin_balance(
-            " ".join(ln.text.strip() for ln in coin_lines if ln.text.strip())
-        )
-        footer_lines = ocr_roi(ctx, entry_frame, LEAGUE_SELF_FOOTER_ROI, roi_name="league_self_footer")
-        rank_text, score_text = parse_league_self_rank_and_score(
-            " ".join(ln.text.strip() for ln in footer_lines if ln.text.strip())
-        )
-
-        return EntryVerificationResult.ok(
-            target_name="跨服积分赛面板",
-            matched_anchors=obs.matched_anchors,
-            ocr_summary=f"{obs.title_text} {obs.banner_text}".strip(),
-            frame_id=entry_frame.frame_id,
-            panel_session={
-                "entry_frame": entry_frame,
-                "banner_text": obs.banner_text,
-                "accumulated_before": accumulated[0] if accumulated is not None else None,
-                "accumulated_cap": accumulated[1] if accumulated is not None else None,
-                "hourly_rate": hourly_rate,
-                "coins_before": coins_before,
-                "dan_text": dan_text,
-                "rank_text": rank_text,
-                "score_text": score_text,
-            },
+            label_prefix="battle:league",
+            include_tickets_and_power=False,
         )
 
     async def execute(
@@ -786,48 +503,16 @@ class BattleLeagueHangupRewardTask(BaseAutonomousTask):
         session: Any = None,
     ) -> None:
         _ = (reason, session)
-        if ctx.ports is None:
-            return
-        wait_s = _settle_s(ctx)
-        for step_idx in range(4):
-            raise_if_interrupted(ctx)
-            frame = capture_frame(ctx)
-            if _is_clean_hud(ctx, frame):
-                return
-            overlay_lines = ocr_roi(ctx, frame, LEAGUE_OVERLAY_ROI, roi_name="league_withdraw_overlay")
-            overlay_text = " ".join(ln.text.strip() for ln in overlay_lines if ln.text.strip())
-            if any(kw in overlay_text for kw in LEAGUE_RULE_TOOLTIP_KEYWORDS):
-                safe_click(
-                    ctx,
-                    LEAGUE_TOOLTIP_DISMISS_PT[0],
-                    LEAGUE_TOOLTIP_DISMISS_PT[1],
-                    label=f"battle:league:withdraw_tooltip_{step_idx}",
-                    safe_radius_px=4.0,
-                    settle_s=wait_s,
-                )
-                continue
-            if any(kw in overlay_text for kw in LEAGUE_CONGRATS_KEYWORDS):
-                safe_click(
-                    ctx,
-                    LEAGUE_CONGRATS_DISMISS_PT[0],
-                    LEAGUE_CONGRATS_DISMISS_PT[1],
-                    label=f"battle:league:withdraw_congrats_{step_idx}",
-                    safe_radius_px=4.0,
-                    settle_s=wait_s,
-                )
-                continue
-            safe_click(
-                ctx,
-                RED_BACK_PT[0],
-                RED_BACK_PT[1],
-                label=f"battle:league:exit_{step_idx}" if step_idx > 0 else "battle:league:exit",
-                safe_radius_px=4.0,
-                settle_s=wait_s,
-            )
+        await withdraw_league_panel(
+            ctx,
+            label_prefix="battle:league",
+            max_steps=4,
+            handle_battle_return=False,
+        )
 
 
 # ---------------------------------------------------------------------------
-# 薄宿主模块：BattleLeagueModule
+# 薄宿主模块：BattleLeagueModule 与「积分赛」日志卡片投影
 # ---------------------------------------------------------------------------
 
 
@@ -836,18 +521,28 @@ def _build_league_card(
     *,
     module_id: str,
     result: LeagueHangupResult | None,
-    enabled: bool,
+    challenge_result: LeagueChallengeResult | None,
+    hangup_enabled: bool,
+    challenge_enabled: bool,
     now_ms: int,
 ) -> CardContribution:
-    """构建「积分赛」日志卡片投影。"""
-    stored_due = read_league_hangup_next_due_ms(ctx.runtime_state, module_id=module_id)
-    next_due = (
+    """构建「积分赛」日志卡片投影（合并挂机领奖与自动挑战两路状态）。"""
+    stored_hangup_due = read_league_hangup_next_due_ms(ctx.runtime_state, module_id=module_id)
+    next_hangup_due = (
         result.next_due_at_ms
         if result is not None and result.next_due_at_ms is not None
-        else stored_due
+        else stored_hangup_due
+    )
+    stored_challenge_due = compute_league_challenge_effective_due_ms(
+        now_ms, ctx.runtime_state, module_id=module_id
+    )
+    next_challenge_due = (
+        challenge_result.next_due_at_ms
+        if challenge_result is not None and challenge_result.next_due_at_ms is not None
+        else stored_challenge_due
     )
 
-    if not enabled:
+    if not hangup_enabled and not challenge_enabled:
         return CardContribution(
             card_name=LEAGUE_CARD_NAME,
             module_id=module_id,
@@ -855,22 +550,37 @@ def _build_league_card(
             latest={
                 "ts": now_ms,
                 "status": "waiting",
-                "title": "积分赛挂机奖励自动领取未开启",
-                "desc": "可在「挑战 → 积分赛」开启总开关与「挂机奖励领取」（约 5 小时周期）",
+                "title": "积分赛自动化未开启",
+                "desc": "可在「挑战 → 积分赛」开启总开关与「挂机奖励领取」或「自动挑战」",
             },
             header_stats=[
                 {"label": "挂机领奖", "value": "已关闭", "color": "gray"},
+                {"label": "自动挑战", "value": "已关闭", "color": "gray"},
             ],
             kv_list=[
                 {"label": "挂机领奖", "value": "关闭"},
+                {"label": "自动挑战", "value": "关闭"},
             ],
         )
 
-    in_cooldown = next_due is not None and now_ms < next_due
-    dan_label = (result.dan_text if result and result.dan_text else "--")
-    rank_label = (f"#{result.rank_text}" if result and result.rank_text else "--")
-    score_label = (result.score_text if result and result.score_text else "--")
-    rate_label = (f"{result.hourly_rate}/小时" if result and result.hourly_rate is not None else "--")
+    dan_label = (
+        (challenge_result.dan_text if challenge_result and challenge_result.dan_text else None)
+        or (result.dan_text if result and result.dan_text else None)
+        or "--"
+    )
+    raw_rank = (
+        (challenge_result.rank_text if challenge_result and challenge_result.rank_text else None)
+        or (result.rank_text if result and result.rank_text else None)
+    )
+    rank_label = f"#{raw_rank}" if raw_rank else "--"
+    score_label = (
+        (challenge_result.score_text if challenge_result and challenge_result.score_text else None)
+        or (result.score_text if result and result.score_text else None)
+        or "--"
+    )
+    rate_label = (
+        f"{result.hourly_rate}/小时" if result and result.hourly_rate is not None else "--"
+    )
     acc_val = (
         result.accumulated_after
         if (result is not None and result.accumulated_after is not None)
@@ -883,81 +593,189 @@ def _build_league_card(
     else:
         accumulated_label = "--"
 
-    if result is None:
+    # 若仅开启挂机领奖且无自动挑战结果，完整保持 #199 既有卡片结构兼容
+    if hangup_enabled and not challenge_enabled and challenge_result is None:
+        in_cooldown = next_hangup_due is not None and now_ms < next_hangup_due
+        if result is None:
+            return CardContribution(
+                card_name=LEAGUE_CARD_NAME,
+                module_id=module_id,
+                updated_at=now_ms,
+                latest={
+                    "ts": now_ms,
+                    "status": "waiting" if in_cooldown else "info",
+                    "title": (
+                        f"冷却中，下次领奖 {_format_shanghai_hhmmss(next_hangup_due)}"
+                        if in_cooldown
+                        else "等待本轮进入跨服积分赛领取挂机奖励"
+                    ),
+                    "desc": "每 5 小时左右（4~6h 抖动）自动领取跨服积分赛挂机积分币",
+                },
+                header_stats=[
+                    {
+                        "label": "下次领奖",
+                        "value": _format_shanghai_hhmmss(next_hangup_due) if in_cooldown else "待巡检",
+                        "color": "blue" if in_cooldown else "gray",
+                    },
+                ],
+                kv_list=[
+                    {"label": "领奖周期", "value": "5h ± 20%（4~6 小时）"},
+                    {"label": "下次领奖", "value": _format_shanghai_hhmmss(next_hangup_due)},
+                ],
+            )
+        if result.claimed:
+            amount_str = (
+                f"+{result.claimed_amount} 积分币" if result.claimed_amount is not None else "已领取"
+            )
+            latest = {
+                "ts": now_ms,
+                "status": "success",
+                "title": f"已领取积分赛挂机奖励（{amount_str}）",
+                "desc": f"段位 {dan_label} · 排名 {rank_label} · 下次领奖 {_format_shanghai_hhmmss(next_hangup_due)}",
+            }
+        elif result.skipped_reason in ("accumulated_zero", "rule_tooltip_no_reward"):
+            latest = {
+                "ts": now_ms,
+                "status": "waiting",
+                "title": f"当前无可领积分币，顺延至 {_format_shanghai_hhmmss(next_hangup_due)}",
+                "desc": f"段位 {dan_label} · 收益速率 {rate_label}",
+            }
+        elif result.skipped_reason == "no_reward_available":
+            latest = {
+                "ts": now_ms,
+                "status": "info",
+                "title": "当前暂无可领积分赛挂机奖励",
+                "desc": f"段位 {dan_label} · 收益速率 {rate_label}",
+            }
+        else:
+            latest = {
+                "ts": now_ms,
+                "status": "warning",
+                "title": "积分赛挂机领奖未观测到变化",
+                "desc": f"跳过原因：{result.skipped_reason or 'unknown'}",
+            }
         return CardContribution(
             card_name=LEAGUE_CARD_NAME,
             module_id=module_id,
             updated_at=now_ms,
-            latest={
-                "ts": now_ms,
-                "status": "waiting" if in_cooldown else "info",
-                "title": (
-                    f"冷却中，下次领奖 {_format_shanghai_hhmmss(next_due)}"
-                    if in_cooldown
-                    else "等待本轮进入跨服积分赛领取挂机奖励"
-                ),
-                "desc": "每 5 小时左右（4~6h 抖动）自动领取跨服积分赛挂机积分币",
-            },
+            latest=latest,
             header_stats=[
+                {"label": "段位", "value": dan_label, "color": "blue" if dan_label != "--" else "gray"},
+                {"label": "积分", "value": score_label},
                 {
                     "label": "下次领奖",
-                    "value": _format_shanghai_hhmmss(next_due) if in_cooldown else "待巡检",
-                    "color": "blue" if in_cooldown else "gray",
+                    "value": _format_shanghai_hhmmss(next_hangup_due),
+                    "color": "green" if result.claimed else "blue",
                 },
             ],
             kv_list=[
-                {"label": "领奖周期", "value": "5h ± 20%（4~6 小时）"},
-                {"label": "下次领奖", "value": _format_shanghai_hhmmss(next_due)},
+                {"label": "当前段位", "value": dan_label},
+                {"label": "当前排名", "value": rank_label},
+                {"label": "当前积分", "value": score_label},
+                {"label": "收益速率", "value": rate_label},
+                {"label": "累积收益", "value": accumulated_label},
+                {"label": "下次领奖", "value": _format_shanghai_hhmmss(next_hangup_due)},
             ],
         )
 
-    if result.claimed:
-        amount_str = f"+{result.claimed_amount} 积分币" if result.claimed_amount is not None else "已领取"
+    # 含自动挑战的综合卡片视图
+    in_challenge_cd = next_challenge_due is not None and now_ms < next_challenge_due
+    tickets_label = "--"
+    if challenge_result is not None:
+        t_cur = (
+            challenge_result.tickets_after
+            if challenge_result.tickets_after is not None
+            else challenge_result.tickets_before
+        )
+        if t_cur is not None:
+            tickets_label = f"{t_cur}/{challenge_result.tickets_cap or 10}"
+
+    if challenge_result is not None and challenge_result.battles_completed > 0:
+        latest = {
+            "ts": now_ms,
+            "status": "success",
+            "title": f"积分赛自动挑战完成（{challenge_result.battles_completed} 场）",
+            "desc": (
+                f"段位 {dan_label} · 排名 {rank_label} · 余票 {tickets_label} · "
+                f"下次挑战 {_format_shanghai_hhmmss(next_challenge_due)}"
+            ),
+        }
+    elif challenge_result is not None and challenge_result.skipped_reason == "no_available_tickets":
+        latest = {
+            "ts": now_ms,
+            "status": "waiting",
+            "title": f"当前无可用挑战券（{tickets_label}），顺延至 {_format_shanghai_hhmmss(next_challenge_due)}",
+            "desc": f"段位 {dan_label} · 排名 {rank_label} · 保留 {challenge_result.keep_tickets} 票",
+        }
+    elif challenge_result is not None and challenge_result.skipped_reason == "challenge_unavailable":
+        latest = {
+            "ts": now_ms,
+            "status": "info",
+            "title": "当前跨服积分赛暂不可挑战",
+            "desc": f"段位 {dan_label} · 开放时段 06:00–23:59:30",
+        }
+    elif challenge_result is not None and challenge_result.skipped_reason:
+        latest = {
+            "ts": now_ms,
+            "status": "warning",
+            "title": "积分赛自动挑战未观测到有效结算",
+            "desc": f"跳过原因：{challenge_result.skipped_reason}",
+        }
+    elif result is not None and result.claimed:
+        amount_str = (
+            f"+{result.claimed_amount} 积分币" if result.claimed_amount is not None else "已领取"
+        )
         latest = {
             "ts": now_ms,
             "status": "success",
             "title": f"已领取积分赛挂机奖励（{amount_str}）",
-            "desc": f"段位 {dan_label} · 排名 {rank_label} · 下次领奖 {_format_shanghai_hhmmss(next_due)}",
-        }
-    elif result.skipped_reason in ("accumulated_zero", "rule_tooltip_no_reward"):
-        latest = {
-            "ts": now_ms,
-            "status": "waiting",
-            "title": f"当前无可领积分币，顺延至 {_format_shanghai_hhmmss(next_due)}",
-            "desc": f"段位 {dan_label} · 收益速率 {rate_label}",
-        }
-    elif result.skipped_reason == "no_reward_available":
-        latest = {
-            "ts": now_ms,
-            "status": "info",
-            "title": "当前暂无可领积分赛挂机奖励",
-            "desc": f"段位 {dan_label} · 收益速率 {rate_label}",
+            "desc": (
+                f"下次领奖 {_format_shanghai_hhmmss(next_hangup_due)} · "
+                f"下次挑战 {_format_shanghai_hhmmss(next_challenge_due)}"
+            ),
         }
     else:
         latest = {
             "ts": now_ms,
-            "status": "warning",
-            "title": "积分赛挂机领奖未观测到变化",
-            "desc": f"跳过原因：{result.skipped_reason or 'unknown'}",
+            "status": "waiting" if in_challenge_cd else "info",
+            "title": (
+                f"自动挑战冷却中，下次 {_format_shanghai_hhmmss(next_challenge_due)}"
+                if in_challenge_cd
+                else "等待本轮进入跨服积分赛按最低战力挑战"
+            ),
+            "desc": "每 9 小时左右 + 每日 23:00 前保底清空所有可用挑战券",
         }
 
     header_stats: list[dict[str, Any]] = [
         {"label": "段位", "value": dan_label, "color": "blue" if dan_label != "--" else "gray"},
         {"label": "积分", "value": score_label},
         {
-            "label": "下次领奖",
-            "value": _format_shanghai_hhmmss(next_due),
-            "color": "green" if result.claimed else "blue",
+            "label": "下次挑战",
+            "value": _format_shanghai_hhmmss(next_challenge_due) if in_challenge_cd else "待巡检",
+            "color": (
+                "green"
+                if (challenge_result is not None and challenge_result.battles_completed > 0)
+                else ("blue" if in_challenge_cd else "gray")
+            ),
         },
     ]
     kv_list: list[dict[str, Any]] = [
         {"label": "当前段位", "value": dan_label},
         {"label": "当前排名", "value": rank_label},
         {"label": "当前积分", "value": score_label},
-        {"label": "收益速率", "value": rate_label},
-        {"label": "累积收益", "value": accumulated_label},
-        {"label": "下次领奖", "value": _format_shanghai_hhmmss(next_due)},
+        {"label": "剩余挑战券", "value": tickets_label},
+        {"label": "挑战周期", "value": "9h ± 10% + 每日 22:45 清票"},
+        {"label": "下次挑战", "value": _format_shanghai_hhmmss(next_challenge_due)},
     ]
+    if hangup_enabled:
+        kv_list.extend(
+            [
+                {"label": "收益速率", "value": rate_label},
+                {"label": "累积收益", "value": accumulated_label},
+                {"label": "下次领奖", "value": _format_shanghai_hhmmss(next_hangup_due)},
+            ]
+        )
+
     return CardContribution(
         card_name=LEAGUE_CARD_NAME,
         module_id=module_id,
@@ -969,7 +787,7 @@ def _build_league_card(
 
 
 class BattleLeagueModule(BaseGameplayModule):
-    """跨服积分赛玩法模块薄宿主（`battle.league`，挂机奖励 5h±20% 自动领取）。"""
+    """跨服积分赛玩法模块薄宿主（`battle.league`，挂机奖励 5h±20% + 自动挑战 9h/23点前清票）。"""
 
     descriptor = ModuleDescriptor(
         module_id=LEAGUE_MODULE_ID,
@@ -983,32 +801,48 @@ class BattleLeagueModule(BaseGameplayModule):
 
     def __init__(self) -> None:
         self._hangup_task = BattleLeagueHangupRewardTask(module_id=LEAGUE_MODULE_ID)
-        self.units: tuple[AutonomousTaskUnit, ...] = (self._hangup_task,)
+        self._challenge_task = BattleLeagueChallengeTask(module_id=LEAGUE_MODULE_ID)
+        self.units: tuple[AutonomousTaskUnit, ...] = (
+            self._hangup_task,
+            self._challenge_task,
+        )
 
     def build_card(self, ctx: CycleContext) -> CardContribution | None:
-        raw_out = ctx.get_module_output(LEAGUE_MODULE_ID)
-        result = raw_out if isinstance(raw_out, LeagueHangupResult) else None
-        enabled = _is_league_hangup_enabled(ctx)
+        raw_hangup = ctx.get_module_output(LEAGUE_MODULE_ID)
+        hangup_res = raw_hangup if isinstance(raw_hangup, LeagueHangupResult) else None
+        raw_challenge = ctx.get_module_output(LEAGUE_CHALLENGE_TASK_ID)
+        challenge_res = raw_challenge if isinstance(raw_challenge, LeagueChallengeResult) else None
         return _build_league_card(
             ctx,
             module_id=self.descriptor.module_id,
-            result=result,
-            enabled=enabled,
+            result=hangup_res,
+            challenge_result=challenge_res,
+            hangup_enabled=_is_league_hangup_enabled(ctx),
+            challenge_enabled=is_league_challenge_enabled(ctx),
             now_ms=ctx.now_ms(),
         )
 
 
 __all__ = [
+    "BattleLeagueChallengeTask",
     "BattleLeagueHangupRewardTask",
     "BattleLeagueModule",
     "LEAGUE_ACCUMULATED_ROI",
     "LEAGUE_BANNER_KEYWORDS",
     "LEAGUE_BANNER_ROI",
+    "LEAGUE_BATTLE_RETURN_PT",
+    "LEAGUE_BATTLE_RETURN_ROI",
     "LEAGUE_CARD_NAME",
+    "LEAGUE_CHALLENGE_COOLDOWN_FULL_KEY",
+    "LEAGUE_CHALLENGE_COOLDOWN_KEY",
+    "LEAGUE_CHALLENGE_PRE23_DAY_FULL_KEY",
+    "LEAGUE_CHALLENGE_PRE23_DAY_KEY",
+    "LEAGUE_CHALLENGE_TASK_ID",
     "LEAGUE_COIN_ROI",
     "LEAGUE_CONGRATS_DISMISS_PT",
     "LEAGUE_CONGRATS_KEYWORDS",
     "LEAGUE_DRAWER_ENTRY_PT",
+    "LEAGUE_EMPTY_EXPLICIT_KEYWORDS",
     "LEAGUE_FIVE_HOUR_BASE_MS",
     "LEAGUE_FIVE_HOUR_JITTER_RATIO",
     "LEAGUE_HANGUP_CHEST_PT",
@@ -1019,14 +853,20 @@ __all__ = [
     "LEAGUE_OVERLAY_ROI",
     "LEAGUE_RULE_TOOLTIP_KEYWORDS",
     "LEAGUE_SELF_FOOTER_ROI",
+    "LEAGUE_SELF_POWER_ROI",
+    "LEAGUE_TICKET_ROI",
     "LEAGUE_TITLE_KEYWORDS",
     "LEAGUE_TITLE_ROI",
     "LEAGUE_TOOLTIP_DISMISS_PT",
+    "LeagueChallengeResult",
     "LeagueHangupResult",
     "parse_league_accumulated",
     "parse_league_coin_balance",
     "parse_league_dan",
     "parse_league_hourly_rate",
+    "parse_league_power",
     "parse_league_self_rank_and_score",
+    "parse_league_tickets",
+    "read_league_challenge_next_due_ms",
     "read_league_hangup_next_due_ms",
 ]

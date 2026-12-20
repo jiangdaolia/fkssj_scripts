@@ -589,22 +589,19 @@ class CardAssembler:
         )
         arena_rank: int | str = int(arena_rank_raw) if arena_rank_raw.isdigit() else "--"
 
+        league_challenge_out = ctx.get_module_output("battle.league:challenge")
         league_out = ctx.get_module_output("battle.league")
-        league_rank_text = (
-            str(getattr(league_out, "rank_text", "") or "").strip() or "--"
-            if league_out is not None
-            else "--"
-        )
-        league_score_text = (
-            str(getattr(league_out, "score_text", "") or "").strip() or "--"
-            if league_out is not None
-            else "--"
-        )
-        league_dan_text = (
-            str(getattr(league_out, "dan_text", "") or "").strip() or "--"
-            if league_out is not None
-            else "--"
-        )
+
+        def _pick_league_field(attr: str) -> str:
+            for obj in (league_challenge_out, league_out):
+                val = str(getattr(obj, attr, "") or "").strip() if obj is not None else ""
+                if val:
+                    return val
+            return "--"
+
+        league_rank_text = _pick_league_field("rank_text")
+        league_score_text = _pick_league_field("score_text")
+        league_dan_text = _pick_league_field("dan_text")
 
         return {
             "level": int(tb.level) if (tb is not None and tb.level is not None) else 0,
