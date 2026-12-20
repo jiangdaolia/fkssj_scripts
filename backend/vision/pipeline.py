@@ -32,6 +32,11 @@ from backend.vision.calibration import (
     crop_ref,
 )
 from backend.vision.homeland_safety import HomelandSafetyContextMixin
+from backend.vision.floater_vision import (
+    detect_full_sea_floaters,
+    has_green_checkmark_near,
+    locate_buoy_salvage_button,
+)
 from backend.vision.ports import (
     FloaterDetection,
     HudAnchorCheckResult,
@@ -884,18 +889,53 @@ class OpenCVVisionPipeline(WorldSafetyContextMixin, HomelandSafetyContextMixin):
         *,
         anchor: str = "open_sea",
         apply_cooldown: bool = True,
+        include_forbidden_candidates: bool = False,
     ) -> list[FloaterDetection]:
-        detector = self._floater_detectors.get(anchor)
-        if detector is None:
-            detector = FloaterDetector(calibration=self.calibration, anchor=anchor)
-            self._floater_detectors[anchor] = detector
-
-        detections, _ = detector.detect(frame_ref)
+        if anchor == "full_sea":
+            detections, _ = detect_full_sea_floaters(
+                frame_ref,
+                calibration=self.calibration,
+                include_forbidden_candidates=include_forbidden_candidates,
+            )
+        else:
+            detector = self._floater_detectors.get(anchor)
+            if detector is None:
+                detector = FloaterDetector(calibration=self.calibration, anchor=anchor)
+                self._floater_detectors[anchor] = detector
+            detections, _ = detector.detect(frame_ref)
         if not apply_cooldown:
             return detections
         return [
             d for d in detections if not self._floater_cooldown.is_cooled_down(d.cx, d.cy)
         ]
+
+    def has_floater_green_check(
+        self,
+        frame_ref: np.ndarray,
+        cx: float,
+        cy: float,
+    ) -> bool:
+        return has_green_checkmark_near(frame_ref, cx, cy)
+
+    def detect_buoy_salvage_button(
+        self,
+        frame_ref: np.ndarray,
+        anchor_cx: float,
+        anchor_cy: float,
+        *,
+        frame_id: str | None = None,
+    ) -> tuple[float, float] | None:
+        return locate_buoy_salvage_button(
+            frame_ref,
+            anchor_cx,
+            anchor_cy,
+            ocr_fn=lambda img, roi: self.ocr_roi(
+                img,
+                roi,
+                frame_id=frame_id,
+                roi_name="floater_buoy_salvage_btn",
+            ),
+        )
 
     def record_floater_clicked(
         self,

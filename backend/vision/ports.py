@@ -354,6 +354,8 @@ class FloaterDetection:
     score: float
     ripple_ratio: float
     sat_p90: float
+    forbidden_zone: str | None = None
+    sea_ring_ratio: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -661,7 +663,24 @@ class VisionPipeline(Protocol):
         *,
         anchor: str = "open_sea",
         apply_cooldown: bool = True,
+        include_forbidden_candidates: bool = False,
     ) -> list[FloaterDetection]: ...
+
+    def has_floater_green_check(
+        self,
+        frame_ref: np.ndarray,
+        cx: float,
+        cy: float,
+    ) -> bool: ...
+
+    def detect_buoy_salvage_button(
+        self,
+        frame_ref: np.ndarray,
+        anchor_cx: float,
+        anchor_cy: float,
+        *,
+        frame_id: str | None = None,
+    ) -> tuple[float, float] | None: ...
 
     def record_floater_clicked(
         self,
