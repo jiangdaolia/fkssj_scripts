@@ -222,12 +222,7 @@ async def test_stage2_topological_net_gap_deducts_in_progress_and_farm_ledger_an
     )
     projection = project_scheduling_config(cfg, module_registry=registry)
     safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-gap", sink=sink)
-    ledger = SharedResourceLedger(
-        registry=registry,
-        projection=projection,
-        desired_config=cfg,
-        degradation=safety.degradation,
-    )
+    ledger = SharedResourceLedger()
 
     # 在产队列：海藻酒 x1, 酒精 x1；农田台账：有 1 块小麦 (yield=5) vs 冷启动 0
     in_prog = {"海藻酒": 1, "酒精": 1}
@@ -309,8 +304,6 @@ async def test_stage2_topological_net_gap_deducts_in_progress_and_farm_ledger_an
         free_slots_by_building={"海产厨房": 5, "农作物厨房": 5},
         effective_instant_items=predicted_instant,
     )
-    ledger.mark_fresh()
-    ledger.recompute()
     cargo_mod = registry.get("island.cargo")
     assert cargo_mod is not None
     await run_module_task_unit(
@@ -456,12 +449,7 @@ async def test_stage2_resident_filters_and_trade_daily_load_limit(tmp_path: Path
     )
     safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-flt", sink=sink)
     projection = project_scheduling_config(cfg, module_registry=registry)
-    ledger = SharedResourceLedger(
-        registry=registry,
-        projection=projection,
-        desired_config=cfg,
-        degradation=safety.degradation,
-    )
+    ledger = SharedResourceLedger()
     ctx = CycleContext(
         account_id=account_id,
         epoch=safety.epoch,
@@ -489,8 +477,6 @@ async def test_stage2_resident_filters_and_trade_daily_load_limit(tmp_path: Path
     ctx.fact_store = fact_store_flt
     await ctx.hydrate_persisted_state()
     ledger.set_inventory_snapshot(stock={"酒精": 5, "小麦种子": 6, "衣服": 5, "海藻酒": 5})
-    ledger.mark_fresh()
-    ledger.recompute()
     cargo_mod = registry.get("island.cargo")
     res_mod = registry.get("island.resident")
     assert cargo_mod is not None and res_mod is not None
@@ -500,7 +486,6 @@ async def test_stage2_resident_filters_and_trade_daily_load_limit(tmp_path: Path
     await run_module_task_unit(
         res_mod, "island.resident:deliver", ctx, enforce_hud_gates=True
     )
-    ledger.recompute()
     trade_res = ctx.get_module_output("island.cargo")
     resident_res = ctx.get_module_output("island.resident")
 
@@ -630,12 +615,7 @@ async def test_stages_0_to_2_guarded_cycle_restarts_from_clean_hud_after_human_y
     projection = project_scheduling_config(cfg, module_registry=registry)
 
     async def _run_s0_to_s2(_round_idx: int) -> CycleContext:
-        ledger_r = SharedResourceLedger(
-            registry=registry,
-            projection=projection,
-            desired_config=cfg,
-            degradation=safety.degradation,
-        )
+        ledger_r = SharedResourceLedger()
         sched_r = TaskScheduler(
             registry=registry,
             ledger=ledger_r,

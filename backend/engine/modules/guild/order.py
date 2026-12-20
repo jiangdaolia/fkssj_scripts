@@ -310,9 +310,6 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
                 frame_id=cities_frame.frame_id,
             )
 
-        if ctx.ledger is not None:
-            ctx.ledger.update_guild_context(has_recommended_city=has_recommended)
-
         if not has_recommended and gr["require_recommended_city"]:
             return EntryVerificationResult.ok(
                 target_name="联盟城市列表（无推荐城）",
@@ -389,8 +386,6 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
             persisted_ledger = await ctx.sink.get_daily_ledger(ctx.account_id, now_ms=now_ms)
             _sync_daily_ledger(ctx, persisted_ledger)
         completed_today = int(ctx.daily_ledger.get("guildOrdersCompleted", 0) or 0)
-        if ctx.ledger is not None:
-            ctx.ledger.update_guild_context(orders_completed_today=completed_today)
 
         if completed_today >= gr["effective_daily_limit"]:
             res_limit = GuildFulfillmentResult(
@@ -452,7 +447,6 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
         action_evidences: list[ActionEvidence] = []
         hit_slot_breaker = False
         hit_daily_limit = False
-        hit_shortage_modal = False
         unidentified_stop = False
         yielded_stop = False
         preempted_now = False
@@ -514,7 +508,6 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
                 current_frame = post_frame
                 if _dismiss_shortage_modal(ctx, post_frame):
                     shortage_dismissed += 1
-                    hit_shortage_modal = True
                     pending_needed_totals = dict(needed_totals)
                     break
 
@@ -544,8 +537,6 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
                 updated_dl = dict(ctx.daily_ledger)
                 updated_dl["guildOrdersCompleted"] = completed_today
                 _sync_daily_ledger(ctx, updated_dl)
-                if ctx.ledger is not None:
-                    ctx.ledger.update_guild_context(orders_completed_today=completed_today)
 
                 action_evidences.append(
                     ActionEvidence(
@@ -603,9 +594,6 @@ class GuildOrderRecruitTask(BaseAutonomousTask):
                     pending_needed_totals,
                     demand_source="guild",
                 )
-            if hit_shortage_modal:
-                for it in pending_needed_totals:
-                    ctx.report_shortage_modal(it, task_id=task_id)
 
         skipped_reason = ""
         if hit_slot_breaker:

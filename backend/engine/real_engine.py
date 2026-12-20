@@ -531,6 +531,11 @@ class RealExecutionEngine:
                 queue_state=resolved_q,
                 next_wake_at_ms=wake_at,
                 next_wake_kind=wake_kind,
+                projection=session.projection,
+                degradation=(
+                    session.safety.degradation if session.safety is not None else None
+                ),
+                demand_table=session.demand_table,
             )
             if resolved_q == "idle":
                 snap["runningTaskId"] = None
@@ -555,6 +560,7 @@ class RealExecutionEngine:
             pending_redeem_codes=pending_codes,
             next_wake_at_ms=wake_at,
             next_wake_kind=wake_kind,
+            demand_table=session.demand_table,
         )
 
     @property
@@ -1337,8 +1343,6 @@ class RealExecutionEngine:
             ctx.factory_progress_store = session.factory_progress_store
         if session.ledger is not None:
             ctx.ledger = session.ledger
-            if session.safety is not None:
-                session.ledger.bind_degradation(session.safety.degradation)
         if session.demand_table is not None:
             ctx.demand_table = session.demand_table
             self._bind_demand_table_to_degradation(session)
@@ -2198,15 +2202,7 @@ class RealExecutionEngine:
                 day_key=format_shanghai_day(now_ms),
             )
             self._bind_demand_table_to_degradation(session)
-            session.ledger = SharedResourceLedger(
-                registry=eff_task_reg,
-                projection=projection,
-                desired_config=cfg_copy,
-                degradation=(
-                    session.safety.degradation if session.safety is not None else None
-                ),
-                demand_table=session.demand_table,
-            )
+            session.ledger = SharedResourceLedger()
             session.fact_store = FactStore.with_builtin_providers(
                 day_key=format_shanghai_day(now_ms),
                 epoch=epoch,
@@ -2484,8 +2480,6 @@ class RealExecutionEngine:
             session.modular_ctx.ledger = session.ledger
         if session.modular_ctx is not None and session.demand_table is not None:
             session.modular_ctx.demand_table = session.demand_table
-        if session.ledger is not None and session.demand_table is not None:
-            session.ledger.bind_demand_table(session.demand_table)
         self._bind_demand_table_to_degradation(session)
 
     async def on_config_updated(
@@ -2950,13 +2944,7 @@ class RealExecutionEngine:
                 session.demand_table.ensure_epoch(session.epoch)
                 session.demand_table.ensure_day_key(format_shanghai_day(now_ms))
             self._bind_demand_table_to_degradation(session)
-            session.ledger = SharedResourceLedger(
-                registry=eff_task_reg,
-                projection=session.projection,
-                desired_config=session.desired_config,
-                degradation=session.safety.degradation,
-                demand_table=session.demand_table,
-            )
+            session.ledger = SharedResourceLedger()
             session.fact_store = FactStore.with_builtin_providers(
                 day_key=format_shanghai_day(now_ms),
                 epoch=session.epoch,

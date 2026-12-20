@@ -464,7 +464,8 @@ def test_priority_deducted_demands_cross_row_intermediate_and_crop_plot_batching
 # ===========================================================================
 
 
-def test_ledger_one_way_mirror_bridge_respects_direct_writers() -> None:
+def test_demand_table_standalone_decoupled_from_ledger_and_context_propagation() -> None:
+    """Contract 阶段验收：过渡期单向镜像桥接已彻底移除，`SharedResourceLedger` 与 `ModuleDemandTable` 完全解耦并透传上下文。"""
     from backend.engine.core import (
         CycleContext,
         ModuleDemandTable as ExportedDemandTable,
@@ -486,44 +487,39 @@ def test_ledger_one_way_mirror_bridge_respects_direct_writers() -> None:
     proj = project_scheduling_config(cfg, module_registry=registry)
 
     demand_table = ModuleDemandTable(registry=registry)
-    ledger = SharedResourceLedger(
-        registry=registry,
-        projection=proj,
-        desired_config=cfg,
-        demand_table=demand_table,
-    )
-    assert ledger.demand_table is demand_table
+    ledger = SharedResourceLedger()
 
-    # 1. 旧调用方通过 set_task_demands 写入 -> 自动单向镜像至 demand_table
-    ledger.set_task_demands("guild.order:recruit", {"烤鱼": 4})
-    assert demand_table.get_demands("guild.order:recruit") == {"烤鱼": 4}
-    assert demand_table.get_entry("guild.order:recruit") is not None
-    assert demand_table.get_entry("guild.order:recruit").demand_source == "guild"  # type: ignore[union-attr]
+    # 1. SharedResourceLedger 彻底不再持有旧需求声明/镜像桥接/预留/优先级继承接口
+    for retired_attr in (
+        "demand_table",
+        "bind_demand_table",
+        "set_task_demands",
+        "set_task_net_deficits",
+        "submit_resource_request",
+        "revoke_task_demands",
+        "active_resource_requests",
+        "derive_supply_inheritance",
+        "gap_plan",
+        "item_block_reasons",
+        "mark_no_progress",
+    ):
+        assert not hasattr(ledger, retired_attr)
+    for retired_dt_attr in (
+        "set_demands_from_mirror",
+        "clear_source_from_mirror",
+        "clear_mirrored_entries",
+    ):
+        assert not hasattr(demand_table, retired_dt_attr)
 
-    # 2. 旧调用方通过 set_task_net_deficits 写入 + 实测库存基线校准 -> 镜像同步更新
-    ledger.set_task_net_deficits("island.cargo:berth_1", {"木板": 5})
-    assert demand_table.get_demands("island.cargo:berth_1") == {"木板": 5}
+    # 2. 需求全部直接写入 ModuleDemandTable，物理库存变动不会联动修改需求表
+    demand_table.set_demands("guild.order:recruit", {"烤鱼": 4}, demand_source="guild")
+    demand_table.set_demands("island.cargo:berth_1", {"木板": 8}, demand_source="trade")
     ledger.observe_live_stock("木板", 3)
     assert demand_table.get_demands("island.cargo:berth_1") == {"木板": 8}
+    assert demand_table.get_demands("guild.order:recruit") == {"烤鱼": 4}
 
-    # 3. 新调用方直接写入 demand_table -> 覆盖镜像并升级为 direct 归属，后续旧账本写/撤/清均不覆盖
-    demand_table.set_demands("island.resident:deliver", {"面包": 6}, demand_source="resident")
-    ledger.set_task_demands("island.resident:deliver", {"面包": 1})
-    assert demand_table.get_demands("island.resident:deliver") == {"面包": 6}
-    ledger.revoke_task_demands("island.resident:deliver")
-    assert demand_table.get_demands("island.resident:deliver") == {"面包": 6}
-
-    # 4. 旧调用方撤销自身镜像行 -> 镜像行被删除
-    ledger.revoke_task_demands("guild.order:recruit")
-    assert not demand_table.has_source("guild.order:recruit")
-
-    # 5. mark_stale(clear_demands=True) 仅清理镜像行，保留 direct 写入行
-    ledger.mark_stale(clear_demands=True)
-    assert not demand_table.has_source("island.cargo:berth_1")
-    assert demand_table.get_demands("island.resident:deliver") == {"面包": 6}
-
-    # 6. TaskExecutionContext / CycleContext 透传共享 demand_table 引用
-    tctx = TaskExecutionContext.standalone(demand_table=demand_table)
+    # 3. TaskExecutionContext / CycleContext 透传共享 demand_table 引用
+    tctx = TaskExecutionContext.standalone(demand_table=demand_table, ledger=ledger)
     assert tctx.demand_table is demand_table
     cctx = CycleContext(
         account_id=1,
@@ -533,6 +529,7 @@ def test_ledger_one_way_mirror_bridge_respects_direct_writers() -> None:
         projection=proj,
         sink=None,  # type: ignore[arg-type]
         demand_table=demand_table,
+        ledger=ledger,
     )
     assert cctx.demand_table is demand_table
     assert cctx.to_task_context().demand_table is demand_table

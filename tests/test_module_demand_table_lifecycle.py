@@ -186,9 +186,8 @@ async def test_cross_day_human_yield_and_session_restart_clear_all_demands(
         session = engine._sessions[account_id]
         assert table is not None and scheduler is not None
 
-        # 同日正常冷却唤醒：仅清理旧账本过渡镜像行，保留 direct 写入行
-        assert session.ledger is not None
-        session.ledger.set_task_demands("guild.order:recruit", {"烤鱼": 4})
+        # 同日正常冷却唤醒：保留活跃模块需求表行（不误清空同日未过期的需求登记）
+        table.set_demands("guild.order:recruit", {"烤鱼": 4}, demand_source="guild")
         table.set_demands("island.cargo:berth_1", {"木板": 5}, demand_source="trade")
         ports.clock.advance(60.0)  # 23:56 同日
         scheduler.on_wake_tick(
@@ -196,7 +195,7 @@ async def test_cross_day_human_yield_and_session_restart_clear_all_demands(
             is_regular_wake=True,
             ctx=session.modular_ctx,
         )
-        assert not table.has_source("guild.order:recruit")
+        assert table.get_demands("guild.order:recruit") == {"烤鱼": 4}
         assert table.get_demands("island.cargo:berth_1") == {"木板": 5}
 
         # 1. 跨 Asia/Shanghai 00:00 -> 整表清零

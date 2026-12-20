@@ -178,13 +178,7 @@ def build_contract_offline_context(
         registry=eff_registry,
         epoch=epoch,
     )
-    ledger = SharedResourceLedger(
-        registry=eff_registry,
-        projection=projection,
-        desired_config=cfg,
-        degradation=safety.degradation,
-        demand_table=demand_table,
-    )
+    ledger = SharedResourceLedger()
     ctx = TaskExecutionContext.standalone(
         account_id=account_id,
         epoch=epoch,

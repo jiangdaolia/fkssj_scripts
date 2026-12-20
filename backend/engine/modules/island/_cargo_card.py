@@ -18,14 +18,12 @@ def aggregate_cargo_ledger_totals(
     fallback_unmet: dict[str, int] | None = None,
 ) -> tuple[dict[str, int], dict[str, int]]:
     """汇总 1~3 号贸易泊位在 `ModuleDemandTable` 中的实时登记总需量（废除数字库存预留）。"""
-    eff_table = demand_table
-    if eff_table is None and ledger is not None:
-        eff_table = getattr(ledger, "demand_table", None)
-    if eff_table is not None:
+    _ = ledger
+    if demand_table is not None:
         agg_demands: dict[str, int] = {}
         for idx in (1, 2, 3):
             btid = f"island.cargo:berth_{idx}"
-            for it, q in eff_table.get_demands(btid).items():
+            for it, q in demand_table.get_demands(btid).items():
                 agg_demands[it] = agg_demands.get(it, 0) + int(q)
         return {}, agg_demands
     return dict(fallback_reserved or {}), dict(fallback_unmet or {})

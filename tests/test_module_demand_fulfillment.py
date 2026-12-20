@@ -144,12 +144,7 @@ async def _run_flat_guarded_cycle(
 ):
     """通过 `SafetyRuntime.run_guarded_cycle` + `TaskScheduler.drain_until_quiescent` 驱动完整平铺调度波次。"""
     projection = project_scheduling_config(desired_config, module_registry=registry)
-    ledger = SharedResourceLedger(
-        registry=registry,
-        projection=projection,
-        desired_config=desired_config,
-        degradation=safety.degradation,
-    )
+    ledger = SharedResourceLedger()
     scheduler = TaskScheduler(
         registry=registry,
         ledger=ledger,
@@ -299,7 +294,6 @@ class _StockSeedObservationModule(BaseGameplayModule):
                 in_progress=self._in_progress,
                 effective_instant_items=self._instant_items,
             )
-            ctx.ledger.mark_fresh()
         if ctx.fact_store is not None:
             ctx.fact_store.set_fact(
                 "island.factory:snapshot",
@@ -644,8 +638,8 @@ async def test_guild_order_module_guards_aid_block_priority_reorder_and_partial_
     g_res_a = ctx_a.get_module_output("guild.order")
     assert g_res_a.has_recommended_city is False
     assert g_res_a.skipped_reason == "guild_no_recommended_city"
-    assert ledger_a.gap_plan is not None and ledger_a.gap_plan.total_reserved == {}
-    assert ledger_a.gap_plan.factory_net_gaps == {}
+    assert ctx_a.demand_table is not None and not ctx_a.demand_table.has_source("guild.order:recruit")
+    assert not hasattr(ledger_a, "gap_plan")
     bundle_a.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
     # B. 单槽需求量 > 10（12 > 10）自动熔断停手且不拆解
@@ -685,8 +679,8 @@ async def test_guild_order_module_guards_aid_block_priority_reorder_and_partial_
     ctx_b, _ = out_b.result
     g_res_b = ctx_b.get_module_output("guild.order")
     assert g_res_b.skipped_reason == "guild_slot_quantity_circuit_breaker"
-    assert ledger_b.gap_plan is not None and ledger_b.gap_plan.total_reserved == {}
-    assert ledger_b.gap_plan.factory_net_gaps == {}
+    assert ctx_b.demand_table is not None and not ctx_b.demand_table.has_source("guild.order:recruit")
+    assert not hasattr(ledger_b, "gap_plan")
     bundle_b.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
     # C. orderShortage == "aid" 且 guild.aidAndTech 未实现时：已齐备槽建立预留，但缺口阻断向下拆解
@@ -1402,7 +1396,6 @@ class _InstantCraftProductionStubModule(BaseGameplayModule):
                     stock=self._initial_stock,
                     effective_instant_items=self._instant_items,
                 )
-                ctx.ledger.mark_fresh()
             return TaskExecutionOutcome.preempted(made_progress=False)
         if self._produced_once:
             return TaskExecutionOutcome.completed(

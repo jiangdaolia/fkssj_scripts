@@ -44,7 +44,6 @@ import pytest
 from backend.app import create_app
 from backend.engine.core import (
     ModuleRegistry,
-    PriorityTier,
     SharedResourceLedger,
     TaskOutcomeStatus,
     build_default_module_registry,
@@ -884,12 +883,15 @@ async def test_e2e_path_a_console_managed_idle_fill_to_dual_full_quiescence(
             await client.put(f"/api/game-accounts/{aid}/config", json={"desiredConfig": cfg})
             await client.post(f"/api/game-accounts/{aid}/start", json={})
 
-            # 启动前调度器快照：无外部请求，island.farm:replant 严格位于 P3 且零继承
+            # 启动前调度器快照：无外部请求，island.farm:replant 严格位于 P3 且无废弃联动字段
             snap0 = (await client.get(f"/api/game-accounts/evt-state?id={aid}")).json()["data"]
+            assert "ledgerFreshness" not in snap0["scheduler"]
+            assert "moduleDemandTable" in snap0["scheduler"]
             tasks0 = {t["taskId"]: t for t in snap0["scheduler"]["tasks"]}
             assert tasks0["island.farm:replant"]["configuredTier"] == "P3"
             assert tasks0["island.farm:replant"]["effectiveTier"] == "P3"
-            assert tasks0["island.farm:replant"]["inheritedFrom"] is None
+            assert "inheritedFrom" not in tasks0["island.farm:replant"]
+            assert "unmetReasons" not in tasks0["island.farm:replant"]
 
             # --- Wave 1：bootstrap 收割+扫厂（含 39.94万 绿洲原种）→ P2 选种厂三层喂田+满仓 → P3 农田复用前置事实混种 ---
             assert await real_engine.step_duty_cycle(aid) == "cycled"
@@ -959,7 +961,7 @@ async def test_e2e_path_a_console_managed_idle_fill_to_dual_full_quiescence(
             assert snap_steady["scheduler"]["runningTaskId"] is None
             steady_tasks = {t["taskId"]: t for t in snap_steady["scheduler"]["tasks"]}
             assert steady_tasks["island.farm:replant"]["effectiveTier"] == "P3"
-            assert steady_tasks["island.farm:replant"]["inheritedFrom"] is None
+            assert "inheritedFrom" not in steady_tasks["island.farm:replant"]
 
             # 业务日志卡片结构完整性审计（零 layout.metrics、零 unimplemented 卡片键）
             caps = (await client.get(f"/api/game-accounts/{aid}/capabilities")).json()["data"]
@@ -1082,7 +1084,7 @@ async def test_e2e_path_b_sudden_order_p1_inheritance_preemption_and_fallback_to
                 t for t in snap_steady["scheduler"]["tasks"] if t["taskId"] == "island.farm:replant"
             )
             assert steady_replant["effectiveTier"] == "P3"
-            assert steady_replant["inheritedFrom"] is None
+            assert "inheritedFrom" not in steady_replant
 
             # --- 突发贸易订单消费：番茄库存被消耗至 0 且番茄种子 0（同时玉米也掉到 240 制造闲时竞争）---
             sim.crop_stock["番茄"] = 0
@@ -1146,7 +1148,7 @@ async def test_e2e_path_b_sudden_order_p1_inheritance_preemption_and_fallback_to
             )
             assert replant_after["configuredTier"] == "P3"
             assert replant_after["effectiveTier"] == "P3"
-            assert replant_after["inheritedFrom"] is None
+            assert "inheritedFrom" not in replant_after
 
             # 继续多波次自然滚满（在 P3 重新补回番茄与全部种子至双满仓静默稳态）
             sim.crop_stock["番茄"] = 245
@@ -1173,11 +1175,14 @@ async def test_e2e_path_b_sudden_order_p1_inheritance_preemption_and_fallback_to
                 t for t in snap_final["scheduler"]["tasks"] if t["taskId"] == "island.farm:replant"
             )
             assert final_replant["effectiveTier"] == "P3"
-            assert final_replant["inheritedFrom"] is None
+            assert "inheritedFrom" not in final_replant
 
             await client.post(f"/api/game-accounts/{aid}/stop", json={})
 
-    # 补充多消费源同源验真：联盟募兵（guild）与居民订单（resident）同样触发刚性缺口与 P1 继承，清零即回落
+    # 补充多消费源同源验真：联盟募兵（guild）与居民订单（resident）均写入统一 ModuleDemandTable，
+    # 彻底退役跨模块动态优先级继承（derive_supply_inheritance 不再存在），清空来源即从表中移除
+    from backend.engine.core import ModuleDemandTable
+
     multi_cfg = _base_auto_planting_config(
         plant_mode="automatic", factory_enabled=True, cargo_enabled=True
     )
@@ -1192,23 +1197,22 @@ async def test_e2e_path_b_sudden_order_p1_inheritance_preemption_and_fallback_to
     replant_desc = reg.get_task("island.farm:replant")
     assert replant_desc is not None
 
+    ledger = SharedResourceLedger()
+    assert not hasattr(ledger, "derive_supply_inheritance")
+    demand_table = ModuleDemandTable(registry=reg)
     for source_task_id, crop_name in (
         ("guild.order:recruit", "土豆"),
         ("island.resident:deliver", "胡萝卜"),
     ):
-        ledger = SharedResourceLedger(registry=reg, projection=proj, desired_config=multi_cfg)
-        ledger.set_inventory_snapshot(
-            stock={"绿洲原种": 100_000, f"{crop_name}种子": 2},
-            in_progress={},
-        )
-        ledger.mark_fresh()
-        ledger.set_task_demands(source_task_id, {crop_name: 5})
-        inh = ledger.derive_supply_inheritance(replant_desc)
-        assert inh is not None, f"{source_task_id} 未触发农田补种 P1 继承"
-        assert inh.best_source_tier is PriorityTier.P1
-        assert crop_name in inh.demanded_items
-        ledger.revoke_task_demands(source_task_id)
-        assert ledger.derive_supply_inheritance(replant_desc) is None
+        demand_table.set_demands(source_task_id, {crop_name: 5})
+        rows = demand_table.active_rows(projection=proj, registry=reg)
+        assert any(
+            row.source_id == source_task_id and row.demands.get(crop_name) == 5
+            for row in rows
+        ), f"{source_task_id} 写入模块需求表未被活跃视图可见"
+        demand_table.clear_source(source_task_id)
+        rows_after = demand_table.active_rows(projection=proj, registry=reg)
+        assert all(row.source_id != source_task_id for row in rows_after)
 
     _assert_global_safety_audit(sim.bundle, tpl_store)
 

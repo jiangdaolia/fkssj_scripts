@@ -392,9 +392,7 @@ async def test_basic_materials_7_row_order_red_bar_full_session_storage_modal_ca
     safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-raw-1", sink=sink)
 
     async def _run_raw_round() -> Any:
-        ledger = SharedResourceLedger(
-            registry=reg, projection=proj, desired_config=cfg, degradation=safety.degradation
-        )
+        ledger = SharedResourceLedger()
         sched = TaskScheduler(registry=reg, ledger=ledger)
         ctx = CycleContext.for_snapshot(
             account_id=account_id,
@@ -614,9 +612,7 @@ async def test_farm_live_prompts_sickle_z_sweep_topleft_crops_seed_ssot_and_safe
     from backend.engine.modules.island.farm import FACT_FARM_PLOTS
     from tests.helpers.autonomous_stubs import run_module_task_unit
 
-    ledger = SharedResourceLedger(
-        registry=reg, projection=proj, desired_config=cfg, degradation=safety.degradation
-    )
+    ledger = SharedResourceLedger()
     ctx.ledger = ledger
     ctx.fact_store = FactStore()
     await ctx.hydrate_persisted_state()
@@ -960,7 +956,7 @@ async def test_factory_prev_arrow_default_bubble_retry_green_grid_ledger_row3_sc
         }
     }
     fac_mod = IslandFactoryModule()
-    from backend.engine.core import FactStore, SharedResourceLedger
+    from backend.engine.core import FactStore, ModuleDemandTable, SharedResourceLedger
     from backend.engine.modules.island.factory import FACT_FACTORY_SNAPSHOT
     from tests.helpers.autonomous_stubs import DemandSeedModule, run_module_task_unit
 
@@ -968,9 +964,8 @@ async def test_factory_prev_arrow_default_bubble_retry_green_grid_ledger_row3_sc
     reg = ModuleRegistry([fac_mod, seed_mod])
     proj = project_scheduling_config(cfg, module_registry=reg)
     safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-fac-live", sink=sink)
-    ledger = SharedResourceLedger(
-        registry=reg, projection=proj, desired_config=cfg, degradation=safety.degradation
-    )
+    ledger = SharedResourceLedger()
+    demand_table = ModuleDemandTable(registry=reg, epoch=safety.epoch)
     ctx = CycleContext(
         account_id=account_id,
         epoch=safety.epoch,
@@ -982,6 +977,7 @@ async def test_factory_prev_arrow_default_bubble_retry_green_grid_ledger_row3_sc
         safety=safety,
         registered_module_ids=frozenset(reg.module_ids),
         ledger=ledger,
+        demand_table=demand_table,
         fact_store=FactStore(),
     )
     assert ctx.factory_loop_direction == "prev"
@@ -1018,7 +1014,7 @@ async def test_factory_prev_arrow_default_bubble_retry_green_grid_ledger_row3_sc
     ctx.set_module_output("island.factory:produce", None)
     ui["phase"] = "s4"
     ledger.observe_live_stock("绿洲原种", 50_000)
-    seed_mod.seed(ledger, {"花菜种子": seed_snap.stock["花菜种子"] + 1})
+    seed_mod.seed(demand_table, {"花菜种子": seed_snap.stock["花菜种子"] + 1})
 
     await run_module_task_unit(fac_mod, "island.factory:produce", ctx)
     assert ui["start_clicks_s4"] == 2

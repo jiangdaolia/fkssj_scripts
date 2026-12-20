@@ -76,15 +76,17 @@ def resolve_demand_recheck_cooldown_ms(
 def resolve_demand_table(
     ctx: TaskExecutionContext | CycleContext,
 ) -> ModuleDemandTable | None:
-    """解析当前会话的纯被动模块需求表（优先 `ctx.demand_table`，回退 `ctx.ledger.demand_table`）。"""
+    """解析当前会话的纯被动模块需求表（唯一源 `ctx.demand_table`，兼容旧投影上下文）。"""
     table = getattr(ctx, "demand_table", None)
     if isinstance(table, ModuleDemandTable):
         return table
     if table is not None:
         return table
-    ledger = getattr(ctx, "ledger", None)
-    if ledger is not None:
-        return getattr(ledger, "demand_table", None)
+    as_legacy = getattr(ctx, "as_legacy_cycle_context", None)
+    if callable(as_legacy):
+        legacy = as_legacy()
+        if legacy is not None:
+            return getattr(legacy, "demand_table", None)
     return None
 
 
@@ -207,79 +209,6 @@ def record_consumer_stock_spent(
     return need
 
 
-def available_stock_for_task(
-    ctx: TaskExecutionContext | CycleContext,
-    task_id: str,
-    demand_source: str,
-    item: str,
-    *,
-    stock_threshold: int = 0,
-) -> int:
-    """计算指定消费任务可支配的实机库存（过渡期保留供旧账本测试使用，将于 #207 随旧账本退役）。"""
-    clean_item = str(item or "").strip()
-    if not clean_item:
-        return 0
-    ledger = ctx.ledger
-    if ledger is None:
-        return 0
-
-    total_stock = max(0, int(ledger.stock.get(clean_item, 0)))
-    plan = ledger.gap_plan
-    locked_by_others = 0
-    if plan is not None and ctx.projection is not None:
-        active_dp = ctx.projection.factory.active_demand_priority
-        my_ds_rank = active_dp.index(demand_source) if demand_source in active_dp else 10_000
-        reg = ledger.registry
-        for other_tid, rmap in plan.reservations_by_source.items():
-            if other_tid == task_id:
-                continue
-            res_qty = max(0, int(rmap.get(clean_item, 0)))
-            if res_qty <= 0:
-                continue
-            other_ds = ""
-            if reg is not None:
-                tdesc = reg.get_task(other_tid)
-                if tdesc is not None and tdesc.demand_source:
-                    other_ds = tdesc.demand_source
-            other_rank = active_dp.index(other_ds) if other_ds in active_dp else 10_000
-            if other_rank <= my_ds_rank:
-                locked_by_others += res_qty
-
-    return max(0, total_stock - locked_by_others - max(0, int(stock_threshold)))
-
-
-def consume_task_stock(
-    ctx: TaskExecutionContext | CycleContext,
-    task_id: str,
-    demand_source: str,
-    item: str,
-    qty: int,
-    *,
-    stock_threshold: int = 0,
-) -> int:
-    """消费任务实际交付扣减库存（过渡期保留供旧账本测试使用，将于 #207 随旧账本退役）。"""
-    clean_item = str(item or "").strip()
-    need = max(0, int(qty))
-    if not clean_item or need <= 0:
-        return 0
-    if ctx.ledger is None:
-        return 0
-
-    avail = available_stock_for_task(
-        ctx, task_id, demand_source, clean_item, stock_threshold=stock_threshold
-    )
-    consumed = min(avail, need)
-    if consumed > 0:
-        ctx.ledger.record_stock_delta({clean_item: -consumed})
-        consumed_by_src = ctx.get_output("_consumed_inventory_by_source")
-        if not isinstance(consumed_by_src, dict):
-            consumed_by_src = {}
-            ctx.set_output("_consumed_inventory_by_source", consumed_by_src)
-        src_map = consumed_by_src.setdefault(demand_source, {})
-        src_map[clean_item] = src_map.get(clean_item, 0) + consumed
-    return consumed
-
-
 __all__ = [
     "DEFAULT_DEMAND_RECHECK_COOLDOWN_MS",
     "MAX_DEMAND_RECHECK_COOLDOWN_MS",
@@ -287,13 +216,11 @@ __all__ = [
     "RED_BACK_PT",
     "SHORTAGE_MODAL_CLOSE_EXPECTED_PT",
     "SHORTAGE_MODAL_CLOSE_X_PT",
-    "available_stock_for_task",
     "capture_frame",
     "clear_consumer_demands",
     "click_point",
     "click_verified_modal_control",
     "compute_consumer_forbidden_items",
-    "consume_task_stock",
     "dismiss_shortage_modal_if_present",
     "frame_mad",
     "is_clean_hud_frame",

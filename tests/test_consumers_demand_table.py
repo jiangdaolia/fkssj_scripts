@@ -584,7 +584,7 @@ async def test_reconnect_interval_change_takes_effect_immediately_and_hot_reload
 
     dt = ModuleDemandTable(registry=reg, epoch="ep-cd", day_key="2026-12-20")
     proj = project_scheduling_config(cfg, module_registry=reg)
-    ledger = SharedResourceLedger(registry=reg, projection=proj, desired_config=cfg, demand_table=dt)
+    ledger = SharedResourceLedger()
     ctx = CycleContext.for_snapshot(
         account_id=acc_id,
         epoch="ep-cd",

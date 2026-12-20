@@ -160,39 +160,25 @@ def ensure_stage1_camera_reset(ctx: CycleContext) -> None:
 
 
 def extract_free_working_stock(ctx: TaskExecutionContext | CycleContext) -> dict[str, int]:
-    """从 `SharedResourceLedger` 提取可供补采、补种与排产支配的自由库存（严格保护高优库存预留）。"""
+    """从 `SharedResourceLedger` 提取物理工作库存拷贝（ADR-0027 已废除数字库存预留）。"""
     ledger = getattr(ctx, "ledger", None)
     if ledger is None:
         return {}
-    plan = getattr(ledger, "gap_plan", None)
-    reserved_map = plan.total_reserved if plan is not None else {}
     stock_map = getattr(ledger, "stock", {}) or {}
-    all_keys = set(stock_map.keys()) | set(reserved_map.keys())
-    out: dict[str, int] = {}
-    for key in all_keys:
-        clean_k = str(key)
-        reserved = max(0, int(reserved_map.get(clean_k, 0)))
-        out[clean_k] = max(0, int(stock_map.get(clean_k, 0)) - reserved)
-    return out
+    return {str(k): max(0, int(v)) for k, v in stock_map.items()}
 
 
 def sync_working_stock_to_context(
     ctx: TaskExecutionContext | CycleContext,
     free_stock: Mapping[str, int],
 ) -> None:
-    """将更新后的自由库存合并预留额度回写至 `SharedResourceLedger`（维持 `stock = free + reserved` 不变量）。"""
+    """将更新后的物理工作库存回写至 `SharedResourceLedger`。"""
     ledger = getattr(ctx, "ledger", None)
     if ledger is None:
         return
-    plan = getattr(ledger, "gap_plan", None)
-    reserved_map = plan.total_reserved if plan is not None else {}
-    all_keys = set(free_stock.keys()) | set(reserved_map.keys())
     merged_stock = dict(getattr(ledger, "stock", {}) or {})
-    for key in all_keys:
-        clean_k = str(key)
-        free_qty = max(0, int(free_stock.get(clean_k, 0)))
-        reserved_qty = max(0, int(reserved_map.get(clean_k, 0)))
-        merged_stock[clean_k] = free_qty + reserved_qty
+    for key, qty in free_stock.items():
+        merged_stock[str(key)] = max(0, int(qty))
     ledger.set_inventory_snapshot(stock=merged_stock)
 
 

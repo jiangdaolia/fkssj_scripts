@@ -590,19 +590,6 @@ class CycleContext:
         """零拷贝投影为精简任务执行上下文视图（共享底层端口、账本、输出槽与持久化缓存）。"""
         return TaskExecutionContext.from_cycle_context(self, module_id=module_id)
 
-    def report_shortage_modal(
-        self,
-        item: str | None = None,
-        *,
-        task_id: str | None = None,
-    ) -> None:
-        """提交或排产意外弹出缺料提示框时打标 no_progress，防止盲目死循环重试。"""
-        if self.ledger is not None:
-            self.ledger.mark_no_progress(
-                item=item,
-                task_id=task_id or self.current_task_id,
-            )
-
 
 @dataclass
 class TaskExecutionContext:
@@ -989,18 +976,6 @@ class TaskExecutionContext:
         if self.ledger is not None and hasattr(self.ledger, "observe_live_stock"):
             return bool(self.ledger.observe_live_stock(clean_item, max(0, int(owned_qty))))
         return False
-
-    def report_shortage_modal(
-        self,
-        item: str | None = None,
-        *,
-        task_id: str | None = None,
-    ) -> None:
-        if self.ledger is not None and hasattr(self.ledger, "mark_no_progress"):
-            self.ledger.mark_no_progress(
-                item=item,
-                task_id=task_id or self.current_task_id,
-            )
 
     def to_eligibility_view(self) -> EligibilityView:
         return EligibilityView.from_context(self)

@@ -1103,9 +1103,9 @@ async def test_stage4_checks_recipe_detail_ocr_stock_cap_and_materials_before_cl
     reg = ModuleRegistry([fac_mod, seed_mod])
     projection = project_scheduling_config(cfg, module_registry=reg)
     safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-s4-ocr", sink=sink)
-    ledger = SharedResourceLedger(
-        registry=reg, projection=projection, desired_config=cfg, degradation=safety.degradation
-    )
+    from backend.engine.core.demand_table import ModuleDemandTable
+
+    ledger = SharedResourceLedger()
     ledger.set_inventory_snapshot(
         stock={
             "碎布": 500,
@@ -1119,7 +1119,8 @@ async def test_stage4_checks_recipe_detail_ocr_stock_cap_and_materials_before_cl
         },
         free_slots_by_building={"材料厂": 4},
     )
-    seed_mod.seed(ledger, {"布匹": 2, "长绳": 2, "粗纸": 3})
+    demand_table = ModuleDemandTable(registry=reg, epoch="ep-s4-ocr")
+    seed_mod.seed(demand_table, {"布匹": 2, "长绳": 2, "粗纸": 3})
     fstore = FactStore()
     fstore.set_fact(
         FACT_FACTORY_SNAPSHOT,
@@ -1150,6 +1151,7 @@ async def test_stage4_checks_recipe_detail_ocr_stock_cap_and_materials_before_cl
         safety=safety,
         post_click_settle_s=0.0,
         ledger=ledger,
+        demand_table=demand_table,
         fact_store=fstore,
     )
 
@@ -1376,12 +1378,7 @@ async def test_stage3_return_hud_gate_breaker_aborts_immediately_and_never_runs_
     )
     projection = project_scheduling_config(desired_cfg, module_registry=registry)
     safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch=epoch, sink=sink)
-    ledger = SharedResourceLedger(
-        registry=registry,
-        projection=projection,
-        desired_config=desired_cfg,
-        degradation=safety.degradation,
-    )
+    ledger = SharedResourceLedger()
     scheduler = TaskScheduler(registry=registry, ledger=ledger)
     ctx = CycleContext.for_snapshot(
         account_id=account_id,
@@ -1547,15 +1544,16 @@ def test_factory_and_farm_cards_project_native_tables_matching_log_module_card_s
         predicted_instant_items=frozenset({"布匹", "粗纸"}),
         observed_instant_items=frozenset({"布匹"}),
     )
-    ledger = SharedResourceLedger(
-        registry=registry, projection=proj, desired_config=cfg
-    )
+    from backend.engine.core.demand_table import ModuleDemandTable
+
+    ledger = SharedResourceLedger()
     ledger.set_inventory_snapshot(
         stock={"布匹": 0, "粗铁": 1},
         free_slots_by_building={"材料厂": 4},
         effective_instant_items={"布匹"},
     )
-    seed_mod.seed(ledger, {"布匹": 3, "粗铁": 3})
+    demand_table = ModuleDemandTable(registry=registry, epoch="ep-tables")
+    seed_mod.seed(demand_table, {"布匹": 3, "粗铁": 3})
     fstore = FactStore()
     fstore.set_fact(
         FACT_HUD_TOP_BAR,
@@ -1618,6 +1616,7 @@ def test_factory_and_farm_cards_project_native_tables_matching_log_module_card_s
         },
         registered_module_ids=registry.module_ids,
         ledger=ledger,
+        demand_table=demand_table,
         fact_store=fstore,
     )
     ctx.set_output("island.building:collector", CollectorSnapshot(attempted=True, claimed=True))

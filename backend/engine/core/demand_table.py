@@ -21,7 +21,7 @@ from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 import math
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 
 from backend.engine.recipe_dag import (
     DEFAULT_RECIPE_CATALOG,
@@ -37,8 +37,6 @@ if TYPE_CHECKING:
 
 FARM_DEMAND_SOURCE = "farm"
 FACTORY_DEMAND_SOURCE = "factory"
-
-_EntryOrigin = Literal["direct", "mirror"]
 
 
 def _clean_positive_demands(raw: Mapping[str, int] | None) -> dict[str, int]:
@@ -101,7 +99,6 @@ class DemandTableEntry:
     module_id: str
     demands: Mapping[str, int]
     updated_seq: int = 0
-    origin: _EntryOrigin = "direct"
 
     def __post_init__(self) -> None:
         if not isinstance(self.demands, MappingProxyType):
@@ -247,7 +244,6 @@ class ModuleDemandTable:
             module_id=resolved_mod,
             demands=cleaned,
             updated_seq=self._seq,
-            origin="direct",
         )
         return True
 
@@ -309,62 +305,6 @@ class ModuleDemandTable:
         count = len(self._entries)
         self._entries.clear()
         return count
-
-    # ------------------------------------------------------------------
-    # 过渡期单向镜像写接口（供 SharedResourceLedger 桥接，绝不覆盖直接写表方）
-    # ------------------------------------------------------------------
-
-    def set_demands_from_mirror(
-        self,
-        source_id: str,
-        demands: Mapping[str, int],
-        *,
-        demand_source: str | None = None,
-        module_id: str | None = None,
-    ) -> bool:
-        """过渡期单向镜像写入：若目标行已由直接写表方维护，则尊重直接写表方不覆盖。"""
-        clean_id = str(source_id or "").strip()
-        if not clean_id:
-            return False
-        existing = self._entries.get(clean_id)
-        if existing is not None and existing.origin == "direct":
-            return False
-        cleaned = _clean_positive_demands(demands)
-        if not cleaned:
-            return self.clear_source_from_mirror(clean_id)
-        resolved_ds, resolved_mod = self._resolve_source_metadata(
-            clean_id,
-            demand_source=demand_source,
-            module_id=module_id,
-        )
-        self._seq += 1
-        self._entries[clean_id] = DemandTableEntry(
-            source_id=clean_id,
-            demand_source=resolved_ds,
-            module_id=resolved_mod,
-            demands=cleaned,
-            updated_seq=self._seq,
-            origin="mirror",
-        )
-        return True
-
-    def clear_source_from_mirror(self, source_id: str) -> bool:
-        """过渡期单向镜像删行：仅删除镜像写入的行，绝不误删直接写表方的行。"""
-        clean_id = str(source_id or "").strip()
-        existing = self._entries.get(clean_id)
-        if existing is None or existing.origin != "mirror":
-            return False
-        self._entries.pop(clean_id, None)
-        return True
-
-    def clear_mirrored_entries(self) -> int:
-        """清除所有过渡期镜像行，保留直接写表方的行。"""
-        mirror_ids = [
-            sid for sid, entry in self._entries.items() if entry.origin == "mirror"
-        ]
-        for sid in mirror_ids:
-            self._entries.pop(sid, None)
-        return len(mirror_ids)
 
     # ------------------------------------------------------------------
     # 只读查询、投影剪枝、活跃排序视图与快照导出

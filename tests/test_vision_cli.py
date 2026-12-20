@@ -383,8 +383,8 @@ def _build_demo_cli_registry(
             box["executed"] = True
             box["stock"] = dict(ctx.ledger.stock) if ctx.ledger is not None else {}
             box["demands"] = (
-                [(r.task_id, dict(r.demands)) for r in ctx.ledger.active_resource_requests()]
-                if ctx.ledger is not None
+                [(r.source_id, dict(r.demands)) for r in ctx.demand_table.active_rows()]
+                if ctx.demand_table is not None
                 else []
             )
             box["fact"] = ctx.fact_store.get_value(require_fact) if (require_fact and ctx.fact_store) else None

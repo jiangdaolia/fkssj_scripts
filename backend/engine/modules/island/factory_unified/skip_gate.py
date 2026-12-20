@@ -11,7 +11,6 @@ from backend.engine.core.demand_table import (
     FARM_DEMAND_SOURCE,
     OrderedDemandRow,
     PriorityDeductedDemandPlan,
-    resolve_demand_source_rank,
 )
 from backend.engine.factory_production_planner import (
     DEFAULT_QUEUE_CAPACITY,
@@ -126,9 +125,11 @@ def _resolve_demand_table_fac(
     table = getattr(ctx, "demand_table", None)
     if table is not None:
         return table
-    ledger = getattr(ctx, "ledger", None)
-    if ledger is not None:
-        return getattr(ledger, "demand_table", None)
+    as_legacy = getattr(ctx, "as_legacy_cycle_context", None)
+    if callable(as_legacy):
+        legacy = as_legacy()
+        if legacy is not None:
+            return getattr(legacy, "demand_table", None)
     return None
 
 
@@ -137,67 +138,14 @@ def resolve_active_demand_rows(
     *,
     proj: SchedulingProjection | None = None,
 ) -> tuple[OrderedDemandRow, ...]:
-    """从被动模块需求表读取按 `demandPriority` 排序的活跃需求行（过渡期兼容未绑表的旧账本声明）。"""
+    """从唯一纯被动 `ModuleDemandTable` 读取按 `demandPriority` 排序的活跃需求行。"""
     fac = _fac_module()
     eff_proj = proj if proj is not None else fac._resolve_projection_fac(ctx)
     degradation = getattr(ctx, "degradation", None)
     table = _resolve_demand_table_fac(ctx)
-    if table is not None:
-        return table.active_rows(projection=eff_proj, degradation=degradation)
-
-    ledger = getattr(ctx, "ledger", None)
-    if ledger is None:
+    if table is None:
         return ()
-
-    disabled_ds = {
-        str(ds).strip()
-        for ds, reason in eff_proj.dropped_demand_sources
-        if reason == "switch_disabled"
-    }
-    if not (eff_proj.farm.enabled and eff_proj.farm.planting_enabled):
-        disabled_ds.add(FARM_DEMAND_SOURCE)
-
-    fallback_rows: list[OrderedDemandRow] = []
-    for req in ledger.active_resource_requests():
-        tid = str(req.task_id or "").strip()
-        if not tid:
-            continue
-        mod_id = tid.split(":", 1)[0].strip() or tid
-        ds = str(req.demand_source or "").strip()
-        if not ds:
-            if mod_id == "island.farm" or tid.startswith("island.farm:"):
-                ds = FARM_DEMAND_SOURCE
-            else:
-                ds = tid
-        if ds in disabled_ds:
-            continue
-        if degradation is not None and (
-            degradation.is_task_degraded(tid)
-            or degradation.is_module_degraded(mod_id)
-            or degradation.is_module_degraded(tid)
-        ):
-            continue
-        demands = {
-            str(k).strip(): int(v)
-            for k, v in req.demands.items()
-            if str(k).strip() and int(v) > 0
-        }
-        if not demands:
-            continue
-        rank = resolve_demand_source_rank(
-            ds, eff_proj.factory.active_demand_priority
-        )
-        fallback_rows.append(
-            OrderedDemandRow(
-                source_id=tid,
-                demand_source=ds,
-                module_id=mod_id,
-                priority_rank=rank,
-                demands=demands,
-            )
-        )
-    fallback_rows.sort(key=lambda r: (r.priority_rank, r.source_id))
-    return tuple(fallback_rows)
+    return table.active_rows(projection=eff_proj, degradation=degradation)
 
 
 def extract_farm_seed_demands(

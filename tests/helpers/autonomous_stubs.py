@@ -230,19 +230,18 @@ class DemandSeedModule(BaseGameplayModule):
 
     def seed(
         self,
-        ledger: Any,
+        demand_table: Any,
         demands: dict[str, int],
         *,
         hold_reservation: bool = False,
+        demand_source: str | None = None,
     ) -> None:
-        """向共享账本登记测试需求；当 hold_reservation=True 时附加不可满足哨兵项确保全量锁仓。"""
+        """向被动模块需求表登记测试总需量。"""
+        _ = hold_reservation
         payload = {str(k): int(v) for k, v in demands.items() if int(v) > 0}
-        if hold_reservation:
-            payload["__test_reservation_hold__"] = 1
         if payload:
-            ledger.submit_resource_request(
+            demand_table.set_demands(
                 self.task_id,
                 payload,
-                establishes_reservation=True,
-                require_full_completion=hold_reservation,
+                demand_source=demand_source or "trade",
             )

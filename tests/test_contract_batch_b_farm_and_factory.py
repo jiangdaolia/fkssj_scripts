@@ -1017,8 +1017,8 @@ def test_farm_replant_missing_seed_writes_farm_demand_row_without_blocking() -> 
     assert rep.pipeline_report.outcome.status is TaskOutcomeStatus.COMPLETED
     assert rep.pipeline_report.outcome.finish_scope is FinishScope.CYCLE
     assert rep.pipeline_report.outcome.made_progress is False
-    # 彻底去阻塞化：绝不向旧 ledger 提交资源请求
-    assert harness.ledger.has_active_declaration("island.farm:replant") is False
+    # 彻底去阻塞化：旧 ledger 已彻底退役资源请求与声明接口
+    assert not hasattr(harness.ledger, "has_active_declaration")
 
     # 验证独立 farm 行写入所需作物种子总需量，且默认顺位排在 factory 之前
     farm_entry = harness.demand_table.get_entry("island.farm:replant")
@@ -1682,12 +1682,7 @@ async def test_farm_seed_shortage_writes_farm_row_and_completes_on_next_independ
     proj = project_scheduling_config(cfg, module_registry=reg)
     fact_store = FactStore.with_builtin_providers(clock_fn=bundle.clock.now_ms)
     demand_table = ModuleDemandTable(registry=reg, epoch="ep-bidir-seed")
-    ledger = SharedResourceLedger(
-        registry=reg,
-        projection=proj,
-        desired_config=cfg,
-        demand_table=demand_table,
-    )
+    ledger = SharedResourceLedger()
 
     ledger.set_inventory_snapshot(
         stock={"绿洲原种": 3600},
@@ -1736,7 +1731,7 @@ async def test_farm_seed_shortage_writes_farm_row_and_completes_on_next_independ
     first_replant = next(s for s in steps if s.task_id == "island.farm:replant")
     assert first_replant.state_after is TaskState.FINISHED
     assert first_replant.reason_after != "waiting_resource"
-    assert ledger.has_active_declaration("island.farm:replant") is False
+    assert not hasattr(ledger, "has_active_declaration")
     farm_entry = demand_table.get_entry("island.farm:replant")
     assert farm_entry is not None
     assert farm_entry.demand_source == FARM_DEMAND_SOURCE
@@ -2013,10 +2008,11 @@ def test_factory_produce_shortage_submits_non_reserving_request_without_blocking
     assert rep.pipeline_report is not None
     assert rep.pipeline_report.outcome.status is TaskOutcomeStatus.COMPLETED
 
-    # 验证工厂绝不反向提交资源请求，也不在 ledger 中挂起自身声明
-    reqs = {r.task_id: r for r in harness.ledger.active_resource_requests()}
-    assert "island.factory:produce" not in reqs
-    assert harness.ledger.has_active_declaration("island.factory:produce") is False
+    # 验证旧 ledger 已彻底退役资源请求与声明接口，且 demand_table 中无工厂反向需求
+    assert not hasattr(harness.ledger, "active_resource_requests")
+    assert not hasattr(harness.ledger, "has_active_declaration")
+    assert harness.demand_table is not None
+    assert harness.demand_table.has_source("island.factory:produce") is False
 
     # 验证未满足净缺口正确记入模块输出，且已写入工厂独立循环 5 分钟冷却下界
     out = harness.ctx.get_module_output("island.factory:produce") or {}

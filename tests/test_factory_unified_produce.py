@@ -1450,7 +1450,7 @@ def test_unified_demand_table_multi_priority_deduction_yielding_instant_exemptio
     assert rep_s.ok is True
     assert rep_s.pipeline_report is not None
     assert rep_s.pipeline_report.outcome.status is TaskOutcomeStatus.COMPLETED
-    assert harness_s.ledger.has_active_declaration("island.factory:produce") is False
+    assert not hasattr(harness_s.ledger, "has_active_declaration")
     fp_s = resolve_factory_progress_state(harness_s.ctx)
     assert fp_s.dynamic.min_next_visit_at_ms is not None
     assert fp_s.dynamic.min_next_visit_at_ms >= t0_s + 300_000

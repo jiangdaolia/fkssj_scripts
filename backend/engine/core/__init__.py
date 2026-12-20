@@ -1,4 +1,4 @@
-"""真实执行引擎模块化扁平任务调度内核导出门面（ADR-0009 / ADR-0012 / ADR-0014）。"""
+"""真实执行引擎模块化扁平任务调度内核导出门面（ADR-0009 / ADR-0014 / ADR-0027）。"""
 
 from __future__ import annotations
 
@@ -78,12 +78,7 @@ from backend.engine.core.fact_store import (
     HudBaselineFactProvider,
 )
 from backend.engine.core.ledger import (
-    LedgerFreshness,
-    ResourceRequestView,
     SharedResourceLedger,
-    SupplyInheritanceInfo,
-    UNSATISFIABLE_REASON_LABELS,
-    UnsatisfiableReason,
 )
 from backend.engine.core.registry import ModuleRegistry, build_default_module_registry
 from backend.engine.core.runner import (
@@ -161,7 +156,6 @@ __all__ = [
     "FinishScope",
     "GameplayModule",
     "HudBaselineFactProvider",
-    "LedgerFreshness",
     "MissingDependencyReport",
     "ModuleDemandTable",
     "ModuleDescriptor",
@@ -172,13 +166,11 @@ __all__ = [
     "PanelBatchSession",
     "PriorityDeductedDemandPlan",
     "PriorityTier",
-    "ResourceRequestView",
     "RowDeductedDemand",
     "SharedResourceLedger",
     "StageTiming",
     "StandaloneRunReport",
     "StandaloneTaskRunner",
-    "SupplyInheritanceInfo",
     "SuspendedReason",
     "TaskDescriptor",
     "TaskEligibility",
@@ -197,8 +189,6 @@ __all__ = [
     "TaskScheduler",
     "TaskState",
     "TaskStepRecord",
-    "UNSATISFIABLE_REASON_LABELS",
-    "UnsatisfiableReason",
     "WaitingReason",
     "WindowLockHandle",
     "WindowLockProbe",

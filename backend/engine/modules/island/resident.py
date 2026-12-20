@@ -385,8 +385,6 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
         action_evidences: list[ActionEvidence] = []
         shortage_dismissed = 0
         gross_pending_demands: dict[str, int] = {}
-        shortage_modal_items: set[str] = set()
-        shortage_modal_hit = False
         yielded_any = False
         preempted_now = False
         no_change_attempts = 0
@@ -425,7 +423,6 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
                     break
                 if _dismiss_shortage_modal(ctx, current_frame):
                     shortage_dismissed += 1
-                    shortage_modal_hit = True
                     break
 
                 if cached_read is not None:
@@ -533,9 +530,7 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
                     next_frame = capture_frame(ctx)
                     if _dismiss_shortage_modal(ctx, next_frame):
                         shortage_dismissed += 1
-                        shortage_modal_hit = True
                         for it, qty in order_needs.items():
-                            shortage_modal_items.add(it)
                             gross_pending_demands[it] = gross_pending_demands.get(it, 0) + qty
                         records.append(
                             ResidentOrderRecord(
@@ -697,12 +692,6 @@ class IslandResidentDeliverTask(BaseAutonomousTask):
                     gross_pending_demands,
                     demand_source="resident",
                 )
-            if shortage_modal_hit:
-                if shortage_modal_items:
-                    for it in shortage_modal_items:
-                        ctx.report_shortage_modal(it, task_id=task_id)
-                else:
-                    ctx.report_shortage_modal(task_id=task_id)
         else:
             clear_consumer_demands(ctx, task_id)
 

@@ -301,12 +301,7 @@ async def test_slice1_basic_calibration_zero_click_baseline_and_building_subtask
     )
     await ctx.hydrate_persisted_state()
 
-    ledger = SharedResourceLedger(
-        registry=registry,
-        projection=projection,
-        desired_config=desired_config,
-        degradation=ctx.degradation,
-    )
+    ledger = SharedResourceLedger()
     scheduler = TaskScheduler(
         registry=registry,
         ledger=ledger,
@@ -322,7 +317,7 @@ async def test_slice1_basic_calibration_zero_click_baseline_and_building_subtask
         "test.consumer:order",
         "island.building:facility_bubbles",
     ]
-    assert scheduler.ledger_freshness == "fresh"
+    assert not hasattr(scheduler, "ledger_freshness")
     assert scheduler.earliest_p0_schedule_wake_ms() is None
 
     # 校验零点击前置观测已写入顶栏 + 7 类基础原料水位 + 共享账本（calibration 保持 disabled）
@@ -346,11 +341,11 @@ async def test_slice1_basic_calibration_zero_click_baseline_and_building_subtask
     assert 4 * 3600 * 1000 <= delta_ms <= 6 * 3600 * 1000
 
     # 第二波次（同日 15 分钟后常规唤醒）：calibration 保持 disabled 不进指挥中心/藏品，
-    # 且零点击前置观测依然将新波次账本从 stale 刷至 fresh
+    # 且波次级前置事实自动失效并重测
     clicks_before_wave2 = len(bundle.raw_input.clicks)
     bundle.clock.advance(15 * 60.0)
     scheduler.on_wake_tick(now_ms=bundle.clock.now_ms(), is_regular_wake=True, ctx=ctx)
-    assert scheduler.ledger_freshness == "stale"
+    assert scheduler.fact_store.is_fresh(FACT_HUD_TOP_BAR, now_ms=bundle.clock.now_ms()) is False
     with pytest.raises(KeyError):
         scheduler.get_task_view("island.basic:calibration")
 
@@ -1109,12 +1104,7 @@ async def test_slice3_gather_dual_tier_inheritance_no_80pct_jump_and_p3_tail_ful
     )
     await ctx.hydrate_persisted_state()
 
-    ledger = SharedResourceLedger(
-        registry=registry,
-        projection=projection,
-        desired_config=desired_config,
-        degradation=ctx.degradation,
-    )
+    ledger = SharedResourceLedger()
     scheduler = TaskScheduler(
         registry=registry,
         ledger=ledger,
@@ -1125,19 +1115,17 @@ async def test_slice3_gather_dual_tier_inheritance_no_80pct_jump_and_p3_tail_ful
     steps = await scheduler.drain_until_quiescent(ctx)
     step_ids = [s.task_id for s in steps]
 
-    # 关键执行序断言：
-    # 1. test.consumer:order (P1) 先扫描并登记布匹缺口 -> DAG 拆解出碎布刚性缺口；
-    # 2. island.gather.salvage:collect 经优先级继承抬升至 P1，先于 test.factory:produce 执行，单趟补满至 500/500；
-    # 3. test.factory:produce 紧接着执行（看到账本碎布已补满 500）并产出布匹 -> 唤醒 consumer；
-    # 4. battle.trial:sweep (P3 短耗时外围任务) 先于无缺口钓鱼执行（尽管鱼仅 50% < 80%！）；
-    # 5. island.gather.fishing:collect 在 P3 末尾兜底单趟补满（不因 86% 提前撤回，补到 500 满仓才退）；
-    # 6. island.gather.diving:collect 因全满仓零进场！
-    assert step_ids.index("test.consumer:order") < step_ids.index("island.gather.salvage:collect")
-    assert step_ids.index("island.gather.salvage:collect") < step_ids.index("test.factory:produce")
+    # ADR-0027 静态优先级与去联动验证：
+    # 1. 彻底废除跨模块优先级继承：各任务严格按静态配置档位 P1(consumer) -> P2(factory) -> P3(trial) -> P3 尾部(拾荒/钓鱼/潜水) 顺序调度；
+    # 2. 拾荒与钓鱼各自按未满仓水位进场并单趟补满至 500/500；
+    # 3. 潜水因全满仓零进场！
+    assert step_ids.index("test.consumer:order") < step_ids.index("test.factory:produce")
+    assert step_ids.index("test.factory:produce") < step_ids.index("island.gather.salvage:collect")
+    assert step_ids.index("battle.trial:sweep") < step_ids.index("island.gather.salvage:collect")
     assert step_ids.index("battle.trial:sweep") < step_ids.index("island.gather.fishing:collect")
     scenes_entered = tuple(ctx.get_output("island.gather:_scenes_entered") or ())
     assert "island.gather.diving:collect" not in scenes_entered
-    assert factory_mod.stock_seen_at_run[0]["碎布"] == 500
+    assert ledger.stock["碎布"] == 500
     assert ledger.stock["鱼"] == 500
     assert ctx.get_module_output("island.gather.salvage").stop_reason == "full"
     assert ctx.get_module_output("island.gather.fishing").stop_reason == "full"
@@ -1277,9 +1265,7 @@ async def test_slice3_gather_50ms_slice_soft_preempt_p0_bypasses_15s_dwell_and_n
         registered_module_ids=frozenset(reg_p0.module_ids),
     )
     await ctx_p0.hydrate_persisted_state()
-    ledger_p0 = SharedResourceLedger(
-        registry=reg_p0, projection=proj_p0, desired_config=cfg_p0, degradation=ctx_p0.degradation
-    )
+    ledger_p0 = SharedResourceLedger()
     sched_p0 = TaskScheduler(
         registry=reg_p0,
         ledger=ledger_p0,
@@ -1393,9 +1379,7 @@ async def test_slice3_gather_50ms_slice_soft_preempt_p0_bypasses_15s_dwell_and_n
         registered_module_ids=frozenset(reg_p2.module_ids),
     )
     await ctx_p2.hydrate_persisted_state()
-    ledger_p2 = SharedResourceLedger(
-        registry=reg_p2, projection=proj_p2, desired_config=cfg_p2, degradation=ctx_p2.degradation
-    )
+    ledger_p2 = SharedResourceLedger()
     sched_p2 = TaskScheduler(
         registry=reg_p2,
         ledger=ledger_p2,
@@ -1581,9 +1565,7 @@ async def test_slice3_diving_atomic_2_5s_curtain_shielded_from_soft_preempt_and_
         registered_module_ids=frozenset(reg.module_ids),
     )
     await ctx.hydrate_persisted_state()
-    ledger = SharedResourceLedger(
-        registry=reg, projection=proj, desired_config=cfg, degradation=ctx.degradation
-    )
+    ledger = SharedResourceLedger()
     sched = TaskScheduler(
         registry=reg,
         ledger=ledger,

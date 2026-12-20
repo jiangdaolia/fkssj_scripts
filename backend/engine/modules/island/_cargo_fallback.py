@@ -134,7 +134,6 @@ async def execute_single_crate_fallback(
         if _dismiss_shortage_modal(ctx, card_frame):
             panel_state["card_open"] = False
             shortage_dismissed += 1
-            ctx.report_shortage_modal(task_id=berth_tid)
             crate_snaps.append(TradeCrateSnapshot(crate_index=c_idx, state="shortage"))
             continue
 
@@ -177,7 +176,6 @@ async def execute_single_crate_fallback(
             if _dismiss_shortage_modal(ctx, post_frame):
                 panel_state["card_open"] = False
                 shortage_dismissed += 1
-                ctx.report_shortage_modal(item_name, task_id=berth_tid)
                 still_unloaded_needs[item_name] = still_unloaded_needs.get(item_name, 0) + need
                 crate_snaps.append(
                     TradeCrateSnapshot(

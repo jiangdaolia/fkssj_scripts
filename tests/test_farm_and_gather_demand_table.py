@@ -229,7 +229,7 @@ def test_farm_replant_executes_priority_planting_from_demand_table_ignoring_lega
         demand_source="resident",
         module_id="island.resident",
     )
-    assert harness.ledger.active_resource_requests() == ()
+    assert not hasattr(harness.ledger, "active_resource_requests")
 
     farm_snap = FarmHarvestSnapshot(
         enabled=True,
@@ -305,7 +305,7 @@ def test_farm_seed_shortage_writes_independent_farm_row_and_clears_when_seed_fac
     assert rep.pipeline_report is not None
     assert rep.pipeline_report.outcome.status is TaskOutcomeStatus.COMPLETED
     assert rep.pipeline_report.outcome.finish_scope is FinishScope.CYCLE
-    assert harness.ledger.has_active_declaration("island.farm:replant") is False
+    assert not hasattr(harness.ledger, "has_active_declaration")
 
     entry = harness.demand_table.get_entry("island.farm:replant")
     assert entry is not None

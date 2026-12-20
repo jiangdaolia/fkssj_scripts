@@ -266,8 +266,6 @@ async def handle_step0_short_circuit(
             effective_instant_items=eff_instant,
             notify_factory_progress=False,
         )
-        if ctx.ledger.has_active_declaration(task_id):
-            ctx.ledger.revoke_resource_request(task_id)
 
     await sync_factory_next_claim_cooldown(
         ctx, int(next_wakeup_ms) if next_wakeup_ms is not None else None
@@ -570,44 +568,6 @@ async def finalize_step4(
         )
         for capped_item in runtime.stock_capped_hit:
             runtime.ctx.ledger.mark_stock_capped(capped_item)
-        if runtime.long_queued_items_hit:
-            runtime.ctx.ledger.record_stock_delta(
-                {},
-                long_queued_items=sorted(runtime.long_queued_items_hit),
-                notify_factory_progress=False,
-            )
-        for short_item in runtime.shortage_modal_items_hit:
-            runtime.ctx.report_shortage_modal(short_item)
-        for detail_short_item in (
-            runtime.shortage_items_hit - runtime.shortage_modal_items_hit
-        ):
-            runtime.ctx.ledger.mark_no_progress(item=detail_short_item)
-
-        if not runtime.preempted_now and not runtime.no_change_limit_hit:
-            plan_after = runtime.ctx.ledger.gap_plan
-            blocked_after = runtime.ctx.ledger.item_block_reasons
-            for rem_item, rem_qty in final_pending_gaps.items():
-                if rem_qty <= 0 or rem_item in blocked_after:
-                    continue
-                node = runtime.ctx.recipes.get(rem_item)
-                waiting_unblocked_upstream = False
-                if node is not None and plan_after is not None:
-                    for child_it, _per_b in node.ingredients:
-                        if child_it in blocked_after:
-                            continue
-                        if plan_after.gatherable_net_gaps.get(child_it, 0) > 0 or (
-                            child_it in plan_after.farm_crop_gaps
-                            and plan_after.farm_crop_gaps[child_it].net_gap > 0
-                        ):
-                            waiting_unblocked_upstream = True
-                            break
-                if not waiting_unblocked_upstream:
-                    runtime.ctx.ledger.mark_no_progress(item=rem_item)
-
-            # ADR-0027 / Issue #204：工厂本轮缺原料收尾时绝不向共享账本反向提交资源请求，
-            # 也不进入 waiting_resource 阻塞态，正常结束本轮并按工厂独立循环挂入下次唤醒。
-            if runtime.ctx.ledger.has_active_declaration(runtime.task_id):
-                runtime.ctx.ledger.revoke_resource_request(runtime.task_id)
 
     instant_total = sum(runtime.instant_crafted_this_run.values())
     long_total = sum(runtime.long_queued_this_run.values())

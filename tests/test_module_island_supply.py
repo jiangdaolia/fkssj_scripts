@@ -164,16 +164,8 @@ async def _run_flat_guarded_round(
     ledger = (
         scheduler.ledger
         if scheduler is not None
-        else SharedResourceLedger(
-            registry=registry,
-            projection=projection,
-            desired_config=desired_config,
-            degradation=safety.degradation,
-            demand_table=demand_table,
-        )
+        else SharedResourceLedger()
     )
-    if ledger.demand_table is None:
-        ledger.bind_demand_table(demand_table)
     sched = scheduler or TaskScheduler(
         registry=registry,
         ledger=ledger,
@@ -205,8 +197,6 @@ async def _run_flat_guarded_round(
         ctx.demand_table = demand_table
         if scheduler is not None:
             sched.on_wake_tick(now_ms=now_ms, is_regular_wake=True, ctx=ctx)
-        else:
-            ledger.mark_stale()
         await sched.hydrate(ctx)
         steps = await sched.drain_until_quiescent(ctx)
         return ctx, steps
@@ -737,9 +727,10 @@ async def test_island_farm_harvest_three_replant_modes_cold_start_plot_ledger_an
         async def _exec_berth(self, ctx: CycleContext) -> TaskExecutionOutcome:
             if ctx.ledger is not None:
                 cp2_in_progress.update(ctx.ledger.in_progress)
-            if plant_mode == "demand" and ctx.ledger is not None:
-                ctx.ledger.set_task_demands("island.cargo:berth_1", {"玉米": 10})
-                return TaskExecutionOutcome.waiting_resource(wait_summary="等待农田补种玉米")
+            if plant_mode == "demand" and ctx.demand_table is not None:
+                ctx.demand_table.set_demands(
+                    "island.cargo:berth_1", {"玉米": 10}, demand_source="trade"
+                )
             return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
 
     modules_list: list[Any] = [IslandFarmModule()]
@@ -1208,10 +1199,13 @@ async def test_island_factory_pass2_instant_gap_idle_throttle_10_slot_reserve_sp
                     stock=merged_stock,
                     effective_instant_items={"布匹"},
                 )
-                ctx.ledger.set_task_demands(
-                    "island.cargo:berth_1", {"布匹": 3, "粗铁": 2, "海藻酒": 2}
+            if ctx.demand_table is not None:
+                ctx.demand_table.set_demands(
+                    "island.cargo:berth_1",
+                    {"布匹": 3, "粗铁": 2, "海藻酒": 2},
+                    demand_source="trade",
                 )
-            return TaskExecutionOutcome.waiting_resource(wait_summary="等待工厂补产")
+            return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
 
     cfg: dict[str, Any] = {
         "island": {
@@ -1809,10 +1803,11 @@ async def test_island_gather_7_row_watermark_gap_triggers_oxygen_exit_return_hud
             )
 
         async def _exec_demand(self, ctx: CycleContext) -> TaskExecutionOutcome:
-            if ctx.ledger is not None:
-                # 声明碎布刚性缺口，使 island.gather.salvage:collect 继承 P1 先于 P3 间谍排产执行
-                ctx.ledger.set_task_demands("island.cargo:berth_1", {"布匹": 10})
-            return TaskExecutionOutcome.waiting_resource(wait_summary="等待拾荒补碎布")
+            if ctx.demand_table is not None:
+                ctx.demand_table.set_demands(
+                    "island.cargo:berth_1", {"布匹": 10}, demand_source="trade"
+                )
+            return TaskExecutionOutcome.completed(finish_scope=FinishScope.CYCLE)
 
     reg_c = ModuleRegistry(
         [
@@ -1823,6 +1818,14 @@ async def test_island_gather_7_row_watermark_gap_triggers_oxygen_exit_return_hud
         ]
     )
     cfg_c = {
+        "basic": {
+            "taskPriorities": {
+                "P0": [],
+                "P1": ["island.cargo", "island.gather.salvage:collect"],
+                "P2": [],
+                "P3": ["test.spy:produce", "island.gather.fishing:collect"],
+            }
+        },
         "gather": {"salvage": True, "fishing": True, "diving": True, "floater": False},
         "island": cfg_a["island"],
     }
@@ -2443,8 +2446,8 @@ async def test_island_farm_empty_panel_degradation_and_gather_disabled_switch_sk
     assert ctx.get_module_output("island.farm:replant") is None
     replant_view = sched_edge.get_task_view("island.farm:replant", now_ms=bundle.clock.now_ms())
     assert replant_view.state is TaskState.WAITING
-    assert replant_view.reason == "waiting_resource"
-    assert replant_view.unmet_reasons.get("island.farm:plots") == "fact_provider_degraded"
+    assert replant_view.reason == "waiting_fact"
+    assert replant_view.fact_block_reasons.get("island.farm:plots") == "fact_provider_degraded"
     assert tuple(ctx.get_output("island.gather:_scenes_entered") or ()) == ()
     assert not any(
         t["taskId"] == "island.gather.salvage:collect"

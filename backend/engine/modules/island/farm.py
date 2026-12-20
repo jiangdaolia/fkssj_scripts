@@ -386,15 +386,10 @@ def _extract_physical_stock_farm(
 def _resolve_demand_table(
     ctx: TaskExecutionContext | CycleContext,
 ) -> ModuleDemandTable | None:
-    """解析当前会话的纯被动模块需求表（优先 `ctx.demand_table`，兼容过渡期账本绑定与旧上下文）。"""
+    """解析当前会话的纯被动模块需求表（唯一源 `ctx.demand_table`，兼容旧投影上下文）。"""
     dt = getattr(ctx, "demand_table", None)
     if dt is not None:
         return dt
-    ledger = getattr(ctx, "ledger", None)
-    if ledger is not None:
-        bound = getattr(ledger, "demand_table", None)
-        if bound is not None:
-            return bound
     legacy = _legacy_ctx(ctx)
     if legacy is not None:
         dt = getattr(legacy, "demand_table", None)

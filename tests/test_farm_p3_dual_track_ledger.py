@@ -96,50 +96,43 @@ def test_dual_track_crop_gap_split_rigid_external_vs_idle_watermark() -> None:
     assert "玉米" not in plan_auto.item_sources
 
 
-def test_p1_inheritance_and_fallback_ignoring_idle_gaps() -> None:
-    """外部农作物缺口驱动农田补种继承 P1；外部请求清零后回落 P3；空闲水位绝不触发继承。"""
+def test_farm_replant_keeps_static_tier_without_priority_inheritance() -> None:
+    """ADR-0027 退役跨模块优先级继承后：外部农作物需求写入 ModuleDemandTable，农田补种始终保持静态配置档位。"""
+    from backend.engine.core.demand_table import ModuleDemandTable
+    from backend.engine.core.scheduler import TaskScheduler
+
     reg = build_default_module_registry()
     replant = reg.get_task("island.farm:replant")
     assert replant is not None
 
     cfg = _farm_config("demand")
     proj = project_scheduling_config(cfg, module_registry=reg)
-    ledger = SharedResourceLedger(registry=reg, projection=proj, desired_config=cfg)
-    # 预置 1 份玉米种子，使玉米外部缺口可推进（不被缺种阻塞为 RESTRICTED_RAW）
+    ledger = SharedResourceLedger()
     ledger.set_inventory_snapshot(stock={"玉米种子": 1}, in_progress={})
-    ledger.mark_fresh()
+    demand_table = ModuleDemandTable(registry=reg)
+    demand_table.set_demands("island.cargo:berth_1", {"玉米": 5}, demand_source="trade")
 
-    # 外部玉米订单缺口 -> 刚性 farm_crop_gaps -> 农田补种继承 P1
-    ledger.set_task_demands("island.cargo:berth_1", {"玉米": 5})
-    assert ledger.gap_plan is not None
-    assert ledger.gap_plan.farm_crop_gaps["玉米"].net_gap == 5
+    assert not hasattr(ledger, "derive_supply_inheritance")
+    assert not hasattr(ledger, "gap_plan")
 
-    inh = ledger.derive_supply_inheritance(replant)
-    assert inh is not None
-    assert inh.best_source_tier is PriorityTier.P1
-    assert inh.demanded_items == ("玉米",)
+    sched = TaskScheduler(registry=reg, ledger=ledger, demand_table=demand_table)
+    from backend.engine.core.context import CycleContext
+    import asyncio
 
-    # 外部请求清零 -> 自动回落（无活跃刚性缺口，不再派生继承）
-    ledger.revoke_task_demands("island.cargo:berth_1")
-    assert ledger.gap_plan is not None
-    assert ledger.gap_plan.farm_crop_gaps == {}
-    assert ledger.derive_supply_inheritance(replant) is None
-
-    # custom 空闲水位缺口绝不触发 P1 继承（仅存在于 idle_farm_crop_gaps）
-    cfg_custom = _farm_config("custom")
-    cfg_custom["island"]["farm"]["cropSettings"] = [
-        {"itemId": "玉米", "priority": 1, "stock": 25},
-    ]
-    proj_custom = project_scheduling_config(cfg_custom, module_registry=reg)
-    ledger_custom = SharedResourceLedger(
-        registry=reg, projection=proj_custom, desired_config=cfg_custom
+    ctx = CycleContext(
+        account_id=1,
+        epoch="ep-farm-static",
+        day_key="2026-12-20",
+        desired_config=cfg,
+        projection=proj,
+        sink=None,  # type: ignore[arg-type]
+        ledger=ledger,
+        demand_table=demand_table,
     )
-    ledger_custom.set_inventory_snapshot(stock={"玉米": 10}, in_progress={"玉米": 5})
-    ledger_custom.mark_fresh()
-    assert ledger_custom.gap_plan is not None
-    assert ledger_custom.gap_plan.farm_crop_gaps == {}
-    assert ledger_custom.gap_plan.idle_farm_crop_gaps["玉米"].net_gap == 10
-    assert ledger_custom.derive_supply_inheritance(replant) is None
+    asyncio.run(sched.hydrate(ctx))
+    view = sched.get_task_view("island.farm:replant")
+    assert view.configured_tier is replant.default_tier
+    assert view.effective_tier is view.configured_tier
 
 
 def test_automatic_mode_no_longer_suppresses_seed_factory_and_schema_zero_new_fields() -> None:

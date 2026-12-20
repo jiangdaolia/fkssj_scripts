@@ -266,13 +266,7 @@ async def _run_modular_stage2(
         epoch=safety.epoch,
         day_key=format_shanghai_day(bundle.clock.now_ms()),
     )
-    ledger = SharedResourceLedger(
-        registry=registry,
-        projection=projection,
-        desired_config=cfg,
-        degradation=safety.degradation,
-        demand_table=demand_table,
-    )
+    ledger = SharedResourceLedger()
     ctx = CycleContext(
         account_id=account_id,
         epoch=safety.epoch,
@@ -306,8 +300,6 @@ async def _run_modular_stage2(
         in_progress=stage1.in_progress,
         free_slots_by_building=stage1.free_slots_by_building,
     )
-    ledger.mark_fresh()
-    ledger.recompute()
 
     executor = TaskPipelineExecutor()
     # 按有效需求优先级顺序通过六阶段强制门禁执行器运行已启用的消费任务（贸易经 PanelBatchSession 合并进港 -> 联盟 -> 居民）
@@ -355,7 +347,6 @@ async def _run_modular_stage2(
                 module_card=res_mod.descriptor.target_card,
             )
             ctx.executed_modules.append("island.resident")
-    ledger.recompute()
     return ctx
 
 
@@ -719,7 +710,7 @@ async def test_stage2_guild_guards_no_recommended_city_daily_cap_slot_gt_10_and_
     assert guild_a.has_recommended_city is False
     assert guild_a.skipped_reason == "guild_no_recommended_city"
     assert guild_a.submitted_now is False
-    assert ctx_a.ledger is not None and ctx_a.ledger.gap_plan is not None and ctx_a.ledger.gap_plan.factory_net_gaps == {}
+    assert ctx_a.demand_table is not None and not ctx_a.demand_table.has_source("guild.order:recruit")
     bundle_a.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
     # B. 单槽需求 > 10（12 > 10）自动熔断停手且不拆解
@@ -753,7 +744,7 @@ async def test_stage2_guild_guards_no_recommended_city_daily_cap_slot_gt_10_and_
     guild_b = ctx_b.get_module_output("guild.order")
     assert guild_b.skipped_reason == "guild_slot_quantity_circuit_breaker"
     assert guild_b.submitted_now is False
-    assert ctx_b.ledger is not None and ctx_b.ledger.gap_plan is not None and ctx_b.ledger.gap_plan.factory_net_gaps == {}
+    assert ctx_b.demand_table is not None and not ctx_b.demand_table.has_source("guild.order:recruit")
     bundle_b.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
     # C. guild.orderShortage == "aid" 缺货不向下拆解排产
@@ -789,7 +780,7 @@ async def test_stage2_guild_guards_no_recommended_city_daily_cap_slot_gt_10_and_
     )
     guild_c = ctx_c.get_module_output("guild.order")
     assert guild_c.shortage_blocked_by_aid is True
-    assert ctx_c.ledger is not None and ctx_c.ledger.gap_plan is not None and ctx_c.ledger.gap_plan.factory_net_gaps == {}
+    assert ctx_c.demand_table is not None and not ctx_c.demand_table.has_source("guild.order:recruit")
     bundle_c.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
     # D. 达到默认每日 5 次上限自动熔断，连联盟面板都零点击

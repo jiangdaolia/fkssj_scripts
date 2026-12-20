@@ -581,15 +581,8 @@ def test_standards3_reserved_yield_never_calls_report_shortage_modal() -> None:
     fp.daily.daily_non_instant_items.add("铜锭")
     fp.daily.observed_effective_durations_s["铜锭"] = 600.0
 
-    # 验证按表礼让返回独立状态 priority_yield，绝不调用 ctx.report_shortage_modal 伪造缺料弹窗
-    shortage_modal_calls: list[str | None] = []
-    orig_report = harness.ctx.report_shortage_modal
-
-    def _spy_report(item: str | None = None, *, task_id: str | None = None) -> None:
-        shortage_modal_calls.append(item)
-        orig_report(item, task_id=task_id)
-
-    harness.ctx.report_shortage_modal = _spy_report  # type: ignore[method-assign]
+    # 验证按表礼让返回独立状态 priority_yield，且 ctx 不再暴露旧 report_shortage_modal
+    assert not hasattr(harness.ctx, "report_shortage_modal")
 
     from backend.engine.modules.island.factory_unified.click_ops import (
         _click_queue_single_no_probe,
@@ -614,7 +607,6 @@ def test_standards3_reserved_yield_never_calls_report_shortage_modal() -> None:
         allow_instant_promotion=False,
     )
     assert outcome == "priority_yield"
-    assert shortage_modal_calls == []
 
 
 def test_standards3_refill_stalled_buildings_distinguishes_transient_vs_unrecoverable() -> None:

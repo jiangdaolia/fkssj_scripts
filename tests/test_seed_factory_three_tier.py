@@ -1569,4 +1569,4 @@ def test_seed_factory_prioritizes_demand_table_high_order_and_farm_seed_rows() -
     # 高优 trade 展开的 番茄种子(rank=0) 严格优先于 farm 行的 小麦种子(rank=1)，单件 >5m 仅排 1 槽即停
     assert seed_b.long_mandatory_queued == {"番茄种子": 1}
     assert out["pending_unmet_gaps"].get("小麦种子") == 2
-    assert harness.ledger.has_active_declaration("island.factory:produce") is False
+    assert not hasattr(harness.ledger, "has_active_declaration")
