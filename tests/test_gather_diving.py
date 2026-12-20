@@ -160,12 +160,10 @@ async def _run_gather_tasks(reg: ModuleRegistry, ctx: CycleContext):
     if seed_demands or seed_gaps:
         seed_mod = DemandSeedModule()
         effective_reg = ModuleRegistry([*list(reg), seed_mod])
-    ledger = SharedResourceLedger(
-        registry=effective_reg,
-        projection=ctx.projection,
-        desired_config=ctx.desired_config,
-        degradation=ctx.degradation,
-    )
+    from backend.engine.core.demand_table import ModuleDemandTable
+
+    ledger = SharedResourceLedger()
+    demand_table = ModuleDemandTable(registry=effective_reg, epoch=ctx.epoch)
     combined_demands: dict[str, int] = {}
     for k, v in seed_demands.items():
         combined_demands[str(k)] = combined_demands.get(str(k), 0) + int(v)
@@ -173,14 +171,16 @@ async def _run_gather_tasks(reg: ModuleRegistry, ctx: CycleContext):
         combined_demands[str(k)] = combined_demands.get(str(k), 0) + int(v)
     if seed_mod is not None and combined_demands:
         seed_mod.seed(
-            ledger,
+            demand_table,
             combined_demands,
             hold_reservation=bool(seed_demands),
         )
     ctx.ledger = ledger
+    ctx.demand_table = demand_table
     sched = TaskScheduler(
         registry=effective_reg,
         ledger=ledger,
+        demand_table=demand_table,
         clock_fn=(ctx.ports.clock.now_ms if ctx.ports is not None else None),
     )
     await sched.hydrate(ctx)
@@ -796,7 +796,7 @@ async def test_diving_active_full_exit_2step_settlement_and_zero_click_real_delt
     assert out.gained == {"废金属": 172, "玻璃": 3758, "海藻": 548}
     assert ctx.ledger is not None
     assert ctx.ledger.stock["玻璃"] == 3800
-    assert ctx.ledger.stock["玻璃"] - ctx.ledger.gap_plan.total_reserved.get("玻璃", 0) == 3600
+    assert ctx.ledger.stock["玻璃"] == 3800
     statuses = get_basic_material_statuses(ctx)
     assert len(statuses) == 7 and all(st.is_full for st in statuses.values())
 

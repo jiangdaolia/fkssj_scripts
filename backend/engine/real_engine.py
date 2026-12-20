@@ -37,6 +37,7 @@ from backend.engine.core import (
     CycleLoopPolicy,
     FactStore,
     GameplayModule,
+    ModuleDemandTable,
     ModuleRegistry,
     SharedResourceLedger,
     TaskDescriptor,
@@ -114,6 +115,10 @@ from backend.engine.three_module_loop import (
     resolve_earliest_league_challenge_due_ms,
     resolve_earliest_league_hangup_due_ms,
     resolve_earliest_museum_due_ms,
+)
+from backend.engine.wave_log_tracker import (
+    WaveLogTracker,
+    build_incident_wave_kwargs,
 )
 from backend.store.database import EngineWindowConflictError
 from backend.vision.artifacts import (
@@ -276,6 +281,8 @@ class _RealAccountSession:
     startup_grace_waiting: bool = False
     pending_window_open_jitter_until_ms: int | None = None
     completed_cycles: int = 0
+    wave_seq: int = 0
+    active_wave_tracker: WaveLogTracker | None = None
     last_cooldown_tier: str = ""
     next_wake_min_at: int | None = None
     next_wake_max_at: int | None = None
@@ -294,6 +301,7 @@ class _RealAccountSession:
     modular_ctx: CycleContext | None = None
     scheduler: TaskScheduler | None = None
     ledger: SharedResourceLedger | None = None
+    demand_table: ModuleDemandTable | None = None
     fact_store: FactStore | None = None
     rewarded_ad_ledger: RewardedAdSessionLedger | None = None
     factory_progress_store: FactoryProgressStore | None = None
@@ -493,6 +501,10 @@ class RealExecutionEngine:
         session = self._sessions.get(account_id)
         return session.scheduler if session is not None else None
 
+    def get_demand_table(self, account_id: int) -> ModuleDemandTable | None:
+        session = self._sessions.get(account_id)
+        return session.demand_table if session is not None else None
+
     def get_rewarded_ad_ledger(self, account_id: int) -> RewardedAdSessionLedger | None:
         session = self._sessions.get(account_id)
         return session.rewarded_ad_ledger if session is not None else None
@@ -541,6 +553,11 @@ class RealExecutionEngine:
                 queue_state=resolved_q,
                 next_wake_at_ms=wake_at,
                 next_wake_kind=wake_kind,
+                projection=session.projection,
+                degradation=(
+                    session.safety.degradation if session.safety is not None else None
+                ),
+                demand_table=session.demand_table,
             )
             if resolved_q == "idle":
                 snap["runningTaskId"] = None
@@ -565,6 +582,7 @@ class RealExecutionEngine:
             pending_redeem_codes=pending_codes,
             next_wake_at_ms=wake_at,
             next_wake_kind=wake_kind,
+            demand_table=session.demand_table,
         )
 
     @property
@@ -1419,6 +1437,17 @@ class RealExecutionEngine:
             wake_kind = "regular"
         return "quiescent", wake_min, wake_max, t_regular, next_wake_at, wake_kind
 
+    def _bind_demand_table_to_degradation(self, session: _RealAccountSession) -> None:
+        """将当前会话的 `demand_table` 绑定至 `EpochDegradationRegistry`，确保任意路径降级或切代际即时清理。"""
+        if session.demand_table is None or session.safety is None:
+            return
+        table = session.demand_table
+        session.safety.degradation.add_degradation_listeners(
+            on_task_degraded=table.clear_source,
+            on_module_degraded=table.clear_module,
+            on_epoch_reset=table.ensure_epoch,
+        )
+
     def _apply_execution_config_to_ctx(
         self, session: _RealAccountSession, ctx: CycleContext
     ) -> None:
@@ -1437,8 +1466,9 @@ class RealExecutionEngine:
             ctx.factory_progress_store = session.factory_progress_store
         if session.ledger is not None:
             ctx.ledger = session.ledger
-            if session.safety is not None:
-                session.ledger.bind_degradation(session.safety.degradation)
+        if session.demand_table is not None:
+            ctx.demand_table = session.demand_table
+            self._bind_demand_table_to_degradation(session)
 
     def _build_factory_progress_store(self) -> FactoryProgressStore | None:
         """按持久化隔离边界创建工厂进度账本磁盘存储。
@@ -1513,6 +1543,7 @@ class RealExecutionEngine:
                 registered_module_ids=self._module_registry.module_ids,
                 clock_fn=self._now_ms,
                 ledger=session.ledger,
+                demand_table=session.demand_table,
                 fact_store=session.fact_store,
                 rewarded_ad_ledger=session.rewarded_ad_ledger,
             )
@@ -1523,6 +1554,10 @@ class RealExecutionEngine:
                 ctx.fact_store = session.fact_store
             if ctx.ledger is None and session.ledger is not None:
                 ctx.ledger = session.ledger
+            if session.demand_table is not None:
+                session.demand_table.ensure_epoch(session.epoch)
+                session.demand_table.ensure_day_key(format_shanghai_day(now_ms))
+                ctx.demand_table = session.demand_table
             if session.rewarded_ad_ledger is not None:
                 session.rewarded_ad_ledger.ensure_epoch(session.epoch)
                 ctx.rewarded_ad_ledger = session.rewarded_ad_ledger
@@ -1765,6 +1800,8 @@ class RealExecutionEngine:
             elif new_status == "yielding":
                 sess.requires_clean_hud_restart = True
                 sess.pending_guard_recovery = "human"
+                if sess.demand_table is not None:
+                    sess.demand_table.clear_all()
                 if sess.modular_ctx is not None:
                     if (
                         sess.modular_ctx.factory_progress_store is None
@@ -2117,6 +2154,9 @@ class RealExecutionEngine:
             )
             session.scheduler = None
             session.ledger = None
+            if session.demand_table is not None:
+                session.demand_table.clear_all()
+            session.demand_table = None
             session.rewarded_ad_ledger = None
             session.modular_ctx = None
             session.cached_module_cards.clear()
@@ -2187,6 +2227,17 @@ class RealExecutionEngine:
                         module="登录与连接",
                         title="缺少 macOS 权限，已安全停机" if is_perm else "macOS 视觉适配层不可用，已安全停机",
                         ts=now_ms,
+                    )
+                    await self._sink.upsert_wave_log(
+                        account_id,
+                        **build_incident_wave_kwargs(
+                            epoch=epoch,
+                            ts_ms=now_ms,
+                            module="登录与连接",
+                            title="缺少 macOS 权限，已安全停机" if is_perm else "macOS 视觉适配层不可用，已安全停机",
+                            detail=str(exc),
+                            fault_code="PERMISSION_DENIED" if is_perm else "PLATFORM_UNAVAILABLE",
+                        ),
                     )
                     return
 
@@ -2279,14 +2330,13 @@ class RealExecutionEngine:
                 account_id,
                 include_failed=True,
             )
-            session.ledger = SharedResourceLedger(
+            session.demand_table = ModuleDemandTable(
                 registry=eff_task_reg,
-                projection=projection,
-                desired_config=cfg_copy,
-                degradation=(
-                    session.safety.degradation if session.safety is not None else None
-                ),
+                epoch=epoch,
+                day_key=format_shanghai_day(now_ms),
             )
+            self._bind_demand_table_to_degradation(session)
+            session.ledger = SharedResourceLedger()
             session.fact_store = FactStore.with_builtin_providers(
                 day_key=format_shanghai_day(now_ms),
                 epoch=epoch,
@@ -2296,6 +2346,7 @@ class RealExecutionEngine:
             session.scheduler = TaskScheduler(
                 registry=eff_task_reg,
                 ledger=session.ledger,
+                demand_table=session.demand_table,
                 fact_store=session.fact_store,
                 clock_fn=self._now_ms,
                 observe_hud_on_ledger_fresh=True,
@@ -2331,6 +2382,7 @@ class RealExecutionEngine:
                 registered_module_ids=self._module_registry.module_ids,
                 clock_fn=self._now_ms,
                 ledger=session.ledger,
+                demand_table=session.demand_table,
                 fact_store=session.fact_store,
                 rewarded_ad_ledger=session.rewarded_ad_ledger,
             )
@@ -2431,6 +2483,8 @@ class RealExecutionEngine:
             if session is not None:
                 session.stopped = True
                 session.startup_grace_waiting = False
+                if session.demand_table is not None:
+                    session.demand_table.clear_all()
                 if session.safety is not None:
                     session.safety.request_stop()
                 session.wake_event.set()
@@ -2462,6 +2516,15 @@ class RealExecutionEngine:
             else:
                 await self._sink.freeze_snapshot(account_id)
             if session is not None:
+                tracker = session.active_wave_tracker
+                if tracker is not None and not tracker.is_finalized:
+                    await self._finalize_and_persist_wave(
+                        session,
+                        tracker,
+                        ended_at_ms=now_ms,
+                        outcome_status="stopped",
+                        next_state="stopped",
+                    )
                 await self._sink.append_event(
                     account_id,
                     epoch=session.epoch,
@@ -2546,10 +2609,21 @@ class RealExecutionEngine:
             return
         session.scheduler = scheduler
         session.ledger = scheduler.ledger if scheduler is not None else None
+        if scheduler is not None and scheduler.demand_table is not None:
+            session.demand_table = scheduler.demand_table
+        elif ctx is not None and ctx.demand_table is not None:
+            session.demand_table = ctx.demand_table
+            if scheduler is not None:
+                scheduler.bind_demand_table(session.demand_table)
+        elif scheduler is not None and session.demand_table is not None:
+            scheduler.bind_demand_table(session.demand_table)
         if ctx is not None:
             session.modular_ctx = ctx
         if session.modular_ctx is not None and session.ledger is not None:
             session.modular_ctx.ledger = session.ledger
+        if session.modular_ctx is not None and session.demand_table is not None:
+            session.modular_ctx.demand_table = session.demand_table
+        self._bind_demand_table_to_degradation(session)
 
     async def on_config_updated(
         self, account_id: int, desired_config: dict[str, Any], config_revision: int
@@ -2630,6 +2704,8 @@ class RealExecutionEngine:
                 projection=session.projection,
                 changed_task_ids=changed_targets,
             )
+        elif session.demand_table is not None:
+            session.demand_table.prune_for_projection(session.projection)
 
         if not session.paused and session.run_status != "paused":
             self._sync_overlay_state(
@@ -2698,6 +2774,9 @@ class RealExecutionEngine:
         if session is not None:
             if session.modular_ctx is not None:
                 session.modular_ctx.runtime_state["pausedTasks"] = list(persisted_paused)
+            if paused and session.demand_table is not None:
+                session.demand_table.clear_source(canonical_key)
+                session.demand_table.clear_sources(affected_ids)
             if session.scheduler is not None:
                 session.scheduler.set_task_paused(
                     canonical_key,
@@ -2946,24 +3025,11 @@ class RealExecutionEngine:
             session.safety.run_status = session.run_status
 
         # 1. 全局急停最高优先级（即使在冷却或休息期立即响应）
-        if ports.activity_monitor.is_emergency_stopped():
-            await session.safety.trigger_circuit_breaker(
-                fault_code=FaultCode.EMERGENCY_STOP,
-                reason="检测到全局急停热键（Ctrl+Shift+Q），已保护性停机",
-                stage="scheduler",
-                title="已触发全局急停，保护性停机",
-            )
-            await self._cleanup_after_circuit_breaker(account_id)
-            return "circuit_breaker"
         ev_poll = ports.activity_monitor.poll_interrupt()
-        if ev_poll is not None and ev_poll.kind == "emergency_stop":
-            await session.safety.trigger_circuit_breaker(
-                fault_code=FaultCode.EMERGENCY_STOP,
-                reason="检测到全局急停热键（Ctrl+Shift+Q），已保护性停机",
-                stage="scheduler",
-                title="已触发全局急停，保护性停机",
-            )
-            await self._cleanup_after_circuit_breaker(account_id)
+        if ports.activity_monitor.is_emergency_stopped() or (
+            ev_poll is not None and ev_poll.kind == "emergency_stop"
+        ):
+            await self._handle_emergency_stop_incident(session, account_id)
             return "circuit_breaker"
 
         # 2. 手动暂停：零截屏、零抢焦，不随冷却或空闲自动恢复
@@ -2998,12 +3064,17 @@ class RealExecutionEngine:
         ctx, _ = self._refresh_context_for_snapshot(session, now_ms=now_ms)
         if session.scheduler is None:
             eff_task_reg = self._effective_task_registry()
-            session.ledger = SharedResourceLedger(
-                registry=eff_task_reg,
-                projection=session.projection,
-                desired_config=session.desired_config,
-                degradation=session.safety.degradation,
-            )
+            if session.demand_table is None:
+                session.demand_table = ModuleDemandTable(
+                    registry=eff_task_reg,
+                    epoch=session.epoch,
+                    day_key=format_shanghai_day(now_ms),
+                )
+            else:
+                session.demand_table.ensure_epoch(session.epoch)
+                session.demand_table.ensure_day_key(format_shanghai_day(now_ms))
+            self._bind_demand_table_to_degradation(session)
+            session.ledger = SharedResourceLedger()
             session.fact_store = FactStore.with_builtin_providers(
                 day_key=format_shanghai_day(now_ms),
                 epoch=session.epoch,
@@ -3016,6 +3087,7 @@ class RealExecutionEngine:
             session.scheduler = TaskScheduler(
                 registry=eff_task_reg,
                 ledger=session.ledger,
+                demand_table=session.demand_table,
                 fact_store=session.fact_store,
                 clock_fn=self._now_ms,
                 observe_hud_on_ledger_fresh=True,
@@ -3028,6 +3100,7 @@ class RealExecutionEngine:
                 ),
             )
             ctx.fact_store = session.fact_store
+            ctx.demand_table = session.demand_table
             ctx.rewarded_ad_ledger = session.rewarded_ad_ledger
             self._apply_execution_config_to_ctx(session, ctx)
             self._bind_factory_progress_ledger(session, ctx)
@@ -3053,6 +3126,7 @@ class RealExecutionEngine:
         # 5. 轮间冷却休眠等待与唤醒纯内存预处理（冷却期零窗口探测、零截屏、零抢焦）
         initial_drain_mode: Literal["full", "p0_lightweight"] = "full"
         original_t_regular: int | None = None
+        wake_kind = "cold_start" if session.completed_cycles == 0 else "guard_recovery"
         if session.run_status == "cooling":
             wake_at = session.next_wake_at
             if wake_at is not None and now_ms < wake_at:
@@ -3083,6 +3157,7 @@ class RealExecutionEngine:
                 return "cooling_wait"
 
             initial_drain_mode = "full" if is_regular_wake else "p0_lightweight"
+            wake_kind = "regular" if is_regular_wake else "p0_schedule"
             original_t_regular = None if is_regular_wake else session.regular_wake_at_ms
             session.set_wake_window(
                 cooldown_tier="",
@@ -3143,6 +3218,7 @@ class RealExecutionEngine:
             account_id=account_id,
             initial_drain_mode=initial_drain_mode,
             original_t_regular=original_t_regular,
+            wake_kind=wake_kind,
         )
 
     async def _apply_guard_recovery_cleanup(
@@ -3163,6 +3239,8 @@ class RealExecutionEngine:
                 ctx.factory_progress_store = session.factory_progress_store
             invalidate_factory_progress_on_human_yield(ctx, reason="human_yield")
             invalidate_farm_progress_on_human_yield(ctx, reason="human_yield")
+            if session.demand_table is not None:
+                session.demand_table.clear_all()
         session.scheduler.on_guard_recovered(
             now_ms=now_ms,
             clear_ephemeral_schedules=human_interrupted,
@@ -3223,6 +3301,78 @@ class RealExecutionEngine:
         if increment_cycle:
             self._signal_event_threadsafe(session.cycle_event)
 
+    async def _handle_emergency_stop_incident(
+        self, session: _RealAccountSession, account_id: int
+    ) -> None:
+        assert session.safety is not None
+        breaker = await session.safety.trigger_circuit_breaker(
+            fault_code=FaultCode.EMERGENCY_STOP,
+            reason="检测到全局急停热键（Ctrl+Shift+Q），已保护性停机",
+            stage="scheduler",
+            title="已触发全局急停，保护性停机",
+        )
+        await self._sink.upsert_wave_log(
+            account_id,
+            **build_incident_wave_kwargs(
+                epoch=session.epoch,
+                ts_ms=self._now_ms(),
+                module="登录与连接",
+                title="已触发全局急停，保护性停机",
+                detail="检测到全局急停热键（Ctrl+Shift+Q），已保护性停机",
+                fault_code=FaultCode.EMERGENCY_STOP.value,
+                snapshot_path=breaker.snapshot_path,
+            ),
+        )
+        await self._cleanup_after_circuit_breaker(account_id)
+
+    async def _persist_wave_tracker(
+        self,
+        session: _RealAccountSession,
+        tracker: WaveLogTracker,
+        *,
+        now_ms: int,
+        allow_finalized: bool = False,
+    ) -> None:
+        # 并发保护：stop() 已封账后，在途后台线程不得以旧 running 状态覆写已终态波次
+        if not allow_finalized and (session.stopped or tracker.is_finalized):
+            return
+        await self._sink.upsert_wave_log(
+            session.account_id,
+            **tracker.to_store_kwargs(now_ms=now_ms),
+        )
+
+    async def _finalize_and_persist_wave(
+        self,
+        session: _RealAccountSession,
+        tracker: WaveLogTracker,
+        *,
+        ended_at_ms: int,
+        outcome_status: str,
+        outcome: Any = None,
+        next_state: str = "",
+        next_wake_at: int | None = None,
+        next_wake_kind: str | None = None,
+    ) -> None:
+        changed = tracker.finalize(
+            ended_at_ms=ended_at_ms,
+            outcome_status=outcome_status,
+            rounds_started=(outcome.rounds_started if outcome is not None else None),
+            hud_gate_runs=(outcome.hud_gate_runs if outcome is not None else None),
+            yield_count=(outcome.yield_count if outcome is not None else None),
+            pause_count=(outcome.pause_count if outcome is not None else None),
+            reconnect_count=(outcome.reconnect_count if outcome is not None else None),
+            breaker=(outcome.breaker if outcome is not None else None),
+            next_state=next_state,
+            next_wake_at=next_wake_at,
+            next_wake_kind=next_wake_kind,
+        )
+        if changed:
+            await self._persist_wave_tracker(
+                session, tracker, now_ms=ended_at_ms, allow_finalized=True
+            )
+        if session.active_wave_tracker is tracker:
+            session.active_wave_tracker = None
+
     async def _run_flat_scheduler_duty_step(
         self,
         *,
@@ -3231,11 +3381,29 @@ class RealExecutionEngine:
         account_id: int,
         initial_drain_mode: Literal["full", "p0_lightweight"] = "full",
         original_t_regular: int | None = None,
+        wake_kind: str = "regular",
     ) -> str:
         """通过扁平 `TaskScheduler` 在 `SafetyRuntime` 安全护栏内排空任务至队列静止。"""
         assert session.safety is not None
         assert session.scheduler is not None
         scheduler = session.scheduler
+
+        wave_start_ms = self._now_ms()
+        session.wave_seq += 1
+        daily_wave_no = await self._sink.next_daily_wave_no(
+            account_id, started_at_ms=wave_start_ms
+        )
+        tracker = WaveLogTracker(
+            account_id=account_id,
+            epoch=session.epoch,
+            wave_no=daily_wave_no,
+            wake_kind=wake_kind,
+            started_at_ms=wave_start_ms,
+            wave_id=f"{session.epoch}:w{session.wave_seq}",
+        )
+        session.active_wave_tracker = tracker
+        session.safety.set_wave_observer(tracker)
+        await self._persist_wave_tracker(session, tracker, now_ms=wave_start_ms)
 
         state_box: dict[str, Any] = {
             "drain_mode": initial_drain_mode,
@@ -3266,6 +3434,7 @@ class RealExecutionEngine:
                 state_box["idle_fill_rechecked"].clear()
 
         async def _on_task_running(tdesc: TaskDescriptor, _ctx: CycleContext) -> None:
+            tracker.set_running_task(tdesc.display_name)
             await self._push_task_running_metadata(
                 session,
                 tdesc,
@@ -3306,20 +3475,27 @@ class RealExecutionEngine:
                     on_task_running=_on_task_running,
                 )
                 if rec is not None:
+                    step_end_ms = self._now_ms()
                     if anchor_task_ids and rec.task_id in anchor_task_ids:
-                        session.anchor_stage_completed_at_ms = self._now_ms()
+                        session.anchor_stage_completed_at_ms = step_end_ms
                     if rec.task_id in (_FARM_HARVEST_TASK_ID, _FARM_REPLANT_TASK_ID):
-                        session.farm_stage_completed_at_ms = self._now_ms()
+                        session.farm_stage_completed_at_ms = step_end_ms
                     if state_box["drain_mode"] == "p0_lightweight":
                         state_box["executed_lightweight"].add(rec.task_id)
                         for peer_tid in rec.outcome.peer_outcomes:
                             state_box["executed_lightweight"].add(str(peer_tid).strip())
                     session.last_checkpoint = f"task:{rec.task_id}"
+                    tracker.record_task_step(
+                        rec,
+                        registry=self._effective_task_registry(),
+                        now_ms=step_end_ms,
+                    )
                     await self._push_task_exit_incremental_snapshot(
                         session,
                         rec,
-                        now_ms=self._now_ms(),
+                        now_ms=step_end_ms,
                     )
+                    await self._persist_wave_tracker(session, tracker, now_ms=step_end_ms)
                     continue
 
                 if (
@@ -3350,13 +3526,25 @@ class RealExecutionEngine:
                 on_clean_hud_ready=_on_clean_hud_ready,
             )
 
-        if getattr(ports.clock, "is_virtual", False):
-            outcome = await _execute_guarded()
-        else:
-            outcome = await asyncio.to_thread(lambda: asyncio.run(_execute_guarded()))
+        try:
+            if getattr(ports.clock, "is_virtual", False):
+                outcome = await _execute_guarded()
+            else:
+                outcome = await asyncio.to_thread(lambda: asyncio.run(_execute_guarded()))
+        finally:
+            if session.safety is not None:
+                session.safety.set_wave_observer(None)
         session.hud_gate_runs_total += outcome.hud_gate_runs
 
         if outcome.status == "circuit_breaker":
+            await self._finalize_and_persist_wave(
+                session,
+                tracker,
+                ended_at_ms=self._now_ms(),
+                outcome_status="circuit_breaker",
+                outcome=outcome,
+                next_state="error",
+            )
             await self._cleanup_after_circuit_breaker(account_id)
             return "circuit_breaker"
 
@@ -3365,15 +3553,26 @@ class RealExecutionEngine:
             or account_id not in self._sessions
             or self._sessions[account_id].epoch != session.epoch
         ):
+            end_ms = self._now_ms()
+            next_st = "stopped"
             if account_id in self._sessions and self._sessions[account_id].epoch == session.epoch:
-                end_ms = self._now_ms()
                 ht = self._extract_hosting_time(session.desired_config)
                 if not is_within_hosting_window(ht, end_ms):
                     await self._enter_resting_if_needed(
                         session, hosting_time=ht, now_ms=end_ms
                     )
-                    return "resting_wait"
-            return "stopped"
+                    next_st = "resting"
+            await self._finalize_and_persist_wave(
+                session,
+                tracker,
+                ended_at_ms=end_ms,
+                outcome_status="stopped",
+                outcome=outcome,
+                next_state=next_st,
+                next_wake_at=session.next_wake_at if next_st == "resting" else None,
+                next_wake_kind=session.next_wake_kind if next_st == "resting" else None,
+            )
+            return "resting_wait" if next_st == "resting" else "stopped"
 
         if ports.window.is_streaming():
             ports.window.stop_stream()
@@ -3387,6 +3586,16 @@ class RealExecutionEngine:
                 hosting_time=ht_after,
                 now_ms=end_ms,
             )
+            await self._finalize_and_persist_wave(
+                session,
+                tracker,
+                ended_at_ms=end_ms,
+                outcome_status=outcome.status,
+                outcome=outcome,
+                next_state="resting",
+                next_wake_at=session.next_wake_at,
+                next_wake_kind=session.next_wake_kind,
+            )
             self._signal_event_threadsafe(session.cycle_event)
             return "cycled"
 
@@ -3394,6 +3603,16 @@ class RealExecutionEngine:
             session,
             now_ms=end_ms,
             increment_cycle=True,
+        )
+        await self._finalize_and_persist_wave(
+            session,
+            tracker,
+            ended_at_ms=end_ms,
+            outcome_status=outcome.status,
+            outcome=outcome,
+            next_state="cooling",
+            next_wake_at=session.next_wake_at,
+            next_wake_kind=session.next_wake_kind,
         )
         return "cycled"
 

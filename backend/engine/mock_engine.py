@@ -20,6 +20,7 @@ from zoneinfo import ZoneInfo
 
 from backend.engine.card_prefs import DEFAULT_25_CARD_MODULES, WORLD_9_SECTION_KEYS
 from backend.engine.protocol import CapabilityStatus, EngineSink
+from backend.engine.wave_log_tracker import build_mock_wave_kwargs
 from backend.schema.assets import StaticAssetBundle, load_static_asset_bundle
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
@@ -2492,7 +2493,6 @@ class MockEngine:
             queue_state=q_state,
             pending_redeem_codes=pending_codes,
             degraded_reasons=degraded_tasks,
-            ledger_freshness="fresh" if (online and run_status == "running") else "stale",
         )
 
     async def set_task_paused(
@@ -2734,6 +2734,26 @@ class MockEngine:
 
             if queued_events:
                 await self._sink.append_events_batch(account_id, queued_events)
+                gameplay_evts = [
+                    ev for ev in queued_events if str(ev.get("module") or "") != "登录与连接"
+                ]
+                if gameplay_evts:
+                    wave_seq = int(session.get("waveSeq", 0)) + 1
+                    session["waveSeq"] = wave_seq
+                    started_at = int(gameplay_evts[-8:][0].get("ts") or 0)
+                    daily_wave_no = await self._sink.next_daily_wave_no(
+                        account_id, started_at_ms=started_at
+                    )
+                    await self._sink.upsert_wave_log(
+                        account_id,
+                        **build_mock_wave_kwargs(
+                            epoch=epoch,
+                            wave_seq=wave_seq,
+                            daily_wave_no=daily_wave_no,
+                            gameplay_events=gameplay_evts,
+                            next_state=str(session.get("runStatus") or "running"),
+                        ),
+                    )
 
             revision_delta = 0
             last_snap_record = None

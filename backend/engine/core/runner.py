@@ -30,6 +30,7 @@ from backend.engine.core.contracts import (
     TaskPipelineReport,
     TaskRole,
 )
+from backend.engine.core.demand_table import ModuleDemandTable
 from backend.engine.core.executor import (
     TaskPipelineConfig,
     TaskPipelineExecutor,
@@ -336,13 +337,19 @@ class StandaloneTaskRunner:
             if legacy is not None:
                 legacy.projection = proj
 
-        if task_ctx.ledger is None:
-            ledger = SharedResourceLedger(
+        if task_ctx.demand_table is None:
+            dt = ModuleDemandTable(
                 registry=self._registry,
-                projection=task_ctx.projection,
-                desired_config=task_ctx.desired_config,
-                degradation=task_ctx.degradation,
+                epoch=task_ctx.epoch,
+                day_key=task_ctx.day_key,
             )
+            task_ctx.demand_table = dt
+            legacy = task_ctx.as_legacy_cycle_context()
+            if legacy is not None:
+                legacy.demand_table = dt
+
+        if task_ctx.ledger is None:
+            ledger = SharedResourceLedger()
             task_ctx.ledger = ledger
             legacy = task_ctx.as_legacy_cycle_context()
             if legacy is not None:
@@ -370,6 +377,7 @@ class StandaloneTaskRunner:
         inject_facts: Mapping[str, Any] | None = None,
     ) -> None:
         ledger: SharedResourceLedger | None = task_ctx.ledger
+        demand_table: ModuleDemandTable | None = task_ctx.demand_table
         fact_store: FactStore = task_ctx.fact_store
 
         if inject_stock and ledger is not None:
@@ -383,12 +391,12 @@ class StandaloneTaskRunner:
                 merged.update(cleaned_stock)
                 ledger.set_inventory_snapshot(stock=merged)
 
-        if inject_demands and ledger is not None:
-            # 支持两种格式：
-            # 1) {"island.cargo:berth_1": {"木板": 4}}（按 task_id 映射）
-            # 2) {"木板": 4, "布料": 2}（直接物品->数量）
+        if inject_demands and demand_table is not None:
+            # 支持两种格式，直接写入纯被动 ModuleDemandTable（ADR-0027）：
+            # 1) {"island.cargo:berth_1": {"木板": 4}}（按 source_id 映射）
+            # 2) {"木板": 4, "布料": 2}（直接物品->总需量）
             direct_items: dict[str, int] = {}
-            per_task: dict[str, dict[str, int]] = {}
+            per_source: dict[str, dict[str, int]] = {}
             for key, val in inject_demands.items():
                 clean_k = str(key or "").strip()
                 if not clean_k:
@@ -400,25 +408,24 @@ class StandaloneTaskRunner:
                         if str(ik).strip() and int(iv) > 0
                     }
                     if sub:
-                        per_task[clean_k] = sub
+                        per_source[clean_k] = sub
                 else:
                     qty = int(val)
                     if qty > 0:
                         direct_items[clean_k] = qty
 
-            for req_tid, items in per_task.items():
-                if self._registry.get_task(req_tid) is not None:
-                    tdesc = self._registry.get_task(req_tid)
-                    assert tdesc is not None
+            for source_id, items in per_source.items():
+                tdesc = self._registry.get_task(source_id)
+                if tdesc is not None:
                     if tdesc.role is not TaskRole.BOOTSTRAP:
-                        ledger.submit_resource_request(req_tid, items)
+                        demand_table.set_demands(source_id, items)
                 else:
-                    direct_items.update(items)
+                    demand_table.set_demands(source_id, items)
 
             if direct_items:
                 chosen_tid = self._pick_demand_owner_task_id(target_unit)
                 if chosen_tid is not None:
-                    ledger.submit_resource_request(chosen_tid, direct_items)
+                    demand_table.set_demands(chosen_tid, direct_items)
 
         if inject_facts:
             now_val = task_ctx.now_ms()

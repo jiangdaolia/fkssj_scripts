@@ -259,12 +259,14 @@ async def _run_modular_stage2(
         ]
     )
     projection = project_scheduling_config(cfg, module_registry=registry)
-    ledger = SharedResourceLedger(
+    from backend.engine.core.demand_table import ModuleDemandTable
+
+    demand_table = ModuleDemandTable(
         registry=registry,
-        projection=projection,
-        desired_config=cfg,
-        degradation=safety.degradation,
+        epoch=safety.epoch,
+        day_key=format_shanghai_day(bundle.clock.now_ms()),
     )
+    ledger = SharedResourceLedger()
     ctx = CycleContext(
         account_id=account_id,
         epoch=safety.epoch,
@@ -275,6 +277,7 @@ async def _run_modular_stage2(
         ports=bundle.ports,
         safety=safety,
         registered_module_ids=frozenset(registry.module_ids),
+        demand_table=demand_table,
     )
     ctx.ledger = ledger
     fact_store = FactStore.with_builtin_providers(
@@ -297,8 +300,6 @@ async def _run_modular_stage2(
         in_progress=stage1.in_progress,
         free_slots_by_building=stage1.free_slots_by_building,
     )
-    ledger.mark_fresh()
-    ledger.recompute()
 
     executor = TaskPipelineExecutor()
     # 按有效需求优先级顺序通过六阶段强制门禁执行器运行已启用的消费任务（贸易经 PanelBatchSession 合并进港 -> 联盟 -> 居民）
@@ -346,7 +347,6 @@ async def _run_modular_stage2(
                 module_card=res_mod.descriptor.target_card,
             )
             ctx.executed_modules.append("island.resident")
-    ledger.recompute()
     return ctx
 
 
@@ -357,7 +357,15 @@ async def test_stage2_trade_guild_resident_priority_reserves_stock_and_zero_item
     """trade > guild > resident：少缺箱泊位优先装货，高优未完结严锁库存预留，低优居民绝不侵占预留库存，且居民/募兵零点击需求图标。"""
 
     db, sink, account_id = _create_account_and_sink(tmp_path)
-    tpl_store = VisionTemplateStore()
+    override_items = tmp_path / "vision_overrides" / "items"
+    override_items.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(202699)
+    kaoyu_img = rng.integers(30, 235, size=(64, 64, 3), dtype=np.uint8)
+    cv2.circle(kaoyu_img, (24, 24), 10, (250, 240, 40), -1)
+    ok_enc, buf_enc = cv2.imencode(".png", kaoyu_img)
+    assert ok_enc
+    (override_items / "烤鱼.png").write_bytes(buf_enc.tobytes())
+    tpl_store = VisionTemplateStore(override_dir=tmp_path / "vision_overrides")
 
     # 1. Trade frames:
     #    Berth 1 缺 2 箱 (衣服 ready, 酒精 shortage)；Berth 2 缺 1 箱 (海藻酒 ready -> 优先装船!)；Berth 3 returning
@@ -406,7 +414,7 @@ async def test_stage2_trade_guild_resident_priority_reserves_stock_and_zero_item
     #    槽位 2, 3 空/无单
     f_res_slot0 = _make_resident_panel_frame(tpl_store, [("海藻酒", False)], green_submit_btn=True)
     f_res_slot1_ready = _make_resident_panel_frame(
-        tpl_store, [("小麦种子", False)], green_submit_btn=True
+        tpl_store, [("烤鱼", False)], green_submit_btn=True
     )
     f_res_slot1_after = _make_resident_panel_frame(
         tpl_store, [("酒精", True)], green_submit_btn=False
@@ -496,27 +504,32 @@ async def test_stage2_trade_guild_resident_priority_reserves_stock_and_zero_item
     guild_res = ctx.get_module_output("guild.order")
     resident_res = ctx.get_module_output("island.resident")
 
-    # 1. 严格遵循裁剪后的 demandPriority（unimplemented museum 零幽灵预留）
+    # 1. 严格遵循裁剪后的 demandPriority（unimplemented museum 零幽灵需求行）
     assert tuple(ctx.executed_modules) == ("island.cargo", "guild.order", "island.resident")
-    assert ctx.ledger is not None and ctx.ledger.gap_plan is not None
-    assert "museum" not in ctx.ledger.gap_plan.reservations_by_source
+    assert ctx.demand_table is not None
+    assert not ctx.demand_table.has_source("museum")
 
-    # 2. Trade: Berth 2（缺 1 箱）先装海藻酒(2)并起航，Berth 1 装衣服(4)，酒精(1/3) 建预留 1、净缺口 2
+    # 2. Trade: Berth 2（缺 1 箱）先装海藻酒(2)并起航，Berth 1 装衣服(4)，酒精(现 1 + 缺 2 = 总需 3) 写入模块需求表
     assert trade_res.crates_loaded_now == 2
-    assert trade_res.reserved_inventory == {"酒精": 1}
-    assert trade_res.unmet_demands == {"酒精": 2}
+    assert trade_res.reserved_inventory == {}
+    assert ctx.demand_table.get_demands("island.cargo:berth_1") == {"酒精": 3}
 
-    # 3. Guild: 因酒精已被 Trade 预留导致自由库存不足，不得提交；但为 海藻酒(3) & 衣服(2) 建立高优预留
+    # 3. Guild: 因酒精命中高优 Trade 按表禁耗品，礼让不提交，并将自身完整总需量写入模块需求表
     assert guild_res.has_recommended_city is True
     assert guild_res.submitted_now is False
-    assert guild_res.reserved_inventory == {"海藻酒": 3, "衣服": 2}
-    assert ctx.ledger.gap_plan.total_reserved == {"酒精": 1, "海藻酒": 3, "衣服": 2}
+    assert guild_res.reserved_inventory == {}
+    assert ctx.demand_table.get_demands("guild.order:recruit") == {
+        "海藻酒": 3,
+        "衣服": 2,
+        "酒精": 1,
+    }
 
-    # 4. Resident: 槽位 0（海藻酒 2）因被 Guild 预留而拒交；槽位 1（小麦种子 2）使用自由库存成功交付
+    # 4. Resident: 槽位 0（海藻酒 2）因命中高优 Guild 按表礼让不提交；槽位 1（烤鱼 2，与高优配方树无关）顺利交付
     assert resident_res.submitted_count == 1
-    assert resident_res.consumed_inventory == {"小麦种子": 2}
+    assert resident_res.consumed_inventory == {"烤鱼": 2}
     assert "海藻酒" not in resident_res.consumed_inventory
-    assert any(r.skipped_reason == "reserved_for_higher_priority" for r in resident_res.records)
+    assert any(r.skipped_reason == "priority_yield" for r in resident_res.records)
+    assert ctx.demand_table.get_demands("island.resident:deliver") == {"海藻酒": 2, "酒精": 6}
 
     # 5. 严格零点击居民与募兵需求物品图标 + 100% 零命中 9 类付费硬黑名单
     for act in bundle.raw_input.clicks:
@@ -536,7 +549,15 @@ async def test_stage2_reordered_guild_before_trade_submits_guild_first_and_persi
     """动态调整 demandPriority 为 guild > trade > resident 时，联盟募兵抢先使用库存整单提交并更新 SQLite 每日计数。"""
 
     db, sink, account_id = _create_account_and_sink(tmp_path)
-    tpl_store = VisionTemplateStore()
+    override_items = tmp_path / "vision_overrides" / "items"
+    override_items.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(202699)
+    kaoyu_img = rng.integers(30, 235, size=(64, 64, 3), dtype=np.uint8)
+    cv2.circle(kaoyu_img, (24, 24), 10, (250, 240, 40), -1)
+    ok_enc, buf_enc = cv2.imencode(".png", kaoyu_img)
+    assert ok_enc
+    (override_items / "烤鱼.png").write_bytes(buf_enc.tobytes())
+    tpl_store = VisionTemplateStore(override_dir=tmp_path / "vision_overrides")
 
     f_alliance_cities = _make_alliance_cities_frame(tpl_store, has_recommended_city=True)
     f_guild_panel = _make_guild_recruit_frame(
@@ -625,9 +646,14 @@ async def test_stage2_reordered_guild_before_trade_submits_guild_first_and_persi
     assert guild_res.submitted_now is True
     assert guild_res.orders_completed_today == 1
     assert trade_res.crates_loaded_now == 0
-    assert trade_res.reserved_inventory == {"衣服": 2}
-    # 居民要衣服 2，因被 Trade 预留必须拒交
+    assert trade_res.reserved_inventory == {}
+    assert ctx.demand_table is not None
+    # Guild 提交后清空自身行；Trade 缺衣服 1（剩余物理库存 2 -> 折算总需 3）写表
+    assert not ctx.demand_table.has_source("guild.order:recruit")
+    assert ctx.demand_table.get_demands("island.cargo:berth_1") == {"衣服": 3}
+    # 居民要衣服 2，因命中高优 Trade 按表礼让必须拒交
     assert resident_res.submitted_count == 0
+    assert any(r.skipped_reason == "priority_yield" for r in resident_res.records)
 
     ledger = db.get_real_engine_daily_ledger(account_id, now_ms=bundle.clock.now_ms())
     assert ledger["guildOrdersCompleted"] == 1
@@ -641,7 +667,15 @@ async def test_stage2_guild_guards_no_recommended_city_daily_cap_slot_gt_10_and_
     """联盟募兵四大护栏：无推荐城跳过、达每日 5 次熔断、单槽 > 10 熔断、aid 缺货不向下拆解排产。"""
 
     db, sink, account_id = _create_account_and_sink(tmp_path)
-    tpl_store = VisionTemplateStore()
+    override_items = tmp_path / "vision_overrides" / "items"
+    override_items.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(202699)
+    kaoyu_img = rng.integers(30, 235, size=(64, 64, 3), dtype=np.uint8)
+    cv2.circle(kaoyu_img, (24, 24), 10, (250, 240, 40), -1)
+    ok_enc, buf_enc = cv2.imencode(".png", kaoyu_img)
+    assert ok_enc
+    (override_items / "烤鱼.png").write_bytes(buf_enc.tobytes())
+    tpl_store = VisionTemplateStore(override_dir=tmp_path / "vision_overrides")
     stage1 = _make_stage1_ledger({"海藻酒": 0, "衣服": 5, "酒精": 5})
 
     f_hud = _make_clean_hud_frame(tpl_store)
@@ -676,7 +710,7 @@ async def test_stage2_guild_guards_no_recommended_city_daily_cap_slot_gt_10_and_
     assert guild_a.has_recommended_city is False
     assert guild_a.skipped_reason == "guild_no_recommended_city"
     assert guild_a.submitted_now is False
-    assert ctx_a.ledger is not None and ctx_a.ledger.gap_plan is not None and ctx_a.ledger.gap_plan.factory_net_gaps == {}
+    assert ctx_a.demand_table is not None and not ctx_a.demand_table.has_source("guild.order:recruit")
     bundle_a.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
     # B. 单槽需求 > 10（12 > 10）自动熔断停手且不拆解
@@ -710,7 +744,7 @@ async def test_stage2_guild_guards_no_recommended_city_daily_cap_slot_gt_10_and_
     guild_b = ctx_b.get_module_output("guild.order")
     assert guild_b.skipped_reason == "guild_slot_quantity_circuit_breaker"
     assert guild_b.submitted_now is False
-    assert ctx_b.ledger is not None and ctx_b.ledger.gap_plan is not None and ctx_b.ledger.gap_plan.factory_net_gaps == {}
+    assert ctx_b.demand_table is not None and not ctx_b.demand_table.has_source("guild.order:recruit")
     bundle_b.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
     # C. guild.orderShortage == "aid" 缺货不向下拆解排产
@@ -746,7 +780,7 @@ async def test_stage2_guild_guards_no_recommended_city_daily_cap_slot_gt_10_and_
     )
     guild_c = ctx_c.get_module_output("guild.order")
     assert guild_c.shortage_blocked_by_aid is True
-    assert ctx_c.ledger is not None and ctx_c.ledger.gap_plan is not None and ctx_c.ledger.gap_plan.factory_net_gaps == {}
+    assert ctx_c.demand_table is not None and not ctx_c.demand_table.has_source("guild.order:recruit")
     bundle_c.raw_input.assert_no_forbidden_clicks(tpl_store.calibration)
 
     # D. 达到默认每日 5 次上限自动熔断，连联盟面板都零点击

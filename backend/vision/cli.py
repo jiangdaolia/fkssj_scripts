@@ -1413,11 +1413,13 @@ def run_task_command(
             desired_config,
             module_registry=active_registry,
         )
-        ledger = SharedResourceLedger(
+        from backend.engine.core.demand_table import ModuleDemandTable
+
+        ledger = SharedResourceLedger()
+        demand_table = ModuleDemandTable(
             registry=active_registry,
-            projection=projection,
-            desired_config=desired_config,
-            degradation=safety.degradation,
+            epoch=epoch,
+            day_key=daily_ledger.get("dayKey", ""),
         )
         fact_store = FactStore.with_builtin_providers(
             day_key=daily_ledger.get("dayKey", ""),
@@ -1443,6 +1445,7 @@ def run_task_command(
             safety=safety,
             fact_store=fact_store,
             ledger=ledger,
+            demand_table=demand_table,
             daily_ledger=daily_ledger,
             runtime_state=runtime_state,
             pending_redeem_codes=pending_codes,

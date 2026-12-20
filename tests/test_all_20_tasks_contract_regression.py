@@ -584,17 +584,20 @@ class _CustomExpeditionExploreTask(BaseAutonomousTask):
         if ctx.ledger is not None and need_cloth > 0:
             cur_cloth = int(ctx.ledger.stock.get("布匹", 0))
             if cur_cloth < need_cloth:
-                ctx.ledger.submit_resource_request(
-                    self.descriptor.task_id,
-                    {"布匹": need_cloth},
-                    establishes_reservation=True,
-                    require_full_completion=True,
-                )
-                return TaskExecutionDraft.waiting_resource(
-                    wait_summary=f"等待远征补给布匹×{need_cloth}",
+                if ctx.demand_table is not None:
+                    ctx.demand_table.set_demands(
+                        self.descriptor.task_id,
+                        {"布匹": need_cloth},
+                        demand_source="custom_expedition",
+                    )
+                return TaskExecutionDraft.waiting_schedule(
+                    wake_at_ms=ctx.now_ms() + 300_000,
+                    persistent=False,
+                    wait_summary=f"缺布匹×{need_cloth}，已登记模块需求表等待下轮重检",
                 )
             ctx.ledger.record_stock_delta({"布匹": -need_cloth})
-            ctx.ledger.revoke_resource_request(self.descriptor.task_id)
+            if ctx.demand_table is not None:
+                ctx.demand_table.clear_source(self.descriptor.task_id)
 
         ctx.set_output("custom.expedition:explore", {"explored": True, "cost": need_cloth})
         return TaskExecutionDraft.completed(
@@ -644,10 +647,10 @@ class _CustomClothSupplierTask(BaseAutonomousTask):
     ) -> TaskExecutionDraft:
         _ = (entry, session)
         self._runs_log.append("supply_cloth")
-        if ctx.ledger is not None:
+        if ctx.ledger is not None and ctx.demand_table is not None:
             needed = sum(
-                int(req.demands.get("布匹", 0))
-                for req in ctx.ledger.active_resource_requests()
+                int(row.demands.get("布匹", 0))
+                for row in ctx.demand_table.active_rows()
             )
             owned = int(ctx.ledger.stock.get("布匹", 0))
             gap = max(0, needed - owned)
@@ -754,19 +757,19 @@ def test_14th_custom_gameplay_module_zero_kernel_edits_e2e(
     )
     acc_id = int(acc["id"])
 
+    from backend.engine.core.demand_table import ModuleDemandTable
+
     isolated_reg = ModuleRegistry([custom_mod])
     proj = project_scheduling_config(enabled_cfg, module_registry=isolated_reg)
-    ledger = SharedResourceLedger(
-        registry=isolated_reg,
-        projection=proj,
-        desired_config=enabled_cfg,
-    )
+    ledger = SharedResourceLedger()
     ledger.set_inventory_snapshot(stock={"布匹": 0, "碎布": 500})
-    ledger.mark_fresh()
+    demand_table = ModuleDemandTable(registry=isolated_reg, epoch="ep-ext-14")
+    now_box = [1_765_872_000_000]
     scheduler = TaskScheduler(
         registry=isolated_reg,
         ledger=ledger,
-        clock_fn=lambda: 1_765_872_000_000,
+        demand_table=demand_table,
+        clock_fn=lambda: now_box[0],
     )
     ctx = CycleContext.for_snapshot(
         account_id=acc_id,
@@ -774,29 +777,40 @@ def test_14th_custom_gameplay_module_zero_kernel_edits_e2e(
         desired_config=enabled_cfg,
         projection=proj,
         sink=sink,
-        now_ms=1_765_872_000_000,
+        now_ms=now_box[0],
+        clock_fn=lambda: now_box[0],
         registered_module_ids=isolated_reg.module_ids,
+        ledger=ledger,
+        demand_table=demand_table,
     )
-    ctx.ledger = ledger
 
     tpl_store = VisionTemplateStore()
     clean_hud = synthesize_clean_hud_frame(tpl_store)
 
     async def _run_scheduler_and_standalone() -> None:
         await scheduler.hydrate(ctx)
-        steps = await scheduler.drain_until_quiescent(ctx)
+        steps_w1 = await scheduler.drain_until_quiescent(ctx)
 
-        assert [s.task_id for s in steps] == [
+        # 第 1 轮：scout 建账 -> explore 缺布写模块需求表并挂起独立冷却 -> supply_cloth 按表产布
+        assert [s.task_id for s in steps_w1] == [
             "custom.expedition:scout",
             "custom.expedition:explore",
             "custom.expedition:supply_cloth",
-            "custom.expedition:explore",
         ]
+        assert demand_table.get_demands("custom.expedition:explore") == {"布匹": 2}
+        assert ledger.stock["布匹"] == 2
+
+        # 冷却到期唤醒第 2 轮：explore 消费布匹、清空模块需求表并完结
+        now_box[0] += 300_000
+        scheduler.on_wake_tick(now_ms=now_box[0], is_regular_wake=False, ctx=ctx)
+        steps_w2 = await scheduler.drain_until_quiescent(ctx)
+        assert [s.task_id for s in steps_w2] == ["custom.expedition:explore"]
         assert runs_log == ["scout", "explore", "supply_cloth", "explore"]
         assert (
             scheduler.get_task_view("custom.expedition:explore").state
             is TaskState.FINISHED
         )
+        assert demand_table.has_source("custom.expedition:explore") is False
         assert ledger.stock["布匹"] == 0
 
         # 运行态调度快照同样自动投影新玩法任务（含 bootstrapTasks 与 tasks 状态）

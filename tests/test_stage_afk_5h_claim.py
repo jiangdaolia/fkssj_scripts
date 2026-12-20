@@ -165,7 +165,7 @@ async def test_scheduler_task_whitelist_isolates_idle_chest_and_excludes_evening
     )
     scheduler = TaskScheduler(
         registry=reg,
-        ledger=SharedResourceLedger(registry=reg, projection=projection),
+        ledger=SharedResourceLedger(),
         fact_store=FactStore(day_key="2026-06-15", epoch="ep-whitelist-1"),
         clock_fn=lambda: now_ms,
         cycle_loop_policy=policy,

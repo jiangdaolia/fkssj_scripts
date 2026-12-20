@@ -26,6 +26,7 @@ from backend.store.configs import ConfigRepository
 from backend.store.real_engine import RealEngineRepository
 from backend.store.redeem_codes import RedeemCodeRepository
 from backend.store.runtime_events import RuntimeSnapshotEventRepository
+from backend.store.wave_logs import WaveLogRepository
 
 
 class StateStore:
@@ -42,6 +43,7 @@ class StateStore:
         self.accounts = AccountRepository(self._session)
         self.configs = ConfigRepository(self._session)
         self.runtime_events = RuntimeSnapshotEventRepository(self._session)
+        self.wave_logs = WaveLogRepository(self._session)
         self.redeem_codes = RedeemCodeRepository(self._session)
         self.real_engine = RealEngineRepository(self._session)
         self._init_schema()
@@ -363,6 +365,79 @@ class StateStore:
         events: list[dict[str, Any]],
     ) -> list[int]:
         return self.runtime_events.insert_events_batch(account_id, events)
+
+    def next_daily_wave_no(self, account_id: int, *, started_at_ms: int) -> int:
+        return self.wave_logs.next_daily_wave_no(account_id, started_at_ms=started_at_ms)
+
+    def upsert_wave_log(
+        self,
+        account_id: int,
+        *,
+        wave_id: str,
+        epoch: str,
+        wave_no: int,
+        wake_kind: str,
+        status: str,
+        started_at: int,
+        ended_at: int | None = None,
+        updated_at: int | None = None,
+        active_duration_ms: int = 0,
+        total_duration_ms: int = 0,
+        wait_duration_ms: int = 0,
+        hud_gate_duration_ms: int = 0,
+        rounds_started: int = 0,
+        yield_count: int = 0,
+        pause_count: int = 0,
+        action_count: int = 0,
+        noop_count: int = 0,
+        issue_count: int = 0,
+        modules: list[str] | tuple[str, ...] | None = None,
+        payload: Mapping[str, Any] | None = None,
+        allow_bind_epoch: bool = False,
+    ) -> int:
+        return self.wave_logs.upsert_wave_log(
+            account_id,
+            wave_id=wave_id,
+            epoch=epoch,
+            wave_no=wave_no,
+            wake_kind=wake_kind,
+            status=status,
+            started_at=started_at,
+            ended_at=ended_at,
+            updated_at=updated_at,
+            active_duration_ms=active_duration_ms,
+            total_duration_ms=total_duration_ms,
+            wait_duration_ms=wait_duration_ms,
+            hud_gate_duration_ms=hud_gate_duration_ms,
+            rounds_started=rounds_started,
+            yield_count=yield_count,
+            pause_count=pause_count,
+            action_count=action_count,
+            noop_count=noop_count,
+            issue_count=issue_count,
+            modules=modules,
+            payload=payload,
+            allow_bind_epoch=allow_bind_epoch,
+        )
+
+    def query_wave_logs(
+        self,
+        account_id: int,
+        *,
+        direction: str = "older",
+        limit: int = 50,
+        cursor: str | None = None,
+        module: str | None = None,
+        issues_only: bool = False,
+    ) -> dict[str, Any] | None:
+        return self.wave_logs.query_wave_logs(
+            account_id,
+            direction=direction,
+            limit=limit,
+            cursor=cursor,
+            module=module,
+            issues_only=issues_only,
+        )
 
     # --- 域 4：游戏兑换码池与双域隔离台账 ---
 

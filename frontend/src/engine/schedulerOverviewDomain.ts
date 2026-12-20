@@ -4,13 +4,29 @@ import type {
   SchedulerSummaryPayload,
 } from '../types/console'
 import type {
-  SchedulerLedgerFreshness,
+  SchedulerDemandTableRowPayload,
   SchedulerPriorityTier,
   SchedulerSnapshotPayload,
   SchedulerTaskState,
   RuntimeProjectionState,
 } from '../types/logDrawer'
 import { formatCountdownOrFrozen } from './logDrawerDomain'
+
+export interface NormalizedDemandTableItem {
+  item: string
+  quantity: number
+}
+
+export interface NormalizedDemandTableRow {
+  sourceId: string
+  demandSource: string
+  moduleId: string
+  priorityRank: number
+  displayName: string
+  sourceLabel: string
+  items: NormalizedDemandTableItem[]
+  demands: Record<string, number>
+}
 
 export interface NormalizedBootstrapTask {
   taskId: string
@@ -30,7 +46,6 @@ export interface NormalizedSchedulerTask {
   reason: string
   configuredTier: SchedulerPriorityTier | null
   effectiveTier: SchedulerPriorityTier | null
-  inheritedFrom: string | null
   waitSummary: string
   wakeAtMs: number | null
   canPause: boolean
@@ -41,9 +56,9 @@ export interface NormalizedSchedulerSnapshot {
   queueState: SchedulerQueueState
   runningTaskId: string | null
   runningDisplayName: string | null
-  ledgerFreshness: SchedulerLedgerFreshness
   nextWakeAtMs: number | null
   nextWakeKind: SchedulerNextWakeKind
+  moduleDemandTable: NormalizedDemandTableRow[]
   tasks: NormalizedSchedulerTask[]
   bootstrapTasks: NormalizedBootstrapTask[]
 }
@@ -88,6 +103,120 @@ function toCleanStringOrNull(raw: unknown): string | null {
   return s ? s : null
 }
 
+const DEMAND_SOURCE_LABELS: Record<string, string> = {
+  trade: '贸易订单',
+  guild: '联盟募兵',
+  resident: '居民订单',
+  farm: '农田补种',
+  factory: '生产建筑',
+  museum: '博物馆探宝',
+  guildShip: '联盟商船',
+  heroRaid: '红卡订单',
+  weekOrder: '不差钱商人',
+  building: '建筑建造/升级',
+  refugee: '救援难民',
+  petAdvance: '海兽进阶',
+  petFeed: '海兽喂养',
+}
+
+function toNonNegativeInt(raw: unknown, fallback: number): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) return fallback
+  return Math.trunc(raw)
+}
+
+function resolveDemandRowDisplayName(
+  sourceId: string,
+  demandSource: string,
+  taskNameLookup: Map<string, string>
+): string {
+  const fromTask = taskNameLookup.get(sourceId)
+  if (fromTask) return fromTask
+
+  const berthMatch = /^island\.cargo:berth_(\d+)$/.exec(sourceId)
+  if (berthMatch) {
+    return `贸易订单 · ${berthMatch[1]}号泊位`
+  }
+  if (sourceId === 'island.farm:replant' || sourceId === 'farm' || sourceId === 'island.farm') {
+    return '农田补种'
+  }
+  if (sourceId === 'guild.order:recruit' || sourceId === 'guild.order') {
+    return '联盟募兵'
+  }
+  if (sourceId === 'island.resident:deliver' || sourceId === 'island.resident') {
+    return '居民订单'
+  }
+  if (sourceId === 'island.factory:produce' || sourceId === 'island.factory') {
+    return '生产建筑排产'
+  }
+  return DEMAND_SOURCE_LABELS[demandSource] || sourceId
+}
+
+export function formatDemandSourceLabel(demandSource: string): string {
+  const clean = toCleanString(demandSource)
+  if (!clean) return ''
+  return DEMAND_SOURCE_LABELS[clean] || clean
+}
+
+export function formatDemandItemText(item: string, quantity: number): string {
+  const cleanItem = toCleanString(item)
+  const qty = Math.max(0, Math.trunc(Number(quantity) || 0))
+  return `${cleanItem} ×${qty}`
+}
+
+function normalizeDemandTableRows(
+  rawRows: unknown,
+  taskNameLookup: Map<string, string>
+): NormalizedDemandTableRow[] {
+  if (!Array.isArray(rawRows)) return []
+  const indexed: Array<{ order: number; row: NormalizedDemandTableRow }> = []
+
+  for (let i = 0; i < rawRows.length; i++) {
+    const raw = rawRows[i] as Partial<SchedulerDemandTableRowPayload> | null | undefined
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue
+    const sourceId = toCleanString(raw.sourceId)
+    if (!sourceId) continue
+
+    const rawDemands = raw.demands
+    if (!rawDemands || typeof rawDemands !== 'object' || Array.isArray(rawDemands)) continue
+
+    const items: NormalizedDemandTableItem[] = []
+    const demands: Record<string, number> = {}
+    for (const [rawKey, rawQty] of Object.entries(rawDemands)) {
+      const item = toCleanString(rawKey)
+      if (!item) continue
+      if (typeof rawQty !== 'number' || !Number.isFinite(rawQty)) continue
+      const quantity = Math.trunc(rawQty)
+      if (quantity <= 0) continue
+      demands[item] = quantity
+      items.push({ item, quantity })
+    }
+    if (items.length === 0) continue
+
+    const demandSource = toCleanString(raw.demandSource) || sourceId
+    const moduleId = toCleanString(raw.moduleId) || sourceId.split(':')[0] || sourceId
+    const priorityRank = toNonNegativeInt(raw.priorityRank, Number.MAX_SAFE_INTEGER)
+    const displayName = resolveDemandRowDisplayName(sourceId, demandSource, taskNameLookup)
+    const sourceLabel = formatDemandSourceLabel(demandSource)
+
+    indexed.push({
+      order: i,
+      row: {
+        sourceId,
+        demandSource,
+        moduleId,
+        priorityRank,
+        displayName,
+        sourceLabel,
+        items,
+        demands,
+      },
+    })
+  }
+
+  indexed.sort((a, b) => a.row.priorityRank - b.row.priorityRank || a.order - b.order)
+  return indexed.map((entry) => entry.row)
+}
+
 export function normalizeSchedulerSnapshot(raw: unknown): NormalizedSchedulerSnapshot | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return null
@@ -95,6 +224,8 @@ export function normalizeSchedulerSnapshot(raw: unknown): NormalizedSchedulerSna
   const obj = raw as SchedulerSnapshotPayload & Record<string, unknown>
   const rawTasks = Array.isArray(obj.tasks) ? obj.tasks : []
   const rawBootstraps = Array.isArray(obj.bootstrapTasks) ? obj.bootstrapTasks : []
+
+  const taskNameLookup = new Map<string, string>()
 
   const tasks: NormalizedSchedulerTask[] = []
   for (const item of rawTasks) {
@@ -104,17 +235,18 @@ export function normalizeSchedulerSnapshot(raw: unknown): NormalizedSchedulerSna
     const state = toTaskState(item.state)
     if (state === null) continue
     const groupId = toCleanString(item.groupId) || taskId
+    const displayName = toCleanString(item.displayName) || taskId
     const configuredTier = toTier(item.configuredTier)
     const effectiveTier = toTier(item.effectiveTier) ?? configuredTier
+    taskNameLookup.set(taskId, displayName)
     tasks.push({
       taskId,
       groupId,
-      displayName: toCleanString(item.displayName) || taskId,
+      displayName,
       state,
       reason: toCleanString(item.reason),
       configuredTier,
       effectiveTier,
-      inheritedFrom: toCleanStringOrNull(item.inheritedFrom),
       waitSummary: toCleanString(item.waitSummary),
       wakeAtMs: toPositiveMsOrNull(item.wakeAtMs),
       canPause: item.canPause !== false,
@@ -129,9 +261,11 @@ export function normalizeSchedulerSnapshot(raw: unknown): NormalizedSchedulerSna
     if (!taskId) continue
     const state = toTaskState(item.state)
     if (state === null) continue
+    const displayName = toCleanString(item.displayName) || taskId
+    taskNameLookup.set(taskId, displayName)
     bootstrapTasks.push({
       taskId,
-      displayName: toCleanString(item.displayName) || taskId,
+      displayName,
       state,
       reason: toCleanString(item.reason),
       waitSummary: toCleanString(item.waitSummary),
@@ -140,17 +274,15 @@ export function normalizeSchedulerSnapshot(raw: unknown): NormalizedSchedulerSna
     })
   }
 
-  const rawFreshness = toCleanString(obj.ledgerFreshness)
-  const ledgerFreshness: SchedulerLedgerFreshness =
-    rawFreshness === 'fresh' ? 'fresh' : 'stale'
+  const moduleDemandTable = normalizeDemandTableRows(obj.moduleDemandTable, taskNameLookup)
 
   return {
     queueState: toQueueState(obj.queueState),
     runningTaskId: toCleanStringOrNull(obj.runningTaskId),
     runningDisplayName: toCleanStringOrNull(obj.runningDisplayName),
-    ledgerFreshness,
     nextWakeAtMs: toPositiveMsOrNull(obj.nextWakeAtMs),
     nextWakeKind: toCleanStringOrNull(obj.nextWakeKind),
+    moduleDemandTable,
     tasks,
     bootstrapTasks,
   }
@@ -173,15 +305,6 @@ export function formatQueueStateBadge(queueState: SchedulerQueueState | string):
   }
 }
 
-export function formatLedgerFreshnessBadge(
-  freshness: SchedulerLedgerFreshness | string
-): BadgeDisplay {
-  if (freshness === 'fresh') {
-    return { label: '账本已同步', color: 'success' }
-  }
-  return { label: '待建账同步', color: 'default' }
-}
-
 export function formatTaskStateBadge(
   state: SchedulerTaskState | string,
   reason = ''
@@ -195,10 +318,10 @@ export function formatTaskStateBadge(
       if (reason === 'waiting_schedule') {
         return { label: '定时等待', color: 'cyan' }
       }
-      if (reason === 'waiting_resource') {
-        return { label: '等待物资', color: 'gold' }
+      if (reason === 'waiting_fact') {
+        return { label: '等待前置事实', color: 'gold' }
       }
-      return { label: '阻塞等待', color: 'gold' }
+      return { label: '阻塞等待', color: 'default' }
     case 'suspended':
       if (reason === 'manual_paused') {
         return { label: '任务暂停', color: 'orange' }
@@ -218,12 +341,6 @@ export function formatTaskStateBadge(
     default:
       return { label: '未知状态', color: 'default' }
   }
-}
-
-export function formatPriorityInheritanceTag(inheritedFrom: string | null | undefined): string | null {
-  const clean = toCleanString(inheritedFrom)
-  if (!clean) return null
-  return clean.startsWith('继承自：') ? clean : `继承自：${clean}`
 }
 
 export interface TaskWaitDisplay {

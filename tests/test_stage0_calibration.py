@@ -211,12 +211,7 @@ async def test_stage0_calibrates_fixed_reduction_once_per_shanghai_day_and_recal
     projection = project_scheduling_config({}, module_registry=registry)
 
     async def _run_basic_round() -> Any:
-        ledger = SharedResourceLedger(
-            registry=registry,
-            projection=projection,
-            desired_config={},
-            degradation=safety.degradation,
-        )
+        ledger = SharedResourceLedger()
         sched = TaskScheduler(
             registry=registry,
             ledger=ledger,

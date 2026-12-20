@@ -193,17 +193,19 @@ async def _run_modular_stage4(
     s02: Stage0To2Result,
     s3: Stage3Result,
 ) -> CycleContext:
+    from backend.engine.core.demand_table import ModuleDemandTable
+
     farm_mod = IslandFarmModule()
     factory_mod = IslandFactoryModule()
     seed_mod = DemandSeedModule()
     registry = ModuleRegistry([farm_mod, factory_mod, seed_mod])
     projection = project_scheduling_config(cfg, module_registry=registry)
-    ledger = SharedResourceLedger(
+    demand_table = ModuleDemandTable(
         registry=registry,
-        projection=projection,
-        desired_config=cfg,
-        degradation=safety.degradation,
+        epoch=safety.epoch,
+        day_key=s02.day_key,
     )
+    ledger = SharedResourceLedger()
     ctx = CycleContext(
         account_id=account_id,
         epoch=safety.epoch,
@@ -216,6 +218,7 @@ async def _run_modular_stage4(
         registered_module_ids=frozenset(registry.module_ids),
     )
     ctx.ledger = ledger
+    ctx.demand_table = demand_table
     fact_store = FactStore.with_builtin_providers(
         day_key=s02.day_key,
         epoch=safety.epoch,
@@ -260,13 +263,16 @@ async def _run_modular_stage4(
     stock_map = dict(s3.updated_stock)
     in_prog_map = dict(s02.stage1.in_progress)
     eff_instant = set(s02.predicted_instant_items) | set(s02.observed_instant_items)
+    from backend.engine.core.demand_table import ModuleDemandTable
+
+    demand_table = ModuleDemandTable(registry=registry, epoch=safety.epoch)
+    ctx.demand_table = demand_table
     ledger.set_inventory_snapshot(
         stock=stock_map,
         in_progress=in_prog_map,
         free_slots_by_building=dict(s02.stage1.free_slots_by_building),
         effective_instant_items=eff_instant,
     )
-    ledger.mark_fresh()
     seed_demands: dict[str, int] = {}
     for item, gap in s02.stage2.instant_craft_gaps.items():
         if gap > 0:
@@ -286,8 +292,7 @@ async def _run_modular_stage4(
                 + int(crop_gap.net_gap)
             )
     if seed_demands:
-        seed_mod.seed(ledger, seed_demands)
-    ledger.recompute()
+        seed_mod.seed(demand_table, seed_demands)
     if projection.farm.enabled and projection.farm.planting_enabled:
         await run_module_task_unit(farm_mod, "island.farm:replant", ctx)
     if projection.factory.enabled and projection.factory.produce_enabled:

@@ -43,6 +43,7 @@ export default defineConfig({
         path.resolve(__dirname, 'src/__tests__/tradePortCardUi.test.ts'),
         path.resolve(__dirname, 'src/__tests__/worldOverviewSectionUi.test.ts'),
         path.resolve(__dirname, 'src/__tests__/configFieldControlLockedSwitch.test.ts'),
+        path.resolve(__dirname, 'src/__tests__/waveLogPanel.test.ts'),
       ],
     },
   },

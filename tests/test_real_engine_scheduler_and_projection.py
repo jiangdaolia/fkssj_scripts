@@ -475,7 +475,7 @@ def test_slice1_native_10_module_projection_role_card_degradation_alert_and_even
         observed_at_ms=now_ms,
     )
     fact_store.set_fact(FACT_HUD_BASIC_MATERIALS, dict(s3.material_statuses), scope=FactScope.WAVE, observed_at_ms=now_ms)
-    ledger = SharedResourceLedger(registry=registry, projection=proj, desired_config=cfg)
+    ledger = SharedResourceLedger()
     ledger.set_inventory_snapshot(
         stock=dict(s1.stock),
         in_progress=dict(s1.in_progress),
@@ -1930,12 +1930,7 @@ async def test_foreground_retry_human_priority_wake_breaker_and_zero_redundant_r
                 proj_basic = project_scheduling_config(
                     session.desired_config, module_registry=reg_basic
                 )
-                ledger_basic = SharedResourceLedger(
-                    registry=reg_basic,
-                    projection=proj_basic,
-                    desired_config=session.desired_config,
-                    degradation=session.safety.degradation,
-                )
+                ledger_basic = SharedResourceLedger()
                 sched_basic = TaskScheduler(registry=reg_basic, ledger=ledger_basic)
 
                 async def _run_basic_guarded(_attempt: int) -> CycleContext:

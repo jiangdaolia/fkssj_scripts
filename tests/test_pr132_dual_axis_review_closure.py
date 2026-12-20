@@ -132,12 +132,11 @@ def test_spec4_dynamic_seed_stock_cap_propagates_to_idle_farm_crop_gaps() -> Non
     assert "小麦" not in plan_custom_down.idle_farm_crop_gaps
     assert "玉米" not in plan_custom_down.idle_farm_crop_gaps
 
-    # 3. SharedResourceLedger 同步动态 seed_stock_cap 后立即刷新 idle_farm_crop_gaps
-    reg = build_default_module_registry()
-    ledger = SharedResourceLedger(registry=reg, projection=proj_auto, desired_config=cfg_auto)
+    # 3. SharedResourceLedger 仅记录实测动态 seed_stock_cap，不再绑定旧 DAG gap_plan
+    ledger = SharedResourceLedger()
     ledger.set_inventory_snapshot(stock={"小麦": 250}, seed_stock_cap=60)
-    assert ledger.gap_plan is not None
-    assert ledger.gap_plan.idle_farm_crop_gaps["小麦"].net_gap == 50
+    assert ledger.seed_stock_cap == 60
+    assert not hasattr(ledger, "gap_plan")
 
 
 def test_spec4_produce_seed_factory_tier2_uses_live_seed_stock_cap_60() -> None:
@@ -420,10 +419,9 @@ def test_spec6_idle_missing_seeds_never_promoted_to_rigid_in_farm_replant() -> N
         )
     )
     assert rep.ok is True
-    # 绝不向共享账本提交空闲缺种为刚性请求，避免升格至第一层 rigid
-    assert harness.ledger.has_active_declaration("island.farm:replant") is False
-    assert harness.ledger.gap_plan is not None
-    assert harness.ledger.gap_plan.factory_gaps_by_building.get("选种厂", {}) == {}
+    # 绝不向旧共享账本提交任何请求（旧接口已退役）
+    assert not hasattr(harness.ledger, "has_active_declaration")
+    assert not hasattr(harness.ledger, "gap_plan")
 
 
 # ===========================================================================
@@ -922,15 +920,20 @@ def test_standards3_oasis_ocr_preserves_high_priority_reservation() -> None:
     harness.bundle.raw_input.click = _click  # type: ignore[method-assign]
     harness.bundle.ocr._resolver = _ocr
 
-    # 高优贸易泊位预留 2000 绿洲原种；物理总库存 3000 -> 自由库存仅 1000（不足小麦种子 1700）
-    harness.ledger.set_inventory_snapshot(stock={"绿洲原种": 3000, "小麦种子": 0})
-    harness.ledger.set_task_demands(
+    # ADR-0027 / Issue #204：已废除数字库存预留扣减，且绿洲原种属于受限原种（restricted_raw）
+    # 严格排除在按表礼让禁耗品之外；OCR 读到物理绿洲原种 3000 >= 小麦种子所需 1700 时，
+    # 选种厂应直接使用物理库存正常排入 1 槽小麦种子，无数字预留双扣阻断。
+    from backend.engine.core.demand_table import ModuleDemandTable
+
+    demand_table = ModuleDemandTable()
+    demand_table.set_demands(
         "island.cargo:berth_1",
         {"绿洲原种": 2000},
-        establishes_reservation=True,
+        demand_source="trade",
+        module_id="island.cargo",
     )
-    assert harness.ledger.gap_plan is not None
-    assert harness.ledger.gap_plan.total_reserved.get("绿洲原种") == 2000
+    harness.ctx.demand_table = demand_table
+    harness.ledger.set_inventory_snapshot(stock={"绿洲原种": 3000, "小麦种子": 0})
 
     sf_snap = FactoryBuildingSnapshot(
         official_name="选种厂",
@@ -965,8 +968,8 @@ def test_standards3_oasis_ocr_preserves_high_priority_reservation() -> None:
         )
     )
     out = harness.ctx.get_module_output("island.factory:produce")
-    # 绝不能因 OCR 读到原始 3000 而覆盖自由库存 1000 挪用预留！
-    assert out["seed_factory_queued"] == {}
+    assert out["seed_factory_queued"] == {"小麦种子": 1}
+    assert harness.ledger.stock["绿洲原种"] == 1300
 
 
 def test_standards3_explicit_dry_run_attribute_and_single_strip_seed_suffix() -> None:
@@ -983,7 +986,7 @@ def test_standards3_explicit_dry_run_attribute_and_single_strip_seed_suffix() ->
 
 
 def test_spec6_farm_replant_idle_shortage_defers_to_factory_tier2_without_entering_seed_factory() -> None:
-    """农田遇空闲缺种时绝不把空闲缺种升格为刚性资源请求，且绝不跨界进出选种厂；交由工厂模块选种厂第二层均衡喂田。"""
+    """农田遇空闲缺种时绝不向旧账本发资源请求、绝不进入 waiting_resource、绝不跨界进出选种厂，而是写入模块需求表独立 farm 行（排在 factory 之前）。"""
     cfg = _base_cfg()
     cfg["island"]["factory"]["enabled"] = True
     cfg["island"]["factory"]["produce"] = True
@@ -1025,8 +1028,13 @@ def test_spec6_farm_replant_idle_shortage_defers_to_factory_tier2_without_enteri
     assert rep.ok is True
     out = harness.ctx.get_module_output("island.farm:replant")
     assert out.seed_factory_queued == {}
-    assert out.skipped_reason == "idle_seed_shortage_deferred_to_tier2"
-    assert harness.ledger.has_active_declaration("island.farm:replant") is False
+    assert out.skipped_reason == "seed_demand_recorded"
+    assert not hasattr(harness.ledger, "has_active_declaration")
+    assert harness.demand_table is not None
+    farm_entry = harness.demand_table.get_entry("island.farm:replant")
+    assert farm_entry is not None
+    assert farm_entry.demand_source == "farm"
+    assert farm_entry.demands == {"玉米种子": 1, "小麦种子": 1}
     assert not harness.bundle.raw_input.clicks
 
 

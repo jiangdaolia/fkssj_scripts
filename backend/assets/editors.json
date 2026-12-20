@@ -590,7 +590,7 @@
     {
       "path": "basic.taskPriorities",
       "source": [
-        "ADR-0012",
+        "ADR-0027",
         "TaskScheduler"
       ],
       "schema": {
@@ -640,21 +640,21 @@
           "defaultTier": "P1",
           "defaultOrder": 30,
           "demandSource": "resident",
-          "description": "基地订单板交付居民需求（非预留源，仅消耗扣除高优预留后的自由库存）"
+          "description": "基地订单板交付居民订单，缺料时覆盖登记模块需求表并按表礼让更高优先级模块所需物资"
         },
         {
           "id": "island.farm:replant",
           "label": "农田补种",
           "defaultTier": "P3",
           "defaultOrder": 100,
-          "description": "按需求/自定义/自动模式补种空地，承接高优订单缺口时经优先级继承抬升至 P1"
+          "description": "模块独立循环按模块需求表/自定义/自动模式补种农作物，缺作物种子时登记农田需求供选种厂按表制种"
         },
         {
           "id": "island.factory:produce",
           "label": "生产建筑排产",
           "defaultTier": "P2",
           "defaultOrder": 20,
-          "description": "执行刚性秒产/长耗时排产与空闲囤货，承接高优缺口时经优先级继承抬升至 P1"
+          "description": "模块独立循环按模块需求表优先级排产与闲时补库；空厂秒产补满豁免礼让，非秒产排产与闲时补库主动礼让高优模块物资"
         },
         {
           "id": "battle.trial:sweep",
@@ -724,21 +724,21 @@
           "label": "拾荒主动补采",
           "defaultTier": "P3",
           "defaultOrder": 70,
-          "description": "有刚性原料缺口时经优先级继承抬升至 P1，无缺口时临近静止按 P3 末尾兜底补满"
+          "description": "生产建筑作业后若木材、塑料或碎布低于八成库存，触发拾荒低水位补采至满仓或受限撤回"
         },
         {
           "id": "island.gather.fishing:collect",
           "label": "钓鱼主动补采",
           "defaultTier": "P3",
           "defaultOrder": 80,
-          "description": "有刚性鱼类缺口时经优先级继承抬升至 P1，无缺口时临近静止按 P3 末尾兜底补满"
+          "description": "生产建筑作业后若鱼类低于八成库存，触发钓鱼低水位补采至满仓或受限撤回"
         },
         {
           "id": "island.gather.diving:collect",
           "label": "潜水主动补采",
           "defaultTier": "P3",
           "defaultOrder": 90,
-          "description": "有深海原料缺口时经优先级继承抬升至 P1，无缺口时临近静止按 P3 末尾兜底补满"
+          "description": "生产建筑作业后若废金属、玻璃或海藻低于八成库存，触发潜水低水位补采至满仓、耗氧或受限撤回"
         },
         {
           "id": "welfare.adShop:claim",

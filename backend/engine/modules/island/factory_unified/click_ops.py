@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
 from backend.engine.core.context import TaskExecutionContext
 from backend.engine.core.contracts import ActionEvidence
-from backend.engine.factory_production_planner import DEFAULT_QUEUE_CAPACITY
+from backend.engine.factory_production_planner import (
+    DEFAULT_QUEUE_CAPACITY,
+    has_forbidden_ingredient,
+)
 from backend.engine.factory_progress_bridge import persist_factory_progress_state
 from backend.engine.factory_progress_ledger import (
     AccountFactoryProgressState,
@@ -54,7 +57,7 @@ ClickOutcome = Literal[
     "stock_cap",
     "shortage_modal",
     "shortage",
-    "reserved_yield",
+    "priority_yield",
     "already_satisfied",
     "no_change",
     "preempted",
@@ -467,7 +470,7 @@ class _SingleClickAttemptResult:
     early_outcome: Literal[
         "shortage_modal",
         "shortage",
-        "reserved_yield",
+        "priority_yield",
         "queue_full",
         "stock_cap",
         "already_satisfied",
@@ -522,15 +525,15 @@ def _select_validate_and_click_produce_once(
     scroll_state: dict[str, bool],
     already_selected: bool,
     raw_inventory: dict[str, int],
-    reserved_inventory: Mapping[str, int],
+    forbidden_ingredients: Collection[str] = (),
     live_calibrated_items: set[str],
 ) -> _SingleClickAttemptResult:
-    """共享单次选格 -> 详情卡真值同步 -> 预留礼让校验 -> 点击生产 -> 首帧读数 helper。
+    """共享单次选格 -> 详情卡真值同步 -> 按表品名级礼让校验 -> 点击生产 -> 首帧读数 helper。
 
     严格区分：
     - 真实游戏弹出缺料弹窗 -> `"shortage_modal"`；
-    - 详情卡物理原料不足 -> `"shortage"`；
-    - 物理原料充足但高优库存预留礼让后自由库存不足 -> `"reserved_yield"`（绝不伪造缺料弹窗）。
+    - 非秒产所需原料命中严格高于当前目标优先级的高优模块禁耗品 -> `"priority_yield"`（绝不点产、绝不伪造缺料弹窗）；
+    - 详情卡物理原料不足 -> `"shortage"`。
     """
     fac = _fac_module()
 
@@ -553,6 +556,11 @@ def _select_validate_and_click_produce_once(
     pre_obs_stock, _pre_ings, _pre_cap = _read_detail_card_truth(
         ctx, detail_frame, node, state=state, raw_inventory=raw_inventory
     )
+    if forbidden_ingredients and has_forbidden_ingredient(node, forbidden_ingredients):
+        return _SingleClickAttemptResult(
+            early_outcome="priority_yield", frame=detail_frame
+        )
+
     gate = fac.check_recipe_detail_precondition(
         ctx,
         detail_frame,
@@ -565,18 +573,13 @@ def _select_validate_and_click_produce_once(
     if gate in ("already_satisfied", "stock_cap", "shortage"):
         return _SingleClickAttemptResult(early_outcome=gate, frame=detail_frame)
 
-    # 详情卡真值同步后再次核对物理库存与自由可用库存（分离预留礼让与真实缺料）
+    # 详情卡真值同步后再次核对物理总库存是否足够造 1 件
     for ing_name, req_qty in node.ingredients:
         if req_qty <= 0:
             continue
         raw_avail = raw_inventory.get(ing_name, 0)
         if raw_avail < int(req_qty):
             return _SingleClickAttemptResult(early_outcome="shortage", frame=detail_frame)
-        free_avail = max(0, raw_avail - reserved_inventory.get(ing_name, 0))
-        if free_avail < int(req_qty):
-            return _SingleClickAttemptResult(
-                early_outcome="reserved_yield", frame=detail_frame
-            )
 
     pre_detail_qty, pre_detail_fracs = fac._extract_detail_fingerprint_fac(
         ctx, detail_frame
@@ -669,7 +672,7 @@ def _click_and_probe_slot1_unknown(
     scroll_state: dict[str, bool],
     already_selected: bool,
     raw_inventory: dict[str, int],
-    reserved_inventory: Mapping[str, int],
+    forbidden_ingredients: Collection[str] = (),
     live_calibrated_items: set[str],
     probe_timeout_s: float = DEFAULT_SLOT1_NON_INSTANT_PROBE_S,
     poll_interval_s: float = DEFAULT_SLOT1_PROBE_POLL_S,
@@ -699,7 +702,7 @@ def _click_and_probe_slot1_unknown(
         scroll_state=scroll_state,
         already_selected=already_selected,
         raw_inventory=raw_inventory,
-        reserved_inventory=reserved_inventory,
+        forbidden_ingredients=forbidden_ingredients,
         live_calibrated_items=live_calibrated_items,
     )
     if attempt.early_outcome is not None:
@@ -882,7 +885,7 @@ def _click_queue_single_no_probe(
     scroll_state: dict[str, bool],
     already_selected: bool,
     raw_inventory: dict[str, int],
-    reserved_inventory: Mapping[str, int],
+    forbidden_ingredients: Collection[str] = (),
     live_calibrated_items: set[str],
     allow_instant_promotion: bool = False,
 ) -> tuple[
@@ -904,7 +907,7 @@ def _click_queue_single_no_probe(
         scroll_state=scroll_state,
         already_selected=already_selected,
         raw_inventory=raw_inventory,
-        reserved_inventory=reserved_inventory,
+        forbidden_ingredients=forbidden_ingredients,
         live_calibrated_items=live_calibrated_items,
     )
     if attempt.early_outcome is not None:

@@ -1,4 +1,4 @@
-"""基地农作物收割与三模式精准混种/同种全扫补种模块（`island.farm`，ADR-0014 / ADR-0017）。
+"""基地农作物收割与三模式精准混种/同种全扫补种模块（`island.farm`，ADR-0014 / ADR-0017 / ADR-0027）。
 
 独立职责：
 1. 前置收割（`island.farm:harvest`）：经共享入口（装备厂视口复位 + 农田居中平移 +
@@ -9,8 +9,13 @@
 2. 农田补种（`island.farm:replant`，默认 `P3`）：
    - 与选种厂彻底解耦：农田绝不直接进出或操作选种厂（选种厂 100% 归口 `island.factory` 统一管理）；
      同波次 `FactStore` 已有新鲜 `FACT_FACTORY_SNAPSHOT` 时零点击复用选种厂实时种子库存、动态 `stock_cap`
-     与已解锁列表；否则直接依赖空地 3×6 种子托盘实测余量与共享账本已持久化 `seed_stock_cap`（回退 250），
-     刚性缺种统一登记为共享账本 `ResourceRequest` 交由 `island.factory` 排产衔接；
+     与已解锁列表；否则直接依赖空地 3×6 种子托盘实测余量与缓存的 `seed_stock_cap`（回退 250）；
+   - 直接消费**模块需求表**（`ModuleDemandTable`）：在农田内部经 `compute_priority_deducted_demands`
+     按配方表将表内直接**农作物**需求与成品多级配方展开出的上游**农作物**需求合并，
+     按 `demandPriority` 顺位结合物理库存与在田生长量优先播种；
+   - 缺**作物种子**彻底去阻塞化：不再提交旧资源请求或返回 `waiting_resource`，改为将所需**作物种子**
+     总需量覆盖写入**模块需求表**独立 `farm` 来源行（默认排在 `factory` 之前供选种厂优先制种；
+     不再缺种或空地播满时自动清空），按农田自身**模块独立循环**结束本轮；
    - 复用纯领域规划器 `plan_farm_replant` 执行 `demand` / `custom` / `automatic` 三模式规划、
      双判满仓停种（动态上限 `stock_cap × 5` 或左上角红条任一命中即停）与在田生长抵扣；
    - 多品种混种或少量补差走逐块精准拖拽（3×6 托盘安全偏移 + 翻页 → `FARM_SELECTED_PLOT_CENTER_PT`
@@ -58,6 +63,11 @@ from backend.engine.farm_replant_planner import (
     plan_farm_replant,
 )
 from backend.engine.mock_engine import format_shanghai_datetime
+from backend.engine.modules.island._farm_demand import (
+    compute_farm_crop_demands_from_table as _compute_farm_crop_demands_from_table,
+    extract_physical_stock_farm as _extract_physical_stock_farm,
+    sync_farm_seed_demands_to_table as _sync_farm_seed_demands_to_table,
+)
 from backend.engine.modules.island._farm_grid import (
     FARM_MAX_COLUMNS,
     FARM_NEIGHBOR_NW_PT,
@@ -126,7 +136,6 @@ from backend.engine.modules.island._supply_helpers import (
     SHORTAGE_MODAL_CLOSE_X_PT,
     capture_frame,
     click_verified_modal_control,
-    extract_free_working_stock,
     format_shanghai_hhmmss,
     live_now_ms,
     ocr_roi,
@@ -152,7 +161,9 @@ from backend.engine.recipe_dag import (
     DEFAULT_NATIVE_STOCK_CAP,
 )
 from backend.engine.safety_runtime import DegradedBuildingRecord
-from backend.engine.scheduling_projector import project_scheduling_config
+from backend.engine.scheduling_projector import (
+    project_scheduling_config,
+)
 from backend.vision.ports import CapturedFrame, OcrLine
 
 FACT_FARM_PLOTS: str = "island.farm:plots"
@@ -347,26 +358,6 @@ def _ensure_farm_camera_pan(ctx: TaskExecutionContext | CycleContext) -> None:
 def _invalidate_farm_camera_state(ctx: TaskExecutionContext | CycleContext) -> None:
     ctx.set_module_output(_STAGE1_CAMERA_RESET_KEY, False)
     ctx.set_module_output(_FARM_CAMERA_PAN_DONE_KEY, False)
-
-
-def _extract_free_working_stock_farm(
-    ctx: TaskExecutionContext | CycleContext,
-) -> dict[str, int]:
-    if ctx.ledger is not None:
-        stock_map = dict(ctx.ledger.stock)
-        reserved_map = (
-            dict(ctx.ledger.gap_plan.total_reserved)
-            if ctx.ledger.gap_plan is not None
-            else {}
-        )
-        return {
-            str(k): max(0, int(stock_map.get(k, 0)) - int(reserved_map.get(k, 0)))
-            for k in (set(stock_map.keys()) | set(reserved_map.keys()))
-        }
-    legacy = _legacy_ctx(ctx)
-    if legacy is not None:
-        return extract_free_working_stock(legacy)
-    return {}
 
 
 async def _persist_farm_plots(
@@ -2319,44 +2310,7 @@ class FarmHarvestTask(BaseAutonomousTask):
             dict(raw_fresh_meta) if isinstance(raw_fresh_meta, Mapping) else {}
         )
 
-        def _has_potential_in_place_target() -> bool:
-            if not in_place_replant_enabled or in_place_no_change_limit_hit:
-                return False
-            if farm_cfg.plant_mode == "automatic":
-                return True
-            if farm_cfg.plant_mode == "custom":
-                return bool(farm_cfg.active_crop_targets)
-            return bool(
-                ctx.ledger is not None
-                and ctx.ledger.gap_plan is not None
-                and ctx.ledger.gap_plan.farm_crop_gaps
-            )
-
-        def _build_in_place_single_plot_plan() -> FarmReplantPlan:
-            working_stock = _extract_free_working_stock_farm(ctx)
-            ledger_stock = dict(ctx.ledger.stock) if ctx.ledger is not None else {}
-            eff_seeds: dict[str, int] = {}
-            for crop_name in CANONICAL_CROP_ORDER:
-                s_name = f"{crop_name}种子"
-                if s_name in out_of_seed_items:
-                    eff_seeds[s_name] = 0
-                elif ctx.ledger is None and s_name in seed_stock:
-                    eff_seeds[s_name] = max(0, int(seed_stock[s_name]))
-                elif s_name in working_stock or s_name in ledger_stock:
-                    eff_seeds[s_name] = max(0, int(working_stock.get(s_name, 0)))
-                elif s_name in seed_stock:
-                    eff_seeds[s_name] = max(0, int(seed_stock[s_name]))
-                elif s_name in fact_seed_stock:
-                    eff_seeds[s_name] = max(0, int(fact_seed_stock[s_name]))
-
-            free_crops: dict[str, int] = dict(crop_stock)
-            raw_crops: dict[str, int] = dict(crop_stock)
-            for crop_name in CANONICAL_CROP_ORDER:
-                if crop_name in working_stock:
-                    free_crops[crop_name] = max(0, int(working_stock[crop_name]))
-                if crop_name in ledger_stock:
-                    raw_crops[crop_name] = max(0, int(ledger_stock[crop_name]))
-
+        def _compute_in_place_growing_yield() -> dict[str, int]:
             obs_growing = lattice.growing_yield_by_crop(yield_per_plot)
             cur_growing: dict[str, int] = {}
             for c_k in (
@@ -2368,17 +2322,53 @@ class FarmHarvestTask(BaseAutonomousTask):
                     int(persisted_prior_growing.get(c_k, 0)),
                     int(obs_growing.get(c_k, 0)),
                 )
-                cur_growing[c_k] = base_g + int(planted_by_crop_pass1.get(c_k, 0)) * yield_per_plot
+                cur_growing[c_k] = (
+                    base_g + int(planted_by_crop_pass1.get(c_k, 0)) * yield_per_plot
+                )
+            return cur_growing
 
-            rigid_gaps = (
-                dict(ctx.ledger.gap_plan.farm_crop_gaps)
-                if (ctx.ledger is not None and ctx.ledger.gap_plan is not None)
-                else {}
+        def _has_potential_in_place_target() -> bool:
+            if not in_place_replant_enabled or in_place_no_change_limit_hit:
+                return False
+            if farm_cfg.plant_mode == "automatic":
+                return True
+            if farm_cfg.plant_mode == "custom":
+                return bool(farm_cfg.active_crop_targets)
+            rigid_gaps, _ = _compute_farm_crop_demands_from_table(
+                ctx,
+                proj,
+                crop_stock=crop_stock,
+                growing_yield=_compute_in_place_growing_yield(),
+                yield_per_plot=yield_per_plot,
             )
-            item_rank = (
-                dict(ctx.ledger.gap_plan.item_best_source_rank)
-                if (ctx.ledger is not None and ctx.ledger.gap_plan is not None)
-                else {}
+            return bool(rigid_gaps)
+
+        def _build_in_place_single_plot_plan() -> FarmReplantPlan:
+            physical_stock = _extract_physical_stock_farm(ctx)
+            eff_seeds: dict[str, int] = {}
+            for crop_name in CANONICAL_CROP_ORDER:
+                s_name = f"{crop_name}种子"
+                if s_name in out_of_seed_items:
+                    eff_seeds[s_name] = 0
+                elif s_name in physical_stock:
+                    eff_seeds[s_name] = max(0, int(physical_stock[s_name]))
+                elif s_name in seed_stock:
+                    eff_seeds[s_name] = max(0, int(seed_stock[s_name]))
+                elif s_name in fact_seed_stock:
+                    eff_seeds[s_name] = max(0, int(fact_seed_stock[s_name]))
+
+            raw_crops: dict[str, int] = dict(crop_stock)
+            for crop_name in CANONICAL_CROP_ORDER:
+                if crop_name in physical_stock:
+                    raw_crops[crop_name] = max(0, int(physical_stock[crop_name]))
+
+            cur_growing = _compute_in_place_growing_yield()
+            rigid_gaps, item_rank = _compute_farm_crop_demands_from_table(
+                ctx,
+                proj,
+                crop_stock=raw_crops,
+                growing_yield=cur_growing,
+                yield_per_plot=yield_per_plot,
             )
             merged_flags = dict(crop_full_flags)
             for full_c in live_red_full_crops:
@@ -2396,7 +2386,7 @@ class FarmHarvestTask(BaseAutonomousTask):
             return plan_farm_replant(
                 proj,
                 available_empty_plots=1,
-                crop_stock=free_crops,
+                crop_stock=raw_crops,
                 raw_crop_stock=raw_crops,
                 seed_stock=eff_seeds,
                 growing_yield_by_crop=cur_growing,
@@ -3194,8 +3184,7 @@ class FarmReplantTask(BaseAutonomousTask):
             ctx.set_module_output(FARM_WAVE_STATE_KEY, wave_state)
 
         available_empty = max(0, int(wave_state.get("remaining_empty", 0)))
-        working_stock = _extract_free_working_stock_farm(ctx)
-        ledger_stock = dict(ctx.ledger.stock) if ctx.ledger is not None else {}
+        physical_stock = _extract_physical_stock_farm(ctx)
         runtime_state = await _load_farm_runtime_state(ctx)
         existing_plots_raw = dict(runtime_state.get("farmPlots") or {})
 
@@ -3226,15 +3215,15 @@ class FarmReplantTask(BaseAutonomousTask):
             else:
                 wave_state["harvest_released"] = True
 
-        # 隔离自由工作库存与原始物理库存口径（CODING_STANDARDS #2）
+        # ADR-0027：废除数字库存预留，直接以物理总库存作为播种与抵扣口径
         tray_override = dict(live_tray_seed_stock or {})
         seed_stock: dict[str, int] = {}
         for crop_name in CANONICAL_CROP_ORDER:
             s_name = f"{crop_name}种子"
             if ctx.ledger is None and s_name in tray_override:
                 seed_stock[s_name] = max(0, int(tray_override[s_name]))
-            elif s_name in working_stock or s_name in ledger_stock:
-                seed_stock[s_name] = max(0, int(working_stock.get(s_name, 0)))
+            elif s_name in physical_stock:
+                seed_stock[s_name] = max(0, int(physical_stock[s_name]))
             elif s_name in tray_override:
                 seed_stock[s_name] = max(0, int(tray_override[s_name]))
             elif s_name in fact_seed_stock:
@@ -3242,13 +3231,10 @@ class FarmReplantTask(BaseAutonomousTask):
             elif s_name in stage1_farm.seed_stock:
                 seed_stock[s_name] = max(0, int(stage1_farm.seed_stock[s_name]))
 
-        free_crop_stock: dict[str, int] = dict(stage1_farm.crop_stock)
         raw_crop_stock: dict[str, int] = dict(stage1_farm.crop_stock)
         for crop_name in CANONICAL_CROP_ORDER:
-            if crop_name in working_stock:
-                free_crop_stock[crop_name] = max(0, int(working_stock[crop_name]))
-            if crop_name in ledger_stock:
-                raw_crop_stock[crop_name] = max(0, int(ledger_stock[crop_name]))
+            if crop_name in physical_stock:
+                raw_crop_stock[crop_name] = max(0, int(physical_stock[crop_name]))
 
         # 在田生长抵扣：优先合并同波次实测发现的在田生长块数与本地持久化台账（冷启动不再漏扣）
         growing_yield: dict[str, int] = {}
@@ -3265,15 +3251,14 @@ class FarmReplantTask(BaseAutonomousTask):
         for c_name, snap_qty in (stage1_farm.growing_crop_yield_from_ledger or {}).items():
             growing_yield[c_name] = max(int(growing_yield.get(c_name, 0)), int(snap_qty))
 
-        rigid_gaps = (
-            dict(ctx.ledger.gap_plan.farm_crop_gaps)
-            if (ctx.ledger is not None and ctx.ledger.gap_plan is not None)
-            else {}
-        )
-        item_rank = (
-            dict(ctx.ledger.gap_plan.item_best_source_rank)
-            if (ctx.ledger is not None and ctx.ledger.gap_plan is not None)
-            else {}
+        # 直接消费 ModuleDemandTable：在农田内部按配方表合并直接农作物需求与成品上游农作物需求
+        rigid_gaps, item_rank = _compute_farm_crop_demands_from_table(
+            ctx,
+            proj,
+            crop_stock=raw_crop_stock,
+            growing_yield=growing_yield,
+            yield_per_plot=yield_per_plot,
+            released_in_progress_deltas=released_in_progress_deltas,
         )
 
         merged_crop_full_flags = dict(stage1_farm.crop_full_flags)
@@ -3284,7 +3269,7 @@ class FarmReplantTask(BaseAutonomousTask):
         replant_plan: FarmReplantPlan = plan_farm_replant(
             proj,
             available_empty_plots=available_empty,
-            crop_stock=free_crop_stock,
+            crop_stock=raw_crop_stock,
             raw_crop_stock=raw_crop_stock,
             seed_stock=seed_stock,
             growing_yield_by_crop=growing_yield,
@@ -3309,7 +3294,7 @@ class FarmReplantTask(BaseAutonomousTask):
             "removed_plot_ids": removed_plot_ids,
             "released_in_progress_deltas": released_in_progress_deltas,
             "existing_plots_raw": existing_plots_raw,
-            "working_stock": working_stock,
+            "working_stock": physical_stock,
             "yield_per_plot": yield_per_plot,
             "unlocked_seeds": unlocked_seeds,
             "seed_stock_cap": seed_stock_cap,
@@ -3533,13 +3518,14 @@ class FarmReplantTask(BaseAutonomousTask):
 
         # 短路路径 1：无空地（含方案 A 首趟已原地种完全部空地，或实机探查全部田块均在生长中）
         if available_empty <= 0 or all_plots_occupied:
-            if ctx.ledger is not None:
-                if ctx.ledger.has_active_declaration(self.descriptor.task_id):
-                    ctx.ledger.revoke_resource_request(self.descriptor.task_id)
-                if ctx.ledger.gap_plan is not None:
-                    for c_name, c_gap in list(ctx.ledger.gap_plan.farm_crop_gaps.items()):
-                        if c_gap.net_gap > 0:
-                            ctx.ledger.mark_no_progress(item=c_name)
+            _sync_farm_seed_demands_to_table(
+                ctx,
+                task_id=self.descriptor.task_id,
+                missing_seeds={},
+                remaining_empty=0,
+                use_seed_factory_on_shortage=farm_cfg.use_seed_factory_on_shortage,
+                full_crops=full_crops_set,
+            )
 
             init_avail_empty = int(
                 wave_state.get(
@@ -3603,60 +3589,22 @@ class FarmReplantTask(BaseAutonomousTask):
 
             wave_state["replant_runs"] = int(wave_state.get("replant_runs", 0)) + 1
 
-            # 仅在工厂模块启用且允许选种厂按需制种时，为刚性外部请求缺种发非锁仓资源请求进入 waiting_resource；
-            # 空闲水位/满仓缺种严禁升格塞入刚性请求，交由选种厂第二层按农作物存量从低到高均衡喂田。
-            proj_cur = _resolve_projection_farm(ctx)
-            can_wait_seed_factory = bool(
-                farm_cfg.use_seed_factory_on_shortage
-                and proj_cur.factory.seed_factory.farm_on_demand_seed_enabled
+            # ADR-0027：农田缺作物种子彻底去阻塞化，将所需种子总需量覆盖写入模块需求表独立 `farm` 行
+            # （默认排在 `factory` 之前供选种厂按表优先制种），不再发旧资源请求或返回 waiting_resource，
+            # 正常按农田自身独立循环结束本轮。
+            recorded_seed_demands = _sync_farm_seed_demands_to_table(
+                ctx,
+                task_id=self.descriptor.task_id,
+                missing_seeds=missing_seeds,
+                remaining_empty=available_empty,
+                use_seed_factory_on_shortage=farm_cfg.use_seed_factory_on_shortage,
+                full_crops=full_crops_set,
             )
-            if (
-                rigid_missing_seeds
-                and can_wait_seed_factory
-                and ctx.ledger is not None
-            ):
-                wake_bundles = [{s_item: 1} for s_item in rigid_missing_seeds]
-                ctx.ledger.submit_resource_request(
-                    self.descriptor.task_id,
-                    rigid_missing_seeds,
-                    establishes_reservation=False,
-                    wake_bundles=wake_bundles,
-                )
-                wait_summary = ctx.ledger.format_requester_wait_summary(
-                    self.descriptor.task_id
-                ) or (
-                    "等待选种厂补产："
-                    + "、".join(f"{k}×{v}" for k, v in rigid_missing_seeds.items())
-                )
-                res = FarmReplantResult(
-                    enabled=True,
-                    plant_mode=farm_cfg.plant_mode,
-                    available_empty_plots=available_empty,
-                    skipped_reason="waiting_seed_factory",
-                    persisted_farm_plots=existing_plots_raw,
-                    replant_strategy="short_circuit",
-                    seed_factory_mode=seed_factory_mode,
-                    dynamic_crop_cap=dynamic_crop_cap,
-                    full_crops=tuple(sorted(full_crops_set)),
-                    missing_seeds=dict(missing_seeds),
-                )
-                if ctx.get_module_output("island.farm:replant") is None:
-                    ctx.set_module_output("island.farm:replant", res)
-                return TaskExecutionDraft.waiting_resource(
-                    wait_summary=wait_summary,
-                    claimed_made_progress=False,
-                )
-
-            if ctx.ledger is not None:
-                if ctx.ledger.has_active_declaration(self.descriptor.task_id):
-                    ctx.ledger.revoke_resource_request(self.descriptor.task_id)
-                if ctx.ledger.gap_plan is not None:
-                    for c_name, c_gap in list(ctx.ledger.gap_plan.farm_crop_gaps.items()):
-                        if c_gap.net_gap > 0:
-                            ctx.ledger.mark_no_progress(item=c_name)
 
             if all_targets_full:
                 skip_tag = "all_crops_full"
+            elif recorded_seed_demands:
+                skip_tag = "seed_demand_recorded"
             elif idle_missing_seeds and not rigid_missing_seeds:
                 skip_tag = "idle_seed_shortage_deferred_to_tier2"
             else:
@@ -3675,21 +3623,22 @@ class FarmReplantTask(BaseAutonomousTask):
             )
             if ctx.get_module_output("island.farm:replant") is None:
                 ctx.set_module_output("island.farm:replant", res)
-            is_clean_noop = not rigid_missing_seeds
+            if all_targets_full:
+                noop_reason = "全部目标农作物已满仓停种"
+            elif recorded_seed_demands:
+                noop_reason = (
+                    "农田缺作物种子已登记模块需求表（farm 行），等待选种厂按表制种："
+                    + "、".join(f"{k}×{v}" for k, v in recorded_seed_demands.items())
+                )
+            elif idle_missing_seeds and not rigid_missing_seeds:
+                noop_reason = "农田空闲补种缺种，本轮按独立循环结束"
+            else:
+                noop_reason = "农田当前无待补种作物目标"
             return TaskExecutionDraft.completed(
                 finish_scope=FinishScope.CYCLE,
                 claimed_made_progress=False,
-                verified_noop=is_clean_noop,
-                verified_noop_reason=(
-                    "全部目标农作物已满仓停种"
-                    if all_targets_full
-                    else (
-                        "农田空闲补种缺种，交由选种厂第二层均衡喂田"
-                        if (idle_missing_seeds and not rigid_missing_seeds)
-                        else ("农田当前无待补种作物目标" if is_clean_noop else "")
-                    )
-                ),
-                unmet_goal_without_progress=bool(rigid_missing_seeds),
+                verified_noop=True,
+                verified_noop_reason=noop_reason,
             )
 
         # ------------------------------------------------------------------
@@ -3716,6 +3665,14 @@ class FarmReplantTask(BaseAutonomousTask):
         # 实时复筛：仅剔除进场后左上角红条已实时满仓的品种（保留规划内待播至满仓的最后几块）
         plant_plan = [(c, s) for c, s in plant_plan if c not in live_red_full_crops]
         if not plant_plan:
+            _sync_farm_seed_demands_to_table(
+                ctx,
+                task_id=self.descriptor.task_id,
+                missing_seeds=missing_seeds,
+                remaining_empty=available_empty,
+                use_seed_factory_on_shortage=farm_cfg.use_seed_factory_on_shortage,
+                full_crops=full_crops_set,
+            )
             res = FarmReplantResult(
                 enabled=True,
                 plant_mode=farm_cfg.plant_mode,
@@ -4463,41 +4420,15 @@ class FarmReplantTask(BaseAutonomousTask):
             )
 
         remaining_after = int(wave_state.get("remaining_empty", 0))
-        proj_after = _resolve_projection_farm(ctx)
-        if (
-            remaining_after > 0
-            and rigid_missing_seeds
-            and farm_cfg.use_seed_factory_on_shortage
-            and proj_after.factory.seed_factory.farm_on_demand_seed_enabled
-            and ctx.ledger is not None
-        ):
-            wake_bundles = [{s_item: 1} for s_item in rigid_missing_seeds]
-            ctx.ledger.submit_resource_request(
-                self.descriptor.task_id,
-                rigid_missing_seeds,
-                establishes_reservation=False,
-                wake_bundles=wake_bundles,
-            )
-            wait_summary = ctx.ledger.format_requester_wait_summary(
-                self.descriptor.task_id
-            ) or (
-                "等待选种厂补产："
-                + "、".join(f"{k}×{v}" for k, v in rigid_missing_seeds.items())
-            )
-            return TaskExecutionDraft.waiting_resource(
-                wait_summary=wait_summary,
-                claimed_made_progress=bool(planted_records_now or action_evidences),
-                action_evidences=action_evidences,
-                event=event,
-            )
-
-        if ctx.ledger is not None:
-            if ctx.ledger.has_active_declaration(self.descriptor.task_id):
-                ctx.ledger.revoke_resource_request(self.descriptor.task_id)
-            if ctx.ledger.gap_plan is not None:
-                for c_name, c_gap in list(ctx.ledger.gap_plan.farm_crop_gaps.items()):
-                    if c_gap.net_gap > 0:
-                        ctx.ledger.mark_no_progress(item=c_name)
+        _sync_farm_seed_demands_to_table(
+            ctx,
+            task_id=self.descriptor.task_id,
+            missing_seeds=missing_seeds,
+            remaining_empty=remaining_after,
+            use_seed_factory_on_shortage=farm_cfg.use_seed_factory_on_shortage,
+            full_crops=full_crops_set,
+            out_of_seed_items=out_of_seed_items,
+        )
 
         has_progress = bool(planted_records_now or action_evidences)
         return TaskExecutionDraft.completed(

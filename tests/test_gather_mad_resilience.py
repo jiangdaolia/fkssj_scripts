@@ -436,7 +436,7 @@ async def test_salvage_post_retry_full_check_exits_cleanly_without_degradation(
     cfg: dict[str, Any] = {"gather": {"salvage": True}}
     proj = project_scheduling_config(cfg, module_registry=reg)
     safety = SafetyRuntime(ports=bundle.ports, account_id=account_id, epoch="ep-s-full-187", sink=sink)
-    ledger = SharedResourceLedger(registry=reg, projection=proj, desired_config=cfg, degradation=safety.degradation)
+    ledger = SharedResourceLedger()
     sched = TaskScheduler(registry=reg, ledger=ledger)
     ctx = CycleContext(
         account_id=account_id,
@@ -518,14 +518,7 @@ async def _run_single_salvage_cycle(
     from backend.engine.core import ModuleRegistry, SharedResourceLedger, TaskScheduler
 
     reg = ModuleRegistry([module])
-    cfg = dict(ctx.desired_config)
-    proj = ctx.projection
-    ledger = SharedResourceLedger(
-        registry=reg,
-        projection=proj,
-        desired_config=cfg,
-        degradation=safety.degradation,
-    )
+    ledger = SharedResourceLedger()
     ctx.ledger = ledger
     sched = TaskScheduler(registry=reg, ledger=ledger)
     await sched.hydrate(ctx)
