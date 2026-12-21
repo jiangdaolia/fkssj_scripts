@@ -20,8 +20,8 @@
    brew install --cask utm
    ```
 2. 打开 UTM → 新建虚拟机 → 选择 **Virtualize** → **macOS**（Apple Virtualization 后端）。
-3. 按向导下载或选用本机 macOS IPSW 完成系统安装，显示分辨率建议设为 `1440×900` 或以上（确保《疯狂水世界》9:16 画布满足最小像素门禁）。
-4. 在该 VM 的设置 → **Sharing** 中启用目录共享（VirtioFS），添加宿主机本仓库目录（例如 `/Volumes/Disk/dev/fkssj_scripts`）。
+3. 按向导下载或选用本机 macOS IPSW 完成系统安装。**显示设置（关键）**：在 VM 设置 → **Display** 中**必须勾选 HiDPI (Retina)**（约 `226 PPI`），推荐分辨率 **`2880×1800`**（2x 下等效 `1440×900 pt`）并关闭 **Dynamic Resolution**；若保留 Dynamic Resolution，平时切勿将 UTM 窗口缩得过小。1x 非 Retina 低清屏会直接导致工厂角标字模降级逐格点查、工厂标题 OCR 误识与家园双锚点验真失败。
+4. 在该 VM 的设置 → **Sharing** 中启用目录共享（VirtioFS），添加宿主机本仓库目录（例如 `/Volumes/Disk/dev/fkssj_scripts`）。使用 VirtioFS 后 VM 自动与宿主机共享最新代码及 `data/vision-overrides/`（家园自学习热覆盖图标库），无需手动 `git pull`。
 
 ## 3. VM 内一次性初始化与一键启动
 
@@ -33,7 +33,7 @@
 3. **授予系统权限**：
    - 在「系统设置 → 隐私与安全性」中，为 VM 内运行脚本的终端应用授予 **屏幕录制** 与 **辅助功能** 权限。
 4. **一键初始化并启动托管控制台（推荐）**：
-   - 在 VM 终端执行一行命令即可自动完成首次数据迁移（`~/fkssj-data/`）、安装 `uv`、构建独立 `~/fkssj-venv` 并以 `HOST=0.0.0.0` 启动服务、打印宿主机可访问地址：
+   - 在 VM 终端执行一行命令即可自动完成首次数据迁移（`~/fkssj-data/`，含 `console.db`、`options-overrides.json` 与 `runtime_cache/` 工厂进度账本）、安装 `uv`、构建独立 `~/fkssj-venv` 并以 `HOST=0.0.0.0` 启动服务、打印宿主机可访问地址：
    ```bash
    # 按 VM 内 VirtioFS 实际挂载路径调整（通常位于 /Volumes/My Shared Files/ 下）
    "/Volumes/My Shared Files/fkssj_scripts/scripts/vm_bootstrap.sh"
@@ -55,5 +55,5 @@
 ## 4. 日常维护与注意事项
 
 - **单端写入 SQLite**：日常运行时请只在 VM 内启动后端，宿主机仅用浏览器访问，避免双端状态分叉。
-- **代码同步**：宿主机修改 Python 代码后，直接通过 VirtioFS 生效，在 VM 内重跑 `vm_bootstrap.sh` 或 `restart_console.sh` 即可重启加载；若修改了前端代码，先在宿主机执行 `npm --prefix frontend run build` 再重启 VM 内后端。
+- **代码与缓存同步**：采用 VirtioFS 共享目录时，宿主机修改 Python 代码后在 VM 内重跑 `vm_bootstrap.sh` 或 `restart_console.sh` 即可生效（若修改了前端代码，先在宿主机执行 `npm --prefix frontend run build`）；若 VM 使用独立 `git clone` 而非 VirtioFS，除 `git pull` 外还需按需同步宿主机的 `data/runtime_cache/` 与 `data/vision-overrides/`。
 - **宿主机息屏保活**：宿主机插电且未进入深度睡眠时，UTM 后台 VM 可持续运行；如需宿主机锁屏后长挂，可在宿主机终端按需运行 `caffeinate -s` 防止整机休眠。

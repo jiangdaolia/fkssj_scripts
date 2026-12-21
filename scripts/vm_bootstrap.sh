@@ -16,7 +16,7 @@ echo "[vm-bootstrap] VM 虚拟环境: $VM_VENV_DIR"
 
 mkdir -p "$VM_DATA_DIR"
 
-# 1. 首次迁移宿主机已有数据库与词典覆盖（仅当 VM 本地不存在时拷贝，避免覆盖 VM 内新数据）
+# 1. 首次迁移宿主机已有数据库、词典覆盖与工厂进度缓存（仅当 VM 本地不存在时拷贝，避免覆盖 VM 内新数据）
 if [[ ! -f "$VM_DATA_DIR/console.db" && -f "$REPO_DIR/data/console.db" ]]; then
   cp "$REPO_DIR/data/console.db" "$VM_DATA_DIR/console.db"
   echo "[vm-bootstrap] 已首次迁移 console.db -> $VM_DATA_DIR/console.db"
@@ -24,6 +24,21 @@ fi
 if [[ ! -f "$VM_DATA_DIR/options-overrides.json" && -f "$REPO_DIR/data/options-overrides.json" ]]; then
   cp "$REPO_DIR/data/options-overrides.json" "$VM_DATA_DIR/options-overrides.json"
   echo "[vm-bootstrap] 已首次迁移 options-overrides.json -> $VM_DATA_DIR/options-overrides.json"
+fi
+if [[ -d "$REPO_DIR/data/runtime_cache" ]]; then
+  mkdir -p "$VM_DATA_DIR/runtime_cache"
+  migrated_cache=0
+  for src_file in "$REPO_DIR"/data/runtime_cache/*.json; do
+    [[ -f "$src_file" ]] || continue
+    dst_file="$VM_DATA_DIR/runtime_cache/$(basename "$src_file")"
+    if [[ ! -f "$dst_file" ]]; then
+      cp "$src_file" "$dst_file"
+      migrated_cache=$((migrated_cache + 1))
+    fi
+  done
+  if (( migrated_cache > 0 )); then
+    echo "[vm-bootstrap] 已首次迁移 $migrated_cache 份工厂进度缓存 -> $VM_DATA_DIR/runtime_cache/"
+  fi
 fi
 
 # 2. 确保 uv 可用
