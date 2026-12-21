@@ -751,31 +751,17 @@ function formatSecondsAsClock(totalSeconds: number): string {
 
 export function formatCountdownOrFrozen(input: CountdownFormatInput): FormattedCountdown {
   if (!input.targetMs || !Number.isFinite(input.targetMs) || input.targetMs <= 0) {
-    return { text: '--', remainingSeconds: 0, frozen: !input.online }
+    return { text: '--', remainingSeconds: 0, frozen: false }
   }
-  const isFrozen =
-    !input.online ||
-    input.runStatus === 'stopped' ||
-    input.runStatus === 'offline' ||
-    input.runStatus === 'error' ||
-    input.runStatus === 'paused' ||
-    input.runStatus === 'resting'
-
-  const referenceClockMs = isFrozen
-    ? input.snapshotUpdatedAtMs > 0
-      ? input.snapshotUpdatedAtMs
-      : input.targetMs
-    : input.nowMs
 
   const remainingSeconds = Math.max(
     0,
-    Math.floor((input.targetMs - referenceClockMs) / 1000)
+    Math.floor((input.targetMs - input.nowMs) / 1000)
   )
-  const clockStr = formatSecondsAsClock(remainingSeconds)
   return {
-    text: isFrozen ? `${clockStr} (已冻结)` : clockStr,
+    text: formatSecondsAsClock(remainingSeconds),
     remainingSeconds,
-    frozen: isFrozen,
+    frozen: false,
   }
 }
 
@@ -854,7 +840,7 @@ export function deriveOfflineBannerState(params: {
       visible: true,
       kind: 'offline',
       title: `离线最后快照保留中 · 「${params.nickname}」当前已停止托管或未连接`,
-      description: `以下状态卡片保留停机前最后一份已知运行快照（快照时刻：${timeText}），全部卡片倒计时与舰队行军推演已冻结。`,
+      description: `以下状态卡片保留停机前最后一份已知运行快照（快照时刻：${timeText}），舰队行军推演已冻结。`,
     }
   }
 

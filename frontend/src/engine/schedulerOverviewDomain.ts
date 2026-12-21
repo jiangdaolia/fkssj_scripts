@@ -359,7 +359,7 @@ export function formatTaskWaitDisplay(input: {
 }): TaskWaitDisplay {
   const summary = toCleanString(input.waitSummary)
   if (!input.wakeAtMs || !Number.isFinite(input.wakeAtMs) || input.wakeAtMs <= 0) {
-    return { summary, countdownText: null, frozen: !input.online }
+    return { summary, countdownText: null, frozen: false }
   }
   const cd = formatCountdownOrFrozen({
     targetMs: input.wakeAtMs,
@@ -397,7 +397,7 @@ export function formatNextWakeDisplay(input: {
       kindLabel: '',
       countdownText: '--',
       fullText: '',
-      frozen: !input.online,
+      frozen: false,
     }
   }
   const kindLabel =

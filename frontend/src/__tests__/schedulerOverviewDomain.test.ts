@@ -193,7 +193,18 @@ describe('扁平任务调度总览、单任务控制与自适应轮询纯域引�
     expect(waitLive.countdownText).toBe('01:35')
     expect(waitLive.frozen).toBe(false)
 
-    const waitFrozen = formatTaskWaitDisplay({
+    const waitPaused = formatTaskWaitDisplay({
+      waitSummary: 'factory_shortest',
+      wakeAtMs: 1_000_000 + 180_000,
+      nowMs: 1_000_000 + 60_000,
+      snapshotUpdatedAtMs: 1_000_000,
+      online: true,
+      runStatus: 'paused',
+    })
+    expect(waitPaused.frozen).toBe(false)
+    expect(waitPaused.countdownText).toBe('02:00')
+
+    const waitStopped = formatTaskWaitDisplay({
       waitSummary: '货轮返航中',
       wakeAtMs: 1_000_000 + 180_000,
       nowMs: 1_000_000 + 60_000,
@@ -201,8 +212,19 @@ describe('扁平任务调度总览、单任务控制与自适应轮询纯域引�
       online: false,
       runStatus: 'stopped',
     })
-    expect(waitFrozen.frozen).toBe(true)
-    expect(waitFrozen.countdownText).toContain('03:00')
+    expect(waitStopped.frozen).toBe(false)
+    expect(waitStopped.countdownText).toBe('02:00')
+
+    const wakeResting = formatNextWakeDisplay({
+      nextWakeAtMs: 1_000_000 + 360_000,
+      nextWakeKind: 'regular',
+      nowMs: 1_000_000 + 60_000,
+      snapshotUpdatedAtMs: 1_000_000,
+      online: true,
+      runStatus: 'resting',
+    })
+    expect(wakeResting.frozen).toBe(false)
+    expect(wakeResting.countdownText).toBe('05:00')
 
     const wakeRegular = formatNextWakeDisplay({
       nextWakeAtMs: 1_000_000 + 360_000,
