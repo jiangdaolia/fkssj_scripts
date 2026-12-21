@@ -300,25 +300,26 @@ describe('Ticket #32 前端五活跃子态、暂停/继续、409 批量隔离、
     expect(coolingBanner.visible).toBe(true)
     expect(coolingBanner.kind).toBe('cooling')
 
-    // 2. paused 与 error 同样冻结倒计时
-    expect(
-      formatCountdownOrFrozen({
-        targetMs: 2_000_000,
-        nowMs: 1_960_000,
-        snapshotUpdatedAtMs: 1_900_000,
-        online: true,
-        runStatus: 'paused',
-      }).frozen
-    ).toBe(true)
-    expect(
-      formatCountdownOrFrozen({
-        targetMs: 2_000_000,
-        nowMs: 1_960_000,
-        snapshotUpdatedAtMs: 1_900_000,
-        online: false,
-        runStatus: 'error',
-      }).frozen
-    ).toBe(true)
+    // 2. paused / resting / error 下倒计时均不冻结，始终按当前墙钟实时递减
+    const pausedCd = formatCountdownOrFrozen({
+      targetMs: 2_000_000,
+      nowMs: 1_960_000,
+      snapshotUpdatedAtMs: 1_900_000,
+      online: true,
+      runStatus: 'paused',
+    })
+    expect(pausedCd.frozen).toBe(false)
+    expect(pausedCd.text).toBe('00:40')
+
+    const errorCd = formatCountdownOrFrozen({
+      targetMs: 2_000_000,
+      nowMs: 1_960_000,
+      snapshotUpdatedAtMs: 1_900_000,
+      online: false,
+      runStatus: 'error',
+    })
+    expect(errorCd.frozen).toBe(false)
+    expect(errorCd.text).toBe('00:40')
 
     // 3. 卡片右上角状态标签覆盖全部子态
     expect(

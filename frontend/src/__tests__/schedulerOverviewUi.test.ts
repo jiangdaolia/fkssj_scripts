@@ -563,4 +563,55 @@ describe('日志抽屉调度总览、单任务控制与首页简报集成验证'
       expect(text).not.toContain(legacyPhrase)
     }
   })
+
+  it('SchedulerOverviewPanel 在手动暂停/停机状态下独立唤醒倒计时不冻结且随当前时钟实时递减', async () => {
+    const snapAtMs = 1_700_000_000_000
+    const nowMs = snapAtMs + 60_000
+    const root = createMemoryNode('root')
+    const app = memoryRenderer.createApp({
+      render: () =>
+        h(SchedulerOverviewPanel, {
+          scheduler: {
+            queueState: 'quiescent',
+            runningTaskId: null,
+            runningDisplayName: null,
+            nextWakeAtMs: snapAtMs + 300_000,
+            nextWakeKind: 'regular',
+            moduleDemandTable: [],
+            bootstrapTasks: [],
+            tasks: [
+              {
+                taskId: 'island.factory:produce',
+                groupId: 'island.factory:produce',
+                displayName: '工厂排产',
+                state: 'waiting',
+                reason: 'waiting_schedule',
+                configuredTier: 'P2',
+                effectiveTier: 'P2',
+                waitSummary: 'factory_shortest',
+                wakeAtMs: snapAtMs + 300_000,
+                canPause: true,
+                canClearDegraded: false,
+              },
+            ],
+          },
+          nowMs,
+          snapshotUpdatedAtMs: snapAtMs,
+          isStarted: true,
+          online: true,
+          runStatus: 'paused',
+        }),
+    })
+    registerAntStubs(app)
+    app.mount(root)
+    mounted = app
+    await flushMicrotasks()
+
+    const text = collectText(root)
+    expect(text).toContain('工厂排产')
+    expect(text).toContain('factory_shortest')
+    expect(text).toContain('独立唤醒：04:00')
+    expect(text).toContain('常规休眠唤醒：04:00')
+    expect(text).not.toContain('已冻结')
+  })
 })

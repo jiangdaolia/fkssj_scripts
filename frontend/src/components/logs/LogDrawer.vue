@@ -879,7 +879,7 @@ onBeforeUnmount(() => {
                 >
                   <LogModuleCard
                     :card="card"
-                    :now-ms="nowTickMs"
+                    :now-ms="effectiveNowMs"
                     :snapshot-updated-at-ms="projectionState.updatedAt"
                     :online="effectiveOnline"
                     :run-status="effectiveRunStatus"

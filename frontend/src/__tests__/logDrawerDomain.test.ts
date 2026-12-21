@@ -588,12 +588,12 @@ describe('日志监控抽屉纯领域引擎与 protocol:2 双路接口契约 (lo
     ])
   })
 
-  it('离线/停机状态展示保留横幅并严格冻结卡片倒计时，60秒可见性感知轮询在后台暂停、切回立即刷新', async () => {
+  it('离线/停机状态展示保留横幅且倒计时仍按当前时钟实时递减，60秒可见性感知轮询在后台暂停、切回立即刷新', async () => {
     expect(LOG_POLL_INTERVAL_MS).toBe(60_000)
 
     const targetEndMs = 2_000_000
     const snapAtMs = 1_900_000 // 快照同步时刻剩余 100s (01:40)
-    const browserNowMs = 1_960_000 // 浏览器墙钟已过 60s，若在线则剩余 40s (00:40)
+    const browserNowMs = 1_960_000 // 浏览器墙钟已过 60s，剩余 40s (00:40)
 
     const liveCd = formatCountdownOrFrozen({
       targetMs: targetEndMs,
@@ -606,17 +606,25 @@ describe('日志监控抽屉纯领域引擎与 protocol:2 双路接口契约 (lo
     expect(liveCd.remainingSeconds).toBe(40)
     expect(liveCd.text).toBe('00:40')
 
-    // 停机离线后：倒计时严格冻结在快照时刻的 01:40，绝不随浏览器墙钟继续递减
-    const frozenOfflineCd = formatCountdownOrFrozen({
-      targetMs: targetEndMs,
-      nowMs: browserNowMs,
-      snapshotUpdatedAtMs: snapAtMs,
-      online: false,
-      runStatus: 'stopped',
-    })
-    expect(frozenOfflineCd.frozen).toBe(true)
-    expect(frozenOfflineCd.remainingSeconds).toBe(100)
-    expect(frozenOfflineCd.text).toContain('01:40')
+    // 停机/离线/暂停/休息状态下倒计时均不冻结，继续按当前墙钟实时递减
+    for (const [online, runStatus] of [
+      [false, 'stopped'],
+      [false, 'offline'],
+      [false, 'error'],
+      [true, 'paused'],
+      [true, 'resting'],
+    ] as const) {
+      const cd = formatCountdownOrFrozen({
+        targetMs: targetEndMs,
+        nowMs: browserNowMs,
+        snapshotUpdatedAtMs: snapAtMs,
+        online,
+        runStatus,
+      })
+      expect(cd.frozen).toBe(false)
+      expect(cd.remainingSeconds).toBe(40)
+      expect(cd.text).toBe('00:40')
+    }
 
     const offlineBanner = deriveOfflineBannerState({
       nickname: '深海一号',
