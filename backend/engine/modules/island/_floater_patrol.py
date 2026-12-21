@@ -112,7 +112,7 @@ _REJECT_WORLD_RADIUS_DEFAULT_PX = 95.0
 _REJECT_WORLD_RADIUS_PANEL_PX = 140.0
 _REJECT_WORLD_RADIUS_SEABEAST_PX = 180.0
 _REJECT_TEMPLATE_MATCH_THRESHOLD = 0.88
-_REJECT_TEMPLATE_MAX_BGR_MAD = 18.0
+_REJECT_TEMPLATE_MAX_BGR_MAD = 14.0
 _REJECT_TEMPLATE_MAX_WORLD_DIST_PX = 360.0
 _MAX_REJECTED_TEMPLATES = 16
 _MAX_REJECTED_WORLD_ZONES = 24
@@ -329,8 +329,13 @@ class _RejectedNonFloaterMemory:
             mx, my = int(max_loc[0]), int(max_loc[1])
             matched_crop = search_bgr[my : my + tpl.shape[0], mx : mx + tpl.shape[1]]
             if matched_crop.shape == tpl.shape:
+                if tpl.shape[0] > 16 and tpl.shape[1] > 16:
+                    inner_a = matched_crop[6:-6, 6:-6]
+                    inner_b = tpl[6:-6, 6:-6]
+                else:
+                    inner_a, inner_b = matched_crop, tpl
                 bgr_mad = float(
-                    np.mean(np.abs(matched_crop.astype(np.int16) - tpl.astype(np.int16)))
+                    np.mean(np.abs(inner_a.astype(np.int16) - inner_b.astype(np.int16)))
                 )
                 if bgr_mad <= _REJECT_TEMPLATE_MAX_BGR_MAD:
                     return True
@@ -535,7 +540,7 @@ def _handle_non_hud_overlay_after_click(
     """处理点击漂浮物/浮标后离开干净 HUD 的弹窗或广告态。
 
     返回 `(kind, evidence, final_frame)`：
-    - `kind` 取值：`"reward"`, `"ad"`, `"dismissed_unknown"`, `"paid_hazard_aborted"`。
+    - `kind` 取值：`"reward"`, `"ad"`, `"dismissed_seabeast"`, `"dismissed_red_back_panel"`, `"dismissed_unknown"`, `"paid_hazard_aborted"`。
     """
     ports = require_ports(ctx)
 
@@ -552,17 +557,14 @@ def _handle_non_hud_overlay_after_click(
             trigger_desc="direct_ad_entry",
         )
 
-    # 2. OCR 读取弹窗文本，先严格执行付费/高危/海兽等非漂浮物面板拦截
+    # 2. OCR 读取弹窗文本，先严格执行付费/高危面板拦截
     lines = ocr_roi(ctx, overlay_frame, _MODAL_BODY_OCR_ROI, roi_name="floater_overlay_body")
     joined = "".join(str(line.text or "") for line in lines)
     if any(kw in joined for kw in _PAID_HAZARD_KEYWORDS):
         _ok, final_frame = _safe_retreat_to_clean_hud(ctx, overlay_frame, settle_s=settle_s)
         return ("paid_hazard_aborted", None, final_frame)
-    if any(kw in joined for kw in _SEABEAST_PANEL_KEYWORDS):
-        _ok, final_frame = _safe_retreat_to_clean_hud(ctx, overlay_frame, settle_s=settle_s)
-        return ("dismissed_seabeast", None, final_frame)
 
-    # 3. 「恭喜获得」奖励结算层 -> 点安全空白点收下并回干净 HUD
+    # 3. 「恭喜获得」奖励结算层 -> 点安全空白点收下并回干净 HUD（优先于海兽词，防“海兽经验”奖品误拒）
     if ad_sig.settlement_modal_detected or any(kw in joined for kw in _REWARD_CONGRATS_KEYWORDS):
         safe_click(
             ctx,
@@ -583,6 +585,11 @@ def _handle_non_hud_overlay_after_click(
             frame_id=final_frame.frame_id,
         )
         return ("reward", ev, final_frame)
+
+    # 3.5 海兽/巨兽/培育全屏面板 -> 拦截在免费领取/看广告之前，防误点海兽面板内的免费/广告喂养按钮
+    if any(kw in joined for kw in _SEABEAST_PANEL_KEYWORDS):
+        _ok, final_frame = _safe_retreat_to_clean_hud(ctx, overlay_frame, settle_s=settle_s)
+        return ("dismissed_seabeast", None, final_frame)
 
     # 4. 免费领取按钮（非付费、零钻石）-> 安全点击领奖并退回干净 HUD
     free_btn = _find_safe_ocr_button(lines, _MODAL_BODY_OCR_ROI, _FREE_CLAIM_KEYWORDS)

@@ -509,20 +509,31 @@ def test_playfield_mad_suppresses_small_wave_shimmer_and_detects_real_pan() -> N
 
 
 def test_seabeast_pen_hole_fill_excludes_interior_creature_keeps_exterior_floater() -> None:
-    """Issue #249：闭合海兽培育池围栏内部空洞自动填充，围栏内游动海兽不被误检，围栏外开阔海域漂浮物正常检出。"""
+    """Issue #249：闭合海兽培育池围栏内部空洞自动填充；且顶/右/底实心 HUD + 左侧岛岸闭合时绝不误填东岸开阔海面。"""
     from backend.vision.floater_vision import detect_full_sea_floaters
 
     tpl_store = VisionTemplateStore()
     img = _make_clean_sea_hud(tpl_store)
-    # 构造宽>340、高>340 的闭合矩形围栏（模拟海兽培育池），内部保留纯蓝海水并放入鲜橙海兽
-    cv2.rectangle(img, (220, 460), (620, 860), (40, 175, 235), 24)
-    _draw_floater(img, 420, 660, body_bgr=(35, 130, 240))
+    # 构造位于无 HUD 作业区内且宽>340、高>340 的闭合矩形围栏（模拟海兽培育池），内部保留纯蓝海水并放入鲜橙海兽
+    cv2.rectangle(img, (260, 530), (660, 930), (40, 175, 235), 24)
+    _draw_floater(img, 460, 730, body_bgr=(35, 130, 240))
     # 围栏外部开阔海面放置 1 个真实漂浮物
-    _draw_floater(img, 420, 1060, body_bgr=(40, 215, 240))
+    _draw_floater(img, 460, 1120, body_bgr=(40, 215, 240))
 
     dets, _ = detect_full_sea_floaters(img, include_forbidden_candidates=True)
     assert len(dets) == 1
-    assert abs(dets[0].cx - 420) <= 25 and abs(dets[0].cy - 1060) <= 25
+    assert abs(dets[0].cx - 460) <= 25 and abs(dets[0].cy - 1120) <= 25
+
+    # P0 回归：顶/右/底实心 HUD 条 + 左侧基地岛屿海岸线围合整片东岸开阔海面 -> 东岸开阔海面漂浮物须 100% 检出
+    east_coast = _make_clean_sea_hud(tpl_store)
+    cv2.rectangle(east_coast, (0, 0), (894, 240), (65, 75, 95), -1)  # 顶 HUD
+    cv2.rectangle(east_coast, (755, 210), (894, 1674), (65, 75, 95), -1)  # 右商城列 HUD
+    cv2.rectangle(east_coast, (0, 1465), (894, 1674), (65, 75, 95), -1)  # 底导航 HUD
+    cv2.rectangle(east_coast, (0, 220), (260, 1480), (75, 110, 145), -1)  # 左侧基地岛屿海岸线
+    _draw_floater(east_coast, 460, 760, body_bgr=(40, 215, 240))
+    _draw_floater(east_coast, 560, 1020, body_bgr=(50, 90, 230))
+    east_dets, _ = detect_full_sea_floaters(east_coast, include_forbidden_candidates=True)
+    assert len(east_dets) == 2
 
 
 @pytest.mark.asyncio
@@ -530,6 +541,12 @@ async def test_rejected_seabeast_never_reclicked_across_overlapping_serpentine_r
     tmp_path: Path,
 ) -> None:
     """Issue #249：误触海兽弹出红返回面板后记入本轮跨视口去重记忆，后续重叠行/列不再重复点击海兽。"""
+    from backend.engine.modules.island._floater_patrol import (
+        _RejectedNonFloaterMemory,
+        _handle_non_hud_overlay_after_click,
+    )
+    from backend.vision.ports import FloaterDetection
+
     tpl_store = VisionTemplateStore()
     world = _VirtualPanSeaWorld(
         tpl_store,
@@ -542,7 +559,7 @@ async def test_rejected_seabeast_never_reclicked_across_overlapping_serpentine_r
         bounds_x=(-300.0, 300.0),
         bounds_y=(-400.0, 400.0),
     )
-    ctx, _bundle, _store = _build_ctx_with_world(tmp_path, world)
+    ctx, bundle, _store = _build_ctx_with_world(tmp_path, world)
     unit = IslandFloaterModule().task_units()[0]
     draft = await unit.execute(
         ctx,
@@ -551,11 +568,46 @@ async def test_rejected_seabeast_never_reclicked_across_overlapping_serpentine_r
         ),
     )
     assert draft.claimed_made_progress is True
-    # 真实漂浮物必被打捞，海兽在整个多行高重叠 S 型巡航中至多误点 1 次（绝不反复点击）
+    # 真实漂浮物必被打捞，海兽在多行高重叠 S 型巡航中恰被首次误触 1 次后即全程去重
     assert world.world_objects[1].get("checked") is True
-    assert int(world.world_objects[0].get("clicks", 0)) <= 1
+    assert int(world.world_objects[0].get("clicks", 0)) == 1
     red_back_clicks = [c for c in world.click_log if "retreat_red_back" in c[2]]
-    assert len(red_back_clicks) <= 1
+    assert len(red_back_clicks) == 1
+
+    # 单元测试 _RejectedNonFloaterMemory：世界坐标微漂移（radius < dist <= 360）仍由同色 BGR 模板命中，
+    # 而近距异色真实漂浮物绝不被误杀
+    mem = _RejectedNonFloaterMemory(drag_gain=1.0)
+    f_mem = _make_clean_sea_hud(tpl_store)
+    _draw_floater(f_mem, 300, 620, body_bgr=(65, 95, 235))
+    _draw_floater(f_mem, 520, 620, body_bgr=(65, 95, 235))  # 同色同形漂移 220px
+    _draw_floater(f_mem, 520, 820, body_bgr=(40, 215, 240))  # 异色真漂浮物相距 297px
+    det_orig = FloaterDetection(
+        cx=300, cy=620, bbox=(270, 595, 330, 645), area=1500, score=0.9, ripple_ratio=0.1, sat_p90=160.0
+    )
+    det_same_drifted = FloaterDetection(
+        cx=520, cy=620, bbox=(490, 595, 550, 645), area=1500, score=0.9, ripple_ratio=0.1, sat_p90=160.0
+    )
+    det_diff_color = FloaterDetection(
+        cx=520, cy=820, bbox=(490, 795, 550, 845), area=1500, score=0.9, ripple_ratio=0.1, sat_p90=160.0
+    )
+    mem.record_rejected(f_mem, det_orig, radius_px=95.0)
+    assert mem.matches(f_mem, det_same_drifted) is True
+    assert mem.matches(f_mem, det_diff_color) is False
+
+    # P1 回归：「恭喜获得」结算窗包含“海兽经验”时仍必须归类为 reward 而非误拒为 dismissed_seabeast
+    world.overlay_mode = "congrats"
+    bundle.ocr._resolver = lambda _bgr, _fid, roi_name, _roi: (
+        [OcrLine("恭喜获得", 0.99, (250, 80, 460, 140)), OcrLine("海兽经验x100", 0.99, (250, 180, 460, 230))]
+        if roi_name == "floater_overlay_body"
+        else []
+    )
+    kind_r, ev_r, _final_r = _handle_non_hud_overlay_after_click(
+        ctx,
+        world.render(),
+        click_pt=(440.0, 700.0),
+        settle_s=0.0,
+    )
+    assert kind_r == "reward" and ev_r is not None and ev_r.kind == "floater_reward_claimed"
 
 
 @pytest.mark.asyncio
