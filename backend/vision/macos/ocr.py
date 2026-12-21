@@ -17,6 +17,8 @@ from backend.vision.macos.runtime import load_macos_framework
 from backend.vision.ports import OcrLine
 
 LOCKED_RECOGNITION_LANGUAGES: tuple[str, ...] = ("zh-Hans", "en-US")
+SMALL_ROI_UPSCALE_THRESHOLD_PX: int = 64
+SMALL_ROI_UPSCALE_FACTOR: float = 2.0
 
 
 class AppleVisionOcrBackend:
@@ -26,9 +28,11 @@ class AppleVisionOcrBackend:
         self,
         *,
         language_correction: bool = False,
+        upscale_small_roi_on_empty: bool = True,
         frameworks: Mapping[str, Any] | None = None,
     ) -> None:
         self._language_correction = bool(language_correction)
+        self._upscale_small_roi_on_empty = bool(upscale_small_roi_on_empty)
         self._injected: dict[str, Any] = dict(frameworks) if frameworks is not None else {}
         self._loaded: dict[str, Any] = {}
         self._quartz_initialized = False
@@ -73,21 +77,15 @@ class AppleVisionOcrBackend:
         )
         return cg_img, raw_bytes
 
-    def recognize(
+    def _recognize_once(
         self,
-        roi_bgr: np.ndarray,
+        bgr: np.ndarray,
         *,
-        frame_id: str | None = None,
-        roi_name: str | None = None,
-        roi_bbox: tuple[int, int, int, int] | None = None,
+        target_w: int,
+        target_h: int,
     ) -> list[OcrLine]:
-        _ = (frame_id, roi_name, roi_bbox)
-        if roi_bgr is None or roi_bgr.size == 0:
-            return []
-
         vision = self._fw("Vision")
-        cg_img, _keepalive = self._bgr_to_cgimage(roi_bgr)
-        h, w = roi_bgr.shape[:2]
+        cg_img, _keepalive = self._bgr_to_cgimage(bgr)
 
         request = vision.VNRecognizeTextRequest.alloc().init()
         request.setRecognitionLevel_(vision.VNRequestTextRecognitionLevelAccurate)
@@ -106,22 +104,51 @@ class AppleVisionOcrBackend:
                 continue
             top = candidates[0]
             box = obs.boundingBox()
-            # Vision 归一化坐标系原点在左下角，转换为左上角像素 bbox
-            x1 = int(round(float(box.origin.x) * w))
-            x2 = int(round((float(box.origin.x) + float(box.size.width)) * w))
-            y1 = int(round((1.0 - (float(box.origin.y) + float(box.size.height))) * h))
-            y2 = int(round((1.0 - float(box.origin.y)) * h))
+            # Vision 归一化坐标系原点在左下角，按目标原图尺寸转换为左上角像素 bbox
+            x1 = int(round(float(box.origin.x) * target_w))
+            x2 = int(round((float(box.origin.x) + float(box.size.width)) * target_w))
+            y1 = int(round((1.0 - (float(box.origin.y) + float(box.size.height))) * target_h))
+            y2 = int(round((1.0 - float(box.origin.y)) * target_h))
             lines.append(
                 OcrLine(
                     text=unicodedata.normalize("NFKC", str(top.string())),
                     confidence=float(top.confidence()),
                     bbox=(
-                        max(0, min(w, x1)),
-                        max(0, min(h, y1)),
-                        max(0, min(w, x2)),
-                        max(0, min(h, y2)),
+                        max(0, min(target_w, x1)),
+                        max(0, min(target_h, y1)),
+                        max(0, min(target_w, x2)),
+                        max(0, min(target_h, y2)),
                     ),
                 )
             )
         lines.sort(key=lambda item: (item.bbox[1], item.bbox[0]))
+        return lines
+
+    def recognize(
+        self,
+        roi_bgr: np.ndarray,
+        *,
+        frame_id: str | None = None,
+        roi_name: str | None = None,
+        roi_bbox: tuple[int, int, int, int] | None = None,
+    ) -> list[OcrLine]:
+        _ = (frame_id, roi_name, roi_bbox)
+        if roi_bgr is None or roi_bgr.size == 0:
+            return []
+
+        h, w = roi_bgr.shape[:2]
+        lines = self._recognize_once(roi_bgr, target_w=w, target_h=h)
+        if (
+            not lines
+            and self._upscale_small_roi_on_empty
+            and min(h, w) <= SMALL_ROI_UPSCALE_THRESHOLD_PX
+        ):
+            upscaled = cv2.resize(
+                roi_bgr,
+                None,
+                fx=SMALL_ROI_UPSCALE_FACTOR,
+                fy=SMALL_ROI_UPSCALE_FACTOR,
+                interpolation=cv2.INTER_CUBIC,
+            )
+            lines = self._recognize_once(upscaled, target_w=w, target_h=h)
         return lines
