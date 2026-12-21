@@ -38,9 +38,9 @@ if ! command -v uv >/dev/null 2>&1; then
   fi
 fi
 
-# 3. 在 VM 本地同步独立虚拟环境（不共用宿主机 .venv）
-echo "[vm-bootstrap] 正在同步 VM 本地 Python 依赖..."
-UV_PROJECT_ENVIRONMENT="$VM_VENV_DIR" uv sync --project "$REPO_DIR" --frozen
+# 3. 在 VM 本地同步独立虚拟环境（不共用宿主机 .venv，强制带上 macos 视觉依赖组）
+echo "[vm-bootstrap] 正在同步 VM 本地 Python 依赖（含 macos 视觉依赖组）..."
+UV_PROJECT_ENVIRONMENT="$VM_VENV_DIR" uv sync --project "$REPO_DIR" --frozen --extra macos
 
 # 4. 启动/重启托管控制台并监听局域网
 HOST="$HOST" \
